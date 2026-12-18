@@ -356,7 +356,7 @@ func (r *streamRun) seekBackfill(c *runConsumer) {
 		r.err = fmt.Errorf("consumer %d has a tenant among the tenants whose SEEK goes on, and its counts have no backfill", c.id)
 		return
 	}
-	r.more = true
+	r.sched.More = true
 	done, ok := r.seekFill(c, t, commitrequest.MaxBackfilledEvents())
 	if !ok {
 		return

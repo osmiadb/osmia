@@ -264,20 +264,32 @@ func checkBitmapEdits(edits []commitrequest.BitmapEdit, read commitrequest.ReadC
 // same commit request. Any bitmap chunk covered by it starts empty before the
 // request's BitmapEdits apply.
 func deletedInBatch(mutations []logentry.Mutation) *rangeSet {
-	var ranges []commitrequest.Range
+	d := &tableDeletes{}
 	for _, m := range mutations {
-		switch m := m.(type) {
-		case logentry.TableDeleteRange:
-			ranges = append(ranges, commitrequest.Range{Lower: m.Lower, Upper: m.Upper})
-		case logentry.TableDelete:
-			ranges = append(ranges, commitrequest.Point(m.Key))
-		}
+		m.AcceptMutation(d)
 	}
-	if len(ranges) == 0 {
+	if len(d.ranges) == 0 {
 		return nil
 	}
-	return newRangeSet(ranges)
+	return newRangeSet(d.ranges)
 }
+
+// tableDeletes collects the keys and the ranges that the mutations that it
+// visits delete from the Table / State layer.
+type tableDeletes struct{ ranges []commitrequest.Range }
+
+func (*tableDeletes) VisitTablePut(logentry.TablePut) {}
+
+func (d *tableDeletes) VisitTableDelete(m logentry.TableDelete) {
+	d.ranges = append(d.ranges, commitrequest.Point(m.Key))
+}
+
+func (d *tableDeletes) VisitTableDeleteRange(m logentry.TableDeleteRange) {
+	d.ranges = append(d.ranges, commitrequest.Range{Lower: m.Lower, Upper: m.Upper})
+}
+
+func (*tableDeletes) VisitStreamAppend(logentry.StreamAppend) {}
+func (*tableDeletes) VisitStreamDelete(logentry.StreamDelete) {}
 
 // preload loads any uncached BitmapEdit.Key from read at >= floor before the
 // caller acquires serial. Keys covered by a TableDeleteRange or TableDelete in
@@ -312,10 +324,13 @@ func (c *bitmapCache) preload(ctx context.Context, edits []commitrequest.BitmapE
 			floor := c.floor
 			c.mu.Unlock()
 
-			raw, at, err := read(ctx, e.Key, floor)
+			v, at, err := read(ctx, e.Key, floor)
 			if err != nil {
 				return nil, err
 			}
+			// A chunk that the state does not hold has no bit set, as an
+			// empty chunk.
+			raw, _ := v.Get()
 			// Ensure we never trust a view older than the current floor.
 			c.mu.Lock()
 			if entry := c.liveLocked(e.Key); entry != nil {
@@ -431,6 +446,39 @@ func chunkBytes(key, data []byte) int64 {
 	return int64(len(key) + len(data))
 }
 
+// bitmapCommit drops from c the chunks that each mutation of the entry at
+// lsn that it visits writes, and raises the floor of c to lsn when the
+// mutation can write a chunk that c does not hold. The caller holds the lock
+// of c.
+type bitmapCommit struct {
+	c   *bitmapCache
+	lsn logentry.LSN
+}
+
+func (v *bitmapCommit) VisitTablePut(m logentry.TablePut) {
+	if e, ok := v.c.entries[string(m.Key)]; ok {
+		v.c.removeLocked(e)
+		v.c.floor = max(v.c.floor, v.lsn)
+	}
+}
+
+func (v *bitmapCommit) VisitTableDelete(m logentry.TableDelete) {
+	if e, ok := v.c.entries[string(m.Key)]; ok {
+		v.c.removeLocked(e)
+		v.c.floor = max(v.c.floor, v.lsn)
+	} else if tablekey.MayBeBitmapForwardKey(m.Key) {
+		v.c.floor = max(v.c.floor, v.lsn)
+	}
+}
+
+func (v *bitmapCommit) VisitTableDeleteRange(m logentry.TableDeleteRange) {
+	v.c.cutLocked(commitrequest.Range{Lower: m.Lower, Upper: m.Upper}, v.lsn)
+	v.c.floor = max(v.c.floor, v.lsn)
+}
+
+func (*bitmapCommit) VisitStreamAppend(logentry.StreamAppend) {}
+func (*bitmapCommit) VisitStreamDelete(logentry.StreamDelete) {}
+
 // commit applies cache invalidations for mutations and records updates at lsn
 // after the Journal has accepted the entry.
 func (c *bitmapCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, updates []bitmapUpdate) {
@@ -440,24 +488,9 @@ func (c *bitmapCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, up
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	v := &bitmapCommit{c: c, lsn: lsn}
 	for _, m := range mutations {
-		switch m := m.(type) {
-		case logentry.TableDeleteRange:
-			c.cutLocked(commitrequest.Range{Lower: m.Lower, Upper: m.Upper}, lsn)
-			c.floor = max(c.floor, lsn)
-		case logentry.TableDelete:
-			if e, ok := c.entries[string(m.Key)]; ok {
-				c.removeLocked(e)
-				c.floor = max(c.floor, lsn)
-			} else if tablekey.MayBeBitmapForwardKey(m.Key) {
-				c.floor = max(c.floor, lsn)
-			}
-		case logentry.TablePut:
-			if e, ok := c.entries[string(m.Key)]; ok {
-				c.removeLocked(e)
-				c.floor = max(c.floor, lsn)
-			}
-		}
+		m.AcceptMutation(v)
 	}
 	for _, u := range updates {
 		c.putLocked(string(u.key), u.data, lsn)

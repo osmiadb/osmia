@@ -38,7 +38,20 @@ type Entry struct {
 // applying an entry again builds the same state. The types of this package
 // are the only mutations.
 type Mutation interface {
+	// AcceptMutation calls the method of v for the type of the mutation.
+	AcceptMutation(v MutationVisitor)
 	isMutation()
+}
+
+// MutationVisitor has one method for each type of Mutation. A decision that
+// differs for each type implements it, so that a new type of Mutation does
+// not compile until each such decision handles it.
+type MutationVisitor interface {
+	VisitTablePut(TablePut)
+	VisitTableDelete(TableDelete)
+	VisitTableDeleteRange(TableDeleteRange)
+	VisitStreamAppend(StreamAppend)
+	VisitStreamDelete(StreamDelete)
 }
 
 // TablePut writes Value at Key in the Table / State layer. It replaces the
@@ -76,6 +89,12 @@ type StreamAppend struct {
 	Position uint64
 	Events   [][]byte
 }
+
+func (m TablePut) AcceptMutation(v MutationVisitor)         { v.VisitTablePut(m) }
+func (m TableDelete) AcceptMutation(v MutationVisitor)      { v.VisitTableDelete(m) }
+func (m TableDeleteRange) AcceptMutation(v MutationVisitor) { v.VisitTableDeleteRange(m) }
+func (m StreamAppend) AcceptMutation(v MutationVisitor)     { v.VisitStreamAppend(m) }
+func (m StreamDelete) AcceptMutation(v MutationVisitor)     { v.VisitStreamDelete(m) }
 
 func (TablePut) isMutation()         {}
 func (TableDelete) isMutation()      {}

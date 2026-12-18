@@ -76,199 +76,195 @@ type outboxRetire struct {
 	ids [][16]byte
 }
 
-// isOutboxOp reports whether op is an operation of EMIT ASYNC INTO.
-func isOutboxOp(op commitrequest.StreamOp) bool {
-	switch op.(type) {
-	case commitrequest.OutboxEmit, commitrequest.OutboxDeliver, commitrequest.OutboxAck,
-		commitrequest.OutboxRetireDedup, commitrequest.OutboxClearPendingRetire,
-		commitrequest.OutboxDiscard, commitrequest.OutboxDrop, commitrequest.OutboxRecordCutoff,
-		commitrequest.OutboxSweep:
-		return true
-	}
-	return false
-}
-
 // usesOutbox reports whether op reads or writes the state of EMIT ASYNC
 // INTO: an operation of EMIT ASYNC INTO, or a TenantPurge.
 func usesOutbox(op commitrequest.StreamOp) bool {
 	_, purge := op.(commitrequest.TenantPurge)
-	return purge || isOutboxOp(op)
+	return purge || op.IsOutbox()
 }
 
-// outboxAlone reports whether op is an operation of EMIT ASYNC INTO that
-// runs alone in its request: each one but OutboxEmit.
-func outboxAlone(op commitrequest.StreamOp) bool {
-	_, emit := op.(commitrequest.OutboxEmit)
-	return isOutboxOp(op) && !emit
+// checkOutboxTenant fails when a key of the outbox cannot hold the tenant t.
+func checkOutboxTenant(t keyspace.Tenant) error {
+	if id, ok := t.ID(); ok && id == "" {
+		return errors.New("has an empty tenant ID")
+	}
+	if _, err := outboxkey.OutboxMetaPrefix(t); err != nil {
+		return err
+	}
+	return nil
 }
 
-// checkOutboxOp fails when the operation op of EMIT ASYNC INTO cannot be
-// decided: a number of events outside its bounds, a target 0, a tenant ID
-// that a key cannot hold, or an event that the commit does not give its
-// times and its shard.
-func checkOutboxOp(op commitrequest.StreamOp) error {
-	checkTenant := func(t keyspace.Tenant) error {
-		if id, ok := t.ID(); ok && id == "" {
-			return errors.New("has an empty tenant ID")
-		}
-		if _, err := outboxkey.OutboxMetaPrefix(t); err != nil {
-			return err
-		}
-		return nil
+// checkOutboxGroup fails when the group g names the target 0, or a key of
+// the outbox cannot hold one of its tenants.
+func checkOutboxGroup(g outboxkey.OutboxGroup) error {
+	if g.Target == 0 {
+		return errors.New("names the target 0, which is no Stream or Queue")
 	}
-	checkGroup := func(g outboxkey.OutboxGroup) error {
-		if g.Target == 0 {
-			return errors.New("names the target 0, which is no Stream or Queue")
-		}
-		if err := checkTenant(g.Src); err != nil {
-			return err
-		}
-		return checkTenant(g.Dst)
+	if err := checkOutboxTenant(g.Src); err != nil {
+		return err
 	}
-	count := func(n, most int) error {
-		if n <= 0 || n > most {
-			return fmt.Errorf("has %d events, and takes 1 to %d", n, most)
-		}
-		return nil
+	return checkOutboxTenant(g.Dst)
+}
+
+// checkOutboxCount fails when n events are not 1 to most.
+func checkOutboxCount(n, most int) error {
+	if n <= 0 || n > most {
+		return fmt.Errorf("has %d events, and takes 1 to %d", n, most)
 	}
-	switch op := op.(type) {
-	case commitrequest.OutboxEmit:
-		p := op.Payload
+	return nil
+}
+
+// checkOutboxEmit fails when the OutboxEmit op cannot be decided: a target
+// 0 or of a kind with no meaning, an event that the commit does not give its
+// times and its shard, an event over the limit of the outbox, or a receiver
+// that a key cannot hold.
+func checkOutboxEmit(op commitrequest.OutboxEmit) error {
+	p := op.Payload
+	switch {
+	case op.Target == 0:
+		return errors.New("names the target 0, which is no Stream or Queue")
+	case op.TargetKind != outboxkey.OutboxTargetStream && op.TargetKind != outboxkey.OutboxTargetQueue:
+		return fmt.Errorf("has the kind of target %d, which has no meaning", op.TargetKind)
+	case p.EmittedAtMicros != 0 || p.OriginShardID != "":
+		return errors.New("has an event with a commit time or a shard, which the commit gives")
+	case outboxEventSize(p) > commitrequest.MaxOutboxGroupBytes:
+		return fmt.Errorf("has an event of %d bytes, more than the limit of the outbox", outboxEventSize(p))
+	}
+	return checkOutboxTenant(op.Dst)
+}
+
+// checkOutboxDeliver fails when the OutboxDeliver op cannot be decided: a
+// group that checkOutboxGroup rejects, a number of events outside its
+// bounds, limits of a target that a StreamEmit cannot have, a Schedule as
+// the target, or an event of another tenant, with a name, a tick, or no
+// shard, or too large to count.
+func checkOutboxDeliver(op commitrequest.OutboxDeliver) error {
+	if err := checkOutboxGroup(op.Group); err != nil {
+		return err
+	}
+	if err := checkOutboxCount(len(op.Events), commitrequest.MaxOutboxEvents); err != nil {
+		return err
+	}
+	if err := checkEmit(commitrequest.StreamEmit{Limits: op.Limits}); err != nil {
+		return fmt.Errorf("delivers to a target %w", err)
+	}
+	if op.Limits.IsSchedule {
+		return errors.New("delivers to a Schedule")
+	}
+	for i, e := range op.Events {
+		ev := e.Event
 		switch {
-		case op.Target == 0:
-			return errors.New("names the target 0, which is no Stream or Queue")
-		case op.TargetKind != outboxkey.OutboxTargetStream && op.TargetKind != outboxkey.OutboxTargetQueue:
-			return fmt.Errorf("has the kind of target %d, which has no meaning", op.TargetKind)
-		case p.EmittedAtMicros != 0 || p.OriginShardID != "":
-			return errors.New("has an event with a commit time or a shard, which the commit gives")
-		case outboxEventSize(p) > commitrequest.MaxOutboxGroupBytes:
-			return fmt.Errorf("has an event of %d bytes, more than the limit of the outbox", outboxEventSize(p))
+		case tenantOf(ev.HasTenant, ev.TenantTypeID, ev.Tenant) != op.Group.Dst:
+			return fmt.Errorf("has the event %d with a tenant that is not the receiver of the group", i)
+		case ev.HasName || ev.HasTick || e.OriginShardID == "":
+			return fmt.Errorf("has the event %d with a name, a tick, or no shard", i)
+		case ev.Size() > math.MaxUint32:
+			return fmt.Errorf("has the event %d of %d bytes, more than %d", i, ev.Size(), uint64(math.MaxUint32))
 		}
-		return checkTenant(op.Dst)
-	case commitrequest.OutboxDeliver:
-		if err := checkGroup(op.Group); err != nil {
-			return err
-		}
-		if err := count(len(op.Events), commitrequest.MaxOutboxEvents); err != nil {
-			return err
-		}
-		if err := checkEmit(commitrequest.StreamEmit{Limits: op.Limits}); err != nil {
-			return fmt.Errorf("delivers to a target %w", err)
-		}
-		if op.Limits.IsSchedule {
-			return errors.New("delivers to a Schedule")
-		}
-		for i, e := range op.Events {
-			ev := e.Event
-			switch {
-			case tenantOf(ev.HasTenant, ev.TenantTypeID, ev.Tenant) != op.Group.Dst:
-				return fmt.Errorf("has the event %d with a tenant that is not the receiver of the group", i)
-			case ev.HasName || ev.HasTick || e.OriginShardID == "":
-				return fmt.Errorf("has the event %d with a name, a tick, or no shard", i)
-			case ev.Size() > math.MaxUint32:
-				return fmt.Errorf("has the event %d of %d bytes, more than %d", i, ev.Size(), uint64(math.MaxUint32))
-			}
-		}
-		return nil
-	case commitrequest.OutboxAck:
-		if err := checkGroup(op.Group); err != nil {
-			return err
-		}
-		if err := count(len(op.Events), commitrequest.MaxOutboxEvents); err != nil {
-			return err
-		}
-		// An event removed twice would leave the counts of its group short
-		// of the events that the group still holds.
-		seen := make(map[outboxkey.OutboxPos]bool, len(op.Events))
-		for i, e := range op.Events {
-			if seen[e.Pos] {
-				return fmt.Errorf("has the event %d at the position of an event before it", i)
-			}
-			seen[e.Pos] = true
-		}
-		return nil
-	case commitrequest.OutboxRetireDedup:
-		if err := checkTenant(op.Dst); err != nil {
-			return err
-		}
-		return count(len(op.EventIDs), commitrequest.MaxOutboxEvents)
-	case commitrequest.OutboxClearPendingRetire:
-		return checkTenant(op.Dst)
-	case commitrequest.OutboxDiscard:
-		if op.Cause == "" {
-			return errors.New("discards for no cause")
-		}
-		if err := checkGroup(op.Group); err != nil {
-			return err
-		}
-		return count(op.Max, commitrequest.MaxOutboxDiscardEvents)
-	case commitrequest.OutboxDrop:
-		if op.Target == opt.Some[ids.ObjectID](0) {
-			return errors.New("names the target 0, which is no Stream or Queue")
-		}
-		if err := checkTenant(op.Tenant); err != nil {
-			return err
-		}
-		return count(op.Max, commitrequest.MaxOutboxDiscardEvents)
-	case commitrequest.OutboxRecordCutoff:
-		if op.OriginShardID == "" {
-			return errors.New("names no sender shard")
-		}
-		return checkTenant(op.Dst)
-	case commitrequest.OutboxSweep:
-		return nil
 	}
-	return fmt.Errorf("has the type %T, which is no operation of EMIT ASYNC INTO", op)
+	return nil
+}
+
+// checkOutboxAck fails when the OutboxAck op cannot be decided: a group that
+// checkOutboxGroup rejects, a number of events outside its bounds, or an
+// event at the position of an event before it.
+func checkOutboxAck(op commitrequest.OutboxAck) error {
+	if err := checkOutboxGroup(op.Group); err != nil {
+		return err
+	}
+	if err := checkOutboxCount(len(op.Events), commitrequest.MaxOutboxEvents); err != nil {
+		return err
+	}
+	// An event removed twice would leave the counts of its group short
+	// of the events that the group still holds.
+	seen := make(map[outboxkey.OutboxPos]bool, len(op.Events))
+	for i, e := range op.Events {
+		if seen[e.Pos] {
+			return fmt.Errorf("has the event %d at the position of an event before it", i)
+		}
+		seen[e.Pos] = true
+	}
+	return nil
+}
+
+// checkOutboxDiscard fails when the OutboxDiscard op has no cause, a group
+// that checkOutboxGroup rejects, or a number of events outside its bounds.
+func checkOutboxDiscard(op commitrequest.OutboxDiscard) error {
+	if op.Cause == "" {
+		return errors.New("discards for no cause")
+	}
+	if err := checkOutboxGroup(op.Group); err != nil {
+		return err
+	}
+	return checkOutboxCount(op.Max, commitrequest.MaxOutboxDiscardEvents)
+}
+
+// checkOutboxDrop fails when the OutboxDrop op names the target 0, a tenant
+// that a key cannot hold, or a number of events outside its bounds.
+func checkOutboxDrop(op commitrequest.OutboxDrop) error {
+	if op.Target == opt.Some[ids.ObjectID](0) {
+		return errors.New("names the target 0, which is no Stream or Queue")
+	}
+	if err := checkOutboxTenant(op.Tenant); err != nil {
+		return err
+	}
+	return checkOutboxCount(op.Max, commitrequest.MaxOutboxDiscardEvents)
 }
 
 // outboxEventSize returns the size of the event p that the limits of the
 // outbox count.
 func outboxEventSize(p outboxkey.OutboxPayload) uint64 { return commitrequest.OutboxEventSize(p) }
 
-// wantOutbox adds to l what the outbox operation op reads first.
-func wantOutbox(l *streamLoads, op commitrequest.StreamOp) {
-	switch op := op.(type) {
-	case commitrequest.OutboxDeliver:
-		s, lim := op.Group.Target, op.Limits
-		l.wantPoint(streamkey.StreamShardStatsKey(s))
-		l.wantPoint(streamkey.StreamEndKey(s))
-		if key, err := streamkey.StreamTenantStatsKey(s, op.Group.Dst); err == nil {
-			l.wantPoint(key)
-		}
-		if lim.MaxAge.IsSome() || (lim.DropOldest && lim.MaxSize.IsSome()) {
-			l.wantWindow(streamkey.StreamShardAgeSpan(s), streamWindow)
-		}
-		for _, e := range op.Events {
-			if key, err := outboxkey.InboxDedupEventKey(op.Group.Dst, e.Event.EventID); err == nil {
-				l.wantPoint(key)
-			}
-		}
-	case commitrequest.OutboxAck:
-		g := op.Group
-		if key, err := outboxkey.OutboxGroupKey(g); err == nil {
-			l.wantPoint(key)
-		}
-		for _, e := range op.Events {
-			if key, err := outboxkey.OutboxEntryKey(g, e.Pos); err == nil {
-				l.wantPoint(key)
-			}
-		}
-		if span, err := outboxkey.OutboxEntrySpan(g); err == nil {
-			l.wantLoose(span, len(op.Events)+1)
-		}
-	case commitrequest.OutboxRetireDedup:
-		for _, id := range op.EventIDs {
-			if key, err := outboxkey.InboxDedupEventKey(op.Dst, id); err == nil {
-				l.wantPoint(key)
-			}
-		}
-	case commitrequest.TenantPurge:
-		tn := keyspace.ForTenant(op.TenantTypeID, op.Tenant)
-		if key, err := outboxkey.OutboxSenderStatsKey(tn); err == nil {
-			l.wantPoint(key)
-		}
-		l.wantPoint(outboxkey.OutboxShardStatsKey())
+// wantOutboxDeliver adds to l what the OutboxDeliver op reads first.
+func wantOutboxDeliver(l *streamLoads, op commitrequest.OutboxDeliver) {
+	s, lim := op.Group.Target, op.Limits
+	l.wantPoint(streamkey.StreamShardStatsKey(s))
+	l.wantPoint(streamkey.StreamEndKey(s))
+	if key, err := streamkey.StreamTenantStatsKey(s, op.Group.Dst); err == nil {
+		l.wantPoint(key)
 	}
+	if lim.MaxAge.IsSome() || (lim.DropOldest && lim.MaxSize.IsSome()) {
+		l.wantWindow(streamkey.StreamShardAgeSpan(s), streamWindow)
+	}
+	for _, e := range op.Events {
+		if key, err := outboxkey.InboxDedupEventKey(op.Group.Dst, e.Event.EventID); err == nil {
+			l.wantPoint(key)
+		}
+	}
+}
+
+// wantOutboxAck adds to l what the OutboxAck op reads first.
+func wantOutboxAck(l *streamLoads, op commitrequest.OutboxAck) {
+	g := op.Group
+	if key, err := outboxkey.OutboxGroupKey(g); err == nil {
+		l.wantPoint(key)
+	}
+	for _, e := range op.Events {
+		if key, err := outboxkey.OutboxEntryKey(g, e.Pos); err == nil {
+			l.wantPoint(key)
+		}
+	}
+	if span, err := outboxkey.OutboxEntrySpan(g); err == nil {
+		l.wantLoose(span, len(op.Events)+1)
+	}
+}
+
+// wantOutboxRetireDedup adds to l what the OutboxRetireDedup op reads first.
+func wantOutboxRetireDedup(l *streamLoads, op commitrequest.OutboxRetireDedup) {
+	for _, id := range op.EventIDs {
+		if key, err := outboxkey.InboxDedupEventKey(op.Dst, id); err == nil {
+			l.wantPoint(key)
+		}
+	}
+}
+
+// wantTenantPurge adds to l what the TenantPurge op reads first.
+func wantTenantPurge(l *streamLoads, op commitrequest.TenantPurge) {
+	tn := keyspace.ForTenant(op.TenantTypeID, op.Tenant)
+	if key, err := outboxkey.OutboxSenderStatsKey(tn); err == nil {
+		l.wantPoint(key)
+	}
+	l.wantPoint(outboxkey.OutboxShardStatsKey())
 }
 
 // obLookup returns the value of key after the changes of the run, as
@@ -1268,7 +1264,7 @@ func (r *streamRun) outboxDiscard(d commitrequest.OutboxDiscard) {
 		return
 	}
 	r.ob.discarded, r.ob.cause = uint64(n), d.Cause
-	r.more = rest
+	r.sched.More = rest
 	r.obFlushRetire()
 }
 
@@ -1330,7 +1326,7 @@ chunks:
 			left -= n
 			r.ob.discarded += uint64(n)
 			if rest || (left == 0 && (i < len(groups)-1 || more)) {
-				r.more = true
+				r.sched.More = true
 				break chunks
 			}
 		}
@@ -1394,7 +1390,7 @@ func (r *streamRun) outboxSweep() {
 		}
 		switch {
 		case n == 0 && left == 0:
-			r.more = true
+			r.sched.More = true
 			return
 		case n == 0:
 			r.kv.truncateRange(outboxkey.OutboxPayloadGroupSpan(k.Hour))

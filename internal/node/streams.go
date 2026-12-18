@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -81,12 +82,12 @@ type viewRead struct{ v *statemachine.View }
 
 func (r viewRead) LSN() logentry.LSN { return r.v.LSN() }
 
-func (r viewRead) Get(key []byte) ([]byte, error) {
+func (r viewRead) Get(key []byte) (opt.Val[[]byte], error) {
 	value, found, err := r.v.Get(key)
 	if err != nil || !found {
-		return nil, err
+		return opt.None[[]byte](), err
 	}
-	return append([]byte{}, value...), nil
+	return opt.Some(bytes.Clone(value)), nil
 }
 
 func (r viewRead) Scan(lower, upper []byte, limit int) ([]commitrequest.KeyValue, error) {

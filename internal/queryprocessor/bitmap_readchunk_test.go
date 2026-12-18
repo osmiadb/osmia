@@ -63,9 +63,10 @@ func TestReadChunkAndRowIDCounterThroughProcessor(t *testing.T) {
 
 	// 1. ReadChunk returns the exact canonical bytes and LSN >= ans.LSN.
 	rc := ReadChunk(p.storage)
-	gotBytes, at, err := rc(t.Context(), chunkKey, ans.LSN)
-	if err != nil || at < ans.LSN {
-		t.Fatalf("ReadChunk = at=%d err=%v, want >= %d, nil", at, err, ans.LSN)
+	got, at, err := rc(t.Context(), chunkKey, ans.LSN)
+	gotBytes, found := got.Get()
+	if err != nil || at < ans.LSN || !found {
+		t.Fatalf("ReadChunk = at=%d found=%v err=%v, want >= %d, a value, nil", at, found, err, ans.LSN)
 	}
 	ch, err := bitmap.DecodeChunk(gotBytes)
 	if err != nil || !ch.Contains(5) || ch.Cardinality() != 1 {
@@ -82,10 +83,11 @@ func TestReadChunkAndRowIDCounterThroughProcessor(t *testing.T) {
 	if err != nil || ans2.Kind != commitrequest.Committed {
 		t.Fatalf("BitmapEdit Commit = %+v, %v", ans2, err)
 	}
-	got2, _, err := rc(t.Context(), chunkKey, ans2.LSN)
+	read2, _, err := rc(t.Context(), chunkKey, ans2.LSN)
 	if err != nil {
 		t.Fatal(err)
 	}
+	got2, _ := read2.Get()
 	ch2, err := bitmap.DecodeChunk(got2)
 	if err != nil || ch2.Contains(5) || !ch2.Contains(12) || ch2.Cardinality() != 1 {
 		t.Fatalf("post-BitmapEdit chunk bit5=%v bit12=%v card=%d err=%v", ch2.Contains(5), ch2.Contains(12), ch2.Cardinality(), err)

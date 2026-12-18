@@ -266,7 +266,7 @@ func (r *streamRun) unlockedHead(c *runConsumer, t *runCTenant, start []byte, bo
 			break
 		}
 		if read && r.con.scanned >= r.c.cons.maxScan {
-			r.more = true
+			r.sched.More = true
 			return 0, kv, skip, scanPaused, true
 		}
 		r.con.scanned++
@@ -557,7 +557,7 @@ func (r *streamRun) deliver(op commitrequest.ConsumerDeliver) {
 		if expiryHeld() {
 			return
 		}
-		r.more = true
+		r.sched.More = true
 		r.expireDeliveries(c, maxConsumerChanges)
 		return
 	}
@@ -593,7 +593,7 @@ func (r *streamRun) deliverTenant(c *runConsumer, tenant keyspace.Tenant, limit 
 	plan := &ringPlan{}
 	for len(r.con.deliveries) < limit && c.meta.ShardDeliveringCount < r.c.cons.maxShardInflight {
 		if r.con.scanned >= r.c.cons.maxScan {
-			r.more = true
+			r.sched.More = true
 			break
 		}
 		res, nextSkip, ok := r.pick(c, tenant, c.skipOf(p))
@@ -602,7 +602,7 @@ func (r *streamRun) deliverTenant(c *runConsumer, tenant keyspace.Tenant, limit 
 		}
 		c.skips[p] = nextSkip
 		if res == paused {
-			r.more = true
+			r.sched.More = true
 			break
 		}
 		if res != picked {
@@ -610,7 +610,7 @@ func (r *streamRun) deliverTenant(c *runConsumer, tenant keyspace.Tenant, limit 
 		}
 	}
 	if len(r.con.deliveries) == limit && c.meta.ShardDeliveringCount < r.c.cons.maxShardInflight {
-		r.more = true
+		r.sched.More = true
 	}
 	c.plan = plan
 }
@@ -690,7 +690,7 @@ func (r *streamRun) deliverRing(c *runConsumer, limit int) {
 		v := q[i]
 		if visits++; visits > visitCap || r.con.scanned >= r.c.cons.maxScan {
 			nextCursor, hasCursor = tenantStartCursor(c.id, v.part), true
-			r.more = true
+			r.sched.More = true
 			break
 		}
 		tenant, err := streamkey.DecodeStreamTenantPart([]byte(v.part))
@@ -705,7 +705,7 @@ func (r *streamRun) deliverRing(c *runConsumer, limit int) {
 		c.skips[v.part] = nextSkip
 		if res == paused {
 			nextCursor, hasCursor = nextSkip, true
-			r.more = true
+			r.sched.More = true
 			break
 		}
 		if res == picked && defectOn(defectStarvesTenants) {
@@ -721,7 +721,7 @@ func (r *streamRun) deliverRing(c *runConsumer, limit int) {
 		}
 	}
 	if len(r.con.deliveries) == limit && c.meta.ShardDeliveringCount < shardCap {
-		r.more = true
+		r.sched.More = true
 	}
 	plan.cursor, plan.hasCursor = nextCursor, hasCursor
 	c.plan = plan
@@ -765,7 +765,7 @@ func (r *streamRun) deliverWalking(c *runConsumer, limit int) {
 		c.skips[midPart] = nextSkip
 		if res == paused {
 			pos, busy = nextSkip, true
-			r.more = true
+			r.sched.More = true
 		} else {
 			pos = tenantAfterCursor(c.id, midPart)
 		}
@@ -798,7 +798,7 @@ func (r *streamRun) deliverWalking(c *runConsumer, limit int) {
 			continue
 		}
 		if reads == walkReads || r.con.scanned >= r.c.cons.maxScan {
-			r.more = true
+			r.sched.More = true
 			break
 		}
 		w := kvcache.NewWindow(keyspace.Span{Start: pos, End: end})
@@ -818,7 +818,7 @@ func (r *streamRun) deliverWalking(c *runConsumer, limit int) {
 		for _, wt := range tenants {
 			if c.meta.ShardDeliveringCount >= shardCap || len(r.con.deliveries) == limit || r.con.scanned >= r.c.cons.maxScan {
 				next = wt.start
-				r.more = len(r.con.deliveries) == limit || r.con.scanned >= r.c.cons.maxScan
+				r.sched.More = len(r.con.deliveries) == limit || r.con.scanned >= r.c.cons.maxScan
 				break
 			}
 			res, nextSkip, ok := r.pick(c, wt.tenant, c.skipOf(wt.part))
@@ -829,7 +829,7 @@ func (r *streamRun) deliverWalking(c *runConsumer, limit int) {
 			c.skips[wt.part] = nextSkip
 			if res == paused {
 				next, busy = nextSkip, true
-				r.more = true
+				r.sched.More = true
 				break
 			}
 		}
@@ -864,13 +864,13 @@ func (r *streamRun) deliverWalking(c *runConsumer, limit int) {
 	}
 	switch {
 	case c.meta.ShardDeliveringCount >= shardCap:
-		r.more = false
+		r.sched.More = false
 	case len(r.con.deliveries) > 0 || len(dueParts) > 0:
-		r.more = true
+		r.sched.More = true
 	case round:
-		r.more = false
+		r.sched.More = false
 	default:
-		r.more = true
+		r.sched.More = true
 		plan.idle, plan.idleWrapped = idle, idleWrapped
 	}
 	c.plan = plan
@@ -1026,7 +1026,7 @@ func walkStep(id ids.ObjectID, entries []commitrequest.KeyValue, pos []byte, mor
 // it ends, so More is true: the next run of the operation goes on with the
 // walk, or with the operation on the loaded scheduler.
 func (r *streamRun) walkConsumer(c *runConsumer) {
-	r.more = true
+	r.sched.More = true
 	s := c.sched
 	group := consumerkey.ConsumerStateGroupSpan(c.id)
 	pos := s.walk
@@ -1037,7 +1037,7 @@ func (r *streamRun) walkConsumer(c *runConsumer) {
 	for reads := 0; ; reads++ {
 		if reads == walkReads {
 			res.next = pos
-			r.more = true
+			r.sched.More = true
 			break
 		}
 		w := kvcache.NewWindow(keyspace.Span{Start: pos, End: group.End})

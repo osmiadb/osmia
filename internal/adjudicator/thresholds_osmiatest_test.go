@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -84,13 +85,13 @@ func TestSmallThresholdsEvictAndReloadBitmapsAndCounters(t *testing.T) {
 	}
 
 	var chunkReads int
-	readChunk := func(_ context.Context, key []byte, from logentry.LSN) ([]byte, logentry.LSN, error) {
+	readChunk := func(_ context.Context, key []byte, from logentry.LSN) (opt.Val[[]byte], logentry.LSN, error) {
 		applyJournal()
 		if applied < from {
-			return nil, applied, fmt.Errorf("applied %d < floor %d", applied, from)
+			return opt.None[[]byte](), applied, fmt.Errorf("applied %d < floor %d", applied, from)
 		}
 		chunkReads++
-		return append([]byte(nil), store[string(key)]...), applied, nil
+		return valueAt(store, key), applied, nil
 	}
 
 	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: readChunk})

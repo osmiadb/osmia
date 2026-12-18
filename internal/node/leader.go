@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 )
 
@@ -197,13 +198,14 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 		ReadState:      stateReader(views),
 	}
 	if sh != n.meta {
-		c.Consumers = n.consumerSource(sh)
-		c.ConsumersReady = n.consumersReady(sh)
-		c.NextDue = func(at ids.EpochMicros) { n.noteTransition(sh, at) }
+		c.Consumers = opt.Some(adjudicator.ConsumersConfig{
+			Source:  n.consumerSource(sh),
+			Ready:   n.consumersReady(sh),
+			NextDue: func(at ids.EpochMicros) { n.noteTransition(sh, at) },
+		})
 	}
 	if sh == n.global {
-		c.MaxSharedDataBytes = n.o.MaxSharedDataBytes
-		c.SharedData = n.ref.sharedData
+		c.SharedData = opt.Some(adjudicator.SharedDataConfig{MaxBytes: n.o.MaxSharedDataBytes, Applied: n.ref.sharedData})
 	}
 	c.WaitApplied = views.Wait
 	c.Memory = n.memory

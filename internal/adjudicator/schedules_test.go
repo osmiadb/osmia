@@ -65,10 +65,11 @@ func (e *consumerEnv) firingOf(t *testing.T, s Consumer) streamkey.ScheduleState
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v == nil {
+	raw, found := v.Get()
+	if !found {
 		return streamkey.ScheduleState{}
 	}
-	st, err := streamkey.DecodeScheduleState(v)
+	st, err := streamkey.DecodeScheduleState(raw)
 	if err != nil {
 		t.Fatal(err)
 	}

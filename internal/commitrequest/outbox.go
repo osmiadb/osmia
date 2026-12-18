@@ -371,14 +371,3 @@ func (d TenantDrain) Undrained() (category string, count uint64, drained bool) {
 	}
 	return "", 0, true
 }
-
-func (OutboxEmit) isStreamOp()               {}
-func (OutboxDeliver) isStreamOp()            {}
-func (OutboxAck) isStreamOp()                {}
-func (OutboxRetireDedup) isStreamOp()        {}
-func (OutboxClearPendingRetire) isStreamOp() {}
-func (OutboxDiscard) isStreamOp()            {}
-func (OutboxDrop) isStreamOp()               {}
-func (OutboxRecordCutoff) isStreamOp()       {}
-func (OutboxSweep) isStreamOp()              {}
-func (TenantPurge) isStreamOp()              {}

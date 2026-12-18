@@ -617,7 +617,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 			t.Fatalf("cold-start ConsumerState.Loaded = true immediately after Lead, want false")
 		}
 
-		// Run transitions once: this must load inflight deadlines (Loaded == true, HasNextDue == true)
+		// Run transitions once: this must load inflight deadlines (Loaded, and a NextDue)
 		// and enforce c2's dead_letter_max_size immediately.
 		if err := n2.AdvanceTransitions(t.Context(), clock.Real{}.Now()); err != nil {
 			t.Fatal(err)
@@ -626,8 +626,8 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !stAfter.Loaded || !stAfter.HasNextDue {
-			t.Fatalf("after cold-start transition: ConsumerState = %+v, want Loaded && HasNextDue", stAfter)
+		if !stAfter.Loaded || !stAfter.NextDue.IsSome() {
+			t.Fatalf("after cold-start transition: ConsumerState = %+v, want Loaded and a NextDue", stAfter)
 		}
 
 		readMeta := func(id ids.ObjectID) consumerkey.ConsumerShardMeta {

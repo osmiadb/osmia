@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -561,14 +562,14 @@ func TestAWalkingSchedulerWaitsForTheStateMachineToApplyWrites(t *testing.T) {
 		}
 		return max(applied, to)
 	}
-	readPoint := func(_ context.Context, key []byte, from logentry.LSN) ([]byte, logentry.LSN, error) {
+	readPoint := func(_ context.Context, key []byte, from logentry.LSN) (opt.Val[[]byte], logentry.LSN, error) {
 		at := applyTo(from)
-		return bytes.Clone(kv[string(key)]), at, nil
+		return valueAt(kv, key), at, nil
 	}
 	e := &consumerEnv{streamEnv: &streamEnv{j: j, cs: newChunkStore(j), clk: clk}, set: set, ready: map[ids.ObjectID]int{}}
 	e.a = Start(Config{
 		Journal: j, Clock: clk, ReadChunk: readPoint, ReadState: lazyState(applyTo, kv),
-		Consumers:             func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil },
+		Consumers:             consumersOf(func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil }),
 		MaxConsumerSchedBytes: 4096,
 	})
 	var ops []commitrequest.StreamOp
@@ -633,12 +634,12 @@ func TestAWalkingSchedulerWaitsForTheStateMachineToApplyWrites(t *testing.T) {
 	e2 := &consumerEnv{streamEnv: &streamEnv{j: j2, cs: newChunkStore(j2), clk: clk}, set: newTestSet(), ready: map[ids.ObjectID]int{}}
 	e2.a = Start(Config{
 		Journal: j2, Clock: clk,
-		ReadChunk: func(_ context.Context, key []byte, from logentry.LSN) ([]byte, logentry.LSN, error) {
+		ReadChunk: func(_ context.Context, key []byte, from logentry.LSN) (opt.Val[[]byte], logentry.LSN, error) {
 			at := applyTo2(from)
-			return bytes.Clone(kv2[string(key)]), at, nil
+			return valueAt(kv2, key), at, nil
 		},
 		ReadState: lazyState(applyTo2, kv2),
-		Consumers: func(context.Context, logentry.LSN) (ConsumerSet, error) { return e2.set, nil },
+		Consumers: consumersOf(func(context.Context, logentry.LSN) (ConsumerSet, error) { return e2.set, nil }),
 	})
 	for i := range 5 {
 		e2.mustCommit(t, e2.event(1, fmt.Sprintf("early-%d", i), ""))
@@ -668,7 +669,7 @@ type lazyRead struct {
 
 func (r lazyRead) LSN() logentry.LSN { return r.at }
 
-func (r lazyRead) Get(key []byte) ([]byte, error) { return bytes.Clone(r.kv[string(key)]), nil }
+func (r lazyRead) Get(key []byte) (opt.Val[[]byte], error) { return valueAt(r.kv, key), nil }
 
 func (r lazyRead) Scan(lower, upper []byte, limit int) ([]commitrequest.KeyValue, error) {
 	var ks []string

@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/testkit/choice"
 	"github.com/osmiadb/osmia/internal/testkit/leakcheck"
@@ -62,6 +63,14 @@ func (s state) rangeKeys(sp keyspace.Span, n int) []commitrequest.KeyValue {
 	return out
 }
 
+// sameValue reports whether a and b both hold no value, or both hold the
+// same bytes: an empty value is not the absence of a value.
+func sameValue(a, b opt.Val[[]byte]) bool {
+	av, aok := a.Get()
+	bv, bok := b.Get()
+	return aok == bok && bytes.Equal(av, bv)
+}
+
 func sameEntries(a, b []commitrequest.KeyValue) bool {
 	return slices.EqualFunc(a, b, func(x, y commitrequest.KeyValue) bool {
 		return bytes.Equal(x.Key, y.Key) && bytes.Equal(x.Value, y.Value)
@@ -82,7 +91,7 @@ type want struct {
 type read struct {
 	w        want
 	at       logentry.LSN
-	value    []byte
+	value    opt.Val[[]byte]
 	entries  []commitrequest.KeyValue
 	complete bool
 }
@@ -129,7 +138,7 @@ func (m *cacheModel) readAt(w want, at logentry.LSN) read {
 		return r
 	}
 	if v, ok := s[w.key]; ok {
-		r.value = []byte(v)
+		r.value = opt.Some([]byte(v))
 	}
 	return r
 }
@@ -171,14 +180,14 @@ func (m *cacheModel) finish(r read) error {
 		return nil
 	}
 	now := m.readAt(r.w, m.last())
-	if !bytes.Equal(now.value, r.value) || !sameEntries(now.entries, r.entries) || now.complete != r.complete {
+	if !sameValue(now.value, r.value) || !sameEntries(now.entries, r.entries) || now.complete != r.complete {
 		return fmt.Errorf("fresh read of %q at %d differs from the last state %d", r.w.id, r.at, m.last())
 	}
 	before := len(m.c.items)
 	if r.w.win {
 		m.c.PutWindow(r.w.span, r.entries, r.complete, r.at, r.w.loose)
 	} else {
-		m.c.PutPoint([]byte(r.w.key), r.value, r.at)
+		m.c.putValue([]byte(r.w.key), r.value, r.at)
 	}
 	m.cov.fills++
 	if m.c.Get(r.w.id) == nil {
@@ -230,9 +239,13 @@ func (m *cacheModel) commit() {
 	diff := map[string]write{}
 	m.src.Repeat("write", 4, func(int) {
 		k := choice.Pick(m.src, modelKeys)
-		if m.src.IntN(3) == 0 {
+		switch m.src.IntN(4) {
+		case 0:
 			diff[k] = write{del: true}
-		} else {
+		case 1:
+			// An empty value is a value: the key exists.
+			diff[k] = write{}
+		default:
 			diff[k] = write{value: fmt.Sprintf("v%d", lsn)}
 		}
 	})
@@ -270,27 +283,36 @@ func (m *cacheModel) commit() {
 			next[k] = d.value
 		}
 	}
-	looseBefore := len(m.c.loose)
-	itemsBefore := len(m.c.items)
-	m.c.Invalidate(lsn, ranges)
-	m.cov.invalidated += itemsBefore - len(m.c.items)
-	m.c.DropLoose(lsn, written, ranges)
-	m.cov.looseDrops += looseBefore - len(m.c.loose)
+	e := Commit{LSN: lsn, Ranges: ranges, Windows: windows}
 	for _, k := range written {
-		var v []byte
+		v := opt.None[[]byte]()
 		if d := diff[k]; !d.del {
-			v = []byte(d.value)
+			v = opt.Some([]byte(d.value))
 		}
-		m.c.PutPoint([]byte(k), v, lsn)
+		e.Points = append(e.Points, Point{Key: []byte(k), Value: v})
+	}
+	before := maps.Clone(m.c.items)
+	known := map[string]bool{}
+	for _, w := range windows {
+		it := m.c.items[w.ID()]
+		known[w.ID()] = it != nil && it.known
+	}
+	m.c.ApplyCommit(e)
+	for id, it := range before {
+		if m.c.items[id] != nil {
+			continue
+		}
+		if it.loose {
+			m.cov.looseDrops++
+		} else {
+			m.cov.invalidated++
+		}
 	}
 	for _, w := range windows {
-		_, known := m.c.items[w.ID()]
-		known = known && m.c.items[w.ID()].known
-		m.c.Replay(w, lsn)
 		if len(w.log) == 0 {
 			continue
 		}
-		if it := m.c.Get(w.ID()); it != nil && it.known && known {
+		if it := m.c.Get(w.ID()); it != nil && it.known && known[w.ID()] {
 			m.cov.knownReplays++
 		} else if it != nil {
 			m.cov.markerReplays++
@@ -305,7 +327,7 @@ func (m *cacheModel) agree(w want, from logentry.LSN) bool {
 	last := m.readAt(w, m.last())
 	for lsn := from; lsn < m.last(); lsn++ {
 		r := m.readAt(w, lsn)
-		if !bytes.Equal(r.value, last.value) || !sameEntries(r.entries, last.entries) {
+		if !sameValue(r.value, last.value) || !sameEntries(r.entries, last.entries) {
 			return false
 		}
 	}
@@ -354,8 +376,8 @@ func (m *cacheModel) check() error {
 		}
 		now := m.readAt(w, m.last())
 		switch {
-		case !it.window && !bytes.Equal(it.value, now.value):
-			return fmt.Errorf("point %q holds %q, the state %q", it.key, it.value, now.value)
+		case !it.window && !sameValue(it.value, now.value):
+			return fmt.Errorf("point %q holds %v, the state %v", it.key, it.value, now.value)
 		case it.window && it.known && !sameEntries(it.entries, now.entries):
 			return fmt.Errorf("window %q holds %d keys that the state does not", it.id, len(it.entries))
 		}
@@ -503,7 +525,7 @@ func TestItemBytes(t *testing.T) {
 	if c.Bytes() != point+window {
 		t.Fatalf("Bytes = %d, want %d + %d", c.Bytes(), point, window)
 	}
-	c.Invalidate(4, []commitrequest.Range{commitrequest.Point([]byte("b"))})
+	c.ApplyCommit(Commit{LSN: 4, Ranges: []commitrequest.Range{commitrequest.Point([]byte("b"))}})
 	if c.Bytes() != point || c.Get(WindowID(sp)) != nil || c.Floor(false) != 4 {
 		t.Fatalf("after the invalidation of the window: Bytes = %d, floor %d", c.Bytes(), c.Floor(false))
 	}
@@ -536,7 +558,7 @@ func TestPutEvictsTheLeastRecentlyUsed(t *testing.T) {
 	}
 }
 
-// Replay applies the changes of a run to a known window: a key after the
+// ApplyCommit replays the changes of a run to a known window: a key after the
 // last key of a window that is not complete stays out of it, and a
 // truncation makes it complete. A window that the cache does not know gets a
 // marker of the LSN of its change.
@@ -571,29 +593,29 @@ func TestReplay(t *testing.T) {
 		old := slices.Clone(c.entries)
 		w := NewWindow(sp)
 		c.change(w)
-		cache.Replay(w, 3)
+		cache.ApplyCommit(Commit{LSN: 3, Windows: []*Window{w}})
 		it := cache.Get(w.ID())
 		if it == nil || !it.known || it.LSN() != 3 || it.Complete() != c.wantDone || !sameEntries(it.Entries(), c.want) {
 			t.Errorf("%s: replayed window = %+v", c.name, it)
 		}
 		if !sameEntries(c.entries, old) {
-			t.Errorf("%s: Replay changed the entries of the old item to %q", c.name, c.entries)
+			t.Errorf("%s: the replay changed the entries of the old item to %q", c.name, c.entries)
 		}
 	}
 	cache := New(1, 1<<20)
 	w := NewWindow(sp)
-	cache.Replay(w, 3)
+	cache.ApplyCommit(Commit{LSN: 3, Windows: []*Window{w}})
 	if cache.Get(w.ID()) != nil {
-		t.Fatal("Replay of a window with no change holds an item")
+		t.Fatal("the replay of a window with no change holds an item")
 	}
 	w.Remove([]byte("b"))
-	cache.Replay(w, 3)
+	cache.ApplyCommit(Commit{LSN: 3, Windows: []*Window{w}})
 	if it := cache.Get(w.ID()); it == nil || it.known || it.Holds(0) || it.LSN() != 3 {
-		t.Fatalf("Replay of an unknown window = %+v, want a marker at 3", it)
+		t.Fatalf("the replay of an unknown window = %+v, want a marker at 3", it)
 	}
 }
 
-// DropLoose drops the loose windows that a written key or range falls in,
+// dropLoose drops the loose windows that a written key or range falls in,
 // and raises the loose floor, and leaves the floor where it is when it drops
 // nothing.
 func TestDropLoose(t *testing.T) {
@@ -602,15 +624,15 @@ func TestDropLoose(t *testing.T) {
 	c.PutWindow(span("f", "h"), nil, true, 2, true)
 	c.PutWindow(span("b", "d"), nil, true, 2, true)
 	c.PutWindow(span("j", "l"), nil, true, 2, false)
-	c.DropLoose(3, nil, nil)
+	c.dropLoose(3, nil, nil)
 	if c.Floor(true) != 1 || len(c.loose) != 2 {
 		t.Fatalf("DropLoose of nothing: loose floor %d, %d loose windows", c.Floor(true), len(c.loose))
 	}
-	c.DropLoose(4, []string{"a", "e", "k"}, nil)
+	c.dropLoose(4, []string{"a", "e", "k"}, nil)
 	if c.Floor(true) != 4 || c.Floor(false) != 1 || len(c.loose) != 2 || c.Get(WindowID(span("j", "l"))) == nil {
 		t.Fatalf("DropLoose of keys outside: floors %d/%d, %d loose windows", c.Floor(false), c.Floor(true), len(c.loose))
 	}
-	c.DropLoose(5, []string{"c"}, []commitrequest.Range{{Lower: []byte("g"), Upper: []byte("i")}})
+	c.dropLoose(5, []string{"c"}, []commitrequest.Range{{Lower: []byte("g"), Upper: []byte("i")}})
 	if len(c.loose) != 0 || len(c.items) != 1 || c.Floor(false) != 5 {
 		t.Fatalf("DropLoose of keys inside: %d loose windows, %d items, floor %d", len(c.loose), len(c.items), c.Floor(false))
 	}

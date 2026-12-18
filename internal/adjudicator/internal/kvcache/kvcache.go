@@ -4,11 +4,12 @@
 //
 // # Items
 //
-// An item of a Cache is a point, the value of one key (nil for a key that
-// does not exist), or a window, the first keys of a range. A window that is
-// not known holds no keys: it only says when the range last changed. Each
-// item has the LSN of the state that it holds, and an ID: PointID of its key,
-// or WindowID of its range.
+// An item of a Cache is a point, the value of one key, or a window, the
+// first keys of a range. A point of a key that does not exist holds no
+// value, which is not an empty value: a key can exist with 0 bytes. A
+// window that is not known holds no keys: it only says when the range last
+// changed. Each item has the LSN of the state that it holds, and an ID:
+// PointID of its key, or WindowID of its range.
 //
 // # Freshness
 //
@@ -25,13 +26,13 @@
 // and at the LSN of the item of the key or the range or after it. A read
 // that is not fresh is read again from a later state.
 //
-// The invariant holds when the caller commits each entry in this order:
-// Invalidate with the ranges that the entry writes, DropLoose with the keys
-// and the ranges that it writes, PutPoint with the new value of each key
-// that it writes, and Replay with each Window that records its changes of a
-// range. Invalidate may leave out a key that the entry writes when PutPoint
-// gives its new value, and the Replay of a Window records its change in each
-// window that is not loose and covers it.
+// The invariant holds when the caller gives each entry to ApplyCommit, which
+// drops each item in a range that the entry writes, drops each loose window
+// that a key or a range of the entry falls in, holds the new value of each
+// key that the entry writes, and replays each Window that records a change
+// of a range, in this order. The Ranges of a Commit may leave out a key of
+// its Points, and the Window of a change of a range records the change in
+// each window that is not loose and covers it.
 //
 // # Memory
 //
@@ -39,8 +40,11 @@
 // its keys and values, and the size of each entry of a window. Bytes is the
 // sum over the items that it holds, and stays at maxBytes or below. A Put
 // lets go of the least recently used items until the cache fits, and holds
-// no item larger than maxBytes. Letting go of an item raises the floor to
-// its LSN, so that the states from the floor still agree on what it held.
+// no item larger than maxBytes. A Cache that Share gave a pool of the budget
+// of the node holds Bytes in its Account, and a put lets go of the least
+// recently used items while the pool is over its limit too. Letting go of
+// an item raises the floor to its LSN, so that the states from the floor
+// still agree on what it held.
 //
 // The cache uses no clock and no randomness, and walks its items in the
 // order of its list or of their IDs, never in the order of a map. A Cache is
@@ -58,6 +62,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
 )
 
@@ -81,7 +86,7 @@ type Item struct {
 	// end is the end of the range of a window.
 	key, end []byte
 	window   bool
-	value    []byte
+	value    opt.Val[[]byte]
 	known    bool
 	entries  []commitrequest.KeyValue
 	complete bool
@@ -92,9 +97,9 @@ type Item struct {
 	next     *Item
 }
 
-// Value returns the value of the key of a point, or nil when the key does
-// not exist.
-func (it *Item) Value() []byte { return it.value }
+// Value returns the value of the key of a point, which holds no value when
+// the key does not exist.
+func (it *Item) Value() opt.Val[[]byte] { return it.value }
 
 // Entries returns the first keys of the range of a known window, in the
 // order of the keys. The caller does not change them.
@@ -113,7 +118,8 @@ func (it *Item) Holds(n int) bool {
 }
 
 func (it *Item) sizeOf() int64 {
-	n := sizeOfItem + int64(len(it.id)+len(it.key)+len(it.end)+len(it.value))
+	value, _ := it.value.Get()
+	n := sizeOfItem + int64(len(it.id)+len(it.key)+len(it.end)+len(value))
 	for _, e := range it.entries {
 		n += sizeOfEntry + int64(len(e.Key)+len(e.Value))
 	}
@@ -131,12 +137,18 @@ type Cache struct {
 	floor      logentry.LSN
 	looseFloor logentry.LSN
 	// loose holds the loose windows: the ranges that no run replays, which
-	// DropLoose drops when an entry writes into them.
+	// ApplyCommit drops when an entry writes into them.
 	loose map[string]*Item
-	// mem holds bytes in a pool of the budget of the node, and a put lets
-	// go of items while the pool is over its limit too, or is nil.
-	mem  *memlimit.Account
+	// shared is the pool of the budget of the node that holds the bytes of
+	// the cache, when Share gave one.
+	shared opt.Val[sharedPool]
+}
+
+// sharedPool is a pool of the budget of the node, and the Account in it
+// that holds the bytes of a Cache.
+type sharedPool struct {
 	pool *memlimit.Class
+	mem  *memlimit.Account
 }
 
 // New returns an empty Cache whose floor is floor, bounded at maxBytes.
@@ -149,8 +161,24 @@ func New(floor logentry.LSN, maxBytes int64) *Cache {
 // used items while the pool is over its limit, down to the item that it
 // puts.
 func (c *Cache) Share(pool *memlimit.Class, mem *memlimit.Account) {
-	c.pool, c.mem = pool, mem
+	c.shared = opt.Some(sharedPool{pool: pool, mem: mem})
 	mem.Set(c.bytes)
+}
+
+// account adds delta to the bytes of the items that c holds, and to its
+// Account in the pool of the node when it has one.
+func (c *Cache) account(delta int64) {
+	c.bytes += delta
+	if s, ok := c.shared.Get(); ok {
+		s.mem.Set(c.bytes)
+	}
+}
+
+// poolOver reports whether the pool of the node that holds the bytes of c,
+// when it has one, is over its limit.
+func (c *Cache) poolOver() bool {
+	s, ok := c.shared.Get()
+	return ok && s.pool.Over()
 }
 
 // Bytes returns the bytes of the items that c holds.
@@ -184,9 +212,20 @@ func (c *Cache) Fresh(id string, at logentry.LSN, loose bool) bool {
 	return at >= c.Floor(loose) && (it == nil || it.lsn <= at)
 }
 
-// PutPoint holds value, or nil for a key that does not exist, as the value of
-// key in the state at lsn.
+// PutPoint holds value as the value of key in the state at lsn. An empty
+// value is a value: the key exists.
 func (c *Cache) PutPoint(key, value []byte, lsn logentry.LSN) {
+	c.putValue(key, opt.Some(value), lsn)
+}
+
+// PutAbsent holds that key does not exist in the state at lsn.
+func (c *Cache) PutAbsent(key []byte, lsn logentry.LSN) {
+	c.putValue(key, opt.None[[]byte](), lsn)
+}
+
+// putValue holds value as the value of key in the state at lsn: PutPoint
+// with a value, and PutAbsent with none.
+func (c *Cache) putValue(key []byte, value opt.Val[[]byte], lsn logentry.LSN) {
 	c.put(&Item{id: PointID(key), key: key, value: value, lsn: lsn})
 }
 
@@ -227,8 +266,7 @@ func (c *Cache) drop(it *Item) {
 	c.unlink(it)
 	delete(c.items, it.id)
 	delete(c.loose, it.id)
-	c.bytes -= it.size
-	c.mem.Set(c.bytes)
+	c.account(-it.size)
 	c.floor = max(c.floor, it.lsn)
 }
 
@@ -240,8 +278,7 @@ func (c *Cache) put(it *Item) {
 		c.unlink(old)
 		delete(c.items, old.id)
 		delete(c.loose, old.id)
-		c.bytes -= old.size
-		c.mem.Set(c.bytes)
+		c.account(-old.size)
 	}
 	it.size = it.sizeOf()
 	if it.size > c.maxBytes {
@@ -253,17 +290,60 @@ func (c *Cache) put(it *Item) {
 		c.loose[it.id] = it
 	}
 	c.pushFront(it)
-	c.bytes += it.size
-	c.mem.Set(c.bytes)
-	for c.bytes > c.maxBytes || (c.tail != it && c.pool.Over()) {
+	c.account(it.size)
+	for c.bytes > c.maxBytes || (c.tail != it && c.poolOver()) {
 		c.drop(c.tail)
 	}
 }
 
-// Invalidate drops each item whose key or range one of ranges holds, and
+// Commit is what an entry changes in the state of the keys and the ranges of
+// a Cache.
+type Commit struct {
+	// LSN is the LSN of the entry.
+	LSN logentry.LSN
+	// Ranges are the ranges that the entry writes. They may leave out a key
+	// of Points.
+	Ranges []commitrequest.Range
+	// Points are the keys that the entry writes, each with its value after
+	// the entry, in the order in which the entry writes them.
+	Points []Point
+	// Windows record the changes of the entry to the ranges that the runs
+	// replay.
+	Windows []*Window
+}
+
+// Point is a key that an entry writes, and its value after the entry, which
+// holds no value when the entry deletes the key.
+type Point struct {
+	Key   []byte
+	Value opt.Val[[]byte]
+}
+
+// ApplyCommit records the entry e in c, as the package documentation says:
+// it drops each item in a range that e writes, drops each loose window that
+// a key or a range of e falls in, holds the value of each key of e, and
+// replays each Window of e. It appends to neither e.Ranges nor e.Points, so
+// their spare capacity stays as the caller left it.
+func (c *Cache) ApplyCommit(e Commit) {
+	c.invalidate(e.LSN, e.Ranges)
+	written := make([]string, 0, len(e.Points))
+	for _, p := range e.Points {
+		written = append(written, string(p.Key))
+	}
+	slices.Sort(written)
+	c.dropLoose(e.LSN, slices.Compact(written), e.Ranges)
+	for _, p := range e.Points {
+		c.putValue(p.Key, p.Value, e.LSN)
+	}
+	for _, w := range e.Windows {
+		c.replay(w, e.LSN)
+	}
+}
+
+// invalidate drops each item whose key or range one of ranges holds, and
 // raises the floor to lsn, the LSN of the entry that writes ranges. It does
 // nothing when ranges is empty.
-func (c *Cache) Invalidate(lsn logentry.LSN, ranges []commitrequest.Range) {
+func (c *Cache) invalidate(lsn logentry.LSN, ranges []commitrequest.Range) {
 	if len(ranges) == 0 {
 		return
 	}
@@ -284,11 +364,11 @@ func (c *Cache) Invalidate(lsn logentry.LSN, ranges []commitrequest.Range) {
 	c.floor = max(c.floor, lsn)
 }
 
-// DropLoose drops each loose window that a key of written, which is in
+// dropLoose drops each loose window that a key of written, which is in
 // increasing order, or a range of ranges falls in, and raises the loose
 // floor to lsn, the LSN of the entry that writes them. It does nothing when
 // the entry writes nothing.
-func (c *Cache) DropLoose(lsn logentry.LSN, written []string, ranges []commitrequest.Range) {
+func (c *Cache) dropLoose(lsn logentry.LSN, written []string, ranges []commitrequest.Range) {
 	if len(written) == 0 && len(ranges) == 0 {
 		return
 	}
@@ -310,10 +390,10 @@ func (c *Cache) DropLoose(lsn logentry.LSN, written []string, ranges []commitreq
 	}
 }
 
-// Replay applies the changes of w to its range at lsn, the LSN of the entry
+// replay applies the changes of w to its range at lsn, the LSN of the entry
 // that writes them: to the keys of its window when c knows them, and to the
 // LSN of its last change otherwise. It does nothing when w did not change.
-func (c *Cache) Replay(w *Window, lsn logentry.LSN) {
+func (c *Cache) replay(w *Window, lsn logentry.LSN) {
 	if len(w.log) == 0 {
 		return
 	}

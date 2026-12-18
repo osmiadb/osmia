@@ -311,7 +311,7 @@ func (cs *consumers) adopt(set ConsumerSet) {
 			continue
 		}
 		s := cs.scheds[id]
-		if prev.HasDeadLetterMaxSizePerTenant != c.HasDeadLetterMaxSizePerTenant || prev.DeadLetterMaxSizePerTenant != c.DeadLetterMaxSizePerTenant {
+		if prev.DeadLetterMaxSizePerTenant != c.DeadLetterMaxSizePerTenant {
 			cs.setBytes(s, &s.dlqWalk, nil)
 			s.dlqWalkLimit = 0
 		}

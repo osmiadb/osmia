@@ -83,14 +83,10 @@ type chunkStateRead struct {
 
 func (r *chunkStateRead) LSN() logentry.LSN { return r.at }
 
-func (r *chunkStateRead) Get(key []byte) ([]byte, error) {
+func (r *chunkStateRead) Get(key []byte) (opt.Val[[]byte], error) {
 	cs := r.cs
 	cs.reads = append(cs.reads, chunkRead{key: string(key), from: r.from})
-	v, ok := cs.chunks[string(key)]
-	if !ok {
-		return nil, nil
-	}
-	return bytes.Clone(v), nil
+	return valueAt(cs.chunks, key), nil
 }
 
 func (r *chunkStateRead) Scan(lower, upper []byte, limit int) ([]commitrequest.KeyValue, error) {
@@ -335,7 +331,7 @@ func (m streamModel) apply(ops []commitrequest.StreamOp, now int64) modelEffect 
 	var fx modelEffect
 	var seen []logentry.StreamID
 	for _, op := range ops {
-		id := opStream(op)
+		id, _ := op.StreamID()
 		if slices.Contains(seen, id) {
 			continue
 		}
@@ -556,7 +552,12 @@ func (e *streamEnv) check(t *testing.T, m streamModel) {
 		if n != s.end {
 			t.Fatalf("stream %d has %d events in the Stream layer, want %d", id, n, s.end)
 		}
-		if end, _ := decodeStreamEnd(e.cs.chunks[string(streamkey.StreamEndKey(id))]); end != s.end {
+		value, found := e.cs.chunks[string(streamkey.StreamEndKey(id))]
+		v := opt.None[[]byte]()
+		if found {
+			v = opt.Some(value)
+		}
+		if end, _ := decodeStreamEnd(v); end != s.end {
 			t.Fatalf("stream %d has the end %d, want %d", id, end, s.end)
 		}
 		for _, p := range s.deleted {
@@ -1713,3 +1714,22 @@ func TestAStreamTransitionGivesTheTimeOfTheNextOne(t *testing.T) {
 
 // testTenantType is the tenant type ID of the tenants of the tests.
 const testTenantType = 1
+
+// valueAt returns a copy of the value of key in kv, which holds no value when
+// kv has no key.
+func valueAt(kv map[string][]byte, key []byte) opt.Val[[]byte] {
+	v, ok := kv[string(key)]
+	if !ok {
+		return opt.None[[]byte]()
+	}
+	return opt.Some(bytes.Clone(v))
+}
+
+// nonEmpty returns v as a value, and no value when v is empty: the value of
+// a chunk that a model holds as nil when no key holds it.
+func nonEmpty(v []byte) opt.Val[[]byte] {
+	if len(v) == 0 {
+		return opt.None[[]byte]()
+	}
+	return opt.Some(bytes.Clone(v))
+}

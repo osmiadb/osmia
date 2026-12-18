@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -154,7 +155,7 @@ func fenceRef(key string) (string, error) {
 	if !has {
 		return "", fmt.Errorf("the tenant_fence key %x has no tenant", key)
 	}
-	return sqlmodel.TenantRef(tn.TypeID(), id), nil
+	return sqlmodel.TenantRef(uint64(tn.TypeID()), id), nil
 }
 
 // groupRef returns the tenant ref of the tenant tn of the keys, or "" for
@@ -164,7 +165,7 @@ func groupRef(tn keyspace.Tenant) string {
 	if !has {
 		return ""
 	}
-	return sqlmodel.TenantRef(tn.TypeID(), id)
+	return sqlmodel.TenantRef(uint64(tn.TypeID()), id)
 }
 
 // fenceBlocks reports whether the tenant tn takes no delivery in the entry
@@ -447,7 +448,7 @@ func (c *TxChecker) claimFenceWrite(lsn logentry.LSN, ref string, old, next *key
 // that operation i can read, from lower to upper.
 func (c *TxChecker) tenantWindow(i int, done []int, ref string) (lower, upper logentry.LSN) {
 	if c.multiShard {
-		return c.shardWindow(i, done, sqlmodel.ShardOfTenant(shardmap.Default(), ref))
+		return c.shardWindow(i, done, ids.ShardID(sqlmodel.ShardOfTenant(shardmap.Default(), ref)))
 	}
 	lower, upper, _ = c.window(i, done)
 	return lower, upper

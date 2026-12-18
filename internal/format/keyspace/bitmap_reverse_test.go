@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 )
 
@@ -41,7 +42,7 @@ func TestTheReversePrefixAndTheSpanOfRowsHoldTheReverseKeys(t *testing.T) {
 			t.Fatalf("the reverse span starts at %x, want the reverse prefix %x", whole.Start, prefix)
 		}
 		key := func(rowID uint64) []byte {
-			k, err := keyspace.BitmapReverseKey(7, 3, tn, rowID)
+			k, err := keyspace.BitmapReverseKey(7, 3, tn, ids.RowID(rowID))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -49,7 +50,7 @@ func TestTheReversePrefixAndTheSpanOfRowsHoldTheReverseKeys(t *testing.T) {
 		}
 		for i, lo := range reverseRowIDs {
 			for _, hi := range reverseRowIDs[i:] {
-				span := keyspace.BitmapReverseRowSpan(prefix, lo, hi)
+				span := keyspace.BitmapReverseRowSpan(prefix, ids.RowID(lo), ids.RowID(hi))
 				for _, r := range reverseRowIDs {
 					k := key(r)
 					if got, want := span.Contains(k), r >= lo && r <= hi; got != want {
@@ -80,9 +81,9 @@ func TestTheReversePrefixAndTheSpanOfRowsHoldTheReverseKeys(t *testing.T) {
 // after it.
 func TestTheSuffixOfAReverseKeyDecodesToItsRowID(t *testing.T) {
 	for _, r := range reverseRowIDs {
-		suffix := keyspace.BitmapReverseRowSpan(nil, r, r).Start
+		suffix := keyspace.BitmapReverseRowSpan(nil, ids.RowID(r), ids.RowID(r)).Start
 		got, ok := keyspace.DecodeBitmapReverseSuffix(suffix)
-		if !ok || got != r {
+		if !ok || got != ids.RowID(r) {
 			t.Fatalf("the suffix %x decodes to (%d, %t), want (%d, true)", suffix, got, ok, r)
 		}
 		if _, ok := keyspace.DecodeBitmapReverseSuffix(append(bytes.Clone(suffix), 0)); ok {
@@ -115,7 +116,7 @@ func TestTheRowsOfARangeOfBytesAreExact(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := func(r uint64) []byte { return keyspace.BitmapReverseRowSpan(prefix, r, r).Start }
+	key := func(r uint64) []byte { return keyspace.BitmapReverseRowSpan(prefix, ids.RowID(r), ids.RowID(r)).Start }
 	rng := rand.New(rand.NewPCG(1519, 1))
 	rows := append([]uint64(nil), reverseRowIDs...)
 	for range 40 {
@@ -139,18 +140,18 @@ func TestTheRowsOfARangeOfBytesAreExact(t *testing.T) {
 				// The rows from lo to hi are in the range, and the rows
 				// next to them are not. The order of the keys is the order
 				// of the row IDs, so no other row is in it.
-				if !in(key(lo), lower, upper) || !in(key(hi), lower, upper) || lo > hi {
+				if !in(key(uint64(lo)), lower, upper) || !in(key(uint64(hi)), lower, upper) || lo > hi {
 					t.Fatalf("the range %x to %x gives the rows %d to %d, whose keys are not all in it", lower, upper, lo, hi)
 				}
-				if lo > 0 && in(key(lo-1), lower, upper) {
+				if lo > 0 && in(key(uint64(lo-1)), lower, upper) {
 					t.Fatalf("the range %x to %x holds the row %d before the first row %d that it gives", lower, upper, lo-1, lo)
 				}
-				if hi < math.MaxUint64 && in(key(hi+1), lower, upper) {
+				if hi < math.MaxUint64 && in(key(uint64(hi+1)), lower, upper) {
 					t.Fatalf("the range %x to %x holds the row %d after the last row %d that it gives", lower, upper, hi+1, hi)
 				}
 			}
 			for _, r := range rows {
-				if got, want := ok && r >= lo && r <= hi, in(key(r), lower, upper); got != want {
+				if got, want := ok && ids.RowID(r) >= lo && ids.RowID(r) <= hi, in(key(r), lower, upper); got != want {
 					t.Fatalf("the range %x to %x gives (%d, %d, %t), and holds the row %d: %t", lower, upper, lo, hi, ok, r, want)
 				}
 			}

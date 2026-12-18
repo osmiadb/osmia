@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -129,7 +130,7 @@ func tableIDOf(t *testing.T, commits []history.Commit, name string) catalog.Obje
 // the table name, after the commits.
 func tenantRowKey(t *testing.T, commits []history.Commit, name, tn string, k int64) []byte {
 	t.Helper()
-	key, err := keyspace.TableRowKey(uint64(tableIDOf(t, commits, name)), keyspace.ForTenant(sqlmodel.TenantType, tn), []keyspace.Value{keyspace.Int64(k)})
+	key, err := keyspace.TableRowKey(tableIDOf(t, commits, name), keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn), []keyspace.Value{keyspace.Int64(k)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -327,7 +328,7 @@ func TestCheckTransactionsReportsNothingForAReadThatCanPrecedeThePurge(t *testin
 
 func TestCheckTransactionsReportsAPurgeThatTheEntryDoesNotDo(t *testing.T) {
 	ops, commits, _, _ := tenantScript(t)
-	span, err := keyspace.TableRowSpan(uint64(tableIDOf(t, commits, "tn0")), keyspace.ForTenant(sqlmodel.TenantType, tenantA).Scope())
+	span, err := keyspace.TableRowSpan(tableIDOf(t, commits, "tn0"), keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tenantA).Scope())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -371,8 +372,8 @@ func TestCheckRemovedKeysReportsRowIDKeysLeftByPurge(t *testing.T) {
 	state := check.State{LSN: commits[len(commits)-1].LSN}
 	ins := commits[commitOf(t, commits, 2)]
 	purgeLSN := commits[commitOf(t, commits, 3)].LSN
-	tid := uint64(tableIDOf(t, commits, check.TbmTable))
-	kt := keyspace.ForTenant(sqlmodel.TenantType, tenantA)
+	tid := tableIDOf(t, commits, check.TbmTable)
+	kt := keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tenantA)
 	mapSpan, err := keyspace.RowIdMapSpan(tid, kt.Scope())
 	if err != nil {
 		t.Fatal(err)

@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
@@ -232,7 +233,7 @@ func TestCheckServerCrashShardCacheEquivalenceAndRaceSafety(t *testing.T) {
 		})
 		_ = clProbe.Close()
 		for _, fe := range probeFrames {
-			if int(fe.LSN) >= 1 && int(fe.LSN) <= len(sc.commitsByShard[fe.ShardID]) {
+			if int(fe.LSN) >= 1 && int(fe.LSN) <= len(sc.commitsByShard[ids.ShardID(fe.ShardID)]) {
 				targetFE = fe
 				lastB = probe
 				foundTarget = true
@@ -244,19 +245,19 @@ func TestCheckServerCrashShardCacheEquivalenceAndRaceSafety(t *testing.T) {
 		t.Fatal("expected at least one recovered WAL frame in scenario")
 	}
 	badSID := targetFE.ShardID
-	badIdx := slices.Index(sc.shardIDs, badSID)
+	badIdx := slices.Index(sc.shardIDs, ids.ShardID(badSID))
 	if badIdx < 0 {
 		t.Fatalf("shard %q not in shardIDs", badSID)
 	}
-	badCommitsByShard := make(map[string][]history.Commit, len(sc.commitsByShard))
+	badCommitsByShard := make(map[ids.ShardID][]history.Commit, len(sc.commitsByShard))
 	for sid, cs := range sc.commitsByShard {
 		badCommitsByShard[sid] = cs
 	}
-	corrupted := slices.Clone(sc.commitsByShard[badSID])
+	corrupted := slices.Clone(sc.commitsByShard[ids.ShardID(badSID)])
 	corruptedData := slices.Clone(corrupted[targetFE.LSN-1].Data)
 	corruptedData[0] ^= 0xff
 	corrupted[targetFE.LSN-1].Data = corruptedData
-	badCommitsByShard[badSID] = corrupted
+	badCommitsByShard[ids.ShardID(badSID)] = corrupted
 
 	sh4Cached := &serverScenario{
 		disk:              sc.disk,
@@ -335,10 +336,10 @@ func TestCheckServerCrashShardCacheEquivalenceAndRaceSafety(t *testing.T) {
 	stopSc := &serverScenario{
 		disk:              stopRec,
 		rec:               &recorder{},
-		commitsByShard:    map[string][]history.Commit{},
+		commitsByShard:    map[ids.ShardID][]history.Commit{},
 		shardIDs:          sc.shardIDs,
-		replaysByShard:    map[string][]check.Replay{},
-		leaderTimeByShard: map[string][][]history.Violation{},
+		replaysByShard:    map[ids.ShardID][]check.Replay{},
+		leaderTimeByShard: map[ids.ShardID][][]history.Violation{},
 		histCache:         make(map[histMemoKey]*histMemoEntry),
 		stateCache:        make(map[crashLSNs]*stateMemoEntry),
 		shardCache:        make(map[shardCrashKey]*shardCrashEntry),

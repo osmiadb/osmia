@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
@@ -16,7 +18,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
-	"google.golang.org/protobuf/proto"
 )
 
 // orderRow is a row of the table of orderedTable.
@@ -99,7 +100,7 @@ func orderedTable(t *testing.T, rng *rand.Rand, n int, used uint64) (*catalog.Ta
 			t.Fatal(err)
 		}
 	}
-	key, err := keyspace.RowIdCounterKey(uint64(tbl.ID), keyspace.NoTenant())
+	key, err := keyspace.RowIdCounterKey(tbl.ID, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -308,7 +309,7 @@ func checkOrderedSQL(t *testing.T, tbl *catalog.Table, tx *pageTestTxn, sql stri
 		if err != nil {
 			t.Fatalf("%s: %v", q, err)
 		}
-		if got := ids(res.Rows); !slices.Equal(got, want) {
+		if got := idList(res.Rows); !slices.Equal(got, want) {
 			t.Fatalf("%s gives %v, want %v", q, got, want)
 		}
 	}
@@ -320,7 +321,7 @@ func checkOrderedSQL(t *testing.T, tbl *catalog.Table, tx *pageTestTxn, sql stri
 		if err != nil {
 			t.Fatalf("%s page of %d after %q: %v", sql, size, token, err)
 		}
-		return ids(sink.rows), tokens
+		return idList(sink.rows), tokens
 	}
 	for _, size := range []uint32{1, 3, 7} {
 		for _, limit := range []int64{0, 1} {

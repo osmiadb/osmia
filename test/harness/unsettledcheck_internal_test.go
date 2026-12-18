@@ -15,8 +15,8 @@ import (
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 )
 
 func strPtr(s string) *string { return &s }

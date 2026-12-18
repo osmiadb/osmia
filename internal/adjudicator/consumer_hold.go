@@ -6,13 +6,14 @@ import (
 	"math/bits"
 
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 )
 
 // holds reports whether an event of the Consumer id of the tenant, in the
 // DLQ or in the band out of the Stream, holds the position pos. ok is false
 // when the run does not have the keys.
-func (r *streamRun) holds(id uint64, tenant keyspace.Tenant, pos uint64) (held, ok bool) {
+func (r *streamRun) holds(id ids.ObjectID, tenant keyspace.Tenant, pos uint64) (held, ok bool) {
 	ok = true
 	for _, h := range []keyspace.ConsumerHolder{keyspace.HeldByDLQ, keyspace.HeldByOutOfStream} {
 		key, err := keyspace.ConsumerHeldPosKey(id, tenant, h, pos)
@@ -84,12 +85,12 @@ func (r *streamRun) hold(c *runConsumer, t *runCTenant, h keyspace.ConsumerHolde
 	switch {
 	case first:
 	case pos < t.stats.MinHeldPos:
-		r.kv.del(keyspace.StreamShardMinPosKey(uint64(c.s.id), t.stats.MinHeldPos, owner))
+		r.kv.del(keyspace.StreamShardMinPosKey(c.s.id, t.stats.MinHeldPos, owner))
 	default:
 		return true
 	}
 	t.stats.MinHeldPos = pos
-	r.kv.put(keyspace.StreamShardMinPosKey(uint64(c.s.id), pos, owner), t.part, false)
+	r.kv.put(keyspace.StreamShardMinPosKey(c.s.id, pos, owner), t.part, false)
 	return true
 }
 
@@ -134,7 +135,7 @@ func (r *streamRun) release(c *runConsumer, t *runCTenant, h keyspace.ConsumerHo
 	if pos != t.stats.MinHeldPos {
 		return true, true
 	}
-	r.kv.del(keyspace.StreamShardMinPosKey(uint64(c.s.id), pos, keyspace.StreamOwnerConsumer(c.id)))
+	r.kv.del(keyspace.StreamShardMinPosKey(c.s.id, pos, keyspace.StreamOwnerConsumer(c.id)))
 	return true, r.moveMinHeld(c, t)
 }
 
@@ -167,7 +168,7 @@ func (r *streamRun) moveMinHeld(c *runConsumer, t *runCTenant) bool {
 		return false
 	}
 	t.stats.MinHeldPos = next
-	r.kv.put(keyspace.StreamShardMinPosKey(uint64(c.s.id), next, keyspace.StreamOwnerConsumer(c.id)), t.part, false)
+	r.kv.put(keyspace.StreamShardMinPosKey(c.s.id, next, keyspace.StreamOwnerConsumer(c.id)), t.part, false)
 	return true
 }
 
@@ -179,7 +180,7 @@ func (r *streamRun) moveMinHeld(c *runConsumer, t *runCTenant) bool {
 func (r *streamRun) freePos(c *runConsumer, t *runCTenant, ev keyspace.ConsumerEvent) bool {
 	s := c.s
 	if !c.queue {
-		bySeq, err := keyspace.StreamBySeqKey(uint64(s.id), t.tenant, ev.Seq)
+		bySeq, err := keyspace.StreamBySeqKey(s.id, t.tenant, ev.Seq)
 		if err != nil {
 			r.err = err
 			return false

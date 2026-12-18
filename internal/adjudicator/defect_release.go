@@ -2,7 +2,10 @@
 
 package adjudicator
 
-import "github.com/osmiadb/osmia/internal/format/keyspace"
+import (
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+)
 
 // The release build has no defect switch, so it calls none of these
 // functions. Each stands for a function of the test-only build that breaks
@@ -17,8 +20,10 @@ func (*streamRun) keptInProcess(*runConsumer, *runCTenant, [16]byte) (held, ok b
 func (*streamRun) redeliverAcked(*runConsumer, *runCTenant, keyspace.ConsumerBand, [16]byte, keyspace.ConsumerInflight, *keyspace.ConsumerInflight) {
 }
 
-func (*streamRun) skipWhenFull(uint64, *runFiring, ScheduleFiring, int64, uint64) {}
+func (*streamRun) skipWhenFull(ids.ObjectID, *runFiring, ScheduleFiring, ids.EpochMicros, uint64) {}
 
-func overdueTicks(ScheduleFiring, int64, int64) (times []int64) { return nil }
+func overdueTicks(ScheduleFiring, ids.EpochMicros, ids.EpochMicros) (times []ids.EpochMicros) {
+	return nil
+}
 
-func (*streamRun) blockingTick(uint64, [16]byte, uint64) bool { return false }
+func (*streamRun) blockingTick(ids.ObjectID, [16]byte, uint64) bool { return false }

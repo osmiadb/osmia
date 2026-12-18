@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
 )
 
 // DefaultTargetFileBytes is the bytes of a .cpart file after which a writer
@@ -29,7 +30,7 @@ type Row struct {
 	// table with no tenant column.
 	EncTenant []byte
 	// RowID is the Row ID of the row: at least 1.
-	RowID uint64
+	RowID ids.RowID
 	// PK is the encoded primary key of the row: the bytes of its key after
 	// the tenant part.
 	PK []byte
@@ -70,7 +71,7 @@ type PartInfo struct {
 	SingleTenant bool
 	// MinRowID and MaxRowID are the lowest and the highest Row ID of the
 	// rows, of any tenant.
-	MinRowID, MaxRowID uint64
+	MinRowID, MaxRowID ids.RowID
 	RowGroups          uint32
 }
 
@@ -235,7 +236,7 @@ func (w *writer) addRow(r *Row, newTenant bool) error {
 	s := &w.spans[len(w.spans)-1]
 	s.RowCount++
 	s.MaxRowID = r.RowID
-	w.rowIDs.u64 = append(w.rowIDs.u64, r.RowID)
+	w.rowIDs.u64 = append(w.rowIDs.u64, uint64(r.RowID))
 	appendStr(&w.pks, r.PK)
 	w.kv.u64 = append(w.kv.u64, uint64(r.KVBytes))
 	for i := range w.cols {

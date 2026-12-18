@@ -10,8 +10,10 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // The parts of the largest events of the tests of the bounds of the writes:
@@ -66,8 +68,8 @@ func settleOf(t *testing.T, c Consumer, d commitrequest.Delivery, action commitr
 		t.Fatal(err)
 	}
 	return commitrequest.ConsumerSettle{
-		Stream: c.Stream, Consumer: c.ID, HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
-		Action: action, HasDelay: action == commitrequest.SettleNak, HasReason: reason != "", Reason: reason, LatestMicros: latestMicros,
+		Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+		Action: action, Delay: delayWhen(action == commitrequest.SettleNak, 0), Reason: reasonWhen(reason), LatestMicros: latestMicros,
 	}
 }
 
@@ -105,7 +107,7 @@ func TestTheEntryOfASettlementOfARedrivenEventWritesAtMostItsBound(t *testing.T)
 		e.mustCommit(t, settleOf(t, c, d, commitrequest.SettleTerm, longReason))
 	}
 	e.clk.add(time.Hour)
-	e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: time.Minute.Microseconds()})
+	e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: ids.DurationMicros(time.Minute.Microseconds())})
 	e.mustCommit(t, e.redriveOf(t, c, ds...))
 	again := e.deliver(t, c, 3)
 	if len(again) != 3 {
@@ -208,8 +210,8 @@ func TestTheEntryOfASettlementWritesAtMostItsBound(t *testing.T) {
 			t.Fatal(err)
 		}
 		op := commitrequest.ConsumerSettle{
-			Stream: c.Stream, Consumer: c.ID, HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
-			Action: action, HasDelay: action == commitrequest.SettleNak, HasReason: reason != "", Reason: reason, LatestMicros: latestMicros,
+			Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+			Action: action, Delay: delayWhen(action == commitrequest.SettleNak, 0), Reason: reasonWhen(reason), LatestMicros: latestMicros,
 		}
 		bound, err := op.MaxWrites()
 		if err != nil {
@@ -294,13 +296,13 @@ func TestTheEntryOfADLQOperationWritesAtMostItsBound(t *testing.T) {
 				t.Fatal(err)
 			}
 			e.mustCommit(t, commitrequest.ConsumerSettle{
-				Stream: c.Stream, Consumer: c.ID, HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
-				Action: commitrequest.SettleTerm, HasReason: true, Reason: longReason,
+				Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+				Action: commitrequest.SettleTerm, Reason: opt.Some(longReason),
 			})
 		}
 		if expire {
 			e.clk.add(time.Hour)
-			e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: time.Minute.Microseconds()})
+			e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: ids.DurationMicros(time.Minute.Microseconds())})
 		}
 		check := func(name string, op interface{ MaxWrites() (int, error) }) {
 			t.Helper()
@@ -330,7 +332,7 @@ func TestTheEntryOfADLQOperationWritesAtMostItsBound(t *testing.T) {
 func TestTheEntryOfADeferAndOfASettlementOfAQueueWritesAtMostItsBound(t *testing.T) {
 	c := testConsumer(10, 1)
 	c.Start, c.MaxDefer = ConsumerStartEarliest, 1
-	q := testQueue(5, commitrequest.StreamLimits{HasMaxSize: true, MaxSize: 1 << 20})
+	q := testQueue(5, commitrequest.StreamLimits{MaxSize: opt.Some[uint64](1 << 20)})
 	e := newConsumerEnv(newTestSet().add(c).add(q))
 	var ops []commitrequest.StreamOp
 	for i := range 2 {
@@ -344,7 +346,7 @@ func TestTheEntryOfADeferAndOfASettlementOfAQueueWritesAtMostItsBound(t *testing
 	settle := func(name string, c Consumer, d commitrequest.Delivery, action commitrequest.SettleAction, reason string) {
 		t.Helper()
 		op := settleOf(t, c, d, action, reason)
-		op.HasDelay, op.DelayMicros = action == commitrequest.SettleNak || action == commitrequest.SettleDefer, time.Second.Microseconds()
+		op.Delay = delayWhen(action == commitrequest.SettleNak || action == commitrequest.SettleDefer, time.Second)
 		checkBound(t, e, name, func() (int, error) { return op.MaxWrites() }, op)
 	}
 	ds := e.deliver(t, c, 2)
@@ -374,7 +376,7 @@ func TestTheEntryOfADeferAndOfASettlementOfAQueueWritesAtMostItsBound(t *testing
 // of a Queue.
 func TestTheEntryOfAnInsertionInADLQWritesAtMostItsBound(t *testing.T) {
 	c := testConsumer(10, 1)
-	q := testQueue(5, commitrequest.StreamLimits{HasMaxSize: true, MaxSize: 1 << 20})
+	q := testQueue(5, commitrequest.StreamLimits{MaxSize: opt.Some[uint64](1 << 20)})
 	e := newConsumerEnv(newTestSet().add(c).add(q))
 	insert := func(target Consumer, i int) commitrequest.ConsumerInsertDLQ {
 		return commitrequest.ConsumerInsertDLQ{
@@ -384,7 +386,7 @@ func TestTheEntryOfAnInsertionInADLQWritesAtMostItsBound(t *testing.T) {
 				HasOrderingKey: true, OrderingKey: longKey(byte('a' + i)), HasName: true, Name: longName,
 				Headers: []logentry.StreamHeader{{Name: "h", Value: "v"}}, Payload: []byte("payload"),
 			},
-			Reason: keyspace.DeadLetterMaxDefer, HasLastError: true, LastError: longReason, DeliverCount: math.MaxUint64, DeferCount: math.MaxUint64, RedriveCount: math.MaxUint64,
+			Reason: keyspace.DeadLetterMaxDefer, LastError: opt.Some(longReason), DeliverCount: math.MaxUint64, DeferCount: math.MaxUint64, RedriveCount: math.MaxUint64,
 		}
 	}
 	for i, x := range []struct {

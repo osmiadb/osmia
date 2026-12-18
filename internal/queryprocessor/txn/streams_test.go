@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -184,8 +185,8 @@ func TestTheCancelsOfATransaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []commitrequest.StreamOp{
-		commitrequest.StreamCancel{Stream: 3, HasTenant: true, TenantTypeID: typestest.TenantTypeID, Tenant: "acme", EventID: [16]byte{1}, Token: 5},
-		commitrequest.StreamCancel{Stream: 3, HasTenant: true, TenantTypeID: typestest.TenantTypeID, Tenant: "acme", EventID: [16]byte{1}, Token: 6},
+		commitrequest.StreamCancel{Stream: 3, Tenant: keyspace.ForTenant(ids.TenantTypeID(typestest.TenantTypeID), "acme"), EventID: [16]byte{1}, Token: 5},
+		commitrequest.StreamCancel{Stream: 3, Tenant: keyspace.ForTenant(ids.TenantTypeID(typestest.TenantTypeID), "acme"), EventID: [16]byte{1}, Token: 6},
 	}
 	if len(ops) != len(want) || ops[0] != want[0] || ops[1] != want[1] {
 		t.Errorf("the operations are %+v, want %+v", ops, want)
@@ -230,9 +231,9 @@ func TestOnlyAnEventThatCanStayScheduledHoldsItsName(t *testing.T) {
 		sch   commitrequest.Schedule
 		holds bool
 	}{
-		{commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: now - 1}, false},
-		{commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: now}, false},
-		{commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: now + 1}, true},
+		{commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: ids.EpochMicros(now - 1)}, false},
+		{commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: ids.EpochMicros(now)}, false},
+		{commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: ids.EpochMicros(now + 1)}, true},
 		{commitrequest.Schedule{Kind: commitrequest.ScheduleAfter, AfterMicros: -1}, false},
 		{commitrequest.Schedule{Kind: commitrequest.ScheduleAfter}, false},
 		{commitrequest.Schedule{Kind: commitrequest.ScheduleAfter, AfterMicros: 1}, true},

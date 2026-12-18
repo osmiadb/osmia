@@ -19,6 +19,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 )
@@ -26,10 +27,10 @@ import (
 // Canonical shard IDs and default layout parameters.
 const (
 	// MetaID is the canonical ID of the Meta shard (catalog, auth, ShardMap).
-	MetaID = "meta"
+	MetaID ids.ShardID = "meta"
 	// GlobalID is the canonical ID of the Global Shard (shared untenantable
 	// tables and tenantless events).
-	GlobalID = "global"
+	GlobalID ids.ShardID = "global"
 	// DefaultDataShards is the default number of tenant Data Shards (shard_1..shard_8).
 	DefaultDataShards = 8
 
@@ -38,30 +39,30 @@ const (
 
 // DataShardID returns the canonical shard ID for a 1-based tenant Data Shard
 // number (for example, 1 -> "shard_1").
-func DataShardID(n int) string {
-	return shardPrefix + strconv.Itoa(n)
+func DataShardID(n int) ids.ShardID {
+	return ids.ShardID(shardPrefix + strconv.Itoa(n))
 }
 
 // DefaultDataShardIDs returns the default tenant Data Shard IDs in canonical
 // order ("shard_1".."shard_8").
-func DefaultDataShardIDs() []string {
-	ids := make([]string, DefaultDataShards)
+func DefaultDataShardIDs() []ids.ShardID {
+	shards := make([]ids.ShardID, DefaultDataShards)
 	for i := range DefaultDataShards {
-		ids[i] = DataShardID(i + 1)
+		shards[i] = DataShardID(i + 1)
 	}
-	return ids
+	return shards
 }
 
 // IsValidShardID reports whether id is a canonical shard ID: "meta",
 // "global", or a valid tenant Data Shard ID ("shard_1", "shard_2", ...).
-func IsValidShardID(id string) bool {
+func IsValidShardID(id ids.ShardID) bool {
 	return id == MetaID || id == GlobalID || IsValidDataShardID(id)
 }
 
 // IsValidDataShardID reports whether id is a canonical tenant Data Shard ID:
 // "shard_<n>" where <n> is a canonical base-10 positive integer (>= 1).
-func IsValidDataShardID(id string) bool {
-	suffix, ok := strings.CutPrefix(id, shardPrefix)
+func IsValidDataShardID(id ids.ShardID) bool {
+	suffix, ok := strings.CutPrefix(string(id), shardPrefix)
 	if !ok || suffix == "" {
 		return false
 	}
@@ -77,23 +78,23 @@ func IsValidDataShardID(id string) bool {
 type BucketRange struct {
 	Start   uint16
 	End     uint16
-	ShardID string
+	ShardID ids.ShardID
 }
 
 // Map is the shard placement map at a single epoch.
 type Map struct {
 	// Epoch is the monotonically increasing placement version, starting at 1.
-	Epoch uint64
+	Epoch ids.ShardMapEpoch
 	// Ranges are sorted, contiguous, non-overlapping half-open bucket ranges
 	// covering [0, keyspace.BucketCount).
 	Ranges []BucketRange
 	// Pins maps explicitly pinned tenants to their dedicated Data Shard IDs.
-	Pins map[Tenant]string
+	Pins map[Tenant]ids.ShardID
 }
 
 // Tenant names one tenant of a pin: its tenant type ID and its tenant ID.
 type Tenant struct {
-	TypeID uint64
+	TypeID ids.TenantTypeID
 	ID     string
 }
 
@@ -158,7 +159,7 @@ func (m Map) Validate() error {
 	}
 	for _, tn := range slices.SortedFunc(maps.Keys(m.Pins), compareTenants) {
 		shardID := m.Pins[tn]
-		if tn.TypeID == 0 || tn.TypeID >= keyspace.MaxTenantTypeID {
+		if tn.TypeID == ids.NoTenantType || tn.TypeID >= keyspace.MaxTenantTypeID {
 			return fmt.Errorf("validate shard map: pin has the tenant type ID %d outside 1..%d", tn.TypeID, keyspace.MaxTenantTypeID-1)
 		}
 		if tn.ID == "" {
@@ -176,7 +177,7 @@ func (m Map) Validate() error {
 
 // ShardForBucket returns the Data Shard ID owning virtual bucket b by
 // binary-searching m.Ranges in O(log R) time, or "" if no range contains b.
-func (m Map) ShardForBucket(b uint16) string {
+func (m Map) ShardForBucket(b uint16) ids.ShardID {
 	i, found := slices.BinarySearchFunc(m.Ranges, b, func(r BucketRange, target uint16) int {
 		switch {
 		case target < r.Start:
@@ -197,7 +198,7 @@ func (m Map) ShardForBucket(b uint16) string {
 // the tenant type typeID. Explicit pins take precedence in O(1) time;
 // unpinned tenants route through BucketOf(typeID, tenantID) and binary
 // search over m.Ranges in O(log R) time.
-func (m Map) ShardForTenant(typeID uint64, tenantID string) string {
+func (m Map) ShardForTenant(typeID ids.TenantTypeID, tenantID string) ids.ShardID {
 	if shardID, ok := m.Pins[Tenant{TypeID: typeID, ID: tenantID}]; ok {
 		return shardID
 	}
@@ -210,23 +211,23 @@ func Marshal(m Map) ([]byte, error) {
 		return nil, fmt.Errorf("marshal shard map: %w", err)
 	}
 	msg := &internalv1.ShardMap{
-		Epoch:  m.Epoch,
+		Epoch:  uint64(m.Epoch),
 		Ranges: make([]*internalv1.BucketRange, len(m.Ranges)),
 	}
 	for i, r := range m.Ranges {
 		msg.Ranges[i] = &internalv1.BucketRange{
 			Start:   uint32(r.Start),
 			End:     uint32(r.End),
-			ShardId: r.ShardID,
+			ShardId: string(r.ShardID),
 		}
 	}
 	if len(m.Pins) > 0 {
 		msg.Pins = make([]*internalv1.TenantPin, 0, len(m.Pins))
 		for _, tn := range slices.SortedFunc(maps.Keys(m.Pins), compareTenants) {
 			msg.Pins = append(msg.Pins, &internalv1.TenantPin{
-				TenantTypeId: tn.TypeID,
+				TenantTypeId: uint64(tn.TypeID),
 				TenantId:     tn.ID,
-				ShardId:      m.Pins[tn],
+				ShardId:      string(m.Pins[tn]),
 			})
 		}
 	}
@@ -246,7 +247,7 @@ func Unmarshal(data []byte) (Map, error) {
 		return Map{}, fmt.Errorf("unmarshal shard map: %w", err)
 	}
 	m := Map{
-		Epoch:  msg.GetEpoch(),
+		Epoch:  ids.ShardMapEpoch(msg.GetEpoch()),
 		Ranges: make([]BucketRange, len(msg.GetRanges())),
 	}
 	for i, r := range msg.GetRanges() {
@@ -257,17 +258,17 @@ func Unmarshal(data []byte) (Map, error) {
 		m.Ranges[i] = BucketRange{
 			Start:   uint16(start),
 			End:     uint16(end),
-			ShardID: r.GetShardId(),
+			ShardID: ids.ShardID(r.GetShardId()),
 		}
 	}
 	if pins := msg.GetPins(); len(pins) > 0 {
-		m.Pins = make(map[Tenant]string, len(pins))
+		m.Pins = make(map[Tenant]ids.ShardID, len(pins))
 		for i, p := range pins {
-			tn := Tenant{TypeID: p.GetTenantTypeId(), ID: p.GetTenantId()}
+			tn := Tenant{TypeID: ids.TenantTypeID(p.GetTenantTypeId()), ID: p.GetTenantId()}
 			if _, dup := m.Pins[tn]; dup {
 				return Map{}, fmt.Errorf("unmarshal shard map: duplicate tenant pin at index %d", i)
 			}
-			m.Pins[tn] = p.GetShardId()
+			m.Pins[tn] = ids.ShardID(p.GetShardId())
 		}
 	}
 	if err := m.Validate(); err != nil {

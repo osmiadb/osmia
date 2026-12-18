@@ -64,7 +64,7 @@ func TestCatalogKeysDecodeToTheirParts(t *testing.T) {
 func TestTheNamesOfOneNamespaceAreOneRange(t *testing.T) {
 	namespaces := []ObjectID{NoNamespace, PublicID, 2, 0xf7, 0xf8, 0x100}
 	for _, a := range namespaces {
-		s := keyspace.NameGroupSpan(uint64(a))
+		s := keyspace.NameGroupSpan(a)
 		if !bytes.Equal(s.Start, NamePrefix(a)) {
 			t.Errorf("the range of the names of the namespace %d starts at %x, want the prefix %x", a, s.Start, NamePrefix(a))
 		}

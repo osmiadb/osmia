@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"unicode/utf8"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -135,7 +136,7 @@ func rowKey(t *catalog.Table, kt keyspace.Tenant, pk []types.Value) ([]byte, err
 	if err != nil {
 		return nil, err
 	}
-	return keyspace.TableRowKey(uint64(t.ID), kt, values)
+	return keyspace.TableRowKey(t.ID, kt, values)
 }
 
 // keyTenant returns the tenant part of the keys of the rows of t of the
@@ -154,7 +155,7 @@ func keyTenant(t *catalog.Table, id tenant.Key) (keyspace.Tenant, error) {
 	if id.TypeID() != t.TenantTypeID() {
 		return keyspace.Tenant{}, fmt.Errorf("encode the key of a row of the table %d: the table has the tenant type %d, and the tenant has the tenant type %d", t.ID, t.TenantTypeID(), id.TypeID())
 	}
-	return keyspace.ForTenant(t.TenantTypeID(), s), nil
+	return keyspace.ForTenant(ids.TenantTypeID(t.TenantTypeID()), s), nil
 }
 
 // rowTenant returns the tenant ID of the row row of t, which has a value for
@@ -199,26 +200,26 @@ func tenantSpans(t *catalog.Table, id tenant.Key) ([]keyspace.Span, error) {
 // REF columns, and row_id_map entries, in that order. It preserves
 // row_id_counter and auto_increment counters.
 func tenantKeySpans(t *catalog.Table, kt keyspace.Tenant) ([]keyspace.Span, error) {
-	rows, err := keyspace.TableRowSpan(uint64(t.ID), kt.Scope())
+	rows, err := keyspace.TableRowSpan(t.ID, kt.Scope())
 	if err != nil {
 		return nil, err
 	}
 	spans := []keyspace.Span{rows}
 	for _, ix := range t.Indexes {
-		s, err := keyspace.IndexEntrySpan(uint64(t.ID), uint64(ix.ID), kt.Scope())
+		s, err := keyspace.IndexEntrySpan(t.ID, ix.ID, kt.Scope())
 		if err != nil {
 			return nil, err
 		}
 		spans = append(spans, s)
 	}
 	for _, u := range t.Uniques {
-		s, err := keyspace.UniqueEntrySpan(uint64(t.ID), uint64(u.ID), kt.Scope())
+		s, err := keyspace.UniqueEntrySpan(t.ID, u.ID, kt.Scope())
 		if err != nil {
 			return nil, err
 		}
 		spans = append(spans, s)
 	}
-	rowIDMap, err := keyspace.RowIdMapSpan(uint64(t.ID), kt.Scope())
+	rowIDMap, err := keyspace.RowIdMapSpan(t.ID, kt.Scope())
 	if err != nil {
 		return nil, err
 	}
@@ -241,7 +242,7 @@ func (t Table) keySpan(pk []types.Value) (keyspace.Span, error) {
 	if err != nil {
 		return keyspace.Span{}, err
 	}
-	return keyspace.TableRowValuesSpan(uint64(t.Def.ID), kt, values)
+	return keyspace.TableRowValuesSpan(t.Def.ID, kt, values)
 }
 
 // keyValues returns the values pk of the first len(pk) columns of the
@@ -452,7 +453,7 @@ func (d *rowDecoder) decodeKey(t *catalog.Table, key []byte) ([]types.Value, err
 	if d.err != nil {
 		return nil, d.err
 	}
-	id, kt, values, err := keyspace.DecodeTableRowKey(key, t.TenantTypeID(), d.kinds)
+	id, kt, values, err := keyspace.DecodeTableRowKey(key, ids.TenantTypeID(t.TenantTypeID()), d.kinds)
 	if err != nil {
 		return nil, fmt.Errorf("decode the key of a row of the table %d: %w", t.ID, err)
 	}

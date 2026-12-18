@@ -33,11 +33,11 @@ func readTenantFences(c *Context, yield func(row systemviews.TenantFencesRow[typ
 		if err != nil {
 			return err
 		}
-		typeName, err := c.tenantTypeName(t.TypeID())
+		typeName, err := c.tenantTypeName(uint64(t.TypeID()))
 		if err != nil {
 			return err
 		}
-		at, ok := timeval.TimestampFromMicros(f.FencedAtMicros)
+		at, ok := timeval.TimestampFromMicros(int64(f.FencedAtMicros))
 		if !ok {
 			return fmt.Errorf("a fence of the tenant type %d has the time %d microseconds, outside the range of TIMESTAMP", t.TypeID(), f.FencedAtMicros)
 		}

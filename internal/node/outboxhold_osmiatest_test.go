@@ -38,7 +38,7 @@ func TestTheAckHoldStopsASendBetweenTheStoreAndTheRemoval(t *testing.T) {
 			t.Fatalf("%d sends wait at the fault, want 1", got)
 		}
 		checkStored(t, n, events, ts[1], ids)
-		span, err := keyspace.OutboxEntrySpan(keyspace.OutboxGroup{Src: tenantOf(ts[0]), Dst: tenantOf(ts[1]), Target: uint64(events.id)})
+		span, err := keyspace.OutboxEntrySpan(keyspace.OutboxGroup{Src: tenantOf(ts[0]), Dst: tenantOf(ts[1]), Target: events.id})
 		if err != nil {
 			t.Fatal(err)
 		}

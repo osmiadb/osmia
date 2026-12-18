@@ -13,6 +13,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -360,7 +361,7 @@ func (c *TxChecker) checkRowIDs(lsn logentry.LSN, ch *entryChanges) {
 			c.add("TX-2", "the committed entry at LSN %d writes row_id_counter %x for table %d, which has no row IDs", lsn, ctrKey, id)
 			continue
 		}
-		if _, _, err := keyspace.DecodeRowIdCounterKey([]byte(ctrKey), t.TenantTypeID()); err != nil {
+		if _, _, err := keyspace.DecodeRowIdCounterKey([]byte(ctrKey), ids.TenantTypeID(t.TenantTypeID())); err != nil {
 			c.add("TX-2", "the committed entry at LSN %d writes malformed row_id_counter key %x for table %d: %v", lsn, ctrKey, id, err)
 			continue
 		}
@@ -377,11 +378,11 @@ func (c *TxChecker) checkRowIDs(lsn logentry.LSN, ch *entryChanges) {
 	}
 
 	rowCtrKey := func(t *catalog.Table, rawKey []byte) (string, bool) {
-		_, kt, _, err := keyspace.DecodeTableRowPrefix(rawKey, t.TenantTypeID())
+		_, kt, _, err := keyspace.DecodeTableRowPrefix(rawKey, ids.TenantTypeID(t.TenantTypeID()))
 		if err != nil {
 			return "", false
 		}
-		ck, err := keyspace.RowIdCounterKey(uint64(t.ID), kt)
+		ck, err := keyspace.RowIdCounterKey(t.ID, kt)
 		if err != nil {
 			return "", false
 		}
@@ -444,11 +445,11 @@ func (c *TxChecker) checkRowIDs(lsn logentry.LSN, ch *entryChanges) {
 			c.add("TX-5", "the committed entry at LSN %d writes row %x of table %d, which has row IDs, without an internal row_id", lsn, rawKey, t.ID)
 			continue
 		}
-		_, kt, _, kerr := keyspace.DecodeTableRowPrefix([]byte(rawKey), t.TenantTypeID())
+		_, kt, _, kerr := keyspace.DecodeTableRowPrefix([]byte(rawKey), ids.TenantTypeID(t.TenantTypeID()))
 		if kerr != nil {
 			continue
 		}
-		ckBytes, cerr := keyspace.RowIdCounterKey(uint64(t.ID), kt)
+		ckBytes, cerr := keyspace.RowIdCounterKey(t.ID, kt)
 		if cerr != nil {
 			continue
 		}
@@ -456,7 +457,7 @@ func (c *TxChecker) checkRowIDs(lsn logentry.LSN, ch *entryChanges) {
 		wipedByRange := wiped([]byte(rawKey))
 		if !wipedByRange {
 			if old, existed := c.model.rows[t.ID][rawKey]; existed && old.rowID != 0 && old.rowID != r.rowID {
-				oldMapKey, merr := keyspace.RowIdMapKey(uint64(t.ID), kt, old.rowID)
+				oldMapKey, merr := keyspace.RowIdMapKey(t.ID, kt, ids.RowID(old.rowID))
 				oldMapWritten, oldMapPresent := ch.entries[string(oldMapKey)]
 				oldDeleted := merr == nil && oldMapPresent && !oldMapWritten
 				oldMoved := storedRowIDs[preservedKey{ctrKey: ck, rowID: old.rowID}] > 0
@@ -510,27 +511,27 @@ func (c *TxChecker) checkRowIDs(lsn logentry.LSN, ch *entryChanges) {
 		if t == nil || !catalog.HasRowIDs(t) {
 			continue
 		}
-		_, kt, rid, err := keyspace.DecodeRowIdMapKey([]byte(key), t.TenantTypeID())
+		_, kt, rid, err := keyspace.DecodeRowIdMapKey([]byte(key), ids.TenantTypeID(t.TenantTypeID()))
 		if err != nil || rid == 0 {
 			continue
 		}
-		ckBytes, err := keyspace.RowIdCounterKey(uint64(t.ID), kt)
+		ckBytes, err := keyspace.RowIdCounterKey(t.ID, kt)
 		if err != nil {
 			continue
 		}
 		ck := string(ckBytes)
-		if preLive[preservedKey{ctrKey: ck, rowID: rid}] || newInEntry[ck][rid] {
+		if preLive[preservedKey{ctrKey: ck, rowID: uint64(rid)}] || newInEntry[ck][uint64(rid)] {
 			continue
 		}
 		if c.usedRowIDs[ck] == nil {
 			c.usedRowIDs[ck] = map[uint64]logentry.LSN{}
 		}
-		if prevLSN, reused := c.usedRowIDs[ck][rid]; reused {
+		if prevLSN, reused := c.usedRowIDs[ck][uint64(rid)]; reused {
 			c.add("TX-2", "the committed entry at LSN %d reuses transient row_id %d of table %d (counter %x), previously committed at LSN %d", lsn, rid, t.ID, ck, prevLSN)
 		} else {
-			c.usedRowIDs[ck][rid] = lsn
+			c.usedRowIDs[ck][uint64(rid)] = lsn
 		}
-		if highest, hasCtr := c.rowIDCounters[ck]; !hasCtr || highest < rid {
+		if highest, hasCtr := c.rowIDCounters[ck]; !hasCtr || ids.RowID(highest) < rid {
 			c.add("TX-2", "the committed entry at LSN %d uses transient row_id %d of table %d exceeding row_id_counter %x (%d)", lsn, rid, t.ID, ck, highest)
 		}
 	}
@@ -793,12 +794,12 @@ func (c *TxChecker) checkAutoIncrementRows(i int, op history.Op, done []int, t *
 	scope := map[string]string{}
 	if cross {
 		for key := range c.counterLog {
-			tid, cid, kt, err := keyspace.DecodeAutoIncrementKey([]byte(key), t.TenantTypeID())
-			if err != nil || tid != uint64(t.ID) || cid != uint64(t.Columns[pos].ID) {
+			tid, cid, kt, err := keyspace.DecodeAutoIncrementKey([]byte(key), ids.TenantTypeID(t.TenantTypeID()))
+			if err != nil || tid != ids.ObjectID(uint64(t.ID)) || cid != ids.ColumnID(uint64(t.Columns[pos].ID)) {
 				continue
 			}
 			if id, has := kt.ID(); has {
-				scope[key] = sqlmodel.TenantRef(kt.TypeID(), id)
+				scope[key] = sqlmodel.TenantRef(uint64(kt.TypeID()), id)
 			}
 		}
 	} else if key, err := CounterKey(t, pos, tn); err == nil {
@@ -807,7 +808,7 @@ func (c *TxChecker) checkAutoIncrementRows(i int, op history.Op, done []int, t *
 	window := func(ref string) []uint64 {
 		var lower, upper logentry.LSN
 		if c.multiShard {
-			lower, upper = c.shardWindow(i, done, sqlmodel.ShardOfTenant(shardmap.Default(), ref))
+			lower, upper = c.shardWindow(i, done, ids.ShardID(sqlmodel.ShardOfTenant(shardmap.Default(), ref)))
 		} else {
 			lower, upper, _ = c.window(i, done)
 		}

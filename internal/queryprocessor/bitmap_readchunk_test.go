@@ -6,6 +6,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -45,8 +46,8 @@ func TestReadChunkAndRowIDCounterThroughProcessor(t *testing.T) {
 	_ = view.Close()
 
 	ans, err := p.adj.Commit(t.Context(), commitrequest.Request{
-		Snapshot: e.log.CommittedLSN(),
-		Catalog:  catVer,
+		Snapshot:           e.log.CommittedLSN(),
+		BaseCatalogVersion: ids.CatalogVersion(catVer),
 		Mutations: []logentry.Mutation{
 			logentry.TablePut{Key: chunkKey, Value: seedChunk.Encode()},
 			logentry.TablePut{Key: ctrKey, Value: ctrBytes},
@@ -73,9 +74,9 @@ func TestReadChunkAndRowIDCounterThroughProcessor(t *testing.T) {
 	// 2. Commit a BitmapEdit setting bit 12 and clearing bit 5 through p.adj ->
 	//    Adjudicator's ReadChunk loads bit 5 and produces a chunk with only bit 12.
 	ans2, err := p.adj.Commit(t.Context(), commitrequest.Request{
-		Snapshot:    ans.LSN,
-		Catalog:     catVer,
-		BitmapEdits: []commitrequest.BitmapEdit{{Key: chunkKey, Set: []uint16{12}, Clear: []uint16{5}}},
+		Snapshot:           ans.LSN,
+		BaseCatalogVersion: ids.CatalogVersion(catVer),
+		BitmapEdits:        []commitrequest.BitmapEdit{{Key: chunkKey, Set: []uint16{12}, Clear: []uint16{5}}},
 	})
 	if err != nil || ans2.Kind != commitrequest.Committed {
 		t.Fatalf("BitmapEdit Commit = %+v, %v", ans2, err)

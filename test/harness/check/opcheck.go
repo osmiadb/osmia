@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -90,13 +91,13 @@ func CheckOnlineChanges(frames []commitlog.FrameEntry, ops []history.Op) []histo
 		return append(vs, onlineViolation("OP-1", "the prefix of the records of the idempotency keys does not encode: %v", err))
 	}
 	var versions []logentry.LSN
-	shardVer := map[string]logentry.LSN{}
+	shardVer := map[ids.ShardID]logentry.LSN{}
 	for _, fe := range frames {
 		e, err := logentry.DecodeEntry(fe.LSN, fe.Data)
 		if err != nil {
 			continue
 		}
-		if fe.ShardID == shardmap.MetaID {
+		if ids.ShardID(fe.ShardID) == shardmap.MetaID {
 			if alterEntry(e, prefix, alters) {
 				versions = append(versions, fe.LSN)
 				vs = append(vs, checkAlterEntry(fe, e)...)
@@ -106,8 +107,8 @@ func CheckOnlineChanges(frames []commitlog.FrameEntry, ops []history.Op) []histo
 		if e.CatalogVersion == 0 {
 			continue
 		}
-		prev := shardVer[fe.ShardID]
-		shardVer[fe.ShardID] = e.CatalogVersion
+		prev := shardVer[ids.ShardID(fe.ShardID)]
+		shardVer[ids.ShardID(fe.ShardID)] = e.CatalogVersion
 		for _, v := range versions {
 			if v > prev && v <= e.CatalogVersion {
 				vs = append(vs, checkAlterSync(fe, e, v)...)
@@ -197,7 +198,7 @@ func checkAlterSync(fe commitlog.FrameEntry, e logentry.Entry, v logentry.LSN) [
 			return 0, false
 		}
 		id, _, _, err := keyspace.DecodeTableRowPrefix(key, 0)
-		return id, err == nil
+		return uint64(id), err == nil
 	}
 	for _, m := range e.Mutations {
 		switch m := m.(type) {

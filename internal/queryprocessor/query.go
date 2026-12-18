@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -109,7 +110,7 @@ func (p *Processor) queryTarget(tn tenant.Key, s syntax.Statement) (queryScope, 
 // queryLocalPage runs the query of the request req of a tenant on the shard
 // targetShard of p, after the check of the fence of the tenant in its
 // snapshot with the digest fence of the fence_token of the request.
-func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, fence fencetoken.Digest, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, targetShard string, out exec.Rows) (exec.PageTokens, error) {
+func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, fence fencetoken.Digest, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, targetShard ids.ShardID, out exec.Rows) (exec.PageTokens, error) {
 	if err := p.begin(kindQuery); err != nil {
 		return exec.PageTokens{}, err
 	}
@@ -311,7 +312,7 @@ var _ access.Columnar = (*queryRead)(nil)
 // which holds the rows of the tenant kt of the table tableID, or nil when
 // the view has none, or when the query reads the table from its snapshot
 // of the SHARED tables.
-func (q *queryRead) ColumnarView(tableID uint64, kt keyspace.Tenant) (txn.ColumnarView, error) {
+func (q *queryRead) ColumnarView(tableID ids.ObjectID, kt keyspace.Tenant) (txn.ColumnarView, error) {
 	prefix, err := keyspace.TableRowPrefix(tableID, kt)
 	if err != nil {
 		return nil, err
@@ -331,7 +332,7 @@ func (q *queryRead) ColumnarView(tableID uint64, kt keyspace.Tenant) (txn.Column
 
 // Projected reports whether the projection of the view of the query holds a
 // file of the table tableID.
-func (q *queryRead) Projected(tableID uint64) (bool, error) {
+func (q *queryRead) Projected(tableID ids.ObjectID) (bool, error) {
 	cv, err := q.ColumnarView(tableID, keyspace.NoTenant())
 	if err != nil || cv == nil {
 		return false, err
@@ -431,7 +432,7 @@ func (q *queryRead) RecordReadRange(catalog.ReadSource, []byte, []byte) error { 
 func (q *queryRead) RecordReadKey(catalog.ReadSource, []byte) error { return nil }
 
 // RecordReadReverseBitmap is a no-op because a query records no read.
-func (q *queryRead) RecordReadReverseBitmap(catalog.ReadSource, uint64, uint64, keyspace.Tenant, *bitmap.RoaringBitmap) error {
+func (q *queryRead) RecordReadReverseBitmap(catalog.ReadSource, ids.ObjectID, ids.IndexID, keyspace.Tenant, *bitmap.RoaringBitmap) error {
 	return nil
 }
 

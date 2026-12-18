@@ -15,9 +15,11 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -36,7 +38,7 @@ type State interface {
 // Projection is a columnar projection of tables in memory. Its counters
 // count the reads of the scans.
 type Projection struct {
-	parts map[uint64][]colpart.PartView
+	parts map[ids.ObjectID][]colpart.PartView
 	wms   map[string]*internalv1.ColumnarWatermark
 	marks map[string]*bitmap.RoaringBitmap
 	// RowGroups counts the Row Groups that the scans opened, and Batches the
@@ -50,21 +52,21 @@ var _ txn.ColumnarView = (*Projection)(nil)
 
 // New returns a projection with no file.
 func New() *Projection {
-	return &Projection{parts: map[uint64][]colpart.PartView{}, wms: map[string]*internalv1.ColumnarWatermark{}, marks: map[string]*bitmap.RoaringBitmap{}}
+	return &Projection{parts: map[ids.ObjectID][]colpart.PartView{}, wms: map[string]*internalv1.ColumnarWatermark{}, marks: map[string]*bitmap.RoaringBitmap{}}
 }
 
-func tenantKey(tableID uint64, tn keyspace.Tenant) string {
+func tenantKey(tableID ids.ObjectID, tn keyspace.Tenant) string {
 	prefix, _ := keyspace.TableRowPrefix(tableID, tn)
 	return string(prefix)
 }
 
 // TableProjection returns the files of the table tableID.
-func (p *Projection) TableProjection(tableID uint64) colpart.TableProjection {
+func (p *Projection) TableProjection(tableID ids.ObjectID) colpart.TableProjection {
 	return parts(p.parts[tableID])
 }
 
 // ColumnarWatermark returns the watermark of the tenant tn of the table.
-func (p *Projection) ColumnarWatermark(tableID uint64, tn keyspace.Tenant) (*internalv1.ColumnarWatermark, error) {
+func (p *Projection) ColumnarWatermark(tableID ids.ObjectID, tn keyspace.Tenant) (*internalv1.ColumnarWatermark, error) {
 	if wm := p.wms[tenantKey(tableID, tn)]; wm != nil {
 		return wm, nil
 	}
@@ -72,7 +74,7 @@ func (p *Projection) ColumnarWatermark(tableID uint64, tn keyspace.Tenant) (*int
 }
 
 // ColumnarMarks returns the marks of the tenant tn of the table.
-func (p *Projection) ColumnarMarks(tableID uint64, tn keyspace.Tenant) (*bitmap.RoaringBitmap, error) {
+func (p *Projection) ColumnarMarks(tableID ids.ObjectID, tn keyspace.Tenant) (*bitmap.RoaringBitmap, error) {
 	if m := p.marks[tenantKey(tableID, tn)]; m != nil {
 		return m.Clone(), nil
 	}
@@ -80,13 +82,13 @@ func (p *Projection) ColumnarMarks(tableID uint64, tn keyspace.Tenant) (*bitmap.
 }
 
 // Sealed returns the sealed_row_id of the tenant tn of the table.
-func (p *Projection) Sealed(tableID uint64, tn keyspace.Tenant) uint64 {
+func (p *Projection) Sealed(tableID ids.ObjectID, tn keyspace.Tenant) uint64 {
 	wm, _ := p.ColumnarWatermark(tableID, tn)
 	return wm.GetSealedRowId()
 }
 
 // Mark marks the sealed row r of the tenant tn of the table.
-func (p *Projection) Mark(tableID uint64, tn keyspace.Tenant, r uint64) {
+func (p *Projection) Mark(tableID ids.ObjectID, tn keyspace.Tenant, r uint64) {
 	k := tenantKey(tableID, tn)
 	if p.marks[k] == nil {
 		p.marks[k] = bitmap.NewRoaring()
@@ -97,7 +99,7 @@ func (p *Projection) Mark(tableID uint64, tn keyspace.Tenant, r uint64) {
 // Purge makes the old rows of the tenant tn of the table rows that a reader
 // skips, as a purge of the tenant does: sealed_row_id 0, and
 // purged_up_to_row_id at the highest sealed Row ID.
-func (p *Projection) Purge(tableID uint64, tn keyspace.Tenant) {
+func (p *Projection) Purge(tableID ids.ObjectID, tn keyspace.Tenant) {
 	k := tenantKey(tableID, tn)
 	sealed := p.Sealed(tableID, tn)
 	p.wms[k] = &internalv1.ColumnarWatermark{PurgedUpToRowId: sealed}
@@ -119,7 +121,7 @@ func (p *Projection) Seal(t access.Table, tn keyspace.Tenant, upTo uint64, rgRow
 // of the tenant part and the Row ID of their first rows.
 func (p *Projection) SealTenants(t access.Table, tns []keyspace.Tenant, upTo []uint64, rgRows int, state State) error {
 	def := t.Def
-	id := uint64(def.ID)
+	id := def.ID
 	cols := projected(t)
 	var rows []row
 	for i, tn := range tns {
@@ -143,7 +145,7 @@ func (p *Projection) SealTenants(t access.Table, tns []keyspace.Tenant, upTo []u
 			part.rgs = append(part.rgs, rg)
 			for _, sp := range rg.spans {
 				h.Write(sp.EncTenant)
-				h.Write(binary.BigEndian.AppendUint64(nil, sp.MinRowID))
+				h.Write(binary.BigEndian.AppendUint64(nil, uint64(sp.MinRowID)))
 			}
 		}
 		copy(part.hash[:], h.Sum(nil))
@@ -169,24 +171,24 @@ func (p *Projection) SealTenants(t access.Table, tns []keyspace.Tenant, upTo []u
 // its watermark, up to upTo, from state.
 func (p *Projection) copyRows(t access.Table, tn keyspace.Tenant, upTo uint64, cols []column, state State) ([]row, error) {
 	def := t.Def
-	id := uint64(def.ID)
+	id := def.ID
 	prefix, err := keyspace.TableRowPrefix(id, tn)
 	if err != nil {
 		return nil, err
 	}
 	enc := prefix[len(keyspace.TableRowGroupSpan(id).Start):]
 	from := p.Sealed(id, tn)
-	lower, err := keyspace.RowIdMapKey(id, tn, from+1)
+	lower, err := keyspace.RowIdMapKey(id, tn, ids.RowID(from+1))
 	if err != nil {
 		return nil, err
 	}
-	upper, err := keyspace.RowIdMapKey(id, tn, upTo+1)
+	upper, err := keyspace.RowIdMapKey(id, tn, ids.RowID(upTo+1))
 	if err != nil {
 		return nil, err
 	}
 	var rows []row
 	err = state.Scan(lower, upper, func(key, pk []byte) error {
-		_, _, r, err := keyspace.DecodeRowIdMapKey(key, def.TenantTypeID())
+		_, _, r, err := keyspace.DecodeRowIdMapKey(key, ids.TenantTypeID(def.TenantTypeID()))
 		if err != nil {
 			return err
 		}
@@ -214,7 +216,7 @@ func (p *Projection) copyRows(t access.Table, tn keyspace.Tenant, upTo uint64, c
 // marks that the State Machine sets for the writes after a seal.
 func (p *Projection) MarkChanged(t access.Table, tn keyspace.Tenant, state State) error {
 	def := t.Def
-	id := uint64(def.ID)
+	id := def.ID
 	wm, _ := p.ColumnarWatermark(id, tn)
 	prefix, err := keyspace.TableRowPrefix(id, tn)
 	if err != nil {
@@ -225,7 +227,7 @@ func (p *Projection) MarkChanged(t access.Table, tn keyspace.Tenant, state State
 		part := pv.(*Part)
 		for _, rg := range part.rgs {
 			for _, r := range rg.rows {
-				if !bytes.Equal(r.enc, enc) || r.rowID <= wm.GetPurgedUpToRowId() || r.rowID > wm.GetSealedRowId() {
+				if !bytes.Equal(r.enc, enc) || uint64(r.rowID) <= wm.GetPurgedUpToRowId() || uint64(r.rowID) > wm.GetSealedRowId() {
 					continue
 				}
 				mapKey, err := keyspace.RowIdMapKey(id, tn, r.rowID)
@@ -245,7 +247,7 @@ func (p *Projection) MarkChanged(t access.Table, tn keyspace.Tenant, state State
 					changed = !found || !bytes.Equal(value, r.value)
 				}
 				if changed {
-					p.Mark(id, tn, r.rowID)
+					p.Mark(id, tn, uint64(r.rowID))
 				}
 			}
 		}
@@ -256,7 +258,7 @@ func (p *Projection) MarkChanged(t access.Table, tn keyspace.Tenant, state State
 // column is a column of a table that the files hold: its ID, the layout of
 // its values, its scale, and its position in the table.
 type column struct {
-	id    uint64
+	id    ids.ColumnID
 	kind  colpart.Kind
 	scale uint8
 	pos   int
@@ -289,7 +291,7 @@ func projected(t access.Table) []column {
 		default:
 			continue
 		}
-		out = append(out, column{id: uint64(c.ID), kind: k, scale: uint8(vt.Scale()), pos: pos, typ: c.Type})
+		out = append(out, column{id: c.ID, kind: k, scale: uint8(vt.Scale()), pos: pos, typ: c.Type})
 	}
 	slices.SortFunc(out, func(a, b column) int { return int(a.id) - int(b.id) })
 	return out
@@ -299,7 +301,7 @@ func projected(t access.Table) []column {
 // columns of the file.
 type row struct {
 	enc     []byte
-	rowID   uint64
+	rowID   ids.RowID
 	pk      []byte
 	value   []byte
 	kvBytes uint32
@@ -323,11 +325,11 @@ type Part struct {
 type rowGroup struct {
 	spans []colpart.TenantSpan
 	rows  []row
-	zones map[uint64]colpart.ZoneMap
+	zones map[ids.ColumnID]colpart.ZoneMap
 }
 
 func newRowGroup(cols []column, rows []row) *rowGroup {
-	rg := &rowGroup{rows: rows, zones: map[uint64]colpart.ZoneMap{}}
+	rg := &rowGroup{rows: rows, zones: map[ids.ColumnID]colpart.ZoneMap{}}
 	for i, r := range rows {
 		if n := len(rg.spans); n > 0 && bytes.Equal(rg.spans[n-1].EncTenant, r.enc) {
 			rg.spans[n-1].RowCount++
@@ -348,13 +350,14 @@ func newRowGroup(cols []column, rows []row) *rowGroup {
 			if c.kind == colpart.KindString && len(v.AsString()) > OversizedBytes {
 				zm.OversizedCount++
 			}
-			if !zm.HasMinMax || bytes.Compare(lo, zm.Min) < 0 {
-				zm.Min = lo
+			r, ok := zm.MinMax.Get()
+			if !ok || bytes.Compare(lo, r.Min) < 0 {
+				r.Min = lo
 			}
-			if !zm.HasMinMax || bytes.Compare(hi, zm.Max) > 0 {
-				zm.Max = hi
+			if !ok || bytes.Compare(hi, r.Max) > 0 {
+				r.Max = hi
 			}
-			zm.HasMinMax = true
+			zm.MinMax = opt.Some(r)
 		}
 		rg.zones[c.id] = zm
 	}
@@ -375,7 +378,7 @@ func (p *Part) Hash() [sha256.Size]byte             { return p.hash }
 func (p *Part) RowGroups() int                      { return len(p.rgs) }
 func (p *Part) Tenants(rg int) []colpart.TenantSpan { return p.rgs[rg].spans }
 
-func (p *Part) ZoneMap(rg int, colID uint64) (colpart.ZoneMap, bool) {
+func (p *Part) ZoneMap(rg int, colID ids.ColumnID) (colpart.ZoneMap, bool) {
 	zm, ok := p.rgs[rg].zones[colID]
 	return zm, ok
 }
@@ -393,7 +396,7 @@ type reader struct {
 
 func (r *reader) Rows() int { return len(r.rg.rows) }
 
-func (r *reader) Read(dst *colpart.ColBatch, start, n int, cols []uint64, sys colpart.Sys) error {
+func (r *reader) Read(dst *colpart.ColBatch, start, n int, cols []ids.ColumnID, sys colpart.Sys) error {
 	r.p.p.Batches++
 	if r.p.p.Corrupt != nil {
 		dst.Reset()
@@ -407,7 +410,7 @@ func (r *reader) Read(dst *colpart.ColBatch, start, n int, cols []uint64, sys co
 	rows := r.rg.rows[start : start+n]
 	for _, row := range rows {
 		if sys&colpart.SysRowIDs != 0 {
-			dst.RowIDs = append(dst.RowIDs, row.rowID)
+			dst.RowIDs = append(dst.RowIDs, uint64(row.rowID))
 		}
 		if sys&colpart.SysPKs != 0 {
 			dst.PKs.Append(row.pk)

@@ -7,6 +7,8 @@ import (
 	"math"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
+
 	"github.com/osmiadb/osmia/internal/format/keyspace/internal/keyenc"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 )
@@ -15,10 +17,10 @@ import (
 // and separate forward value-to-row-ID bitmap chunks from reverse row-ID-to-value
 // entries by a single direction byte immediately after the tenant ID:
 //
-//   - Forward (0x00): prefix || 0x00 || encoded_val || keyenc.AppendUint(chunk_id)
+//   - Forward (0x00): prefix || 0x00 || encoded_val || keyenc.AppendID(chunk_id)
 //     where chunk_id = row_id >> 12, NULL encodes as 0x01, and non-NULL values
 //     encode as 0x00 || order_preserving_bytes in ascending order (never inverted).
-//   - Reverse (0x01): prefix || 0x01 || keyenc.AppendUint(row_id)
+//   - Reverse (0x01): prefix || 0x01 || keyenc.AppendID(row_id)
 //     whose value holds encoded_val for scalar columns, or a count-prefixed
 //     sorted distinct list of element encoded_val slices for Array(T) columns.
 
@@ -36,14 +38,14 @@ const (
 )
 
 // BitmapChunkID returns the 4,096-bit chunk ID that holds rowID.
-func BitmapChunkID(rowID uint64) uint64 { return rowID >> BitmapChunkShift }
+func BitmapChunkID(rowID ids.RowID) ids.ChunkID { return ids.ChunkID(rowID >> BitmapChunkShift) }
 
 // BitmapChunkOffset returns the 0..4095 bit offset of rowID within its chunk.
-func BitmapChunkOffset(rowID uint64) uint16 { return uint16(rowID & BitmapChunkMask) }
+func BitmapChunkOffset(rowID ids.RowID) uint16 { return uint16(rowID & BitmapChunkMask) }
 
 // BitmapRowID reconstructs the row ID from chunkID and bit offset (0..4095).
-func BitmapRowID(chunkID uint64, offset uint16) uint64 {
-	return (chunkID << BitmapChunkShift) | uint64(offset)
+func BitmapRowID(chunkID ids.ChunkID, offset uint16) ids.RowID {
+	return ids.RowID(chunkID<<BitmapChunkShift) | ids.RowID(offset)
 }
 
 // BitmapValue is one column value of a single-column bitmap index: either a
@@ -112,7 +114,7 @@ func DecodeBitmapScalarValue(src []byte, kind ValueKind) (BitmapValue, error) {
 
 // BitmapForwardKey builds the forward bitmap chunk key (0x00) for one value
 // and 4,096-bit chunk ID.
-func BitmapForwardKey(tableID, indexID uint64, tenant Tenant, val BitmapValue, chunkID uint64) ([]byte, error) {
+func BitmapForwardKey(tableID ids.ObjectID, indexID ids.IndexID, tenant Tenant, val BitmapValue, chunkID ids.ChunkID) ([]byte, error) {
 	encoded, err := EncodeBitmapValue(val)
 	if err != nil {
 		return nil, fmt.Errorf("encode a key of the kind index_entry: %w", err)
@@ -122,7 +124,7 @@ func BitmapForwardKey(tableID, indexID uint64, tenant Tenant, val BitmapValue, c
 
 // BitmapForwardKeyEncoded builds the forward bitmap chunk key (0x00) from a
 // pre-encoded value slice (0x01 for NULL, or 0x00 || order_preserving_bytes).
-func BitmapForwardKeyEncoded(tableID, indexID uint64, tenant Tenant, encodedVal []byte, chunkID uint64) ([]byte, error) {
+func BitmapForwardKeyEncoded(tableID ids.ObjectID, indexID ids.IndexID, tenant Tenant, encodedVal []byte, chunkID ids.ChunkID) ([]byte, error) {
 	if err := checkEncodedBitmapValue(encodedVal); err != nil {
 		return nil, fmt.Errorf("encode a key of the kind index_entry: %w", err)
 	}
@@ -134,7 +136,7 @@ func BitmapForwardKeyEncoded(tableID, indexID uint64, tenant Tenant, encodedVal 
 	key = append(key, prefix...)
 	key = append(key, bitmapForwardMark)
 	key = append(key, encodedVal...)
-	key = keyenc.AppendUint(key, chunkID)
+	key = keyenc.AppendID(key, chunkID)
 	return key, nil
 }
 
@@ -160,7 +162,7 @@ func checkEncodedBitmapValue(encodedVal []byte) error {
 
 // DecodeBitmapForwardKey decodes a forward bitmap chunk key (0x00) into its
 // table ID, index ID, tenant, indexed value, and chunk ID.
-func DecodeBitmapForwardKey(key []byte, tenantTypeID uint64, kind ValueKind) (tableID, indexID uint64, tenant Tenant, val BitmapValue, chunkID uint64, err error) {
+func DecodeBitmapForwardKey(key []byte, tenantTypeID ids.TenantTypeID, kind ValueKind) (tableID ids.ObjectID, indexID ids.IndexID, tenant Tenant, val BitmapValue, chunkID ids.ChunkID, err error) {
 	tableID, indexID, tenant, rest, err := DecodeIndexEntryPrefix(key, tenantTypeID)
 	if err != nil {
 		return 0, 0, Tenant{}, BitmapValue{}, 0, err
@@ -175,7 +177,7 @@ func DecodeBitmapForwardKey(key []byte, tenantTypeID uint64, kind ValueKind) (ta
 	if err != nil {
 		return 0, 0, Tenant{}, BitmapValue{}, 0, fmt.Errorf("decode a forward index_entry key: %w", err)
 	}
-	chunkID, rest, err = keyenc.DecodeUint(rest)
+	chunkID, rest, err = keyenc.DecodeChunkID(rest)
 	if err != nil {
 		return 0, 0, Tenant{}, BitmapValue{}, 0, fmt.Errorf("decode a forward index_entry key: the chunk ID: %w", err)
 	}
@@ -240,7 +242,7 @@ func forwardSuffix(suffix []byte) bool {
 
 // BitmapForwardSpan returns the range of all forward (0x00) bitmap index keys
 // (including NULL) for one table, index, and tenant.
-func BitmapForwardSpan(tableID, indexID uint64, tenant Tenant) (Span, error) {
+func BitmapForwardSpan(tableID ids.ObjectID, indexID ids.IndexID, tenant Tenant) (Span, error) {
 	prefix, err := IndexEntryPrefix(tableID, indexID, tenant)
 	if err != nil {
 		return Span{}, err
@@ -250,7 +252,7 @@ func BitmapForwardSpan(tableID, indexID uint64, tenant Tenant) (Span, error) {
 
 // BitmapForwardValueSpan returns the range of all forward (0x00) bitmap chunks
 // for one exact value (or NULL).
-func BitmapForwardValueSpan(tableID, indexID uint64, tenant Tenant, val BitmapValue) (Span, error) {
+func BitmapForwardValueSpan(tableID ids.ObjectID, indexID ids.IndexID, tenant Tenant, val BitmapValue) (Span, error) {
 	encoded, err := EncodeBitmapValue(val)
 	if err != nil {
 		return Span{}, fmt.Errorf("encode a key of the kind index_entry: %w", err)
@@ -260,7 +262,7 @@ func BitmapForwardValueSpan(tableID, indexID uint64, tenant Tenant, val BitmapVa
 
 // BitmapForwardValueEncodedSpan returns the range of all forward (0x00) bitmap
 // chunks for one pre-encoded value.
-func BitmapForwardValueEncodedSpan(tableID, indexID uint64, tenant Tenant, encodedVal []byte) (Span, error) {
+func BitmapForwardValueEncodedSpan(tableID ids.ObjectID, indexID ids.IndexID, tenant Tenant, encodedVal []byte) (Span, error) {
 	if err := checkEncodedBitmapValue(encodedVal); err != nil {
 		return Span{}, fmt.Errorf("encode a key of the kind index_entry: %w", err)
 	}
@@ -278,7 +280,7 @@ func BitmapForwardValueEncodedSpan(tableID, indexID uint64, tenant Tenant, encod
 // BitmapForwardRangeSpan returns the range of forward (0x00) bitmap chunk keys
 // whose value is non-NULL and satisfies every lower and upper bound. The range
 // is empty (End <= Start) when no value satisfies the bounds.
-func BitmapForwardRangeSpan(tableID, indexID uint64, tenant Tenant, lower, upper []EntryBound) (Span, error) {
+func BitmapForwardRangeSpan(tableID ids.ObjectID, indexID ids.IndexID, tenant Tenant, lower, upper []EntryBound) (Span, error) {
 	prefix, err := IndexEntryPrefix(tableID, indexID, tenant)
 	if err != nil {
 		return Span{}, err
@@ -317,7 +319,7 @@ func BitmapForwardRangeSpan(tableID, indexID uint64, tenant Tenant, lower, upper
 }
 
 // BitmapReverseKey builds the reverse row-value key (0x01) for one row ID.
-func BitmapReverseKey(tableID, indexID uint64, tenant Tenant, rowID uint64) ([]byte, error) {
+func BitmapReverseKey(tableID ids.ObjectID, indexID ids.IndexID, tenant Tenant, rowID ids.RowID) ([]byte, error) {
 	prefix, err := IndexEntryPrefix(tableID, indexID, tenant)
 	if err != nil {
 		return nil, err
@@ -325,13 +327,13 @@ func BitmapReverseKey(tableID, indexID uint64, tenant Tenant, rowID uint64) ([]b
 	key := make([]byte, 0, len(prefix)+1+9)
 	key = append(key, prefix...)
 	key = append(key, bitmapReverseMark)
-	key = keyenc.AppendUint(key, rowID)
+	key = keyenc.AppendID(key, rowID)
 	return key, nil
 }
 
 // DecodeBitmapReverseKey decodes a reverse row-value key (0x01) into its table
 // ID, index ID, tenant, and row ID.
-func DecodeBitmapReverseKey(key []byte, tenantTypeID uint64) (tableID, indexID uint64, tenant Tenant, rowID uint64, err error) {
+func DecodeBitmapReverseKey(key []byte, tenantTypeID ids.TenantTypeID) (tableID ids.ObjectID, indexID ids.IndexID, tenant Tenant, rowID ids.RowID, err error) {
 	tableID, indexID, tenant, rest, err := DecodeIndexEntryPrefix(key, tenantTypeID)
 	if err != nil {
 		return 0, 0, Tenant{}, 0, err
@@ -342,7 +344,7 @@ func DecodeBitmapReverseKey(key []byte, tenantTypeID uint64) (tableID, indexID u
 	if rest[0] != bitmapReverseMark {
 		return 0, 0, Tenant{}, 0, fmt.Errorf("decode a reverse index_entry key: the direction mark is %02x, want %02x", rest[0], bitmapReverseMark)
 	}
-	rowID, rest, err = keyenc.DecodeUint(rest[1:])
+	rowID, rest, err = keyenc.DecodeRowID(rest[1:])
 	if err != nil {
 		return 0, 0, Tenant{}, 0, fmt.Errorf("decode a reverse index_entry key: the row ID: %w", err)
 	}
@@ -354,7 +356,7 @@ func DecodeBitmapReverseKey(key []byte, tenantTypeID uint64) (tableID, indexID u
 
 // BitmapReverseSpan returns the range of all reverse (0x01) row-value keys for
 // one table, index, and tenant.
-func BitmapReverseSpan(tableID, indexID uint64, tenant Tenant) (Span, error) {
+func BitmapReverseSpan(tableID ids.ObjectID, indexID ids.IndexID, tenant Tenant) (Span, error) {
 	prefix, err := IndexEntryPrefix(tableID, indexID, tenant)
 	if err != nil {
 		return Span{}, err
@@ -365,7 +367,7 @@ func BitmapReverseSpan(tableID, indexID uint64, tenant Tenant) (Span, error) {
 // BitmapReversePrefix returns the bytes at the start of each reverse (0x01)
 // row-value key of one table, index, and tenant: the index_entry prefix and
 // the reverse direction mark.
-func BitmapReversePrefix(tableID, indexID uint64, tenant Tenant) ([]byte, error) {
+func BitmapReversePrefix(tableID ids.ObjectID, indexID ids.IndexID, tenant Tenant) ([]byte, error) {
 	prefix, err := IndexEntryPrefix(tableID, indexID, tenant)
 	if err != nil {
 		return nil, err
@@ -376,17 +378,17 @@ func BitmapReversePrefix(tableID, indexID uint64, tenant Tenant) ([]byte, error)
 // BitmapReverseRowSpan returns the range of the reverse keys under
 // reversePrefix, which BitmapReversePrefix gives, from the key of minRowID up
 // to and including the key of maxRowID.
-func BitmapReverseRowSpan(reversePrefix []byte, minRowID, maxRowID uint64) Span {
-	start := keyenc.AppendUint(slices.Clip(reversePrefix), minRowID)
-	end := keyenc.AppendUint(slices.Clip(reversePrefix), maxRowID)
+func BitmapReverseRowSpan(reversePrefix []byte, minRowID, maxRowID ids.RowID) Span {
+	start := keyenc.AppendID(slices.Clip(reversePrefix), minRowID)
+	end := keyenc.AppendID(slices.Clip(reversePrefix), maxRowID)
 	return Span{Start: start, End: append(end, 0)}
 }
 
 // DecodeBitmapReverseSuffix decodes the row ID of a reverse key from the bytes
 // of the key after its reverse prefix. ok is false when suffix is not the
 // encoding of one row ID alone.
-func DecodeBitmapReverseSuffix(suffix []byte) (rowID uint64, ok bool) {
-	rowID, rest, err := keyenc.DecodeUint(suffix)
+func DecodeBitmapReverseSuffix(suffix []byte) (rowID ids.RowID, ok bool) {
+	rowID, rest, err := keyenc.DecodeRowID(suffix)
 	if err != nil || len(rest) != 0 {
 		return 0, false
 	}
@@ -399,7 +401,7 @@ func DecodeBitmapReverseSuffix(suffix []byte) (rowID uint64, ok bool) {
 // the ones from lo up to and including hi, because the encoding of the row
 // IDs keeps their order. ok is false when the range holds the reverse key of
 // no row ID. lower and upper can be any bytes, not only keys of rows.
-func BitmapReverseRowRange(reversePrefix, lower, upper []byte) (lo, hi uint64, ok bool) {
+func BitmapReverseRowRange(reversePrefix, lower, upper []byte) (lo, hi ids.RowID, ok bool) {
 	if bytes.Compare(lower, reversePrefix) > 0 {
 		if !bytes.HasPrefix(lower, reversePrefix) {
 			return 0, 0, false
@@ -429,15 +431,15 @@ func BitmapReverseRowRange(reversePrefix, lower, upper []byte) (lo, hi uint64, o
 // after suffix in the order of the bytes, and false when every encoding is
 // before suffix. It searches the row IDs by halves, which keeps the order of
 // their encodings.
-func firstRowIDAtOrAfter(suffix []byte) (uint64, bool) {
+func firstRowIDAtOrAfter(suffix []byte) (ids.RowID, bool) {
 	var buf [9]byte
-	atOrAfter := func(rowID uint64) bool {
-		return bytes.Compare(keyenc.AppendUint(buf[:0], rowID), suffix) >= 0
+	atOrAfter := func(rowID ids.RowID) bool {
+		return bytes.Compare(keyenc.AppendID(buf[:0], rowID), suffix) >= 0
 	}
 	if !atOrAfter(math.MaxUint64) {
 		return 0, false
 	}
-	lo, hi := uint64(0), uint64(math.MaxUint64)
+	lo, hi := ids.RowID(0), ids.RowID(math.MaxUint64)
 	for lo < hi {
 		mid := lo + (hi-lo)/2
 		if atOrAfter(mid) {
@@ -452,8 +454,8 @@ func firstRowIDAtOrAfter(suffix []byte) (uint64, bool) {
 // EncodeBitmapReverseArrayValues encodes the sorted distinct element encodings
 // of an Array(T) column for the value of a reverse (0x01) key.
 //
-// Format: keyenc.AppendUint(count) followed by count length-prefixed
-// non-NULL encoded_val slices (keyenc.AppendUint(len(e)) || e) in strict
+// Format: keyenc.AppendID(count) followed by count length-prefixed
+// non-NULL encoded_val slices (keyenc.AppendID(len(e)) || e) in strict
 // ascending byte order.
 func EncodeBitmapReverseArrayValues(values []Value) ([]byte, error) {
 	if len(values) == 0 {
@@ -475,9 +477,9 @@ func EncodeBitmapReverseArrayValues(values []Value) ([]byte, error) {
 		total += 9 + len(e)
 	}
 	out := make([]byte, 0, total)
-	out = keyenc.AppendUint(out, uint64(len(encoded)))
+	out = keyenc.AppendID(out, uint64(len(encoded)))
 	for _, e := range encoded {
-		out = keyenc.AppendUint(out, uint64(len(e)))
+		out = keyenc.AppendID(out, uint64(len(e)))
 		out = append(out, e...)
 	}
 	return out, nil
@@ -552,12 +554,12 @@ func DecodeBitmapReverseArrayValues(data []byte, kind ValueKind) ([]Value, error
 // DecodeRowIdMapPrefix decodes the table ID and optional tenant ID of a
 // row_id_map key or span start, returning any trailing bytes (such as the
 // encoded row ID).
-func DecodeRowIdMapPrefix(key []byte, tenantTypeID uint64) (tableID uint64, tenant Tenant, rest []byte, err error) {
+func DecodeRowIdMapPrefix(key []byte, tenantTypeID ids.TenantTypeID) (tableID ids.ObjectID, tenant Tenant, rest []byte, err error) {
 	rest, err = cutTag(key, keys.RowIdMap)
 	if err != nil {
 		return 0, Tenant{}, nil, err
 	}
-	tableID, rest, err = keyenc.DecodeUint(rest)
+	tableID, rest, err = keyenc.DecodeObjectID(rest)
 	if err != nil {
 		return 0, Tenant{}, nil, fmt.Errorf("decode a row_id_map key: %w", err)
 	}

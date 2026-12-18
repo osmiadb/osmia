@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -139,9 +140,9 @@ func TestThePassEndsAndRunsTheWorkOfAConsumerOnce(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			at, waiting, err := waitDue(v, id)
+			at, waiting, err := waitDue(v, ids.ObjectID(id))
 			_ = v.Close()
-			if err != nil || !waiting || at > clk.Now().UnixMicro() {
+			if err != nil || !waiting || at > ids.EpochMicros(clk.Now().UnixMicro()) {
 				t.Fatalf("the earliest waiting event of the Consumer is due at %d, %v, %v, want a redelivery that is due", at, waiting, err)
 			}
 			n.transitions.wake()
@@ -364,7 +365,7 @@ func deliverOn(t *testing.T, n *Node, sh *shardUnit, stream catalog.ObjectID, id
 	t.Helper()
 	var out []commitrequest.Delivery
 	for len(out) < count {
-		ans, err := n.consumerCommit(t.Context(), sh, commitrequest.ConsumerDeliver{Stream: logentry.StreamID(stream), Consumer: id, Max: 1})
+		ans, err := n.consumerCommit(t.Context(), sh, commitrequest.ConsumerDeliver{Stream: stream, Consumer: ids.ObjectID(id), Max: 1})
 		if err != nil || len(ans.Deliveries) > 1 || len(ans.Deliveries) == 0 && !ans.More {
 			t.Fatalf("the request of deliveries = %+v, %v, want one event", ans, err)
 		}
@@ -382,13 +383,13 @@ func deliverOn(t *testing.T, n *Node, sh *shardUnit, stream catalog.ObjectID, id
 // id on the Global Shard.
 func deadLetters(t *testing.T, n *Node, id uint64) uint64 {
 	t.Helper()
-	return deadLettersOn(t, n.global, id)
+	return deadLettersOn(t, n.global, ids.ObjectID(id))
 }
 
 // deadLettersOn returns the number of the events in the DLQ of the
 // Consumer id on sh, after sh applied every committed entry: a step of the
 // pass returns once its request committed, before the apply.
-func deadLettersOn(t *testing.T, sh *shardUnit, id uint64) uint64 {
+func deadLettersOn(t *testing.T, sh *shardUnit, id ids.ObjectID) uint64 {
 	t.Helper()
 	if err := waitShardApplied(t.Context(), sh); err != nil {
 		t.Fatal(err)
@@ -442,7 +443,7 @@ func TestARequestOfAConsumerCommitsAtASnapshotBeforeTheTerm(t *testing.T) {
 		t.Cleanup(func() { n.beforeConsumerCommit.Store(nil) })
 		deliverOne(t, n, stream, id)
 		reads = []commitrequest.Range{{Lower: []byte{0}, Upper: []byte{0xff}}}
-		_, err := n.consumerCommit(t.Context(), n.global, commitrequest.ConsumerDeliver{Stream: logentry.StreamID(stream), Consumer: id, Max: 1})
+		_, err := n.consumerCommit(t.Context(), n.global, commitrequest.ConsumerDeliver{Stream: stream, Consumer: ids.ObjectID(id), Max: 1})
 		if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.LeaderUnavailable {
 			t.Fatalf("a request of a consumer that aborts = %v, want LEADER_UNAVAILABLE", err)
 		}

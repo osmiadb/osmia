@@ -14,4 +14,4 @@ func BuiltIn(name string) bool { return name == PublicName || name == SystemName
 
 // NameSpan returns the span of the name keys of the objects in the
 // namespace ns.
-func NameSpan(ns ObjectID) keyspace.Span { return keyspace.NameGroupSpan(uint64(ns)) }
+func NameSpan(ns ObjectID) keyspace.Span { return keyspace.NameGroupSpan(ns) }

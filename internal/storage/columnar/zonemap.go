@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // Each Row Group holds a ZoneMap of each user column: the number of the
@@ -30,7 +31,7 @@ func zoneOf(c *colBuilder) colpart.ZoneMap {
 		ok = true
 	}
 	if ok {
-		z.HasMinMax, z.Min, z.Max = true, lo, hi
+		z.MinMax = opt.Some(colpart.ZoneRange{Min: lo, Max: hi})
 	}
 	return z
 }
@@ -125,12 +126,12 @@ func zoneBoundBytes(k colpart.Kind) int {
 func readZone(r *dirReader, z *colpart.ZoneMap, k colpart.Kind, rows int) error {
 	flags := r.u8()
 	z.NullCount, z.OversizedCount = r.u32(), r.u32()
-	z.Min = r.take(int(r.u8()))
-	z.Max = r.take(int(r.u8()))
+	lo := r.take(int(r.u8()))
+	hi := r.take(int(r.u8()))
 	if r.err != nil {
 		return nil
 	}
-	z.HasMinMax = flags&zoneMinMax != 0
+	hasMinMax := flags&zoneMinMax != 0
 	switch {
 	case flags&^zoneMinMax != 0:
 		return fmt.Errorf("the flags are %#x", flags)
@@ -138,27 +139,28 @@ func readZone(r *dirReader, z *colpart.ZoneMap, k colpart.Kind, rows int) error 
 		return fmt.Errorf("%d NULL and %d oversized values are more than the %d rows", z.NullCount, z.OversizedCount, rows)
 	case z.OversizedCount > 0 && k != colpart.KindString:
 		return fmt.Errorf("a column of the kind %d has %d oversized values", k, z.OversizedCount)
-	case z.HasMinMax != (int(z.NullCount) < rows):
-		return fmt.Errorf("it has %d NULL values of %d rows, and a Min and a Max is %v", z.NullCount, rows, z.HasMinMax)
+	case hasMinMax != (int(z.NullCount) < rows):
+		return fmt.Errorf("it has %d NULL values of %d rows, and a Min and a Max is %v", z.NullCount, rows, hasMinMax)
 	}
-	if !z.HasMinMax {
-		if len(z.Min) != 0 || len(z.Max) != 0 {
+	if !hasMinMax {
+		if len(lo) != 0 || len(hi) != 0 {
 			return errors.New("it has no Min and Max, and has their bytes")
 		}
-		z.Min, z.Max = nil, nil
+		z.MinMax = opt.None[colpart.ZoneRange]()
 		return nil
 	}
-	if n := zoneBoundBytes(k); n >= 0 && (len(z.Min) != n || len(z.Max) != n) {
-		return fmt.Errorf("its Min has %d bytes and its Max %d, want %d", len(z.Min), len(z.Max), n)
+	if n := zoneBoundBytes(k); n >= 0 && (len(lo) != n || len(hi) != n) {
+		return fmt.Errorf("its Min has %d bytes and its Max %d, want %d", len(lo), len(hi), n)
 	}
-	if k == colpart.KindString && (len(z.Min) > colpart.ZoneStringBoundBytes || len(z.Max) > colpart.ZoneStringBoundBytes) {
-		return fmt.Errorf("its Min has %d bytes and its Max %d, more than %d", len(z.Min), len(z.Max), colpart.ZoneStringBoundBytes)
+	if k == colpart.KindString && (len(lo) > colpart.ZoneStringBoundBytes || len(hi) > colpart.ZoneStringBoundBytes) {
+		return fmt.Errorf("its Min has %d bytes and its Max %d, more than %d", len(lo), len(hi), colpart.ZoneStringBoundBytes)
 	}
-	if k == colpart.KindBool && (z.Max[0] > 1) {
-		return fmt.Errorf("its Max is %d, which is no BOOL", z.Max[0])
+	if k == colpart.KindBool && (hi[0] > 1) {
+		return fmt.Errorf("its Max is %d, which is no BOOL", hi[0])
 	}
-	if bytes.Compare(z.Min, z.Max) > 0 {
+	if bytes.Compare(lo, hi) > 0 {
 		return errors.New("its Min is after its Max")
 	}
+	z.MinMax = opt.Some(colpart.ZoneRange{Min: lo, Max: hi})
 	return nil
 }

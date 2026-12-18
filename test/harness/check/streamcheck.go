@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -206,7 +207,7 @@ func sameQueue(s *syntax.CreateQueue, d *catalog.Queue) error {
 type committedEvent struct {
 	event  logentry.StreamEvent
 	stream logentry.StreamID
-	shard  string
+	shard  ids.ShardID
 	pos    uint64
 	lsn    logentry.LSN
 	// heldAt is the LSN of the entry that put the key of the event in the
@@ -331,7 +332,7 @@ func eventSize(e logentry.StreamEvent) uint64 {
 
 // eventPlace is a position of a Stream of the Stream layer of a shard.
 type eventPlace struct {
-	shard  string
+	shard  ids.ShardID
 	stream logentry.StreamID
 	pos    uint64
 }
@@ -339,7 +340,7 @@ type eventPlace struct {
 // heldScope is the events that a Stream holds on a shard: all of them, or
 // those of one tenant, or of no tenant, when tenant is true.
 type heldScope struct {
-	shard     string
+	shard     ids.ShardID
 	stream    logentry.StreamID
 	tenant    bool
 	hasTenant bool
@@ -374,8 +375,8 @@ type streamChecker struct {
 	// each shard holds, sched the event of each key of the scheduled index
 	// by event ID, and bytes the bytes of the visible and the scheduled
 	// events of each scope.
-	held  map[string]map[string]*committedEvent
-	sched map[string]map[string]*committedEvent
+	held  map[ids.ShardID]map[string]*committedEvent
+	sched map[ids.ShardID]map[string]*committedEvent
 	bytes map[heldScope]uint64
 	// named holds the scheduled events of each name.
 	named map[nameScope]map[*committedEvent]bool
@@ -405,7 +406,7 @@ func newStreamChecker() *streamChecker {
 	return &streamChecker{
 		names: map[logentry.StreamID]string{}, ids: map[string]logentry.StreamID{},
 		byID: map[[16]byte]*committedEvent{}, at: map[eventPlace]*committedEvent{},
-		held: map[string]map[string]*committedEvent{}, sched: map[string]map[string]*committedEvent{}, bytes: map[heldScope]uint64{},
+		held: map[ids.ShardID]map[string]*committedEvent{}, sched: map[ids.ShardID]map[string]*committedEvent{}, bytes: map[heldScope]uint64{},
 		named: map[nameScope]map[*committedEvent]bool{}, lastSeq: map[seqScope]seqAt{}, appended: map[logentry.LSN][]*committedEvent{},
 		tables: map[string]*catalog.Table{}, queues: map[logentry.StreamID]bool{},
 		extends: map[[16]byte]int{}, unknownExtends: map[[16]byte]int{}, extended: map[[16]byte]int{},
@@ -1038,7 +1039,7 @@ func (c *TxChecker) applyEvents(lsn logentry.LSN, i int, ch *entryChanges) error
 // lsn of operation i on the shard: a key of the index by sequence number
 // makes the event at its position a part of its Stream, and a key of the
 // scheduled index by event ID schedules the event.
-func (c *TxChecker) putEventKey(lsn logentry.LSN, i int, shard string, m logentry.TablePut, touched map[heldScope]bool, names map[nameScope]bool) error {
+func (c *TxChecker) putEventKey(lsn logentry.LSN, i int, shard ids.ShardID, m logentry.TablePut, touched map[heldScope]bool, names map[nameScope]bool) error {
 	sc := c.streams
 	k, ok := keys.KindOf(m.Key)
 	if !ok || k != keys.StreamEvent {

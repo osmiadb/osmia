@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
@@ -100,7 +101,7 @@ func sameBucketID(t *testing.T, a, b uint64) string {
 	t.Helper()
 	for i := range 100000 {
 		id := fmt.Sprintf("c%d", i)
-		if keyspace.BucketOf(a, id) == keyspace.BucketOf(b, id) {
+		if keyspace.BucketOf(ids.TenantTypeID(a), id) == keyspace.BucketOf(ids.TenantTypeID(b), id) {
 			return id
 		}
 	}

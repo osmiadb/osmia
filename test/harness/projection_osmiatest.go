@@ -8,12 +8,13 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
 
 // shardState returns the state of the shard sid that m holds, as
 // shardStateView does with a View of m.
-func shardState(sid string, m *statemachine.Machine) (st check.State, vs []history.Violation, corrupted bool, err error) {
+func shardState(sid ids.ShardID, m *statemachine.Machine) (st check.State, vs []history.Violation, corrupted bool, err error) {
 	v, err := m.Views().View()
 	if err != nil {
 		return check.State{}, nil, false, err

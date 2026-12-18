@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -540,7 +541,7 @@ func TenantKeyspace(ref string) keyspace.Tenant {
 	if err != nil {
 		return keyspace.ForTenant(0, ref)
 	}
-	return keyspace.ForTenant(typeID, id)
+	return keyspace.ForTenant(ids.TenantTypeID(typeID), id)
 }
 
 // ShardOfTenant returns the shard of the tenant ref in sm.
@@ -549,7 +550,7 @@ func ShardOfTenant(sm shardmap.Map, ref string) string {
 	if err != nil {
 		return ""
 	}
-	return sm.ShardForTenant(typeID, id)
+	return string(sm.ShardForTenant(ids.TenantTypeID(typeID), id))
 }
 
 // TenantOf returns the tenant ref of v, a value of a tenant column of the

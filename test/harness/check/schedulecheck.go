@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -411,7 +412,7 @@ type autoFire struct {
 // scheduleFiring is an entry of the firing at the leader time at that
 // counted counted scheduled times.
 type scheduleFiring struct {
-	at      int64
+	at      ids.EpochMicros
 	counted int
 }
 
@@ -429,7 +430,7 @@ func (sc *scheduleChecker) track(id catalog.ObjectID) *scheduleTrack {
 // state is st, counts the scheduled times.
 func baseline(v *scheduleVersion, st keyspace.ScheduleState) int64 {
 	if st.HasLastScheduled {
-		return max(v.anchor, st.LastScheduledMicros)
+		return max(v.anchor, int64(st.LastScheduledMicros))
 	}
 	return v.anchor
 }
@@ -456,7 +457,7 @@ func (c *TxChecker) applySchedules(lsn logentry.LSN, i int, ch *entryChanges) er
 		for _, id := range slices.Sorted(maps.Keys(ch.schedules)) {
 			d := ch.schedules[id]
 			sc.defs[id] = d
-			sc.track(id).addVersion(at, d)
+			sc.track(id).addVersion(ids.EpochMicros(at), d)
 		}
 		for _, id := range ch.droppedObjects {
 			delete(sc.defs, id)
@@ -507,7 +508,7 @@ func (c *TxChecker) applySchedules(lsn logentry.LSN, i int, ch *entryChanges) er
 			c.add("TX-2", "the committed entry at LSN %d of the Global Shard changes the Schedule %d, which no entry of Meta created", lsn, id)
 			continue
 		}
-		c.checkFiring(lsn, i, at, t, ch.schedules[id], puts[id], ticks[id])
+		c.checkFiring(lsn, i, ids.EpochMicros(at), t, ch.schedules[id], puts[id], ticks[id])
 	}
 	for _, id := range ch.droppedObjects {
 		if t := sc.tracks[id]; t != nil {
@@ -522,8 +523,8 @@ func (c *TxChecker) applySchedules(lsn logentry.LSN, i int, ch *entryChanges) er
 
 // addVersion adds the version d of the Schedule, which an entry of Meta
 // committed at the leader time at.
-func (t *scheduleTrack) addVersion(at int64, d *catalog.Schedule) {
-	v := &scheduleVersion{def: *d, anchor: at}
+func (t *scheduleTrack) addVersion(at ids.EpochMicros, d *catalog.Schedule) {
+	v := &scheduleVersion{def: *d, anchor: int64(at)}
 	if n := len(t.versions); n > 0 {
 		prev := t.versions[n-1]
 		resumed := prev.def.Paused && !d.Paused
@@ -533,11 +534,11 @@ func (t *scheduleTrack) addVersion(at int64, d *catalog.Schedule) {
 		if d.Paused {
 			v.paused = prev.paused
 			if !prev.def.Paused {
-				v.paused = at
+				v.paused = int64(at)
 			}
 		}
 	} else if d.Paused {
-		v.paused = at
+		v.paused = int64(at)
 	}
 	t.versions = append(t.versions, v)
 }
@@ -572,7 +573,7 @@ func (c *TxChecker) unsettledTick(sched catalog.ObjectID, id [16]byte) bool {
 	if s == nil {
 		return false
 	}
-	g := s.groups[cgroup{consumer: uint64(sched), tenant: keyspace.NoTenant()}]
+	g := s.groups[cgroup{consumer: sched, tenant: keyspace.NoTenant()}]
 	if g == nil {
 		return false
 	}
@@ -586,7 +587,7 @@ func (c *TxChecker) unsettledTicks(sched catalog.ObjectID) int {
 	if s == nil {
 		return 0
 	}
-	g := s.groups[cgroup{consumer: uint64(sched), tenant: keyspace.NoTenant()}]
+	g := s.groups[cgroup{consumer: sched, tenant: keyspace.NoTenant()}]
 	if g == nil {
 		return 0
 	}
@@ -601,7 +602,7 @@ var tickSize = logentry.StreamEvent{HasTick: true, Trigger: logentry.TickCron}.S
 // the definition of t that the entry writes into the catalog of the Global
 // Shard, or nil, put the state of the firing that the entry writes, or nil,
 // and ticks the ticks of t that it appends.
-func (c *TxChecker) checkFiring(lsn logentry.LSN, i int, at int64, t *scheduleTrack, d *catalog.Schedule, put *keyspace.ScheduleState, ticks []*committedEvent) {
+func (c *TxChecker) checkFiring(lsn logentry.LSN, i int, at ids.EpochMicros, t *scheduleTrack, d *catalog.Schedule, put *keyspace.ScheduleState, ticks []*committedEvent) {
 	sc := c.schedules
 	add := func(invariant, format string, args ...any) {
 		c.add(invariant, "the committed entry at LSN %d of the Global Shard %s, of the Schedule %s", lsn, fmt.Sprintf(format, args...), t.name)
@@ -631,7 +632,7 @@ func (c *TxChecker) checkFiring(lsn logentry.LSN, i int, at int64, t *scheduleTr
 	}
 	counts := st.HasLastScheduled != old.HasLastScheduled || st.LastScheduledMicros != old.LastScheduledMicros || skipped(st) != skipped(old)
 	if counts && st.HasLastScheduled && old.HasLastScheduled && st.LastScheduledMicros < old.LastScheduledMicros {
-		add("CR-2", "moves the last counted time back from %s to %s", microsText(old.LastScheduledMicros), microsText(st.LastScheduledMicros))
+		add("CR-2", "moves the last counted time back from %s to %s", microsText(int64(old.LastScheduledMicros)), microsText(int64(st.LastScheduledMicros)))
 	}
 	if skipped(st) < skipped(old) || st.SkippedStillRunningCount < old.SkippedStillRunningCount {
 		add("CR-3", "lowers the counts of the skipped times from %d missed and %d still running to %d and %d", old.SkippedMissedCount, old.SkippedStillRunningCount, st.SkippedMissedCount, st.SkippedStillRunningCount)
@@ -684,7 +685,7 @@ func (c *TxChecker) checkFiring(lsn logentry.LSN, i int, at int64, t *scheduleTr
 // checkFire checks an entry of the firing of the version view of t, at the
 // leader time at, that moves the state of the firing from old to st and
 // adds the cron ticks cron.
-func (c *TxChecker) checkFire(add func(invariant, format string, args ...any), at int64, t *scheduleTrack, view *scheduleVersion, old, st keyspace.ScheduleState, cron []*committedEvent) {
+func (c *TxChecker) checkFire(add func(invariant, format string, args ...any), at ids.EpochMicros, t *scheduleTrack, view *scheduleVersion, old, st keyspace.ScheduleState, cron []*committedEvent) {
 	sc := c.schedules
 	if view.def.Paused {
 		add("CR-4", "counts scheduled times or adds %d cron ticks, and the catalog of the Global Shard holds the Schedule paused since %s", len(cron), microsText(view.paused))
@@ -693,18 +694,18 @@ func (c *TxChecker) checkFire(add func(invariant, format string, args ...any), a
 	base := baseline(view, old)
 	upTo := st.LastScheduledMicros
 	if !st.HasLastScheduled {
-		upTo = base
+		upTo = ids.EpochMicros(base)
 	}
 	walk := upTo
 	for _, ce := range cron {
-		walk = max(walk, ce.event.ScheduledAt)
+		walk = max(walk, ids.EpochMicros(ce.event.ScheduledAt))
 	}
-	all, err := scheduleOracle(view.def.Cron, view.def.TimeZone, base, walk)
+	all, err := scheduleOracle(view.def.Cron, view.def.TimeZone, base, int64(walk))
 	if err != nil {
 		add("CR-1", "has a rule that the checks cannot read: %v", err)
 		return
 	}
-	times := slices.DeleteFunc(slices.Clone(all), func(at int64) bool { return at > upTo })
+	times := slices.DeleteFunc(slices.Clone(all), func(at int64) bool { return ids.EpochMicros(at) > upTo })
 	missed := st.SkippedMissedCount - old.SkippedMissedCount
 	still := st.SkippedStillRunningCount - old.SkippedStillRunningCount
 	for _, ce := range cron {
@@ -716,26 +717,26 @@ func (c *TxChecker) checkFire(add func(invariant, format string, args ...any), a
 			add("CR-1", "adds the cron tick %s with _visible_at %s, which is not its _emitted_at %s", ce.tag(), microsText(e.VisibleAt), microsText(e.EmittedAt))
 		case !slices.Contains(all, e.ScheduledAt):
 			add("CR-1", "adds the cron tick %s of %s, which is not a scheduled time of the rule %q in %s after %s", ce.tag(), microsText(e.ScheduledAt), view.def.Cron, view.def.TimeZone, microsText(base))
-		case !st.HasLastScheduled || e.ScheduledAt > st.LastScheduledMicros:
+		case !st.HasLastScheduled || ids.EpochMicros(e.ScheduledAt) > st.LastScheduledMicros:
 			add("CR-2", "adds the cron tick %s of %s, and its state of the firing does not count that time: the next firing can add a tick of the same time again", ce.tag(), microsText(e.ScheduledAt))
 		}
 	}
 	if upTo > at {
-		add("CR-3", "counts the scheduled time %s, which has not passed at the leader time %s", microsText(upTo), microsText(at))
+		add("CR-3", "counts the scheduled time %s, which has not passed at the leader time %s", microsText(int64(upTo)), microsText(int64(at)))
 	}
 	switch n := uint64(len(times)); {
 	case len(cron) > 1:
 		add("CR-3", "adds %d cron ticks for the %d scheduled times after %s: one firing adds a tick for the latest time alone", len(cron), n, microsText(base))
 	case n != uint64(len(cron))+missed+still:
-		add("CR-3", "counts the %d scheduled times of the rule %q in %s after %s up to %s as %d cron ticks, %d missed, and %d still running", n, view.def.Cron, view.def.TimeZone, microsText(base), microsText(upTo), len(cron), missed, still)
-	case len(cron) == 1 && (cron[0].event.ScheduledAt != upTo || still > 0):
-		add("CR-3", "adds the cron tick of %s and counts up to %s with %d still running: the tick is of the latest time", microsText(cron[0].event.ScheduledAt), microsText(upTo), still)
+		add("CR-3", "counts the %d scheduled times of the rule %q in %s after %s up to %s as %d cron ticks, %d missed, and %d still running", n, view.def.Cron, view.def.TimeZone, microsText(base), microsText(int64(upTo)), len(cron), missed, still)
+	case len(cron) == 1 && (ids.EpochMicros(cron[0].event.ScheduledAt) != upTo || still > 0):
+		add("CR-3", "adds the cron tick of %s and counts up to %s with %d still running: the tick is of the latest time", microsText(cron[0].event.ScheduledAt), microsText(int64(upTo)), still)
 	case len(cron) == 0 && n > 0 && still == 0:
-		add("CR-3", "counts the %d scheduled times after %s up to %s as missed, with no tick and none still running", n, microsText(base), microsText(upTo))
+		add("CR-3", "counts the %d scheduled times after %s up to %s as missed, with no tick and none still running", n, microsText(base), microsText(int64(upTo)))
 	case len(cron) == 0 && still > 1:
 		add("CR-5", "counts %d scheduled times as still running in one firing: only the latest is", still)
 	case len(cron) == 0 && still == 1 && (t.lastCron == nil || t.lastCronLeft):
-		add("CR-5", "counts the scheduled time %s as still running, and the last cron tick of the Schedule was settled or moved to the DLQ: a manual tick and a tick that REDRIVE moved back do not hold the firing back", microsText(upTo))
+		add("CR-5", "counts the scheduled time %s as still running, and the last cron tick of the Schedule was settled or moved to the DLQ: a manual tick and a tick that REDRIVE moved back do not hold the firing back", microsText(int64(upTo)))
 	}
 	t.fires = append(t.fires, scheduleFiring{at: at, counted: len(times)})
 	if missed > 0 && len(cron) == 1 {
@@ -777,7 +778,7 @@ func (c *TxChecker) checkLiquidation(add func(invariant, format string, args ...
 		}
 		if n := len(ts); n > 0 {
 			times = append(times, ts...)
-			last.HasLastScheduled, last.LastScheduledMicros = true, ts[n-1]
+			last.HasLastScheduled, last.LastScheduledMicros = true, ids.EpochMicros(ts[n-1])
 		}
 		return true
 	}
@@ -790,7 +791,7 @@ func (c *TxChecker) checkLiquidation(add func(invariant, format string, args ...
 	missed := st.SkippedMissedCount - old.SkippedMissedCount
 	still := st.SkippedStillRunningCount - old.SkippedStillRunningCount
 	if n := uint64(len(times)); n != missed+still || n > 0 && st.LastScheduledMicros != last.LastScheduledMicros {
-		add("CR-3", "ends the rule %q in %s, and counts its scheduled times after %s as %d missed and %d still running up to %s, and the rule has %d such times up to %s", view.def.Cron, view.def.TimeZone, microsText(baseline(view, old)), missed, still, microsText(st.LastScheduledMicros), n, microsText(last.LastScheduledMicros))
+		add("CR-3", "ends the rule %q in %s, and counts its scheduled times after %s as %d missed and %d still running up to %s, and the rule has %d such times up to %s", view.def.Cron, view.def.TimeZone, microsText(baseline(view, old)), missed, still, microsText(int64(st.LastScheduledMicros)), n, microsText(int64(last.LastScheduledMicros)))
 	}
 	if still > 1 {
 		add("CR-5", "counts %d scheduled times as still running when the rule ends: only the latest is", still)
@@ -1097,7 +1098,7 @@ func (c *TxChecker) checkStatsRow(op history.Op, row []history.Value, spans []se
 		n = *count.Uint64
 	}
 	matches := func(st keyspace.ScheduleState) bool {
-		return st.HasLastScheduled == hasLast && (!hasLast || st.LastScheduledMicros == last.UnixMicro()) && skipped(st) == n && (st.BlockedReason == keyspace.BlockedBufferFull) == blocked
+		return st.HasLastScheduled == hasLast && (!hasLast || st.LastScheduledMicros == ids.EpochMicros(last.UnixMicro())) && skipped(st) == n && (st.BlockedReason == keyspace.BlockedBufferFull) == blocked
 	}
 	if slices.ContainsFunc(append([]keyspace.ScheduleState{{}}, t.states...), matches) {
 		return
@@ -1143,7 +1144,7 @@ func CountLifeScheduleScenes(c *TxChecker, ends LifeEnds) Scenes {
 			continue
 		}
 		for _, t := range c.schedules.tracks {
-			if k := slices.IndexFunc(t.fires, func(f scheduleFiring) bool { return f.at >= start.UnixMicro() }); k >= 0 && t.fires[k].counted > 1 {
+			if k := slices.IndexFunc(t.fires, func(f scheduleFiring) bool { return f.at >= ids.EpochMicros(start.UnixMicro()) }); k >= 0 && t.fires[k].counted > 1 {
 				s[SceneScheduleMissedWhileStopped]++
 			}
 		}

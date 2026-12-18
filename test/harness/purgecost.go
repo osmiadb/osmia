@@ -18,6 +18,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
@@ -113,12 +114,12 @@ var purgeTenants = func() []string {
 	names := make([]string, 0, want)
 	for i := 0; len(names) < want; i++ {
 		cand := fmt.Sprintf("k%03d", i)
-		if sm.ShardForTenant(sqlmodel.TenantType, cand) == purgeTargetShard {
+		if sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), cand) == purgeTargetShard {
 			names = append(names, cand)
 		}
 	}
 	slices.SortFunc(names, func(a, b string) int {
-		return cmp.Or(cmp.Compare(keyspace.BucketOf(sqlmodel.TenantType, a), keyspace.BucketOf(sqlmodel.TenantType, b)), strings.Compare(a, b))
+		return cmp.Or(cmp.Compare(keyspace.BucketOf(ids.TenantTypeID(sqlmodel.TenantType), a), keyspace.BucketOf(ids.TenantTypeID(sqlmodel.TenantType), b)), strings.Compare(a, b))
 	})
 	return names
 }()

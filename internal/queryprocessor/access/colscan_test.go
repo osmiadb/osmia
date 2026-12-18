@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -271,7 +272,7 @@ func (w *world) change(tx *txn.Tx, acct *account.Statement, n int) {
 // rows of its tenant b up to half of it.
 func (w *world) seal(tn tenant.Key, half bool, rgRows int) {
 	w.t.Helper()
-	k, err := keyspace.RowIdCounterKey(uint64(w.tbl.Def.ID), w.kt(tn))
+	k, err := keyspace.RowIdCounterKey(w.tbl.Def.ID, w.kt(tn))
 	if err != nil {
 		w.t.Fatal(err)
 	}
@@ -718,7 +719,7 @@ func TestAWideBitmapScanGivesAChangedSealedRowOnce(t *testing.T) {
 	tbl.Tenant = a
 	cols := []int{colTenant, colID, colStatus, colScore, colRatio}
 	where := &access.BitmapExpr{Kind: scanplan.BitmapRange, IndexID: 2, Source: colSource("score"), Lower: []scanplan.Bound[types.Value]{{Value: types.Int64Value(100), Inclusive: true}}, Upper: []scanplan.Bound[types.Value]{{Value: types.Int64Value(700)}}}
-	sealed := w.proj.Sealed(uint64(w.tbl.Def.ID), w.kt(a))
+	sealed := w.proj.Sealed(w.tbl.Def.ID, w.kt(a))
 	// update sets the score of the first sealed row of a whose score is in
 	// the range to 500.
 	update := func(tx *txn.Tx) {
@@ -781,7 +782,7 @@ func TestABitmapScanReadsTheFilesOfATenantInTheOrderOfItsRowIDs(t *testing.T) {
 	// a is the tenant whose keys come first, and b the other.
 	a, b := w.tenants[0], w.tenants[1]
 	prefix := func(tn tenant.Key) []byte {
-		p, err := keyspace.TableRowPrefix(uint64(w.tbl.Def.ID), w.kt(tn))
+		p, err := keyspace.TableRowPrefix(w.tbl.Def.ID, w.kt(tn))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -794,7 +795,7 @@ func TestABitmapScanReadsTheFilesOfATenantInTheOrderOfItsRowIDs(t *testing.T) {
 	if err := w.proj.SealTenants(w.tbl, []keyspace.Tenant{w.kt(a), w.kt(b)}, []uint64{200, 400}, 150, w.snapshot(false, nil)); err != nil {
 		t.Fatal(err)
 	}
-	if ps := w.proj.TableProjection(uint64(w.tbl.Def.ID)).Parts(); len(ps) != 2 || ps[0].RowGroups() != 3 || len(ps[0].Tenants(1)) != 2 || ps[0].Tenants(1)[1].MinRowID != 201 {
+	if ps := w.proj.TableProjection(w.tbl.Def.ID).Parts(); len(ps) != 2 || ps[0].RowGroups() != 3 || len(ps[0].Tenants(1)) != 2 || ps[0].Tenants(1)[1].MinRowID != 201 {
 		t.Fatalf("the files are not a file of a and b, and then a file of b: %d files", len(ps))
 	}
 	tbl := w.tbl
@@ -835,7 +836,7 @@ type failingView struct {
 	err error
 }
 
-func (f failingView) ColumnarView(uint64, keyspace.Tenant) (txn.ColumnarView, error) {
+func (f failingView) ColumnarView(ids.ObjectID, keyspace.Tenant) (txn.ColumnarView, error) {
 	return nil, f.err
 }
 
@@ -845,7 +846,7 @@ type failingFiles struct {
 	err error
 }
 
-func (f failingFiles) ColumnarView(tableID uint64, kt keyspace.Tenant) (txn.ColumnarView, error) {
+func (f failingFiles) ColumnarView(tableID ids.ObjectID, kt keyspace.Tenant) (txn.ColumnarView, error) {
 	cv, err := f.Tx.ColumnarView(tableID, kt)
 	return failingFilesView{ColumnarView: cv, err: f.err}, err
 }
@@ -857,7 +858,7 @@ type failingFilesView struct {
 	err error
 }
 
-func (f failingFilesView) TableProjection(uint64) colpart.TableProjection {
+func (f failingFilesView) TableProjection(ids.ObjectID) colpart.TableProjection {
 	return txn.FailedProjection{Err: f.err}
 }
 
@@ -898,7 +899,7 @@ func TestAColumnarScanAfterADeleteOfARangeGivesTheNewTenants(t *testing.T) {
 	}
 	dRow := w.row(d, 10_000)
 	write := func(tx *txn.Tx) {
-		span, err := keyspace.TableRowSpan(uint64(w.tbl.Def.ID), w.kt(w.tenants[0]).Scope())
+		span, err := keyspace.TableRowSpan(w.tbl.Def.ID, w.kt(w.tenants[0]).Scope())
 		if err != nil {
 			t.Fatal(err)
 		}

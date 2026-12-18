@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -196,7 +197,7 @@ func RuleViolations(m history.Model) []history.Violation {
 	}
 	for _, sid := range slices.Sorted(maps.Keys(streams)) {
 		have := streamHave[sid]
-		for _, key := range within(keyspace.StreamEventGroupSpan(uint64(sid))) {
+		for _, key := range within(keyspace.StreamEventGroupSpan(sid)) {
 			if _, kt, seq, err := keyspace.DecodeStreamBySeqKey([]byte(key)); err == nil {
 				tid, hasTenant := kt.ID()
 				if !have[streamSeqKey{hasTenant: hasTenant, tenant: tid, seq: seq}] {
@@ -296,11 +297,11 @@ func RuleViolations(m history.Model) []history.Violation {
 		for k := range state.uniques {
 			state.uniques[k] = map[string]string{}
 		}
-		for _, key := range within(keyspace.TableRowGroupSpan(uint64(id))) {
+		for _, key := range within(keyspace.TableRowGroupSpan(id)) {
 			vs = append(vs, state.row(rules, key)...)
 		}
 		// Verify unique entries.
-		for _, key := range within(keyspace.UniqueEntryGroupSpan(uint64(id))) {
+		for _, key := range within(keyspace.UniqueEntryGroupSpan(id)) {
 			if _, ok := state.entries[key]; !ok {
 				vs = append(vs, stateViolation("the table %d has the entry %x, which no row of the table gives", id, key))
 			}
@@ -313,12 +314,12 @@ func RuleViolations(m history.Model) []history.Violation {
 		// Verify row_id_counter entries.
 		hasRowIDs, hasBitmap := catalog.HasRowIDs(t), catalog.HasBitmapIndexes(t)
 		counters := map[string]uint64{}
-		for _, key := range within(keyspace.RowIdCounterGroupSpan(uint64(id))) {
+		for _, key := range within(keyspace.RowIdCounterGroupSpan(id)) {
 			if !hasRowIDs {
 				vs = append(vs, stateViolation("the table %d, which has no row IDs, has row_id_counter entry %x", id, key))
 				continue
 			}
-			if _, _, err := keyspace.DecodeRowIdCounterKey([]byte(key), t.TenantTypeID()); err != nil {
+			if _, _, err := keyspace.DecodeRowIdCounterKey([]byte(key), ids.TenantTypeID(t.TenantTypeID())); err != nil {
 				vs = append(vs, stateViolation("the table %d row_id_counter key %x does not decode: %v", id, key, err))
 				continue
 			}
@@ -339,12 +340,12 @@ func RuleViolations(m history.Model) []history.Violation {
 			}
 		}
 		// Verify row_id_map entries.
-		for _, key := range within(keyspace.RowIdMapGroupSpan(uint64(id))) {
+		for _, key := range within(keyspace.RowIdMapGroupSpan(id)) {
 			if !hasRowIDs {
 				vs = append(vs, stateViolation("the table %d, which has no row IDs, has row_id_map entry %x", id, key))
 				continue
 			}
-			if _, _, _, err := keyspace.DecodeRowIdMapKey([]byte(key), t.TenantTypeID()); err != nil {
+			if _, _, _, err := keyspace.DecodeRowIdMapKey([]byte(key), ids.TenantTypeID(t.TenantTypeID())); err != nil {
 				vs = append(vs, stateViolation("the table %d row_id_map key %x does not decode: %v", id, key, err))
 				continue
 			}
@@ -360,7 +361,7 @@ func RuleViolations(m history.Model) []history.Violation {
 			}
 		}
 		// Verify bitmap forward (0x00) and reverse (0x01) index entries.
-		for _, key := range within(keyspace.IndexEntryGroupSpan(uint64(id))) {
+		for _, key := range within(keyspace.IndexEntryGroupSpan(id)) {
 			if !hasBitmap {
 				vs = append(vs, stateViolation("the unindexed table %d has index_entry %x", id, key))
 				continue
@@ -589,15 +590,15 @@ func (s *tableState) row(r *stateRules, key string) []history.Violation {
 				s.rowIDMaps[mapKey] = be.PKBytes
 				kt := keyspace.NoTenant()
 				if t.HasTenant() {
-					kt = keyspace.ForTenant(t.TenantTypeID(), tn)
+					kt = keyspace.ForTenant(ids.TenantTypeID(t.TenantTypeID()), tn)
 				}
-				if ctrKey, cerr := keyspace.RowIdCounterKey(uint64(t.ID), kt); cerr == nil {
+				if ctrKey, cerr := keyspace.RowIdCounterKey(t.ID, kt); cerr == nil {
 					ck := string(ctrKey)
 					if rowID > s.maxRowIDs[ck] {
 						s.maxRowIDs[ck] = rowID
 					}
 				}
-				off := keyspace.BitmapChunkOffset(rowID)
+				off := keyspace.BitmapChunkOffset(ids.RowID(rowID))
 				for _, fk := range be.ForwardKeys {
 					s.fwdChunks[string(fk)] = append(s.fwdChunks[string(fk)], off)
 				}
@@ -983,14 +984,14 @@ func entryRowViolations(lsn logentry.LSN, ch *entryChanges) []history.Violation 
 func isLiveStreamEvent(m history.Model, sid logentry.StreamID, ev logentry.StreamEvent) bool {
 	kt := keyspace.NoTenant()
 	if ev.HasTenant {
-		kt = keyspace.ForTenant(ev.TenantTypeID, ev.Tenant)
+		kt = keyspace.ForTenant(ids.TenantTypeID(ev.TenantTypeID), ev.Tenant)
 	}
-	if k, err := keyspace.StreamBySeqKey(uint64(sid), kt, ev.Seq); err == nil {
+	if k, err := keyspace.StreamBySeqKey(sid, kt, ev.Seq); err == nil {
 		if _, ok := m.Tables[string(k)]; ok {
 			return true
 		}
 	}
-	if k, err := keyspace.StreamSchedBySeqKey(uint64(sid), kt, ev.Seq); err == nil {
+	if k, err := keyspace.StreamSchedBySeqKey(sid, kt, ev.Seq); err == nil {
 		if _, ok := m.Tables[string(k)]; ok {
 			return true
 		}

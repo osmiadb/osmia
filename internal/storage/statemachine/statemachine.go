@@ -65,6 +65,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
@@ -472,7 +473,7 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 	streams := m.streams.Load()
 	// changed holds each stream that e appends to or deletes from.
 	changed := map[logentry.StreamID]bool{}
-	x := m.col.beginTx(m.tables, r.lsn, e.LeaderTime.UnixMicro())
+	x := m.col.beginTx(m.tables, r.lsn, ids.EpochMicrosOf(e.LeaderTime))
 	var b kv.Batch
 	for _, eff := range e.Mutations {
 		switch eff := eff.(type) {

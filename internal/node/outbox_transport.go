@@ -8,9 +8,11 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
@@ -30,7 +32,7 @@ type outboxTransport interface {
 	retire(ctx context.Context, dst keyspace.Tenant, ids [][16]byte, after time.Time) error
 	// receiverShard returns the ID of the shard that holds the receiver
 	// dst.
-	receiverShard(dst keyspace.Tenant) (string, error)
+	receiverShard(dst keyspace.Tenant) (ids.ShardID, error)
 }
 
 // outboxSend is a group of events that a sender sends: its group, the kind
@@ -67,7 +69,7 @@ func (t localOutboxTransport) receiver(dst keyspace.Tenant) (*shardUnit, error) 
 	if !ok {
 		return t.n.global, nil
 	}
-	sh, err := t.n.router.ShardForTenant(dst.TypeID(), id)
+	sh, err := t.n.router.ShardForTenant(uint64(dst.TypeID()), id)
 	if err != nil {
 		return nil, err
 	}
@@ -78,7 +80,7 @@ func (t localOutboxTransport) receiver(dst keyspace.Tenant) (*shardUnit, error) 
 	return ns.unit, nil
 }
 
-func (t localOutboxTransport) receiverShard(dst keyspace.Tenant) (string, error) {
+func (t localOutboxTransport) receiverShard(dst keyspace.Tenant) (ids.ShardID, error) {
 	sh, err := t.receiver(dst)
 	if err != nil {
 		return "", err
@@ -130,7 +132,7 @@ type catalogView struct {
 // targetLimits returns the limits of the Stream or the Queue id of the kind
 // kind in the catalog v. found is false when v has no such Stream or
 // Queue.
-func (v *catalogView) targetLimits(id uint64, kind keyspace.OutboxTargetKind) (commitrequest.StreamLimits, bool, error) {
+func (v *catalogView) targetLimits(id ids.ObjectID, kind keyspace.OutboxTargetKind) (commitrequest.StreamLimits, bool, error) {
 	d, found, err := v.get.Descriptor(catalog.ObjectID(id))
 	if err != nil || !found {
 		return commitrequest.StreamLimits{}, false, err
@@ -138,19 +140,22 @@ func (v *catalogView) targetLimits(id uint64, kind keyspace.OutboxTargetKind) (c
 	switch d := d.(type) {
 	case *catalog.Stream:
 		if kind == keyspace.OutboxTargetStream {
-			return commitrequest.StreamLimits{
-				HasMaxAge: d.HasMaxAge, MaxAgeMicros: d.MaxAgeMicros,
-				HasMaxSize: d.HasMaxSize, MaxSize: d.MaxSizeBytes,
-				HasMaxSizePerTenant: d.HasMaxSizePerTenant, MaxSizePerTenant: d.MaxSizePerTenantBytes,
-				DropOldest: d.OnFull == catalog.OnFullDropOldest,
-			}, true, nil
+			lim := commitrequest.StreamLimits{
+				MaxSize:          limitOf(d.HasMaxSize, d.MaxSizeBytes),
+				MaxSizePerTenant: limitOf(d.HasMaxSizePerTenant, d.MaxSizePerTenantBytes),
+				DropOldest:       d.OnFull == catalog.OnFullDropOldest,
+			}
+			if d.HasMaxAge {
+				lim.MaxAge = opt.Some(ids.DurationMicros(d.MaxAgeMicros))
+			}
+			return lim, true, nil
 		}
 	case *catalog.Queue:
 		if kind == keyspace.OutboxTargetQueue {
 			return commitrequest.StreamLimits{
-				HasMaxSize: d.HasMaxSize, MaxSize: d.MaxSizeBytes,
-				HasMaxSizePerTenant: d.HasMaxSizePerTenant, MaxSizePerTenant: d.MaxSizePerTenantBytes,
-				IsQueue: true,
+				MaxSize:          limitOf(d.HasMaxSize, d.MaxSizeBytes),
+				MaxSizePerTenant: limitOf(d.HasMaxSizePerTenant, d.MaxSizePerTenantBytes),
+				IsQueue:          true,
 			}, true, nil
 		}
 	}
@@ -190,10 +195,10 @@ func commitOutbox(ctx context.Context, sh *shardUnit, after time.Time, build fun
 			return commitrequest.Answer{}, err
 		}
 		ans, err := adj.Commit(ctx, commitrequest.Request{
-			Snapshot:      sh.log.CommittedLSN(),
-			StreamOps:     []commitrequest.StreamOp{op},
-			Catalog:       cv.version,
-			MinCommitTime: after,
+			Snapshot:           sh.log.CommittedLSN(),
+			StreamOps:          []commitrequest.StreamOp{op},
+			BaseCatalogVersion: ids.CatalogVersion(cv.version),
+			MinCommitTime:      after,
 		})
 		if err != nil {
 			return commitrequest.Answer{}, err

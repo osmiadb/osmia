@@ -632,7 +632,7 @@ func (b *buffer) forgetTable(id catalog.ObjectID, changes []RowChange) {
 		b.acct.Unwrite(ch.Key, b.writes[k].value)
 		delete(b.writes, k)
 	}
-	for _, span := range []keyspace.Span{keyspace.IndexEntryGroupSpan(uint64(id)), keyspace.UniqueEntryGroupSpan(uint64(id)), keyspace.RowIdMapGroupSpan(uint64(id))} {
+	for _, span := range []keyspace.Span{keyspace.IndexEntryGroupSpan(id), keyspace.UniqueEntryGroupSpan(id), keyspace.RowIdMapGroupSpan(id)} {
 		for _, k := range b.keys(span.Start, span.End) {
 			b.acct.Unwrite([]byte(k), b.writes[k].value)
 			delete(b.writes, k)

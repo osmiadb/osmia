@@ -14,6 +14,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/testkit/choice"
 )
 
@@ -332,7 +333,7 @@ func (r *cmRun) seal(t *cmTable) error {
 			for range n {
 				t.next[string(tn)] += 1 + mix(t.next[string(tn)]^salt)%3
 				id := t.next[string(tn)]
-				row := Row{EncTenant: tn, RowID: id, PK: fmt.Appendf(nil, "pk-%s-%d", tn, id), KVBytes: uint32(mix(id) % 4096), Values: make([]Value, len(t.schema))}
+				row := Row{EncTenant: tn, RowID: ids.RowID(id), PK: fmt.Appendf(nil, "pk-%s-%d", tn, id), KVBytes: uint32(mix(id) % 4096), Values: make([]Value, len(t.schema))}
 				for j, c := range t.schema {
 					row.Values[j] = patterns[j].value(c.Kind, id)
 				}
@@ -498,18 +499,18 @@ func (r *cmRun) rewrite(t *cmTable) error {
 	var want []Row
 	for _, f := range olds {
 		for i, row := range f.rows {
-			at[cmKey{string(row.EncTenant), row.RowID}] = &f.rows[i]
+			at[cmKey{string(row.EncTenant), uint64(row.RowID)}] = &f.rows[i]
 			vals := map[uint64]Value{}
 			for j, c := range f.cols {
 				vals[c.ID] = row.Values[j]
 			}
-			full[cmKey{string(row.EncTenant), row.RowID}] = vals
+			full[cmKey{string(row.EncTenant), uint64(row.RowID)}] = vals
 		}
 	}
 	keeps := func(row *Row) bool {
 		switch filter {
 		case 1:
-			return mix(row.RowID^salt)%uint64(every) != 0
+			return mix(uint64(row.RowID)^salt)%uint64(every) != 0
 		case 2:
 			return !bytes.Equal(row.EncTenant, drop)
 		case 3:
@@ -518,21 +519,21 @@ func (r *cmRun) rewrite(t *cmTable) error {
 		return true
 	}
 	newValue := func(row *Row, j int, c Column) Value {
-		if j == changeCol && mix(row.RowID^salt^0x5bd1)%uint64(changeEvery) == 0 {
-			return change.value(c.Kind, row.RowID)
+		if j == changeCol && mix(uint64(row.RowID)^salt^0x5bd1)%uint64(changeEvery) == 0 {
+			return change.value(c.Kind, uint64(row.RowID))
 		}
-		if v, ok := full[cmKey{string(row.EncTenant), row.RowID}][c.ID]; ok {
+		if v, ok := full[cmKey{string(row.EncTenant), uint64(row.RowID)}][c.ID]; ok {
 			return v
 		}
 		return t.defaults[c.ID]
 	}
 	for _, key := range slices.SortedFunc(maps.Keys(full), compareKey) {
-		row := Row{EncTenant: []byte(key.tenant), RowID: key.rowID}
+		row := Row{EncTenant: []byte(key.tenant), RowID: ids.RowID(key.rowID)}
 		if !keeps(&row) {
 			continue
 		}
 		old := at[key]
-		row = Row{EncTenant: old.EncTenant, RowID: key.rowID, PK: old.PK, KVBytes: old.KVBytes, Values: make([]Value, len(t.schema))}
+		row = Row{EncTenant: old.EncTenant, RowID: ids.RowID(key.rowID), PK: old.PK, KVBytes: old.KVBytes, Values: make([]Value, len(t.schema))}
 		for j, c := range t.schema {
 			row.Values[j] = newValue(&row, j, c)
 		}
@@ -647,7 +648,7 @@ func (t *cmTable) expected(cols []Column) []cmRead {
 	var out []cmRead
 	for _, f := range t.files {
 		for _, row := range f.rows {
-			e := cmRead{tenant: string(row.EncTenant), rowID: row.RowID, pk: string(row.PK), kv: row.KVBytes}
+			e := cmRead{tenant: string(row.EncTenant), rowID: uint64(row.RowID), pk: string(row.PK), kv: row.KVBytes}
 			for _, c := range cols {
 				j := slices.IndexFunc(f.cols, func(fc Column) bool { return fc.ID == c.ID })
 				var v cmValue
@@ -712,7 +713,7 @@ func sameRead(want, got cmRead) bool {
 // Row Groups that skip does not skip, and the rows of each span that the
 // filter span keeps.
 func scan(proj colpart.TableProjection, cols []Column, skip func(pv colpart.PartView, rg int) bool, span func(s colpart.TenantSpan) bool) ([]cmRead, error) {
-	ids := columnIDs(cols)
+	colIDs := columnIDs(cols)
 	var out []cmRead
 	var b colpart.ColBatch
 	for _, pv := range proj.Parts() {
@@ -731,7 +732,7 @@ func scan(proj colpart.TableProjection, cols []Column, skip func(pv colpart.Part
 				end := int(s.StartRow + s.RowCount)
 				for start := int(s.StartRow); start < end; start += colpart.MaxBatchRows {
 					n := min(colpart.MaxBatchRows, end-start)
-					if err := rr.Read(&b, start, n, ids, colpart.SysAll); err != nil {
+					if err := rr.Read(&b, start, n, colIDs, colpart.SysAll); err != nil {
 						return nil, err
 					}
 					if b.Len != n || len(b.Sel) != n || len(b.RowIDs) != n {
@@ -739,7 +740,7 @@ func scan(proj colpart.TableProjection, cols []Column, skip func(pv colpart.Part
 					}
 					for i := range n {
 						row := cmRead{tenant: string(s.EncTenant), rowID: b.RowIDs[i], pk: string(b.PKs.At(i)), kv: b.KVBytes[i]}
-						for _, id := range ids {
+						for _, id := range colIDs {
 							v := vecOf(&b, id)
 							if v == nil {
 								return nil, fmt.Errorf("Read gave no vector of the column %d", id)
@@ -778,7 +779,7 @@ func compareReads(what string, want, got []cmRead) error {
 // and of a range of values that the ZoneMaps prune. exact also checks each
 // ZoneMap and the tenants of each Row Group.
 func (r *cmRun) checkTable(snap colpart.Snapshot, t *cmTable, exact bool) error {
-	proj := snap.TableProjection(t.id)
+	proj := snap.TableProjection(ids.ObjectID(t.id))
 	if got, want := len(proj.Parts()), len(t.files); got != want {
 		return fmt.Errorf("the snapshot has %d files, want %d", got, want)
 	}
@@ -818,7 +819,7 @@ func (r *cmRun) checkTable(snap colpart.Snapshot, t *cmTable, exact bool) error 
 	lo, hi := pivot.rowID-min(pivot.rowID, h%7), pivot.rowID+h%11
 	inRange := func(tenant string, id uint64) bool { return tenant == pivot.tenant && lo <= id && id <= hi }
 	if got, err = scan(proj, t.schema, nil, func(s colpart.TenantSpan) bool {
-		return string(s.EncTenant) == pivot.tenant && s.MinRowID <= hi && lo <= s.MaxRowID
+		return string(s.EncTenant) == pivot.tenant && s.MinRowID <= ids.RowID(hi) && ids.RowID(lo) <= s.MaxRowID
 	}); err != nil {
 		return err
 	}
@@ -851,11 +852,11 @@ func (r *cmRun) checkPruned(proj colpart.TableProjection, t *cmTable, full []cmR
 	}
 	skipped := 0
 	got, err := scan(proj, t.schema, func(pv colpart.PartView, rg int) bool {
-		z, ok := pv.ZoneMap(rg, c.ID)
-		if !ok || !z.HasMinMax {
+		z, ok := pv.ZoneMap(rg, ids.ColumnID(c.ID))
+		if !ok || !z.MinMax.IsSome() {
 			return ok
 		}
-		if bytes.Compare(z.Max, lo) < 0 || bytes.Compare(hi, z.Min) < 0 {
+		if bytes.Compare(zoneRange(z).Max, lo) < 0 || bytes.Compare(hi, zoneRange(z).Min) < 0 {
 			skipped++
 			return true
 		}
@@ -919,8 +920,8 @@ func checkZones(proj colpart.TableProjection, t *cmTable) error {
 			}
 			for j, c := range f.cols {
 				want := expectedZone(rows, j, c.Kind)
-				got, ok := pv.ZoneMap(rg, c.ID)
-				if !ok || got.HasMinMax != want.HasMinMax || got.NullCount != want.NullCount || got.OversizedCount != want.OversizedCount || !bytes.Equal(got.Min, want.Min) || !bytes.Equal(got.Max, want.Max) {
+				got, ok := pv.ZoneMap(rg, ids.ColumnID(c.ID))
+				if !ok || got.MinMax.IsSome() != want.MinMax.IsSome() || got.NullCount != want.NullCount || got.OversizedCount != want.OversizedCount || !bytes.Equal(zoneRange(got).Min, zoneRange(want).Min) || !bytes.Equal(zoneRange(got).Max, zoneRange(want).Max) {
 					return fmt.Errorf("the ZoneMap of the column %d of a Row Group of the file %x is %+v, want %+v", c.ID, pv.Hash(), got, want)
 				}
 			}

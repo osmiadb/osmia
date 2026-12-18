@@ -137,7 +137,7 @@ func decodeRecord(data []byte) (record, error) {
 
 // streamEndKey returns the key of the end of the stream id.
 func streamEndKey(id logentry.StreamID) []byte {
-	return keyspace.StreamEndKey(uint64(id))
+	return keyspace.StreamEndKey(id)
 }
 
 // streamEndValue returns the value of the key of the end of a stream: the
@@ -161,7 +161,7 @@ func decodeStreamEnd(key, value []byte) (uint64, stream.StreamRoot, error) {
 	if err != nil {
 		return 0, stream.StreamRoot{}, diskerr.Corrupted(fmt.Errorf("the end of stream %d: %w", id, err))
 	}
-	return id, r, nil
+	return uint64(id), r, nil
 }
 
 // decodeStreamEndValue returns the end and the deleted positions that the

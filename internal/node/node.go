@@ -201,6 +201,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -244,17 +245,17 @@ const TickManual = logentry.TickManual
 
 // AllShardIDs returns the canonical 10 shard IDs of a node in deterministic
 // order: "meta", "global", "shard_1".."shard_8".
-func AllShardIDs() []string {
+func AllShardIDs() []ids.ShardID {
 	data := shardmap.DefaultDataShardIDs()
-	ids := make([]string, 0, 2+len(data))
-	ids = append(ids, shardmap.MetaID, shardmap.GlobalID)
-	ids = append(ids, data...)
-	return ids
+	shards := make([]ids.ShardID, 0, 2+len(data))
+	shards = append(shards, shardmap.MetaID, shardmap.GlobalID)
+	shards = append(shards, data...)
+	return shards
 }
 
 // ShardDir returns the State Machine directory path for shardID under dataDir.
-func ShardDir(dataDir, shardID string) string {
-	return filepath.Join(dataDir, ShardsDir, shardID)
+func ShardDir(dataDir string, shardID ids.ShardID) string {
+	return filepath.Join(dataDir, ShardsDir, string(shardID))
 }
 
 const (
@@ -285,7 +286,7 @@ type Options struct {
 	// Journals, when it is not nil, holds the Journal of each shard, by the
 	// ID of the shard, in place of the shards of a CommitLog that Open
 	// opens. It must hold a Journal for each shard. The node closes them.
-	Journals map[string]journal.Log
+	Journals map[ids.ShardID]journal.Log
 	// MaxSharedDataBytes is the limit of the bytes of the data of the
 	// SHARED tables. When it is 0 or less, the limit is 1 GiB.
 	MaxSharedDataBytes int64
@@ -294,7 +295,7 @@ type Options struct {
 }
 
 type shardUnit struct {
-	id       string
+	id       ids.ShardID
 	log      journal.Log
 	machine  *statemachine.Machine
 	run      *journalRun
@@ -368,7 +369,7 @@ type Node struct {
 	catalogs   *catalog.Versions
 	holding    atomic.Bool
 	shards     []*shardUnit
-	byID       map[string]*shardUnit
+	byID       map[ids.ShardID]*shardUnit
 	meta       *shardUnit
 	global     *shardUnit
 	dataShards []*shardUnit // global and shard_1..shard_8
@@ -488,15 +489,15 @@ func open(o Options) (*Node, error) {
 		Columnar: columnar.Options{Cache: colCache, OnCorrupt: onColumnarCorrupt(stop), OnFatalIO: stop, Files: pool.Files()},
 	}
 
-	ids := AllShardIDs()
-	for _, id := range ids {
+	shardIDs := AllShardIDs()
+	for _, id := range shardIDs {
 		if o.Journals != nil && o.Journals[id] == nil {
 			_ = pool.Close()
 			return nil, fmt.Errorf("open the node: the options give no journal of shard %q", id)
 		}
 	}
 	var cl clusterLog
-	var shardLog func(id string) (journal.Log, error)
+	var shardLog func(id ids.ShardID) (journal.Log, error)
 	if !o.InMemory {
 		if err := makeDataDir(o.FS, o.Dir); err != nil {
 			_ = pool.Close()
@@ -506,7 +507,7 @@ func open(o Options) (*Node, error) {
 			_ = pool.Close()
 			return nil, err
 		}
-		if err := makeShardDirs(o.FS, o.Dir, ids); err != nil {
+		if err := makeShardDirs(o.FS, o.Dir, shardIDs); err != nil {
 			_ = pool.Close()
 			return nil, err
 		}
@@ -515,7 +516,7 @@ func open(o Options) (*Node, error) {
 	case o.Journals != nil:
 	case o.InMemory:
 		c := mem.NewCluster()
-		cl, shardLog = c, func(id string) (journal.Log, error) { return c.Shard(id) }
+		cl, shardLog = c, func(id ids.ShardID) (journal.Log, error) { return c.Shard(string(id)) }
 	default:
 		c, err := commitlog.Open(o.FS, filepath.Join(o.Dir, WALDir), commitlog.Options{
 			SegmentSize: o.SegmentSize,
@@ -527,10 +528,10 @@ func open(o Options) (*Node, error) {
 			_ = pool.Close()
 			return nil, fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
 		}
-		cl, shardLog = c, func(id string) (journal.Log, error) { return c.Shard(id) }
+		cl, shardLog = c, func(id ids.ShardID) (journal.Log, error) { return c.Shard(string(id)) }
 	}
 
-	shards := make([]*shardUnit, 0, len(ids))
+	shards := make([]*shardUnit, 0, len(shardIDs))
 	cleanup := func(cause error) error {
 		for _, sh := range shards {
 			if sh.log != nil {
@@ -557,8 +558,8 @@ func open(o Options) (*Node, error) {
 		return cause
 	}
 
-	logs := make([]journal.Log, 0, len(ids))
-	for _, id := range ids {
+	logs := make([]journal.Log, 0, len(shardIDs))
+	for _, id := range shardIDs {
 		if cl == nil {
 			logs = append(logs, o.Journals[id])
 			continue
@@ -578,20 +579,20 @@ func open(o Options) (*Node, error) {
 		logs = append(logs, sl)
 	}
 
-	machines := make([]*statemachine.Machine, len(ids))
-	openErrs := make([]error, len(ids))
-	background.ForkJoin(len(ids), func(i int) {
+	machines := make([]*statemachine.Machine, len(shardIDs))
+	openErrs := make([]error, len(shardIDs))
+	background.ForkJoin(len(shardIDs), func(i int) {
 		so := opts
-		so.CatalogOnly = ids[i] == shardmap.MetaID
+		so.CatalogOnly = shardIDs[i] == shardmap.MetaID
 		if o.InMemory {
-			machines[i], openErrs[i] = statemachine.Open(vfs.NewMem(), ids[i], so)
+			machines[i], openErrs[i] = statemachine.Open(vfs.NewMem(), string(shardIDs[i]), so)
 		} else {
-			machines[i], openErrs[i] = statemachine.Open(o.FS, ShardDir(o.Dir, ids[i]), so)
+			machines[i], openErrs[i] = statemachine.Open(o.FS, ShardDir(o.Dir, shardIDs[i]), so)
 		}
 	})
 
 	var firstErr error
-	for i, id := range ids {
+	for i, id := range shardIDs {
 		if openErrs[i] == nil && machines[i] != nil && cl != nil {
 			openErrs[i] = checkWALEnd(id, machines[i], logs[i])
 		}
@@ -618,7 +619,7 @@ func open(o Options) (*Node, error) {
 	if firstErr != nil {
 		return nil, cleanup(firstErr)
 	}
-	globalView, err := machines[slices.Index(ids, shardmap.GlobalID)].Views().View()
+	globalView, err := machines[slices.Index(shardIDs, shardmap.GlobalID)].Views().View()
 	if err != nil {
 		return nil, cleanup(err)
 	}
@@ -642,7 +643,7 @@ func open(o Options) (*Node, error) {
 // State Machine applies only committed entries, so the WAL lost the entries
 // that the state holds, and can never give them again. The Run of the WAL
 // refuses a Machine past its end.
-func checkWALEnd(id string, m *statemachine.Machine, l journal.Log) error {
+func checkWALEnd(id ids.ShardID, m *statemachine.Machine, l journal.Log) error {
 	state, committed := m.AppliedLSN(), l.CommittedLSN()
 	if state <= committed {
 		return nil
@@ -656,7 +657,7 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 	if o.MaxSharedDataBytes <= 0 {
 		o.MaxSharedDataBytes = defaultMaxSharedDataBytes
 	}
-	byID := make(map[string]*shardUnit, len(shards))
+	byID := make(map[ids.ShardID]*shardUnit, len(shards))
 	for _, sh := range shards {
 		byID[sh.id] = sh
 	}
@@ -929,11 +930,11 @@ func (n *Node) initOrLoadShardMap(ctx context.Context) (shardmap.Map, error) {
 		return shardmap.Map{}, err
 	}
 	ans, err := adj.Commit(ctx, commitrequest.Request{
-		Snapshot:  lsn,
-		Reads:     []commitrequest.Range{commitrequest.Point(key)},
-		Writes:    []commitrequest.Range{commitrequest.Point(key)},
-		Mutations: []logentry.Mutation{logentry.TablePut{Key: key, Value: data}},
-		Catalog:   catVer,
+		Snapshot:           lsn,
+		Reads:              []commitrequest.Range{commitrequest.Point(key)},
+		Writes:             []commitrequest.Range{commitrequest.Point(key)},
+		Mutations:          []logentry.Mutation{logentry.TablePut{Key: key, Value: data}},
+		BaseCatalogVersion: ids.CatalogVersion(catVer),
 	})
 	if err != nil {
 		return shardmap.Map{}, err
@@ -1083,7 +1084,7 @@ func (a shardApplier) AppliedLSN() logentry.LSN {
 func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 	sh := a.sh
 	n := a.n
-	var droppedConsumers []uint64
+	var droppedConsumers []ids.ObjectID
 	var schedules bool
 	if sh.id == shardmap.MetaID {
 		e, err := logentry.DecodeEntry(lsn, data)
@@ -1302,7 +1303,7 @@ func (n *Node) pending() int64 {
 func (n *Node) Machine() *statemachine.Machine { return n.global.machine }
 
 // ShardMachine returns the State Machine of shardID, or nil if unknown.
-func (n *Node) ShardMachine(shardID string) *statemachine.Machine {
+func (n *Node) ShardMachine(shardID ids.ShardID) *statemachine.Machine {
 	if sh := n.byID[shardID]; sh != nil {
 		return sh.machine
 	}
@@ -1322,17 +1323,17 @@ func (n *Node) Machines() []*statemachine.Machine {
 func (n *Node) Journal() journal.Log { return n.global.log }
 
 // ShardJournal returns the Journal of shardID, or nil if unknown.
-func (n *Node) ShardJournal(shardID string) journal.Log {
+func (n *Node) ShardJournal(shardID ids.ShardID) journal.Log {
 	if sh := n.byID[shardID]; sh != nil {
 		return sh.log
 	}
 	return nil
 }
 
-func makeShardDirs(fsys vfs.FS, dir string, ids []string) error {
+func makeShardDirs(fsys vfs.FS, dir string, shardIDs []ids.ShardID) error {
 	shardsRoot := filepath.Join(dir, ShardsDir)
 	created := false
-	for _, id := range ids {
+	for _, id := range shardIDs {
 		sdir := ShardDir(dir, id)
 		info, err := fsys.Stat(sdir)
 		switch {

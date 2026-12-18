@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -63,7 +64,7 @@ type drainConsumer struct {
 
 // takes reports whether c takes the event of the tenant with the
 // visible_at at and the sequence number seq that becomes visible.
-func (c *drainConsumer) takes(at int64, seq uint64) bool {
+func (c *drainConsumer) takes(at ids.EpochMicros, seq uint64) bool {
 	return c.queue || c.stats.TakesVisible(c.meta, at, seq)
 }
 
@@ -110,7 +111,7 @@ func (d *drainState) truncate(s catalog.ObjectID) {
 // becomeVisible makes the event of the tenant in the Stream or the Queue s
 // with the visible_at at and the sequence number seq wait for each
 // Consumer of s that takes it, or for the Queue s.
-func (d *drainState) becomeVisible(s catalog.ObjectID, at int64, seq uint64) {
+func (d *drainState) becomeVisible(s catalog.ObjectID, at ids.EpochMicros, seq uint64) {
 	for _, c := range d.consumers {
 		if c.stream == s && c.takes(at, seq) {
 			d.pending[c.id]++
@@ -162,12 +163,12 @@ func (t *Tx) CheckDrained(tn tenant.Key) error {
 	if err := t.Failed(); err != nil {
 		return err
 	}
-	now := t.Time().UnixMicro()
+	now := ids.EpochMicrosOf(t.Time())
 	d, err := t.snapshotDrain(tn, now)
 	if err != nil {
 		return err
 	}
-	kt := keyTenant(tn)
+	kt := KeyTenant(tn)
 	for i := range t.streamOps {
 		op := &t.streamOps[i]
 		switch op.kind {
@@ -206,24 +207,24 @@ func (t *Tx) CheckDrained(tn tenant.Key) error {
 			}
 		case opDeleteDLQ:
 			x := op.deleteDLQ
-			if eventTenant(x.HasTenant, x.TenantTypeID, x.Tenant) == kt {
+			if x.Tenant == kt {
 				take(d.dlq, catalog.ObjectID(x.Consumer), uint64(len(x.Items)))
 			}
 		case opRedrive:
 			x := op.redrive
-			if eventTenant(x.HasTenant, x.TenantTypeID, x.Tenant) == kt {
+			if x.Tenant == kt {
 				n := min(d.dlq[catalog.ObjectID(x.Consumer)], uint64(len(x.Items)))
 				take(d.dlq, catalog.ObjectID(x.Consumer), n)
 				d.pending[catalog.ObjectID(x.Consumer)] += n
 			}
 		case opCancel:
 			x := op.cancel
-			if eventTenant(x.HasTenant, x.TenantTypeID, x.Tenant) == kt {
+			if x.Tenant == kt {
 				take(d.scheduled, catalog.ObjectID(x.Stream), 1)
 			}
 		case opSettle:
 			x := op.settle
-			if eventTenant(x.HasTenant, x.TenantTypeID, x.Tenant) != kt {
+			if x.Tenant != kt {
 				continue
 			}
 			switch x.Action {
@@ -242,7 +243,7 @@ func (t *Tx) CheckDrained(tn tenant.Key) error {
 			}
 		case opSeek:
 			x := op.seek
-			if eventTenant(x.HasTenant, x.TenantTypeID, x.Tenant) == kt {
+			if x.Tenant == kt {
 				d.unsure = true
 			}
 		}
@@ -257,12 +258,12 @@ func (t *Tx) CheckDrained(tn tenant.Key) error {
 // at the snapshot of t and the time now, in the Consumers, the Queues, and
 // the Streams of its tenant type in the catalog of t, and in its outbox.
 // It records no read.
-func (t *Tx) snapshotDrain(tn tenant.Key, now int64) (*drainState, error) {
+func (t *Tx) snapshotDrain(tn tenant.Key, now ids.EpochMicros) (*drainState, error) {
 	o, err := objects(writesOver{t: t, state: t.snapshot}, t.Catalog())
 	if err != nil {
 		return nil, err
 	}
-	typeID, kt := tn.TypeID(), keyTenant(tn)
+	typeID, kt := tn.TypeID(), KeyTenant(tn)
 	d := &drainState{
 		pending: map[catalog.ObjectID]uint64{}, dlq: map[catalog.ObjectID]uint64{}, scheduled: map[catalog.ObjectID]uint64{},
 		nextSeq: map[catalog.ObjectID]uint64{},
@@ -288,7 +289,7 @@ func (t *Tx) snapshotDrain(tn tenant.Key, now int64) (*drainState, error) {
 		d.consumers = append(d.consumers, &drainConsumer{id: c.ID, stream: c.Stream, meta: meta})
 	}
 	for _, c := range d.consumers {
-		key, err := keyspace.ConsumerTenantStatsKey(uint64(c.id), kt)
+		key, err := keyspace.ConsumerTenantStatsKey(c.id, kt)
 		if err != nil {
 			return nil, err
 		}
@@ -306,7 +307,7 @@ func (t *Tx) snapshotDrain(tn tenant.Key, now int64) (*drainState, error) {
 		d.dlq[c.id] = c.stats.DLQCount
 	}
 	for _, s := range events {
-		v, found, err := t.Lookup(keyspace.StreamShardStatsKey(uint64(s)))
+		v, found, err := t.Lookup(keyspace.StreamShardStatsKey(s))
 		if err != nil {
 			return nil, err
 		}
@@ -318,7 +319,7 @@ func (t *Tx) snapshotDrain(tn tenant.Key, now int64) (*drainState, error) {
 			}
 			d.nextSeq[s] = shard.NextSeq
 		}
-		key, err := keyspace.StreamTenantStatsKey(uint64(s), kt)
+		key, err := keyspace.StreamTenantStatsKey(s, kt)
 		if err != nil {
 			return nil, err
 		}
@@ -361,8 +362,8 @@ func (t *Tx) snapshotDrain(tn tenant.Key, now int64) (*drainState, error) {
 // consumerMeta returns the state on the shard of the Consumer c of a
 // Stream at the snapshot of t: the state that the shard holds, or else the
 // state that the commit at the time now gives it.
-func (t *Tx) consumerMeta(c *catalog.Consumer, now int64) (keyspace.ConsumerShardMeta, error) {
-	v, found, err := t.Lookup(keyspace.ConsumerShardMetaKey(uint64(c.ID)))
+func (t *Tx) consumerMeta(c *catalog.Consumer, now ids.EpochMicros) (keyspace.ConsumerShardMeta, error) {
+	v, found, err := t.Lookup(keyspace.ConsumerShardMetaKey(c.ID))
 	if err != nil {
 		return keyspace.ConsumerShardMeta{}, err
 	}
@@ -373,7 +374,7 @@ func (t *Tx) consumerMeta(c *catalog.Consumer, now int64) (keyspace.ConsumerShar
 	case catalog.StartLatest:
 		return keyspace.ConsumerShardMeta{StartVisibleAt: now, LatestMode: true}, nil
 	case catalog.StartTime:
-		return keyspace.ConsumerShardMeta{StartVisibleAt: c.StartAtMicros}, nil
+		return keyspace.ConsumerShardMeta{StartVisibleAt: ids.EpochMicros(c.StartAtMicros)}, nil
 	case catalog.StartEarliest:
 	}
 	return keyspace.ConsumerShardMeta{StartVisibleAt: math.MinInt64}, nil
@@ -383,12 +384,12 @@ func (t *Tx) consumerMeta(c *catalog.Consumer, now int64) (keyspace.ConsumerShar
 // the Queue s whose visible_at is at or before now visible in d. No event
 // has the largest sequence number, so the key of now and that number
 // bounds the events that are due.
-func (t *Tx) promoteDue(d *drainState, s catalog.ObjectID, kt keyspace.Tenant, now int64) error {
-	span, err := keyspace.StreamSchedByTimeSpan(uint64(s), kt)
+func (t *Tx) promoteDue(d *drainState, s catalog.ObjectID, kt keyspace.Tenant, now ids.EpochMicros) error {
+	span, err := keyspace.StreamSchedByTimeSpan(s, kt)
 	if err != nil {
 		return err
 	}
-	end, err := keyspace.StreamSchedByTimeKey(uint64(s), kt, now, math.MaxUint64)
+	end, err := keyspace.StreamSchedByTimeKey(s, kt, now, math.MaxUint64)
 	if err != nil {
 		return err
 	}

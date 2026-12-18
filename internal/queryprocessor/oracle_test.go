@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -292,7 +293,7 @@ func TestWorldTopologyAndRoutingOracle(t *testing.T) {
 	}
 
 	// Phase 2: Populate remaining 2 tenants on shard_8 (16 tenants across all 8 shards).
-	for _, tn := range byShard[sids[len(sids)-1]] {
+	for _, tn := range byShard[ids.ShardID(string(sids[len(sids)-1]))] {
 		e.execTenant(tn, twinStepsQP(w.SeedTenant(tn)...)...)
 	}
 	for _, q := range w.GenerateCrossStoreQueries() {
@@ -420,7 +421,7 @@ func TestWorldRepresentationTLPAndBoundaryOracle(t *testing.T) {
 		if err != nil || !found {
 			t.Fatalf("lookup %s: found=%v err=%v", tableName, found, err)
 		}
-		ctrKey, err := keyspace.RowIdCounterKey(uint64(target.ID), keyspace.NoTenant())
+		ctrKey, err := keyspace.RowIdCounterKey(target.ID, keyspace.NoTenant())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -547,7 +548,7 @@ func TestWorldSchemaEvolutionAndBuildAgainOracle(t *testing.T) {
 					_ = v.Close()
 					t.Fatalf("lookup wi_orgs: found=%v err=%v", found, err)
 				}
-				span := keyspace.RowIdMapGroupSpan(uint64(target.ID))
+				span := keyspace.RowIdMapGroupSpan(target.ID)
 				var leftover int
 				err = v.Scan(span.Start, span.End, func(_, _ []byte) error {
 					leftover++

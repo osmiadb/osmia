@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -37,7 +38,7 @@ func (r *run) systemView(n *plan.SystemView, _ *bind.Env, _ []types.Value, out e
 		c.SystemLookup = sl.SystemLookup(ctx, r.tx.Tenant(), r.tx.LookupRange)
 	}
 	if sl, ok := r.tx.(interface {
-		SystemShardLookup(lower, upper []byte, fn func(shardID string, key, value []byte) error) error
+		SystemShardLookup(lower, upper []byte, fn func(shardID ids.ShardID, key, value []byte) error) error
 	}); ok {
 		c.SystemShardLookup = sl.SystemShardLookup
 	} else if sl, ok := r.lead.(interface {

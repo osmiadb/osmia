@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+
+	"github.com/osmiadb/osmia/internal/format/ids"
 )
 
 // A receipt names one event to a later request that settles it: a
@@ -51,7 +53,7 @@ var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 // Receipt is what a receipt holds.
 type Receipt struct {
 	Kind      ReceiptKind
-	ObjectID  uint64
+	ObjectID  ids.ObjectID
 	EventID   [16]byte
 	SeekEpoch uint64
 	Token     uint64
@@ -81,9 +83,9 @@ func EncodeReceipt(r Receipt) (string, error) {
 	}
 	b := make([]byte, 0, receiptFixed+len(id)+receiptCRC)
 	b = append(b, receiptVersion)
-	b = binary.BigEndian.AppendUint64(b, r.Tenant.typeID)
+	b = binary.BigEndian.AppendUint64(b, uint64(r.Tenant.typeID))
 	b = append(b, byte(r.Kind))
-	b = binary.BigEndian.AppendUint64(b, r.ObjectID)
+	b = binary.BigEndian.AppendUint64(b, uint64(r.ObjectID))
 	b = append(b, r.EventID[:]...)
 	b = binary.BigEndian.AppendUint64(b, r.SeekEpoch)
 	b = binary.BigEndian.AppendUint64(b, r.Token)
@@ -117,10 +119,10 @@ func DecodeReceipt(s string) (Receipt, error) {
 	if body[0] != receiptVersion {
 		return Receipt{}, fmt.Errorf("%w: its version %d has no meaning", ErrReceipt, body[0])
 	}
-	typeID := binary.BigEndian.Uint64(body[1:])
+	typeID := ids.TenantTypeID(binary.BigEndian.Uint64(body[1:]))
 	r := Receipt{
 		Kind:      ReceiptKind(body[9]),
-		ObjectID:  binary.BigEndian.Uint64(body[10:]),
+		ObjectID:  ids.ObjectID(binary.BigEndian.Uint64(body[10:])),
 		EventID:   [16]byte(body[18:34]),
 		SeekEpoch: binary.BigEndian.Uint64(body[34:]),
 		Token:     binary.BigEndian.Uint64(body[42:]),
@@ -134,7 +136,7 @@ func DecodeReceipt(s string) (Receipt, error) {
 		return Receipt{}, fmt.Errorf("%w: its flags %#x have a bit with no meaning", ErrReceipt, flags)
 	case flags&receiptHasTenant == 0 && len(id) != 0:
 		return Receipt{}, fmt.Errorf("%w: it has %d bytes of a tenant ID and no tenant", ErrReceipt, len(id))
-	case flags&receiptHasTenant == 0 && typeID != 0:
+	case flags&receiptHasTenant == 0 && typeID != ids.NoTenantType:
 		return Receipt{}, fmt.Errorf("%w: it has the tenant type ID %d and no tenant", ErrReceipt, typeID)
 	case flags&receiptHasTenant != 0 && len(id) == 0:
 		return Receipt{}, fmt.Errorf("%w: it has a tenant with an empty tenant ID", ErrReceipt)

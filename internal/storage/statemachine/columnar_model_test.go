@@ -20,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -93,8 +94,8 @@ func (t *smTable) clone() *smTable {
 	for tn, rows := range t.rows {
 		c.rows[tn] = maps.Clone(rows)
 	}
-	for tn, ids := range t.reserved {
-		c.reserved[tn] = slices.Clone(ids)
+	for tn, reserved := range t.reserved {
+		c.reserved[tn] = slices.Clone(reserved)
 	}
 	return c
 }
@@ -113,7 +114,7 @@ func (t *smTable) tenant(tn string) keyspace.Tenant {
 	if t.typeID == 0 {
 		return keyspace.NoTenant()
 	}
-	return keyspace.ForTenant(t.typeID, tn)
+	return keyspace.ForTenant(ids.TenantTypeID(t.typeID), tn)
 }
 
 // smHeld is a View that the test holds, with the model and the Digest of
@@ -344,7 +345,7 @@ func (r *smRun) create(t *smTable) error {
 // define writes the definition of t.
 func (r *smRun) define(t *smTable) error {
 	desc := &internalv1.Descriptor{Kind: &internalv1.Descriptor_Table{Table: &internalv1.TableDescriptor{TenantTypeId: t.typeID, MaxColumnId: uint32(t.schema[len(t.schema)-1].ID)}}}
-	if err := r.apply(logentry.TablePut{Key: keyspace.DescriptorKey(t.id), Value: marshal(r.t, desc)}); err != nil {
+	if err := r.apply(logentry.TablePut{Key: keyspace.DescriptorKey(ids.ObjectID(t.id)), Value: marshal(r.t, desc)}); err != nil {
 		return err
 	}
 	r.catalog = r.m.AppliedLSN()
@@ -379,23 +380,23 @@ func (r *smRun) apply(muts ...logentry.Mutation) error {
 
 // rowKey returns the key of the row pk of the tenant tn of t.
 func (t *smTable) rowKey(tn, pk string) ([]byte, error) {
-	prefix, err := keyspace.TableRowPrefix(t.id, t.tenant(tn))
+	prefix, err := keyspace.TableRowPrefix(ids.ObjectID(t.id), t.tenant(tn))
 	return append(prefix, pk...), err
 }
 
 // encTenant returns the tenant part of the keys of the rows of tn.
 func (t *smTable) encTenant(tn string) (string, error) {
-	prefix, err := keyspace.TableRowPrefix(t.id, t.tenant(tn))
+	prefix, err := keyspace.TableRowPrefix(ids.ObjectID(t.id), t.tenant(tn))
 	if err != nil {
 		return "", err
 	}
-	return string(prefix[len(keyspace.TableRowGroupSpan(t.id).Start):]), nil
+	return string(prefix[len(keyspace.TableRowGroupSpan(ids.ObjectID(t.id)).Start):]), nil
 }
 
 // tenantOfEnc returns the tenant ID of the tenant part enc of a key of a row
 // of t.
 func (t *smTable) tenantOfEnc(enc []byte) (string, error) {
-	_, tn, _, err := keyspace.DecodeTableRowPrefix(append(slices.Clone(keyspace.TableRowGroupSpan(t.id).Start), enc...), t.typeID)
+	_, tn, _, err := keyspace.DecodeTableRowPrefix(append(slices.Clone(keyspace.TableRowGroupSpan(ids.ObjectID(t.id)).Start), enc...), ids.TenantTypeID(t.typeID))
 	if err != nil {
 		return "", err
 	}
@@ -653,7 +654,7 @@ func (r *smRun) runningStep() (int, bool) {
 
 // counterKey returns the key of the counter of the Row IDs of tn.
 func (t *smTable) counterKey(tn string) ([]byte, error) {
-	return keyspace.RowIdCounterKey(t.id, t.tenant(tn))
+	return keyspace.RowIdCounterKey(ids.ObjectID(t.id), t.tenant(tn))
 }
 
 // put inserts new rows of a random tenant of t in one entry.
@@ -701,7 +702,7 @@ func (r *smRun) newPK(prefix string) string {
 // insertMuts returns the mutations of an insert of the row pk of tn, and
 // adds the row to the model.
 func (r *smRun) insertMuts(t *smTable, tn, pk string, row smRow) ([]logentry.Mutation, error) {
-	idKey, err := keyspace.RowIdMapKey(t.id, t.tenant(tn), row.rowID)
+	idKey, err := keyspace.RowIdMapKey(ids.ObjectID(t.id), t.tenant(tn), ids.RowID(row.rowID))
 	if err != nil {
 		return nil, err
 	}
@@ -778,7 +779,7 @@ func (r *smRun) del(t *smTable) error {
 	for _, pk := range pks {
 		r.cov.deletes++
 		row := t.rows[tn][pk]
-		idKey, err := keyspace.RowIdMapKey(t.id, t.tenant(tn), row.rowID)
+		idKey, err := keyspace.RowIdMapKey(ids.ObjectID(t.id), t.tenant(tn), ids.RowID(row.rowID))
 		if err != nil {
 			return err
 		}
@@ -816,16 +817,16 @@ func (r *smRun) lateInsert() error {
 	}
 	sl := choice.Pick(r.src, slots)
 	t, tn := sl.t, sl.tn
-	ids := t.reserved[tn]
-	i := r.src.IntN(len(ids))
-	rowID := ids[i]
-	t.reserved[tn] = slices.Delete(slices.Clone(ids), i, i+1)
+	reserved := t.reserved[tn]
+	i := r.src.IntN(len(reserved))
+	rowID := reserved[i]
+	t.reserved[tn] = slices.Delete(slices.Clone(reserved), i, i+1)
 	r.cov.lateInserts++
 	v, err := r.m.Views().View()
 	if err != nil {
 		return err
 	}
-	wm, err := v.ColumnarWatermark(t.id, t.tenant(tn))
+	wm, err := v.ColumnarWatermark(ids.ObjectID(t.id), t.tenant(tn))
 	err = errors.Join(err, v.Close())
 	if err != nil {
 		return err
@@ -893,11 +894,11 @@ func (t *smTable) tenantDeletes(tn string, byRows bool) ([]logentry.Mutation, er
 			return nil, err
 		}
 	} else {
-		rows, err := keyspace.TableRowSpan(t.id, t.tenant(tn).Scope())
+		rows, err := keyspace.TableRowSpan(ids.ObjectID(t.id), t.tenant(tn).Scope())
 		if err != nil {
 			return nil, err
 		}
-		ids, err := keyspace.RowIdMapSpan(t.id, t.tenant(tn).Scope())
+		ids, err := keyspace.RowIdMapSpan(ids.ObjectID(t.id), t.tenant(tn).Scope())
 		if err != nil {
 			return nil, err
 		}
@@ -918,7 +919,7 @@ func (t *smTable) rowDeletes(tn string) ([]logentry.Mutation, error) {
 		if err != nil {
 			return nil, err
 		}
-		idKey, err := keyspace.RowIdMapKey(t.id, t.tenant(tn), t.rows[tn][pk].rowID)
+		idKey, err := keyspace.RowIdMapKey(ids.ObjectID(t.id), t.tenant(tn), ids.RowID(t.rows[tn][pk].rowID))
 		if err != nil {
 			return nil, err
 		}
@@ -947,7 +948,7 @@ func (t *smTable) tableDeletes(byRows bool) ([]logentry.Mutation, error) {
 			muts = append(muts, m...)
 		}
 	} else {
-		rows, ids, counters := keyspace.TableRowGroupSpan(t.id), keyspace.RowIdMapGroupSpan(t.id), keyspace.RowIdCounterGroupSpan(t.id)
+		rows, ids, counters := keyspace.TableRowGroupSpan(ids.ObjectID(t.id)), keyspace.RowIdMapGroupSpan(ids.ObjectID(t.id)), keyspace.RowIdCounterGroupSpan(ids.ObjectID(t.id))
 		muts = []logentry.Mutation{
 			logentry.TableDeleteRange{Lower: rows.Start, Upper: rows.End},
 			logentry.TableDeleteRange{Lower: ids.Start, Upper: ids.End},
@@ -991,7 +992,7 @@ func (r *smRun) drop(t *smTable) error {
 		return err
 	}
 	if !keep {
-		muts = append(muts, logentry.TableDelete{Key: keyspace.DescriptorKey(t.id)})
+		muts = append(muts, logentry.TableDelete{Key: keyspace.DescriptorKey(ids.ObjectID(t.id))})
 	}
 	if err := r.rangeDelete([]*smTable{t}, muts...); err != nil {
 		return err
@@ -1009,7 +1010,7 @@ func (r *smRun) beginSeal(ti int) error {
 		return nil
 	}
 	t := r.tables[ti]
-	if ok, err := r.m.TrackProjection(t.id, t.typeID); err != nil || !ok {
+	if ok, err := r.m.TrackProjection(ids.ObjectID(t.id), ids.TenantTypeID(t.typeID)); err != nil || !ok {
 		return errors.Join(err, fmt.Errorf("TrackProjection of the table %d = %t, want it tracked", t.id, ok))
 	}
 	v, err := r.m.Views().View()
@@ -1018,7 +1019,7 @@ func (r *smRun) beginSeal(ti int) error {
 	}
 	s := &smStep{view: v, seal: true, enc: map[string]string{}, target: map[string]uint64{}}
 	for _, tn := range t.tenants() {
-		wm, err := v.ColumnarWatermark(t.id, t.tenant(tn))
+		wm, err := v.ColumnarWatermark(ids.ObjectID(t.id), t.tenant(tn))
 		if err != nil {
 			return errors.Join(err, v.Close())
 		}
@@ -1049,7 +1050,7 @@ func (r *smRun) beginSeal(ti int) error {
 func (r *smRun) beginRewrite() error {
 	var parts []statemachine.ColumnarPart
 	for _, p := range r.m.ColumnarParts() {
-		if ti := r.slotOf(p.TableID); ti >= 0 && r.steps[ti] == nil {
+		if ti := r.slotOf(uint64(p.TableID)); ti >= 0 && r.steps[ti] == nil {
 			parts = append(parts, p)
 		}
 	}
@@ -1064,7 +1065,7 @@ func (r *smRun) beginRewrite() error {
 		parts = due
 	}
 	p := parts[r.src.IntN(len(parts))]
-	ti := r.slotOf(p.TableID)
+	ti := r.slotOf(uint64(p.TableID))
 	t := r.tables[ti]
 	v, err := r.m.Views().View()
 	if err != nil {
@@ -1089,7 +1090,7 @@ func (r *smRun) build(ti int, s *smStep) error {
 	s.built = true
 	var err error
 	if s.seal {
-		s.build, err = s.view.BuildSeal(t.id, t.typeID, s.targets, s.cols, r.fill(t, s, false))
+		s.build, err = s.view.BuildSeal(ids.ObjectID(t.id), ids.TenantTypeID(t.typeID), s.targets, s.cols, r.fill(t, s, false))
 		if s.purged {
 			delete(r.steps, ti)
 			if !errors.Is(err, statemachine.ErrProjectionStale) {
@@ -1099,7 +1100,7 @@ func (r *smRun) build(ti int, s *smStep) error {
 			return s.end()
 		}
 	} else {
-		s.build, err = s.view.BuildRewrite(t.id, t.typeID, s.old, s.cols, r.fill(t, s, r.fault == smFaultStaleRewrite))
+		s.build, err = s.view.BuildRewrite(ids.ObjectID(t.id), ids.TenantTypeID(t.typeID), s.old, s.cols, r.fill(t, s, r.fault == smFaultStaleRewrite))
 	}
 	if err != nil {
 		return err
@@ -1119,7 +1120,7 @@ func (r *smRun) fill(t *smTable, s *smStep, wrong bool) statemachine.RowFill {
 		if err != nil {
 			return false, err
 		}
-		if rowID != row.RowID {
+		if ids.RowID(rowID) != row.RowID {
 			return false, fmt.Errorf("the row of the key %x has the Row ID %d, and the build names %d", key, rowID, row.RowID)
 		}
 		row.KVBytes = uint32(len(value))
@@ -1342,13 +1343,13 @@ func (r *smRun) installOver(m *statemachine.Machine, snap *statemachine.Snapshot
 	if err != nil {
 		return err
 	}
-	ti := slices.IndexFunc(r.standbyTables, func(t *smTable) bool { return t.id == p.TableID })
+	ti := slices.IndexFunc(r.standbyTables, func(t *smTable) bool { return ids.ObjectID(t.id) == p.TableID })
 	if ti < 0 {
 		return errors.Join(fmt.Errorf("the standby has a file of the table %d, which the model at its state does not have", p.TableID), v.Close())
 	}
 	t := r.standbyTables[ti]
 	s := &smStep{view: v, cols: slices.Clone(t.schema), table: *t}
-	b, err := v.BuildRewrite(p.TableID, t.typeID, p.Hash, s.cols, r.fill(t, s, false))
+	b, err := v.BuildRewrite(p.TableID, ids.TenantTypeID(t.typeID), p.Hash, s.cols, r.fill(t, s, false))
 	if err != nil {
 		return errors.Join(fmt.Errorf("BuildRewrite on the standby: %w", err), v.Close())
 	}
@@ -1389,7 +1390,7 @@ func (r *smRun) quiesce() error {
 		for range 64 {
 			var due *statemachine.ColumnarPart
 			for _, p := range r.m.ColumnarParts() {
-				if p.TableID == t.id && p.Meta.GetOldestDeletedAtMicros() > 0 {
+				if p.TableID == ids.ObjectID(t.id) && p.Meta.GetOldestDeletedAtMicros() > 0 {
 					due = &p
 					break
 				}
@@ -1426,8 +1427,8 @@ func (r *smRun) quiesce() error {
 // or below it.
 func (r *smRun) checkErased() error {
 	for _, p := range r.m.ColumnarParts() {
-		if r.slotOf(p.TableID) < 0 {
-			return fmt.Errorf("the state names the file %x of the table %d, %s", p.Hash, p.TableID, r.gone(p.TableID))
+		if r.slotOf(uint64(p.TableID)) < 0 {
+			return fmt.Errorf("the state names the file %x of the table %d, %s", p.Hash, p.TableID, r.gone(uint64(p.TableID)))
 		}
 		if p.Meta.GetOldestDeletedAtMicros() != 0 {
 			return fmt.Errorf("after the rewrites the file %x holds deleted rows", p.Hash)
@@ -1563,11 +1564,11 @@ func newSMState(v *statemachine.View, t *smTable) *smState {
 
 func (s *smState) get(tn string) (*internalv1.ColumnarWatermark, *bitmap.RoaringBitmap, error) {
 	if s.wms[tn] == nil {
-		wm, err := s.v.ColumnarWatermark(s.t.id, s.t.tenant(tn))
+		wm, err := s.v.ColumnarWatermark(ids.ObjectID(s.t.id), s.t.tenant(tn))
 		if err != nil {
 			return nil, nil, err
 		}
-		marks, err := s.v.ColumnarMarks(s.t.id, s.t.tenant(tn))
+		marks, err := s.v.ColumnarMarks(ids.ObjectID(s.t.id), s.t.tenant(tn))
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1646,20 +1647,20 @@ func readFileRows(v *statemachine.View, t *smTable, cols []columnar.Column) ([]s
 // files reads the rows of the files of t in v for q, with no filter of the
 // marks and the watermarks.
 func (q *smQuery) files(v *statemachine.View, t *smTable) ([]smOut, error) {
-	ids := make([]uint64, len(q.cols))
+	colIDs := make([]ids.ColumnID, len(q.cols))
 	for i, c := range q.cols {
-		ids[i] = c.ID
+		colIDs[i] = ids.ColumnID(c.ID)
 	}
 	if q.zone {
-		ids = append(ids, 1)
+		colIDs = append(colIDs, 1)
 	}
 	var out []smOut
 	var b colpart.ColBatch
 	zlo, zhi := colpart.Int64Bound(q.zlo), colpart.Int64Bound(q.zhi)
-	for _, p := range v.TableProjection(t.id).Parts() {
+	for _, p := range v.TableProjection(ids.ObjectID(t.id)).Parts() {
 		for rg := range p.RowGroups() {
 			if q.zone {
-				if z, ok := p.ZoneMap(rg, 1); ok && (!z.HasMinMax || bytes.Compare(z.Max, zlo) < 0 || bytes.Compare(zhi, z.Min) < 0) {
+				if z, ok := p.ZoneMap(rg, 1); ok && (!z.MinMax.IsSome() || bytes.Compare(zoneOf(z).Max, zlo) < 0 || bytes.Compare(zhi, zoneOf(z).Min) < 0) {
 					q.skipped++
 					continue
 				}
@@ -1673,18 +1674,18 @@ func (q *smQuery) files(v *statemachine.View, t *smTable) ([]smOut, error) {
 				if err != nil {
 					return nil, err
 				}
-				if q.tenant != nil && (tn != *q.tenant || span.MaxRowID < q.lo || q.hi < span.MinRowID) {
+				if q.tenant != nil && (tn != *q.tenant || span.MaxRowID < ids.RowID(q.lo) || ids.RowID(q.hi) < span.MinRowID) {
 					continue
 				}
 				end := int(span.StartRow + span.RowCount)
 				for start := int(span.StartRow); start < end; start += colpart.MaxBatchRows {
 					n := min(colpart.MaxBatchRows, end-start)
-					if err := rr.Read(&b, start, n, ids, colpart.SysAll); err != nil {
+					if err := rr.Read(&b, start, n, colIDs, colpart.SysAll); err != nil {
 						return nil, err
 					}
 					for i := range n {
 						row := smOut{tenant: tn, rowID: b.RowIDs[i], pk: string(b.PKs.At(i))}
-						for _, id := range ids {
+						for _, id := range colIDs {
 							vec := vecByID(&b, id)
 							row.vals = append(row.vals, vecValue(vec, i))
 							row.oversized = append(row.oversized, vec.Kind != colpart.KindInvalid && vec.Oversized.Test(i))
@@ -1699,7 +1700,7 @@ func (q *smQuery) files(v *statemachine.View, t *smTable) ([]smOut, error) {
 	return out, nil
 }
 
-func vecByID(b *colpart.ColBatch, id uint64) *colpart.Vec {
+func vecByID(b *colpart.ColBatch, id ids.ColumnID) *colpart.Vec {
 	for _, v := range b.Cols {
 		if v.ID == id {
 			return v
@@ -1806,31 +1807,31 @@ type smKV struct {
 func (q *smQuery) kvRows(v *statemachine.View, t *smTable, fn func(tn, pk string, rowID uint64, vals map[uint64]columnar.Value) error) error {
 	if q.tenant != nil {
 		tn := *q.tenant
-		lower, err := keyspace.RowIdMapKey(t.id, t.tenant(tn), q.lo)
+		lower, err := keyspace.RowIdMapKey(ids.ObjectID(t.id), t.tenant(tn), ids.RowID(q.lo))
 		if err != nil {
 			return err
 		}
-		upper, err := keyspace.RowIdMapKey(t.id, t.tenant(tn), q.hi+1)
+		upper, err := keyspace.RowIdMapKey(ids.ObjectID(t.id), t.tenant(tn), ids.RowID(q.hi+1))
 		if err != nil {
 			return err
 		}
 		return v.Scan(lower, upper, func(key, pk []byte) error {
-			_, _, rowID, err := keyspace.DecodeRowIdMapKey(key, t.typeID)
+			_, _, rowID, err := keyspace.DecodeRowIdMapKey(key, ids.TenantTypeID(t.typeID))
 			if err != nil {
 				return err
 			}
 			id, vals, _, found, err := readRow(v, t, tn, pk)
-			if err != nil || !found || id != rowID {
+			if err != nil || !found || ids.RowID(id) != rowID {
 				return fmt.Errorf("the Row ID %d of the primary key %q has the row %d (found %v): %w", rowID, pk, id, found, err)
 			}
-			return fn(tn, string(pk), rowID, vals)
+			return fn(tn, string(pk), uint64(rowID), vals)
 		})
 	}
 	if *q.all == nil {
 		*q.all = []smKV{}
-		span := keyspace.TableRowGroupSpan(t.id)
+		span := keyspace.TableRowGroupSpan(ids.ObjectID(t.id))
 		err := v.Scan(span.Start, span.End, func(key, value []byte) error {
-			_, ks, rest, err := keyspace.DecodeTableRowPrefix(key, t.typeID)
+			_, ks, rest, err := keyspace.DecodeTableRowPrefix(key, ids.TenantTypeID(t.typeID))
 			if err != nil {
 				return err
 			}
@@ -1978,7 +1979,7 @@ func (r *smRun) checkHeld(h *smHeld, fs vfs.FS) error {
 // them and is durable.
 func filesOnDisk(fs vfs.FS, v *statemachine.View, tables []*smTable) error {
 	for _, t := range tables {
-		for _, p := range v.TableProjection(t.id).Parts() {
+		for _, p := range v.TableProjection(ids.ObjectID(t.id)).Parts() {
 			if _, err := fs.Stat(path.Join("state", "columnar", fmt.Sprintf("%x.cpart", p.Hash()))); err != nil {
 				return fmt.Errorf("a View at LSN %d holds the file %x of the table %d, which is not on the disk: %w", v.LSN(), p.Hash(), t.id, err)
 			}
@@ -2205,7 +2206,7 @@ func (r *smRun) lateMarks(t *smTable, v *statemachine.View) uint64 {
 	}
 	var n uint64
 	for _, tn := range t.tenants() {
-		marks, err := v.ColumnarMarks(t.id, t.tenant(tn))
+		marks, err := v.ColumnarMarks(ids.ObjectID(t.id), t.tenant(tn))
 		if err != nil {
 			return 0
 		}
@@ -2235,16 +2236,16 @@ func (r *smRun) checkCounts(v *statemachine.View) error {
 		}
 		spans := map[string][]span{}
 		want := map[[32]byte]uint64{}
-		for _, p := range v.TableProjection(t.id).Parts() {
+		for _, p := range v.TableProjection(ids.ObjectID(t.id)).Parts() {
 			want[p.Hash()] = 0
 			byEnc := map[string]span{}
 			for rg := range p.RowGroups() {
 				for _, ts := range p.Tenants(rg) {
 					sp, ok := byEnc[string(ts.EncTenant)]
 					if !ok {
-						sp = span{hash: p.Hash(), min: ts.MinRowID, max: ts.MaxRowID}
+						sp = span{hash: p.Hash(), min: uint64(ts.MinRowID), max: uint64(ts.MaxRowID)}
 					}
-					sp.min, sp.max = min(sp.min, ts.MinRowID), max(sp.max, ts.MaxRowID)
+					sp.min, sp.max = min(sp.min, uint64(ts.MinRowID)), max(sp.max, uint64(ts.MaxRowID))
 					byEnc[string(ts.EncTenant)] = sp
 				}
 			}
@@ -2259,11 +2260,11 @@ func (r *smRun) checkCounts(v *statemachine.View) error {
 			}
 			ss := spans[enc]
 			slices.SortFunc(ss, func(a, b span) int { return cmp.Compare(a.min, b.min) })
-			wm, err := v.ColumnarWatermark(t.id, t.tenant(tn))
+			wm, err := v.ColumnarWatermark(ids.ObjectID(t.id), t.tenant(tn))
 			if err != nil {
 				return err
 			}
-			marks, err := v.ColumnarMarks(t.id, t.tenant(tn))
+			marks, err := v.ColumnarMarks(ids.ObjectID(t.id), t.tenant(tn))
 			if err != nil {
 				return err
 			}
@@ -2288,4 +2289,10 @@ func (r *smRun) checkCounts(v *statemachine.View) error {
 		}
 	}
 	return nil
+}
+
+// zoneOf returns the Min and the Max of z.
+func zoneOf(z colpart.ZoneMap) colpart.ZoneRange {
+	r, _ := z.MinMax.Get()
+	return r
 }

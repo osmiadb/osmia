@@ -43,7 +43,7 @@ func uniqueCheck(def *catalog.Table, u catalog.Unique) func(tx Txn, acct *accoun
 				return nil
 			}
 		}
-		span, err := keyspace.UniqueEntryValuesSpan(uint64(def.ID), uint64(u.ID), e.kt, e.values)
+		span, err := keyspace.UniqueEntryValuesSpan(def.ID, u.ID, e.kt, e.values)
 		if err != nil {
 			return err
 		}

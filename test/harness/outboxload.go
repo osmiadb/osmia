@@ -16,6 +16,7 @@ import (
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
@@ -108,10 +109,10 @@ const (
 // obOther returns a tenant of h_tenant on another shard than obA.
 func obOther() string {
 	sm := shardmap.Default()
-	shard := sm.ShardForTenant(sqlmodel.TenantType, obA)
+	shard := sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), obA)
 	for k := 0; ; k++ {
 		id := fmt.Sprintf("%s%d", obBase, k)
-		if sm.ShardForTenant(sqlmodel.TenantType, id) != shard {
+		if sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), id) != shard {
 			return id
 		}
 	}

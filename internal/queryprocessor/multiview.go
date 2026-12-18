@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/cursor"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -34,7 +35,7 @@ type shardSnap struct {
 	shard Shard
 	// id names the snapshot in the errors, and now gives the leader time
 	// that its hold counts in.
-	id   string
+	id   ids.ShardID
 	now  func() time.Time
 	view View
 	// lsn is the LSN of view, which stays after an expiry closed view.
@@ -178,7 +179,7 @@ type MultiView struct {
 	// cross is true for a CROSS TENANT query, which reads no event with no
 	// tenant.
 	cross bool
-	byID  map[string]*shardSnap
+	byID  map[ids.ShardID]*shardSnap
 	all   []*shardSnap
 	// taken is the time of the query: the latest leader time that a
 	// snapshot of all was taken at. Each shard reads its leader time after
@@ -192,7 +193,7 @@ type MultiView struct {
 	catalogs  *catalog.Versions
 	// tableType holds the tenant type ID of the keys of each table that
 	// the query reads, or 0 for a table without a tenant column.
-	tableType map[catalog.ObjectID]uint64
+	tableType map[catalog.ObjectID]ids.TenantTypeID
 
 	acct *account.Transaction
 
@@ -280,13 +281,13 @@ func (p *Processor) queryScatterPage(ctx context.Context, req *account.Request, 
 			ctx:       qctx,
 			cancel:    qcancel,
 			meta:      metaSnap,
-			byID:      map[string]*shardSnap{metaSnap.id: metaSnap},
+			byID:      map[ids.ShardID]*shardSnap{metaSnap.id: metaSnap},
 			all:       []*shardSnap{metaSnap},
 			taken:     metaSnap.taken,
 			snapshots: p.snapshots,
 			catalog:   catVer,
 			catalogs:  p.catalogs,
-			tableType: map[catalog.ObjectID]uint64{},
+			tableType: map[catalog.ObjectID]ids.TenantTypeID{},
 			cross:     scope == scopeCross,
 		}
 		mv.acct = req.Transaction(mv.checkExpired)
@@ -346,17 +347,17 @@ func (p *Processor) queryScatterPage(ctx context.Context, req *account.Request, 
 
 		minVer, set := minCatalogVersion(ctx)
 		if set || (p.multiShard && len(targetShards) > 0) || shared {
-			ids := make([]string, 0, len(targetShards)+1)
+			shardIDs := make([]ids.ShardID, 0, len(targetShards)+1)
 			for _, sh := range targetShards {
-				ids = append(ids, sh.ID())
+				shardIDs = append(shardIDs, sh.ID())
 			}
 			if shared {
-				ids = append(ids, shardmap.GlobalID)
+				shardIDs = append(shardIDs, shardmap.GlobalID)
 			}
-			if len(ids) == 0 {
-				ids = []string{shardmap.MetaID}
+			if len(shardIDs) == 0 {
+				shardIDs = []ids.ShardID{shardmap.MetaID}
 			}
-			if err := p.router.CatchUpCatalog(ctx, minVer, ids...); err != nil {
+			if err := p.router.CatchUpCatalog(ctx, minVer, shardIDs...); err != nil {
 				qcancel()
 				releaseMeta()
 				return exec.PageTokens{}, err
@@ -427,10 +428,10 @@ func (p *Processor) queryScatterPage(ctx context.Context, req *account.Request, 
 			}
 		}
 		for _, s := range plan.Scans(pl) {
-			mv.tableType[s.Table.Def.ID] = s.Table.Def.TenantTypeID()
+			mv.tableType[s.Table.Def.ID] = ids.TenantTypeID(s.Table.Def.TenantTypeID())
 		}
 		for _, path := range plan.Paths(pl) {
-			mv.tableType[path.Target.Def.ID] = path.Target.Def.TenantTypeID()
+			mv.tableType[path.Target.Def.ID] = ids.TenantTypeID(path.Target.Def.TenantTypeID())
 		}
 
 		mv.snapEntry = p.snapshots.add(metaSnap.lsn, metaSnap.taken)
@@ -468,7 +469,7 @@ var errCatalogAdvanced = errors.New("the projection of the SHARED tables has a l
 // read a SHARED table never follows a write of the table that g_1 lacks.
 // It fails with errCatalogAdvanced when the catalog of g_1 is past catVer,
 // the catalog of the query.
-func (p *Processor) openCrossShards(ctx context.Context, shards []Shard, tables []uint64, catVer logentry.LSN) (*shardSnap, []*shardSnap, error) {
+func (p *Processor) openCrossShards(ctx context.Context, shards []Shard, tables []ids.ObjectID, catVer logentry.LSN) (*shardSnap, []*shardSnap, error) {
 	reads := make([]commitrequest.Range, 0, 4*len(tables))
 	for _, id := range tables {
 		for _, sp := range []keyspace.Span{keyspace.TableRowGroupSpan(id), keyspace.IndexEntryGroupSpan(id), keyspace.UniqueEntryGroupSpan(id), keyspace.RowIdMapGroupSpan(id)} {
@@ -679,7 +680,7 @@ func (mv *MultiView) metaGet(key []byte) (value []byte, found bool, err error) {
 
 // tenantType returns the tenant type ID of the keys of the table id, or 0
 // for a table without a tenant column.
-func (mv *MultiView) tenantType(id catalog.ObjectID) (uint64, error) {
+func (mv *MultiView) tenantType(id catalog.ObjectID) (ids.TenantTypeID, error) {
 	if typ, ok := mv.tableType[id]; ok {
 		return typ, nil
 	}
@@ -694,8 +695,9 @@ func (mv *MultiView) tenantType(id catalog.ObjectID) (uint64, error) {
 	if !ok {
 		return 0, fmt.Errorf("descriptor %d is not a table", id)
 	}
-	mv.tableType[id] = t.TenantTypeID()
-	return t.TenantTypeID(), nil
+	typ := ids.TenantTypeID(t.TenantTypeID())
+	mv.tableType[id] = typ
+	return typ, nil
 }
 
 func isMetaKind(k keys.Kind) bool {
@@ -839,7 +841,7 @@ func isCounterKind(k keys.Kind) bool {
 // noTenantShard returns the snapshot that holds the keys of the kind k of
 // the table tableID, which has no tenant column: the Global Shard for its
 // counters when the view has it, and shared otherwise.
-func (mv *MultiView) noTenantShard(k keys.Kind, tableID uint64) (*shardSnap, error) {
+func (mv *MultiView) noTenantShard(k keys.Kind, tableID ids.ObjectID) (*shardSnap, error) {
 	if isCounterKind(k) && mv.global != nil {
 		return mv.global, nil
 	}
@@ -867,7 +869,7 @@ func (mv *MultiView) fenceShard(key []byte) (*shardSnap, error) {
 // tenant's span of a TENANT KEY table of the tenant type typeID, of a
 // Stream, or of the fences, returning that tenant in O(1). typeID is 0 for
 // the keys of a Stream and of the fences, which hold their tenant type.
-func singleTenantRange(k keys.Kind, lower, upper []byte, typeID uint64) (keyspace.Tenant, bool) {
+func singleTenantRange(k keys.Kind, lower, upper []byte, typeID ids.TenantTypeID) (keyspace.Tenant, bool) {
 	if upper == nil {
 		return keyspace.Tenant{}, false
 	}
@@ -878,61 +880,64 @@ func singleTenantRange(k keys.Kind, lower, upper []byte, typeID uint64) (keyspac
 	)
 	switch k {
 	case keys.TableRow:
-		var tableID uint64
+		var tableID ids.ObjectID
 		tableID, kt, _, err = keyspace.DecodeTableRowPrefix(lower, typeID)
 		if err == nil && kt.HasTenant() {
 			span, err = keyspace.TableRowSpan(tableID, kt.Scope())
 		}
 	case keys.IndexEntry:
-		var tableID, indexID uint64
+		var tableID ids.ObjectID
+		var indexID ids.IndexID
 		tableID, indexID, kt, _, err = keyspace.DecodeIndexEntryPrefix(lower, typeID)
 		if err == nil && kt.HasTenant() {
 			span, err = keyspace.IndexEntrySpan(tableID, indexID, kt.Scope())
 		}
 	case keys.UniqueEntry:
-		var tableID, constraintID uint64
+		var tableID ids.ObjectID
+		var constraintID ids.ConstraintID
 		tableID, constraintID, kt, _, err = keyspace.DecodeUniqueEntryPrefix(lower, typeID)
 		if err == nil && kt.HasTenant() {
 			span, err = keyspace.UniqueEntrySpan(tableID, constraintID, kt.Scope())
 		}
 	case keys.AutoIncrement:
-		var tableID, colID uint64
+		var tableID ids.ObjectID
+		var colID ids.ColumnID
 		tableID, colID, kt, err = keyspace.DecodeAutoIncrementKey(lower, typeID)
 		if err == nil && kt.HasTenant() {
 			span, err = keyspace.AutoIncrementSpan(tableID, colID, kt.Scope())
 		}
 	case keys.RowIdCounter:
-		var tableID uint64
+		var tableID ids.ObjectID
 		tableID, kt, err = keyspace.DecodeRowIdCounterKey(lower, typeID)
 		if err == nil && kt.HasTenant() {
 			span, err = keyspace.RowIdCounterSpan(tableID, kt.Scope())
 		}
 	case keys.RowIdMap:
-		var tableID uint64
+		var tableID ids.ObjectID
 		tableID, kt, _, err = keyspace.DecodeRowIdMapPrefix(lower, typeID)
 		if err == nil && kt.HasTenant() {
 			span, err = keyspace.RowIdMapSpan(tableID, kt.Scope())
 		}
 	case keys.ColumnarWatermark:
-		var tableID uint64
+		var tableID ids.ObjectID
 		tableID, kt, err = keyspace.DecodeColumnarWatermarkKey(lower, typeID)
 		if err == nil && kt.HasTenant() {
 			span, err = keyspace.ColumnarWatermarkSpan(tableID, kt.Scope())
 		}
 	case keys.ColumnarMark:
-		var tableID uint64
+		var tableID ids.ObjectID
 		tableID, kt, _, err = keyspace.DecodeColumnarMarkPrefix(lower, typeID)
 		if err == nil && kt.HasTenant() {
 			span, err = keyspace.ColumnarMarkSpan(tableID, kt.Scope())
 		}
 	case keys.StreamEvent:
-		var streamID uint64
+		var streamID ids.ObjectID
 		streamID, kt, _, err = keyspace.DecodeStreamEventPrefix(lower)
 		if err == nil && kt.HasTenant() {
 			span, err = keyspace.StreamEventSpan(streamID, kt.Scope())
 		}
 	case keys.ConsumerState:
-		var consumerID uint64
+		var consumerID ids.ObjectID
 		consumerID, kt, _, err = keyspace.DecodeConsumerStatePrefix(lower)
 		if err == nil && kt.HasTenant() {
 			span, err = keyspace.ConsumerStateSpan(consumerID, kt.Scope())
@@ -1028,7 +1033,7 @@ func (mv *MultiView) streamShards(k keys.Kind, lower, upper []byte) ([]*shardSna
 // tenantShard returns the snapshot of the Data Shard of the tenant kt.
 func (mv *MultiView) tenantShard(kt keyspace.Tenant) (*shardSnap, error) {
 	id, _ := kt.ID()
-	sh, err := mv.router.ShardForTenant(kt.TypeID(), id)
+	sh, err := mv.router.ShardForTenant(uint64(kt.TypeID()), id)
 	if err != nil {
 		return nil, err
 	}
@@ -1092,11 +1097,12 @@ func (mv *MultiView) shardForKey(key []byte) (*shardSnap, error) {
 		}
 		return mv.meta, nil
 	}
-	_, tableID, ok := keyspace.GroupID(key)
+	_, group, ok := keyspace.GroupID(key)
+	tableID := ids.ObjectID(group)
 	if !ok {
 		return nil, fmt.Errorf("cannot route malformed key of kind %s", kind.Name())
 	}
-	typ, err := mv.tenantType(catalog.ObjectID(tableID))
+	typ, err := mv.tenantType(tableID)
 	if err != nil {
 		return nil, err
 	}

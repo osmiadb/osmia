@@ -6,9 +6,11 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
@@ -43,7 +45,7 @@ func TestATransactionNamesEachReceiptOnce(t *testing.T) {
 // in the order of its statements, with no definition of their Streams.
 func TestTheSettlementsOfATransaction(t *testing.T) {
 	tx := New(newSnapshot(7), &counter{}, request(t))
-	ack := commitrequest.ConsumerSettle{Stream: 3, Consumer: 9, HasTenant: true, TenantTypeID: typestest.TenantTypeID, Tenant: "acme", EventID: [16]byte{1}, SeekEpoch: 2, Token: 5, Action: commitrequest.SettleAck}
+	ack := commitrequest.ConsumerSettle{Stream: 3, Consumer: 9, Tenant: keyspace.ForTenant(ids.TenantTypeID(typestest.TenantTypeID), "acme"), EventID: [16]byte{1}, SeekEpoch: 2, Token: 5, Action: commitrequest.SettleAck}
 	cancel := keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: 3, EventID: [16]byte{1}, Token: 5, Tenant: keyspace.ForTenant(typestest.TenantTypeID, "acme")}
 	if _, err := tx.Emit(3, catalog.ObjectStream, "public.s", logentry.StreamEvent{}, commitrequest.Schedule{}, 10); err != nil {
 		t.Fatal(err)
@@ -56,7 +58,7 @@ func TestTheSettlementsOfATransaction(t *testing.T) {
 	}
 	term := ack
 	term.Token++
-	term.Action, term.HasReason, term.Reason = commitrequest.SettleTerm, true, strings.Repeat("r", commitrequest.MaxReasonBytes)
+	term.Action, term.Reason = commitrequest.SettleTerm, opt.Some(strings.Repeat("r", commitrequest.MaxReasonBytes))
 	if err := tx.Settle(term); err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +77,7 @@ func TestTheSettlementsOfATransaction(t *testing.T) {
 	want := []commitrequest.StreamOp{
 		commitrequest.StreamEmit{Stream: 3, Name: "public.s", Event: logentry.StreamEvent{}},
 		ack,
-		commitrequest.StreamCancel{Stream: 3, HasTenant: true, TenantTypeID: typestest.TenantTypeID, Tenant: "acme", EventID: [16]byte{1}, Token: 5},
+		commitrequest.StreamCancel{Stream: 3, Tenant: keyspace.ForTenant(ids.TenantTypeID(typestest.TenantTypeID), "acme"), EventID: [16]byte{1}, Token: 5},
 		term,
 		epoch,
 	}
@@ -90,7 +92,7 @@ func TestTheSettlementsOfATransaction(t *testing.T) {
 // limit fails with TX_TOO_LARGE, and the transaction keeps no operation of
 // it.
 func TestASettlementCountsInTheWritesOfItsTransaction(t *testing.T) {
-	ack := commitrequest.ConsumerSettle{Stream: 3, Consumer: 9, HasTenant: true, TenantTypeID: typestest.TenantTypeID, Tenant: "acme", EventID: [16]byte{1}, Token: 5, Action: commitrequest.SettleAck}
+	ack := commitrequest.ConsumerSettle{Stream: 3, Consumer: 9, Tenant: keyspace.ForTenant(ids.TenantTypeID(typestest.TenantTypeID), "acme"), EventID: [16]byte{1}, Token: 5, Action: commitrequest.SettleAck}
 	term := ack
 	term.Action = commitrequest.SettleTerm
 	for _, c := range []struct {
@@ -147,7 +149,7 @@ func (c singleStream) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bool,
 // order of the statements, and fails with OBJECT_NOT_FOUND for a Consumer
 // that it does not have.
 func TestASeekCountsInTheWritesOfItsTransaction(t *testing.T) {
-	seek := commitrequest.ConsumerSeek{Stream: 3, Consumer: 9, HasTenant: true, TenantTypeID: typestest.TenantTypeID, Tenant: "acme", To: commitrequest.SeekSeq, Seq: 7}
+	seek := commitrequest.ConsumerSeek{Stream: 3, Consumer: 9, Tenant: keyspace.ForTenant(ids.TenantTypeID(typestest.TenantTypeID), "acme"), To: commitrequest.SeekSeq, Seq: 7}
 	size, err := seek.MaxWrites()
 	if err != nil {
 		t.Fatal(err)

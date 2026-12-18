@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -308,7 +309,7 @@ func (e *testNodeEnv) shardMachine(t *testing.T, ten string) *statemachine.Machi
 	if ten == "" {
 		return e.n.Machine()
 	}
-	shardID := shardmap.Default().ShardForTenant(e.tenant(t, ten).TypeID(), ten)
+	shardID := shardmap.Default().ShardForTenant(ids.TenantTypeID(e.tenant(t, ten).TypeID()), ten)
 	return e.n.ShardMachine(shardID)
 }
 
@@ -452,7 +453,7 @@ func readOverlaps(rr, wr commitrequest.Range) bool {
 		return false
 	}
 	rowID, ok := keyspace.DecodeBitmapReverseSuffix(wr.Lower[len(rr.ReversePrefix):])
-	return ok && rr.ReverseRows.Contains(rowID)
+	return ok && rr.ReverseRows.Contains(uint64(rowID))
 }
 
 func rangesOverlap(aLo, aHi, bLo, bHi []byte) bool {
@@ -797,8 +798,8 @@ func executeTx(l *queryprocessor.Processor, ctx context.Context, tn tenant.Key, 
 func TestTenantBucketAgreesWithTheKeyspaceAndDoesNotAllocate(t *testing.T) {
 	for _, n := range []int{1, 64, 1015, 1016, 1017, 4096} {
 		id := strings.Repeat("a", n)
-		for _, typeID := range []uint64{1, 2, keyspace.MaxTenantTypeID - 1} {
-			if got, want := rangegen.TenantBucket(typeID, id), keyspace.BucketOf(typeID, id); got != want {
+		for _, typeID := range []uint64{1, 2, uint64(keyspace.MaxTenantTypeID - 1)} {
+			if got, want := rangegen.TenantBucket(typeID, id), keyspace.BucketOf(ids.TenantTypeID(typeID), id); got != want {
 				t.Errorf("TenantBucket(%d, %d bytes) = %d, want %d", typeID, n, got, want)
 			}
 		}

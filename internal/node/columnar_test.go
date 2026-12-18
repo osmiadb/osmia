@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/metrics"
@@ -164,7 +165,7 @@ func (c *colNode) tenants(n int, sameShard bool) ([]tenant.Key, []*shardUnit) {
 	var shards []*shardUnit
 	for i := 0; len(keys) < n && i < 1000; i++ {
 		raw := fmt.Sprintf("tenant-%03d", i)
-		sid := sm.ShardForTenant(typeID, raw)
+		sid := sm.ShardForTenant(ids.TenantTypeID(typeID), raw)
 		if len(shards) > 0 && (sid == shards[0].id) != sameShard {
 			continue
 		}
@@ -223,7 +224,7 @@ func (c *colNode) readParts(sh *shardUnit) []cpartRow {
 	var out []cpartRow
 	var b colpart.ColBatch
 	// The columns v and s have the IDs 3 and 4.
-	for _, p := range v.TableProjection(c.tableID(sh)).Parts() {
+	for _, p := range v.TableProjection(ids.ObjectID(c.tableID(sh))).Parts() {
 		for rg := range p.RowGroups() {
 			r, err := p.RowGroup(rg)
 			if err != nil {
@@ -231,7 +232,7 @@ func (c *colNode) readParts(sh *shardUnit) []cpartRow {
 			}
 			for start := 0; start < r.Rows(); start += colpart.MaxBatchRows {
 				n := min(colpart.MaxBatchRows, r.Rows()-start)
-				if err := r.Read(&b, start, n, []uint64{3, 4}, colpart.SysAll); err != nil {
+				if err := r.Read(&b, start, n, []ids.ColumnID{3, 4}, colpart.SysAll); err != nil {
 					c.t.Fatal(err)
 				}
 				for i := range n {
@@ -559,7 +560,7 @@ func TestASharedTableHasNoFile(t *testing.T) {
 			t.Errorf("tablesOf gives the SHARED table %d", d.ID)
 		}
 	}
-	if !slices.ContainsFunc(defs, func(d *catalog.Table) bool { return uint64(d.ID) == ps[0].TableID && !d.HasTenant() }) {
+	if !slices.ContainsFunc(defs, func(d *catalog.Table) bool { return ids.ObjectID(uint64(d.ID)) == ps[0].TableID && !d.HasTenant() }) {
 		t.Errorf("the file is of the table %d, want global_facts", ps[0].TableID)
 	}
 }
@@ -608,7 +609,7 @@ func TestATruncateOfATableWithNoTenantColumnRetiresTheFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wm, err := v.ColumnarWatermark(c.tableIDOf(v, "global_facts"), keyspace.NoTenant())
+	wm, err := v.ColumnarWatermark(ids.ObjectID(c.tableIDOf(v, "global_facts")), keyspace.NoTenant())
 	if cerr := v.Close(); err == nil {
 		err = cerr
 	}

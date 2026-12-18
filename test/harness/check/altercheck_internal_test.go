@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -116,7 +117,7 @@ func TestUpperStopsAtACommitThatAnOperationCannotRead(t *testing.T) {
 		t.Errorf("upper = %d in a run on one shard, want 11, before the commit of operation 1", got)
 	}
 	c.multiShard = true
-	c.shardOf = map[logentry.LSN]string{10: shardmap.GlobalID, 11: shardmap.GlobalID, 12: shardmap.GlobalID, 13: shardmap.GlobalID, 14: shardmap.MetaID, 15: shardmap.GlobalID}
+	c.shardOf = map[logentry.LSN]ids.ShardID{10: ids.ShardID(string(shardmap.GlobalID)), 11: ids.ShardID(string(shardmap.GlobalID)), 12: ids.ShardID(string(shardmap.GlobalID)), 13: ids.ShardID(string(shardmap.GlobalID)), 14: ids.ShardID(string(shardmap.MetaID)), 15: ids.ShardID(string(shardmap.GlobalID))}
 	if got := c.upper(0); got != 13 {
 		t.Errorf("upper = %d in a run on more than one shard, want 13, before the commit of operation 2 on Meta", got)
 	}

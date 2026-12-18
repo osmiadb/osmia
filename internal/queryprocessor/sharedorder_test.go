@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal"
@@ -224,8 +225,8 @@ func TestASharedReadSeesEachTenantWriteBeforeTheShard0WriteThatItSees(t *testing
 				}
 				var writer *testworkers.Calls
 				var fired atomic.Bool
-				router.catchUp = func(ctx context.Context, _ logentry.LSN, ids ...string) error {
-					if !slices.Equal(ids, []string{shardmap.GlobalID}) || !fired.CompareAndSwap(false, true) {
+				router.catchUp = func(ctx context.Context, _ logentry.LSN, shardIDs ...ids.ShardID) error {
+					if !slices.Equal(shardIDs, []ids.ShardID{shardmap.GlobalID}) || !fired.CompareAndSwap(false, true) {
 						return nil
 					}
 					if appendedOnly {
@@ -283,9 +284,9 @@ func TestAlignSharedSnapshotPinsBothAgainWhenTheDataShardMovesToANewCatalog(t *t
 	alter := Step{SQL: "ALTER TABLE plans ADD COLUMN extra INT64 DEFAULT 7"}
 	var newVer logentry.LSN
 	var caughtUp bool
-	router.catchUp = func(ctx context.Context, minVer logentry.LSN, ids ...string) error {
+	router.catchUp = func(ctx context.Context, minVer logentry.LSN, shardIDs ...ids.ShardID) error {
 		switch {
-		case newVer == 0 && slices.Equal(ids, []string{shardmap.GlobalID}):
+		case newVer == 0 && slices.Equal(shardIDs, []ids.ShardID{shardmap.GlobalID}):
 			for id := int64(100); mustReadLSN(t, tProc.journal) < mustReadLSN(t, gProc.journal); id++ {
 				if _, err := executeTx(tProc, ctx, tn, []Step{{SQL: "INSERT INTO items (id, v) VALUES ($p1, 1)", Params: paramsOf(types.Int64Value(id))}}, nil, nil); err != nil {
 					return err
@@ -293,7 +294,7 @@ func TestAlignSharedSnapshotPinsBothAgainWhenTheDataShardMovesToANewCatalog(t *t
 			}
 			execLocalDDL(t, tProc, alter)
 			newVer = mustReadLSN(t, tProc.journal)
-		case newVer != 0 && !caughtUp && minVer >= newVer && slices.Contains(ids, shardmap.GlobalID):
+		case newVer != 0 && !caughtUp && minVer >= newVer && slices.Contains(shardIDs, shardmap.GlobalID):
 			if got := mustReadLSN(t, gProc.journal); got != newVer-1 {
 				return fmt.Errorf("Shard 0 is at LSN %d, and its ALTER TABLE must get the LSN %d of the one of the Data Shard", got, newVer)
 			}

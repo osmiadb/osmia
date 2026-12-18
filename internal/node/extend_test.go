@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -252,8 +253,8 @@ func TestAWorkerWithNoTenantGetsTheEventsOfEveryTenant(t *testing.T) {
 		for i, tn := range []string{first, second} {
 			emitEvents(t, n, def.ID, *def, tn, 1)
 			sh := shardOf(n, tn)
-			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
-				Stream: logentry.StreamID(q.ID), Limits: commitrequest.StreamLimits{HasMaxSize: q.HasMaxSize, MaxSize: q.MaxSizeBytes, IsQueue: true},
+			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
+				Stream: q.ID, Limits: commitrequest.StreamLimits{MaxSize: limitOf(q.HasMaxSize, q.MaxSizeBytes), IsQueue: true},
 				Event: logentry.StreamEvent{EventID: [16]byte{0x0a, 15: byte(i)}, HasTenant: true, TenantTypeID: testTenantType, Tenant: tn, Payload: eventPayload(t, q.Schema, tn, nil)},
 			}}})
 		}
@@ -294,15 +295,15 @@ func TestTheLeasesOfAQueue(t *testing.T) {
 		emitNamed := func(tn string, b byte, sch commitrequest.Schedule, name string) string {
 			t.Helper()
 			id := [16]byte{0x09, 14: byte(sch.Kind), 15: b}
-			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
-				Stream: logentry.StreamID(q.ID), Limits: commitrequest.StreamLimits{HasMaxSize: q.HasMaxSize, MaxSize: q.MaxSizeBytes, IsQueue: true},
+			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
+				Stream: q.ID, Limits: commitrequest.StreamLimits{MaxSize: limitOf(q.HasMaxSize, q.MaxSizeBytes), IsQueue: true},
 				Event:    logentry.StreamEvent{EventID: id, HasTenant: true, TenantTypeID: testTenantType, Tenant: tn, HasName: name != "", Name: name, Payload: eventPayload(t, q.Schema, tn, []byte{b})},
 				Schedule: sch,
 			}}})
 			if sch.Kind == commitrequest.ScheduleNone {
 				return ""
 			}
-			r, err := keyspace.EncodeReceipt(keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: uint64(q.ID), EventID: id, Token: sch.Token, Tenant: keyspace.ForTenant(testTenantType, tn)})
+			r, err := keyspace.EncodeReceipt(keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: q.ID, EventID: id, Token: sch.Token, Tenant: keyspace.ForTenant(testTenantType, tn)})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -315,7 +316,7 @@ func TestTheLeasesOfAQueue(t *testing.T) {
 		emit(second, 1, commitrequest.Schedule{})
 		emit(first, 2, commitrequest.Schedule{})
 		after := emit(first, 3, commitrequest.Schedule{Kind: commitrequest.ScheduleAfter, AfterMicros: 60_000_000, LatestMicros: latestTimestampMicros, Token: 5})
-		at := emit(first, 4, commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: clock.Real{}.Now().Add(time.Hour).UnixMicro(), LatestMicros: latestTimestampMicros, Token: 6})
+		at := emit(first, 4, commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: ids.EpochMicros(clock.Real{}.Now().Add(time.Hour).UnixMicro()), LatestMicros: latestTimestampMicros, Token: 6})
 		canceled := emit(first, 5, commitrequest.Schedule{Kind: commitrequest.ScheduleAfter, AfterMicros: 60_000_000, LatestMicros: latestTimestampMicros, Token: 7})
 		named := emitNamed(first, 6, commitrequest.Schedule{Kind: commitrequest.ScheduleAfter, AfterMicros: 60_000_000, LatestMicros: latestTimestampMicros, Token: 8}, "n")
 		tn := testTenant(t, first)

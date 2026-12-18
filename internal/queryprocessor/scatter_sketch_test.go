@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -33,7 +34,7 @@ func obsValue(id int) (string, string) {
 // tenants by their shard and the number of the rows. The rows of each shard
 // hit fewer than 2,048 registers of approx_count_distinct(v), and the rows
 // of all the shards more.
-func populateObs(e *multiEnv, rows int) (map[string][]string, int) {
+func populateObs(e *multiEnv, rows int) (map[ids.ShardID][]string, int) {
 	e.t.Helper()
 	e.ddl(step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
 		step("CREATE TABLE obs (tn tk_string, id INT64, k INT64, v STRING, x Nullable(FLOAT64), PRIMARY KEY (id)) TENANT KEY (tn)"))
@@ -131,7 +132,7 @@ func TestShardViewsReadTheKeysOfTheirShardAlone(t *testing.T) {
 	e := newMultiEnv(t)
 	byShard, n := populateObs(e, 4)
 	typeID := tkStringID(t, e.query)
-	byID := map[string]*shardSnap{}
+	byID := map[ids.ShardID]*shardSnap{}
 	var snaps []*shardSnap
 	for _, sh := range e.router.DataShards() {
 		sn, err := openShardSnapshot(t.Context(), sh)
@@ -154,7 +155,7 @@ func TestShardViewsReadTheKeysOfTheirShardAlone(t *testing.T) {
 	}
 	mv := &MultiView{
 		router: e.router, ctx: t.Context(), cross: true, byID: byID, dataShards: snaps, all: snaps,
-		tableType: map[catalog.ObjectID]uint64{catalog.ObjectID(tableID): typeID},
+		tableType: map[catalog.ObjectID]ids.TenantTypeID{catalog.ObjectID(tableID): ids.TenantTypeID(typeID)},
 		acct:      account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }),
 	}
 	views := mv.ShardViews()
@@ -171,14 +172,14 @@ func TestShardViewsReadTheKeysOfTheirShardAlone(t *testing.T) {
 		}
 		return len(got), got
 	}
-	all, err := keyspace.TableRowSpan(tableID, keyspace.AllTenants())
+	all, err := keyspace.TableRowSpan(ids.ObjectID(tableID), keyspace.AllTenants())
 	if err != nil {
 		t.Fatal(err)
 	}
 	total := 0
 	for _, sid := range shardmap.DefaultDataShardIDs() {
 		tn := byShard[sid][0]
-		span, err := keyspace.TableRowSpan(tableID, keyspace.ForTenant(typeID, tn).Scope())
+		span, err := keyspace.TableRowSpan(ids.ObjectID(tableID), keyspace.ForTenant(ids.TenantTypeID(typeID), tn).Scope())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -233,13 +234,13 @@ func TestShardViewsReadTheKeysOfTheirShardAlone(t *testing.T) {
 func TestColumnarKeysOfATenantRouteToItsShard(t *testing.T) {
 	e := newMultiEnv(t)
 	typeID := uint64(7)
-	byID := map[string]*shardSnap{}
+	byID := map[ids.ShardID]*shardSnap{}
 	for _, sh := range e.router.DataShards() {
 		byID[sh.ID()] = &shardSnap{id: sh.ID(), shard: sh}
 	}
-	mv := &MultiView{router: e.router, byID: byID, tableType: map[catalog.ObjectID]uint64{9: typeID}}
+	mv := &MultiView{router: e.router, byID: byID, tableType: map[catalog.ObjectID]ids.TenantTypeID{9: ids.TenantTypeID(typeID)}}
 	for _, tn := range []string{"a", "tn_0001", "tn_0042"} {
-		kt := keyspace.ForTenant(typeID, tn)
+		kt := keyspace.ForTenant(ids.TenantTypeID(typeID), tn)
 		sh, err := e.router.ShardForTenant(typeID, tn)
 		if err != nil {
 			t.Fatal(err)
@@ -254,7 +255,7 @@ func TestColumnarKeysOfATenantRouteToItsShard(t *testing.T) {
 		ws, _ := keyspace.ColumnarWatermarkSpan(9, kt.Scope())
 		ms, _ := keyspace.ColumnarMarkSpan(9, kt.Scope())
 		for k, span := range map[keys.Kind]keyspace.Span{keys.ColumnarWatermark: ws, keys.ColumnarMark: ms} {
-			if got, single := singleTenantRange(k, span.Start, span.End, typeID); !single || got != kt {
+			if got, single := singleTenantRange(k, span.Start, span.End, ids.TenantTypeID(typeID)); !single || got != kt {
 				t.Fatalf("the range of the %s keys of the tenant %s is in the tenant: %t", k.Name(), tn, single)
 			}
 		}

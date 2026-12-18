@@ -14,10 +14,12 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -80,7 +82,7 @@ func changeCatalog(t *testing.T, n *Node, mutations []logentry.Mutation, marks [
 	if err := v.Close(); err != nil {
 		t.Fatal(err)
 	}
-	ans, err := n.metaAdj.Commit(t.Context(), commitrequest.Request{Snapshot: lsn, Mutations: mutations, Marks: marks, Catalog: catalogVersion, ChangesCatalog: true})
+	ans, err := n.metaAdj.Commit(t.Context(), commitrequest.Request{Snapshot: lsn, Mutations: mutations, Marks: marks, BaseCatalogVersion: ids.CatalogVersion(catalogVersion), ChangesCatalog: true})
 	if err != nil || ans.Kind != commitrequest.Committed {
 		t.Fatalf("commit the change of the catalog = %+v, %v", ans, err)
 	}
@@ -120,12 +122,15 @@ func createStream(t *testing.T, n *Node, name string, def catalog.Stream) catalo
 
 // limitsOf returns the limits of a Stream that an EMIT to it carries.
 func limitsOf(def catalog.Stream) commitrequest.StreamLimits {
-	return commitrequest.StreamLimits{
-		HasMaxAge: def.HasMaxAge, MaxAgeMicros: def.MaxAgeMicros,
-		HasMaxSize: def.HasMaxSize, MaxSize: def.MaxSizeBytes,
-		HasMaxSizePerTenant: def.HasMaxSizePerTenant, MaxSizePerTenant: def.MaxSizePerTenantBytes,
-		DropOldest: def.OnFull == catalog.OnFullDropOldest,
+	lim := commitrequest.StreamLimits{
+		MaxSize:          limitOf(def.HasMaxSize, def.MaxSizeBytes),
+		MaxSizePerTenant: limitOf(def.HasMaxSizePerTenant, def.MaxSizePerTenantBytes),
+		DropOldest:       def.OnFull == catalog.OnFullDropOldest,
 	}
+	if def.HasMaxAge {
+		lim.MaxAge = opt.Some(ids.DurationMicros(def.MaxAgeMicros))
+	}
+	return lim
 }
 
 // shardOf returns the Data Shard of the events of tenant, or of the events
@@ -211,7 +216,7 @@ func emitEvents(t *testing.T, n *Node, id catalog.ObjectID, def catalog.Stream, 
 			EventID: eid, HasTenant: tenant != "", TenantTypeID: testTenantType, Tenant: tenant, Payload: eventPayload(t, def.Schema, tenant, []byte(fmt.Sprintf("event %d", i))),
 		}})
 	}
-	commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), StreamOps: ops, Catalog: sh.catalogVersion()})
+	commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), StreamOps: ops, BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion())})
 }
 
 // emitScheduled commits count events of the tenant to the stream id, VISIBLE
@@ -227,10 +232,10 @@ func emitScheduled(t *testing.T, n *Node, id catalog.ObjectID, def catalog.Strea
 		ops = append(ops, commitrequest.StreamEmit{
 			Stream: logentry.StreamID(id), Limits: limitsOf(def),
 			Event:    logentry.StreamEvent{EventID: eid, HasTenant: tenant != "", TenantTypeID: testTenantType, Tenant: tenant, Payload: eventPayload(t, def.Schema, tenant, []byte(fmt.Sprintf("later %d", i)))},
-			Schedule: commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: at.UnixMicro(), LatestMicros: math.MaxInt64, Token: uint64(i)},
+			Schedule: commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: ids.EpochMicros(at.UnixMicro()), LatestMicros: math.MaxInt64, Token: uint64(i)},
 		})
 	}
-	ans := commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), StreamOps: ops, Catalog: sh.catalogVersion()})
+	ans := commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), StreamOps: ops, BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion())})
 	var receipts []string
 	for _, e := range ans.Emits {
 		receipts = append(receipts, e.Receipt)
@@ -275,7 +280,7 @@ func readStream(t *testing.T, sh *shardUnit, id catalog.ObjectID) streamOn {
 		}
 	}()
 	var s streamOn
-	if s.stats, err = shardStats(v, uint64(id)); err != nil {
+	if s.stats, err = shardStats(v, id); err != nil {
 		t.Fatal(err)
 	}
 	root, found, err := v.StreamRoot(logentry.StreamID(id))
@@ -287,7 +292,7 @@ func readStream(t *testing.T, sh *shardUnit, id catalog.ObjectID) streamOn {
 		for range root.Deleted.Ranges() {
 			s.runs++
 		}
-		raw, _, err := v.Get(keyspace.StreamEndKey(uint64(id)))
+		raw, _, err := v.Get(keyspace.StreamEndKey(id))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -443,8 +448,8 @@ func TestThePassRetiresThePositionsThatTruncateLeft(t *testing.T) {
 		sh := shardOf(n, a)
 		truncate := func(tenant string) {
 			t.Helper()
-			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{
-				commitrequest.StreamTruncate{Stream: logentry.StreamID(id), HasTenant: true, TenantTypeID: testTenantType, Tenant: tenant},
+			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), StreamOps: []commitrequest.StreamOp{
+				commitrequest.StreamTruncate{Stream: id, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), tenant)},
 			}})
 		}
 		pass := func() {
@@ -495,10 +500,10 @@ func sameShardTenants(t *testing.T) (string, string) {
 	for i := range 200 {
 		tenant := fmt.Sprintf("tenant-%03d", i)
 		sid := sm.ShardForTenant(testTenantType, tenant)
-		if other, ok := seen[sid]; ok {
+		if other, ok := seen[string(sid)]; ok {
 			return other, tenant
 		}
-		seen[sid] = tenant
+		seen[string(sid)] = tenant
 	}
 	t.Fatal("no two tenants are on one shard")
 	return "", ""
@@ -536,7 +541,7 @@ func TestTheDropOfAStreamDeletesItsStateOnEveryDataShard(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					for _, span := range []keyspace.Span{keyspace.StreamEventGroupSpan(uint64(id)), keyspace.StreamMetaGroupSpan(uint64(id))} {
+					for _, span := range []keyspace.Span{keyspace.StreamEventGroupSpan(id), keyspace.StreamMetaGroupSpan(id)} {
 						if err := v.Scan(span.Start, span.End, func(key, _ []byte) error {
 							return fmt.Errorf("the key %x of the dropped stream is left", key)
 						}); err != nil {
@@ -785,9 +790,9 @@ func visibleOn(t *testing.T, n *Node, id catalog.ObjectID, tenant string, seq ui
 			t.Error(err)
 		}
 	}()
-	key, err := keyspace.StreamBySeqKey(uint64(id), keyspace.ForTenant(testTenantType, tenant), seq)
+	key, err := keyspace.StreamBySeqKey(id, keyspace.ForTenant(testTenantType, tenant), seq)
 	if tenant == "" {
-		key, err = keyspace.StreamBySeqKey(uint64(id), keyspace.NoTenant(), seq)
+		key, err = keyspace.StreamBySeqKey(id, keyspace.NoTenant(), seq)
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -896,8 +901,8 @@ func TestTheRetirementKeepsAScheduledEventAtALowPosition(t *testing.T) {
 		}
 		truncate := func(tenant string) {
 			t.Helper()
-			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{
-				commitrequest.StreamTruncate{Stream: logentry.StreamID(id), HasTenant: true, TenantTypeID: testTenantType, Tenant: tenant},
+			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), StreamOps: []commitrequest.StreamOp{
+				commitrequest.StreamTruncate{Stream: id, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), tenant)},
 			}})
 		}
 		// The scheduled event of a is at the position 0.

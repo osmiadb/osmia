@@ -15,9 +15,9 @@ import (
 // The table of the tests of the counters: id takes the numbers.
 const createCounted = "CREATE TABLE counted (id INT64 AUTO_INCREMENT, name STRING, PRIMARY KEY (id))"
 
-// ids returns the values of the column id of the rows of counted, in the
+// idList returns the values of the column id of the rows of counted, in the
 // order of id.
-func ids(t *testing.T, l *Processor) []int64 {
+func idList(t *testing.T, l *Processor) []int64 {
 	t.Helper()
 	var out []int64
 	for _, r := range query(t, l, "SELECT id FROM counted ORDER BY id").Rows {
@@ -26,17 +26,17 @@ func ids(t *testing.T, l *Processor) []int64 {
 	return out
 }
 
-// wantIDs fails the test when the rows of counted do not have the ids want.
+// wantIDs fails the test when the rows of counted do not have the idList want.
 func wantIDs(t *testing.T, what string, l *Processor, want ...int64) {
 	t.Helper()
-	got := ids(t, l)
+	got := idList(t, l)
 	if len(got) != len(want) {
-		t.Errorf("%s: the rows have the ids %v, want %v", what, got, want)
+		t.Errorf("%s: the rows have the idList %v, want %v", what, got, want)
 		return
 	}
 	for i := range got {
 		if got[i] != want[i] {
-			t.Errorf("%s: the rows have the ids %v, want %v", what, got, want)
+			t.Errorf("%s: the rows have the idList %v, want %v", what, got, want)
 			return
 		}
 	}
@@ -229,7 +229,7 @@ func TestANewTermGivesNoNumberOfTheTermBefore(t *testing.T) {
 			t.Fatalf("the rollback of the shown number: %v", err)
 		}
 		batch(t, last, step("INSERT INTO counted (name) VALUES ('d')"))
-		if got := ids(t, last); got[len(got)-1] <= 4 {
+		if got := idList(t, last); got[len(got)-1] <= 4 {
 			t.Errorf("the third term gave the number %d, and a transaction of the term before showed 4", got[len(got)-1])
 		}
 	})

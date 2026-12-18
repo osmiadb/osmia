@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -226,20 +227,20 @@ func (p *Processor) evalOutboxDrop(q *queryRead, parsed *syntax.Parsed, params P
 		return OutboxDrop{}, err
 	}
 	id, _ := k.Get()
-	d.Tenant = keyspace.ForTenant(k.TypeID(), id)
+	d.Tenant = keyspace.ForTenant(ids.TenantTypeID(k.TypeID()), id)
 	return d, nil
 }
 
 // allDataShards returns the IDs of the Global Shard and of every other Data
 // Shard.
-func (p *Processor) allDataShards() []string {
-	ids := []string{shardmap.GlobalID}
+func (p *Processor) allDataShards() []ids.ShardID {
+	shards := []ids.ShardID{shardmap.GlobalID}
 	for _, sh := range p.router.DataShards() {
 		if sh.ID() != shardmap.GlobalID {
-			ids = append(ids, sh.ID())
+			shards = append(shards, sh.ID())
 		}
 	}
-	return ids
+	return shards
 }
 
 // pauseTarget is PAUSE or RESUME of a Consumer, a Queue, or a Schedule: the
@@ -292,7 +293,7 @@ func (p *Processor) setPaused(ctx context.Context, t pauseTarget) (ControlResult
 // change of them. It returns the result, the Data Shards of the object, and
 // the catalog version that holds the state: the version of the commit, or
 // of the snapshot when the object is in the state already.
-func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, seen logentry.LSN) (ControlResult, []string, logentry.LSN, error) {
+func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, seen logentry.LSN) (ControlResult, []ids.ShardID, logentry.LSN, error) {
 	s, err := p.tenantSnapshot(ctx, tenant.Key{}, seen)
 	if err != nil {
 		return ControlResult{}, nil, 0, err
@@ -352,7 +353,7 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, seen logen
 			return s
 		}
 	}
-	shards := []string{shardmap.GlobalID}
+	shards := []ids.ShardID{shardmap.GlobalID}
 	if tenanted {
 		shards = p.allDataShards()
 	}

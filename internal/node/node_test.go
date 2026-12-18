@@ -68,7 +68,7 @@ func TestCloseWritesOutTheEntriesThatWait(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open the CommitLog after close: %v", err)
 	}
-	l, err := cl.Shard(DefaultShardID)
+	l, err := cl.Shard(string(DefaultShardID))
 	if err != nil {
 		_ = cl.Close()
 		t.Fatalf("open shard %q on the CommitLog after close: %v", DefaultShardID, err)
@@ -422,7 +422,7 @@ func TestTheNodeMakesACheckpointAfterTheSetAmountOfEntries(t *testing.T) {
 // entries from the empty state.
 func digestOf(t *testing.T, entries [][]byte) statemachine.Digest {
 	t.Helper()
-	m, err := statemachine.Open(vfs.NewMem(), DefaultShardID, statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+	m, err := statemachine.Open(vfs.NewMem(), string(DefaultShardID), statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
 	if err != nil {
 		t.Fatalf("open a state machine in memory: %v", err)
 	}

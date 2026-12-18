@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -81,7 +82,7 @@ func PurgeTenantSpans(tables []*catalog.Table, id tenant.Key) ([]keyspace.Span, 
 	if !ok {
 		return nil, errors.New("PURGE TENANT has no tenant ID")
 	}
-	scope := keyspace.ForTenant(id.TypeID(), s).Scope()
+	scope := keyspace.ForTenant(ids.TenantTypeID(id.TypeID()), s).Scope()
 	idempotency, err := keyspace.IdempotencyKeySpan(scope)
 	if err != nil {
 		return nil, err
@@ -101,13 +102,13 @@ func PurgeTenantSpans(tables []*catalog.Table, id tenant.Key) ([]keyspace.Span, 
 			if !c.AutoIncrement {
 				continue
 			}
-			counters, err := keyspace.AutoIncrementSpan(uint64(t.ID), uint64(c.ID), scope)
+			counters, err := keyspace.AutoIncrementSpan(t.ID, c.ID, scope)
 			if err != nil {
 				return nil, err
 			}
 			spans = append(spans, counters)
 		}
-		rowIDCounter, err := keyspace.RowIdCounterSpan(uint64(t.ID), scope)
+		rowIDCounter, err := keyspace.RowIdCounterSpan(t.ID, scope)
 		if err != nil {
 			return nil, err
 		}

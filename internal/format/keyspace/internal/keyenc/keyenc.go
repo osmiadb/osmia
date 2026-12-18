@@ -20,6 +20,8 @@ import (
 	"math"
 	"math/bits"
 	"strings"
+
+	"github.com/osmiadb/osmia/internal/format/ids"
 )
 
 // maxOneByte is the highest unsigned integer that AppendUint writes as one
@@ -71,6 +73,72 @@ func DecodeUint(src []byte) (v uint64, rest []byte, err error) {
 	return v, src[1+n:], nil
 }
 
+// AppendID appends the encoding of the ID v as AppendUint does. An ID
+// backed by a uint32 has the encoding of the same uint64.
+func AppendID[T ~uint64 | ~uint32](dst []byte, v T) []byte {
+	return AppendUint(dst, uint64(v))
+}
+
+// DecodeObjectID decodes an object ID that AppendID wrote at the start of
+// src.
+func DecodeObjectID(src []byte) (v ids.ObjectID, rest []byte, err error) {
+	u, rest, err := DecodeUint(src)
+	return ids.ObjectID(u), rest, err
+}
+
+// DecodeRowID decodes a row ID that AppendID wrote at the start of src.
+func DecodeRowID(src []byte) (v ids.RowID, rest []byte, err error) {
+	u, rest, err := DecodeUint(src)
+	return ids.RowID(u), rest, err
+}
+
+// DecodeChunkID decodes a chunk ID that AppendID wrote at the start of src.
+func DecodeChunkID(src []byte) (v ids.ChunkID, rest []byte, err error) {
+	u, rest, err := DecodeUint(src)
+	return ids.ChunkID(u), rest, err
+}
+
+// DecodeJobID decodes a job ID that AppendID wrote at the start of src.
+func DecodeJobID(src []byte) (v ids.JobID, rest []byte, err error) {
+	u, rest, err := DecodeUint(src)
+	return ids.JobID(u), rest, err
+}
+
+// DecodeIndexID decodes an index ID that AppendID wrote at the start of
+// src. It fails as decodeUint32 does.
+func DecodeIndexID(src []byte) (v ids.IndexID, rest []byte, err error) {
+	u, rest, err := decodeUint32(src)
+	return ids.IndexID(u), rest, err
+}
+
+// DecodeConstraintID decodes a constraint ID that AppendID wrote at the
+// start of src. It fails as decodeUint32 does.
+func DecodeConstraintID(src []byte) (v ids.ConstraintID, rest []byte, err error) {
+	u, rest, err := decodeUint32(src)
+	return ids.ConstraintID(u), rest, err
+}
+
+// DecodeColumnID decodes a column ID that AppendID wrote at the start of
+// src. It fails as decodeUint32 does.
+func DecodeColumnID(src []byte) (v ids.ColumnID, rest []byte, err error) {
+	u, rest, err := decodeUint32(src)
+	return ids.ColumnID(u), rest, err
+}
+
+// decodeUint32 decodes the integer of an ID backed by a uint32 that
+// AppendID wrote at the start of src. It fails when the integer is above the
+// largest uint32, which AppendID does not write for such an ID.
+func decodeUint32(src []byte) (v uint32, rest []byte, err error) {
+	u, rest, err := DecodeUint(src)
+	if err != nil {
+		return 0, nil, err
+	}
+	if u > math.MaxUint32 {
+		return 0, nil, fmt.Errorf("decode an ID: the integer %d is above %d", u, uint64(math.MaxUint32))
+	}
+	return uint32(u), rest, nil
+}
+
 // AppendInt64 appends the encoding of v to dst: 8 bytes in big-endian
 // order, with the sign bit inverted, so that a negative value is before a
 // positive one.
@@ -84,6 +152,17 @@ func DecodeInt64(src []byte) (v int64, rest []byte, err error) {
 		return 0, nil, fmt.Errorf("decode an INT64 value: the key has %d bytes for the value, want 8", len(src))
 	}
 	return int64(binary.BigEndian.Uint64(src) ^ (1 << 63)), src[8:], nil
+}
+
+// AppendInt64Of appends the encoding of v, a value backed by an int64 such
+// as a time, as AppendInt64 does.
+func AppendInt64Of[T ~int64](dst []byte, v T) []byte { return AppendInt64(dst, int64(v)) }
+
+// DecodeEpochMicros decodes a time that AppendInt64Of wrote at the start
+// of src.
+func DecodeEpochMicros(src []byte) (v ids.EpochMicros, rest []byte, err error) {
+	i, rest, err := DecodeInt64(src)
+	return ids.EpochMicros(i), rest, err
 }
 
 // AppendBool appends the encoding of v to dst: the byte 00 for false, and 01

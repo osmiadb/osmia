@@ -64,7 +64,7 @@ func rowPuts(v *statemachine.View, mutations []logentry.Mutation) ([]logentry.Mu
 			}
 			continue
 		}
-		span := keyspace.TableRowGroupSpan(uint64(id))
+		span := keyspace.TableRowGroupSpan(id)
 		if err := v.Scan(span.Start, span.End, func(key, value []byte) error {
 			out = append(out, logentry.TablePut{Key: bytes.Clone(key), Value: bytes.Clone(value)})
 			return nil

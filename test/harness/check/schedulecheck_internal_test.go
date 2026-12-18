@@ -9,6 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -41,7 +42,7 @@ const cronSchedID catalog.ObjectID = 900
 func newSchedHist(t *testing.T) *schedHist {
 	c := &TxChecker{
 		streams: newStreamChecker(), consumers: newConsumerChecker(), schedules: newScheduleChecker(),
-		leaderTime: map[logentry.LSN]time.Time{}, shardOf: map[logentry.LSN]string{}, scenes: Scenes{},
+		leaderTime: map[logentry.LSN]time.Time{}, shardOf: map[logentry.LSN]ids.ShardID{}, scenes: Scenes{},
 		multiAssigned: map[logentry.LSN]bool{}, sendsOf: map[logentry.LSN][]int{},
 	}
 	h := &schedHist{t: t, c: c, base: time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC), commits: map[logentry.LSN]int{}}
@@ -61,7 +62,7 @@ func (h *schedHist) entry(shard string, at time.Time, i int, ch *entryChanges, a
 	h.t.Helper()
 	h.lsn++
 	h.c.lsns = append(h.c.lsns, h.lsn)
-	h.c.leaderTime[h.lsn], h.c.shardOf[h.lsn] = at, shard
+	h.c.leaderTime[h.lsn], h.c.shardOf[h.lsn] = at, ids.ShardID(shard)
 	h.c.streams.appended[h.lsn] = appended
 	for _, ce := range appended {
 		ce.lsn = h.lsn
@@ -85,13 +86,13 @@ func (h *schedHist) commitDef(at time.Time, d catalog.Schedule, st *keyspace.Sch
 	if h.lsn == 0 {
 		meta.scheduleNames["s"] = cronSchedID
 	}
-	h.entry(shardmap.MetaID, at, -1, meta)
+	h.entry(string(shardmap.MetaID), at, -1, meta)
 	global := &entryChanges{schedules: map[catalog.ObjectID]*catalog.Schedule{cronSchedID: &d}}
 	if st != nil {
 		h.state = *st
-		global.schedState = []logentry.Mutation{logentry.TablePut{Key: keyspace.ScheduleStateKey(uint64(cronSchedID)), Value: keyspace.EncodeScheduleState(*st)}}
+		global.schedState = []logentry.Mutation{logentry.TablePut{Key: keyspace.ScheduleStateKey(ids.ObjectID(uint64(cronSchedID))), Value: keyspace.EncodeScheduleState(*st)}}
 	}
-	h.entry(shardmap.GlobalID, at, -1, global)
+	h.entry(string(shardmap.GlobalID), at, -1, global)
 }
 
 // create creates the Schedule at the time at.
@@ -115,7 +116,7 @@ func (h *schedHist) tick(trigger logentry.TickTrigger, sched, emitted time.Time)
 
 // group returns the ticks of the Schedule that are not settled.
 func (h *schedHist) group() *cgroupState {
-	return h.c.consumers.shard(shardmap.GlobalID).group(cgroup{consumer: uint64(cronSchedID), tenant: keyspace.NoTenant()})
+	return h.c.consumers.shard(string(shardmap.GlobalID)).group(cgroup{consumer: ids.ObjectID(uint64(cronSchedID)), tenant: keyspace.NoTenant()})
 }
 
 // settle settles the tick ce: it moves to the DLQ with dlq, and leaves
@@ -126,7 +127,7 @@ func (h *schedHist) settle(ce *committedEvent, dlq bool) {
 	if dlq {
 		g.dlq[ce.event.EventID] = &cval{id: ce.event.EventID}
 	}
-	h.entry(shardmap.GlobalID, h.c.leaderTime[h.lsn], -1, &entryChanges{})
+	h.entry(string(shardmap.GlobalID), h.c.leaderTime[h.lsn], -1, &entryChanges{})
 }
 
 // fire commits an entry of the firing at the time at that counts up to the
@@ -136,7 +137,7 @@ func (h *schedHist) fire(at time.Time, last int, missed, still uint64, ticks ...
 	h.t.Helper()
 	st := h.state
 	if last >= 0 {
-		st.HasLastScheduled, st.LastScheduledMicros = true, h.at(last, 0).UnixMicro()
+		st.HasLastScheduled, st.LastScheduledMicros = true, ids.EpochMicros(h.at(last, 0).UnixMicro())
 	}
 	st.SkippedMissedCount += missed
 	st.SkippedStillRunningCount += still
@@ -151,7 +152,7 @@ func (h *schedHist) fire(at time.Time, last int, missed, still uint64, ticks ...
 	for _, s := range ticks {
 		appended = append(appended, h.tick(logentry.TickCron, s, at))
 	}
-	h.entry(shardmap.GlobalID, at, -1, &entryChanges{schedState: []logentry.Mutation{logentry.TablePut{Key: keyspace.ScheduleStateKey(uint64(cronSchedID)), Value: keyspace.EncodeScheduleState(st)}}}, appended...)
+	h.entry(string(shardmap.GlobalID), at, -1, &entryChanges{schedState: []logentry.Mutation{logentry.TablePut{Key: keyspace.ScheduleStateKey(ids.ObjectID(uint64(cronSchedID))), Value: keyspace.EncodeScheduleState(st)}}}, appended...)
 	return appended
 }
 
@@ -162,7 +163,7 @@ func (h *schedHist) pause(at time.Time, last int, missed uint64) {
 	d.Paused, d.PausedAtMicros = true, at.UnixMicro()
 	st := h.state
 	if last >= 0 {
-		st.HasLastScheduled, st.LastScheduledMicros = true, h.at(last, 0).UnixMicro()
+		st.HasLastScheduled, st.LastScheduledMicros = true, ids.EpochMicros(h.at(last, 0).UnixMicro())
 	}
 	st.SkippedMissedCount += missed
 	if missed > 0 {
@@ -177,7 +178,7 @@ func (h *schedHist) pauseMeta(at time.Time) {
 	h.t.Helper()
 	h.def.Paused, h.def.PausedAtMicros = true, at.UnixMicro()
 	d := h.def
-	h.entry(shardmap.MetaID, at, -1, &entryChanges{schedules: map[catalog.ObjectID]*catalog.Schedule{cronSchedID: &d}})
+	h.entry(string(shardmap.MetaID), at, -1, &entryChanges{schedules: map[catalog.ObjectID]*catalog.Schedule{cronSchedID: &d}})
 }
 
 // op adds an operation that sent req from the next event to the event
@@ -194,7 +195,7 @@ func (h *schedHist) op(req *history.Request, res *history.Response) int {
 func (h *schedHist) marker(at time.Time) {
 	h.t.Helper()
 	i := h.op(&history.Request{Method: history.MethodExecuteTx, Steps: []history.Step{MarkerStep(int64(1 + len(h.c.ops)))}}, &history.Response{Results: []history.StepResult{{}}})
-	h.entry(shardmap.GlobalID, at, -1, &entryChanges{})
+	h.entry(string(shardmap.GlobalID), at, -1, &entryChanges{})
 	h.commits[h.lsn] = i
 }
 
@@ -328,7 +329,7 @@ func TestScheduleCheckReportsEachInvariant(t *testing.T) {
 			h.create(h.at(0, 10))
 			first := h.fire(h.at(1, 5), 1, 0, 0, h.at(1, 0))
 			h.settle(first[0], false)
-			h.entry(shardmap.GlobalID, h.at(1, 20), -1, &entryChanges{}, h.tick(logentry.TickManual, h.at(1, 20), h.at(1, 20)))
+			h.entry(string(shardmap.GlobalID), h.at(1, 20), -1, &entryChanges{}, h.tick(logentry.TickManual, h.at(1, 20), h.at(1, 20)))
 			h.fire(h.at(2, 5), 2, 0, 1)
 		}},
 		{"a tick back from the DLQ that holds the firing back", "CR-5", "as still running", func(h *schedHist) {

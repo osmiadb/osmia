@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -160,7 +161,7 @@ func (h *streamHistory) checker() *TxChecker {
 	h.t.Helper()
 	c := &TxChecker{
 		ops: h.ops, model: newTxModel(), committed: map[int][]logentry.LSN{}, commitOp: map[logentry.LSN]int{},
-		shardOf: map[logentry.LSN]string{}, streams: newStreamChecker(), group: make([]int, len(h.ops)),
+		shardOf: map[logentry.LSN]ids.ShardID{}, streams: newStreamChecker(), group: make([]int, len(h.ops)),
 		leaderTime: map[logentry.LSN]time.Time{}, marker: make([]int64, len(h.ops)), scenes: Scenes{},
 		boundSteps: map[logentry.LSN][]history.Step{},
 	}
@@ -189,7 +190,7 @@ func (h *streamHistory) checker() *TxChecker {
 	for k, cm := range h.commits {
 		lsn := logentry.LSN(k + 1)
 		c.lsns = append(c.lsns, lsn)
-		c.shardOf[lsn] = cm.shard
+		c.shardOf[lsn] = ids.ShardID(cm.shard)
 		if cm.leader != 0 {
 			c.leaderTime[lsn] = time.UnixMicro(cm.leader)
 		}
@@ -209,7 +210,7 @@ func (h *streamHistory) checker() *TxChecker {
 			if err != nil {
 				h.t.Fatal(err)
 			}
-			end := eventPlace{shard: cm.shard, stream: e.stream}
+			end := eventPlace{shard: ids.ShardID(cm.shard), stream: e.stream}
 			ch.events = append(ch.events, logentry.StreamAppend{Stream: e.stream, Position: ends[end], Events: [][]byte{data}})
 			pos[e.event.EventID] = ends[end]
 			ends[end]++
@@ -247,11 +248,11 @@ func testEventTable(id logentry.StreamID) *catalog.Table {
 // the event e at the position pos.
 func visiblePut(t *testing.T, e streamEventOf, pos uint64) logentry.TablePut {
 	t.Helper()
-	key, err := keyspace.StreamBySeqKey(uint64(e.stream), tenantKey(e.event), e.event.Seq)
+	key, err := keyspace.StreamBySeqKey(e.stream, tenantKey(e.event), e.event.Seq)
 	if err != nil {
 		t.Fatal(err)
 	}
-	value := keyspace.EncodeStreamBySeqValue(keyspace.StreamBySeqValue{StreamEventRef: keyspace.StreamEventRef{Pos: pos, Size: uint32(eventSize(e.event))}, EmittedAt: e.event.EmittedAt, VisibleAt: e.event.VisibleAt})
+	value := keyspace.EncodeStreamBySeqValue(keyspace.StreamBySeqValue{StreamEventRef: keyspace.StreamEventRef{Pos: pos, Size: uint32(eventSize(e.event))}, EmittedAt: ids.EpochMicros(e.event.EmittedAt), VisibleAt: ids.EpochMicros(e.event.VisibleAt)})
 	return logentry.TablePut{Key: key, Value: value}
 }
 
@@ -259,7 +260,7 @@ func visiblePut(t *testing.T, e streamEventOf, pos uint64) logentry.TablePut {
 // event e.
 func scheduledKey(t *testing.T, e streamEventOf) []byte {
 	t.Helper()
-	key, err := keyspace.StreamSchedByIDKey(uint64(e.stream), tenantKey(e.event), e.event.EventID)
+	key, err := keyspace.StreamSchedByIDKey(e.stream, tenantKey(e.event), e.event.EventID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,8 +273,8 @@ func scheduledPut(t *testing.T, e streamEventOf, pos uint64) logentry.TablePut {
 	t.Helper()
 	ev := e.event
 	value := keyspace.EncodeStreamScheduled(keyspace.StreamScheduled{
-		StreamEventRef: keyspace.StreamEventRef{Pos: pos, Size: uint32(eventSize(ev))}, Seq: ev.Seq, EmittedAt: ev.EmittedAt, VisibleAt: ev.VisibleAt,
-		Token: tokenOf(ev), HasName: ev.HasName, Name: ev.Name, HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
+		StreamEventRef: keyspace.StreamEventRef{Pos: pos, Size: uint32(eventSize(ev))}, Seq: ev.Seq, EmittedAt: ids.EpochMicros(ev.EmittedAt), VisibleAt: ids.EpochMicros(ev.VisibleAt),
+		Token: tokenOf(ev), Name: optWhen(ev.HasName, ev.Name), OrderingKey: optWhen(ev.HasOrderingKey, ev.OrderingKey),
 	})
 	return logentry.TablePut{Key: scheduledKey(t, e), Value: value}
 }
@@ -291,7 +292,7 @@ func tokenOf(e logentry.StreamEvent) uint64 { return uint64(e.Seq)<<8 | uint64(e
 // tenantKey returns the tenant of the event e in a key.
 func tenantKey(e logentry.StreamEvent) keyspace.Tenant {
 	if e.HasTenant {
-		return keyspace.ForTenant(sqlmodel.TenantType, e.Tenant)
+		return keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), e.Tenant)
 	}
 	return keyspace.NoTenant()
 }
@@ -300,7 +301,7 @@ func tenantKey(e logentry.StreamEvent) keyspace.Tenant {
 // id, which a TRUNCATE STREAM or a PURGE TENANT deletes.
 func purgeRange(t *testing.T, id logentry.StreamID, tn string) logentry.TableDeleteRange {
 	t.Helper()
-	span, err := keyspace.StreamEventSpan(uint64(id), keyspace.ForTenant(sqlmodel.TenantType, tn).Scope())
+	span, err := keyspace.StreamEventSpan(id, keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn).Scope())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -343,7 +344,7 @@ func goodStreamHistory(t *testing.T) *streamHistory {
 	h.commits = []streamCommit{
 		{op: opStreamEmitA1, shard: shardA, events: []streamEventOf{{keepID, eventA1}}},
 		{op: opStreamEmitA2, shard: shardA, events: []streamEventOf{{keepID, eventA2}}},
-		{op: opStreamEmitNoTenant, shard: shardmap.GlobalID, events: []streamEventOf{{keepID, event0}}},
+		{op: opStreamEmitNoTenant, shard: string(shardmap.GlobalID), events: []streamEventOf{{keepID, event0}}},
 		{op: opStreamPurgeA, shard: shardA, more: []logentry.Mutation{purgeRange(t, keepID, tenantA)}},
 		{op: opStreamEmitB, shard: "shard_2", events: []streamEventOf{{keepID, eventB}}},
 	}
@@ -486,7 +487,7 @@ func TestStreamChecksReportAStreamOverItsLimits(t *testing.T) {
 		if k >= 2 {
 			shard = shardA
 		}
-		h.commits = append(h.commits, streamCommit{op: i, shard: shard, events: []streamEventOf{{limitID, e}}})
+		h.commits = append(h.commits, streamCommit{op: i, shard: string(shard), events: []streamEventOf{{limitID, e}}})
 	}
 	vs := h.check()
 	held := 2 * eventSize(big("", 1, 1))

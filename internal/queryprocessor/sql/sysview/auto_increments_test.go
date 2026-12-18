@@ -46,7 +46,7 @@ func counters(t *testing.T) *state {
 	notes := table(4, "notes", []catalog.Column{{Name: "tn", Type: typestest.Tenant(types.Of(types.String))}, {Name: "id", Type: int64Column, AutoIncrement: true}}, true)
 	table(5, "plain", []catalog.Column{{Name: "id", Type: int64Column}, {Name: "n", Type: int64Column}}, false)
 	put := func(tbl *catalog.Table, col catalog.ColumnID, kt keyspace.Tenant, n uint64) {
-		key, err := keyspace.AutoIncrementKey(uint64(tbl.ID), uint64(col), kt)
+		key, err := keyspace.AutoIncrementKey(tbl.ID, col, kt)
 		if err != nil {
 			t.Fatal(err)
 		}

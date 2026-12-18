@@ -186,8 +186,8 @@ func (r *streamRun) giveBack(c *runConsumer, t *runCTenant, b keyspace.ConsumerB
 			return false
 		}
 		records[i] = f
-		if f.Event.HasOrderingKey {
-			lock := r.lockOf(c, t, b, f.Event.OrderingKey)
+		if orderingKey, ok := f.Event.OrderingKey.Get(); ok {
+			lock := r.lockOf(c, t, b, orderingKey)
 			if lock == nil {
 				return false
 			}
@@ -243,7 +243,7 @@ func (r *streamRun) undeliver(c *runConsumer, t *runCTenant, b keyspace.Consumer
 	}
 	value := keyspace.EncodeConsumerPending(keyspace.ConsumerPending{
 		Event: f.Event, DeliverCount: f.DeliverCount - 1, DeferCount: f.DeferCount,
-		RedriveCount: f.RedriveCount, FromRedrive: f.FromRedrive, HasLastError: f.HasLastError, LastError: f.LastError,
+		RedriveCount: f.RedriveCount, FromRedrive: f.FromRedrive, LastError: f.LastError,
 	})
 	r.cput(pkey, value)
 	t.pending(b).Insert(pkey, value)

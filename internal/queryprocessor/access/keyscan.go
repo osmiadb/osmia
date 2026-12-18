@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -112,7 +113,7 @@ func (e *entryKeys) span(vs []types.Value) (keyspace.Span, error) {
 	if err != nil {
 		return keyspace.Span{}, err
 	}
-	return keyspace.UniqueEntryValuesSpan(uint64(e.t.Def.ID), uint64(e.key.ID), e.kt, values)
+	return keyspace.UniqueEntryValuesSpan(e.t.Def.ID, ids.ConstraintID(e.key.ID), e.kt, values)
 }
 
 func (e *entryKeys) between(vs []types.Value, lower, upper []scanplan.Bound[types.Value]) (keyspace.Span, error) {
@@ -143,7 +144,7 @@ func (e *entryKeys) between(vs []types.Value, lower, upper []scanplan.Bound[type
 	if err != nil {
 		return keyspace.Span{}, err
 	}
-	return keyspace.UniqueEntryRangeSpan(uint64(e.t.Def.ID), uint64(e.key.ID), e.kt, values, false, lo, hi)
+	return keyspace.UniqueEntryRangeSpan(e.t.Def.ID, ids.ConstraintID(e.key.ID), e.kt, values, false, lo, hi)
 }
 
 // rowKey returns the key of the row of the entry with the key key.
@@ -155,11 +156,11 @@ func (e *entryKeys) rowKey(key []byte) ([]byte, error) {
 // decodeEntry decodes key into its base table_row key and the encoded values
 // of the indexed columns.
 func (e *entryKeys) decodeEntry(key []byte) ([]byte, []keyspace.EntryValue, error) {
-	_, _, kt, entryVals, pk, err := keyspace.DecodeUniqueEntryKey(key, e.t.Def.TenantTypeID(), e.decode, e.pk)
+	_, _, kt, entryVals, pk, err := keyspace.DecodeUniqueEntryKey(key, ids.TenantTypeID(e.t.Def.TenantTypeID()), e.decode, e.pk)
 	if err != nil {
 		return nil, nil, err
 	}
-	rowKey, err := keyspace.TableRowKey(uint64(e.t.Def.ID), kt, pk)
+	rowKey, err := keyspace.TableRowKey(e.t.Def.ID, kt, pk)
 	if err != nil {
 		return nil, nil, err
 	}

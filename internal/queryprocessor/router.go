@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -34,7 +35,7 @@ func minCatalogVersion(ctx context.Context) (logentry.LSN, bool) {
 // Query Processor reads snapshots from it and accounts in-flight slots on it.
 type Shard interface {
 	// ID returns the canonical shard ID ("meta", "global", or "shard_1"..).
-	ID() string
+	ID() ids.ShardID
 	// Storage returns the State Machine view source of this shard.
 	Storage() Storage
 	// Journal returns the Journal of this shard.
@@ -71,7 +72,7 @@ type ShardRouter interface {
 	// CatchUpCatalog validates minVersion against Meta's committed catalog
 	// version (returning INVALID_VALUE if minVersion is greater) and ensures
 	// the named shards have caught up to at least minVersion.
-	CatchUpCatalog(ctx context.Context, minVersion logentry.LSN, shardIDs ...string) error
+	CatchUpCatalog(ctx context.Context, minVersion logentry.LSN, shardIDs ...ids.ShardID) error
 	// DropOutbox discards the undelivered events of EMIT ASYNC INTO that
 	// d names, on each Data Shard that holds such events, and returns the
 	// number of the events that it discarded on each shard where it
@@ -96,7 +97,7 @@ type OutboxDrop struct {
 // ShardDiscardCount is the number of the events that a DROP OUTBOX
 // discarded on one shard.
 type ShardDiscardCount struct {
-	ShardID string
+	ShardID ids.ShardID
 	Count   uint64
 }
 
@@ -106,7 +107,7 @@ type singleShard struct {
 	reader *reader
 }
 
-func (s singleShard) ID() string                     { return shardmap.GlobalID }
+func (s singleShard) ID() ids.ShardID                { return shardmap.GlobalID }
 func (s singleShard) Storage() Storage               { return s.reader.storage }
 func (s singleShard) Journal() Journal               { return s.reader.journal }
 func (s singleShard) LeaderTime() time.Time          { return s.reader.now() }
@@ -140,7 +141,7 @@ func (r singleShardRouter) MetaCatalogVersion(ctx context.Context) (logentry.LSN
 	return ver, nil
 }
 
-func (r singleShardRouter) CatchUpCatalog(ctx context.Context, minVersion logentry.LSN, _ ...string) error {
+func (r singleShardRouter) CatchUpCatalog(ctx context.Context, minVersion logentry.LSN, _ ...ids.ShardID) error {
 	committed, err := r.MetaCatalogVersion(ctx)
 	if err != nil {
 		return err
@@ -161,7 +162,7 @@ func futureCatalogVersionError(requested, committed logentry.LSN) error {
 	return dberr.New(reasons.InvalidValue, fmt.Sprintf("the requested x-osmia-min-catalog-version %d exceeds the committed catalog version %d", requested, committed))
 }
 
-func (p *Processor) catchUpCatalog(ctx context.Context, shardIDs ...string) error {
+func (p *Processor) catchUpCatalog(ctx context.Context, shardIDs ...ids.ShardID) error {
 	minVer, set := minCatalogVersion(ctx)
 	if !set && !p.multiShard {
 		return nil
@@ -302,11 +303,11 @@ func viewNeeds(n *plan.SystemView, needs *shardNeeds) bool {
 
 // sharedTables returns the object IDs of the tables without a tenant column
 // that the plan p reads, each once.
-func sharedTables(p plan.Plan) []uint64 {
-	var ids []uint64
+func sharedTables(p plan.Plan) []ids.ObjectID {
+	var tables []ids.ObjectID
 	add := func(t *catalog.Table) {
-		if !t.HasTenant() && !slices.Contains(ids, uint64(t.ID)) {
-			ids = append(ids, uint64(t.ID))
+		if !t.HasTenant() && !slices.Contains(tables, t.ID) {
+			tables = append(tables, t.ID)
 		}
 	}
 	for _, s := range plan.Scans(p) {
@@ -315,5 +316,5 @@ func sharedTables(p plan.Plan) []uint64 {
 	for _, path := range plan.Paths(p) {
 		add(path.Target.Def)
 	}
-	return ids
+	return tables
 }

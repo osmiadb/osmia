@@ -9,15 +9,17 @@ import (
 	"time"
 
 	"connectrpc.com/connect/v2/connectproto"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
-	"google.golang.org/genproto/googleapis/rpc/errdetails"
 )
 
 func errMetadata(t *testing.T, de *dberr.Error) map[string]string {
@@ -77,7 +79,7 @@ func TestSharedTablesZeroOverheadSnapshotPinningAndExpiry(t *testing.T) {
 	vc := clock.NewVirtual(clock.Real{})
 	n, p := openTestNode(t, vc)
 	tnA, _, shardA, _ := distinctShardTenants(t, p)
-	proc := n.byID[shardA].proc
+	proc := n.byID[ids.ShardID(shardA)].proc
 
 	// 1. Before any SHARED table exists, a tenanted interactive Transaction
 	// holds the snapshot of its Tenant Shard alone.
@@ -303,7 +305,7 @@ func TestSharedCatalogSkewAlignmentAndMinCatalogVersion(t *testing.T) {
 	if meta2.CatalogVersion <= meta.CatalogVersion {
 		t.Fatalf("catalog version did not advance: %d <= %d", meta2.CatalogVersion, meta.CatalogVersion)
 	}
-	if err := n.syncer.SyncShardsTo(t.Context(), meta2.CatalogVersion, shardA); err != nil {
+	if err := n.syncer.SyncShardsTo(t.Context(), meta2.CatalogVersion, ids.ShardID(shardA)); err != nil {
 		t.Fatalf("SyncShardsTo(%s): %v", shardA, err)
 	}
 	if got := n.global.catalogVersion(); got >= meta2.CatalogVersion {

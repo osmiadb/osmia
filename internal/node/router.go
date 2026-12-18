@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -19,7 +20,7 @@ type nodeShard struct {
 
 var _ queryprocessor.ShardProcessor = nodeShard{}
 
-func (s nodeShard) ID() string                      { return s.unit.id }
+func (s nodeShard) ID() ids.ShardID                 { return s.unit.id }
 func (s nodeShard) Storage() queryprocessor.Storage { return stateViews{s.unit.machine.Views()} }
 func (s nodeShard) Journal() queryprocessor.Journal { return s.unit.log }
 func (s nodeShard) LeaderTime() time.Time {
@@ -39,7 +40,7 @@ type nodeRouter struct {
 	meta      nodeShard
 	global    nodeShard
 	data      []nodeShard
-	byID      map[string]nodeShard
+	byID      map[ids.ShardID]nodeShard
 	mu        sync.RWMutex
 	placement shardmap.Map
 }
@@ -47,7 +48,7 @@ type nodeRouter struct {
 var _ queryprocessor.ShardRouter = (*nodeRouter)(nil)
 
 func newNodeRouter(n *Node) *nodeRouter {
-	byID := make(map[string]nodeShard, len(n.shards))
+	byID := make(map[ids.ShardID]nodeShard, len(n.shards))
 	for _, sh := range n.shards {
 		byID[sh.id] = nodeShard{unit: sh}
 	}
@@ -89,7 +90,7 @@ func (r *nodeRouter) DataShards() []queryprocessor.Shard {
 }
 
 func (r *nodeRouter) ShardForTenant(typeID uint64, tenantID string) (queryprocessor.Shard, error) {
-	sh, err := r.shardForTenantIn(r.currentMap(), typeID, tenantID)
+	sh, err := r.shardForTenantIn(r.currentMap(), ids.TenantTypeID(typeID), tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -97,7 +98,7 @@ func (r *nodeRouter) ShardForTenant(typeID uint64, tenantID string) (queryproces
 }
 
 // shardForTenantIn returns the shard that the ShardMap m gives the tenant.
-func (r *nodeRouter) shardForTenantIn(m shardmap.Map, typeID uint64, tenantID string) (nodeShard, error) {
+func (r *nodeRouter) shardForTenantIn(m shardmap.Map, typeID ids.TenantTypeID, tenantID string) (nodeShard, error) {
 	id := m.ShardForTenant(typeID, tenantID)
 	sh, ok := r.byID[id]
 	if !ok {
@@ -132,7 +133,7 @@ func (r *nodeRouter) MetaCatalogVersion(ctx context.Context) (logentry.LSN, erro
 	return ver, nil
 }
 
-func (r *nodeRouter) CatchUpCatalog(ctx context.Context, minVersion logentry.LSN, shardIDs ...string) error {
+func (r *nodeRouter) CatchUpCatalog(ctx context.Context, minVersion logentry.LSN, shardIDs ...ids.ShardID) error {
 	metaVer, err := r.MetaCatalogVersion(ctx)
 	if err != nil {
 		return err

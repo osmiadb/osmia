@@ -144,7 +144,7 @@ func startNode(t *testing.T, disk vfs.FS, base clock.Clock, gen int) *node {
 	if err != nil {
 		t.Fatalf("open the CommitLog: %v", err)
 	}
-	l, err := cl.Shard(shardmap.GlobalID)
+	l, err := cl.Shard(string(shardmap.GlobalID))
 	if err != nil {
 		t.Fatalf("open shard %q: %v", shardmap.GlobalID, errors.Join(err, cl.Close()))
 	}

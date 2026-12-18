@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -185,7 +186,7 @@ func TestCheckCatalogSyncAllowsTheDropOfAStream(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return []commitlog.FrameEntry{{ShardID: shardmap.MetaID, LSN: 1, Data: meta}, {ShardID: shardmap.GlobalID, LSN: 1, Data: data}}
+		return []commitlog.FrameEntry{{ShardID: string(shardmap.MetaID), LSN: 1, Data: meta}, {ShardID: string(shardmap.GlobalID), LSN: 1, Data: data}}
 	}
 	if vs := CheckCatalogSync(frames(logentry.StreamDelete{Stream: 9, Drop: true}), nil); len(vs) != 0 {
 		t.Fatalf("the sync of a dropped Stream: got the violations %v, want none", vs)
@@ -198,8 +199,8 @@ func TestCheckCatalogSyncAllowsTheDropOfAStream(t *testing.T) {
 
 func TestMergeShardLayersReportsStreamSH1Violations(t *testing.T) {
 	t.Run("meta stream rejected", func(t *testing.T) {
-		_, vs := MergeShardLayers(map[string]history.Model{
-			shardmap.MetaID: {
+		_, vs := MergeShardLayers(map[ids.ShardID]history.Model{
+			ids.ShardID(string(shardmap.MetaID)): {
 				Tables:  map[string]string{},
 				Streams: map[logentry.StreamID][]history.StreamEvent{9: {{Pos: 0, Data: "x"}}},
 			},
@@ -211,10 +212,10 @@ func TestMergeShardLayersReportsStreamSH1Violations(t *testing.T) {
 
 	t.Run("per-shard ConsumerShardMetaKey allowed on multiple shards", func(t *testing.T) {
 		metaKey := string(keyspace.ConsumerShardMetaKey(99))
-		_, vs := MergeShardLayers(map[string]history.Model{
-			shardmap.MetaID:   {Tables: map[string]string{}},
-			shardmap.GlobalID: {Tables: map[string]string{metaKey: "a"}},
-			"shard_1":         {Tables: map[string]string{metaKey: "b"}},
+		_, vs := MergeShardLayers(map[ids.ShardID]history.Model{
+			ids.ShardID(string(shardmap.MetaID)):   {Tables: map[string]string{}},
+			ids.ShardID(string(shardmap.GlobalID)): {Tables: map[string]string{metaKey: "a"}},
+			"shard_1":                              {Tables: map[string]string{metaKey: "b"}},
 		})
 		if len(vs) != 0 {
 			t.Fatalf("mergeShardLayers with ConsumerShardMetaKey on shard_0 and shard_1 reported %v, want none", vs)
@@ -232,15 +233,15 @@ func TestMergeShardLayersSkipsTheProjectionOfADroppedTable(t *testing.T) {
 		t.Helper()
 		var hash [32]byte
 		hash[0] = byte(id)
-		wm, err := keyspace.ColumnarWatermarkKey(uint64(id), keyspace.NoTenant())
+		wm, err := keyspace.ColumnarWatermarkKey(id, keyspace.NoTenant())
 		if err != nil {
 			t.Fatal(err)
 		}
-		mark, err := keyspace.ColumnarMarkKey(uint64(id), keyspace.NoTenant(), 0)
+		mark, err := keyspace.ColumnarMarkKey(id, keyspace.NoTenant(), 0)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return []string{string(keyspace.ColumnarPartKey(uint64(id), hash)), string(wm), string(mark)}
+		return []string{string(keyspace.ColumnarPartKey(id, hash)), string(wm), string(mark)}
 	}
 	data := map[string]string{
 		string(catalog.DescriptorKey(dropped)): "d",
@@ -251,9 +252,9 @@ func TestMergeShardLayersSkipsTheProjectionOfADroppedTable(t *testing.T) {
 			data[k] = "v"
 		}
 	}
-	merged, vs := MergeShardLayers(map[string]history.Model{
-		shardmap.MetaID: {Tables: map[string]string{string(catalog.DescriptorKey(kept)): "k"}},
-		"shard_1":       {Tables: data},
+	merged, vs := MergeShardLayers(map[ids.ShardID]history.Model{
+		ids.ShardID(string(shardmap.MetaID)): {Tables: map[string]string{string(catalog.DescriptorKey(kept)): "k"}},
+		"shard_1":                            {Tables: data},
 	})
 	if len(vs) != 0 {
 		t.Fatalf("mergeShardLayers reported %v, want none", vs)
@@ -280,15 +281,15 @@ func TestCheckShardPlacementReportsMisplacedTenantFence(t *testing.T) {
 		t.Fatal(err)
 	}
 	const tn = "tenant-a"
-	right := sm.ShardForTenant(sqlmodel.TenantType, tn)
+	right := sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn)
 	wrong := shardmap.GlobalID
 	if wrong == right {
 		wrong = shardmap.DataShardID(1)
 	}
-	layers := func() map[string]history.Model {
-		m := map[string]history.Model{shardmap.MetaID: {Tables: map[string]string{string(keyspace.ShardMapKey()): string(smBytes)}}}
-		for _, id := range []string{shardmap.GlobalID, right, wrong} {
-			m[id] = history.Model{Tables: map[string]string{}}
+	layers := func() map[ids.ShardID]history.Model {
+		m := map[ids.ShardID]history.Model{ids.ShardID(string(shardmap.MetaID)): {Tables: map[string]string{string(keyspace.ShardMapKey()): string(smBytes)}}}
+		for _, id := range []string{string(shardmap.GlobalID), string(right), string(wrong)} {
+			m[ids.ShardID(id)] = history.Model{Tables: map[string]string{}}
 		}
 		return m
 	}
@@ -299,7 +300,7 @@ func TestCheckShardPlacementReportsMisplacedTenantFence(t *testing.T) {
 		}
 		return string(k)
 	}
-	fence := key(keyspace.ForTenant(sqlmodel.TenantType, tn))
+	fence := key(keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn))
 	honest := layers()
 	honest[right].Tables[fence] = "x"
 	if vs := CheckShardPlacement(honest, nil); len(vs) > 0 {
@@ -308,14 +309,14 @@ func TestCheckShardPlacementReportsMisplacedTenantFence(t *testing.T) {
 	for _, tc := range []struct {
 		shard, key, word string
 	}{
-		{shardmap.MetaID, fence, "is on shard"},
-		{wrong, fence, "is on shard"},
-		{right, key(keyspace.NoTenant()), "has no tenant"},
-		{shardmap.GlobalID, key(keyspace.NoTenant()), "has no tenant"},
-		{right, fence + "\x00", "does not decode"},
+		{string(shardmap.MetaID), fence, "is on shard"},
+		{string(wrong), fence, "is on shard"},
+		{string(right), key(keyspace.NoTenant()), "has no tenant"},
+		{string(shardmap.GlobalID), key(keyspace.NoTenant()), "has no tenant"},
+		{string(right), fence + "\x00", "does not decode"},
 	} {
 		l := layers()
-		l[tc.shard].Tables[tc.key] = "x"
+		l[ids.ShardID(tc.shard)].Tables[tc.key] = "x"
 		vs := CheckShardPlacement(l, nil)
 		if len(vs) != 1 || vs[0].Invariant != "SH-1" || !strings.Contains(vs[0].Message, "tenant_fence key") || !strings.Contains(vs[0].Message, tc.word) {
 			t.Errorf("CheckShardPlacement of the key %x on %q reported %v, want one SH-1 of a tenant_fence key that %s", tc.key, tc.shard, vs, tc.word)
@@ -325,7 +326,7 @@ func TestCheckShardPlacementReportsMisplacedTenantFence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if vs := CheckShardPlacement(layers(), map[string][]history.Commit{wrong: {{LSN: 1, Data: entry}}}); len(vs) == 0 {
+	if vs := CheckShardPlacement(layers(), map[ids.ShardID][]history.Commit{wrong: {{LSN: 1, Data: entry}}}); len(vs) == 0 {
 		t.Error("CheckShardPlacement reported nothing for a commit that wrote the fence on another shard")
 	}
 }
@@ -344,16 +345,16 @@ func TestCheckShardPlacementReportsMisplacedOutboxAndInboxKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	const tn = "tenant-a"
-	sender := keyspace.ForTenant(sqlmodel.TenantType, tn)
-	right := sm.ShardForTenant(sqlmodel.TenantType, tn)
+	sender := keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn)
+	right := sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn)
 	wrong := shardmap.GlobalID
 	if wrong == right {
 		wrong = shardmap.DataShardID(1)
 	}
-	layers := func() map[string]history.Model {
-		m := map[string]history.Model{shardmap.MetaID: {Tables: map[string]string{string(keyspace.ShardMapKey()): string(smBytes)}}}
-		for _, id := range []string{shardmap.GlobalID, right, wrong} {
-			m[id] = history.Model{Tables: map[string]string{}}
+	layers := func() map[ids.ShardID]history.Model {
+		m := map[ids.ShardID]history.Model{ids.ShardID(string(shardmap.MetaID)): {Tables: map[string]string{string(keyspace.ShardMapKey()): string(smBytes)}}}
+		for _, id := range []string{string(shardmap.GlobalID), string(right), string(wrong)} {
+			m[ids.ShardID(id)] = history.Model{Tables: map[string]string{}}
 		}
 		return m
 	}
@@ -399,11 +400,11 @@ func TestCheckShardPlacementReportsMisplacedOutboxAndInboxKeys(t *testing.T) {
 		honest[right].Tables[k] = "x"
 	}
 	for _, k := range globalKeys {
-		honest[shardmap.GlobalID].Tables[k] = "x"
+		honest[ids.ShardID(string(shardmap.GlobalID))].Tables[k] = "x"
 	}
 	for _, k := range shardKeys {
-		for _, id := range []string{shardmap.GlobalID, right, wrong} {
-			honest[id].Tables[k] = id
+		for _, id := range []string{string(shardmap.GlobalID), string(right), string(wrong)} {
+			honest[ids.ShardID(id)].Tables[k] = id
 		}
 	}
 	if vs := CheckShardPlacement(honest, nil); len(vs) > 0 {
@@ -416,23 +417,23 @@ func TestCheckShardPlacementReportsMisplacedOutboxAndInboxKeys(t *testing.T) {
 	type misplaced struct{ shard, key, word string }
 	var cases []misplaced
 	for _, k := range tenantKeys {
-		cases = append(cases, misplaced{wrong, k, "is on shard"}, misplaced{shardmap.MetaID, k, "is on shard"})
+		cases = append(cases, misplaced{string(wrong), k, "is on shard"}, misplaced{string(shardmap.MetaID), k, "is on shard"})
 	}
 	for _, k := range globalKeys {
-		cases = append(cases, misplaced{right, k, "is on shard"})
+		cases = append(cases, misplaced{string(right), k, "is on shard"})
 	}
 	for _, k := range shardKeys {
-		cases = append(cases, misplaced{shardmap.MetaID, k, "state of the delivery"})
+		cases = append(cases, misplaced{string(shardmap.MetaID), k, "state of the delivery"})
 	}
 	cases = append(cases,
-		misplaced{right, tenantKeys[0] + "\x00", "does not decode"},
-		misplaced{right, tenantKeys[3] + "\x00", "does not decode"},
-		misplaced{right, tenantKeys[4] + "\x00", "does not decode"},
-		misplaced{right, tenantKeys[6] + "\x00", "does not decode"},
+		misplaced{string(right), tenantKeys[0] + "\x00", "does not decode"},
+		misplaced{string(right), tenantKeys[3] + "\x00", "does not decode"},
+		misplaced{string(right), tenantKeys[4] + "\x00", "does not decode"},
+		misplaced{string(right), tenantKeys[6] + "\x00", "does not decode"},
 	)
 	for _, tc := range cases {
 		l := layers()
-		l[tc.shard].Tables[tc.key] = "x"
+		l[ids.ShardID(tc.shard)].Tables[tc.key] = "x"
 		vs := CheckShardPlacement(l, nil)
 		if len(vs) != 1 || vs[0].Invariant != "SH-1" || !strings.Contains(vs[0].Message, "EMIT ASYNC INTO") || !strings.Contains(vs[0].Message, tc.word) {
 			t.Errorf("CheckShardPlacement of the key %x on %q reported %v, want one SH-1 of a key of EMIT ASYNC INTO that %s", tc.key, tc.shard, vs, tc.word)
@@ -445,7 +446,7 @@ func TestCheckShardPlacementReportsMisplacedOutboxAndInboxKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if vs := CheckShardPlacement(layers(), map[string][]history.Commit{wrong: {{LSN: 1, Data: entry}}}); len(vs) != 2 {
+	if vs := CheckShardPlacement(layers(), map[ids.ShardID][]history.Commit{wrong: {{LSN: 1, Data: entry}}}); len(vs) != 2 {
 		t.Errorf("CheckShardPlacement of a commit that wrote and deleted keys of a tenant on another shard reported %v, want two violations", vs)
 	}
 }

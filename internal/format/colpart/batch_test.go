@@ -5,6 +5,8 @@ import (
 	"math/rand/v2"
 	"slices"
 	"testing"
+
+	"github.com/osmiadb/osmia/internal/format/ids"
 )
 
 // str returns a STRING value of n bytes.
@@ -21,7 +23,7 @@ func fill(b *ColBatch, n int, str []byte, cols map[uint64]Kind) {
 		b.KVBytes = append(b.KVBytes, uint32(i))
 	}
 	for id, k := range cols {
-		v := b.Col(id, k)
+		v := b.Col(ids.ColumnID(id), k)
 		for i := range n {
 			if i%3 == 0 {
 				v.Nulls.Set(i)
@@ -51,7 +53,7 @@ func fill(b *ColBatch, n int, str []byte, cols map[uint64]Kind) {
 // col returns the column id of b.
 func col(b *ColBatch, id uint64) *Vec {
 	for _, v := range b.Cols {
-		if v.ID == id {
+		if v.ID == ids.ColumnID(id) {
 			return v
 		}
 	}
@@ -74,8 +76,8 @@ func checkEmpty(t *testing.T, b *ColBatch) {
 		if v.Len() != 0 || v.Nulls != (Bitset{}) || v.Oversized != (Bitset{}) || v.Scale != 0 {
 			t.Fatalf("after Reset: column %d has %d values or a set bit", id, v.Len())
 		}
-		if v.Kind != allKinds[id] {
-			t.Fatalf("after Reset: column %d has the kind %d, want %d", id, v.Kind, allKinds[id])
+		if v.Kind != allKinds[uint64(id)] {
+			t.Fatalf("after Reset: column %d has the kind %d, want %d", id, v.Kind, allKinds[uint64(id)])
 		}
 	}
 }

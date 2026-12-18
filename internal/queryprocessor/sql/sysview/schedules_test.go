@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -73,14 +74,14 @@ func TestSystemScheduleStatsShowsTheFiringAndTheTicks(t *testing.T) {
 	schedule(52, "b_paused", true)
 	schedule(53, "c_new", false)
 	state := func(id catalog.ObjectID, st keyspace.ScheduleState) {
-		s.Put(keyspace.ScheduleStateKey(uint64(id)), keyspace.EncodeScheduleState(st))
+		s.Put(keyspace.ScheduleStateKey(id), keyspace.EncodeScheduleState(st))
 	}
 	state(51, keyspace.ScheduleState{
-		HasLastScheduled: true, LastScheduledMicros: start.Add(150 * time.Second).UnixMicro(),
+		HasLastScheduled: true, LastScheduledMicros: ids.EpochMicros(start.Add(150 * time.Second).UnixMicro()),
 		SkippedMissedCount: 3, SkippedStillRunningCount: 1, LastSkipReason: keyspace.SkipStillRunning, BlockedReason: keyspace.BlockedBufferFull,
 	})
 	state(52, keyspace.ScheduleState{
-		HasLastScheduled: true, LastScheduledMicros: start.Add(90 * time.Second).UnixMicro(),
+		HasLastScheduled: true, LastScheduledMicros: ids.EpochMicros(start.Add(90 * time.Second).UnixMicro()),
 		SkippedMissedCount: 1, LastSkipReason: keyspace.SkipMissed, BlockedReason: keyspace.BlockedBufferFull,
 	})
 	ticks := events{visible: 2, visibleBytes: 1 << 19, oldest: start.Add(time.Minute).UnixMicro()}
@@ -93,7 +94,7 @@ func TestSystemScheduleStatsShowsTheFiringAndTheTicks(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Put(key, keyspace.EncodeConsumerTenantStats(keyspace.ConsumerTenantStats{InStream: keyspace.ConsumerBandCounts{
-		PendingCount: 1, DeliveringCount: 1, OldestPendingAt: start.Add(time.Minute).UnixMicro(),
+		PendingCount: 1, DeliveringCount: 1, OldestPendingAt: ids.EpochMicros(start.Add(time.Minute).UnixMicro()),
 	}}))
 	s.Put(keyspace.ConsumerShardMetaKey(51), keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{ShardDLQCount: 2, ShardDLQBytes: 128, DLQDroppedCount: 3}))
 	c := s.context(t, "")

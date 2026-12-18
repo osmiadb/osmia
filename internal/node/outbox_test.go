@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -24,6 +25,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -38,8 +40,8 @@ func distinctTenants(t *testing.T, k int) []string {
 	var out []string
 	for i := 0; i < 500 && len(out) < k; i++ {
 		tenant := fmt.Sprintf("tenant-%03d", i)
-		if sid := sm.ShardForTenant(testTenantType, tenant); !seen[sid] {
-			seen[sid] = true
+		if sid := sm.ShardForTenant(testTenantType, tenant); !seen[string(sid)] {
+			seen[string(sid)] = true
 			out = append(out, tenant)
 		}
 	}
@@ -82,22 +84,22 @@ func emitAsyncIDs(t *testing.T, n *Node, src string, to asyncTarget, dst string,
 	t.Helper()
 	sh := shardOf(n, src)
 	var ops []commitrequest.StreamOp
-	var ids [][16]byte
+	var eventIDs [][16]byte
 	for i := range count {
 		id := id(i)
-		ids = append(ids, id)
+		eventIDs = append(eventIDs, id)
 		ops = append(ops, commitrequest.OutboxEmit{
-			Dst: tenantOf(dst), Target: uint64(to.id), TargetKind: to.kind, TargetSchema: catalog.PublicName, TargetName: to.name,
+			Dst: tenantOf(dst), Target: to.id, TargetKind: to.kind, TargetSchema: catalog.PublicName, TargetName: to.name,
 			Payload: keyspace.OutboxPayload{
-				EventID: id, CatalogVersion: uint64(sh.catalogVersion()), HasOrderingKey: true, OrderingKey: "o",
+				EventID: id, CatalogVersion: ids.CatalogVersion(sh.catalogVersion()), OrderingKey: opt.Some("o"),
 				Headers: []keyspace.OutboxHeader{{Name: "h", Value: "v"}},
 				Columns: eventPayload(t, to.schema, dst, fmt.Appendf(nil, "%x", id)),
 			},
 		})
 	}
-	commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Tenant: tenantOf(src), StreamOps: ops, Catalog: sh.catalogVersion()})
+	commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Tenant: tenantOf(src), StreamOps: ops, BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion())})
 	n.outbox.wakeEmit(sh)
-	return ids
+	return eventIDs
 }
 
 // storedEvents returns the events of the Stream or the Queue id on sh, in
@@ -150,10 +152,10 @@ func countKeys(t *testing.T, sh *shardUnit, span keyspace.Span) int {
 func tagSpan(k keys.Kind) keyspace.Span { return keyspace.Span{Start: k.Tag(), End: k.End()} }
 
 // checkStored fails the test unless the events of the target to on the
-// shard of dst with the receiver dst are the events ids, in this order,
+// shard of dst with the receiver dst are the events eventIDs, in this order,
 // each stored after its commit time, with the ordering key and the headers
 // of its emit.
-func checkStored(t *testing.T, n *Node, to asyncTarget, dst string, ids [][16]byte) {
+func checkStored(t *testing.T, n *Node, to asyncTarget, dst string, eventIDs [][16]byte) {
 	t.Helper()
 	var got [][16]byte
 	for _, ev := range storedEvents(t, shardOf(n, dst), to.id) {
@@ -165,8 +167,8 @@ func checkStored(t *testing.T, n *Node, to asyncTarget, dst string, ids [][16]by
 			t.Errorf("the event %x of %s has the times %d and %d, the ordering key %q, and the headers %v, want a later visible_at, \"o\", and one header", ev.EventID, to.name, ev.EmittedAt, ev.VisibleAt, ev.OrderingKey, ev.Headers)
 		}
 	}
-	if fmt.Sprint(got) != fmt.Sprint(ids) {
-		t.Errorf("the target %s holds the events %x for %q, want %x", to.name, got, dst, ids)
+	if fmt.Sprint(got) != fmt.Sprint(eventIDs) {
+		t.Errorf("the target %s holds the events %x for %q, want %x", to.name, got, dst, eventIDs)
 	}
 }
 
@@ -250,7 +252,7 @@ func TestAFenceHoldsItsGroupsAlone(t *testing.T) {
 		checkStored(t, n, events, b, nil)
 		checkStored(t, n, events, c, toC)
 		checkStored(t, n, jobs, "", fromC)
-		g := keyspace.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(b), Target: uint64(events.id)}
+		g := keyspace.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(b), Target: events.id}
 		if r, ok := n.outbox.lastError(shardOf(n, a).id, g); !ok || r != reasons.TenantFenced.Reason() {
 			t.Errorf("the reason of the group of the fenced receiver = %q, %v, want TENANT_FENCED", r, ok)
 		}
@@ -287,18 +289,18 @@ func TestAFullTargetHoldsItsGroupAlone(t *testing.T) {
 		big := func(tag byte, count int) [][16]byte {
 			sh := shardOf(n, a)
 			var ops []commitrequest.StreamOp
-			var ids [][16]byte
+			var eventIDs [][16]byte
 			for i := range count {
 				id := [16]byte{0x0b, tag, 15: byte(i)}
-				ids = append(ids, id)
+				eventIDs = append(eventIDs, id)
 				ops = append(ops, commitrequest.OutboxEmit{
-					Dst: tenantOf(b), Target: uint64(small.id), TargetKind: small.kind, TargetSchema: catalog.PublicName, TargetName: small.name,
-					Payload: keyspace.OutboxPayload{EventID: id, CatalogVersion: uint64(sh.catalogVersion()), Columns: eventPayload(t, small.schema, b, bytes.Repeat([]byte{tag}, int(catalog.StreamMaxSizeMinBytes)*2/5))},
+					Dst: tenantOf(b), Target: small.id, TargetKind: small.kind, TargetSchema: catalog.PublicName, TargetName: small.name,
+					Payload: keyspace.OutboxPayload{EventID: id, CatalogVersion: ids.CatalogVersion(sh.catalogVersion()), Columns: eventPayload(t, small.schema, b, bytes.Repeat([]byte{tag}, int(catalog.StreamMaxSizeMinBytes)*2/5))},
 				})
 			}
-			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Tenant: tenantOf(a), StreamOps: ops, Catalog: sh.catalogVersion()})
+			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Tenant: tenantOf(a), StreamOps: ops, BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion())})
 			n.outbox.wakeEmit(sh)
-			return ids
+			return eventIDs
 		}
 		ids := big('x', 3)
 		toJobs := emitAsync(t, n, a, jobs, "", 'q', 1)
@@ -311,7 +313,7 @@ func TestAFullTargetHoldsItsGroupAlone(t *testing.T) {
 			t.Fatalf("the full target holds %x, want the first two events %x", got, ids[:2])
 		}
 		checkStored(t, n, jobs, "", toJobs)
-		g := keyspace.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(b), Target: uint64(small.id)}
+		g := keyspace.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(b), Target: small.id}
 		if r, ok := n.outbox.lastError(shardOf(n, a).id, g); !ok || r != reasons.TenantQuotaExceeded.Reason() {
 			t.Errorf("the reason of the group of the full target = %q, %v, want TENANT_QUOTA_EXCEEDED", r, ok)
 		}
@@ -356,7 +358,7 @@ func TestPauseOutboxHoldsTheEventsUntilResume(t *testing.T) {
 		ids = append(ids, emitAsync(t, n, ts[0], events, ts[1], 'r', 1)...)
 		n.o.Executor.RunUntilQuiet()
 		checkStored(t, n, events, ts[1], nil)
-		if _, ok := n.outbox.lastError(shardOf(n, ts[0]).id, keyspace.OutboxGroup{Src: tenantOf(ts[0]), Dst: tenantOf(ts[1]), Target: uint64(events.id)}); ok {
+		if _, ok := n.outbox.lastError(shardOf(n, ts[0]).id, keyspace.OutboxGroup{Src: tenantOf(ts[0]), Dst: tenantOf(ts[1]), Target: events.id}); ok {
 			t.Error("a group that PAUSE OUTBOX holds has a reason")
 		}
 		setOutboxPaused(t, n, false)
@@ -411,7 +413,7 @@ func TestALostAnswerStoresEachEventOnce(t *testing.T) {
 		if got := countKeys(t, shardOf(n, a), keyspace.OutboxPendingRetireSpan()); got != 0 {
 			t.Fatalf("the sender keeps %d keys of events to retire before its ack, want 0", got)
 		}
-		g := keyspace.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(b), Target: uint64(events.id)}
+		g := keyspace.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(b), Target: events.id}
 		if r, ok := n.outbox.lastError(shardOf(n, a).id, g); !ok || r != reasons.LeaderUnavailable.Reason() {
 			t.Errorf("the reason of the group whose answer was lost = %q, %v, want LEADER_UNAVAILABLE", r, ok)
 		}
@@ -486,7 +488,7 @@ func TestAnInstallForgetsTheStateOfTheGroups(t *testing.T) {
 		emitAsync(t, n, ts[0], events, ts[1], 'i', 1)
 		n.o.Executor.RunUntilQuiet()
 		sh := shardOf(n, ts[0])
-		g := keyspace.OutboxGroup{Src: tenantOf(ts[0]), Dst: tenantOf(ts[1]), Target: uint64(events.id)}
+		g := keyspace.OutboxGroup{Src: tenantOf(ts[0]), Dst: tenantOf(ts[1]), Target: events.id}
 		if _, ok := n.outbox.lastError(sh.id, g); !ok {
 			t.Fatal("the group of the fenced receiver has no reason")
 		}
@@ -585,7 +587,7 @@ func TestAGroupThatWaitsKeepsItsDroppedTargetLogged(t *testing.T) {
 			logentry.TableDelete{Key: catalog.NameKey(catalog.PublicID, events.name)},
 		}, nil)
 		sh := shardOf(n, a)
-		gc := keyspace.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(c), Target: uint64(events.id)}
+		gc := keyspace.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(c), Target: events.id}
 		if got := countKeys(t, sh, keyspace.OutboxDestIndexAllSpan()); got != 1 {
 			t.Fatalf("the sender holds %d groups after the drop of their target, want the group of the receiver that waits", got)
 		}
@@ -702,7 +704,7 @@ func commitOutboxPaused(ctx context.Context, n *Node, paused bool) error {
 	if err := v.Close(); err != nil {
 		return err
 	}
-	req := commitrequest.Request{Snapshot: lsn, Mutations: []logentry.Mutation{logentry.TablePut{Key: keyspace.ControlStateKey(), Value: raw}}, Catalog: catalogVersion, ChangesCatalog: true}
+	req := commitrequest.Request{Snapshot: lsn, Mutations: []logentry.Mutation{logentry.TablePut{Key: keyspace.ControlStateKey(), Value: raw}}, BaseCatalogVersion: ids.CatalogVersion(catalogVersion), ChangesCatalog: true}
 	ans, err := n.metaAdj.Commit(ctx, req)
 	if err != nil {
 		return err
@@ -730,7 +732,7 @@ func commitUnfence(ctx context.Context, n *Node, id string) error {
 	sh := shardOf(n, id)
 	adj := sh.adj.Load()
 	ans, err := adj.Commit(ctx, commitrequest.Request{
-		Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), Tenant: tenantOf(id),
+		Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), Tenant: tenantOf(id),
 		FencePrecondition: &commitrequest.FencePrecondition{Token: token}, FenceTransition: commitrequest.FenceTransition{Unfence: commitrequest.UnfencePlain},
 	})
 	if err != nil {
@@ -807,8 +809,8 @@ func TestTheReleaseOfAStopOfTheOutboxSendsTheHeldGroups(t *testing.T) {
 		checkStored(t, n, events, b, nil)
 		checkStored(t, n, jobs, "", nil)
 		for _, g := range []keyspace.OutboxGroup{
-			{Src: tenantOf(a), Dst: tenantOf(b), Target: uint64(events.id)},
-			{Src: tenantOf(a), Dst: keyspace.NoTenant(), Target: uint64(jobs.id)},
+			{Src: tenantOf(a), Dst: tenantOf(b), Target: events.id},
+			{Src: tenantOf(a), Dst: keyspace.NoTenant(), Target: jobs.id},
 		} {
 			if r, ok := n.outbox.lastError(shardOf(n, a).id, g); ok {
 				t.Errorf("the group %+v that the stop holds has the reason %q", g, r)
@@ -875,7 +877,7 @@ func TestAFenceEndsTheBackoffOfAGroupOfTheSender(t *testing.T) {
 		n.outbox.t = ft
 		ids := emitAsync(t, n, a, events, b, 'f', 2)
 		n.o.Executor.RunUntilQuiet()
-		g := keyspace.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(b), Target: uint64(events.id)}
+		g := keyspace.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(b), Target: events.id}
 		if r, ok := n.outbox.lastError(shardOf(n, a).id, g); !ok || r != reasons.LeaderUnavailable.Reason() {
 			t.Fatalf("the reason of the group that cannot reach its receiver = %q, %v, want LEADER_UNAVAILABLE", r, ok)
 		}

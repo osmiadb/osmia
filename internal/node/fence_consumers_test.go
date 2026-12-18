@@ -9,8 +9,8 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -20,7 +20,7 @@ func changeFence(t *testing.T, n *Node, id string, token fencetoken.Digest, tr c
 	t.Helper()
 	sh := shardOf(n, id)
 	commitOn(t, sh, commitrequest.Request{
-		Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(),
+		Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
 		Tenant: keyspace.ForTenant(testTenantType, id), FencePrecondition: &commitrequest.FencePrecondition{Token: token}, FenceTransition: tr,
 	})
 }
@@ -76,7 +76,7 @@ func TestAWorkerOfAFencedTenantWaitsForTheUnfence(t *testing.T) {
 		}
 		sh := shardOf(n, first)
 		ext := commitrequest.ConsumerSettle{
-			Stream: logentry.StreamID(def.ID), Consumer: r.ObjectID, HasTenant: true, TenantTypeID: testTenantType, Tenant: first,
+			Stream: def.ID, Consumer: r.ObjectID, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), first),
 			EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token, Action: commitrequest.SettleExtend, LatestMicros: latestTimestampMicros,
 		}
 		_, err = n.consumerCommitOf(t.Context(), sh, ext, keyspace.ForTenant(testTenantType, first))

@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -52,7 +53,7 @@ import (
 
 // notLeading returns the LEADER_UNAVAILABLE error of a request to the shard
 // id while the node does not lead it.
-func notLeading(id string) error {
+func notLeading(id ids.ShardID) error {
 	return dberr.New(reasons.LeaderUnavailable, fmt.Sprintf("this node does not lead shard %q now; send the request to the leader", id))
 }
 
@@ -186,9 +187,9 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 		LeaderTime:     views.LeaderTime(),
 		Floor:          st.ReadyLSN,
 		CatalogVersion: sh.catalogVersion(),
-		ObjectIDs:      highest,
-		ShardMapEpoch:  func() uint64 { return n.router.currentMap().Epoch },
-		ShardID:        string(sh.id),
+		ObjectIDs:      uint64(highest),
+		ShardMapEpoch:  func() ids.ShardMapEpoch { return n.router.currentMap().Epoch },
+		ShardID:        sh.id,
 		Fences:         fences,
 		FenceChanged:   n.fenceChanged(sh),
 		Metrics:        adjM,
@@ -198,7 +199,7 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 	if sh != n.meta {
 		c.Consumers = n.consumerSource(sh)
 		c.ConsumersReady = n.consumersReady(sh)
-		c.NextDue = func(at int64) { n.noteTransition(sh, at) }
+		c.NextDue = func(at ids.EpochMicros) { n.noteTransition(sh, at) }
 	}
 	if sh == n.global {
 		c.MaxSharedDataBytes = n.o.MaxSharedDataBytes
@@ -283,7 +284,7 @@ func (n *Node) watchLeadership(ctx context.Context, sh *shardUnit) error {
 // shard.
 func (n *Node) watchLeaderships() {
 	for _, sh := range n.shards {
-		sh.watch = n.o.Executor.Stage("leadership of "+sh.id, func(ctx context.Context) error { return n.watchLeadership(ctx, sh) }, nil)
+		sh.watch = n.o.Executor.Stage("leadership of "+string(sh.id), func(ctx context.Context) error { return n.watchLeadership(ctx, sh) }, nil)
 	}
 }
 

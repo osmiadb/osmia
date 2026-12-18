@@ -6,6 +6,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 )
@@ -96,8 +97,8 @@ func TestTenantFenceKeyAndSpans(t *testing.T) {
 	if !all.Contains(k) || !all.Contains(other) || bytes.Compare(all.Start, span.Start) > 0 || bytes.Compare(all.End, span.End) < 0 {
 		t.Errorf("TenantFenceSpan(AllTenants()) = [%x, %x) does not hold the span of a type", all.Start, all.End)
 	}
-	for _, typeID := range []uint64{0, keyspace.MaxTenantTypeID} {
-		if s, err := keyspace.TenantFenceTypeSpan(typeID); err == nil {
+	for _, typeID := range []uint64{0, uint64(keyspace.MaxTenantTypeID)} {
+		if s, err := keyspace.TenantFenceTypeSpan(ids.TenantTypeID(typeID)); err == nil {
 			t.Errorf("TenantFenceTypeSpan(%d) = %+v, want an error", typeID, s)
 		}
 	}

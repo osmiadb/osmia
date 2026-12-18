@@ -10,9 +10,11 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
@@ -76,7 +78,7 @@ func nameOf(ce *committedEvent) nameScope {
 // putSchedKey applies the write m of the entry at lsn of operation i on the
 // shard when it is a key of the scheduled index by event ID: it schedules
 // the event of the key.
-func (c *TxChecker) putSchedKey(lsn logentry.LSN, i int, shard string, m logentry.TablePut, touched map[heldScope]bool, names map[nameScope]bool) {
+func (c *TxChecker) putSchedKey(lsn logentry.LSN, i int, shard ids.ShardID, m logentry.TablePut, touched map[heldScope]bool, names map[nameScope]bool) {
 	sc := c.streams
 	stream, _, id, err := keyspace.DecodeStreamSchedByIDKey(m.Key)
 	if err != nil {
@@ -98,8 +100,8 @@ func (c *TxChecker) putSchedKey(lsn logentry.LSN, i int, shard string, m logentr
 	case ce.schedAt != 0:
 		c.add("TX-2", "the committed entry at LSN %d schedules the event %s, which the entry at LSN %d already scheduled", lsn, ce.tag(), ce.schedAt)
 		return
-	case v.Pos != ce.pos || v.Seq != ce.event.Seq || v.EmittedAt != ce.event.EmittedAt || v.VisibleAt != ce.event.VisibleAt ||
-		v.HasName != ce.event.HasName || v.Name != ce.event.Name:
+	case v.Pos != ce.pos || v.Seq != ce.event.Seq || v.EmittedAt != ids.EpochMicros(ce.event.EmittedAt) || v.VisibleAt != ids.EpochMicros(ce.event.VisibleAt) ||
+		v.Name != optionalOf(ce.event.HasName, ce.event.Name):
 		c.add("TX-2", "the committed entry at LSN %d schedules the event %s with another position, sequence number, time, or name than the event has", lsn, ce.tag())
 	case ce.event.VisibleAt <= ce.event.EmittedAt:
 		c.add("TX-2", "the committed entry at LSN %d schedules the event %s, whose visible_at %d is not after its commit time %d", lsn, ce.tag(), ce.event.VisibleAt, ce.event.EmittedAt)
@@ -156,14 +158,14 @@ func (c *TxChecker) checkExtended(lsn logentry.LSN, ce *committedEvent, v keyspa
 	period := ce.event.VisibleAt - ce.event.EmittedAt
 	want := c.leaderTime[lsn].UnixMicro() + period
 	switch {
-	case v.Pos != old.Pos || v.Seq != old.Seq || v.EmittedAt != old.EmittedAt || v.HasName != old.HasName || v.Name != old.Name || v.Token != old.Token:
+	case v.Pos != old.Pos || v.Seq != old.Seq || v.EmittedAt != old.EmittedAt || v.Name != old.Name || v.Token != old.Token:
 		c.add("EV-5", "the committed entry at LSN %d extends the scheduled event %s with another position, sequence number, time, name, or receipt than the event has", lsn, ce.tag())
 	case v.VisibleAt < old.VisibleAt:
 		c.add("EV-5", "the committed entry at LSN %d extends the scheduled event %s to the visible_at %d, before its visible_at %d", lsn, ce.tag(), v.VisibleAt, old.VisibleAt)
-	case v.VisibleAt != want:
+	case v.VisibleAt != ids.EpochMicros(want):
 		c.add("EV-5", "the committed entry at LSN %d extends the scheduled event %s to the visible_at %d, and its leader time plus the period %d of its VISIBLE AFTER is %d", lsn, ce.tag(), v.VisibleAt, period, want)
 	}
-	ce.sched, ce.extensions = v, append(ce.extensions, v.VisibleAt)
+	ce.sched, ce.extensions = v, append(ce.extensions, int64(v.VisibleAt))
 }
 
 // checkExtends checks EV-5 after every commit: each lone Extend of a
@@ -470,11 +472,11 @@ func receiptNames(text string, ce *committedEvent) string {
 		return "is not a receipt"
 	case r.Kind != keyspace.ReceiptScheduled:
 		return "is not the receipt of a scheduled event"
-	case r.EventID != ce.event.EventID || r.ObjectID != uint64(ce.stream):
+	case r.EventID != ce.event.EventID || r.ObjectID != ids.ObjectID(uint64(ce.stream)):
 		return "names another event"
 	}
 	id, has := r.Tenant.ID()
-	if has != ce.event.HasTenant || has && sqlmodel.TenantRef(r.Tenant.TypeID(), id) != ce.event.Tenant {
+	if has != ce.event.HasTenant || has && sqlmodel.TenantRef(uint64(r.Tenant.TypeID()), id) != ce.event.Tenant {
 		return "names another tenant"
 	}
 	if ce.schedAt != 0 && r.Token != ce.sched.Token {
@@ -543,4 +545,13 @@ func (c *TxChecker) checkReadReceipts(i, j int, name string, res history.StepRes
 		}
 		c.checkScheduledRead(i, j, readEvent{receipt: *v}, ce, lower)
 	}
+}
+
+// optionalOf returns s when has is true, and no value otherwise: an optional
+// field of an event of the log as a key of the state holds it.
+func optionalOf(has bool, s string) opt.Val[string] {
+	if !has {
+		return opt.None[string]()
+	}
+	return opt.Some(s)
 }

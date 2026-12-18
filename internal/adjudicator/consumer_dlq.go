@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -44,7 +45,7 @@ func (r *streamRun) toDLQ(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand
 		}
 	}
 	d := keyspace.ConsumerDeadLetter{
-		Event: f.Event, Reason: reason, HasLastError: f.HasLastError, LastError: f.LastError,
+		Event: f.Event, Reason: reason, LastError: f.LastError,
 		DeliverCount: f.DeliverCount, DeferCount: f.DeferCount, RedriveCount: f.RedriveCount,
 	}
 	if !r.putDeadLetter(c, t, id, d) {
@@ -99,8 +100,8 @@ func (r *streamRun) putDeadLetter(c *runConsumer, t *runCTenant, id [16]byte, d 
 	r.cput(key, value)
 	t.dlq().Insert(key, value)
 	r.cput(byID, keyspace.EncodeConsumerTimeValue(at))
-	if d.Event.HasOrderingKey {
-		byOrd, err := keyspace.ConsumerDLQByOrdKey(c.id, t.tenant, d.Event.OrderingKey, at, id)
+	if orderingKey, ok := d.Event.OrderingKey.Get(); ok {
+		byOrd, err := keyspace.ConsumerDLQByOrdKey(c.id, t.tenant, orderingKey, at, id)
 		if err != nil {
 			r.err = err
 			return false
@@ -116,8 +117,8 @@ func (r *streamRun) putDeadLetter(c *runConsumer, t *runCTenant, id [16]byte, d 
 		}
 		r.cput(age, []byte{})
 		c.dlqAge.Insert(age, []byte{})
-		if c.def.HasDeadLetterMaxAge && at <= math.MaxInt64-c.def.DeadLetterMaxAge {
-			r.leave(DeadlineDLQAge, at+c.def.DeadLetterMaxAge)
+		if c.def.HasDeadLetterMaxAge && at <= ids.EpochMicros(math.MaxInt64).Sub(c.def.DeadLetterMaxAge) {
+			r.leave(DeadlineDLQAge, at.Add(c.def.DeadLetterMaxAge))
 		}
 	}
 	size := uint64(d.Event.Size)
@@ -132,7 +133,7 @@ func (r *streamRun) putDeadLetter(c *runConsumer, t *runCTenant, id [16]byte, d 
 
 // evictDLQ deletes the oldest event of the DLQ of c, of all its tenants on
 // the shard, for a limit of the DLQ. found is false when the DLQ is empty.
-func (r *streamRun) evictDLQ(c *runConsumer) (deadAt int64, found, ok bool) {
+func (r *streamRun) evictDLQ(c *runConsumer) (deadAt ids.EpochMicros, found, ok bool) {
 	kv, found, ok := r.kv.first(c.dlqAge)
 	if !ok || !found {
 		return 0, false, ok
@@ -203,8 +204,8 @@ func (r *streamRun) leaveDLQ(c *runConsumer, t *runCTenant, kv commitrequest.Key
 	r.cdel(kv.Key)
 	t.dlq().Remove(kv.Key)
 	r.cdel(byID)
-	if d.Event.HasOrderingKey {
-		byOrd, err := keyspace.ConsumerDLQByOrdKey(c.id, t.tenant, d.Event.OrderingKey, at, id)
+	if orderingKey, ok := d.Event.OrderingKey.Get(); ok {
+		byOrd, err := keyspace.ConsumerDLQByOrdKey(c.id, t.tenant, orderingKey, at, id)
 		if err != nil {
 			r.err = err
 			return d, false
@@ -313,10 +314,10 @@ func (r *streamRun) enforceDLQSize(c *runConsumer, limit int) bool {
 // of the next event of a tenant whose oldest event the run deletes enters
 // the state only with the run.
 func (r *streamRun) enforceDLQAge(c *runConsumer, limit int) bool {
-	if !c.def.HasDeadLetterMaxAge || r.now < math.MinInt64+c.def.DeadLetterMaxAge {
+	if !c.def.HasDeadLetterMaxAge || r.now < ids.EpochMicros(math.MinInt64).Add(c.def.DeadLetterMaxAge) {
 		return true
 	}
-	cutoff := r.now - c.def.DeadLetterMaxAge
+	cutoff := r.now.Sub(c.def.DeadLetterMaxAge)
 	for n := 0; ; n++ {
 		kv, found, ok := r.kv.first(c.dlqAge)
 		if !ok || !found {
@@ -328,8 +329,8 @@ func (r *streamRun) enforceDLQAge(c *runConsumer, limit int) bool {
 			return false
 		}
 		if at > cutoff {
-			if at <= math.MaxInt64-c.def.DeadLetterMaxAge {
-				r.leave(DeadlineDLQAge, at+c.def.DeadLetterMaxAge)
+			if at <= ids.EpochMicros(math.MaxInt64).Sub(c.def.DeadLetterMaxAge) {
+				r.leave(DeadlineDLQAge, at.Add(c.def.DeadLetterMaxAge))
 			}
 			return true
 		}
@@ -385,7 +386,7 @@ func (r *streamRun) deadLetters(c *runConsumer, t *runCTenant, items []commitreq
 // again: the REDRIVE fails with BUFFER_FULL or TENANT_QUOTA_EXCEEDED when
 // they have no room.
 func (r *streamRun) redrive(op commitrequest.ConsumerRedrive) error {
-	c, t, ok := r.opTenant(op.Consumer, op.Stream, op.HasTenant, op.TenantTypeID, op.Tenant)
+	c, t, ok := r.opTenant(op.Consumer, op.Stream, op.Tenant)
 	if !ok {
 		return nil
 	}
@@ -473,7 +474,7 @@ func (r *streamRun) redrive(op commitrequest.ConsumerRedrive) error {
 			}
 		}
 		p := keyspace.ConsumerPending{
-			Event: d.Event, RedriveCount: d.RedriveCount + 1, FromRedrive: true, HasLastError: d.HasLastError, LastError: d.LastError,
+			Event: d.Event, RedriveCount: d.RedriveCount + 1, FromRedrive: true, LastError: d.LastError,
 		}
 		if defectOn(defectRedriveKeepsCount) {
 			p.RedriveCount = d.RedriveCount
@@ -499,7 +500,7 @@ func (r *streamRun) redriveBand(c *runConsumer, t *runCTenant, ev keyspace.Consu
 	if c.queue {
 		return keyspace.BandInStream, true
 	}
-	bySeq, err := keyspace.StreamBySeqKey(uint64(c.s.id), t.tenant, ev.Seq)
+	bySeq, err := keyspace.StreamBySeqKey(c.s.id, t.tenant, ev.Seq)
 	if err != nil {
 		r.err = err
 		return 0, false
@@ -548,7 +549,7 @@ func (r *streamRun) insertDLQ(op commitrequest.ConsumerInsertDLQ) error {
 	if s.end == math.MaxUint64 {
 		return fmt.Errorf("stream %d has given every position of the stream layer", s.id)
 	}
-	ev.Seq, ev.EmittedAt, ev.VisibleAt = seq, r.now, r.now
+	ev.Seq, ev.EmittedAt, ev.VisibleAt = seq, int64(r.now), int64(r.now)
 	record, err := logentry.EncodeStreamEvent(ev)
 	if err != nil {
 		return err
@@ -562,9 +563,9 @@ func (r *streamRun) insertDLQ(op commitrequest.ConsumerInsertDLQ) error {
 	d := keyspace.ConsumerDeadLetter{
 		Event: keyspace.ConsumerEvent{
 			StreamEventRef: keyspace.StreamEventRef{Pos: pos, Size: uint32(ev.Size())}, Seq: seq, EmittedAt: r.now, VisibleAt: r.now,
-			HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
+			OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey),
 		},
-		Reason: op.Reason, HasLastError: op.HasLastError, LastError: op.LastError,
+		Reason: op.Reason, LastError: op.LastError,
 		DeliverCount: op.DeliverCount, DeferCount: op.DeferCount, RedriveCount: op.RedriveCount,
 	}
 	if !r.hold(c, t, keyspace.HeldByDLQ, pos) || !r.putDeadLetter(c, t, ev.EventID, d) {
@@ -579,7 +580,7 @@ func (r *streamRun) insertDLQ(op commitrequest.ConsumerInsertDLQ) error {
 // dead_letters() does, with the position of each event in the Stream layer
 // that nothing holds any longer.
 func (r *streamRun) deleteDLQ(op commitrequest.ConsumerDeleteDLQ) {
-	c, t, ok := r.opTenant(op.Consumer, op.Stream, op.HasTenant, op.TenantTypeID, op.Tenant)
+	c, t, ok := r.opTenant(op.Consumer, op.Stream, op.Tenant)
 	if !ok {
 		return
 	}
@@ -626,7 +627,7 @@ func (r *streamRun) prefetchHolds(c *runConsumer, t *runCTenant, kvs []commitreq
 		if c.queue {
 			continue
 		}
-		look(keyspace.StreamBySeqKey(uint64(c.s.id), t.tenant, d.Event.Seq))
+		look(keyspace.StreamBySeqKey(c.s.id, t.tenant, d.Event.Seq))
 		if !free {
 			continue
 		}

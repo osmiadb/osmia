@@ -4,26 +4,34 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // fits reports whether size more bytes fit with used bytes in limit.
 func fits(used, size, limit uint64) bool { return size <= limit && used <= limit-size }
 
+// fitsLimit reports whether size bytes more fit in the limit, which used
+// bytes fill: always when there is no limit.
+func fitsLimit(used, size uint64, limit opt.Val[uint64]) bool {
+	most, ok := limit.Get()
+	return !ok || fits(used, size, most)
+}
+
 // visibleAt returns the visible_at of an event with the schedule sch that
 // commits at the leader time of the run, and whether the event is scheduled:
 // its visible_at is after the commit time. It fails with
 // VALUE_OUT_OF_RANGE when the commit time plus the period of VISIBLE AFTER
 // is after the end of the range of TIMESTAMP.
-func (r *streamRun) visibleAt(sch commitrequest.Schedule) (int64, bool, error) {
+func (r *streamRun) visibleAt(sch commitrequest.Schedule) (ids.EpochMicros, bool, error) {
 	switch sch.Kind {
 	case commitrequest.ScheduleNone:
 	case commitrequest.ScheduleAt:
@@ -33,10 +41,10 @@ func (r *streamRun) visibleAt(sch commitrequest.Schedule) (int64, bool, error) {
 	case commitrequest.ScheduleAfter:
 		if sch.AfterMicros > 0 {
 			at, overflow := bits.Add64(uint64(r.now)^1<<63, uint64(sch.AfterMicros), 0)
-			if overflow != 0 || int64(at^1<<63) > sch.LatestMicros {
+			if overflow != 0 || ids.EpochMicros(at^1<<63) > sch.LatestMicros {
 				return 0, false, dberr.New(reasons.ValueOutOfRange, "the commit time plus the period of VISIBLE AFTER is after the end of the range of TIMESTAMP, so the event has no visible_at")
 			}
-			return int64(at ^ 1<<63), true, nil
+			return ids.EpochMicros(at ^ 1<<63), true, nil
 		}
 	}
 	return r.now, false, nil
@@ -79,7 +87,7 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 	meta := []dberr.FieldValue{dberr.Field(reasons.MetadataObjectType, objectType), dberr.Field(reasons.MetadataObjectName, e.Name)}
 	ev := e.Event
 	if ev.HasName {
-		key, err := keyspace.StreamSchedByNameKey(uint64(s.id), tenant, ev.Name)
+		key, err := keyspace.StreamSchedByNameKey(s.id, tenant, ev.Name)
 		if err != nil {
 			return err
 		}
@@ -102,22 +110,22 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 	size, lim := ev.Size(), e.Limits
 	ignore := defectOn(defectIgnoresMaxSize)
 	tenantBytes := func() uint64 { _, b := t.stats.Events(); return b }
-	if !ignore && lim.HasMaxSizePerTenant && tenant.HasTenant() && !fits(tenantBytes(), size, lim.MaxSizePerTenant) {
-		for lim.DropOldest && t.stats.VisibleCount > 0 && !fits(tenantBytes(), size, lim.MaxSizePerTenant) {
+	if most, ok := lim.MaxSizePerTenant.Get(); !ignore && ok && tenant.HasTenant() && !fits(tenantBytes(), size, most) {
+		for lim.DropOldest && t.stats.VisibleCount > 0 && !fits(tenantBytes(), size, most) {
 			if !r.removeOldest(s, t) {
 				return nil
 			}
 			r.str.dropped = true
 		}
-		if !fits(tenantBytes(), size, lim.MaxSizePerTenant) {
+		if !fits(tenantBytes(), size, most) {
 			testport.Scene(sceneTenantQuotaRejected)
 			//msgcheck:allow the message holds the kind and the name of an object, which the rule allows
-			return dberr.New(reasons.TenantQuotaExceeded, fmt.Sprintf("the tenant has %d bytes of events in the %s %s, and an event of %d bytes would pass the max_size_per_tenant of %d bytes", tenantBytes(), kind, e.Name, size, lim.MaxSizePerTenant), meta...)
+			return dberr.New(reasons.TenantQuotaExceeded, fmt.Sprintf("the tenant has %d bytes of events in the %s %s, and an event of %d bytes would pass the max_size_per_tenant of %d bytes", tenantBytes(), kind, e.Name, size, most), meta...)
 		}
 	}
 	shardBytes := func() uint64 { _, b := s.shard.Events(); return b }
-	if !ignore && lim.HasMaxSize && !fits(shardBytes(), size, lim.MaxSize) {
-		for lim.DropOldest && s.shard.VisibleCount > 0 && !fits(shardBytes(), size, lim.MaxSize) {
+	if most, ok := lim.MaxSize.Get(); !ignore && ok && !fits(shardBytes(), size, most) {
+		for lim.DropOldest && s.shard.VisibleCount > 0 && !fits(shardBytes(), size, most) {
 			u, _, found, ok := r.oldestTenant(s)
 			if !ok {
 				return nil
@@ -130,14 +138,14 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 			}
 			r.str.dropped = true
 		}
-		if !fits(shardBytes(), size, lim.MaxSize) {
+		if !fits(shardBytes(), size, most) {
 			testport.Scene(sceneStreamFullRejected)
 			//msgcheck:allow the message holds the kind and the name of an object, which the rule allows
-			return dberr.New(reasons.BufferFull, fmt.Sprintf("the %s %s has %d bytes of events on the shard, and an event of %d bytes would pass its max_size of %d bytes", kind, e.Name, shardBytes(), size, lim.MaxSize), meta...)
+			return dberr.New(reasons.BufferFull, fmt.Sprintf("the %s %s has %d bytes of events on the shard, and an event of %d bytes would pass its max_size of %d bytes", kind, e.Name, shardBytes(), size, most), meta...)
 		}
 	}
 	if e.TickAtCommit {
-		ev.ScheduledAt = r.now
+		ev.ScheduledAt = int64(r.now)
 	}
 	wasLive := t.live()
 	ref, err := r.place(s, &ev, r.now, visibleAt)
@@ -146,13 +154,13 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 	}
 	seq := ev.Seq
 	if scheduled {
-		after := int64(0)
+		after := ids.DurationMicros(0)
 		if e.Schedule.Kind == commitrequest.ScheduleAfter {
 			after = e.Schedule.AfterMicros
 		}
 		sched := keyspace.StreamScheduled{
 			StreamEventRef: ref, Seq: seq, EmittedAt: r.now, VisibleAt: visibleAt, AfterMicros: after, Token: e.Schedule.Token,
-			HasName: ev.HasName, Name: ev.Name, HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
+			Name: optionalOf(ev.HasName, ev.Name), OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey),
 		}
 		if !r.addScheduled(s, t, ev.EventID, sched) {
 			return nil
@@ -160,7 +168,7 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 	} else {
 		visible := keyspace.StreamByVisibleAtValue{
 			StreamEventRef: ref, EmittedAt: r.now, EventID: ev.EventID,
-			HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
+			OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey),
 		}
 		if !r.becomeVisible(s, t, seq, visibleAt, visible) {
 			return nil
@@ -170,18 +178,18 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 	r.added(s, t, wasLive, ref.Pos)
 	assigned := commitrequest.AssignedEmit{EventID: ev.EventID, Seq: seq, EmittedAt: r.at, VisibleAt: r.at}
 	if scheduled {
-		assigned.VisibleAt = time.UnixMicro(visibleAt).In(r.at.Location())
+		assigned.VisibleAt = visibleAt.Time().In(r.at.Location())
 	}
 	if e.Schedule.Kind != commitrequest.ScheduleNone {
 		if assigned.Receipt, err = keyspace.EncodeReceipt(keyspace.Receipt{
-			Kind: keyspace.ReceiptScheduled, ObjectID: uint64(s.id), EventID: ev.EventID, Token: e.Schedule.Token, Tenant: tenant,
+			Kind: keyspace.ReceiptScheduled, ObjectID: s.id, EventID: ev.EventID, Token: e.Schedule.Token, Tenant: tenant,
 		}); err != nil {
 			return err
 		}
 	}
 	r.str.emits = append(r.str.emits, assigned)
 	if ev.Trigger == logentry.TickManual && defectOn(defectRedriveOrManualBlocks) {
-		r.blockingTick(uint64(s.id), ev.EventID, seq)
+		r.blockingTick(s.id, ev.EventID, seq)
 	}
 	return nil
 }
@@ -191,7 +199,7 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 // events of the entry at the next position of the stream layer. It returns
 // the position and the size of the event. It fails with VALUE_OUT_OF_RANGE
 // when s has given every sequence number.
-func (r *streamRun) place(s *runStream, ev *logentry.StreamEvent, emittedAt, visibleAt int64) (keyspace.StreamEventRef, error) {
+func (r *streamRun) place(s *runStream, ev *logentry.StreamEvent, emittedAt, visibleAt ids.EpochMicros) (keyspace.StreamEventRef, error) {
 	seq := s.shard.NextSeq
 	if seq > 1 && defectOn(defectSeqNotMonotonic) {
 		seq--
@@ -202,7 +210,7 @@ func (r *streamRun) place(s *runStream, ev *logentry.StreamEvent, emittedAt, vis
 	if s.end == math.MaxUint64 {
 		return keyspace.StreamEventRef{}, fmt.Errorf("stream %d has given every position of the stream layer", s.id)
 	}
-	ev.Seq, ev.EmittedAt, ev.VisibleAt = seq, emittedAt, visibleAt
+	ev.Seq, ev.EmittedAt, ev.VisibleAt = seq, int64(emittedAt), int64(visibleAt)
 	record, err := logentry.EncodeStreamEvent(*ev)
 	if err != nil {
 		return keyspace.StreamEventRef{}, err
@@ -235,7 +243,7 @@ func (r *streamRun) cancel(c commitrequest.StreamCancel) error {
 	if !r.shardStats(s) {
 		return nil
 	}
-	t, ok := r.tenant(s, tenantOf(c.HasTenant, c.TenantTypeID, c.Tenant))
+	t, ok := r.tenant(s, c.Tenant)
 	if !ok {
 		return nil
 	}
@@ -254,7 +262,7 @@ func (r *streamRun) cancel(c commitrequest.StreamCancel) error {
 	if defectOn(defectCancelMakesVisible) {
 		byVisible := keyspace.StreamByVisibleAtValue{
 			StreamEventRef: ev.StreamEventRef, EmittedAt: ev.EmittedAt, EventID: c.EventID,
-			HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
+			OrderingKey: ev.OrderingKey,
 		}
 		if r.addVisible(s, t, ev.Seq, ev.VisibleAt, byVisible) {
 			r.putStats(t)
@@ -277,7 +285,7 @@ func (r *streamRun) extend(e commitrequest.StreamExtend) error {
 	if !r.shardStats(s) {
 		return nil
 	}
-	t, ok := r.tenant(s, tenantOf(e.HasTenant, e.TenantTypeID, e.Tenant))
+	t, ok := r.tenant(s, e.Tenant)
 	if !ok {
 		return nil
 	}
@@ -289,13 +297,13 @@ func (r *streamRun) extend(e commitrequest.StreamExtend) error {
 		return dberr.New(reasons.ReceiptInvalid, "the receipt names no scheduled event of VISIBLE AFTER of the stream: the event became visible, was canceled or deleted, came from VISIBLE AT, or the receipt is not a receipt of a scheduled event")
 	}
 	at, overflow := bits.Add64(uint64(r.now)^1<<63, uint64(ev.AfterMicros), 0)
-	if overflow != 0 || int64(at^1<<63) > e.LatestMicros {
+	if overflow != 0 || ids.EpochMicros(at^1<<63) > e.LatestMicros {
 		return dberr.New(reasons.ValueOutOfRange, "the time of the extension plus the period of VISIBLE AFTER is after the end of the range of TIMESTAMP, so the event has no visible_at")
 	}
 	if !r.unschedule(s, t, e.EventID, ev) {
 		return nil
 	}
-	ev.VisibleAt = int64(at ^ 1<<63)
+	ev.VisibleAt = ids.EpochMicros(at ^ 1<<63)
 	if r.addScheduled(s, t, e.EventID, ev) {
 		r.putStats(t)
 	}

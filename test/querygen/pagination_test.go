@@ -12,6 +12,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
@@ -900,7 +901,7 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		ctrKey, err := keyspace.RowIdCounterKey(uint64(targetObj.ID), keyspace.NoTenant())
+		ctrKey, err := keyspace.RowIdCounterKey(targetObj.ID, keyspace.NoTenant())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1129,7 +1130,7 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 		}
 		t.Fatal(err)
 	}
-	span, err := keyspace.RowIdMapSpan(uint64(mcObj.ID), keyspace.NoTenant().Scope())
+	span, err := keyspace.RowIdMapSpan(mcObj.ID, keyspace.NoTenant().Scope())
 	if err != nil {
 		if cerr := view.Close(); cerr != nil {
 			t.Errorf("close view: %v", cerr)
@@ -1137,13 +1138,13 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 		t.Fatal(err)
 	}
 	highs := map[uint64]int{}
-	exact := map[uint64]bool{}
+	exact := map[ids.RowID]bool{}
 	if err := view.Scan(span.Start, span.End, func(k, _ []byte) error {
 		_, _, rid, derr := keyspace.DecodeRowIdMapKey(k, 0)
 		if derr != nil {
 			return derr
 		}
-		highs[rid>>16]++
+		highs[uint64(rid>>16)]++
 		if rid == 65535 || rid == 65536 || rid == 131071 || rid == 131072 {
 			exact[rid] = true
 		}
@@ -1163,7 +1164,7 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 		}
 	}
 	for _, rid := range []uint64{65535, 65536, 131071, 131072} {
-		if !exact[rid] {
+		if !exact[ids.RowID(rid)] {
 			t.Fatalf("i_mc row_id_map missing exact boundary row_id=%d", rid)
 		}
 	}

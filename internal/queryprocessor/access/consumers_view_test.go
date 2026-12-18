@@ -4,6 +4,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
@@ -55,7 +56,7 @@ func (s *consumerViewState) live(kt keyspace.Tenant, pos uint64) {
 
 // stats adds the counts of the Consumer id for the tenant kt.
 func (s *consumerViewState) stats(id uint64, kt keyspace.Tenant, st keyspace.ConsumerTenantStats) {
-	key, err := keyspace.ConsumerTenantStatsKey(id, kt)
+	key, err := keyspace.ConsumerTenantStatsKey(ids.ObjectID(id), kt)
 	if err != nil {
 		s.t.Fatal(err)
 	}

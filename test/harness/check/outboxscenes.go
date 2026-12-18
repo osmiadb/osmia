@@ -7,6 +7,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -185,7 +186,7 @@ func (c *TxChecker) applyOutbox(lsn logentry.LSN, batch int, ch *entryChanges) e
 			}
 		}
 	}
-	return c.outbox.apply(outboxEntryOf(lsn, c.shardOf[lsn], c.leaderTime[lsn].UnixMicro(), ch, purges))
+	return c.outbox.apply(outboxEntryOf(lsn, c.shardOf[lsn], ids.EpochMicros(c.leaderTime[lsn].UnixMicro()), ch, purges))
 }
 
 // finishOutbox runs the checks of the outbox that need every entry, with the
@@ -284,7 +285,7 @@ func (c *TxChecker) outboxDrops() []outboxDrop {
 		}
 		for _, id := range slices.Sorted(maps.Keys(c.streams.names)) {
 			if c.streams.names[id] == scope.on {
-				d.target = uint64(id)
+				d.target = id
 				out = append(out, d)
 			}
 		}
@@ -329,7 +330,7 @@ func (c *TxChecker) checkDropCounts() {
 		var n uint64
 		for id, ev := range c.outbox.events {
 			rm := ev.removal
-			if rm == nil || rm.acked && stored[id] || rm.purge != nil || rm.at < start || rm.at > end {
+			if rm == nil || rm.acked && stored[id] || rm.purge != nil || rm.at < ids.EpochMicros(start) || rm.at > ids.EpochMicros(end) {
 				continue
 			}
 			if at, ok := c.outbox.dropped[ev.g.Target]; ok && at <= rm.at {
@@ -527,7 +528,7 @@ func CountOutboxKillScenes(c *TxChecker, ends LifeEnds) Scenes {
 		start := ends.Starts[life+1].UnixMicro()
 		for _, st := range c.outbox.stores {
 			ev := c.outbox.events[st.event.EventID]
-			if ev != nil && ev.removal != nil && ev.removal.acked && st.at < start && ev.removal.at >= start {
+			if ev != nil && ev.removal != nil && ev.removal.acked && st.at < ids.EpochMicros(start) && ev.removal.at >= ids.EpochMicros(start) {
 				s[SceneOutboxRedeliveredAfterKill]++
 			}
 		}

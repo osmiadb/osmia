@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -124,7 +125,7 @@ func statement(t *testing.T) *account.Statement {
 // entryKeysIn returns the keys of the unique entries of the table tbl in m.
 func entryKeysIn(m *memTxn, tbl Table) []string {
 	var out []string
-	s := keyspace.UniqueEntryGroupSpan(uint64(tbl.Def.ID))
+	s := keyspace.UniqueEntryGroupSpan(tbl.Def.ID)
 	for k := range m.keys {
 		if s.Contains([]byte(k)) {
 			out = append(out, k)
@@ -298,7 +299,7 @@ func TestAChangeWritesOnlyTheEntriesThatItChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	byUnique := func(id uint64) keyspace.Span {
-		s, err := keyspace.UniqueEntrySpan(9, id, keyspace.NoTenant().Scope())
+		s, err := keyspace.UniqueEntrySpan(9, ids.ConstraintID(id), keyspace.NoTenant().Scope())
 		if err != nil {
 			t.Fatal(err)
 		}

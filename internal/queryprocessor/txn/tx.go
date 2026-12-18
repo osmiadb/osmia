@@ -66,6 +66,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -115,13 +116,13 @@ type ColumnarView interface {
 	// TableProjection returns the .cpart files of the table tableID. A
 	// view that fails to read them, such as the view of a query that ended,
 	// returns a FailedProjection.
-	TableProjection(tableID uint64) colpart.TableProjection
+	TableProjection(tableID ids.ObjectID) colpart.TableProjection
 	// ColumnarWatermark returns the watermark of the tenant tn of the table
 	// tableID: the zero watermark when the state has none.
-	ColumnarWatermark(tableID uint64, tn keyspace.Tenant) (*internalv1.ColumnarWatermark, error)
+	ColumnarWatermark(tableID ids.ObjectID, tn keyspace.Tenant) (*internalv1.ColumnarWatermark, error)
 	// ColumnarMarks returns the marked rows of the tenant tn of the table
 	// tableID.
-	ColumnarMarks(tableID uint64, tn keyspace.Tenant) (*bitmap.RoaringBitmap, error)
+	ColumnarMarks(tableID ids.ObjectID, tn keyspace.Tenant) (*bitmap.RoaringBitmap, error)
 }
 
 // FailedProjection is the TableProjection of a ColumnarView that failed to
@@ -282,7 +283,7 @@ func NewWithShared(s, shared Snapshot, lead Leader, req *account.Request) *Tx {
 // snapshot has none, when the table is SHARED, or when t wrote a key of the
 // catalog: the statements of t then read tables whose definitions can
 // differ from the definitions of the projection.
-func (t *Tx) ColumnarView(tableID uint64, kt keyspace.Tenant) (ColumnarView, error) {
+func (t *Tx) ColumnarView(tableID ids.ObjectID, kt keyspace.Tenant) (ColumnarView, error) {
 	cs, ok := t.snapshot.(ColumnarSnapshot)
 	if !ok || t.wroteCatalog {
 		return nil, nil
@@ -299,7 +300,7 @@ func (t *Tx) ColumnarView(tableID uint64, kt keyspace.Tenant) (ColumnarView, err
 
 // Projected reports whether the projection of the snapshot that t reads
 // holds a file of the table tableID, as ColumnarView gives it.
-func (t *Tx) Projected(tableID uint64) (bool, error) {
+func (t *Tx) Projected(tableID ids.ObjectID) (bool, error) {
 	cv, err := t.ColumnarView(tableID, keyspace.NoTenant())
 	if err != nil || cv == nil {
 		return false, err
@@ -728,7 +729,7 @@ func (t *Tx) RecordReadKey(src catalog.ReadSource, key []byte) error {
 // make one read, of the union of their rows. It records nothing for a nil or
 // empty rows, and for a transaction that only reads its snapshot. t keeps a
 // copy of rows.
-func (t *Tx) RecordReadReverseBitmap(src catalog.ReadSource, tableID, indexID uint64, kt keyspace.Tenant, rows *bitmap.RoaringBitmap) error {
+func (t *Tx) RecordReadReverseBitmap(src catalog.ReadSource, tableID ids.ObjectID, indexID ids.IndexID, kt keyspace.Tenant, rows *bitmap.RoaringBitmap) error {
 	if err := t.Failed(); err != nil {
 		return err
 	}
@@ -1054,7 +1055,7 @@ func (t *Tx) PutRow(key, value []byte, rows Rows) {
 		t.wrote(logentry.TablePut{Key: key})
 	}
 	for id := range t.truncated {
-		if span := keyspace.TableRowGroupSpan(uint64(id)); bytes.Compare(key, span.Start) >= 0 && bytes.Compare(key, span.End) < 0 {
+		if span := keyspace.TableRowGroupSpan(id); bytes.Compare(key, span.Start) >= 0 && bytes.Compare(key, span.End) < 0 {
 			delete(t.truncated, id)
 		}
 	}

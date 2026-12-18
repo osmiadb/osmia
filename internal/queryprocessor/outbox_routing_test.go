@@ -5,6 +5,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -18,7 +19,7 @@ import (
 // fails, and SystemShardLookup reads them on each shard with its ID.
 func TestMultiViewRoutesTheKeysOfTheOutbox(t *testing.T) {
 	r := newRouting(t)
-	a, b, none := keyspace.ForTenant(r.typeID, r.tA), keyspace.ForTenant(r.typeID, r.tB), keyspace.NoTenant()
+	a, b, none := keyspace.ForTenant(ids.TenantTypeID(r.typeID), r.tA), keyspace.ForTenant(ids.TenantTypeID(r.typeID), r.tB), keyspace.NoTenant()
 	global := r.e.router.global
 	must := func(k []byte, err error) []byte {
 		t.Helper()
@@ -124,9 +125,9 @@ func TestMultiViewRoutesTheKeysOfTheOutbox(t *testing.T) {
 		}
 	}
 
-	got := map[string]string{}
+	got := map[ids.ShardID]string{}
 	band := keyspace.OutboxShardMetaSpan()
-	if err := mv.SystemShardLookup(band.Start, band.End, func(shardID string, _, value []byte) error {
+	if err := mv.SystemShardLookup(band.Start, band.End, func(shardID ids.ShardID, _, value []byte) error {
 		if prev, ok := got[shardID]; ok {
 			t.Fatalf("SystemShardLookup gave the shard %s twice: %q and %q", shardID, prev, value)
 		}
@@ -135,9 +136,9 @@ func TestMultiViewRoutesTheKeysOfTheOutbox(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]string{}
+	want := map[ids.ShardID]string{}
 	for v, sh := range shardState {
-		want[sh.id] = v
+		want[ids.ShardID(sh.id)] = v
 	}
 	if !maps.Equal(got, want) {
 		t.Fatalf("SystemShardLookup of the state of the delivery = %v, want %v", got, want)
@@ -160,9 +161,9 @@ func TestSystemShardLookupOfOneShardReadsItsShardWithTheStatement(t *testing.T) 
 	local := func(lower, upper []byte, fn func(key, value []byte) error) error {
 		return fn(keyspace.OutboxShardStatsKey(), []byte("local"))
 	}
-	got := map[string]string{}
+	got := map[ids.ShardID]string{}
 	band := keyspace.OutboxShardMetaSpan()
-	if err := r.e.query.systemShardLookup(t.Context(), tn, local)(band.Start, band.End, func(shardID string, _, value []byte) error {
+	if err := r.e.query.systemShardLookup(t.Context(), tn, local)(band.Start, band.End, func(shardID ids.ShardID, _, value []byte) error {
 		if _, ok := got[shardID]; ok {
 			t.Fatalf("the lookup read the shard %s twice", shardID)
 		}
@@ -171,11 +172,11 @@ func TestSystemShardLookupOfOneShardReadsItsShardWithTheStatement(t *testing.T) 
 	}); err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]string{}
+	want := map[ids.ShardID]string{}
 	for _, sh := range shards {
-		want[sh.id] = "stored-" + sh.id
+		want[ids.ShardID(sh.id)] = "stored-" + sh.id
 	}
-	want[r.shA.id] = "local"
+	want[ids.ShardID(r.shA.id)] = "local"
 	if !maps.Equal(got, want) {
 		t.Fatalf("the lookup of the shard of tenant-a = %v, want %v", got, want)
 	}

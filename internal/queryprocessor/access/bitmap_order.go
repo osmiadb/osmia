@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -275,10 +276,10 @@ func newOrderScan(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapPa
 	if s.key, s.keyLead, err = keyPlaceOf(t, t.Def.Columns[s.cols[0].spec.colPos].ID); err != nil {
 		return nil, err
 	}
-	if s.rowPrefix, err = keyspace.TableRowPrefix(s.tableID, kt); err != nil {
+	if s.rowPrefix, err = keyspace.TableRowPrefix(ids.ObjectID(s.tableID), kt); err != nil {
 		return nil, err
 	}
-	fwdPrefix, err := keyspace.IndexEntryPrefix(s.tableID, s.cols[0].spec.id, kt)
+	fwdPrefix, err := keyspace.IndexEntryPrefix(ids.ObjectID(s.tableID), s.cols[0].spec.id, kt)
 	if err != nil {
 		return nil, err
 	}
@@ -288,7 +289,7 @@ func newOrderScan(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapPa
 	if s.scanLimit == 0 {
 		s.scanLimit = pageScanLimit()
 	}
-	if s.phases, s.bEnc, s.bPK, err = buildBitmapPagePhases(t, s.tableID, s.cols[0].spec, kt, s.cols[0].desc, s.cols[0].nullsFirst, opts); err != nil {
+	if s.phases, s.bEnc, s.bPK, err = buildBitmapPagePhases(t, ids.ObjectID(s.tableID), s.cols[0].spec, kt, s.cols[0].desc, s.cols[0].nullsFirst, opts); err != nil {
 		return nil, err
 	}
 	if b := opts.Boundary; b != nil && !b.SkipOrderValue && len(opts.ThenBy) > 0 {
@@ -413,7 +414,7 @@ func (s *orderScan) pivot(w *phaseWalk) error {
 		size += account.RangeReadSize(lower, upper)
 	}
 	for _, c := range s.cols {
-		prefix, err := keyspace.BitmapReversePrefix(s.tableID, c.spec.id, s.kt)
+		prefix, err := keyspace.BitmapReversePrefix(ids.ObjectID(s.tableID), c.spec.id, s.kt)
 		if err != nil {
 			return err
 		}
@@ -441,7 +442,7 @@ func (s *orderScan) pivot(w *phaseWalk) error {
 func (s *orderScan) finish() error {
 	if s.then != nil {
 		for _, c := range s.cols[1:] {
-			if err := s.tx.RecordReadReverseBitmap(c.src, s.tableID, c.spec.id, s.kt, s.then); err != nil {
+			if err := s.tx.RecordReadReverseBitmap(c.src, ids.ObjectID(s.tableID), c.spec.id, s.kt, s.then); err != nil {
 				return err
 			}
 		}
@@ -491,7 +492,7 @@ func (s *orderScan) usedRowIDs() (uint64, error) {
 	if s.hasUsed {
 		return s.used, nil
 	}
-	key, err := keyspace.RowIdCounterKey(s.tableID, s.kt)
+	key, err := keyspace.RowIdCounterKey(ids.ObjectID(s.tableID), s.kt)
 	if err != nil {
 		return 0, err
 	}
@@ -538,14 +539,14 @@ func (g *orderGroup) addChunk(chunkID uint64, val []byte) error {
 		return g.hold(before)
 	}
 	ch.ForEach(func(off uint16) bool {
-		rid := keyspace.BitmapRowID(chunkID, off)
-		if s.whereBM != nil && !s.whereBM.Contains(rid) {
+		rid := keyspace.BitmapRowID(ids.ChunkID(chunkID), off)
+		if s.whereBM != nil && !s.whereBM.Contains(uint64(rid)) {
 			return true
 		}
-		if !g.isNull && s.extraNullBM != nil && s.extraNullBM.Contains(rid) {
+		if !g.isNull && s.extraNullBM != nil && s.extraNullBM.Contains(uint64(rid)) {
 			return true
 		}
-		g.bm.Add(rid)
+		g.bm.Add(uint64(rid))
 		return true
 	})
 	return g.hold(before)
@@ -661,7 +662,7 @@ func (s *orderScan) pkPasses(pk []byte) bool {
 // lookupPK returns the row_id_map key of the row ID rid and the primary key
 // that it holds, without a record of a read.
 func (s *orderScan) lookupPK(rid uint64) (mapKey, pk []byte, err error) {
-	mapKey, err = keyspace.RowIdMapKey(s.tableID, s.kt, rid)
+	mapKey, err = keyspace.RowIdMapKey(ids.ObjectID(s.tableID), s.kt, ids.RowID(rid))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -949,7 +950,7 @@ func (s *orderScan) walkGroupPK(g *orderGroup) error {
 	if s.key == keyLeads {
 		span, err = s.t.keySpan(append(slices.Clip(s.keyLead), g.orderVal))
 	} else {
-		span, err = keyspace.TableRowSpan(s.tableID, s.kt.Scope())
+		span, err = keyspace.TableRowSpan(ids.ObjectID(s.tableID), s.kt.Scope())
 	}
 	if err != nil {
 		return err

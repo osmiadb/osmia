@@ -15,10 +15,13 @@ import (
 	"testing/synctest"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -29,7 +32,6 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
-	"google.golang.org/protobuf/proto"
 )
 
 // The table of the tests of the Columnar Store: a table with a tenant
@@ -130,7 +132,7 @@ func (c *colModel) put(tenant string, value int64, pks ...string) {
 		if !ok {
 			c.counter[tenant]++
 			r.rowID = c.counter[tenant]
-			key, err := keyspace.RowIdMapKey(colTable, tenantOf(tenant), r.rowID)
+			key, err := keyspace.RowIdMapKey(colTable, tenantOf(tenant), ids.RowID(r.rowID))
 			if err != nil {
 				c.t.Fatal(err)
 			}
@@ -154,7 +156,7 @@ func (c *colModel) del(tenant string, pks ...string) {
 	var muts []logentry.Mutation
 	for _, pk := range pks {
 		r := c.rows[tenant][pk]
-		key, err := keyspace.RowIdMapKey(colTable, tenantOf(tenant), r.rowID)
+		key, err := keyspace.RowIdMapKey(colTable, tenantOf(tenant), ids.RowID(r.rowID))
 		if err != nil {
 			c.t.Fatal(err)
 		}
@@ -244,7 +246,7 @@ func (c *colModel) beginSeal(tenants ...string) *colStep {
 
 // fill fills a row of a build of the tests from its value.
 func fill(r *columnar.Row, _, value []byte) (bool, error) {
-	if id := rowIDOfValue(value); id != r.RowID {
+	if id := rowIDOfValue(value); ids.RowID(id) != r.RowID {
 		return false, fmt.Errorf("the row has the Row ID %d, and the build names %d", id, r.RowID)
 	}
 	r.KVBytes = uint32(len(value))
@@ -418,7 +420,7 @@ func readFiles(t *testing.T, v *statemachine.View) []projRow {
 			tenants := p.Tenants(rg)
 			for start := 0; start < r.Rows(); start += colpart.MaxBatchRows {
 				n := min(colpart.MaxBatchRows, r.Rows()-start)
-				if err := r.Read(&b, start, n, []uint64{1}, colpart.SysAll); err != nil {
+				if err := r.Read(&b, start, n, []ids.ColumnID{1}, colpart.SysAll); err != nil {
 					t.Fatal(err)
 				}
 				for i := range n {
@@ -1101,7 +1103,7 @@ func (c *colModel) insertAt(tenant, pk string, rowID uint64, value int64) {
 		c.rows[tenant] = map[string]colRow{}
 	}
 	c.rows[tenant][pk] = colRow{rowID: rowID, value: value}
-	key, err := keyspace.RowIdMapKey(colTable, tenantOf(tenant), rowID)
+	key, err := keyspace.RowIdMapKey(colTable, tenantOf(tenant), ids.RowID(rowID))
 	if err != nil {
 		c.t.Fatal(err)
 	}

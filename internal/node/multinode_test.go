@@ -12,6 +12,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
@@ -72,7 +73,7 @@ func newSimCluster(t *testing.T, seed uint64, count, members int) *simCluster {
 		ids[i] = sim.NodeID(i + 1)
 	}
 	for _, id := range AllShardIDs() {
-		c.groups = append(c.groups, c.sim.NewGroup(id, ids...))
+		c.groups = append(c.groups, c.sim.NewGroup(string(id), ids...))
 	}
 	for _, id := range ids {
 		c.open(id)
@@ -83,11 +84,11 @@ func newSimCluster(t *testing.T, seed uint64, count, members int) *simCluster {
 // open opens a node on the replicas of node.
 func (c *simCluster) open(node sim.NodeID) *simNode {
 	c.t.Helper()
-	journals := map[string]journal.Log{}
+	journals := map[ids.ShardID]journal.Log{}
 	hooks := map[string]*hookedLog{}
 	for i, id := range AllShardIDs() {
 		h := &hookedLog{Log: c.groups[i].Log(node)}
-		hooks[id] = h
+		hooks[string(id)] = h
 		journals[id] = h
 	}
 	h, _, codes := testHalter()

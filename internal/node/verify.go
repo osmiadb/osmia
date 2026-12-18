@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -85,7 +86,7 @@ func SummaryOf(l statemachine.Digest, p ProjectionCheck) LtHash {
 
 // VerifyShard checks the state of the shard id of n at the LSN of a View
 // of it, as VerifyView does.
-func (n *Node) VerifyShard(id string) (StateCheck, error) {
+func (n *Node) VerifyShard(id ids.ShardID) (StateCheck, error) {
 	m := n.ShardMachine(id)
 	if m == nil {
 		return StateCheck{}, fmt.Errorf("check the state of shard %q: the node has no such shard", id)
@@ -121,11 +122,11 @@ func VerifyView(v *statemachine.View) (StateCheck, error) {
 // package documentation says.
 func VerifyProjection(v *statemachine.View) (ProjectionCheck, error) {
 	var out ProjectionCheck
-	ids, err := projectedTables(v)
+	tables, err := projectedTables(v)
 	if err != nil {
 		return out, err
 	}
-	for _, id := range ids {
+	for _, id := range tables {
 		if err := verifyTable(v, id, &out); err != nil {
 			return out, fmt.Errorf("check the projection of the table %d at LSN %d: %w", id, v.LSN(), err)
 		}
@@ -135,15 +136,15 @@ func VerifyProjection(v *statemachine.View) (ProjectionCheck, error) {
 
 // projectedTables returns the tables that have a .cpart file or a watermark
 // in the state of v, in increasing order.
-func projectedTables(v *statemachine.View) ([]uint64, error) {
-	var ids []uint64
+func projectedTables(v *statemachine.View) ([]ids.ObjectID, error) {
+	var tables []ids.ObjectID
 	add := func(key, _ []byte) error {
-		_, id, ok := keyspace.GroupID(key)
+		_, group, ok := keyspace.GroupID(key)
 		if !ok {
 			return diskerr.Corrupted(fmt.Errorf("the key %x of the projection names no table", key))
 		}
-		if len(ids) == 0 || ids[len(ids)-1] != id {
-			ids = append(ids, id)
+		if id := ids.ObjectID(group); len(tables) == 0 || tables[len(tables)-1] != id {
+			tables = append(tables, id)
 		}
 		return nil
 	}
@@ -153,15 +154,15 @@ func projectedTables(v *statemachine.View) ([]uint64, error) {
 	if err := v.Scan(keys.ColumnarWatermark.Tag(), keys.ColumnarWatermark.End(), add); err != nil {
 		return nil, err
 	}
-	slices.Sort(ids)
-	return slices.Compact(ids), nil
+	slices.Sort(tables)
+	return slices.Compact(tables), nil
 }
 
 // verifyTenant is what the check knows of a tenant of a table.
 type verifyTenant struct {
 	tenant         keyspace.Tenant
 	prefix         []byte
-	sealed, purged uint64
+	sealed, purged ids.RowID
 	marks          *bitmap.RoaringBitmap
 	// files holds the Row IDs of the rows of the tenant in each file, and
 	// the columns of the file.
@@ -170,12 +171,12 @@ type verifyTenant struct {
 
 // verifyFile is the rows of a tenant in one file.
 type verifyFile struct {
-	min, max uint64
+	min, max ids.RowID
 	cols     []columnar.Column
 }
 
 // verifyTable adds the tuples of the table id in the state of v to out.
-func verifyTable(v *statemachine.View, id uint64, out *ProjectionCheck) error {
+func verifyTable(v *statemachine.View, id ids.ObjectID, out *ProjectionCheck) error {
 	def, found, err := tableDef(v, id)
 	if err == nil && !found {
 		err = errors.New("the table has no descriptor")
@@ -198,7 +199,7 @@ func verifyTable(v *statemachine.View, id uint64, out *ProjectionCheck) error {
 			return t, nil
 		}
 		prefix := append(slices.Clip(rowsStart), enc...)
-		_, tn, _, err := keyspace.DecodeTableRowPrefix(prefix, typeID)
+		_, tn, _, err := keyspace.DecodeTableRowPrefix(prefix, ids.TenantTypeID(typeID))
 		if err != nil {
 			return nil, diskerr.Corrupted(err)
 		}
@@ -210,7 +211,7 @@ func verifyTable(v *statemachine.View, id uint64, out *ProjectionCheck) error {
 		if err != nil {
 			return nil, err
 		}
-		t := &verifyTenant{tenant: tn, prefix: prefix, sealed: wm.GetSealedRowId(), purged: wm.GetPurgedUpToRowId(), marks: marks}
+		t := &verifyTenant{tenant: tn, prefix: prefix, sealed: ids.RowID(wm.GetSealedRowId()), purged: ids.RowID(wm.GetPurgedUpToRowId()), marks: marks}
 		tenants[string(enc)] = t
 		return t, nil
 	}
@@ -244,7 +245,7 @@ func verifyTable(v *statemachine.View, id uint64, out *ProjectionCheck) error {
 			if err != nil {
 				return err
 			}
-			if r.RowID <= t.purged || t.marks.Contains(r.RowID) {
+			if r.RowID <= t.purged || t.marks.Contains(uint64(r.RowID)) {
 				return nil
 			}
 			buf = appendTuple(buf[:0], id, r, sizes, cols, present)
@@ -258,7 +259,7 @@ func verifyTable(v *statemachine.View, id uint64, out *ProjectionCheck) error {
 	}
 	span := keyspace.ColumnarWatermarkGroupSpan(id)
 	err = v.Scan(span.Start, span.End, func(key, _ []byte) error {
-		_, tn, err := keyspace.DecodeColumnarWatermarkKey(key, typeID)
+		_, tn, err := keyspace.DecodeColumnarWatermarkKey(key, ids.TenantTypeID(typeID))
 		if err != nil {
 			return diskerr.Corrupted(err)
 		}
@@ -288,11 +289,11 @@ func verifyTable(v *statemachine.View, id uint64, out *ProjectionCheck) error {
 		var r columnar.Row
 		present := make([]bool, len(cols))
 		err = v.Scan(lower, upper, func(mapKey, pk []byte) error {
-			_, _, rowID, err := keyspace.DecodeRowIdMapKey(mapKey, typeID)
+			_, _, rowID, err := keyspace.DecodeRowIdMapKey(mapKey, ids.TenantTypeID(typeID))
 			if err != nil {
 				return diskerr.Corrupted(err)
 			}
-			if t.marks.Contains(rowID) {
+			if t.marks.Contains(uint64(rowID)) {
 				return nil
 			}
 			key := append(slices.Clip(t.prefix), pk...)
@@ -324,7 +325,7 @@ func verifyTable(v *statemachine.View, id uint64, out *ProjectionCheck) error {
 // the tenant would hold for the row rowID: the columns that the file whose
 // rows span rowID has with the same kind, but an oversized STRING value. A
 // row that no file spans holds each column.
-func (t *verifyTenant) mask(rowID uint64, cols []columnar.Column, values []columnar.Value, present []bool) {
+func (t *verifyTenant) mask(rowID ids.RowID, cols []columnar.Column, values []columnar.Value, present []bool) {
 	var fileCols []columnar.Column
 	known := false
 	for _, f := range t.files {
@@ -352,11 +353,11 @@ const (
 // appendTuple appends to b the projected tuple of the row r of the table id
 // with the columns cols, of which present names those that the tuple holds.
 // The tuple holds the size of the row when sizes is true.
-func appendTuple(b []byte, id uint64, r *columnar.Row, sizes bool, cols []columnar.Column, present []bool) []byte {
-	b = binary.AppendUvarint(b, id)
+func appendTuple(b []byte, id ids.ObjectID, r *columnar.Row, sizes bool, cols []columnar.Column, present []bool) []byte {
+	b = binary.AppendUvarint(b, uint64(id))
 	b = binary.AppendUvarint(b, uint64(len(r.EncTenant)))
 	b = append(b, r.EncTenant...)
-	b = binary.AppendUvarint(b, r.RowID)
+	b = binary.AppendUvarint(b, uint64(r.RowID))
 	b = binary.AppendUvarint(b, uint64(len(r.PK)))
 	b = append(b, r.PK...)
 	if sizes {

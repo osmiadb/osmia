@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -49,35 +50,35 @@ func TestCheckShardPlacementReportsMisplacedBitmapKeys(t *testing.T) {
 	tenantDesc := merged.Tables[string(catalog.DescriptorKey(tenantTbl.ID))]
 
 	const tn = "tenant-a"
-	rightTenantShard := sm.ShardForTenant(sqlmodel.TenantType, tn)
+	rightTenantShard := sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn)
 	wrongTenantShard := shardmap.GlobalID
 	if wrongTenantShard == rightTenantShard {
 		wrongTenantShard = "shard_1"
 	}
 	wrongSharedShard := "shard_1"
 
-	sharedFwd, err := keyspace.BitmapForwardKey(uint64(sharedTbl.ID), uint64(sharedTbl.Indexes[0].ID), keyspace.NoTenant(), keyspace.BitmapOf(keyspace.Int64(1)), 0)
+	sharedFwd, err := keyspace.BitmapForwardKey(sharedTbl.ID, sharedTbl.Indexes[0].ID, keyspace.NoTenant(), keyspace.BitmapOf(keyspace.Int64(1)), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sharedMap, err := keyspace.RowIdMapKey(uint64(sharedTbl.ID), keyspace.NoTenant(), 1)
+	sharedMap, err := keyspace.RowIdMapKey(sharedTbl.ID, keyspace.NoTenant(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sharedCtr, err := keyspace.RowIdCounterKey(uint64(sharedTbl.ID), keyspace.NoTenant())
+	sharedCtr, err := keyspace.RowIdCounterKey(sharedTbl.ID, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
-	kt := keyspace.ForTenant(sqlmodel.TenantType, tn)
-	tenantFwd, err := keyspace.BitmapForwardKey(uint64(tenantTbl.ID), uint64(tenantTbl.Indexes[0].ID), kt, keyspace.BitmapOf(keyspace.Int64(1)), 0)
+	kt := keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn)
+	tenantFwd, err := keyspace.BitmapForwardKey(tenantTbl.ID, tenantTbl.Indexes[0].ID, kt, keyspace.BitmapOf(keyspace.Int64(1)), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tenantMap, err := keyspace.RowIdMapKey(uint64(tenantTbl.ID), kt, 1)
+	tenantMap, err := keyspace.RowIdMapKey(tenantTbl.ID, kt, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tenantCtr, err := keyspace.RowIdCounterKey(uint64(tenantTbl.ID), kt)
+	tenantCtr, err := keyspace.RowIdCounterKey(tenantTbl.ID, kt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,16 +87,16 @@ func TestCheckShardPlacementReportsMisplacedBitmapKeys(t *testing.T) {
 	ch.Set(1)
 	chunkVal := string(ch.Encode())
 
-	baseLayers := func() map[string]history.Model {
+	baseLayers := func() map[ids.ShardID]history.Model {
 		meta := map[string]string{
 			string(keyspace.ShardMapKey()):              smBytes,
 			string(catalog.DescriptorKey(sharedTbl.ID)): sharedDesc,
 			string(catalog.DescriptorKey(tenantTbl.ID)): tenantDesc,
 		}
-		m := map[string]history.Model{
-			shardmap.MetaID:   {Tables: meta},
-			shardmap.GlobalID: {Tables: map[string]string{}},
-			"shard_1":         {Tables: map[string]string{}},
+		m := map[ids.ShardID]history.Model{
+			ids.ShardID(string(shardmap.MetaID)):   {Tables: meta},
+			ids.ShardID(string(shardmap.GlobalID)): {Tables: map[string]string{}},
+			"shard_1":                              {Tables: map[string]string{}},
 		}
 		if _, ok := m[rightTenantShard]; !ok {
 			m[rightTenantShard] = history.Model{Tables: map[string]string{}}
@@ -108,9 +109,9 @@ func TestCheckShardPlacementReportsMisplacedBitmapKeys(t *testing.T) {
 
 	// Honest placement of all shared and tenanted bitmap keys passes with 0 violations.
 	honest := baseLayers()
-	honest[shardmap.GlobalID].Tables[string(sharedFwd)] = chunkVal
-	honest[shardmap.GlobalID].Tables[string(sharedMap)] = "pk"
-	honest[shardmap.GlobalID].Tables[string(sharedCtr)] = "00000001"
+	honest[ids.ShardID(string(shardmap.GlobalID))].Tables[string(sharedFwd)] = chunkVal
+	honest[ids.ShardID(string(shardmap.GlobalID))].Tables[string(sharedMap)] = "pk"
+	honest[ids.ShardID(string(shardmap.GlobalID))].Tables[string(sharedCtr)] = "00000001"
 	honest[rightTenantShard].Tables[string(tenantFwd)] = chunkVal
 	honest[rightTenantShard].Tables[string(tenantMap)] = "pk"
 	honest[rightTenantShard].Tables[string(tenantCtr)] = "00000001"
@@ -127,15 +128,15 @@ func TestCheckShardPlacementReportsMisplacedBitmapKeys(t *testing.T) {
 		{"misplaced shared index_entry", wrongSharedShard, sharedFwd, "index"},
 		{"misplaced shared row_id_map", wrongSharedShard, sharedMap, "row_id_map"},
 		{"misplaced shared row_id_counter", wrongSharedShard, sharedCtr, "row_id_counter"},
-		{"misplaced tenanted index_entry", wrongTenantShard, tenantFwd, "index"},
-		{"misplaced tenanted row_id_map", wrongTenantShard, tenantMap, "row_id_map"},
-		{"misplaced tenanted row_id_counter", wrongTenantShard, tenantCtr, "row_id_counter"},
-		{"tenanted row_id_counter on meta", shardmap.MetaID, tenantCtr, "row_id_counter"},
+		{"misplaced tenanted index_entry", string(wrongTenantShard), tenantFwd, "index"},
+		{"misplaced tenanted row_id_map", string(wrongTenantShard), tenantMap, "row_id_map"},
+		{"misplaced tenanted row_id_counter", string(wrongTenantShard), tenantCtr, "row_id_counter"},
+		{"tenanted row_id_counter on meta", string(shardmap.MetaID), tenantCtr, "row_id_counter"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			layers := baseLayers()
-			layers[tc.wrongShard] = history.Model{Tables: maps.Clone(layers[tc.wrongShard].Tables)}
-			layers[tc.wrongShard].Tables[string(tc.key)] = chunkVal
+			layers[ids.ShardID(tc.wrongShard)] = history.Model{Tables: maps.Clone(layers[ids.ShardID(tc.wrongShard)].Tables)}
+			layers[ids.ShardID(tc.wrongShard)].Tables[string(tc.key)] = chunkVal
 			vs := check.CheckShardPlacement(layers, nil)
 			found := false
 			for _, v := range vs {
@@ -172,32 +173,32 @@ func TestCheckShardPlacementReportsMisplacedStreamAndScheduleState(t *testing.T)
 	keepID := logentry.StreamID(keepTarget.ID)
 
 	const tn = "tenant-a"
-	rightTenantShard := sm.ShardForTenant(sqlmodel.TenantType, tn)
+	rightTenantShard := sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn)
 	wrongTenantShard := shardmap.GlobalID
 	if wrongTenantShard == rightTenantShard {
 		wrongTenantShard = "shard_1"
 	}
 	wrongSharedShard := "shard_1"
 
-	tenantConsKey, err := keyspace.ConsumerTenantStatsKey(99, keyspace.ForTenant(sqlmodel.TenantType, tn))
+	tenantConsKey, err := keyspace.ConsumerTenantStatsKey(99, keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn))
 	if err != nil {
 		t.Fatal(err)
 	}
 	consShardMetaKey := keyspace.ConsumerShardMetaKey(99)
-	consDLQAgeKey, err := keyspace.ConsumerDLQAgeKey(99, 1000, keyspace.ForTenant(sqlmodel.TenantType, tn))
+	consDLQAgeKey, err := keyspace.ConsumerDLQAgeKey(99, 1000, keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn))
 	if err != nil {
 		t.Fatal(err)
 	}
-	consWaitKey, err := keyspace.ConsumerWaitDueKey(99, 1000, keyspace.ForTenant(sqlmodel.TenantType, tn))
+	consWaitKey, err := keyspace.ConsumerWaitDueKey(99, 1000, keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn))
 	if err != nil {
 		t.Fatal(err)
 	}
-	consSeekKey, err := keyspace.ConsumerSeekKey(99, keyspace.ForTenant(sqlmodel.TenantType, tn))
+	consSeekKey, err := keyspace.ConsumerSeekKey(99, keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn))
 	if err != nil {
 		t.Fatal(err)
 	}
-	streamEndKey := keyspace.StreamEndKey(uint64(keepID))
-	streamMetaKey := keyspace.StreamShardStatsKey(uint64(keepID))
+	streamEndKey := keyspace.StreamEndKey(keepID)
+	streamMetaKey := keyspace.StreamShardStatsKey(keepID)
 	scheduleStateKey := keyspace.ScheduleStateKey(77)
 
 	sharedEvBytes, err := logentry.EncodeStreamEvent(logentry.StreamEvent{Seq: 1, Payload: []byte("a")})
@@ -209,15 +210,15 @@ func TestCheckShardPlacementReportsMisplacedStreamAndScheduleState(t *testing.T)
 		t.Fatal(err)
 	}
 
-	baseLayers := func() map[string]history.Model {
+	baseLayers := func() map[ids.ShardID]history.Model {
 		meta := map[string]string{
 			string(keyspace.ShardMapKey()):                          smBytes,
 			string(catalog.DescriptorKey(catalog.ObjectID(keepID))): merged.Tables[string(catalog.DescriptorKey(catalog.ObjectID(keepID)))],
 		}
-		m := map[string]history.Model{
-			shardmap.MetaID:   {Tables: meta},
-			shardmap.GlobalID: {Tables: map[string]string{}, Streams: map[logentry.StreamID][]history.StreamEvent{}},
-			"shard_1":         {Tables: map[string]string{}, Streams: map[logentry.StreamID][]history.StreamEvent{}},
+		m := map[ids.ShardID]history.Model{
+			ids.ShardID(string(shardmap.MetaID)):   {Tables: meta},
+			ids.ShardID(string(shardmap.GlobalID)): {Tables: map[string]string{}, Streams: map[logentry.StreamID][]history.StreamEvent{}},
+			"shard_1":                              {Tables: map[string]string{}, Streams: map[logentry.StreamID][]history.StreamEvent{}},
 		}
 		if _, ok := m[rightTenantShard]; !ok {
 			m[rightTenantShard] = history.Model{Tables: map[string]string{}, Streams: map[logentry.StreamID][]history.StreamEvent{}}
@@ -231,15 +232,15 @@ func TestCheckShardPlacementReportsMisplacedStreamAndScheduleState(t *testing.T)
 	// Honest placement passes with 0 violations.
 	honest := baseLayers()
 	honest[rightTenantShard].Tables[string(tenantConsKey)] = "x"
-	honest[shardmap.GlobalID].Tables[string(consShardMetaKey)] = "x"
+	honest[ids.ShardID(string(shardmap.GlobalID))].Tables[string(consShardMetaKey)] = "x"
 	honest["shard_1"].Tables[string(consShardMetaKey)] = "x"
 	honest[rightTenantShard].Tables[string(consDLQAgeKey)] = "x"
 	honest[rightTenantShard].Tables[string(consSeekKey)] = ""
 	honest[rightTenantShard].Tables[string(consWaitKey)] = ""
-	honest[shardmap.GlobalID].Tables[string(streamEndKey)] = "x"
-	honest[shardmap.GlobalID].Tables[string(streamMetaKey)] = "x"
-	honest[shardmap.GlobalID].Tables[string(scheduleStateKey)] = "x"
-	honest[shardmap.GlobalID].Streams[keepID] = []history.StreamEvent{{Pos: 0, Data: string(sharedEvBytes)}}
+	honest[ids.ShardID(string(shardmap.GlobalID))].Tables[string(streamEndKey)] = "x"
+	honest[ids.ShardID(string(shardmap.GlobalID))].Tables[string(streamMetaKey)] = "x"
+	honest[ids.ShardID(string(shardmap.GlobalID))].Tables[string(scheduleStateKey)] = "x"
+	honest[ids.ShardID(string(shardmap.GlobalID))].Streams[keepID] = []history.StreamEvent{{Pos: 0, Data: string(sharedEvBytes)}}
 	honest[rightTenantShard].Streams[keepID] = []history.StreamEvent{{Pos: 0, Data: string(tenantEvBytes)}}
 	if vs := check.CheckShardPlacement(honest, nil); len(vs) > 0 {
 		t.Fatalf("CheckShardPlacement reported %v on honest placement, want none", vs)
@@ -261,11 +262,11 @@ func TestCheckShardPlacementReportsMisplacedStreamAndScheduleState(t *testing.T)
 		assertSH1(t, check.CheckShardPlacement(l, nil), "consumer_state")
 
 		l2 := baseLayers()
-		l2[shardmap.MetaID].Tables[string(tenantConsKey)] = "x"
+		l2[ids.ShardID(string(shardmap.MetaID))].Tables[string(tenantConsKey)] = "x"
 		assertSH1(t, check.CheckShardPlacement(l2, nil), "consumer_state")
 
 		l3 := baseLayers()
-		l3[shardmap.MetaID].Tables[string(consShardMetaKey)] = "x"
+		l3[ids.ShardID(string(shardmap.MetaID))].Tables[string(consShardMetaKey)] = "x"
 		assertSH1(t, check.CheckShardPlacement(l3, nil), "consumer_state shard meta")
 
 		l4 := baseLayers()
@@ -273,7 +274,7 @@ func TestCheckShardPlacementReportsMisplacedStreamAndScheduleState(t *testing.T)
 		assertSH1(t, check.CheckShardPlacement(l4, nil), "consumer_state DLQ age")
 
 		l5 := baseLayers()
-		l5[shardmap.MetaID].Tables[string(consDLQAgeKey)] = "x"
+		l5[ids.ShardID(string(shardmap.MetaID))].Tables[string(consDLQAgeKey)] = "x"
 		assertSH1(t, check.CheckShardPlacement(l5, nil), "consumer_state DLQ age")
 
 		l6 := baseLayers()
@@ -287,25 +288,25 @@ func TestCheckShardPlacementReportsMisplacedStreamAndScheduleState(t *testing.T)
 
 	t.Run("stream_end and stream_meta on meta", func(t *testing.T) {
 		l := baseLayers()
-		l[shardmap.MetaID].Tables[string(streamEndKey)] = "x"
+		l[ids.ShardID(string(shardmap.MetaID))].Tables[string(streamEndKey)] = "x"
 		assertSH1(t, check.CheckShardPlacement(l, nil), "stream metadata key")
 
 		l2 := baseLayers()
-		l2[shardmap.MetaID].Tables[string(streamMetaKey)] = "x"
+		l2[ids.ShardID(string(shardmap.MetaID))].Tables[string(streamMetaKey)] = "x"
 		assertSH1(t, check.CheckShardPlacement(l2, nil), "stream metadata key")
 	})
 
 	t.Run("schedule_state off the Global Shard", func(t *testing.T) {
-		for _, shard := range []string{shardmap.MetaID, "shard_1"} {
+		for _, shard := range []string{string(shardmap.MetaID), "shard_1"} {
 			l := baseLayers()
-			l[shard].Tables[string(scheduleStateKey)] = "x"
+			l[ids.ShardID(shard)].Tables[string(scheduleStateKey)] = "x"
 			assertSH1(t, check.CheckShardPlacement(l, nil), "schedule_state")
 		}
 	})
 
 	t.Run("misplaced stream events", func(t *testing.T) {
 		l := baseLayers()
-		l[wrongSharedShard].Streams[keepID] = []history.StreamEvent{{Pos: 0, Data: string(sharedEvBytes)}}
+		l[ids.ShardID(wrongSharedShard)].Streams[keepID] = []history.StreamEvent{{Pos: 0, Data: string(sharedEvBytes)}}
 		assertSH1(t, check.CheckShardPlacement(l, nil), "stream")
 
 		l2 := baseLayers()
@@ -317,16 +318,16 @@ func TestCheckShardPlacementReportsMisplacedStreamAndScheduleState(t *testing.T)
 		const otherType = sqlmodel.TenantType + 1
 		var otherTn string
 		for i := 0; otherTn == ""; i++ {
-			if id := fmt.Sprintf("tenant-%d", i); sm.ShardForTenant(otherType, id) != sm.ShardForTenant(sqlmodel.TenantType, id) {
+			if id := fmt.Sprintf("tenant-%d", i); sm.ShardForTenant(ids.TenantTypeID(otherType), id) != sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), id) {
 				otherTn = id
 			}
 		}
-		right, wrong := sm.ShardForTenant(otherType, otherTn), sm.ShardForTenant(sqlmodel.TenantType, otherTn)
-		kt := keyspace.ForTenant(otherType, otherTn)
+		right, wrong := sm.ShardForTenant(ids.TenantTypeID(otherType), otherTn), sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), otherTn)
+		kt := keyspace.ForTenant(ids.TenantTypeID(otherType), otherTn)
 		var tableKeys [][]byte
 		for _, f := range []func() ([]byte, error){
 			func() ([]byte, error) { return keyspace.IdempotencyKeyPrefix(kt) },
-			func() ([]byte, error) { return keyspace.StreamEventPrefix(uint64(keepID), kt) },
+			func() ([]byte, error) { return keyspace.StreamEventPrefix(keepID, kt) },
 			func() ([]byte, error) { return keyspace.ConsumerStatePrefix(99, kt) },
 			func() ([]byte, error) { return keyspace.ConsumerSeekKey(99, kt) },
 		} {
@@ -340,21 +341,21 @@ func TestCheckShardPlacementReportsMisplacedStreamAndScheduleState(t *testing.T)
 		if err != nil {
 			t.Fatal(err)
 		}
-		place := func(shard string) map[string]history.Model {
+		place := func(shard string) map[ids.ShardID]history.Model {
 			l := baseLayers()
-			if _, ok := l[shard]; !ok {
-				l[shard] = history.Model{Tables: map[string]string{}, Streams: map[logentry.StreamID][]history.StreamEvent{}}
+			if _, ok := l[ids.ShardID(shard)]; !ok {
+				l[ids.ShardID(shard)] = history.Model{Tables: map[string]string{}, Streams: map[logentry.StreamID][]history.StreamEvent{}}
 			}
 			for _, k := range tableKeys {
-				l[shard].Tables[string(k)] = ""
+				l[ids.ShardID(shard)].Tables[string(k)] = ""
 			}
-			l[shard].Streams[keepID] = []history.StreamEvent{{Pos: 0, Data: string(evBytes)}}
+			l[ids.ShardID(shard)].Streams[keepID] = []history.StreamEvent{{Pos: 0, Data: string(evBytes)}}
 			return l
 		}
-		if vs := check.CheckShardPlacement(place(right), nil); len(vs) > 0 {
+		if vs := check.CheckShardPlacement(place(string(right)), nil); len(vs) > 0 {
 			t.Fatalf("CheckShardPlacement reported %v for the keys of the tenant type %d on its shard %q, want none", vs, otherType, right)
 		}
-		vs := check.CheckShardPlacement(place(wrong), nil)
+		vs := check.CheckShardPlacement(place(string(wrong)), nil)
 		for _, word := range []string{"idempotency key", "stream_event key", "consumer_state key", "consumer_state SEEK backfill", "stream"} {
 			assertSH1(t, vs, word)
 		}
@@ -377,7 +378,7 @@ func TestCheckShardPlacementReportsMisplacedStreamAndScheduleState(t *testing.T)
 			{"StreamAppend", stApp, fmt.Sprintf("stream %d event", keepID)},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				entries := map[string][]history.Commit{wrongTenantShard: {{LSN: 1, Data: makeEntry(tc.mut)}}}
+				entries := map[ids.ShardID][]history.Commit{wrongTenantShard: {{LSN: 1, Data: makeEntry(tc.mut)}}}
 				assertSH1(t, check.CheckShardPlacement(baseLayers(), entries), tc.word)
 			})
 		}
@@ -524,53 +525,53 @@ func TestCheckShardPlacementReportsMisplacedColumnarKeys(t *testing.T) {
 	}
 
 	const tn = "tenant-a"
-	kt := keyspace.ForTenant(sqlmodel.TenantType, tn)
-	right := sm.ShardForTenant(sqlmodel.TenantType, tn)
+	kt := keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn)
+	right := sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn)
 	wrong := shardmap.GlobalID
 	if wrong == right {
 		wrong = "shard_1"
 	}
 	var hash [32]byte
 	hash[0] = 1
-	globalPart := keyspace.ColumnarPartKey(uint64(globalTbl.ID), hash)
-	globalWM, err := keyspace.ColumnarWatermarkKey(uint64(globalTbl.ID), keyspace.NoTenant())
+	globalPart := keyspace.ColumnarPartKey(globalTbl.ID, hash)
+	globalWM, err := keyspace.ColumnarWatermarkKey(globalTbl.ID, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
-	tenantPart := keyspace.ColumnarPartKey(uint64(tenantTbl.ID), hash)
-	tenantWM, err := keyspace.ColumnarWatermarkKey(uint64(tenantTbl.ID), kt)
+	tenantPart := keyspace.ColumnarPartKey(tenantTbl.ID, hash)
+	tenantWM, err := keyspace.ColumnarWatermarkKey(tenantTbl.ID, kt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tenantMark, err := keyspace.ColumnarMarkKey(uint64(tenantTbl.ID), kt, 0)
+	tenantMark, err := keyspace.ColumnarMarkKey(tenantTbl.ID, kt, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sharedWM, err := keyspace.ColumnarWatermarkKey(uint64(sharedTbl.ID), keyspace.NoTenant())
+	sharedWM, err := keyspace.ColumnarWatermarkKey(sharedTbl.ID, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
-	base := func() map[string]history.Model {
-		m := map[string]history.Model{
-			shardmap.MetaID: {Tables: map[string]string{
+	base := func() map[ids.ShardID]history.Model {
+		m := map[ids.ShardID]history.Model{
+			ids.ShardID(string(shardmap.MetaID)): {Tables: map[string]string{
 				string(keyspace.ShardMapKey()):              smBytes,
 				string(catalog.DescriptorKey(globalTbl.ID)): merged.Tables[string(catalog.DescriptorKey(globalTbl.ID))],
 				string(catalog.DescriptorKey(tenantTbl.ID)): merged.Tables[string(catalog.DescriptorKey(tenantTbl.ID))],
 				string(catalog.DescriptorKey(sharedTbl.ID)): string(sharedDesc),
 			}},
-			shardmap.GlobalID: {Tables: map[string]string{}},
-			"shard_1":         {Tables: map[string]string{}},
+			ids.ShardID(string(shardmap.GlobalID)): {Tables: map[string]string{}},
+			"shard_1":                              {Tables: map[string]string{}},
 		}
-		for _, id := range []string{right, wrong} {
-			if _, ok := m[id]; !ok {
-				m[id] = history.Model{Tables: map[string]string{}}
+		for _, id := range []string{string(right), string(wrong)} {
+			if _, ok := m[ids.ShardID(id)]; !ok {
+				m[ids.ShardID(id)] = history.Model{Tables: map[string]string{}}
 			}
 		}
 		return m
 	}
 	honest := base()
-	honest[shardmap.GlobalID].Tables[string(globalPart)] = "p"
-	honest[shardmap.GlobalID].Tables[string(globalWM)] = "w"
+	honest[ids.ShardID(string(shardmap.GlobalID))].Tables[string(globalPart)] = "p"
+	honest[ids.ShardID(string(shardmap.GlobalID))].Tables[string(globalWM)] = "w"
 	honest[right].Tables[string(tenantPart)] = "p"
 	honest[wrong].Tables[string(tenantPart)] = "p"
 	honest[right].Tables[string(tenantWM)] = "w"
@@ -588,15 +589,15 @@ func TestCheckShardPlacementReportsMisplacedColumnarKeys(t *testing.T) {
 		want  string
 	}{
 		{"a watermark of a table with no tenant column off the Global Shard", "shard_1", globalWM, "columnar_watermark"},
-		{"a watermark of a tenant on another shard", wrong, tenantWM, "columnar_watermark"},
-		{"a mark of a tenant on another shard", wrong, tenantMark, "columnar_mark"},
-		{"a mark on Meta", shardmap.MetaID, tenantMark, "columnar_mark"},
-		{"a watermark of a SHARED table", shardmap.GlobalID, sharedWM, "SHARED"},
+		{"a watermark of a tenant on another shard", string(wrong), tenantWM, "columnar_watermark"},
+		{"a mark of a tenant on another shard", string(wrong), tenantMark, "columnar_mark"},
+		{"a mark on Meta", string(shardmap.MetaID), tenantMark, "columnar_mark"},
+		{"a watermark of a SHARED table", string(shardmap.GlobalID), sharedWM, "SHARED"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			layers := base()
-			layers[tc.shard] = history.Model{Tables: maps.Clone(layers[tc.shard].Tables)}
-			layers[tc.shard].Tables[string(tc.key)] = "x"
+			layers[ids.ShardID(tc.shard)] = history.Model{Tables: maps.Clone(layers[ids.ShardID(tc.shard)].Tables)}
+			layers[ids.ShardID(tc.shard)].Tables[string(tc.key)] = "x"
 			vs := check.CheckShardPlacement(layers, nil)
 			if !slices.ContainsFunc(vs, func(v history.Violation) bool { return v.Invariant == "SH-1" && strings.Contains(v.Message, tc.want) }) {
 				t.Errorf("CheckShardPlacement reported %v, want SH-1 mentioning %q", vs, tc.want)
@@ -605,7 +606,7 @@ func TestCheckShardPlacementReportsMisplacedColumnarKeys(t *testing.T) {
 	}
 
 	orphan := history.Model{Tables: maps.Clone(merged.Tables)}
-	orphanWM, err := keyspace.ColumnarWatermarkKey(uint64(globalTbl.ID)+2000, keyspace.NoTenant())
+	orphanWM, err := keyspace.ColumnarWatermarkKey(ids.ObjectID(uint64(globalTbl.ID)+2000), keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}

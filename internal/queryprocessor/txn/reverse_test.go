@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -40,7 +41,7 @@ func rowsIn(lo, hi, step uint64) *bitmap.RoaringBitmap {
 // tableID and the tenant kt.
 func reversePrefix(t *testing.T, tableID, indexID uint64, kt keyspace.Tenant) []byte {
 	t.Helper()
-	p, err := keyspace.BitmapReversePrefix(tableID, indexID, kt)
+	p, err := keyspace.BitmapReversePrefix(ids.ObjectID(tableID), ids.IndexID(indexID), kt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +55,7 @@ func sameRows(a, b *bitmap.RoaringBitmap) bool { return bytes.Equal(a.Encode(), 
 // of the table 7, and fails the test on an error.
 func recordReverse(t *testing.T, tx *Tx, src catalog.ReadSource, indexID uint64, rows *bitmap.RoaringBitmap) {
 	t.Helper()
-	if err := tx.RecordReadReverseBitmap(src, 7, indexID, keyspace.NoTenant(), rows); err != nil {
+	if err := tx.RecordReadReverseBitmap(src, 7, ids.IndexID(indexID), keyspace.NoTenant(), rows); err != nil {
 		t.Fatal(err)
 	}
 }

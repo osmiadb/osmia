@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -181,17 +182,17 @@ func TestControlWaitsForTheShardsOfTheObject(t *testing.T) {
 		step("CREATE QUEUE tq (tn tk_string, n INT64) TENANT KEY (tn)"),
 		step("CREATE SCHEDULE gs WITH (cron = '0 * * * *')"),
 	)
-	every := append([]string{shardmap.GlobalID}, shardmap.DefaultDataShardIDs()...)
+	every := append([]ids.ShardID{shardmap.GlobalID}, shardmap.DefaultDataShardIDs()...)
 	for _, c := range []struct {
 		sql  string
-		want []string
+		want []ids.ShardID
 	}{
-		{"PAUSE CONSUMER gw", []string{shardmap.GlobalID}},
+		{"PAUSE CONSUMER gw", []ids.ShardID{shardmap.GlobalID}},
 		{"PAUSE CONSUMER tw", every},
-		{"PAUSE QUEUE gq", []string{shardmap.GlobalID}},
+		{"PAUSE QUEUE gq", []ids.ShardID{shardmap.GlobalID}},
 		{"PAUSE QUEUE tq", every},
-		{"PAUSE SCHEDULE gs", []string{shardmap.GlobalID}},
-		{"RESUME SCHEDULE gs", []string{shardmap.GlobalID}},
+		{"PAUSE SCHEDULE gs", []ids.ShardID{shardmap.GlobalID}},
+		{"RESUME SCHEDULE gs", []ids.ShardID{shardmap.GlobalID}},
 	} {
 		for i := range 2 {
 			e.router.catchUpCalls = nil
@@ -275,7 +276,7 @@ func outboxPausedOf(t *testing.T, l *Processor) bool {
 // statement and leaves the state committed, and a retry finds it.
 func TestPauseOutboxWaitsForEveryDataShard(t *testing.T) {
 	e := newMultiEnv(t)
-	every := append([]string{shardmap.GlobalID}, shardmap.DefaultDataShardIDs()...)
+	every := append([]ids.ShardID{shardmap.GlobalID}, shardmap.DefaultDataShardIDs()...)
 	run := func(sql string, changed, paused bool) {
 		t.Helper()
 		e.router.catchUpCalls = nil
@@ -343,7 +344,7 @@ func TestDropOutboxChecksItsStatement(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return keyspace.ForTenant(k.TypeID(), id)
+		return keyspace.ForTenant(ids.TenantTypeID(k.TypeID()), id)
 	}
 	e.router.dropped = []ShardDiscardCount{{ShardID: "shard_1", Count: 2}, {ShardID: "global", Count: 3}}
 	for _, c := range []struct {

@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -276,7 +277,7 @@ func TestCheckTransactionsReportsTheEntriesOfAnIndexThatNoStatementWrites(t *tes
 	k := commitOf(t, commits, 7)
 	isEntry := func(eff logentry.Mutation) bool {
 		p, ok := eff.(logentry.TablePut)
-		return ok && bytes.HasPrefix(p.Key, keys.IndexEntry.Tag()) && keyspace.IndexEntryGroupSpan(uint64(np.ID)).Contains(p.Key)
+		return ok && bytes.HasPrefix(p.Key, keys.IndexEntry.Tag()) && keyspace.IndexEntryGroupSpan(np.ID).Contains(p.Key)
 	}
 	edited := slices.Clone(commits)
 	edited[k] = editEntry(t, commits[k], func(ms []logentry.Mutation) []logentry.Mutation {
@@ -373,7 +374,7 @@ func TestCheckTransactionsReportsARowOfASkippedInputRow(t *testing.T) {
 
 // rowIDPutOf returns a put of the entry of the commit of the marker m whose
 // key is in the span that span gives for the table np.
-func rowIDPutOf(t *testing.T, commits []history.Commit, m int64, span func(uint64) keyspace.Span) logentry.TablePut {
+func rowIDPutOf(t *testing.T, commits []history.Commit, m int64, span func(ids.ObjectID) keyspace.Span) logentry.TablePut {
 	t.Helper()
 	np := rowSpanOf(t, commits, check.NpTable)
 	id, err := check.RowTable(np.Start)
@@ -381,7 +382,7 @@ func rowIDPutOf(t *testing.T, commits []history.Commit, m int64, span func(uint6
 		t.Fatal(err)
 	}
 	for _, eff := range effectsOf(t, commits[commitOf(t, commits, m)]) {
-		if p, ok := eff.(logentry.TablePut); ok && span(uint64(id)).Contains(p.Key) {
+		if p, ok := eff.(logentry.TablePut); ok && span(id).Contains(p.Key) {
 			return p
 		}
 	}

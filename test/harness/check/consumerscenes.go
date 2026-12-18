@@ -5,9 +5,11 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
@@ -181,7 +183,7 @@ func (c *TxChecker) countAlterScene(i int) {
 // countGroupScenes counts the scenes of the deliveries of the entry on the
 // shard: the deliveries delivered to each tenant, and the first deliveries
 // firsts.
-func (c *TxChecker) countGroupScenes(shard string, delivered map[cgroup]int, firsts map[cgroup][]firstDelivery) {
+func (c *TxChecker) countGroupScenes(shard ids.ShardID, delivered map[cgroup]int, firsts map[cgroup][]firstDelivery) {
 	cc := c.consumers
 	s := cc.shards[shard]
 	for g := range delivered {
@@ -219,19 +221,19 @@ func (c *TxChecker) countSeekBackfillScene(s *cshard, stmts entryDLQStmts, seekL
 
 // countMoveScenes counts the scenes of the move of the event ev of the
 // tenant g on the shard from b to a, with the settlement action.
-func (c *TxChecker) countMoveScenes(shard string, g cgroup, ev cevent, b, a cstate, action string) {
+func (c *TxChecker) countMoveScenes(shard ids.ShardID, g cgroup, ev cevent, b, a cstate, action string) {
 	cc := c.consumers
 	st := cc.shards[shard].groups[g]
 	key, hasKey := "", false
 	if b.kind == ckInflight {
-		key, hasKey = b.val.inflight.Event.OrderingKey, b.val.inflight.Event.HasOrderingKey
+		key, hasKey = b.val.inflight.Event.OrderingKey.Get()
 	}
 	waits := func() bool {
 		if st == nil || !hasKey {
 			return false
 		}
 		for _, p := range st.pending {
-			if p.event.HasOrderingKey && p.event.OrderingKey == key {
+			if p.event.OrderingKey == opt.Some(key) {
 				return true
 			}
 		}
@@ -258,7 +260,8 @@ func (c *TxChecker) countMoveScenes(shard string, g cgroup, ev cevent, b, a csta
 		}
 	case (b.kind == ckPending || b.kind == ckOther) && a.kind == ckInflight:
 		f := a.val.inflight.Event
-		if scope := (orderingScope{group: g, key: f.OrderingKey}); f.HasOrderingKey && cc.resume[scope] {
+		key, hasKey := f.OrderingKey.Get()
+		if scope := (orderingScope{group: g, key: key}); hasKey && cc.resume[scope] {
 			cc.scenes[SceneOrderingKeyResumedAfterDLQ]++
 			delete(cc.resume, scope)
 		}
@@ -404,7 +407,7 @@ func CountLifeConsumerScenes(c *TxChecker, ends LifeEnds) Scenes {
 		}
 		d, ok := deliveryOf(rc.Delivery.Receipt)
 		start := c.consumers.deliveries[d]
-		if ok && start != nil && start.lsn <= at && (start.end == 0 || at < start.end) && c.leaderTime[at].UnixMicro() < start.f.DueAt {
+		if ok && start != nil && start.lsn <= at && (start.end == 0 || at < start.end) && ids.EpochMicros(c.leaderTime[at].UnixMicro()) < start.f.DueAt {
 			s[SceneKillAfterDelivery]++
 		}
 	}

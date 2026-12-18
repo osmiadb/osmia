@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
@@ -187,9 +188,9 @@ type outboxEngine struct {
 	// order holds them in the order of the Data Shards of the node, and
 	// index the place of each shard in order. They do not change after
 	// newOutboxEngine.
-	senders map[string]*outboxSender
+	senders map[ids.ShardID]*outboxSender
 	order   []*outboxSender
-	index   map[string]int
+	index   map[ids.ShardID]int
 
 	// destGens holds, for each shard of order, the generation of the
 	// backoffs of the groups whose receiver it holds: a wake that says the
@@ -240,7 +241,7 @@ type outboxSender struct {
 	cursor       []byte
 	groups       map[keyspace.OutboxGroup]*outboxGroupState
 	over         outboxOverflow
-	logged       map[uint64]uint64
+	logged       map[ids.ObjectID]uint64
 	retireCursor []byte
 	swept        bool
 	sweptHour    uint64
@@ -355,10 +356,10 @@ type outboxOverflow struct {
 }
 
 func newOutboxEngine(n *Node) *outboxEngine {
-	e := &outboxEngine{n: n, t: localOutboxTransport{n: n}, activeMax: maxOutboxActiveGroupsPerShard, senders: map[string]*outboxSender{}, index: map[string]int{}}
+	e := &outboxEngine{n: n, t: localOutboxTransport{n: n}, activeMax: maxOutboxActiveGroupsPerShard, senders: map[ids.ShardID]*outboxSender{}, index: map[ids.ShardID]int{}}
 	e.destGens = make([]atomic.Uint64, len(n.dataShards))
 	for i, sh := range n.dataShards {
-		s := &outboxSender{sh: sh, groups: map[keyspace.OutboxGroup]*outboxGroupState{}, logged: map[uint64]uint64{}}
+		s := &outboxSender{sh: sh, groups: map[keyspace.OutboxGroup]*outboxGroupState{}, logged: map[ids.ObjectID]uint64{}}
 		e.senders[sh.id] = s
 		e.order = append(e.order, s)
 		e.index[sh.id] = i
@@ -371,7 +372,7 @@ func newOutboxEngine(n *Node) *outboxEngine {
 func (e *outboxEngine) register() {
 	ex := e.n.o.Executor
 	for _, s := range e.order {
-		s.task.Store(ex.Register("outbox delivery "+s.sh.id, background.Autonomous, func(ctx context.Context) (background.Next, error) {
+		s.task.Store(ex.Register("outbox delivery "+string(s.sh.id), background.Autonomous, func(ctx context.Context) (background.Next, error) {
 			return e.deliverStep(ctx, s)
 		}, e.n.stopOnFailure))
 	}
@@ -384,7 +385,7 @@ func (e *outboxEngine) close() error {
 	var err error
 	for _, s := range e.order {
 		if t := s.task.Load(); t != nil {
-			err = errors.Join(err, closeTask("outbox delivery "+s.sh.id, t))
+			err = errors.Join(err, closeTask("outbox delivery "+string(s.sh.id), t))
 		}
 	}
 	if t := e.upkeepTask.Load(); t != nil {
@@ -447,7 +448,7 @@ func (e *outboxEngine) wakeEmit(sh *shardUnit) {
 // ends the waits of the groups for a wake, because the state of the shard
 // can hold an unfence that no wake told, wakes the delivery of each shard,
 // and wakes the upkeep. It does not wait.
-func (e *outboxEngine) wakeShard(shardID string) {
+func (e *outboxEngine) wakeShard(shardID ids.ShardID) {
 	if i, ok := e.index[shardID]; ok {
 		e.destGens[i].Add(1)
 		e.order[i].retries.Add(1)
@@ -461,7 +462,7 @@ func (e *outboxEngine) wakeShard(shardID string) {
 
 // wakeDiskRecovered wakes the delivery after the disk of the shard
 // shardID has room again, as wakeShard does.
-func (e *outboxEngine) wakeDiskRecovered(shardID string) {
+func (e *outboxEngine) wakeDiskRecovered(shardID ids.ShardID) {
 	e.wakeShard(shardID)
 }
 
@@ -479,8 +480,8 @@ func (e *outboxEngine) wakeAllDiskRecovered() {
 // receiver follows from the receiver, so a room of one receiver goes by the
 // receiver and the target alone.
 type outboxRoom struct {
-	shard     string
-	target    uint64
+	shard     ids.ShardID
+	target    ids.ObjectID
 	tenant    keyspace.Tenant
 	anyTenant bool
 }
@@ -517,20 +518,20 @@ func fnvString(h uint64, s string) uint64 {
 
 // roomBucket returns the bucket of the room of the target target for the
 // receiver dst.
-func roomBucket(dst keyspace.Tenant, target uint64) int {
+func roomBucket(dst keyspace.Tenant, target ids.ObjectID) int {
 	h := fnvUint(fnvOffset, 1)
 	if id, ok := dst.ID(); ok {
-		h = fnvString(fnvUint(h, dst.TypeID()), id)
+		h = fnvString(fnvUint(h, uint64(dst.TypeID())), id)
 	} else {
 		h = fnvUint(h, 0)
 	}
-	return int(fnvUint(h, target) % outboxRoomBuckets)
+	return int(fnvUint(h, uint64(target)) % outboxRoomBuckets)
 }
 
 // roomAllBucket returns the bucket of the room of the target target for
 // each receiver of the shard shardID.
-func roomAllBucket(shardID string, target uint64) int {
-	return int(fnvUint(fnvString(fnvUint(fnvOffset, 2), shardID), target) % outboxRoomBuckets)
+func roomAllBucket(shardID ids.ShardID, target ids.ObjectID) int {
+	return int(fnvUint(fnvString(fnvUint(fnvOffset, 2), string(shardID)), uint64(target)) % outboxRoomBuckets)
 }
 
 // wakeRoom ends the backoffs of the bucket of the room r, after a commit
@@ -575,7 +576,7 @@ func (e *outboxEngine) reset(sh *shardUnit) {
 // lastError returns the reason of the error of the last try of the group g
 // of the shard shardID, when its last try waits for an error and the
 // delivery keeps the state of the group.
-func (e *outboxEngine) lastError(shardID string, g keyspace.OutboxGroup) (string, bool) {
+func (e *outboxEngine) lastError(shardID ids.ShardID, g keyspace.OutboxGroup) (string, bool) {
 	s, ok := e.senders[shardID]
 	if !ok {
 		return "", false
@@ -1042,7 +1043,7 @@ func readOutboxBatch(v *statemachine.View, g keyspace.OutboxGroup) (b outboxBatc
 	if len(b.entries) == 0 {
 		return b, false, fmt.Errorf("a group of the outbox with %d events has no key of an event", b.meta.PendingCount)
 	}
-	var latest int64
+	var latest ids.EpochMicros
 	for i, ent := range b.entries {
 		pkey, err := keyspace.OutboxPayloadKey(ent.EmitHour, g, positions[i])
 		if err != nil {
@@ -1063,12 +1064,14 @@ func readOutboxBatch(v *statemachine.View, g keyspace.OutboxGroup) (b outboxBatc
 			return b, false, fmt.Errorf("the payload of an event of EMIT ASYNC INTO has another event ID or commit time than its key in the order of its group")
 		}
 		ev := logentry.StreamEvent{
-			EventID: p.EventID, EmittedAt: p.EmittedAtMicros,
-			HasOrderingKey: p.HasOrderingKey, OrderingKey: p.OrderingKey,
+			EventID: p.EventID, EmittedAt: int64(p.EmittedAtMicros),
 			Payload: p.Columns, CausedBy: p.CausedBy,
 		}
+		if key, ok := p.OrderingKey.Get(); ok {
+			ev.HasOrderingKey, ev.OrderingKey = true, key
+		}
 		if id, ok := g.Dst.ID(); ok {
-			ev.HasTenant, ev.TenantTypeID, ev.Tenant = true, g.Dst.TypeID(), id
+			ev.HasTenant, ev.TenantTypeID, ev.Tenant = true, uint64(g.Dst.TypeID()), id
 		}
 		for _, h := range p.Headers {
 			ev.Headers = append(ev.Headers, logentry.StreamHeader{Name: h.Name, Value: h.Value})
@@ -1077,7 +1080,7 @@ func readOutboxBatch(v *statemachine.View, g keyspace.OutboxGroup) (b outboxBatc
 		b.catalog = max(b.catalog, logentry.LSN(p.CatalogVersion))
 		latest = max(latest, p.EmittedAtMicros)
 	}
-	b.after = time.UnixMicro(latest + 1)
+	b.after = (latest + 1).Time()
 	return b, true, nil
 }
 
@@ -1323,7 +1326,7 @@ func (e *outboxEngine) upkeepOn(ctx context.Context, sh *shardUnit) (done bool, 
 	if !sweep {
 		return true, nil
 	}
-	hour, _ := keyspace.OutboxHour(adj.LeaderTime().UnixMicro())
+	hour, _ := keyspace.OutboxHour(ids.EpochMicrosOf(adj.LeaderTime()))
 	if hour < math.MaxInt64/keyspace.MicrosPerHour {
 		if next := time.UnixMicro(int64(hour+1) * keyspace.MicrosPerHour); e.upDue.IsZero() || next.Before(e.upDue) {
 			e.upDue = next
@@ -1379,7 +1382,7 @@ func (e *outboxEngine) retire(ctx context.Context, sh *shardUnit, key, value []b
 	if err != nil {
 		return err
 	}
-	after := time.UnixMicro(r.AckTimeMicros)
+	after := r.AckTimeMicros.Time()
 	for ids := range slices.Chunk(r.EventIDs, commitrequest.MaxOutboxEvents) {
 		if err := e.t.retire(ctx, k.Group.Dst, ids, after); err != nil {
 			return err

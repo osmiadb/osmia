@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
@@ -13,7 +14,7 @@ import (
 // ColumnarView returns the columnar projection of the snapshot that holds
 // the rows of the tenant kt of the table tableID, or nil when the snapshot
 // has none, or mv reads no row of the tenant.
-func (mv *MultiView) ColumnarView(tableID uint64, kt keyspace.Tenant) (txn.ColumnarView, error) {
+func (mv *MultiView) ColumnarView(tableID ids.ObjectID, kt keyspace.Tenant) (txn.ColumnarView, error) {
 	sn := mv.shared
 	if kt.HasTenant() {
 		var err error
@@ -36,7 +37,7 @@ func (mv *MultiView) ColumnarView(tableID uint64, kt keyspace.Tenant) (txn.Colum
 
 // Projected reports whether the projection of a snapshot of mv that holds
 // rows of the table tableID holds a file of the table.
-func (mv *MultiView) Projected(tableID uint64) (bool, error) {
+func (mv *MultiView) Projected(tableID ids.ObjectID) (bool, error) {
 	snaps := mv.dataShards
 	if mv.only != nil {
 		snaps = []*shardSnap{mv.only}
@@ -82,7 +83,7 @@ type viewColumnar struct {
 	decode func(fn func(v View) error) error
 }
 
-func (s *viewColumnar) TableProjection(tableID uint64) colpart.TableProjection {
+func (s *viewColumnar) TableProjection(tableID ids.ObjectID) colpart.TableProjection {
 	var out shardProjection
 	if err := s.read(func(v View) error {
 		p := v.(txn.ColumnarView).TableProjection(tableID)
@@ -107,7 +108,7 @@ func (s *viewColumnar) TableProjection(tableID uint64) colpart.TableProjection {
 	return out
 }
 
-func (s *viewColumnar) ColumnarWatermark(tableID uint64, tn keyspace.Tenant) (wm *internalv1.ColumnarWatermark, err error) {
+func (s *viewColumnar) ColumnarWatermark(tableID ids.ObjectID, tn keyspace.Tenant) (wm *internalv1.ColumnarWatermark, err error) {
 	err = s.read(func(v View) error {
 		wm, err = v.(txn.ColumnarView).ColumnarWatermark(tableID, tn)
 		return err
@@ -115,7 +116,7 @@ func (s *viewColumnar) ColumnarWatermark(tableID uint64, tn keyspace.Tenant) (wm
 	return wm, err
 }
 
-func (s *viewColumnar) ColumnarMarks(tableID uint64, tn keyspace.Tenant) (marks *bitmap.RoaringBitmap, err error) {
+func (s *viewColumnar) ColumnarMarks(tableID ids.ObjectID, tn keyspace.Tenant) (marks *bitmap.RoaringBitmap, err error) {
 	err = s.read(func(v View) error {
 		marks, err = v.(txn.ColumnarView).ColumnarMarks(tableID, tn)
 		return err
@@ -153,6 +154,6 @@ type shardRowGroup struct {
 	decode func(fn func(v View) error) error
 }
 
-func (r shardRowGroup) Read(dst *colpart.ColBatch, start, n int, cols []uint64, sys colpart.Sys) error {
+func (r shardRowGroup) Read(dst *colpart.ColBatch, start, n int, cols []ids.ColumnID, sys colpart.Sys) error {
 	return r.decode(func(View) error { return r.RowGroupReader.Read(dst, start, n, cols, sys) })
 }

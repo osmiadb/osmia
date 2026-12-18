@@ -12,6 +12,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -83,7 +84,7 @@ func (s *sink) ClearBitmapBit(key []byte, offset uint16) error {
 // ID map holds them.
 func pkOf(t *testing.T, tbl Table, r *Row) []byte {
 	t.Helper()
-	_, _, pk, err := keyspace.DecodeTableRowPrefix(r.key, tbl.Def.TenantTypeID())
+	_, _, pk, err := keyspace.DecodeTableRowPrefix(r.key, ids.TenantTypeID(tbl.Def.TenantTypeID()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +171,7 @@ func TestBuilderBuildsEachRowWithTheDefinitionOfTheCommit(t *testing.T) {
 	)
 	next := Table{TableRef: catalog.TableRef{Def: def, Name: tbl.Name}}
 	mapKey := func(rowID uint64) string {
-		k, err := keyspace.RowIdMapKey(uint64(tbl.Def.ID), keyspace.NoTenant(), rowID)
+		k, err := keyspace.RowIdMapKey(tbl.Def.ID, keyspace.NoTenant(), ids.RowID(rowID))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -357,7 +358,7 @@ func (w *run) begin(t *testing.T) {
 	w.tx = txn.New(snap, w.lead, account.NewRequest(t.Context(), tenant.Key{}, account.User))
 	w.ids = map[int64]bool{}
 	for k, v := range w.base {
-		if bytes.HasPrefix([]byte(k), keyspace.TableRowGroupSpan(uint64(w.tbl.Def.ID)).Start) {
+		if bytes.HasPrefix([]byte(k), keyspace.TableRowGroupSpan(w.tbl.Def.ID).Start) {
 			values, err := w.tbl.DecodeRow([]byte(k), v)
 			if err != nil {
 				t.Fatal(err)
@@ -590,9 +591,9 @@ func writtenIn(req commitrequest.Request, span keyspace.Span) bool {
 func TestBuildAgainWritesNoEntryOfWhatTheDefinitionDropped(t *testing.T) {
 	r := rand.New(rand.NewPCG(7, 0x726562))
 	tbl := items(t)
-	id := uint64(tbl.Def.ID)
+	id := tbl.Def.ID
 	indexSpan := func(ix catalog.IndexID) keyspace.Span {
-		s, err := keyspace.IndexEntrySpan(id, uint64(ix), keyspace.AllTenants())
+		s, err := keyspace.IndexEntrySpan(id, ix, keyspace.AllTenants())
 		if err != nil {
 			t.Fatal(err)
 		}

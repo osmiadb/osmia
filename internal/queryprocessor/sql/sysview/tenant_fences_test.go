@@ -4,6 +4,7 @@ import (
 	"testing"
 	"uuid"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -43,7 +44,7 @@ func TestSystemTenantFencesShowsTheFenceOfEachTenant(t *testing.T) {
 	for id, f := range fences {
 		row := got[id]
 		if row.TenantType.AsString() != "public.tk_string" || row.FenceId.AsUUID() != uuid.UUID(f.FenceID) ||
-			row.FencedAt.AsTimestamp().Micros() != f.FencedAtMicros ||
+			ids.EpochMicros(row.FencedAt.AsTimestamp().Micros()) != f.FencedAtMicros ||
 			!row.TokenName.IsNull() || !row.TokenIssuerName.IsNull() || !row.Subject.IsNull() {
 			t.Errorf("the row of the tenant %s is %+v, want its fence %+v", id, row, f)
 		}

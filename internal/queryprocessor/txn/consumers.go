@@ -4,7 +4,6 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
@@ -151,16 +150,14 @@ func (t *Tx) TakeDeadLetters(o DeadLetterOwner, redrive bool) (*DeadLetterTake, 
 	if err := t.Failed(); err != nil {
 		return nil, err
 	}
-	id, has := t.Tenant().Get()
-	typeID := t.Tenant().TypeID()
-	d := &DeadLetterTake{t: t, stream: o.Stream, tenant: keyTenant(t.Tenant()), at: -1}
+	d := &DeadLetterTake{t: t, stream: o.Stream, tenant: KeyTenant(t.Tenant()), at: -1}
 	bound := func(items []commitrequest.DeadLetter) (int, error) {
 		if redrive {
-			op := commitrequest.ConsumerRedrive{Stream: logentry.StreamID(o.Stream), Consumer: uint64(o.ID), HasTenant: has, TenantTypeID: typeID, Tenant: id, Items: items}
+			op := commitrequest.ConsumerRedrive{Stream: o.Stream, Consumer: o.ID, Tenant: d.tenant, Items: items}
 			d.op = streamOp{kind: opRedrive, name: o.Name, objectType: o.ObjectType, redrive: op}
 			return op.MaxWrites()
 		}
-		op := commitrequest.ConsumerDeleteDLQ{Stream: logentry.StreamID(o.Stream), Consumer: uint64(o.ID), HasTenant: has, TenantTypeID: typeID, Tenant: id, Items: items}
+		op := commitrequest.ConsumerDeleteDLQ{Stream: o.Stream, Consumer: o.ID, Tenant: d.tenant, Items: items}
 		d.op = streamOp{kind: opDeleteDLQ, name: o.Name, objectType: o.ObjectType, deleteDLQ: op}
 		return op.MaxWrites()
 	}
@@ -211,7 +208,7 @@ func (d *DeadLetterTake) Gone() bool {
 // Taken reports whether a statement of t took the event id of the DLQ
 // before.
 func (d *DeadLetterTake) Taken(id [16]byte) (bool, error) {
-	key, err := keyspace.ConsumerDLQByIDKey(uint64(d.consumer()), d.tenant, id)
+	key, err := keyspace.ConsumerDLQByIDKey(d.consumer(), d.tenant, id)
 	if err != nil {
 		return false, err
 	}
@@ -224,7 +221,7 @@ func (d *DeadLetterTake) Taken(id [16]byte) (bool, error) {
 // first event, and fails with TX_TOO_LARGE when the writes would grow over
 // their limit: d then takes nothing more.
 func (d *DeadLetterTake) Take(it commitrequest.DeadLetter) error {
-	key, err := keyspace.ConsumerDLQByIDKey(uint64(d.consumer()), d.tenant, it.EventID)
+	key, err := keyspace.ConsumerDLQByIDKey(d.consumer(), d.tenant, it.EventID)
 	if err != nil {
 		return err
 	}

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 )
@@ -31,7 +32,7 @@ func TestAReverseReadHoldsTheSpanOfItsRows(t *testing.T) {
 		t.Fatalf("the reverse read holds the prefix %x and the rows %p, want %x and %p", r.ReversePrefix, r.ReverseRows, prefix, rows)
 	}
 	for _, row := range []uint64{7, 300, 1 << 33} {
-		k, err := keyspace.BitmapReverseKey(4, 2, keyspace.NoTenant(), row)
+		k, err := keyspace.BitmapReverseKey(4, 2, keyspace.NoTenant(), ids.RowID(row))
 		if err != nil {
 			t.Fatal(err)
 		}

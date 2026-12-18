@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -57,7 +58,7 @@ type obHistory struct {
 	lsn     logentry.LSN
 	at      int64
 	local   map[string]uint64
-	ids     uint64
+	idList  uint64
 	seq     uint64
 	defect  string
 	retired map[string][]uint64
@@ -87,7 +88,7 @@ func (h *obHistory) commitAt(shard string, at int64, muts []logentry.Mutation, p
 	if err != nil {
 		h.t.Fatalf("decode the entry %d: %v", h.lsn, err)
 	}
-	if err := h.c.apply(outboxEntryOf(h.lsn, shard, at, ch, purges)); err != nil {
+	if err := h.c.apply(outboxEntryOf(h.lsn, ids.ShardID(shard), ids.EpochMicros(at), ch, purges)); err != nil {
 		h.t.Fatalf("apply the entry %d: %v", h.lsn, err)
 	}
 }
@@ -127,26 +128,26 @@ func (h *obHistory) emitMuts(shard string, at int64, g keyspace.OutboxGroup, n u
 		muts []logentry.Mutation
 	)
 	for ord := range n {
-		h.ids++
-		ev := &obEvent{g: g, pos: keyspace.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: local, EmitOrdinal: ord}, shard: shard, at: at, causedBy: [][16]byte{{0xca, byte(h.ids)}}}
-		binary.BigEndian.PutUint64(ev.id[8:], h.ids)
+		h.idList++
+		ev := &obEvent{g: g, pos: keyspace.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: local, EmitOrdinal: ord}, shard: shard, at: at, causedBy: [][16]byte{{0xca, byte(h.idList)}}}
+		binary.BigEndian.PutUint64(ev.id[8:], h.idList)
 		emittedAt := at
 		if h.defect == "emittedAt" {
 			emittedAt--
 		}
-		payload, err := keyspace.EncodeOutboxPayload(keyspace.OutboxPayload{EventID: ev.id, EmittedAtMicros: emittedAt, CatalogVersion: 1, OriginShardID: shard, Columns: []byte{1}, CausedBy: ev.causedBy})
+		payload, err := keyspace.EncodeOutboxPayload(keyspace.OutboxPayload{EventID: ev.id, EmittedAtMicros: ids.EpochMicros(emittedAt), CatalogVersion: 1, OriginShardID: ids.ShardID(shard), Columns: []byte{1}, CausedBy: ev.causedBy})
 		if err != nil {
 			h.t.Fatal(err)
 		}
 		muts = append(muts,
-			logentry.TablePut{Key: h.must(keyspace.OutboxEntryKey(g, ev.pos)), Value: keyspace.EncodeOutboxEntry(keyspace.OutboxEntry{EmitHour: hour, EmittedAtMicros: at, EventID: ev.id, RetainedSize: 10})},
+			logentry.TablePut{Key: h.must(keyspace.OutboxEntryKey(g, ev.pos)), Value: keyspace.EncodeOutboxEntry(keyspace.OutboxEntry{EmitHour: hour, EmittedAtMicros: ids.EpochMicros(at), EventID: ev.id, RetainedSize: 10})},
 			logentry.TablePut{Key: h.must(keyspace.OutboxPayloadKey(hour, g, ev.pos)), Value: payload},
 		)
 		evs = append(evs, ev)
 	}
 	if _, ok := h.groups[g]; !ok {
 		h.groups[g] = at
-		muts = append(muts, logentry.TablePut{Key: h.must(keyspace.OutboxGroupAgeKey(at, g))})
+		muts = append(muts, logentry.TablePut{Key: h.must(keyspace.OutboxGroupAgeKey(ids.EpochMicros(at), g))})
 	}
 	h.emitted[g.Src] = append(h.emitted[g.Src], hour)
 	return evs, muts
@@ -162,7 +163,7 @@ func (h *obHistory) deliverAt(shard string, at int64, evs ...*obEvent) {
 	for _, ev := range evs {
 		muts = append(muts,
 			h.appendMut(at, ev),
-			logentry.TablePut{Key: h.must(keyspace.InboxDedupEventKey(ev.g.Dst, ev.id)), Value: keyspace.EncodeDedupCommittedAt(at)},
+			logentry.TablePut{Key: h.must(keyspace.InboxDedupEventKey(ev.g.Dst, ev.id)), Value: keyspace.EncodeDedupCommittedAt(ids.EpochMicros(at))},
 		)
 		ev.storedAt = at
 	}
@@ -179,7 +180,7 @@ func (h *obHistory) appendMut(at int64, ev *obEvent) logentry.StreamAppend {
 		se.CausedBy = nil
 	}
 	if id, ok := ev.g.Dst.ID(); ok {
-		se.HasTenant, se.TenantTypeID, se.Tenant = true, ev.g.Dst.TypeID(), id
+		se.HasTenant, se.TenantTypeID, se.Tenant = true, uint64(ev.g.Dst.TypeID()), id
 	}
 	data, err := logentry.EncodeStreamEvent(se)
 	if err != nil {
@@ -197,17 +198,17 @@ func (h *obHistory) ack(shard string, dst keyspace.Tenant, stored []*obEvent, no
 func (h *obHistory) ackAt(shard string, at int64, dst keyspace.Tenant, stored []*obEvent, notStored ...*obEvent) {
 	h.t.Helper()
 	var (
-		muts []logentry.Mutation
-		ids  [][16]byte
+		muts   []logentry.Mutation
+		idList [][16]byte
 	)
 	for _, ev := range slices.Concat(stored, notStored) {
 		muts = append(muts, logentry.TableDelete{Key: h.must(keyspace.OutboxEntryKey(ev.g, ev.pos))})
 	}
 	for _, ev := range stored {
-		ids = append(ids, ev.id)
+		idList = append(idList, ev.id)
 	}
-	if len(ids) > 0 {
-		v, err := keyspace.EncodeOutboxRetire(keyspace.OutboxRetire{AckTimeMicros: at, EventIDs: ids})
+	if len(idList) > 0 {
+		v, err := keyspace.EncodeOutboxRetire(keyspace.OutboxRetire{AckTimeMicros: ids.EpochMicros(at), EventIDs: idList})
 		if err != nil {
 			h.t.Fatal(err)
 		}
@@ -228,7 +229,7 @@ func (h *obHistory) retire(shard string, dst keyspace.Tenant, evs ...*obEvent) {
 	for _, ev := range evs {
 		muts = append(muts,
 			logentry.TableDelete{Key: h.must(keyspace.InboxDedupEventKey(dst, ev.id))},
-			logentry.TablePut{Key: h.must(keyspace.RetiredDedupKey(hour, dst, ev.id)), Value: keyspace.EncodeDedupCommittedAt(ev.storedAt)},
+			logentry.TablePut{Key: h.must(keyspace.RetiredDedupKey(hour, dst, ev.id)), Value: keyspace.EncodeDedupCommittedAt(ids.EpochMicros(ev.storedAt))},
 		)
 	}
 	h.retired[shard] = append(h.retired[shard], hour)
@@ -289,7 +290,7 @@ func (h *obHistory) purgeMuts(shard string, tenant keyspace.Tenant, omit string)
 		}
 		for g, at := range h.groups {
 			if g.Src == tenant {
-				muts = append(muts, logentry.TableDelete{Key: h.must(keyspace.OutboxGroupAgeKey(at, g))})
+				muts = append(muts, logentry.TableDelete{Key: h.must(keyspace.OutboxGroupAgeKey(ids.EpochMicros(at), g))})
 				delete(h.groups, g)
 			}
 		}
@@ -311,7 +312,7 @@ func (h *obHistory) fenceAt(shard string, at int64, tenant keyspace.Tenant, fenc
 		h.commitAt(shard, at, []logentry.Mutation{logentry.TableDelete{Key: key}})
 		return
 	}
-	h.commitAt(shard, at, []logentry.Mutation{logentry.TablePut{Key: key, Value: keyspace.EncodeTenantFence(keyspace.TenantFence{FenceID: [16]byte{1}, FencedAtMicros: at})}})
+	h.commitAt(shard, at, []logentry.Mutation{logentry.TablePut{Key: key, Value: keyspace.EncodeTenantFence(keyspace.TenantFence{FenceID: [16]byte{1}, FencedAtMicros: ids.EpochMicros(at)})}})
 }
 
 // pause commits on Meta the state of the outbox paused.
@@ -321,7 +322,7 @@ func (h *obHistory) pause(paused bool) {
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	h.commit(shardmap.MetaID, []logentry.Mutation{logentry.TablePut{Key: keyspace.ControlStateKey(), Value: v}})
+	h.commit(string(shardmap.MetaID), []logentry.Mutation{logentry.TablePut{Key: keyspace.ControlStateKey(), Value: v}})
 }
 
 // outboxHistory writes a run of the outbox on three Data Shards that keeps
@@ -342,7 +343,7 @@ func outboxHistory(t *testing.T, defect string) []history.Violation {
 		h.sweep(obShardA, h.hour())
 	}
 	eg := h.emit(obShardA, gAG, 1)[0]
-	eG := h.emit(shardmap.GlobalID, gGB, 1)[0]
+	eG := h.emit(string(shardmap.GlobalID), gGB, 1)[0]
 
 	h.pause(true)
 	e4 := h.emit(obShardA, gAB, 1)[0]
@@ -371,7 +372,7 @@ func outboxHistory(t *testing.T, defect string) []history.Violation {
 	if defect == "duplicate" {
 		h.deliver(obShardB, e1)
 	}
-	h.deliver(shardmap.GlobalID, eg)
+	h.deliver(string(shardmap.GlobalID), eg)
 	h.deliver(obShardB, eG)
 	if defect != "paused" {
 		h.deliver(obShardB, e4)
@@ -402,7 +403,7 @@ func outboxHistory(t *testing.T, defect string) []history.Violation {
 		h.ack(obShardA, obB, []*obEvent{e1, e2, e3, e4, e5})
 	}
 	h.ack(obShardA, obG, []*obEvent{eg})
-	h.ack(shardmap.GlobalID, obB, []*obEvent{eG})
+	h.ack(string(shardmap.GlobalID), obB, []*obEvent{eG})
 	switch defect {
 	case "retireEarly":
 		h.retire(obShardB, obB, e2, e3, e4, e5, eG)
@@ -413,7 +414,7 @@ func outboxHistory(t *testing.T, defect string) []history.Violation {
 	default:
 		h.retire(obShardB, obB, e1, e2, e3, e4, e5, eG)
 	}
-	h.retire(shardmap.GlobalID, obG, eg)
+	h.retire(string(shardmap.GlobalID), obG, eg)
 	if defect == "retiredEarlyDelete" {
 		h.sweepRetired(obShardB)
 	}
@@ -446,7 +447,7 @@ func outboxHistory(t *testing.T, defect string) []history.Violation {
 	}
 	// The target of e9 is dropped.
 	e9 := h.emit(obShardA, keyspace.OutboxGroup{Src: obA, Dst: obB, Target: 300}, 1)[0]
-	h.commit(shardmap.MetaID, []logentry.Mutation{logentry.TableDelete{Key: catalog.DescriptorKey(300)}})
+	h.commit(string(shardmap.MetaID), []logentry.Mutation{logentry.TableDelete{Key: catalog.DescriptorKey(300)}})
 	h.discard(obShardA, e9)
 	// A cutoff of DROP OUTBOX TO b drops e10, which the ack removes as not
 	// stored.
@@ -458,11 +459,11 @@ func outboxHistory(t *testing.T, defect string) []history.Violation {
 	h.at += 4 * keyspace.MicrosPerHour
 	h.sweep(obShardA, uint64(obStart)/keyspace.MicrosPerHour)
 	if defect != "sweepOmitted" {
-		h.sweep(shardmap.GlobalID, uint64(obStart)/keyspace.MicrosPerHour)
+		h.sweep(string(shardmap.GlobalID), uint64(obStart)/keyspace.MicrosPerHour)
 	}
 	h.sweepRetired(obShardB)
 	if defect != "retiredSweepOmitted" {
-		h.sweepRetired(shardmap.GlobalID)
+		h.sweepRetired(string(shardmap.GlobalID))
 	}
 
 	e11 := h.emit(obShardA, gAB, 1)[0]
@@ -609,7 +610,7 @@ func TestTheChecksOfTheOutboxAllowADiscardOfADroppedTargetByTheCommitTimes(t *te
 			ev := h.emit(obShardA, keyspace.OutboxGroup{Src: obA, Dst: obB, Target: 300}, 1)[0]
 			dropAt := h.at + 2
 			h.ackAt(obShardA, dropAt+c.after, obG, nil, ev)
-			h.commitAt(shardmap.MetaID, dropAt, []logentry.Mutation{logentry.TableDelete{Key: catalog.DescriptorKey(300)}})
+			h.commitAt(string(shardmap.MetaID), dropAt, []logentry.Mutation{logentry.TableDelete{Key: catalog.DescriptorKey(300)}})
 			obWant(t, h.c.finish(), c.invariant, "the event is lost")
 		})
 	}
@@ -663,7 +664,7 @@ func TestTheChecksOfTheOutboxReportAnAppendOfAnEventWithoutItsRecord(t *testing.
 		at := h.at + 1
 		h.commitAt(obShardB, at, []logentry.Mutation{
 			h.appendMut(at, ev), h.appendMut(at, ev),
-			logentry.TablePut{Key: h.must(keyspace.InboxDedupEventKey(g.Dst, ev.id)), Value: keyspace.EncodeDedupCommittedAt(at)},
+			logentry.TablePut{Key: h.must(keyspace.InboxDedupEventKey(g.Dst, ev.id)), Value: keyspace.EncodeDedupCommittedAt(ids.EpochMicros(at))},
 		})
 		obWant(t, h.c.finish(), "EV-11", "of EMIT ASYNC INTO twice")
 	})
@@ -792,11 +793,11 @@ func storeOf(t *testing.T, e logentry.StreamEvent, record bool) streamCommit {
 	t.Helper()
 	cm := streamCommit{op: -1, shard: "shard_2", events: []streamEventOf{{keepID, e}}}
 	if record {
-		key, err := keyspace.InboxDedupEventKey(keyspace.ForTenant(sqlmodel.TenantType, tenantB), e.EventID)
+		key, err := keyspace.InboxDedupEventKey(keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tenantB), e.EventID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		cm.outbox = []logentry.Mutation{logentry.TablePut{Key: key, Value: keyspace.EncodeDedupCommittedAt(e.VisibleAt)}}
+		cm.outbox = []logentry.Mutation{logentry.TablePut{Key: key, Value: keyspace.EncodeDedupCommittedAt(ids.EpochMicros(e.VisibleAt))}}
 	}
 	return cm
 }

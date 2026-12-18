@@ -14,19 +14,21 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // outboxEnv is an Adjudicator of one shard, over a journal and a state in
 // memory, that sends and receives the events of EMIT ASYNC INTO.
 type outboxEnv struct {
 	*streamEnv
-	shard string
-	epoch uint64
-	ids   uint64
+	shard  string
+	epoch  uint64
+	idList uint64
 }
 
 func newOutboxEnv(shard string, cacheBytes int64) *outboxEnv {
@@ -34,7 +36,7 @@ func newOutboxEnv(shard string, cacheBytes int64) *outboxEnv {
 	e := &outboxEnv{streamEnv: &streamEnv{j: j, cs: newChunkStore(j), clk: &streamClock{now: t0}}, shard: shard, epoch: 1}
 	e.a = Start(Config{
 		Journal: j, Clock: e.clk, ReadChunk: e.cs.read, ReadState: e.cs.readState, MaxStreamCacheBytes: cacheBytes,
-		ShardID: shard, ShardMapEpoch: func() uint64 { return e.epoch },
+		ShardID: ids.ShardID(shard), ShardMapEpoch: func() ids.ShardMapEpoch { return ids.ShardMapEpoch(e.epoch) },
 	})
 	return e
 }
@@ -56,7 +58,7 @@ func (e *outboxEnv) restart(t *testing.T, cacheBytes int64) {
 	}
 	e.a = Start(Config{
 		Journal: e.j, Clock: e.clk, ReadChunk: e.cs.read, ReadState: e.cs.readState, MaxStreamCacheBytes: cacheBytes,
-		Floor: e.j.last, LeaderTime: at, ShardID: e.shard, ShardMapEpoch: func() uint64 { return e.epoch },
+		Floor: e.j.last, LeaderTime: at, ShardID: ids.ShardID(e.shard), ShardMapEpoch: func() ids.ShardMapEpoch { return ids.ShardMapEpoch(e.epoch) },
 	})
 }
 
@@ -83,10 +85,10 @@ func (e *outboxEnv) must(t *testing.T, src keyspace.Tenant, floor time.Time, ops
 // emitTo returns an OutboxEmit of a new event to the receiver dst and the
 // target, whose typed columns have size bytes.
 func (e *outboxEnv) emitTo(dst keyspace.Tenant, target uint64, size int) commitrequest.OutboxEmit {
-	e.ids++
-	id := emitID(e.ids)
+	e.idList++
+	id := emitID(e.idList)
 	id[1] = byte(len(e.shard))
-	return commitrequest.OutboxEmit{Dst: dst, Target: target, TargetKind: keyspace.OutboxTargetStream, TargetSchema: "app", TargetName: "s",
+	return commitrequest.OutboxEmit{Dst: dst, Target: ids.ObjectID(target), TargetKind: keyspace.OutboxTargetStream, TargetSchema: "app", TargetName: "s",
 		Payload: keyspace.OutboxPayload{EventID: id, CatalogVersion: 1, Columns: bytes.Repeat([]byte{'c'}, size)}}
 }
 
@@ -308,7 +310,7 @@ func deliverOf(t *testing.T, s *outboxEnv, g keyspace.OutboxGroup, n int, lim co
 		}
 		id, has := g.Dst.ID()
 		d.Events = append(d.Events, commitrequest.OutboxDeliverEvent{Pos: h.pos, OriginShardID: p.OriginShardID, Event: logentry.StreamEvent{
-			EventID: p.EventID, EmittedAt: p.EmittedAtMicros, HasTenant: has, TenantTypeID: g.Dst.TypeID(), Tenant: id, Payload: p.Columns,
+			EventID: p.EventID, EmittedAt: int64(p.EmittedAtMicros), HasTenant: has, TenantTypeID: uint64(g.Dst.TypeID()), Tenant: id, Payload: p.Columns,
 		}})
 	}
 	return d
@@ -323,7 +325,7 @@ func ackOf(d commitrequest.OutboxDeliver, ans Answer) commitrequest.OutboxAck {
 		if k == commitrequest.OutboxDeferredAfterPrefix {
 			break
 		}
-		hour, _ := keyspace.OutboxHour(e.Event.EmittedAt)
+		hour, _ := keyspace.OutboxHour(ids.EpochMicros(e.Event.EmittedAt))
 		a.Events = append(a.Events, commitrequest.OutboxAckEvent{Pos: e.Pos, EmitHour: hour, EventID: e.Event.EventID, Stored: k == commitrequest.OutboxStored || k == commitrequest.OutboxDuplicate})
 	}
 	return a
@@ -387,29 +389,29 @@ func TestOutboxTimesFollowEachOtherUnderFrozenClocks(t *testing.T) {
 	if held := checkOutbox(t, snd.state()); len(held) != 0 {
 		t.Fatalf("the outbox holds %+v after the ack of every event", held)
 	}
-	ids := pendingRetire(t, snd.state())
-	if len(ids) != 2 || ids[0] != d.Events[0].Event.EventID {
-		t.Fatalf("the sender keeps %x to retire, want the two stored events", ids)
+	idList := pendingRetire(t, snd.state())
+	if len(idList) != 2 || idList[0] != d.Events[0].Event.EventID {
+		t.Fatalf("the sender keeps %x to retire, want the two stored events", idList)
 	}
-	ret := rcv.must(t, global, t4, commitrequest.OutboxRetireDedup{Dst: shopT, EventIDs: ids})
+	ret := rcv.must(t, global, t4, commitrequest.OutboxRetireDedup{Dst: shopT, EventIDs: idList})
 	if t5 := ret.CommitTime; t5.Before(t4) {
 		t.Fatalf("the retirement committed at %s, before T4 %s", t5, t4)
 	}
-	hour, _ := keyspace.OutboxHour(ret.CommitTime.UnixMicro())
-	for _, id := range ids {
+	hour, _ := keyspace.OutboxHour(ids.EpochMicros(ret.CommitTime.UnixMicro()))
+	for _, id := range idList {
 		inbox, _ := keyspace.InboxDedupEventKey(shopT, id)
 		retired, _ := keyspace.RetiredDedupKey(hour, shopT, id)
 		kv := rcv.state()
 		if _, ok := kv[string(inbox)]; ok {
 			t.Fatalf("the receiver keeps the record of %x after its retirement", id)
 		}
-		if v, ok := kv[string(retired)]; !ok || !bytes.Equal(v, keyspace.EncodeDedupCommittedAt(t3.UnixMicro())) {
+		if v, ok := kv[string(retired)]; !ok || !bytes.Equal(v, keyspace.EncodeDedupCommittedAt(ids.EpochMicros(t3.UnixMicro()))) {
 			t.Fatalf("the retired record of %x = %x, %v, want T3", id, v, ok)
 		}
 	}
 	snd.must(t, acme, time.Time{}, commitrequest.OutboxClearPendingRetire{Dst: shopT, AckLSN: uint64(ack.LSN)})
-	if ids := pendingRetire(t, snd.state()); len(ids) != 0 {
-		t.Fatalf("the sender keeps %x after the clear", ids)
+	if idList := pendingRetire(t, snd.state()); len(idList) != 0 {
+		t.Fatalf("the sender keeps %x after the clear", idList)
 	}
 	last := snd.j.last
 	snd.must(t, acme, time.Time{}, commitrequest.OutboxClearPendingRetire{Dst: shopT, AckLSN: uint64(ack.LSN)})
@@ -488,15 +490,15 @@ func TestOutboxAckAfterADropChangesNoCount(t *testing.T) {
 		t.Fatalf("the drop = %+v, want one event discarded and no more", drop)
 	}
 	before := checkOutbox(t, snd.state())
-	hour, _ := keyspace.OutboxHour(d.Events[0].Event.EmittedAt)
+	hour, _ := keyspace.OutboxHour(ids.EpochMicros(d.Events[0].Event.EmittedAt))
 	ack := commitrequest.OutboxAck{Group: g, Events: []commitrequest.OutboxAckEvent{{Pos: d.Events[0].Pos, EmitHour: hour, EventID: d.Events[0].Event.EventID, Stored: true}}}
 	snd.must(t, acme, time.Time{}, ack)
 	snd.must(t, acme, time.Time{}, ack)
 	if after := checkOutbox(t, snd.state()); !slices.Equal(before, after) || len(after) != 1 {
 		t.Fatalf("the acks after the drop left %+v, want %+v", after, before)
 	}
-	if ids := pendingRetire(t, snd.state()); len(ids) != 3 {
-		t.Fatalf("the sender keeps %d events to retire, want the dropped event and the event of each ack", len(ids))
+	if idList := pendingRetire(t, snd.state()); len(idList) != 3 {
+		t.Fatalf("the sender keeps %d events to retire, want the dropped event and the event of each ack", len(idList))
 	}
 }
 
@@ -522,9 +524,9 @@ func TestOutboxDiscardAndDropKeepTheHeadOfEachGroupToRetire(t *testing.T) {
 	if second.OutboxDiscarded != 100 || second.More {
 		t.Fatalf("the second discard = %+v, want 100 events and no more", second)
 	}
-	ids := pendingRetire(t, snd.state())
-	if len(ids) != 300 || ids[0] != ops[0].(commitrequest.OutboxEmit).Payload.EventID || ids[200] != ops[200].(commitrequest.OutboxEmit).Payload.EventID {
-		t.Fatalf("the discards keep %d events to retire, want the first 200 and then the first 100 events that each discarded", len(ids))
+	idList := pendingRetire(t, snd.state())
+	if len(idList) != 300 || idList[0] != ops[0].(commitrequest.OutboxEmit).Payload.EventID || idList[200] != ops[200].(commitrequest.OutboxEmit).Payload.EventID {
+		t.Fatalf("the discards keep %d events to retire, want the first 200 and then the first 100 events that each discarded", len(idList))
 	}
 	if held := checkOutbox(t, snd.state()); len(held) != 3 {
 		t.Fatalf("the outbox holds %d events, want the 3 of the other target", len(held))
@@ -534,9 +536,9 @@ func TestOutboxDiscardAndDropKeepTheHeadOfEachGroupToRetire(t *testing.T) {
 	if drop.OutboxDiscarded != 303 || drop.More {
 		t.Fatalf("the drop FROM = %+v, want 303 events", drop)
 	}
-	ids = pendingRetire(t, snd.state())[300:]
-	if len(ids) != 256+3 {
-		t.Fatalf("the drop keeps %d events to retire, want the first 256 of one group and the 3 of the other", len(ids))
+	idList = pendingRetire(t, snd.state())[300:]
+	if len(idList) != 256+3 {
+		t.Fatalf("the drop keeps %d events to retire, want the first 256 of one group and the 3 of the other", len(idList))
 	}
 	if held := checkOutbox(t, snd.state()); len(held) != 0 {
 		t.Fatalf("the outbox holds %d events after the drop of every event", len(held))
@@ -551,7 +553,7 @@ func TestOutboxDropFollowsItsCutoffAndTarget(t *testing.T) {
 	snd.must(t, beta, time.Time{}, snd.emitTo(shopT, outboxTarget, 64))
 	snd.epoch = 2
 	snd.must(t, acme, time.Time{}, snd.emitTo(shopT, outboxTarget, 64))
-	got := snd.must(t, global, time.Time{}, commitrequest.OutboxDrop{To: true, Tenant: shopT, HasTarget: true, Target: outboxTarget, HasCutoff: true, Cutoff: keyspace.OutboxCutoff{Epoch: 1, LSN: uint64(a.LSN) + 1}, Max: 10})
+	got := snd.must(t, global, time.Time{}, commitrequest.OutboxDrop{To: true, Tenant: shopT, Target: opt.Some[ids.ObjectID](outboxTarget), Cutoff: opt.Some(keyspace.OutboxCutoff{Epoch: 1, LSN: uint64(a.LSN) + 1}), Max: 10})
 	if got.OutboxDiscarded != 2 {
 		t.Fatalf("the drop discarded %d events, want the 2 of epoch 1 to the target", got.OutboxDiscarded)
 	}
@@ -566,7 +568,7 @@ func TestOutboxDropFollowsItsCutoffAndTarget(t *testing.T) {
 func TestOutboxCutoffMaxMergesAndMatchesTheShardOfTheEvent(t *testing.T) {
 	rcv := newOutboxEnv("shard_2", 0)
 	rec := func(target uint64, shard string, c keyspace.OutboxCutoff) {
-		rcv.must(t, global, time.Time{}, commitrequest.OutboxRecordCutoff{Dst: shopT, Target: target, OriginShardID: shard, Cutoff: c})
+		rcv.must(t, global, time.Time{}, commitrequest.OutboxRecordCutoff{Dst: shopT, Target: ids.ObjectID(target), OriginShardID: ids.ShardID(shard), Cutoff: c})
 	}
 	rec(0, "shard_1", keyspace.OutboxCutoff{Epoch: 1, LSN: 10})
 	rec(0, "shard_1", keyspace.OutboxCutoff{Epoch: 1, LSN: 5})
@@ -577,8 +579,8 @@ func TestOutboxCutoffMaxMergesAndMatchesTheShardOfTheEvent(t *testing.T) {
 	}
 	ev := func(shard string, epoch, lsn uint64, n byte) commitrequest.OutboxDeliverEvent {
 		id, _ := shopT.ID()
-		return commitrequest.OutboxDeliverEvent{Pos: keyspace.OutboxPos{OriginShardMapEpoch: epoch, SourceLSN: lsn}, OriginShardID: shard,
-			Event: logentry.StreamEvent{EventID: [16]byte{9, n}, EmittedAt: t0.UnixMicro() - 10, HasTenant: true, TenantTypeID: shopT.TypeID(), Tenant: id}}
+		return commitrequest.OutboxDeliverEvent{Pos: keyspace.OutboxPos{OriginShardMapEpoch: ids.ShardMapEpoch(epoch), SourceLSN: lsn}, OriginShardID: ids.ShardID(shard),
+			Event: logentry.StreamEvent{EventID: [16]byte{9, n}, EmittedAt: t0.UnixMicro() - 10, HasTenant: true, TenantTypeID: uint64(shopT.TypeID()), Tenant: id}}
 	}
 	d := commitrequest.OutboxDeliver{Group: keyspace.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}, Name: "app.s", Events: []commitrequest.OutboxDeliverEvent{
 		ev("shard_1", 1, 8, 1), ev("shard_2", 1, 8, 2), ev("shard_1", 1, 11, 3), ev("shard_3", 1, 99, 4), ev("shard_3", 2, 1, 5), ev("shard_3", 2, 2, 6),
@@ -602,7 +604,7 @@ func TestOutboxDeliveryWaitsWhilePausedAndFailsWhileFenced(t *testing.T) {
 	rcv.a.streams.cons.source = nil
 	id, _ := shopT.ID()
 	d := commitrequest.OutboxDeliver{Group: keyspace.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}, Name: "app.s", Events: []commitrequest.OutboxDeliverEvent{{
-		OriginShardID: "shard_1", Event: logentry.StreamEvent{EventID: [16]byte{1}, EmittedAt: t0.UnixMicro() - 1, HasTenant: true, TenantTypeID: shopT.TypeID(), Tenant: id},
+		OriginShardID: "shard_1", Event: logentry.StreamEvent{EventID: [16]byte{1}, EmittedAt: t0.UnixMicro() - 1, HasTenant: true, TenantTypeID: uint64(shopT.TypeID()), Tenant: id},
 	}}}
 	last := rcv.j.last
 	got := rcv.must(t, global, time.Time{}, d)
@@ -623,7 +625,7 @@ func TestOutboxDeliveryWaitsWhilePausedAndFailsWhileFenced(t *testing.T) {
 func TestOutboxDeliveryStoresTheFittingPrefixOnly(t *testing.T) {
 	for _, dropOldest := range []bool{false, true} {
 		t.Run(fmt.Sprintf("drop_oldest=%v", dropOldest), func(t *testing.T) {
-			lim := commitrequest.StreamLimits{HasMaxSize: true, MaxSize: 400, DropOldest: dropOldest}
+			lim := commitrequest.StreamLimits{MaxSize: opt.Some[uint64](400), DropOldest: dropOldest}
 			visible, big := 100, 150
 			if dropOldest {
 				visible, big = 200, 320
@@ -631,17 +633,17 @@ func TestOutboxDeliveryStoresTheFittingPrefixOnly(t *testing.T) {
 			setup := func() *outboxEnv {
 				rcv := newOutboxEnv("shard_2", 0)
 				old := rcv.emit(outboxTarget, "shop-1", 100, lim)
-				old.Event.TenantTypeID = shopT.TypeID()
+				old.Event.TenantTypeID = uint64(shopT.TypeID())
 				rcv.mustCommit(t, at(old, t0.UnixMicro()+int64(time.Hour/time.Microsecond), 1))
 				e := rcv.emit(outboxTarget, "shop-1", visible, lim)
-				e.Event.TenantTypeID = shopT.TypeID()
+				e.Event.TenantTypeID = uint64(shopT.TypeID())
 				rcv.mustCommit(t, e)
 				return rcv
 			}
 			id, _ := shopT.ID()
 			ev := func(n byte, size int) commitrequest.OutboxDeliverEvent {
 				return commitrequest.OutboxDeliverEvent{Pos: keyspace.OutboxPos{SourceLSN: uint64(n)}, OriginShardID: "shard_1", Event: logentry.StreamEvent{
-					EventID: [16]byte{7, n}, EmittedAt: t0.UnixMicro() - 1, HasTenant: true, TenantTypeID: shopT.TypeID(), Tenant: id, Payload: bytes.Repeat([]byte{'x'}, size),
+					EventID: [16]byte{7, n}, EmittedAt: t0.UnixMicro() - 1, HasTenant: true, TenantTypeID: uint64(shopT.TypeID()), Tenant: id, Payload: bytes.Repeat([]byte{'x'}, size),
 				}}
 			}
 			fit := []commitrequest.OutboxDeliverEvent{ev(1, 100), ev(2, 80)}
@@ -775,7 +777,7 @@ func TestOutboxSweepRemovesTheHoursThatNoEventNeeds(t *testing.T) {
 		}
 		return n
 	}
-	h0, _ := keyspace.OutboxHour(t0.UnixMicro())
+	h0, _ := keyspace.OutboxHour(ids.EpochMicros(t0.UnixMicro()))
 	deliverAck := func(g keyspace.OutboxGroup, n int) {
 		d := deliverOf(t, snd, g, n, commitrequest.StreamLimits{})
 		got := rcv.must(t, global, floorOf(d), d)
@@ -802,10 +804,10 @@ func TestOutboxSweepRemovesTheHoursThatNoEventNeeds(t *testing.T) {
 		}
 	}
 
-	ids := pendingRetire(t, snd.state())
+	idList := pendingRetire(t, snd.state())
 	rcv.clk.now = snd.clk.now
-	ret := rcv.must(t, global, time.Time{}, commitrequest.OutboxRetireDedup{Dst: shopT, EventIDs: ids})
-	retiredAt, _ := keyspace.OutboxHour(ret.CommitTime.UnixMicro())
+	ret := rcv.must(t, global, time.Time{}, commitrequest.OutboxRetireDedup{Dst: shopT, EventIDs: idList})
+	retiredAt, _ := keyspace.OutboxHour(ids.EpochMicros(ret.CommitTime.UnixMicro()))
 	retired := func() int {
 		n := 0
 		for k := range rcv.state() {
@@ -815,12 +817,12 @@ func TestOutboxSweepRemovesTheHoursThatNoEventNeeds(t *testing.T) {
 		}
 		return n
 	}
-	if n := retired(); n != len(ids) {
-		t.Fatalf("the receiver has %d retired records, want %d", n, len(ids))
+	if n := retired(); n != len(idList) {
+		t.Fatalf("the receiver has %d retired records, want %d", n, len(idList))
 	}
 	rcv.clk.add(2 * time.Hour)
 	rcv.must(t, global, time.Time{}, commitrequest.OutboxSweep{})
-	if n := retired(); n != len(ids) {
+	if n := retired(); n != len(idList) {
 		t.Fatalf("a sweep 2 hours after the retirement in the hour %d left %d records, want them all", retiredAt, n)
 	}
 	rcv.clk.add(time.Hour)
@@ -858,16 +860,16 @@ func TestOutboxRandomRequestsKeepTheStateAndDoNotDependOnTheCache(t *testing.T) 
 						rcv.restart(t, cacheBytes)
 					}
 					src := srcs[rng.IntN(2)]
-					g := keyspace.OutboxGroup{Src: src, Dst: dsts[rng.IntN(2)], Target: outboxTarget + uint64(rng.IntN(2))}
+					g := keyspace.OutboxGroup{Src: src, Dst: dsts[rng.IntN(2)], Target: ids.ObjectID(outboxTarget + uint64(rng.IntN(2)))}
 					switch k := rng.IntN(10); {
 					case k < 4:
 						var ops []commitrequest.StreamOp
 						for range 1 + rng.IntN(4) {
-							ops = append(ops, snd.emitTo(g.Dst, g.Target, 1+rng.IntN(200)))
+							ops = append(ops, snd.emitTo(g.Dst, uint64(g.Target), 1+rng.IntN(200)))
 						}
 						snd.must(t, src, time.Time{}, ops...)
 					case k < 7:
-						d := deliverOf(t, snd, g, 1+rng.IntN(5), commitrequest.StreamLimits{HasMaxSize: true, MaxSize: 2000, DropOldest: rng.IntN(2) == 0})
+						d := deliverOf(t, snd, g, 1+rng.IntN(5), commitrequest.StreamLimits{MaxSize: opt.Some[uint64](2000), DropOldest: rng.IntN(2) == 0})
 						if len(d.Events) == 0 {
 							continue
 						}
@@ -883,8 +885,8 @@ func TestOutboxRandomRequestsKeepTheStateAndDoNotDependOnTheCache(t *testing.T) 
 						ans := snd.must(t, global, time.Time{}, commitrequest.OutboxDiscard{Group: g, Cause: "target_dropped", Max: 1 + rng.IntN(3)})
 						log = append(log, fmt.Sprint("discard ", ans.OutboxDiscarded))
 					case k < 9:
-						if ids := pendingRetire(t, snd.state()); len(ids) > 0 {
-							rcv.must(t, global, time.Time{}, commitrequest.OutboxRetireDedup{Dst: shopT, EventIDs: ids[:min(len(ids), commitrequest.MaxOutboxEvents)]})
+						if idList := pendingRetire(t, snd.state()); len(idList) > 0 {
+							rcv.must(t, global, time.Time{}, commitrequest.OutboxRetireDedup{Dst: shopT, EventIDs: idList[:min(len(idList), commitrequest.MaxOutboxEvents)]})
 						}
 					default:
 						snd.clk.add(time.Duration(rng.IntN(5)) * time.Hour)
@@ -917,7 +919,7 @@ func TestOutboxEmitWritesNoMoreThanItsBound(t *testing.T) {
 	for _, src := range []keyspace.Tenant{long, global} {
 		snd := newOutboxEnv("shard_1", 0)
 		e := snd.emitTo(long, outboxTarget, 300)
-		e.Payload.HasOrderingKey, e.Payload.OrderingKey = true, longKey('o')
+		e.Payload.OrderingKey = opt.Some(longKey('o'))
 		e.Payload.Headers = []keyspace.OutboxHeader{{Name: "a", Value: "b"}}
 		for range 2 {
 			ans := snd.must(t, src, time.Time{}, e, e)
@@ -938,14 +940,14 @@ func TestOutboxEmitWritesNoMoreThanItsBound(t *testing.T) {
 func TestOutboxDeliveryToAQueue(t *testing.T) {
 	q := Consumer{
 		ID: outboxTarget, Stream: outboxTarget, Start: ConsumerStartLatest, IsQueue: true, Name: "app.q",
-		Limits:      commitrequest.StreamLimits{HasMaxSizePerTenant: true, MaxSizePerTenant: 200, IsQueue: true},
-		MaxInflight: 4, MaxInflightPerTenant: 4, AckWaitMicros: time.Hour.Microseconds(), MaxDeliver: 5, MaxDefer: 3, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 8_000_000,
+		Limits:      commitrequest.StreamLimits{MaxSizePerTenant: opt.Some[uint64](200), IsQueue: true},
+		MaxInflight: 4, MaxInflightPerTenant: 4, AckWaitMicros: ids.DurationMicros(time.Hour.Microseconds()), MaxDeliver: 5, MaxDefer: 3, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 8_000_000,
 	}
 	e := newConsumerEnv(newTestSet().add(q))
 	id, _ := shopT.ID()
 	ev := func(n byte, size int) commitrequest.OutboxDeliverEvent {
 		return commitrequest.OutboxDeliverEvent{Pos: keyspace.OutboxPos{SourceLSN: uint64(n)}, OriginShardID: "shard_1", Event: logentry.StreamEvent{
-			EventID: [16]byte{5, n}, EmittedAt: t0.UnixMicro() - 7, HasTenant: true, TenantTypeID: shopT.TypeID(), Tenant: id, Payload: bytes.Repeat([]byte{'q'}, size),
+			EventID: [16]byte{5, n}, EmittedAt: t0.UnixMicro() - 7, HasTenant: true, TenantTypeID: uint64(shopT.TypeID()), Tenant: id, Payload: bytes.Repeat([]byte{'q'}, size),
 		}}
 	}
 	ans, err := e.a.Commit(t.Context(), Request{Snapshot: e.j.last, StreamOps: []commitrequest.StreamOp{commitrequest.OutboxDeliver{
@@ -959,7 +961,7 @@ func TestOutboxDeliveryToAQueue(t *testing.T) {
 		t.Fatalf("the delivery to the Queue decided %+v, want two stored and one that waits", o)
 	}
 	got := e.deliver(t, q, 4)
-	if len(got) != 2 || got[0].EmittedAt != t0.UnixMicro()-7 || got[0].EventID != [16]byte{5, 1} {
+	if len(got) != 2 || got[0].EmittedAt != ids.EpochMicros(t0.UnixMicro()-7) || got[0].EventID != [16]byte{5, 1} {
 		t.Fatalf("the Queue delivered %+v, want the two stored events with the emitted_at of the sender", got)
 	}
 }
@@ -975,10 +977,10 @@ func TestOutboxHeldDeliveryCommitsNothing(t *testing.T) {
 				rcv := newOutboxEnv("shard_2", 0)
 				var lim commitrequest.StreamLimits
 				if due == "expiry" {
-					lim = commitrequest.StreamLimits{HasMaxAge: true, MaxAgeMicros: (10 * time.Second).Microseconds()}
+					lim = commitrequest.StreamLimits{MaxAge: opt.Some[ids.DurationMicros](ids.DurationMicros((10 * time.Second).Microseconds()))}
 				}
 				e := rcv.emit(outboxTarget, "shop-1", 100, lim)
-				e.Event.TenantTypeID = shopT.TypeID()
+				e.Event.TenantTypeID = uint64(shopT.TypeID())
 				if due == "promotion" {
 					e = at(e, t0.Add(10*time.Second).UnixMicro(), 1)
 				}
@@ -994,7 +996,7 @@ func TestOutboxHeldDeliveryCommitsNothing(t *testing.T) {
 				}
 				id, _ := shopT.ID()
 				d := commitrequest.OutboxDeliver{Group: keyspace.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}, Name: "app.s", Limits: lim, Events: []commitrequest.OutboxDeliverEvent{{
-					OriginShardID: "shard_1", Event: logentry.StreamEvent{EventID: [16]byte{1}, EmittedAt: rcv.clk.now.UnixMicro() - 1, HasTenant: true, TenantTypeID: shopT.TypeID(), Tenant: id},
+					OriginShardID: "shard_1", Event: logentry.StreamEvent{EventID: [16]byte{1}, EmittedAt: rcv.clk.now.UnixMicro() - 1, HasTenant: true, TenantTypeID: uint64(shopT.TypeID()), Tenant: id},
 				}}}
 				last, before := rcv.j.last, rcv.allKeys()
 				got, err := rcv.do(t, global, time.Time{}, d)
@@ -1023,15 +1025,15 @@ func TestOutboxDeliveryFindsTheRetiredRecordsThatTheSweepLeft(t *testing.T) {
 	d := deliverOf(t, snd, g, 2, commitrequest.StreamLimits{})
 	first := rcv.must(t, global, floorOf(d), d)
 	ack := snd.must(t, acme, first.CommitTime.Add(time.Microsecond), ackOf(d, first))
-	ids := pendingRetire(t, snd.state())
-	if len(ids) != 2 {
-		t.Fatalf("the ack kept %d events to retire, want 2", len(ids))
+	idList := pendingRetire(t, snd.state())
+	if len(idList) != 2 {
+		t.Fatalf("the ack kept %d events to retire, want 2", len(idList))
 	}
 	// The two records go to two hours, which the delivery finds one after
 	// the other.
-	rcv.must(t, global, ack.CommitTime, commitrequest.OutboxRetireDedup{Dst: shopT, EventIDs: ids[:1]})
+	rcv.must(t, global, ack.CommitTime, commitrequest.OutboxRetireDedup{Dst: shopT, EventIDs: idList[:1]})
 	rcv.clk.add(time.Hour)
-	rcv.must(t, global, time.Time{}, commitrequest.OutboxRetireDedup{Dst: shopT, EventIDs: ids[1:]})
+	rcv.must(t, global, time.Time{}, commitrequest.OutboxRetireDedup{Dst: shopT, EventIDs: idList[1:]})
 	for _, later := range []time.Duration{4 * time.Hour, 30 * time.Hour} {
 		rcv.clk.add(later)
 		again := rcv.must(t, global, time.Time{}, d)
@@ -1083,7 +1085,7 @@ func TestOutboxSweepRemovesTheEmptyHoursBeforeThePartialHours(t *testing.T) {
 		emits = append(emits, snd.emitTo(shopT, target, 64), snd.emitTo(shopT, target, 64))
 	}
 	snd.must(t, acme, time.Time{}, emits...)
-	h1, _ := keyspace.OutboxHour(snd.clk.now.UnixMicro())
+	h1, _ := keyspace.OutboxHour(ids.EpochMicros(snd.clk.now.UnixMicro()))
 	snd.clk.add(time.Hour)
 	gB := keyspace.OutboxGroup{Src: beta, Dst: shopT, Target: 1}
 	var later []commitrequest.StreamOp
@@ -1097,11 +1099,11 @@ func TestOutboxSweepRemovesTheEmptyHoursBeforeThePartialHours(t *testing.T) {
 		snd.must(t, g.Src, got.CommitTime.Add(time.Microsecond), ackOf(d, got))
 	}
 	deliverAck(gB, 10)
-	for target := uint64(1); target <= groups; target++ {
-		deliverAck(keyspace.OutboxGroup{Src: acme, Dst: shopT, Target: target}, 1)
+	for target := 1; target <= groups; target++ {
+		deliverAck(keyspace.OutboxGroup{Src: acme, Dst: shopT, Target: ids.ObjectID(target)}, 1)
 	}
 	snd.clk.add(19 * time.Hour)
-	if now, _ := keyspace.OutboxHour(snd.clk.now.UnixMicro()); now != h1+commitrequest.OutboxPartialSweepHours {
+	if now, _ := keyspace.OutboxHour(ids.EpochMicros(snd.clk.now.UnixMicro())); now != h1+commitrequest.OutboxPartialSweepHours {
 		t.Fatalf("the sweep runs in the hour %d, want %d", now, h1+commitrequest.OutboxPartialSweepHours)
 	}
 	for i := range 2 {
@@ -1170,8 +1172,8 @@ func TestOutboxDeliveryReadsTheOldRetiredHoursInOneScan(t *testing.T) {
 	d := deliverOf(t, snd, g, 4, commitrequest.StreamLimits{})
 	first := rcv.must(t, global, floorOf(d), d)
 	ack := snd.must(t, acme, first.CommitTime.Add(time.Microsecond), ackOf(d, first))
-	ids := pendingRetire(t, snd.state())
-	for i, id := range ids {
+	idList := pendingRetire(t, snd.state())
+	for i, id := range idList {
 		floor := time.Time{}
 		if i == 0 {
 			floor = ack.CommitTime
@@ -1275,11 +1277,11 @@ func TestOutboxCutoffOfEveryTargetCompactsTheCoveredCutoffs(t *testing.T) {
 	}
 	model := map[cutoffKey]uint64{}
 	rec := func(target uint64, shard string, lsn uint64) {
-		rcv.must(t, global, time.Time{}, commitrequest.OutboxRecordCutoff{Dst: shopT, Target: target, OriginShardID: shard, Cutoff: keyspace.OutboxCutoff{Epoch: 1, LSN: lsn}})
+		rcv.must(t, global, time.Time{}, commitrequest.OutboxRecordCutoff{Dst: shopT, Target: ids.ObjectID(target), OriginShardID: ids.ShardID(shard), Cutoff: keyspace.OutboxCutoff{Epoch: 1, LSN: lsn}})
 		model[cutoffKey{target, shard}] = max(model[cutoffKey{target, shard}], lsn)
 	}
 	has := func(target uint64, shard string) bool {
-		key, _ := keyspace.InboxDedupCutoffKey(shopT, target, shard)
+		key, _ := keyspace.InboxDedupCutoffKey(shopT, ids.ObjectID(target), ids.ShardID(shard))
 		_, ok := rcv.state()[string(key)]
 		return ok
 	}
@@ -1298,8 +1300,8 @@ func TestOutboxCutoffOfEveryTargetCompactsTheCoveredCutoffs(t *testing.T) {
 			var evs []commitrequest.OutboxDeliverEvent
 			var want []commitrequest.OutboxDeliverKind
 			for i, p := range positions {
-				evs = append(evs, commitrequest.OutboxDeliverEvent{Pos: keyspace.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: p.lsn}, OriginShardID: p.shard,
-					Event: logentry.StreamEvent{EventID: [16]byte{8, batch, byte(ti), byte(i)}, EmittedAt: t0.UnixMicro() - 10, HasTenant: true, TenantTypeID: shopT.TypeID(), Tenant: id}})
+				evs = append(evs, commitrequest.OutboxDeliverEvent{Pos: keyspace.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: p.lsn}, OriginShardID: ids.ShardID(p.shard),
+					Event: logentry.StreamEvent{EventID: [16]byte{8, batch, byte(ti), byte(i)}, EmittedAt: t0.UnixMicro() - 10, HasTenant: true, TenantTypeID: uint64(shopT.TypeID()), Tenant: id}})
 				k := commitrequest.OutboxStored
 				if all, ok := model[cutoffKey{0, p.shard}]; ok && p.lsn <= all {
 					k = commitrequest.OutboxCutoffDropped
@@ -1309,7 +1311,7 @@ func TestOutboxCutoffOfEveryTargetCompactsTheCoveredCutoffs(t *testing.T) {
 				}
 				want = append(want, k)
 			}
-			d := commitrequest.OutboxDeliver{Group: keyspace.OutboxGroup{Src: acme, Dst: shopT, Target: target}, Name: "app.s", Events: evs}
+			d := commitrequest.OutboxDeliver{Group: keyspace.OutboxGroup{Src: acme, Dst: shopT, Target: ids.ObjectID(target)}, Name: "app.s", Events: evs}
 			var got []commitrequest.OutboxDeliverKind
 			for _, o := range rcv.must(t, global, time.Time{}, d).OutboxDeliver {
 				got = append(got, o.Kind)

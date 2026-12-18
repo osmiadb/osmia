@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
@@ -57,7 +58,7 @@ import (
 // entry (fence.go).
 func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 	if t.writes.empty() && len(t.counterOrder) == 0 && len(t.streamOps) == 0 && t.fenceTr == (commitrequest.FenceTransition{}) && t.record != nil {
-		req = commitrequest.Request{Snapshot: t.snapshot.LSN(), Reads: []commitrequest.Range{commitrequest.Point(t.record.Key)}, Catalog: t.snapshot.Catalog().Version()}
+		req = commitrequest.Request{Snapshot: t.snapshot.LSN(), Reads: []commitrequest.Range{commitrequest.Point(t.record.Key)}, BaseCatalogVersion: ids.CatalogVersion(t.snapshot.Catalog().Version())}
 		req.FencePrecondition, req.FenceTransition = t.fence, t.fenceTr
 		t.addRecord(&req)
 		t.checked, t.onlyRecord = nil, true
@@ -70,12 +71,12 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 	t.checked, t.onlyRecord = checks, false
 	reads, sharedReads := t.conflictReads()
 	req = commitrequest.Request{
-		Snapshot:          t.snapshot.LSN(),
-		Reads:             reads,
-		SharedReads:       sharedReads,
-		Catalog:           t.snapshot.Catalog().Version(),
-		FencePrecondition: t.fence,
-		FenceTransition:   t.fenceTr,
+		Snapshot:           t.snapshot.LSN(),
+		Reads:              reads,
+		SharedReads:        sharedReads,
+		BaseCatalogVersion: ids.CatalogVersion(t.snapshot.Catalog().Version()),
+		FencePrecondition:  t.fence,
+		FenceTransition:    t.fenceTr,
 	}
 	if len(sharedReads) > 0 && t.sharedSnapshot != nil {
 		req.SharedSnapshot = t.sharedSnapshot.LSN()
@@ -90,7 +91,7 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 	}
 	req.Marks = append(req.Marks, t.counterMarks()...)
 	req.CounterRaises = t.counterRaises()
-	if req.StreamOps, err = t.buildStreamOps(t.snapshot, t.Catalog(), req.Catalog, nil); err != nil {
+	if req.StreamOps, err = t.buildStreamOps(t.snapshot, t.Catalog(), logentry.LSN(req.BaseCatalogVersion), nil); err != nil {
 		return commitrequest.Request{}, nil, err
 	}
 	t.addRecord(&req)
@@ -202,7 +203,7 @@ func (t *Tx) fillStamps(next func(commitrequest.Finalized) ([]logentry.Mutation,
 // limit, BuildAgain fails, and t must not commit.
 func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, b Builder) (commitrequest.Request, error) {
 	if t.onlyRecord {
-		req.Catalog = v.Version()
+		req.BaseCatalogVersion = ids.CatalogVersion(v.Version())
 		return req, nil
 	}
 	view := s
@@ -291,7 +292,7 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, 
 		return commitrequest.Request{}, err
 	}
 	req.StreamOps = ops
-	req.Catalog = v.Version()
+	req.BaseCatalogVersion = ids.CatalogVersion(v.Version())
 	return req, nil
 }
 

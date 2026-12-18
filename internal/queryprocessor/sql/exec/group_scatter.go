@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -244,7 +245,7 @@ func (r *run) topShards(n *plan.Sort, k int64, env *bind.Env, views []ShardView,
 				return nil, err
 			}
 			id, _ := kt.Get()
-			prefix, err := keyspace.TableRowPrefix(uint64(def.ID), keyspace.ForTenant(def.TenantTypeID(), id))
+			prefix, err := keyspace.TableRowPrefix(def.ID, keyspace.ForTenant(ids.TenantTypeID(def.TenantTypeID()), id))
 			if err != nil {
 				return nil, err
 			}

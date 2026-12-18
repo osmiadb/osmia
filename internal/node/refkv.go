@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -51,7 +52,7 @@ type refKV struct {
 	// shared holds the IDs of the SHARED tables at the catalog of the
 	// projection. Only the apply of the Global Shard, a rebuild, and the
 	// open use it.
-	shared map[uint64]struct{}
+	shared map[ids.ObjectID]struct{}
 
 	// mu guards the fields below, and the writes of store, so that a view
 	// reads the keys of store with the LSN that they have.
@@ -160,9 +161,9 @@ func openRefKV(o Options, opts kv.Options, global globalState, mem *memlimit.Acc
 // loadShared reads the IDs of the SHARED tables from the catalog that the
 // projection holds.
 func (r *refKV) loadShared() error {
-	shared := map[uint64]struct{}{}
+	shared := map[ids.ObjectID]struct{}{}
 	err := catalog.Scan(r.store.Scan).SharedTables(func(id catalog.ObjectID) error {
-		shared[uint64(id)] = struct{}{}
+		shared[id] = struct{}{}
 		return nil
 	})
 	if err != nil {
@@ -213,11 +214,11 @@ func (r *refKV) rebuild(v globalState, resetHistory bool) error {
 			return fmt.Errorf("rebuild the projection of the SHARED tables at LSN %d: %w", v.LSN(), err)
 		}
 	}
-	shared := map[uint64]struct{}{}
+	shared := map[ids.ObjectID]struct{}{}
 	var total int64
 	err = catalog.Scan(v.Scan).SharedTables(func(id catalog.ObjectID) error {
-		shared[uint64(id)] = struct{}{}
-		for _, span := range sharedSpans(uint64(id)) {
+		shared[id] = struct{}{}
+		for _, span := range sharedSpans(id) {
 			err := v.Scan(span.Start, span.End, func(key, value []byte) error {
 				total += int64(len(key) + len(value))
 				return put(key, value)
@@ -258,7 +259,7 @@ func (r *refKV) empty() (bool, error) {
 
 // sharedSpans returns the spans of the data of the table id: its rows, its
 // row ID map, and the entries of its indexes and of its unique constraints.
-func sharedSpans(id uint64) []keyspace.Span {
+func sharedSpans(id ids.ObjectID) []keyspace.Span {
 	return []keyspace.Span{
 		keyspace.TableRowGroupSpan(id),
 		keyspace.IndexEntryGroupSpan(id),
@@ -288,13 +289,13 @@ type refChange struct {
 // are in it.
 func (r *refKV) change(e logentry.Entry) (refChange, error) {
 	var c refChange
-	var added map[uint64]struct{}
+	var added map[ids.ObjectID]struct{}
 	for _, m := range e.Mutations {
 		put, ok := m.(logentry.TablePut)
 		if !ok || !logentry.ChangesCatalog(m) {
 			continue
 		}
-		kind, id, ok := keyspace.GroupID(put.Key)
+		kind, group, ok := keyspace.GroupID(put.Key)
 		if !ok || kind != keys.Descriptor {
 			continue
 		}
@@ -310,16 +311,17 @@ func (r *refKV) change(e logentry.Entry) (refChange, error) {
 		}
 		if found {
 			if added == nil {
-				added = map[uint64]struct{}{}
+				added = map[ids.ObjectID]struct{}{}
 			}
-			added[id] = struct{}{}
+			added[ids.ObjectID(group)] = struct{}{}
 		}
 	}
 	shared := func(key []byte) bool {
-		kind, id, ok := keyspace.GroupID(key)
+		kind, group, ok := keyspace.GroupID(key)
 		if !ok || !sharedKind(kind) {
 			return false
 		}
+		id := ids.ObjectID(group)
 		_, in := r.shared[id]
 		_, add := added[id]
 		return in || add

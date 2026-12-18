@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"fmt"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
+
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/internal/keyenc"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -12,14 +14,14 @@ import (
 
 // ColumnarPartKey returns the key of the manifest record of one .cpart file
 // of the table tableID: [tag][table ID][32B SHA-256 digest of the file].
-func ColumnarPartKey(tableID uint64, digest [sha256.Size]byte) []byte {
+func ColumnarPartKey(tableID ids.ObjectID, digest [sha256.Size]byte) []byte {
 	return append(ColumnarPartPrefix(tableID), digest[:]...)
 }
 
 // DecodeColumnarPartKey reads the table ID and the SHA-256 digest of a key of
 // the kind columnar_part. It fails when the key does not end with exactly 32
 // bytes after the table ID.
-func DecodeColumnarPartKey(key []byte) (tableID uint64, digest [sha256.Size]byte, err error) {
+func DecodeColumnarPartKey(key []byte) (tableID ids.ObjectID, digest [sha256.Size]byte, err error) {
 	tableID, rest, err := DecodeColumnarPartPrefix(key)
 	if err != nil {
 		return 0, digest, err
@@ -43,7 +45,7 @@ const columnarMarkHeader = 1 + 8
 // columnar_mark: [1B version 1][8B big-endian time of the oldest mark in
 // microseconds][the canonical encoding of the chunk]. It returns nil when the
 // chunk has no mark, so the caller deletes the key.
-func EncodeColumnarMarkValue(oldestMarkedAtMicros int64, chunk bitmap.Chunk) []byte {
+func EncodeColumnarMarkValue(oldestMarkedAtMicros ids.EpochMicros, chunk bitmap.Chunk) []byte {
 	enc := chunk.Encode()
 	if enc == nil {
 		return nil
@@ -58,7 +60,7 @@ func EncodeColumnarMarkValue(oldestMarkedAtMicros int64, chunk bitmap.Chunk) []b
 // when the version is not 1, when the value ends before the chunk, and when
 // the chunk is empty or not in its canonical encoding, so each value has one
 // encoding.
-func DecodeColumnarMarkValue(val []byte) (oldestMarkedAtMicros int64, chunk bitmap.Chunk, err error) {
+func DecodeColumnarMarkValue(val []byte) (oldestMarkedAtMicros ids.EpochMicros, chunk bitmap.Chunk, err error) {
 	if len(val) <= columnarMarkHeader {
 		return 0, bitmap.Chunk{}, fmt.Errorf("decode a columnar_mark value: the value has %d bytes, want more than %d", len(val), columnarMarkHeader)
 	}
@@ -69,19 +71,19 @@ func DecodeColumnarMarkValue(val []byte) (oldestMarkedAtMicros int64, chunk bitm
 	if err != nil {
 		return 0, bitmap.Chunk{}, fmt.Errorf("decode a columnar_mark value: %w", err)
 	}
-	return int64(binary.BigEndian.Uint64(val[1:])), chunk, nil
+	return ids.EpochMicros(binary.BigEndian.Uint64(val[1:])), chunk, nil
 }
 
 // DecodeColumnarMarkPrefix reads the table ID and the tenant of a key of
 // the kind columnar_mark, or of the start of a span of its keys, and returns
 // the bytes after them: the encoded chunk ID of a key, and nothing for the
 // start of the span of one tenant.
-func DecodeColumnarMarkPrefix(key []byte, tenantTypeID uint64) (tableID uint64, tenant Tenant, rest []byte, err error) {
+func DecodeColumnarMarkPrefix(key []byte, tenantTypeID ids.TenantTypeID) (tableID ids.ObjectID, tenant Tenant, rest []byte, err error) {
 	rest, err = cutTag(key, keys.ColumnarMark)
 	if err != nil {
 		return 0, Tenant{}, nil, err
 	}
-	tableID, rest, err = keyenc.DecodeUint(rest)
+	tableID, rest, err = keyenc.DecodeObjectID(rest)
 	if err != nil {
 		return 0, Tenant{}, nil, fmt.Errorf("decode a columnar_mark key: %w", err)
 	}

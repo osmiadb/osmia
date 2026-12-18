@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -86,7 +87,7 @@ func itRowKey(t *testing.T, pk string) []byte {
 
 func itMapKey(t *testing.T, rowID uint64) []byte {
 	t.Helper()
-	key, err := keyspace.RowIdMapKey(itTable, itTenant, rowID)
+	key, err := keyspace.RowIdMapKey(itTable, itTenant, ids.RowID(rowID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +163,7 @@ func (it *itMachine) marksOf(muts ...logentry.Mutation) (*countingReader, []uint
 	}()
 	before := it.marked()
 	r := &countingReader{Reader: it.m.tables}
-	x := it.m.col.beginTx(r, it.m.applied+1, it.at.Add(time.Second).UnixMicro())
+	x := it.m.col.beginTx(r, it.m.applied+1, ids.EpochMicros(it.at.Add(time.Second).UnixMicro()))
 	for _, mut := range muts {
 		var err error
 		switch mut := mut.(type) {
@@ -184,7 +185,7 @@ func (it *itMachine) marksOf(muts ...logentry.Mutation) (*countingReader, []uint
 			it.t.Fatal(err)
 		}
 		x.marks[key].chunk.ForEach(func(off uint16) bool {
-			if id := keyspace.BitmapRowID(chunkID, off); !slices.Contains(before, id) {
+			if id := uint64(keyspace.BitmapRowID(chunkID, off)); !slices.Contains(before, id) {
 				out = append(out, id)
 			}
 			return true
@@ -279,7 +280,7 @@ func touchChunks(t *testing.T, tn keyspace.Tenant, first uint64, n int) []logent
 	t.Helper()
 	var muts []logentry.Mutation
 	for i := range uint64(n) {
-		key, err := keyspace.RowIdMapKey(itTable, tn, keyspace.BitmapRowID(first+i, 1))
+		key, err := keyspace.RowIdMapKey(itTable, tn, keyspace.BitmapRowID(ids.ChunkID(first+i), 1))
 		if err != nil {
 			t.Fatal(err)
 		}

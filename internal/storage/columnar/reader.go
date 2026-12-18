@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
 )
 
 // part is one .cpart file of a Store. Its fields do not change after the
@@ -173,8 +174,8 @@ func (p *part) Tenants(rg int) []colpart.TenantSpan { return p.rgs[rg].spans }
 
 // ZoneMap returns the range of the values of the column colID in the Row
 // Group rg.
-func (p *part) ZoneMap(rg int, colID uint64) (colpart.ZoneMap, bool) {
-	i, ok := p.column(colID)
+func (p *part) ZoneMap(rg int, colID ids.ColumnID) (colpart.ZoneMap, bool) {
+	i, ok := p.column(uint64(colID))
 	if !ok {
 		return colpart.ZoneMap{}, false
 	}
@@ -220,7 +221,7 @@ func (r *rowGroupReader) Rows() int { return r.p.rgs[r.rg].rows }
 // reads each chunk through the ChunkCache of the Store. When a chunk does
 // not have a matching checksum or is not whole, it calls the OnCorrupt
 // function of the Store, and fails with dst reset.
-func (r *rowGroupReader) Read(dst *colpart.ColBatch, start, n int, cols []uint64, sys colpart.Sys) error {
+func (r *rowGroupReader) Read(dst *colpart.ColBatch, start, n int, cols []ids.ColumnID, sys colpart.Sys) error {
 	rows := r.Rows()
 	if start < 0 || n < 0 || n > colpart.MaxBatchRows || start > rows-n {
 		return fmt.Errorf("read %d rows from the row %d of a Row Group of %d rows: at most %d rows of the Row Group", n, start, rows, colpart.MaxBatchRows)
@@ -235,7 +236,7 @@ func (r *rowGroupReader) Read(dst *colpart.ColBatch, start, n int, cols []uint64
 }
 
 // read fills the reset dst for Read.
-func (r *rowGroupReader) read(dst *colpart.ColBatch, start, n int, cols []uint64, sys colpart.Sys) error {
+func (r *rowGroupReader) read(dst *colpart.ColBatch, start, n int, cols []ids.ColumnID, sys colpart.Sys) error {
 	var (
 		b   *block
 		err error
@@ -263,12 +264,12 @@ func (r *rowGroupReader) read(dst *colpart.ColBatch, start, n int, cols []uint64
 		}
 	}
 	for _, id := range cols {
-		ci, ok := r.p.column(id)
+		ci, ok := r.p.column(uint64(id))
 		if !ok {
 			dst.Col(id, colpart.KindInvalid)
 			continue
 		}
-		if b, err = r.p.load(r.rg, id, true); err != nil {
+		if b, err = r.p.load(r.rg, uint64(id), true); err != nil {
 			return err
 		}
 		fillVec(dst.Col(id, r.p.h.cols[ci].Kind), b, start, n)
@@ -289,12 +290,12 @@ func (r *rowGroupReader) consecutiveRowIDs(dst *colpart.ColBatch, start, n int) 
 		if hi <= start || lo >= end {
 			continue
 		}
-		if s.RowCount == 0 || s.MaxRowID-s.MinRowID != uint64(s.RowCount-1) {
+		if s.RowCount == 0 || s.MaxRowID-s.MinRowID != ids.RowID(s.RowCount-1) {
 			dst.RowIDs = dst.RowIDs[:0]
 			return false
 		}
 		for i := max(lo, start); i < min(hi, end); i++ {
-			dst.RowIDs = append(dst.RowIDs, s.MinRowID+uint64(i-lo))
+			dst.RowIDs = append(dst.RowIDs, uint64(s.MinRowID)+uint64(i-lo))
 		}
 	}
 	if len(dst.RowIDs) != n {
@@ -401,13 +402,13 @@ func (p *part) decode(rg int, col uint64) (*block, error) {
 	}
 	if c == codecRowID {
 		for _, s := range meta.spans {
-			ids := b.u64[s.StartRow : s.StartRow+s.RowCount]
-			if ids[0] != s.MinRowID || ids[len(ids)-1] != s.MaxRowID {
-				return nil, fmt.Errorf("the Row IDs of a tenant go from %d to %d, and the directory names %d to %d", ids[0], ids[len(ids)-1], s.MinRowID, s.MaxRowID)
+			rowIDs := b.u64[s.StartRow : s.StartRow+s.RowCount]
+			if ids.RowID(rowIDs[0]) != s.MinRowID || ids.RowID(rowIDs[len(rowIDs)-1]) != s.MaxRowID {
+				return nil, fmt.Errorf("the Row IDs of a tenant go from %d to %d, and the directory names %d to %d", rowIDs[0], rowIDs[len(rowIDs)-1], s.MinRowID, s.MaxRowID)
 			}
-			for j := 1; j < len(ids); j++ {
-				if ids[j] <= ids[j-1] {
-					return nil, fmt.Errorf("the Row ID %d follows the Row ID %d in one tenant", ids[j], ids[j-1])
+			for j := 1; j < len(rowIDs); j++ {
+				if rowIDs[j] <= rowIDs[j-1] {
+					return nil, fmt.Errorf("the Row ID %d follows the Row ID %d in one tenant", rowIDs[j], rowIDs[j-1])
 				}
 			}
 		}

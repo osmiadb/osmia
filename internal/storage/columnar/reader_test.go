@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
 )
 
 // TestReadChecksItsRange reads with a start whose sum with n overflows an
@@ -57,7 +58,7 @@ func TestAFailedReadLeavesAnEmptyBatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	var b colpart.ColBatch
-	if err := rr.Read(&b, 0, 1, []uint64{1, 7}, colpart.SysAll); !errors.Is(err, diskerr.ErrDataCorrupted) {
+	if err := rr.Read(&b, 0, 1, []ids.ColumnID{1, 7}, colpart.SysAll); !errors.Is(err, diskerr.ErrDataCorrupted) {
 		t.Fatalf("a Read of a damaged chunk gives %v, want ErrDataCorrupted", err)
 	}
 	if b.Len != 0 || len(b.Sel) != 0 || len(b.RowIDs) != 0 || b.PKs.Len() != 0 || len(b.KVBytes) != 0 {
@@ -83,16 +84,16 @@ func TestReadDropsTheColumnsItDoesNotRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	var b colpart.ColBatch
-	if err := rr.Read(&b, 0, 10, []uint64{1, 2}, colpart.SysAll); err != nil {
+	if err := rr.Read(&b, 0, 10, []ids.ColumnID{1, 2}, colpart.SysAll); err != nil {
 		t.Fatal(err)
 	}
-	if err := rr.Read(&b, 0, 10, []uint64{3}, colpart.SysAll); err != nil {
+	if err := rr.Read(&b, 0, 10, []ids.ColumnID{3}, colpart.SysAll); err != nil {
 		t.Fatal(err)
 	}
 	if len(b.Cols) != 1 || b.Cols[0].ID != 3 || b.Cols[0].Len() != 10 {
 		ids := make([]uint64, len(b.Cols))
 		for i, v := range b.Cols {
-			ids[i] = v.ID
+			ids[i] = uint64(v.ID)
 		}
 		t.Errorf("a Read of the column 3 after the columns 1 and 2 leaves the columns %v", ids)
 	}
@@ -109,7 +110,7 @@ func TestReadSkipsTheSystemChunksItDoesNotFill(t *testing.T) {
 		rows := genRows(rand.New(rand.NewPCG(9, 16)), genOptions{tenants: 3, perTenant: 40})
 		if !gaps {
 			for i := range rows {
-				rows[i].RowID = uint64(1000*(i/40) + i%40 + 1)
+				rows[i].RowID = ids.RowID(uint64(1000*(i/40) + i%40 + 1))
 			}
 		}
 		disk := vfs.NewMem()
@@ -121,7 +122,7 @@ func TestReadSkipsTheSystemChunksItDoesNotFill(t *testing.T) {
 		infos := seal(t, s, 10, allColumns, rows)
 		var want []uint64
 		for _, r := range rows {
-			want = append(want, r.RowID)
+			want = append(want, uint64(r.RowID))
 		}
 		got := readSys(t, s, colpart.SysRowIDs)
 		if !slices.Equal(got.RowIDs, want) || got.PKs.Len() != 0 || len(got.KVBytes) != 0 {
@@ -144,7 +145,7 @@ func TestReadSkipsTheSystemChunksItDoesNotFill(t *testing.T) {
 			t.Fatal(err)
 		}
 		var b colpart.ColBatch
-		err = rr.Read(&b, 0, len(rows), []uint64{1}, colpart.SysRowIDs)
+		err = rr.Read(&b, 0, len(rows), []ids.ColumnID{1}, colpart.SysRowIDs)
 		switch {
 		case !gaps && err != nil:
 			t.Errorf("a Read of consecutive Row IDs fails with %v: it read a damaged system chunk", err)

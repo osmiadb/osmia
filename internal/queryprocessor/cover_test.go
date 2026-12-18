@@ -80,7 +80,7 @@ func TestAReadByAUniqueConstraintThatReadsItsColumnsRecordsItsEntriesAlone(t *te
 	if want := [][]types.Value{row(i64(1), str("a@x")), row(i64(3), str("c@x"))}; !reflect.DeepEqual(res[0].Rows, want) {
 		t.Errorf("the rows by the unique constraint = %v, want %v", res[0].Rows, want)
 	}
-	start, err := keyspace.UniqueEntryValuesSpan(uint64(tab.ID), uint64(tab.Uniques[0].ID), keyspace.NoTenant(), []keyspace.EntryValue{keyspace.EntryOf(keyspace.String("a@x"), false)})
+	start, err := keyspace.UniqueEntryValuesSpan(tab.ID, tab.Uniques[0].ID, keyspace.NoTenant(), []keyspace.EntryValue{keyspace.EntryOf(keyspace.String("a@x"), false)})
 	if err != nil {
 		t.Fatal(err)
 	}

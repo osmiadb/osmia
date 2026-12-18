@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"testing"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -15,7 +17,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
-	"google.golang.org/protobuf/proto"
 )
 
 // statusTable returns the table public.t (id INT64, status INT64, d INT64,
@@ -68,7 +69,7 @@ func statusTableOf(t *testing.T, n int, used uint64, status func(id int64) int64
 			t.Fatal(err)
 		}
 	}
-	key, err := keyspace.RowIdCounterKey(uint64(tbl.ID), keyspace.NoTenant())
+	key, err := keyspace.RowIdCounterKey(tbl.ID, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +103,7 @@ func TestPagesOverALargeValueOfOneColumnHoldAndReadAPage(t *testing.T) {
 		if err != nil {
 			t.Fatalf("page %d: %v", page, err)
 		}
-		got := ids(sink.rows)
+		got := idList(sink.rows)
 		var want []int64
 		for len(want) < size {
 			if next%100 != 0 {
@@ -162,7 +163,7 @@ func TestPagesOverASparseLargeValueVisitNoOtherRowOfTheTable(t *testing.T) {
 		if err != nil {
 			t.Fatalf("page %d: %v", page, err)
 		}
-		got := ids(sink.rows)
+		got := idList(sink.rows)
 		all = append(all, got...)
 		if got[0] < from {
 			// The page reached the other value, whose rows are dense.
@@ -196,8 +197,8 @@ func TestPagesOverASparseLargeValueVisitNoOtherRowOfTheTable(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := all[(len(tokens)-1)*size : len(tokens)*size]
-	if fmt.Sprint(ids(sink.rows)) != fmt.Sprint(want) {
-		t.Errorf("the last page of the value gives %v again, want %v", ids(sink.rows), want)
+	if fmt.Sprint(idList(sink.rows)) != fmt.Sprint(want) {
+		t.Errorf("the last page of the value gives %v again, want %v", idList(sink.rows), want)
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
@@ -119,7 +120,7 @@ func putRow(t *testing.T, m history.Model, def *catalog.Table, values ...types.V
 			t.Fatal(err)
 		}
 		m.Tables[string(be.RowIDMapKey)] = string(be.PKBytes)
-		off := keyspace.BitmapChunkOffset(rowID)
+		off := keyspace.BitmapChunkOffset(ids.RowID(rowID))
 		for _, fk := range be.ForwardKeys {
 			var existing []byte
 			if raw, ok := m.Tables[string(fk)]; ok {
@@ -134,11 +135,11 @@ func putRow(t *testing.T, m history.Model, def *catalog.Table, values ...types.V
 		for _, rv := range be.Reverse {
 			m.Tables[string(rv.Key)] = string(rv.Value)
 		}
-		_, kt, _, err := keyspace.DecodeTableRowPrefix(key, def.TenantTypeID())
+		_, kt, _, err := keyspace.DecodeTableRowPrefix(key, ids.TenantTypeID(def.TenantTypeID()))
 		if err != nil {
 			t.Fatal(err)
 		}
-		ctrKey, err := keyspace.RowIdCounterKey(uint64(def.ID), kt)
+		ctrKey, err := keyspace.RowIdCounterKey(def.ID, kt)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -375,7 +376,7 @@ func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctrKey, err := keyspace.RowIdCounterKey(uint64(items.ID), keyspace.NoTenant())
+	ctrKey, err := keyspace.RowIdCounterKey(items.ID, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -433,7 +434,7 @@ func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 
 	t.Run("extra dangling row_id_map entry", func(t *testing.T) {
 		m := clone()
-		extra, err := keyspace.RowIdMapKey(uint64(items.ID), keyspace.NoTenant(), 99)
+		extra, err := keyspace.RowIdMapKey(items.ID, keyspace.NoTenant(), 99)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -469,7 +470,7 @@ func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 
 	t.Run("unindexed SHARED table with stray row_id_counter or row_id_map", func(t *testing.T) {
 		m := clone()
-		ck, err := keyspace.RowIdCounterKey(uint64(plain.ID), keyspace.NoTenant())
+		ck, err := keyspace.RowIdCounterKey(plain.ID, keyspace.NoTenant())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -481,7 +482,7 @@ func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 		stateReports(t, CheckState(m), "table 10, which has no row IDs, has row_id_counter")
 
 		m2 := clone()
-		mk, err := keyspace.RowIdMapKey(uint64(plain.ID), keyspace.NoTenant(), 1)
+		mk, err := keyspace.RowIdMapKey(plain.ID, keyspace.NoTenant(), 1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -500,7 +501,7 @@ func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 	})
 
 	t.Run("unindexed GLOBAL table without its row_id_map entry or row_id_counter", func(t *testing.T) {
-		mk, err := keyspace.RowIdMapKey(uint64(notes.ID), keyspace.NoTenant(), 1)
+		mk, err := keyspace.RowIdMapKey(notes.ID, keyspace.NoTenant(), 1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -508,7 +509,7 @@ func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 		delete(m.Tables, string(mk))
 		stateReports(t, CheckState(m), "the table 12 has no row_id_map entry")
 
-		ck, err := keyspace.RowIdCounterKey(uint64(notes.ID), keyspace.NoTenant())
+		ck, err := keyspace.RowIdCounterKey(notes.ID, keyspace.NoTenant())
 		if err != nil {
 			t.Fatal(err)
 		}

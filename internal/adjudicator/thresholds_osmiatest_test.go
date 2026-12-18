@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -152,7 +153,7 @@ func TestSmallThresholdsEvictAndReloadBitmapsAndCounters(t *testing.T) {
 	entriesBefore := len(j.entries)
 	ctrKeys := make([][]byte, smallHeldCounters+3)
 	for i := range ctrKeys {
-		k, err := keyspace.AutoIncrementKey(uint64(200+i), 1, keyspace.NoTenant())
+		k, err := keyspace.AutoIncrementKey(ids.ObjectID(uint64(200+i)), 1, keyspace.NoTenant())
 		if err != nil {
 			t.Fatal(err)
 		}

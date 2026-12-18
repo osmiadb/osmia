@@ -137,7 +137,7 @@ func readScheduleStats(c *Context, yield func(row systemviews.ScheduleStatsRow[t
 			DeadLetterDroppedCount: types.Uint64Value(t.DLQDroppedCount),
 		}
 		if st.HasLastScheduled {
-			if row.LastScheduledAt, err = scheduleTime(s.ID, "last scheduled time", st.LastScheduledMicros); err != nil {
+			if row.LastScheduledAt, err = scheduleTime(s.ID, "last scheduled time", int64(st.LastScheduledMicros)); err != nil {
 				return err
 			}
 		}
@@ -164,7 +164,7 @@ func readScheduleStats(c *Context, yield func(row systemviews.ScheduleStatsRow[t
 		}
 		base := s.AnchorMicros
 		if st.HasLastScheduled {
-			base = max(base, st.LastScheduledMicros)
+			base = max(base, int64(st.LastScheduledMicros))
 		}
 		if next, ok := rule.Next(base); ok {
 			if row.NextAt, err = scheduleTime(s.ID, "next scheduled time", next); err != nil {
@@ -188,7 +188,7 @@ const (
 // Global Shard holds, or the zero state when it has none.
 func readFiring(look access.Look, c *Context, id catalog.ObjectID) (keyspace.ScheduleState, error) {
 	var st keyspace.ScheduleState
-	key := keyspace.ScheduleStateKey(uint64(id))
+	key := keyspace.ScheduleStateKey(id)
 	err := look(key, append(bytes.Clone(key), 0), func(k, v []byte) error {
 		if err := c.Acct.Pass(len(k) + len(v)); err != nil {
 			return err

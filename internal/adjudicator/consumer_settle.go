@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -61,7 +62,7 @@ func (r *streamRun) settled(c *runConsumer, t *runCTenant, b keyspace.ConsumerBa
 // its ack_wait: a base that doubles
 // from retry_delay_min up to retry_delay_max, with a uniform jitter of a
 // quarter of the base around it, within the two.
-func backoff(c Consumer, deliverCount uint64, jitter func(n int64) int64) int64 {
+func backoff(c Consumer, deliverCount uint64, jitter func(n int64) int64) ids.DurationMicros {
 	lo, hi := c.RetryDelayMinMicros, c.RetryDelayMaxMicros
 	base := lo
 	for i := uint64(1); i < deliverCount && base < hi; i++ {
@@ -76,7 +77,7 @@ func backoff(c Consumer, deliverCount uint64, jitter func(n int64) int64) int64 
 	if to <= from {
 		return from
 	}
-	return from + jitter(to-from+1)
+	return from + ids.DurationMicros(jitter(int64(to-from+1)))
 }
 
 // jitter returns a random number from 0 up to n, n not included, for n
@@ -113,7 +114,7 @@ func (r *streamRun) settle(op commitrequest.ConsumerSettle) error {
 	if c == nil || c.sched.dropping || !c.metaHas {
 		return receiptInvalid()
 	}
-	t, ok := r.ctenant(c, tenantOf(op.HasTenant, op.TenantTypeID, op.Tenant))
+	t, ok := r.ctenant(c, op.Tenant)
 	if !ok {
 		return nil
 	}
@@ -129,8 +130,8 @@ func (r *streamRun) settle(op commitrequest.ConsumerSettle) error {
 	case f.DueAt <= r.now && !defectOn(defectAckAfterExpiry):
 		return receiptInvalid()
 	}
-	if op.HasReason && op.Action != commitrequest.SettleAck && op.Action != commitrequest.SettleExtend {
-		f.HasLastError, f.LastError = true, op.Reason
+	if op.Reason.IsSome() && op.Action != commitrequest.SettleAck && op.Action != commitrequest.SettleExtend {
+		f.LastError = op.Reason
 	}
 	old := f
 	switch op.Action {
@@ -152,11 +153,11 @@ func (r *streamRun) settle(op commitrequest.ConsumerSettle) error {
 			r.toDLQ(c, t, b, op.EventID, f, keyspace.DeadLetterMaxDeliver)
 			return nil
 		}
-		delay := op.DelayMicros
-		if !op.HasDelay {
+		delay, ok := op.Delay.Get()
+		if !ok {
 			delay = backoff(c.def, f.DeliverCount, jitter)
 		}
-		f.State, f.DueAt = keyspace.StateRetryWaiting, r.now+delay
+		f.State, f.DueAt = keyspace.StateRetryWaiting, r.now.Add(delay)
 		r.putActive(c, t, b, op.EventID, f, &old)
 		r.notifyWaiting(c, delay)
 	case commitrequest.SettleDefer:
@@ -166,14 +167,15 @@ func (r *streamRun) settle(op commitrequest.ConsumerSettle) error {
 			return nil
 		}
 		f.DeferCount++
-		f.State, f.DueAt = keyspace.StateDeferred, r.now+op.DelayMicros
+		delay, _ := op.Delay.Get()
+		f.State, f.DueAt = keyspace.StateDeferred, r.now.Add(delay)
 		r.putActive(c, t, b, op.EventID, f, &old)
-		r.notifyWaiting(c, op.DelayMicros)
+		r.notifyWaiting(c, delay)
 	case commitrequest.SettleExtend:
-		if f.AckWaitMicros > op.LatestMicros-r.now {
+		if f.AckWaitMicros > ids.DurationMicros(op.LatestMicros-r.now) {
 			return dberr.New(reasons.ValueOutOfRange, "the time of the extension plus the ack_wait of the delivery is after the end of the range of TIMESTAMP, so the delivery has no deadline")
 		}
-		f.DueAt = r.now + f.AckWaitMicros
+		f.DueAt = r.now.Add(f.AckWaitMicros)
 		r.putActive(c, t, b, op.EventID, f, &old)
 	default:
 		return fmt.Errorf("a settlement has the action %d, which has no meaning", op.Action)
@@ -188,7 +190,7 @@ func (r *streamRun) settle(op commitrequest.ConsumerSettle) error {
 // the shard were at the cap of the shard: the other limits count the events
 // in process, which the waiting event still is. The run left the time at
 // which the event becomes due.
-func (r *streamRun) notifyWaiting(c *runConsumer, delay int64) {
+func (r *streamRun) notifyWaiting(c *runConsumer, delay ids.DurationMicros) {
 	if delay <= 0 || c.meta.ShardDeliveringCount == r.c.cons.maxShardInflight-1 {
 		c.notify = true
 	}
@@ -234,7 +236,7 @@ func (r *streamRun) expireDeliveries(c *runConsumer, limit int) bool {
 			continue
 		}
 		old := f
-		f.State, f.DueAt = keyspace.StateRetryWaiting, r.now+backoff(c.def, f.DeliverCount, jitter)
+		f.State, f.DueAt = keyspace.StateRetryWaiting, r.now.Add(backoff(c.def, f.DeliverCount, jitter))
 		if !r.putActive(c, t, x.band, x.id, f, &old) {
 			return false
 		}

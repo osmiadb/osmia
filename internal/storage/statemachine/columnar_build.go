@@ -14,6 +14,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
@@ -65,8 +66,8 @@ type RowFill func(r *columnar.Row, key, value []byte) (bool, error)
 // them. Its View stays open until then: the caller closes it after.
 type ProjectionBuild struct {
 	view   *View
-	table  uint64
-	typeID uint64
+	table  ids.ObjectID
+	typeID ids.TenantTypeID
 	seal   bool
 	// tenants holds, in increasing order of the tenant part, the rows of
 	// each tenant that the build copied: those after from up to to, but the
@@ -127,7 +128,7 @@ func hashesOf(parts []columnar.PartInfo) [][sha256.Size]byte {
 // It fails with ErrProjectionStale when a target is a tenant whose purged
 // rows a file holds: no seal copies its rows until the rewrites removed
 // them.
-func (v *View) BuildSeal(tableID, typeID uint64, targets []SealTarget, cols []columnar.Column, fill RowFill) (*ProjectionBuild, error) {
+func (v *View) BuildSeal(tableID ids.ObjectID, typeID ids.TenantTypeID, targets []SealTarget, cols []columnar.Column, fill RowFill) (*ProjectionBuild, error) {
 	b := &ProjectionBuild{view: v, table: tableID, typeID: typeID, seal: true}
 	for _, tg := range targets {
 		bt, err := v.buildTenant(tableID, tg.Tenant)
@@ -151,7 +152,7 @@ func (v *View) BuildSeal(tableID, typeID uint64, targets []SealTarget, cols []co
 	}
 	next, stop := iter.Pull2(v.liveRows(tableID, typeID, b.tenants, nil))
 	defer stop()
-	parts, err := v.store.BuildSeal(tableID, cols, func(r *columnar.Row) (bool, error) {
+	parts, err := v.store.BuildSeal(uint64(tableID), cols, func(r *columnar.Row) (bool, error) {
 		return pullRow(next, r, fill)
 	})
 	if err != nil {
@@ -170,7 +171,7 @@ func (v *View) BuildSeal(tableID, typeID uint64, targets []SealTarget, cols []co
 // no row that a purge deleted. fill also fills the rows of old that old
 // does not hold each value of. It fails with ErrProjectionStale when the
 // state of v has no file old.
-func (v *View) BuildRewrite(tableID, typeID uint64, old [sha256.Size]byte, cols []columnar.Column, fill RowFill) (*ProjectionBuild, error) {
+func (v *View) BuildRewrite(tableID ids.ObjectID, typeID ids.TenantTypeID, old [sha256.Size]byte, cols []columnar.Column, fill RowFill) (*ProjectionBuild, error) {
 	b := &ProjectionBuild{view: v, table: tableID, typeID: typeID, old: old}
 	if err := v.rewriteTenants(b); err != nil {
 		return nil, fmt.Errorf("rewrite the file %x of the table %d: %w", old, tableID, err)
@@ -184,12 +185,12 @@ func (v *View) BuildRewrite(tableID, typeID uint64, old [sha256.Size]byte, cols 
 	}
 	next, stop := iter.Pull2(v.liveRows(tableID, typeID, b.tenants, func(bt *buildTenant) iter.Seq[uint64] { return bt.marks.All() }))
 	defer stop()
-	parts, err := v.store.BuildRewrite(tableID, cols, [][sha256.Size]byte{old}, func(r *columnar.Row, present []bool) (bool, error) {
+	parts, err := v.store.BuildRewrite(uint64(tableID), cols, [][sha256.Size]byte{old}, func(r *columnar.Row, present []bool) (bool, error) {
 		bt := tenantOf(r.EncTenant)
 		if bt == nil {
 			return false, fmt.Errorf("the file holds a row of a tenant part %x that it does not list", r.EncTenant)
 		}
-		if r.RowID <= bt.purged || bt.marks.Contains(r.RowID) {
+		if uint64(r.RowID) <= bt.purged || bt.marks.Contains(uint64(r.RowID)) {
 			return false, nil
 		}
 		if !slices.Contains(present, false) {
@@ -197,7 +198,7 @@ func (v *View) BuildRewrite(tableID, typeID uint64, old [sha256.Size]byte, cols 
 		}
 		key := append(slices.Clip(bt.prefix), r.PK...)
 		value, found, err := v.Get(key)
-		if err != nil || !found || rowIDOf(value) != r.RowID {
+		if err != nil || !found || rowIDOf(value) != uint64(r.RowID) {
 			return false, err
 		}
 		return fill(r, key, value)
@@ -216,7 +217,7 @@ func (v *View) BuildRewrite(tableID, typeID uint64, old [sha256.Size]byte, cols 
 
 // buildTenant returns the watermark of the tenant tn of the table tableID in
 // the state of v, as a tenant of a build that copies the rows after it.
-func (v *View) buildTenant(tableID uint64, tn keyspace.Tenant) (buildTenant, error) {
+func (v *View) buildTenant(tableID ids.ObjectID, tn keyspace.Tenant) (buildTenant, error) {
 	prefix, err := keyspace.TableRowPrefix(tableID, tn)
 	if err != nil {
 		return buildTenant{}, err
@@ -248,9 +249,9 @@ func (v *View) rewriteTenants(b *ProjectionBuild) error {
 			for _, ts := range p.Tenants(rg) {
 				s, ok := byEnc[string(ts.EncTenant)]
 				if !ok {
-					s = span{hash: h, min: ts.MinRowID, max: ts.MaxRowID}
+					s = span{hash: h, min: uint64(ts.MinRowID), max: uint64(ts.MaxRowID)}
 				}
-				s.min, s.max = min(s.min, ts.MinRowID), max(s.max, ts.MaxRowID)
+				s.min, s.max = min(s.min, uint64(ts.MinRowID)), max(s.max, uint64(ts.MaxRowID))
 				byEnc[string(ts.EncTenant)] = s
 			}
 		}
@@ -329,7 +330,7 @@ func pullRow(next func() (liveRow, error, bool), r *columnar.Row, fill RowFill) 
 		if err != nil {
 			return false, err
 		}
-		r.EncTenant, r.RowID, r.PK = []byte(lr.enc), lr.rowID, lr.pk
+		r.EncTenant, r.RowID, r.PK = []byte(lr.enc), ids.RowID(lr.rowID), lr.pk
 		keep, err := fill(r, lr.key, lr.value)
 		if err != nil || keep {
 			return keep, err
@@ -340,9 +341,9 @@ func pullRow(next func() (liveRow, error, bool), r *columnar.Row, fill RowFill) 
 
 // liveRows returns the live rows of the tenants of the table tableID in the
 // state of v, in the order of the tenants and of the Row IDs: for each
-// tenant, the row of each Row ID of ids, or of each Row ID after from up to
-// to when ids is nil, that the row ID map names.
-func (v *View) liveRows(tableID, typeID uint64, tenants []buildTenant, ids func(*buildTenant) iter.Seq[uint64]) iter.Seq2[liveRow, error] {
+// tenant, the row of each Row ID of rows, or of each Row ID after from up to
+// to when rows is nil, that the row ID map names.
+func (v *View) liveRows(tableID ids.ObjectID, typeID ids.TenantTypeID, tenants []buildTenant, rows func(*buildTenant) iter.Seq[uint64]) iter.Seq2[liveRow, error] {
 	return func(yield func(liveRow, error) bool) {
 		// emit yields the row rowID with the primary key pk, and reports
 		// whether to go on.
@@ -360,9 +361,9 @@ func (v *View) liveRows(tableID, typeID uint64, tenants []buildTenant, ids func(
 		}
 		for i := range tenants {
 			bt := &tenants[i]
-			if ids != nil {
-				for rowID := range ids(bt) {
-					key, err := keyspace.RowIdMapKey(tableID, bt.tenant, rowID)
+			if rows != nil {
+				for rowID := range rows(bt) {
+					key, err := keyspace.RowIdMapKey(tableID, bt.tenant, ids.RowID(rowID))
 					var pk []byte
 					found := false
 					if err == nil {
@@ -378,14 +379,14 @@ func (v *View) liveRows(tableID, typeID uint64, tenants []buildTenant, ids func(
 				}
 				continue
 			}
-			upper, err := keyspace.RowIdMapKey(tableID, bt.tenant, bt.to+1)
+			upper, err := keyspace.RowIdMapKey(tableID, bt.tenant, ids.RowID(bt.to+1))
 			if err != nil {
 				yield(liveRow{}, err)
 				return
 			}
 			at := bt.from
 			for {
-				lower, err := keyspace.RowIdMapKey(tableID, bt.tenant, at+1)
+				lower, err := keyspace.RowIdMapKey(tableID, bt.tenant, ids.RowID(at+1))
 				if err != nil {
 					yield(liveRow{}, err)
 					return
@@ -397,7 +398,7 @@ func (v *View) liveRows(tableID, typeID uint64, tenants []buildTenant, ids func(
 					if err != nil {
 						return diskerr.Corrupted(err)
 					}
-					rowIDs, pks = append(rowIDs, rowID), append(pks, slices.Clone(pk))
+					rowIDs, pks = append(rowIDs, uint64(rowID)), append(pks, slices.Clone(pk))
 					if len(rowIDs) == buildChunkRows {
 						return errEnough
 					}
@@ -545,7 +546,7 @@ func (in *projInstall) changedRows(bt *buildTenant) (*bitmap.RoaringBitmap, erro
 		spans = [][2]uint64{{lo, bt.to}}
 	} else {
 		for _, chunk := range in.dirtyChunks(bt.enc, lo, bt.to) {
-			first := keyspace.BitmapRowID(chunk, 0)
+			first := uint64(keyspace.BitmapRowID(ids.ChunkID(chunk), 0))
 			spans = append(spans, [2]uint64{max(lo, first), min(bt.to, first+keyspace.BitmapChunkBits-1)})
 		}
 	}
@@ -577,7 +578,7 @@ func (in *projInstall) changedRows(bt *buildTenant) (*bitmap.RoaringBitmap, erro
 // build wrote. The table is tracked from the View or before it.
 func (in *projInstall) dirtyChunks(enc string, lo, hi uint64) []uint64 {
 	t, lsn := in.t, in.b.view.LSN()
-	first, last := keyspace.BitmapChunkID(lo), keyspace.BitmapChunkID(hi)
+	first, last := uint64(keyspace.BitmapChunkID(ids.RowID(lo))), uint64(keyspace.BitmapChunkID(ids.RowID(hi)))
 	var out []uint64
 	if last-first < uint64(len(t.changed)) {
 		for chunk := first; chunk <= last; chunk++ {
@@ -606,11 +607,11 @@ func compareChunkRefs(a, b chunkRef) int {
 // mappedRows returns the Row IDs from first up to last of the tenant bt that
 // the row ID map names in the View of the build or now.
 func (in *projInstall) mappedRows(bt *buildTenant, first, last uint64) (*bitmap.RoaringBitmap, error) {
-	lower, err := keyspace.RowIdMapKey(in.b.table, bt.tenant, first)
+	lower, err := keyspace.RowIdMapKey(in.b.table, bt.tenant, ids.RowID(first))
 	if err != nil {
 		return nil, err
 	}
-	upper, err := keyspace.RowIdMapKey(in.b.table, bt.tenant, last+1)
+	upper, err := keyspace.RowIdMapKey(in.b.table, bt.tenant, ids.RowID(last+1))
 	if err != nil {
 		return nil, err
 	}
@@ -620,7 +621,7 @@ func (in *projInstall) mappedRows(bt *buildTenant, first, last uint64) (*bitmap.
 		if err != nil {
 			return diskerr.Corrupted(err)
 		}
-		out.Add(rowID)
+		out.Add(uint64(rowID))
 		return nil
 	}
 	if err := in.b.view.Scan(lower, upper, add); err != nil {
@@ -637,7 +638,7 @@ func (in *projInstall) mappedRows(bt *buildTenant, first, last uint64) (*bitmap.
 // or the row has another value.
 func (in *projInstall) rowChanged(bt *buildTenant, rowID uint64) (bool, error) {
 	v, now := in.b.view, in.m.tables
-	key, err := keyspace.RowIdMapKey(in.b.table, bt.tenant, rowID)
+	key, err := keyspace.RowIdMapKey(in.b.table, bt.tenant, ids.RowID(rowID))
 	if err != nil {
 		return false, err
 	}
@@ -662,14 +663,14 @@ func (in *projInstall) rowChanged(bt *buildTenant, rowID uint64) (bool, error) {
 
 // setMark sets or clears the mark of the row rowID of the tenant bt.
 func (in *projInstall) setMark(bt *buildTenant, rowID uint64, set bool) error {
-	chunkID := keyspace.BitmapChunkID(rowID)
+	chunkID := keyspace.BitmapChunkID(ids.RowID(rowID))
 	key, err := keyspace.ColumnarMarkKey(in.b.table, bt.tenant, chunkID)
 	if err != nil {
 		return err
 	}
 	pm := in.marks[string(key)]
 	if pm == nil {
-		pm = &pendingMark{table: in.b.table, enc: bt.enc, at: in.m.leaderTime.UnixMicro()}
+		pm = &pendingMark{table: in.b.table, enc: bt.enc, at: ids.EpochMicrosOf(in.m.leaderTime)}
 		value, found, err := in.m.tables.Get(key)
 		if err != nil {
 			return err
@@ -681,7 +682,7 @@ func (in *projInstall) setMark(bt *buildTenant, rowID uint64, set bool) error {
 		}
 		in.marks[string(key)] = pm
 	}
-	off := keyspace.BitmapChunkOffset(rowID)
+	off := keyspace.BitmapChunkOffset(ids.RowID(rowID))
 	if set {
 		pm.chunk.Set(off)
 	} else {
@@ -740,7 +741,7 @@ func (in *projInstall) commit() error {
 		t.parts[p.Hash] = &colPart{hash: p.Hash, meta: &internalv1.ColumnarPartMeta{
 			SizeBytes: p.SizeBytes, RowCount: p.RowCount,
 			MinTableTenant: slices.Clone(p.MinTenant), MaxTableTenant: slices.Clone(p.MaxTenant),
-			SingleTenant: p.SingleTenant, MinRowId: p.MinRowID, MaxRowId: p.MaxRowID, RowGroupCount: p.RowGroups,
+			SingleTenant: p.SingleTenant, MinRowId: uint64(p.MinRowID), MaxRowId: uint64(p.MaxRowID), RowGroupCount: p.RowGroups,
 		}}
 	}
 	view := func(h [sha256.Size]byte) colpart.PartView {
@@ -801,7 +802,7 @@ func (in *projInstall) commit() error {
 			testport.Scene(sceneStepWithOpenView)
 		}
 	}
-	if err := c.store.Install(t.id, add, retire); err != nil {
+	if err := c.store.Install(uint64(t.id), add, retire); err != nil {
 		return err
 	}
 	if err := m.tables.Write(&batch); err != nil {
@@ -824,7 +825,7 @@ func (in *projInstall) commit() error {
 func (in *projInstall) recount(fresh [][sha256.Size]byte) [][sha256.Size]byte {
 	t := in.t
 	counts := map[*colPart]uint64{}
-	oldest := map[*colPart]int64{}
+	oldest := map[*colPart]ids.EpochMicros{}
 	for _, key := range slices.Sorted(maps.Keys(in.allMarks)) {
 		pm := in.allMarks[key]
 		ct := t.tenants[pm.enc]
@@ -836,7 +837,7 @@ func (in *projInstall) recount(fresh [][sha256.Size]byte) [][sha256.Size]byte {
 			continue
 		}
 		pm.chunk.ForEach(func(off uint16) bool {
-			if p := ct.claimOf(keyspace.BitmapRowID(chunkID, off)); p != nil {
+			if p := ct.claimOf(uint64(keyspace.BitmapRowID(chunkID, off))); p != nil {
 				counts[p]++
 				if at, ok := oldest[p]; !ok || pm.at < at {
 					oldest[p] = pm.at
@@ -883,14 +884,14 @@ func writeWatermark(t *colTable, ct *colTenant, b *kv.Batch) error {
 
 // TableProjection returns the .cpart files of the table tableID in the state
 // of v.
-func (v *View) TableProjection(tableID uint64) colpart.TableProjection {
+func (v *View) TableProjection(tableID ids.ObjectID) colpart.TableProjection {
 	return v.cols.TableProjection(tableID)
 }
 
 // ColumnarWatermark returns the watermark of the tenant tn of the table
 // tableID in the state of v. It is the zero watermark when the state has
 // none.
-func (v *View) ColumnarWatermark(tableID uint64, tn keyspace.Tenant) (*internalv1.ColumnarWatermark, error) {
+func (v *View) ColumnarWatermark(tableID ids.ObjectID, tn keyspace.Tenant) (*internalv1.ColumnarWatermark, error) {
 	key, err := keyspace.ColumnarWatermarkKey(tableID, tn)
 	if err != nil {
 		return nil, err
@@ -908,7 +909,7 @@ func (v *View) ColumnarWatermark(tableID uint64, tn keyspace.Tenant) (*internalv
 
 // ColumnarMarks returns the marked rows of the tenant tn of the table
 // tableID in the state of v, whose tenant type is the one of tn.
-func (v *View) ColumnarMarks(tableID uint64, tn keyspace.Tenant) (*bitmap.RoaringBitmap, error) {
+func (v *View) ColumnarMarks(tableID ids.ObjectID, tn keyspace.Tenant) (*bitmap.RoaringBitmap, error) {
 	span, err := keyspace.ColumnarMarkSpan(tableID, tn.Scope())
 	if err != nil {
 		return nil, err
@@ -923,7 +924,7 @@ func (v *View) ColumnarMarks(tableID uint64, tn keyspace.Tenant) (*bitmap.Roarin
 		if err != nil {
 			return diskerr.Corrupted(fmt.Errorf("the columnar_mark key %x: %w", key, err))
 		}
-		out.AddDecodedChunk(chunkID, &chunk)
+		out.AddDecodedChunk(uint64(chunkID), &chunk)
 		return nil
 	})
 	return out, err

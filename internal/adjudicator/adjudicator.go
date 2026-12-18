@@ -450,6 +450,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -476,15 +477,15 @@ type Metrics interface {
 	TxHistorySize(bytes int64)
 	// ConsumerCounted records what an appended entry did to the events of
 	// the Consumer consumerID.
-	ConsumerCounted(consumerID uint64, n ConsumerCounts)
+	ConsumerCounted(consumerID ids.ObjectID, n ConsumerCounts)
 	// StreamEmitted records that an appended entry emitted n events into
 	// the Stream or the Queue streamID. An event that an INSERT INTO
 	// dead_letters() puts in a DLQ is not emitted, though it takes a
 	// position of the stream.
-	StreamEmitted(streamID uint64, n uint64)
+	StreamEmitted(streamID ids.ObjectID, n uint64)
 	// ScheduleSkipped records that an appended entry skipped the scheduled
 	// times n of the automatic firing of the Schedule scheduleID.
-	ScheduleSkipped(scheduleID uint64, n ScheduleSkips)
+	ScheduleSkipped(scheduleID ids.ObjectID, n ScheduleSkips)
 	// OutboxDelivered records that an appended entry removed from the
 	// outbox of the shard n events of EMIT ASYNC INTO that their receivers
 	// stored.
@@ -546,8 +547,8 @@ type Config struct {
 	// position of an event of EMIT ASYNC INTO holds, and ShardID is the ID
 	// of the shard, which the event holds as the shard that committed it.
 	// ShardMapEpoch is nil on a shard that sends no such event.
-	ShardMapEpoch func() uint64
-	ShardID       string
+	ShardMapEpoch func() ids.ShardMapEpoch
+	ShardID       ids.ShardID
 	// Fences are the fences of the tenants of the shard before the term,
 	// which LoadFences reads.
 	Fences map[keyspace.Tenant]keyspace.TenantFence
@@ -573,12 +574,12 @@ type Config struct {
 	// can deliver more events after an entry: events wait for them, a
 	// redelivery became due, or a settlement made room. The Adjudicator calls
 	// it while it decides no other request, so it does not block.
-	ConsumersReady func(ids []uint64)
+	ConsumersReady func(consumers []ids.ObjectID)
 	// NextDue, when it is not nil, gets the earliest deadline that a
 	// committed request left, as the NextDue of its answer, once the Journal
 	// committed its entry: the time at which a request of the transitions
 	// over time has work. It must not block.
-	NextDue func(at int64)
+	NextDue func(at ids.EpochMicros)
 	// MaxSharedDataBytes, when it is positive, is the limit of the bytes of
 	// the data of the SHARED tables, and SharedData gives the LSN of the
 	// last applied entry and the bytes that the applied entries hold. Only
@@ -663,7 +664,7 @@ type Adjudicator struct {
 	fences       *fences
 	fenceChanged func(tenant keyspace.Tenant, fenced bool)
 	// nextDue is the NextDue of the Config.
-	nextDue func(at int64)
+	nextDue func(at ids.EpochMicros)
 	// bitmaps holds the bounded LRU cache of canonical 4,096-bit forward
 	// bitmap chunks.
 	bitmaps bitmapCache
@@ -796,12 +797,12 @@ func checkMark(m commitrequest.Mark) error {
 // noMetrics records nothing.
 type noMetrics struct{}
 
-func (noMetrics) TxHistorySize(int64)                    {}
-func (noMetrics) ConsumerCounted(uint64, ConsumerCounts) {}
-func (noMetrics) StreamEmitted(uint64, uint64)           {}
-func (noMetrics) ScheduleSkipped(uint64, ScheduleSkips)  {}
-func (noMetrics) OutboxDelivered(uint64)                 {}
-func (noMetrics) OutboxDiscarded(string, uint64)         {}
+func (noMetrics) TxHistorySize(int64)                          {}
+func (noMetrics) ConsumerCounted(ids.ObjectID, ConsumerCounts) {}
+func (noMetrics) StreamEmitted(ids.ObjectID, uint64)           {}
+func (noMetrics) ScheduleSkipped(ids.ObjectID, ScheduleSkips)  {}
+func (noMetrics) OutboxDelivered(uint64)                       {}
+func (noMetrics) OutboxDiscarded(string, uint64)               {}
 
 // LeaderTime returns the leader time now. It does not go back: the leader
 // time of an entry that the Adjudicator appends later is at it or after it.
@@ -1085,7 +1086,7 @@ type preloaded struct {
 	raised   map[string]loadedCounter
 	streams  *streamLoads
 	promoted logentry.Ticket
-	dropping []uint64
+	dropping []ids.ObjectID
 }
 
 // end ends what the tries of the request left once the request has its
@@ -1188,7 +1189,8 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if req.NoWrite() && !fence.Writes() {
 		return commitrequest.Answer{Kind: commitrequest.Committed}, false, nil
 	}
-	if req.Catalog < a.catalog || (req.ChangesCatalog && req.CatalogVersion > 0 && req.CatalogVersion <= a.catalog) {
+	target, hasTarget := req.TargetCatalogVersion.Get()
+	if logentry.LSN(req.BaseCatalogVersion) < a.catalog || (req.ChangesCatalog && hasTarget && logentry.LSN(target) <= a.catalog) {
 		return commitrequest.Answer{Kind: commitrequest.BuildAgain, Catalog: a.CatalogLSN()}, false, nil
 	}
 	if retry, err := a.detachDropped(ctx, req, pre, now, !alone); err != nil || retry {
@@ -1235,7 +1237,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	streams := run.mutations()
 	if len(streams) == 0 && !fenceWrites && transitionOnly(req) {
 		a.streams.applyConsumers(run)
-		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: pre.promoted.LSN(), Ticket: pre.promoted, More: run.more, HasNextDue: run.hasNext, NextDue: run.next, TickLeft: run.tickGone,
+		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: pre.promoted.LSN(), Ticket: pre.promoted, More: run.more, NextDue: run.next, TickLeft: run.tickGone,
 			OutboxDeliver: run.ob.deliver, OutboxDiscarded: run.ob.discarded}, false, nil
 	}
 	if len(updates) > 0 || len(streams) > 0 {
@@ -1257,7 +1259,8 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		}
 		mutations = append(mutations, more...)
 	}
-	ticket, err := a.append(ctx, now, req.CatalogVersion, mutations)
+	// The entry holds the catalog version 0 when the request sets none.
+	ticket, err := a.append(ctx, now, logentry.LSN(target), mutations)
 	if err != nil {
 		return commitrequest.Answer{}, false, err
 	}
@@ -1295,14 +1298,14 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	}
 	if req.ChangesCatalog {
 		a.catalogLSN.Store(uint64(lsn))
-		if req.CatalogVersion > 0 {
-			a.catalog = req.CatalogVersion
+		if hasTarget {
+			a.catalog = logentry.LSN(target)
 		} else {
 			a.catalog = lsn
 		}
 	}
 	a.metrics.TxHistorySize(a.history.size)
-	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn, Ticket: ticket, CommitTime: now, Emits: run.str.emits, Deliveries: run.con.deliveries, More: run.more, HasNextDue: run.hasNext, NextDue: run.next, TickLeft: run.tickGone,
+	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn, Ticket: ticket, CommitTime: now, Emits: run.str.emits, Deliveries: run.con.deliveries, More: run.more, NextDue: run.next, TickLeft: run.tickGone,
 		OutboxDeliver: run.ob.deliver, OutboxDiscarded: run.ob.discarded}, false, nil
 }
 
@@ -1516,8 +1519,10 @@ func (a *Adjudicator) append(ctx context.Context, now time.Time, catalogVersion 
 // answers Unknown with the error of ctx when ctx ends first.
 func (a *Adjudicator) await(ctx context.Context, ans commitrequest.Answer) (commitrequest.Answer, error) {
 	ans, err := a.awaitEntry(ctx, ans)
-	if err == nil && ans.Kind == commitrequest.Committed && ans.HasNextDue && a.nextDue != nil {
-		a.nextDue(ans.NextDue)
+	if err == nil && ans.Kind == commitrequest.Committed && a.nextDue != nil {
+		if due, ok := ans.NextDue.Get(); ok {
+			a.nextDue(due)
+		}
 	}
 	return ans, err
 }

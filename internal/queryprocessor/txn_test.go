@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -198,13 +199,13 @@ func startOn(ctx context.Context, log journal.Log, views *statemachine.Views, c 
 		Clock:      c,
 		LeaderTime: views.LeaderTime(),
 		Floor:      log.CommittedLSN(),
-		ObjectIDs:  highest,
+		ObjectIDs:  uint64(highest),
 		Metrics:    adjMetrics,
 		ReadChunk:  ReadChunk(state),
 		ReadState:  stateReader(state),
 		// The shard sends the events of EMIT ASYNC INTO.
 		ShardID:       "shard_1",
-		ShardMapEpoch: func() uint64 { return 1 },
+		ShardMapEpoch: func() ids.ShardMapEpoch { return 1 },
 	})
 	return Start(ctx, Config{Storage: state, Journal: log, Adjudicator: &testAdjudicator{Adjudicator: adj}, Clock: c, Metrics: metrics})
 }

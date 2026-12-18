@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/metrics"
@@ -26,23 +27,23 @@ type nodeMetricsAgg struct {
 	reg *metrics.Registry
 
 	mu             sync.Mutex
-	historyBytes   map[string]int64
-	inProgress     map[string]map[string]int
-	idemRecords    map[string]int64
-	idemRecordByte map[string]int64
+	historyBytes   map[ids.ShardID]int64
+	inProgress     map[ids.ShardID]map[string]int
+	idemRecords    map[ids.ShardID]int64
+	idemRecordByte map[ids.ShardID]int64
 	// consumerCounts holds the counters of each Consumer, by its ID, since
 	// the node began to lead.
-	consumerCounts map[uint64]adjudicator.ConsumerCounts
+	consumerCounts map[ids.ObjectID]adjudicator.ConsumerCounts
 	// emitted holds the number of the events emitted into each Stream or
 	// Queue, by its ID, since the node began to lead.
-	emitted map[uint64]uint64
+	emitted map[ids.ObjectID]uint64
 	// skipped holds the scheduled times that the firing of each Schedule
 	// skipped, by its ID, since the node began to lead.
-	skipped map[uint64]adjudicator.ScheduleSkips
+	skipped map[ids.ObjectID]adjudicator.ScheduleSkips
 	// outbox holds the counters of the events of EMIT ASYNC INTO that the
 	// entries of each shard removed from its outbox, by the ID of the
 	// shard, since the node began to lead it.
-	outbox map[string]outboxCounts
+	outbox map[ids.ShardID]outboxCounts
 }
 
 // outboxCounts are the counters of the events of EMIT ASYNC INTO of the
@@ -56,18 +57,18 @@ type outboxCounts struct {
 func newNodeMetricsAgg(reg *metrics.Registry) *nodeMetricsAgg {
 	return &nodeMetricsAgg{
 		reg:            reg,
-		historyBytes:   make(map[string]int64),
-		inProgress:     make(map[string]map[string]int),
-		idemRecords:    make(map[string]int64),
-		idemRecordByte: make(map[string]int64),
-		consumerCounts: make(map[uint64]adjudicator.ConsumerCounts),
-		emitted:        make(map[uint64]uint64),
-		skipped:        make(map[uint64]adjudicator.ScheduleSkips),
-		outbox:         make(map[string]outboxCounts),
+		historyBytes:   make(map[ids.ShardID]int64),
+		inProgress:     make(map[ids.ShardID]map[string]int),
+		idemRecords:    make(map[ids.ShardID]int64),
+		idemRecordByte: make(map[ids.ShardID]int64),
+		consumerCounts: make(map[ids.ObjectID]adjudicator.ConsumerCounts),
+		emitted:        make(map[ids.ObjectID]uint64),
+		skipped:        make(map[ids.ObjectID]adjudicator.ScheduleSkips),
+		outbox:         make(map[ids.ShardID]outboxCounts),
 	}
 }
 
-func (a *nodeMetricsAgg) forShard(shardID string) *shardMetrics {
+func (a *nodeMetricsAgg) forShard(shardID ids.ShardID) *shardMetrics {
 	if a == nil || a.reg == nil {
 		return nil
 	}
@@ -76,7 +77,7 @@ func (a *nodeMetricsAgg) forShard(shardID string) *shardMetrics {
 
 type shardMetrics struct {
 	agg     *nodeMetricsAgg
-	shardID string
+	shardID ids.ShardID
 }
 
 func (m *shardMetrics) TxCommitted(kind string)      { m.agg.reg.TxCommitted(kind) }
@@ -194,12 +195,12 @@ func (n *Node) shardMetrics() metrics.Shards {
 	}
 	epochs := make([]metrics.ShardEpoch, len(n.shards))
 	for i, sh := range n.shards {
-		epochs[i] = metrics.ShardEpoch{ShardID: sh.id, Epoch: epoch}
+		epochs[i] = metrics.ShardEpoch{ShardID: string(sh.id), Epoch: uint64(epoch)}
 	}
 	lags := make([]metrics.ShardCatalogLag, len(n.dataShards))
 	for i, sh := range n.dataShards {
 		lags[i] = metrics.ShardCatalogLag{
-			ShardID: sh.id,
+			ShardID: string(sh.id),
 			Lag:     n.syncer.LagVersions(sh.catalogVersion(), metaVer),
 		}
 	}
@@ -246,21 +247,21 @@ func (n *Node) bufferMetrics() ([]metrics.Buffer, error) {
 		return nil, err
 	}
 	out := make([]metrics.Buffer, 0, len(streams)+len(queues)+len(schedules))
-	ids := make([]uint64, 0, len(streams)+len(queues)+len(schedules))
+	objects := make([]ids.ObjectID, 0, len(streams)+len(queues)+len(schedules))
 	for _, d := range streams {
 		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectStream, SchemaName: d.schema, ObjectName: d.name, HasMaxSize: d.def.HasMaxSize, MaxSizeBytes: d.def.MaxSizeBytes})
-		ids = append(ids, uint64(d.def.ID))
+		objects = append(objects, d.def.ID)
 	}
 	for _, q := range queues {
 		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectQueue, SchemaName: q.schema, ObjectName: q.name, HasMaxSize: q.def.HasMaxSize, MaxSizeBytes: q.def.MaxSizeBytes})
-		ids = append(ids, uint64(q.def.ID))
+		objects = append(objects, q.def.ID)
 	}
 	for _, d := range schedules {
 		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectSchedule, SchemaName: d.schema, ObjectName: d.name, HasMaxSize: true, MaxSizeBytes: d.def.MaxSizeBytes})
-		ids = append(ids, uint64(d.def.ID))
+		objects = append(objects, d.def.ID)
 	}
-	n.metricsAgg.forgetDroppedStreams(ids, highest)
-	for i, id := range ids {
+	n.metricsAgg.forgetDroppedStreams(objects, highest)
+	for i, id := range objects {
 		out[i].EmittedEvents = n.metricsAgg.emittedInto(id)
 	}
 	for _, sh := range n.dataShards {
@@ -268,7 +269,7 @@ func (n *Node) bufferMetrics() ([]metrics.Buffer, error) {
 		if err != nil {
 			return nil, err
 		}
-		for i, id := range ids {
+		for i, id := range objects {
 			stats, err := shardStats(v, id)
 			if err != nil {
 				return nil, errors.Join(err, v.Close())
@@ -286,7 +287,7 @@ func (n *Node) bufferMetrics() ([]metrics.Buffer, error) {
 
 // StreamEmitted adds the events that an entry of the shard emitted into the
 // Stream or the Queue id to the counters of the node.
-func (m *shardMetrics) StreamEmitted(id uint64, n uint64) {
+func (m *shardMetrics) StreamEmitted(id ids.ObjectID, n uint64) {
 	a := m.agg
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -295,19 +296,19 @@ func (m *shardMetrics) StreamEmitted(id uint64, n uint64) {
 
 // emittedInto returns the number of the events that the entries since the
 // node began to lead emitted into the Stream or the Queue id.
-func (a *nodeMetricsAgg) emittedInto(id uint64) uint64 {
+func (a *nodeMetricsAgg) emittedInto(id ids.ObjectID) uint64 {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.emitted[id]
 }
 
 // forgetDroppedStreams deletes the counters of each Stream or Queue whose
-// ID is at or below highest and that is not among ids, the Streams and the
+// ID is at or below highest and that is not among streams, the Streams and the
 // Queues of the catalog: the ones that were dropped. So the counters grow
 // with the Streams and the Queues that exist.
-func (a *nodeMetricsAgg) forgetDroppedStreams(ids []uint64, highest uint64) {
-	live := make(map[uint64]bool, len(ids))
-	for _, id := range ids {
+func (a *nodeMetricsAgg) forgetDroppedStreams(streams []ids.ObjectID, highest ids.ObjectID) {
+	live := make(map[ids.ObjectID]bool, len(streams))
+	for _, id := range streams {
 		live[id] = true
 	}
 	a.mu.Lock()
@@ -317,7 +318,7 @@ func (a *nodeMetricsAgg) forgetDroppedStreams(ids []uint64, highest uint64) {
 
 // ConsumerCounted adds what an entry of the shard did to the events of the
 // Consumer or the Queue id to the counters of the node.
-func (m *shardMetrics) ConsumerCounted(id uint64, n adjudicator.ConsumerCounts) {
+func (m *shardMetrics) ConsumerCounted(id ids.ObjectID, n adjudicator.ConsumerCounts) {
 	a := m.agg
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -339,7 +340,7 @@ func (m *shardMetrics) ConsumerCounted(id uint64, n adjudicator.ConsumerCounts) 
 func (a *nodeMetricsAgg) counted(id catalog.ObjectID) adjudicator.ConsumerCounts {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.consumerCounts[uint64(id)]
+	return a.consumerCounts[id]
 }
 
 // forgetDroppedConsumers deletes the counters of each Consumer or Queue
@@ -347,10 +348,10 @@ func (a *nodeMetricsAgg) counted(id catalog.ObjectID) adjudicator.ConsumerCounts
 // Queues of the catalog, do not have: the ones that were dropped. So the
 // counters grow with the Consumers and the Queues that exist, and not with
 // every one that the node counted.
-func (a *nodeMetricsAgg) forgetDroppedConsumers(defs []deliveryTarget, highest uint64) {
-	live := make(map[uint64]bool, len(defs))
+func (a *nodeMetricsAgg) forgetDroppedConsumers(defs []deliveryTarget, highest ids.ObjectID) {
+	live := make(map[ids.ObjectID]bool, len(defs))
 	for _, d := range defs {
-		live[uint64(d.id)] = true
+		live[d.id] = true
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -359,7 +360,7 @@ func (a *nodeMetricsAgg) forgetDroppedConsumers(defs []deliveryTarget, highest u
 
 // forgetDropped deletes from counters each object whose ID is at or below
 // highest and that live does not have.
-func forgetDropped[V any](counters map[uint64]V, live map[uint64]bool, highest uint64) {
+func forgetDropped[V any](counters map[ids.ObjectID]V, live map[ids.ObjectID]bool, highest ids.ObjectID) {
 	for id := range counters {
 		if id <= highest && !live[id] {
 			delete(counters, id)
@@ -377,7 +378,7 @@ func (n *Node) consumerWorkers(id catalog.ObjectID) uint64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	var workers uint64
-	for _, sub := range e.subs[uint64(id)] {
+	for _, sub := range e.subs[id] {
 		workers += uint64(len(sub.workers))
 	}
 	return workers
@@ -458,7 +459,7 @@ func (m *shardMetrics) OutboxDiscarded(cause string, n uint64) {
 
 // outboxOf returns the counters of the outbox of the shard shardID since
 // the node began to lead it.
-func (a *nodeMetricsAgg) outboxOf(shardID string) (delivered uint64, discarded map[string]uint64) {
+func (a *nodeMetricsAgg) outboxOf(shardID ids.ShardID) (delivered uint64, discarded map[string]uint64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	c := a.outbox[shardID]
@@ -494,7 +495,7 @@ func (n *Node) outboxMetrics() (metrics.Outbox, error) {
 		if err != nil {
 			return metrics.Outbox{}, err
 		}
-		s.ShardID = sh.id
+		s.ShardID = string(sh.id)
 		s.Delivered, s.Discarded = n.metricsAgg.outboxOf(sh.id)
 		out.Shards[i] = s
 	}
@@ -525,7 +526,7 @@ func outboxPending(v *statemachine.View, now time.Time) (metrics.OutboxShard, er
 		if err != nil {
 			return err
 		}
-		oldest, groups = k.OldestMicros, true
+		oldest, groups = int64(k.OldestMicros), true
 		return errStop
 	})
 	if err != nil && !errors.Is(err, errStop) {
@@ -539,7 +540,7 @@ func outboxPending(v *statemachine.View, now time.Time) (metrics.OutboxShard, er
 
 // ScheduleSkipped adds the scheduled times that an entry of the shard
 // skipped of the firing of the Schedule id to the counters of the node.
-func (m *shardMetrics) ScheduleSkipped(id uint64, n adjudicator.ScheduleSkips) {
+func (m *shardMetrics) ScheduleSkipped(id ids.ObjectID, n adjudicator.ScheduleSkips) {
 	a := m.agg
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -572,9 +573,9 @@ func (n *Node) scheduleMetrics() ([]metrics.Schedule, error) {
 	if err != nil {
 		return nil, err
 	}
-	live := make(map[uint64]bool, len(defs))
+	live := make(map[ids.ObjectID]bool, len(defs))
 	for _, d := range defs {
-		live[uint64(d.def.ID)] = true
+		live[d.def.ID] = true
 	}
 	n.metricsAgg.mu.Lock()
 	forgetDropped(n.metricsAgg.skipped, live, highest)
@@ -590,13 +591,13 @@ func (n *Node) scheduleMetrics() ([]metrics.Schedule, error) {
 		if err != nil {
 			return nil, errors.Join(err, v.Close())
 		}
-		st, err := readScheduleState(v, uint64(d.def.ID))
+		st, err := readScheduleState(v, d.def.ID)
 		if err != nil {
 			return nil, errors.Join(err, v.Close())
 		}
 		s := metrics.Schedule{SchemaName: d.schema, ScheduleName: d.name, Overdue: overdue(c, st, now)}
 		n.metricsAgg.mu.Lock()
-		skips := n.metricsAgg.skipped[uint64(d.def.ID)]
+		skips := n.metricsAgg.skipped[d.def.ID]
 		n.metricsAgg.mu.Unlock()
 		s.SkippedMissed, s.SkippedStillRunning = skips.Missed, skips.StillRunning
 		out = append(out, s)
@@ -623,7 +624,7 @@ func (n *Node) deliveryMetrics() ([]metrics.Delivery, error) {
 	}
 	n.metricsAgg.forgetDroppedConsumers(defs, highest)
 	out := make([]metrics.Delivery, len(defs))
-	oldest := make([]int64, len(defs))
+	oldest := make([]ids.EpochMicros, len(defs))
 	for i, d := range defs {
 		counts := n.metricsAgg.counted(d.id)
 		out[i] = metrics.Delivery{
@@ -650,7 +651,7 @@ func (n *Node) deliveryMetrics() ([]metrics.Delivery, error) {
 			c.DroppedUnconsumed += t.DroppedUnconsumedCount
 			c.DeadLetterDropped += t.DLQDroppedCount
 			c.Redriven += t.RedrivenCount
-			inflight := metrics.ShardInflight{ShardID: sh.id}
+			inflight := metrics.ShardInflight{ShardID: string(sh.id)}
 			err = access.ReadConsumerTenants(look, nil, d.id, d.stream, tenant.Key{}, func(ct access.ConsumerTenant) error {
 				c.PendingEvents += ct.Stats.PendingCount()
 				c.BlockedOrderingKeys += ct.Stats.BlockedKeyCount()
@@ -675,7 +676,7 @@ func (n *Node) deliveryMetrics() ([]metrics.Delivery, error) {
 	for i := range out {
 		if oldest[i] != math.MaxInt64 {
 			out[i].HasOldestPending = true
-			out[i].OldestPendingAge = max(0, now.Sub(time.UnixMicro(oldest[i])))
+			out[i].OldestPendingAge = max(0, now.Sub(oldest[i].Time()))
 		}
 	}
 	return out, nil

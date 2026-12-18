@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
@@ -26,9 +27,9 @@ func TestConcurrentReadsOfOneFileDecodeApart(t *testing.T) {
 	snap := s.Snapshot()
 	defer snap.Close()
 	part := snap.TableProjection(10).Parts()[0]
-	var cols []uint64
+	var cols []ids.ColumnID
 	for _, c := range allColumns {
-		cols = append(cols, c.ID)
+		cols = append(cols, ids.ColumnID(c.ID))
 	}
 	type at struct{ rg, start, n int }
 	var reads []at

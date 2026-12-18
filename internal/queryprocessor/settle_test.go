@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -45,9 +46,9 @@ func deliveryReceipt(t *testing.T, consumer uint64, tn tenant.Key) string {
 // object and an event of the tenant tn, or of no tenant for the zero Key.
 func receiptOfKind(t *testing.T, kind keyspace.ReceiptKind, object uint64, tn tenant.Key) string {
 	t.Helper()
-	r := keyspace.Receipt{Kind: kind, ObjectID: object, EventID: [16]byte{1}, SeekEpoch: 1, Token: 7}
+	r := keyspace.Receipt{Kind: kind, ObjectID: ids.ObjectID(object), EventID: [16]byte{1}, SeekEpoch: 1, Token: 7}
 	if id, ok := tn.Get(); ok {
-		r.Tenant = keyspace.ForTenant(tn.TypeID(), id)
+		r.Tenant = keyspace.ForTenant(ids.TenantTypeID(tn.TypeID()), id)
 	}
 	s, err := keyspace.EncodeReceipt(r)
 	if err != nil {

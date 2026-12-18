@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
@@ -96,10 +97,10 @@ const (
 // that the run of the fences takes as the other tenant of the shard.
 func fenceSibling() string {
 	sm := shardmap.Default()
-	want := sm.ShardForTenant(sqlmodel.TenantType, fenceTenant)
+	want := sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), fenceTenant)
 	for k := 0; ; k++ {
 		id := fmt.Sprintf("%s%d", fenceSiblingPrefix, k)
-		if sm.ShardForTenant(sqlmodel.TenantType, id) == want {
+		if sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), id) == want {
 			return id
 		}
 	}

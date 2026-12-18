@@ -9,6 +9,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -30,9 +31,9 @@ type checkFixture struct {
 // scriptFixture is the content of a fixture, as the tests of the checks
 // read it.
 type scriptFixture struct {
-	History []history.Event         `json:"history"`
-	Commits []history.Commit        `json:"commits"`
-	ShardOf map[logentry.LSN]string `json:"shard_of,omitempty"`
+	History []history.Event              `json:"history"`
+	Commits []history.Commit             `json:"commits"`
+	ShardOf map[logentry.LSN]ids.ShardID `json:"shard_of,omitempty"`
 }
 
 // sharedLinearizeRequests returns the requests of the script of the
@@ -306,7 +307,7 @@ func TestCheckScriptFixtures(t *testing.T) {
 
 // runFixtureScript runs the requests reqs on a server, and returns the
 // history, the commits, and the shards of the commits.
-func runFixtureScript(t *testing.T, reqs []txOp, want []history.Outcome) ([]history.Event, []history.Commit, map[logentry.LSN]string) {
+func runFixtureScript(t *testing.T, reqs []txOp, want []history.Outcome) ([]history.Event, []history.Commit, map[logentry.LSN]ids.ShardID) {
 	t.Helper()
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
@@ -410,7 +411,7 @@ func TestSharedLinearizeSchedulesPassTheSerialRun(t *testing.T) {
 		}
 		order = append(order, g1, m2, d1)
 		commits := make([]history.Commit, len(order))
-		shardOf := make(map[logentry.LSN]string, len(order))
+		shardOf := make(map[logentry.LSN]ids.ShardID, len(order))
 		for k, lsn := range order {
 			commits[k] = history.Commit{LSN: logentry.LSN(k + 1), Data: byLSN[lsn].Data}
 			shardOf[logentry.LSN(k+1)] = isShardOf[lsn]
@@ -455,7 +456,7 @@ func TestSharedLinearizeSchedulesPassTheSerialRun(t *testing.T) {
 			})
 			order = append(order, moved...)
 			re := make([]history.Commit, len(order))
-			reShard := make(map[logentry.LSN]string, len(order))
+			reShard := make(map[logentry.LSN]ids.ShardID, len(order))
 			for k, cm := range order {
 				re[k] = history.Commit{LSN: logentry.LSN(k + 1), Data: cm.Data}
 				reShard[logentry.LSN(k+1)] = shardOf[cm.LSN]

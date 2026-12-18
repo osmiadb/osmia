@@ -10,8 +10,8 @@ import (
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -41,8 +41,8 @@ func settleOn(t *testing.T, n *Node, sh *shardUnit, stream catalog.ObjectID, id 
 		t.Fatal(err)
 	}
 	op := commitrequest.ConsumerSettle{
-		Stream: logentry.StreamID(stream), Consumer: id, HasTenant: r.Tenant.HasTenant(), EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
-		Action: action, HasDelay: delay > 0, DelayMicros: delay.Microseconds(), LatestMicros: latestTimestampMicros,
+		Stream: stream, Consumer: ids.ObjectID(id), Tenant: r.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+		Action: action, Delay: delayOf(delay), LatestMicros: latestTimestampMicros,
 	}
 	if _, err := n.consumerCommit(t.Context(), sh, op); err != nil {
 		t.Fatal(err)
@@ -161,8 +161,8 @@ var deadlineCases = map[adjudicator.DeadlineKind]deadlineCase{
 		id := createSchedule(t, n, "tick", s)
 		at := clk.Now().Truncate(time.Minute).Add(time.Minute)
 		return at, func() bool {
-			st := readState(t, n.global, func(v *statemachine.View) (keyspace.ScheduleState, error) { return readScheduleState(v, uint64(id)) })
-			return st.HasLastScheduled && st.LastScheduledMicros == at.UnixMicro()
+			st := readState(t, n.global, func(v *statemachine.View) (keyspace.ScheduleState, error) { return readScheduleState(v, id) })
+			return st.HasLastScheduled && st.LastScheduledMicros == ids.EpochMicros(at.UnixMicro())
 		}
 	},
 }

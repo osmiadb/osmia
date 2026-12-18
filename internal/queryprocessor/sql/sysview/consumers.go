@@ -3,6 +3,7 @@ package sysview
 import (
 	"fmt"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
@@ -146,7 +147,7 @@ type deliveryCounts struct {
 	pending, delivering, retryWaiting, deferred, blocked uint64
 	// oldestPendingAt is the time at which the oldest event that waits for a
 	// delivery began to wait, in microseconds, when pending is more than 0.
-	oldestPendingAt int64
+	oldestPendingAt ids.EpochMicros
 }
 
 // add adds the counts s of a tenant to d.
@@ -174,7 +175,7 @@ func (d deliveryCounts) oldestPendingAge(c *Context, id catalog.ObjectID) (types
 	if d.pending == 0 {
 		return types.Null(), nil
 	}
-	return interval(id, "pending event age", max(0, c.Now.UnixMicro()-d.oldestPendingAt))
+	return interval(id, "pending event age", max(0, int64(ids.EpochMicrosOf(c.Now)-d.oldestPendingAt)))
 }
 
 // workers returns the number of the Consume streams connected to the
@@ -284,7 +285,7 @@ func readConsumerTenants(c *Context, yield func(row systemviews.ConsumerTenantsR
 			if !ok {
 				return nil
 			}
-			typeName, err := c.tenantTypeName(ct.Tenant.TypeID())
+			typeName, err := c.tenantTypeName(uint64(ct.Tenant.TypeID()))
 			if err != nil {
 				return err
 			}

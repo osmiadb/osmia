@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -71,11 +72,11 @@ func lagAndCatchUp(c *simCluster) lagged {
 
 	c.sim.Heal(3)
 	c.caughtUp(3, 1)
-	for _, id := range []string{shardmap.MetaID, shardmap.GlobalID, shardA} {
+	for _, id := range []string{string(shardmap.MetaID), string(shardmap.GlobalID), shardA} {
 		if got := c.groupOf(id).Info(3).CompactedLSN; got == 0 {
 			t.Fatalf("node 3 caught up on shard %q without a snapshot", id)
 		}
-		if !isClosed(c.nodes[3].n.byID[id].run.caughtUp()) {
+		if !isClosed(c.nodes[3].n.byID[ids.ShardID(id)].run.caughtUp()) {
 			t.Fatalf("the run of the journal of shard %q on node 3 did not count the entries of the snapshot as passed", id)
 		}
 	}
@@ -166,16 +167,16 @@ func staleSharedCommit(c *simCluster, n *Node, l lagged) error {
 	c.t.Helper()
 	ctx, cancel := c.within(time.Minute)
 	defer cancel()
-	sh := n.byID[l.shardA]
+	sh := n.byID[ids.ShardID(l.shardA)]
 	adj := shardAdjudicator{termAdjudicator{n: n, sh: sh}}
 	key := []byte("node test key")
 	ans, err := adj.Commit(ctx, commitrequest.Request{
-		Snapshot:       sh.log.CommittedLSN(),
-		Writes:         []commitrequest.Range{commitrequest.Point(key)},
-		Mutations:      []logentry.Mutation{logentry.TablePut{Key: key, Value: []byte("x")}},
-		Catalog:        sh.catalogVersion(),
-		SharedSnapshot: l.shared,
-		SharedReads:    []commitrequest.Range{{Lower: []byte{0}, Upper: []byte{0xff, 0xff, 0xff, 0xff}}},
+		Snapshot:           sh.log.CommittedLSN(),
+		Writes:             []commitrequest.Range{commitrequest.Point(key)},
+		Mutations:          []logentry.Mutation{logentry.TablePut{Key: key, Value: []byte("x")}},
+		BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
+		SharedSnapshot:     l.shared,
+		SharedReads:        []commitrequest.Range{{Lower: []byte{0}, Upper: []byte{0xff, 0xff, 0xff, 0xff}}},
 	})
 	if err != nil {
 		return err

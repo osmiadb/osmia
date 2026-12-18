@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -25,14 +26,14 @@ import (
 // commits in the commit order, and the shard of each commit, or nil for a
 // run on one shard.
 type scriptFixture struct {
-	History []history.Event         `json:"history"`
-	Commits []history.Commit        `json:"commits"`
-	ShardOf map[logentry.LSN]string `json:"shard_of,omitempty"`
+	History []history.Event              `json:"history"`
+	Commits []history.Commit             `json:"commits"`
+	ShardOf map[logentry.LSN]ids.ShardID `json:"shard_of,omitempty"`
 }
 
 // loadScript returns the operations, the commits, and the shards of the
 // commits of the fixture name.
-func loadScript(t *testing.T, name string) ([]history.Op, []history.Commit, map[logentry.LSN]string) {
+func loadScript(t *testing.T, name string) ([]history.Op, []history.Commit, map[logentry.LSN]ids.ShardID) {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join("testdata", "scripts", name+".json"))
 	if err != nil {
@@ -131,7 +132,7 @@ func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
 		}
 		rawOrder = append(rawOrder, g1OrigLSN, m2OrigLSN, d1OrigLSN)
 		reCommits := make([]history.Commit, len(rawOrder))
-		reShardOf := make(map[logentry.LSN]string, len(rawOrder))
+		reShardOf := make(map[logentry.LSN]ids.ShardID, len(rawOrder))
 		for idx, origLSN := range rawOrder {
 			newLSN := logentry.LSN(idx + 1)
 			reCommits[idx] = history.Commit{LSN: newLSN, Data: byLSN[origLSN].Data}
@@ -220,7 +221,7 @@ func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
 		// D0 on tenant-1 starts after M2 ended -> M2 -> D0 -> D1 (same shard).
 		// D1 linearizes before G1 -> D1 -> G1, forming cycle G1 -> M2 -> D0 -> D1 -> G1.
 		sm := shardmap.Default()
-		s1 := sm.ShardForTenant(sqlmodel.TenantType, "tenant-1")
+		s1 := sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), "tenant-1")
 		const (
 			lsnM1 logentry.LSN = 1
 			lsnG0 logentry.LSN = 2
@@ -247,9 +248,9 @@ func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
 			model:      newTxModel(),
 			multiShard: true,
 			metaLSNs:   []logentry.LSN{lsnM1, lsnM2},
-			shardOf: map[logentry.LSN]string{
-				lsnM1: shardmap.MetaID, lsnG0: shardmap.GlobalID, lsnG1: shardmap.GlobalID,
-				lsnM2: shardmap.MetaID, lsnD0: s1, lsnD1: s1,
+			shardOf: map[logentry.LSN]ids.ShardID{
+				lsnM1: ids.ShardID(string(shardmap.MetaID)), lsnG0: ids.ShardID(string(shardmap.GlobalID)), lsnG1: ids.ShardID(string(shardmap.GlobalID)),
+				lsnM2: ids.ShardID(string(shardmap.MetaID)), lsnD0: s1, lsnD1: s1,
 			},
 			metaChanged: map[logentry.LSN]*objectScope{
 				lsnM1: {tables: map[string]bool{"sh_cfg": true, "tn_sh_out": true, "alta": true}},
@@ -292,7 +293,7 @@ func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
 // The readers commit after G1 and M2, in their order, and the intervals of
 // G1, M2, and of each reader are given. The readers read the state of
 // sh_cfg that G0 wrote.
-func sharedRenameSchedule(t *testing.T, fixture string, g1, m2 [2]int, readers ...[2]int) ([]history.Op, []history.Commit, map[logentry.LSN]string) {
+func sharedRenameSchedule(t *testing.T, fixture string, g1, m2 [2]int, readers ...[2]int) ([]history.Op, []history.Commit, map[logentry.LSN]ids.ShardID) {
 	t.Helper()
 	ops, commits, shardOf := loadScript(t, fixture)
 	first := len(ops) - 2 - len(readers)
@@ -309,7 +310,7 @@ func sharedRenameSchedule(t *testing.T, fixture string, g1, m2 [2]int, readers .
 	}
 	order := append(slices.DeleteFunc(slices.Clone(commits), func(cm history.Commit) bool { return last[cm.LSN] }), moved...)
 	re := make([]history.Commit, len(order))
-	reShard := map[logentry.LSN]string{}
+	reShard := map[logentry.LSN]ids.ShardID{}
 	for k, cm := range order {
 		lsn := logentry.LSN(k + 1)
 		re[k] = history.Commit{LSN: lsn, Data: cm.Data}
@@ -532,7 +533,7 @@ func TestSharedLinearizeNominalTypeScope(t *testing.T) {
 	readCast := parseStmt("SELECT k, CAST(v AS nom_v) FROM sh_cfg WHERE k = 1")
 	readUnnest := parseStmt("SELECT u.x FROM unnest($p1) AS u(x Nullable(Array(nom_v)))")
 	sm := shardmap.Default()
-	s1 := sm.ShardForTenant(sqlmodel.TenantType, "tenant-1")
+	s1 := sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), "tenant-1")
 	d1LSN := createTypeLSN + 1
 	for _, tc := range []struct {
 		name string
@@ -549,7 +550,7 @@ func TestSharedLinearizeNominalTypeScope(t *testing.T) {
 				multiShard:   true,
 				metaLSNs:     []logentry.LSN{cClean.committed[0][0], createTypeLSN},
 				shard0LSNs:   cClean.shard0LSNs,
-				maxSharedLSN: map[string]logentry.LSN{s1: g0LSN},
+				maxSharedLSN: map[ids.ShardID]logentry.LSN{s1: g0LSN},
 				metaChanged:  cClean.metaChanged,
 				commitScope:  map[logentry.LSN]*objectScope{},
 			}
@@ -605,7 +606,7 @@ func TestSharedLinearizeNominalTypeScope(t *testing.T) {
 				model:      m,
 				multiShard: true,
 				metaLSNs:   []logentry.LSN{lsnM1, lsnCreate, lsnDrop},
-				shardOf:    map[logentry.LSN]string{lsnM1: shardmap.MetaID, lsnCreate: shardmap.MetaID, lsnDrop: shardmap.MetaID},
+				shardOf:    map[logentry.LSN]ids.ShardID{lsnM1: ids.ShardID(string(shardmap.MetaID)), lsnCreate: ids.ShardID(string(shardmap.MetaID)), lsnDrop: ids.ShardID(string(shardmap.MetaID))},
 				metaChanged: map[logentry.LSN]*objectScope{
 					lsnM1:     {tables: map[string]bool{"sh_cfg": true}},
 					lsnCreate: {types: map[string]bool{"nom_v": true}},
@@ -628,9 +629,9 @@ func TestMatchCrossTenantInFindsWideWindowPivotMatch(t *testing.T) {
 	byShard := map[string]string{}
 	for idx := range 200 {
 		tn := fmt.Sprintf("tenant-%d", idx)
-		sid := sm.ShardForTenant(sqlmodel.TenantType, tn)
-		if _, ok := byShard[sid]; !ok {
-			byShard[sid] = tn
+		sid := sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn)
+		if _, ok := byShard[string(sid)]; !ok {
+			byShard[string(sid)] = tn
 		}
 		if len(byShard) == 4 {
 			break
@@ -649,9 +650,9 @@ func TestMatchCrossTenantInFindsWideWindowPivotMatch(t *testing.T) {
 	// 11 distinct versions per shard (> 10^4 > 4096 total combinations).
 	setupOps, setupCommits, _ := loadScript(t, "cross_tenant_setup")
 
-	setupShardOf := make(map[logentry.LSN]string, len(setupCommits))
+	setupShardOf := make(map[logentry.LSN]ids.ShardID, len(setupCommits))
 	for _, cm := range setupCommits {
-		setupShardOf[cm.LSN] = shardmap.MetaID
+		setupShardOf[cm.LSN] = ids.ShardID(string(shardmap.MetaID))
 	}
 	c, err := TransactionsOnShards(setupOps, setupCommits, setupShardOf)
 	if err != nil {
@@ -693,7 +694,7 @@ func TestMatchCrossTenantInFindsWideWindowPivotMatch(t *testing.T) {
 			row := []history.Value{history.StringValue(tn), history.Int64Value(k), history.StringValue(fmt.Sprintf("w-%d-%d", r, sIdx)), history.BoolValue(true), history.Int64Value(100)}
 			curRows = append(slices.Clone(curRows), row)
 			c.lsns = append(c.lsns, nextLSN)
-			c.shardOf[nextLSN] = sid
+			c.shardOf[nextLSN] = ids.ShardID(sid)
 			c.model.versions["tn0"] = append(c.model.versions["tn0"], &tableVersion{lsn: nextLSN, table: tn0, rows: slices.Clone(curRows)})
 			roundLSNs[r][sIdx] = nextLSN
 			nextLSN++

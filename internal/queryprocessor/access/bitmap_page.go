@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -352,7 +353,7 @@ func (w *phaseWalk) stoppedSpan() (lower, upper []byte, ok bool) {
 // mark extends the span of the phase of w that the walk records to the value
 // encVal of <col>.
 func (w *phaseWalk) mark(s *orderScan, encVal []byte) error {
-	gSpan, err := keyspace.BitmapForwardValueEncodedSpan(s.tableID, s.cols[0].spec.id, s.kt, encVal)
+	gSpan, err := keyspace.BitmapForwardValueEncodedSpan(ids.ObjectID(s.tableID), s.cols[0].spec.id, s.kt, encVal)
 	if err != nil {
 		return err
 	}
@@ -376,14 +377,14 @@ func (s *orderScan) lookaheadChunk(w *phaseWalk, key, val []byte, encVal []byte,
 	}
 	g := bitmap.NewRoaring()
 	ch.ForEach(func(off uint16) bool {
-		rid := keyspace.BitmapRowID(chunkID, off)
-		if s.whereBM != nil && !s.whereBM.Contains(rid) {
+		rid := keyspace.BitmapRowID(ids.ChunkID(chunkID), off)
+		if s.whereBM != nil && !s.whereBM.Contains(uint64(rid)) {
 			return true
 		}
-		if !w.phase.isNull && s.extraNullBM != nil && s.extraNullBM.Contains(rid) {
+		if !w.phase.isNull && s.extraNullBM != nil && s.extraNullBM.Contains(uint64(rid)) {
 			return true
 		}
-		g.Add(rid)
+		g.Add(uint64(rid))
 		return true
 	})
 	if err := s.walk(g); err != nil {
@@ -478,12 +479,12 @@ func (s *orderScan) anyMatch(g *bitmap.RoaringBitmap, encVal []byte) (bool, erro
 // its value, and its chunk ID.
 func (s *orderScan) parseChunkKey(key []byte) (encVal []byte, orderVal types.Value, chunkID uint64, err error) {
 	c := s.cols[0]
-	_, _, _, bv, cid, err := keyspace.DecodeBitmapForwardKey(key, s.t.Def.TenantTypeID(), c.valKind)
+	_, _, _, bv, cid, err := keyspace.DecodeBitmapForwardKey(key, ids.TenantTypeID(s.t.Def.TenantTypeID()), c.valKind)
 	if err != nil {
 		return nil, types.Value{}, 0, err
 	}
 	if bv.IsNull() {
-		return bitmapNullEncoded, types.Null(), cid, nil
+		return bitmapNullEncoded, types.Null(), uint64(cid), nil
 	}
 	v, err := keyValueOf(c.spec.colType, bv.Value())
 	if err != nil {
@@ -495,10 +496,10 @@ func (s *orderScan) parseChunkKey(key []byte) (encVal []byte, orderVal types.Val
 	if err != nil {
 		return nil, types.Value{}, 0, err
 	}
-	return bytes.Clone(rest[:len(rest)-len(afterVal)]), v, cid, nil
+	return bytes.Clone(rest[:len(rest)-len(afterVal)]), v, uint64(cid), nil
 }
 
-func buildBitmapPagePhases(t Table, tableID uint64, spec bitmapIndexSpec, kt keyspace.Tenant, effDesc, effNullsFirst bool, opts BitmapPageOptions) (phases []bitmapPagePhase, boundaryEncVal, boundaryPK []byte, err error) {
+func buildBitmapPagePhases(t Table, tableID ids.ObjectID, spec bitmapIndexSpec, kt keyspace.Tenant, effDesc, effNullsFirst bool, opts BitmapPageOptions) (phases []bitmapPagePhase, boundaryEncVal, boundaryPK []byte, err error) {
 	b := opts.Boundary
 	includeNull := !opts.OrderExcludeNull
 	includeNonNull := !opts.OrderNullOnly
@@ -573,7 +574,7 @@ func buildBitmapPagePhases(t Table, tableID uint64, spec bitmapIndexSpec, kt key
 			if err != nil {
 				return nil, nil, nil, invalidPageBoundary()
 			}
-			_, _, pkBytes, err := keyspace.DecodeTableRowPrefix(rk, t.Def.TenantTypeID())
+			_, _, pkBytes, err := keyspace.DecodeTableRowPrefix(rk, ids.TenantTypeID(t.Def.TenantTypeID()))
 			if err != nil {
 				return nil, nil, nil, invalidPageBoundary()
 			}

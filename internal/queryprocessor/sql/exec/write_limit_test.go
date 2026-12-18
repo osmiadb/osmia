@@ -55,7 +55,7 @@ func TestAWriteWithAnOrderOfNoKeyHoldsTheRowsOfItsLimit(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", q.sql, err)
 		}
-		if got := ids(res.Rows); !slices.Equal(got, q.want) || res.Count != uint64(len(q.want)) {
+		if got := idList(res.Rows); !slices.Equal(got, q.want) || res.Count != uint64(len(q.want)) {
 			t.Errorf("%s writes %v, %d rows, want %v", q.sql, got, res.Count, q.want)
 		}
 		if peak := acct.PeakMemory(); peak > 1<<20 {
@@ -96,7 +96,7 @@ func TestAWriteInTheOrderOfItsKeyStopsAtItsLimit(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", q.sql, err)
 		}
-		if got := ids(res.Rows); !slices.Equal(got, q.want) {
+		if got := idList(res.Rows); !slices.Equal(got, q.want) {
 			t.Errorf("%s writes %v, want %v", q.sql, got, q.want)
 		}
 		if got := read[keys.TableRow]; got != len(q.want) {
@@ -125,7 +125,7 @@ func TestAWriteInTheOrderOfAnIndexStopsAtItsLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := ids(res.Rows); !slices.Equal(got, []int64{2995, 2988, 2981}) {
+	if got := idList(res.Rows); !slices.Equal(got, []int64{2995, 2988, 2981}) {
 		t.Errorf("%s writes %v, want [2995 2988 2981]", sql, got)
 	}
 	if got := read[keys.TableRow] + read[keys.RowIdMap]; got > 6 {
@@ -174,7 +174,7 @@ func TestAWriteWithAnOrderOfNoKeyAndNoLimitHoldsEveryRow(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", q.sql, err)
 		}
-		if got := ids(res.Rows); !slices.Equal(got, q.want) || res.Count != n {
+		if got := idList(res.Rows); !slices.Equal(got, q.want) || res.Count != n {
 			t.Errorf("%s writes %v, %d rows, want %v", q.sql, got, res.Count, q.want)
 		}
 		if peak := acct.PeakMemory(); peak < 2*n*64<<10 {

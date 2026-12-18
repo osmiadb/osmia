@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
@@ -194,7 +195,7 @@ func (n *Node) columnarWork(ctx context.Context, sh *shardUnit) (written uint64,
 	sh.applyMu.Unlock()
 	for _, p := range parts {
 		if p.OldestMarkMicros > 0 {
-			due := time.UnixMicro(p.OldestMarkMicros).Add(markRewriteAge)
+			due := time.UnixMicro(int64(p.OldestMarkMicros)).Add(markRewriteAge)
 			if n.columnar.due.IsZero() || due.Before(n.columnar.due) {
 				n.columnar.due = due
 			}
@@ -254,7 +255,7 @@ func rewriteCandidate(parts []statemachine.ColumnarPart, now time.Time) (statema
 	if i := slices.IndexFunc(parts, func(p statemachine.ColumnarPart) bool { return p.Meta.GetOldestDeletedAtMicros() > 0 }); i >= 0 {
 		return parts[i], true
 	}
-	due := now.Add(-markRewriteAge).UnixMicro()
+	due := ids.EpochMicrosOf(now.Add(-markRewriteAge))
 	i := slices.IndexFunc(parts, func(p statemachine.ColumnarPart) bool {
 		marked := p.Meta.GetMarkedRows()
 		return marked > 0 && (marked*5 >= p.Meta.GetRowCount() || p.OldestMarkMicros <= due)
@@ -387,9 +388,9 @@ func (n *Node) sealNext(sh *shardUnit) (uint64, bool, error) {
 		return 0, false, err
 	}
 	n.beforeStepView(sh)
-	id, typeID := uint64(chosen.ID), chosen.TenantTypeID()
+	id, typeID := chosen.ID, chosen.TenantTypeID()
 	sh.applyMu.Lock()
-	tracked, err := m.TrackProjection(id, typeID)
+	tracked, err := m.TrackProjection(id, ids.TenantTypeID(typeID))
 	sh.applyMu.Unlock()
 	if err != nil || !tracked {
 		return 0, false, err
@@ -411,7 +412,7 @@ func (n *Node) sealNext(sh *shardUnit) (uint64, bool, error) {
 		targets[i] = statemachine.SealTarget{Tenant: tn.tenant, RowID: tn.to}
 	}
 	cols, pos := projected(def)
-	b, err := v.BuildSeal(id, typeID, targets, cols, sealFill(def, cols, pos))
+	b, err := v.BuildSeal(id, ids.TenantTypeID(typeID), targets, cols, sealFill(def, cols, pos))
 	if err != nil {
 		return 0, true, errors.Join(err, v.Close())
 	}
@@ -471,12 +472,12 @@ func tablesOf(v *statemachine.View) ([]*catalog.Table, error) {
 // has fewer unsealed live rows than threshold. A tenant whose purge left
 // rows in a file waits for the rewrite of the file.
 func sealable(v *statemachine.View, def *catalog.Table, threshold int64) ([]sealTenant, error) {
-	id, typeID := uint64(def.ID), def.TenantTypeID()
+	id, typeID := def.ID, def.TenantTypeID()
 	var tenants []sealTenant
 	var upper uint64
 	span := keyspace.RowIdCounterGroupSpan(id)
 	err := v.Scan(span.Start, span.End, func(key, value []byte) error {
-		_, tn, err := keyspace.DecodeRowIdCounterKey(key, typeID)
+		_, tn, err := keyspace.DecodeRowIdCounterKey(key, ids.TenantTypeID(typeID))
 		if err != nil {
 			return err
 		}
@@ -500,11 +501,11 @@ func sealable(v *statemachine.View, def *catalog.Table, threshold int64) ([]seal
 	}
 	var live int64
 	for _, tn := range tenants {
-		lower, err := keyspace.RowIdMapKey(id, tn.tenant, tn.from+1)
+		lower, err := keyspace.RowIdMapKey(id, tn.tenant, ids.RowID(tn.from+1))
 		if err != nil {
 			return nil, err
 		}
-		end, err := keyspace.RowIdMapKey(id, tn.tenant, tn.to+1)
+		end, err := keyspace.RowIdMapKey(id, tn.tenant, ids.RowID(tn.to+1))
 		if err != nil {
 			return nil, err
 		}
@@ -540,7 +541,7 @@ func rowFill(def *catalog.Table, cols []columnar.Column, pos []int) statemachine
 		if err != nil {
 			return false, err
 		}
-		if rowID != r.RowID {
+		if rowID != uint64(r.RowID) {
 			return false, fmt.Errorf("the row of the key %x has the Row ID %d, and the row ID map names %d", key, rowID, r.RowID)
 		}
 		r.KVBytes = uint32(access.RowMemorySize(len(key)+len(value), row))
@@ -550,7 +551,7 @@ func rowFill(def *catalog.Table, cols []columnar.Column, pos []int) statemachine
 
 // rewrite rewrites the file hash of the table tableID on the shard sh, and
 // returns the bytes of its new files.
-func (n *Node) rewrite(sh *shardUnit, tableID uint64, hash [sha256.Size]byte) (uint64, error) {
+func (n *Node) rewrite(sh *shardUnit, tableID ids.ObjectID, hash [sha256.Size]byte) (uint64, error) {
 	n.beforeStepView(sh)
 	v, err := sh.machine.Views().View()
 	if err != nil {
@@ -561,7 +562,7 @@ func (n *Node) rewrite(sh *shardUnit, tableID uint64, hash [sha256.Size]byte) (u
 		return 0, errors.Join(err, v.Close())
 	}
 	cols, pos := projected(def)
-	b, err := v.BuildRewrite(tableID, def.TenantTypeID(), hash, cols, rowFill(def, cols, pos))
+	b, err := v.BuildRewrite(tableID, ids.TenantTypeID(def.TenantTypeID()), hash, cols, rowFill(def, cols, pos))
 	if err != nil {
 		return 0, errors.Join(err, v.Close())
 	}
@@ -583,7 +584,7 @@ func (n *Node) beforeStepView(sh *shardUnit) {
 // v, for a step of the Columnar Store. It fails with
 // statemachine.ErrProjectionStale when the state has no table tableID: a
 // DROP TABLE came after the step chose its work.
-func stepTableDef(v *statemachine.View, tableID uint64) (*catalog.Table, error) {
+func stepTableDef(v *statemachine.View, tableID ids.ObjectID) (*catalog.Table, error) {
 	def, found, err := tableDef(v, tableID)
 	if err == nil && !found {
 		err = fmt.Errorf("the table %d has no descriptor: %w", tableID, statemachine.ErrProjectionStale)
@@ -593,7 +594,7 @@ func stepTableDef(v *statemachine.View, tableID uint64) (*catalog.Table, error) 
 
 // tableDef returns the definition of the table tableID in the state of v,
 // and false when the state has no descriptor of it.
-func tableDef(v *statemachine.View, tableID uint64) (*catalog.Table, bool, error) {
+func tableDef(v *statemachine.View, tableID ids.ObjectID) (*catalog.Table, bool, error) {
 	value, found, err := v.Get(keyspace.DescriptorKey(tableID))
 	if err != nil || !found {
 		return nil, false, err

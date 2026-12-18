@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -113,7 +114,7 @@ func TestSerialStepsPreservesPreCommitSlotOnSharedReorder(t *testing.T) {
 		return p.Statement
 	}
 	sm := shardmap.Default()
-	s1 := sm.ShardForTenant(sqlmodel.TenantType, "ta")
+	s1 := sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), "ta")
 	const (
 		lsnM  logentry.LSN = 1
 		lsnG1 logentry.LSN = 2
@@ -147,7 +148,7 @@ func TestSerialStepsPreservesPreCommitSlotOnSharedReorder(t *testing.T) {
 		model:           m,
 		multiShard:      true,
 		metaLSNs:        []logentry.LSN{lsnM},
-		shardOf:         map[logentry.LSN]string{lsnM: shardmap.MetaID, lsnG1: shardmap.GlobalID, lsnD1: s1},
+		shardOf:         map[logentry.LSN]ids.ShardID{lsnM: ids.ShardID(string(shardmap.MetaID)), lsnG1: ids.ShardID(string(shardmap.GlobalID)), lsnD1: s1},
 		sharedLinearize: map[logentry.LSN]logentry.LSN{lsnD1: lsnM},
 		sharedSeen:      map[logentry.LSN]logentry.LSN{lsnD1: lsnM},
 		skipSerial:      map[logentry.LSN]bool{},
@@ -200,13 +201,13 @@ func TestReorderedReadSlotsDoesNotBreakOnOtherShardCommit(t *testing.T) {
 		return p.Statement
 	}
 	sm := shardmap.Default()
-	s1 := sm.ShardForTenant(sqlmodel.TenantType, "ta")
+	s1 := sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), "ta")
 	// Find a tenant on a different Data Shard than s1.
 	var otherTn, s2 string
 	for k := range 64 {
 		cand := "t_" + string(rune('a'+(k%26))) + string(rune('0'+(k/26)))
-		if sh := sm.ShardForTenant(sqlmodel.TenantType, cand); sh != s1 {
-			otherTn, s2 = cand, sh
+		if sh := sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), cand); sh != s1 {
+			otherTn, s2 = cand, string(sh)
 			break
 		}
 	}
@@ -257,7 +258,7 @@ func TestReorderedReadSlotsDoesNotBreakOnOtherShardCommit(t *testing.T) {
 		model:           m,
 		multiShard:      true,
 		metaLSNs:        []logentry.LSN{lsnM},
-		shardOf:         map[logentry.LSN]string{lsnM: shardmap.MetaID, lsnDs2: s2, lsnDs1: s1, lsnG1: shardmap.GlobalID},
+		shardOf:         map[logentry.LSN]ids.ShardID{lsnM: ids.ShardID(string(shardmap.MetaID)), lsnDs2: ids.ShardID(s2), lsnDs1: s1, lsnG1: ids.ShardID(string(shardmap.GlobalID))},
 		sharedLinearize: map[logentry.LSN]logentry.LSN{lsnDs1: lsnM},
 		sharedSeen:      map[logentry.LSN]logentry.LSN{lsnDs1: lsnM},
 		skipSerial:      map[logentry.LSN]bool{},
@@ -309,12 +310,12 @@ func TestReorderedReadSlotsDoesNotBreakOnOtherShardCommit(t *testing.T) {
 // D_s2 does not read a SHARED table itself.
 func TestReorderSharedCommitsEnforcesShardCausalFloorCycle(t *testing.T) {
 	sm := shardmap.Default()
-	s1 := sm.ShardForTenant(sqlmodel.TenantType, "ta")
+	s1 := sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), "ta")
 	var s2 string
 	for k := range 64 {
 		cand := "t_" + string(rune('a'+(k%26))) + string(rune('0'+(k/26)))
-		if sh := sm.ShardForTenant(sqlmodel.TenantType, cand); sh != s1 {
-			s2 = sh
+		if sh := sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), cand); sh != s1 {
+			s2 = string(sh)
 			break
 		}
 	}
@@ -354,9 +355,9 @@ func TestReorderSharedCommitsEnforcesShardCausalFloorCycle(t *testing.T) {
 		model:      newTxModel(),
 		multiShard: true,
 		metaLSNs:   []logentry.LSN{lsnM0, lsnM1},
-		shardOf: map[logentry.LSN]string{
-			lsnM0: shardmap.MetaID, lsnG0: shardmap.GlobalID, lsnG1: shardmap.GlobalID,
-			lsnDs2: s2, lsnM1: shardmap.MetaID, lsnD0: s1, lsnD1: s1,
+		shardOf: map[logentry.LSN]ids.ShardID{
+			lsnM0: ids.ShardID(string(shardmap.MetaID)), lsnG0: ids.ShardID(string(shardmap.GlobalID)), lsnG1: ids.ShardID(string(shardmap.GlobalID)),
+			lsnDs2: ids.ShardID(s2), lsnM1: ids.ShardID(string(shardmap.MetaID)), lsnD0: s1, lsnD1: s1,
 		},
 		metaChanged: map[logentry.LSN]*objectScope{
 			lsnM0: {tables: map[string]bool{"sh_cfg": true, "tn1": true, "tn2": true}},
@@ -505,7 +506,7 @@ func TestTableShapeRefusesATypeThatNoColumnCanHave(t *testing.T) {
 // SerialSteps, and report TX-3 from SerialPlan.
 func TestReorderSharedCommitsDetectsCycle(t *testing.T) {
 	sm := shardmap.Default()
-	s1 := sm.ShardForTenant(sqlmodel.TenantType, "ta")
+	s1 := sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), "ta")
 	const (
 		lsnM  logentry.LSN = 1
 		lsnG1 logentry.LSN = 2
@@ -530,7 +531,7 @@ func TestReorderSharedCommitsDetectsCycle(t *testing.T) {
 		model:           newTxModel(),
 		multiShard:      true,
 		metaLSNs:        []logentry.LSN{lsnM},
-		shardOf:         map[logentry.LSN]string{lsnM: shardmap.MetaID, lsnG1: shardmap.GlobalID, lsnG2: shardmap.GlobalID, lsnD1: s1, lsnD2: s1},
+		shardOf:         map[logentry.LSN]ids.ShardID{lsnM: ids.ShardID(string(shardmap.MetaID)), lsnG1: ids.ShardID(string(shardmap.GlobalID)), lsnG2: ids.ShardID(string(shardmap.GlobalID)), lsnD1: s1, lsnD2: s1},
 		sharedSeen:      map[logentry.LSN]logentry.LSN{lsnD1: lsnG2},
 		sharedLinearize: map[logentry.LSN]logentry.LSN{lsnD2: lsnG1},
 		skipSerial:      map[logentry.LSN]bool{},

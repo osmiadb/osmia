@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/filepool"
@@ -302,7 +303,7 @@ func TestOneFilePoolBoundsTheOpenFilesOfTheLayers(t *testing.T) {
 				k := r.IntN(len(views))
 				rg, err := views[k].RowGroup(0)
 				if err == nil {
-					err = rg.Read(&b, 0, 1, []uint64{1}, colpart.SysAll)
+					err = rg.Read(&b, 0, 1, []ids.ColumnID{1}, colpart.SysAll)
 				}
 				if err != nil {
 					return fmt.Errorf("read the .cpart file %d: %w", k, err)
@@ -336,7 +337,7 @@ func TestOneFilePoolBoundsTheOpenFilesOfTheLayers(t *testing.T) {
 		var b colpart.ColBatch
 		rg, err := pv.RowGroup(0)
 		if err == nil {
-			err = rg.Read(&b, 0, 1, []uint64{1}, colpart.SysAll)
+			err = rg.Read(&b, 0, 1, []ids.ColumnID{1}, colpart.SysAll)
 		}
 		if err != nil {
 			t.Fatal(err)

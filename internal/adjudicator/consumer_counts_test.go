@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -21,16 +22,16 @@ type countMetrics struct {
 	skipped map[uint64]ScheduleSkips
 }
 
-func (m *countMetrics) ScheduleSkipped(id uint64, n ScheduleSkips) {
+func (m *countMetrics) ScheduleSkipped(id ids.ObjectID, n ScheduleSkips) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.skipped == nil {
 		m.skipped = map[uint64]ScheduleSkips{}
 	}
-	s := m.skipped[id]
+	s := m.skipped[uint64(id)]
 	s.Missed += n.Missed
 	s.StillRunning += n.StillRunning
-	m.skipped[id] = s
+	m.skipped[uint64(id)] = s
 }
 
 // skippedOf returns the skipped times of the Schedule id that the entries
@@ -41,10 +42,10 @@ func (m *countMetrics) skippedOf(id uint64) ScheduleSkips {
 	return m.skipped[id]
 }
 
-func (m *countMetrics) StreamEmitted(id uint64, n uint64) {
+func (m *countMetrics) StreamEmitted(id ids.ObjectID, n uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.emitted[id] += n
+	m.emitted[uint64(id)] += n
 }
 
 func (m *countMetrics) emittedInto(id uint64) uint64 {
@@ -59,10 +60,10 @@ func (m *countMetrics) OutboxDelivered(uint64) {}
 
 func (m *countMetrics) OutboxDiscarded(string, uint64) {}
 
-func (m *countMetrics) ConsumerCounted(id uint64, n ConsumerCounts) {
+func (m *countMetrics) ConsumerCounted(id ids.ObjectID, n ConsumerCounts) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	c := m.counts[id]
+	c := m.counts[uint64(id)]
 	c.Delivered += n.Delivered
 	c.Acked += n.Acked
 	c.Naked += n.Naked
@@ -70,7 +71,7 @@ func (m *countMetrics) ConsumerCounted(id uint64, n ConsumerCounts) {
 	c.Expired += n.Expired
 	c.DeadLetteredMaxDeliver += n.DeadLetteredMaxDeliver
 	c.DeadLetteredTerm += n.DeadLetteredTerm
-	m.counts[id] = c
+	m.counts[uint64(id)] = c
 }
 
 func (m *countMetrics) of(id uint64) ConsumerCounts {
@@ -104,7 +105,7 @@ func TestTheCountsOfAConsumerAreTheWorkOfItsEntries(t *testing.T) {
 	if len(ds) != 3 {
 		t.Fatalf("the Consumer delivered %d events, want 3", len(ds))
 	}
-	if got := m.of(c.ID); got != (ConsumerCounts{Delivered: 3}) {
+	if got := m.of(uint64(c.ID)); got != (ConsumerCounts{Delivered: 3}) {
 		t.Fatalf("after the deliveries the counts are %+v, want 3 deliveries", got)
 	}
 	e.dropStreamCache()
@@ -122,7 +123,7 @@ func TestTheCountsOfAConsumerAreTheWorkOfItsEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := ConsumerCounts{Delivered: 3, Acked: 1, Naked: 1, Termed: 1, DeadLetteredTerm: 1}
-	if got := m.of(c.ID); got != want {
+	if got := m.of(uint64(c.ID)); got != want {
 		t.Fatalf("after the settlements the counts are %+v, want %+v", got, want)
 	}
 	if again := e.deliver(t, c, 1); len(again) != 1 {
@@ -132,7 +133,7 @@ func TestTheCountsOfAConsumerAreTheWorkOfItsEntries(t *testing.T) {
 	e.dropStreamCache()
 	e.run(t, commitrequest.ConsumerExpire{Stream: 1, Consumer: c.ID})
 	want = ConsumerCounts{Delivered: 4, Acked: 1, Naked: 1, Termed: 1, Expired: 1, DeadLetteredMaxDeliver: 1, DeadLetteredTerm: 1}
-	if got := m.of(c.ID); got != want {
+	if got := m.of(uint64(c.ID)); got != want {
 		t.Fatalf("after the expiry the counts are %+v, want %+v", got, want)
 	}
 }
@@ -160,8 +161,8 @@ func TestTheEmittedCountIsTheEventsThatEntriesEmit(t *testing.T) {
 	}
 	part, _ := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
 	ts := e.checkConsumer(t, c).tenants[string(part)]
-	e.mustCommit(t, commitrequest.ConsumerRedrive{Stream: 1, Consumer: c.ID, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a",
-		Items: []commitrequest.DeadLetter{{DeadLetteredAt: ts.dlqAt[op.Event.EventID], EventID: op.Event.EventID}}})
+	e.mustCommit(t, commitrequest.ConsumerRedrive{Stream: 1, Consumer: c.ID, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a"),
+		Items: []commitrequest.DeadLetter{{DeadLetteredAt: ids.EpochMicros(ts.dlqAt[op.Event.EventID]), EventID: op.Event.EventID}}})
 	if got := e.deliver(t, c, 10); len(got) != 4 {
 		t.Fatalf("after the REDRIVE the Consumer delivered %d events, want 4", len(got))
 	}

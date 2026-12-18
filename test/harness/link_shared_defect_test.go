@@ -12,6 +12,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/test/harness/check"
@@ -20,7 +21,7 @@ import (
 // runDefectScript executes reqs on a child server process configured with
 // defects, returning the recorded ops, global commits, shard map, and merged
 // final state.
-func runDefectScript(t *testing.T, reqs []txOp, defects []string) ([]history.Op, []history.Commit, map[logentry.LSN]string, history.Model) {
+func runDefectScript(t *testing.T, reqs []txOp, defects []string) ([]history.Op, []history.Commit, map[logentry.LSN]ids.ShardID, history.Model) {
 	t.Helper()
 	NeedProcesses(t)
 	dir := t.TempDir()

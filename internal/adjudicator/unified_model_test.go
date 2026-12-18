@@ -14,9 +14,11 @@ import (
 
 	"github.com/osmiadb/osmia/internal/adjudicator/adjtest"
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // unifiedAdjModel tracks ground-truth state across all 4 Adjudicator caches
@@ -121,7 +123,7 @@ type uRetry struct {
 // the backoff of its deliveries, with a jitter.
 func (m *unifiedAdjModel) retryDue(cid uint64, ev uConsEvent) int64 {
 	m.t.Helper()
-	key, err := keyspace.ConsumerInflightKey(cid, tenantOf(ev.hasTenant, testTenantType, ev.tenant), ev.eventID)
+	key, err := keyspace.ConsumerInflightKey(ids.ObjectID(cid), tenantOf(ev.hasTenant, testTenantType, ev.tenant), ev.eventID)
 	if err != nil {
 		m.t.Fatal(err)
 	}
@@ -136,7 +138,7 @@ func (m *unifiedAdjModel) retryDue(cid uint64, ev uConsEvent) int64 {
 	if f.State != keyspace.StateRetryWaiting {
 		m.t.Fatalf("the record of %x after its expiry has the state %d, want waiting for a redelivery", ev.eventID, f.State)
 	}
-	return f.DueAt
+	return int64(f.DueAt)
 }
 
 func newUnifiedAdjModel(t *testing.T, cfg Config) *unifiedAdjModel {
@@ -201,11 +203,11 @@ func (m *unifiedAdjModel) addConsumer(c Consumer) {
 	version := m.a.catalog + 1
 	next.catalog = version
 	ans, err := m.a.Commit(m.t.Context(), Request{
-		Snapshot:       m.j.last,
-		Mutations:      []logentry.Mutation{logentry.TablePut{Key: []byte("cat"), Value: []byte{byte(version)}}},
-		ChangesCatalog: true,
-		Catalog:        m.a.catalog,
-		CatalogVersion: version,
+		Snapshot:             m.j.last,
+		Mutations:            []logentry.Mutation{logentry.TablePut{Key: []byte("cat"), Value: []byte{byte(version)}}},
+		ChangesCatalog:       true,
+		BaseCatalogVersion:   ids.CatalogVersion(m.a.catalog),
+		TargetCatalogVersion: opt.Some(ids.CatalogVersion(version)),
 	})
 	if err != nil || ans.Kind != Committed {
 		m.t.Fatalf("addConsumer(%d): ans=%+v err=%v", c.ID, ans, err)
@@ -213,7 +215,7 @@ func (m *unifiedAdjModel) addConsumer(c Consumer) {
 	m.a.Release(ans.Ticket)
 	m.set = next
 	m.recordHistory(ans.LSN, nil)
-	m.consumers[c.ID] = &uConsumer{
+	m.consumers[uint64(c.ID)] = &uConsumer{
 		def:      c,
 		pending:  map[[16]byte]*uConsEvent{},
 		inflight: map[[16]byte]*uInflight{},
@@ -309,7 +311,7 @@ func (m *unifiedAdjModel) promoteModelDue(streamID logentry.StreamID, now int64)
 
 func (m *unifiedAdjModel) routeVisibleToConsumers(st *uStream, ve *uVisibleEvent) {
 	for _, cid := range m.set.byStream[st.id] {
-		mc := m.consumers[cid]
+		mc := m.consumers[uint64(cid)]
 		if mc == nil {
 			continue
 		}
@@ -476,16 +478,16 @@ func (m *unifiedAdjModel) recordDeliveries(cid uint64, ds []commitrequest.Delive
 		} else {
 			ev = uConsEvent{
 				eventID:     d.EventID,
-				hasTenant:   d.HasTenant,
-				tenant:      d.Tenant,
-				orderingKey: d.OrderingKey,
+				hasTenant:   d.Tenant.HasTenant(),
+				tenant:      tenantID(d.Tenant),
+				orderingKey: tenantFreeKey(d.OrderingKey),
 				seq:         d.Seq,
 			}
 		}
 		mc.inflight[d.EventID] = &uInflight{
 			ev:           ev,
 			deliverCount: d.DeliverCount,
-			deadline:     m.clk.now.UnixMicro() + d.AckWaitMicros,
+			deadline:     int64(ids.DurationMicros(m.clk.now.UnixMicro()) + d.AckWaitMicros),
 			token:        r.Token,
 			seekEpoch:    r.SeekEpoch,
 			receipt:      d.Receipt,
@@ -535,9 +537,9 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 		// The backfill of c2 marks BackfillDone before it delivers.
 		for {
 			bfAns, err := m.a.Commit(t.Context(), Request{
-				Snapshot:  m.j.last,
-				StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerBackfill{Stream: dropStream, Consumer: c2.ID}},
-				Catalog:   m.a.catalog,
+				Snapshot:           m.j.last,
+				StreamOps:          []commitrequest.StreamOp{commitrequest.ConsumerBackfill{Stream: dropStream, Consumer: c2.ID}},
+				BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 			})
 			if err != nil || bfAns.Kind != Committed {
 				t.Fatalf("seed %d initial backfill c2: %+v %v", seed, bfAns, err)
@@ -557,7 +559,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 		}
 		ctrKeys := make([][]byte, 7)
 		for i := range ctrKeys {
-			ck, err := keyspace.AutoIncrementKey(uint64(600+i), 1, keyspace.NoTenant())
+			ck, err := keyspace.AutoIncrementKey(ids.ObjectID(uint64(600+i)), 1, keyspace.NoTenant())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -597,10 +599,10 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 					}
 				}
 				req := Request{
-					Snapshot:    snap,
-					Reads:       reads,
-					BitmapEdits: []commitrequest.BitmapEdit{ed},
-					Catalog:     m.a.catalog,
+					Snapshot:           snap,
+					Reads:              reads,
+					BitmapEdits:        []commitrequest.BitmapEdit{ed},
+					BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 				}
 				ans, err := m.a.Commit(t.Context(), req)
 				if err != nil {
@@ -666,9 +668,9 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 					case 1:
 						// Commit mark writing the counter.
 						ans, err := m.a.Commit(t.Context(), Request{
-							Snapshot: m.j.last,
-							Marks:    []Mark{mk},
-							Catalog:  m.a.catalog,
+							Snapshot:           m.j.last,
+							Marks:              []Mark{mk},
+							BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 						})
 						if err != nil || ans.Kind != Committed {
 							t.Fatalf("counter commit: %+v %v", ans, err)
@@ -693,10 +695,10 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 				case 2:
 					// Delete counter key -> subsequent stale snapshot TakeNumber gets CounterDeleted.
 					req := Request{
-						Snapshot:  m.j.last,
-						Writes:    []Range{Point(ck)},
-						Mutations: []logentry.Mutation{logentry.TableDelete{Key: ck}},
-						Catalog:   m.a.catalog,
+						Snapshot:           m.j.last,
+						Writes:             []Range{Point(ck)},
+						Mutations:          []logentry.Mutation{logentry.TableDelete{Key: ck}},
+						BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 					}
 					ans, err := m.a.Commit(t.Context(), req)
 					if err != nil || ans.Kind != Committed {
@@ -720,11 +722,11 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 					}
 					mc.taken = n
 					req := Request{
-						Snapshot:  m.j.last,
-						Writes:    []Range{Point(ck)},
-						Mutations: []logentry.Mutation{logentry.TableDelete{Key: ck}},
-						Marks:     []Mark{mk},
-						Catalog:   m.a.catalog,
+						Snapshot:           m.j.last,
+						Writes:             []Range{Point(ck)},
+						Mutations:          []logentry.Mutation{logentry.TableDelete{Key: ck}},
+						Marks:              []Mark{mk},
+						BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 					}
 					ans, err := m.a.Commit(t.Context(), req)
 					if err != nil || ans.Kind != Committed {
@@ -745,7 +747,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 				evID := m.nextEventID()
 				var sch commitrequest.Schedule
 				if rng.IntN(3) == 0 {
-					sch = commitrequest.Schedule{Kind: commitrequest.ScheduleAfter, AfterMicros: 3_000_000, LatestMicros: latestMicros}
+					sch = commitrequest.Schedule{Kind: commitrequest.ScheduleAfter, AfterMicros: 3_000_000, LatestMicros: ids.EpochMicros(latestMicros)}
 				}
 				okey := ""
 				if rng.IntN(3) == 0 {
@@ -760,7 +762,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 					},
 					Schedule: sch,
 				}
-				ans, err := m.a.Commit(t.Context(), Request{Snapshot: m.j.last, StreamOps: []commitrequest.StreamOp{op}, Catalog: m.a.catalog})
+				ans, err := m.a.Commit(t.Context(), Request{Snapshot: m.j.last, StreamOps: []commitrequest.StreamOp{op}, BaseCatalogVersion: ids.CatalogVersion(m.a.catalog)})
 				if err != nil || ans.Kind != Committed || len(ans.Emits) != 1 {
 					t.Fatalf("StreamEmit: %+v %v", ans, err)
 				}
@@ -775,7 +777,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 					}
 					sc := &uScheduled{
 						eventID: evID, hasTenant: tn != "", tenant: tn, typ: "ev.x", orderingKey: okey,
-						token: r.Token, visibleAt: em.VisibleAt.UnixMicro(), afterMicros: sch.AfterMicros, hasAfter: true,
+						token: r.Token, visibleAt: em.VisibleAt.UnixMicro(), afterMicros: int64(sch.AfterMicros), hasAfter: true,
 						seq: em.Seq, emittedAt: em.EmittedAt.UnixMicro(),
 					}
 					st.scheduled[evID] = sc
@@ -784,15 +786,15 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 					extAns, err := m.a.Commit(t.Context(), Request{
 						Snapshot: m.j.last,
 						StreamOps: []commitrequest.StreamOp{commitrequest.StreamExtend{
-							Stream: sid, HasTenant: tn != "", TenantTypeID: testTenantType, Tenant: tn, EventID: evID, Token: r.Token, LatestMicros: latestMicros,
+							Stream: sid, Tenant: tenantOfParts(tn != "", testTenantType, tn), EventID: evID, Token: r.Token, LatestMicros: ids.EpochMicros(latestMicros),
 						}},
-						Catalog: m.a.catalog,
+						BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 					})
 					if err != nil || extAns.Kind != Committed {
 						t.Fatalf("StreamExtend: %+v %v", extAns, err)
 					}
 					m.a.Release(extAns.Ticket)
-					sc.visibleAt = m.clk.now.UnixMicro() + sch.AfterMicros
+					sc.visibleAt = int64(ids.DurationMicros(m.clk.now.UnixMicro()) + sch.AfterMicros)
 					seenStreamExtend++
 				} else {
 					ve := &uVisibleEvent{
@@ -811,9 +813,9 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 				}
 				m.promoteModelDue(c.Stream, m.clk.now.UnixMicro())
 				ans, err := m.a.Commit(t.Context(), Request{
-					Snapshot:  m.j.last,
-					StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: 4}},
-					Catalog:   m.a.catalog,
+					Snapshot:           m.j.last,
+					StreamOps:          []commitrequest.StreamOp{commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: 4}},
+					BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 				})
 				if err != nil || ans.Kind != Committed {
 					t.Fatalf("ConsumerDeliver(%d): %+v %v", c.ID, ans, err)
@@ -821,14 +823,14 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 				if ans.LSN != 0 {
 					m.a.Release(ans.Ticket)
 				}
-				m.recordDeliveries(c.ID, ans.Deliveries)
+				m.recordDeliveries(uint64(c.ID), ans.Deliveries)
 				if !ans.More {
-					m.verifyD1(c.ID, m.clk.now.UnixMicro())
+					m.verifyD1(uint64(c.ID), m.clk.now.UnixMicro())
 				}
 
 			case 8:
 				// ConsumerSettle (ACK / NAK / SettleExtend / TERM) on an active inflight event.
-				for _, cid := range []uint64{c1.ID, c2.ID} {
+				for _, cid := range []uint64{uint64(c1.ID), uint64(c2.ID)} {
 					mc := m.consumers[cid]
 					if len(mc.inflight) == 0 {
 						continue
@@ -854,11 +856,11 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 						action = commitrequest.SettleTerm
 					}
 					op := commitrequest.ConsumerSettle{
-						Stream: mc.def.Stream, Consumer: cid, HasTenant: target.ev.hasTenant, TenantTypeID: testTenantType, Tenant: target.ev.tenant,
+						Stream: mc.def.Stream, Consumer: ids.ObjectID(cid), Tenant: tenantOfParts(target.ev.hasTenant, testTenantType, target.ev.tenant),
 						EventID: target.ev.eventID, SeekEpoch: target.seekEpoch, Token: target.token,
-						Action: action, HasDelay: action == commitrequest.SettleNak, DelayMicros: 1_000_000, LatestMicros: latestMicros,
+						Action: action, Delay: delayWhen(action == commitrequest.SettleNak, time.Second), LatestMicros: ids.EpochMicros(latestMicros),
 					}
-					ans, err := m.a.Commit(t.Context(), Request{Snapshot: m.j.last, StreamOps: []commitrequest.StreamOp{op}, Catalog: m.a.catalog})
+					ans, err := m.a.Commit(t.Context(), Request{Snapshot: m.j.last, StreamOps: []commitrequest.StreamOp{op}, BaseCatalogVersion: ids.CatalogVersion(m.a.catalog)})
 					if err != nil || ans.Kind != Committed {
 						t.Fatalf("ConsumerSettle(%d, action=%d): %+v %v", cid, action, ans, err)
 					}
@@ -871,7 +873,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 						delete(mc.inflight, target.ev.eventID)
 						mc.dlq[target.ev.eventID] = true
 					case commitrequest.SettleExtend:
-						target.deadline = now + mc.def.AckWaitMicros
+						target.deadline = int64(ids.DurationMicros(now) + mc.def.AckWaitMicros)
 						seenSettleExtend++
 					case commitrequest.SettleDefer:
 						t.Fatalf("the model settled with a DEFER, which it does not send")
@@ -896,9 +898,9 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 					m.promoteModelDue(c.Stream, now)
 					for {
 						ans, err := m.a.Commit(t.Context(), Request{
-							Snapshot:  m.j.last,
-							StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: c.ID}},
-							Catalog:   m.a.catalog,
+							Snapshot:           m.j.last,
+							StreamOps:          []commitrequest.StreamOp{commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: c.ID}},
+							BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 						})
 						if err != nil || ans.Kind != Committed {
 							t.Fatalf("ConsumerExpire(%d): %+v %v", c.ID, ans, err)
@@ -911,14 +913,14 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 						}
 					}
 					// Update model for expired deliveries.
-					mc := m.consumers[c.ID]
+					mc := m.consumers[uint64(c.ID)]
 					for id, inf := range mc.inflight {
 						if inf.deadline <= now {
 							delete(mc.inflight, id)
 							if inf.deliverCount >= mc.def.MaxDeliver {
 								mc.dlq[id] = true
 							} else {
-								mc.retry[id] = &uRetry{ev: inf.ev, deliverCount: inf.deliverCount, nextRetry: m.retryDue(c.ID, inf.ev)}
+								mc.retry[id] = &uRetry{ev: inf.ev, deliverCount: inf.deliverCount, nextRetry: m.retryDue(uint64(c.ID), inf.ev)}
 							}
 						}
 					}
@@ -963,7 +965,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 				Stream: dropStream,
 				Event:  logentry.StreamEvent{EventID: wqEvID, HasTenant: true, TenantTypeID: testTenantType, Tenant: "wq-t", Payload: []byte("wq")},
 			}},
-			Catalog: m.a.catalog,
+			BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 		})
 		if err != nil || emitAns.Kind != Committed {
 			t.Fatalf("seed %d drop stream emit: %+v %v", seed, emitAns, err)
@@ -974,12 +976,12 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 		dropSpan := keyspace.ConsumerStateGroupSpan(c2.ID)
 		ver := m.a.catalog + 1
 		dropAns, err := m.a.Commit(t.Context(), Request{
-			Snapshot:       m.j.last,
-			Writes:         []Range{{Lower: dropSpan.Start, Upper: dropSpan.End}},
-			Mutations:      []logentry.Mutation{logentry.TableDeleteRange{Lower: dropSpan.Start, Upper: dropSpan.End}},
-			ChangesCatalog: true,
-			Catalog:        m.a.catalog,
-			CatalogVersion: ver,
+			Snapshot:             m.j.last,
+			Writes:               []Range{{Lower: dropSpan.Start, Upper: dropSpan.End}},
+			Mutations:            []logentry.Mutation{logentry.TableDeleteRange{Lower: dropSpan.Start, Upper: dropSpan.End}},
+			ChangesCatalog:       true,
+			BaseCatalogVersion:   ids.CatalogVersion(m.a.catalog),
+			TargetCatalogVersion: opt.Some(ids.CatalogVersion(ver)),
 		})
 		if err != nil || dropAns.Kind != Committed {
 			t.Fatalf("seed %d drop stream drop c2: %+v %v", seed, dropAns, err)
@@ -995,7 +997,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 		nextSet.consumers[c1.ID] = c1
 		nextSet.byStream[dropStream] = nil
 		m.set = nextSet
-		delete(m.consumers, c2.ID)
+		delete(m.consumers, uint64(c2.ID))
 
 		c3 := Consumer{
 			ID: 3, Stream: dropStream, Start: ConsumerStartEarliest,
@@ -1005,9 +1007,9 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 		m.addConsumer(c3)
 		for {
 			bfAns, err := m.a.Commit(t.Context(), Request{
-				Snapshot:  m.j.last,
-				StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerBackfill{Stream: dropStream, Consumer: c3.ID}},
-				Catalog:   m.a.catalog,
+				Snapshot:           m.j.last,
+				StreamOps:          []commitrequest.StreamOp{commitrequest.ConsumerBackfill{Stream: dropStream, Consumer: c3.ID}},
+				BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 			})
 			if err != nil || bfAns.Kind != Committed {
 				t.Fatalf("seed %d drop stream backfill c3: %+v %v", seed, bfAns, err)
@@ -1023,9 +1025,9 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 		foundWQ := false
 		for range 10 {
 			delAns, err := m.a.Commit(t.Context(), Request{
-				Snapshot:  m.j.last,
-				StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerDeliver{Stream: dropStream, Consumer: c3.ID, Max: 16}},
-				Catalog:   m.a.catalog,
+				Snapshot:           m.j.last,
+				StreamOps:          []commitrequest.StreamOp{commitrequest.ConsumerDeliver{Stream: dropStream, Consumer: c3.ID, Max: 16}},
+				BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 			})
 			if err != nil || delAns.Kind != Committed {
 				t.Fatalf("seed %d drop stream deliver c3: %+v %v", seed, delAns, err)
@@ -1075,7 +1077,7 @@ func TestMultiConsumerSchedulerBudgetPingPong(t *testing.T) {
 	}
 	mkCons := func(id uint64, stream logentry.StreamID) Consumer {
 		return Consumer{
-			ID: id, Stream: stream, Start: ConsumerStartLatest,
+			ID: ids.ObjectID(id), Stream: stream, Start: ConsumerStartLatest,
 			MaxInflightPerTenant: 2, AckWaitMicros: 5_000_000, MaxDeliver: 3,
 			RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 5_000_000,
 		}
@@ -1097,7 +1099,7 @@ func TestMultiConsumerSchedulerBudgetPingPong(t *testing.T) {
 				Event:  logentry.StreamEvent{EventID: evID, HasTenant: true, TenantTypeID: testTenantType, Tenant: tn, Payload: []byte("x")},
 			})
 		}
-		ans, err := m.a.Commit(t.Context(), Request{Snapshot: m.j.last, StreamOps: ops, Catalog: m.a.catalog})
+		ans, err := m.a.Commit(t.Context(), Request{Snapshot: m.j.last, StreamOps: ops, BaseCatalogVersion: ids.CatalogVersion(m.a.catalog)})
 		if err != nil || ans.Kind != Committed {
 			t.Fatalf("emitFor(%d, %d): %+v %v", stream, nTenants, ans, err)
 		}
@@ -1115,9 +1117,9 @@ func TestMultiConsumerSchedulerBudgetPingPong(t *testing.T) {
 		delivered := 0
 		for {
 			ans, err := m.a.Commit(t.Context(), Request{
-				Snapshot:  m.j.last,
-				StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: 8}},
-				Catalog:   m.a.catalog,
+				Snapshot:           m.j.last,
+				StreamOps:          []commitrequest.StreamOp{commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: 8}},
+				BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 			})
 			if err != nil || ans.Kind != Committed {
 				t.Fatalf("deliver(%d): %+v %v", c.ID, ans, err)
@@ -1125,7 +1127,7 @@ func TestMultiConsumerSchedulerBudgetPingPong(t *testing.T) {
 			if ans.LSN != 0 {
 				m.a.Release(ans.Ticket)
 			}
-			m.recordDeliveries(c.ID, ans.Deliveries)
+			m.recordDeliveries(uint64(c.ID), ans.Deliveries)
 			delivered += len(ans.Deliveries)
 			m.verifyC1()
 			// ACK all delivered immediately so tenants drain cleanly.
@@ -1137,19 +1139,19 @@ func TestMultiConsumerSchedulerBudgetPingPong(t *testing.T) {
 				ackAns, err := m.a.Commit(t.Context(), Request{
 					Snapshot: m.j.last,
 					StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerSettle{
-						Stream: c.Stream, Consumer: c.ID, HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, Tenant: d.Tenant,
+						Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant,
 						EventID: d.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token, Action: commitrequest.SettleAck,
 					}},
-					Catalog: m.a.catalog,
+					BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 				})
 				if err != nil || ackAns.Kind != Committed {
 					t.Fatalf("ack(%d): %+v %v", c.ID, ackAns, err)
 				}
 				m.a.Release(ackAns.Ticket)
-				delete(m.consumers[c.ID].inflight, d.EventID)
+				delete(m.consumers[uint64(c.ID)].inflight, d.EventID)
 			}
 			if !ans.More {
-				m.verifyD1(c.ID, m.clk.now.UnixMicro())
+				m.verifyD1(uint64(c.ID), m.clk.now.UnixMicro())
 				break
 			}
 		}
@@ -1165,8 +1167,8 @@ func TestMultiConsumerSchedulerBudgetPingPong(t *testing.T) {
 	// Phase 2: Burst across c1 and c2 forces shared budget overflow -> walking mode!
 	emitFor(sids[1], 30)
 	overflowedCount := 0
-	for _, id := range []uint64{c1.ID, c2.ID} {
-		if s := m.a.streams.cons.scheds[id]; s != nil && s.overflow {
+	for _, id := range []uint64{uint64(c1.ID), uint64(c2.ID)} {
+		if s := m.a.streams.cons.scheds[ids.ObjectID(id)]; s != nil && s.overflow {
 			overflowedCount++
 		}
 	}
@@ -1236,7 +1238,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 				Event:  logentry.StreamEvent{EventID: evID, HasTenant: true, TenantTypeID: testTenantType, Tenant: tn, Payload: []byte("cold")},
 			})
 		}
-		ans, err := m.a.Commit(t.Context(), Request{Snapshot: m.j.last, StreamOps: ops, Catalog: m.a.catalog})
+		ans, err := m.a.Commit(t.Context(), Request{Snapshot: m.j.last, StreamOps: ops, BaseCatalogVersion: ids.CatalogVersion(m.a.catalog)})
 		if err != nil || ans.Kind != Committed {
 			t.Fatalf("session 1 emit batch %d: %+v %v", start, ans, err)
 		}
@@ -1251,9 +1253,9 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 	var session1Deliveries []commitrequest.Delivery
 	for len(session1Deliveries) < 10 {
 		delAns, err := m.a.Commit(t.Context(), Request{
-			Snapshot:  m.j.last,
-			StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerDeliver{Stream: sid, Consumer: c.ID, Max: 10 - len(session1Deliveries)}},
-			Catalog:   m.a.catalog,
+			Snapshot:           m.j.last,
+			StreamOps:          []commitrequest.StreamOp{commitrequest.ConsumerDeliver{Stream: sid, Consumer: c.ID, Max: 10 - len(session1Deliveries)}},
+			BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 		})
 		if err != nil || delAns.Kind != Committed {
 			t.Fatalf("session 1 deliver: %+v %v", delAns, err)
@@ -1266,7 +1268,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 			t.Fatalf("session 1 deliver stopped early at %d/10", len(session1Deliveries))
 		}
 	}
-	m.recordDeliveries(c.ID, session1Deliveries)
+	m.recordDeliveries(uint64(c.ID), session1Deliveries)
 
 	// NAK first 3 deliveries with 2s delay.
 	for i := range 3 {
@@ -1278,19 +1280,19 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 		nakAns, err := m.a.Commit(t.Context(), Request{
 			Snapshot: m.j.last,
 			StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerSettle{
-				Stream: sid, Consumer: c.ID, HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, Tenant: d.Tenant,
+				Stream: sid, Consumer: c.ID, Tenant: d.Tenant,
 				EventID: d.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
-				Action: commitrequest.SettleNak, HasDelay: true, DelayMicros: 2_000_000,
+				Action: commitrequest.SettleNak, Delay: opt.Some[ids.DurationMicros](2_000_000),
 			}},
-			Catalog: m.a.catalog,
+			BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 		})
 		if err != nil || nakAns.Kind != Committed {
 			t.Fatalf("session 1 NAK %d: %+v %v", i, nakAns, err)
 		}
 		m.a.Release(nakAns.Ticket)
-		inf := m.consumers[c.ID].inflight[d.EventID]
-		delete(m.consumers[c.ID].inflight, d.EventID)
-		m.consumers[c.ID].retry[d.EventID] = &uRetry{
+		inf := m.consumers[uint64(c.ID)].inflight[d.EventID]
+		delete(m.consumers[uint64(c.ID)].inflight, d.EventID)
+		m.consumers[uint64(c.ID)].retry[d.EventID] = &uRetry{
 			ev: inf.ev, deliverCount: inf.deliverCount, nextRetry: m.clk.now.UnixMicro() + 2_000_000,
 		}
 	}
@@ -1324,9 +1326,9 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 			op = commitrequest.ConsumerDeliver{Stream: sid, Consumer: c.ID, Max: 4}
 		}
 		loadAns, err := m.a.Commit(t.Context(), Request{
-			Snapshot:  m.j.last,
-			StreamOps: []commitrequest.StreamOp{op},
-			Catalog:   m.a.catalog,
+			Snapshot:           m.j.last,
+			StreamOps:          []commitrequest.StreamOp{op},
+			BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 		})
 		if err != nil || loadAns.Kind != Committed {
 			t.Fatalf("cold-start load step %d: %+v %v", step, loadAns, err)
@@ -1349,7 +1351,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 					Stream: sid,
 					Event:  logentry.StreamEvent{EventID: evID, HasTenant: true, TenantTypeID: testTenantType, Tenant: tn, Payload: []byte("live")},
 				}},
-				Catalog: m.a.catalog,
+				BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 			})
 			if err != nil || eAns.Kind != Committed {
 				t.Fatalf("live emit during load: %+v %v", eAns, err)
@@ -1367,16 +1369,16 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 				sAns, err := m.a.Commit(t.Context(), Request{
 					Snapshot: m.j.last,
 					StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerSettle{
-						Stream: sid, Consumer: c.ID, HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, Tenant: d.Tenant,
+						Stream: sid, Consumer: c.ID, Tenant: d.Tenant,
 						EventID: d.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token, Action: commitrequest.SettleAck,
 					}},
-					Catalog: m.a.catalog,
+					BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 				})
 				if err != nil || sAns.Kind != Committed {
 					t.Fatalf("live ACK during load: %+v %v", sAns, err)
 				}
 				m.a.Release(sAns.Ticket)
-				delete(m.consumers[c.ID].inflight, d.EventID)
+				delete(m.consumers[uint64(c.ID)].inflight, d.EventID)
 				settledWhileLoading = true
 			}
 		} else {
@@ -1394,9 +1396,9 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 	now := m.clk.now.UnixMicro()
 	for {
 		expAns, err := m.a.Commit(t.Context(), Request{
-			Snapshot:  m.j.last,
-			StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerExpire{Stream: sid, Consumer: c.ID}},
-			Catalog:   m.a.catalog,
+			Snapshot:           m.j.last,
+			StreamOps:          []commitrequest.StreamOp{commitrequest.ConsumerExpire{Stream: sid, Consumer: c.ID}},
+			BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 		})
 		if err != nil || expAns.Kind != Committed {
 			t.Fatalf("post-load expire: %+v %v", expAns, err)
@@ -1408,14 +1410,14 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 			break
 		}
 	}
-	for id, inf := range m.consumers[c.ID].inflight {
+	for id, inf := range m.consumers[uint64(c.ID)].inflight {
 		if inf.deadline <= now {
-			delete(m.consumers[c.ID].inflight, id)
-			m.consumers[c.ID].retry[id] = &uRetry{ev: inf.ev, deliverCount: inf.deliverCount, nextRetry: m.retryDue(c.ID, inf.ev)}
+			delete(m.consumers[uint64(c.ID)].inflight, id)
+			m.consumers[uint64(c.ID)].retry[id] = &uRetry{ev: inf.ev, deliverCount: inf.deliverCount, nextRetry: m.retryDue(uint64(c.ID), inf.ev)}
 		}
 	}
 	// The expired deliveries wait for their backoff: the clock passes it.
-	for _, rt := range m.consumers[c.ID].retry {
+	for _, rt := range m.consumers[uint64(c.ID)].retry {
 		if rt.nextRetry > now {
 			m.clk.add(time.Duration(rt.nextRetry-now) * time.Microsecond)
 			now = m.clk.now.UnixMicro()
@@ -1425,9 +1427,9 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 	acked := map[[16]byte]bool{session1Deliveries[3].EventID: true}
 	for range 200 {
 		dAns, err := m.a.Commit(t.Context(), Request{
-			Snapshot:  m.j.last,
-			StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerDeliver{Stream: sid, Consumer: c.ID, Max: 64}},
-			Catalog:   m.a.catalog,
+			Snapshot:           m.j.last,
+			StreamOps:          []commitrequest.StreamOp{commitrequest.ConsumerDeliver{Stream: sid, Consumer: c.ID, Max: 64}},
+			BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 		})
 		if err != nil || dAns.Kind != Committed {
 			t.Fatalf("post-load deliver: %+v %v", dAns, err)
@@ -1435,7 +1437,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 		if dAns.LSN != 0 {
 			m.a.Release(dAns.Ticket)
 		}
-		m.recordDeliveries(c.ID, dAns.Deliveries)
+		m.recordDeliveries(uint64(c.ID), dAns.Deliveries)
 		var ackOps []commitrequest.StreamOp
 		for _, d := range dAns.Deliveries {
 			if acked[d.EventID] {
@@ -1443,17 +1445,17 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 			}
 			r, _ := keyspace.DecodeReceipt(d.Receipt)
 			ackOps = append(ackOps, commitrequest.ConsumerSettle{
-				Stream: sid, Consumer: c.ID, HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, Tenant: d.Tenant,
+				Stream: sid, Consumer: c.ID, Tenant: d.Tenant,
 				EventID: d.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token, Action: commitrequest.SettleAck,
 			})
-			delete(m.consumers[c.ID].inflight, d.EventID)
+			delete(m.consumers[uint64(c.ID)].inflight, d.EventID)
 			acked[d.EventID] = true
 		}
 		if len(ackOps) > 0 {
 			aAns, err := m.a.Commit(t.Context(), Request{
-				Snapshot:  m.j.last,
-				StreamOps: ackOps,
-				Catalog:   m.a.catalog,
+				Snapshot:           m.j.last,
+				StreamOps:          ackOps,
+				BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 			})
 			if err != nil || aAns.Kind != Committed {
 				t.Fatalf("post-load batch ACK: %+v %v", aAns, err)
@@ -1461,13 +1463,13 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 			m.a.Release(aAns.Ticket)
 		}
 		if !dAns.More {
-			m.verifyD1(c.ID, now)
+			m.verifyD1(uint64(c.ID), now)
 			break
 		}
 	}
 	wantTotal := session1Count + liveEmitted
 	if len(acked) != wantTotal {
-		mc := m.consumers[c.ID]
+		mc := m.consumers[uint64(c.ID)]
 		t.Fatalf("total ACKed events = %d, want %d (pending=%d inflight=%d retry=%d dlq=%d)", len(acked), wantTotal, len(mc.pending), len(mc.inflight), len(mc.retry), len(mc.dlq))
 	}
 	m.verifyC1()
@@ -1519,9 +1521,9 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 	// Seed bm0 and ctr0, then evict bm0 so worker must preload it.
 	{
 		ans, err := m.a.Commit(t.Context(), Request{
-			Snapshot:    m.j.last,
-			BitmapEdits: []commitrequest.BitmapEdit{{Key: bm0, Set: []uint16{1}}},
-			Catalog:     m.a.catalog,
+			Snapshot:           m.j.last,
+			BitmapEdits:        []commitrequest.BitmapEdit{{Key: bm0, Set: []uint16{1}}},
+			BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 		})
 		if err != nil || ans.Kind != Committed {
 			t.Fatalf("seed W1: %+v %v", ans, err)
@@ -1533,9 +1535,9 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 		for i := range 6 {
 			k := fmt.Appendf(nil, "\x02bm-evict-%02d", i)
 			a2, err := m.a.Commit(t.Context(), Request{
-				Snapshot:    m.j.last,
-				BitmapEdits: []commitrequest.BitmapEdit{{Key: k, Set: []uint16{uint16(i + 1)}}},
-				Catalog:     m.a.catalog,
+				Snapshot:           m.j.last,
+				BitmapEdits:        []commitrequest.BitmapEdit{{Key: k, Set: []uint16{uint16(i + 1)}}},
+				BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 			})
 			if err != nil || a2.Kind != Committed {
 				t.Fatalf("evict W1 %d: %+v %v", i, a2, err)
@@ -1547,9 +1549,9 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 		// Pause worker W1 after preload before taking serial.
 		pW1 := ctrl.Arm("w1", adjtest.WindowW1)
 		workerReq := Request{
-			Snapshot:    m.j.last,
-			BitmapEdits: []commitrequest.BitmapEdit{{Key: bm0, Set: []uint16{2}}},
-			Catalog:     m.a.catalog,
+			Snapshot:           m.j.last,
+			BitmapEdits:        []commitrequest.BitmapEdit{{Key: bm0, Set: []uint16{2}}},
+			BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 		}
 		pending := ctrl.StartCommit(t.Context(), "w1", func(ctx context.Context) (commitrequest.Answer, error) {
 			return m.a.Commit(ctx, workerReq)
@@ -1562,9 +1564,9 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 			t.Fatalf("Alone during W1: %v", err)
 		}
 		aloneAns, err := alone.Commit(t.Context(), Request{
-			Snapshot:    alone.LSN(),
-			BitmapEdits: []commitrequest.BitmapEdit{{Key: bm0, Set: []uint16{3}}},
-			Catalog:     m.a.catalog,
+			Snapshot:           alone.LSN(),
+			BitmapEdits:        []commitrequest.BitmapEdit{{Key: bm0, Set: []uint16{3}}},
+			BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 		})
 		if err != nil || aloneAns.Kind != Committed {
 			t.Fatalf("Alone.Commit during W1: %+v %v", aloneAns, err)
@@ -1583,7 +1585,7 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 					Stream: limitsStream,
 					Event:  logentry.StreamEvent{EventID: m.nextEventID(), Payload: []byte("push")},
 				}},
-				Catalog: m.a.catalog,
+				BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 			})
 			if err != nil || pushAns.Kind != Committed {
 				t.Fatalf("push during W1 %d: %+v %v", i, pushAns, err)
@@ -1593,7 +1595,7 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 		}
 		// Advance counter floor via TakeNumber flush across 4 counters.
 		for i := range 4 {
-			ck, _ := keyspace.AutoIncrementKey(uint64(810+i), 1, keyspace.NoTenant())
+			ck, _ := keyspace.AutoIncrementKey(ids.ObjectID(uint64(810+i)), 1, keyspace.NoTenant())
 			if _, err := m.a.TakeNumber(t.Context(), Mark{Key: ck, Value: commitrequest.Counter}, 1000, 0, m.j.last, m.readCounterFn(ck)); err != nil {
 				t.Fatalf("TakeNumber during W1: %v", err)
 			}
@@ -1623,9 +1625,9 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 			StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
 				Stream:   limitsStream,
 				Event:    logentry.StreamEvent{EventID: schedID, Payload: []byte("due")},
-				Schedule: commitrequest.Schedule{Kind: commitrequest.ScheduleAfter, AfterMicros: 1_000_000, LatestMicros: latestMicros},
+				Schedule: commitrequest.Schedule{Kind: commitrequest.ScheduleAfter, AfterMicros: 1_000_000, LatestMicros: ids.EpochMicros(latestMicros)},
 			}},
-			Catalog: m.a.catalog,
+			BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 		})
 		if err != nil || sAns.Kind != Committed {
 			t.Fatalf("schedule W2a: %+v %v", sAns, err)
@@ -1645,7 +1647,7 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 				Stream: limitsStream,
 				Event:  logentry.StreamEvent{EventID: m.nextEventID(), Payload: []byte("ok")},
 			}},
-			Catalog: m.a.catalog,
+			BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 		}
 		pending := ctrl.StartCommit(t.Context(), "w2a", func(ctx context.Context) (commitrequest.Answer, error) {
 			return m.a.Commit(ctx, w2aReq)
@@ -1658,9 +1660,9 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 					k = fmt.Appendf(nil, "\x02bm-w2a-%d-%02d", base, i)
 				}
 				evAns, err := m.a.Commit(t.Context(), Request{
-					Snapshot:    m.j.last,
-					BitmapEdits: []commitrequest.BitmapEdit{{Key: k, Set: []uint16{base + uint16(i)}}},
-					Catalog:     m.a.catalog,
+					Snapshot:           m.j.last,
+					BitmapEdits:        []commitrequest.BitmapEdit{{Key: k, Set: []uint16{base + uint16(i)}}},
+					BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 				})
 				if err != nil || evAns.Kind != Committed {
 					t.Fatalf("evict bm1 during W2a: %+v %v", evAns, err)
@@ -1696,10 +1698,10 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 			t.Fatalf("TakeNumber during W2a: %v", err)
 		}
 		midAns, err := m.a.Commit(t.Context(), Request{
-			Snapshot:    m.j.last,
-			BitmapEdits: []commitrequest.BitmapEdit{{Key: bm1, Set: []uint16{30}}},
-			Marks:       []Mark{{Key: ctr0, Value: commitrequest.Counter}},
-			Catalog:     m.a.catalog,
+			Snapshot:           m.j.last,
+			BitmapEdits:        []commitrequest.BitmapEdit{{Key: bm1, Set: []uint16{30}}},
+			Marks:              []Mark{{Key: ctr0, Value: commitrequest.Counter}},
+			BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 		})
 		if err != nil || midAns.Kind != Committed {
 			t.Fatalf("mid W2a commit: %+v %v", midAns, err)
@@ -1728,7 +1730,7 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 				Stream: dropStream,
 				Event:  logentry.StreamEvent{EventID: wqEvID, HasTenant: true, TenantTypeID: testTenantType, Tenant: "w2b-t", Payload: []byte("w2b")},
 			}},
-			Catalog: m.a.catalog,
+			BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 		})
 		if err != nil || eAns.Kind != Committed {
 			t.Fatalf("emit W2b: %+v %v", eAns, err)
@@ -1743,13 +1745,13 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 		dropSpan := keyspace.ConsumerStateGroupSpan(cWQ.ID)
 		nextVer := m.a.catalog + 1
 		w2bReq := Request{
-			Snapshot:       m.j.last,
-			Writes:         []Range{{Lower: dropSpan.Start, Upper: dropSpan.End}},
-			Mutations:      []logentry.Mutation{logentry.TableDeleteRange{Lower: dropSpan.Start, Upper: dropSpan.End}},
-			BitmapEdits:    []commitrequest.BitmapEdit{{Key: bm2, Set: []uint16{7}}},
-			ChangesCatalog: true,
-			Catalog:        m.a.catalog,
-			CatalogVersion: nextVer,
+			Snapshot:             m.j.last,
+			Writes:               []Range{{Lower: dropSpan.Start, Upper: dropSpan.End}},
+			Mutations:            []logentry.Mutation{logentry.TableDeleteRange{Lower: dropSpan.Start, Upper: dropSpan.End}},
+			BitmapEdits:          []commitrequest.BitmapEdit{{Key: bm2, Set: []uint16{7}}},
+			ChangesCatalog:       true,
+			BaseCatalogVersion:   ids.CatalogVersion(m.a.catalog),
+			TargetCatalogVersion: opt.Some(ids.CatalogVersion(nextVer)),
 		}
 		pending := ctrl.StartCommit(t.Context(), "w2b", func(ctx context.Context) (commitrequest.Answer, error) {
 			return m.a.Commit(ctx, w2bReq)
@@ -1761,9 +1763,9 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 					k = fmt.Appendf(nil, "\x02bm-w2b-%d-%02d", base, i)
 				}
 				evAns, err := m.a.Commit(t.Context(), Request{
-					Snapshot:    m.j.last,
-					BitmapEdits: []commitrequest.BitmapEdit{{Key: k, Set: []uint16{base + uint16(i)}}},
-					Catalog:     m.a.catalog,
+					Snapshot:           m.j.last,
+					BitmapEdits:        []commitrequest.BitmapEdit{{Key: k, Set: []uint16{base + uint16(i)}}},
+					BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 				})
 				if err != nil || evAns.Kind != Committed {
 					t.Fatalf("evict bm2 during W2b: %+v %v", evAns, err)
@@ -1800,7 +1802,7 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 				Stream: dropStream,
 				Event:  logentry.StreamEvent{EventID: m.nextEventID(), HasTenant: true, TenantTypeID: testTenantType, Tenant: "w2b-t", Payload: []byte("mid")},
 			}},
-			Catalog: m.a.catalog,
+			BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 		})
 		if err != nil || midAns.Kind != Committed {
 			t.Fatalf("mid W2b commit: %+v %v", midAns, err)

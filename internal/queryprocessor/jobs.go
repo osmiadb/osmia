@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
@@ -98,7 +99,7 @@ func checkJobRequest(j *syntax.StartJob, names []string, tn tenant.Key, params P
 // that state with the digest fence of the fence_token of the request. It
 // fails with the error of the fence or of the bind, or with UNIMPLEMENTED
 // when the statement binds.
-func (p *Processor) checkJob(ctx context.Context, req *account.Request, fence fencetoken.Digest, parsed *syntax.Parsed, params ParamMap, targetShard string) error {
+func (p *Processor) checkJob(ctx context.Context, req *account.Request, fence fencetoken.Digest, parsed *syntax.Parsed, params ParamMap, targetShard ids.ShardID) error {
 	if err := p.begin(kindQuery); err != nil {
 		return err
 	}

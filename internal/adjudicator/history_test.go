@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
 )
@@ -68,12 +69,12 @@ func TestASetOfRangesHoldsTheKeysOfEachRange(t *testing.T) {
 // historyMetrics records the last size of the history.
 type historyMetrics struct{ size int64 }
 
-func (m *historyMetrics) TxHistorySize(bytes int64)              { m.size = bytes }
-func (m *historyMetrics) ConsumerCounted(uint64, ConsumerCounts) {}
-func (m *historyMetrics) StreamEmitted(uint64, uint64)           {}
-func (m *historyMetrics) ScheduleSkipped(uint64, ScheduleSkips)  {}
-func (m *historyMetrics) OutboxDelivered(uint64)                 {}
-func (m *historyMetrics) OutboxDiscarded(string, uint64)         {}
+func (m *historyMetrics) TxHistorySize(bytes int64)                    { m.size = bytes }
+func (m *historyMetrics) ConsumerCounted(ids.ObjectID, ConsumerCounts) {}
+func (m *historyMetrics) StreamEmitted(ids.ObjectID, uint64)           {}
+func (m *historyMetrics) ScheduleSkipped(ids.ObjectID, ScheduleSkips)  {}
+func (m *historyMetrics) OutboxDelivered(uint64)                       {}
+func (m *historyMetrics) OutboxDiscarded(string, uint64)               {}
 
 // The history keeps its size within its budget: after each entry, it drops
 // the oldest entries while the size is over the budget, and reports the size
@@ -137,7 +138,7 @@ func TestARequestThatReadsNothingCommitsBeforeTheFloorAndTheLimit(t *testing.T) 
 		snapshot logentry.LSN
 		reason   commitrequest.Reason
 	}{{floor - 3, BeforeFloor}, {floor, HistoryLimit}} {
-		req := Request{Snapshot: c.snapshot, Writes: points("\x01e"), Mutations: puts("\x01e"), Catalog: j.last}
+		req := Request{Snapshot: c.snapshot, Writes: points("\x01e"), Mutations: puts("\x01e"), BaseCatalogVersion: ids.CatalogVersion(j.last)}
 		if ans := commit(t, a, req); ans.Kind != Committed || ans.LSN == 0 {
 			t.Errorf("a request at the snapshot %d that reads nothing got %+v, want an entry", c.snapshot, ans)
 		}
@@ -544,10 +545,10 @@ func TestHistoryBudget128MiBEvictionCycle(t *testing.T) {
 			firstKey = ws[0]
 		}
 		ans := commit(t, a, Request{
-			Snapshot:  j.last,
-			Writes:    ws,
-			Mutations: puts("w"),
-			Catalog:   j.last,
+			Snapshot:           j.last,
+			Writes:             ws,
+			Mutations:          puts("w"),
+			BaseCatalogVersion: ids.CatalogVersion(j.last),
 		})
 		if ans.Kind != Committed {
 			t.Fatalf("batch %d got %+v, want Committed", batch, ans)
@@ -624,7 +625,7 @@ func TestHistoryValidationZeroAllocs(t *testing.T) {
 	a := Start(Config{Journal: j, Clock: fixedClock{}})
 	for i := 1; i <= 200; i++ {
 		k := fmt.Appendf(nil, "p/%06d", i)
-		commit(t, a, Request{Snapshot: j.last, Writes: []Range{Point(k)}, Mutations: puts("w"), Catalog: j.last})
+		commit(t, a, Request{Snapshot: j.last, Writes: []Range{Point(k)}, Mutations: puts("w"), BaseCatalogVersion: ids.CatalogVersion(j.last)})
 	}
 	ctx := t.Context()
 	missReq := Request{Snapshot: 0, Reads: []Range{Point([]byte("p/000100x"))}}

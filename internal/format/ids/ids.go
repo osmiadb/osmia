@@ -93,6 +93,14 @@ func (e EpochMicros) Time() time.Time {
 	return time.UnixMicro(int64(e)).UTC()
 }
 
+// Add returns the time d after e. Like the sum of two int64, it wraps
+// around past the range of an EpochMicros.
+func (e EpochMicros) Add(d DurationMicros) EpochMicros { return e + EpochMicros(d) }
+
+// Sub returns the time d before e. Like the difference of two int64, it
+// wraps around past the range of an EpochMicros.
+func (e EpochMicros) Sub(d DurationMicros) EpochMicros { return e - EpochMicros(d) }
+
 // DurationMicros is a length of time, in microseconds.
 type DurationMicros int64
 

@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 
 	"connectrpc.com/connect/v2"
+
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 

@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -58,7 +59,7 @@ func newOutboxDropEnv(t *testing.T, n *Node) *outboxDropEnv {
 func (e *outboxDropEnv) tenant(t *testing.T, id string) keyspace.Tenant {
 	t.Helper()
 	tn := tkTenant(t, e.lead, id)
-	return keyspace.ForTenant(tn.TypeID(), id)
+	return keyspace.ForTenant(ids.TenantTypeID(tn.TypeID()), id)
 }
 
 // shardOf returns the Data Shard of the tenant id of tk_string.
@@ -126,7 +127,7 @@ func (e *outboxDropEnv) targetID(t *testing.T, name string) uint64 {
 // the target target, and the sender shard origin.
 func cutoffOn(t *testing.T, sh *shardUnit, dst keyspace.Tenant, target uint64, origin string) (keyspace.OutboxCutoff, bool) {
 	t.Helper()
-	key, err := keyspace.InboxDedupCutoffKey(dst, target, origin)
+	key, err := keyspace.InboxDedupCutoffKey(dst, ids.ObjectID(target), ids.ShardID(origin))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,21 +255,21 @@ func TestOutboxDropToRecordsTheCutoffOfEachShard(t *testing.T) {
 		epoch := e.n.router.currentMap().Epoch
 		appended := map[string]uint64{}
 		for _, sh := range e.n.dataShards {
-			appended[sh.id] = uint64(sh.adj.Load().AppendedLSN())
+			appended[string(sh.id)] = uint64(sh.adj.Load().AppendedLSN())
 		}
 		e.drop(t, "DROP OUTBOX TO TENANT tk_string 'x' ON ev", 0)
 		for _, sh := range e.n.dataShards {
-			want := keyspace.OutboxCutoff{Epoch: epoch, LSN: appended[sh.id]}
-			if c, ok := cutoffOn(t, dst, x, ev, sh.id); !ok || c != want {
+			want := keyspace.OutboxCutoff{Epoch: epoch, LSN: appended[string(sh.id)]}
+			if c, ok := cutoffOn(t, dst, x, ev, string(sh.id)); !ok || c != want {
 				t.Errorf("the cutoff of ev from %s = %+v, %t, want %+v", sh.id, c, ok, want)
 			}
-			if _, ok := cutoffOn(t, dst, x, 0, sh.id); ok {
+			if _, ok := cutoffOn(t, dst, x, 0, string(sh.id)); ok {
 				t.Errorf("DROP OUTBOX TO ON ev recorded a cutoff of every target from %s", sh.id)
 			}
 		}
 		e.drop(t, "DROP OUTBOX TO TENANT tk_string 'x'", 0)
 		for _, sh := range e.n.dataShards {
-			if _, ok := cutoffOn(t, dst, x, 0, sh.id); !ok {
+			if _, ok := cutoffOn(t, dst, x, 0, string(sh.id)); !ok {
 				t.Errorf("DROP OUTBOX TO recorded no cutoff of every target from %s", sh.id)
 			}
 		}
@@ -289,12 +290,12 @@ func TestOutboxDropWithAShardThatTheNodeDoesNotLeadDiscardsNothing(t *testing.T)
 			adj := down.adj.Swap(nil)
 			_, err := e.lead.Control(t.Context(), "DROP OUTBOX TO TENANT tk_string 'x'", nil)
 			down.adj.Store(adj)
-			wantDropReason(t, "DROP OUTBOX TO with "+down.id+" down", err, reasons.LeaderUnavailable)
+			wantDropReason(t, string("DROP OUTBOX TO with "+down.id+" down"), err, reasons.LeaderUnavailable)
 			if got := e.pendingAll(t); got != 2 {
 				t.Fatalf("a DROP OUTBOX TO that failed left %d events, want 2", got)
 			}
 			for _, sh := range e.n.dataShards {
-				if _, ok := cutoffOn(t, dst, x, 0, sh.id); ok {
+				if _, ok := cutoffOn(t, dst, x, 0, string(sh.id)); ok {
 					t.Fatalf("a DROP OUTBOX TO that failed recorded the cutoff of %s", sh.id)
 				}
 			}
@@ -377,7 +378,7 @@ func TestOutboxDropToChecksTheShardsAgainAfterTheEpochChanged(t *testing.T) {
 			t.Fatal("DROP OUTBOX TO discarded on no sender shard")
 		}
 		for _, sh := range e.n.dataShards {
-			if c, ok := cutoffOn(t, dst, x, 0, sh.id); !ok || c.Epoch != m.Epoch+1 {
+			if c, ok := cutoffOn(t, dst, x, 0, string(sh.id)); !ok || c.Epoch != m.Epoch+1 {
 				t.Errorf("the cutoff from %s = %+v, %t, want one of the epoch %d", sh.id, c, ok, m.Epoch+1)
 			}
 		}
@@ -440,10 +441,10 @@ func TestOutboxDropCutoffsStopStaleDeliveriesAcrossARestart(t *testing.T) {
 	dst := e.shardOf(t, "x")
 	origin := e.n.global.id
 	e.drop(t, "DROP OUTBOX TO TENANT tk_string 'x' ON ev", 0)
-	onEv, _ := cutoffOn(t, dst, x, ev, origin)
+	onEv, _ := cutoffOn(t, dst, x, ev, string(origin))
 	e.emit(t, "", "EMIT ASYNC INTO ev (ws, n) VALUES ('x', 1)")
 	e.drop(t, "DROP OUTBOX TO TENANT tk_string 'x'", 1)
-	every, _ := cutoffOn(t, dst, x, 0, origin)
+	every, _ := cutoffOn(t, dst, x, 0, string(origin))
 	if every.LSN <= onEv.LSN {
 		t.Fatalf("the cutoff of every target %+v is not after the cutoff of ev %+v", every, onEv)
 	}
@@ -461,20 +462,20 @@ func TestOutboxDropCutoffsStopStaleDeliveriesAcrossARestart(t *testing.T) {
 	})
 	e = &outboxDropEnv{n: n, lead: n.leader}
 	dst = e.shardOf(t, "x")
-	if c, _ := cutoffOn(t, dst, x, 0, origin); c != every {
+	if c, _ := cutoffOn(t, dst, x, 0, string(origin)); c != every {
 		t.Fatalf("after a restart the cutoff is %+v, want %+v", c, every)
 	}
 	e.control(t, "RESUME OUTBOX")
 	at := func(lsn uint64) keyspace.OutboxPos {
 		return keyspace.OutboxPos{OriginShardMapEpoch: every.Epoch, SourceLSN: lsn}
 	}
-	got := outboxDeliverOn(t, dst, keyspace.OutboxGroup{Dst: x, Target: ev}, origin, at(onEv.LSN), at(every.LSN), at(every.LSN+1))
+	got := outboxDeliverOn(t, dst, keyspace.OutboxGroup{Dst: x, Target: ids.ObjectID(ev)}, string(origin), at(onEv.LSN), at(every.LSN), at(every.LSN+1))
 	want := []commitrequest.OutboxDeliverKind{commitrequest.OutboxCutoffDropped, commitrequest.OutboxCutoffDropped, commitrequest.OutboxStored}
 	if !slices.Equal(got, want) {
 		t.Errorf("the delivery after a restart = %v, want %v", got, want)
 	}
 	e.drop(t, "DROP OUTBOX TO TENANT tk_string 'x'", 0)
-	if c, _ := cutoffOn(t, dst, x, 0, origin); c.Epoch != every.Epoch || c.LSN < every.LSN {
+	if c, _ := cutoffOn(t, dst, x, 0, string(origin)); c.Epoch != every.Epoch || c.LSN < every.LSN {
 		t.Errorf("a later DROP OUTBOX TO moved the cutoff from %+v to %+v", every, c)
 	}
 }
@@ -488,13 +489,13 @@ func outboxDeliverOn(t *testing.T, sh *shardUnit, g keyspace.OutboxGroup, origin
 	id, _ := g.Dst.ID()
 	events := make([]commitrequest.OutboxDeliverEvent, len(positions))
 	for i, p := range positions {
-		events[i] = commitrequest.OutboxDeliverEvent{Pos: p, OriginShardID: origin, Event: logentry.StreamEvent{
+		events[i] = commitrequest.OutboxDeliverEvent{Pos: p, OriginShardID: ids.ShardID(origin), Event: logentry.StreamEvent{
 			EventID: [16]byte{1, byte(i)}, EmittedAt: adj.LeaderTime().Add(-time.Second).UnixMicro(),
-			HasTenant: true, TenantTypeID: g.Dst.TypeID(), Tenant: id,
+			HasTenant: true, TenantTypeID: uint64(g.Dst.TypeID()), Tenant: id,
 		}}
 	}
 	ans := commitOn(t, sh, commitrequest.Request{
-		Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(),
+		Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
 		StreamOps: []commitrequest.StreamOp{commitrequest.OutboxDeliver{Group: g, Name: "public.ev", Events: events}},
 	})
 	out := make([]commitrequest.OutboxDeliverKind, len(ans.OutboxDeliver))
@@ -512,7 +513,7 @@ func TestOutboxDropWaitsForTheSendsInFlight(t *testing.T) {
 		e := newOutboxDropEnv(t, streamNode(t, clock.NewVirtual(clock.Real{}), nil))
 		e.emit(t, "a", "EMIT ASYNC INTO ev (ws, n) VALUES ('x', 1), ('y', 2)")
 		x, y, a, ev := e.tenant(t, "x"), e.tenant(t, "y"), e.tenant(t, "a"), e.targetID(t, "ev")
-		other, ok := e.n.outboxGate.begin(keyspace.OutboxGroup{Src: e.tenant(t, "b"), Dst: y, Target: ev})
+		other, ok := e.n.outboxGate.begin(keyspace.OutboxGroup{Src: e.tenant(t, "b"), Dst: y, Target: ids.ObjectID(ev)})
 		if !ok {
 			t.Fatal("a send of another party did not begin")
 		}
@@ -521,8 +522,8 @@ func TestOutboxDropWaitsForTheSendsInFlight(t *testing.T) {
 			sql  string
 			send keyspace.OutboxGroup
 		}{
-			{"DROP OUTBOX TO TENANT tk_string 'x'", keyspace.OutboxGroup{Src: keyspace.NoTenant(), Dst: x, Target: ev}},
-			{"DROP OUTBOX FROM TENANT tk_string 'a'", keyspace.OutboxGroup{Src: a, Dst: keyspace.NoTenant(), Target: ev}},
+			{"DROP OUTBOX TO TENANT tk_string 'x'", keyspace.OutboxGroup{Src: keyspace.NoTenant(), Dst: x, Target: ids.ObjectID(ev)}},
+			{"DROP OUTBOX FROM TENANT tk_string 'a'", keyspace.OutboxGroup{Src: a, Dst: keyspace.NoTenant(), Target: ids.ObjectID(ev)}},
 		} {
 			end, ok := e.n.outboxGate.begin(c.send)
 			if !ok {
@@ -579,7 +580,7 @@ func TestOutboxDropToRecordsOnTheShardOfTheReceiverAfterAMove(t *testing.T) {
 			changed = true
 			next := m
 			next.Epoch++
-			next.Pins = map[shardmap.Tenant]string{{TypeID: x.TypeID(), ID: id}: moved.id}
+			next.Pins = map[shardmap.Tenant]ids.ShardID{{TypeID: x.TypeID(), ID: id}: moved.id}
 			e.n.router.setMap(next)
 			e.emit(t, "b", "EMIT ASYNC INTO ev (ws, n) VALUES ('x', 2)")
 		})
@@ -588,7 +589,7 @@ func TestOutboxDropToRecordsOnTheShardOfTheReceiverAfterAMove(t *testing.T) {
 			t.Fatal("DROP OUTBOX TO discarded on no sender shard")
 		}
 		for _, sh := range e.n.dataShards {
-			if c, ok := cutoffOn(t, moved, x, 0, sh.id); !ok || c.Epoch != m.Epoch+1 {
+			if c, ok := cutoffOn(t, moved, x, 0, string(sh.id)); !ok || c.Epoch != m.Epoch+1 {
 				t.Errorf("the cutoff from %s on the new shard of the receiver = %+v, %t, want one of the epoch %d", sh.id, c, ok, m.Epoch+1)
 			}
 		}
@@ -850,7 +851,7 @@ func TestOutboxDropToThatFailsBetweenTheCutoffsIsOfUnknownResult(t *testing.T) {
 		}
 		recorded := 0
 		for _, sh := range e.n.dataShards {
-			if _, ok := cutoffOn(t, dst, x, 0, sh.id); ok {
+			if _, ok := cutoffOn(t, dst, x, 0, string(sh.id)); ok {
 				recorded++
 			}
 		}

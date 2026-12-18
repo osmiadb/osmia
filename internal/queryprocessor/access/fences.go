@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 )
@@ -37,13 +38,13 @@ type FencedSet struct {
 }
 
 // ReadFencedTenants returns the tenants of the tenant type typeID that are
-// fenced at the snapshot of tx: of the tenants ids, or of every tenant of
-// the type when ids is nil. A read of the tenants of ids reads the key of
+// fenced at the snapshot of tx: of the tenants tenants, or of every tenant
+// of the type when tenants is nil. A read of the tenants of tenants reads the key of
 // the fence of each, on the Data Shard of the tenant, and a read of every
 // tenant the keys of the fences of the type, on each Data Shard. It reads
 // the keys without adding them to the reads of tx, passes each key and
 // value through acct, and holds each tenant of the set in acct.
-func ReadFencedTenants(tx ReverseTxn, acct *account.Statement, typeID uint64, ids []string) (FencedSet, error) {
+func ReadFencedTenants(tx ReverseTxn, acct *account.Statement, typeID uint64, tenants []string) (FencedSet, error) {
 	var set FencedSet
 	add := func(key, value []byte) error {
 		if err := acct.Pass(len(key) + len(value)); err != nil {
@@ -54,7 +55,7 @@ func ReadFencedTenants(tx ReverseTxn, acct *account.Statement, typeID uint64, id
 			return err
 		}
 		id, ok := kt.ID()
-		if !ok || kt.TypeID() != typeID {
+		if !ok || kt.TypeID() != ids.TenantTypeID(typeID) {
 			return fmt.Errorf("a key of the fences of the tenant type %d has the tenant of the type %d", typeID, kt.TypeID())
 		}
 		f, err := keyspace.DecodeTenantFence(value)
@@ -71,8 +72,8 @@ func ReadFencedTenants(tx ReverseTxn, acct *account.Statement, typeID uint64, id
 		set.list = append(set.list, FencedTenant{Tenant: kt, FenceID: f.FenceID})
 		return nil
 	}
-	if ids == nil {
-		span, err := keyspace.TenantFenceTypeSpan(typeID)
+	if tenants == nil {
+		span, err := keyspace.TenantFenceTypeSpan(ids.TenantTypeID(typeID))
 		if err != nil {
 			return FencedSet{}, err
 		}
@@ -81,9 +82,9 @@ func ReadFencedTenants(tx ReverseTxn, acct *account.Statement, typeID uint64, id
 		}
 		return set, nil
 	}
-	keys := make([][]byte, 0, len(ids))
-	for _, id := range ids {
-		key, err := keyspace.TenantFenceKey(keyspace.ForTenant(typeID, id))
+	keys := make([][]byte, 0, len(tenants))
+	for _, id := range tenants {
+		key, err := keyspace.TenantFenceKey(keyspace.ForTenant(ids.TenantTypeID(typeID), id))
 		if err != nil {
 			// A tenant ID that a key cannot hold has no fence.
 			continue

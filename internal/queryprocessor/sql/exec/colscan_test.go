@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -44,7 +45,7 @@ func (c *colTestTxn) LookupRange(lower, upper []byte, fn func(key, value []byte)
 	})
 }
 
-func (c *colTestTxn) ColumnarView(uint64, keyspace.Tenant) (txn.ColumnarView, error) {
+func (c *colTestTxn) ColumnarView(ids.ObjectID, keyspace.Tenant) (txn.ColumnarView, error) {
 	return c.proj, nil
 }
 
@@ -52,7 +53,7 @@ func (c *colTestTxn) Written([]byte, []byte, func([]byte, bool) error) (bool, er
 	return false, nil
 }
 
-func (c *colTestTxn) Projected(id uint64) (bool, error) {
+func (c *colTestTxn) Projected(id ids.ObjectID) (bool, error) {
 	return len(c.proj.TableProjection(id).Parts()) > 0, nil
 }
 

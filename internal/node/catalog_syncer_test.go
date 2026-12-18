@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -378,7 +379,7 @@ func TestTheUnpausedDeliveriesAreTheConsumersAndQueuesNotPaused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []uint64{2, 4, 7}; !slices.Equal(got, want) || !schedules {
+	if want := []ids.ObjectID{2, 4, 7}; !slices.Equal(got, want) || !schedules {
 		t.Fatalf("unpausedDeliveries = %v, a schedule %v, want %v and a schedule", got, schedules, want)
 	}
 	if _, schedules, err := unpausedDeliveries([]logentry.Mutation{put(stream), put(queue(4, false))}); err != nil || schedules {

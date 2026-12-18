@@ -23,6 +23,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -30,6 +31,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -66,13 +68,13 @@ func distinctShardTenants(t testing.TB, p *queryprocessor.Processor) (tenantA, t
 		if err != nil {
 			t.Fatal(err)
 		}
-		sid := sm.ShardForTenant(typeID, raw)
+		sid := sm.ShardForTenant(ids.TenantTypeID(typeID), raw)
 		if shardA == "" {
-			tenantA, shardA = cand, sid
+			tenantA, shardA = cand, string(sid)
 			continue
 		}
-		if sid != shardA {
-			tenantB, shardB = cand, sid
+		if sid != ids.ShardID(shardA) {
+			tenantB, shardB = cand, string(sid)
 			return tenantA, tenantB, shardA, shardB
 		}
 	}
@@ -118,7 +120,7 @@ func TestTenShardTopologyAndDiskLayout(t *testing.T) {
 		}
 	})
 
-	wantIDs := []string{
+	wantIDs := []ids.ShardID{
 		"meta", "global",
 		"shard_1", "shard_2", "shard_3", "shard_4",
 		"shard_5", "shard_6", "shard_7", "shard_8",
@@ -401,10 +403,10 @@ func TestDistinctShardsCommitConcurrentlyWithoutBlockingEachOther(t *testing.T) 
 		tenantA, tenantB, shardA, shardB := distinctShardTenants(t, lead)
 
 		// Catch up both shards first, then lock Alone on shard A to stall commits on shard A.
-		if err := n.router.CatchUpCatalog(t.Context(), 0, shardA, shardB); err != nil {
+		if err := n.router.CatchUpCatalog(t.Context(), 0, ids.ShardID(shardA), ids.ShardID(shardB)); err != nil {
 			t.Fatalf("catch up shards: %v", err)
 		}
-		alone, err := n.byID[shardA].adj.Load().Alone(t.Context())
+		alone, err := n.byID[ids.ShardID(shardA)].adj.Load().Alone(t.Context())
 		if err != nil {
 			t.Fatalf("acquire Alone on %s: %v", shardA, err)
 		}
@@ -496,7 +498,7 @@ func TestMultiShardCheckpointReclaimsWALAndResetsPendingBytes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open CommitLog after close: %v", err)
 	}
-	for _, sid := range []string{shardmap.MetaID, shardmap.GlobalID, shardA, shardB} {
+	for _, sid := range []string{string(shardmap.MetaID), string(shardmap.GlobalID), shardA, shardB} {
 		sl, err := cl.Shard(sid)
 		if err != nil {
 			_ = cl.Close()
@@ -613,8 +615,8 @@ func TestExpiredIdempotencySweepCleansAllShards(t *testing.T) {
 			}
 			return count
 		}
-		for _, sid := range []string{shardmap.MetaID, shardmap.GlobalID, shardA, shardB} {
-			if got := countIdem(n.byID[sid]); got != 1 {
+		for _, sid := range []string{string(shardmap.MetaID), string(shardmap.GlobalID), shardA, shardB} {
+			if got := countIdem(n.byID[ids.ShardID(sid)]); got != 1 {
 				t.Fatalf("initial idempotency count on %q = %d, want 1", sid, got)
 			}
 		}
@@ -624,8 +626,8 @@ func TestExpiredIdempotencySweepCleansAllShards(t *testing.T) {
 		}
 		n.o.Executor.RunUntilQuiet()
 
-		for _, sid := range []string{shardmap.MetaID, shardmap.GlobalID, shardA, shardB} {
-			if got := countIdem(n.byID[sid]); got != 0 {
+		for _, sid := range []string{string(shardmap.MetaID), string(shardmap.GlobalID), shardA, shardB} {
+			if got := countIdem(n.byID[ids.ShardID(sid)]); got != 0 {
 				t.Fatalf("post-expiry idempotency count on %q = %d, want 0", sid, got)
 			}
 		}
@@ -778,10 +780,10 @@ func TestShardMetricsAndAggregationAcrossTenShards(t *testing.T) {
 	snap := n.meta.log.CommittedLSN()
 	smKey := keyspace.ShardMapKey()
 	ans, err := n.meta.adj.Load().Commit(t.Context(), commitrequest.Request{
-		Snapshot:  snap,
-		Writes:    []commitrequest.Range{commitrequest.Point(smKey)},
-		Mutations: []logentry.Mutation{logentry.TablePut{Key: bytes.Clone(smKey), Value: mustMarshalDefaultMap(t)}},
-		Catalog:   n.meta.catalogVersion(),
+		Snapshot:           snap,
+		Writes:             []commitrequest.Range{commitrequest.Point(smKey)},
+		Mutations:          []logentry.Mutation{logentry.TablePut{Key: bytes.Clone(smKey), Value: mustMarshalDefaultMap(t)}},
+		BaseCatalogVersion: ids.CatalogVersion(n.meta.catalogVersion()),
 	})
 	if err != nil {
 		t.Fatalf("commit non-catalog meta entry: %v", err)
@@ -870,12 +872,12 @@ func TestCatalogSyncerDoesNotCommitDuplicateCatalogVersionAfterCanceledWait(t *t
 		}
 	}
 	ans, err := sh.adj.Load().Commit(t.Context(), commitrequest.Request{
-		Snapshot:       sh.log.CommittedLSN(),
-		Writes:         writes,
-		Mutations:      muts,
-		Catalog:        v1,
-		ChangesCatalog: true,
-		CatalogVersion: v1,
+		Snapshot:             sh.log.CommittedLSN(),
+		Writes:               writes,
+		Mutations:            muts,
+		BaseCatalogVersion:   ids.CatalogVersion(v1),
+		ChangesCatalog:       true,
+		TargetCatalogVersion: opt.Some(ids.CatalogVersion(v1)),
 	})
 	if err != nil {
 		t.Fatalf("Adjudicator.Commit duplicate CatalogVersion: %v", err)
@@ -1036,7 +1038,7 @@ func assertCatalogSyncOrder(t *testing.T, cl *commitlog.CommitLog) []logentry.LS
 	var dataShardIDs []string
 	for _, id := range AllShardIDs() {
 		if id != shardmap.MetaID {
-			dataShardIDs = append(dataShardIDs, id)
+			dataShardIDs = append(dataShardIDs, string(id))
 		}
 	}
 	if err := cl.ScanFrames(t.Context(), func(frames []commitlog.FrameEntry) error {
@@ -1045,7 +1047,7 @@ func assertCatalogSyncOrder(t *testing.T, cl *commitlog.CommitLog) []logentry.LS
 			if err != nil {
 				return err
 			}
-			if fe.ShardID == shardmap.MetaID {
+			if ids.ShardID(fe.ShardID) == shardmap.MetaID {
 				if slices.ContainsFunc(e.Mutations, logentry.ChangesCatalog) {
 					if metaVer > 0 {
 						for _, sid := range dataShardIDs {
@@ -1161,11 +1163,11 @@ func TestSchemaLeaseWaitsForUncommittedDDLAfterCallerCancels(t *testing.T) {
 						aloneEntered.Store(true)
 						<-n.meta.machine.Views().Wait(alone.LSN())
 						ans, err := alone.Commit(t.Context(), commitrequest.Request{
-							Snapshot:       alone.LSN(),
-							Writes:         writes,
-							Mutations:      muts,
-							Catalog:        n.meta.catalogVersion(),
-							ChangesCatalog: true,
+							Snapshot:           alone.LSN(),
+							Writes:             writes,
+							Mutations:          muts,
+							BaseCatalogVersion: ids.CatalogVersion(n.meta.catalogVersion()),
+							ChangesCatalog:     true,
 						})
 						if err != nil {
 							return err
@@ -1179,11 +1181,11 @@ func TestSchemaLeaseWaitsForUncommittedDDLAfterCallerCancels(t *testing.T) {
 						return nil
 					}
 					ans, err := n.metaAdj.Commit(t.Context(), commitrequest.Request{
-						Snapshot:       v1 + 1,
-						Writes:         writes,
-						Mutations:      muts,
-						Catalog:        v1 + 1,
-						ChangesCatalog: true,
+						Snapshot:           v1 + 1,
+						Writes:             writes,
+						Mutations:          muts,
+						BaseCatalogVersion: ids.CatalogVersion(v1 + 1),
+						ChangesCatalog:     true,
 					})
 					if err != nil {
 						return err

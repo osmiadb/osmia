@@ -6,8 +6,9 @@ import (
 	"testing"
 	"time"
 
-	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"google.golang.org/protobuf/types/known/durationpb"
+
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 )

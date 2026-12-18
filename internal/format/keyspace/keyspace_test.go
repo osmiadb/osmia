@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/internal/keyenc"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -133,7 +134,7 @@ func TestDecodeRefusesAKeyOfAnotherShape(t *testing.T) {
 		{"an idempotency key with a tenant type ID above the bound", third(keyspace.DecodeIdempotencyKeyPrefix(idemKeyOf(0xffff_0000_0000_0000, keyspace.BucketOf(0xffff_0000_0000_0000, "t1"), "t1"))), "tenant type ID"},
 		{"an idempotency key with out-of-range bucket ID", third(keyspace.DecodeIdempotencyKeyPrefix(idemKeyOf(testTenantType, 0x0400, "t"))), "decode a idempotency_key key"},
 		{"an idempotency key with wrong bucket ID", third(keyspace.DecodeIdempotencyKeyPrefix(idemKeyOf(testTenantType, (keyspace.BucketOf(testTenantType, "t1")+1)%keyspace.BucketCount, "t1"))), "decode a idempotency_key key"},
-		{"an idempotency key with the bucket ID of another tenant type", third(keyspace.DecodeIdempotencyKeyPrefix(idemKeyOf(testTenantType, keyspace.BucketOf(otherTenantType, "t1"), "t1"))), "does not match the tenant bucket"},
+		{"an idempotency key with the bucket ID of another tenant type", third(keyspace.DecodeIdempotencyKeyPrefix(idemKeyOf(testTenantType, keyspace.BucketOf(ids.TenantTypeID(otherTenantType), "t1"), "t1"))), "does not match the tenant bucket"},
 	}
 	for _, tt := range tests {
 		if tt.err == nil || !strings.Contains(tt.err.Error(), tt.want) {
@@ -229,16 +230,16 @@ func TestTheRangeOfATenantHoldsOnlyItsKeys(t *testing.T) {
 func TestTheRangeOfAnObjectHoldsOnlyItsKeys(t *testing.T) {
 	key := must[[]byte](t)
 	for _, id := range []uint64{1, 0xf6, 0xf7, 0xf8, 0xff, 0x100, 0xffff, 0x10000} {
-		span := keyspace.TableRowGroupSpan(id)
+		span := keyspace.TableRowGroupSpan(ids.ObjectID(id))
 		for _, other := range []uint64{id - 1, id, id + 1} {
 			for _, tn := range []keyspace.Tenant{keyspace.NoTenant(), keyspace.ForTenant(testTenantType, "a"), keyspace.ForTenant(testTenantType, "\xff")} {
-				k := append(key(keyspace.TableRowPrefix(other, tn)), 0xff)
+				k := append(key(keyspace.TableRowPrefix(ids.ObjectID(other), tn)), 0xff)
 				if got, want := span.Contains(k), other == id; got != want {
 					t.Errorf("the range of the table %d holds the key %x of the table %d: %v, want %v", id, k, other, got, want)
 				}
 			}
 		}
-		if index := keyspace.IndexEntryGroupSpan(id); index.Contains(span.Start) || span.Contains(index.Start) {
+		if index := keyspace.IndexEntryGroupSpan(ids.ObjectID(id)); index.Contains(span.Start) || span.Contains(index.Start) {
 			t.Errorf("the range of the rows and the range of the index entries of the table %d share a key", id)
 		}
 	}
@@ -277,18 +278,18 @@ func TestBucketOfDeterminismAndZeroAllocations(t *testing.T) {
 		strings.Repeat("x", 1016),
 		strings.Repeat("x", 1017),
 	}
-	for _, typeID := range []uint64{testTenantType, otherTenantType, keyspace.MaxTenantTypeID - 1} {
+	for _, typeID := range []uint64{testTenantType, otherTenantType, uint64(keyspace.MaxTenantTypeID - 1)} {
 		for _, id := range inputs {
 			sum := sha256.Sum256(append(binary.BigEndian.AppendUint64(nil, typeID), id...))
 			want := binary.BigEndian.Uint16(sum[:2]) & 0x3ff
-			got := keyspace.BucketOf(typeID, id)
+			got := keyspace.BucketOf(ids.TenantTypeID(typeID), id)
 			if got != want {
 				t.Errorf("BucketOf(%d, %q) = %d, want %d", typeID, id, got, want)
 			}
 			if got >= keyspace.BucketCount {
 				t.Errorf("BucketOf(%d, %q) = %d, outside 0..%d", typeID, id, got, keyspace.BucketCount-1)
 			}
-			if again := keyspace.BucketOf(typeID, id); again != got {
+			if again := keyspace.BucketOf(ids.TenantTypeID(typeID), id); again != got {
 				t.Errorf("BucketOf(%d, %q) is not deterministic: %d != %d", typeID, id, again, got)
 			}
 		}
@@ -433,8 +434,8 @@ func TestBucketSpansCoverHalfOpenBucketRanges(t *testing.T) {
 				t.Errorf("%s Buckets(%d, %d) succeeded, want error", k.name, bad[0], bad[1])
 			}
 		}
-		for _, bad := range []uint64{0, keyspace.MaxTenantTypeID, math.MaxUint64} {
-			if _, err := k.span(keyspace.BucketsForType(bad, 0, keyspace.BucketCount)); err == nil {
+		for _, bad := range []uint64{0, uint64(keyspace.MaxTenantTypeID), math.MaxUint64} {
+			if _, err := k.span(keyspace.BucketsForType(ids.TenantTypeID(bad), 0, keyspace.BucketCount)); err == nil {
 				t.Errorf("%s BucketsForType(%d, ...) succeeded, want an error", k.name, bad)
 			}
 		}
@@ -442,7 +443,7 @@ func TestBucketSpansCoverHalfOpenBucketRanges(t *testing.T) {
 }
 
 // testTenantType is the tenant type ID of the tenants of the tests.
-const testTenantType uint64 = 1
+const testTenantType = 1
 
 // otherTenantType is a tenant type ID of the tests whose bucket of the
 // tenant ID "t1" is not the bucket of "t1" of testTenantType.
@@ -461,7 +462,7 @@ func idemKeyOf(typeID uint64, bucket uint16, id string) []byte {
 // ID id of the tenant type typeID.
 func rowKeyOf(t *testing.T, typeID uint64, id string) []byte {
 	t.Helper()
-	k, err := keyspace.TableRowPrefix(7, keyspace.ForTenant(typeID, id))
+	k, err := keyspace.TableRowPrefix(7, keyspace.ForTenant(ids.TenantTypeID(typeID), id))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -475,7 +476,7 @@ func rowKeyOf(t *testing.T, typeID uint64, id string) []byte {
 // fails.
 func TestBucketsForTypeHoldsTheKeysOfOneTenantType(t *testing.T) {
 	r := rand.New(rand.NewPCG(3, 4))
-	typeIDs := []uint64{testTenantType, otherTenantType, 1 << 40, keyspace.MaxTenantTypeID - 1}
+	typeIDs := []uint64{testTenantType, otherTenantType, 1 << 40, uint64(keyspace.MaxTenantTypeID - 1)}
 	type tenantKey struct {
 		tn  keyspace.Tenant
 		key []byte
@@ -492,7 +493,7 @@ func TestBucketsForTypeHoldsTheKeysOfOneTenantType(t *testing.T) {
 	for _, k := range kinds {
 		var all []tenantKey
 		for range 400 {
-			tn := keyspace.ForTenant(typeIDs[r.IntN(len(typeIDs))], fmt.Sprintf("t-%d", r.IntN(1000)))
+			tn := keyspace.ForTenant(ids.TenantTypeID(typeIDs[r.IntN(len(typeIDs))]), fmt.Sprintf("t-%d", r.IntN(1000)))
 			p, err := k.prefix(tn)
 			if err != nil {
 				t.Fatal(err)
@@ -513,7 +514,7 @@ func TestBucketsForTypeHoldsTheKeysOfOneTenantType(t *testing.T) {
 			typeID := typeIDs[r.IntN(len(typeIDs))]
 			start := uint16(r.IntN(keyspace.BucketCount))
 			end := start + 1 + uint16(r.IntN(keyspace.BucketCount-int(start)))
-			sp, err := k.span(keyspace.BucketsForType(typeID, start, end))
+			sp, err := k.span(keyspace.BucketsForType(ids.TenantTypeID(typeID), start, end))
 			if err != nil {
 				t.Fatalf("%s BucketsForType(%d, %d, %d): %v", k.name, typeID, start, end, err)
 			}
@@ -521,17 +522,17 @@ func TestBucketsForTypeHoldsTheKeysOfOneTenantType(t *testing.T) {
 				t.Fatalf("%s BucketsForType(%d, %d, %d) holds the key with no tenant", k.name, typeID, start, end)
 			}
 			for _, tk := range all {
-				want := tk.tn.TypeID() == typeID && tk.tn.Bucket() >= start && tk.tn.Bucket() < end
+				want := tk.tn.TypeID() == ids.TenantTypeID(typeID) && tk.tn.Bucket() >= start && tk.tn.Bucket() < end
 				if got := sp.Contains(tk.key); got != want {
 					t.Fatalf("%s BucketsForType(%d, %d, %d).Contains(type %d, bucket %d) = %t, want %t", k.name, typeID, start, end, tk.tn.TypeID(), tk.tn.Bucket(), got, want)
 				}
 			}
 		}
-		for _, bad := range []uint64{0, keyspace.MaxTenantTypeID, math.MaxUint64} {
-			if _, err := k.span(keyspace.BucketsForType(bad, 0, keyspace.BucketCount)); err == nil {
+		for _, bad := range []uint64{0, uint64(keyspace.MaxTenantTypeID), math.MaxUint64} {
+			if _, err := k.span(keyspace.BucketsForType(ids.TenantTypeID(bad), 0, keyspace.BucketCount)); err == nil {
 				t.Errorf("%s BucketsForType(%d, ...) succeeded, want an error", k.name, bad)
 			}
-			if _, err := k.prefix(keyspace.ForTenant(bad, "t")); err == nil {
+			if _, err := k.prefix(keyspace.ForTenant(ids.TenantTypeID(bad), "t")); err == nil {
 				t.Errorf("%s: the key of the tenant type ID %d encoded, want an error", k.name, bad)
 			}
 		}
@@ -543,7 +544,7 @@ func TestBucketsForTypeHoldsTheKeysOfOneTenantType(t *testing.T) {
 // bucket of the tenant ID in another type.
 func TestTheKeyOfARowTakesItsTenantTypeFromTheTable(t *testing.T) {
 	for _, typeID := range []uint64{testTenantType, otherTenantType} {
-		tn := keyspace.ForTenant(typeID, "t1")
+		tn := keyspace.ForTenant(ids.TenantTypeID(typeID), "t1")
 		k, err := keyspace.TableRowPrefix(7, tn)
 		if err != nil {
 			t.Fatal(err)
@@ -551,10 +552,10 @@ func TestTheKeyOfARowTakesItsTenantTypeFromTheTable(t *testing.T) {
 		if want := bucketedTenantID(t, []byte{0x01, 0x07}, "t1")[:2]; !bytes.Equal(k[:2], want) {
 			t.Fatalf("the key %x does not start with the tag and the table ID %x", k, want)
 		}
-		if got := binary.BigEndian.Uint16(k[2:4]); got != keyspace.BucketOf(typeID, "t1") {
-			t.Errorf("the key of type %d has the bucket %d, want %d", typeID, got, keyspace.BucketOf(typeID, "t1"))
+		if got := binary.BigEndian.Uint16(k[2:4]); got != keyspace.BucketOf(ids.TenantTypeID(typeID), "t1") {
+			t.Errorf("the key of type %d has the bucket %d, want %d", typeID, got, keyspace.BucketOf(ids.TenantTypeID(typeID), "t1"))
 		}
-		_, got, _, err := keyspace.DecodeTableRowPrefix(k, typeID)
+		_, got, _, err := keyspace.DecodeTableRowPrefix(k, ids.TenantTypeID(typeID))
 		if err != nil || got != tn {
 			t.Errorf("DecodeTableRowPrefix(type %d) = %+v, %v, want %+v", typeID, got, err, tn)
 		}

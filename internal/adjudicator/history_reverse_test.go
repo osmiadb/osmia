@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -21,7 +22,7 @@ const reverseTenantType = 5
 // table tableID and the tenant kt.
 func reversePrefixOf(t *testing.T, tableID, indexID uint64, kt keyspace.Tenant) []byte {
 	t.Helper()
-	p, err := keyspace.BitmapReversePrefix(tableID, indexID, kt)
+	p, err := keyspace.BitmapReversePrefix(ids.ObjectID(tableID), ids.IndexID(indexID), kt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -30,7 +31,7 @@ func reversePrefixOf(t *testing.T, tableID, indexID uint64, kt keyspace.Tenant) 
 
 // reverseKey returns the reverse key of the row rowID under prefix.
 func reverseKey(prefix []byte, rowID uint64) []byte {
-	return keyspace.BitmapReverseRowSpan(prefix, rowID, rowID).Start
+	return keyspace.BitmapReverseRowSpan(prefix, ids.RowID(rowID), ids.RowID(rowID)).Start
 }
 
 // reverseRead returns the reverse read of the rows ids under prefix.
@@ -237,7 +238,7 @@ func TestAReverseReadOfARequestConflictsWithTheKeysOfItsRows(t *testing.T) {
 		t.Fatalf("a reverse read of rows 5 and 9 got %+v, want a conflict on the read 1", ans)
 	}
 	del := Range{Lower: reverseKey(prefix, 100), Upper: reverseKey(prefix, 200)}
-	ans := commit(t, a, Request{Snapshot: 1, Writes: []Range{del}, Mutations: []logentry.Mutation{logentry.TableDeleteRange{Lower: del.Lower, Upper: del.Upper}}, Catalog: 1})
+	ans := commit(t, a, Request{Snapshot: 1, Writes: []Range{del}, Mutations: []logentry.Mutation{logentry.TableDeleteRange{Lower: del.Lower, Upper: del.Upper}}, BaseCatalogVersion: 1})
 	if ans.Kind != Committed || ans.LSN != 2 {
 		t.Fatalf("the range delete got %+v", ans)
 	}

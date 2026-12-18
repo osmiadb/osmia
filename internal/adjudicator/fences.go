@@ -8,6 +8,7 @@ import (
 	"uuid"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -99,7 +100,7 @@ func (f *fences) prepare(t keyspace.Tenant, out commitrequest.FenceOutcome, toke
 	if out.Unfenced {
 		return fenceChange{tenant: t, unfence: true, key: key}, logentry.TableDelete{Key: key}, true, nil
 	}
-	fence := keyspace.TenantFence{FenceID: [16]byte(newID()), TokenDigest: token, FencedAtMicros: now.UnixMicro()}
+	fence := keyspace.TenantFence{FenceID: [16]byte(newID()), TokenDigest: token, FencedAtMicros: ids.EpochMicrosOf(now)}
 	return fenceChange{tenant: t, fence: fence, key: key}, logentry.TablePut{Key: key, Value: keyspace.EncodeTenantFence(fence)}, true, nil
 }
 

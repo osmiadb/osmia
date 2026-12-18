@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -220,7 +221,7 @@ func ScanUnsettled(tx StreamReader, acct *account.Statement, o UnsettledOwner, e
 		}
 		return p.res, err
 	}
-	id := uint64(o.ID)
+	id := o.ID
 	whole := keyspace.ConsumerStateGroupSpan(id)
 	end, err := keyspace.ConsumerStatePrefix(id, keyspace.NoTenant())
 	if err != nil {
@@ -274,7 +275,7 @@ type unsettledPage struct {
 // tenant reads the unsettled events of the tenant kt, as ScanUnsettled
 // says. It returns errPageStop when the read stops.
 func (p *unsettledPage) tenant(tx StreamReader, acct *account.Statement, o UnsettledOwner, kt keyspace.Tenant, rng UnsettledRange, opts UnsettledPageOptions, fn func(values []types.Value, size int) (PageAction, error)) error {
-	keys, err := keyspace.NewConsumerTenantKeys(uint64(o.ID), kt)
+	keys, err := keyspace.NewConsumerTenantKeys(o.ID, kt)
 	if err != nil {
 		// A tenant ID with the byte that ends a tenant ID in a key has no
 		// event.
@@ -372,7 +373,7 @@ type unsettledReader struct {
 // the groups one after another, and merges the cursors of one group. A read
 // by ordering key has one group for each ordering key.
 func (r *unsettledReader) groups(opts UnsettledPageOptions) ([][]*unsettledCursor, error) {
-	id, kt, rng := uint64(r.o.ID), r.kt, r.rng
+	id, kt, rng := r.o.ID, r.kt, r.rng
 	var groups [][]*unsettledCursor
 	add := func(g *[]*unsettledCursor, lower, upper []byte, decode func(b keyspace.ConsumerBand, key, value []byte) (unsettledEntry, error), b keyspace.ConsumerBand) {
 		if bytes.Compare(lower, upper) < 0 {
@@ -478,7 +479,7 @@ func minBound(a uint64, has bool, b uint64) uint64 {
 // the bounds of the range, after the boundary of the page in the order of
 // due_at and then of seq, or from it when it is inclusive.
 func (r *unsettledReader) stateKeys(b keyspace.ConsumerBand, state keyspace.ConsumerDeliveryState, opts UnsettledPageOptions) (lower, upper []byte, err error) {
-	id, kt, rng := uint64(r.o.ID), r.kt, r.rng
+	id, kt, rng := r.o.ID, r.kt, r.rng
 	whole, err := keyspace.ConsumerStateDueStateSpan(id, kt, b, state)
 	if err != nil {
 		return nil, nil, err
@@ -487,17 +488,17 @@ func (r *unsettledReader) stateKeys(b keyspace.ConsumerBand, state keyspace.Cons
 	// The key of a time with the sequence number 0 is before every key of
 	// that time.
 	if rng.HasDueLower {
-		if lower, err = keyspace.ConsumerStateDueKey(id, kt, b, state, rng.DueLower, 0); err != nil {
+		if lower, err = keyspace.ConsumerStateDueKey(id, kt, b, state, ids.EpochMicros(rng.DueLower), 0); err != nil {
 			return nil, nil, err
 		}
 	}
 	if rng.HasDueUpper {
-		if upper, err = keyspace.ConsumerStateDueKey(id, kt, b, state, rng.DueUpper, 0); err != nil {
+		if upper, err = keyspace.ConsumerStateDueKey(id, kt, b, state, ids.EpochMicros(rng.DueUpper), 0); err != nil {
 			return nil, nil, err
 		}
 	}
 	if opts.HasBoundary {
-		at, err := keyspace.ConsumerStateDueKey(id, kt, b, state, opts.BoundaryDue, opts.BoundarySeq)
+		at, err := keyspace.ConsumerStateDueKey(id, kt, b, state, ids.EpochMicros(opts.BoundaryDue), opts.BoundarySeq)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -556,7 +557,7 @@ func decodeByState(b keyspace.ConsumerBand, key, value []byte) (unsettledEntry, 
 	if err != nil {
 		return unsettledEntry{}, err
 	}
-	return unsettledEntry{band: b, seq: seq, due: due, u: u}, nil
+	return unsettledEntry{band: b, seq: seq, due: int64(due), u: u}, nil
 }
 
 // decodeByOrd reads the key of an event that is not settled by ordering
@@ -568,7 +569,7 @@ func (r *unsettledReader) decodeByOrd(b keyspace.ConsumerBand, key, value []byte
 	if err != nil {
 		return unsettledEntry{}, err
 	}
-	bySeq, err := keyspace.ConsumerUnsettledKey(uint64(r.o.ID), r.kt, b, seq)
+	bySeq, err := keyspace.ConsumerUnsettledKey(r.o.ID, r.kt, b, seq)
 	if err != nil {
 		return unsettledEntry{}, err
 	}
@@ -620,7 +621,7 @@ type unsettledEvent struct {
 // index that names an event that the other keys of the state do not have is
 // a defect of the state.
 func (r *unsettledReader) event(e *unsettledEntry) (ev unsettledEvent, ok bool, read int, err error) {
-	id, kt := uint64(r.o.ID), r.kt
+	id, kt := r.o.ID, r.kt
 	if !r.rng.seqIn(e.seq) {
 		return unsettledEvent{}, false, 0, nil
 	}
@@ -637,7 +638,7 @@ func (r *unsettledReader) event(e *unsettledEntry) (ev unsettledEvent, ok bool, 
 		if err != nil {
 			return unsettledEvent{}, false, 0, err
 		}
-		ok := r.rng.takes(true, f.State) && r.rng.dueIn(f.DueAt)
+		ok := r.rng.takes(true, f.State) && r.rng.dueIn(int64(f.DueAt))
 		return unsettledEvent{event: f.Event, inProcess: true, flight: f}, ok, read, nil
 	}
 	if !r.rng.takes(false, 0) {
@@ -701,7 +702,7 @@ func (o UnsettledOwner) tenantColumn(kt keyspace.Tenant) (int, types.Value, erro
 		return 0, types.Value{}, fmt.Errorf("the events of the consumer %d have the tenant column ID %d, which is no column of the events", o.ID, o.Events.TenantColumn)
 	}
 	c := o.Events.Columns[pos]
-	k, err := tenant.Parse(kt.TypeID(), id, "the tenant of a key of the unsettled events")
+	k, err := tenant.Parse(uint64(kt.TypeID()), id, "the tenant of a key of the unsettled events")
 	v, ok := k.Value(c.Type.ValueType().Kind())
 	if err != nil || !ok {
 		return 0, types.Value{}, fmt.Errorf("the tenant of a key of the unsettled events of the consumer %d is no value of the tenant column %q of the type %s", o.ID, c.Name, c.Type)
@@ -724,7 +725,7 @@ func (r *unsettledReader) values(e *unsettledEntry, ev unsettledEvent) ([]types.
 	if err != nil {
 		return nil, err
 	}
-	se.Seq, se.EmittedAt, se.VisibleAt = ev.event.Seq, ev.event.EmittedAt, ev.event.VisibleAt
+	se.Seq, se.EmittedAt, se.VisibleAt = ev.event.Seq, int64(ev.event.EmittedAt), int64(ev.event.VisibleAt)
 	if !ev.inProcess {
 		p := ev.pending
 		return ownerEventValues(se, r.o.Ticks, r.o.Events.Columns,
@@ -734,7 +735,7 @@ func (r *unsettledReader) values(e *unsettledEntry, ev unsettledEvent) ([]types.
 			types.Uint64Value(p.DeliverCount),
 			types.Uint64Value(p.DeferCount),
 			types.Uint64Value(p.RedriveCount),
-			optionalString(p.HasLastError, p.LastError),
+			optionalValue(p.LastError),
 		)
 	}
 	f := ev.flight
@@ -742,11 +743,11 @@ func (r *unsettledReader) values(e *unsettledEntry, ev unsettledEvent) ([]types.
 	if !ok {
 		return nil, fmt.Errorf("the event %d is in process in the state %d, which has no name", e.seq, f.State)
 	}
-	delivered, ok := timeval.TimestampFromMicros(f.DeliveredAt)
+	delivered, ok := timeval.TimestampFromMicros(int64(f.DeliveredAt))
 	if !ok {
 		return nil, fmt.Errorf("the event %d was delivered at %d microseconds, outside the range of TIMESTAMP", e.seq, f.DeliveredAt)
 	}
-	due, ok := timeval.TimestampFromMicros(f.DueAt)
+	due, ok := timeval.TimestampFromMicros(int64(f.DueAt))
 	if !ok {
 		return nil, fmt.Errorf("the event %d is due at %d microseconds, outside the range of TIMESTAMP", e.seq, f.DueAt)
 	}
@@ -757,7 +758,7 @@ func (r *unsettledReader) values(e *unsettledEntry, ev unsettledEvent) ([]types.
 		types.Uint64Value(f.DeliverCount),
 		types.Uint64Value(f.DeferCount),
 		types.Uint64Value(f.RedriveCount),
-		optionalString(f.HasLastError, f.LastError),
+		optionalValue(f.LastError),
 	)
 }
 

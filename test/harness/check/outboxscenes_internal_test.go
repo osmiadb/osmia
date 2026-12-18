@@ -45,9 +45,9 @@ func dropHistory(t *testing.T, count uint64) *TxChecker {
 	t.Helper()
 	h := newObHistory(t, "")
 	g := keyspace.OutboxGroup{Src: obG, Dst: obB, Target: 77}
-	evs := h.emit(shardmap.GlobalID, g, 2)
+	evs := h.emit(string(shardmap.GlobalID), g, 2)
 	before := h.at
-	h.discard(shardmap.GlobalID, evs...)
+	h.discard(string(shardmap.GlobalID), evs...)
 	after := h.at + 1
 	c := &TxChecker{
 		ops:        []history.Op{{Invoked: 0, Ended: 1}, {Invoked: 4, Ended: 5}},

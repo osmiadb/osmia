@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -22,7 +23,7 @@ import (
 // groupOf returns the group of the shard id.
 func (c *simCluster) groupOf(id string) *journaltest.Group {
 	for i, sid := range AllShardIDs() {
-		if sid == id {
+		if sid == ids.ShardID(id) {
 			return c.groups[i]
 		}
 	}
@@ -168,7 +169,7 @@ func TestALeaderThatStopsLeadingEndsItsRequests(t *testing.T) {
 		if err := w.AddCredits(1); err != nil {
 			t.Fatal(err)
 		}
-		sh := n1.byID[shardA]
+		sh := n1.byID[ids.ShardID(shardA)]
 		err = p1.Transaction(ctx, queryprocessor.Begin{Tenant: ta}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
 			if _, err := it.Execute(queryprocessor.Step{SQL: "SELECT v FROM kv"}); err != nil {
 				return queryprocessor.Rollback, err
@@ -205,7 +206,7 @@ func TestAWriteThatReadSharedTablesNeedsTheLeaderOfShard0(t *testing.T) {
 		ta, _, shardA, _ := distinctShardTenants(t, p1)
 		c.createTables(p1, ta)
 		n1 := c.nodes[1].n
-		g0 := c.groupOf(shardmap.GlobalID)
+		g0 := c.groupOf(string(shardmap.GlobalID))
 		if err := g0.Transfer(2); err != nil {
 			t.Fatal(err)
 		}
@@ -217,18 +218,18 @@ func TestAWriteThatReadSharedTablesNeedsTheLeaderOfShard0(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("move the leadership of Shard 0 to node 2: %v", err)
 		}
-		sh := n1.byID[shardA]
+		sh := n1.byID[ids.ShardID(shardA)]
 		key := []byte("node test key")
 		adj := sh.adj.Load()
 		appended := adj.AppendedLSN()
 		_, err := shardAdjudicator{termAdjudicator{n: n1, sh: sh}}.Commit(ctx, commitrequest.Request{
-			Tenant:         refTenantOf(ta),
-			Snapshot:       sh.log.CommittedLSN(),
-			Writes:         []commitrequest.Range{commitrequest.Point(key)},
-			Mutations:      []logentry.Mutation{logentry.TablePut{Key: key, Value: []byte("x")}},
-			Catalog:        sh.catalogVersion(),
-			SharedSnapshot: n1.global.log.CommittedLSN(),
-			SharedReads:    []commitrequest.Range{{Lower: []byte{0}, Upper: []byte{0xff, 0xff, 0xff, 0xff}}},
+			Tenant:             refTenantOf(ta),
+			Snapshot:           sh.log.CommittedLSN(),
+			Writes:             []commitrequest.Range{commitrequest.Point(key)},
+			Mutations:          []logentry.Mutation{logentry.TablePut{Key: key, Value: []byte("x")}},
+			BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
+			SharedSnapshot:     n1.global.log.CommittedLSN(),
+			SharedReads:        []commitrequest.Range{{Lower: []byte{0}, Upper: []byte{0xff, 0xff, 0xff, 0xff}}},
 		})
 		wantLeaderUnavailable(t, "a write that read SHARED tables on a node that does not lead Shard 0", err)
 		if got := adj.AppendedLSN(); got != appended {
@@ -273,7 +274,7 @@ func TestTheEndOfATermEndsAQueryAcrossTheTenantsThatReadsTheShard(t *testing.T) 
 		c.createTables(p1, ta)
 		c.mustExec(p1, tb, "INSERT INTO kv (id, v) VALUES (2, 20)")
 		n1 := c.nodes[1].n
-		sh, g := n1.byID[shardA], c.groupOf(shardA)
+		sh, g := n1.byID[ids.ShardID(shardA)], c.groupOf(shardA)
 		ctx, cancel := c.within(time.Minute)
 		defer cancel()
 		rows := &pausingRows{pause: func() {

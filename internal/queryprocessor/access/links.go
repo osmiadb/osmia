@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -659,7 +660,7 @@ func (s *linkSources) checkNoTableLink(tx Txn, acct *account.Statement, r remove
 		if err != nil {
 			return fmt.Errorf("the value of the link %q of the table %d: %w", in.Link.Name, def.ID, err)
 		}
-		span, err := keyspace.BitmapForwardValueSpan(uint64(def.ID), uint64(c.ix.ID), kt, keyspace.BitmapOf(kv))
+		span, err := keyspace.BitmapForwardValueSpan(def.ID, c.ix.ID, kt, keyspace.BitmapOf(kv))
 		if err != nil {
 			return err
 		}
@@ -689,7 +690,7 @@ func (s *linkSources) checkNoTableLink(tx Txn, acct *account.Statement, r remove
 		if !ok {
 			return fmt.Errorf("the link %q of the table %d has non-keyable column %q", in.Link.Name, def.ID, c.colName)
 		}
-		span, err := keyspace.BitmapForwardValueSpan(uint64(def.ID), uint64(c.ix.ID), kt, keyspace.BitmapOf(kv))
+		span, err := keyspace.BitmapForwardValueSpan(def.ID, c.ix.ID, kt, keyspace.BitmapOf(kv))
 		if err != nil {
 			return err
 		}
@@ -699,11 +700,11 @@ func (s *linkSources) checkNoTableLink(tx Txn, acct *account.Statement, r remove
 			if err := acct.Pass(len(key) + len(value)); err != nil {
 				return err
 			}
-			_, _, _, _, chunkID, err := keyspace.DecodeBitmapForwardKey(key, def.TenantTypeID(), valKind)
+			_, _, _, _, chunkID, err := keyspace.DecodeBitmapForwardKey(key, ids.TenantTypeID(def.TenantTypeID()), valKind)
 			if err != nil {
 				return err
 			}
-			if err := cur.bm.AddChunk(chunkID, value); err != nil {
+			if err := cur.bm.AddChunk(uint64(chunkID), value); err != nil {
 				return err
 			}
 			return cur.sync()
@@ -754,7 +755,7 @@ func linkPrefixSpan(def *catalog.Table, kt keyspace.Tenant, r removedKey, in *ca
 		}
 		kvs[i] = kv
 	}
-	return keyspace.TableRowValuesSpan(uint64(def.ID), kt, kvs)
+	return keyspace.TableRowValuesSpan(def.ID, kt, kvs)
 }
 
 // tableIncomingSource is a comparable catalog.ReadSource for an incoming table LINK

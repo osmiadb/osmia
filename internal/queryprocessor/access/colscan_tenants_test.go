@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
@@ -24,7 +25,7 @@ type countingProjection struct {
 	spans *int
 }
 
-func (p *countingProjection) TableProjection(id uint64) colpart.TableProjection {
+func (p *countingProjection) TableProjection(id ids.ObjectID) colpart.TableProjection {
 	parts := p.Projection.TableProjection(id).Parts()
 	out := make(countedParts, len(parts))
 	for i, pv := range parts {
@@ -56,7 +57,7 @@ type splitColumnar struct {
 	views [2]txn.ColumnarView
 }
 
-func (s splitColumnar) ColumnarView(_ uint64, kt keyspace.Tenant) (txn.ColumnarView, error) {
+func (s splitColumnar) ColumnarView(_ ids.ObjectID, kt keyspace.Tenant) (txn.ColumnarView, error) {
 	for i, tn := range s.w.tenants {
 		if s.w.kt(tn) == kt {
 			return s.views[i%2], nil
@@ -88,7 +89,7 @@ func (w *world) sealFiles(proj *accesstest.Projection, tns []tenant.Key, rgRows 
 	var kts []keyspace.Tenant
 	var upTo []uint64
 	for _, tn := range tns {
-		k, err := keyspace.RowIdCounterKey(uint64(w.tbl.Def.ID), w.kt(tn))
+		k, err := keyspace.RowIdCounterKey(w.tbl.Def.ID, w.kt(tn))
 		if err != nil {
 			w.t.Fatal(err)
 		}
@@ -130,7 +131,7 @@ func TestAColumnarScanOfEveryTenantReadsEachRowGroupOnce(t *testing.T) {
 	w.sealFiles(w.proj, w.tenants[:500], 4)
 	w.sealFiles(w.proj, w.tenants[500:], 4)
 	groups := 0
-	for _, p := range w.proj.TableProjection(uint64(w.tbl.Def.ID)).Parts() {
+	for _, p := range w.proj.TableProjection(w.tbl.Def.ID).Parts() {
 		groups += p.RowGroups()
 	}
 	kvTx, colTx := w.tx(false, nil), w.tx(true, nil)

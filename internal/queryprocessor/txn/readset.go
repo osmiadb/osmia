@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -101,7 +102,7 @@ func reverseRead(step int, name int32, prefix []byte, rows *bitmap.RoaringBitmap
 	kind, object := readObject(prefix)
 	lo, _ := rows.Minimum()
 	hi, _ := rows.Maximum()
-	span := keyspace.BitmapReverseRowSpan(prefix, lo, hi)
+	span := keyspace.BitmapReverseRowSpan(prefix, ids.RowID(lo), ids.RowID(hi))
 	return Read{Step: step, Kind: kind, Object: object, Lower: span.Start, Upper: span.End, name: name, prefix: prefix, rows: rows}
 }
 

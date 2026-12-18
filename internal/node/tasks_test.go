@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -260,7 +261,7 @@ func commitMetaCatalog(t *testing.T, n *Node, muts []logentry.Mutation) {
 	}
 	ans, err := n.metaAdj.Commit(t.Context(), commitrequest.Request{
 		Snapshot: n.meta.log.CommittedLSN(), Writes: writes, Mutations: muts,
-		Catalog: n.meta.catalogVersion(), ChangesCatalog: true,
+		BaseCatalogVersion: ids.CatalogVersion(n.meta.catalogVersion()), ChangesCatalog: true,
 	})
 	if err != nil || ans.Kind != commitrequest.Committed {
 		t.Fatalf("commit the catalog = %+v, %v", ans, err)

@@ -14,6 +14,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -104,7 +105,7 @@ func outboxKeyParty(key []byte) (party keyspace.Tenant, shard, ok bool, err erro
 // Data Shard of the tenant, the keys with no tenant on the Global Shard,
 // and the other keys of the state of the delivery on any shard but the Meta
 // Shard.
-func checkOutboxPlacement(sm shardmap.Map, shardID string, key []byte, where string) []history.Violation {
+func checkOutboxPlacement(sm shardmap.Map, shardID ids.ShardID, key []byte, where string) []history.Violation {
 	party, shard, ok, err := outboxKeyParty(key)
 	switch {
 	case !ok:
@@ -153,7 +154,7 @@ func consumerShardKeyTenant(key []byte) (tn keyspace.Tenant, what string, ok boo
 // reporting any cross-shard data collision as an SH-1 violation. The merged
 // Model leaves out the keys of the end and of the counts of each Stream,
 // which each shard keeps under the same keys.
-func MergeShardLayers(byShard map[string]history.Model) (history.Model, []history.Violation) {
+func MergeShardLayers(byShard map[ids.ShardID]history.Model) (history.Model, []history.Violation) {
 	out := history.Model{
 		Tables:  map[string]string{},
 		Streams: map[logentry.StreamID][]history.StreamEvent{},
@@ -205,11 +206,11 @@ func MergeShardLayers(byShard map[string]history.Model) (history.Model, []histor
 				if !ok {
 					pendingDropSpans = append(pendingDropSpans, catalog.TableSpans(id)...)
 					pendingDropSpans = append(pendingDropSpans,
-						keyspace.StreamEventGroupSpan(uint64(id)),
-						keyspace.StreamMetaGroupSpan(uint64(id)),
-						keyspace.ColumnarPartGroupSpan(uint64(id)),
-						keyspace.ColumnarWatermarkGroupSpan(uint64(id)),
-						keyspace.ColumnarMarkGroupSpan(uint64(id)),
+						keyspace.StreamEventGroupSpan(id),
+						keyspace.StreamMetaGroupSpan(id),
+						keyspace.ColumnarPartGroupSpan(id),
+						keyspace.ColumnarWatermarkGroupSpan(id),
+						keyspace.ColumnarMarkGroupSpan(id),
 					)
 					pendingDropStreams[uint64(id)] = true
 					continue
@@ -233,7 +234,7 @@ func MergeShardLayers(byShard map[string]history.Model) (history.Model, []histor
 				vs = append(vs, ShardViolation("SH-1", "data key %x appears on both %q and %q", kb, prev, shardID))
 				continue
 			}
-			dataOwner[k] = shardID
+			dataOwner[k] = string(shardID)
 			out.Tables[k] = v
 		}
 		for sid, evs := range m.Streams {
@@ -253,7 +254,7 @@ func MergeShardLayers(byShard map[string]history.Model) (history.Model, []histor
 // table, or of a table on the Meta shard, is a violation, and the watermark
 // and the marks of a tenant are on the shard of the tenant. A table with
 // no tenant column is on the Global Shard.
-func checkColumnarPlacement(sm shardmap.Map, tables map[catalog.ObjectID]*catalog.Table, shardID string, key []byte, where string) []history.Violation {
+func checkColumnarPlacement(sm shardmap.Map, tables map[catalog.ObjectID]*catalog.Table, shardID ids.ShardID, key []byte, where string) []history.Violation {
 	kind, id, ok := keyspace.GroupID(key)
 	if !ok {
 		return []history.Violation{ShardViolation("SH-1", "shard %q (%s) has the key %x of the projection of a table, which does not decode", shardID, where, key)}
@@ -280,9 +281,9 @@ func checkColumnarPlacement(sm shardmap.Map, tables map[catalog.ObjectID]*catalo
 	case keys.ColumnarPart:
 		return nil
 	case keys.ColumnarWatermark:
-		_, tn, err = keyspace.DecodeColumnarWatermarkKey(key, tbl.TenantTypeID())
+		_, tn, err = keyspace.DecodeColumnarWatermarkKey(key, ids.TenantTypeID(tbl.TenantTypeID()))
 	default:
-		_, tn, _, err = keyspace.DecodeColumnarMarkKey(key, tbl.TenantTypeID())
+		_, tn, _, err = keyspace.DecodeColumnarMarkKey(key, ids.TenantTypeID(tbl.TenantTypeID()))
 	}
 	if err != nil {
 		return []history.Violation{ShardViolation("SH-1", "the %s key %x of the table %d on shard %q (%s) does not decode: %v", kind.Name(), key, id, shardID, where, err)}
@@ -291,7 +292,7 @@ func checkColumnarPlacement(sm shardmap.Map, tables map[catalog.ObjectID]*catalo
 	if !hasTenant {
 		return []history.Violation{ShardViolation("SH-1", "the %s key %x of the table %d on shard %q (%s) has no tenant", kind.Name(), key, id, shardID, where)}
 	}
-	if want := sm.ShardForTenant(tbl.TenantTypeID(), tenantID); shardID != want {
+	if want := sm.ShardForTenant(ids.TenantTypeID(tbl.TenantTypeID()), tenantID); shardID != want {
 		return []history.Violation{ShardViolation("SH-1", "the %s key %x of the table %d for tenant %q is on shard %q (%s), want %q", kind.Name(), key, id, tenantID, shardID, where, want)}
 	}
 	return nil
@@ -322,7 +323,7 @@ func pendingAlterSpans(id catalog.ObjectID, shard, meta []byte) []keyspace.Span 
 	return spans
 }
 
-func collectTableDescriptors(layersByShard map[string]history.Model, commitsByShard map[string][]history.Commit) map[catalog.ObjectID]*catalog.Table {
+func collectTableDescriptors(layersByShard map[ids.ShardID]history.Model, commitsByShard map[ids.ShardID][]history.Commit) map[catalog.ObjectID]*catalog.Table {
 	tables := map[catalog.ObjectID]*catalog.Table{}
 	scanKV := func(kv map[string]string) {
 		for k, v := range kv {
@@ -378,7 +379,7 @@ func collectTableDescriptors(layersByShard map[string]history.Model, commitsBySh
 // entries: ShardMap in meta is valid, tenant-bearing keys reside strictly on
 // ShardMap.ShardForTenant(tenant), tenantless data keys reside strictly on
 // shard_0, and there are no cross-shard data key collisions.
-func CheckShardPlacement(layersByShard map[string]history.Model, commitsByShard map[string][]history.Commit) []history.Violation {
+func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByShard map[ids.ShardID][]history.Commit) []history.Violation {
 	var vs []history.Violation
 	metaModel, ok := layersByShard[shardmap.MetaID]
 	if !ok {
@@ -395,7 +396,7 @@ func CheckShardPlacement(layersByShard map[string]history.Model, commitsByShard 
 	if err := sm.Validate(); err != nil {
 		return []history.Violation{ShardViolation("SH-1", "meta ShardMap is invalid: %v", err)}
 	}
-	knownShards := map[string]bool{}
+	knownShards := map[ids.ShardID]bool{}
 	for _, id := range shardIDs() {
 		knownShards[id] = true
 	}
@@ -412,7 +413,7 @@ func CheckShardPlacement(layersByShard map[string]history.Model, commitsByShard 
 
 	tables := collectTableDescriptors(layersByShard, commitsByShard)
 
-	checkKey := func(shardID string, key []byte, where string) {
+	checkKey := func(shardID ids.ShardID, key []byte, where string) {
 		switch {
 		case bytes.HasPrefix(key, keys.ShardMap.Tag()):
 			if shardID != shardmap.MetaID {
@@ -452,7 +453,7 @@ func CheckShardPlacement(layersByShard map[string]history.Model, commitsByShard 
 				}
 				return
 			}
-			_, tn, _, derr := keyspace.DecodeTableRowPrefix(key, tbl.TenantTypeID())
+			_, tn, _, derr := keyspace.DecodeTableRowPrefix(key, ids.TenantTypeID(tbl.TenantTypeID()))
 			if derr != nil {
 				vs = append(vs, ShardViolation("SH-1", "tenanted table %d row key on shard %q (%s) failed tenant decode: %v", id, shardID, where, derr))
 				return
@@ -462,7 +463,7 @@ func CheckShardPlacement(layersByShard map[string]history.Model, commitsByShard 
 				vs = append(vs, ShardViolation("SH-1", "tenanted table %d row key on shard %q (%s) has no tenant", id, shardID, where))
 				return
 			}
-			want := sm.ShardForTenant(tbl.TenantTypeID(), tenantID)
+			want := sm.ShardForTenant(ids.TenantTypeID(tbl.TenantTypeID()), tenantID)
 			if shardID != want {
 				vs = append(vs, ShardViolation("SH-1", "table %d row for tenant %q placed on shard %q (%s), want %q", id, tenantID, shardID, where, want))
 			}
@@ -481,7 +482,7 @@ func CheckShardPlacement(layersByShard map[string]history.Model, commitsByShard 
 				}
 				return
 			}
-			_, _, tn, _, derr := keyspace.DecodeIndexEntryPrefix(key, tbl.TenantTypeID())
+			_, _, tn, _, derr := keyspace.DecodeIndexEntryPrefix(key, ids.TenantTypeID(tbl.TenantTypeID()))
 			if derr != nil {
 				vs = append(vs, ShardViolation("SH-1", "tenanted table %d index entry on shard %q (%s) failed tenant decode: %v", id, shardID, where, derr))
 				return
@@ -491,7 +492,7 @@ func CheckShardPlacement(layersByShard map[string]history.Model, commitsByShard 
 				vs = append(vs, ShardViolation("SH-1", "tenanted table %d index entry on shard %q (%s) has no tenant", id, shardID, where))
 				return
 			}
-			want := sm.ShardForTenant(tbl.TenantTypeID(), tenantID)
+			want := sm.ShardForTenant(ids.TenantTypeID(tbl.TenantTypeID()), tenantID)
 			if shardID != want {
 				vs = append(vs, ShardViolation("SH-1", "table %d index entry for tenant %q placed on shard %q (%s), want %q", id, tenantID, shardID, where, want))
 			}
@@ -510,7 +511,7 @@ func CheckShardPlacement(layersByShard map[string]history.Model, commitsByShard 
 				}
 				return
 			}
-			_, _, tn, _, derr := keyspace.DecodeUniqueEntryPrefix(key, tbl.TenantTypeID())
+			_, _, tn, _, derr := keyspace.DecodeUniqueEntryPrefix(key, ids.TenantTypeID(tbl.TenantTypeID()))
 			if derr != nil {
 				vs = append(vs, ShardViolation("SH-1", "tenanted table %d unique entry on shard %q (%s) failed tenant decode: %v", id, shardID, where, derr))
 				return
@@ -520,7 +521,7 @@ func CheckShardPlacement(layersByShard map[string]history.Model, commitsByShard 
 				vs = append(vs, ShardViolation("SH-1", "tenanted table %d unique entry on shard %q (%s) has no tenant", id, shardID, where))
 				return
 			}
-			want := sm.ShardForTenant(tbl.TenantTypeID(), tenantID)
+			want := sm.ShardForTenant(ids.TenantTypeID(tbl.TenantTypeID()), tenantID)
 			if shardID != want {
 				vs = append(vs, ShardViolation("SH-1", "table %d unique entry for tenant %q placed on shard %q (%s), want %q", id, tenantID, shardID, where, want))
 			}
@@ -553,7 +554,7 @@ func CheckShardPlacement(layersByShard map[string]history.Model, commitsByShard 
 				}
 				return
 			}
-			_, tn, _, derr := keyspace.DecodeRowIdMapPrefix(key, tbl.TenantTypeID())
+			_, tn, _, derr := keyspace.DecodeRowIdMapPrefix(key, ids.TenantTypeID(tbl.TenantTypeID()))
 			if derr != nil {
 				vs = append(vs, ShardViolation("SH-1", "tenanted table %d row_id_map entry on shard %q (%s) failed tenant decode: %v", id, shardID, where, derr))
 				return
@@ -563,7 +564,7 @@ func CheckShardPlacement(layersByShard map[string]history.Model, commitsByShard 
 				vs = append(vs, ShardViolation("SH-1", "tenanted table %d row_id_map entry on shard %q (%s) has no tenant", id, shardID, where))
 				return
 			}
-			want := sm.ShardForTenant(tbl.TenantTypeID(), tenantID)
+			want := sm.ShardForTenant(ids.TenantTypeID(tbl.TenantTypeID()), tenantID)
 			if shardID != want {
 				vs = append(vs, ShardViolation("SH-1", "table %d row_id_map entry for tenant %q placed on shard %q (%s), want %q", id, tenantID, shardID, where, want))
 			}
@@ -586,7 +587,7 @@ func CheckShardPlacement(layersByShard map[string]history.Model, commitsByShard 
 				}
 				return
 			}
-			_, tn, derr := keyspace.DecodeRowIdCounterKey(key, tbl.TenantTypeID())
+			_, tn, derr := keyspace.DecodeRowIdCounterKey(key, ids.TenantTypeID(tbl.TenantTypeID()))
 			if derr != nil {
 				vs = append(vs, ShardViolation("SH-1", "tenanted table %d row_id_counter on shard %q (%s) failed tenant decode: %v", id, shardID, where, derr))
 				return
@@ -596,7 +597,7 @@ func CheckShardPlacement(layersByShard map[string]history.Model, commitsByShard 
 				vs = append(vs, ShardViolation("SH-1", "tenanted table %d row_id_counter on shard %q (%s) has no tenant", id, shardID, where))
 				return
 			}
-			want := sm.ShardForTenant(tbl.TenantTypeID(), tenantID)
+			want := sm.ShardForTenant(ids.TenantTypeID(tbl.TenantTypeID()), tenantID)
 			if shardID != want {
 				vs = append(vs, ShardViolation("SH-1", "table %d row_id_counter for tenant %q placed on shard %q (%s), want %q", id, tenantID, shardID, where, want))
 			}
@@ -619,7 +620,7 @@ func CheckShardPlacement(layersByShard map[string]history.Model, commitsByShard 
 				}
 				return
 			}
-			_, _, tn, derr := keyspace.DecodeAutoIncrementKey(key, tbl.TenantTypeID())
+			_, _, tn, derr := keyspace.DecodeAutoIncrementKey(key, ids.TenantTypeID(tbl.TenantTypeID()))
 			if derr != nil {
 				vs = append(vs, ShardViolation("SH-1", "tenanted table %d auto-increment key on shard %q (%s) failed tenant decode: %v", id, shardID, where, derr))
 				return
@@ -629,7 +630,7 @@ func CheckShardPlacement(layersByShard map[string]history.Model, commitsByShard 
 				vs = append(vs, ShardViolation("SH-1", "tenanted table %d auto-increment key on shard %q (%s) has no tenant", id, shardID, where))
 				return
 			}
-			want := sm.ShardForTenant(tbl.TenantTypeID(), tenantID)
+			want := sm.ShardForTenant(ids.TenantTypeID(tbl.TenantTypeID()), tenantID)
 			if shardID != want {
 				vs = append(vs, ShardViolation("SH-1", "table %d auto-increment key for tenant %q placed on shard %q (%s), want %q", id, tenantID, shardID, where, want))
 			}
@@ -693,7 +694,7 @@ func CheckShardPlacement(layersByShard map[string]history.Model, commitsByShard 
 		}
 	}
 
-	checkStreamEventBytes := func(shardID string, streamID logentry.StreamID, raw []byte, where string) {
+	checkStreamEventBytes := func(shardID ids.ShardID, streamID logentry.StreamID, raw []byte, where string) {
 		if shardID == shardmap.MetaID {
 			vs = append(vs, ShardViolation("SH-1", "stream %d event placed on %q (%s)", streamID, shardID, where))
 			return
@@ -705,7 +706,7 @@ func CheckShardPlacement(layersByShard map[string]history.Model, commitsByShard 
 		}
 		want := shardmap.GlobalID
 		if ev.HasTenant {
-			want = sm.ShardForTenant(ev.TenantTypeID, ev.Tenant)
+			want = sm.ShardForTenant(ids.TenantTypeID(ev.TenantTypeID), ev.Tenant)
 		}
 		if shardID != want {
 			vs = append(vs, ShardViolation("SH-1", "stream %d event %s placed on shard %q (%s), want %q", streamID, describeTenant(ev.HasTenant, ev.Tenant), shardID, where, want))
@@ -769,7 +770,7 @@ func CheckCatalogSync(frames []commitlog.FrameEntry, ops []history.Op) []history
 	var vs []history.Violation
 	var metaVer logentry.LSN
 	dataVer := make(map[string]logentry.LSN)
-	var dataShardIDs []string
+	var dataShardIDs []ids.ShardID
 	for _, id := range shardIDs() {
 		if id != shardmap.MetaID {
 			dataShardIDs = append(dataShardIDs, id)
@@ -781,11 +782,11 @@ func CheckCatalogSync(frames []commitlog.FrameEntry, ops []history.Op) []history
 		if err != nil {
 			continue
 		}
-		if fe.ShardID == shardmap.MetaID {
+		if ids.ShardID(fe.ShardID) == shardmap.MetaID {
 			if slices.ContainsFunc(e.Mutations, logentry.ChangesCatalog) {
 				if metaVer > 0 {
 					for _, sid := range dataShardIDs {
-						if got := dataVer[sid]; got < metaVer {
+						if got := dataVer[string(sid)]; got < metaVer {
 							vs = append(vs, ShardViolation("SH-3", "meta committed catalog version %d while data shard %q had committed only %d", fe.LSN, sid, got))
 						}
 					}
@@ -808,7 +809,7 @@ func CheckCatalogSync(frames []commitlog.FrameEntry, ops []history.Op) []history
 					// The sync of a change that ends the rule of a Schedule, or
 					// pauses it, counts the scheduled times of the rule on the
 					// Global Shard.
-					liquidates := fe.ShardID == shardmap.GlobalID && bytes.HasPrefix(m.Key, keys.ScheduleState.Tag())
+					liquidates := ids.ShardID(fe.ShardID) == shardmap.GlobalID && bytes.HasPrefix(m.Key, keys.ScheduleState.Tag())
 					if !logentry.ChangesCatalog(m) && !liquidates {
 						vs = append(vs, ShardViolation("SH-3", "catalog sync entry on %q at LSN %d wrote non-catalog key %x", fe.ShardID, fe.LSN, m.Key))
 					}
@@ -1068,20 +1069,20 @@ func missingTableFromError(errMsg string) (string, bool) {
 // are omitted from the unified model commit stream because Meta's entry in that
 // epoch already applied the catalog changes and dropped-table spans, and
 // CheckCatalogSync + per-shard CheckReplay validate the sync entries directly.
-func BuildEpochCommits(frames []commitlog.FrameEntry) (commits []history.Commit, shardOf map[logentry.LSN]string, localOf map[logentry.LSN]logentry.LSN, shardLSNToGlobal map[string]map[logentry.LSN]logentry.LSN, err error) {
+func BuildEpochCommits(frames []commitlog.FrameEntry) (commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID, localOf map[logentry.LSN]logentry.LSN, shardLSNToGlobal map[ids.ShardID]map[logentry.LSN]logentry.LSN, err error) {
 	type tagged struct {
 		epoch logentry.LSN
 		order int
 		fe    commitlog.FrameEntry
 	}
-	shardCatalog := make(map[string]logentry.LSN)
+	shardCatalog := make(map[ids.ShardID]logentry.LSN)
 	var metaItems, dataItems []tagged
 	for idx, fe := range frames {
 		e, derr := logentry.DecodeEntry(fe.LSN, fe.Data)
 		if derr != nil {
 			return nil, nil, nil, nil, fmt.Errorf("decode commit frame on %q at LSN %d: %w", fe.ShardID, fe.LSN, derr)
 		}
-		if fe.ShardID == shardmap.MetaID {
+		if ids.ShardID(fe.ShardID) == shardmap.MetaID {
 			if slices.ContainsFunc(e.Mutations, logentry.ChangesCatalog) {
 				shardCatalog[shardmap.MetaID] = fe.LSN
 				metaItems = append(metaItems, tagged{epoch: shardCatalog[shardmap.MetaID], order: idx, fe: fe})
@@ -1091,8 +1092,8 @@ func BuildEpochCommits(frames []commitlog.FrameEntry) (commits []history.Commit,
 			continue
 		}
 		if e.CatalogVersion > 0 {
-			shardCatalog[fe.ShardID] = e.CatalogVersion
-			if fe.ShardID == shardmap.GlobalID && changesSchedules(e) {
+			shardCatalog[ids.ShardID(fe.ShardID)] = e.CatalogVersion
+			if ids.ShardID(fe.ShardID) == shardmap.GlobalID && changesSchedules(e) {
 				// The Global Shard fires the Schedules of its own copy of the
 				// catalog, and the entry that catches it up counts the
 				// scheduled times of a rule that the change ends: the checks
@@ -1101,7 +1102,7 @@ func BuildEpochCommits(frames []commitlog.FrameEntry) (commits []history.Commit,
 			}
 			continue
 		}
-		dataItems = append(dataItems, tagged{epoch: shardCatalog[fe.ShardID], order: idx, fe: fe})
+		dataItems = append(dataItems, tagged{epoch: shardCatalog[ids.ShardID(fe.ShardID)], order: idx, fe: fe})
 	}
 
 	epochSet := make(map[logentry.LSN]bool)
@@ -1118,20 +1119,20 @@ func BuildEpochCommits(frames []commitlog.FrameEntry) (commits []history.Commit,
 	epochs := slices.Collect(maps.Keys(epochSet))
 	slices.Sort(epochs)
 
-	shardOf = make(map[logentry.LSN]string)
+	shardOf = make(map[logentry.LSN]ids.ShardID)
 	localOf = make(map[logentry.LSN]logentry.LSN)
-	shardLSNToGlobal = make(map[string]map[logentry.LSN]logentry.LSN)
+	shardLSNToGlobal = make(map[ids.ShardID]map[logentry.LSN]logentry.LSN)
 	var nextLSN logentry.LSN = 1
 	emit := func(it tagged) {
 		g := nextLSN
 		nextLSN++
 		commits = append(commits, history.Commit{LSN: g, Data: it.fe.Data})
-		shardOf[g] = it.fe.ShardID
+		shardOf[g] = ids.ShardID(it.fe.ShardID)
 		localOf[g] = it.fe.LSN
-		if shardLSNToGlobal[it.fe.ShardID] == nil {
-			shardLSNToGlobal[it.fe.ShardID] = make(map[logentry.LSN]logentry.LSN)
+		if shardLSNToGlobal[ids.ShardID(it.fe.ShardID)] == nil {
+			shardLSNToGlobal[ids.ShardID(it.fe.ShardID)] = make(map[logentry.LSN]logentry.LSN)
 		}
-		shardLSNToGlobal[it.fe.ShardID][it.fe.LSN] = g
+		shardLSNToGlobal[ids.ShardID(it.fe.ShardID)][it.fe.LSN] = g
 	}
 	for _, ep := range epochs {
 		for _, it := range byEpochMeta[ep] {
@@ -1269,6 +1270,6 @@ func CheckRefKV(dir string, global history.Model, globalLSN logentry.LSN) (vs []
 
 // shardIDs returns the IDs of the shards of a run: Meta, the Global Shard,
 // and the Data Shards of the default shard map.
-func shardIDs() []string {
-	return append([]string{shardmap.MetaID, shardmap.GlobalID}, shardmap.DefaultDataShardIDs()...)
+func shardIDs() []ids.ShardID {
+	return append([]ids.ShardID{shardmap.MetaID, shardmap.GlobalID}, shardmap.DefaultDataShardIDs()...)
 }

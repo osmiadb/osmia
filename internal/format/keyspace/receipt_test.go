@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
@@ -20,7 +21,7 @@ func FuzzReceipt(f *testing.F) {
 	f.Add(byte(2), uint64(math.MaxUint64), []byte{}, uint64(math.MaxUint64), uint64(0), false, "", "AQ")
 	f.Add(byte(3), uint64(0), []byte{0xff}, uint64(1), uint64(1), true, "", "not a receipt")
 	f.Fuzz(func(t *testing.T, kind byte, object uint64, rawID []byte, epoch, token uint64, hasTenant bool, tid string, other string) {
-		r := keyspace.Receipt{Kind: keyspace.ReceiptKind(kind), ObjectID: object, SeekEpoch: epoch, Token: token}
+		r := keyspace.Receipt{Kind: keyspace.ReceiptKind(kind), ObjectID: ids.ObjectID(object), SeekEpoch: epoch, Token: token}
 		copy(r.EventID[:], rawID)
 		if hasTenant {
 			r.Tenant = keyspace.ForTenant(testTenantType, tid)
@@ -135,7 +136,7 @@ func TestABrokenReceiptDoesNotDecode(t *testing.T) {
 		"a tenant ID and no flag":           withCRC(withType(change(50, 0), 0)),
 		"a tenant type ID and no flag":      withCRC(append(append([]byte(nil), body[:50]...), 0)),
 		"the flag and the tenant type ID 0": withCRC(withType(body, 0)),
-		"a tenant type ID above the bound":  withCRC(withType(body, keyspace.MaxTenantTypeID)),
+		"a tenant type ID above the bound":  withCRC(withType(body, uint64(keyspace.MaxTenantTypeID))),
 		"the flag and no tenant ID":         withCRC(append(append([]byte(nil), body[:50]...), 1)),
 		"padding":                           base64.RawURLEncoding.EncodeToString(good) + "=",
 		"standard base64":                   strings.NewReplacer("-", "+", "_", "/").Replace(urlOnly),

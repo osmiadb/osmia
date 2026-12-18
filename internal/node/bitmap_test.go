@@ -7,6 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 )
@@ -35,9 +36,9 @@ func TestAdjudicatorReadChunkWiredToStorageView(t *testing.T) {
 
 	// Commit bit 10 on global shard (cold cache -> ReadChunk returns nil).
 	ans1, err := n1.global.adj.Load().Commit(t.Context(), commitrequest.Request{
-		Snapshot:    n1.global.log.CommittedLSN(),
-		Catalog:     n1.global.catalogVersion(),
-		BitmapEdits: []commitrequest.BitmapEdit{{Key: chunkKey, Set: []uint16{10}}},
+		Snapshot:           n1.global.log.CommittedLSN(),
+		BaseCatalogVersion: ids.CatalogVersion(n1.global.catalogVersion()),
+		BitmapEdits:        []commitrequest.BitmapEdit{{Key: chunkKey, Set: []uint16{10}}},
 	})
 	if err != nil || ans1.Kind != commitrequest.Committed {
 		_ = n1.Close(t.Context(), false)
@@ -60,9 +61,9 @@ func TestAdjudicatorReadChunkWiredToStorageView(t *testing.T) {
 
 	// Commit bit 25 on the same chunk key -> Adjudicator must load bit 10 via ReadChunk!
 	ans2, err := n2.global.adj.Load().Commit(t.Context(), commitrequest.Request{
-		Snapshot:    n2.global.log.CommittedLSN(),
-		Catalog:     n2.global.catalogVersion(),
-		BitmapEdits: []commitrequest.BitmapEdit{{Key: chunkKey, Set: []uint16{25}}},
+		Snapshot:           n2.global.log.CommittedLSN(),
+		BaseCatalogVersion: ids.CatalogVersion(n2.global.catalogVersion()),
+		BitmapEdits:        []commitrequest.BitmapEdit{{Key: chunkKey, Set: []uint16{25}}},
 	})
 	if err != nil || ans2.Kind != commitrequest.Committed {
 		t.Fatalf("Commit 2 = %+v, %v", ans2, err)

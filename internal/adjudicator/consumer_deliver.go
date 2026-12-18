@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 )
 
@@ -58,7 +59,7 @@ func (r *streamRun) redeliver(c *runConsumer, t *runCTenant, b keyspace.Consumer
 	if f.State == keyspace.StateRetryWaiting {
 		f.DeliverCount++
 	}
-	f.State, f.DueAt, f.AckWaitMicros, f.DeliveredAt = keyspace.StateDelivering, r.now+c.def.AckWaitMicros, c.def.AckWaitMicros, r.now
+	f.State, f.DueAt, f.AckWaitMicros, f.DeliveredAt = keyspace.StateDelivering, r.now.Add(c.def.AckWaitMicros), c.def.AckWaitMicros, r.now
 	f.Token, f.ReceiptSeekEpoch = randomUint64(), t.stats.SeekEpoch
 	if !r.putActive(c, t, b, id, f, &old) {
 		return false
@@ -80,12 +81,12 @@ func (r *streamRun) deliverPending(c *runConsumer, t *runCTenant, b keyspace.Con
 		return false
 	}
 	f := keyspace.ConsumerInflight{
-		Event: p.Event, State: keyspace.StateDelivering, DueAt: r.now + c.def.AckWaitMicros, Place: pos,
+		Event: p.Event, State: keyspace.StateDelivering, DueAt: r.now.Add(c.def.AckWaitMicros), Place: pos,
 		AckWaitMicros: c.def.AckWaitMicros, DeliveredAt: r.now, Token: randomUint64(), ReceiptSeekEpoch: t.stats.SeekEpoch,
-		DeliverCount: p.DeliverCount + 1, DeferCount: p.DeferCount, RedriveCount: p.RedriveCount, FromRedrive: p.FromRedrive, HasLastError: p.HasLastError, LastError: p.LastError,
+		DeliverCount: p.DeliverCount + 1, DeferCount: p.DeferCount, RedriveCount: p.RedriveCount, FromRedrive: p.FromRedrive, LastError: p.LastError,
 	}
-	if f.Event.HasOrderingKey {
-		lock := r.lockOf(c, t, b, f.Event.OrderingKey)
+	if orderingKey, ok := f.Event.OrderingKey.Get(); ok {
+		lock := r.lockOf(c, t, b, orderingKey)
 		if lock == nil {
 			return false
 		}
@@ -108,11 +109,10 @@ func (r *streamRun) delivered(c *runConsumer, t *runCTenant, id [16]byte, f keys
 		r.err = err
 		return false
 	}
-	tn, has := t.tenant.ID()
 	ev := f.Event
 	r.con.deliveries = append(r.con.deliveries, commitrequest.Delivery{
-		Stream: c.s.id, Pos: ev.Pos, EventID: id, HasTenant: has, TenantTypeID: t.tenant.TypeID(), Tenant: tn, Seq: ev.Seq, EmittedAt: ev.EmittedAt,
-		HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
+		Stream: c.s.id, Pos: ev.Pos, EventID: id, Tenant: t.tenant, Seq: ev.Seq, EmittedAt: ev.EmittedAt,
+		OrderingKey:  ev.OrderingKey,
 		DeliverCount: f.DeliverCount, DeferCount: f.DeferCount, RedriveCount: f.RedriveCount, AckWaitMicros: f.AckWaitMicros, Receipt: receipt,
 	})
 	c.counts.Delivered++
@@ -275,9 +275,10 @@ func (r *streamRun) unlockedHead(c *runConsumer, t *runCTenant, start []byte, bo
 			r.err = fmt.Errorf("consumer %d: %w", c.id, err)
 			return 0, kv, nil, 0, false
 		}
-		free := !p.Event.HasOrderingKey || defectOn(defectIgnoresOrderingKey)
+		orderingKey, hasKey := p.Event.OrderingKey.Get()
+		free := !hasKey || defectOn(defectIgnoresOrderingKey)
 		if !free {
-			held, ok := r.locked(c, t, p.Event.OrderingKey)
+			held, ok := r.locked(c, t, orderingKey)
 			if !ok {
 				return 0, kv, nil, 0, false
 			}
@@ -307,10 +308,11 @@ func (r *streamRun) unlockedHead(c *runConsumer, t *runCTenant, start []byte, bo
 // that the tenant and each ordering key deliver in the order of the places.
 // It returns nil when t has no such backfill.
 func seekGate(c *runConsumer, t *runCTenant) ([]byte, error) {
-	if !t.stats.HasSeekBackfill {
+	backfill, ok := t.stats.SeekBackfill.Get()
+	if !ok {
 		return nil, nil
 	}
-	pos := keyspace.ConsumerQueuePos{QueuedAt: t.stats.SeekBackfillAt, EnqueueSeq: t.stats.SeekBackfillSeq}
+	pos := keyspace.ConsumerQueuePos{QueuedAt: backfill.At, EnqueueSeq: backfill.Seq}
 	return keyspace.ConsumerPendingKey(c.id, t.tenant, keyspace.BandInStream, pos, [16]byte(bytes.Repeat([]byte{0xff}, 16)))
 }
 
@@ -565,8 +567,8 @@ func (r *streamRun) deliver(op commitrequest.ConsumerDeliver) {
 	}
 	limit := min(max(op.Max, 1), commitrequest.MaxDeliveredEvents)
 	switch {
-	case op.HasTenant:
-		r.deliverTenant(c, keyspace.ForTenant(op.TenantTypeID, op.Tenant), limit)
+	case op.Tenant.HasTenant():
+		r.deliverTenant(c, op.Tenant, limit)
 	case s.overflow:
 		r.deliverWalking(c, limit)
 	default:
@@ -973,7 +975,7 @@ type stepTenant struct {
 // the state go on after entries. The first key of the state of a tenant is
 // its counts, and the keys of the state of the shard are among the keys of
 // no tenant, which come after the keys of every tenant.
-func walkStep(id uint64, entries []commitrequest.KeyValue, pos []byte, more bool) (next []byte, tenants []stepTenant, err error) {
+func walkStep(id ids.ObjectID, entries []commitrequest.KeyValue, pos []byte, more bool) (next []byte, tenants []stepTenant, err error) {
 	next = pos
 	for _, e := range entries {
 		if bytes.Compare(e.Key, next) < 0 {

@@ -649,6 +649,14 @@ func (cs *counters) value(key []byte) (*counter, uint64) {
 	return c, c.high()
 }
 
+// highOf returns the value that a mark of the counter c writes now, also
+// when cs no longer holds c.
+func (cs *counters) highOf(c *counter) uint64 {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	return c.high()
+}
+
 // floorTicketOf returns the Ticket of the entry of the term at the floor of
 // cs, or the zero Ticket when a state holds the floor.
 func (cs *counters) floorTicketOf() logentry.Ticket {
@@ -715,11 +723,25 @@ func (cs *counters) preloadDeleted(ctx context.Context, marks []commitrequest.Ma
 	return out, nil
 }
 
+// deletedCounter is a counter that a request deletes and writes with its
+// mark again: c is the counter that the Adjudicator held when the request
+// was decided, or nil, and then data is the value of the counter in the
+// state, or empty when the state has no counter.
+type deletedCounter struct {
+	c    *counter
+	data []byte
+}
+
 // prepareDeleted checks that every Counter mark deleted by mutations in the
 // same batch is either still held in cs.held or has a fresh preloaded value at
-// or after cs.floor. It returns the raw persisted bytes to restore for evicted
-// counters, or retry=true when the caller must release serial and preload again.
-func (cs *counters) prepareDeleted(marks []commitrequest.Mark, mutations []logentry.Mutation, pre map[string]loadedChunk, hasReader bool) (map[string][]byte, bool) {
+// or after cs.floor. It returns the counter of each such mark that cs holds,
+// and the raw persisted bytes of each one that it let go of, or retry=true
+// when the caller must release serial and preload again. A take of another
+// counter, which does not hold the token of serial, can let go of a held
+// counter before the fill, so the fill writes the counter that
+// prepareDeleted returns: the delete of the entry would otherwise remove the
+// counter and write no value after it.
+func (cs *counters) prepareDeleted(marks []commitrequest.Mark, mutations []logentry.Mutation, pre map[string]loadedChunk, hasReader bool) (map[string]deletedCounter, bool) {
 	if len(marks) == 0 || !hasReader {
 		return nil, false
 	}
@@ -729,27 +751,26 @@ func (cs *counters) prepareDeleted(marks []commitrequest.Mark, mutations []logen
 	}
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
-	var restored map[string][]byte
+	var out map[string]deletedCounter
 	for _, m := range marks {
 		if m.Value != commitrequest.Counter || !deleted.holds(commitrequest.Point(m.Key)) {
 			continue
 		}
 		k := string(m.Key)
-		if _, ok := cs.held[k]; ok {
-			continue
-		}
-		lc, ok := pre[k]
-		if !ok || lc.at < cs.floor {
-			return nil, true
-		}
-		if len(lc.data) > 0 {
-			if restored == nil {
-				restored = make(map[string][]byte)
+		d := deletedCounter{c: cs.held[k]}
+		if d.c == nil {
+			lc, ok := pre[k]
+			if !ok || lc.at < cs.floor {
+				return nil, true
 			}
-			restored[k] = lc.data
+			d.data = lc.data
 		}
+		if out == nil {
+			out = make(map[string]deletedCounter)
+		}
+		out[k] = d
 	}
-	return restored, false
+	return out, false
 }
 
 // appended records that the entry of ticket, which the Journal took, wrote

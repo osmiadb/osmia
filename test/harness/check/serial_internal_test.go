@@ -73,3 +73,71 @@ func TestDiffSerialAndResponsesVerifyEmits(t *testing.T) {
 		})
 	}
 }
+
+// pageRow is a row of the paginated query of pageSteps: its key k and its
+// text w.
+func pageRow(k int64, w string) []history.Value {
+	return []history.Value{history.StringValue("tenant-2"), history.Int64Value(k), history.Int64Value(100), history.BoolValue(true), history.StringValue(w)}
+}
+
+// pageResult returns a page of rows with the tokens next and prev.
+func pageResult(next, prev string, rows ...[]history.Value) history.StepResult {
+	return history.StepResult{
+		Count:         uint64(len(rows)),
+		Columns:       []history.Column{{Name: "g", Type: "public.h_tenant"}, {Name: "k", Type: "INT64"}, {Name: "n", Type: "INT64"}, {Name: "b", Type: "Nullable(BOOL)"}, {Name: "w", Type: "STRING"}},
+		Rows:          rows,
+		NextPageToken: next,
+		PrevPageToken: prev,
+	}
+}
+
+// pageStep is the paginated query of a page of 2 rows in the direction dir,
+// from the token token.
+func pageStep(dir, token string) history.Step {
+	return history.Step{SQL: "SELECT g, k, n, b, w FROM tn1 WHERE (b = true OR n >= $p1) AND NOT (b = false) ORDER BY n ASC", Params: []history.Value{history.Int64Value(95)}, PageSize: 2, PageToken: token, PageDir: dir}
+}
+
+// The run and the serial run give their rows other row IDs, and the scan of
+// a page counts the bytes of the entries of the indexes, whose encoding
+// depends on the row IDs. So a page of the run can stop at the limit of its
+// scan before a row that the page of the same state in the serial run
+// gives. The two pages are the same when the shorter one holds the rows
+// nearest its boundary of the longer one and has the token ahead. Any other
+// difference is a violation of TX-3.
+func TestDiffSerialTakesAPageThatStoppedAtTheLimitOfItsScan(t *testing.T) {
+	a, b, c := pageRow(1051141, "m641"), pageRow(1053758, "m1295"), pageRow(1053759, "m1296")
+	for _, tc := range []struct {
+		name      string
+		step      history.Step
+		run, ser  history.StepResult
+		violation string
+	}{
+		// The page of the run stopped after a, and the page of the serial
+		// run gave a and b and the end.
+		{"a forward page that stopped before the end", pageStep(history.PageForward, ""), pageResult("n", "", a), pageResult("", "", a, b), ""},
+		{"a forward page of the serial run that stopped", pageStep(history.PageForward, ""), pageResult("", "", a, b), pageResult("n", "", a), ""},
+		{"a forward page that stopped with no row", pageStep(history.PageForward, "t"), pageResult("n", "p"), pageResult("", "p", a, b), ""},
+		{"a forward page that stopped past its last row", pageStep(history.PageForward, "t"), pageResult("n", "p", a), pageResult("", "p", a), ""},
+		{"a backward page that stopped", pageStep(history.PageBackward, "t"), pageResult("n", "p", b), pageResult("n", "", a, b), ""},
+		{"a forward page without the token ahead", pageStep(history.PageForward, ""), pageResult("", "", a), pageResult("", "", a, b), "gives 1 rows for paginated statement 0, and 2 in the serial run, and the page with fewer rows did not stop at the limit of its scan"},
+		{"a forward page that skips a row", pageStep(history.PageForward, ""), pageResult("n", "", b), pageResult("", "", a, b), "gives row 0 " + history.RowText(b) + " for paginated statement 0, and row 0 " + history.RowText(a) + " in the serial run"},
+		{"a backward page with the rows away from its boundary", pageStep(history.PageBackward, "t"), pageResult("n", "p", a), pageResult("n", "", a, b), "gives row 0 " + history.RowText(a) + " for paginated statement 0, and row 1 " + history.RowText(b) + " in the serial run"},
+		{"a backward page without the token ahead", pageStep(history.PageBackward, "t"), pageResult("n", "", b), pageResult("n", "", a, b), "gives 1 rows for paginated statement 0, and 2 in the serial run, and the page with fewer rows did not stop at the limit of its scan"},
+		{"full forward pages with another token ahead", pageStep(history.PageForward, ""), pageResult("n", "", a, b), pageResult("", "", a, b), "gives next_page_token=true for paginated statement 0, and false in the serial run"},
+		{"full backward pages with another token ahead", pageStep(history.PageBackward, "t"), pageResult("n", "", b, c), pageResult("n", "p", b, c), "gives prev_page_token=false for paginated statement 0, and true in the serial run"},
+		{"forward pages with another token back", pageStep(history.PageForward, "t"), pageResult("n", "", a), pageResult("", "p", a, b), "gives prev_page_token=false for paginated statement 0, and true in the serial run"},
+		{"pages of as many rows with other rows", pageStep(history.PageForward, ""), pageResult("n", "", a), pageResult("", "", b), "gives row 0 " + history.RowText(a) + " for paginated statement 0, and row 0 " + history.RowText(b) + " in the serial run"},
+		{"a page whose count is not its rows", pageStep(history.PageForward, ""), func() history.StepResult { r := pageResult("n", "", a); r.Count = 2; return r }(), pageResult("", "", a, b), "gives the count 2 for statement 0, and 2 in the serial run"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			steps := []history.Step{tc.step}
+			d := diffSerial(&history.Response{Results: []history.StepResult{tc.run}}, &history.Response{Results: []history.StepResult{tc.ser}}, steps)
+			if tc.violation == "" && d != "" {
+				t.Errorf("diffSerial = %q, want the same results", d)
+			}
+			if tc.violation != "" && d != tc.violation {
+				t.Errorf("diffSerial = %q, want %q", d, tc.violation)
+			}
+		})
+	}
+}

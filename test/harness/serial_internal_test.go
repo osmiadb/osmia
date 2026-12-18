@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // opReadOnly is the operation of serialRequests that only reads.
@@ -254,4 +255,38 @@ func TestCheckSerialStateReportsStreamDivergence(t *testing.T) {
 		}
 		serialReports(t, ops, commits, m, "the Stream "+check.GlobalKeepStream+" has other events")
 	})
+}
+
+// The run gives the rows of tn1 of the tenant tenant-2 the row IDs 1, 3,
+// and 4: the batch that fails takes the row ID 2 and does not commit. The
+// serial run sends only the batches that committed, and gives the rows the
+// row IDs 1, 2, and 3. The scan of the page counts the bytes of the entries
+// of the indexes, whose encoding depends on the row IDs, so the page of the
+// run stops at the limit of its scan after its first row, and the page of
+// the serial run gives both rows. The checks of the serial run take the
+// two pages as the same.
+func TestCheckSerialTakesAPageThatStoppedAtTheLimitOfItsScanAtOtherRowIDs(t *testing.T) {
+	if !testport.Enabled {
+		t.Skip("the small cutoff of the scan of a page needs the test-only build")
+	}
+	const tn = "tenant-2"
+	insert := func(k int64, w string, b history.Value) history.Step {
+		return history.Step{SQL: "INSERT INTO tn1 (g, k, w, b, n) VALUES ($p1, $p2, $p3, $p4, 100)", Params: []history.Value{history.StringValue(tn), history.Int64Value(k), history.StringValue(w), b}}
+	}
+	page := history.Step{SQL: "SELECT g, k, n, b, w FROM tn1 WHERE (b = true OR n >= $p1) AND NOT (b = false) ORDER BY n ASC", Params: []history.Value{history.Int64Value(95)}, PageSize: 2, PageDir: history.PageForward}
+	reqs := []txOp{
+		{method: history.MethodExecuteTx, steps: []history.Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: "CREATE TABLE tn1 (g h_tenant, k INT64, w STRING, b Nullable(BOOL), n INT64, PRIMARY KEY (k), INDEX (b), INDEX (n)) TENANT KEY (g)"}}, key: ddlMarkerKey(1)},
+		{method: history.MethodExecuteTx, tenant: tn, steps: []history.Step{insert(1053758, "m1295", history.BoolValue(true)), check.MarkerStepIn(tn, 2)}},
+		// The second row has the key of the row before, so the batch fails.
+		{method: history.MethodExecuteTx, tenant: tn, steps: []history.Step{insert(5, "x", history.BoolValue(false)), insert(1053758, "x", history.BoolValue(false)), check.MarkerStepIn(tn, 3)}},
+		{method: history.MethodExecuteTx, tenant: tn, steps: []history.Step{insert(1051141, "m641", history.BoolValue(true)), insert(1051142, "m641", history.NullValue()), check.MarkerStepIn(tn, 4)}},
+		{method: history.MethodTransaction, tenant: tn, readOnly: true, steps: []history.Step{page}},
+	}
+	ops, commits, state := runScript(t, reqs, []history.Outcome{history.OK, history.OK, history.Fail, history.OK, history.OK})
+	if r := ops[4].Response.Results[0]; r.Count != 1 || r.NextPageToken == "" {
+		t.Fatalf("the page of the run gave %d rows and next_page_token=%t, want 1 row and the token of a page that stopped at the limit of its scan", r.Count, r.NextPageToken != "")
+	}
+	if vs := runSerialCheck(t, ops, commits, state); len(vs) > 0 {
+		t.Errorf("the checks of the serial run reported %v, want none", vs)
+	}
 }

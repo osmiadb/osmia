@@ -1,7 +1,6 @@
 package background
 
 import (
-	"container/heap"
 	"context"
 	"fmt"
 	"slices"
@@ -130,11 +129,11 @@ func (t *Task) Wake() {
 	case idle:
 		e.readyLocked(t)
 	case waiting:
-		heap.Remove(&e.waiting[t.class], t.index)
+		e.waiting[t.class].Remove(t.index)
 		e.readyLocked(t)
 		e.disarmLocked()
 	case elapsing:
-		heap.Remove(&e.elapsing[t.class], t.index)
+		e.elapsing[t.class].Remove(t.index)
 		e.readyLocked(t)
 		e.disarmLocked()
 	case ready, running, failed, closed:
@@ -163,10 +162,10 @@ func (t *Task) Close() error {
 	case ready:
 		e.ready = slices.DeleteFunc(e.ready, func(r *Task) bool { return r == t })
 	case waiting:
-		heap.Remove(&e.waiting[t.class], t.index)
+		e.waiting[t.class].Remove(t.index)
 		e.disarmLocked()
 	case elapsing:
-		heap.Remove(&e.elapsing[t.class], t.index)
+		e.elapsing[t.class].Remove(t.index)
 		e.disarmLocked()
 	case idle, failed, running:
 	}
@@ -205,7 +204,7 @@ func (e *Executor) waitLocked(t *Task, next Next) bool {
 // holds the lock of e.
 func (e *Executor) holdLocked(t *Task, st taskState, h *deadlines, at time.Time) {
 	t.state, t.at = st, at
-	heap.Push(h, t)
+	h.Push(t)
 	e.armLocked()
 }
 

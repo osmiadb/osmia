@@ -5,12 +5,12 @@
 package clock
 
 import (
-	"container/heap"
 	"fmt"
 	"math"
 	"sync"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/heapx"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -69,7 +69,7 @@ type Virtual struct {
 	at, since time.Time
 	// timers holds the timers that did not fire and were not stopped, with
 	// the first deadline first.
-	timers timerHeap
+	timers heapx.Heap[*virtualTimer]
 	// host is the timer of the operating system that wakes the Virtual at
 	// the first deadline of timers. It is nil until a timer needs it.
 	host *time.Timer
@@ -91,7 +91,10 @@ const (
 // NewVirtual returns a Virtual that starts at the time of base.
 func NewVirtual(base Clock) *Virtual {
 	_, onOS := base.(Real)
-	return &Virtual{base: base, osTimers: onOS}
+	return &Virtual{base: base, osTimers: onOS, timers: heapx.NewIndexed(
+		func(a, b *virtualTimer) bool { return a.deadline.Before(b.deadline) },
+		func(tm *virtualTimer, i int) { tm.index = i },
+	)}
 }
 
 // Reading is the time of a Virtual, and whether it was frozen, at one
@@ -220,7 +223,7 @@ func (v *Virtual) timerLocked(now, at time.Time) Timer {
 		return tm
 	}
 	tm.deadline = at
-	heap.Push(&v.timers, tm)
+	v.timers.Push(tm)
 	v.armLocked(now)
 	return tm
 }
@@ -228,8 +231,12 @@ func (v *Virtual) timerLocked(now, at time.Time) Timer {
 // fireLocked fires each timer whose deadline is at now or before it. The
 // caller holds mu.
 func (v *Virtual) fireLocked(now time.Time) {
-	for len(v.timers) > 0 && !v.timers[0].deadline.After(now) {
-		tm := heap.Pop(&v.timers).(*virtualTimer)
+	for {
+		tm, ok := v.timers.Peek()
+		if !ok || tm.deadline.After(now) {
+			return
+		}
+		v.timers.Pop()
 		tm.c <- now
 	}
 }
@@ -238,13 +245,14 @@ func (v *Virtual) fireLocked(now time.Time) {
 // the timers of v, now being the time of v, or stops it when no timer of v
 // waits for the time of the operating system. The caller holds mu.
 func (v *Virtual) armLocked(now time.Time) {
-	if !v.osTimers || v.run == frozen || len(v.timers) == 0 {
+	first, ok := v.timers.Peek()
+	if !v.osTimers || v.run == frozen || !ok {
 		if v.host != nil {
 			v.host.Stop()
 		}
 		return
 	}
-	d := v.timers[0].deadline.Sub(now)
+	d := first.deadline.Sub(now)
 	if v.host == nil {
 		v.host = afterOS(d, v.wake)
 		return
@@ -285,36 +293,9 @@ func (tm *virtualTimer) Stop() bool {
 		return false
 	}
 	first := tm.index == 0
-	heap.Remove(&v.timers, tm.index)
+	v.timers.Remove(tm.index)
 	if first {
 		v.armLocked(v.now())
 	}
 	return true
-}
-
-// timerHeap is a heap of timers with the first deadline first.
-type timerHeap []*virtualTimer
-
-func (h timerHeap) Len() int { return len(h) }
-
-func (h timerHeap) Less(i, j int) bool { return h[i].deadline.Before(h[j].deadline) }
-
-func (h timerHeap) Swap(i, j int) {
-	h[i], h[j] = h[j], h[i]
-	h[i].index, h[j].index = i, j
-}
-
-func (h *timerHeap) Push(x any) {
-	tm := x.(*virtualTimer)
-	tm.index = len(*h)
-	*h = append(*h, tm)
-}
-
-func (h *timerHeap) Pop() any {
-	old := *h
-	tm := old[len(old)-1]
-	old[len(old)-1] = nil
-	tm.index = -1
-	*h = old[:len(old)-1]
-	return tm
 }

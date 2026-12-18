@@ -1,9 +1,10 @@
 package exec
 
 import (
-	"container/heap"
+	"cmp"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/heapx"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -141,21 +142,6 @@ type topRow[T any] struct {
 	seq  int64
 }
 
-// largest is a min-heap of the k largest sizes of the rows that a sortTop
-// read, which the working memory of the statement counts.
-type largest []int
-
-func (h largest) Len() int           { return len(h) }
-func (h largest) Less(i, j int) bool { return h[i] < h[j] }
-func (h largest) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
-func (h *largest) Push(x any)        { *h = append(*h, x.(int)) }
-func (h *largest) Pop() any {
-	old := *h
-	x := old[len(old)-1]
-	*h = old[:len(old)-1]
-	return x
-}
-
 // topHeap holds the first k rows of the order of keys of the rows that a
 // run offers it, each with an item of the type T, or every row when k is
 // negative. Rows with equal keys keep the order in which they came. It is a
@@ -175,7 +161,8 @@ type topHeap[T any] struct {
 	keys  []bind.SortKey
 	k     int64
 	scope *account.Statement
-	sizes largest
+	// sizes is a min-heap of the k largest sizes of the rows that came.
+	sizes heapx.Heap[int]
 	rows  []topRow[T]
 	vals  []types.Value
 	seq   int64
@@ -184,7 +171,7 @@ type topHeap[T any] struct {
 // newTopHeap returns the topHeap of the first k rows of the order of keys,
 // or of every row when k is negative, which counts its rows in scope.
 func newTopHeap[T any](r *run, keys []bind.SortKey, k int64, scope *account.Statement) *topHeap[T] {
-	return &topHeap[T]{r: r, keys: keys, k: k, scope: scope, vals: make([]types.Value, len(keys))}
+	return &topHeap[T]{r: r, keys: keys, k: k, scope: scope, sizes: heapx.New(cmp.Less[int]), vals: make([]types.Value, len(keys))}
 }
 
 // count counts a row of the size size in the working memory.
@@ -192,17 +179,16 @@ func (t *topHeap[T]) count(size int) error {
 	if t.k < 0 {
 		return t.scope.Hold(size)
 	}
-	if int64(len(t.sizes)) < t.k {
-		heap.Push(&t.sizes, size)
+	if int64(t.sizes.Len()) < t.k {
+		t.sizes.Push(size)
 		return t.scope.Hold(size)
 	}
-	if size <= t.sizes[0] {
+	smallest, _ := t.sizes.Peek()
+	if size <= smallest {
 		return nil
 	}
-	grow := size - t.sizes[0]
-	t.sizes[0] = size
-	heap.Fix(&t.sizes, 0)
-	return t.scope.Hold(grow)
+	t.sizes.Replace(0, size)
+	return t.scope.Hold(size - smallest)
 }
 
 // after reports whether the row a comes after the row b in the order of
@@ -358,7 +344,7 @@ func (r *run) sortTop(n *plan.Sort, k int64, env *bind.Env, left []types.Value, 
 // topRows reads the rows of the input of the Sort n, and returns the first
 // k of the order of the sort, in that order, as sortTop says, and the sizes
 // of the k largest rows that it read, which it counts in scope.
-func (r *run) topRows(n *plan.Sort, k int64, env *bind.Env, left []types.Value, scope *account.Statement) ([]held, largest, error) {
+func (r *run) topRows(n *plan.Sort, k int64, env *bind.Env, left []types.Value, scope *account.Statement) ([]held, []int, error) {
 	top := newTopHeap[struct{}](r, n.Keys, k, scope)
 	err := r.rows(n.Input, env, left, func(row []types.Value, size int) (bool, error) {
 		return true, top.offer(struct{}{}, row, size, env)
@@ -374,7 +360,7 @@ func (r *run) topRows(n *plan.Sort, k int64, env *bind.Env, left []types.Value, 
 	for i, h := range rows {
 		out[i] = h.held
 	}
-	return out, top.sizes, nil
+	return out, top.sizes.Take(), nil
 }
 
 // sortStable sorts rows by cmp, and keeps the order of the rows that cmp

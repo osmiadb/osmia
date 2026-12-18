@@ -2,7 +2,6 @@ package engine
 
 import (
 	"bytes"
-	"container/heap"
 	"errors"
 	"fmt"
 	"maps"
@@ -485,11 +484,11 @@ func (e *Engine) writeMerge(cur *manifest.State, p *mergePlan, gen uint64, stats
 // to drops when it is a value reference. fn must not keep the item after it
 // returns. The caller closes the sources.
 func mergeItems(srcs []base.Iterator, stats *mergeStats, drops refDrops, fn func(base.Item) error) error {
-	m := &merge{srcs: srcs, items: make([]base.Item, len(srcs))}
+	m := newMerge(srcs, false)
 	for i, src := range srcs {
 		if src.First() {
-			m.h = append(m.h, i)
 			m.items[i] = src.Item()
+			m.h.Push(i)
 			stats.itemsRead++
 			continue
 		}
@@ -497,18 +496,23 @@ func mergeItems(srcs []base.Iterator, stats *mergeStats, drops refDrops, fn func
 			return err
 		}
 	}
-	heap.Init(m)
 	var key []byte
-	for m.Len() > 0 {
-		top := m.h[0]
+	for {
+		top, ok := m.h.Peek()
+		if !ok {
+			return nil
+		}
 		if err := fn(m.items[top]); err != nil {
 			return err
 		}
 		// The item of each source is valid until the source moves, so the
 		// key stays in a buffer of its own while the sources move.
 		key = append(key[:0], m.items[top].Key...)
-		for m.Len() > 0 && bytes.Equal(m.items[m.h[0]].Key, key) {
-			i := m.h[0]
+		for {
+			i, ok := m.h.Peek()
+			if !ok || !bytes.Equal(m.items[i].Key, key) {
+				break
+			}
 			if i != top {
 				stats.shadowed++
 				drops.add(m.items[i])
@@ -516,16 +520,15 @@ func mergeItems(srcs []base.Iterator, stats *mergeStats, drops refDrops, fn func
 			if m.srcs[i].Next() {
 				m.items[i] = m.srcs[i].Item()
 				stats.itemsRead++
-				heap.Fix(m, 0)
+				m.h.Fix(0)
 				continue
 			}
 			if err := m.srcs[i].Err(); err != nil {
 				return err
 			}
-			heap.Pop(m)
+			m.h.Pop()
 		}
 	}
-	return nil
 }
 
 // cutReason is the reason to end a new file before a key.

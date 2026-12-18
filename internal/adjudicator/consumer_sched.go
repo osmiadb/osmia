@@ -2,7 +2,6 @@ package adjudicator
 
 import (
 	"bytes"
-	"container/heap"
 	"maps"
 	"reflect"
 	"slices"
@@ -10,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/ring"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/heapx"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -94,7 +94,7 @@ type consumerSched struct {
 	// deadline is after the last classified time, and expired the
 	// deliveries whose ack_wait passed.
 	timers  map[[16]byte]*timer
-	pending timerHeap
+	pending heapx.Heap[*timer]
 	expired []*timer
 	bytes   int64
 	// backfill is the next key of the walk of the backfill over the
@@ -136,31 +136,10 @@ type timer struct {
 	index int
 }
 
-// timerHeap orders the timers by their deadlines, then by seq and event ID.
-type timerHeap []*timer
+// setTimerIndex records the place i of t in the pending timers.
+func setTimerIndex(t *timer, i int) { t.index = i }
 
-func (h timerHeap) Len() int { return len(h) }
-func (h timerHeap) Less(i, j int) bool {
-	return timerBefore(h[i], h[j])
-}
-func (h timerHeap) Swap(i, j int) {
-	h[i], h[j] = h[j], h[i]
-	h[i].index, h[j].index = i, j
-}
-func (h *timerHeap) Push(x any) {
-	t := x.(*timer)
-	t.index = len(*h)
-	*h = append(*h, t)
-}
-func (h *timerHeap) Pop() any {
-	old := *h
-	t := old[len(old)-1]
-	old[len(old)-1] = nil
-	*h = old[:len(old)-1]
-	t.index = -1
-	return t
-}
-
+// timerBefore orders the timers by their deadlines, then by seq and event ID.
 func timerBefore(a, b *timer) bool {
 	if a.due != b.due {
 		return a.due < b.due
@@ -298,7 +277,7 @@ func (cs *consumers) fencedPart(part string) bool {
 func (cs *consumers) sched(id uint64) *consumerSched {
 	s, ok := cs.scheds[id]
 	if !ok {
-		s = &consumerSched{id: id, members: map[string]*schedTenant{}, timers: map[[16]byte]*timer{}}
+		s = &consumerSched{id: id, members: map[string]*schedTenant{}, timers: map[[16]byte]*timer{}, pending: heapx.NewIndexed(timerBefore, setTimerIndex)}
 		cs.scheds[id] = s
 	}
 	return s
@@ -606,7 +585,7 @@ func (cs *consumers) applyFence(s *consumerSched, f *runFence) {
 func (cs *consumers) addTimer(s *consumerSched, t *timer) {
 	cs.removeTimer(s, t.id)
 	s.timers[t.id] = t
-	heap.Push(&s.pending, t)
+	s.pending.Push(t)
 }
 
 // removeTimer lets go of the timer of the event id of s.
@@ -617,7 +596,7 @@ func (cs *consumers) removeTimer(s *consumerSched, id [16]byte) {
 	}
 	delete(s.timers, id)
 	if t.index >= 0 {
-		heap.Remove(&s.pending, t.index)
+		s.pending.Remove(t.index)
 		return
 	}
 	s.expired = slices.DeleteFunc(s.expired, func(x *timer) bool { return x == t })
@@ -636,8 +615,12 @@ func (cs *consumers) removeTenantTimers(s *consumerSched, part string, inStream 
 // classify moves the deliveries of s whose ack_wait passed at now out of
 // pending to expired, and wakes the walk when it moved one.
 func (cs *consumers) classify(s *consumerSched, now int64) {
-	for s.pending.Len() > 0 && s.pending[0].due <= now {
-		t := heap.Pop(&s.pending).(*timer)
+	for {
+		t, ok := s.pending.Peek()
+		if !ok || t.due > now {
+			return
+		}
+		s.pending.Pop()
 		cs.wakeWalk(s)
 		s.expired = append(s.expired, t)
 	}
@@ -646,10 +629,11 @@ func (cs *consumers) classify(s *consumerSched, now int64) {
 // nextDue returns the earliest deadline of the deliveries of s that did not
 // expire, or false when it has none.
 func (s *consumerSched) nextDue() (int64, bool) {
-	if s.pending.Len() == 0 {
+	t, ok := s.pending.Peek()
+	if !ok {
 		return 0, false
 	}
-	return s.pending[0].due, true
+	return t.due, true
 }
 
 // applyConsumers applies what the run r did to the schedulers of the

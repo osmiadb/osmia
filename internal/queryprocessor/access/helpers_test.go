@@ -168,7 +168,7 @@ type orderedScan struct {
 
 // scanOrdered runs the scan o through ScanBitmapPage with no byte cutoff,
 // and calls fn with each row until it returns false.
-func scanOrdered(tx ReverseTxn, acct *account.Statement, t Table, o orderedScan, fn func(row Row, size int) (bool, error)) error {
+func scanOrdered(tx Reader, acct *account.Statement, t Table, o orderedScan, fn func(row Row, size int) (bool, error)) error {
 	oc := o.OrderBy[0]
 	_, err := ScanBitmapPage(tx, acct, t, BitmapPageOptions{
 		OrderIndexID: oc.Key.ID,

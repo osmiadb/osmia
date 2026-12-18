@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
@@ -26,6 +27,8 @@ type streamMemTxn struct {
 	// fetched holds the sequence numbers of the events that StreamEvent read.
 	fetched []uint64
 }
+
+func (*streamMemTxn) Columnar() (txn.Columnar, bool) { return nil, false }
 
 func (m *streamMemTxn) StreamEventAt(_ logentry.StreamID, key []byte, pos uint64) ([]byte, error) {
 	return m.StreamEvent(key, pos)
@@ -276,6 +279,8 @@ var scheduledOrder = []uint64{2, 4, 3, 6, 1, 5}
 // schedMemTxn is a streamMemTxn whose Scan records the range that it
 // reads.
 type schedMemTxn struct{ *streamMemTxn }
+
+func (schedMemTxn) Columnar() (txn.Columnar, bool) { return nil, false }
 
 func (m schedMemTxn) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	if err := m.RecordReadRange(src, lower, upper); err != nil {

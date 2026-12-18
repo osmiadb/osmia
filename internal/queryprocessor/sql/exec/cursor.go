@@ -5,6 +5,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -23,9 +24,9 @@ import (
 // read of the scan or the path opens, and the slices in which the reads of
 // a scan build their ranges.
 type cursor struct {
-	// tx is the ReverseTxn whose Scan reads through the cursor c, or nil before
+	// tx is the Reader whose Scan reads through the cursor c, or nil before
 	// the first read.
-	tx access.ReverseTxn
+	tx access.Reader
 	c  txn.ReadCursor
 	// ranges holds the slices of the ranges of a read of a scan. A read
 	// reuses the slices of the read before it.
@@ -42,7 +43,7 @@ type cursor struct {
 // through c, as a page of a link reads its target for each group of its
 // index, reads through the Txn.
 type cursorTxn struct {
-	Txn
+	ReadContext
 	c txn.ReadCursor
 	// busy is true while a read through c runs.
 	busy bool
@@ -73,7 +74,7 @@ func (t *cursorTxn) ScanReverse(src catalog.ReadSource, lower, upper []byte, fn 
 // and records no read.
 func (t *cursorTxn) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
 	if t.busy {
-		return t.Txn.LookupRange(lower, upper, fn)
+		return t.ReadContext.LookupRange(lower, upper, fn)
 	}
 	t.busy = true
 	defer t.idle()
@@ -84,7 +85,7 @@ func (t *cursorTxn) LookupRange(lower, upper []byte, fn func(key, value []byte) 
 // value, in reverse key order, as LookupRange does.
 func (t *cursorTxn) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
 	if t.busy {
-		return t.Txn.LookupRangeReverse(lower, upper, fn)
+		return t.ReadContext.LookupRangeReverse(lower, upper, fn)
 	}
 	t.busy = true
 	defer t.idle()
@@ -94,14 +95,23 @@ func (t *cursorTxn) LookupRangeReverse(lower, upper []byte, fn func(key, value [
 // idle ends a read through the cursor.
 func (t *cursorTxn) idle() { t.busy = false }
 
-// pathCursor is the key of the cursor of the path with an Index in the
-// cursors of a statement.
+// CursorKey names a cursor in the cursors of a statement: the cursor of a
+// scan, scanCursor, or of a path, pathCursor. Each is a comparable value.
+type CursorKey interface{ cursorKey() }
+
+// scanCursor is the key of the cursor of the scan s.
+type scanCursor struct{ s *plan.Scan }
+
+// pathCursor is the key of the cursor of the path with an Index.
 type pathCursor int
+
+func (scanCursor) cursorKey() {}
+func (pathCursor) cursorKey() {}
 
 // claim starts a read of the scan or the path key, and returns its cursor,
 // or nil when a read of key runs: the read inside it reads without the
 // cursor. release ends the read.
-func (r *run) claim(key any) *cursor {
+func (r *run) claim(key CursorKey) *cursor {
 	c := r.cursors[key]
 	switch {
 	case c == nil:
@@ -126,7 +136,7 @@ func (c *cursor) release() {
 // reader returns the Txn through which the read that claimed c reads: the
 // cursor, which the first read opens, or the Txn of the statement when c is
 // nil.
-func (r *run) reader(c *cursor) (access.ReverseTxn, error) {
+func (r *run) reader(c *cursor) (access.Reader, error) {
 	if c == nil {
 		return r.tx, nil
 	}
@@ -135,7 +145,7 @@ func (r *run) reader(c *cursor) (access.ReverseTxn, error) {
 		if err != nil {
 			return nil, err
 		}
-		c.c, c.tx = tc, &cursorTxn{Txn: r.tx, c: tc}
+		c.c, c.tx = tc, &cursorTxn{ReadContext: r.tx, c: tc}
 	}
 	return c.tx, nil
 }

@@ -912,7 +912,7 @@ func (r *run) scan(s *plan.Scan, env *bind.Env, left []types.Value, fn func(row 
 // row of a scan of every row of a tenant when the caller does not need the
 // order of the keys, which hook can say (colscan.go).
 func (r *run) scanCols(s *plan.Scan, env *bind.Env, left []types.Value, hook *colHook, fn func(row access.Row, size int) (bool, error)) error {
-	c := r.claim(s)
+	c := r.claim(scanCursor{s})
 	defer c.release()
 	var scope *account.Statement
 	defer func() {
@@ -1111,7 +1111,7 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 	// rows counts the candidates of the scan in the order of its key, or of
 	// the primary key for a scan in another order, up to the cutoff of a
 	// page: the candidates are the same in each order.
-	rows := scanCount(func(tx access.ReverseTxn, acct *account.Statement, where *access.BitmapExpr, row func() bool) error {
+	rows := scanCount(func(tx access.Reader, acct *account.Statement, where *access.BitmapExpr, row func() bool) error {
 		rng, src := access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}, rowSource
 		if bp.OrderByKey {
 			rng = keyRange
@@ -1125,7 +1125,7 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 		})
 		return err
 	})
-	chosen, err := r.chooseBitmapSemis(s, localWhere, env, func(tx access.ReverseTxn, acct *account.Statement, where *access.BitmapExpr, limit uint64) (uint64, bool, error) {
+	chosen, err := r.chooseBitmapSemis(s, localWhere, env, func(tx access.Reader, acct *account.Statement, where *access.BitmapExpr, limit uint64) (uint64, bool, error) {
 		if where == nil || len(lazyLinks) > 0 || bp.OrderByKey && !wholeKey {
 			return rows(tx, acct, where, limit)
 		}

@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -19,6 +20,8 @@ type pageMemTxn struct {
 	getCount       int
 	lookupCount    int
 }
+
+func (*pageMemTxn) Columnar() (txn.Columnar, bool) { return nil, false }
 
 func newPageMemTxn() *pageMemTxn {
 	return &pageMemTxn{memTxn: memTxn{keys: map[string][]byte{}}}

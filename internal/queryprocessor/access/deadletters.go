@@ -59,7 +59,7 @@ var deadLetterReasons = map[consumerkey.DeadLetterReason]string{
 // dead_lettered_at and then of event_id. The values are in the order of
 // DeadLetterColumns. It records the read of the range of each tenant, and
 // passes each key and each event through acct.
-func ScanDeadLetters(tx StreamReader, src catalog.ReadSource, acct *account.Statement, d catalog.DeadLetters, every bool, kt keyspace.Tenant, rng DeadLetterRange, fn func(values []types.Value) error) error {
+func ScanDeadLetters(tx EventReader, src catalog.ReadSource, acct *account.Statement, d catalog.DeadLetters, every bool, kt keyspace.Tenant, rng DeadLetterRange, fn func(values []types.Value) error) error {
 	id := d.ID
 	if !every {
 		return scanTenantDeadLetters(tx, src, acct, d, kt, rng, fn)
@@ -79,7 +79,7 @@ func ScanDeadLetters(tx StreamReader, src catalog.ReadSource, acct *account.Stat
 
 // scanTenantDeadLetters calls fn with the values of each event in the range
 // rng of the DLQ of d for the tenant kt, as ScanDeadLetters does.
-func scanTenantDeadLetters(tx StreamReader, src catalog.ReadSource, acct *account.Statement, d catalog.DeadLetters, kt keyspace.Tenant, rng DeadLetterRange, fn func(values []types.Value) error) error {
+func scanTenantDeadLetters(tx EventReader, src catalog.ReadSource, acct *account.Statement, d catalog.DeadLetters, kt keyspace.Tenant, rng DeadLetterRange, fn func(values []types.Value) error) error {
 	lower, upper, err := rng.keys(uint64(d.ID), kt)
 	if err != nil || lower == nil {
 		return err
@@ -199,7 +199,7 @@ var errMatchStop = errors.New("the read of the DLQ stops")
 // commit after the snapshot that changes an event in the keys before that
 // key, or adds one there, is a conflict, and an event that moves to the DLQ
 // after them, or out of the range, is not.
-func MatchDeadLetters(tx StreamReader, src catalog.ReadSource, acct *account.Statement, d catalog.DeadLetters, kt keyspace.Tenant, rng DeadLetterRange, fn func(it commitrequest.DeadLetter, values func() ([]types.Value, error)) (bool, error)) error {
+func MatchDeadLetters(tx EventReader, src catalog.ReadSource, acct *account.Statement, d catalog.DeadLetters, kt keyspace.Tenant, rng DeadLetterRange, fn func(it commitrequest.DeadLetter, values func() ([]types.Value, error)) (bool, error)) error {
 	lower, upper, err := rng.keys(uint64(d.ID), kt)
 	if err != nil || lower == nil {
 		return err
@@ -260,7 +260,7 @@ type DeadLetterPageOptions struct {
 // limits of its Stream count: its payload and its headers. It calls fn with
 // the values of each event, in the order of DeadLetterColumns. It records
 // the read of the keys of the index that it touched.
-func ScanDeadLetterPage(tx StreamReader, src catalog.ReadSource, acct *account.Statement, d catalog.DeadLetters, kt keyspace.Tenant, opts DeadLetterPageOptions, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, error) {
+func ScanDeadLetterPage(tx EventReader, src catalog.ReadSource, acct *account.Statement, d catalog.DeadLetters, kt keyspace.Tenant, opts DeadLetterPageOptions, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, error) {
 	id := uint64(d.ID)
 	rng := opts.Range
 	lower, upper, err := rng.keys(id, kt)
@@ -297,7 +297,7 @@ func ScanDeadLetterPage(tx StreamReader, src catalog.ReadSource, acct *account.S
 // key right after the key of the boundary is before the key of the next
 // event. The index by event ID has one key in the range: the event of the
 // key is in the page when its key in the DLQ is.
-func pageBoundary(tx StreamReader, d catalog.DeadLetters, kt keyspace.Tenant, rng DeadLetterRange, opts DeadLetterPageOptions, lower, upper *[]byte) (bool, error) {
+func pageBoundary(tx EventReader, d catalog.DeadLetters, kt keyspace.Tenant, rng DeadLetterRange, opts DeadLetterPageOptions, lower, upper *[]byte) (bool, error) {
 	id := d.ID
 	b, err := consumerkey.ConsumerDLQKey(id, kt, ids.EpochMicros(opts.BoundaryAt), opts.BoundaryID)
 	if err != nil {
@@ -336,7 +336,7 @@ func pageBoundary(tx StreamReader, d catalog.DeadLetters, kt keyspace.Tenant, rn
 // lookupDLQTime returns the time at which the event of the key key by event
 // ID of a DLQ moved there, and whether the DLQ has the event, without a
 // read of the transaction.
-func lookupDLQTime(tx StreamReader, key []byte) (at ids.EpochMicros, found bool, err error) {
+func lookupDLQTime(tx EventReader, key []byte) (at ids.EpochMicros, found bool, err error) {
 	err = tx.LookupRange(key, keyAfter(key), func(_, value []byte) error {
 		at, err = consumerkey.DecodeConsumerTimeValue(value)
 		found = err == nil
@@ -348,7 +348,7 @@ func lookupDLQTime(tx StreamReader, key []byte) (at ids.EpochMicros, found bool,
 // deadLetterReader reads the events of the keys of an index of the DLQ of a
 // Consumer or a Queue for one tenant.
 type deadLetterReader struct {
-	tx     StreamReader
+	tx     EventReader
 	acct   *account.Statement
 	stream logentry.StreamID
 	// consumer is the Consumer or the Queue, tenant the tenant of the keys,
@@ -370,7 +370,7 @@ type deadLetterReader struct {
 
 // newDeadLetterReader returns the reader of the keys of the index index of
 // the DLQ of d for the tenant kt.
-func newDeadLetterReader(tx StreamReader, acct *account.Statement, d catalog.DeadLetters, kt keyspace.Tenant, index DeadLetterIndex) *deadLetterReader {
+func newDeadLetterReader(tx EventReader, acct *account.Statement, d catalog.DeadLetters, kt keyspace.Tenant, index DeadLetterIndex) *deadLetterReader {
 	return &deadLetterReader{tx: tx, acct: acct, stream: logentry.StreamID(d.EventsObjectID), consumer: uint64(d.ID), tenant: kt, index: index, cols: d.Events.Columns, ticks: d.Kind == catalog.KindSchedule}
 }
 

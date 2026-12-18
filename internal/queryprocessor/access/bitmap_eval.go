@@ -128,7 +128,7 @@ type bitmapEvalPair struct {
 }
 
 type bitmapEvaluator struct {
-	tx           ReverseTxn
+	tx           Reader
 	acct         *account.Statement
 	scope        *account.Statement
 	t            Table
@@ -145,7 +145,7 @@ type bitmapEvaluator struct {
 // Leaves reachable under NOT compute FalseBitmap using LiveRows (row_id_map)
 // and NullRows (0x00 || 0x01) and record complementary 0x00 spans in tx OCC
 // Reads.
-func EvalBitmap(tx ReverseTxn, acct *account.Statement, t Table, expr *BitmapExpr) (*BitmapEvalResult, error) {
+func EvalBitmap(tx Reader, acct *account.Statement, t Table, expr *BitmapExpr) (*BitmapEvalResult, error) {
 	if expr == nil {
 		return nil, fmt.Errorf("evaluate bitmap expression on table %d: expression is nil", t.Def.ID)
 	}
@@ -1394,7 +1394,7 @@ func (ev *bitmapEvaluator) recordComplementaryTableRowSpans(src catalog.ReadSour
 
 // evalBitmapPairOnTable evaluates expr on target table t returning (trueBM, falseBM)
 // tracked in scope and updating *scannedBytes.
-func evalBitmapPairOnTable(tx ReverseTxn, acct, scope *account.Statement, t Table, expr *BitmapExpr, needTrue, needFalse bool, scannedBytes *int64) (bitmapEvalPair, error) {
+func evalBitmapPairOnTable(tx Reader, acct, scope *account.Statement, t Table, expr *BitmapExpr, needTrue, needFalse bool, scannedBytes *int64) (bitmapEvalPair, error) {
 	if expr == nil {
 		return bitmapEvalPair{}, fmt.Errorf("evaluate bitmap expression on table %d: expression is nil", t.Def.ID)
 	}

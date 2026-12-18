@@ -882,6 +882,10 @@ func writeWatermark(t *colTable, ct *colTenant, b *kv.Batch) error {
 	return nil
 }
 
+// Columnar returns the columnar projection of the state of v, which every
+// View has.
+func (v *View) Columnar() (colpart.State, bool) { return v, true }
+
 // TableProjection returns the .cpart files of the table tableID in the state
 // of v.
 func (v *View) TableProjection(tableID ids.ObjectID) colpart.TableProjection {

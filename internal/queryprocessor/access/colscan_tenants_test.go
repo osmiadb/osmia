@@ -19,7 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
-// countingProjection is a ColumnarView that counts the reads of the tenant
+// countingProjection is a colpart.State that counts the reads of the tenant
 // spans of the Row Groups of its files in spans.
 type countingProjection struct {
 	*accesstest.Projection
@@ -55,16 +55,16 @@ func (p countedPart) Tenants(rg int) []colpart.TenantSpan {
 type splitColumnar struct {
 	*txn.Tx
 	w     *world
-	views [2]txn.ColumnarView
+	views [2]txn.ColumnarReader
 }
 
-func (s splitColumnar) ColumnarView(_ ids.ObjectID, kt keyspace.Tenant) (txn.ColumnarView, error) {
+func (s splitColumnar) ColumnarView(_ ids.ObjectID, kt keyspace.Tenant) (txn.ColumnarReader, bool, error) {
 	for i, tn := range s.w.tenants {
 		if s.w.kt(tn) == kt {
-			return s.views[i%2], nil
+			return s.views[i%2], true, nil
 		}
 	}
-	return nil, fmt.Errorf("no tenant %v", kt)
+	return nil, false, fmt.Errorf("no tenant %v", kt)
 }
 
 // manyTenants returns a world of n tenants, with rows rows each, whose rows
@@ -103,7 +103,7 @@ func (w *world) sealFiles(proj *accesstest.Projection, tns []tenant.Key, rgRows 
 
 // scanAll returns the rows of a scan of every tenant of w through tx and
 // the Columnar col, or of the KV Store when col is nil.
-func scanAll(t *testing.T, w *world, tx *txn.Tx, col access.Columnar) []scanned {
+func scanAll(t *testing.T, w *world, tx *txn.Tx, col txn.Columnar) []scanned {
 	t.Helper()
 	rng := access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}
 	var out []scanned
@@ -141,7 +141,7 @@ func TestAColumnarScanOfEveryTenantReadsEachRowGroupOnce(t *testing.T) {
 	spans := 0
 	col := splitColumnar{Tx: colTx, w: w}
 	view := &countingProjection{Projection: w.proj, spans: &spans}
-	col.views = [2]txn.ColumnarView{view, view}
+	col.views = [2]txn.ColumnarReader{txn.StateReader(view), txn.StateReader(view)}
 	want, got := scanAll(t, w, kvTx, nil), scanAll(t, w, colTx, col)
 	if len(want) != 3000 || !slices.Equal(got, want) {
 		t.Errorf("the columnar scan of 1000 tenants gives %d rows, and the scan of the KV Store %d", len(got), len(want))
@@ -178,7 +178,7 @@ func TestAColumnarScanOfTenantsInTwoProjectionsGivesTheRowsOfTheKVStore(t *testi
 			}
 		}
 		kvTx, colTx := w.tx(false, nil), w.tx(true, nil)
-		col := splitColumnar{Tx: colTx, w: w, views: [2]txn.ColumnarView{w.proj, other}}
+		col := splitColumnar{Tx: colTx, w: w, views: [2]txn.ColumnarReader{txn.StateReader(w.proj), txn.StateReader(other)}}
 		want, got := scanAll(t, w, kvTx, nil), scanAll(t, w, colTx, col)
 		if !slices.Equal(got, want) {
 			t.Errorf("seed %d: the columnar scan of two projections gives %d rows, and the scan of the KV Store %d other rows", seed, len(got), len(want))

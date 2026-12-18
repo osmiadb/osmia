@@ -4,6 +4,9 @@ import (
 	"crypto/sha256"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
@@ -15,6 +18,22 @@ type Snapshot interface {
 	TableProjection(tableID ids.ObjectID) TableProjection
 	// Close releases the files.
 	Close()
+}
+
+// State is the columnar projection of the state of a shard at one point: the
+// .cpart files of each table that is not SHARED, and the watermark and the
+// marks of each tenant of such a table. The keys of the watermarks and the
+// marks are local to the replica, so a read of them is no read of a
+// transaction.
+type State interface {
+	// TableProjection returns the .cpart files of the table tableID.
+	TableProjection(tableID ids.ObjectID) TableProjection
+	// ColumnarWatermark returns the watermark of the tenant tn of the table
+	// tableID: the zero watermark when the state has none.
+	ColumnarWatermark(tableID ids.ObjectID, tn keyspace.Tenant) (*internalv1.ColumnarWatermark, error)
+	// ColumnarMarks returns the marked rows of the tenant tn of the table
+	// tableID.
+	ColumnarMarks(tableID ids.ObjectID, tn keyspace.Tenant) (*bitmap.RoaringBitmap, error)
 }
 
 // TableProjection is the .cpart files of one table in a Snapshot.

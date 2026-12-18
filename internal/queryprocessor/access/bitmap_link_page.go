@@ -43,7 +43,7 @@ type CrossLinkPageOptions struct {
 // and rows whose target has <col> IS NULL are merged into a single NULL group,
 // and equal parents and the merged NULL group are tie-broken by S's primary
 // key in the ORDER BY direction.
-func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts CrossLinkPageOptions, fn func(row Row, orderVal types.Value, size int) (PageAction, error)) (BitmapPageResult, error) {
+func ScanCrossLinkPage(tx Reader, acct *account.Statement, t Table, opts CrossLinkPageOptions, fn func(row Row, orderVal types.Value, size int) (PageAction, error)) (BitmapPageResult, error) {
 	if t.EveryTenant() {
 		return BitmapPageResult{}, fmt.Errorf("cross-link page scan on table %d: tenanted table requires a tenant ID", t.Def.ID)
 	}

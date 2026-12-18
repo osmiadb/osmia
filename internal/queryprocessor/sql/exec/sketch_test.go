@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -104,7 +105,7 @@ func runGroupOn(t *testing.T, tx *pageTestTxn, n *plan.Group, views []ShardView,
 	if err := acct.Hold(others); err != nil {
 		t.Fatal(err)
 	}
-	r := &run{statement: newStatement(tx, &pageTestLeader{}, nil), acct: acct}
+	r := &run{statement: newStatement(tx, nil, &pageTestLeader{}, nil), acct: acct}
 	env := &bind.Env{Work: acct, Queries: r, Inserts: tx}
 	scope := acct.Scope()
 	defer scope.Release()
@@ -231,6 +232,8 @@ type shardedTxn struct {
 	views []ShardView
 }
 
+func (shardedTxn) Columnar() (txn.Columnar, bool) { return nil, false }
+
 func (s shardedTxn) ShardViews() []ShardView { return s.views }
 
 // A Group runs on the shards apart only when its input reads one table with
@@ -242,7 +245,7 @@ func TestAGroupRunsOnTheShardsOnlyWhenEachPartIsLocal(t *testing.T) {
 	r := rand.New(rand.NewPCG(25, 26))
 	all, parts := sketchTable(t, r, sketchRows(r), 2)
 	views := viewsOf(t, parts)
-	runOn := func(tx Txn) *run { return &run{statement: newStatement(tx, nil, nil)} }
+	runOn := func(tx Txn) *run { return &run{statement: newStatement(tx, nil, nil, nil)} }
 	sharded := shardedTxn{pageTestTxn: all, views: views}
 	for _, c := range []struct {
 		name   string
@@ -258,7 +261,7 @@ func TestAGroupRunsOnTheShardsOnlyWhenEachPartIsLocal(t *testing.T) {
 		{"one view", runOn(shardedTxn{pageTestTxn: all, views: views[:1]}), withTenant(groupNode(t, all, sketchSQL)), nil, false},
 		{"DISTINCT", runOn(sharded), withTenant(groupNode(t, all, "SELECT count(DISTINCT s) AS c FROM t")), nil, false},
 		{"a row of an item before", runOn(sharded), withTenant(groupNode(t, all, sketchSQL)), []types.Value{types.Int64Value(1)}, false},
-		{"a subquery", &run{statement: newStatement(sharded, nil, []plan.Node{&plan.OneRow{}})}, withTenant(groupNode(t, all, sketchSQL)), nil, false},
+		{"a subquery", &run{statement: newStatement(sharded, nil, nil, []plan.Node{&plan.OneRow{}})}, withTenant(groupNode(t, all, sketchSQL)), nil, false},
 		{"a sum of FLOAT64", runOn(sharded), withTenant(groupNode(t, all, "SELECT sum(x) AS s FROM t")), nil, false},
 		{"a min of STRING", runOn(sharded), withTenant(groupNode(t, all, "SELECT min(s) AS m FROM t")), nil, false},
 		{"a key of JSON", runOn(sharded), withTenant(groupNode(t, all, "SELECT count(*) AS c FROM t GROUP BY CAST(s AS JSON)")), nil, false},

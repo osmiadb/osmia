@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
@@ -63,6 +64,8 @@ type noReadTxn struct {
 	*streamMemTxn
 	t *testing.T
 }
+
+func (noReadTxn) Columnar() (txn.Columnar, bool) { return nil, false }
 
 func (m noReadTxn) Get(catalog.ReadSource, []byte) ([]byte, bool, error) {
 	m.t.Error("the read of the unsettled events read a key through the transaction")
@@ -391,6 +394,8 @@ type lookupCountTxn struct {
 	noReadTxn
 	lookups *int
 }
+
+func (lookupCountTxn) Columnar() (txn.Columnar, bool) { return nil, false }
 
 func (m lookupCountTxn) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
 	*m.lookups++

@@ -380,10 +380,10 @@ func checkHeaders(headers []logentry.StreamHeader) (int, error) {
 	return n, nil
 }
 
-// StreamReader is the transaction through which a statement reads the
+// EventReader is the transaction through which a statement reads the
 // events of a Stream.
-type StreamReader interface {
-	ReverseTxn
+type EventReader interface {
+	Reader
 	// StreamEvent returns the bytes of the event at the position pos of the
 	// Stream layer, whose key in an index of its Stream is key: the shard
 	// of the key holds the event. It reads the state that the transaction
@@ -484,7 +484,7 @@ func (r StreamRange) span(id ids.ObjectID) (lower, upper []byte, ok bool, err er
 // those at the snapshot of the transaction: no write of the transaction is
 // in them. A read of every tenant reads the ranges of the keys between the
 // tenants of r.Fenced, and none of their keys.
-func ScanStream(tx StreamReader, src catalog.ReadSource, acct *account.Statement, s catalog.StreamRef, r StreamRange, fn func(values []types.Value) error) error {
+func ScanStream(tx EventReader, src catalog.ReadSource, acct *account.Statement, s catalog.StreamRef, r StreamRange, fn func(values []types.Value) error) error {
 	id := s.ID
 	if defectOn(defectStreamIgnoresTenant) {
 		r = StreamRange{Every: true}

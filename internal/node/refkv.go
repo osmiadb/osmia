@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
@@ -591,6 +592,10 @@ var _ queryprocessor.View = (*refView)(nil)
 
 func (v *refView) LSN() logentry.LSN            { return v.lsn }
 func (v *refView) CatalogVersion() logentry.LSN { return v.catalog }
+
+// Columnar reports false: the projection of the SHARED tables has no
+// columnar projection.
+func (v *refView) Columnar() (colpart.State, bool) { return nil, false }
 
 // StreamEvent fails: the projection holds the SHARED tables only.
 func (v *refView) StreamEvent(id logentry.StreamID, pos uint64) ([]byte, error) {

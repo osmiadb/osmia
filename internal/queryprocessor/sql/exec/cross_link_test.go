@@ -81,6 +81,8 @@ type recordingTxn struct {
 	reads []recordedRead
 }
 
+func (*recordingTxn) Columnar() (txn.Columnar, bool) { return nil, false }
+
 func (r *recordingTxn) record(src catalog.ReadSource, key []byte) {
 	if src != nil {
 		r.seeks = append(r.seeks, scanSeekEvent{
@@ -590,7 +592,7 @@ func TestCompositeLinkPullBackEliminatesCrossProductFalsePositives(t *testing.T)
 	}
 
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-	r, env := newRun(tx, acct, p, nil, &pageTestLeader{})
+	r, env := newRun(tx, tx, tx, acct, p, nil, &pageTestLeader{})
 	defer func() { _ = r.closeCursors() }()
 	var rawIDs []int64
 	if err := r.scan(scans[0], env, nil, func(row access.Row, _ int) (bool, error) {
@@ -1054,7 +1056,7 @@ func TestZeroBitmapSourceCrossLinkExecution(t *testing.T) {
 		pNP := plan.Build(boundNP.Statement)
 		scansNP := plan.Scans(pNP)
 		acctNP := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-		rNP, envNP := newRun(tx, acctNP, pNP, nil, &pageTestLeader{})
+		rNP, envNP := newRun(tx, tx, tx, acctNP, pNP, nil, &pageTestLeader{})
 		defer func() { _ = rNP.closeCursors() }()
 		var rawNP []int64
 		if err := rNP.scan(scansNP[0], envNP, nil, func(row access.Row, _ int) (bool, error) {
@@ -1126,7 +1128,7 @@ func TestZeroBitmapSourceCrossLinkExecution(t *testing.T) {
 		scansNP := plan.Scans(pNP)
 		tx.reads = nil
 		acctNP := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-		rNP, envNP := newRun(tx, acctNP, pNP, nil, &pageTestLeader{})
+		rNP, envNP := newRun(tx, tx, tx, acctNP, pNP, nil, &pageTestLeader{})
 		defer func() { _ = rNP.closeCursors() }()
 		var rawNP []int64
 		if err := rNP.scan(scansNP[0], envNP, nil, func(row access.Row, _ int) (bool, error) {

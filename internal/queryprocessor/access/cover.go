@@ -207,7 +207,7 @@ func givenSpec(specs []bitmapIndexSpec, given []uint32, pos int) (int, bitmapInd
 // it, through src, when c needs it. given holds the encoded values of the
 // indexes of the given of newBitmapCover, and src is the source of the reads
 // of the keys.
-func (c *bitmapCover) row(tx Txn, src catalog.ReadSource, rowID uint64, pk []byte, given [][]byte) (Row, int, error) {
+func (c *bitmapCover) row(tx KVReader, src catalog.ReadSource, rowID uint64, pk []byte, given [][]byte) (Row, int, error) {
 	t := c.t
 	size := 0
 	var key []byte

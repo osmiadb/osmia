@@ -41,7 +41,7 @@ type settlement struct {
 // settles as settleReceipt does. A NULL receipt, and a NULL DELAY of a
 // DEFER, fail with INVALID_VALUE. A NULL DELAY of a NAK, and a NULL REASON,
 // are no DELAY and no REASON.
-func (r *run) settle(p *plan.Settle, env *bind.Env) error {
+func (r *writeRun) settle(p *plan.Settle, env *bind.Env) error {
 	s := settlement{Action: p.Action, Target: p.Target}
 	if p.Delay != nil {
 		v, err := p.Delay.Eval(nil, env)
@@ -149,7 +149,7 @@ func settleReceipt(tx Txn, s settlement) error {
 // returns the number of the events, and their rows when keep is true, which
 // count in the working memory of the statement. It reads the bytes of an
 // event only for WHERE and for the rows.
-func (r *run) takeDeadLetters(m *plan.DeadLetterMatch, redrive, keep bool, env *bind.Env) (uint64, []access.Row, error) {
+func (r *writeRun) takeDeadLetters(m *plan.DeadLetterMatch, redrive, keep bool, env *bind.Env) (uint64, []access.Row, error) {
 	src := m.Source
 	limit, err := count(m.Limit, env)
 	if err != nil {
@@ -249,7 +249,7 @@ func deadLetterRange(k plan.DeadLetterKeys, left []types.Value, env *bind.Env) (
 // gives the transaction the SEEK, which takes effect at the commit for the
 // tenant of the transaction. A NULL place fails with INVALID_VALUE, and a
 // negative SEQ with VALUE_OUT_OF_RANGE.
-func (r *run) seek(p *plan.SeekConsumer, env *bind.Env) error {
+func (r *writeRun) seek(p *plan.SeekConsumer, env *bind.Env) error {
 	op := commitrequest.ConsumerSeek{Stream: p.Consumer.Stream, Consumer: p.Consumer.ID, Tenant: txn.KeyTenant(r.tx.Tenant())}
 	switch p.To {
 	case syntax.SeekEarliest:

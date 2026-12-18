@@ -213,7 +213,7 @@ func (o UnsettledPageOptions) limit() int64 {
 // of a page, as ScanStreamPage does. It passes each key, each value, and
 // the bytes of each event through acct. It records no read of the
 // transaction.
-func ScanUnsettled(tx StreamReader, acct *account.Statement, o UnsettledOwner, every bool, kt keyspace.Tenant, rng UnsettledRange, opts UnsettledPageOptions, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, error) {
+func ScanUnsettled(tx EventReader, acct *account.Statement, o UnsettledOwner, every bool, kt keyspace.Tenant, rng UnsettledRange, opts UnsettledPageOptions, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, error) {
 	p := &unsettledPage{limit: opts.limit(), mode: PageContinue}
 	if !every {
 		err := p.tenant(tx, acct, o, kt, rng, opts, fn)
@@ -275,7 +275,7 @@ type unsettledPage struct {
 
 // tenant reads the unsettled events of the tenant kt, as ScanUnsettled
 // says. It returns errPageStop when the read stops.
-func (p *unsettledPage) tenant(tx StreamReader, acct *account.Statement, o UnsettledOwner, kt keyspace.Tenant, rng UnsettledRange, opts UnsettledPageOptions, fn func(values []types.Value, size int) (PageAction, error)) error {
+func (p *unsettledPage) tenant(tx EventReader, acct *account.Statement, o UnsettledOwner, kt keyspace.Tenant, rng UnsettledRange, opts UnsettledPageOptions, fn func(values []types.Value, size int) (PageAction, error)) error {
 	keys, err := consumerkey.NewConsumerTenantKeys(o.ID, kt)
 	if err != nil {
 		// A tenant ID with the byte that ends a tenant ID in a key has no
@@ -357,7 +357,7 @@ func (p *unsettledPage) visit(r *unsettledReader, e *unsettledEntry, fn func(val
 
 // unsettledReader reads the unsettled events of one tenant.
 type unsettledReader struct {
-	tx   StreamReader
+	tx   EventReader
 	acct *account.Statement
 	o    UnsettledOwner
 	kt   keyspace.Tenant
@@ -769,7 +769,7 @@ func (r *unsettledReader) values(e *unsettledEntry, ev unsettledEvent) ([]types.
 // chunk is one read of the keys, which starts after the last key of the
 // chunk before.
 type unsettledCursor struct {
-	tx           StreamReader
+	tx           EventReader
 	acct         *account.Statement
 	lower, upper []byte
 	reverse      bool

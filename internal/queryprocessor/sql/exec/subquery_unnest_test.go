@@ -88,7 +88,7 @@ func TestMultiColumnScalarSubqueryExecAndLimits(t *testing.T) {
 	// 32 MiB computed_value limit: two 17 MiB strings in one 2-col scalar subquery Struct exceed 32 MiB.
 	big17 := types.StringValue(strings.Repeat("a", 17<<20))
 	const overComputed = "SELECT (SELECT CAST($p1 AS STRING) AS a, CAST($p2 AS STRING) AS b) AS p"
-	err = Stream(tx, newMemAcct(t, nil), planSQL(t, tx, overComputed, []types.Value{big17, big17}, false), bind.Values([]types.Value{big17, big17}...), &pageTestLeader{}, &sinkRows{})
+	err = streamQuery(tx, newMemAcct(t, nil), planSQL(t, tx, overComputed, []types.Value{big17, big17}, false), bind.Values([]types.Value{big17, big17}...), &pageTestLeader{}, &sinkRows{})
 	wantComputedValueLimit(t, "2-col scalar subquery over 32 MiB", err)
 
 	// 64 MiB statement_memory limit: three fixed 2-col scalar subqueries each holding ~24 MiB (> 64 MiB total).
@@ -98,7 +98,7 @@ func TestMultiColumnScalarSubqueryExecAndLimits(t *testing.T) {
 		"(SELECT CAST($p3 AS STRING) AS a, CAST($p4 AS STRING) AS b) AS p2, " +
 		"(SELECT CAST($p5 AS STRING) AS a, CAST($p6 AS STRING) AS b) AS p3"
 	params := []types.Value{big12, big12, big12, big12, big12, big12}
-	err = Stream(tx, newMemAcct(t, nil), planSQL(t, tx, overMem, params, false), bind.Values(params...), &pageTestLeader{}, &sinkRows{})
+	err = streamQuery(tx, newMemAcct(t, nil), planSQL(t, tx, overMem, params, false), bind.Values(params...), &pageTestLeader{}, &sinkRows{})
 	wantStatementMemoryLimit(t, "three 24 MiB fixed 2-col scalar subqueries over 64 MiB", err)
 }
 

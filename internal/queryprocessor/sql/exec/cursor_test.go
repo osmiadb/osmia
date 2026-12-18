@@ -82,7 +82,7 @@ func TestCursorTxnReadsARangeInsideAReadThroughTheTxn(t *testing.T) {
 			for _, fail := range []bool{false, true} {
 				c := &reentryCursor{}
 				base := &lookupTxn{}
-				tx := &cursorTxn{Txn: base, c: c}
+				tx := &cursorTxn{ReadContext: base, c: c}
 				var keys []string
 				collect := func(key, _ []byte) error {
 					keys = append(keys, string(key))

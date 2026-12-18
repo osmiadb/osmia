@@ -1,6 +1,7 @@
 package bind
 
 import (
+	"context"
 	"errors"
 	"maps"
 	"math"
@@ -10,30 +11,25 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-// keeper runs each subquery as oneScan does, and keeps what Keep builds for
-// the statement, as the executor does. holds counts the bytes that the
-// kept results hold.
+// keeper runs each subquery as oneScan does, and keeps the results of its
+// fixed subqueries for the statement, as the executor does.
 type keeper struct {
 	*oneScan
-	kept  map[int]any
-	holds int
+	cache *SubqueryCache
 }
 
 func newKeeper(rows [][]types.Value) *keeper {
-	return &keeper{oneScan: &oneScan{rows: rows, runs: map[int]int{}}, kept: map[int]any{}}
+	return &keeper{oneScan: &oneScan{rows: rows, runs: map[int]int{}}, cache: NewSubqueryCache(testStatement())}
 }
 
-func (r *keeper) Keep(q *Subquery, build func(hold func(size int) error) (any, error)) (any, error) {
-	if v, ok := r.kept[q.Index]; ok {
-		return v, nil
-	}
-	v, err := build(func(size int) error { r.holds += size; return nil })
-	if err == nil {
-		r.kept[q.Index] = v
-	}
-	return v, err
+func (r *keeper) SubqueryCache() *SubqueryCache { return r.cache }
+
+// testStatement returns the account of a statement with no limit of time.
+func testStatement() *account.Statement {
+	return account.NewRequest(context.Background(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 }
 
 // A subquery that reads no row outside itself, and is not Volatile, runs
@@ -79,11 +75,12 @@ func TestAFixedSubqueryRunsOnceInARunOfItsStatement(t *testing.T) {
 }
 
 // listed runs each subquery as the rows rows, whatever its query, each with
-// the size 10, and keeps what Keep builds, as keeper does.
+// the size 10, and keeps the results of its fixed subqueries, as keeper
+// does, in cache, whose rows count in acct.
 type listed struct {
 	rows  [][]types.Value
-	kept  map[int]any
-	holds int
+	acct  *account.Statement
+	cache *SubqueryCache
 }
 
 func (r *listed) Run(_ *Subquery, _ []types.Value, _ *Env, fn func(row []types.Value, size int) (bool, error)) error {
@@ -106,16 +103,7 @@ func (r *listed) Follow(*Path, []types.Value, string) ([]types.Value, bool, erro
 	return nil, false, nil
 }
 
-func (r *listed) Keep(q *Subquery, build func(hold func(size int) error) (any, error)) (any, error) {
-	if v, ok := r.kept[q.Index]; ok {
-		return v, nil
-	}
-	v, err := build(func(size int) error { r.holds += size; return nil })
-	if err == nil {
-		r.kept[q.Index] = v
-	}
-	return v, err
-}
+func (r *listed) SubqueryCache() *SubqueryCache { return r.cache }
 
 // inWith evaluates the item of the SELECT sql, which has one parameter
 // with the value x, and with the rows rows for each subquery, in an Env
@@ -127,7 +115,8 @@ func inWith(t *testing.T, sql string, x types.Value, rows [][]types.Value, w Wor
 	if err != nil {
 		t.Fatalf("bind %q: %v", sql, err)
 	}
-	runner := &listed{rows: rows, kept: map[int]any{}}
+	acct := testStatement()
+	runner := &listed{rows: rows, acct: acct, cache: NewSubqueryCache(acct)}
 	v, err := s.(*Select).Items[0].Eval(nil, &Env{Params: []types.Value{x}, Work: w, Queries: runner})
 	return v, runner, err
 }
@@ -148,8 +137,8 @@ func TestTheSetOfINHoldsEachValueOnce(t *testing.T) {
 		{i(5), null},
 	} {
 		v, runner, err := inWith(t, "SELECT $p1 IN (SELECT id FROM u) AS v", c.x, ints, unlimited{})
-		if err != nil || !types.Equal(v, c.want) || runner.holds != wantIntHolds {
-			t.Errorf("%v IN the set = %v, %v, and the set holds %d bytes; want %v, and %d", c.x, v, err, runner.holds, c.want, wantIntHolds)
+		if err != nil || !types.Equal(v, c.want) || runner.acct.Memory() != int64(wantIntHolds) {
+			t.Errorf("%v IN the set = %v, %v, and the set holds %d bytes; want %v, and %d", c.x, v, err, runner.acct.Memory(), c.want, wantIntHolds)
 		}
 	}
 	pair := func(a, b types.Value) types.Value { return types.StructValue([]types.Value{a, b}) }
@@ -166,8 +155,8 @@ func TestTheSetOfINHoldsEachValueOnce(t *testing.T) {
 		{pair(i(4), null), types.BoolValue(false)},
 	} {
 		v, runner, err := inWith(t, "SELECT $p1 IN (SELECT STRUCT(id AS a, ref AS b) FROM u) AS v", c.x, pairs, unlimited{})
-		if err != nil || !types.Equal(v, c.want) || runner.holds != wantPairHolds {
-			t.Errorf("%v IN the set = %v, %v, and the set holds %d bytes; want %v, and %d", c.x, v, err, runner.holds, c.want, wantPairHolds)
+		if err != nil || !types.Equal(v, c.want) || runner.acct.Memory() != int64(wantPairHolds) {
+			t.Errorf("%v IN the set = %v, %v, and the set holds %d bytes; want %v, and %d", c.x, v, err, runner.acct.Memory(), c.want, wantPairHolds)
 		}
 	}
 }

@@ -222,6 +222,8 @@ type quietTxn struct {
 	sorted []string
 }
 
+func (*quietTxn) Columnar() (txn.Columnar, bool) { return nil, false }
+
 func newQuietTxn(m *bitmapMemTxn) *quietTxn {
 	return &quietTxn{bitmapMemTxn: m, sorted: slices.Sorted(maps.Keys(m.keys))}
 }

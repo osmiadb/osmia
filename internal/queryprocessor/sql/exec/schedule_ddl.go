@@ -8,7 +8,7 @@ import (
 // createSchedule runs the plan p of a CREATE SCHEDULE. The Schedule gets an
 // object ID that the instance never gave, which is not a read of the
 // transaction.
-func (r *run) createSchedule(p *plan.CreateSchedule) (Result, error) {
+func (r *writeRun) createSchedule(p *plan.CreateSchedule) (Result, error) {
 	id, err := r.tx.NewObjectID()
 	if err != nil {
 		return Result{}, err

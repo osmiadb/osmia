@@ -26,6 +26,8 @@ type namedEmits struct {
 	got   []namedEmit
 }
 
+func (*namedEmits) Columnar() (txn.Columnar, bool) { return nil, false }
+
 // namedEmit is an event that namedEmits got, with its schedule.
 type namedEmit struct {
 	event    logentry.StreamEvent

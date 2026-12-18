@@ -60,7 +60,7 @@ type upserted struct {
 // says. last_insert_value() of the transaction gives the last row that the
 // statement inserted: an INSERT ... VALUES gives each row as it inserts it,
 // and an INSERT ... SELECT gives its last row after it decided them all.
-func (r *run) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
+func (r *writeRun) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 	t := r.table(p.Table.TableRef)
 	u := upserted{returned: r.returnedIndices(p)}
 	if p.OnConflict.Update != nil {
@@ -132,7 +132,7 @@ func (r *run) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 // its first change. With ON ROW ERROR SKIP, a row writes through
 // access.ApplyRow, so a failure of the row after SET leaves the row of t as
 // it was.
-func (r *run) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row access.Row, n int, of string, env *bind.Env) (bool, error) {
+func (r *writeRun) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row access.Row, n int, of string, env *bind.Env) (bool, error) {
 	var old access.Row
 	var key catalog.Key
 	found := false
@@ -150,7 +150,7 @@ func (r *run) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row access
 		if err := r.applyRow(p, t, u, of, access.Change{New: &row, N: n}); err != nil {
 			return false, err
 		}
-		return true, u.add(r, p, row, n)
+		return true, u.add(r.run, p, row, n)
 	}
 	set := p.OnConflict.Update
 	if set == nil {
@@ -170,7 +170,7 @@ func (r *run) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row access
 	}
 	used := usedAssignments(set.Optional, env)
 	if len(used) == 0 {
-		return false, u.add(r, p, old, n)
+		return false, u.add(r.run, p, old, n)
 	}
 	values := slices.Clone(old.Values)
 	if err := assign(values, both, set.Targets, set.Values, used, env); err != nil {
@@ -189,14 +189,14 @@ func (r *run) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row access
 	if err := r.applyRow(p, t, u, of, access.Change{Old: &old, New: &next, N: n}); err != nil {
 		return false, err
 	}
-	return false, u.add(r, p, next, n)
+	return false, u.add(r.run, p, next, n)
 }
 
 // applyRow writes the change ch of the INSERT ... ON CONFLICT of the plan p
 // into the table t: through access.ApplyRow with ON ROW ERROR SKIP, and
 // otherwise through the checks of u, which keep the checks of the links
 // until the end of the statement.
-func (r *run) applyRow(p *plan.Insert, t *access.Table, u *upserted, of string, ch access.Change) error {
+func (r *writeRun) applyRow(p *plan.Insert, t *access.Table, u *upserted, of string, ch access.Change) error {
 	var err error
 	if p.OnRowErrorSkip {
 		err = access.ApplyRow(r.tx, r.acct, t, of, ch)

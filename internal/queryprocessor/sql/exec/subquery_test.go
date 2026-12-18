@@ -24,34 +24,35 @@ func TestAStatementKeepsWhatASubqueryBuildsForIt(t *testing.T) {
 	node := fixed(1)
 	node.trace = true
 	r := newRunOf(t, node)
-	r.kept = map[int]any{}
+	r.subs = bind.NewSubqueryCache(r.acct)
 	q := &bind.Subquery{Index: 1}
+	slot := bind.SlotOf[int](q)
 	builds := 0
-	build := func(hold func(int) error) (any, error) {
+	build := func(hold func(int) error) (int, error) {
 		builds++
 		return builds, hold(100)
 	}
 	// The run of the subquery 0 builds the result of the subquery 1, through
 	// the QueryRunner of its own Env.
-	var inside any
+	var inside int
 	err := r.Run(&bind.Subquery{Index: 0}, nil, &bind.Env{Work: r.acct, Queries: r}, func(_ []types.Value, _ int) (bool, error) {
 		var err error
-		inside, err = node.envs[0].Queries.Keep(q, build)
+		inside, err = bind.Keep(node.envs[0].Queries.SubqueryCache(), slot, build)
 		return true, err
 	})
 	if err != nil || inside != 1 {
 		t.Fatalf("Keep in the run of a subquery = %v, %v, want the first build", inside, err)
 	}
 	for range 2 {
-		if v, err := r.Keep(q, build); err != nil || v != 1 || builds != 1 || r.acct.Memory() != 100 {
+		if v, err := bind.Keep(r.SubqueryCache(), slot, build); err != nil || v != 1 || builds != 1 || r.acct.Memory() != 100 {
 			t.Errorf("Keep after the run = %v, %v after %d builds, and the statement holds %d bytes; want the first build, and 100", v, err, builds, r.acct.Memory())
 		}
 	}
 
 	failed := errors.New("the build failed")
-	other := &bind.Subquery{Index: 2}
+	other := bind.SlotOf[any](&bind.Subquery{Index: 2})
 	calls := 0
-	_, err = r.Keep(other, func(hold func(int) error) (any, error) {
+	_, err = bind.Keep(r.SubqueryCache(), other, func(hold func(int) error) (any, error) {
 		calls++
 		if err := hold(50); err != nil {
 			return nil, err
@@ -61,7 +62,7 @@ func TestAStatementKeepsWhatASubqueryBuildsForIt(t *testing.T) {
 	if !errors.Is(err, failed) || r.acct.Memory() != 100 {
 		t.Errorf("Keep with a build that fails = %v, and the statement holds %d bytes; want the error, and 100", err, r.acct.Memory())
 	}
-	_, err = r.Keep(other, func(hold func(int) error) (any, error) {
+	_, err = bind.Keep(r.SubqueryCache(), other, func(hold func(int) error) (any, error) {
 		calls++
 		return nil, hold(account.MemoryMax)
 	})

@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/cursor"
+	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
@@ -83,13 +84,24 @@ func (s *shardSnap) decode(fn func(v View) error) error {
 	return fn(s.view)
 }
 
-// columnar returns the columnar projection of the view of s.
-func (s *shardSnap) columnar() *viewColumnar {
+// columnar returns the columnar projection of the view of s, and false when
+// the view has none. It fails when the view closed.
+func (s *shardSnap) columnar() (*viewColumnar, bool, error) {
 	if cv := s.cv.Load(); cv != nil {
-		return cv
+		return cv, true, nil
 	}
-	s.cv.CompareAndSwap(nil, &viewColumnar{read: s.read, decode: s.decode})
-	return s.cv.Load()
+	var (
+		state colpart.State
+		ok    bool
+	)
+	if err := s.read(func(v View) error {
+		state, ok = v.Columnar()
+		return nil
+	}); err != nil || !ok {
+		return nil, false, err
+	}
+	s.cv.CompareAndSwap(nil, &viewColumnar{state: state, read: s.read, decode: s.decode})
+	return s.cv.Load(), true, nil
 }
 
 func (s *shardSnap) closeLocked(err error) {
@@ -207,15 +219,11 @@ type MultiView struct {
 
 	expMu      sync.Mutex
 	expiredErr error
-
-	// ReadOnly gives the methods of exec.Txn that write, and keeps the
-	// error of a write of the executor.
-	exec.ReadOnly
 }
 
 var (
-	_ exec.Txn        = (*MultiView)(nil)
-	_ exec.ShardedTxn = (*MultiView)(nil)
+	_ exec.ReadContext = (*MultiView)(nil)
+	_ exec.ShardedTxn  = (*MultiView)(nil)
 )
 
 // ShardViews returns a view of each Data Shard of a CROSS TENANT query that
@@ -444,10 +452,7 @@ func (p *Processor) queryScatterPage(ctx context.Context, req *account.Request, 
 		st, err := p.statement(mv.acct)
 		var tokens exec.PageTokens
 		if err == nil {
-			tokens, err = exec.StreamPage(mv, st, pl, values, p.lead, page, out)
-		}
-		if werr := mv.WriteErr(); err == nil {
-			err = werr
+			tokens, err = exec.StreamPage(mv, st, pl, values, viewLeader{Leader: p.lead, mv: mv}, page, out)
 		}
 		if cerr := mv.close(); cerr != nil {
 			return exec.PageTokens{}, errors.Join(err, cerr)
@@ -501,7 +506,7 @@ func (p *Processor) openCrossShards(ctx context.Context, shards []Shard, tables 
 			return nil, nil, errors.Join(err, g1.Close())
 		}
 		if _, _, moved := p.ref.Check(g1.LSN(), reads); !moved {
-			ref := &shardSnap{id: "ref", now: p.now, view: g1, lsn: g1.LSN(), taken: g1.Taken()}
+			ref := &shardSnap{id: "ref", now: p.now, view: snapshotView{g1}, lsn: g1.LSN(), taken: g1.Taken()}
 			return ref, opened, nil
 		}
 		for _, sn := range opened {

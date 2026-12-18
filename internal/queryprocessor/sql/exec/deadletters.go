@@ -161,7 +161,7 @@ func (r *run) deadLetterSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPa
 // RETURNING gives one row for each event, as for an EMIT: an item that
 // reads _seq, _emitted_at, _visible_at, _dead_lettered_at, or _caused_by
 // gets its value from the commit.
-func (r *run) insertDeadLetters(p *plan.InsertDeadLetters, env *bind.Env) (Result, error) {
+func (r *writeRun) insertDeadLetters(p *plan.InsertDeadLetters, env *bind.Env) (Result, error) {
 	owner := deadLetterOwner(p.Target)
 	if err := r.fillTenant(&p.Target.Events.ColumnSchema, p.Target.Name, p.FillsTenant); err != nil {
 		return Result{}, err

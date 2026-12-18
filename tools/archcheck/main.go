@@ -655,7 +655,7 @@ var defaultRules = Rules{
 			},
 		},
 		"format/colpart": {
-			MayUse: []string{"format/ids"},
+			MayUse: []string{"format/ids", "format/keyspace", "format/keyspace/bitmap"},
 		},
 		"format/ids": {},
 		"format/keyspace": {

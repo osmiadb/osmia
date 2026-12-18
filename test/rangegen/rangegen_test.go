@@ -590,6 +590,9 @@ type directSnapshot struct {
 func (s *directSnapshot) Taken() time.Time          { return s.taken }
 func (s *directSnapshot) Catalog() *catalog.Version { return s.cv }
 func (s *directSnapshot) Check() error              { return nil }
+func (s *directSnapshot) Columnar() (txn.ColumnarReader, bool) {
+	return txn.StateReader(s.View), true
+}
 func (s *directSnapshot) Close() error {
 	s.cats.Release(s.cv)
 	return s.View.Close()
@@ -616,6 +619,14 @@ type directExecLeader struct{}
 func (directExecLeader) NewV7() uuid.UUID       { return uuid.NewV4() }
 func (directExecLeader) NewV4() uuid.UUID       { return uuid.NewV4() }
 func (directExecLeader) Server() sysview.Server { return sysview.Server{} }
+
+func (directExecLeader) SystemLookup(context.Context, tenant.Key, catalog.Scan) sysview.LookupFunc {
+	return nil
+}
+
+func (directExecLeader) SystemShardLookup(context.Context, tenant.Key, catalog.Scan) sysview.ShardLookupFunc {
+	return nil
+}
 
 // --- Value & Metadata Conversion Helpers ---
 

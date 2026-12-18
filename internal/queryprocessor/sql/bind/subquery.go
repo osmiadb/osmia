@@ -214,12 +214,7 @@ func keep[R any](q *Subquery, env *Env, build func(hold func(size int) error) (R
 	if !q.Fixed() {
 		return build(func(int) error { return nil })
 	}
-	v, err := env.Queries.Keep(q, func(hold func(int) error) (any, error) { return build(hold) })
-	if err != nil {
-		var none R
-		return none, err
-	}
-	return v.(R), nil
+	return Keep(env.Queries.SubqueryCache(), SlotOf[R](q), build)
 }
 
 // oneColumn returns the column of the subquery q, which what names, and

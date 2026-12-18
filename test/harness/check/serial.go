@@ -99,7 +99,8 @@ func SerialViolation(format string, args ...any) history.Violation {
 // and the same rows in any order, because the order of the rows of a
 // statement without ORDER BY is not decided. A query with LIMIT and without
 // ORDER BY returns any of its rows, so its two results are the same when
-// they have the same number of rows.
+// they have the same number of rows. Two pages of a paginated statement are
+// the same as diffPage says.
 func CheckSerial(ops []history.Op, steps []SerialStep) []history.Violation {
 	var vs []history.Violation
 	reads := map[int][]SerialStep{}
@@ -338,28 +339,20 @@ func DiffResponses(want, got *history.Response, steps []history.Step) string {
 	}
 	for j, w := range want.Results {
 		g := got.Results[j]
+		if j < len(steps) && steps[j].PageSize > 0 {
+			if !slices.Equal(w.Columns, g.Columns) {
+				return fmt.Sprintf("gives the columns %v for statement %d, and %v in the serial run", w.Columns, j, g.Columns)
+			}
+			if d := diffPage(w, g, steps[j], j); d != "" {
+				return d
+			}
+			continue
+		}
 		if w.Count != g.Count {
 			return fmt.Sprintf("gives the count %d for statement %d, and %d in the serial run", w.Count, j, g.Count)
 		}
 		if !slices.Equal(w.Columns, g.Columns) {
 			return fmt.Sprintf("gives the columns %v for statement %d, and %v in the serial run", w.Columns, j, g.Columns)
-		}
-		if j < len(steps) && steps[j].PageSize > 0 {
-			if len(w.Rows) != len(g.Rows) {
-				return fmt.Sprintf("gives %d rows for paginated statement %d, and %d in the serial run", len(w.Rows), j, len(g.Rows))
-			}
-			for r := range w.Rows {
-				if a, b := history.RowText(w.Rows[r]), history.RowText(g.Rows[r]); a != b {
-					return fmt.Sprintf("gives row %d %s for paginated statement %d, and %s in the serial run", r, a, j, b)
-				}
-			}
-			if (w.NextPageToken != "") != (g.NextPageToken != "") {
-				return fmt.Sprintf("gives next_page_token=%t for paginated statement %d, and %t in the serial run", w.NextPageToken != "", j, g.NextPageToken != "")
-			}
-			if (w.PrevPageToken != "") != (g.PrevPageToken != "") {
-				return fmt.Sprintf("gives prev_page_token=%t for paginated statement %d, and %t in the serial run", w.PrevPageToken != "", j, g.PrevPageToken != "")
-			}
-			continue
 		}
 		if j < len(steps) && anyRows(steps[j].SQL) {
 			if len(w.Rows) != len(g.Rows) {
@@ -388,6 +381,73 @@ func DiffResponses(want, got *history.Response, steps []history.Step) string {
 		if w.Receipt != g.Receipt {
 			return fmt.Sprintf("gives receipt %q for emit %d, and %q in the serial run", w.Receipt, k, g.Receipt)
 		}
+	}
+	return ""
+}
+
+// diffPage says how g, the page of the serial run, differs from w, the page
+// of the run, of the paginated statement j, which step sends, as the end of
+// a sentence about the request. It returns "" when the two pages are the
+// same.
+//
+// A read in the order of a key stops a page at the limit of its scan, with
+// fewer rows than page_size and the token ahead, the token of the rows
+// further in the direction of the read. The scan counts the bytes of the
+// entries of the indexes, whose encoding depends on the row IDs. The serial
+// run gives its rows other row IDs than the run: a transaction takes its row
+// IDs outside its snapshot, and one that does not commit leaves a gap. So
+// the pages of one state can stop at other rows. Each page holds the rows of
+// the read nearest its boundary: the first rows of the page from the
+// boundary on for a forward read, and its last rows, before the boundary,
+// for a backward read. So the two pages are the same when the shorter page
+// holds those rows of the longer one and stopped at the limit of its scan,
+// and the longer page has no more than page_size rows.
+// Two pages with the same number of rows hold the same rows. A page of
+// page_size rows did not stop at the limit, so the two such pages have the
+// same token ahead. The token back depends only on the request.
+func diffPage(w, g history.StepResult, step history.Step, j int) string {
+	aheadName, backName := "next_page_token", "prev_page_token"
+	ahead := func(r history.StepResult) bool { return r.NextPageToken != "" }
+	back := func(r history.StepResult) bool { return r.PrevPageToken != "" }
+	backward := step.PageDir == history.PageBackward
+	if backward {
+		aheadName, backName = backName, aheadName
+		ahead, back = back, ahead
+	}
+	if back(w) != back(g) {
+		return fmt.Sprintf("gives %s=%t for paginated statement %d, and %t in the serial run", backName, back(w), j, back(g))
+	}
+	if len(w.Rows) == len(g.Rows) && w.Count != g.Count || len(w.Rows) != len(g.Rows) && (w.Count != uint64(len(w.Rows)) || g.Count != uint64(len(g.Rows))) {
+		return fmt.Sprintf("gives the count %d for statement %d, and %d in the serial run", w.Count, j, g.Count)
+	}
+	short, long := w.Rows, g.Rows
+	cut := ahead(w) && len(w.Rows) < int(step.PageSize)
+	if len(g.Rows) < len(w.Rows) {
+		short, long = g.Rows, w.Rows
+		cut = ahead(g) && len(g.Rows) < int(step.PageSize)
+	}
+	if len(short) < len(long) && len(long) > int(step.PageSize) {
+		return fmt.Sprintf("gives %d rows for paginated statement %d, and %d in the serial run, and page_size is %d", len(w.Rows), j, len(g.Rows), step.PageSize)
+	}
+	if len(short) < len(long) && !cut {
+		return fmt.Sprintf("gives %d rows for paginated statement %d, and %d in the serial run, and the page with fewer rows did not stop at the limit of its scan", len(w.Rows), j, len(g.Rows))
+	}
+	// off is the place in long of the first row of short.
+	off := 0
+	if backward {
+		off = len(long) - len(short)
+	}
+	for r := range short {
+		if a, b := history.RowText(short[r]), history.RowText(long[off+r]); a != b {
+			wr, gr := r, off+r
+			if len(g.Rows) < len(w.Rows) {
+				wr, gr, a, b = off+r, r, b, a
+			}
+			return fmt.Sprintf("gives row %d %s for paginated statement %d, and row %d %s in the serial run", wr, a, j, gr, b)
+		}
+	}
+	if len(w.Rows) == len(g.Rows) && len(w.Rows) >= int(step.PageSize) && ahead(w) != ahead(g) {
+		return fmt.Sprintf("gives %s=%t for paginated statement %d, and %t in the serial run", aheadName, ahead(w), j, ahead(g))
 	}
 	return ""
 }

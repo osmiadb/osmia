@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 )
 
@@ -44,8 +45,8 @@ func TestTheRangeOfAColumnHoldsTheEntriesInItsBounds(t *testing.T) {
 		}
 		return true
 	}
-	type spanFunc func(tableID, id uint64, tenant keyspace.Tenant, values []keyspace.EntryValue, desc bool, lower, upper []keyspace.EntryBound) (keyspace.Span, error)
-	type keyFunc func(tableID, id uint64, tenant keyspace.Tenant, values []keyspace.EntryValue, pk []keyspace.Value) ([]byte, error)
+	type spanFunc func(tableID ids.ObjectID, id ids.ConstraintID, tenant keyspace.Tenant, values []keyspace.EntryValue, desc bool, lower, upper []keyspace.EntryBound) (keyspace.Span, error)
+	type keyFunc func(tableID ids.ObjectID, id ids.ConstraintID, tenant keyspace.Tenant, values []keyspace.EntryValue, pk []keyspace.Value) ([]byte, error)
 	kinds := []struct {
 		name string
 		span spanFunc

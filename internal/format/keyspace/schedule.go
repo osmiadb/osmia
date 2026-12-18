@@ -3,6 +3,8 @@ package keyspace
 import (
 	"encoding/binary"
 	"fmt"
+
+	"github.com/osmiadb/osmia/internal/format/ids"
 )
 
 // The key of the kind schedule_state of a Schedule holds the state of its
@@ -66,7 +68,7 @@ type ScheduleState struct {
 	// LastScheduledMicros is the last one, in microseconds since the Unix
 	// epoch. It is 0 when HasLastScheduled is false.
 	HasLastScheduled    bool
-	LastScheduledMicros int64
+	LastScheduledMicros ids.EpochMicros
 	// SkippedMissedCount and SkippedStillRunningCount count the skipped
 	// times by their reason. LastSkipReason is the reason of the last
 	// one, SkipNone when both counts are 0.
@@ -108,7 +110,7 @@ func DecodeScheduleState(value []byte) (ScheduleState, error) {
 		return ScheduleState{}, fmt.Errorf("decode the state of a Schedule: the value has %d bytes, want %d", len(value), scheduleStateValueSize)
 	}
 	s := ScheduleState{
-		LastScheduledMicros:      int64(binary.BigEndian.Uint64(value[1:])),
+		LastScheduledMicros:      ids.EpochMicros(binary.BigEndian.Uint64(value[1:])),
 		SkippedMissedCount:       binary.BigEndian.Uint64(value[9:]),
 		SkippedStillRunningCount: binary.BigEndian.Uint64(value[17:]),
 		LastSkipReason:           ScheduleSkipReason(value[25]),

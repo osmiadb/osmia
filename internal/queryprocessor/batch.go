@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -170,7 +171,7 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 	return p.executeTxLocal(ctx, tn, br, hasDDL, targetShard, key)
 }
 
-func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.Key, b *batchRun, hasDDL bool, targetShard string, key *Idempotency) ([]exec.Result, TxMeta, error) {
+func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.Key, b *batchRun, hasDDL bool, targetShard ids.ShardID, key *Idempotency) ([]exec.Result, TxMeta, error) {
 	if err := p.begin(kindBatch); err != nil {
 		return nil, TxMeta{}, err
 	}

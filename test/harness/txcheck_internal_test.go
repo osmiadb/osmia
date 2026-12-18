@@ -16,6 +16,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -553,7 +554,7 @@ func TestCheckTransactionsAllowsExpiredShortTTLResend(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prefix, err := keyspace.IdempotencyKeyPrefix(keyspace.ForTenant(sqlmodel.TenantType, "a"))
+	prefix, err := keyspace.IdempotencyKeyPrefix(keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), "a"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -937,9 +938,9 @@ func TestMergeShardLayersPendingDropVsOrphanRows(t *testing.T) {
 		descKey: m.Tables[descKey],
 		rowKey:  rowVal,
 	}
-	merged, mergeVs := check.MergeShardLayers(map[string]history.Model{
-		shardmap.MetaID: {Tables: metaTables},
-		"shard_1":       {Tables: shard1PendingDrop},
+	merged, mergeVs := check.MergeShardLayers(map[ids.ShardID]history.Model{
+		ids.ShardID(string(shardmap.MetaID)): {Tables: metaTables},
+		"shard_1":                            {Tables: shard1PendingDrop},
 	})
 	if len(mergeVs) > 0 {
 		t.Fatalf("unexpected merge violations for pending drop: %+v", mergeVs)
@@ -955,9 +956,9 @@ func TestMergeShardLayersPendingDropVsOrphanRows(t *testing.T) {
 	shard1Orphan := map[string]string{
 		rowKey: rowVal,
 	}
-	mergedOrphan, mergeVs := check.MergeShardLayers(map[string]history.Model{
-		shardmap.MetaID: {Tables: metaTables},
-		"shard_1":       {Tables: shard1Orphan},
+	mergedOrphan, mergeVs := check.MergeShardLayers(map[ids.ShardID]history.Model{
+		ids.ShardID(string(shardmap.MetaID)): {Tables: metaTables},
+		"shard_1":                            {Tables: shard1Orphan},
 	})
 	if len(mergeVs) > 0 {
 		t.Fatalf("unexpected merge violations for orphan check: %+v", mergeVs)
@@ -1080,19 +1081,19 @@ func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 	idxDrop := len(commits) - 1
 
 	bmRowSpan := catalog.RowSpan(bmDef.ID)
-	bmCtrKey, err := keyspace.RowIdCounterKey(uint64(bmDef.ID), keyspace.NoTenant())
+	bmCtrKey, err := keyspace.RowIdCounterKey(bmDef.ID, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
-	bmMapSpan, err := keyspace.RowIdMapSpan(uint64(bmDef.ID), keyspace.NoTenant().Scope())
+	bmMapSpan, err := keyspace.RowIdMapSpan(bmDef.ID, keyspace.NoTenant().Scope())
 	if err != nil {
 		t.Fatal(err)
 	}
-	tbmCtrKey, err := keyspace.RowIdCounterKey(uint64(tbmDef.ID), keyspace.ForTenant(sqlmodel.TenantType, "a"))
+	tbmCtrKey, err := keyspace.RowIdCounterKey(tbmDef.ID, keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), "a"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	tbmMapSpan, err := keyspace.RowIdMapSpan(uint64(tbmDef.ID), keyspace.ForTenant(sqlmodel.TenantType, "a").Scope())
+	tbmMapSpan, err := keyspace.RowIdMapSpan(tbmDef.ID, keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), "a").Scope())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1320,7 +1321,7 @@ func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 	})
 
 	t.Run("DROP TABLE omits row_id_counter range delete", func(t *testing.T) {
-		ctrSpan := keyspace.RowIdCounterGroupSpan(uint64(bmDef.ID))
+		ctrSpan := keyspace.RowIdCounterGroupSpan(bmDef.ID)
 		ed := slices.Clone(commits)
 		ed[idxDrop] = editEntry(t, ed[idxDrop], func(muts []logentry.Mutation) []logentry.Mutation {
 			return slices.DeleteFunc(slices.Clone(muts), func(m logentry.Mutation) bool {
@@ -1332,7 +1333,7 @@ func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 	})
 
 	t.Run("DROP TABLE omits row_id_map range delete", func(t *testing.T) {
-		mapSpan := keyspace.RowIdMapGroupSpan(uint64(bmDef.ID))
+		mapSpan := keyspace.RowIdMapGroupSpan(bmDef.ID)
 		ed := slices.Clone(commits)
 		ed[idxDrop] = editEntry(t, ed[idxDrop], func(muts []logentry.Mutation) []logentry.Mutation {
 			return slices.DeleteFunc(slices.Clone(muts), func(m logentry.Mutation) bool {

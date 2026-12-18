@@ -117,7 +117,8 @@ func checkKeys(l *list) error {
 }
 
 // checkParts checks the encodings of the parts of the item i: each part has
-// one encoding of the list of the encodings, the parts that the list does not
+// one encoding of the list of the encodings, the name of each part with the
+// encoding uint gives a Go type, the parts that the list does not
 // describe come last, a kind has one tenant ID at most, and no two parts that
 // the generated code takes have the same name.
 func checkParts(l *list, i int, item []value) error {
@@ -140,6 +141,9 @@ func checkParts(l *list, i int, item []value) error {
 		}
 		if opaque {
 			return fmt.Errorf("%s: item %d: the part %q of the kind %q comes after a part with the encoding %s; put the parts with that encoding last", l.path, i+1, parts[j], item[0].str, encOpaque)
+		}
+		if _, ok := uintTypeOf(keyPart{name: parts[j], encoding: e}); e == encUint && !ok {
+			return fmt.Errorf("%s: item %d: the part %q of the kind %q has the encoding %s, and its name gives no Go type; name an ID of a kind that the generator knows, or add the name to the generator", l.path, i+1, parts[j], item[0].str, encUint)
 		}
 		name := partParam(keyPart{name: parts[j], encoding: e})
 		if name == "" || names[name] {

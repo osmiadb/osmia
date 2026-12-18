@@ -3,6 +3,7 @@ package queryprocessor
 import (
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -93,7 +94,7 @@ func TestEmitAsyncAcrossAChangeOfItsTarget(t *testing.T) {
 	if values[0].AsInt64() != 3 || values[1].AsString() != "c" || values[len(values)-1].AsInt64() != 7 {
 		t.Errorf("the event of the outbox has the values %v, want 3, 'c', and the DEFAULT 7 of the new column", values)
 	}
-	if got[0].CatalogVersion != uint64(v.CatalogVersion()) {
+	if got[0].CatalogVersion != ids.CatalogVersion(uint64(v.CatalogVersion())) {
 		t.Errorf("the event of the outbox has the catalog version %d, want the version %d of its commit", got[0].CatalogVersion, v.CatalogVersion())
 	}
 	across("emitted before the drop", "EMIT ASYNC INTO ev (k) VALUES (4)", "DROP STREAM ev", reasons.ObjectNotFound)

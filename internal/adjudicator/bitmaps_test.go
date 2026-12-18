@@ -18,6 +18,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -128,7 +129,7 @@ func (cs *chunkStore) applyLocked() {
 					panic(fmt.Sprintf("the entry at LSN %d appends to stream %d at position %d, and the stream has %d events", cs.applied, m.Stream, m.Position, len(st.events)))
 				}
 				st.events = append(st.events, m.Events...)
-				cs.put(string(keyspace.StreamEndKey(uint64(m.Stream))), binary.BigEndian.AppendUint64(nil, uint64(len(st.events))))
+				cs.put(string(keyspace.StreamEndKey(m.Stream)), binary.BigEndian.AppendUint64(nil, uint64(len(st.events))))
 			case logentry.StreamDelete:
 				st := cs.streams[m.Stream]
 				for _, r := range m.Ranges {
@@ -182,7 +183,7 @@ func (cs *chunkStore) readCount() int {
 
 func fwdKey(t *testing.T, tableID, indexID uint64, tenant keyspace.Tenant, val int64, chunkID uint64) []byte {
 	t.Helper()
-	k, err := keyspace.BitmapForwardKey(tableID, indexID, tenant, keyspace.BitmapOf(keyspace.Int64(val)), chunkID)
+	k, err := keyspace.BitmapForwardKey(ids.ObjectID(tableID), ids.IndexID(indexID), tenant, keyspace.BitmapOf(keyspace.Int64(val)), ids.ChunkID(chunkID))
 	if err != nil {
 		t.Fatalf("BitmapForwardKey: %v", err)
 	}
@@ -909,10 +910,10 @@ func TestBitmapCacheGivesTheCommittedChunks(t *testing.T) {
 			randomRange := func() logentry.TableDeleteRange {
 				switch r.IntN(4) {
 				case 0:
-					span := keyspace.IndexEntryGroupSpan(1 + r.Uint64N(3))
+					span := keyspace.IndexEntryGroupSpan(ids.ObjectID(1 + r.Uint64N(3)))
 					return logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}
 				case 1:
-					span, err := keyspace.IndexEntrySpan(1+r.Uint64N(3), 1+r.Uint64N(2), keyspace.NoTenant().Scope())
+					span, err := keyspace.IndexEntrySpan(ids.ObjectID(1+r.Uint64N(3)), ids.IndexID(1+r.Uint64N(2)), keyspace.NoTenant().Scope())
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -1090,7 +1091,7 @@ func TestADeleteRaisesTheBitmapFloorOnlyForAForwardChunkKey(t *testing.T) {
 	}
 	floor := a.bitmaps.floor
 	for _, m := range deletes {
-		commit(t, a, Request{Snapshot: e.j.last, Mutations: []logentry.Mutation{m}, Catalog: e.j.last})
+		commit(t, a, Request{Snapshot: e.j.last, Mutations: []logentry.Mutation{m}, BaseCatalogVersion: ids.CatalogVersion(e.j.last)})
 	}
 	if got := a.bitmaps.floor; got != floor {
 		t.Errorf("the deletes of rows and reverse keys raised the floor of the bitmap cache from %d to %d", floor, got)
@@ -1098,7 +1099,7 @@ func TestADeleteRaisesTheBitmapFloorOnlyForAForwardChunkKey(t *testing.T) {
 	if got := a.streams.cache.Floor(true); got != 0 {
 		t.Errorf("the deletes of rows and reverse keys raised the floor of the loose windows to %d", got)
 	}
-	ans := commit(t, a, Request{Snapshot: e.j.last, Mutations: []logentry.Mutation{logentry.TableDelete{Key: k0}}, Catalog: e.j.last})
+	ans := commit(t, a, Request{Snapshot: e.j.last, Mutations: []logentry.Mutation{logentry.TableDelete{Key: k0}}, BaseCatalogVersion: ids.CatalogVersion(e.j.last)})
 	if got := a.bitmaps.floor; got != ans.LSN {
 		t.Errorf("the delete at %d of a chunk that the cache let go of left the floor at %d", ans.LSN, got)
 	}

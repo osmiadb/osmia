@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -417,7 +418,7 @@ func ranAgain(op history.Op) bool {
 
 // onShard reports whether lsn belongs to shard (or all commits in single-shard
 // runs).
-func (c *TxChecker) onShard(lsn logentry.LSN, shard string) bool {
+func (c *TxChecker) onShard(lsn logentry.LSN, shard ids.ShardID) bool {
 	return !c.multiShard || c.shardOf[lsn] == shard
 }
 
@@ -448,7 +449,7 @@ func isDDLStatement(s syntax.Statement) bool {
 
 // targetShardOfKey returns the shard that owns the idempotency record for
 // (tenant, key) in multi-shard mode, or "" in single-shard mode.
-func (c *TxChecker) targetShardOfKey(tenant, key string, ops []int, epochs []keyEpoch) string {
+func (c *TxChecker) targetShardOfKey(tenant, key string, ops []int, epochs []keyEpoch) ids.ShardID {
 	if !c.multiShard {
 		return ""
 	}
@@ -458,7 +459,7 @@ func (c *TxChecker) targetShardOfKey(tenant, key string, ops []int, epochs []key
 		}
 	}
 	if tenant != "" {
-		return sqlmodel.ShardOfTenant(shardmap.Default(), tenant)
+		return ids.ShardID(sqlmodel.ShardOfTenant(shardmap.Default(), tenant))
 	}
 	if _, ok := ParseDDLMarker(key); ok {
 		return shardmap.MetaID
@@ -476,7 +477,7 @@ func (c *TxChecker) targetShardOfKey(tenant, key string, ops []int, epochs []key
 // succeeded before operation i started, and upper is the latest LSN on shard
 // before the first commit on shard whose operation started after operation i
 // ended (or before i's own confirmed commit).
-func (c *TxChecker) keyShardWindow(i int, shard string, done []int) (lower, upper logentry.LSN) {
+func (c *TxChecker) keyShardWindow(i int, shard ids.ShardID, done []int) (lower, upper logentry.LSN) {
 	invoked := c.ops[i].Invoked
 	for _, d := range done {
 		if c.ops[d].Ended > invoked {
@@ -653,7 +654,7 @@ func (c *TxChecker) canReadRecord(i int, e keyEpoch, lower, upper logentry.LSN) 
 // mustReadRecord reports whether operation i with shard-local window
 // [lower, upper] on shard must have read the valid idempotency record of
 // epoch e.
-func (c *TxChecker) mustReadRecord(i int, e keyEpoch, shard string, lower, upper logentry.LSN) bool {
+func (c *TxChecker) mustReadRecord(i int, e keyEpoch, shard ids.ShardID, lower, upper logentry.LSN) bool {
 	if e.assigned && e.commitOp == i {
 		return false
 	}
@@ -921,7 +922,7 @@ func (c *TxChecker) probeOwnCommitted(p int) bool {
 // checkReuseProbe verifies TX-6 on an intentional KeyReuseProbe operation p:
 // while an earlier epoch of (tenant, key) is active, the probe must reject
 // with IDEMPOTENCY_KEY_REUSED and commit zero markers.
-func (c *TxChecker) checkReuseProbe(p int, tenant, key, shard string, epochs []keyEpoch, done []int) {
+func (c *TxChecker) checkReuseProbe(p int, tenant, key string, shard ids.ShardID, epochs []keyEpoch, done []int) {
 	op := c.ops[p]
 	lower, upper := c.keyShardWindow(p, shard, done)
 	ownCommitted := c.probeOwnCommitted(p)
@@ -1045,7 +1046,7 @@ func (c *TxChecker) purgeAfter(tn string, lsn logentry.LSN) logentry.LSN {
 // its key on shard before expiry: when ttl outlasts the run, or when a
 // transaction on shard that started after operation i ended committed before
 // expiry.
-func (c *TxChecker) beforeExpiryOnShard(i int, shard string, expiry time.Time, ttl time.Duration) bool {
+func (c *TxChecker) beforeExpiryOnShard(i int, shard ids.ShardID, expiry time.Time, ttl time.Duration) bool {
 	if ttl >= longTTL {
 		return true
 	}

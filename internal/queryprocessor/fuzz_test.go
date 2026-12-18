@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -25,6 +26,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/journal/mem"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -1048,7 +1050,7 @@ func openCowShardNode(tb testing.TB, ex *background.Executor, id, dir string, me
 		Clock:      clk,
 		LeaderTime: views.LeaderTime(),
 		Floor:      log.CommittedLSN(),
-		ObjectIDs:  highest,
+		ObjectIDs:  uint64(highest),
 		ReadChunk:  ReadChunk(state),
 		ReadState:  stateReader(state),
 	})
@@ -1100,10 +1102,10 @@ func newCowMultiFuzzBase(tb testing.TB) *cowMultiFuzzBase {
 	placement := shardmap.Default()
 	sids := shardmap.DefaultDataShardIDs()
 
-	allIDs := append([]string{shardmap.MetaID, shardmap.GlobalID}, sids...)
-	fsByID := make(map[string]*vfs.Mem, len(allIDs))
+	allIDs := append([]ids.ShardID{shardmap.MetaID, shardmap.GlobalID}, sids...)
+	fsByID := make(map[ids.ShardID]*vfs.Mem, len(allIDs))
 	nodes := make([]*cowShardNode, len(allIDs))
-	byID := make(map[string]*instrumentedShard, len(allIDs))
+	byID := make(map[ids.ShardID]*instrumentedShard, len(allIDs))
 	catalogs := catalog.NewVersions()
 	for i, id := range allIDs {
 		memFS := vfs.NewMem()
@@ -1112,7 +1114,7 @@ func newCowMultiFuzzBase(tb testing.TB) *cowMultiFuzzBase {
 		if id == shardmap.MetaID {
 			cat = catalogs
 		}
-		n := openCowShardNode(tb, ex, id, "state_"+id, memFS, 0, clk, cat)
+		n := openCowShardNode(tb, ex, string(id), string("state_"+id), memFS, 0, clk, cat)
 		nodes[i] = n
 		byID[id] = n.inst
 	}
@@ -1124,16 +1126,16 @@ func newCowMultiFuzzBase(tb testing.TB) *cowMultiFuzzBase {
 		dataShards[i] = byID[id]
 	}
 	router := &multiRouter{
-		meta:       byID[shardmap.MetaID],
-		global:     byID[shardmap.GlobalID],
+		meta:       byID[ids.ShardID(string(shardmap.MetaID))],
+		global:     byID[ids.ShardID(string(shardmap.GlobalID))],
 		dataShards: dataShards,
 		byID:       byID,
 		placement:  placement,
 	}
 	qProc, err := Start(context.Background(), Config{
-		Storage:     instrumentedStorage{byID[shardmap.MetaID]},
-		Journal:     byID[shardmap.MetaID].log,
-		Adjudicator: &testAdjudicator{Adjudicator: byID[shardmap.MetaID].adj},
+		Storage:     instrumentedStorage{byID[ids.ShardID(string(shardmap.MetaID))]},
+		Journal:     byID[ids.ShardID(string(shardmap.MetaID))].log,
+		Adjudicator: &testAdjudicator{Adjudicator: byID[ids.ShardID(string(shardmap.MetaID))].adj},
 		Clock:       clk,
 		Router:      router,
 		Catalogs:    catalogs,
@@ -1195,7 +1197,7 @@ func newCowMultiFuzzBase(tb testing.TB) *cowMultiFuzzBase {
 		snaps[i] = cowShardSnap{
 			id:  n.inst.id,
 			dir: "state_" + n.inst.id,
-			fs:  fsByID[n.inst.id],
+			fs:  fsByID[ids.ShardID(n.inst.id)],
 			lsn: lsn,
 		}
 	}
@@ -1218,15 +1220,15 @@ func (b *cowMultiFuzzBase) clone(tb testing.TB) *cowMultiFuzzCluster {
 	clk := &fixedClock{t0}
 	catalogs := catalog.NewVersions()
 	nodes := make([]*cowShardNode, len(b.shards))
-	byID := make(map[string]*instrumentedShard, len(b.shards))
+	byID := make(map[ids.ShardID]*instrumentedShard, len(b.shards))
 	for i, sn := range b.shards {
 		var cat *catalog.Versions
-		if sn.id == shardmap.MetaID {
+		if ids.ShardID(sn.id) == shardmap.MetaID {
 			cat = catalogs
 		}
 		n := openCowShardNode(tb, b.ex, sn.id, sn.dir, sn.fs.Clone(), sn.lsn, clk, cat)
 		nodes[i] = n
-		byID[sn.id] = n.inst
+		byID[ids.ShardID(sn.id)] = n.inst
 	}
 	refNode := openCowShardNode(tb, b.ex, b.ref.id, b.ref.dir, b.ref.fs.Clone(), b.ref.lsn, clk, nil)
 	sids := shardmap.DefaultDataShardIDs()
@@ -1235,16 +1237,16 @@ func (b *cowMultiFuzzBase) clone(tb testing.TB) *cowMultiFuzzCluster {
 		dataShards[i] = byID[id]
 	}
 	router := &multiRouter{
-		meta:       byID[shardmap.MetaID],
-		global:     byID[shardmap.GlobalID],
+		meta:       byID[ids.ShardID(string(shardmap.MetaID))],
+		global:     byID[ids.ShardID(string(shardmap.GlobalID))],
 		dataShards: dataShards,
 		byID:       byID,
 		placement:  b.placement,
 	}
 	qProc, err := Start(context.Background(), Config{
-		Storage:     instrumentedStorage{byID[shardmap.MetaID]},
-		Journal:     byID[shardmap.MetaID].log,
-		Adjudicator: &testAdjudicator{Adjudicator: byID[shardmap.MetaID].adj},
+		Storage:     instrumentedStorage{byID[ids.ShardID(string(shardmap.MetaID))]},
+		Journal:     byID[ids.ShardID(string(shardmap.MetaID))].log,
+		Adjudicator: &testAdjudicator{Adjudicator: byID[ids.ShardID(string(shardmap.MetaID))].adj},
 		Clock:       clk,
 		Router:      router,
 		Catalogs:    catalogs,
@@ -1306,12 +1308,12 @@ func (c *cowMultiFuzzCluster) ddl(tb testing.TB, steps ...Step) error {
 		s := n.inst
 		<-s.machine.Views().Wait(s.log.CommittedLSN())
 		ans, err := s.adj.Commit(context.Background(), commitrequest.Request{
-			Snapshot:       s.log.CommittedLSN(),
-			Writes:         writes,
-			Mutations:      ent.Mutations,
-			Catalog:        s.machine.CatalogVersion(),
-			ChangesCatalog: true,
-			CatalogVersion: metaLSN,
+			Snapshot:             s.log.CommittedLSN(),
+			Writes:               writes,
+			Mutations:            ent.Mutations,
+			BaseCatalogVersion:   ids.CatalogVersion(s.machine.CatalogVersion()),
+			ChangesCatalog:       true,
+			TargetCatalogVersion: opt.Some(ids.CatalogVersion(metaLSN)),
 		})
 		if err != nil || ans.Kind != commitrequest.Committed {
 			tb.Fatalf("cow shard %s sync DDL %d = (%+v, %v)", s.id, metaLSN, ans, err)

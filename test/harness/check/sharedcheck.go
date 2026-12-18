@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -613,7 +614,7 @@ func (c *TxChecker) readsShared(stmts []syntax.Statement) bool {
 // transaction that began before an unrelated Meta DDL synced can still
 // linearize cleanly before a concurrent Shard 0 commit. Candidates are ordered
 // newest first.
-func (c *TxChecker) sharedCommitCandidates(sid string, lsn logentry.LSN) []logentry.LSN {
+func (c *TxChecker) sharedCommitCandidates(sid ids.ShardID, lsn logentry.LSN) []logentry.LSN {
 	return c.shard0States(c.sharedFloor(sid, lsn, lsn), lsn)
 }
 
@@ -626,7 +627,7 @@ func (c *TxChecker) sharedCommitCandidates(sid string, lsn logentry.LSN) []logen
 // state is a candidate of an earlier snapshot, so each Shard 0 state is a
 // candidate of one snapshot alone. Their lowest state is that of sharedFloor
 // with the catalog-changing Meta commits at or before at.
-func (c *TxChecker) renamedSharedCandidates(sid string, lsn, at logentry.LSN) []logentry.LSN {
+func (c *TxChecker) renamedSharedCandidates(sid ids.ShardID, lsn, at logentry.LSN) []logentry.LSN {
 	floor := c.sharedFloor(sid, lsn, at+1)
 	for _, r := range c.model.renames {
 		if r.lsn <= at {
@@ -648,7 +649,7 @@ func (c *TxChecker) renamedSharedCandidates(sid string, lsn, at logentry.LSN) []
 // started, and has after it no commit on sid before lsn that must come
 // after it (followsMeta), which the order of the shard puts before the
 // commit.
-func (c *TxChecker) linearizesBefore(lsn logentry.LSN, i int, sid string, at logentry.LSN) bool {
+func (c *TxChecker) linearizesBefore(lsn logentry.LSN, i int, sid ids.ShardID, at logentry.LSN) bool {
 	cs := c.commitScope[lsn]
 	if cs == nil || cs.all {
 		return false
@@ -721,7 +722,7 @@ func (c *TxChecker) shard0States(floor, below logentry.LSN) []logentry.LSN {
 // catalog-changing Meta commit at an LSN below before that modified a
 // catalog object that the commit touches. sharedCommitCandidates takes the
 // Meta commits before the commit.
-func (c *TxChecker) sharedFloor(sid string, lsn, before logentry.LSN) logentry.LSN {
+func (c *TxChecker) sharedFloor(sid ids.ShardID, lsn, before logentry.LSN) logentry.LSN {
 	floor := c.maxSharedLSN[sid]
 	cs := c.commitScope[lsn]
 	for _, mLSN := range c.metaLSNs {
@@ -833,7 +834,7 @@ func (c *TxChecker) nextMetaLSN(mLSN logentry.LSN) logentry.LSN {
 
 // lastShardLSNBefore returns the highest commit LSN on shardID strictly less
 // than limit, or 0 if none exists.
-func (c *TxChecker) lastShardLSNBefore(shardID string, limit logentry.LSN) logentry.LSN {
+func (c *TxChecker) lastShardLSNBefore(shardID ids.ShardID, limit logentry.LSN) logentry.LSN {
 	var best logentry.LSN
 	for _, lsn := range c.lsns {
 		if lsn >= limit {
@@ -848,7 +849,7 @@ func (c *TxChecker) lastShardLSNBefore(shardID string, limit logentry.LSN) logen
 
 // shardCausalFloorAt returns the highest Shard 0 commit LSN causally preceding
 // or observed by any commit on sid at or before tLSN.
-func (c *TxChecker) shardCausalFloorAt(sid string, tLSN logentry.LSN) logentry.LSN {
+func (c *TxChecker) shardCausalFloorAt(sid ids.ShardID, tLSN logentry.LSN) logentry.LSN {
 	var floor logentry.LSN
 	for _, lsn := range c.lsns {
 		if lsn > tLSN {
@@ -864,7 +865,7 @@ func (c *TxChecker) shardCausalFloorAt(sid string, tLSN logentry.LSN) logentry.L
 // tenantCausalFloor returns the highest commit LSN on sid that causally
 // preceded Shard 0 commit s0LSN (i.e. succeeded in done before s0LSN or any
 // earlier Shard 0 commit started).
-func (c *TxChecker) tenantCausalFloor(sid string, s0LSN logentry.LSN, done []int) logentry.LSN {
+func (c *TxChecker) tenantCausalFloor(sid ids.ShardID, s0LSN logentry.LSN, done []int) logentry.LSN {
 	if s0LSN == 0 {
 		return 0
 	}
@@ -955,13 +956,13 @@ func (c *TxChecker) matchTenantSharedIn(i int, obs []observation, done []int, ac
 	slices.Sort(metaCands)
 
 	lo0, hi0 := c.shardWindow(i, done, shardmap.GlobalID)
-	loT, hiT := c.shardWindow(i, done, sid)
+	loT, hiT := c.shardWindow(i, done, ids.ShardID(sid))
 
 	// shardIntervals partitions all valid LSNs of shardID in [sLo, sHi] into
 	// intervals with identical state on touchedNames (for tenant tn on sid,
 	// and for SHARED tables on GlobalID), keeping every intermediate shard LSN
 	// so causal floors on unrelated tables or idempotent writes are satisfied.
-	shardIntervals := func(shardID string, mLSN, sLo, sHi logentry.LSN) []shardLSNInterval {
+	shardIntervals := func(shardID ids.ShardID, mLSN, sLo, sHi logentry.LSN) []shardLSNInterval {
 		if sLo > sHi {
 			return nil
 		}
@@ -1045,12 +1046,12 @@ func (c *TxChecker) matchTenantSharedIn(i int, obs []observation, done []int, ac
 		t := tInt.lsns[0]
 		s0 := s0Int.lsns[0]
 		for {
-			needS0 := max(s0, c.shardCausalFloorAt(sid, t))
+			needS0 := max(s0, c.shardCausalFloorAt(ids.ShardID(sid), t))
 			nextS0, ok := s0Int.leastAtOrAbove(needS0)
 			if !ok {
 				return 0, 0, false
 			}
-			needT := max(t, c.tenantCausalFloor(sid, nextS0, done))
+			needT := max(t, c.tenantCausalFloor(ids.ShardID(sid), nextS0, done))
 			nextT, ok := tInt.leastAtOrAbove(needT)
 			if !ok {
 				return 0, 0, false
@@ -1065,9 +1066,9 @@ func (c *TxChecker) matchTenantSharedIn(i int, obs []observation, done []int, ac
 	evals := 0
 	for _, mLSN := range metaCands {
 		nextM := c.nextMetaLSN(mLSN)
-		floorT := c.lastShardLSNBefore(sid, mLSN)
+		floorT := c.lastShardLSNBefore(ids.ShardID(sid), mLSN)
 		floor0 := c.lastShardLSNBefore(shardmap.GlobalID, mLSN)
-		tInts := shardIntervals(sid, mLSN, max(loT, floorT), min(hiT, nextM-1))
+		tInts := shardIntervals(ids.ShardID(sid), mLSN, max(loT, floorT), min(hiT, nextM-1))
 		if len(tInts) == 0 {
 			continue
 		}
@@ -1322,7 +1323,7 @@ func (c *TxChecker) reorderSharedCommits(commits []logentry.LSN) ([]logentry.LSN
 
 	// 1. Preserve per-shard order (including Meta-to-Meta order) and collect
 	// Meta epoch and Shard 0 positions.
-	lastOnShard := map[string]int{}
+	lastOnShard := map[ids.ShardID]int{}
 	var metaIdx []int
 	var shard0Idx []int
 	for i, lsn := range commits {

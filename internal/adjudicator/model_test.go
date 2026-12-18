@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 )
 
@@ -158,7 +159,7 @@ func puts(keys ...string) []logentry.Mutation {
 // write returns the request that writes keys on the state at snapshot, and
 // reads nothing.
 func write(snapshot logentry.LSN, keys ...string) Request {
-	return Request{Snapshot: snapshot, Writes: points(keys...), Mutations: puts(keys...), Catalog: snapshot}
+	return Request{Snapshot: snapshot, Writes: points(keys...), Mutations: puts(keys...), BaseCatalogVersion: ids.CatalogVersion(snapshot)}
 }
 
 // modelEntry is an entry that the model knows: its LSN, and the ranges that
@@ -420,7 +421,7 @@ func (m *model) decide(req Request) (Answer, []logentry.Mutation) {
 	switch {
 	case len(req.Mutations) == 0 && len(req.Marks) == 0:
 		return Answer{Kind: Committed}, nil
-	case req.Catalog < m.catalog:
+	case logentry.LSN(req.BaseCatalogVersion) < m.catalog:
 		return Answer{Kind: BuildAgain, Catalog: m.catalog}, nil
 	}
 	m.appended++
@@ -508,7 +509,7 @@ func TestTheAdjudicatorDecidesAsTheModel(t *testing.T) {
 					req.Marks = []Mark{{Key: []byte("counter"), Prefix: []byte{8}, Value: HighestObjectID}}
 				}
 				req.ChangesCatalog = r.IntN(4) == 0
-				req.Catalog = req.Snapshot
+				req.BaseCatalogVersion = ids.CatalogVersion(req.Snapshot)
 			}
 			want, mutations := m.decide(req)
 			got := commit(t, a, req)

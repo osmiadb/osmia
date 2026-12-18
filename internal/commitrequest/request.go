@@ -19,9 +19,11 @@ import (
 	"context"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // Request is a commit request: what a transaction read, what it wrote, and
@@ -108,19 +110,19 @@ type Request struct {
 	// its error. It runs while the Adjudicator decides no other request, so
 	// it does a bounded amount of work, and reads no state.
 	Finalize func(Finalized) ([]logentry.Mutation, error)
-	// Catalog is the catalog version that the mutations were built with:
-	// the LSN of the state whose catalog built them. A request whose
-	// catalog is older than the last catalog that the Adjudicator committed
-	// gets BuildAgain.
-	Catalog logentry.LSN
+	// BaseCatalogVersion is the catalog version that the mutations were
+	// built with: the LSN of the state whose catalog built them. A request
+	// whose catalog is older than the last catalog that the Adjudicator
+	// committed gets BuildAgain.
+	BaseCatalogVersion ids.CatalogVersion
 	// ChangesCatalog is true when the mutations change the catalog. The LSN
 	// of the entry is then the catalog version that the later requests
-	// must be built with, unless CatalogVersion is set.
+	// must be built with, unless TargetCatalogVersion is set.
 	ChangesCatalog bool
-	// CatalogVersion, when non-zero, is written to Entry.CatalogVersion and
+	// TargetCatalogVersion, when set, is written to Entry.CatalogVersion and
 	// used as the catalog version checked against subsequent requests when
 	// ChangesCatalog is true.
-	CatalogVersion logentry.LSN
+	TargetCatalogVersion opt.Val[ids.CatalogVersion]
 	// MinCommitTime is the earliest leader time that the entry of the
 	// request can have. The Adjudicator moves its leader time forward to it
 	// when the leader time is before it, so that the entry comes after a
@@ -199,13 +201,13 @@ type Schedule struct {
 	// ScheduleAfter, in microseconds. The event becomes visible at the
 	// commit when that time is not after the commit time, or when that
 	// period is not more than 0.
-	AtMicros    int64
-	AfterMicros int64
+	AtMicros    ids.EpochMicros
+	AfterMicros ids.DurationMicros
 	// LatestMicros is the latest visible_at, in microseconds since the
 	// Unix epoch: the end of the range of TIMESTAMP. When the commit time
 	// plus the period of ScheduleAfter is after it, the request fails with
 	// VALUE_OUT_OF_RANGE.
-	LatestMicros int64
+	LatestMicros ids.EpochMicros
 	// Token is the token of the receipt of the event.
 	Token uint64
 	// IgnoreConflict says what an EMIT with a name does when the tenant has
@@ -230,19 +232,16 @@ const (
 )
 
 // StreamLimits are the limits of the events that a Stream keeps on a shard.
-// A limit that the Stream does not have has its Has field false.
+// A limit that the Stream does not have holds no value.
 type StreamLimits struct {
-	// MaxAgeMicros is how long the Stream keeps an event after it became
-	// visible, in microseconds. It is more than 0.
-	HasMaxAge    bool
-	MaxAgeMicros int64
+	// MaxAge is how long the Stream keeps an event after it became
+	// visible. It is more than 0.
+	MaxAge opt.Val[ids.DurationMicros]
 	// MaxSize is the most bytes of events that the Stream keeps on the
 	// shard, and MaxSizePerTenant the most that it keeps for one tenant.
 	// The bytes of an event are logentry.StreamEvent.Size.
-	HasMaxSize          bool
-	MaxSize             uint64
-	HasMaxSizePerTenant bool
-	MaxSizePerTenant    uint64
+	MaxSize          opt.Val[uint64]
+	MaxSizePerTenant opt.Val[uint64]
 	// DropOldest says what an EMIT does when a size limit has no room for
 	// its event: delete the oldest events until it fits, when it is true,
 	// and reject the request otherwise.
@@ -260,14 +259,12 @@ type StreamLimits struct {
 }
 
 // StreamTruncate deletes the events of one tenant of a Stream, or the events
-// of the Stream with no tenant when HasTenant is false. It keeps the
+// of the Stream with no tenant when Tenant is NoTenant. It keeps the
 // sequence numbers of the Stream: the next event gets a higher number than
 // the events that it deleted.
 type StreamTruncate struct {
-	Stream       logentry.StreamID
-	HasTenant    bool
-	TenantTypeID uint64
-	Tenant       string
+	Stream logentry.StreamID
+	Tenant keyspace.Tenant
 }
 
 // StreamPurgeTenant deletes the events of the tenant Tenant of the tenant
@@ -276,7 +273,7 @@ type StreamTruncate struct {
 // does.
 type StreamPurgeTenant struct {
 	Stream       logentry.StreamID
-	TenantTypeID uint64
+	TenantTypeID ids.TenantTypeID
 	Tenant       string
 }
 
@@ -288,7 +285,7 @@ type StreamPurgeTenant struct {
 // no entry when no event is expired, as StreamPromote says.
 type StreamExpire struct {
 	Stream       logentry.StreamID
-	MaxAgeMicros int64
+	MaxAgeMicros ids.DurationMicros
 }
 
 // MaxExpiredEvents is the most events that one StreamExpire deletes.
@@ -312,21 +309,19 @@ type StreamPromote struct {
 const MaxPromotedEvents = 1000
 
 // StreamCancel deletes the scheduled event of a Stream with the event ID
-// EventID, of the tenant Tenant, or with no tenant when HasTenant is false.
+// EventID, of the tenant Tenant, or with no tenant when Tenant is NoTenant.
 // When the shard has no such event that is still scheduled, or its receipt
 // has another token than Token, the request fails with RECEIPT_INVALID.
 type StreamCancel struct {
-	Stream       logentry.StreamID
-	HasTenant    bool
-	TenantTypeID uint64
-	Tenant       string
-	EventID      [16]byte
-	Token        uint64
+	Stream  logentry.StreamID
+	Tenant  keyspace.Tenant
+	EventID [16]byte
+	Token   uint64
 }
 
 // StreamExtend moves the visible_at of the scheduled event of a Stream with
 // the event ID EventID, of the tenant Tenant, or with no tenant when
-// HasTenant is false, to the leader time of the entry plus the period of its
+// Tenant is NoTenant, to the leader time of the entry plus the period of its
 // VISIBLE AFTER. When the shard has no such event that is still scheduled,
 // its receipt has another token than Token, or the event has no period
 // because it came from VISIBLE AT, the request fails with RECEIPT_INVALID.
@@ -334,31 +329,27 @@ type StreamCancel struct {
 // TIMESTAMP, it fails with VALUE_OUT_OF_RANGE.
 type StreamExtend struct {
 	Stream       logentry.StreamID
-	HasTenant    bool
-	TenantTypeID uint64
-	Tenant       string
+	Tenant       keyspace.Tenant
 	EventID      [16]byte
 	Token        uint64
-	LatestMicros int64
+	LatestMicros ids.EpochMicros
 }
 
 // ConsumerDeliver delivers at most Max events of the Consumer Consumer of
 // the Stream Stream on the shard, more than 0 and at most
 // MaxDeliveredEvents: one event for each tenant in turn, the event of the
 // earliest place among its events whose redelivery is due and the first of
-// its events that wait for a delivery. With HasTenant, it delivers the
-// events of the tenant Tenant of the tenant type TenantTypeID alone, and
+// its events that wait for a delivery. With a Tenant other than NoTenant,
+// it delivers the events of the tenant Tenant alone, and
 // the turn of the other tenants does not move. The answer has the
 // deliveries, and More when the Consumer can deliver more events now. A
 // request of ConsumerDeliver has no other operation, and makes no entry
 // when it delivers nothing.
 type ConsumerDeliver struct {
-	Stream       logentry.StreamID
-	Consumer     uint64
-	Max          int
-	HasTenant    bool
-	TenantTypeID uint64
-	Tenant       string
+	Stream   logentry.StreamID
+	Consumer ids.ObjectID
+	Max      int
+	Tenant   keyspace.Tenant
 }
 
 // MaxDeliveredEvents is the most events that one ConsumerDeliver delivers.
@@ -386,7 +377,7 @@ const (
 )
 
 // ConsumerSettle settles the delivery of the event with the event ID
-// EventID, of the tenant Tenant, or with no tenant when HasTenant is false,
+// EventID, of the tenant Tenant, or with no tenant when Tenant is NoTenant,
 // to the Consumer Consumer of the Stream Stream: the delivery that the
 // receipt with SeekEpoch and Token names. When that delivery is not in
 // progress at the leader time of the entry, the request fails with
@@ -394,27 +385,23 @@ const (
 // When the new deadline of a SettleExtend is after LatestMicros, the end of
 // the range of TIMESTAMP, it fails with VALUE_OUT_OF_RANGE.
 type ConsumerSettle struct {
-	Stream       logentry.StreamID
-	Consumer     uint64
-	HasTenant    bool
-	TenantTypeID uint64
-	Tenant       string
-	EventID      [16]byte
-	SeekEpoch    uint64
-	Token        uint64
-	Action       SettleAction
-	// HasDelay and DelayMicros are the delay of a NAK or a DEFER, from 0 up
-	// to MaxNakDelayMicros. A NAK with no delay waits for the backoff of the
+	Stream    logentry.StreamID
+	Consumer  ids.ObjectID
+	Tenant    keyspace.Tenant
+	EventID   [16]byte
+	SeekEpoch uint64
+	Token     uint64
+	Action    SettleAction
+	// Delay is the delay of a NAK or a DEFER, from 0 up to
+	// MaxNakDelayMicros. A NAK with no delay waits for the backoff of the
 	// Consumer. A DEFER has a delay.
-	HasDelay    bool
-	DelayMicros int64
-	// HasReason and Reason are the reason of a NAK, a DEFER, or a TERM,
-	// which the DLQ keeps as the last error.
-	HasReason bool
-	Reason    string
+	Delay opt.Val[ids.DurationMicros]
+	// Reason is the reason of a NAK, a DEFER, or a TERM, which the DLQ
+	// keeps as the last error.
+	Reason opt.Val[string]
 	// LatestMicros is the latest deadline of a SettleExtend, in
 	// microseconds since the Unix epoch.
-	LatestMicros int64
+	LatestMicros ids.EpochMicros
 }
 
 // MaxNakDelayMicros is the longest delay of a NAK or a DEFER, and
@@ -435,7 +422,7 @@ const (
 // nothing is due.
 type ConsumerExpire struct {
 	Stream   logentry.StreamID
-	Consumer uint64
+	Consumer ids.ObjectID
 }
 
 // ConsumerBackfill gives the Consumer Consumer of the Stream Stream the
@@ -447,20 +434,20 @@ type ConsumerExpire struct {
 // changes nothing.
 type ConsumerBackfill struct {
 	Stream   logentry.StreamID
-	Consumer uint64
+	Consumer ids.ObjectID
 }
 
 // DeadLetter names an event in the DLQ of a Consumer by the key of the
 // event there: the time at which it moved to the DLQ, in microseconds since
 // the Unix epoch, and its event ID.
 type DeadLetter struct {
-	DeadLetteredAt int64
+	DeadLetteredAt ids.EpochMicros
 	EventID        [16]byte
 }
 
 // ConsumerRedrive moves the events Items from the DLQ of the Consumer
 // Consumer of the Stream Stream, of the tenant Tenant, or with no tenant
-// when HasTenant is false, back to the events that wait for a delivery by
+// when Tenant is NoTenant, back to the events that wait for a delivery by
 // the Consumer, as one REDRIVE does: after every event that waits for a
 // delivery before the commit, in the order of their sequence numbers. Each
 // event keeps its position in the Stream layer until it is settled or
@@ -476,27 +463,23 @@ type DeadLetter struct {
 // or dead_letter_max_size deletes the oldest events. The ConsumerRedrive
 // skips such an event.
 type ConsumerRedrive struct {
-	Stream       logentry.StreamID
-	Consumer     uint64
-	HasTenant    bool
-	TenantTypeID uint64
-	Tenant       string
-	Items        []DeadLetter
+	Stream   logentry.StreamID
+	Consumer ids.ObjectID
+	Tenant   keyspace.Tenant
+	Items    []DeadLetter
 }
 
 // ConsumerDeleteDLQ deletes the events Items from the DLQ of the Consumer
 // Consumer of the Stream Stream, of the tenant Tenant, or with no tenant
-// when HasTenant is false, as one DELETE FROM dead_letters() does. The
+// when Tenant is NoTenant, as one DELETE FROM dead_letters() does. The
 // position of an event in the Stream layer is deleted when nothing else
 // holds it. It skips an event that is no longer in the DLQ, as
 // ConsumerRedrive does.
 type ConsumerDeleteDLQ struct {
-	Stream       logentry.StreamID
-	Consumer     uint64
-	HasTenant    bool
-	TenantTypeID uint64
-	Tenant       string
-	Items        []DeadLetter
+	Stream   logentry.StreamID
+	Consumer ids.ObjectID
+	Tenant   keyspace.Tenant
+	Items    []DeadLetter
 }
 
 // SeekTo is where a ConsumerSeek moves a Consumer.
@@ -518,8 +501,8 @@ const (
 )
 
 // ConsumerSeek moves the Consumer Consumer of the Stream Stream,
-// for the tenant Tenant, or for the events with no tenant when HasTenant is
-// false, to the place To, as one SEEK CONSUMER does. At the commit, the
+// for the tenant Tenant, or for the events with no tenant when Tenant is
+// NoTenant, to the place To, as one SEEK CONSUMER does. At the commit, the
 // Consumer forgets the events of the tenant in process and that wait for a
 // delivery, and the receipts of their deliveries become invalid. Then the
 // visible events of the tenant from the place, of the filter of the
@@ -528,15 +511,13 @@ const (
 // entry of the commit gives at most MaxSeekEvents events, and the
 // ConsumerBackfills of the Consumer give the rest. The DLQ does not change.
 type ConsumerSeek struct {
-	Stream       logentry.StreamID
-	Consumer     uint64
-	HasTenant    bool
-	TenantTypeID uint64
-	Tenant       string
-	To           SeekTo
+	Stream   logentry.StreamID
+	Consumer ids.ObjectID
+	Tenant   keyspace.Tenant
+	To       SeekTo
 	// TimeMicros is the visible_at of SeekTime, in microseconds since the
 	// Unix epoch, and Seq the sequence number of SeekSeq.
-	TimeMicros int64
+	TimeMicros ids.EpochMicros
 	Seq        uint64
 }
 
@@ -549,13 +530,12 @@ type ConsumerSeek struct {
 // gave the event in Answer.Emits.
 type ConsumerInsertDLQ struct {
 	Stream   logentry.StreamID
-	Consumer uint64
+	Consumer ids.ObjectID
 	// Event is the event, with its event ID, its tenant, and its parts. The
 	// Adjudicator gives its sequence number and its times.
 	Event        logentry.StreamEvent
 	Reason       keyspace.DeadLetterReason
-	HasLastError bool
-	LastError    string
+	LastError    opt.Val[string]
 	DeliverCount uint64
 	DeferCount   uint64
 	RedriveCount uint64
@@ -572,7 +552,7 @@ type ConsumerInsertDLQ struct {
 // request of ScheduleFire has no other operation, and makes no entry when it
 // changes nothing.
 type ScheduleFire struct {
-	Schedule uint64
+	Schedule ids.ObjectID
 }
 
 // ScheduleLiquidate counts as skipped the scheduled times of the cron
@@ -583,9 +563,9 @@ type ScheduleFire struct {
 // cron expression or time zone, has it: the times before the change that no
 // tick took are counted once, with the rule that the Schedule had.
 type ScheduleLiquidate struct {
-	Schedule                    uint64
+	Schedule                    ids.ObjectID
 	OldCron, OldTimeZone        string
-	OldAnchorMicros, UpToMicros int64
+	OldAnchorMicros, UpToMicros ids.EpochMicros
 }
 
 func (StreamEmit) isStreamOp()        {}
@@ -612,17 +592,14 @@ type Delivery struct {
 	Stream logentry.StreamID
 	// Pos is the position of the event in the Stream layer, which holds its
 	// bytes.
-	Pos          uint64
-	EventID      [16]byte
-	HasTenant    bool
-	TenantTypeID uint64
-	Tenant       string
-	Seq          uint64
+	Pos     uint64
+	EventID [16]byte
+	Tenant  keyspace.Tenant
+	Seq     uint64
 	// EmittedAt is the commit time of the event, in microseconds since the
 	// Unix epoch.
-	EmittedAt      int64
-	HasOrderingKey bool
-	OrderingKey    string
+	EmittedAt   ids.EpochMicros
+	OrderingKey opt.Val[string]
 	// DeliverCount counts the deliveries of the event without the
 	// deliveries after a DEFER, DeferCount its DEFERs, and RedriveCount the
 	// times that the event came back from the DLQ.
@@ -630,7 +607,7 @@ type Delivery struct {
 	DeferCount   uint64
 	RedriveCount uint64
 	// AckWaitMicros is the ack_wait of the delivery.
-	AckWaitMicros int64
+	AckWaitMicros ids.DurationMicros
 	Receipt       string
 }
 
@@ -732,7 +709,7 @@ type Range struct {
 func ReverseRead(prefix []byte, rows *bitmap.RoaringBitmap) Range {
 	lo, _ := rows.Minimum()
 	hi, _ := rows.Maximum()
-	span := keyspace.BitmapReverseRowSpan(prefix, lo, hi)
+	span := keyspace.BitmapReverseRowSpan(prefix, ids.RowID(lo), ids.RowID(hi))
 	return Range{Lower: span.Start, Upper: span.End, ReversePrefix: prefix, ReverseRows: rows}
 }
 
@@ -912,7 +889,7 @@ type Answer struct {
 	// OutboxSweep of the request left work that a next request of the same
 	// operation does now.
 	More bool
-	// HasNextDue and NextDue are, for Committed, the earliest deadline that
+	// NextDue is, for Committed, the earliest deadline that
 	// the ConsumerExpire, the StreamPromote, the StreamExpire, or the
 	// ScheduleFire of the request left, after the leader time of the request, in microseconds
 	// since the Unix epoch: the time at which the oldest event left in the
@@ -920,8 +897,7 @@ type Answer struct {
 	// the next scheduled event of the Stream, or the time at which its
 	// oldest visible event passes max_age, or the next scheduled time of
 	// the Schedule.
-	HasNextDue bool
-	NextDue    int64
+	NextDue opt.Val[ids.EpochMicros]
 	// TickLeft is, for Committed, true when the request settled a tick of
 	// a Schedule or moved one to its DLQ: the ticks that are not settled
 	// have room for another tick.

@@ -1,6 +1,10 @@
 package logentry
 
-import "time"
+import (
+	"time"
+
+	"github.com/osmiadb/osmia/internal/format/ids"
+)
 
 // LSN is the log sequence number of a committed entry. The Journal gives
 // the entries the LSNs 1, 2, 3, and so on, in the order in which it receives
@@ -61,7 +65,7 @@ type TableDeleteRange struct {
 }
 
 // StreamID identifies a stream of the Stream layer.
-type StreamID uint64
+type StreamID = ids.ObjectID
 
 // StreamAppend adds Events to the end of a stream of the Stream layer.
 // Position is the number of events that the stream got before the first of

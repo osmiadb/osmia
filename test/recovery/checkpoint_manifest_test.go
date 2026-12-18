@@ -12,6 +12,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
@@ -54,7 +55,7 @@ func writeCheckpointWAL(t *testing.T, dir string, entries [][]byte) {
 	if err != nil {
 		t.Fatalf("open the CommitLog: %v", err)
 	}
-	l, err := cl.Shard(shardmap.GlobalID)
+	l, err := cl.Shard(string(shardmap.GlobalID))
 	if err != nil {
 		_ = cl.Close()
 		t.Fatalf("open shard %q: %v", shardmap.GlobalID, err)
@@ -78,7 +79,7 @@ func writeCheckpointWAL(t *testing.T, dir string, entries [][]byte) {
 
 func wantCheckpointDigest(t *testing.T, entries [][]byte) statemachine.Digest {
 	t.Helper()
-	m, err := openMachineOn(vfs.NewMem(), shardmap.GlobalID, clock.Real{}, backgroundtest.New(t, clock.Real{}))
+	m, err := openMachineOn(vfs.NewMem(), string(shardmap.GlobalID), clock.Real{}, backgroundtest.New(t, clock.Real{}))
 	if err != nil {
 		t.Fatalf("open a state machine in memory: %v", err)
 	}
@@ -121,9 +122,9 @@ func checkpointState(t *testing.T, dir string) (logentry.LSN, statemachine.Diges
 	if err != nil {
 		t.Fatalf("list the shards directory: %v", err)
 	}
-	var gotShards []string
+	var gotShards []ids.ShardID
 	for _, e := range shardNames {
-		gotShards = append(gotShards, e.Name())
+		gotShards = append(gotShards, ids.ShardID(e.Name()))
 	}
 	wantShards := slices.Clone(node.AllShardIDs())
 	slices.Sort(wantShards)

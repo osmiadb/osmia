@@ -5,6 +5,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -23,18 +24,18 @@ func (s shardKeys) putTenant(t *testing.T, id uint64, kt keyspace.Tenant, st key
 	if err != nil {
 		t.Fatal(err)
 	}
-	key, err := keyspace.StreamTenantStatsKey(id, kt)
+	key, err := keyspace.StreamTenantStatsKey(ids.ObjectID(id), kt)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s[string(key)] = keyspace.EncodeStreamTenantStats(st)
 	if st.VisibleCount > 0 {
-		s[string(keyspace.StreamShardAgeKey(id, st.OldestVisibleAt, st.OldestVisibleSeq))] = part
+		s[string(keyspace.StreamShardAgeKey(ids.ObjectID(id), st.OldestVisibleAt, st.OldestVisibleSeq))] = part
 	}
 	if st.ScheduledCount > 0 {
-		s[string(keyspace.StreamShardSchedKey(id, st.NextScheduledAt, st.NextScheduledSeq))] = part
+		s[string(keyspace.StreamShardSchedKey(ids.ObjectID(id), st.NextScheduledAt, st.NextScheduledSeq))] = part
 	}
-	s[string(keyspace.StreamShardMinPosKey(id, st.MinLivePos, keyspace.StreamOwnerTenant))] = part
+	s[string(keyspace.StreamShardMinPosKey(ids.ObjectID(id), st.MinLivePos, keyspace.StreamOwnerTenant))] = part
 }
 
 // lookShards returns a Look that reads the keys of each shard in turn, as a

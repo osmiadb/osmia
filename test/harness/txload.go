@@ -21,12 +21,14 @@ import (
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
 	"connectrpc.com/connect/v2/connectproto"
-	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
-	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/protobuf/types/known/durationpb"
 
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
+
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
@@ -392,10 +394,10 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 		p.tenantTables = append(p.tenantTables, fmt.Sprintf("%s%d", check.TenantTablePrefix, i))
 	}
 	wantTenants := 2 + tr.IntN(3)
-	seenShards := map[string]bool{}
+	seenShards := map[ids.ShardID]bool{}
 	for idx := 0; len(p.tenants) < wantTenants; idx++ {
 		cand := fmt.Sprintf("tenant-%d", idx)
-		sid := shardmap.Default().ShardForTenant(sqlmodel.TenantType, cand)
+		sid := shardmap.Default().ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), cand)
 		if seenShards[sid] {
 			continue
 		}
@@ -2041,9 +2043,9 @@ func expectedFailureEnd(sendErr error, cut bool, req *history.Request) (end hist
 // tenantOnShardOf returns the first tenant ID prefix-0, prefix-1, and so on
 // that the default shard map places on the Data Shard of the tenant tn.
 func tenantOnShardOf(tn, prefix string) string {
-	shard := shardmap.Default().ShardForTenant(sqlmodel.TenantType, tn)
+	shard := shardmap.Default().ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn)
 	for i := 0; ; i++ {
-		if cand := fmt.Sprintf("%s-%d", prefix, i); shardmap.Default().ShardForTenant(sqlmodel.TenantType, cand) == shard {
+		if cand := fmt.Sprintf("%s-%d", prefix, i); shardmap.Default().ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), cand) == shard {
 			return cand
 		}
 	}

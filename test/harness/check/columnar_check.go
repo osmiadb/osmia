@@ -18,6 +18,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
@@ -118,7 +119,7 @@ func ReadColumnarFiles(shardID, shardDir string) (ColumnarFiles, []history.Viola
 // Machine m is open on the state of the shard, after the committed entries
 // after it. files is what the directory of its Columnar Store held before
 // the open.
-func CheckColumnarShard(shardID string, m *statemachine.Machine, files ColumnarFiles) ([]history.Violation, error) {
+func CheckColumnarShard(shardID ids.ShardID, m *statemachine.Machine, files ColumnarFiles) ([]history.Violation, error) {
 	var vs []history.Violation
 	add := func(inv, format string, args ...any) {
 		vs = append(vs, columnarViolation(inv, "shard %q: "+format, append([]any{shardID}, args...)...))
@@ -146,7 +147,7 @@ func CheckColumnarShard(shardID string, m *statemachine.Machine, files ColumnarF
 	}
 	byTable := map[uint64][][sha256.Size]byte{}
 	for _, h := range slices.SortedFunc(maps.Keys(parts), compareHashes) {
-		byTable[parts[h].TableID] = append(byTable[parts[h].TableID], h)
+		byTable[uint64(parts[h].TableID)] = append(byTable[uint64(parts[h].TableID)], h)
 	}
 	for _, id := range slices.Sorted(maps.Keys(byTable)) {
 		if defs[id] == nil {
@@ -156,7 +157,7 @@ func CheckColumnarShard(shardID string, m *statemachine.Machine, files ColumnarF
 	for _, id := range slices.Sorted(maps.Keys(defs)) {
 		def := defs[id]
 		if def.Shared {
-			if n := len(v.TableProjection(id).Parts()); n > 0 {
+			if n := len(v.TableProjection(ids.ObjectID(id)).Parts()); n > 0 {
 				add("CL-1", "the SHARED table %d has %d .cpart files, and a SHARED table has no projection", id, n)
 			}
 			continue
@@ -252,7 +253,7 @@ type filePart struct {
 func checkTableProjection(v *statemachine.View, def *catalog.Table, parts map[[sha256.Size]byte]statemachine.ColumnarPart) ([]history.Violation, error) {
 	var vs []history.Violation
 	add := func(inv, format string, args ...any) { vs = append(vs, columnarViolation(inv, format, args...)) }
-	id, typeID := uint64(def.ID), def.TenantTypeID()
+	id, typeID := def.ID, def.TenantTypeID()
 	tenants := map[string]*colTenantState{}
 	group := keyspace.TableRowGroupSpan(id).Start
 	tenantOf := func(tn keyspace.Tenant) (*colTenantState, error) {
@@ -274,7 +275,7 @@ func checkTableProjection(v *statemachine.View, def *catalog.Table, parts map[[s
 	}
 	span := keyspace.ColumnarWatermarkGroupSpan(id)
 	err := v.Scan(span.Start, span.End, func(key, _ []byte) error {
-		_, tn, err := keyspace.DecodeColumnarWatermarkKey(key, typeID)
+		_, tn, err := keyspace.DecodeColumnarWatermarkKey(key, ids.TenantTypeID(typeID))
 		if err != nil {
 			return err
 		}
@@ -359,19 +360,19 @@ func checkTableProjection(v *statemachine.View, def *catalog.Table, parts map[[s
 		if err != nil {
 			return nil, err
 		}
-		upper, err := keyspace.RowIdMapKey(id, t.tn, t.sealed+1)
+		upper, err := keyspace.RowIdMapKey(id, t.tn, ids.RowID(t.sealed+1))
 		if err != nil {
 			return nil, err
 		}
 		err = v.Scan(lower, upper, func(key, pk []byte) error {
-			_, _, rowID, err := keyspace.DecodeRowIdMapKey(key, typeID)
+			_, _, rowID, err := keyspace.DecodeRowIdMapKey(key, ids.TenantTypeID(typeID))
 			if err != nil {
 				return err
 			}
-			if t.marks.Contains(rowID) || seen[enc][rowID] != nil {
+			if t.marks.Contains(uint64(rowID)) || seen[enc][uint64(rowID)] != nil {
 				return nil
 			}
-			if rowID <= t.purged {
+			if rowID <= ids.RowID(t.purged) {
 				add("CL-1", "the row %d of the tenant %s, with the key %x, is at the sealed Row ID %d or below it, no mark names it, and it is at the purged Row ID %d or below it, so that no reader reads it", rowID, describeTenantOf(t.tn), pk, t.sealed, t.purged)
 				return nil
 			}
@@ -500,13 +501,13 @@ func projectedKind(k types.Kind) colpart.Kind {
 // readTableParts reads every row of each .cpart file of the table def in
 // the state of v.
 func readTableParts(v *statemachine.View, def *catalog.Table) ([]filePart, error) {
-	ids := make([]uint64, def.MaxColumnID)
-	for i := range ids {
-		ids[i] = uint64(i + 1)
+	cols := make([]ids.ColumnID, def.MaxColumnID)
+	for i := range cols {
+		cols[i] = ids.ColumnID(i + 1)
 	}
 	var out []filePart
 	var b colpart.ColBatch
-	for _, pv := range v.TableProjection(uint64(def.ID)).Parts() {
+	for _, pv := range v.TableProjection(def.ID).Parts() {
 		f := filePart{hash: pv.Hash()}
 		for rg := range pv.RowGroups() {
 			spans := pv.Tenants(rg)
@@ -516,13 +517,13 @@ func readTableParts(v *statemachine.View, def *catalog.Table) ([]filePart, error
 			}
 			for start := 0; start < rd.Rows(); start += colpart.MaxBatchRows {
 				n := min(colpart.MaxBatchRows, rd.Rows()-start)
-				if err := rd.Read(&b, start, n, ids, colpart.SysAll); err != nil {
+				if err := rd.Read(&b, start, n, cols, colpart.SysAll); err != nil {
 					return nil, err
 				}
 				if rg == 0 && start == 0 {
 					for _, vec := range b.Cols {
 						if vec.Kind != colpart.KindInvalid {
-							f.cols = append(f.cols, columnar.Column{ID: vec.ID, Kind: vec.Kind, Scale: vec.Scale})
+							f.cols = append(f.cols, columnar.Column{ID: uint64(vec.ID), Kind: vec.Kind, Scale: vec.Scale})
 						}
 					}
 					slices.SortFunc(f.cols, func(a, b columnar.Column) int { return int(a.ID) - int(b.ID) })
@@ -536,7 +537,7 @@ func readTableParts(v *statemachine.View, def *catalog.Table) ([]filePart, error
 					r := &fileRow{part: f.hash, enc: string(spans[si].EncTenant), rowID: b.RowIDs[i], pk: slices.Clone(b.PKs.At(i)), kvBytes: b.KVBytes[i], values: map[uint64]projValue{}}
 					for _, vec := range b.Cols {
 						if vec.Kind != colpart.KindInvalid {
-							r.values[vec.ID] = vecValue(vec, i)
+							r.values[uint64(vec.ID)] = vecValue(vec, i)
 						}
 					}
 					f.rows = append(f.rows, r)
@@ -689,7 +690,7 @@ func encodeAgain(v *statemachine.View, tbl access.Table, def *catalog.Table, f f
 		if err != nil {
 			return false, err
 		}
-		r.EncTenant, r.RowID, r.PK = []byte(fr.enc), fr.rowID, fr.pk
+		r.EncTenant, r.RowID, r.PK = []byte(fr.enc), ids.RowID(fr.rowID), fr.pk
 		r.KVBytes = uint32(access.RowMemorySize(len(key)+len(value), row))
 		r.Values = r.Values[:0]
 		for j, c := range cols {

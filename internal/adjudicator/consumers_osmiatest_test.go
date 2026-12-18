@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -50,7 +51,7 @@ func TestTheSchedulerOverItsBudgetWalksTheTenantsInTurn(t *testing.T) {
 			t.Fatalf("after %d deliveries a delivery gave none, want %d", total, tenants*each)
 		}
 		for _, d := range ds {
-			got[d.Tenant] = append(got[d.Tenant], d.Seq)
+			got[tenantID(d.Tenant)] = append(got[tenantID(d.Tenant)], d.Seq)
 			total++
 		}
 		if round == 0 && !e.a.streams.cons.scheds[c.ID].overflow {
@@ -126,12 +127,12 @@ func TestTheFaultDeliveryExpiryHoldKeepsAnExpiredDeliveryInProcess(t *testing.T)
 	if ds := e.deliver(t, c, 1); len(ds) != 0 {
 		t.Fatalf("with the fault on, the deliveries after the deadline are %+v, want none", ds)
 	}
-	if got := m.of(c.ID); got.Expired != 0 {
+	if got := m.of(uint64(c.ID)); got.Expired != 0 {
 		t.Fatalf("with the fault on, %d deliveries ended after their deadline, want none", got.Expired)
 	}
 	testport.SetFault(testport.Clock, "delivery_expiry_hold", false)
 	e.run(t, commitrequest.ConsumerExpire{Stream: 1, Consumer: c.ID})
-	if got := m.of(c.ID); got.Expired != 1 {
+	if got := m.of(uint64(c.ID)); got.Expired != 1 {
 		t.Fatalf("with the fault off, %d deliveries ended after their deadline, want 1", got.Expired)
 	}
 }
@@ -313,7 +314,7 @@ func TestAWalkingSchedulerDeliversARedeliveryDueAfterTheWalkPassedItsTenant(t *t
 	var target commitrequest.Delivery
 	var best []byte
 	for _, d := range all {
-		span, err := keyspace.ConsumerTenantStateSpan(c.ID, keyspace.ForTenant(testTenantType, d.Tenant))
+		span, err := keyspace.ConsumerTenantStateSpan(c.ID, keyspace.ForTenant(testTenantType, tenantID(d.Tenant)))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -334,12 +335,12 @@ func TestAWalkingSchedulerDeliversARedeliveryDueAfterTheWalkPassedItsTenant(t *t
 	// The walk passed the tenant when its cursor is after it, or when it
 	// wrapped past the end of the keys to a cursor before where it started.
 	if bytes.Compare(s.cursor, best) <= 0 && bytes.Compare(s.cursor, from) >= 0 {
-		t.Fatalf("walk did not pass %s", target.Tenant)
+		t.Fatalf("walk did not pass %v", target.Tenant)
 	}
 	e.clk.add(2 * time.Second)
 	got := e.deliverWhileMore(t, c, commitrequest.MaxDeliveredEvents, 100)
 	if !got[target.EventID] {
-		t.Fatalf("the due redelivery of %s was not delivered (got %d deliveries)", target.Tenant, len(got))
+		t.Fatalf("the due redelivery of %v was not delivered (got %d deliveries)", target.Tenant, len(got))
 	}
 	e.checkConsumer(t, c)
 }
@@ -552,7 +553,7 @@ func TestAWalkingSchedulerWaitsForTheStateMachineToApplyWrites(t *testing.T) {
 						}
 					}
 				case logentry.StreamAppend:
-					kv[string(keyspace.StreamEndKey(uint64(m.Stream)))] = binary.BigEndian.AppendUint64(nil, m.Position+uint64(len(m.Events)))
+					kv[string(keyspace.StreamEndKey(m.Stream))] = binary.BigEndian.AppendUint64(nil, m.Position+uint64(len(m.Events)))
 				}
 			}
 		}
@@ -562,7 +563,7 @@ func TestAWalkingSchedulerWaitsForTheStateMachineToApplyWrites(t *testing.T) {
 		at := applyTo(from)
 		return bytes.Clone(kv[string(key)]), at, nil
 	}
-	e := &consumerEnv{streamEnv: &streamEnv{j: j, cs: newChunkStore(j), clk: clk}, set: set, ready: map[uint64]int{}}
+	e := &consumerEnv{streamEnv: &streamEnv{j: j, cs: newChunkStore(j), clk: clk}, set: set, ready: map[ids.ObjectID]int{}}
 	e.a = Start(Config{
 		Journal: j, Clock: clk, ReadChunk: readPoint, ReadState: lazyState(applyTo, kv),
 		Consumers:             func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil },
@@ -621,13 +622,13 @@ func TestAWalkingSchedulerWaitsForTheStateMachineToApplyWrites(t *testing.T) {
 				case logentry.TableDelete:
 					delete(kv2, string(m.Key))
 				case logentry.StreamAppend:
-					kv2[string(keyspace.StreamEndKey(uint64(m.Stream)))] = binary.BigEndian.AppendUint64(nil, m.Position+uint64(len(m.Events)))
+					kv2[string(keyspace.StreamEndKey(m.Stream))] = binary.BigEndian.AppendUint64(nil, m.Position+uint64(len(m.Events)))
 				}
 			}
 		}
 		return max(applied2, to)
 	}
-	e2 := &consumerEnv{streamEnv: &streamEnv{j: j2, cs: newChunkStore(j2), clk: clk}, set: newTestSet(), ready: map[uint64]int{}}
+	e2 := &consumerEnv{streamEnv: &streamEnv{j: j2, cs: newChunkStore(j2), clk: clk}, set: newTestSet(), ready: map[ids.ObjectID]int{}}
 	e2.a = Start(Config{
 		Journal: j2, Clock: clk,
 		ReadChunk: func(_ context.Context, key []byte, from logentry.LSN) ([]byte, logentry.LSN, error) {

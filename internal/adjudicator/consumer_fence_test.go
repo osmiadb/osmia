@@ -9,6 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
@@ -18,7 +19,7 @@ import (
 func (e *consumerEnv) fenceTx(t *testing.T, tenant string, token fencetoken.Digest, tr commitrequest.FenceTransition, ops ...commitrequest.StreamOp) {
 	t.Helper()
 	ans, err := e.a.Commit(t.Context(), Request{
-		Snapshot: e.j.last, Catalog: e.a.catalog, StreamOps: ops,
+		Snapshot: e.j.last, BaseCatalogVersion: ids.CatalogVersion(e.a.catalog), StreamOps: ops,
 		Tenant: tenantKey(tenant), FencePrecondition: &commitrequest.FencePrecondition{Token: token}, FenceTransition: tr,
 	})
 	if err != nil || ans.Kind != Committed {
@@ -109,7 +110,7 @@ func TestAFenceGivesBackTheDeliveriesOfItsTenant(t *testing.T) {
 	if p, ok := ts.pending[x.Event.EventID]; !ok || p.DeliverCount != 1 {
 		t.Fatalf("after FENCE TENANT x waits for a delivery %v with %+v, want it with one delivery", ok, p)
 	}
-	if f := ts.inflight[z.Event.EventID]; f.State != keyspace.StateDeferred || ts.stats.WaitDueAt != zDue {
+	if f := ts.inflight[z.Event.EventID]; f.State != keyspace.StateDeferred || ts.stats.WaitDueAt != ids.EpochMicros(zDue) {
 		t.Fatalf("after FENCE TENANT z has the state %d, and the counts the wait %d, want z deferred until %d", f.State, ts.stats.WaitDueAt, zDue)
 	}
 	if len(ts.locks[0]) != 0 || st.meta.ShardDeliveringCount != 1 || st.meta.ShardInProcessCount != 2 {
@@ -250,7 +251,7 @@ func TestTheDeliveriesPassAFencedTenant(t *testing.T) {
 				t.Fatalf("the deliveries are %d, want one for each tenant that is not fenced", len(got))
 			}
 			for _, d := range got {
-				if d.Tenant == "a" {
+				if tenantID(d.Tenant) == "a" {
 					t.Fatalf("the fenced tenant got the delivery %+v", d)
 				}
 			}
@@ -286,7 +287,7 @@ func TestAFencedTenantGetsNoKeyOfItsWaitingEvents(t *testing.T) {
 	token := fenceToken(t, 1)
 	e.fenceTx(t, "a", token, fenceStepPlain)
 	e.clk.add(45 * time.Minute)
-	e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: time.Hour.Microseconds()})
+	e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: ids.DurationMicros(time.Hour.Microseconds())})
 	st := e.checkConsumer(t, c)
 	ts := tenantOfTest(t, st, "a")
 	if _, ok := ts.inflight[z1.Event.EventID]; ok || len(ts.inflight) != 1 {
@@ -294,7 +295,7 @@ func TestAFencedTenantGetsNoKeyOfItsWaitingEvents(t *testing.T) {
 	}
 	e.fenceTx(t, "a", token, unfenceStepPlain)
 	st = e.checkConsumer(t, c)
-	if at, ok := st.waits[string(tenantPart(t, "a"))]; !ok || at != ts.stats.WaitDueAt {
+	if at, ok := st.waits[string(tenantPart(t, "a"))]; !ok || ids.EpochMicros(at) != ts.stats.WaitDueAt {
 		t.Fatalf("after UNFENCE TENANT the key of the earliest waiting event is at %d, %v, want %d", at, ok, ts.stats.WaitDueAt)
 	}
 }
@@ -308,7 +309,7 @@ func TestAnUnfenceGivesTheTimeOfTheWaitingEventsOfItsTenant(t *testing.T) {
 	c := fencedConsumer(10)
 	e := newConsumerEnv(newTestSet().add(c))
 	var due []int64
-	e.a.nextDue = func(at int64) { due = append(due, at) }
+	e.a.nextDue = func(at ids.EpochMicros) { due = append(due, int64(at)) }
 	e.mustCommit(t, e.event(1, "a", ""))
 	ds := e.deliver(t, c, 1)
 	if len(ds) != 1 {
@@ -364,7 +365,7 @@ func TestAFenceAndAnUnfenceInOneTransactionDeliverAnEventBeforeTheScan(t *testin
 	for _, walking := range []bool{false, true} {
 		t.Run(fmt.Sprint("walking=", walking), func(t *testing.T) {
 			c := fencedConsumer(10)
-			c.AckWaitMicros = (2 * time.Hour).Microseconds()
+			c.AckWaitMicros = ids.DurationMicros((2 * time.Hour).Microseconds())
 			budget := int64(0)
 			if walking {
 				budget = 64
@@ -431,11 +432,11 @@ func TestASettleInTheTransactionOfAFenceFindsTheDeliveryGivenBack(t *testing.T) 
 				t.Fatal(err)
 			}
 			settle := commitrequest.ConsumerSettle{
-				Stream: c.Stream, Consumer: c.ID, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a", EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
-				Action: action, HasDelay: action == commitrequest.SettleNak || action == commitrequest.SettleDefer, DelayMicros: time.Hour.Microseconds(), LatestMicros: latestMicros,
+				Stream: c.Stream, Consumer: c.ID, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a"), EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+				Action: action, Delay: delayWhen(action == commitrequest.SettleNak || action == commitrequest.SettleDefer, time.Hour), LatestMicros: latestMicros,
 			}
 			_, err = e.a.Commit(t.Context(), Request{
-				Snapshot: e.j.last, Catalog: e.a.catalog, StreamOps: []commitrequest.StreamOp{settle},
+				Snapshot: e.j.last, BaseCatalogVersion: ids.CatalogVersion(e.a.catalog), StreamOps: []commitrequest.StreamOp{settle},
 				Tenant: tenantKey("a"), FencePrecondition: &commitrequest.FencePrecondition{Token: fenceToken(t, 1)}, FenceTransition: fenceStepPlain,
 			})
 			if !hasReason(err, reasons.ReceiptInvalid) {
@@ -470,7 +471,7 @@ func TestAFenceGivesBackARedrivenDelivery(t *testing.T) {
 	}
 	e.settleAll(t, c, commitrequest.SettleTerm, dead...)
 	e.clk.add(time.Hour)
-	e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: time.Minute.Microseconds()})
+	e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: ids.DurationMicros(time.Minute.Microseconds())})
 	e.mustCommit(t, e.redriveOf(t, c, dead...))
 	ds := e.deliver(t, c, 10)
 	if len(ds) != 1 || ds[0].EventID != x.Event.EventID {
@@ -513,7 +514,7 @@ func TestASeekInTheTransactionOfAFenceWritesNoKeyOfTheWaitingEvents(t *testing.T
 	}
 	e.settleAll(t, c, commitrequest.SettleTerm, dead...)
 	e.clk.add(time.Hour)
-	e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: time.Minute.Microseconds()})
+	e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: ids.DurationMicros(time.Minute.Microseconds())})
 	e.mustCommit(t, e.redriveOf(t, c, dead...))
 	y := e.event(1, "a", "")
 	e.mustCommit(t, y)
@@ -534,7 +535,7 @@ func TestASeekInTheTransactionOfAFenceWritesNoKeyOfTheWaitingEvents(t *testing.T
 	if at, ok := st.waits[string(tenantPart(t, "a"))]; ok {
 		t.Fatalf("the fenced tenant has the key of its earliest waiting event at %d", at)
 	}
-	if ts := tenantOfTest(t, st, "a"); ts.stats.WaitDueAt != xDue {
+	if ts := tenantOfTest(t, st, "a"); ts.stats.WaitDueAt != ids.EpochMicros(xDue) {
 		t.Fatalf("the counts of the fenced tenant hold the wait %d, want %d of x", ts.stats.WaitDueAt, xDue)
 	}
 	e.fenceTx(t, "a", token, unfenceStepPlain)

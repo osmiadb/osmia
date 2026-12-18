@@ -9,9 +9,11 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // testQueue returns the Queue id with short times, whose Stream is its own
@@ -35,7 +37,7 @@ func (e *consumerEnv) queueBytes(t *testing.T, c Consumer) (uint64, int) {
 	t.Helper()
 	keys := e.streamKeys()
 	var bytes uint64
-	if v, ok := keys[string(keyspace.StreamShardStatsKey(uint64(c.Stream)))]; ok {
+	if v, ok := keys[string(keyspace.StreamShardStatsKey(c.Stream))]; ok {
 		st, err := keyspace.DecodeStreamShardStats(v)
 		if err != nil {
 			t.Fatal(err)
@@ -59,7 +61,7 @@ func (e *consumerEnv) queueBytes(t *testing.T, c Consumer) (uint64, int) {
 // fails with BUFFER_FULL, naming the Queue, when they have no room. Each
 // event counts 64 bytes, the least size of an event.
 func TestAQueueFreesItsRoomAtAnACKAndAtTheDLQ(t *testing.T) {
-	c := testQueue(5, commitrequest.StreamLimits{HasMaxSize: true, MaxSize: 192})
+	c := testQueue(5, commitrequest.StreamLimits{MaxSize: opt.Some[uint64](192)})
 	e := newConsumerEnv(newTestSet().add(c))
 	e.mustCommit(t, e.queueEvent(c, ""), e.queueEvent(c, ""), e.queueEvent(c, ""))
 	if _, err := e.commitOps(t, e.queueEvent(c, "")); !hasReason(err, reasons.BufferFull) {
@@ -119,7 +121,7 @@ func TestASeekOfAQueueFails(t *testing.T) {
 // A REDRIVE of a Queue with TENANT KEY fails with TENANT_QUOTA_EXCEEDED
 // when the tenant has no room for its events in max_size_per_tenant.
 func TestARedriveOfAQueueChecksTheRoomOfTheTenant(t *testing.T) {
-	c := testQueue(5, commitrequest.StreamLimits{HasMaxSizePerTenant: true, MaxSizePerTenant: 128})
+	c := testQueue(5, commitrequest.StreamLimits{MaxSizePerTenant: opt.Some[uint64](128)})
 	e := newConsumerEnv(newTestSet().add(c))
 	e.mustCommit(t, e.queueEvent(c, "a"), e.queueEvent(c, "a"))
 	ds := e.deliver(t, c, 1)
@@ -152,8 +154,8 @@ func TestADeferKeepsTheDeliveriesAndMaxDeferMovesToTheDLQ(t *testing.T) {
 			t.Fatal(err)
 		}
 		e.mustCommit(t, commitrequest.ConsumerSettle{
-			Stream: c.Stream, Consumer: c.ID, HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
-			Action: commitrequest.SettleDefer, HasDelay: true, DelayMicros: time.Second.Microseconds(), HasReason: reason != "", Reason: reason,
+			Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+			Action: commitrequest.SettleDefer, Delay: opt.Some[ids.DurationMicros](ids.DurationMicros(time.Second.Microseconds())), Reason: reasonWhen(reason),
 		})
 	}
 	defer1(d, "rate limited")
@@ -162,7 +164,7 @@ func TestADeferKeepsTheDeliveriesAndMaxDeferMovesToTheDLQ(t *testing.T) {
 		t.Fatalf("after a DEFER the shard counts %+v, want one event in process and none in delivery", st.meta)
 	}
 	got := e.deliver(t, c, 10)
-	if len(got) != 1 || got[0].Tenant != "b" {
+	if len(got) != 1 || tenantID(got[0].Tenant) != "b" {
 		t.Fatalf("while a deferred event holds the place of its tenant the deliveries are %+v, want the event of b alone", got)
 	}
 	e.settleAll(t, c, commitrequest.SettleAck, got...)
@@ -181,10 +183,10 @@ func TestADeferKeepsTheDeliveriesAndMaxDeferMovesToTheDLQ(t *testing.T) {
 	part, _ := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
 	ts := e.checkConsumer(t, c).tenants[string(part)]
 	dl, ok := ts.dlq[first.Event.EventID]
-	if !ok || dl.Reason != keyspace.DeadLetterMaxDefer || dl.DeferCount != 2 || dl.DeliverCount != 1 || !dl.HasLastError || dl.LastError != "rate limited" {
+	if !ok || dl.Reason != keyspace.DeadLetterMaxDefer || dl.DeferCount != 2 || dl.DeliverCount != 1 || !dl.LastError.IsSome() || dl.LastError != opt.Some("rate limited") {
 		t.Fatalf("the DEFER at max_defer left the DLQ record %+v, %v, want MAX_DEFER with 2 DEFERs, 1 delivery, and the reason", dl, ok)
 	}
-	if got := e.deliver(t, c, 10); len(got) != 1 || got[0].Tenant != "a" || got[0].EventID == first.Event.EventID {
+	if got := e.deliver(t, c, 10); len(got) != 1 || tenantID(got[0].Tenant) != "a" || got[0].EventID == first.Event.EventID {
 		t.Fatalf("after the move to the DLQ the deliveries are %+v, want the next event of a", got)
 	}
 }
@@ -201,20 +203,20 @@ func TestARedeliveryKeepsThePlaceOfItsEvent(t *testing.T) {
 	evs := []commitrequest.StreamOp{e.event(1, "a", ""), e.event(1, "a", ""), e.event(1, "a", "")}
 	e.mustCommit(t, evs...)
 	ds := e.deliver(t, c, 2)
-	if !slices.Equal(ids(ds), emitIDs(evs[:2]...)) {
-		t.Fatalf("the first deliveries are %x, want the first two events", ids(ds))
+	if !slices.Equal(idList(ds), emitIDs(evs[:2]...)) {
+		t.Fatalf("the first deliveries are %x, want the first two events", idList(ds))
 	}
 	e.settleAll(t, c, commitrequest.SettleNak, ds[1])
 	e.settleAll(t, c, commitrequest.SettleAck, ds[0])
-	if got := e.deliver(t, c, 1); !slices.Equal(ids(got), emitIDs(evs[1])) || got[0].DeliverCount != 2 {
-		t.Fatalf("after a NAK of the second event the delivery is %x, want the second event again before the third", ids(got))
+	if got := e.deliver(t, c, 1); !slices.Equal(idList(got), emitIDs(evs[1])) || got[0].DeliverCount != 2 {
+		t.Fatalf("after a NAK of the second event the delivery is %x, want the second event again before the third", idList(got))
 	}
 	e.clk.add(time.Second)
 	later := e.event(1, "a", "")
 	e.mustCommit(t, later)
 	third := e.deliver(t, c, 1)
-	if !slices.Equal(ids(third), emitIDs(evs[2])) {
-		t.Fatalf("the next delivery is %x, want the third event", ids(third))
+	if !slices.Equal(idList(third), emitIDs(evs[2])) {
+		t.Fatalf("the next delivery is %x, want the third event", idList(third))
 	}
 	e.settleAll(t, c, commitrequest.SettleTerm, third...)
 	e.mustCommit(t, e.redriveOf(t, c, third...))
@@ -229,20 +231,20 @@ func TestARedeliveryKeepsThePlaceOfItsEvent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.mustCommit(t, commitrequest.ConsumerSettle{Stream: 1, Consumer: c.ID, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a", EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token, Action: commitrequest.SettleAck})
+	e.mustCommit(t, commitrequest.ConsumerSettle{Stream: 1, Consumer: c.ID, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a"), EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token, Action: commitrequest.SettleAck})
 	got := e.deliver(t, c, 1)
 	got = append(got, e.deliver(t, c, 1)...)
 	e.settleAll(t, c, commitrequest.SettleAck, got...)
 	got = append(got, e.deliver(t, c, 1)...)
-	if want := emitIDs(later, evs[2], after); !slices.Equal(ids(got), want) {
-		t.Fatalf("the deliveries are %x, want the waiting event, the redriven event, and the event after the REDRIVE %x", ids(got), want)
+	if want := emitIDs(later, evs[2], after); !slices.Equal(idList(got), want) {
+		t.Fatalf("the deliveries are %x, want the waiting event, the redriven event, and the event after the REDRIVE %x", idList(got), want)
 	}
 }
 
 // deliverTo delivers at most n events of the tenant of the Consumer c.
 func (e *consumerEnv) deliverTo(t *testing.T, c Consumer, tenant string, n int) []commitrequest.Delivery {
 	t.Helper()
-	return e.run(t, commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: n, HasTenant: true, TenantTypeID: testTenantType, Tenant: tenant})
+	return e.run(t, commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: n, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), tenant)})
 }
 
 // receiptOf returns the receipt of the delivery of the event id in process,
@@ -280,7 +282,7 @@ func TestAnEventPutInTheDLQReachesItsConsumerAlone(t *testing.T) {
 	e.mustCommit(t, e.event(1, "a", ""))
 	op := commitrequest.ConsumerInsertDLQ{
 		Stream: 1, Consumer: c1.ID, Event: logentry.StreamEvent{EventID: [16]byte{0x09, 15: 1}, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a", Payload: []byte("x")},
-		Reason: keyspace.DeadLetterMaxDeliver, HasLastError: true, LastError: "502", DeliverCount: 20, DeferCount: 3, RedriveCount: 1,
+		Reason: keyspace.DeadLetterMaxDeliver, LastError: opt.Some("502"), DeliverCount: 20, DeferCount: 3, RedriveCount: 1,
 	}
 	ans := e.mustCommit(t, op)
 	if len(ans.Emits) != 1 || ans.Emits[0].Seq != 2 || ans.Emits[0].EventID != op.Event.EventID {
@@ -292,15 +294,15 @@ func TestAnEventPutInTheDLQReachesItsConsumerAlone(t *testing.T) {
 	part, _ := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
 	ts := e.checkConsumer(t, c1).tenants[string(part)]
 	dl, ok := ts.dlq[op.Event.EventID]
-	if !ok || dl.Reason != keyspace.DeadLetterMaxDeliver || dl.DeliverCount != 20 || dl.DeferCount != 3 || dl.RedriveCount != 1 || dl.LastError != "502" || dl.Event.Seq != 2 {
+	if !ok || dl.Reason != keyspace.DeadLetterMaxDeliver || dl.DeliverCount != 20 || dl.DeferCount != 3 || dl.RedriveCount != 1 || dl.LastError != opt.Some("502") || dl.Event.Seq != 2 {
 		t.Fatalf("the DLQ of the Consumer has %+v, %v, want the inserted event", dl, ok)
 	}
 	if got := e.deliver(t, c2, 10); len(got) != 1 || got[0].EventID == op.Event.EventID {
-		t.Fatalf("the other Consumer delivered %x, want the event of the Stream alone", ids(got))
+		t.Fatalf("the other Consumer delivered %x, want the event of the Stream alone", idList(got))
 	}
 	e.checkConsumer(t, c2)
-	e.mustCommit(t, commitrequest.ConsumerRedrive{Stream: 1, Consumer: c1.ID, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a",
-		Items: []commitrequest.DeadLetter{{DeadLetteredAt: ts.dlqAt[op.Event.EventID], EventID: op.Event.EventID}}})
+	e.mustCommit(t, commitrequest.ConsumerRedrive{Stream: 1, Consumer: c1.ID, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a"),
+		Items: []commitrequest.DeadLetter{{DeadLetteredAt: ids.EpochMicros(ts.dlqAt[op.Event.EventID]), EventID: op.Event.EventID}}})
 	got := e.deliver(t, c1, 10)
 	if len(got) != 2 || got[1].EventID != op.Event.EventID || got[1].RedriveCount != 2 {
 		t.Fatalf("after the REDRIVE the Consumer delivered %+v, want the event of the Stream and then the inserted event with 2 redrives", got)
@@ -328,16 +330,16 @@ func TestADeliveryForOneTenantKeepsTheTurnOfTheOthers(t *testing.T) {
 	e.mustCommit(t, ops...)
 	first := e.deliver(t, c, 1)
 	cursor := slices.Clone(e.a.streams.cons.scheds[c.ID].cursor)
-	got := e.run(t, commitrequest.ConsumerDeliver{Stream: 1, Consumer: c.ID, Max: 10, HasTenant: true, TenantTypeID: testTenantType, Tenant: "c"})
-	if len(got) != 2 || got[0].Tenant != "c" || got[1].Tenant != "c" {
+	got := e.run(t, commitrequest.ConsumerDeliver{Stream: 1, Consumer: c.ID, Max: 10, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "c")})
+	if len(got) != 2 || tenantID(got[0].Tenant) != "c" || tenantID(got[1].Tenant) != "c" {
 		t.Fatalf("the deliveries for the tenant c are %+v, want its two events", got)
 	}
 	if !slices.Equal(e.a.streams.cons.scheds[c.ID].cursor, cursor) {
 		t.Fatal("the deliveries for one tenant moved the turn of the other tenants")
 	}
 	next := e.deliver(t, c, 1)
-	if len(next) != 1 || next[0].Tenant == first[0].Tenant || next[0].Tenant == "c" {
-		t.Fatalf("after %s the next turn delivers %+v, want the next tenant in turn", first[0].Tenant, next)
+	if len(next) != 1 || next[0].Tenant == first[0].Tenant || tenantID(next[0].Tenant) == "c" {
+		t.Fatalf("after %v the next turn delivers %+v, want the next tenant in turn", first[0].Tenant, next)
 	}
 	e.checkConsumer(t, c)
 }
@@ -350,7 +352,7 @@ func TestADeliveryForOneTenantKeepsTheTurnOfTheOthers(t *testing.T) {
 // due redelivery from the key.
 func TestTheKeyOfTheEarliestWaitingEventFollowsTheWaitingEvents(t *testing.T) {
 	c := testConsumer(10, 1)
-	c.AckWaitMicros = time.Hour.Microseconds()
+	c.AckWaitMicros = ids.DurationMicros(time.Hour.Microseconds())
 	e := newConsumerEnv(newTestSet().add(c))
 	part := func(tn string) string {
 		p, _ := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, tn))
@@ -377,7 +379,7 @@ func TestTheKeyOfTheEarliestWaitingEventFollowsTheWaitingEvents(t *testing.T) {
 	if st := e.checkConsumer(t, c); st.waits[part("a")] != now+3*time.Second.Microseconds() {
 		t.Fatalf("after the redelivery the key of a is at %d, want the next waiting event", st.waits[part("a")])
 	}
-	e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, HasTenant: true, TenantTypeID: testTenantType, Tenant: "b"})
+	e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "b")})
 	if st := e.checkConsumer(t, c); len(st.waits) != 1 {
 		t.Fatalf("after the TRUNCATE of b the keys of the earliest waiting events are %v, want a alone", st.waits)
 	}
@@ -393,7 +395,7 @@ func TestTheKeyOfTheEarliestWaitingEventFollowsTheWaitingEvents(t *testing.T) {
 	e.settleAll(t, c, commitrequest.SettleTerm, out[0])
 	e.mustCommit(t, e.redriveOf(t, c, out[0]))
 	e.clk.add(time.Hour)
-	e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: time.Minute.Microseconds()})
+	e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: ids.DurationMicros(time.Minute.Microseconds())})
 	redelivered := e.deliver(t, c, 1)
 	if len(redelivered) != 1 || redelivered[0].EventID != out[0].EventID {
 		t.Fatalf("the delivery after the REDRIVE is %+v, want the event out of the Stream", redelivered)
@@ -428,13 +430,13 @@ func TestADeliveryOutOfTheStreamKeepsTheNextEventInTheStream(t *testing.T) {
 	e.mustCommit(t, e.redriveOf(t, c, ds...))
 	e.clk.add(2 * time.Minute)
 	later := e.event(1, "", "")
-	later.Limits = commitrequest.StreamLimits{HasMaxAge: true, MaxAgeMicros: time.Minute.Microseconds()}
+	later.Limits = commitrequest.StreamLimits{MaxAge: opt.Some[ids.DurationMicros](ids.DurationMicros(time.Minute.Microseconds()))}
 	e.mustCommit(t, later)
 	if st := e.checkConsumer(t, c); st.tenants["\xff\xfe"].stats.OutOfStream.PendingCount != 1 || st.tenants["\xff\xfe"].stats.InStream.PendingCount != 1 {
 		t.Fatalf("the counts are %+v, want one event waiting in each band", st.tenants["\xff\xfe"].stats)
 	}
-	if got := e.deliver(t, c, 10); !slices.Equal(ids(got), emitIDs(first, later)) {
-		t.Fatalf("the deliveries are %x, want the event out of the Stream and then the event in it", ids(got))
+	if got := e.deliver(t, c, 10); !slices.Equal(idList(got), emitIDs(first, later)) {
+		t.Fatalf("the deliveries are %x, want the event out of the Stream and then the event in it", idList(got))
 	}
 	e.checkConsumer(t, c)
 }
@@ -444,7 +446,7 @@ func TestADeliveryOutOfTheStreamKeepsTheNextEventInTheStream(t *testing.T) {
 func TestManyTenantsWithDueRedeliveriesAllComeInTurn(t *testing.T) {
 	const tenants = walkWindow + 40
 	c := testConsumer(10, 1)
-	c.AckWaitMicros = time.Hour.Microseconds()
+	c.AckWaitMicros = ids.DurationMicros(time.Hour.Microseconds())
 	e := newConsumerEnv(newTestSet().add(c))
 	var ops []commitrequest.StreamOp
 	for i := range tenants {
@@ -458,7 +460,7 @@ func TestManyTenantsWithDueRedeliveriesAllComeInTurn(t *testing.T) {
 	var naks []commitrequest.StreamOp
 	for _, d := range ds {
 		op := settleOf(t, c, d, commitrequest.SettleNak, "")
-		op.HasDelay, op.DelayMicros = true, time.Second.Microseconds()
+		op.Delay = opt.Some(ids.DurationMicrosOf(time.Second))
 		naks = append(naks, op)
 	}
 	e.commitMany(t, naks)

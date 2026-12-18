@@ -399,8 +399,8 @@ func TestACommitOfATransactionThatWroteOnlyItsRecordFollowsNoChange(t *testing.T
 		if err != nil {
 			t.Fatalf("BuildAgain of a transaction that wrote only its record: %v", err)
 		}
-		if again.Catalog != 6 || len(again.Marks) != 1 || len(again.Mutations) != 0 {
-			t.Errorf("the request built again has the catalog %d, %d marks, and %d mutations; want 6, the mark of the record, and none", again.Catalog, len(again.Marks), len(again.Mutations))
+		if again.BaseCatalogVersion != 6 || len(again.Marks) != 1 || len(again.Mutations) != 0 {
+			t.Errorf("the request built again has the catalog %d, %d marks, and %d mutations; want 6, the mark of the record, and none", again.BaseCatalogVersion, len(again.Marks), len(again.Mutations))
 		}
 	}
 }
@@ -411,7 +411,7 @@ func TestACommitOfATransactionThatWroteOnlyItsRecordFollowsNoChange(t *testing.T
 func TestBuildAgainKeepsTheMarksOfTheCountersThatTheCatalogKeeps(t *testing.T) {
 	tx := New(newSnapshot(3, append(definition(t, 7, 2), definition(t, 8, 2)...)...), &counter{}, request(t))
 	mark := func(table catalog.ObjectID) commitrequest.Mark {
-		key, err := keyspace.AutoIncrementKey(uint64(table), 2, keyspace.NoTenant())
+		key, err := keyspace.AutoIncrementKey(table, 2, keyspace.NoTenant())
 		if err != nil {
 			t.Fatal(err)
 		}

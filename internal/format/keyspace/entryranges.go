@@ -3,6 +3,8 @@ package keyspace
 import (
 	"bytes"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
+
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 )
 
@@ -29,7 +31,7 @@ type EntryBound struct {
 // range is empty, with End not after Start, when no value is in it. It fails
 // when a value has no kind, and when the tenant ID has the byte that ends a
 // tenant ID in a key.
-func UniqueEntryRangeSpan(tableID, constraintID uint64, tenant Tenant, values []EntryValue, desc bool, lower, upper []EntryBound) (Span, error) {
+func UniqueEntryRangeSpan(tableID ids.ObjectID, constraintID ids.ConstraintID, tenant Tenant, values []EntryValue, desc bool, lower, upper []EntryBound) (Span, error) {
 	prefix, err := UniqueEntryPrefix(tableID, constraintID, tenant)
 	if err != nil {
 		return Span{}, err

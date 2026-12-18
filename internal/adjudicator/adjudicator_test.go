@@ -13,8 +13,10 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // errClosed is the error of the journal of the tests after it closed.
@@ -229,7 +231,7 @@ func TestARunAloneDecidesNoOtherRequest(t *testing.T) {
 		if len(answers) != 0 {
 			t.Fatal("a commit ran during the run alone")
 		}
-		ans, err := alone.Commit(t.Context(), Request{Snapshot: alone.LSN(), Reads: points("a"), Writes: points("a"), Mutations: puts("a"), Catalog: alone.LSN()})
+		ans, err := alone.Commit(t.Context(), Request{Snapshot: alone.LSN(), Reads: points("a"), Writes: points("a"), Mutations: puts("a"), BaseCatalogVersion: ids.CatalogVersion(alone.LSN())})
 		if err != nil || ans.Kind != Committed || ans.LSN != 6 {
 			t.Fatalf("the commit of the run alone got %+v, %v, want Committed at LSN 6", ans, err)
 		}
@@ -299,7 +301,7 @@ func TestARequestBuiltWithAnOlderCatalogIsBuiltAgain(t *testing.T) {
 	if ans.Kind != BuildAgain || ans.Catalog != 1 {
 		t.Fatalf("a request built with the catalog at LSN 0 got %+v, want BuildAgain with the catalog at LSN 1", ans)
 	}
-	req.Catalog = ans.Catalog
+	req.BaseCatalogVersion = ids.CatalogVersion(ans.Catalog)
 	if ans := commit(t, a, req); ans.Kind != Committed || ans.LSN != 2 {
 		t.Fatalf("the request built again got %+v, want Committed at LSN 2", ans)
 	}
@@ -408,7 +410,7 @@ func TestACatalogSyncRequestSetsEntryCatalogVersionAndChecksAgainstIt(t *testing
 	a := Start(Config{Journal: j, Clock: fixedClock{}})
 	syncReq := write(0, "catalog")
 	syncReq.ChangesCatalog = true
-	syncReq.CatalogVersion = 42
+	syncReq.TargetCatalogVersion = opt.Some[ids.CatalogVersion](42)
 	ans := commit(t, a, syncReq)
 	if ans.Kind != Committed || ans.LSN != 1 {
 		t.Fatalf("catalog sync commit got %+v, want Committed at LSN 1", ans)
@@ -417,12 +419,12 @@ func TestACatalogSyncRequestSetsEntryCatalogVersionAndChecksAgainstIt(t *testing
 		t.Fatalf("encoded Entry.CatalogVersion = %d, want 42", got)
 	}
 	stale := write(1, "row")
-	stale.Catalog = 41
+	stale.BaseCatalogVersion = 41
 	if got := commit(t, a, stale); got.Kind != BuildAgain || got.Catalog != 1 {
 		t.Fatalf("stale catalog request got %+v, want BuildAgain at local LSN 1", got)
 	}
 	fresh := write(1, "row")
-	fresh.Catalog = 42
+	fresh.BaseCatalogVersion = 42
 	if got := commit(t, a, fresh); got.Kind != Committed || got.LSN != 2 {
 		t.Fatalf("fresh catalog request got %+v, want Committed at LSN 2", got)
 	}
@@ -433,7 +435,7 @@ func TestACatalogSyncRequestRejectsNonIncreasingCatalogVersion(t *testing.T) {
 	a := Start(Config{Journal: j, Clock: fixedClock{}})
 	first := write(0, "catalog")
 	first.ChangesCatalog = true
-	first.CatalogVersion = 42
+	first.TargetCatalogVersion = opt.Some[ids.CatalogVersion](42)
 	if got := commit(t, a, first); got.Kind != Committed || got.LSN != 1 {
 		t.Fatalf("first catalog sync got %+v, want Committed at LSN 1", got)
 	}
@@ -442,8 +444,8 @@ func TestACatalogSyncRequestRejectsNonIncreasingCatalogVersion(t *testing.T) {
 	// without appending a duplicate entry.
 	dup := write(1, "catalog")
 	dup.ChangesCatalog = true
-	dup.Catalog = 42
-	dup.CatalogVersion = 42
+	dup.BaseCatalogVersion = 42
+	dup.TargetCatalogVersion = opt.Some[ids.CatalogVersion](42)
 	if got := commit(t, a, dup); got.Kind != BuildAgain || got.Catalog != 1 {
 		t.Fatalf("duplicate CatalogVersion request got %+v, want BuildAgain at local LSN 1", got)
 	}
@@ -454,8 +456,8 @@ func TestACatalogSyncRequestRejectsNonIncreasingCatalogVersion(t *testing.T) {
 	// Lower CatalogVersion is also rejected.
 	lower := write(1, "catalog")
 	lower.ChangesCatalog = true
-	lower.Catalog = 42
-	lower.CatalogVersion = 41
+	lower.BaseCatalogVersion = 42
+	lower.TargetCatalogVersion = opt.Some[ids.CatalogVersion](41)
 	if got := commit(t, a, lower); got.Kind != BuildAgain || got.Catalog != 1 {
 		t.Fatalf("lower CatalogVersion request got %+v, want BuildAgain at local LSN 1", got)
 	}
@@ -465,15 +467,15 @@ func TestACatalogSyncRequestRejectsNonIncreasingCatalogVersion(t *testing.T) {
 	restarted := Start(Config{Journal: j2, Clock: fixedClock{}, Floor: 5, CatalogVersion: 42})
 	dupAfterRestart := write(5, "catalog")
 	dupAfterRestart.ChangesCatalog = true
-	dupAfterRestart.Catalog = 42
-	dupAfterRestart.CatalogVersion = 42
+	dupAfterRestart.BaseCatalogVersion = 42
+	dupAfterRestart.TargetCatalogVersion = opt.Some[ids.CatalogVersion](42)
 	if got := commit(t, restarted, dupAfterRestart); got.Kind != BuildAgain || got.Catalog != 5 {
 		t.Fatalf("post-restart duplicate CatalogVersion request got %+v, want BuildAgain at Floor 5", got)
 	}
 	next := write(5, "catalog")
 	next.ChangesCatalog = true
-	next.Catalog = 42
-	next.CatalogVersion = 43
+	next.BaseCatalogVersion = 42
+	next.TargetCatalogVersion = opt.Some[ids.CatalogVersion](43)
 	if got := commit(t, restarted, next); got.Kind != Committed || got.LSN != 6 {
 		t.Fatalf("higher post-restart CatalogVersion got %+v, want Committed at LSN 6", got)
 	}

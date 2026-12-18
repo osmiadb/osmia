@@ -65,7 +65,7 @@ func (k ObjectKind) String() string {
 }
 
 // DescriptorKey returns the descriptor key of the object id.
-func DescriptorKey(id ObjectID) []byte { return keyspace.DescriptorKey(uint64(id)) }
+func DescriptorKey(id ObjectID) []byte { return keyspace.DescriptorKey(id) }
 
 // DecodeDescriptorKey returns the object ID of the descriptor key key.
 func DecodeDescriptorKey(key []byte) (ObjectID, error) {
@@ -76,13 +76,13 @@ func DecodeDescriptorKey(key []byte) (ObjectID, error) {
 // NameKey returns the name key of the object name in the namespace
 // namespace. The key of the name of a namespace has NoNamespace.
 func NameKey(namespace ObjectID, name string) []byte {
-	return keyspace.NameKey(uint64(namespace), name)
+	return keyspace.NameKey(namespace, name)
 }
 
 // NamePrefix returns the bytes at the start of the name keys of the objects
 // in namespace.
 func NamePrefix(namespace ObjectID) []byte {
-	return keyspace.NameGroupSpan(uint64(namespace)).Start
+	return keyspace.NameGroupSpan(namespace).Start
 }
 
 // DecodeNameKey returns the namespace ID and the name of the name key key.

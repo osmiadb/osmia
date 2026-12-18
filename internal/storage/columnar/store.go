@@ -82,6 +82,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
 	"github.com/osmiadb/osmia/internal/storage/filepool"
 )
@@ -588,8 +589,8 @@ type snapshot struct {
 }
 
 // TableProjection returns the files of the table tableID.
-func (sn *snapshot) TableProjection(tableID uint64) colpart.TableProjection {
-	i, ok := slices.BinarySearchFunc(sn.tables, tableID, func(t tableParts, id uint64) int { return cmp.Compare(t.id, id) })
+func (sn *snapshot) TableProjection(tableID ids.ObjectID) colpart.TableProjection {
+	i, ok := slices.BinarySearchFunc(sn.tables, uint64(tableID), func(t tableParts, id uint64) int { return cmp.Compare(t.id, id) })
 	if !ok {
 		return projection(nil)
 	}
@@ -747,7 +748,7 @@ func (s *Store) BuildRewrite(tableID uint64, cols []Column, olds [][sha256.Size]
 		if cur == nil && !hasX {
 			break
 		}
-		if hasX && (cur == nil || cur.compareRow(x.EncTenant, x.RowID) > 0) {
+		if hasX && (cur == nil || cur.compareRow(x.EncTenant, uint64(x.RowID)) > 0) {
 			hasX = false
 			if err := w.add(&x); err != nil {
 				return nil, errors.Join(err, w.abort())
@@ -857,7 +858,7 @@ func (r *rewriteSource) row(out *Row, present []bool, buf []byte) []byte {
 		return buf[at:len(buf):len(buf)]
 	}
 	out.EncTenant = take(r.tenant())
-	out.RowID = r.sys[0].u64[r.i]
+	out.RowID = ids.RowID(r.sys[0].u64[r.i])
 	out.PK = take(r.sys[1].str(r.i))
 	out.KVBytes = uint32(r.sys[2].u64[r.i])
 	out.Values = slices.Grow(out.Values[:0], len(r.want))[:len(r.want)]

@@ -40,6 +40,7 @@ import (
 	"encoding/binary"
 	"fmt"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/internal/keyenc"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 )
@@ -54,7 +55,7 @@ const bucketMask = BucketCount - 1
 // MaxTenantTypeID is the bound of tenant type IDs: a tenant type ID is from
 // 1 up to MaxTenantTypeID, which is not a tenant type ID. The first two bytes
 // of a tenant type ID are then below the bytes of noBucket.
-const MaxTenantTypeID uint64 = 0xfffe_0000_0000_0000
+const MaxTenantTypeID ids.TenantTypeID = 0xfffe_0000_0000_0000
 
 // noBucket marks a tenant-encoded key that belongs to no tenant. It sits
 // strictly above the first two bytes of every tenant type ID, and below
@@ -67,17 +68,17 @@ const bucketInputBytes = 1024
 
 // BucketOf returns the deterministic virtual bucket (0..1023) of the tenant
 // ID id of the tenant type typeID.
-func BucketOf(typeID uint64, id string) uint16 {
+func BucketOf(typeID ids.TenantTypeID, id string) uint16 {
 	var sum [sha256.Size]byte
 	if 8+len(id) <= bucketInputBytes {
 		var buf [bucketInputBytes]byte
-		binary.BigEndian.PutUint64(buf[:8], typeID)
+		binary.BigEndian.PutUint64(buf[:8], uint64(typeID))
 		n := copy(buf[8:], id)
 		sum = sha256.Sum256(buf[:8+n])
 	} else {
 		h := sha256.New()
 		var head [8]byte
-		binary.BigEndian.PutUint64(head[:], typeID)
+		binary.BigEndian.PutUint64(head[:], uint64(typeID))
 		h.Write(head[:])
 		h.Write([]byte(id))
 		h.Sum(sum[:0])
@@ -109,7 +110,7 @@ func prefixSpan(prefix []byte) Span {
 // value is NoTenant. A Tenant holds the virtual bucket of its type and ID,
 // so that each key of the tenant does not hash the ID again.
 type Tenant struct {
-	typeID uint64
+	typeID ids.TenantTypeID
 	id     string
 	set    bool
 	bucket uint16
@@ -118,7 +119,7 @@ type Tenant struct {
 // ForTenant returns the Tenant of the tenant ID id of the tenant type
 // typeID. A key of a Tenant whose type ID is not from 1 up to
 // MaxTenantTypeID fails to encode.
-func ForTenant(typeID uint64, id string) Tenant {
+func ForTenant(typeID ids.TenantTypeID, id string) Tenant {
 	return Tenant{typeID: typeID, id: id, set: true, bucket: BucketOf(typeID, id)}
 }
 
@@ -129,8 +130,8 @@ func NoTenant() Tenant { return Tenant{} }
 // ID returns the tenant ID. ok is false for NoTenant.
 func (t Tenant) ID() (id string, ok bool) { return t.id, t.set }
 
-// TypeID returns the tenant type ID, or 0 for NoTenant.
-func (t Tenant) TypeID() uint64 { return t.typeID }
+// TypeID returns the tenant type ID, or ids.NoTenantType for NoTenant.
+func (t Tenant) TypeID() ids.TenantTypeID { return t.typeID }
 
 // Bucket returns the virtual bucket of the tenant, or 0 for NoTenant.
 func (t Tenant) Bucket() uint16 { return t.bucket }
@@ -155,7 +156,7 @@ const (
 type Scope struct {
 	kind       scopeKind
 	tenant     Tenant
-	typeID     uint64
+	typeID     ids.TenantTypeID
 	start, end uint16
 }
 
@@ -168,13 +169,13 @@ func AllTenants() Scope { return Scope{kind: scopeAll} }
 // where 0 <= start < end <= BucketCount. For a kind whose tenant part is
 // optional, the table of the keys has one tenant type, and the range is the
 // keys of the bucket range; typeID must be that type.
-func BucketsForType(typeID uint64, start, end uint16) Scope {
+func BucketsForType(typeID ids.TenantTypeID, start, end uint16) Scope {
 	return Scope{kind: scopeBuckets, typeID: typeID, start: start, end: end}
 }
 
 // checkTypeID fails when typeID is not a tenant type ID.
-func checkTypeID(typeID uint64) error {
-	if typeID == 0 || typeID >= MaxTenantTypeID {
+func checkTypeID(typeID ids.TenantTypeID) error {
+	if typeID == ids.NoTenantType || typeID >= MaxTenantTypeID {
 		return fmt.Errorf("the tenant type ID %d is outside 1..%d", typeID, MaxTenantTypeID-1)
 	}
 	return nil
@@ -190,7 +191,7 @@ func appendTenant(dst []byte, tenant Tenant) ([]byte, error) {
 	if err := checkTypeID(tenant.typeID); err != nil {
 		return nil, err
 	}
-	return appendBucketedTenant(binary.BigEndian.AppendUint64(dst, tenant.typeID), tenant)
+	return appendBucketedTenant(binary.BigEndian.AppendUint64(dst, uint64(tenant.typeID)), tenant)
 }
 
 // markKey returns prefix with mark after it, in a new slice.
@@ -237,7 +238,7 @@ func decodeTenant(src []byte) (tenant Tenant, rest []byte, err error) {
 	if len(src) < 8 {
 		return Tenant{}, nil, fmt.Errorf("decode a tenant ID: the key has %d bytes before the tenant type ID, want 8", len(src))
 	}
-	typeID := binary.BigEndian.Uint64(src[:8])
+	typeID := ids.TenantTypeID(binary.BigEndian.Uint64(src[:8]))
 	if err := checkTypeID(typeID); err != nil {
 		return Tenant{}, nil, fmt.Errorf("decode a tenant ID: %w", err)
 	}
@@ -246,7 +247,7 @@ func decodeTenant(src []byte) (tenant Tenant, rest []byte, err error) {
 
 // decodeBucketedTenant decodes [2B bucket_id][tenant_id][0x00] at the start of
 // src, for a tenant of the tenant type typeID.
-func decodeBucketedTenant(src []byte, typeID uint64) (tenant Tenant, rest []byte, err error) {
+func decodeBucketedTenant(src []byte, typeID ids.TenantTypeID) (tenant Tenant, rest []byte, err error) {
 	if len(src) < 2 {
 		return Tenant{}, nil, fmt.Errorf("decode a tenant ID: the key has %d bytes before the bucket ID, want 2", len(src))
 	}
@@ -266,9 +267,9 @@ func decodeBucketedTenant(src []byte, typeID uint64) (tenant Tenant, rest []byte
 
 // decodeTableTenant decodes the tenant part that appendTableTenant wrote at
 // the start of src, for a table of the tenant type typeID, or of no tenant
-// type when typeID is 0.
-func decodeTableTenant(src []byte, typeID uint64) (tenant Tenant, rest []byte, err error) {
-	if typeID == 0 {
+// type when typeID is ids.NoTenantType.
+func decodeTableTenant(src []byte, typeID ids.TenantTypeID) (tenant Tenant, rest []byte, err error) {
+	if typeID == ids.NoTenantType {
 		return NoTenant(), src, nil
 	}
 	if err := checkTypeID(typeID); err != nil {
@@ -281,7 +282,7 @@ func decodeTableTenant(src []byte, typeID uint64) (tenant Tenant, rest []byte, e
 // 2-byte big-endian bucket ID in the half-open range [start, end). typeID is
 // the tenant type of the keys, which the keys do not hold; it must be a tenant
 // type ID.
-func bucketSpan(prefix []byte, typeID uint64, start, end uint16) (Span, error) {
+func bucketSpan(prefix []byte, typeID ids.TenantTypeID, start, end uint16) (Span, error) {
 	if err := checkTypeID(typeID); err != nil {
 		return Span{}, fmt.Errorf("encode a bucket span: %w", err)
 	}
@@ -291,11 +292,11 @@ func bucketSpan(prefix []byte, typeID uint64, start, end uint16) (Span, error) {
 // typeBucketSpan returns the span of keys that begin with prefix, the
 // 8-byte big-endian tenant type ID typeID, and a 2-byte big-endian bucket ID
 // in the half-open range [start, end).
-func typeBucketSpan(prefix []byte, typeID uint64, start, end uint16) (Span, error) {
+func typeBucketSpan(prefix []byte, typeID ids.TenantTypeID, start, end uint16) (Span, error) {
 	if err := checkTypeID(typeID); err != nil {
 		return Span{}, fmt.Errorf("encode a bucket span: %w", err)
 	}
-	return rangeSpan(binary.BigEndian.AppendUint64(prefix[:len(prefix):len(prefix)], typeID), start, end)
+	return rangeSpan(binary.BigEndian.AppendUint64(prefix[:len(prefix):len(prefix)], uint64(typeID)), start, end)
 }
 
 // rangeSpan returns the span of keys that begin with prefix followed by a

@@ -9,9 +9,11 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // A NAK or a DEFER with a delay makes the Consumer ready at once only when
@@ -26,7 +28,7 @@ func TestADelayedSettlementWakesTheConsumerOnlyAtTheShardCap(t *testing.T) {
 		for _, atCap := range []bool{true, false} {
 			t.Run(fmt.Sprintf("a %s at the cap %t", name, atCap), func(t *testing.T) {
 				c := testConsumer(10, 1)
-				c.AckWaitMicros = time.Hour.Microseconds()
+				c.AckWaitMicros = ids.DurationMicros(time.Hour.Microseconds())
 				e := newConsumerEnv(newTestSet().add(c))
 				e.a.streams.cons.maxShardInflight = shardCap
 				if !atCap {
@@ -50,17 +52,17 @@ func TestADelayedSettlementWakesTheConsumerOnlyAtTheShardCap(t *testing.T) {
 					t.Fatal(err)
 				}
 				ans := e.mustCommit(t, commitrequest.ConsumerSettle{
-					Stream: c.Stream, Consumer: c.ID, HasTenant: ds[0].HasTenant, TenantTypeID: ds[0].TenantTypeID, Tenant: ds[0].Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
-					Action: action, HasDelay: true, DelayMicros: delay.Microseconds(), LatestMicros: latestMicros,
+					Stream: c.Stream, Consumer: c.ID, Tenant: ds[0].Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+					Action: action, Delay: opt.Some[ids.DurationMicros](ids.DurationMicros(delay.Microseconds())), LatestMicros: latestMicros,
 				})
-				if want := e.clk.Now().Add(delay).UnixMicro(); !ans.HasNextDue || ans.NextDue != want {
-					t.Errorf("the answer of the settlement gives the next time %d (%t), want %d", ans.NextDue, ans.HasNextDue, want)
+				if want := e.clk.Now().Add(delay).UnixMicro(); !ans.NextDue.IsSome() || ans.NextDue != opt.Some(ids.EpochMicros(want)) {
+					t.Errorf("the answer of the settlement gives the next time %v (%t), want %d", ans.NextDue, ans.NextDue.IsSome(), want)
 				}
 				if got, want := e.ready[c.ID], map[bool]int{true: 1, false: 0}[atCap]; got != want {
 					t.Fatalf("the settlement made the Consumer ready %d times, want %d", got, want)
 				}
 				if atCap {
-					if got := e.deliver(t, c, 1); len(got) != 1 || got[0].Tenant != "b" {
+					if got := e.deliver(t, c, 1); len(got) != 1 || tenantID(got[0].Tenant) != "b" {
 						t.Errorf("after the settlement at the cap, the Consumer delivered %+v, want the event of the tenant b", got)
 					}
 				}
@@ -194,7 +196,7 @@ func TestTheDropOfAConsumerYieldsBetweenItsEntries(t *testing.T) {
 		inner = true
 		defer func() { inner = false }()
 		yields++
-		ans, err := e.a.Commit(ctx, Request{Snapshot: e.j.last, StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerDeliver{Stream: drop.Stream, Consumer: drop.ID, Max: 5}}, Catalog: e.a.catalog})
+		ans, err := e.a.Commit(ctx, Request{Snapshot: e.j.last, StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerDeliver{Stream: drop.Stream, Consumer: drop.ID, Max: 5}}, BaseCatalogVersion: ids.CatalogVersion(e.a.catalog)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -237,13 +239,13 @@ func TestTheOperationsOfAConsumerBetweenTheEntriesOfItsDropAbort(t *testing.T) {
 	}
 	d := ds[0]
 	ops := map[string]commitrequest.StreamOp{
-		"SEEK": seekOf(drop, d.Tenant, commitrequest.SeekEarliest, 0, 0),
-		"REDRIVE": commitrequest.ConsumerRedrive{Stream: drop.Stream, Consumer: drop.ID, HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, Tenant: d.Tenant,
+		"SEEK": seekOf(drop, tenantID(d.Tenant), commitrequest.SeekEarliest, 0, 0),
+		"REDRIVE": commitrequest.ConsumerRedrive{Stream: drop.Stream, Consumer: drop.ID, Tenant: d.Tenant,
 			Items: []commitrequest.DeadLetter{{EventID: d.EventID}}},
-		"DELETE FROM dead_letters()": commitrequest.ConsumerDeleteDLQ{Stream: drop.Stream, Consumer: drop.ID, HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, Tenant: d.Tenant,
+		"DELETE FROM dead_letters()": commitrequest.ConsumerDeleteDLQ{Stream: drop.Stream, Consumer: drop.ID, Tenant: d.Tenant,
 			Items: []commitrequest.DeadLetter{{EventID: d.EventID}}},
 		"INSERT INTO dead_letters()": commitrequest.ConsumerInsertDLQ{Stream: drop.Stream, Consumer: drop.ID, Reason: keyspace.DeadLetterMaxDeliver,
-			Event: logentry.StreamEvent{EventID: [16]byte{0x09, 15: 1}, HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, Tenant: d.Tenant, Payload: []byte("x")}},
+			Event: logentry.StreamEvent{EventID: [16]byte{0x09, 15: 1}, HasTenant: d.Tenant.HasTenant(), TenantTypeID: uint64(d.Tenant.TypeID()), Tenant: tenantID(d.Tenant), Payload: []byte("x")}},
 	}
 	checked, inner := map[string]bool{}, false
 	e.a.afterRetry = func(ctx context.Context) {
@@ -255,7 +257,7 @@ func TestTheOperationsOfAConsumerBetweenTheEntriesOfItsDropAbort(t *testing.T) {
 		for name, op := range ops {
 			for _, alone := range []bool{false, true} {
 				before := e.j.last
-				req := Request{Snapshot: e.j.last, StreamOps: []commitrequest.StreamOp{op}, Catalog: e.a.catalog}
+				req := Request{Snapshot: e.j.last, StreamOps: []commitrequest.StreamOp{op}, BaseCatalogVersion: ids.CatalogVersion(e.a.catalog)}
 				var ans Answer
 				var err error
 				if alone {
@@ -309,7 +311,7 @@ func TestADropOfAConsumerThatFailsBeforeItsEntryLeavesTheConsumerServing(t *test
 	span := keyspace.ConsumerStateGroupSpan(drop.ID)
 	_, err := e.a.Commit(t.Context(), Request{
 		Snapshot: e.j.last, Mutations: []logentry.Mutation{logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}},
-		ChangesCatalog: true, Catalog: e.a.catalog, CatalogVersion: e.a.catalog + 1,
+		ChangesCatalog: true, BaseCatalogVersion: ids.CatalogVersion(e.a.catalog), TargetCatalogVersion: opt.Some(ids.CatalogVersion(e.a.catalog + 1)),
 	})
 	e.a.afterRetry = nil
 	e.cs.readErr = nil

@@ -101,7 +101,7 @@ func (r *run) columnarScan(s *plan.Scan) bool {
 // table of s. A failure of the read reads the KV Store alone, whose read
 // gives the failure again.
 func (r *run) projected(col access.Columnar, s *plan.Scan) bool {
-	ok, err := col.Projected(uint64(s.Table.Def.ID))
+	ok, err := col.Projected(s.Table.Def.ID)
 	return ok && err == nil
 }
 

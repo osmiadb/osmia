@@ -6,6 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
@@ -51,7 +52,7 @@ func (n *Node) syncSchedules(ctx context.Context) error {
 // Shard sh whose next scheduled time came at the leader time now, as the
 // state v shows it, and that the pass did not fire. It reports false when
 // there is none.
-func (n *Node) scheduleTransition(ctx context.Context, sh *shardUnit, v *statemachine.View, now int64) (bool, error) {
+func (n *Node) scheduleTransition(ctx context.Context, sh *shardUnit, v *statemachine.View, now ids.EpochMicros) (bool, error) {
 	if sh != n.global {
 		return false, nil
 	}
@@ -86,21 +87,21 @@ func (n *Node) scheduleTransition(ctx context.Context, sh *shardUnit, v *statema
 // fireSchedule commits one ScheduleFire of the Schedule id on sh, and
 // finishes the work w: the pass fires a Schedule once. The next scheduled
 // time of the answer is pending for the pass.
-func (n *Node) fireSchedule(ctx context.Context, sh *shardUnit, id uint64, w passWork) error {
+func (n *Node) fireSchedule(ctx context.Context, sh *shardUnit, id ids.ObjectID, w passWork) error {
 	n.transitions.finish(w)
 	ans, err := n.consumerCommit(ctx, sh, commitrequest.ScheduleFire{Schedule: id})
 	if err != nil {
 		return err
 	}
-	if ans.HasNextDue {
-		n.transitions.pend(ans.NextDue)
+	if due, ok := ans.NextDue.Get(); ok {
+		n.transitions.pend(due)
 	}
 	return nil
 }
 
 // readScheduleState returns the state of the firing of the Schedule id in
 // v, or the zero state when it has none.
-func readScheduleState(v *statemachine.View, id uint64) (keyspace.ScheduleState, error) {
+func readScheduleState(v *statemachine.View, id ids.ObjectID) (keyspace.ScheduleState, error) {
 	value, found, err := v.Get(keyspace.ScheduleStateKey(id))
 	if err != nil || !found {
 		return keyspace.ScheduleState{}, err
@@ -119,5 +120,5 @@ func overdue(c adjudicator.Consumer, st keyspace.ScheduleState, now time.Time) t
 	if !ok {
 		return 0
 	}
-	return max(0, now.Sub(time.UnixMicro(next)))
+	return max(0, now.Sub(time.UnixMicro(int64(next))))
 }

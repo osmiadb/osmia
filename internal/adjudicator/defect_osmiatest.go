@@ -2,7 +2,10 @@
 
 package adjudicator
 
-import "github.com/osmiadb/osmia/internal/format/keyspace"
+import (
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+)
 
 // The breaks of the defect switches that take more than one line. The caller
 // checks the switch, and the release build has a stub of each function.
@@ -52,7 +55,7 @@ func (r *streamRun) redeliverAcked(c *runConsumer, t *runCTenant, b keyspace.Con
 // latest, count of them, as missed, with defectSkipsWhenBufferFull, when the
 // ticks that are not settled leave no room for a tick. fd is the firing of
 // the catalog.
-func (r *streamRun) skipWhenFull(id uint64, f *runFiring, fd ScheduleFiring, latest int64, count uint64) {
+func (r *streamRun) skipWhenFull(id ids.ObjectID, f *runFiring, fd ScheduleFiring, latest ids.EpochMicros, count uint64) {
 	r.skip(id, f, latest, count, 0)
 	r.putFiring(f)
 	r.leaveAfter(fd, latest)
@@ -65,9 +68,9 @@ const maxBacklogTicks = 100
 // overdueTicks returns the times of the firing fd after base up to latest,
 // at most maxBacklogTicks of them, as the ticks of one firing with
 // defectFiresOverdueBacklog.
-func overdueTicks(fd ScheduleFiring, base, latest int64) (times []int64) {
+func overdueTicks(fd ScheduleFiring, base, latest ids.EpochMicros) (times []ids.EpochMicros) {
 	for at := base; len(times) < maxBacklogTicks; {
-		next, ok := fd.Cron.Next(at)
+		next, ok := cronNext(fd.Cron, at)
 		if !ok || next > latest {
 			break
 		}
@@ -80,7 +83,7 @@ func overdueTicks(fd ScheduleFiring, base, latest int64) (times []int64) {
 // SCHEDULE or REDRIVE gave the Schedule sched, the last tick of its firing,
 // with defectRedriveOrManualBlocks. It returns false when the run does not
 // have what it needs.
-func (r *streamRun) blockingTick(sched uint64, id [16]byte, seq uint64) bool {
+func (r *streamRun) blockingTick(sched ids.ObjectID, id [16]byte, seq uint64) bool {
 	f, ok := r.firing(sched)
 	if !ok {
 		return false

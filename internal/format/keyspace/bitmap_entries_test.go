@@ -8,6 +8,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/internal/keyenc"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -68,7 +69,7 @@ func TestRowIDCounterAndMapKeyRoundTrips(t *testing.T) {
 				t.Fatalf("DecodeRowIdMapPrefix(span.Start) = %d, %v, %x, %v", pTable, pTenant, pRest, err)
 			}
 			for _, rid := range rowIDs {
-				k := key(keyspace.RowIdMapKey(11, tc.tenant, rid))
+				k := key(keyspace.RowIdMapKey(11, tc.tenant, ids.RowID(rid)))
 				if !s.Contains(k) || !g.Contains(k) {
 					t.Fatalf("RowIdMapKey(%d) outside span", rid)
 				}
@@ -77,7 +78,7 @@ func TestRowIDCounterAndMapKeyRoundTrips(t *testing.T) {
 				}
 				prev = k
 				gotTable, gotTenant, gotRowID, err := keyspace.DecodeRowIdMapKey(k, tc.tenant.TypeID())
-				if err != nil || gotTable != 11 || gotTenant != tc.tenant || gotRowID != rid {
+				if err != nil || gotTable != 11 || gotTenant != tc.tenant || gotRowID != ids.RowID(rid) {
 					t.Fatalf("DecodeRowIdMapKey(%d) = %d, %v, %d, %v", rid, gotTable, gotTenant, gotRowID, err)
 				}
 				pTable, pTenant, pRest, err = keyspace.DecodeRowIdMapPrefix(k, tc.tenant.TypeID())
@@ -110,12 +111,12 @@ func TestBitmapForwardAndReverseKeyRoundTrips(t *testing.T) {
 
 	// Verify chunk math helpers.
 	for _, rid := range []uint64{0, 1, 4095, 4096, 4097, 1<<32 + 1234, math.MaxUint64} {
-		cid := keyspace.BitmapChunkID(rid)
-		off := keyspace.BitmapChunkOffset(rid)
+		cid := keyspace.BitmapChunkID(ids.RowID(rid))
+		off := keyspace.BitmapChunkOffset(ids.RowID(rid))
 		if off >= keyspace.BitmapChunkBits {
 			t.Fatalf("BitmapChunkOffset(%d) = %d >= %d", rid, off, keyspace.BitmapChunkBits)
 		}
-		if got := keyspace.BitmapRowID(cid, off); got != rid {
+		if got := keyspace.BitmapRowID(cid, off); got != ids.RowID(rid) {
 			t.Fatalf("BitmapRowID(%d, %d) = %d, want %d", cid, off, got, rid)
 		}
 	}
@@ -169,7 +170,7 @@ func TestBitmapForwardAndReverseKeyRoundTrips(t *testing.T) {
 			for _, v := range vals {
 				valSpan := span(keyspace.BitmapForwardValueSpan(9, 3, tc.tenant, v))
 				for _, cid := range chunks {
-					k := key(keyspace.BitmapForwardKey(9, 3, tc.tenant, v, cid))
+					k := key(keyspace.BitmapForwardKey(9, 3, tc.tenant, v, ids.ChunkID(cid)))
 					if !fwdSpan.Contains(k) || !valSpan.Contains(k) || !idxSpan.Contains(k) {
 						t.Fatalf("forward key outside expected spans")
 					}
@@ -181,14 +182,14 @@ func TestBitmapForwardAndReverseKeyRoundTrips(t *testing.T) {
 					}
 					prev = k
 					gotTable, gotIdx, gotTenant, gotVal, gotCID, err := keyspace.DecodeBitmapForwardKey(k, tc.tenant.TypeID(), keyspace.StringKind)
-					if err != nil || gotTable != 9 || gotIdx != 3 || gotTenant != tc.tenant || gotVal != v || gotCID != cid {
+					if err != nil || gotTable != 9 || gotIdx != 3 || gotTenant != tc.tenant || gotVal != v || gotCID != ids.ChunkID(cid) {
 						t.Fatalf("DecodeBitmapForwardKey = %d, %d, %v, %v, %d, %v", gotTable, gotIdx, gotTenant, gotVal, gotCID, err)
 					}
 				}
 			}
 
 			for _, rid := range []uint64{1, 4096, math.MaxUint64} {
-				rk := key(keyspace.BitmapReverseKey(9, 3, tc.tenant, rid))
+				rk := key(keyspace.BitmapReverseKey(9, 3, tc.tenant, ids.RowID(rid)))
 				if !revSpan.Contains(rk) || !idxSpan.Contains(rk) {
 					t.Fatalf("reverse key outside expected spans")
 				}
@@ -200,7 +201,7 @@ func TestBitmapForwardAndReverseKeyRoundTrips(t *testing.T) {
 				}
 				prev = rk
 				gotTable, gotIdx, gotTenant, gotRID, err := keyspace.DecodeBitmapReverseKey(rk, tc.tenant.TypeID())
-				if err != nil || gotTable != 9 || gotIdx != 3 || gotTenant != tc.tenant || gotRID != rid {
+				if err != nil || gotTable != 9 || gotIdx != 3 || gotTenant != tc.tenant || gotRID != ids.RowID(rid) {
 					t.Fatalf("DecodeBitmapReverseKey = %d, %d, %v, %d, %v", gotTable, gotIdx, gotTenant, gotRID, err)
 				}
 			}
@@ -381,7 +382,7 @@ func TestMayBeBitmapForwardKey(t *testing.T) {
 	for i := range 40 {
 		tenants = append(tenants, keyspace.ForTenant(testTenantType, fmt.Sprintf("t%d", i)))
 	}
-	chunks := []uint64{0, 1, 0xf7, 0xf8, 4095, 1 << 40, keyspace.BitmapChunkID(math.MaxUint64)}
+	chunks := []uint64{0, 1, 0xf7, 0xf8, 4095, 1 << 40, uint64(keyspace.BitmapChunkID(math.MaxUint64))}
 	for range 3000 {
 		var val keyspace.BitmapValue
 		switch r.IntN(3) {
@@ -397,7 +398,7 @@ func TestMayBeBitmapForwardKey(t *testing.T) {
 			val = keyspace.BitmapOf(keyspace.String(string(b)))
 		}
 		tn := tenants[r.IntN(len(tenants))]
-		fwd := key(keyspace.BitmapForwardKey(r.Uint64N(300), r.Uint64N(300), tn, val, chunks[r.IntN(len(chunks))]))
+		fwd := key(keyspace.BitmapForwardKey(ids.ObjectID(r.Uint64N(300)), ids.IndexID(r.Uint64N(300)), tn, val, ids.ChunkID(chunks[r.IntN(len(chunks))])))
 		if !keyspace.MayBeBitmapForwardKey(fwd) {
 			t.Fatalf("MayBeBitmapForwardKey(%x) = false for a forward key", fwd)
 		}
@@ -413,7 +414,7 @@ func TestMayBeBitmapForwardKey(t *testing.T) {
 			continue
 		}
 		for _, row := range []uint64{0, 42, 0xf8, 4095, 1<<20 + 3, math.MaxUint64} {
-			notForward = append(notForward, key(keyspace.BitmapReverseKey(7, 2, tn, row)))
+			notForward = append(notForward, key(keyspace.BitmapReverseKey(7, 2, tn, ids.RowID(row))))
 		}
 	}
 	for _, k := range notForward {

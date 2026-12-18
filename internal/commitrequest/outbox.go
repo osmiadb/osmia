@@ -5,8 +5,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -107,7 +109,7 @@ func (e OutboxEmit) MaxWrites(src keyspace.Tenant) (int, error) {
 	pos := keyspace.OutboxPos{}
 	b.add(keyspace.OutboxPayloadKey(0, g, pos))
 	p := e.Payload
-	p.OriginShardID = strings.Repeat("s", maxShardIDBytes)
+	p.OriginShardID = ids.ShardID(strings.Repeat("s", maxShardIDBytes))
 	p.EmittedAtMicros = -1
 	// The request gets the catalog version of its build, which a statement
 	// does not know yet.
@@ -163,7 +165,7 @@ type OutboxEmit struct {
 	// Target is the object ID of the target, TargetKind its kind, and
 	// TargetSchema and TargetName its namespace and its name, which the
 	// system view and the logs of the outbox show.
-	Target                   uint64
+	Target                   ids.ObjectID
 	TargetKind               keyspace.OutboxTargetKind
 	TargetSchema, TargetName string
 	// Payload is the event, without its emitted_at and its shard ID, which
@@ -177,7 +179,7 @@ type OutboxEmit struct {
 // and its visible_at.
 type OutboxDeliverEvent struct {
 	Pos           keyspace.OutboxPos
-	OriginShardID string
+	OriginShardID ids.ShardID
 	Event         logentry.StreamEvent
 }
 
@@ -278,19 +280,17 @@ type OutboxDiscard struct {
 // OutboxDrop discards without delivery up to Max events of the outbox of
 // the shard for DROP OUTBOX: the events of the sender Tenant for FROM, or
 // the events for the receiver Tenant for TO (To is true), and only those
-// to the target Target when HasTarget is true. When HasCutoff is true, it
-// discards only the events at or before Cutoff: the events whose epoch of
+// to the target Target when it holds one. When Cutoff holds one, it
+// discards only the events at or before it: the events whose epoch of
 // the ShardMap is before Cutoff.Epoch, or is Cutoff.Epoch with an LSN at or
 // before Cutoff.LSN. The OutboxDiscarded of the Answer is the number of the
 // events that it discarded.
 type OutboxDrop struct {
-	To        bool
-	Tenant    keyspace.Tenant
-	HasTarget bool
-	Target    uint64
-	HasCutoff bool
-	Cutoff    keyspace.OutboxCutoff
-	Max       int
+	To     bool
+	Tenant keyspace.Tenant
+	Target opt.Val[ids.ObjectID]
+	Cutoff opt.Val[keyspace.OutboxCutoff]
+	Max    int
 }
 
 // OutboxRecordCutoff keeps on the receiver Dst of the shard the position up
@@ -299,8 +299,8 @@ type OutboxDrop struct {
 // does not move back: the later of the kept and the new position stays.
 type OutboxRecordCutoff struct {
 	Dst           keyspace.Tenant
-	Target        uint64
-	OriginShardID string
+	Target        ids.ObjectID
+	OriginShardID ids.ShardID
 	Cutoff        keyspace.OutboxCutoff
 }
 
@@ -338,7 +338,7 @@ const (
 // type, in the Streams and the Queues of those StreamPurgeTenant
 // operations, and in its outbox.
 type TenantPurge struct {
-	TenantTypeID   uint64
+	TenantTypeID   ids.TenantTypeID
 	Tenant         string
 	RequireDrained bool
 }

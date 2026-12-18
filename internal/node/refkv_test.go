@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -56,7 +57,7 @@ func globalProjection(n *Node) (map[string]string, refRoot, error) {
 	}
 	var total int64
 	err = catalog.Scan(v.Scan).SharedTables(func(id catalog.ObjectID) error {
-		for _, span := range sharedSpans(uint64(id)) {
+		for _, span := range sharedSpans(id) {
 			err := v.Scan(span.Start, span.End, func(key, value []byte) error {
 				total += int64(len(key) + len(value))
 				return put(key, value)
@@ -373,11 +374,11 @@ func oneShardTenants(t *testing.T, p *queryprocessor.Processor) (tenant.Key, ten
 			t.Fatal(err)
 		}
 		id, _ := tn.Get()
-		sid := shardmap.Default().ShardForTenant(tn.TypeID(), id)
-		if other, ok := first[sid]; ok && sid != DefaultShardID {
-			return other, tn, sid
+		sid := shardmap.Default().ShardForTenant(ids.TenantTypeID(tn.TypeID()), id)
+		if other, ok := first[string(sid)]; ok && sid != DefaultShardID {
+			return other, tn, string(sid)
 		}
-		first[sid] = tn
+		first[string(sid)] = tn
 	}
 	t.Fatal("found no two tenants of one shard")
 	return tenant.Key{}, tenant.Key{}, ""
@@ -420,7 +421,7 @@ func TestTenantSnapshotsWaitForTheRefTicketsOfTheirTenantOnly(t *testing.T) {
 				})
 			},
 		}
-		adj := n.byID[shard].adj.Load()
+		adj := n.byID[ids.ShardID(shard)].adj.Load()
 		gen := adj.AcquireRefTicket(refTenantOf(ta))
 		done := make(chan struct{}, len(reads))
 		calls := testworkers.Start(len(reads), func(i int) error {
@@ -469,7 +470,7 @@ func TestACrossTenantQueryWaitsForTheRefTicketsOfEveryTenant(t *testing.T) {
 		}
 		ta, _, shard := oneShardTenants(t, p)
 		mustRun(t, p, tenant.Key{}, "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING", "CREATE TABLE items (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)")
-		adj := n.byID[shard].adj.Load()
+		adj := n.byID[ids.ShardID(shard)].adj.Load()
 		gen := adj.AcquireRefTicket(refTenantOf(ta))
 		done := make(chan struct{}, 1)
 		calls := testworkers.Start(1, func(int) error {
@@ -493,7 +494,7 @@ func TestACrossTenantQueryWaitsForTheRefTicketsOfEveryTenant(t *testing.T) {
 // refTenantOf returns the tenant of the keys of tn.
 func refTenantOf(tn tenant.Key) keyspace.Tenant {
 	id, _ := tn.Get()
-	return keyspace.ForTenant(tn.TypeID(), id)
+	return keyspace.ForTenant(ids.TenantTypeID(tn.TypeID()), id)
 }
 
 // An interactive Transaction of a tenant reads the SHARED tables at its
@@ -508,7 +509,7 @@ func TestALazyTransactionChecksEachSharedTableAtItsFirstRead(t *testing.T) {
 		"CREATE TABLE tiers (id INT64, name STRING, PRIMARY KEY (id)) SHARED",
 		"CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING", "CREATE TABLE items (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)")
 	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, lim) VALUES (1, 10)", "INSERT INTO tiers (id, name) VALUES (1, 'gold')")
-	proc := n.byID[shardA].proc
+	proc := n.byID[ids.ShardID(shardA)].proc
 	read := func(it *queryprocessor.Interactive, sql string) (int64, error) {
 		res, err := it.Execute(queryprocessor.Step{SQL: sql})
 		if err != nil {
@@ -597,7 +598,7 @@ func TestARunAloneWhoseSharedReadsConflictEndsTheRun(t *testing.T) {
 	ta, _, shardA, _ := distinctShardTenants(t, p)
 	mustRun(t, p, tenant.Key{}, "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING", "CREATE TABLE items (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)")
 	mustRun(t, p, ta, "INSERT INTO items (id) VALUES (1)")
-	sh := n.byID[shardA]
+	sh := n.byID[ids.ShardID(shardA)]
 	a := shardAdjudicator{termAdjudicator{n: n, sh: sh}}
 	alone, err := a.Alone(t.Context())
 	if err != nil {
@@ -606,13 +607,13 @@ func TestARunAloneWhoseSharedReadsConflictEndsTheRun(t *testing.T) {
 	n.ref.history.ResetFloor(n.ref.publishedLSN() + 1)
 	key := []byte("node test key")
 	ans, err := alone.Commit(t.Context(), commitrequest.Request{
-		Tenant:         refTenantOf(ta),
-		Snapshot:       alone.LSN(),
-		Writes:         []commitrequest.Range{commitrequest.Point(key)},
-		Mutations:      []logentry.Mutation{logentry.TablePut{Key: key, Value: []byte("x")}},
-		Catalog:        sh.catalogVersion(),
-		SharedSnapshot: n.ref.publishedLSN(),
-		SharedReads:    []commitrequest.Range{{Lower: []byte{0}, Upper: []byte{0xff}}},
+		Tenant:             refTenantOf(ta),
+		Snapshot:           alone.LSN(),
+		Writes:             []commitrequest.Range{commitrequest.Point(key)},
+		Mutations:          []logentry.Mutation{logentry.TablePut{Key: key, Value: []byte("x")}},
+		BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
+		SharedSnapshot:     n.ref.publishedLSN(),
+		SharedReads:        []commitrequest.Range{{Lower: []byte{0}, Upper: []byte{0xff}}},
 	})
 	n.ref.history.ResetFloor(n.ref.publishedLSN())
 	if err != nil || ans.Kind != commitrequest.Aborted || ans.Reason != commitrequest.BeforeFloor || !ans.SharedConflict {
@@ -660,15 +661,15 @@ func testRunAloneCatchesUp(t *testing.T, local bool) {
 	ta, _, shardA, _ := distinctShardTenants(t, p)
 	mustRun(t, p, tenant.Key{}, "CREATE TABLE plans (id INT64, lim INT64, PRIMARY KEY (id)) SHARED", "INSERT INTO plans (id, lim) VALUES (0, 10)")
 	synctest.Wait()
-	sh := n.byID[shardA]
+	sh := n.byID[ids.ShardID(shardA)]
 	a := shardAdjudicator{termAdjudicator{n: n, sh: sh}}
 	write := func(key string) commitrequest.Request {
 		return commitrequest.Request{
-			Tenant:    refTenantOf(ta),
-			Snapshot:  sh.log.CommittedLSN(),
-			Writes:    []commitrequest.Range{commitrequest.Point([]byte(key))},
-			Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte(key), Value: []byte("x")}},
-			Catalog:   sh.catalogVersion(),
+			Tenant:             refTenantOf(ta),
+			Snapshot:           sh.log.CommittedLSN(),
+			Writes:             []commitrequest.Range{commitrequest.Point([]byte(key))},
+			Mutations:          []logentry.Mutation{logentry.TablePut{Key: []byte(key), Value: []byte("x")}},
+			BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
 		}
 	}
 	// The run pins its snapshot of the projection. The first write of plans
@@ -771,7 +772,7 @@ func TestACommitWithSharedReadsStaysInTheTermOfItsTicket(t *testing.T) {
 		ta, _, shardA, _ := distinctShardTenants(t, p)
 		mustRun(t, p, tenant.Key{}, "CREATE TABLE plans (id INT64, lim INT64, PRIMARY KEY (id)) SHARED")
 		synctest.Wait()
-		sh := n.byID[shardA]
+		sh := n.byID[ids.ShardID(shardA)]
 		views := sh.machine.Views()
 		ended := adjudicator.Start(adjudicator.Config{
 			Journal: closedJournal{}, Closed: journal.ErrClosed, Clock: clock.Real{}, Floor: sh.log.CommittedLSN(), CatalogVersion: sh.catalogVersion(),
@@ -793,13 +794,13 @@ func TestACommitWithSharedReadsStaysInTheTermOfItsTicket(t *testing.T) {
 		done := make(chan result, 1)
 		commit := testworkers.Start(1, func(int) error {
 			ans, err := shardAdjudicator{termAdjudicator{n: n, sh: sh}}.Commit(t.Context(), commitrequest.Request{
-				Tenant:         refTenantOf(ta),
-				Snapshot:       snapshot,
-				Writes:         []commitrequest.Range{commitrequest.Point(key)},
-				Mutations:      []logentry.Mutation{logentry.TablePut{Key: key, Value: []byte("x")}},
-				Catalog:        sh.catalogVersion(),
-				SharedSnapshot: sharedSnapshot,
-				SharedReads:    []commitrequest.Range{commitrequest.Point([]byte("node test shared key"))},
+				Tenant:             refTenantOf(ta),
+				Snapshot:           snapshot,
+				Writes:             []commitrequest.Range{commitrequest.Point(key)},
+				Mutations:          []logentry.Mutation{logentry.TablePut{Key: key, Value: []byte("x")}},
+				BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
+				SharedSnapshot:     sharedSnapshot,
+				SharedReads:        []commitrequest.Range{commitrequest.Point([]byte("node test shared key"))},
 			})
 			done <- result{ans, err}
 			return nil

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/internal/keyenc"
@@ -39,12 +40,12 @@ func TestColumnarKeysHaveTheBytesOfTheirParts(t *testing.T) {
 func TestColumnarPartKeyRoundTrips(t *testing.T) {
 	for _, id := range []uint64{0, 1, 0xf7, 0xf8, math.MaxUint64} {
 		digest := sha256.Sum256(binary.BigEndian.AppendUint64(nil, id))
-		key := keyspace.ColumnarPartKey(id, digest)
+		key := keyspace.ColumnarPartKey(ids.ObjectID(id), digest)
 		gotID, gotDigest, err := keyspace.DecodeColumnarPartKey(key)
-		if err != nil || gotID != id || gotDigest != digest {
+		if err != nil || gotID != ids.ObjectID(id) || gotDigest != digest {
 			t.Errorf("DecodeColumnarPartKey(ColumnarPartKey(%d, %x)) = %d, %x, %v", id, digest, gotID, gotDigest, err)
 		}
-		if !keyspace.ColumnarPartGroupSpan(id).Contains(key) {
+		if !keyspace.ColumnarPartGroupSpan(ids.ObjectID(id)).Contains(key) {
 			t.Errorf("the range of the parts of the table %d does not hold the key %x", id, key)
 		}
 		if kind, gid, ok := keyspace.GroupID(key); kind != keys.ColumnarPart || gid != id || !ok {
@@ -77,9 +78,9 @@ func TestColumnarWatermarkAndMarkKeysRoundTrip(t *testing.T) {
 		}
 		for _, rowID := range []uint64{1, bitmap.ChunkBits - 1, bitmap.ChunkBits, math.MaxUint64} {
 			chunkID := rowID >> bitmap.ChunkShift
-			m := must[[]byte](t)(keyspace.ColumnarMarkKey(9, tn, chunkID))
+			m := must[[]byte](t)(keyspace.ColumnarMarkKey(9, tn, ids.ChunkID(chunkID)))
 			id, got, gotChunk, err := keyspace.DecodeColumnarMarkKey(m, typeID)
-			if err != nil || id != 9 || got != tn || gotChunk != chunkID {
+			if err != nil || id != 9 || got != tn || gotChunk != ids.ChunkID(chunkID) {
 				t.Errorf("DecodeColumnarMarkKey = %d, %v, %d, %v, want 9, %v, %d", id, got, gotChunk, err, tn, chunkID)
 			}
 			span := must[keyspace.Span](t)(keyspace.ColumnarMarkSpan(9, tn.Scope()))
@@ -117,9 +118,9 @@ func TestColumnarMarkValueRoundTrips(t *testing.T) {
 			}
 		}
 		at := r.Int64() - math.MaxInt64/2
-		val := keyspace.EncodeColumnarMarkValue(at, c)
+		val := keyspace.EncodeColumnarMarkValue(ids.EpochMicros(at), c)
 		gotAt, got, err := keyspace.DecodeColumnarMarkValue(val)
-		if err != nil || gotAt != at || got != c {
+		if err != nil || gotAt != ids.EpochMicros(at) || got != c {
 			t.Fatalf("DecodeColumnarMarkValue(EncodeColumnarMarkValue(%d, chunk)) = %d, %v", at, gotAt, err)
 		}
 		chunkID := r.Uint64N(1 << 40)

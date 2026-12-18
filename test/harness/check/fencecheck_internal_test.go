@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -35,7 +36,7 @@ const (
 
 // checkFenceFixture runs the checks of the transactions on the operations
 // ops and the commits of the fixture fence_tenant, and returns the checker.
-func checkFenceFixture(t *testing.T, ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]string) *TxChecker {
+func checkFenceFixture(t *testing.T, ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID) *TxChecker {
 	t.Helper()
 	c, err := CheckRunTransactions(ops, commits, shardOf, nil)
 	if err != nil {

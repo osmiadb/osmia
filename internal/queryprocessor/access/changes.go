@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -194,12 +195,12 @@ func (cw *changeWriter) remove(c Change, pc preparedChange) error {
 	if !cw.ids || c.Old == nil {
 		return nil
 	}
-	tableID := uint64(cw.t.Def.ID)
+	tableID := cw.t.Def.ID
 	oldID := c.Old.rowID
-	chunkID := keyspace.BitmapChunkID(oldID)
-	offset := keyspace.BitmapChunkOffset(oldID)
+	chunkID := keyspace.BitmapChunkID(ids.RowID(oldID))
+	offset := keyspace.BitmapChunkOffset(ids.RowID(oldID))
 	if c.New == nil || !pc.sameTen {
-		mapKey, err := keyspace.RowIdMapKey(tableID, pc.oldKt, oldID)
+		mapKey, err := keyspace.RowIdMapKey(tableID, pc.oldKt, ids.RowID(oldID))
 		if err != nil {
 			return err
 		}
@@ -208,7 +209,7 @@ func (cw *changeWriter) remove(c Change, pc preparedChange) error {
 			return err
 		}
 		for j, spec := range cw.specs {
-			revKey, err := keyspace.BitmapReverseKey(tableID, spec.id, pc.oldKt, oldID)
+			revKey, err := keyspace.BitmapReverseKey(tableID, spec.id, pc.oldKt, ids.RowID(oldID))
 			if err != nil {
 				return err
 			}
@@ -219,7 +220,7 @@ func (cw *changeWriter) remove(c Change, pc preparedChange) error {
 			if c.New != nil && cw.keepOnUpdate {
 				continue
 			}
-			if err := cw.editBits(spec, pc.oldKt, pc.oldEnc[j].fwdVals, chunkID, offset, false); err != nil {
+			if err := cw.editBits(spec, pc.oldKt, pc.oldEnc[j].fwdVals, uint64(chunkID), offset, false); err != nil {
 				return err
 			}
 		}
@@ -233,7 +234,7 @@ func (cw *changeWriter) remove(c Change, pc preparedChange) error {
 		if bytes.Equal(pc.oldEnc[j].revVal, pc.newEnc[j].revVal) {
 			continue
 		}
-		if err := cw.editBits(spec, pc.oldKt, diffSortedBytes(pc.oldEnc[j].fwdVals, pc.newEnc[j].fwdVals), chunkID, offset, false); err != nil {
+		if err := cw.editBits(spec, pc.oldKt, diffSortedBytes(pc.oldEnc[j].fwdVals, pc.newEnc[j].fwdVals), uint64(chunkID), offset, false); err != nil {
 			return err
 		}
 	}
@@ -272,7 +273,7 @@ func (cw *changeWriter) sized(c Change, pc preparedChange, which string, held he
 	for j, spec := range cw.specs {
 		vals, _ := cw.setBits(c, pc, j)
 		for _, encVal := range vals {
-			fwdKey, err := keyspace.BitmapForwardKeyEncoded(uint64(cw.t.Def.ID), spec.id, pc.newKt, encVal, lastBitmapChunk)
+			fwdKey, err := keyspace.BitmapForwardKeyEncoded(cw.t.Def.ID, spec.id, pc.newKt, encVal, lastBitmapChunk)
 			if err != nil {
 				return nil, err
 			}
@@ -330,11 +331,11 @@ func (cw *changeWriter) add(c Change, pc preparedChange, ec []entryChange, writt
 // addRowID writes the row ID map, the bits, and the reverse entries that
 // the change c gives its new row with the row ID rowID.
 func (cw *changeWriter) addRowID(c Change, pc preparedChange, rowID uint64) error {
-	tableID := uint64(cw.t.Def.ID)
+	tableID := cw.t.Def.ID
 	// The row ID map changes for an INSERT, a move to another tenant, and
 	// a change of the primary key. An UPDATE that keeps the key keeps it.
 	if c.Old == nil || !pc.sameTen || c.moves() {
-		mapKey, err := keyspace.RowIdMapKey(tableID, pc.newKt, rowID)
+		mapKey, err := keyspace.RowIdMapKey(tableID, pc.newKt, ids.RowID(rowID))
 		if err != nil {
 			return err
 		}
@@ -343,15 +344,15 @@ func (cw *changeWriter) addRowID(c Change, pc preparedChange, rowID uint64) erro
 			return err
 		}
 	}
-	chunkID := keyspace.BitmapChunkID(rowID)
-	offset := keyspace.BitmapChunkOffset(rowID)
+	chunkID := keyspace.BitmapChunkID(ids.RowID(rowID))
+	offset := keyspace.BitmapChunkOffset(ids.RowID(rowID))
 	for j, spec := range cw.specs {
 		toSet, writeRev := cw.setBits(c, pc, j)
-		if err := cw.editBits(spec, pc.newKt, toSet, chunkID, offset, true); err != nil {
+		if err := cw.editBits(spec, pc.newKt, toSet, uint64(chunkID), offset, true); err != nil {
 			return err
 		}
 		if writeRev {
-			revKey, err := keyspace.BitmapReverseKey(tableID, spec.id, pc.newKt, rowID)
+			revKey, err := keyspace.BitmapReverseKey(tableID, spec.id, pc.newKt, ids.RowID(rowID))
 			if err != nil {
 				return err
 			}
@@ -367,9 +368,9 @@ func (cw *changeWriter) addRowID(c Change, pc preparedChange, rowID uint64) erro
 // editBits sets or clears the bit at offset in the forward chunk chunkID of
 // each encoded value of vals of the index spec, of the tenant part kt.
 func (cw *changeWriter) editBits(spec bitmapIndexSpec, kt keyspace.Tenant, vals [][]byte, chunkID uint64, offset uint16, set bool) error {
-	tableID := uint64(cw.t.Def.ID)
+	tableID := cw.t.Def.ID
 	for _, encVal := range vals {
-		fwdKey, err := keyspace.BitmapForwardKeyEncoded(tableID, spec.id, kt, encVal, chunkID)
+		fwdKey, err := keyspace.BitmapForwardKeyEncoded(tableID, spec.id, kt, encVal, ids.ChunkID(chunkID))
 		if err != nil {
 			return err
 		}

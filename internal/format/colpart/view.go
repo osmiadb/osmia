@@ -1,13 +1,18 @@
 package colpart
 
-import "crypto/sha256"
+import (
+	"crypto/sha256"
+
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/opt"
+)
 
 // Snapshot is the set of the .cpart files of a shard at one point of its
 // state. The files of a Snapshot stay on the disk until Close, also when the
 // shard replaces or deletes them.
 type Snapshot interface {
 	// TableProjection returns the .cpart files of the table tableID.
-	TableProjection(tableID uint64) TableProjection
+	TableProjection(tableID ids.ObjectID) TableProjection
 	// Close releases the files.
 	Close()
 }
@@ -31,7 +36,7 @@ type PartView interface {
 	Tenants(rg int) []TenantSpan
 	// ZoneMap returns the range of the values of the column colID in the
 	// Row Group rg. ok is false when the file has no values of the column.
-	ZoneMap(rg int, colID uint64) (zm ZoneMap, ok bool)
+	ZoneMap(rg int, colID ids.ColumnID) (zm ZoneMap, ok bool)
 	// RowGroup opens the Row Group rg for a read.
 	RowGroup(rg int) (RowGroupReader, error)
 }
@@ -45,8 +50,8 @@ type TenantSpan struct {
 	EncTenant []byte
 	StartRow  uint32
 	RowCount  uint32
-	MinRowID  uint64
-	MaxRowID  uint64
+	MinRowID  ids.RowID
+	MaxRowID  ids.RowID
 }
 
 // ZoneMap is the range of the values of one column in a Row Group. Min and
@@ -54,15 +59,21 @@ type TenantSpan struct {
 // Int64Bound and the other Bound functions encode them. A long value is cut,
 // and the cut Min and Max still hold every value between them.
 type ZoneMap struct {
-	// HasMinMax is false when each value of the column is NULL. A STRING
-	// value that the projection does not hold still counts in Min and Max.
-	HasMinMax bool
-	Min, Max  []byte
+	// MinMax is the range of the values that are not NULL. It holds none
+	// when each value of the column is NULL. A STRING value that the
+	// projection does not hold still counts in it.
+	MinMax opt.Val[ZoneRange]
 	// NullCount is the number of rows whose value is NULL.
 	NullCount uint32
 	// OversizedCount is the number of rows whose STRING value the
 	// projection does not hold.
 	OversizedCount uint32
+}
+
+// ZoneRange is the lowest value Min and the highest value Max of a column
+// in a Row Group, encoded as ZoneMap says.
+type ZoneRange struct {
+	Min, Max []byte
 }
 
 // RowGroupReader reads the rows of one Row Group.
@@ -75,7 +86,7 @@ type RowGroupReader interface {
 	// values that sys does not name stay empty. A column of cols that the
 	// file has no values of gets a Vec of KindInvalid: the caller knows the
 	// value of a column that was added after the file was written.
-	Read(dst *ColBatch, start, n int, cols []uint64, sys Sys) error
+	Read(dst *ColBatch, start, n int, cols []ids.ColumnID, sys Sys) error
 }
 
 // Sys is a set of the system values of the rows of a batch: the values of

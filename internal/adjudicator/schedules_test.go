@@ -6,8 +6,10 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/cron"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // scheduleStart is the anchor of the Schedules of the tests: the time of
@@ -23,10 +25,10 @@ func testSchedule(t *testing.T, id uint64, expr string, maxSize uint64) Consumer
 		t.Fatal(err)
 	}
 	return Consumer{
-		ID: id, Stream: logentry.StreamID(id), Start: ConsumerStartLatest, IsQueue: true, Name: "public.tick",
-		Limits:      commitrequest.StreamLimits{HasMaxSize: true, MaxSize: maxSize, IsQueue: true, IsSchedule: true},
-		MaxInflight: 4, AckWaitMicros: time.Hour.Microseconds(), MaxDeliver: 5, MaxDefer: 3, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 8_000_000,
-		Firing: ScheduleFiring{Cron: rule, AnchorMicros: scheduleStart.UnixMicro()},
+		ID: ids.ObjectID(id), Stream: logentry.StreamID(id), Start: ConsumerStartLatest, IsQueue: true, Name: "public.tick",
+		Limits:      commitrequest.StreamLimits{MaxSize: opt.Some[uint64](maxSize), IsQueue: true, IsSchedule: true},
+		MaxInflight: 4, AckWaitMicros: ids.DurationMicros(time.Hour.Microseconds()), MaxDeliver: 5, MaxDefer: 3, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 8_000_000,
+		Firing: ScheduleFiring{Cron: rule, AnchorMicros: ids.EpochMicros(scheduleStart.UnixMicro())},
 	}
 }
 
@@ -108,7 +110,7 @@ func schedMicros(d time.Duration) int64 { return scheduleStart.Add(d).UnixMicro(
 // of the last skipped time, and the wait.
 func wantFiring(t *testing.T, st keyspace.ScheduleState, last int64, missed, stillRunning uint64, reason keyspace.ScheduleSkipReason, blocked keyspace.ScheduleBlockedReason) {
 	t.Helper()
-	if !st.HasLastScheduled || st.LastScheduledMicros != last || st.SkippedMissedCount != missed || st.SkippedStillRunningCount != stillRunning ||
+	if !st.HasLastScheduled || st.LastScheduledMicros != ids.EpochMicros(last) || st.SkippedMissedCount != missed || st.SkippedStillRunningCount != stillRunning ||
 		st.LastSkipReason != reason || st.BlockedReason != blocked {
 		t.Fatalf("the state of the firing is %+v, want the last time %d, %d missed and %d still running, the reason %d, and the wait %d",
 			st, last, missed, stillRunning, reason, blocked)
@@ -124,12 +126,12 @@ func TestAFiringAddsOneTickForTheLatestTime(t *testing.T) {
 	s := testSchedule(t, 7, "* * * * *", 1<<20)
 	e, m := scheduleEnv(t, s)
 	e.at(30 * time.Second)
-	if ans := e.fire(t, s); ans.LSN != 0 || !ans.HasNextDue || ans.NextDue != schedMicros(time.Minute) {
+	if ans := e.fire(t, s); ans.LSN != 0 || !ans.NextDue.IsSome() || ans.NextDue != opt.Some(ids.EpochMicros(schedMicros(time.Minute))) {
 		t.Fatalf("a firing before the first time = %+v, want no entry and the next time %d", ans, schedMicros(time.Minute))
 	}
 	e.at(3*time.Minute + 10*time.Second)
 	ans := e.fire(t, s)
-	if len(ans.Emits) != 1 || !ans.HasNextDue || ans.NextDue != schedMicros(4*time.Minute) {
+	if len(ans.Emits) != 1 || !ans.NextDue.IsSome() || ans.NextDue != opt.Some(ids.EpochMicros(schedMicros(4*time.Minute))) {
 		t.Fatalf("the firing after three times = %+v, want one tick and the next time %d", ans, schedMicros(4*time.Minute))
 	}
 	ticks := e.ticksOf(t, s)
@@ -142,13 +144,13 @@ func TestAFiringAddsOneTickForTheLatestTime(t *testing.T) {
 	if !st.HasLastAutoTick || st.LastAutoTickID != ticks[0].EventID || st.LastAutoTickSeq != ticks[0].Seq {
 		t.Fatalf("the state of the firing has the last tick %v %x %d, want the tick %x %d", st.HasLastAutoTick, st.LastAutoTickID, st.LastAutoTickSeq, ticks[0].EventID, ticks[0].Seq)
 	}
-	if got := m.emittedInto(s.ID); got != 1 {
+	if got := m.emittedInto(uint64(s.ID)); got != 1 {
 		t.Fatalf("the metrics count %d ticks, want 1", got)
 	}
-	if got := m.skippedOf(s.ID); got != (ScheduleSkips{Missed: 2}) {
+	if got := m.skippedOf(uint64(s.ID)); got != (ScheduleSkips{Missed: 2}) {
 		t.Fatalf("the metrics count the skipped times %+v, want 2 missed", got)
 	}
-	if ans := e.fire(t, s); ans.LSN != 0 || len(ans.Emits) != 0 || ans.NextDue != schedMicros(4*time.Minute) {
+	if ans := e.fire(t, s); ans.LSN != 0 || len(ans.Emits) != 0 || ans.NextDue != opt.Some(ids.EpochMicros(schedMicros(4*time.Minute))) {
 		t.Fatalf("a second firing at the same time = %+v, want no entry", ans)
 	}
 	e.checkConsumer(t, s)
@@ -168,12 +170,12 @@ func TestAFiringSkipsWhileItsTickIsNotSettled(t *testing.T) {
 		t.Fatalf("the delivery gave %d ticks, want 1", len(ds))
 	}
 	e.at(3*time.Minute + time.Second)
-	if ans := e.fire(t, s); len(ans.Emits) != 0 || ans.NextDue != schedMicros(4*time.Minute) {
+	if ans := e.fire(t, s); len(ans.Emits) != 0 || ans.NextDue != opt.Some(ids.EpochMicros(schedMicros(4*time.Minute))) {
 		t.Fatalf("a firing while the tick is in delivery = %+v, want no tick and the next time %d", ans, schedMicros(4*time.Minute))
 	}
 	st := e.firingOf(t, s)
 	wantFiring(t, st, schedMicros(3*time.Minute), 1, 1, keyspace.SkipStillRunning, keyspace.BlockedNone)
-	if got := m.skippedOf(s.ID); got != (ScheduleSkips{Missed: 1, StillRunning: 1}) {
+	if got := m.skippedOf(uint64(s.ID)); got != (ScheduleSkips{Missed: 1, StillRunning: 1}) {
 		t.Fatalf("the metrics count the skipped times %+v, want 1 missed and 1 still running", got)
 	}
 	r, err := keyspace.DecodeReceipt(ds[0].Receipt)
@@ -233,7 +235,7 @@ func TestAFiringWaitsForRoom(t *testing.T) {
 	e.mustCommit(t, e.manual(s), e.manual(s))
 	e.at(time.Minute)
 	ans := e.fire(t, s)
-	if len(ans.Emits) != 0 || ans.LSN == 0 || ans.HasNextDue {
+	if len(ans.Emits) != 0 || ans.LSN == 0 || ans.NextDue.IsSome() {
 		t.Fatalf("the firing with no room = %+v, want an entry with no tick and no next time", ans)
 	}
 	st := e.firingOf(t, s)
@@ -262,10 +264,10 @@ func TestAPausedScheduleDoesNotFire(t *testing.T) {
 	s.Firing.Paused = true
 	e, _ := scheduleEnv(t, s)
 	e.at(5 * time.Minute)
-	if ans := e.fire(t, s); ans.LSN != 0 || ans.HasNextDue {
+	if ans := e.fire(t, s); ans.LSN != 0 || ans.NextDue.IsSome() {
 		t.Fatalf("the firing of a paused schedule = %+v, want nothing", ans)
 	}
-	if ans := e.mustCommit(t, commitrequest.ScheduleFire{Schedule: 99}); ans.LSN != 0 || ans.HasNextDue {
+	if ans := e.mustCommit(t, commitrequest.ScheduleFire{Schedule: 99}); ans.LSN != 0 || ans.NextDue.IsSome() {
 		t.Fatalf("the firing of a schedule that the catalog does not have = %+v, want nothing", ans)
 	}
 	if got := e.ticksOf(t, s); len(got) != 0 {
@@ -278,10 +280,10 @@ func TestAPausedScheduleDoesNotFire(t *testing.T) {
 func (e *consumerEnv) liquidate(t *testing.T, s Consumer, expr string, up int64) {
 	t.Helper()
 	version := e.a.catalog + 1
-	op := commitrequest.ScheduleLiquidate{Schedule: s.ID, OldCron: expr, OldTimeZone: "UTC", OldAnchorMicros: s.Firing.AnchorMicros, UpToMicros: up}
+	op := commitrequest.ScheduleLiquidate{Schedule: s.ID, OldCron: expr, OldTimeZone: "UTC", OldAnchorMicros: s.Firing.AnchorMicros, UpToMicros: ids.EpochMicros(up)}
 	ans, err := e.a.Commit(t.Context(), Request{
 		Snapshot: e.j.last, Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte("catalog"), Value: []byte{byte(version)}}},
-		StreamOps: []commitrequest.StreamOp{op}, ChangesCatalog: true, Catalog: e.a.catalog, CatalogVersion: version,
+		StreamOps: []commitrequest.StreamOp{op}, ChangesCatalog: true, BaseCatalogVersion: ids.CatalogVersion(e.a.catalog), TargetCatalogVersion: opt.Some(ids.CatalogVersion(version)),
 	})
 	if err != nil || ans.Kind != Committed {
 		t.Fatalf("the change of the catalog with a liquidation = %+v, %v", ans, err)
@@ -309,7 +311,7 @@ func TestALiquidationCountsTheTimesOfTheOldRule(t *testing.T) {
 	e.at(6*time.Minute + time.Second)
 	e.liquidate(t, s, "* * * * *", schedMicros(6*time.Minute+time.Second))
 	wantFiring(t, e.firingOf(t, s), schedMicros(6*time.Minute), 4, 1, keyspace.SkipMissed, keyspace.BlockedNone)
-	if got := m.skippedOf(s.ID); got != (ScheduleSkips{Missed: 4, StillRunning: 1}) {
+	if got := m.skippedOf(uint64(s.ID)); got != (ScheduleSkips{Missed: 4, StillRunning: 1}) {
 		t.Fatalf("the metrics count the skipped times %+v, want 4 missed and 1 still running", got)
 	}
 	last := e.j.last

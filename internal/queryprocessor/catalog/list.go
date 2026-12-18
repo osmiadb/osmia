@@ -23,7 +23,7 @@ type Scan func(lower, upper []byte, fn func(key, value []byte) error) error
 // The names of the namespaces are in NoNamespace. Names stops at the first
 // error of fn, and returns it.
 func (s Scan) Names(ns ObjectID, fn func(name string, target NameTarget) error) error {
-	span := keyspace.NameGroupSpan(uint64(ns))
+	span := keyspace.NameGroupSpan(ns)
 	return s(span.Start, span.End, func(key, value []byte) error {
 		_, name, err := DecodeNameKey(key)
 		if err != nil {

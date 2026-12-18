@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 )
 
 // The background work of the node runs as tasks of the executor of its
@@ -76,7 +77,7 @@ type shardPass struct {
 	done    map[passWork]bool
 	retry   bool
 	started time.Time
-	pending int64
+	pending ids.EpochMicros
 	// again is true after a pass failed, until the next pass starts.
 	// waitAt is the time in microseconds since the Unix epoch for which
 	// the task waits, or math.MinInt64 while a step runs a pass: a
@@ -89,7 +90,7 @@ type shardPass struct {
 // shard: the kind of the operation, and the ID of the object.
 type passWork struct {
 	kind passKind
-	id   uint64
+	id   ids.ObjectID
 }
 
 // passKind is the kind of the operation of a passWork.
@@ -146,14 +147,14 @@ func (p *shardPass) woken() bool { return p.again || p.wakes.Load() != p.seen }
 
 // waitUntil records that the task waits until at, in microseconds since
 // the Unix epoch.
-func (p *shardPass) waitUntil(at int64) { p.waitAt.Store(at) }
+func (p *shardPass) waitUntil(at ids.EpochMicros) { p.waitAt.Store(int64(at)) }
 
 // wakeBefore wakes the task when it waits for a time after at, in
 // microseconds since the Unix epoch, so that its next step sees the
 // earlier time. A step that runs a pass reads the times of the shards
 // after it publishes the time of its wait, and needs no wake.
-func (p *shardPass) wakeBefore(at int64) {
-	if t := p.task.Load(); t != nil && at < p.waitAt.Load() {
+func (p *shardPass) wakeBefore(at ids.EpochMicros) {
+	if t := p.task.Load(); t != nil && int64(at) < p.waitAt.Load() {
 		t.Wake()
 	}
 }
@@ -170,7 +171,7 @@ func (p *shardPass) finish(w passWork) { p.done[w] = true }
 
 // pend records that a read of the pass on its shard found the deadline at,
 // in microseconds since the Unix epoch, not due yet.
-func (p *shardPass) pend(at int64) { p.pending = min(p.pending, at) }
+func (p *shardPass) pend(at ids.EpochMicros) { p.pending = min(p.pending, at) }
 
 // advance moves the pass to the next Data Shard of n, and reports whether
 // the task has work now: the pass has a next shard, or, after the last

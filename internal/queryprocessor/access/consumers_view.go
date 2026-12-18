@@ -5,6 +5,7 @@ import (
 	"math"
 	"math/bits"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -41,7 +42,7 @@ type ConsumerTotals struct {
 // It passes each key through acct.
 func ReadConsumerTotals(look Look, acct *account.Statement, id catalog.ObjectID) (ConsumerTotals, error) {
 	var t ConsumerTotals
-	key := keyspace.ConsumerShardMetaKey(uint64(id))
+	key := keyspace.ConsumerShardMetaKey(id)
 	err := look(key, append(bytes.Clone(key), 0), func(k, v []byte) error {
 		if err := pass(acct, len(k)+len(v)); err != nil {
 			return err
@@ -93,9 +94,9 @@ func ReadConsumerTenants(look Look, acct *account.Statement, consumer, stream ca
 // when they have such events.
 func eachTenant(look Look, acct *account.Statement, consumer, stream catalog.ObjectID, tn tenant.Key, fn func(kt keyspace.Tenant) error) error {
 	if s, ok := tn.Get(); ok {
-		return fn(keyspace.ForTenant(tn.TypeID(), s))
+		return fn(keyspace.ForTenant(ids.TenantTypeID(tn.TypeID()), s))
 	}
-	owners := keyspace.StreamShardMinPosSpan(uint64(stream))
+	owners := keyspace.StreamShardMinPosSpan(stream)
 	return look(owners.Start, owners.End, func(k, v []byte) error {
 		if err := pass(acct, len(k)+len(v)); err != nil {
 			return err
@@ -109,12 +110,12 @@ func eachTenant(look Look, acct *account.Statement, consumer, stream catalog.Obj
 			return err
 		}
 		if consumerID, ok := owner.Consumer(); ok {
-			if consumerID != uint64(consumer) {
+			if consumerID != consumer {
 				return nil
 			}
 			// A tenant with live events has a key of its own, which
 			// names it.
-			live, err := hasKey(look, acct, func() ([]byte, error) { return keyspace.StreamTenantStatsKey(uint64(stream), kt) })
+			live, err := hasKey(look, acct, func() ([]byte, error) { return keyspace.StreamTenantStatsKey(stream, kt) })
 			if err != nil || live {
 				return err
 			}
@@ -136,7 +137,7 @@ func consumerTenant(look Look, acct *account.Statement, id uint64, kt keyspace.T
 // readConsumerTenantStats reads with look the counts of the Consumer id for
 // the tenant kt, which are zero when the shard has no key of them.
 func readConsumerTenantStats(look Look, acct *account.Statement, id uint64, kt keyspace.Tenant) (keyspace.ConsumerTenantStats, error) {
-	key, err := keyspace.ConsumerTenantStatsKey(id, kt)
+	key, err := keyspace.ConsumerTenantStatsKey(ids.ObjectID(id), kt)
 	if err != nil {
 		// A tenant ID that a key cannot hold has no events.
 		return keyspace.ConsumerTenantStats{}, nil
@@ -190,7 +191,7 @@ func queueTenant(look Look, acct *account.Statement, id catalog.ObjectID, kt key
 		return err
 	}
 	tid, has := kt.ID()
-	events.HasTenant, events.Tenant, events.TenantTypeID = has, tid, kt.TypeID()
+	events.HasTenant, events.Tenant, events.TenantTypeID = has, tid, uint64(kt.TypeID())
 	return fn(QueueTenant{Tenant: kt, Events: events, Delivery: delivery})
 }
 

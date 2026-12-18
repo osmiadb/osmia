@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -53,10 +54,10 @@ func emitQueue(t *testing.T, n *Node, q catalog.Queue, b byte, size int) error {
 	t.Helper()
 	sh := n.global
 	ans, err := sh.adj.Load().Commit(t.Context(), commitrequest.Request{
-		Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(),
+		Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
 		StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
 			Stream: logentry.StreamID(q.ID),
-			Limits: commitrequest.StreamLimits{HasMaxSize: q.HasMaxSize, MaxSize: q.MaxSizeBytes, IsQueue: true},
+			Limits: commitrequest.StreamLimits{MaxSize: limitOf(q.HasMaxSize, q.MaxSizeBytes), IsQueue: true},
 			Event:  logentry.StreamEvent{EventID: [16]byte{0x07, 15: b}, Payload: eventPayload(t, q.Schema, "", bytes.Repeat([]byte{b}, size))},
 		}},
 	})
@@ -104,7 +105,7 @@ func TestAWorkerOfAQueueGetsItsEventsAndAnACKFreesItsRoom(t *testing.T) {
 		if err := emitQueue(t, n, q, 2, 700<<10); reasonOf(err) != reasons.BufferFull {
 			t.Fatalf("an EMIT over the max_size of the queue = %v, want BUFFER_FULL", err)
 		}
-		if got := keysOf(t, n, keyspace.StreamEventGroupSpan(uint64(q.ID))); got != 1 {
+		if got := keysOf(t, n, keyspace.StreamEventGroupSpan(q.ID)); got != 1 {
 			t.Fatalf("the Stream of the queue has %d keys, want the counts of the events alone", got)
 		}
 		w, err := n.Subscribe(t.Context(), "jobs", tenant.Key{}, 0)
@@ -126,7 +127,7 @@ func TestAWorkerOfAQueueGetsItsEventsAndAnACKFreesItsRoom(t *testing.T) {
 		if err := settleSQL(t, n, "ACK ON jobs $p1", d.Receipt, tenant.Key{}); err != nil {
 			t.Fatalf("the ACK of the delivery of the queue = %v", err)
 		}
-		if got := keysOf(t, n, keyspace.StreamEventGroupSpan(uint64(q.ID))); got != 0 {
+		if got := keysOf(t, n, keyspace.StreamEventGroupSpan(q.ID)); got != 0 {
 			t.Fatalf("after the ACK the Stream of the queue has %d keys, want none", got)
 		}
 		if err := emitQueue(t, n, q, 2, 700<<10); err != nil {
@@ -151,7 +152,7 @@ func TestTheDropOfAQueueDetachesItsWorkersAndDeletesItsState(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer w.Close()
-		if got := keysOf(t, n, keyspace.ConsumerStateGroupSpan(uint64(q.ID))); got == 0 {
+		if got := keysOf(t, n, keyspace.ConsumerStateGroupSpan(q.ID)); got == 0 {
 			t.Fatal("the queue has no state on the shard before its drop")
 		}
 		changeCatalog(t, n, []logentry.Mutation{
@@ -162,8 +163,8 @@ func TestTheDropOfAQueueDetachesItsWorkersAndDeletesItsState(t *testing.T) {
 			t.Fatalf("the worker of a dropped queue gets %v, want OBJECT_NOT_FOUND", err)
 		}
 		for name, span := range map[string]keyspace.Span{
-			"events": keyspace.StreamEventGroupSpan(uint64(q.ID)), "counts": keyspace.StreamMetaGroupSpan(uint64(q.ID)),
-			"state": keyspace.ConsumerStateGroupSpan(uint64(q.ID)),
+			"events": keyspace.StreamEventGroupSpan(q.ID), "counts": keyspace.StreamMetaGroupSpan(q.ID),
+			"state": keyspace.ConsumerStateGroupSpan(q.ID),
 		} {
 			if got := keysOf(t, n, span); got != 0 {
 				t.Errorf("after the drop of the queue its %s have %d keys, want none", name, got)

@@ -79,7 +79,7 @@ func TestEmitAsyncOfATenantStopsAtTheLimitsOfItsGroupAndOfItself(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	acme := keyTenant(src)
+	acme := KeyTenant(src)
 	shop := keyspace.ForTenant(typestest.TenantTypeID+1, "shop")
 	const full = 7
 	held := outboxHeld(t, keyspace.OutboxGroup{Src: acme, Dst: shop, Target: full}, outboxGroupLimit-128, outboxGroupLimit-128)

@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -62,7 +63,7 @@ func checkTableBitmapState(t *testing.T, when string, state kv.Reader, name stri
 	wantUnique := map[string]bool{}
 
 	wantCounters := map[string]uint64{}
-	rows := keyspace.TableRowGroupSpan(uint64(def.ID))
+	rows := keyspace.TableRowGroupSpan(def.ID)
 	rowCount := 0
 	err := state.Scan(rows.Start, rows.End, func(key, value []byte) error {
 		rowCount++
@@ -90,16 +91,16 @@ func checkTableBitmapState(t *testing.T, when string, state kv.Reader, name stri
 				t.Errorf("%s: two rows of %s have the row ID map key %x", when, name, be.RowIDMapKey)
 			}
 			wantMap[string(be.RowIDMapKey)] = be.PKBytes
-			_, kt, _, err := keyspace.DecodeTableRowPrefix(key, def.TenantTypeID())
+			_, kt, _, err := keyspace.DecodeTableRowPrefix(key, ids.TenantTypeID(def.TenantTypeID()))
 			if err != nil {
 				return err
 			}
-			ctr, err := keyspace.RowIdCounterKey(uint64(def.ID), kt)
+			ctr, err := keyspace.RowIdCounterKey(def.ID, kt)
 			if err != nil {
 				return err
 			}
 			wantCounters[string(ctr)] = max(wantCounters[string(ctr)], rowID)
-			off := keyspace.BitmapChunkOffset(rowID)
+			off := keyspace.BitmapChunkOffset(ids.RowID(rowID))
 			for _, fk := range be.ForwardKeys {
 				wantFwd[string(fk)] = append(wantFwd[string(fk)], off)
 			}
@@ -117,7 +118,7 @@ func checkTableBitmapState(t *testing.T, when string, state kv.Reader, name stri
 	if rowCount == 0 {
 		t.Fatalf("%s: %s has no live rows", when, name)
 	}
-	ctrSpan := keyspace.RowIdCounterGroupSpan(uint64(def.ID))
+	ctrSpan := keyspace.RowIdCounterGroupSpan(def.ID)
 	if err := state.Scan(ctrSpan.Start, ctrSpan.End, func(key, value []byte) error {
 		if !catalog.HasRowIDs(def) {
 			t.Errorf("%s: %s, which has no row IDs, has the row_id_counter key %x", when, name, key)
@@ -141,7 +142,7 @@ func checkTableBitmapState(t *testing.T, when string, state kv.Reader, name stri
 
 	// Verify RowIdMap entries match live rows exactly.
 	gotMap := map[string][]byte{}
-	mapSpan := keyspace.RowIdMapGroupSpan(uint64(def.ID))
+	mapSpan := keyspace.RowIdMapGroupSpan(def.ID)
 	if err := state.Scan(mapSpan.Start, mapSpan.End, func(key, value []byte) error {
 		gotMap[string(key)] = bytes.Clone(value)
 		return nil
@@ -159,7 +160,7 @@ func checkTableBitmapState(t *testing.T, when string, state kv.Reader, name stri
 
 	// Verify IndexEntry keys/values (forward 0x00 chunks, reverse 0x01 entries, unique entries).
 	gotEntries := map[string][]byte{}
-	idxSpan := keyspace.IndexEntryGroupSpan(uint64(def.ID))
+	idxSpan := keyspace.IndexEntryGroupSpan(def.ID)
 	if err := state.Scan(idxSpan.Start, idxSpan.End, func(key, value []byte) error {
 		gotEntries[string(key)] = bytes.Clone(value)
 		return nil
@@ -254,10 +255,10 @@ func TestTheDeletesOfRowsRemoveTheirIndexEntries(t *testing.T) {
 	batch(t, l, createDocsDDL...)
 	seedDocs(t, l)
 	id := definitionIn(t, lastState(t, e), "docs").ID
-	span := keyspace.IndexEntryGroupSpan(uint64(id))
-	mapSpan := keyspace.RowIdMapGroupSpan(uint64(id))
+	span := keyspace.IndexEntryGroupSpan(id)
+	mapSpan := keyspace.RowIdMapGroupSpan(id)
 	tenantOf := func(key string) string {
-		_, _, kt, _, err := keyspace.DecodeIndexEntryPrefix([]byte(key), tkStringID(t, l))
+		_, _, kt, _, err := keyspace.DecodeIndexEntryPrefix([]byte(key), ids.TenantTypeID(tkStringID(t, l)))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -380,7 +381,7 @@ func rowIDsOf(t *testing.T, state kv.Reader, name string) map[int64]uint64 {
 	tbl := access.Table{TableRef: catalog.TableRef{Def: def, Name: "public." + name}}
 	pos := slices.IndexFunc(def.Columns, func(c catalog.Column) bool { return c.Name == "id" })
 	got := map[int64]uint64{}
-	rows := keyspace.TableRowGroupSpan(uint64(def.ID))
+	rows := keyspace.TableRowGroupSpan(def.ID)
 	if err := state.Scan(rows.Start, rows.End, func(key, value []byte) error {
 		values, rowID, err := tbl.DecodeRowWithID(key, value)
 		if err != nil {
@@ -448,7 +449,7 @@ func TestATableWithoutAnIndexGivesEachRowARowID(t *testing.T) {
 	run(t2, "notes", "INSERT INTO notes (id, body) VALUES (100, 'x')", map[int64]uint64{1: 4, 100: 1})
 	run(t1, "notes", "PURGE TENANT", map[int64]uint64{100: 1})
 	def := definitionIn(t, lastState(t, e), "notes")
-	ctr, err := keyspace.RowIdCounterKey(uint64(def.ID), keyspace.ForTenant(def.TenantTypeID(), "t1"))
+	ctr, err := keyspace.RowIdCounterKey(def.ID, keyspace.ForTenant(ids.TenantTypeID(def.TenantTypeID()), "t1"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -471,7 +472,7 @@ func TestASharedTableWithoutAnIndexWritesNoRowID(t *testing.T) {
 		t.Errorf("the row IDs are %v, want %v", got, want)
 	}
 	checkTableBitmapState(t, "after the writes", state, "plans")
-	id := uint64(definitionIn(t, state, "plans").ID)
+	id := definitionIn(t, state, "plans").ID
 	for _, s := range []keyspace.Span{keyspace.RowIdMapGroupSpan(id), keyspace.RowIdCounterGroupSpan(id)} {
 		if got := keysIn(t, state, s.Start, s.End); len(got) != 0 {
 			t.Errorf("the SHARED table without an index has the row ID keys %x", got)
@@ -545,7 +546,7 @@ func TestDropIndexKeepsTheRowIDsOfATableThatIsNotShared(t *testing.T) {
 
 	batch(t, l, step("CREATE TABLE plans (id INT64, lim INT64, PRIMARY KEY (id), INDEX (lim)) SHARED"))
 	batch(t, l, step("INSERT INTO plans (id, lim) VALUES (1, 10), (2, 20)"))
-	id := uint64(definitionIn(t, lastState(t, e), "plans").ID)
+	id := definitionIn(t, lastState(t, e), "plans").ID
 	spans := []keyspace.Span{keyspace.RowIdMapGroupSpan(id), keyspace.RowIdCounterGroupSpan(id)}
 	for _, s := range spans {
 		if got := keysIn(t, lastState(t, e), s.Start, s.End); len(got) == 0 {

@@ -51,7 +51,7 @@ var closedChan = func() chan struct{} {
 // executor of n.
 func startJournalRun(n *Node, sh *shardUnit) *journalRun {
 	r := &journalRun{applier: shardApplier{n: n, sh: sh}, passed: sh.machine.AppliedLSN()}
-	r.stage = n.o.Executor.Stage("journal run of "+sh.id, r.run, r.caughtUp)
+	r.stage = n.o.Executor.Stage("journal run of "+string(sh.id), r.run, r.caughtUp)
 	return r
 }
 

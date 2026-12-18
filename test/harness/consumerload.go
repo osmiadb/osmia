@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 )
 
@@ -343,10 +344,10 @@ func (p *planner) idleKeepOps(rng *rand.Rand, tn string) []txOp {
 // tenant of tenants, on the shard of the first of them.
 func floodTenant(tenants []string) string {
 	sm := shardmap.Default()
-	shard := sm.ShardForTenant(sqlmodel.TenantType, tenants[0])
+	shard := sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), tenants[0])
 	for i := 0; ; i++ {
 		tn := fmt.Sprintf("flood-%d", i)
-		if sm.ShardForTenant(sqlmodel.TenantType, tn) == shard && !slices.Contains(tenants, tn) {
+		if sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn) == shard && !slices.Contains(tenants, tn) {
 			return tn
 		}
 	}

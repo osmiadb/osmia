@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -788,7 +789,7 @@ func (s *appliedState) readCounter(t *testing.T, key []byte) commitrequest.ReadC
 // the table 7, which has no tenant column.
 func autoIncrementKey(t *testing.T, column uint64) []byte {
 	t.Helper()
-	key, err := keyspace.AutoIncrementKey(7, column, keyspace.NoTenant())
+	key, err := keyspace.AutoIncrementKey(7, ids.ColumnID(column), keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}

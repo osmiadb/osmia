@@ -18,9 +18,11 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/cron"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -64,14 +66,14 @@ const maxDeliverBatch = 256
 type consumerSet struct {
 	catalog     logentry.LSN
 	streams     map[logentry.StreamID]*setStream
-	consumers   map[uint64]adjudicator.Consumer
+	consumers   map[ids.ObjectID]adjudicator.Consumer
 	tenantTypes map[catalog.ObjectID]string
 	// ofTenantType holds the IDs of the Consumers of each tenant type, in
 	// increasing order.
-	ofTenantType map[uint64][]uint64
+	ofTenantType map[ids.TenantTypeID][]ids.ObjectID
 	// schedules are the IDs of the Schedules of the set, in increasing
 	// order. Only the set of the Global Shard has them.
-	schedules []uint64
+	schedules []ids.ObjectID
 	// outboxPaused is true when PAUSE OUTBOX paused the delivery of the
 	// events of EMIT ASYNC INTO at the catalog version of the set.
 	outboxPaused bool
@@ -82,28 +84,30 @@ type consumerSet struct {
 // columns of its events. The Stream of a Queue has the Queue as its one
 // Consumer.
 type setStream struct {
-	ids     []uint64
-	columns []catalog.Column
+	consumers []ids.ObjectID
+	columns   []catalog.Column
 }
 
 var _ adjudicator.ConsumerSet = (*consumerSet)(nil)
 
 func (s *consumerSet) Catalog() logentry.LSN { return s.catalog }
 
-func (s *consumerSet) Stream(id logentry.StreamID) ([]uint64, bool) {
+func (s *consumerSet) Stream(id logentry.StreamID) ([]ids.ObjectID, bool) {
 	st, ok := s.streams[id]
 	if !ok {
 		return nil, false
 	}
-	return st.ids, true
+	return st.consumers, true
 }
 
-func (s *consumerSet) Consumer(id uint64) (adjudicator.Consumer, bool) {
+func (s *consumerSet) Consumer(id ids.ObjectID) (adjudicator.Consumer, bool) {
 	c, ok := s.consumers[id]
 	return c, ok
 }
 
-func (s *consumerSet) OfTenantType(typeID uint64) []uint64 { return s.ofTenantType[typeID] }
+func (s *consumerSet) OfTenantType(typeID ids.TenantTypeID) []ids.ObjectID {
+	return s.ofTenantType[typeID]
+}
 
 func (s *consumerSet) OutboxPaused() bool { return s.outboxPaused }
 
@@ -123,7 +127,7 @@ func buildConsumerSet(v *statemachine.View, global bool) (*consumerSet, error) {
 	if err != nil {
 		return nil, err
 	}
-	set := &consumerSet{catalog: v.CatalogVersion(), streams: map[logentry.StreamID]*setStream{}, consumers: map[uint64]adjudicator.Consumer{}, tenantTypes: tenantTypes, outboxPaused: control.OutboxPaused}
+	set := &consumerSet{catalog: v.CatalogVersion(), streams: map[logentry.StreamID]*setStream{}, consumers: map[ids.ObjectID]adjudicator.Consumer{}, tenantTypes: tenantTypes, outboxPaused: control.OutboxPaused}
 	for _, d := range defs {
 		st := &setStream{columns: d.def.Schema.Columns}
 		for _, a := range d.def.Consumers {
@@ -136,9 +140,9 @@ func buildConsumerSet(v *statemachine.View, global bool) (*consumerSet, error) {
 				return nil, fmt.Errorf("the stream %d has the consumer %d, which has no definition of a consumer", d.def.ID, a.ID)
 			}
 			ac := adjudicatorConsumer(c)
-			ac.TenantType = uint64(d.def.Schema.TenantType)
-			set.consumers[uint64(a.ID)] = ac
-			st.ids = append(st.ids, uint64(a.ID))
+			ac.TenantType = ids.TenantTypeID(d.def.Schema.TenantType)
+			set.consumers[a.ID] = ac
+			st.consumers = append(st.consumers, a.ID)
 		}
 		set.streams[logentry.StreamID(d.def.ID)] = st
 	}
@@ -147,11 +151,11 @@ func buildConsumerSet(v *statemachine.View, global bool) (*consumerSet, error) {
 		return nil, err
 	}
 	for _, q := range queues {
-		id := uint64(q.def.ID)
+		id := q.def.ID
 		set.consumers[id] = adjudicatorQueue(q.def, q.schema+"."+q.name)
-		set.streams[logentry.StreamID(id)] = &setStream{ids: []uint64{id}, columns: q.def.Schema.Columns}
+		set.streams[id] = &setStream{consumers: []ids.ObjectID{id}, columns: q.def.Schema.Columns}
 	}
-	set.ofTenantType = map[uint64][]uint64{}
+	set.ofTenantType = map[ids.TenantTypeID][]ids.ObjectID{}
 	for _, id := range slices.Sorted(maps.Keys(set.consumers)) {
 		if tt := set.consumers[id].TenantType; tt != 0 {
 			set.ofTenantType[tt] = append(set.ofTenantType[tt], id)
@@ -165,13 +169,13 @@ func buildConsumerSet(v *statemachine.View, global bool) (*consumerSet, error) {
 		return nil, err
 	}
 	for _, d := range schedules {
-		id := uint64(d.def.ID)
+		id := d.def.ID
 		c, err := adjudicatorSchedule(d.def, d.schema+"."+d.name)
 		if err != nil {
 			return nil, err
 		}
 		set.consumers[id] = c
-		set.streams[logentry.StreamID(id)] = &setStream{ids: []uint64{id}}
+		set.streams[id] = &setStream{consumers: []ids.ObjectID{id}}
 		set.schedules = append(set.schedules, id)
 	}
 	slices.Sort(set.schedules)
@@ -225,14 +229,23 @@ func adjudicatorSchedule(d *catalog.Schedule, name string) (adjudicator.Consumer
 		return adjudicator.Consumer{}, fmt.Errorf("the schedule %d has the cron expression %q in the time zone %q: %w", d.ID, d.Cron, d.TimeZone, err)
 	}
 	return adjudicator.Consumer{
-		ID: uint64(d.ID), Stream: logentry.StreamID(d.ID), Start: adjudicator.ConsumerStartLatest, IsQueue: true, Name: name,
-		Limits:      commitrequest.StreamLimits{HasMaxSize: true, MaxSize: d.MaxSizeBytes, IsQueue: true, IsSchedule: true},
-		MaxInflight: d.MaxInflight, AckWaitMicros: d.AckWaitMicros, MaxDeliver: d.MaxDeliver, MaxDefer: d.MaxDefer,
-		RetryDelayMinMicros: d.RetryDelayMinMicros, RetryDelayMaxMicros: d.RetryDelayMaxMicros,
-		HasDeadLetterMaxAge: d.HasDeadLetterMaxAge, DeadLetterMaxAge: d.DeadLetterMaxAge,
+		ID: d.ID, Stream: d.ID, Start: adjudicator.ConsumerStartLatest, IsQueue: true, Name: name,
+		Limits:      commitrequest.StreamLimits{MaxSize: opt.Some(d.MaxSizeBytes), IsQueue: true, IsSchedule: true},
+		MaxInflight: d.MaxInflight, AckWaitMicros: ids.DurationMicros(d.AckWaitMicros), MaxDeliver: d.MaxDeliver, MaxDefer: d.MaxDefer,
+		RetryDelayMinMicros: ids.DurationMicros(d.RetryDelayMinMicros), RetryDelayMaxMicros: ids.DurationMicros(d.RetryDelayMaxMicros),
+		HasDeadLetterMaxAge: d.HasDeadLetterMaxAge, DeadLetterMaxAge: ids.DurationMicros(d.DeadLetterMaxAge),
 		HasDeadLetterMaxSize: d.HasDeadLetterMaxSize, DeadLetterMaxSize: d.DeadLetterMaxSize,
-		Firing: adjudicator.ScheduleFiring{Cron: rule, Paused: d.Paused, AnchorMicros: d.AnchorMicros},
+		Firing: adjudicator.ScheduleFiring{Cron: rule, Paused: d.Paused, AnchorMicros: ids.EpochMicros(d.AnchorMicros)},
 	}, nil
+}
+
+// limitOf returns the size limit bytes of the catalog when has is true, and
+// no limit otherwise.
+func limitOf(has bool, bytes uint64) opt.Val[uint64] {
+	if !has {
+		return opt.None[uint64]()
+	}
+	return opt.Some(bytes)
 }
 
 // adjudicatorQueue returns the Queue q, whose name with its namespace is
@@ -241,13 +254,13 @@ func adjudicatorSchedule(d *catalog.Schedule, name string) (adjudicator.Consumer
 // and holds the size limits of the Queue.
 func adjudicatorQueue(q *catalog.Queue, name string) adjudicator.Consumer {
 	return adjudicator.Consumer{
-		ID: uint64(q.ID), Stream: logentry.StreamID(q.ID), TenantType: uint64(q.Schema.TenantType), Start: adjudicator.ConsumerStartLatest, IsQueue: true, Name: name,
+		ID: q.ID, Stream: q.ID, TenantType: ids.TenantTypeID(q.Schema.TenantType), Start: adjudicator.ConsumerStartLatest, IsQueue: true, Name: name,
 		Limits: commitrequest.StreamLimits{
-			HasMaxSize: q.HasMaxSize, MaxSize: q.MaxSizeBytes, HasMaxSizePerTenant: q.HasMaxSizePerTenant, MaxSizePerTenant: q.MaxSizePerTenantBytes, IsQueue: true,
+			MaxSize: limitOf(q.HasMaxSize, q.MaxSizeBytes), MaxSizePerTenant: limitOf(q.HasMaxSizePerTenant, q.MaxSizePerTenantBytes), IsQueue: true,
 		},
-		MaxInflightPerTenant: q.MaxInflightPerTenant, MaxInflight: q.MaxInflight, AckWaitMicros: q.AckWaitMicros, MaxDeliver: q.MaxDeliver, MaxDefer: q.MaxDefer,
-		RetryDelayMinMicros: q.RetryDelayMinMicros, RetryDelayMaxMicros: q.RetryDelayMaxMicros,
-		HasDeadLetterMaxAge: q.HasDeadLetterMaxAge, DeadLetterMaxAge: q.DeadLetterMaxAge,
+		MaxInflightPerTenant: q.MaxInflightPerTenant, MaxInflight: q.MaxInflight, AckWaitMicros: ids.DurationMicros(q.AckWaitMicros), MaxDeliver: q.MaxDeliver, MaxDefer: q.MaxDefer,
+		RetryDelayMinMicros: ids.DurationMicros(q.RetryDelayMinMicros), RetryDelayMaxMicros: ids.DurationMicros(q.RetryDelayMaxMicros),
+		HasDeadLetterMaxAge: q.HasDeadLetterMaxAge, DeadLetterMaxAge: ids.DurationMicros(q.DeadLetterMaxAge),
 		HasDeadLetterMaxSize: q.HasDeadLetterMaxSize, DeadLetterMaxSize: q.DeadLetterMaxSize,
 		HasDeadLetterMaxSizePerTenant: q.HasDeadLetterMaxSizePerTenant, DeadLetterMaxSizePerTenant: q.DeadLetterMaxSizePerTenant,
 		Paused: q.Paused,
@@ -258,10 +271,10 @@ func adjudicatorQueue(q *catalog.Queue, name string) adjudicator.Consumer {
 // deliveries.
 func adjudicatorConsumer(c *catalog.Consumer) adjudicator.Consumer {
 	out := adjudicator.Consumer{
-		ID: uint64(c.ID), Stream: logentry.StreamID(c.Stream), StartAtMicros: c.StartAtMicros,
-		MaxInflightPerTenant: c.MaxInflightPerTenant, MaxInflight: c.MaxInflight, AckWaitMicros: c.AckWaitMicros, MaxDeliver: c.MaxDeliver, MaxDefer: c.MaxDefer,
-		RetryDelayMinMicros: c.RetryDelayMinMicros, RetryDelayMaxMicros: c.RetryDelayMaxMicros,
-		HasDeadLetterMaxAge: c.HasDeadLetterMaxAge, DeadLetterMaxAge: c.DeadLetterMaxAge,
+		ID: c.ID, Stream: c.Stream, StartAtMicros: ids.EpochMicros(c.StartAtMicros),
+		MaxInflightPerTenant: c.MaxInflightPerTenant, MaxInflight: c.MaxInflight, AckWaitMicros: ids.DurationMicros(c.AckWaitMicros), MaxDeliver: c.MaxDeliver, MaxDefer: c.MaxDefer,
+		RetryDelayMinMicros: ids.DurationMicros(c.RetryDelayMinMicros), RetryDelayMaxMicros: ids.DurationMicros(c.RetryDelayMaxMicros),
+		HasDeadLetterMaxAge: c.HasDeadLetterMaxAge, DeadLetterMaxAge: ids.DurationMicros(c.DeadLetterMaxAge),
 		HasDeadLetterMaxSize: c.HasDeadLetterMaxSize, DeadLetterMaxSize: c.DeadLetterMaxSize,
 		HasDeadLetterMaxSizePerTenant: c.HasDeadLetterMaxSizePerTenant, DeadLetterMaxSizePerTenant: c.DeadLetterMaxSizePerTenant,
 		Paused: c.Paused,
@@ -332,7 +345,7 @@ type consumerEngine struct {
 	// subs holds the subscriptions of each Consumer with workers, by the
 	// tenant of their workers: the zero Key for the workers of every
 	// tenant. A Consumer with no subscription has no entry.
-	subs map[uint64]map[tenant.Key]*subscription
+	subs map[ids.ObjectID]map[tenant.Key]*subscription
 	// live holds the subscriptions whose dispatcher is registered: those of
 	// subs, and those that left subs while their dispatcher closes.
 	live map[*subscription]bool
@@ -347,7 +360,7 @@ type consumerEngine struct {
 
 func newConsumerEngine(n *Node) *consumerEngine {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &consumerEngine{n: n, subs: map[uint64]map[tenant.Key]*subscription{}, live: map[*subscription]bool{}, ctx: ctx, cancel: cancel}
+	return &consumerEngine{n: n, subs: map[ids.ObjectID]map[tenant.Key]*subscription{}, live: map[*subscription]bool{}, ctx: ctx, cancel: cancel}
 }
 
 // stop detaches each worker, and closes the dispatchers, also the ones that
@@ -396,7 +409,7 @@ func (e *consumerEngine) detachShard(sh *shardUnit, closeErr error) error {
 // that exists reports missing from the catalog, and removes its
 // subscription. It does not wait, and returns the subscriptions, whose
 // dispatchers the caller closes with closeDispatchers.
-func (e *consumerEngine) detachMissing(exists func(id uint64) (bool, error)) ([]*subscription, error) {
+func (e *consumerEngine) detachMissing(exists func(id ids.ObjectID) (bool, error)) ([]*subscription, error) {
 	e.mu.Lock()
 	ids := slices.Sorted(maps.Keys(e.subs))
 	e.mu.Unlock()
@@ -423,7 +436,7 @@ func (e *consumerEngine) detachMissing(exists func(id uint64) (bool, error)) ([]
 // subsOf returns the subscriptions of the Consumer id, the one of every
 // tenant first and then those of one tenant, in the order of their tenants.
 // The caller holds the mutex of the engine.
-func (e *consumerEngine) subsOf(id uint64) []*subscription {
+func (e *consumerEngine) subsOf(id ids.ObjectID) []*subscription {
 	byTenant := e.subs[id]
 	keys := slices.SortedFunc(maps.Keys(byTenant), func(a, b tenant.Key) int {
 		if c := cmp.Compare(a.TypeID(), b.TypeID()); c != 0 {
@@ -467,7 +480,7 @@ func closeDispatchers(subs []*subscription) error {
 // dispatcher asks the shards for deliveries while the workers have credits.
 type subscription struct {
 	e      *consumerEngine
-	id     uint64
+	id     ids.ObjectID
 	stream logentry.StreamID
 	name   string
 	// tenant is the tenant of the workers, or the zero Key for the workers
@@ -621,14 +634,14 @@ func (n *Node) Subscribe(ctx context.Context, name string, tn tenant.Key, minCat
 	if err != nil {
 		return nil, err
 	}
-	ids := make([]string, len(shards))
+	shardIDs := make([]ids.ShardID, len(shards))
 	for i, sh := range shards {
-		ids[i] = sh.id
+		shardIDs[i] = sh.id
 	}
-	if err := n.router.CatchUpCatalog(ctx, minCatalog, ids...); err != nil {
+	if err := n.router.CatchUpCatalog(ctx, minCatalog, shardIDs...); err != nil {
 		return nil, err
 	}
-	w := n.consumers.attach(uint64(t.id), logentry.StreamID(t.stream), t.qualified, tn, t.kind == catalog.KindSchedule)
+	w := n.consumers.attach(t.id, t.stream, t.qualified, tn, t.kind == catalog.KindSchedule)
 	// A term that ended before the attach did not detach the worker.
 	for _, sh := range append([]*shardUnit{n.meta}, shards...) {
 		if _, err := sh.leading(); err != nil {
@@ -829,7 +842,7 @@ func (n *Node) eventTarget(name, notFound string, kinds ...catalog.ObjectKind) (
 // Schedule, whose ticks are on the Global Shard alone. Every shard of the
 // subscription can then have events to deliver. After the engine stopped,
 // the worker is detached.
-func (e *consumerEngine) attach(id uint64, stream logentry.StreamID, name string, tn tenant.Key, schedule bool) *Worker {
+func (e *consumerEngine) attach(id ids.ObjectID, stream logentry.StreamID, name string, tn tenant.Key, schedule bool) *Worker {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	sub, ok := e.subs[id][tn]
@@ -859,7 +872,7 @@ func (e *consumerEngine) attach(id uint64, stream logentry.StreamID, name string
 // attached workers at once with OBJECT_NOT_FOUND, so that the workers that
 // wait wake, and closes their dispatchers. A step of the dispatcher in flight
 // ends its waits with the end of its context.
-func (e *consumerEngine) drop(id uint64) error {
+func (e *consumerEngine) drop(id ids.ObjectID) error {
 	e.mu.Lock()
 	subs := e.subsOf(id)
 	e.mu.Unlock()
@@ -874,11 +887,12 @@ func (e *consumerEngine) drop(id uint64) error {
 	return err
 }
 
-// ready records that the Consumers ids can have events to deliver on sh.
-func (e *consumerEngine) ready(sh *shardUnit, ids []uint64) {
+// ready records that the Consumers consumers can have events to deliver on
+// sh.
+func (e *consumerEngine) ready(sh *shardUnit, consumers []ids.ObjectID) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	for _, id := range ids {
+	for _, id := range consumers {
 		for _, sub := range e.subs[id] {
 			sub.ready[sh] = true
 			sub.signals[sh]++
@@ -1080,7 +1094,7 @@ func (sub *subscription) failed(err error) {
 func (sub *subscription) deliver(ctx context.Context, sh *shardUnit, limit int) (more bool, err error) {
 	op := commitrequest.ConsumerDeliver{Stream: sub.stream, Consumer: sub.id, Max: limit}
 	if id, has := sub.tenant.Get(); has {
-		op.HasTenant, op.TenantTypeID, op.Tenant = true, sub.tenant.TypeID(), id
+		op.Tenant = keyspace.ForTenant(ids.TenantTypeID(sub.tenant.TypeID()), id)
 	}
 	ans, err := sub.e.n.consumerCommit(ctx, sh, op)
 	if sub.e.asked != nil {
@@ -1105,7 +1119,7 @@ func (sub *subscription) deliver(ctx context.Context, sh *shardUnit, limit int) 
 	}
 	out := make([]Delivered, 0, len(ans.Deliveries))
 	for _, d := range ans.Deliveries {
-		typeName := set.tenantTypes[catalog.ObjectID(d.TenantTypeID)]
+		typeName := set.tenantTypes[catalog.ObjectID(d.Tenant.TypeID())]
 		raw, err := v.StreamEvent(d.Stream, d.Pos)
 		if errors.Is(err, statemachine.ErrNoEvent) {
 			// The limits of the Stream deleted the event after its
@@ -1127,12 +1141,14 @@ func (sub *subscription) deliver(ctx context.Context, sh *shardUnit, limit int) 
 		if err := access.DecodeEventColumnsInto(cols, nil, ev.Payload, values); err != nil {
 			return false, errors.Join(fmt.Errorf("the event %d of the stream %d: %w", d.Seq, d.Stream, err), v.Close())
 		}
+		tenantID, hasTenant := d.Tenant.ID()
+		orderingKey, _ := d.OrderingKey.Get()
 		out = append(out, Delivered{
-			Receipt: d.Receipt, EventID: d.EventID, Seq: d.Seq, EmittedAt: time.UnixMicro(d.EmittedAt).UTC(),
-			HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, TenantType: typeName, Tenant: d.Tenant,
+			Receipt: d.Receipt, EventID: d.EventID, Seq: d.Seq, EmittedAt: d.EmittedAt.Time(),
+			HasTenant: hasTenant, TenantTypeID: uint64(d.Tenant.TypeID()), TenantType: typeName, Tenant: tenantID,
 			DeliverCount: d.DeliverCount, DeferCount: d.DeferCount, RedriveCount: d.RedriveCount,
 			Headers: ev.Headers, Columns: cols, Values: values, CausedBy: ev.CausedBy,
-			OrderingKey: d.OrderingKey, AckWait: time.Duration(d.AckWaitMicros) * time.Microsecond,
+			OrderingKey: orderingKey, AckWait: time.Duration(d.AckWaitMicros) * time.Microsecond,
 			HasTick: ev.HasTick, ScheduledAt: time.UnixMicro(ev.ScheduledAt).UTC(), Trigger: ev.Trigger,
 		})
 	}
@@ -1196,7 +1212,7 @@ func (n *Node) consumerCommitOf(ctx context.Context, sh *shardUnit, op commitreq
 		req.Tenant, req.FencePrecondition = tn, &commitrequest.FencePrecondition{}
 	}
 	for {
-		req.Snapshot, req.Catalog = sh.log.CommittedLSN(), sh.catalogVersion()
+		req.Snapshot, req.BaseCatalogVersion = sh.log.CommittedLSN(), ids.CatalogVersion(sh.catalogVersion())
 		if h := n.beforeConsumerCommit.Load(); h != nil {
 			(*h)(sh, &req)
 		}
@@ -1293,7 +1309,7 @@ func (n *Node) Extend(ctx context.Context, l Lease, minCatalog logentry.LSN) err
 	id, has := l.Tenant.Get()
 	tn := keyspace.NoTenant()
 	if has {
-		tn = keyspace.ForTenant(l.Tenant.TypeID(), id)
+		tn = keyspace.ForTenant(ids.TenantTypeID(l.Tenant.TypeID()), id)
 		fence, fenced, err := n.LookupTenantFence(tn.TypeID(), id)
 		if err != nil {
 			return err
@@ -1307,7 +1323,7 @@ func (n *Node) Extend(ctx context.Context, l Lease, minCatalog logentry.LSN) err
 		return receiptInvalid()
 	}
 	rid, rhas := r.Tenant.ID()
-	if rhas != has || rid != id || (has && r.Tenant.TypeID() != l.Tenant.TypeID()) {
+	if rhas != has || rid != id || (has && r.Tenant.TypeID() != tn.TypeID()) {
 		return dberr.New(reasons.TenantMismatch, "the receipt names an event of another partition than the field tenant of the request; send the tenant of the event")
 	}
 	if r.Kind != receiptKind || catalog.ObjectID(r.ObjectID) != t.id {
@@ -1316,7 +1332,7 @@ func (n *Node) Extend(ctx context.Context, l Lease, minCatalog logentry.LSN) err
 	var op commitrequest.StreamOp
 	switch l.Kind {
 	case LeaseScheduled:
-		op = commitrequest.StreamExtend{Stream: logentry.StreamID(r.ObjectID), HasTenant: has, TenantTypeID: r.Tenant.TypeID(), Tenant: id, EventID: r.EventID, Token: r.Token, LatestMicros: latestTimestampMicros}
+		op = commitrequest.StreamExtend{Stream: r.ObjectID, Tenant: r.Tenant, EventID: r.EventID, Token: r.Token, LatestMicros: latestTimestampMicros}
 	case LeaseDelivery:
 		stream, ok, err := n.consumerStream(sh, r.ObjectID)
 		if err != nil {
@@ -1326,7 +1342,7 @@ func (n *Node) Extend(ctx context.Context, l Lease, minCatalog logentry.LSN) err
 			return receiptInvalid()
 		}
 		op = commitrequest.ConsumerSettle{
-			Stream: stream, Consumer: r.ObjectID, HasTenant: has, TenantTypeID: r.Tenant.TypeID(), Tenant: id, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+			Stream: stream, Consumer: r.ObjectID, Tenant: r.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
 			Action: commitrequest.SettleExtend, LatestMicros: latestTimestampMicros,
 		}
 	default:
@@ -1350,7 +1366,7 @@ func settleReceipt(s string) (r keyspace.Receipt, ok bool) {
 		return keyspace.Receipt{}, false
 	}
 	if id, has := r.Tenant.ID(); has {
-		if _, err := tenant.Parse(r.Tenant.TypeID(), id, "the tenant of the receipt"); err != nil {
+		if _, err := tenant.Parse(uint64(r.Tenant.TypeID()), id, "the tenant of the receipt"); err != nil {
 			return keyspace.Receipt{}, false
 		}
 	}
@@ -1368,11 +1384,11 @@ func receiptInvalid() error {
 
 // latestTimestampMicros is the last instant of TIMESTAMP, in microseconds
 // since the Unix epoch: 9999-12-31 23:59:59.999999 UTC.
-const latestTimestampMicros = 253402300799999999
+const latestTimestampMicros ids.EpochMicros = 253402300799999999
 
 // consumerStream returns the Stream of the Consumer id in the catalog of sh.
 // ok is false when the catalog has no such Consumer.
-func (n *Node) consumerStream(sh *shardUnit, id uint64) (logentry.StreamID, bool, error) {
+func (n *Node) consumerStream(sh *shardUnit, id ids.ObjectID) (logentry.StreamID, bool, error) {
 	v, err := sh.machine.Views().View()
 	if err != nil {
 		return 0, false, dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server settles no event")
@@ -1407,7 +1423,7 @@ func (n *Node) consumerStream(sh *shardUnit, id uint64) (logentry.StreamID, bool
 // due, but not next. From the read that found it pending, a deadline that
 // passes later in the pass stays the next transition of the shard, and the
 // pass is due at it.
-func (n *Node) consumerTransition(ctx context.Context, sh *shardUnit, v *statemachine.View, now int64) (bool, error) {
+func (n *Node) consumerTransition(ctx context.Context, sh *shardUnit, v *statemachine.View, now ids.EpochMicros) (bool, error) {
 	p := &n.transitions
 	set, err := sh.consumers.at(v)
 	if err != nil {
@@ -1455,7 +1471,7 @@ func (n *Node) consumerTransition(ctx context.Context, sh *shardUnit, v *statema
 		}
 		switch {
 		case waiting && waitAt <= now:
-			n.consumers.ready(sh, []uint64{id})
+			n.consumers.ready(sh, []ids.ObjectID{id})
 		case waiting:
 			p.pend(waitAt)
 		}
@@ -1477,21 +1493,21 @@ func (n *Node) consumerOp(ctx context.Context, sh *shardUnit, op commitrequest.S
 	if err != nil {
 		return err
 	}
-	if ans.HasNextDue {
-		n.transitions.pend(ans.NextDue)
+	if due, ok := ans.NextDue.Get(); ok {
+		n.transitions.pend(due)
 	}
 	if ans.More {
 		return nil
 	}
 	n.transitions.finish(w)
 	if w.kind == consumerExpireWork {
-		n.consumers.ready(sh, []uint64{w.id})
+		n.consumers.ready(sh, []ids.ObjectID{w.id})
 	}
 	return nil
 }
 
 // consumerMeta reads the state of the Consumer id on the shard of v.
-func consumerMeta(v *statemachine.View, id uint64) (keyspace.ConsumerShardMeta, bool, error) {
+func consumerMeta(v *statemachine.View, id ids.ObjectID) (keyspace.ConsumerShardMeta, bool, error) {
 	raw, found, err := v.Get(keyspace.ConsumerShardMetaKey(id))
 	if err != nil || !found {
 		return keyspace.ConsumerShardMeta{}, false, err
@@ -1504,7 +1520,7 @@ func consumerMeta(v *statemachine.View, id uint64) (keyspace.ConsumerShardMeta, 
 // the shard of v that waits for a redelivery or is deferred is due, and
 // whether it has such an event. At that time, the Consumer can deliver
 // again.
-func waitDue(v *statemachine.View, id uint64) (at int64, found bool, err error) {
+func waitDue(v *statemachine.View, id ids.ObjectID) (at ids.EpochMicros, found bool, err error) {
 	key, _, found, err := firstKey(v, keyspace.ConsumerWaitDueSpan(id))
 	if err != nil || !found {
 		return 0, false, err
@@ -1518,7 +1534,7 @@ func waitDue(v *statemachine.View, id uint64) (at int64, found bool, err error) 
 // to delete at the leader time now: the DLQ holds more than its
 // dead_letter_max_size, or the bound of the bytes of each tenant is above its
 // dead_letter_max_size_per_tenant, so that a tenant can hold more.
-func dlqDue(v *statemachine.View, c adjudicator.Consumer, meta keyspace.ConsumerShardMeta, now int64) (at int64, due bool, err error) {
+func dlqDue(v *statemachine.View, c adjudicator.Consumer, meta keyspace.ConsumerShardMeta, now ids.EpochMicros) (at ids.EpochMicros, due bool, err error) {
 	if meta.ShardDLQCount == 0 {
 		return 0, false, nil
 	}
@@ -1537,17 +1553,17 @@ func dlqDue(v *statemachine.View, c adjudicator.Consumer, meta keyspace.Consumer
 	if err != nil {
 		return 0, false, err
 	}
-	if oldest > math.MaxInt64-c.DeadLetterMaxAge {
+	if oldest > ids.EpochMicros(math.MaxInt64).Sub(c.DeadLetterMaxAge) {
 		return 0, due, nil
 	}
-	at = oldest + c.DeadLetterMaxAge
+	at = oldest.Add(c.DeadLetterMaxAge)
 	return at, due || at <= now, nil
 }
 
 // consumersReady returns the callback with which the Adjudicator of sh says
 // which Consumers can deliver more.
-func (n *Node) consumersReady(sh *shardUnit) func([]uint64) {
-	return func(ids []uint64) { n.consumers.ready(sh, ids) }
+func (n *Node) consumersReady(sh *shardUnit) func([]ids.ObjectID) {
+	return func(consumers []ids.ObjectID) { n.consumers.ready(sh, consumers) }
 }
 
 // signal puts a value in c, unless it holds one. It does not wait.

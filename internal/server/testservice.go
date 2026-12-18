@@ -6,11 +6,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
-	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
+
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"

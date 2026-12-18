@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -39,7 +40,7 @@ var _ BitmapTxn = (*txn.Tx)(nil)
 
 // bitmapIndexSpec describes one single-column bitmap index on a table.
 type bitmapIndexSpec struct {
-	id      uint64
+	id      ids.IndexID
 	what    string
 	colPos  int
 	colType types.Type
@@ -60,7 +61,7 @@ func bitmapIndexSpecs(def *catalog.Table) ([]bitmapIndexSpec, error) {
 		}
 		col := def.Columns[pos]
 		specs = append(specs, bitmapIndexSpec{
-			id:      uint64(ix.ID),
+			id:      ix.ID,
 			what:    "the index " + col.Name,
 			colPos:  pos,
 			colType: col.Type,
@@ -78,7 +79,7 @@ func bitmapIndexByID(def *catalog.Table, indexID uint32) (bitmapIndexSpec, error
 		return bitmapIndexSpec{}, err
 	}
 	for _, s := range specs {
-		if s.id == uint64(indexID) {
+		if s.id == ids.IndexID(indexID) {
 			return s, nil
 		}
 	}
@@ -231,12 +232,12 @@ func (t Table) BitmapRowEntries(values []types.Value, rowID uint64) (BitmapRowEn
 	if err != nil {
 		return BitmapRowEntries{}, err
 	}
-	_, kt, pkBytes, err := keyspace.DecodeTableRowPrefix(rowKey, t.Def.TenantTypeID())
+	_, kt, pkBytes, err := keyspace.DecodeTableRowPrefix(rowKey, ids.TenantTypeID(t.Def.TenantTypeID()))
 	if err != nil {
 		return BitmapRowEntries{}, err
 	}
-	tableID := uint64(t.Def.ID)
-	mapKey, err := keyspace.RowIdMapKey(tableID, kt, rowID)
+	tableID := t.Def.ID
+	mapKey, err := keyspace.RowIdMapKey(tableID, kt, ids.RowID(rowID))
 	if err != nil {
 		return BitmapRowEntries{}, err
 	}
@@ -244,7 +245,7 @@ func (t Table) BitmapRowEntries(values []types.Value, rowID uint64) (BitmapRowEn
 		RowIDMapKey: mapKey,
 		PKBytes:     pkBytes,
 	}
-	chunkID := keyspace.BitmapChunkID(rowID)
+	chunkID := keyspace.BitmapChunkID(ids.RowID(rowID))
 	for _, spec := range specs {
 		enc, err := spec.encode(values)
 		if err != nil {
@@ -257,7 +258,7 @@ func (t Table) BitmapRowEntries(values []types.Value, rowID uint64) (BitmapRowEn
 			}
 			out.ForwardKeys = append(out.ForwardKeys, fk)
 		}
-		rk, err := keyspace.BitmapReverseKey(tableID, spec.id, kt, rowID)
+		rk, err := keyspace.BitmapReverseKey(tableID, spec.id, kt, ids.RowID(rowID))
 		if err != nil {
 			return BitmapRowEntries{}, err
 		}
@@ -267,7 +268,7 @@ func (t Table) BitmapRowEntries(values []types.Value, rowID uint64) (BitmapRowEn
 }
 
 func rowKeyTenantAndPK(def *catalog.Table, row *Row) (keyspace.Tenant, []byte, error) {
-	_, kt, pkBytes, err := keyspace.DecodeTableRowPrefix(row.key, def.TenantTypeID())
+	_, kt, pkBytes, err := keyspace.DecodeTableRowPrefix(row.key, ids.TenantTypeID(def.TenantTypeID()))
 	if err != nil {
 		return keyspace.Tenant{}, nil, err
 	}

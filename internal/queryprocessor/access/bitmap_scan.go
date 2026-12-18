@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -143,7 +144,7 @@ func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScan
 	if err != nil {
 		return err
 	}
-	tableID := uint64(t.Def.ID)
+	tableID := t.Def.ID
 	rowPrefix, err := keyspace.TableRowPrefix(tableID, kt)
 	if err != nil {
 		return err
@@ -178,7 +179,7 @@ func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScan
 			}
 			return fn(row, size)
 		}
-		mapKey, err := keyspace.RowIdMapKey(tableID, kt, rowID)
+		mapKey, err := keyspace.RowIdMapKey(tableID, kt, ids.RowID(rowID))
 		if err != nil {
 			return false, err
 		}
@@ -270,7 +271,7 @@ func streamLazyLinkOrigin(
 ) error {
 	p0 := probes[0]
 	hop0 := p0.hops[0]
-	tableID := uint64(t.Def.ID)
+	tableID := t.Def.ID
 
 	keyIdx := slices.IndexFunc(hop0.Cols, func(c scanplan.LinkCol[catalog.ReadSource]) bool { return !c.IsTenantKey })
 	if hop0.PKPrefix || (keyIdx >= 0 && hop0.Cols[keyIdx].IsSolePK) {
@@ -364,7 +365,7 @@ func streamLazyLinkOrigin(
 			if err := acct.Pass(len(key) + len(value)); err != nil {
 				return err
 			}
-			_, _, _, bv, chunkID, err := keyspace.DecodeBitmapForwardKey(key, t.Def.TenantTypeID(), valKind)
+			_, _, _, bv, chunkID, err := keyspace.DecodeBitmapForwardKey(key, ids.TenantTypeID(t.Def.TenantTypeID()), valKind)
 			if err != nil {
 				return err
 			}
@@ -409,7 +410,7 @@ func streamLazyLinkOrigin(
 					if pi == 0 {
 						known = &colVal
 					}
-					ok, err := probes[pi].probeRowID(tx, acct, rid, known, nil)
+					ok, err := probes[pi].probeRowID(tx, acct, uint64(rid), known, nil)
 					if err != nil {
 						loopErr = err
 						return false
@@ -418,7 +419,7 @@ func streamLazyLinkOrigin(
 						return true
 					}
 				}
-				more, err := fetchAndEmit(rid)
+				more, err := fetchAndEmit(uint64(rid))
 				if err != nil {
 					loopErr = err
 					return false
@@ -530,7 +531,7 @@ func scanNoBitmapCrossLink(tx ReverseTxn, acct *account.Statement, t Table, opts
 	// If every cross-link predicate degraded to AllRows (or none present),
 	// stream t's table_row directly for residual WHERE evaluation.
 	if len(evals) == 0 {
-		fullSpan, err := keyspace.TableRowSpan(uint64(t.Def.ID), kt.Scope())
+		fullSpan, err := keyspace.TableRowSpan(t.Def.ID, kt.Scope())
 		if err != nil {
 			return err
 		}
@@ -718,7 +719,7 @@ func scanNoBitmapCrossLink(tx ReverseTxn, acct *account.Statement, t Table, opts
 			return err
 		}
 	}
-	fullSpan, err := keyspace.TableRowSpan(uint64(t.Def.ID), kt.Scope())
+	fullSpan, err := keyspace.TableRowSpan(t.Def.ID, kt.Scope())
 	if err != nil {
 		return err
 	}

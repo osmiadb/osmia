@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
@@ -571,7 +572,7 @@ func snapshotOf(s *columnar.Store) colpart.Snapshot {
 type noParts struct{}
 
 // TableProjection returns a projection with no file.
-func (noParts) TableProjection(uint64) colpart.TableProjection { return noProjection{} }
+func (noParts) TableProjection(ids.ObjectID) colpart.TableProjection { return noProjection{} }
 
 // Close does nothing.
 func (noParts) Close() {}

@@ -11,7 +11,9 @@ import (
 
 	"google.golang.org/protobuf/encoding/protowire"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
 
@@ -146,7 +148,7 @@ func TestOutboxEntriesAreInTheOrderOfDelivery(t *testing.T) {
 	}
 	var es []entry
 	for range 200 {
-		pos := keyspace.OutboxPos{OriginShardMapEpoch: r.Uint64N(3), SourceLSN: r.Uint64N(1 << uint(r.IntN(64))), EmitOrdinal: r.Uint32N(5)}
+		pos := keyspace.OutboxPos{OriginShardMapEpoch: ids.ShardMapEpoch(r.Uint64N(3)), SourceLSN: r.Uint64N(1 << uint(r.IntN(64))), EmitOrdinal: r.Uint32N(5)}
 		key, err := keyspace.OutboxEntryKey(g, pos)
 		if err != nil {
 			t.Fatal(err)
@@ -265,12 +267,12 @@ func TestInboxDedupKeysRoundTrip(t *testing.T) {
 			t.Fatalf("the ranges of the receiver %+v do not hold the record %x as they should", dst, key)
 		}
 		for _, shard := range []string{"global", "shard_1", "a\x00b"} {
-			key, err := keyspace.InboxDedupCutoffKey(dst, 0, shard)
+			key, err := keyspace.InboxDedupCutoffKey(dst, 0, ids.ShardID(shard))
 			if err != nil {
 				t.Fatal(err)
 			}
 			got, err := keyspace.DecodeInboxDedupKey(key)
-			if err != nil || got != (keyspace.InboxDedupKey{Dst: dst, Cutoff: true, OriginShardID: shard}) {
+			if err != nil || got != (keyspace.InboxDedupKey{Dst: dst, Cutoff: true, OriginShardID: ids.ShardID(shard)}) {
 				t.Fatalf("DecodeInboxDedupKey(%x) = %+v, %v", key, got, err)
 			}
 			if events.Contains(key) || !cutoffs.Contains(key) || !all.Contains(key) {
@@ -312,7 +314,7 @@ func TestOutboxFixedValuesRoundTrip(t *testing.T) {
 		}
 	}
 	for _, m := range []int64{0, -1, math.MaxInt64, math.MinInt64} {
-		if got, err := keyspace.DecodeDedupCommittedAt(keyspace.EncodeDedupCommittedAt(m)); err != nil || got != m {
+		if got, err := keyspace.DecodeDedupCommittedAt(keyspace.EncodeDedupCommittedAt(ids.EpochMicros(m))); err != nil || got != ids.EpochMicros(m) {
 			t.Errorf("the time %d decodes to %d, %v", m, got, err)
 		}
 	}
@@ -322,12 +324,12 @@ func TestOutboxFixedValuesRoundTrip(t *testing.T) {
 		}
 	}
 	at := int64(1_700_000_000_123_456)
-	hour, _ := keyspace.OutboxHour(at)
-	e := keyspace.OutboxEntry{EmitHour: hour, EmittedAtMicros: at, EventID: [16]byte{7}, RetainedSize: 64}
+	hour, _ := keyspace.OutboxHour(ids.EpochMicros(at))
+	e := keyspace.OutboxEntry{EmitHour: hour, EmittedAtMicros: ids.EpochMicros(at), EventID: [16]byte{7}, RetainedSize: 64}
 	if got, err := keyspace.DecodeOutboxEntry(keyspace.EncodeOutboxEntry(e)); err != nil || got != e {
 		t.Errorf("the event %+v decodes to %+v, %v", e, got, err)
 	}
-	for _, bad := range []keyspace.OutboxEntry{{EmitHour: hour + 1, EmittedAtMicros: at}, {EmitHour: 0, EmittedAtMicros: -1}} {
+	for _, bad := range []keyspace.OutboxEntry{{EmitHour: hour + 1, EmittedAtMicros: ids.EpochMicros(at)}, {EmitHour: 0, EmittedAtMicros: -1}} {
 		if _, err := keyspace.DecodeOutboxEntry(keyspace.EncodeOutboxEntry(bad)); err == nil {
 			t.Errorf("DecodeOutboxEntry accepted the hour %d for the time %d", bad.EmitHour, bad.EmittedAtMicros)
 		}
@@ -362,7 +364,7 @@ func outboxPayloadSeeds() []keyspace.OutboxPayload {
 		{EventID: [16]byte{1}, OriginShardID: "global"},
 		{
 			EventID: [16]byte{2, 15: 3}, EmittedAtMicros: 1_700_000_000_000_000, CatalogVersion: 9, OriginShardID: "shard_1",
-			HasOrderingKey: true, Headers: []keyspace.OutboxHeader{{Name: "a", Value: "1"}, {Name: "b"}},
+			OrderingKey: opt.Some(""), Headers: []keyspace.OutboxHeader{{Name: "a", Value: "1"}, {Name: "b"}},
 			Columns: []byte{1, 2, 3}, CausedBy: [][16]byte{{4}, {5}},
 		},
 	}
@@ -395,7 +397,7 @@ func TestOutboxProtoValuesRoundTrip(t *testing.T) {
 		if again, err := keyspace.EncodeOutboxPayload(got); err != nil || !bytes.Equal(again, v) {
 			t.Errorf("the event %+v decodes to %+v, which encodes to other bytes: %v", p, got, err)
 		}
-		if got.EventID != p.EventID || got.OriginShardID != p.OriginShardID || got.HasOrderingKey != p.HasOrderingKey || !slices.Equal(got.Headers, p.Headers) || !slices.Equal(got.CausedBy, p.CausedBy) {
+		if got.EventID != p.EventID || got.OriginShardID != p.OriginShardID || got.OrderingKey.IsSome() != p.OrderingKey.IsSome() || !slices.Equal(got.Headers, p.Headers) || !slices.Equal(got.CausedBy, p.CausedBy) {
 			t.Errorf("the event %+v decodes to %+v", p, got)
 		}
 	}
@@ -653,7 +655,7 @@ func FuzzDecodeOutboxValues(f *testing.F) {
 			}
 		}
 		{
-			var m int64
+			var m ids.EpochMicros
 			var err error
 			fuzzcheck.Alloc(t, n, func() { m, err = keyspace.DecodeDedupCommittedAt(data) })
 			if err == nil {

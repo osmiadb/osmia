@@ -4,6 +4,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
@@ -48,7 +49,7 @@ func newUnsettledPageTxn(t *testing.T, c eventsCatalog, kt keyspace.Tenant, n ui
 	t.Helper()
 	tx := &unsettledPageTxn{pageTestTxn: newPageTestTxn(c), events: map[uint64][]byte{}}
 	if id, ok := kt.ID(); ok {
-		tn, err := tenant.Parse(kt.TypeID(), id, "the tenant")
+		tn, err := tenant.Parse(uint64(kt.TypeID()), id, "the tenant")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -61,7 +62,7 @@ func newUnsettledPageTxn(t *testing.T, c eventsCatalog, kt keyspace.Tenant, n ui
 		}
 		tx.Put(key, value)
 	}
-	id, b := uint64(c.consumer.ID), keyspace.BandInStream
+	id, b := c.consumer.ID, keyspace.BandInStream
 	e := c.events.(*catalog.Stream).Schema
 	tid, hasTenant := kt.ID()
 	for seq := uint64(1); seq <= n; seq++ {
@@ -74,12 +75,12 @@ func newUnsettledPageTxn(t *testing.T, c eventsCatalog, kt keyspace.Tenant, n ui
 			t.Fatal(err)
 		}
 		eventID := [16]byte{14: byte(seq >> 8), 15: byte(seq)}
-		data, err := logentry.EncodeStreamEvent(logentry.StreamEvent{EventID: eventID, Seq: seq, EmittedAt: 1, VisibleAt: 1, HasTenant: hasTenant, TenantTypeID: kt.TypeID(), Tenant: tid, Payload: payload})
+		data, err := logentry.EncodeStreamEvent(logentry.StreamEvent{EventID: eventID, Seq: seq, EmittedAt: 1, VisibleAt: 1, HasTenant: hasTenant, TenantTypeID: uint64(kt.TypeID()), Tenant: tid, Payload: payload})
 		if err != nil {
 			t.Fatal(err)
 		}
 		tx.events[seq] = data
-		place := keyspace.ConsumerQueuePos{QueuedAt: int64(seq), EnqueueSeq: seq}
+		place := keyspace.ConsumerQueuePos{QueuedAt: ids.EpochMicros(seq), EnqueueSeq: seq}
 		ev := keyspace.ConsumerEvent{StreamEventRef: keyspace.StreamEventRef{Pos: seq, Size: uint32(len(data))}, Seq: seq, EmittedAt: 1, VisibleAt: 1}
 		u := keyspace.EncodeConsumerUnsettled(keyspace.ConsumerUnsettled{EventID: eventID, Pos: seq, Place: place})
 		key, err := keyspace.ConsumerUnsettledKey(id, kt, b, seq)
@@ -91,8 +92,8 @@ func newUnsettledPageTxn(t *testing.T, c eventsCatalog, kt keyspace.Tenant, n ui
 			continue
 		}
 		key, err = keyspace.ConsumerActiveKey(id, kt, b, eventID)
-		put(key, err, keyspace.EncodeConsumerInflight(keyspace.ConsumerInflight{Event: ev, State: s, DueAt: due(seq), Place: place, DeliveredAt: 1}))
-		key, err = keyspace.ConsumerStateDueKey(id, kt, b, s, due(seq), seq)
+		put(key, err, keyspace.EncodeConsumerInflight(keyspace.ConsumerInflight{Event: ev, State: s, DueAt: ids.EpochMicros(due(seq)), Place: place, DeliveredAt: 1}))
+		key, err = keyspace.ConsumerStateDueKey(id, kt, b, s, ids.EpochMicros(due(seq)), seq)
 		put(key, err, u)
 	}
 	return tx

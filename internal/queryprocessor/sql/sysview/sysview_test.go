@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -137,7 +138,7 @@ func (s *state) ClearBitmapBit(chunkKey []byte, offset uint16) error {
 }
 
 func (s *state) TakeRowID(tableID catalog.ObjectID, ten keyspace.Tenant) (uint64, error) {
-	k, err := keyspace.RowIdCounterKey(uint64(tableID), ten)
+	k, err := keyspace.RowIdCounterKey(tableID, ten)
 	if err != nil {
 		return 0, err
 	}
@@ -772,6 +773,6 @@ func TestNominalTypesLinksSharedAndIndexesInSystemViews(t *testing.T) {
 	}
 }
 
-func (*state) RecordReadReverseBitmap(catalog.ReadSource, uint64, uint64, keyspace.Tenant, *bitmap.RoaringBitmap) error {
+func (*state) RecordReadReverseBitmap(catalog.ReadSource, ids.ObjectID, ids.IndexID, keyspace.Tenant, *bitmap.RoaringBitmap) error {
 	return nil
 }

@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -93,7 +94,7 @@ func keyTenant(t *catalog.Table, key string) (ref string, ok bool) {
 	if t == nil || !t.HasTenant() {
 		return "", false
 	}
-	_, kt, _, err := keyspace.DecodeTableRowPrefix([]byte(key), t.TenantTypeID())
+	_, kt, _, err := keyspace.DecodeTableRowPrefix([]byte(key), ids.TenantTypeID(t.TenantTypeID()))
 	if err != nil {
 		return "", false
 	}
@@ -101,7 +102,7 @@ func keyTenant(t *catalog.Table, key string) (ref string, ok bool) {
 	if !ok {
 		return "", false
 	}
-	return sqlmodel.TenantRef(kt.TypeID(), id), true
+	return sqlmodel.TenantRef(uint64(kt.TypeID()), id), true
 }
 
 // describeTenantRow returns the row whose key is key, of the tenant tn, in a

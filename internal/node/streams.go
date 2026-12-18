@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -52,7 +53,9 @@ const noTransition = math.MaxInt64
 const faultPromotionHold = "promotion_hold"
 
 // promotionHeld reports whether faultPromotionHold is on.
-func promotionHeld() bool { return testport.Enabled && testport.Fault(testport.Clock, faultPromotionHold) }
+func promotionHeld() bool {
+	return testport.Enabled && testport.Fault(testport.Clock, faultPromotionHold)
+}
 
 // stateReader returns the reader of the state of views for the Adjudicator:
 // it waits until views applied from, and takes a View, which the read reads
@@ -120,7 +123,7 @@ type streamDef struct {
 type eventObject struct {
 	id           catalog.ObjectID
 	hasMaxAge    bool
-	maxAgeMicros int64
+	maxAgeMicros ids.DurationMicros
 }
 
 // streamCatalog keeps the Streams and the Queues of the last catalog version
@@ -150,7 +153,7 @@ func (c *streamCatalog) of(v *statemachine.View) ([]eventObject, error) {
 	}
 	defs := make([]eventObject, 0, len(streams)+len(queues))
 	for _, d := range streams {
-		defs = append(defs, eventObject{id: d.def.ID, hasMaxAge: d.def.HasMaxAge, maxAgeMicros: d.def.MaxAgeMicros})
+		defs = append(defs, eventObject{id: d.def.ID, hasMaxAge: d.def.HasMaxAge, maxAgeMicros: ids.DurationMicros(d.def.MaxAgeMicros)})
 	}
 	for _, q := range queues {
 		defs = append(defs, eventObject{id: q.def.ID})
@@ -250,13 +253,13 @@ func firstKey(v *statemachine.View, span keyspace.Span) (key, value []byte, foun
 // when the Has field is true.
 type streamTimes struct {
 	hasOldest, hasNext, hasMinPos bool
-	oldest, next                  int64
+	oldest, next                  ids.EpochMicros
 	minPos                        uint64
 }
 
 // readStreamTimes reads the streamTimes of the stream id in the state v: the
 // first key of each of its indexes of the tenants.
-func readStreamTimes(v *statemachine.View, id uint64) (streamTimes, error) {
+func readStreamTimes(v *statemachine.View, id ids.ObjectID) (streamTimes, error) {
 	var st streamTimes
 	key, _, found, err := firstKey(v, keyspace.StreamShardAgeSpan(id))
 	if err == nil && found {
@@ -288,7 +291,7 @@ func readStreamTimes(v *statemachine.View, id uint64) (streamTimes, error) {
 // nextExpiry returns the time at which the next event of the stream d
 // expires, or becomes visible and can expire, as st shows them. ok is false
 // when no event can expire.
-func (st streamTimes) nextExpiry(d eventObject) (at int64, ok bool) {
+func (st streamTimes) nextExpiry(d eventObject) (at ids.EpochMicros, ok bool) {
 	if !d.hasMaxAge {
 		return 0, false
 	}
@@ -296,10 +299,10 @@ func (st streamTimes) nextExpiry(d eventObject) (at int64, ok bool) {
 	if st.hasNext && (!ok || st.next < first) {
 		first, ok = st.next, true
 	}
-	if !ok || first > math.MaxInt64-d.maxAgeMicros {
+	if !ok || first > ids.EpochMicros(math.MaxInt64).Sub(d.maxAgeMicros) {
 		return 0, false
 	}
-	return first + d.maxAgeMicros, true
+	return first.Add(d.maxAgeMicros), true
 }
 
 // deadRanges returns the ranges of the positions of a stream below below
@@ -368,7 +371,7 @@ func (n *Node) nextPass() time.Time {
 // that a commit gave before.
 func (n *Node) waitPass(at time.Time) background.Next {
 	for {
-		n.transitions.waitUntil(at.UnixMicro())
+		n.transitions.waitUntil(ids.EpochMicrosOf(at))
 		next := n.nextPass()
 		if !next.Before(at) {
 			return background.Next{At: at}
@@ -381,10 +384,10 @@ func (n *Node) waitPass(at time.Time) background.Next {
 // microseconds since the Unix epoch, as the NextDue of its answer. The
 // pass of the transitions runs at that time, and the task wakes when it
 // waits for a later time. It does not wait.
-func (n *Node) noteTransition(sh *shardUnit, at int64) {
+func (n *Node) noteTransition(sh *shardUnit, at ids.EpochMicros) {
 	for {
 		cur := sh.noted.Load()
-		if at >= cur || sh.noted.CompareAndSwap(cur, at) {
+		if int64(at) >= cur || sh.noted.CompareAndSwap(cur, int64(at)) {
 			break
 		}
 	}
@@ -421,7 +424,7 @@ func (n *Node) shardTransition(ctx context.Context, sh *shardUnit) (bool, error)
 	if err != nil {
 		return false, errors.Join(err, v.Close())
 	}
-	now := adj.LeaderTime().UnixMicro()
+	now := ids.EpochMicrosOf(adj.LeaderTime())
 	defs, err := n.streamDefs.of(v)
 	ran := false
 	if err == nil {
@@ -444,10 +447,10 @@ func (n *Node) shardTransition(ctx context.Context, sh *shardUnit) (bool, error)
 // pass did not finish: it makes the due scheduled events of a stream
 // visible, or deletes its expired events. It reports false when there is
 // none.
-func (n *Node) streamTransition(ctx context.Context, sh *shardUnit, v *statemachine.View, defs []eventObject, now int64) (bool, error) {
+func (n *Node) streamTransition(ctx context.Context, sh *shardUnit, v *statemachine.View, defs []eventObject, now ids.EpochMicros) (bool, error) {
 	p := &n.transitions
 	for _, d := range defs {
-		id := uint64(d.id)
+		id := d.id
 		st, err := readStreamTimes(v, id)
 		if err != nil {
 			return false, err
@@ -478,15 +481,15 @@ func (n *Node) transition(ctx context.Context, sh *shardUnit, catalogVersion log
 		return err
 	}
 	ans, err := adj.Commit(ctx, commitrequest.Request{
-		Snapshot:  sh.log.CommittedLSN(),
-		StreamOps: []commitrequest.StreamOp{op},
-		Catalog:   catalogVersion,
+		Snapshot:           sh.log.CommittedLSN(),
+		StreamOps:          []commitrequest.StreamOp{op},
+		BaseCatalogVersion: ids.CatalogVersion(catalogVersion),
 	})
 	if err != nil {
 		return err
 	}
-	if ans.Kind == commitrequest.Committed && ans.HasNextDue {
-		n.transitions.pend(ans.NextDue)
+	if due, ok := ans.NextDue.Get(); ans.Kind == commitrequest.Committed && ok {
+		n.transitions.pend(due)
 	}
 	switch ans.Kind {
 	case commitrequest.Committed:
@@ -559,7 +562,7 @@ func (n *Node) retireFirst(ctx context.Context, sh *shardUnit, v *statemachine.V
 		return false, err
 	}
 	for _, d := range defs {
-		id := uint64(d.id)
+		id := d.id
 		w := passWork{retireWork, id}
 		if n.retirement.finished(w) {
 			continue
@@ -658,24 +661,18 @@ func (n *Node) wakeForWork(sh *shardUnit, req commitrequest.Request, ans commitr
 // for any other operation, such as a settlement of an event of a Stream,
 // whose events stay after their Consumers settle them.
 func outboxRoomOf(sh *shardUnit, op commitrequest.StreamOp) (room outboxRoom, ok bool) {
-	tenant := func(has bool, typeID uint64, id string) keyspace.Tenant {
-		if !has {
-			return keyspace.NoTenant()
-		}
-		return keyspace.ForTenant(typeID, id)
-	}
 	switch op := op.(type) {
 	case commitrequest.ConsumerSettle:
-		if op.Consumer != uint64(op.Stream) {
+		if op.Consumer != op.Stream {
 			return outboxRoom{}, false
 		}
-		return outboxRoom{shard: sh.id, target: uint64(op.Stream), tenant: tenant(op.HasTenant, op.TenantTypeID, op.Tenant)}, true
+		return outboxRoom{shard: sh.id, target: op.Stream, tenant: op.Tenant}, true
 	case commitrequest.StreamTruncate:
-		return outboxRoom{shard: sh.id, target: uint64(op.Stream), tenant: tenant(op.HasTenant, op.TenantTypeID, op.Tenant)}, true
+		return outboxRoom{shard: sh.id, target: op.Stream, tenant: op.Tenant}, true
 	case commitrequest.StreamPurgeTenant:
-		return outboxRoom{shard: sh.id, target: uint64(op.Stream), tenant: keyspace.ForTenant(op.TenantTypeID, op.Tenant)}, true
+		return outboxRoom{shard: sh.id, target: op.Stream, tenant: keyspace.ForTenant(op.TenantTypeID, op.Tenant)}, true
 	case commitrequest.StreamExpire:
-		return outboxRoom{shard: sh.id, target: uint64(op.Stream), anyTenant: true}, true
+		return outboxRoom{shard: sh.id, target: op.Stream, anyTenant: true}, true
 	}
 	return outboxRoom{}, false
 }
@@ -690,10 +687,10 @@ func (n *Node) retire(ctx context.Context, sh *shardUnit, v *statemachine.View, 
 		return err
 	}
 	ans, err := adj.Commit(ctx, commitrequest.Request{
-		Snapshot:  v.LSN(),
-		Writes:    []commitrequest.Range{commitrequest.Point(keyspace.StreamEndKey(uint64(d.Stream)))},
-		Mutations: []logentry.Mutation{d},
-		Catalog:   v.CatalogVersion(),
+		Snapshot:           v.LSN(),
+		Writes:             []commitrequest.Range{commitrequest.Point(keyspace.StreamEndKey(d.Stream))},
+		Mutations:          []logentry.Mutation{d},
+		BaseCatalogVersion: ids.CatalogVersion(v.CatalogVersion()),
 	})
 	if err != nil {
 		return err
@@ -723,10 +720,10 @@ func (n *Node) retire(ctx context.Context, sh *shardUnit, v *statemachine.View, 
 // state, such as a request that lost to another: it runs again
 // retryInterval after now. A pending deadline that passed since its
 // read stays: the pass is due again at once, and runs it.
-func setNextTransition(sh *shardUnit, v *statemachine.View, defs []eventObject, now, pending int64) error {
-	next := int64(noTransition)
+func setNextTransition(sh *shardUnit, v *statemachine.View, defs []eventObject, now, pending ids.EpochMicros) error {
+	next := ids.EpochMicros(noTransition)
 	for _, d := range defs {
-		st, err := readStreamTimes(v, uint64(d.id))
+		st, err := readStreamTimes(v, d.id)
 		if err != nil {
 			return err
 		}
@@ -738,9 +735,9 @@ func setNextTransition(sh *shardUnit, v *statemachine.View, defs []eventObject, 
 		}
 	}
 	if next <= now {
-		next = now + retryInterval.Microseconds()
+		next = now.Add(ids.DurationMicrosOf(retryInterval))
 	}
-	sh.nextTransition.Store(min(next, pending))
+	sh.nextTransition.Store(int64(min(next, pending)))
 	return nil
 }
 
@@ -760,7 +757,7 @@ func (e expiringViews) View() (queryprocessor.View, error) {
 
 // shardStats returns the counts of the events of the stream id on the shard
 // of the state v.
-func shardStats(v *statemachine.View, id uint64) (keyspace.StreamShardStats, error) {
+func shardStats(v *statemachine.View, id ids.ObjectID) (keyspace.StreamShardStats, error) {
 	raw, found, err := v.Get(keyspace.StreamShardStatsKey(id))
 	if err != nil || !found {
 		return keyspace.StreamShardStats{}, err
@@ -772,7 +769,7 @@ func shardStats(v *statemachine.View, id uint64) (keyspace.StreamShardStats, err
 // Data Shard: the keys of its events and of its counts, and its positions in
 // the Stream layer.
 func streamDropMutations(id catalog.ObjectID) []logentry.Mutation {
-	events, meta := keyspace.StreamEventGroupSpan(uint64(id)), keyspace.StreamMetaGroupSpan(uint64(id))
+	events, meta := keyspace.StreamEventGroupSpan(id), keyspace.StreamMetaGroupSpan(id)
 	return []logentry.Mutation{
 		logentry.TableDeleteRange{Lower: events.Start, Upper: events.End},
 		logentry.TableDeleteRange{Lower: meta.Start, Upper: meta.End},

@@ -59,3 +59,23 @@ func TestDurationMicrosCutsTowardZeroAndKeepsTheRange(t *testing.T) {
 		}
 	}
 }
+
+func TestEpochMicrosAddAndSubMoveByADuration(t *testing.T) {
+	for _, c := range []struct {
+		e ids.EpochMicros
+		d ids.DurationMicros
+	}{
+		{0, 0},
+		{1_000_000, 1},
+		{-5, 7},
+		{math.MaxInt64 - 3, 3},
+		{math.MinInt64 + 3, -3},
+	} {
+		if got, want := c.e.Add(c.d), ids.EpochMicros(int64(c.e)+int64(c.d)); got != want {
+			t.Errorf("EpochMicros(%d).Add(%d) = %d; want %d", c.e, c.d, got, want)
+		}
+		if got := c.e.Add(c.d).Sub(c.d); got != c.e {
+			t.Errorf("EpochMicros(%d).Add(%d).Sub(%d) = %d; want %d", c.e, c.d, c.d, got, c.e)
+		}
+	}
+}

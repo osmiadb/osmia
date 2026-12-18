@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -27,7 +28,7 @@ func readOutbox(c *Context, yield func(row systemviews.OutboxRow[types.Value]) e
 		return errors.New("system.outbox reads the keys of each shard, and the read has no reader of them")
 	}
 	span := keyspace.OutboxDestIndexAllSpan()
-	return c.SystemShardLookup(span.Start, span.End, func(shardID string, key, _ []byte) error {
+	return c.SystemShardLookup(span.Start, span.End, func(shardID ids.ShardID, key, _ []byte) error {
 		if err := c.Acct.Pass(len(key)); err != nil {
 			return err
 		}
@@ -54,7 +55,7 @@ func readOutbox(c *Context, yield func(row systemviews.OutboxRow[types.Value]) e
 		if err != nil {
 			return err
 		}
-		oldest, ok := timeval.TimestampFromMicros(meta.OldestEmittedAtMicros)
+		oldest, ok := timeval.TimestampFromMicros(int64(meta.OldestEmittedAtMicros))
 		if !ok {
 			return fmt.Errorf("a group of EMIT ASYNC INTO has the commit time %d microseconds, outside the range of TIMESTAMP", meta.OldestEmittedAtMicros)
 		}
@@ -77,7 +78,7 @@ func readOutbox(c *Context, yield func(row systemviews.OutboxRow[types.Value]) e
 			}
 		}
 		return yield(systemviews.OutboxRow[types.Value]{
-			ShardId:          types.StringValue(shardID),
+			ShardId:          types.StringValue(string(shardID)),
 			SourceTenantType: srcType,
 			SourceTenant:     src,
 			TargetType:       types.StringValue(target),
@@ -100,9 +101,9 @@ func (c *Context) outboxParty(t keyspace.Tenant) (typeName, id types.Value, err 
 	if !ok {
 		return types.Null(), types.Null(), nil
 	}
-	name, err := c.tenantTypeName(t.TypeID())
+	name, err := c.tenantTypeName(uint64(t.TypeID()))
 	if err != nil {
-		if _, named := c.tenantTypes[t.TypeID()]; c.tenantTypes == nil || named {
+		if _, named := c.tenantTypes[uint64(t.TypeID())]; c.tenantTypes == nil || named {
 			return types.Value{}, types.Value{}, err
 		}
 		name = fmt.Sprintf("#%d", t.TypeID())

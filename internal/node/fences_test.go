@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -57,23 +58,23 @@ func TestTheNodeKnowsTheFencesOfTheTenantsAcrossARestart(t *testing.T) {
 	if _, _, err := lead.ExecuteBatch(t.Context(), queryprocessor.Batch{Tenant: tn, Steps: []queryprocessor.Step{{SQL: "FENCE TENANT"}}, Fence: token}); err != nil {
 		t.Fatalf("FENCE TENANT: %v", err)
 	}
-	fence, fenced, err := n.LookupTenantFence(tn.TypeID(), id)
+	fence, fenced, err := n.LookupTenantFence(ids.TenantTypeID(tn.TypeID()), id)
 	if err != nil || !fenced || fence.TokenDigest != token.Sum() {
 		t.Fatalf("LookupTenantFence = %+v, %t, %v, want the fence of the token", fence, fenced, err)
 	}
-	shard := shardmap.Default().ShardForTenant(tn.TypeID(), id)
+	shard := shardmap.Default().ShardForTenant(ids.TenantTypeID(tn.TypeID()), id)
 	counts := map[string]int{}
 	for _, c := range n.FencedTenantCount() {
 		counts[c.ShardID] = c.Count
 	}
-	if len(counts) != len(shardmap.DefaultDataShardIDs()) || counts[shard] != 1 {
+	if len(counts) != len(shardmap.DefaultDataShardIDs()) || counts[string(shard)] != 1 {
 		t.Fatalf("FencedTenantCount = %v, want each Data Shard but the Global Shard, with 1 on %s", counts, shard)
 	}
 	lines := scrapeMetricLines(t, reg)
 	if got, want := lines[fmt.Sprintf(`osmia_fenced_tenants{shard_id=%q}`, shard)], fmt.Sprintf(`osmia_fenced_tenants{shard_id=%q} 1`, shard); got != want {
 		t.Errorf("/metrics has %q, want %q", got, want)
 	}
-	for _, id := range []string{shardmap.MetaID, shardmap.GlobalID} {
+	for _, id := range []string{string(shardmap.MetaID), string(shardmap.GlobalID)} {
 		if got, ok := lines[fmt.Sprintf(`osmia_fenced_tenants{shard_id=%q}`, id)]; ok {
 			t.Errorf("/metrics has %q, a series of a shard that holds no tenant", got)
 		}
@@ -91,7 +92,7 @@ func TestTheNodeKnowsTheFencesOfTheTenantsAcrossARestart(t *testing.T) {
 			t.Errorf("unexpected exit codes: %v", *codes)
 		}
 	})
-	again, fenced, err := n.LookupTenantFence(tn.TypeID(), id)
+	again, fenced, err := n.LookupTenantFence(ids.TenantTypeID(tn.TypeID()), id)
 	if err != nil || !fenced || again != fence {
 		t.Fatalf("LookupTenantFence after the restart = %+v, %t, %v, want %+v", again, fenced, err, fence)
 	}

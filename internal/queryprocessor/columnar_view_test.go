@@ -6,6 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/accesstest"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -57,7 +58,7 @@ type probeView struct {
 	probe func() error
 }
 
-func (v probeView) TableProjection(uint64) colpart.TableProjection {
+func (v probeView) TableProjection(ids.ObjectID) colpart.TableProjection {
 	return probeParts{probePart{probe: v.probe}}
 }
 
@@ -84,7 +85,7 @@ type probeReader struct {
 
 func (probeReader) Rows() int { return 1 }
 
-func (r probeReader) Read(*colpart.ColBatch, int, int, []uint64, colpart.Sys) error {
+func (r probeReader) Read(*colpart.ColBatch, int, int, []ids.ColumnID, colpart.Sys) error {
 	return r.probe()
 }
 

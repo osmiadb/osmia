@@ -16,10 +16,12 @@ import (
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
@@ -159,13 +161,13 @@ const latestMicros = 253402300799999999
 
 // at returns e with the schedule VISIBLE AT the time at, in microseconds.
 func at(e commitrequest.StreamEmit, at int64, token uint64) commitrequest.StreamEmit {
-	e.Schedule = commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: at, LatestMicros: latestMicros, Token: token}
+	e.Schedule = commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: ids.EpochMicros(at), LatestMicros: latestMicros, Token: token}
 	return e
 }
 
 // after returns e with the schedule VISIBLE AFTER the period d.
 func after(e commitrequest.StreamEmit, d time.Duration, token uint64) commitrequest.StreamEmit {
-	e.Schedule = commitrequest.Schedule{Kind: commitrequest.ScheduleAfter, AfterMicros: d.Microseconds(), LatestMicros: latestMicros, Token: token}
+	e.Schedule = commitrequest.Schedule{Kind: commitrequest.ScheduleAfter, AfterMicros: ids.DurationMicros(d.Microseconds()), LatestMicros: latestMicros, Token: token}
 	return e
 }
 
@@ -178,7 +180,7 @@ func named(e commitrequest.StreamEmit, name string, ignore bool) commitrequest.S
 
 // cancelOf returns a CANCEL of the event of the scheduled EMIT e.
 func cancelOf(e commitrequest.StreamEmit) commitrequest.StreamCancel {
-	return commitrequest.StreamCancel{Stream: e.Stream, HasTenant: e.Event.HasTenant, TenantTypeID: e.Event.TenantTypeID, Tenant: e.Event.Tenant, EventID: e.Event.EventID, Token: e.Schedule.Token}
+	return commitrequest.StreamCancel{Stream: e.Stream, Tenant: tenantOfParts(e.Event.HasTenant, ids.TenantTypeID(e.Event.TenantTypeID), e.Event.Tenant), EventID: e.Event.EventID, Token: e.Schedule.Token}
 }
 
 // commitOps commits the operations as one request.
@@ -350,11 +352,12 @@ func (m streamModel) apply(ops []commitrequest.StreamOp, now int64) modelEffect 
 			continue
 		}
 		expired[e.Stream] = true
-		if !e.Limits.HasMaxAge {
+		maxAge, hasMaxAge := e.Limits.MaxAge.Get()
+		if !hasMaxAge {
 			continue
 		}
 		s := out.stream(e.Stream)
-		for s.removeOldest(func(ev modelEvent) bool { return ev.visible <= now-e.Limits.MaxAgeMicros }) {
+		for s.removeOldest(func(ev modelEvent) bool { return ev.visible <= now-int64(maxAge) }) {
 		}
 	}
 	reject := func(r reasons.Error) modelEffect {
@@ -378,27 +381,27 @@ func (m streamModel) apply(ops []commitrequest.StreamOp, now int64) modelEffect 
 			fx.ignored = append(fx.ignored, false)
 			visible, sch := now, op.Schedule
 			switch {
-			case sch.Kind == commitrequest.ScheduleAt && sch.AtMicros > now:
-				visible = sch.AtMicros
+			case sch.Kind == commitrequest.ScheduleAt && sch.AtMicros > ids.EpochMicros(now):
+				visible = int64(sch.AtMicros)
 			case sch.Kind == commitrequest.ScheduleAfter && sch.AfterMicros > 0:
-				if sch.AfterMicros > sch.LatestMicros-now {
+				if int64(sch.AfterMicros) > int64(sch.LatestMicros)-now {
 					return reject(reasons.ValueOutOfRange)
 				}
-				visible = now + sch.AfterMicros
+				visible = int64(ids.DurationMicros(now) + sch.AfterMicros)
 			}
 			size := op.Event.Size()
 			all := func(modelEvent) bool { return true }
-			if lim.HasMaxSizePerTenant && op.Event.HasTenant {
-				for lim.DropOldest && s.size(ofTenant)+size > lim.MaxSizePerTenant && s.removeOldest(ofTenant) {
+			if most, ok := lim.MaxSizePerTenant.Get(); ok && op.Event.HasTenant {
+				for lim.DropOldest && s.size(ofTenant)+size > most && s.removeOldest(ofTenant) {
 				}
-				if s.size(ofTenant)+size > lim.MaxSizePerTenant {
+				if s.size(ofTenant)+size > most {
 					return reject(reasons.TenantQuotaExceeded)
 				}
 			}
-			if lim.HasMaxSize {
-				for lim.DropOldest && s.size(all)+size > lim.MaxSize && s.removeOldest(all) {
+			if most, ok := lim.MaxSize.Get(); ok {
+				for lim.DropOldest && s.size(all)+size > most && s.removeOldest(all) {
 				}
-				if s.size(all)+size > lim.MaxSize {
+				if s.size(all)+size > most {
 					return reject(reasons.BufferFull)
 				}
 			}
@@ -407,7 +410,7 @@ func (m streamModel) apply(ops []commitrequest.StreamOp, now int64) modelEffect 
 				id: op.Event.EventID, token: sch.Token, hasName: op.Event.HasName, name: op.Event.Name,
 			}
 			if sch.Kind == commitrequest.ScheduleAfter {
-				ev.after = sch.AfterMicros
+				ev.after = int64(sch.AfterMicros)
 			}
 			s.events = append(s.events, ev)
 			s.nextSeq++
@@ -415,20 +418,22 @@ func (m streamModel) apply(ops []commitrequest.StreamOp, now int64) modelEffect 
 			s.emitted = true
 		case commitrequest.StreamTruncate:
 			s := out.stream(op.Stream)
-			s.events = slices.DeleteFunc(s.events, func(ev modelEvent) bool { return ev.tenant == op.Tenant })
+			s.events = slices.DeleteFunc(s.events, func(ev modelEvent) bool { return ev.tenant == tenantID(op.Tenant) })
 		case commitrequest.StreamPurgeTenant:
 			s := out.stream(op.Stream)
 			s.events = slices.DeleteFunc(s.events, func(ev modelEvent) bool { return ev.tenant == op.Tenant })
 		case commitrequest.StreamExpire:
 			s := out.stream(op.Stream)
-			for n := 0; n < commitrequest.MaxExpiredEvents && s.removeOldest(func(ev modelEvent) bool { return ev.visible <= now-op.MaxAgeMicros }); n++ {
+			for n := 0; n < commitrequest.MaxExpiredEvents && s.removeOldest(func(ev modelEvent) bool {
+				return ids.DurationMicros(ev.visible) <= ids.DurationMicros(now)-op.MaxAgeMicros
+			}); n++ {
 			}
 		case commitrequest.StreamPromote:
 			out.stream(op.Stream).promote(now)
 		case commitrequest.StreamCancel:
 			s := out.stream(op.Stream)
 			i := slices.IndexFunc(s.events, func(ev modelEvent) bool {
-				return ev.scheduled && ev.tenant == op.Tenant && ev.id == op.EventID && ev.token == op.Token
+				return ev.scheduled && ev.tenant == tenantID(op.Tenant) && ev.id == op.EventID && ev.token == op.Token
 			})
 			if i < 0 {
 				return reject(reasons.ReceiptInvalid)
@@ -457,7 +462,7 @@ func (m streamModel) keysOf(t *testing.T) map[string][]byte {
 	}
 	out := map[string][]byte{}
 	for id, s := range m {
-		sid := uint64(id)
+		sid := id
 		var shard keyspace.StreamShardStats
 		stats := map[string]*keyspace.StreamTenantStats{}
 		for _, ev := range s.events {
@@ -472,17 +477,17 @@ func (m streamModel) keysOf(t *testing.T) map[string][]byte {
 			idValue := keyspace.EncodeStreamEventIDValue(ev.id)
 			if ev.scheduled {
 				out[must(keyspace.StreamSchedByIDKey(sid, tn, ev.id))] = keyspace.EncodeStreamScheduled(keyspace.StreamScheduled{
-					StreamEventRef: ref, Seq: ev.seq, EmittedAt: ev.emitted, VisibleAt: ev.visible, AfterMicros: ev.after, Token: ev.token,
-					HasName: ev.hasName, Name: ev.name,
+					StreamEventRef: ref, Seq: ev.seq, EmittedAt: ids.EpochMicros(ev.emitted), VisibleAt: ids.EpochMicros(ev.visible), AfterMicros: ids.DurationMicros(ev.after), Token: ev.token,
+					Name: optionalOf(ev.hasName, ev.name),
 				})
-				out[must(keyspace.StreamSchedByTimeKey(sid, tn, ev.visible, ev.seq))] = idValue
+				out[must(keyspace.StreamSchedByTimeKey(sid, tn, ids.EpochMicros(ev.visible), ev.seq))] = idValue
 				if ev.hasName {
 					out[must(keyspace.StreamSchedByNameKey(sid, tn, ev.name))] = idValue
 				}
 				out[must(keyspace.StreamSchedBySeqKey(sid, tn, ev.seq))] = idValue
-				out[must(keyspace.StreamSchedByEmittedAtKey(sid, tn, ev.emitted, ev.seq))] = idValue
-				if st.ScheduledCount == 0 || ev.visible < st.NextScheduledAt || (ev.visible == st.NextScheduledAt && ev.seq < st.NextScheduledSeq) {
-					st.NextScheduledAt, st.NextScheduledSeq = ev.visible, ev.seq
+				out[must(keyspace.StreamSchedByEmittedAtKey(sid, tn, ids.EpochMicros(ev.emitted), ev.seq))] = idValue
+				if st.ScheduledCount == 0 || ids.EpochMicros(ev.visible) < st.NextScheduledAt || (ids.EpochMicros(ev.visible) == st.NextScheduledAt && ev.seq < st.NextScheduledSeq) {
+					st.NextScheduledAt, st.NextScheduledSeq = ids.EpochMicros(ev.visible), ev.seq
 				}
 				st.ScheduledCount++
 				st.ScheduledBytes += ev.size
@@ -490,11 +495,11 @@ func (m streamModel) keysOf(t *testing.T) map[string][]byte {
 				shard.ScheduledBytes += ev.size
 				continue
 			}
-			out[must(keyspace.StreamBySeqKey(sid, tn, ev.seq))] = keyspace.EncodeStreamBySeqValue(keyspace.StreamBySeqValue{StreamEventRef: ref, EmittedAt: ev.emitted, VisibleAt: ev.visible})
-			out[must(keyspace.StreamByEmittedAtKey(sid, tn, ev.emitted, ev.seq))] = keyspace.EncodeStreamByEmittedAtValue(keyspace.StreamByEmittedAtValue{StreamEventRef: ref, VisibleAt: ev.visible})
-			out[must(keyspace.StreamByVisibleAtKey(sid, tn, ev.visible, ev.seq))] = keyspace.EncodeStreamByVisibleAtValue(keyspace.StreamByVisibleAtValue{StreamEventRef: ref, EmittedAt: ev.emitted, EventID: ev.id})
-			if st.VisibleCount == 0 || ev.visible < st.OldestVisibleAt || (ev.visible == st.OldestVisibleAt && ev.seq < st.OldestVisibleSeq) {
-				st.OldestVisibleAt, st.OldestVisibleSeq = ev.visible, ev.seq
+			out[must(keyspace.StreamBySeqKey(sid, tn, ev.seq))] = keyspace.EncodeStreamBySeqValue(keyspace.StreamBySeqValue{StreamEventRef: ref, EmittedAt: ids.EpochMicros(ev.emitted), VisibleAt: ids.EpochMicros(ev.visible)})
+			out[must(keyspace.StreamByEmittedAtKey(sid, tn, ids.EpochMicros(ev.emitted), ev.seq))] = keyspace.EncodeStreamByEmittedAtValue(keyspace.StreamByEmittedAtValue{StreamEventRef: ref, VisibleAt: ids.EpochMicros(ev.visible)})
+			out[must(keyspace.StreamByVisibleAtKey(sid, tn, ids.EpochMicros(ev.visible), ev.seq))] = keyspace.EncodeStreamByVisibleAtValue(keyspace.StreamByVisibleAtValue{StreamEventRef: ref, EmittedAt: ids.EpochMicros(ev.emitted), EventID: ev.id})
+			if st.VisibleCount == 0 || ids.EpochMicros(ev.visible) < st.OldestVisibleAt || (ids.EpochMicros(ev.visible) == st.OldestVisibleAt && ev.seq < st.OldestVisibleSeq) {
+				st.OldestVisibleAt, st.OldestVisibleSeq = ids.EpochMicros(ev.visible), ev.seq
 			}
 			st.VisibleCount++
 			st.VisibleBytes += ev.size
@@ -550,7 +555,7 @@ func (e *streamEnv) check(t *testing.T, m streamModel) {
 		if n != s.end {
 			t.Fatalf("stream %d has %d events in the Stream layer, want %d", id, n, s.end)
 		}
-		if end, _ := decodeStreamEnd(e.cs.chunks[string(keyspace.StreamEndKey(uint64(id)))]); end != s.end {
+		if end, _ := decodeStreamEnd(e.cs.chunks[string(keyspace.StreamEndKey(id))]); end != s.end {
 			t.Fatalf("stream %d has the end %d, want %d", id, end, s.end)
 		}
 		for _, p := range s.deleted {
@@ -599,7 +604,7 @@ func checkEmits(t *testing.T, ops []commitrequest.StreamOp, ans Answer, ignored 
 			continue
 		}
 		r, err := keyspace.DecodeReceipt(got.Receipt)
-		want := keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: uint64(e.Stream), EventID: e.Event.EventID, Token: e.Schedule.Token, Tenant: tenantKey(e.Event.Tenant)}
+		want := keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: e.Stream, EventID: e.Event.EventID, Token: e.Schedule.Token, Tenant: tenantKey(e.Event.Tenant)}
 		if err != nil || r != want {
 			t.Fatalf("emit %d has the receipt %+v, %v, want %+v", i, r, err, want)
 		}
@@ -610,8 +615,8 @@ func checkEmits(t *testing.T, ops []commitrequest.StreamOp, ans Answer, ignored 
 // at its limits and after 5 seconds, and one that rejects an event at its
 // limits.
 var (
-	dropLimits   = commitrequest.StreamLimits{HasMaxAge: true, MaxAgeMicros: 5_000_000, HasMaxSize: true, MaxSize: 4000, HasMaxSizePerTenant: true, MaxSizePerTenant: 1500, DropOldest: true}
-	rejectLimits = commitrequest.StreamLimits{HasMaxSize: true, MaxSize: 5000, HasMaxSizePerTenant: true, MaxSizePerTenant: 2000}
+	dropLimits   = commitrequest.StreamLimits{MaxAge: opt.Some[ids.DurationMicros](5_000_000), MaxSize: opt.Some[uint64](4000), MaxSizePerTenant: opt.Some[uint64](1500), DropOldest: true}
+	rejectLimits = commitrequest.StreamLimits{MaxSize: opt.Some[uint64](5000), MaxSizePerTenant: opt.Some[uint64](2000)}
 )
 
 // Random requests of EMIT, scheduled EMIT with and without a name, CANCEL,
@@ -681,7 +686,7 @@ func TestStreamOperationsKeepTheModelOfTheStreams(t *testing.T) {
 						}
 						ops = append(ops, c)
 					case r < 25:
-						ops = append(ops, commitrequest.StreamTruncate{Stream: stream, HasTenant: tenant != "", TenantTypeID: testTenantType, Tenant: tenant})
+						ops = append(ops, commitrequest.StreamTruncate{Stream: stream, Tenant: tenantOfParts(tenant != "", testTenantType, tenant)})
 					case r < 26:
 						ops = append(ops, commitrequest.StreamExpire{Stream: stream, MaxAgeMicros: 3_000_000})
 					case r < 27:
@@ -805,7 +810,7 @@ func TestTheWritesOfTheStreamsConflictWithTheirReaders(t *testing.T) {
 	read := []Range{{Lower: bySeq.Start, Upper: bySeq.End}}
 	for name, op := range map[string]commitrequest.StreamOp{
 		"an EMIT":    e.emit(3, "a", 10, commitrequest.StreamLimits{}),
-		"a TRUNCATE": commitrequest.StreamTruncate{Stream: 3, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a"},
+		"a TRUNCATE": commitrequest.StreamTruncate{Stream: 3, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a")},
 	} {
 		snapshot := e.j.last
 		e.mustCommit(t, op)
@@ -825,7 +830,7 @@ func TestTheWritesOfTheStreamsConflictWithTheirReaders(t *testing.T) {
 // limit of a tenant.
 func TestRejectRefusesTheEventBeforeTheEntry(t *testing.T) {
 	e := newStreamEnv(0)
-	lim := commitrequest.StreamLimits{HasMaxSize: true, MaxSize: 1000, HasMaxSizePerTenant: true, MaxSizePerTenant: 600}
+	lim := commitrequest.StreamLimits{MaxSize: opt.Some[uint64](1000), MaxSizePerTenant: opt.Some[uint64](600)}
 	e.mustCommit(t, e.emit(1, "a", 500, lim), e.emit(1, "", 400, lim))
 	before := e.j.count()
 	for _, c := range []struct {
@@ -865,7 +870,7 @@ func TestAStreamThatGaveEverySequenceNumberRejectsAnEvent(t *testing.T) {
 // EMIT that a full stream would reject commits once the old events expire.
 func TestMaxAgeDeletesTheOldEventsBeforeTheLimits(t *testing.T) {
 	e := newStreamEnv(0)
-	lim := commitrequest.StreamLimits{HasMaxAge: true, MaxAgeMicros: 10_000_000, HasMaxSize: true, MaxSize: 1000}
+	lim := commitrequest.StreamLimits{MaxAge: opt.Some[ids.DurationMicros](10_000_000), MaxSize: opt.Some[uint64](1000)}
 	e.mustCommit(t, e.emit(1, "a", 600, lim))
 	e.clk.add(5 * time.Second)
 	e.mustCommit(t, e.emit(1, "b", 300, lim))
@@ -930,7 +935,7 @@ func TestStreamExpireDeletesABoundedNumberOfEvents(t *testing.T) {
 // stream.
 func TestDropOldestDeletesTheOldestEventsOfTheTenantAndThenOfTheShard(t *testing.T) {
 	e := newStreamEnv(0)
-	lim := commitrequest.StreamLimits{HasMaxSize: true, MaxSize: 1000, HasMaxSizePerTenant: true, MaxSizePerTenant: 500, DropOldest: true}
+	lim := commitrequest.StreamLimits{MaxSize: opt.Some[uint64](1000), MaxSizePerTenant: opt.Some[uint64](500), DropOldest: true}
 	at := func(s int) int64 { return t0.Add(time.Duration(s) * time.Second).UnixMicro() }
 	for _, tenant := range []string{"x", "a", "a", "y"} {
 		e.clk.add(time.Second)
@@ -959,8 +964,8 @@ func TestTruncateAndPurgeKeepTheOrderOfTheRequest(t *testing.T) {
 	e := newStreamEnv(0)
 	none := commitrequest.StreamLimits{}
 	e.mustCommit(t, e.emit(1, "a", 100, none), e.emit(1, "b", 100, none))
-	e.mustCommit(t, e.emit(1, "a", 100, none), commitrequest.StreamTruncate{Stream: 1, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a"})
-	ans := e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, HasTenant: true, TenantTypeID: testTenantType, Tenant: "b"}, e.emit(1, "b", 120, none))
+	e.mustCommit(t, e.emit(1, "a", 100, none), commitrequest.StreamTruncate{Stream: 1, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a")})
+	ans := e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "b")}, e.emit(1, "b", 120, none))
 	if ans.Emits[0].Seq != 4 {
 		t.Fatalf("the event after the TRUNCATE got the sequence number %d, want 4", ans.Emits[0].Seq)
 	}
@@ -1033,7 +1038,7 @@ func TestFinalizeSeesTheEventsBeforeTheEntry(t *testing.T) {
 // all.
 func TestAnExpiryReadsMoreThanOneWindowOfTheOldestEvents(t *testing.T) {
 	e := newStreamEnv(0)
-	lim := commitrequest.StreamLimits{HasMaxAge: true, MaxAgeMicros: 1_000_000}
+	lim := commitrequest.StreamLimits{MaxAge: opt.Some[ids.DurationMicros](1_000_000)}
 	m := streamModel{}
 	for i := range 3 * streamWindow {
 		ops := []commitrequest.StreamOp{e.emit(1, []string{"a", "a", "b", ""}[i%4], 10, lim)}
@@ -1070,7 +1075,7 @@ func TestTheCacheOfTheStreamsKeepsItsBudget(t *testing.T) {
 		t.Fatalf("the budget is %d bytes, want %d", got, maxStreamCacheBytes)
 	}
 	e := newStreamEnv(smallStreamCacheBytes)
-	lim := commitrequest.StreamLimits{HasMaxAge: true, MaxAgeMicros: 1_000_000, HasMaxSize: true, MaxSize: 1 << 20, DropOldest: true}
+	lim := commitrequest.StreamLimits{MaxAge: opt.Some[ids.DurationMicros](1_000_000), MaxSize: opt.Some[uint64](1 << 20), DropOldest: true}
 	m := streamModel{}
 	for i := range 600 {
 		op := e.emit(logentry.StreamID(1+i%3), fmt.Sprintf("tenant-%03d", i%150), 20, lim)
@@ -1107,7 +1112,7 @@ func TestCommitRefusesStreamOperationsThatItCannotDecide(t *testing.T) {
 		want string
 	}{
 		{"no stream", Request{StreamOps: []commitrequest.StreamOp{bad(func(o *commitrequest.StreamEmit) { o.Stream = 0 })}}, "stream 0"},
-		{"a limit of 0", Request{StreamOps: []commitrequest.StreamOp{bad(func(o *commitrequest.StreamEmit) { o.Limits.HasMaxSize = true })}}, "not more than 0"},
+		{"a limit of 0", Request{StreamOps: []commitrequest.StreamOp{bad(func(o *commitrequest.StreamEmit) { o.Limits.MaxSize = opt.Some[uint64](0) })}}, "not more than 0"},
 		{"an empty tenant ID", Request{StreamOps: []commitrequest.StreamOp{commitrequest.StreamPurgeTenant{Stream: 1}}}, "empty tenant ID"},
 		{"a tenant ID with the byte 00", Request{StreamOps: []commitrequest.StreamOp{bad(func(o *commitrequest.StreamEmit) { o.Event.Tenant = "a\x00" })}}, "tenant ID"},
 		{"a tenant with the tenant type ID 0", Request{StreamOps: []commitrequest.StreamOp{bad(func(o *commitrequest.StreamEmit) { o.Event.TenantTypeID = 0 })}}, "tenant type ID"},
@@ -1219,7 +1224,7 @@ func TestAPromotionOfManyEventsWritesBoundedEntries(t *testing.T) {
 				t.Fatalf("the promotion entry %d has %T, want no change of the Stream layer", i, mu)
 			case logentry.TablePut:
 				if _, _, vat, _, err := keyspace.DecodeStreamByVisibleAtKey(mu.Key); err == nil {
-					first, end = min(first, vat), max(end, vat)
+					first, end = min(first, int64(vat)), max(end, int64(vat))
 					got++
 				}
 			}
@@ -1514,7 +1519,7 @@ func TestARunAloneMakesTheDueEventsVisibleBeforeItsEntry(t *testing.T) {
 // or BUFFER_FULL.
 func TestTheLimitsKeepTheScheduledEvents(t *testing.T) {
 	e := newStreamEnv(0)
-	lim := commitrequest.StreamLimits{HasMaxAge: true, MaxAgeMicros: 1_000_000, HasMaxSize: true, MaxSize: 1500, HasMaxSizePerTenant: true, MaxSizePerTenant: 1000, DropOldest: true}
+	lim := commitrequest.StreamLimits{MaxAge: opt.Some[ids.DurationMicros](1_000_000), MaxSize: opt.Some[uint64](1500), MaxSizePerTenant: opt.Some[uint64](1000), DropOldest: true}
 	m := streamModel{}
 	step := func(ops ...commitrequest.StreamOp) {
 		t.Helper()
@@ -1621,7 +1626,7 @@ func TestTheVisibleAtOfAnEventFollowsItsSchedule(t *testing.T) {
 	e.check(t, replayModel(t, streamModel{}, now, ops))
 	period := func(micros int64, latest int64) commitrequest.StreamEmit {
 		op := after(e.emit(1, "", 10, none), 0, 7)
-		op.Schedule.AfterMicros, op.Schedule.LatestMicros = micros, latest
+		op.Schedule.AfterMicros, op.Schedule.LatestMicros = ids.DurationMicros(micros), ids.EpochMicros(latest)
 		return op
 	}
 	tooLate, edge, overflow := period(latestMicros-now+1, latestMicros), period(latestMicros-now, latestMicros), period(math.MaxInt64, math.MaxInt64)
@@ -1641,7 +1646,7 @@ func TestTheVisibleAtOfAnEventFollowsItsSchedule(t *testing.T) {
 // of the stream holds the tenant.
 func TestTruncateAndPurgeDeleteEveryKeyOfTheTenant(t *testing.T) {
 	for _, op := range []commitrequest.StreamOp{
-		commitrequest.StreamTruncate{Stream: 1, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a"},
+		commitrequest.StreamTruncate{Stream: 1, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a")},
 		commitrequest.StreamPurgeTenant{Stream: 1, TenantTypeID: testTenantType, Tenant: "a"},
 	} {
 		e := newStreamEnv(0)
@@ -1687,8 +1692,8 @@ func TestAStreamTransitionGivesTheTimeOfTheNextOne(t *testing.T) {
 	e.mustCommit(t, at(e.emit(1, "a", 10, none), micros(2*time.Second), 0), at(e.emit(1, "b", 10, none), micros(3*time.Second), 1))
 	next := func(what string, ans Answer, has bool, want int64) {
 		t.Helper()
-		if ans.HasNextDue != has || has && ans.NextDue != want {
-			t.Errorf("the answer of %s gives the next time %d (%t), want %d (%t)", what, ans.NextDue, ans.HasNextDue, want, has)
+		if ans.NextDue.IsSome() != has || has && ans.NextDue != opt.Some(ids.EpochMicros(want)) {
+			t.Errorf("the answer of %s gives the next time %v (%t), want %d (%t)", what, ans.NextDue, ans.NextDue.IsSome(), want, has)
 		}
 	}
 	next("a StreamPromote before the first visible_at", e.mustCommit(t, commitrequest.StreamPromote{Stream: 1}), true, micros(2*time.Second))
@@ -1696,14 +1701,14 @@ func TestAStreamTransitionGivesTheTimeOfTheNextOne(t *testing.T) {
 	next("a StreamPromote of the first event", e.mustCommit(t, commitrequest.StreamPromote{Stream: 1}), true, micros(3*time.Second))
 	e.clk.add(time.Second)
 	next("a StreamPromote of the last event", e.mustCommit(t, commitrequest.StreamPromote{Stream: 1}), false, 0)
-	expire := commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: (2 * time.Second).Microseconds()}
+	expire := commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: ids.DurationMicros((2 * time.Second).Microseconds())}
 	next("a StreamExpire before the max_age of the first event", e.mustCommit(t, expire), true, micros(4*time.Second))
 	e.clk.add(time.Second)
 	next("a StreamExpire of the first event", e.mustCommit(t, expire), true, micros(5*time.Second))
 	e.clk.add(time.Second)
 	next("a StreamExpire of the last event", e.mustCommit(t, expire), false, 0)
-	next("an EMIT", e.mustCommit(t, e.emit(1, "c", 10, commitrequest.StreamLimits{HasMaxAge: true, MaxAgeMicros: time.Second.Microseconds()})), true, micros(6*time.Second))
+	next("an EMIT", e.mustCommit(t, e.emit(1, "c", 10, commitrequest.StreamLimits{MaxAge: opt.Some[ids.DurationMicros](ids.DurationMicros(time.Second.Microseconds()))})), true, micros(6*time.Second))
 }
 
 // testTenantType is the tenant type ID of the tenants of the tests.
-const testTenantType uint64 = 1
+const testTenantType = 1

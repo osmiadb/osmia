@@ -18,9 +18,11 @@ import (
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connectproto"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"google.golang.org/genproto/googleapis/rpc/errdetails"
 
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
@@ -763,7 +765,7 @@ func tenantOfReceipt(receipt string) string {
 	if !has {
 		return ""
 	}
-	return sqlmodel.TenantRef(r.Tenant.TypeID(), tn)
+	return sqlmodel.TenantRef(uint64(r.Tenant.TypeID()), tn)
 }
 
 // settleBatch settles the delivery msg in a transaction of the method
@@ -1034,10 +1036,10 @@ func publicName(name string) string { return "public." + name }
 func probeTenants() [3]string {
 	sm := shardmap.Default()
 	var out [3]string
-	shard := sm.ShardForTenant(sqlmodel.TenantType, "cap-0")
+	shard := sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), "cap-0")
 	n := 0
 	for i := 0; n < len(out); i++ {
-		if tn := fmt.Sprintf("cap-%d", i); sm.ShardForTenant(sqlmodel.TenantType, tn) == shard {
+		if tn := fmt.Sprintf("cap-%d", i); sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn) == shard {
 			out[n] = tn
 			n++
 		}

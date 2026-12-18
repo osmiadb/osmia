@@ -5,6 +5,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/cron"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 )
@@ -57,15 +58,29 @@ import (
 type ScheduleFiring struct {
 	Cron         cron.Schedule
 	Paused       bool
-	AnchorMicros int64
+	AnchorMicros ids.EpochMicros
 }
 
 // Next returns the next scheduled time of the firing f whose state is st:
 // the first time of its cron expression after the anchor and after the last
 // counted time. ok is false when no time comes. A time that is not after
 // the leader time is due, or waits for room.
-func (f ScheduleFiring) Next(st keyspace.ScheduleState) (next int64, ok bool) {
-	return f.Cron.Next(baseline(f.AnchorMicros, st))
+func (f ScheduleFiring) Next(st keyspace.ScheduleState) (next ids.EpochMicros, ok bool) {
+	return cronNext(f.Cron, baseline(f.AnchorMicros, st))
+}
+
+// cronNext returns the first scheduled time of s after after, as
+// cron.Schedule.Next does in microseconds since the Unix epoch.
+func cronNext(s cron.Schedule, after ids.EpochMicros) (ids.EpochMicros, bool) {
+	next, ok := s.Next(int64(after))
+	return ids.EpochMicros(next), ok
+}
+
+// cronAdvance counts the scheduled times of s after after and up to upTo, as
+// cron.Schedule.Advance does in microseconds since the Unix epoch.
+func cronAdvance(s cron.Schedule, after, upTo ids.EpochMicros) (uint64, ids.EpochMicros) {
+	count, last := s.Advance(int64(after), int64(upTo))
+	return count, ids.EpochMicros(last)
 }
 
 // ScheduleSkips is the number of the scheduled times that the firing of a
@@ -82,7 +97,7 @@ type runFiring struct {
 
 // firing returns the state of the firing of the Schedule id in the run. ok
 // is false when the run does not have it.
-func (r *streamRun) firing(id uint64) (*runFiring, bool) {
+func (r *streamRun) firing(id ids.ObjectID) (*runFiring, bool) {
 	if f, in := r.firings[id]; in {
 		return f, true
 	}
@@ -101,7 +116,7 @@ func (r *streamRun) firing(id uint64) (*runFiring, bool) {
 		f.state = st
 	}
 	if r.firings == nil {
-		r.firings = map[uint64]*runFiring{}
+		r.firings = map[ids.ObjectID]*runFiring{}
 	}
 	r.firings[id] = f
 	return f, true
@@ -115,7 +130,7 @@ func (r *streamRun) putFiring(f *runFiring) {
 // skip counts missed and stillRunning skipped times of the Schedule id in f,
 // moves its last counted time to last, and sets the reason of the last
 // skipped time.
-func (r *streamRun) skip(id uint64, f *runFiring, last int64, missed, stillRunning uint64) {
+func (r *streamRun) skip(id ids.ObjectID, f *runFiring, last ids.EpochMicros, missed, stillRunning uint64) {
 	st := &f.state
 	st.HasLastScheduled, st.LastScheduledMicros = true, last
 	st.SkippedMissedCount += missed
@@ -128,7 +143,7 @@ func (r *streamRun) skip(id uint64, f *runFiring, last int64, missed, stillRunni
 	}
 	if missed+stillRunning > 0 {
 		if r.skipped == nil {
-			r.skipped = map[uint64]ScheduleSkips{}
+			r.skipped = map[ids.ObjectID]ScheduleSkips{}
 		}
 		s := r.skipped[id]
 		s.Missed += missed
@@ -139,7 +154,7 @@ func (r *streamRun) skip(id uint64, f *runFiring, last int64, missed, stillRunni
 
 // baseline returns the time after which the firing counts the scheduled
 // times: the anchor, or the last counted time when that is later.
-func baseline(anchor int64, st keyspace.ScheduleState) int64 {
+func baseline(anchor ids.EpochMicros, st keyspace.ScheduleState) ids.EpochMicros {
 	if st.HasLastScheduled {
 		return max(anchor, st.LastScheduledMicros)
 	}
@@ -149,7 +164,7 @@ func baseline(anchor int64, st keyspace.ScheduleState) int64 {
 // stillRunning reports whether the last tick of the firing of the Schedule
 // id, which st holds, is not settled. ok is false when the run does not have
 // what it needs.
-func (r *streamRun) stillRunning(id uint64, st keyspace.ScheduleState) (running, ok bool) {
+func (r *streamRun) stillRunning(id ids.ObjectID, st keyspace.ScheduleState) (running, ok bool) {
 	if !st.HasLastAutoTick {
 		return false, true
 	}
@@ -188,14 +203,14 @@ func (r *streamRun) fire(op commitrequest.ScheduleFire) error {
 		return nil
 	}
 	base := baseline(fd.AnchorMicros, f.state)
-	count, latest := fd.Cron.Advance(base, r.now)
+	count, latest := cronAdvance(fd.Cron, base, r.now)
 	if count == 0 && defectOn(defectFiresBeforeScheduledAt) {
-		if next, ok := fd.Cron.Next(base); ok {
+		if next, ok := cronNext(fd.Cron, base); ok {
 			count, latest = 1, next
 		}
 	}
 	if count == 0 {
-		if next, ok := fd.Cron.Next(base); ok {
+		if next, ok := cronNext(fd.Cron, base); ok {
 			r.leave(DeadlineScheduleFire, next)
 		}
 		return nil
@@ -215,7 +230,8 @@ func (r *streamRun) fire(op commitrequest.ScheduleFire) error {
 		return nil
 	}
 	tick := logentry.StreamEvent{HasTick: true, Trigger: logentry.TickCron}
-	if _, used := s.shard.Events(); !fits(used, tick.Size(), def.Limits.MaxSize) {
+	most, _ := def.Limits.MaxSize.Get()
+	if _, used := s.shard.Events(); !fits(used, tick.Size(), most) {
 		if defectOn(defectSkipsWhenBufferFull) {
 			r.skipWhenFull(op.Schedule, f, fd, latest, count)
 			return nil
@@ -226,13 +242,13 @@ func (r *streamRun) fire(op commitrequest.ScheduleFire) error {
 		}
 		return nil
 	}
-	times := []int64{latest}
+	times := []ids.EpochMicros{latest}
 	if defectOn(defectFiresOverdueBacklog) && count > 1 {
 		times = overdueTicks(fd, base, latest)
 		count = uint64(len(times))
 	}
 	for _, at := range times {
-		tick.EventID, tick.ScheduledAt = [16]byte(r.c.newID()), at
+		tick.EventID, tick.ScheduledAt = [16]byte(r.c.newID()), int64(at)
 		if err := r.emit(commitrequest.StreamEmit{Stream: def.Stream, Name: def.Name, Limits: def.Limits, Event: tick}); err != nil || r.kv.missing || r.err != nil {
 			return err
 		}
@@ -252,8 +268,8 @@ func (r *streamRun) fire(op commitrequest.ScheduleFire) error {
 
 // leaveAfter records the next scheduled time of the firing fd after the
 // time at, when one comes.
-func (r *streamRun) leaveAfter(fd ScheduleFiring, at int64) {
-	if next, ok := fd.Cron.Next(at); ok {
+func (r *streamRun) leaveAfter(fd ScheduleFiring, at ids.EpochMicros) {
+	if next, ok := cronNext(fd.Cron, at); ok {
 		r.leave(DeadlineScheduleFire, next)
 	}
 }
@@ -273,7 +289,7 @@ func (r *streamRun) liquidate(op commitrequest.ScheduleLiquidate) error {
 	}
 	changed := f.state.BlockedReason != keyspace.BlockedNone
 	f.state.BlockedReason = keyspace.BlockedNone
-	if count, latest := old.Advance(baseline(op.OldAnchorMicros, f.state), op.UpToMicros); count > 0 {
+	if count, latest := cronAdvance(old, baseline(op.OldAnchorMicros, f.state), op.UpToMicros); count > 0 {
 		running, ok := r.stillRunning(op.Schedule, f.state)
 		if !ok {
 			return nil
@@ -295,7 +311,7 @@ func (r *streamRun) liquidate(op commitrequest.ScheduleLiquidate) error {
 // seq left the ticks that are not settled: the state of the firing forgets
 // it when it is the last tick of the firing. It returns false when the run
 // does not have what it needs.
-func (r *streamRun) tickLeft(id, seq uint64) bool {
+func (r *streamRun) tickLeft(id ids.ObjectID, seq uint64) bool {
 	r.tickGone = true
 	f, ok := r.firing(id)
 	if !ok {

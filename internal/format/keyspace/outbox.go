@@ -6,9 +6,11 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/internal/keyenc"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // The keys of the kinds outbox_meta, outbox_payload, inbox_dedup, and
@@ -123,7 +125,7 @@ const MicrosPerHour = 3_600_000_000
 // OutboxHour returns the hour of a time in microseconds since the Unix
 // epoch: the hours since the epoch. A time before the epoch has no hour, and
 // ok is false.
-func OutboxHour(micros int64) (hour uint64, ok bool) {
+func OutboxHour(micros ids.EpochMicros) (hour uint64, ok bool) {
 	if micros < 0 {
 		return 0, false
 	}
@@ -134,7 +136,7 @@ func OutboxHour(micros int64) (hour uint64, ok bool) {
 // group: the epoch of the ShardMap at the emit, the LSN of the entry of the
 // emit, and the order of the emit among the emits of that entry.
 type OutboxPos struct {
-	OriginShardMapEpoch uint64
+	OriginShardMapEpoch ids.ShardMapEpoch
 	SourceLSN           uint64
 	EmitOrdinal         uint32
 }
@@ -145,7 +147,7 @@ type OutboxPos struct {
 // as a receiver.
 type OutboxGroup struct {
 	Src, Dst Tenant
-	Target   uint64
+	Target   ids.ObjectID
 }
 
 // OutboxMetaKind says what a key of the kind outbox_meta is.
@@ -185,7 +187,7 @@ type OutboxMetaKey struct {
 	Group        OutboxGroup
 	Pos          OutboxPos
 	Hour         uint64
-	OldestMicros int64
+	OldestMicros ids.EpochMicros
 	AckLSN       uint64
 }
 
@@ -223,7 +225,7 @@ func appendOutboxTenants(key []byte, tenants ...Tenant) ([]byte, error) {
 
 // appendOutboxPos appends the position pos to key.
 func appendOutboxPos(key []byte, pos OutboxPos) []byte {
-	key = binary.BigEndian.AppendUint64(key, pos.OriginShardMapEpoch)
+	key = binary.BigEndian.AppendUint64(key, uint64(pos.OriginShardMapEpoch))
 	key = binary.BigEndian.AppendUint64(key, pos.SourceLSN)
 	return binary.BigEndian.AppendUint32(key, pos.EmitOrdinal)
 }
@@ -270,7 +272,7 @@ func OutboxGroupKey(g OutboxGroup) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return binary.BigEndian.AppendUint64(key, g.Target), nil
+	return binary.BigEndian.AppendUint64(key, uint64(g.Target)), nil
 }
 
 // OutboxGroupSpan returns the range of the keys of the groups of the
@@ -294,7 +296,7 @@ func outboxEntryPrefix(g OutboxGroup) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return binary.BigEndian.AppendUint64(key, g.Target), nil
+	return binary.BigEndian.AppendUint64(key, uint64(g.Target)), nil
 }
 
 // OutboxEntryKey returns the key of the event at pos of the group g.
@@ -342,19 +344,19 @@ func OutboxShardStatsKey() []byte { return outboxShardKey(outboxShardStatsMark) 
 
 // OutboxGroupAgeKey returns the key of the group g, whose oldest event was
 // committed at oldestMicros, in the order of that time.
-func OutboxGroupAgeKey(oldestMicros int64, g OutboxGroup) ([]byte, error) {
-	key, err := appendOutboxTenants(keyenc.AppendInt64(outboxShardKey(outboxGroupAgeMark), oldestMicros), g.Src, g.Dst)
+func OutboxGroupAgeKey(oldestMicros ids.EpochMicros, g OutboxGroup) ([]byte, error) {
+	key, err := appendOutboxTenants(keyenc.AppendInt64Of(outboxShardKey(outboxGroupAgeMark), oldestMicros), g.Src, g.Dst)
 	if err != nil {
 		return nil, err
 	}
-	return binary.BigEndian.AppendUint64(key, g.Target), nil
+	return binary.BigEndian.AppendUint64(key, uint64(g.Target)), nil
 }
 
 // OutboxGroupAgeFrom returns the first key of the groups of the shard whose
 // oldest event was committed at micros or later, in the order of
 // OutboxGroupAgeSpan.
-func OutboxGroupAgeFrom(micros int64) []byte {
-	return keyenc.AppendInt64(outboxShardKey(outboxGroupAgeMark), micros)
+func OutboxGroupAgeFrom(micros ids.EpochMicros) []byte {
+	return keyenc.AppendInt64Of(outboxShardKey(outboxGroupAgeMark), micros)
 }
 
 // OutboxGroupAgeSpan returns the range of the keys of the groups of the
@@ -377,7 +379,7 @@ func OutboxDestIndexKey(g OutboxGroup) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return appendOutboxTenants(binary.BigEndian.AppendUint64(key, g.Target), g.Src)
+	return appendOutboxTenants(binary.BigEndian.AppendUint64(key, uint64(g.Target)), g.Src)
 }
 
 // OutboxDestIndexSpan returns the range of the keys of the groups of the
@@ -432,7 +434,7 @@ func decodeOutboxPos(src []byte) (OutboxPos, []byte, error) {
 		return OutboxPos{}, nil, err
 	}
 	return OutboxPos{
-		OriginShardMapEpoch: binary.BigEndian.Uint64(b[:8]),
+		OriginShardMapEpoch: ids.ShardMapEpoch(binary.BigEndian.Uint64(b[:8])),
 		SourceLSN:           binary.BigEndian.Uint64(b[8:16]),
 		EmitOrdinal:         binary.BigEndian.Uint32(b[16:]),
 	}, rest, nil
@@ -445,6 +447,13 @@ func decodeUint64(src []byte, what string) (uint64, []byte, error) {
 		return 0, nil, err
 	}
 	return binary.BigEndian.Uint64(b), rest, nil
+}
+
+// decodeTarget reads the object ID of the target of a group: 8 bytes in big
+// endian order at the start of src.
+func decodeTarget(src []byte) (ids.ObjectID, []byte, error) {
+	v, rest, err := decodeUint64(src, "target")
+	return ids.ObjectID(v), rest, err
 }
 
 // noRest fails when a key has bytes after its last part.
@@ -476,7 +485,7 @@ func DecodeOutboxMetaKey(key []byte) (OutboxMetaKey, error) {
 		if k.Group.Dst, rest, err = decodeOutboxTenant(rest, "receiver"); err != nil {
 			break
 		}
-		if k.Group.Target, rest, err = decodeUint64(rest, "target"); err != nil || k.Kind == OutboxGroupStats {
+		if k.Group.Target, rest, err = decodeTarget(rest); err != nil || k.Kind == OutboxGroupStats {
 			break
 		}
 		k.Pos, rest, err = decodeOutboxPos(rest)
@@ -484,7 +493,7 @@ func DecodeOutboxMetaKey(key []byte) (OutboxMetaKey, error) {
 		k.Group.Src = src
 		k.Hour, rest, err = decodeUint64(rest, "hour")
 	case OutboxGroupAge:
-		if k.OldestMicros, rest, err = keyenc.DecodeInt64(rest); err != nil {
+		if k.OldestMicros, rest, err = keyenc.DecodeEpochMicros(rest); err != nil {
 			break
 		}
 		if k.Group.Src, rest, err = decodeOutboxTenant(rest, "sender"); err != nil {
@@ -493,12 +502,12 @@ func DecodeOutboxMetaKey(key []byte) (OutboxMetaKey, error) {
 		if k.Group.Dst, rest, err = decodeOutboxTenant(rest, "receiver"); err != nil {
 			break
 		}
-		k.Group.Target, rest, err = decodeUint64(rest, "target")
+		k.Group.Target, rest, err = decodeTarget(rest)
 	case OutboxDestIndex:
 		if k.Group.Dst, rest, err = decodeOutboxTenant(rest, "receiver"); err != nil {
 			break
 		}
-		if k.Group.Target, rest, err = decodeUint64(rest, "target"); err != nil {
+		if k.Group.Target, rest, err = decodeTarget(rest); err != nil {
 			break
 		}
 		k.Group.Src, rest, err = decodeOutboxTenant(rest, "sender")
@@ -574,7 +583,7 @@ func OutboxPayloadKey(hour uint64, g OutboxGroup, pos OutboxPos) ([]byte, error)
 	if err != nil {
 		return nil, err
 	}
-	return appendOutboxPos(binary.BigEndian.AppendUint64(key, g.Target), pos), nil
+	return appendOutboxPos(binary.BigEndian.AppendUint64(key, uint64(g.Target)), pos), nil
 }
 
 // OutboxPayloadGroupHourSpan returns the range of the keys of the payloads
@@ -589,7 +598,7 @@ func OutboxPayloadGroupHourSpan(hour uint64, g OutboxGroup) (Span, error) {
 	if err != nil {
 		return Span{}, err
 	}
-	return prefixSpan(binary.BigEndian.AppendUint64(key, g.Target)), nil
+	return prefixSpan(binary.BigEndian.AppendUint64(key, uint64(g.Target))), nil
 }
 
 // DecodeOutboxPayloadKey reads a key that OutboxPayloadKey made.
@@ -602,7 +611,7 @@ func DecodeOutboxPayloadKey(key []byte) (hour uint64, g OutboxGroup, pos OutboxP
 	if g.Dst, rest, err = decodeOutboxTenant(rest, "receiver"); err != nil {
 		return 0, OutboxGroup{}, OutboxPos{}, err
 	}
-	if g.Target, rest, err = decodeUint64(rest, "target"); err != nil {
+	if g.Target, rest, err = decodeTarget(rest); err != nil {
 		return 0, OutboxGroup{}, OutboxPos{}, err
 	}
 	if pos, rest, err = decodeOutboxPos(rest); err != nil {
@@ -647,12 +656,12 @@ func InboxDedupEventSpan(dst Tenant) (Span, error) {
 // InboxDedupCutoffKey returns the key of the cutoff of the receiver dst for
 // the events of the sender shard originShardID to the target, or to every
 // target for 0.
-func InboxDedupCutoffKey(dst Tenant, target uint64, originShardID string) ([]byte, error) {
+func InboxDedupCutoffKey(dst Tenant, target ids.ObjectID, originShardID ids.ShardID) ([]byte, error) {
 	key, err := inboxDedupKey(dst, inboxCutoffMark)
 	if err != nil {
 		return nil, err
 	}
-	return keyenc.AppendString(binary.BigEndian.AppendUint64(key, target), originShardID), nil
+	return keyenc.AppendString(binary.BigEndian.AppendUint64(key, uint64(target)), string(originShardID)), nil
 }
 
 // InboxDedupCutoffSpan returns the range of the keys of the cutoffs of the
@@ -673,8 +682,8 @@ type InboxDedupKey struct {
 	Dst           Tenant
 	Cutoff        bool
 	EventID       [16]byte
-	Target        uint64
-	OriginShardID string
+	Target        ids.ObjectID
+	OriginShardID ids.ShardID
 }
 
 // DecodeInboxDedupKey reads a key that InboxDedupEventKey or
@@ -699,12 +708,14 @@ func DecodeInboxDedupKey(key []byte) (InboxDedupKey, error) {
 		k.EventID = [16]byte(id)
 	case inboxCutoffMark:
 		k.Cutoff = true
-		if k.Target, rest, err = decodeUint64(rest, "target"); err != nil {
+		if k.Target, rest, err = decodeTarget(rest); err != nil {
 			return InboxDedupKey{}, err
 		}
-		if k.OriginShardID, rest, err = keyenc.DecodeString(rest); err != nil {
+		var shardID string
+		if shardID, rest, err = keyenc.DecodeString(rest); err != nil {
 			return InboxDedupKey{}, fmt.Errorf("decode the shard ID of an inbox_dedup key: %w", err)
 		}
+		k.OriginShardID = ids.ShardID(shardID)
 	default:
 		return InboxDedupKey{}, fmt.Errorf("decode an inbox_dedup key: the byte %#02x after the tenant part is no kind of key", mark)
 	}
@@ -777,16 +788,16 @@ func DecodeOutboxCount(value []byte) (uint64, error) {
 // EncodeDedupCommittedAt returns the value of an inbox_dedup key of an event
 // or of a retired_dedup key: the commit time of the store of the event, in
 // microseconds since the Unix epoch.
-func EncodeDedupCommittedAt(micros int64) []byte {
+func EncodeDedupCommittedAt(micros ids.EpochMicros) []byte {
 	return binary.BigEndian.AppendUint64(nil, uint64(micros))
 }
 
 // DecodeDedupCommittedAt reads a value that EncodeDedupCommittedAt made.
-func DecodeDedupCommittedAt(value []byte) (int64, error) {
+func DecodeDedupCommittedAt(value []byte) (ids.EpochMicros, error) {
 	if len(value) != 8 {
 		return 0, fmt.Errorf("decode the commit time of a stored event: the value has %d bytes, want 8", len(value))
 	}
-	return int64(binary.BigEndian.Uint64(value)), nil
+	return ids.EpochMicros(binary.BigEndian.Uint64(value)), nil
 }
 
 // OutboxEntry is the value of the key of one event of a group: the hour of
@@ -795,7 +806,7 @@ func DecodeDedupCommittedAt(value []byte) (int64, error) {
 // the limits of the group and of the sender count.
 type OutboxEntry struct {
 	EmitHour        uint64
-	EmittedAtMicros int64
+	EmittedAtMicros ids.EpochMicros
 	EventID         [16]byte
 	RetainedSize    uint32
 }
@@ -817,7 +828,7 @@ func DecodeOutboxEntry(value []byte) (OutboxEntry, error) {
 	}
 	e := OutboxEntry{
 		EmitHour:        binary.BigEndian.Uint64(value[:8]),
-		EmittedAtMicros: int64(binary.BigEndian.Uint64(value[8:16])),
+		EmittedAtMicros: ids.EpochMicros(binary.BigEndian.Uint64(value[8:16])),
 		EventID:         [16]byte(value[16:32]),
 		RetainedSize:    binary.BigEndian.Uint32(value[32:]),
 	}
@@ -830,7 +841,8 @@ func DecodeOutboxEntry(value []byte) (OutboxEntry, error) {
 // OutboxCutoff is the value of the key of a cutoff of DROP OUTBOX TO: the
 // position up to which the receiver drops the events of one sender shard.
 type OutboxCutoff struct {
-	Epoch, LSN uint64
+	Epoch ids.ShardMapEpoch
+	LSN   uint64
 }
 
 // Covers reports whether the cutoff c covers the position p: the epoch of
@@ -850,7 +862,7 @@ func (c OutboxCutoff) Later(d OutboxCutoff) OutboxCutoff {
 // EncodeOutboxCutoff returns the value of the key of a cutoff.
 func EncodeOutboxCutoff(c OutboxCutoff) []byte {
 	v := make([]byte, 0, outboxCutoffSize)
-	v = binary.BigEndian.AppendUint64(v, c.Epoch)
+	v = binary.BigEndian.AppendUint64(v, uint64(c.Epoch))
 	return binary.BigEndian.AppendUint64(v, c.LSN)
 }
 
@@ -859,7 +871,7 @@ func DecodeOutboxCutoff(value []byte) (OutboxCutoff, error) {
 	if len(value) != outboxCutoffSize {
 		return OutboxCutoff{}, fmt.Errorf("decode a cutoff of DROP OUTBOX: the value has %d bytes, want %d", len(value), outboxCutoffSize)
 	}
-	return OutboxCutoff{Epoch: binary.BigEndian.Uint64(value[:8]), LSN: binary.BigEndian.Uint64(value[8:])}, nil
+	return OutboxCutoff{Epoch: ids.ShardMapEpoch(binary.BigEndian.Uint64(value[:8])), LSN: binary.BigEndian.Uint64(value[8:])}, nil
 }
 
 // OutboxRetire is the value of the key of the events that a receiver
@@ -867,7 +879,7 @@ func DecodeOutboxCutoff(value []byte) (OutboxCutoff, error) {
 // entry that removed them from the sender, in microseconds since the Unix
 // epoch, and their event IDs.
 type OutboxRetire struct {
-	AckTimeMicros int64
+	AckTimeMicros ids.EpochMicros
 	EventIDs      [][16]byte
 }
 
@@ -890,7 +902,7 @@ func DecodeOutboxRetire(value []byte) (OutboxRetire, error) {
 	if len(value) < outboxRetireIDsFrom+16 || (len(value)-outboxRetireIDsFrom)%16 != 0 {
 		return OutboxRetire{}, fmt.Errorf("decode the events to retire: the value has %d bytes, want 8 and then one or more event IDs of 16 bytes", len(value))
 	}
-	r := OutboxRetire{AckTimeMicros: int64(binary.BigEndian.Uint64(value[:8]))}
+	r := OutboxRetire{AckTimeMicros: ids.EpochMicros(binary.BigEndian.Uint64(value[:8]))}
 	ids := value[outboxRetireIDsFrom:]
 	r.EventIDs = make([][16]byte, len(ids)/16)
 	for i := range r.EventIDs {
@@ -914,7 +926,7 @@ const (
 // and the name of its target when its first event was emitted.
 type OutboxGroupMeta struct {
 	PendingCount, PendingBytes uint64
-	OldestEmittedAtMicros      int64
+	OldestEmittedAtMicros      ids.EpochMicros
 	TargetKind                 OutboxTargetKind
 	TargetSchema, TargetName   string
 }
@@ -947,7 +959,7 @@ func EncodeOutboxGroupMeta(m OutboxGroupMeta) ([]byte, error) {
 	return marshalDeterministic(&internalv1.OutboxGroupMeta{
 		PendingCount:          m.PendingCount,
 		PendingBytes:          m.PendingBytes,
-		OldestEmittedAtMicros: m.OldestEmittedAtMicros,
+		OldestEmittedAtMicros: int64(m.OldestEmittedAtMicros),
 		TargetKind:            kind,
 		TargetSchema:          m.TargetSchema,
 		TargetName:            m.TargetName,
@@ -974,7 +986,7 @@ func DecodeOutboxGroupMeta(value []byte) (OutboxGroupMeta, error) {
 	m := OutboxGroupMeta{
 		PendingCount:          msg.GetPendingCount(),
 		PendingBytes:          msg.GetPendingBytes(),
-		OldestEmittedAtMicros: msg.GetOldestEmittedAtMicros(),
+		OldestEmittedAtMicros: ids.EpochMicros(msg.GetOldestEmittedAtMicros()),
 		TargetSchema:          msg.GetTargetSchema(),
 		TargetName:            msg.GetTargetName(),
 	}
@@ -1009,11 +1021,10 @@ type OutboxHeader struct {
 // transaction settled, each once.
 type OutboxPayload struct {
 	EventID         [16]byte
-	EmittedAtMicros int64
-	CatalogVersion  uint64
-	OriginShardID   string
-	HasOrderingKey  bool
-	OrderingKey     string
+	EmittedAtMicros ids.EpochMicros
+	CatalogVersion  ids.CatalogVersion
+	OriginShardID   ids.ShardID
+	OrderingKey     opt.Val[string]
 	Headers         []OutboxHeader
 	Columns         []byte
 	CausedBy        [][16]byte
@@ -1028,13 +1039,13 @@ func EncodeOutboxPayload(p OutboxPayload) ([]byte, error) {
 	}
 	msg := &internalv1.OutboxPayload{
 		EventId:         p.EventID[:],
-		EmittedAtMicros: p.EmittedAtMicros,
-		CatalogVersion:  p.CatalogVersion,
-		OriginShardId:   p.OriginShardID,
+		EmittedAtMicros: int64(p.EmittedAtMicros),
+		CatalogVersion:  uint64(p.CatalogVersion),
+		OriginShardId:   string(p.OriginShardID),
 		Payload:         p.Columns,
 	}
-	if p.HasOrderingKey {
-		msg.OrderingKey = &p.OrderingKey
+	if key, ok := p.OrderingKey.Get(); ok {
+		msg.OrderingKey = &key
 	}
 	for i, h := range p.Headers {
 		if i > 0 && p.Headers[i-1].Name >= h.Name {
@@ -1067,11 +1078,12 @@ func DecodeOutboxPayload(value []byte) (OutboxPayload, error) {
 	}
 	p := OutboxPayload{
 		EventID:         [16]byte(msg.GetEventId()),
-		EmittedAtMicros: msg.GetEmittedAtMicros(),
-		CatalogVersion:  msg.GetCatalogVersion(),
-		OriginShardID:   msg.GetOriginShardId(),
-		HasOrderingKey:  msg.OrderingKey != nil,
-		OrderingKey:     msg.GetOrderingKey(),
+		EmittedAtMicros: ids.EpochMicros(msg.GetEmittedAtMicros()),
+		CatalogVersion:  ids.CatalogVersion(msg.GetCatalogVersion()),
+		OriginShardID:   ids.ShardID(msg.GetOriginShardId()),
+	}
+	if msg.OrderingKey != nil {
+		p.OrderingKey = opt.Some(msg.GetOrderingKey())
 	}
 	if cols := msg.GetPayload(); len(cols) > 0 {
 		p.Columns = cols

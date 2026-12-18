@@ -4,12 +4,13 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 )
 
 // oldestTenant returns the tenant of the oldest visible event of s, with
 // the visible_at of the event. found is false when s has no visible event.
-func (r *streamRun) oldestTenant(s *runStream) (t *runTenant, visibleAt int64, found, ok bool) {
+func (r *streamRun) oldestTenant(s *runStream) (t *runTenant, visibleAt ids.EpochMicros, found, ok bool) {
 	kv, found, ok := r.kv.first(s.ages)
 	if !ok || !found {
 		return nil, 0, found, ok
@@ -82,14 +83,14 @@ func (r *streamRun) removeOldest(s *runStream, t *runTenant) bool {
 // limit is negative. When it stops at a visible event that stays, stays is
 // true, and stay is the visible_at of that event. ok is false when the run
 // does not have what it needs.
-func (r *streamRun) expire(s *runStream, maxAge int64, limit int) (stay int64, stays, ok bool) {
+func (r *streamRun) expire(s *runStream, maxAge ids.DurationMicros, limit int) (stay ids.EpochMicros, stays, ok bool) {
 	if !r.shardStats(s) {
 		return 0, false, false
 	}
-	if r.now < math.MinInt64+maxAge {
+	if r.now < ids.EpochMicros(math.MinInt64).Add(maxAge) {
 		return 0, false, true
 	}
-	cutoff := r.now - maxAge
+	cutoff := r.now.Sub(maxAge)
 	for removed := 0; removed != limit; removed++ {
 		t, visibleAt, found, ok := r.oldestTenant(s)
 		if !ok {
@@ -111,7 +112,7 @@ func (r *streamRun) expire(s *runStream, maxAge int64, limit int) (stay int64, s
 
 // due reports whether a scheduled event with the visible_at at becomes
 // visible at the leader time of the run.
-func (r *streamRun) due(at int64) bool {
+func (r *streamRun) due(at ids.EpochMicros) bool {
 	return at <= r.now || defectOn(defectVisibleEarly)
 }
 
@@ -171,7 +172,7 @@ func (r *streamRun) promoteNext(s *runStream) (done, ok bool) {
 	}
 	var id [16]byte
 	if found {
-		var firstAt int64
+		var firstAt ids.EpochMicros
 		var firstSeq uint64
 		if _, _, firstAt, firstSeq, err = keyspace.DecodeStreamSchedByTimeKey(first.Key); err == nil {
 			id, err = keyspace.DecodeStreamEventIDValue(first.Value)
@@ -199,7 +200,7 @@ func (r *streamRun) promoteNext(s *runStream) (done, ok bool) {
 	}
 	byVisible := keyspace.StreamByVisibleAtValue{
 		StreamEventRef: ev.StreamEventRef, EmittedAt: ev.EmittedAt, EventID: id,
-		HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
+		OrderingKey: ev.OrderingKey,
 	}
 	if !r.becomeVisible(s, t, ev.Seq, ev.VisibleAt, byVisible) {
 		return false, false
@@ -224,7 +225,7 @@ func (r *streamRun) prefetchPromotion(s *runStream, n int) {
 		if err != nil {
 			return
 		}
-		st := uint64(s.id)
+		st := s.id
 		if key, err := keyspace.StreamTenantStatsKey(st, tenant); err == nil {
 			r.kv.loads.wantPoint(key)
 		}

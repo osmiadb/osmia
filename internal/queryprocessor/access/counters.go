@@ -60,7 +60,7 @@ func counterOf(t Table, col catalog.Column, id tenant.Key) (commitrequest.Mark, 
 	if err != nil {
 		return commitrequest.Mark{}, err
 	}
-	key, err := keyspace.AutoIncrementKey(uint64(t.Def.ID), uint64(col.ID), kt)
+	key, err := keyspace.AutoIncrementKey(t.Def.ID, col.ID, kt)
 	if err != nil {
 		return commitrequest.Mark{}, fmt.Errorf("encode the key of the counter of the column %q of the table %d: %w", col.Name, t.Def.ID, err)
 	}

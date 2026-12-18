@@ -2,7 +2,6 @@ package access
 
 import (
 	"bytes"
-	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -11,9 +10,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+
 	"google.golang.org/protobuf/proto"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -199,7 +201,7 @@ func (m *memTxn) LookupRangeReverse(lower, upper []byte, fn func(key, value []by
 
 func (m *memTxn) RecordReadRange(catalog.ReadSource, []byte, []byte) error { return nil }
 func (m *memTxn) RecordReadKey(catalog.ReadSource, []byte) error           { return nil }
-func (m *memTxn) RecordReadReverseBitmap(catalog.ReadSource, uint64, uint64, keyspace.Tenant, *bitmap.RoaringBitmap) error {
+func (m *memTxn) RecordReadReverseBitmap(catalog.ReadSource, ids.ObjectID, ids.IndexID, keyspace.Tenant, *bitmap.RoaringBitmap) error {
 	return nil
 }
 
@@ -241,7 +243,7 @@ func (m *memTxn) HasTruncated(catalog.ObjectID, tenant.Key) bool { return false 
 // ten, and keeps the counter at its key, as the commit of a transaction
 // does.
 func (m *memTxn) TakeRowID(tableID catalog.ObjectID, ten keyspace.Tenant) (uint64, error) {
-	key, err := keyspace.RowIdCounterKey(uint64(tableID), ten)
+	key, err := keyspace.RowIdCounterKey(tableID, ten)
 	if err != nil {
 		return 0, err
 	}
@@ -272,7 +274,7 @@ func (m *memTxn) put(t *testing.T, tbl Table, row []types.Value) {
 		t.Fatalf("EncodeRow(%#v): %v", row, err)
 	}
 	if catalog.HasRowIDs(tbl.Def) {
-		_, kt, pk, err := keyspace.DecodeTableRowPrefix(key, tbl.Def.TenantTypeID())
+		_, kt, pk, err := keyspace.DecodeTableRowPrefix(key, ids.TenantTypeID(tbl.Def.TenantTypeID()))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -280,7 +282,7 @@ func (m *memTxn) put(t *testing.T, tbl Table, row []types.Value) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		mapKey, err := keyspace.RowIdMapKey(uint64(tbl.Def.ID), kt, rowID)
+		mapKey, err := keyspace.RowIdMapKey(tbl.Def.ID, kt, ids.RowID(rowID))
 		if err != nil {
 			t.Fatal(err)
 		}

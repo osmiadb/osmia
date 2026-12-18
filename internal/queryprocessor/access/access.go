@@ -73,6 +73,7 @@ import (
 	"fmt"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -159,7 +160,7 @@ type ReverseTxn interface {
 	// the reads of the transaction under src, without reading their values.
 	// A later write conflicts with it only when it writes the reverse key of
 	// one of the rows. The transaction keeps a copy of rows.
-	RecordReadReverseBitmap(src catalog.ReadSource, tableID, indexID uint64, kt keyspace.Tenant, rows *bitmap.RoaringBitmap) error
+	RecordReadReverseBitmap(src catalog.ReadSource, tableID ids.ObjectID, indexID ids.IndexID, kt keyspace.Tenant, rows *bitmap.RoaringBitmap) error
 	// Cursor returns a ReadCursor whose reads are LookupRange reads of the
 	// transaction, through one cursor of the state that moves forward when
 	// the ranges come in the order of their keys. The caller closes it.

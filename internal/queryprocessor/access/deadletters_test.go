@@ -8,8 +8,10 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
@@ -20,7 +22,7 @@ const dlqConsumerID = 88
 // dlqAt holds the time at which each event of dlqStream moved to the DLQ,
 // by its sequence number: the events 2 and 3 moved at one time, so their
 // event IDs order them.
-var dlqAt = map[uint64]int64{1: 5000, 2: 3000, 3: 3000, 4: 1000, 5: 4000}
+var dlqAt = map[uint64]ids.EpochMicros{1: 5000, 2: 3000, 3: 3000, 4: 1000, 5: 4000}
 
 // dlqOrder is the order of the events of dlqStream in the DLQ.
 var dlqOrder = []uint64{4, 2, 3, 5, 1}
@@ -50,12 +52,12 @@ func dlqStream(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant, base uint64, 
 		d := keyspace.ConsumerDeadLetter{
 			Event: keyspace.ConsumerEvent{
 				StreamEventRef: keyspace.StreamEventRef{Pos: pos, Size: uint32(e.Size())},
-				Seq:            seq, EmittedAt: int64(seq) * 100, VisibleAt: int64(seq) * 200,
+				Seq:            seq, EmittedAt: ids.EpochMicros(int64(seq) * 100), VisibleAt: ids.EpochMicros(int64(seq) * 200),
 			},
 			Reason: keyspace.DeadLetterTerm, DeliverCount: seq, DeferCount: 3 * seq, RedriveCount: 2 * seq,
 		}
 		if seq%2 == 0 {
-			d.Reason, d.HasLastError, d.LastError = keyspace.DeadLetterMaxDeliver, true, fmt.Sprintf("r%d", seq)
+			d.Reason, d.LastError = keyspace.DeadLetterMaxDeliver, opt.Some(fmt.Sprintf("r%d", seq))
 		}
 		key, err := keyspace.ConsumerDLQKey(dlqConsumerID, kt, dlqAt[seq], id)
 		if err != nil {
@@ -103,7 +105,7 @@ func TestAnEventOfTheDLQHasTheColumnsOfItsKeyAndValue(t *testing.T) {
 		order = append(order, seq)
 		base := len(catalog.DeadLetterSystemColumns())
 		if len(v) != base+len(testEvents.Columns) || v[catalog.EmittedAtColumn].AsTimestamp().Micros() != int64(seq)*100 || v[catalog.VisibleAtColumn].AsTimestamp().Micros() != int64(seq)*200 ||
-			v[testTenantColumn(base)].AsString() != "acme" || v[catalog.DeadLetteredAtColumn].AsTimestamp().Micros() != dlqAt[seq] ||
+			v[testTenantColumn(base)].AsString() != "acme" || ids.EpochMicros(v[catalog.DeadLetteredAtColumn].AsTimestamp().Micros()) != dlqAt[seq] ||
 			v[catalog.DeliverCountColumn].AsUint64() != seq || v[catalog.DeferCountColumn].AsUint64() != 3*seq || v[catalog.RedriveCountColumn].AsUint64() != 2*seq {
 			t.Errorf("the event %d = %v, want the times, the tenant, and the counts of its key and value", seq, v)
 		}
@@ -225,7 +227,7 @@ func TestScanDeadLetterPageRecordsTheTouchedSpan(t *testing.T) {
 		t.Fatal(err)
 	}
 	at := func(seq uint64) DeadLetterPageOptions {
-		return DeadLetterPageOptions{HasBoundary: true, BoundaryAt: dlqAt[seq], BoundaryID: dlqEventID(seq)}
+		return DeadLetterPageOptions{HasBoundary: true, BoundaryAt: int64(dlqAt[seq]), BoundaryID: dlqEventID(seq)}
 	}
 	with := func(o DeadLetterPageOptions, f func(*DeadLetterPageOptions)) DeadLetterPageOptions {
 		f(&o)
@@ -298,7 +300,7 @@ func dlqIndexed(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant) {
 		if tx.events[d.Event.Pos], err = logentry.EncodeStreamEvent(ev); err != nil {
 			t.Fatal(err)
 		}
-		d.Event.HasOrderingKey, d.Event.OrderingKey = true, k
+		d.Event.OrderingKey = opt.Some(k)
 		tx.keys[string(key)] = keyspace.EncodeConsumerDeadLetter(d)
 		byOrd, err := keyspace.ConsumerDLQByOrdKey(dlqConsumerID, kt, k, dlqAt[seq], id)
 		if err != nil {
@@ -324,7 +326,7 @@ func TestAReadOfTheDLQByItsIndexesReadsTheirKeys(t *testing.T) {
 		return k
 	}
 	ordKey := func(k string, at int64) []byte {
-		key, err := keyspace.ConsumerDLQByOrdKey(dlqConsumerID, kt, k, at, [16]byte{})
+		key, err := keyspace.ConsumerDLQByOrdKey(dlqConsumerID, kt, k, ids.EpochMicros(at), [16]byte{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -374,7 +376,7 @@ func TestAReadOfTheDLQByItsIndexesReadsTheirKeys(t *testing.T) {
 						if err != nil {
 							return false, err
 						}
-						if it.EventID != v[catalog.EventIDColumn].AsUUID() || it.DeadLetteredAt != v[catalog.DeadLetteredAtColumn].AsTimestamp().Micros() {
+						if it.EventID != v[catalog.EventIDColumn].AsUUID() || it.DeadLetteredAt != ids.EpochMicros(v[catalog.DeadLetteredAtColumn].AsTimestamp().Micros()) {
 							t.Errorf("the item %+v does not name the event %v", it, v)
 						}
 						got = append(got, v[catalog.SeqColumn].AsUint64())
@@ -419,7 +421,7 @@ func orderingKeyOf(seq uint64) types.Value {
 func TestAPageOfTheDLQByItsIndexesStartsAtItsBoundary(t *testing.T) {
 	kt := keyspace.ForTenant(typestest.TenantTypeID, "acme")
 	at := func(rng DeadLetterRange, seq uint64, reverse, inclusive bool) DeadLetterPageOptions {
-		return DeadLetterPageOptions{Range: rng, HasBoundary: true, BoundaryAt: dlqAt[seq], BoundaryID: dlqEventID(seq), Reverse: reverse, Inclusive: inclusive}
+		return DeadLetterPageOptions{Range: rng, HasBoundary: true, BoundaryAt: int64(dlqAt[seq]), BoundaryID: dlqEventID(seq), Reverse: reverse, Inclusive: inclusive}
 	}
 	byOrd := DeadLetterRange{Index: DeadLettersByOrderingKey, OrderingKey: "k1"}
 	byID := DeadLetterRange{Index: DeadLettersByEventID, EventID: dlqEventID(3)}
@@ -460,7 +462,7 @@ func TestAPageOfTheDLQByItsIndexesStartsAtItsBoundary(t *testing.T) {
 func TestAPageOfTheDLQAfterItsRangeRecordsNoRead(t *testing.T) {
 	kt := keyspace.ForTenant(typestest.TenantTypeID, "acme")
 	at := func(rng DeadLetterRange, seq uint64, reverse bool) DeadLetterPageOptions {
-		return DeadLetterPageOptions{Range: rng, HasBoundary: true, BoundaryAt: dlqAt[seq], BoundaryID: dlqEventID(seq), Reverse: reverse}
+		return DeadLetterPageOptions{Range: rng, HasBoundary: true, BoundaryAt: int64(dlqAt[seq]), BoundaryID: dlqEventID(seq), Reverse: reverse}
 	}
 	idKey, err := keyspace.ConsumerDLQByIDKey(dlqConsumerID, kt, dlqEventID(3))
 	if err != nil {

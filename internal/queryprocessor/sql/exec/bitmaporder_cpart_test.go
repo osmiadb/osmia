@@ -7,6 +7,9 @@ import (
 	"strings"
 	"testing"
 
+	"google.golang.org/protobuf/proto"
+
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -18,7 +21,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
-	"google.golang.org/protobuf/proto"
 )
 
 // readsTxn records the reads of a transaction as text: the point reads, the
@@ -55,7 +57,7 @@ func (r *readsTxn) RecordReadRange(_ catalog.ReadSource, lower, upper []byte) er
 	return nil
 }
 
-func (r *readsTxn) RecordReadReverseBitmap(_ catalog.ReadSource, tableID, indexID uint64, kt keyspace.Tenant, rows *bitmap.RoaringBitmap) error {
+func (r *readsTxn) RecordReadReverseBitmap(_ catalog.ReadSource, tableID ids.ObjectID, indexID ids.IndexID, kt keyspace.Tenant, rows *bitmap.RoaringBitmap) error {
 	prefix, err := keyspace.BitmapReversePrefix(tableID, indexID, kt)
 	if err != nil {
 		return err
@@ -73,12 +75,12 @@ func (r *readsTxn) record() string {
 	points, ranges := slices.Sorted(slices.Values(r.points)), slices.Sorted(slices.Values(r.ranges))
 	var rev []string
 	for k, rows := range r.reverse {
-		var ids []string
+		var idList []string
 		rows.ForEach(func(id uint64) bool {
-			ids = append(ids, fmt.Sprint(id))
+			idList = append(idList, fmt.Sprint(id))
 			return true
 		})
-		rev = append(rev, k+":"+strings.Join(ids, ","))
+		rev = append(rev, k+":"+strings.Join(idList, ","))
 	}
 	slices.Sort(rev)
 	return strings.Join(points, " ") + "|" + strings.Join(ranges, " ") + "|" + strings.Join(rev, " ")
@@ -89,7 +91,7 @@ func (r *readsTxn) record() string {
 // with n rows written in the order of id, whose d is their id, and whose s
 // starts with their id and has a tail of a length that varies: p is 1 for every 20th row of the first half,
 // and another value for the others. The projection holds the rows in Row
-// Groups of 64 rows, apart from the rows of ids changed, whose d moved after
+// Groups of 64 rows, apart from the rows of idList changed, whose d moved after
 // the seal to n + their id: they are marked.
 func projectedTable(t *testing.T, n int, changed []int64) (*catalog.Table, *pageTestTxn, *accesstest.Projection) {
 	t.Helper()
@@ -131,7 +133,7 @@ func projectedTable(t *testing.T, n int, changed []int64) (*catalog.Table, *page
 			t.Fatal(err)
 		}
 	}
-	counter, err := keyspace.RowIdCounterKey(uint64(tbl.ID), keyspace.NoTenant())
+	counter, err := keyspace.RowIdCounterKey(tbl.ID, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +203,7 @@ func runOrderedPage(t *testing.T, tbl *catalog.Table, kv *pageTestTxn, proj *acc
 		if err != nil {
 			t.Fatalf("%s: %v", sql, err)
 		}
-		out.rows = ids(res.Rows)
+		out.rows = idList(res.Rows)
 	} else {
 		p, fp := compilePaginated(t, tbl, sql, nil)
 		sink := &pageStreamSink{}
@@ -210,7 +212,7 @@ func runOrderedPage(t *testing.T, tbl *catalog.Table, kv *pageTestTxn, proj *acc
 		if err != nil {
 			t.Fatalf("%s: %v", sql, err)
 		}
-		out.rows, out.next, out.prev = ids(sink.rows), tokens.Next, tokens.Prev
+		out.rows, out.next, out.prev = idList(sink.rows), tokens.Next, tokens.Prev
 	}
 	out.peak, out.reads, out.kvRows = acct.PeakMemory(), tx.record(), kv.points[keys.TableRow]
 	out.groups, out.batches = proj.RowGroups-groups, proj.Batches-batches
@@ -317,7 +319,7 @@ func TestPagesReadAlikeWithOrWithoutTheFiles(t *testing.T) {
 	const n, size = 8400, 300
 	tbl, kv, proj := projectedTable(t, n, []int64{100, 400, 5000})
 	empty := accesstest.New()
-	counter, err := keyspace.RowIdCounterKey(uint64(tbl.ID), keyspace.NoTenant())
+	counter, err := keyspace.RowIdCounterKey(tbl.ID, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}

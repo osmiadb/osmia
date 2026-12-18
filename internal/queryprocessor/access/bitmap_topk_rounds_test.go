@@ -88,13 +88,13 @@ func TestResidualCandidateTopKGrowsItsSelections(t *testing.T) {
 			changes = changes[:0]
 		}
 	}
-	counter, err := keyspace.RowIdCounterKey(uint64(def.ID), keyspace.NoTenant())
+	counter, err := keyspace.RowIdCounterKey(def.ID, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Row IDs that the tenant used make the candidates sparse.
 	m.keys[string(counter)] = binary.AppendUvarint([]byte{0x08}, 20*n*SparseOrderDenom)
-	prefix, err := keyspace.BitmapReversePrefix(uint64(def.ID), uint64(idxB), keyspace.NoTenant())
+	prefix, err := keyspace.BitmapReversePrefix(def.ID, idxB, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}

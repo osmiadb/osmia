@@ -11,7 +11,10 @@ import (
 	"strings"
 	"testing"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -28,7 +31,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
-	"google.golang.org/protobuf/proto"
 )
 
 // pathRow is a row of pathsTable, as the oracle of the test reads it.
@@ -46,7 +48,7 @@ type pathRow struct {
 // one row in twenty, of which p is 1, and w orders the rows in the reverse
 // of id. The
 // projection holds the rows in Row Groups of 64 rows, apart from the rows
-// of ids changed, whose d and s moved after the seal: they are marked.
+// of idList changed, whose d and s moved after the seal: they are marked.
 func pathsTable(t *testing.T, n int64, changed []int64) (*catalog.Table, *pageTestTxn, *accesstest.Projection, []pathRow) {
 	t.Helper()
 	tbl := catalog.NewTable(44)
@@ -163,7 +165,7 @@ func abs(n int64) int64 { return max(n, -n) }
 // setUsed makes used the highest row ID that the tenant of tbl used in kv.
 func setUsed(t *testing.T, kv *pageTestTxn, tbl *catalog.Table, used uint64) {
 	t.Helper()
-	counter, err := keyspace.RowIdCounterKey(uint64(tbl.ID), keyspace.NoTenant())
+	counter, err := keyspace.RowIdCounterKey(tbl.ID, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,14 +207,14 @@ func runPath(t *testing.T, kv *pageTestTxn, proj *accesstest.Projection, sql str
 	if req.Size == 0 {
 		var res Result
 		res, err = Execute(tx, acct, planSQL(t, kv, sql, nil, false), params, &pageTestLeader{})
-		out.rows = ids(res.Rows)
+		out.rows = idList(res.Rows)
 	} else {
 		p, fp := compilePaginatedIn(t, kv.cat, sql)
 		sink := &pageStreamSink{}
 		req.Fingerprint = fp
 		var tokens PageTokens
 		tokens, err = StreamPage(tx, acct, p, params, &pageTestLeader{}, req, sink)
-		out.rows, out.next, out.prev = ids(sink.rows), tokens.Next, tokens.Prev
+		out.rows, out.next, out.prev = idList(sink.rows), tokens.Next, tokens.Prev
 	}
 	if err != nil {
 		var e *dberr.Error
@@ -483,7 +485,7 @@ func covers(t *testing.T, tx *readsTxn, key []byte) bool {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if rows := tx.reverse[hex.EncodeToString(prefix)]; rows != nil && rows.Contains(rid) {
+		if rows := tx.reverse[hex.EncodeToString(prefix)]; rows != nil && rows.Contains(uint64(rid)) {
 			return true
 		}
 	}
@@ -508,7 +510,7 @@ func TestPivotAndNarrowingRecordTheReadsOfTheirRows(t *testing.T) {
 	const n = 3000
 	tbl, kv, proj, rows := pathsTable(t, n, []int64{10, 500})
 	empty := accesstest.New()
-	dIndex, qIndex := uint64(tbl.Indexes[1].ID), uint64(tbl.Indexes[3].ID)
+	dIndex, qIndex := tbl.Indexes[1].ID, uint64(tbl.Indexes[3].ID)
 	rid := func(id int64) uint64 { return uint64(id) + 1 }
 	for _, c := range []struct {
 		sql  string
@@ -528,11 +530,11 @@ func TestPivotAndNarrowingRecordTheReadsOfTheirRows(t *testing.T) {
 				t.Fatal(err)
 			}
 			hi, lo, _ := d.Unscaled(2)
-			old, err := keyspace.BitmapForwardKey(44, dIndex, keyspace.NoTenant(), keyspace.BitmapOf(keyspace.Int128(hi, lo)), rid(first.id)/bitmap.ChunkBits)
+			old, err := keyspace.BitmapForwardKey(44, dIndex, keyspace.NoTenant(), keyspace.BitmapOf(keyspace.Int128(hi, lo)), ids.ChunkID(rid(first.id)/bitmap.ChunkBits))
 			if err != nil {
 				t.Fatal(err)
 			}
-			later, err := keyspace.BitmapReverseKey(44, dIndex, keyspace.NoTenant(), rid(2995))
+			later, err := keyspace.BitmapReverseKey(44, dIndex, keyspace.NoTenant(), ids.RowID(rid(2995)))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -540,7 +542,7 @@ func TestPivotAndNarrowingRecordTheReadsOfTheirRows(t *testing.T) {
 		}},
 		{"SELECT id FROM t WHERE p = 1 AND q > 100 ORDER BY id", 100 * n, func([]int64) [][]byte {
 			// The row 50 has p = 1 and q = 50.
-			moved, err := keyspace.BitmapReverseKey(44, qIndex, keyspace.NoTenant(), rid(50))
+			moved, err := keyspace.BitmapReverseKey(44, ids.IndexID(qIndex), keyspace.NoTenant(), ids.RowID(rid(50)))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -556,7 +558,7 @@ func TestPivotAndNarrowingRecordTheReadsOfTheirRows(t *testing.T) {
 			if _, err := StreamPage(tx, newMemAcct(t, nil), plan, bind.Values(), &pageTestLeader{}, PageRequest{Size: 7, Fingerprint: fp}, sink); err != nil {
 				t.Fatal(err)
 			}
-			page := ids(sink.rows)
+			page := idList(sink.rows)
 			if len(page) != 7 {
 				t.Fatalf("%s gives %v", c.sql, page)
 			}
@@ -685,7 +687,7 @@ func (b *budgetTxn) RecordReadRange(src catalog.ReadSource, lower, upper []byte)
 	return b.readsTxn.RecordReadRange(src, lower, upper)
 }
 
-func (b *budgetTxn) RecordReadReverseBitmap(src catalog.ReadSource, tableID, indexID uint64, kt keyspace.Tenant, rows *bitmap.RoaringBitmap) error {
+func (b *budgetTxn) RecordReadReverseBitmap(src catalog.ReadSource, tableID ids.ObjectID, indexID ids.IndexID, kt keyspace.Tenant, rows *bitmap.RoaringBitmap) error {
 	prefix, err := keyspace.BitmapReversePrefix(tableID, indexID, kt)
 	if err != nil {
 		return err
@@ -720,7 +722,7 @@ func TestPivotFitsTheSpanOfTheWalkInTheRecord(t *testing.T) {
 			plan, fp := compilePaginated(t, tbl, sql, nil)
 			sink := &pageStreamSink{}
 			_, err = StreamPage(tx, newMemAcct(t, nil), plan, bind.Values(), &pageTestLeader{}, PageRequest{Size: 7, Fingerprint: fp}, sink)
-			return tx, ids(sink.rows), testport.SceneCount("bitmap_order_stream_pivot") > pivots, err
+			return tx, idList(sink.rows), testport.SceneCount("bitmap_order_stream_pivot") > pivots, err
 		}
 		free, want, pivoted, err := run(math.MaxInt64)
 		if err != nil || !pivoted {
@@ -758,7 +760,7 @@ type linkedRow struct {
 // tgt (tid) to targets, with n rows. p is 1 for one row in five, d has
 // ties, r is the id, tid is a target, and pad has many lengths. The
 // projection holds the rows of items in Row Groups of 64 rows, apart from
-// the rows of ids changed, whose d moved after the seal: they are marked.
+// the rows of idList changed, whose d moved after the seal: they are marked.
 // It also returns the rows of items as the oracle reads them.
 func linkedTables(t *testing.T, n int64, changed []int64) (*catalog.Table, *pageTestTxn, *accesstest.Projection, []linkedRow) {
 	t.Helper()
@@ -895,9 +897,9 @@ func TestResidualAndLinkScansReadAlikeWithOrWithoutTheFiles(t *testing.T) {
 				want = append(want, r.id)
 			}
 		}
-		dOf := func(ids []int64) []int64 {
-			ds := make([]int64, len(ids))
-			for i, id := range ids {
+		dOf := func(idList []int64) []int64 {
+			ds := make([]int64, len(idList))
+			for i, id := range idList {
 				ds[i] = rows[id].d
 			}
 			return ds

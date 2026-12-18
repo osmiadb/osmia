@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -135,21 +136,21 @@ func TestTheQueueViewsReadTheStateOfEachShard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	shard.Put(keyspace.StreamShardMinPosKey(uint64(q.ID), 5, keyspace.StreamOwnerConsumer(uint64(q.ID))), part)
+	shard.Put(keyspace.StreamShardMinPosKey(q.ID, 5, keyspace.StreamOwnerConsumer(q.ID)), part)
 	stats := func(on *state, kt keyspace.Tenant, st keyspace.ConsumerTenantStats) {
-		key, err := keyspace.ConsumerTenantStatsKey(uint64(q.ID), kt)
+		key, err := keyspace.ConsumerTenantStatsKey(q.ID, kt)
 		if err != nil {
 			t.Fatal(err)
 		}
 		on.Put(key, keyspace.EncodeConsumerTenantStats(st))
 	}
 	stats(s, acme, keyspace.ConsumerTenantStats{InStream: keyspace.ConsumerBandCounts{
-		PendingCount: 1, DeliveringCount: 1, BlockedKeyCount: 1, OldestPendingAt: now.Add(-3 * time.Second).UnixMicro(),
+		PendingCount: 1, DeliveringCount: 1, BlockedKeyCount: 1, OldestPendingAt: ids.EpochMicros(now.Add(-3 * time.Second).UnixMicro()),
 	}})
 	stats(shard, beta, keyspace.ConsumerTenantStats{
 		OutOfStream: keyspace.ConsumerBandCounts{RetryWaitingCount: 1, DeferredCount: 2}, OutOfStreamBytes: 9, DLQCount: 2, DLQBytes: 30,
 	})
-	shard.Put(keyspace.ConsumerShardMetaKey(uint64(q.ID)), keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{
+	shard.Put(keyspace.ConsumerShardMetaKey(q.ID), keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{
 		ShardInProcessCount: 3, ShardDLQCount: 2, ShardDLQBytes: 30, DLQDroppedCount: 4,
 	}))
 	ctx := func(tn string) *Context {

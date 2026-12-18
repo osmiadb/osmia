@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -181,7 +182,7 @@ func TestThePassBackfillsAndExpiresTheDeliveries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		meta, found, err := consumerMeta(v, uint64(id))
+		meta, found, err := consumerMeta(v, id)
 		if cerr := v.Close(); err == nil {
 			err = cerr
 		}
@@ -228,7 +229,7 @@ func TestThePassBackfillsAndExpiresTheDeliveries(t *testing.T) {
 		if again.DeliverCount != 2 || again.Receipt == first.Receipt {
 			t.Fatalf("after ack_wait the worker got %+v, want a second delivery", again)
 		}
-		st, err := sh.adj.Load().ConsumerState(t.Context(), uint64(id))
+		st, err := sh.adj.Load().ConsumerState(t.Context(), id)
 		if err != nil || !st.Loaded || !st.HasNextDue {
 			t.Fatalf("the state of the deliveries is %+v, %v, want loaded with a next deadline", st, err)
 		}
@@ -253,7 +254,7 @@ func TestASignalDuringARequestKeepsTheShardReady(t *testing.T) {
 			}
 			emitted = true
 			op := commitrequest.StreamEmit{Stream: logentry.StreamID(def.ID), Event: logentry.StreamEvent{EventID: [16]byte{9}, Payload: eventPayload(t, def.Schema, "", []byte("late"))}}
-			ans, err := sh.adj.Load().Commit(t.Context(), commitrequest.Request{Snapshot: sh.log.CommittedLSN(), StreamOps: []commitrequest.StreamOp{op}, Catalog: sh.catalogVersion()})
+			ans, err := sh.adj.Load().Commit(t.Context(), commitrequest.Request{Snapshot: sh.log.CommittedLSN(), StreamOps: []commitrequest.StreamOp{op}, BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion())})
 			if err == nil && ans.Kind == commitrequest.Committed {
 				sh.adj.Load().Release(ans.Ticket)
 			} else {
@@ -393,7 +394,7 @@ func TestTheEmittedCounterOfADroppedStreamGoes(t *testing.T) {
 		if _, err := n.bufferMetrics(); err != nil {
 			t.Fatal(err)
 		}
-		if got := n.metricsAgg.emittedInto(uint64(def.ID)); got != 2 {
+		if got := n.metricsAgg.emittedInto(def.ID); got != 2 {
 			t.Fatalf("the counter of the emitted events of the Stream = %d, want 2", got)
 		}
 		changeCatalog(t, n, []logentry.Mutation{
@@ -637,22 +638,22 @@ func TestAScheduleDeliversItsTicksWhilePausedAndItsDropDeletesThem(t *testing.T)
 	synctest.Test(t, func(t *testing.T) {
 		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
 		id := createSchedule(t, n, "billing", pausedScheduleDef())
-		c, ok := consumerSetOf(t, n.global).Consumer(uint64(id))
+		c, ok := consumerSetOf(t, n.global).Consumer(id)
 		if !ok || !c.IsQueue || !c.Limits.IsSchedule || c.Paused || c.Name != "public.billing" {
 			t.Fatalf("the Global Shard has the Schedule as %+v, %v, want a Queue of ticks that is not paused", c, ok)
 		}
 		for _, sh := range n.dataShards {
-			if _, ok := consumerSetOf(t, sh).Consumer(uint64(id)); ok != (sh == n.global) {
+			if _, ok := consumerSetOf(t, sh).Consumer(id); ok != (sh == n.global) {
 				t.Errorf("the shard %q has the Schedule: %v, want it on the Global Shard alone", sh.id, ok)
 			}
 		}
 		if _, err := executeTx(n.leader, t.Context(), tenant.Key{}, []queryprocessor.Step{{SQL: "TRIGGER SCHEDULE billing"}}, nil, nil); err != nil {
 			t.Fatal(err)
 		}
-		state := keyspace.ScheduleStateKey(uint64(id))
+		state := keyspace.ScheduleStateKey(id)
 		sh := n.global
 		ans, err := sh.adj.Load().Commit(t.Context(), commitrequest.Request{
-			Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(),
+			Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
 			Mutations: []logentry.Mutation{logentry.TablePut{Key: state, Value: keyspace.EncodeScheduleState(keyspace.ScheduleState{})}},
 		})
 		if err != nil || ans.Kind != commitrequest.Committed {
@@ -677,7 +678,7 @@ func TestAScheduleDeliversItsTicksWhilePausedAndItsDropDeletesThem(t *testing.T)
 			t.Fatalf("the delivery of the paused Schedule = %+v, want its tick of TRIGGER SCHEDULE at the commit time", d)
 		}
 		for name, span := range map[string]keyspace.Span{
-			"state": keyspace.ConsumerStateGroupSpan(uint64(id)), "automatic firing": {Start: state, End: append(bytes.Clone(state), 0)},
+			"state": keyspace.ConsumerStateGroupSpan(id), "automatic firing": {Start: state, End: append(bytes.Clone(state), 0)},
 		} {
 			if got := keysOf(t, n, span); got == 0 {
 				t.Fatalf("the Schedule has no keys of its %s before its drop", name)
@@ -693,8 +694,8 @@ func TestAScheduleDeliversItsTicksWhilePausedAndItsDropDeletesThem(t *testing.T)
 			t.Fatalf("the worker of a dropped Schedule gets %v, want OBJECT_NOT_FOUND of the SCHEDULE", err)
 		}
 		for name, span := range map[string]keyspace.Span{
-			"events": keyspace.StreamEventGroupSpan(uint64(id)), "counts": keyspace.StreamMetaGroupSpan(uint64(id)),
-			"state": keyspace.ConsumerStateGroupSpan(uint64(id)), "automatic firing": {Start: state, End: append(bytes.Clone(state), 0)},
+			"events": keyspace.StreamEventGroupSpan(id), "counts": keyspace.StreamMetaGroupSpan(id),
+			"state": keyspace.ConsumerStateGroupSpan(id), "automatic firing": {Start: state, End: append(bytes.Clone(state), 0)},
 		} {
 			if got := keysOf(t, n, span); got != 0 {
 				t.Errorf("after the drop of the Schedule its %s have %d keys, want none", name, got)
@@ -722,7 +723,7 @@ func TestTheConsumerSetOfEachDataShardHasThePauseOfTheOutbox(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				got[sh.id] = set.OutboxPaused()
+				got[string(sh.id)] = set.OutboxPaused()
 			}
 			return got
 		}

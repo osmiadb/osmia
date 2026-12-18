@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -51,15 +52,15 @@ func TestTheSecondDeadLetterDeadlineThatPassesDuringThePassRuns(t *testing.T) {
 				term(t, n, ds, second, skip)
 				ex.RunUntilQuiet()
 				advance(t, clk, 1100*time.Millisecond)
-				stepUntil(t, ex, func() bool { return deadLettersOn(t, sh, id) < 2 })
-				if got := deadLettersOn(t, sh, id); got != 1 {
+				stepUntil(t, ex, func() bool { return deadLettersOn(t, sh, ids.ObjectID(id)) < 2 })
+				if got := deadLettersOn(t, sh, ids.ObjectID(id)); got != 1 {
 					t.Fatalf("at T0+1.5s, the DLQ has %d events, want 1: the pass did not remove the first", got)
 				}
 				advance(t, clk, 450*time.Millisecond)
 				ex.RunUntilQuiet()
 				n.wakeTransitions(sh)
 				ex.RunUntilQuiet()
-				if got := deadLettersOn(t, sh, id); got != 0 {
+				if got := deadLettersOn(t, sh, ids.ObjectID(id)); got != 0 {
 					t.Errorf("the second event passed its dead_letter_max_age during the pass, and the DLQ has %d events, want none", got)
 				}
 			})
@@ -79,7 +80,7 @@ func emitFor(t *testing.T, sh *shardUnit, id catalog.ObjectID, def catalog.Strea
 			EventID: eid, HasTenant: true, TenantTypeID: testTenantType, Tenant: tenant, Payload: []byte("dead"),
 		}})
 	}
-	commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), StreamOps: ops, Catalog: sh.catalogVersion()})
+	commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), StreamOps: ops, BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion())})
 }
 
 // term ends with TERM the delivery of ds of the tenant, the one that comes
@@ -87,14 +88,14 @@ func emitFor(t *testing.T, sh *shardUnit, id catalog.ObjectID, def catalog.Strea
 func term(t *testing.T, n *Node, ds []commitrequest.Delivery, of string, skip int) {
 	t.Helper()
 	for _, d := range ds {
-		if d.Tenant != of {
+		if tenantID(d.Tenant) != of {
 			continue
 		}
 		if skip > 0 {
 			skip--
 			continue
 		}
-		tn, err := tenant.Parse(d.TenantTypeID, d.Tenant, "the tenant of the delivery")
+		tn, err := tenant.Parse(uint64(d.Tenant.TypeID()), tenantID(d.Tenant), "the tenant of the delivery")
 		if err != nil {
 			t.Fatal(err)
 		}

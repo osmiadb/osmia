@@ -7,9 +7,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
+
+	"google.golang.org/protobuf/proto"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -17,12 +20,11 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
-	"google.golang.org/protobuf/proto"
 )
 
 // runMultiScript executes reqs on a real server, returning the ops, ordered
 // multi-shard commits, shard map, merged state, and per-shard layers/commits.
-func runMultiScript(t *testing.T, reqs []txOp, want []history.Outcome) ([]history.Op, []history.Commit, map[logentry.LSN]string, history.Model, map[string]history.Model, map[string][]history.Commit) {
+func runMultiScript(t *testing.T, reqs []txOp, want []history.Outcome) ([]history.Op, []history.Commit, map[logentry.LSN]ids.ShardID, history.Model, map[ids.ShardID]history.Model, map[ids.ShardID][]history.Commit) {
 	t.Helper()
 	NeedProcesses(t)
 	dir := t.TempDir()
@@ -70,7 +72,7 @@ func runMultiScript(t *testing.T, reqs []txOp, want []history.Outcome) ([]histor
 	if vs := check.CheckOnlineChanges(mr.frames, ops); len(vs) > 0 {
 		t.Fatalf("CheckOnlineChanges reported: %v", vs)
 	}
-	commitsByShard := make(map[string][]history.Commit, len(mr.byShard))
+	commitsByShard := make(map[ids.ShardID][]history.Commit, len(mr.byShard))
 	for sid, sb := range mr.byShard {
 		commitsByShard[sid] = sb.commits
 	}

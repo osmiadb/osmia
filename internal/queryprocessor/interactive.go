@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -120,7 +121,7 @@ func (p *Processor) Transaction(ctx context.Context, b Begin, run func(*Interact
 	return p.transactionLocal(ctx, b, targetShard, run)
 }
 
-func (p *Processor) transactionLocal(ctx context.Context, b Begin, targetShard string, run func(*Interactive) (End, error)) error {
+func (p *Processor) transactionLocal(ctx context.Context, b Begin, targetShard ids.ShardID, run func(*Interactive) (End, error)) error {
 	if err := p.begin(kindInteractive); err != nil {
 		return err
 	}
@@ -513,7 +514,7 @@ type lazyShared struct {
 	// read of a SHARED table.
 	pinned *snapshot
 	// verified holds the SHARED tables whose check passed.
-	verified map[uint64]struct{}
+	verified map[ids.ObjectID]struct{}
 	// expire is the expiry of the transaction, for the pinned snapshot.
 	expire func(error)
 }
@@ -529,7 +530,8 @@ func errSharedMoved() error {
 // verify pins the snapshot of the projection, when it is not pinned yet, and
 // checks the SHARED table of key, when it did not check it before.
 func (l *lazyShared) verify(key []byte) error {
-	kind, id, ok := keyspace.GroupID(key)
+	kind, group, ok := keyspace.GroupID(key)
+	id := ids.ObjectID(group)
 	if l.pinned == nil {
 		if err := l.p.ref.Wait(l.ctx, l.floor); err != nil {
 			return err
@@ -569,7 +571,7 @@ func (l *lazyShared) verify(key []byte) error {
 		return errSharedMoved()
 	}
 	if l.verified == nil {
-		l.verified = map[uint64]struct{}{}
+		l.verified = map[ids.ObjectID]struct{}{}
 	}
 	l.verified[id] = struct{}{}
 	return nil

@@ -13,6 +13,7 @@ import (
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -99,13 +100,13 @@ func TestScanBitmapOrderByDoesNotPreallocateFullCardinalityBeforeHold(t *testing
 	const numChunks = 512
 	valOne := keyspace.BitmapOf(keyspace.Int64(1))
 	for cid := range uint64(numChunks) {
-		k, err := keyspace.BitmapForwardKey(uint64(tbl.ID), uint64(idxA), keyspace.NoTenant(), valOne, cid)
+		k, err := keyspace.BitmapForwardKey(tbl.ID, idxA, keyspace.NoTenant(), valOne, ids.ChunkID(cid))
 		if err != nil {
 			t.Fatal(err)
 		}
 		tx.keys[string(k)] = fullChunk
 	}
-	counter, err := keyspace.RowIdCounterKey(uint64(tbl.ID), keyspace.NoTenant())
+	counter, err := keyspace.RowIdCounterKey(tbl.ID, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +118,7 @@ func TestScanBitmapOrderByDoesNotPreallocateFullCardinalityBeforeHold(t *testing
 		t.Fatal(err)
 	}
 	for rid := uint64(0); rid < 32; rid++ {
-		rk, err := keyspace.BitmapReverseKey(uint64(tbl.ID), uint64(idxB), keyspace.NoTenant(), rid)
+		rk, err := keyspace.BitmapReverseKey(tbl.ID, idxB, keyspace.NoTenant(), ids.RowID(rid))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -168,7 +169,7 @@ func TestScanBitmapPageTieGroupDoesNotPreallocateBeforeHold(t *testing.T) {
 	const numChunks = 512
 	valOne := keyspace.BitmapOf(keyspace.Int64(1))
 	for cid := range uint64(numChunks) {
-		k, err := keyspace.BitmapForwardKey(uint64(tbl.ID), uint64(idxA), keyspace.NoTenant(), valOne, cid)
+		k, err := keyspace.BitmapForwardKey(tbl.ID, idxA, keyspace.NoTenant(), valOne, ids.ChunkID(cid))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -462,7 +463,7 @@ func TestBitmapOperatorsHeapAmplificationAndZeroLeak(t *testing.T) {
 	})
 }
 
-func (*quietTxn) RecordReadReverseBitmap(catalog.ReadSource, uint64, uint64, keyspace.Tenant, *bitmap.RoaringBitmap) error {
+func (*quietTxn) RecordReadReverseBitmap(catalog.ReadSource, ids.ObjectID, ids.IndexID, keyspace.Tenant, *bitmap.RoaringBitmap) error {
 	return nil
 }
 

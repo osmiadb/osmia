@@ -18,6 +18,8 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/filepool"
 	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
@@ -35,12 +37,12 @@ var allColumns = []Column{
 	{ID: 7, Kind: colpart.KindString},
 }
 
-func columnIDs(cols []Column) []uint64 {
-	ids := make([]uint64, len(cols))
+func columnIDs(cols []Column) []ids.ColumnID {
+	idList := make([]ids.ColumnID, len(cols))
 	for i, c := range cols {
-		ids[i] = c.ID
+		idList[i] = ids.ColumnID(c.ID)
 	}
-	return ids
+	return idList
 }
 
 // halts records the calls of OnCorrupt and OnFatalIO.
@@ -174,7 +176,7 @@ func genRows(r *rand.Rand, o genOptions) []Row {
 			id += uint64(1 + r.IntN(3))
 			row := Row{
 				EncTenant: tenant,
-				RowID:     id,
+				RowID:     ids.RowID(id),
 				PK:        []byte(fmt.Sprintf("pk-%d-%d", tn, id)),
 				KVBytes:   uint32(r.IntN(1 << 20)),
 				Values:    make([]Value, len(allColumns)),
@@ -262,12 +264,12 @@ type readRow struct {
 }
 
 // readTable reads every row of the table from a Snapshot, by batches of
-// colpart.MaxBatchRows rows, with the columns ids.
-func readTable(t *testing.T, snap colpart.Snapshot, table uint64, ids []uint64) []readRow {
+// colpart.MaxBatchRows rows, with the columns idList.
+func readTable(t *testing.T, snap colpart.Snapshot, table uint64, idList []ids.ColumnID) []readRow {
 	t.Helper()
 	var out []readRow
 	var b colpart.ColBatch
-	for _, pv := range snap.TableProjection(table).Parts() {
+	for _, pv := range snap.TableProjection(ids.ObjectID(table)).Parts() {
 		for rg := range pv.RowGroups() {
 			rr, err := pv.RowGroup(rg)
 			if err != nil {
@@ -275,7 +277,7 @@ func readTable(t *testing.T, snap colpart.Snapshot, table uint64, ids []uint64) 
 			}
 			for start := 0; start < rr.Rows(); start += colpart.MaxBatchRows {
 				n := min(colpart.MaxBatchRows, rr.Rows()-start)
-				if err := rr.Read(&b, start, n, ids, colpart.SysAll); err != nil {
+				if err := rr.Read(&b, start, n, idList, colpart.SysAll); err != nil {
 					t.Fatalf("Read: %v", err)
 				}
 				if b.Len != n || len(b.Sel) != n {
@@ -283,13 +285,13 @@ func readTable(t *testing.T, snap colpart.Snapshot, table uint64, ids []uint64) 
 				}
 				spans := pv.Tenants(rg)
 				for i := range n {
-					row := readRow{Row: Row{RowID: b.RowIDs[i], PK: bytes.Clone(b.PKs.At(i)), KVBytes: b.KVBytes[i]}}
+					row := readRow{Row: Row{RowID: ids.RowID(b.RowIDs[i]), PK: bytes.Clone(b.PKs.At(i)), KVBytes: b.KVBytes[i]}}
 					for _, s := range spans {
 						if uint32(start+i) >= s.StartRow && uint32(start+i) < s.StartRow+s.RowCount {
 							row.EncTenant = s.EncTenant
 						}
 					}
-					for _, id := range ids {
+					for _, id := range idList {
 						v := vecOf(&b, id)
 						row.kinds = append(row.kinds, v.Kind)
 						row.oversized = append(row.oversized, v.Oversized.Test(i))
@@ -303,7 +305,7 @@ func readTable(t *testing.T, snap colpart.Snapshot, table uint64, ids []uint64) 
 	return out
 }
 
-func vecOf(b *colpart.ColBatch, id uint64) *colpart.Vec {
+func vecOf(b *colpart.ColBatch, id ids.ColumnID) *colpart.Vec {
 	for _, v := range b.Cols {
 		if v.ID == id {
 			return v
@@ -418,8 +420,8 @@ func checkZoneMaps(t *testing.T, proj colpart.TableProjection, rows []Row) {
 			}
 			for j, c := range allColumns {
 				want := expectedZone(group, j, c.Kind)
-				got, ok := pv.ZoneMap(rg, c.ID)
-				if !ok || got.HasMinMax != want.HasMinMax || got.NullCount != want.NullCount || got.OversizedCount != want.OversizedCount || !bytes.Equal(got.Min, want.Min) || !bytes.Equal(got.Max, want.Max) {
+				got, ok := pv.ZoneMap(rg, ids.ColumnID(c.ID))
+				if !ok || got.MinMax.IsSome() != want.MinMax.IsSome() || got.NullCount != want.NullCount || got.OversizedCount != want.OversizedCount || !bytes.Equal(zoneRange(got).Min, zoneRange(want).Min) || !bytes.Equal(zoneRange(got).Max, zoneRange(want).Max) {
 					t.Fatalf("the ZoneMap of the column %d of a Row Group is %+v, want %+v", c.ID, got, want)
 				}
 				for _, row := range group {
@@ -430,12 +432,12 @@ func checkZoneMaps(t *testing.T, proj colpart.TableProjection, rows []Row) {
 					enc := boundOf(v, c.Kind)
 					if c.Kind == colpart.KindString {
 						lo, hi := colpart.StringLowerBound(v.String), enc
-						if bytes.Compare(got.Min, lo) > 0 || bytes.Compare(hi, got.Max) > 0 {
+						if bytes.Compare(zoneRange(got).Min, lo) > 0 || bytes.Compare(hi, zoneRange(got).Max) > 0 {
 							t.Fatalf("a STRING value of %d bytes is outside the ZoneMap", len(v.String))
 						}
 						continue
 					}
-					if bytes.Compare(enc, got.Min) < 0 || bytes.Compare(enc, got.Max) > 0 {
+					if bytes.Compare(enc, zoneRange(got).Min) < 0 || bytes.Compare(enc, zoneRange(got).Max) > 0 {
 						t.Fatalf("the value %+v of the column %d is outside its ZoneMap", v, c.ID)
 					}
 				}
@@ -486,13 +488,14 @@ func expectedZone(rows []Row, j int, k colpart.Kind) colpart.ZoneMap {
 		if k == colpart.KindString {
 			lo = colpart.StringLowerBound(v.String)
 		}
-		if !z.HasMinMax || bytes.Compare(lo, z.Min) < 0 {
-			z.Min = lo
+		r, ok := z.MinMax.Get()
+		if !ok || bytes.Compare(lo, r.Min) < 0 {
+			r.Min = lo
 		}
-		if !z.HasMinMax || bytes.Compare(hi, z.Max) > 0 {
-			z.Max = hi
+		if !ok || bytes.Compare(hi, r.Max) > 0 {
+			r.Max = hi
 		}
-		z.HasMinMax = true
+		z.MinMax = opt.Some(r)
 	}
 	return z
 }
@@ -591,7 +594,7 @@ func TestALargeTenantSplitsAt16MiB(t *testing.T) {
 		for j := range b16 {
 			b16[j] = byte(r.Uint32())
 		}
-		rows = append(rows, Row{EncTenant: tenant, RowID: uint64(i + 1), PK: b16[:8], KVBytes: 100, Values: []Value{{Uint64: r.Uint64()}, {Bytes16: b16}}})
+		rows = append(rows, Row{EncTenant: tenant, RowID: ids.RowID(i + 1), PK: b16[:8], KVBytes: 100, Values: []Value{{Uint64: r.Uint64()}, {Bytes16: b16}}})
 	}
 	var h halts
 	s := openStore(t, vfs.NewMem(), nil, h.options())
@@ -790,7 +793,7 @@ func TestReadEvolvesTheSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	var b colpart.ColBatch
-	if err := rr.Read(&b, 0, 100, []uint64{5, 42}, colpart.SysAll); err != nil {
+	if err := rr.Read(&b, 0, 100, []ids.ColumnID{5, 42}, colpart.SysAll); err != nil {
 		t.Fatal(err)
 	}
 	if v := vecOf(&b, 42); v == nil || v.Kind != colpart.KindInvalid || v.Len() != 0 {
@@ -978,15 +981,15 @@ func write(t *testing.T, disk vfs.FS, name string, data []byte) {
 }
 
 // readAllErr reads each row of the table, and returns the first error.
-func readAllErr(snap colpart.Snapshot, table uint64, ids []uint64) error {
+func readAllErr(snap colpart.Snapshot, table uint64, idList []ids.ColumnID) error {
 	var b colpart.ColBatch
-	for _, pv := range snap.TableProjection(table).Parts() {
+	for _, pv := range snap.TableProjection(ids.ObjectID(table)).Parts() {
 		for rg := range pv.RowGroups() {
 			rr, err := pv.RowGroup(rg)
 			if err != nil {
 				return err
 			}
-			if err := rr.Read(&b, 0, min(rr.Rows(), colpart.MaxBatchRows), ids, colpart.SysAll); err != nil {
+			if err := rr.Read(&b, 0, min(rr.Rows(), colpart.MaxBatchRows), idList, colpart.SysAll); err != nil {
 				return err
 			}
 		}
@@ -1343,7 +1346,7 @@ func TestManySmallTenantsSplitNearTheTarget(t *testing.T) {
 	}
 	snap := s.Snapshot()
 	defer snap.Close()
-	checkRows(t, rows, readTable(t, snap, 10, []uint64{1}))
+	checkRows(t, rows, readTable(t, snap, 10, []ids.ColumnID{1}))
 }
 
 // closeFailFS is a vfs.FS whose files that Open opened fail to close while
@@ -1393,7 +1396,7 @@ func TestAFailedCloseForAnotherStoreReachesOnCorrupt(t *testing.T) {
 			return err
 		}
 		var batch colpart.ColBatch
-		return rg.Read(&batch, 0, 1, []uint64{1}, colpart.SysAll)
+		return rg.Read(&batch, 0, 1, []ids.ColumnID{1}, colpart.SysAll)
 	}
 	if err := read(a); err != nil {
 		t.Fatal(err)
@@ -1406,4 +1409,10 @@ func TestAFailedCloseForAnotherStoreReachesOnCorrupt(t *testing.T) {
 	if len(corrupt) != 1 || !errors.Is(corrupt[0], diskerr.ErrDataCorrupted) || !errors.Is(corrupt[0], syscall.EIO) {
 		t.Fatalf("OnCorrupt of the first Store = %v, want one call with the error of the close", corrupt)
 	}
+}
+
+// zoneRange returns the Min and the Max of z, or none when it has none.
+func zoneRange(z colpart.ZoneMap) colpart.ZoneRange {
+	r, _ := z.MinMax.Get()
+	return r
 }

@@ -4,8 +4,10 @@ import (
 	"math"
 	"strings"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // The largest parts of an event, in bytes: its ordering key and
@@ -36,20 +38,21 @@ const StreamDeleteBytes = 3 * 8
 // state of a Consumer keeps it, and longestReason the longest reason of a
 // NAK or a TERM.
 var (
-	largestEvent  = keyspace.ConsumerEvent{HasOrderingKey: true, OrderingKey: strings.Repeat("k", MaxOrderingKeyBytes)}
-	longestReason = strings.Repeat("r", MaxReasonBytes)
+	largestOrderingKey = strings.Repeat("k", MaxOrderingKeyBytes)
+	largestEvent       = keyspace.ConsumerEvent{OrderingKey: opt.Some(largestOrderingKey)}
+	longestReason      = opt.Some(strings.Repeat("r", MaxReasonBytes))
 )
 
 // The sizes of the values that the operations write: the largest record of
 // an event in process and in the DLQ, and the fixed values.
 var (
 	maxInflightBytes = len(keyspace.EncodeConsumerInflight(keyspace.ConsumerInflight{
-		Event: largestEvent, State: keyspace.StateDelivering, HasLastError: true, LastError: longestReason,
+		Event: largestEvent, State: keyspace.StateDelivering, LastError: longestReason,
 	}))
 	maxDeadLetterBytes = len(keyspace.EncodeConsumerDeadLetter(keyspace.ConsumerDeadLetter{
-		Event: largestEvent, Reason: keyspace.DeadLetterTerm, HasLastError: true, LastError: longestReason,
+		Event: largestEvent, Reason: keyspace.DeadLetterTerm, LastError: longestReason,
 	}))
-	maxPendingBytes    = len(keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: largestEvent, FromRedrive: true, HasLastError: true, LastError: longestReason}))
+	maxPendingBytes    = len(keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: largestEvent, FromRedrive: true, LastError: longestReason}))
 	maxVisibleBytes    = len(keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: largestEvent}))
 	unsettledBytes     = len(keyspace.EncodeConsumerUnsettled(keyspace.ConsumerUnsettled{}))
 	eventIDBytes       = len(keyspace.EncodeStreamEventIDValue([16]byte{}))
@@ -77,26 +80,36 @@ func (b *writeBound) add(key []byte, err error) {
 	b.n += len(key)
 }
 
-// tenantPart returns the tenant of an operation, the tenant ID id of the
-// tenant type typeID, with no tenant when has is false, and the bytes of the
-// tenant in a key, which some values hold. It fails when a key cannot hold
-// the tenant.
-func tenantPart(has bool, typeID uint64, id string) (keyspace.Tenant, int, error) {
-	tenant := keyspace.NoTenant()
-	if has {
-		tenant = keyspace.ForTenant(typeID, id)
-	}
+// tenantPart returns the bytes of the tenant of an operation in a key, which
+// some values hold. It fails when a key cannot hold the tenant.
+func tenantPart(tenant keyspace.Tenant) (int, error) {
 	part, err := keyspace.EncodeStreamTenantPart(tenant)
-	return tenant, len(part), err
+	return len(part), err
+}
+
+// eventOrderingKey returns the ordering key of the event ev.
+func eventOrderingKey(ev logentry.StreamEvent) opt.Val[string] {
+	if !ev.HasOrderingKey {
+		return opt.None[string]()
+	}
+	return opt.Some(ev.OrderingKey)
+}
+
+// eventTenant returns the tenant of the event ev.
+func eventTenant(ev logentry.StreamEvent) keyspace.Tenant {
+	if !ev.HasTenant {
+		return keyspace.NoTenant()
+	}
+	return keyspace.ForTenant(ids.TenantTypeID(ev.TenantTypeID), ev.Tenant)
 }
 
 // unsettledBound adds to b the keys of an event of the tenant of the
 // Consumer c among the events that are not settled, which an operation
 // puts with their values when put is true, or deletes: by sequence number,
 // and by the largest ordering key.
-func unsettledBound(b *writeBound, c uint64, tenant keyspace.Tenant, put bool) {
+func unsettledBound(b *writeBound, c ids.ObjectID, tenant keyspace.Tenant, put bool) {
 	b.add(keyspace.ConsumerUnsettledKey(c, tenant, keyspace.BandInStream, 0))
-	b.add(keyspace.ConsumerUnsettledByOrdKey(c, tenant, keyspace.BandInStream, largestEvent.OrderingKey, 0))
+	b.add(keyspace.ConsumerUnsettledByOrdKey(c, tenant, keyspace.BandInStream, largestOrderingKey, 0))
 	if put {
 		b.n += unsettledBytes + eventIDBytes
 	}
@@ -106,7 +119,7 @@ func unsettledBound(b *writeBound, c uint64, tenant keyspace.Tenant, put bool) {
 // when an event leaves the Queue or comes back to it: the counts of the
 // tenant and of the shard, the key of the tenant among the lowest positions,
 // which moves, and the position.
-func queueBound(b *writeBound, st uint64, tenant keyspace.Tenant, part int) {
+func queueBound(b *writeBound, st ids.ObjectID, tenant keyspace.Tenant, part int) {
 	b.add(keyspace.StreamTenantStatsKey(st, tenant))
 	b.n += streamStatsBytes
 	b.add(keyspace.StreamShardStatsKey(st), nil)
@@ -147,11 +160,12 @@ func queueBound(b *writeBound, st uint64, tenant keyspace.Tenant, part int) {
 // them, as DROP_OLDEST and max_age decide the deletions of events for an
 // EMIT, and one move to the DLQ makes at most 1000 of them.
 func (s ConsumerSettle) MaxWrites() (int, error) {
-	tenant, part, err := tenantPart(s.HasTenant, s.TenantTypeID, s.Tenant)
+	tenant := s.Tenant
+	part, err := tenantPart(tenant)
 	if err != nil {
 		return 0, err
 	}
-	c, st := s.Consumer, uint64(s.Stream)
+	c, st := s.Consumer, s.Stream
 	inflight, err := keyspace.ConsumerInflightKey(c, tenant, s.EventID)
 	if err != nil {
 		return 0, err
@@ -174,7 +188,7 @@ func (s ConsumerSettle) MaxWrites() (int, error) {
 	var end writeBound
 	end.add(inflight, nil)
 	end.add(state, nil)
-	end.add(keyspace.ConsumerOrderingKey(c, tenant, keyspace.BandInStream, largestEvent.OrderingKey))
+	end.add(keyspace.ConsumerOrderingKey(c, tenant, keyspace.BandInStream, largestOrderingKey))
 	unsettledBound(&end, c, tenant, false)
 	end.add(keyspace.ConsumerRedrivePosKey(c, tenant, 0))
 	end.add(keyspace.ConsumerTenantStatsKey(c, tenant))
@@ -194,7 +208,7 @@ func (s ConsumerSettle) MaxWrites() (int, error) {
 		end.n += maxDeadLetterBytes
 		end.add(keyspace.ConsumerDLQByIDKey(c, tenant, s.EventID))
 		end.n += consumerTimeBytes
-		end.add(keyspace.ConsumerDLQByOrdKey(c, tenant, largestEvent.OrderingKey, 0, s.EventID))
+		end.add(keyspace.ConsumerDLQByOrdKey(c, tenant, largestOrderingKey, 0, s.EventID))
 		end.add(keyspace.ConsumerDLQAgeKey(c, 0, tenant))
 		end.add(keyspace.ConsumerHeldPosKey(c, tenant, keyspace.HeldByDLQ, 0))
 		end.n += consumerHeldBytes
@@ -217,11 +231,12 @@ func (s ConsumerSettle) MaxWrites() (int, error) {
 // events and the lowest positions of the Stream, writes the counts of the
 // tenant and of the shard, and deletes the position of the event.
 func (c StreamCancel) MaxWrites() (int, error) {
-	tenant, part, err := tenantPart(c.HasTenant, c.TenantTypeID, c.Tenant)
+	tenant := c.Tenant
+	part, err := tenantPart(tenant)
 	if err != nil {
 		return 0, err
 	}
-	st := uint64(c.Stream)
+	st := c.Stream
 	var b writeBound
 	b.add(keyspace.StreamSchedByIDKey(st, tenant, c.EventID))
 	b.add(keyspace.StreamSchedByNameKey(st, tenant, strings.Repeat("n", MaxEventNameBytes)))
@@ -246,24 +261,23 @@ func (c StreamCancel) MaxWrites() (int, error) {
 
 // dlqBound returns the bound of what the entry of a request writes for the
 // removal of the events items from the DLQ of the Consumer c, of the tenant
-// with the ID id of the tenant type typeID, or with no tenant when has is
-// false, for the caller to add to: for each event, the deletion of its key,
+// tenant, for the caller to add to: for each event, the deletion of its key,
 // of its keys by event ID and by ordering key, and of the key of the oldest
 // event of the DLQ of the tenant, which the next event replaces, the count
 // of the position that the DLQ holds, and the key of the event among the
 // events that the last SEEK does not give; and once, the key of the oldest
 // event that remains, the counts of the tenant, and the state of the
-// Consumer on the shard. It returns the tenant too, and part, the size of
-// the tenant in a key.
-func dlqBound(c uint64, has bool, typeID uint64, id string, items []DeadLetter) (b writeBound, tenant keyspace.Tenant, part int) {
-	tenant, part, err := tenantPart(has, typeID, id)
+// Consumer on the shard. It returns part, the size of the tenant in a key,
+// too.
+func dlqBound(c ids.ObjectID, tenant keyspace.Tenant, items []DeadLetter) (b writeBound, part int) {
+	part, err := tenantPart(tenant)
 	if err != nil {
-		return writeBound{err: err}, tenant, 0
+		return writeBound{err: err}, 0
 	}
 	for _, it := range items {
 		b.add(keyspace.ConsumerDLQKey(c, tenant, it.DeadLetteredAt, it.EventID))
 		b.add(keyspace.ConsumerDLQByIDKey(c, tenant, it.EventID))
-		b.add(keyspace.ConsumerDLQByOrdKey(c, tenant, largestEvent.OrderingKey, it.DeadLetteredAt, it.EventID))
+		b.add(keyspace.ConsumerDLQByOrdKey(c, tenant, largestOrderingKey, it.DeadLetteredAt, it.EventID))
 		b.add(keyspace.ConsumerDLQAgeKey(c, it.DeadLetteredAt, tenant))
 		b.add(keyspace.ConsumerHeldPosKey(c, tenant, keyspace.HeldByDLQ, 0))
 		b.n += consumerHeldBytes
@@ -274,7 +288,7 @@ func dlqBound(c uint64, has bool, typeID uint64, id string, items []DeadLetter) 
 	b.n += consumerStatsBytes
 	b.add(keyspace.ConsumerShardMetaKey(c), nil)
 	b.n += consumerMetaBytes
-	return b, tenant, part
+	return b, part
 }
 
 // MaxWrites returns the most bytes that the entry of a request writes for
@@ -290,7 +304,8 @@ func dlqBound(c uint64, has bool, typeID uint64, id string, items []DeadLetter) 
 // with the tenant as its value. An event of a Queue counts in the Queue
 // again, which moves the key of the lowest position of the tenant once.
 func (r ConsumerRedrive) MaxWrites() (int, error) {
-	b, tenant, part := dlqBound(r.Consumer, r.HasTenant, r.TenantTypeID, r.Tenant, r.Items)
+	tenant := r.Tenant
+	b, part := dlqBound(r.Consumer, tenant, r.Items)
 	for _, it := range r.Items {
 		b.add(keyspace.ConsumerPendingKey(r.Consumer, tenant, keyspace.BandInStream, keyspace.ConsumerQueuePos{}, it.EventID))
 		b.n += maxPendingBytes
@@ -298,13 +313,13 @@ func (r ConsumerRedrive) MaxWrites() (int, error) {
 		b.add(keyspace.ConsumerHeldPosKey(r.Consumer, tenant, keyspace.HeldByOutOfStream, 0))
 		b.n += consumerHeldBytes
 	}
-	held := keyspace.StreamShardMinPosKey(uint64(r.Stream), 0, keyspace.StreamOwnerConsumer(r.Consumer))
+	held := keyspace.StreamShardMinPosKey(r.Stream, 0, keyspace.StreamOwnerConsumer(r.Consumer))
 	for range r.Items {
 		b.add(held, nil)
 	}
 	b.add(held, nil)
 	b.n += part
-	queueBound(&b, uint64(r.Stream), tenant, part)
+	queueBound(&b, r.Stream, tenant, part)
 	return b.n, b.err
 }
 
@@ -317,8 +332,8 @@ func (r ConsumerRedrive) MaxWrites() (int, error) {
 // The Stream layer deletes the position when nothing else holds it, and the
 // positions of the events count as one range each.
 func (d ConsumerDeleteDLQ) MaxWrites() (int, error) {
-	b, _, part := dlqBound(d.Consumer, d.HasTenant, d.TenantTypeID, d.Tenant, d.Items)
-	held := keyspace.StreamShardMinPosKey(uint64(d.Stream), 0, keyspace.StreamOwnerConsumer(d.Consumer))
+	b, part := dlqBound(d.Consumer, d.Tenant, d.Items)
+	held := keyspace.StreamShardMinPosKey(d.Stream, 0, keyspace.StreamOwnerConsumer(d.Consumer))
 	for range d.Items {
 		b.add(held, nil)
 		b.n += StreamDeleteBytes
@@ -340,7 +355,8 @@ func (d ConsumerDeleteDLQ) MaxWrites() (int, error) {
 // SEEK gives an event that is in the Stream, with no reason of an earlier
 // NAK, DEFER, or TERM.
 func (s ConsumerSeek) MaxWrites() (int, error) {
-	tenant, _, err := tenantPart(s.HasTenant, s.TenantTypeID, s.Tenant)
+	tenant := s.Tenant
+	_, err := tenantPart(tenant)
 	if err != nil {
 		return 0, err
 	}
@@ -382,7 +398,8 @@ func (s ConsumerSeek) MaxWrites() (int, error) {
 // count the oldest events that the limits of the DLQ delete.
 func (o ConsumerInsertDLQ) MaxWrites() (int, error) {
 	ev := o.Event
-	tenant, part, err := tenantPart(ev.HasTenant, ev.TenantTypeID, ev.Tenant)
+	tenant := eventTenant(ev)
+	part, err := tenantPart(tenant)
 	if err != nil {
 		return 0, err
 	}
@@ -391,21 +408,21 @@ func (o ConsumerInsertDLQ) MaxWrites() (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	c, st := o.Consumer, uint64(o.Stream)
+	c, st := o.Consumer, o.Stream
 	b := writeBound{n: len(record)}
 	b.add(keyspace.StreamShardStatsKey(st), nil)
 	b.n += streamShardBytes
 	b.add(keyspace.ConsumerDLQKey(c, tenant, 0, ev.EventID))
 	b.n += len(keyspace.EncodeConsumerDeadLetter(keyspace.ConsumerDeadLetter{
-		Event:        keyspace.ConsumerEvent{StreamEventRef: keyspace.StreamEventRef{Pos: math.MaxUint64, Size: math.MaxUint32}, Seq: math.MaxUint64, EmittedAt: math.MaxInt64, VisibleAt: math.MaxInt64, HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey},
+		Event:        keyspace.ConsumerEvent{StreamEventRef: keyspace.StreamEventRef{Pos: math.MaxUint64, Size: math.MaxUint32}, Seq: math.MaxUint64, EmittedAt: math.MaxInt64, VisibleAt: math.MaxInt64, OrderingKey: eventOrderingKey(ev)},
 		Reason:       o.Reason,
-		HasLastError: o.HasLastError, LastError: o.LastError,
+		LastError:    o.LastError,
 		DeliverCount: o.DeliverCount, DeferCount: o.DeferCount, RedriveCount: o.RedriveCount,
 	}))
 	b.add(keyspace.ConsumerDLQByIDKey(c, tenant, ev.EventID))
 	b.n += consumerTimeBytes
-	if ev.HasOrderingKey {
-		b.add(keyspace.ConsumerDLQByOrdKey(c, tenant, ev.OrderingKey, 0, ev.EventID))
+	if key, ok := eventOrderingKey(ev).Get(); ok {
+		b.add(keyspace.ConsumerDLQByOrdKey(c, tenant, key, 0, ev.EventID))
 	}
 	b.add(keyspace.ConsumerDLQAgeKey(c, 0, tenant))
 	b.add(keyspace.ConsumerHeldPosKey(c, tenant, keyspace.HeldByDLQ, 0))

@@ -24,6 +24,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -126,7 +127,7 @@ func (m *UnifiedModel) Apply(lsn logentry.LSN, e logentry.Entry) error {
 	}
 
 	for _, id := range slices.Sorted(maps.Keys(changedStreams)) {
-		key := string(keyspace.StreamEndKey(id))
+		key := string(keyspace.StreamEndKey(ids.ObjectID(id)))
 		if st := m.streams[id]; st != nil && len(st.events) > 0 {
 			val := append(binary.BigEndian.AppendUint64(nil, uint64(len(st.events))), st.deleted.Encode()...)
 			m.kv[key] = val
@@ -544,7 +545,7 @@ func checkDiskHygiene(fsys vfs.FS, dir string, m *statemachine.Machine) error {
 		}
 	}
 
-	liveStreams := map[uint64]bool{}
+	liveStreams := map[ids.ObjectID]bool{}
 	if err := tables.Scan(keys.StreamEnd.Tag(), keys.StreamEnd.End(), func(key, _ []byte) error {
 		id, err := keyspace.DecodeStreamEndKey(key)
 		if err != nil {
@@ -562,7 +563,7 @@ func checkDiskHygiene(fsys vfs.FS, dir string, m *statemachine.Machine) error {
 				return fmt.Errorf("stale dropped/temp stream dir %q after Open", d)
 			}
 			id, err := strconv.ParseUint(d, 10, 64)
-			if err != nil || !liveStreams[id] {
+			if err != nil || !liveStreams[ids.ObjectID(id)] {
 				return fmt.Errorf("orphan stream dir %q not named by stream_end after Open", d)
 			}
 			files, err := fsys.List(filepath.Join(stDir, d))
@@ -594,7 +595,7 @@ func checkDiskHygiene(fsys vfs.FS, dir string, m *statemachine.Machine) error {
 
 // kvRowKey builds a valid TableRow key in group tableID so large values group together.
 func kvRowKey(tableID uint64, suffix string) []byte {
-	k, err := keyspace.TableRowKey(tableID, keyspace.Tenant{}, []keyspace.Value{keyspace.String(suffix)})
+	k, err := keyspace.TableRowKey(ids.ObjectID(tableID), keyspace.Tenant{}, []keyspace.Value{keyspace.String(suffix)})
 	if err != nil {
 		panic(err)
 	}
@@ -960,7 +961,7 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 					applyEntry(logentry.Entry{CatalogVersion: model.catalog + 1})
 				} else {
 					applyEntry(logentry.Entry{Mutations: []logentry.Mutation{
-						logentry.TablePut{Key: keyspace.DescriptorKey(uint64(10 + r.IntN(4))), Value: fmt.Appendf(nil, "d-%d", step)},
+						logentry.TablePut{Key: keyspace.DescriptorKey(ids.ObjectID(10 + r.IntN(4))), Value: fmt.Appendf(nil, "d-%d", step)},
 					}})
 				}
 			case 6: // Rejected invalid entry

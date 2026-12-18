@@ -11,6 +11,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/metrics"
@@ -42,8 +43,8 @@ func TestTheOutboxMetricsReadEachDataShard(t *testing.T) {
 		}
 		for _, sh := range n.dataShards {
 			for _, name := range []string{
-				of("osmia_outbox_pending_events", sh.id), of("osmia_outbox_pending_bytes", sh.id), of("osmia_outbox_oldest_age_seconds", sh.id),
-				of("osmia_outbox_delivered_events_total", sh.id), discarded(sh.id, metrics.OutboxTargetDropped), discarded(sh.id, metrics.OutboxManualDrop),
+				of("osmia_outbox_pending_events", string(sh.id)), of("osmia_outbox_pending_bytes", string(sh.id)), of("osmia_outbox_oldest_age_seconds", string(sh.id)),
+				of("osmia_outbox_delivered_events_total", string(sh.id)), discarded(string(sh.id), metrics.OutboxTargetDropped), discarded(string(sh.id), metrics.OutboxManualDrop),
 			} {
 				if got := lines[name]; got != name+" 0" {
 					t.Errorf("a new node has %q, want %s 0", got, name)
@@ -54,16 +55,16 @@ func TestTheOutboxMetricsReadEachDataShard(t *testing.T) {
 		sh := n.dataShards[1]
 		g := keyspace.OutboxGroup{Src: keyspace.ForTenant(testTenantType, "a"), Target: 9}
 		older := clk.Now().Add(-30 * time.Second).UnixMicro()
-		oldKey, err := keyspace.OutboxGroupAgeKey(older, g)
+		oldKey, err := keyspace.OutboxGroupAgeKey(ids.EpochMicros(older), g)
 		if err != nil {
 			t.Fatal(err)
 		}
 		g.Target = 10
-		newKey, err := keyspace.OutboxGroupAgeKey(clk.Now().UnixMicro(), g)
+		newKey, err := keyspace.OutboxGroupAgeKey(ids.EpochMicros(clk.Now().UnixMicro()), g)
 		if err != nil {
 			t.Fatal(err)
 		}
-		commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), Mutations: []logentry.Mutation{
+		commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), Mutations: []logentry.Mutation{
 			logentry.TablePut{Key: keyspace.OutboxShardStatsKey(), Value: keyspace.EncodeOutboxStats(keyspace.OutboxStats{Count: 3, Bytes: 120})},
 			logentry.TablePut{Key: newKey},
 			logentry.TablePut{Key: oldKey},
@@ -81,13 +82,13 @@ func TestTheOutboxMetricsReadEachDataShard(t *testing.T) {
 		lines = scrapeMetricLines(t, reg)
 		for _, want := range []string{
 			"osmia_outbox_paused 1",
-			of("osmia_outbox_pending_events", sh.id) + " 3",
-			of("osmia_outbox_pending_bytes", sh.id) + " 120",
-			of("osmia_outbox_oldest_age_seconds", sh.id) + " 90",
-			of("osmia_outbox_delivered_events_total", sh.id) + " 4",
-			discarded(sh.id, metrics.OutboxManualDrop) + " 2",
-			discarded(sh.id, metrics.OutboxTargetDropped) + " 0",
-			of("osmia_outbox_oldest_age_seconds", n.dataShards[0].id) + " 0",
+			of("osmia_outbox_pending_events", string(sh.id)) + " 3",
+			of("osmia_outbox_pending_bytes", string(sh.id)) + " 120",
+			of("osmia_outbox_oldest_age_seconds", string(sh.id)) + " 90",
+			of("osmia_outbox_delivered_events_total", string(sh.id)) + " 4",
+			discarded(string(sh.id), metrics.OutboxManualDrop) + " 2",
+			discarded(string(sh.id), metrics.OutboxTargetDropped) + " 0",
+			of("osmia_outbox_oldest_age_seconds", string(n.dataShards[0].id)) + " 0",
 		} {
 			name := want[:strings.LastIndex(want, " ")]
 			if got := lines[name]; got != want {
@@ -96,7 +97,7 @@ func TestTheOutboxMetricsReadEachDataShard(t *testing.T) {
 		}
 
 		other := n.dataShards[2]
-		commitOn(t, other, commitrequest.Request{Snapshot: other.log.CommittedLSN(), Catalog: other.catalogVersion(), Mutations: []logentry.Mutation{
+		commitOn(t, other, commitrequest.Request{Snapshot: other.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(other.catalogVersion()), Mutations: []logentry.Mutation{
 			logentry.TablePut{Key: keyspace.OutboxShardStatsKey(), Value: keyspace.EncodeOutboxStats(keyspace.OutboxStats{Count: 1, Bytes: 10})},
 		}})
 		rec := httptest.NewRecorder()

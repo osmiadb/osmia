@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -164,7 +165,7 @@ func (r record) valid(now time.Time) bool {
 func recordKey(tn tenant.Key, name string) ([]byte, error) {
 	kt := keyspace.NoTenant()
 	if s, ok := tn.Get(); ok {
-		kt = keyspace.ForTenant(tn.TypeID(), s)
+		kt = keyspace.ForTenant(ids.TenantTypeID(tn.TypeID()), s)
 	}
 	prefix, err := keyspace.IdempotencyKeyPrefix(kt)
 	if err != nil {
@@ -637,7 +638,7 @@ func (p *Processor) removeRecords(ctx context.Context, keys [][]byte, now time.T
 	if err != nil {
 		return err
 	}
-	req := commitrequest.Request{Snapshot: s.LSN(), Catalog: s.CatalogVersion()}
+	req := commitrequest.Request{Snapshot: s.LSN(), BaseCatalogVersion: ids.CatalogVersion(s.CatalogVersion())}
 	var bytes int64
 	for _, key := range held {
 		value, found, err := s.Get(key)
@@ -670,7 +671,7 @@ func (p *Processor) removeRecords(ctx context.Context, keys [][]byte, now time.T
 			return nil
 		case commitrequest.BuildAgain:
 			// The deletes do not depend on the catalog.
-			req.Catalog = ans.Catalog
+			req.BaseCatalogVersion = ids.CatalogVersion(ans.Catalog)
 			continue
 		case commitrequest.Unknown:
 			return ans.Err

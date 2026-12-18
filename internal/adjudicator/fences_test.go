@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 )
@@ -61,7 +62,7 @@ func wantFenceMutation(t *testing.T, j *journal, lsn logentry.LSN, tn keyspace.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.TokenDigest != token.Sum() || f.FencedAtMicros != t0.UnixMicro() {
+	if f.TokenDigest != token.Sum() || f.FencedAtMicros != ids.EpochMicros(t0.UnixMicro()) {
 		t.Fatalf("the entry puts the fence %+v, want the digest of the token and the leader time %d", f, t0.UnixMicro())
 	}
 	return f

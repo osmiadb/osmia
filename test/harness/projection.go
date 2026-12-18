@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
@@ -28,7 +29,7 @@ import (
 // projected tuples of the files that are not those of the rows (CL-1).
 // corrupted says that the check found corrupted data, which stops the
 // Machine of v. v stays open.
-func shardStateView(sid string, v *statemachine.View) (check.State, []history.Violation, bool, error) {
+func shardStateView(sid ids.ShardID, v *statemachine.View) (check.State, []history.Violation, bool, error) {
 	c, verr := node.VerifyView(v)
 	if errors.Is(verr, diskerr.ErrDataCorrupted) {
 		// The View still reads its logical state after the stop.

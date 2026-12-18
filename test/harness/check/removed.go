@@ -111,8 +111,8 @@ func CheckRemovedKeys(commits []history.Commit, state State, layers history.Mode
 			}
 		}
 		streamSpans := []keyspace.Span{
-			keyspace.StreamEventGroupSpan(uint64(id)),
-			keyspace.StreamMetaGroupSpan(uint64(id)),
+			keyspace.StreamEventGroupSpan(id),
+			keyspace.StreamMetaGroupSpan(id),
 		}
 		for _, span := range streamSpans {
 			i, _ := slices.BinarySearch(sorted, string(span.Start))
@@ -121,7 +121,7 @@ func CheckRemovedKeys(commits []history.Commit, state State, layers history.Mode
 				add("the state at LSN %d has the key %x of the stream %d, which the committed entry at LSN %d dropped", state.LSN, sorted[i], id, lsn)
 			}
 		}
-		if endKey := string(keyspace.StreamEndKey(uint64(id))); layers.Tables[endKey] != "" {
+		if endKey := string(keyspace.StreamEndKey(id)); layers.Tables[endKey] != "" {
 			reported[endKey] = true
 			add("the state at LSN %d has stream_end for the stream %d, which the committed entry at LSN %d dropped", state.LSN, id, lsn)
 		}

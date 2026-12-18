@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -216,7 +217,7 @@ func boundarySpan(t Table, k catalog.Key, b *PageBoundary) (keyspace.Span, error
 	if err != nil {
 		return keyspace.Span{}, invalidPageBoundary()
 	}
-	key, err := keyspace.UniqueEntryKey(uint64(t.Def.ID), uint64(k.ID), e.kt, entryVals, pkKeyVals)
+	key, err := keyspace.UniqueEntryKey(t.Def.ID, ids.ConstraintID(k.ID), e.kt, entryVals, pkKeyVals)
 	if err != nil {
 		return keyspace.Span{}, invalidPageBoundary()
 	}

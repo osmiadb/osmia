@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -57,10 +58,10 @@ func consumerViews(t *testing.T, s, shard *state, now time.Time) {
 		}
 		s.Put(key, keyspace.EncodeConsumerTenantStats(st))
 	}
-	stats(none, keyspace.ConsumerTenantStats{InStream: keyspace.ConsumerBandCounts{PendingCount: 1, DeliveringCount: 1, RetryWaitingCount: 1, BlockedKeyCount: 1, OldestPendingAt: now.Add(-3 * time.Second).UnixMicro()}})
+	stats(none, keyspace.ConsumerTenantStats{InStream: keyspace.ConsumerBandCounts{PendingCount: 1, DeliveringCount: 1, RetryWaitingCount: 1, BlockedKeyCount: 1, OldestPendingAt: ids.EpochMicros(now.Add(-3 * time.Second).UnixMicro())}})
 	stats(acme, keyspace.ConsumerTenantStats{
 		InStream: keyspace.ConsumerBandCounts{DeliveringCount: 1}, OutOfStream: keyspace.ConsumerBandCounts{DeferredCount: 1},
-		DLQCount: 1, DLQBytes: 7, OldestDLQAt: now.UnixMicro(), InStreamRedrivenBytes: 5, OutOfStreamBytes: 3,
+		DLQCount: 1, DLQBytes: 7, OldestDLQAt: ids.EpochMicros(now.UnixMicro()), InStreamRedrivenBytes: 5, OutOfStreamBytes: 3,
 	})
 	s.Put(keyspace.ConsumerShardMetaKey(11), keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{ShardInProcessCount: 2, DroppedUnconsumedCount: 1}))
 	shard.Put(keyspace.ConsumerShardMetaKey(11), keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{ShardInProcessCount: 2, ShardDLQCount: 1, ShardDLQBytes: 7, DLQDroppedCount: 2,

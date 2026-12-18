@@ -3,6 +3,8 @@ package keyspace
 import (
 	"fmt"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
+
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 )
 
@@ -165,7 +167,7 @@ func decodeEntry(rest []byte, kind keys.Kind, columns []EntryColumn, pk []ValueK
 // the columns of the constraint, in the order of its key, and the values pk
 // of the primary key of the row. It fails when a value has no kind, and when
 // the tenant ID has the byte that ends a tenant ID in a key.
-func UniqueEntryKey(tableID, constraintID uint64, tenant Tenant, values []EntryValue, pk []Value) ([]byte, error) {
+func UniqueEntryKey(tableID ids.ObjectID, constraintID ids.ConstraintID, tenant Tenant, values []EntryValue, pk []Value) ([]byte, error) {
 	prefix, err := UniqueEntryPrefix(tableID, constraintID, tenant)
 	if err != nil {
 		return nil, err
@@ -177,7 +179,7 @@ func UniqueEntryKey(tableID, constraintID uint64, tenant Tenant, values []EntryV
 // unique constraint constraintID of the table tableID for tenant whose
 // first len(values) columns have the values values. With no value, it is
 // the range of every entry of the tenant. It fails as UniqueEntryKey does.
-func UniqueEntryValuesSpan(tableID, constraintID uint64, tenant Tenant, values []EntryValue) (Span, error) {
+func UniqueEntryValuesSpan(tableID ids.ObjectID, constraintID ids.ConstraintID, tenant Tenant, values []EntryValue) (Span, error) {
 	key, err := UniqueEntryKey(tableID, constraintID, tenant, values, nil)
 	if err != nil {
 		return Span{}, err
@@ -190,7 +192,7 @@ func UniqueEntryValuesSpan(tableID, constraintID uint64, tenant Tenant, values [
 // value for each of columns, and the values of the primary key, one for each
 // kind of pk. It fails when the key does not have these parts, or has bytes
 // after them.
-func DecodeUniqueEntryKey(key []byte, tenantTypeID uint64, columns []EntryColumn, pk []ValueKind) (tableID, constraintID uint64, tenant Tenant, values []EntryValue, pkValues []Value, err error) {
+func DecodeUniqueEntryKey(key []byte, tenantTypeID ids.TenantTypeID, columns []EntryColumn, pk []ValueKind) (tableID ids.ObjectID, constraintID ids.ConstraintID, tenant Tenant, values []EntryValue, pkValues []Value, err error) {
 	tableID, constraintID, tenant, rest, err := DecodeUniqueEntryPrefix(key, tenantTypeID)
 	if err != nil {
 		return 0, 0, Tenant{}, nil, nil, err

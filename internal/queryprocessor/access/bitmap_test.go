@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -246,7 +247,7 @@ func (m *bitmapMemTxn) ClearBitmapBit(chunkKey []byte, offset uint16) error {
 }
 
 func (m *bitmapMemTxn) TakeRowID(tableID catalog.ObjectID, ten keyspace.Tenant) (uint64, error) {
-	k, err := keyspace.RowIdCounterKey(uint64(tableID), ten)
+	k, err := keyspace.RowIdCounterKey(tableID, ten)
 	if err != nil {
 		return 0, err
 	}
@@ -393,10 +394,10 @@ func TestAnUnindexedSharedTableWritesNoRowIDKey(t *testing.T) {
 // IDs, and no other, to the primary key of its row.
 func rowIDState(t *testing.T, m *bitmapMemTxn, tbl Table) map[string]uint64 {
 	t.Helper()
-	ids := map[string]uint64{}
+	idList := map[string]uint64{}
 	want := map[string]string{}
-	rows := keyspace.TableRowGroupSpan(uint64(tbl.Def.ID))
-	idMap := keyspace.RowIdMapGroupSpan(uint64(tbl.Def.ID))
+	rows := keyspace.TableRowGroupSpan(tbl.Def.ID)
+	idMap := keyspace.RowIdMapGroupSpan(tbl.Def.ID)
 	got := map[string]string{}
 	for k, v := range m.keys {
 		switch {
@@ -408,12 +409,12 @@ func rowIDState(t *testing.T, m *bitmapMemTxn, tbl Table) map[string]uint64 {
 			if id == 0 {
 				t.Fatalf("the row %x has no row ID", k)
 			}
-			ids[k] = id
-			_, kt, pk, err := keyspace.DecodeTableRowPrefix([]byte(k), tbl.Def.TenantTypeID())
+			idList[k] = id
+			_, kt, pk, err := keyspace.DecodeTableRowPrefix([]byte(k), ids.TenantTypeID(tbl.Def.TenantTypeID()))
 			if err != nil {
 				t.Fatal(err)
 			}
-			mapKey, err := keyspace.RowIdMapKey(uint64(tbl.Def.ID), kt, id)
+			mapKey, err := keyspace.RowIdMapKey(tbl.Def.ID, kt, ids.RowID(id))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -425,7 +426,7 @@ func rowIDState(t *testing.T, m *bitmapMemTxn, tbl Table) map[string]uint64 {
 	if !maps.Equal(got, want) {
 		t.Fatalf("the row_id_map is %x, want the row ID of each row to its primary key %x", got, want)
 	}
-	return ids
+	return idList
 }
 
 // Every table that is not SHARED gives each row a row ID, with no bitmap
@@ -467,9 +468,9 @@ func TestAnUnindexedTableGivesEachRowARowID(t *testing.T) {
 		}
 		wantIDs := func(when string, want map[int64]uint64) {
 			t.Helper()
-			ids := rowIDState(t, m, tbl)
-			if len(ids) != len(want) {
-				t.Errorf("%s: %s: the table has %d rows, want %d", c.name, when, len(ids), len(want))
+			idList := rowIDState(t, m, tbl)
+			if len(idList) != len(want) {
+				t.Errorf("%s: %s: the table has %d rows, want %d", c.name, when, len(idList), len(want))
 			}
 			for id, rowID := range want {
 				if got := idOf(id); got != rowID {
@@ -483,7 +484,7 @@ func TestAnUnindexedTableGivesEachRowARowID(t *testing.T) {
 		m.resetCounters()
 		apply("UPDATE", Change{Old: storedRow(t, m, tbl, c.row(1, "a")), New: encoded(t, tbl, c.row(1, "c"))})
 		wantIDs("after UPDATE", map[int64]uint64{1: 1, 2: 2})
-		mapSpan := keyspace.RowIdMapGroupSpan(uint64(tbl.Def.ID))
+		mapSpan := keyspace.RowIdMapGroupSpan(tbl.Def.ID)
 		for k := range m.puts {
 			if mapSpan.Contains([]byte(k)) {
 				t.Errorf("%s: an UPDATE that keeps the primary key writes the row_id_map entry %x", c.name, k)
@@ -526,7 +527,7 @@ func TestAnUnindexedTableGivesEachRowARowID(t *testing.T) {
 func TestAnInsertAfterTheLastRowIDFails(t *testing.T) {
 	tbl := accounts(t, 20)
 	snap := &accessTestSnap{values: map[string][]byte{}, lsn: 1, taken: time.Unix(0, 0)}
-	key, err := keyspace.RowIdCounterKey(uint64(tbl.Def.ID), keyspace.NoTenant())
+	key, err := keyspace.RowIdCounterKey(tbl.Def.ID, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -611,7 +612,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 	}
 
 	// Verify ARRAY[] wrote 0x01 with count 0 and NO 0x00 bit.
-	rev2Key, _ := keyspace.BitmapReverseKey(22, 3, kt, r2.RowID())
+	rev2Key, _ := keyspace.BitmapReverseKey(22, 3, kt, ids.RowID(r2.RowID()))
 	rev2Val, ok := m.keys[string(rev2Key)]
 	if !ok {
 		t.Fatal("ARRAY[] missing 0x01 reverse entry")
@@ -626,7 +627,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ch.Contains(keyspace.BitmapChunkOffset(r2.RowID())) {
+		if ch.Contains(keyspace.BitmapChunkOffset(ids.RowID(r2.RowID()))) {
 			t.Fatal("ARRAY[] row unexpectedly set a 0x00 bit")
 		}
 		return nil
@@ -642,12 +643,12 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 	if r1Upd.RowID() != r1.RowID() {
 		t.Fatalf("UPDATE changed rowID from %d to %d", r1.RowID(), r1Upd.RowID())
 	}
-	map1Key, _ := keyspace.RowIdMapKey(22, kt, r1.RowID())
+	map1Key, _ := keyspace.RowIdMapKey(22, kt, ids.RowID(r1.RowID()))
 	if m.puts[string(map1Key)] != 0 {
 		t.Fatal("same-PK UPDATE unexpectedly rewrote row_id_map")
 	}
 	for _, untouchedIdx := range []uint64{1, 2, 4} {
-		sp, _ := keyspace.IndexEntrySpan(22, untouchedIdx, kt.Scope())
+		sp, _ := keyspace.IndexEntrySpan(22, ids.IndexID(untouchedIdx), kt.Scope())
 		for k := range m.puts {
 			if sp.Contains([]byte(k)) {
 				t.Fatalf("UPDATE unexpectedly wrote untouched index %d key %x", untouchedIdx, k)
@@ -717,7 +718,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 	if _, exists := m.keys[string(map1Key)]; exists {
 		t.Fatal("DELETE left row_id_map behind")
 	}
-	rev1Status, _ := keyspace.BitmapReverseKey(22, 1, kt, r1Moved.RowID())
+	rev1Status, _ := keyspace.BitmapReverseKey(22, 1, kt, ids.RowID(r1Moved.RowID()))
 	if _, exists := m.keys[string(rev1Status)]; exists {
 		t.Fatal("DELETE left 0x01 reverse entry behind")
 	}
@@ -757,7 +758,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 		if err := Apply(m, statement(t), &tbl, "UPDATE", Change{Old: r3, New: r3Upd}); err != nil {
 			t.Fatal(err)
 		}
-		staleKey, _ := keyspace.BitmapForwardKey(22, 1, kt, keyspace.BitmapOf(keyspace.String("new")), keyspace.BitmapChunkID(r3.RowID()))
+		staleKey, _ := keyspace.BitmapForwardKey(22, 1, kt, keyspace.BitmapOf(keyspace.String("new")), keyspace.BitmapChunkID(ids.RowID(r3.RowID())))
 		if _, ok := m.keys[string(staleKey)]; !ok {
 			t.Fatal("entry_kept_on_update defect did not preserve stale 0x00 bitmap chunk")
 		}
@@ -1830,7 +1831,7 @@ func TestMultiHopPullBackThroughZeroBitmapIntermediate(t *testing.T) {
 	}
 	slices.Sort(gotIDs)
 	if want := []int64{1, 2}; !slices.Equal(gotIDs, want) {
-		t.Fatalf("ScanBitmap ids = %v, want %v", gotIDs, want)
+		t.Fatalf("ScanBitmap idList = %v, want %v", gotIDs, want)
 	}
 }
 
@@ -2075,7 +2076,7 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 	})
 }
 
-func (m *bitmapMemTxn) RecordReadReverseBitmap(src catalog.ReadSource, _, _ uint64, _ keyspace.Tenant, rows *bitmap.RoaringBitmap) error {
+func (m *bitmapMemTxn) RecordReadReverseBitmap(src catalog.ReadSource, _ ids.ObjectID, _ ids.IndexID, _ keyspace.Tenant, rows *bitmap.RoaringBitmap) error {
 	m.readSources = append(m.readSources, src)
 	m.reverseRows += rows.Cardinality()
 	return nil

@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -32,7 +33,7 @@ func TestBitmapOverlayReadYourOwnWritesModel(t *testing.T) {
 	const numChunks = 24
 	const numPlain = 12
 	chunkKey := func(i int) []byte {
-		k, err := keyspace.BitmapForwardKey(7, 1, keyspace.NoTenant(), keyspace.BitmapOf(keyspace.Int64(int64(i/3))), uint64(i%3))
+		k, err := keyspace.BitmapForwardKey(7, 1, keyspace.NoTenant(), keyspace.BitmapOf(keyspace.Int64(int64(i/3))), ids.ChunkID(uint64(i%3)))
 		if err != nil {
 			t.Fatal(err)
 		}

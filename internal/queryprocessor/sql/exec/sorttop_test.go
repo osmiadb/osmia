@@ -48,12 +48,12 @@ func orderTable(t *testing.T, n, padBytes int) (*catalog.Table, *pageTestTxn) {
 	at := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	pad := types.StringValue(strings.Repeat("p", padBytes))
-	ids := make([]int64, n)
-	for i := range ids {
-		ids[i] = int64(i + 1)
+	idList := make([]int64, n)
+	for i := range idList {
+		idList[i] = int64(i + 1)
 	}
-	slices.SortStableFunc(ids, func(a, b int64) int { return int(a%7) - int(b%7) })
-	for _, id := range ids {
+	slices.SortStableFunc(idList, func(a, b int64) int { return int(a%7) - int(b%7) })
+	for _, id := range idList {
 		row, err := access.Encode(at, []types.Value{types.Int64Value(id), types.Int64Value(id % 7), types.Int64Value(int64(n) - id), pad})
 		if err != nil {
 			t.Fatal(err)
@@ -65,8 +65,8 @@ func orderTable(t *testing.T, n, padBytes int) (*catalog.Table, *pageTestTxn) {
 	return tbl, tx
 }
 
-// ids returns the first column of each row of rows.
-func ids(rows [][]types.Value) []int64 {
+// idList returns the first column of each row of rows.
+func idList(rows [][]types.Value) []int64 {
 	out := make([]int64, len(rows))
 	for i, r := range rows {
 		out[i] = r[0].AsInt64()
@@ -144,7 +144,7 @@ func TestASortUnderALimitHoldsTheRowsOfTheLimit(t *testing.T) {
 		{"SELECT id, pad FROM t WHERE s = 3 ORDER BY n + 0 LIMIT 1", []int64{395}},
 	} {
 		res, acct, points := run(q.sql)
-		if got := ids(res.Rows); !slices.Equal(got, q.want) {
+		if got := idList(res.Rows); !slices.Equal(got, q.want) {
 			t.Errorf("%s gives %v, want %v", q.sql, got, q.want)
 		}
 		if peak := acct.PeakMemory(); peak > 1<<20 {
@@ -204,7 +204,7 @@ func TestASortUnderALimitGivesTheFirstRowsOfTheSort(t *testing.T) {
 			}
 			want := all[:min(limit, n)]
 			if !slices.EqualFunc(got, want, func(a, b []types.Value) bool { return slices.EqualFunc(a, b, types.Equal) }) {
-				t.Errorf("%s gives %v, want %v", sql, ids(got), ids(want))
+				t.Errorf("%s gives %v, want %v", sql, idList(got), idList(want))
 			}
 		}
 	}

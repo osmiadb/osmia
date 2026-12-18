@@ -11,6 +11,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/mem"
 )
@@ -49,10 +50,10 @@ func (l *setLog) set(st journal.LeaderState) {
 func TestATermThatEndsBeforeItsApplyDoesNotStart(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		logs := map[string]*setLog{}
-		journals := map[string]journal.Log{}
+		journals := map[ids.ShardID]journal.Log{}
 		for _, id := range AllShardIDs() {
-			logs[id] = newSetLog()
-			journals[id] = logs[id]
+			logs[string(id)] = newSetLog()
+			journals[id] = logs[string(id)]
 		}
 		h, _, codes := testHalter()
 		ex := background.New(background.Options{Clock: clock.Real{}})
@@ -80,7 +81,7 @@ func TestATermThatEndsBeforeItsApplyDoesNotStart(t *testing.T) {
 		if err := execOn(t.Context(), p, ta, "INSERT INTO kv (id) VALUES (1)"); err != nil {
 			t.Fatal(err)
 		}
-		sh, l := n.byID[shardA], logs[shardA]
+		sh, l := n.byID[ids.ShardID(shardA)], logs[shardA]
 		applied, err := sh.machine.Views().Applied()
 		if err != nil {
 			t.Fatal(err)

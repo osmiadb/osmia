@@ -5,8 +5,10 @@ import (
 	"math"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
 
@@ -156,40 +158,45 @@ func fuzzAllKeyspaceKeyDecoders(t *testing.T, data []byte, tenantType uint64, ki
 
 	// Generated prefix and exact-key decoders (zz_generated.go).
 	{
-		var id uint64
+		var id ids.ObjectID
 		var tn keyspace.Tenant
 		var rest []byte
 		var err error
-		fuzzcheck.Alloc(t, n, func() { id, tn, rest, err = keyspace.DecodeTableRowPrefix(data, tenantType) })
+		fuzzcheck.Alloc(t, n, func() { id, tn, rest, err = keyspace.DecodeTableRowPrefix(data, ids.TenantTypeID(tenantType)) })
 		if err == nil {
 			checkCanonicalPrefix(t, "table_row prefix", data, rest, func() ([]byte, error) { return keyspace.TableRowPrefix(id, tn) })
 		}
 	}
 	{
-		var tid, iid uint64
+		var iid ids.IndexID
+		var tid ids.ObjectID
 		var tn keyspace.Tenant
 		var rest []byte
 		var err error
-		fuzzcheck.Alloc(t, n, func() { tid, iid, tn, rest, err = keyspace.DecodeIndexEntryPrefix(data, tenantType) })
+		fuzzcheck.Alloc(t, n, func() { tid, iid, tn, rest, err = keyspace.DecodeIndexEntryPrefix(data, ids.TenantTypeID(tenantType)) })
 		if err == nil {
 			checkCanonicalPrefix(t, "index_entry prefix", data, rest, func() ([]byte, error) { return keyspace.IndexEntryPrefix(tid, iid, tn) })
 		}
 	}
 	{
-		var tid, cid uint64
+		var tid ids.ObjectID
+		var cid ids.ConstraintID
 		var tn keyspace.Tenant
 		var rest []byte
 		var err error
-		fuzzcheck.Alloc(t, n, func() { tid, cid, tn, rest, err = keyspace.DecodeUniqueEntryPrefix(data, tenantType) })
+		fuzzcheck.Alloc(t, n, func() { tid, cid, tn, rest, err = keyspace.DecodeUniqueEntryPrefix(data, ids.TenantTypeID(tenantType)) })
 		if err == nil {
-			checkCanonicalPrefix(t, "unique_entry prefix", data, rest, func() ([]byte, error) { return keyspace.UniqueEntryPrefix(tid, cid, tn) })
+			checkCanonicalPrefix(t, "unique_entry prefix", data, rest, func() ([]byte, error) {
+				return keyspace.UniqueEntryPrefix(tid, cid, tn)
+			})
 		}
 	}
 	{
-		var tid, cid uint64
+		var cid ids.ColumnID
+		var tid ids.ObjectID
 		var tn keyspace.Tenant
 		var err error
-		fuzzcheck.Alloc(t, n, func() { tid, cid, tn, err = keyspace.DecodeAutoIncrementKey(data, tenantType) })
+		fuzzcheck.Alloc(t, n, func() { tid, cid, tn, err = keyspace.DecodeAutoIncrementKey(data, ids.TenantTypeID(tenantType)) })
 		if err == nil {
 			checkCanonicalKey(t, "auto_increment key", data, func() ([]byte, error) { return keyspace.AutoIncrementKey(tid, cid, tn) })
 		}
@@ -204,7 +211,7 @@ func fuzzAllKeyspaceKeyDecoders(t *testing.T, data []byte, tenantType uint64, ki
 		}
 	}
 	{
-		var id uint64
+		var id ids.JobID
 		var err error
 		fuzzcheck.Alloc(t, n, func() { id, err = keyspace.DecodeJobKey(data) })
 		if err == nil {
@@ -212,7 +219,7 @@ func fuzzAllKeyspaceKeyDecoders(t *testing.T, data []byte, tenantType uint64, ki
 		}
 	}
 	{
-		var id uint64
+		var id ids.ObjectID
 		var err error
 		fuzzcheck.Alloc(t, n, func() { id, err = keyspace.DecodeDescriptorKey(data) })
 		if err == nil {
@@ -220,7 +227,7 @@ func fuzzAllKeyspaceKeyDecoders(t *testing.T, data []byte, tenantType uint64, ki
 		}
 	}
 	{
-		var ns uint64
+		var ns ids.ObjectID
 		var name string
 		var err error
 		fuzzcheck.Alloc(t, n, func() { ns, name, err = keyspace.DecodeNameKey(data) })
@@ -229,7 +236,7 @@ func fuzzAllKeyspaceKeyDecoders(t *testing.T, data []byte, tenantType uint64, ki
 		}
 	}
 	{
-		var cid uint64
+		var cid ids.ObjectID
 		var tn keyspace.Tenant
 		var rest []byte
 		var err error
@@ -239,7 +246,7 @@ func fuzzAllKeyspaceKeyDecoders(t *testing.T, data []byte, tenantType uint64, ki
 		}
 	}
 	{
-		var id uint64
+		var id ids.ObjectID
 		var err error
 		fuzzcheck.Alloc(t, n, func() { id, err = keyspace.DecodeScheduleStateKey(data) })
 		if err == nil {
@@ -255,7 +262,7 @@ func fuzzAllKeyspaceKeyDecoders(t *testing.T, data []byte, tenantType uint64, ki
 		}
 	}
 	{
-		var id uint64
+		var id ids.ObjectID
 		var err error
 		fuzzcheck.Alloc(t, n, func() { id, err = keyspace.DecodeTokenKey(data) })
 		if err == nil {
@@ -263,7 +270,7 @@ func fuzzAllKeyspaceKeyDecoders(t *testing.T, data []byte, tenantType uint64, ki
 		}
 	}
 	{
-		var id uint64
+		var id ids.ObjectID
 		var err error
 		fuzzcheck.Alloc(t, n, func() { id, err = keyspace.DecodeStreamEndKey(data) })
 		if err == nil {
@@ -271,25 +278,26 @@ func fuzzAllKeyspaceKeyDecoders(t *testing.T, data []byte, tenantType uint64, ki
 		}
 	}
 	{
-		var tid uint64
+		var tid ids.ObjectID
 		var tn keyspace.Tenant
 		var err error
-		fuzzcheck.Alloc(t, n, func() { tid, tn, err = keyspace.DecodeRowIdCounterKey(data, tenantType) })
+		fuzzcheck.Alloc(t, n, func() { tid, tn, err = keyspace.DecodeRowIdCounterKey(data, ids.TenantTypeID(tenantType)) })
 		if err == nil {
 			checkCanonicalKey(t, "row_id_counter key", data, func() ([]byte, error) { return keyspace.RowIdCounterKey(tid, tn) })
 		}
 	}
 	{
-		var tid, rid uint64
+		var rid ids.RowID
+		var tid ids.ObjectID
 		var tn keyspace.Tenant
 		var err error
-		fuzzcheck.Alloc(t, n, func() { tid, tn, rid, err = keyspace.DecodeRowIdMapKey(data, tenantType) })
+		fuzzcheck.Alloc(t, n, func() { tid, tn, rid, err = keyspace.DecodeRowIdMapKey(data, ids.TenantTypeID(tenantType)) })
 		if err == nil {
 			checkCanonicalKey(t, "row_id_map key", data, func() ([]byte, error) { return keyspace.RowIdMapKey(tid, tn, rid) })
 		}
 	}
 	{
-		var tid uint64
+		var tid ids.ObjectID
 		var rest []byte
 		var err error
 		fuzzcheck.Alloc(t, n, func() { tid, rest, err = keyspace.DecodeColumnarPartPrefix(data) })
@@ -298,7 +306,7 @@ func fuzzAllKeyspaceKeyDecoders(t *testing.T, data []byte, tenantType uint64, ki
 		}
 	}
 	{
-		var tid uint64
+		var tid ids.ObjectID
 		var digest [32]byte
 		var err error
 		fuzzcheck.Alloc(t, n, func() { tid, digest, err = keyspace.DecodeColumnarPartKey(data) })
@@ -307,29 +315,30 @@ func fuzzAllKeyspaceKeyDecoders(t *testing.T, data []byte, tenantType uint64, ki
 		}
 	}
 	{
-		var tid uint64
+		var tid ids.ObjectID
 		var tn keyspace.Tenant
 		var err error
-		fuzzcheck.Alloc(t, n, func() { tid, tn, err = keyspace.DecodeColumnarWatermarkKey(data, tenantType) })
+		fuzzcheck.Alloc(t, n, func() { tid, tn, err = keyspace.DecodeColumnarWatermarkKey(data, ids.TenantTypeID(tenantType)) })
 		if err == nil {
 			checkCanonicalKey(t, "columnar_watermark key", data, func() ([]byte, error) { return keyspace.ColumnarWatermarkKey(tid, tn) })
 		}
 	}
 	{
-		var tid, cid uint64
+		var cid ids.ChunkID
+		var tid ids.ObjectID
 		var tn keyspace.Tenant
 		var err error
-		fuzzcheck.Alloc(t, n, func() { tid, tn, cid, err = keyspace.DecodeColumnarMarkKey(data, tenantType) })
+		fuzzcheck.Alloc(t, n, func() { tid, tn, cid, err = keyspace.DecodeColumnarMarkKey(data, ids.TenantTypeID(tenantType)) })
 		if err == nil {
 			checkCanonicalKey(t, "columnar_mark key", data, func() ([]byte, error) { return keyspace.ColumnarMarkKey(tid, tn, cid) })
 		}
 	}
 	{
-		var tid uint64
+		var tid ids.ObjectID
 		var tn keyspace.Tenant
 		var rest []byte
 		var err error
-		fuzzcheck.Alloc(t, n, func() { tid, tn, rest, err = keyspace.DecodeColumnarMarkPrefix(data, tenantType) })
+		fuzzcheck.Alloc(t, n, func() { tid, tn, rest, err = keyspace.DecodeColumnarMarkPrefix(data, ids.TenantTypeID(tenantType)) })
 		if err == nil {
 			checkCanonicalPrefix(t, "columnar_mark prefix", data, rest, func() ([]byte, error) {
 				span, err := keyspace.ColumnarMarkSpan(tid, tn.Scope())
@@ -338,7 +347,7 @@ func fuzzAllKeyspaceKeyDecoders(t *testing.T, data []byte, tenantType uint64, ki
 		}
 	}
 	{
-		var sid uint64
+		var sid ids.ObjectID
 		var tn keyspace.Tenant
 		var rest []byte
 		var err error
@@ -348,7 +357,7 @@ func fuzzAllKeyspaceKeyDecoders(t *testing.T, data []byte, tenantType uint64, ki
 		}
 	}
 	{
-		var sid uint64
+		var sid ids.ObjectID
 		var rest []byte
 		var err error
 		fuzzcheck.Alloc(t, n, func() { sid, rest, err = keyspace.DecodeStreamMetaPrefix(data) })
@@ -359,47 +368,62 @@ func fuzzAllKeyspaceKeyDecoders(t *testing.T, data []byte, tenantType uint64, ki
 
 	// Row, unique, and bitmap key decoders.
 	{
-		var tid uint64
+		var tid ids.ObjectID
 		var tn keyspace.Tenant
 		var vals []keyspace.Value
 		var err error
-		fuzzcheck.Alloc(t, n, func() { tid, tn, vals, err = keyspace.DecodeTableRowKey(data, tenantType, pk) })
+		fuzzcheck.Alloc(t, n, func() { tid, tn, vals, err = keyspace.DecodeTableRowKey(data, ids.TenantTypeID(tenantType), pk) })
 		if err == nil {
 			checkCanonicalKey(t, "table_row key", data, func() ([]byte, error) { return keyspace.TableRowKey(tid, tn, vals) })
 		}
 	}
 	{
-		var tid, cid uint64
+		var cid ids.ConstraintID
+		var tid ids.ObjectID
 		var tn keyspace.Tenant
 		var vals []keyspace.EntryValue
 		var pkv []keyspace.Value
 		var err error
-		fuzzcheck.Alloc(t, n, func() { tid, cid, tn, vals, pkv, err = keyspace.DecodeUniqueEntryKey(data, tenantType, cols, pk) })
+		fuzzcheck.Alloc(t, n, func() {
+			tid, cid, tn, vals, pkv, err = keyspace.DecodeUniqueEntryKey(data, ids.TenantTypeID(tenantType), cols, pk)
+		})
 		if err == nil {
-			checkCanonicalKey(t, "unique_entry key", data, func() ([]byte, error) { return keyspace.UniqueEntryKey(tid, cid, tn, vals, pkv) })
+			checkCanonicalKey(t, "unique_entry key", data, func() ([]byte, error) {
+				return keyspace.UniqueEntryKey(tid, cid, tn, vals, pkv)
+			})
 		}
 	}
 	{
-		var tid, iid, chunkID uint64
+		var chunkID ids.ChunkID
+		var tid ids.ObjectID
+		var iid ids.IndexID
 		var tn keyspace.Tenant
 		var val keyspace.BitmapValue
 		var err error
-		fuzzcheck.Alloc(t, n, func() { tid, iid, tn, val, chunkID, err = keyspace.DecodeBitmapForwardKey(data, tenantType, kind) })
+		fuzzcheck.Alloc(t, n, func() {
+			tid, iid, tn, val, chunkID, err = keyspace.DecodeBitmapForwardKey(data, ids.TenantTypeID(tenantType), kind)
+		})
 		if err == nil {
-			checkCanonicalKey(t, "bitmap forward key", data, func() ([]byte, error) { return keyspace.BitmapForwardKey(tid, iid, tn, val, chunkID) })
+			checkCanonicalKey(t, "bitmap forward key", data, func() ([]byte, error) {
+				return keyspace.BitmapForwardKey(tid, iid, tn, val, chunkID)
+			})
 		}
 	}
 	{
-		var tid, iid, rid uint64
+		var rid ids.RowID
+		var iid ids.IndexID
+		var tid ids.ObjectID
 		var tn keyspace.Tenant
 		var err error
-		fuzzcheck.Alloc(t, n, func() { tid, iid, tn, rid, err = keyspace.DecodeBitmapReverseKey(data, tenantType) })
+		fuzzcheck.Alloc(t, n, func() { tid, iid, tn, rid, err = keyspace.DecodeBitmapReverseKey(data, ids.TenantTypeID(tenantType)) })
 		if err == nil {
-			checkCanonicalKey(t, "bitmap reverse key", data, func() ([]byte, error) { return keyspace.BitmapReverseKey(tid, iid, tn, rid) })
+			checkCanonicalKey(t, "bitmap reverse key", data, func() ([]byte, error) {
+				return keyspace.BitmapReverseKey(tid, iid, tn, rid)
+			})
 		}
 	}
 	{
-		var rid uint64
+		var rid ids.RowID
 		var ok bool
 		fuzzcheck.Alloc(t, n, func() { rid, ok = keyspace.DecodeBitmapReverseSuffix(data) })
 		if ok {
@@ -409,11 +433,11 @@ func fuzzAllKeyspaceKeyDecoders(t *testing.T, data []byte, tenantType uint64, ki
 		}
 	}
 	{
-		var tid uint64
+		var tid ids.ObjectID
 		var tn keyspace.Tenant
 		var rest []byte
 		var err error
-		fuzzcheck.Alloc(t, n, func() { tid, tn, rest, err = keyspace.DecodeRowIdMapPrefix(data, tenantType) })
+		fuzzcheck.Alloc(t, n, func() { tid, tn, rest, err = keyspace.DecodeRowIdMapPrefix(data, ids.TenantTypeID(tenantType)) })
 		if err == nil {
 			checkCanonicalPrefix(t, "row_id_map prefix", data, rest, func() ([]byte, error) {
 				full, err := keyspace.RowIdMapKey(tid, tn, 0)
@@ -436,7 +460,7 @@ func fuzzStreamKeyDecoders(t *testing.T, data []byte) {
 	t.Helper()
 	n := len(data)
 	{
-		var sid uint64
+		var sid ids.ObjectID
 		var tn keyspace.Tenant
 		var err error
 		fuzzcheck.Alloc(t, n, func() { sid, tn, err = keyspace.DecodeStreamTenantStatsKey(data) })
@@ -445,7 +469,8 @@ func fuzzStreamKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var sid, seq uint64
+		var seq uint64
+		var sid ids.ObjectID
 		var tn keyspace.Tenant
 		var err error
 		fuzzcheck.Alloc(t, n, func() { sid, tn, seq, err = keyspace.DecodeStreamBySeqKey(data) })
@@ -454,27 +479,33 @@ func fuzzStreamKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var sid, seq uint64
-		var at int64
+		var seq uint64
+		var sid ids.ObjectID
+		var at ids.EpochMicros
 		var tn keyspace.Tenant
 		var err error
 		fuzzcheck.Alloc(t, n, func() { sid, tn, at, seq, err = keyspace.DecodeStreamByEmittedAtKey(data) })
 		if err == nil {
-			checkCanonicalKey(t, "stream by emitted_at key", data, func() ([]byte, error) { return keyspace.StreamByEmittedAtKey(sid, tn, at, seq) })
+			checkCanonicalKey(t, "stream by emitted_at key", data, func() ([]byte, error) {
+				return keyspace.StreamByEmittedAtKey(sid, tn, at, seq)
+			})
 		}
 	}
 	{
-		var sid, seq uint64
-		var at int64
+		var seq uint64
+		var sid ids.ObjectID
+		var at ids.EpochMicros
 		var tn keyspace.Tenant
 		var err error
 		fuzzcheck.Alloc(t, n, func() { sid, tn, at, seq, err = keyspace.DecodeStreamByVisibleAtKey(data) })
 		if err == nil {
-			checkCanonicalKey(t, "stream by visible_at key", data, func() ([]byte, error) { return keyspace.StreamByVisibleAtKey(sid, tn, at, seq) })
+			checkCanonicalKey(t, "stream by visible_at key", data, func() ([]byte, error) {
+				return keyspace.StreamByVisibleAtKey(sid, tn, at, seq)
+			})
 		}
 	}
 	{
-		var sid uint64
+		var sid ids.ObjectID
 		var id [16]byte
 		var tn keyspace.Tenant
 		var err error
@@ -484,17 +515,20 @@ func fuzzStreamKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var sid, seq uint64
-		var at int64
+		var seq uint64
+		var sid ids.ObjectID
+		var at ids.EpochMicros
 		var tn keyspace.Tenant
 		var err error
 		fuzzcheck.Alloc(t, n, func() { sid, tn, at, seq, err = keyspace.DecodeStreamSchedByTimeKey(data) })
 		if err == nil {
-			checkCanonicalKey(t, "stream sched by time key", data, func() ([]byte, error) { return keyspace.StreamSchedByTimeKey(sid, tn, at, seq) })
+			checkCanonicalKey(t, "stream sched by time key", data, func() ([]byte, error) {
+				return keyspace.StreamSchedByTimeKey(sid, tn, at, seq)
+			})
 		}
 	}
 	{
-		var sid uint64
+		var sid ids.ObjectID
 		var name string
 		var tn keyspace.Tenant
 		var err error
@@ -504,7 +538,8 @@ func fuzzStreamKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var sid, seq uint64
+		var seq uint64
+		var sid ids.ObjectID
 		var tn keyspace.Tenant
 		var err error
 		fuzzcheck.Alloc(t, n, func() { sid, tn, seq, err = keyspace.DecodeStreamSchedBySeqKey(data) })
@@ -513,18 +548,22 @@ func fuzzStreamKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var sid, seq uint64
-		var at int64
+		var seq uint64
+		var sid ids.ObjectID
+		var at ids.EpochMicros
 		var tn keyspace.Tenant
 		var err error
 		fuzzcheck.Alloc(t, n, func() { sid, tn, at, seq, err = keyspace.DecodeStreamSchedByEmittedAtKey(data) })
 		if err == nil {
-			checkCanonicalKey(t, "stream sched by emitted_at key", data, func() ([]byte, error) { return keyspace.StreamSchedByEmittedAtKey(sid, tn, at, seq) })
+			checkCanonicalKey(t, "stream sched by emitted_at key", data, func() ([]byte, error) {
+				return keyspace.StreamSchedByEmittedAtKey(sid, tn, at, seq)
+			})
 		}
 	}
 	{
-		var sid, seq uint64
-		var at int64
+		var seq uint64
+		var sid ids.ObjectID
+		var at ids.EpochMicros
 		var err error
 		fuzzcheck.Alloc(t, n, func() { sid, at, seq, err = keyspace.DecodeStreamShardAgeKey(data) })
 		if err == nil {
@@ -532,8 +571,9 @@ func fuzzStreamKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var sid, seq uint64
-		var at int64
+		var seq uint64
+		var sid ids.ObjectID
+		var at ids.EpochMicros
 		var err error
 		fuzzcheck.Alloc(t, n, func() { sid, at, seq, err = keyspace.DecodeStreamShardSchedKey(data) })
 		if err == nil {
@@ -541,7 +581,8 @@ func fuzzStreamKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var sid, pos uint64
+		var pos uint64
+		var sid ids.ObjectID
 		var owner keyspace.StreamOwner
 		var err error
 		fuzzcheck.Alloc(t, n, func() { sid, pos, owner, err = keyspace.DecodeStreamShardMinPosKey(data) })
@@ -555,7 +596,7 @@ func fuzzConsumerKeyDecoders(t *testing.T, data []byte) {
 	t.Helper()
 	n := len(data)
 	{
-		var cid uint64
+		var cid ids.ObjectID
 		var err error
 		fuzzcheck.Alloc(t, n, func() { cid, err = keyspace.DecodeConsumerShardMetaKey(data) })
 		if err == nil {
@@ -563,8 +604,8 @@ func fuzzConsumerKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var cid uint64
-		var at int64
+		var cid ids.ObjectID
+		var at ids.EpochMicros
 		var tn keyspace.Tenant
 		var err error
 		fuzzcheck.Alloc(t, n, func() { cid, at, tn, err = keyspace.DecodeConsumerDLQAgeKey(data) })
@@ -573,7 +614,7 @@ func fuzzConsumerKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var cid uint64
+		var cid ids.ObjectID
 		var tn keyspace.Tenant
 		var err error
 		fuzzcheck.Alloc(t, n, func() { cid, tn, err = keyspace.DecodeConsumerTenantStatsKey(data) })
@@ -582,7 +623,7 @@ func fuzzConsumerKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var cid uint64
+		var cid ids.ObjectID
 		var b keyspace.ConsumerBand
 		var pos keyspace.ConsumerQueuePos
 		var id [16]byte
@@ -594,7 +635,7 @@ func fuzzConsumerKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var cid uint64
+		var cid ids.ObjectID
 		var b keyspace.ConsumerBand
 		var id [16]byte
 		var tn keyspace.Tenant
@@ -605,19 +646,22 @@ func fuzzConsumerKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var cid, seq uint64
+		var seq uint64
+		var cid ids.ObjectID
 		var b keyspace.ConsumerBand
 		var st keyspace.ConsumerDeliveryState
-		var at int64
+		var at ids.EpochMicros
 		var tn keyspace.Tenant
 		var err error
 		fuzzcheck.Alloc(t, n, func() { cid, tn, b, st, at, seq, err = keyspace.DecodeConsumerStateDueKey(data) })
 		if err == nil {
-			checkCanonicalKey(t, "consumer state due key", data, func() ([]byte, error) { return keyspace.ConsumerStateDueKey(cid, tn, b, st, at, seq) })
+			checkCanonicalKey(t, "consumer state due key", data, func() ([]byte, error) {
+				return keyspace.ConsumerStateDueKey(cid, tn, b, st, at, seq)
+			})
 		}
 	}
 	{
-		var cid uint64
+		var cid ids.ObjectID
 		var b keyspace.ConsumerBand
 		var ord string
 		var tn keyspace.Tenant
@@ -628,7 +672,8 @@ func fuzzConsumerKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var cid, seq uint64
+		var seq uint64
+		var cid ids.ObjectID
 		var b keyspace.ConsumerBand
 		var tn keyspace.Tenant
 		var err error
@@ -638,7 +683,8 @@ func fuzzConsumerKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var cid, seq uint64
+		var seq uint64
+		var cid ids.ObjectID
 		var b keyspace.ConsumerBand
 		var ord string
 		var tn keyspace.Tenant
@@ -649,20 +695,22 @@ func fuzzConsumerKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var cid uint64
+		var cid ids.ObjectID
 		var ord string
-		var at int64
+		var at ids.EpochMicros
 		var id [16]byte
 		var tn keyspace.Tenant
 		var err error
 		fuzzcheck.Alloc(t, n, func() { cid, tn, ord, at, id, err = keyspace.DecodeConsumerDLQByOrdKey(data) })
 		if err == nil {
-			checkCanonicalKey(t, "consumer dlq by ordering key", data, func() ([]byte, error) { return keyspace.ConsumerDLQByOrdKey(cid, tn, ord, at, id) })
+			checkCanonicalKey(t, "consumer dlq by ordering key", data, func() ([]byte, error) {
+				return keyspace.ConsumerDLQByOrdKey(cid, tn, ord, at, id)
+			})
 		}
 	}
 	{
-		var cid uint64
-		var at int64
+		var cid ids.ObjectID
+		var at ids.EpochMicros
 		var tn keyspace.Tenant
 		var err error
 		fuzzcheck.Alloc(t, n, func() { cid, at, tn, err = keyspace.DecodeConsumerWaitDueKey(data) })
@@ -671,7 +719,8 @@ func fuzzConsumerKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var cid, pos uint64
+		var pos uint64
+		var cid ids.ObjectID
 		var tn keyspace.Tenant
 		var err error
 		fuzzcheck.Alloc(t, n, func() { cid, tn, pos, err = keyspace.DecodeConsumerRedrivePosKey(data) })
@@ -680,8 +729,8 @@ func fuzzConsumerKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var cid uint64
-		var at int64
+		var cid ids.ObjectID
+		var at ids.EpochMicros
 		var id [16]byte
 		var tn keyspace.Tenant
 		var err error
@@ -691,7 +740,7 @@ func fuzzConsumerKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var cid uint64
+		var cid ids.ObjectID
 		var id [16]byte
 		var tn keyspace.Tenant
 		var err error
@@ -701,7 +750,8 @@ func fuzzConsumerKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var cid, pos uint64
+		var pos uint64
+		var cid ids.ObjectID
 		var tn keyspace.Tenant
 		var h keyspace.ConsumerHolder
 		var err error
@@ -711,17 +761,20 @@ func fuzzConsumerKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var cid, seq uint64
-		var at int64
+		var seq uint64
+		var cid ids.ObjectID
+		var at ids.EpochMicros
 		var tn keyspace.Tenant
 		var err error
 		fuzzcheck.Alloc(t, n, func() { cid, tn, at, seq, err = keyspace.DecodeConsumerSeekSkipKey(data) })
 		if err == nil {
-			checkCanonicalKey(t, "consumer seek skip key", data, func() ([]byte, error) { return keyspace.ConsumerSeekSkipKey(cid, tn, at, seq) })
+			checkCanonicalKey(t, "consumer seek skip key", data, func() ([]byte, error) {
+				return keyspace.ConsumerSeekSkipKey(cid, tn, at, seq)
+			})
 		}
 	}
 	{
-		var cid uint64
+		var cid ids.ObjectID
 		var tn keyspace.Tenant
 		var err error
 		fuzzcheck.Alloc(t, n, func() { cid, tn, err = keyspace.DecodeConsumerSeekKey(data) })
@@ -737,7 +790,7 @@ func fuzzConsumerKeyDecoders(t *testing.T, data []byte) {
 func FuzzDecodeKeyspaceValues(f *testing.F) {
 	ref := keyspace.StreamEventRef{Pos: 7, Size: 128}
 	id := [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
-	ev := keyspace.ConsumerEvent{StreamEventRef: ref, Seq: 9, EmittedAt: -5, VisibleAt: 10, HasOrderingKey: true, OrderingKey: "ord"}
+	ev := keyspace.ConsumerEvent{StreamEventRef: ref, Seq: 9, EmittedAt: -5, VisibleAt: 10, OrderingKey: opt.Some("ord")}
 
 	if b, err := keyspace.EncodeBitmapValue(keyspace.BitmapNull()); err == nil {
 		f.Add(byte(0), b)
@@ -753,8 +806,8 @@ func FuzzDecodeKeyspaceValues(f *testing.F) {
 	}
 	f.Add(byte(0), keyspace.EncodeStreamBySeqValue(keyspace.StreamBySeqValue{StreamEventRef: ref, EmittedAt: 1, VisibleAt: 2}))
 	f.Add(byte(0), keyspace.EncodeStreamByEmittedAtValue(keyspace.StreamByEmittedAtValue{StreamEventRef: ref, VisibleAt: 2}))
-	f.Add(byte(0), keyspace.EncodeStreamByVisibleAtValue(keyspace.StreamByVisibleAtValue{StreamEventRef: ref, EmittedAt: 1, EventID: id, HasOrderingKey: true, OrderingKey: "k"}))
-	f.Add(byte(0), keyspace.EncodeStreamScheduled(keyspace.StreamScheduled{StreamEventRef: ref, Seq: 1, EmittedAt: 1, VisibleAt: 2, AfterMicros: 3, Token: 4, HasName: true, Name: "n", HasOrderingKey: true, OrderingKey: "k"}))
+	f.Add(byte(0), keyspace.EncodeStreamByVisibleAtValue(keyspace.StreamByVisibleAtValue{StreamEventRef: ref, EmittedAt: 1, EventID: id, OrderingKey: opt.Some("k")}))
+	f.Add(byte(0), keyspace.EncodeStreamScheduled(keyspace.StreamScheduled{StreamEventRef: ref, Seq: 1, EmittedAt: 1, VisibleAt: 2, AfterMicros: 3, Token: 4, Name: opt.Some("n"), OrderingKey: opt.Some("k")}))
 	f.Add(byte(0), keyspace.EncodeStreamEventIDValue(id))
 	f.Add(byte(0), keyspace.EncodeStreamTenantStats(keyspace.StreamTenantStats{VisibleCount: 1, MinLivePos: 2}))
 	f.Add(byte(0), keyspace.EncodeStreamShardStats(keyspace.StreamShardStats{NextSeq: 1}))
@@ -762,12 +815,12 @@ func FuzzDecodeKeyspaceValues(f *testing.F) {
 	f.Add(byte(0), keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{ShardDLQBytes: 3, ShardInStreamRedrivenBytes: 4, ShardOutOfStreamBytes: 5, ConvergedPerTenantBytes: math.MaxUint64}))
 	f.Add(byte(0), keyspace.EncodeConsumerTenantStats(keyspace.ConsumerTenantStats{DLQBytes: 1, InStreamRedrivenBytes: math.MaxUint64, OutOfStreamBytes: 2}))
 	f.Add(byte(0), keyspace.EncodeConsumerTenantStats(keyspace.ConsumerTenantStats{SeekEpoch: 1, InStream: keyspace.ConsumerBandCounts{PendingCount: 2}}))
-	f.Add(byte(0), keyspace.EncodeConsumerTenantStats(keyspace.ConsumerTenantStats{SeekEpoch: 1, SeekFloor: keyspace.SeekFloorTime, SeekFloorAt: -3, HasSeekBackfill: true, SeekBackfillSeq: 4}))
+	f.Add(byte(0), keyspace.EncodeConsumerTenantStats(keyspace.ConsumerTenantStats{SeekEpoch: 1, SeekFloor: keyspace.SeekFloorTime, SeekFloorAt: -3, SeekBackfill: opt.Some(keyspace.ConsumerSeekBackfill{Seq: 4})}))
 	f.Add(byte(0), keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: ev, RedriveCount: 1, FromRedrive: true}))
-	f.Add(byte(0), keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: ev, DeliverCount: 2, DeferCount: 3, HasLastError: true, LastError: "err"}))
+	f.Add(byte(0), keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: ev, DeliverCount: 2, DeferCount: 3, LastError: opt.Some("err")}))
 	f.Add(byte(0), keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: ev, DeferCount: 1}))
-	f.Add(byte(0), keyspace.EncodeConsumerInflight(keyspace.ConsumerInflight{Event: ev, State: keyspace.StateDeferred, DueAt: 5, Place: keyspace.ConsumerQueuePos{QueuedAt: 4, EnqueueSeq: 9}, AckWaitMicros: 10, Token: 3, DeliverCount: 1, DeferCount: 2, HasLastError: true, LastError: "err", FromRedrive: true}))
-	f.Add(byte(0), keyspace.EncodeConsumerDeadLetter(keyspace.ConsumerDeadLetter{Event: ev, Reason: keyspace.DeadLetterMaxDefer, HasLastError: true, LastError: "err", DeliverCount: 2, DeferCount: 3, RedriveCount: 1}))
+	f.Add(byte(0), keyspace.EncodeConsumerInflight(keyspace.ConsumerInflight{Event: ev, State: keyspace.StateDeferred, DueAt: 5, Place: keyspace.ConsumerQueuePos{QueuedAt: 4, EnqueueSeq: 9}, AckWaitMicros: 10, Token: 3, DeliverCount: 1, DeferCount: 2, LastError: opt.Some("err"), FromRedrive: true}))
+	f.Add(byte(0), keyspace.EncodeConsumerDeadLetter(keyspace.ConsumerDeadLetter{Event: ev, Reason: keyspace.DeadLetterMaxDefer, LastError: opt.Some("err"), DeliverCount: 2, DeferCount: 3, RedriveCount: 1}))
 	f.Add(byte(0), keyspace.EncodeConsumerTimeValue(math.MinInt64))
 	f.Add(byte(0), keyspace.EncodeConsumerHeldCount(1))
 	f.Add(byte(0), keyspace.EncodeConsumerUnsettled(keyspace.ConsumerUnsettled{EventID: id, Pos: 7, Place: keyspace.ConsumerQueuePos{QueuedAt: -1, EnqueueSeq: 2}}))
@@ -897,7 +950,7 @@ func FuzzDecodeKeyspaceValues(f *testing.F) {
 
 		// Columnar mark values (columnar.go).
 		{
-			var at int64
+			var at ids.EpochMicros
 			var c bitmap.Chunk
 			var err error
 			fuzzcheck.Alloc(t, n, func() { at, c, err = keyspace.DecodeColumnarMarkValue(data) })
@@ -948,7 +1001,7 @@ func FuzzDecodeKeyspaceValues(f *testing.F) {
 			}
 		}
 		{
-			var v int64
+			var v ids.EpochMicros
 			var err error
 			fuzzcheck.Alloc(t, n, func() { v, err = keyspace.DecodeConsumerTimeValue(data) })
 			if err == nil {

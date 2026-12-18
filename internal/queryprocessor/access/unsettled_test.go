@@ -7,9 +7,11 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
@@ -111,8 +113,8 @@ func putUnsettled(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant, tn int, ba
 		}
 		pos := base + e.seq
 		tx.events[pos] = data
-		place := keyspace.ConsumerQueuePos{QueuedAt: int64(e.seq) * 10, EnqueueSeq: e.seq}
-		ev := keyspace.ConsumerEvent{StreamEventRef: keyspace.StreamEventRef{Pos: pos, Size: uint32(len(data))}, Seq: e.seq, EmittedAt: 100, VisibleAt: 200, HasOrderingKey: e.key != "", OrderingKey: e.key}
+		place := keyspace.ConsumerQueuePos{QueuedAt: ids.EpochMicros(int64(e.seq) * 10), EnqueueSeq: e.seq}
+		ev := keyspace.ConsumerEvent{StreamEventRef: keyspace.StreamEventRef{Pos: pos, Size: uint32(len(data))}, Seq: e.seq, EmittedAt: 100, VisibleAt: 200, OrderingKey: optionalKey(e.key)}
 		u := keyspace.EncodeConsumerUnsettled(keyspace.ConsumerUnsettled{EventID: id, Pos: pos, Place: place})
 		key, err := keyspace.ConsumerUnsettledKey(unsettledConsumerID, kt, e.band, e.seq)
 		put(key, err, u)
@@ -126,8 +128,8 @@ func putUnsettled(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant, tn int, ba
 			continue
 		}
 		key, err = keyspace.ConsumerActiveKey(unsettledConsumerID, kt, e.band, id)
-		put(key, err, keyspace.EncodeConsumerInflight(keyspace.ConsumerInflight{Event: ev, State: e.state, DueAt: e.due, Place: place, DeliveredAt: 50, DeliverCount: e.seq, DeferCount: 2 * e.seq, RedriveCount: 3 * e.seq}))
-		key, err = keyspace.ConsumerStateDueKey(unsettledConsumerID, kt, e.band, e.state, e.due, e.seq)
+		put(key, err, keyspace.EncodeConsumerInflight(keyspace.ConsumerInflight{Event: ev, State: e.state, DueAt: ids.EpochMicros(e.due), Place: place, DeliveredAt: 50, DeliverCount: e.seq, DeferCount: 2 * e.seq, RedriveCount: 3 * e.seq}))
+		key, err = keyspace.ConsumerStateDueKey(unsettledConsumerID, kt, e.band, e.state, ids.EpochMicros(e.due), e.seq)
 		put(key, err, u)
 	}
 }
@@ -531,6 +533,14 @@ func TestScanUnsettledLooksAheadOneEntry(t *testing.T) {
 	}
 }
 
-func (noReadTxn) RecordReadReverseBitmap(catalog.ReadSource, uint64, uint64, keyspace.Tenant, *bitmap.RoaringBitmap) error {
+func (noReadTxn) RecordReadReverseBitmap(catalog.ReadSource, ids.ObjectID, ids.IndexID, keyspace.Tenant, *bitmap.RoaringBitmap) error {
 	return nil
+}
+
+// optionalKey returns the ordering key k, or none for "".
+func optionalKey(k string) opt.Val[string] {
+	if k == "" {
+		return opt.None[string]()
+	}
+	return opt.Some(k)
 }

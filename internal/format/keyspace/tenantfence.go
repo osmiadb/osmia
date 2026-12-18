@@ -3,6 +3,8 @@ package keyspace
 import (
 	"encoding/binary"
 	"fmt"
+
+	"github.com/osmiadb/osmia/internal/format/ids"
 )
 
 // The key of the kind tenant_fence of a tenant holds its fence, a
@@ -29,7 +31,7 @@ type TenantFence struct {
 	TokenDigest [32]byte
 	// FencedAtMicros is the time at which the fence was set, in
 	// microseconds since the Unix epoch.
-	FencedAtMicros int64
+	FencedAtMicros ids.EpochMicros
 }
 
 // EncodeTenantFence returns the value of the key of the kind tenant_fence.
@@ -52,13 +54,13 @@ func DecodeTenantFence(value []byte) (TenantFence, error) {
 	var f TenantFence
 	copy(f.FenceID[:], value[1:17])
 	copy(f.TokenDigest[:], value[17:49])
-	f.FencedAtMicros = int64(binary.BigEndian.Uint64(value[49:]))
+	f.FencedAtMicros = ids.EpochMicros(binary.BigEndian.Uint64(value[49:]))
 	return f, nil
 }
 
 // TenantFenceTypeSpan returns the range of the keys of the kind
 // tenant_fence of the tenants of the tenant type typeID. It fails when
 // typeID is not a tenant type ID.
-func TenantFenceTypeSpan(typeID uint64) (Span, error) {
+func TenantFenceTypeSpan(typeID ids.TenantTypeID) (Span, error) {
 	return TenantFenceSpan(BucketsForType(typeID, 0, BucketCount))
 }

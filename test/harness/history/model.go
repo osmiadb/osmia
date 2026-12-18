@@ -42,7 +42,7 @@ type StreamEvent struct {
 // StreamEndKey returns the key of the kind stream_end of the stream id: its
 // tag, and the stream ID.
 func StreamEndKey(id logentry.StreamID) string {
-	return string(keyspace.StreamEndKey(uint64(id)))
+	return string(keyspace.StreamEndKey(id))
 }
 
 // StreamEndValue returns the value of a key of the kind stream_end for the

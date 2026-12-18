@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -25,7 +26,7 @@ import (
 // keeps them all, and expects the violation of the invariant of the rule.
 
 // The Consumer of the tests and its definition.
-const testConsumer uint64 = 77
+const testConsumer = 77
 
 func testConsumerDef() *catalog.Consumer {
 	return &catalog.Consumer{
@@ -46,7 +47,7 @@ type consumerHistory struct {
 
 func newConsumerHistory(t *testing.T, ops ...history.Op) *consumerHistory {
 	c := &TxChecker{
-		ops: ops, model: newTxModel(), committed: map[int][]logentry.LSN{}, commitOp: map[logentry.LSN]int{}, shardOf: map[logentry.LSN]string{},
+		ops: ops, model: newTxModel(), committed: map[int][]logentry.LSN{}, commitOp: map[logentry.LSN]int{}, shardOf: map[logentry.LSN]ids.ShardID{},
 		leaderTime: map[logentry.LSN]time.Time{}, streams: newStreamChecker(), consumers: newConsumerChecker(), scenes: Scenes{},
 		byMarker: map[int64]int{}, marker: make([]int64, len(ops)), multiAssigned: map[logentry.LSN]bool{}, sendsOf: map[logentry.LSN][]int{},
 	}
@@ -91,7 +92,7 @@ func (h *consumerHistory) entryOn(shard string, op int, muts ...logentry.Mutatio
 	h.t.Helper()
 	h.lsn++
 	h.c.lsns = append(h.c.lsns, h.lsn)
-	h.c.shardOf[h.lsn], h.c.leaderTime[h.lsn] = shard, time.UnixMicro(h.now)
+	h.c.shardOf[h.lsn], h.c.leaderTime[h.lsn] = ids.ShardID(shard), time.UnixMicro(h.now)
 	if op >= 0 {
 		for _, j := range h.c.sends(op) {
 			h.c.committed[j] = append(h.c.committed[j], h.lsn)
@@ -112,14 +113,14 @@ func consumerEventID(n byte) [16]byte { return [16]byte{0: 1, 15: n} }
 // testEvent is the event n of the tenant tn of a test, with the ordering
 // key key, or none for "", visible at the time n.
 func testEvent(n byte, key string) keyspace.ConsumerEvent {
-	return keyspace.ConsumerEvent{StreamEventRef: keyspace.StreamEventRef{Pos: uint64(n), Size: 100}, Seq: uint64(n), VisibleAt: int64(n), HasOrderingKey: key != "", OrderingKey: key}
+	return keyspace.ConsumerEvent{StreamEventRef: keyspace.StreamEventRef{Pos: uint64(n), Size: 100}, Seq: uint64(n), VisibleAt: ids.EpochMicros(n), OrderingKey: optWhen(key != "", key)}
 }
 
 func tenantOfTest(tn string) keyspace.Tenant {
 	if tn == "" {
 		return keyspace.NoTenant()
 	}
-	return keyspace.ForTenant(sqlmodel.TenantType, tn)
+	return keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn)
 }
 
 // streamEvent makes the event n of the tenant tn with the ordering key key,
@@ -133,7 +134,7 @@ func (h *consumerHistory) streamEvent(tn string, n byte, key string) {
 	ev := testEvent(n, key)
 	h.c.streams.byID[id] = &committedEvent{
 		event: logentry.StreamEvent{
-			EventID: id, Seq: ev.Seq, VisibleAt: ev.VisibleAt, HasTenant: tn != "", TenantTypeID: sqlmodel.TenantType, Tenant: tn,
+			EventID: id, Seq: ev.Seq, VisibleAt: int64(ev.VisibleAt), HasTenant: tn != "", TenantTypeID: sqlmodel.TenantType, Tenant: tn,
 			HasOrderingKey: key != "", OrderingKey: key, Payload: loadEventBytes("t", fmt.Sprintf("e%d.0;", n)),
 		},
 		lsn: 1, heldAt: 1,
@@ -171,7 +172,7 @@ func (h *consumerHistory) inflight(tn string, n byte, key string, count uint64, 
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	f := keyspace.ConsumerInflight{Event: testEvent(n, key), State: keyspace.StateDelivering, DueAt: dueAt, AckWaitMicros: 1e6, Token: token, DeliverCount: count}
+	f := keyspace.ConsumerInflight{Event: testEvent(n, key), State: keyspace.StateDelivering, DueAt: ids.EpochMicros(dueAt), AckWaitMicros: 1e6, Token: token, DeliverCount: count}
 	if retry {
 		f.State = keyspace.StateRetryWaiting
 	}
@@ -209,7 +210,7 @@ func (h *consumerHistory) unlock(tn, key string) logentry.TableDelete {
 // the size size and the reason reason.
 func (h *consumerHistory) dlq(tn string, n byte, size uint32, reason keyspace.DeadLetterReason) logentry.TablePut {
 	h.t.Helper()
-	k, err := keyspace.ConsumerDLQKey(testConsumer, tenantOfTest(tn), h.now, consumerEventID(n))
+	k, err := keyspace.ConsumerDLQKey(testConsumer, tenantOfTest(tn), ids.EpochMicros(h.now), consumerEventID(n))
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -410,26 +411,26 @@ func TestTheChecksOfTheConsumersReportAPurgeThatKeepsTheStateOfItsTenant(t *test
 // SEEK goes on.
 func purgeWrites(t *testing.T, id uint64, tn keyspace.Tenant, waits int) []logentry.Mutation {
 	t.Helper()
-	span, err := keyspace.ConsumerTenantStateSpan(id, tn)
+	span, err := keyspace.ConsumerTenantStateSpan(ids.ObjectID(id), tn)
 	if err != nil {
 		t.Fatal(err)
 	}
-	age, err := keyspace.ConsumerDLQAgeKey(id, 5, tn)
+	age, err := keyspace.ConsumerDLQAgeKey(ids.ObjectID(id), 5, tn)
 	if err != nil {
 		t.Fatal(err)
 	}
-	seek, err := keyspace.ConsumerSeekKey(id, tn)
+	seek, err := keyspace.ConsumerSeekKey(ids.ObjectID(id), tn)
 	if err != nil {
 		t.Fatal(err)
 	}
 	muts := []logentry.Mutation{
 		logentry.TableDeleteRange{Lower: span.Start, Upper: span.End},
-		logentry.TablePut{Key: keyspace.ConsumerShardMetaKey(id), Value: []byte{}},
+		logentry.TablePut{Key: keyspace.ConsumerShardMetaKey(ids.ObjectID(id)), Value: []byte{}},
 		logentry.TableDelete{Key: age},
 		logentry.TableDelete{Key: seek},
 	}
 	for n := range waits {
-		wait, err := keyspace.ConsumerWaitDueKey(id, int64(n+1), tn)
+		wait, err := keyspace.ConsumerWaitDueKey(ids.ObjectID(id), ids.EpochMicros(int64(n+1)), tn)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -438,19 +439,19 @@ func purgeWrites(t *testing.T, id uint64, tn keyspace.Tenant, waits int) []logen
 	return muts
 }
 
-// purgeOfConsumers makes a history of the Consumers ids whose entry of the
+// purgeOfConsumers makes a history of the Consumers idList whose entry of the
 // PURGE TENANT of the tenant a makes the writes that purgeWrites gives, with
-// waits[i] earliest waiting events for ids[i]. Before it, each Consumer has a
+// waits[i] earliest waiting events for idList[i]. Before it, each Consumer has a
 // key of the tenant in the range of the tenant.
-func purgeOfConsumers(t *testing.T, ids []uint64, waits []int) *consumerHistory {
+func purgeOfConsumers(t *testing.T, idList []uint64, waits []int) *consumerHistory {
 	t.Helper()
 	purge := history.Op{ID: 0, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "a", Steps: []history.Step{{SQL: "PURGE TENANT"}}}, Outcome: history.OK}
 	h := newConsumerHistory(t, purge)
 	tn := tenantOfTest("a")
 	var before, muts []logentry.Mutation
-	for i, id := range ids {
-		h.c.consumers.names[id] = fmt.Sprintf("c%d", id)
-		held, err := keyspace.ConsumerHeldPosKey(id, tn, keyspace.HeldByDLQ, 1)
+	for i, id := range idList {
+		h.c.consumers.names[ids.ObjectID(id)] = fmt.Sprintf("c%d", id)
+		held, err := keyspace.ConsumerHeldPosKey(ids.ObjectID(id), tn, keyspace.HeldByDLQ, 1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -699,7 +700,7 @@ func TestTheChecksOfTheConsumersReportADeliveryAfterTheDLQDeletedTheEvent(t *tes
 	h := keepRules(t)
 	d := h.c.consumers.defs[testConsumer]
 	d.HasDeadLetterMaxAge, d.DeadLetterMaxAge = true, 1e6
-	k, err := keyspace.ConsumerDLQKey(testConsumer, tenantOfTest("a"), h.now, consumerEventID(2))
+	k, err := keyspace.ConsumerDLQKey(testConsumer, tenantOfTest("a"), ids.EpochMicros(h.now), consumerEventID(2))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -730,7 +731,7 @@ func (h *consumerHistory) pendingAt(tn string, n byte, at int64) (logentry.Table
 	h.t.Helper()
 	h.streamEvent(tn, n, "")
 	ev := testEvent(n, "")
-	ev.VisibleAt = at
+	ev.VisibleAt = ids.EpochMicros(at)
 	k, err := keyspace.ConsumerPendingKey(testConsumer, tenantOfTest(tn), keyspace.BandInStream, keyspace.VisibleQueuePos(ev), consumerEventID(n))
 	if err != nil {
 		h.t.Fatal(err)
@@ -746,7 +747,7 @@ func TestTheChecksOfTheConsumersReportAnEventBeforeItsVisibleAt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := keyspace.ConsumerInflight{State: keyspace.StateDelivering, Event: ev, DueAt: h.now + 1e6, AckWaitMicros: 1e6, Token: 11, DeliverCount: 1}
+	f := keyspace.ConsumerInflight{State: keyspace.StateDelivering, Event: ev, DueAt: ids.EpochMicros(h.now + 1e6), AckWaitMicros: 1e6, Token: 11, DeliverCount: 1}
 	h.entry(-1, logentry.TableDelete{Key: put.Key}, logentry.TablePut{Key: k, Value: keyspace.EncodeConsumerInflight(f)})
 	vs := h.violations()
 	expectOnly(t, vs, "EV-5", "before its visible_at")
@@ -884,7 +885,7 @@ func dlqOp(id int, tn, sql string, count uint64) history.Op {
 // which it entered at deadAt.
 func (h *consumerHistory) delDLQ(tn string, n byte, deadAt int64) logentry.TableDelete {
 	h.t.Helper()
-	k, err := keyspace.ConsumerDLQKey(testConsumer, tenantOfTest(tn), deadAt, consumerEventID(n))
+	k, err := keyspace.ConsumerDLQKey(testConsumer, tenantOfTest(tn), ids.EpochMicros(deadAt), consumerEventID(n))
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -897,7 +898,7 @@ func (h *consumerHistory) delDLQ(tn string, n byte, deadAt int64) logentry.Table
 func (h *consumerHistory) redriven(tn string, n byte, at int64, gen, count uint64) logentry.TablePut {
 	h.t.Helper()
 	ev := testEvent(n, "")
-	k, err := keyspace.ConsumerPendingKey(testConsumer, tenantOfTest(tn), keyspace.BandInStream, keyspace.ConsumerQueuePos{QueuedAt: at, EnqueueSeq: ev.Seq}, consumerEventID(n))
+	k, err := keyspace.ConsumerPendingKey(testConsumer, tenantOfTest(tn), keyspace.BandInStream, keyspace.ConsumerQueuePos{QueuedAt: ids.EpochMicros(at), EnqueueSeq: ev.Seq}, consumerEventID(n))
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -951,7 +952,7 @@ func TestTheChecksOfTheConsumersTakeARedriveAndTheDeliveryAfterIt(t *testing.T) 
 	dead := h.now
 	h.now++
 	h.entry(0, h.delDLQ("a", 2, dead), h.redriven("a", 2, h.now, 1, 1))
-	h.entry(-1, h.delRedriven("a", 2, h.now, 1), h.inflightWith("a", 2, keyspace.ConsumerInflight{State: keyspace.StateDelivering, DueAt: h.now + 1e6, Token: 21, DeliverCount: 1, RedriveCount: 1, FromRedrive: true}))
+	h.entry(-1, h.delRedriven("a", 2, h.now, 1), h.inflightWith("a", 2, keyspace.ConsumerInflight{State: keyspace.StateDelivering, DueAt: ids.EpochMicros(h.now + 1e6), Token: 21, DeliverCount: 1, RedriveCount: 1, FromRedrive: true}))
 	d := h.delivered("a", 2, "", 1, 21)
 	d.RedriveCount = 1
 	if vs := h.violations(); len(vs) > 0 {
@@ -970,7 +971,7 @@ func TestTheChecksOfTheConsumersReportADeliveryThatLosesTheRedriveCount(t *testi
 	h := redriveRules(t, dlqOp(0, "a", "REDRIVE FROM dead_letters(c_test)", 1))
 	dead := h.now
 	h.entry(0, h.delDLQ("a", 2, dead), h.redriven("a", 2, h.now, 1, 1))
-	h.entry(-1, h.delRedriven("a", 2, h.now, 1), h.inflightWith("a", 2, keyspace.ConsumerInflight{State: keyspace.StateDelivering, DueAt: h.now + 1e6, Token: 21, DeliverCount: 1, FromRedrive: true}))
+	h.entry(-1, h.delRedriven("a", 2, h.now, 1), h.inflightWith("a", 2, keyspace.ConsumerInflight{State: keyspace.StateDelivering, DueAt: ids.EpochMicros(h.now + 1e6), Token: 21, DeliverCount: 1, FromRedrive: true}))
 	expectOnly(t, h.violations(), "EV-1", "with the redrive_count 0, and the event had 1 while it waited")
 }
 
@@ -1072,7 +1073,7 @@ func TestTheChecksOfTheConsumersReportARedrivenEventDeliveredBeforeAnOlderPlace(
 	h.entry(-1, h.pending("a", 5, ""))
 	dead := h.now
 	h.entry(0, h.delDLQ("a", 2, dead), h.redriven("a", 2, h.now, 1, 1))
-	h.entry(-1, h.delRedriven("a", 2, h.now, 1), h.inflightWith("a", 2, keyspace.ConsumerInflight{State: keyspace.StateDelivering, DueAt: h.now + 1e6, Token: 21, DeliverCount: 1, RedriveCount: 1, FromRedrive: true}))
+	h.entry(-1, h.delRedriven("a", 2, h.now, 1), h.inflightWith("a", 2, keyspace.ConsumerInflight{State: keyspace.StateDelivering, DueAt: ids.EpochMicros(h.now + 1e6), Token: 21, DeliverCount: 1, RedriveCount: 1, FromRedrive: true}))
 	expectOnly(t, h.violations(), "EV-5", "delivers the event e2.0 of the tenant a to the Consumer c_test first, and the older event e5.0 waits")
 }
 
@@ -1121,7 +1122,7 @@ func redriveSeekRules(t *testing.T, count uint64) *consumerHistory {
 	dead := h.now
 	h.now++
 	h.entry(0, h.delDLQ("a", 2, dead), h.redriven("a", 2, h.now, 1, 1))
-	h.entry(-1, h.delRedriven("a", 2, h.now, 1), h.inflightWith("a", 2, keyspace.ConsumerInflight{State: keyspace.StateDelivering, DueAt: h.now + 1e6, Token: 21, DeliverCount: 1, RedriveCount: 1, FromRedrive: true}))
+	h.entry(-1, h.delRedriven("a", 2, h.now, 1), h.inflightWith("a", 2, keyspace.ConsumerInflight{State: keyspace.StateDelivering, DueAt: ids.EpochMicros(h.now + 1e6), Token: 21, DeliverCount: 1, RedriveCount: 1, FromRedrive: true}))
 	span, kerr := keyspace.ConsumerTransientSpan(testConsumer, tenantOfTest("a"))
 	if kerr != nil {
 		t.Fatal(kerr)
@@ -1240,7 +1241,7 @@ func TestTheChecksOfTheConsumersReportARedeliveryThatSkipsADeliverCount(t *testi
 // token, with defers DEFERs, until dueAt.
 func (h *consumerHistory) deferred(tn string, n byte, count, token, defers uint64, dueAt int64) logentry.TablePut {
 	h.t.Helper()
-	return h.inflightWith(tn, n, keyspace.ConsumerInflight{State: keyspace.StateDeferred, DueAt: dueAt, Token: token, DeliverCount: count, DeferCount: defers})
+	return h.inflightWith(tn, n, keyspace.ConsumerInflight{State: keyspace.StateDeferred, DueAt: ids.EpochMicros(dueAt), Token: token, DeliverCount: count, DeferCount: defers})
 }
 
 // A DEFER that commits makes the event wait in the state deferred with one
@@ -1269,7 +1270,7 @@ func TestTheChecksOfTheConsumersFollowADefer(t *testing.T) {
 		{
 			name: "a DEFER that changes the redrive_count",
 			after: func(h *consumerHistory) logentry.TablePut {
-				return h.inflightWith("a", 1, keyspace.ConsumerInflight{State: keyspace.StateDeferred, DueAt: h.now, Token: 11, DeliverCount: 1, DeferCount: 1, RedriveCount: 1})
+				return h.inflightWith("a", 1, keyspace.ConsumerInflight{State: keyspace.StateDeferred, DueAt: ids.EpochMicros(h.now), Token: 11, DeliverCount: 1, DeferCount: 1, RedriveCount: 1})
 			},
 			check: "EV-1", want: "defers the event e1.0 for the Consumer c_test with the deliver_count 1, the redrive_count 1, and 1 DEFERs",
 		},
@@ -1288,14 +1289,14 @@ func TestTheChecksOfTheConsumersFollowADefer(t *testing.T) {
 			name:  "a DEFER and a delivery that keeps the deliver_count",
 			after: func(h *consumerHistory) logentry.TablePut { return h.deferred("a", 1, 1, 11, 1, h.now) },
 			again: func(h *consumerHistory) logentry.TablePut {
-				return h.inflightWith("a", 1, keyspace.ConsumerInflight{State: keyspace.StateDelivering, DueAt: h.now + 1e6, Token: 12, DeliverCount: 1, DeferCount: 1})
+				return h.inflightWith("a", 1, keyspace.ConsumerInflight{State: keyspace.StateDelivering, DueAt: ids.EpochMicros(h.now + 1e6), Token: 12, DeliverCount: 1, DeferCount: 1})
 			},
 		},
 		{
 			name:  "a delivery after a DEFER that counts one more",
 			after: func(h *consumerHistory) logentry.TablePut { return h.deferred("a", 1, 1, 11, 1, h.now) },
 			again: func(h *consumerHistory) logentry.TablePut {
-				return h.inflightWith("a", 1, keyspace.ConsumerInflight{State: keyspace.StateDelivering, DueAt: h.now + 1e6, Token: 12, DeliverCount: 2, DeferCount: 1})
+				return h.inflightWith("a", 1, keyspace.ConsumerInflight{State: keyspace.StateDelivering, DueAt: ids.EpochMicros(h.now + 1e6), Token: 12, DeliverCount: 2, DeferCount: 1})
 			},
 			check: "EV-1", want: "again with the deliver_count 2, the redrive_count 0, and 1 DEFERs, after the delivery 1 in the state 3",
 		},
@@ -1312,7 +1313,7 @@ func TestTheChecksOfTheConsumersFollowADefer(t *testing.T) {
 			}
 			h.settled(h.receiptOf("a", 1, 11), history.SettleDefer)
 			h.entry(-1, h.pending("a", 1, ""))
-			h.entry(-1, h.delPending("a", 1), h.inflightWith("a", 1, keyspace.ConsumerInflight{State: keyspace.StateDelivering, DueAt: h.now + 1e6, Token: 11, DeliverCount: 1, DeferCount: tc.defers}))
+			h.entry(-1, h.delPending("a", 1), h.inflightWith("a", 1, keyspace.ConsumerInflight{State: keyspace.StateDelivering, DueAt: ids.EpochMicros(h.now + 1e6), Token: 11, DeliverCount: 1, DeferCount: tc.defers}))
 			h.entry(-1, tc.after(h))
 			if tc.again != nil {
 				h.entry(-1, tc.again(h))
@@ -1515,7 +1516,7 @@ func TestTheChecksOfTheConsumersTakeTheEventsAfterTheCursorOfABackfillForWaiting
 		if err != nil {
 			t.Fatal(err)
 		}
-		stats := keyspace.ConsumerTenantStats{SeekEpoch: 1, HasSeekBackfill: backfill, SeekBackfillAt: 4, SeekBackfillSeq: 4, SeekBackfillUntil: 10}
+		stats := keyspace.ConsumerTenantStats{SeekEpoch: 1, SeekBackfill: optWhen(backfill, keyspace.ConsumerSeekBackfill{At: 4, Seq: 4, Until: 10})}
 		h.entry(-1, h.pending("a", 1, ""), h.pending("a", 2, ""), h.pending("a", 3, ""), h.pending("b", 5, ""), h.pending("b", 6, ""),
 			logentry.TablePut{Key: k, Value: keyspace.EncodeConsumerTenantStats(stats)})
 		var muts []logentry.Mutation
@@ -1549,7 +1550,7 @@ func (h *consumerHistory) asQueue(size, perTenant, max uint64) {
 func (h *consumerHistory) queueEvent(tn string, n byte, lsn logentry.LSN) {
 	ev := testEvent(n, "")
 	h.c.streams.byID[consumerEventID(n)] = &committedEvent{
-		event:  logentry.StreamEvent{EventID: consumerEventID(n), Seq: ev.Seq, VisibleAt: ev.VisibleAt, HasTenant: tn != "", TenantTypeID: sqlmodel.TenantType, Tenant: tn, Payload: loadEventBytes("t", fmt.Sprintf("e%d.0;", n))},
+		event:  logentry.StreamEvent{EventID: consumerEventID(n), Seq: ev.Seq, VisibleAt: int64(ev.VisibleAt), HasTenant: tn != "", TenantTypeID: sqlmodel.TenantType, Tenant: tn, Payload: loadEventBytes("t", fmt.Sprintf("e%d.0;", n))},
 		stream: logentry.StreamID(testConsumer), lsn: lsn,
 	}
 }
@@ -1781,7 +1782,7 @@ func TestTheChecksOfTheConsumersTakeASettlementOutOfTheStreamAfterASeek(t *testi
 		if err != nil {
 			t.Fatal(err)
 		}
-		f := keyspace.ConsumerInflight{Event: ev, State: keyspace.StateDelivering, DueAt: h.now + 1e6, AckWaitMicros: 1e6, Token: 11, DeliverCount: 1}
+		f := keyspace.ConsumerInflight{Event: ev, State: keyspace.StateDelivering, DueAt: ids.EpochMicros(h.now + 1e6), AckWaitMicros: 1e6, Token: 11, DeliverCount: 1}
 		h.entry(-1, logentry.TablePut{Key: pk, Value: keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: ev})})
 		h.entry(-1, logentry.TableDelete{Key: pk}, logentry.TablePut{Key: ak, Value: keyspace.EncodeConsumerInflight(f)})
 		h.entry(0, h.stats("a", 1))
@@ -2009,7 +2010,7 @@ func TestTheChecksOfTheConsumersTakeTheRedrivenEventsInTheStreamInTheMaxSizeOfTh
 		h.streamEvent("a", 3, "")
 		ev := testEvent(3, "")
 		ev.Size = size
-		k, err := keyspace.ConsumerPendingKey(testConsumer, tenantOfTest("a"), keyspace.BandInStream, keyspace.ConsumerQueuePos{QueuedAt: h.now, EnqueueSeq: 1}, consumerEventID(3))
+		k, err := keyspace.ConsumerPendingKey(testConsumer, tenantOfTest("a"), keyspace.BandInStream, keyspace.ConsumerQueuePos{QueuedAt: ids.EpochMicros(h.now), EnqueueSeq: 1}, consumerEventID(3))
 		if err != nil {
 			t.Fatal(err)
 		}

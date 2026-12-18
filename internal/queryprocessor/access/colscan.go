@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -70,13 +71,13 @@ type Columnar interface {
 	// It returns one comparable value, such as a pointer, for the tenants of
 	// one projection, so that a scan of several tenants reads the files of
 	// a projection once.
-	ColumnarView(tableID uint64, kt keyspace.Tenant) (txn.ColumnarView, error)
+	ColumnarView(tableID ids.ObjectID, kt keyspace.Tenant) (txn.ColumnarView, error)
 	// Written calls fn with each key from lower up to upper that the
 	// transaction wrote, as txn.Tx.Written does.
 	Written(lower, upper []byte, fn func(key []byte, deleted bool) error) (ranged bool, err error)
 	// Projected reports whether the projection of the state holds a file of
 	// the table tableID.
-	Projected(tableID uint64) (bool, error)
+	Projected(tableID ids.ObjectID) (bool, error)
 }
 
 // ColumnarScan says what ScanColumnar reads.
@@ -232,9 +233,9 @@ type colScan struct {
 	uses  []colUse
 	kinds []colpart.Kind
 	late  []bool
-	// ids holds the IDs of the columns whose values the scan reads from the
+	// cols holds the IDs of the columns whose values the scan reads from the
 	// files.
-	ids []uint64
+	cols []ids.ColumnID
 	// kvRows is true when each row of a file comes from the KV Store: the
 	// caller holds whole rows, and the size that the files store can differ
 	// from the size of the row in the state of the catalog.
@@ -275,11 +276,11 @@ func newColScan(tx ReverseTxn, acct *account.Statement, t Table, src catalog.Rea
 			c.uses[pos] = colKey
 			if ok {
 				c.kinds[pos] = k
-				c.ids = append(c.ids, uint64(col.ID))
+				c.cols = append(c.cols, col.ID)
 			}
 		case ok:
 			c.uses[pos], c.kinds[pos] = colVec, k
-			c.ids = append(c.ids, uint64(col.ID))
+			c.cols = append(c.cols, col.ID)
 		case c.late[pos]:
 			c.uses[pos] = colLate
 		default:
@@ -295,8 +296,8 @@ func newColScan(tx ReverseTxn, acct *account.Statement, t Table, src catalog.Rea
 			need(pos)
 		}
 	}
-	slices.Sort(c.ids)
-	c.ids = slices.Compact(c.ids)
+	slices.Sort(c.cols)
+	c.cols = slices.Compact(c.cols)
 	c.cb = ColBatch{scan: c, vecs: make([]*colpart.Vec, len(def.Columns))}
 	return c
 }
@@ -383,13 +384,13 @@ func ScanColumnar(tx ReverseTxn, acct *account.Statement, t Table, r Range, src 
 // overlaps it, so the keys that it wrote do not name its tenants.
 func (c *colScan) tenantsOf(s keyspace.Span) (tenants []keyspace.Tenant, kv bool, err error) {
 	def := c.t.Def
-	id, typeID := uint64(def.ID), def.TenantTypeID()
+	id, typeID := def.ID, def.TenantTypeID()
 	all, err := keyspace.TableRowSpan(id, keyspace.AllTenants())
 	if err != nil {
 		return nil, false, err
 	}
 	if !def.HasTenant() || !bytes.Equal(s.Start, all.Start) {
-		_, kt, _, err := keyspace.DecodeTableRowPrefix(s.Start, typeID)
+		_, kt, _, err := keyspace.DecodeTableRowPrefix(s.Start, ids.TenantTypeID(typeID))
 		return []keyspace.Tenant{kt}, false, err
 	}
 	type keyed struct {
@@ -410,7 +411,7 @@ func (c *colScan) tenantsOf(s keyspace.Span) (tenants []keyspace.Tenant, kv bool
 		return nil, false, err
 	}
 	err = c.tx.LookupRange(counters.Start, counters.End, func(key, _ []byte) error {
-		_, kt, err := keyspace.DecodeRowIdCounterKey(key, typeID)
+		_, kt, err := keyspace.DecodeRowIdCounterKey(key, ids.TenantTypeID(typeID))
 		if err != nil {
 			return err
 		}
@@ -423,7 +424,7 @@ func (c *colScan) tenantsOf(s keyspace.Span) (tenants []keyspace.Tenant, kv bool
 		if deleted {
 			return nil
 		}
-		_, kt, _, err := keyspace.DecodeTableRowPrefix(key, typeID)
+		_, kt, _, err := keyspace.DecodeTableRowPrefix(key, ids.TenantTypeID(typeID))
 		if err != nil {
 			return err
 		}
@@ -465,7 +466,7 @@ var errNoProjection = errors.New("the tenant has no projection that the scan rea
 // openTenant returns what the scan reads of the tenant kt from the
 // projection, or errNoProjection when it reads the KV Store alone.
 func (c *colScan) openTenant(kt keyspace.Tenant) (*colTenant, error) {
-	id := uint64(c.t.Def.ID)
+	id := c.t.Def.ID
 	view, err := c.col.ColumnarView(id, kt)
 	if err != nil {
 		return nil, err
@@ -519,7 +520,7 @@ func HasRows(tx ReverseTxn, t Table) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	span, err := keyspace.RowIdMapSpan(uint64(t.Def.ID), kt.Scope())
+	span, err := keyspace.RowIdMapSpan(t.Def.ID, kt.Scope())
 	if err != nil {
 		return false, err
 	}
@@ -583,11 +584,11 @@ func (c *colScan) tenant(kt keyspace.Tenant, fn func(row Row, size int) (bool, e
 		return more, loopErr
 	}
 	// The rows of the hot tail, and the rows that the transaction inserted.
-	lower, err := keyspace.RowIdMapKey(uint64(c.t.Def.ID), kt, ct.sealed+1)
+	lower, err := keyspace.RowIdMapKey(c.t.Def.ID, kt, ids.RowID(ct.sealed+1))
 	if err != nil {
 		return false, err
 	}
-	maps, err := keyspace.RowIdMapSpan(uint64(c.t.Def.ID), kt.Scope())
+	maps, err := keyspace.RowIdMapSpan(c.t.Def.ID, kt.Scope())
 	if err != nil {
 		return false, err
 	}
@@ -638,7 +639,7 @@ func (c *colScan) tenant(kt keyspace.Tenant, fn func(row Row, size int) (bool, e
 // kvTenant reads the rows of the tenant kt from the KV Store, through the
 // writes of the transaction, without a record of a read.
 func (c *colScan) kvTenant(kt keyspace.Tenant, fn func(row Row, size int) (bool, error)) (bool, error) {
-	span, err := keyspace.TableRowSpan(uint64(c.t.Def.ID), kt.Scope())
+	span, err := keyspace.TableRowSpan(c.t.Def.ID, kt.Scope())
 	if err != nil {
 		return false, err
 	}
@@ -676,7 +677,7 @@ func (c *colScan) kvRow(key, value []byte, fn func(row Row, size int) (bool, err
 // state of the transaction, without a record of a read, and calls fn with
 // it. The row is gone when the row_id_map has no key of r.
 func (c *colScan) mapped(ct *colTenant, r uint64, fn func(row Row, size int) (bool, error)) (bool, error) {
-	mapKey, err := keyspace.RowIdMapKey(uint64(c.t.Def.ID), ct.kt, r)
+	mapKey, err := keyspace.RowIdMapKey(c.t.Def.ID, ct.kt, ids.RowID(r))
 	if err != nil {
 		return false, err
 	}
@@ -726,7 +727,7 @@ func (c *colScan) groups(ct *colTenant) ([]colGroup, error) {
 	var out []colGroup
 	for ; ix.next < len(ix.spans) && at(ix.next) == 0; ix.next++ {
 		g := ix.spans[ix.next]
-		if max(g.sp.MinRowID, ct.purgedUpTo+1) > min(g.sp.MaxRowID, ct.sealed) {
+		if max(uint64(g.sp.MinRowID), ct.purgedUpTo+1) > min(uint64(g.sp.MaxRowID), ct.sealed) {
 			continue
 		}
 		out = append(out, g)
@@ -740,7 +741,7 @@ func (c *colScan) indexOf(view txn.ColumnarView) (*spanIndex, error) {
 	if ix := c.index[view]; ix != nil {
 		return ix, nil
 	}
-	proj := view.TableProjection(uint64(c.t.Def.ID))
+	proj := view.TableProjection(c.t.Def.ID)
 	if f, ok := proj.(txn.FailedProjection); ok {
 		return nil, f.Err
 	}
@@ -791,7 +792,7 @@ func (c *colScan) parts(ct *colTenant, fn func(b *colpart.ColBatch) (bool, error
 		end := int(g.sp.StartRow + g.sp.RowCount)
 		for start := int(g.sp.StartRow); start < end; start += colpart.MaxBatchRows {
 			n := min(colpart.MaxBatchRows, end-start)
-			if err := reader.Read(&c.batch, start, n, c.ids, colpart.SysAll); err != nil {
+			if err := reader.Read(&c.batch, start, n, c.cols, colpart.SysAll); err != nil {
 				return err
 			}
 			more, err := fn(&c.batch)
@@ -806,11 +807,11 @@ func (c *colScan) parts(ct *colTenant, fn func(b *colpart.ColBatch) (bool, error
 // pruned reports whether a zone of the scan skips the Row Group rg of p.
 func (c *colScan) pruned(p colpart.PartView, rg int) bool {
 	for _, z := range c.opts.Zones {
-		zm, ok := p.ZoneMap(rg, uint64(c.t.Def.Columns[z.Pos].ID))
+		zm, ok := p.ZoneMap(rg, c.t.Def.Columns[z.Pos].ID)
 		switch {
 		case !ok, z.NoNulls && zm.NullCount > 0:
 			continue
-		case !zm.HasMinMax:
+		case !zm.MinMax.IsSome():
 			return true
 		case outside(zm, z) && !slices.ContainsFunc(z.Also, func(a ZoneBound) bool { return !outside(zm, a) }):
 			return true
@@ -822,8 +823,9 @@ func (c *colScan) pruned(p colpart.PartView, rg int) bool {
 // outside reports whether the values of the ZoneMap zm are all out of the
 // bound of z, without Also.
 func outside(zm colpart.ZoneMap, z ZoneBound) bool {
-	return z.Lo != nil && (bytes.Compare(zm.Max, z.Lo) < 0 || !z.LoIncl && bytes.Equal(zm.Max, z.Lo)) ||
-		z.Hi != nil && (bytes.Compare(zm.Min, z.Hi) > 0 || !z.HiIncl && bytes.Compare(zm.Min, z.Hi) >= 0)
+	r, _ := zm.MinMax.Get()
+	return z.Lo != nil && (bytes.Compare(r.Max, z.Lo) < 0 || !z.LoIncl && bytes.Equal(r.Max, z.Lo)) ||
+		z.Hi != nil && (bytes.Compare(r.Min, z.Hi) > 0 || !z.HiIncl && bytes.Compare(r.Min, z.Hi) >= 0)
 }
 
 // deliver passes the rows of Sel of the batch b of the tenant of ct: to the
@@ -866,7 +868,7 @@ func (cb *ColBatch) bind(ct *colTenant, b *colpart.ColBatch) {
 		if c.kinds[pos] == colpart.KindInvalid {
 			continue
 		}
-		id := uint64(c.t.Def.Columns[pos].ID)
+		id := c.t.Def.Columns[pos].ID
 		for _, v := range b.Cols {
 			if v.ID == id {
 				if cb.fits(pos, v) {
@@ -961,7 +963,7 @@ func (cb *ColBatch) value(pos, i int) (types.Value, bool, error) {
 	col := c.t.Def.Columns[pos]
 	v := cb.vecs[pos]
 	if v == nil {
-		id := uint64(col.ID)
+		id := col.ID
 		if slices.ContainsFunc(cb.Cols, func(v *colpart.Vec) bool { return v.ID == id && v.Kind == colpart.KindInvalid }) && col.HasOriginDefault && c.d.origins != nil {
 			return c.d.origins[pos], true, nil
 		}
@@ -1112,7 +1114,7 @@ func scanBitmapColumnar(tx ReverseTxn, acct *account.Statement, t Table, kt keys
 		return loopErr
 	}
 	// The other candidates, in one pass over the rows of the tenant.
-	span, err := keyspace.TableRowSpan(uint64(t.Def.ID), kt.Scope())
+	span, err := keyspace.TableRowSpan(t.Def.ID, kt.Scope())
 	if err != nil {
 		return err
 	}
@@ -1153,7 +1155,7 @@ func scanBitmapColumnar(tx ReverseTxn, acct *account.Statement, t Table, kt keys
 // tenant kt that are not sealed: the rows of the hot tail and the marked
 // rows. ct is nil for a tenant whose files the scan does not read.
 func (c *colScan) wide(ct *colTenant, kt keyspace.Tenant, bm *bitmap.RoaringBitmap) (bool, error) {
-	counter, err := keyspace.RowIdCounterKey(uint64(c.t.Def.ID), kt)
+	counter, err := keyspace.RowIdCounterKey(c.t.Def.ID, kt)
 	if err != nil {
 		return false, err
 	}
@@ -1192,7 +1194,7 @@ func (c *colScan) wide(ct *colTenant, kt keyspace.Tenant, bm *bitmap.RoaringBitm
 // whose key is key: the key of its row_id_map and its key, as a scan of the
 // candidates of a bitmap reads them.
 func (c *colScan) recordRow(kt keyspace.Tenant, r uint64, key []byte) error {
-	mapKey, err := keyspace.RowIdMapKey(uint64(c.t.Def.ID), kt, r)
+	mapKey, err := keyspace.RowIdMapKey(c.t.Def.ID, kt, ids.RowID(r))
 	if err != nil {
 		return err
 	}
@@ -1263,9 +1265,9 @@ func (cur *colCursor) seek(r uint64) (i int, ok bool, err error) {
 			i, ok := slices.BinarySearch(b.RowIDs[:b.Len], r)
 			return i, ok, nil
 		}
-		if cur.reader != nil && cur.next < int(cur.sp.StartRow+cur.sp.RowCount) && cur.sp.MaxRowID >= r {
+		if cur.reader != nil && cur.next < int(cur.sp.StartRow+cur.sp.RowCount) && uint64(cur.sp.MaxRowID) >= r {
 			n := min(colpart.MaxBatchRows, int(cur.sp.StartRow+cur.sp.RowCount)-cur.next)
-			if err := cur.reader.Read(b, cur.next, n, c.ids, colpart.SysAll); err != nil {
+			if err := cur.reader.Read(b, cur.next, n, c.cols, colpart.SysAll); err != nil {
 				return 0, false, err
 			}
 			cur.next += n
@@ -1293,11 +1295,11 @@ func (cur *colCursor) seek(r uint64) (i int, ok bool, err error) {
 func (cur *colCursor) advance(r uint64) bool {
 	for cur.gi+1 < len(cur.groups) {
 		g := cur.groups[cur.gi+1]
-		if g.sp.MaxRowID < r {
+		if uint64(g.sp.MaxRowID) < r {
 			cur.gi++
 			continue
 		}
-		if g.sp.MinRowID > r {
+		if uint64(g.sp.MinRowID) > r {
 			// The Row Groups after this one hold later Row IDs: r is in no
 			// file. Stay before the Row Group for the next candidate.
 			return false

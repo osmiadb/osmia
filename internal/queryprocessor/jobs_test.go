@@ -6,6 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -142,16 +143,16 @@ func TestStartJobGoesToOneShardByItsFirstKeywordsAndTenant(t *testing.T) {
 		name   string
 		tn     tenant.Key
 		sql    string
-		shards []string
+		shards []ids.ShardID
 	}{
 		{"ALTER TABLE", tenant.Key{}, "START JOB ALTER TABLE jt ADD INDEX (tn)", nil},
 		{"CROSS TENANT", tenant.Key{}, "START JOB CROSS TENANT DELETE FROM jt", nil},
-		{"one tenant", tn, "START JOB DELETE FROM jt", []string{"shard_2"}},
-		{"no tenant", tenant.Key{}, "START JOB DELETE FROM g", []string{shardmap.GlobalID}},
+		{"one tenant", tn, "START JOB DELETE FROM jt", []ids.ShardID{"shard_2"}},
+		{"no tenant", tenant.Key{}, "START JOB DELETE FROM g", []ids.ShardID{shardmap.GlobalID}},
 	} {
 		e.router.catchUpCalls = nil
 		wantReason(t, "StartJob of "+c.name, e.query.StartJob(t.Context(), c.tn, fencetoken.Digest{}, c.sql, nil), reasons.Unimplemented)
-		var got []string
+		var got []ids.ShardID
 		for _, call := range e.router.catchUpCalls {
 			got = append(got, call.shardIDs...)
 		}

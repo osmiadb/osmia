@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -26,6 +27,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/journal/mem"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
@@ -53,7 +55,7 @@ type instrumentedShard struct {
 	stopped     atomic.Bool
 }
 
-func (s *instrumentedShard) ID() string            { return s.id }
+func (s *instrumentedShard) ID() ids.ShardID       { return ids.ShardID(s.id) }
 func (s *instrumentedShard) Storage() Storage      { return instrumentedStorage{s: s} }
 func (s *instrumentedShard) Journal() Journal      { return s.log }
 func (s *instrumentedShard) LeaderTime() time.Time { return s.clock.Now() }
@@ -160,14 +162,14 @@ func (c *instrumentedCursor) Close() error { return c.c.Close() }
 
 type catchUpCall struct {
 	minVersion logentry.LSN
-	shardIDs   []string
+	shardIDs   []ids.ShardID
 }
 
 type multiRouter struct {
 	meta         *instrumentedShard
 	global       *instrumentedShard
 	dataShards   []*instrumentedShard
-	byID         map[string]*instrumentedShard
+	byID         map[ids.ShardID]*instrumentedShard
 	placement    shardmap.Map
 	catchUpErr   error
 	catchUpCalls []catchUpCall
@@ -191,7 +193,7 @@ func (r *multiRouter) DataShards() []Shard {
 }
 
 func (r *multiRouter) ShardForTenant(typeID uint64, tenantID string) (Shard, error) {
-	id := r.placement.ShardForTenant(typeID, tenantID)
+	id := r.placement.ShardForTenant(ids.TenantTypeID(typeID), tenantID)
 	sh, ok := r.byID[id]
 	if !ok {
 		return nil, fmt.Errorf("unknown shard %q for tenant %q", id, tenantID)
@@ -216,7 +218,7 @@ func (r *multiRouter) MetaCatalogVersion(ctx context.Context) (logentry.LSN, err
 	return v.CatalogVersion(), nil
 }
 
-func (r *multiRouter) CatchUpCatalog(ctx context.Context, minVersion logentry.LSN, shardIDs ...string) error {
+func (r *multiRouter) CatchUpCatalog(ctx context.Context, minVersion logentry.LSN, shardIDs ...ids.ShardID) error {
 	r.catchUpCalls = append(r.catchUpCalls, catchUpCall{minVersion: minVersion, shardIDs: slices.Clone(shardIDs)})
 	if r.onCatchUp != nil {
 		if err := r.onCatchUp(ctx); err != nil {
@@ -290,7 +292,7 @@ func openShardNode(t testing.TB, id string, clk clock.Clock, m testMetrics, cata
 		Clock:      clk,
 		LeaderTime: views.LeaderTime(),
 		Floor:      log.CommittedLSN(),
-		ObjectIDs:  highest,
+		ObjectIDs:  uint64(highest),
 		Metrics:    m,
 		ReadChunk:  ReadChunk(state),
 		ReadState:  stateReader(state),
@@ -339,17 +341,17 @@ func newMultiEnvClocks(t testing.TB, clocks map[string]clock.Clock) *multiEnv {
 	m := newRecordedMetrics()
 	catalogs := catalog.NewVersions()
 
-	meta := openShardNode(t, shardmap.MetaID, clk, nil, catalogs)
-	global := openShardNode(t, shardmap.GlobalID, clockOf(shardmap.GlobalID), nil, nil)
+	meta := openShardNode(t, string(shardmap.MetaID), clk, nil, catalogs)
+	global := openShardNode(t, string(shardmap.GlobalID), clockOf(string(shardmap.GlobalID)), nil, nil)
 	dataIDs := shardmap.DefaultDataShardIDs()
 	dataShards := make([]*instrumentedShard, len(dataIDs))
-	byID := map[string]*instrumentedShard{
-		shardmap.MetaID:   meta,
-		shardmap.GlobalID: global,
+	byID := map[ids.ShardID]*instrumentedShard{
+		ids.ShardID(string(shardmap.MetaID)):   meta,
+		ids.ShardID(string(shardmap.GlobalID)): global,
 	}
 	allShards := []*instrumentedShard{meta, global}
 	for i, id := range dataIDs {
-		sh := openShardNode(t, id, clockOf(id), nil, nil)
+		sh := openShardNode(t, string(id), clockOf(string(id)), nil, nil)
 		dataShards[i] = sh
 		byID[id] = sh
 		allShards = append(allShards, sh)
@@ -430,12 +432,12 @@ func (e *multiEnv) ddl(steps ...Step) {
 	for _, s := range e.shards[1:] {
 		<-s.machine.Views().Wait(s.log.CommittedLSN())
 		ans, err := s.adj.Commit(e.t.Context(), commitrequest.Request{
-			Snapshot:       s.log.CommittedLSN(),
-			Writes:         writes,
-			Mutations:      ent.Mutations,
-			Catalog:        s.machine.CatalogVersion(),
-			ChangesCatalog: true,
-			CatalogVersion: metaLSN,
+			Snapshot:             s.log.CommittedLSN(),
+			Writes:               writes,
+			Mutations:            ent.Mutations,
+			BaseCatalogVersion:   ids.CatalogVersion(s.machine.CatalogVersion()),
+			ChangesCatalog:       true,
+			TargetCatalogVersion: opt.Some(ids.CatalogVersion(metaLSN)),
 		})
 		if err != nil || ans.Kind != commitrequest.Committed {
 			e.t.Fatalf("shard %s sync DDL %d = (%+v, %v)", s.id, metaLSN, ans, err)
@@ -479,13 +481,13 @@ func (e *multiEnv) execTenant(tnStr string, steps ...Step) {
 
 // tenantsAcrossAllDataShards picks countPerShard distinct tenant IDs mapped to
 // each of the 8 Data Shards in placement, as tenants of the tenant type typeID.
-func tenantsAcrossAllDataShards(placement shardmap.Map, typeID uint64, countPerShard int) map[string][]string {
-	got := map[string][]string{}
+func tenantsAcrossAllDataShards(placement shardmap.Map, typeID uint64, countPerShard int) map[ids.ShardID][]string {
+	got := map[ids.ShardID][]string{}
 	need := shardmap.DefaultDataShards * countPerShard
 	have := 0
 	for i := 0; have < need; i++ {
 		id := fmt.Sprintf("tn_%04d", i)
-		sid := placement.ShardForTenant(typeID, id)
+		sid := placement.ShardForTenant(ids.TenantTypeID(typeID), id)
 		if len(got[sid]) < countPerShard {
 			got[sid] = append(got[sid], id)
 			have++
@@ -540,7 +542,7 @@ func TestMultiViewEquivalence(t *testing.T) {
 	}
 	// Pin one tenant explicitly to shard_3 to verify pinned ShardMap routing.
 	pinnedTenant := "pinned_vip"
-	e.router.placement.Pins = map[shardmap.Tenant]string{{TypeID: tkStringID(t, e.query), ID: pinnedTenant}: "shard_3"}
+	e.router.placement.Pins = map[shardmap.Tenant]ids.ShardID{{TypeID: ids.TenantTypeID(tkStringID(t, e.query)), ID: pinnedTenant}: "shard_3"}
 	allTenants = append(allTenants, pinnedTenant)
 
 	for i, tn := range allTenants {
@@ -623,7 +625,7 @@ func TestMultiViewEquivalence(t *testing.T) {
 		t.Errorf("shard_2 scansCalled = %d, want 4 (1 read of the fence of targetTn + 1 table scan + 2 O(1) REF hops)", got)
 	}
 	for _, sid := range []string{"shard_1", "shard_3", "shard_4", "shard_5", "shard_6", "shard_7", "shard_8"} {
-		if got := e.router.byID[sid].scansCalled.Load(); got != 0 {
+		if got := e.router.byID[ids.ShardID(sid)].scansCalled.Load(); got != 0 {
 			t.Errorf("%s scansCalled = %d, want 0: u.tn = $p2 reads the rows of targetTn alone, and the REF hops read its shard", sid, got)
 		}
 	}
@@ -808,7 +810,7 @@ func TestAnExplainOpensNoDataShard(t *testing.T) {
 	}
 }
 
-func populateMultiItems(e *multiEnv, rowsPerShard int) map[string][]string {
+func populateMultiItems(e *multiEnv, rowsPerShard int) map[ids.ShardID][]string {
 	e.t.Helper()
 	e.ddl(step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), step("CREATE TABLE items (tn tk_string, id INT64, body STRING, PRIMARY KEY (id)) TENANT KEY (tn)"))
 	byShard := tenantsAcrossAllDataShards(e.router.placement, tkStringID(e.t, e.query), 1)
@@ -1052,8 +1054,8 @@ func TestMultiViewMetricsAndInFlightSlots(t *testing.T) {
 		t.Errorf("shard_0 inFlight during TENANT KEY query = %d, want 0", obs.seenGlobal)
 	}
 	for _, sid := range shardmap.DefaultDataShardIDs() {
-		if obs.seenData[sid] != 1 {
-			t.Errorf("%s inFlight during TENANT KEY query = %d, want 1", sid, obs.seenData[sid])
+		if obs.seenData[string(sid)] != 1 {
+			t.Errorf("%s inFlight during TENANT KEY query = %d, want 1", sid, obs.seenData[string(sid)])
 		}
 	}
 	// After query ends, every shard and top-level counter returns to 0.
@@ -1151,7 +1153,7 @@ func TestCatalogCatchUpHookAndExecuteCatalogTxMeta(t *testing.T) {
 	if _, err := runQueryResult(ctx, e.query, tenant.Key{}, "SELECT id FROM t1"); err != nil {
 		t.Fatalf("Query with minCatalogVersion: %v", err)
 	}
-	if len(e.router.catchUpCalls) != 1 || e.router.catchUpCalls[0].minVersion != logentry.LSN(v1) || !slices.Equal(e.router.catchUpCalls[0].shardIDs, []string{shardmap.GlobalID}) {
+	if len(e.router.catchUpCalls) != 1 || e.router.catchUpCalls[0].minVersion != logentry.LSN(v1) || !slices.Equal(e.router.catchUpCalls[0].shardIDs, []ids.ShardID{shardmap.GlobalID}) {
 		t.Errorf("catchUpCalls = %+v, want [{%d [%s]}]", e.router.catchUpCalls, v1, shardmap.GlobalID)
 	}
 
@@ -1315,10 +1317,10 @@ func newRouting(t *testing.T) *routing {
 func (r *routing) put(t *testing.T, sh *instrumentedShard, key, val []byte) {
 	t.Helper()
 	ans, err := sh.adj.Commit(t.Context(), commitrequest.Request{
-		Snapshot:  sh.log.CommittedLSN(),
-		Catalog:   r.catalog,
-		Writes:    []commitrequest.Range{commitrequest.Point(key)},
-		Mutations: []logentry.Mutation{logentry.TablePut{Key: key, Value: val}},
+		Snapshot:           sh.log.CommittedLSN(),
+		BaseCatalogVersion: ids.CatalogVersion(r.catalog),
+		Writes:             []commitrequest.Range{commitrequest.Point(key)},
+		Mutations:          []logentry.Mutation{logentry.TablePut{Key: key, Value: val}},
 	})
 	if err != nil || ans.Kind != commitrequest.Committed {
 		t.Fatalf("put on %s = %+v, %v", sh.id, ans, err)
@@ -1349,11 +1351,11 @@ func (r *routing) multiView(t *testing.T) *MultiView {
 		meta:      metaSnap,
 		global:    globalSnap,
 		shared:    globalSnap,
-		byID:      map[string]*shardSnap{metaSnap.id: metaSnap, globalSnap.id: globalSnap},
+		byID:      map[ids.ShardID]*shardSnap{metaSnap.id: metaSnap, globalSnap.id: globalSnap},
 		all:       []*shardSnap{metaSnap, globalSnap},
 		catalog:   e.catalogs.Take(metaSnap.view.CatalogVersion()),
 		catalogs:  e.catalogs,
-		tableType: map[catalog.ObjectID]uint64{},
+		tableType: map[catalog.ObjectID]ids.TenantTypeID{},
 	}
 	for _, ds := range e.router.DataShards() {
 		sn, err := openShardSnapshot(t.Context(), ds)
@@ -1380,11 +1382,11 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 	e, sharedID, tenantID, tA, tB, shA, shB := r.e, r.sharedID, r.tenantID, r.tA, r.tB, r.shA, r.shB
 
 	// Seed shared_tbl RowIdCounter and RowIdMap on Shard 0.
-	sharedCtrKey, err := keyspace.RowIdCounterKey(sharedID, keyspace.NoTenant())
+	sharedCtrKey, err := keyspace.RowIdCounterKey(ids.ObjectID(sharedID), keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
-	sharedMapKey, err := keyspace.RowIdMapKey(sharedID, keyspace.NoTenant(), 1)
+	sharedMapKey, err := keyspace.RowIdMapKey(ids.ObjectID(sharedID), keyspace.NoTenant(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1392,15 +1394,15 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 	r.put(t, e.router.global, sharedMapKey, []byte("pk-shared-1"))
 
 	// Seed tenant_tbl RowIdCounter and RowIdMap on each tenant's owning Data Shard.
-	tACtrKey, err := keyspace.RowIdCounterKey(tenantID, keyspace.ForTenant(r.typeID, tA))
+	tACtrKey, err := keyspace.RowIdCounterKey(ids.ObjectID(tenantID), keyspace.ForTenant(ids.TenantTypeID(r.typeID), tA))
 	if err != nil {
 		t.Fatal(err)
 	}
-	tAMap1, err := keyspace.RowIdMapKey(tenantID, keyspace.ForTenant(r.typeID, tA), 1)
+	tAMap1, err := keyspace.RowIdMapKey(ids.ObjectID(tenantID), keyspace.ForTenant(ids.TenantTypeID(r.typeID), tA), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tAMap2, err := keyspace.RowIdMapKey(tenantID, keyspace.ForTenant(r.typeID, tA), 2)
+	tAMap2, err := keyspace.RowIdMapKey(ids.ObjectID(tenantID), keyspace.ForTenant(ids.TenantTypeID(r.typeID), tA), 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1408,11 +1410,11 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 	r.put(t, shA, tAMap1, []byte("pk-a-1"))
 	r.put(t, shA, tAMap2, []byte("pk-a-2"))
 
-	tBCtrKey, err := keyspace.RowIdCounterKey(tenantID, keyspace.ForTenant(r.typeID, tB))
+	tBCtrKey, err := keyspace.RowIdCounterKey(ids.ObjectID(tenantID), keyspace.ForTenant(ids.TenantTypeID(r.typeID), tB))
 	if err != nil {
 		t.Fatal(err)
 	}
-	tBMap1, err := keyspace.RowIdMapKey(tenantID, keyspace.ForTenant(r.typeID, tB), 1)
+	tBMap1, err := keyspace.RowIdMapKey(ids.ObjectID(tenantID), keyspace.ForTenant(ids.TenantTypeID(r.typeID), tB), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1456,7 +1458,7 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 	}
 	for _, ds := range e.router.dataShards {
 		want := int64(0)
-		if ds.id == shA.ID() {
+		if ids.ShardID(ds.id) == shA.ID() {
 			want = 2
 		}
 		if ds.getsCalled.Load() != want {
@@ -1465,15 +1467,15 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 	}
 
 	// 3. Tenant-scoped RowIdCounterSpan, RowIdMapSpan, and RowIdMap sub-range route in O(1) to shA only.
-	tACtrSpan, err := keyspace.RowIdCounterSpan(tenantID, keyspace.ForTenant(r.typeID, tA).Scope())
+	tACtrSpan, err := keyspace.RowIdCounterSpan(ids.ObjectID(tenantID), keyspace.ForTenant(ids.TenantTypeID(r.typeID), tA).Scope())
 	if err != nil {
 		t.Fatal(err)
 	}
-	tAMapSpan, err := keyspace.RowIdMapSpan(tenantID, keyspace.ForTenant(r.typeID, tA).Scope())
+	tAMapSpan, err := keyspace.RowIdMapSpan(ids.ObjectID(tenantID), keyspace.ForTenant(ids.TenantTypeID(r.typeID), tA).Scope())
 	if err != nil {
 		t.Fatal(err)
 	}
-	tAMap3, err := keyspace.RowIdMapKey(tenantID, keyspace.ForTenant(r.typeID, tA), 3)
+	tAMap3, err := keyspace.RowIdMapKey(ids.ObjectID(tenantID), keyspace.ForTenant(ids.TenantTypeID(r.typeID), tA), 3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1500,7 +1502,7 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 		}
 		for _, ds := range e.router.dataShards {
 			wantScans := int64(0)
-			if ds.id == shA.ID() {
+			if ids.ShardID(ds.id) == shA.ID() {
 				wantScans = 1
 			}
 			if ds.scansCalled.Load() != wantScans {
@@ -1510,7 +1512,7 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 	}
 
 	// 4. Cross-tenant RowIdMapGroupSpan scatters across Data Shards and collects both tenants.
-	groupSpan := keyspace.RowIdMapGroupSpan(tenantID)
+	groupSpan := keyspace.RowIdMapGroupSpan(ids.ObjectID(tenantID))
 	var vals []string
 	if err := mv.Scan(nil, groupSpan.Start, groupSpan.End, func(_, v []byte) error {
 		vals = append(vals, string(v))
@@ -1530,7 +1532,7 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 // and not Shard 0. A key of a fence with no tenant has no shard.
 func TestMultiViewRoutesTheFencesOfTheTenants(t *testing.T) {
 	r := newRouting(t)
-	a, b := keyspace.ForTenant(r.typeID, r.tA), keyspace.ForTenant(r.typeID, r.tB)
+	a, b := keyspace.ForTenant(ids.TenantTypeID(r.typeID), r.tA), keyspace.ForTenant(ids.TenantTypeID(r.typeID), r.tB)
 	key := func(tn keyspace.Tenant) []byte {
 		k, err := keyspace.TenantFenceKey(tn)
 		if err != nil {
@@ -1590,7 +1592,7 @@ func TestMultiViewRoutesTheFencesOfTheTenants(t *testing.T) {
 		}
 	}
 
-	typeSpan, err := keyspace.TenantFenceTypeSpan(r.typeID)
+	typeSpan, err := keyspace.TenantFenceTypeSpan(ids.TenantTypeID(r.typeID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1632,15 +1634,15 @@ func TestMultiViewRoutesTheFencesOfTheTenants(t *testing.T) {
 func TestMultiViewReadsTheCountersOfATableWithoutTenantOnTheGlobalShard(t *testing.T) {
 	r := newRouting(t)
 	none := keyspace.NoTenant()
-	auto, err := keyspace.AutoIncrementKey(r.sharedID, 1, none)
+	auto, err := keyspace.AutoIncrementKey(ids.ObjectID(r.sharedID), 1, none)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rowID, err := keyspace.RowIdCounterKey(r.sharedID, none)
+	rowID, err := keyspace.RowIdCounterKey(ids.ObjectID(r.sharedID), none)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rowMap, err := keyspace.RowIdMapKey(r.sharedID, none, 1)
+	rowMap, err := keyspace.RowIdMapKey(ids.ObjectID(r.sharedID), none, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1652,7 +1654,7 @@ func TestMultiViewReadsTheCountersOfATableWithoutTenantOnTheGlobalShard(t *testi
 	r.put(t, projection, rowMap, []byte("row-map"))
 	mv := r.multiView(t)
 	for _, sn := range mv.dataShards {
-		if sn.id == projection.id {
+		if sn.id == ids.ShardID(projection.id) {
 			mv.shared = sn
 		}
 	}
@@ -1672,11 +1674,11 @@ func TestMultiViewReadsTheCountersOfATableWithoutTenantOnTheGlobalShard(t *testi
 			t.Fatalf("Get(%x) did not read shard %s", tc.key, tc.on.id)
 		}
 	}
-	autoSpan, err := keyspace.AutoIncrementSpan(r.sharedID, 1, none.Scope())
+	autoSpan, err := keyspace.AutoIncrementSpan(ids.ObjectID(r.sharedID), 1, none.Scope())
 	if err != nil {
 		t.Fatal(err)
 	}
-	rowIDSpan, err := keyspace.RowIdCounterSpan(r.sharedID, none.Scope())
+	rowIDSpan, err := keyspace.RowIdCounterSpan(ids.ObjectID(r.sharedID), none.Scope())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1725,7 +1727,7 @@ func TestMultiViewRoutesStreamKeys(t *testing.T) {
 		return s
 	}
 	const stream = 40
-	a, b, none := keyspace.ForTenant(r.typeID, r.tA), keyspace.ForTenant(r.typeID, r.tB), keyspace.NoTenant()
+	a, b, none := keyspace.ForTenant(ids.TenantTypeID(r.typeID), r.tA), keyspace.ForTenant(ids.TenantTypeID(r.typeID), r.tB), keyspace.NoTenant()
 	global := r.e.router.global
 	seqA, timeA, statsA := key(keyspace.StreamBySeqKey(stream, a, 1)), key(keyspace.StreamByEmittedAtKey(stream, a, 5, 1)), key(keyspace.StreamTenantStatsKey(stream, a))
 	seqB := key(keyspace.StreamBySeqKey(stream, b, 2))
@@ -1939,7 +1941,7 @@ func (e *multiEnv) seedDLQEvents(streamName, consumerName string, tnStr string, 
 			e.t.Fatal(err)
 		}
 		typeID = tn.TypeID()
-		kt = keyspace.ForTenant(typeID, tnStr)
+		kt = keyspace.ForTenant(ids.TenantTypeID(typeID), tnStr)
 		sh, err := e.router.ShardForTenant(typeID, tnStr)
 		if err != nil {
 			e.t.Fatal(err)
@@ -1970,7 +1972,7 @@ func (e *multiEnv) seedDLQEvents(streamName, consumerName string, tnStr string, 
 		if err != nil {
 			e.t.Fatal(err)
 		}
-		seqSpan, err := keyspace.StreamBySeqSpan(uint64(sID), kt)
+		seqSpan, err := keyspace.StreamBySeqSpan(sID, kt)
 		if err != nil {
 			_ = sv.Close()
 			e.t.Fatal(err)
@@ -2019,20 +2021,20 @@ func (e *multiEnv) seedDLQEvents(streamName, consumerName string, tnStr string, 
 				Event: keyspace.ConsumerEvent{
 					StreamEventRef: refs[i].ref,
 					Seq:            seq,
-					EmittedAt:      at - 500,
-					VisibleAt:      at - 500,
+					EmittedAt:      ids.EpochMicros(at - 500),
+					VisibleAt:      ids.EpochMicros(at - 500),
 				},
 				Reason:       keyspace.DeadLetterTerm,
 				DeliverCount: 1,
 			}
-			dlqKey, err := keyspace.ConsumerDLQKey(uint64(cID), kt, at, evID)
+			dlqKey, err := keyspace.ConsumerDLQKey(cID, kt, ids.EpochMicros(at), evID)
 			if err != nil {
 				e.t.Fatal(err)
 			}
 			muts = append(muts, logentry.TablePut{Key: dlqKey, Value: keyspace.EncodeConsumerDeadLetter(dl)})
 			writes = append(writes, commitrequest.Point(dlqKey))
 		}
-		ageKey, err := keyspace.ConsumerDLQAgeKey(uint64(cID), oldestAt, kt)
+		ageKey, err := keyspace.ConsumerDLQAgeKey(cID, ids.EpochMicros(oldestAt), kt)
 		if err != nil {
 			e.t.Fatal(err)
 		}
@@ -2040,10 +2042,10 @@ func (e *multiEnv) seedDLQEvents(streamName, consumerName string, tnStr string, 
 		writes = append(writes, commitrequest.Point(ageKey))
 
 		ans, err := proc.adj.Commit(e.t.Context(), commitrequest.Request{
-			Snapshot:  log.CommittedLSN(),
-			Writes:    writes,
-			Mutations: muts,
-			Catalog:   m.CatalogVersion(),
+			Snapshot:           log.CommittedLSN(),
+			Writes:             writes,
+			Mutations:          muts,
+			BaseCatalogVersion: ids.CatalogVersion(m.CatalogVersion()),
 		})
 		if err != nil || ans.Kind != commitrequest.Committed {
 			e.t.Fatalf("commit DLQ keys: ans=%+v err=%v", ans, err)
@@ -2490,7 +2492,7 @@ func queryNow(t *testing.T, e *multiEnv, tn tenant.Key, sql string) time.Time {
 // Meta: NOW() is at or after the commit of each event that it reads.
 func TestAQueryOverShardsTakesTheTimeOfTheGlobalShardWhenItIsAhead(t *testing.T) {
 	global := &fixedClock{t0.Add(time.Hour)}
-	e := newMultiEnvClocks(t, map[string]clock.Clock{shardmap.GlobalID: global})
+	e := newMultiEnvClocks(t, map[string]clock.Clock{string(shardmap.GlobalID): global})
 	e.ddl(step("CREATE STREAM ev (n INT64)"))
 	e.execShared(step("EMIT INTO ev (n) VALUES (1), (2)"))
 	now := queryNow(t, e, tenant.Key{}, "SELECT NOW(), _emitted_at <= NOW(), _visible_at <= NOW() FROM ev")
@@ -2534,7 +2536,7 @@ func TestACrossTenantQueryTakesTheLatestTimeOfItsShards(t *testing.T) {
 	byShard := tenantsAcrossAllDataShards(e.router.placement, tkStringID(t, e.query), 1)
 	var latest time.Time
 	for i, sh := range e.router.dataShards {
-		e.execTenant(byShard[sh.id][0], step(fmt.Sprintf("INSERT INTO items (id) VALUES (%d)", i+1)), step("EMIT INTO tev (n) VALUES (1)"))
+		e.execTenant(byShard[ids.ShardID(sh.id)][0], step(fmt.Sprintf("INSERT INTO items (id) VALUES (%d)", i+1)), step("EMIT INTO tev (n) VALUES (1)"))
 		if lt := sh.LeaderTime(); lt.After(latest) {
 			latest = lt
 		}
@@ -2556,7 +2558,7 @@ func TestACrossTenantQueryTakesTheLatestTimeOfItsShards(t *testing.T) {
 func TestShardViewsHaveTheTimeOfTheirQuery(t *testing.T) {
 	e := newMultiEnv(t)
 	var snaps []*shardSnap
-	byID := map[string]*shardSnap{}
+	byID := map[ids.ShardID]*shardSnap{}
 	for _, sh := range e.router.DataShards() {
 		sn, err := openShardSnapshot(t.Context(), sh)
 		if err != nil {
@@ -2568,7 +2570,7 @@ func TestShardViewsHaveTheTimeOfTheirQuery(t *testing.T) {
 	}
 	mv := &MultiView{
 		router: e.router, ctx: t.Context(), cross: true, byID: byID, dataShards: snaps, all: snaps,
-		taken: t0.Add(time.Hour), tableType: map[catalog.ObjectID]uint64{},
+		taken: t0.Add(time.Hour), tableType: map[catalog.ObjectID]ids.TenantTypeID{},
 		acct: account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }),
 	}
 	views := mv.ShardViews()

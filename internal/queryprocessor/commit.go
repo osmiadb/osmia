@@ -240,7 +240,7 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send) (v
 			return 0, false, err
 		}
 		p.metrics.TxCommitTook(p.wall.Now().Sub(start))
-		ver = req.Catalog
+		ver = logentry.LSN(req.BaseCatalogVersion)
 		if req.ChangesCatalog {
 			ver = ans.LSN
 		}

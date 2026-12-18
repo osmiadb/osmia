@@ -4,10 +4,10 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal"
-	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
 
@@ -141,7 +141,7 @@ func (n *Node) installed(sh *shardUnit, v *statemachine.View) ([]*subscription, 
 		if !stale {
 			n.syncer.reset(v.CatalogVersion())
 			var err error
-			gone, err = n.consumers.detachMissing(func(id uint64) (bool, error) { return consumerIn(v, catalog.ObjectID(id)) })
+			gone, err = n.consumers.detachMissing(func(id ids.ObjectID) (bool, error) { return consumerIn(v, id) })
 			if err != nil {
 				return gone, fmt.Errorf("detach the workers of the consumers that the snapshot of shard %q at LSN %d does not have: %w", sh.id, lsn, err)
 			}

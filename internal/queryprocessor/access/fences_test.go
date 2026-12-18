@@ -5,6 +5,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -12,13 +13,13 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
-// putFences fences each tenant of ids of the tenant type typeID in tx,
-// with a fence ID whose last byte is the position of the tenant in ids
+// putFences fences each tenant of idList of the tenant type typeID in tx,
+// with a fence ID whose last byte is the position of the tenant in idList
 // plus 1.
-func putFences(t *testing.T, tx interface{ Put(key, value []byte) }, typeID uint64, ids ...string) {
+func putFences(t *testing.T, tx interface{ Put(key, value []byte) }, typeID uint64, idList ...string) {
 	t.Helper()
-	for i, id := range ids {
-		key, err := keyspace.TenantFenceKey(keyspace.ForTenant(typeID, id))
+	for i, id := range idList {
+		key, err := keyspace.TenantFenceKey(keyspace.ForTenant(ids.TenantTypeID(typeID), id))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -116,9 +117,9 @@ func tenantOf(values []types.Value, base int) string {
 // tenant has no FencedSet.
 func TestAReadOfEveryTenantLeavesTheFencedTenantsOut(t *testing.T) {
 	kt := func(id string) keyspace.Tenant { return keyspace.ForTenant(typestest.TenantTypeID, id) }
-	ids := []string{"a", "b", "c", "d", "e"}
+	idList := []string{"a", "b", "c", "d", "e"}
 	var kts []keyspace.Tenant
-	for _, id := range ids {
+	for _, id := range idList {
 		kts = append(kts, kt(id))
 	}
 	tx, s := everyTenantStream(t, kts...)

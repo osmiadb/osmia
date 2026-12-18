@@ -13,8 +13,10 @@ import (
 
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -257,7 +259,7 @@ type streamRun struct {
 	// c holds the Consumers of the shard and the IDs of the ticks.
 	c   *streamCache
 	kv  kvStage
-	now int64
+	now ids.EpochMicros
 	at  time.Time
 	err error
 
@@ -266,17 +268,15 @@ type streamRun struct {
 	ob  runOutbox
 
 	// more is true when the operation of the run left work for a next run.
-	// next is the earliest deadline that the operation of the run left,
-	// when hasNext is true.
-	more    bool
-	next    int64
-	hasNext bool
+	// next is the earliest deadline that the operation of the run left.
+	more bool
+	next opt.Val[ids.EpochMicros]
 	// firings are the states of the firings of the Schedules that the run
 	// read, by object ID, and skipped the times that the run skipped of
 	// each. tickGone is true when a tick of a Schedule left the ticks that
 	// are not settled.
-	firings  map[uint64]*runFiring
-	skipped  map[uint64]ScheduleSkips
+	firings  map[ids.ObjectID]*runFiring
+	skipped  map[ids.ObjectID]ScheduleSkips
 	tickGone bool
 }
 
@@ -311,7 +311,7 @@ type runConsumers struct {
 	// set is the ConsumerSet of the run, and cons the Consumers of the run,
 	// in consList in the order in which the run first used them.
 	set      ConsumerSet
-	cons     map[uint64]*runConsumer
+	cons     map[ids.ObjectID]*runConsumer
 	consList []*runConsumer
 	// deliveries are the deliveries of a ConsumerDeliver, and scanned
 	// counts the keys of the events that the run read for a decision of the
@@ -325,18 +325,18 @@ type runConsumers struct {
 
 // leave records that the operation of the run left a deadline of the kind
 // kind at, in microseconds since the Unix epoch.
-func (r *streamRun) leave(_ DeadlineKind, at int64) {
-	if !r.hasNext || at < r.next {
-		r.next, r.hasNext = at, true
+func (r *streamRun) leave(_ DeadlineKind, at ids.EpochMicros) {
+	if next, ok := r.next.Get(); !ok || at < next {
+		r.next = opt.Some(at)
 	}
 }
 
 // leaveExpiry leaves the time at which an event that became visible at
 // visibleAt expires, in a stream with the limits lim, when it has a
 // max_age.
-func (r *streamRun) leaveExpiry(lim commitrequest.StreamLimits, visibleAt int64) {
-	if lim.HasMaxAge && visibleAt <= math.MaxInt64-lim.MaxAgeMicros {
-		r.leave(DeadlineMaxAge, visibleAt+lim.MaxAgeMicros)
+func (r *streamRun) leaveExpiry(lim commitrequest.StreamLimits, visibleAt ids.EpochMicros) {
+	if maxAge, ok := lim.MaxAge.Get(); ok && visibleAt <= ids.EpochMicros(math.MaxInt64).Sub(maxAge) {
+		r.leave(DeadlineMaxAge, visibleAt.Add(maxAge))
 	}
 }
 
@@ -645,8 +645,8 @@ func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, 
 			continue
 		}
 		s.expiryDone = true
-		if lim.HasMaxAge {
-			if _, _, ok := r.expire(s, lim.MaxAgeMicros, -1); !ok {
+		if maxAge, ok := lim.MaxAge.Get(); ok {
+			if _, _, ok := r.expire(s, maxAge, -1); !ok {
 				return r.result()
 			}
 		}
@@ -657,7 +657,7 @@ func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, 
 		case commitrequest.StreamEmit:
 			err = r.emit(op)
 		case commitrequest.StreamTruncate:
-			r.truncate(op.Stream, tenantOf(op.HasTenant, op.TenantTypeID, op.Tenant), false)
+			r.truncate(op.Stream, op.Tenant, false)
 		case commitrequest.TenantPurge:
 			err = r.tenantPurge(op, purgedStreams(ops, op))
 		case commitrequest.StreamPurgeTenant:
@@ -665,8 +665,8 @@ func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, 
 				r.truncate(op.Stream, keyspace.ForTenant(op.TenantTypeID, op.Tenant), defectOn(defectPurgeKeepsConsumerState))
 			}
 		case commitrequest.StreamExpire:
-			if at, stays, _ := r.expire(r.stream(op.Stream), op.MaxAgeMicros, commitrequest.MaxExpiredEvents); stays && at <= math.MaxInt64-op.MaxAgeMicros {
-				r.leave(DeadlineMaxAge, at+op.MaxAgeMicros)
+			if at, stays, _ := r.expire(r.stream(op.Stream), op.MaxAgeMicros, commitrequest.MaxExpiredEvents); stays && at <= ids.EpochMicros(math.MaxInt64).Sub(op.MaxAgeMicros) {
+				r.leave(DeadlineMaxAge, at.Add(op.MaxAgeMicros))
 			}
 		case commitrequest.StreamPromote:
 			r.promote(r.stream(op.Stream), commitrequest.MaxPromotedEvents)
@@ -754,22 +754,22 @@ func (c *streamCache) newRun(loads *streamLoads, now time.Time) (*streamRun, boo
 	}
 	at := now.Truncate(time.Microsecond)
 	return &streamRun{
-		c: c, kv: kvStage{c: c, loads: loads, diff: map[string]diffValue{}}, now: at.UnixMicro(), at: at,
+		c: c, kv: kvStage{c: c, loads: loads, diff: map[string]diffValue{}}, now: ids.EpochMicrosOf(at), at: at,
 		str: runStreams{byID: map[logentry.StreamID]*runStream{}},
-		con: runConsumers{set: set, cons: map[uint64]*runConsumer{}},
+		con: runConsumers{set: set, cons: map[ids.ObjectID]*runConsumer{}},
 	}, true
 }
 
 // prepareDetach decides a step of the drop of the Consumer id at the leader
 // time now, as prepare decides operations. done is true when the step leaves
 // no state of the Consumer to return.
-func (c *streamCache) prepareDetach(id uint64, loads *streamLoads, now time.Time, droppedStreams []uint64) (run *streamRun, done bool, err error) {
+func (c *streamCache) prepareDetach(id ids.ObjectID, loads *streamLoads, now time.Time, droppedStreams []ids.ObjectID) (run *streamRun, done bool, err error) {
 	r, ok := c.newRun(loads, now)
 	if !ok {
 		return nil, false, nil
 	}
 	def, found := r.con.set.Consumer(id)
-	if !found || slices.Contains(droppedStreams, uint64(def.Stream)) {
+	if !found || slices.Contains(droppedStreams, def.Stream) {
 		return r, true, nil
 	}
 	r.c.cons.sched(id).dropping = true
@@ -805,7 +805,7 @@ func (r *streamRun) mutations() []logentry.Mutation {
 	out := r.kv.mutations()
 	for _, s := range r.str.streams {
 		if s.shardDirty {
-			out = append(out, logentry.TablePut{Key: keyspace.StreamShardStatsKey(uint64(s.id)), Value: keyspace.EncodeStreamShardStats(s.shard)})
+			out = append(out, logentry.TablePut{Key: keyspace.StreamShardStatsKey(s.id), Value: keyspace.EncodeStreamShardStats(s.shard)})
 		}
 	}
 	for _, s := range r.str.streams {
@@ -873,7 +873,7 @@ func (c *streamCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, r 
 	}
 	for _, s := range r.str.streams {
 		if s.emitted > 0 {
-			c.cons.metrics.StreamEmitted(uint64(s.id), s.emitted)
+			c.cons.metrics.StreamEmitted(s.id, s.emitted)
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(r.skipped)) {
@@ -907,11 +907,11 @@ func (c *streamCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, r 
 			}
 		}
 		if s.shardDirty {
-			key := keyspace.StreamShardStatsKey(uint64(s.id))
+			key := keyspace.StreamShardStatsKey(s.id)
 			c.cache.PutPoint(key, keyspace.EncodeStreamShardStats(s.shard), lsn)
 		}
 		if len(s.events) > 0 {
-			key := keyspace.StreamEndKey(uint64(s.id))
+			key := keyspace.StreamEndKey(s.id)
 			c.cache.PutPoint(key, streamEndValue(s.end), lsn)
 		}
 		c.cache.Replay(s.ages, lsn)
@@ -947,9 +947,9 @@ func writtenRanges(mutations []logentry.Mutation) []commitrequest.Range {
 		case logentry.TableDeleteRange:
 			ranges = append(ranges, commitrequest.Range{Lower: m.Lower, Upper: m.Upper})
 		case logentry.StreamAppend:
-			ranges = append(ranges, commitrequest.Point(keyspace.StreamEndKey(uint64(m.Stream))))
+			ranges = append(ranges, commitrequest.Point(keyspace.StreamEndKey(m.Stream)))
 		case logentry.StreamDelete:
-			ranges = append(ranges, commitrequest.Point(keyspace.StreamEndKey(uint64(m.Stream))))
+			ranges = append(ranges, commitrequest.Point(keyspace.StreamEndKey(m.Stream)))
 		}
 	}
 	return ranges

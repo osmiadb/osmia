@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
+
 	"github.com/osmiadb/osmia/internal/format/keyspace/internal/keyenc"
 )
 
@@ -175,7 +177,7 @@ func decodeValue(src []byte, kind ValueKind) (v Value, rest []byte, err error) {
 // whose primary key has the values pk, in the order of the columns of the
 // primary key. It fails when a value has no kind, and when the tenant ID has
 // the byte that ends a tenant ID in a key.
-func TableRowKey(tableID uint64, tenant Tenant, pk []Value) ([]byte, error) {
+func TableRowKey(tableID ids.ObjectID, tenant Tenant, pk []Value) ([]byte, error) {
 	key, err := TableRowPrefix(tableID, tenant)
 	if err != nil {
 		return nil, err
@@ -190,7 +192,7 @@ func TableRowKey(tableID uint64, tenant Tenant, pk []Value) ([]byte, error) {
 // tableID for tenant whose primary key begins with the values pk, one for
 // each of the first len(pk) columns of the primary key. With no value, it is
 // the range of every row of the tenant. It fails as TableRowKey does.
-func TableRowValuesSpan(tableID uint64, tenant Tenant, pk []Value) (Span, error) {
+func TableRowValuesSpan(tableID ids.ObjectID, tenant Tenant, pk []Value) (Span, error) {
 	key, err := TableRowKey(tableID, tenant, pk)
 	if err != nil {
 		return Span{}, err
@@ -202,7 +204,7 @@ func TableRowValuesSpan(tableID uint64, tenant Tenant, pk []Value) (Span, error)
 // tenantTypeID is not 0, and the values of the primary key, one for each kind of
 // kinds. It fails when the key does not have these parts, or has bytes after
 // them.
-func DecodeTableRowKey(key []byte, tenantTypeID uint64, kinds []ValueKind) (tableID uint64, tenant Tenant, pk []Value, err error) {
+func DecodeTableRowKey(key []byte, tenantTypeID ids.TenantTypeID, kinds []ValueKind) (tableID ids.ObjectID, tenant Tenant, pk []Value, err error) {
 	tableID, tenant, rest, err := DecodeTableRowPrefix(key, tenantTypeID)
 	if err != nil {
 		return 0, Tenant{}, nil, err

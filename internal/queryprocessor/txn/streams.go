@@ -10,10 +10,12 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -204,10 +206,10 @@ func (t *Tx) Emit(id catalog.ObjectID, objectType, name string, e logentry.Strea
 	var nameKey, idKey []byte
 	if e.HasName {
 		var err error
-		if nameKey, err = keyspace.StreamSchedByNameKey(uint64(id), tn, e.Name); err != nil {
+		if nameKey, err = keyspace.StreamSchedByNameKey(id, tn, e.Name); err != nil {
 			return Emitted{}, err
 		}
-		if idKey, err = keyspace.StreamSchedByIDKey(uint64(id), tn, e.EventID); err != nil {
+		if idKey, err = keyspace.StreamSchedByIDKey(id, tn, e.EventID); err != nil {
 			return Emitted{}, err
 		}
 		taken, err := t.nameTaken(id, tn, nameKey, eventNameOf(objectType, name))
@@ -224,7 +226,7 @@ func (t *Tx) Emit(id catalog.ObjectID, objectType, name string, e logentry.Strea
 		}
 	}
 	var receipt string
-	rc := keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: uint64(id), EventID: e.EventID, Token: sch.Token, Tenant: tn}
+	rc := keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: id, EventID: e.EventID, Token: sch.Token, Tenant: tn}
 	if sch.Kind != commitrequest.ScheduleNone {
 		var err error
 		if receipt, err = keyspace.EncodeReceipt(rc); err != nil {
@@ -271,7 +273,7 @@ func (t *Tx) Trigger(id catalog.ObjectID, name string, e logentry.StreamEvent, a
 func (t *Tx) mayBeScheduled(sch commitrequest.Schedule) bool {
 	switch sch.Kind {
 	case commitrequest.ScheduleAt:
-		return sch.AtMicros > t.Time().UnixMicro()
+		return sch.AtMicros > ids.EpochMicrosOf(t.Time())
 	case commitrequest.ScheduleAfter:
 		return sch.AfterMicros > 0
 	case commitrequest.ScheduleNone:
@@ -307,14 +309,14 @@ func (t *Tx) namedEvent(id catalog.ObjectID, tn keyspace.Tenant, key []byte, src
 	if err != nil {
 		return namedEvent{}, false, false, err
 	}
-	idKey, err := keyspace.StreamSchedByIDKey(uint64(id), tn, eventID)
+	idKey, err := keyspace.StreamSchedByIDKey(id, tn, eventID)
 	if err != nil {
 		return namedEvent{}, false, false, err
 	}
 	if _, gone := t.names.canceled[string(idKey)]; gone {
 		return namedEvent{}, false, false, nil
 	}
-	ev = namedEvent{idKey: string(idKey), receipt: keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: uint64(id), EventID: eventID, Tenant: tn}}
+	ev = namedEvent{idKey: string(idKey), receipt: keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: id, EventID: eventID, Tenant: tn}}
 	return ev, false, true, nil
 }
 
@@ -332,8 +334,7 @@ func (t *Tx) Cancel(r keyspace.Receipt) error {
 	if err != nil {
 		return err
 	}
-	tenant, has := r.Tenant.ID()
-	op := commitrequest.StreamCancel{Stream: logentry.StreamID(r.ObjectID), HasTenant: has, TenantTypeID: r.Tenant.TypeID(), Tenant: tenant, EventID: r.EventID, Token: r.Token}
+	op := commitrequest.StreamCancel{Stream: r.ObjectID, Tenant: r.Tenant, EventID: r.EventID, Token: r.Token}
 	size, err := op.MaxWrites()
 	if err != nil {
 		return err
@@ -362,7 +363,7 @@ func (t *Tx) Cancel(r keyspace.Receipt) error {
 // conflict of t. Both reads are the read of the event name of the Stream,
 // as for an EMIT.
 func (t *Tx) CancelNamed(id catalog.ObjectID, objectType, stream string, tn keyspace.Tenant, name string) (bool, error) {
-	key, err := keyspace.StreamSchedByNameKey(uint64(id), tn, name)
+	key, err := keyspace.StreamSchedByNameKey(id, tn, name)
 	if err != nil {
 		return false, err
 	}
@@ -418,14 +419,14 @@ func (r eventNameRead) ReadName() catalog.ReadName {
 // the tenant type typeID, or with no tenant when has is false.
 func eventTenant(has bool, typeID uint64, tenant string) keyspace.Tenant {
 	if has {
-		return keyspace.ForTenant(typeID, tenant)
+		return keyspace.ForTenant(ids.TenantTypeID(typeID), tenant)
 	}
 	return keyspace.NoTenant()
 }
 
-// keyTenant returns the tenant of the keys of the tenant tn, or NoTenant for
+// KeyTenant returns the tenant of the keys of the tenant tn, or NoTenant for
 // the zero Key.
-func keyTenant(tn tenant.Key) keyspace.Tenant {
+func KeyTenant(tn tenant.Key) keyspace.Tenant {
 	id, has := tn.Get()
 	return eventTenant(has, tn.TypeID(), id)
 }
@@ -451,7 +452,7 @@ func (t *Tx) truncate(id catalog.ObjectID, name string, tn tenant.Key, objectTyp
 	if t.dlq.truncated == nil {
 		t.dlq.truncated = map[streamTenant]struct{}{}
 	}
-	t.dlq.truncated[streamTenant{stream: id, tenant: keyTenant(tn)}] = struct{}{}
+	t.dlq.truncated[streamTenant{stream: id, tenant: KeyTenant(tn)}] = struct{}{}
 }
 
 // PurgeStreams deletes the events of the tenant tn, and every key of each
@@ -466,7 +467,7 @@ func (t *Tx) PurgeStreams(tn tenant.Key, force bool) {
 	if t.dlq.purged == nil {
 		t.dlq.purged = map[keyspace.Tenant]struct{}{}
 	}
-	t.dlq.purged[keyTenant(tn)] = struct{}{}
+	t.dlq.purged[KeyTenant(tn)] = struct{}{}
 }
 
 // UseStream records that a statement of t used the definition of the Stream
@@ -585,8 +586,7 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader, version logentry.LSN, 
 			if err := eventsExist(c, op.stream, op.objectType, op.name); err != nil {
 				return nil, err
 			}
-			id, has := op.tenant.Get()
-			ops = append(ops, commitrequest.StreamTruncate{Stream: logentry.StreamID(op.stream), HasTenant: has, TenantTypeID: op.tenant.TypeID(), Tenant: id})
+			ops = append(ops, commitrequest.StreamTruncate{Stream: op.stream, Tenant: KeyTenant(op.tenant)})
 		case opPurge:
 			if !listed {
 				var err error
@@ -597,9 +597,9 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader, version logentry.LSN, 
 			}
 			id, _ := op.tenant.Get()
 			typeID := op.tenant.TypeID()
-			ops = append(ops, commitrequest.TenantPurge{TenantTypeID: typeID, Tenant: id, RequireDrained: !op.force})
+			ops = append(ops, commitrequest.TenantPurge{TenantTypeID: ids.TenantTypeID(typeID), Tenant: id, RequireDrained: !op.force})
 			for _, ev := range all.tenantEvents(typeID) {
-				ops = append(ops, commitrequest.StreamPurgeTenant{Stream: logentry.StreamID(ev), TenantTypeID: typeID, Tenant: id})
+				ops = append(ops, commitrequest.StreamPurgeTenant{Stream: ev, TenantTypeID: ids.TenantTypeID(typeID), Tenant: id})
 			}
 		}
 	}
@@ -801,33 +801,40 @@ func dlqOwnerDef(c catalog.Reader, id catalog.ObjectID, objectType, name string)
 // streamLimits returns the limits of the events of s, as the Adjudicator
 // takes them.
 func streamLimits(s *catalog.Stream) commitrequest.StreamLimits {
-	return commitrequest.StreamLimits{
-		HasMaxAge:           s.HasMaxAge,
-		MaxAgeMicros:        s.MaxAgeMicros,
-		HasMaxSize:          s.HasMaxSize,
-		MaxSize:             s.MaxSizeBytes,
-		HasMaxSizePerTenant: s.HasMaxSizePerTenant,
-		MaxSizePerTenant:    s.MaxSizePerTenantBytes,
-		DropOldest:          s.OnFull == catalog.OnFullDropOldest,
+	lim := commitrequest.StreamLimits{
+		MaxSize:          limitOf(s.HasMaxSize, s.MaxSizeBytes),
+		MaxSizePerTenant: limitOf(s.HasMaxSizePerTenant, s.MaxSizePerTenantBytes),
+		DropOldest:       s.OnFull == catalog.OnFullDropOldest,
 	}
+	if s.HasMaxAge {
+		lim.MaxAge = opt.Some(ids.DurationMicros(s.MaxAgeMicros))
+	}
+	return lim
 }
 
 // queueLimits returns the limits of the events of q, as the Adjudicator
 // takes them: a Queue rejects an event that a size limit has no room for.
 func queueLimits(q *catalog.Queue) commitrequest.StreamLimits {
 	return commitrequest.StreamLimits{
-		HasMaxSize:          q.HasMaxSize,
-		MaxSize:             q.MaxSizeBytes,
-		HasMaxSizePerTenant: q.HasMaxSizePerTenant,
-		MaxSizePerTenant:    q.MaxSizePerTenantBytes,
-		IsQueue:             true,
+		MaxSize:          limitOf(q.HasMaxSize, q.MaxSizeBytes),
+		MaxSizePerTenant: limitOf(q.HasMaxSizePerTenant, q.MaxSizePerTenantBytes),
+		IsQueue:          true,
 	}
 }
 
 // scheduleLimits returns the limits of the ticks of s, as the Adjudicator
 // takes them: a Schedule is a Queue of ticks with a max_size.
 func scheduleLimits(s *catalog.Schedule) commitrequest.StreamLimits {
-	return commitrequest.StreamLimits{HasMaxSize: true, MaxSize: s.MaxSizeBytes, IsQueue: true, IsSchedule: true}
+	return commitrequest.StreamLimits{MaxSize: opt.Some(s.MaxSizeBytes), IsQueue: true, IsSchedule: true}
+}
+
+// limitOf returns the size limit bytes of the catalog when has is true, and
+// no limit otherwise.
+func limitOf(has bool, bytes uint64) opt.Val[uint64] {
+	if !has {
+		return opt.None[uint64]()
+	}
+	return opt.Some(bytes)
 }
 
 // hasEmit reports whether ops has an event: of an EMIT, of an EMIT ASYNC

@@ -171,15 +171,15 @@ func TestAReadByAnIndexRecordsItsEntriesAndTheKeysOfTheColumnsThatItReads(t *tes
 	batch(t, l, createTwinsDDL...)
 	batch(t, l, createTwinsDML...)
 	tab := tableOf(t, l, "idx")
-	entries, err := keyspace.BitmapForwardValueSpan(uint64(tab.ID), 1, keyspace.NoTenant(), keyspace.BitmapOf(keyspace.String("b")))
+	entries, err := keyspace.BitmapForwardValueSpan(tab.ID, 1, keyspace.NoTenant(), keyspace.BitmapOf(keyspace.String("b")))
 	if err != nil {
 		t.Fatal(err)
 	}
-	reverseN, err := keyspace.BitmapReverseKey(uint64(tab.ID), 2, keyspace.NoTenant(), 2)
+	reverseN, err := keyspace.BitmapReverseKey(tab.ID, 2, keyspace.NoTenant(), 2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	mapKey, err := keyspace.RowIdMapKey(uint64(tab.ID), keyspace.NoTenant(), 2)
+	mapKey, err := keyspace.RowIdMapKey(tab.ID, keyspace.NoTenant(), 2)
 	if err != nil {
 		t.Fatal(err)
 	}

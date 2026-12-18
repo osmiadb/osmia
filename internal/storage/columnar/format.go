@@ -9,6 +9,7 @@ import (
 	"math"
 
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
 )
 
 // A .cpart file holds the rows of one table, in increasing order of the
@@ -256,8 +257,8 @@ func appendRowGroup(b []byte, rg *rowGroupMeta) []byte {
 		b = append(b, s.EncTenant...)
 		b = binary.LittleEndian.AppendUint32(b, s.StartRow)
 		b = binary.LittleEndian.AppendUint32(b, s.RowCount)
-		b = binary.LittleEndian.AppendUint64(b, s.MinRowID)
-		b = binary.LittleEndian.AppendUint64(b, s.MaxRowID)
+		b = binary.LittleEndian.AppendUint64(b, uint64(s.MinRowID))
+		b = binary.LittleEndian.AppendUint64(b, uint64(s.MaxRowID))
 	}
 	for _, c := range rg.chunks {
 		b = binary.LittleEndian.AppendUint64(b, c.off)
@@ -266,16 +267,17 @@ func appendRowGroup(b []byte, rg *rowGroupMeta) []byte {
 	}
 	for _, z := range rg.zones {
 		var flags byte
-		if z.HasMinMax {
+		bounds, ok := z.MinMax.Get()
+		if ok {
 			flags = zoneMinMax
 		}
 		b = append(b, flags)
 		b = binary.LittleEndian.AppendUint32(b, z.NullCount)
 		b = binary.LittleEndian.AppendUint32(b, z.OversizedCount)
-		b = append(b, byte(len(z.Min)))
-		b = append(b, z.Min...)
-		b = append(b, byte(len(z.Max)))
-		b = append(b, z.Max...)
+		b = append(b, byte(len(bounds.Min)))
+		b = append(b, bounds.Min...)
+		b = append(b, byte(len(bounds.Max)))
+		b = append(b, bounds.Max...)
 	}
 	return b
 }
@@ -287,7 +289,8 @@ func rowGroupDirSize(rg *rowGroupMeta) int {
 		n += spanFixed + len(s.EncTenant)
 	}
 	for _, z := range rg.zones {
-		n += zoneFixed + len(z.Min) + len(z.Max)
+		bounds, _ := z.MinMax.Get()
+		n += zoneFixed + len(bounds.Min) + len(bounds.Max)
 	}
 	return n
 }
@@ -360,7 +363,7 @@ func readDirectory(b []byte, h *header, hsize int, f footer) ([]rowGroupMeta, er
 	r := dirReader{b: body}
 	next := uint64(hsize)
 	var prevTenant []byte
-	var prevRowID uint64
+	var prevRowID ids.RowID
 	for i := range rgs {
 		rg := &rgs[i]
 		rg.rows = int(r.u32())
@@ -380,7 +383,7 @@ func readDirectory(b []byte, h *header, hsize int, f footer) ([]rowGroupMeta, er
 			s := &rg.spans[j]
 			s.EncTenant = r.take(int(r.u16()))
 			s.StartRow, s.RowCount = r.u32(), r.u32()
-			s.MinRowID, s.MaxRowID = r.u64(), r.u64()
+			s.MinRowID, s.MaxRowID = ids.RowID(r.u64()), ids.RowID(r.u64())
 			if r.err != nil {
 				break
 			}
@@ -391,7 +394,7 @@ func readDirectory(b []byte, h *header, hsize int, f footer) ([]rowGroupMeta, er
 				return nil, fmt.Errorf("the tenant %d of the Row Group %d has the rows from %d, %d of them, and the row %d is next", j, i, s.StartRow, s.RowCount, row)
 			}
 			row += s.RowCount
-			if s.MinRowID == 0 || s.MaxRowID < s.MinRowID || s.MaxRowID-s.MinRowID < uint64(s.RowCount)-1 {
+			if s.MinRowID == 0 || s.MaxRowID < s.MinRowID || s.MaxRowID-s.MinRowID < ids.RowID(s.RowCount)-1 {
 				return nil, fmt.Errorf("the tenant %d of the Row Group %d has %d rows and the Row IDs from %d to %d", j, i, s.RowCount, s.MinRowID, s.MaxRowID)
 			}
 			if i > 0 || j > 0 {

@@ -206,7 +206,7 @@ func TestDecodeStreamEventRefusesBytesThatAreNotAnEvent(t *testing.T) {
 }
 
 // testTenantType is the tenant type ID of the tenants of the tests.
-const testTenantType uint64 = 1
+const testTenantType = 1
 
 // The tenant type ID of an event goes with its tenant ID: an event with a
 // tenant has a tenant type ID that is not 0, and an event with no tenant has

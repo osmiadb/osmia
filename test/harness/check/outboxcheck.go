@@ -9,6 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -103,8 +104,8 @@ const (
 // that it drops, and the tenants that it purges.
 type outboxEntry struct {
 	lsn     logentry.LSN
-	shard   string
-	at      int64
+	shard   ids.ShardID
+	at      ids.EpochMicros
 	muts    []logentry.Mutation
 	appends []logentry.StreamAppend
 	fences  []fenceWrite
@@ -126,14 +127,14 @@ type outboxPurge struct {
 type outboxDrop struct {
 	to         bool
 	tenant     keyspace.Tenant
-	target     uint64
+	target     ids.ObjectID
 	start, end int64
 }
 
 // outboxEntryOf returns what the checks of the outbox read of the committed
 // entry at lsn on shard, at the commit time at, whose changes are ch and
 // whose batch purges the tenants purges.
-func outboxEntryOf(lsn logentry.LSN, shard string, at int64, ch *entryChanges, purges []outboxPurge) outboxEntry {
+func outboxEntryOf(lsn logentry.LSN, shard ids.ShardID, at ids.EpochMicros, ch *entryChanges, purges []outboxPurge) outboxEntry {
 	e := outboxEntry{lsn: lsn, shard: shard, at: at, muts: ch.outbox, fences: ch.fences, dropped: ch.droppedObjects, purges: purges}
 	for _, m := range ch.events {
 		if a, ok := m.(logentry.StreamAppend); ok {
@@ -316,9 +317,9 @@ type outboxEvent struct {
 	id        [16]byte
 	g         keyspace.OutboxGroup
 	pos       keyspace.OutboxPos
-	shard     string
+	shard     ids.ShardID
 	lsn       logentry.LSN
-	emittedAt int64
+	emittedAt ids.EpochMicros
 	hour      uint64
 	causedBy  [][16]byte
 	// removal is the first entry that removed the event from the outbox of
@@ -336,7 +337,7 @@ type outboxEvent struct {
 // event, and the purge of the sender of the event in the entry, or nil.
 type outboxRemoval struct {
 	lsn   logentry.LSN
-	at    int64
+	at    ids.EpochMicros
 	acked bool
 	purge *outboxPurge
 }
@@ -346,8 +347,8 @@ type outboxRemoval struct {
 // purges of the receiver before it.
 type outboxStore struct {
 	lsn    logentry.LSN
-	shard  string
-	at     int64
+	shard  ids.ShardID
+	at     ids.EpochMicros
 	dst    keyspace.Tenant
 	event  logentry.StreamEvent
 	stream logentry.StreamID
@@ -358,7 +359,7 @@ type outboxStore struct {
 // stores it records.
 type outboxAppends struct {
 	lsn      logentry.LSN
-	shard    string
+	shard    ids.ShardID
 	appends  []logentry.StreamAppend
 	recorded map[[16]byte]bool
 }
@@ -370,7 +371,7 @@ type outboxRetired struct {
 	dst    keyspace.Tenant
 	id     [16]byte
 	hour   uint64
-	at     int64
+	at     ids.EpochMicros
 	gone   int64
 	purged bool
 }
@@ -379,38 +380,38 @@ type outboxRetired struct {
 // cutoff of DROP OUTBOX TO.
 type outboxCutoffID struct {
 	dst    keyspace.Tenant
-	target uint64
-	shard  string
+	target ids.ObjectID
+	shard  ids.ShardID
 }
 
 // outboxCutoffAt is a cutoff of DROP OUTBOX TO, and the commit time of the
 // entry that recorded it.
 type outboxCutoffAt struct {
-	at     int64
+	at     ids.EpochMicros
 	cutoff keyspace.OutboxCutoff
 }
 
 // outboxPurgeAt is a committed PURGE TENANT.
 type outboxPurgeAt struct {
 	outboxPurge
-	shard string
+	shard ids.ShardID
 	lsn   logentry.LSN
-	at    int64
+	at    ids.EpochMicros
 }
 
 // fenceChange is a change of the fence of a tenant: the LSN, the shard, and
 // the commit time of its entry, and whether the tenant has a fence after it.
 type fenceChange struct {
 	lsn    logentry.LSN
-	shard  string
-	at     int64
+	shard  ids.ShardID
+	at     ids.EpochMicros
 	fenced bool
 }
 
 // upTo reports whether the change c comes before the entry at lsn on shard,
 // at the commit time at, or is that entry: in the order of the entries of
 // the shard, or by the commit times for a change on another shard.
-func (c fenceChange) upTo(shard string, lsn logentry.LSN, at int64) bool {
+func (c fenceChange) upTo(shard ids.ShardID, lsn logentry.LSN, at ids.EpochMicros) bool {
 	if c.shard == shard {
 		return c.lsn <= lsn
 	}
@@ -425,7 +426,7 @@ type outboxChecker struct {
 	drops   []outboxDrop
 	settled int64
 
-	shards  map[string]*outboxShard
+	shards  map[ids.ShardID]*outboxShard
 	events  map[[16]byte]*outboxEvent
 	stores  []outboxStore
 	appends []outboxAppends
@@ -440,7 +441,7 @@ type outboxChecker struct {
 	paused bool
 	fences map[keyspace.Tenant][]fenceChange
 	// dropped holds the commit time of the first drop of each object.
-	dropped map[uint64]int64
+	dropped map[ids.ObjectID]ids.EpochMicros
 	cutoffs map[outboxCutoffID][]outboxCutoffAt
 	// purged holds the purges of each tenant, in the commit order.
 	purged map[keyspace.Tenant][]outboxPurgeAt
@@ -451,9 +452,9 @@ type outboxChecker struct {
 func newOutboxChecker(drops []outboxDrop, settled int64) *outboxChecker {
 	return &outboxChecker{
 		drops: drops, settled: settled,
-		shards: map[string]*outboxShard{}, events: map[[16]byte]*outboxEvent{}, retired: map[string]*outboxRetired{}, retires: map[[16]byte][]int64{},
+		shards: map[ids.ShardID]*outboxShard{}, events: map[[16]byte]*outboxEvent{}, retired: map[string]*outboxRetired{}, retires: map[[16]byte][]int64{},
 		stored: map[keyspace.Tenant]map[[16]byte]bool{}, resets: map[keyspace.Tenant]int{},
-		fences: map[keyspace.Tenant][]fenceChange{}, dropped: map[uint64]int64{}, cutoffs: map[outboxCutoffID][]outboxCutoffAt{},
+		fences: map[keyspace.Tenant][]fenceChange{}, dropped: map[ids.ObjectID]ids.EpochMicros{}, cutoffs: map[outboxCutoffID][]outboxCutoffAt{},
 		purged: map[keyspace.Tenant][]outboxPurgeAt{},
 	}
 }
@@ -464,7 +465,7 @@ func (o *outboxChecker) add(invariant, format string, args ...any) {
 
 // fencedAt reports whether tenant has a fence after its changes up to the
 // entry at lsn on shard, at the commit time at (fenceChange.upTo).
-func (o *outboxChecker) fencedAt(tenant keyspace.Tenant, shard string, lsn logentry.LSN, at int64) bool {
+func (o *outboxChecker) fencedAt(tenant keyspace.Tenant, shard ids.ShardID, lsn logentry.LSN, at ids.EpochMicros) bool {
 	fenced := false
 	for _, c := range o.fences[tenant] {
 		if c.upTo(shard, lsn, at) {
@@ -476,12 +477,12 @@ func (o *outboxChecker) fencedAt(tenant keyspace.Tenant, shard string, lsn logen
 
 // fencedThrough reports whether tenant had a fence from the entry at lsn on
 // shard, at the commit time at, up to the commit time to.
-func (o *outboxChecker) fencedThrough(tenant keyspace.Tenant, shard string, lsn logentry.LSN, at, to int64) bool {
-	if !o.fencedAt(tenant, shard, lsn, at) {
+func (o *outboxChecker) fencedThrough(tenant keyspace.Tenant, shard ids.ShardID, lsn logentry.LSN, at, to int64) bool {
+	if !o.fencedAt(tenant, shard, lsn, ids.EpochMicros(at)) {
 		return false
 	}
 	for _, c := range o.fences[tenant] {
-		if !c.upTo(shard, lsn, at) && c.at <= to && !c.fenced {
+		if !c.upTo(shard, lsn, ids.EpochMicros(at)) && c.at <= ids.EpochMicros(to) && !c.fenced {
 			return false
 		}
 	}
@@ -521,8 +522,8 @@ type indexedRange struct {
 // outbox. It returns an error when a key or a value of e cannot be decoded.
 func (o *outboxChecker) apply(e outboxEntry) error {
 	for _, id := range e.dropped {
-		if _, ok := o.dropped[uint64(id)]; !ok {
-			o.dropped[uint64(id)] = e.at
+		if _, ok := o.dropped[id]; !ok {
+			o.dropped[id] = e.at
 		}
 	}
 	for _, w := range e.fences {
@@ -658,8 +659,8 @@ func (o *outboxChecker) put(e outboxEntry, sh *outboxShard, w *entryWork, key, v
 			w.retiredPuts[dst] = map[[16]byte]bool{}
 		}
 		w.retiredPuts[dst][id] = true
-		o.retired[e.shard+"\x00"+string(key)] = &outboxRetired{dst: dst, id: id, hour: hour, at: e.at}
-		o.retires[id] = append(o.retires[id], e.at)
+		o.retired[string(e.shard+ids.ShardID("\x00"+string(key)))] = &outboxRetired{dst: dst, id: id, hour: hour, at: e.at}
+		o.retires[id] = append(o.retires[id], int64(e.at))
 	}
 	return sh.put(key, value)
 }
@@ -700,8 +701,8 @@ func (o *outboxChecker) removedKey(e outboxEntry, w *entryWork, key string, valu
 			w.inboxOut = append(w.inboxOut, k)
 		}
 	case keys.RetiredDedup:
-		if r := o.retired[e.shard+"\x00"+key]; r != nil {
-			r.gone = e.at
+		if r := o.retired[string(e.shard+ids.ShardID("\x00"+key))]; r != nil {
+			r.gone = int64(e.at)
 			r.purged = slices.ContainsFunc(e.purges, func(p outboxPurge) bool { return p.tenant == r.dst })
 		}
 	}
@@ -847,7 +848,7 @@ func (o *outboxChecker) removedIn(e outboxEntry, sh *outboxShard, w *entryWork) 
 		if ev == nil {
 			continue
 		}
-		ev.payloadGone = e.at
+		ev.payloadGone = int64(e.at)
 		key, err := keyspace.OutboxEntryKey(ev.g, ev.pos)
 		if err == nil && sh.has(key) {
 			o.add("EV-11", "the committed entry at LSN %d on %s deletes the payload of the event %x, which the outbox of the sender still holds", e.lsn, e.shard, id)
@@ -1008,20 +1009,20 @@ func (o *outboxChecker) checkStore(s outboxStore, ev *outboxEvent) {
 	got := s.event
 	where := fmt.Sprintf("the committed entry at LSN %d on %s stores the event %x", s.lsn, s.shard, ev.id)
 	switch {
-	case got.EmittedAt != ev.emittedAt:
+	case ids.EpochMicros(got.EmittedAt) != ev.emittedAt:
 		o.add("EV-11", "%s with the emitted_at %d, and its emit has %d", where, got.EmittedAt, ev.emittedAt)
 	case !slices.Equal(got.CausedBy, ev.causedBy):
 		o.add("EV-11", "%s with the caused_by %x, and its emit has %x", where, got.CausedBy, ev.causedBy)
-	case got.VisibleAt != s.at:
+	case ids.EpochMicros(got.VisibleAt) != s.at:
 		o.add("EV-11", "%s with the visible_at %d, and the commit time of the store is %d", where, got.VisibleAt, s.at)
 	case s.at <= ev.emittedAt:
 		o.add("EV-11", "%s at the commit time %d, which is not after its emitted_at %d", where, s.at, ev.emittedAt)
-	case uint64(s.stream) != ev.g.Target:
+	case ids.ObjectID(uint64(s.stream)) != ev.g.Target:
 		o.add("EV-11", "%s in the stream %d, and its target is %d", where, s.stream, ev.g.Target)
-	case s.dst != ev.g.Dst || got.HasTenant != ev.g.Dst.HasTenant() || got.HasTenant && (got.TenantTypeID != ev.g.Dst.TypeID() || got.Tenant != idOf(ev.g.Dst)):
+	case s.dst != ev.g.Dst || got.HasTenant != ev.g.Dst.HasTenant() || got.HasTenant && (ids.TenantTypeID(got.TenantTypeID) != ev.g.Dst.TypeID() || got.Tenant != idOf(ev.g.Dst)):
 		o.add("EV-11", "%s for the receiver %s with the tenant %d/%q, and its receiver is %s", where, tenantText(s.dst), got.TenantTypeID, got.Tenant, tenantText(ev.g.Dst))
 	}
-	if ev.g.Src.HasTenant() && o.fencedThrough(ev.g.Src, ev.shard, ev.lsn, ev.emittedAt, s.at) {
+	if ev.g.Src.HasTenant() && o.fencedThrough(ev.g.Src, ev.shard, ev.lsn, int64(ev.emittedAt), int64(s.at)) {
 		o.add("TN-4", "%s of the sender %s, which was fenced from its emit at %d up to the store at %d", where, tenantText(ev.g.Src), ev.emittedAt, s.at)
 	}
 	// A purge of the entry of the emit comes after the emit when it removed
@@ -1095,8 +1096,8 @@ func (o *outboxChecker) discardedByTarget(ev *outboxEvent) bool {
 // recorded before the removal of the event ev drops it.
 func (o *outboxChecker) cutOff(ev *outboxEvent) bool {
 	pos := keyspace.OutboxCutoff{Epoch: ev.pos.OriginShardMapEpoch, LSN: ev.pos.SourceLSN}
-	for _, target := range []uint64{ev.g.Target, 0} {
-		for _, c := range o.cutoffs[outboxCutoffID{dst: ev.g.Dst, target: target, shard: ev.shard}] {
+	for _, target := range []uint64{uint64(ev.g.Target), 0} {
+		for _, c := range o.cutoffs[outboxCutoffID{dst: ev.g.Dst, target: ids.ObjectID(target), shard: ev.shard}] {
 			if c.at <= ev.removal.at && !posBefore(c.cutoff, pos) {
 				return true
 			}
@@ -1113,7 +1114,7 @@ func (o *outboxChecker) droppedOut(ev *outboxEvent) bool {
 		if d.to {
 			party = ev.g.Dst
 		}
-		return party == d.tenant && (d.target == 0 || d.target == ev.g.Target) && d.start <= ev.removal.at && (d.end == 0 || ev.removal.at <= d.end)
+		return party == d.tenant && (d.target == 0 || d.target == ev.g.Target) && ids.EpochMicros(d.start) <= ev.removal.at && (d.end == 0 || ev.removal.at <= ids.EpochMicros(d.end))
 	})
 }
 
@@ -1124,7 +1125,7 @@ func (o *outboxChecker) checkRetired() {
 	for _, id := range slices.SortedFunc(maps.Keys(o.retires), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }) {
 		ev := o.events[id]
 		for _, at := range o.retires[id] {
-			if ev == nil || ev.removal == nil || !ev.removal.acked || ev.removal.at > at {
+			if ev == nil || ev.removal == nil || !ev.removal.acked || ev.removal.at > ids.EpochMicros(at) {
 				o.add("EV-11", "a committed entry at %d retires the record of the store of the event %x before its sender acknowledged the store", at, id)
 			}
 		}
@@ -1135,7 +1136,7 @@ func (o *outboxChecker) checkRetired() {
 			continue
 		}
 		ev := o.events[r.id]
-		if ev == nil || ev.removal == nil || r.gone < ev.removal.at+retiredHoldMicros {
+		if ev == nil || ev.removal == nil || ids.EpochMicros(r.gone) < ev.removal.at+retiredHoldMicros {
 			o.add("EV-11", "a committed entry at %d deletes the retired record of the store of the event %x by %s before two hours after the ack of the store", r.gone, r.id, tenantText(r.dst))
 		}
 	}
@@ -1145,10 +1146,10 @@ func (o *outboxChecker) checkRetired() {
 // the removed events and the retired records by the time settled.
 func (o *outboxChecker) checkSweeps(events []*outboxEvent) {
 	type hourOf struct {
-		shard string
+		shard ids.ShardID
 		hour  uint64
 	}
-	done := map[hourOf]int64{}
+	done := map[hourOf]ids.EpochMicros{}
 	open := map[hourOf]bool{}
 	for _, ev := range events {
 		h := hourOf{ev.shard, ev.hour}
@@ -1158,25 +1159,27 @@ func (o *outboxChecker) checkSweeps(events []*outboxEvent) {
 		}
 		done[h] = max(done[h], ev.removal.at)
 	}
-	late := func(gone, due int64) bool { return due <= o.settled && (gone == 0 || gone > o.settled) }
+	late := func(gone, due ids.EpochMicros) bool {
+		return due <= ids.EpochMicros(o.settled) && (gone == 0 || gone > ids.EpochMicros(o.settled))
+	}
 	for _, ev := range events {
 		if ev.removal == nil {
 			continue
 		}
-		end := int64(ev.hour+1) * keyspace.MicrosPerHour
+		end := ids.EpochMicros(int64(ev.hour+1) * keyspace.MicrosPerHour)
 		h := hourOf{ev.shard, ev.hour}
 		due := max(ev.removal.at, end+partialSweepMicros)
 		if !open[h] {
 			due = max(done[h], end)
 		}
-		if late(ev.payloadGone, due) {
+		if late(ids.EpochMicros(ev.payloadGone), due) {
 			o.add("SE-8", "the payload of the event %x of the hour %d on %s, removed at %d, is not deleted by %d, after its sweep was due at %d", ev.id, ev.hour, ev.shard, ev.removal.at, o.settled, due)
 		}
 	}
 	for _, key := range slices.Sorted(maps.Keys(o.retired)) {
 		r := o.retired[key]
-		due := int64(r.hour+1)*keyspace.MicrosPerHour + retiredHoldMicros
-		if late(r.gone, due) {
+		due := ids.EpochMicros(int64(r.hour+1)*keyspace.MicrosPerHour + retiredHoldMicros)
+		if late(ids.EpochMicros(r.gone), due) {
 			o.add("SE-8", "the retired record of the store of the event %x by %s of the hour %d is not deleted by %d, after its sweep was due at %d", r.id, tenantText(r.dst), r.hour, o.settled, due)
 		}
 	}

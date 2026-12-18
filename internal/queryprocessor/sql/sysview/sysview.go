@@ -65,6 +65,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -84,7 +85,7 @@ type LookupFunc func(t *catalog.Table, lower, upper []byte, fn func(key, value [
 // conflict reads, and passes each key with the ID of its shard. It reads
 // the keys that each shard holds under the same bytes, such as the state of
 // the delivery of the events of EMIT ASYNC INTO on the shard.
-type ShardLookupFunc func(lower, upper []byte, fn func(shardID string, key, value []byte) error) error
+type ShardLookupFunc func(lower, upper []byte, fn func(shardID ids.ShardID, key, value []byte) error) error
 
 // Context is what a reader of a view reads, in one run of a statement.
 type Context struct {
@@ -184,7 +185,7 @@ type Server struct {
 	// the delivery of the group g of the events of EMIT ASYNC INTO of the
 	// shard shardID, when the try waits for an error. It is nil for a
 	// server that sends no such event.
-	OutboxLastError func(shardID string, g keyspace.OutboxGroup) (reason string, ok bool)
+	OutboxLastError func(shardID ids.ShardID, g keyspace.OutboxGroup) (reason string, ok bool)
 }
 
 // Reader reads the rows of a view in a Context, each as its values in the

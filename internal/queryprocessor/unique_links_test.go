@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -228,10 +229,10 @@ func TestExplainOfAPathToAUniqueConstraintInsideAndOutsideOptional(t *testing.T)
 		"EXPLAIN SELECT c.l.id FROM c WHERE OPTIONAL (c.l.v = $v)",
 		"EXPLAIN SELECT c.l.name FROM c WHERE OPTIONAL (c.l.v = $v)",
 	} {
-		got := map[string]types.Value{}
+		got := map[ids.ShardID]types.Value{}
 		for _, r := range query(t, l, sql).Rows {
 			if types.Equal(r[6], str("c.l")) {
-				got[r[3].AsString()] = r[7]
+				got[ids.ShardID(r[3].AsString())] = r[7]
 			}
 		}
 		want := map[string]types.Value{"PRIMARY_KEY": types.BoolValue(true), "UNIQUE": types.BoolValue(false), "INDEX": types.BoolValue(true)}
@@ -240,8 +241,8 @@ func TestExplainOfAPathToAUniqueConstraintInsideAndOutsideOptional(t *testing.T)
 			continue
 		}
 		for k, v := range want {
-			if !types.Equal(got[k], v) {
-				t.Errorf("%s gives optional %v to the read %s of c.l, want %v", sql, got[k], k, v)
+			if !types.Equal(got[ids.ShardID(k)], v) {
+				t.Errorf("%s gives optional %v to the read %s of c.l, want %v", sql, got[ids.ShardID(k)], k, v)
 			}
 		}
 	}

@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
@@ -145,8 +146,8 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 		return err
 	}
 	res.Commits = globalCommits
-	commitsByShard := make(map[string][]history.Commit, len(mr.byShard))
-	replayLayers := make(map[string]history.Model, len(mr.byShard))
+	commitsByShard := make(map[ids.ShardID][]history.Commit, len(mr.byShard))
+	replayLayers := make(map[ids.ShardID]history.Model, len(mr.byShard))
 	for sid, sb := range mr.byShard {
 		commitsByShard[sid] = sb.commits
 		replayLayers[sid] = sb.layers
@@ -238,7 +239,7 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 // at that moment shares the locked file until it starts its program.
 // A violation of the check of the projection of a state (shardStateView) is
 // an error.
-func openStopAll(dataDir string, byShard map[string]*shardReadBack) (map[string]check.State, map[string]history.Model, error) {
+func openStopAll(dataDir string, byShard map[ids.ShardID]*shardReadBack) (map[ids.ShardID]check.State, map[ids.ShardID]history.Model, error) {
 	states, layers, vs, err := openStopAllChecked(dataDir, byShard, false)
 	if err == nil && len(vs) > 0 {
 		err = fmt.Errorf("the check of the projection of the state that the server kept at its stop found %d violations, the first: %v", len(vs), vs[0])
@@ -251,16 +252,16 @@ func openStopAll(dataDir string, byShard map[string]*shardReadBack) (map[string]
 // violations of its projection. With columnar, it also checks the columnar
 // projection of each shard (check.CheckColumnarShard), with the files of
 // its Columnar Store before the open.
-func openStopAllChecked(dataDir string, byShard map[string]*shardReadBack, columnar bool) (map[string]check.State, map[string]history.Model, []history.Violation, error) {
-	states := make(map[string]check.State, len(node.AllShardIDs()))
-	layers := make(map[string]history.Model, len(node.AllShardIDs()))
+func openStopAllChecked(dataDir string, byShard map[ids.ShardID]*shardReadBack, columnar bool) (map[ids.ShardID]check.State, map[ids.ShardID]history.Model, []history.Violation, error) {
+	states := make(map[ids.ShardID]check.State, len(node.AllShardIDs()))
+	layers := make(map[ids.ShardID]history.Model, len(node.AllShardIDs()))
 	var vs []history.Violation
 	for _, sid := range node.AllShardIDs() {
 		var files check.ColumnarFiles
 		if columnar {
 			var fvs []history.Violation
 			var err error
-			if files, fvs, err = check.ReadColumnarFiles(sid, node.ShardDir(dataDir, sid)); err != nil {
+			if files, fvs, err = check.ReadColumnarFiles(string(sid), node.ShardDir(dataDir, sid)); err != nil {
 				return nil, nil, nil, err
 			}
 			vs = append(vs, fvs...)
@@ -418,7 +419,7 @@ type shardReadBack struct {
 
 type multiReadBack struct {
 	frames  []commitlog.FrameEntry
-	byShard map[string]*shardReadBack
+	byShard map[ids.ShardID]*shardReadBack
 }
 
 // readMultiCommits reads all CommitLog frames and per-shard committed entries
@@ -456,7 +457,7 @@ func readMultiCommits(ctx context.Context, walDir, removed, into string) (_ *mul
 	if err != nil {
 		return nil, err
 	}
-	byShard := make(map[string]*shardReadBack, len(node.AllShardIDs()))
+	byShard := make(map[ids.ShardID]*shardReadBack, len(node.AllShardIDs()))
 	for _, sid := range node.AllShardIDs() {
 		m, merr := check.NewMachine()
 		if merr != nil {
@@ -498,15 +499,15 @@ func readMultiCommits(ctx context.Context, walDir, removed, into string) (_ *mul
 	return &multiReadBack{frames: frames, byShard: byShard}, nil
 }
 
-func bucketFramesByShard(frames []commitlog.FrameEntry) (map[string][]commitlog.FrameEntry, error) {
-	byShard := make(map[string][]commitlog.FrameEntry, len(node.AllShardIDs()))
+func bucketFramesByShard(frames []commitlog.FrameEntry) (map[ids.ShardID][]commitlog.FrameEntry, error) {
+	byShard := make(map[ids.ShardID][]commitlog.FrameEntry, len(node.AllShardIDs()))
 	for _, fe := range frames {
-		list := byShard[fe.ShardID]
+		list := byShard[ids.ShardID(fe.ShardID)]
 		want := logentry.LSN(len(list) + 1)
 		if fe.LSN != want {
 			return nil, fmt.Errorf("shard %q frame has LSN %d, want contiguous LSN %d", fe.ShardID, fe.LSN, want)
 		}
-		byShard[fe.ShardID] = append(list, fe)
+		byShard[ids.ShardID(fe.ShardID)] = append(list, fe)
 	}
 	return byShard, nil
 }

@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -39,15 +40,15 @@ const (
 // a Schedule, a Queue of ticks whose Limits say IsSchedule, with the
 // automatic firing of Firing.
 type Consumer struct {
-	ID     uint64
+	ID     ids.ObjectID
 	Stream logentry.StreamID
-	// TenantType is the tenant type of the events of the Stream, or 0 for a
-	// Stream without TENANT KEY.
-	TenantType uint64
+	// TenantType is the tenant type of the events of the Stream, or
+	// ids.NoTenantType for a Stream without TENANT KEY.
+	TenantType ids.TenantTypeID
 	Start      ConsumerStart
 	// StartAtMicros is the time of ConsumerStartTime, in microseconds since
 	// the Unix epoch.
-	StartAtMicros int64
+	StartAtMicros ids.EpochMicros
 	// IsQueue says that the Consumer is a Queue: the events of its Stream
 	// wait for its deliveries when they become visible, and leave the Queue
 	// when they are settled or move to its DLQ. Name is the name of the
@@ -62,13 +63,13 @@ type Consumer struct {
 	// events have no such bound has 0 there.
 	MaxInflightPerTenant uint64
 	MaxInflight          uint64
-	AckWaitMicros        int64
+	AckWaitMicros        ids.DurationMicros
 	MaxDeliver           uint64
 	MaxDefer             uint64
-	RetryDelayMinMicros  int64
-	RetryDelayMaxMicros  int64
+	RetryDelayMinMicros  ids.DurationMicros
+	RetryDelayMaxMicros  ids.DurationMicros
 	HasDeadLetterMaxAge  bool
-	DeadLetterMaxAge     int64
+	DeadLetterMaxAge     ids.DurationMicros
 	HasDeadLetterMaxSize bool
 	DeadLetterMaxSize    uint64
 	// DeadLetterMaxSizePerTenant is the most bytes that the DLQ holds for
@@ -94,13 +95,13 @@ type ConsumerSet interface {
 	// Stream returns the Consumers of the Stream id in increasing order of
 	// their IDs. found is false when the catalog has no such Stream. The
 	// Stream of a Queue has the Queue as its one Consumer.
-	Stream(id logentry.StreamID) (consumers []uint64, found bool)
+	Stream(id logentry.StreamID) (consumers []ids.ObjectID, found bool)
 	// Consumer returns the Consumer id. found is false when the catalog has
 	// no such Consumer.
-	Consumer(id uint64) (c Consumer, found bool)
+	Consumer(id ids.ObjectID) (c Consumer, found bool)
 	// OfTenantType returns the Consumers whose events have the tenant type
 	// typeID, in increasing order of their IDs.
-	OfTenantType(typeID uint64) []uint64
+	OfTenantType(typeID ids.TenantTypeID) []ids.ObjectID
 	// OutboxPaused reports whether PAUSE OUTBOX paused the delivery of the
 	// events of EMIT ASYNC INTO at the catalog version of the set.
 	OutboxPaused() bool
@@ -109,11 +110,11 @@ type ConsumerSet interface {
 // noConsumers is the set of a shard with no source of Consumers.
 type noConsumers struct{ catalog logentry.LSN }
 
-func (n noConsumers) Catalog() logentry.LSN                   { return n.catalog }
-func (noConsumers) Stream(logentry.StreamID) ([]uint64, bool) { return nil, false }
-func (noConsumers) Consumer(uint64) (Consumer, bool)          { return Consumer{}, false }
-func (noConsumers) OfTenantType(uint64) []uint64              { return nil }
-func (noConsumers) OutboxPaused() bool                        { return false }
+func (n noConsumers) Catalog() logentry.LSN                         { return n.catalog }
+func (noConsumers) Stream(logentry.StreamID) ([]ids.ObjectID, bool) { return nil, false }
+func (noConsumers) Consumer(ids.ObjectID) (Consumer, bool)          { return Consumer{}, false }
+func (noConsumers) OfTenantType(ids.TenantTypeID) []ids.ObjectID    { return nil }
+func (noConsumers) OutboxPaused() bool                              { return false }
 
 // inflightCap returns the most events in process of the tenant tenant of c:
 // MaxInflightPerTenant for a tenant, and MaxInflight for the events with no
@@ -131,7 +132,7 @@ func (c Consumer) inflightCap(tenant keyspace.Tenant) uint64 {
 
 // queueOf returns the Queue whose Stream is stream, when the set has one.
 func queueOf(set ConsumerSet, stream logentry.StreamID) (Consumer, bool) {
-	c, found := set.Consumer(uint64(stream))
+	c, found := set.Consumer(stream)
 	return c, found && c.IsQueue && c.Stream == stream
 }
 
@@ -152,12 +153,12 @@ type ConsumerState struct {
 	// is true, in microseconds since the Unix epoch.
 	Due        bool
 	HasNextDue bool
-	NextDue    int64
+	NextDue    ids.EpochMicros
 }
 
 // ConsumerState returns what the Adjudicator knows of the deliveries of the
 // Consumer id at the leader time now.
-func (a *Adjudicator) ConsumerState(ctx context.Context, id uint64) (ConsumerState, error) {
+func (a *Adjudicator) ConsumerState(ctx context.Context, id ids.ObjectID) (ConsumerState, error) {
 	if err := a.lockRead(ctx); err != nil {
 		return ConsumerState{}, err
 	}
@@ -167,7 +168,7 @@ func (a *Adjudicator) ConsumerState(ctx context.Context, id uint64) (ConsumerSta
 	if !ok {
 		return ConsumerState{}, nil
 	}
-	now := a.clock.Now().UnixMicro()
+	now := ids.EpochMicrosOf(a.clock.Now())
 	cs.classify(s, now)
 	st := ConsumerState{Loaded: s.loaded, Due: len(s.expired) > 0}
 	st.NextDue, st.HasNextDue = s.nextDue()
@@ -176,7 +177,7 @@ func (a *Adjudicator) ConsumerState(ctx context.Context, id uint64) (ConsumerSta
 
 // runConsumer is the state of a Consumer as a run changes it.
 type runConsumer struct {
-	id      uint64
+	id      ids.ObjectID
 	def     Consumer
 	s       *runStream
 	queue   bool
@@ -259,7 +260,7 @@ type timerOp struct {
 // consumerOf returns the Consumer id of the Stream stream in the run, with
 // its state on the shard. It returns nil when the set has no such Consumer.
 // ok is false when the run does not have what it needs.
-func (r *streamRun) consumerOf(id uint64, stream logentry.StreamID) (c *runConsumer, ok bool) {
+func (r *streamRun) consumerOf(id ids.ObjectID, stream logentry.StreamID) (c *runConsumer, ok bool) {
 	if c, found := r.con.cons[id]; found {
 		return c, true
 	}
@@ -468,7 +469,7 @@ func (r *streamRun) ensureMeta(c *runConsumer) {
 }
 
 // takes reports whether c takes an event that becomes visible at visibleAt.
-func (c *runConsumer) takes(visibleAt int64) bool {
+func (c *runConsumer) takes(visibleAt ids.EpochMicros) bool {
 	return c.queue || c.meta.Takes(visibleAt)
 }
 
@@ -481,7 +482,7 @@ func consumerEvent(key []byte, v keyspace.StreamByVisibleAtValue) (keyspace.Cons
 	}
 	return keyspace.ConsumerEvent{
 		StreamEventRef: v.StreamEventRef, Seq: seq, EmittedAt: v.EmittedAt, VisibleAt: visibleAt,
-		HasOrderingKey: v.HasOrderingKey, OrderingKey: v.OrderingKey,
+		OrderingKey: v.OrderingKey,
 	}, nil
 }
 
@@ -557,8 +558,8 @@ func (r *streamRun) putUnsettled(c *runConsumer, t *runCTenant, b keyspace.Consu
 	value := keyspace.EncodeConsumerUnsettled(keyspace.ConsumerUnsettled{EventID: id, Pos: ev.Pos, Place: pos})
 	r.cput(key, value)
 	t.unsettled(b).Insert(key, value)
-	if ev.HasOrderingKey {
-		ord, err := keyspace.ConsumerUnsettledByOrdKey(c.id, t.tenant, b, ev.OrderingKey, ev.Seq)
+	if orderingKey, ok := ev.OrderingKey.Get(); ok {
+		ord, err := keyspace.ConsumerUnsettledByOrdKey(c.id, t.tenant, b, orderingKey, ev.Seq)
 		if err != nil {
 			r.err = err
 			return false
@@ -577,8 +578,8 @@ func (r *streamRun) dropUnsettled(c *runConsumer, t *runCTenant, b keyspace.Cons
 	}
 	r.cdel(key)
 	t.unsettled(b).Remove(key)
-	if ev.HasOrderingKey {
-		ord, err := keyspace.ConsumerUnsettledByOrdKey(c.id, t.tenant, b, ev.OrderingKey, ev.Seq)
+	if orderingKey, ok := ev.OrderingKey.Get(); ok {
+		ord, err := keyspace.ConsumerUnsettledByOrdKey(c.id, t.tenant, b, orderingKey, ev.Seq)
 		if err != nil {
 			r.err = err
 			return false
@@ -591,7 +592,7 @@ func (r *streamRun) dropUnsettled(c *runConsumer, t *runCTenant, b keyspace.Cons
 // removePending deletes the key key of an event ev of t, a tenant of c,
 // that waits for a delivery in the band b and joined the queue at queuedAt.
 // The event stays among the events that are not settled when keep is true.
-func (r *streamRun) removePending(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand, key []byte, queuedAt int64, ev keyspace.ConsumerEvent, keep bool) bool {
+func (r *streamRun) removePending(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand, key []byte, queuedAt ids.EpochMicros, ev keyspace.ConsumerEvent, keep bool) bool {
 	n := t.stats.Band(b)
 	if n.PendingCount == 0 {
 		r.err = fmt.Errorf("consumer %d deletes an event that waits for a delivery of a tenant with none", c.id)
@@ -727,11 +728,11 @@ func (r *streamRun) putActive(c *runConsumer, t *runCTenant, b keyspace.Consumer
 		}
 		r.putMeta(c)
 	}
-	var removedAt *int64
+	var removedAt *ids.EpochMicros
 	if old != nil && waiting(*old) && moved {
 		removedAt = &old.DueAt
 	}
-	var addedAt *int64
+	var addedAt *ids.EpochMicros
 	if waiting(f) && moved {
 		addedAt = &f.DueAt
 	}
@@ -792,7 +793,7 @@ func (r *streamRun) removeActive(c *runConsumer, t *runCTenant, b keyspace.Consu
 		c.meta.ShardDeliveringCount--
 		c.timers = append(c.timers, timerOp{id: id, band: b})
 	}
-	var removedAt *int64
+	var removedAt *ids.EpochMicros
 	if waiting(f) {
 		removedAt = &f.DueAt
 	}
@@ -809,10 +810,11 @@ func (r *streamRun) removeActive(c *runConsumer, t *runCTenant, b keyspace.Consu
 // releaseKey releases the ordering key of the event ev of t, a tenant of
 // c, with the event ID id in the band b, when the event holds it.
 func (r *streamRun) releaseKey(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand, id [16]byte, ev keyspace.ConsumerEvent) bool {
-	if !ev.HasOrderingKey {
+	orderingKey, ok := ev.OrderingKey.Get()
+	if !ok {
 		return true
 	}
-	lock := r.lockOf(c, t, b, ev.OrderingKey)
+	lock := r.lockOf(c, t, b, orderingKey)
 	if lock == nil {
 		return false
 	}
@@ -839,7 +841,7 @@ func (r *streamRun) releaseKey(c *runConsumer, t *runCTenant, b keyspace.Consume
 // events after a change of its waiting events: wasWaiting says that it had
 // such events before the change, removedAt is the time of a waiting event
 // that the change took away, and addedAt the time of one that it added.
-func (r *streamRun) syncWait(c *runConsumer, t *runCTenant, wasWaiting bool, removedAt, addedAt *int64) bool {
+func (r *streamRun) syncWait(c *runConsumer, t *runCTenant, wasWaiting bool, removedAt, addedAt *ids.EpochMicros) bool {
 	has := t.stats.Waiting() > 0
 	switch {
 	case !has:
@@ -866,7 +868,7 @@ func (r *streamRun) syncWait(c *runConsumer, t *runCTenant, wasWaiting bool, rem
 // events, when it had one, and writes its key at the time at, when it has
 // waiting events. A fenced tenant has no such key: its waiting events wait
 // for the end of the fence, and the time at stays in its counts alone.
-func (r *streamRun) moveWait(c *runConsumer, t *runCTenant, had, has bool, at int64) bool {
+func (r *streamRun) moveWait(c *runConsumer, t *runCTenant, had, has bool, at ids.EpochMicros) bool {
 	if had && has && at == t.stats.WaitDueAt {
 		return true
 	}
@@ -912,8 +914,8 @@ func (r *streamRun) putWait(c *runConsumer, t *runCTenant) bool {
 
 // earliestWait returns the earliest time at which a waiting event of t, a
 // tenant of c with waiting events, is due, from its keys by state.
-func (r *streamRun) earliestWait(c *runConsumer, t *runCTenant) (int64, bool) {
-	at, found := int64(math.MaxInt64), false
+func (r *streamRun) earliestWait(c *runConsumer, t *runCTenant) (ids.EpochMicros, bool) {
+	at, found := ids.EpochMicros(math.MaxInt64), false
 	for _, b := range bands {
 		for _, state := range waitingStates {
 			if t.stats.Band(b).Of(state) == 0 {
@@ -1053,23 +1055,25 @@ func (r *streamRun) queueFits(c *runConsumer, t *runCTenant, size uint64) (ok bo
 	kind, objectType := limitsKind(lim)
 	//msgcheck:allow the type and the name of the queue or the schedule name an object, which an error can hold
 	meta := []dberr.FieldValue{dberr.Field(reasons.MetadataObjectType, objectType), dberr.Field(reasons.MetadataObjectName, c.def.Name)}
-	if _, b := st.stats.Events(); lim.HasMaxSizePerTenant && t.tenant.HasTenant() && !fits(b, size, lim.MaxSizePerTenant) {
+	if _, b := st.stats.Events(); t.tenant.HasTenant() && !fitsLimit(b, size, lim.MaxSizePerTenant) {
+		most, _ := lim.MaxSizePerTenant.Get()
 		//msgcheck:allow the name of the queue names an object, which an error can hold
-		return true, dberr.New(reasons.TenantQuotaExceeded, fmt.Sprintf("the tenant has %d bytes of events in the queue %s, and %d bytes more would pass its max_size_per_tenant of %d bytes", b, c.def.Name, size, lim.MaxSizePerTenant), meta...)
+		return true, dberr.New(reasons.TenantQuotaExceeded, fmt.Sprintf("the tenant has %d bytes of events in the queue %s, and %d bytes more would pass its max_size_per_tenant of %d bytes", b, c.def.Name, size, most), meta...)
 	}
-	if _, b := s.shard.Events(); lim.HasMaxSize && !fits(b, size, lim.MaxSize) {
+	if _, b := s.shard.Events(); !fitsLimit(b, size, lim.MaxSize) {
+		most, _ := lim.MaxSize.Get()
 		//msgcheck:allow the kind and the name of the queue or the schedule name an object, which an error can hold
-		return true, dberr.New(reasons.BufferFull, fmt.Sprintf("the %s %s has %d bytes of events on the shard, and %d bytes more would pass its max_size of %d bytes", kind, c.def.Name, b, size, lim.MaxSize), meta...)
+		return true, dberr.New(reasons.BufferFull, fmt.Sprintf("the %s %s has %d bytes of events on the shard, and %d bytes more would pass its max_size of %d bytes", kind, c.def.Name, b, size, most), meta...)
 	}
 	return true, nil
 }
 
 // opTenant returns the Consumer id of the Stream stream, with its state for
-// the tenant of has, typeID, and tenant, for an operation of a transaction on its
+// the tenant tenant, for an operation of a transaction on its
 // DLQ or its place. The request was built in the catalog of the run, where
 // the Consumer is. ok is false when the run does not have what it needs, or
 // the Consumer is not there, or its drop goes on (errConsumerDropping).
-func (r *streamRun) opTenant(id uint64, stream logentry.StreamID, has bool, typeID uint64, tenant string) (*runConsumer, *runCTenant, bool) {
+func (r *streamRun) opTenant(id ids.ObjectID, stream logentry.StreamID, tenant keyspace.Tenant) (*runConsumer, *runCTenant, bool) {
 	c, ok := r.consumerOf(id, stream)
 	if !ok {
 		return nil, nil, false
@@ -1077,7 +1081,7 @@ func (r *streamRun) opTenant(id uint64, stream logentry.StreamID, has bool, type
 	if r.err = opConsumer(c, id, stream); r.err != nil {
 		return nil, nil, false
 	}
-	t, ok := r.ctenant(c, tenantOf(has, typeID, tenant))
+	t, ok := r.ctenant(c, tenant)
 	return c, t, ok
 }
 
@@ -1094,7 +1098,7 @@ var errConsumerDropping = errors.New("the drop of the consumer goes on")
 // DLQ or the place of the Consumer id of the Stream stream, which the run
 // has as c: an error when the catalog of the request does not have the
 // Consumer, errConsumerDropping when its drop goes on, and nil otherwise.
-func opConsumer(c *runConsumer, id uint64, stream logentry.StreamID) error {
+func opConsumer(c *runConsumer, id ids.ObjectID, stream logentry.StreamID) error {
 	switch {
 	case c == nil:
 		return fmt.Errorf("an operation on the consumer %d of the stream %d, which the catalog of the request does not have", id, stream)
@@ -1124,7 +1128,7 @@ func (r *streamRun) backfill(op commitrequest.ConsumerBackfill) {
 		return
 	}
 	s := c.s
-	group := keyspace.StreamEventGroupSpan(uint64(s.id))
+	group := keyspace.StreamEventGroupSpan(s.id)
 	pos := c.sched.backfill
 	if pos == nil {
 		pos = group.Start
@@ -1150,7 +1154,7 @@ func (r *streamRun) backfill(op commitrequest.ConsumerBackfill) {
 			r.err = err
 			return
 		}
-		scope, err := keyspace.StreamEventSpan(uint64(s.id), tenant.Scope())
+		scope, err := keyspace.StreamEventSpan(s.id, tenant.Scope())
 		if err != nil {
 			r.err = err
 			return
@@ -1264,7 +1268,7 @@ func (r *streamRun) backfillEntries(c *runConsumer, s *runStream, t *runTenant, 
 	}
 	for i, x := range cands {
 		if i == limit {
-			key, err := keyspace.StreamByVisibleAtKey(uint64(s.id), t.tenant, x.ev.VisibleAt, x.ev.Seq)
+			key, err := keyspace.StreamByVisibleAtKey(s.id, t.tenant, x.ev.VisibleAt, x.ev.Seq)
 			if err != nil {
 				r.err = err
 				return 0, nil, false
@@ -1282,7 +1286,7 @@ func (r *streamRun) backfillEntries(c *runConsumer, s *runStream, t *runTenant, 
 // deletes the state of its tenants, one range for each, with the keys
 // under the keys of the shard and of the Stream that name them. done is
 // true when no tenant has state left.
-func (r *streamRun) detach(id uint64) (done bool) {
+func (r *streamRun) detach(id ids.ObjectID) (done bool) {
 	def, found := r.con.set.Consumer(id)
 	if !found {
 		return true

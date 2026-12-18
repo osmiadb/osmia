@@ -6,6 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -31,8 +32,8 @@ import (
 // typeID and the ID tenantID, and whether the tenant is fenced, as of the
 // last entry of its shard. It fails when the node does not lead the shard
 // of the tenant.
-func (n *Node) LookupTenantFence(typeID uint64, tenantID string) (keyspace.TenantFence, bool, error) {
-	sh, err := n.router.ShardForTenant(typeID, tenantID)
+func (n *Node) LookupTenantFence(typeID ids.TenantTypeID, tenantID string) (keyspace.TenantFence, bool, error) {
+	sh, err := n.router.ShardForTenant(uint64(typeID), tenantID)
 	if err != nil {
 		return keyspace.TenantFence{}, false, err
 	}
@@ -53,7 +54,7 @@ func (n *Node) FencedTenantCount() []metrics.FencedTenants {
 		if adj == nil {
 			continue
 		}
-		out = append(out, metrics.FencedTenants{ShardID: sh.id, Count: adj.FencedTenants()})
+		out = append(out, metrics.FencedTenants{ShardID: string(sh.id), Count: adj.FencedTenants()})
 	}
 	return out
 }

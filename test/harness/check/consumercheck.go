@@ -13,11 +13,13 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/uuidvalue"
@@ -162,13 +164,13 @@ const purgeConsumerWrites = 6
 
 // cevent is an event of a Consumer.
 type cevent struct {
-	consumer uint64
+	consumer ids.ObjectID
 	id       [16]byte
 }
 
 // cgroup is a tenant of a Consumer, or the events of no tenant of it.
 type cgroup struct {
-	consumer uint64
+	consumer ids.ObjectID
 	tenant   keyspace.Tenant
 }
 
@@ -198,7 +200,7 @@ type cval struct {
 	event    keyspace.ConsumerEvent
 	inflight keyspace.ConsumerInflight
 	dlq      keyspace.ConsumerDeadLetter
-	deadAt   int64
+	deadAt   ids.EpochMicros
 	// stats is the value of the key of the counts of a tenant, and meta the
 	// value of the key of the state of a Consumer on the shard.
 	stats keyspace.ConsumerTenantStats
@@ -257,7 +259,7 @@ type cshard struct {
 // fairPair is a pair of tenants of a Consumer on a shard, in the order of
 // their tenant IDs.
 type fairPair struct {
-	consumer uint64
+	consumer ids.ObjectID
 	a, b     keyspace.Tenant
 }
 
@@ -278,17 +280,17 @@ type settleAct struct {
 // consumerChecker holds what the checks of the Consumers read.
 type consumerChecker struct {
 	// names holds the name of each Consumer.
-	names map[uint64]string
+	names map[ids.ObjectID]string
 	// defs holds the definition of each Consumer, as the last entry that
 	// wrote it gives it. Meta writes the definitions, and the entries of a
 	// Data Shard come after the entry of Meta of the catalog version that
 	// they have, and before the next one, in the commit order of a run on a
 	// server.
-	defs   map[uint64]*catalog.Consumer
-	shards map[string]*cshard
+	defs   map[ids.ObjectID]*catalog.Consumer
+	shards map[ids.ShardID]*cshard
 	// queues holds the definition of each Queue, whose ID is the ID of its
 	// one competing delivery state, as a Consumer of itself (queueAsConsumer).
-	queues map[uint64]*catalog.Queue
+	queues map[ids.ObjectID]*catalog.Queue
 	// batchActs holds the settlements of the batch of each operation, and
 	// settles the lone settlements that succeeded, by their deliveries.
 	batchActs map[int][]settleAct
@@ -391,7 +393,7 @@ type deliveryStart struct {
 type seekAt struct {
 	lsn logentry.LSN
 	to  syntax.SeekTo
-	at  int64
+	at  ids.EpochMicros
 	seq uint64
 }
 
@@ -825,7 +827,9 @@ func (d *dlqInsert) set(w *wantEvent, name string, v history.Value) error {
 			return sqlmodel.NotRunForm("the reason %q of INSERT INTO dead_letters()", r)
 		}
 	case "_last_error":
-		d.dlq.LastError, d.dlq.HasLastError = str()
+		if v, ok := str(); ok {
+			d.dlq.LastError = opt.Some(v)
+		}
 	case "_deliver_count":
 		count(&d.dlq.DeliverCount)
 	case "_redrive_count":
@@ -848,7 +852,7 @@ type lsnSpan struct{ from, to logentry.LSN }
 
 func newConsumerChecker() *consumerChecker {
 	return &consumerChecker{
-		names: map[uint64]string{}, defs: map[uint64]*catalog.Consumer{}, shards: map[string]*cshard{}, queues: map[uint64]*catalog.Queue{},
+		names: map[ids.ObjectID]string{}, defs: map[ids.ObjectID]*catalog.Consumer{}, shards: map[ids.ShardID]*cshard{}, queues: map[ids.ObjectID]*catalog.Queue{},
 		batchActs: map[int][]settleAct{}, settles: map[deliveryKey][]*settleAct{}, acked: map[cevent]logentry.LSN{}, batchAcks: map[cevent]int{},
 		expired: map[deliveryKey]logentry.LSN{}, dlqHeld: map[cevent][]lsnSpan{}, settled: map[deliveryKey]bool{},
 		lastExpired: map[cevent]bool{}, resume: map[orderingScope]bool{},
@@ -879,10 +883,10 @@ func queueAsConsumer(q *catalog.Queue) *catalog.Consumer {
 
 // shard returns the state of the Consumers on the shard id.
 func (cc *consumerChecker) shard(id string) *cshard {
-	s := cc.shards[id]
+	s := cc.shards[ids.ShardID(id)]
 	if s == nil {
 		s = &cshard{kv: map[string]*cval{}, groups: map[cgroup]*cgroupState{}, fair: map[fairPair]int{}}
-		cc.shards[id] = s
+		cc.shards[ids.ShardID(id)] = s
 	}
 	return s
 }
@@ -1072,7 +1076,7 @@ func (c *TxChecker) eventTagOf(id [16]byte) string {
 }
 
 // consumerName returns the name of the Consumer id for a message.
-func (cc *consumerChecker) consumerName(id uint64) string {
+func (cc *consumerChecker) consumerName(id ids.ObjectID) string {
 	if n, ok := cc.names[id]; ok {
 		return n
 	}
@@ -1080,7 +1084,7 @@ func (cc *consumerChecker) consumerName(id uint64) string {
 }
 
 // def returns the definition of the Consumer id, or nil.
-func (cc *consumerChecker) def(id uint64) *catalog.Consumer { return cc.defs[id] }
+func (cc *consumerChecker) def(id ids.ObjectID) *catalog.Consumer { return cc.defs[id] }
 
 // applyConsumers applies the changes ch of the entry at lsn of operation
 // i, or of no batch when i is -1, to the state of the Consumers, and checks
@@ -1089,27 +1093,27 @@ func (c *TxChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 	cc := c.consumers
 	shard := c.shardOf[lsn]
 	for name, id := range ch.consumerNames {
-		cc.names[uint64(id)] = name
+		cc.names[id] = name
 	}
 	for id, d := range ch.consumers {
-		cc.defs[uint64(id)] = d
+		cc.defs[id] = d
 	}
 	for name, id := range ch.streamNames {
 		if ch.queues[id] != nil {
-			cc.names[uint64(id)] = name
+			cc.names[id] = name
 		}
 	}
 	for id, q := range ch.queues {
-		cc.queues[uint64(id)], cc.defs[uint64(id)] = q, queueAsConsumer(q)
+		cc.queues[id], cc.defs[id] = q, queueAsConsumer(q)
 	}
 	for name, id := range ch.scheduleNames {
-		cc.names[uint64(id)] = name
+		cc.names[id] = name
 	}
 	for id, d := range ch.schedules {
 		// The ticks of a Schedule wait for their deliveries as the events of
 		// a Queue without TENANT KEY do.
 		q := scheduleQueue(d)
-		cc.queues[uint64(id)], cc.defs[uint64(id)] = q, queueAsConsumer(q)
+		cc.queues[id], cc.defs[id] = q, queueAsConsumer(q)
 	}
 	if i >= 0 {
 		c.countAlterScene(i)
@@ -1128,10 +1132,10 @@ func (c *TxChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 		return nil
 	}
 	stmts := c.dlqStatements(i)
-	s := cc.shard(shard)
+	s := cc.shard(string(shard))
 	capBefore := map[cgroup]int{}
 	for g := range s.groups {
-		capBefore[g] = c.capacity(shard, g, c.leaderTime[lsn].UnixMicro())
+		capBefore[g] = c.capacity(shard, g, ids.EpochMicros(c.leaderTime[lsn].UnixMicro()))
 	}
 	before := map[cevent]cstate{}
 	groupOf := map[cevent]cgroup{}
@@ -1139,7 +1143,7 @@ func (c *TxChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 	// dlqBefore holds the bytes that the limits of the DLQ of each Consumer
 	// count on the shard and for each tenant, as checkDLQSizes counts them,
 	// before the entry.
-	dlqBefore := dlqHeld{shard: map[uint64]uint64{}, tenant: map[cgroup]uint64{}}
+	dlqBefore := dlqHeld{shard: map[ids.ObjectID]uint64{}, tenant: map[cgroup]uint64{}}
 	for g, st := range s.groups {
 		dlqBefore.add(g, cc.heldBytes(g, st))
 	}
@@ -1190,7 +1194,7 @@ func (c *TxChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 		case ckOther, ckMeta, ckStats, ckSeek:
 		}
 	}
-	writes := map[uint64]int{}
+	writes := map[ids.ObjectID]int{}
 	for _, m := range ch.cstate {
 		switch m := m.(type) {
 		case logentry.TablePut:
@@ -1224,7 +1228,7 @@ func (c *TxChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 			remove(string(m.Key))
 		case logentry.TableDeleteRange:
 			span := keyspace.Span{Start: m.Lower, End: m.Upper}
-			counted := map[uint64]bool{}
+			counted := map[ids.ObjectID]bool{}
 			for _, key := range slices.Sorted(maps.Keys(s.kv)) {
 				if !span.Contains([]byte(key)) {
 					continue
@@ -1275,7 +1279,7 @@ func (c *TxChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 		g := groupOf[ev]
 		b, a := before[ev], s.StateOf(g, ev.id)
 		c.checkSeekPlace(lsn, g, ev, b, a, ranged[ev])
-		c.consumerMove(lsn, i, shard, g, ev, b, a, ranged[ev], dlqBefore, acts, stmts, now)
+		c.consumerMove(lsn, i, shard, g, ev, b, a, ranged[ev], dlqBefore, acts, stmts, ids.EpochMicros(now))
 		switch {
 		case b.kind == ckPending && a.kind == ckInflight, b.kind == ckOther && a.kind == ckInflight:
 			place := queuePlace{pos: keyspace.VisibleQueuePos(a.val.event), id: ev.id}
@@ -1461,7 +1465,7 @@ func (c *TxChecker) leftLegally(lsn logentry.LSN, ev cevent, ranged bool) bool {
 // batch has the settlements acts, at the leader time now. held is the bytes
 // that the limits of the DLQs count before the entry, with the events that
 // left delivery for the DLQ or out of the state in the entry.
-func (c *TxChecker) consumerMove(lsn logentry.LSN, i int, shard string, g cgroup, ev cevent, b, a cstate, ranged bool, held dlqHeld, acts []settleAct, stmts entryDLQStmts, now int64) {
+func (c *TxChecker) consumerMove(lsn logentry.LSN, i int, shard ids.ShardID, g cgroup, ev cevent, b, a cstate, ranged bool, held dlqHeld, acts []settleAct, stmts entryDLQStmts, now ids.EpochMicros) {
 	cc := c.consumers
 	name, tag := cc.consumerName(ev.consumer), c.eventTagOf(ev.id)
 	redrive := b.kind == ckDLQ && a.kind == ckPending && has(stmts.redrives, g)
@@ -1628,7 +1632,7 @@ func (c *TxChecker) consumerMove(lsn logentry.LSN, i int, shard string, g cgroup
 		}
 		cc.deadLeft[ev] = lsn
 		d := cc.def(ev.consumer)
-		aged := d != nil && d.HasDeadLetterMaxAge && now-b.val.deadAt >= d.DeadLetterMaxAge
+		aged := d != nil && d.HasDeadLetterMaxAge && int64(now-b.val.deadAt) >= d.DeadLetterMaxAge
 		switch {
 		case ranged && !cc.shards[shard].hasStats(g):
 			// A deletion of the state of its tenant.
@@ -1691,9 +1695,9 @@ func (c *TxChecker) checkDLQInsert(lsn logentry.LSN, i int, ev cevent, a cstate)
 		cc.redriven[ev] = want.RedriveCount
 	}
 	if got.Reason != want.Reason || got.DeliverCount != want.DeliverCount || got.RedriveCount != want.RedriveCount || got.DeferCount != want.DeferCount ||
-		got.HasLastError != want.HasLastError || got.LastError != want.LastError {
+		got.LastError != want.LastError {
 		c.add("TX-2", "the committed entry at LSN %d puts the event %s in the DLQ of the Consumer %s with the reason %s, the counts %d, %d, and %d, and the last error %t, and its INSERT INTO dead_letters() gives %s, %d, %d, %d, and %t", lsn, tag, name,
-			deadLetterReasonName(got.Reason), got.DeliverCount, got.RedriveCount, got.DeferCount, got.HasLastError, deadLetterReasonName(want.Reason), want.DeliverCount, want.RedriveCount, want.DeferCount, want.HasLastError)
+			deadLetterReasonName(got.Reason), got.DeliverCount, got.RedriveCount, got.DeferCount, got.LastError.IsSome(), deadLetterReasonName(want.Reason), want.DeliverCount, want.RedriveCount, want.DeferCount, want.LastError.IsSome())
 	}
 }
 
@@ -1701,13 +1705,13 @@ func (c *TxChecker) checkDLQInsert(lsn logentry.LSN, i int, ev cevent, a cstate)
 // ack_wait passed at the entry at lsn, at the leader time now, after which
 // the event waits for its redelivery as f: from retry_delay_min up to
 // retry_delay_max of its Consumer.
-func (c *TxChecker) checkBackoff(lsn logentry.LSN, ev cevent, f keyspace.ConsumerInflight, now int64) {
+func (c *TxChecker) checkBackoff(lsn logentry.LSN, ev cevent, f keyspace.ConsumerInflight, now ids.EpochMicros) {
 	cc := c.consumers
 	d := cc.def(ev.consumer)
 	if d == nil || f.State != keyspace.StateRetryWaiting {
 		return
 	}
-	if wait := f.DueAt - now; wait < d.RetryDelayMinMicros || wait > d.RetryDelayMaxMicros {
+	if wait := f.DueAt - now; wait < ids.EpochMicros(d.RetryDelayMinMicros) || wait > ids.EpochMicros(d.RetryDelayMaxMicros) {
 		c.add("EV-2", "the committed entry at LSN %d ends the delivery of the event %s to the Consumer %s, whose ack_wait passed, and the event waits %d microseconds for its redelivery, out of retry_delay_min %d and retry_delay_max %d", lsn, c.eventTagOf(ev.id), cc.consumerName(ev.consumer), wait, d.RetryDelayMinMicros, d.RetryDelayMaxMicros)
 		return
 	}
@@ -1798,7 +1802,7 @@ func (c *TxChecker) addSeeks(lsn logentry.LSN, s *cshard, stmts entryDLQStmts, c
 				break
 			}
 			k.at = v.stats.SeekFloorAt
-			if now := c.leaderTime[lsn].UnixMicro(); k.at > now {
+			if now := c.leaderTime[lsn].UnixMicro(); k.at > ids.EpochMicros(now) {
 				c.add("TX-3", "the committed entry at LSN %d of a SEEK TO TIMESTAMP of the Consumer %s %s takes the events from %d microseconds, after its leader time %d, and the place of the load is before NOW()", lsn, cc.consumerName(d.group.consumer), describeGroupTenant(d.group), k.at, now)
 			}
 		case syntax.SeekSeq:
@@ -1844,7 +1848,7 @@ func (c *TxChecker) seekGives(lsn logentry.LSN, g cgroup, k seekAt, inDLQ func(c
 		if uint64(ce.stream) != uint64(d.Stream) || e.HasTenant != has || e.Tenant != tn || !ce.heldIn(lsn, lsn) {
 			continue
 		}
-		if !k.takes(keyspace.ConsumerEvent{VisibleAt: e.VisibleAt, Seq: e.Seq}, ce.heldAt) || inDLQ(g, id) {
+		if !k.takes(keyspace.ConsumerEvent{VisibleAt: ids.EpochMicros(e.VisibleAt), Seq: e.Seq}, ce.heldAt) || inDLQ(g, id) {
 			continue
 		}
 		owed.ids[id] = true
@@ -2065,7 +2069,7 @@ func (c *TxChecker) checkDLQCounts() {
 
 // consumerDelivering reports whether the Consumer id has an event in
 // delivery on the shard s.
-func (c *TxChecker) consumerDelivering(s *cshard, id uint64) bool {
+func (c *TxChecker) consumerDelivering(s *cshard, id ids.ObjectID) bool {
 	for g, st := range s.groups {
 		if g.consumer != id {
 			continue
@@ -2164,7 +2168,7 @@ func compareDeadLetters(a, b *cval) int {
 // Stream holds it as visible and not canceled, it is not in process before
 // its visible_at, and no PURGE TENANT of its tenant committed after its
 // entry.
-func (c *TxChecker) checkEntering(lsn logentry.LSN, g cgroup, ev cevent, b, a cstate, now int64) {
+func (c *TxChecker) checkEntering(lsn logentry.LSN, g cgroup, ev cevent, b, a cstate, now ids.EpochMicros) {
 	if a.kind != ckPending && a.kind != ckInflight || b.kind == ckInflight {
 		return
 	}
@@ -2186,7 +2190,7 @@ func (c *TxChecker) checkEntering(lsn logentry.LSN, g cgroup, ev cevent, b, a cs
 			// An event of a Queue waits for a delivery from the entry that
 			// makes it visible: its own entry, or the entry that deletes it
 			// from the scheduled index.
-			if visible := ce.lsn == lsn && ce.schedAt == 0 || ce.unschedAt == lsn; uint64(ce.stream) != ev.consumer || !visible {
+			if visible := ce.lsn == lsn && ce.schedAt == 0 || ce.unschedAt == lsn; ids.ObjectID(uint64(ce.stream)) != ev.consumer || !visible {
 				c.add("EV-5", "the committed entry at LSN %d makes the event %s %s for the Queue %s, and does not make the event visible", lsn, tag, describeCState(a), name)
 			}
 		case !ce.heldIn(lsn, lsn):
@@ -2228,7 +2232,7 @@ func describeCState(st cstate) string {
 // leader time now of the entry, and no SEEK of the tenant committed after
 // the delivery started, unless the event is in the band band out of the
 // Stream.
-func (c *TxChecker) checkSettleValid(lsn logentry.LSN, i int, g cgroup, ev cevent, f keyspace.ConsumerInflight, band keyspace.ConsumerBand, now int64, fromSettle bool) {
+func (c *TxChecker) checkSettleValid(lsn logentry.LSN, i int, g cgroup, ev cevent, f keyspace.ConsumerInflight, band keyspace.ConsumerBand, now ids.EpochMicros, fromSettle bool) {
 	cc := c.consumers
 	by := "a lone settlement"
 	if !fromSettle && i >= 0 {
@@ -2263,7 +2267,7 @@ type firstDelivery struct {
 // of a tenant holds its events by their places: an event that became
 // visible by its visible_at and seq, and an event that a REDRIVE moved back
 // at the end of the queue.
-func (c *TxChecker) checkFirstDeliveries(lsn logentry.LSN, shard string, g cgroup, firsts []firstDelivery) {
+func (c *TxChecker) checkFirstDeliveries(lsn logentry.LSN, shard ids.ShardID, g cgroup, firsts []firstDelivery) {
 	cc := c.consumers
 	st := cc.shards[shard].groups[g]
 	name := cc.consumerName(g.consumer)
@@ -2273,8 +2277,8 @@ func (c *TxChecker) checkFirstDeliveries(lsn logentry.LSN, shard string, g cgrou
 			if compareQueuePlaces(p.placeOf(), fd.place) >= 0 {
 				continue
 			}
-			if p.event.HasOrderingKey {
-				if _, held := st.locks[p.event.OrderingKey]; held {
+			if key, ok := p.event.OrderingKey.Get(); ok {
+				if _, held := st.locks[key]; held {
 					continue
 				}
 			}
@@ -2295,7 +2299,7 @@ func (c *TxChecker) checkFirstDeliveries(lsn logentry.LSN, shard string, g cgrou
 // dlqHeld is the bytes that the limits of the DLQs count on a shard: of
 // each Consumer, and of each tenant of a Consumer.
 type dlqHeld struct {
-	shard  map[uint64]uint64
+	shard  map[ids.ObjectID]uint64
 	tenant map[cgroup]uint64
 }
 
@@ -2319,7 +2323,7 @@ func (c *TxChecker) dlqOver(g cgroup, held dlqHeld) bool {
 // process for its Consumer id, counts in the limits of the DLQ: an event
 // that a REDRIVE moved back, out of the Stream or, for a Consumer that is
 // not a Queue, in the Stream.
-func (cc *consumerChecker) heldOutOfDLQ(id uint64, v cval) bool {
+func (cc *consumerChecker) heldOutOfDLQ(id ids.ObjectID, v cval) bool {
 	redriven := v.pending.FromRedrive
 	if v.kind == ckInflight {
 		redriven = v.inflight.FromRedrive
@@ -2353,7 +2357,7 @@ func tenantOfGroup(g cgroup) (string, bool) {
 	if !has {
 		return "", false
 	}
-	return sqlmodel.TenantRef(g.tenant.TypeID(), id), true
+	return sqlmodel.TenantRef(uint64(g.tenant.TypeID()), id), true
 }
 
 // describeGroupTenant describes the tenant of g for a message.
@@ -2364,7 +2368,7 @@ func describeGroupTenant(g cgroup) string {
 
 // checkGroup checks EV-6 on the tenant g of a Consumer on the shard after
 // the entry at lsn: at most one event of each ordering key is in process.
-func (c *TxChecker) checkGroup(lsn logentry.LSN, shard string, g cgroup) {
+func (c *TxChecker) checkGroup(lsn logentry.LSN, shard ids.ShardID, g cgroup) {
 	st := c.consumers.shards[shard].groups[g]
 	if st == nil {
 		return
@@ -2372,31 +2376,31 @@ func (c *TxChecker) checkGroup(lsn logentry.LSN, shard string, g cgroup) {
 	held := map[string][][16]byte{}
 	deferred := map[string]bool{}
 	for id, v := range st.inflight {
-		if v.inflight.Event.HasOrderingKey {
-			held[v.inflight.Event.OrderingKey] = append(held[v.inflight.Event.OrderingKey], id)
-			deferred[v.inflight.Event.OrderingKey] = deferred[v.inflight.Event.OrderingKey] || v.inflight.State == keyspace.StateDeferred
+		if key, ok := v.inflight.Event.OrderingKey.Get(); ok {
+			held[key] = append(held[key], id)
+			deferred[key] = deferred[key] || v.inflight.State == keyspace.StateDeferred
 		}
 	}
 	for _, v := range st.pending {
-		if v.event.HasOrderingKey && deferred[v.event.OrderingKey] {
+		if key, ok := v.event.OrderingKey.Get(); ok && deferred[key] {
 			c.consumers.scenes[SceneDeferredHoldsKey]++
 			break
 		}
 	}
 	for _, key := range slices.Sorted(maps.Keys(held)) {
-		if ids := held[key]; len(ids) > 1 {
-			slices.SortFunc(ids, func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) })
-			c.add("EV-6", "after the committed entry at LSN %d, the Consumer %s has %d events of one ordering key %s in process, such as %s and %s", lsn, c.consumers.consumerName(g.consumer), len(ids), describeGroupTenant(g), c.eventTagOf(ids[0]), c.eventTagOf(ids[1]))
+		if evs := held[key]; len(evs) > 1 {
+			slices.SortFunc(evs, func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) })
+			c.add("EV-6", "after the committed entry at LSN %d, the Consumer %s has %d events of one ordering key %s in process, such as %s and %s", lsn, c.consumers.consumerName(g.consumer), len(evs), describeGroupTenant(g), c.eventTagOf(evs[0]), c.eventTagOf(evs[1]))
 		}
 	}
 }
 
 // checkDLQSizes checks EV-9 on the DLQs of the Consumers of the tenants
 // touched on the shard after the entry at lsn.
-func (c *TxChecker) checkDLQSizes(lsn logentry.LSN, shard string, touched map[cgroup]bool) {
+func (c *TxChecker) checkDLQSizes(lsn logentry.LSN, shard ids.ShardID, touched map[cgroup]bool) {
 	cc := c.consumers
 	s := cc.shards[shard]
-	seen := map[uint64]bool{}
+	seen := map[ids.ObjectID]bool{}
 	for g := range touched {
 		seen[g.consumer] = true
 	}
@@ -2435,11 +2439,11 @@ func (c *TxChecker) checkDLQSizes(lsn logentry.LSN, shard string, touched map[cg
 // scheduledQueues returns the Queues whose events the entry at lsn
 // appends and schedules: the entry changes the events of the Queue that are
 // not settled, and may change no state of a Consumer.
-func (c *TxChecker) scheduledQueues(lsn logentry.LSN) map[uint64]bool {
-	out := map[uint64]bool{}
+func (c *TxChecker) scheduledQueues(lsn logentry.LSN) map[ids.ObjectID]bool {
+	out := map[ids.ObjectID]bool{}
 	for _, ce := range c.streams.appended[lsn] {
-		if ce.schedAt == lsn && c.consumers.queues[uint64(ce.stream)] != nil {
-			out[uint64(ce.stream)] = true
+		if ce.schedAt == lsn && c.consumers.queues[ce.stream] != nil {
+			out[ce.stream] = true
 		}
 	}
 	return out
@@ -2451,7 +2455,7 @@ func (c *TxChecker) scheduledQueues(lsn logentry.LSN) map[uint64]bool {
 // bytes on the shard, and those of each tenant at most its
 // max_size_per_tenant. An ACK and a move to the DLQ take an event out of
 // them at once.
-func (c *TxChecker) checkQueueSizes(lsn logentry.LSN, shard string, queues map[uint64]bool) {
+func (c *TxChecker) checkQueueSizes(lsn logentry.LSN, shard ids.ShardID, queues map[ids.ObjectID]bool) {
 	cc := c.consumers
 	var groups map[cgroup]*cgroupState
 	if s := cc.shards[shard]; s != nil {
@@ -2477,7 +2481,7 @@ func (c *TxChecker) checkQueueSizes(lsn logentry.LSN, shard string, queues map[u
 			}
 		}
 		for _, ce := range c.streams.sched[shard] {
-			if uint64(ce.stream) == id {
+			if ids.ObjectID(uint64(ce.stream)) == id {
 				add(ce.event.Tenant, eventSize(ce.event))
 			}
 		}
@@ -2498,7 +2502,7 @@ func (c *TxChecker) checkQueueSizes(lsn logentry.LSN, shard string, queues map[u
 // the events that wait, before the gate of the backfill of a SEEK
 // (seekGate), one for each ordering key that no event in process holds, up
 // to the max_inflight_per_tenant of the Consumer.
-func (c *TxChecker) capacity(shard string, g cgroup, now int64) int {
+func (c *TxChecker) capacity(shard ids.ShardID, g cgroup, now ids.EpochMicros) int {
 	st := c.consumers.shards[shard].groups[g]
 	if st == nil || c.fenceBlocks(g.tenant) {
 		return 0
@@ -2513,13 +2517,14 @@ func (c *TxChecker) capacity(shard string, g cgroup, now int64) int {
 	keys := map[string]bool{}
 	gate, gated := c.seekGate(shard, g)
 	for id, v := range st.pending {
-		switch _, held := st.locks[v.event.OrderingKey]; {
+		key, hasKey := v.event.OrderingKey.Get()
+		switch _, held := st.locks[key]; {
 		case gated && compareQueuePlaces(v.placeOf(), gate) > 0:
 		case st.inflight[id] != nil:
-		case !v.event.HasOrderingKey:
+		case !hasKey:
 			firsts++
-		case !held && !keys[v.event.OrderingKey]:
-			keys[v.event.OrderingKey] = true
+		case !held && !keys[key]:
+			keys[key] = true
 			firsts++
 		}
 	}
@@ -2549,16 +2554,20 @@ func (c *TxChecker) capacity(shard string, g cgroup, now int64) int {
 // before the places of the events that wait after the cursor, so a delivery
 // of such an event would break the order of the places. gated is false when
 // the tenant has no such backfill.
-func (c *TxChecker) seekGate(shard string, g cgroup) (gate queuePlace, gated bool) {
+func (c *TxChecker) seekGate(shard ids.ShardID, g cgroup) (gate queuePlace, gated bool) {
 	key, err := keyspace.ConsumerTenantStatsKey(g.consumer, g.tenant)
 	if err != nil {
 		return queuePlace{}, false
 	}
 	v := c.consumers.shards[shard].kv[string(key)]
-	if v == nil || !v.stats.HasSeekBackfill {
+	if v == nil {
 		return queuePlace{}, false
 	}
-	gate.pos = keyspace.ConsumerQueuePos{QueuedAt: v.stats.SeekBackfillAt, EnqueueSeq: v.stats.SeekBackfillSeq}
+	backfill, ok := v.stats.SeekBackfill.Get()
+	if !ok {
+		return queuePlace{}, false
+	}
+	gate.pos = keyspace.ConsumerQueuePos{QueuedAt: backfill.At, EnqueueSeq: backfill.Seq}
 	for i := range gate.id {
 		gate.id[i] = 0xff
 	}
@@ -2567,7 +2576,7 @@ func (c *TxChecker) seekGate(shard string, g cgroup) (gate queuePlace, gated boo
 
 // deliverable reports whether the tenant g of a Consumer on the shard can
 // take a delivery at the leader time now.
-func (c *TxChecker) deliverable(shard string, g cgroup, now int64) bool {
+func (c *TxChecker) deliverable(shard ids.ShardID, g cgroup, now ids.EpochMicros) bool {
 	return c.capacity(shard, g, now) > 0
 }
 
@@ -2584,11 +2593,11 @@ func (c *TxChecker) deliverable(shard string, g cgroup, now int64) bool {
 // and starts its pairs again. EV-8 holds for the streams of Consume of
 // every tenant, so the check leaves the Consumers and the Queues that a
 // stream of one tenant took a delivery of.
-func (c *TxChecker) checkFairness(lsn logentry.LSN, shard string, capBefore map[cgroup]int, delivered map[cgroup]int, shrunk map[cgroup]bool) {
+func (c *TxChecker) checkFairness(lsn logentry.LSN, shard ids.ShardID, capBefore map[cgroup]int, delivered map[cgroup]int, shrunk map[cgroup]bool) {
 	cc := c.consumers
 	s := cc.shards[shard]
 	now := c.leaderTime[lsn].UnixMicro()
-	consumers := map[uint64]bool{}
+	consumers := map[ids.ObjectID]bool{}
 	for g := range delivered {
 		if !cc.oneTenant[cc.consumerName(g.consumer)] {
 			consumers[g.consumer] = true
@@ -2620,7 +2629,7 @@ func (c *TxChecker) checkFairness(lsn logentry.LSN, shard string, capBefore map[
 					delete(s.fair, p)
 					continue
 				}
-				if da >= ca || db >= cb || !c.deliverable(shard, a, now) || !c.deliverable(shard, b, now) {
+				if da >= ca || db >= cb || !c.deliverable(shard, a, ids.EpochMicros(now)) || !c.deliverable(shard, b, ids.EpochMicros(now)) {
 					delete(s.fair, p)
 					continue
 				}
@@ -2665,7 +2674,7 @@ func fairOrderExists(d0, ca, cb, da, db int) bool {
 // shard, when the batch purges a tenant: no Consumer of the shard has state
 // of the tenant, and the entry writes at most purgeConsumerWrites keys of
 // the state of each Consumer.
-func (c *TxChecker) checkPurge(lsn logentry.LSN, i int, shard string, writes map[uint64]int) {
+func (c *TxChecker) checkPurge(lsn logentry.LSN, i int, shard ids.ShardID, writes map[ids.ObjectID]int) {
 	if i < 0 {
 		return
 	}
@@ -2775,9 +2784,9 @@ func (c *TxChecker) checkProbes() {
 // and the tag of the payload of the committed event.
 func (c *TxChecker) checkDeliveries() {
 	cc := c.consumers
-	ids := map[string]uint64{}
+	consumerIDs := map[string]ids.ObjectID{}
 	for id, name := range cc.names {
-		ids[name] = id
+		consumerIDs[name] = id
 	}
 	for _, rc := range c.consumes {
 		if rc.Kind != history.ConsumeDelivery || rc.Delivery == nil {
@@ -2785,10 +2794,10 @@ func (c *TxChecker) checkDeliveries() {
 		}
 		d := rc.Delivery
 		r, err := keyspace.DecodeReceipt(d.Receipt)
-		id, known := ids[rc.Consumer]
+		id, known := consumerIDs[rc.Consumer]
 		rtn, rhas := r.Tenant.ID()
 		if rhas {
-			rtn = sqlmodel.TenantRef(r.Tenant.TypeID(), rtn)
+			rtn = sqlmodel.TenantRef(uint64(r.Tenant.TypeID()), rtn)
 		}
 		if err != nil || r.Kind != keyspace.ReceiptDelivery || !known || r.ObjectID != id || EventIDText(r.EventID) != d.EventID || rhas != (d.Tenant != "") || rtn != d.Tenant {
 			c.add("EV-4", "record %d of the Consumers is a delivery of the event %s to the Consumer %s, %s, and its receipt does not name a delivery of that event of that tenant to that Consumer", rc.Index, d.Tag, rc.Consumer, describeTenant(d.Tenant != "", d.Tenant))
@@ -2809,7 +2818,7 @@ func (c *TxChecker) checkDeliveries() {
 		switch {
 		case start == nil:
 			c.add("EV-4", "record %d of the Consumers is a delivery of the event %s to the Consumer %s, and no committed entry started the delivery that its receipt names", rc.Index, tag, rc.Consumer)
-		case start.f.DeliverCount != d.DeliverCount || start.f.AckWaitMicros != d.AckWaitMicros:
+		case start.f.DeliverCount != d.DeliverCount || start.f.AckWaitMicros != ids.DurationMicros(d.AckWaitMicros):
 			c.add("EV-4", "record %d of the Consumers is a delivery of the event %s to the Consumer %s with the deliver_count %d and the ack_wait of %d microseconds, and the committed entry at LSN %d started that delivery with %d and %d", rc.Index, tag, rc.Consumer, d.DeliverCount, d.AckWaitMicros, start.lsn, start.f.DeliverCount, start.f.AckWaitMicros)
 		case r.SeekEpoch != start.epoch:
 			c.add("EV-4", "record %d of the Consumers is a delivery of the event %s to the Consumer %s whose receipt names the SEEK epoch %d of its tenant, and the tenant had the epoch %d after the committed entry at LSN %d that started the delivery", rc.Index, tag, rc.Consumer, r.SeekEpoch, start.epoch, start.lsn)
@@ -2879,9 +2888,9 @@ func isReceiptInvalid(reason string) bool { return reason == reasons.ReceiptInva
 // it holds at some LSN from lo to hi.
 func (c *TxChecker) checkConsumerReads() {
 	cc := c.consumers
-	ids := map[string]uint64{}
+	consumerIDs := map[string]ids.ObjectID{}
 	for id, name := range cc.names {
-		ids[name] = id
+		consumerIDs[name] = id
 	}
 	quiet := c.quietWindows()
 	for i, op := range c.ops {
@@ -2901,9 +2910,9 @@ func (c *TxChecker) checkConsumerReads() {
 			cross := crossTenantRead(s)
 			inScope := func(ev cevent) bool {
 				ce := c.streams.byID[ev.id]
-				return ev.consumer == ids[name] && (ce == nil || ce.event.HasTenant == cross)
+				return ev.consumer == consumerIDs[name] && (ce == nil || ce.event.HasTenant == cross)
 			}
-			seen, err := readConsumerEvents(res[j], name, ids)
+			seen, err := readConsumerEvents(res[j], name, consumerIDs)
 			if err != nil {
 				c.add("", "statement %d of operation %d reads the events of the Consumers, and its result is not events: %v", j, op.ID, err)
 				continue
@@ -2940,7 +2949,7 @@ func (c *TxChecker) checkConsumerReads() {
 // readConsumerEvents returns the number of the rows of each event of the
 // Consumers that the result res of a read of the DLQ of the Consumer name
 // holds. ids holds the ID of each Consumer by its name.
-func readConsumerEvents(res history.StepResult, name string, ids map[string]uint64) (map[cevent]int, error) {
+func readConsumerEvents(res history.StepResult, name string, consumerIDs map[string]ids.ObjectID) (map[cevent]int, error) {
 	idCol := slices.IndexFunc(res.Columns, func(c history.Column) bool { return c.Name == "_event_id" })
 	if idCol < 0 {
 		return nil, fmt.Errorf("the result has no column of the event ID")
@@ -2955,7 +2964,7 @@ func readConsumerEvents(res history.StepResult, name string, ids map[string]uint
 		if err != nil {
 			return nil, err
 		}
-		cid, ok := ids[name]
+		cid, ok := consumerIDs[name]
 		if !ok {
 			return nil, fmt.Errorf("the Consumer %s has no committed definition", name)
 		}
@@ -2997,14 +3006,14 @@ func (c *TxChecker) checkConsumerDefs(b *batchRun, ch *entryChanges, add func(in
 		if slices.Contains(slices.Collect(maps.Values(ch.consumerNames)), id) {
 			continue
 		}
-		name := cc.consumerName(uint64(id))
+		name := cc.consumerName(id)
 		i := slices.IndexFunc(b.alteredConsumers, func(a *syntax.AlterConsumer) bool { return a.Name.Name.Name == name })
 		alter, ok := consumerAlterOf("ALTER CONSUMER " + name)
 		if i < 0 {
 			add("TX-2", "writes the definition of the Consumer %s, which no statement of the batch changes", name)
 			continue
 		}
-		old := cc.def(uint64(id))
+		old := cc.def(id)
 		if !ok || old == nil {
 			add("TX-2", "changes the Consumer %s, which the load does not change, or which has no definition before", name)
 			continue

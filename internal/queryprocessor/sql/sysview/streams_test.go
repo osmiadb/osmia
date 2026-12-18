@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -34,15 +35,15 @@ func putTenant(s *state, id catalog.ObjectID, kt keyspace.Tenant, pos uint64, e 
 		ScheduledCount: e.scheduled, ScheduledBytes: e.scheduledBytes, MinLivePos: pos,
 	}
 	if e.visible > 0 {
-		stats.OldestVisibleAt, stats.OldestVisibleSeq = e.oldest, pos+1
-		s.Put(keyspace.StreamShardAgeKey(uint64(id), e.oldest, pos+1), part)
+		stats.OldestVisibleAt, stats.OldestVisibleSeq = ids.EpochMicros(e.oldest), pos+1
+		s.Put(keyspace.StreamShardAgeKey(id, ids.EpochMicros(e.oldest), pos+1), part)
 	}
 	if e.scheduled > 0 {
-		stats.NextScheduledAt, stats.NextScheduledSeq = e.next, pos+2
-		s.Put(keyspace.StreamShardSchedKey(uint64(id), e.next, pos+2), part)
+		stats.NextScheduledAt, stats.NextScheduledSeq = ids.EpochMicros(e.next), pos+2
+		s.Put(keyspace.StreamShardSchedKey(id, ids.EpochMicros(e.next), pos+2), part)
 	}
-	s.Put(keyspace.StreamShardMinPosKey(uint64(id), pos, keyspace.StreamOwnerTenant), part)
-	key, err := keyspace.StreamTenantStatsKey(uint64(id), kt)
+	s.Put(keyspace.StreamShardMinPosKey(id, pos, keyspace.StreamOwnerTenant), part)
+	key, err := keyspace.StreamTenantStatsKey(id, kt)
 	if err != nil {
 		return err
 	}
@@ -53,7 +54,7 @@ func putTenant(s *state, id catalog.ObjectID, kt keyspace.Tenant, pos uint64, e 
 // putShard writes the counts of the events e of the Stream id on the shard
 // of s.
 func putShard(s *state, id catalog.ObjectID, e events) {
-	s.Put(keyspace.StreamShardStatsKey(uint64(id)), keyspace.EncodeStreamShardStats(keyspace.StreamShardStats{
+	s.Put(keyspace.StreamShardStatsKey(id), keyspace.EncodeStreamShardStats(keyspace.StreamShardStats{
 		NextSeq: e.visible + e.scheduled + 1, VisibleCount: e.visible, VisibleBytes: e.visibleBytes,
 		ScheduledCount: e.scheduled, ScheduledBytes: e.scheduledBytes,
 	}))
@@ -153,7 +154,7 @@ func TestSystemStreamTenantsCountsTheScheduledEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.Put(keyspace.StreamShardMinPosKey(uint64(def.ID), 5, keyspace.StreamOwnerConsumer(77)), held)
+	s.Put(keyspace.StreamShardMinPosKey(def.ID, 5, keyspace.StreamOwnerConsumer(77)), held)
 	readAs := func(tn string) map[string]systemviews.StreamTenantsRow[types.Value] {
 		t.Helper()
 		c := s.context(t, tn)

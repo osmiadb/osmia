@@ -5,6 +5,8 @@ import (
 	"slices"
 	"testing"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
@@ -15,7 +17,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
-	"google.golang.org/protobuf/proto"
 )
 
 // fencedColWorld returns the KV state of the table t (tn, a tenant column
@@ -72,7 +73,7 @@ func fencedColWorld(t *testing.T) (*pageTestTxn, *colTestTxn) {
 	// A commit writes the counter of the row IDs of each tenant that wrote
 	// a row, which the transaction of the test does not.
 	for _, kt := range sealed {
-		key, err := keyspace.RowIdCounterKey(uint64(tbl.ID), kt)
+		key, err := keyspace.RowIdCounterKey(tbl.ID, kt)
 		if err != nil {
 			t.Fatal(err)
 		}

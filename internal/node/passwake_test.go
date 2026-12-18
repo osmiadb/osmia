@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -80,7 +81,7 @@ func TestANewConsumerWakesItsBackfill(t *testing.T) {
 		c.StartAt = catalog.StartEarliest
 		id := createConsumer(t, n, "w", def, "jobs", c)
 		meta := readState(t, shardOf(n, "tenant-a"), func(v *statemachine.View) (keyspace.ConsumerShardMeta, error) {
-			m, _, err := consumerMeta(v, uint64(id))
+			m, _, err := consumerMeta(v, id)
 			return m, err
 		})
 		if !meta.BackfillDone {
@@ -100,12 +101,12 @@ func TestASeekWakesItsBackfill(t *testing.T) {
 		id := createConsumer(t, n, "w", def, "jobs", consumerDef())
 		emitEvents(t, n, def.ID, *def, "tenant-a", commitrequest.MaxSeekEvents()+1)
 		sh := shardOf(n, "tenant-a")
-		commitAsProcessor(t, n, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{
-			commitrequest.ConsumerSeek{Stream: logentry.StreamID(def.ID), Consumer: uint64(id), HasTenant: true, TenantTypeID: testTenantType, Tenant: "tenant-a", To: commitrequest.SeekEarliest},
+		commitAsProcessor(t, n, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), StreamOps: []commitrequest.StreamOp{
+			commitrequest.ConsumerSeek{Stream: def.ID, Consumer: id, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "tenant-a"), To: commitrequest.SeekEarliest},
 		}})
 		n.o.Executor.RunUntilQuiet()
 		seeking := readState(t, sh, func(v *statemachine.View) (bool, error) {
-			_, _, found, err := firstKey(v, keyspace.ConsumerSeekSpan(uint64(id)))
+			_, _, found, err := firstKey(v, keyspace.ConsumerSeekSpan(id))
 			return found, err
 		})
 		if seeking {
@@ -122,10 +123,10 @@ func TestATruncateAndAPurgeWakeTheRetirement(t *testing.T) {
 		op   func(id catalog.ObjectID, tenant string) commitrequest.StreamOp
 	}{
 		{"truncate", func(id catalog.ObjectID, tenant string) commitrequest.StreamOp {
-			return commitrequest.StreamTruncate{Stream: logentry.StreamID(id), HasTenant: true, TenantTypeID: testTenantType, Tenant: tenant}
+			return commitrequest.StreamTruncate{Stream: id, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), tenant)}
 		}},
 		{"purge", func(id catalog.ObjectID, tenant string) commitrequest.StreamOp {
-			return commitrequest.StreamPurgeTenant{Stream: logentry.StreamID(id), TenantTypeID: testTenantType, Tenant: tenant}
+			return commitrequest.StreamPurgeTenant{Stream: id, TenantTypeID: testTenantType, Tenant: tenant}
 		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -135,7 +136,7 @@ func TestATruncateAndAPurgeWakeTheRetirement(t *testing.T) {
 				id := createStream(t, n, "s", def)
 				emitEvents(t, n, id, def, "tenant-a", 3)
 				sh := shardOf(n, "tenant-a")
-				commitAsProcessor(t, n, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{c.op(id, "tenant-a")}})
+				commitAsProcessor(t, n, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), StreamOps: []commitrequest.StreamOp{c.op(id, "tenant-a")}})
 				n.o.Executor.RunUntilQuiet()
 				if got := readStream(t, sh, id); got.runs != 1 || len(got.live) != 0 {
 					t.Errorf("after the %s, the stream has %d runs of deleted positions and the events at %v, want 1 run and none", c.name, got.runs, got.live)
@@ -173,7 +174,7 @@ func TestAWokenPassReadsTheEntryThatWokeIt(t *testing.T) {
 		n.afterApply.Store(&hook)
 		var eid [16]byte
 		eid[0] = 0x03
-		ans, err := sh.adj.Load().Commit(t.Context(), commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{
+		ans, err := sh.adj.Load().Commit(t.Context(), commitrequest.Request{Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), StreamOps: []commitrequest.StreamOp{
 			commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: limitsOf(def), Event: logentry.StreamEvent{EventID: eid, HasTenant: true, TenantTypeID: testTenantType, Tenant: b, Payload: []byte("held")}},
 		}})
 		if err != nil || ans.Kind != commitrequest.Committed || ans.LSN != held {
@@ -181,8 +182,8 @@ func TestAWokenPassReadsTheEntryThatWokeIt(t *testing.T) {
 		}
 		sh.adj.Load().Release(ans.Ticket)
 		<-paused
-		commitAsProcessor(t, n, sh, commitrequest.Request{Snapshot: held, Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{
-			commitrequest.StreamTruncate{Stream: logentry.StreamID(id), HasTenant: true, TenantTypeID: testTenantType, Tenant: a},
+		commitAsProcessor(t, n, sh, commitrequest.Request{Snapshot: held, BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), StreamOps: []commitrequest.StreamOp{
+			commitrequest.StreamTruncate{Stream: id, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), a)},
 		}})
 		quiet := make(chan struct{})
 		go func() {
@@ -211,14 +212,14 @@ func TestAMoveToTheDLQThatStopsWakesThePass(t *testing.T) {
 		cdef := consumerDef()
 		limit := uint64(catalog.DeadLetterMaxSizeMinBytes)
 		cdef.HasDeadLetterMaxSizePerTenant, cdef.DeadLetterMaxSizePerTenant = true, limit
-		id := uint64(createConsumer(t, n, "w", def, "jobs", cdef))
+		id := createConsumer(t, n, "w", def, "jobs", cdef)
 		sh := shardOf(n, "tenant-a")
 		next := uint32(0)
 		insert := func(payload int) commitrequest.StreamOp {
 			next++
 			ev := logentry.StreamEvent{HasTenant: true, TenantTypeID: testTenantType, Tenant: "tenant-a", Payload: make([]byte, payload)}
 			ev.EventID = [16]byte{0x0d, 12: byte(next >> 24), 13: byte(next >> 16), 14: byte(next >> 8), 15: byte(next)}
-			return commitrequest.ConsumerInsertDLQ{Stream: logentry.StreamID(def.ID), Consumer: id, Event: ev, Reason: keyspace.DeadLetterTerm}
+			return commitrequest.ConsumerInsertDLQ{Stream: def.ID, Consumer: id, Event: ev, Reason: keyspace.DeadLetterTerm}
 		}
 		const small = 1005
 		size := insert(900).(commitrequest.ConsumerInsertDLQ).Event.Size()
@@ -231,10 +232,10 @@ func TestAMoveToTheDLQThatStopsWakesThePass(t *testing.T) {
 			for range 5 {
 				ops = append(ops, insert(900))
 			}
-			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: ops})
+			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), StreamOps: ops})
 		}
 		overhead := insert(0).(commitrequest.ConsumerInsertDLQ).Event.Size()
-		commitAsProcessor(t, n, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{
+		commitAsProcessor(t, n, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), StreamOps: []commitrequest.StreamOp{
 			insert(int(limit - size/2 - overhead)),
 		}})
 		n.o.Executor.RunUntilQuiet()

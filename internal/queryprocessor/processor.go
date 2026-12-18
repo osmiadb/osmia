@@ -140,6 +140,7 @@ import (
 	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -321,7 +322,7 @@ type Config struct {
 	Catalogs *catalog.Versions
 	// ShardID is the canonical shard ID of this Processor when part of a
 	// multi-shard node.
-	ShardID string
+	ShardID ids.ShardID
 	// SkipBootstrap skips bootstrapping the empty catalog in Start (used by
 	// Data Shards that receive their catalog from Meta via CatalogSyncer).
 	SkipBootstrap bool
@@ -343,7 +344,7 @@ type Processor struct {
 	wall       clock.Clock
 	metrics    Metrics
 	router     ShardRouter
-	shardID    string
+	shardID    ids.ShardID
 	multiShard bool
 	// ref is the projection of the SHARED tables, or nil.
 	ref Ref
@@ -433,7 +434,7 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 // the last state of s. When the state has no catalog, it returns the ID that
 // the entry that starts the catalog gives. The Adjudicator of a term starts
 // at it.
-func HighestObjectID(s Storage) (uint64, error) {
+func HighestObjectID(s Storage) (ids.ObjectID, error) {
 	highest, found, err := idCounter(s)
 	if err != nil {
 		return 0, err
@@ -441,7 +442,7 @@ func HighestObjectID(s Storage) (uint64, error) {
 	if !found {
 		highest = catalog.PublicID
 	}
-	return uint64(highest), nil
+	return highest, nil
 }
 
 // idCounter returns the highest object ID that the id_counter key of the last
@@ -477,7 +478,7 @@ func (p *Processor) bootstrap(ctx context.Context, lsn logentry.LSN) error {
 			writes = append(writes, commitrequest.Point(put.Key))
 		}
 	}
-	ans, err := p.adj.Commit(ctx, commitrequest.Request{Snapshot: lsn, Writes: writes, Mutations: mutations, Catalog: lsn, ChangesCatalog: true})
+	ans, err := p.adj.Commit(ctx, commitrequest.Request{Snapshot: lsn, Writes: writes, Mutations: mutations, BaseCatalogVersion: ids.CatalogVersion(lsn), ChangesCatalog: true})
 	switch {
 	case err != nil:
 		return err
@@ -535,7 +536,7 @@ func (p *Processor) isTenantShard() bool {
 // refTenant returns the tenant of the keys of tn.
 func refTenant(tn tenant.Key) keyspace.Tenant {
 	if id, ok := tn.Get(); ok {
-		return keyspace.ForTenant(tn.TypeID(), id)
+		return keyspace.ForTenant(ids.TenantTypeID(tn.TypeID()), id)
 	}
 	return keyspace.NoTenant()
 }

@@ -137,6 +137,11 @@ func TestRejectsABrokenListOfKeys(t *testing.T) {
 			want: `defs/keys.txtpb: item 1: the part "primary key" of the kind "table_row" comes after a part with the encoding opaque; put the parts with that encoding last`,
 		},
 		{
+			name: "an unsigned part whose name gives no Go type",
+			edit: edit(`parts: "table ID"`, `parts: "table number"`),
+			want: `defs/keys.txtpb: item 1: the part "table number" of the kind "table_row" has the encoding uint, and its name gives no Go type; name an ID of a kind that the generator knows, or add the name to the generator`,
+		},
+		{
 			name: "a kind with two tenant IDs",
 			edit: edit(`encodings: "uint"`, `encodings: "tenant"`),
 			want: `defs/keys.txtpb: item 1: the part "tenant ID" of the kind "table_row" gives the Go name "tenant", which is empty or the name of another part of the kind`,
@@ -173,13 +178,13 @@ func TestGeneratesTheCodecsOfEachKind(t *testing.T) {
 	src := string(want["internal/format/keyspace/zz_generated.go"])
 	for _, line := range []string{
 		// A kind whose table can have a tenant column takes a Tenant.
-		"func TableRowPrefix(tableID uint64, tenant Tenant) ([]byte, error) {",
-		"func DecodeTableRowPrefix(key []byte, tenantTypeID uint64) (tableID uint64, tenant Tenant, rest []byte, err error) {",
-		"func TableRowSpan(tableID uint64, scope Scope) (Span, error) {",
-		"func TableRowGroupSpan(tableID uint64) Span {",
+		"func TableRowPrefix(tableID ids.ObjectID, tenant Tenant) ([]byte, error) {",
+		"func DecodeTableRowPrefix(key []byte, tenantTypeID ids.TenantTypeID) (tableID ids.ObjectID, tenant Tenant, rest []byte, err error) {",
+		"func TableRowSpan(tableID ids.ObjectID, scope Scope) (Span, error) {",
+		"func TableRowGroupSpan(tableID ids.ObjectID) Span {",
 		// A kind that the list describes in full gives the whole key.
-		"func NameKey(namespaceID uint64, name string) []byte {",
-		"func DecodeNameKey(key []byte) (namespaceID uint64, name string, err error) {",
+		"func NameKey(namespaceID ids.ObjectID, name string) []byte {",
+		"func DecodeNameKey(key []byte) (namespaceID ids.ObjectID, name string, err error) {",
 		"func IdCounterKey() []byte {",
 		// A kind that always has a tenant ID has no flag for it.
 		"func DecodeIdempotencyKeyPrefix(key []byte) (tenant Tenant, rest []byte, err error) {",
@@ -187,14 +192,14 @@ func TestGeneratesTheCodecsOfEachKind(t *testing.T) {
 		// stream_event key always has a tenant part. A row ID counter and a
 		// row ID map key have a tenant ID only in a table with a tenant
 		// column, and a row ID map key ends with a row ID.
-		"func StreamMetaPrefix(streamID uint64) []byte {",
-		"func DecodeStreamMetaPrefix(key []byte) (streamID uint64, rest []byte, err error) {",
-		"func StreamEventPrefix(streamID uint64, tenant Tenant) ([]byte, error) {",
-		"func RowIdCounterKey(tableID uint64, tenant Tenant) ([]byte, error) {",
-		"func DecodeRowIdCounterKey(key []byte, tenantTypeID uint64) (tableID uint64, tenant Tenant, err error) {",
-		"func RowIdCounterGroupSpan(tableID uint64) Span {",
-		"func RowIdMapKey(tableID uint64, tenant Tenant, rowID uint64) ([]byte, error) {",
-		"func DecodeRowIdMapKey(key []byte, tenantTypeID uint64) (tableID uint64, tenant Tenant, rowID uint64, err error) {",
+		"func StreamMetaPrefix(streamID ids.ObjectID) []byte {",
+		"func DecodeStreamMetaPrefix(key []byte) (streamID ids.ObjectID, rest []byte, err error) {",
+		"func StreamEventPrefix(streamID ids.ObjectID, tenant Tenant) ([]byte, error) {",
+		"func RowIdCounterKey(tableID ids.ObjectID, tenant Tenant) ([]byte, error) {",
+		"func DecodeRowIdCounterKey(key []byte, tenantTypeID ids.TenantTypeID) (tableID ids.ObjectID, tenant Tenant, err error) {",
+		"func RowIdCounterGroupSpan(tableID ids.ObjectID) Span {",
+		"func RowIdMapKey(tableID ids.ObjectID, tenant Tenant, rowID ids.RowID) ([]byte, error) {",
+		"func DecodeRowIdMapKey(key []byte, tenantTypeID ids.TenantTypeID) (tableID ids.ObjectID, tenant Tenant, rowID ids.RowID, err error) {",
 		"func Group(key []byte) int {",
 		"\tcase keys.IdempotencyKey, keys.TenantFence, keys.OutboxMeta, keys.InboxDedup:\n\t\t_, rest, err = decodeTenant(key[tag:])",
 		// A bucket range of a kind that always has a tenant part is in one
@@ -203,6 +208,12 @@ func TestGeneratesTheCodecsOfEachKind(t *testing.T) {
 		"\t\tspan, err := typeBucketSpan(key, scope.typeID, scope.start, scope.end)\n\t\tif err != nil {\n\t\t\treturn Span{}, fmt.Errorf(\"encode a key of the kind idempotency_key: %w\", err)",
 		"\t\tspan, err := bucketSpan(key, scope.typeID, scope.start, scope.end)\n\t\tif err != nil {\n\t\t\treturn Span{}, fmt.Errorf(\"encode a key of the kind table_row: %w\", err)",
 		"\ttenant, rest, err = decodeTableTenant(rest, tenantTypeID)\n",
+		// A part names the Go type of its ID, and a 32-bit ID decodes with a
+		// bound on its value.
+		"func IndexEntryPrefix(tableID ids.ObjectID, indexID ids.IndexID, tenant Tenant) ([]byte, error) {",
+		"\tindexID, rest, err = keyenc.DecodeIndexID(rest)\n",
+		"\ttableID, rest, err = keyenc.DecodeObjectID(rest)\n",
+		"func OutboxPayloadPrefix(emitHour uint64, tenant Tenant) ([]byte, error) {",
 	} {
 		if !strings.Contains(src, line) {
 			t.Errorf("the generated Go code does not contain %q", line)

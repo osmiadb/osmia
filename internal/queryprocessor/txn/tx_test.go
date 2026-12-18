@@ -421,8 +421,8 @@ func TestTheRequestHoldsTheReadsTheWritesAndTheMarks(t *testing.T) {
 				t.Fatal(err)
 			}
 			wantReads := points(read, catalog.DescriptorKey(9), checked)
-			if !slices.EqualFunc(req.Reads, wantReads, sameRange) || req.Snapshot != 7 || req.Catalog != 5 {
-				t.Errorf("the request reads %v at LSN %d with the catalog version %d, want %v at LSN 7 with the catalog version of the snapshot, 5", req.Reads, req.Snapshot, req.Catalog, wantReads)
+			if !slices.EqualFunc(req.Reads, wantReads, sameRange) || req.Snapshot != 7 || req.BaseCatalogVersion != 5 {
+				t.Errorf("the request reads %v at LSN %d with the catalog version %d, want %v at LSN 7 with the catalog version of the snapshot, 5", req.Reads, req.Snapshot, req.BaseCatalogVersion, wantReads)
 			}
 			for i, want := range []Conflicted{
 				{Step: 0, InStep: true},

@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 )
@@ -17,7 +18,7 @@ func TestMultiViewReadsAnEventOnTheShardOfTheKey(t *testing.T) {
 	emit := func(sh *instrumentedShard, tenant, payload string) {
 		t.Helper()
 		ans, err := sh.adj.Commit(t.Context(), commitrequest.Request{
-			Snapshot: sh.log.CommittedLSN(), Catalog: r.catalog,
+			Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(r.catalog),
 			StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{Stream: stream, Event: logentry.StreamEvent{
 				HasTenant: tenant != "", TenantTypeID: r.typeID, Tenant: tenant, Payload: []byte(payload),
 			}}},
@@ -39,7 +40,7 @@ func TestMultiViewReadsAnEventOnTheShardOfTheKey(t *testing.T) {
 		}
 		return k
 	}
-	eventKey, err := keyspace.StreamBySeqKey(stream, keyspace.ForTenant(r.typeID, r.tA), 1)
+	eventKey, err := keyspace.StreamBySeqKey(stream, keyspace.ForTenant(ids.TenantTypeID(r.typeID), r.tA), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,7 +49,7 @@ func TestMultiViewReadsAnEventOnTheShardOfTheKey(t *testing.T) {
 		key  []byte
 		want string
 	}{
-		{"a key of the state of a Consumer for a tenant", consumerKey(keyspace.ForTenant(r.typeID, r.tA)), "of a"},
+		{"a key of the state of a Consumer for a tenant", consumerKey(keyspace.ForTenant(ids.TenantTypeID(r.typeID), r.tA)), "of a"},
 		{"a key of the state of a Consumer for no tenant", consumerKey(keyspace.NoTenant()), "of none"},
 		{"a key of the events of a tenant", eventKey, "of a"},
 	} {
@@ -61,7 +62,7 @@ func TestMultiViewReadsAnEventOnTheShardOfTheKey(t *testing.T) {
 			t.Fatalf("StreamEventAt with %s = %q, %v, want %q", tc.name, ev.Payload, err, tc.want)
 		}
 	}
-	if _, err := mv.StreamEventAt(stream, consumerKey(keyspace.ForTenant(r.typeID, r.tB)), 0); err == nil {
+	if _, err := mv.StreamEventAt(stream, consumerKey(keyspace.ForTenant(ids.TenantTypeID(r.typeID), r.tB)), 0); err == nil {
 		t.Fatal("StreamEventAt on a shard with no such event returned no error")
 	}
 }

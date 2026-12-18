@@ -8,7 +8,9 @@ import (
 
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // takesVisible reports whether c takes for t, one of its tenants, the event
@@ -33,7 +35,7 @@ func (c *runConsumer) takesVisible(t *runCTenant, ev keyspace.ConsumerEvent) boo
 // takesVisible). The key of the tenant among the tenants whose SEEK goes on
 // stays while the backfill does.
 func (r *streamRun) seek(op commitrequest.ConsumerSeek) error {
-	c, t, ok := r.opTenant(op.Consumer, op.Stream, op.HasTenant, op.TenantTypeID, op.Tenant)
+	c, t, ok := r.opTenant(op.Consumer, op.Stream, op.Tenant)
 	if !ok {
 		return nil
 	}
@@ -41,7 +43,7 @@ func (r *streamRun) seek(op commitrequest.ConsumerSeek) error {
 		return fmt.Errorf("a SEEK of the queue %d, which has no SEEK", c.id)
 	}
 	r.ensureMeta(c)
-	was := t.stats.HasSeekBackfill
+	was := t.stats.SeekBackfill.IsSome()
 	if !r.forget(c, t) {
 		return nil
 	}
@@ -50,17 +52,20 @@ func (r *streamRun) seek(op commitrequest.ConsumerSeek) error {
 		st.SeekEpoch++
 	}
 	st.SeekFloor, st.SeekFloorAt, st.SeekFloorSeq = keyspace.SeekFloorNone, 0, 0
-	st.HasSeekBackfill, st.SeekBackfillAt, st.SeekBackfillSeq, st.SeekBackfillUntil = true, math.MinInt64, 0, r.now
+	backfill := keyspace.ConsumerSeekBackfill{At: math.MinInt64, Until: r.now}
+	st.SeekBackfill = opt.Some(backfill)
 	switch op.To {
 	case commitrequest.SeekEarliest:
 	case commitrequest.SeekLatest:
-		st.HasSeekBackfill, st.SeekBackfillAt, st.SeekBackfillUntil = false, 0, 0
+		st.SeekBackfill = opt.None[keyspace.ConsumerSeekBackfill]()
 	case commitrequest.SeekTime:
-		st.SeekFloor, st.SeekFloorAt, st.SeekBackfillAt = keyspace.SeekFloorTime, op.TimeMicros, op.TimeMicros
+		st.SeekFloor, st.SeekFloorAt = keyspace.SeekFloorTime, op.TimeMicros
+		backfill.At = op.TimeMicros
+		st.SeekBackfill = opt.Some(backfill)
 	case commitrequest.SeekSeq:
 		st.SeekFloor, st.SeekFloorSeq = keyspace.SeekFloorSeq, op.Seq
 	}
-	if st.HasSeekBackfill {
+	if st.SeekBackfill.IsSome() {
 		done, ok := r.seekFill(c, t, commitrequest.MaxSeekEvents())
 		if !ok {
 			return nil
@@ -70,13 +75,13 @@ func (r *streamRun) seek(op commitrequest.ConsumerSeek) error {
 		}
 	}
 	switch {
-	case st.HasSeekBackfill && !was:
+	case st.SeekBackfill.IsSome() && !was:
 		key, err := keyspace.ConsumerSeekKey(c.id, t.tenant)
 		if err != nil {
 			return err
 		}
 		r.cput(key, []byte{})
-	case !st.HasSeekBackfill && was && !r.delSeekKey(c, t):
+	case !st.SeekBackfill.IsSome() && was && !r.delSeekKey(c, t):
 		return nil
 	}
 	r.putMeta(c)
@@ -86,7 +91,15 @@ func (r *streamRun) seek(op commitrequest.ConsumerSeek) error {
 
 // endSeekBackfill clears the cursor of the backfill of a SEEK in st.
 func endSeekBackfill(st *keyspace.ConsumerTenantStats) {
-	st.HasSeekBackfill, st.SeekBackfillAt, st.SeekBackfillSeq, st.SeekBackfillUntil = false, 0, 0, 0
+	st.SeekBackfill = opt.None[keyspace.ConsumerSeekBackfill]()
+}
+
+// moveSeekCursor moves the cursor of the backfill of the SEEK of st to the
+// visible_at at and the sequence number seq.
+func moveSeekCursor(st *keyspace.ConsumerTenantStats, at ids.EpochMicros, seq uint64) {
+	b, _ := st.SeekBackfill.Get()
+	b.At, b.Seq = at, seq
+	st.SeekBackfill = opt.Some(b)
 }
 
 // delSeekKey deletes the key of t, a tenant of c, among the tenants whose
@@ -138,7 +151,7 @@ func (r *streamRun) forget(c *runConsumer, t *runCTenant) bool {
 	t.stats.InStream = keyspace.ConsumerBandCounts{}
 	if wasWaiting {
 		has := t.stats.Waiting() > 0
-		at := int64(0)
+		at := ids.EpochMicros(0)
 		if has {
 			var ok bool
 			if at, ok = r.earliestWait(c, t); !ok {
@@ -176,7 +189,8 @@ func (r *streamRun) seekFill(c *runConsumer, t *runCTenant, limit int) (done, ok
 	}
 	added := 0
 	for {
-		cursor, err := keyspace.StreamByVisibleAtKey(uint64(s.id), t.tenant, t.stats.SeekBackfillAt, t.stats.SeekBackfillSeq)
+		backfill, _ := t.stats.SeekBackfill.Get()
+		cursor, err := keyspace.StreamByVisibleAtKey(s.id, t.tenant, backfill.At, backfill.Seq)
 		if err != nil {
 			r.err = err
 			return false, false
@@ -186,7 +200,7 @@ func (r *streamRun) seekFill(c *runConsumer, t *runCTenant, limit int) (done, ok
 			return false, false
 		}
 		type candidate struct {
-			at   int64
+			at   ids.EpochMicros
 			seq  uint64
 			take bool
 			ev   keyspace.ConsumerEvent
@@ -203,7 +217,7 @@ func (r *streamRun) seekFill(c *runConsumer, t *runCTenant, limit int) (done, ok
 				r.err = err
 				return false, false
 			}
-			if at > t.stats.SeekBackfillUntil {
+			if at > backfill.Until {
 				end = true
 				break
 			}
@@ -260,7 +274,7 @@ func (r *streamRun) seekFill(c *runConsumer, t *runCTenant, limit int) (done, ok
 				}
 				added++
 			}
-			t.stats.SeekBackfillAt, t.stats.SeekBackfillSeq = x.at, x.seq
+			moveSeekCursor(&t.stats, x.at, x.seq)
 		}
 		if end {
 			return true, true
@@ -272,7 +286,7 @@ func (r *streamRun) seekFill(c *runConsumer, t *runCTenant, limit int) (done, ok
 			r.err = err
 			return false, false
 		}
-		t.stats.SeekBackfillAt, t.stats.SeekBackfillSeq = at, seq
+		moveSeekCursor(&t.stats, at, seq)
 	}
 }
 
@@ -336,7 +350,7 @@ func (r *streamRun) seekBackfill(c *runConsumer) {
 	if !ok {
 		return
 	}
-	if !t.stats.HasSeekBackfill {
+	if !t.stats.SeekBackfill.IsSome() {
 		r.err = fmt.Errorf("consumer %d has a tenant among the tenants whose SEEK goes on, and its counts have no backfill", c.id)
 		return
 	}

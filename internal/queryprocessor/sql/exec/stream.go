@@ -13,6 +13,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -162,12 +163,12 @@ func streamTenant(n *plan.StreamScan, tn tenant.Key, left []types.Value, env *bi
 			return false, keyspace.Tenant{}, false
 		}
 		id, _ := key.Get()
-		return false, keyspace.ForTenant(typeID, id), true
+		return false, keyspace.ForTenant(ids.TenantTypeID(typeID), id), true
 	case s.Every:
 		return true, keyspace.Tenant{}, true
 	}
 	if id, has := tn.Get(); has {
-		return false, keyspace.ForTenant(tn.TypeID(), id), true
+		return false, keyspace.ForTenant(ids.TenantTypeID(tn.TypeID()), id), true
 	}
 	return false, keyspace.Tenant{}, true
 }
@@ -749,9 +750,9 @@ func EmitEvent(tx Txn, lead Leader, s catalog.StreamRef, e logentry.StreamEvent,
 			return txn.Emitted{}, errors.New("the event has a name, and becomes visible at the commit")
 		}
 	case bind.VisibleAt:
-		sch.Kind, sch.AtMicros = commitrequest.ScheduleAt, v.At.Micros()
+		sch.Kind, sch.AtMicros = commitrequest.ScheduleAt, ids.EpochMicros(v.At.Micros())
 	case bind.VisibleAfter:
-		sch.Kind, sch.AfterMicros = commitrequest.ScheduleAfter, v.After.Micros()
+		sch.Kind, sch.AfterMicros = commitrequest.ScheduleAfter, ids.DurationMicros(v.After.Micros())
 	}
 	if sch.Kind != commitrequest.ScheduleNone {
 		u := lead.NewV4()
@@ -851,7 +852,7 @@ func receiptTenant(tx Txn, tn keyspace.Tenant) error {
 	switch {
 	case tenanted && !has:
 		return dberr.New(reasons.TenantMismatch, "the receipt names an event with no tenant; a transaction with a tenant ID settles and cancels only the events of its tenant")
-	case tenanted && (id != txID || tn.TypeID() != tx.Tenant().TypeID()):
+	case tenanted && (id != txID || tn.TypeID() != ids.TenantTypeID(tx.Tenant().TypeID())):
 		return dberr.New(reasons.TenantMismatch, "the receipt names an event of another tenant than the transaction; a transaction with a tenant ID settles and cancels only the events of its tenant")
 	case !tenanted && has:
 		return dberr.New(reasons.TenantMismatch, "the receipt names an event of a tenant; a transaction without a tenant ID settles and cancels only the events with no tenant, so specify the tenant ID on the request")
@@ -880,7 +881,7 @@ func (r *run) cancelNamed(p *plan.Cancel, env *bind.Env) (Result, error) {
 	has, typeID, id := access.EventTenant(catalog.StreamRef{Tenant: r.tx.Tenant()})
 	tn := keyspace.NoTenant()
 	if has {
-		tn = keyspace.ForTenant(typeID, id)
+		tn = keyspace.ForTenant(ids.TenantTypeID(typeID), id)
 	}
 	objectType := catalog.ObjectStream
 	if p.Target.Kind == catalog.KindQueue {

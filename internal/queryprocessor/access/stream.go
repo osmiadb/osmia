@@ -12,9 +12,11 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -199,7 +201,7 @@ func NewOutboxEvent(s catalog.StreamRef, e Event, id [16]byte) (logentry.StreamE
 		}
 		tid, _ := tn.Get()
 		out.HasTenant, out.TenantTypeID, out.Tenant = true, tn.TypeID(), tid
-		dst = keyspace.ForTenant(tn.TypeID(), tid)
+		dst = keyspace.ForTenant(ids.TenantTypeID(tn.TypeID()), tid)
 		return nil
 	})
 	return ev, dst, err
@@ -444,7 +446,7 @@ func (r StreamRange) bounded(whole keyspace.Span, key func(seq uint64, at int64)
 // span returns the keys that the range r of the visible events of the
 // Stream id reads. ok is false when r holds no key: its tenant is no tenant
 // ID that a key holds, or its bounds leave nothing.
-func (r StreamRange) span(id uint64) (lower, upper []byte, ok bool, err error) {
+func (r StreamRange) span(id ids.ObjectID) (lower, upper []byte, ok bool, err error) {
 	if r.Every {
 		// The keys of the events with no tenant are after the keys of
 		// every tenant.
@@ -461,13 +463,17 @@ func (r StreamRange) span(id uint64) (lower, upper []byte, ok bool, err error) {
 			// no event.
 			return nil, nil, false, nil
 		}
-		return r.bounded(whole, func(_ uint64, at int64) ([]byte, error) { return keyspace.StreamByEmittedAtKey(id, r.Tenant, at, 0) })
+		return r.bounded(whole, func(_ uint64, at int64) ([]byte, error) {
+			return keyspace.StreamByEmittedAtKey(id, r.Tenant, ids.EpochMicros(at), 0)
+		})
 	}
 	whole, err := keyspace.StreamBySeqSpan(id, r.Tenant)
 	if err != nil {
 		return nil, nil, false, nil
 	}
-	return r.bounded(whole, func(seq uint64, _ int64) ([]byte, error) { return keyspace.StreamBySeqKey(id, r.Tenant, seq) })
+	return r.bounded(whole, func(seq uint64, _ int64) ([]byte, error) {
+		return keyspace.StreamBySeqKey(id, r.Tenant, seq)
+	})
 }
 
 // ScanStream calls fn with the values of each event of the Stream s in the
@@ -478,7 +484,7 @@ func (r StreamRange) span(id uint64) (lower, upper []byte, ok bool, err error) {
 // in them. A read of every tenant reads the ranges of the keys between the
 // tenants of r.Fenced, and none of their keys.
 func ScanStream(tx StreamReader, src catalog.ReadSource, acct *account.Statement, s catalog.StreamRef, r StreamRange, fn func(values []types.Value) error) error {
-	id := uint64(s.ID)
+	id := s.ID
 	if defectOn(defectStreamIgnoresTenant) {
 		r = StreamRange{Every: true}
 	}
@@ -637,7 +643,14 @@ func causedByValue(ids [][16]byte) types.Value {
 	return types.ArrayValue(elems)
 }
 
-// optionalString returns s as a STRING, or NULL when has is false.
+// optionalValue returns the value of s as a STRING, or NULL when s holds
+// none.
+func optionalValue(s opt.Val[string]) types.Value {
+	v, ok := s.Get()
+	return optionalString(ok, v)
+}
+
+// optionalString returns the STRING value s, or NULL when has is false.
 func optionalString(has bool, s string) types.Value {
 	if !has {
 		return types.Null()
@@ -687,7 +700,7 @@ type StreamTotals struct {
 // that has events of the Stream. It passes each key through acct.
 func ReadStreamTotals(look Look, acct *account.Statement, id catalog.ObjectID) (StreamTotals, error) {
 	var t StreamTotals
-	key := keyspace.StreamShardStatsKey(uint64(id))
+	key := keyspace.StreamShardStatsKey(id)
 	err := look(key, append(bytes.Clone(key), 0), func(k, v []byte) error {
 		if err := acct.Pass(len(k) + len(v)); err != nil {
 			return err
@@ -706,7 +719,7 @@ func ReadStreamTotals(look Look, acct *account.Statement, id catalog.ObjectID) (
 	if err != nil {
 		return StreamTotals{}, err
 	}
-	ages := keyspace.StreamShardAgeSpan(uint64(id))
+	ages := keyspace.StreamShardAgeSpan(id)
 	err = look(ages.Start, ages.End, func(k, v []byte) error {
 		if err := acct.Pass(len(k) + len(v)); err != nil {
 			return err
@@ -715,15 +728,15 @@ func ReadStreamTotals(look Look, acct *account.Statement, id catalog.ObjectID) (
 		if err != nil {
 			return err
 		}
-		if !t.HasOldest || visibleAt < t.OldestVisibleAt {
-			t.HasOldest, t.OldestVisibleAt = true, visibleAt
+		if !t.HasOldest || int64(visibleAt) < t.OldestVisibleAt {
+			t.HasOldest, t.OldestVisibleAt = true, int64(visibleAt)
 		}
 		return nil
 	})
 	if err != nil {
 		return StreamTotals{}, err
 	}
-	scheds := keyspace.StreamShardSchedSpan(uint64(id))
+	scheds := keyspace.StreamShardSchedSpan(id)
 	err = look(scheds.Start, scheds.End, func(k, v []byte) error {
 		if err := acct.Pass(len(k) + len(v)); err != nil {
 			return err
@@ -732,8 +745,8 @@ func ReadStreamTotals(look Look, acct *account.Statement, id catalog.ObjectID) (
 		if err != nil {
 			return err
 		}
-		if !t.HasNextScheduled || at < t.NextScheduledAt {
-			t.HasNextScheduled, t.NextScheduledAt = true, at
+		if !t.HasNextScheduled || int64(at) < t.NextScheduledAt {
+			t.HasNextScheduled, t.NextScheduledAt = true, int64(at)
 		}
 		return nil
 	})
@@ -774,9 +787,9 @@ type TenantStreamStats struct {
 // so the read skips them. It passes each key through acct.
 func ReadTenantStreamStats(look Look, acct *account.Statement, id catalog.ObjectID, tn tenant.Key, fn func(TenantStreamStats) error) error {
 	if s, ok := tn.Get(); ok {
-		return tenantStats(look, acct, id, keyspace.ForTenant(tn.TypeID(), s), fn)
+		return tenantStats(look, acct, id, keyspace.ForTenant(ids.TenantTypeID(tn.TypeID()), s), fn)
 	}
-	owners := keyspace.StreamShardMinPosSpan(uint64(id))
+	owners := keyspace.StreamShardMinPosSpan(id)
 	return look(owners.Start, owners.End, func(k, v []byte) error {
 		if err := acct.Pass(len(k) + len(v)); err != nil {
 			return err
@@ -810,7 +823,7 @@ func tenantStats(look Look, acct *account.Statement, id catalog.ObjectID, kt key
 // of the tenant kt of the Stream id. found is false when the tenant has no
 // events.
 func readTenantStreamStats(look Look, acct *account.Statement, id catalog.ObjectID, kt keyspace.Tenant) (st TenantStreamStats, found bool, err error) {
-	key, err := keyspace.StreamTenantStatsKey(uint64(id), kt)
+	key, err := keyspace.StreamTenantStatsKey(id, kt)
 	if err != nil {
 		// A tenant ID that a key cannot hold has no events.
 		return TenantStreamStats{}, false, nil
@@ -833,7 +846,7 @@ func readTenantStreamStats(look Look, acct *account.Statement, id catalog.Object
 	tid, has := kt.ID()
 	count, size := stats.Events()
 	return TenantStreamStats{
-		HasTenant: has, Tenant: tid, TenantTypeID: kt.TypeID(), EventCount: count, SizeBytes: size, ScheduledCount: stats.ScheduledCount,
-		OldestVisibleAt: stats.OldestVisibleAt, NextScheduledAt: stats.NextScheduledAt,
+		HasTenant: has, Tenant: tid, TenantTypeID: uint64(kt.TypeID()), EventCount: count, SizeBytes: size, ScheduledCount: stats.ScheduledCount,
+		OldestVisibleAt: int64(stats.OldestVisibleAt), NextScheduledAt: int64(stats.NextScheduledAt),
 	}, true, nil
 }

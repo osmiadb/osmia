@@ -14,8 +14,8 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
@@ -209,15 +209,15 @@ func TestManyWaitingGroupsDoNotSpinAndKeepTheirOwnReasons(t *testing.T) {
 				r = reasons.TenantQuotaExceeded
 			}
 			st.stall[tenantOf(dst)] = r
-			reasonOf[keyspace.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(dst), Target: uint64(events.id)}] = r
+			reasonOf[keyspace.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(dst), Target: events.id}] = r
 			ops = append(ops, commitrequest.OutboxEmit{
-				Dst: tenantOf(dst), Target: uint64(events.id), TargetKind: events.kind, TargetSchema: catalog.PublicName, TargetName: events.name,
-				Payload: keyspace.OutboxPayload{EventID: [16]byte{0x0c, 12: byte(i >> 8), 13: byte(i)}, CatalogVersion: uint64(sh.catalogVersion()), Columns: eventPayload(t, events.schema, dst, []byte("s"))},
+				Dst: tenantOf(dst), Target: events.id, TargetKind: events.kind, TargetSchema: catalog.PublicName, TargetName: events.name,
+				Payload: keyspace.OutboxPayload{EventID: [16]byte{0x0c, 12: byte(i >> 8), 13: byte(i)}, CatalogVersion: ids.CatalogVersion(sh.catalogVersion()), Columns: eventPayload(t, events.schema, dst, []byte("s"))},
 			})
 		}
-		commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Tenant: tenantOf(a), StreamOps: ops, Catalog: sh.catalogVersion()})
+		commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Tenant: tenantOf(a), StreamOps: ops, BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion())})
 		n.outbox.wakeEmit(sh)
-		healthy := keyspace.OutboxGroup{Src: tenantOf(a), Dst: keyspace.NoTenant(), Target: uint64(jobs.id)}
+		healthy := keyspace.OutboxGroup{Src: tenantOf(a), Dst: keyspace.NoTenant(), Target: jobs.id}
 		checkReasons := func(when string) {
 			t.Helper()
 			own := 0
@@ -268,7 +268,7 @@ func TestManyWaitingGroupsDoNotSpinAndKeepTheirOwnReasons(t *testing.T) {
 func wakeCounts(e *outboxEngine) (map[string]uint64, uint64) {
 	out := map[string]uint64{}
 	for _, s := range e.order {
-		out[s.sh.id] = s.wakes.Load()
+		out[string(s.sh.id)] = s.wakes.Load()
 	}
 	return out, e.upkeepWakes.Load()
 }
@@ -310,11 +310,11 @@ func TestARoomWakesOnlyTheGroupsThatWaitForIt(t *testing.T) {
 		}
 
 		bID, _ := tenantOf(b).ID()
-		streamSettle := commitrequest.ConsumerSettle{Stream: logentry.StreamID(events.id), Consumer: uint64(events.id) + 1000, HasTenant: true, TenantTypeID: testTenantType, Tenant: bID, Action: commitrequest.SettleAck}
+		streamSettle := commitrequest.ConsumerSettle{Stream: events.id, Consumer: ids.ObjectID(uint64(events.id) + 1000), Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), bID), Action: commitrequest.SettleAck}
 		if woken, upkeep := wakes(shardOf(n, b), streamSettle); len(woken) != 0 || upkeep != 0 {
 			t.Errorf("a settlement of a Consumer of a Stream woke the deliveries %v and the upkeep %d times, want none", woken, upkeep)
 		}
-		other := commitrequest.ConsumerSettle{Stream: logentry.StreamID(jobs.id), Consumer: uint64(jobs.id), HasTenant: true, TenantTypeID: testTenantType, Tenant: bID, Action: commitrequest.SettleAck}
+		other := commitrequest.ConsumerSettle{Stream: jobs.id, Consumer: jobs.id, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), bID), Action: commitrequest.SettleAck}
 		if room, _ := outboxRoomOf(n.global, other); e.senders[sender.id].waits(room.bucket()) {
 			t.Fatal("the bucket of the room of the Queue for another receiver is the bucket of a group that waits; the test needs another one")
 		}
@@ -325,17 +325,17 @@ func TestARoomWakesOnlyTheGroupsThatWaitForIt(t *testing.T) {
 		delete(st.stall, keyspace.NoTenant())
 		n.o.Executor.RunUntilQuiet()
 		checkStored(t, n, jobs, "", nil)
-		queueSettle := commitrequest.ConsumerSettle{Stream: logentry.StreamID(jobs.id), Consumer: uint64(jobs.id), Action: commitrequest.SettleAck}
+		queueSettle := commitrequest.ConsumerSettle{Stream: jobs.id, Consumer: jobs.id, Action: commitrequest.SettleAck}
 		woken, upkeep := wakes(n.global, queueSettle)
-		if len(woken) != 1 || woken[sender.id] == 0 || upkeep != 0 {
+		if len(woken) != 1 || woken[string(sender.id)] == 0 || upkeep != 0 {
 			t.Errorf("a settlement of the Queue woke the deliveries %v and the upkeep %d times, want the delivery of shard %q alone", woken, upkeep, sender.id)
 		}
 		n.o.Executor.RunUntilQuiet()
 		checkStored(t, n, jobs, "", toJobs)
 
 		delete(st.stall, tenantOf(b))
-		truncate := commitrequest.StreamTruncate{Stream: logentry.StreamID(events.id), HasTenant: true, TenantTypeID: testTenantType, Tenant: bID}
-		if woken, _ := wakes(shardOf(n, b), truncate); len(woken) != 1 || woken[sender.id] == 0 {
+		truncate := commitrequest.StreamTruncate{Stream: events.id, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), bID)}
+		if woken, _ := wakes(shardOf(n, b), truncate); len(woken) != 1 || woken[string(sender.id)] == 0 {
 			t.Errorf("a TRUNCATE of the Stream for the receiver woke the deliveries %v, want the delivery of shard %q alone", woken, sender.id)
 		}
 		n.o.Executor.RunUntilQuiet()
@@ -353,8 +353,8 @@ func TestTheRoomOfAnOperation(t *testing.T) {
 		want outboxRoom
 		ok   bool
 	}{
-		{commitrequest.ConsumerSettle{Stream: 7, Consumer: 8, HasTenant: true, TenantTypeID: 5, Tenant: "shop"}, outboxRoom{}, false},
-		{commitrequest.ConsumerSettle{Stream: 7, Consumer: 7, HasTenant: true, TenantTypeID: 5, Tenant: "shop"}, outboxRoom{shard: "shard_3", target: 7, tenant: shop}, true},
+		{commitrequest.ConsumerSettle{Stream: 7, Consumer: 8, Tenant: keyspace.ForTenant(ids.TenantTypeID(5), "shop")}, outboxRoom{}, false},
+		{commitrequest.ConsumerSettle{Stream: 7, Consumer: 7, Tenant: keyspace.ForTenant(ids.TenantTypeID(5), "shop")}, outboxRoom{shard: "shard_3", target: 7, tenant: shop}, true},
 		{commitrequest.ConsumerSettle{Stream: 7, Consumer: 7}, outboxRoom{shard: "shard_3", target: 7, tenant: keyspace.NoTenant()}, true},
 		{commitrequest.StreamTruncate{Stream: 9}, outboxRoom{shard: "shard_3", target: 9, tenant: keyspace.NoTenant()}, true},
 		{commitrequest.StreamPurgeTenant{Stream: 9, TenantTypeID: 5, Tenant: "shop"}, outboxRoom{shard: "shard_3", target: 9, tenant: shop}, true},
@@ -463,18 +463,18 @@ func newOverflowEnv(t *testing.T, r reasons.Error) *overflowEnv {
 		dst := fmt.Sprintf("held-%04d", i)
 		st.stall[tenantOf(dst)] = reasons.TenantFenced
 		ops = append(ops, commitrequest.OutboxEmit{
-			Dst: tenantOf(dst), Target: uint64(events.id), TargetKind: events.kind, TargetSchema: catalog.PublicName, TargetName: events.name,
-			Payload: keyspace.OutboxPayload{EventID: [16]byte{0x0d, 12: byte(i >> 8), 13: byte(i)}, CatalogVersion: uint64(sh.catalogVersion()), Columns: eventPayload(t, events.schema, dst, []byte("h"))},
+			Dst: tenantOf(dst), Target: events.id, TargetKind: events.kind, TargetSchema: catalog.PublicName, TargetName: events.name,
+			Payload: keyspace.OutboxPayload{EventID: [16]byte{0x0d, 12: byte(i >> 8), 13: byte(i)}, CatalogVersion: ids.CatalogVersion(sh.catalogVersion()), Columns: eventPayload(t, events.schema, dst, []byte("h"))},
 		})
 	}
-	commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Tenant: tenantOf(a), StreamOps: ops, Catalog: sh.catalogVersion()})
+	commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Tenant: tenantOf(a), StreamOps: ops, BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion())})
 	s := n.outbox.senders[sh.id]
 	n.outbox.wakeEmit(sh)
 	ex.RunUntilQuiet()
 	if len(s.groups) != testOutboxActiveMax {
 		t.Fatalf("the shard keeps the state of %d groups, want %d", len(s.groups), testOutboxActiveMax)
 	}
-	x := keyspace.OutboxGroup{Src: tenantOf(a), Dst: tenantOf("a"), Target: uint64(events.id)}
+	x := keyspace.OutboxGroup{Src: tenantOf(a), Dst: tenantOf("a"), Target: events.id}
 	st.stall[x.Dst] = r
 	st.takeTries()
 	emitAsync(t, n, a, events, "a", 'x', 1)
@@ -601,7 +601,7 @@ func TestTheBackoffsOfTheSummaryEndOnceAndNeverStall(t *testing.T) {
 				}
 
 				ran := backgroundtest.RunFor(t, o.ex, o.v, outboxRetryMax)
-				if steps := ran["outbox delivery "+o.s.sh.id]; steps != 0 {
+				if steps := ran[string("outbox delivery "+o.s.sh.id)]; steps != 0 {
 					t.Errorf("the delivery ran %d steps in %v after the group x delivered its events, want 0", steps, outboxRetryMax)
 				}
 			})
@@ -624,9 +624,9 @@ func TestAPassThatForgetsTheSummaryTriesTheGroupsThatItHeldBack(t *testing.T) {
 				delete(o.st.stall, o.x.Dst)
 				sh := o.s.sh
 				commitOn(t, sh, commitrequest.Request{
-					Snapshot:  sh.log.CommittedLSN(),
-					StreamOps: []commitrequest.StreamOp{commitrequest.OutboxDrop{To: true, Tenant: tenantOf("held-0000"), Max: commitrequest.MaxOutboxDiscardEvents}},
-					Catalog:   sh.catalogVersion(),
+					Snapshot:           sh.log.CommittedLSN(),
+					StreamOps:          []commitrequest.StreamOp{commitrequest.OutboxDrop{To: true, Tenant: tenantOf("held-0000"), Max: commitrequest.MaxOutboxDiscardEvents}},
+					BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
 				})
 				o.n.outbox.wakeEmit(sh)
 				o.ex.RunUntilQuiet()
@@ -645,7 +645,7 @@ func TestAPassThatForgetsTheSummaryTriesTheGroupsThatItHeldBack(t *testing.T) {
 					t.Fatalf("the group x was tried %d times after the pass forgot the summary, want 1", tries[o.x])
 				}
 				ran := backgroundtest.RunFor(t, o.ex, o.v, outboxRetryMax)
-				if steps := ran["outbox delivery "+sh.id]; steps != 0 {
+				if steps := ran[string("outbox delivery "+sh.id)]; steps != 0 {
 					t.Errorf("the delivery ran %d steps in %v after the group x delivered its events, want 0", steps, outboxRetryMax)
 				}
 			})

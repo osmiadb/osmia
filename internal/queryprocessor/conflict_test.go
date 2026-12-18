@@ -7,9 +7,11 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -373,7 +375,7 @@ func TestACommitAfterAChangeOfTheCatalogIsBuiltAgain(t *testing.T) {
 			send := func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
 				ans, err := l.adj.Commit(ctx, req)
 				answers = append(answers, ans)
-				catalogs = append(catalogs, req.Catalog)
+				catalogs = append(catalogs, logentry.LSN(req.BaseCatalogVersion))
 				mutations = append(mutations, req.Mutations)
 				return ans, err
 			}
@@ -459,12 +461,12 @@ func ddlSyncedAsNode(t *testing.T, e *multiEnv, steps ...Step) {
 	for _, s := range e.shards[1:] {
 		<-s.machine.Views().Wait(s.log.CommittedLSN())
 		ans, err := s.adj.Commit(t.Context(), commitrequest.Request{
-			Snapshot:       s.log.CommittedLSN(),
-			Writes:         writes,
-			Mutations:      ent.Mutations,
-			Catalog:        s.machine.CatalogVersion(),
-			ChangesCatalog: true,
-			CatalogVersion: lsn,
+			Snapshot:             s.log.CommittedLSN(),
+			Writes:               writes,
+			Mutations:            ent.Mutations,
+			BaseCatalogVersion:   ids.CatalogVersion(s.machine.CatalogVersion()),
+			ChangesCatalog:       true,
+			TargetCatalogVersion: opt.Some(ids.CatalogVersion(lsn)),
 		})
 		if err != nil || ans.Kind != commitrequest.Committed {
 			t.Fatalf("shard %s sync DDL %d = (%+v, %v)", s.id, lsn, ans, err)

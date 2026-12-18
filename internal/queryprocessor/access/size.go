@@ -1,6 +1,7 @@
 package access
 
 import (
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -55,9 +56,9 @@ func TableSize(look catalog.Scan, acct *account.Statement, t *catalog.Table) (Si
 func TenantSizes(look catalog.Scan, acct *account.Statement, t *catalog.Table, id tenant.Key, fn func(id string, s Size) error) error {
 	scope := keyspace.AllTenants()
 	if s, ok := id.Get(); ok {
-		scope = keyspace.ForTenant(id.TypeID(), s).Scope()
+		scope = keyspace.ForTenant(ids.TenantTypeID(id.TypeID()), s).Scope()
 	}
-	rows, err := keyspace.TableRowSpan(uint64(t.ID), scope)
+	rows, err := keyspace.TableRowSpan(t.ID, scope)
 	if err != nil {
 		return err
 	}
@@ -80,7 +81,7 @@ func TenantSizes(look catalog.Scan, acct *account.Statement, t *catalog.Table, i
 		return fn(s, size)
 	}
 	err = look(rows.Start, rows.End, func(key, value []byte) error {
-		_, kt, _, err := keyspace.DecodeTableRowPrefix(key, t.TenantTypeID())
+		_, kt, _, err := keyspace.DecodeTableRowPrefix(key, ids.TenantTypeID(t.TenantTypeID()))
 		if err != nil {
 			return err
 		}
@@ -115,13 +116,13 @@ func tenantExtra(look catalog.Scan, acct *account.Statement, t *catalog.Table, k
 		if !c.AutoIncrement {
 			continue
 		}
-		counters, err := keyspace.AutoIncrementSpan(uint64(t.ID), uint64(c.ID), kt.Scope())
+		counters, err := keyspace.AutoIncrementSpan(t.ID, c.ID, kt.Scope())
 		if err != nil {
 			return 0, err
 		}
 		spans = append(spans, counters)
 	}
-	rowIDCounter, err := keyspace.RowIdCounterSpan(uint64(t.ID), kt.Scope())
+	rowIDCounter, err := keyspace.RowIdCounterSpan(t.ID, kt.Scope())
 	if err != nil {
 		return 0, err
 	}

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 
 	"connectrpc.com/connect/v2"
+
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
 )

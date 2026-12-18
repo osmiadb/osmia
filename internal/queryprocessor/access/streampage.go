@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -81,7 +82,7 @@ func (o StreamPageOptions) limit() int64 {
 // event. It records the read of the keys that it touched, and of the keys of
 // the index by emitted_at that bound the range.
 func ScanStreamPage(tx StreamReader, src catalog.ReadSource, acct *account.Statement, s catalog.StreamRef, seq, time StreamRange, opts StreamPageOptions, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, error) {
-	id := uint64(s.ID)
+	id := s.ID
 	r := StreamRange{Tenant: seq.Tenant, HasLower: seq.HasLower, HasUpper: seq.HasUpper, SeqLower: seq.SeqLower, SeqUpper: seq.SeqUpper}
 	lowerAt := func(v uint64) {
 		if !r.HasLower || v > r.SeqLower {
@@ -140,14 +141,14 @@ func ScanStreamPage(tx StreamReader, src catalog.ReadSource, acct *account.State
 // StreamColumns and then receipt. It records the read of the keys of the
 // index by visible_at that it touched.
 func ScanScheduledPage(tx StreamReader, src catalog.ReadSource, acct *account.Statement, s catalog.StreamRef, rng StreamRange, opts StreamPageOptions, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, error) {
-	id := uint64(s.ID)
+	id := s.ID
 	rng.Index = catalog.IndexVisibleAt
 	lower, upper, ok, err := rng.scheduledSpan(id)
 	if err != nil || !ok {
 		return PageScanResult{}, err
 	}
 	if opts.HasBoundary {
-		b, err := keyspace.StreamSchedByTimeKey(id, rng.Tenant, opts.BoundaryAt, opts.Boundary)
+		b, err := keyspace.StreamSchedByTimeKey(id, rng.Tenant, ids.EpochMicros(opts.BoundaryAt), opts.Boundary)
 		if err != nil {
 			return PageScanResult{}, err
 		}
@@ -308,7 +309,7 @@ func (r *visibleReader) values() ([]types.Value, error) {
 type scheduledReader struct {
 	tx   StreamReader
 	acct *account.Statement
-	id   uint64
+	id   ids.ObjectID
 	kt   keyspace.Tenant
 	// cols are the columns of the EventSchema of the events.
 	cols []catalog.Column
@@ -357,7 +358,7 @@ func (r *scheduledReader) values() ([]types.Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	e.Seq, e.EmittedAt, e.VisibleAt = r.sched.Seq, r.sched.EmittedAt, r.sched.VisibleAt
+	e.Seq, e.EmittedAt, e.VisibleAt = r.sched.Seq, int64(r.sched.EmittedAt), int64(r.sched.VisibleAt)
 	receipt, err := keyspace.EncodeReceipt(keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: r.id, EventID: r.event, Token: r.sched.Token, Tenant: r.kt})
 	if err != nil {
 		return nil, err
@@ -375,7 +376,7 @@ func (r *scheduledReader) values() ([]types.Value, error) {
 // visible_at of each tenant with scheduled events, and reads no event with
 // no tenant.
 func ScanScheduled(tx StreamReader, src catalog.ReadSource, acct *account.Statement, s catalog.StreamRef, r StreamRange, fn func(values []types.Value) error) error {
-	id := uint64(s.ID)
+	id := s.ID
 	if !r.Every {
 		return scanScheduled(tx, src, acct, id, s.Events.Columns, r, fn)
 	}
@@ -395,7 +396,7 @@ func ScanScheduled(tx StreamReader, src catalog.ReadSource, acct *account.Statem
 // scanScheduled calls fn with the values of each scheduled event of the
 // Stream or the Queue id, whose events have the columns cols, in the range r
 // of one tenant, as ScanScheduled does.
-func scanScheduled(tx StreamReader, src catalog.ReadSource, acct *account.Statement, id uint64, cols []catalog.Column, r StreamRange, fn func(values []types.Value) error) error {
+func scanScheduled(tx StreamReader, src catalog.ReadSource, acct *account.Statement, id ids.ObjectID, cols []catalog.Column, r StreamRange, fn func(values []types.Value) error) error {
 	er := &scheduledReader{tx: tx, acct: acct, id: id, kt: r.Tenant, cols: cols}
 	visit := func(key, value []byte) error {
 		if _, err := er.size(key, value); err != nil {
@@ -438,7 +439,7 @@ func scanScheduled(tx StreamReader, src catalog.ReadSource, acct *account.Statem
 // emitted_at or by visible_at between the bounds of the time. ok is false
 // when r holds no key: its tenant is no tenant ID that a key holds, or its
 // bounds leave nothing.
-func (r StreamRange) scheduledSpan(id uint64) (lower, upper []byte, ok bool, err error) {
+func (r StreamRange) scheduledSpan(id ids.ObjectID) (lower, upper []byte, ok bool, err error) {
 	var (
 		whole keyspace.Span
 		key   func(seq uint64, at int64) ([]byte, error)
@@ -447,14 +448,18 @@ func (r StreamRange) scheduledSpan(id uint64) (lower, upper []byte, ok bool, err
 	case catalog.IndexEmittedAt:
 		whole, err = keyspace.StreamSchedByEmittedAtSpan(id, r.Tenant)
 		key = func(_ uint64, at int64) ([]byte, error) {
-			return keyspace.StreamSchedByEmittedAtKey(id, r.Tenant, at, 0)
+			return keyspace.StreamSchedByEmittedAtKey(id, r.Tenant, ids.EpochMicros(at), 0)
 		}
 	case catalog.IndexEventSeq:
 		whole, err = keyspace.StreamSchedBySeqSpan(id, r.Tenant)
-		key = func(seq uint64, _ int64) ([]byte, error) { return keyspace.StreamSchedBySeqKey(id, r.Tenant, seq) }
+		key = func(seq uint64, _ int64) ([]byte, error) {
+			return keyspace.StreamSchedBySeqKey(id, r.Tenant, seq)
+		}
 	case catalog.IndexVisibleAt, catalog.IndexEventName, catalog.IndexEventID:
 		whole, err = keyspace.StreamSchedByTimeSpan(id, r.Tenant)
-		key = func(_ uint64, at int64) ([]byte, error) { return keyspace.StreamSchedByTimeKey(id, r.Tenant, at, 0) }
+		key = func(_ uint64, at int64) ([]byte, error) {
+			return keyspace.StreamSchedByTimeKey(id, r.Tenant, ids.EpochMicros(at), 0)
+		}
 	}
 	if err != nil {
 		// A tenant ID with the byte that ends a tenant ID in a key has no
@@ -468,14 +473,14 @@ func (r StreamRange) scheduledSpan(id uint64) (lower, upper []byte, ok bool, err
 // kt of the Stream id whose emitted_at is at or after t, in microseconds.
 // found is false when no event is. It records the read of the keys of the
 // index by emitted_at from t up to that event, or up to the end of the index.
-func firstSeqFrom(tx StreamReader, src catalog.ReadSource, acct *account.Statement, id uint64, kt keyspace.Tenant, t int64) (seq uint64, found bool, err error) {
+func firstSeqFrom(tx StreamReader, src catalog.ReadSource, acct *account.Statement, id ids.ObjectID, kt keyspace.Tenant, t int64) (seq uint64, found bool, err error) {
 	whole, err := keyspace.StreamByEmittedAtSpan(id, kt)
 	if err != nil {
 		// A tenant ID with the byte that ends a tenant ID in a key has no
 		// event.
 		return 0, false, nil
 	}
-	start, err := keyspace.StreamByEmittedAtKey(id, kt, t, 0)
+	start, err := keyspace.StreamByEmittedAtKey(id, kt, ids.EpochMicros(t), 0)
 	if err != nil {
 		return 0, false, err
 	}

@@ -7,9 +7,11 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -80,12 +82,12 @@ func ownerTenant(o bind.EventOwner, tn tenant.Key, tenantKey *bind.Expr, left []
 			return false, keyspace.Tenant{}, false
 		}
 		id, _ := key.Get()
-		return false, keyspace.ForTenant(typeID, id), true
+		return false, keyspace.ForTenant(ids.TenantTypeID(typeID), id), true
 	case o.Every:
 		return true, keyspace.Tenant{}, true
 	}
 	if id, has := tn.Get(); has {
-		return false, keyspace.ForTenant(tn.TypeID(), id), true
+		return false, keyspace.ForTenant(ids.TenantTypeID(tn.TypeID()), id), true
 	}
 	return false, keyspace.NoTenant(), true
 }
@@ -278,7 +280,7 @@ func (r *run) deadLetterEvent(p *plan.InsertDeadLetters, row []types.Value, env 
 	for i, slot := range bind.DeadLetterWritable {
 		system[slot] = values[len(cols)+i]
 	}
-	op := commitrequest.ConsumerInsertDLQ{Stream: logentry.StreamID(d.Stream), Consumer: uint64(d.ID)}
+	op := commitrequest.ConsumerInsertDLQ{Stream: d.Stream, Consumer: d.ID}
 	e := access.Event{Values: values[:len(cols)]}
 	if v := system[catalog.OrderingKeyColumn]; !v.IsNull() {
 		e.HasOrderingKey, e.OrderingKey = true, v.AsString()
@@ -337,7 +339,7 @@ func deadLetterState(op *commitrequest.ConsumerInsertDLQ, system map[int]types.V
 		if len(v.AsString()) > commitrequest.MaxReasonBytes {
 			return dberr.New(reasons.InvalidValue, fmt.Sprintf("the _last_error of the event has %d bytes, more than the limit of %d bytes", len(v.AsString()), commitrequest.MaxReasonBytes))
 		}
-		op.HasLastError, op.LastError = true, v.AsString()
+		op.LastError = opt.Some(v.AsString())
 	}
 	counts := []struct {
 		slot int

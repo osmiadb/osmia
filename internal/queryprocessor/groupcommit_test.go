@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
@@ -128,11 +129,11 @@ func (m *recordedMetrics) TxHistoryLimitConflicted(kind string) {
 	m.limited[kind]++
 }
 
-func (m *recordedMetrics) ConsumerCounted(uint64, adjudicator.ConsumerCounts) {}
+func (m *recordedMetrics) ConsumerCounted(ids.ObjectID, adjudicator.ConsumerCounts) {}
 
-func (m *recordedMetrics) StreamEmitted(uint64, uint64) {}
+func (m *recordedMetrics) StreamEmitted(ids.ObjectID, uint64) {}
 
-func (m *recordedMetrics) ScheduleSkipped(uint64, adjudicator.ScheduleSkips) {}
+func (m *recordedMetrics) ScheduleSkipped(ids.ObjectID, adjudicator.ScheduleSkips) {}
 
 func (m *recordedMetrics) OutboxDelivered(uint64) {}
 
@@ -162,7 +163,7 @@ func TestCommitsThatArriveTogetherShareOneSync(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		log, err := cl.Shard(shardmap.GlobalID)
+		log, err := cl.Shard(string(shardmap.GlobalID))
 		if err != nil {
 			_ = cl.Close()
 			t.Fatal(err)

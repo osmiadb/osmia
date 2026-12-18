@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
@@ -36,8 +37,8 @@ func TestAScheduledEventAfterAPromoteThatAnotherRequestRanBecomesVisible(t *test
 		ex.RunUntilQuiet()
 		advance(t, clk, 1100*time.Millisecond)
 		stepBehindClient(t, n, ex, sh, clientEmit(sh, def.ID, *def))
-		if got := readStream(t, sh, def.ID).stats.VisibleCount; got != 2 || !n.transitions.finished(passWork{promoteWork, uint64(def.ID)}) {
-			t.Fatalf("after the step, the stream has %d visible events, and the promote is finished: %t; want the event of the client and the first scheduled event, and a finished promote", got, n.transitions.finished(passWork{promoteWork, uint64(def.ID)}))
+		if got := readStream(t, sh, def.ID).stats.VisibleCount; got != 2 || !n.transitions.finished(passWork{promoteWork, def.ID}) {
+			t.Fatalf("after the step, the stream has %d visible events, and the promote is finished: %t; want the event of the client and the first scheduled event, and a finished promote", got, n.transitions.finished(passWork{promoteWork, def.ID}))
 		}
 		advance(t, clk, 500*time.Millisecond)
 		ex.RunUntilQuiet()
@@ -67,8 +68,8 @@ func TestAnEventThatExpiresAfterAnExpiryThatAnotherRequestRanLeaves(t *testing.T
 		ex.RunUntilQuiet()
 		advance(t, clk, 600*time.Millisecond)
 		stepBehindClient(t, n, ex, sh, clientEmit(sh, def.ID, def))
-		if got := readStream(t, sh, def.ID).stats.VisibleCount; got != 2 || !n.transitions.finished(passWork{expireWork, uint64(def.ID)}) {
-			t.Fatalf("after the step, the stream has %d visible events, and the expiry is finished: %t; want the second event and the event of the client, and a finished expiry", got, n.transitions.finished(passWork{expireWork, uint64(def.ID)}))
+		if got := readStream(t, sh, def.ID).stats.VisibleCount; got != 2 || !n.transitions.finished(passWork{expireWork, def.ID}) {
+			t.Fatalf("after the step, the stream has %d visible events, and the expiry is finished: %t; want the second event and the event of the client, and a finished expiry", got, n.transitions.finished(passWork{expireWork, def.ID}))
 		}
 		advance(t, clk, 500*time.Millisecond)
 		ex.RunUntilQuiet()
@@ -118,7 +119,7 @@ func clientEmit(sh *shardUnit, id catalog.ObjectID, def catalog.Stream) func(lsn
 	return func(lsn logentry.LSN) commitrequest.Request {
 		var eid [16]byte
 		eid[0] = 0x05
-		return commitrequest.Request{Snapshot: lsn, Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{
+		return commitrequest.Request{Snapshot: lsn, BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), StreamOps: []commitrequest.StreamOp{
 			commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: limitsOf(def), Event: logentry.StreamEvent{EventID: eid, Payload: []byte("client")}},
 		}}
 	}
@@ -130,7 +131,7 @@ func emitOne(t *testing.T, sh *shardUnit, id catalog.ObjectID, def catalog.Strea
 	t.Helper()
 	var eid [16]byte
 	eid[0], eid[15] = 0x07, i
-	commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{
+	commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), StreamOps: []commitrequest.StreamOp{
 		commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: limitsOf(def), Event: logentry.StreamEvent{EventID: eid, Payload: []byte("event")}},
 	}})
 }
@@ -147,8 +148,8 @@ func emitAt(t *testing.T, sh *shardUnit, id catalog.ObjectID, def catalog.Stream
 		ops = append(ops, commitrequest.StreamEmit{
 			Stream: logentry.StreamID(id), Limits: limitsOf(def),
 			Event:    logentry.StreamEvent{EventID: eid, Payload: []byte("later")},
-			Schedule: commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: at.UnixMicro(), LatestMicros: math.MaxInt64, Token: uint64(i)},
+			Schedule: commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: ids.EpochMicros(at.UnixMicro()), LatestMicros: math.MaxInt64, Token: uint64(i)},
 		})
 	}
-	commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), StreamOps: ops, Catalog: sh.catalogVersion()})
+	commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), StreamOps: ops, BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion())})
 }

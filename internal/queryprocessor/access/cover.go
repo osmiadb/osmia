@@ -3,6 +3,7 @@ package access
 import (
 	"fmt"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
@@ -79,7 +80,7 @@ func newBitmapCover(t Table, kt keyspace.Tenant, cols []int, where *BitmapExpr, 
 		return nil, err
 	}
 	fixed := fixedColumns(t.Def, specs, where)
-	rowPrefix, err := keyspace.TableRowPrefix(uint64(t.Def.ID), kt)
+	rowPrefix, err := keyspace.TableRowPrefix(t.Def.ID, kt)
 	if err != nil {
 		return nil, err
 	}
@@ -170,7 +171,7 @@ func fixedColumns(def *catalog.Table, specs []bitmapIndexSpec, where *BitmapExpr
 // specByID returns the index of specs with the ID id.
 func specByID(specs []bitmapIndexSpec, id uint32) (bitmapIndexSpec, bool) {
 	for _, s := range specs {
-		if s.id == uint64(id) {
+		if s.id == ids.IndexID(id) {
 			return s, true
 		}
 	}
@@ -212,7 +213,7 @@ func (c *bitmapCover) row(tx Txn, src catalog.ReadSource, rowID uint64, pk []byt
 	var values []types.Value
 	if c.pk {
 		if pk == nil {
-			mapKey, err := keyspace.RowIdMapKey(uint64(t.Def.ID), c.kt, rowID)
+			mapKey, err := keyspace.RowIdMapKey(t.Def.ID, c.kt, ids.RowID(rowID))
 			if err != nil {
 				return Row{}, 0, err
 			}
@@ -245,7 +246,7 @@ func (c *bitmapCover) row(tx Txn, src catalog.ReadSource, rowID uint64, pk []byt
 		if r.given >= 0 {
 			enc = given[r.given]
 		} else {
-			revKey, err := keyspace.BitmapReverseKey(uint64(t.Def.ID), r.spec.id, c.kt, rowID)
+			revKey, err := keyspace.BitmapReverseKey(t.Def.ID, r.spec.id, c.kt, ids.RowID(rowID))
 			if err != nil {
 				return Row{}, 0, err
 			}

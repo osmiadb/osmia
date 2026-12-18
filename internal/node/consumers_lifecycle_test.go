@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -139,8 +140,8 @@ func pickDistinctShardTenants(n *Node, count int) []string {
 	for i := 0; len(out) < count; i++ {
 		name := fmt.Sprintf("tenant-%d", i)
 		sh := shardOf(n, name)
-		if !seen[sh.id] {
-			seen[sh.id] = true
+		if !seen[string(sh.id)] {
+			seen[string(sh.id)] = true
 			out = append(out, name)
 		}
 	}
@@ -335,7 +336,7 @@ func TestConsumerLifecycleOrphanDeliveryAckWaitBoundary(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cid := uint64(target.id)
+		cid := target.id
 
 		// Emit 2 events:
 		//  - Event 1 disconnects in the dispatcher hook (after ConsumerDeliver commits, before sub.give).
@@ -500,7 +501,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 		//  - e1: delivered and left inflight across restart
 		//  - e2: delivered and TERMed -> DLQ (will expire by dead_letter_max_age)
 		//  - Consumer c2 (size-bounded DLQ): 2 TERMed events, then ALTER CONSUMER shrinks dead_letter_max_size before restart.
-		var cid1, cid2 uint64
+		var cid1, cid2 ids.ObjectID
 		func() {
 			n1, lead1, codes1, _ := openMemNode(t, mem)
 			closed1 := false
@@ -523,7 +524,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cid1, cid2 = uint64(d1t.id), uint64(d2t.id)
+			cid1, cid2 = d1t.id, d2t.id
 
 			emit := func(typ string, payload []byte) queryprocessor.Step {
 				return queryprocessor.Step{SQL: "EMIT INTO s" + typ[:1] + " (type, payload) VALUES ('" + typ + "', $p1)", Params: paramsOf(types.BytesValue(string(payload)))}
@@ -629,7 +630,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 			t.Fatalf("after cold-start transition: ConsumerState = %+v, want Loaded && HasNextDue", stAfter)
 		}
 
-		readMeta := func(id uint64) keyspace.ConsumerShardMeta {
+		readMeta := func(id ids.ObjectID) keyspace.ConsumerShardMeta {
 			t.Helper()
 			v, err := n2.global.machine.Views().View()
 			if err != nil {
@@ -727,7 +728,7 @@ func TestConsumerLifecycleCorruptionHaltsOnceAndDetachesWorkers(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cid := uint64(target.id)
+		cid := target.id
 
 		// Attach 2 workers before injecting corruption so both are subscribed.
 		w1, err := n.Subscribe(t.Context(), "c", tenant.Key{}, 0)
@@ -755,10 +756,10 @@ func TestConsumerLifecycleCorruptionHaltsOnceAndDetachesWorkers(t *testing.T) {
 		// Corrupt ConsumerShardMetaKey in the Global Shard KV so delivery and transitions fail to decode metadata.
 		corruptKey := keyspace.ConsumerShardMetaKey(cid)
 		ans, err := n.global.adj.Load().Commit(t.Context(), commitrequest.Request{
-			Snapshot:  n.global.log.CommittedLSN(),
-			Writes:    []commitrequest.Range{commitrequest.Point(corruptKey)},
-			Mutations: []logentry.Mutation{logentry.TablePut{Key: corruptKey, Value: []byte{0xff}}},
-			Catalog:   n.global.catalogVersion(),
+			Snapshot:           n.global.log.CommittedLSN(),
+			Writes:             []commitrequest.Range{commitrequest.Point(corruptKey)},
+			Mutations:          []logentry.Mutation{logentry.TablePut{Key: corruptKey, Value: []byte{0xff}}},
+			BaseCatalogVersion: ids.CatalogVersion(n.global.catalogVersion()),
 		})
 		if err != nil || ans.Kind != commitrequest.Committed {
 			t.Fatalf("inject corrupt consumer meta: ans=%+v err=%v", ans, err)
@@ -769,7 +770,7 @@ func TestConsumerLifecycleCorruptionHaltsOnceAndDetachesWorkers(t *testing.T) {
 		}
 
 		// Trigger both delivery (by giving credits + signaling ready) and transitions.
-		n.consumers.ready(n.global, []uint64{cid})
+		n.consumers.ready(n.global, []ids.ObjectID{cid})
 		if err := w1.AddCredits(1); err != nil {
 			t.Fatal(err)
 		}

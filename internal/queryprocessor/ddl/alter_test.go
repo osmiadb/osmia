@@ -68,8 +68,8 @@ func TestDroppedSpansHoldTheKeysThatTheChangeTakesAway(t *testing.T) {
 		}
 		return s
 	}
-	index := span(keyspace.IndexEntrySpan(9, uint64(old.Indexes[0].ID), all))
-	unique := span(keyspace.UniqueEntrySpan(9, uint64(old.Uniques[0].ID), all))
+	index := span(keyspace.IndexEntrySpan(9, old.Indexes[0].ID, all))
+	unique := span(keyspace.UniqueEntrySpan(9, old.Uniques[0].ID, all))
 	counter := span(keyspace.AutoIncrementSpan(9, 4, all))
 	rowIDs := []keyspace.Span{keyspace.RowIdMapGroupSpan(9), keyspace.RowIdCounterGroupSpan(9)}
 	shared := old.Clone()

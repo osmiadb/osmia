@@ -9,6 +9,7 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
@@ -44,7 +45,7 @@ func FuzzDecodeShardMap(f *testing.F) {
 			{Start: 257, End: 700, ShardID: "shard_3"},
 			{Start: 700, End: keyspace.BucketCount, ShardID: "shard_4"},
 		},
-		Pins: map[shardmap.Tenant]string{
+		Pins: map[shardmap.Tenant]ids.ShardID{
 			{TypeID: testTenantType, ID: "alpha"}:  "shard_9",
 			{TypeID: testTenantType, ID: "middle"}: "shard_1",
 			{TypeID: testTenantType, ID: "zebra"}:  "shard_10",
@@ -177,11 +178,11 @@ func FuzzDecodeShardMap(f *testing.F) {
 			var want string
 			for _, r := range m.Ranges {
 				if b >= r.Start && b < r.End {
-					want = r.ShardID
+					want = string(r.ShardID)
 					break
 				}
 			}
-			if got != want {
+			if got != ids.ShardID(want) {
 				t.Fatalf("ShardForBucket(%d) = %q, want %q", b, got, want)
 			}
 		}

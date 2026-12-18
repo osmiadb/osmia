@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 )
@@ -97,7 +98,7 @@ func TestTheTenantLimitOfTheDLQDeletesTheOldestEventsOfItsTenant(t *testing.T) {
 // the limits hold; an ACK, a SEEK, and a TRUNCATE take the bytes out.
 func TestTheRedrivenEventsCountInTheLimitsOfTheDLQ(t *testing.T) {
 	c := testConsumer(10, 1)
-	c.AckWaitMicros = (2 * time.Hour).Microseconds()
+	c.AckWaitMicros = ids.DurationMicros((2 * time.Hour).Microseconds())
 	e := newConsumerEnv(newTestSet().add(c))
 	e.mustCommit(t, e.event(1, "a", ""), e.event(1, "a", ""), e.event(1, "b", ""))
 	ds := e.deliver(t, c, 3)
@@ -108,7 +109,7 @@ func TestTheRedrivenEventsCountInTheLimitsOfTheDLQ(t *testing.T) {
 	e.alter(t, c)
 	var ofA, ofB []commitrequest.Delivery
 	for _, d := range ds {
-		if d.Tenant == "a" {
+		if tenantID(d.Tenant) == "a" {
 			ofA = append(ofA, d)
 		} else {
 			ofB = append(ofB, d)
@@ -142,7 +143,7 @@ func TestTheRedrivenEventsCountInTheLimitsOfTheDLQ(t *testing.T) {
 		switch {
 		case d.RedriveCount == 0:
 			fresh = d
-		case d.Tenant == "a":
+		case tenantID(d.Tenant) == "a":
 			back = append(back, d)
 		}
 	}
@@ -151,7 +152,7 @@ func TestTheRedrivenEventsCountInTheLimitsOfTheDLQ(t *testing.T) {
 		t.Fatalf("after a new event entered the full DLQ the counts are %+v, want the new event dropped", st.meta)
 	}
 	e.clk.add(time.Hour)
-	e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: time.Minute.Microseconds()})
+	e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: ids.DurationMicros(time.Minute.Microseconds())})
 	if st := check("after the Stream deleted the events", 2, 1); st.meta.ShardInStreamRedrivenBytes != 0 || st.meta.ShardOutOfStreamBytes != 3*size {
 		t.Fatalf("after the Stream deleted the events the counts are %+v, want 3 events out of the Stream", st.meta)
 	}
@@ -159,7 +160,7 @@ func TestTheRedrivenEventsCountInTheLimitsOfTheDLQ(t *testing.T) {
 	check("after an ACK", 1, 1)
 	e.settleAll(t, c, commitrequest.SettleTerm, back[1])
 	check("after a TERM", 1, 1)
-	e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, HasTenant: true, TenantTypeID: testTenantType, Tenant: "b"})
+	e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "b")})
 	check("after the TRUNCATE", 1, 0)
 
 	e.mustCommit(t, e.event(1, "c", ""))

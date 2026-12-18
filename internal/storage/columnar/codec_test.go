@@ -9,6 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
 )
 
 // TestPackedArraysGiveBackEachValue packs random values of each width, and
@@ -246,7 +247,7 @@ func TestAStringOfMoreThan256BytesIsOversized(t *testing.T) {
 	seal(t, s, 10, cols, rows)
 	snap := s.Snapshot()
 	defer snap.Close()
-	got := readTable(t, snap, 10, []uint64{7})
+	got := readTable(t, snap, 10, []ids.ColumnID{7})
 	if !bytes.Equal(got[0].Values[0].String, at256) || got[0].oversized[0] {
 		t.Errorf("a value of 256 bytes reads as %d bytes, oversized %v", len(got[0].Values[0].String), got[0].oversized[0])
 	}
@@ -260,7 +261,7 @@ func TestAStringOfMoreThan256BytesIsOversized(t *testing.T) {
 	}
 	z, ok := snap.TableProjection(10).Parts()[0].ZoneMap(0, 7)
 	wantMax := append(bytes.Repeat([]byte("y"), 64-1), 'z')
-	if !ok || !z.HasMinMax || z.NullCount != 1 || z.OversizedCount != 2 || !bytes.Equal(z.Min, low[:64]) || !bytes.Equal(z.Max, wantMax) {
+	if !ok || !z.MinMax.IsSome() || z.NullCount != 1 || z.OversizedCount != 2 || !bytes.Equal(zoneRange(z).Min, low[:64]) || !bytes.Equal(zoneRange(z).Max, wantMax) {
 		t.Errorf("the ZoneMap is %+v, want the Min %q and the Max %q", z, low[:64], wantMax)
 	}
 
@@ -271,14 +272,14 @@ func TestAStringOfMoreThan256BytesIsOversized(t *testing.T) {
 	snap2 := s.Snapshot()
 	defer snap2.Close()
 	z, _ = snap2.TableProjection(11).Parts()[0].ZoneMap(0, 7)
-	if !z.HasMinMax || !bytes.Equal(z.Min, high[:64]) || !bytes.Equal(z.Max, wantMax) {
+	if !z.MinMax.IsSome() || !bytes.Equal(zoneRange(z).Min, high[:64]) || !bytes.Equal(zoneRange(z).Max, wantMax) {
 		t.Errorf("the ZoneMap of an oversized value alone is %+v", z)
 	}
 	// A Row Group of only NULL values has none.
 	seal(t, s, 12, cols, only[1:])
 	snap3 := s.Snapshot()
 	defer snap3.Close()
-	if z, _ = snap3.TableProjection(12).Parts()[0].ZoneMap(0, 7); z.HasMinMax || z.NullCount != 1 {
+	if z, _ = snap3.TableProjection(12).Parts()[0].ZoneMap(0, 7); z.MinMax.IsSome() || z.NullCount != 1 {
 		t.Errorf("the ZoneMap of a NULL value alone is %+v", z)
 	}
 }
@@ -294,10 +295,10 @@ func TestZoneMapsOrderFloatsAsSQL(t *testing.T) {
 	snap := s.Snapshot()
 	defer snap.Close()
 	z, _ := snap.TableProjection(10).Parts()[0].ZoneMap(0, 4)
-	if zero := colpart.Float64Bound(0); !bytes.Equal(z.Min, zero) || !bytes.Equal(z.Max, zero) {
-		t.Errorf("a Row Group of -0 has the bounds %x and %x, want %x", z.Min, z.Max, zero)
+	if zero := colpart.Float64Bound(0); !bytes.Equal(zoneRange(z).Min, zero) || !bytes.Equal(zoneRange(z).Max, zero) {
+		t.Errorf("a Row Group of -0 has the bounds %x and %x, want %x", zoneRange(z).Min, zoneRange(z).Max, zero)
 	}
-	got := readTable(t, snap, 10, []uint64{4})
+	got := readTable(t, snap, 10, []ids.ColumnID{4})
 	if !math.Signbit(got[0].Values[0].Float64) {
 		t.Error("-0 reads back without its sign")
 	}

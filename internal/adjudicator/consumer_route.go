@@ -46,7 +46,7 @@ func (r *streamRun) routeVisible(s *runStream, t *runTenant, key []byte, v keysp
 // counts its bytes in the size limits of the Queue. The Stream of a Queue
 // has no key of a visible event.
 func (r *streamRun) routeQueue(s *runStream, t *runTenant, id [16]byte, ev keyspace.ConsumerEvent) bool {
-	c, ok := r.consumerOf(uint64(s.id), s.id)
+	c, ok := r.consumerOf(s.id, s.id)
 	if !ok {
 		return false
 	}
@@ -230,8 +230,8 @@ func (r *streamRun) migrate(c *runConsumer, t *runCTenant, id [16]byte, ev keysp
 			return false
 		}
 		lockHeld := false
-		if f.Event.HasOrderingKey {
-			lock := r.lockOf(c, t, in, f.Event.OrderingKey)
+		if orderingKey, ok := f.Event.OrderingKey.Get(); ok {
+			lock := r.lockOf(c, t, in, orderingKey)
 			if lock == nil {
 				return false
 			}
@@ -245,7 +245,8 @@ func (r *streamRun) migrate(c *runConsumer, t *runCTenant, id [16]byte, ev keysp
 			return false
 		}
 		if lockHeld {
-			lock := r.lockOf(c, t, out, f.Event.OrderingKey)
+			orderingKey, _ := f.Event.OrderingKey.Get()
+			lock := r.lockOf(c, t, out, orderingKey)
 			if lock == nil {
 				return false
 			}
@@ -327,9 +328,9 @@ func (r *streamRun) deleteCTenant(c *runConsumer, t *runCTenant) bool {
 			return false
 		}
 		if st.HeldCount > 0 {
-			r.cdel(keyspace.StreamShardMinPosKey(uint64(c.s.id), st.MinHeldPos, keyspace.StreamOwnerConsumer(c.id)))
+			r.cdel(keyspace.StreamShardMinPosKey(c.s.id, st.MinHeldPos, keyspace.StreamOwnerConsumer(c.id)))
 		}
-		if st.HasSeekBackfill && !r.delSeekKey(c, t) {
+		if st.SeekBackfill.IsSome() && !r.delSeekKey(c, t) {
 			return false
 		}
 	}

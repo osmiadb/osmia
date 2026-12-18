@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/ring"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/heapx"
@@ -70,7 +71,7 @@ const (
 // are the deadlines of the deliveries, which MaxShardInflight bounds for each
 // Consumer, so the scheduler always holds them once loaded.
 type consumerSched struct {
-	id uint64
+	id ids.ObjectID
 	// loaded is true when the loader walk ended. walk is the next key of
 	// that walk while !loaded.
 	loaded bool
@@ -131,7 +132,7 @@ type timer struct {
 	id    [16]byte
 	part  string
 	band  keyspace.ConsumerBand
-	due   int64
+	due   ids.EpochMicros
 	seq   uint64
 	index int
 }
@@ -158,7 +159,7 @@ const noTenantPart = "\xff\xfe"
 
 // tenantStartCursor returns the key at the start of the state of the tenant
 // part of the Consumer id (its 0x01 stats key).
-func tenantStartCursor(id uint64, part string) []byte {
+func tenantStartCursor(id ids.ObjectID, part string) []byte {
 	start := keyspace.ConsumerStateGroupSpan(id).Start
 	out := make([]byte, 0, len(start)+len(part)+1)
 	return append(append(append(out, start...), part...), 0x01)
@@ -166,7 +167,7 @@ func tenantStartCursor(id uint64, part string) []byte {
 
 // tenantAfterCursor returns the first key after every key of the tenant part
 // of the Consumer id, still within ConsumerStateGroupSpan(id).
-func tenantAfterCursor(id uint64, part string) []byte {
+func tenantAfterCursor(id ids.ObjectID, part string) []byte {
 	if part == noTenantPart {
 		return keyspace.ConsumerShardTailSpan(id).End
 	}
@@ -177,7 +178,7 @@ func tenantAfterCursor(id uint64, part string) []byte {
 
 // ringTurn returns the lower bound on schedTenant.part for the next turn of
 // ring mode given cursor.
-func ringTurn(id uint64, cursor []byte) string {
+func ringTurn(id ids.ObjectID, cursor []byte) string {
 	if len(cursor) == 0 {
 		return ""
 	}
@@ -197,7 +198,7 @@ func ringTurn(id uint64, cursor []byte) string {
 
 // pendingCursor reports whether cursor is a 0x02 pending-scan cursor of a
 // tenant of the Consumer id, and returns that tenant and its encoded part.
-func pendingCursor(id uint64, cursor []byte) (tenant keyspace.Tenant, part string, ok bool) {
+func pendingCursor(id ids.ObjectID, cursor []byte) (tenant keyspace.Tenant, part string, ok bool) {
 	if len(cursor) == 0 {
 		return keyspace.Tenant{}, "", false
 	}
@@ -217,9 +218,9 @@ func pendingCursor(id uint64, cursor []byte) (tenant keyspace.Tenant, part strin
 // uses it, except the set, which preload reads under the lock of the cache.
 type consumers struct {
 	source ConsumerSource
-	ready  func([]uint64)
+	ready  func([]ids.ObjectID)
 	set    ConsumerSet
-	scheds map[uint64]*consumerSched
+	scheds map[ids.ObjectID]*consumerSched
 	// bytes is the memory of all the schedulers (their members, ring
 	// nodes, and cursors), and maxBytes its hard bound. mem holds bytes in
 	// the pool of the caches of the node, which fit keeps too.
@@ -238,11 +239,11 @@ type consumers struct {
 	metrics Metrics
 }
 
-func newConsumers(source ConsumerSource, ready func([]uint64), catalog logentry.LSN) consumers {
+func newConsumers(source ConsumerSource, ready func([]ids.ObjectID), catalog logentry.LSN) consumers {
 	c := consumers{
 		source:           source,
 		ready:            ready,
-		scheds:           map[uint64]*consumerSched{},
+		scheds:           map[ids.ObjectID]*consumerSched{},
 		maxBytes:         testport.Threshold(int64(maxSchedBytes), int64(smallSchedBytes)),
 		maxShardInflight: MaxShardInflight,
 		maxVisits:        maxVisits,
@@ -274,7 +275,7 @@ func (cs *consumers) fencedPart(part string) bool {
 }
 
 // sched returns the scheduler of the Consumer id.
-func (cs *consumers) sched(id uint64) *consumerSched {
+func (cs *consumers) sched(id ids.ObjectID) *consumerSched {
 	s, ok := cs.scheds[id]
 	if !ok {
 		s = &consumerSched{id: id, members: map[string]*schedTenant{}, timers: map[[16]byte]*timer{}, pending: heapx.NewIndexed(timerBefore, setTimerIndex)}
@@ -323,7 +324,7 @@ func (cs *consumers) adopt(set ConsumerSet) {
 }
 
 // forget lets go of the scheduler of the Consumer id.
-func (cs *consumers) forget(id uint64) {
+func (cs *consumers) forget(id ids.ObjectID) {
 	if s, ok := cs.scheds[id]; ok {
 		cs.bytes -= s.bytes
 		cs.mem.Set(cs.bytes)
@@ -614,7 +615,7 @@ func (cs *consumers) removeTenantTimers(s *consumerSched, part string, inStream 
 
 // classify moves the deliveries of s whose ack_wait passed at now out of
 // pending to expired, and wakes the walk when it moved one.
-func (cs *consumers) classify(s *consumerSched, now int64) {
+func (cs *consumers) classify(s *consumerSched, now ids.EpochMicros) {
 	for {
 		t, ok := s.pending.Peek()
 		if !ok || t.due > now {
@@ -628,7 +629,7 @@ func (cs *consumers) classify(s *consumerSched, now int64) {
 
 // nextDue returns the earliest deadline of the deliveries of s that did not
 // expire, or false when it has none.
-func (s *consumerSched) nextDue() (int64, bool) {
+func (s *consumerSched) nextDue() (ids.EpochMicros, bool) {
 	t, ok := s.pending.Peek()
 	if !ok {
 		return 0, false
@@ -643,7 +644,7 @@ func (s *consumerSched) nextDue() (int64, bool) {
 // can deliver more.
 func (c *streamCache) applyConsumers(r *streamRun) {
 	cs := &c.cons
-	readySet := map[uint64]bool{}
+	readySet := map[ids.ObjectID]bool{}
 	for _, id := range slices.Sorted(maps.Keys(cs.scheds)) {
 		if s := cs.scheds[id]; s.woken {
 			s.woken = false

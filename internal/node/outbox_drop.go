@@ -6,9 +6,11 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 )
 
@@ -113,7 +115,7 @@ func (r *outboxDrop) dropTo(ctx context.Context) error {
 	defer release()
 	for {
 		for i, sh := range shards {
-			op := commitrequest.OutboxRecordCutoff{Dst: r.d.Tenant, Target: r.d.Target, OriginShardID: sh.id, Cutoff: cutoffs[i]}
+			op := commitrequest.OutboxRecordCutoff{Dst: r.d.Tenant, Target: ids.ObjectID(r.d.Target), OriginShardID: sh.id, Cutoff: cutoffs[i]}
 			if _, err := r.commit(ctx, dst, op); err != nil {
 				return err
 			}
@@ -155,7 +157,7 @@ func (n *Node) outboxShardIn(m shardmap.Map, t keyspace.Tenant) (*shardUnit, err
 // receiverCutoffs reads the current ShardMap once, and returns its epoch,
 // the shard that it gives the receiver of the statement, and the cutoffs
 // of shards at that epoch, as cutoffs returns them.
-func (r *outboxDrop) receiverCutoffs(shards []*shardUnit) (uint64, *shardUnit, []keyspace.OutboxCutoff, error) {
+func (r *outboxDrop) receiverCutoffs(shards []*shardUnit) (ids.ShardMapEpoch, *shardUnit, []keyspace.OutboxCutoff, error) {
 	m := r.n.router.currentMap()
 	dst, err := r.n.outboxShardIn(m, r.d.Tenant)
 	if err != nil {
@@ -171,7 +173,7 @@ func (r *outboxDrop) receiverCutoffs(shards []*shardUnit) (uint64, *shardUnit, [
 // cutoffs returns the cutoff of each shard of shards: the epoch epoch, and
 // the LSN of the last entry that the Adjudicator of the shard appended. It
 // fails with LEADER_UNAVAILABLE when the node does not lead one of them.
-func (r *outboxDrop) cutoffs(epoch uint64, shards []*shardUnit) ([]keyspace.OutboxCutoff, error) {
+func (r *outboxDrop) cutoffs(epoch ids.ShardMapEpoch, shards []*shardUnit) ([]keyspace.OutboxCutoff, error) {
 	out := make([]keyspace.OutboxCutoff, len(shards))
 	for i, sh := range shards {
 		adj, err := sh.leading()
@@ -187,8 +189,10 @@ func (r *outboxDrop) cutoffs(epoch uint64, shards []*shardUnit) ([]keyspace.Outb
 // after another until one leaves no event.
 func (r *outboxDrop) discard(ctx context.Context, sh *shardUnit, cutoff keyspace.OutboxCutoff) error {
 	op := commitrequest.OutboxDrop{
-		To: r.d.To, Tenant: r.d.Tenant, HasTarget: r.d.HasTarget, Target: r.d.Target,
-		HasCutoff: true, Cutoff: cutoff, Max: commitrequest.MaxOutboxDiscardEvents,
+		To: r.d.To, Tenant: r.d.Tenant, Cutoff: opt.Some(cutoff), Max: commitrequest.MaxOutboxDiscardEvents,
+	}
+	if r.d.HasTarget {
+		op.Target = opt.Some(ids.ObjectID(r.d.Target))
 	}
 	for {
 		ans, err := r.commit(ctx, sh, op)
@@ -210,7 +214,7 @@ func (r *outboxDrop) discard(ctx context.Context, sh *shardUnit, cutoff keyspace
 }
 
 // add adds n events that the statement discarded on the shard id.
-func (r *outboxDrop) add(id string, n uint64) {
+func (r *outboxDrop) add(id ids.ShardID, n uint64) {
 	for i := range r.counts {
 		if r.counts[i].ShardID == id {
 			r.counts[i].Count += n
@@ -229,9 +233,9 @@ func (r *outboxDrop) add(id string, n uint64) {
 func (r *outboxDrop) commit(ctx context.Context, sh *shardUnit, op commitrequest.StreamOp) (commitrequest.Answer, error) {
 	for {
 		req := commitrequest.Request{
-			Snapshot:  sh.log.CommittedLSN(),
-			StreamOps: []commitrequest.StreamOp{op},
-			Catalog:   sh.catalogVersion(),
+			Snapshot:           sh.log.CommittedLSN(),
+			StreamOps:          []commitrequest.StreamOp{op},
+			BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
 		}
 		if h := r.n.beforeOutboxDrop.Load(); h != nil {
 			(*h)(sh, &req)

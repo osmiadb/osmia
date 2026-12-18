@@ -11,10 +11,12 @@ import (
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -80,7 +82,7 @@ func (s *CatalogSyncer) RecordDelta(version logentry.LSN, mutations []logentry.M
 // the IDs of any Consumers whose definitions were deleted by the entry, and
 // whether the entry puts or deletes the definition of a Schedule. Such an
 // entry raises the version that the Global Shard needs for the firing.
-func (s *CatalogSyncer) recordDelta(version logentry.LSN, mutations []logentry.Mutation) (droppedConsumers []uint64, schedules bool, err error) {
+func (s *CatalogSyncer) recordDelta(version logentry.LSN, mutations []logentry.Mutation) (droppedConsumers []ids.ObjectID, schedules bool, err error) {
 	if !slices.ContainsFunc(mutations, logentry.ChangesCatalog) {
 		return nil, false, nil
 	}
@@ -166,7 +168,7 @@ func (s *CatalogSyncer) scheduleVersion() logentry.LSN {
 // Queue, or a Schedule from a Data Shard when key is the descriptor key of
 // one in the state of Meta, plus the object ID of the workers to detach
 // when key is the descriptor of a Consumer, a Queue, or a Schedule.
-func (s *CatalogSyncer) droppedObject(key []byte) ([]logentry.Mutation, uint64, error) {
+func (s *CatalogSyncer) droppedObject(key []byte) ([]logentry.Mutation, ids.ObjectID, error) {
 	if !bytes.HasPrefix(key, keys.Descriptor.Tag()) {
 		return nil, 0, nil
 	}
@@ -185,14 +187,14 @@ func (s *CatalogSyncer) droppedObject(key []byte) ([]logentry.Mutation, uint64, 
 	if err != nil || !found {
 		return nil, 0, err
 	}
-	var consumerID uint64
+	var consumerID ids.ObjectID
 	switch d := d.(type) {
 	case *catalog.Consumer:
-		consumerID = uint64(d.ID)
+		consumerID = d.ID
 	case *catalog.Queue:
-		consumerID = uint64(d.ID)
+		consumerID = d.ID
 	case *catalog.Schedule:
-		consumerID = uint64(d.ID)
+		consumerID = d.ID
 	}
 	return dropMutations(d), consumerID, nil
 }
@@ -212,7 +214,7 @@ func dropMutations(d catalog.Descriptor) []logentry.Mutation {
 		return append(streamDropMutations(d.ID), consumerDropMutations(d.ID)...)
 	case *catalog.Schedule:
 		return slices.Concat(streamDropMutations(d.ID), consumerDropMutations(d.ID),
-			[]logentry.Mutation{logentry.TableDelete{Key: keyspace.ScheduleStateKey(uint64(d.ID))}})
+			[]logentry.Mutation{logentry.TableDelete{Key: keyspace.ScheduleStateKey(d.ID)}})
 	}
 	return nil
 }
@@ -220,7 +222,7 @@ func dropMutations(d catalog.Descriptor) []logentry.Mutation {
 // consumerDropMutations returns the mutation that deletes the state of the
 // Consumer or the Queue id from a Data Shard.
 func consumerDropMutations(id catalog.ObjectID) []logentry.Mutation {
-	state := keyspace.ConsumerStateGroupSpan(uint64(id))
+	state := keyspace.ConsumerStateGroupSpan(id)
 	return []logentry.Mutation{logentry.TableDeleteRange{Lower: state.Start, Upper: state.End}}
 }
 
@@ -317,12 +319,12 @@ func (s *CatalogSyncer) SyncAllTo(ctx context.Context, target logentry.LSN) erro
 }
 
 // SyncShardsTo ensures each named shard has applied at least target.
-func (s *CatalogSyncer) SyncShardsTo(ctx context.Context, target logentry.LSN, shardIDs ...string) error {
+func (s *CatalogSyncer) SyncShardsTo(ctx context.Context, target logentry.LSN, shardIDs ...ids.ShardID) error {
 	if target == 0 || len(shardIDs) == 0 {
 		return nil
 	}
 	var targets []*shardUnit
-	seen := make(map[string]bool, len(shardIDs))
+	seen := make(map[ids.ShardID]bool, len(shardIDs))
 	for _, id := range shardIDs {
 		if seen[id] {
 			continue
@@ -433,7 +435,7 @@ func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version l
 		case logentry.TableDeleteRange:
 			writes = append(writes, commitrequest.Range{Lower: m.Lower, Upper: m.Upper})
 		case logentry.StreamDelete:
-			writes = append(writes, commitrequest.Point(keyspace.StreamEndKey(uint64(m.Stream))))
+			writes = append(writes, commitrequest.Point(keyspace.StreamEndKey(m.Stream)))
 		}
 	}
 	curCatalog := sh.catalogVersion()
@@ -451,13 +453,13 @@ func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version l
 		}
 	}
 	req := commitrequest.Request{
-		Snapshot:       sh.log.CommittedLSN(),
-		Writes:         writes,
-		Mutations:      slices.Concat(mutations, rewritten),
-		StreamOps:      liquidations,
-		Catalog:        curCatalog,
-		ChangesCatalog: true,
-		CatalogVersion: version,
+		Snapshot:             sh.log.CommittedLSN(),
+		Writes:               writes,
+		Mutations:            slices.Concat(mutations, rewritten),
+		StreamOps:            liquidations,
+		BaseCatalogVersion:   ids.CatalogVersion(curCatalog),
+		ChangesCatalog:       true,
+		TargetCatalogVersion: opt.Some(ids.CatalogVersion(version)),
 	}
 	adj, err := sh.leading()
 	if err != nil {
@@ -480,7 +482,7 @@ func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version l
 			if cur >= version {
 				return nil
 			}
-			req.Catalog = cur
+			req.BaseCatalogVersion = ids.CatalogVersion(cur)
 			continue
 		case commitrequest.Unknown:
 			return ans.Err
@@ -546,12 +548,12 @@ func scheduleLiquidations(sh *shardUnit, mutations []logentry.Mutation) ([]commi
 		}
 		if next.AnchorMicros != old.AnchorMicros {
 			ops = append(ops, commitrequest.ScheduleLiquidate{
-				Schedule: uint64(id), OldCron: old.Cron, OldTimeZone: old.TimeZone, OldAnchorMicros: old.AnchorMicros, UpToMicros: next.AnchorMicros,
+				Schedule: id, OldCron: old.Cron, OldTimeZone: old.TimeZone, OldAnchorMicros: ids.EpochMicros(old.AnchorMicros), UpToMicros: ids.EpochMicros(next.AnchorMicros),
 			})
 		}
 		if next.Paused {
 			ops = append(ops, commitrequest.ScheduleLiquidate{
-				Schedule: uint64(id), OldCron: next.Cron, OldTimeZone: next.TimeZone, OldAnchorMicros: next.AnchorMicros, UpToMicros: next.PausedAtMicros,
+				Schedule: id, OldCron: next.Cron, OldTimeZone: next.TimeZone, OldAnchorMicros: ids.EpochMicros(next.AnchorMicros), UpToMicros: ids.EpochMicros(next.PausedAtMicros),
 			})
 		}
 	}
@@ -582,12 +584,12 @@ func (n *Node) wakeUnpaused(sh *shardUnit, lsn logentry.LSN, data []byte) error 
 	if slices.ContainsFunc(e.Mutations, changesOutboxTargets) {
 		n.outbox.wakeRetry()
 	}
-	ids, schedules, err := unpausedDeliveries(e.Mutations)
+	consumers, schedules, err := unpausedDeliveries(e.Mutations)
 	if err != nil {
 		return err
 	}
-	if len(ids) > 0 {
-		n.consumers.ready(sh, ids)
+	if len(consumers) > 0 {
+		n.consumers.ready(sh, consumers)
 	}
 	if schedules {
 		n.transitions.wake()
@@ -598,7 +600,7 @@ func (n *Node) wakeUnpaused(sh *shardUnit, lsn logentry.LSN, data []byte) error 
 // unpausedDeliveries returns the IDs of the Consumers, the Queues, and the
 // Schedules whose definitions mutations put not paused, and whether they
 // put the definition of a Schedule.
-func unpausedDeliveries(mutations []logentry.Mutation) (ids []uint64, schedules bool, err error) {
+func unpausedDeliveries(mutations []logentry.Mutation) (consumers []ids.ObjectID, schedules bool, err error) {
 	for _, m := range mutations {
 		put, ok := m.(logentry.TablePut)
 		if !ok || !bytes.HasPrefix(put.Key, keys.Descriptor.Tag()) {
@@ -613,13 +615,13 @@ func unpausedDeliveries(mutations []logentry.Mutation) (ids []uint64, schedules 
 			return nil, false, err
 		}
 		if paused, ok := deliveryPaused(d); ok && !paused {
-			ids = append(ids, uint64(id))
+			consumers = append(consumers, id)
 		}
 		if _, ok := d.(*catalog.Schedule); ok {
 			schedules = true
 		}
 	}
-	return ids, schedules, nil
+	return consumers, schedules, nil
 }
 
 // changesOutboxTargets reports whether m puts or deletes the state of the

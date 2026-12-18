@@ -6,9 +6,11 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
@@ -38,7 +40,7 @@ import (
 // grow over their limit.
 func (t *Tx) EmitAsync(id catalog.ObjectID, objectType, name, schema, object string, dst keyspace.Tenant, e logentry.StreamEvent) (Emitted, error) {
 	op := streamOp{kind: opEmitAsync, stream: id, name: name, objectType: objectType, event: e, dst: dst, schema: schema, object: object}
-	src := keyTenant(t.Tenant())
+	src := KeyTenant(t.Tenant())
 	emit := outboxEmit(&op, 0)
 	size := commitrequest.OutboxEventSize(emit.Payload)
 	g := keyspace.OutboxGroup{Src: src, Dst: dst, Target: emit.Target}
@@ -140,10 +142,18 @@ func outboxEmit(op *streamOp, version logentry.LSN) commitrequest.OutboxEmit {
 		headers[i] = keyspace.OutboxHeader{Name: h.Name, Value: h.Value}
 	}
 	return commitrequest.OutboxEmit{
-		Dst: op.dst, Target: uint64(op.stream), TargetKind: kind, TargetSchema: op.schema, TargetName: op.object,
+		Dst: op.dst, Target: op.stream, TargetKind: kind, TargetSchema: op.schema, TargetName: op.object,
 		Payload: keyspace.OutboxPayload{
-			EventID: e.EventID, CatalogVersion: uint64(version), HasOrderingKey: e.HasOrderingKey, OrderingKey: e.OrderingKey,
+			EventID: e.EventID, CatalogVersion: ids.CatalogVersion(version), OrderingKey: orderingKeyOf(e),
 			Headers: headers, Columns: e.Payload, CausedBy: e.CausedBy,
 		},
 	}
+}
+
+// orderingKeyOf returns the ordering key of the event e, when it has one.
+func orderingKeyOf(e logentry.StreamEvent) opt.Val[string] {
+	if !e.HasOrderingKey {
+		return opt.None[string]()
+	}
+	return opt.Some(e.OrderingKey)
 }

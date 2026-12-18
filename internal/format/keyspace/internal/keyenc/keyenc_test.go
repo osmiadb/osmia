@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/internal/keyenc"
 	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
@@ -23,14 +24,22 @@ type part[T any] struct {
 }
 
 var (
-	uintPart   = part[uint64]{"unsigned integer", keyenc.AppendUint, keyenc.DecodeUint, cmp.Compare[uint64]}
-	int64Part  = part[int64]{"INT64", keyenc.AppendInt64, keyenc.DecodeInt64, cmp.Compare[int64]}
-	boolPart   = part[bool]{"BOOL", keyenc.AppendBool, keyenc.DecodeBool, compareBool}
-	stringPart = part[string]{"string", keyenc.AppendString, keyenc.DecodeString, strings.Compare}
-	tenantPart = part[string]{"tenant ID", appendTenantID, keyenc.DecodeTenantID, strings.Compare}
-	floatPart  = part[float64]{"FLOAT64", keyenc.AppendFloat64, keyenc.DecodeFloat64, cmp.Compare[float64]}
-	int128Part = part[int128]{"128-bit integer", appendInt128, decodeInt128Part, compareInt128}
-	bytesPart  = part[[16]byte]{"16 bytes", keyenc.AppendBytes16, keyenc.DecodeBytes16, func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }}
+	uintPart         = part[uint64]{"unsigned integer", keyenc.AppendUint, keyenc.DecodeUint, cmp.Compare[uint64]}
+	int64Part        = part[int64]{"INT64", keyenc.AppendInt64, keyenc.DecodeInt64, cmp.Compare[int64]}
+	boolPart         = part[bool]{"BOOL", keyenc.AppendBool, keyenc.DecodeBool, compareBool}
+	stringPart       = part[string]{"string", keyenc.AppendString, keyenc.DecodeString, strings.Compare}
+	tenantPart       = part[string]{"tenant ID", appendTenantID, keyenc.DecodeTenantID, strings.Compare}
+	floatPart        = part[float64]{"FLOAT64", keyenc.AppendFloat64, keyenc.DecodeFloat64, cmp.Compare[float64]}
+	int128Part       = part[int128]{"128-bit integer", appendInt128, decodeInt128Part, compareInt128}
+	bytesPart        = part[[16]byte]{"16 bytes", keyenc.AppendBytes16, keyenc.DecodeBytes16, func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }}
+	objectIDPart     = part[ids.ObjectID]{"object ID", keyenc.AppendID[ids.ObjectID], keyenc.DecodeObjectID, cmp.Compare[ids.ObjectID]}
+	rowIDPart        = part[ids.RowID]{"row ID", keyenc.AppendID[ids.RowID], keyenc.DecodeRowID, cmp.Compare[ids.RowID]}
+	chunkIDPart      = part[ids.ChunkID]{"chunk ID", keyenc.AppendID[ids.ChunkID], keyenc.DecodeChunkID, cmp.Compare[ids.ChunkID]}
+	jobIDPart        = part[ids.JobID]{"job ID", keyenc.AppendID[ids.JobID], keyenc.DecodeJobID, cmp.Compare[ids.JobID]}
+	indexIDPart      = part[ids.IndexID]{"index ID", keyenc.AppendID[ids.IndexID], keyenc.DecodeIndexID, cmp.Compare[ids.IndexID]}
+	constraintIDPart = part[ids.ConstraintID]{"constraint ID", keyenc.AppendID[ids.ConstraintID], keyenc.DecodeConstraintID, cmp.Compare[ids.ConstraintID]}
+	columnIDPart     = part[ids.ColumnID]{"column ID", keyenc.AppendID[ids.ColumnID], keyenc.DecodeColumnID, cmp.Compare[ids.ColumnID]}
+	epochMicrosPart  = part[ids.EpochMicros]{"time", keyenc.AppendInt64Of[ids.EpochMicros], keyenc.DecodeEpochMicros, cmp.Compare[ids.EpochMicros]}
 )
 
 // int128 is a signed 128-bit integer: the upper 64 bits with the sign, and
@@ -109,6 +118,35 @@ func TestUnsignedIntegersKeepTheirOrderAndNoEncodingBeginsAnother(t *testing.T) 
 		values = append(values, r.Uint64()>>r.IntN(64))
 	}
 	check(t, uintPart, values)
+}
+
+func TestIDsHaveTheEncodingOfTheirUnsignedIntegers(t *testing.T) {
+	r := rand.New(rand.NewPCG(seed, 3))
+	values := []uint64{0, 1, 0xf7, 0xf8, math.MaxUint32, math.MaxUint32 + 1, math.MaxUint64}
+	for range 200 {
+		values = append(values, r.Uint64()>>r.IntN(64))
+	}
+	for _, v := range values {
+		want := keyenc.AppendUint(nil, v)
+		if got := keyenc.AppendID(nil, v); !bytes.Equal(got, want) {
+			t.Errorf("AppendID(uint64 %d) = %x, want %x", v, got, want)
+		}
+		if got, rest, err := keyenc.DecodeRowID(want); err != nil || uint64(got) != v || len(rest) != 0 {
+			t.Errorf("DecodeRowID(%x) = %d, %x, %v; want %d", want, got, rest, err, v)
+		}
+		got, rest, err := keyenc.DecodeColumnID(want)
+		switch {
+		case v > math.MaxUint32 && err == nil:
+			t.Errorf("DecodeColumnID(%x) = %d, want an error above the largest uint32", want, got)
+		case v <= math.MaxUint32 && (err != nil || uint64(got) != v || len(rest) != 0):
+			t.Errorf("DecodeColumnID(%x) = %d, %x, %v; want %d", want, got, rest, err, v)
+		case v <= math.MaxUint32:
+			if enc := keyenc.AppendID(nil, ids.ColumnID(v)); !bytes.Equal(enc, want) {
+				t.Errorf("AppendID(ids.ColumnID %d) = %x, want %x", v, enc, want)
+			}
+		}
+	}
+	check(t, columnIDPart, []ids.ColumnID{0, 1, 0xf7, 0xf8, 0xffff, 0x10000, math.MaxUint32 - 1, math.MaxUint32})
 }
 
 func TestUnsignedIntegersUpToF7AreOneByte(t *testing.T) {
@@ -251,6 +289,8 @@ func TestDecodeRefusesBytesThatNoEncodingWrites(t *testing.T) {
 		{"a FLOAT64 value of -0.0", decodeFloat64, "7fffffffffffffff"},
 		{"a 128-bit integer of 15 bytes", decodeInt128, "800000000000000000000000000000"},
 		{"16 bytes of 15 bytes", decodeBytes16, "000000000000000000000000000000"},
+		{"an index ID above the largest uint32", decodeIndexID, "fc0100000000"},
+		{"an object ID with too few bytes", decodeObjectID, "f901"},
 	} {
 		if err := c.decode(mustHex(t, c.data)); err == nil {
 			t.Errorf("%s: no error", c.name)
@@ -266,6 +306,8 @@ func decodeTenantID(b []byte) error { _, _, err := keyenc.DecodeTenantID(b); ret
 func decodeFloat64(b []byte) error  { _, _, err := keyenc.DecodeFloat64(b); return err }
 func decodeInt128(b []byte) error   { _, _, _, err := keyenc.DecodeInt128(b); return err }
 func decodeBytes16(b []byte) error  { _, _, err := keyenc.DecodeBytes16(b); return err }
+func decodeIndexID(b []byte) error  { _, _, err := keyenc.DecodeIndexID(b); return err }
+func decodeObjectID(b []byte) error { _, _, err := keyenc.DecodeObjectID(b); return err }
 
 // FuzzDecode decodes the bytes as each kind of part. When a Decode function
 // takes a value, the encoding of the value is the bytes that it read.
@@ -282,6 +324,14 @@ func FuzzDecode(f *testing.F) {
 		fuzzPart(t, floatPart, data)
 		fuzzPart(t, int128Part, data)
 		fuzzPart(t, bytesPart, data)
+		fuzzPart(t, objectIDPart, data)
+		fuzzPart(t, rowIDPart, data)
+		fuzzPart(t, chunkIDPart, data)
+		fuzzPart(t, jobIDPart, data)
+		fuzzPart(t, indexIDPart, data)
+		fuzzPart(t, constraintIDPart, data)
+		fuzzPart(t, columnIDPart, data)
+		fuzzPart(t, epochMicrosPart, data)
 	})
 }
 

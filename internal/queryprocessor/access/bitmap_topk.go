@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -58,7 +59,7 @@ func (s *orderScan) topK(bm *bitmap.RoaringBitmap, g *orderGroup) error {
 		}
 	default:
 		for _, c := range s.cols {
-			if err := s.tx.RecordReadReverseBitmap(c.src, s.tableID, c.spec.id, s.kt, bm); err != nil {
+			if err := s.tx.RecordReadReverseBitmap(c.src, ids.ObjectID(s.tableID), c.spec.id, s.kt, bm); err != nil {
 				return err
 			}
 		}
@@ -218,7 +219,7 @@ func (sel *selector) run(bm *bitmap.RoaringBitmap) ([]topEntry, error) {
 		e := &out[i]
 		if e.pk != nil {
 			// The heap holds the primary key, and charged it.
-			mapKey, err := keyspace.RowIdMapKey(s.tableID, s.kt, e.rid)
+			mapKey, err := keyspace.RowIdMapKey(ids.ObjectID(s.tableID), s.kt, ids.RowID(e.rid))
 			if err != nil {
 				return nil, err
 			}
@@ -313,7 +314,7 @@ func (rc *reverseCursor) close() error { return rc.cur.Close() }
 // the bytes of the key and the value of the entry. rid is larger than the
 // row ID of the call before.
 func (rc *reverseCursor) value(rid uint64) (enc []byte, n int, err error) {
-	key, err := keyspace.BitmapReverseKey(uint64(rc.tableID), rc.spec.id, rc.kt, rid)
+	key, err := keyspace.BitmapReverseKey(rc.tableID, rc.spec.id, rc.kt, ids.RowID(rid))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -341,7 +342,7 @@ func missingReverse(tableID catalog.ObjectID, spec bitmapIndexSpec, rid uint64) 
 // its 0x01 entry, without a record of a read: the scan records the reverse
 // bitmap read of the candidates.
 func (s *orderScan) reverseValue(c orderCol, rid uint64) ([]byte, error) {
-	key, err := keyspace.BitmapReverseKey(s.tableID, c.spec.id, s.kt, rid)
+	key, err := keyspace.BitmapReverseKey(ids.ObjectID(s.tableID), c.spec.id, s.kt, ids.RowID(rid))
 	if err != nil {
 		return nil, err
 	}
@@ -743,8 +744,8 @@ func zoneEnds(c orderCol, zm colpart.ZoneMap) (best, worst zoneKey) {
 	if zm.NullCount > 0 {
 		keys = append(keys, zoneKey{null: true})
 	}
-	if zm.HasMinMax {
-		keys = append(keys, zoneKey{v: zm.Min}, zoneKey{v: zm.Max})
+	if r, ok := zm.MinMax.Get(); ok {
+		keys = append(keys, zoneKey{v: r.Min}, zoneKey{v: r.Max})
 	}
 	best, worst = keys[0], keys[0]
 	for _, k := range keys[1:] {
@@ -835,15 +836,15 @@ func (sel *selector) files(bm *bitmap.RoaringBitmap) (*bitmap.RoaringBitmap, err
 		return nil, err
 	}
 	first := sel.cols[0]
-	colID := uint64(s.t.Def.Columns[first.spec.colPos].ID)
+	colID := s.t.Def.Columns[first.spec.colPos].ID
 	var groups []fileGroup
 	for _, g := range gs {
-		if !fileBM.HasAnyInRange(max(g.sp.MinRowID, ct.purgedUpTo+1), min(g.sp.MaxRowID, ct.sealed)) {
+		if !fileBM.HasAnyInRange(max(uint64(g.sp.MinRowID), ct.purgedUpTo+1), min(uint64(g.sp.MaxRowID), ct.sealed)) {
 			testport.Scene(sceneGroupSkipped)
 			continue
 		}
 		fg := fileGroup{colGroup: g}
-		if zm, ok := g.p.ZoneMap(g.rg, colID); ok && (zm.HasMinMax || zm.NullCount > 0) {
+		if zm, ok := g.p.ZoneMap(g.rg, colID); ok && (zm.MinMax.IsSome() || zm.NullCount > 0) {
 			fg.zoned = true
 			fg.best, fg.worst = zoneEnds(first, zm)
 		}
@@ -928,7 +929,7 @@ func (sel *selector) readGroup(c *colScan, ct *colTenant, g colGroup, fileBM *bi
 	end := int(g.sp.StartRow + g.sp.RowCount)
 	for start := int(g.sp.StartRow); start < end; start += colpart.MaxBatchRows {
 		n := min(colpart.MaxBatchRows, end-start)
-		if err := reader.Read(&c.batch, start, n, c.ids, sys); err != nil {
+		if err := reader.Read(&c.batch, start, n, c.cols, sys); err != nil {
 			return err
 		}
 		b := &c.batch

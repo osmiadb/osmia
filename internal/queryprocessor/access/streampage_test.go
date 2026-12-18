@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -107,12 +108,12 @@ func pageStream(t *testing.T, kt keyspace.Tenant, n int, payloadBytes int) (*str
 		if err != nil {
 			t.Fatal(err)
 		}
-		tx.keys[string(bySeq)] = keyspace.EncodeStreamBySeqValue(keyspace.StreamBySeqValue{StreamEventRef: ref, EmittedAt: at, VisibleAt: at})
-		byTime, err := keyspace.StreamByEmittedAtKey(pageStreamID, kt, at, seq)
+		tx.keys[string(bySeq)] = keyspace.EncodeStreamBySeqValue(keyspace.StreamBySeqValue{StreamEventRef: ref, EmittedAt: ids.EpochMicros(at), VisibleAt: ids.EpochMicros(at)})
+		byTime, err := keyspace.StreamByEmittedAtKey(pageStreamID, kt, ids.EpochMicros(at), seq)
 		if err != nil {
 			t.Fatal(err)
 		}
-		tx.keys[string(byTime)] = keyspace.EncodeStreamByEmittedAtValue(keyspace.StreamByEmittedAtValue{StreamEventRef: ref, VisibleAt: at})
+		tx.keys[string(byTime)] = keyspace.EncodeStreamByEmittedAtValue(keyspace.StreamByEmittedAtValue{StreamEventRef: ref, VisibleAt: ids.EpochMicros(at)})
 	}
 	return tx, testRef()
 }
@@ -292,9 +293,9 @@ func scheduledStream(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant, base ui
 	t.Helper()
 	tid, has := kt.ID()
 	for seq := uint64(1); seq <= 6; seq++ {
-		at, visible := int64(seq)*100, scheduledVisibleAt[seq]
+		at, visible := seq*100, scheduledVisibleAt[seq]
 		id := scheduledEventID(seq)
-		e := logentry.StreamEvent{EventID: id, Seq: seq, EmittedAt: at, VisibleAt: at, HasTenant: has, TenantTypeID: typestest.TenantTypeID, Tenant: tid, Headers: []logentry.StreamHeader{{Name: "h", Value: "v"}}, Payload: testPayload(t, kt, payloadBytes)}
+		e := logentry.StreamEvent{EventID: id, Seq: seq, EmittedAt: int64(at), VisibleAt: int64(at), HasTenant: has, TenantTypeID: typestest.TenantTypeID, Tenant: tid, Headers: []logentry.StreamHeader{{Name: "h", Value: "v"}}, Payload: testPayload(t, kt, payloadBytes)}
 		data, err := logentry.EncodeStreamEvent(e)
 		if err != nil {
 			t.Fatal(err)
@@ -312,13 +313,13 @@ func scheduledStream(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant, base ui
 		byID, err := keyspace.StreamSchedByIDKey(pageStreamID, kt, id)
 		put(byID, err, keyspace.EncodeStreamScheduled(keyspace.StreamScheduled{
 			StreamEventRef: keyspace.StreamEventRef{Pos: pos, Size: uint32(e.Size())},
-			Seq:            seq, EmittedAt: at, VisibleAt: visible, Token: 7 * seq,
+			Seq:            seq, EmittedAt: ids.EpochMicros(at), VisibleAt: ids.EpochMicros(visible), Token: 7 * seq,
 		}))
-		byTime, err := keyspace.StreamSchedByTimeKey(pageStreamID, kt, visible, seq)
+		byTime, err := keyspace.StreamSchedByTimeKey(pageStreamID, kt, ids.EpochMicros(visible), seq)
 		put(byTime, err, idValue)
 		bySeq, err := keyspace.StreamSchedBySeqKey(pageStreamID, kt, seq)
 		put(bySeq, err, idValue)
-		byEmitted, err := keyspace.StreamSchedByEmittedAtKey(pageStreamID, kt, at, seq)
+		byEmitted, err := keyspace.StreamSchedByEmittedAtKey(pageStreamID, kt, ids.EpochMicros(at), seq)
 		put(byEmitted, err, idValue)
 		byName, err := keyspace.StreamSchedByNameKey(pageStreamID, kt, fmt.Sprintf("n%d", seq))
 		put(byName, err, idValue)
@@ -329,7 +330,7 @@ func scheduledStream(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant, base ui
 	}
 	// The key of the next scheduled event of the tenant has its position in
 	// place of its sequence number, so that each tenant has its own key.
-	tx.keys[string(keyspace.StreamShardSchedKey(pageStreamID, scheduledVisibleAt[scheduledOrder[0]], base+scheduledOrder[0]))] = part
+	tx.keys[string(keyspace.StreamShardSchedKey(pageStreamID, ids.EpochMicros(scheduledVisibleAt[scheduledOrder[0]]), base+scheduledOrder[0]))] = part
 }
 
 // scheduledEventID returns the event ID of the scheduled event seq of
@@ -447,7 +448,7 @@ func TestAScheduledEventHasTheTimesAndTheReceiptOfItsKey(t *testing.T) {
 func TestScanScheduledPageRecordsTheTouchedSpan(t *testing.T) {
 	kt := keyspace.ForTenant(typestest.TenantTypeID, "a")
 	key := func(seq uint64) []byte {
-		k, err := keyspace.StreamSchedByTimeKey(pageStreamID, kt, scheduledVisibleAt[seq], seq)
+		k, err := keyspace.StreamSchedByTimeKey(pageStreamID, kt, ids.EpochMicros(scheduledVisibleAt[seq]), seq)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -465,7 +466,7 @@ func TestScanScheduledPageRecordsTheTouchedSpan(t *testing.T) {
 		return o
 	}
 	timeKey := func(at int64) []byte {
-		k, err := keyspace.StreamSchedByTimeKey(pageStreamID, kt, at, 0)
+		k, err := keyspace.StreamSchedByTimeKey(pageStreamID, kt, ids.EpochMicros(at), 0)
 		if err != nil {
 			t.Fatal(err)
 		}

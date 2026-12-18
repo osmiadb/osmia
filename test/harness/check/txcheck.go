@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -88,7 +89,7 @@ func Transactions(ops []history.Op, commits []history.Commit) (*TxChecker, error
 
 // TransactionsOnShards runs the checks of CheckTransactions on the commits
 // of the shards of shardOf, and returns the checker with what it read.
-func TransactionsOnShards(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]string) (*TxChecker, error) {
+func TransactionsOnShards(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID) (*TxChecker, error) {
 	return CheckRunTransactions(ops, commits, shardOf, nil)
 }
 
@@ -104,7 +105,7 @@ func (c *TxChecker) Ops() []history.Op { return c.ops }
 // CheckRunTransactions runs the checks of CheckTransactions on the history
 // ops and the commits of a run on the shards of shardOf, with the record of
 // the Consumers consumes, and returns the checker.
-func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]string, consumes []history.ConsumeRecord) (*TxChecker, error) {
+func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID, consumes []history.ConsumeRecord) (*TxChecker, error) {
 	c := &TxChecker{
 		ops: ops, model: newTxModel(), byMarker: map[int64]int{}, marker: make([]int64, len(ops)), committed: map[int][]logentry.LSN{},
 		leaderTime: map[logentry.LSN]time.Time{}, genRows: map[logentry.LSN][]genRow{}, numbers: map[logentry.LSN]map[string][]history.Value{},
@@ -114,7 +115,7 @@ func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf ma
 		scenes:     Scenes{SceneManagerAndReports: 0, SceneEqualNumbers: 0, SceneInteractiveSameSnapshotPagination: 0, ScenePageStoppedWithNoRow: 0},
 		multiShard: shardOf != nil, shardOf: shardOf, streams: newStreamChecker(), consumers: newConsumerChecker(), fences: newFenceChecker(), schedules: newScheduleChecker(), consumes: consumes,
 		boundSteps: map[logentry.LSN][]history.Step{}, nowOrigins: map[logentry.LSN][]history.Value{},
-		maxSharedLSN: map[string]logentry.LSN{}, sharedLinearize: map[logentry.LSN]logentry.LSN{},
+		maxSharedLSN: map[ids.ShardID]logentry.LSN{}, sharedLinearize: map[logentry.LSN]logentry.LSN{},
 		sharedSeen: map[logentry.LSN]logentry.LSN{}, shardCausalFloor: map[logentry.LSN]logentry.LSN{},
 		matchedSharedSnap: map[int]sharedSnap{},
 		metaChanged:       map[logentry.LSN]*objectScope{}, commitScope: map[logentry.LSN]*objectScope{},
@@ -272,7 +273,7 @@ type TxChecker struct {
 	scenes     Scenes
 	violations []history.Violation
 	multiShard bool
-	shardOf    map[logentry.LSN]string
+	shardOf    map[logentry.LSN]ids.ShardID
 	// streams holds what the checks of the Streams read (streamcheck.go),
 	// and consumers what the checks of the Consumers read, with the record
 	// of the Consumers consumes (consumercheck.go).
@@ -308,7 +309,7 @@ type TxChecker struct {
 	// and touched by non-Meta commits.
 	metaLSNs          []logentry.LSN
 	shard0LSNs        []logentry.LSN
-	maxSharedLSN      map[string]logentry.LSN
+	maxSharedLSN      map[ids.ShardID]logentry.LSN
 	shardCausalFloor  map[logentry.LSN]logentry.LSN
 	sharedLinearize   map[logentry.LSN]logentry.LSN
 	sharedSeen        map[logentry.LSN]logentry.LSN
@@ -1162,10 +1163,10 @@ func (c *TxChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 	}
 	sid := ""
 	if s := c.shardOf[lsn]; c.multiShard && s != "" && s != shardmap.MetaID && s != shardmap.GlobalID {
-		sid = s
+		sid = string(s)
 	}
 	if sid != "" && c.readsShared(c.statements[i]) {
-		for _, s0 := range c.sharedCommitCandidates(sid, lsn) {
+		for _, s0 := range c.sharedCommitCandidates(ids.ShardID(sid), lsn) {
 			c.resetChecks(before, lsn)
 			if err := c.checkEntryAs(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps, s0); err != nil {
 				return err
@@ -1194,13 +1195,13 @@ func (c *TxChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 		if sid == "" || !c.readsShared(stmts) {
 			continue
 		}
-		for _, s0 := range c.renamedSharedCandidates(sid, lsn, at) {
+		for _, s0 := range c.renamedSharedCandidates(ids.ShardID(sid), lsn, at) {
 			c.resetChecks(before, lsn)
 			if err := c.checkEntryAs(lsn, i, ch, stmts, steps, s0); err != nil {
 				return err
 			}
 			if c.clean(before) && c.entryReadsMatch(before, i) {
-				if c.linearizesBefore(lsn, i, sid, at) {
+				if c.linearizesBefore(lsn, i, ids.ShardID(sid), at) {
 					c.beforeMeta[lsn] = at
 				} else {
 					c.bindRenamed(lsn, i, ch, steps, stmts)
@@ -1265,7 +1266,7 @@ func (c *TxChecker) sameResultsAt(lsn logentry.LSN, i int, ch *entryChanges, stm
 // the last state that fit. The states that it runs on are those of the
 // changes of the SHARED tables that the commit reads while the commit runs.
 // The lower bound is the one of sharedFloor.
-func (c *TxChecker) earliestSharedFit(sid string, lsn, seen logentry.LSN, names []string, fits func(logentry.LSN) (bool, error)) (logentry.LSN, error) {
+func (c *TxChecker) earliestSharedFit(sid ids.ShardID, lsn, seen logentry.LSN, names []string, fits func(logentry.LSN) (bool, error)) (logentry.LSN, error) {
 	floor := c.sharedFloor(sid, lsn, lsn)
 	var starts []logentry.LSN
 	for _, name := range names {
@@ -2973,7 +2974,7 @@ func (v *tableVersion) rowsOf(tn string) []sqlmodel.Row {
 	return out
 }
 
-func (c *TxChecker) shardWindow(i int, done []int, shardID string) (lower, upper logentry.LSN) {
+func (c *TxChecker) shardWindow(i int, done []int, shardID ids.ShardID) (lower, upper logentry.LSN) {
 	for _, d := range done {
 		if c.ops[d].Ended > c.ops[i].Invoked {
 			break
@@ -2996,7 +2997,7 @@ func (c *TxChecker) shardWindow(i int, done []int, shardID string) (lower, upper
 	return lower, max(upper, lower)
 }
 
-func (c *TxChecker) dedupeShardCandidates(sid string, touched []string, cands []logentry.LSN, sm shardmap.Map) []logentry.LSN {
+func (c *TxChecker) dedupeShardCandidates(sid ids.ShardID, touched []string, cands []logentry.LSN, sm shardmap.Map) []logentry.LSN {
 	if len(cands) <= 1 || sid == shardmap.MetaID {
 		return cands
 	}
@@ -3026,7 +3027,7 @@ func (c *TxChecker) dedupeShardCandidates(sid string, touched []string, cands []
 			}
 			var owned []string
 			for _, row := range v.rows {
-				if tn, ok := sqlmodel.RowTenant(v.table, row); ok && tn != "" && sqlmodel.ShardOfTenant(sm, tn) == sid {
+				if tn, ok := sqlmodel.RowTenant(v.table, row); ok && tn != "" && ids.ShardID(sqlmodel.ShardOfTenant(sm, tn)) == sid {
 					owned = append(owned, history.RowText(row))
 				}
 			}
@@ -3064,7 +3065,7 @@ func (c *TxChecker) matchCrossTenantIn(i int, obs []observation, done []int) (bo
 	touchedNames := slices.Collect(maps.Keys(touchedTables))
 	slices.Sort(touchedNames)
 
-	cands := make(map[string][]logentry.LSN, len(allShards))
+	cands := make(map[ids.ShardID][]logentry.LSN, len(allShards))
 	for _, sid := range allShards {
 		lo, hi := c.shardWindow(i, done, sid)
 		set := map[logentry.LSN]bool{lo: true}
@@ -3080,9 +3081,9 @@ func (c *TxChecker) matchCrossTenantIn(i int, obs []observation, done []int) (bo
 		cands[sid] = c.dedupeShardCandidates(sid, touchedNames, list, sm)
 	}
 
-	var branching []string
+	var branching []ids.ShardID
 	total := 1
-	fixed := make(map[string]logentry.LSN, len(allShards))
+	fixed := make(map[ids.ShardID]logentry.LSN, len(allShards))
 	for _, sid := range allShards {
 		list := cands[sid]
 		if len(list) == 1 {
@@ -3102,7 +3103,7 @@ func (c *TxChecker) matchCrossTenantIn(i int, obs []observation, done []int) (bo
 
 	evals := 0
 	visited := make(map[[10]logentry.LSN]bool)
-	eval := func(vec map[string]logentry.LSN) (matched, exhausted bool, err error) {
+	eval := func(vec map[ids.ShardID]logentry.LSN) (matched, exhausted bool, err error) {
 		var key [10]logentry.LSN
 		for idx, sid := range allShards {
 			if idx < len(key) {
@@ -3131,8 +3132,8 @@ func (c *TxChecker) matchCrossTenantIn(i int, obs []observation, done []int) (bo
 		pivots := slices.Collect(maps.Keys(pivotSet))
 		slices.Sort(pivots)
 
-		baseAt := func(pivot logentry.LSN) map[string]int {
-			idxByShard := make(map[string]int, len(branching))
+		baseAt := func(pivot logentry.LSN) map[ids.ShardID]int {
+			idxByShard := make(map[ids.ShardID]int, len(branching))
 			for _, sid := range branching {
 				list := cands[sid]
 				pos, found := slices.BinarySearch(list, pivot)
@@ -3305,7 +3306,7 @@ func (c *TxChecker) matchCrossTenantIn(i int, obs []observation, done []int) (bo
 	return search(0)
 }
 
-func (m *txModel) matchesComposite(obs []observation, snapByShard map[string]logentry.LSN, sm shardmap.Map) (bool, error) {
+func (m *txModel) matchesComposite(obs []observation, snapByShard map[ids.ShardID]logentry.LSN, sm shardmap.Map) (bool, error) {
 	src := m.compositeSource(snapByShard, sm)
 	for _, o := range obs {
 		res, err := o.spec.run(m, src, "", o.params)
@@ -3328,7 +3329,7 @@ func (m *txModel) matchesComposite(obs []observation, snapByShard map[string]log
 	return true, nil
 }
 
-func (m *txModel) compositeSource(snapByShard map[string]logentry.LSN, sm shardmap.Map) source {
+func (m *txModel) compositeSource(snapByShard map[ids.ShardID]logentry.LSN, sm shardmap.Map) source {
 	metaLSN := snapByShard[shardmap.MetaID]
 	return func(name string) (*catalog.Table, []sqlmodel.Row, error) {
 		mv := m.version(name, metaLSN)
@@ -3357,7 +3358,7 @@ func (m *txModel) compositeSource(snapByShard map[string]logentry.LSN, sm shardm
 			}
 			for _, row := range sv.rows {
 				tn, ok := sqlmodel.RowTenant(sv.table, row)
-				if !ok || tn == "" || sqlmodel.ShardOfTenant(sm, tn) != sid {
+				if !ok || tn == "" || ids.ShardID(sqlmodel.ShardOfTenant(sm, tn)) != sid {
 					continue
 				}
 				key, err := sqlmodel.RowKey(sv.table, row)

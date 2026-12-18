@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -33,7 +34,7 @@ func TestCheckRemovedKeysStreamFalsification(t *testing.T) {
 	}
 
 	const streamID = logentry.StreamID(30)
-	evKey, err := keyspace.StreamBySeqKey(uint64(streamID), keyspace.NoTenant(), 1)
+	evKey, err := keyspace.StreamBySeqKey(ids.ObjectID(uint64(streamID)), keyspace.NoTenant(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,8 +44,8 @@ func TestCheckRemovedKeysStreamFalsification(t *testing.T) {
 		mDrop := history.Model{
 			Tables: map[string]string{
 				string(evKey): "x",
-				string(keyspace.StreamShardStatsKey(uint64(streamID))): "x",
-				string(keyspace.StreamEndKey(uint64(streamID))):        "x",
+				string(keyspace.StreamShardStatsKey(ids.ObjectID(uint64(streamID)))): "x",
+				string(keyspace.StreamEndKey(ids.ObjectID(uint64(streamID)))):        "x",
 			},
 			Streams: map[logentry.StreamID][]history.StreamEvent{streamID: {{Pos: 0, Data: "x"}}},
 		}

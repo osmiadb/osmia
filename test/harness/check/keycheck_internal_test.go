@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -48,7 +49,7 @@ func TestCountKeyScenes(t *testing.T) {
 	}
 }
 
-func makeSyntheticChecker(ops []history.Op, commits map[int][]logentry.LSN, commitOp map[logentry.LSN]int, lsns []logentry.LSN, times map[logentry.LSN]time.Time, shardOf map[logentry.LSN]string) *TxChecker {
+func makeSyntheticChecker(ops []history.Op, commits map[int][]logentry.LSN, commitOp map[logentry.LSN]int, lsns []logentry.LSN, times map[logentry.LSN]time.Time, shardOf map[logentry.LSN]ids.ShardID) *TxChecker {
 	c := &TxChecker{
 		ops:           ops,
 		model:         newTxModel(),
@@ -294,7 +295,7 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 	})
 
 	t.Run("cross-shard clock skew does not mix shard clocks", func(t *testing.T) {
-		shardA := shardmap.Default().ShardForTenant(sqlmodel.TenantType, "tenant-0")
+		shardA := shardmap.Default().ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), "tenant-0")
 		shardB := shardmap.GlobalID
 		if shardA == shardB {
 			t.Fatal("expected distinct shards")
@@ -308,7 +309,7 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 			{Worker: 0, Invoked: 3, Ended: 4, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "tenant-0", Key: "kskew", TTLSeconds: 1}, Response: &history.Response{Replayed: true, Results: []history.StepResult{{Count: 1}}}},
 			{Worker: 0, Invoked: 5, Ended: 6, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "tenant-0"}, Response: &history.Response{}},
 		}
-		shardOf := map[logentry.LSN]string{10: shardA, 11: shardB, 12: shardA}
+		shardOf := map[logentry.LSN]ids.ShardID{10: shardA, 11: shardB, 12: shardA}
 		times := map[logentry.LSN]time.Time{
 			10: base,
 			11: base.Add(10 * time.Second), // shardB ahead by 10s
@@ -343,7 +344,7 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 			map[logentry.LSN]int{10: 0, 11: 1, 12: 3},
 			[]logentry.LSN{10, 11, 12},
 			map[logentry.LSN]time.Time{10: base, 11: base.Add(2 * time.Second), 12: base.Add(200 * time.Millisecond)},
-			map[logentry.LSN]string{10: shardA, 11: shardA, 12: shardB},
+			map[logentry.LSN]ids.ShardID{10: shardA, 11: shardA, 12: shardB},
 		)
 		cLag.marker[0], cLag.marker[1], cLag.marker[2], cLag.marker[3] = 1, 2, 1, 3
 		if err := cLag.groupKeys(); err != nil {

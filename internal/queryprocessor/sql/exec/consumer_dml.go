@@ -5,10 +5,11 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -113,11 +114,15 @@ func settleReceipt(tx Txn, s settlement) error {
 		//msgcheck:allow the message holds the name of a consumer or a queue, which the rule allows
 		return dberr.New(reasons.ReceiptInvalid, fmt.Sprintf("the receipt is not the receipt of a delivery of %s", s.Target.Name))
 	}
-	tenant, has := rc.Tenant.ID()
 	op := commitrequest.ConsumerSettle{
-		Stream: logentry.StreamID(s.Target.Stream), Consumer: rc.ObjectID, HasTenant: has, TenantTypeID: rc.Tenant.TypeID(), Tenant: tenant,
+		Stream: s.Target.Stream, Consumer: rc.ObjectID, Tenant: rc.Tenant,
 		EventID: rc.EventID, SeekEpoch: rc.SeekEpoch, Token: rc.Token,
-		HasDelay: s.HasDelay, DelayMicros: s.Delay.Micros(), HasReason: s.HasReason, Reason: s.Reason,
+	}
+	if s.HasDelay {
+		op.Delay = opt.Some(ids.DurationMicros(s.Delay.Micros()))
+	}
+	if s.HasReason {
+		op.Reason = opt.Some(s.Reason)
 	}
 	switch s.Action {
 	case statements.Ack:
@@ -158,11 +163,7 @@ func (r *run) takeDeadLetters(m *plan.DeadLetterMatch, redrive, keep bool, env *
 	if limit == 0 || take.Gone() || !ok {
 		return 0, nil, nil
 	}
-	kt := keyspace.NoTenant()
-	tn := r.tx.Tenant()
-	if id, has := tn.Get(); has {
-		kt = keyspace.ForTenant(tn.TypeID(), id)
-	}
+	kt := txn.KeyTenant(r.tx.Tenant())
 	var n uint64
 	var rows []access.Row
 	err = access.MatchDeadLetters(r.tx, m, r.acct, src.DeadLetters, kt, rng, func(it commitrequest.DeadLetter, values func() ([]types.Value, error)) (bool, error) {
@@ -257,8 +258,7 @@ func deadLetterRange(k plan.DeadLetterKeys, left []types.Value, env *bind.Env) (
 // tenant of the transaction. A NULL place fails with INVALID_VALUE, and a
 // negative SEQ with VALUE_OUT_OF_RANGE.
 func (r *run) seek(p *plan.SeekConsumer, env *bind.Env) error {
-	tn, has := r.tx.Tenant().Get()
-	op := commitrequest.ConsumerSeek{Stream: logentry.StreamID(p.Consumer.Stream), Consumer: uint64(p.Consumer.ID), HasTenant: has, TenantTypeID: r.tx.Tenant().TypeID(), Tenant: tn}
+	op := commitrequest.ConsumerSeek{Stream: p.Consumer.Stream, Consumer: p.Consumer.ID, Tenant: txn.KeyTenant(r.tx.Tenant())}
 	switch p.To {
 	case syntax.SeekEarliest:
 		op.To = commitrequest.SeekEarliest
@@ -273,7 +273,7 @@ func (r *run) seek(p *plan.SeekConsumer, env *bind.Env) error {
 			if v.IsNull() {
 				return dberr.New(reasons.InvalidValue, "the time of SEEK CONSUMER TO TIMESTAMP is NULL; write a TIMESTAMP")
 			}
-			op.To, op.TimeMicros = commitrequest.SeekTime, v.AsTimestamp().Micros()
+			op.To, op.TimeMicros = commitrequest.SeekTime, ids.EpochMicros(v.AsTimestamp().Micros())
 			break
 		}
 		op.To = commitrequest.SeekSeq

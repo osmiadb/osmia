@@ -19,6 +19,8 @@
 // state.
 package colpart
 
+import "github.com/osmiadb/osmia/internal/format/ids"
+
 const (
 	// MaxBatchRows is the number of rows of a full batch.
 	MaxBatchRows = 2048
@@ -110,7 +112,7 @@ func (a *Arena) Reset() {
 // Vec is the values of one column of a batch.
 type Vec struct {
 	// ID is the column ID of the column.
-	ID   uint64
+	ID   ids.ColumnID
 	Kind Kind
 	// Scale is the scale of the values of a KindDecimal Vec.
 	Scale uint8
@@ -220,7 +222,7 @@ func (b *ColBatch) Reset() {
 
 // Col returns the column id of b, emptied with the kind k. It adds the
 // column when b does not have it.
-func (b *ColBatch) Col(id uint64, k Kind) *Vec {
+func (b *ColBatch) Col(id ids.ColumnID, k Kind) *Vec {
 	for _, v := range b.Cols {
 		if v.ID == id {
 			v.Reset(k)

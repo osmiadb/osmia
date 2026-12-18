@@ -134,7 +134,7 @@ func TestTheCountOfTheCandidatesOfASemiJoinReadsNoMoreThanAPage(t *testing.T) {
 			tx.looked = 0
 			var got []int64
 			if c.page.Size == 0 {
-				got = ids(execSQL(t, tx, cat, c.sql).Rows)
+				got = idList(execSQL(t, tx, cat, c.sql).Rows)
 			} else {
 				p, fp := compilePaginatedIn(t, cat, c.sql)
 				c.page.Fingerprint = fp
@@ -142,7 +142,7 @@ func TestTheCountOfTheCandidatesOfASemiJoinReadsNoMoreThanAPage(t *testing.T) {
 				if _, err := StreamPage(tx, newMemAcct(t, nil), p, bind.Values(), &pageTestLeader{}, c.page, sink); err != nil {
 					t.Fatal(err)
 				}
-				got = ids(sink.rows)
+				got = idList(sink.rows)
 			}
 			if !slices.Equal(got, c.want) {
 				t.Fatalf("%s = %v, want %v", c.sql, got, c.want)

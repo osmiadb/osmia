@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -31,7 +32,7 @@ func (mv *MultiView) RecordReadRange(catalog.ReadSource, []byte, []byte) error {
 
 func (mv *MultiView) RecordReadKey(catalog.ReadSource, []byte) error { return nil }
 
-func (mv *MultiView) RecordReadReverseBitmap(catalog.ReadSource, uint64, uint64, keyspace.Tenant, *bitmap.RoaringBitmap) error {
+func (mv *MultiView) RecordReadReverseBitmap(catalog.ReadSource, ids.ObjectID, ids.IndexID, keyspace.Tenant, *bitmap.RoaringBitmap) error {
 	return nil
 }
 
@@ -89,11 +90,12 @@ func (mv *MultiView) scanWith(lower, upper []byte, fn func(key, value []byte) er
 		}
 		return mv.scanSingleWith(mv.meta, lower, upper, fn, getScanner)
 	}
-	_, tableID, ok := keyspace.GroupID(lower)
+	_, group, ok := keyspace.GroupID(lower)
+	tableID := ids.ObjectID(group)
 	if !ok {
 		return fmt.Errorf("cannot route scan range for kind %s", kind.Name())
 	}
-	typ, err := mv.tenantType(catalog.ObjectID(tableID))
+	typ, err := mv.tenantType(tableID)
 	if err != nil {
 		return err
 	}
@@ -171,11 +173,12 @@ func (mv *MultiView) scanReverseWith(lower, upper []byte, fn func(key, value []b
 		}
 		return mv.scanSingleReverseWith(mv.meta, lower, upper, fn, getScanner)
 	}
-	_, tableID, ok := keyspace.GroupID(lower)
+	_, group, ok := keyspace.GroupID(lower)
+	tableID := ids.ObjectID(group)
 	if !ok {
 		return fmt.Errorf("cannot route reverse scan range for kind %s", kind.Name())
 	}
-	typ, err := mv.tenantType(catalog.ObjectID(tableID))
+	typ, err := mv.tenantType(tableID)
 	if err != nil {
 		return err
 	}
@@ -596,12 +599,12 @@ func (mv *MultiView) SystemLookup(t *catalog.Table, lower, upper []byte, fn func
 // each Data Shard, without recording conflict reads, and passes each key
 // with the ID of its shard. It is the sysview.ShardLookupFunc of the views
 // that read the keys that each shard holds under the same bytes.
-func (mv *MultiView) SystemShardLookup(lower, upper []byte, fn func(shardID string, key, value []byte) error) error {
+func (mv *MultiView) SystemShardLookup(lower, upper []byte, fn func(shardID ids.ShardID, key, value []byte) error) error {
 	global := mv.router.Global().ID()
 	if err := mv.lookupGlobal(lower, upper, func(key, value []byte) error { return fn(global, key, value) }); err != nil {
 		return err
 	}
-	return mv.lookupEachDataShard(lower, upper, global, func(id string) func(key, value []byte) error {
+	return mv.lookupEachDataShard(lower, upper, global, func(id ids.ShardID) func(key, value []byte) error {
 		return func(key, value []byte) error { return fn(id, key, value) }
 	})
 }
@@ -617,14 +620,14 @@ func (mv *MultiView) lookupGlobal(lower, upper []byte, fn func(key, value []byte
 
 // lookupDataShards scans [lower, upper) on each Data Shard but the shard
 // skip, one after another, as SystemLookup does.
-func (mv *MultiView) lookupDataShards(lower, upper []byte, fn func(key, value []byte) error, skip string) error {
-	return mv.lookupEachDataShard(lower, upper, skip, func(string) func(key, value []byte) error { return fn })
+func (mv *MultiView) lookupDataShards(lower, upper []byte, fn func(key, value []byte) error, skip ids.ShardID) error {
+	return mv.lookupEachDataShard(lower, upper, skip, func(ids.ShardID) func(key, value []byte) error { return fn })
 }
 
 // lookupEachDataShard scans [lower, upper) on each Data Shard but the shard
 // skip, one after another, with the function that fnOf returns for the ID
 // of the shard.
-func (mv *MultiView) lookupEachDataShard(lower, upper []byte, skip string, fnOf func(shardID string) func(key, value []byte) error) error {
+func (mv *MultiView) lookupEachDataShard(lower, upper []byte, skip ids.ShardID, fnOf func(shardID ids.ShardID) func(key, value []byte) error) error {
 	if len(mv.dataShards) == len(mv.router.DataShards()) {
 		for _, sn := range mv.dataShards {
 			if sn.id == skip {
@@ -702,8 +705,8 @@ func (p *Processor) systemShardLookup(ctx context.Context, tn tenant.Key, localL
 			localID = sh.ID()
 		}
 	}
-	return func(lower, upper []byte, fn func(shardID string, key, value []byte) error) error {
-		seen := map[string]bool{}
+	return func(lower, upper []byte, fn func(shardID ids.ShardID, key, value []byte) error) error {
+		seen := map[ids.ShardID]bool{}
 		for _, sh := range append([]Shard{p.router.Global()}, p.router.DataShards()...) {
 			id := sh.ID()
 			if seen[id] {
@@ -745,7 +748,7 @@ func (p *Processor) systemLookup(ctx context.Context, tn tenant.Key, localLook c
 		default:
 			targets = p.router.DataShards()
 		}
-		seen := map[string]bool{}
+		seen := map[ids.ShardID]bool{}
 		for _, sh := range targets {
 			if seen[sh.ID()] {
 				continue

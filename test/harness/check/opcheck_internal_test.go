@@ -44,7 +44,7 @@ func alterFrames(t *testing.T, more, sync []logentry.Mutation) []commitlog.Frame
 	if err != nil {
 		t.Fatal(err)
 	}
-	return []commitlog.FrameEntry{{ShardID: shardmap.MetaID, LSN: 5, Data: meta}, {ShardID: shardmap.GlobalID, LSN: 3, Data: data}}
+	return []commitlog.FrameEntry{{ShardID: string(shardmap.MetaID), LSN: 5, Data: meta}, {ShardID: string(shardmap.GlobalID), LSN: 3, Data: data}}
 }
 
 // onlineReports fails the test unless vs is one violation of invariant whose

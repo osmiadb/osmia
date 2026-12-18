@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -91,7 +92,7 @@ func (a *sharedConflictAlone) Commit(ctx context.Context, req commitrequest.Requ
 type twoShardRouter struct {
 	global  twoShardEntry
 	tenant  twoShardEntry
-	catchUp func(ctx context.Context, minVer logentry.LSN, ids ...string) error
+	catchUp func(ctx context.Context, minVer logentry.LSN, shardIDs ...ids.ShardID) error
 }
 
 type twoShardEntry struct {
@@ -99,7 +100,7 @@ type twoShardEntry struct {
 	proc *Processor
 }
 
-func (e twoShardEntry) ID() string                     { return e.id }
+func (e twoShardEntry) ID() ids.ShardID                { return ids.ShardID(e.id) }
 func (e twoShardEntry) Storage() Storage               { return e.proc.storage }
 func (e twoShardEntry) Journal() Journal               { return e.proc.journal }
 func (e twoShardEntry) LeaderTime() time.Time          { return e.proc.adj.LeaderTime() }
@@ -119,9 +120,9 @@ func (r *twoShardRouter) MetaCatalogVersion(context.Context) (logentry.LSN, erro
 	_ = v.Close()
 	return ver, nil
 }
-func (r *twoShardRouter) CatchUpCatalog(ctx context.Context, minVer logentry.LSN, ids ...string) error {
+func (r *twoShardRouter) CatchUpCatalog(ctx context.Context, minVer logentry.LSN, shardIDs ...ids.ShardID) error {
 	if r.catchUp != nil {
-		return r.catchUp(ctx, minVer, ids...)
+		return r.catchUp(ctx, minVer, shardIDs...)
 	}
 	return nil
 }
@@ -272,7 +273,7 @@ func startTwoShards(t *testing.T, c twoShards) (*Processor, *Processor, *twoShar
 			Clock:      clk,
 			LeaderTime: e.machine.Views().LeaderTime(),
 			Floor:      log.CommittedLSN(),
-			ObjectIDs:  highest,
+			ObjectIDs:  uint64(highest),
 			ReadChunk:  ReadChunk(state),
 			ReadState:  stateReader(state),
 		})
@@ -294,7 +295,7 @@ func startTwoShards(t *testing.T, c twoShards) (*Processor, *Processor, *twoShar
 			Clock:       clk,
 			Router:      router,
 			Catalogs:    catalog.NewVersions(),
-			ShardID:     id,
+			ShardID:     ids.ShardID(id),
 			Ref:         ref,
 		})
 		if err != nil {
@@ -303,9 +304,9 @@ func startTwoShards(t *testing.T, c twoShards) (*Processor, *Processor, *twoShar
 		return proc
 	}
 
-	gProc := makeShard(shardmap.GlobalID, twoShards{}, nil)
+	gProc := makeShard(string(shardmap.GlobalID), twoShards{}, nil)
 	tProc := makeShard("shard_1", c, testRef{global: func() *Processor { return router.global.proc }, history: adjudicator.NewCommitHistory(0), down: c.refDown})
-	router.global = twoShardEntry{id: shardmap.GlobalID, proc: gProc}
+	router.global = twoShardEntry{id: string(shardmap.GlobalID), proc: gProc}
 	router.tenant = twoShardEntry{id: "shard_1", proc: tProc}
 
 	ddl := []Step{
@@ -413,11 +414,11 @@ func TestAlignSharedSnapshotRetriesOnCatalogVersionSkew(t *testing.T) {
 	}
 
 	var syncedShard1 atomic.Int32
-	router.catchUp = func(ctx context.Context, minVer logentry.LSN, ids ...string) error {
+	router.catchUp = func(ctx context.Context, minVer logentry.LSN, shardIDs ...ids.ShardID) error {
 		if minVer < gVer {
 			return nil
 		}
-		for _, id := range ids {
+		for _, id := range shardIDs {
 			if id == "shard_1" && syncedShard1.Add(1) == 1 {
 				execLocalDDL(t, tProc, Step{SQL: "ALTER TABLE plans ADD COLUMN extra INT64 DEFAULT 7"})
 			}

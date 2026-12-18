@@ -4,6 +4,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -61,15 +62,15 @@ func TestSystemOutboxShowsTheGroupsOfEachShard(t *testing.T) {
 		}
 		return shard1.scan(lower, upper, fn)
 	}
-	c.SystemShardLookup = func(lower, upper []byte, fn func(shardID string, key, value []byte) error) error {
+	c.SystemShardLookup = func(lower, upper []byte, fn func(shardID ids.ShardID, key, value []byte) error) error {
 		for _, sh := range shards {
-			if err := sh.s.scan(lower, upper, func(key, value []byte) error { return fn(sh.id, key, value) }); err != nil {
+			if err := sh.s.scan(lower, upper, func(key, value []byte) error { return fn(ids.ShardID(sh.id), key, value) }); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	c.Server.OutboxLastError = func(shardID string, g keyspace.OutboxGroup) (string, bool) {
+	c.Server.OutboxLastError = func(shardID ids.ShardID, g keyspace.OutboxGroup) (string, bool) {
 		return "TENANT_FENCED", shardID == "shard_1" && g == fromGone
 	}
 	got := read(t, systemviews.Outbox, c)

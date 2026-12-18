@@ -314,7 +314,7 @@ func runTenantPage(t *testing.T, kv *pageTestTxn, ten tenant.Key, sql string, re
 		}
 		return p, pathRun{reason: fmt.Sprint(e.Reason())}
 	}
-	return p, pathRun{rows: ids(sink.rows), next: tokens.Next, prev: tokens.Prev}
+	return p, pathRun{rows: idList(sink.rows), next: tokens.Next, prev: tokens.Prev}
 }
 
 // A paginated query of one tenant in the order of a UNIQUE constraint over

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -50,19 +51,19 @@ func TestTheSpansOfATableHoldOnlyTheKeysOfThatTable(t *testing.T) {
 			tableKeys[0] = append(tableKeys[0], key)
 		}
 		for _, sub := range []uint64{1, 0xff} {
-			index, err := keyspace.IndexEntryPrefix(uint64(b), sub, keyspace.NoTenant())
+			index, err := keyspace.IndexEntryPrefix(b, ids.IndexID(sub), keyspace.NoTenant())
 			if err != nil {
 				t.Fatalf("IndexEntryPrefix: %v", err)
 			}
-			unique, err := keyspace.UniqueEntryPrefix(uint64(b), sub, keyspace.NoTenant())
+			unique, err := keyspace.UniqueEntryPrefix(b, ids.ConstraintID(sub), keyspace.NoTenant())
 			if err != nil {
 				t.Fatalf("UniqueEntryPrefix: %v", err)
 			}
-			rowIDMap, err := keyspace.RowIdMapKey(uint64(b), keyspace.NoTenant(), sub)
+			rowIDMap, err := keyspace.RowIdMapKey(b, keyspace.NoTenant(), ids.RowID(sub))
 			if err != nil {
 				t.Fatalf("RowIdMapKey: %v", err)
 			}
-			counter, err := keyspace.AutoIncrementKey(uint64(b), sub, keyspace.NoTenant())
+			counter, err := keyspace.AutoIncrementKey(b, ids.ColumnID(sub), keyspace.NoTenant())
 			if err != nil {
 				t.Fatalf("AutoIncrementKey: %v", err)
 			}
@@ -71,7 +72,7 @@ func TestTheSpansOfATableHoldOnlyTheKeysOfThatTable(t *testing.T) {
 			tableKeys[3] = append(tableKeys[3], rowIDMap)
 			tableKeys[4] = append(tableKeys[4], counter)
 		}
-		rowIDCounter, err := keyspace.RowIdCounterKey(uint64(b), keyspace.NoTenant())
+		rowIDCounter, err := keyspace.RowIdCounterKey(b, keyspace.NoTenant())
 		if err != nil {
 			t.Fatalf("RowIdCounterKey: %v", err)
 		}

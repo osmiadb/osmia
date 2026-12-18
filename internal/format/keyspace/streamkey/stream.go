@@ -128,9 +128,9 @@ func (o StreamOwner) Consumer() (consumerID ids.ObjectID, ok bool) {
 const (
 	streamBySeqValueSize       = 8 + 4 + 8 + 8
 	streamByEmittedAtValueSize = 8 + 4 + 8
-	streamEventIDValueSize     = 16
-	streamTenantStatsValueSize = 9 * 8
-	streamShardStatsValueSize  = 5 * 8
+	StreamEventIDValueSize     = 16
+	StreamTenantStatsValueSize = 9 * 8
+	StreamShardStatsValueSize  = 5 * 8
 )
 
 // streamEventKey returns the prefix of the keys of the kind stream_event of
@@ -758,13 +758,13 @@ func DecodeStreamScheduled(value []byte) (StreamScheduled, error) {
 // by its event ID: a key of a scheduled event by name, by sequence number,
 // or by emitted_at, and a key of the ordering key that a Consumer holds.
 func EncodeStreamEventIDValue(eventID [16]byte) []byte {
-	return append(make([]byte, 0, streamEventIDValueSize), eventID[:]...)
+	return append(make([]byte, 0, StreamEventIDValueSize), eventID[:]...)
 }
 
 // DecodeStreamEventIDValue reads a value that EncodeStreamEventIDValue made.
 func DecodeStreamEventIDValue(value []byte) ([16]byte, error) {
-	if len(value) != streamEventIDValueSize {
-		return [16]byte{}, fmt.Errorf("decode the event ID of an event: the value has %d bytes, want %d", len(value), streamEventIDValueSize)
+	if len(value) != StreamEventIDValueSize {
+		return [16]byte{}, fmt.Errorf("decode the event ID of an event: the value has %d bytes, want %d", len(value), StreamEventIDValueSize)
 	}
 	return [16]byte(value), nil
 }
@@ -810,7 +810,7 @@ func (s StreamTenantStats) Events() (count, bytes uint64) {
 // EncodeStreamTenantStats returns the value of the key of the counts of a
 // tenant.
 func EncodeStreamTenantStats(s StreamTenantStats) []byte {
-	v := make([]byte, 0, streamTenantStatsValueSize)
+	v := make([]byte, 0, StreamTenantStatsValueSize)
 	v = binary.BigEndian.AppendUint64(v, s.VisibleCount)
 	v = binary.BigEndian.AppendUint64(v, s.VisibleBytes)
 	v = keyenc.AppendTime(v, s.OldestVisibleAt)
@@ -824,8 +824,8 @@ func EncodeStreamTenantStats(s StreamTenantStats) []byte {
 
 // DecodeStreamTenantStats reads a value that EncodeStreamTenantStats made.
 func DecodeStreamTenantStats(value []byte) (StreamTenantStats, error) {
-	if len(value) != streamTenantStatsValueSize {
-		return StreamTenantStats{}, fmt.Errorf("decode the counts of the events of a tenant: the value has %d bytes, want %d", len(value), streamTenantStatsValueSize)
+	if len(value) != StreamTenantStatsValueSize {
+		return StreamTenantStats{}, fmt.Errorf("decode the counts of the events of a tenant: the value has %d bytes, want %d", len(value), StreamTenantStatsValueSize)
 	}
 	return StreamTenantStats{
 		VisibleCount:     binary.BigEndian.Uint64(value),
@@ -865,7 +865,7 @@ func (s StreamShardStats) Events() (count, bytes uint64) {
 // EncodeStreamShardStats returns the value of the key of the counts of a
 // stream on a shard.
 func EncodeStreamShardStats(s StreamShardStats) []byte {
-	v := make([]byte, 0, streamShardStatsValueSize)
+	v := make([]byte, 0, StreamShardStatsValueSize)
 	v = binary.BigEndian.AppendUint64(v, s.NextSeq)
 	v = binary.BigEndian.AppendUint64(v, s.VisibleCount)
 	v = binary.BigEndian.AppendUint64(v, s.VisibleBytes)
@@ -875,8 +875,8 @@ func EncodeStreamShardStats(s StreamShardStats) []byte {
 
 // DecodeStreamShardStats reads a value that EncodeStreamShardStats made.
 func DecodeStreamShardStats(value []byte) (StreamShardStats, error) {
-	if len(value) != streamShardStatsValueSize {
-		return StreamShardStats{}, fmt.Errorf("decode the counts of the events of a stream on a shard: the value has %d bytes, want %d", len(value), streamShardStatsValueSize)
+	if len(value) != StreamShardStatsValueSize {
+		return StreamShardStats{}, fmt.Errorf("decode the counts of the events of a stream on a shard: the value has %d bytes, want %d", len(value), StreamShardStatsValueSize)
 	}
 	return StreamShardStats{
 		NextSeq:        binary.BigEndian.Uint64(value),

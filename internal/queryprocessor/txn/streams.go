@@ -1,12 +1,10 @@
 package txn
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -873,28 +871,16 @@ func (t *Tx) finalize() func(commitrequest.Finalized) ([]logentry.Mutation, erro
 		if record == nil {
 			return nil, nil
 		}
-		suffix := record.Suffix
+		suffix := opt.None[[]byte]()
 		if response != nil {
-			var err error
-			if suffix, err = response(); err != nil {
+			r, err := response()
+			if err != nil {
 				return nil, err
 			}
+			suffix = opt.Some(r)
 		}
-		return []logentry.Mutation{logentry.TablePut{Key: record.Key, Value: fillTime(*record, f.CommitTime, suffix)}}, nil
+		return []logentry.Mutation{logentry.TablePut{Key: record.Key, Value: record.FillLeaderTime(f.CommitTime, suffix)}}, nil
 	}
-}
-
-// fillTime returns the value that the mark m of the value LeaderTime writes
-// at the commit time at, with suffix in place of the Suffix of m: as the
-// Adjudicator fills such a mark.
-func fillTime(m commitrequest.Mark, at time.Time, suffix []byte) []byte {
-	v := uint64(at.UnixNano())
-	value := make([]byte, 0, len(m.Prefix)+(1+len(m.Plus))*commitrequest.LeaderTimeBytes+len(suffix))
-	value = binary.BigEndian.AppendUint64(append(value, m.Prefix...), v)
-	for _, plus := range m.Plus {
-		value = binary.BigEndian.AppendUint64(value, v+plus)
-	}
-	return append(value, suffix...)
 }
 
 // catalogObjects is the definitions of the tables, the Streams, the Queues,

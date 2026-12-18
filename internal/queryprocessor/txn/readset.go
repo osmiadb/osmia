@@ -5,12 +5,12 @@ import (
 	"encoding/binary"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/keyroute"
 )
 
 // Read is one read of a transaction that decides its conflicts: the keys
@@ -78,7 +78,7 @@ func (r Read) size() int64 {
 // source has the name at the index name less 1, or no name for 0. Lower and
 // Upper share one copy of key.
 func pointRead(step int, name int32, key []byte) Read {
-	kind, object := readObject(key)
+	kind, object := keyroute.Object(key)
 	buf := make([]byte, len(key)+1)
 	copy(buf, key)
 	return Read{Step: step, Kind: kind, Object: object, Lower: buf[:len(key):len(key)], Upper: buf, point: true, name: name}
@@ -87,7 +87,7 @@ func pointRead(step int, name int32, key []byte) Read {
 // spanRead returns the read of the range from lower up to upper by the
 // statement step, whose source has the name at the index name less 1.
 func spanRead(step int, name int32, lower, upper []byte) Read {
-	kind, object := readObject(lower)
+	kind, object := keyroute.Object(lower)
 	r := Read{Step: step, Kind: kind, Object: object, Lower: append([]byte(nil), lower...), name: name}
 	if upper != nil {
 		r.Upper = append([]byte(nil), upper...)
@@ -100,32 +100,11 @@ func spanRead(step int, name int32, lower, upper []byte) Read {
 // name at the index name less 1. The read keeps prefix and rows. rows is not
 // empty.
 func reverseRead(step int, name int32, prefix []byte, rows *bitmap.RoaringBitmap) Read {
-	kind, object := readObject(prefix)
+	kind, object := keyroute.Object(prefix)
 	lo, _ := rows.Minimum()
 	hi, _ := rows.Maximum()
 	span := tablekey.BitmapReverseRowSpan(prefix, ids.RowID(lo), ids.RowID(hi))
 	return Read{Step: step, Kind: kind, Object: object, Lower: span.Start, Upper: span.End, name: name, prefix: prefix, rows: rows}
-}
-
-// readObject returns the kind of key, and the ID of the object at its start.
-// The ID is 0 when the keys of the kind do not begin with the ID of an
-// object, and when key ends before the ID.
-func readObject(key []byte) (keys.Kind, uint64) {
-	kind, id, ok := keyspace.GroupID(key)
-	switch kind {
-	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.RowIdMap, keys.StreamEvent, keys.Descriptor, keys.Name:
-		if ok {
-			return kind, id
-		}
-	}
-	return kind, 0
-}
-
-// tableData reports whether the keys of the kind kind are the data of the
-// rows of a table: its rows, its row ID map, and the entries of its unique
-// constraints and of its indexes.
-func tableData(kind keys.Kind) bool {
-	return kind == keys.TableRow || kind == keys.IndexEntry || kind == keys.UniqueEntry || kind == keys.RowIdMap
 }
 
 // readSet is the record of the reads of a transaction, in the order of the
@@ -230,8 +209,8 @@ func (s *readSet) laterTable(step int, key []byte) bool {
 	if !defectOn(defectFirstTableOnly) {
 		return false
 	}
-	kind, object := readObject(key)
-	if !tableData(kind) || object == 0 {
+	kind, object := keyroute.Object(key)
+	if !keyroute.Of(kind).RowData() || object == 0 {
 		return false
 	}
 	if s.first == 0 || s.firstStep != step {

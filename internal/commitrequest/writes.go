@@ -36,35 +36,45 @@ const (
 // counts: the ID of the Stream, and the start and the end of the range.
 const StreamDeleteBytes = 3 * 8
 
-// largestEvent is the record of an event with the largest parts, as the
-// state of a Consumer keeps it, and longestReason the longest reason of a
-// NAK or a TERM.
+// largestOrderingKey is the largest ordering key of an event, for the keys
+// by ordering key, and largestKey and longestReason are the sizes of the
+// largest ordering key and of the longest reason of a NAK or a TERM, for the
+// record of an event as the state of a Consumer keeps it.
 var (
 	largestOrderingKey = strings.Repeat("k", MaxOrderingKeyBytes)
-	largestEvent       = consumerkey.ConsumerEvent{OrderingKey: opt.Some(largestOrderingKey)}
-	longestReason      = opt.Some(strings.Repeat("r", MaxReasonBytes))
+	largestKey         = opt.Some(MaxOrderingKeyBytes)
+	longestReason      = opt.Some(MaxReasonBytes)
 )
 
-// The sizes of the values that the operations write: the largest record of
-// an event in process and in the DLQ, and the fixed values.
-var (
-	maxInflightBytes = len(consumerkey.EncodeConsumerInflight(consumerkey.ConsumerInflight{
-		Event: largestEvent, State: consumerkey.StateDelivering, LastError: longestReason,
-	}))
-	maxDeadLetterBytes = len(consumerkey.EncodeConsumerDeadLetter(consumerkey.ConsumerDeadLetter{
-		Event: largestEvent, Reason: consumerkey.DeadLetterTerm, LastError: longestReason,
-	}))
-	maxPendingBytes    = len(consumerkey.EncodeConsumerPending(consumerkey.ConsumerPending{Event: largestEvent, FromRedrive: true, LastError: longestReason}))
-	maxVisibleBytes    = len(consumerkey.EncodeConsumerPending(consumerkey.ConsumerPending{Event: largestEvent}))
-	unsettledBytes     = len(consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{}))
-	eventIDBytes       = len(streamkey.EncodeStreamEventIDValue([16]byte{}))
-	consumerMetaBytes  = len(consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{}))
-	consumerStatsBytes = len(consumerkey.EncodeConsumerTenantStats(consumerkey.ConsumerTenantStats{}))
-	consumerTimeBytes  = len(consumerkey.EncodeConsumerTimeValue(0))
-	consumerHeldBytes  = len(consumerkey.EncodeConsumerHeldCount(0))
-	streamStatsBytes   = len(streamkey.EncodeStreamTenantStats(streamkey.StreamTenantStats{}))
-	streamShardBytes   = len(streamkey.EncodeStreamShardStats(streamkey.StreamShardStats{}))
+// The sizes of the fixed values that the operations write.
+const (
+	unsettledBytes     = consumerkey.ConsumerUnsettledValueSize
+	eventIDBytes       = streamkey.StreamEventIDValueSize
+	consumerMetaBytes  = consumerkey.ConsumerShardMetaValueSize
+	consumerStatsBytes = consumerkey.ConsumerTenantStatsValueSize
+	consumerTimeBytes  = consumerkey.ConsumerTimeValueSize
+	consumerHeldBytes  = consumerkey.ConsumerCountValueSize
+	streamStatsBytes   = streamkey.StreamTenantStatsValueSize
+	streamShardBytes   = streamkey.StreamShardStatsValueSize
 )
+
+// The sizes of the largest records of an event that the operations write:
+// in process, in the DLQ, and waiting for a delivery after a REDRIVE and
+// after a SEEK.
+var (
+	maxInflightBytes   = consumerkey.ConsumerInflightSize(largestKey, longestReason)
+	maxDeadLetterBytes = consumerkey.ConsumerDeadLetterSize(largestKey, longestReason)
+	maxPendingBytes    = consumerkey.ConsumerPendingSize(largestKey, longestReason, false)
+	maxVisibleBytes    = consumerkey.ConsumerPendingSize(largestKey, opt.None[int](), false)
+)
+
+// sizeOf returns the size of s, or none when s has no value.
+func sizeOf(s opt.Val[string]) opt.Val[int] {
+	if v, ok := s.Get(); ok {
+		return opt.Some(len(v))
+	}
+	return opt.None[int]()
+}
 
 // writeBound sums the sizes of the writes of an operation, and keeps the
 // first failure to build a key.
@@ -415,12 +425,7 @@ func (o ConsumerInsertDLQ) MaxWrites() (int, error) {
 	b.add(streamkey.StreamShardStatsKey(st), nil)
 	b.n += streamShardBytes
 	b.add(consumerkey.ConsumerDLQKey(c, tenant, 0, ev.EventID))
-	b.n += len(consumerkey.EncodeConsumerDeadLetter(consumerkey.ConsumerDeadLetter{
-		Event:        consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Pos: math.MaxUint64, Size: math.MaxUint32}, Seq: math.MaxUint64, EmittedAt: math.MaxInt64, VisibleAt: math.MaxInt64, OrderingKey: eventOrderingKey(ev)},
-		Reason:       o.Reason,
-		LastError:    o.LastError,
-		DeliverCount: o.DeliverCount, DeferCount: o.DeferCount, RedriveCount: o.RedriveCount,
-	}))
+	b.n += consumerkey.ConsumerDeadLetterSize(sizeOf(eventOrderingKey(ev)), sizeOf(o.LastError))
 	b.add(consumerkey.ConsumerDLQByIDKey(c, tenant, ev.EventID))
 	b.n += consumerTimeBytes
 	if key, ok := eventOrderingKey(ev).Get(); ok {

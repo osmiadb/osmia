@@ -256,6 +256,7 @@ var defaultRules = Rules{
 		},
 		"queryprocessor": {
 			MayUse: []string{
+				"queryprocessor/internal/keyroute",
 				"queryprocessor/sql/exec",
 				"queryprocessor/sql/plan",
 				"queryprocessor/sql/bind",
@@ -361,8 +362,13 @@ var defaultRules = Rules{
 				"queryprocessor/types/timeval",
 			},
 		},
+		"queryprocessor/internal/keyroute": {
+			MayUse:     []string{"format/ids", "format/keyspace"},
+			MayTestUse: []string{"format/keyspace/streamkey", "format/keyspace/tablekey"},
+		},
 		"queryprocessor/txn": {
 			MayUse: []string{
+				"queryprocessor/internal/keyroute",
 				"queryprocessor/catalog",
 				"queryprocessor/account",
 				"queryprocessor/types",

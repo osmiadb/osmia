@@ -3,7 +3,9 @@ package outboxkey
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -111,9 +113,9 @@ const (
 
 // The sizes of the fixed values of the keys of EMIT ASYNC INTO.
 const (
-	outboxStatsSize     = 16
-	outboxEntrySize     = 8 + 8 + 16 + 4
-	outboxCountSize     = 8
+	OutboxStatsSize     = 16
+	OutboxEntrySize     = 8 + 8 + 16 + 4
+	OutboxCountSize     = 8
 	outboxCutoffSize    = 16
 	outboxRetireIDsFrom = 8
 	outboxPosSize       = 8 + 8 + 4
@@ -765,15 +767,15 @@ type OutboxStats struct {
 
 // EncodeOutboxStats returns the value of a key of counts.
 func EncodeOutboxStats(s OutboxStats) []byte {
-	v := make([]byte, 0, outboxStatsSize)
+	v := make([]byte, 0, OutboxStatsSize)
 	v = binary.BigEndian.AppendUint64(v, s.Count)
 	return binary.BigEndian.AppendUint64(v, s.Bytes)
 }
 
 // DecodeOutboxStats reads a value that EncodeOutboxStats made.
 func DecodeOutboxStats(value []byte) (OutboxStats, error) {
-	if len(value) != outboxStatsSize {
-		return OutboxStats{}, fmt.Errorf("decode the counts of EMIT ASYNC INTO: the value has %d bytes, want %d", len(value), outboxStatsSize)
+	if len(value) != OutboxStatsSize {
+		return OutboxStats{}, fmt.Errorf("decode the counts of EMIT ASYNC INTO: the value has %d bytes, want %d", len(value), OutboxStatsSize)
 	}
 	return OutboxStats{Count: binary.BigEndian.Uint64(value[:8]), Bytes: binary.BigEndian.Uint64(value[8:])}, nil
 }
@@ -784,8 +786,8 @@ func EncodeOutboxCount(n uint64) []byte { return binary.BigEndian.AppendUint64(n
 
 // DecodeOutboxCount reads a value that EncodeOutboxCount made.
 func DecodeOutboxCount(value []byte) (uint64, error) {
-	if len(value) != outboxCountSize {
-		return 0, fmt.Errorf("decode a count of EMIT ASYNC INTO: the value has %d bytes, want %d", len(value), outboxCountSize)
+	if len(value) != OutboxCountSize {
+		return 0, fmt.Errorf("decode a count of EMIT ASYNC INTO: the value has %d bytes, want %d", len(value), OutboxCountSize)
 	}
 	return binary.BigEndian.Uint64(value), nil
 }
@@ -818,7 +820,7 @@ type OutboxEntry struct {
 
 // EncodeOutboxEntry returns the value of the key of an event of a group.
 func EncodeOutboxEntry(e OutboxEntry) []byte {
-	v := make([]byte, 0, outboxEntrySize)
+	v := make([]byte, 0, OutboxEntrySize)
 	v = binary.BigEndian.AppendUint64(v, e.EmitHour)
 	v = binary.BigEndian.AppendUint64(v, uint64(e.EmittedAtMicros))
 	v = append(v, e.EventID[:]...)
@@ -828,8 +830,8 @@ func EncodeOutboxEntry(e OutboxEntry) []byte {
 // DecodeOutboxEntry reads a value that EncodeOutboxEntry made. It fails
 // when the hour is not the hour of the commit time.
 func DecodeOutboxEntry(value []byte) (OutboxEntry, error) {
-	if len(value) != outboxEntrySize {
-		return OutboxEntry{}, fmt.Errorf("decode an event of EMIT ASYNC INTO: the value has %d bytes, want %d", len(value), outboxEntrySize)
+	if len(value) != OutboxEntrySize {
+		return OutboxEntry{}, fmt.Errorf("decode an event of EMIT ASYNC INTO: the value has %d bytes, want %d", len(value), OutboxEntrySize)
 	}
 	e := OutboxEntry{
 		EmitHour:        binary.BigEndian.Uint64(value[:8]),
@@ -969,6 +971,29 @@ func EncodeOutboxGroupMeta(m OutboxGroupMeta) ([]byte, error) {
 		TargetSchema:          m.TargetSchema,
 		TargetName:            m.TargetName,
 	})
+}
+
+// MaxOutboxGroupMetaSize returns the size of the largest value that
+// EncodeOutboxGroupMeta makes of a group whose target has the kind kind, a
+// namespace of schemaBytes bytes, and a name of nameBytes bytes: the value
+// with the largest counts and a time that is not 0. It fails when the kind
+// of the target is not known.
+func MaxOutboxGroupMetaSize(kind OutboxTargetKind, schemaBytes, nameBytes int) (int, error) {
+	k, err := targetKindProto(kind)
+	if err != nil {
+		return 0, err
+	}
+	str := func(num protowire.Number, n int) int {
+		if n == 0 {
+			return 0
+		}
+		return protowire.SizeTag(num) + protowire.SizeBytes(n)
+	}
+	return protowire.SizeTag(1) + protowire.SizeVarint(math.MaxUint64) +
+		protowire.SizeTag(2) + protowire.SizeVarint(math.MaxUint64) +
+		protowire.SizeTag(3) + protowire.SizeFixed64() +
+		protowire.SizeTag(4) + protowire.SizeVarint(uint64(k)) +
+		str(5, schemaBytes) + str(6, nameBytes), nil
 }
 
 // targetKindProto returns the kind k as the message has it.

@@ -12,10 +12,10 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
-	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/keyroute"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -332,16 +332,16 @@ func (p *Processor) holdsShared() bool {
 // So the change is never less than the change that the entry makes. It
 // reads each key that mutations write once.
 func sharedData(req *commitrequest.Request, get func([]byte) ([]byte, bool, error), cat catalog.Reader) error {
-	tables := map[uint64]bool{}
+	tables := map[catalog.ObjectID]bool{}
 	shared := func(key []byte) (bool, error) {
-		kind, id, ok := keyspace.GroupID(key)
-		if !ok || (kind != keys.TableRow && kind != keys.IndexEntry && kind != keys.UniqueEntry && kind != keys.RowIdMap) {
+		id, ok := keyroute.RowDataTable(key)
+		if !ok {
 			return false, nil
 		}
 		if is, known := tables[id]; known {
 			return is, nil
 		}
-		d, found, err := cat.Descriptor(catalog.ObjectID(id))
+		d, found, err := cat.Descriptor(id)
 		if err != nil {
 			return false, err
 		}

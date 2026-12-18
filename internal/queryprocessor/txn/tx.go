@@ -75,6 +75,7 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/keyroute"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -370,11 +371,10 @@ func (t *Tx) isSharedKey(key []byte) (bool, error) {
 	if t.sharedSnapshot == nil {
 		return false, nil
 	}
-	kind, id := readObject(key)
-	if !tableData(kind) || id == 0 {
+	tid, ok := keyroute.RowDataTable(key)
+	if !ok || tid == 0 {
 		return false, nil
 	}
-	tid := catalog.ObjectID(id)
 	if shared, ok := t.sharedTables[tid]; ok {
 		return shared, nil
 	}
@@ -447,17 +447,11 @@ func (t *Tx) Record(m commitrequest.Mark, response func() ([]byte, error)) error
 	case t.record != nil:
 		return errors.New("the transaction has the record of an idempotency key already, and a transaction has one")
 	}
-	if err := t.acct.WriteOfSize(m.Key, markSize(m)); err != nil {
+	if err := t.acct.WriteOfSize(m.Key, m.EncodedLen()); err != nil {
 		return err
 	}
 	t.record, t.response = &m, response
 	return nil
-}
-
-// markSize returns the size of the value that the Adjudicator fills for the
-// mark m of the value LeaderTime.
-func markSize(m commitrequest.Mark) int {
-	return len(m.Prefix) + (1+len(m.Plus))*commitrequest.LeaderTimeBytes + len(m.Suffix)
 }
 
 // Preconditions returns the conditions that the commit of t requires, in the
@@ -1342,7 +1336,7 @@ func (t *Tx) Recount() error {
 		writes += int64(len(k) + bitmap.ChunkBitmapEncodedBytes)
 	}
 	if t.record != nil {
-		writes += int64(len(t.record.Key) + markSize(*t.record))
+		writes += int64(len(t.record.Key) + t.record.EncodedLen())
 	}
 	writes += t.streamBytes
 	for _, d := range t.writes.deletes {

@@ -12,7 +12,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
-	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/sysview"
@@ -54,66 +53,11 @@ func (mv *MultiView) scanWith(lower, upper []byte, fn func(key, value []byte) er
 	if err := mv.acct.Check(); err != nil {
 		return err
 	}
-	kind, ok := keys.KindOf(lower)
-	if !ok || isMetaKind(kind) {
-		return mv.scanSingleWith(mv.meta, lower, upper, fn, getScanner)
-	}
-	if isStreamKind(kind) {
-		shards, err := mv.streamShards(kind, lower, upper)
-		if err != nil {
-			return err
-		}
-		return mv.scanMerged(shards, lower, upper, fn, getScanner)
-	}
-	// The fence of one tenant is on its Data Shard, and the fences of many
-	// tenants are on the Data Shards.
-	if kind == keys.TenantFence {
-		if kt, single := singleTenantRange(kind, lower, upper, 0); single {
-			sn, err := mv.viewShard(kt)
-			if err != nil || sn == nil {
-				return err
-			}
-			return mv.scanSingleWith(sn, lower, upper, fn, getScanner)
-		}
-		return mv.scanMerged(mv.dataShards, lower, upper, fn, getScanner)
-	}
-	if isOutboxKind(kind) {
-		shards, err := mv.outboxShards(kind, lower, upper)
-		if err != nil {
-			return err
-		}
-		return mv.scanMerged(shards, lower, upper, fn, getScanner)
-	}
-	if !isTableDataKind(kind) {
-		if mv.global != nil {
-			return mv.scanSingleWith(mv.global, lower, upper, fn, getScanner)
-		}
-		return mv.scanSingleWith(mv.meta, lower, upper, fn, getScanner)
-	}
-	_, group, ok := keyspace.GroupID(lower)
-	tableID := ids.ObjectID(group)
-	if !ok {
-		return fmt.Errorf("cannot route scan range for kind %s", kind.Name())
-	}
-	typ, err := mv.tenantType(tableID)
+	shards, err := mv.scanShards(lower, upper)
 	if err != nil {
 		return err
 	}
-	if typ == 0 {
-		sn, err := mv.noTenantShard(kind, tableID)
-		if err != nil {
-			return err
-		}
-		return mv.scanSingleWith(sn, lower, upper, fn, getScanner)
-	}
-	if kt, single := singleTenantRange(kind, lower, upper, typ); single {
-		sn, err := mv.viewShard(kt)
-		if err != nil || sn == nil {
-			return err
-		}
-		return mv.scanSingleWith(sn, lower, upper, fn, getScanner)
-	}
-	return mv.scanMerged(mv.dataShards, lower, upper, fn, getScanner)
+	return mv.scanMerged(shards, lower, upper, fn, getScanner)
 }
 
 func (mv *MultiView) scanSingle(sn *shardSnap, lower, upper []byte, fn func(key, value []byte) error) error {
@@ -126,80 +70,16 @@ func (mv *MultiView) scanReverseWith(lower, upper []byte, fn func(key, value []b
 	if err := mv.acct.Check(); err != nil {
 		return err
 	}
-	kind, ok := keys.KindOf(lower)
-	if !ok || isMetaKind(kind) {
-		return mv.scanSingleReverseWith(mv.meta, lower, upper, fn, getScanner)
-	}
-	if isStreamKind(kind) {
-		shards, err := mv.streamShards(kind, lower, upper)
-		if err != nil {
-			return err
-		}
-		if len(shards) != 1 {
-			return fmt.Errorf("reverse scan across %d shards is unsupported", len(shards))
-		}
-		return mv.scanSingleReverseWith(shards[0], lower, upper, fn, getScanner)
-	}
-	// The fence of one tenant is on its Data Shard, and the fences of many
-	// tenants are on the Data Shards.
-	if kind == keys.TenantFence {
-		if kt, single := singleTenantRange(kind, lower, upper, 0); single {
-			sn, err := mv.viewShard(kt)
-			if err != nil || sn == nil {
-				return err
-			}
-			return mv.scanSingleReverseWith(sn, lower, upper, fn, getScanner)
-		}
-		if len(mv.dataShards) == 1 {
-			return mv.scanSingleReverseWith(mv.dataShards[0], lower, upper, fn, getScanner)
-		}
-		return fmt.Errorf("reverse scan across %d data shards is unsupported", len(mv.dataShards))
-	}
-	if isOutboxKind(kind) {
-		shards, err := mv.outboxShards(kind, lower, upper)
-		switch {
-		case err != nil:
-			return err
-		case len(shards) == 0:
-			return nil
-		case len(shards) != 1:
-			return fmt.Errorf("reverse scan of the keys of EMIT ASYNC INTO across %d shards is unsupported", len(shards))
-		}
-		return mv.scanSingleReverseWith(shards[0], lower, upper, fn, getScanner)
-	}
-	if !isTableDataKind(kind) {
-		if mv.global != nil {
-			return mv.scanSingleReverseWith(mv.global, lower, upper, fn, getScanner)
-		}
-		return mv.scanSingleReverseWith(mv.meta, lower, upper, fn, getScanner)
-	}
-	_, group, ok := keyspace.GroupID(lower)
-	tableID := ids.ObjectID(group)
-	if !ok {
-		return fmt.Errorf("cannot route reverse scan range for kind %s", kind.Name())
-	}
-	typ, err := mv.tenantType(tableID)
-	if err != nil {
+	shards, err := mv.scanShards(lower, upper)
+	switch {
+	case err != nil:
 		return err
+	case len(shards) == 0:
+		return nil
+	case len(shards) != 1:
+		return fmt.Errorf("reverse scan across %d shards is unsupported", len(shards))
 	}
-	if typ == 0 {
-		sn, err := mv.noTenantShard(kind, tableID)
-		if err != nil {
-			return err
-		}
-		return mv.scanSingleReverseWith(sn, lower, upper, fn, getScanner)
-	}
-	if kt, single := singleTenantRange(kind, lower, upper, typ); single {
-		sn, err := mv.viewShard(kt)
-		if err != nil || sn == nil {
-			return err
-		}
-		return mv.scanSingleReverseWith(sn, lower, upper, fn, getScanner)
-	}
-	if len(mv.dataShards) == 1 {
-		return mv.scanSingleReverseWith(mv.dataShards[0], lower, upper, fn, getScanner)
-	}
-	return fmt.Errorf("reverse scan across %d data shards is unsupported", len(mv.dataShards))
+	return mv.scanSingleReverseWith(shards[0], lower, upper, fn, getScanner)
 }
 
 func (mv *MultiView) scanSingleReverseWith(sn *shardSnap, lower, upper []byte, fn func(key, value []byte) error, getScanner func(*shardSnap) (reverseScanner, error)) error {

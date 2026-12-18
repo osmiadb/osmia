@@ -17,12 +17,12 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
-	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/keyroute"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -281,14 +281,10 @@ func (q *queryRead) isSharedKey(key []byte) (bool, error) {
 	if q.sharedSnapshot == nil {
 		return false, nil
 	}
-	kind, id, ok := keyspace.GroupID(key)
-	if !ok || id == 0 {
+	tid, ok := keyroute.RowDataTable(key)
+	if !ok || tid == 0 {
 		return false, nil
 	}
-	if kind != keys.TableRow && kind != keys.IndexEntry && kind != keys.UniqueEntry && kind != keys.RowIdMap {
-		return false, nil
-	}
-	tid := catalog.ObjectID(id)
 	if shared, cached := q.sharedTables[tid]; cached {
 		return shared, nil
 	}

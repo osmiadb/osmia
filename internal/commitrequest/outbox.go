@@ -121,24 +121,19 @@ func (e OutboxEmit) MaxWrites(src keyspace.Tenant) (int, error) {
 	}
 	b.n += len(payload)
 	b.add(outboxkey.OutboxEntryKey(g, pos))
-	b.n += len(outboxkey.EncodeOutboxEntry(outboxkey.OutboxEntry{}))
-	stats := len(outboxkey.EncodeOutboxStats(outboxkey.OutboxStats{}))
+	b.n += outboxkey.OutboxEntrySize
 	b.add(outboxkey.OutboxSenderStatsKey(src))
 	b.add(outboxkey.OutboxShardStatsKey(), nil)
-	b.n += 2 * stats
-	count := len(outboxkey.EncodeOutboxCount(0))
+	b.n += 2 * outboxkey.OutboxStatsSize
 	b.add(outboxkey.OutboxSenderHourKey(src, 0))
 	b.add(outboxkey.OutboxHourRefKey(0), nil)
-	b.n += 2 * count
+	b.n += 2 * outboxkey.OutboxCountSize
 	b.add(outboxkey.OutboxGroupKey(g))
-	meta, err := outboxkey.EncodeOutboxGroupMeta(outboxkey.OutboxGroupMeta{
-		PendingCount: math.MaxUint64, PendingBytes: math.MaxUint64, OldestEmittedAtMicros: -1,
-		TargetKind: e.TargetKind, TargetSchema: e.TargetSchema, TargetName: e.TargetName,
-	})
+	meta, err := outboxkey.MaxOutboxGroupMetaSize(e.TargetKind, len(e.TargetSchema), len(e.TargetName))
 	if err != nil {
 		return 0, err
 	}
-	b.n += len(meta)
+	b.n += meta
 	b.add(outboxkey.OutboxGroupAgeKey(0, g))
 	b.add(outboxkey.OutboxDestIndexKey(g))
 	return b.n, b.err

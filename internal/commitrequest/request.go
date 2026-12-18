@@ -17,6 +17,7 @@ package commitrequest
 
 import (
 	"context"
+	"encoding/binary"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -764,6 +765,41 @@ const (
 
 // LeaderTimeBytes is the size of a number of a mark of LeaderTime.
 const LeaderTimeBytes = 8
+
+// EncodedLen returns the most bytes that the value of m can have: the size
+// of the value for a mark of LeaderTime, whose numbers have a fixed size,
+// and the size with the longest unsigned varint of each number otherwise.
+func (m Mark) EncodedLen() int {
+	n := binary.MaxVarintLen64
+	if m.Value == LeaderTime {
+		n = LeaderTimeBytes
+	}
+	return len(m.Prefix) + (1+len(m.Plus))*n + len(m.Suffix)
+}
+
+// FillLeaderTime returns the value that m, a mark of LeaderTime, writes for
+// an entry with the leader time at, as the Adjudicator fills it: Prefix,
+// then the time, then the time plus each number of Plus, each in
+// nanoseconds since the Unix epoch as 8 bytes in big-endian order, and then
+// the suffix: suffix when it has a value, and Suffix otherwise.
+func (m Mark) FillLeaderTime(at time.Time, suffix opt.Val[[]byte]) []byte {
+	tail, ok := suffix.Get()
+	if !ok {
+		tail = m.Suffix
+	}
+	v := uint64(at.UnixNano())
+	value := make([]byte, 0, len(m.Prefix)+(1+len(m.Plus))*LeaderTimeBytes+len(tail))
+	value = binary.BigEndian.AppendUint64(append(value, m.Prefix...), v)
+	for _, plus := range m.Plus {
+		value = binary.BigEndian.AppendUint64(value, v+plus)
+	}
+	return append(value, tail...)
+}
+
+// DecodeLeaderTime reads a number of a mark of LeaderTime.
+func DecodeLeaderTime(b [LeaderTimeBytes]byte) time.Time {
+	return time.Unix(0, int64(binary.BigEndian.Uint64(b[:])))
+}
 
 // CounterDeleted is the failure of a take of a number of a counter by a
 // transaction when an entry after the snapshot of the transaction deleted

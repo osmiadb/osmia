@@ -1214,8 +1214,10 @@ func (m *txModel) sharedName(name string, at logentry.LSN) bool {
 
 // tenantSharedSource returns a table source serving SHARED tables from s0LSN
 // and tenant-partitioned tables from tLSN, using catalog definitions from mLSN.
-// A table keeps its ID through RENAME TO, so a SHARED table is found at s0LSN
-// by its ID, under the name that it had there, as sharedAt finds it.
+// A table keeps its ID through RENAME TO, so a table is found at s0LSN or at
+// tLSN by its ID at mLSN, under the name that it had there, as sharedAt
+// finds a SHARED table. A table that CREATE TABLE made after that LSN has
+// no rows there, even when a dropped table had its name.
 func (m *txModel) tenantSharedSource(mLSN, tLSN, s0LSN logentry.LSN, tn string) source {
 	return func(name string) (*catalog.Table, []sqlmodel.Row, error) {
 		mv := m.version(name, mLSN)
@@ -1233,7 +1235,7 @@ func (m *txModel) tenantSharedSource(mLSN, tLSN, s0LSN logentry.LSN, tn string) 
 			}
 			return mv.table, rows, nil
 		}
-		tv := m.version(name, tLSN)
+		tv := m.versionOf(mv.table.ID, tLSN)
 		rows := tv.keyed(tn)
 		if tv.table != nil && tv.table != mv.table {
 			var err error

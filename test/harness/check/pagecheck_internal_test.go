@@ -822,6 +822,71 @@ func TestAWalkAcrossARenameOfASharedTableReadsItsRowsByItsID(t *testing.T) {
 	}
 }
 
+// A read with a tenant ID of a SHARED table can match a pair of states: the
+// definitions at a Meta LSN, and a state of its Data Shard before it. A
+// table that is not SHARED is found at the Data Shard state by its ID. The
+// table t has the ID 30 and its rows at LSN 1, and Meta renames it to t2 at
+// LSN 2: the read of t2 at the Meta LSN 2 and the Data Shard LSN 1 gives
+// the rows. Meta drops t and creates a new table t with the ID 31 at LSN 2:
+// the read of t there gives no rows of the dropped table.
+func TestATenantSharedSourceFindsATableThatIsNotSharedByItsID(t *testing.T) {
+	table := func(id catalog.ObjectID) *catalog.Table {
+		tb := catalog.NewTable(id)
+		k, err := tb.AddColumn("k", types.Of(types.Int64))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tb.AddColumn("v", types.Of(types.Int64)); err != nil {
+			t.Fatal(err)
+		}
+		if err := tb.SetPrimaryKey("t_pk", []catalog.ColumnID{k}); err != nil {
+			t.Fatal(err)
+		}
+		return tb
+	}
+	old, created := table(30), table(31)
+	rows := kRows(1, 2, 3)
+	for _, c := range []struct {
+		name     string
+		versions map[string][]*tableVersion
+		named    map[catalog.ObjectID]map[string]bool
+		read     string
+		want     int
+	}{
+		{
+			name: "RENAME TO",
+			versions: map[string][]*tableVersion{
+				"t":  {{lsn: 1, table: old, rows: rows}, {lsn: 2}},
+				"t2": {{lsn: 2, table: old, rows: rows}},
+			},
+			named: map[catalog.ObjectID]map[string]bool{30: {"t": true, "t2": true}},
+			read:  "t2",
+			want:  3,
+		},
+		{
+			name: "DROP TABLE and CREATE TABLE",
+			versions: map[string][]*tableVersion{
+				"t": {{lsn: 1, table: old, rows: rows}, {lsn: 2, table: created}},
+			},
+			named: map[catalog.ObjectID]map[string]bool{30: {"t": true}, 31: {"t": true}},
+			read:  "t",
+			want:  0,
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			m := newTxModel()
+			m.versions, m.named = c.versions, c.named
+			tb, got, err := m.tenantSharedSource(2, 1, 1, "ta")(c.read)
+			if err != nil {
+				t.Fatalf("source(%q) = %v, want no error", c.read, err)
+			}
+			if tb != c.versions[c.read][len(c.versions[c.read])-1].table || len(got) != c.want {
+				t.Fatalf("source(%q) = table ID %d, %d rows, want the table at LSN 2 and %d rows", c.read, tb.ID, len(got), c.want)
+			}
+		})
+	}
+}
+
 // madeCommit gives a send the commit that it made: the commit of an
 // operation without a key, the one commit of a key to the send that ran and
 // committed, and a commit of a key that committed more than once to the

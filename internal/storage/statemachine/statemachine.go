@@ -340,10 +340,10 @@ func (m *Machine) beforeFlush() error {
 }
 
 // afterFlush lets the Stream layer remove the segments and the streams that
-// only the durable state before the flush named, and the Columnar Store the
-// files that the durable batches retired.
-func (m *Machine) afterFlush(durable uint64) {
-	m.col.release(durable)
+// only the durable state before the flush named. The Columnar Store lets go
+// of the files that the durable batches retired before it: the flush calls
+// the function of each such batch first.
+func (m *Machine) afterFlush(uint64) {
 	m.views.flushed()
 }
 
@@ -554,22 +554,12 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 	}
 	b.SetApplied(data)
 	if x.changesStore() {
-		// A View takes the keys and the files of one state. The files
-		// that the batch retires stay until it is durable: the hold comes
-		// before the write, so that no flush makes the batch durable
-		// before the hold.
-		m.views.storeMu.Lock()
-		defer m.views.storeMu.Unlock()
-		written, _ := m.tables.Batches()
-		m.col.hold(written + 1)
+		err = m.writeWithStore(&b, true, x.installRetired)
+	} else {
+		err = m.tables.Write(&b)
 	}
-	if err := m.tables.Write(&b); err != nil {
+	if err != nil {
 		return err
-	}
-	if x.changesStore() {
-		if err := x.installRetired(); err != nil {
-			return err
-		}
 	}
 	commitStage(StageAfterTablesWrite)
 	// The fields change before the publication, which wakes the goroutines
@@ -577,6 +567,36 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 	m.applied, m.leaderTime, m.catalog = r.lsn, r.leaderTime, r.catalog
 	m.views.publish(r.lsn, r.leaderTime, r.catalog)
 	return nil
+}
+
+// writeWithStore writes the batch b to the Table / State layer, and then
+// runs change, which changes the Columnar Store to the files that b names,
+// under the store lock of the Views: a View takes the keys and the files of
+// one state. The lock comes after the reservation of the write, which holds
+// every wait of the write, so a View never waits for a flush. When retires
+// is true, change retires files, and a hold of the files of the Store before
+// change keeps them on the disk until a flush made b durable: the Table /
+// State layer releases the hold then. When the write fails, the hold ends
+// at once, and change does not run, so it retired nothing.
+func (m *Machine) writeWithStore(b *kv.Batch, retires bool, change func() error) error {
+	r, err := m.tables.ReserveWrite()
+	if err != nil {
+		return err
+	}
+	defer r.Release()
+	m.views.storeMu.Lock()
+	defer m.views.storeMu.Unlock()
+	var onDurable func()
+	if retires {
+		onDurable = m.col.store.Snapshot().Close
+	}
+	if err := r.Insert(b, onDurable); err != nil {
+		if onDurable != nil {
+			onDurable()
+		}
+		return err
+	}
+	return change()
 }
 
 // hasEvent reports whether e appends an event to a stream.
@@ -736,6 +756,16 @@ func (m *Machine) CheckpointLSN() (logentry.LSN, error) {
 	return r.lsn, nil
 }
 
+// Unflushed reports whether the Table / State layer holds a batch that no
+// flush made durable. An install of the Columnar Store writes a batch with
+// no entry, so a Checkpoint then makes that batch durable, and lets go of
+// the files that it retired, also when the Machine applied no entry since
+// the last Checkpoint. The owner of the Machine calls it, as Apply.
+func (m *Machine) Unflushed() bool {
+	written, durable := m.tables.Batches()
+	return written > durable
+}
+
 // sceneCheckpointWritten is the scene of a checkpoint that a Machine made
 // durable.
 const sceneCheckpointWritten = "checkpoint_written"
@@ -762,8 +792,9 @@ func (m *Machine) Close() error {
 	if streams := m.streams.Load(); streams != nil {
 		err = errors.Join(err, streams.Close())
 	}
-	// A file that a batch that is not durable retired stays on the disk.
-	m.col.drop()
+	// A file that a batch that is not durable retired stays on the disk:
+	// the Table / State layer releases the hold of the file only at the
+	// flush of the batch.
 	if m.col.store != nil {
 		err = errors.Join(err, m.col.store.Close())
 		m.col.store = nil

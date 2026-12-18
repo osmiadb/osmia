@@ -39,18 +39,27 @@ type itMachine struct {
 	at time.Time
 }
 
-// newItMachine opens a Machine with the definition of the table.
+// newItMachine opens a Machine with the definition of the table, and closes
+// it at the end of the test.
 func newItMachine(t *testing.T) *itMachine {
 	t.Helper()
-	m, err := Open(vfs.NewMem(), "state", Options{Tables: kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{})}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	it := openItMachine(t, vfs.NewMem())
 	t.Cleanup(func() {
-		if err := m.Close(); err != nil {
+		if err := it.m.Close(); err != nil {
 			t.Error(err)
 		}
 	})
+	return it
+}
+
+// openItMachine opens a Machine on fsys with the definition of the table.
+// The test closes it.
+func openItMachine(t *testing.T, fsys vfs.FS) *itMachine {
+	t.Helper()
+	m, err := Open(fsys, "state", Options{Tables: kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{})}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	it := &itMachine{t: t, m: m, at: time.UnixMicro(1_700_000_000_000_000)}
 	desc, err := proto.Marshal(&internalv1.Descriptor{Kind: &internalv1.Descriptor_Table{Table: &internalv1.TableDescriptor{TenantTypeId: itType}}})
 	if err != nil {
@@ -121,7 +130,7 @@ func (it *itMachine) seal(upTo uint64) {
 		return true, nil
 	})
 	if err == nil {
-		err = it.m.InstallProjection(b)
+		_, err = it.m.InstallProjection(b)
 	}
 	if cerr := v.Close(); err == nil {
 		err = cerr
@@ -386,7 +395,7 @@ func TestAnInstallAfterAFullRecordReadsEachRow(t *testing.T) {
 			if since := it.m.col.tables[itTable].since; since <= v.LSN() {
 				t.Fatalf("the table is tracked from LSN %d, want after the View at LSN %d", since, v.LSN())
 			}
-			err = it.m.InstallProjection(b)
+			_, err = it.m.InstallProjection(b)
 		}
 		if cerr := v.Close(); err == nil {
 			err = cerr

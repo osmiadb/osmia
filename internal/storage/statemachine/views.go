@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/closeonce"
 	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/format/colpart"
@@ -64,6 +65,8 @@ type View struct {
 	// that StreamEvent read.
 	mu    sync.Mutex
 	roots map[logentry.StreamID]*stream.StreamRoot
+	// closed makes the release of Close run once.
+	closed closeonce.Once
 }
 
 // LSN returns the LSN of the entry whose state v reads, or 0 for the empty
@@ -155,11 +158,14 @@ func (v *View) StreamRoot(id logentry.StreamID) (r stream.StreamRoot, found bool
 }
 
 // Close releases v. Then the Stream layer can remove the events that only
-// v read.
+// v read. A second Close does nothing, and returns nil, so that it releases
+// no hold of another View.
 func (v *View) Close() error {
-	v.cols.Close()
-	err := v.tables.Close()
-	return errors.Join(err, v.views.release(func() { v.views.unpin(v.pin) }))
+	return v.closed.Do(func() error {
+		v.cols.Close()
+		err := v.tables.Close()
+		return errors.Join(err, v.views.release(func() { v.views.unpin(v.pin) }))
+	})
 }
 
 // Views gives the state of a Machine to the goroutines that read it while
@@ -186,7 +192,9 @@ type Views struct {
 	// storeMu orders a View with a change of the Table / State layer and
 	// of the Columnar Store together: the change holds it, and a View takes
 	// the keys and the files under its read lock, so that the files of a
-	// View are those that its keys name.
+	// View are those that its keys name. The change takes it only after the
+	// Table / State layer reserved the room of its batch, so it waits for
+	// no flush while it holds it.
 	storeMu sync.RWMutex
 	// durable is the LSN of the durable state of the Table / State layer.
 	durable logentry.LSN

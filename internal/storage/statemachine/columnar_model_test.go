@@ -1176,7 +1176,8 @@ func (r *smRun) finish(ti int, install bool) error {
 	if !s.seal {
 		marks = r.lateMarks(&s.table, s.view)
 	}
-	err := errors.Join(r.m.InstallProjection(s.build), s.end())
+	_, ierr := r.m.InstallProjection(s.build)
+	err := errors.Join(ierr, s.end())
 	switch {
 	case s.stale && errors.Is(err, statemachine.ErrProjectionStale):
 		r.cov.staleInstalls++
@@ -1359,7 +1360,7 @@ func (r *smRun) installOver(m *statemachine.Machine, snap *statemachine.Snapshot
 	synctest.Wait()
 	err = v.Close()
 	err = errors.Join(err, w.Wait())
-	if installErr := m.InstallProjection(b); !errors.Is(installErr, statemachine.ErrProjectionStale) {
+	if _, installErr := m.InstallProjection(b); !errors.Is(installErr, statemachine.ErrProjectionStale) {
 		err = errors.Join(err, fmt.Errorf("InstallProjection of a build from before an install of a snapshot = %w, want ErrProjectionStale", installErr))
 	}
 	return err

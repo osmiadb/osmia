@@ -60,26 +60,46 @@
 // numbers of the metrics, and OnStall tells the owner when a Write starts
 // and ends a wait for a flush.
 //
-// Before the batch, Write flushes the memtables of the other engines of the
+// A write has two parts. ReserveWrite waits for room for the next batch in
+// the active memtable, and returns a Reservation, which holds writeMu until
+// it ends. Insert of the Reservation then takes the batch and ends it, and
+// Release ends it with no batch. Every wait of a write is in ReserveWrite:
+// Insert never waits for a flush or for another goroutine, so an owner can
+// hold a lock that its readers take while it calls Insert, and take that
+// lock only after ReserveWrite returned. The lock order is Engine.writeMu ->
+// the lock of the owner around Insert (the store lock of the Views of the
+// State Machine) -> Engine.mu -> memPool.mu. No owner calls ReserveWrite or
+// Write while it holds that lock. While a Reservation is open, the active
+// memtable takes no other batch and does not freeze, so Insert finds the room
+// that ReserveWrite waited for: an active memtable that changed or is full
+// at Insert is a defect. Write is ReserveWrite and then Insert.
+//
+// Insert can take a function that the flush of its batch calls after the
+// manifest that holds the batch is durable, before AfterFlush. The memtable
+// of the batch keeps the function, so the flush of that memtable calls it.
+// The owner releases there what only the durable state before the batch
+// needs, such as a file that the batch retired. After a break no flush runs,
+// so the engine calls no more of them.
+//
+// Before the room, ReserveWrite flushes the memtables of the other engines of the
 // Pool while the active and frozen memtables of the Pool hold more than the
 // limit of the Pool (relieve): it takes the engine with the most bytes,
 // freezes its active memtable, and runs the next step of that engine while a
 // frozen memtable waits, on the goroutine of the Write. It takes the lock of
 // the steps of the other engine with TryLock, and skips the engine when a
 // step of it runs, or when its step runs nothing, so a Write never waits for
-// another goroutine there. The lock order is Engine.mu -> memPool.mu, and the
-// pool takes no lock of an engine. An active memtable with no batch counts no
+// another goroutine there. The pool takes no lock of an engine. An active memtable with no batch counts no
 // byte. The engine that the Write helped calls its function Helped with the
 // result of the step, and Wake.
 //
-// Write freezes the active memtable before the batch when the memtable is
+// ReserveWrite freezes the active memtable before the batch when the memtable is
 // full: when it uses MemtableSize or more, or holds MemtableRangeDeletionsMax
 // range deletions or more. One batch can hold more range deletions than
 // that, and goes into one memtable whole. When a memtable already waits for
-// its flush, Write waits for that flush. A Write inserts its batch into the
+// its flush, ReserveWrite waits for that flush. Insert puts its batch into the
 // active memtable outside the lock, and publishes its number under the lock
-// after the insert. A freeze does not run while a Write inserts: a freeze
-// that is asked then runs at the end of the Write.
+// after the insert. A freeze does not run while a Reservation is open: a freeze
+// that is asked then runs at the end of the Reservation.
 //
 // A batch with a delete of a range asks for no freeze. The range deletions
 // of the active memtable stay in it with the other writes until the next
@@ -139,10 +159,10 @@
 // (base.ValueRefSize) and valuefile.ValueOverhead to what a data file holds
 // for an item: itemOverhead is the sum. fileOverhead is the larger of the
 // two overheads of a file. The bound holds for keys of at most
-// base.MaxKeySize bytes, the keys of the Table / State layer. Write refuses
+// base.MaxKeySize bytes, the keys of the Table / State layer. Insert refuses
 // a batch with a longer key, or a longer bound of a range: the callers never
 // write one, so it is a defect of the DB. The error has no mark of the disk,
-// so the owner stops the process with bug_detected. Write takes no part of
+// so the owner stops the process with bug_detected. Insert takes no part of
 // that batch, and the engine stays usable, because nothing changed.
 //
 // Before the step, the engine does not know how many files it writes. It
@@ -170,12 +190,12 @@
 // of the time of the clock and the newest time that the engine saw: at the
 // open, the newest time of the manifest. So the time of the engine never
 // goes back, also when the clock goes back across a restart. The engine
-// reads the clock only at the open, when Write takes a batch with a delete
+// reads the clock only at the open, when Insert takes a batch with a delete
 // of a range that is not empty, and when Step chooses the next step. Each
 // step writes the time of the engine into its manifest as the newest time.
 // A time is the clock time with no monotonic reading.
 //
-// A batch with a delete of a range takes the time of the engine when Write
+// A batch with a delete of a range takes the time of the engine when Insert
 // starts. The memtable keeps the time of each such batch, with its number.
 // The time of a batch is not before the time of an earlier batch.
 //

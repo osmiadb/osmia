@@ -10,7 +10,6 @@ import (
 	"maps"
 	"path/filepath"
 	"slices"
-	"sync"
 	"sync/atomic"
 
 	"google.golang.org/protobuf/proto"
@@ -126,7 +125,7 @@ import (
 // View, except those that changed after the View. The install then counts
 // the marks of the files of the table again, by their claims. It reads the
 // keys before it takes the store lock of the Views, and holds that lock
-// only to change the Store and to write its batch, so a View waits for no
+// only to write its batch and to change the Store, so a View waits for no
 // read of the disk.
 //
 // # Files on the disk
@@ -134,8 +133,19 @@ import (
 // A file that a build adds is on the disk before the batch that names it. A
 // file that a batch retires stays on the disk until the Table / State layer
 // made that batch durable, so that no crash leaves a durable state that
-// names a file that is gone. A View holds the files of its state until it
-// closes.
+// names a file that is gone: the batch carries a hold of the files of the
+// Store from before it, and the flush of the batch releases the hold. The
+// Store retires the files only after the write of the batch, so a write
+// that fails retires nothing, and its hold ends at once. A View holds the
+// files of its state until it closes.
+//
+// A write that changes the Store reserves its room in the Table / State
+// layer first, which holds every wait of the write, such as the wait for a
+// flush while the memtables are full. Then it takes the store lock of the
+// Views, writes its batch, which never waits, and changes the Store. So a
+// View never waits for a flush. The lock order is the reservation of the
+// Table / State layer -> the store lock of the Views -> the lock of the
+// Views.
 
 // columnarDir is the directory of the Columnar Store in the directory of the
 // Machine.
@@ -161,19 +171,6 @@ type colState struct {
 	// and DeletedDataOldestMicros of ColumnarStats, which reads them from
 	// any goroutine.
 	deletedParts, deletedOldest atomic.Int64
-
-	// pendMu guards pending.
-	pendMu sync.Mutex
-	// pending holds the files that batches retired, until the Table / State
-	// layer made the batches durable.
-	pending []pendingRetire
-}
-
-// pendingRetire holds the files of the Store from before the batch with the
-// number batch retired some of them.
-type pendingRetire struct {
-	batch uint64
-	hold  colpart.Snapshot
 }
 
 // colTable is the projection of one table.
@@ -933,50 +930,6 @@ func (x *colTx) installRetired() error {
 		errs = append(errs, c.store.Install(id, nil, x.retire[id]))
 	}
 	return errors.Join(errs...)
-}
-
-// hold keeps on the disk each file of the Store until the Table / State
-// layer made the batch with the number batch durable.
-func (c *colState) hold(batch uint64) {
-	c.pendMu.Lock()
-	defer c.pendMu.Unlock()
-	c.pending = append(c.pending, pendingRetire{batch: batch, hold: c.store.Snapshot()})
-}
-
-// release lets go of the files that the batches up to durable retired.
-func (c *colState) release(durable uint64) {
-	c.pendMu.Lock()
-	var done []pendingRetire
-	c.pending = slices.DeleteFunc(c.pending, func(p pendingRetire) bool {
-		if p.batch <= durable {
-			done = append(done, p)
-			return true
-		}
-		return false
-	})
-	c.pendMu.Unlock()
-	for _, p := range done {
-		p.hold.Close()
-	}
-}
-
-// drop forgets the files that the batches retired, without a release: the
-// Store closes, or an install replaces it.
-func (c *colState) drop() {
-	c.pendMu.Lock()
-	defer c.pendMu.Unlock()
-	c.pending = nil
-}
-
-// HasPendingRetired reports whether a file that a batch retired stays on
-// the disk until the Table / State layer makes the batch durable. Then a
-// Checkpoint removes it, also when the Machine applied no entry since the
-// last Checkpoint. It is safe for concurrent use.
-func (m *Machine) HasPendingRetired() bool {
-	c := m.col
-	c.pendMu.Lock()
-	defer c.pendMu.Unlock()
-	return len(c.pending) > 0
 }
 
 // ColumnarStats describes the Columnar Store of a Machine.

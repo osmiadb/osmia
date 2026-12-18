@@ -234,11 +234,10 @@ func (n *Node) install(sh *shardUnit, v *statemachine.View, b *statemachine.Proj
 		(*fn)(sh)
 	}
 	sh.applyMu.Lock()
-	err := sh.machine.InstallProjection(b)
-	pending := sh.machine.HasPendingRetired()
+	retired, err := sh.machine.InstallProjection(b)
 	sh.applyMu.Unlock()
 	err = errors.Join(err, v.Close())
-	if err != nil || !pending {
+	if err != nil || !retired {
 		return err
 	}
 	full, err := n.diskFull(sh)

@@ -112,7 +112,7 @@ func (s SteppedStore) Step() error {
 		return err
 	}
 	s.Executor.RunUntilQuiet()
-	return s.check()
+	return storeErr(s.e.Err())
 }
 
 // Advance moves the clock of the Store forward by d.

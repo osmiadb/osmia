@@ -424,37 +424,41 @@ func (v *View) liveRows(tableID ids.ObjectID, typeID ids.TenantTypeID, tenants [
 }
 
 // InstallProjection installs the files of the build b, as the package
-// documentation says, and ends b. The owner of the Machine calls it, as
+// documentation says, and ends b. It reports whether the install retired a
+// file: the file stays on the disk until the Table / State layer made the
+// batch of the install durable, so the owner makes a checkpoint to free its
+// space, also when no entry comes. The owner of the Machine calls it, as
 // Apply. It fails with ErrProjectionStale, and drops the files, when the
 // state that b read is gone. A failure of a write stops the Machine, as a
 // failed Apply does.
-func (m *Machine) InstallProjection(b *ProjectionBuild) error {
+func (m *Machine) InstallProjection(b *ProjectionBuild) (retired bool, err error) {
 	if b.ended {
-		return fmt.Errorf("install the files of the table %d: the build ended", b.table)
+		return false, fmt.Errorf("install the files of the table %d: the build ended", b.table)
 	}
 	b.ended = true
 	c := m.col
 	if c.store != b.view.store {
 		// The install of a snapshot closed the Store of the build.
-		return fmt.Errorf("install the files of the table %d: %w", b.table, ErrProjectionStale)
+		return false, fmt.Errorf("install the files of the table %d: %w", b.table, ErrProjectionStale)
 	}
 	if m.failure() != nil {
-		return errors.Join(m.stopped(), b.discard())
+		return false, errors.Join(m.stopped(), b.discard())
 	}
 	in, err := m.prepareInstall(b)
 	if err != nil {
-		return errors.Join(fmt.Errorf("install the files of the table %d: %w", b.table, err), b.discard())
+		return false, errors.Join(fmt.Errorf("install the files of the table %d: %w", b.table, err), b.discard())
 	}
-	if err := in.commit(); err != nil {
+	retired, err = in.commit()
+	if err != nil {
 		m.fail(fmt.Errorf("install the files of the table %d: %w", b.table, err))
-		return err
+		return false, err
 	}
 	if b.seal {
 		testport.Scene(sceneSealed)
 	} else {
 		testport.Scene(sceneRewritten)
 	}
-	return nil
+	return retired, nil
 }
 
 // projInstall is an install of a build, which reads the state before it
@@ -716,9 +720,10 @@ func (m *Machine) readMarks(t *colTable) (map[string]*pendingMark, error) {
 }
 
 // commit changes the projection of the table in memory, writes its keys in
-// one batch, and changes the Store. It holds the store lock of the Views
-// only for the change of the Store and the write of the batch.
-func (in *projInstall) commit() error {
+// one batch, and changes the Store, and reports whether it retired a file.
+// It holds the store lock of the Views only for the write of the batch and
+// the change of the Store, after the write reserved its room.
+func (in *projInstall) commit() (retired bool, err error) {
 	m, b, t, c := in.m, in.b, in.t, in.m.col
 	add := hashesOf(b.parts)
 	var retire [][sha256.Size]byte
@@ -729,7 +734,7 @@ func (in *projInstall) commit() error {
 			// The rewrite wrote the bytes of the old file again: the file
 			// stays, and only its keys change.
 			if err := c.store.Discard([][sha256.Size]byte{b.old}); err != nil {
-				return err
+				return false, err
 			}
 			add = slices.Delete(add, i, i+1)
 		} else {
@@ -750,14 +755,14 @@ func (in *projInstall) commit() error {
 		return v
 	}
 	if err := t.addRanges(view, fresh); err != nil {
-		return err
+		return false, err
 	}
 	var wms []*colTenant
 	if b.seal {
 		for _, bt := range b.tenants {
 			ct, err := t.tenant(bt.tenant)
 			if err != nil {
-				return err
+				return false, err
 			}
 			ct.sealed = bt.to
 			wms = append(wms, ct)
@@ -782,32 +787,26 @@ func (in *projInstall) commit() error {
 	for _, h := range in.recount(fresh) {
 		value, err := marshalDet(t.parts[h].meta)
 		if err != nil {
-			return err
+			return false, err
 		}
 		batch.Set(tablekey.ColumnarPartKey(t.id, h), value)
 	}
 	for _, ct := range wms {
 		if err := writeWatermark(t, ct, &batch); err != nil {
-			return err
+			return false, err
 		}
 	}
 	if in.added {
 		c.tables[t.id] = t
 	}
-	m.views.storeMu.Lock()
-	defer m.views.storeMu.Unlock()
-	if len(retire) > 0 {
-		written, _ := m.tables.Batches()
-		c.hold(written + 1)
-		if m.views.openViews() {
+	err = m.writeWithStore(&batch, len(retire) > 0, func() error {
+		if len(retire) > 0 && m.views.openViews() {
 			testport.Scene(sceneStepWithOpenView)
 		}
-	}
-	if err := c.store.Install(uint64(t.id), add, retire); err != nil {
-		return err
-	}
-	if err := m.tables.Write(&batch); err != nil {
-		return err
+		return c.store.Install(uint64(t.id), add, retire)
+	})
+	if err != nil {
+		return false, err
 	}
 	for _, ref := range slices.SortedFunc(maps.Keys(t.changed), compareChunkRefs) {
 		if t.changed[ref] <= b.view.LSN() {
@@ -816,7 +815,7 @@ func (in *projInstall) commit() error {
 	}
 	t.since = max(t.since, b.view.LSN())
 	c.publishDeleted()
-	return nil
+	return len(retire) > 0, nil
 }
 
 // recount counts the marked rows of each file of the table by their claims,

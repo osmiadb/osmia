@@ -1175,8 +1175,9 @@ func (n *Node) setDue() {
 }
 
 // checkpoint makes a checkpoint of each shard that applied an entry after
-// its last checkpoint, or whose Columnar Store waits for a flush to let go of
-// its retired files. It holds the lock of the apply of a shard only to read
+// its last checkpoint, or whose Table / State layer holds a batch that is not
+// durable: the batch of an install of the Columnar Store, which lets go of
+// the files that it retired at its flush. It holds the lock of the apply of a shard only to read
 // the LSN that the shard applied and to freeze its memtable, so the shard
 // applies its next entries while the flush syncs. The flush holds that LSN
 // or a later one, and the journal of the shard drops the entries up to the
@@ -1229,8 +1230,9 @@ func (n *Node) checkpointShard(sh *shardUnit) (logentry.LSN, error) {
 	sh.applyMu.Lock()
 	target := sh.machine.AppliedLSN()
 	// A flush also lets go of the .cpart files that an install of the
-	// Columnar Store retired, which wait for it while no entry comes.
-	if target <= sh.saved && !sh.machine.HasPendingRetired() {
+	// Columnar Store retired, whose batch waits for it while no entry
+	// comes.
+	if target <= sh.saved && !sh.machine.Unflushed() {
 		sh.applyMu.Unlock()
 		return 0, nil
 	}

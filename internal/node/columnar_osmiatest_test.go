@@ -6,15 +6,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
+	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
 // TestTheDefectOfASealThatDropsARowIsSeen turns on the defect
@@ -180,4 +185,76 @@ func TestTheSmallThresholdsShortenThePassOfTheSteps(t *testing.T) {
 			t.Errorf("with the small thresholds %v the time between two passes is %s, want %s", small, got, want)
 		}
 	}
+}
+
+// TestAnInstallDuringACheckpointLetsGoOfItsOldFile holds the flush of a
+// checkpoint of a shard at the disk, and installs a rewrite of a file of the
+// shard meanwhile. The checkpoint makes durable the entries before it, and
+// not the batch of the install, so the old file stays on the disk. With no
+// entry after it, the checkpoint by time then flushes the batch of the
+// install, and the old file leaves the disk.
+func TestAnInstallDuringACheckpointLetsGoOfItsOldFile(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var gate atomic.Pointer[string]
+		entered, release := make(chan struct{}), make(chan struct{})
+		c := openColNodeWith(t, func(fsys vfs.FS) vfs.FS {
+			return vfs.NewFault(fsys, func(class vfs.Class, name string) error {
+				if p := gate.Load(); p != nil && class == vfs.ClassWrite && strings.HasPrefix(name, *p) && gate.CompareAndSwap(p, nil) {
+					close(entered)
+					<-release
+				}
+				return nil
+			})
+		}, 64)
+		c.createFacts()
+		tns, shards := c.tenants(1, true)
+		tn, sh := tns[0], shards[0]
+		c.insert(tn, 0, 100)
+		c.run()
+		c.n.o.Executor.Pause(background.Maintenance)
+		c.exec(tn, "UPDATE facts SET v = v + 1 WHERE id < 30")
+		c.n.checkpointNow(t)
+		old := parts(sh)[0].Hash
+		name := filepath.Join(ShardDir("data", sh.id), "columnar", fmt.Sprintf("%x.cpart", old))
+		exists := func() bool {
+			_, err := c.disk.Stat(name)
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				t.Fatal(err)
+			}
+			return err == nil
+		}
+		c.insert(tn, 100, 101)
+		committed := sh.log.CommittedLSN()
+
+		prefix := filepath.Join(ShardDir("data", sh.id), "kv") + string(filepath.Separator)
+		gate.Store(&prefix)
+		workers := testworkers.Start(1, func(int) error { return c.n.checkpoint() })
+		<-entered
+		_, did, err := c.n.columnarWork(t.Context(), sh)
+		if err != nil || !did {
+			t.Fatalf("the step during the checkpoint = %t, %v, want a rewrite", did, err)
+		}
+		close(release)
+		if err := workers.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if ps := parts(sh); len(ps) != 1 || ps[0].Hash == old {
+			t.Fatalf("after the rewrite the shard has the files %v, want one new file", ps)
+		}
+		if !exists() || !sh.machine.Unflushed() {
+			t.Fatal("the old file is gone before a flush made the rewrite durable")
+		}
+
+		c.n.o.Executor.Resume(background.Maintenance)
+		if _, err := c.vc.Advance(checkpointTime); err != nil {
+			t.Fatal(err)
+		}
+		c.n.o.Executor.RunUntilQuiet()
+		if exists() || sh.machine.Unflushed() {
+			t.Error("the old file stays after the checkpoint by time, with no entry after the install")
+		}
+		if got := sh.log.CommittedLSN(); got != committed {
+			t.Errorf("the shard committed up to LSN %d after the install, want no entry after LSN %d", got, committed)
+		}
+	})
 }

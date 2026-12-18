@@ -383,7 +383,7 @@ func (r *reasons) errorWithReason(reason string) *errorDef {
 // checkIdents checks that the items give distinct Go identifiers.
 func (r *reasons) checkIdents() error {
 	idents := map[string]string{}
-	for _, id := range reasonsIdents {
+	for _, id := range append(slices.Clone(reasonsIdents), r.tokens().reserved()...) {
 		idents[id] = "the Go code of the list"
 	}
 	add := func(id, item string) error {
@@ -419,6 +419,28 @@ func camelName(name string) string {
 		b.WriteString(strings.ToUpper(part[:1]) + part[1:])
 	}
 	return b.String()
+}
+
+// name returns the name of the error: its reason, or the name of its gRPC
+// code when only the code identifies it.
+func (e *errorDef) name() string {
+	if e.reason == "" {
+		return e.code
+	}
+	return e.reason
+}
+
+// tokens returns the Go code of the list that every list of tokens has.
+func (r *reasons) tokens() tokenTable {
+	t := tokenTable{
+		names: defaultTableNames, token: "Error", recv: "e", item: "error", items: "errors",
+		entries: "errorTable", entry: "errorEntry", identName: "name",
+		identDoc: "the reason of the error, or its gRPC code\n// when it has no reason",
+	}
+	for _, e := range r.errors {
+		t.idents = append(t.idents, e.ident)
+	}
+	return t
 }
 
 // goFiles returns the Go package of the list for the server.
@@ -474,11 +496,11 @@ func (r *reasons) goSource() []byte {
 	}
 	p(")\n\n")
 
-	p("type errorEntry struct {\n\treason string\n\tcode connect.Code\n\tmetadata []MetadataField\n}\n\n")
+	p("type errorEntry struct {\n\tname string\n\treason string\n\tcode connect.Code\n\tmetadata []MetadataField\n}\n\n")
 	p("// errorTable holds the errors. Its first entry is the zero value of Error.\n")
 	p("var errorTable = [...]errorEntry{\n\t{},\n")
 	for _, e := range r.errors {
-		p("\t{\n\t\treason: %s,\n\t\tcode: %d, // %s\n", strconv.Quote(e.reason), e.codeNum, e.code)
+		p("\t{\n\t\tname: %s,\n\t\treason: %s,\n\t\tcode: %d, // %s\n", strconv.Quote(e.name()), strconv.Quote(e.reason), e.codeNum, e.code)
 		if len(e.metadata) > 0 {
 			ids := make([]string, len(e.metadata))
 			for i, f := range e.metadata {
@@ -489,6 +511,7 @@ func (r *reasons) goSource() []byte {
 		p("\t},\n")
 	}
 	p("}\n\n")
+	r.tokens().write(&b)
 
 	p("type fieldEntry struct {\n\tname string\n\tvalues []string\n}\n\n")
 	p("// fieldTable holds the fields of the metadata. Its first entry is the zero\n// value of MetadataField.\n")

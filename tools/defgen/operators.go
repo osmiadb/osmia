@@ -354,7 +354,7 @@ func (l *operatorList) checkGroups() error {
 		}
 	}
 	idents := map[string]string{}
-	for _, id := range operatorIdents {
+	for _, id := range append(slices.Clone(operatorIdents), l.tokens().reserved()...) {
 		idents[id] = "the Go code of the list"
 	}
 	for _, values := range [][]*enumText{l.fixities, l.assocs} {
@@ -387,6 +387,18 @@ func (l *operatorList) checkGroups() error {
 		methods[f.method] = f.text()
 	}
 	return nil
+}
+
+// tokens returns the Go code of the list that every list of tokens has.
+func (l *operatorList) tokens() tokenTable {
+	t := tokenTable{
+		names: defaultTableNames, token: "Operator", recv: "o", item: "operator", items: "operators",
+		entries: "operatorTable", entry: "operatorEntry", identName: "name", identDoc: "the name of the operator, as Name returns it",
+	}
+	for _, o := range l.operators {
+		t.idents = append(t.idents, o.ident)
+	}
+	return t
 }
 
 // goFiles returns the Go package of the list.
@@ -578,7 +590,8 @@ func (v Level) Operators() []Operator { return slices.Clone(levelTable[v.i].oper
 		}
 		p("\t{name: %s, associativity: %s, operators: []Operator{%s}},\n", strconv.Quote(v.name), v.assoc.ident, strings.Join(ops, ", "))
 	}
-	p("}\n")
+	p("}\n\n")
+	l.tokens().write(&b)
 	src, err := formatGo(l.path, b.Bytes())
 	if err != nil {
 		return nil, err

@@ -537,7 +537,7 @@ func Bind(p *syntax.Parsed, c Catalog, req Request) (Bound, error) {
 // statement binds the statement s with the function of its kind, and gives
 // it the subqueries, paths, used nominal types, and used links of the statement.
 func (b *binder) statement(s syntax.Statement) (Statement, error) {
-	st, err := binders.Of(s.Kind())(b, s)
+	st, err := binders.Get(s.Kind())(b, s)
 	if err != nil {
 		return nil, err
 	}

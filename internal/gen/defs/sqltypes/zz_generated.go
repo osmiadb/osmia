@@ -90,6 +90,107 @@ var typeTable = [...]typeEntry{
 	{name: "Map", equality: true, order: false, key: false, index: false, nullable: true},
 }
 
+// Count is the number of the types of the list.
+const Count = 15
+
+// typeTable has one entry for each type, after the entry of the zero Type.
+var _ *[Count + 1]typeEntry = &typeTable
+
+// IdentName returns the name of the type, as Name returns it.
+// An error or a log line names the type with it.
+func (t Type) IdentName() string { return typeTable[t.i].name }
+
+// Cases holds one value of V for each type of the list. exhaustruct fails on
+// a literal of it that does not set every field, so a new type of the list
+// does not compile until each literal gives its value.
+//
+//exhaustruct:enforce
+type Cases[V any] struct {
+	Bool      V
+	Int64     V
+	Uint64    V
+	Decimal   V
+	Float64   V
+	String    V
+	Bytes     V
+	Uuid      V
+	Timestamp V
+	Date      V
+	Interval  V
+	Json      V
+	Array     V
+	Struct    V
+	Map       V
+}
+
+// Table holds one value of V for each type of the list.
+type Table[V any] struct {
+	v [Count + 1]V
+}
+
+// NewTable returns the table of the values of c.
+func NewTable[V any](c Cases[V]) Table[V] {
+	return Table[V]{v: [Count + 1]V{
+		1:  c.Bool,
+		2:  c.Int64,
+		3:  c.Uint64,
+		4:  c.Decimal,
+		5:  c.Float64,
+		6:  c.String,
+		7:  c.Bytes,
+		8:  c.Uuid,
+		9:  c.Timestamp,
+		10: c.Date,
+		11: c.Interval,
+		12: c.Json,
+		13: c.Array,
+		14: c.Struct,
+		15: c.Map,
+	}}
+}
+
+// Get returns the value of the type t, or the zero V for the zero Type.
+func (tb Table[V]) Get(t Type) V { return tb.v[t.i] }
+
+// Match returns the field of c for the type t, or the zero R for the zero
+// Type.
+func (t Type) Match[R any](c Cases[R]) R {
+	switch t.i {
+	case 1:
+		return c.Bool
+	case 2:
+		return c.Int64
+	case 3:
+		return c.Uint64
+	case 4:
+		return c.Decimal
+	case 5:
+		return c.Float64
+	case 6:
+		return c.String
+	case 7:
+		return c.Bytes
+	case 8:
+		return c.Uuid
+	case 9:
+		return c.Timestamp
+	case 10:
+		return c.Date
+	case 11:
+		return c.Interval
+	case 12:
+		return c.Json
+	case 13:
+		return c.Array
+	case 14:
+		return c.Struct
+	case 15:
+		return c.Map
+	}
+	var zero R
+	return zero
+}
+
 // ArgRule is a type of an argument or an operand that words give, and not
 // one type. The comment on each value begins with the text of the tables in
 // the documents.

@@ -3,9 +3,9 @@
 // Package statements holds the kinds of statements of SQL, and the classes
 // that decide which RPCs send them.
 //
-// The interface Handlers has one method for each kind. The code that handles
-// the statements implements it, so that it decides how to handle each kind:
-// a type that lacks a method does not compile as one.
+// The struct Cases has one field for each kind. The code that handles the
+// statements gives a value for each field, so that it decides how to handle
+// each kind: exhaustruct fails on a literal that leaves out a kind.
 package statements
 
 import "slices"
@@ -210,235 +210,6 @@ var (
 	ExtendOn               = Kind{70} // EXTEND ON
 )
 
-// Handlers is the code that handles the statements. It has one method for
-// each kind, which returns what handles the kind.
-type Handlers[H any] interface {
-	// Select returns what handles SELECT.
-	Select(k Kind) H
-	// Explain returns what handles EXPLAIN.
-	Explain(k Kind) H
-	// Insert returns what handles INSERT.
-	Insert(k Kind) H
-	// Update returns what handles UPDATE.
-	Update(k Kind) H
-	// Delete returns what handles DELETE.
-	Delete(k Kind) H
-	// TruncateTable returns what handles TRUNCATE TABLE.
-	TruncateTable(k Kind) H
-	// SetAutoIncrement returns what handles SET AUTO_INCREMENT.
-	SetAutoIncrement(k Kind) H
-	// Emit returns what handles EMIT.
-	Emit(k Kind) H
-	// Cancel returns what handles CANCEL.
-	Cancel(k Kind) H
-	// Ack returns what handles ACK.
-	Ack(k Kind) H
-	// Nak returns what handles NAK.
-	Nak(k Kind) H
-	// Defer returns what handles DEFER.
-	Defer(k Kind) H
-	// Term returns what handles TERM.
-	Term(k Kind) H
-	// InsertIntoDeadLetters returns what handles INSERT INTO dead_letters().
-	InsertIntoDeadLetters(k Kind) H
-	// RedriveFromDeadLetters returns what handles REDRIVE FROM dead_letters().
-	RedriveFromDeadLetters(k Kind) H
-	// DeleteFromDeadLetters returns what handles DELETE FROM dead_letters().
-	DeleteFromDeadLetters(k Kind) H
-	// SeekConsumer returns what handles SEEK CONSUMER.
-	SeekConsumer(k Kind) H
-	// TruncateStream returns what handles TRUNCATE STREAM.
-	TruncateStream(k Kind) H
-	// TruncateQueue returns what handles TRUNCATE QUEUE.
-	TruncateQueue(k Kind) H
-	// TriggerSchedule returns what handles TRIGGER SCHEDULE.
-	TriggerSchedule(k Kind) H
-	// PurgeTenant returns what handles PURGE TENANT.
-	PurgeTenant(k Kind) H
-	// FenceTenant returns what handles FENCE TENANT.
-	FenceTenant(k Kind) H
-	// UnfenceTenant returns what handles UNFENCE TENANT.
-	UnfenceTenant(k Kind) H
-	// CreateSchema returns what handles CREATE SCHEMA.
-	CreateSchema(k Kind) H
-	// DropSchema returns what handles DROP SCHEMA.
-	DropSchema(k Kind) H
-	// CreateType returns what handles CREATE TYPE.
-	CreateType(k Kind) H
-	// DropType returns what handles DROP TYPE.
-	DropType(k Kind) H
-	// CreateTable returns what handles CREATE TABLE.
-	CreateTable(k Kind) H
-	// AlterTable returns what handles ALTER TABLE.
-	AlterTable(k Kind) H
-	// DropTable returns what handles DROP TABLE.
-	DropTable(k Kind) H
-	// CreateStream returns what handles CREATE STREAM.
-	CreateStream(k Kind) H
-	// AlterStream returns what handles ALTER STREAM.
-	AlterStream(k Kind) H
-	// DropStream returns what handles DROP STREAM.
-	DropStream(k Kind) H
-	// CreateQueue returns what handles CREATE QUEUE.
-	CreateQueue(k Kind) H
-	// AlterQueue returns what handles ALTER QUEUE.
-	AlterQueue(k Kind) H
-	// DropQueue returns what handles DROP QUEUE.
-	DropQueue(k Kind) H
-	// CreateConsumer returns what handles CREATE CONSUMER.
-	CreateConsumer(k Kind) H
-	// AlterConsumer returns what handles ALTER CONSUMER.
-	AlterConsumer(k Kind) H
-	// DropConsumer returns what handles DROP CONSUMER.
-	DropConsumer(k Kind) H
-	// CreateSchedule returns what handles CREATE SCHEDULE.
-	CreateSchedule(k Kind) H
-	// AlterSchedule returns what handles ALTER SCHEDULE.
-	AlterSchedule(k Kind) H
-	// DropSchedule returns what handles DROP SCHEDULE.
-	DropSchedule(k Kind) H
-	// CreateRole returns what handles CREATE ROLE.
-	CreateRole(k Kind) H
-	// DropRole returns what handles DROP ROLE.
-	DropRole(k Kind) H
-	// Grant returns what handles GRANT.
-	Grant(k Kind) H
-	// Revoke returns what handles REVOKE.
-	Revoke(k Kind) H
-	// CreateToken returns what handles CREATE TOKEN.
-	CreateToken(k Kind) H
-	// DropToken returns what handles DROP TOKEN.
-	DropToken(k Kind) H
-	// CreateTokenIssuer returns what handles CREATE TOKEN ISSUER.
-	CreateTokenIssuer(k Kind) H
-	// AlterTokenIssuer returns what handles ALTER TOKEN ISSUER.
-	AlterTokenIssuer(k Kind) H
-	// DropTokenIssuer returns what handles DROP TOKEN ISSUER.
-	DropTokenIssuer(k Kind) H
-	// StartJob returns what handles START JOB.
-	StartJob(k Kind) H
-	// PauseJob returns what handles PAUSE JOB.
-	PauseJob(k Kind) H
-	// ResumeJob returns what handles RESUME JOB.
-	ResumeJob(k Kind) H
-	// KillJob returns what handles KILL JOB.
-	KillJob(k Kind) H
-	// PauseConsumer returns what handles PAUSE CONSUMER.
-	PauseConsumer(k Kind) H
-	// ResumeConsumer returns what handles RESUME CONSUMER.
-	ResumeConsumer(k Kind) H
-	// PauseQueue returns what handles PAUSE QUEUE.
-	PauseQueue(k Kind) H
-	// ResumeQueue returns what handles RESUME QUEUE.
-	ResumeQueue(k Kind) H
-	// PauseSchedule returns what handles PAUSE SCHEDULE.
-	PauseSchedule(k Kind) H
-	// ResumeSchedule returns what handles RESUME SCHEDULE.
-	ResumeSchedule(k Kind) H
-	// PauseOutbox returns what handles PAUSE OUTBOX.
-	PauseOutbox(k Kind) H
-	// ResumeOutbox returns what handles RESUME OUTBOX.
-	ResumeOutbox(k Kind) H
-	// DropOutbox returns what handles DROP OUTBOX.
-	DropOutbox(k Kind) H
-	// KillQuery returns what handles KILL QUERY.
-	KillQuery(k Kind) H
-	// AlterCluster returns what handles ALTER CLUSTER.
-	AlterCluster(k Kind) H
-	// Begin returns what handles BEGIN.
-	Begin(k Kind) H
-	// Commit returns what handles COMMIT.
-	Commit(k Kind) H
-	// Rollback returns what handles ROLLBACK.
-	Rollback(k Kind) H
-	// ExtendOn returns what handles EXTEND ON.
-	ExtendOn(k Kind) H
-}
-
-// NewTable returns what impl gives for each kind.
-func NewTable[H any](impl Handlers[H]) Table[H] {
-	t := Table[H]{h: make([]H, len(kindTable))}
-	t.h[1] = impl.Select(Select)
-	t.h[2] = impl.Explain(Explain)
-	t.h[3] = impl.Insert(Insert)
-	t.h[4] = impl.Update(Update)
-	t.h[5] = impl.Delete(Delete)
-	t.h[6] = impl.TruncateTable(TruncateTable)
-	t.h[7] = impl.SetAutoIncrement(SetAutoIncrement)
-	t.h[8] = impl.Emit(Emit)
-	t.h[9] = impl.Cancel(Cancel)
-	t.h[10] = impl.Ack(Ack)
-	t.h[11] = impl.Nak(Nak)
-	t.h[12] = impl.Defer(Defer)
-	t.h[13] = impl.Term(Term)
-	t.h[14] = impl.InsertIntoDeadLetters(InsertIntoDeadLetters)
-	t.h[15] = impl.RedriveFromDeadLetters(RedriveFromDeadLetters)
-	t.h[16] = impl.DeleteFromDeadLetters(DeleteFromDeadLetters)
-	t.h[17] = impl.SeekConsumer(SeekConsumer)
-	t.h[18] = impl.TruncateStream(TruncateStream)
-	t.h[19] = impl.TruncateQueue(TruncateQueue)
-	t.h[20] = impl.TriggerSchedule(TriggerSchedule)
-	t.h[21] = impl.PurgeTenant(PurgeTenant)
-	t.h[22] = impl.FenceTenant(FenceTenant)
-	t.h[23] = impl.UnfenceTenant(UnfenceTenant)
-	t.h[24] = impl.CreateSchema(CreateSchema)
-	t.h[25] = impl.DropSchema(DropSchema)
-	t.h[26] = impl.CreateType(CreateType)
-	t.h[27] = impl.DropType(DropType)
-	t.h[28] = impl.CreateTable(CreateTable)
-	t.h[29] = impl.AlterTable(AlterTable)
-	t.h[30] = impl.DropTable(DropTable)
-	t.h[31] = impl.CreateStream(CreateStream)
-	t.h[32] = impl.AlterStream(AlterStream)
-	t.h[33] = impl.DropStream(DropStream)
-	t.h[34] = impl.CreateQueue(CreateQueue)
-	t.h[35] = impl.AlterQueue(AlterQueue)
-	t.h[36] = impl.DropQueue(DropQueue)
-	t.h[37] = impl.CreateConsumer(CreateConsumer)
-	t.h[38] = impl.AlterConsumer(AlterConsumer)
-	t.h[39] = impl.DropConsumer(DropConsumer)
-	t.h[40] = impl.CreateSchedule(CreateSchedule)
-	t.h[41] = impl.AlterSchedule(AlterSchedule)
-	t.h[42] = impl.DropSchedule(DropSchedule)
-	t.h[43] = impl.CreateRole(CreateRole)
-	t.h[44] = impl.DropRole(DropRole)
-	t.h[45] = impl.Grant(Grant)
-	t.h[46] = impl.Revoke(Revoke)
-	t.h[47] = impl.CreateToken(CreateToken)
-	t.h[48] = impl.DropToken(DropToken)
-	t.h[49] = impl.CreateTokenIssuer(CreateTokenIssuer)
-	t.h[50] = impl.AlterTokenIssuer(AlterTokenIssuer)
-	t.h[51] = impl.DropTokenIssuer(DropTokenIssuer)
-	t.h[52] = impl.StartJob(StartJob)
-	t.h[53] = impl.PauseJob(PauseJob)
-	t.h[54] = impl.ResumeJob(ResumeJob)
-	t.h[55] = impl.KillJob(KillJob)
-	t.h[56] = impl.PauseConsumer(PauseConsumer)
-	t.h[57] = impl.ResumeConsumer(ResumeConsumer)
-	t.h[58] = impl.PauseQueue(PauseQueue)
-	t.h[59] = impl.ResumeQueue(ResumeQueue)
-	t.h[60] = impl.PauseSchedule(PauseSchedule)
-	t.h[61] = impl.ResumeSchedule(ResumeSchedule)
-	t.h[62] = impl.PauseOutbox(PauseOutbox)
-	t.h[63] = impl.ResumeOutbox(ResumeOutbox)
-	t.h[64] = impl.DropOutbox(DropOutbox)
-	t.h[65] = impl.KillQuery(KillQuery)
-	t.h[66] = impl.AlterCluster(AlterCluster)
-	t.h[67] = impl.Begin(Begin)
-	t.h[68] = impl.Commit(Commit)
-	t.h[69] = impl.Rollback(Rollback)
-	t.h[70] = impl.ExtendOn(ExtendOn)
-	return t
-}
-
-// Table holds what handles each kind.
-type Table[H any] struct {
-	h []H
-}
-
-// Of returns what handles the kind k, or the zero H for the zero Kind.
-func (t Table[H]) Of(k Kind) H { return t.h[k.i] }
-
 type kindEntry struct {
 	name     string
 	class    Class
@@ -540,4 +311,325 @@ var classTable = [...]classEntry{
 	{title: "Operational control", rpcs: []Rpc{RpcControl}, tenantID: false, explain: false},                                  // control
 	{title: "Transaction control", rpcs: []Rpc{}, tenantID: false, explain: false},                                            // tx_control
 	{title: "Lease extension", rpcs: []Rpc{}, tenantID: false, explain: false},                                                // lease_control
+}
+
+// Count is the number of the kinds of the list.
+const Count = 70
+
+// kindTable has one entry for each kind, after the entry of the zero Kind.
+var _ *[Count + 1]kindEntry = &kindTable
+
+// IdentName returns the name of the kind, as Name returns it.
+// An error or a log line names the kind with it.
+func (k Kind) IdentName() string { return kindTable[k.i].name }
+
+// Cases holds one value of V for each kind of the list. exhaustruct fails on
+// a literal of it that does not set every field, so a new kind of the list
+// does not compile until each literal gives its value.
+//
+//exhaustruct:enforce
+type Cases[V any] struct {
+	Select                 V
+	Explain                V
+	Insert                 V
+	Update                 V
+	Delete                 V
+	TruncateTable          V
+	SetAutoIncrement       V
+	Emit                   V
+	Cancel                 V
+	Ack                    V
+	Nak                    V
+	Defer                  V
+	Term                   V
+	InsertIntoDeadLetters  V
+	RedriveFromDeadLetters V
+	DeleteFromDeadLetters  V
+	SeekConsumer           V
+	TruncateStream         V
+	TruncateQueue          V
+	TriggerSchedule        V
+	PurgeTenant            V
+	FenceTenant            V
+	UnfenceTenant          V
+	CreateSchema           V
+	DropSchema             V
+	CreateType             V
+	DropType               V
+	CreateTable            V
+	AlterTable             V
+	DropTable              V
+	CreateStream           V
+	AlterStream            V
+	DropStream             V
+	CreateQueue            V
+	AlterQueue             V
+	DropQueue              V
+	CreateConsumer         V
+	AlterConsumer          V
+	DropConsumer           V
+	CreateSchedule         V
+	AlterSchedule          V
+	DropSchedule           V
+	CreateRole             V
+	DropRole               V
+	Grant                  V
+	Revoke                 V
+	CreateToken            V
+	DropToken              V
+	CreateTokenIssuer      V
+	AlterTokenIssuer       V
+	DropTokenIssuer        V
+	StartJob               V
+	PauseJob               V
+	ResumeJob              V
+	KillJob                V
+	PauseConsumer          V
+	ResumeConsumer         V
+	PauseQueue             V
+	ResumeQueue            V
+	PauseSchedule          V
+	ResumeSchedule         V
+	PauseOutbox            V
+	ResumeOutbox           V
+	DropOutbox             V
+	KillQuery              V
+	AlterCluster           V
+	Begin                  V
+	Commit                 V
+	Rollback               V
+	ExtendOn               V
+}
+
+// Table holds one value of V for each kind of the list.
+type Table[V any] struct {
+	v [Count + 1]V
+}
+
+// NewTable returns the table of the values of c.
+func NewTable[V any](c Cases[V]) Table[V] {
+	return Table[V]{v: [Count + 1]V{
+		1:  c.Select,
+		2:  c.Explain,
+		3:  c.Insert,
+		4:  c.Update,
+		5:  c.Delete,
+		6:  c.TruncateTable,
+		7:  c.SetAutoIncrement,
+		8:  c.Emit,
+		9:  c.Cancel,
+		10: c.Ack,
+		11: c.Nak,
+		12: c.Defer,
+		13: c.Term,
+		14: c.InsertIntoDeadLetters,
+		15: c.RedriveFromDeadLetters,
+		16: c.DeleteFromDeadLetters,
+		17: c.SeekConsumer,
+		18: c.TruncateStream,
+		19: c.TruncateQueue,
+		20: c.TriggerSchedule,
+		21: c.PurgeTenant,
+		22: c.FenceTenant,
+		23: c.UnfenceTenant,
+		24: c.CreateSchema,
+		25: c.DropSchema,
+		26: c.CreateType,
+		27: c.DropType,
+		28: c.CreateTable,
+		29: c.AlterTable,
+		30: c.DropTable,
+		31: c.CreateStream,
+		32: c.AlterStream,
+		33: c.DropStream,
+		34: c.CreateQueue,
+		35: c.AlterQueue,
+		36: c.DropQueue,
+		37: c.CreateConsumer,
+		38: c.AlterConsumer,
+		39: c.DropConsumer,
+		40: c.CreateSchedule,
+		41: c.AlterSchedule,
+		42: c.DropSchedule,
+		43: c.CreateRole,
+		44: c.DropRole,
+		45: c.Grant,
+		46: c.Revoke,
+		47: c.CreateToken,
+		48: c.DropToken,
+		49: c.CreateTokenIssuer,
+		50: c.AlterTokenIssuer,
+		51: c.DropTokenIssuer,
+		52: c.StartJob,
+		53: c.PauseJob,
+		54: c.ResumeJob,
+		55: c.KillJob,
+		56: c.PauseConsumer,
+		57: c.ResumeConsumer,
+		58: c.PauseQueue,
+		59: c.ResumeQueue,
+		60: c.PauseSchedule,
+		61: c.ResumeSchedule,
+		62: c.PauseOutbox,
+		63: c.ResumeOutbox,
+		64: c.DropOutbox,
+		65: c.KillQuery,
+		66: c.AlterCluster,
+		67: c.Begin,
+		68: c.Commit,
+		69: c.Rollback,
+		70: c.ExtendOn,
+	}}
+}
+
+// Get returns the value of the kind k, or the zero V for the zero Kind.
+func (tb Table[V]) Get(k Kind) V { return tb.v[k.i] }
+
+// Match returns the field of c for the kind k, or the zero R for the zero
+// Kind.
+func (k Kind) Match[R any](c Cases[R]) R {
+	switch k.i {
+	case 1:
+		return c.Select
+	case 2:
+		return c.Explain
+	case 3:
+		return c.Insert
+	case 4:
+		return c.Update
+	case 5:
+		return c.Delete
+	case 6:
+		return c.TruncateTable
+	case 7:
+		return c.SetAutoIncrement
+	case 8:
+		return c.Emit
+	case 9:
+		return c.Cancel
+	case 10:
+		return c.Ack
+	case 11:
+		return c.Nak
+	case 12:
+		return c.Defer
+	case 13:
+		return c.Term
+	case 14:
+		return c.InsertIntoDeadLetters
+	case 15:
+		return c.RedriveFromDeadLetters
+	case 16:
+		return c.DeleteFromDeadLetters
+	case 17:
+		return c.SeekConsumer
+	case 18:
+		return c.TruncateStream
+	case 19:
+		return c.TruncateQueue
+	case 20:
+		return c.TriggerSchedule
+	case 21:
+		return c.PurgeTenant
+	case 22:
+		return c.FenceTenant
+	case 23:
+		return c.UnfenceTenant
+	case 24:
+		return c.CreateSchema
+	case 25:
+		return c.DropSchema
+	case 26:
+		return c.CreateType
+	case 27:
+		return c.DropType
+	case 28:
+		return c.CreateTable
+	case 29:
+		return c.AlterTable
+	case 30:
+		return c.DropTable
+	case 31:
+		return c.CreateStream
+	case 32:
+		return c.AlterStream
+	case 33:
+		return c.DropStream
+	case 34:
+		return c.CreateQueue
+	case 35:
+		return c.AlterQueue
+	case 36:
+		return c.DropQueue
+	case 37:
+		return c.CreateConsumer
+	case 38:
+		return c.AlterConsumer
+	case 39:
+		return c.DropConsumer
+	case 40:
+		return c.CreateSchedule
+	case 41:
+		return c.AlterSchedule
+	case 42:
+		return c.DropSchedule
+	case 43:
+		return c.CreateRole
+	case 44:
+		return c.DropRole
+	case 45:
+		return c.Grant
+	case 46:
+		return c.Revoke
+	case 47:
+		return c.CreateToken
+	case 48:
+		return c.DropToken
+	case 49:
+		return c.CreateTokenIssuer
+	case 50:
+		return c.AlterTokenIssuer
+	case 51:
+		return c.DropTokenIssuer
+	case 52:
+		return c.StartJob
+	case 53:
+		return c.PauseJob
+	case 54:
+		return c.ResumeJob
+	case 55:
+		return c.KillJob
+	case 56:
+		return c.PauseConsumer
+	case 57:
+		return c.ResumeConsumer
+	case 58:
+		return c.PauseQueue
+	case 59:
+		return c.ResumeQueue
+	case 60:
+		return c.PauseSchedule
+	case 61:
+		return c.ResumeSchedule
+	case 62:
+		return c.PauseOutbox
+	case 63:
+		return c.ResumeOutbox
+	case 64:
+		return c.DropOutbox
+	case 65:
+		return c.KillQuery
+	case 66:
+		return c.AlterCluster
+	case 67:
+		return c.Begin
+	case 68:
+		return c.Commit
+	case 69:
+		return c.Rollback
+	case 70:
+		return c.ExtendOn
+	}
+	var zero R
+	return zero
 }

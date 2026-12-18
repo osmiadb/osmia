@@ -74,6 +74,9 @@ func readKeys(root fs.FS, p string, files *protoregistry.Files) (source, error) 
 		k.kinds = append(k.kinds, kk)
 	}
 	idents := map[string]string{"Kind": "the type Kind", "KindOf": "the function KindOf", "Kinds": "the function Kinds"}
+	for _, id := range k.tokens().reserved() {
+		idents[id] = "the Go code of the list"
+	}
 	if err := checkItemNames(p, names, idents); err != nil {
 		return nil, err
 	}
@@ -163,6 +166,18 @@ func tagEnd(tag []byte) []byte {
 	return nil
 }
 
+// tokens returns the Go code of the list that every list of tokens has.
+func (k *keyList) tokens() tokenTable {
+	t := tokenTable{
+		names: defaultTableNames, token: "Kind", recv: "k", item: "kind", items: "kinds",
+		entries: "kindTable", entry: "kindEntry", identName: "name", identDoc: "the name of the kind, as Name returns it",
+	}
+	for _, kk := range k.kinds {
+		t.idents = append(t.idents, goName(kk.name))
+	}
+	return t
+}
+
 // goFiles returns the Go package of the list. Each kind is a variable of the
 // type Kind, which code outside the package can make only as the zero value.
 func (k *keyList) goFiles() (outputs, error) {
@@ -178,35 +193,28 @@ import "bytes"
 // Kind is one kind of keys. Code outside this package can make only the zero
 // value, which is not a kind of the list.
 type Kind struct {
-	f fields
-}
-
-type fields struct {
-	name    string
-	tag     string
-	end     string
-	catalog bool
+	i int
 }
 
 // Name returns the name of the kind.
-func (k Kind) Name() string { return k.f.name }
+func (k Kind) Name() string { return kindTable[k.i].name }
 
 // Tag returns the bytes at the start of every key of the kind.
-func (k Kind) Tag() []byte { return []byte(k.f.tag) }
+func (k Kind) Tag() []byte { return []byte(kindTable[k.i].tag) }
 
 // End returns the first key after every key of the kind: the upper bound of a
 // scan of all the keys of the kind.
-func (k Kind) End() []byte { return []byte(k.f.end) }
+func (k Kind) End() []byte { return []byte(kindTable[k.i].end) }
 
 // Catalog reports whether the keys of the kind are a part of the catalog.
-func (k Kind) Catalog() bool { return k.f.catalog }
+func (k Kind) Catalog() bool { return kindTable[k.i].catalog }
 
 // KindOf returns the kind of key: the kind whose tag begins key. found is
 // false when no tag begins key.
 func KindOf(key []byte) (k Kind, found bool) {
-	for _, kind := range kinds {
-		if bytes.HasPrefix(key, []byte(kind.f.tag)) {
-			return kind, true
+	for i := 1; i < len(kindTable); i++ {
+		if bytes.HasPrefix(key, []byte(kindTable[i].tag)) {
+			return Kind{i}, true
 		}
 	}
 	return Kind{}, false
@@ -218,8 +226,8 @@ func Kinds() []Kind { return append([]Kind(nil), kinds...) }
 // The kinds, in the order of the list.
 var (
 `)
-	for _, kk := range k.kinds {
-		fmt.Fprintf(&b, "\t%s = Kind{f: fields{name: %s, tag: %s, end: %s, catalog: %t}}\n", goName(kk.name), strconv.Quote(kk.name), strconv.Quote(string(kk.tag)), strconv.Quote(string(tagEnd(kk.tag))), kk.catalog)
+	for i, kk := range k.kinds {
+		fmt.Fprintf(&b, "\t%s = Kind{%d} // %s\n", goName(kk.name), i+1, kk.name)
 	}
 	b.WriteString(")\n\n// kinds are the kinds of the list, in its order.\nvar kinds = []Kind{")
 	for i, kk := range k.kinds {
@@ -228,7 +236,14 @@ var (
 		}
 		b.WriteString(goName(kk.name))
 	}
-	b.WriteString("}\n")
+	b.WriteString("}\n\n")
+	b.WriteString("type kindEntry struct {\n\tname, tag, end string\n\tcatalog bool\n}\n\n")
+	b.WriteString("// kindTable holds the kinds. Its first entry is the zero value of Kind.\nvar kindTable = [...]kindEntry{\n\t{},\n")
+	for _, kk := range k.kinds {
+		fmt.Fprintf(&b, "\t{name: %s, tag: %s, end: %s, catalog: %t},\n", strconv.Quote(kk.name), strconv.Quote(string(kk.tag)), strconv.Quote(string(tagEnd(kk.tag))), kk.catalog)
+	}
+	b.WriteString("}\n\n")
+	k.tokens().write(&b)
 	src, err := formatGo(k.path, b.Bytes())
 	if err != nil {
 		return nil, err

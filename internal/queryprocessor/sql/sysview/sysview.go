@@ -192,7 +192,7 @@ type Server struct {
 type Reader = systemviews.Reader[*Context, []types.Value]
 
 // views holds the reader of each view.
-var views = systemviews.NewTable[*Context, types.Value](handlers{})
+var views = systemviews.NewReaders[*Context, types.Value](handlers{})
 
 // Read calls yield with each row of the view v that the context c sees, as
 // its values in the order of the columns of v. It stops at the first error

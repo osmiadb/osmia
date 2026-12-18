@@ -17,7 +17,7 @@ import (
 // statementIdents are the identifiers that the Go code of the list of the
 // statements declares for itself, other than the constants of its enum. No
 // statement can give one of them.
-var statementIdents = []string{"Kind", "Class", "Rpc", "All", "Handlers", "NewTable", "Table"}
+var statementIdents = []string{"Kind", "Class", "Rpc", "All"}
 
 // statementNameRE matches the name of a statement: keywords in upper case,
 // separated by one space, and a table function in lower case with "()". An
@@ -202,7 +202,7 @@ func statementIdent(name string) string {
 // that no statement gives an identifier of the Go code of the list.
 func (l *statementList) checkIdents() error {
 	idents := map[string]string{}
-	for _, id := range statementIdents {
+	for _, id := range append(slices.Clone(statementIdents), l.tokens().reserved()...) {
 		idents[id] = "the Go code of the list"
 	}
 	for _, r := range l.rpcs {
@@ -217,6 +217,18 @@ func (l *statementList) checkIdents() error {
 	return nil
 }
 
+// tokens returns the Go code of the list that every list of tokens has.
+func (l *statementList) tokens() tokenTable {
+	t := tokenTable{
+		names: defaultTableNames, token: "Kind", recv: "k", item: "kind", items: "kinds",
+		entries: "kindTable", entry: "kindEntry", identName: "name", identDoc: "the name of the kind, as Name returns it",
+	}
+	for _, s := range l.statements {
+		t.idents = append(t.idents, s.ident)
+	}
+	return t
+}
+
 // goFiles returns the Go package of the list.
 func (l *statementList) goFiles() (outputs, error) {
 	var b bytes.Buffer
@@ -225,9 +237,9 @@ func (l *statementList) goFiles() (outputs, error) {
 	p(`// Package statements holds the kinds of statements of SQL, and the classes
 // that decide which RPCs send them.
 //
-// The interface Handlers has one method for each kind. The code that handles
-// the statements implements it, so that it decides how to handle each kind:
-// a type that lacks a method does not compile as one.
+// The struct Cases has one field for each kind. The code that handles the
+// statements gives a value for each field, so that it decides how to handle
+// each kind: exhaustruct fails on a literal that leaves out a kind.
 package statements
 
 import "slices"
@@ -295,26 +307,7 @@ func (c Class) Explain() bool { return classTable[c.i].explain }
 		p("\t%s = Kind{%d} // %s\n", s.ident, i+1, s.name)
 	}
 	p(")\n\n")
-	p("// Handlers is the code that handles the statements. It has one method for\n// each kind, which returns what handles the kind.\ntype Handlers[H any] interface {\n")
-	for _, s := range l.statements {
-		p("\t// %s returns what handles %s.\n\t%s(k Kind) H\n", s.ident, s.name, s.ident)
-	}
-	p("}\n\n// NewTable returns what impl gives for each kind.\nfunc NewTable[H any](impl Handlers[H]) Table[H] {\n\tt := Table[H]{h: make([]H, len(kindTable))}\n")
-	for i, s := range l.statements {
-		p("\tt.h[%d] = impl.%s(%s)\n", i+1, s.ident, s.ident)
-	}
-	p(`	return t
-}
-
-// Table holds what handles each kind.
-type Table[H any] struct {
-	h []H
-}
-
-// Of returns what handles the kind k, or the zero H for the zero Kind.
-func (t Table[H]) Of(k Kind) H { return t.h[k.i] }
-
-type kindEntry struct {
+	p(`type kindEntry struct {
 	name     string
 	class    Class
 	hasCount bool
@@ -339,7 +332,8 @@ type classEntry struct {
 		}
 		p("\t{title: %s, rpcs: []Rpc{%s}, tenantID: %t, explain: %t}, // %s\n", strconv.Quote(c.title), strings.Join(rpcs, ", "), c.tenantID, c.explain, c.name)
 	}
-	p("}\n")
+	p("}\n\n")
+	l.tokens().write(&b)
 	src, err := formatGo(l.path, b.Bytes())
 	if err != nil {
 		return nil, err

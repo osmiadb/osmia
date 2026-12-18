@@ -40,8 +40,8 @@ import (
 // its limits with the event, and with TX_TOO_LARGE when the writes would
 // grow over their limit.
 func (t *Tx) EmitAsync(id catalog.ObjectID, objectType, name, schema, object string, dst keyspace.Tenant, e logentry.StreamEvent) (Emitted, error) {
-	op := streamOp{kind: opEmitAsync, stream: id, name: name, objectType: objectType, event: e, dst: dst, schema: schema, object: object}
 	src := KeyTenant(t.Tenant())
+	op := streamOp{kind: opEmitAsync, stream: id, name: name, objectType: objectType, event: e, src: src, dst: dst, schema: schema, object: object}
 	emit := outboxEmit(&op, 0)
 	size := commitrequest.OutboxEventSize(emit.Payload)
 	g := outboxkey.OutboxGroup{Src: src, Dst: dst, Target: emit.Target}

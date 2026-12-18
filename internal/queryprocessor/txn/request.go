@@ -84,7 +84,7 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 	if failure != nil {
 		return req, failure, nil
 	}
-	req.Mutations, req.Writes = t.writes.mutations(t.writes.keys(nil, nil))
+	req.Mutations, req.Writes = t.writes.mutations(t.writes.keys(everyKey))
 	req.BitmapEdits = t.writes.bitmapEdits()
 	if t.gaveIDs {
 		req.Marks = []commitrequest.Mark{{Key: catalog.IDCounterKey(), Prefix: catalog.IDCounterPrefix(), Value: commitrequest.HighestObjectID}}
@@ -281,7 +281,7 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, 
 	}
 	req.Marks = marks
 	req.CounterRaises = survivingRaises(req.CounterRaises, marks)
-	req.Mutations, req.Writes = t.writes.mutations(t.writes.keys(nil, nil))
+	req.Mutations, req.Writes = t.writes.mutations(t.writes.keys(everyKey))
 	t.stampOnCommit(req.Mutations)
 	req.BitmapEdits = t.writes.bitmapEdits()
 	if t.record != nil {

@@ -72,6 +72,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -311,19 +312,24 @@ func (t *Tx) Projected(tableID ids.ObjectID) (bool, error) {
 }
 
 // Written calls fn with each key from lower up to upper that t wrote, in the
-// order of the keys, with whether the write deletes the key. ranged is true
-// when a delete of a range of t overlaps the range from lower up to upper:
-// fn then gets no key, as the keys of that range at the snapshot are no
-// keys that t reads.
-func (t *Tx) Written(lower, upper []byte, fn func(key []byte, deleted bool) error) (ranged bool, err error) {
+// order of the keys, with whether the write deletes the key. An upper that
+// holds none is after every key, and Written fails when it holds nil.
+// ranged is true when a delete of a range of t overlaps the range from lower
+// up to upper: fn then gets no key, as the keys of that range at the
+// snapshot are no keys that t reads.
+func (t *Tx) Written(lower []byte, upper opt.Val[[]byte], fn func(key []byte, deleted bool) error) (ranged bool, err error) {
+	s, err := spanOf(lower, upper)
+	if err != nil {
+		return false, err
+	}
 	for _, d := range t.writes.deletes {
 		for _, r := range d.ranges {
-			if bytes.Compare(r.Lower, upper) < 0 && bytes.Compare(lower, r.Upper) < 0 {
+			if r.Overlaps(s) {
 				return true, nil
 			}
 		}
 	}
-	for _, k := range t.writes.keys(lower, upper) {
+	for _, k := range t.writes.keys(s) {
 		if err := fn([]byte(k), t.writes.writes[k].deleted); err != nil {
 			return false, err
 		}
@@ -402,6 +408,9 @@ func (t *Tx) Statement(step int) *account.Statement {
 	return t.acct.Statement()
 }
 
+// Account returns the account of t. It changes nothing of t.
+func (t *Tx) Account() *account.Transaction { return t.acct }
+
 // Reads returns the reads of t that decide its conflicts, in the order of
 // the reads. The caller does not change them.
 func (t *Tx) Reads() []Read { return t.reads.reads }
@@ -409,7 +418,7 @@ func (t *Tx) Reads() []Read { return t.reads.reads }
 // Writes returns the writes of t, as the mutations of its entry, in the
 // order of the keys.
 func (t *Tx) Writes() []logentry.Mutation {
-	mutations, _ := t.writes.mutations(t.writes.keys(nil, nil))
+	mutations, _ := t.writes.mutations(t.writes.keys(everyKey))
 	return mutations
 }
 
@@ -538,7 +547,7 @@ func (t *Tx) catalogBytes(s State, v *catalog.Version) (before, after int64, err
 	}
 	after = before
 	span := keyspace.DescriptorSpan()
-	for _, k := range t.writes.keys(span.Start, span.End) {
+	for _, k := range t.writes.keys(keyspaceSpan(span)) {
 		old, found, err := s.Get([]byte(k))
 		if err != nil {
 			return 0, 0, err
@@ -575,7 +584,7 @@ func (t *Tx) TenantTypes() (int, error) {
 func (t *Tx) tenantTypesDelta(s State) (int, error) {
 	span := keyspace.DescriptorSpan()
 	delta := 0
-	for _, k := range t.writes.keys(span.Start, span.End) {
+	for _, k := range t.writes.keys(keyspaceSpan(span)) {
 		old, found, err := s.Get([]byte(k))
 		if err != nil {
 			return 0, err
@@ -634,7 +643,7 @@ func (o writesOver) Get(key []byte) ([]byte, bool, error) {
 		return merged, true, nil
 	}
 	if w, ok := o.t.writes.get(key); ok {
-		return w.value, !w.deleted, nil
+		return bytes.Clone(w.value), !w.deleted, nil
 	}
 	if o.t.writes.dropped(key) {
 		return nil, false, nil
@@ -915,7 +924,7 @@ func (o writesOver) ScanReverse(state reverseScanner, lower, upper []byte, fn fu
 	t := o.t
 	// pending holds the keys of the range that t wrote or bitmap-edited, in
 	// ascending order; we consume it from the end for reverse key order.
-	pending := t.writes.overlayKeys(lower, upper)
+	pending := t.writes.overlayKeys(scanSpan(lower, upper))
 	written := func(limit []byte) error {
 		for len(pending) > 0 {
 			p := pending[len(pending)-1]
@@ -954,7 +963,7 @@ func (o writesOver) ScanReverse(state reverseScanner, lower, upper []byte, fn fu
 // the value in the state when t did not delete a range that holds the key.
 func (o writesOver) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
 	t := o.t
-	pending := t.writes.overlayKeys(lower, upper)
+	pending := t.writes.overlayKeys(scanSpan(lower, upper))
 	written := func(limit []byte) error {
 		for len(pending) > 0 && (limit == nil || pending[0].key < string(limit)) {
 			p := pending[0]
@@ -1052,9 +1061,10 @@ type Rows interface {
 // statements replaced, from the From of rows, or none for a row that a
 // statement of t inserted.
 func (t *Tx) PutRow(key, value []byte, rows Rows) {
-	if t.writes.set(key, write{value: value, rows: rows, origin: t.writes.origin(rows.From())}) == nil {
-		t.wrote(logentry.TablePut{Key: key})
+	if t.writes.set(key, write{value: value, rows: rows, origin: t.writes.origin(rows.From())}) != nil {
+		return
 	}
+	t.wrote(logentry.TablePut{Key: key})
 	for id := range t.truncated {
 		if span := tablekey.TableRowGroupSpan(id); bytes.Compare(key, span.Start) >= 0 && bytes.Compare(key, span.End) < 0 {
 			delete(t.truncated, id)
@@ -1335,6 +1345,9 @@ func (t *Tx) Recount() error {
 		writes += int64(len(t.record.Key) + markSize(*t.record))
 	}
 	writes += t.streamBytes
+	for _, d := range t.writes.deletes {
+		writes += rangesSize(d.ranges)
+	}
 	for _, u := range t.counterOrder {
 		writes += int64(len(u.mark.Key) + counterSize(u.mark))
 	}

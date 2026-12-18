@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 )
 
@@ -64,7 +65,7 @@ func (mv *MultiView) Projected(tableID ids.ObjectID) (bool, error) {
 }
 
 // Written calls fn with no key: a MultiView writes nothing.
-func (mv *MultiView) Written([]byte, []byte, func([]byte, bool) error) (bool, error) {
+func (mv *MultiView) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
 	return false, nil
 }
 

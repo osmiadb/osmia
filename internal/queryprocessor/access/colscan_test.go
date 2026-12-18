@@ -904,7 +904,9 @@ func TestAColumnarScanAfterADeleteOfARangeGivesTheNewTenants(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		tx.DeleteRange(span.Start, span.End)
+		if err := tx.DeleteRange(span.Start, span.End); err != nil {
+			t.Fatal(err)
+		}
 		w.apply(tx, tx.Statement(0), access.Change{New: w.encode(dRow)})
 	}
 	rng := access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}

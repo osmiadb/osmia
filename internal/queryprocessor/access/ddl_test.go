@@ -161,8 +161,9 @@ type rangeRecorder struct {
 	deleted []keyspace.Span
 }
 
-func (r *rangeRecorder) DeleteRange(lower, upper []byte) {
+func (r *rangeRecorder) DeleteRange(lower, upper []byte) error {
 	r.deleted = append(r.deleted, keyspace.Span{Start: lower, End: upper})
+	return nil
 }
 
 // TRUNCATE TABLE ... FOR TENANT and PURGE TENANT remove the entries of the

@@ -184,7 +184,7 @@ func (m *bitmapMemTxn) Delete(key []byte) {
 func (m *bitmapMemTxn) PutRow(key, value []byte, _ txn.Rows) { m.Put(key, value) }
 func (m *bitmapMemTxn) DeleteRow(key []byte, _ txn.Rows)     { m.Delete(key) }
 
-func (m *bitmapMemTxn) DeleteRange(lower, upper []byte) {
+func (m *bitmapMemTxn) DeleteRange(lower, upper []byte) error {
 	m.sorted = nil
 	for k := range m.keys {
 		if k >= string(lower) && (upper == nil || k < string(upper)) {
@@ -196,6 +196,7 @@ func (m *bitmapMemTxn) DeleteRange(lower, upper []byte) {
 			delete(m.counters, k)
 		}
 	}
+	return nil
 }
 
 func (m *bitmapMemTxn) Wrote(key []byte) bool                { return m.puts[string(key)] > 0 }
@@ -512,7 +513,9 @@ func TestAnUnindexedTableGivesEachRowARowID(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, s := range spans {
-			m.DeleteRange(s.Start, s.End)
+			if err := m.DeleteRange(s.Start, s.End); err != nil {
+				t.Fatal(err)
+			}
 		}
 		wantIDs("after PURGE TENANT", nil)
 		if len(m.counters) != 0 {

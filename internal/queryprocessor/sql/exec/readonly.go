@@ -99,7 +99,7 @@ func (r *ReadOnly) PutRow([]byte, []byte, txn.Rows) { r.wrote() }
 func (r *ReadOnly) DeleteRow([]byte, txn.Rows) { r.wrote() }
 
 // DeleteRange does not write, as Put does not.
-func (r *ReadOnly) DeleteRange([]byte, []byte) { r.wrote() }
+func (r *ReadOnly) DeleteRange([]byte, []byte) error { return r.refuse() }
 
 // DeleteRanges does not write, as Put does not.
 func (r *ReadOnly) DeleteRanges(txn.Ranges) error { return r.refuse() }

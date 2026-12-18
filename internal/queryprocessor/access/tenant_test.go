@@ -233,7 +233,7 @@ func (m *memTxn) Put(key, value []byte)                          { m.keys[string
 func (m *memTxn) Delete(key []byte)                              { delete(m.keys, string(key)) }
 func (m *memTxn) PutRow(key, value []byte, _ txn.Rows)           { m.Put(key, value) }
 func (m *memTxn) DeleteRow(key []byte, _ txn.Rows)               { m.Delete(key) }
-func (m *memTxn) DeleteRange(_, _ []byte)                        {}
+func (m *memTxn) DeleteRange(_, _ []byte) error                  { return nil }
 func (m *memTxn) Wrote([]byte) bool                              { return false }
 func (m *memTxn) Lookup(key []byte) ([]byte, bool, error)        { return m.get(key) }
 func (m *memTxn) Require(_ txn.Precondition)                     {}

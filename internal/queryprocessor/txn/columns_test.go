@@ -472,7 +472,7 @@ func TestACommitAfterANewLinkOnATruncatedTableConflicts(t *testing.T) {
 		tx.UseTable(7, "public", "t")
 		tx.Truncated(def, tenant.Key{})
 		rows := tablekey.TableRowGroupSpan(7)
-		tx.DeleteRange(rows.Start, rows.End)
+		deleteRange(t, tx, rows.Start, rows.End)
 		if again {
 			tx.Statement(1)
 			tx.PutRow(append(slices.Clone(rows.Start), 1), []byte("v"), fromRows{def: def})

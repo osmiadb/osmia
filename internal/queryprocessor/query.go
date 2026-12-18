@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -347,7 +348,7 @@ func (q *queryRead) Projected(tableID ids.ObjectID) (bool, error) {
 }
 
 // Written calls fn with no key: a query writes nothing.
-func (q *queryRead) Written([]byte, []byte, func([]byte, bool) error) (bool, error) {
+func (q *queryRead) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
 	return false, nil
 }
 

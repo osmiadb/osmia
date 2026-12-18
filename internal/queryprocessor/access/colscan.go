@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -75,7 +76,7 @@ type Columnar interface {
 	ColumnarView(tableID ids.ObjectID, kt keyspace.Tenant) (txn.ColumnarView, error)
 	// Written calls fn with each key from lower up to upper that the
 	// transaction wrote, as txn.Tx.Written does.
-	Written(lower, upper []byte, fn func(key []byte, deleted bool) error) (ranged bool, err error)
+	Written(lower []byte, upper opt.Val[[]byte], fn func(key []byte, deleted bool) error) (ranged bool, err error)
 	// Projected reports whether the projection of the state holds a file of
 	// the table tableID.
 	Projected(tableID ids.ObjectID) (bool, error)
@@ -421,7 +422,7 @@ func (c *colScan) tenantsOf(s keyspace.Span) (tenants []keyspace.Tenant, kv bool
 	if err != nil {
 		return nil, false, err
 	}
-	ranged, err := c.col.Written(all.Start, all.End, func(key []byte, deleted bool) error {
+	ranged, err := c.col.Written(all.Start, opt.Some(all.End), func(key []byte, deleted bool) error {
 		if deleted {
 			return nil
 		}
@@ -491,7 +492,7 @@ func (c *colScan) openTenant(kt keyspace.Tenant) (*colTenant, error) {
 	if err != nil {
 		return nil, err
 	}
-	ranged, err := c.col.Written(span.Start, span.End, func(key []byte, deleted bool) error {
+	ranged, err := c.col.Written(span.Start, opt.Some(span.End), func(key []byte, deleted bool) error {
 		if ct.dirty == nil {
 			ct.dirty = map[string]bool{}
 		}

@@ -168,7 +168,9 @@ func (l *Logger) handle(ctx context.Context, level slog.Level, msg string, attrs
 // error of the write. The caller holds mu.
 func (l *Logger) emit(ctx context.Context, level slog.Level, msg string, attrs []slog.Attr) error {
 	if id, ok := TraceID(ctx); ok && !hasKey(attrs, keyTraceID) {
-		attrs = append(attrs, slog.String(keyTraceID, id))
+		// The caller owns the array of attrs, whose room past its length
+		// the append must not write.
+		attrs = append(attrs[:len(attrs):len(attrs)], slog.String(keyTraceID, id))
 	}
 	rec := slog.NewRecord(l.now(), level, msg, 0)
 	rec.AddAttrs(attrs...)

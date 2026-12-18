@@ -49,7 +49,7 @@ func TestAScanReadsTheWritesOfTheTransactionInItsRange(t *testing.T) {
 		case op < 16:
 			lower := key()
 			upper := fmt.Appendf(nil, "%s~", lower[:len(lower)-1-rng.IntN(2)])
-			tx.DeleteRange(lower, upper)
+			deleteRange(t, tx, lower, upper)
 			for _, m := range []map[string][]byte{seen, written} {
 				maps.DeleteFunc(m, func(k string, _ []byte) bool { return k >= string(lower) && k < string(upper) })
 			}

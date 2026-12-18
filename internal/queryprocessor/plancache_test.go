@@ -263,6 +263,30 @@ func TestTheCacheKeepsNoPlanOfACatalogThatTheTransactionWroteNorOfALongStatement
 	}
 }
 
+// A statement that the cache keeps binds with no reads of the transaction:
+// a hit binds nothing, so a miss that read the catalog through the
+// transaction would read other keys than the hit. DDL binds with them.
+func TestAStatementThatTheCacheKeepsBindsWithNoReads(t *testing.T) {
+	l := newEnv(t, true).start(t, &fixedClock{t0})
+	batch(t, l, step("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
+	for _, c := range []struct {
+		sql   string
+		reads bool
+	}{
+		{"SELECT id FROM t", false},
+		{"INSERT INTO t (id) VALUES (1)", false},
+		{"CREATE TABLE u (id INT64, PRIMARY KEY (id))", true},
+	} {
+		parsed, err := syntax.Parse(c.sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := bindCatalog(begin(t, l), parsed).Reads != nil; got != c.reads {
+			t.Errorf("%s binds with the reads of the transaction %t, want %t", c.sql, got, c.reads)
+		}
+	}
+}
+
 // A batch that runs again on the catalog version of its run before takes
 // the plan of each step from that run, without a lookup in the cache.
 func TestABatchThatRunsAgainOnTheSameCatalogReusesItsPlans(t *testing.T) {

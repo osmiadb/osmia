@@ -34,7 +34,7 @@ func (w *writeCounter) Put(_, _ []byte)                { w.puts++ }
 func (w *writeCounter) Delete([]byte)                  { w.deletes++ }
 func (w *writeCounter) PutRow(_, _ []byte, _ txn.Rows) { w.puts++ }
 func (w *writeCounter) DeleteRow(_ []byte, _ txn.Rows) { w.deletes++ }
-func (w *writeCounter) DeleteRange(_, _ []byte)        {}
+func (w *writeCounter) DeleteRange(_, _ []byte) error  { return nil }
 func (w *writeCounter) Wrote([]byte) bool              { return false }
 
 func (w *writeCounter) Lookup(key []byte) ([]byte, bool, error)        { return w.Get(nil, key) }

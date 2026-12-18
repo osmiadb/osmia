@@ -801,7 +801,7 @@ func (it *Interactive) writeRecord() error {
 	if err != nil {
 		return err
 	}
-	txAcct := it.tx.Statement(-1).Transaction()
+	txAcct := it.tx.Account()
 	accounted := len(response)
 	completed := func() ([]byte, error) {
 		return finalizeRecordResponse(txAcct, k.record, k.fence, &accounted, &k.size, k.Response)

@@ -73,7 +73,7 @@ func (s *state) Put(key, value []byte)                          { s.keys[string(
 func (s *state) Delete(key []byte)                              { delete(s.keys, string(key)) }
 func (s *state) PutRow(key, value []byte, _ txn.Rows)           { s.Put(key, value) }
 func (s *state) DeleteRow(key []byte, _ txn.Rows)               { s.Delete(key) }
-func (s *state) DeleteRange(_, _ []byte)                        {}
+func (s *state) DeleteRange(_, _ []byte) error                  { return nil }
 func (s *state) Wrote([]byte) bool                              { return false }
 func (s *state) Lookup(key []byte) ([]byte, bool, error)        { return s.get(key) }
 func (s *state) Require(txn.Precondition)                       {}

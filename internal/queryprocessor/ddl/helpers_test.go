@@ -94,7 +94,7 @@ func (m *memTxn) commit(t *testing.T, at time.Time) {
 	}
 	m.stamps = nil
 }
-func (m *memTxn) DeleteRange(_, _ []byte)                 {}
+func (m *memTxn) DeleteRange(_, _ []byte) error           { return nil }
 func (m *memTxn) CatalogBytes() (int64, error)            { return catalog.Scan(m.scan).Bytes() }
 func (m *memTxn) TenantTypes() (int, error)               { return catalog.Scan(m.scan).TenantTypes() }
 func (m *memTxn) Lookup(key []byte) ([]byte, bool, error) { return m.get(key) }

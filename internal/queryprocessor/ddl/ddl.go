@@ -61,8 +61,9 @@ type Txn interface {
 	// snapshot, and the keys that the transaction wrote before the call.
 	// lower is in the range, and upper is not. lower is before upper. The
 	// transaction keeps lower and upper, so the caller does not change them
-	// after the call.
-	DeleteRange(lower, upper []byte)
+	// after the call. It fails with TX_TOO_LARGE when the writes of the
+	// transaction would grow over their limit.
+	DeleteRange(lower, upper []byte) error
 	// CatalogBytes returns the size of the catalog as the transaction reads
 	// it: the sum of the sizes of the encoded definitions of its objects. It
 	// adds nothing to the reads of the transaction.
@@ -80,10 +81,13 @@ func unnamed(tx Txn) catalog.Get {
 }
 
 // deleteSpans removes the keys of each span of spans.
-func deleteSpans(tx Txn, spans []keyspace.Span) {
+func deleteSpans(tx Txn, spans []keyspace.Span) error {
 	for _, span := range spans {
-		tx.DeleteRange(span.Start, span.End)
+		if err := tx.DeleteRange(span.Start, span.End); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // CreateType writes the definition of the new nominal type nt and its name

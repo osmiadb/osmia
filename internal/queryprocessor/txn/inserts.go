@@ -1,7 +1,6 @@
 package txn
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -137,13 +136,13 @@ func (t *Tx) RaiseOnCommit(m commitrequest.Mark, limit, n uint64) error {
 // ranges of the deletes deletes: the entry deletes the counter, so the
 // commit does not raise it. A delete of PURGE TENANT deletes the counters of
 // its tenant, and a TRUNCATE TABLE deletes no counter.
-func (t *Tx) dropFloors(deletes []logentry.TableDeleteRange) {
+func (t *Tx) dropFloors(deletes []KeySpan) {
 	for _, u := range t.counterOrder {
 		if u.floor == 0 {
 			continue
 		}
 		for _, d := range deletes {
-			if bytes.Compare(d.Lower, u.mark.Key) <= 0 && (d.Upper == nil || bytes.Compare(u.mark.Key, d.Upper) < 0) {
+			if d.Contains(u.mark.Key) {
 				u.floor = 0
 				break
 			}

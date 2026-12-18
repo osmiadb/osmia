@@ -154,7 +154,7 @@ func TestBuildAgainBuildsTheWritesOfTheRowsWithTheNewCatalog(t *testing.T) {
 			tx.PutRow(fmt.Appendf(nil, "\x7fr1#%d", before), fmt.Appendf(nil, "columns=%d", before), rows)
 			tx.DeleteRow(fmt.Appendf(nil, "\x7fr2#%d", before), rows)
 			tx.Put([]byte("\x7fplain"), []byte("v"))
-			tx.DeleteRange([]byte("\x7fq"), []byte("\x7fr"))
+			deleteRange(t, tx, []byte("\x7fq"), []byte("\x7fr"))
 			req, failure, err := tx.Request()
 			if err != nil || failure != nil {
 				t.Fatalf("Request: %v, %v", failure, err)

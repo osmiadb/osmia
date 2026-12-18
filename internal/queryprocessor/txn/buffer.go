@@ -15,7 +15,8 @@ import (
 // that the transaction put there, or its delete, and the ranges of the keys
 // that the transaction deleted. A write of a row keeps the table of the row
 // too, and a delete of ranges that depend on the catalog keeps what builds
-// them. The account of the transaction counts the last write at each key.
+// them. The account of the transaction counts the last write at each key,
+// and the bounds of each range that the transaction deleted.
 type buffer struct {
 	acct   *account.Transaction
 	writes map[string]write
@@ -110,7 +111,7 @@ func (b *buffer) set(key []byte, w write) error {
 	}
 	if _, hadBM := b.bitmaps[k]; hadBM {
 		delete(b.bitmaps, k)
-		b.bitmapOrder.remove(k, append([]byte(k), 0))
+		b.bitmapOrder.remove(pointSpan(key))
 		b.acct.UnwriteOfSize(key, bitmap.ChunkBitmapEncodedBytes)
 	}
 	if !ok {
@@ -180,16 +181,16 @@ func (b *buffer) bitmap(key []byte) (*bitmapEdit, bool) {
 	return e, ok
 }
 
-// bitmapKeys returns the buffered bitmap chunk keys from lower up to upper, in order.
-func (b *buffer) bitmapKeys(lower, upper []byte) []string {
-	return b.bitmapOrder.span(string(lower), upper)
+// bitmapKeys returns the buffered bitmap chunk keys of s, in order.
+func (b *buffer) bitmapKeys(s KeySpan) []string {
+	return b.bitmapOrder.span(s)
 }
 
 // overlayKeys returns the sorted union of keys in b.writes and b.bitmaps in
-// [lower, upper). Since writes and bitmaps are disjoint, each key appears once.
-func (b *buffer) overlayKeys(lower, upper []byte) []pendingOverlay {
-	ws := b.keys(lower, upper)
-	bs := b.bitmapKeys(lower, upper)
+// s. Since writes and bitmaps are disjoint, each key appears once.
+func (b *buffer) overlayKeys(s KeySpan) []pendingOverlay {
+	ws := b.keys(s)
+	bs := b.bitmapKeys(s)
 	if len(ws) == 0 && len(bs) == 0 {
 		return nil
 	}
@@ -214,7 +215,7 @@ func (b *buffer) overlayKeys(lower, upper []byte) []pendingOverlay {
 
 // bitmapEdits returns all buffered bitmap edits sorted by chunk key.
 func (b *buffer) bitmapEdits() []commitrequest.BitmapEdit {
-	keys := b.bitmapKeys(nil, nil)
+	keys := b.bitmapKeys(everyKey)
 	if len(keys) == 0 {
 		return nil
 	}
@@ -242,11 +243,10 @@ func (b *buffer) empty() bool {
 	return len(b.writes) == 0 && len(b.deletes) == 0 && len(b.bitmaps) == 0
 }
 
-// keys returns the keys from lower up to upper that the transaction wrote,
-// in order. A nil upper is after every key. The caller owns the slice: later
-// writes do not change it.
-func (b *buffer) keys(lower, upper []byte) []string {
-	return b.order.span(string(lower), upper)
+// keys returns the keys of s that the transaction wrote, in order. The
+// caller owns the slice: later writes do not change it.
+func (b *buffer) keys(s KeySpan) []string {
+	return b.order.span(s)
 }
 
 // mutations returns the writes as the mutations of an entry: a
@@ -268,8 +268,8 @@ func (b *buffer) mutations(keys []string) ([]logentry.Mutation, []commitrequest.
 	written := make([]commitrequest.Range, 0, n)
 	for _, d := range b.deletes {
 		for _, r := range d.ranges {
-			mutations = append(mutations, r)
-			written = append(written, commitrequest.Range{Lower: r.Lower, Upper: r.Upper})
+			mutations = append(mutations, r.deleteRange())
+			written = append(written, r.writtenRange())
 		}
 	}
 	for _, k := range keys {
@@ -327,23 +327,21 @@ func (o *keyOrder) merge() {
 	o.recent = o.recent[:0]
 }
 
-// bounds returns the indexes of keys, which are in order, from lower up to
-// upper: keys[i:j]. A nil upper is after every key.
-func bounds(keys []string, lower string, upper []byte) (i, j int) {
-	i, _ = slices.BinarySearch(keys, lower)
+// bounds returns the indexes of keys, which are in order, in s: keys[i:j].
+func bounds(keys []string, s KeySpan) (i, j int) {
+	i, _ = slices.BinarySearch(keys, string(s.lower))
 	j = len(keys)
-	if upper != nil {
+	if upper, ok := s.Upper(); ok {
 		j, _ = slices.BinarySearch(keys, string(upper))
 	}
 	return i, max(i, j)
 }
 
-// span returns a new slice of the keys from lower up to upper, in order. A
-// nil upper is after every key.
-func (o *keyOrder) span(lower string, upper []byte) []string {
-	i, j := bounds(o.base, lower, upper)
+// span returns a new slice of the keys of s, in order.
+func (o *keyOrder) span(s KeySpan) []string {
+	i, j := bounds(o.base, s)
 	a := o.base[i:j]
-	i, j = bounds(o.recent, lower, upper)
+	i, j = bounds(o.recent, s)
 	b := o.recent[i:j]
 	if len(a)+len(b) == 0 {
 		return nil
@@ -360,10 +358,10 @@ func (o *keyOrder) span(lower string, upper []byte) []string {
 	return append(keys, b...)
 }
 
-// remove removes the keys from lower up to upper.
-func (o *keyOrder) remove(lower string, upper []byte) {
-	i, j := bounds(o.base, lower, upper)
+// remove removes the keys of s.
+func (o *keyOrder) remove(s KeySpan) {
+	i, j := bounds(o.base, s)
 	o.base = slices.Delete(o.base, i, j)
-	i, j = bounds(o.recent, lower, upper)
+	i, j = bounds(o.recent, s)
 	o.recent = slices.Delete(o.recent, i, j)
 }

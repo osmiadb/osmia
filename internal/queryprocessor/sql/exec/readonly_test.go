@@ -22,7 +22,7 @@ func TestReadOnlyKeepsTheErrorOfEachWrite(t *testing.T) {
 		"Delete":      func(r *ReadOnly) (bool, error) { r.Delete(nil); return true, nil },
 		"PutRow":      func(r *ReadOnly) (bool, error) { r.PutRow(nil, nil, nil); return true, nil },
 		"DeleteRow":   func(r *ReadOnly) (bool, error) { r.DeleteRow(nil, nil); return true, nil },
-		"DeleteRange": func(r *ReadOnly) (bool, error) { r.DeleteRange(nil, nil); return true, nil },
+		"DeleteRange": func(r *ReadOnly) (bool, error) { return true, r.DeleteRange(nil, nil) },
 		"DeleteRanges": func(r *ReadOnly) (bool, error) {
 			return true, r.DeleteRanges(nil)
 		},

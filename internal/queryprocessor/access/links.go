@@ -61,7 +61,6 @@ type Checks struct {
 	removed      []removedKey
 	// tableNamed and gone hold keys so that a statement checks each row once.
 	tableNamed, gone map[string]bool
-	sources          linkSources
 }
 
 // tableTargetCheck is the check of the target row referenced by a table-level
@@ -442,7 +441,7 @@ func (c *Checks) Finish(tx Txn, acct *account.Statement) error {
 		}
 	}
 	for _, r := range c.removed {
-		if err := c.sources.checkTaken(tx, acct, r, nil); err != nil {
+		if err := checkTaken(tx, acct, r, nil); err != nil {
 			return err
 		}
 	}
@@ -455,7 +454,7 @@ func (c *Checks) Finish(tx Txn, acct *account.Statement) error {
 // change that ApplyRow checks, skip is the old row of the change, the one
 // row that holds the key: the check reads no holder of the key then, and a
 // row of the link whose key is skip.key is out of it.
-func (s *linkSources) checkTaken(tx Txn, acct *account.Statement, r removedKey, skip *Row) error {
+func checkTaken(tx Txn, acct *account.Statement, r removedKey, skip *Row) error {
 	if skip == nil {
 		k := catalog.Key{Kind: catalog.PrimaryKeyKind}
 		if r.unique != 0 {
@@ -471,7 +470,7 @@ func (s *linkSources) checkTaken(tx Txn, acct *account.Statement, r removedKey, 
 		if in.Link.TargetUnique != r.unique {
 			continue
 		}
-		if err := s.checkNoTableLink(tx, acct, r, in, skip); err != nil {
+		if err := checkNoTableLink(tx, acct, r, in, skip); err != nil {
 			return err
 		}
 	}
@@ -489,7 +488,6 @@ func checkTakenNow(tx Txn, acct *account.Statement, t Table, ch Change) error {
 	if err != nil {
 		return err
 	}
-	var s linkSources
 	for _, r := range taken {
 		for i := range t.Links.TableIncoming {
 			in := &t.Links.TableIncoming[i]
@@ -500,7 +498,7 @@ func checkTakenNow(tx Txn, acct *account.Statement, t Table, ch Change) error {
 				return tableLinkedRow(t.Name, *in)
 			}
 		}
-		if err := s.checkTaken(tx, acct, r, ch.Old); err != nil {
+		if err := checkTaken(tx, acct, r, ch.Old); err != nil {
 			return err
 		}
 	}
@@ -518,41 +516,6 @@ func pointsTo(row []types.Value, in *catalog.TableIncoming, r removedKey) bool {
 	return true
 }
 
-// linkSources holds the sources of the reads of the rows that point to the
-// keys that one statement takes away, so that the reads of all its rows have
-// one source for each read name of each link, and their number does not grow
-// with the rows. The zero linkSources is empty.
-type linkSources struct {
-	m map[linkSourceKey]*tableIncomingSource
-}
-
-// linkSourceKey names a source of linkSources: the link in, and the read of
-// its check: the range of a prefix of the primary key of the child when
-// prefix, and otherwise the read by the column at the position pos of the
-// child, of the primary key when pk and of its index otherwise.
-type linkSourceKey struct {
-	in     *catalog.TableIncoming
-	prefix bool
-	pos    int
-	pk     bool
-}
-
-// source returns the source of k, which it makes at the first call.
-func (s *linkSources) source(k linkSourceKey) *tableIncomingSource {
-	if src, found := s.m[k]; found {
-		return src
-	}
-	if s.m == nil {
-		s.m = map[linkSourceKey]*tableIncomingSource{}
-	}
-	src := &tableIncomingSource{name: k.in.PKPrefixReadName()}
-	if !k.prefix {
-		src.name = k.in.ColumnReadName(k.pos, k.pk)
-	}
-	s.m[k] = src
-	return src
-}
-
 // checkNoTableLink fails with DEPENDENTS_EXIST when any row of child table in
 // points to the parent primary key removed by r.
 //
@@ -567,7 +530,7 @@ func (s *linkSources) source(k linkSourceKey) *tableIncomingSource {
 // that single row; else it intersects forward 0x00 bitmap chunks across the
 // other constituent columns in key_name order. The row whose key is the key
 // of skip, when skip is a row of the child, does not count.
-func (s *linkSources) checkNoTableLink(tx Txn, acct *account.Statement, r removedKey, in *catalog.TableIncoming, skip *Row) error {
+func checkNoTableLink(tx Txn, acct *account.Statement, r removedKey, in *catalog.TableIncoming, skip *Row) error {
 	def := in.Def
 	if skip != nil && def.ID != r.t.Def.ID {
 		skip = nil
@@ -589,7 +552,7 @@ func (s *linkSources) checkNoTableLink(tx Txn, acct *account.Statement, r remove
 		if err != nil {
 			return err
 		}
-		src := s.source(linkSourceKey{in: in, prefix: true})
+		src := tableIncomingSource{in: in, prefix: true}
 		err = tx.Scan(src, span.Start, span.End, func(key, _ []byte) error {
 			if err := acct.Pass(len(key)); err != nil {
 				return err
@@ -613,7 +576,7 @@ func (s *linkSources) checkNoTableLink(tx Txn, acct *account.Statement, r remove
 			if err != nil {
 				return err
 			}
-			src := s.source(linkSourceKey{in: in, pos: in.Columns[idx], pk: true})
+			src := tableIncomingSource{in: in, pos: in.Columns[idx], pk: true}
 			val, found, err := tx.Get(src, pkKey)
 			if err != nil {
 				return err
@@ -665,7 +628,7 @@ func (s *linkSources) checkNoTableLink(tx Txn, acct *account.Statement, r remove
 		if err != nil {
 			return err
 		}
-		src := s.source(linkSourceKey{in: in, pos: c.colPos})
+		src := tableIncomingSource{in: in, pos: c.colPos}
 		err = tx.Scan(src, span.Start, span.End, func(key, _ []byte) error {
 			if err := acct.Pass(len(key)); err != nil {
 				return err
@@ -696,7 +659,7 @@ func (s *linkSources) checkNoTableLink(tx Txn, acct *account.Statement, r remove
 			return err
 		}
 		cur := newTrackedBitmap(scope)
-		src := s.source(linkSourceKey{in: in, pos: c.colPos})
+		src := tableIncomingSource{in: in, pos: c.colPos}
 		err = tx.Scan(src, span.Start, span.End, func(key, value []byte) error {
 			if err := acct.Pass(len(key) + len(value)); err != nil {
 				return err
@@ -759,13 +722,26 @@ func linkPrefixSpan(def *catalog.Table, kt keyspace.Tenant, r removedKey, in *ca
 	return tablekey.TableRowValuesSpan(def.ID, kt, kvs)
 }
 
-// tableIncomingSource is a comparable catalog.ReadSource for an incoming table LINK
-// check read.
+// tableIncomingSource is the source of a read of the check of the incoming
+// table LINK in: the range of a prefix of the primary key of the child when
+// prefix, and otherwise the read by the column at the position pos of the
+// child, of the primary key when pk and of its index otherwise. It is a
+// comparable value, so the reads of the checks of all the rows of a
+// statement have one source for each read of each link, and the sources of
+// the transaction do not grow with the rows.
 type tableIncomingSource struct {
-	name catalog.ReadName
+	in     *catalog.TableIncoming
+	prefix bool
+	pos    int
+	pk     bool
 }
 
-func (s *tableIncomingSource) ReadName() catalog.ReadName { return s.name }
+func (s tableIncomingSource) ReadName() catalog.ReadName {
+	if s.prefix {
+		return s.in.PKPrefixReadName()
+	}
+	return s.in.ColumnReadName(s.pos, s.pk)
+}
 
 // tableReferenceViolation returns the REFERENCE_VIOLATION error of ch: all
 // constituent columns of a table-level LINK are non-NULL and match no row of

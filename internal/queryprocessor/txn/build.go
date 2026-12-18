@@ -555,7 +555,7 @@ type rowGroup struct {
 // limit: t then keeps a part of the writes, and must not commit.
 func (t *Tx) buildRows(c catalog.Reader, before func([]byte) ([]byte, bool, error), b Builder) error {
 	groups := map[catalog.ObjectID]*rowGroup{}
-	for _, k := range t.writes.keys(nil, nil) {
+	for _, k := range t.writes.keys(everyKey) {
 		w := t.writes.writes[k]
 		if w.rows == nil {
 			continue
@@ -634,15 +634,16 @@ func (b *buffer) forgetTable(id catalog.ObjectID, changes []RowChange) {
 		delete(b.writes, k)
 	}
 	for _, span := range []keyspace.Span{tablekey.IndexEntryGroupSpan(id), tablekey.UniqueEntryGroupSpan(id), tablekey.RowIdMapGroupSpan(id)} {
-		for _, k := range b.keys(span.Start, span.End) {
+		s := keyspaceSpan(span)
+		for _, k := range b.keys(s) {
 			b.acct.Unwrite([]byte(k), b.writes[k].value)
 			delete(b.writes, k)
 		}
-		for _, k := range b.bitmapKeys(span.Start, span.End) {
+		for _, k := range b.bitmapKeys(s) {
 			b.acct.UnwriteOfSize([]byte(k), bitmap.ChunkBitmapEncodedBytes)
 			delete(b.bitmaps, k)
 		}
-		b.bitmapOrder.remove(string(span.Start), span.End)
+		b.bitmapOrder.remove(s)
 	}
 	b.order = keyOrder{base: slices.Sorted(maps.Keys(b.writes))}
 }

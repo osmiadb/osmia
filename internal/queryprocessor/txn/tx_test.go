@@ -181,6 +181,15 @@ func request(t *testing.T) *account.Request {
 	return account.NewRequest(t.Context(), tenant.Key{}, account.User)
 }
 
+// deleteRange deletes the keys from lower up to upper in tx, and stops the
+// test when the delete fails.
+func deleteRange(t *testing.T, tx *Tx, lower, upper []byte) {
+	t.Helper()
+	if err := tx.DeleteRange(lower, upper); err != nil {
+		t.Fatalf("DeleteRange(%q, %q): %v", lower, upper, err)
+	}
+}
+
 // recount fails the test when the account of tx counts other sizes than the
 // content of its writes and of its record of the reads.
 func recount(t *testing.T, what string, tx *Tx) {
@@ -317,8 +326,10 @@ func TestTheAccountCountsTheContentOfTheWritesAndTheReads(t *testing.T) {
 			if string(lower) >= string(upper) {
 				continue
 			}
-			tx.DeleteRange(lower, upper)
 			what = fmt.Sprintf("DeleteRange(%q, %q)", lower, upper)
+			if err := tx.DeleteRange(lower, upper); err != nil {
+				wantReason(t, what, err, reasons.TxTooLarge)
+			}
 		case 3:
 			k := key()
 			_, _, _ = tx.Get(nil, k)
@@ -406,7 +417,7 @@ func TestTheRequestHoldsTheReadsTheWritesAndTheMarks(t *testing.T) {
 			}
 			tx.Require(keyIs{key: checked, want: want})
 			tx.Put(row, []byte("v"))
-			tx.DeleteRange([]byte("\x7fa"), []byte("\x7fb"))
+			deleteRange(t, tx, []byte("\x7fa"), []byte("\x7fb"))
 			var descriptor []byte
 			if c.newObject {
 				id, err := tx.NewObjectID()
@@ -791,7 +802,7 @@ func TestScanReverseMergesBufferedWritesAndRecordsReads(t *testing.T) {
 	tx.Put([]byte("b"), []byte("22"))
 	tx.Put([]byte("c5"), []byte("35"))
 	tx.Delete([]byte("d"))
-	tx.DeleteRange([]byte("a"), []byte("b"))
+	deleteRange(t, tx, []byte("a"), []byte("b"))
 
 	var got []string
 	err := tx.ScanReverse(nil, []byte("a"), []byte("z"), func(k, v []byte) error {

@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/disk"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // errDisk is the error of an operation that faultFS fails.
@@ -20,14 +21,32 @@ var errDisk = syscall.EIO
 // fails the operation whose kind is failOp when it is the failAt-th of its
 // kind, counted from 1.
 type faultFS struct {
-	vfs.FS
+	vfstest.HookFS
 	failOp string
 	failAt int
 	counts map[string]int
 	ops    []string // each operation, with the number of bytes of a write
 }
 
-func newFaultFS() *faultFS { return &faultFS{FS: vfs.NewMem(), counts: map[string]int{}} }
+func newFaultFS(fsys vfs.FS) *faultFS {
+	f := &faultFS{counts: map[string]int{}}
+	f.HookFS = vfstest.HookFS{
+		Base: fsys,
+		OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
+			if err := f.op("create", 0); err != nil {
+				return nil, err
+			}
+			return f.file(base.Create(name))
+		},
+		OnOpen: func(base vfs.FS, name string) (vfs.File, error) {
+			if err := f.op("open", 0); err != nil {
+				return nil, err
+			}
+			return f.file(base.Open(name))
+		},
+	}
+	return f
+}
 
 func (f *faultFS) op(kind string, n int) error {
 	f.counts[kind]++
@@ -42,57 +61,40 @@ func (f *faultFS) op(kind string, n int) error {
 	return nil
 }
 
-func (f *faultFS) Create(name string) (vfs.File, error) {
-	if err := f.op("create", 0); err != nil {
-		return nil, err
-	}
-	file, err := f.FS.Create(name)
-	return &faultFile{File: file, fs: f}, err
-}
-
-func (f *faultFS) Open(name string) (vfs.File, error) {
-	if err := f.op("open", 0); err != nil {
-		return nil, err
-	}
-	file, err := f.FS.Open(name)
+// file returns file, whose writes, syncs, reads, and closes are operations
+// of f, or err when it is not nil.
+func (f *faultFS) file(file vfs.File, err error) (vfs.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &faultFile{File: file, fs: f}, nil
-}
-
-type faultFile struct {
-	vfs.File
-	fs *faultFS
-}
-
-func (f *faultFile) Write(p []byte) (int, error) {
-	if err := f.fs.op("write", len(p)); err != nil {
-		return 0, err
-	}
-	return f.File.Write(p)
-}
-
-func (f *faultFile) Sync() error {
-	if err := f.fs.op("sync", 0); err != nil {
-		return err
-	}
-	return f.File.Sync()
-}
-
-func (f *faultFile) ReadAt(p []byte, off int64) (int, error) {
-	if err := f.fs.op("read", len(p)); err != nil {
-		return 0, err
-	}
-	return f.File.ReadAt(p, off)
-}
-
-func (f *faultFile) Close() error {
-	err := f.fs.op("close", 0)
-	if cerr := f.File.Close(); err == nil {
-		err = cerr
-	}
-	return err
+	return &vfstest.HookFile{
+		Base: file,
+		OnWrite: func(base vfs.File, p []byte) (int, error) {
+			if err := f.op("write", len(p)); err != nil {
+				return 0, err
+			}
+			return base.Write(p)
+		},
+		OnSync: func(base vfs.File) error {
+			if err := f.op("sync", 0); err != nil {
+				return err
+			}
+			return base.Sync()
+		},
+		OnReadAt: func(base vfs.File, p []byte, off int64) (int, error) {
+			if err := f.op("read", len(p)); err != nil {
+				return 0, err
+			}
+			return base.ReadAt(p, off)
+		},
+		OnClose: func(base vfs.File) error {
+			err := f.op("close", 0)
+			if cerr := base.Close(); err == nil {
+				err = cerr
+			}
+			return err
+		},
+	}, nil
 }
 
 // oneGroup puts every key in one group: the first byte of the key.

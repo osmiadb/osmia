@@ -25,6 +25,7 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 const commitLogDir = "commitlog"
@@ -428,48 +429,49 @@ func TestCommitLogRecoversSH4AtEveryCrashBoundary(t *testing.T) {
 // hookSyncFS blocks the first file Sync until released so a test can queue
 // entries from multiple shards into a single group commit frame deterministically.
 type hookSyncFS struct {
-	vfs.FS
+	vfstest.HookFS
 	mu      sync.Mutex
 	armed   bool
 	blocked bool
 	release chan struct{}
 }
 
-func (h *hookSyncFS) Create(name string) (vfs.File, error) {
-	f, err := h.FS.Create(name)
-	if err != nil {
-		return nil, err
-	}
-	return &hookSyncFile{File: f, h: h, name: name}, nil
-}
-
-func (h *hookSyncFS) OpenReadWrite(name string) (vfs.File, error) {
-	f, err := h.FS.OpenReadWrite(name)
-	if err != nil {
-		return nil, err
-	}
-	return &hookSyncFile{File: f, h: h, name: name}, nil
-}
-
-type hookSyncFile struct {
-	vfs.File
-	h    *hookSyncFS
-	name string
-}
-
-func (f *hookSyncFile) Sync() error {
-	if strings.HasSuffix(strings.TrimSuffix(f.name, ".tmp"), ".wal") {
-		f.h.mu.Lock()
-		block := f.h.armed && !f.h.blocked
-		if block {
-			f.h.blocked = true
+func newHookSyncFS(fsys vfs.FS, release chan struct{}) *hookSyncFS {
+	h := &hookSyncFS{release: release}
+	wrap := func(name string, f vfs.File, err error) (vfs.File, error) {
+		if err != nil {
+			return nil, err
 		}
-		f.h.mu.Unlock()
-		if block {
-			<-f.h.release
+		if !strings.HasSuffix(strings.TrimSuffix(name, ".tmp"), ".wal") {
+			return f, nil
 		}
+		return &vfstest.HookFile{Base: f, OnSync: h.sync}, nil
 	}
-	return f.File.Sync()
+	h.HookFS = vfstest.HookFS{
+		Base: fsys,
+		OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
+			f, err := base.Create(name)
+			return wrap(name, f, err)
+		},
+		OnOpenReadWrite: func(base vfs.FS, name string) (vfs.File, error) {
+			f, err := base.OpenReadWrite(name)
+			return wrap(name, f, err)
+		},
+	}
+	return h
+}
+
+func (h *hookSyncFS) sync(base vfs.File) error {
+	h.mu.Lock()
+	block := h.armed && !h.blocked
+	if block {
+		h.blocked = true
+	}
+	h.mu.Unlock()
+	if block {
+		<-h.release
+	}
+	return base.Sync()
 }
 
 func TestCommitLogCrashCheckCatchesDropsSecondShardDefect(t *testing.T) {
@@ -482,7 +484,7 @@ func TestCommitLogCrashCheckCatchesDropsSecondShardDefect(t *testing.T) {
 		defer endSync()
 
 		rec := vfs.NewRecording(vfs.NewMem())
-		hfs := &hookSyncFS{FS: rec, release: release}
+		hfs := newHookSyncFS(rec, release)
 		cl, err := commitlog.Open(hfs, commitLogDir, commitlog.Options{})
 		if err != nil {
 			t.Fatal(err)

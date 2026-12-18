@@ -219,7 +219,7 @@ func TestALongBatchWhoseTableWasDroppedFailsWithObjectNotFound(t *testing.T) {
 // same entry again.
 func TestARunAfterAConflictWaitsForTheEntryThatItConflictedWith(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		fsys := &gatedFS{FS: vfs.NewMem()}
+		fsys := newGatedFS()
 		ex := backgroundtest.New(t, clock.Real{})
 		cl, err := commitlog.Open(fsys, "wal", commitlog.Options{Executor: ex})
 		if err != nil {

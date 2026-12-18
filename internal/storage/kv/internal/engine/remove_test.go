@@ -11,22 +11,27 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/memtable"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // removes is a vfs.FS that counts the removes of each name.
 type removes struct {
-	vfs.FS
+	vfstest.HookFS
 	mu sync.Mutex
 	n  map[string]int
 }
 
-func newRemoves(fsys vfs.FS) *removes { return &removes{FS: fsys, n: map[string]int{}} }
+func newRemoves(fsys vfs.FS) *removes {
+	r := &removes{n: map[string]int{}}
+	r.HookFS = vfstest.HookFS{Base: fsys, OnRemove: r.remove}
+	return r
+}
 
-func (r *removes) Remove(name string) error {
+func (r *removes) remove(fsys vfs.FS, name string) error {
 	r.mu.Lock()
 	r.n[path.Base(name)]++
 	r.mu.Unlock()
-	return r.FS.Remove(name)
+	return fsys.Remove(name)
 }
 
 func (r *removes) count(name string) int {

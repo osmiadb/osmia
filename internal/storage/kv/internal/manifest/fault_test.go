@@ -11,6 +11,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/disk"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // errDisk is the error of an operation that a faultFS fails.
@@ -19,14 +20,29 @@ var errDisk = syscall.EIO
 // faultFS is a vfs.FS that records each operation that reaches it, and
 // fails the operation at the index failAt of that record.
 type faultFS struct {
-	vfs.FS
+	vfstest.HookFS
 
 	mu     sync.Mutex
 	ops    []string // "kind path" of each operation, in order
 	failAt int      // the index of the operation that fails, or -1
 }
 
-func newFaultFS(fsys vfs.FS) *faultFS { return &faultFS{FS: fsys, failAt: -1} }
+func newFaultFS(fsys vfs.FS) *faultFS {
+	f := &faultFS{failAt: -1}
+	f.HookFS = vfstest.HookFS{
+		Base:      fsys,
+		OnCreate:  f.create,
+		OnOpen:    f.open,
+		OnOpenDir: f.openDir,
+		OnMkdir:   f.mkdir,
+		OnRemove:  f.remove,
+		OnRename:  f.rename,
+		OnList:    f.list,
+		OnStat:    f.stat,
+		OnLock:    f.lock,
+	}
+	return f
+}
 
 // op records the operation of the kind on the path, and returns errDisk when
 // it is the operation that fails.
@@ -62,135 +78,124 @@ func changesIn(ops []string) []string {
 	return out
 }
 
-func (f *faultFS) Create(name string) (vfs.File, error) {
+func (f *faultFS) create(base vfs.FS, name string) (vfs.File, error) {
 	if err := f.op("create", name); err != nil {
 		return nil, err
 	}
-	file, err := f.FS.Create(name)
+	file, err := base.Create(name)
 	if err != nil {
 		return nil, err
 	}
-	return &faultFile{File: file, fs: f, path: name}, nil
+	return f.file(file, name), nil
 }
 
-func (f *faultFS) Open(name string) (vfs.File, error) {
+func (f *faultFS) open(base vfs.FS, name string) (vfs.File, error) {
 	if err := f.op("open", name); err != nil {
 		return nil, err
 	}
-	file, err := f.FS.Open(name)
+	file, err := base.Open(name)
 	if err != nil {
 		return nil, err
 	}
-	return &faultFile{File: file, fs: f, path: name}, nil
+	return f.file(file, name), nil
 }
 
-func (f *faultFS) OpenDir(name string) (vfs.Dir, error) {
-	d, err := f.FS.OpenDir(name)
+func (f *faultFS) openDir(base vfs.FS, name string) (vfs.Dir, error) {
+	d, err := base.OpenDir(name)
 	if err != nil {
 		return nil, err
 	}
-	return &faultDir{Dir: d, fs: f, path: name}, nil
+	return &vfstest.HookDir{Base: d, OnSync: func(base vfs.Dir) error {
+		if err := f.op("syncdir", name); err != nil {
+			return err
+		}
+		return base.Sync()
+	}}, nil
 }
 
-func (f *faultFS) Mkdir(name string) error {
+func (f *faultFS) mkdir(base vfs.FS, name string) error {
 	if err := f.op("mkdir", name); err != nil {
 		return err
 	}
-	return f.FS.Mkdir(name)
+	return base.Mkdir(name)
 }
 
-func (f *faultFS) Remove(name string) error {
+func (f *faultFS) remove(base vfs.FS, name string) error {
 	if err := f.op("remove", name); err != nil {
 		return err
 	}
-	return f.FS.Remove(name)
+	return base.Remove(name)
 }
 
-func (f *faultFS) Rename(oldname, newname string) error {
+func (f *faultFS) rename(base vfs.FS, oldname, newname string) error {
 	if err := f.op("rename", oldname+" "+newname); err != nil {
 		return err
 	}
-	return f.FS.Rename(oldname, newname)
+	return base.Rename(oldname, newname)
 }
 
-func (f *faultFS) List(name string) ([]string, error) {
+func (f *faultFS) list(base vfs.FS, name string) ([]string, error) {
 	if err := f.op("list", name); err != nil {
 		return nil, err
 	}
-	return f.FS.List(name)
+	return base.List(name)
 }
 
-func (f *faultFS) Stat(name string) (fs.FileInfo, error) {
+func (f *faultFS) stat(base vfs.FS, name string) (fs.FileInfo, error) {
 	if err := f.op("stat", name); err != nil {
 		return nil, err
 	}
-	return f.FS.Stat(name)
+	return base.Stat(name)
 }
 
-func (f *faultFS) Lock(name string) (io.Closer, error) {
+func (f *faultFS) lock(base vfs.FS, name string) (io.Closer, error) {
 	if err := f.op("lock", name); err != nil {
 		return nil, err
 	}
-	c, err := f.FS.Lock(name)
+	c, err := base.Lock(name)
 	if err != nil {
 		return nil, err
 	}
 	return &faultLock{Closer: c, fs: f, path: name}, nil
 }
 
-type faultFile struct {
-	vfs.File
-	fs   *faultFS
-	path string
-}
-
-func (f *faultFile) Write(p []byte) (int, error) {
-	if err := f.fs.op("write", f.path); err != nil {
-		return 0, err
+// file returns file, whose writes, syncs, reads, stats, and closes are
+// operations of f on path.
+func (f *faultFS) file(file vfs.File, path string) vfs.File {
+	return &vfstest.HookFile{
+		Base: file,
+		OnWrite: func(base vfs.File, p []byte) (int, error) {
+			if err := f.op("write", path); err != nil {
+				return 0, err
+			}
+			return base.Write(p)
+		},
+		OnSync: func(base vfs.File) error {
+			if err := f.op("sync", path); err != nil {
+				return err
+			}
+			return base.Sync()
+		},
+		OnReadAt: func(base vfs.File, p []byte, off int64) (int, error) {
+			if err := f.op("read", path); err != nil {
+				return 0, err
+			}
+			return base.ReadAt(p, off)
+		},
+		OnStat: func(base vfs.File) (fs.FileInfo, error) {
+			if err := f.op("fstat", path); err != nil {
+				return nil, err
+			}
+			return base.Stat()
+		},
+		OnClose: func(base vfs.File) error {
+			err := f.op("close", path)
+			if cerr := base.Close(); err == nil {
+				err = cerr
+			}
+			return err
+		},
 	}
-	return f.File.Write(p)
-}
-
-func (f *faultFile) Sync() error {
-	if err := f.fs.op("sync", f.path); err != nil {
-		return err
-	}
-	return f.File.Sync()
-}
-
-func (f *faultFile) ReadAt(p []byte, off int64) (int, error) {
-	if err := f.fs.op("read", f.path); err != nil {
-		return 0, err
-	}
-	return f.File.ReadAt(p, off)
-}
-
-func (f *faultFile) Stat() (fs.FileInfo, error) {
-	if err := f.fs.op("fstat", f.path); err != nil {
-		return nil, err
-	}
-	return f.File.Stat()
-}
-
-func (f *faultFile) Close() error {
-	err := f.fs.op("close", f.path)
-	if cerr := f.File.Close(); err == nil {
-		err = cerr
-	}
-	return err
-}
-
-type faultDir struct {
-	vfs.Dir
-	fs   *faultFS
-	path string
-}
-
-func (d *faultDir) Sync() error {
-	if err := d.fs.op("syncdir", d.path); err != nil {
-		return err
-	}
-	return d.Dir.Sync()
 }
 
 type faultLock struct {

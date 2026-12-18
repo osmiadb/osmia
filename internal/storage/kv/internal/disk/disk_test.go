@@ -14,12 +14,13 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // faultFS is a vfs.FS on vfs.Mem that fails the operation named in fail,
 // and records each operation that reaches it.
 type faultFS struct {
-	vfs.FS
+	vfstest.HookFS
 	fail string // the operation that fails, such as "write"
 	ops  []string
 	// unsupported makes Statfs fail with errors.ErrUnsupported.
@@ -29,7 +30,81 @@ type faultFS struct {
 // errDisk is the error of a failed operation.
 var errDisk = syscall.EIO
 
-func newFaultFS() *faultFS { return &faultFS{FS: vfs.NewMem()} }
+func newFaultFS() *faultFS {
+	f := &faultFS{}
+	f.HookFS = vfstest.HookFS{
+		Base: vfs.NewMem(),
+		OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
+			if err := f.op("create"); err != nil {
+				return nil, err
+			}
+			return f.file(base.Create(name))
+		},
+		OnOpen: func(base vfs.FS, name string) (vfs.File, error) {
+			if err := f.op("open"); err != nil {
+				return nil, err
+			}
+			return f.file(base.Open(name))
+		},
+		OnOpenDir: func(base vfs.FS, name string) (vfs.Dir, error) {
+			if err := f.op("opendir"); err != nil {
+				return nil, err
+			}
+			d, err := base.OpenDir(name)
+			if err != nil {
+				return nil, err
+			}
+			return &vfstest.HookDir{Base: d, OnSync: func(base vfs.Dir) error {
+				if err := f.op("syncdir"); err != nil {
+					return err
+				}
+				return base.Sync()
+			}}, nil
+		},
+		OnMkdir: func(base vfs.FS, name string) error {
+			if err := f.op("mkdir"); err != nil {
+				return err
+			}
+			return base.Mkdir(name)
+		},
+		OnRemove: func(base vfs.FS, name string) error {
+			if err := f.op("remove"); err != nil {
+				return err
+			}
+			return base.Remove(name)
+		},
+		OnRename: func(base vfs.FS, oldname, newname string) error {
+			if err := f.op("rename"); err != nil {
+				return err
+			}
+			return base.Rename(oldname, newname)
+		},
+		OnList: func(base vfs.FS, name string) ([]string, error) {
+			if err := f.op("list"); err != nil {
+				return nil, err
+			}
+			return base.List(name)
+		},
+		// Statfs reads the space of the disk, or fails with
+		// errors.ErrUnsupported while unsupported is true.
+		OnStatfs: func(base vfs.FS, name string) (vfs.DiskSpace, error) {
+			if f.unsupported {
+				return vfs.DiskSpace{}, errors.ErrUnsupported
+			}
+			if err := f.op("statfs"); err != nil {
+				return vfs.DiskSpace{}, err
+			}
+			return base.Statfs(name)
+		},
+		OnStat: func(base vfs.FS, name string) (fs.FileInfo, error) {
+			if err := f.op("stat"); err != nil {
+				return nil, err
+			}
+			return base.Stat(name)
+		},
+	}
+	return f
+}
 
 func (f *faultFS) op(name string) error {
 	f.ops = append(f.ops, name)
@@ -39,131 +114,46 @@ func (f *faultFS) op(name string) error {
 	return nil
 }
 
-func (f *faultFS) Create(name string) (vfs.File, error) {
-	if err := f.op("create"); err != nil {
-		return nil, err
-	}
-	file, err := f.FS.Create(name)
-	return &faultFile{File: file, fs: f}, err
-}
-
-func (f *faultFS) Open(name string) (vfs.File, error) {
-	if err := f.op("open"); err != nil {
-		return nil, err
-	}
-	file, err := f.FS.Open(name)
+// file returns file, whose writes, syncs, reads, stats, and closes are
+// operations of f, or err when it is not nil.
+func (f *faultFS) file(file vfs.File, err error) (vfs.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &faultFile{File: file, fs: f}, nil
-}
-
-func (f *faultFS) OpenDir(name string) (vfs.Dir, error) {
-	if err := f.op("opendir"); err != nil {
-		return nil, err
-	}
-	d, err := f.FS.OpenDir(name)
-	return &faultDir{Dir: d, fs: f}, err
-}
-
-func (f *faultFS) Mkdir(name string) error {
-	if err := f.op("mkdir"); err != nil {
-		return err
-	}
-	return f.FS.Mkdir(name)
-}
-
-func (f *faultFS) Remove(name string) error {
-	if err := f.op("remove"); err != nil {
-		return err
-	}
-	return f.FS.Remove(name)
-}
-
-func (f *faultFS) Rename(oldname, newname string) error {
-	if err := f.op("rename"); err != nil {
-		return err
-	}
-	return f.FS.Rename(oldname, newname)
-}
-
-func (f *faultFS) List(name string) ([]string, error) {
-	if err := f.op("list"); err != nil {
-		return nil, err
-	}
-	return f.FS.List(name)
-}
-
-// Statfs reads the space of the disk, or fails with errors.ErrUnsupported
-// while unsupported is true.
-func (f *faultFS) Statfs(name string) (vfs.DiskSpace, error) {
-	if f.unsupported {
-		return vfs.DiskSpace{}, errors.ErrUnsupported
-	}
-	if err := f.op("statfs"); err != nil {
-		return vfs.DiskSpace{}, err
-	}
-	return f.FS.Statfs(name)
-}
-
-func (f *faultFS) Stat(name string) (fs.FileInfo, error) {
-	if err := f.op("stat"); err != nil {
-		return nil, err
-	}
-	return f.FS.Stat(name)
-}
-
-type faultFile struct {
-	vfs.File
-	fs *faultFS
-}
-
-func (f *faultFile) Write(p []byte) (int, error) {
-	if err := f.fs.op("write"); err != nil {
-		return 0, err
-	}
-	return f.File.Write(p)
-}
-
-func (f *faultFile) Sync() error {
-	if err := f.fs.op("sync"); err != nil {
-		return err
-	}
-	return f.File.Sync()
-}
-
-func (f *faultFile) ReadAt(p []byte, off int64) (int, error) {
-	if err := f.fs.op("read"); err != nil {
-		return 0, err
-	}
-	return f.File.ReadAt(p, off)
-}
-
-func (f *faultFile) Stat() (fs.FileInfo, error) {
-	if err := f.fs.op("fstat"); err != nil {
-		return nil, err
-	}
-	return f.File.Stat()
-}
-
-func (f *faultFile) Close() error {
-	err := f.fs.op("close")
-	if cerr := f.File.Close(); err == nil {
-		err = cerr
-	}
-	return err
-}
-
-type faultDir struct {
-	vfs.Dir
-	fs *faultFS
-}
-
-func (d *faultDir) Sync() error {
-	if err := d.fs.op("syncdir"); err != nil {
-		return err
-	}
-	return d.Dir.Sync()
+	return &vfstest.HookFile{
+		Base: file,
+		OnWrite: func(base vfs.File, p []byte) (int, error) {
+			if err := f.op("write"); err != nil {
+				return 0, err
+			}
+			return base.Write(p)
+		},
+		OnSync: func(base vfs.File) error {
+			if err := f.op("sync"); err != nil {
+				return err
+			}
+			return base.Sync()
+		},
+		OnReadAt: func(base vfs.File, p []byte, off int64) (int, error) {
+			if err := f.op("read"); err != nil {
+				return 0, err
+			}
+			return base.ReadAt(p, off)
+		},
+		OnStat: func(base vfs.File) (fs.FileInfo, error) {
+			if err := f.op("fstat"); err != nil {
+				return nil, err
+			}
+			return base.Stat()
+		},
+		OnClose: func(base vfs.File) error {
+			err := f.op("close")
+			if cerr := base.Close(); err == nil {
+				err = cerr
+			}
+			return err
+		},
+	}, nil
 }
 
 // broken records the calls of the function that a broken FS calls.
@@ -496,17 +486,21 @@ func TestAnFSWithNoFunctionOfTheBreakBreaks(t *testing.T) {
 // bubble before it reaches the disk. It closes started when the wait starts,
 // and keeps in seen the error of the FS d when the remove reaches the disk.
 type slowRemoveFS struct {
-	vfs.FS
+	vfstest.HookFS
 	d       *FS
 	started chan struct{}
 	seen    error
 }
 
-func (s *slowRemoveFS) Remove(name string) error {
-	close(s.started)
-	<-clock.NewTimer(clock.Real{}, time.Second).C()
-	s.seen = s.d.Err()
-	return s.FS.Remove(name)
+func newSlowRemoveFS(fsys vfs.FS) *slowRemoveFS {
+	s := &slowRemoveFS{started: make(chan struct{})}
+	s.HookFS = vfstest.HookFS{Base: fsys, OnRemove: func(base vfs.FS, name string) error {
+		close(s.started)
+		<-clock.NewTimer(clock.Real{}, time.Second).C()
+		s.seen = s.d.Err()
+		return base.Remove(name)
+	}}
+	return s
 }
 
 // TestARemoveThatRunsWhenTheFSBreaksReachesTheDiskFirst breaks the FS from
@@ -516,7 +510,7 @@ func (s *slowRemoveFS) Remove(name string) error {
 func TestARemoveThatRunsWhenTheFSBreaksReachesTheDiskFirst(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		mem := vfs.NewMem()
-		slow := &slowRemoveFS{FS: mem, started: make(chan struct{})}
+		slow := newSlowRemoveFS(mem)
 		b := &broken{}
 		d := New(slow, b.on)
 		slow.d = d

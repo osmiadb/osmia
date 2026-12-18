@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/engine"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/memtable"
 	"github.com/osmiadb/osmia/internal/storage/kv/kvtest"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // The model test gives the lists of kvtest to the engine through store, an
@@ -256,18 +257,22 @@ const modelOps = 400
 // written is a vfs.FS that counts the data files that the engine renames to
 // their names.
 type written struct {
-	vfs.FS
+	vfstest.HookFS
 	mu sync.Mutex
 	n  int
 }
 
-func (w *written) Rename(oldname, newname string) error {
-	if f, ok := base.ParseFileName(path.Base(newname)); ok && f.Kind() == base.DataFile {
-		w.mu.Lock()
-		w.n++
-		w.mu.Unlock()
-	}
-	return w.FS.Rename(oldname, newname)
+func newWritten(fsys vfs.FS) *written {
+	w := &written{}
+	w.HookFS = vfstest.HookFS{Base: fsys, OnRename: func(fsys vfs.FS, oldname, newname string) error {
+		if f, ok := base.ParseFileName(path.Base(newname)); ok && f.Kind() == base.DataFile {
+			w.mu.Lock()
+			w.n++
+			w.mu.Unlock()
+		}
+		return fsys.Rename(oldname, newname)
+	}}
+	return w
 }
 
 // TestTheEngineMatchesTheModel gives lists with steps, deletes of ranges,
@@ -277,7 +282,7 @@ func (w *written) Rename(oldname, newname string) error {
 // and the files of the open snapshots (SE-5).
 func TestTheEngineMatchesTheModel(t *testing.T) {
 	for _, seed := range modelSeeds {
-		fsys := &written{FS: vfs.NewMem()}
+		fsys := newWritten(vfs.NewMem())
 		if err := kvtest.Run(openStore(modelFixed()), fsys, modelOptions(seed, modelOps)); err != nil {
 			t.Fatal(err)
 		}

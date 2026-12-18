@@ -108,7 +108,7 @@ func runLife(path string) error {
 	if err != nil {
 		return err
 	}
-	disk = traceDisk{FS: disk, t: t}
+	disk = newTraceDisk(disk, t)
 	var kill *killer
 	if spec.Load && spec.Kill != nil {
 		kill = startKill(*spec.Kill, t, rec)

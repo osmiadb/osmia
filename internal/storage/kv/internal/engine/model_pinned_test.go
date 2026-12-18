@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/manifest"
 	"github.com/osmiadb/osmia/internal/storage/kv/kvtest"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // pinnedModelFixed returns the fixed values of the model test with the limit
@@ -23,18 +24,22 @@ func pinnedModelFixed(limit int64) base.Fixed {
 // moves is a vfs.FS that counts the files that a move of a pinned memtable
 // renames into the temporary area.
 type moves struct {
-	vfs.FS
+	vfstest.HookFS
 	mu sync.Mutex
 	n  int
 }
 
-func (m *moves) Rename(oldname, newname string) error {
-	if strings.Contains(path.Dir(newname), manifest.TempDir) {
-		m.mu.Lock()
-		m.n++
-		m.mu.Unlock()
-	}
-	return m.FS.Rename(oldname, newname)
+func newMoves(base vfs.FS) *moves {
+	m := &moves{}
+	m.HookFS = vfstest.HookFS{Base: base, OnRename: func(base vfs.FS, oldname, newname string) error {
+		if strings.Contains(path.Dir(newname), manifest.TempDir) {
+			m.mu.Lock()
+			m.n++
+			m.mu.Unlock()
+		}
+		return base.Rename(oldname, newname)
+	}}
+	return m
 }
 
 // TestTheEngineMatchesTheModelWhileSnapshotsHoldMovedMemtables gives the
@@ -47,7 +52,7 @@ func (m *moves) Rename(oldname, newname string) error {
 func TestTheEngineMatchesTheModelWhileSnapshotsHoldMovedMemtables(t *testing.T) {
 	for _, limit := range []int64{0, 8 << 10} {
 		for _, seed := range modelSeeds {
-			fsys := &moves{FS: vfs.NewMem()}
+			fsys := newMoves(vfs.NewMem())
 			if err := kvtest.Run(openStore(pinnedModelFixed(limit)), fsys, modelOptions(seed, modelOps)); err != nil {
 				t.Fatalf("the limit %d, the seed %d: %v", limit, seed, err)
 			}

@@ -14,31 +14,23 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/storage/stream"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
-// countingFS counts the bytes that the files that it opens read with ReadAt.
-type countingFS struct {
-	vfs.FS
-	read *atomic.Int64
-}
-
-func (c countingFS) Open(name string) (vfs.File, error) {
-	f, err := c.FS.Open(name)
-	if err != nil {
-		return nil, err
-	}
-	return countingFile{File: f, read: c.read}, nil
-}
-
-type countingFile struct {
-	vfs.File
-	read *atomic.Int64
-}
-
-func (f countingFile) ReadAt(p []byte, off int64) (int, error) {
-	n, err := f.File.ReadAt(p, off)
-	f.read.Add(int64(n))
-	return n, err
+// countingFS returns a vfs.FS on fsys that counts in read the bytes that the
+// files that it opens read with ReadAt.
+func countingFS(fsys vfs.FS, read *atomic.Int64) vfs.FS {
+	return &vfstest.HookFS{Base: fsys, OnOpen: func(base vfs.FS, name string) (vfs.File, error) {
+		f, err := base.Open(name)
+		if err != nil {
+			return nil, err
+		}
+		return &vfstest.HookFile{Base: f, OnReadAt: func(base vfs.File, p []byte, off int64) (int, error) {
+			n, err := base.ReadAt(p, off)
+			read.Add(int64(n))
+			return n, err
+		}}, nil
+	}}
 }
 
 // TestReadPositionReadsFromTheNearestEntryOfTheIndex writes a segment of
@@ -47,7 +39,7 @@ func (f countingFile) ReadAt(p []byte, off int64) (int, error) {
 // before its own.
 func TestReadPositionReadsFromTheNearestEntryOfTheIndex(t *testing.T) {
 	var read atomic.Int64
-	fsys := countingFS{FS: vfs.NewMem(), read: &read}
+	fsys := countingFS(vfs.NewMem(), &read)
 	opts := stream.Options{SegmentSize: 1 << 20}
 	s := open(t, fsys, opts, nil)
 	var want []string

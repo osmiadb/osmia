@@ -23,6 +23,7 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/stream"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // fdFS is a vfs.FS on vfs.Mem that counts the files that are open: those
@@ -30,7 +31,7 @@ import (
 // OpenReadWrite opened for writing. An Open fails with EMFILE when it would
 // make more files open for reading than limit, unless limit is 0.
 type fdFS struct {
-	vfs.FS
+	vfstest.HookFS
 
 	mu       sync.Mutex
 	limit    int
@@ -43,9 +44,18 @@ type fdFS struct {
 	failClose bool
 }
 
-func newFDFS() *fdFS { return &fdFS{FS: vfs.NewMem(), byPath: map[string]int{}} }
+func newFDFS() *fdFS {
+	c := &fdFS{byPath: map[string]int{}}
+	c.HookFS = vfstest.HookFS{
+		Base:            vfs.NewMem(),
+		OnOpen:          c.open,
+		OnCreate:        c.create,
+		OnOpenReadWrite: c.openReadWrite,
+	}
+	return c
+}
 
-func (c *fdFS) Open(name string) (vfs.File, error) {
+func (c *fdFS) open(base vfs.FS, name string) (vfs.File, error) {
 	c.mu.Lock()
 	if c.limit > 0 && c.reads >= c.limit {
 		c.mu.Unlock()
@@ -56,20 +66,20 @@ func (c *fdFS) Open(name string) (vfs.File, error) {
 	c.maxReads = max(c.maxReads, c.reads)
 	c.byPath[name]++
 	c.mu.Unlock()
-	f, err := c.FS.Open(name)
+	f, err := base.Open(name)
 	if err != nil {
 		c.closed(name, false)
 		return nil, err
 	}
-	return &fdFile{File: f, c: c, name: name}, nil
+	return c.file(f, name, false), nil
 }
 
-func (c *fdFS) Create(name string) (vfs.File, error) {
-	return c.writer(name, c.FS.Create)
+func (c *fdFS) create(base vfs.FS, name string) (vfs.File, error) {
+	return c.writer(name, base.Create)
 }
 
-func (c *fdFS) OpenReadWrite(name string) (vfs.File, error) {
-	return c.writer(name, c.FS.OpenReadWrite)
+func (c *fdFS) openReadWrite(base vfs.FS, name string) (vfs.File, error) {
+	return c.writer(name, base.OpenReadWrite)
 }
 
 func (c *fdFS) writer(name string, open func(string) (vfs.File, error)) (vfs.File, error) {
@@ -80,7 +90,7 @@ func (c *fdFS) writer(name string, open func(string) (vfs.File, error)) (vfs.Fil
 	c.mu.Lock()
 	c.writes++
 	c.mu.Unlock()
-	return &fdFile{File: f, c: c, name: name, write: true}, nil
+	return c.file(f, name, true), nil
 }
 
 func (c *fdFS) closed(name string, write bool) {
@@ -122,23 +132,20 @@ func (c *fdFS) setLimit(n int) {
 	c.limit, c.maxReads = n, c.reads
 }
 
-type fdFile struct {
-	vfs.File
-	c     *fdFS
-	name  string
-	write bool
-}
-
-func (f *fdFile) Close() error {
-	err := f.File.Close()
-	f.c.closed(f.name, f.write)
-	f.c.mu.Lock()
-	fail := f.c.failClose
-	f.c.mu.Unlock()
-	if err == nil && fail {
-		err = fmt.Errorf("the test fails the close: %w", syscall.EIO)
-	}
-	return err
+// file returns f, whose close counts the file at name as closed, for
+// writing when write is true.
+func (c *fdFS) file(f vfs.File, name string, write bool) vfs.File {
+	return &vfstest.HookFile{Base: f, OnClose: func(base vfs.File) error {
+		err := base.Close()
+		c.closed(name, write)
+		c.mu.Lock()
+		fail := c.failClose
+		c.mu.Unlock()
+		if err == nil && fail {
+			err = fmt.Errorf("the test fails the close: %w", syscall.EIO)
+		}
+		return err
+	}}
 }
 
 func (c *fdFS) setFailClose(fail bool) {

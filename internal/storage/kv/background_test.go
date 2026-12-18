@@ -15,27 +15,34 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/storage/kv"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // failingFS is a vfs.FS whose Create of a file, and Open of a data file,
 // fail while the test turns them on.
 type failingFS struct {
-	vfs.FS
+	vfstest.HookFS
 	create, open atomic.Bool
 }
 
-func (f *failingFS) Create(name string) (vfs.File, error) {
-	if f.create.Load() {
-		return nil, syscall.EIO
+func newFailingFS() *failingFS {
+	f := &failingFS{}
+	f.HookFS = vfstest.HookFS{
+		Base: vfs.NewMem(),
+		OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
+			if f.create.Load() {
+				return nil, syscall.EIO
+			}
+			return base.Create(name)
+		},
+		OnOpen: func(base vfs.FS, name string) (vfs.File, error) {
+			if f.open.Load() && strings.HasSuffix(name, ".data") {
+				return nil, syscall.EIO
+			}
+			return base.Open(name)
+		},
 	}
-	return f.FS.Create(name)
-}
-
-func (f *failingFS) Open(name string) (vfs.File, error) {
-	if f.open.Load() && strings.HasSuffix(name, ".data") {
-		return nil, syscall.EIO
-	}
-	return f.FS.Open(name)
+	return f
 }
 
 // brokenLog records the errors of the calls of OnBroken.
@@ -62,7 +69,7 @@ func (b *brokenLog) all() []error {
 // free mode of the executor, at the next step that the test asks for in the
 // stepped mode, and at Close at the latest. OnBroken runs once.
 func TestAFailedFlushOfTheStageReportsTheBreak(t *testing.T) {
-	fsys := &failingFS{FS: vfs.NewMem()}
+	fsys := newFailingFS()
 	var broken brokenLog
 	s, _, _ := openOwnedBroken(t, fsys, ownerFixed(), broken.on)
 	writeKeys(t, s, 0, 10)
@@ -84,7 +91,7 @@ func TestAFailedFlushOfTheStageReportsTheBreak(t *testing.T) {
 // Close returns both the error that broke the store and the error of the
 // executor.
 func TestCloseJoinsTheErrorOfItsOwnExecutor(t *testing.T) {
-	fsys := &failingFS{FS: vfs.NewMem()}
+	fsys := newFailingFS()
 	s, err := kv.Open(fsys, "kv", kv.Options{Clock: clock.Real{}, Group: keyspace.Group})
 	if err != nil {
 		t.Fatalf("Open: %v", err)

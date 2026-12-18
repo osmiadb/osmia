@@ -30,7 +30,7 @@ type batchKey struct{}
 // the Journal took them, so their results were unknown.
 func TestStopWaitingEndsTheWaitsForTheLogLayer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		fsys := &gatedFS{FS: vfs.NewMem()}
+		fsys := newGatedFS()
 		ex := backgroundtest.New(t, clock.Real{})
 		cl, err := commitlog.Open(fsys, "wal", commitlog.Options{Executor: ex})
 		if err != nil {

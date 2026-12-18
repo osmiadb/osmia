@@ -23,16 +23,23 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // spaceFS is a vfs.FS whose disk has the free space that the test sets.
 type spaceFS struct {
-	vfs.FS
+	vfstest.HookFS
 	mu    sync.Mutex
 	avail uint64
 }
 
-func (s *spaceFS) Statfs(string) (vfs.DiskSpace, error) {
+func newSpaceFS(avail uint64) *spaceFS {
+	s := &spaceFS{avail: avail}
+	s.HookFS = vfstest.HookFS{Base: vfs.NewMem(), OnStatfs: s.statfs}
+	return s
+}
+
+func (s *spaceFS) statfs(vfs.FS, string) (vfs.DiskSpace, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return vfs.DiskSpace{Total: 1 << 40, Avail: s.avail}, nil
@@ -218,7 +225,7 @@ func TestTheStoreRunsTheRewriteAtItsTime(t *testing.T) {
 // call. The Close of a View makes the stage look at once.
 func TestTheStoreStartsAStepWhenTheSpaceComesBack(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		fsys := &spaceFS{FS: vfs.NewMem()}
+		fsys := newSpaceFS(0)
 		s, ex, v := openOwned(t, fsys, ownerFixed(), nil)
 		writeKeys(t, s, 0, 10)
 		if err := s.Freeze(); err != nil {
@@ -269,7 +276,7 @@ func TestTheStoreStartsAStepWhenTheSpaceComesBack(t *testing.T) {
 // the space comes back, and the store counts the time of its wait.
 func TestAWriteThatWaitsCountsItsStall(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		fsys := &spaceFS{FS: vfs.NewMem()}
+		fsys := newSpaceFS(0)
 		f := ownerFixed()
 		f.MemtableSize = 16 << 10
 		s, ex, v := openOwned(t, fsys, f, nil)

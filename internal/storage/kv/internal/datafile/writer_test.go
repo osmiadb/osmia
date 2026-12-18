@@ -13,19 +13,35 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/disk"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // opFS is a vfs.FS on vfs.Mem that records the writes and the syncs of
 // files, and fails the operation named in fail after skip such operations.
 type opFS struct {
-	vfs.FS
+	vfstest.HookFS
 	ops  []string
 	size []int // the size of each write, and -1 for each other operation
 	fail string
 	skip int
 }
 
-func newOpFS() *opFS { return &opFS{FS: vfs.NewMem()} }
+func newOpFS() *opFS {
+	f := &opFS{}
+	f.HookFS = vfstest.HookFS{
+		Base: vfs.NewMem(),
+		OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
+			if err := f.op("create", -1); err != nil {
+				return nil, err
+			}
+			return f.file(base.Create(name))
+		},
+		OnOpen: func(base vfs.FS, name string) (vfs.File, error) {
+			return f.file(base.Open(name))
+		},
+	}
+	return f
+}
 
 // errDisk is the error of a failed operation.
 var errDisk = syscall.EIO
@@ -42,56 +58,39 @@ func (f *opFS) op(name string, size int) error {
 	return nil
 }
 
-func (f *opFS) Create(name string) (vfs.File, error) {
-	if err := f.op("create", -1); err != nil {
-		return nil, err
-	}
-	file, err := f.FS.Create(name)
+// file returns file, whose writes, syncs, closes, and reads are operations
+// of f, or err when it is not nil.
+func (f *opFS) file(file vfs.File, err error) (vfs.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &opFile{File: file, fs: f}, nil
-}
-
-func (f *opFS) Open(name string) (vfs.File, error) {
-	file, err := f.FS.Open(name)
-	if err != nil {
-		return nil, err
-	}
-	return &opFile{File: file, fs: f}, nil
-}
-
-type opFile struct {
-	vfs.File
-	fs *opFS
-}
-
-func (f *opFile) Write(p []byte) (int, error) {
-	if err := f.fs.op("write", len(p)); err != nil {
-		return 0, err
-	}
-	return f.File.Write(p)
-}
-
-func (f *opFile) Sync() error {
-	if err := f.fs.op("sync", -1); err != nil {
-		return err
-	}
-	return f.File.Sync()
-}
-
-func (f *opFile) Close() error {
-	if err := f.fs.op("close", -1); err != nil {
-		return err
-	}
-	return f.File.Close()
-}
-
-func (f *opFile) ReadAt(p []byte, off int64) (int, error) {
-	if err := f.fs.op("read", len(p)); err != nil {
-		return 0, err
-	}
-	return f.File.ReadAt(p, off)
+	return &vfstest.HookFile{
+		Base: file,
+		OnWrite: func(base vfs.File, p []byte) (int, error) {
+			if err := f.op("write", len(p)); err != nil {
+				return 0, err
+			}
+			return base.Write(p)
+		},
+		OnSync: func(base vfs.File) error {
+			if err := f.op("sync", -1); err != nil {
+				return err
+			}
+			return base.Sync()
+		},
+		OnClose: func(base vfs.File) error {
+			if err := f.op("close", -1); err != nil {
+				return err
+			}
+			return base.Close()
+		},
+		OnReadAt: func(base vfs.File, p []byte, off int64) (int, error) {
+			if err := f.op("read", len(p)); err != nil {
+				return 0, err
+			}
+			return base.ReadAt(p, off)
+		},
+	}, nil
 }
 
 // writeOn writes items with opts on fsys, and returns the error of the first

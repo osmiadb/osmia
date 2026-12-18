@@ -28,6 +28,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // nth is a vfs.Injector that fails the n-th operation of one class, from 1,
@@ -306,45 +307,42 @@ func TestAFailureAtEachPlaceBreaksTheStore(t *testing.T) {
 // the Fault, and closes switching when its wait starts. A read that the Fault
 // fails returns its error after readLate.
 type lateFS struct {
-	vfs.FS
-	readLate  time.Duration
+	vfstest.HookFS
 	armed     atomic.Bool
 	switching chan struct{}
 	// switched is true after the late rename reached the Fault.
 	switched atomic.Bool
 }
 
-func (l *lateFS) Rename(oldname, newname string) error {
-	if !strings.HasSuffix(newname, ".manifest") || !l.armed.CompareAndSwap(true, false) {
-		return l.FS.Rename(oldname, newname)
+func newLateFS(fault *vfs.Fault, readLate time.Duration) *lateFS {
+	l := &lateFS{switching: make(chan struct{})}
+	l.HookFS = vfstest.HookFS{
+		Base: fault,
+		OnRename: func(base vfs.FS, oldname, newname string) error {
+			if !strings.HasSuffix(newname, ".manifest") || !l.armed.CompareAndSwap(true, false) {
+				return base.Rename(oldname, newname)
+			}
+			close(l.switching)
+			waitVirtual(time.Second)
+			err := base.Rename(oldname, newname)
+			l.switched.Store(true)
+			return err
+		},
+		OnOpen: func(base vfs.FS, name string) (vfs.File, error) {
+			f, err := base.Open(name)
+			if err != nil {
+				return nil, err
+			}
+			return &vfstest.HookFile{Base: f, OnReadAt: func(base vfs.File, p []byte, off int64) (int, error) {
+				n, err := base.ReadAt(p, off)
+				if errors.Is(err, syscall.EIO) {
+					waitVirtual(readLate)
+				}
+				return n, err
+			}}, nil
+		},
 	}
-	close(l.switching)
-	waitVirtual(time.Second)
-	err := l.FS.Rename(oldname, newname)
-	l.switched.Store(true)
-	return err
-}
-
-func (l *lateFS) Open(name string) (vfs.File, error) {
-	f, err := l.FS.Open(name)
-	if err != nil {
-		return nil, err
-	}
-	return &lateFile{File: f, late: l.readLate}, nil
-}
-
-// lateFile is a file of a lateFS.
-type lateFile struct {
-	vfs.File
-	late time.Duration
-}
-
-func (f *lateFile) ReadAt(p []byte, off int64) (int, error) {
-	n, err := f.File.ReadAt(p, off)
-	if errors.Is(err, syscall.EIO) {
-		waitVirtual(f.late)
-	}
-	return n, err
+	return l
 }
 
 // TestASwitchThatRunsWhenAReadFailsComesBeforeTheBreak fails a read of a Get
@@ -357,7 +355,7 @@ func TestASwitchThatRunsWhenAReadFailsComesBeforeTheBreak(t *testing.T) {
 		t.Run(fmt.Sprintf("the read returns its error after %s", late), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				inj := &nth{class: vfs.ClassRead, n: 1}
-				fsys := &lateFS{FS: vfs.NewFault(vfs.NewMem(), inj.inject), readLate: late, switching: make(chan struct{})}
+				fsys := newLateFS(vfs.NewFault(vfs.NewMem(), inj.inject), late)
 				calls := &brokenCalls{}
 				f := ownerFixed()
 				// With no cache of blocks, each Get reads its block from the
@@ -442,7 +440,7 @@ func TestAFailedReadOnAnIdleStoreReachesTheTask(t *testing.T) {
 func TestAWaitingWriteAndFlushReturnTheFirstError(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		inj := &nth{class: vfs.ClassRead, n: 1}
-		space := &spaceFS{FS: vfs.NewMem(), avail: 1 << 40}
+		space := newSpaceFS(1 << 40)
 		f := ownerFixed()
 		f.MemtableSize = 16 << 10
 		calls := &brokenCalls{}
@@ -506,7 +504,7 @@ func TestTheFailureTestFindsAStoreThatDoesNotReport(t *testing.T) {
 // failure function of the task calls OnBroken once with the error. Each
 // call after it returns the error, Close too, which calls OnBroken no more.
 func TestAFailedStepOfTheTaskReportsTheBreak(t *testing.T) {
-	fsys := &failingFS{FS: vfs.NewMem()}
+	fsys := newFailingFS()
 	kv.SetStepHook(func(kind string) {
 		if kind == kv.StepKindNames[1] {
 			fsys.open.Store(true)

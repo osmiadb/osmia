@@ -14,32 +14,33 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // gatedFS is an FS whose file syncs wait while its gate is shut. It counts
 // the syncs.
 type gatedFS struct {
-	vfs.FS
+	vfstest.HookFS
 	mu    sync.Mutex
 	syncs int
 	// open is nil while the gate is open. A sync waits until it closes.
 	open chan struct{}
 }
 
-func (f *gatedFS) Create(name string) (vfs.File, error) {
-	file, err := f.FS.Create(name)
-	if err != nil {
-		return nil, err
+func newGatedFS() *gatedFS {
+	f := &gatedFS{}
+	wrap := func(file vfs.File, err error) (vfs.File, error) {
+		if err != nil {
+			return nil, err
+		}
+		return &vfstest.HookFile{Base: file, OnSync: f.sync}, nil
 	}
-	return gatedFile{File: file, fs: f}, nil
-}
-
-func (f *gatedFS) OpenReadWrite(name string) (vfs.File, error) {
-	file, err := f.FS.OpenReadWrite(name)
-	if err != nil {
-		return nil, err
+	f.HookFS = vfstest.HookFS{
+		Base:            vfs.NewMem(),
+		OnCreate:        func(base vfs.FS, name string) (vfs.File, error) { return wrap(base.Create(name)) },
+		OnOpenReadWrite: func(base vfs.FS, name string) (vfs.File, error) { return wrap(base.OpenReadWrite(name)) },
 	}
-	return gatedFile{File: file, fs: f}, nil
+	return f
 }
 
 // shut makes the next syncs wait until release.
@@ -64,20 +65,15 @@ func (f *gatedFS) count() int {
 	return f.syncs
 }
 
-type gatedFile struct {
-	vfs.File
-	fs *gatedFS
-}
-
-func (g gatedFile) Sync() error {
-	g.fs.mu.Lock()
-	g.fs.syncs++
-	open := g.fs.open
-	g.fs.mu.Unlock()
+func (f *gatedFS) sync(base vfs.File) error {
+	f.mu.Lock()
+	f.syncs++
+	open := f.open
+	f.mu.Unlock()
 	if open != nil {
 		<-open
 	}
-	return g.File.Sync()
+	return base.Sync()
 }
 
 // recordedMetrics keeps what the leader recorded.
@@ -160,7 +156,7 @@ func (m *recordedMetrics) InProgress(kind string, n int) {
 // batch counts as a commit in the metrics, with the time of its commit.
 func TestCommitsThatArriveTogetherShareOneSync(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		fsys := &gatedFS{FS: vfs.NewMem()}
+		fsys := newGatedFS()
 		ex := backgroundtest.New(t, clock.Real{})
 		cl, err := commitlog.Open(fsys, "wal", commitlog.Options{Executor: ex})
 		if err != nil {

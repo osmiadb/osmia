@@ -17,38 +17,27 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
-// cpartFS is a disk that counts the bytes that its readers read from the
-// .cpart files.
-type cpartFS struct {
-	vfs.FS
-	read *atomic.Int64
-}
-
-func (c cpartFS) Open(name string) (vfs.File, error) {
-	f, err := c.FS.Open(name)
-	if err != nil || !strings.HasSuffix(name, ".cpart") {
-		return f, err
+// cpartFS returns a disk on fsys that counts in read the bytes that its
+// readers read from the .cpart files.
+func cpartFS(fsys vfs.FS, read *atomic.Int64) vfs.FS {
+	count := func(n int, err error) (int, error) {
+		read.Add(int64(n))
+		return n, err
 	}
-	return cpartFile{File: f, read: c.read}, nil
-}
-
-type cpartFile struct {
-	vfs.File
-	read *atomic.Int64
-}
-
-func (f cpartFile) Read(p []byte) (int, error) {
-	n, err := f.File.Read(p)
-	f.read.Add(int64(n))
-	return n, err
-}
-
-func (f cpartFile) ReadAt(p []byte, off int64) (int, error) {
-	n, err := f.File.ReadAt(p, off)
-	f.read.Add(int64(n))
-	return n, err
+	return &vfstest.HookFS{Base: fsys, OnOpen: func(base vfs.FS, name string) (vfs.File, error) {
+		f, err := base.Open(name)
+		if err != nil || !strings.HasSuffix(name, ".cpart") {
+			return f, err
+		}
+		return &vfstest.HookFile{
+			Base:     f,
+			OnRead:   func(base vfs.File, p []byte) (int, error) { return count(base.Read(p)) },
+			OnReadAt: func(base vfs.File, p []byte, off int64) (int, error) { return count(base.ReadAt(p, off)) },
+		}, nil
+	}}
 }
 
 // openCountedNode opens a node as openColNodeWith does, on a disk that
@@ -57,7 +46,7 @@ func (f cpartFile) ReadAt(p []byte, off int64) (int, error) {
 func openCountedNode(t *testing.T, sealRows int64) (*colNode, *atomic.Int64) {
 	t.Helper()
 	read := &atomic.Int64{}
-	c := openColNodeWith(t, func(fsys vfs.FS) vfs.FS { return cpartFS{FS: fsys, read: read} }, sealRows)
+	c := openColNodeWith(t, func(fsys vfs.FS) vfs.FS { return cpartFS(fsys, read) }, sealRows)
 	return c, read
 }
 

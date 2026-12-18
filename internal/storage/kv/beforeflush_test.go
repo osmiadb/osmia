@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // orderFS is a vfs.FS that writes a line to its log at each rename to the
@@ -23,18 +24,22 @@ import (
 // A test writes its own lines to the same log, so that the log shows their
 // order. It is safe for concurrent use.
 type orderFS struct {
-	vfs.FS
+	vfstest.HookFS
 	mu  sync.Mutex
 	log []string
 	on  bool
 }
 
-func (o *orderFS) Rename(oldname, newname string) error {
-	err := o.FS.Rename(oldname, newname)
-	if err == nil && strings.HasSuffix(newname, ".manifest") {
-		o.add("switch")
-	}
-	return err
+func newOrderFS() *orderFS {
+	o := &orderFS{}
+	o.HookFS = vfstest.HookFS{Base: vfs.NewMem(), OnRename: func(base vfs.FS, oldname, newname string) error {
+		err := base.Rename(oldname, newname)
+		if err == nil && strings.HasSuffix(newname, ".manifest") {
+			o.add("switch")
+		}
+		return err
+	}}
+	return o
 }
 
 // add writes line to the log, once start was called.
@@ -71,7 +76,7 @@ func (o *orderFS) lines() []string {
 // Write froze a memtable, and not only for Flush.
 func TestEachFlushCallsBeforeFlushBeforeItsManifest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		fsys := &orderFS{FS: vfs.NewMem()}
+		fsys := newOrderFS()
 		f := ownerFixed()
 		f.MemtableSize = 16 << 10
 		f.Level0MergeRuns, f.Level0RunsMax, f.BaseSize = 1<<20, 1<<20, 1<<40

@@ -87,7 +87,7 @@ func isClosed(ch <-chan struct{}) bool {
 func TestQuietWaitsForTheWriterToCommitTheEntries(t *testing.T) {
 	ex := backgroundtest.New(t, clock.Real{})
 	gates := newSyncGates(2)
-	c := mustOpen(t, &hookFS{FS: vfs.NewMem(), hook: gates.hook}, Options{Executor: ex})
+	c := mustOpen(t, hookFS(vfs.NewMem(), gates.hook), Options{Executor: ex})
 	gates.freeAtEnd(t)
 	a, b := mustShard(t, c, "a"), mustShard(t, c, "b")
 	// The first entries put the shards in the header of a segment, so the
@@ -138,7 +138,7 @@ func TestQuietWaitsForTheWriterToCommitTheEntries(t *testing.T) {
 func TestTheWriterIsQuietAfterAFailedWrite(t *testing.T) {
 	ex := backgroundtest.New(t, clock.Real{})
 	f := &faults{}
-	c := mustOpen(t, &hookFS{FS: vfs.NewMem(), hook: f.hook}, Options{Executor: ex})
+	c := mustOpen(t, hookFS(vfs.NewMem(), f.hook), Options{Executor: ex})
 	s := mustShard(t, c, "s")
 	appendCommitted(t, s, payload("s", 1))
 

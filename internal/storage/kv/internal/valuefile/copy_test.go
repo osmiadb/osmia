@@ -154,7 +154,7 @@ func TestCopyRefusesOrdinalsThatItCannotCopy(t *testing.T) {
 		{"an ordinal past the end", src, []uint32{4}, "does not hold it"},
 		{"an absent ordinal", holey, []uint32{1, 2}, "does not hold it"},
 	} {
-		fsys := newFaultFS()
+		fsys := newFaultFS(vfs.NewMem())
 		d := disk.New(fsys, nil)
 		_, err := Copy(d, tc.src, tc.ordinals, "x.tmp", 5, 1<<20)
 		if err == nil || errors.Is(err, diskerr.ErrDataCorrupted) || !strings.Contains(err.Error(), tc.want) {
@@ -164,7 +164,7 @@ func TestCopyRefusesOrdinalsThatItCannotCopy(t *testing.T) {
 			t.Errorf("Copy of %s made a file or broke the disk.FS", tc.name)
 		}
 	}
-	if _, err := Copy(disk.New(newFaultFS(), nil), src, []uint32{1}, "x.tmp", 5, 0); err == nil || !strings.Contains(err.Error(), "sync interval") {
+	if _, err := Copy(disk.New(newFaultFS(vfs.NewMem()), nil), src, []uint32{1}, "x.tmp", 5, 0); err == nil || !strings.Contains(err.Error(), "sync interval") {
 		t.Errorf("Copy with the sync interval 0 = %v", err)
 	}
 }
@@ -179,13 +179,13 @@ func TestEachFailureOfTheDiskFailsACopy(t *testing.T) {
 		_, err := Copy(disk.New(fsys, nil), src, []uint32{0, 2}, "c.tmp", 5, 16)
 		return err
 	}
-	probe := newFaultFS()
+	probe := newFaultFS(vfs.NewMem())
 	if err := run(probe); err != nil {
 		t.Fatal(err)
 	}
 	for _, op := range []string{"create", "write", "sync", "close"} {
 		for at := 1; at <= probe.counts[op]; at++ {
-			fsys := newFaultFS()
+			fsys := newFaultFS(vfs.NewMem())
 			fsys.failOp, fsys.failAt = op, at
 			if err := run(fsys); !errors.Is(err, diskerr.ErrWriteFailed) {
 				t.Errorf("a failure of the %s %d gives %v, want a write failure", op, at, err)

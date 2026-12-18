@@ -16,6 +16,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 const testDir = "db"
@@ -23,7 +24,7 @@ const testDir = "db"
 // countFS is a vfs.FS on vfs.Mem that counts the opens and the open files,
 // and fails or holds them on demand.
 type countFS struct {
-	vfs.FS
+	vfstest.HookFS
 
 	mu        sync.Mutex
 	opens     []string // the base names that Open opened, in order
@@ -35,7 +36,13 @@ type countFS struct {
 	hold chan struct{}
 }
 
-func (c *countFS) Open(name string) (vfs.File, error) {
+func newCountFS() *countFS {
+	c := &countFS{}
+	c.HookFS = vfstest.HookFS{Base: vfs.NewMem(), OnOpen: c.open}
+	return c
+}
+
+func (c *countFS) open(base vfs.FS, name string) (vfs.File, error) {
 	c.mu.Lock()
 	hold, failOpen, panicOpen := c.hold, c.failOpen, c.panicOpen
 	c.mu.Unlock()
@@ -48,14 +55,23 @@ func (c *countFS) Open(name string) (vfs.File, error) {
 	if failOpen != nil {
 		return nil, failOpen
 	}
-	f, err := c.FS.Open(name)
+	f, err := base.Open(name)
 	if err != nil {
 		return nil, err
 	}
 	c.mu.Lock()
 	c.opens = append(c.opens, filepath.Base(name))
 	c.mu.Unlock()
-	return &countFile{File: f, fs: c, name: filepath.Base(name)}, nil
+	return &vfstest.HookFile{Base: f, OnClose: func(base vfs.File) error {
+		err := base.Close()
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.closed = append(c.closed, filepath.Base(name))
+		if c.failClose != nil {
+			return c.failClose
+		}
+		return err
+	}}, nil
 }
 
 // openNow returns the number of files that are open.
@@ -63,23 +79,6 @@ func (c *countFS) openNow() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return len(c.opens) - len(c.closed)
-}
-
-type countFile struct {
-	vfs.File
-	fs   *countFS
-	name string
-}
-
-func (f *countFile) Close() error {
-	err := f.File.Close()
-	f.fs.mu.Lock()
-	defer f.fs.mu.Unlock()
-	f.fs.closed = append(f.fs.closed, f.name)
-	if f.fs.failClose != nil {
-		return f.fs.failClose
-	}
-	return err
 }
 
 // store is the files of one store in a Pool.
@@ -94,7 +93,7 @@ type store struct {
 // newStore writes n files on a new countFS, and attaches them to p.
 func newStore(t *testing.T, p *Pool, n int) *store {
 	t.Helper()
-	s := &store{cfs: &countFS{FS: vfs.NewMem()}}
+	s := &store{cfs: newCountFS()}
 	if err := s.cfs.Mkdir(testDir); err != nil {
 		t.Fatal(err)
 	}

@@ -10,47 +10,47 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/storage/filepool"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // hookFS is a vfs.FS on vfs.Mem that counts its opens. The files that Open
 // opened call read, when it is not nil, before each ReadAt, which fails
 // with the error of read, and fail each close while failClose is true.
 type hookFS struct {
-	*vfs.Mem
+	vfstest.HookFS
 	read      func(off int64) error
 	failClose bool
 	opens     int
 }
 
-func (f *hookFS) Open(name string) (vfs.File, error) {
-	file, err := f.Mem.Open(name)
-	if err != nil {
-		return nil, err
-	}
-	f.opens++
-	return &hookFile{File: file, fs: f}, nil
-}
-
-type hookFile struct {
-	vfs.File
-	fs *hookFS
-}
-
-func (f *hookFile) ReadAt(p []byte, off int64) (int, error) {
-	if f.fs.read != nil {
-		if err := f.fs.read(off); err != nil {
-			return 0, err
+func newHookFS() *hookFS {
+	f := &hookFS{}
+	f.HookFS = vfstest.HookFS{Base: vfs.NewMem(), OnOpen: func(base vfs.FS, name string) (vfs.File, error) {
+		file, err := base.Open(name)
+		if err != nil {
+			return nil, err
 		}
-	}
-	return f.File.ReadAt(p, off)
-}
-
-func (f *hookFile) Close() error {
-	err := f.File.Close()
-	if err == nil && f.fs.failClose {
-		err = fmt.Errorf("the test fails the close: %w", syscall.EIO)
-	}
-	return err
+		f.opens++
+		return &vfstest.HookFile{
+			Base: file,
+			OnReadAt: func(base vfs.File, p []byte, off int64) (int, error) {
+				if f.read != nil {
+					if err := f.read(off); err != nil {
+						return 0, err
+					}
+				}
+				return base.ReadAt(p, off)
+			},
+			OnClose: func(base vfs.File) error {
+				err := base.Close()
+				if err == nil && f.failClose {
+					err = fmt.Errorf("the test fails the close: %w", syscall.EIO)
+				}
+				return err
+			},
+		}, nil
+	}}
+	return f
 }
 
 // snapshotOfFile returns a Snapshot of one file kv/a.data, whose bytes are
@@ -76,7 +76,7 @@ func snapshotOfFile(t *testing.T, fsys *hookFS, limit int) *Snapshot {
 // open whose close fails. The end returns the error of the close, closes
 // the file, and makes the reads fail.
 func TestTheEndOfASnapshotClosesItsFiles(t *testing.T) {
-	fsys := &hookFS{Mem: vfs.NewMem()}
+	fsys := newHookFS()
 	s := snapshotOfFile(t, fsys, 4)
 	r, err := s.Open("kv/a.data")
 	if err != nil {
@@ -101,7 +101,7 @@ func TestTheEndOfASnapshotClosesItsFiles(t *testing.T) {
 // snapshot. The read returns the error, and the next read opens the file
 // again and reads it.
 func TestAFailedReadOfASnapshotOpensTheFileAgain(t *testing.T) {
-	fsys := &hookFS{Mem: vfs.NewMem()}
+	fsys := newHookFS()
 	s := snapshotOfFile(t, fsys, 4)
 	r, err := s.Open("kv/a.data")
 	if err != nil {
@@ -130,7 +130,7 @@ func TestAFailedReadOfASnapshotOpensTheFileAgain(t *testing.T) {
 // read then reads the file, which is not closed under it.
 func TestAFailedReadOfASnapshotDoesNotCloseTheFileOfAnotherRead(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		fsys := &hookFS{Mem: vfs.NewMem()}
+		fsys := newHookFS()
 		s := snapshotOfFile(t, fsys, 4)
 		r, err := s.Open("kv/a.data")
 		if err != nil {

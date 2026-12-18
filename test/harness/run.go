@@ -27,6 +27,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/mem"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // LogLayer is a Journal that the harness runs on.
@@ -694,7 +695,7 @@ type sectionSnap struct {
 // snapshots on every KV manifest directory sync and on every post-reclaim file
 // removal in the Stream directory.
 type sectionFS struct {
-	vfs.FS
+	vfstest.HookFS
 	mem   *vfs.Mem
 	root  string
 	kvDir string
@@ -707,14 +708,15 @@ type sectionFS struct {
 }
 
 func newSectionFS(mem *vfs.Mem, rootDir string) *sectionFS {
-	return &sectionFS{
-		FS:    mem,
+	c := &sectionFS{
 		mem:   mem,
 		root:  filepath.Clean(rootDir),
 		kvDir: filepath.Clean(filepath.Join(rootDir, check.EngineDir)),
 		stDir: filepath.Clean(filepath.Join(rootDir, streamDir)),
 		seen:  map[[sha256.Size]byte]bool{},
 	}
+	c.HookFS = vfstest.HookFS{Base: mem, OnRename: c.rename, OnRemove: c.remove, OnOpenDir: c.openDir}
+	return c
 }
 
 func (c *sectionFS) capture(label string) {
@@ -734,8 +736,8 @@ func (c *sectionFS) snapshotList() []sectionSnap {
 	return slices.Clone(c.sections)
 }
 
-func (c *sectionFS) Rename(oldname, newname string) error {
-	err := c.FS.Rename(oldname, newname)
+func (c *sectionFS) rename(base vfs.FS, oldname, newname string) error {
+	err := base.Rename(oldname, newname)
 	if err == nil && filepath.Clean(filepath.Dir(newname)) == c.kvDir && strings.HasSuffix(newname, ".manifest") {
 		c.mu.Lock()
 		c.manifestRenamed = true
@@ -744,8 +746,8 @@ func (c *sectionFS) Rename(oldname, newname string) error {
 	return err
 }
 
-func (c *sectionFS) Remove(name string) error {
-	err := c.FS.Remove(name)
+func (c *sectionFS) remove(base vfs.FS, name string) error {
+	err := base.Remove(name)
 	if err == nil {
 		clean := filepath.Clean(name)
 		if strings.HasPrefix(clean, c.stDir+string(filepath.Separator)) {
@@ -755,34 +757,27 @@ func (c *sectionFS) Remove(name string) error {
 	return err
 }
 
-func (c *sectionFS) OpenDir(name string) (vfs.Dir, error) {
-	d, err := c.FS.OpenDir(name)
+func (c *sectionFS) openDir(base vfs.FS, name string) (vfs.Dir, error) {
+	d, err := base.OpenDir(name)
 	if err != nil {
 		return nil, err
 	}
-	return &sectionDir{Dir: d, parent: c, path: filepath.Clean(name)}, nil
-}
-
-type sectionDir struct {
-	vfs.Dir
-	parent *sectionFS
-	path   string
-}
-
-func (d *sectionDir) Sync() error {
-	if err := d.Dir.Sync(); err != nil {
-		return err
+	if filepath.Clean(name) != c.kvDir {
+		return d, nil
 	}
-	if d.path == d.parent.kvDir {
-		d.parent.mu.Lock()
-		fire := d.parent.manifestRenamed
-		d.parent.manifestRenamed = false
-		d.parent.mu.Unlock()
-		if fire {
-			d.parent.capture("kv-manifest-sync")
+	return &vfstest.HookDir{Base: d, OnSync: func(base vfs.Dir) error {
+		if err := base.Sync(); err != nil {
+			return err
 		}
-	}
-	return nil
+		c.mu.Lock()
+		fire := c.manifestRenamed
+		c.manifestRenamed = false
+		c.mu.Unlock()
+		if fire {
+			c.capture("kv-manifest-sync")
+		}
+		return nil
+	}}, nil
 }
 
 // hashMemTree computes a deterministic SHA-256 digest over all paths and file

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 )
 
 // cliRun is the result of one run of a command of the CLI.
@@ -376,7 +378,9 @@ func TestSQLCLISendsExtendOnWithExtend(t *testing.T) {
 	scheduled := receiptOf("", "EMIT INTO ev (type, payload) VALUES ('s', X'') VISIBLE AFTER INTERVAL '1 hour' RETURNING _receipt AS receipt")
 	ofAcme := receiptOf("acme", "EMIT INTO tev (type, payload) VALUES ('s', X'') VISIBLE AFTER INTERVAL '1 hour' RETURNING _receipt AS receipt")
 	before, beforeAcme := visibleAt(""), visibleAt("acme")
-	pause(t, 10*time.Millisecond)
+	// EXTEND ON SCHEDULED counts from the clock of the server, which moves
+	// with real time.
+	procrunner.WaitWallClockAdvance(t, 10*time.Millisecond)
 	sqlCLI(t, s, "", "-c", "EXTEND ON ev SCHEDULED '"+scheduled+"'").wantExit(t, 0)
 	sqlCLI(t, s, "", "--tenant", "tk_string:acme", "-c", "EXTEND ON public.tev SCHEDULED '"+ofAcme+"'").wantExit(t, 0)
 	if after := visibleAt(""); after <= before {

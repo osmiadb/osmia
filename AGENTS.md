@@ -66,7 +66,8 @@ The three principles below shape the code. Each one gives its reason.
 The rules below are for tests. They keep the result of a test the same from run to run.
 
 * Test code starts no goroutine, has no `select` with two or more channel cases, and gives no context a time limit. Test code is the files `*_test.go` and the packages under `test/`. A helper package does these things for the tests. `tools/testcheck` checks this rule.
-* A goroutine and a time limit are allowed in a bubble of `testing/synctest`. In another place that needs one of the three, write `//testcheck:allow` and the reason on the line above.
+* A goroutine and a time limit are allowed in a bubble of `testing/synctest`. Another place that needs one of the three moves into a helper package, such as `internal/testkit/procrunner` or `internal/testkit/testworkers`.
+* `//testcheck:allow` and the reason on the line above stand only in the fault helpers of `test/harness` that `tools/testcheck` names. No `*_test.go` file and no file of `test/conformance` has it.
 * A test that runs its parts on several goroutines uses `internal/testkit/testworkers`.
 * Each test package has a `TestMain` that runs its tests through `internal/testkit/leakcheck`. The test binary fails when a goroutine remains after the tests. `tools/testcheck` checks this rule.
 * To run a Journal for a test, use `internal/journal/journaltest`. Its `RunTo` calls `Run` in the goroutine of the test, stops it from the State Machine, and decides after `Run` returns.

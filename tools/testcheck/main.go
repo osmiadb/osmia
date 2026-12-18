@@ -28,10 +28,14 @@
 // in such a function literal, is the function that testing/synctest.Test
 // runs, or is in another such function.
 //
-// A place that needs one of these has a comment that begins with
+// Test code moves a place that needs one of these into a helper package,
+// such as internal/testkit/procrunner or internal/testkit/testworkers. Only
+// the fault helpers of test/harness, a list of files in testcheck, make a
+// fault at a time on purpose: there a place has a comment that begins with
 // //testcheck:allow and gives the reason. The comment is on the line above
-// the place, or at the end of its line. testcheck reports such a comment that
-// gives no reason, or that allows nothing.
+// the place, or at the end of its line. testcheck reports such a comment in
+// any other file of test code, a comment that gives no reason, and a comment
+// that allows nothing.
 //
 // It checks every package that it gets:
 //

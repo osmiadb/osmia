@@ -7,10 +7,11 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+
+	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 )
 
 // The tests in this file send EMIT ASYNC INTO and check what the receivers
@@ -157,12 +158,8 @@ func outboxRows(t *testing.T, cl *client) []string {
 // commit of the sender, so a test waits for its result on real time.
 func eventually(t *testing.T, what string, done func() bool) {
 	t.Helper()
-	deadline := osClock.Now().Add(consumePatience)
-	for !done() {
-		if osClock.Now().After(deadline) {
-			t.Fatalf("%s did not happen in %s", what, consumePatience)
-		}
-		pause(t, 5*time.Millisecond)
+	if !procrunner.Until(consumePatience, done) {
+		t.Fatalf("%s did not happen in %s", what, consumePatience)
 	}
 }
 

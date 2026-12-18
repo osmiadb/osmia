@@ -18,7 +18,7 @@ import (
 func TestAssignsLSNsInTheOrderOfReceipt(t *testing.T) {
 	t.Run("one caller", func(t *testing.T) {
 		forEachLogLayer(t, func(t *testing.T, ll logLayer) {
-			l := ll.openLog(t)
+			l := ll.open(t)
 			for i := 1; i <= 5; i++ {
 				if got := mustAppend(t, l, payload(i)).LSN(); got != logentry.LSN(i) {
 					t.Fatalf("Append of entry %d returned LSN %d, want %d", i, got, i)
@@ -35,7 +35,7 @@ func TestAssignsLSNsInTheOrderOfReceipt(t *testing.T) {
 	t.Run("many callers at once", func(t *testing.T) {
 		forEachLogLayer(t, func(t *testing.T, ll logLayer) {
 			const callers, each = 8, 50
-			l := ll.openLog(t)
+			l := ll.open(t)
 			// got[c] holds the LSNs that Append returned to caller c, in the
 			// order of its calls.
 			got := make([][]logentry.LSN, callers)
@@ -81,7 +81,7 @@ func TestAssignsLSNsInTheOrderOfReceipt(t *testing.T) {
 func TestKeepsCommittedEntries(t *testing.T) {
 	t.Run("while the log layer stays open", func(t *testing.T) {
 		forEachLogLayer(t, func(t *testing.T, ll logLayer) {
-			l := ll.openLog(t)
+			l := ll.open(t)
 			// The caller uses its buffer again after Append. The entry keeps
 			// the bytes that Append got.
 			buf := []byte("entry 1")
@@ -113,7 +113,7 @@ func TestKeepsCommittedEntries(t *testing.T) {
 			if ll.restart == nil {
 				t.Skipf("the log layer %s keeps nothing across a restart", ll.name)
 			}
-			l := ll.openLog(t)
+			l := ll.open(t)
 			appendCommitted(t, l, payloads(1, 4)...)
 			l = ll.restart(t, l)
 			if got := l.CommittedLSN(); got != 4 {
@@ -139,7 +139,7 @@ func TestPassesOnlyCommittedEntriesInLSNOrderOnce(t *testing.T) {
 	t.Run("entries before and while it runs", func(t *testing.T) {
 		forEachLogLayer(t, func(t *testing.T, ll logLayer) {
 			const callers, each = 4, 25
-			l := ll.openLog(t)
+			l := ll.open(t)
 			appendCommitted(t, l, payloads(1, 3)...)
 			r := newRecorder(t, l, 0)
 			ru := start(t, l, r)
@@ -174,7 +174,7 @@ func TestPassesOnlyCommittedEntriesInLSNOrderOnce(t *testing.T) {
 
 	t.Run("an entry that Append refused", func(t *testing.T) {
 		forEachLogLayer(t, func(t *testing.T, ll logLayer) {
-			l := ll.openLog(t)
+			l := ll.open(t)
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
 			if ticket, err := l.Append(ctx, []byte("refused")); err == nil {
@@ -213,7 +213,7 @@ func TestStartsAStateMachineAfterTheCheckpoint(t *testing.T) {
 	// the checkpoint after the sixth. The first state machine gets every
 	// entry.
 	setup := func(t *testing.T, ll logLayer) journal.Log {
-		l := ll.openLog(t)
+		l := ll.open(t)
 		first := newRecorder(t, l, 0)
 		ru := start(t, l, first)
 		appendCommitted(t, l, payloads(1, 6)...)
@@ -291,7 +291,7 @@ func TestStartsAStateMachineAfterTheCheckpoint(t *testing.T) {
 func TestFailsAsTheInterfaceSays(t *testing.T) {
 	t.Run("WaitCommitted of a ticket that no entry has", func(t *testing.T) {
 		forEachLogLayer(t, func(t *testing.T, ll logLayer) {
-			l := ll.openLog(t)
+			l := ll.open(t)
 			first := mustAppend(t, l, payload(1))
 			if err := l.WaitCommitted(t.Context(), first); err != nil {
 				t.Fatalf("WaitCommitted(%d): %v", first.LSN(), err)
@@ -309,7 +309,7 @@ func TestFailsAsTheInterfaceSays(t *testing.T) {
 
 	t.Run("Checkpointed at an LSN after the last committed entry", func(t *testing.T) {
 		forEachLogLayer(t, func(t *testing.T, ll logLayer) {
-			l := ll.openLog(t)
+			l := ll.open(t)
 			appendCommitted(t, l, payloads(1, 3)...)
 			if err := l.Checkpointed(4); err == nil {
 				t.Error("Checkpointed after the last committed LSN succeeded, want an error")
@@ -334,7 +334,7 @@ func TestFailsAsTheInterfaceSays(t *testing.T) {
 
 	t.Run("a second Run while one runs", func(t *testing.T) {
 		forEachLogLayer(t, func(t *testing.T, ll logLayer) {
-			l := ll.openLog(t)
+			l := ll.open(t)
 			appendCommitted(t, l, payload(1))
 			r := newRecorder(t, l, 0)
 			ru := start(t, l, r)
@@ -349,7 +349,7 @@ func TestFailsAsTheInterfaceSays(t *testing.T) {
 
 	t.Run("Run with a state machine that fails", func(t *testing.T) {
 		forEachLogLayer(t, func(t *testing.T, ll logLayer) {
-			l := ll.openLog(t)
+			l := ll.open(t)
 			appendCommitted(t, l, payloads(1, 3)...)
 			r := newRecorder(t, l, 0)
 			r.failAt = 2
@@ -368,7 +368,7 @@ func TestFailsAsTheInterfaceSays(t *testing.T) {
 
 	t.Run("Run with a state machine ahead of the log", func(t *testing.T) {
 		forEachLogLayer(t, func(t *testing.T, ll logLayer) {
-			l := ll.openLog(t)
+			l := ll.open(t)
 			appendCommitted(t, l, payload(1))
 			err := l.Run(t.Context(), newRecorder(t, l, 2))
 			if err == nil || errors.Is(err, journal.ErrClosed) {
@@ -379,7 +379,7 @@ func TestFailsAsTheInterfaceSays(t *testing.T) {
 
 	t.Run("after Close", func(t *testing.T) {
 		forEachLogLayer(t, func(t *testing.T, ll logLayer) {
-			l := ll.openLog(t)
+			l := ll.open(t)
 			first := mustAppend(t, l, payload(1))
 			r := newRecorder(t, l, 0)
 			ru := start(t, l, r)

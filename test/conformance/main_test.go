@@ -9,8 +9,9 @@
 // with TestRunner check these helpers, not a rule.
 //
 // Each test calls parallel first, and runs at the same time as the other
-// tests. runScenario runs the combinations at the same time too. So a test
-// starts its own servers, and changes nothing that another test uses.
+// tests, as many at once as the memory of the machine holds: see admission.
+// runScenario runs the combinations at the same time too. So a test starts
+// its own servers, and changes nothing that another test uses.
 package conformance
 
 import (
@@ -26,6 +27,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/testkit/leakcheck"
+	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 )
 
 // osmiaPackage is the import path of the osmia command.
@@ -56,6 +58,8 @@ func TestMain(m *testing.M) {
 	if os.Getenv(childEnv) != "" {
 		releasePath = os.Getenv(childReleaseEnv)
 		testOnlyPath = os.Getenv(childTestOnlyEnv)
+		// A child runs one test, which its parent admitted.
+		admission = procrunner.NewAdmission(0)
 		os.Exit(leakcheck.Run(m))
 	}
 	code, err := runWithOsmia(m)
@@ -245,6 +249,16 @@ func build(pkg, out, tags string) error {
 // keeps that budget far above the fixed limits of the memory of the engine,
 // such as the 64 MiB of the memtables that snapshots hold.
 const childMemoryLimit = "2GiB"
+
+// testMemory is the memory that one test may use with its osmia processes:
+// the limit of one process, childMemoryLimit. Most tests run one server,
+// and the tests of several servers run small ones.
+const testMemory = 2 << 30
+
+// admission bounds the tests that run at the same time, so that their osmia
+// processes together fit in the memory of the machine. parallel admits a
+// test. It has no bound in a child process of a self-test.
+var admission = procrunner.NewAdmission(testMemory)
 
 // osmiaEnv returns env, with GOMEMLIMIT=childMemoryLimit added unless env
 // sets GOMEMLIMIT. A test gives it as the environment of each osmia process

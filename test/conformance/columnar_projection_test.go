@@ -6,9 +6,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+
+	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 )
 
 // The tables of the tests of the columnar projection: cp_g without a tenant
@@ -94,16 +95,18 @@ func cpSame(t *testing.T, cl *client, what, tenant, table string, queries []stri
 }
 
 // cpAwaitParts waits until the server has more .cpart files than n, and
-// returns their number. A server that seals nothing fails at the limit of
-// the time of the tests.
+// returns their number. It fails the test when the server seals nothing
+// within processLimit.
 func cpAwaitParts(t *testing.T, s *osmiaServer, n float64) float64 {
 	t.Helper()
-	for {
-		if got := gauge(t, s, "osmia_columnar_parts"); got > n {
-			return got
-		}
-		pause(t, 20*time.Millisecond)
+	var got float64
+	if !procrunner.Until(processLimit, func() bool {
+		got = gauge(t, s, "osmia_columnar_parts")
+		return got > n
+	}) {
+		t.Fatalf("osmia_columnar_parts = %v after %s, want more than %v", got, processLimit, n)
 	}
+	return got
 }
 
 // cpBoth runs the statement sql with %[1]s for the name of the table on

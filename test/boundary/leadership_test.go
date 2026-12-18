@@ -35,7 +35,7 @@ func readyLeader(t *testing.T, l journal.Log) journal.LeaderState {
 func TestTellsTheLeadership(t *testing.T) {
 	t.Run("after the open", func(t *testing.T) {
 		forEachLogLayer(t, func(t *testing.T, ll logLayer) {
-			l := ll.openLog(t)
+			l := ll.open(t)
 			st := readyLeader(t, l)
 			if st.ReadyLSN != 0 {
 				t.Errorf("LeaderState of a log layer with no entries = %+v, want ReadyLSN 0", st)
@@ -60,7 +60,7 @@ func TestTellsTheLeadership(t *testing.T) {
 			if ll.restart == nil {
 				t.Skipf("the log layer %s keeps nothing across a restart", ll.name)
 			}
-			l := ll.openLog(t)
+			l := ll.open(t)
 			appendCommitted(t, l, payloads(1, 4)...)
 			l = ll.restart(t, l)
 			st := readyLeader(t, l)
@@ -72,7 +72,7 @@ func TestTellsTheLeadership(t *testing.T) {
 
 	t.Run("at Close", func(t *testing.T) {
 		forEachLogLayer(t, func(t *testing.T, ll logLayer) {
-			l := ll.openLog(t)
+			l := ll.open(t)
 			readyLeader(t, l)
 			_, changed := l.LeaderState()
 			if err := l.Close(); err != nil {
@@ -92,7 +92,7 @@ func TestTellsTheLeadership(t *testing.T) {
 // or after each entry whose commit WaitCommitted reported before the call.
 func TestConfirmsTheLeadershipForARead(t *testing.T) {
 	forEachLogLayer(t, func(t *testing.T, ll logLayer) {
-		l := ll.openLog(t)
+		l := ll.open(t)
 		readyLeader(t, l)
 		for i := 1; i <= 3; i++ {
 			ticket := mustAppend(t, l, payload(i))
@@ -121,7 +121,7 @@ func TestConfirmsTheLeadershipForARead(t *testing.T) {
 // another term names another entry.
 func TestWaitsForTheEntryOfTheTicket(t *testing.T) {
 	forEachLogLayer(t, func(t *testing.T, ll logLayer) {
-		l := ll.openLog(t)
+		l := ll.open(t)
 		first := mustAppend(t, l, payload(1))
 		if err := l.WaitCommitted(t.Context(), first); err != nil {
 			t.Fatalf("WaitCommitted(%d): %v", first.LSN(), err)

@@ -19,6 +19,9 @@ import (
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 	"google.golang.org/protobuf/types/known/durationpb"
+
+	"github.com/osmiadb/osmia/internal/testkit/procrunner"
+	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
 // The tests in this file attach workers to Consumers with Consume, settle
@@ -49,8 +52,9 @@ type consumeStream struct {
 	got    []*osmiav1.DeliveredMessage
 	err    error
 	ended  bool
-	// done is closed when the reader returned.
-	done chan struct{}
+	// reader is the call of the reader. Its Wait returns when the reader
+	// returned.
+	reader *testworkers.Calls
 }
 
 // close ends the stream from the client, and waits for its reader.
@@ -59,7 +63,9 @@ func (s *consumeStream) close(t *testing.T) {
 	if err := s.stream.Close(); err != nil {
 		t.Errorf("close the stream of Consume: %v", err)
 	}
-	<-s.done
+	if err := s.reader.Wait(); err != nil {
+		t.Error(err)
+	}
 }
 
 // consume opens a stream of Consume through c, and subscribes it to the
@@ -90,36 +96,47 @@ func (c *client) openConsume(t *testing.T) *consumeStream {
 
 // openConsumeIn opens a stream of Consume as openConsume does, with the
 // headers of the request of ctx.
+//
+// The stream has a context of its own, which takes the values of ctx but
+// not its end, so the stream does not end at the end of the context of the
+// test. Its cleanup ends it in a fixed order: the end of its context ends
+// the request, the close then waits for no response, and the reader then
+// returns. A close before the end of the context would wait for the
+// headers of a response, which the server sends with its first delivery.
 func (c *client) openConsumeIn(t *testing.T, ctx context.Context) *consumeStream {
 	t.Helper()
+	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	stream, err := c.db.Consume(ctx)
 	if err != nil {
+		cancel()
 		t.Fatalf("open a stream of Consume: %v", err)
 	}
-	done := make(chan struct{})
-	s := &consumeStream{stream: stream, done: done, leases: &c.leases}
-	//testcheck:allow the server sends the deliveries outside the test, so a reader holds the stream
-	go func() {
-		defer close(done)
+	s := &consumeStream{stream: stream, leases: &c.leases}
+	// The server sends the deliveries outside the test, so a reader holds
+	// the stream.
+	s.reader = testworkers.Start(1, func(int) error {
 		for {
 			res, err := stream.Receive()
 			s.mu.Lock()
 			if err != nil {
 				s.err, s.ended = err, true
 				s.mu.Unlock()
-				return
+				return nil
 			}
 			msg := res.GetMessage()
 			s.got = append(s.got, msg)
 			s.leases.Store(msg.GetReceipt(), lease{target: s.target, tenant: msg.GetTenant()})
 			s.mu.Unlock()
 		}
-	}()
+	})
 	t.Cleanup(func() {
+		cancel()
 		if err := stream.Close(); err != nil {
 			t.Errorf("close the stream of Consume: %v", err)
 		}
-		<-done
+		if err := s.reader.Wait(); err != nil {
+			t.Error(err)
+		}
 	})
 	return s
 }
@@ -147,9 +164,14 @@ func (s *consumeStream) next(t *testing.T) *osmiav1.DeliveredMessage {
 // fails when consumePatience passes with no new delivery.
 func (s *consumeStream) take(t *testing.T, n int) []*osmiav1.DeliveredMessage {
 	t.Helper()
-	deadline := osClock.Now().Add(consumePatience)
 	seen := 0
 	for {
+		// The wait ends at each new delivery, so its patience starts again.
+		moved := procrunner.Until(consumePatience, func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return len(s.got) >= n || len(s.got) > seen || s.ended
+		})
 		s.mu.Lock()
 		if len(s.got) >= n {
 			out := slices.Clone(s.got[:n])
@@ -162,44 +184,37 @@ func (s *consumeStream) take(t *testing.T, n int) []*osmiav1.DeliveredMessage {
 		if ended {
 			t.Fatalf("the stream of Consume ended with %v after %d of %d deliveries", err, got, n)
 		}
-		if got > seen {
-			seen = got
-			deadline = osClock.Now().Add(consumePatience)
-		}
-		if osClock.Now().After(deadline) {
+		if !moved {
 			t.Fatalf("the stream of Consume got %d of %d deliveries, and no delivery for %s", got, n, consumePatience)
 		}
-		pause(t, 5*time.Millisecond)
+		seen = got
 	}
 }
 
 // quiet checks that the stream gets no delivery for consumeQuiet.
 func (s *consumeStream) quiet(t *testing.T) {
 	t.Helper()
-	pause(t, consumeQuiet)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.got) > 0 {
-		t.Fatalf("the stream of Consume got %d deliveries, want none: %v", len(s.got), s.got)
-	}
+	procrunner.AssertQuietFor(t, consumeQuiet, "the stream of Consume got a delivery, want none", func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return len(s.got) == 0
+	})
 }
 
 // end waits for the end of the stream, and returns the error that ended it.
 func (s *consumeStream) end(t *testing.T) error {
 	t.Helper()
-	deadline := osClock.Now().Add(consumePatience)
-	for {
+	ended := procrunner.Until(consumePatience, func() bool {
 		s.mu.Lock()
-		err, ended := s.err, s.ended
-		s.mu.Unlock()
-		if ended {
-			return err
-		}
-		if osClock.Now().After(deadline) {
-			t.Fatalf("the stream of Consume did not end in %s", consumePatience)
-		}
-		pause(t, 5*time.Millisecond)
+		defer s.mu.Unlock()
+		return s.ended
+	})
+	if !ended {
+		t.Fatalf("the stream of Consume did not end in %s", consumePatience)
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.err
 }
 
 // lease names the target and the partition of a receipt.
@@ -1035,7 +1050,9 @@ func TestSIGTERMEndsAStreamOfConsumeBeforeItsSubscribeInit(t *testing.T) {
 	if err := cs.stream.SendHeaders(); err != nil {
 		t.Fatalf("send the headers of a stream of Consume: %v", err)
 	}
-	pause(t, consumeQuiet)
+	// The server gets the headers of the stream on its own time, and shows
+	// no sign of them.
+	procrunner.WaitWallClockAdvance(t, consumeQuiet)
 	start := osClock.Now()
 	if err := s.p.proc.Signal(syscall.SIGTERM); err != nil {
 		t.Fatalf("send SIGTERM to osmia: %v", err)

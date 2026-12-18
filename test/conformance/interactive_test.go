@@ -17,6 +17,8 @@ import (
 	"connectrpc.com/connect/v2/connecthttp"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
+
+	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 )
 
 // The tests in this file send interactive transactions: one stream of
@@ -31,13 +33,21 @@ type txStream struct {
 
 // transaction opens a stream of Transaction through c. The test closes the
 // stream at its end.
+//
+// The stream has a context of its own, which takes the values of the
+// context of the test but not its end. Its cleanup ends it in a fixed order:
+// the end of its context ends the request, and the close then waits for no
+// response, which the server sends only with its first answer.
 func (c *client) transaction(t *testing.T) *txStream {
 	t.Helper()
-	stream, err := c.db.Transaction(t.Context())
+	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
+	stream, err := c.db.Transaction(ctx)
 	if err != nil {
+		cancel()
 		t.Fatalf("open a stream of Transaction: %v", err)
 	}
 	t.Cleanup(func() {
+		cancel()
 		if err := stream.Close(); err != nil {
 			t.Errorf("close the stream of Transaction: %v", err)
 		}
@@ -404,12 +414,8 @@ func closableClient(t *testing.T, s *osmiaServer) (*client, func()) {
 // transaction in progress. Then it fails the test unless no snapshot lives.
 func awaitNoInteractive(t *testing.T, s *osmiaServer) {
 	t.Helper()
-	deadline := osClock.Now().Add(cancelPatience)
-	for interactiveCount(t, s, "osmia_queries_active") != 0 {
-		if osClock.Now().After(deadline) {
-			t.Fatalf("osmia_queries_active{kind=\"INTERACTIVE_TX\"} is not 0 %s after the client left", cancelPatience)
-		}
-		pause(t, 10*time.Millisecond)
+	if !procrunner.Until(cancelPatience, func() bool { return interactiveCount(t, s, "osmia_queries_active") == 0 }) {
+		t.Fatalf("osmia_queries_active{kind=\"INTERACTIVE_TX\"} is not 0 %s after the client left", cancelPatience)
 	}
 	if age := gauge(t, s, "osmia_snapshot_oldest_age_seconds"); age != 0 {
 		t.Errorf("osmia_snapshot_oldest_age_seconds = %v after the transaction aborted, want 0: no live snapshot", age)

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 )
 
 // starterEnv names the environment variable that makes
@@ -44,15 +45,16 @@ func TestChildProcessEndsWithTheTestBinary(t *testing.T) {
 		// This is the test binary that starts the child process. The child
 		// process gets its stdout, so the stdout stays open while the child
 		// process runs. The test binary ends at once.
-		cmd, err := childCommand(context.Background(), life)
+		cmd, err := childCommand(life)
 		if err != nil {
 			t.Fatal(err)
 		}
 		cmd.Stdout = os.Stdout
-		if err := cmd.Start(); err != nil {
+		p, err := procrunner.Start(context.Background(), cmd, rawLine)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := fmt.Fprintln(os.Stderr, cmd.Process.Pid); err != nil {
+		if _, err := fmt.Fprintln(os.Stderr, p.Pid()); err != nil {
 			t.Fatal(err)
 		}
 		syscall.Exit(2)

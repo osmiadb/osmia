@@ -8,6 +8,8 @@ import (
 	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"google.golang.org/protobuf/types/known/durationpb"
+
+	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 )
 
 // The tests in this file add ticks to Schedules with TRIGGER SCHEDULE,
@@ -300,23 +302,24 @@ func TestScheduleTicksAreConsumedAndSettled(t *testing.T) {
 // waitAny waits for the next delivery of either stream, and returns it.
 func waitAny(t *testing.T, streams ...*consumeStream) *osmiav1.DeliveredMessage {
 	t.Helper()
-	deadline := osClock.Now().Add(consumePatience)
-	for {
+	var m *osmiav1.DeliveredMessage
+	take := func() bool {
 		for _, s := range streams {
 			s.mu.Lock()
 			if len(s.got) > 0 {
-				m := s.got[0]
+				m = s.got[0]
 				s.got = s.got[1:]
 				s.mu.Unlock()
-				return m
+				return true
 			}
 			s.mu.Unlock()
 		}
-		if osClock.Now().After(deadline) {
-			t.Fatalf("no stream of Consume got a delivery for %s", consumePatience)
-		}
-		pause(t, 5*time.Millisecond)
+		return false
 	}
+	if !procrunner.Until(consumePatience, take) {
+		t.Fatalf("no stream of Consume got a delivery for %s", consumePatience)
+	}
+	return m
 }
 
 // waitRows waits until the query sql with no tenant gives the rows want,
@@ -324,14 +327,8 @@ func waitAny(t *testing.T, streams ...*consumeStream) *osmiav1.DeliveredMessage 
 // due run on the server after the clock moved.
 func waitRows(t *testing.T, cl *client, sql string, columns []*osmiav1.Column, want []*osmiav1.Row) {
 	t.Helper()
-	deadline := osClock.Now().Add(consumePatience)
-	for {
-		rows := cl.queryNotRecorded(t, "", sql)
-		if len(rows) == len(want) || osClock.Now().After(deadline) {
-			break
-		}
-		pause(t, 5*time.Millisecond)
-	}
+	// After the patience, the check below reports the rows.
+	procrunner.Until(consumePatience, func() bool { return len(cl.queryNotRecorded(t, "", sql)) == len(want) })
 	cl.checkQueryIn(t, "", sql, columns, want, true)
 }
 

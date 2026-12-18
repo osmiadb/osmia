@@ -3,7 +3,6 @@ package conformance
 import (
 	"errors"
 	"net"
-	"os"
 	"slices"
 	"syscall"
 	"testing"
@@ -188,13 +187,16 @@ func connects(t *testing.T, addr string) bool {
 // baseURL returns the URL of the server.
 func (s *osmiaServer) baseURL() string { return "http://" + s.addr }
 
-// stop sends SIGTERM to the server, and returns its exit code.
+// stop sends SIGTERM to the server, and returns its exit code. A server
+// that does not exit within processLimit gets SIGQUIT, so that its stderr
+// shows its stacks, and the test fails.
 func (s *osmiaServer) stop(t *testing.T) int {
 	t.Helper()
-	if err := s.p.proc.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
-		t.Fatalf("send SIGTERM to osmia: %v", err)
+	exit, err := s.p.proc.Stop(processLimit)
+	if err != nil {
+		t.Fatalf("stop osmia: %v", err)
 	}
-	return s.p.wait(t)
+	return exit.Code()
 }
 
 func TestServerAnswersAndStopsOnSIGTERM(t *testing.T) {

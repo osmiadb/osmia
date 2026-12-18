@@ -9,6 +9,8 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+
+	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 )
 
 // The tests in this file pause and resume Consumers and Queues with Control.
@@ -191,16 +193,12 @@ func TestConsumerPauseHoldsTheDeliveriesUntilResume(t *testing.T) {
 		}
 		cl.emitIn(t, "", sqlStep("EMIT INTO jobs (type) VALUES ('e4')"))
 		advance(11 * time.Second)
-		deadline := osClock.Now().Add(streamPatience)
-		for {
-			rows := cl.queryNotRecorded(t, "", "SELECT dead_letter_count FROM system.consumer_stats")
-			if len(rows) == 1 && rows[0].GetValues()[0].GetUint64Value() == 2 {
-				break
-			}
-			if osClock.Now().After(deadline) {
-				t.Fatalf("after ack_wait the DLQ of the paused consumer has %v, want the 2 events in process", rows)
-			}
-			pause(t, 10*time.Millisecond)
+		var rows []*osmiav1.Row
+		if !procrunner.Until(streamPatience, func() bool {
+			rows = cl.queryNotRecorded(t, "", "SELECT dead_letter_count FROM system.consumer_stats")
+			return len(rows) == 1 && rows[0].GetValues()[0].GetUint64Value() == 2
+		}) {
+			t.Fatalf("after ack_wait the DLQ of the paused consumer has %v, want the 2 events in process", rows)
 		}
 		cl.batchIn(t, "", sqlStep("REDRIVE FROM dead_letters(w)"))
 		cs.quiet(t)

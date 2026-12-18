@@ -303,10 +303,9 @@ func TestShutdownEndsAtOnceOnASecondSignal(t *testing.T) {
 			if err := s.p.proc.Signal(c.second); err != nil {
 				t.Fatalf("send %v to osmia: %v", c.second, err)
 			}
-			<-s.p.exited
-			ws, ok := s.p.state.Sys().(syscall.WaitStatus)
-			if !ok || !ws.Signaled() || ws.Signal() != c.second {
-				t.Fatalf("osmia ended with %v after a second signal, want the end by %v", s.p.state, c.second)
+			exit := s.p.waitExit(t)
+			if sig, ok := exit.Signal(); !ok || sig != c.second {
+				t.Fatalf("osmia ended with %v after a second signal, want the end by %v", exit, c.second)
 			}
 			if res, err := http.ReadResponse(br, nil); err == nil {
 				if cerr := res.Body.Close(); cerr != nil {

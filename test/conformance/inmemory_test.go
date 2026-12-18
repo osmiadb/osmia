@@ -1,7 +1,6 @@
 package conformance
 
 import (
-	"context"
 	"encoding/json/v2"
 	"maps"
 	"net/http"
@@ -17,6 +16,8 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
+
+	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 )
 
 // osClock is the clock of the operating system. The tests compare the
@@ -124,18 +125,6 @@ func checkClock(t *testing.T, c *client, delta, total time.Duration) time.Time {
 	return now
 }
 
-// pause waits for d of real time.
-func pause(t *testing.T, d time.Duration) {
-	t.Helper()
-	//testcheck:allow the server runs outside the test, so the test waits on real time
-	ctx, cancel := context.WithTimeout(t.Context(), d)
-	defer cancel()
-	<-ctx.Done()
-	if t.Context().Err() != nil {
-		t.Fatalf("the test ended while it waited: %v", t.Context().Err())
-	}
-}
-
 // The virtual clock starts at the time of the operating system. It moves
 // with real time, and AdvanceClock moves it forward.
 func TestAdvanceClockMovesTheVirtualClock(t *testing.T) {
@@ -148,7 +137,7 @@ func TestAdvanceClockMovesTheVirtualClock(t *testing.T) {
 			cl := newClient(t, startIn(t, c.configuration), c.entryPoint)
 			first := checkClock(t, cl, time.Nanosecond, time.Nanosecond)
 			const wait = 100 * time.Millisecond
-			pause(t, wait)
+			procrunner.WaitWallClockAdvance(t, wait)
 			second := checkClock(t, cl, time.Hour, time.Hour+time.Nanosecond)
 			if got := second.Sub(first); got < time.Hour+wait {
 				t.Errorf("the virtual clock moved by %s between two calls, want at least %s", got, time.Hour+wait)
@@ -283,7 +272,7 @@ func TestFreezeClockStopsTheVirtualClock(t *testing.T) {
 				t.Errorf("FreezeClock stopped the clock at %s, want between %s and %s", at, before, after)
 			}
 			const wait = 100 * time.Millisecond
-			pause(t, wait)
+			procrunner.WaitWallClockAdvance(t, wait)
 			readClock(t, cl, at, true)
 			if again := freezeClock(t, cl); !again.Equal(at) {
 				t.Errorf("a second FreezeClock stopped the clock at %s, want %s", again, at)
@@ -293,14 +282,14 @@ func TestFreezeClockStopsTheVirtualClock(t *testing.T) {
 			if now, frozen := clockOf(t, "AdvanceClock", res, err); !now.Equal(at) || !frozen {
 				t.Errorf("AdvanceClock(1h) of a frozen clock = %s, frozen %v, want %s, frozen", now, frozen, at)
 			}
-			pause(t, wait)
+			procrunner.WaitWallClockAdvance(t, wait)
 			readClock(t, cl, at, true)
 			start := osClock.Now()
 			un, err := cl.test.UnfreezeClock(t.Context(), &osmiav1.UnfreezeClockRequest{})
 			if now, frozen := clockOf(t, "UnfreezeClock", un, err); !now.Equal(at) || frozen {
 				t.Errorf("UnfreezeClock = %s, frozen %v, want %s, not frozen", now, frozen, at)
 			}
-			pause(t, wait)
+			procrunner.WaitWallClockAdvance(t, wait)
 			res2, err := cl.test.GetClock(t.Context(), &osmiav1.GetClockRequest{})
 			now, frozen := clockOf(t, "GetClock", res2, err)
 			if elapsed := osClock.Now().Sub(start); frozen || now.Before(at.Add(wait)) || now.After(at.Add(elapsed)) {

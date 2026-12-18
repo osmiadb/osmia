@@ -12,7 +12,7 @@ func TestAnalyzerReportsWaitsThatTestCodeWritesByHand(t *testing.T) {
 	const base = "github.com/osmiadb/osmia/"
 	analysistest.Run(
 		t, analysistest.TestData(), Analyzer,
-		base+"a", base+"test/suite", base+"nilchannel", base+"bothready",
+		base+"a", base+"test/suite", base+"test/harness", base+"internal/helpertest", base+"nilchannel", base+"bothready",
 		base+"withmain", base+"helpermain", base+"emptymain", base+"bypassmain", base+"discardmain", base+"discardblank",
 	)
 }

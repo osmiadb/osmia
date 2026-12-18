@@ -60,7 +60,7 @@ func TestARebuildWithASeekMatchesTheProcessingFromScratch(t *testing.T) {
 		t.Fatal(err)
 	}
 	if p.addr == "" {
-		t.Fatalf("the server did not start: %s", p.out.text())
+		t.Fatalf("the server did not start: %s", p.stdout())
 	}
 	defer func() {
 		if _, _, err := endServer(p, dir, 0, syscall.SIGTERM); err != nil {

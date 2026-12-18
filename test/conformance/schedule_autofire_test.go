@@ -11,6 +11,8 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+
+	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 )
 
 // The tests in this file check the automatic firing of the Schedules: the
@@ -43,17 +45,14 @@ func (c *client) scheduleStat(t *testing.T, name string, cols ...string) []*osmi
 // clock, so the test waits for it; it fails after consumePatience.
 func (c *client) waitSchedule(t *testing.T, name string, cols []string, ok func(v []*osmiav1.Value) bool) []*osmiav1.Value {
 	t.Helper()
-	deadline := osClock.Now().Add(consumePatience)
-	for {
-		v := c.scheduleStat(t, name, cols...)
-		if ok(v) {
-			return v
-		}
-		if osClock.Now().After(deadline) {
-			t.Fatalf("the columns %v of the schedule %s are %v after %s", cols, name, v, consumePatience)
-		}
-		pause(t, 5*time.Millisecond)
+	var v []*osmiav1.Value
+	if !procrunner.Until(consumePatience, func() bool {
+		v = c.scheduleStat(t, name, cols...)
+		return ok(v)
+	}) {
+		t.Fatalf("the columns %v of the schedule %s are %v after %s", cols, name, v, consumePatience)
 	}
+	return v
 }
 
 // waitSkipped waits until the Schedule name has skipped want times.

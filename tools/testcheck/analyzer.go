@@ -4,6 +4,8 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -23,6 +25,47 @@ var Analyzer = &analysis.Analyzer{
 
 // directive begins the comment that allows one place.
 const directive = "//testcheck:allow"
+
+// faultHelpers are the files, from the root of the module, where the
+// directive may stand in test code. Their code makes a fault of a server
+// process or of a load at a time, as a crash or a client that goes away
+// does, and so starts a goroutine or waits on real time on purpose. Other
+// test code moves such a place into a helper package, such as
+// internal/testkit/procrunner or internal/testkit/testworkers, or into a
+// bubble of testing/synctest.
+var faultHelpers = []string{
+	"test/harness/child.go",
+	"test/harness/crashpoint_probe_osmiatest.go",
+	"test/harness/crashpoint_server_osmiatest.go",
+	"test/harness/race.go",
+	"test/harness/selfstop_unix.go",
+	"test/harness/server.go",
+	"test/harness/serverfault.go",
+	"test/harness/txload.go",
+}
+
+// mayAllow reports whether the directive may stand in the file rel, from
+// the root of the module: a file of faultHelpers, or a file that is not a
+// test file of a helper package, under internal/testkit/ or with a name
+// that ends in test under internal/. testcheck checks no code of a helper
+// package, so the directive there allows nothing.
+func mayAllow(rel string) bool {
+	if slices.Contains(faultHelpers, rel) {
+		return true
+	}
+	if strings.HasSuffix(rel, "_test.go") {
+		return false
+	}
+	dir := path.Dir(rel)
+	return strings.HasPrefix(dir, "internal/testkit/") || strings.HasPrefix(dir, "internal/") && strings.HasSuffix(path.Base(dir), "test")
+}
+
+// relFile returns the file name, from the root of the module, of the file
+// filename of the package pkg.
+func relFile(pkg, filename string) string {
+	dir := strings.TrimSuffix(strings.TrimPrefix(pkg, module+"/"), "_test")
+	return dir + "/" + filepath.Base(filename)
+}
 
 // limits are the functions of the package context that give a context a
 // time limit.
@@ -346,11 +389,15 @@ func allowances(pass *analysis.Pass) (map[place]*allowance, error) {
 				if !ok || reason != "" && !strings.HasPrefix(reason, " ") {
 					continue
 				}
+				p := position(pass, c.Pos())
+				if rel := relFile(pass.Pkg.Path(), p.Filename); !mayAllow(rel) {
+					pass.Reportf(c.Pos(), "%s may stand only in the fault helpers of test/harness (%s), and not in %s; move the place into a helper package, such as internal/testkit/procrunner or internal/testkit/testworkers, or into a bubble of testing/synctest", directive, strings.Join(faultHelpers, ", "), rel)
+					continue
+				}
 				if strings.TrimSpace(reason) == "" {
 					pass.Reportf(c.Pos(), "%s needs the reason after it", directive)
 				}
 				tf := pass.Fset.File(c.Pos())
-				p := position(pass, c.Pos())
 				if src == nil {
 					b, err := pass.ReadFile(p.Filename)
 					if err != nil {

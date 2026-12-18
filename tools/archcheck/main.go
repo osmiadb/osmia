@@ -1072,7 +1072,7 @@ func checkModuleImports(p Package, allowed func(string) bool, policy string) []s
 const (
 	cmdPolicy               = "the commands under cmd/ may import only internal/cli, internal/dberr, internal/server, internal/process/{config,halt,memlimit}, internal/logging, internal/environment/clock, internal/testkit/testport, and internal/gen/..."
 	cmdTestPolicy           = cmdPolicy + ", and in their tests the test-only helpers of internal/testkit/ and of those packages"
-	conformancePolicy       = "test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, internal/gen/osmia/v1/..., and internal/gen/defs/..."
+	conformancePolicy       = "test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/testkit/procrunner, internal/environment/clock, internal/gen/osmia/v1/..., and internal/gen/defs/..."
 	conformanceModulePolicy = "test/conformance may import of the module only test/querygen and test/rangegen"
 	generatorPolicy         = "the code of test/querygen and test/rangegen, which test/conformance runs, may import only internal/format/keyspace/bitmap, internal/testkit/choice, and internal/testkit/testport"
 	generatorModulePolicy   = "the code of test/querygen and test/rangegen, which test/conformance runs, may import no package of the module outside internal/"
@@ -1207,7 +1207,7 @@ func cmdTestAllowedInternal(to string) bool {
 // internal/<to>. Only test-runner plumbing and generated definitions are
 // permitted so conformance tests stay black-box.
 func conformanceAllowedInternal(to string) bool {
-	return under(to, []string{"testkit/leakcheck", "testkit/testworkers", "environment/clock", "gen/osmia/v1", "gen/defs"})
+	return under(to, []string{"testkit/leakcheck", "testkit/testworkers", "testkit/procrunner", "environment/clock", "gen/osmia/v1", "gen/defs"})
 }
 
 // conformanceAllowedModule reports whether test/conformance may import the

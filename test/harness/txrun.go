@@ -357,17 +357,17 @@ func endServer(p *serverProcess, dir string, i int, sig syscall.Signal) (_ check
 	if err = errors.Join(signalErr, err); err != nil {
 		return check.Stop{}, false, err
 	}
-	stdout := p.out.text()
-	for name, out := range map[string]string{"stdout": stdout, "stderr": p.stderr.String()} {
+	stdout, stderr := p.stdout(), p.stderr()
+	for name, out := range map[string]string{"stdout": stdout, "stderr": stderr} {
 		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("life-%d.%s", i, name)), []byte(out), 0o644); err != nil {
 			return check.Stop{}, false, fmt.Errorf("keep the %s of the server process: %w", name, err)
 		}
 	}
-	if raceReported(p.stderr.Bytes()) {
+	if raceReported([]byte(stderr)) {
 		return check.Stop{}, false, fmt.Errorf("the server process of life %d reported a data race; its stderr is kept in %s", i, filepath.Join(dir, fmt.Sprintf("life-%d.stderr", i)))
 	}
 	if code == childFailed {
-		return check.Stop{}, false, fmt.Errorf("the server process could not run the server: %s", strings.TrimSpace(p.stderr.String()))
+		return check.Stop{}, false, fmt.Errorf("the server process could not run the server: %s", strings.TrimSpace(stderr))
 	}
 	lines, err := check.ParseLogLines([]byte(stdout))
 	if err != nil {
@@ -378,7 +378,7 @@ func endServer(p *serverProcess, dir string, i int, sig syscall.Signal) (_ check
 	}
 	stop := check.Stop{Stopped: code != 0, ExitCode: code, Lines: lines}
 	if code != 0 {
-		stop.Cause = fmt.Sprintf("the server process of life %d exited with the code %d after %v; its stderr: %s", i, code, sig, strings.TrimSpace(p.stderr.String()))
+		stop.Cause = fmt.Sprintf("the server process of life %d exited with the code %d after %v; its stderr: %s", i, code, sig, strings.TrimSpace(stderr))
 	}
 	return stop, ran, nil
 }

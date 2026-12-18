@@ -14,11 +14,13 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/testkit/leakcheck"
+	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
 // TestMain fails the run when the tests left a fault on, a defect on, or a
@@ -136,13 +138,32 @@ func awaitReleased() {
 	}
 }
 
-// startAsync runs Start in a goroutine, and returns a channel that gets its
-// result.
-func startAsync() <-chan error {
-	c := make(chan error, 1)
-	//testcheck:allow Start waits for the requests of the test, so it runs beside the test
-	go func() { c <- Start() }()
-	return c
+// asyncStart is a call of Start beside the test. Start waits for the
+// requests of the test, so it runs beside the test.
+type asyncStart struct {
+	call *testworkers.Calls
+	// returned is set when Start has returned err.
+	returned atomic.Bool
+	err      error
+}
+
+// startAsync calls Start beside the test.
+func startAsync() *asyncStart {
+	a := &asyncStart{}
+	a.call = testworkers.Start(1, func(int) error {
+		a.err = Start()
+		a.returned.Store(true)
+		return nil
+	})
+	return a
+}
+
+// wait waits until Start returns, and returns its result.
+func (a *asyncStart) wait() error {
+	if err := a.call.Wait(); err != nil {
+		return err
+	}
+	return a.err
 }
 
 func TestRequestsChangeAndReadThePorts(t *testing.T) {
@@ -217,13 +238,11 @@ func TestRequestsChangeAndReadThePorts(t *testing.T) {
 		t.Errorf("Threshold after the request that turns the small thresholds off = %d, want 100", got)
 	}
 
-	select {
-	case err := <-started:
-		t.Fatalf("Start returned %v before the resume request", err)
-	default:
+	if started.returned.Load() {
+		t.Fatalf("Start returned %v before the resume request", started.err)
 	}
 	send(`{"op":"resume"}`)
-	if err := <-started; err != nil {
+	if err := started.wait(); err != nil {
 		t.Fatalf("Start returned %v after the resume request, want nil", err)
 	}
 	if got := send(`{"op":"scene","name":"split"}`); got["count"] != 2.0 {
@@ -475,7 +494,7 @@ func TestStartFailsWhenTheConnectionEndsBeforeResume(t *testing.T) {
 	if err := conn.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-started; err == nil || !strings.Contains(err.Error(), "before the resume request") {
+	if err := started.wait(); err == nil || !strings.Contains(err.Error(), "before the resume request") {
 		t.Errorf("Start = %v, want an error about the connection that ended", err)
 	}
 }
@@ -487,18 +506,21 @@ func TestStartFailsWhenARequestIsTooLong(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		if err := conn.Close(); err != nil {
-			t.Error(err)
-		}
-	}()
-	//testcheck:allow the write waits until Start reads the request or closes the connection
-	go func() {
-		// The write fails when Start closes the connection first.
+	// The write waits until Start reads the request or closes the
+	// connection, so it runs beside the test. It fails when Start closes the
+	// connection first.
+	write := testworkers.Start(1, func(int) error {
 		_, _ = conn.Write([]byte(strings.Repeat("x", bufio.MaxScanTokenSize+1)))
-	}()
-	if err := <-started; err == nil || !strings.Contains(err.Error(), "read a request") {
+		return nil
+	})
+	if err := started.wait(); err == nil || !strings.Contains(err.Error(), "read a request") {
 		t.Errorf("Start = %v, want an error about the request", err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Error(err)
+	}
+	if err := write.Wait(); err != nil {
+		t.Error(err)
 	}
 }
 

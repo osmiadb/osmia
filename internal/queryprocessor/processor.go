@@ -136,6 +136,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/osmiadb/osmia/internal/closeonce"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -781,6 +782,8 @@ type snapshot struct {
 	snapshots *Snapshots
 	catalog   *catalog.Version
 	catalogs  *catalog.Versions
+	// closed makes the release of Close run once.
+	closed closeonce.Once
 }
 
 // Taken returns the leader time at which the leader took the snapshot.
@@ -803,11 +806,14 @@ func (s *snapshot) Columnar() txn.ColumnarView {
 }
 
 // Close removes the snapshot from the registry, releases its catalog, and
-// closes its view.
+// closes its view. A second Close does nothing, and returns nil, so that it
+// releases no entry, catalog, or view of another snapshot.
 func (s *snapshot) Close() error {
-	s.snapshots.release(s.entry)
-	s.catalogs.Release(s.catalog)
-	return s.View.Close()
+	return s.closed.Do(func() error {
+		s.snapshots.release(s.entry)
+		s.catalogs.Release(s.catalog)
+		return s.View.Close()
+	})
 }
 
 // snapshot waits until the State Machine applied the entries up to lsn, and

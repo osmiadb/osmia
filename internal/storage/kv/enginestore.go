@@ -100,11 +100,6 @@ type EngineStore struct {
 	stage        *background.Stage
 	turn         *Turn
 
-	// writeMu lets one Write at a time use ops, the operations of a batch
-	// for the storage engine.
-	writeMu sync.Mutex
-	ops     []memtable.Op
-
 	// flushWake gets a value when the stage has work: at a freeze, when the
 	// disk may have room, and when the store breaks. It holds one value at
 	// most, so that a send never waits. flushMu guards the fields after it.
@@ -133,14 +128,9 @@ type EngineStore struct {
 	// last urgent step ends, in nanoseconds.
 	paceEnd atomic.Int64
 
-	// broken is closed when the storage engine breaks, and err holds the
-	// error that broke it.
-	broken     chan struct{}
-	brokenOnce sync.Once
-	err        atomic.Pointer[error]
-	// reported is true after the Store called OnBroken.
+	// reported is true after the Store called OnBroken. The storage engine
+	// keeps whether it broke or closed, and the error that broke it.
 	reported atomic.Bool
-	closed   atomic.Bool
 
 	// stalled is the time in nanoseconds for which Writes waited for a
 	// flush, and stepBytes the bytes that the steps wrote, by their kinds.
@@ -228,7 +218,7 @@ func Open(fsys vfs.FS, dir string, o Options) (*EngineStore, error) {
 	s := &EngineStore{
 		pool: pool, ownsPool: ownsPool,
 		dir: dir, clock: o.Clock, fixed: fixed, onBroken: o.OnBroken,
-		flushWake: make(chan struct{}, 1), broken: make(chan struct{}),
+		flushWake: make(chan struct{}, 1),
 		flushPass: o.flushPass, flushPassEnd: o.flushPassEnd,
 	}
 	e, err := engine.Open(engine.Options{
@@ -273,53 +263,38 @@ func signal(c chan struct{}) {
 }
 
 // brokenBy is the function that the storage engine calls once, from the
-// goroutine that broke it, which can hold a lock of the storage engine. It
-// keeps the error, and wakes the stage, which ends, and the task, whose
-// failure function calls OnBroken. It does not wait.
-func (s *EngineStore) brokenBy(err error) {
-	s.brokenOnce.Do(func() {
-		s.err.Store(&err)
-		close(s.broken)
-		if s.task != nil {
-			s.task.Wake()
-		}
-	})
+// goroutine that broke it, which can hold a lock of the storage engine,
+// after the channel Broken of the engine closed: the stage sees that
+// channel, and ends. It wakes the task, whose failure function calls
+// OnBroken. It does not wait.
+func (s *EngineStore) brokenBy(error) {
+	if s.task != nil {
+		s.task.Wake()
+	}
 }
 
 // Broken returns the error that broke the Store, or nil. The Store breaks
 // at once when a write, a step, or a read fails, also before it calls
 // OnBroken.
-func (s *EngineStore) Broken() error {
-	if err := s.err.Load(); err != nil {
-		return *err
-	}
-	return nil
-}
+func (s *EngineStore) Broken() error { return s.e.Failure() }
 
-// isBroken reports whether the storage engine broke.
-func (s *EngineStore) isBroken() bool {
-	select {
-	case <-s.broken:
-		return true
-	default:
-		return false
-	}
-}
-
-// report calls OnBroken with the error that broke the Store, once. The
+// report calls OnBroken with err, the error that broke the Store, once. The
 // caller holds no lock.
-func (s *EngineStore) report() {
+func (s *EngineStore) report(err error) {
 	if s.onBroken == nil || skipReport || !s.reported.CompareAndSwap(false, true) {
 		return
 	}
-	s.onBroken(*s.err.Load())
+	s.onBroken(err)
 }
 
 // stepFailed is the failure function of the task: a step of the task fails
-// only when the Store broke. It calls OnBroken.
+// only when the Store broke, with the error that broke it. It calls
+// OnBroken.
 func (s *EngineStore) stepFailed(err error) {
-	s.brokenBy(err)
-	s.report()
+	if broke := s.e.Failure(); broke != nil {
+		err = broke
+	}
+	s.report(err)
 }
 
 // stall is the function OnStall of the storage engine: it measures the
@@ -479,7 +454,7 @@ func (s *EngineStore) flushLoop(ctx context.Context) error {
 		//detcheck:allow the stage of the flushes waits for its next wake, the break, or its stop
 		select {
 		case <-s.flushWake:
-		case <-s.broken:
+		case <-s.e.Broken():
 		case <-ctx.Done():
 			return nil
 		}
@@ -547,46 +522,27 @@ func (s *EngineStore) flushSteps() (bool, error) {
 	}
 }
 
-// check returns the error that every method returns now, or nil.
-func (s *EngineStore) check() error {
-	if s.closed.Load() {
-		return ErrClosed
-	}
-	if err := s.err.Load(); err != nil {
-		return *err
-	}
-	return nil
-}
-
-// storeErr returns ErrClosed after Close, in place of the error of a call of
-// the storage engine, which has its own error for a closed engine.
-func (s *EngineStore) storeErr(err error) error {
-	if err != nil && (s.closed.Load() || errors.Is(err, engine.ErrClosed)) {
+// storeErr returns ErrClosed in place of the error of a call of the storage
+// engine for a closed engine. The storage engine returns that error first
+// after Close, also after a break.
+func storeErr(err error) error {
+	if errors.Is(err, engine.ErrClosed) {
 		return ErrClosed
 	}
 	return err
 }
 
 func (s *EngineStore) Get(key []byte) ([]byte, bool, error) {
-	if s.closed.Load() {
-		return nil, false, ErrClosed
-	}
 	v, ok, err := s.e.Get(key)
-	return v, ok, s.storeErr(err)
+	return v, ok, storeErr(err)
 }
 
 func (s *EngineStore) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
-	if s.closed.Load() {
-		return ErrClosed
-	}
-	return s.storeErr(s.e.Scan(rangeOf(lower, upper), fn))
+	return storeErr(s.e.Scan(rangeOf(lower, upper), fn))
 }
 
 func (s *EngineStore) ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error {
-	if s.closed.Load() {
-		return ErrClosed
-	}
-	return s.storeErr(s.e.ScanReverse(rangeOf(lower, upper), fn))
+	return storeErr(s.e.ScanReverse(rangeOf(lower, upper), fn))
 }
 
 // rangeOf returns the range of the storage engine from lower up to upper. A
@@ -603,17 +559,22 @@ func rangeOf(lower, upper []byte) base.Range {
 // while a memtable waits for its flush and the active memtable is full. A
 // Write that waits when the Store breaks returns the error that broke it.
 // The storage engine keeps the large values of b and its applied record, and
-// b never changes them.
+// b never changes them. Write is ReserveWrite, and then Insert of the
+// Reservation with no function for the durability.
 func (s *EngineStore) Write(b *Batch) error {
-	if s.closed.Load() {
-		return ErrClosed
-	}
 	if len(b.ops) == 0 && b.applied == nil {
-		return s.check()
+		return storeErr(s.e.Err())
 	}
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	ops := s.ops[:0]
+	ops, err := s.engineOps(b)
+	if err != nil {
+		return err
+	}
+	return storeErr(s.e.Write(ops, b.applied))
+}
+
+// engineOps returns the operations of b for the storage engine.
+func (s *EngineStore) engineOps(b *Batch) ([]memtable.Op, error) {
+	ops := make([]memtable.Op, 0, len(b.ops))
 	for i := range b.ops {
 		o := &b.ops[i]
 		switch o.kind {
@@ -624,21 +585,64 @@ func (s *EngineStore) Write(b *Batch) error {
 		case opDeleteRange:
 			ops = append(ops, memtable.DeleteRange(rangeOf(b.keyOf(o), b.endOf(o))))
 		default:
-			return fmt.Errorf("write a batch to the key-value store in %s: the write %d of the batch has the kind %d, which is not a kind", s.dir, i, o.kind)
+			return nil, fmt.Errorf("write a batch to the key-value store in %s: the write %d of the batch has the kind %d, which is not a kind", s.dir, i, o.kind)
 		}
 	}
-	err := s.e.Write(ops, b.applied)
-	clear(ops)
-	s.ops = ops[:0]
-	return s.storeErr(err)
+	return ops, nil
+}
+
+// Reservation is the room of the next batch of a Store, which ReserveWrite
+// returns. While it is open, no other write of the Store runs. The caller
+// ends it with Insert or with Release.
+type Reservation struct {
+	s *EngineStore
+	r *engine.Reservation
+}
+
+// ReserveWrite waits until the Store has room for the next batch, as Write
+// does, and returns a Reservation of that room. Every wait of a write is in
+// ReserveWrite: Insert never waits for a flush. So an owner whose readers
+// take a lock that it holds around Insert takes that lock only after
+// ReserveWrite returned, and never calls ReserveWrite or Write while it holds
+// that lock. A ReserveWrite that waits when the Store breaks returns the
+// error that broke it.
+func (s *EngineStore) ReserveWrite() (Reservation, error) {
+	r, err := s.e.ReserveWrite()
+	if err != nil {
+		return Reservation{}, storeErr(err)
+	}
+	return Reservation{s: s, r: r}, nil
+}
+
+// Insert gives the writes of b to the storage engine as one batch, in the
+// room of r, and ends r. It never waits. When it returns nil, the flush that
+// makes the batch durable calls onDurable after the durable state holds the
+// batch, and before AfterFlush, from the goroutine of the flush with no lock
+// of the Store held: a Flush, a WaitFlushed, or a Close that waits for the
+// batch returns after the call. onDurable may call Batches, Unflushed, and
+// DurableApplied, and no other method of the Store. When Insert fails, or
+// the Store breaks before that flush, no one calls onDurable, and the caller
+// keeps what it releases. onDurable can be nil.
+func (r Reservation) Insert(b *Batch, onDurable func()) error {
+	ops, err := r.s.engineOps(b)
+	if err != nil {
+		r.r.Release()
+		return err
+	}
+	return storeErr(r.r.Insert(ops, b.applied, onDurable))
+}
+
+// Release ends r with no batch. It does nothing after Insert or Release, or
+// on the zero Reservation, so a caller may defer it.
+func (r Reservation) Release() {
+	if r.r != nil {
+		r.r.Release()
+	}
 }
 
 func (s *EngineStore) Applied() ([]byte, error) {
-	if s.closed.Load() {
-		return nil, ErrClosed
-	}
 	rec, err := s.e.Applied()
-	return rec, s.storeErr(err)
+	return rec, storeErr(err)
 }
 
 // Batches returns the number of the last batch that a Write finished, and
@@ -648,14 +652,18 @@ func (s *EngineStore) Applied() ([]byte, error) {
 // writer reads the number of its own batch right after its Write.
 func (s *EngineStore) Batches() (written, durable uint64) { return s.e.Batches() }
 
+// Unflushed reports whether a batch that a Write finished waits for the end
+// of the flush that makes it durable: its calls of onDurable and of
+// AfterFlush. It stays true while those calls run, also when Batches already
+// reports the batch durable, so an owner that flushes when it is true
+// waits for them, as Flush does.
+func (s *EngineStore) Unflushed() bool { return s.e.Unflushed() }
+
 // DurableApplied returns the applied record of the durable state: the record
 // of the last batch that a flush made durable, or nil when there is none.
 func (s *EngineStore) DurableApplied() ([]byte, error) {
-	if s.closed.Load() {
-		return nil, ErrClosed
-	}
 	rec, err := s.e.DurableApplied()
-	return rec, s.storeErr(err)
+	return rec, storeErr(err)
 }
 
 // Freeze freezes the active memtable, so that the stage flushes it, and
@@ -663,10 +671,7 @@ func (s *EngineStore) DurableApplied() ([]byte, error) {
 // until DurableApplied returns the applied record of each batch that a Write
 // made before.
 func (s *EngineStore) Freeze() error {
-	if s.closed.Load() {
-		return ErrClosed
-	}
-	return s.storeErr(s.e.Freeze())
+	return storeErr(s.e.Freeze())
 }
 
 // WaitFlushed waits until each batch up to the number batch, as Batches
@@ -677,28 +682,19 @@ func (s *EngineStore) Freeze() error {
 // of the writes. A WaitFlushed that waits when the Store breaks returns the
 // error that broke it.
 func (s *EngineStore) WaitFlushed(batch uint64) error {
-	if s.closed.Load() {
-		return ErrClosed
-	}
-	return s.storeErr(s.e.WaitFlushed(batch))
+	return storeErr(s.e.WaitFlushed(batch))
 }
 
 // Flush freezes the active memtable and waits until the stage flushed it, so that each batch that a Write made before is durable, and AfterFlush of the flush returned. A
 // Flush that waits when the Store breaks returns the error that broke it.
 func (s *EngineStore) Flush() error {
-	if s.closed.Load() {
-		return ErrClosed
-	}
-	return s.storeErr(s.e.Flush())
+	return storeErr(s.e.Flush())
 }
 
 func (s *EngineStore) View() (View, error) {
-	if s.closed.Load() {
-		return nil, ErrClosed
-	}
 	snap, err := s.e.View()
 	if err != nil {
-		return nil, s.storeErr(err)
+		return nil, storeErr(err)
 	}
 	return &engineView{s: s, snap: snap}, nil
 }
@@ -737,12 +733,9 @@ type CopyFile struct {
 // HoldDurable returns a hold of the durable state of the Store. The caller
 // releases it.
 func (s *EngineStore) HoldDurable() (*DurableCopy, error) {
-	if s.closed.Load() {
-		return nil, ErrClosed
-	}
 	c, err := s.e.HoldCopy()
 	if err != nil {
-		return nil, s.storeErr(err)
+		return nil, storeErr(err)
 	}
 	dc := &DurableCopy{ManifestName: manifest.Name(c.Generation()), Manifest: c.Manifest, c: c}
 	if rec, ok := c.Applied(); ok {
@@ -762,9 +755,10 @@ func (c *DurableCopy) Release() error { return c.c.Release() }
 // each View of it. It closes the task and the stage first, and runs the
 // flushes itself. After the Store broke, it flushes nothing, and returns
 // the error that broke the Store. OnBroken may call Close: the task is not
-// in a step then, and the stage ends at the break.
+// in a step then, and the stage ends at the break. A second Close returns
+// ErrClosed: the storage engine keeps that it closed.
 func (s *EngineStore) Close() error {
-	if s.closed.Swap(true) {
+	if errors.Is(s.e.Err(), engine.ErrClosed) {
 		return ErrClosed
 	}
 	err := s.task.Close()
@@ -777,12 +771,12 @@ func (s *EngineStore) Close() error {
 	if s.ownsExecutor {
 		xerr = s.executor.Close()
 	}
-	if s.isBroken() {
-		s.report()
+	if broke := s.e.Failure(); broke != nil {
+		s.report(broke)
 		if xerr != nil {
-			return errors.Join(*s.err.Load(), xerr)
+			return errors.Join(broke, xerr)
 		}
-		return *s.err.Load()
+		return broke
 	}
 	err = errors.Join(err, xerr)
 	if errors.Is(err, engine.ErrClosed) {
@@ -844,12 +838,9 @@ type EngineStats struct {
 // Stats returns the numbers of the metrics of the Store. The age of the
 // oldest deletion is on the clock of the Store.
 func (s *EngineStore) Stats() (EngineStats, error) {
-	if s.closed.Load() {
-		return EngineStats{}, ErrClosed
-	}
 	st, err := s.e.Stats()
 	if err != nil {
-		return EngineStats{}, s.storeErr(err)
+		return EngineStats{}, storeErr(err)
 	}
 	out := EngineStats{
 		WriteBufferBytes: st.MemtableBytes, WriteBufferRangeDeletions: st.RangeDeletions,
@@ -877,44 +868,43 @@ type engineView struct {
 
 func (v *engineView) Get(key []byte) ([]byte, bool, error) {
 	val, ok, err := v.snap.Get(key)
-	return val, ok, v.s.storeErr(err)
+	return val, ok, storeErr(err)
 }
 
 func (v *engineView) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
-	return v.s.storeErr(v.snap.Scan(rangeOf(lower, upper), fn))
+	return storeErr(v.snap.Scan(rangeOf(lower, upper), fn))
 }
 
 func (v *engineView) ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error {
-	return v.s.storeErr(v.snap.ScanReverse(rangeOf(lower, upper), fn))
+	return storeErr(v.snap.ScanReverse(rangeOf(lower, upper), fn))
 }
 
 func (v *engineView) Cursor() (cursor.RangeCursor, error) {
 	c, err := v.snap.Cursor()
 	if err != nil {
-		return nil, v.s.storeErr(err)
+		return nil, storeErr(err)
 	}
-	return &engineCursor{s: v.s, c: c}, nil
+	return &engineCursor{c: c}, nil
 }
 
 // engineCursor is a Cursor on a snapshot of the storage engine.
 type engineCursor struct {
-	s *EngineStore
 	c *engine.Cursor
 }
 
 func (c *engineCursor) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
-	return c.s.storeErr(c.c.Scan(rangeOf(lower, upper), fn))
+	return storeErr(c.c.Scan(rangeOf(lower, upper), fn))
 }
 
 func (c *engineCursor) ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error {
-	return c.s.storeErr(c.c.ScanReverse(rangeOf(lower, upper), fn))
+	return storeErr(c.c.ScanReverse(rangeOf(lower, upper), fn))
 }
 
-func (c *engineCursor) Close() error { return c.s.storeErr(c.c.Close()) }
+func (c *engineCursor) Close() error { return storeErr(c.c.Close()) }
 
 func (v *engineView) Applied() ([]byte, error) {
 	rec, err := v.snap.Applied()
-	return rec, v.s.storeErr(err)
+	return rec, storeErr(err)
 }
 
 // Close releases the snapshot, which removes the files that only it kept.
@@ -933,5 +923,5 @@ func (v *engineView) Close() error {
 			s.wakeFlush()
 		}
 	}
-	return s.storeErr(err)
+	return storeErr(err)
 }

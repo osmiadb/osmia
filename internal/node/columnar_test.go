@@ -64,9 +64,15 @@ type colNode struct {
 func openColNode(t *testing.T) *colNode {
 	t.Helper()
 	c := openColNodeWith(t, nil, 64)
+	c.createFacts()
+	return c
+}
+
+// createFacts creates the tenant type tk_string and the table facts.
+func (c *colNode) createFacts() {
+	c.t.Helper()
 	c.ddl("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
 		"CREATE TABLE facts (tn tk_string, id INT64, v INT64, s STRING, d DECIMAL(10, 2), ts TIMESTAMP, b Nullable(BYTES), PRIMARY KEY (id)) TENANT KEY (tn)")
-	return c
 }
 
 // openColNodeWith opens a node as openColNode does, with no table, on the
@@ -643,6 +649,50 @@ func TestAMarkThatComesDueDuringAPassKeepsTheTaskAwake(t *testing.T) {
 	}
 }
 
+// runUntil runs the steps of the Columnar Store, as run does, until done
+// holds. A step can wait for the pace of the steps before it past the end of
+// one run, so it runs again, each time after the interval between two
+// passes.
+func (c *colNode) runUntil(done func() bool) {
+	c.t.Helper()
+	for range 20 {
+		c.run()
+		if done() {
+			return
+		}
+	}
+	c.t.Fatal("the steps of the Columnar Store did not reach the state that the test waits for")
+}
+
+// rewriteAfterCheckpoint changes rows of the file of the tenant tn on the
+// shard sh, makes a checkpoint, and runs the steps until a rewrite replaced
+// the file, with the free space avail on the disk. It returns a function
+// that reports whether the old file is on the disk. The
+// maintenance tasks wait until the test read the file to rewrite: in the
+// free mode of the executor, a pass of the Columnar Store would rewrite it
+// before.
+func (c *colNode) rewriteAfterCheckpoint(tn tenant.Key, sh *shardUnit, avail uint64) func() bool {
+	c.t.Helper()
+	c.n.o.Executor.Pause(background.Maintenance)
+	c.exec(tn, "UPDATE facts SET v = v + 1 WHERE id < 30")
+	c.n.checkpointNow(c.t)
+	old := parts(sh)[0].Hash
+	c.disk.avail.Store(avail)
+	c.n.o.Executor.Resume(background.Maintenance)
+	c.runUntil(func() bool {
+		ps := parts(sh)
+		return len(ps) == 1 && ps[0].Hash != old
+	})
+	name := filepath.Join(ShardDir("data", sh.id), "columnar", fmt.Sprintf("%x.cpart", old))
+	return func() bool {
+		_, err := c.disk.Stat(name)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			c.t.Fatal(err)
+		}
+		return err == nil
+	}
+}
+
 // TestARewriteLetsGoOfItsOldFileWithNoNewEntry rewrites a file after a
 // checkpoint, and then applies no entry. The old file stays on the disk
 // until a flush makes the rewrite durable, and the checkpoint by time
@@ -653,50 +703,35 @@ func TestARewriteLetsGoOfItsOldFileWithNoNewEntry(t *testing.T) {
 	tn, sh := tns[0], shards[0]
 	c.insert(tn, 0, 100)
 	c.run()
-	// The maintenance tasks wait until the test read the file to rewrite: in
-	// the free mode of the executor, a pass of the Columnar Store would
-	// rewrite it before.
-	c.n.o.Executor.Pause(background.Maintenance)
-	c.exec(tn, "UPDATE facts SET v = v + 1 WHERE id < 30")
-	c.n.checkpointNow(t)
-	old := parts(sh)[0].Hash
-	c.n.o.Executor.Resume(background.Maintenance)
-	c.run()
-	if ps := parts(sh); len(ps) != 1 || ps[0].Hash == old {
-		t.Fatalf("after the rewrite the shard has the files %v, want one new file", ps)
-	}
-	name := filepath.Join(ShardDir("data", sh.id), "columnar", fmt.Sprintf("%x.cpart", old))
-	exists := func() bool {
-		_, err := c.disk.Stat(name)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			t.Fatal(err)
-		}
-		return err == nil
-	}
-	if !exists() || !sh.machine.HasPendingRetired() {
+	committed := sh.log.CommittedLSN()
+	exists := c.rewriteAfterCheckpoint(tn, sh, 1<<40)
+	if !exists() || !sh.machine.Unflushed() {
 		t.Fatal("the old file is gone before a flush made the rewrite durable")
 	}
 	if _, err := c.vc.Advance(checkpointTime); err != nil {
 		t.Fatal(err)
 	}
 	c.n.o.Executor.RunUntilQuiet()
-	if exists() || sh.machine.HasPendingRetired() {
-		t.Fatal("the old file stays after the checkpoint by time, with no entry after the rewrite")
+	if exists() || sh.machine.Unflushed() {
+		t.Error("the old file stays after the checkpoint by time, with no entry after the rewrite")
 	}
+	if got := sh.log.CommittedLSN(); got != committed+1 {
+		t.Errorf("the shard committed up to LSN %d, want only the update after LSN %d", got, committed)
+	}
+}
 
-	// On a full disk the rewrite makes the checkpoint at once.
-	c.n.o.Executor.Pause(background.Maintenance)
-	c.exec(tn, "UPDATE facts SET v = v + 1 WHERE id < 30")
-	c.n.checkpointNow(t)
-	old = parts(sh)[0].Hash
-	name = filepath.Join(ShardDir("data", sh.id), "columnar", fmt.Sprintf("%x.cpart", old))
-	c.disk.avail.Store(sealRoomBytes - 1)
-	c.n.o.Executor.Resume(background.Maintenance)
+// TestARewriteOnAFullDiskLetsGoOfItsOldFileAtOnce rewrites a file while the
+// disk is full, and applies no entry: the install makes the checkpoint at
+// once, so the old file leaves the disk with no wait for the checkpoint by
+// time.
+func TestARewriteOnAFullDiskLetsGoOfItsOldFileAtOnce(t *testing.T) {
+	c := openColNode(t)
+	tns, shards := c.tenants(1, true)
+	tn, sh := tns[0], shards[0]
+	c.insert(tn, 0, 100)
 	c.run()
-	if ps := parts(sh); len(ps) != 1 || ps[0].Hash == old {
-		t.Fatalf("after the rewrite on a full disk the shard has the files %v, want one new file", ps)
-	}
-	if exists() || sh.machine.HasPendingRetired() {
+	exists := c.rewriteAfterCheckpoint(tn, sh, sealRoomBytes-1)
+	if exists() || sh.machine.Unflushed() {
 		t.Error("the old file stays after a rewrite on a full disk, with no entry after the rewrite")
 	}
 }

@@ -31,7 +31,7 @@ type Options struct {
 	Fixed base.Fixed
 	// Group gives the group of a key.
 	Group base.GroupFunc
-	// Clock gives the time. The engine reads it at the open, at each Write
+	// Clock gives the time. The engine reads it at the open, at each Insert
 	// of a batch with a delete of a range, and at each choice of the next
 	// step.
 	Clock clock.Clock
@@ -82,12 +82,12 @@ type Options struct {
 // Engine is the storage engine. Its methods are safe for concurrent use,
 // with the rules below.
 //
-//   - One goroutine at a time calls Write. A Write that runs at the same
-//     time as another waits for it.
+//   - One Reservation at a time is open. A ReserveWrite, or a Write, that
+//     runs while another Reservation is open waits until it ends.
 //   - Step and Close take turns: one waits for the other.
-//   - Close must not run at the same time as a Write, a Flush, or a read of
-//     the engine or of its snapshots, except a Write and a Flush that wait
-//     after the engine broke. Close of a snapshot may run at the same time
+//   - Close must not run at the same time as a Write, an open Reservation,
+//     a Flush, or a read of the engine or of its snapshots, except a Write,
+//     a ReserveWrite, and a Flush that wait after the engine broke. Close of a snapshot may run at the same time
 //     as Close.
 type Engine struct {
 	fs *disk.FS
@@ -116,7 +116,9 @@ type Engine struct {
 	// broken is closed when the disk.FS breaks.
 	broken chan struct{}
 
-	// writeMu lets one Write run at a time.
+	// writeMu is held by the open Reservation, from ReserveWrite to its
+	// Insert or Release, so that one batch at a time takes the room of the
+	// active memtable.
 	writeMu sync.Mutex
 	// stepMu lets one step run at a time, and makes Close wait for it. The
 	// rewrite of a value file gives it up while it checks its values.
@@ -154,11 +156,11 @@ type Engine struct {
 	// record of the manifest when no batch of this open has one. It is nil
 	// when there is none.
 	applied []byte
-	// writing is true while a Write inserts its batch into the active
-	// memtable, outside mu.
+	// writing is true while a Reservation is open: its batch goes into
+	// the active memtable, so no freeze runs.
 	writing bool
 	// freezeWanted asks for a freeze of the active memtable as soon as no
-	// memtable waits for its flush and no Write inserts.
+	// memtable waits for its flush and no Reservation is open.
 	freezeWanted bool
 	// changed is closed and made again at each change that a waiting Write
 	// or Flush may wait for.
@@ -198,6 +200,10 @@ type mem struct {
 	// the order of their numbers, each with the time of the engine at which
 	// Write took it. The engine adds to it under its lock.
 	times []rangeTime
+	// onDurable are the functions that the batches of the memtable gave
+	// Insert, in the order of the batches. The flush of the memtable calls
+	// them. The engine adds to it under its lock.
+	onDurable []func()
 }
 
 // Open opens the engine in the directory o.Dir of o.FS. It opens the
@@ -327,7 +333,7 @@ func (e *Engine) tell() {
 
 // freeze freezes the active memtable, which takes the place of the frozen
 // memtable, and makes a new active memtable. The caller holds mu, no
-// memtable waits for its flush, and no Write inserts.
+// memtable waits for its flush, and no Reservation is open.
 func (e *Engine) freeze() {
 	e.active.m.Freeze()
 	e.frozen, e.active = e.active, e.newMem()
@@ -365,40 +371,53 @@ func (e *Engine) stall() func() {
 }
 
 // Write makes the operations of a batch, in their order, at once, with the
-// next number. applied is the applied record of the batch, or nil when the
-// batch has none. A later snapshot reads the batch. Write does not make the
-// batch durable.
-//
-// Before the batch, Write flushes the memtables of the other engines of the
-// Pool while the memtables of the Pool hold more than their limit, on its
-// own goroutine, as relieve says. Then it freezes the active memtable when
-// it is full. When a memtable already waits for its flush, Write waits for
-// that flush. The
-// engine keeps the bytes of a large value, and the record, so the caller
-// must not change them after Write.
-//
-// A batch with a delete of a range that is not empty takes the time of the
-// engine when Write starts. It does not freeze the active memtable: the
-// range deletion waits there for the next freeze, and the flush stamps the
-// files that it narrows with that time.
+// next number: it is ReserveWrite, and then Insert of the Reservation with
+// no function for the durability. applied is the applied record of the
+// batch, or nil when the batch has none. A later snapshot reads the batch.
+// Write does not make the batch durable.
 //
 // Write refuses a batch with a key, or a bound of a range, of more than
-// base.MaxKeySize bytes. It returns an error with no mark of the disk, and
-// takes no part of the batch. The engine stays usable.
+// base.MaxKeySize bytes before it waits for room. It returns an error with no
+// mark of the disk, and takes no part of the batch. The engine stays usable.
 func (e *Engine) Write(ops []memtable.Op, applied []byte) error {
 	if err := checkKeys(ops); err != nil {
 		return err
 	}
-	ranges := slices.ContainsFunc(ops, func(op memtable.Op) bool {
-		return op.Kind == memtable.OpDeleteRange && !op.Range.IsEmpty()
-	})
-	e.writeMu.Lock()
-	defer e.writeMu.Unlock()
-	e.relieve()
-	var at time.Time
-	if ranges {
-		at = e.tick()
+	r, err := e.ReserveWrite()
+	if err != nil {
+		return err
 	}
+	return r.Insert(ops, applied, nil)
+}
+
+// Reservation is the room of the next batch in the active memtable. While
+// it is open, the active memtable takes no other batch and does not freeze,
+// so Insert finds the room that ReserveWrite waited for. One goroutine uses
+// a Reservation. The caller ends it with Insert or with Release.
+type Reservation struct {
+	e *Engine
+	// m is the active memtable when ReserveWrite returned.
+	m *mem
+	// ended is true after Insert or Release.
+	ended bool
+}
+
+// ReserveWrite waits for room in the active memtable for the next batch,
+// and returns a Reservation of it. Other writes wait until the Reservation
+// ends.
+//
+// Before the room, ReserveWrite flushes the memtables of the other engines
+// of the Pool while the memtables of the Pool hold more than their limit, on
+// its own goroutine, as relieve says. Then it freezes the active memtable
+// when it is full. When a memtable already waits for its flush, it waits for
+// that flush. These waits are all the waits of a write, so the caller takes
+// no lock that a reader waits for before ReserveWrite returns.
+func (e *Engine) ReserveWrite() (*Reservation, error) {
+	if err := e.usable(); err != nil {
+		return nil, err
+	}
+	e.writeMu.Lock()
+	e.relieve()
 	e.mu.Lock()
 	froze := false
 	var endStall func()
@@ -408,7 +427,8 @@ func (e *Engine) Write(ops []memtable.Op, applied []byte) error {
 			if endStall != nil {
 				endStall()
 			}
-			return err
+			e.writeMu.Unlock()
+			return nil, err
 		}
 		if !e.active.m.Full() {
 			break
@@ -427,12 +447,77 @@ func (e *Engine) Write(ops []memtable.Op, applied []byte) error {
 		}
 		e.wait()
 	}
-	m, seq := e.active, e.seq+1
 	e.writing = true
+	r := &Reservation{e: e, m: e.active}
 	e.mu.Unlock()
 	if endStall != nil {
 		endStall()
 	}
+	if froze {
+		e.tell()
+	}
+	return r, nil
+}
+
+// Insert makes the operations of a batch, in their order, at once, with the
+// next number, in the room of r, and ends r. applied is the applied record
+// of the batch, or nil when the batch has none. A later snapshot reads the
+// batch. Insert does not make the batch durable, and never waits: it takes
+// the lock of the engine only for a short change.
+//
+// When Insert takes the batch, the flush that makes the batch durable calls
+// onDurable after its manifest is durable, and before it calls AfterFlush,
+// with no lock of the engine held but the lock of the steps. A Flush that
+// waits for the batch returns after the call. When Insert fails, or the
+// engine breaks before that flush, no one calls onDurable. onDurable may
+// call Batches, Unflushed, and DurableApplied, and no other method of the
+// engine. It can be nil.
+//
+// A batch with a delete of a range that is not empty takes the time of the
+// engine when Insert starts. It does not freeze the active memtable: the
+// range deletion waits there for the next freeze, and the flush stamps the
+// files that it narrows with that time. The engine keeps the bytes of a
+// large value, and the record, so the caller must not change them after
+// Insert.
+//
+// Insert refuses a batch with a key, or a bound of a range, of more than
+// base.MaxKeySize bytes. It returns an error with no mark of the disk, and
+// takes no part of the batch. The engine stays usable. When the engine broke
+// or closed after ReserveWrite, Insert returns the error of Err, and takes
+// no part of the batch. An active memtable
+// that is not the one of r, or that is full, is a defect, which breaks the
+// engine.
+func (r *Reservation) Insert(ops []memtable.Op, applied []byte, onDurable func()) error {
+	if r.ended {
+		return errors.New("insert a batch into the storage engine: the reservation ended")
+	}
+	r.ended = true
+	e := r.e
+	defer e.writeMu.Unlock()
+	if err := checkKeys(ops); err != nil {
+		e.endReservation()
+		return err
+	}
+	ranges := slices.ContainsFunc(ops, func(op memtable.Op) bool {
+		return op.Kind == memtable.OpDeleteRange && !op.Range.IsEmpty()
+	})
+	var at time.Time
+	if ranges {
+		at = e.tick()
+	}
+	e.mu.Lock()
+	if err := e.usable(); err != nil {
+		e.writing = false
+		e.mu.Unlock()
+		return err
+	}
+	m, seq := r.m, e.seq+1
+	if e.active != m || m.m.Full() {
+		e.mu.Unlock()
+		e.endReservation()
+		return e.fs.Fail(fmt.Errorf("the insert of the batch %d: the active memtable has no room that a reservation kept", seq))
+	}
+	e.mu.Unlock()
 
 	err := m.m.Insert(seq, ops)
 
@@ -447,13 +532,14 @@ func (e *Engine) Write(ops []memtable.Op, applied []byte) error {
 		if ranges {
 			m.times = append(m.times, rangeTime{seq: seq, at: at})
 		}
+		if onDurable != nil {
+			m.onDurable = append(m.onDurable, onDurable)
+		}
 	}
 	// A Freeze or a Flush that ran while the batch went in asked for a
 	// freeze that runs now, after its call of Wake, so the Write wakes the
 	// owner again.
-	if e.freezeIfWanted() {
-		froze = true
-	}
+	froze := e.freezeIfWanted()
 	e.mu.Unlock()
 	if err != nil {
 		// The engine gave the memtable a number that it takes, and the
@@ -464,6 +550,29 @@ func (e *Engine) Write(ops []memtable.Op, applied []byte) error {
 		e.tell()
 	}
 	return nil
+}
+
+// Release ends r with no batch. It does nothing after Insert or Release.
+func (r *Reservation) Release() {
+	if r.ended {
+		return
+	}
+	r.ended = true
+	r.e.endReservation()
+	r.e.writeMu.Unlock()
+}
+
+// endReservation ends the open Reservation with no batch: it runs a freeze
+// that was asked while the Reservation was open. The caller holds writeMu,
+// and no other lock of the engine.
+func (e *Engine) endReservation() {
+	e.mu.Lock()
+	e.writing = false
+	froze := e.freezeIfWanted()
+	e.mu.Unlock()
+	if froze {
+		e.tell()
+	}
 }
 
 // checkKeys returns an error when an operation of a batch has a key, or a
@@ -549,6 +658,17 @@ func (e *Engine) WaitFlushed(seq uint64) error {
 	return e.fs.Err()
 }
 
+// Err returns ErrClosed after Close, the first error after a break, and nil
+// otherwise.
+func (e *Engine) Err() error { return e.usable() }
+
+// Failure returns the first error after a break, also after Close, and nil
+// when the engine did not break.
+func (e *Engine) Failure() error { return e.fs.Err() }
+
+// Broken returns a channel that is closed when the engine breaks.
+func (e *Engine) Broken() <-chan struct{} { return e.broken }
+
 // Applied returns the applied record of the last batch that has one, also
 // when the batch is in a memtable, or the record of the manifest when no
 // batch of this open has one. It is nil when there is none.
@@ -568,6 +688,16 @@ func (e *Engine) Batches() (written, durable uint64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.seq, e.durable
+}
+
+// Unflushed reports whether a batch that Write finished waits for the end
+// of the flush that makes it durable: the calls of onDurable of its batches
+// and of AfterFlush. So it stays true while those calls run, also when
+// Batches already reports the batch durable.
+func (e *Engine) Unflushed() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.seq > e.reported
 }
 
 // DurableApplied returns the applied record of the durable state: the record
@@ -618,8 +748,9 @@ func (e *Engine) step(checkRoom bool, when stepWhen, mayWait bool) (Result, erro
 	f, cur := e.frozen, e.state
 	var applied []byte
 	var times []rangeTime
+	var onDurable []func()
 	if f != nil {
-		applied, times = f.applied, f.times
+		applied, times, onDurable = f.applied, f.times, f.onDurable
 	}
 	e.mu.Unlock()
 	if err != nil {
@@ -663,7 +794,7 @@ func (e *Engine) step(checkRoom bool, when stepWhen, mayWait bool) (Result, erro
 	case StepFlush:
 		r.Full = f.full
 		if err = e.callBeforeFlush(cur); err == nil {
-			err = e.flush(f, applied, times, cur)
+			err = e.flush(f, flushed{applied: applied, times: times, onDurable: onDurable}, cur)
 		}
 	case StepPushDown, StepMergeLevel0:
 		err = e.merge(cur, st)

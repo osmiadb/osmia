@@ -9,15 +9,27 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/memtable"
 )
 
-// flush runs the flush of the frozen memtable f, whose applied record is
-// applied and whose batches with a delete of a range took the times times,
-// on the state cur. It first applies the range deletions of the memtable to
-// each slice of cur. Then it writes the newest item of each key into new
-// data files, which are a new run of the level 0, and switches the manifest
-// and the memtables in one change. Then it moves pinned memtables to files
-// while their memory is above the limit. The caller holds stepMu. A failure
-// breaks the engine, and flush returns the first error.
-func (e *Engine) flush(f *mem, applied []byte, times []rangeTime, cur *manifest.State) error {
+// flushed is what the batches of a frozen memtable gave the engine, which
+// the step of its flush reads under mu: the applied record of the memtable,
+// the times of its batches with a delete of a range, and the functions that
+// its batches gave Insert for their durability.
+type flushed struct {
+	applied   []byte
+	times     []rangeTime
+	onDurable []func()
+}
+
+// flush runs the flush of the frozen memtable f, with what its batches gave
+// the engine, on the state cur. It first applies the range deletions of the
+// memtable to each slice of cur. Then it writes the newest item of each key
+// into new data files, which are a new run of the level 0, and switches the
+// manifest and the memtables in one change. Then it calls the functions of
+// the batches for their durability, and AfterFlush, and moves pinned
+// memtables to files while their memory is above the limit. The caller
+// holds stepMu. A failure breaks the engine, and flush returns the first
+// error.
+func (e *Engine) flush(f *mem, fd flushed, cur *manifest.State) error {
+	applied, times := fd.applied, fd.times
 	gen := cur.Generation() + 1
 	b := cur.Edit()
 	dels := f.m.OldestDeletions()
@@ -58,6 +70,9 @@ func (e *Engine) flush(f *mem, applied []byte, times []rangeTime, cur *manifest.
 		return err
 	}
 	e.done = stepBytes{written: out.bytes, files: len(out.news)}
+	for _, fn := range fd.onDurable {
+		fn()
+	}
 	if e.afterFlush != nil {
 		e.afterFlush(f.m.Last())
 	}

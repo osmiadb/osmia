@@ -155,7 +155,7 @@ func TestABuildOfAViewBeforeAnInstallIsStale(t *testing.T) {
 		if err = errors.Join(err, closeErr); err != nil {
 			t.Fatal(err)
 		}
-		if err := dst.m.InstallProjection(step.b); !errors.Is(err, statemachine.ErrProjectionStale) {
+		if _, err := dst.m.InstallProjection(step.b); !errors.Is(err, statemachine.ErrProjectionStale) {
 			t.Fatalf("InstallProjection of a build from before an install of a snapshot = %v, want ErrProjectionStale", err)
 		}
 		dst.rows, dst.counter, dst.at = src.rows, src.counter, src.at

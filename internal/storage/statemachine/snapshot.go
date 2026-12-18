@@ -448,7 +448,6 @@ func (m *Machine) installSnapshot(src SnapshotSource, beforePublish func(*View) 
 		err = errors.Join(err, streams.Close())
 	}
 	m.streams.Store(nil)
-	m.col.drop()
 	if m.col.store != nil {
 		err = errors.Join(err, m.col.store.Close())
 	}

@@ -268,7 +268,8 @@ func (c *colModel) buildSeal(s *colStep) []columnar.PartInfo {
 
 // install installs the build of s, and closes its View.
 func (c *colModel) install(s *colStep) error {
-	return errors.Join(c.m.InstallProjection(s.b), s.v.Close())
+	_, err := c.m.InstallProjection(s.b)
+	return errors.Join(err, s.v.Close())
 }
 
 // abort drops the build of s, and closes its View.

@@ -8,7 +8,7 @@ import (
 	"unsafe"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
 )
@@ -310,14 +310,14 @@ func (h *history) overlapsAfterVisits(r commitrequest.Range, snapshot logentry.L
 func (h *history) reverseOverlapsAfter(r commitrequest.Range, snapshot logentry.LSN, visits *int) bool {
 	prefix, rows := r.ReversePrefix, r.ReverseRows
 	point := func(key []byte) bool {
-		rowID, ok := keyspace.DecodeBitmapReverseSuffix(key[len(prefix):])
+		rowID, ok := tablekey.DecodeBitmapReverseSuffix(key[len(prefix):])
 		return ok && rows.Contains(uint64(rowID))
 	}
 	if h.points.anyPointInRangeAfter(r.Lower, r.Upper, snapshot, point, visits) {
 		return true
 	}
 	return h.spans.anyOverlapAfter(keyRangeOf(r), snapshot, func(w keyRange) bool {
-		lo, hi, ok := keyspace.BitmapReverseRowRange(prefix, w.Lower, w.Upper)
+		lo, hi, ok := tablekey.BitmapReverseRowRange(prefix, w.Lower, w.Upper)
 		return ok && rows.HasAnyInRange(uint64(lo), uint64(hi))
 	}, visits)
 }

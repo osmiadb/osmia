@@ -12,7 +12,8 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -214,7 +215,7 @@ func dropMutations(d catalog.Descriptor) []logentry.Mutation {
 		return append(streamDropMutations(d.ID), consumerDropMutations(d.ID)...)
 	case *catalog.Schedule:
 		return slices.Concat(streamDropMutations(d.ID), consumerDropMutations(d.ID),
-			[]logentry.Mutation{logentry.TableDelete{Key: keyspace.ScheduleStateKey(d.ID)}})
+			[]logentry.Mutation{logentry.TableDelete{Key: streamkey.ScheduleStateKey(d.ID)}})
 	}
 	return nil
 }
@@ -222,7 +223,7 @@ func dropMutations(d catalog.Descriptor) []logentry.Mutation {
 // consumerDropMutations returns the mutation that deletes the state of the
 // Consumer or the Queue id from a Data Shard.
 func consumerDropMutations(id catalog.ObjectID) []logentry.Mutation {
-	state := keyspace.ConsumerStateGroupSpan(id)
+	state := consumerkey.ConsumerStateGroupSpan(id)
 	return []logentry.Mutation{logentry.TableDeleteRange{Lower: state.Start, Upper: state.End}}
 }
 
@@ -435,7 +436,7 @@ func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version l
 		case logentry.TableDeleteRange:
 			writes = append(writes, commitrequest.Range{Lower: m.Lower, Upper: m.Upper})
 		case logentry.StreamDelete:
-			writes = append(writes, commitrequest.Point(keyspace.StreamEndKey(m.Stream)))
+			writes = append(writes, commitrequest.Point(streamkey.StreamEndKey(m.Stream)))
 		}
 	}
 	curCatalog := sh.catalogVersion()

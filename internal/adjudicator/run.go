@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -805,7 +806,7 @@ func (r *streamRun) mutations() []logentry.Mutation {
 	out := r.kv.mutations()
 	for _, s := range r.str.streams {
 		if s.shardDirty {
-			out = append(out, logentry.TablePut{Key: keyspace.StreamShardStatsKey(s.id), Value: keyspace.EncodeStreamShardStats(s.shard)})
+			out = append(out, logentry.TablePut{Key: streamkey.StreamShardStatsKey(s.id), Value: streamkey.EncodeStreamShardStats(s.shard)})
 		}
 	}
 	for _, s := range r.str.streams {
@@ -896,7 +897,7 @@ func (c *streamCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, r 
 			if t.statsDirty {
 				var v []byte
 				if t.has {
-					v = keyspace.EncodeStreamTenantStats(t.stats)
+					v = streamkey.EncodeStreamTenantStats(t.stats)
 				}
 				c.cache.PutPoint(t.statsKey, v, lsn)
 			}
@@ -907,11 +908,11 @@ func (c *streamCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, r 
 			}
 		}
 		if s.shardDirty {
-			key := keyspace.StreamShardStatsKey(s.id)
-			c.cache.PutPoint(key, keyspace.EncodeStreamShardStats(s.shard), lsn)
+			key := streamkey.StreamShardStatsKey(s.id)
+			c.cache.PutPoint(key, streamkey.EncodeStreamShardStats(s.shard), lsn)
 		}
 		if len(s.events) > 0 {
-			key := keyspace.StreamEndKey(s.id)
+			key := streamkey.StreamEndKey(s.id)
 			c.cache.PutPoint(key, streamEndValue(s.end), lsn)
 		}
 		c.cache.Replay(s.ages, lsn)
@@ -947,9 +948,9 @@ func writtenRanges(mutations []logentry.Mutation) []commitrequest.Range {
 		case logentry.TableDeleteRange:
 			ranges = append(ranges, commitrequest.Range{Lower: m.Lower, Upper: m.Upper})
 		case logentry.StreamAppend:
-			ranges = append(ranges, commitrequest.Point(keyspace.StreamEndKey(m.Stream)))
+			ranges = append(ranges, commitrequest.Point(streamkey.StreamEndKey(m.Stream)))
 		case logentry.StreamDelete:
-			ranges = append(ranges, commitrequest.Point(keyspace.StreamEndKey(m.Stream)))
+			ranges = append(ranges, commitrequest.Point(streamkey.StreamEndKey(m.Stream)))
 		}
 	}
 	return ranges

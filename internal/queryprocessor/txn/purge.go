@@ -9,6 +9,9 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -58,8 +61,8 @@ import (
 type drainConsumer struct {
 	id, stream catalog.ObjectID
 	queue      bool
-	meta       keyspace.ConsumerShardMeta
-	stats      keyspace.ConsumerTenantStats
+	meta       consumerkey.ConsumerShardMeta
+	stats      consumerkey.ConsumerTenantStats
 }
 
 // takes reports whether c takes the event of the tenant with the
@@ -91,7 +94,7 @@ func (d *drainState) clear() {
 	clear(d.scheduled)
 	d.outbox = 0
 	for _, c := range d.consumers {
-		c.stats = keyspace.ConsumerTenantStats{}
+		c.stats = consumerkey.ConsumerTenantStats{}
 	}
 }
 
@@ -103,7 +106,7 @@ func (d *drainState) truncate(s catalog.ObjectID) {
 		if c.stream == s {
 			delete(d.pending, c.id)
 			delete(d.dlq, c.id)
-			c.stats = keyspace.ConsumerTenantStats{}
+			c.stats = consumerkey.ConsumerTenantStats{}
 		}
 	}
 }
@@ -289,7 +292,7 @@ func (t *Tx) snapshotDrain(tn tenant.Key, now ids.EpochMicros) (*drainState, err
 		d.consumers = append(d.consumers, &drainConsumer{id: c.ID, stream: c.Stream, meta: meta})
 	}
 	for _, c := range d.consumers {
-		key, err := keyspace.ConsumerTenantStatsKey(c.id, kt)
+		key, err := consumerkey.ConsumerTenantStatsKey(c.id, kt)
 		if err != nil {
 			return nil, err
 		}
@@ -300,26 +303,26 @@ func (t *Tx) snapshotDrain(tn tenant.Key, now ids.EpochMicros) (*drainState, err
 		if !found {
 			continue
 		}
-		if c.stats, err = keyspace.DecodeConsumerTenantStats(v); err != nil {
+		if c.stats, err = consumerkey.DecodeConsumerTenantStats(v); err != nil {
 			return nil, err
 		}
 		d.pending[c.id] = c.stats.PendingCount() + c.stats.InProcess()
 		d.dlq[c.id] = c.stats.DLQCount
 	}
 	for _, s := range events {
-		v, found, err := t.Lookup(keyspace.StreamShardStatsKey(s))
+		v, found, err := t.Lookup(streamkey.StreamShardStatsKey(s))
 		if err != nil {
 			return nil, err
 		}
 		d.nextSeq[s] = 1
 		if found {
-			shard, err := keyspace.DecodeStreamShardStats(v)
+			shard, err := streamkey.DecodeStreamShardStats(v)
 			if err != nil {
 				return nil, err
 			}
 			d.nextSeq[s] = shard.NextSeq
 		}
-		key, err := keyspace.StreamTenantStatsKey(s, kt)
+		key, err := streamkey.StreamTenantStatsKey(s, kt)
 		if err != nil {
 			return nil, err
 		}
@@ -330,7 +333,7 @@ func (t *Tx) snapshotDrain(tn tenant.Key, now ids.EpochMicros) (*drainState, err
 		if !found {
 			continue
 		}
-		st, err := keyspace.DecodeStreamTenantStats(v)
+		st, err := streamkey.DecodeStreamTenantStats(v)
 		if err != nil {
 			return nil, err
 		}
@@ -341,7 +344,7 @@ func (t *Tx) snapshotDrain(tn tenant.Key, now ids.EpochMicros) (*drainState, err
 			}
 		}
 	}
-	key, err := keyspace.OutboxSenderStatsKey(kt)
+	key, err := outboxkey.OutboxSenderStatsKey(kt)
 	if err != nil {
 		return nil, err
 	}
@@ -350,7 +353,7 @@ func (t *Tx) snapshotDrain(tn tenant.Key, now ids.EpochMicros) (*drainState, err
 		return nil, err
 	}
 	if found {
-		st, err := keyspace.DecodeOutboxStats(v)
+		st, err := outboxkey.DecodeOutboxStats(v)
 		if err != nil {
 			return nil, err
 		}
@@ -362,22 +365,22 @@ func (t *Tx) snapshotDrain(tn tenant.Key, now ids.EpochMicros) (*drainState, err
 // consumerMeta returns the state on the shard of the Consumer c of a
 // Stream at the snapshot of t: the state that the shard holds, or else the
 // state that the commit at the time now gives it.
-func (t *Tx) consumerMeta(c *catalog.Consumer, now ids.EpochMicros) (keyspace.ConsumerShardMeta, error) {
-	v, found, err := t.Lookup(keyspace.ConsumerShardMetaKey(c.ID))
+func (t *Tx) consumerMeta(c *catalog.Consumer, now ids.EpochMicros) (consumerkey.ConsumerShardMeta, error) {
+	v, found, err := t.Lookup(consumerkey.ConsumerShardMetaKey(c.ID))
 	if err != nil {
-		return keyspace.ConsumerShardMeta{}, err
+		return consumerkey.ConsumerShardMeta{}, err
 	}
 	if found {
-		return keyspace.DecodeConsumerShardMeta(v)
+		return consumerkey.DecodeConsumerShardMeta(v)
 	}
 	switch c.StartAt {
 	case catalog.StartLatest:
-		return keyspace.ConsumerShardMeta{StartVisibleAt: now, LatestMode: true}, nil
+		return consumerkey.ConsumerShardMeta{StartVisibleAt: now, LatestMode: true}, nil
 	case catalog.StartTime:
-		return keyspace.ConsumerShardMeta{StartVisibleAt: ids.EpochMicros(c.StartAtMicros)}, nil
+		return consumerkey.ConsumerShardMeta{StartVisibleAt: ids.EpochMicros(c.StartAtMicros)}, nil
 	case catalog.StartEarliest:
 	}
-	return keyspace.ConsumerShardMeta{StartVisibleAt: math.MinInt64}, nil
+	return consumerkey.ConsumerShardMeta{StartVisibleAt: math.MinInt64}, nil
 }
 
 // promoteDue makes the scheduled events of the tenant kt in the Stream or
@@ -385,16 +388,16 @@ func (t *Tx) consumerMeta(c *catalog.Consumer, now ids.EpochMicros) (keyspace.Co
 // has the largest sequence number, so the key of now and that number
 // bounds the events that are due.
 func (t *Tx) promoteDue(d *drainState, s catalog.ObjectID, kt keyspace.Tenant, now ids.EpochMicros) error {
-	span, err := keyspace.StreamSchedByTimeSpan(s, kt)
+	span, err := streamkey.StreamSchedByTimeSpan(s, kt)
 	if err != nil {
 		return err
 	}
-	end, err := keyspace.StreamSchedByTimeKey(s, kt, now, math.MaxUint64)
+	end, err := streamkey.StreamSchedByTimeKey(s, kt, now, math.MaxUint64)
 	if err != nil {
 		return err
 	}
 	return t.LookupRange(span.Start, end, func(key, _ []byte) error {
-		_, _, at, seq, err := keyspace.DecodeStreamSchedByTimeKey(key)
+		_, _, at, seq, err := streamkey.DecodeStreamSchedByTimeKey(key)
 		if err != nil {
 			return err
 		}

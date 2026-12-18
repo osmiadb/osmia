@@ -13,6 +13,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -313,7 +315,7 @@ var _ access.Columnar = (*queryRead)(nil)
 // the view has none, or when the query reads the table from its snapshot
 // of the SHARED tables.
 func (q *queryRead) ColumnarView(tableID ids.ObjectID, kt keyspace.Tenant) (txn.ColumnarView, error) {
-	prefix, err := keyspace.TableRowPrefix(tableID, kt)
+	prefix, err := tablekey.TableRowPrefix(tableID, kt)
 	if err != nil {
 		return nil, err
 	}
@@ -671,7 +673,7 @@ func (q *queryRead) Time() time.Time { return q.snapshot.entry.Taken }
 // Stream of key, a key of an index of the Stream, at the snapshot of the
 // query.
 func (q *queryRead) StreamEvent(key []byte, pos uint64) ([]byte, error) {
-	id, _, _, err := keyspace.DecodeStreamEventPrefix(key)
+	id, _, _, err := streamkey.DecodeStreamEventPrefix(key)
 	if err != nil {
 		return nil, err
 	}

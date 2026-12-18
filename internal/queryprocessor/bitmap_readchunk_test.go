@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -22,11 +23,11 @@ func TestReadChunkAndRowIDCounterThroughProcessor(t *testing.T) {
 	p := e.start(t, &fixedClock{t0})
 	defer func() { _ = p.Drain(t.Context()) }()
 
-	chunkKey, err := keyspace.BitmapForwardKey(30, 1, keyspace.NoTenant(), keyspace.BitmapOf(keyspace.Int64(99)), 0)
+	chunkKey, err := tablekey.BitmapForwardKey(30, 1, keyspace.NoTenant(), tablekey.BitmapOf(tablekey.Int64(99)), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctrKey, err := keyspace.RowIdCounterKey(30, keyspace.NoTenant())
+	ctrKey, err := tablekey.RowIdCounterKey(30, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}

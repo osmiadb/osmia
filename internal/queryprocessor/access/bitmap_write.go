@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -127,7 +128,7 @@ func (spec bitmapIndexSpec) encode(row []types.Value) (bitmapEncodedValue, error
 		if err != nil {
 			return bitmapEncodedValue{}, fmt.Errorf("%s: %w", spec.what, err)
 		}
-		enc, err := keyspace.EncodeBitmapValue(keyspace.BitmapOf(kv))
+		enc, err := tablekey.EncodeBitmapValue(tablekey.BitmapOf(kv))
 		if err != nil {
 			return bitmapEncodedValue{}, fmt.Errorf("%s: %w", spec.what, err)
 		}
@@ -145,14 +146,14 @@ func (spec bitmapIndexSpec) encode(row []types.Value) (bitmapEncodedValue, error
 	}
 	elems := v.Elems()
 	if len(elems) == 0 {
-		rev, err := keyspace.EncodeBitmapReverseArrayValues(nil)
+		rev, err := tablekey.EncodeBitmapReverseArrayValues(nil)
 		if err != nil {
 			return bitmapEncodedValue{}, fmt.Errorf("%s: %w", spec.what, err)
 		}
 		return bitmapEncodedValue{fwdVals: nil, revVal: rev}, nil
 	}
 	elemType := spec.colType.Elem()
-	kvs := make([]keyspace.Value, len(elems))
+	kvs := make([]tablekey.Value, len(elems))
 	fwd := make([][]byte, len(elems))
 	for i, e := range elems {
 		kv, err := keyValue(elemType, e)
@@ -160,7 +161,7 @@ func (spec bitmapIndexSpec) encode(row []types.Value) (bitmapEncodedValue, error
 			return bitmapEncodedValue{}, fmt.Errorf("%s: %w", spec.what, err)
 		}
 		kvs[i] = kv
-		enc, err := keyspace.EncodeBitmapValue(keyspace.BitmapOf(kv))
+		enc, err := tablekey.EncodeBitmapValue(tablekey.BitmapOf(kv))
 		if err != nil {
 			return bitmapEncodedValue{}, fmt.Errorf("%s: %w", spec.what, err)
 		}
@@ -168,7 +169,7 @@ func (spec bitmapIndexSpec) encode(row []types.Value) (bitmapEncodedValue, error
 	}
 	slices.SortFunc(fwd, bytes.Compare)
 	fwd = slices.CompactFunc(fwd, bytes.Equal)
-	rev, err := keyspace.EncodeBitmapReverseArrayValues(kvs)
+	rev, err := tablekey.EncodeBitmapReverseArrayValues(kvs)
 	if err != nil {
 		return bitmapEncodedValue{}, fmt.Errorf("%s: %w", spec.what, err)
 	}
@@ -232,12 +233,12 @@ func (t Table) BitmapRowEntries(values []types.Value, rowID uint64) (BitmapRowEn
 	if err != nil {
 		return BitmapRowEntries{}, err
 	}
-	_, kt, pkBytes, err := keyspace.DecodeTableRowPrefix(rowKey, ids.TenantTypeID(t.Def.TenantTypeID()))
+	_, kt, pkBytes, err := tablekey.DecodeTableRowPrefix(rowKey, ids.TenantTypeID(t.Def.TenantTypeID()))
 	if err != nil {
 		return BitmapRowEntries{}, err
 	}
 	tableID := t.Def.ID
-	mapKey, err := keyspace.RowIdMapKey(tableID, kt, ids.RowID(rowID))
+	mapKey, err := tablekey.RowIdMapKey(tableID, kt, ids.RowID(rowID))
 	if err != nil {
 		return BitmapRowEntries{}, err
 	}
@@ -245,20 +246,20 @@ func (t Table) BitmapRowEntries(values []types.Value, rowID uint64) (BitmapRowEn
 		RowIDMapKey: mapKey,
 		PKBytes:     pkBytes,
 	}
-	chunkID := keyspace.BitmapChunkID(ids.RowID(rowID))
+	chunkID := tablekey.BitmapChunkID(ids.RowID(rowID))
 	for _, spec := range specs {
 		enc, err := spec.encode(values)
 		if err != nil {
 			return BitmapRowEntries{}, err
 		}
 		for _, fwdVal := range enc.fwdVals {
-			fk, err := keyspace.BitmapForwardKeyEncoded(tableID, spec.id, kt, fwdVal, chunkID)
+			fk, err := tablekey.BitmapForwardKeyEncoded(tableID, spec.id, kt, fwdVal, chunkID)
 			if err != nil {
 				return BitmapRowEntries{}, err
 			}
 			out.ForwardKeys = append(out.ForwardKeys, fk)
 		}
-		rk, err := keyspace.BitmapReverseKey(tableID, spec.id, kt, ids.RowID(rowID))
+		rk, err := tablekey.BitmapReverseKey(tableID, spec.id, kt, ids.RowID(rowID))
 		if err != nil {
 			return BitmapRowEntries{}, err
 		}
@@ -268,7 +269,7 @@ func (t Table) BitmapRowEntries(values []types.Value, rowID uint64) (BitmapRowEn
 }
 
 func rowKeyTenantAndPK(def *catalog.Table, row *Row) (keyspace.Tenant, []byte, error) {
-	_, kt, pkBytes, err := keyspace.DecodeTableRowPrefix(row.key, ids.TenantTypeID(def.TenantTypeID()))
+	_, kt, pkBytes, err := tablekey.DecodeTableRowPrefix(row.key, ids.TenantTypeID(def.TenantTypeID()))
 	if err != nil {
 		return keyspace.Tenant{}, nil, err
 	}

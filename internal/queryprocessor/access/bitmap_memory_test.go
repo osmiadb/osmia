@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -98,27 +99,27 @@ func TestScanBitmapOrderByDoesNotPreallocateFullCardinalityBeforeHold(t *testing
 
 	// 512 contiguous full chunks = 2,097,152 row IDs in a single Roaring span.
 	const numChunks = 512
-	valOne := keyspace.BitmapOf(keyspace.Int64(1))
+	valOne := tablekey.BitmapOf(tablekey.Int64(1))
 	for cid := range uint64(numChunks) {
-		k, err := keyspace.BitmapForwardKey(tbl.ID, idxA, keyspace.NoTenant(), valOne, ids.ChunkID(cid))
+		k, err := tablekey.BitmapForwardKey(tbl.ID, idxA, keyspace.NoTenant(), valOne, ids.ChunkID(cid))
 		if err != nil {
 			t.Fatal(err)
 		}
 		tx.keys[string(k)] = fullChunk
 	}
-	counter, err := keyspace.RowIdCounterKey(tbl.ID, keyspace.NoTenant())
+	counter, err := tablekey.RowIdCounterKey(tbl.ID, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
 	tx.keys[string(counter)] = binary.AppendUvarint([]byte{0x08}, numChunks*bitmap.ChunkBits*SparseOrderDenom+1)
 	// Populate reverse 0x01 entries for the first 32 row IDs so the heap
 	// reaches its Hold cleanly before running out of reverse entries.
-	encVal, err := keyspace.EncodeBitmapValue(valOne)
+	encVal, err := tablekey.EncodeBitmapValue(valOne)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for rid := uint64(0); rid < 32; rid++ {
-		rk, err := keyspace.BitmapReverseKey(tbl.ID, idxB, keyspace.NoTenant(), ids.RowID(rid))
+		rk, err := tablekey.BitmapReverseKey(tbl.ID, idxB, keyspace.NoTenant(), ids.RowID(rid))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -167,9 +168,9 @@ func TestScanBitmapPageTieGroupDoesNotPreallocateBeforeHold(t *testing.T) {
 
 	// 512 contiguous full chunks for a = 1 (2,097,152 matching row IDs).
 	const numChunks = 512
-	valOne := keyspace.BitmapOf(keyspace.Int64(1))
+	valOne := tablekey.BitmapOf(tablekey.Int64(1))
 	for cid := range uint64(numChunks) {
-		k, err := keyspace.BitmapForwardKey(tbl.ID, idxA, keyspace.NoTenant(), valOne, ids.ChunkID(cid))
+		k, err := tablekey.BitmapForwardKey(tbl.ID, idxA, keyspace.NoTenant(), valOne, ids.ChunkID(cid))
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 )
 
 // Every table that is not SHARED has row IDs, with or without an index. A
@@ -52,7 +53,7 @@ func TestTruncateSpansKeepTheRowIDCounter(t *testing.T) {
 			return bytes.Equal(x.Start, s.Start) && bytes.Equal(x.End, s.End)
 		})
 	}
-	idMap, counter := keyspace.RowIdMapGroupSpan(9), keyspace.RowIdCounterGroupSpan(9)
+	idMap, counter := tablekey.RowIdMapGroupSpan(9), tablekey.RowIdCounterGroupSpan(9)
 	truncate, drop := TruncateSpans(9), TableSpans(9)
 	if !contains(truncate, idMap) || contains(truncate, counter) {
 		t.Errorf("TruncateSpans = %x, want the row ID map and not the row ID counter", truncate)

@@ -16,6 +16,10 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -53,10 +57,10 @@ func isShardStreamKey(key []byte) bool {
 	if bytes.HasPrefix(key, keys.StreamEnd.Tag()) || bytes.HasPrefix(key, keys.StreamMeta.Tag()) {
 		return true
 	}
-	if _, err := keyspace.DecodeConsumerShardMetaKey(key); err == nil {
+	if _, err := consumerkey.DecodeConsumerShardMetaKey(key); err == nil {
 		return true
 	}
-	if _, err := keyspace.DecodeOutboxShardMetaKey(key); err == nil {
+	if _, err := outboxkey.DecodeOutboxShardMetaKey(key); err == nil {
 		return true
 	}
 	return false
@@ -76,25 +80,25 @@ func outboxKeyParty(key []byte) (party keyspace.Tenant, shard, ok bool, err erro
 	}
 	switch kind {
 	case keys.OutboxMeta:
-		k, err := keyspace.DecodeOutboxMetaKey(key)
+		k, err := outboxkey.DecodeOutboxMetaKey(key)
 		if err != nil {
 			return keyspace.Tenant{}, false, true, err
 		}
 		switch k.Kind {
-		case keyspace.OutboxShardStats, keyspace.OutboxHourRefCount, keyspace.OutboxPendingRetire:
+		case outboxkey.OutboxShardStats, outboxkey.OutboxHourRefCount, outboxkey.OutboxPendingRetire:
 			return keyspace.Tenant{}, true, true, nil
-		case keyspace.OutboxSenderStats, keyspace.OutboxGroupStats, keyspace.OutboxEntryKind, keyspace.OutboxSenderHourCount,
-			keyspace.OutboxGroupAge, keyspace.OutboxDestIndex:
+		case outboxkey.OutboxSenderStats, outboxkey.OutboxGroupStats, outboxkey.OutboxEntryKind, outboxkey.OutboxSenderHourCount,
+			outboxkey.OutboxGroupAge, outboxkey.OutboxDestIndex:
 		}
 		return k.Group.Src, false, true, nil
 	case keys.OutboxPayload:
-		_, g, _, err := keyspace.DecodeOutboxPayloadKey(key)
+		_, g, _, err := outboxkey.DecodeOutboxPayloadKey(key)
 		return g.Src, false, true, err
 	case keys.InboxDedup:
-		k, err := keyspace.DecodeInboxDedupKey(key)
+		k, err := outboxkey.DecodeInboxDedupKey(key)
 		return k.Dst, false, true, err
 	case keys.RetiredDedup:
-		_, dst, _, err := keyspace.DecodeRetiredDedupKey(key)
+		_, dst, _, err := outboxkey.DecodeRetiredDedupKey(key)
 		return dst, false, true, err
 	}
 	return keyspace.Tenant{}, false, false, nil
@@ -136,13 +140,13 @@ func checkOutboxPlacement(sm shardmap.Map, shardID ids.ShardID, key []byte, wher
 // key of the earliest waiting event of the tenant. what names the key for a
 // message.
 func consumerShardKeyTenant(key []byte) (tn keyspace.Tenant, what string, ok bool) {
-	if _, _, tn, err := keyspace.DecodeConsumerDLQAgeKey(key); err == nil {
+	if _, _, tn, err := consumerkey.DecodeConsumerDLQAgeKey(key); err == nil {
 		return tn, "DLQ age", true
 	}
-	if _, tn, err := keyspace.DecodeConsumerSeekKey(key); err == nil {
+	if _, tn, err := consumerkey.DecodeConsumerSeekKey(key); err == nil {
 		return tn, "SEEK backfill", true
 	}
-	if _, _, tn, err := keyspace.DecodeConsumerWaitDueKey(key); err == nil {
+	if _, _, tn, err := consumerkey.DecodeConsumerWaitDueKey(key); err == nil {
 		return tn, "earliest waiting event", true
 	}
 	return keyspace.Tenant{}, "", false
@@ -206,11 +210,11 @@ func MergeShardLayers(byShard map[ids.ShardID]history.Model) (history.Model, []h
 				if !ok {
 					pendingDropSpans = append(pendingDropSpans, catalog.TableSpans(id)...)
 					pendingDropSpans = append(pendingDropSpans,
-						keyspace.StreamEventGroupSpan(id),
-						keyspace.StreamMetaGroupSpan(id),
-						keyspace.ColumnarPartGroupSpan(id),
-						keyspace.ColumnarWatermarkGroupSpan(id),
-						keyspace.ColumnarMarkGroupSpan(id),
+						streamkey.StreamEventGroupSpan(id),
+						streamkey.StreamMetaGroupSpan(id),
+						tablekey.ColumnarPartGroupSpan(id),
+						tablekey.ColumnarWatermarkGroupSpan(id),
+						tablekey.ColumnarMarkGroupSpan(id),
 					)
 					pendingDropStreams[uint64(id)] = true
 					continue
@@ -281,9 +285,9 @@ func checkColumnarPlacement(sm shardmap.Map, tables map[catalog.ObjectID]*catalo
 	case keys.ColumnarPart:
 		return nil
 	case keys.ColumnarWatermark:
-		_, tn, err = keyspace.DecodeColumnarWatermarkKey(key, ids.TenantTypeID(tbl.TenantTypeID()))
+		_, tn, err = tablekey.DecodeColumnarWatermarkKey(key, ids.TenantTypeID(tbl.TenantTypeID()))
 	default:
-		_, tn, _, err = keyspace.DecodeColumnarMarkKey(key, ids.TenantTypeID(tbl.TenantTypeID()))
+		_, tn, _, err = tablekey.DecodeColumnarMarkKey(key, ids.TenantTypeID(tbl.TenantTypeID()))
 	}
 	if err != nil {
 		return []history.Violation{ShardViolation("SH-1", "the %s key %x of the table %d on shard %q (%s) does not decode: %v", kind.Name(), key, id, shardID, where, err)}
@@ -439,7 +443,7 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 				vs = append(vs, ShardViolation("SH-1", "idempotency key for tenant %q placed on shard %q (%s), want %q", tenantID, shardID, where, want))
 			}
 		case bytes.HasPrefix(key, keys.TableRow.Tag()):
-			id, _, _, derr := keyspace.DecodeTableRowPrefix(key, 0)
+			id, _, _, derr := tablekey.DecodeTableRowPrefix(key, 0)
 			if derr != nil {
 				return
 			}
@@ -453,7 +457,7 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 				}
 				return
 			}
-			_, tn, _, derr := keyspace.DecodeTableRowPrefix(key, ids.TenantTypeID(tbl.TenantTypeID()))
+			_, tn, _, derr := tablekey.DecodeTableRowPrefix(key, ids.TenantTypeID(tbl.TenantTypeID()))
 			if derr != nil {
 				vs = append(vs, ShardViolation("SH-1", "tenanted table %d row key on shard %q (%s) failed tenant decode: %v", id, shardID, where, derr))
 				return
@@ -468,7 +472,7 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 				vs = append(vs, ShardViolation("SH-1", "table %d row for tenant %q placed on shard %q (%s), want %q", id, tenantID, shardID, where, want))
 			}
 		case bytes.HasPrefix(key, keys.IndexEntry.Tag()):
-			id, _, _, _, derr := keyspace.DecodeIndexEntryPrefix(key, 0)
+			id, _, _, _, derr := tablekey.DecodeIndexEntryPrefix(key, 0)
 			if derr != nil {
 				return
 			}
@@ -482,7 +486,7 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 				}
 				return
 			}
-			_, _, tn, _, derr := keyspace.DecodeIndexEntryPrefix(key, ids.TenantTypeID(tbl.TenantTypeID()))
+			_, _, tn, _, derr := tablekey.DecodeIndexEntryPrefix(key, ids.TenantTypeID(tbl.TenantTypeID()))
 			if derr != nil {
 				vs = append(vs, ShardViolation("SH-1", "tenanted table %d index entry on shard %q (%s) failed tenant decode: %v", id, shardID, where, derr))
 				return
@@ -497,7 +501,7 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 				vs = append(vs, ShardViolation("SH-1", "table %d index entry for tenant %q placed on shard %q (%s), want %q", id, tenantID, shardID, where, want))
 			}
 		case bytes.HasPrefix(key, keys.UniqueEntry.Tag()):
-			id, _, _, _, derr := keyspace.DecodeUniqueEntryPrefix(key, 0)
+			id, _, _, _, derr := tablekey.DecodeUniqueEntryPrefix(key, 0)
 			if derr != nil {
 				return
 			}
@@ -511,7 +515,7 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 				}
 				return
 			}
-			_, _, tn, _, derr := keyspace.DecodeUniqueEntryPrefix(key, ids.TenantTypeID(tbl.TenantTypeID()))
+			_, _, tn, _, derr := tablekey.DecodeUniqueEntryPrefix(key, ids.TenantTypeID(tbl.TenantTypeID()))
 			if derr != nil {
 				vs = append(vs, ShardViolation("SH-1", "tenanted table %d unique entry on shard %q (%s) failed tenant decode: %v", id, shardID, where, derr))
 				return
@@ -526,7 +530,7 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 				vs = append(vs, ShardViolation("SH-1", "table %d unique entry for tenant %q placed on shard %q (%s), want %q", id, tenantID, shardID, where, want))
 			}
 		case bytes.HasPrefix(key, keys.StreamEvent.Tag()):
-			_, tn, _, derr := keyspace.DecodeStreamEventPrefix(key)
+			_, tn, _, derr := streamkey.DecodeStreamEventPrefix(key)
 			if derr != nil {
 				vs = append(vs, ShardViolation("SH-1", "shard %q (%s) has the stream_event key %x, which does not decode: %v", shardID, where, key, derr))
 				return
@@ -540,7 +544,7 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 				vs = append(vs, ShardViolation("SH-1", "the stream_event key %x %s is on shard %q (%s), want %q", key, describeTenant(hasTenant, tenantID), shardID, where, want))
 			}
 		case bytes.HasPrefix(key, keys.RowIdMap.Tag()):
-			id, _, _, derr := keyspace.DecodeRowIdMapPrefix(key, 0)
+			id, _, _, derr := tablekey.DecodeRowIdMapPrefix(key, 0)
 			if derr != nil {
 				return
 			}
@@ -554,7 +558,7 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 				}
 				return
 			}
-			_, tn, _, derr := keyspace.DecodeRowIdMapPrefix(key, ids.TenantTypeID(tbl.TenantTypeID()))
+			_, tn, _, derr := tablekey.DecodeRowIdMapPrefix(key, ids.TenantTypeID(tbl.TenantTypeID()))
 			if derr != nil {
 				vs = append(vs, ShardViolation("SH-1", "tenanted table %d row_id_map entry on shard %q (%s) failed tenant decode: %v", id, shardID, where, derr))
 				return
@@ -578,7 +582,7 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 				return
 			}
 			if !tbl.HasTenant() {
-				if _, _, derr := keyspace.DecodeRowIdCounterKey(key, 0); derr != nil {
+				if _, _, derr := tablekey.DecodeRowIdCounterKey(key, 0); derr != nil {
 					vs = append(vs, ShardViolation("SH-1", "shared table %d row_id_counter key on shard %q (%s) failed decode: %v", id, shardID, where, derr))
 					return
 				}
@@ -587,7 +591,7 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 				}
 				return
 			}
-			_, tn, derr := keyspace.DecodeRowIdCounterKey(key, ids.TenantTypeID(tbl.TenantTypeID()))
+			_, tn, derr := tablekey.DecodeRowIdCounterKey(key, ids.TenantTypeID(tbl.TenantTypeID()))
 			if derr != nil {
 				vs = append(vs, ShardViolation("SH-1", "tenanted table %d row_id_counter on shard %q (%s) failed tenant decode: %v", id, shardID, where, derr))
 				return
@@ -611,7 +615,7 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 				return
 			}
 			if !tbl.HasTenant() {
-				if _, _, _, derr := keyspace.DecodeAutoIncrementKey(key, 0); derr != nil {
+				if _, _, _, derr := tablekey.DecodeAutoIncrementKey(key, 0); derr != nil {
 					vs = append(vs, ShardViolation("SH-1", "shared table %d auto-increment key on shard %q (%s) failed decode: %v", id, shardID, where, derr))
 					return
 				}
@@ -620,7 +624,7 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 				}
 				return
 			}
-			_, _, tn, derr := keyspace.DecodeAutoIncrementKey(key, ids.TenantTypeID(tbl.TenantTypeID()))
+			_, _, tn, derr := tablekey.DecodeAutoIncrementKey(key, ids.TenantTypeID(tbl.TenantTypeID()))
 			if derr != nil {
 				vs = append(vs, ShardViolation("SH-1", "tenanted table %d auto-increment key on shard %q (%s) failed tenant decode: %v", id, shardID, where, derr))
 				return
@@ -635,7 +639,7 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 				vs = append(vs, ShardViolation("SH-1", "table %d auto-increment key for tenant %q placed on shard %q (%s), want %q", id, tenantID, shardID, where, want))
 			}
 		case bytes.HasPrefix(key, keys.ConsumerState.Tag()):
-			if _, err := keyspace.DecodeConsumerShardMetaKey(key); err == nil {
+			if _, err := consumerkey.DecodeConsumerShardMetaKey(key); err == nil {
 				if shardID == shardmap.MetaID {
 					vs = append(vs, ShardViolation("SH-1", "consumer_state shard meta key %x placed on %q (%s)", key, shardID, where))
 				}
@@ -652,7 +656,7 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 				}
 				return
 			}
-			_, tn, _, derr := keyspace.DecodeConsumerStatePrefix(key)
+			_, tn, _, derr := consumerkey.DecodeConsumerStatePrefix(key)
 			if derr != nil {
 				vs = append(vs, ShardViolation("SH-1", "shard %q (%s) has consumer_state key %x, which does not decode: %v", shardID, where, key, derr))
 				return

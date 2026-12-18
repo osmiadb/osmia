@@ -4,7 +4,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
@@ -16,11 +16,11 @@ import (
 
 // outboxPayloads returns the payloads of the events of EMIT ASYNC INTO that
 // the state of e holds.
-func outboxPayloads(t *testing.T, e *env) []keyspace.OutboxPayload {
+func outboxPayloads(t *testing.T, e *env) []outboxkey.OutboxPayload {
 	t.Helper()
-	var out []keyspace.OutboxPayload
+	var out []outboxkey.OutboxPayload
 	if err := lastState(t, e).Scan(keys.OutboxPayload.Tag(), keys.OutboxPayload.End(), func(_, value []byte) error {
-		p, err := keyspace.DecodeOutboxPayload(value)
+		p, err := outboxkey.DecodeOutboxPayload(value)
 		out = append(out, p)
 		return err
 	}); err != nil {

@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -217,7 +218,7 @@ func boundarySpan(t Table, k catalog.Key, b *PageBoundary) (keyspace.Span, error
 	if err != nil {
 		return keyspace.Span{}, invalidPageBoundary()
 	}
-	key, err := keyspace.UniqueEntryKey(t.Def.ID, ids.ConstraintID(k.ID), e.kt, entryVals, pkKeyVals)
+	key, err := tablekey.UniqueEntryKey(t.Def.ID, ids.ConstraintID(k.ID), e.kt, entryVals, pkKeyVals)
 	if err != nil {
 		return keyspace.Span{}, invalidPageBoundary()
 	}
@@ -341,12 +342,12 @@ func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src cata
 	lookaheadKeeps := func(key, value []byte) (bool, error) {
 		rowKey, rowVal := key, value
 		if entries != nil {
-			var entryVals []keyspace.EntryValue
+			var entryVals []tablekey.EntryValue
 			var err error
 			if rowKey, entryVals, err = entries.decodeEntry(key); err != nil {
 				return false, err
 			}
-			if opts.NonNullKey && slices.ContainsFunc(entryVals, keyspace.EntryValue.IsNull) {
+			if opts.NonNullKey && slices.ContainsFunc(entryVals, tablekey.EntryValue.IsNull) {
 				return false, nil
 			}
 			if whereBM == nil && len(lazyProbes) == 0 {
@@ -490,7 +491,7 @@ func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src cata
 			if err != nil {
 				return err
 			}
-			if opts.NonNullKey && slices.ContainsFunc(entryVals, keyspace.EntryValue.IsNull) {
+			if opts.NonNullKey && slices.ContainsFunc(entryVals, tablekey.EntryValue.IsNull) {
 				// The key of the entry tells that its row is not a row of
 				// the scan, and the read of the range holds the key.
 				scannedEntries++

@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/metrics"
@@ -259,7 +260,7 @@ func commitOn(t *testing.T, sh *shardUnit, req commitrequest.Request) commitrequ
 
 // streamOn is what the state of sh holds of the stream id.
 type streamOn struct {
-	stats  keyspace.StreamShardStats
+	stats  streamkey.StreamShardStats
 	end    uint64
 	runs   int
 	endLen int
@@ -292,7 +293,7 @@ func readStream(t *testing.T, sh *shardUnit, id catalog.ObjectID) streamOn {
 		for range root.Deleted.Ranges() {
 			s.runs++
 		}
-		raw, _, err := v.Get(keyspace.StreamEndKey(id))
+		raw, _, err := v.Get(streamkey.StreamEndKey(id))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -541,7 +542,7 @@ func TestTheDropOfAStreamDeletesItsStateOnEveryDataShard(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					for _, span := range []keyspace.Span{keyspace.StreamEventGroupSpan(id), keyspace.StreamMetaGroupSpan(id)} {
+					for _, span := range []keyspace.Span{streamkey.StreamEventGroupSpan(id), streamkey.StreamMetaGroupSpan(id)} {
 						if err := v.Scan(span.Start, span.End, func(key, _ []byte) error {
 							return fmt.Errorf("the key %x of the dropped stream is left", key)
 						}); err != nil {
@@ -790,9 +791,9 @@ func visibleOn(t *testing.T, n *Node, id catalog.ObjectID, tenant string, seq ui
 			t.Error(err)
 		}
 	}()
-	key, err := keyspace.StreamBySeqKey(id, keyspace.ForTenant(testTenantType, tenant), seq)
+	key, err := streamkey.StreamBySeqKey(id, keyspace.ForTenant(testTenantType, tenant), seq)
 	if tenant == "" {
-		key, err = keyspace.StreamBySeqKey(id, keyspace.NoTenant(), seq)
+		key, err = streamkey.StreamBySeqKey(id, keyspace.NoTenant(), seq)
 	}
 	if err != nil {
 		t.Fatal(err)

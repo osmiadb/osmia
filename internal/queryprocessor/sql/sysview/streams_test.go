@@ -6,6 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -26,35 +27,35 @@ type events struct {
 // putTenant writes the keys of the events e of the tenant kt of the Stream
 // id on the shard of s, with pos the lowest position of its events.
 func putTenant(s *state, id catalog.ObjectID, kt keyspace.Tenant, pos uint64, e events) error {
-	part, err := keyspace.EncodeStreamTenantPart(kt)
+	part, err := streamkey.EncodeStreamTenantPart(kt)
 	if err != nil {
 		return err
 	}
-	stats := keyspace.StreamTenantStats{
+	stats := streamkey.StreamTenantStats{
 		VisibleCount: e.visible, VisibleBytes: e.visibleBytes,
 		ScheduledCount: e.scheduled, ScheduledBytes: e.scheduledBytes, MinLivePos: pos,
 	}
 	if e.visible > 0 {
 		stats.OldestVisibleAt, stats.OldestVisibleSeq = ids.EpochMicros(e.oldest), pos+1
-		s.Put(keyspace.StreamShardAgeKey(id, ids.EpochMicros(e.oldest), pos+1), part)
+		s.Put(streamkey.StreamShardAgeKey(id, ids.EpochMicros(e.oldest), pos+1), part)
 	}
 	if e.scheduled > 0 {
 		stats.NextScheduledAt, stats.NextScheduledSeq = ids.EpochMicros(e.next), pos+2
-		s.Put(keyspace.StreamShardSchedKey(id, ids.EpochMicros(e.next), pos+2), part)
+		s.Put(streamkey.StreamShardSchedKey(id, ids.EpochMicros(e.next), pos+2), part)
 	}
-	s.Put(keyspace.StreamShardMinPosKey(id, pos, keyspace.StreamOwnerTenant), part)
-	key, err := keyspace.StreamTenantStatsKey(id, kt)
+	s.Put(streamkey.StreamShardMinPosKey(id, pos, streamkey.StreamOwnerTenant), part)
+	key, err := streamkey.StreamTenantStatsKey(id, kt)
 	if err != nil {
 		return err
 	}
-	s.Put(key, keyspace.EncodeStreamTenantStats(stats))
+	s.Put(key, streamkey.EncodeStreamTenantStats(stats))
 	return nil
 }
 
 // putShard writes the counts of the events e of the Stream id on the shard
 // of s.
 func putShard(s *state, id catalog.ObjectID, e events) {
-	s.Put(keyspace.StreamShardStatsKey(id), keyspace.EncodeStreamShardStats(keyspace.StreamShardStats{
+	s.Put(streamkey.StreamShardStatsKey(id), streamkey.EncodeStreamShardStats(streamkey.StreamShardStats{
 		NextSeq: e.visible + e.scheduled + 1, VisibleCount: e.visible, VisibleBytes: e.visibleBytes,
 		ScheduledCount: e.scheduled, ScheduledBytes: e.scheduledBytes,
 	}))
@@ -150,11 +151,11 @@ func TestSystemStreamTenantsCountsTheScheduledEvents(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	held, err := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(typestest.TenantTypeID, "a"))
+	held, err := streamkey.EncodeStreamTenantPart(keyspace.ForTenant(typestest.TenantTypeID, "a"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.Put(keyspace.StreamShardMinPosKey(def.ID, 5, keyspace.StreamOwnerConsumer(77)), held)
+	s.Put(streamkey.StreamShardMinPosKey(def.ID, 5, streamkey.StreamOwnerConsumer(77)), held)
 	readAs := func(tn string) map[string]systemviews.StreamTenantsRow[types.Value] {
 		t.Helper()
 		c := s.context(t, tn)

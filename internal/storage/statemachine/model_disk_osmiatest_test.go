@@ -27,6 +27,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
@@ -127,7 +129,7 @@ func (m *UnifiedModel) Apply(lsn logentry.LSN, e logentry.Entry) error {
 	}
 
 	for _, id := range slices.Sorted(maps.Keys(changedStreams)) {
-		key := string(keyspace.StreamEndKey(ids.ObjectID(id)))
+		key := string(streamkey.StreamEndKey(ids.ObjectID(id)))
 		if st := m.streams[id]; st != nil && len(st.events) > 0 {
 			val := append(binary.BigEndian.AppendUint64(nil, uint64(len(st.events))), st.deleted.Encode()...)
 			m.kv[key] = val
@@ -547,7 +549,7 @@ func checkDiskHygiene(fsys vfs.FS, dir string, m *statemachine.Machine) error {
 
 	liveStreams := map[ids.ObjectID]bool{}
 	if err := tables.Scan(keys.StreamEnd.Tag(), keys.StreamEnd.End(), func(key, _ []byte) error {
-		id, err := keyspace.DecodeStreamEndKey(key)
+		id, err := streamkey.DecodeStreamEndKey(key)
 		if err != nil {
 			return err
 		}
@@ -595,7 +597,7 @@ func checkDiskHygiene(fsys vfs.FS, dir string, m *statemachine.Machine) error {
 
 // kvRowKey builds a valid TableRow key in group tableID so large values group together.
 func kvRowKey(tableID uint64, suffix string) []byte {
-	k, err := keyspace.TableRowKey(ids.ObjectID(tableID), keyspace.Tenant{}, []keyspace.Value{keyspace.String(suffix)})
+	k, err := tablekey.TableRowKey(ids.ObjectID(tableID), keyspace.Tenant{}, []tablekey.Value{tablekey.String(suffix)})
 	if err != nil {
 		panic(err)
 	}
@@ -875,7 +877,7 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 				{lsn + 2, mustEncode(t, logentry.Entry{LeaderTime: curTime})},
 				{lsn + 1, mustEncode(t, logentry.Entry{LeaderTime: curTime.Add(-time.Second)})},
 				{lsn + 1, mustEncode(t, logentry.Entry{LeaderTime: curTime, Mutations: []logentry.Mutation{
-					logentry.TablePut{Key: keyspace.StreamEndKey(1), Value: binary.BigEndian.AppendUint64(nil, 1)},
+					logentry.TablePut{Key: streamkey.StreamEndKey(1), Value: binary.BigEndian.AppendUint64(nil, 1)},
 				}})},
 				{lsn + 1, mustEncode(t, logentry.Entry{LeaderTime: curTime, Mutations: []logentry.Mutation{
 					logentry.StreamAppend{Stream: 1, Position: streamEnd(1) + 5, Events: [][]byte{[]byte("bad")}},

@@ -11,6 +11,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -68,10 +69,10 @@ func TestDroppedSpansHoldTheKeysThatTheChangeTakesAway(t *testing.T) {
 		}
 		return s
 	}
-	index := span(keyspace.IndexEntrySpan(9, old.Indexes[0].ID, all))
-	unique := span(keyspace.UniqueEntrySpan(9, old.Uniques[0].ID, all))
-	counter := span(keyspace.AutoIncrementSpan(9, 4, all))
-	rowIDs := []keyspace.Span{keyspace.RowIdMapGroupSpan(9), keyspace.RowIdCounterGroupSpan(9)}
+	index := span(tablekey.IndexEntrySpan(9, old.Indexes[0].ID, all))
+	unique := span(tablekey.UniqueEntrySpan(9, old.Uniques[0].ID, all))
+	counter := span(tablekey.AutoIncrementSpan(9, 4, all))
+	rowIDs := []keyspace.Span{tablekey.RowIdMapGroupSpan(9), tablekey.RowIdCounterGroupSpan(9)}
 	shared := old.Clone()
 	shared.Shared = true
 	without := func(from *catalog.Table, change func(*catalog.Table)) *catalog.Table {

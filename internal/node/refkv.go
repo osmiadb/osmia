@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -261,10 +262,10 @@ func (r *refKV) empty() (bool, error) {
 // row ID map, and the entries of its indexes and of its unique constraints.
 func sharedSpans(id ids.ObjectID) []keyspace.Span {
 	return []keyspace.Span{
-		keyspace.TableRowGroupSpan(id),
-		keyspace.IndexEntryGroupSpan(id),
-		keyspace.UniqueEntryGroupSpan(id),
-		keyspace.RowIdMapGroupSpan(id),
+		tablekey.TableRowGroupSpan(id),
+		tablekey.IndexEntryGroupSpan(id),
+		tablekey.UniqueEntryGroupSpan(id),
+		tablekey.RowIdMapGroupSpan(id),
 	}
 }
 

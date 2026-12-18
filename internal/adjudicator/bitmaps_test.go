@@ -21,6 +21,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
@@ -129,7 +131,7 @@ func (cs *chunkStore) applyLocked() {
 					panic(fmt.Sprintf("the entry at LSN %d appends to stream %d at position %d, and the stream has %d events", cs.applied, m.Stream, m.Position, len(st.events)))
 				}
 				st.events = append(st.events, m.Events...)
-				cs.put(string(keyspace.StreamEndKey(m.Stream)), binary.BigEndian.AppendUint64(nil, uint64(len(st.events))))
+				cs.put(string(streamkey.StreamEndKey(m.Stream)), binary.BigEndian.AppendUint64(nil, uint64(len(st.events))))
 			case logentry.StreamDelete:
 				st := cs.streams[m.Stream]
 				for _, r := range m.Ranges {
@@ -183,7 +185,7 @@ func (cs *chunkStore) readCount() int {
 
 func fwdKey(t *testing.T, tableID, indexID uint64, tenant keyspace.Tenant, val int64, chunkID uint64) []byte {
 	t.Helper()
-	k, err := keyspace.BitmapForwardKey(ids.ObjectID(tableID), ids.IndexID(indexID), tenant, keyspace.BitmapOf(keyspace.Int64(val)), ids.ChunkID(chunkID))
+	k, err := tablekey.BitmapForwardKey(ids.ObjectID(tableID), ids.IndexID(indexID), tenant, tablekey.BitmapOf(tablekey.Int64(val)), ids.ChunkID(chunkID))
 	if err != nil {
 		t.Fatalf("BitmapForwardKey: %v", err)
 	}
@@ -319,7 +321,7 @@ func TestBitmapEditEmitsTableDeleteWhenEmptyAndRecordsConflictPoint(t *testing.T
 	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: cs.read})
 
 	k := fwdKey(t, 5, 2, keyspace.ForTenant(testTenantType, "t1"), 100, 0)
-	fwdSpan, err := keyspace.BitmapForwardValueSpan(5, 2, keyspace.ForTenant(testTenantType, "t1"), keyspace.BitmapOf(keyspace.Int64(100)))
+	fwdSpan, err := tablekey.BitmapForwardValueSpan(5, 2, keyspace.ForTenant(testTenantType, "t1"), tablekey.BitmapOf(tablekey.Int64(100)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -410,7 +412,7 @@ func TestBitmapCacheInvalidationOnTableDeleteRange(t *testing.T) {
 	})
 
 	// 1) Separate batch PURGE TENANT / TRUNCATE FOR TENANT t1.
-	t1Span, err := keyspace.IndexEntrySpan(10, 1, t1.Scope())
+	t1Span, err := tablekey.IndexEntrySpan(10, 1, t1.Scope())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -459,7 +461,7 @@ func TestBitmapCacheInvalidationOnTableDeleteRange(t *testing.T) {
 	}
 
 	// 2) Same-batch TRUNCATE TABLE (TableDeleteRange covering whole table) + INSERT (BitmapEdit).
-	groupSpan := keyspace.IndexEntryGroupSpan(10)
+	groupSpan := tablekey.IndexEntryGroupSpan(10)
 	sameBatchAns := commit(t, a, Request{
 		Snapshot:  j.last,
 		Mutations: []logentry.Mutation{logentry.TableDeleteRange{Lower: groupSpan.Start, Upper: groupSpan.End}},
@@ -634,12 +636,12 @@ func TestRowIDCounterMonotonicAndMaxUint64Boundary(t *testing.T) {
 	a := Start(Config{Journal: j, Clock: fixedClock{}})
 	s := &state{values: map[string]uint64{}}
 
-	ctrKey, err := keyspace.RowIdCounterKey(42, keyspace.ForTenant(testTenantType, "t1"))
+	ctrKey, err := tablekey.RowIdCounterKey(42, keyspace.ForTenant(testTenantType, "t1"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Reject wrong key kind.
-	badKey, _ := keyspace.AutoIncrementKey(42, 1, keyspace.ForTenant(testTenantType, "t1"))
+	badKey, _ := tablekey.AutoIncrementKey(42, 1, keyspace.ForTenant(testTenantType, "t1"))
 	if _, err := a.TakeRowID(t.Context(), badKey, fresh, s.read(string(badKey))); err == nil {
 		t.Fatal("TakeRowID accepted non-row_id_counter key")
 	}
@@ -672,7 +674,7 @@ func TestRowIDCounterMonotonicAndMaxUint64Boundary(t *testing.T) {
 	}
 
 	// TableDeleteRange resets counter and fails stale snapshot with CounterDeleted.
-	span, err := keyspace.RowIdCounterSpan(42, keyspace.ForTenant(testTenantType, "t1").Scope())
+	span, err := tablekey.RowIdCounterSpan(42, keyspace.ForTenant(testTenantType, "t1").Scope())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -690,7 +692,7 @@ func TestRowIDCounterMonotonicAndMaxUint64Boundary(t *testing.T) {
 	}
 
 	// math.MaxUint64 boundary: MaxUint64-1 -> returns MaxUint64 -> then 0 without wrapping.
-	maxKey, err := keyspace.RowIdCounterKey(99, keyspace.NoTenant())
+	maxKey, err := tablekey.RowIdCounterKey(99, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -720,7 +722,7 @@ func TestRowIDCounterMonotonicAndMaxUint64Boundary(t *testing.T) {
 	}
 
 	// Alone.TakeRowID works cleanly.
-	aloneKey, err := keyspace.RowIdCounterKey(100, keyspace.NoTenant())
+	aloneKey, err := tablekey.RowIdCounterKey(100, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -771,7 +773,7 @@ func rangeDeleteTime(t *testing.T, n int) time.Duration {
 		c.putLocked(string(e.Key), data, 1)
 	}
 	c.mu.Unlock()
-	span := keyspace.IndexEntryGroupSpan(2)
+	span := tablekey.IndexEntryGroupSpan(2)
 	del := []logentry.Mutation{logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}}
 	best := time.Duration(math.MaxInt64)
 	lsn := logentry.LSN(1)
@@ -910,10 +912,10 @@ func TestBitmapCacheGivesTheCommittedChunks(t *testing.T) {
 			randomRange := func() logentry.TableDeleteRange {
 				switch r.IntN(4) {
 				case 0:
-					span := keyspace.IndexEntryGroupSpan(ids.ObjectID(1 + r.Uint64N(3)))
+					span := tablekey.IndexEntryGroupSpan(ids.ObjectID(1 + r.Uint64N(3)))
 					return logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}
 				case 1:
-					span, err := keyspace.IndexEntrySpan(ids.ObjectID(1+r.Uint64N(3)), ids.IndexID(1+r.Uint64N(2)), keyspace.NoTenant().Scope())
+					span, err := tablekey.IndexEntrySpan(ids.ObjectID(1+r.Uint64N(3)), ids.IndexID(1+r.Uint64N(2)), keyspace.NoTenant().Scope())
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -1071,11 +1073,11 @@ func TestADeleteRaisesTheBitmapFloorOnlyForAForwardChunkKey(t *testing.T) {
 	}
 	var deletes []logentry.Mutation
 	for _, ten := range []keyspace.Tenant{keyspace.NoTenant(), tn} {
-		row, err := keyspace.TableRowKey(7, ten, []keyspace.Value{keyspace.Int64(1)})
+		row, err := tablekey.TableRowKey(7, ten, []tablekey.Value{tablekey.Int64(1)})
 		if err != nil {
 			t.Fatal(err)
 		}
-		rev, err := keyspace.BitmapReverseKey(7, 2, ten, 42)
+		rev, err := tablekey.BitmapReverseKey(7, 2, ten, 42)
 		if err != nil {
 			t.Fatal(err)
 		}

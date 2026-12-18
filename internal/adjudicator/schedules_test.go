@@ -7,7 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/cron"
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
 )
@@ -59,16 +59,16 @@ func (e *consumerEnv) fire(t *testing.T, s Consumer) Answer {
 }
 
 // firingOf returns the state of the firing of s.
-func (e *consumerEnv) firingOf(t *testing.T, s Consumer) keyspace.ScheduleState {
+func (e *consumerEnv) firingOf(t *testing.T, s Consumer) streamkey.ScheduleState {
 	t.Helper()
-	v, _, err := e.cs.read(t.Context(), keyspace.ScheduleStateKey(s.ID), 0)
+	v, _, err := e.cs.read(t.Context(), streamkey.ScheduleStateKey(s.ID), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if v == nil {
-		return keyspace.ScheduleState{}
+		return streamkey.ScheduleState{}
 	}
-	st, err := keyspace.DecodeScheduleState(v)
+	st, err := streamkey.DecodeScheduleState(v)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func schedMicros(d time.Duration) int64 { return scheduleStart.Add(d).UnixMicro(
 // wantFiring fails the test unless the state of the firing has the last
 // counted time last, the skipped times missed and stillRunning, the reason
 // of the last skipped time, and the wait.
-func wantFiring(t *testing.T, st keyspace.ScheduleState, last int64, missed, stillRunning uint64, reason keyspace.ScheduleSkipReason, blocked keyspace.ScheduleBlockedReason) {
+func wantFiring(t *testing.T, st streamkey.ScheduleState, last int64, missed, stillRunning uint64, reason streamkey.ScheduleSkipReason, blocked streamkey.ScheduleBlockedReason) {
 	t.Helper()
 	if !st.HasLastScheduled || st.LastScheduledMicros != ids.EpochMicros(last) || st.SkippedMissedCount != missed || st.SkippedStillRunningCount != stillRunning ||
 		st.LastSkipReason != reason || st.BlockedReason != blocked {
@@ -140,7 +140,7 @@ func TestAFiringAddsOneTickForTheLatestTime(t *testing.T) {
 		t.Fatalf("the ticks are %+v, want one cron tick scheduled at %d and emitted at %d", ticks, schedMicros(3*time.Minute), now)
 	}
 	st := e.firingOf(t, s)
-	wantFiring(t, st, schedMicros(3*time.Minute), 2, 0, keyspace.SkipMissed, keyspace.BlockedNone)
+	wantFiring(t, st, schedMicros(3*time.Minute), 2, 0, streamkey.SkipMissed, streamkey.BlockedNone)
 	if !st.HasLastAutoTick || st.LastAutoTickID != ticks[0].EventID || st.LastAutoTickSeq != ticks[0].Seq {
 		t.Fatalf("the state of the firing has the last tick %v %x %d, want the tick %x %d", st.HasLastAutoTick, st.LastAutoTickID, st.LastAutoTickSeq, ticks[0].EventID, ticks[0].Seq)
 	}
@@ -174,11 +174,11 @@ func TestAFiringSkipsWhileItsTickIsNotSettled(t *testing.T) {
 		t.Fatalf("a firing while the tick is in delivery = %+v, want no tick and the next time %d", ans, schedMicros(4*time.Minute))
 	}
 	st := e.firingOf(t, s)
-	wantFiring(t, st, schedMicros(3*time.Minute), 1, 1, keyspace.SkipStillRunning, keyspace.BlockedNone)
+	wantFiring(t, st, schedMicros(3*time.Minute), 1, 1, streamkey.SkipStillRunning, streamkey.BlockedNone)
 	if got := m.skippedOf(uint64(s.ID)); got != (ScheduleSkips{Missed: 1, StillRunning: 1}) {
 		t.Fatalf("the metrics count the skipped times %+v, want 1 missed and 1 still running", got)
 	}
-	r, err := keyspace.DecodeReceipt(ds[0].Receipt)
+	r, err := streamkey.DecodeReceipt(ds[0].Receipt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +239,7 @@ func TestAFiringWaitsForRoom(t *testing.T) {
 		t.Fatalf("the firing with no room = %+v, want an entry with no tick and no next time", ans)
 	}
 	st := e.firingOf(t, s)
-	if st.BlockedReason != keyspace.BlockedBufferFull || st.HasLastScheduled || st.SkippedMissedCount != 0 {
+	if st.BlockedReason != streamkey.BlockedBufferFull || st.HasLastScheduled || st.SkippedMissedCount != 0 {
 		t.Fatalf("the state of the firing with no room is %+v, want the wait BUFFER_FULL and nothing counted", st)
 	}
 	e.at(3 * time.Minute)
@@ -253,7 +253,7 @@ func TestAFiringWaitsForRoom(t *testing.T) {
 	if ans := e.fire(t, s); len(ans.Emits) != 1 {
 		t.Fatalf("the firing after an ACK = %+v, want one tick", ans)
 	}
-	wantFiring(t, e.firingOf(t, s), schedMicros(3*time.Minute), 2, 0, keyspace.SkipMissed, keyspace.BlockedNone)
+	wantFiring(t, e.firingOf(t, s), schedMicros(3*time.Minute), 2, 0, streamkey.SkipMissed, streamkey.BlockedNone)
 	e.checkConsumer(t, s)
 }
 
@@ -303,14 +303,14 @@ func TestALiquidationCountsTheTimesOfTheOldRule(t *testing.T) {
 	e.fire(t, s)
 	e.at(4*time.Minute + time.Second)
 	e.liquidate(t, s, "* * * * *", schedMicros(4*time.Minute+time.Second))
-	wantFiring(t, e.firingOf(t, s), schedMicros(4*time.Minute), 2, 1, keyspace.SkipStillRunning, keyspace.BlockedNone)
+	wantFiring(t, e.firingOf(t, s), schedMicros(4*time.Minute), 2, 1, streamkey.SkipStillRunning, streamkey.BlockedNone)
 	ds := e.deliver(t, s, 1)
 	if err := e.settle(t, s, ds[0], commitrequest.SettleAck, 0, false); err != nil {
 		t.Fatal(err)
 	}
 	e.at(6*time.Minute + time.Second)
 	e.liquidate(t, s, "* * * * *", schedMicros(6*time.Minute+time.Second))
-	wantFiring(t, e.firingOf(t, s), schedMicros(6*time.Minute), 4, 1, keyspace.SkipMissed, keyspace.BlockedNone)
+	wantFiring(t, e.firingOf(t, s), schedMicros(6*time.Minute), 4, 1, streamkey.SkipMissed, streamkey.BlockedNone)
 	if got := m.skippedOf(uint64(s.ID)); got != (ScheduleSkips{Missed: 4, StillRunning: 1}) {
 		t.Fatalf("the metrics count the skipped times %+v, want 4 missed and 1 still running", got)
 	}
@@ -319,7 +319,7 @@ func TestALiquidationCountsTheTimesOfTheOldRule(t *testing.T) {
 	if e.j.last != last+1 {
 		t.Fatalf("the liquidation with nothing to count appended %d entries, want only the change of the catalog", e.j.last-last)
 	}
-	wantFiring(t, e.firingOf(t, s), schedMicros(6*time.Minute), 4, 1, keyspace.SkipMissed, keyspace.BlockedNone)
+	wantFiring(t, e.firingOf(t, s), schedMicros(6*time.Minute), 4, 1, streamkey.SkipMissed, streamkey.BlockedNone)
 }
 
 // A liquidation ends the wait for room with no time to count.
@@ -330,11 +330,11 @@ func TestALiquidationEndsTheWait(t *testing.T) {
 	e.mustCommit(t, e.manual(s))
 	e.at(time.Hour)
 	e.fire(t, s)
-	if st := e.firingOf(t, s); st.BlockedReason != keyspace.BlockedBufferFull {
+	if st := e.firingOf(t, s); st.BlockedReason != streamkey.BlockedBufferFull {
 		t.Fatalf("the state of the firing with no room is %+v, want the wait BUFFER_FULL", st)
 	}
 	e.liquidate(t, s, "0 * * * *", schedMicros(time.Hour))
-	wantFiring(t, e.firingOf(t, s), schedMicros(time.Hour), 1, 0, keyspace.SkipMissed, keyspace.BlockedNone)
+	wantFiring(t, e.firingOf(t, s), schedMicros(time.Hour), 1, 0, streamkey.SkipMissed, streamkey.BlockedNone)
 }
 
 // ScheduleLiquidate belongs to a change of the catalog alone, and

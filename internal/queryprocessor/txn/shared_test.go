@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -44,15 +45,15 @@ func TestTxSharedSnapshotRoutingBudgetAndUnifiedOrder(t *testing.T) {
 	_ = tenantTbl.SetPrimaryKey("_pkey", []catalog.ColumnID{c2})
 	tenantTbl.TenantColumn, tenantTbl.TenantType = tc, typestest.TenantTypeID
 
-	shRow1, err := keyspace.TableRowKey(sharedTbl.ID, keyspace.NoTenant(), []keyspace.Value{keyspace.Int64(1)})
+	shRow1, err := tablekey.TableRowKey(sharedTbl.ID, keyspace.NoTenant(), []tablekey.Value{tablekey.Int64(1)})
 	if err != nil {
 		t.Fatalf("TableRowKey shared 1: %v", err)
 	}
-	shRow2, err := keyspace.TableRowKey(sharedTbl.ID, keyspace.NoTenant(), []keyspace.Value{keyspace.Int64(2)})
+	shRow2, err := tablekey.TableRowKey(sharedTbl.ID, keyspace.NoTenant(), []tablekey.Value{tablekey.Int64(2)})
 	if err != nil {
 		t.Fatalf("TableRowKey shared 2: %v", err)
 	}
-	tnRow1, err := keyspace.TableRowKey(tenantTbl.ID, keyspace.ForTenant(typestest.TenantTypeID, "acme"), []keyspace.Value{keyspace.Int64(1)})
+	tnRow1, err := tablekey.TableRowKey(tenantTbl.ID, keyspace.ForTenant(typestest.TenantTypeID, "acme"), []tablekey.Value{tablekey.Int64(1)})
 	if err != nil {
 		t.Fatalf("TableRowKey tenant 1: %v", err)
 	}
@@ -98,7 +99,7 @@ func TestTxSharedSnapshotRoutingBudgetAndUnifiedOrder(t *testing.T) {
 		t.Fatalf("Get(tnRow1) = (%q, %v, %v), want (tenant-v2, true, nil)", got, found, err)
 	}
 
-	shSpan := keyspace.TableRowGroupSpan(sharedTbl.ID)
+	shSpan := tablekey.TableRowGroupSpan(sharedTbl.ID)
 	var fwd, rev, curVals []string
 	if err := tx.Scan(srcShared, shSpan.Start, shSpan.End, func(_, v []byte) error {
 		fwd = append(fwd, string(v))
@@ -205,7 +206,7 @@ func TestTxSharedReadsRespectTransactionReadBudget(t *testing.T) {
 	payload := strings.Repeat("a", 4096)
 	var hitLimit bool
 	for i := range 2000 {
-		k, err := keyspace.TableRowKey(sharedTbl.ID, keyspace.NoTenant(), []keyspace.Value{keyspace.String(fmt.Sprintf("%04d-%s", i, payload))})
+		k, err := tablekey.TableRowKey(sharedTbl.ID, keyspace.NoTenant(), []tablekey.Value{tablekey.String(fmt.Sprintf("%04d-%s", i, payload))})
 		if err != nil {
 			t.Fatalf("TableRowKey: %v", err)
 		}

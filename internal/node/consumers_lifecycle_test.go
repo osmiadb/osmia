@@ -20,7 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/logging"
@@ -630,7 +630,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 			t.Fatalf("after cold-start transition: ConsumerState = %+v, want Loaded && HasNextDue", stAfter)
 		}
 
-		readMeta := func(id ids.ObjectID) keyspace.ConsumerShardMeta {
+		readMeta := func(id ids.ObjectID) consumerkey.ConsumerShardMeta {
 			t.Helper()
 			v, err := n2.global.machine.Views().View()
 			if err != nil {
@@ -754,7 +754,7 @@ func TestConsumerLifecycleCorruptionHaltsOnceAndDetachesWorkers(t *testing.T) {
 		synctest.Wait()
 
 		// Corrupt ConsumerShardMetaKey in the Global Shard KV so delivery and transitions fail to decode metadata.
-		corruptKey := keyspace.ConsumerShardMetaKey(cid)
+		corruptKey := consumerkey.ConsumerShardMetaKey(cid)
 		ans, err := n.global.adj.Load().Commit(t.Context(), commitrequest.Request{
 			Snapshot:           n.global.log.CommittedLSN(),
 			Writes:             []commitrequest.Range{commitrequest.Point(corruptKey)},

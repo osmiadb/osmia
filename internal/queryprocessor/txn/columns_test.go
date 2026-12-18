@@ -9,6 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -411,7 +412,7 @@ func TestACommitOfATransactionThatWroteOnlyItsRecordFollowsNoChange(t *testing.T
 func TestBuildAgainKeepsTheMarksOfTheCountersThatTheCatalogKeeps(t *testing.T) {
 	tx := New(newSnapshot(3, append(definition(t, 7, 2), definition(t, 8, 2)...)...), &counter{}, request(t))
 	mark := func(table catalog.ObjectID) commitrequest.Mark {
-		key, err := keyspace.AutoIncrementKey(table, 2, keyspace.NoTenant())
+		key, err := tablekey.AutoIncrementKey(table, 2, keyspace.NoTenant())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -470,7 +471,7 @@ func TestACommitAfterANewLinkOnATruncatedTableConflicts(t *testing.T) {
 		tx.Statement(0)
 		tx.UseTable(7, "public", "t")
 		tx.Truncated(def, tenant.Key{})
-		rows := keyspace.TableRowGroupSpan(7)
+		rows := tablekey.TableRowGroupSpan(7)
 		tx.DeleteRange(rows.Start, rows.End)
 		if again {
 			tx.Statement(1)

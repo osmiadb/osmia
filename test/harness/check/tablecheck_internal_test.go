@@ -9,7 +9,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -32,7 +32,7 @@ func TestCheckNumbersReportsANumberThatACounterGivesTwice(t *testing.T) {
 	if len(c.violations) != 1 || !bytes.Contains([]byte(c.violations[0].Message), []byte("gives the number 2 twice")) {
 		t.Errorf("checkNumbers reported %v on a number that the counter gave twice, want one violation", c.violations)
 	}
-	span := keyspace.AutoIncrementGroupSpan(7)
+	span := tablekey.AutoIncrementGroupSpan(7)
 	c.checkNumbers(4, map[string][]history.Value{key: {history.Int64Value(1)}}, &entryChanges{ranges: []logentry.TableDeleteRange{{Lower: span.Start, Upper: span.End}}})
 	if len(c.violations) != 1 {
 		t.Errorf("checkNumbers reported %v on a number after the delete of its counter, want only the first violation", c.violations)

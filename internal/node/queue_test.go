@@ -9,6 +9,8 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -105,7 +107,7 @@ func TestAWorkerOfAQueueGetsItsEventsAndAnACKFreesItsRoom(t *testing.T) {
 		if err := emitQueue(t, n, q, 2, 700<<10); reasonOf(err) != reasons.BufferFull {
 			t.Fatalf("an EMIT over the max_size of the queue = %v, want BUFFER_FULL", err)
 		}
-		if got := keysOf(t, n, keyspace.StreamEventGroupSpan(q.ID)); got != 1 {
+		if got := keysOf(t, n, streamkey.StreamEventGroupSpan(q.ID)); got != 1 {
 			t.Fatalf("the Stream of the queue has %d keys, want the counts of the events alone", got)
 		}
 		w, err := n.Subscribe(t.Context(), "jobs", tenant.Key{}, 0)
@@ -127,7 +129,7 @@ func TestAWorkerOfAQueueGetsItsEventsAndAnACKFreesItsRoom(t *testing.T) {
 		if err := settleSQL(t, n, "ACK ON jobs $p1", d.Receipt, tenant.Key{}); err != nil {
 			t.Fatalf("the ACK of the delivery of the queue = %v", err)
 		}
-		if got := keysOf(t, n, keyspace.StreamEventGroupSpan(q.ID)); got != 0 {
+		if got := keysOf(t, n, streamkey.StreamEventGroupSpan(q.ID)); got != 0 {
 			t.Fatalf("after the ACK the Stream of the queue has %d keys, want none", got)
 		}
 		if err := emitQueue(t, n, q, 2, 700<<10); err != nil {
@@ -152,7 +154,7 @@ func TestTheDropOfAQueueDetachesItsWorkersAndDeletesItsState(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer w.Close()
-		if got := keysOf(t, n, keyspace.ConsumerStateGroupSpan(q.ID)); got == 0 {
+		if got := keysOf(t, n, consumerkey.ConsumerStateGroupSpan(q.ID)); got == 0 {
 			t.Fatal("the queue has no state on the shard before its drop")
 		}
 		changeCatalog(t, n, []logentry.Mutation{
@@ -163,8 +165,8 @@ func TestTheDropOfAQueueDetachesItsWorkersAndDeletesItsState(t *testing.T) {
 			t.Fatalf("the worker of a dropped queue gets %v, want OBJECT_NOT_FOUND", err)
 		}
 		for name, span := range map[string]keyspace.Span{
-			"events": keyspace.StreamEventGroupSpan(q.ID), "counts": keyspace.StreamMetaGroupSpan(q.ID),
-			"state": keyspace.ConsumerStateGroupSpan(q.ID),
+			"events": streamkey.StreamEventGroupSpan(q.ID), "counts": streamkey.StreamMetaGroupSpan(q.ID),
+			"state": consumerkey.ConsumerStateGroupSpan(q.ID),
 		} {
 			if got := keysOf(t, n, span); got != 0 {
 				t.Errorf("after the drop of the queue its %s have %d keys, want none", name, got)

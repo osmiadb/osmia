@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
@@ -272,7 +273,7 @@ func (w *world) change(tx *txn.Tx, acct *account.Statement, n int) {
 // rows of its tenant b up to half of it.
 func (w *world) seal(tn tenant.Key, half bool, rgRows int) {
 	w.t.Helper()
-	k, err := keyspace.RowIdCounterKey(w.tbl.Def.ID, w.kt(tn))
+	k, err := tablekey.RowIdCounterKey(w.tbl.Def.ID, w.kt(tn))
 	if err != nil {
 		w.t.Fatal(err)
 	}
@@ -782,7 +783,7 @@ func TestABitmapScanReadsTheFilesOfATenantInTheOrderOfItsRowIDs(t *testing.T) {
 	// a is the tenant whose keys come first, and b the other.
 	a, b := w.tenants[0], w.tenants[1]
 	prefix := func(tn tenant.Key) []byte {
-		p, err := keyspace.TableRowPrefix(w.tbl.Def.ID, w.kt(tn))
+		p, err := tablekey.TableRowPrefix(w.tbl.Def.ID, w.kt(tn))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -899,7 +900,7 @@ func TestAColumnarScanAfterADeleteOfARangeGivesTheNewTenants(t *testing.T) {
 	}
 	dRow := w.row(d, 10_000)
 	write := func(tx *txn.Tx) {
-		span, err := keyspace.TableRowSpan(w.tbl.Def.ID, w.kt(w.tenants[0]).Scope())
+		span, err := tablekey.TableRowSpan(w.tbl.Def.ID, w.kt(w.tenants[0]).Scope())
 		if err != nil {
 			t.Fatal(err)
 		}

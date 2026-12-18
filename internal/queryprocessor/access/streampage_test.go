@@ -9,6 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -103,17 +104,17 @@ func pageStream(t *testing.T, kt keyspace.Tenant, n int, payloadBytes int) (*str
 			t.Fatal(err)
 		}
 		tx.events[seq] = data
-		ref := keyspace.StreamEventRef{Pos: seq, Size: uint32(e.Size())}
-		bySeq, err := keyspace.StreamBySeqKey(pageStreamID, kt, seq)
+		ref := streamkey.StreamEventRef{Pos: seq, Size: uint32(e.Size())}
+		bySeq, err := streamkey.StreamBySeqKey(pageStreamID, kt, seq)
 		if err != nil {
 			t.Fatal(err)
 		}
-		tx.keys[string(bySeq)] = keyspace.EncodeStreamBySeqValue(keyspace.StreamBySeqValue{StreamEventRef: ref, EmittedAt: ids.EpochMicros(at), VisibleAt: ids.EpochMicros(at)})
-		byTime, err := keyspace.StreamByEmittedAtKey(pageStreamID, kt, ids.EpochMicros(at), seq)
+		tx.keys[string(bySeq)] = streamkey.EncodeStreamBySeqValue(streamkey.StreamBySeqValue{StreamEventRef: ref, EmittedAt: ids.EpochMicros(at), VisibleAt: ids.EpochMicros(at)})
+		byTime, err := streamkey.StreamByEmittedAtKey(pageStreamID, kt, ids.EpochMicros(at), seq)
 		if err != nil {
 			t.Fatal(err)
 		}
-		tx.keys[string(byTime)] = keyspace.EncodeStreamByEmittedAtValue(keyspace.StreamByEmittedAtValue{StreamEventRef: ref, VisibleAt: ids.EpochMicros(at)})
+		tx.keys[string(byTime)] = streamkey.EncodeStreamByEmittedAtValue(streamkey.StreamByEmittedAtValue{StreamEventRef: ref, VisibleAt: ids.EpochMicros(at)})
 	}
 	return tx, testRef()
 }
@@ -195,13 +196,13 @@ func TestScanStreamPageLookaheadIsNotCounted(t *testing.T) {
 func TestScanStreamPageRecordsTheTouchedSpan(t *testing.T) {
 	kt := keyspace.ForTenant(typestest.TenantTypeID, "a")
 	key := func(seq uint64) []byte {
-		k, err := keyspace.StreamBySeqKey(pageStreamID, kt, seq)
+		k, err := streamkey.StreamBySeqKey(pageStreamID, kt, seq)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return k
 	}
-	whole, err := keyspace.StreamBySeqSpan(pageStreamID, kt)
+	whole, err := streamkey.StreamBySeqSpan(pageStreamID, kt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -309,28 +310,28 @@ func scheduledStream(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant, base ui
 			}
 			tx.keys[string(key)] = value
 		}
-		idValue := keyspace.EncodeStreamEventIDValue(id)
-		byID, err := keyspace.StreamSchedByIDKey(pageStreamID, kt, id)
-		put(byID, err, keyspace.EncodeStreamScheduled(keyspace.StreamScheduled{
-			StreamEventRef: keyspace.StreamEventRef{Pos: pos, Size: uint32(e.Size())},
+		idValue := streamkey.EncodeStreamEventIDValue(id)
+		byID, err := streamkey.StreamSchedByIDKey(pageStreamID, kt, id)
+		put(byID, err, streamkey.EncodeStreamScheduled(streamkey.StreamScheduled{
+			StreamEventRef: streamkey.StreamEventRef{Pos: pos, Size: uint32(e.Size())},
 			Seq:            seq, EmittedAt: ids.EpochMicros(at), VisibleAt: ids.EpochMicros(visible), Token: 7 * seq,
 		}))
-		byTime, err := keyspace.StreamSchedByTimeKey(pageStreamID, kt, ids.EpochMicros(visible), seq)
+		byTime, err := streamkey.StreamSchedByTimeKey(pageStreamID, kt, ids.EpochMicros(visible), seq)
 		put(byTime, err, idValue)
-		bySeq, err := keyspace.StreamSchedBySeqKey(pageStreamID, kt, seq)
+		bySeq, err := streamkey.StreamSchedBySeqKey(pageStreamID, kt, seq)
 		put(bySeq, err, idValue)
-		byEmitted, err := keyspace.StreamSchedByEmittedAtKey(pageStreamID, kt, ids.EpochMicros(at), seq)
+		byEmitted, err := streamkey.StreamSchedByEmittedAtKey(pageStreamID, kt, ids.EpochMicros(at), seq)
 		put(byEmitted, err, idValue)
-		byName, err := keyspace.StreamSchedByNameKey(pageStreamID, kt, fmt.Sprintf("n%d", seq))
+		byName, err := streamkey.StreamSchedByNameKey(pageStreamID, kt, fmt.Sprintf("n%d", seq))
 		put(byName, err, idValue)
 	}
-	part, err := keyspace.EncodeStreamTenantPart(kt)
+	part, err := streamkey.EncodeStreamTenantPart(kt)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// The key of the next scheduled event of the tenant has its position in
 	// place of its sequence number, so that each tenant has its own key.
-	tx.keys[string(keyspace.StreamShardSchedKey(pageStreamID, ids.EpochMicros(scheduledVisibleAt[scheduledOrder[0]]), base+scheduledOrder[0]))] = part
+	tx.keys[string(streamkey.StreamShardSchedKey(pageStreamID, ids.EpochMicros(scheduledVisibleAt[scheduledOrder[0]]), base+scheduledOrder[0]))] = part
 }
 
 // scheduledEventID returns the event ID of the scheduled event seq of
@@ -429,11 +430,11 @@ func TestAScheduledEventHasTheTimesAndTheReceiptOfItsKey(t *testing.T) {
 			t.Errorf("the event %d = %v, want the times of its key by event ID and the tenant acme", seq, values)
 			continue
 		}
-		r, err := keyspace.DecodeReceipt(values[catalog.ReceiptColumn].AsString())
+		r, err := streamkey.DecodeReceipt(values[catalog.ReceiptColumn].AsString())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if want := (keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: pageStreamID, EventID: scheduledEventID(seq), Token: 7 * seq, Tenant: kt}); r != want {
+		if want := (streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: pageStreamID, EventID: scheduledEventID(seq), Token: 7 * seq, Tenant: kt}); r != want {
 			t.Errorf("the receipt of the event %d = %+v, want %+v", seq, r, want)
 		}
 	}
@@ -448,13 +449,13 @@ func TestAScheduledEventHasTheTimesAndTheReceiptOfItsKey(t *testing.T) {
 func TestScanScheduledPageRecordsTheTouchedSpan(t *testing.T) {
 	kt := keyspace.ForTenant(typestest.TenantTypeID, "a")
 	key := func(seq uint64) []byte {
-		k, err := keyspace.StreamSchedByTimeKey(pageStreamID, kt, ids.EpochMicros(scheduledVisibleAt[seq]), seq)
+		k, err := streamkey.StreamSchedByTimeKey(pageStreamID, kt, ids.EpochMicros(scheduledVisibleAt[seq]), seq)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return k
 	}
-	whole, err := keyspace.StreamSchedByTimeSpan(pageStreamID, kt)
+	whole, err := streamkey.StreamSchedByTimeSpan(pageStreamID, kt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -466,7 +467,7 @@ func TestScanScheduledPageRecordsTheTouchedSpan(t *testing.T) {
 		return o
 	}
 	timeKey := func(at int64) []byte {
-		k, err := keyspace.StreamSchedByTimeKey(pageStreamID, kt, ids.EpochMicros(at), 0)
+		k, err := streamkey.StreamSchedByTimeKey(pageStreamID, kt, ids.EpochMicros(at), 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -542,8 +543,8 @@ func TestScanScheduledReadsTheIndexOfItsBounds(t *testing.T) {
 		}
 		return k
 	}
-	byTime := span(keyspace.StreamSchedByTimeSpan(pageStreamID, a))
-	byEmitted := span(keyspace.StreamSchedByEmittedAtSpan(pageStreamID, a))
+	byTime := span(streamkey.StreamSchedByTimeSpan(pageStreamID, a))
+	byEmitted := span(streamkey.StreamSchedByEmittedAtSpan(pageStreamID, a))
 	for _, c := range []struct {
 		name         string
 		r            StreamRange
@@ -551,12 +552,12 @@ func TestScanScheduledReadsTheIndexOfItsBounds(t *testing.T) {
 		lower, upper []byte
 	}{
 		{"no bound", StreamRange{Tenant: a, Index: catalog.IndexVisibleAt}, scheduledOrder, byTime.Start, byTime.End},
-		{"bounds of visible_at", StreamRange{Tenant: a, Index: catalog.IndexVisibleAt, HasLower: true, TimeLower: 2000, HasUpper: true, TimeUpper: 3000}, []uint64{3, 6}, key(keyspace.StreamSchedByTimeKey(pageStreamID, a, 2000, 0)), key(keyspace.StreamSchedByTimeKey(pageStreamID, a, 3000, 0))},
-		{"a name", StreamRange{Tenant: a, Index: catalog.IndexEventName, Name: "n4"}, []uint64{4}, key(keyspace.StreamSchedByNameKey(pageStreamID, a, "n4")), append(key(keyspace.StreamSchedByNameKey(pageStreamID, a, "n4")), 0)},
-		{"a name of no event", StreamRange{Tenant: a, Index: catalog.IndexEventName, Name: "n9"}, nil, key(keyspace.StreamSchedByNameKey(pageStreamID, a, "n9")), append(key(keyspace.StreamSchedByNameKey(pageStreamID, a, "n9")), 0)},
-		{"an event ID", StreamRange{Tenant: a, Index: catalog.IndexEventID, EventID: scheduledEventID(5)}, []uint64{5}, key(keyspace.StreamSchedByIDKey(pageStreamID, a, scheduledEventID(5))), append(key(keyspace.StreamSchedByIDKey(pageStreamID, a, scheduledEventID(5))), 0)},
-		{"bounds of seq", StreamRange{Tenant: a, HasLower: true, SeqLower: 2, HasUpper: true, SeqUpper: 5}, []uint64{2, 3, 4}, key(keyspace.StreamSchedBySeqKey(pageStreamID, a, 2)), key(keyspace.StreamSchedBySeqKey(pageStreamID, a, 5))},
-		{"a bound of emitted_at", StreamRange{Tenant: a, Index: catalog.IndexEmittedAt, HasLower: true, TimeLower: 300}, []uint64{3, 4, 5, 6}, key(keyspace.StreamSchedByEmittedAtKey(pageStreamID, a, 300, 0)), byEmitted.End},
+		{"bounds of visible_at", StreamRange{Tenant: a, Index: catalog.IndexVisibleAt, HasLower: true, TimeLower: 2000, HasUpper: true, TimeUpper: 3000}, []uint64{3, 6}, key(streamkey.StreamSchedByTimeKey(pageStreamID, a, 2000, 0)), key(streamkey.StreamSchedByTimeKey(pageStreamID, a, 3000, 0))},
+		{"a name", StreamRange{Tenant: a, Index: catalog.IndexEventName, Name: "n4"}, []uint64{4}, key(streamkey.StreamSchedByNameKey(pageStreamID, a, "n4")), append(key(streamkey.StreamSchedByNameKey(pageStreamID, a, "n4")), 0)},
+		{"a name of no event", StreamRange{Tenant: a, Index: catalog.IndexEventName, Name: "n9"}, nil, key(streamkey.StreamSchedByNameKey(pageStreamID, a, "n9")), append(key(streamkey.StreamSchedByNameKey(pageStreamID, a, "n9")), 0)},
+		{"an event ID", StreamRange{Tenant: a, Index: catalog.IndexEventID, EventID: scheduledEventID(5)}, []uint64{5}, key(streamkey.StreamSchedByIDKey(pageStreamID, a, scheduledEventID(5))), append(key(streamkey.StreamSchedByIDKey(pageStreamID, a, scheduledEventID(5))), 0)},
+		{"bounds of seq", StreamRange{Tenant: a, HasLower: true, SeqLower: 2, HasUpper: true, SeqUpper: 5}, []uint64{2, 3, 4}, key(streamkey.StreamSchedBySeqKey(pageStreamID, a, 2)), key(streamkey.StreamSchedBySeqKey(pageStreamID, a, 5))},
+		{"a bound of emitted_at", StreamRange{Tenant: a, Index: catalog.IndexEmittedAt, HasLower: true, TimeLower: 300}, []uint64{3, 4, 5, 6}, key(streamkey.StreamSchedByEmittedAtKey(pageStreamID, a, 300, 0)), byEmitted.End},
 		{"bounds that leave nothing", StreamRange{Tenant: a, HasLower: true, SeqLower: 5, HasUpper: true, SeqUpper: 5}, nil, nil, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -603,7 +604,7 @@ func TestScanScheduledReadsTheIndexOfItsBounds(t *testing.T) {
 // ID fails the read.
 func TestScanScheduledFailsOnAnEventWithNoKeyByEventID(t *testing.T) {
 	tx, s := newScheduledTxn(t, 10, keyspace.NoTenant())
-	byID, err := keyspace.StreamSchedByIDKey(pageStreamID, keyspace.NoTenant(), scheduledEventID(3))
+	byID, err := streamkey.StreamSchedByIDKey(pageStreamID, keyspace.NoTenant(), scheduledEventID(3))
 	if err != nil {
 		t.Fatal(err)
 	}

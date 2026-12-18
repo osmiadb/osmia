@@ -5,7 +5,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -141,7 +141,7 @@ func (c *TxChecker) cancelLost(i int, lower logentry.LSN) bool {
 		if !ok {
 			continue
 		}
-		r, err := keyspace.DecodeReceipt(text)
+		r, err := streamkey.DecodeReceipt(text)
 		if err != nil {
 			continue
 		}

@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -40,7 +41,7 @@ type entrySet struct {
 	// key returns the key of the entry with the values values of the
 	// columns, of a row of the tenant part kt whose primary key has the
 	// values pk.
-	key func(kt keyspace.Tenant, values []keyspace.EntryValue, pk []keyspace.Value) ([]byte, error)
+	key func(kt keyspace.Tenant, values []tablekey.EntryValue, pk []tablekey.Value) ([]byte, error)
 	// columns are the columns of the entries, in the order of their key.
 	columns []entryColumn
 	// verify checks an entry that a statement wrote, after the statement
@@ -60,7 +61,7 @@ type entryColumn struct {
 // its columns, and the tenant part of its key.
 type writtenEntry struct {
 	key    []byte
-	values []keyspace.EntryValue
+	values []tablekey.EntryValue
 	kt     keyspace.Tenant
 }
 
@@ -69,8 +70,8 @@ type writtenEntry struct {
 func uniqueEntries(def *catalog.Table, u catalog.Unique) (entrySet, error) {
 	s := entrySet{
 		what: "the constraint " + u.Name,
-		key: func(kt keyspace.Tenant, values []keyspace.EntryValue, pk []keyspace.Value) ([]byte, error) {
-			return keyspace.UniqueEntryKey(def.ID, u.ID, kt, values, pk)
+		key: func(kt keyspace.Tenant, values []tablekey.EntryValue, pk []tablekey.Value) ([]byte, error) {
+			return tablekey.UniqueEntryKey(def.ID, u.ID, kt, values, pk)
 		},
 		verify: uniqueCheck(def, u),
 	}
@@ -98,7 +99,7 @@ func entryColumnOf(def *catalog.Table, id catalog.ColumnID) (entryColumn, error)
 // for each column of the table.
 type entryRow struct {
 	kt     keyspace.Tenant
-	pk     []keyspace.Value
+	pk     []tablekey.Value
 	values []types.Value
 }
 
@@ -128,18 +129,18 @@ func entryRowOf(t Table, values []types.Value) (entryRow, error) {
 // acct, and counts its key in held, which holds the entries until the caller
 // releases it. With a nil acct, it passes and counts nothing.
 func (s entrySet) entries(r entryRow, acct, held *account.Statement) ([]writtenEntry, error) {
-	values := make([]keyspace.EntryValue, len(s.columns))
+	values := make([]tablekey.EntryValue, len(s.columns))
 	for i, c := range s.columns {
 		v := r.values[c.pos]
 		if v.IsNull() {
-			values[i] = keyspace.EntryNull(false)
+			values[i] = tablekey.EntryNull(false)
 			continue
 		}
 		kv, err := keyValue(c.typ, v)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", s.what, err)
 		}
-		values[i] = keyspace.EntryOf(kv, false)
+		values[i] = tablekey.EntryOf(kv, false)
 	}
 	key, err := s.key(r.kt, values, r.pk)
 	if err != nil {

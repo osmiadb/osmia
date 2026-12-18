@@ -14,6 +14,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
@@ -277,7 +278,7 @@ func TestCheckTransactionsReportsTheEntriesOfAnIndexThatNoStatementWrites(t *tes
 	k := commitOf(t, commits, 7)
 	isEntry := func(eff logentry.Mutation) bool {
 		p, ok := eff.(logentry.TablePut)
-		return ok && bytes.HasPrefix(p.Key, keys.IndexEntry.Tag()) && keyspace.IndexEntryGroupSpan(np.ID).Contains(p.Key)
+		return ok && bytes.HasPrefix(p.Key, keys.IndexEntry.Tag()) && tablekey.IndexEntryGroupSpan(np.ID).Contains(p.Key)
 	}
 	edited := slices.Clone(commits)
 	edited[k] = editEntry(t, commits[k], func(ms []logentry.Mutation) []logentry.Mutation {
@@ -396,12 +397,12 @@ func rowIDPutOf(t *testing.T, commits []history.Commit, m int64, span func(ids.O
 func TestCheckTransactionsReportsARowIDOfASkippedInputRow(t *testing.T) {
 	ops, commits, _ := skipScript(t)
 	commits = slices.Clone(commits)
-	written := rowIDPutOf(t, commits, 2, keyspace.RowIdMapGroupSpan)
-	table, tenant, rowID, err := keyspace.DecodeRowIdMapKey(written.Key, 0)
+	written := rowIDPutOf(t, commits, 2, tablekey.RowIdMapGroupSpan)
+	table, tenant, rowID, err := tablekey.DecodeRowIdMapKey(written.Key, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	skipped, err := keyspace.RowIdMapKey(table, tenant, rowID+1)
+	skipped, err := tablekey.RowIdMapKey(table, tenant, rowID+1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -418,7 +419,7 @@ func TestCheckTransactionsReportsARowIDOfASkippedInputRow(t *testing.T) {
 func TestCheckTransactionsReportsARowIDCounterOfSkippedInputRows(t *testing.T) {
 	ops, commits, _ := skipScript(t)
 	commits = slices.Clone(commits)
-	counter := rowIDPutOf(t, commits, 2, keyspace.RowIdCounterGroupSpan)
+	counter := rowIDPutOf(t, commits, 2, tablekey.RowIdCounterGroupSpan)
 	k := commitOf(t, commits, 10)
 	commits[k] = editEntry(t, commits[k], func(mutations []logentry.Mutation) []logentry.Mutation {
 		return append(mutations, counter)

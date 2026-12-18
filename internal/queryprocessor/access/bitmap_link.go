@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
@@ -226,7 +227,7 @@ func extractPKsFromBitmap(tx ReverseTxn, acct, scope *account.Statement, t Table
 		return nil, err
 	}
 	tableID := t.Def.ID
-	rowPrefix, err := keyspace.TableRowPrefix(tableID, kt)
+	rowPrefix, err := tablekey.TableRowPrefix(tableID, kt)
 	if err != nil {
 		return nil, err
 	}
@@ -243,7 +244,7 @@ func extractPKsFromBitmap(tx ReverseTxn, acct, scope *account.Statement, t Table
 	out := make([][]types.Value, 0, min(bm.Cardinality(), 1024))
 	var loopErr error
 	bm.ForEach(func(rowID uint64) bool {
-		mapKey, err := keyspace.RowIdMapKey(tableID, kt, ids.RowID(rowID))
+		mapKey, err := tablekey.RowIdMapKey(tableID, kt, ids.RowID(rowID))
 		if err != nil {
 			loopErr = err
 			return false
@@ -545,7 +546,7 @@ func encodeValuesAsBitmapScalars(hop scanplan.LinkHop[Table, catalog.ReadSource]
 		if err != nil {
 			return nil, false, err
 		}
-		b, err := keyspace.EncodeBitmapValue(keyspace.BitmapOf(kv))
+		b, err := tablekey.EncodeBitmapValue(tablekey.BitmapOf(kv))
 		if err != nil {
 			return nil, false, err
 		}
@@ -818,7 +819,7 @@ func pullBackHop(tx ReverseTxn, acct, scope *account.Statement, hop scanplan.Lin
 				out.release()
 				return nil, err
 			}
-			sp, err := keyspace.BitmapForwardValueSpan(tableID, ids.IndexID(col.Key.ID), kt, keyspace.BitmapOf(kv))
+			sp, err := tablekey.BitmapForwardValueSpan(tableID, ids.IndexID(col.Key.ID), kt, tablekey.BitmapOf(kv))
 			if err != nil {
 				out.release()
 				return nil, err
@@ -840,7 +841,7 @@ func pullBackHop(tx ReverseTxn, acct, scope *account.Statement, hop scanplan.Lin
 				if err := acct.Pass(n); err != nil {
 					return err
 				}
-				_, _, _, _, chunkID, err := keyspace.DecodeBitmapForwardKey(key, ids.TenantTypeID(origin.Def.TenantTypeID()), valKind)
+				_, _, _, _, chunkID, err := tablekey.DecodeBitmapForwardKey(key, ids.TenantTypeID(origin.Def.TenantTypeID()), valKind)
 				if err != nil {
 					return err
 				}
@@ -900,7 +901,7 @@ func pullBackHop(tx ReverseTxn, acct, scope *account.Statement, hop scanplan.Lin
 				if col.IsTenantKey {
 					continue
 				}
-				revKey, err := keyspace.BitmapReverseKey(tableID, ids.IndexID(col.Key.ID), kt, ids.RowID(rowID))
+				revKey, err := tablekey.BitmapReverseKey(tableID, ids.IndexID(col.Key.ID), kt, ids.RowID(rowID))
 				if err != nil {
 					verifyErr = err
 					return false
@@ -972,7 +973,7 @@ func unionUnsetLinkRows(tx ReverseTxn, acct *account.Statement, hop scanplan.Lin
 		if !ok {
 			return fmt.Errorf("unset link rows on table %d: unsupported column type %s", origin.Def.ID, colType)
 		}
-		span, err := keyspace.BitmapForwardValueSpan(tableID, ids.IndexID(col.Key.ID), kt, keyspace.BitmapNull())
+		span, err := tablekey.BitmapForwardValueSpan(tableID, ids.IndexID(col.Key.ID), kt, tablekey.BitmapNull())
 		if err != nil {
 			return err
 		}
@@ -984,7 +985,7 @@ func unionUnsetLinkRows(tx ReverseTxn, acct *account.Statement, hop scanplan.Lin
 			if err := acct.Pass(n); err != nil {
 				return err
 			}
-			_, _, _, _, chunkID, err := keyspace.DecodeBitmapForwardKey(key, ids.TenantTypeID(origin.Def.TenantTypeID()), valKind)
+			_, _, _, _, chunkID, err := tablekey.DecodeBitmapForwardKey(key, ids.TenantTypeID(origin.Def.TenantTypeID()), valKind)
 			if err != nil {
 				return err
 			}
@@ -1189,7 +1190,7 @@ func (p *lazyLinkProbe) probeRowID(tx ReverseTxn, acct *account.Statement, origi
 	vals := make([]types.Value, len(hop0.Cols))
 
 	if hop0.PKPrefix {
-		mapKey, err := keyspace.RowIdMapKey(tableID, p.originKT, ids.RowID(originRowID))
+		mapKey, err := tablekey.RowIdMapKey(tableID, p.originKT, ids.RowID(originRowID))
 		if err != nil {
 			return false, err
 		}
@@ -1207,7 +1208,7 @@ func (p *lazyLinkProbe) probeRowID(tx ReverseTxn, acct *account.Statement, origi
 		if err := acct.Pass(n); err != nil {
 			return false, err
 		}
-		rowPrefix, err := keyspace.TableRowPrefix(tableID, p.originKT)
+		rowPrefix, err := tablekey.TableRowPrefix(tableID, p.originKT)
 		if err != nil {
 			return false, err
 		}
@@ -1238,7 +1239,7 @@ func (p *lazyLinkProbe) probeRowID(tx ReverseTxn, acct *account.Statement, origi
 			continue
 		}
 		if col.IsSolePK {
-			mapKey, err := keyspace.RowIdMapKey(tableID, p.originKT, ids.RowID(originRowID))
+			mapKey, err := tablekey.RowIdMapKey(tableID, p.originKT, ids.RowID(originRowID))
 			if err != nil {
 				return false, err
 			}
@@ -1256,7 +1257,7 @@ func (p *lazyLinkProbe) probeRowID(tx ReverseTxn, acct *account.Statement, origi
 			if err := acct.Pass(n); err != nil {
 				return false, err
 			}
-			rowPrefix, err := keyspace.TableRowPrefix(tableID, p.originKT)
+			rowPrefix, err := tablekey.TableRowPrefix(tableID, p.originKT)
 			if err != nil {
 				return false, err
 			}
@@ -1270,7 +1271,7 @@ func (p *lazyLinkProbe) probeRowID(tx ReverseTxn, acct *account.Statement, origi
 			vals[i] = fullRow[col.ColPos]
 			continue
 		}
-		revKey, err := keyspace.BitmapReverseKey(tableID, ids.IndexID(col.Key.ID), p.originKT, ids.RowID(originRowID))
+		revKey, err := tablekey.BitmapReverseKey(tableID, ids.IndexID(col.Key.ID), p.originKT, ids.RowID(originRowID))
 		if err != nil {
 			return false, err
 		}

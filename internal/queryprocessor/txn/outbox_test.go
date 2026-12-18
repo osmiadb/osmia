@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -27,21 +28,21 @@ var outboxTestLimits = commitrequest.OutboxLimits{Group: outboxGroupLimit, Sende
 // outboxHeld returns the keys and the values of a snapshot whose outbox
 // holds bytes in the group g, and sender bytes in all the groups of its
 // sender.
-func outboxHeld(t *testing.T, g keyspace.OutboxGroup, bytes, sender uint64) []string {
+func outboxHeld(t *testing.T, g outboxkey.OutboxGroup, bytes, sender uint64) []string {
 	t.Helper()
-	groupKey, err := keyspace.OutboxGroupKey(g)
+	groupKey, err := outboxkey.OutboxGroupKey(g)
 	if err != nil {
 		t.Fatal(err)
 	}
-	meta, err := keyspace.EncodeOutboxGroupMeta(keyspace.OutboxGroupMeta{PendingCount: 1, PendingBytes: bytes, TargetKind: keyspace.OutboxTargetStream, TargetSchema: "public", TargetName: "s"})
+	meta, err := outboxkey.EncodeOutboxGroupMeta(outboxkey.OutboxGroupMeta{PendingCount: 1, PendingBytes: bytes, TargetKind: outboxkey.OutboxTargetStream, TargetSchema: "public", TargetName: "s"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	senderKey, err := keyspace.OutboxSenderStatsKey(g.Src)
+	senderKey, err := outboxkey.OutboxSenderStatsKey(g.Src)
 	if err != nil {
 		t.Fatal(err)
 	}
-	stats := keyspace.EncodeOutboxStats(keyspace.OutboxStats{Count: 1, Bytes: sender})
+	stats := outboxkey.EncodeOutboxStats(outboxkey.OutboxStats{Count: 1, Bytes: sender})
 	return []string{string(groupKey), string(meta), string(senderKey), string(stats)}
 }
 
@@ -82,7 +83,7 @@ func TestEmitAsyncOfATenantStopsAtTheLimitsOfItsGroupAndOfItself(t *testing.T) {
 	acme := KeyTenant(src)
 	shop := keyspace.ForTenant(typestest.TenantTypeID+1, "shop")
 	const full = 7
-	held := outboxHeld(t, keyspace.OutboxGroup{Src: acme, Dst: shop, Target: full}, outboxGroupLimit-128, outboxGroupLimit-128)
+	held := outboxHeld(t, outboxkey.OutboxGroup{Src: acme, Dst: shop, Target: full}, outboxGroupLimit-128, outboxGroupLimit-128)
 	tx := New(newSnapshot(3, held...), &counter{}, account.NewRequest(t.Context(), src, account.User))
 	tx.outboxLimits = outboxTestLimits
 	steps := []struct {
@@ -121,7 +122,7 @@ func TestEmitAsyncOfATenantStopsAtTheLimitsOfItsGroupAndOfItself(t *testing.T) {
 func TestEmitAsyncOfTheGlobalShardStopsAtTheLimitsOfItsGroupAndOfItself(t *testing.T) {
 	none := keyspace.NoTenant()
 	const stalled = 7
-	held := outboxHeld(t, keyspace.OutboxGroup{Src: none, Dst: none, Target: stalled}, outboxGroupLimit, 15*outboxGroupLimit-64)
+	held := outboxHeld(t, outboxkey.OutboxGroup{Src: none, Dst: none, Target: stalled}, outboxGroupLimit, 15*outboxGroupLimit-64)
 	tx := New(newSnapshot(3, held...), &counter{}, request(t))
 	tx.outboxLimits = outboxTestLimits
 	shop := keyspace.ForTenant(typestest.TenantTypeID+1, "shop")

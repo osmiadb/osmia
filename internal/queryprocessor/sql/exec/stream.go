@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
@@ -824,7 +825,7 @@ func useTarget(tx Txn, t bind.EventTarget) {
 // receipt that a statement of the transaction named before, whatever its
 // kind, with INVALID_REQUEST.
 func cancelReceipt(tx Txn, t bind.EventTarget, s string) error {
-	rc, err := keyspace.DecodeReceipt(s)
+	rc, err := streamkey.DecodeReceipt(s)
 	if err != nil {
 		return dberr.New(reasons.ReceiptInvalid, "the receipt of CANCEL is not a receipt; CANCEL takes the receipt of a scheduled event")
 	}
@@ -834,7 +835,7 @@ func cancelReceipt(tx Txn, t bind.EventTarget, s string) error {
 	if err := tx.NameReceipt(rc); err != nil {
 		return err
 	}
-	if rc.Kind != keyspace.ReceiptScheduled || catalog.ObjectID(rc.ObjectID) != t.ID {
+	if rc.Kind != streamkey.ReceiptScheduled || catalog.ObjectID(rc.ObjectID) != t.ID {
 		//msgcheck:allow the message holds the name of a stream or a queue, which the rule allows
 		return dberr.New(reasons.ReceiptInvalid, fmt.Sprintf("the receipt of CANCEL is not the receipt of a scheduled event of %s", t.Name))
 	}

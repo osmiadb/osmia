@@ -12,6 +12,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
@@ -420,7 +421,7 @@ func TestDecodeRowRefusesPayloadsThatEncodeRowDoesNotWrite(t *testing.T) {
 func TestDecodeRowRefusesAKeyOfAnIntervalOutsideItsRange(t *testing.T) {
 	tbl := tableOf(t, 5, []types.Type{types.Of(types.Interval)}, 0)
 	for _, micros := range []int64{timeval.MaxIntervalMicros, -timeval.MaxIntervalMicros, timeval.MaxIntervalMicros + 1, -timeval.MaxIntervalMicros - 1} {
-		key, err := keyspace.TableRowKey(5, keyspace.NoTenant(), []keyspace.Value{keyspace.Int64(micros)})
+		key, err := tablekey.TableRowKey(5, keyspace.NoTenant(), []tablekey.Value{tablekey.Int64(micros)})
 		if err != nil {
 			t.Fatalf("TableRowKey: %v", err)
 		}

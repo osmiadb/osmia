@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -157,7 +158,7 @@ func (n *Node) outboxShardIn(m shardmap.Map, t keyspace.Tenant) (*shardUnit, err
 // receiverCutoffs reads the current ShardMap once, and returns its epoch,
 // the shard that it gives the receiver of the statement, and the cutoffs
 // of shards at that epoch, as cutoffs returns them.
-func (r *outboxDrop) receiverCutoffs(shards []*shardUnit) (ids.ShardMapEpoch, *shardUnit, []keyspace.OutboxCutoff, error) {
+func (r *outboxDrop) receiverCutoffs(shards []*shardUnit) (ids.ShardMapEpoch, *shardUnit, []outboxkey.OutboxCutoff, error) {
 	m := r.n.router.currentMap()
 	dst, err := r.n.outboxShardIn(m, r.d.Tenant)
 	if err != nil {
@@ -173,21 +174,21 @@ func (r *outboxDrop) receiverCutoffs(shards []*shardUnit) (ids.ShardMapEpoch, *s
 // cutoffs returns the cutoff of each shard of shards: the epoch epoch, and
 // the LSN of the last entry that the Adjudicator of the shard appended. It
 // fails with LEADER_UNAVAILABLE when the node does not lead one of them.
-func (r *outboxDrop) cutoffs(epoch ids.ShardMapEpoch, shards []*shardUnit) ([]keyspace.OutboxCutoff, error) {
-	out := make([]keyspace.OutboxCutoff, len(shards))
+func (r *outboxDrop) cutoffs(epoch ids.ShardMapEpoch, shards []*shardUnit) ([]outboxkey.OutboxCutoff, error) {
+	out := make([]outboxkey.OutboxCutoff, len(shards))
 	for i, sh := range shards {
 		adj, err := sh.leading()
 		if err != nil {
 			return nil, err
 		}
-		out[i] = keyspace.OutboxCutoff{Epoch: epoch, LSN: uint64(adj.AppendedLSN())}
+		out[i] = outboxkey.OutboxCutoff{Epoch: epoch, LSN: uint64(adj.AppendedLSN())}
 	}
 	return out, nil
 }
 
 // discard discards the events of d on sh up to cutoff, with one request
 // after another until one leaves no event.
-func (r *outboxDrop) discard(ctx context.Context, sh *shardUnit, cutoff keyspace.OutboxCutoff) error {
+func (r *outboxDrop) discard(ctx context.Context, sh *shardUnit, cutoff outboxkey.OutboxCutoff) error {
 	op := commitrequest.OutboxDrop{
 		To: r.d.To, Tenant: r.d.Tenant, Cutoff: opt.Some(cutoff), Max: commitrequest.MaxOutboxDiscardEvents,
 	}

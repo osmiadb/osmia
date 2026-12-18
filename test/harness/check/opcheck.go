@@ -9,6 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -197,7 +198,7 @@ func checkAlterSync(fe commitlog.FrameEntry, e logentry.Entry, v logentry.LSN) [
 		if !bytes.HasPrefix(key, keys.TableRow.Tag()) {
 			return 0, false
 		}
-		id, _, _, err := keyspace.DecodeTableRowPrefix(key, 0)
+		id, _, _, err := tablekey.DecodeTableRowPrefix(key, 0)
 		return uint64(id), err == nil
 	}
 	for _, m := range e.Mutations {

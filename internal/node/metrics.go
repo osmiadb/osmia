@@ -10,7 +10,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
@@ -508,11 +509,11 @@ func (n *Node) outboxMetrics() (metrics.Outbox, error) {
 // group in the order of the commit times of their oldest events. With no
 // such event, the time is 0.
 func outboxPending(v *statemachine.View, now time.Time) (metrics.OutboxShard, error) {
-	raw, found, err := v.Get(keyspace.OutboxShardStatsKey())
+	raw, found, err := v.Get(outboxkey.OutboxShardStatsKey())
 	if err != nil || !found {
 		return metrics.OutboxShard{}, err
 	}
-	stats, err := keyspace.DecodeOutboxStats(raw)
+	stats, err := outboxkey.DecodeOutboxStats(raw)
 	if err != nil || stats.Count == 0 {
 		return metrics.OutboxShard{}, err
 	}
@@ -520,9 +521,9 @@ func outboxPending(v *statemachine.View, now time.Time) (metrics.OutboxShard, er
 		oldest int64
 		groups bool
 	)
-	span := keyspace.OutboxGroupAgeSpan()
+	span := outboxkey.OutboxGroupAgeSpan()
 	err = v.Scan(span.Start, span.End, func(key, _ []byte) error {
-		k, err := keyspace.DecodeOutboxShardMetaKey(key)
+		k, err := outboxkey.DecodeOutboxShardMetaKey(key)
 		if err != nil {
 			return err
 		}
@@ -658,9 +659,9 @@ func (n *Node) deliveryMetrics() ([]metrics.Delivery, error) {
 				if ct.Stats.PendingCount() > 0 {
 					oldest[i] = min(oldest[i], ct.Stats.OldestPendingAt())
 				}
-				inflight.Delivering += ct.Stats.Of(keyspace.StateDelivering)
-				inflight.RetryWaiting += ct.Stats.Of(keyspace.StateRetryWaiting)
-				inflight.Deferred += ct.Stats.Of(keyspace.StateDeferred)
+				inflight.Delivering += ct.Stats.Of(consumerkey.StateDelivering)
+				inflight.RetryWaiting += ct.Stats.Of(consumerkey.StateRetryWaiting)
+				inflight.Deferred += ct.Stats.Of(consumerkey.StateDeferred)
 				return nil
 			})
 			if err != nil {

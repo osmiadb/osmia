@@ -12,6 +12,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
@@ -248,11 +249,11 @@ func testEventTable(id logentry.StreamID) *catalog.Table {
 // the event e at the position pos.
 func visiblePut(t *testing.T, e streamEventOf, pos uint64) logentry.TablePut {
 	t.Helper()
-	key, err := keyspace.StreamBySeqKey(e.stream, tenantKey(e.event), e.event.Seq)
+	key, err := streamkey.StreamBySeqKey(e.stream, tenantKey(e.event), e.event.Seq)
 	if err != nil {
 		t.Fatal(err)
 	}
-	value := keyspace.EncodeStreamBySeqValue(keyspace.StreamBySeqValue{StreamEventRef: keyspace.StreamEventRef{Pos: pos, Size: uint32(eventSize(e.event))}, EmittedAt: ids.EpochMicros(e.event.EmittedAt), VisibleAt: ids.EpochMicros(e.event.VisibleAt)})
+	value := streamkey.EncodeStreamBySeqValue(streamkey.StreamBySeqValue{StreamEventRef: streamkey.StreamEventRef{Pos: pos, Size: uint32(eventSize(e.event))}, EmittedAt: ids.EpochMicros(e.event.EmittedAt), VisibleAt: ids.EpochMicros(e.event.VisibleAt)})
 	return logentry.TablePut{Key: key, Value: value}
 }
 
@@ -260,7 +261,7 @@ func visiblePut(t *testing.T, e streamEventOf, pos uint64) logentry.TablePut {
 // event e.
 func scheduledKey(t *testing.T, e streamEventOf) []byte {
 	t.Helper()
-	key, err := keyspace.StreamSchedByIDKey(e.stream, tenantKey(e.event), e.event.EventID)
+	key, err := streamkey.StreamSchedByIDKey(e.stream, tenantKey(e.event), e.event.EventID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,8 +273,8 @@ func scheduledKey(t *testing.T, e streamEventOf) []byte {
 func scheduledPut(t *testing.T, e streamEventOf, pos uint64) logentry.TablePut {
 	t.Helper()
 	ev := e.event
-	value := keyspace.EncodeStreamScheduled(keyspace.StreamScheduled{
-		StreamEventRef: keyspace.StreamEventRef{Pos: pos, Size: uint32(eventSize(ev))}, Seq: ev.Seq, EmittedAt: ids.EpochMicros(ev.EmittedAt), VisibleAt: ids.EpochMicros(ev.VisibleAt),
+	value := streamkey.EncodeStreamScheduled(streamkey.StreamScheduled{
+		StreamEventRef: streamkey.StreamEventRef{Pos: pos, Size: uint32(eventSize(ev))}, Seq: ev.Seq, EmittedAt: ids.EpochMicros(ev.EmittedAt), VisibleAt: ids.EpochMicros(ev.VisibleAt),
 		Token: tokenOf(ev), Name: optWhen(ev.HasName, ev.Name), OrderingKey: optWhen(ev.HasOrderingKey, ev.OrderingKey),
 	})
 	return logentry.TablePut{Key: scheduledKey(t, e), Value: value}
@@ -301,7 +302,7 @@ func tenantKey(e logentry.StreamEvent) keyspace.Tenant {
 // id, which a TRUNCATE STREAM or a PURGE TENANT deletes.
 func purgeRange(t *testing.T, id logentry.StreamID, tn string) logentry.TableDeleteRange {
 	t.Helper()
-	span, err := keyspace.StreamEventSpan(id, keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn).Scope())
+	span, err := streamkey.StreamEventSpan(id, keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn).Scope())
 	if err != nil {
 		t.Fatal(err)
 	}

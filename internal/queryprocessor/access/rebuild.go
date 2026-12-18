@@ -6,6 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -278,7 +279,7 @@ func (Builder) Counter(def *catalog.Table, key []byte) (bool, error) {
 	case keys.RowIdCounter:
 		return catalog.HasRowIDs(def), nil
 	case keys.AutoIncrement:
-		_, col, _, err := keyspace.DecodeAutoIncrementKey(key, ids.TenantTypeID(def.TenantTypeID()))
+		_, col, _, err := tablekey.DecodeAutoIncrementKey(key, ids.TenantTypeID(def.TenantTypeID()))
 		if err != nil {
 			return false, err
 		}

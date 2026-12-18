@@ -9,6 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
@@ -366,7 +367,7 @@ func (c *TxChecker) countOutboxScenes() {
 	s := Scenes{}
 	o := c.outbox
 	type group struct {
-		g      keyspace.OutboxGroup
+		g      outboxkey.OutboxGroup
 		resets int
 	}
 	paused := map[group]int{}

@@ -66,7 +66,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -185,7 +185,7 @@ type Server struct {
 	// the delivery of the group g of the events of EMIT ASYNC INTO of the
 	// shard shardID, when the try waits for an error. It is nil for a
 	// server that sends no such event.
-	OutboxLastError func(shardID ids.ShardID, g keyspace.OutboxGroup) (reason string, ok bool)
+	OutboxLastError func(shardID ids.ShardID, g outboxkey.OutboxGroup) (reason string, ok bool)
 }
 
 // Reader reads the rows of a view in a Context, each as its values in the

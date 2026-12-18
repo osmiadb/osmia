@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/metrics"
@@ -901,7 +902,7 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		ctrKey, err := keyspace.RowIdCounterKey(targetObj.ID, keyspace.NoTenant())
+		ctrKey, err := tablekey.RowIdCounterKey(targetObj.ID, keyspace.NoTenant())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1130,7 +1131,7 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 		}
 		t.Fatal(err)
 	}
-	span, err := keyspace.RowIdMapSpan(mcObj.ID, keyspace.NoTenant().Scope())
+	span, err := tablekey.RowIdMapSpan(mcObj.ID, keyspace.NoTenant().Scope())
 	if err != nil {
 		if cerr := view.Close(); cerr != nil {
 			t.Errorf("close view: %v", cerr)
@@ -1140,7 +1141,7 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 	highs := map[uint64]int{}
 	exact := map[ids.RowID]bool{}
 	if err := view.Scan(span.Start, span.End, func(k, _ []byte) error {
-		_, _, rid, derr := keyspace.DecodeRowIdMapKey(k, 0)
+		_, _, rid, derr := tablekey.DecodeRowIdMapKey(k, 0)
 		if derr != nil {
 			return derr
 		}

@@ -7,7 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
 
@@ -101,18 +101,18 @@ func (n *Node) fireSchedule(ctx context.Context, sh *shardUnit, id ids.ObjectID,
 
 // readScheduleState returns the state of the firing of the Schedule id in
 // v, or the zero state when it has none.
-func readScheduleState(v *statemachine.View, id ids.ObjectID) (keyspace.ScheduleState, error) {
-	value, found, err := v.Get(keyspace.ScheduleStateKey(id))
+func readScheduleState(v *statemachine.View, id ids.ObjectID) (streamkey.ScheduleState, error) {
+	value, found, err := v.Get(streamkey.ScheduleStateKey(id))
 	if err != nil || !found {
-		return keyspace.ScheduleState{}, err
+		return streamkey.ScheduleState{}, err
 	}
-	return keyspace.DecodeScheduleState(value)
+	return streamkey.DecodeScheduleState(value)
 }
 
 // overdue returns how long the firing c, whose state is st, has waited for
 // its next scheduled time at now: 0 while it is paused, and while no time
 // that came waits.
-func overdue(c adjudicator.Consumer, st keyspace.ScheduleState, now time.Time) time.Duration {
+func overdue(c adjudicator.Consumer, st streamkey.ScheduleState, now time.Time) time.Duration {
 	if c.Firing.Paused {
 		return 0
 	}

@@ -10,6 +10,9 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -211,7 +214,7 @@ func TestMergeShardLayersReportsStreamSH1Violations(t *testing.T) {
 	})
 
 	t.Run("per-shard ConsumerShardMetaKey allowed on multiple shards", func(t *testing.T) {
-		metaKey := string(keyspace.ConsumerShardMetaKey(99))
+		metaKey := string(consumerkey.ConsumerShardMetaKey(99))
 		_, vs := MergeShardLayers(map[ids.ShardID]history.Model{
 			ids.ShardID(string(shardmap.MetaID)):   {Tables: map[string]string{}},
 			ids.ShardID(string(shardmap.GlobalID)): {Tables: map[string]string{metaKey: "a"}},
@@ -233,15 +236,15 @@ func TestMergeShardLayersSkipsTheProjectionOfADroppedTable(t *testing.T) {
 		t.Helper()
 		var hash [32]byte
 		hash[0] = byte(id)
-		wm, err := keyspace.ColumnarWatermarkKey(id, keyspace.NoTenant())
+		wm, err := tablekey.ColumnarWatermarkKey(id, keyspace.NoTenant())
 		if err != nil {
 			t.Fatal(err)
 		}
-		mark, err := keyspace.ColumnarMarkKey(id, keyspace.NoTenant(), 0)
+		mark, err := tablekey.ColumnarMarkKey(id, keyspace.NoTenant(), 0)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return []string{string(keyspace.ColumnarPartKey(id, hash)), string(wm), string(mark)}
+		return []string{string(tablekey.ColumnarPartKey(id, hash)), string(wm), string(mark)}
 	}
 	data := map[string]string{
 		string(catalog.DescriptorKey(dropped)): "d",
@@ -366,34 +369,34 @@ func TestCheckShardPlacementReportsMisplacedOutboxAndInboxKeys(t *testing.T) {
 		return string(k)
 	}
 	none := keyspace.NoTenant()
-	toGlobal := keyspace.OutboxGroup{Src: sender, Dst: none, Target: 7}
-	fromGlobal := keyspace.OutboxGroup{Src: none, Dst: sender, Target: 7}
-	pos := keyspace.OutboxPos{SourceLSN: 3}
+	toGlobal := outboxkey.OutboxGroup{Src: sender, Dst: none, Target: 7}
+	fromGlobal := outboxkey.OutboxGroup{Src: none, Dst: sender, Target: 7}
+	pos := outboxkey.OutboxPos{SourceLSN: 3}
 	tenantKeys := []string{
-		must(keyspace.OutboxSenderStatsKey(sender)),
-		must(keyspace.OutboxGroupKey(toGlobal)),
-		must(keyspace.OutboxEntryKey(toGlobal, pos)),
-		must(keyspace.OutboxPayloadKey(5, toGlobal, pos)),
-		must(keyspace.InboxDedupEventKey(sender, [16]byte{1})),
-		must(keyspace.InboxDedupCutoffKey(sender, 0, shardmap.GlobalID)),
-		must(keyspace.RetiredDedupKey(5, sender, [16]byte{1})),
-		must(keyspace.OutboxGroupAgeKey(10, toGlobal)),
-		must(keyspace.OutboxDestIndexKey(toGlobal)),
+		must(outboxkey.OutboxSenderStatsKey(sender)),
+		must(outboxkey.OutboxGroupKey(toGlobal)),
+		must(outboxkey.OutboxEntryKey(toGlobal, pos)),
+		must(outboxkey.OutboxPayloadKey(5, toGlobal, pos)),
+		must(outboxkey.InboxDedupEventKey(sender, [16]byte{1})),
+		must(outboxkey.InboxDedupCutoffKey(sender, 0, shardmap.GlobalID)),
+		must(outboxkey.RetiredDedupKey(5, sender, [16]byte{1})),
+		must(outboxkey.OutboxGroupAgeKey(10, toGlobal)),
+		must(outboxkey.OutboxDestIndexKey(toGlobal)),
 	}
 	globalKeys := []string{
-		must(keyspace.OutboxSenderStatsKey(none)),
-		must(keyspace.OutboxGroupKey(fromGlobal)),
-		must(keyspace.OutboxEntryKey(fromGlobal, pos)),
-		must(keyspace.OutboxPayloadKey(5, fromGlobal, pos)),
-		must(keyspace.InboxDedupEventKey(none, [16]byte{1})),
-		must(keyspace.RetiredDedupKey(5, none, [16]byte{1})),
-		must(keyspace.OutboxGroupAgeKey(10, fromGlobal)),
-		must(keyspace.OutboxDestIndexKey(fromGlobal)),
+		must(outboxkey.OutboxSenderStatsKey(none)),
+		must(outboxkey.OutboxGroupKey(fromGlobal)),
+		must(outboxkey.OutboxEntryKey(fromGlobal, pos)),
+		must(outboxkey.OutboxPayloadKey(5, fromGlobal, pos)),
+		must(outboxkey.InboxDedupEventKey(none, [16]byte{1})),
+		must(outboxkey.RetiredDedupKey(5, none, [16]byte{1})),
+		must(outboxkey.OutboxGroupAgeKey(10, fromGlobal)),
+		must(outboxkey.OutboxDestIndexKey(fromGlobal)),
 	}
 	shardKeys := []string{
-		string(keyspace.OutboxShardStatsKey()),
-		string(keyspace.OutboxHourRefKey(5)),
-		must(keyspace.OutboxPendingRetireKey(none, 9)),
+		string(outboxkey.OutboxShardStatsKey()),
+		string(outboxkey.OutboxHourRefKey(5)),
+		must(outboxkey.OutboxPendingRetireKey(none, 9)),
 	}
 	honest := layers()
 	for _, k := range tenantKeys {

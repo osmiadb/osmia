@@ -5,7 +5,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 )
 
 // rowReads is the State Machine as the Query Processor asks it, which
@@ -21,7 +21,7 @@ type rowReads struct {
 // countRowReads counts the scans of the rows of the table name from now on.
 func countRowReads(t *testing.T, l *Processor, name string) *rowReads {
 	t.Helper()
-	s := &rowReads{Storage: l.storage, prefix: keyspace.TableRowGroupSpan(tableOf(t, l, name).ID).Start}
+	s := &rowReads{Storage: l.storage, prefix: tablekey.TableRowGroupSpan(tableOf(t, l, name).ID).Start}
 	l.storage = s
 	return s
 }

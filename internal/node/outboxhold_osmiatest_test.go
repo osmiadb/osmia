@@ -7,7 +7,7 @@ import (
 	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -38,7 +38,7 @@ func TestTheAckHoldStopsASendBetweenTheStoreAndTheRemoval(t *testing.T) {
 			t.Fatalf("%d sends wait at the fault, want 1", got)
 		}
 		checkStored(t, n, events, ts[1], ids)
-		span, err := keyspace.OutboxEntrySpan(keyspace.OutboxGroup{Src: tenantOf(ts[0]), Dst: tenantOf(ts[1]), Target: events.id})
+		span, err := outboxkey.OutboxEntrySpan(outboxkey.OutboxGroup{Src: tenantOf(ts[0]), Dst: tenantOf(ts[1]), Target: events.id})
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -66,18 +67,18 @@ const (
 
 // UnsettledStates holds the state of the delivery of each value of _state
 // of an event in process.
-var UnsettledStates = map[string]keyspace.ConsumerDeliveryState{
-	StateInflight:     keyspace.StateDelivering,
-	StateRetryWaiting: keyspace.StateRetryWaiting,
-	StateDeferred:     keyspace.StateDeferred,
+var UnsettledStates = map[string]consumerkey.ConsumerDeliveryState{
+	StateInflight:     consumerkey.StateDelivering,
+	StateRetryWaiting: consumerkey.StateRetryWaiting,
+	StateDeferred:     consumerkey.StateDeferred,
 }
 
 // stateNames holds the value of _state of each state of an event in
 // process.
-var stateNames = map[keyspace.ConsumerDeliveryState]string{
-	keyspace.StateDelivering:   StateInflight,
-	keyspace.StateRetryWaiting: StateRetryWaiting,
-	keyspace.StateDeferred:     StateDeferred,
+var stateNames = map[consumerkey.ConsumerDeliveryState]string{
+	consumerkey.StateDelivering:   StateInflight,
+	consumerkey.StateRetryWaiting: StateRetryWaiting,
+	consumerkey.StateDeferred:     StateDeferred,
 }
 
 // UnsettledOwner is the Consumer or the Queue whose unsettled events a read
@@ -99,11 +100,11 @@ type UnsettledOwner struct {
 }
 
 // bands returns the bands of the events of o.
-func (o UnsettledOwner) bands() []keyspace.ConsumerBand {
+func (o UnsettledOwner) bands() []consumerkey.ConsumerBand {
 	if o.Queue {
-		return []keyspace.ConsumerBand{keyspace.BandInStream}
+		return []consumerkey.ConsumerBand{consumerkey.BandInStream}
 	}
-	return []keyspace.ConsumerBand{keyspace.BandInStream, keyspace.BandOutOfStream}
+	return []consumerkey.ConsumerBand{consumerkey.BandInStream, consumerkey.BandOutOfStream}
 }
 
 // UnsettledIndex is the index of the unsettled events that a read takes.
@@ -138,7 +139,7 @@ type UnsettledRange struct {
 	// event that waits for a delivery.
 	AllStates bool
 	Pending   bool
-	States    []keyspace.ConsumerDeliveryState
+	States    []consumerkey.ConsumerDeliveryState
 	// SeqLower and SeqUpper bound _seq, and DueLower and DueUpper bound
 	// _due_at, in microseconds. A bound of _due_at takes no event that
 	// waits for a delivery, whose _due_at is NULL.
@@ -153,7 +154,7 @@ type UnsettledRange struct {
 // takes reports whether rng takes an event in the state state: an event in
 // process when inProcess is true, and an event that waits for a delivery
 // otherwise.
-func (rng UnsettledRange) takes(inProcess bool, state keyspace.ConsumerDeliveryState) bool {
+func (rng UnsettledRange) takes(inProcess bool, state consumerkey.ConsumerDeliveryState) bool {
 	if !inProcess {
 		return (rng.AllStates || rng.Pending) && !rng.HasDueLower && !rng.HasDueUpper
 	}
@@ -222,8 +223,8 @@ func ScanUnsettled(tx StreamReader, acct *account.Statement, o UnsettledOwner, e
 		return p.res, err
 	}
 	id := o.ID
-	whole := keyspace.ConsumerStateGroupSpan(id)
-	end, err := keyspace.ConsumerStatePrefix(id, keyspace.NoTenant())
+	whole := consumerkey.ConsumerStateGroupSpan(id)
+	end, err := consumerkey.ConsumerStatePrefix(id, keyspace.NoTenant())
 	if err != nil {
 		return PageScanResult{}, err
 	}
@@ -239,11 +240,11 @@ func ScanUnsettled(tx StreamReader, acct *account.Statement, o UnsettledOwner, e
 		if next == nil {
 			break
 		}
-		_, t, _, err := keyspace.DecodeConsumerStatePrefix(next)
+		_, t, _, err := consumerkey.DecodeConsumerStatePrefix(next)
 		if err != nil {
 			return PageScanResult{}, err
 		}
-		span, err := keyspace.ConsumerStateSpan(id, t.Scope())
+		span, err := consumerkey.ConsumerStateSpan(id, t.Scope())
 		if err != nil {
 			return PageScanResult{}, err
 		}
@@ -275,7 +276,7 @@ type unsettledPage struct {
 // tenant reads the unsettled events of the tenant kt, as ScanUnsettled
 // says. It returns errPageStop when the read stops.
 func (p *unsettledPage) tenant(tx StreamReader, acct *account.Statement, o UnsettledOwner, kt keyspace.Tenant, rng UnsettledRange, opts UnsettledPageOptions, fn func(values []types.Value, size int) (PageAction, error)) error {
-	keys, err := keyspace.NewConsumerTenantKeys(o.ID, kt)
+	keys, err := consumerkey.NewConsumerTenantKeys(o.ID, kt)
 	if err != nil {
 		// A tenant ID with the byte that ends a tenant ID in a key has no
 		// event.
@@ -360,7 +361,7 @@ type unsettledReader struct {
 	acct *account.Statement
 	o    UnsettledOwner
 	kt   keyspace.Tenant
-	keys keyspace.ConsumerTenantKeys
+	keys consumerkey.ConsumerTenantKeys
 	rng  UnsettledRange
 	// tenantPos is the position of the column of TENANT KEY in the columns
 	// of the events, and tenantValue its value in the events of kt. It is
@@ -375,7 +376,7 @@ type unsettledReader struct {
 func (r *unsettledReader) groups(opts UnsettledPageOptions) ([][]*unsettledCursor, error) {
 	id, kt, rng := r.o.ID, r.kt, r.rng
 	var groups [][]*unsettledCursor
-	add := func(g *[]*unsettledCursor, lower, upper []byte, decode func(b keyspace.ConsumerBand, key, value []byte) (unsettledEntry, error), b keyspace.ConsumerBand) {
+	add := func(g *[]*unsettledCursor, lower, upper []byte, decode func(b consumerkey.ConsumerBand, key, value []byte) (unsettledEntry, error), b consumerkey.ConsumerBand) {
 		if bytes.Compare(lower, upper) < 0 {
 			*g = append(*g, &unsettledCursor{tx: r.tx, acct: r.acct, lower: lower, upper: upper, reverse: opts.Reverse, band: b, decode: decode})
 		}
@@ -419,7 +420,7 @@ func (r *unsettledReader) groups(opts UnsettledPageOptions) ([][]*unsettledCurso
 		var g []*unsettledCursor
 		for _, b := range r.o.bands() {
 			lower, upper, err := seqKeys(r.keys.BySeqSpan(b), func(seq uint64) ([]byte, error) {
-				return keyspace.ConsumerUnsettledKey(id, kt, b, seq)
+				return consumerkey.ConsumerUnsettledKey(id, kt, b, seq)
 			})
 			if err != nil {
 				return nil, err
@@ -435,12 +436,12 @@ func (r *unsettledReader) groups(opts UnsettledPageOptions) ([][]*unsettledCurso
 		for _, ok := range keys {
 			var g []*unsettledCursor
 			for _, b := range r.o.bands() {
-				whole, err := keyspace.ConsumerUnsettledByOrdSpan(id, kt, b, ok)
+				whole, err := consumerkey.ConsumerUnsettledByOrdSpan(id, kt, b, ok)
 				if err != nil {
 					return nil, err
 				}
 				lower, upper, err := seqKeys(whole, func(seq uint64) ([]byte, error) {
-					return keyspace.ConsumerUnsettledByOrdKey(id, kt, b, ok, seq)
+					return consumerkey.ConsumerUnsettledByOrdKey(id, kt, b, ok, seq)
 				})
 				if err != nil {
 					return nil, err
@@ -478,9 +479,9 @@ func minBound(a uint64, has bool, b uint64) uint64 {
 // state state that a read by state of r reads: those whose _due_at is in
 // the bounds of the range, after the boundary of the page in the order of
 // due_at and then of seq, or from it when it is inclusive.
-func (r *unsettledReader) stateKeys(b keyspace.ConsumerBand, state keyspace.ConsumerDeliveryState, opts UnsettledPageOptions) (lower, upper []byte, err error) {
+func (r *unsettledReader) stateKeys(b consumerkey.ConsumerBand, state consumerkey.ConsumerDeliveryState, opts UnsettledPageOptions) (lower, upper []byte, err error) {
 	id, kt, rng := r.o.ID, r.kt, r.rng
-	whole, err := keyspace.ConsumerStateDueStateSpan(id, kt, b, state)
+	whole, err := consumerkey.ConsumerStateDueStateSpan(id, kt, b, state)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -488,17 +489,17 @@ func (r *unsettledReader) stateKeys(b keyspace.ConsumerBand, state keyspace.Cons
 	// The key of a time with the sequence number 0 is before every key of
 	// that time.
 	if rng.HasDueLower {
-		if lower, err = keyspace.ConsumerStateDueKey(id, kt, b, state, ids.EpochMicros(rng.DueLower), 0); err != nil {
+		if lower, err = consumerkey.ConsumerStateDueKey(id, kt, b, state, ids.EpochMicros(rng.DueLower), 0); err != nil {
 			return nil, nil, err
 		}
 	}
 	if rng.HasDueUpper {
-		if upper, err = keyspace.ConsumerStateDueKey(id, kt, b, state, ids.EpochMicros(rng.DueUpper), 0); err != nil {
+		if upper, err = consumerkey.ConsumerStateDueKey(id, kt, b, state, ids.EpochMicros(rng.DueUpper), 0); err != nil {
 			return nil, nil, err
 		}
 	}
 	if opts.HasBoundary {
-		at, err := keyspace.ConsumerStateDueKey(id, kt, b, state, ids.EpochMicros(opts.BoundaryDue), opts.BoundarySeq)
+		at, err := consumerkey.ConsumerStateDueKey(id, kt, b, state, ids.EpochMicros(opts.BoundaryDue), opts.BoundarySeq)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -524,22 +525,22 @@ func (r *unsettledReader) stateKeys(b keyspace.ConsumerBand, state keyspace.Cons
 // state of the event: its event ID, its position, and its place. size is
 // the bytes of the keys and the values that the read of the entry read.
 type unsettledEntry struct {
-	band keyspace.ConsumerBand
+	band consumerkey.ConsumerBand
 	seq  uint64
 	due  int64
 	key  []byte
-	u    keyspace.ConsumerUnsettled
+	u    consumerkey.ConsumerUnsettled
 	size int
 }
 
 // decodeBySeq reads the key of an event that is not settled by sequence
 // number in the band b.
-func decodeBySeq(b keyspace.ConsumerBand, key, value []byte) (unsettledEntry, error) {
-	_, _, _, seq, err := keyspace.DecodeConsumerUnsettledKey(key)
+func decodeBySeq(b consumerkey.ConsumerBand, key, value []byte) (unsettledEntry, error) {
+	_, _, _, seq, err := consumerkey.DecodeConsumerUnsettledKey(key)
 	if err != nil {
 		return unsettledEntry{}, err
 	}
-	u, err := keyspace.DecodeConsumerUnsettled(value)
+	u, err := consumerkey.DecodeConsumerUnsettled(value)
 	if err != nil {
 		return unsettledEntry{}, err
 	}
@@ -548,12 +549,12 @@ func decodeBySeq(b keyspace.ConsumerBand, key, value []byte) (unsettledEntry, er
 
 // decodeByState reads the key of an event in process by state in the band
 // b.
-func decodeByState(b keyspace.ConsumerBand, key, value []byte) (unsettledEntry, error) {
-	_, _, _, _, due, seq, err := keyspace.DecodeConsumerStateDueKey(key)
+func decodeByState(b consumerkey.ConsumerBand, key, value []byte) (unsettledEntry, error) {
+	_, _, _, _, due, seq, err := consumerkey.DecodeConsumerStateDueKey(key)
 	if err != nil {
 		return unsettledEntry{}, err
 	}
-	u, err := keyspace.DecodeConsumerUnsettled(value)
+	u, err := consumerkey.DecodeConsumerUnsettled(value)
 	if err != nil {
 		return unsettledEntry{}, err
 	}
@@ -564,12 +565,12 @@ func decodeByState(b keyspace.ConsumerBand, key, value []byte) (unsettledEntry, 
 // key in the band b. Its value is the event ID alone, so it finds the rest
 // in the key of the event by sequence number, which is no read of the
 // transaction.
-func (r *unsettledReader) decodeByOrd(b keyspace.ConsumerBand, key, value []byte) (unsettledEntry, error) {
-	_, _, _, _, seq, err := keyspace.DecodeConsumerUnsettledByOrdKey(key)
+func (r *unsettledReader) decodeByOrd(b consumerkey.ConsumerBand, key, value []byte) (unsettledEntry, error) {
+	_, _, _, _, seq, err := consumerkey.DecodeConsumerUnsettledByOrdKey(key)
 	if err != nil {
 		return unsettledEntry{}, err
 	}
-	bySeq, err := keyspace.ConsumerUnsettledKey(r.o.ID, r.kt, b, seq)
+	bySeq, err := consumerkey.ConsumerUnsettledKey(r.o.ID, r.kt, b, seq)
 	if err != nil {
 		return unsettledEntry{}, err
 	}
@@ -580,7 +581,7 @@ func (r *unsettledReader) decodeByOrd(b keyspace.ConsumerBand, key, value []byte
 	if v == nil {
 		return unsettledEntry{}, fmt.Errorf("the index of the unsettled events of the consumer %d by ordering key names the event %d, which is not settled by sequence number", r.o.ID, seq)
 	}
-	u, err := keyspace.DecodeConsumerUnsettled(v)
+	u, err := consumerkey.DecodeConsumerUnsettled(v)
 	if err != nil {
 		return unsettledEntry{}, err
 	}
@@ -610,10 +611,10 @@ func (r *unsettledReader) lookup(key []byte) (value []byte, read int, err error)
 // delivery, whose state is in pending, and true for an event in process,
 // whose state is in flight.
 type unsettledEvent struct {
-	event     keyspace.ConsumerEvent
+	event     consumerkey.ConsumerEvent
 	inProcess bool
-	pending   keyspace.ConsumerPending
-	flight    keyspace.ConsumerInflight
+	pending   consumerkey.ConsumerPending
+	flight    consumerkey.ConsumerInflight
 }
 
 // event returns the state of the event of the entry e, whether the range of
@@ -625,7 +626,7 @@ func (r *unsettledReader) event(e *unsettledEntry) (ev unsettledEvent, ok bool, 
 	if !r.rng.seqIn(e.seq) {
 		return unsettledEvent{}, false, 0, nil
 	}
-	active, err := keyspace.ConsumerActiveKey(id, kt, e.band, e.u.EventID)
+	active, err := consumerkey.ConsumerActiveKey(id, kt, e.band, e.u.EventID)
 	if err != nil {
 		return unsettledEvent{}, false, 0, err
 	}
@@ -634,7 +635,7 @@ func (r *unsettledReader) event(e *unsettledEntry) (ev unsettledEvent, ok bool, 
 		return unsettledEvent{}, false, 0, err
 	}
 	if v != nil {
-		f, err := keyspace.DecodeConsumerInflight(v)
+		f, err := consumerkey.DecodeConsumerInflight(v)
 		if err != nil {
 			return unsettledEvent{}, false, 0, err
 		}
@@ -644,7 +645,7 @@ func (r *unsettledReader) event(e *unsettledEntry) (ev unsettledEvent, ok bool, 
 	if !r.rng.takes(false, 0) {
 		return unsettledEvent{}, false, read, nil
 	}
-	key, err := keyspace.ConsumerPendingKey(id, kt, e.band, e.u.Place, e.u.EventID)
+	key, err := consumerkey.ConsumerPendingKey(id, kt, e.band, e.u.Place, e.u.EventID)
 	if err != nil {
 		return unsettledEvent{}, false, 0, err
 	}
@@ -655,7 +656,7 @@ func (r *unsettledReader) event(e *unsettledEntry) (ev unsettledEvent, ok bool, 
 	if v == nil {
 		return unsettledEvent{}, false, 0, fmt.Errorf("an index of the unsettled events of the consumer %d names the event %d, which is neither in process nor waiting for a delivery", r.o.ID, e.seq)
 	}
-	p, err := keyspace.DecodeConsumerPending(v)
+	p, err := consumerkey.DecodeConsumerPending(v)
 	if err != nil {
 		return unsettledEvent{}, false, 0, err
 	}
@@ -772,8 +773,8 @@ type unsettledCursor struct {
 	acct         *account.Statement
 	lower, upper []byte
 	reverse      bool
-	band         keyspace.ConsumerBand
-	decode       func(b keyspace.ConsumerBand, key, value []byte) (unsettledEntry, error)
+	band         consumerkey.ConsumerBand
+	decode       func(b consumerkey.ConsumerBand, key, value []byte) (unsettledEntry, error)
 	buf          []unsettledEntry
 	done         bool
 }

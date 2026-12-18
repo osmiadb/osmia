@@ -12,7 +12,10 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/internal/keyenc"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 )
 
@@ -60,17 +63,17 @@ func TestTheKeysHaveTheBytesOfTheirParts(t *testing.T) {
 		{"a descriptor with a large ID", keyspace.DescriptorKey(300), []byte{0x08, 0xf9, 0x01, 0x2c}},
 		{"a name", keyspace.NameKey(1, "a"), []byte{0x09, 0x01, 'a', 0x00, 0x01}},
 		{"the counter of the IDs", keyspace.IdCounterKey(), []byte{0x0a}},
-		{"a row of a table with no tenant column", key(keyspace.TableRowPrefix(7, keyspace.NoTenant())), []byte{0x01, 0x07}},
-		{"a row of a tenant", key(keyspace.TableRowPrefix(7, keyspace.ForTenant(testTenantType, "t1"))), bucketedTenantID(t, []byte{0x01, 0x07}, "t1")},
-		{"an index entry of a tenant", key(keyspace.IndexEntryPrefix(7, 2, keyspace.ForTenant(testTenantType, "t1"))), bucketedTenantID(t, uint(uint(keys.IndexEntry.Tag(), 7), 2), "t1")},
-		{"a unique entry with no tenant column", key(keyspace.UniqueEntryPrefix(7, 3, keyspace.NoTenant())), uint(uint(keys.UniqueEntry.Tag(), 7), 3)},
-		{"a counter of a column of a tenant", key(keyspace.AutoIncrementKey(7, 4, keyspace.ForTenant(testTenantType, "t1"))), bucketedTenantID(t, uint(uint(keys.AutoIncrement.Tag(), 7), 4), "t1")},
+		{"a row of a table with no tenant column", key(tablekey.TableRowPrefix(7, keyspace.NoTenant())), []byte{0x01, 0x07}},
+		{"a row of a tenant", key(tablekey.TableRowPrefix(7, keyspace.ForTenant(testTenantType, "t1"))), bucketedTenantID(t, []byte{0x01, 0x07}, "t1")},
+		{"an index entry of a tenant", key(tablekey.IndexEntryPrefix(7, 2, keyspace.ForTenant(testTenantType, "t1"))), bucketedTenantID(t, uint(uint(keys.IndexEntry.Tag(), 7), 2), "t1")},
+		{"a unique entry with no tenant column", key(tablekey.UniqueEntryPrefix(7, 3, keyspace.NoTenant())), uint(uint(keys.UniqueEntry.Tag(), 7), 3)},
+		{"a counter of a column of a tenant", key(tablekey.AutoIncrementKey(7, 4, keyspace.ForTenant(testTenantType, "t1"))), bucketedTenantID(t, uint(uint(keys.AutoIncrement.Tag(), 7), 4), "t1")},
 		{"an idempotency key with no tenant", key(keyspace.IdempotencyKeyPrefix(keyspace.NoTenant())), []byte{0x05, 0xff, 0xfe}},
 		{"an idempotency key of an empty tenant", key(keyspace.IdempotencyKeyPrefix(keyspace.ForTenant(testTenantType, ""))), typedTenantID(t, []byte{0x05}, "")},
 		{"an idempotency key of a tenant", key(keyspace.IdempotencyKeyPrefix(keyspace.ForTenant(testTenantType, "t1"))), typedTenantID(t, []byte{0x05}, "t1")},
-		{"the state of a Consumer with no tenant", key(keyspace.ConsumerStatePrefix(9, keyspace.NoTenant())), []byte{0x0b, 0x09, 0xff, 0xfe}},
-		{"the state of a Consumer of a tenant", key(keyspace.ConsumerStatePrefix(9, keyspace.ForTenant(testTenantType, "t1"))), typedTenantID(t, []byte{0x0b, 0x09}, "t1")},
-		{"the end of a Stream", keyspace.StreamEndKey(9), []byte{0x14, 0x09}},
+		{"the state of a Consumer with no tenant", key(consumerkey.ConsumerStatePrefix(9, keyspace.NoTenant())), []byte{0x0b, 0x09, 0xff, 0xfe}},
+		{"the state of a Consumer of a tenant", key(consumerkey.ConsumerStatePrefix(9, keyspace.ForTenant(testTenantType, "t1"))), typedTenantID(t, []byte{0x0b, 0x09}, "t1")},
+		{"the end of a Stream", streamkey.StreamEndKey(9), []byte{0x14, 0x09}},
 		{"the shard map", keyspace.ShardMapKey(), []byte{0x17}},
 		{"a kind whose parts the list does not describe", keyspace.RolePrefix(), []byte{0x0d}},
 	}
@@ -90,13 +93,13 @@ func TestDecodeReturnsThePartsOfAKey(t *testing.T) {
 	if ns, name, err := keyspace.DecodeNameKey(keyspace.NameKey(2, "a\x00b")); err != nil || ns != 2 || name != "a\x00b" {
 		t.Errorf("DecodeNameKey = %d, %q, %v, want 2 and the name", ns, name, err)
 	}
-	row := append(key(keyspace.TableRowPrefix(7, keyspace.ForTenant(testTenantType, "t1"))), "pk"...)
-	table, tenant, rest, err := keyspace.DecodeTableRowPrefix(row, testTenantType)
+	row := append(key(tablekey.TableRowPrefix(7, keyspace.ForTenant(testTenantType, "t1"))), "pk"...)
+	table, tenant, rest, err := tablekey.DecodeTableRowPrefix(row, testTenantType)
 	if id, ok := tenant.ID(); err != nil || table != 7 || !ok || id != "t1" || string(rest) != "pk" {
 		t.Errorf("DecodeTableRowPrefix with a tenant column = %d, %q, %v, %q, %v", table, id, ok, rest, err)
 	}
-	row = append(key(keyspace.TableRowPrefix(7, keyspace.NoTenant())), "pk"...)
-	table, tenant, rest, err = keyspace.DecodeTableRowPrefix(row, 0)
+	row = append(key(tablekey.TableRowPrefix(7, keyspace.NoTenant())), "pk"...)
+	table, tenant, rest, err = tablekey.DecodeTableRowPrefix(row, 0)
 	if _, ok := tenant.ID(); err != nil || table != 7 || ok || string(rest) != "pk" {
 		t.Errorf("DecodeTableRowPrefix with no tenant column = %d, a tenant %v, %q, %v", table, ok, rest, err)
 	}
@@ -121,13 +124,13 @@ func TestDecodeRefusesAKeyOfAnotherShape(t *testing.T) {
 		{"a key that ends before its ID", second(keyspace.DecodeDescriptorKey(keys.Descriptor.Tag())), "decode a descriptor key"},
 		{"a key with bytes after its last part", second(keyspace.DecodeDescriptorKey(append(keyspace.DescriptorKey(5), 0))), "the key has 1 bytes after the object ID"},
 		{"a name key with no name", third(keyspace.DecodeNameKey(keyspace.NameGroupSpan(1).Start)), "decode a name key"},
-		{"a row key with no end of its tenant ID", fourth(keyspace.DecodeTableRowPrefix([]byte{0x01, 0x07, 0x00, 0x00, 't'}, testTenantType)), "decode a table_row key"},
-		{"a row key truncated before bucket ID", fourth(keyspace.DecodeTableRowPrefix([]byte{0x01, 0x07, 0x00}, testTenantType)), "decode a table_row key"},
-		{"a row key with out-of-range bucket ID", fourth(keyspace.DecodeTableRowPrefix([]byte{0x01, 0x07, 0x04, 0x00, 't', 0x00}, testTenantType)), "decode a table_row key"},
-		{"a row key with noBucket marker", fourth(keyspace.DecodeTableRowPrefix([]byte{0x01, 0x07, 0xff, 0xfe}, testTenantType)), "decode a table_row key"},
-		{"a row key with wrong bucket ID", fourth(keyspace.DecodeTableRowPrefix(append(binary.BigEndian.AppendUint16([]byte{0x01, 0x07}, (keyspace.BucketOf(testTenantType, "t1")+1)%keyspace.BucketCount), 't', '1', 0x00), testTenantType)), "decode a table_row key"},
-		{"a row key with the bucket ID of another tenant type", fourth(keyspace.DecodeTableRowPrefix(rowKeyOf(t, otherTenantType, "t1"), testTenantType)), "does not match the tenant bucket"},
-		{"a row key of a table with a tenant type at the bound", fourth(keyspace.DecodeTableRowPrefix(rowKeyOf(t, testTenantType, "t1"), keyspace.MaxTenantTypeID)), "tenant type ID"},
+		{"a row key with no end of its tenant ID", fourth(tablekey.DecodeTableRowPrefix([]byte{0x01, 0x07, 0x00, 0x00, 't'}, testTenantType)), "decode a table_row key"},
+		{"a row key truncated before bucket ID", fourth(tablekey.DecodeTableRowPrefix([]byte{0x01, 0x07, 0x00}, testTenantType)), "decode a table_row key"},
+		{"a row key with out-of-range bucket ID", fourth(tablekey.DecodeTableRowPrefix([]byte{0x01, 0x07, 0x04, 0x00, 't', 0x00}, testTenantType)), "decode a table_row key"},
+		{"a row key with noBucket marker", fourth(tablekey.DecodeTableRowPrefix([]byte{0x01, 0x07, 0xff, 0xfe}, testTenantType)), "decode a table_row key"},
+		{"a row key with wrong bucket ID", fourth(tablekey.DecodeTableRowPrefix(append(binary.BigEndian.AppendUint16([]byte{0x01, 0x07}, (keyspace.BucketOf(testTenantType, "t1")+1)%keyspace.BucketCount), 't', '1', 0x00), testTenantType)), "decode a table_row key"},
+		{"a row key with the bucket ID of another tenant type", fourth(tablekey.DecodeTableRowPrefix(rowKeyOf(t, otherTenantType, "t1"), testTenantType)), "does not match the tenant bucket"},
+		{"a row key of a table with a tenant type at the bound", fourth(tablekey.DecodeTableRowPrefix(rowKeyOf(t, testTenantType, "t1"), keyspace.MaxTenantTypeID)), "tenant type ID"},
 		{"an idempotency key truncated before tenant type ID", third(keyspace.DecodeIdempotencyKeyPrefix([]byte{0x05, 0x00})), "decode a idempotency_key key"},
 		{"an idempotency key truncated before bucket ID", third(keyspace.DecodeIdempotencyKeyPrefix(binary.BigEndian.AppendUint64([]byte{0x05}, testTenantType))), "decode a idempotency_key key"},
 		{"an idempotency key with the tenant type ID 0", third(keyspace.DecodeIdempotencyKeyPrefix(idemKeyOf(0, keyspace.BucketOf(0, "t1"), "t1"))), "tenant type ID"},
@@ -153,16 +156,16 @@ func fourth[A, B, C any](_ A, _ B, _ C, err error) error { return err }
 func TestATenantIDWithTheEndByteIsRefused(t *testing.T) {
 	bad := keyspace.ForTenant(testTenantType, "a\x00b")
 	errs := map[string]error{
-		"TableRowPrefix":       second(keyspace.TableRowPrefix(1, bad)),
-		"IndexEntryPrefix":     second(keyspace.IndexEntryPrefix(1, 2, bad)),
-		"UniqueEntryPrefix":    second(keyspace.UniqueEntryPrefix(1, 2, bad)),
-		"AutoIncrementKey":     second(keyspace.AutoIncrementKey(1, 2, bad)),
+		"TableRowPrefix":       second(tablekey.TableRowPrefix(1, bad)),
+		"IndexEntryPrefix":     second(tablekey.IndexEntryPrefix(1, 2, bad)),
+		"UniqueEntryPrefix":    second(tablekey.UniqueEntryPrefix(1, 2, bad)),
+		"AutoIncrementKey":     second(tablekey.AutoIncrementKey(1, 2, bad)),
 		"IdempotencyKeyPrefix": second(keyspace.IdempotencyKeyPrefix(bad)),
-		"ConsumerStatePrefix":  second(keyspace.ConsumerStatePrefix(1, bad)),
-		"ColumnarWatermarkKey": second(keyspace.ColumnarWatermarkKey(1, bad)),
-		"ColumnarMarkKey":      second(keyspace.ColumnarMarkKey(1, bad, 2)),
-		"ColumnarMarkSpan":     second(keyspace.ColumnarMarkSpan(1, bad.Scope())),
-		"TableRowSpan":         second(keyspace.TableRowSpan(1, bad.Scope())),
+		"ConsumerStatePrefix":  second(consumerkey.ConsumerStatePrefix(1, bad)),
+		"ColumnarWatermarkKey": second(tablekey.ColumnarWatermarkKey(1, bad)),
+		"ColumnarMarkKey":      second(tablekey.ColumnarMarkKey(1, bad, 2)),
+		"ColumnarMarkSpan":     second(tablekey.ColumnarMarkSpan(1, bad.Scope())),
+		"TableRowSpan":         second(tablekey.TableRowSpan(1, bad.Scope())),
 		"IdempotencyKeySpan":   second(keyspace.IdempotencyKeySpan(bad.Scope())),
 	}
 	for name, err := range errs {
@@ -183,14 +186,14 @@ func TestTheRangeOfATenantHoldsOnlyItsKeys(t *testing.T) {
 		span   func(keyspace.Scope) (keyspace.Span, error)
 	}
 	kinds := []kind{
-		{"table_row", func(tn keyspace.Tenant) ([]byte, error) { return keyspace.TableRowPrefix(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.TableRowSpan(7, s) }},
-		{"index_entry", func(tn keyspace.Tenant) ([]byte, error) { return keyspace.IndexEntryPrefix(7, 2, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.IndexEntrySpan(7, 2, s) }},
-		{"unique_entry", func(tn keyspace.Tenant) ([]byte, error) { return keyspace.UniqueEntryPrefix(7, 2, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.UniqueEntrySpan(7, 2, s) }},
-		{"auto_increment", func(tn keyspace.Tenant) ([]byte, error) { return keyspace.AutoIncrementKey(7, 2, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.AutoIncrementSpan(7, 2, s) }},
+		{"table_row", func(tn keyspace.Tenant) ([]byte, error) { return tablekey.TableRowPrefix(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return tablekey.TableRowSpan(7, s) }},
+		{"index_entry", func(tn keyspace.Tenant) ([]byte, error) { return tablekey.IndexEntryPrefix(7, 2, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return tablekey.IndexEntrySpan(7, 2, s) }},
+		{"unique_entry", func(tn keyspace.Tenant) ([]byte, error) { return tablekey.UniqueEntryPrefix(7, 2, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return tablekey.UniqueEntrySpan(7, 2, s) }},
+		{"auto_increment", func(tn keyspace.Tenant) ([]byte, error) { return tablekey.AutoIncrementKey(7, 2, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return tablekey.AutoIncrementSpan(7, 2, s) }},
 		{"idempotency_key", keyspace.IdempotencyKeyPrefix, keyspace.IdempotencyKeySpan},
-		{"consumer_state", func(tn keyspace.Tenant) ([]byte, error) { return keyspace.ConsumerStatePrefix(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.ConsumerStateSpan(7, s) }},
-		{"columnar_watermark", func(tn keyspace.Tenant) ([]byte, error) { return keyspace.ColumnarWatermarkKey(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.ColumnarWatermarkSpan(7, s) }},
-		{"columnar_mark", func(tn keyspace.Tenant) ([]byte, error) { return keyspace.ColumnarMarkKey(7, tn, 3) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.ColumnarMarkSpan(7, s) }},
+		{"consumer_state", func(tn keyspace.Tenant) ([]byte, error) { return consumerkey.ConsumerStatePrefix(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return consumerkey.ConsumerStateSpan(7, s) }},
+		{"columnar_watermark", func(tn keyspace.Tenant) ([]byte, error) { return tablekey.ColumnarWatermarkKey(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return tablekey.ColumnarWatermarkSpan(7, s) }},
+		{"columnar_mark", func(tn keyspace.Tenant) ([]byte, error) { return tablekey.ColumnarMarkKey(7, tn, 3) }, func(s keyspace.Scope) (keyspace.Span, error) { return tablekey.ColumnarMarkSpan(7, s) }},
 	}
 	// Each ID begins the next one, or is next to it in the order of the bytes.
 	ids := []string{"a", "a\x01", "aa", "ab", "b", "\xff", "\xff\xff"}
@@ -230,16 +233,16 @@ func TestTheRangeOfATenantHoldsOnlyItsKeys(t *testing.T) {
 func TestTheRangeOfAnObjectHoldsOnlyItsKeys(t *testing.T) {
 	key := must[[]byte](t)
 	for _, id := range []uint64{1, 0xf6, 0xf7, 0xf8, 0xff, 0x100, 0xffff, 0x10000} {
-		span := keyspace.TableRowGroupSpan(ids.ObjectID(id))
+		span := tablekey.TableRowGroupSpan(ids.ObjectID(id))
 		for _, other := range []uint64{id - 1, id, id + 1} {
 			for _, tn := range []keyspace.Tenant{keyspace.NoTenant(), keyspace.ForTenant(testTenantType, "a"), keyspace.ForTenant(testTenantType, "\xff")} {
-				k := append(key(keyspace.TableRowPrefix(ids.ObjectID(other), tn)), 0xff)
+				k := append(key(tablekey.TableRowPrefix(ids.ObjectID(other), tn)), 0xff)
 				if got, want := span.Contains(k), other == id; got != want {
 					t.Errorf("the range of the table %d holds the key %x of the table %d: %v, want %v", id, k, other, got, want)
 				}
 			}
 		}
-		if index := keyspace.IndexEntryGroupSpan(ids.ObjectID(id)); index.Contains(span.Start) || span.Contains(index.Start) {
+		if index := tablekey.IndexEntryGroupSpan(ids.ObjectID(id)); index.Contains(span.Start) || span.Contains(index.Start) {
 			t.Errorf("the range of the rows and the range of the index entries of the table %d share a key", id)
 		}
 	}
@@ -248,7 +251,7 @@ func TestTheRangeOfAnObjectHoldsOnlyItsKeys(t *testing.T) {
 // TestGroupIDReturnsTheIDAtTheStartOfAKey reads the first part of keys of
 // kinds that begin with an ID, and of kinds that do not.
 func TestGroupIDReturnsTheIDAtTheStartOfAKey(t *testing.T) {
-	row, err := keyspace.TableRowPrefix(300, keyspace.ForTenant(testTenantType, "t"))
+	row, err := tablekey.TableRowPrefix(300, keyspace.ForTenant(testTenantType, "t"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,7 +315,7 @@ func TestPrefixFreenessAcrossNoTenantEmptyTenantAndNUL(t *testing.T) {
 	if _, err := keyspace.IdempotencyKeyPrefix(keyspace.ForTenant(testTenantType, "a\x00")); err == nil {
 		t.Error("IdempotencyKeyPrefix accepted ForTenant(\"a\\x00\")")
 	}
-	if _, err := keyspace.TableRowPrefix(7, keyspace.ForTenant(testTenantType, "a\x00")); err == nil {
+	if _, err := tablekey.TableRowPrefix(7, keyspace.ForTenant(testTenantType, "a\x00")); err == nil {
 		t.Error("TableRowPrefix accepted ForTenant(\"a\\x00\")")
 	}
 
@@ -331,7 +334,7 @@ func TestPrefixFreenessAcrossNoTenantEmptyTenantAndNUL(t *testing.T) {
 	}
 	kinds := []encTenantKind{
 		{"idempotency_key", keyspace.IdempotencyKeyPrefix, keyspace.IdempotencyKeySpan},
-		{"consumer_state", func(tn keyspace.Tenant) ([]byte, error) { return keyspace.ConsumerStatePrefix(9, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.ConsumerStateSpan(9, s) }},
+		{"consumer_state", func(tn keyspace.Tenant) ([]byte, error) { return consumerkey.ConsumerStatePrefix(9, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return consumerkey.ConsumerStateSpan(9, s) }},
 	}
 	for _, k := range kinds {
 		prefixes := make([][]byte, len(tenants))
@@ -378,16 +381,16 @@ func TestBucketSpansCoverHalfOpenBucketRanges(t *testing.T) {
 		span      func(keyspace.Scope) (keyspace.Span, error)
 	}
 	kinds := []kind{
-		{"table_row", false, func(tn keyspace.Tenant) ([]byte, error) { return keyspace.TableRowPrefix(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.TableRowSpan(7, s) }},
-		{"index_entry", false, func(tn keyspace.Tenant) ([]byte, error) { return keyspace.IndexEntryPrefix(7, 2, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.IndexEntrySpan(7, 2, s) }},
-		{"unique_entry", false, func(tn keyspace.Tenant) ([]byte, error) { return keyspace.UniqueEntryPrefix(7, 2, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.UniqueEntrySpan(7, 2, s) }},
-		{"auto_increment", false, func(tn keyspace.Tenant) ([]byte, error) { return keyspace.AutoIncrementKey(7, 2, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.AutoIncrementSpan(7, 2, s) }},
+		{"table_row", false, func(tn keyspace.Tenant) ([]byte, error) { return tablekey.TableRowPrefix(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return tablekey.TableRowSpan(7, s) }},
+		{"index_entry", false, func(tn keyspace.Tenant) ([]byte, error) { return tablekey.IndexEntryPrefix(7, 2, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return tablekey.IndexEntrySpan(7, 2, s) }},
+		{"unique_entry", false, func(tn keyspace.Tenant) ([]byte, error) { return tablekey.UniqueEntryPrefix(7, 2, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return tablekey.UniqueEntrySpan(7, 2, s) }},
+		{"auto_increment", false, func(tn keyspace.Tenant) ([]byte, error) { return tablekey.AutoIncrementKey(7, 2, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return tablekey.AutoIncrementSpan(7, 2, s) }},
 		{"idempotency_key", true, keyspace.IdempotencyKeyPrefix, keyspace.IdempotencyKeySpan},
-		{"consumer_state", true, func(tn keyspace.Tenant) ([]byte, error) { return keyspace.ConsumerStatePrefix(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.ConsumerStateSpan(7, s) }},
-		{"row_id_counter", false, func(tn keyspace.Tenant) ([]byte, error) { return keyspace.RowIdCounterKey(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.RowIdCounterSpan(7, s) }},
-		{"row_id_map", false, func(tn keyspace.Tenant) ([]byte, error) { return keyspace.RowIdMapKey(7, tn, 1) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.RowIdMapSpan(7, s) }},
-		{"columnar_watermark", false, func(tn keyspace.Tenant) ([]byte, error) { return keyspace.ColumnarWatermarkKey(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.ColumnarWatermarkSpan(7, s) }},
-		{"columnar_mark", false, func(tn keyspace.Tenant) ([]byte, error) { return keyspace.ColumnarMarkKey(7, tn, 1) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.ColumnarMarkSpan(7, s) }},
+		{"consumer_state", true, func(tn keyspace.Tenant) ([]byte, error) { return consumerkey.ConsumerStatePrefix(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return consumerkey.ConsumerStateSpan(7, s) }},
+		{"row_id_counter", false, func(tn keyspace.Tenant) ([]byte, error) { return tablekey.RowIdCounterKey(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return tablekey.RowIdCounterSpan(7, s) }},
+		{"row_id_map", false, func(tn keyspace.Tenant) ([]byte, error) { return tablekey.RowIdMapKey(7, tn, 1) }, func(s keyspace.Scope) (keyspace.Span, error) { return tablekey.RowIdMapSpan(7, s) }},
+		{"columnar_watermark", false, func(tn keyspace.Tenant) ([]byte, error) { return tablekey.ColumnarWatermarkKey(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return tablekey.ColumnarWatermarkSpan(7, s) }},
+		{"columnar_mark", false, func(tn keyspace.Tenant) ([]byte, error) { return tablekey.ColumnarMarkKey(7, tn, 1) }, func(s keyspace.Scope) (keyspace.Span, error) { return tablekey.ColumnarMarkSpan(7, s) }},
 	}
 
 	windows := [][2]uint16{{0, 1}, {0, 128}, {128, 256}, {511, 513}, {1023, 1024}, {0, 1024}}
@@ -462,7 +465,7 @@ func idemKeyOf(typeID uint64, bucket uint16, id string) []byte {
 // ID id of the tenant type typeID.
 func rowKeyOf(t *testing.T, typeID uint64, id string) []byte {
 	t.Helper()
-	k, err := keyspace.TableRowPrefix(7, keyspace.ForTenant(ids.TenantTypeID(typeID), id))
+	k, err := tablekey.TableRowPrefix(7, keyspace.ForTenant(ids.TenantTypeID(typeID), id))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -487,8 +490,8 @@ func TestBucketsForTypeHoldsTheKeysOfOneTenantType(t *testing.T) {
 		span   func(keyspace.Scope) (keyspace.Span, error)
 	}{
 		{"idempotency_key", keyspace.IdempotencyKeyPrefix, keyspace.IdempotencyKeySpan},
-		{"consumer_state", func(tn keyspace.Tenant) ([]byte, error) { return keyspace.ConsumerStatePrefix(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.ConsumerStateSpan(7, s) }},
-		{"stream_event", func(tn keyspace.Tenant) ([]byte, error) { return keyspace.StreamEventPrefix(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.StreamEventSpan(7, s) }},
+		{"consumer_state", func(tn keyspace.Tenant) ([]byte, error) { return consumerkey.ConsumerStatePrefix(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return consumerkey.ConsumerStateSpan(7, s) }},
+		{"stream_event", func(tn keyspace.Tenant) ([]byte, error) { return streamkey.StreamEventPrefix(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return streamkey.StreamEventSpan(7, s) }},
 	}
 	for _, k := range kinds {
 		var all []tenantKey
@@ -545,7 +548,7 @@ func TestBucketsForTypeHoldsTheKeysOfOneTenantType(t *testing.T) {
 func TestTheKeyOfARowTakesItsTenantTypeFromTheTable(t *testing.T) {
 	for _, typeID := range []uint64{testTenantType, otherTenantType} {
 		tn := keyspace.ForTenant(ids.TenantTypeID(typeID), "t1")
-		k, err := keyspace.TableRowPrefix(7, tn)
+		k, err := tablekey.TableRowPrefix(7, tn)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -555,11 +558,11 @@ func TestTheKeyOfARowTakesItsTenantTypeFromTheTable(t *testing.T) {
 		if got := binary.BigEndian.Uint16(k[2:4]); got != keyspace.BucketOf(ids.TenantTypeID(typeID), "t1") {
 			t.Errorf("the key of type %d has the bucket %d, want %d", typeID, got, keyspace.BucketOf(ids.TenantTypeID(typeID), "t1"))
 		}
-		_, got, _, err := keyspace.DecodeTableRowPrefix(k, ids.TenantTypeID(typeID))
+		_, got, _, err := tablekey.DecodeTableRowPrefix(k, ids.TenantTypeID(typeID))
 		if err != nil || got != tn {
 			t.Errorf("DecodeTableRowPrefix(type %d) = %+v, %v, want %+v", typeID, got, err, tn)
 		}
-		if _, _, rest, err := keyspace.DecodeTableRowPrefix(k, 0); err != nil || !bytes.Equal(rest, k[2:]) {
+		if _, _, rest, err := tablekey.DecodeTableRowPrefix(k, 0); err != nil || !bytes.Equal(rest, k[2:]) {
 			t.Errorf("DecodeTableRowPrefix(no tenant) = %x, %v, want the bytes after the table ID", rest, err)
 		}
 	}

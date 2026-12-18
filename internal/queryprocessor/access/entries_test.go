@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -125,7 +126,7 @@ func statement(t *testing.T) *account.Statement {
 // entryKeysIn returns the keys of the unique entries of the table tbl in m.
 func entryKeysIn(m *memTxn, tbl Table) []string {
 	var out []string
-	s := keyspace.UniqueEntryGroupSpan(tbl.Def.ID)
+	s := tablekey.UniqueEntryGroupSpan(tbl.Def.ID)
 	for k := range m.keys {
 		if s.Contains([]byte(k)) {
 			out = append(out, k)
@@ -238,14 +239,14 @@ func TestTheEntriesAreTheEntriesOfTheRows(t *testing.T) {
 // constraint with the primary key, including NULL as NULL.
 func TestTheEntriesOfARowHoldItsValuesAndItsPrimaryKey(t *testing.T) {
 	tbl := docs(t, 9, false)
-	unique := func(values ...keyspace.EntryValue) string {
-		k, err := keyspace.UniqueEntryKey(9, 2, keyspace.NoTenant(), values, []keyspace.Value{keyspace.Int64(7)})
+	unique := func(values ...tablekey.EntryValue) string {
+		k, err := tablekey.UniqueEntryKey(9, 2, keyspace.NoTenant(), values, []tablekey.Value{tablekey.Int64(7)})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return string(k)
 	}
-	n := keyspace.EntryOf(keyspace.Int64(2), false)
+	n := tablekey.EntryOf(tablekey.Int64(2), false)
 	keys, err := tbl.UniqueKeys([]types.Value{types.Int64Value(7), types.Null(), types.Int64Value(2), types.ArrayValue(nil)})
 	if err != nil {
 		t.Fatal(err)
@@ -254,7 +255,7 @@ func TestTheEntriesOfARowHoldItsValuesAndItsPrimaryKey(t *testing.T) {
 	for i, k := range keys {
 		got[i] = string(k)
 	}
-	want := []string{unique(n, keyspace.EntryNull(false))}
+	want := []string{unique(n, tablekey.EntryNull(false))}
 	if !slices.Equal(got, want) {
 		t.Errorf("the unique entries are\n%x\nwant\n%x", got, want)
 	}
@@ -299,7 +300,7 @@ func TestAChangeWritesOnlyTheEntriesThatItChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	byUnique := func(id uint64) keyspace.Span {
-		s, err := keyspace.UniqueEntrySpan(9, ids.ConstraintID(id), keyspace.NoTenant().Scope())
+		s, err := tablekey.UniqueEntrySpan(9, ids.ConstraintID(id), keyspace.NoTenant().Scope())
 		if err != nil {
 			t.Fatal(err)
 		}

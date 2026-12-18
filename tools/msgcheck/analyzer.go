@@ -50,7 +50,7 @@ const (
 	numericPkg       = "github.com/osmiadb/osmia/internal/queryprocessor/types/numeric"
 	timevalPkg       = "github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 	syntaxPkg        = "github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
-	keyspacePkg      = "github.com/osmiadb/osmia/internal/format/keyspace"
+	streamkeyPkg     = "github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	logentryPkg      = "github.com/osmiadb/osmia/internal/format/logentry"
 	commitrequestPkg = "github.com/osmiadb/osmia/internal/commitrequest"
 	apiV1Pkg         = "github.com/osmiadb/osmia/internal/gen/osmia/v1"
@@ -323,7 +323,7 @@ var dataTypes = map[pkgType]bool{
 var taintedFields = map[pkgType][]string{
 	{syntaxPkg, "Literal"}:                {"Text"},
 	{syntaxPkg, "TypedLiteral"}:           {"Text"},
-	{keyspacePkg, "Receipt"}:              {"Token"},
+	{streamkeyPkg, "Receipt"}:             {"Token"},
 	{commitrequestPkg, "Schedule"}:        {"Token"},
 	{logentryPkg, "StreamEvent"}:          {"OrderingKey", "Name", "Headers", "Payload"},
 	{logentryPkg, "StreamHeader"}:         {"Value"},

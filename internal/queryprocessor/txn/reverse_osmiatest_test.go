@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -17,7 +18,7 @@ func TestTheDefectOfTheFirstTableDropsALaterReverseBitmapRead(t *testing.T) {
 	t.Cleanup(func() { testport.SetDefect(defectFirstTableOnly, false) })
 	tx := New(newSnapshot(1), &counter{}, request(t))
 	tx.Statement(0)
-	row, err := keyspace.TableRowKey(7, keyspace.NoTenant(), []keyspace.Value{keyspace.Int64(1)})
+	row, err := tablekey.TableRowKey(7, keyspace.NoTenant(), []tablekey.Value{tablekey.Int64(1)})
 	if err != nil {
 		t.Fatal(err)
 	}

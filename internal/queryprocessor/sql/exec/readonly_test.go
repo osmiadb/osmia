@@ -6,6 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -56,8 +57,8 @@ func TestReadOnlyKeepsTheErrorOfEachWrite(t *testing.T) {
 			e, err := r.Trigger(0, "", logentry.StreamEvent{}, false, 0)
 			return e == (txn.Emitted{}), err
 		},
-		"NameReceipt": func(r *ReadOnly) (bool, error) { return true, r.NameReceipt(keyspace.Receipt{}) },
-		"Cancel":      func(r *ReadOnly) (bool, error) { return true, r.Cancel(keyspace.Receipt{}) },
+		"NameReceipt": func(r *ReadOnly) (bool, error) { return true, r.NameReceipt(streamkey.Receipt{}) },
+		"Cancel":      func(r *ReadOnly) (bool, error) { return true, r.Cancel(streamkey.Receipt{}) },
 		"CancelNamed": func(r *ReadOnly) (bool, error) {
 			found, err := r.CancelNamed(0, "", "", keyspace.Tenant{}, "")
 			return !found, err

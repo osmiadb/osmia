@@ -20,6 +20,8 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -1288,9 +1290,9 @@ func (n *Node) Extend(ctx context.Context, l Lease, minCatalog logentry.LSN) err
 	if err := n.router.CatchUpCatalog(ctx, minCatalog); err != nil {
 		return err
 	}
-	notFound, kinds, receiptKind := catalog.ObjectConsumer, []catalog.ObjectKind{catalog.KindConsumer, catalog.KindQueue, catalog.KindSchedule}, keyspace.ReceiptDelivery
+	notFound, kinds, receiptKind := catalog.ObjectConsumer, []catalog.ObjectKind{catalog.KindConsumer, catalog.KindQueue, catalog.KindSchedule}, streamkey.ReceiptDelivery
 	if l.Kind == LeaseScheduled {
-		notFound, kinds, receiptKind = catalog.ObjectStream, []catalog.ObjectKind{catalog.KindStream, catalog.KindQueue}, keyspace.ReceiptScheduled
+		notFound, kinds, receiptKind = catalog.ObjectStream, []catalog.ObjectKind{catalog.KindStream, catalog.KindQueue}, streamkey.ReceiptScheduled
 	}
 	t, err := n.eventTarget(l.Target, notFound, kinds...)
 	if err != nil {
@@ -1360,18 +1362,18 @@ func (n *Node) Extend(ctx context.Context, l Lease, minCatalog logentry.LSN) err
 // names the object 0, or its tenant ID breaks the rule of tenant IDs. A
 // receipt of the DB has the right checksum, so a receipt that a client
 // built can pass the decode with such parts, and the request fails on them.
-func settleReceipt(s string) (r keyspace.Receipt, ok bool) {
-	r, err := keyspace.DecodeReceipt(s)
+func settleReceipt(s string) (r streamkey.Receipt, ok bool) {
+	r, err := streamkey.DecodeReceipt(s)
 	if err != nil || r.ObjectID == 0 {
-		return keyspace.Receipt{}, false
+		return streamkey.Receipt{}, false
 	}
 	if id, has := r.Tenant.ID(); has {
 		if _, err := tenant.Parse(uint64(r.Tenant.TypeID()), id, "the tenant of the receipt"); err != nil {
-			return keyspace.Receipt{}, false
+			return streamkey.Receipt{}, false
 		}
 	}
-	if _, err := keyspace.EncodeStreamTenantPart(r.Tenant); err != nil {
-		return keyspace.Receipt{}, false
+	if _, err := streamkey.EncodeStreamTenantPart(r.Tenant); err != nil {
+		return streamkey.Receipt{}, false
 	}
 	return r, true
 }
@@ -1435,7 +1437,7 @@ func (n *Node) consumerTransition(ctx context.Context, sh *shardUnit, v *statema
 		if err != nil {
 			return false, err
 		}
-		_, _, seeking, err := firstKey(v, keyspace.ConsumerSeekSpan(id))
+		_, _, seeking, err := firstKey(v, consumerkey.ConsumerSeekSpan(id))
 		if err != nil {
 			return false, err
 		}
@@ -1507,12 +1509,12 @@ func (n *Node) consumerOp(ctx context.Context, sh *shardUnit, op commitrequest.S
 }
 
 // consumerMeta reads the state of the Consumer id on the shard of v.
-func consumerMeta(v *statemachine.View, id ids.ObjectID) (keyspace.ConsumerShardMeta, bool, error) {
-	raw, found, err := v.Get(keyspace.ConsumerShardMetaKey(id))
+func consumerMeta(v *statemachine.View, id ids.ObjectID) (consumerkey.ConsumerShardMeta, bool, error) {
+	raw, found, err := v.Get(consumerkey.ConsumerShardMetaKey(id))
 	if err != nil || !found {
-		return keyspace.ConsumerShardMeta{}, false, err
+		return consumerkey.ConsumerShardMeta{}, false, err
 	}
-	m, err := keyspace.DecodeConsumerShardMeta(raw)
+	m, err := consumerkey.DecodeConsumerShardMeta(raw)
 	return m, err == nil, err
 }
 
@@ -1521,11 +1523,11 @@ func consumerMeta(v *statemachine.View, id ids.ObjectID) (keyspace.ConsumerShard
 // whether it has such an event. At that time, the Consumer can deliver
 // again.
 func waitDue(v *statemachine.View, id ids.ObjectID) (at ids.EpochMicros, found bool, err error) {
-	key, _, found, err := firstKey(v, keyspace.ConsumerWaitDueSpan(id))
+	key, _, found, err := firstKey(v, consumerkey.ConsumerWaitDueSpan(id))
 	if err != nil || !found {
 		return 0, false, err
 	}
-	_, at, _, err = keyspace.DecodeConsumerWaitDueKey(key)
+	_, at, _, err = consumerkey.DecodeConsumerWaitDueKey(key)
 	return at, err == nil, err
 }
 
@@ -1534,7 +1536,7 @@ func waitDue(v *statemachine.View, id ids.ObjectID) (at ids.EpochMicros, found b
 // to delete at the leader time now: the DLQ holds more than its
 // dead_letter_max_size, or the bound of the bytes of each tenant is above its
 // dead_letter_max_size_per_tenant, so that a tenant can hold more.
-func dlqDue(v *statemachine.View, c adjudicator.Consumer, meta keyspace.ConsumerShardMeta, now ids.EpochMicros) (at ids.EpochMicros, due bool, err error) {
+func dlqDue(v *statemachine.View, c adjudicator.Consumer, meta consumerkey.ConsumerShardMeta, now ids.EpochMicros) (at ids.EpochMicros, due bool, err error) {
 	if meta.ShardDLQCount == 0 {
 		return 0, false, nil
 	}
@@ -1545,11 +1547,11 @@ func dlqDue(v *statemachine.View, c adjudicator.Consumer, meta keyspace.Consumer
 	if !c.HasDeadLetterMaxAge {
 		return 0, due, nil
 	}
-	key, _, found, err := firstKey(v, keyspace.ConsumerDLQAgeSpan(c.ID))
+	key, _, found, err := firstKey(v, consumerkey.ConsumerDLQAgeSpan(c.ID))
 	if err != nil || !found {
 		return 0, due, err
 	}
-	_, oldest, _, err := keyspace.DecodeConsumerDLQAgeKey(key)
+	_, oldest, _, err := consumerkey.DecodeConsumerDLQAgeKey(key)
 	if err != nil {
 		return 0, false, err
 	}

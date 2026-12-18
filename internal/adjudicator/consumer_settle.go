@@ -8,7 +8,8 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -28,9 +29,9 @@ func expiryHeld() bool { return testport.Enabled && testport.Fault(testport.Cloc
 // band out of the Stream lets go of it, and its
 // position is deleted when nothing holds it any longer. An event that came
 // back from the DLQ leaves the bytes that the limits of the DLQ count.
-func (r *streamRun) settled(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand, f keyspace.ConsumerInflight) bool {
+func (r *streamRun) settled(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, f consumerkey.ConsumerInflight) bool {
 	switch {
-	case b == keyspace.BandOutOfStream:
+	case b == consumerkey.BandOutOfStream:
 		size := uint64(f.Event.Size)
 		if t.stats.OutOfStreamBytes < size || c.meta.ShardOutOfStreamBytes < size {
 			r.err = fmt.Errorf("consumer %d settles an event out of the Stream of %d bytes, and its counts do not hold it", c.id, size)
@@ -38,7 +39,7 @@ func (r *streamRun) settled(c *runConsumer, t *runCTenant, b keyspace.ConsumerBa
 		}
 		t.stats.OutOfStreamBytes -= size
 		c.meta.ShardOutOfStreamBytes -= size
-		free, ok := r.release(c, t, keyspace.HeldByOutOfStream, f.Event.Pos)
+		free, ok := r.release(c, t, consumerkey.HeldByOutOfStream, f.Event.Pos)
 		if !ok {
 			return false
 		}
@@ -146,29 +147,29 @@ func (r *streamRun) settle(op commitrequest.ConsumerSettle) error {
 		}
 	case commitrequest.SettleTerm:
 		c.counts.Termed++
-		r.toDLQ(c, t, b, op.EventID, f, keyspace.DeadLetterTerm)
+		r.toDLQ(c, t, b, op.EventID, f, consumerkey.DeadLetterTerm)
 	case commitrequest.SettleNak:
 		c.counts.Naked++
 		if f.DeliverCount >= c.def.MaxDeliver {
-			r.toDLQ(c, t, b, op.EventID, f, keyspace.DeadLetterMaxDeliver)
+			r.toDLQ(c, t, b, op.EventID, f, consumerkey.DeadLetterMaxDeliver)
 			return nil
 		}
 		delay, ok := op.Delay.Get()
 		if !ok {
 			delay = backoff(c.def, f.DeliverCount, jitter)
 		}
-		f.State, f.DueAt = keyspace.StateRetryWaiting, r.now.Add(delay)
+		f.State, f.DueAt = consumerkey.StateRetryWaiting, r.now.Add(delay)
 		r.putActive(c, t, b, op.EventID, f, &old)
 		r.notifyWaiting(c, delay)
 	case commitrequest.SettleDefer:
 		c.counts.Deferred++
 		if f.DeferCount >= c.def.MaxDefer {
-			r.toDLQ(c, t, b, op.EventID, f, keyspace.DeadLetterMaxDefer)
+			r.toDLQ(c, t, b, op.EventID, f, consumerkey.DeadLetterMaxDefer)
 			return nil
 		}
 		f.DeferCount++
 		delay, _ := op.Delay.Get()
-		f.State, f.DueAt = keyspace.StateDeferred, r.now.Add(delay)
+		f.State, f.DueAt = consumerkey.StateDeferred, r.now.Add(delay)
 		r.putActive(c, t, b, op.EventID, f, &old)
 		r.notifyWaiting(c, delay)
 	case commitrequest.SettleExtend:
@@ -205,7 +206,7 @@ func (r *streamRun) expireDeliveries(c *runConsumer, limit int) bool {
 			r.more = true
 			return true
 		}
-		tenant, err := keyspace.DecodeStreamTenantPart([]byte(x.part))
+		tenant, err := streamkey.DecodeStreamTenantPart([]byte(x.part))
 		if err != nil {
 			r.err = err
 			return false
@@ -230,13 +231,13 @@ func (r *streamRun) expireDeliveries(c *runConsumer, limit int) bool {
 			continue
 		}
 		if f.DeliverCount >= c.def.MaxDeliver {
-			if !r.toDLQ(c, t, x.band, x.id, f, keyspace.DeadLetterMaxDeliver) {
+			if !r.toDLQ(c, t, x.band, x.id, f, consumerkey.DeadLetterMaxDeliver) {
 				return false
 			}
 			continue
 		}
 		old := f
-		f.State, f.DueAt = keyspace.StateRetryWaiting, r.now.Add(backoff(c.def, f.DeliverCount, jitter))
+		f.State, f.DueAt = consumerkey.StateRetryWaiting, r.now.Add(backoff(c.def, f.DeliverCount, jitter))
 		if !r.putActive(c, t, x.band, x.id, f, &old) {
 			return false
 		}

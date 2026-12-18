@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -222,10 +223,10 @@ func noHeaders() types.Value {
 
 // deadLetterReasonOf maps the value of _dead_letter_reason that an INSERT
 // INTO dead_letters() takes to the reason of the move to the DLQ.
-var deadLetterReasonOf = map[string]keyspace.DeadLetterReason{
-	"MAX_DELIVER": keyspace.DeadLetterMaxDeliver,
-	"MAX_DEFER":   keyspace.DeadLetterMaxDefer,
-	"TERM":        keyspace.DeadLetterTerm,
+var deadLetterReasonOf = map[string]consumerkey.DeadLetterReason{
+	"MAX_DELIVER": consumerkey.DeadLetterMaxDeliver,
+	"MAX_DEFER":   consumerkey.DeadLetterMaxDefer,
+	"TERM":        consumerkey.DeadLetterTerm,
 }
 
 // deadLetterEvent returns the insertion in the DLQ of the event of the
@@ -361,7 +362,7 @@ func deadLetterState(op *commitrequest.ConsumerInsertDLQ, system map[int]types.V
 	switch {
 	case op.DeliverCount == 0:
 		return dberr.New(reasons.InvalidValue, "the _deliver_count of the event is 0; an event in the DLQ was delivered at least once")
-	case op.Reason == keyspace.DeadLetterMaxDefer && op.DeferCount == 0:
+	case op.Reason == consumerkey.DeadLetterMaxDefer && op.DeferCount == 0:
 		return dberr.New(reasons.InvalidValue, "the _defer_count of the event is 0, and its _dead_letter_reason is MAX_DEFER; an event that moved to the DLQ at max_defer was deferred at least once")
 	}
 	return nil

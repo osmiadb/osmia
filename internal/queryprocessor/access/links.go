@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -660,7 +661,7 @@ func (s *linkSources) checkNoTableLink(tx Txn, acct *account.Statement, r remove
 		if err != nil {
 			return fmt.Errorf("the value of the link %q of the table %d: %w", in.Link.Name, def.ID, err)
 		}
-		span, err := keyspace.BitmapForwardValueSpan(def.ID, c.ix.ID, kt, keyspace.BitmapOf(kv))
+		span, err := tablekey.BitmapForwardValueSpan(def.ID, c.ix.ID, kt, tablekey.BitmapOf(kv))
 		if err != nil {
 			return err
 		}
@@ -690,7 +691,7 @@ func (s *linkSources) checkNoTableLink(tx Txn, acct *account.Statement, r remove
 		if !ok {
 			return fmt.Errorf("the link %q of the table %d has non-keyable column %q", in.Link.Name, def.ID, c.colName)
 		}
-		span, err := keyspace.BitmapForwardValueSpan(def.ID, c.ix.ID, kt, keyspace.BitmapOf(kv))
+		span, err := tablekey.BitmapForwardValueSpan(def.ID, c.ix.ID, kt, tablekey.BitmapOf(kv))
 		if err != nil {
 			return err
 		}
@@ -700,7 +701,7 @@ func (s *linkSources) checkNoTableLink(tx Txn, acct *account.Statement, r remove
 			if err := acct.Pass(len(key) + len(value)); err != nil {
 				return err
 			}
-			_, _, _, _, chunkID, err := keyspace.DecodeBitmapForwardKey(key, ids.TenantTypeID(def.TenantTypeID()), valKind)
+			_, _, _, _, chunkID, err := tablekey.DecodeBitmapForwardKey(key, ids.TenantTypeID(def.TenantTypeID()), valKind)
 			if err != nil {
 				return err
 			}
@@ -742,7 +743,7 @@ func (s *linkSources) checkNoTableLink(tx Txn, acct *account.Statement, r remove
 // column.
 func linkPrefixSpan(def *catalog.Table, kt keyspace.Tenant, r removedKey, in *catalog.TableIncoming) (keyspace.Span, error) {
 	prefix := def.LinkKeyPrefix(in.Link)
-	kvs := make([]keyspace.Value, len(prefix))
+	kvs := make([]tablekey.Value, len(prefix))
 	for i, li := range prefix {
 		v := r.tenant
 		if li >= 0 {
@@ -755,7 +756,7 @@ func linkPrefixSpan(def *catalog.Table, kt keyspace.Tenant, r removedKey, in *ca
 		}
 		kvs[i] = kv
 	}
-	return keyspace.TableRowValuesSpan(def.ID, kt, kvs)
+	return tablekey.TableRowValuesSpan(def.ID, kt, kvs)
 }
 
 // tableIncomingSource is a comparable catalog.ReadSource for an incoming table LINK

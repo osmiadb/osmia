@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
@@ -201,7 +202,7 @@ func TestABitmapUniqueLeafMatchesItsCondition(t *testing.T) {
 				checkReadOnce(t, fmt.Sprintf("%s (NOT %v)", c.name, not), m)
 			}
 			if not && !c.nullFalse {
-				all, err := keyspace.UniqueEntryValuesSpan(41, ids.ConstraintID(uq.ID), keyspace.NoTenant(), nil)
+				all, err := tablekey.UniqueEntryValuesSpan(41, ids.ConstraintID(uq.ID), keyspace.NoTenant(), nil)
 				if err != nil {
 					t.Fatal(err)
 				}

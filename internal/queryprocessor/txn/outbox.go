@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -43,7 +44,7 @@ func (t *Tx) EmitAsync(id catalog.ObjectID, objectType, name, schema, object str
 	src := KeyTenant(t.Tenant())
 	emit := outboxEmit(&op, 0)
 	size := commitrequest.OutboxEventSize(emit.Payload)
-	g := keyspace.OutboxGroup{Src: src, Dst: dst, Target: emit.Target}
+	g := outboxkey.OutboxGroup{Src: src, Dst: dst, Target: emit.Target}
 	//msgcheck:allow the kind and the name of the target name an object, which an error can hold
 	counted, err := t.checkOutbox(g, size, strings.ToLower(objectType)+" "+name)
 	if err != nil {
@@ -71,24 +72,24 @@ func (t *Tx) EmitAsync(id catalog.ObjectID, objectType, name, schema, object str
 // event of size bytes in the group g, whose target is the object target:
 // the bytes of the group and of its sender at the snapshot of t and of the
 // events of t. It returns the keys of the counts that the event counts in.
-func (t *Tx) checkOutbox(g keyspace.OutboxGroup, size uint64, target string) ([]string, error) {
-	groupKey, err := keyspace.OutboxGroupKey(g)
+func (t *Tx) checkOutbox(g outboxkey.OutboxGroup, size uint64, target string) ([]string, error) {
+	groupKey, err := outboxkey.OutboxGroupKey(g)
 	if err != nil {
 		return nil, err
 	}
-	senderKey, err := keyspace.OutboxSenderStatsKey(g.Src)
+	senderKey, err := outboxkey.OutboxSenderStatsKey(g.Src)
 	if err != nil {
 		return nil, err
 	}
 	groupBytes, err := t.heldOutbox(groupKey, func(v []byte) (uint64, error) {
-		m, err := keyspace.DecodeOutboxGroupMeta(v)
+		m, err := outboxkey.DecodeOutboxGroupMeta(v)
 		return m.PendingBytes, err
 	})
 	if err != nil {
 		return nil, err
 	}
 	senderBytes, err := t.heldOutbox(senderKey, func(v []byte) (uint64, error) {
-		s, err := keyspace.DecodeOutboxStats(v)
+		s, err := outboxkey.DecodeOutboxStats(v)
 		return s.Bytes, err
 	})
 	if err != nil {
@@ -133,17 +134,17 @@ func outboxFull(reason reasons.Error, msg string) error {
 // INTO, whose event the catalog version version built.
 func outboxEmit(op *streamOp, version logentry.LSN) commitrequest.OutboxEmit {
 	e := op.event
-	kind := keyspace.OutboxTargetStream
+	kind := outboxkey.OutboxTargetStream
 	if op.objectType == catalog.ObjectQueue {
-		kind = keyspace.OutboxTargetQueue
+		kind = outboxkey.OutboxTargetQueue
 	}
-	headers := make([]keyspace.OutboxHeader, len(e.Headers))
+	headers := make([]outboxkey.OutboxHeader, len(e.Headers))
 	for i, h := range e.Headers {
-		headers[i] = keyspace.OutboxHeader{Name: h.Name, Value: h.Value}
+		headers[i] = outboxkey.OutboxHeader{Name: h.Name, Value: h.Value}
 	}
 	return commitrequest.OutboxEmit{
 		Dst: op.dst, Target: op.stream, TargetKind: kind, TargetSchema: op.schema, TargetName: op.object,
-		Payload: keyspace.OutboxPayload{
+		Payload: outboxkey.OutboxPayload{
 			EventID: e.EventID, CatalogVersion: ids.CatalogVersion(version), OrderingKey: orderingKeyOf(e),
 			Headers: headers, Columns: e.Payload, CausedBy: e.CausedBy,
 		},

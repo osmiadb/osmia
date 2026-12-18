@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -22,18 +23,18 @@ import (
 // parts is another receipt.
 func TestATransactionNamesEachReceiptOnce(t *testing.T) {
 	tx := New(newSnapshot(7), &counter{}, request(t))
-	delivery := keyspace.Receipt{Kind: keyspace.ReceiptDelivery, ObjectID: 9, EventID: [16]byte{1}, SeekEpoch: 2, Token: 5, Tenant: keyspace.ForTenant(typestest.TenantTypeID, "acme")}
+	delivery := streamkey.Receipt{Kind: streamkey.ReceiptDelivery, ObjectID: 9, EventID: [16]byte{1}, SeekEpoch: 2, Token: 5, Tenant: keyspace.ForTenant(typestest.TenantTypeID, "acme")}
 	scheduled := delivery
-	scheduled.Kind, scheduled.SeekEpoch = keyspace.ReceiptScheduled, 0
+	scheduled.Kind, scheduled.SeekEpoch = streamkey.ReceiptScheduled, 0
 	token, epoch := delivery, delivery
 	token.Token++
 	epoch.SeekEpoch++
-	for _, r := range []keyspace.Receipt{delivery, scheduled, token, epoch} {
+	for _, r := range []streamkey.Receipt{delivery, scheduled, token, epoch} {
 		if err := tx.NameReceipt(r); err != nil {
 			t.Fatalf("the first name of the receipt %+v = %v", r, err)
 		}
 	}
-	for _, r := range []keyspace.Receipt{delivery, scheduled} {
+	for _, r := range []streamkey.Receipt{delivery, scheduled} {
 		wantReason(t, "a second name of a receipt", tx.NameReceipt(r), reasons.InvalidRequest)
 	}
 	if len(tx.receipts) != 4 {
@@ -46,7 +47,7 @@ func TestATransactionNamesEachReceiptOnce(t *testing.T) {
 func TestTheSettlementsOfATransaction(t *testing.T) {
 	tx := New(newSnapshot(7), &counter{}, request(t))
 	ack := commitrequest.ConsumerSettle{Stream: 3, Consumer: 9, Tenant: keyspace.ForTenant(ids.TenantTypeID(typestest.TenantTypeID), "acme"), EventID: [16]byte{1}, SeekEpoch: 2, Token: 5, Action: commitrequest.SettleAck}
-	cancel := keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: 3, EventID: [16]byte{1}, Token: 5, Tenant: keyspace.ForTenant(typestest.TenantTypeID, "acme")}
+	cancel := streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: 3, EventID: [16]byte{1}, Token: 5, Tenant: keyspace.ForTenant(typestest.TenantTypeID, "acme")}
 	if _, err := tx.Emit(3, catalog.ObjectStream, "public.s", logentry.StreamEvent{}, commitrequest.Schedule{}, 10); err != nil {
 		t.Fatal(err)
 	}

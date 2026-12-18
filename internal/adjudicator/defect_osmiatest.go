@@ -4,7 +4,7 @@ package adjudicator
 
 import (
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 )
 
 // The breaks of the defect switches that take more than one line. The caller
@@ -14,12 +14,12 @@ import (
 // delivery in the band in the Stream, as a SEEK with defectSeekKeepsReceipts
 // does: the events in process keep their state and their deadlines.
 func (r *streamRun) forgetQueue(c *runConsumer, t *runCTenant) bool {
-	span, err := keyspace.ConsumerPendingSpan(c.id, t.tenant, keyspace.BandInStream)
+	span, err := consumerkey.ConsumerPendingSpan(c.id, t.tenant, consumerkey.BandInStream)
 	if err != nil {
 		r.err = err
 		return false
 	}
-	t.pending(keyspace.BandInStream).Truncate()
+	t.pending(consumerkey.BandInStream).Truncate()
 	t.scans[pendingWindow] = nil
 	r.kv.clearRange(span)
 	t.stats.InStream.PendingCount, t.stats.InStream.OldestPendingAt = 0, 0
@@ -33,7 +33,7 @@ func (r *streamRun) forgetQueue(c *runConsumer, t *runCTenant) bool {
 // kept the state of the events in process, so the backfill does not give
 // them again. ok is false when the run does not have the state of the event.
 func (r *streamRun) keptInProcess(c *runConsumer, t *runCTenant, id [16]byte) (held, ok bool, err error) {
-	inflight, err := keyspace.ConsumerInflightKey(c.id, t.tenant, id)
+	inflight, err := consumerkey.ConsumerInflightKey(c.id, t.tenant, id)
 	if err != nil {
 		return false, false, err
 	}
@@ -45,8 +45,8 @@ func (r *streamRun) keptInProcess(c *runConsumer, t *runCTenant, id [16]byte) (h
 // band b with the record f, wait for a redelivery that is due at once, in
 // place of the ACK that ends its delivery, with defectRedeliversAcked. old
 // is the record before the settlement.
-func (r *streamRun) redeliverAcked(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand, id [16]byte, f keyspace.ConsumerInflight, old *keyspace.ConsumerInflight) {
-	f.State, f.DueAt = keyspace.StateRetryWaiting, r.now
+func (r *streamRun) redeliverAcked(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, f consumerkey.ConsumerInflight, old *consumerkey.ConsumerInflight) {
+	f.State, f.DueAt = consumerkey.StateRetryWaiting, r.now
 	r.putActive(c, t, b, id, f, old)
 	c.notify = true
 }

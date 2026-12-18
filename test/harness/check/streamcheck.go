@@ -16,6 +16,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -221,7 +223,7 @@ type committedEvent struct {
 	// entry, or -1. sched is the value of that key.
 	schedAt, unschedAt logentry.LSN
 	unschedBy          int
-	sched              keyspace.StreamScheduled
+	sched              streamkey.StreamScheduled
 	// canceledAt is the LSN of the committed entry of a CANCEL of the event,
 	// or 0, and canceledBy the operation of its batch.
 	canceledAt logentry.LSN
@@ -1045,13 +1047,13 @@ func (c *TxChecker) putEventKey(lsn logentry.LSN, i int, shard ids.ShardID, m lo
 	if !ok || k != keys.StreamEvent {
 		return nil
 	}
-	stream, _, seq, err := keyspace.DecodeStreamBySeqKey(m.Key)
+	stream, _, seq, err := streamkey.DecodeStreamBySeqKey(m.Key)
 	if err != nil {
 		// Another key of the kind: of another index, or of the counts.
 		c.putSchedKey(lsn, i, shard, m, touched, names)
 		return nil
 	}
-	v, err := keyspace.DecodeStreamBySeqValue(m.Value)
+	v, err := streamkey.DecodeStreamBySeqValue(m.Value)
 	if err != nil {
 		c.add("TX-2", "the committed entry at LSN %d writes the key %x of the index by sequence number with a value that does not decode: %v", lsn, m.Key, err)
 		return nil
@@ -1125,7 +1127,7 @@ func deliveredIDs(ch *entryChanges) (map[[16]byte]bool, error) {
 		if !ok || !bytes.HasPrefix(put.Key, keys.InboxDedup.Tag()) {
 			continue
 		}
-		k, err := keyspace.DecodeInboxDedupKey(put.Key)
+		k, err := outboxkey.DecodeInboxDedupKey(put.Key)
 		if err != nil {
 			return nil, err
 		}

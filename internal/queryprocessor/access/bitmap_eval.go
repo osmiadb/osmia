@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
@@ -214,7 +215,7 @@ func (ev *bitmapEvaluator) specOf(indexID uint32) (bitmapIndexSpec, error) {
 	return s, nil
 }
 
-func (ev *bitmapEvaluator) valueKind(spec bitmapIndexSpec) (keyspace.ValueKind, error) {
+func (ev *bitmapEvaluator) valueKind(spec bitmapIndexSpec) (tablekey.ValueKind, error) {
 	typ := spec.colType
 	if spec.isArray {
 		typ = typ.Elem()
@@ -227,7 +228,7 @@ func (ev *bitmapEvaluator) valueKind(spec bitmapIndexSpec) (keyspace.ValueKind, 
 }
 
 func (ev *bitmapEvaluator) getLiveRows(src catalog.ReadSource) (*trackedBitmap, error) {
-	span, err := keyspace.RowIdMapSpan(ev.t.Def.ID, ev.kt.Scope())
+	span, err := tablekey.RowIdMapSpan(ev.t.Def.ID, ev.kt.Scope())
 	if err != nil {
 		return nil, err
 	}
@@ -245,7 +246,7 @@ func (ev *bitmapEvaluator) getLiveRows(src catalog.ReadSource) (*trackedBitmap, 
 		if err := ev.acct.Pass(n); err != nil {
 			return err
 		}
-		_, _, rowID, err := keyspace.DecodeRowIdMapKey(key, ids.TenantTypeID(ev.t.Def.TenantTypeID()))
+		_, _, rowID, err := tablekey.DecodeRowIdMapKey(key, ids.TenantTypeID(ev.t.Def.TenantTypeID()))
 		if err != nil {
 			return err
 		}
@@ -261,7 +262,7 @@ func (ev *bitmapEvaluator) getLiveRows(src catalog.ReadSource) (*trackedBitmap, 
 }
 
 func (ev *bitmapEvaluator) getNullRows(spec bitmapIndexSpec, src catalog.ReadSource) (*trackedBitmap, error) {
-	span, err := keyspace.BitmapForwardValueSpan(ev.t.Def.ID, spec.id, ev.kt, keyspace.BitmapNull())
+	span, err := tablekey.BitmapForwardValueSpan(ev.t.Def.ID, spec.id, ev.kt, tablekey.BitmapNull())
 	if err != nil {
 		return nil, err
 	}
@@ -291,7 +292,7 @@ func (ev *bitmapEvaluator) scanForwardSpanInto(spec bitmapIndexSpec, src catalog
 		if err := ev.acct.Pass(n); err != nil {
 			return err
 		}
-		_, _, _, _, chunkID, err := keyspace.DecodeBitmapForwardKey(key, ids.TenantTypeID(ev.t.Def.TenantTypeID()), valKind)
+		_, _, _, _, chunkID, err := tablekey.DecodeBitmapForwardKey(key, ids.TenantTypeID(ev.t.Def.TenantTypeID()), valKind)
 		if err != nil {
 			return err
 		}
@@ -306,7 +307,7 @@ func (ev *bitmapEvaluator) scanForwardSpanInto(spec bitmapIndexSpec, src catalog
 // within [nonNull.Start, nonNull.End) not covered by covered (which must be
 // sorted and non-overlapping sub-spans of nonNull).
 func (ev *bitmapEvaluator) recordComplementaryNonNullSpans(spec bitmapIndexSpec, src catalog.ReadSource, covered []keyspace.Span) error {
-	nonNull, err := keyspace.BitmapForwardRangeSpan(ev.t.Def.ID, spec.id, ev.kt, nil, nil)
+	nonNull, err := tablekey.BitmapForwardRangeSpan(ev.t.Def.ID, spec.id, ev.kt, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -587,7 +588,7 @@ func (ev *bitmapEvaluator) narrowReverse(bm *bitmap.RoaringBitmap, wide []*Bitma
 		return false, nil
 	}
 	if n := bm.Cardinality(); n > SmallCandidateLimit() {
-		key, err := keyspace.RowIdCounterKey(ev.t.Def.ID, ev.kt)
+		key, err := tablekey.RowIdCounterKey(ev.t.Def.ID, ev.kt)
 		if err != nil {
 			return false, err
 		}
@@ -604,7 +605,7 @@ func (ev *bitmapEvaluator) narrowReverse(bm *bitmap.RoaringBitmap, wide []*Bitma
 	enc.RunOptimize()
 	var size int64
 	for _, e := range wide {
-		prefix, err := keyspace.BitmapReversePrefix(ev.t.Def.ID, ids.IndexID(e.IndexID), ev.kt)
+		prefix, err := tablekey.BitmapReversePrefix(ev.t.Def.ID, ids.IndexID(e.IndexID), ev.kt)
 		if err != nil {
 			return false, err
 		}
@@ -632,7 +633,7 @@ func (ev *bitmapEvaluator) narrowByReverse(acc *trackedBitmap, e *BitmapExpr) (e
 		acc.bm = bitmap.NewRoaring()
 		return acc.sync()
 	}
-	prefix, err := keyspace.IndexEntryPrefix(ev.t.Def.ID, spec.id, ev.kt)
+	prefix, err := tablekey.IndexEntryPrefix(ev.t.Def.ID, spec.id, ev.kt)
 	if err != nil {
 		return err
 	}
@@ -765,7 +766,7 @@ func (ev *bitmapEvaluator) evalEq(e *BitmapExpr, needTrue, needFalse bool) (bitm
 	if err != nil {
 		return bitmapEvalPair{}, err
 	}
-	span, err := keyspace.BitmapForwardValueSpan(ev.t.Def.ID, spec.id, ev.kt, keyspace.BitmapOf(kv))
+	span, err := tablekey.BitmapForwardValueSpan(ev.t.Def.ID, spec.id, ev.kt, tablekey.BitmapOf(kv))
 	if err != nil {
 		return bitmapEvalPair{}, err
 	}
@@ -803,7 +804,7 @@ func (ev *bitmapEvaluator) sortedDistinctValueSpans(spec bitmapIndexSpec, valTyp
 		if err != nil {
 			return nil, false, false, err
 		}
-		sp, err := keyspace.BitmapForwardValueSpan(ev.t.Def.ID, spec.id, ev.kt, keyspace.BitmapOf(kv))
+		sp, err := tablekey.BitmapForwardValueSpan(ev.t.Def.ID, spec.id, ev.kt, tablekey.BitmapOf(kv))
 		if err != nil {
 			return nil, false, false, err
 		}
@@ -971,14 +972,14 @@ func (ev *bitmapEvaluator) rangeSpan(spec bitmapIndexSpec, e *BitmapExpr) (span 
 	if !okLo || !okHi {
 		return keyspace.Span{}, true, nil
 	}
-	toEntryBounds := func(bs []scanplan.Bound[types.Value]) ([]keyspace.EntryBound, error) {
-		out := make([]keyspace.EntryBound, len(bs))
+	toEntryBounds := func(bs []scanplan.Bound[types.Value]) ([]tablekey.EntryBound, error) {
+		out := make([]tablekey.EntryBound, len(bs))
 		for i, b := range bs {
 			kv, err := keyValue(spec.colType, b.Value)
 			if err != nil {
 				return nil, err
 			}
-			out[i] = keyspace.EntryBound{Value: kv, Inclusive: b.Inclusive}
+			out[i] = tablekey.EntryBound{Value: kv, Inclusive: b.Inclusive}
 		}
 		return out, nil
 	}
@@ -990,7 +991,7 @@ func (ev *bitmapEvaluator) rangeSpan(spec bitmapIndexSpec, e *BitmapExpr) (span 
 	if err != nil {
 		return keyspace.Span{}, false, err
 	}
-	span, err = keyspace.BitmapForwardRangeSpan(ev.t.Def.ID, spec.id, ev.kt, loEB, hiEB)
+	span, err = tablekey.BitmapForwardRangeSpan(ev.t.Def.ID, spec.id, ev.kt, loEB, hiEB)
 	if err != nil {
 		return keyspace.Span{}, false, err
 	}
@@ -1101,7 +1102,7 @@ func (ev *bitmapEvaluator) evalHas(e *BitmapExpr, needTrue, needFalse bool) (bit
 	if err != nil {
 		return bitmapEvalPair{}, err
 	}
-	span, err := keyspace.BitmapForwardValueSpan(ev.t.Def.ID, spec.id, ev.kt, keyspace.BitmapOf(kv))
+	span, err := tablekey.BitmapForwardValueSpan(ev.t.Def.ID, spec.id, ev.kt, tablekey.BitmapOf(kv))
 	if err != nil {
 		return bitmapEvalPair{}, err
 	}
@@ -1279,7 +1280,7 @@ func (ev *bitmapEvaluator) evalPK(e *BitmapExpr, needTrue, needFalse bool) (bitm
 			if e.KeyUnknown {
 				p.falseBM = newTrackedBitmap(ev.scope)
 			} else {
-				fullSpan, err := keyspace.TableRowSpan(ev.t.Def.ID, ev.kt.Scope())
+				fullSpan, err := tablekey.TableRowSpan(ev.t.Def.ID, ev.kt.Scope())
 				if err != nil {
 					p.trueBM.release()
 					return bitmapEvalPair{}, err
@@ -1368,7 +1369,7 @@ func (ev *bitmapEvaluator) evalPK(e *BitmapExpr, needTrue, needFalse bool) (bitm
 }
 
 func (ev *bitmapEvaluator) recordComplementaryTableRowSpans(src catalog.ReadSource, covered []keyspace.Span) error {
-	full, err := keyspace.TableRowSpan(ev.t.Def.ID, ev.kt.Scope())
+	full, err := tablekey.TableRowSpan(ev.t.Def.ID, ev.kt.Scope())
 	if err != nil {
 		return err
 	}

@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -361,7 +362,7 @@ func (c *TxChecker) checkRowIDs(lsn logentry.LSN, ch *entryChanges) {
 			c.add("TX-2", "the committed entry at LSN %d writes row_id_counter %x for table %d, which has no row IDs", lsn, ctrKey, id)
 			continue
 		}
-		if _, _, err := keyspace.DecodeRowIdCounterKey([]byte(ctrKey), ids.TenantTypeID(t.TenantTypeID())); err != nil {
+		if _, _, err := tablekey.DecodeRowIdCounterKey([]byte(ctrKey), ids.TenantTypeID(t.TenantTypeID())); err != nil {
 			c.add("TX-2", "the committed entry at LSN %d writes malformed row_id_counter key %x for table %d: %v", lsn, ctrKey, id, err)
 			continue
 		}
@@ -378,11 +379,11 @@ func (c *TxChecker) checkRowIDs(lsn logentry.LSN, ch *entryChanges) {
 	}
 
 	rowCtrKey := func(t *catalog.Table, rawKey []byte) (string, bool) {
-		_, kt, _, err := keyspace.DecodeTableRowPrefix(rawKey, ids.TenantTypeID(t.TenantTypeID()))
+		_, kt, _, err := tablekey.DecodeTableRowPrefix(rawKey, ids.TenantTypeID(t.TenantTypeID()))
 		if err != nil {
 			return "", false
 		}
-		ck, err := keyspace.RowIdCounterKey(t.ID, kt)
+		ck, err := tablekey.RowIdCounterKey(t.ID, kt)
 		if err != nil {
 			return "", false
 		}
@@ -445,11 +446,11 @@ func (c *TxChecker) checkRowIDs(lsn logentry.LSN, ch *entryChanges) {
 			c.add("TX-5", "the committed entry at LSN %d writes row %x of table %d, which has row IDs, without an internal row_id", lsn, rawKey, t.ID)
 			continue
 		}
-		_, kt, _, kerr := keyspace.DecodeTableRowPrefix([]byte(rawKey), ids.TenantTypeID(t.TenantTypeID()))
+		_, kt, _, kerr := tablekey.DecodeTableRowPrefix([]byte(rawKey), ids.TenantTypeID(t.TenantTypeID()))
 		if kerr != nil {
 			continue
 		}
-		ckBytes, cerr := keyspace.RowIdCounterKey(t.ID, kt)
+		ckBytes, cerr := tablekey.RowIdCounterKey(t.ID, kt)
 		if cerr != nil {
 			continue
 		}
@@ -457,7 +458,7 @@ func (c *TxChecker) checkRowIDs(lsn logentry.LSN, ch *entryChanges) {
 		wipedByRange := wiped([]byte(rawKey))
 		if !wipedByRange {
 			if old, existed := c.model.rows[t.ID][rawKey]; existed && old.rowID != 0 && old.rowID != r.rowID {
-				oldMapKey, merr := keyspace.RowIdMapKey(t.ID, kt, ids.RowID(old.rowID))
+				oldMapKey, merr := tablekey.RowIdMapKey(t.ID, kt, ids.RowID(old.rowID))
 				oldMapWritten, oldMapPresent := ch.entries[string(oldMapKey)]
 				oldDeleted := merr == nil && oldMapPresent && !oldMapWritten
 				oldMoved := storedRowIDs[preservedKey{ctrKey: ck, rowID: old.rowID}] > 0
@@ -503,7 +504,7 @@ func (c *TxChecker) checkRowIDs(lsn logentry.LSN, ch *entryChanges) {
 		if ch.entries[key] || !bytes.HasPrefix([]byte(key), keys.RowIdMap.Tag()) {
 			continue
 		}
-		tid, _, _, err := keyspace.DecodeRowIdMapPrefix([]byte(key), 0)
+		tid, _, _, err := tablekey.DecodeRowIdMapPrefix([]byte(key), 0)
 		if err != nil {
 			continue
 		}
@@ -511,11 +512,11 @@ func (c *TxChecker) checkRowIDs(lsn logentry.LSN, ch *entryChanges) {
 		if t == nil || !catalog.HasRowIDs(t) {
 			continue
 		}
-		_, kt, rid, err := keyspace.DecodeRowIdMapKey([]byte(key), ids.TenantTypeID(t.TenantTypeID()))
+		_, kt, rid, err := tablekey.DecodeRowIdMapKey([]byte(key), ids.TenantTypeID(t.TenantTypeID()))
 		if err != nil || rid == 0 {
 			continue
 		}
-		ckBytes, err := keyspace.RowIdCounterKey(t.ID, kt)
+		ckBytes, err := tablekey.RowIdCounterKey(t.ID, kt)
 		if err != nil {
 			continue
 		}
@@ -794,7 +795,7 @@ func (c *TxChecker) checkAutoIncrementRows(i int, op history.Op, done []int, t *
 	scope := map[string]string{}
 	if cross {
 		for key := range c.counterLog {
-			tid, cid, kt, err := keyspace.DecodeAutoIncrementKey([]byte(key), ids.TenantTypeID(t.TenantTypeID()))
+			tid, cid, kt, err := tablekey.DecodeAutoIncrementKey([]byte(key), ids.TenantTypeID(t.TenantTypeID()))
 			if err != nil || tid != ids.ObjectID(uint64(t.ID)) || cid != ids.ColumnID(uint64(t.Columns[pos].ID)) {
 				continue
 			}

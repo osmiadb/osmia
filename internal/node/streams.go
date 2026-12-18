@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
@@ -261,25 +262,25 @@ type streamTimes struct {
 // first key of each of its indexes of the tenants.
 func readStreamTimes(v *statemachine.View, id ids.ObjectID) (streamTimes, error) {
 	var st streamTimes
-	key, _, found, err := firstKey(v, keyspace.StreamShardAgeSpan(id))
+	key, _, found, err := firstKey(v, streamkey.StreamShardAgeSpan(id))
 	if err == nil && found {
-		_, st.oldest, _, err = keyspace.DecodeStreamShardAgeKey(key)
+		_, st.oldest, _, err = streamkey.DecodeStreamShardAgeKey(key)
 		st.hasOldest = err == nil
 	}
 	if err != nil {
 		return streamTimes{}, err
 	}
-	key, _, found, err = firstKey(v, keyspace.StreamShardSchedSpan(id))
+	key, _, found, err = firstKey(v, streamkey.StreamShardSchedSpan(id))
 	if err == nil && found {
-		_, st.next, _, err = keyspace.DecodeStreamShardSchedKey(key)
+		_, st.next, _, err = streamkey.DecodeStreamShardSchedKey(key)
 		st.hasNext = err == nil
 	}
 	if err != nil {
 		return streamTimes{}, err
 	}
-	key, _, found, err = firstKey(v, keyspace.StreamShardMinPosSpan(id))
+	key, _, found, err = firstKey(v, streamkey.StreamShardMinPosSpan(id))
 	if err == nil && found {
-		_, st.minPos, _, err = keyspace.DecodeStreamShardMinPosKey(key)
+		_, st.minPos, _, err = streamkey.DecodeStreamShardMinPosKey(key)
 		st.hasMinPos = err == nil
 	}
 	if err != nil {
@@ -688,7 +689,7 @@ func (n *Node) retire(ctx context.Context, sh *shardUnit, v *statemachine.View, 
 	}
 	ans, err := adj.Commit(ctx, commitrequest.Request{
 		Snapshot:           v.LSN(),
-		Writes:             []commitrequest.Range{commitrequest.Point(keyspace.StreamEndKey(d.Stream))},
+		Writes:             []commitrequest.Range{commitrequest.Point(streamkey.StreamEndKey(d.Stream))},
 		Mutations:          []logentry.Mutation{d},
 		BaseCatalogVersion: ids.CatalogVersion(v.CatalogVersion()),
 	})
@@ -757,19 +758,19 @@ func (e expiringViews) View() (queryprocessor.View, error) {
 
 // shardStats returns the counts of the events of the stream id on the shard
 // of the state v.
-func shardStats(v *statemachine.View, id ids.ObjectID) (keyspace.StreamShardStats, error) {
-	raw, found, err := v.Get(keyspace.StreamShardStatsKey(id))
+func shardStats(v *statemachine.View, id ids.ObjectID) (streamkey.StreamShardStats, error) {
+	raw, found, err := v.Get(streamkey.StreamShardStatsKey(id))
 	if err != nil || !found {
-		return keyspace.StreamShardStats{}, err
+		return streamkey.StreamShardStats{}, err
 	}
-	return keyspace.DecodeStreamShardStats(raw)
+	return streamkey.DecodeStreamShardStats(raw)
 }
 
 // streamDropMutations returns the mutations that delete the stream id from a
 // Data Shard: the keys of its events and of its counts, and its positions in
 // the Stream layer.
 func streamDropMutations(id catalog.ObjectID) []logentry.Mutation {
-	events, meta := keyspace.StreamEventGroupSpan(id), keyspace.StreamMetaGroupSpan(id)
+	events, meta := streamkey.StreamEventGroupSpan(id), streamkey.StreamMetaGroupSpan(id)
 	return []logentry.Mutation{
 		logentry.TableDeleteRange{Lower: events.Start, Upper: events.End},
 		logentry.TableDeleteRange{Lower: meta.Start, Upper: meta.End},

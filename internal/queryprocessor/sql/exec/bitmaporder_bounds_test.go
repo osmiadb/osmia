@@ -9,6 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
@@ -69,7 +70,7 @@ func statusTableOf(t *testing.T, n int, used uint64, status func(id int64) int64
 			t.Fatal(err)
 		}
 	}
-	key, err := keyspace.RowIdCounterKey(tbl.ID, keyspace.NoTenant())
+	key, err := tablekey.RowIdCounterKey(tbl.ID, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}

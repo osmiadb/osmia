@@ -9,6 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -51,19 +52,19 @@ func TestTheSpansOfATableHoldOnlyTheKeysOfThatTable(t *testing.T) {
 			tableKeys[0] = append(tableKeys[0], key)
 		}
 		for _, sub := range []uint64{1, 0xff} {
-			index, err := keyspace.IndexEntryPrefix(b, ids.IndexID(sub), keyspace.NoTenant())
+			index, err := tablekey.IndexEntryPrefix(b, ids.IndexID(sub), keyspace.NoTenant())
 			if err != nil {
 				t.Fatalf("IndexEntryPrefix: %v", err)
 			}
-			unique, err := keyspace.UniqueEntryPrefix(b, ids.ConstraintID(sub), keyspace.NoTenant())
+			unique, err := tablekey.UniqueEntryPrefix(b, ids.ConstraintID(sub), keyspace.NoTenant())
 			if err != nil {
 				t.Fatalf("UniqueEntryPrefix: %v", err)
 			}
-			rowIDMap, err := keyspace.RowIdMapKey(b, keyspace.NoTenant(), ids.RowID(sub))
+			rowIDMap, err := tablekey.RowIdMapKey(b, keyspace.NoTenant(), ids.RowID(sub))
 			if err != nil {
 				t.Fatalf("RowIdMapKey: %v", err)
 			}
-			counter, err := keyspace.AutoIncrementKey(b, ids.ColumnID(sub), keyspace.NoTenant())
+			counter, err := tablekey.AutoIncrementKey(b, ids.ColumnID(sub), keyspace.NoTenant())
 			if err != nil {
 				t.Fatalf("AutoIncrementKey: %v", err)
 			}
@@ -72,7 +73,7 @@ func TestTheSpansOfATableHoldOnlyTheKeysOfThatTable(t *testing.T) {
 			tableKeys[3] = append(tableKeys[3], rowIDMap)
 			tableKeys[4] = append(tableKeys[4], counter)
 		}
-		rowIDCounter, err := keyspace.RowIdCounterKey(b, keyspace.NoTenant())
+		rowIDCounter, err := tablekey.RowIdCounterKey(b, keyspace.NoTenant())
 		if err != nil {
 			t.Fatalf("RowIdCounterKey: %v", err)
 		}
@@ -184,17 +185,17 @@ func TestTheDeletesOfATenantHoldTheEntriesOfItsRows(t *testing.T) {
 	rowIDCounters := map[string][]byte{}
 	rowIDMaps := map[string][]byte{}
 	for _, tn := range []string{"t1", "t2"} {
-		key, err := keyspace.AutoIncrementKey(9, 1, keyspace.ForTenant(typestest.TenantTypeID, tn))
+		key, err := tablekey.AutoIncrementKey(9, 1, keyspace.ForTenant(typestest.TenantTypeID, tn))
 		if err != nil {
 			t.Fatal(err)
 		}
 		counters[tn] = key
-		rc, err := keyspace.RowIdCounterKey(9, keyspace.ForTenant(typestest.TenantTypeID, tn))
+		rc, err := tablekey.RowIdCounterKey(9, keyspace.ForTenant(typestest.TenantTypeID, tn))
 		if err != nil {
 			t.Fatal(err)
 		}
 		rowIDCounters[tn] = rc
-		rm, err := keyspace.RowIdMapKey(9, keyspace.ForTenant(typestest.TenantTypeID, tn), 1)
+		rm, err := tablekey.RowIdMapKey(9, keyspace.ForTenant(typestest.TenantTypeID, tn), 1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -213,9 +214,9 @@ func TestTheDeletesOfATenantHoldTheEntriesOfItsRows(t *testing.T) {
 		}
 		entries := 0
 		for _, k := range entryKeysIn(&m.memTxn, tbl) {
-			_, _, kt, _, err := keyspace.DecodeIndexEntryPrefix([]byte(k), typestest.TenantTypeID)
+			_, _, kt, _, err := tablekey.DecodeIndexEntryPrefix([]byte(k), typestest.TenantTypeID)
 			if err != nil {
-				_, _, kt, _, err = keyspace.DecodeUniqueEntryPrefix([]byte(k), typestest.TenantTypeID)
+				_, _, kt, _, err = tablekey.DecodeUniqueEntryPrefix([]byte(k), typestest.TenantTypeID)
 			}
 			if err != nil {
 				t.Fatal(err)

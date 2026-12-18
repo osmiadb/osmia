@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
@@ -506,8 +507,8 @@ func (b *batchRun) deleteRanges(spans []keyspace.Span, covers func(ref rowRef, r
 			}
 		}
 		for tid := range b.newRowIDsInit {
-			if span.Contains(keyspace.RowIdMapGroupSpan(tid).Start) ||
-				keyspace.RowIdMapGroupSpan(tid).Contains(span.Start) {
+			if span.Contains(tablekey.RowIdMapGroupSpan(tid).Start) ||
+				tablekey.RowIdMapGroupSpan(tid).Contains(span.Start) {
 				delete(b.newRowIDsInit, tid)
 				for tk := range b.newRowIDs {
 					if tk.table == tid {
@@ -534,10 +535,10 @@ func truncateSpans(t *catalog.Table, tn string) ([]keyspace.Span, error) {
 	if tn == "" || !t.HasTenant() {
 		id := t.ID
 		return []keyspace.Span{
-			keyspace.TableRowGroupSpan(id),
-			keyspace.IndexEntryGroupSpan(id),
-			keyspace.UniqueEntryGroupSpan(id),
-			keyspace.RowIdMapGroupSpan(id),
+			tablekey.TableRowGroupSpan(id),
+			tablekey.IndexEntryGroupSpan(id),
+			tablekey.UniqueEntryGroupSpan(id),
+			tablekey.RowIdMapGroupSpan(id),
 		}, nil
 	}
 	return TenantSpans(t, tn)
@@ -549,26 +550,26 @@ func truncateSpans(t *catalog.Table, tn string) ([]keyspace.Span, error) {
 // the links, and of the row ID map.
 func TenantSpans(t *catalog.Table, tn string) ([]keyspace.Span, error) {
 	scope := sqlmodel.TenantKeyspace(tn).Scope()
-	rows, err := keyspace.TableRowSpan(t.ID, scope)
+	rows, err := tablekey.TableRowSpan(t.ID, scope)
 	if err != nil {
 		return nil, err
 	}
 	spans := []keyspace.Span{rows}
 	for _, ix := range t.Indexes {
-		s, err := keyspace.IndexEntrySpan(t.ID, ix.ID, scope)
+		s, err := tablekey.IndexEntrySpan(t.ID, ix.ID, scope)
 		if err != nil {
 			return nil, err
 		}
 		spans = append(spans, s)
 	}
 	for _, u := range t.Uniques {
-		s, err := keyspace.UniqueEntrySpan(t.ID, u.ID, scope)
+		s, err := tablekey.UniqueEntrySpan(t.ID, u.ID, scope)
 		if err != nil {
 			return nil, err
 		}
 		spans = append(spans, s)
 	}
-	rowIDMap, err := keyspace.RowIdMapSpan(t.ID, scope)
+	rowIDMap, err := tablekey.RowIdMapSpan(t.ID, scope)
 	if err != nil {
 		return nil, err
 	}
@@ -604,13 +605,13 @@ func (b *batchRun) purgeSpans(tn string) ([]keyspace.Span, error) {
 			if !c.AutoIncrement {
 				continue
 			}
-			counters, err := keyspace.AutoIncrementSpan(id, c.ID, scope)
+			counters, err := tablekey.AutoIncrementSpan(id, c.ID, scope)
 			if err != nil {
 				return nil, err
 			}
 			spans = append(spans, counters)
 		}
-		rowIDCounter, err := keyspace.RowIdCounterSpan(id, scope)
+		rowIDCounter, err := tablekey.RowIdCounterSpan(id, scope)
 		if err != nil {
 			return nil, err
 		}

@@ -10,7 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 )
 
 // The checks of the pauses of the Consumers and the Queues run on the record
@@ -344,7 +344,7 @@ func describeGroupStreams(g pauseGroup) string {
 // batch whose committed entry appended the event of the delivery of
 // receipt, and false when the checks do not know that batch.
 func (c *TxChecker) emitterOf(receipt string) (start, end int, ok bool) {
-	r, err := keyspace.DecodeReceipt(receipt)
+	r, err := streamkey.DecodeReceipt(receipt)
 	if err != nil {
 		return 0, 0, false
 	}

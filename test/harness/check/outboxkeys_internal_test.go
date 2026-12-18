@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
@@ -16,7 +17,7 @@ import (
 // not make them.
 func TestTheKeysOfTheOutboxAreChangesOfTheOutbox(t *testing.T) {
 	a := keyspace.ForTenant(7, "a")
-	g := keyspace.OutboxGroup{Src: a, Dst: keyspace.NoTenant(), Target: 9}
+	g := outboxkey.OutboxGroup{Src: a, Dst: keyspace.NoTenant(), Target: 9}
 	must := func(k []byte, err error) []byte {
 		t.Helper()
 		if err != nil {
@@ -24,15 +25,15 @@ func TestTheKeysOfTheOutboxAreChangesOfTheOutbox(t *testing.T) {
 		}
 		return k
 	}
-	payloads := keyspace.OutboxPayloadGroupSpan(5)
-	retired := keyspace.RetiredDedupGroupSpan(5)
+	payloads := outboxkey.OutboxPayloadGroupSpan(5)
+	retired := outboxkey.RetiredDedupGroupSpan(5)
 	muts := []logentry.Mutation{
-		logentry.TablePut{Key: must(keyspace.OutboxEntryKey(g, keyspace.OutboxPos{SourceLSN: 1})), Value: []byte("e")},
-		logentry.TablePut{Key: must(keyspace.OutboxPayloadKey(5, g, keyspace.OutboxPos{SourceLSN: 1})), Value: []byte("p")},
-		logentry.TablePut{Key: keyspace.OutboxShardStatsKey(), Value: []byte("s")},
-		logentry.TablePut{Key: must(keyspace.InboxDedupEventKey(a, [16]byte{1})), Value: []byte("i")},
-		logentry.TableDelete{Key: must(keyspace.OutboxGroupKey(g))},
-		logentry.TableDelete{Key: must(keyspace.RetiredDedupKey(5, a, [16]byte{1}))},
+		logentry.TablePut{Key: must(outboxkey.OutboxEntryKey(g, outboxkey.OutboxPos{SourceLSN: 1})), Value: []byte("e")},
+		logentry.TablePut{Key: must(outboxkey.OutboxPayloadKey(5, g, outboxkey.OutboxPos{SourceLSN: 1})), Value: []byte("p")},
+		logentry.TablePut{Key: outboxkey.OutboxShardStatsKey(), Value: []byte("s")},
+		logentry.TablePut{Key: must(outboxkey.InboxDedupEventKey(a, [16]byte{1})), Value: []byte("i")},
+		logentry.TableDelete{Key: must(outboxkey.OutboxGroupKey(g))},
+		logentry.TableDelete{Key: must(outboxkey.RetiredDedupKey(5, a, [16]byte{1}))},
 		logentry.TablePut{Key: keyspace.ControlStateKey(), Value: []byte{}},
 		logentry.TableDeleteRange{Lower: payloads.Start, Upper: payloads.End},
 		logentry.TableDeleteRange{Lower: retired.Start, Upper: retired.End},

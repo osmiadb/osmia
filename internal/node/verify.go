@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
@@ -192,14 +193,14 @@ func verifyTable(v *statemachine.View, id ids.ObjectID, out *ProjectionCheck) er
 	// does not use it, so the tuples leave it out.
 	sizes := access.SealedSizes(def)
 	typeID := def.TenantTypeID()
-	rowsStart := keyspace.TableRowGroupSpan(id).Start
+	rowsStart := tablekey.TableRowGroupSpan(id).Start
 	tenants := map[string]*verifyTenant{}
 	tenantOf := func(enc []byte) (*verifyTenant, error) {
 		if t := tenants[string(enc)]; t != nil {
 			return t, nil
 		}
 		prefix := append(slices.Clip(rowsStart), enc...)
-		_, tn, _, err := keyspace.DecodeTableRowPrefix(prefix, ids.TenantTypeID(typeID))
+		_, tn, _, err := tablekey.DecodeTableRowPrefix(prefix, ids.TenantTypeID(typeID))
 		if err != nil {
 			return nil, diskerr.Corrupted(err)
 		}
@@ -257,13 +258,13 @@ func verifyTable(v *statemachine.View, id ids.ObjectID, out *ProjectionCheck) er
 			return err
 		}
 	}
-	span := keyspace.ColumnarWatermarkGroupSpan(id)
+	span := tablekey.ColumnarWatermarkGroupSpan(id)
 	err = v.Scan(span.Start, span.End, func(key, _ []byte) error {
-		_, tn, err := keyspace.DecodeColumnarWatermarkKey(key, ids.TenantTypeID(typeID))
+		_, tn, err := tablekey.DecodeColumnarWatermarkKey(key, ids.TenantTypeID(typeID))
 		if err != nil {
 			return diskerr.Corrupted(err)
 		}
-		prefix, err := keyspace.TableRowPrefix(id, tn)
+		prefix, err := tablekey.TableRowPrefix(id, tn)
 		if err != nil {
 			return err
 		}
@@ -278,18 +279,18 @@ func verifyTable(v *statemachine.View, id ids.ObjectID, out *ProjectionCheck) er
 		if t.sealed <= t.purged {
 			continue
 		}
-		lower, err := keyspace.RowIdMapKey(id, t.tenant, t.purged+1)
+		lower, err := tablekey.RowIdMapKey(id, t.tenant, t.purged+1)
 		if err != nil {
 			return err
 		}
-		upper, err := keyspace.RowIdMapKey(id, t.tenant, t.sealed+1)
+		upper, err := tablekey.RowIdMapKey(id, t.tenant, t.sealed+1)
 		if err != nil {
 			return err
 		}
 		var r columnar.Row
 		present := make([]bool, len(cols))
 		err = v.Scan(lower, upper, func(mapKey, pk []byte) error {
-			_, _, rowID, err := keyspace.DecodeRowIdMapKey(mapKey, ids.TenantTypeID(typeID))
+			_, _, rowID, err := tablekey.DecodeRowIdMapKey(mapKey, ids.TenantTypeID(typeID))
 			if err != nil {
 				return diskerr.Corrupted(err)
 			}

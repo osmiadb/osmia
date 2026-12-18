@@ -11,6 +11,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -90,11 +91,11 @@ import (
 const (
 	// retiredHoldMicros is the time from the ack of an event before the
 	// receiver deletes its retired record.
-	retiredHoldMicros = 2 * keyspace.MicrosPerHour
+	retiredHoldMicros = 2 * outboxkey.MicrosPerHour
 	// partialSweepMicros is the time from the end of the hour of a payload
 	// after which the sender deletes it after its removal, also while other
 	// events of the hour wait.
-	partialSweepMicros = 20 * keyspace.MicrosPerHour
+	partialSweepMicros = 20 * outboxkey.MicrosPerHour
 )
 
 // outboxEntry is what the checks of the outbox read of one committed entry:
@@ -190,23 +191,23 @@ func groupOf(key []byte) (outboxGroupID, keyspace.Span, error) {
 	switch kind {
 	case keys.OutboxMeta:
 		id.kind = outboxMetaKey
-		if id.tenant, _, err = keyspace.DecodeOutboxMetaPrefix(key); err == nil {
-			span, err = keyspace.OutboxMetaSpan(id.tenant.Scope())
+		if id.tenant, _, err = outboxkey.DecodeOutboxMetaPrefix(key); err == nil {
+			span, err = outboxkey.OutboxMetaSpan(id.tenant.Scope())
 		}
 	case keys.OutboxPayload:
 		id.kind = outboxPayloadKey
-		if id.hour, id.tenant, _, err = keyspace.DecodeOutboxPayloadPrefix(key); err == nil {
-			span, err = keyspace.OutboxPayloadSpan(id.hour, id.tenant.Scope())
+		if id.hour, id.tenant, _, err = outboxkey.DecodeOutboxPayloadPrefix(key); err == nil {
+			span, err = outboxkey.OutboxPayloadSpan(id.hour, id.tenant.Scope())
 		}
 	case keys.InboxDedup:
 		id.kind = inboxDedupKey
-		if id.tenant, _, err = keyspace.DecodeInboxDedupPrefix(key); err == nil {
-			span, err = keyspace.InboxDedupSpan(id.tenant.Scope())
+		if id.tenant, _, err = outboxkey.DecodeInboxDedupPrefix(key); err == nil {
+			span, err = outboxkey.InboxDedupSpan(id.tenant.Scope())
 		}
 	case keys.RetiredDedup:
 		id.kind = retiredDedupKey
-		if id.hour, id.tenant, _, err = keyspace.DecodeRetiredDedupPrefix(key); err == nil {
-			span, err = keyspace.RetiredDedupSpan(id.hour, id.tenant.Scope())
+		if id.hour, id.tenant, _, err = outboxkey.DecodeRetiredDedupPrefix(key); err == nil {
+			span, err = outboxkey.RetiredDedupSpan(id.hour, id.tenant.Scope())
 		}
 	default:
 		return outboxGroupID{}, keyspace.Span{}, fmt.Errorf("the key %x is not a key of the events of EMIT ASYNC INTO", key)
@@ -315,8 +316,8 @@ func (s *outboxShard) has(key []byte) bool {
 // outboxEvent is an event that a committed entry emitted.
 type outboxEvent struct {
 	id        [16]byte
-	g         keyspace.OutboxGroup
-	pos       keyspace.OutboxPos
+	g         outboxkey.OutboxGroup
+	pos       outboxkey.OutboxPos
 	shard     ids.ShardID
 	lsn       logentry.LSN
 	emittedAt ids.EpochMicros
@@ -388,7 +389,7 @@ type outboxCutoffID struct {
 // entry that recorded it.
 type outboxCutoffAt struct {
 	at     ids.EpochMicros
-	cutoff keyspace.OutboxCutoff
+	cutoff outboxkey.OutboxCutoff
 }
 
 // outboxPurgeAt is a committed PURGE TENANT.
@@ -492,18 +493,18 @@ func (o *outboxChecker) fencedThrough(tenant keyspace.Tenant, shard ids.ShardID,
 // entryWork is what one entry did to the events of the outbox, which apply
 // checks after the mutations of the entry.
 type entryWork struct {
-	entryPuts   map[[16]byte]keyspace.OutboxMetaKey
-	entryValues map[[16]byte]keyspace.OutboxEntry
-	payloads    map[[16]byte]keyspace.OutboxPayload
-	payloadKeys map[[16]byte]keyspace.OutboxMetaKey
+	entryPuts   map[[16]byte]outboxkey.OutboxMetaKey
+	entryValues map[[16]byte]outboxkey.OutboxEntry
+	payloads    map[[16]byte]outboxkey.OutboxPayload
+	payloadKeys map[[16]byte]outboxkey.OutboxMetaKey
 	payloadHour map[[16]byte]uint64
-	dedupPuts   []keyspace.InboxDedupKey
+	dedupPuts   []outboxkey.InboxDedupKey
 	dedupValues [][]byte
 	retiredPuts map[keyspace.Tenant]map[[16]byte]bool
 	acked       map[[16]byte]bool
 	removed     [][16]byte
 	payloadsOut [][16]byte
-	inboxOut    []keyspace.InboxDedupKey
+	inboxOut    []outboxkey.InboxDedupKey
 	// ranges are the deletions of ranges of the entry, with their indexes
 	// among its mutations, and lastPut the index of the last write of each
 	// key that the entry writes.
@@ -547,8 +548,8 @@ func (o *outboxChecker) apply(e outboxEntry) error {
 		extant[p.tenant] = [2][]uint64{sh.hoursOf(outboxPayloadKey, p.tenant), sh.hoursOf(retiredDedupKey, p.tenant)}
 	}
 	w := &entryWork{
-		entryPuts: map[[16]byte]keyspace.OutboxMetaKey{}, entryValues: map[[16]byte]keyspace.OutboxEntry{},
-		payloads: map[[16]byte]keyspace.OutboxPayload{}, payloadKeys: map[[16]byte]keyspace.OutboxMetaKey{}, payloadHour: map[[16]byte]uint64{},
+		entryPuts: map[[16]byte]outboxkey.OutboxMetaKey{}, entryValues: map[[16]byte]outboxkey.OutboxEntry{},
+		payloads: map[[16]byte]outboxkey.OutboxPayload{}, payloadKeys: map[[16]byte]outboxkey.OutboxMetaKey{}, payloadHour: map[[16]byte]uint64{},
 		retiredPuts: map[keyspace.Tenant]map[[16]byte]bool{}, acked: map[[16]byte]bool{}, lastPut: map[string]int{},
 	}
 	removed := func(key string, value []byte) error { return o.removedKey(e, w, key, value) }
@@ -595,19 +596,19 @@ func (o *outboxChecker) put(e outboxEntry, sh *outboxShard, w *entryWork, key, v
 		o.paused = s.OutboxPaused
 		return nil
 	case keys.OutboxMeta:
-		k, err := keyspace.DecodeOutboxMetaKey(key)
+		k, err := outboxkey.DecodeOutboxMetaKey(key)
 		if err != nil {
 			return err
 		}
 		switch k.Kind {
-		case keyspace.OutboxEntryKind:
-			v, err := keyspace.DecodeOutboxEntry(value)
+		case outboxkey.OutboxEntryKind:
+			v, err := outboxkey.DecodeOutboxEntry(value)
 			if err != nil {
 				return err
 			}
 			w.entryPuts[v.EventID], w.entryValues[v.EventID] = k, v
-		case keyspace.OutboxPendingRetire:
-			r, err := keyspace.DecodeOutboxRetire(value)
+		case outboxkey.OutboxPendingRetire:
+			r, err := outboxkey.DecodeOutboxRetire(value)
 			if err != nil {
 				return err
 			}
@@ -617,30 +618,30 @@ func (o *outboxChecker) put(e outboxEntry, sh *outboxShard, w *entryWork, key, v
 			for _, id := range r.EventIDs {
 				w.acked[id] = true
 			}
-		case keyspace.OutboxSenderStats, keyspace.OutboxGroupStats, keyspace.OutboxSenderHourCount,
-			keyspace.OutboxShardStats, keyspace.OutboxGroupAge, keyspace.OutboxHourRefCount, keyspace.OutboxDestIndex:
+		case outboxkey.OutboxSenderStats, outboxkey.OutboxGroupStats, outboxkey.OutboxSenderHourCount,
+			outboxkey.OutboxShardStats, outboxkey.OutboxGroupAge, outboxkey.OutboxHourRefCount, outboxkey.OutboxDestIndex:
 			// The counts and the indexes of the outbox hold no event. The
 			// checks keep them only to find the keys that a purge leaves.
 		}
 	case keys.OutboxPayload:
-		hour, g, pos, err := keyspace.DecodeOutboxPayloadKey(key)
+		hour, g, pos, err := outboxkey.DecodeOutboxPayloadKey(key)
 		if err != nil {
 			return err
 		}
-		p, err := keyspace.DecodeOutboxPayload(value)
+		p, err := outboxkey.DecodeOutboxPayload(value)
 		if err != nil {
 			return err
 		}
 		w.payloads[p.EventID] = p
-		w.payloadKeys[p.EventID] = keyspace.OutboxMetaKey{Kind: keyspace.OutboxEntryKind, Group: g, Pos: pos}
+		w.payloadKeys[p.EventID] = outboxkey.OutboxMetaKey{Kind: outboxkey.OutboxEntryKind, Group: g, Pos: pos}
 		w.payloadHour[p.EventID] = hour
 	case keys.InboxDedup:
-		k, err := keyspace.DecodeInboxDedupKey(key)
+		k, err := outboxkey.DecodeInboxDedupKey(key)
 		if err != nil {
 			return err
 		}
 		if k.Cutoff {
-			c, err := keyspace.DecodeOutboxCutoff(value)
+			c, err := outboxkey.DecodeOutboxCutoff(value)
 			if err != nil {
 				return err
 			}
@@ -651,7 +652,7 @@ func (o *outboxChecker) put(e outboxEntry, sh *outboxShard, w *entryWork, key, v
 			w.dedupValues = append(w.dedupValues, value)
 		}
 	case keys.RetiredDedup:
-		hour, dst, id, err := keyspace.DecodeRetiredDedupKey(key)
+		hour, dst, id, err := outboxkey.DecodeRetiredDedupKey(key)
 		if err != nil {
 			return err
 		}
@@ -666,7 +667,7 @@ func (o *outboxChecker) put(e outboxEntry, sh *outboxShard, w *entryWork, key, v
 }
 
 // posBefore reports whether the cutoff a is before the cutoff b.
-func posBefore(a, b keyspace.OutboxCutoff) bool {
+func posBefore(a, b outboxkey.OutboxCutoff) bool {
 	return a.Epoch < b.Epoch || a.Epoch == b.Epoch && a.LSN < b.LSN
 }
 
@@ -675,25 +676,25 @@ func (o *outboxChecker) removedKey(e outboxEntry, w *entryWork, key string, valu
 	kind, _ := keys.KindOf([]byte(key))
 	switch kind {
 	case keys.OutboxMeta:
-		k, err := keyspace.DecodeOutboxMetaKey([]byte(key))
+		k, err := outboxkey.DecodeOutboxMetaKey([]byte(key))
 		if err != nil {
 			return err
 		}
-		if k.Kind == keyspace.OutboxEntryKind {
-			v, err := keyspace.DecodeOutboxEntry(value)
+		if k.Kind == outboxkey.OutboxEntryKind {
+			v, err := outboxkey.DecodeOutboxEntry(value)
 			if err != nil {
 				return err
 			}
 			w.removed = append(w.removed, v.EventID)
 		}
 	case keys.OutboxPayload:
-		p, err := keyspace.DecodeOutboxPayload(value)
+		p, err := outboxkey.DecodeOutboxPayload(value)
 		if err != nil {
 			return err
 		}
 		w.payloadsOut = append(w.payloadsOut, p.EventID)
 	case keys.InboxDedup:
-		k, err := keyspace.DecodeInboxDedupKey([]byte(key))
+		k, err := outboxkey.DecodeInboxDedupKey([]byte(key))
 		if err != nil {
 			return err
 		}
@@ -772,7 +773,7 @@ func (o *outboxChecker) storedIn(e outboxEntry, w *entryWork) {
 		}
 	}
 	type put struct {
-		k     keyspace.InboxDedupKey
+		k     outboxkey.InboxDedupKey
 		value []byte
 	}
 	puts := make([]put, len(w.dedupPuts))
@@ -796,7 +797,7 @@ func (o *outboxChecker) storedIn(e outboxEntry, w *entryWork) {
 	})
 	for _, p := range puts {
 		k, id := p.k, p.k.EventID
-		at, err := keyspace.DecodeDedupCommittedAt(p.value)
+		at, err := outboxkey.DecodeDedupCommittedAt(p.value)
 		switch {
 		case err != nil:
 			o.add("EV-11", "the committed entry at LSN %d on %s records the store of the event %x with a value that does not decode: %v", e.lsn, e.shard, id, err)
@@ -849,7 +850,7 @@ func (o *outboxChecker) removedIn(e outboxEntry, sh *outboxShard, w *entryWork) 
 			continue
 		}
 		ev.payloadGone = int64(e.at)
-		key, err := keyspace.OutboxEntryKey(ev.g, ev.pos)
+		key, err := outboxkey.OutboxEntryKey(ev.g, ev.pos)
 		if err == nil && sh.has(key) {
 			o.add("EV-11", "the committed entry at LSN %d on %s deletes the payload of the event %x, which the outbox of the sender still holds", e.lsn, e.shard, id)
 		}
@@ -875,14 +876,14 @@ func (o *outboxChecker) removedIn(e outboxEntry, sh *outboxShard, w *entryWork) 
 func (o *outboxChecker) checkPurge(e outboxEntry, sh *outboxShard, w *entryWork, p outboxPurge, extant [2][]uint64) {
 	who := tenantText(p.tenant)
 	required := map[string]func() (keyspace.Span, error){
-		"the sender keys of outbox_meta": func() (keyspace.Span, error) { return keyspace.OutboxSenderMetaSpan(p.tenant.Scope()) },
-		"the keys of inbox_dedup":        func() (keyspace.Span, error) { return keyspace.InboxDedupSpan(p.tenant.Scope()) },
+		"the sender keys of outbox_meta": func() (keyspace.Span, error) { return outboxkey.OutboxSenderMetaSpan(p.tenant.Scope()) },
+		"the keys of inbox_dedup":        func() (keyspace.Span, error) { return outboxkey.InboxDedupSpan(p.tenant.Scope()) },
 	}
 	for _, h := range extant[0] {
-		required[fmt.Sprintf("the keys of outbox_payload of the hour %d", h)] = func() (keyspace.Span, error) { return keyspace.OutboxPayloadSpan(h, p.tenant.Scope()) }
+		required[fmt.Sprintf("the keys of outbox_payload of the hour %d", h)] = func() (keyspace.Span, error) { return outboxkey.OutboxPayloadSpan(h, p.tenant.Scope()) }
 	}
 	for _, h := range extant[1] {
-		required[fmt.Sprintf("the keys of retired_dedup of the hour %d", h)] = func() (keyspace.Span, error) { return keyspace.RetiredDedupSpan(h, p.tenant.Scope()) }
+		required[fmt.Sprintf("the keys of retired_dedup of the hour %d", h)] = func() (keyspace.Span, error) { return outboxkey.RetiredDedupSpan(h, p.tenant.Scope()) }
 	}
 	// purgeAt is the last of the indexes of the last range that deletes each
 	// required range, as one entry can purge a tenant twice, or past the last
@@ -919,8 +920,8 @@ func (o *outboxChecker) checkPurge(e outboxEntry, sh *outboxShard, w *entryWork,
 		}
 	}
 	for _, key := range sh.tenantKeys(outboxMetaKey, keyspace.NoTenant()) {
-		k, err := keyspace.DecodeOutboxMetaKey([]byte(key))
-		if err == nil && (k.Kind == keyspace.OutboxGroupAge || k.Kind == keyspace.OutboxDestIndex) && k.Group.Src == p.tenant && !stays(key) {
+		k, err := outboxkey.DecodeOutboxMetaKey([]byte(key))
+		if err == nil && (k.Kind == outboxkey.OutboxGroupAge || k.Kind == outboxkey.OutboxDestIndex) && k.Group.Src == p.tenant && !stays(key) {
 			left = append(left, key)
 		}
 	}
@@ -967,10 +968,10 @@ func (o *outboxChecker) finish() []history.Violation {
 	o.checkAppends()
 	storesOf := map[[16]byte][]outboxStore{}
 	type groupAt struct {
-		g      keyspace.OutboxGroup
+		g      outboxkey.OutboxGroup
 		resets int
 	}
-	last := map[groupAt]keyspace.OutboxPos{}
+	last := map[groupAt]outboxkey.OutboxPos{}
 	for _, s := range o.stores {
 		id := s.event.EventID
 		storesOf[id] = append(storesOf[id], s)
@@ -1000,7 +1001,7 @@ func (o *outboxChecker) finish() []history.Violation {
 }
 
 // posLess reports whether the position a is before the position b.
-func posLess(a, b keyspace.OutboxPos) bool {
+func posLess(a, b outboxkey.OutboxPos) bool {
 	return cmp.Or(cmp.Compare(a.OriginShardMapEpoch, b.OriginShardMapEpoch), cmp.Compare(a.SourceLSN, b.SourceLSN), cmp.Compare(a.EmitOrdinal, b.EmitOrdinal)) < 0
 }
 
@@ -1095,7 +1096,7 @@ func (o *outboxChecker) discardedByTarget(ev *outboxEvent) bool {
 // cutOff reports whether a cutoff of DROP OUTBOX TO that the receiver
 // recorded before the removal of the event ev drops it.
 func (o *outboxChecker) cutOff(ev *outboxEvent) bool {
-	pos := keyspace.OutboxCutoff{Epoch: ev.pos.OriginShardMapEpoch, LSN: ev.pos.SourceLSN}
+	pos := outboxkey.OutboxCutoff{Epoch: ev.pos.OriginShardMapEpoch, LSN: ev.pos.SourceLSN}
 	for _, target := range []uint64{uint64(ev.g.Target), 0} {
 		for _, c := range o.cutoffs[outboxCutoffID{dst: ev.g.Dst, target: ids.ObjectID(target), shard: ev.shard}] {
 			if c.at <= ev.removal.at && !posBefore(c.cutoff, pos) {
@@ -1166,7 +1167,7 @@ func (o *outboxChecker) checkSweeps(events []*outboxEvent) {
 		if ev.removal == nil {
 			continue
 		}
-		end := ids.EpochMicros(int64(ev.hour+1) * keyspace.MicrosPerHour)
+		end := ids.EpochMicros(int64(ev.hour+1) * outboxkey.MicrosPerHour)
 		h := hourOf{ev.shard, ev.hour}
 		due := max(ev.removal.at, end+partialSweepMicros)
 		if !open[h] {
@@ -1178,7 +1179,7 @@ func (o *outboxChecker) checkSweeps(events []*outboxEvent) {
 	}
 	for _, key := range slices.Sorted(maps.Keys(o.retired)) {
 		r := o.retired[key]
-		due := ids.EpochMicros(int64(r.hour+1)*keyspace.MicrosPerHour + retiredHoldMicros)
+		due := ids.EpochMicros(int64(r.hour+1)*outboxkey.MicrosPerHour + retiredHoldMicros)
 		if late(ids.EpochMicros(r.gone), due) {
 			o.add("SE-8", "the retired record of the store of the event %x by %s of the hour %d is not deleted by %d, after its sweep was due at %d", r.id, tenantText(r.dst), r.hour, o.settled, due)
 		}

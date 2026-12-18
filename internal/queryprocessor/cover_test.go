@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -80,7 +81,7 @@ func TestAReadByAUniqueConstraintThatReadsItsColumnsRecordsItsEntriesAlone(t *te
 	if want := [][]types.Value{row(i64(1), str("a@x")), row(i64(3), str("c@x"))}; !reflect.DeepEqual(res[0].Rows, want) {
 		t.Errorf("the rows by the unique constraint = %v, want %v", res[0].Rows, want)
 	}
-	start, err := keyspace.UniqueEntryValuesSpan(tab.ID, tab.Uniques[0].ID, keyspace.NoTenant(), []keyspace.EntryValue{keyspace.EntryOf(keyspace.String("a@x"), false)})
+	start, err := tablekey.UniqueEntryValuesSpan(tab.ID, tab.Uniques[0].ID, keyspace.NoTenant(), []tablekey.EntryValue{tablekey.EntryOf(tablekey.String("a@x"), false)})
 	if err != nil {
 		t.Fatal(err)
 	}

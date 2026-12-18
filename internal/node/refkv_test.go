@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -227,7 +228,7 @@ func TestRefKVRebuildsWhenItsRootDoesNotNameTheStateOfTheGlobalShard(t *testing.
 		t.Fatalf("open the projection: %v", err)
 	}
 	var b kv.Batch
-	b.Set(append(keyspace.TableRowGroupSpan(1<<40).Start, 'x'), []byte("stale"))
+	b.Set(append(tablekey.TableRowGroupSpan(1<<40).Start, 'x'), []byte("stale"))
 	b.SetApplied(refRoot{published: 1 << 40}.encode())
 	if err := errors.Join(store.Write(&b), store.Flush(), store.Close()); err != nil {
 		t.Fatalf("write a root of another state: %v", err)

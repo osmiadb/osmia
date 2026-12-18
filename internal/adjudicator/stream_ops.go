@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -87,7 +88,7 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 	meta := []dberr.FieldValue{dberr.Field(reasons.MetadataObjectType, objectType), dberr.Field(reasons.MetadataObjectName, e.Name)}
 	ev := e.Event
 	if ev.HasName {
-		key, err := keyspace.StreamSchedByNameKey(s.id, tenant, ev.Name)
+		key, err := streamkey.StreamSchedByNameKey(s.id, tenant, ev.Name)
 		if err != nil {
 			return err
 		}
@@ -158,7 +159,7 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 		if e.Schedule.Kind == commitrequest.ScheduleAfter {
 			after = e.Schedule.AfterMicros
 		}
-		sched := keyspace.StreamScheduled{
+		sched := streamkey.StreamScheduled{
 			StreamEventRef: ref, Seq: seq, EmittedAt: r.now, VisibleAt: visibleAt, AfterMicros: after, Token: e.Schedule.Token,
 			Name: optionalOf(ev.HasName, ev.Name), OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey),
 		}
@@ -166,7 +167,7 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 			return nil
 		}
 	} else {
-		visible := keyspace.StreamByVisibleAtValue{
+		visible := streamkey.StreamByVisibleAtValue{
 			StreamEventRef: ref, EmittedAt: r.now, EventID: ev.EventID,
 			OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey),
 		}
@@ -181,8 +182,8 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 		assigned.VisibleAt = visibleAt.Time().In(r.at.Location())
 	}
 	if e.Schedule.Kind != commitrequest.ScheduleNone {
-		if assigned.Receipt, err = keyspace.EncodeReceipt(keyspace.Receipt{
-			Kind: keyspace.ReceiptScheduled, ObjectID: s.id, EventID: ev.EventID, Token: e.Schedule.Token, Tenant: tenant,
+		if assigned.Receipt, err = streamkey.EncodeReceipt(streamkey.Receipt{
+			Kind: streamkey.ReceiptScheduled, ObjectID: s.id, EventID: ev.EventID, Token: e.Schedule.Token, Tenant: tenant,
 		}); err != nil {
 			return err
 		}
@@ -199,21 +200,21 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 // events of the entry at the next position of the stream layer. It returns
 // the position and the size of the event. It fails with VALUE_OUT_OF_RANGE
 // when s has given every sequence number.
-func (r *streamRun) place(s *runStream, ev *logentry.StreamEvent, emittedAt, visibleAt ids.EpochMicros) (keyspace.StreamEventRef, error) {
+func (r *streamRun) place(s *runStream, ev *logentry.StreamEvent, emittedAt, visibleAt ids.EpochMicros) (streamkey.StreamEventRef, error) {
 	seq := s.shard.NextSeq
 	if seq > 1 && defectOn(defectSeqNotMonotonic) {
 		seq--
 	}
 	if seq == math.MaxUint64 {
-		return keyspace.StreamEventRef{}, dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("the stream has given every sequence number up to the limit of %d on the shard, so it takes no more events", uint64(math.MaxUint64)))
+		return streamkey.StreamEventRef{}, dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("the stream has given every sequence number up to the limit of %d on the shard, so it takes no more events", uint64(math.MaxUint64)))
 	}
 	if s.end == math.MaxUint64 {
-		return keyspace.StreamEventRef{}, fmt.Errorf("stream %d has given every position of the stream layer", s.id)
+		return streamkey.StreamEventRef{}, fmt.Errorf("stream %d has given every position of the stream layer", s.id)
 	}
 	ev.Seq, ev.EmittedAt, ev.VisibleAt = seq, int64(emittedAt), int64(visibleAt)
 	record, err := logentry.EncodeStreamEvent(*ev)
 	if err != nil {
-		return keyspace.StreamEventRef{}, err
+		return streamkey.StreamEventRef{}, err
 	}
 	pos := s.end
 	s.end++
@@ -221,7 +222,7 @@ func (r *streamRun) place(s *runStream, ev *logentry.StreamEvent, emittedAt, vis
 	s.emitted++
 	s.shard.NextSeq = seq + 1
 	s.shardDirty = true
-	return keyspace.StreamEventRef{Pos: pos, Size: uint32(ev.Size())}, nil
+	return streamkey.StreamEventRef{Pos: pos, Size: uint32(ev.Size())}, nil
 }
 
 // added records that t, a tenant of s, got an event at the position pos:
@@ -260,7 +261,7 @@ func (r *streamRun) cancel(c commitrequest.StreamCancel) error {
 		return nil
 	}
 	if defectOn(defectCancelMakesVisible) {
-		byVisible := keyspace.StreamByVisibleAtValue{
+		byVisible := streamkey.StreamByVisibleAtValue{
 			StreamEventRef: ev.StreamEventRef, EmittedAt: ev.EmittedAt, EventID: c.EventID,
 			OrderingKey: ev.OrderingKey,
 		}
@@ -351,6 +352,6 @@ func (r *streamRun) truncate(id logentry.StreamID, tenant keyspace.Tenant, keepC
 	for _, w := range []*kvcache.Window{t.byVisible(), t.bySeq(), t.schedByTime(), t.schedBySeq()} {
 		w.Truncate()
 	}
-	t.has, t.minPosDirty, t.stats, t.statsDirty = false, false, keyspace.StreamTenantStats{}, true
+	t.has, t.minPosDirty, t.stats, t.statsDirty = false, false, streamkey.StreamTenantStats{}, true
 	r.kv.truncateRange(t.eventKeys.Span())
 }

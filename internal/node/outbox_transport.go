@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -40,8 +41,8 @@ type outboxTransport interface {
 // version of its events, the earliest commit time of their store, and the
 // events in the order of the group.
 type outboxSend struct {
-	group   keyspace.OutboxGroup
-	kind    keyspace.OutboxTargetKind
+	group   outboxkey.OutboxGroup
+	kind    outboxkey.OutboxTargetKind
 	name    string
 	catalog logentry.LSN
 	after   time.Time
@@ -132,14 +133,14 @@ type catalogView struct {
 // targetLimits returns the limits of the Stream or the Queue id of the kind
 // kind in the catalog v. found is false when v has no such Stream or
 // Queue.
-func (v *catalogView) targetLimits(id ids.ObjectID, kind keyspace.OutboxTargetKind) (commitrequest.StreamLimits, bool, error) {
+func (v *catalogView) targetLimits(id ids.ObjectID, kind outboxkey.OutboxTargetKind) (commitrequest.StreamLimits, bool, error) {
 	d, found, err := v.get.Descriptor(catalog.ObjectID(id))
 	if err != nil || !found {
 		return commitrequest.StreamLimits{}, false, err
 	}
 	switch d := d.(type) {
 	case *catalog.Stream:
-		if kind == keyspace.OutboxTargetStream {
+		if kind == outboxkey.OutboxTargetStream {
 			lim := commitrequest.StreamLimits{
 				MaxSize:          limitOf(d.HasMaxSize, d.MaxSizeBytes),
 				MaxSizePerTenant: limitOf(d.HasMaxSizePerTenant, d.MaxSizePerTenantBytes),
@@ -151,7 +152,7 @@ func (v *catalogView) targetLimits(id ids.ObjectID, kind keyspace.OutboxTargetKi
 			return lim, true, nil
 		}
 	case *catalog.Queue:
-		if kind == keyspace.OutboxTargetQueue {
+		if kind == outboxkey.OutboxTargetQueue {
 			return commitrequest.StreamLimits{
 				MaxSize:          limitOf(d.HasMaxSize, d.MaxSizeBytes),
 				MaxSizePerTenant: limitOf(d.HasMaxSizePerTenant, d.MaxSizePerTenantBytes),

@@ -6,6 +6,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -45,7 +47,7 @@ func newTenantEventsCatalog(t *testing.T) eventsCatalog {
 // Consumer public.w of c of the tenant kt, each in process in the state
 // state(seq) due at due(seq), or waiting for a delivery when state(seq) is
 // 0. The column k of each event is its seq.
-func newUnsettledPageTxn(t *testing.T, c eventsCatalog, kt keyspace.Tenant, n uint64, state func(seq uint64) keyspace.ConsumerDeliveryState, due func(seq uint64) int64) *unsettledPageTxn {
+func newUnsettledPageTxn(t *testing.T, c eventsCatalog, kt keyspace.Tenant, n uint64, state func(seq uint64) consumerkey.ConsumerDeliveryState, due func(seq uint64) int64) *unsettledPageTxn {
 	t.Helper()
 	tx := &unsettledPageTxn{pageTestTxn: newPageTestTxn(c), events: map[uint64][]byte{}}
 	if id, ok := kt.ID(); ok {
@@ -62,7 +64,7 @@ func newUnsettledPageTxn(t *testing.T, c eventsCatalog, kt keyspace.Tenant, n ui
 		}
 		tx.Put(key, value)
 	}
-	id, b := c.consumer.ID, keyspace.BandInStream
+	id, b := c.consumer.ID, consumerkey.BandInStream
 	e := c.events.(*catalog.Stream).Schema
 	tid, hasTenant := kt.ID()
 	for seq := uint64(1); seq <= n; seq++ {
@@ -80,20 +82,20 @@ func newUnsettledPageTxn(t *testing.T, c eventsCatalog, kt keyspace.Tenant, n ui
 			t.Fatal(err)
 		}
 		tx.events[seq] = data
-		place := keyspace.ConsumerQueuePos{QueuedAt: ids.EpochMicros(seq), EnqueueSeq: seq}
-		ev := keyspace.ConsumerEvent{StreamEventRef: keyspace.StreamEventRef{Pos: seq, Size: uint32(len(data))}, Seq: seq, EmittedAt: 1, VisibleAt: 1}
-		u := keyspace.EncodeConsumerUnsettled(keyspace.ConsumerUnsettled{EventID: eventID, Pos: seq, Place: place})
-		key, err := keyspace.ConsumerUnsettledKey(id, kt, b, seq)
+		place := consumerkey.ConsumerQueuePos{QueuedAt: ids.EpochMicros(seq), EnqueueSeq: seq}
+		ev := consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Pos: seq, Size: uint32(len(data))}, Seq: seq, EmittedAt: 1, VisibleAt: 1}
+		u := consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: eventID, Pos: seq, Place: place})
+		key, err := consumerkey.ConsumerUnsettledKey(id, kt, b, seq)
 		put(key, err, u)
 		s := state(seq)
 		if s == 0 {
-			key, err := keyspace.ConsumerPendingKey(id, kt, b, place, eventID)
-			put(key, err, keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: ev}))
+			key, err := consumerkey.ConsumerPendingKey(id, kt, b, place, eventID)
+			put(key, err, consumerkey.EncodeConsumerPending(consumerkey.ConsumerPending{Event: ev}))
 			continue
 		}
-		key, err = keyspace.ConsumerActiveKey(id, kt, b, eventID)
-		put(key, err, keyspace.EncodeConsumerInflight(keyspace.ConsumerInflight{Event: ev, State: s, DueAt: ids.EpochMicros(due(seq)), Place: place, DeliveredAt: 1}))
-		key, err = keyspace.ConsumerStateDueKey(id, kt, b, s, ids.EpochMicros(due(seq)), seq)
+		key, err = consumerkey.ConsumerActiveKey(id, kt, b, eventID)
+		put(key, err, consumerkey.EncodeConsumerInflight(consumerkey.ConsumerInflight{Event: ev, State: s, DueAt: ids.EpochMicros(due(seq)), Place: place, DeliveredAt: 1}))
+		key, err = consumerkey.ConsumerStateDueKey(id, kt, b, s, ids.EpochMicros(due(seq)), seq)
 		put(key, err, u)
 	}
 	return tx
@@ -128,13 +130,13 @@ func compileUnsettledPage(t *testing.T, c eventsCatalog, tn tenant.Key, sql stri
 // ORDER BY has the column of TENANT KEY, whose page token holds its value.
 func TestUnsettledPagesGoOnFromTheLastEventThatTheyRead(t *testing.T) {
 	inflight := map[uint64]bool{1: true, 2: true, 150: true, 299: true, 300: true}
-	byState := func(seq uint64) keyspace.ConsumerDeliveryState {
+	byState := func(seq uint64) consumerkey.ConsumerDeliveryState {
 		if inflight[seq] {
-			return keyspace.StateDelivering
+			return consumerkey.StateDelivering
 		}
 		return 0
 	}
-	deferred := func(uint64) keyspace.ConsumerDeliveryState { return keyspace.StateDeferred }
+	deferred := func(uint64) consumerkey.ConsumerDeliveryState { return consumerkey.StateDeferred }
 	bySeqDue := func(seq uint64) int64 { return 1000 + int64(seq%7) }
 	byDueDue := func(seq uint64) int64 { return 1000 + int64(seq%5) }
 	var dueWant, dueBack []int64

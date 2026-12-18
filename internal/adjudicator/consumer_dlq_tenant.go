@@ -5,6 +5,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 )
 
 // The bytes that the DLQ of a Consumer holds for one tenant
@@ -58,7 +59,7 @@ func (r *streamRun) enforceTenantDLQSize(c *runConsumer, t *runCTenant, limit in
 // DLQ goes back to the key of the oldest event of t, one of them, which stays
 // above its limit.
 func (r *streamRun) rewindDLQWalk(c *runConsumer, t *runCTenant) bool {
-	key, err := keyspace.ConsumerDLQAgeKey(c.id, t.stats.OldestDLQAt, t.tenant)
+	key, err := consumerkey.ConsumerDLQAgeKey(c.id, t.stats.OldestDLQAt, t.tenant)
 	if err != nil {
 		r.err = err
 		return false
@@ -88,7 +89,7 @@ func (r *streamRun) convergeTenantDLQ(c *runConsumer, limit int) bool {
 		}
 		return true
 	}
-	span := keyspace.ConsumerDLQAgeSpan(c.id)
+	span := consumerkey.ConsumerDLQAgeSpan(c.id)
 	pos := s.dlqWalk
 	if pos == nil || s.dlqWalkLimit != most {
 		pos = span.Start
@@ -103,7 +104,7 @@ func (r *streamRun) convergeTenantDLQ(c *runConsumer, limit int) bool {
 	tenants := make([]*runCTenant, 0, len(entries))
 	missing := false
 	for _, e := range entries {
-		_, _, tenant, err := keyspace.DecodeConsumerDLQAgeKey(e.Key)
+		_, _, tenant, err := consumerkey.DecodeConsumerDLQAgeKey(e.Key)
 		if err != nil {
 			r.err = err
 			return false

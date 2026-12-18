@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -148,7 +149,7 @@ func ScanScheduledPage(tx StreamReader, src catalog.ReadSource, acct *account.St
 		return PageScanResult{}, err
 	}
 	if opts.HasBoundary {
-		b, err := keyspace.StreamSchedByTimeKey(id, rng.Tenant, ids.EpochMicros(opts.BoundaryAt), opts.Boundary)
+		b, err := streamkey.StreamSchedByTimeKey(id, rng.Tenant, ids.EpochMicros(opts.BoundaryAt), opts.Boundary)
 		if err != nil {
 			return PageScanResult{}, err
 		}
@@ -276,11 +277,11 @@ type visibleReader struct {
 	// cols are the columns of the EventSchema of the events.
 	cols       []catalog.Column
 	key, value []byte
-	ref        keyspace.StreamBySeqValue
+	ref        streamkey.StreamBySeqValue
 }
 
 func (r *visibleReader) size(key, value []byte) (int64, error) {
-	ref, err := keyspace.DecodeStreamBySeqValue(value)
+	ref, err := streamkey.DecodeStreamBySeqValue(value)
 	if err != nil {
 		return 0, err
 	}
@@ -316,16 +317,16 @@ type scheduledReader struct {
 	// byID, sched, and event are the key by event ID, its value, and the
 	// event ID of the event of the last call of size.
 	byID  []byte
-	sched keyspace.StreamScheduled
+	sched streamkey.StreamScheduled
 	event [16]byte
 }
 
 func (r *scheduledReader) size(key, value []byte) (int64, error) {
-	event, err := keyspace.DecodeStreamEventIDValue(value)
+	event, err := streamkey.DecodeStreamEventIDValue(value)
 	if err != nil {
 		return 0, err
 	}
-	byID, err := keyspace.StreamSchedByIDKey(r.id, r.kt, event)
+	byID, err := streamkey.StreamSchedByIDKey(r.id, r.kt, event)
 	if err != nil {
 		return 0, err
 	}
@@ -339,7 +340,7 @@ func (r *scheduledReader) size(key, value []byte) (int64, error) {
 	if err := r.acct.Pass(len(key) + len(value) + len(byID) + len(v)); err != nil {
 		return 0, err
 	}
-	if r.sched, err = keyspace.DecodeStreamScheduled(v); err != nil {
+	if r.sched, err = streamkey.DecodeStreamScheduled(v); err != nil {
 		return 0, err
 	}
 	r.byID, r.event = byID, event
@@ -359,7 +360,7 @@ func (r *scheduledReader) values() ([]types.Value, error) {
 		return nil, err
 	}
 	e.Seq, e.EmittedAt, e.VisibleAt = r.sched.Seq, int64(r.sched.EmittedAt), int64(r.sched.VisibleAt)
-	receipt, err := keyspace.EncodeReceipt(keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: r.id, EventID: r.event, Token: r.sched.Token, Tenant: r.kt})
+	receipt, err := streamkey.EncodeReceipt(streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: r.id, EventID: r.event, Token: r.sched.Token, Tenant: r.kt})
 	if err != nil {
 		return nil, err
 	}
@@ -380,12 +381,12 @@ func ScanScheduled(tx StreamReader, src catalog.ReadSource, acct *account.Statem
 	if !r.Every {
 		return scanScheduled(tx, src, acct, id, s.Events.Columns, r, fn)
 	}
-	owners := keyspace.StreamShardSchedSpan(id)
+	owners := streamkey.StreamShardSchedSpan(id)
 	return tx.Scan(src, owners.Start, owners.End, func(key, value []byte) error {
 		if err := acct.Pass(len(key) + len(value)); err != nil {
 			return err
 		}
-		kt, err := keyspace.DecodeStreamTenantPart(value)
+		kt, err := streamkey.DecodeStreamTenantPart(value)
 		if err != nil || !kt.HasTenant() || r.Fenced.Fenced(kt) {
 			return err
 		}
@@ -410,19 +411,19 @@ func scanScheduled(tx StreamReader, src catalog.ReadSource, acct *account.Statem
 	}
 	switch r.Index {
 	case catalog.IndexEventName:
-		key, err := keyspace.StreamSchedByNameKey(id, r.Tenant, r.Name)
+		key, err := streamkey.StreamSchedByNameKey(id, r.Tenant, r.Name)
 		if err != nil {
 			// A name or a tenant ID that a key cannot hold has no event.
 			return nil
 		}
 		return tx.Scan(src, key, keyAfter(key), visit)
 	case catalog.IndexEventID:
-		key, err := keyspace.StreamSchedByIDKey(id, r.Tenant, r.EventID)
+		key, err := streamkey.StreamSchedByIDKey(id, r.Tenant, r.EventID)
 		if err != nil {
 			return nil
 		}
 		return tx.Scan(src, key, keyAfter(key), func(key, _ []byte) error {
-			return visit(key, keyspace.EncodeStreamEventIDValue(r.EventID))
+			return visit(key, streamkey.EncodeStreamEventIDValue(r.EventID))
 		})
 	case catalog.IndexEventSeq, catalog.IndexEmittedAt, catalog.IndexVisibleAt:
 	}
@@ -446,19 +447,19 @@ func (r StreamRange) scheduledSpan(id ids.ObjectID) (lower, upper []byte, ok boo
 	)
 	switch r.Index {
 	case catalog.IndexEmittedAt:
-		whole, err = keyspace.StreamSchedByEmittedAtSpan(id, r.Tenant)
+		whole, err = streamkey.StreamSchedByEmittedAtSpan(id, r.Tenant)
 		key = func(_ uint64, at int64) ([]byte, error) {
-			return keyspace.StreamSchedByEmittedAtKey(id, r.Tenant, ids.EpochMicros(at), 0)
+			return streamkey.StreamSchedByEmittedAtKey(id, r.Tenant, ids.EpochMicros(at), 0)
 		}
 	case catalog.IndexEventSeq:
-		whole, err = keyspace.StreamSchedBySeqSpan(id, r.Tenant)
+		whole, err = streamkey.StreamSchedBySeqSpan(id, r.Tenant)
 		key = func(seq uint64, _ int64) ([]byte, error) {
-			return keyspace.StreamSchedBySeqKey(id, r.Tenant, seq)
+			return streamkey.StreamSchedBySeqKey(id, r.Tenant, seq)
 		}
 	case catalog.IndexVisibleAt, catalog.IndexEventName, catalog.IndexEventID:
-		whole, err = keyspace.StreamSchedByTimeSpan(id, r.Tenant)
+		whole, err = streamkey.StreamSchedByTimeSpan(id, r.Tenant)
 		key = func(_ uint64, at int64) ([]byte, error) {
-			return keyspace.StreamSchedByTimeKey(id, r.Tenant, ids.EpochMicros(at), 0)
+			return streamkey.StreamSchedByTimeKey(id, r.Tenant, ids.EpochMicros(at), 0)
 		}
 	}
 	if err != nil {
@@ -474,13 +475,13 @@ func (r StreamRange) scheduledSpan(id ids.ObjectID) (lower, upper []byte, ok boo
 // found is false when no event is. It records the read of the keys of the
 // index by emitted_at from t up to that event, or up to the end of the index.
 func firstSeqFrom(tx StreamReader, src catalog.ReadSource, acct *account.Statement, id ids.ObjectID, kt keyspace.Tenant, t int64) (seq uint64, found bool, err error) {
-	whole, err := keyspace.StreamByEmittedAtSpan(id, kt)
+	whole, err := streamkey.StreamByEmittedAtSpan(id, kt)
 	if err != nil {
 		// A tenant ID with the byte that ends a tenant ID in a key has no
 		// event.
 		return 0, false, nil
 	}
-	start, err := keyspace.StreamByEmittedAtKey(id, kt, ids.EpochMicros(t), 0)
+	start, err := streamkey.StreamByEmittedAtKey(id, kt, ids.EpochMicros(t), 0)
 	if err != nil {
 		return 0, false, err
 	}
@@ -489,7 +490,7 @@ func firstSeqFrom(tx StreamReader, src catalog.ReadSource, acct *account.Stateme
 		if err := acct.Pass(len(key) + len(value)); err != nil {
 			return err
 		}
-		_, _, _, s, err := keyspace.DecodeStreamByEmittedAtKey(key)
+		_, _, _, s, err := streamkey.DecodeStreamByEmittedAtKey(key)
 		if err != nil {
 			return err
 		}

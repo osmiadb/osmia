@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
@@ -18,24 +19,24 @@ type shardKeys map[string][]byte
 // putTenant writes the counts of the events of the tenant kt of the stream
 // id, and its keys among the oldest visible events, the next scheduled
 // events, and the lowest positions, as the Adjudicator writes them.
-func (s shardKeys) putTenant(t *testing.T, id uint64, kt keyspace.Tenant, st keyspace.StreamTenantStats) {
+func (s shardKeys) putTenant(t *testing.T, id uint64, kt keyspace.Tenant, st streamkey.StreamTenantStats) {
 	t.Helper()
-	part, err := keyspace.EncodeStreamTenantPart(kt)
+	part, err := streamkey.EncodeStreamTenantPart(kt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	key, err := keyspace.StreamTenantStatsKey(ids.ObjectID(id), kt)
+	key, err := streamkey.StreamTenantStatsKey(ids.ObjectID(id), kt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s[string(key)] = keyspace.EncodeStreamTenantStats(st)
+	s[string(key)] = streamkey.EncodeStreamTenantStats(st)
 	if st.VisibleCount > 0 {
-		s[string(keyspace.StreamShardAgeKey(ids.ObjectID(id), st.OldestVisibleAt, st.OldestVisibleSeq))] = part
+		s[string(streamkey.StreamShardAgeKey(ids.ObjectID(id), st.OldestVisibleAt, st.OldestVisibleSeq))] = part
 	}
 	if st.ScheduledCount > 0 {
-		s[string(keyspace.StreamShardSchedKey(ids.ObjectID(id), st.NextScheduledAt, st.NextScheduledSeq))] = part
+		s[string(streamkey.StreamShardSchedKey(ids.ObjectID(id), st.NextScheduledAt, st.NextScheduledSeq))] = part
 	}
-	s[string(keyspace.StreamShardMinPosKey(ids.ObjectID(id), st.MinLivePos, keyspace.StreamOwnerTenant))] = part
+	s[string(streamkey.StreamShardMinPosKey(ids.ObjectID(id), st.MinLivePos, streamkey.StreamOwnerTenant))] = part
 }
 
 // lookShards returns a Look that reads the keys of each shard in turn, as a
@@ -68,14 +69,14 @@ func TestTheTotalsOfAStreamCountTheScheduledEvents(t *testing.T) {
 	const id = 7
 	a, b, c := keyspace.ForTenant(typestest.TenantTypeID, "a"), keyspace.ForTenant(typestest.TenantTypeID, "b"), keyspace.ForTenant(typestest.TenantTypeID, "c")
 	shardA, shardB := shardKeys{}, shardKeys{}
-	stA := keyspace.StreamTenantStats{VisibleCount: 2, VisibleBytes: 20, OldestVisibleAt: 100, OldestVisibleSeq: 1, ScheduledCount: 1, ScheduledBytes: 5, NextScheduledAt: 500, NextScheduledSeq: 3}
-	stB := keyspace.StreamTenantStats{ScheduledCount: 2, ScheduledBytes: 8, NextScheduledAt: 300, NextScheduledSeq: 4, MinLivePos: 3}
-	stC := keyspace.StreamTenantStats{VisibleCount: 1, VisibleBytes: 7, OldestVisibleAt: 50, OldestVisibleSeq: 1}
+	stA := streamkey.StreamTenantStats{VisibleCount: 2, VisibleBytes: 20, OldestVisibleAt: 100, OldestVisibleSeq: 1, ScheduledCount: 1, ScheduledBytes: 5, NextScheduledAt: 500, NextScheduledSeq: 3}
+	stB := streamkey.StreamTenantStats{ScheduledCount: 2, ScheduledBytes: 8, NextScheduledAt: 300, NextScheduledSeq: 4, MinLivePos: 3}
+	stC := streamkey.StreamTenantStats{VisibleCount: 1, VisibleBytes: 7, OldestVisibleAt: 50, OldestVisibleSeq: 1}
 	shardA.putTenant(t, id, a, stA)
 	shardA.putTenant(t, id, b, stB)
 	shardB.putTenant(t, id, c, stC)
-	shardA[string(keyspace.StreamShardStatsKey(id))] = keyspace.EncodeStreamShardStats(keyspace.StreamShardStats{NextSeq: 6, VisibleCount: 2, VisibleBytes: 20, ScheduledCount: 3, ScheduledBytes: 13})
-	shardB[string(keyspace.StreamShardStatsKey(id))] = keyspace.EncodeStreamShardStats(keyspace.StreamShardStats{NextSeq: 2, VisibleCount: 1, VisibleBytes: 7})
+	shardA[string(streamkey.StreamShardStatsKey(id))] = streamkey.EncodeStreamShardStats(streamkey.StreamShardStats{NextSeq: 6, VisibleCount: 2, VisibleBytes: 20, ScheduledCount: 3, ScheduledBytes: 13})
+	shardB[string(streamkey.StreamShardStatsKey(id))] = streamkey.EncodeStreamShardStats(streamkey.StreamShardStats{NextSeq: 2, VisibleCount: 1, VisibleBytes: 7})
 	look := lookShards(shardA, shardB)
 
 	got, err := ReadStreamTotals(look, pageStatement(t), id)

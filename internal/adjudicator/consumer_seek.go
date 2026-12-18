@@ -10,12 +10,14 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // takesVisible reports whether c takes for t, one of its tenants, the event
 // ev that becomes visible (keyspace.ConsumerTenantStats.TakesVisible).
-func (c *runConsumer) takesVisible(t *runCTenant, ev keyspace.ConsumerEvent) bool {
+func (c *runConsumer) takesVisible(t *runCTenant, ev consumerkey.ConsumerEvent) bool {
 	return c.queue || t.stats.TakesVisible(c.meta, ev.VisibleAt, ev.Seq)
 }
 
@@ -51,19 +53,19 @@ func (r *streamRun) seek(op commitrequest.ConsumerSeek) error {
 	if !defectOn(defectSeekKeepsReceipts) {
 		st.SeekEpoch++
 	}
-	st.SeekFloor, st.SeekFloorAt, st.SeekFloorSeq = keyspace.SeekFloorNone, 0, 0
-	backfill := keyspace.ConsumerSeekBackfill{At: math.MinInt64, Until: r.now}
+	st.SeekFloor, st.SeekFloorAt, st.SeekFloorSeq = consumerkey.SeekFloorNone, 0, 0
+	backfill := consumerkey.ConsumerSeekBackfill{At: math.MinInt64, Until: r.now}
 	st.SeekBackfill = opt.Some(backfill)
 	switch op.To {
 	case commitrequest.SeekEarliest:
 	case commitrequest.SeekLatest:
-		st.SeekBackfill = opt.None[keyspace.ConsumerSeekBackfill]()
+		st.SeekBackfill = opt.None[consumerkey.ConsumerSeekBackfill]()
 	case commitrequest.SeekTime:
-		st.SeekFloor, st.SeekFloorAt = keyspace.SeekFloorTime, op.TimeMicros
+		st.SeekFloor, st.SeekFloorAt = consumerkey.SeekFloorTime, op.TimeMicros
 		backfill.At = op.TimeMicros
 		st.SeekBackfill = opt.Some(backfill)
 	case commitrequest.SeekSeq:
-		st.SeekFloor, st.SeekFloorSeq = keyspace.SeekFloorSeq, op.Seq
+		st.SeekFloor, st.SeekFloorSeq = consumerkey.SeekFloorSeq, op.Seq
 	}
 	if st.SeekBackfill.IsSome() {
 		done, ok := r.seekFill(c, t, commitrequest.MaxSeekEvents())
@@ -76,7 +78,7 @@ func (r *streamRun) seek(op commitrequest.ConsumerSeek) error {
 	}
 	switch {
 	case st.SeekBackfill.IsSome() && !was:
-		key, err := keyspace.ConsumerSeekKey(c.id, t.tenant)
+		key, err := consumerkey.ConsumerSeekKey(c.id, t.tenant)
 		if err != nil {
 			return err
 		}
@@ -90,13 +92,13 @@ func (r *streamRun) seek(op commitrequest.ConsumerSeek) error {
 }
 
 // endSeekBackfill clears the cursor of the backfill of a SEEK in st.
-func endSeekBackfill(st *keyspace.ConsumerTenantStats) {
-	st.SeekBackfill = opt.None[keyspace.ConsumerSeekBackfill]()
+func endSeekBackfill(st *consumerkey.ConsumerTenantStats) {
+	st.SeekBackfill = opt.None[consumerkey.ConsumerSeekBackfill]()
 }
 
 // moveSeekCursor moves the cursor of the backfill of the SEEK of st to the
 // visible_at at and the sequence number seq.
-func moveSeekCursor(st *keyspace.ConsumerTenantStats, at ids.EpochMicros, seq uint64) {
+func moveSeekCursor(st *consumerkey.ConsumerTenantStats, at ids.EpochMicros, seq uint64) {
 	b, _ := st.SeekBackfill.Get()
 	b.At, b.Seq = at, seq
 	st.SeekBackfill = opt.Some(b)
@@ -105,7 +107,7 @@ func moveSeekCursor(st *keyspace.ConsumerTenantStats, at ids.EpochMicros, seq ui
 // delSeekKey deletes the key of t, a tenant of c, among the tenants whose
 // SEEK goes on.
 func (r *streamRun) delSeekKey(c *runConsumer, t *runCTenant) bool {
-	key, err := keyspace.ConsumerSeekKey(c.id, t.tenant)
+	key, err := consumerkey.ConsumerSeekKey(c.id, t.tenant)
 	if err != nil {
 		r.err = err
 		return false
@@ -130,7 +132,7 @@ func (r *streamRun) forget(c *runConsumer, t *runCTenant) bool {
 	if defectOn(defectSeekKeepsReceipts) {
 		return r.forgetQueue(c, t)
 	}
-	span, err := keyspace.ConsumerTransientSpan(c.id, t.tenant)
+	span, err := consumerkey.ConsumerTransientSpan(c.id, t.tenant)
 	if err != nil {
 		r.err = err
 		return false
@@ -145,10 +147,10 @@ func (r *streamRun) forget(c *runConsumer, t *runCTenant) bool {
 	}
 	c.meta.ShardDeliveringCount -= in.DeliveringCount
 	c.meta.ShardInProcessCount -= in.InProcess()
-	t.truncateBand(keyspace.BandInStream)
+	t.truncateBand(consumerkey.BandInStream)
 	r.kv.clearRange(span)
 	wasWaiting := t.stats.Waiting() > 0
-	t.stats.InStream = keyspace.ConsumerBandCounts{}
+	t.stats.InStream = consumerkey.ConsumerBandCounts{}
 	if wasWaiting {
 		has := t.stats.Waiting() > 0
 		at := ids.EpochMicros(0)
@@ -165,7 +167,7 @@ func (r *streamRun) forget(c *runConsumer, t *runCTenant) bool {
 	part := string(t.part)
 	c.forgotten[part], c.skips[part], c.touched[part], c.notify = true, nil, true, true
 	c.timers = slices.DeleteFunc(c.timers, func(op timerOp) bool {
-		return op.t != nil && op.t.part == part && op.t.band == keyspace.BandInStream
+		return op.t != nil && op.t.part == part && op.t.band == consumerkey.BandInStream
 	})
 	return true
 }
@@ -190,7 +192,7 @@ func (r *streamRun) seekFill(c *runConsumer, t *runCTenant, limit int) (done, ok
 	added := 0
 	for {
 		backfill, _ := t.stats.SeekBackfill.Get()
-		cursor, err := keyspace.StreamByVisibleAtKey(s.id, t.tenant, backfill.At, backfill.Seq)
+		cursor, err := streamkey.StreamByVisibleAtKey(s.id, t.tenant, backfill.At, backfill.Seq)
 		if err != nil {
 			r.err = err
 			return false, false
@@ -203,7 +205,7 @@ func (r *streamRun) seekFill(c *runConsumer, t *runCTenant, limit int) (done, ok
 			at   ids.EpochMicros
 			seq  uint64
 			take bool
-			ev   keyspace.ConsumerEvent
+			ev   consumerkey.ConsumerEvent
 			id   [16]byte
 		}
 		var cands []candidate
@@ -212,7 +214,7 @@ func (r *streamRun) seekFill(c *runConsumer, t *runCTenant, limit int) (done, ok
 			if next != nil && bytes.Compare(e.Key, next) >= 0 {
 				break
 			}
-			_, _, at, seq, err := keyspace.DecodeStreamByVisibleAtKey(e.Key)
+			_, _, at, seq, err := streamkey.DecodeStreamByVisibleAtKey(e.Key)
 			if err != nil {
 				r.err = err
 				return false, false
@@ -222,7 +224,7 @@ func (r *streamRun) seekFill(c *runConsumer, t *runCTenant, limit int) (done, ok
 				break
 			}
 			x := candidate{at: at, seq: seq}
-			v, err := keyspace.DecodeStreamByVisibleAtValue(e.Value)
+			v, err := streamkey.DecodeStreamByVisibleAtValue(e.Value)
 			if err != nil {
 				r.err = fmt.Errorf("stream %d: %w", s.id, err)
 				return false, false
@@ -233,12 +235,12 @@ func (r *streamRun) seekFill(c *runConsumer, t *runCTenant, limit int) (done, ok
 					return false, false
 				}
 				x.id = v.EventID
-				dlq, err := keyspace.ConsumerDLQByIDKey(c.id, t.tenant, v.EventID)
+				dlq, err := consumerkey.ConsumerDLQByIDKey(c.id, t.tenant, v.EventID)
 				if err != nil {
 					r.err = err
 					return false, false
 				}
-				skip, err := keyspace.ConsumerSeekSkipKey(c.id, t.tenant, at, seq)
+				skip, err := consumerkey.ConsumerSeekSkipKey(c.id, t.tenant, at, seq)
 				if err != nil {
 					r.err = err
 					return false, false
@@ -281,7 +283,7 @@ func (r *streamRun) seekFill(c *runConsumer, t *runCTenant, limit int) (done, ok
 		}
 		// The keys up to the last key that the window read are done, also
 		// when the run deleted them.
-		_, _, at, seq, err := keyspace.DecodeStreamByVisibleAtKey(next[:len(next)-1])
+		_, _, at, seq, err := streamkey.DecodeStreamByVisibleAtKey(next[:len(next)-1])
 		if err != nil {
 			r.err = err
 			return false, false
@@ -335,13 +337,13 @@ func (r *streamRun) visibleFrom(t *runTenant, pos []byte) (entries []commitreque
 // among them, and the keys of the events that left the DLQ, which the
 // backfill no longer reads. The run has More while a tenant had a backfill.
 func (r *streamRun) seekBackfill(c *runConsumer) {
-	w := kvcache.NewWindow(keyspace.ConsumerSeekSpan(c.id))
+	w := kvcache.NewWindow(consumerkey.ConsumerSeekSpan(c.id))
 	r.kv.loads.wantLoose(w.Span(), 1)
 	kv, found, ok := r.kv.first(w)
 	if !ok || !found {
 		return
 	}
-	_, tenant, err := keyspace.DecodeConsumerSeekKey(kv.Key)
+	_, tenant, err := consumerkey.DecodeConsumerSeekKey(kv.Key)
 	if err != nil {
 		r.err = err
 		return
@@ -363,7 +365,7 @@ func (r *streamRun) seekBackfill(c *runConsumer) {
 	// cursor can be delivered now.
 	c.notify = true
 	if done {
-		skip, err := keyspace.ConsumerSeekSkipSpan(c.id, t.tenant)
+		skip, err := consumerkey.ConsumerSeekSkipSpan(c.id, t.tenant)
 		if err != nil {
 			r.err = err
 			return

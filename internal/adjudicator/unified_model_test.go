@@ -17,6 +17,9 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
 )
@@ -123,7 +126,7 @@ type uRetry struct {
 // the backoff of its deliveries, with a jitter.
 func (m *unifiedAdjModel) retryDue(cid uint64, ev uConsEvent) int64 {
 	m.t.Helper()
-	key, err := keyspace.ConsumerInflightKey(ids.ObjectID(cid), tenantOf(ev.hasTenant, testTenantType, ev.tenant), ev.eventID)
+	key, err := consumerkey.ConsumerInflightKey(ids.ObjectID(cid), tenantOf(ev.hasTenant, testTenantType, ev.tenant), ev.eventID)
 	if err != nil {
 		m.t.Fatal(err)
 	}
@@ -131,11 +134,11 @@ func (m *unifiedAdjModel) retryDue(cid uint64, ev uConsEvent) int64 {
 	if err != nil || len(raw) == 0 {
 		m.t.Fatalf("read the record of %x after its expiry = %d bytes, %v", ev.eventID, len(raw), err)
 	}
-	f, err := keyspace.DecodeConsumerInflight(raw)
+	f, err := consumerkey.DecodeConsumerInflight(raw)
 	if err != nil {
 		m.t.Fatal(err)
 	}
-	if f.State != keyspace.StateRetryWaiting {
+	if f.State != consumerkey.StateRetryWaiting {
 		m.t.Fatalf("the record of %x after its expiry has the state %d, want waiting for a redelivery", ev.eventID, f.State)
 	}
 	return int64(f.DueAt)
@@ -464,7 +467,7 @@ func (m *unifiedAdjModel) recordDeliveries(cid uint64, ds []commitrequest.Delive
 		return
 	}
 	for _, d := range ds {
-		r, err := keyspace.DecodeReceipt(d.Receipt)
+		r, err := streamkey.DecodeReceipt(d.Receipt)
 		if err != nil {
 			m.t.Fatalf("DecodeReceipt(%q): %v", d.Receipt, err)
 		}
@@ -559,7 +562,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 		}
 		ctrKeys := make([][]byte, 7)
 		for i := range ctrKeys {
-			ck, err := keyspace.AutoIncrementKey(ids.ObjectID(uint64(600+i)), 1, keyspace.NoTenant())
+			ck, err := tablekey.AutoIncrementKey(ids.ObjectID(uint64(600+i)), 1, keyspace.NoTenant())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -771,7 +774,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 				em := ans.Emits[0]
 				st := m.streams[sid]
 				if sch.Kind == commitrequest.ScheduleAfter {
-					r, err := keyspace.DecodeReceipt(em.Receipt)
+					r, err := streamkey.DecodeReceipt(em.Receipt)
 					if err != nil {
 						t.Fatalf("DecodeReceipt scheduled: %v", err)
 					}
@@ -973,7 +976,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 		m.a.Release(emitAns.Ticket)
 
 		beforeDropLSN := m.j.last
-		dropSpan := keyspace.ConsumerStateGroupSpan(c2.ID)
+		dropSpan := consumerkey.ConsumerStateGroupSpan(c2.ID)
 		ver := m.a.catalog + 1
 		dropAns, err := m.a.Commit(t.Context(), Request{
 			Snapshot:             m.j.last,
@@ -1132,7 +1135,7 @@ func TestMultiConsumerSchedulerBudgetPingPong(t *testing.T) {
 			m.verifyC1()
 			// ACK all delivered immediately so tenants drain cleanly.
 			for _, d := range ans.Deliveries {
-				r, err := keyspace.DecodeReceipt(d.Receipt)
+				r, err := streamkey.DecodeReceipt(d.Receipt)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1273,7 +1276,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 	// NAK first 3 deliveries with 2s delay.
 	for i := range 3 {
 		d := session1Deliveries[i]
-		r, err := keyspace.DecodeReceipt(d.Receipt)
+		r, err := streamkey.DecodeReceipt(d.Receipt)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1365,7 +1368,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 
 			if !settledWhileLoading {
 				d := session1Deliveries[3]
-				r, _ := keyspace.DecodeReceipt(d.Receipt)
+				r, _ := streamkey.DecodeReceipt(d.Receipt)
 				sAns, err := m.a.Commit(t.Context(), Request{
 					Snapshot: m.j.last,
 					StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerSettle{
@@ -1443,7 +1446,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 			if acked[d.EventID] {
 				t.Fatalf("duplicate delivery of already-ACKed event %x", d.EventID)
 			}
-			r, _ := keyspace.DecodeReceipt(d.Receipt)
+			r, _ := streamkey.DecodeReceipt(d.Receipt)
 			ackOps = append(ackOps, commitrequest.ConsumerSettle{
 				Stream: sid, Consumer: c.ID, Tenant: d.Tenant,
 				EventID: d.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token, Action: commitrequest.SettleAck,
@@ -1512,7 +1515,7 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 	bm0 := []byte("\x02bm-w-0")
 	bm1 := []byte("\x02bm-w-1")
 	bm2 := []byte("\x02bm-w-2")
-	ctr0, err := keyspace.AutoIncrementKey(800, 1, keyspace.NoTenant())
+	ctr0, err := tablekey.AutoIncrementKey(800, 1, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1595,7 +1598,7 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 		}
 		// Advance counter floor via TakeNumber flush across 4 counters.
 		for i := range 4 {
-			ck, _ := keyspace.AutoIncrementKey(ids.ObjectID(uint64(810+i)), 1, keyspace.NoTenant())
+			ck, _ := tablekey.AutoIncrementKey(ids.ObjectID(uint64(810+i)), 1, keyspace.NoTenant())
 			if _, err := m.a.TakeNumber(t.Context(), Mark{Key: ck, Value: commitrequest.Counter}, 1000, 0, m.j.last, m.readCounterFn(ck)); err != nil {
 				t.Fatalf("TakeNumber during W1: %v", err)
 			}
@@ -1742,7 +1745,7 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 		// W2 due to the stale bm2 cache miss.
 		pW1 := ctrl.Arm("w2b", adjtest.WindowW1)
 		pW2 := ctrl.Arm("w2b", adjtest.WindowW2)
-		dropSpan := keyspace.ConsumerStateGroupSpan(cWQ.ID)
+		dropSpan := consumerkey.ConsumerStateGroupSpan(cWQ.ID)
 		nextVer := m.a.catalog + 1
 		w2bReq := Request{
 			Snapshot:             m.j.last,

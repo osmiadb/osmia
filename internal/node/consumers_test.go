@@ -18,6 +18,8 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
@@ -650,11 +652,11 @@ func TestAScheduleDeliversItsTicksWhilePausedAndItsDropDeletesThem(t *testing.T)
 		if _, err := executeTx(n.leader, t.Context(), tenant.Key{}, []queryprocessor.Step{{SQL: "TRIGGER SCHEDULE billing"}}, nil, nil); err != nil {
 			t.Fatal(err)
 		}
-		state := keyspace.ScheduleStateKey(id)
+		state := streamkey.ScheduleStateKey(id)
 		sh := n.global
 		ans, err := sh.adj.Load().Commit(t.Context(), commitrequest.Request{
 			Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
-			Mutations: []logentry.Mutation{logentry.TablePut{Key: state, Value: keyspace.EncodeScheduleState(keyspace.ScheduleState{})}},
+			Mutations: []logentry.Mutation{logentry.TablePut{Key: state, Value: streamkey.EncodeScheduleState(streamkey.ScheduleState{})}},
 		})
 		if err != nil || ans.Kind != commitrequest.Committed {
 			t.Fatalf("the write of the state of the automatic firing = %+v, %v", ans, err)
@@ -678,7 +680,7 @@ func TestAScheduleDeliversItsTicksWhilePausedAndItsDropDeletesThem(t *testing.T)
 			t.Fatalf("the delivery of the paused Schedule = %+v, want its tick of TRIGGER SCHEDULE at the commit time", d)
 		}
 		for name, span := range map[string]keyspace.Span{
-			"state": keyspace.ConsumerStateGroupSpan(id), "automatic firing": {Start: state, End: append(bytes.Clone(state), 0)},
+			"state": consumerkey.ConsumerStateGroupSpan(id), "automatic firing": {Start: state, End: append(bytes.Clone(state), 0)},
 		} {
 			if got := keysOf(t, n, span); got == 0 {
 				t.Fatalf("the Schedule has no keys of its %s before its drop", name)
@@ -694,8 +696,8 @@ func TestAScheduleDeliversItsTicksWhilePausedAndItsDropDeletesThem(t *testing.T)
 			t.Fatalf("the worker of a dropped Schedule gets %v, want OBJECT_NOT_FOUND of the SCHEDULE", err)
 		}
 		for name, span := range map[string]keyspace.Span{
-			"events": keyspace.StreamEventGroupSpan(id), "counts": keyspace.StreamMetaGroupSpan(id),
-			"state": keyspace.ConsumerStateGroupSpan(id), "automatic firing": {Start: state, End: append(bytes.Clone(state), 0)},
+			"events": streamkey.StreamEventGroupSpan(id), "counts": streamkey.StreamMetaGroupSpan(id),
+			"state": consumerkey.ConsumerStateGroupSpan(id), "automatic firing": {Start: state, End: append(bytes.Clone(state), 0)},
 		} {
 			if got := keysOf(t, n, span); got != 0 {
 				t.Errorf("after the drop of the Schedule its %s have %d keys, want none", name, got)

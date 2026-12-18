@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -82,7 +83,7 @@ func OutboxQuotas() OutboxLimits {
 // outbox count: the bytes of its typed columns and of the names and the
 // values of its headers, and at least the size that a small event of a
 // Stream counts.
-func OutboxEventSize(p keyspace.OutboxPayload) uint64 {
+func OutboxEventSize(p outboxkey.OutboxPayload) uint64 {
 	n := uint64(len(p.Columns))
 	for _, h := range p.Headers {
 		n += uint64(len(h.Name)) + uint64(len(h.Value))
@@ -104,33 +105,33 @@ const maxShardIDBytes = 64
 // key of its group, which a new group also puts by its age and by its
 // receiver.
 func (e OutboxEmit) MaxWrites(src keyspace.Tenant) (int, error) {
-	g := keyspace.OutboxGroup{Src: src, Dst: e.Dst, Target: e.Target}
+	g := outboxkey.OutboxGroup{Src: src, Dst: e.Dst, Target: e.Target}
 	var b writeBound
-	pos := keyspace.OutboxPos{}
-	b.add(keyspace.OutboxPayloadKey(0, g, pos))
+	pos := outboxkey.OutboxPos{}
+	b.add(outboxkey.OutboxPayloadKey(0, g, pos))
 	p := e.Payload
 	p.OriginShardID = ids.ShardID(strings.Repeat("s", maxShardIDBytes))
 	p.EmittedAtMicros = -1
 	// The request gets the catalog version of its build, which a statement
 	// does not know yet.
 	p.CatalogVersion = math.MaxUint64
-	payload, err := keyspace.EncodeOutboxPayload(p)
+	payload, err := outboxkey.EncodeOutboxPayload(p)
 	if err != nil {
 		return 0, err
 	}
 	b.n += len(payload)
-	b.add(keyspace.OutboxEntryKey(g, pos))
-	b.n += len(keyspace.EncodeOutboxEntry(keyspace.OutboxEntry{}))
-	stats := len(keyspace.EncodeOutboxStats(keyspace.OutboxStats{}))
-	b.add(keyspace.OutboxSenderStatsKey(src))
-	b.add(keyspace.OutboxShardStatsKey(), nil)
+	b.add(outboxkey.OutboxEntryKey(g, pos))
+	b.n += len(outboxkey.EncodeOutboxEntry(outboxkey.OutboxEntry{}))
+	stats := len(outboxkey.EncodeOutboxStats(outboxkey.OutboxStats{}))
+	b.add(outboxkey.OutboxSenderStatsKey(src))
+	b.add(outboxkey.OutboxShardStatsKey(), nil)
 	b.n += 2 * stats
-	count := len(keyspace.EncodeOutboxCount(0))
-	b.add(keyspace.OutboxSenderHourKey(src, 0))
-	b.add(keyspace.OutboxHourRefKey(0), nil)
+	count := len(outboxkey.EncodeOutboxCount(0))
+	b.add(outboxkey.OutboxSenderHourKey(src, 0))
+	b.add(outboxkey.OutboxHourRefKey(0), nil)
 	b.n += 2 * count
-	b.add(keyspace.OutboxGroupKey(g))
-	meta, err := keyspace.EncodeOutboxGroupMeta(keyspace.OutboxGroupMeta{
+	b.add(outboxkey.OutboxGroupKey(g))
+	meta, err := outboxkey.EncodeOutboxGroupMeta(outboxkey.OutboxGroupMeta{
 		PendingCount: math.MaxUint64, PendingBytes: math.MaxUint64, OldestEmittedAtMicros: -1,
 		TargetKind: e.TargetKind, TargetSchema: e.TargetSchema, TargetName: e.TargetName,
 	})
@@ -138,8 +139,8 @@ func (e OutboxEmit) MaxWrites(src keyspace.Tenant) (int, error) {
 		return 0, err
 	}
 	b.n += len(meta)
-	b.add(keyspace.OutboxGroupAgeKey(0, g))
-	b.add(keyspace.OutboxDestIndexKey(g))
+	b.add(outboxkey.OutboxGroupAgeKey(0, g))
+	b.add(outboxkey.OutboxDestIndexKey(g))
 	return b.n, b.err
 }
 
@@ -166,11 +167,11 @@ type OutboxEmit struct {
 	// TargetSchema and TargetName its namespace and its name, which the
 	// system view and the logs of the outbox show.
 	Target                   ids.ObjectID
-	TargetKind               keyspace.OutboxTargetKind
+	TargetKind               outboxkey.OutboxTargetKind
 	TargetSchema, TargetName string
 	// Payload is the event, without its emitted_at and its shard ID, which
 	// the commit gives it.
-	Payload keyspace.OutboxPayload
+	Payload outboxkey.OutboxPayload
 }
 
 // OutboxDeliverEvent is one event of an OutboxDeliver: its position in the
@@ -178,7 +179,7 @@ type OutboxEmit struct {
 // as the target stores it. The commit gives the event its sequence number
 // and its visible_at.
 type OutboxDeliverEvent struct {
-	Pos           keyspace.OutboxPos
+	Pos           outboxkey.OutboxPos
 	OriginShardID ids.ShardID
 	Event         logentry.StreamEvent
 }
@@ -189,7 +190,7 @@ type OutboxDeliverEvent struct {
 // stored again. When the target has no room for an event, the events before
 // it are stored, and it and the events after it wait.
 type OutboxDeliver struct {
-	Group keyspace.OutboxGroup
+	Group outboxkey.OutboxGroup
 	// Name is the name of the target with its namespace, which an error
 	// names, and Limits its limits, from the catalog that built the
 	// request.
@@ -226,7 +227,7 @@ type OutboxDeliverOutcome struct {
 // OutboxAckEvent is one event of an OutboxAck: its position in its group,
 // the hour of its emit, its ID, and whether the receiver stored it.
 type OutboxAckEvent struct {
-	Pos      keyspace.OutboxPos
+	Pos      outboxkey.OutboxPos
 	EmitHour uint64
 	EventID  [16]byte
 	Stored   bool
@@ -237,7 +238,7 @@ type OutboxAckEvent struct {
 // stored ones until the receiver retired their records. An event that the
 // outbox no longer has changes no count.
 type OutboxAck struct {
-	Group  keyspace.OutboxGroup
+	Group  outboxkey.OutboxGroup
 	Events []OutboxAckEvent
 }
 
@@ -272,7 +273,7 @@ type OutboxClearPendingRetire struct {
 // that the metrics and the logs record. The OutboxDiscarded of the Answer
 // is the number of the events that it discarded.
 type OutboxDiscard struct {
-	Group keyspace.OutboxGroup
+	Group outboxkey.OutboxGroup
 	Cause string
 	Max   int
 }
@@ -289,7 +290,7 @@ type OutboxDrop struct {
 	To     bool
 	Tenant keyspace.Tenant
 	Target opt.Val[ids.ObjectID]
-	Cutoff opt.Val[keyspace.OutboxCutoff]
+	Cutoff opt.Val[outboxkey.OutboxCutoff]
 	Max    int
 }
 
@@ -301,7 +302,7 @@ type OutboxRecordCutoff struct {
 	Dst           keyspace.Tenant
 	Target        ids.ObjectID
 	OriginShardID ids.ShardID
-	Cutoff        keyspace.OutboxCutoff
+	Cutoff        outboxkey.OutboxCutoff
 }
 
 // OutboxSweep removes, with deletions of ranges, what no event of EMIT

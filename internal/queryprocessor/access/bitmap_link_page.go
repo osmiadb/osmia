@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
@@ -72,7 +73,7 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 	}
 	originTableID := t.Def.ID
 	targetTableID := target.Def.ID
-	originRowPrefix, err := keyspace.TableRowPrefix(originTableID, originKT)
+	originRowPrefix, err := tablekey.TableRowPrefix(originTableID, originKT)
 	if err != nil {
 		return BitmapPageResult{}, err
 	}
@@ -154,14 +155,14 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 		return boundaryEncVal != nil && bytes.Equal(encVal, boundaryEncVal)
 	}
 
-	fwdPrefix, err := keyspace.IndexEntryPrefix(targetTableID, spec.id, targetKT)
+	fwdPrefix, err := tablekey.IndexEntryPrefix(targetTableID, spec.id, targetKT)
 	if err != nil {
 		return BitmapPageResult{}, err
 	}
 	fwdPrefixLen := len(fwdPrefix) + 1
 
 	parseTargetChunkKey := func(key []byte) (encVal []byte, orderVal types.Value, chunkID uint64, err error) {
-		_, _, _, bv, cid, err := keyspace.DecodeBitmapForwardKey(key, ids.TenantTypeID(target.Def.TenantTypeID()), valKind)
+		_, _, _, bv, cid, err := tablekey.DecodeBitmapForwardKey(key, ids.TenantTypeID(target.Def.TenantTypeID()), valKind)
 		if err != nil {
 			return nil, types.Value{}, 0, err
 		}
@@ -173,7 +174,7 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 			return nil, types.Value{}, 0, err
 		}
 		rest := key[fwdPrefixLen:]
-		_, afterVal, err := keyspace.DecodeBitmapValue(rest, valKind)
+		_, afterVal, err := tablekey.DecodeBitmapValue(rest, valKind)
 		if err != nil {
 			return nil, types.Value{}, 0, err
 		}
@@ -215,7 +216,7 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 		)
 
 		markGroupOCC := func(encVal []byte) error {
-			gSpan, err := keyspace.BitmapForwardValueEncodedSpan(targetTableID, spec.id, targetKT, encVal)
+			gSpan, err := tablekey.BitmapForwardValueEncodedSpan(targetTableID, spec.id, targetKT, encVal)
 			if err != nil {
 				return err
 			}
@@ -283,7 +284,7 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 						if err := acct.Pass(n); err != nil {
 							return err
 						}
-						_, _, pkBytes, err := keyspace.DecodeTableRowPrefix(key, ids.TenantTypeID(t.Def.TenantTypeID()))
+						_, _, pkBytes, err := tablekey.DecodeTableRowPrefix(key, ids.TenantTypeID(t.Def.TenantTypeID()))
 						if err != nil {
 							return err
 						}
@@ -338,7 +339,7 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 			var skippedMapBytes int64
 			var gatherErr error
 			originBM.bm.ForEach(func(rid uint64) bool {
-				mapKey, err := keyspace.RowIdMapKey(originTableID, originKT, ids.RowID(rid))
+				mapKey, err := tablekey.RowIdMapKey(originTableID, originKT, ids.RowID(rid))
 				if err != nil {
 					gatherErr = err
 					return false
@@ -827,7 +828,7 @@ func buildCrossLinkPagePhases(
 		if err != nil {
 			return nil, nil, nil, invalidPageBoundary()
 		}
-		_, _, pkBytes, err := keyspace.DecodeTableRowPrefix(rk, ids.TenantTypeID(origin.Def.TenantTypeID()))
+		_, _, pkBytes, err := tablekey.DecodeTableRowPrefix(rk, ids.TenantTypeID(origin.Def.TenantTypeID()))
 		if err != nil {
 			return nil, nil, nil, invalidPageBoundary()
 		}
@@ -892,11 +893,11 @@ func buildCrossLinkPagePhases(
 		if err != nil {
 			return nil, nil, nil, invalidPageBoundary()
 		}
-		encVal, err := keyspace.EncodeBitmapValue(keyspace.BitmapOf(kv))
+		encVal, err := tablekey.EncodeBitmapValue(tablekey.BitmapOf(kv))
 		if err != nil {
 			return nil, nil, nil, invalidPageBoundary()
 		}
-		bSpan, err = keyspace.BitmapForwardValueEncodedSpan(targetTableID, spec.id, targetKT, encVal)
+		bSpan, err = tablekey.BitmapForwardValueEncodedSpan(targetTableID, spec.id, targetKT, encVal)
 		if err != nil {
 			return nil, nil, nil, invalidPageBoundary()
 		}
@@ -917,7 +918,7 @@ func buildCrossLinkPagePhases(
 			if err != nil {
 				return nil, nil, nil, invalidPageBoundary()
 			}
-			bSpan, err = keyspace.BitmapForwardValueSpan(targetTableID, spec.id, targetKT, keyspace.BitmapOf(kv))
+			bSpan, err = tablekey.BitmapForwardValueSpan(targetTableID, spec.id, targetKT, tablekey.BitmapOf(kv))
 			if err != nil {
 				return nil, nil, nil, invalidPageBoundary()
 			}

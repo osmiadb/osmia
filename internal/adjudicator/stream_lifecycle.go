@@ -5,7 +5,7 @@ import (
 	"math"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 )
 
 // oldestTenant returns the tenant of the oldest visible event of s, with
@@ -15,7 +15,7 @@ func (r *streamRun) oldestTenant(s *runStream) (t *runTenant, visibleAt ids.Epoc
 	if !ok || !found {
 		return nil, 0, found, ok
 	}
-	_, visibleAt, seq, err := keyspace.DecodeStreamShardAgeKey(kv.Key)
+	_, visibleAt, seq, err := streamkey.DecodeStreamShardAgeKey(kv.Key)
 	if err != nil {
 		r.err = fmt.Errorf("stream %d: %w", s.id, err)
 		return nil, 0, false, false
@@ -32,7 +32,7 @@ func (r *streamRun) oldestTenant(s *runStream) (t *runTenant, visibleAt ids.Epoc
 
 // partTenant returns the tenant of s whose tenant part is part.
 func (r *streamRun) partTenant(s *runStream, part []byte) (*runTenant, bool) {
-	tenant, err := keyspace.DecodeStreamTenantPart(part)
+	tenant, err := streamkey.DecodeStreamTenantPart(part)
 	if err != nil {
 		r.err = fmt.Errorf("stream %d: %w", s.id, err)
 		return nil, false
@@ -52,12 +52,12 @@ func (r *streamRun) removeOldest(s *runStream, t *runTenant) bool {
 		r.err = fmt.Errorf("stream %d has a tenant with %d visible events and no event in its index by visible_at", s.id, t.stats.VisibleCount)
 		return false
 	}
-	_, _, visibleAt, seq, err := keyspace.DecodeStreamByVisibleAtKey(kv.Key)
+	_, _, visibleAt, seq, err := streamkey.DecodeStreamByVisibleAtKey(kv.Key)
 	if err != nil {
 		r.err = err
 		return false
 	}
-	ev, err := keyspace.DecodeStreamByVisibleAtValue(kv.Value)
+	ev, err := streamkey.DecodeStreamByVisibleAtValue(kv.Value)
 	if err != nil {
 		r.err = err
 		return false
@@ -146,7 +146,7 @@ func (r *streamRun) promoteNext(s *runStream) (done, ok bool) {
 	if !ok || !found {
 		return true, ok
 	}
-	_, at, seq, err := keyspace.DecodeStreamShardSchedKey(kv.Key)
+	_, at, seq, err := streamkey.DecodeStreamShardSchedKey(kv.Key)
 	if err != nil {
 		r.err = fmt.Errorf("stream %d: %w", s.id, err)
 		return false, false
@@ -174,8 +174,8 @@ func (r *streamRun) promoteNext(s *runStream) (done, ok bool) {
 	if found {
 		var firstAt ids.EpochMicros
 		var firstSeq uint64
-		if _, _, firstAt, firstSeq, err = keyspace.DecodeStreamSchedByTimeKey(first.Key); err == nil {
-			id, err = keyspace.DecodeStreamEventIDValue(first.Value)
+		if _, _, firstAt, firstSeq, err = streamkey.DecodeStreamSchedByTimeKey(first.Key); err == nil {
+			id, err = streamkey.DecodeStreamEventIDValue(first.Value)
 		}
 		if err != nil {
 			r.err = fmt.Errorf("stream %d: %w", s.id, err)
@@ -198,7 +198,7 @@ func (r *streamRun) promoteNext(s *runStream) (done, ok bool) {
 	if !r.unschedule(s, t, id, ev) {
 		return false, false
 	}
-	byVisible := keyspace.StreamByVisibleAtValue{
+	byVisible := streamkey.StreamByVisibleAtValue{
 		StreamEventRef: ev.StreamEventRef, EmittedAt: ev.EmittedAt, EventID: id,
 		OrderingKey: ev.OrderingKey,
 	}
@@ -217,19 +217,19 @@ func (r *streamRun) promoteNext(s *runStream) (done, ok bool) {
 // event.
 func (r *streamRun) prefetchPromotion(s *runStream, n int) {
 	for _, kv := range s.scheds.Peek(n) {
-		_, at, _, err := keyspace.DecodeStreamShardSchedKey(kv.Key)
+		_, at, _, err := streamkey.DecodeStreamShardSchedKey(kv.Key)
 		if err != nil || !r.due(at) {
 			return
 		}
-		tenant, err := keyspace.DecodeStreamTenantPart(kv.Value)
+		tenant, err := streamkey.DecodeStreamTenantPart(kv.Value)
 		if err != nil {
 			return
 		}
 		st := s.id
-		if key, err := keyspace.StreamTenantStatsKey(st, tenant); err == nil {
+		if key, err := streamkey.StreamTenantStatsKey(st, tenant); err == nil {
 			r.kv.loads.wantPoint(key)
 		}
-		if span, err := keyspace.StreamSchedByTimeSpan(st, tenant); err == nil {
+		if span, err := streamkey.StreamSchedByTimeSpan(st, tenant); err == nil {
 			r.kv.loads.wantWindow(span, streamWindow)
 		}
 		t, found := s.byPart[string(kv.Value)]
@@ -237,15 +237,15 @@ func (r *streamRun) prefetchPromotion(s *runStream, n int) {
 			continue
 		}
 		for _, e := range t.schedByTime().Peek(n) {
-			_, _, eat, _, err := keyspace.DecodeStreamSchedByTimeKey(e.Key)
+			_, _, eat, _, err := streamkey.DecodeStreamSchedByTimeKey(e.Key)
 			if err != nil || !r.due(eat) {
 				break
 			}
-			id, err := keyspace.DecodeStreamEventIDValue(e.Value)
+			id, err := streamkey.DecodeStreamEventIDValue(e.Value)
 			if err != nil {
 				break
 			}
-			if key, err := keyspace.StreamSchedByIDKey(st, tenant, id); err == nil {
+			if key, err := streamkey.StreamSchedByIDKey(st, tenant, id); err == nil {
 				r.kv.loads.wantPoint(key)
 			}
 		}

@@ -7,6 +7,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -42,12 +44,12 @@ type ConsumerTotals struct {
 // It passes each key through acct.
 func ReadConsumerTotals(look Look, acct *account.Statement, id catalog.ObjectID) (ConsumerTotals, error) {
 	var t ConsumerTotals
-	key := keyspace.ConsumerShardMetaKey(id)
+	key := consumerkey.ConsumerShardMetaKey(id)
 	err := look(key, append(bytes.Clone(key), 0), func(k, v []byte) error {
 		if err := pass(acct, len(k)+len(v)); err != nil {
 			return err
 		}
-		m, err := keyspace.DecodeConsumerShardMeta(v)
+		m, err := consumerkey.DecodeConsumerShardMeta(v)
 		if err != nil {
 			return err
 		}
@@ -72,7 +74,7 @@ type ConsumerTenant struct {
 	// Tenant is the tenant, which has no tenant ID for the events with no
 	// tenant.
 	Tenant keyspace.Tenant
-	Stats  keyspace.ConsumerTenantStats
+	Stats  consumerkey.ConsumerTenantStats
 }
 
 // ReadConsumerTenants calls fn with the counts of the Consumer consumer of
@@ -96,16 +98,16 @@ func eachTenant(look Look, acct *account.Statement, consumer, stream catalog.Obj
 	if s, ok := tn.Get(); ok {
 		return fn(keyspace.ForTenant(ids.TenantTypeID(tn.TypeID()), s))
 	}
-	owners := keyspace.StreamShardMinPosSpan(stream)
+	owners := streamkey.StreamShardMinPosSpan(stream)
 	return look(owners.Start, owners.End, func(k, v []byte) error {
 		if err := pass(acct, len(k)+len(v)); err != nil {
 			return err
 		}
-		_, _, owner, err := keyspace.DecodeStreamShardMinPosKey(k)
+		_, _, owner, err := streamkey.DecodeStreamShardMinPosKey(k)
 		if err != nil {
 			return err
 		}
-		kt, err := keyspace.DecodeStreamTenantPart(v)
+		kt, err := streamkey.DecodeStreamTenantPart(v)
 		if err != nil {
 			return err
 		}
@@ -115,7 +117,7 @@ func eachTenant(look Look, acct *account.Statement, consumer, stream catalog.Obj
 			}
 			// A tenant with live events has a key of its own, which
 			// names it.
-			live, err := hasKey(look, acct, func() ([]byte, error) { return keyspace.StreamTenantStatsKey(stream, kt) })
+			live, err := hasKey(look, acct, func() ([]byte, error) { return streamkey.StreamTenantStatsKey(stream, kt) })
 			if err != nil || live {
 				return err
 			}
@@ -136,18 +138,18 @@ func consumerTenant(look Look, acct *account.Statement, id uint64, kt keyspace.T
 
 // readConsumerTenantStats reads with look the counts of the Consumer id for
 // the tenant kt, which are zero when the shard has no key of them.
-func readConsumerTenantStats(look Look, acct *account.Statement, id uint64, kt keyspace.Tenant) (keyspace.ConsumerTenantStats, error) {
-	key, err := keyspace.ConsumerTenantStatsKey(ids.ObjectID(id), kt)
+func readConsumerTenantStats(look Look, acct *account.Statement, id uint64, kt keyspace.Tenant) (consumerkey.ConsumerTenantStats, error) {
+	key, err := consumerkey.ConsumerTenantStatsKey(ids.ObjectID(id), kt)
 	if err != nil {
 		// A tenant ID that a key cannot hold has no events.
-		return keyspace.ConsumerTenantStats{}, nil
+		return consumerkey.ConsumerTenantStats{}, nil
 	}
-	var stats keyspace.ConsumerTenantStats
+	var stats consumerkey.ConsumerTenantStats
 	err = look(key, append(bytes.Clone(key), 0), func(k, v []byte) error {
 		if err := pass(acct, len(k)+len(v)); err != nil {
 			return err
 		}
-		s, err := keyspace.DecodeConsumerTenantStats(v)
+		s, err := consumerkey.DecodeConsumerTenantStats(v)
 		if err != nil {
 			return err
 		}
@@ -163,7 +165,7 @@ func readConsumerTenantStats(look Look, acct *account.Statement, id uint64, kt k
 type QueueTenant struct {
 	Tenant   keyspace.Tenant
 	Events   TenantStreamStats
-	Delivery keyspace.ConsumerTenantStats
+	Delivery consumerkey.ConsumerTenantStats
 }
 
 // ReadQueueTenants calls fn with what look reads of each tenant of the

@@ -8,6 +8,8 @@ import (
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 )
 
 // holds reports whether an event of the Consumer id of the tenant, in the
@@ -15,8 +17,8 @@ import (
 // when the run does not have the keys.
 func (r *streamRun) holds(id ids.ObjectID, tenant keyspace.Tenant, pos uint64) (held, ok bool) {
 	ok = true
-	for _, h := range []keyspace.ConsumerHolder{keyspace.HeldByDLQ, keyspace.HeldByOutOfStream} {
-		key, err := keyspace.ConsumerHeldPosKey(id, tenant, h, pos)
+	for _, h := range []consumerkey.ConsumerHolder{consumerkey.HeldByDLQ, consumerkey.HeldByOutOfStream} {
+		key, err := consumerkey.ConsumerHeldPosKey(id, tenant, h, pos)
 		if err != nil {
 			r.err = err
 			return false, false
@@ -28,8 +30,8 @@ func (r *streamRun) holds(id ids.ObjectID, tenant keyspace.Tenant, pos uint64) (
 }
 
 // heldWindow returns the window of the positions that h holds for t.
-func (t *runCTenant) heldWindow(h keyspace.ConsumerHolder) *kvcache.Window {
-	if h == keyspace.HeldByDLQ {
+func (t *runCTenant) heldWindow(h consumerkey.ConsumerHolder) *kvcache.Window {
+	if h == consumerkey.HeldByDLQ {
 		return t.dlqHeld()
 	}
 	return t.outHeld()
@@ -38,8 +40,8 @@ func (t *runCTenant) heldWindow(h keyspace.ConsumerHolder) *kvcache.Window {
 // heldCount returns the key of the position pos that h holds for t, a
 // tenant of c, with the number of its events that hold it there, 0 when
 // none does. ok is false when the run does not have it.
-func (r *streamRun) heldCount(c *runConsumer, t *runCTenant, h keyspace.ConsumerHolder, pos uint64) (key []byte, n uint64, ok bool) {
-	key, err := keyspace.ConsumerHeldPosKey(c.id, t.tenant, h, pos)
+func (r *streamRun) heldCount(c *runConsumer, t *runCTenant, h consumerkey.ConsumerHolder, pos uint64) (key []byte, n uint64, ok bool) {
+	key, err := consumerkey.ConsumerHeldPosKey(c.id, t.tenant, h, pos)
 	if err != nil {
 		r.err = err
 		return nil, 0, false
@@ -48,7 +50,7 @@ func (r *streamRun) heldCount(c *runConsumer, t *runCTenant, h keyspace.Consumer
 	if !ok || !found {
 		return key, 0, ok
 	}
-	if n, err = keyspace.DecodeConsumerHeldCount(v); err != nil {
+	if n, err = consumerkey.DecodeConsumerHeldCount(v); err != nil {
 		r.err = fmt.Errorf("consumer %d: %w", c.id, err)
 		return nil, 0, false
 	}
@@ -57,7 +59,7 @@ func (r *streamRun) heldCount(c *runConsumer, t *runCTenant, h keyspace.Consumer
 
 // setHeld writes n, the number of the events that hold the position of key
 // for h, or deletes the key for 0, and changes the window of h.
-func (r *streamRun) setHeld(t *runCTenant, h keyspace.ConsumerHolder, key []byte, old, n uint64) {
+func (r *streamRun) setHeld(t *runCTenant, h consumerkey.ConsumerHolder, key []byte, old, n uint64) {
 	w := t.heldWindow(h)
 	if old > 0 {
 		w.Remove(key)
@@ -66,14 +68,14 @@ func (r *streamRun) setHeld(t *runCTenant, h keyspace.ConsumerHolder, key []byte
 		r.cdel(key)
 		return
 	}
-	value := keyspace.EncodeConsumerHeldCount(n)
+	value := consumerkey.EncodeConsumerHeldCount(n)
 	r.cput(key, value)
 	w.Insert(key, value)
 }
 
 // hold records that one more event of c, which h names, holds the position
 // pos for the tenant t.
-func (r *streamRun) hold(c *runConsumer, t *runCTenant, h keyspace.ConsumerHolder, pos uint64) bool {
+func (r *streamRun) hold(c *runConsumer, t *runCTenant, h consumerkey.ConsumerHolder, pos uint64) bool {
 	key, n, ok := r.heldCount(c, t, h, pos)
 	if !ok {
 		return false
@@ -81,23 +83,23 @@ func (r *streamRun) hold(c *runConsumer, t *runCTenant, h keyspace.ConsumerHolde
 	r.setHeld(t, h, key, n, n+1)
 	first := t.stats.HeldCount == 0
 	t.stats.HeldCount++
-	owner := keyspace.StreamOwnerConsumer(c.id)
+	owner := streamkey.StreamOwnerConsumer(c.id)
 	switch {
 	case first:
 	case pos < t.stats.MinHeldPos:
-		r.kv.del(keyspace.StreamShardMinPosKey(c.s.id, t.stats.MinHeldPos, owner))
+		r.kv.del(streamkey.StreamShardMinPosKey(c.s.id, t.stats.MinHeldPos, owner))
 	default:
 		return true
 	}
 	t.stats.MinHeldPos = pos
-	r.kv.put(keyspace.StreamShardMinPosKey(c.s.id, pos, owner), t.part, false)
+	r.kv.put(streamkey.StreamShardMinPosKey(c.s.id, pos, owner), t.part, false)
 	return true
 }
 
 // moveHold records that the event of c that holds the position pos for the
 // tenant t now holds it as to names, and no longer as from names: the
 // position stays held, so the lowest held position does not move.
-func (r *streamRun) moveHold(c *runConsumer, t *runCTenant, from, to keyspace.ConsumerHolder, pos uint64) bool {
+func (r *streamRun) moveHold(c *runConsumer, t *runCTenant, from, to consumerkey.ConsumerHolder, pos uint64) bool {
 	fromKey, n, ok := r.heldCount(c, t, from, pos)
 	if !ok {
 		return false
@@ -118,7 +120,7 @@ func (r *streamRun) moveHold(c *runConsumer, t *runCTenant, from, to keyspace.Co
 // release records that one event less of c, which h names, holds the
 // position pos for the tenant t. free is true when no event of c holds pos
 // any longer.
-func (r *streamRun) release(c *runConsumer, t *runCTenant, h keyspace.ConsumerHolder, pos uint64) (free, ok bool) {
+func (r *streamRun) release(c *runConsumer, t *runCTenant, h consumerkey.ConsumerHolder, pos uint64) (free, ok bool) {
 	key, n, ok := r.heldCount(c, t, h, pos)
 	if !ok {
 		return false, false
@@ -135,7 +137,7 @@ func (r *streamRun) release(c *runConsumer, t *runCTenant, h keyspace.ConsumerHo
 	if pos != t.stats.MinHeldPos {
 		return true, true
 	}
-	r.kv.del(keyspace.StreamShardMinPosKey(c.s.id, pos, keyspace.StreamOwnerConsumer(c.id)))
+	r.kv.del(streamkey.StreamShardMinPosKey(c.s.id, pos, streamkey.StreamOwnerConsumer(c.id)))
 	return true, r.moveMinHeld(c, t)
 }
 
@@ -148,7 +150,7 @@ func (r *streamRun) moveMinHeld(c *runConsumer, t *runCTenant) bool {
 		return true
 	}
 	next, found := uint64(math.MaxUint64), false
-	for _, h := range []keyspace.ConsumerHolder{keyspace.HeldByDLQ, keyspace.HeldByOutOfStream} {
+	for _, h := range []consumerkey.ConsumerHolder{consumerkey.HeldByDLQ, consumerkey.HeldByOutOfStream} {
 		kv, got, ok := r.kv.first(t.heldWindow(h))
 		if !ok {
 			return false
@@ -156,7 +158,7 @@ func (r *streamRun) moveMinHeld(c *runConsumer, t *runCTenant) bool {
 		if !got {
 			continue
 		}
-		_, _, _, pos, err := keyspace.DecodeConsumerHeldPosKey(kv.Key)
+		_, _, _, pos, err := consumerkey.DecodeConsumerHeldPosKey(kv.Key)
 		if err != nil {
 			r.err = err
 			return false
@@ -168,7 +170,7 @@ func (r *streamRun) moveMinHeld(c *runConsumer, t *runCTenant) bool {
 		return false
 	}
 	t.stats.MinHeldPos = next
-	r.kv.put(keyspace.StreamShardMinPosKey(c.s.id, next, keyspace.StreamOwnerConsumer(c.id)), t.part, false)
+	r.kv.put(streamkey.StreamShardMinPosKey(c.s.id, next, streamkey.StreamOwnerConsumer(c.id)), t.part, false)
 	return true
 }
 
@@ -177,10 +179,10 @@ func (r *streamRun) moveMinHeld(c *runConsumer, t *runCTenant) bool {
 // does: no visible event of the Stream, and no event of another Consumer
 // that holds positions. The position of an event of a Queue has no other
 // holder.
-func (r *streamRun) freePos(c *runConsumer, t *runCTenant, ev keyspace.ConsumerEvent) bool {
+func (r *streamRun) freePos(c *runConsumer, t *runCTenant, ev consumerkey.ConsumerEvent) bool {
 	s := c.s
 	if !c.queue {
-		bySeq, err := keyspace.StreamBySeqKey(s.id, t.tenant, ev.Seq)
+		bySeq, err := streamkey.StreamBySeqKey(s.id, t.tenant, ev.Seq)
 		if err != nil {
 			r.err = err
 			return false
@@ -222,8 +224,8 @@ func (r *streamRun) freePos(c *runConsumer, t *runCTenant, ev keyspace.ConsumerE
 // has them, and takes its bytes out of the bytes that the limits of the DLQ
 // count: the event is settled, or moves to the DLQ. The caller writes the
 // counts of c and of t.
-func (r *streamRun) dropRedriven(c *runConsumer, t *runCTenant, ev keyspace.ConsumerEvent) bool {
-	marker, err := keyspace.ConsumerRedrivePosKey(c.id, t.tenant, ev.Pos)
+func (r *streamRun) dropRedriven(c *runConsumer, t *runCTenant, ev consumerkey.ConsumerEvent) bool {
+	marker, err := consumerkey.ConsumerRedrivePosKey(c.id, t.tenant, ev.Pos)
 	if err != nil {
 		r.err = err
 		return false

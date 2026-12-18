@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -41,7 +42,7 @@ func rowsIn(lo, hi, step uint64) *bitmap.RoaringBitmap {
 // tableID and the tenant kt.
 func reversePrefix(t *testing.T, tableID, indexID uint64, kt keyspace.Tenant) []byte {
 	t.Helper()
-	p, err := keyspace.BitmapReversePrefix(ids.ObjectID(tableID), ids.IndexID(indexID), kt)
+	p, err := tablekey.BitmapReversePrefix(ids.ObjectID(tableID), ids.IndexID(indexID), kt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +87,7 @@ func TestTheReverseBitmapReadsOfAStatementAreOneReadOfTheirUnion(t *testing.T) {
 	recordReverse(t, tx, srcA, 2, rowsOf(50, 200))
 	union := rowsOf(1, 2, 3, 50, 100, 200)
 	got := tx.Reads()
-	span := keyspace.BitmapReverseRowSpan(prefix, 1, 200)
+	span := tablekey.BitmapReverseRowSpan(prefix, 1, 200)
 	if len(got) != 1 || !sameRows(got[0].rows, union) || !bytes.Equal(got[0].Lower, span.Start) || !bytes.Equal(got[0].Upper, span.End) {
 		t.Fatalf("two reverse reads of one index are %d reads, want one read of the union with its span", len(got))
 	}

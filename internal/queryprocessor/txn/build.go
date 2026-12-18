@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -632,7 +633,7 @@ func (b *buffer) forgetTable(id catalog.ObjectID, changes []RowChange) {
 		b.acct.Unwrite(ch.Key, b.writes[k].value)
 		delete(b.writes, k)
 	}
-	for _, span := range []keyspace.Span{keyspace.IndexEntryGroupSpan(id), keyspace.UniqueEntryGroupSpan(id), keyspace.RowIdMapGroupSpan(id)} {
+	for _, span := range []keyspace.Span{tablekey.IndexEntryGroupSpan(id), tablekey.UniqueEntryGroupSpan(id), tablekey.RowIdMapGroupSpan(id)} {
 		for _, k := range b.keys(span.Start, span.End) {
 			b.acct.Unwrite([]byte(k), b.writes[k].value)
 			delete(b.writes, k)

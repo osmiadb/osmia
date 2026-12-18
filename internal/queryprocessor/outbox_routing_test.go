@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -28,28 +29,28 @@ func TestMultiViewRoutesTheKeysOfTheOutbox(t *testing.T) {
 		}
 		return k
 	}
-	pos := keyspace.OutboxPos{SourceLSN: 4}
+	pos := outboxkey.OutboxPos{SourceLSN: 4}
 	keysOn := []struct {
 		key []byte
 		on  *instrumentedShard
 		val string
 	}{
-		{must(keyspace.OutboxSenderStatsKey(a)), r.shA, "stats-a"},
-		{must(keyspace.OutboxEntryKey(keyspace.OutboxGroup{Src: a, Dst: b, Target: 9}, pos)), r.shA, "entry-a"},
-		{must(keyspace.OutboxSenderStatsKey(none)), global, "stats-global"},
-		{must(keyspace.OutboxGroupKey(keyspace.OutboxGroup{Src: none, Dst: b, Target: 9})), global, "group-global"},
-		{must(keyspace.OutboxPayloadKey(3, keyspace.OutboxGroup{Src: b, Dst: a, Target: 9}, pos)), r.shB, "payload-b"},
-		{must(keyspace.OutboxPayloadKey(3, keyspace.OutboxGroup{Src: none, Dst: a, Target: 9}, pos)), global, "payload-global"},
-		{must(keyspace.InboxDedupEventKey(a, [16]byte{1})), r.shA, "inbox-a"},
-		{must(keyspace.InboxDedupEventKey(none, [16]byte{1})), global, "inbox-global"},
-		{must(keyspace.RetiredDedupKey(5, b, [16]byte{1})), r.shB, "retired-b"},
+		{must(outboxkey.OutboxSenderStatsKey(a)), r.shA, "stats-a"},
+		{must(outboxkey.OutboxEntryKey(outboxkey.OutboxGroup{Src: a, Dst: b, Target: 9}, pos)), r.shA, "entry-a"},
+		{must(outboxkey.OutboxSenderStatsKey(none)), global, "stats-global"},
+		{must(outboxkey.OutboxGroupKey(outboxkey.OutboxGroup{Src: none, Dst: b, Target: 9})), global, "group-global"},
+		{must(outboxkey.OutboxPayloadKey(3, outboxkey.OutboxGroup{Src: b, Dst: a, Target: 9}, pos)), r.shB, "payload-b"},
+		{must(outboxkey.OutboxPayloadKey(3, outboxkey.OutboxGroup{Src: none, Dst: a, Target: 9}, pos)), global, "payload-global"},
+		{must(outboxkey.InboxDedupEventKey(a, [16]byte{1})), r.shA, "inbox-a"},
+		{must(outboxkey.InboxDedupEventKey(none, [16]byte{1})), global, "inbox-global"},
+		{must(outboxkey.RetiredDedupKey(5, b, [16]byte{1})), r.shB, "retired-b"},
 	}
 	for _, k := range keysOn {
 		r.put(t, k.on, k.key, []byte(k.val))
 	}
 	shardState := map[string]*instrumentedShard{"state-global": global, "state-a": r.shA, "state-b": r.shB}
 	for v, sh := range shardState {
-		r.put(t, sh, keyspace.OutboxShardStatsKey(), []byte(v))
+		r.put(t, sh, outboxkey.OutboxShardStatsKey(), []byte(v))
 	}
 	mv := r.multiView(t)
 	all := append([]*instrumentedShard{global}, r.e.router.dataShards...)
@@ -64,7 +65,7 @@ func TestMultiViewRoutesTheKeysOfTheOutbox(t *testing.T) {
 			}
 		}
 	}
-	if _, _, err := mv.Get(nil, keyspace.OutboxShardStatsKey()); err == nil {
+	if _, _, err := mv.Get(nil, outboxkey.OutboxShardStatsKey()); err == nil {
 		t.Fatal("Get of a key of the state of the delivery on a shard gave no error")
 	}
 
@@ -93,11 +94,11 @@ func TestMultiViewRoutesTheKeysOfTheOutbox(t *testing.T) {
 		on   *instrumentedShard
 		want []string
 	}{
-		{span(keyspace.OutboxSenderMetaSpan(a.Scope())), r.shA, []string{"entry-a", "stats-a"}},
-		{span(keyspace.OutboxSenderMetaSpan(none.Scope())), global, []string{"group-global", "stats-global"}},
-		{span(keyspace.OutboxPayloadSpan(3, b.Scope())), r.shB, []string{"payload-b"}},
-		{span(keyspace.InboxDedupSpan(a.Scope())), r.shA, []string{"inbox-a"}},
-		{span(keyspace.RetiredDedupSpan(5, b.Scope())), r.shB, []string{"retired-b"}},
+		{span(outboxkey.OutboxSenderMetaSpan(a.Scope())), r.shA, []string{"entry-a", "stats-a"}},
+		{span(outboxkey.OutboxSenderMetaSpan(none.Scope())), global, []string{"group-global", "stats-global"}},
+		{span(outboxkey.OutboxPayloadSpan(3, b.Scope())), r.shB, []string{"payload-b"}},
+		{span(outboxkey.InboxDedupSpan(a.Scope())), r.shA, []string{"inbox-a"}},
+		{span(outboxkey.RetiredDedupSpan(5, b.Scope())), r.shB, []string{"retired-b"}},
 	} {
 		for _, reverse := range []bool{false, true} {
 			r.e.resetCounters()
@@ -112,21 +113,21 @@ func TestMultiViewRoutesTheKeysOfTheOutbox(t *testing.T) {
 			}
 		}
 	}
-	hour := keyspace.OutboxPayloadGroupSpan(3)
+	hour := outboxkey.OutboxPayloadGroupSpan(3)
 	if got, err := scan(hour, false); err != nil || !slices.Equal(got, []string{"payload-b", "payload-global"}) {
 		t.Fatalf("scan of the payloads of the hour 3 = %v, %v, want the payloads of b and of the Global Shard", got, err)
 	}
 	if _, err := scan(hour, true); err == nil {
 		t.Fatal("a reverse scan of the payloads of an hour across the shards gave no error")
 	}
-	for _, sp := range []keyspace.Span{span(keyspace.OutboxMetaSpan(keyspace.AllTenants())), keyspace.OutboxShardMetaSpan(), span(keyspace.OutboxMetaSpan(none.Scope()))} {
+	for _, sp := range []keyspace.Span{span(outboxkey.OutboxMetaSpan(keyspace.AllTenants())), outboxkey.OutboxShardMetaSpan(), span(outboxkey.OutboxMetaSpan(none.Scope()))} {
 		if _, err := scan(sp, false); err == nil {
 			t.Fatalf("a scan of [%x, %x), which reaches the state of the delivery on the shards, gave no error", sp.Start, sp.End)
 		}
 	}
 
 	got := map[ids.ShardID]string{}
-	band := keyspace.OutboxShardMetaSpan()
+	band := outboxkey.OutboxShardMetaSpan()
 	if err := mv.SystemShardLookup(band.Start, band.End, func(shardID ids.ShardID, _, value []byte) error {
 		if prev, ok := got[shardID]; ok {
 			t.Fatalf("SystemShardLookup gave the shard %s twice: %q and %q", shardID, prev, value)
@@ -152,17 +153,17 @@ func TestSystemShardLookupOfOneShardReadsItsShardWithTheStatement(t *testing.T) 
 	r := newRouting(t)
 	shards := append([]*instrumentedShard{r.e.router.global}, r.e.router.dataShards...)
 	for _, sh := range shards {
-		r.put(t, sh, keyspace.OutboxShardStatsKey(), []byte("stored-"+sh.id))
+		r.put(t, sh, outboxkey.OutboxShardStatsKey(), []byte("stored-"+sh.id))
 	}
 	tn, err := tenant.Parse(r.typeID, r.tA, "tenant")
 	if err != nil {
 		t.Fatal(err)
 	}
 	local := func(lower, upper []byte, fn func(key, value []byte) error) error {
-		return fn(keyspace.OutboxShardStatsKey(), []byte("local"))
+		return fn(outboxkey.OutboxShardStatsKey(), []byte("local"))
 	}
 	got := map[ids.ShardID]string{}
-	band := keyspace.OutboxShardMetaSpan()
+	band := outboxkey.OutboxShardMetaSpan()
 	if err := r.e.query.systemShardLookup(t.Context(), tn, local)(band.Start, band.End, func(shardID ids.ShardID, _, value []byte) error {
 		if _, ok := got[shardID]; ok {
 			t.Fatalf("the lookup read the shard %s twice", shardID)

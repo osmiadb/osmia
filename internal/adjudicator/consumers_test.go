@@ -16,6 +16,8 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -109,7 +111,7 @@ func (e *consumerEnv) stateKeys(c Consumer) int {
 	e.cs.mu.Lock()
 	defer e.cs.mu.Unlock()
 	e.cs.applyLocked()
-	span := keyspace.ConsumerStateGroupSpan(c.ID)
+	span := consumerkey.ConsumerStateGroupSpan(c.ID)
 	lo, _ := slices.BinarySearch(e.cs.keys, string(span.Start))
 	hi, _ := slices.BinarySearch(e.cs.keys, string(span.End))
 	return hi - lo
@@ -227,7 +229,7 @@ func (e *consumerEnv) deliver(t *testing.T, c Consumer, n int) []commitrequest.D
 // settle settles the delivery d with the action.
 func (e *consumerEnv) settle(t *testing.T, c Consumer, d commitrequest.Delivery, action commitrequest.SettleAction, delay time.Duration, hasDelay bool) error {
 	t.Helper()
-	r, err := keyspace.DecodeReceipt(d.Receipt)
+	r, err := streamkey.DecodeReceipt(d.Receipt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +243,7 @@ func (e *consumerEnv) settle(t *testing.T, c Consumer, d commitrequest.Delivery,
 // consumerState is what the state holds of one Consumer: each key of its
 // state, decoded.
 type consumerState struct {
-	meta    keyspace.ConsumerShardMeta
+	meta    consumerkey.ConsumerShardMeta
 	hasMeta bool
 	tenants map[string]*tenantState
 	ages    map[string]int64
@@ -254,26 +256,26 @@ type consumerState struct {
 // stateRef is a key of an event in process by state: its state, its time,
 // and its sequence number, and the value of the key.
 type stateRef struct {
-	state keyspace.ConsumerDeliveryState
+	state consumerkey.ConsumerDeliveryState
 	due   int64
 	seq   uint64
-	ref   keyspace.ConsumerUnsettled
+	ref   consumerkey.ConsumerUnsettled
 }
 
 type tenantState struct {
-	stats    keyspace.ConsumerTenantStats
+	stats    consumerkey.ConsumerTenantStats
 	hasStats bool
 	// pending and inflight hold the events of both bands, and bandOf the
 	// band of each.
-	pending   map[[16]byte]keyspace.ConsumerPending
-	places    map[[16]byte]keyspace.ConsumerQueuePos
-	inflight  map[[16]byte]keyspace.ConsumerInflight
-	bandOf    map[[16]byte]keyspace.ConsumerBand
+	pending   map[[16]byte]consumerkey.ConsumerPending
+	places    map[[16]byte]consumerkey.ConsumerQueuePos
+	inflight  map[[16]byte]consumerkey.ConsumerInflight
+	bandOf    map[[16]byte]consumerkey.ConsumerBand
 	states    map[[16]byte]stateRef
 	locks     [2]map[string][16]byte
-	unsettled [2]map[uint64]keyspace.ConsumerUnsettled
+	unsettled [2]map[uint64]consumerkey.ConsumerUnsettled
 	byOrd     [2]map[string][16]byte
-	dlq       map[[16]byte]keyspace.ConsumerDeadLetter
+	dlq       map[[16]byte]consumerkey.ConsumerDeadLetter
 	dlqByID   map[[16]byte]int64
 	dlqAt     map[[16]byte]int64
 	dlqByOrd  map[string]bool
@@ -291,12 +293,12 @@ func (s *consumerState) tenant(part []byte) *tenantState {
 	t, ok := s.tenants[string(part)]
 	if !ok {
 		t = &tenantState{
-			pending: map[[16]byte]keyspace.ConsumerPending{}, places: map[[16]byte]keyspace.ConsumerQueuePos{}, inflight: map[[16]byte]keyspace.ConsumerInflight{},
-			bandOf: map[[16]byte]keyspace.ConsumerBand{}, states: map[[16]byte]stateRef{},
+			pending: map[[16]byte]consumerkey.ConsumerPending{}, places: map[[16]byte]consumerkey.ConsumerQueuePos{}, inflight: map[[16]byte]consumerkey.ConsumerInflight{},
+			bandOf: map[[16]byte]consumerkey.ConsumerBand{}, states: map[[16]byte]stateRef{},
 			locks:     [2]map[string][16]byte{{}, {}},
-			unsettled: [2]map[uint64]keyspace.ConsumerUnsettled{{}, {}},
+			unsettled: [2]map[uint64]consumerkey.ConsumerUnsettled{{}, {}},
 			byOrd:     [2]map[string][16]byte{{}, {}},
-			dlq:       map[[16]byte]keyspace.ConsumerDeadLetter{}, dlqByID: map[[16]byte]int64{}, dlqAt: map[[16]byte]int64{}, dlqByOrd: map[string]bool{},
+			dlq:       map[[16]byte]consumerkey.ConsumerDeadLetter{}, dlqByID: map[[16]byte]int64{}, dlqAt: map[[16]byte]int64{}, dlqByOrd: map[string]bool{},
 			held: map[uint64]uint64{}, outHeld: map[uint64]uint64{}, redrivePos: map[uint64]bool{}, skips: map[[2]int64]bool{},
 		}
 		s.tenants[string(part)] = t
@@ -313,7 +315,7 @@ func (e *consumerEnv) readConsumer(t *testing.T, c Consumer) *consumerState {
 	chunks := maps.Clone(e.cs.chunks)
 	e.cs.mu.Unlock()
 	st := &consumerState{tenants: map[string]*tenantState{}, ages: map[string]int64{}, waits: map[string]int64{}, owners: map[string]uint64{}, seeking: map[string]bool{}}
-	group := keyspace.ConsumerStateGroupSpan(c.ID)
+	group := consumerkey.ConsumerStateGroupSpan(c.ID)
 	must := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -322,8 +324,8 @@ func (e *consumerEnv) readConsumer(t *testing.T, c Consumer) *consumerState {
 	}
 	for _, k := range slices.Sorted(maps.Keys(chunks)) {
 		key, v := []byte(k), chunks[k]
-		if mins := keyspace.StreamShardMinPosSpan(c.Stream); mins.Contains(key) {
-			_, pos, owner, err := keyspace.DecodeStreamShardMinPosKey(key)
+		if mins := streamkey.StreamShardMinPosSpan(c.Stream); mins.Contains(key) {
+			_, pos, owner, err := streamkey.DecodeStreamShardMinPosKey(key)
 			must(err)
 			if id, ok := owner.Consumer(); ok && id == c.ID {
 				st.owners[string(v)] = pos
@@ -333,50 +335,50 @@ func (e *consumerEnv) readConsumer(t *testing.T, c Consumer) *consumerState {
 		if !group.Contains(key) {
 			continue
 		}
-		_, tenant, rest, err := keyspace.DecodeConsumerStatePrefix(key)
+		_, tenant, rest, err := consumerkey.DecodeConsumerStatePrefix(key)
 		must(err)
-		part, err := keyspace.EncodeStreamTenantPart(tenant)
+		part, err := streamkey.EncodeStreamTenantPart(tenant)
 		must(err)
 		mark := rest[0]
-		var b keyspace.ConsumerBand
+		var b consumerkey.ConsumerBand
 		switch {
 		case mark >= 0x02 && mark <= 0x07:
-			b, mark = keyspace.BandInStream, mark-0x02
+			b, mark = consumerkey.BandInStream, mark-0x02
 		case mark >= 0x10 && mark <= 0x15:
-			b, mark = keyspace.BandOutOfStream, mark-0x10
+			b, mark = consumerkey.BandOutOfStream, mark-0x10
 		default:
 			mark += 0x20
 		}
 		switch mark {
 		case 0x20:
-			st.meta, err = keyspace.DecodeConsumerShardMeta(v)
+			st.meta, err = consumerkey.DecodeConsumerShardMeta(v)
 			st.hasMeta = true
 		case 0x21:
 			ts := st.tenant(part)
-			ts.stats, err = keyspace.DecodeConsumerTenantStats(v)
+			ts.stats, err = consumerkey.DecodeConsumerTenantStats(v)
 			ts.hasStats = true
 		case 0x00:
-			_, _, kb, pos, id, derr := keyspace.DecodeConsumerPendingKey(key)
+			_, _, kb, pos, id, derr := consumerkey.DecodeConsumerPendingKey(key)
 			must(derr)
 			ts := st.tenant(part)
 			if _, dup := ts.bandOf[id]; dup || kb != b {
 				t.Fatalf("consumer %d has an event that waits for a delivery twice", c.ID)
 			}
 			ts.places[id], ts.bandOf[id] = pos, b
-			ts.pending[id], err = keyspace.DecodeConsumerPending(v)
+			ts.pending[id], err = consumerkey.DecodeConsumerPending(v)
 		case 0x01:
-			_, _, _, id, derr := keyspace.DecodeConsumerInflightKey(key)
+			_, _, _, id, derr := consumerkey.DecodeConsumerInflightKey(key)
 			must(derr)
 			ts := st.tenant(part)
 			if _, dup := ts.bandOf[id]; dup {
 				t.Fatalf("consumer %d has an event in process twice", c.ID)
 			}
 			ts.bandOf[id] = b
-			ts.inflight[id], err = keyspace.DecodeConsumerInflight(v)
+			ts.inflight[id], err = consumerkey.DecodeConsumerInflight(v)
 		case 0x02:
-			_, _, _, state, due, seq, derr := keyspace.DecodeConsumerStateDueKey(key)
+			_, _, _, state, due, seq, derr := consumerkey.DecodeConsumerStateDueKey(key)
 			must(derr)
-			u, uerr := keyspace.DecodeConsumerUnsettled(v)
+			u, uerr := consumerkey.DecodeConsumerUnsettled(v)
 			must(uerr)
 			ts := st.tenant(part)
 			if _, dup := ts.states[u.EventID]; dup {
@@ -384,65 +386,65 @@ func (e *consumerEnv) readConsumer(t *testing.T, c Consumer) *consumerState {
 			}
 			ts.states[u.EventID] = stateRef{state: state, due: int64(due), seq: seq, ref: u}
 		case 0x03:
-			_, _, _, ok, derr := keyspace.DecodeConsumerOrderingKey(key)
+			_, _, _, ok, derr := consumerkey.DecodeConsumerOrderingKey(key)
 			must(derr)
 			st.tenant(part).locks[b][ok] = [16]byte(v)
 		case 0x04:
-			_, _, _, seq, derr := keyspace.DecodeConsumerUnsettledKey(key)
+			_, _, _, seq, derr := consumerkey.DecodeConsumerUnsettledKey(key)
 			must(derr)
-			st.tenant(part).unsettled[b][seq], err = keyspace.DecodeConsumerUnsettled(v)
+			st.tenant(part).unsettled[b][seq], err = consumerkey.DecodeConsumerUnsettled(v)
 		case 0x05:
-			_, _, _, ord, seq, derr := keyspace.DecodeConsumerUnsettledByOrdKey(key)
+			_, _, _, ord, seq, derr := consumerkey.DecodeConsumerUnsettledByOrdKey(key)
 			must(derr)
 			st.tenant(part).byOrd[b][fmt.Sprintf("%s/%d", ord, seq)] = [16]byte(v)
 		case 0x28:
-			_, _, pos, derr := keyspace.DecodeConsumerRedrivePosKey(key)
+			_, _, pos, derr := consumerkey.DecodeConsumerRedrivePosKey(key)
 			must(derr)
 			st.tenant(part).redrivePos[pos] = true
 		case 0x29:
-			_, _, at, seq, derr := keyspace.DecodeConsumerSeekSkipKey(key)
+			_, _, at, seq, derr := consumerkey.DecodeConsumerSeekSkipKey(key)
 			must(derr)
 			st.tenant(part).skips[[2]int64{int64(at), int64(seq)}] = true
 		case 0x2A:
-			_, _, at, id, derr := keyspace.DecodeConsumerDLQKey(key)
+			_, _, at, id, derr := consumerkey.DecodeConsumerDLQKey(key)
 			must(derr)
 			ts := st.tenant(part)
-			ts.dlq[id], err = keyspace.DecodeConsumerDeadLetter(v)
+			ts.dlq[id], err = consumerkey.DecodeConsumerDeadLetter(v)
 			ts.dlqAt[id] = int64(at)
 		case 0x2B:
-			_, _, id, derr := keyspace.DecodeConsumerDLQByIDKey(key)
+			_, _, id, derr := consumerkey.DecodeConsumerDLQByIDKey(key)
 			must(derr)
 			var at ids.EpochMicros
-			at, err = keyspace.DecodeConsumerTimeValue(v)
+			at, err = consumerkey.DecodeConsumerTimeValue(v)
 			st.tenant(part).dlqByID[id] = int64(at)
 		case 0x2C:
-			_, _, ord, at, id, derr := keyspace.DecodeConsumerDLQByOrdKey(key)
+			_, _, ord, at, id, derr := consumerkey.DecodeConsumerDLQByOrdKey(key)
 			must(derr)
 			st.tenant(part).dlqByOrd[fmt.Sprintf("%s/%d/%x", ord, at, id)] = true
 		case 0x2D, 0x36:
-			_, _, h, pos, derr := keyspace.DecodeConsumerHeldPosKey(key)
+			_, _, h, pos, derr := consumerkey.DecodeConsumerHeldPosKey(key)
 			must(derr)
 			held := st.tenant(part).held
-			if h == keyspace.HeldByOutOfStream {
+			if h == consumerkey.HeldByOutOfStream {
 				held = st.tenant(part).outHeld
 			}
-			held[pos], err = keyspace.DecodeConsumerHeldCount(v)
+			held[pos], err = consumerkey.DecodeConsumerHeldCount(v)
 		case 0x37:
-			_, at, ten, derr := keyspace.DecodeConsumerDLQAgeKey(key)
+			_, at, ten, derr := consumerkey.DecodeConsumerDLQAgeKey(key)
 			must(derr)
-			tp, perr := keyspace.EncodeStreamTenantPart(ten)
+			tp, perr := streamkey.EncodeStreamTenantPart(ten)
 			must(perr)
 			st.ages[string(tp)] = int64(at)
 		case 0x38:
-			_, ten, derr := keyspace.DecodeConsumerSeekKey(key)
+			_, ten, derr := consumerkey.DecodeConsumerSeekKey(key)
 			must(derr)
-			tp, perr := keyspace.EncodeStreamTenantPart(ten)
+			tp, perr := streamkey.EncodeStreamTenantPart(ten)
 			must(perr)
 			st.seeking[string(tp)] = true
 		case 0x39:
-			_, at, ten, derr := keyspace.DecodeConsumerWaitDueKey(key)
+			_, at, ten, derr := consumerkey.DecodeConsumerWaitDueKey(key)
 			must(derr)
-			tp, perr := keyspace.EncodeStreamTenantPart(ten)
+			tp, perr := streamkey.EncodeStreamTenantPart(ten)
 			must(perr)
 			if _, dup := st.waits[string(tp)]; dup {
 				t.Fatalf("consumer %d has two keys of the earliest waiting event of a tenant", c.ID)
@@ -474,7 +476,7 @@ func (e *consumerEnv) checkConsumer(t *testing.T, c Consumer) *consumerState {
 	st := e.readConsumer(t, c)
 	var delivering, inProcess, dlqCount, dlqBytes, outBytes, redrivenBytes uint64
 	for part, ts := range st.tenants {
-		var stats keyspace.ConsumerTenantStats
+		var stats consumerkey.ConsumerTenantStats
 		if ts.hasStats {
 			stats = ts.stats
 		}
@@ -482,27 +484,27 @@ func (e *consumerEnv) checkConsumer(t *testing.T, c Consumer) *consumerState {
 		if ts.hasStats == (empty && stats.SeekEpoch == 0) {
 			t.Fatalf("consumer %d: a tenant with %d pending, %d in process, %d in the DLQ, and %d SEEKs has counts: %v", c.ID, len(ts.pending), len(ts.inflight), len(ts.dlq), stats.SeekEpoch, ts.hasStats)
 		}
-		if stats.SeekEpoch == 0 && (stats.SeekFloor != keyspace.SeekFloorNone || stats.SeekBackfill.IsSome()) {
+		if stats.SeekEpoch == 0 && (stats.SeekFloor != consumerkey.SeekFloorNone || stats.SeekBackfill.IsSome()) {
 			t.Fatalf("consumer %d: a tenant with no SEEK has the place of a SEEK in its counts %+v", c.ID, stats)
 		}
 		if st.seeking[part] != stats.SeekBackfill.IsSome() || (!stats.SeekBackfill.IsSome() && len(ts.skips) > 0) {
 			t.Fatalf("consumer %d: a tenant with the backfill of a SEEK %v has the key of the SEEK %v and %d events that it does not give", c.ID, stats.SeekBackfill.IsSome(), st.seeking[part], len(ts.skips))
 		}
-		var counts [2]keyspace.ConsumerBandCounts
-		var unsettled [2]map[uint64]keyspace.ConsumerUnsettled
+		var counts [2]consumerkey.ConsumerBandCounts
+		var unsettled [2]map[uint64]consumerkey.ConsumerUnsettled
 		var byOrd [2]map[string][16]byte
 		for b := range 2 {
-			unsettled[b], byOrd[b] = map[uint64]keyspace.ConsumerUnsettled{}, map[string][16]byte{}
+			unsettled[b], byOrd[b] = map[uint64]consumerkey.ConsumerUnsettled{}, map[string][16]byte{}
 		}
 		heldWant, outWant, redriveWant := map[uint64]uint64{}, map[uint64]uint64{}, map[uint64]bool{}
 		var bytesOut, bytesRedriven uint64
-		note := func(id [16]byte, b keyspace.ConsumerBand, ev keyspace.ConsumerEvent, place keyspace.ConsumerQueuePos, redriven bool) {
-			unsettled[b][ev.Seq] = keyspace.ConsumerUnsettled{EventID: id, Pos: ev.Pos, Place: place}
+		note := func(id [16]byte, b consumerkey.ConsumerBand, ev consumerkey.ConsumerEvent, place consumerkey.ConsumerQueuePos, redriven bool) {
+			unsettled[b][ev.Seq] = consumerkey.ConsumerUnsettled{EventID: id, Pos: ev.Pos, Place: place}
 			if ev.OrderingKey.IsSome() {
 				byOrd[b][fmt.Sprintf("%s/%d", tenantFreeKey(ev.OrderingKey), ev.Seq)] = id
 			}
 			switch {
-			case b == keyspace.BandOutOfStream:
+			case b == consumerkey.BandOutOfStream:
 				outWant[ev.Pos]++
 				bytesOut += uint64(ev.Size)
 			case redriven && !c.IsQueue:
@@ -520,7 +522,7 @@ func (e *consumerEnv) checkConsumer(t *testing.T, c Consumer) *consumerState {
 				n.OldestPendingAt = pos.QueuedAt
 			}
 			n.PendingCount++
-			if !p.FromRedrive && (b != keyspace.BandInStream || pos != keyspace.VisibleQueuePos(p.Event)) {
+			if !p.FromRedrive && (b != consumerkey.BandInStream || pos != consumerkey.VisibleQueuePos(p.Event)) {
 				t.Fatalf("consumer %d: an event that waits for a delivery, not from the DLQ, has the place %+v in the band %d and visible_at %d", c.ID, pos, b, p.Event.VisibleAt)
 			}
 			note(id, b, p.Event, pos, p.FromRedrive)
@@ -531,7 +533,7 @@ func (e *consumerEnv) checkConsumer(t *testing.T, c Consumer) *consumerState {
 			b := ts.bandOf[id]
 			counts[b].Add(f.State, 1)
 			note(id, b, f.Event, f.Place, f.FromRedrive)
-			if ref, ok := ts.states[id]; !ok || ref.state != f.State || ids.EpochMicros(ref.due) != f.DueAt || ref.seq != f.Event.Seq || ref.ref != (keyspace.ConsumerUnsettled{EventID: id, Pos: f.Event.Pos, Place: f.Place}) {
+			if ref, ok := ts.states[id]; !ok || ref.state != f.State || ids.EpochMicros(ref.due) != f.DueAt || ref.seq != f.Event.Seq || ref.ref != (consumerkey.ConsumerUnsettled{EventID: id, Pos: f.Event.Pos, Place: f.Place}) {
 				t.Fatalf("consumer %d: an event in process %+v has the key by state %+v", c.ID, f, ref)
 			}
 			if !f.Delivering() {
@@ -566,7 +568,7 @@ func (e *consumerEnv) checkConsumer(t *testing.T, c Consumer) *consumerState {
 		if stats.InStream != counts[0] || stats.OutOfStream != counts[1] {
 			t.Fatalf("consumer %d part %x: the counts %+v %+v of a tenant do not count its events %+v %+v", c.ID, part, stats.InStream, stats.OutOfStream, counts[0], counts[1])
 		}
-		tenant, err := keyspace.DecodeStreamTenantPart([]byte(part))
+		tenant, err := streamkey.DecodeStreamTenantPart([]byte(part))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -623,7 +625,7 @@ func (e *consumerEnv) checkConsumer(t *testing.T, c Consumer) *consumerState {
 		} else if _, ok := st.owners[part]; ok {
 			t.Fatalf("consumer %d: a tenant with no held position has an owner key", c.ID)
 		}
-		delivering += stats.Of(keyspace.StateDelivering)
+		delivering += stats.Of(consumerkey.StateDelivering)
 		inProcess += stats.InProcess()
 		dlqCount += uint64(len(ts.dlq))
 		dlqBytes += bytesOf
@@ -729,7 +731,7 @@ func (m *modelConsumer) sync(t *testing.T, e *consumerEnv, c Consumer) {
 		if s != "delivering" {
 			continue
 		}
-		var f keyspace.ConsumerInflight
+		var f consumerkey.ConsumerInflight
 		var found bool
 		for _, ts := range st.tenants {
 			if f, found = ts.inflight[id]; found {
@@ -981,14 +983,14 @@ func TestAnExpiredDeliveryWaitsForItsBackoffAndMaxDeliverMovesItToTheDLQ(t *test
 		t.Fatalf("the deliveries at the deadline are %+v, want none before the backoff", again)
 	}
 	st := e.checkConsumer(t, c)
-	var f keyspace.ConsumerInflight
+	var f consumerkey.ConsumerInflight
 	for _, ts := range st.tenants {
 		for _, x := range ts.inflight {
 			f = x
 		}
 	}
 	lo, hi := ids.DurationMicros(expiredAt)+c.RetryDelayMinMicros, ids.DurationMicros(expiredAt)+c.RetryDelayMinMicros+c.RetryDelayMinMicros/4
-	if f.State != keyspace.StateRetryWaiting || int64(f.DueAt) < int64(lo) || int64(f.DueAt) > int64(hi) || st.meta.ShardDeliveringCount != 0 || st.meta.ShardInProcessCount != 1 {
+	if f.State != consumerkey.StateRetryWaiting || int64(f.DueAt) < int64(lo) || int64(f.DueAt) > int64(hi) || st.meta.ShardDeliveringCount != 0 || st.meta.ShardInProcessCount != 1 {
 		t.Fatalf("after the deadline the event has the state %d due at %d, and the shard %+v, want waiting for a redelivery due from %d to %d", f.State, f.DueAt, st.meta, lo, hi)
 	}
 	e.clk.add(2 * time.Second)
@@ -1026,7 +1028,7 @@ func TestTruncateDeletesTheStateOfTheConsumersForTheTenant(t *testing.T) {
 	before := e.checkConsumer(t, c)
 	e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a")})
 	after := e.checkConsumer(t, c)
-	partA, _ := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
+	partA, _ := streamkey.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
 	if _, ok := after.tenants[string(partA)]; ok {
 		t.Fatal("the state of the truncated tenant stays")
 	}
@@ -1593,7 +1595,7 @@ func (m *schedRefModel) addEmit(t *testing.T, consumerID uint64, now int64, op c
 		tn = keyspace.ForTenant(testTenantType, op.Event.Tenant)
 	}
 	visAt := em.VisibleAt.UnixMicro()
-	pkey, err := keyspace.ConsumerPendingKey(ids.ObjectID(consumerID), tn, keyspace.BandInStream, keyspace.ConsumerQueuePos{QueuedAt: ids.EpochMicros(visAt), EnqueueSeq: em.Seq}, op.Event.EventID)
+	pkey, err := consumerkey.ConsumerPendingKey(ids.ObjectID(consumerID), tn, consumerkey.BandInStream, consumerkey.ConsumerQueuePos{QueuedAt: ids.EpochMicros(visAt), EnqueueSeq: em.Seq}, op.Event.EventID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1723,7 +1725,7 @@ func (m *schedRefModel) readDue(t *testing.T, e *consumerEnv, c Consumer, ev *re
 	if ev.hasTenant {
 		tn = keyspace.ForTenant(testTenantType, ev.tenant)
 	}
-	ikey, err := keyspace.ConsumerInflightKey(c.ID, tn, ev.id)
+	ikey, err := consumerkey.ConsumerInflightKey(c.ID, tn, ev.id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1731,11 +1733,11 @@ func (m *schedRefModel) readDue(t *testing.T, e *consumerEnv, c Consumer, ev *re
 	if err != nil || len(raw) == 0 {
 		t.Fatalf("read inflight %x after a backoff = %d bytes, %v", ev.id, len(raw), err)
 	}
-	inf, err := keyspace.DecodeConsumerInflight(raw)
+	inf, err := consumerkey.DecodeConsumerInflight(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if inf.State != keyspace.StateRetryWaiting || int64(inf.DueAt) < now+int64(lo) || int64(inf.DueAt) > now+int64(hi) {
+	if inf.State != consumerkey.StateRetryWaiting || int64(inf.DueAt) < now+int64(lo) || int64(inf.DueAt) > now+int64(hi) {
 		t.Fatalf("the backoff of %x is due at %d in the state %d, want waiting for a redelivery in [%d, %d]", ev.id, inf.DueAt, inf.State, ids.DurationMicros(now)+lo, ids.DurationMicros(now)+hi)
 	}
 	return int64(inf.DueAt)
@@ -1922,7 +1924,7 @@ func (m *schedRefModel) verifyScanCursors(t *testing.T, step int, e *consumerEnv
 		if len(st.skip) == 0 {
 			continue
 		}
-		tn, err := keyspace.DecodeStreamTenantPart([]byte(part))
+		tn, err := streamkey.DecodeStreamTenantPart([]byte(part))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2181,7 +2183,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 			m.truncateTenant(tn)
 			m.reached["TRUNCATE"]++
 			ten := tenantOf(tn != "", testTenantType, tn)
-			skey, err := keyspace.ConsumerTenantStatsKey(c.ID, ten)
+			skey, err := consumerkey.ConsumerTenantStatsKey(c.ID, ten)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -2314,7 +2316,7 @@ func checkReached(t *testing.T, reached map[string]int, runs int) {
 // as the state holds them. Each event is of the tenant of ds[0].
 func (e *consumerEnv) dlqItems(t *testing.T, c Consumer, ds ...commitrequest.Delivery) []commitrequest.DeadLetter {
 	t.Helper()
-	part, err := keyspace.EncodeStreamTenantPart(tenantOf(ds[0].Tenant.HasTenant(), uint64(ds[0].Tenant.TypeID()), tenantID(ds[0].Tenant)))
+	part, err := streamkey.EncodeStreamTenantPart(tenantOf(ds[0].Tenant.HasTenant(), uint64(ds[0].Tenant.TypeID()), tenantID(ds[0].Tenant)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2509,7 +2511,7 @@ func TestARedriveSkipsAnEventThatTheRequestRemovedFromTheDLQ(t *testing.T) {
 	e.settleAll(t, c, commitrequest.SettleTerm, ds[0])
 	c.HasDeadLetterMaxSize, c.DeadLetterMaxSize = true, e.checkConsumer(t, c).meta.ShardDLQBytes
 	e.alter(t, c)
-	r, err := keyspace.DecodeReceipt(ds[1].Receipt)
+	r, err := streamkey.DecodeReceipt(ds[1].Receipt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2533,7 +2535,7 @@ func TestTruncateDeletesTheHoldOfARedrivenEvent(t *testing.T) {
 	ds := e.deliver(t, c, 1)
 	e.settleAll(t, c, commitrequest.SettleTerm, ds...)
 	e.mustCommit(t, e.redriveOf(t, c, ds...))
-	part, _ := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
+	part, _ := streamkey.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
 	if st := e.checkConsumer(t, c); len(st.owners) != 0 || st.meta.ShardDLQCount != 0 || len(st.tenants[string(part)].redrivePos) != 1 {
 		t.Fatalf("after the REDRIVE the state has %d owner keys and the counts %+v, want no owner key, an empty DLQ, and the key of the redriven position", len(st.owners), st.meta)
 	}
@@ -2557,14 +2559,14 @@ func TestARedriveKeepsTheLastError(t *testing.T) {
 	e := newConsumerEnv(newTestSet().add(c))
 	e.mustCommit(t, e.event(1, "a", ""))
 	ds := e.deliver(t, c, 1)
-	r, err := keyspace.DecodeReceipt(ds[0].Receipt)
+	r, err := streamkey.DecodeReceipt(ds[0].Receipt)
 	if err != nil {
 		t.Fatal(err)
 	}
 	e.mustCommit(t, commitrequest.ConsumerSettle{Stream: 1, Consumer: c.ID, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a"), EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
 		Action: commitrequest.SettleTerm, Reason: opt.Some("boom")})
 	lastError := func() (bool, string) {
-		part, _ := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
+		part, _ := streamkey.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
 		for _, d := range e.readConsumer(t, c).tenants[string(part)].dlq {
 			lastError, _ := d.LastError.Get()
 			return d.LastError.IsSome(), lastError
@@ -2671,7 +2673,7 @@ func TestAnExtensionPastTheEndOfTimestampFails(t *testing.T) {
 	e := newConsumerEnv(newTestSet().add(c))
 	e.mustCommit(t, e.event(1, "a", ""))
 	d := e.deliver(t, c, 1)[0]
-	r, err := keyspace.DecodeReceipt(d.Receipt)
+	r, err := streamkey.DecodeReceipt(d.Receipt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2682,11 +2684,11 @@ func TestAnExtensionPastTheEndOfTimestampFails(t *testing.T) {
 		})
 		return err
 	}
-	part, err := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
+	part, err := streamkey.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	inflight := func() keyspace.ConsumerInflight {
+	inflight := func() consumerkey.ConsumerInflight {
 		t.Helper()
 		return e.checkConsumer(t, c).tenants[string(part)].inflight[r.EventID]
 	}
@@ -2790,7 +2792,7 @@ func TestASeekKeepsTheDLQAndForgetsTheRedrivenEvents(t *testing.T) {
 		t.Fatalf("the delivery after the REDRIVE = %+v, want the redriven event", redelivered)
 	}
 	st := e.checkConsumer(t, c)
-	part, _ := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
+	part, _ := streamkey.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
 	if ts := st.tenants[string(part)]; ts.stats.HeldCount != 2 || len(ts.redrivePos) != 1 {
 		t.Fatalf("before the SEEK the counts are %+v, want the 2 events of the DLQ held, and the key of the redriven position", ts.stats)
 	}
@@ -2840,7 +2842,7 @@ func TestASeekKeepsAnEventOutOfTheStreamWithItsReceipt(t *testing.T) {
 		t.Fatalf("before the SEEK the lowest live position is %d, %v, want the redriven event at %d", lowest, ok, ds[0].Pos)
 	}
 	e.mustCommit(t, seekOf(c, "a", commitrequest.SeekEarliest, 0, 0))
-	part, _ := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
+	part, _ := streamkey.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
 	st := e.checkConsumer(t, c)
 	if ts := st.tenants[string(part)]; len(st.owners) != 1 || ts.stats.OutOfStream.DeliveringCount != 1 || ts.stats.OutOfStream.BlockedKeyCount != 1 {
 		t.Fatalf("after the SEEK the Consumer has %d owner keys and the counts %+v, want the event out of the Stream in delivery with its ordering key", len(st.owners), ts.stats)
@@ -2868,10 +2870,10 @@ func (e *consumerEnv) lowestLivePos(t *testing.T, stream logentry.StreamID) (uin
 	e.cs.applyLocked()
 	chunks := maps.Clone(e.cs.chunks)
 	e.cs.mu.Unlock()
-	span := keyspace.StreamShardMinPosSpan(stream)
+	span := streamkey.StreamShardMinPosSpan(stream)
 	for _, k := range slices.Sorted(maps.Keys(chunks)) {
 		if span.Contains([]byte(k)) {
-			_, pos, _, err := keyspace.DecodeStreamShardMinPosKey([]byte(k))
+			_, pos, _, err := streamkey.DecodeStreamShardMinPosKey([]byte(k))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -2911,7 +2913,7 @@ func TestASeekGivesTheRestOfItsEventsInBackfillSteps(t *testing.T) {
 	e.settleAll(t, c, commitrequest.SettleTerm, dead...)
 	e.mustCommit(t, seekOf(c, "a", commitrequest.SeekEarliest, 0, 0))
 	st := e.checkConsumer(t, c)
-	part, _ := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
+	part, _ := streamkey.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
 	if ts := st.tenants[string(part)]; len(ts.pending) != commitrequest.MaxSeekEvents() || !ts.stats.SeekBackfill.IsSome() {
 		t.Fatalf("the entry of the SEEK gave %d events and a backfill %v, want %d and a backfill", len(ts.pending), ts.stats.SeekBackfill.IsSome(), commitrequest.MaxSeekEvents())
 	}
@@ -3017,15 +3019,15 @@ func (e *consumerEnv) neededPositions(t *testing.T, stream logentry.StreamID, cs
 	e.cs.applyLocked()
 	chunks := maps.Clone(e.cs.chunks)
 	e.cs.mu.Unlock()
-	group := keyspace.StreamEventGroupSpan(stream)
+	group := streamkey.StreamEventGroupSpan(stream)
 	for k, v := range chunks {
 		if !group.Contains([]byte(k)) {
 			continue
 		}
-		if _, _, _, _, err := keyspace.DecodeStreamByVisibleAtKey([]byte(k)); err != nil {
+		if _, _, _, _, err := streamkey.DecodeStreamByVisibleAtKey([]byte(k)); err != nil {
 			continue
 		}
-		ev, err := keyspace.DecodeStreamByVisibleAtValue(v)
+		ev, err := streamkey.DecodeStreamByVisibleAtValue(v)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -3059,7 +3061,7 @@ func TestTheSeeksAndTheDLQsKeepTheNeededPositions(t *testing.T) {
 		pick := func(n int) int { return rng.IntN(n) }
 		consumer := func() Consumer { return live[pick(len(live))] }
 		dlqOf := func(c Consumer, tenant string) []commitrequest.DeadLetter {
-			part, err := keyspace.EncodeStreamTenantPart(tenantOf(tenant != "", testTenantType, tenant))
+			part, err := streamkey.EncodeStreamTenantPart(tenantOf(tenant != "", testTenantType, tenant))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3085,7 +3087,7 @@ func TestTheSeeksAndTheDLQsKeepTheNeededPositions(t *testing.T) {
 		withDLQ := func(c Consumer) (string, bool) {
 			var with []string
 			for _, tenant := range tenants {
-				part, _ := keyspace.EncodeStreamTenantPart(tenantOf(tenant != "", testTenantType, tenant))
+				part, _ := streamkey.EncodeStreamTenantPart(tenantOf(tenant != "", testTenantType, tenant))
 				if ts := e.readConsumer(t, c).tenants[string(part)]; ts != nil && len(ts.dlqAt) > 0 {
 					with = append(with, tenant)
 				}
@@ -3103,7 +3105,7 @@ func TestTheSeeksAndTheDLQsKeepTheNeededPositions(t *testing.T) {
 		outHeld := func() (Consumer, string, bool) {
 			for _, c := range live {
 				for _, tenant := range tenants {
-					part, _ := keyspace.EncodeStreamTenantPart(tenantOf(tenant != "", testTenantType, tenant))
+					part, _ := streamkey.EncodeStreamTenantPart(tenantOf(tenant != "", testTenantType, tenant))
 					if ts := e.readConsumer(t, c).tenants[string(part)]; ts != nil && len(ts.outHeld) > 0 {
 						return c, tenant, true
 					}
@@ -3113,7 +3115,7 @@ func TestTheSeeksAndTheDLQsKeepTheNeededPositions(t *testing.T) {
 		}
 		// seek moves the Consumer c for the tenant tenant to a random place.
 		seek := func(c Consumer, tenant string) {
-			part, _ := keyspace.EncodeStreamTenantPart(tenantOf(tenant != "", testTenantType, tenant))
+			part, _ := streamkey.EncodeStreamTenantPart(tenantOf(tenant != "", testTenantType, tenant))
 			if ts := e.readConsumer(t, c).tenants[string(part)]; ts != nil && len(ts.outHeld) > 0 {
 				seen["a SEEK of a tenant with redriven events"]++
 			}
@@ -3217,7 +3219,7 @@ func TestTheSeeksAndTheDLQsKeepTheNeededPositions(t *testing.T) {
 					e.mustCommit(t, commitrequest.StreamPurgeTenant{Stream: 1, TenantTypeID: testTenantType, Tenant: tenant})
 				}
 			case k == 13 && len(live) == 2 && step > 300:
-				span := keyspace.ConsumerStateGroupSpan(c2.ID)
+				span := consumerkey.ConsumerStateGroupSpan(c2.ID)
 				e.changeCatalog(t, newTestSet().add(c1), logentry.TableDeleteRange{Lower: span.Start, Upper: span.End})
 				live = live[:1]
 				seen["the drop of a Consumer"]++
@@ -3251,7 +3253,7 @@ func TestTheSeeksAndTheDLQsKeepTheNeededPositions(t *testing.T) {
 // consumerOfReceipt returns the Consumer of the receipt of the delivery d.
 func consumerOfReceipt(t *testing.T, d commitrequest.Delivery) uint64 {
 	t.Helper()
-	r, err := keyspace.DecodeReceipt(d.Receipt)
+	r, err := streamkey.DecodeReceipt(d.Receipt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3368,7 +3370,7 @@ func TestANewLeaderGoesOnWithTheBackfillOfASeek(t *testing.T) {
 	e.settleAll(t, c, commitrequest.SettleTerm, ds[n-3:]...)
 	e.mustCommit(t, seekOf(c, "a", commitrequest.SeekEarliest, 0, 0))
 	e.mustCommit(t, e.redriveOf(t, c, ds[n-1]), e.deleteOf(t, c, ds[n-2]))
-	part, err := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
+	part, err := streamkey.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
 	if err != nil {
 		t.Fatal(err)
 	}

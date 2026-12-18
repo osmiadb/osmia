@@ -59,6 +59,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
@@ -166,12 +167,12 @@ type Txn interface {
 	// NameReceipt records that a statement names the receipt r: a CANCEL or
 	// a settlement names it before it reads what kind of receipt r is. It
 	// fails with INVALID_REQUEST when a statement named r before.
-	NameReceipt(r keyspace.Receipt) error
+	NameReceipt(r streamkey.Receipt) error
 	// Cancel deletes the scheduled event that the receipt r names at the
 	// commit. CancelNamed deletes the scheduled event of the tenant tn of
 	// the Stream id, whose name with its namespace is stream, with the name
 	// name at the commit, and reports whether there is such an event.
-	Cancel(r keyspace.Receipt) error
+	Cancel(r streamkey.Receipt) error
 	CancelNamed(id catalog.ObjectID, objectType, stream string, tn keyspace.Tenant, name string) (bool, error)
 	// Settle settles the delivery that s names at the commit, where the
 	// Adjudicator checks that the delivery is still in progress.

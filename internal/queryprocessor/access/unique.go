@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -43,7 +43,7 @@ func uniqueCheck(def *catalog.Table, u catalog.Unique) func(tx Txn, acct *accoun
 				return nil
 			}
 		}
-		span, err := keyspace.UniqueEntryValuesSpan(def.ID, u.ID, e.kt, e.values)
+		span, err := tablekey.UniqueEntryValuesSpan(def.ID, u.ID, e.kt, e.values)
 		if err != nil {
 			return err
 		}

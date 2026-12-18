@@ -69,6 +69,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -288,7 +289,7 @@ func (t *Tx) ColumnarView(tableID ids.ObjectID, kt keyspace.Tenant) (ColumnarVie
 	if !ok || t.wroteCatalog {
 		return nil, nil
 	}
-	prefix, err := keyspace.TableRowPrefix(tableID, kt)
+	prefix, err := tablekey.TableRowPrefix(tableID, kt)
 	if err != nil {
 		return nil, err
 	}
@@ -733,7 +734,7 @@ func (t *Tx) RecordReadReverseBitmap(src catalog.ReadSource, tableID ids.ObjectI
 	if err := t.Failed(); err != nil {
 		return err
 	}
-	prefix, err := keyspace.BitmapReversePrefix(tableID, indexID, kt)
+	prefix, err := tablekey.BitmapReversePrefix(tableID, indexID, kt)
 	if err != nil {
 		return err
 	}
@@ -1055,7 +1056,7 @@ func (t *Tx) PutRow(key, value []byte, rows Rows) {
 		t.wrote(logentry.TablePut{Key: key})
 	}
 	for id := range t.truncated {
-		if span := keyspace.TableRowGroupSpan(id); bytes.Compare(key, span.Start) >= 0 && bytes.Compare(key, span.End) < 0 {
+		if span := tablekey.TableRowGroupSpan(id); bytes.Compare(key, span.Start) >= 0 && bytes.Compare(key, span.End) < 0 {
 			delete(t.truncated, id)
 		}
 	}

@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -188,10 +189,10 @@ func (r *ReadOnly) EmitAsync(catalog.ObjectID, string, string, string, string, k
 func (r *ReadOnly) Emits() int { return 0 }
 
 // NameReceipt names no receipt, because a query writes nothing.
-func (r *ReadOnly) NameReceipt(keyspace.Receipt) error { return r.refuse() }
+func (r *ReadOnly) NameReceipt(streamkey.Receipt) error { return r.refuse() }
 
 // Cancel cancels no event, because a query writes nothing.
-func (r *ReadOnly) Cancel(keyspace.Receipt) error { return r.refuse() }
+func (r *ReadOnly) Cancel(streamkey.Receipt) error { return r.refuse() }
 
 // CancelNamed cancels no event, because a query writes nothing.
 func (r *ReadOnly) CancelNamed(catalog.ObjectID, string, string, keyspace.Tenant, string) (bool, error) {

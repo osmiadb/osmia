@@ -23,6 +23,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
@@ -380,23 +381,23 @@ func (r *smRun) apply(muts ...logentry.Mutation) error {
 
 // rowKey returns the key of the row pk of the tenant tn of t.
 func (t *smTable) rowKey(tn, pk string) ([]byte, error) {
-	prefix, err := keyspace.TableRowPrefix(ids.ObjectID(t.id), t.tenant(tn))
+	prefix, err := tablekey.TableRowPrefix(ids.ObjectID(t.id), t.tenant(tn))
 	return append(prefix, pk...), err
 }
 
 // encTenant returns the tenant part of the keys of the rows of tn.
 func (t *smTable) encTenant(tn string) (string, error) {
-	prefix, err := keyspace.TableRowPrefix(ids.ObjectID(t.id), t.tenant(tn))
+	prefix, err := tablekey.TableRowPrefix(ids.ObjectID(t.id), t.tenant(tn))
 	if err != nil {
 		return "", err
 	}
-	return string(prefix[len(keyspace.TableRowGroupSpan(ids.ObjectID(t.id)).Start):]), nil
+	return string(prefix[len(tablekey.TableRowGroupSpan(ids.ObjectID(t.id)).Start):]), nil
 }
 
 // tenantOfEnc returns the tenant ID of the tenant part enc of a key of a row
 // of t.
 func (t *smTable) tenantOfEnc(enc []byte) (string, error) {
-	_, tn, _, err := keyspace.DecodeTableRowPrefix(append(slices.Clone(keyspace.TableRowGroupSpan(ids.ObjectID(t.id)).Start), enc...), ids.TenantTypeID(t.typeID))
+	_, tn, _, err := tablekey.DecodeTableRowPrefix(append(slices.Clone(tablekey.TableRowGroupSpan(ids.ObjectID(t.id)).Start), enc...), ids.TenantTypeID(t.typeID))
 	if err != nil {
 		return "", err
 	}
@@ -654,7 +655,7 @@ func (r *smRun) runningStep() (int, bool) {
 
 // counterKey returns the key of the counter of the Row IDs of tn.
 func (t *smTable) counterKey(tn string) ([]byte, error) {
-	return keyspace.RowIdCounterKey(ids.ObjectID(t.id), t.tenant(tn))
+	return tablekey.RowIdCounterKey(ids.ObjectID(t.id), t.tenant(tn))
 }
 
 // put inserts new rows of a random tenant of t in one entry.
@@ -702,7 +703,7 @@ func (r *smRun) newPK(prefix string) string {
 // insertMuts returns the mutations of an insert of the row pk of tn, and
 // adds the row to the model.
 func (r *smRun) insertMuts(t *smTable, tn, pk string, row smRow) ([]logentry.Mutation, error) {
-	idKey, err := keyspace.RowIdMapKey(ids.ObjectID(t.id), t.tenant(tn), ids.RowID(row.rowID))
+	idKey, err := tablekey.RowIdMapKey(ids.ObjectID(t.id), t.tenant(tn), ids.RowID(row.rowID))
 	if err != nil {
 		return nil, err
 	}
@@ -779,7 +780,7 @@ func (r *smRun) del(t *smTable) error {
 	for _, pk := range pks {
 		r.cov.deletes++
 		row := t.rows[tn][pk]
-		idKey, err := keyspace.RowIdMapKey(ids.ObjectID(t.id), t.tenant(tn), ids.RowID(row.rowID))
+		idKey, err := tablekey.RowIdMapKey(ids.ObjectID(t.id), t.tenant(tn), ids.RowID(row.rowID))
 		if err != nil {
 			return err
 		}
@@ -894,11 +895,11 @@ func (t *smTable) tenantDeletes(tn string, byRows bool) ([]logentry.Mutation, er
 			return nil, err
 		}
 	} else {
-		rows, err := keyspace.TableRowSpan(ids.ObjectID(t.id), t.tenant(tn).Scope())
+		rows, err := tablekey.TableRowSpan(ids.ObjectID(t.id), t.tenant(tn).Scope())
 		if err != nil {
 			return nil, err
 		}
-		ids, err := keyspace.RowIdMapSpan(ids.ObjectID(t.id), t.tenant(tn).Scope())
+		ids, err := tablekey.RowIdMapSpan(ids.ObjectID(t.id), t.tenant(tn).Scope())
 		if err != nil {
 			return nil, err
 		}
@@ -919,7 +920,7 @@ func (t *smTable) rowDeletes(tn string) ([]logentry.Mutation, error) {
 		if err != nil {
 			return nil, err
 		}
-		idKey, err := keyspace.RowIdMapKey(ids.ObjectID(t.id), t.tenant(tn), ids.RowID(t.rows[tn][pk].rowID))
+		idKey, err := tablekey.RowIdMapKey(ids.ObjectID(t.id), t.tenant(tn), ids.RowID(t.rows[tn][pk].rowID))
 		if err != nil {
 			return nil, err
 		}
@@ -948,7 +949,7 @@ func (t *smTable) tableDeletes(byRows bool) ([]logentry.Mutation, error) {
 			muts = append(muts, m...)
 		}
 	} else {
-		rows, ids, counters := keyspace.TableRowGroupSpan(ids.ObjectID(t.id)), keyspace.RowIdMapGroupSpan(ids.ObjectID(t.id)), keyspace.RowIdCounterGroupSpan(ids.ObjectID(t.id))
+		rows, ids, counters := tablekey.TableRowGroupSpan(ids.ObjectID(t.id)), tablekey.RowIdMapGroupSpan(ids.ObjectID(t.id)), tablekey.RowIdCounterGroupSpan(ids.ObjectID(t.id))
 		muts = []logentry.Mutation{
 			logentry.TableDeleteRange{Lower: rows.Start, Upper: rows.End},
 			logentry.TableDeleteRange{Lower: ids.Start, Upper: ids.End},
@@ -1807,16 +1808,16 @@ type smKV struct {
 func (q *smQuery) kvRows(v *statemachine.View, t *smTable, fn func(tn, pk string, rowID uint64, vals map[uint64]columnar.Value) error) error {
 	if q.tenant != nil {
 		tn := *q.tenant
-		lower, err := keyspace.RowIdMapKey(ids.ObjectID(t.id), t.tenant(tn), ids.RowID(q.lo))
+		lower, err := tablekey.RowIdMapKey(ids.ObjectID(t.id), t.tenant(tn), ids.RowID(q.lo))
 		if err != nil {
 			return err
 		}
-		upper, err := keyspace.RowIdMapKey(ids.ObjectID(t.id), t.tenant(tn), ids.RowID(q.hi+1))
+		upper, err := tablekey.RowIdMapKey(ids.ObjectID(t.id), t.tenant(tn), ids.RowID(q.hi+1))
 		if err != nil {
 			return err
 		}
 		return v.Scan(lower, upper, func(key, pk []byte) error {
-			_, _, rowID, err := keyspace.DecodeRowIdMapKey(key, ids.TenantTypeID(t.typeID))
+			_, _, rowID, err := tablekey.DecodeRowIdMapKey(key, ids.TenantTypeID(t.typeID))
 			if err != nil {
 				return err
 			}
@@ -1829,9 +1830,9 @@ func (q *smQuery) kvRows(v *statemachine.View, t *smTable, fn func(tn, pk string
 	}
 	if *q.all == nil {
 		*q.all = []smKV{}
-		span := keyspace.TableRowGroupSpan(ids.ObjectID(t.id))
+		span := tablekey.TableRowGroupSpan(ids.ObjectID(t.id))
 		err := v.Scan(span.Start, span.End, func(key, value []byte) error {
-			_, ks, rest, err := keyspace.DecodeTableRowPrefix(key, ids.TenantTypeID(t.typeID))
+			_, ks, rest, err := tablekey.DecodeTableRowPrefix(key, ids.TenantTypeID(t.typeID))
 			if err != nil {
 				return err
 			}

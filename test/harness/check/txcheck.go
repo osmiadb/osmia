@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -2520,7 +2521,7 @@ func isEntryKey(key []byte) bool {
 
 // RowTable returns the ID of the table of the row whose key is key.
 func RowTable(key []byte) (catalog.ObjectID, error) {
-	id, _, _, err := keyspace.DecodeTableRowPrefix(key, 0)
+	id, _, _, err := tablekey.DecodeTableRowPrefix(key, 0)
 	if err != nil {
 		return 0, fmt.Errorf("decode the key of a row: %w", err)
 	}

@@ -11,7 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -36,7 +36,7 @@ func (c *stateReadClock) Now() time.Time {
 // of the Consumer id of the stream on sh, with the delay.
 func settleOn(t *testing.T, n *Node, sh *shardUnit, stream catalog.ObjectID, id uint64, receipt string, action commitrequest.SettleAction, delay time.Duration) {
 	t.Helper()
-	r, err := keyspace.DecodeReceipt(receipt)
+	r, err := streamkey.DecodeReceipt(receipt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +161,7 @@ var deadlineCases = map[adjudicator.DeadlineKind]deadlineCase{
 		id := createSchedule(t, n, "tick", s)
 		at := clk.Now().Truncate(time.Minute).Add(time.Minute)
 		return at, func() bool {
-			st := readState(t, n.global, func(v *statemachine.View) (keyspace.ScheduleState, error) { return readScheduleState(v, id) })
+			st := readState(t, n.global, func(v *statemachine.View) (streamkey.ScheduleState, error) { return readScheduleState(v, id) })
 			return st.HasLastScheduled && st.LastScheduledMicros == ids.EpochMicros(at.UnixMicro())
 		}
 	},

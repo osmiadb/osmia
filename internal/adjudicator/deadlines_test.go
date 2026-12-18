@@ -10,7 +10,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -47,7 +48,7 @@ func TestADelayedSettlementWakesTheConsumerOnlyAtTheShardCap(t *testing.T) {
 				}
 				clear(e.ready)
 				const delay = 7 * time.Second
-				r, err := keyspace.DecodeReceipt(ds[0].Receipt)
+				r, err := streamkey.DecodeReceipt(ds[0].Receipt)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -207,7 +208,7 @@ func TestTheDropOfAConsumerYieldsBetweenItsEntries(t *testing.T) {
 			t.Errorf("between the entries of its drop, the Consumer delivered %d events, want none", len(ans.Deliveries))
 		}
 	}
-	span := keyspace.ConsumerStateGroupSpan(drop.ID)
+	span := consumerkey.ConsumerStateGroupSpan(drop.ID)
 	e.changeCatalog(t, newTestSet().add(keep), logentry.TableDeleteRange{Lower: span.Start, Upper: span.End})
 	e.a.afterRetry = nil
 	if yields == 0 {
@@ -244,7 +245,7 @@ func TestTheOperationsOfAConsumerBetweenTheEntriesOfItsDropAbort(t *testing.T) {
 			Items: []commitrequest.DeadLetter{{EventID: d.EventID}}},
 		"DELETE FROM dead_letters()": commitrequest.ConsumerDeleteDLQ{Stream: drop.Stream, Consumer: drop.ID, Tenant: d.Tenant,
 			Items: []commitrequest.DeadLetter{{EventID: d.EventID}}},
-		"INSERT INTO dead_letters()": commitrequest.ConsumerInsertDLQ{Stream: drop.Stream, Consumer: drop.ID, Reason: keyspace.DeadLetterMaxDeliver,
+		"INSERT INTO dead_letters()": commitrequest.ConsumerInsertDLQ{Stream: drop.Stream, Consumer: drop.ID, Reason: consumerkey.DeadLetterMaxDeliver,
 			Event: logentry.StreamEvent{EventID: [16]byte{0x09, 15: 1}, HasTenant: d.Tenant.HasTenant(), TenantTypeID: uint64(d.Tenant.TypeID()), Tenant: tenantID(d.Tenant), Payload: []byte("x")}},
 	}
 	checked, inner := map[string]bool{}, false
@@ -280,7 +281,7 @@ func TestTheOperationsOfAConsumerBetweenTheEntriesOfItsDropAbort(t *testing.T) {
 			}
 		}
 	}
-	span := keyspace.ConsumerStateGroupSpan(drop.ID)
+	span := consumerkey.ConsumerStateGroupSpan(drop.ID)
 	e.changeCatalog(t, newTestSet().add(keep), logentry.TableDeleteRange{Lower: span.Start, Upper: span.End})
 	e.a.afterRetry = nil
 	if len(checked) != len(ops) {
@@ -308,7 +309,7 @@ func TestADropOfAConsumerThatFailsBeforeItsEntryLeavesTheConsumerServing(t *test
 		retries++
 		e.cs.readErr = failure
 	}
-	span := keyspace.ConsumerStateGroupSpan(drop.ID)
+	span := consumerkey.ConsumerStateGroupSpan(drop.ID)
 	_, err := e.a.Commit(t.Context(), Request{
 		Snapshot: e.j.last, Mutations: []logentry.Mutation{logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}},
 		ChangesCatalog: true, BaseCatalogVersion: ids.CatalogVersion(e.a.catalog), TargetCatalogVersion: opt.Some(ids.CatalogVersion(e.a.catalog + 1)),

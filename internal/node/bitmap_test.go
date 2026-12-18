@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 )
 
 // TestAdjudicatorReadChunkWiredToStorageView verifies that Node wires each
@@ -19,7 +20,7 @@ import (
 // Storage.View().
 func TestAdjudicatorReadChunkWiredToStorageView(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")
-	chunkKey, err := keyspace.BitmapForwardKey(42, 1, keyspace.NoTenant(), keyspace.BitmapOf(keyspace.Int64(7)), 0)
+	chunkKey, err := tablekey.BitmapForwardKey(42, 1, keyspace.NoTenant(), tablekey.BitmapOf(tablekey.Int64(7)), 0)
 	if err != nil {
 		t.Fatal(err)
 	}

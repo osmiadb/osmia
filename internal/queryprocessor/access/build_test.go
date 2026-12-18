@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -84,7 +85,7 @@ func (s *sink) ClearBitmapBit(key []byte, offset uint16) error {
 // ID map holds them.
 func pkOf(t *testing.T, tbl Table, r *Row) []byte {
 	t.Helper()
-	_, _, pk, err := keyspace.DecodeTableRowPrefix(r.key, ids.TenantTypeID(tbl.Def.TenantTypeID()))
+	_, _, pk, err := tablekey.DecodeTableRowPrefix(r.key, ids.TenantTypeID(tbl.Def.TenantTypeID()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +172,7 @@ func TestBuilderBuildsEachRowWithTheDefinitionOfTheCommit(t *testing.T) {
 	)
 	next := Table{TableRef: catalog.TableRef{Def: def, Name: tbl.Name}}
 	mapKey := func(rowID uint64) string {
-		k, err := keyspace.RowIdMapKey(tbl.Def.ID, keyspace.NoTenant(), ids.RowID(rowID))
+		k, err := tablekey.RowIdMapKey(tbl.Def.ID, keyspace.NoTenant(), ids.RowID(rowID))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -358,7 +359,7 @@ func (w *run) begin(t *testing.T) {
 	w.tx = txn.New(snap, w.lead, account.NewRequest(t.Context(), tenant.Key{}, account.User))
 	w.ids = map[int64]bool{}
 	for k, v := range w.base {
-		if bytes.HasPrefix([]byte(k), keyspace.TableRowGroupSpan(w.tbl.Def.ID).Start) {
+		if bytes.HasPrefix([]byte(k), tablekey.TableRowGroupSpan(w.tbl.Def.ID).Start) {
 			values, err := w.tbl.DecodeRow([]byte(k), v)
 			if err != nil {
 				t.Fatal(err)
@@ -593,7 +594,7 @@ func TestBuildAgainWritesNoEntryOfWhatTheDefinitionDropped(t *testing.T) {
 	tbl := items(t)
 	id := tbl.Def.ID
 	indexSpan := func(ix catalog.IndexID) keyspace.Span {
-		s, err := keyspace.IndexEntrySpan(id, ix, keyspace.AllTenants())
+		s, err := tablekey.IndexEntrySpan(id, ix, keyspace.AllTenants())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -619,10 +620,10 @@ func TestBuildAgainWritesNoEntryOfWhatTheDefinitionDropped(t *testing.T) {
 		// spans that it writes.
 		gone, kept []keyspace.Span
 	}{
-		{"DROP INDEX (status)", tbl, noStatus, []keyspace.Span{status}, []keyspace.Span{score, keyspace.UniqueEntryGroupSpan(id), keyspace.RowIdMapGroupSpan(id)}},
-		{"DROP CONSTRAINT code_key", tbl, noUnique, []keyspace.Span{keyspace.UniqueEntryGroupSpan(id)}, []keyspace.Span{status, score}},
-		{"the last bitmap index", tbl, noIndex, []keyspace.Span{status, score}, []keyspace.Span{keyspace.UniqueEntryGroupSpan(id), keyspace.RowIdMapGroupSpan(id)}},
-		{"the last bitmap index of a SHARED table", shared, sharedNoIndex, []keyspace.Span{status, score, keyspace.RowIdMapGroupSpan(id)}, []keyspace.Span{keyspace.UniqueEntryGroupSpan(id)}},
+		{"DROP INDEX (status)", tbl, noStatus, []keyspace.Span{status}, []keyspace.Span{score, tablekey.UniqueEntryGroupSpan(id), tablekey.RowIdMapGroupSpan(id)}},
+		{"DROP CONSTRAINT code_key", tbl, noUnique, []keyspace.Span{tablekey.UniqueEntryGroupSpan(id)}, []keyspace.Span{status, score}},
+		{"the last bitmap index", tbl, noIndex, []keyspace.Span{status, score}, []keyspace.Span{tablekey.UniqueEntryGroupSpan(id), tablekey.RowIdMapGroupSpan(id)}},
+		{"the last bitmap index of a SHARED table", shared, sharedNoIndex, []keyspace.Span{status, score, tablekey.RowIdMapGroupSpan(id)}, []keyspace.Span{tablekey.UniqueEntryGroupSpan(id)}},
 	} {
 		w := newWrites(t, c.tbl, r, 1, 2, 3, 4)
 		w.random(t, r, 8, true)
@@ -653,12 +654,12 @@ func TestBuildAgainWritesNoEntryOfWhatTheDefinitionDropped(t *testing.T) {
 		}
 		if c.def == sharedNoIndex {
 			for _, m := range again.Mutations {
-				if p, ok := m.(logentry.TablePut); ok && keyspace.TableRowGroupSpan(id).Contains(p.Key) && len(p.Value) > 0 && p.Value[0] == 0 {
+				if p, ok := m.(logentry.TablePut); ok && tablekey.TableRowGroupSpan(id).Contains(p.Key) && len(p.Value) > 0 && p.Value[0] == 0 {
 					t.Errorf("%s: the row %x has a row ID", c.name, p.Key)
 				}
 			}
 			for _, mk := range again.Marks {
-				if keyspace.RowIdCounterGroupSpan(id).Contains(mk.Key) {
+				if tablekey.RowIdCounterGroupSpan(id).Contains(mk.Key) {
 					t.Errorf("%s: the commit keeps the mark of the counter of the row IDs", c.name)
 				}
 			}
@@ -836,11 +837,11 @@ func TestTruncationFailsOnALinkThatTheTruncationDidNotCheck(t *testing.T) {
 // is not SHARED, or a SHARED table with a bitmap index.
 func TestBuilderKeepsTheCountersThatTheDefinitionUses(t *testing.T) {
 	def := indexed(t, 9)
-	auto, err := keyspace.AutoIncrementKey(9, 4, keyspace.NoTenant())
+	auto, err := tablekey.AutoIncrementKey(9, 4, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
-	rowIDs, err := keyspace.RowIdCounterKey(9, keyspace.NoTenant())
+	rowIDs, err := tablekey.RowIdCounterKey(9, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}

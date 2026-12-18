@@ -14,6 +14,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
@@ -120,42 +122,42 @@ func RuleViolations(m history.Model) []history.Violation {
 				vs = append(vs, stateViolation("the state has row_id_counter key %x of the table %d, which has no descriptor", kb, id))
 			}
 		case bytes.HasPrefix(kb, keys.RowIdMap.Tag()):
-			id, _, _, err := keyspace.DecodeRowIdMapPrefix(kb, 0)
+			id, _, _, err := tablekey.DecodeRowIdMapPrefix(kb, 0)
 			if err != nil {
 				vs = append(vs, stateViolation("the row_id_map key %x does not decode: %v", kb, err))
 			} else if tables[catalog.ObjectID(id)] == nil {
 				vs = append(vs, stateViolation("the state has row_id_map key %x of the table %d, which has no descriptor", kb, id))
 			}
 		case bytes.HasPrefix(kb, keys.IndexEntry.Tag()):
-			id, _, _, _, err := keyspace.DecodeIndexEntryPrefix(kb, 0)
+			id, _, _, _, err := tablekey.DecodeIndexEntryPrefix(kb, 0)
 			if err != nil {
 				vs = append(vs, stateViolation("the index_entry key %x does not decode: %v", kb, err))
 			} else if tables[catalog.ObjectID(id)] == nil {
 				vs = append(vs, stateViolation("the state has index_entry key %x of the table %d, which has no descriptor", kb, id))
 			}
 		case bytes.HasPrefix(kb, keys.UniqueEntry.Tag()):
-			id, _, _, _, err := keyspace.DecodeUniqueEntryPrefix(kb, 0)
+			id, _, _, _, err := tablekey.DecodeUniqueEntryPrefix(kb, 0)
 			if err != nil {
 				vs = append(vs, stateViolation("the unique_entry key %x does not decode: %v", kb, err))
 			} else if tables[catalog.ObjectID(id)] == nil {
 				vs = append(vs, stateViolation("the state has unique_entry key %x of the table %d, which has no descriptor", kb, id))
 			}
 		case bytes.HasPrefix(kb, keys.StreamEvent.Tag()):
-			id, _, _, err := keyspace.DecodeStreamEventPrefix(kb)
+			id, _, _, err := streamkey.DecodeStreamEventPrefix(kb)
 			if err != nil {
 				vs = append(vs, stateViolation("the stream_event key %x does not decode: %v", kb, err))
 			} else if streams[catalog.ObjectID(id)] == nil {
 				vs = append(vs, stateViolation("the state has stream_event key %x of the stream %d, which has no descriptor", kb, id))
 			}
 		case bytes.HasPrefix(kb, keys.StreamMeta.Tag()):
-			id, _, err := keyspace.DecodeStreamMetaPrefix(kb)
+			id, _, err := streamkey.DecodeStreamMetaPrefix(kb)
 			if err != nil {
 				vs = append(vs, stateViolation("the stream_meta key %x does not decode: %v", kb, err))
 			} else if streams[catalog.ObjectID(id)] == nil {
 				vs = append(vs, stateViolation("the state has stream_meta key %x of the stream %d, which has no descriptor", kb, id))
 			}
 		case bytes.HasPrefix(kb, keys.StreamEnd.Tag()):
-			id, err := keyspace.DecodeStreamEndKey(kb)
+			id, err := streamkey.DecodeStreamEndKey(kb)
 			if err != nil {
 				vs = append(vs, stateViolation("the stream_end key %x does not decode: %v", kb, err))
 			} else if streams[catalog.ObjectID(id)] == nil {
@@ -197,15 +199,15 @@ func RuleViolations(m history.Model) []history.Violation {
 	}
 	for _, sid := range slices.Sorted(maps.Keys(streams)) {
 		have := streamHave[sid]
-		for _, key := range within(keyspace.StreamEventGroupSpan(sid)) {
-			if _, kt, seq, err := keyspace.DecodeStreamBySeqKey([]byte(key)); err == nil {
+		for _, key := range within(streamkey.StreamEventGroupSpan(sid)) {
+			if _, kt, seq, err := streamkey.DecodeStreamBySeqKey([]byte(key)); err == nil {
 				tid, hasTenant := kt.ID()
 				if !have[streamSeqKey{hasTenant: hasTenant, tenant: tid, seq: seq}] {
 					vs = append(vs, stateViolation("the stream %d has live stream_event key %x (seq %d), which is missing from the Stream layer", sid, key, seq))
 				}
 				continue
 			}
-			if _, kt, seq, err := keyspace.DecodeStreamSchedBySeqKey([]byte(key)); err == nil {
+			if _, kt, seq, err := streamkey.DecodeStreamSchedBySeqKey([]byte(key)); err == nil {
 				tid, hasTenant := kt.ID()
 				if !have[streamSeqKey{hasTenant: hasTenant, tenant: tid, seq: seq}] {
 					vs = append(vs, stateViolation("the stream %d has scheduled stream_event key %x (seq %d), which is missing from the Stream layer", sid, key, seq))
@@ -297,11 +299,11 @@ func RuleViolations(m history.Model) []history.Violation {
 		for k := range state.uniques {
 			state.uniques[k] = map[string]string{}
 		}
-		for _, key := range within(keyspace.TableRowGroupSpan(id)) {
+		for _, key := range within(tablekey.TableRowGroupSpan(id)) {
 			vs = append(vs, state.row(rules, key)...)
 		}
 		// Verify unique entries.
-		for _, key := range within(keyspace.UniqueEntryGroupSpan(id)) {
+		for _, key := range within(tablekey.UniqueEntryGroupSpan(id)) {
 			if _, ok := state.entries[key]; !ok {
 				vs = append(vs, stateViolation("the table %d has the entry %x, which no row of the table gives", id, key))
 			}
@@ -314,12 +316,12 @@ func RuleViolations(m history.Model) []history.Violation {
 		// Verify row_id_counter entries.
 		hasRowIDs, hasBitmap := catalog.HasRowIDs(t), catalog.HasBitmapIndexes(t)
 		counters := map[string]uint64{}
-		for _, key := range within(keyspace.RowIdCounterGroupSpan(id)) {
+		for _, key := range within(tablekey.RowIdCounterGroupSpan(id)) {
 			if !hasRowIDs {
 				vs = append(vs, stateViolation("the table %d, which has no row IDs, has row_id_counter entry %x", id, key))
 				continue
 			}
-			if _, _, err := keyspace.DecodeRowIdCounterKey([]byte(key), ids.TenantTypeID(t.TenantTypeID())); err != nil {
+			if _, _, err := tablekey.DecodeRowIdCounterKey([]byte(key), ids.TenantTypeID(t.TenantTypeID())); err != nil {
 				vs = append(vs, stateViolation("the table %d row_id_counter key %x does not decode: %v", id, key, err))
 				continue
 			}
@@ -340,12 +342,12 @@ func RuleViolations(m history.Model) []history.Violation {
 			}
 		}
 		// Verify row_id_map entries.
-		for _, key := range within(keyspace.RowIdMapGroupSpan(id)) {
+		for _, key := range within(tablekey.RowIdMapGroupSpan(id)) {
 			if !hasRowIDs {
 				vs = append(vs, stateViolation("the table %d, which has no row IDs, has row_id_map entry %x", id, key))
 				continue
 			}
-			if _, _, _, err := keyspace.DecodeRowIdMapKey([]byte(key), ids.TenantTypeID(t.TenantTypeID())); err != nil {
+			if _, _, _, err := tablekey.DecodeRowIdMapKey([]byte(key), ids.TenantTypeID(t.TenantTypeID())); err != nil {
 				vs = append(vs, stateViolation("the table %d row_id_map key %x does not decode: %v", id, key, err))
 				continue
 			}
@@ -361,7 +363,7 @@ func RuleViolations(m history.Model) []history.Violation {
 			}
 		}
 		// Verify bitmap forward (0x00) and reverse (0x01) index entries.
-		for _, key := range within(keyspace.IndexEntryGroupSpan(id)) {
+		for _, key := range within(tablekey.IndexEntryGroupSpan(id)) {
 			if !hasBitmap {
 				vs = append(vs, stateViolation("the unindexed table %d has index_entry %x", id, key))
 				continue
@@ -592,13 +594,13 @@ func (s *tableState) row(r *stateRules, key string) []history.Violation {
 				if t.HasTenant() {
 					kt = keyspace.ForTenant(ids.TenantTypeID(t.TenantTypeID()), tn)
 				}
-				if ctrKey, cerr := keyspace.RowIdCounterKey(t.ID, kt); cerr == nil {
+				if ctrKey, cerr := tablekey.RowIdCounterKey(t.ID, kt); cerr == nil {
 					ck := string(ctrKey)
 					if rowID > s.maxRowIDs[ck] {
 						s.maxRowIDs[ck] = rowID
 					}
 				}
-				off := keyspace.BitmapChunkOffset(ids.RowID(rowID))
+				off := tablekey.BitmapChunkOffset(ids.RowID(rowID))
 				for _, fk := range be.ForwardKeys {
 					s.fwdChunks[string(fk)] = append(s.fwdChunks[string(fk)], off)
 				}
@@ -986,12 +988,12 @@ func isLiveStreamEvent(m history.Model, sid logentry.StreamID, ev logentry.Strea
 	if ev.HasTenant {
 		kt = keyspace.ForTenant(ids.TenantTypeID(ev.TenantTypeID), ev.Tenant)
 	}
-	if k, err := keyspace.StreamBySeqKey(sid, kt, ev.Seq); err == nil {
+	if k, err := streamkey.StreamBySeqKey(sid, kt, ev.Seq); err == nil {
 		if _, ok := m.Tables[string(k)]; ok {
 			return true
 		}
 	}
-	if k, err := keyspace.StreamSchedBySeqKey(sid, kt, ev.Seq); err == nil {
+	if k, err := streamkey.StreamSchedBySeqKey(sid, kt, ev.Seq); err == nil {
 		if _, ok := m.Tables[string(k)]; ok {
 			return true
 		}

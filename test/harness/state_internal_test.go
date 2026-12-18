@@ -10,7 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -175,7 +175,7 @@ func TestCheckStateStreamFalsification(t *testing.T) {
 		stateReports(t, check.CheckState(m), "stream layer has stream 999, which has no descriptor")
 
 		m2 := clone()
-		m2.Tables[string(keyspace.StreamEndKey(999))] = "x"
+		m2.Tables[string(streamkey.StreamEndKey(999))] = "x"
 		stateReports(t, check.CheckState(m2), "stream_end key", "stream 999, which has no descriptor")
 
 		m3 := clone()

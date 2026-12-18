@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
@@ -178,7 +179,7 @@ func RowIDCounterMark(key []byte) commitrequest.Mark {
 // math.MaxUint64. Row IDs are internal and never leave the DB, so TakeRowID
 // does not enqueue the counter for SaveNumbers on interactive transactions.
 func (t *Tx) TakeRowID(tableID catalog.ObjectID, ten keyspace.Tenant) (uint64, error) {
-	key, err := keyspace.RowIdCounterKey(tableID, ten)
+	key, err := tablekey.RowIdCounterKey(tableID, ten)
 	if err != nil {
 		return 0, err
 	}

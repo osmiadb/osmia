@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	internalv1 "github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -101,7 +102,7 @@ func TestTheKeyOfARowHasTheTenantIDOfItsTenantColumn(t *testing.T) {
 					t.Fatal(err)
 				}
 				s, _ := id.Get()
-				span, err := keyspace.TableRowSpan(11, keyspace.ForTenant(typestest.TenantTypeID, s).Scope())
+				span, err := tablekey.TableRowSpan(11, keyspace.ForTenant(typestest.TenantTypeID, s).Scope())
 				if err != nil || !span.Contains(key) {
 					t.Errorf("%s: the key %x of the row %#v is not in the range of the tenant %q", name, key, row, s)
 				}
@@ -243,7 +244,7 @@ func (m *memTxn) HasTruncated(catalog.ObjectID, tenant.Key) bool { return false 
 // ten, and keeps the counter at its key, as the commit of a transaction
 // does.
 func (m *memTxn) TakeRowID(tableID catalog.ObjectID, ten keyspace.Tenant) (uint64, error) {
-	key, err := keyspace.RowIdCounterKey(tableID, ten)
+	key, err := tablekey.RowIdCounterKey(tableID, ten)
 	if err != nil {
 		return 0, err
 	}
@@ -274,7 +275,7 @@ func (m *memTxn) put(t *testing.T, tbl Table, row []types.Value) {
 		t.Fatalf("EncodeRow(%#v): %v", row, err)
 	}
 	if catalog.HasRowIDs(tbl.Def) {
-		_, kt, pk, err := keyspace.DecodeTableRowPrefix(key, ids.TenantTypeID(tbl.Def.TenantTypeID()))
+		_, kt, pk, err := tablekey.DecodeTableRowPrefix(key, ids.TenantTypeID(tbl.Def.TenantTypeID()))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -282,7 +283,7 @@ func (m *memTxn) put(t *testing.T, tbl Table, row []types.Value) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		mapKey, err := keyspace.RowIdMapKey(tbl.Def.ID, kt, ids.RowID(rowID))
+		mapKey, err := tablekey.RowIdMapKey(tbl.Def.ID, kt, ids.RowID(rowID))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -348,15 +349,15 @@ func TestAScanReadsTheRowsOfTheTenantOfTheTransaction(t *testing.T) {
 // INT64, and the value of the column in the primary key.
 func TestAKeyWithATenantIDThatNoRowHasDoesNotDecode(t *testing.T) {
 	str, num, inKey := tenanted(t, 11, types.String, false), tenanted(t, 11, types.Int64, false), tenanted(t, 11, types.String, true)
-	key := func(tn string, pk ...keyspace.Value) []byte {
-		k, err := keyspace.TableRowKey(11, keyspace.ForTenant(typestest.TenantTypeID, tn), pk)
+	key := func(tn string, pk ...tablekey.Value) []byte {
+		k, err := tablekey.TableRowKey(11, keyspace.ForTenant(typestest.TenantTypeID, tn), pk)
 		if err != nil {
 			t.Fatalf("TableRowKey: %v", err)
 		}
 		return k
 	}
-	id := keyspace.Int64(1)
-	noTenant, err := keyspace.TableRowKey(11, keyspace.NoTenant(), []keyspace.Value{id})
+	id := tablekey.Int64(1)
+	noTenant, err := tablekey.TableRowKey(11, keyspace.NoTenant(), []tablekey.Value{id})
 	if err != nil {
 		t.Fatalf("TableRowKey: %v", err)
 	}
@@ -370,7 +371,7 @@ func TestAKeyWithATenantIDThatNoRowHasDoesNotDecode(t *testing.T) {
 		{name: "an INT64 tenant ID with a leading 0", tbl: num, key: key("007", id)},
 		{name: "an INT64 tenant ID that is no number", tbl: num, key: key("abc", id)},
 		{name: "an INT64 tenant ID over the range", tbl: num, key: key("9223372036854775808", id)},
-		{name: "a tenant ID that is not the value in the primary key", tbl: inKey, key: key("a", keyspace.String("b"), id)},
+		{name: "a tenant ID that is not the value in the primary key", tbl: inKey, key: key("a", tablekey.String("b"), id)},
 		{name: "a key with no tenant ID", tbl: str, key: noTenant},
 	} {
 		if got, err := c.tbl.DecodeRow(c.key, nil); err == nil {

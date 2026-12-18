@@ -15,6 +15,8 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -219,7 +221,7 @@ func TestAWalkingSchedulerGoesRoundAgainAfterAChange(t *testing.T) {
 	s := e.a.streams.cons.scheds[c.ID]
 	from := s.cursor
 	if from == nil {
-		from = keyspace.ConsumerStateGroupSpan(c.ID).Start
+		from = consumerkey.ConsumerStateGroupSpan(c.ID).Start
 	}
 	ans, err := e.commitOps(t, commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: commitrequest.MaxDeliveredEvents})
 	if err != nil || len(ans.Deliveries) != 0 || !ans.More {
@@ -229,7 +231,7 @@ func TestAWalkingSchedulerGoesRoundAgainAfterAChange(t *testing.T) {
 	passed := ""
 	for i := range tenants {
 		name := fmt.Sprintf("tenant-%04d", i)
-		span, err := keyspace.ConsumerTenantStateSpan(c.ID, keyspace.ForTenant(testTenantType, name))
+		span, err := consumerkey.ConsumerTenantStateSpan(c.ID, keyspace.ForTenant(testTenantType, name))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -309,12 +311,12 @@ func TestAWalkingSchedulerDeliversARedeliveryDueAfterTheWalkPassedItsTenant(t *t
 	s := e.a.streams.cons.scheds[c.ID]
 	from := s.cursor
 	if len(from) == 0 {
-		from = keyspace.ConsumerStateGroupSpan(c.ID).Start
+		from = consumerkey.ConsumerStateGroupSpan(c.ID).Start
 	}
 	var target commitrequest.Delivery
 	var best []byte
 	for _, d := range all {
-		span, err := keyspace.ConsumerTenantStateSpan(c.ID, keyspace.ForTenant(testTenantType, tenantID(d.Tenant)))
+		span, err := consumerkey.ConsumerTenantStateSpan(c.ID, keyspace.ForTenant(testTenantType, tenantID(d.Tenant)))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -436,7 +438,7 @@ func TestAWalkingSchedulerKeepsTheScanCursorAcrossWrapAround(t *testing.T) {
 	var earlyStart, lateStart []byte
 	for i := range tenants {
 		name := fmt.Sprintf("tenant-%04d", i)
-		sp, err := keyspace.ConsumerTenantStateSpan(c.ID, keyspace.ForTenant(testTenantType, name))
+		sp, err := consumerkey.ConsumerTenantStateSpan(c.ID, keyspace.ForTenant(testTenantType, name))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -553,7 +555,7 @@ func TestAWalkingSchedulerWaitsForTheStateMachineToApplyWrites(t *testing.T) {
 						}
 					}
 				case logentry.StreamAppend:
-					kv[string(keyspace.StreamEndKey(m.Stream))] = binary.BigEndian.AppendUint64(nil, m.Position+uint64(len(m.Events)))
+					kv[string(streamkey.StreamEndKey(m.Stream))] = binary.BigEndian.AppendUint64(nil, m.Position+uint64(len(m.Events)))
 				}
 			}
 		}
@@ -622,7 +624,7 @@ func TestAWalkingSchedulerWaitsForTheStateMachineToApplyWrites(t *testing.T) {
 				case logentry.TableDelete:
 					delete(kv2, string(m.Key))
 				case logentry.StreamAppend:
-					kv2[string(keyspace.StreamEndKey(m.Stream))] = binary.BigEndian.AppendUint64(nil, m.Position+uint64(len(m.Events)))
+					kv2[string(streamkey.StreamEndKey(m.Stream))] = binary.BigEndian.AppendUint64(nil, m.Position+uint64(len(m.Events)))
 				}
 			}
 		}

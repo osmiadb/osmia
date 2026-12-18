@@ -18,7 +18,8 @@
 //     buf.gen.yaml.
 //   - For each list defs/<list>.txtpb, a Go package in internal/gen/defs/<list>.
 //   - For the list of the kinds of keys defs/keys.txtpb, also the functions
-//     that build and read the keys, in internal/format/keyspace.
+//     that build and read the keys, in internal/format/keyspace and the
+//     packages of the domains under it.
 //
 // defgen checks every source before it writes anything. When a source breaks
 // a rule, defgen writes nothing.

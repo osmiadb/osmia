@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 )
 
@@ -139,7 +140,7 @@ func setupBitmapBenchStore(b *testing.B, rows uint64) (*kv.EngineStore, bitmapBe
 			if encoded == nil {
 				continue
 			}
-			k, err := keyspace.BitmapForwardKey(ids.ObjectID(benchTableID), ids.IndexID(benchStatusIndexID), tenant, keyspace.BitmapOf(keyspace.Int64(int64(val))), ids.ChunkID(cid))
+			k, err := tablekey.BitmapForwardKey(ids.ObjectID(benchTableID), ids.IndexID(benchStatusIndexID), tenant, tablekey.BitmapOf(tablekey.Int64(int64(val))), ids.ChunkID(cid))
 			if err != nil {
 				b.Fatalf("BitmapForwardKey status: %v", err)
 			}
@@ -168,7 +169,7 @@ func setupBitmapBenchStore(b *testing.B, rows uint64) (*kv.EngineStore, bitmapBe
 			if encoded == nil {
 				continue
 			}
-			k, err := keyspace.BitmapForwardKey(ids.ObjectID(benchTableID), ids.IndexID(benchCategoryIndexID), tenant, keyspace.BitmapOf(keyspace.Int64(int64(val))), ids.ChunkID(cid))
+			k, err := tablekey.BitmapForwardKey(ids.ObjectID(benchTableID), ids.IndexID(benchCategoryIndexID), tenant, tablekey.BitmapOf(tablekey.Int64(int64(val))), ids.ChunkID(cid))
 			if err != nil {
 				b.Fatalf("BitmapForwardKey category: %v", err)
 			}
@@ -193,8 +194,8 @@ func setupBitmapBenchStore(b *testing.B, rows uint64) (*kv.EngineStore, bitmapBe
 		if bucket == benchOrderBuckets-1 {
 			hiRow = rows - 1
 		}
-		loCID := keyspace.BitmapChunkID(ids.RowID(loRow))
-		hiCID := keyspace.BitmapChunkID(ids.RowID(hiRow))
+		loCID := tablekey.BitmapChunkID(ids.RowID(loRow))
+		hiCID := tablekey.BitmapChunkID(ids.RowID(hiRow))
 		for cid := loCID; cid <= hiCID; cid++ {
 			cStart := cid * bitmap.ChunkBits
 			cEnd := cStart + bitmap.ChunkBits - 1
@@ -216,7 +217,7 @@ func setupBitmapBenchStore(b *testing.B, rows uint64) (*kv.EngineStore, bitmapBe
 				}
 				encoded = c.Encode()
 			}
-			k, err := keyspace.BitmapForwardKey(ids.ObjectID(benchTableID), ids.IndexID(benchOrderIndexID), tenant, keyspace.BitmapOf(keyspace.Int64(int64(bucket))), cid)
+			k, err := tablekey.BitmapForwardKey(ids.ObjectID(benchTableID), ids.IndexID(benchOrderIndexID), tenant, tablekey.BitmapOf(tablekey.Int64(int64(bucket))), cid)
 			if err != nil {
 				b.Fatalf("BitmapForwardKey order: %v", err)
 			}
@@ -242,7 +243,7 @@ func setupBitmapBenchStore(b *testing.B, rows uint64) (*kv.EngineStore, bitmapBe
 }
 
 func scanBitmapValue(r kv.Reader, indexID uint64, tenant keyspace.Tenant, val int64) (*bitmap.RoaringBitmap, int, int64, error) {
-	span, err := keyspace.BitmapForwardValueSpan(ids.ObjectID(benchTableID), ids.IndexID(indexID), tenant, keyspace.BitmapOf(keyspace.Int64(val)))
+	span, err := tablekey.BitmapForwardValueSpan(ids.ObjectID(benchTableID), ids.IndexID(indexID), tenant, tablekey.BitmapOf(tablekey.Int64(val)))
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -250,7 +251,7 @@ func scanBitmapValue(r kv.Reader, indexID uint64, tenant keyspace.Tenant, val in
 	chunks := 0
 	var scannedBytes int64
 	err = r.Scan(span.Start, span.End, func(k, v []byte) error {
-		_, _, _, _, cid, derr := keyspace.DecodeBitmapForwardKey(k, testTenantType, keyspace.Int64Kind)
+		_, _, _, _, cid, derr := tablekey.DecodeBitmapForwardKey(k, testTenantType, tablekey.Int64Kind)
 		if derr != nil {
 			return derr
 		}
@@ -325,7 +326,7 @@ func BenchmarkBitmapIndex(b *testing.B) {
 			})
 
 			b.Run("op=key_order_read", func(b *testing.B) {
-				orderSpan, err := keyspace.BitmapForwardSpan(ids.ObjectID(benchTableID), ids.IndexID(benchOrderIndexID), tenant)
+				orderSpan, err := tablekey.BitmapForwardSpan(ids.ObjectID(benchTableID), ids.IndexID(benchOrderIndexID), tenant)
 				if err != nil {
 					b.Fatalf("BitmapForwardSpan: %v", err)
 				}
@@ -350,7 +351,7 @@ func BenchmarkBitmapIndex(b *testing.B) {
 					collected := make([]uint64, 0, benchOrderLimit)
 					orderChunks := 0
 					err = snap.Scan(orderSpan.Start, orderSpan.End, func(k, v []byte) error {
-						_, _, _, _, cid, derr := keyspace.DecodeBitmapForwardKey(k, testTenantType, keyspace.Int64Kind)
+						_, _, _, _, cid, derr := tablekey.DecodeBitmapForwardKey(k, testTenantType, tablekey.Int64Kind)
 						if derr != nil {
 							return derr
 						}
@@ -360,7 +361,7 @@ func BenchmarkBitmapIndex(b *testing.B) {
 						}
 						orderChunks++
 						ch.ForEach(func(off uint16) bool {
-							rid := keyspace.BitmapRowID(cid, off)
+							rid := tablekey.BitmapRowID(cid, off)
 							if bmStatus.Contains(uint64(rid)) {
 								collected = append(collected, uint64(rid))
 								if len(collected) >= benchOrderLimit {
@@ -390,13 +391,13 @@ func BenchmarkBitmapIndex(b *testing.B) {
 			b.Run("op=write", func(b *testing.B) {
 				// Simulate Adjudicator's cached chunk map for hot tail chunks.
 				chunkCache := map[string][]byte{}
-				ctrKey, err := keyspace.RowIdCounterKey(ids.ObjectID(benchTableID), tenant)
+				ctrKey, err := tablekey.RowIdCounterKey(ids.ObjectID(benchTableID), tenant)
 				if err != nil {
 					b.Fatalf("RowIdCounterKey: %v", err)
 				}
-				revValStatus, _ := keyspace.EncodeBitmapValue(keyspace.BitmapOf(keyspace.Int64(0)))
-				revValCat, _ := keyspace.EncodeBitmapValue(keyspace.BitmapOf(keyspace.Int64(0)))
-				revValOrder, _ := keyspace.EncodeBitmapValue(keyspace.BitmapOf(keyspace.Int64(benchOrderBuckets - 1)))
+				revValStatus, _ := tablekey.EncodeBitmapValue(tablekey.BitmapOf(tablekey.Int64(0)))
+				revValCat, _ := tablekey.EncodeBitmapValue(tablekey.BitmapOf(tablekey.Int64(0)))
+				revValOrder, _ := tablekey.EncodeBitmapValue(tablekey.BitmapOf(tablekey.Int64(benchOrderBuckets - 1)))
 				pkPayload := make([]byte, 16)
 				applied := []byte{0x08, 0x80, 0x80, 0x04}
 
@@ -405,8 +406,8 @@ func BenchmarkBitmapIndex(b *testing.B) {
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
 					rid := sc.rows + uint64(i)
-					cid := keyspace.BitmapChunkID(ids.RowID(rid))
-					off := keyspace.BitmapChunkOffset(ids.RowID(rid))
+					cid := tablekey.BitmapChunkID(ids.RowID(rid))
+					off := tablekey.BitmapChunkOffset(ids.RowID(rid))
 					stVal := int64(rid % benchStatusCard)
 					catVal := int64((rid/benchStatusCard + (rid%benchStatusCard)*10) % benchCategoryCard)
 					ordVal := int64(benchOrderBuckets - 1)
@@ -414,7 +415,7 @@ func BenchmarkBitmapIndex(b *testing.B) {
 					var batch kv.Batch
 					var batchBytes int64
 					updateFwd := func(indexID uint64, val int64) {
-						k, err := keyspace.BitmapForwardKey(ids.ObjectID(benchTableID), ids.IndexID(indexID), tenant, keyspace.BitmapOf(keyspace.Int64(val)), cid)
+						k, err := tablekey.BitmapForwardKey(ids.ObjectID(benchTableID), ids.IndexID(indexID), tenant, tablekey.BitmapOf(tablekey.Int64(val)), cid)
 						if err != nil {
 							b.Fatalf("BitmapForwardKey: %v", err)
 						}
@@ -438,19 +439,19 @@ func BenchmarkBitmapIndex(b *testing.B) {
 					updateFwd(benchOrderIndexID, ordVal)
 
 					// Reverse keys (0x01) + row_id_map + row_id_counter.
-					r1, err := keyspace.BitmapReverseKey(ids.ObjectID(benchTableID), ids.IndexID(benchStatusIndexID), tenant, ids.RowID(rid))
+					r1, err := tablekey.BitmapReverseKey(ids.ObjectID(benchTableID), ids.IndexID(benchStatusIndexID), tenant, ids.RowID(rid))
 					if err != nil {
 						b.Fatalf("BitmapReverseKey: %v", err)
 					}
-					r2, err := keyspace.BitmapReverseKey(ids.ObjectID(benchTableID), ids.IndexID(benchCategoryIndexID), tenant, ids.RowID(rid))
+					r2, err := tablekey.BitmapReverseKey(ids.ObjectID(benchTableID), ids.IndexID(benchCategoryIndexID), tenant, ids.RowID(rid))
 					if err != nil {
 						b.Fatalf("BitmapReverseKey: %v", err)
 					}
-					r3, err := keyspace.BitmapReverseKey(ids.ObjectID(benchTableID), ids.IndexID(benchOrderIndexID), tenant, ids.RowID(rid))
+					r3, err := tablekey.BitmapReverseKey(ids.ObjectID(benchTableID), ids.IndexID(benchOrderIndexID), tenant, ids.RowID(rid))
 					if err != nil {
 						b.Fatalf("BitmapReverseKey: %v", err)
 					}
-					mapKey, err := keyspace.RowIdMapKey(ids.ObjectID(benchTableID), tenant, ids.RowID(rid))
+					mapKey, err := tablekey.RowIdMapKey(ids.ObjectID(benchTableID), tenant, ids.RowID(rid))
 					if err != nil {
 						b.Fatalf("RowIdMapKey: %v", err)
 					}

@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -170,8 +171,8 @@ func (m *pageTestTxn) Trigger(catalog.ObjectID, string, logentry.StreamEvent, bo
 func (m *pageTestTxn) EmitAsync(catalog.ObjectID, string, string, string, string, keyspace.Tenant, logentry.StreamEvent) (txn.Emitted, error) {
 	return txn.Emitted{}, nil
 }
-func (m *pageTestTxn) NameReceipt(keyspace.Receipt) error { return nil }
-func (m *pageTestTxn) Cancel(keyspace.Receipt) error      { return nil }
+func (m *pageTestTxn) NameReceipt(streamkey.Receipt) error { return nil }
+func (m *pageTestTxn) Cancel(streamkey.Receipt) error      { return nil }
 func (m *pageTestTxn) CancelNamed(catalog.ObjectID, string, string, keyspace.Tenant, string) (bool, error) {
 	return false, nil
 }

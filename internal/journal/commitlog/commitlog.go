@@ -1,6 +1,6 @@
 // Package commitlog implements the node-shared CommitLog that persists
 // entries across multiple shards in a single segmented write-ahead log (LOCK +
-// %020d.wal) or in memory (OpenMem).
+// %020d.wal).
 //
 // Each shard obtains a *ShardLog handle via CommitLog.Shard(id), which
 // implements journal.Log. A single writer, a stage of the background
@@ -82,9 +82,8 @@ type Options struct {
 }
 
 // CommitLog is a node-shared multi-shard journal. The zero value is not
-// usable. Call Open or OpenMem.
+// usable. Call Open.
 type CommitLog struct {
-	mem         bool
 	fsys        vfs.FS
 	dir         string
 	segmentSize int64
@@ -120,9 +119,6 @@ type CommitLog struct {
 	persistedShards       map[uint32]bool
 	persistedCheckpointed map[uint32]logentry.LSN
 
-	// memPendingBytes tracks uncheckpointed entry bytes in OpenMem mode.
-	memPendingBytes int64
-
 	segments []*segment
 	pending  []*group
 	// lastShard and lastLSN are the shard and the LSN of the last entry
@@ -151,9 +147,6 @@ type shardState struct {
 	// the commit of an entry of the shard, in the order of their LSNs, each
 	// LSN once.
 	commitWaits []commitWait
-
-	// memEntries holds uncheckpointed entries in OpenMem mode.
-	memEntries [][]byte
 }
 
 // commitWait is a channel of CommitLog.caughtUp, which notify closes when
@@ -343,19 +336,6 @@ func Open(fsys vfs.FS, dir string, opts Options) (*CommitLog, error) {
 	return c, nil
 }
 
-// OpenMem returns an in-memory CommitLog that commits entries immediately
-// without writing to disk.
-func OpenMem() *CommitLog {
-	return &CommitLog{
-		mem:          true,
-		maxEntry:     maxEntrySize,
-		nextShardNum: 1,
-		shardsByID:   make(map[string]*shardState),
-		shardsByNum:  make(map[uint32]*shardState),
-		handles:      make(map[*ShardLog]struct{}),
-	}
-}
-
 func makeDir(fsys vfs.FS, dir string) error {
 	info, err := fsys.Stat(dir)
 	switch {
@@ -476,9 +456,6 @@ func (c *CommitLog) Shard(id string) (*ShardLog, error) {
 func (c *CommitLog) PendingBytes() int64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.mem {
-		return c.memPendingBytes
-	}
 	firstUncheckpointed := -1
 	for i, seg := range c.segments {
 		for num, span := range seg.shards {
@@ -520,9 +497,6 @@ func (c *CommitLog) Close() error {
 	c.mu.Unlock()
 	for s := range handles {
 		s.stopLeading()
-	}
-	if c.mem {
-		return nil
 	}
 	c.wakeWriter()
 	err := c.writer.Stop()
@@ -593,15 +567,6 @@ func (s *ShardLog) Append(ctx context.Context, data []byte) (logentry.Ticket, er
 	st := s.state
 	lsn := st.next
 	st.next++
-
-	if c.mem {
-		cp := bytes.Clone(data)
-		st.memEntries = append(st.memEntries, cp)
-		st.committed = lsn
-		c.memPendingBytes += int64(len(cp))
-		st.notify()
-		return logentry.NewTicket(term, lsn), nil
-	}
 
 	var g *group
 	if n := len(c.pending); n > 0 {
@@ -760,22 +725,6 @@ func (s *ShardLog) Run(ctx context.Context, sm journal.StateMachine) error {
 			}
 			continue
 		}
-		if c.mem {
-			idx := int(next - st.checkpointed - 1)
-			pending := st.memEntries[idx:]
-			c.mu.Unlock()
-			for i, data := range pending {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				lsn := next + logentry.LSN(i)
-				if err := sm.Apply(lsn, data); err != nil {
-					return fmt.Errorf("pass the entry of shard %q at LSN %d to the state machine: %w", st.id, lsn, err)
-				}
-			}
-			next += logentry.LSN(len(pending))
-			continue
-		}
 		c.mu.Unlock()
 
 		entries, err := c.readShard(st, &cur, next)
@@ -851,48 +800,11 @@ type FrameEntry struct {
 
 // ScanFrames reads every committed physical frame present in the surviving
 // segments of c in frame order, passing the shard entries of each frame to fn.
-// In memory mode, it passes each committed entry across shards in shard order.
 func (c *CommitLog) ScanFrames(ctx context.Context, fn func([]FrameEntry) error) error {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return journal.ErrClosed
-	}
-	if c.mem {
-		var nums []uint32
-		for num := range c.shardsByNum {
-			nums = append(nums, num)
-		}
-		slices.Sort(nums)
-		var out []FrameEntry
-		for _, num := range nums {
-			st := c.shardsByNum[num]
-			if st.committed == 0 {
-				continue
-			}
-			if st.checkpointed > 0 {
-				checkpointed := st.checkpointed
-				c.mu.Unlock()
-				return dropped(st.id, 1, checkpointed)
-			}
-			for i, data := range st.memEntries[:st.committed] {
-				out = append(out, FrameEntry{
-					ShardID: st.id,
-					LSN:     logentry.LSN(i + 1),
-					Data:    bytes.Clone(data),
-				})
-			}
-		}
-		c.mu.Unlock()
-		for _, e := range out {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if err := fn([]FrameEntry{e}); err != nil {
-				return err
-			}
-		}
-		return nil
 	}
 	segs := make([]segment, len(c.segments))
 	for i, s := range c.segments {
@@ -1011,27 +923,6 @@ func (c *CommitLog) ScanShard(ctx context.Context, shardID string, fn func(logen
 		return nil
 	}
 	target := st.committed
-	if c.mem {
-		if st.checkpointed > 0 {
-			checkpointed := st.checkpointed
-			c.mu.Unlock()
-			return dropped(st.id, 1, checkpointed)
-		}
-		entries := make([][]byte, int(target))
-		for i, data := range st.memEntries[:target] {
-			entries[i] = bytes.Clone(data)
-		}
-		c.mu.Unlock()
-		for i, data := range entries {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if err := fn(logentry.LSN(i+1), data); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
 	c.mu.Unlock()
 
 	var cur cursor
@@ -1126,7 +1017,7 @@ func readAt(f vfs.File, p []byte, off int64) error {
 }
 
 // Checkpointed advances the durable checkpoint floor for this shard to lsn.
-// On a disk CommitLog, it triggers segment rotation when needed so the new
+// It triggers segment rotation when needed so the new
 // checkpoint floor is persisted in a segment header, and unlinks any older
 // segment once every shard with entries in that segment has checkpointed past
 // its highest LSN in that segment.
@@ -1159,17 +1050,6 @@ func (s *ShardLog) Checkpointed(lsn logentry.LSN) error {
 		err := c.failed
 		c.mu.Unlock()
 		return fmt.Errorf("drop the entries of shard %q at checkpoint LSN %d: %w", st.id, lsn, err)
-	}
-
-	if c.mem {
-		drop := int(lsn - st.checkpointed)
-		for _, e := range st.memEntries[:drop] {
-			c.memPendingBytes -= int64(len(e))
-		}
-		st.memEntries = slices.Clone(st.memEntries[drop:])
-		st.checkpointed = lsn
-		c.mu.Unlock()
-		return nil
 	}
 
 	st.checkpointed = lsn
@@ -1267,15 +1147,6 @@ func (s *ShardLog) Close() error {
 	st := s.state
 	c.mu.Lock()
 	delete(c.handles, s)
-	c.mu.Unlock()
-	if c.mem {
-		c.mu.Lock()
-		st.notify()
-		c.mu.Unlock()
-		return nil
-	}
-
-	c.mu.Lock()
 	target := st.next - 1
 	st.notify()
 	for st.committed < target && c.failed == nil && !c.closed {

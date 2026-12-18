@@ -1,6 +1,7 @@
 package syntax
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -91,7 +92,7 @@ func TestFormatExprText(t *testing.T) {
 		"cast(a as nullable(int64))":     "CAST(a AS NULLABLE(INT64))",
 		"x -- a comment\n = /* c */ 'y'": "x = 'y'",
 		"x IN (SELECT a FROM t ORDER BY (switch))":                        "x IN (SELECT a FROM t ORDER BY switch)",
-		"CASE ((SELECT a FROM t ORDER BY switch)) WHEN 1 THEN 2 END":      "CASE (SELECT a FROM t ORDER BY (switch)) WHEN 1 THEN 2 END",
+		"CASE ((SELECT a FROM t ORDER BY switch)) WHEN 1 THEN 2 END":      "CASE (SELECT a FROM t ORDER BY switch ASC) WHEN 1 THEN 2 END",
 		"CASE (SELECT a FROM t ORDER BY (switch) DESC) WHEN 1 THEN 2 END": "CASE (SELECT a FROM t ORDER BY switch DESC) WHEN 1 THEN 2 END",
 	} {
 		e, err := ParseExpression(text)
@@ -160,4 +161,30 @@ func FuzzFormatExpr(f *testing.F) {
 		}
 		checkFormatRoundTrip(t, text)
 	})
+}
+
+// A deepest expression whose query orders by the column switch parses, and
+// the text that FormatExpr gives for it parses to the same tree: the
+// formatter keeps the lookahead of ORDER BY SWITCH apart without a level.
+func TestFormatExprKeepsTheDepthOfOrderBySwitch(t *testing.T) {
+	text := strings.Repeat("f(", MaxDepth-2) + "CASE (SELECT 1 ORDER BY switch ASC) WHEN 1 THEN 2 END" + strings.Repeat(")", MaxDepth-2)
+	e, err := ParseExpression(text)
+	if err != nil {
+		t.Fatalf("ParseExpression: %v", err)
+	}
+	formatted := FormatExpr(e)
+	again, err := ParseExpression(formatted)
+	if err != nil {
+		t.Fatalf("ParseExpression of the formatted text: %v", err)
+	}
+	if dump(again) != dump(e) {
+		t.Fatalf("the formatted text parses to another tree")
+	}
+	parsed, err := Parse("SELECT " + formatted)
+	if err != nil {
+		t.Fatalf("Parse of the formatted text: %v", err)
+	}
+	if got := parsed.Statement.(*Query).Selects[0].Items[0].Expr; dump(got) != dump(e) {
+		t.Fatalf("the formatted statement parses to another tree")
+	}
 }

@@ -672,7 +672,7 @@ func writeDLQHelp(w io.Writer, action dlqAction) error {
 	fmt.Fprintf(&b, "Usage: osmia %s <consumer> [flags]\n\n%s.\n%s, at most %d in one transaction.\n<consumer> is the name of a consumer or a queue.\n\nFlags:\n",
 		action.cmd.Name(), action.cmd.Description(), action.help, dlqChunk)
 	b.WriteString("  --where <expr>        Take only the events of the DLQ for which the SQL expression holds\n")
-	b.WriteString("  --limit <n>           Take at most n events: the tenants in the order of their types and IDs, and in each the oldest _dead_lettered_at first\n")
+	b.WriteString("  --limit <n>           Take at most n events: the tenants in the order of their tenant IDs as values of the TENANT KEY column, and in each the oldest _dead_lettered_at first\n")
 	b.WriteString("  --dry-run             Show the count of the target events and change nothing\n")
 	b.WriteString("  --yes                 Run without a confirmation\n")
 	b.WriteString("  --help, -h            Show this help message\n")

@@ -450,19 +450,16 @@ func (f *formatter) caseExpr(e *Case) {
 // when writes WHEN after an expression or the items of ORDER BY. The parser
 // reads ORDER BY SWITCH when the token after ORDER BY is the word SWITCH and
 // the third token is WHEN. So when the text ends with a query in parentheses
-// whose ORDER BY is the one unquoted column switch, when puts that column
-// in parentheses. The text that the tree was parsed from had parentheses
-// around that column too, or around the query, where the text of the tree
-// has none, so the text does not nest deeper.
+// whose ORDER BY is the one unquoted column switch, when writes ASC after
+// that column. The tree has no field for ASC, so the tree stays the same,
+// and the text has no parenthesis more, so it does not nest deeper.
 func (f *formatter) when() {
 	const by = " ORDER BY "
 	s := f.b.String()
 	if n := len(s) - len(by+"switch)"); n >= 0 && s[n:n+len(by)] == by && equalFold(s[n+len(by):len(s)-1], "SWITCH") && s[len(s)-1] == ')' {
 		f.b.Reset()
-		f.b.WriteString(s[:n+len(by)])
-		f.b.WriteByte('(')
-		f.b.WriteString(s[n+len(by):])
-		f.b.WriteByte(')')
+		f.b.WriteString(s[:len(s)-1])
+		f.b.WriteString(" ASC)")
 	}
 	f.b.WriteString(" WHEN ")
 }

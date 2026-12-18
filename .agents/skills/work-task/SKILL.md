@@ -24,6 +24,7 @@ Deliver one end-to-end slice cleanly on top of OsmiaDB's shared primitives.
 * **No pre-release backwards-compatibility bias:** OsmiaDB is pre-release until Milestone 38 ([/docs/roadmap.ja.md](/docs/roadmap.ja.md#途中の版の規則)). Aside from `buf breaking` `WIRE` rules on `proto/internal`, internal KV encodings, Go structs or interfaces, and storage helpers carry no backwards-compatibility obligation. Do not preserve awkward earlier-milestone internals with adapters, flags, or `if/else` branches. Replace them cleanly within the task's scope; if a clean replacement reaches beyond `Design` or crosses a conflict boundary below, stop and escalate to the coordinator instead of working around them.
 * **Keep distinct concepts separate (without dead future code):** Write zero dead or untested code for future milestones ([/AGENTS.md](/AGENTS.md)). At the same time, do not collapse domain concepts that the settled specification, [/docs/design/architecture.ja.md](/docs/design/architecture.ja.md), or adjacent coupled milestones already distinguish (for example, conflating `emitted_at` and `visible_at`, or tying physical segment liveness to a logical visibility index) merely because their values coincide in the current milestone.
 * **Stop at hard conflict boundaries:** Stop and escalate before you split or move files or packages that a parallel task is restructuring, or before you edit a core state machine, a `proto` or keyspace number, or a shared public contract that `Design` does not assign to this task. Resolve light text conflicts with other PRs by rebasing on `origin/main`.
+* **Anti-dumping trigger:** Stop before you add state, a mutex, a background loop, a lifecycle, or a key codec to a hub package (`internal/node`, `internal/adjudicator`, `internal/server`, the root of `internal/queryprocessor`, or the root of `test/harness/check`), and before you widen the `MayUse` of a component beyond `Design`. Put the state in the package of its domain, or in `<parent>/internal/<subpkg>` with a narrow `MayUse`, when `Design` allows that owner. Otherwise escalate `REDESIGN_BOUNDARY` to the coordinator with the proposed owner and its `MayUse` edges. Never add the state to the hub as a workaround.
 * **Attack the premise after two misses:** When two fixes that share an assumption fail the same test, race check, or static gate, do not write a third fix yet. Write down in one sentence the premise both fixes assumed, and test that premise directly first. If a premise in `Design` is false, stop and report the evidence.
 * **Settle minor code choices yourself:** When neither the specification nor `Design` settles a minor reversible detail, decide it in the code following [/docs/principles.ja.md](/docs/principles.ja.md) ([/AGENTS.md](/AGENTS.md#rules-for-the-specification)). Never block on a human question or open a `spec` issue unless a valid user or operator cannot use the feature without a missing promise, an external limit is missing, or two written promises contradict each other.
 
@@ -37,6 +38,20 @@ Check each axis that applies to this slice:
 * **Bounds and resources:** Bound every growing in-memory or on-disk quantity ([/AGENTS.md](/AGENTS.md#rules-for-limits)). Enforce specification limits at the exact boundary with the right `reason`, preserved `metadata` (wrap errors without dropping metadata), and metrics.
 * **Determinism and recovery:** Put any new persistent state into checkpoints, state summaries, and replay checks. Keep the State Machine deterministic.
 * **Errors and logs:** Follow [/AGENTS.md](/AGENTS.md#rules-for-errors-and-logs). Pass no secrets or data values into error or log builders, and test every new `reason` and `event`.
+* **Types and boundaries:** Follow the three principles of [/AGENTS.md](/AGENTS.md#rules-for-code). Decide each case of the table below by its OK column.
+
+| Case | NG | OK |
+| --- | --- | --- |
+| A value that may be missing | A zero value, `-1`, `""`, or a nil `*T` that means "missing" | An explicit presence flag (`v, ok`) kept apart from `error` |
+| An object that another package owns | A pointer that the caller can keep after the owner frees the object | A copy, or a handle of the owning package with an explicit release |
+| A failed read or write | Folded into "missing", or only logged | An `error` returned to the caller, apart from "missing" |
+| A value of several shapes | One struct with a `kind` field, fields that hold only in some modes, or booleans kept in sync | A sealed interface with one type per shape, and an exhaustive `switch` |
+| A mutation that can fail | A sticky error field (`r.err`, `tx.err`) that a later call checks | Each mutating method returns `error` |
+| An optional capability | A type assertion `x.(interface{ ... })` | The method in the interface, or a separate narrow interface as a parameter |
+| An ID, position, or unit | A raw `uint64` or `string` passed between packages | A distinct named type per domain, converted in one place |
+| A check that fails | A new comment that silences the check | A change of the type or the code, so that the check passes |
+| New state, mutex, loop, or codec | A field or goroutine in a hub package | The package of its domain, or `<parent>/internal/<subpkg>` with a narrow `MayUse` |
+| A thin wrapper | A new file or type that only passes calls on | The caller uses the owner directly |
 
 ## 4. Write falsifiable tests and vet numbers
 
@@ -67,6 +82,7 @@ Check each axis that applies to this slice:
   * **Fuzz targets:** Run each new or changed `Fuzz` function with its seed corpus (`go test -run '^FuzzX$'`) and with `-fuzz '^FuzzX$' -fuzztime 30s`. CI repeats the seed corpus of each added `Fuzz` function.
   * **`BGFREE`:** When the change touches background work, run the tests in the free mode of the executor on the packages whose test binary links `internal/testkit/backgroundtest`, and on no other package, whose binary rejects the flag: `go test -race -count=1 -tags osmiatest <packages> -args -background-free`. List the packages with `go list -tags osmiatest -test -f '{{if not .ForTest}}{{.ImportPath}} {{join .Deps " "}}{{end}}' ./... | awk '$1 ~ /\.test$/ && / github.com\/osmiadb\/osmia\/internal\/testkit\/backgroundtest( |$)/ {sub(/\.test$/, "", $1); print $1}'`.
   * **`SHORTRUN-FIXED`:** When the change touches the server, a fault, a scene, or a checker of `test/harness`, run all fixed seeds and the audit of the scenes: `go test -tags osmiatest -timeout 60m -count=1 -run '^TestShortRun$' ./test/harness -args -processes`.
+* **Review your own diff:** Run [`review-code`](/.agents/skills/review-code/SKILL.md) on the branch before you open the PR. Fix each `FIX_IN_PR` finding. Escalate a `REDESIGN_BOUNDARY` finding to the coordinator instead of opening the PR.
 * **Open the PR ready for review (`draft: false`), under 40 lines**, using these `##` headings in order (drop empty ones):
   * `## Why`: start with the goal and `Closes #<issue>`.
   * `## What changed`: concise summary of the change.

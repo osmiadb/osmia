@@ -30,6 +30,7 @@
 * To design a milestone and split it into task issues, follow [`plan-milestone`](.agents/skills/plan-milestone/SKILL.md).
 * To coordinate workers across the task issues of a milestone, follow [`run-milestone`](.agents/skills/run-milestone/SKILL.md).
 * To implement a task issue, follow [`work-task`](.agents/skills/work-task/SKILL.md). When the design in a task issue does not fit the code cleanly, stop and report why instead of adding a workaround.
+* To review the diff of a pull request, follow [`review-code`](.agents/skills/review-code/SKILL.md). It judges only what the diff adds.
 
 ## Rules for code
 
@@ -38,6 +39,28 @@ These rules apply to code, comments, tests, names, and messages in the code. The
 * Write about what the code does now. Do not write about the state of the project, because that state changes and the text becomes wrong.
 * Do not mention milestones or the roadmap. Do not write "not yet", "for now", "later", or "until X is done". If a feature is not implemented, say what is not implemented, not when it will be.
 * Do not refer to sections, headings, or files of the specification in the code. They move and change names. Write the reason in the code itself, or leave it out.
+
+The three principles below shape the code. Each one gives its reason.
+
+1. Make a wrong state fail to compile.
+   * Give each kind of ID, position, and unit its own Go type. Do not pass a raw `uint64` or `string` for it.
+   * Write a value of several shapes as a sealed set of types. Do not use one struct with fields that hold only in some modes.
+   * Keep a missing value, a borrowed object, and a failed I/O apart. Do not code them as a zero value, a nil pointer, or a sentinel.
+   * A call that can fail returns an `error`. Do not keep a sticky error in a field. Do not find a capability with a type assertion.
+   * Why: the compiler checks every caller on every build. A test finds a wrong value only on the paths that it runs.
+2. Give each piece of state one owning package.
+   * Put new state, a mutex, a background loop, a lifecycle, or a key codec in the package of its domain. When one parent alone uses it, put it in `<parent>/internal/<name>`.
+   * Do not add such state to a hub package, such as `internal/node` or `internal/adjudicator`. A hub package connects other packages.
+   * Keep the `MayUse` list of each component narrow.
+   * Do not add a package or a type that only passes calls on and hides no state.
+   * Write the invariants of a package in its package documentation.
+   * Why: behind a narrow boundary, a reader checks an invariant in one package. In a hub, many places change the state, so no one place can check it. A pass-through adds a name to learn and hides nothing.
+3. Enforce rules with the compiler and small local tools.
+   * Prefer a type, an exhaustive `switch`, or a generated list to a check that runs later.
+   * When a rule needs a tool, keep the tool small. It reads one package at a time.
+   * Do not write a large analyzer that follows data across packages.
+   * Change the code so that a check passes. Do not add a comment that silences a check, unless a rule in this file allows that comment.
+   * Why: the compiler is fast and gives no false reports. A large analyzer is slow, gives false reports, and needs its own care. Comments that silence a check grow until the check means nothing.
 
 The rules below are for tests. They keep the result of a test the same from run to run.
 

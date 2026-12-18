@@ -5,7 +5,8 @@
 //   - The message is a constant, or a call of fmt.Sprintf whose format is a
 //     constant and whose arguments are allowed.
 //   - An argument of the error or the line, other than the message, is a
-//     constant, or has an integer, a float, or a boolean type.
+//     constant, or has an integer, a float, or a boolean type, or is a
+//     dberr.Ident or a dberr.Msg, or a pointer to or a slice of one.
 //   - No argument reads or derives from a data value or a secret through
 //     local variables, assignments, struct fields, range loops, type switches,
 //     unary or binary operations, indexing, conversions, closures, or calls.
@@ -22,7 +23,9 @@
 //     in error causes,
 //   - (*halt.Halter).Stop and halt.Record: tainted data in error causes,
 //   - Error.Within of dberr: the text in front of the message,
-//   - dberr.Field: the value of the field of the metadata,
+//   - dberr.Field, dberr.FieldIdent, dberr.FieldInt, and dberr.FieldUint: the
+//     value of the field of the metadata,
+//   - dberr.Sprintf: the format, which is a constant, and each argument,
 //   - Logger.Debug of internal/logging: the message, and the key and the
 //     value of each attribute, which a call of a function of log/slog
 //     builds,
@@ -34,6 +37,15 @@
 // It also reports a call of dberr.New whose reason is the reason of another
 // *dberr.Error: the new error drops the metadata and the cause of that
 // error. Error.Within keeps them. No //msgcheck:allow silences this report.
+//
+// It also keeps the origin of each dberr.Ident. Only the types of an audited
+// list implement dberr.Named, which IdentOf takes: msgcheck reports any other
+// type whose method set has IdentName, also through an embedded field.
+// Outside the package of a type of the list, and outside internal/gen, it
+// reports a composite literal of the type with an element, a conversion to
+// it, and a write of the field that its IdentName returns, or an address of
+// that field. So only the package of the type puts a text into its name. No
+// //msgcheck:allow silences these reports.
 //
 // It does not check test files.
 //

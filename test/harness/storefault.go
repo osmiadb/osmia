@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/check"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
@@ -40,7 +41,7 @@ func storeRoot(path string) (root, kind string, ok bool) {
 // storeStopScenes returns the store-specific fault scenes for a server life
 // that stopped as expected with want after injecting disk faults.
 func storeStopScenes(want string, disk []DiskFault) []string {
-	if want != events.WriteFailed("").Event() {
+	if want != events.WriteFailed(dberr.Msg{}).Event() {
 		return nil
 	}
 	var out []string

@@ -14,7 +14,7 @@
 //     import of a helper outside internal/testkit/ is an import of the package
 //     whose test code it is.
 //   - generated definitions: packages under internal/gen/. They import no other
-//     internal package.
+//     internal package, except the exact imports that genImports lists.
 //   - leaf foundation packages (Leaf): errors, cron expressions, time zones,
 //     version, the tokens that clients make, the kinds of disk errors, the
 //     generic heap, the values that may be missing, the release of a pin, and
@@ -58,7 +58,8 @@
 //
 // Outside internal/, archcheck also checks that the commands under cmd/
 // import only the server, the command line, the packages that start the
-// process, the generated definitions, and in their tests the test-only
+// process, the generated definitions, the typed texts of internal/dberr that
+// the functions of the log events take, and in their tests the test-only
 // helpers of internal/testkit/ and of those packages; that test/conformance
 // stays black-box, and imports of the module only the generators
 // test/querygen and test/rangegen, whose code imports only a short list of
@@ -836,7 +837,7 @@ const (
 )
 
 // owner is the rule that holds the code of a package: its tier and, for a
-// component, the path of the component.
+// component or a generated package, its path.
 type owner struct {
 	tier Tier
 	comp string
@@ -862,7 +863,7 @@ func (o owner) String() string {
 func ownerOf(r Rules, rel string) owner {
 	switch {
 	case isGen(rel):
-		return owner{tier: Gen}
+		return owner{tier: Gen, comp: rel}
 	case slices.Contains(r.Leaf, rel):
 		return owner{tier: Leaf}
 	case slices.Contains(r.Platform, rel):
@@ -987,8 +988,8 @@ func importErr(r Rules, o owner, to string, test bool) string {
 	case Unruled:
 		return ""
 	case Gen:
-		if t.tier != Gen && t.tier != Unruled {
-			return "generated packages under internal/gen use no other internal package"
+		if t.tier != Gen && t.tier != Unruled && !slices.Contains(genImports[o.comp], imported(to)) {
+			return "generated packages under internal/gen use no other internal package, except the imports that tools/archcheck lists for them"
 		}
 		return ""
 	case Leaf:
@@ -1069,7 +1070,7 @@ func checkModuleImports(p Package, allowed func(string) bool, policy string) []s
 
 // The rules of the commands and of the suites under test/.
 const (
-	cmdPolicy               = "the commands under cmd/ may import only internal/cli, internal/server, internal/process/{config,halt,memlimit}, internal/logging, internal/environment/clock, internal/testkit/testport, and internal/gen/..."
+	cmdPolicy               = "the commands under cmd/ may import only internal/cli, internal/dberr, internal/server, internal/process/{config,halt,memlimit}, internal/logging, internal/environment/clock, internal/testkit/testport, and internal/gen/..."
 	cmdTestPolicy           = cmdPolicy + ", and in their tests the test-only helpers of internal/testkit/ and of those packages"
 	conformancePolicy       = "test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, internal/gen/osmia/v1/..., and internal/gen/defs/..."
 	conformanceModulePolicy = "test/conformance may import of the module only test/querygen and test/rangegen"
@@ -1164,11 +1165,22 @@ func checkAllowedModule(to string) bool {
 	return under(to, []string{"test/harness/history", "test/harness/sqlmodel"})
 }
 
+// genImports are the packages of internal/ outside internal/gen that a
+// generated package imports, by the path of the generated package. The
+// functions of the log events take the typed texts of internal/dberr, so
+// that the code that builds a line passes no raw string to it.
+var genImports = map[string][]string{
+	"gen/defs/events": {"dberr"},
+}
+
 // cmdInternal are the packages of internal/ outside internal/gen that the
 // commands under cmd/ may import. A command parses its flags and starts the
-// server or the command line client, so it uses no layer below them.
+// server or the command line client, so it uses no layer below them. It
+// builds the text of the line of a failed start with internal/dberr, whose
+// typed texts the functions of the log events take.
 var cmdInternal = []string{
 	"cli",
+	"dberr",
 	"environment/clock",
 	"logging",
 	"process/config",

@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
@@ -476,7 +477,7 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 		}
 		want := life.want
 		if changed != nil && stop.Stopped {
-			want = events.DataCorrupted("").Event()
+			want = events.DataCorrupted(dberr.Msg{}).Event()
 		}
 		stop.Want = want
 		sv := lifeViolations(i, check.CheckStop(stop))
@@ -1245,7 +1246,7 @@ func planServerWrite(s Seed, sync bool) []serverLife {
 		f.File, f.After = ".wal", pick(43, 41)
 	}
 	return []serverLife{
-		{load: true, small: true, disk: []DiskFault{f}, want: events.WriteFailed("").Event()},
+		{load: true, small: true, disk: []DiskFault{f}, want: events.WriteFailed(dberr.Msg{}).Event()},
 		{small: true},
 	}
 }
@@ -1260,7 +1261,7 @@ func planServerWrite(s Seed, sync bool) []serverLife {
 // harness changes the bit back, the last life reads every table.
 func planServerFlip(s Seed, last bool) []serverLife {
 	r := s.Rand(StreamFaults)
-	corrupted := events.DataCorrupted("").Event()
+	corrupted := events.DataCorrupted(dberr.Msg{}).Event()
 	return []serverLife{
 		{load: true, kill: &serverKill{Events: newTxLoad(s).events()}},
 		{flip: &Flip{Last: last, Seed: r.Uint64()}, want: corrupted},
@@ -1275,7 +1276,7 @@ func planServerFlip(s Seed, last bool) []serverLife {
 // The read error does not stay, so the start after the stop reads the data.
 func planServerRead(s Seed) []serverLife {
 	r := s.Rand(StreamFaults)
-	corrupted := events.DataCorrupted("").Event()
+	corrupted := events.DataCorrupted(dberr.Msg{}).Event()
 	switch r.IntN(3) {
 	case 0:
 		// The Journal reads each committed frame from its segment, and

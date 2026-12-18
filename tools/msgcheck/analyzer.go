@@ -14,13 +14,23 @@ import (
 )
 
 // Analyzer reports the calls that build an error or a log line from a value
-// that can hold data.
-var Analyzer = &analysis.Analyzer{
-	Name:      "msgcheck",
-	Doc:       "report errors and log lines whose message is not a constant, or whose arguments can hold data",
-	Requires:  []*analysis.Analyzer{inspect.Analyzer},
-	FactTypes: []analysis.Fact{(*funcSummaryFact)(nil)},
-	Run:       run,
+// that can hold data, and the places that could put any string into the name
+// of a dberr.Named.
+var Analyzer = newAnalyzer(namedTypes)
+
+// newAnalyzer returns the analyzer that allows dberr.Named only on the types
+// of named.
+func newAnalyzer(named map[pkgType]string) *analysis.Analyzer {
+	return &analysis.Analyzer{
+		Name:      "msgcheck",
+		Doc:       "report errors and log lines whose message is not a constant, or whose arguments can hold data",
+		Requires:  []*analysis.Analyzer{inspect.Analyzer},
+		FactTypes: []analysis.Fact{(*funcSummaryFact)(nil)},
+		Run: func(pass *analysis.Pass) (any, error) {
+			checkOrigins(pass, named)
+			return run(pass)
+		},
+	}
 }
 
 // The packages whose functions build errors and log lines, and the packages
@@ -659,8 +669,18 @@ func checkCall(
 	case isMethod(fn, dberrPkg, "Error", "Within") && len(call.Args) == 1:
 		checkExprReq(pass, ts, allowed, curFn, call.Args[0], reqConstMsg, report)
 		return
-	case isFunc(fn, dberrPkg, "Field") && len(call.Args) == 2:
+	case isFieldFunc(fn) && len(call.Args) == 2:
 		checkExprReq(pass, ts, allowed, curFn, call.Args[1], reqSafeArg, report)
+		return
+	case isFunc(fn, dberrPkg, "Sprintf") && len(call.Args) >= 1:
+		checkExprReq(pass, ts, allowed, curFn, call.Args[0], reqConstMsg, report)
+		if call.Ellipsis.IsValid() {
+			report(call.Args[len(call.Args)-1], notAllowed)
+			return
+		}
+		for _, a := range call.Args[1:] {
+			checkExprReq(pass, ts, allowed, curFn, a, reqSafeArg, report)
+		}
 		return
 	case isMethod(fn, loggingPkg, "Logger", "Debug") && len(call.Args) >= 2:
 		checkExprReq(pass, ts, allowed, curFn, call.Args[1], reqConstMsg, report)
@@ -1339,9 +1359,20 @@ func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance)
 					if recordParamReq(fi.fn, call.Args[0], reqConstMsg) {
 						changed = true
 					}
-				case isFunc(fn, dberrPkg, "Field") && len(call.Args) == 2:
+				case isFieldFunc(fn) && len(call.Args) == 2:
 					if recordParamReq(fi.fn, call.Args[1], reqSafeArg) {
 						changed = true
+					}
+				case isFunc(fn, dberrPkg, "Sprintf") && len(call.Args) >= 1:
+					if recordParamReq(fi.fn, call.Args[0], reqConstMsg) {
+						changed = true
+					}
+					if !call.Ellipsis.IsValid() {
+						for _, a := range call.Args[1:] {
+							if recordParamReq(fi.fn, a, reqSafeArg) {
+								changed = true
+							}
+						}
 					}
 				case isMethod(fn, loggingPkg, "Logger", "Debug") && len(call.Args) >= 2:
 					if recordParamReq(fi.fn, call.Args[1], reqConstMsg) {
@@ -2314,8 +2345,8 @@ func checkSafeCause(pass *analysis.Pass, ts *taintState, curFn *types.Func, e as
 }
 
 // checkArg reports the argument e when it is not a constant, and its type is
-// not an integer, a float, or a boolean type. It also reports e when it reads
-// or derives from user data or a secret.
+// not an integer, a float, a boolean, or a typed text of dberr. It also
+// reports e when it reads or derives from user data or a secret.
 func checkArg(pass *analysis.Pass, ts *taintState, curFn *types.Func, e ast.Expr, report func(ast.Expr, string)) {
 	if isConstant(pass, e) {
 		return
@@ -2324,10 +2355,35 @@ func checkArg(pass *analysis.Pass, ts *taintState, curFn *types.Func, e ast.Expr
 		report(e, notData)
 		return
 	}
-	if b, ok := pass.TypesInfo.TypeOf(e).Underlying().(*types.Basic); ok && b.Info()&(types.IsInteger|types.IsFloat|types.IsBoolean) != 0 {
+	t := pass.TypesInfo.TypeOf(e)
+	if b, ok := t.Underlying().(*types.Basic); ok && b.Info()&(types.IsInteger|types.IsFloat|types.IsBoolean) != 0 {
+		return
+	}
+	if isTypedText(t) {
 		return
 	}
 	report(e, notAllowed)
+}
+
+// isTypedText reports whether t is dberr.Ident or dberr.Msg, or a pointer to
+// or a slice of one. Only the functions of dberr make a value of these types,
+// from a Named, from another such value, or with Sprintf, whose arguments
+// msgcheck checks.
+func isTypedText(t types.Type) bool {
+	switch u := types.Unalias(t).(type) {
+	case *types.Pointer:
+		return isTypedText(u.Elem())
+	case *types.Slice:
+		return isTypedText(u.Elem())
+	}
+	k, ok := namedKey(t)
+	return ok && (k == pkgType{dberrPkg, "Ident"} || k == pkgType{dberrPkg, "Msg"})
+}
+
+// isFieldFunc reports whether fn builds a field of the metadata of a
+// *dberr.Error from its second argument.
+func isFieldFunc(fn *types.Func) bool {
+	return slices.ContainsFunc([]string{"Field", "FieldIdent", "FieldInt", "FieldUint"}, func(name string) bool { return isFunc(fn, dberrPkg, name) })
 }
 
 // checkAttr reports the attribute e of a log line when it is not a call of a

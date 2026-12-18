@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 )
 
@@ -36,7 +37,7 @@ func TestRunFaultsReportsACommitWithoutFsync(t *testing.T) {
 func TestRunFaultsReportsAnIgnoredFailedFsync(t *testing.T) {
 	checkDefect(t, "ignore_failed_fsync", ofInvariant("EL-3"), serverFaultRun(func(Seed) []serverLife {
 		return []serverLife{
-			{load: true, disk: []DiskFault{{Op: DiskSync, File: ".wal", Errno: syscall.EIO, Served: true}}, want: events.WriteFailed("").Event()},
+			{load: true, disk: []DiskFault{{Op: DiskSync, File: ".wal", Errno: syscall.EIO, Served: true}}, want: events.WriteFailed(dberr.Msg{}).Event()},
 			{},
 		}
 	}))

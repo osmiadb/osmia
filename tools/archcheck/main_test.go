@@ -240,6 +240,8 @@ func TestCheckEnforcesBoundariesOnDefaultRules(t *testing.T) {
 		{ImportPath: prefix + "queryprocessor/access", Imports: []string{prefix + "storage/columnar"}},
 		// Foundation, gen, grouping dirs, unclassified packages, and test-only helpers.
 		{ImportPath: prefix + "gen/defs/keys", Imports: []string{prefix + "dberr", prefix + "gen/defs/reasons"}},
+		// The log events import internal/dberr and no other internal package.
+		{ImportPath: prefix + "gen/defs/events", Imports: []string{prefix + "dberr", prefix + "logging"}},
 		{ImportPath: prefix + "logging", Imports: []string{prefix + "node", prefix + "metrics", prefix + "dberr"}},
 		{ImportPath: prefix + "storage/stream", Imports: []string{prefix + "storage/kv/kvtest", prefix + "testkit/testworkers"}},
 		{ImportPath: prefix + "environment", Imports: []string{prefix + "environment/vfs"}},
@@ -258,7 +260,8 @@ func TestCheckEnforcesBoundariesOnDefaultRules(t *testing.T) {
 		"internal/adjudicator/internal/kvcache (component adjudicator/internal/kvcache) imports internal/adjudicator/internal/ring; component adjudicator/internal/kvcache does not list adjudicator/internal/ring in MayUse",
 		"internal/format/logentry (component format/logentry) imports internal/commitrequest; format/logentry (format) may not use commitrequest (boundary) of a higher kind",
 		"internal/queryprocessor/access (component queryprocessor/access) imports internal/storage/columnar; queryprocessor/access may not use storage/columnar; engines do not use each other",
-		"internal/gen/defs/keys (generated package) imports internal/dberr; generated packages under internal/gen use no other internal package",
+		"internal/gen/defs/keys (generated package) imports internal/dberr; generated packages under internal/gen use no other internal package, except the imports that tools/archcheck lists for them",
+		"internal/gen/defs/events (generated package) imports internal/logging; generated packages under internal/gen use no other internal package, except the imports that tools/archcheck lists for them",
 		"internal/logging (platform foundation package) imports internal/node; platform foundation packages use only foundation packages and internal/gen",
 		"internal/storage/stream (component storage/stream) imports internal/storage/kv/kvtest; only test files use it",
 		"internal/storage/stream (component storage/stream) imports internal/testkit/testworkers; only test files use it",
@@ -770,10 +773,10 @@ func TestCheckKeepsTheCommandAboveTheServer(t *testing.T) {
 			ImportPath: module + "/cmd/osmia",
 			Imports: []string{
 				prefix + "cli", prefix + "server", prefix + "process/config", prefix + "process/halt", prefix + "process/memlimit",
-				prefix + "logging", prefix + "environment/clock", prefix + "testkit/testport", prefix + "gen/defs/events",
+				prefix + "logging", prefix + "environment/clock", prefix + "testkit/testport", prefix + "gen/defs/events", prefix + "dberr",
 				prefix + "queryprocessor",
 				prefix + "node",
-				prefix + "dberr",
+				prefix + "environment/vfs",
 			},
 			TestImports:  []string{prefix + "testkit/leakcheck", prefix + "server"},
 			XTestImports: []string{prefix + "storage/kv", prefix + "server/servertest", prefix + "storage/kv/kvtest"},
@@ -782,7 +785,7 @@ func TestCheckKeepsTheCommandAboveTheServer(t *testing.T) {
 	want := []string{
 		"cmd/osmia imports internal/queryprocessor; " + cmdPolicy,
 		"cmd/osmia imports internal/node; " + cmdPolicy,
-		"cmd/osmia imports internal/dberr; " + cmdPolicy,
+		"cmd/osmia imports internal/environment/vfs; " + cmdPolicy,
 		"cmd/osmia imports internal/storage/kv; " + cmdTestPolicy,
 		"cmd/osmia imports internal/storage/kv/kvtest; " + cmdTestPolicy,
 	}

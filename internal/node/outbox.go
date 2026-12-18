@@ -1212,12 +1212,12 @@ func (e *outboxEngine) discard(ctx context.Context, s *outboxSender, g keyspace.
 	if logged || ans.OutboxDiscarded == 0 || e.n.o.Logger == nil {
 		return nil
 	}
-	kind := "STREAM"
+	kind := dberr.Sprintf("STREAM")
 	if meta.TargetKind == keyspace.OutboxTargetQueue {
-		kind = "QUEUE"
+		kind = dberr.Sprintf("QUEUE")
 	}
 	//msgcheck:allow the namespace and the name of an object are allowed in a log
-	e.n.o.Logger.Log(ctx, events.OutboxEventDiscarded(sh.id, kind, meta.TargetSchema, meta.TargetName, targetDroppedCause))
+	e.n.o.Logger.Log(ctx, events.OutboxEventDiscarded(dberr.Sprintf("%s", sh.id), kind, dberr.Sprintf("%s", meta.TargetSchema), dberr.Sprintf("%s", meta.TargetName), dberr.Sprintf(targetDroppedCause)))
 	return nil
 }
 

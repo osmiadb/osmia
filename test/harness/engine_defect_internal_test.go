@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
@@ -171,7 +172,7 @@ func TestRunFaultsReportsAReferenceToAMissingValueFile(t *testing.T) {
 func TestRunFaultsReportsADiskThatKeepsNoFailure(t *testing.T) {
 	checkDefect(t, "disk_keeps_no_failure", ofInvariant("SE-10"), serverFaultRun(func(Seed) []serverLife {
 		return []serverLife{
-			{load: true, small: true, disk: []DiskFault{{Op: DiskSync, Step: StepFlush, Errno: syscall.EIO}}, want: events.WriteFailed("").Event()},
+			{load: true, small: true, disk: []DiskFault{{Op: DiskSync, Step: StepFlush, Errno: syscall.EIO}}, want: events.WriteFailed(dberr.Msg{}).Event()},
 			{small: true},
 		}
 	}))

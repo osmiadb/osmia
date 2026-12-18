@@ -1470,7 +1470,7 @@ func TestEventFieldsThatAreGoKeywords(t *testing.T) {
 		t.Fatalf("defgen refused the sources: %v", err)
 	}
 	got := string(want[name])
-	if want := "func JobStateChanged(jobID, type_, r_ string) Record {"; !strings.Contains(got, want) {
+	if want := "func JobStateChanged(jobID, type_, r_ dberr.Msg) Record {"; !strings.Contains(got, want) {
 		t.Errorf("the generated Go code does not contain %q:\n%s", want, got)
 	}
 	writeFile(t, dir, name, got)

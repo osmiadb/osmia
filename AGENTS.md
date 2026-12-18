@@ -100,6 +100,7 @@ The behavior of errors and logs is in `docs/design/errors-and-logs.ja.md`. The r
   4. Can a test cause this failure? If not, do not add it.
 * Write `message` in this style. Say what failed and why. Include the kind and the name of the object, the position, the limit, and the actual size. If there is only one way to fix the problem, say it. Start with a lowercase letter. Do not end with a period.
 * Do not pass secrets or data values to the code that builds errors and logs. Do not rely on removing them later.
+* Build a name or a text for an error or a log line with the typed values of `internal/dberr`: a `dberr.Ident` from a type that implements `dberr.Named`, and a `dberr.Msg` from `dberr.Sprintf`. Do not add a new `//msgcheck:allow` comment.
 * Decide the log level by what the operator must do.
 
 ## Rules for limits

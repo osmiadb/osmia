@@ -15,6 +15,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/osmiadb/osmia/internal/cli"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	clidefs "github.com/osmiadb/osmia/internal/gen/defs/cli"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
@@ -125,6 +126,6 @@ func untilStopSignal() (context.Context, func()) {
 // because of err, and returns the exit code for it.
 func startupFailed(ctx context.Context, logger *logging.Logger, err error) serverexitcodes.Item {
 	//msgcheck:allow the error of the start names settings and their values, paths, and addresses, which the rule allows, and the errors of the operating system
-	logger.Log(ctx, events.StartupFailed(err.Error()))
+	logger.Log(ctx, events.StartupFailed(dberr.Sprintf("%s", err.Error())))
 	return serverexitcodes.Code3
 }

@@ -7,6 +7,7 @@ import (
 	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 )
 
 var (
@@ -19,13 +20,13 @@ var (
 // and the sends start again when its last stop is released.
 func TestAStopOfTheOutboxHoldsTheSendsOfItsPartyAlone(t *testing.T) {
 	gt := newOutboxSendGate(nil)
-	toCustomer := keyspace.OutboxGroup{Src: gateShop, Dst: gateCustomer, Target: 1}
-	toOther := keyspace.OutboxGroup{Src: gateShop, Dst: gateOther, Target: 1}
-	fromGlobal := keyspace.OutboxGroup{Src: keyspace.NoTenant(), Dst: gateCustomer, Target: 2}
-	toGlobal := keyspace.OutboxGroup{Src: gateShop, Dst: keyspace.NoTenant(), Target: 3}
+	toCustomer := outboxkey.OutboxGroup{Src: gateShop, Dst: gateCustomer, Target: 1}
+	toOther := outboxkey.OutboxGroup{Src: gateShop, Dst: gateOther, Target: 1}
+	fromGlobal := outboxkey.OutboxGroup{Src: keyspace.NoTenant(), Dst: gateCustomer, Target: 2}
+	toGlobal := outboxkey.OutboxGroup{Src: gateShop, Dst: keyspace.NoTenant(), Target: 3}
 	sends := func() []bool {
 		var got []bool
-		for _, g := range []keyspace.OutboxGroup{toCustomer, toOther, fromGlobal, toGlobal} {
+		for _, g := range []outboxkey.OutboxGroup{toCustomer, toOther, fromGlobal, toGlobal} {
 			end, ok := gt.begin(g)
 			if ok {
 				end()
@@ -80,12 +81,12 @@ func TestAStopOfTheOutboxHoldsTheSendsOfItsPartyAlone(t *testing.T) {
 func TestAStopOfTheOutboxWaitsForTheSendsInFlight(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		gt := newOutboxSendGate(nil)
-		g := keyspace.OutboxGroup{Src: gateShop, Dst: gateCustomer, Target: 1}
+		g := outboxkey.OutboxGroup{Src: gateShop, Dst: gateCustomer, Target: 1}
 		end, ok := gt.begin(g)
 		if !ok {
 			t.Fatal("a send began with no stop, and the gate refused it")
 		}
-		other, ok := gt.begin(keyspace.OutboxGroup{Src: gateShop, Dst: gateOther, Target: 1})
+		other, ok := gt.begin(outboxkey.OutboxGroup{Src: gateShop, Dst: gateOther, Target: 1})
 		if !ok {
 			t.Fatal("a second send began with no stop, and the gate refused it")
 		}
@@ -122,7 +123,7 @@ func TestAStopOfTheOutboxWaitsForTheSendsInFlight(t *testing.T) {
 		if release, err := gt.stopSource(ctx, gateShop); !errors.Is(err, context.Canceled) || release != nil {
 			t.Fatalf("a stop whose context ended before the send = %v, want the error of the context and no release", err)
 		}
-		end2, ok := gt.begin(keyspace.OutboxGroup{Src: gateShop, Dst: keyspace.NoTenant(), Target: 3})
+		end2, ok := gt.begin(outboxkey.OutboxGroup{Src: gateShop, Dst: keyspace.NoTenant(), Target: 3})
 		if !ok {
 			t.Fatal("a stop whose context ended still holds the sends of its sender")
 		}
@@ -151,8 +152,8 @@ func TestAnInvalidationOfTheOutboxMovesTheGeneration(t *testing.T) {
 func TestTheGateRefusesASecondSendOfAGroup(t *testing.T) {
 	released := 0
 	gt := newOutboxSendGate(func() { released++ })
-	g := keyspace.OutboxGroup{Src: gateShop, Dst: gateCustomer, Target: 1}
-	other := keyspace.OutboxGroup{Src: gateShop, Dst: gateCustomer, Target: 2}
+	g := outboxkey.OutboxGroup{Src: gateShop, Dst: gateCustomer, Target: 1}
+	other := outboxkey.OutboxGroup{Src: gateShop, Dst: gateCustomer, Target: 2}
 	end, ok := gt.begin(g)
 	if !ok {
 		t.Fatal("the gate refused the first send of the group")

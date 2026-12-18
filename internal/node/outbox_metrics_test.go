@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -53,19 +54,19 @@ func TestTheOutboxMetricsReadEachDataShard(t *testing.T) {
 		}
 
 		sh := n.dataShards[1]
-		g := keyspace.OutboxGroup{Src: keyspace.ForTenant(testTenantType, "a"), Target: 9}
+		g := outboxkey.OutboxGroup{Src: keyspace.ForTenant(testTenantType, "a"), Target: 9}
 		older := clk.Now().Add(-30 * time.Second).UnixMicro()
-		oldKey, err := keyspace.OutboxGroupAgeKey(ids.EpochMicros(older), g)
+		oldKey, err := outboxkey.OutboxGroupAgeKey(ids.EpochMicros(older), g)
 		if err != nil {
 			t.Fatal(err)
 		}
 		g.Target = 10
-		newKey, err := keyspace.OutboxGroupAgeKey(ids.EpochMicros(clk.Now().UnixMicro()), g)
+		newKey, err := outboxkey.OutboxGroupAgeKey(ids.EpochMicros(clk.Now().UnixMicro()), g)
 		if err != nil {
 			t.Fatal(err)
 		}
 		commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), Mutations: []logentry.Mutation{
-			logentry.TablePut{Key: keyspace.OutboxShardStatsKey(), Value: keyspace.EncodeOutboxStats(keyspace.OutboxStats{Count: 3, Bytes: 120})},
+			logentry.TablePut{Key: outboxkey.OutboxShardStatsKey(), Value: outboxkey.EncodeOutboxStats(outboxkey.OutboxStats{Count: 3, Bytes: 120})},
 			logentry.TablePut{Key: newKey},
 			logentry.TablePut{Key: oldKey},
 		}})
@@ -98,7 +99,7 @@ func TestTheOutboxMetricsReadEachDataShard(t *testing.T) {
 
 		other := n.dataShards[2]
 		commitOn(t, other, commitrequest.Request{Snapshot: other.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(other.catalogVersion()), Mutations: []logentry.Mutation{
-			logentry.TablePut{Key: keyspace.OutboxShardStatsKey(), Value: keyspace.EncodeOutboxStats(keyspace.OutboxStats{Count: 1, Bytes: 10})},
+			logentry.TablePut{Key: outboxkey.OutboxShardStatsKey(), Value: outboxkey.EncodeOutboxStats(outboxkey.OutboxStats{Count: 1, Bytes: 10})},
 		}})
 		rec := httptest.NewRecorder()
 		reg.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))

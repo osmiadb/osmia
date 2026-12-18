@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -127,7 +128,7 @@ const (
 // walk.
 type orderCol struct {
 	spec       bitmapIndexSpec
-	valKind    keyspace.ValueKind
+	valKind    tablekey.ValueKind
 	desc       bool
 	nullsFirst bool
 	src        catalog.ReadSource
@@ -276,10 +277,10 @@ func newOrderScan(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapPa
 	if s.key, s.keyLead, err = keyPlaceOf(t, t.Def.Columns[s.cols[0].spec.colPos].ID); err != nil {
 		return nil, err
 	}
-	if s.rowPrefix, err = keyspace.TableRowPrefix(ids.ObjectID(s.tableID), kt); err != nil {
+	if s.rowPrefix, err = tablekey.TableRowPrefix(ids.ObjectID(s.tableID), kt); err != nil {
 		return nil, err
 	}
-	fwdPrefix, err := keyspace.IndexEntryPrefix(ids.ObjectID(s.tableID), s.cols[0].spec.id, kt)
+	fwdPrefix, err := tablekey.IndexEntryPrefix(ids.ObjectID(s.tableID), s.cols[0].spec.id, kt)
 	if err != nil {
 		return nil, err
 	}
@@ -341,7 +342,7 @@ func encodedValue(spec bitmapIndexSpec, v types.Value) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return keyspace.EncodeBitmapValue(keyspace.BitmapOf(kv))
+	return tablekey.EncodeBitmapValue(tablekey.BitmapOf(kv))
 }
 
 func (s *orderScan) release() {
@@ -414,7 +415,7 @@ func (s *orderScan) pivot(w *phaseWalk) error {
 		size += account.RangeReadSize(lower, upper)
 	}
 	for _, c := range s.cols {
-		prefix, err := keyspace.BitmapReversePrefix(ids.ObjectID(s.tableID), c.spec.id, s.kt)
+		prefix, err := tablekey.BitmapReversePrefix(ids.ObjectID(s.tableID), c.spec.id, s.kt)
 		if err != nil {
 			return err
 		}
@@ -492,7 +493,7 @@ func (s *orderScan) usedRowIDs() (uint64, error) {
 	if s.hasUsed {
 		return s.used, nil
 	}
-	key, err := keyspace.RowIdCounterKey(ids.ObjectID(s.tableID), s.kt)
+	key, err := tablekey.RowIdCounterKey(ids.ObjectID(s.tableID), s.kt)
 	if err != nil {
 		return 0, err
 	}
@@ -539,7 +540,7 @@ func (g *orderGroup) addChunk(chunkID uint64, val []byte) error {
 		return g.hold(before)
 	}
 	ch.ForEach(func(off uint16) bool {
-		rid := keyspace.BitmapRowID(ids.ChunkID(chunkID), off)
+		rid := tablekey.BitmapRowID(ids.ChunkID(chunkID), off)
 		if s.whereBM != nil && !s.whereBM.Contains(uint64(rid)) {
 			return true
 		}
@@ -662,7 +663,7 @@ func (s *orderScan) pkPasses(pk []byte) bool {
 // lookupPK returns the row_id_map key of the row ID rid and the primary key
 // that it holds, without a record of a read.
 func (s *orderScan) lookupPK(rid uint64) (mapKey, pk []byte, err error) {
-	mapKey, err = keyspace.RowIdMapKey(ids.ObjectID(s.tableID), s.kt, ids.RowID(rid))
+	mapKey, err = tablekey.RowIdMapKey(ids.ObjectID(s.tableID), s.kt, ids.RowID(rid))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -950,7 +951,7 @@ func (s *orderScan) walkGroupPK(g *orderGroup) error {
 	if s.key == keyLeads {
 		span, err = s.t.keySpan(append(slices.Clip(s.keyLead), g.orderVal))
 	} else {
-		span, err = keyspace.TableRowSpan(ids.ObjectID(s.tableID), s.kt.Scope())
+		span, err = tablekey.TableRowSpan(ids.ObjectID(s.tableID), s.kt.Scope())
 	}
 	if err != nil {
 		return err

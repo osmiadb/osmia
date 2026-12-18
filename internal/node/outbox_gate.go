@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 )
 
 // outboxSendGate orders the sends of the events of EMIT ASYNC INTO of a node
@@ -46,7 +47,7 @@ type outboxSendGate struct {
 	idle map[gateParty]chan struct{}
 	// inFlight holds each group with a send in flight, and true when begin
 	// refused another send of it.
-	inFlight map[keyspace.OutboxGroup]bool
+	inFlight map[outboxkey.OutboxGroup]bool
 	gen      uint64
 	// released, when it is not nil, is called without mu after the last
 	// stop of a sender or a receiver is released.
@@ -63,7 +64,7 @@ type gateParty struct {
 // newOutboxSendGate returns a gate that calls released, when it is not nil,
 // after the last stop of a sender or a receiver is released.
 func newOutboxSendGate(released func()) *outboxSendGate {
-	return &outboxSendGate{stopped: map[gateParty]int{}, sending: map[gateParty]int{}, idle: map[gateParty]chan struct{}{}, inFlight: map[keyspace.OutboxGroup]bool{}, released: released}
+	return &outboxSendGate{stopped: map[gateParty]int{}, sending: map[gateParty]int{}, idle: map[gateParty]chan struct{}{}, inFlight: map[outboxkey.OutboxGroup]bool{}, released: released}
 }
 
 // begin starts a send of the events of the group g. ok is false when a stop
@@ -71,7 +72,7 @@ func newOutboxSendGate(released func()) *outboxSendGate {
 // send does not start, and the caller sends another group. Otherwise the
 // caller calls end once when the send has ended, whether it stored the
 // events or not.
-func (gt *outboxSendGate) begin(g keyspace.OutboxGroup) (end func(), ok bool) {
+func (gt *outboxSendGate) begin(g outboxkey.OutboxGroup) (end func(), ok bool) {
 	src, dst := gateParty{tenant: g.Src, src: true}, gateParty{tenant: g.Dst}
 	gt.mu.Lock()
 	defer gt.mu.Unlock()

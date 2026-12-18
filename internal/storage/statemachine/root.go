@@ -14,8 +14,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
@@ -137,7 +137,7 @@ func decodeRecord(data []byte) (record, error) {
 
 // streamEndKey returns the key of the end of the stream id.
 func streamEndKey(id logentry.StreamID) []byte {
-	return keyspace.StreamEndKey(id)
+	return streamkey.StreamEndKey(id)
 }
 
 // streamEndValue returns the value of the key of the end of a stream: the
@@ -153,7 +153,7 @@ func streamEndValue(r stream.StreamRoot) []byte {
 // shorter than 8 bytes, its positions are not a canonical encoding, or a
 // deleted position is at the end or after it.
 func decodeStreamEnd(key, value []byte) (uint64, stream.StreamRoot, error) {
-	id, err := keyspace.DecodeStreamEndKey(key)
+	id, err := streamkey.DecodeStreamEndKey(key)
 	if err != nil {
 		return 0, stream.StreamRoot{}, diskerr.Corrupted(fmt.Errorf("the key %x of the end of a stream is not valid: %w", key, err))
 	}

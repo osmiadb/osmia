@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -1081,19 +1082,19 @@ func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 	idxDrop := len(commits) - 1
 
 	bmRowSpan := catalog.RowSpan(bmDef.ID)
-	bmCtrKey, err := keyspace.RowIdCounterKey(bmDef.ID, keyspace.NoTenant())
+	bmCtrKey, err := tablekey.RowIdCounterKey(bmDef.ID, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
-	bmMapSpan, err := keyspace.RowIdMapSpan(bmDef.ID, keyspace.NoTenant().Scope())
+	bmMapSpan, err := tablekey.RowIdMapSpan(bmDef.ID, keyspace.NoTenant().Scope())
 	if err != nil {
 		t.Fatal(err)
 	}
-	tbmCtrKey, err := keyspace.RowIdCounterKey(tbmDef.ID, keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), "a"))
+	tbmCtrKey, err := tablekey.RowIdCounterKey(tbmDef.ID, keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), "a"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	tbmMapSpan, err := keyspace.RowIdMapSpan(tbmDef.ID, keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), "a").Scope())
+	tbmMapSpan, err := tablekey.RowIdMapSpan(tbmDef.ID, keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), "a").Scope())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1102,14 +1103,14 @@ func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 		if !bytes.HasPrefix(k, keys.IndexEntry.Tag()) {
 			return false
 		}
-		tid, _, _, rest, err := keyspace.DecodeIndexEntryPrefix(k, 0)
+		tid, _, _, rest, err := tablekey.DecodeIndexEntryPrefix(k, 0)
 		return err == nil && catalog.ObjectID(tid) == bmDef.ID && len(rest) > 0 && rest[0] == 0x00
 	}
 	isRevIdx := func(k []byte) bool {
 		if !bytes.HasPrefix(k, keys.IndexEntry.Tag()) {
 			return false
 		}
-		tid, _, _, rest, err := keyspace.DecodeIndexEntryPrefix(k, 0)
+		tid, _, _, rest, err := tablekey.DecodeIndexEntryPrefix(k, 0)
 		return err == nil && catalog.ObjectID(tid) == bmDef.ID && len(rest) > 0 && rest[0] == 0x01
 	}
 
@@ -1321,7 +1322,7 @@ func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 	})
 
 	t.Run("DROP TABLE omits row_id_counter range delete", func(t *testing.T) {
-		ctrSpan := keyspace.RowIdCounterGroupSpan(bmDef.ID)
+		ctrSpan := tablekey.RowIdCounterGroupSpan(bmDef.ID)
 		ed := slices.Clone(commits)
 		ed[idxDrop] = editEntry(t, ed[idxDrop], func(muts []logentry.Mutation) []logentry.Mutation {
 			return slices.DeleteFunc(slices.Clone(muts), func(m logentry.Mutation) bool {
@@ -1333,7 +1334,7 @@ func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 	})
 
 	t.Run("DROP TABLE omits row_id_map range delete", func(t *testing.T) {
-		mapSpan := keyspace.RowIdMapGroupSpan(bmDef.ID)
+		mapSpan := tablekey.RowIdMapGroupSpan(bmDef.ID)
 		ed := slices.Clone(commits)
 		ed[idxDrop] = editEntry(t, ed[idxDrop], func(muts []logentry.Mutation) []logentry.Mutation {
 			return slices.DeleteFunc(slices.Clone(muts), func(m logentry.Mutation) bool {

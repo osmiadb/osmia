@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
@@ -165,7 +166,7 @@ func abs(n int64) int64 { return max(n, -n) }
 // setUsed makes used the highest row ID that the tenant of tbl used in kv.
 func setUsed(t *testing.T, kv *pageTestTxn, tbl *catalog.Table, used uint64) {
 	t.Helper()
-	counter, err := keyspace.RowIdCounterKey(tbl.ID, keyspace.NoTenant())
+	counter, err := tablekey.RowIdCounterKey(tbl.ID, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -480,8 +481,8 @@ func covers(t *testing.T, tx *readsTxn, key []byte) bool {
 			return true
 		}
 	}
-	if _, indexID, kt, rid, err := keyspace.DecodeBitmapReverseKey(key, 0); err == nil {
-		prefix, err := keyspace.BitmapReversePrefix(44, indexID, kt)
+	if _, indexID, kt, rid, err := tablekey.DecodeBitmapReverseKey(key, 0); err == nil {
+		prefix, err := tablekey.BitmapReversePrefix(44, indexID, kt)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -530,11 +531,11 @@ func TestPivotAndNarrowingRecordTheReadsOfTheirRows(t *testing.T) {
 				t.Fatal(err)
 			}
 			hi, lo, _ := d.Unscaled(2)
-			old, err := keyspace.BitmapForwardKey(44, dIndex, keyspace.NoTenant(), keyspace.BitmapOf(keyspace.Int128(hi, lo)), ids.ChunkID(rid(first.id)/bitmap.ChunkBits))
+			old, err := tablekey.BitmapForwardKey(44, dIndex, keyspace.NoTenant(), tablekey.BitmapOf(tablekey.Int128(hi, lo)), ids.ChunkID(rid(first.id)/bitmap.ChunkBits))
 			if err != nil {
 				t.Fatal(err)
 			}
-			later, err := keyspace.BitmapReverseKey(44, dIndex, keyspace.NoTenant(), ids.RowID(rid(2995)))
+			later, err := tablekey.BitmapReverseKey(44, dIndex, keyspace.NoTenant(), ids.RowID(rid(2995)))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -542,7 +543,7 @@ func TestPivotAndNarrowingRecordTheReadsOfTheirRows(t *testing.T) {
 		}},
 		{"SELECT id FROM t WHERE p = 1 AND q > 100 ORDER BY id", 100 * n, func([]int64) [][]byte {
 			// The row 50 has p = 1 and q = 50.
-			moved, err := keyspace.BitmapReverseKey(44, ids.IndexID(qIndex), keyspace.NoTenant(), ids.RowID(rid(50)))
+			moved, err := tablekey.BitmapReverseKey(44, ids.IndexID(qIndex), keyspace.NoTenant(), ids.RowID(rid(50)))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -688,7 +689,7 @@ func (b *budgetTxn) RecordReadRange(src catalog.ReadSource, lower, upper []byte)
 }
 
 func (b *budgetTxn) RecordReadReverseBitmap(src catalog.ReadSource, tableID ids.ObjectID, indexID ids.IndexID, kt keyspace.Tenant, rows *bitmap.RoaringBitmap) error {
-	prefix, err := keyspace.BitmapReversePrefix(tableID, indexID, kt)
+	prefix, err := tablekey.BitmapReversePrefix(tableID, indexID, kt)
 	if err != nil {
 		return err
 	}

@@ -9,6 +9,8 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
@@ -153,13 +155,13 @@ func TestTheEmittedCountIsTheEventsThatEntriesEmit(t *testing.T) {
 	}
 	op := commitrequest.ConsumerInsertDLQ{
 		Stream: 1, Consumer: c.ID, Event: logentry.StreamEvent{EventID: [16]byte{0x09, 15: 1}, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a", Payload: []byte("x")},
-		Reason: keyspace.DeadLetterMaxDeliver,
+		Reason: consumerkey.DeadLetterMaxDeliver,
 	}
 	e.mustCommit(t, op)
 	if got := m.emittedInto(1); got != 3 {
 		t.Fatalf("after an insertion into the DLQ the count is %d, want 3", got)
 	}
-	part, _ := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
+	part, _ := streamkey.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
 	ts := e.checkConsumer(t, c).tenants[string(part)]
 	e.mustCommit(t, commitrequest.ConsumerRedrive{Stream: 1, Consumer: c.ID, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a"),
 		Items: []commitrequest.DeadLetter{{DeadLetteredAt: ids.EpochMicros(ts.dlqAt[op.Event.EventID]), EventID: op.Event.EventID}}})

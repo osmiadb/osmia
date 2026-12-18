@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -45,10 +46,10 @@ import (
 
 // deadLetterReasons holds the value of the column dead_letter_reason of each
 // reason of a move to the DLQ.
-var deadLetterReasons = map[keyspace.DeadLetterReason]string{
-	keyspace.DeadLetterMaxDeliver: "MAX_DELIVER",
-	keyspace.DeadLetterTerm:       "TERM",
-	keyspace.DeadLetterMaxDefer:   "MAX_DEFER",
+var deadLetterReasons = map[consumerkey.DeadLetterReason]string{
+	consumerkey.DeadLetterMaxDeliver: "MAX_DELIVER",
+	consumerkey.DeadLetterTerm:       "TERM",
+	consumerkey.DeadLetterMaxDefer:   "MAX_DEFER",
 }
 
 // ScanDeadLetters calls fn with the values of each event in the range rng
@@ -63,12 +64,12 @@ func ScanDeadLetters(tx StreamReader, src catalog.ReadSource, acct *account.Stat
 	if !every {
 		return scanTenantDeadLetters(tx, src, acct, d, kt, rng, fn)
 	}
-	owners := keyspace.ConsumerDLQAgeSpan(id)
+	owners := consumerkey.ConsumerDLQAgeSpan(id)
 	return tx.Scan(src, owners.Start, owners.End, func(key, value []byte) error {
 		if err := acct.Pass(len(key) + len(value)); err != nil {
 			return err
 		}
-		_, _, t, err := keyspace.DecodeConsumerDLQAgeKey(key)
+		_, _, t, err := consumerkey.DecodeConsumerDLQAgeKey(key)
 		if err != nil || !t.HasTenant() || rng.Fenced.Fenced(t) {
 			return err
 		}
@@ -139,7 +140,7 @@ func (rng DeadLetterRange) keys(id uint64, kt keyspace.Tenant) (lower, upper []b
 	var bound func(at int64) ([]byte, error)
 	switch rng.Index {
 	case DeadLettersByEventID:
-		key, err := keyspace.ConsumerDLQByIDKey(ids.ObjectID(id), kt, rng.EventID)
+		key, err := consumerkey.ConsumerDLQByIDKey(ids.ObjectID(id), kt, rng.EventID)
 		if err != nil {
 			// A tenant ID with the byte that ends a tenant ID in a key has
 			// no event.
@@ -147,20 +148,20 @@ func (rng DeadLetterRange) keys(id uint64, kt keyspace.Tenant) (lower, upper []b
 		}
 		return key, keyAfter(key), nil
 	case DeadLettersByOrderingKey:
-		if whole, err = keyspace.ConsumerDLQByOrdSpan(ids.ObjectID(id), kt, rng.OrderingKey); err != nil {
+		if whole, err = consumerkey.ConsumerDLQByOrdSpan(ids.ObjectID(id), kt, rng.OrderingKey); err != nil {
 			return nil, nil, nil
 		}
 		// The zero event ID comes first among the events of one time, so
 		// the key of a time with it is before every key of that time.
 		bound = func(at int64) ([]byte, error) {
-			return keyspace.ConsumerDLQByOrdKey(ids.ObjectID(id), kt, rng.OrderingKey, ids.EpochMicros(at), [16]byte{})
+			return consumerkey.ConsumerDLQByOrdKey(ids.ObjectID(id), kt, rng.OrderingKey, ids.EpochMicros(at), [16]byte{})
 		}
 	case DeadLettersByTime:
-		if whole, err = keyspace.ConsumerDLQSpan(ids.ObjectID(id), kt); err != nil {
+		if whole, err = consumerkey.ConsumerDLQSpan(ids.ObjectID(id), kt); err != nil {
 			return nil, nil, nil
 		}
 		bound = func(at int64) ([]byte, error) {
-			return keyspace.ConsumerDLQKey(ids.ObjectID(id), kt, ids.EpochMicros(at), [16]byte{})
+			return consumerkey.ConsumerDLQKey(ids.ObjectID(id), kt, ids.EpochMicros(at), [16]byte{})
 		}
 	}
 	lower, upper = whole.Start, whole.End
@@ -298,12 +299,12 @@ func ScanDeadLetterPage(tx StreamReader, src catalog.ReadSource, acct *account.S
 // key is in the page when its key in the DLQ is.
 func pageBoundary(tx StreamReader, d catalog.DeadLetters, kt keyspace.Tenant, rng DeadLetterRange, opts DeadLetterPageOptions, lower, upper *[]byte) (bool, error) {
 	id := d.ID
-	b, err := keyspace.ConsumerDLQKey(id, kt, ids.EpochMicros(opts.BoundaryAt), opts.BoundaryID)
+	b, err := consumerkey.ConsumerDLQKey(id, kt, ids.EpochMicros(opts.BoundaryAt), opts.BoundaryID)
 	if err != nil {
 		return false, err
 	}
 	if rng.Index == DeadLettersByOrderingKey {
-		if b, err = keyspace.ConsumerDLQByOrdKey(id, kt, rng.OrderingKey, ids.EpochMicros(opts.BoundaryAt), opts.BoundaryID); err != nil {
+		if b, err = consumerkey.ConsumerDLQByOrdKey(id, kt, rng.OrderingKey, ids.EpochMicros(opts.BoundaryAt), opts.BoundaryID); err != nil {
 			return false, err
 		}
 	}
@@ -312,7 +313,7 @@ func pageBoundary(tx StreamReader, d catalog.DeadLetters, kt keyspace.Tenant, rn
 		if err != nil || !found {
 			return found, err
 		}
-		key, err := keyspace.ConsumerDLQKey(id, kt, at, rng.EventID)
+		key, err := consumerkey.ConsumerDLQKey(id, kt, at, rng.EventID)
 		if err != nil {
 			return false, err
 		}
@@ -337,7 +338,7 @@ func pageBoundary(tx StreamReader, d catalog.DeadLetters, kt keyspace.Tenant, rn
 // read of the transaction.
 func lookupDLQTime(tx StreamReader, key []byte) (at ids.EpochMicros, found bool, err error) {
 	err = tx.LookupRange(key, keyAfter(key), func(_, value []byte) error {
-		at, err = keyspace.DecodeConsumerTimeValue(value)
+		at, err = consumerkey.DecodeConsumerTimeValue(value)
 		found = err == nil
 		return err
 	})
@@ -364,7 +365,7 @@ type deadLetterReader struct {
 	key []byte
 	at  int64
 	id  [16]byte
-	d   keyspace.ConsumerDeadLetter
+	d   consumerkey.ConsumerDeadLetter
 }
 
 // newDeadLetterReader returns the reader of the keys of the index index of
@@ -381,11 +382,11 @@ func (r *deadLetterReader) size(key, value []byte) (int64, error) {
 	n := len(key) + len(value)
 	switch r.index {
 	case DeadLettersByEventID:
-		_, _, id, err := keyspace.DecodeConsumerDLQByIDKey(key)
+		_, _, id, err := consumerkey.DecodeConsumerDLQByIDKey(key)
 		if err != nil {
 			return 0, err
 		}
-		at, err := keyspace.DecodeConsumerTimeValue(value)
+		at, err := consumerkey.DecodeConsumerTimeValue(value)
 		if err != nil {
 			return 0, err
 		}
@@ -393,7 +394,7 @@ func (r *deadLetterReader) size(key, value []byte) (int64, error) {
 			return 0, err
 		}
 	case DeadLettersByOrderingKey:
-		_, _, _, at, id, err := keyspace.DecodeConsumerDLQByOrdKey(key)
+		_, _, _, at, id, err := consumerkey.DecodeConsumerDLQByOrdKey(key)
 		if err != nil {
 			return 0, err
 		}
@@ -402,11 +403,11 @@ func (r *deadLetterReader) size(key, value []byte) (int64, error) {
 		}
 	case DeadLettersByTime:
 	}
-	_, _, at, id, err := keyspace.DecodeConsumerDLQKey(key)
+	_, _, at, id, err := consumerkey.DecodeConsumerDLQKey(key)
 	if err != nil {
 		return 0, err
 	}
-	d, err := keyspace.DecodeConsumerDeadLetter(value)
+	d, err := consumerkey.DecodeConsumerDeadLetter(value)
 	if err != nil {
 		return 0, err
 	}
@@ -421,7 +422,7 @@ func (r *deadLetterReader) size(key, value []byte) (int64, error) {
 // at, and its value. An index that names an event that the DLQ does not
 // have is a defect of the state.
 func (r *deadLetterReader) lookup(at int64, id [16]byte) (key, value []byte, err error) {
-	key, err = keyspace.ConsumerDLQKey(ids.ObjectID(r.consumer), r.tenant, ids.EpochMicros(at), id)
+	key, err = consumerkey.ConsumerDLQKey(ids.ObjectID(r.consumer), r.tenant, ids.EpochMicros(at), id)
 	if err != nil {
 		return nil, nil, err
 	}

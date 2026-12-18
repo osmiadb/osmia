@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 )
 
@@ -20,7 +21,7 @@ func TestChangesCatalogLooksAtTheKindsOfTheKeys(t *testing.T) {
 	if !keys.Name.Catalog() || !keys.Descriptor.Catalog() || keys.TableRow.Catalog() || keys.StatementStats.Catalog() || keys.ClusterState.Catalog() || keys.StreamEnd.Catalog() || !keys.TokenHash.Catalog() {
 		t.Fatal("the classes of the kinds are not those that the test needs")
 	}
-	rows, names := keyspace.TableRowGroupSpan(1), keyspace.NameGroupSpan(1)
+	rows, names := tablekey.TableRowGroupSpan(1), keyspace.NameGroupSpan(1)
 	row := append(append([]byte(nil), rows.Start...), 'r')
 	tests := []struct {
 		name string

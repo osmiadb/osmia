@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -56,7 +57,7 @@ func checkTenantPurge(p commitrequest.TenantPurge) error {
 	if p.Tenant == "" {
 		return fmt.Errorf("purges a tenant with an empty tenant ID")
 	}
-	if _, err := keyspace.OutboxMetaPrefix(keyspace.ForTenant(p.TenantTypeID, p.Tenant)); err != nil {
+	if _, err := outboxkey.OutboxMetaPrefix(keyspace.ForTenant(p.TenantTypeID, p.Tenant)); err != nil {
 		return fmt.Errorf("purges a tenant that a key cannot hold: %w", err)
 	}
 	return nil
@@ -138,7 +139,7 @@ func (r *streamRun) tenantDrain(tn keyspace.Tenant, streams []logentry.StreamID)
 			d.Scheduled += t.stats.ScheduledCount
 		}
 	}
-	key, err := keyspace.OutboxSenderStatsKey(tn)
+	key, err := outboxkey.OutboxSenderStatsKey(tn)
 	if err != nil {
 		r.err = err
 		return d, false
@@ -151,12 +152,12 @@ func (r *streamRun) tenantDrain(tn keyspace.Tenant, streams []logentry.StreamID)
 // purgeSender removes the outbox of the sender src. It returns false when
 // the run does not have what it needs.
 func (r *streamRun) purgeSender(src keyspace.Tenant) bool {
-	groupSpan, err := keyspace.OutboxGroupSpan(src)
+	groupSpan, err := outboxkey.OutboxGroupSpan(src)
 	if err != nil {
 		r.err = err
 		return false
 	}
-	hourSpan, err := keyspace.OutboxSenderHourSpan(src)
+	hourSpan, err := outboxkey.OutboxSenderHourSpan(src)
 	if err != nil {
 		r.err = err
 		return false
@@ -168,12 +169,12 @@ func (r *streamRun) purgeSender(src keyspace.Tenant) bool {
 	}
 	var count, size uint64
 	for _, kv := range groups {
-		k, err := keyspace.DecodeOutboxMetaKey(kv.Key)
+		k, err := outboxkey.DecodeOutboxMetaKey(kv.Key)
 		if err != nil {
 			r.err = err
 			return false
 		}
-		meta, err := keyspace.DecodeOutboxGroupMeta(kv.Value)
+		meta, err := outboxkey.DecodeOutboxGroupMeta(kv.Value)
 		if err != nil {
 			r.err = err
 			return false
@@ -186,12 +187,12 @@ func (r *streamRun) purgeSender(src keyspace.Tenant) bool {
 	}
 	var live uint64
 	for _, kv := range hours {
-		k, err := keyspace.DecodeOutboxMetaKey(kv.Key)
+		k, err := outboxkey.DecodeOutboxMetaKey(kv.Key)
 		if err != nil {
 			r.err = err
 			return false
 		}
-		n, err := keyspace.DecodeOutboxCount(kv.Value)
+		n, err := outboxkey.DecodeOutboxCount(kv.Value)
 		if err != nil {
 			r.err = err
 			return false
@@ -199,7 +200,7 @@ func (r *streamRun) purgeSender(src keyspace.Tenant) bool {
 		if !r.obTakeHourRef(k.Hour, n) {
 			return false
 		}
-		payloads, err := keyspace.OutboxPayloadSpan(k.Hour, src.Scope())
+		payloads, err := outboxkey.OutboxPayloadSpan(k.Hour, src.Scope())
 		if err != nil {
 			r.err = err
 			return false
@@ -211,10 +212,10 @@ func (r *streamRun) purgeSender(src keyspace.Tenant) bool {
 		r.err = fmt.Errorf("the outbox of a sender has %d events in its groups and %d live events in its hours", count, live)
 		return false
 	}
-	if count > 0 && !r.obAddStats(keyspace.OutboxShardStatsKey(), count, size, true) {
+	if count > 0 && !r.obAddStats(outboxkey.OutboxShardStatsKey(), count, size, true) {
 		return false
 	}
-	span, err := keyspace.OutboxSenderMetaSpan(src.Scope())
+	span, err := outboxkey.OutboxSenderMetaSpan(src.Scope())
 	if err != nil {
 		r.err = err
 		return false
@@ -227,8 +228,8 @@ func (r *streamRun) purgeSender(src keyspace.Tenant) bool {
 // purgeGroup removes the keys of the group g, whose key holds meta, from
 // the state of the shard, and keeps the IDs of its first events as events
 // whose records the receiver retires.
-func (r *streamRun) purgeGroup(g keyspace.OutboxGroup, meta keyspace.OutboxGroupMeta) bool {
-	span, err := keyspace.OutboxEntrySpan(g)
+func (r *streamRun) purgeGroup(g outboxkey.OutboxGroup, meta outboxkey.OutboxGroupMeta) bool {
+	span, err := outboxkey.OutboxEntrySpan(g)
 	if err != nil {
 		r.err = err
 		return false
@@ -240,7 +241,7 @@ func (r *streamRun) purgeGroup(g keyspace.OutboxGroup, meta keyspace.OutboxGroup
 	}
 	ids := make([][16]byte, 0, want)
 	for _, kv := range head[:min(len(head), want)] {
-		e, err := keyspace.DecodeOutboxEntry(kv.Value)
+		e, err := outboxkey.DecodeOutboxEntry(kv.Value)
 		if err != nil {
 			r.err = err
 			return false
@@ -255,7 +256,7 @@ func (r *streamRun) purgeGroup(g keyspace.OutboxGroup, meta keyspace.OutboxGroup
 // the shard in the hour hour. The count stays at 0, as for the removal of
 // one event.
 func (r *streamRun) obTakeHourRef(hour, n uint64) bool {
-	key := keyspace.OutboxHourRefKey(hour)
+	key := outboxkey.OutboxHourRefKey(hour)
 	v, found, ok := r.kv.lookup(key)
 	if !ok {
 		return false
@@ -263,7 +264,7 @@ func (r *streamRun) obTakeHourRef(hour, n uint64) bool {
 	var have uint64
 	if found {
 		var err error
-		if have, err = keyspace.DecodeOutboxCount(v); err != nil {
+		if have, err = outboxkey.DecodeOutboxCount(v); err != nil {
 			r.err = err
 			return false
 		}
@@ -272,14 +273,14 @@ func (r *streamRun) obTakeHourRef(hour, n uint64) bool {
 		r.err = fmt.Errorf("the count of the live events of an hour of the outbox is %d, and %d events of a sender in the hour leave", have, n)
 		return false
 	}
-	r.kv.put(key, keyspace.EncodeOutboxCount(have-n), false)
+	r.kv.put(key, outboxkey.EncodeOutboxCount(have-n), false)
 	return true
 }
 
 // purgeReceiver removes the records of the events that the receiver dst
 // stored, its cutoffs, and the records of its retired events.
 func (r *streamRun) purgeReceiver(dst keyspace.Tenant) {
-	inbox, err := keyspace.InboxDedupSpan(dst.Scope())
+	inbox, err := outboxkey.InboxDedupSpan(dst.Scope())
 	if err != nil {
 		r.err = err
 		return
@@ -291,17 +292,17 @@ func (r *streamRun) purgeReceiver(dst keyspace.Tenant) {
 		if !ok || len(first) == 0 {
 			return
 		}
-		hour, _, _, err := keyspace.DecodeRetiredDedupKey(first[0].Key)
+		hour, _, _, err := outboxkey.DecodeRetiredDedupKey(first[0].Key)
 		if err != nil {
 			r.err = err
 			return
 		}
-		span, err := keyspace.RetiredDedupSpan(hour, dst.Scope())
+		span, err := outboxkey.RetiredDedupSpan(hour, dst.Scope())
 		if err != nil {
 			r.err = err
 			return
 		}
 		r.kv.clearRange(span)
-		from = keyspace.RetiredDedupGroupSpan(hour).End
+		from = outboxkey.RetiredDedupGroupSpan(hour).End
 	}
 }

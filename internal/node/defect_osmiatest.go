@@ -7,7 +7,7 @@ import (
 	"slices"
 	"sync/atomic"
 
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -64,7 +64,7 @@ func rowPuts(v *statemachine.View, mutations []logentry.Mutation) ([]logentry.Mu
 			}
 			continue
 		}
-		span := keyspace.TableRowGroupSpan(id)
+		span := tablekey.TableRowGroupSpan(id)
 		if err := v.Scan(span.Start, span.End, func(key, value []byte) error {
 			out = append(out, logentry.TablePut{Key: bytes.Clone(key), Value: bytes.Clone(value)})
 			return nil

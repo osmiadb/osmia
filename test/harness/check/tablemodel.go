@@ -14,6 +14,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
@@ -55,7 +56,7 @@ func CounterKey(t *catalog.Table, pos int, tn string) (string, error) {
 	if t.HasTenant() {
 		kt = sqlmodel.TenantKeyspace(tn)
 	}
-	key, err := keyspace.AutoIncrementKey(t.ID, t.Columns[pos].ID, kt)
+	key, err := tablekey.AutoIncrementKey(t.ID, t.Columns[pos].ID, kt)
 	return string(key), err
 }
 
@@ -306,8 +307,8 @@ func (b *batchRun) writeEntries(t *catalog.Table, changes []rowChange) error {
 		}
 		pe.sameTen = ch.old != nil && ch.new != nil
 		if pe.sameTen && t.HasTenant() {
-			_, oldKt, _, oerr := keyspace.DecodeTableRowPrefix(pe.oldRawKey, ids.TenantTypeID(t.TenantTypeID()))
-			_, newKt, _, nerr := keyspace.DecodeTableRowPrefix(pe.newRawKey, ids.TenantTypeID(t.TenantTypeID()))
+			_, oldKt, _, oerr := tablekey.DecodeTableRowPrefix(pe.oldRawKey, ids.TenantTypeID(t.TenantTypeID()))
+			_, newKt, _, nerr := tablekey.DecodeTableRowPrefix(pe.newRawKey, ids.TenantTypeID(t.TenantTypeID()))
 			if oerr != nil || nerr != nil {
 				return errors.Join(oerr, nerr)
 			}
@@ -360,9 +361,9 @@ func (b *batchRun) writeEntries(t *catalog.Table, changes []rowChange) error {
 					b.expectedRowIDs[string(newRawKey)] = newRowID
 				}
 			} else {
-				_, kt, _, kerr := keyspace.DecodeTableRowPrefix(newRawKey, ids.TenantTypeID(t.TenantTypeID()))
+				_, kt, _, kerr := tablekey.DecodeTableRowPrefix(newRawKey, ids.TenantTypeID(t.TenantTypeID()))
 				if kerr == nil {
-					if ctrKey, cerr := keyspace.RowIdCounterKey(t.ID, kt); cerr == nil {
+					if ctrKey, cerr := tablekey.RowIdCounterKey(t.ID, kt); cerr == nil {
 						b.rowIDCounters[string(ctrKey)] = true
 					}
 				}
@@ -427,19 +428,19 @@ func (b *batchRun) writeEntries(t *catalog.Table, changes []rowChange) error {
 		}
 		// 0x00 forward bitmap deltas
 		if ch.old != nil && oldRowID != 0 && (ch.new == nil || !sameTen) {
-			off := keyspace.BitmapChunkOffset(ids.RowID(oldRowID))
+			off := tablekey.BitmapChunkOffset(ids.RowID(oldRowID))
 			for _, fk := range oldBE.ForwardKeys {
 				b.editBitmap(string(fk), off, false, isTransient)
 			}
 		}
 		if ch.new != nil && newRowID != 0 && (ch.old == nil || !sameTen) {
-			off := keyspace.BitmapChunkOffset(ids.RowID(newRowID))
+			off := tablekey.BitmapChunkOffset(ids.RowID(newRowID))
 			for _, fk := range newBE.ForwardKeys {
 				b.editBitmap(string(fk), off, true, isTransient)
 			}
 		}
 		if sameTen && oldRowID != 0 && newRowID != 0 {
-			off := keyspace.BitmapChunkOffset(ids.RowID(oldRowID))
+			off := tablekey.BitmapChunkOffset(ids.RowID(oldRowID))
 			oldFwd := map[string]bool{}
 			for _, fk := range oldBE.ForwardKeys {
 				oldFwd[string(fk)] = true
@@ -484,7 +485,7 @@ func (b *batchRun) takeNewRowID(t *catalog.Table, rawRowKey []byte) (uint64, boo
 			}) {
 				continue
 			}
-			_, kt, _, err := keyspace.DecodeTableRowPrefix([]byte(rawKey), ids.TenantTypeID(t.TenantTypeID()))
+			_, kt, _, err := tablekey.DecodeTableRowPrefix([]byte(rawKey), ids.TenantTypeID(t.TenantTypeID()))
 			if err != nil {
 				continue
 			}
@@ -496,7 +497,7 @@ func (b *batchRun) takeNewRowID(t *catalog.Table, rawRowKey []byte) (uint64, boo
 			if sr.rowID == 0 || b.ch.rowTables[rawKey] != t {
 				continue
 			}
-			_, kt, _, err := keyspace.DecodeTableRowPrefix([]byte(rawKey), ids.TenantTypeID(t.TenantTypeID()))
+			_, kt, _, err := tablekey.DecodeTableRowPrefix([]byte(rawKey), ids.TenantTypeID(t.TenantTypeID()))
 			if err != nil {
 				continue
 			}
@@ -513,7 +514,7 @@ func (b *batchRun) takeNewRowID(t *catalog.Table, rawRowKey []byte) (uint64, boo
 			if written || !bytes.HasPrefix([]byte(k), keys.RowIdMap.Tag()) {
 				continue
 			}
-			tid, kt, rid, err := keyspace.DecodeRowIdMapKey([]byte(k), ids.TenantTypeID(t.TenantTypeID()))
+			tid, kt, rid, err := tablekey.DecodeRowIdMapKey([]byte(k), ids.TenantTypeID(t.TenantTypeID()))
 			if err != nil || catalog.ObjectID(tid) != t.ID || rid == 0 {
 				continue
 			}
@@ -530,7 +531,7 @@ func (b *batchRun) takeNewRowID(t *catalog.Table, rawRowKey []byte) (uint64, boo
 			slices.Sort(b.newRowIDs[tk])
 		}
 	}
-	_, kt, _, err := keyspace.DecodeTableRowPrefix(rawRowKey, ids.TenantTypeID(t.TenantTypeID()))
+	_, kt, _, err := tablekey.DecodeTableRowPrefix(rawRowKey, ids.TenantTypeID(t.TenantTypeID()))
 	if err != nil {
 		return 0, false
 	}
@@ -542,7 +543,7 @@ func (b *batchRun) takeNewRowID(t *catalog.Table, rawRowKey []byte) (uint64, boo
 	}
 	rid := pending[0]
 	b.newRowIDs[tk] = pending[1:]
-	mapKey, merr := keyspace.RowIdMapKey(t.ID, kt, ids.RowID(rid))
+	mapKey, merr := tablekey.RowIdMapKey(t.ID, kt, ids.RowID(rid))
 	var isTransient bool
 	if merr == nil {
 		written, ok := b.ch.entries[string(mapKey)]
@@ -576,11 +577,11 @@ func rowIDEntries(tbl access.Table, typed []types.Value, rawKey []byte, rowID ui
 	if catalog.HasBitmapIndexes(tbl.Def) {
 		return tbl.BitmapRowEntries(typed, rowID)
 	}
-	_, kt, pk, err := keyspace.DecodeTableRowPrefix(rawKey, ids.TenantTypeID(tbl.Def.TenantTypeID()))
+	_, kt, pk, err := tablekey.DecodeTableRowPrefix(rawKey, ids.TenantTypeID(tbl.Def.TenantTypeID()))
 	if err != nil {
 		return access.BitmapRowEntries{}, err
 	}
-	mapKey, err := keyspace.RowIdMapKey(tbl.Def.ID, kt, ids.RowID(rowID))
+	mapKey, err := tablekey.RowIdMapKey(tbl.Def.ID, kt, ids.RowID(rowID))
 	if err != nil {
 		return access.BitmapRowEntries{}, err
 	}

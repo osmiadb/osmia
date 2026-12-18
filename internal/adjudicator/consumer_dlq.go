@@ -8,7 +8,8 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
@@ -17,12 +18,12 @@ import (
 // with the record f, to the DLQ of c. The DLQ holds its position: an event
 // of the band out of the Stream holds it already. An event of a Queue
 // leaves the Queue.
-func (r *streamRun) toDLQ(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand, id [16]byte, f keyspace.ConsumerInflight, reason keyspace.DeadLetterReason) bool {
+func (r *streamRun) toDLQ(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, f consumerkey.ConsumerInflight, reason consumerkey.DeadLetterReason) bool {
 	if !r.removeActive(c, t, b, id, f) {
 		return false
 	}
 	switch {
-	case b == keyspace.BandOutOfStream:
+	case b == consumerkey.BandOutOfStream:
 		size := uint64(f.Event.Size)
 		if t.stats.OutOfStreamBytes < size || c.meta.ShardOutOfStreamBytes < size {
 			r.err = fmt.Errorf("consumer %d moves an event out of the Stream of %d bytes to its DLQ, and its counts do not hold it", c.id, size)
@@ -30,10 +31,10 @@ func (r *streamRun) toDLQ(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand
 		}
 		t.stats.OutOfStreamBytes -= size
 		c.meta.ShardOutOfStreamBytes -= size
-		if !r.moveHold(c, t, keyspace.HeldByOutOfStream, keyspace.HeldByDLQ, f.Event.Pos) {
+		if !r.moveHold(c, t, consumerkey.HeldByOutOfStream, consumerkey.HeldByDLQ, f.Event.Pos) {
 			return false
 		}
-	case !r.hold(c, t, keyspace.HeldByDLQ, f.Event.Pos):
+	case !r.hold(c, t, consumerkey.HeldByDLQ, f.Event.Pos):
 		return false
 	case c.queue:
 		if !r.queueLeave(c, t, f.Event, false) {
@@ -44,7 +45,7 @@ func (r *streamRun) toDLQ(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand
 			return false
 		}
 	}
-	d := keyspace.ConsumerDeadLetter{
+	d := consumerkey.ConsumerDeadLetter{
 		Event: f.Event, Reason: reason, LastError: f.LastError,
 		DeliverCount: f.DeliverCount, DeferCount: f.DeferCount, RedriveCount: f.RedriveCount,
 	}
@@ -56,13 +57,13 @@ func (r *streamRun) toDLQ(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand
 }
 
 // deadLettered counts one more event that moved to the DLQ for reason.
-func (n *ConsumerCounts) deadLettered(reason keyspace.DeadLetterReason) {
+func (n *ConsumerCounts) deadLettered(reason consumerkey.DeadLetterReason) {
 	switch reason {
-	case keyspace.DeadLetterTerm:
+	case consumerkey.DeadLetterTerm:
 		n.DeadLetteredTerm++
-	case keyspace.DeadLetterMaxDefer:
+	case consumerkey.DeadLetterMaxDefer:
 		n.DeadLetteredMaxDefer++
-	case keyspace.DeadLetterMaxDeliver:
+	case consumerkey.DeadLetterMaxDeliver:
 		n.DeadLetteredMaxDeliver++
 	}
 }
@@ -84,24 +85,24 @@ func (r *streamRun) enforceDLQLimits(c *runConsumer, t *runCTenant) bool {
 // the DLQ of t when it is the first, and counts it. The caller then applies
 // the limits of the DLQ (enforceDLQLimits), which raise the bound of the
 // bytes of each tenant to the bytes of t.
-func (r *streamRun) putDeadLetter(c *runConsumer, t *runCTenant, id [16]byte, d keyspace.ConsumerDeadLetter) bool {
+func (r *streamRun) putDeadLetter(c *runConsumer, t *runCTenant, id [16]byte, d consumerkey.ConsumerDeadLetter) bool {
 	at := r.now
-	key, err := keyspace.ConsumerDLQKey(c.id, t.tenant, at, id)
+	key, err := consumerkey.ConsumerDLQKey(c.id, t.tenant, at, id)
 	if err != nil {
 		r.err = err
 		return false
 	}
-	byID, err := keyspace.ConsumerDLQByIDKey(c.id, t.tenant, id)
+	byID, err := consumerkey.ConsumerDLQByIDKey(c.id, t.tenant, id)
 	if err != nil {
 		r.err = err
 		return false
 	}
-	value := keyspace.EncodeConsumerDeadLetter(d)
+	value := consumerkey.EncodeConsumerDeadLetter(d)
 	r.cput(key, value)
 	t.dlq().Insert(key, value)
-	r.cput(byID, keyspace.EncodeConsumerTimeValue(at))
+	r.cput(byID, consumerkey.EncodeConsumerTimeValue(at))
 	if orderingKey, ok := d.Event.OrderingKey.Get(); ok {
-		byOrd, err := keyspace.ConsumerDLQByOrdKey(c.id, t.tenant, orderingKey, at, id)
+		byOrd, err := consumerkey.ConsumerDLQByOrdKey(c.id, t.tenant, orderingKey, at, id)
 		if err != nil {
 			r.err = err
 			return false
@@ -110,7 +111,7 @@ func (r *streamRun) putDeadLetter(c *runConsumer, t *runCTenant, id [16]byte, d 
 	}
 	if t.stats.DLQCount == 0 {
 		t.stats.OldestDLQAt = at
-		age, err := keyspace.ConsumerDLQAgeKey(c.id, at, t.tenant)
+		age, err := consumerkey.ConsumerDLQAgeKey(c.id, at, t.tenant)
 		if err != nil {
 			r.err = err
 			return false
@@ -138,7 +139,7 @@ func (r *streamRun) evictDLQ(c *runConsumer) (deadAt ids.EpochMicros, found, ok 
 	if !ok || !found {
 		return 0, false, ok
 	}
-	_, at, tenant, err := keyspace.DecodeConsumerDLQAgeKey(kv.Key)
+	_, at, tenant, err := consumerkey.DecodeConsumerDLQAgeKey(kv.Key)
 	if err != nil {
 		r.err = err
 		return 0, false, false
@@ -180,18 +181,18 @@ func (r *streamRun) evictTenantDLQ(c *runConsumer, t *runCTenant) bool {
 // left the event in the DLQ, so when that SEEK gives the event in a later
 // entry, it records that the event is not to be given. The caller writes
 // the counts of c and of t.
-func (r *streamRun) leaveDLQ(c *runConsumer, t *runCTenant, kv commitrequest.KeyValue) (d keyspace.ConsumerDeadLetter, ok bool) {
-	_, _, at, id, err := keyspace.DecodeConsumerDLQKey(kv.Key)
+func (r *streamRun) leaveDLQ(c *runConsumer, t *runCTenant, kv commitrequest.KeyValue) (d consumerkey.ConsumerDeadLetter, ok bool) {
+	_, _, at, id, err := consumerkey.DecodeConsumerDLQKey(kv.Key)
 	if err != nil {
 		r.err = err
 		return d, false
 	}
-	d, err = keyspace.DecodeConsumerDeadLetter(kv.Value)
+	d, err = consumerkey.DecodeConsumerDeadLetter(kv.Value)
 	if err != nil {
 		r.err = fmt.Errorf("consumer %d: %w", c.id, err)
 		return d, false
 	}
-	byID, err := keyspace.ConsumerDLQByIDKey(c.id, t.tenant, id)
+	byID, err := consumerkey.ConsumerDLQByIDKey(c.id, t.tenant, id)
 	if err != nil {
 		r.err = err
 		return d, false
@@ -205,7 +206,7 @@ func (r *streamRun) leaveDLQ(c *runConsumer, t *runCTenant, kv commitrequest.Key
 	t.dlq().Remove(kv.Key)
 	r.cdel(byID)
 	if orderingKey, ok := d.Event.OrderingKey.Get(); ok {
-		byOrd, err := keyspace.ConsumerDLQByOrdKey(c.id, t.tenant, orderingKey, at, id)
+		byOrd, err := consumerkey.ConsumerDLQByOrdKey(c.id, t.tenant, orderingKey, at, id)
 		if err != nil {
 			r.err = err
 			return d, false
@@ -213,7 +214,7 @@ func (r *streamRun) leaveDLQ(c *runConsumer, t *runCTenant, kv commitrequest.Key
 		r.cdel(byOrd)
 	}
 	if t.stats.SeekAhead(d.Event.VisibleAt, d.Event.Seq) {
-		skip, err := keyspace.ConsumerSeekSkipKey(c.id, t.tenant, d.Event.VisibleAt, d.Event.Seq)
+		skip, err := consumerkey.ConsumerSeekSkipKey(c.id, t.tenant, d.Event.VisibleAt, d.Event.Seq)
 		if err != nil {
 			r.err = err
 			return d, false
@@ -227,7 +228,7 @@ func (r *streamRun) leaveDLQ(c *runConsumer, t *runCTenant, kv commitrequest.Key
 	if at != t.stats.OldestDLQAt {
 		return d, true
 	}
-	age, err := keyspace.ConsumerDLQAgeKey(c.id, at, t.tenant)
+	age, err := consumerkey.ConsumerDLQAgeKey(c.id, at, t.tenant)
 	if err != nil {
 		r.err = err
 		return d, false
@@ -246,13 +247,13 @@ func (r *streamRun) leaveDLQ(c *runConsumer, t *runCTenant, kv commitrequest.Key
 		r.err = fmt.Errorf("consumer %d has a tenant with %d events in its DLQ and no such key", c.id, t.stats.DLQCount)
 		return d, false
 	}
-	_, _, nat, _, err := keyspace.DecodeConsumerDLQKey(next.Key)
+	_, _, nat, _, err := consumerkey.DecodeConsumerDLQKey(next.Key)
 	if err != nil {
 		r.err = err
 		return d, false
 	}
 	t.stats.OldestDLQAt = nat
-	nage, err := keyspace.ConsumerDLQAgeKey(c.id, nat, t.tenant)
+	nage, err := consumerkey.ConsumerDLQAgeKey(c.id, nat, t.tenant)
 	if err != nil {
 		r.err = err
 		return d, false
@@ -271,7 +272,7 @@ func (r *streamRun) dropDLQ(c *runConsumer, t *runCTenant, kv commitrequest.KeyV
 	if !ok {
 		return false
 	}
-	free, ok := r.release(c, t, keyspace.HeldByDLQ, d.Event.Pos)
+	free, ok := r.release(c, t, consumerkey.HeldByDLQ, d.Event.Pos)
 	if !ok {
 		return false
 	}
@@ -323,7 +324,7 @@ func (r *streamRun) enforceDLQAge(c *runConsumer, limit int) bool {
 		if !ok || !found {
 			return ok
 		}
-		_, at, _, err := keyspace.DecodeConsumerDLQAgeKey(kv.Key)
+		_, at, _, err := consumerkey.DecodeConsumerDLQAgeKey(kv.Key)
 		if err != nil {
 			r.err = err
 			return false
@@ -353,7 +354,7 @@ func (r *streamRun) deadLetters(c *runConsumer, t *runCTenant, items []commitreq
 	kvs = make([]commitrequest.KeyValue, len(items))
 	missing := false
 	for i, it := range items {
-		key, err := keyspace.ConsumerDLQKey(c.id, t.tenant, it.DeadLetteredAt, it.EventID)
+		key, err := consumerkey.ConsumerDLQKey(c.id, t.tenant, it.DeadLetteredAt, it.EventID)
 		if err != nil {
 			r.err = err
 			return nil, false
@@ -397,7 +398,7 @@ func (r *streamRun) redrive(op commitrequest.ConsumerRedrive) error {
 	type item struct {
 		kv commitrequest.KeyValue
 		id [16]byte
-		d  keyspace.ConsumerDeadLetter
+		d  consumerkey.ConsumerDeadLetter
 	}
 	var items []item
 	var size uint64
@@ -405,7 +406,7 @@ func (r *streamRun) redrive(op commitrequest.ConsumerRedrive) error {
 		if kv.Key == nil {
 			continue
 		}
-		d, err := keyspace.DecodeConsumerDeadLetter(kv.Value)
+		d, err := consumerkey.DecodeConsumerDeadLetter(kv.Value)
 		if err != nil {
 			return fmt.Errorf("consumer %d: %w", c.id, err)
 		}
@@ -444,15 +445,15 @@ func (r *streamRun) redrive(op commitrequest.ConsumerRedrive) error {
 			return nil
 		}
 		switch band {
-		case keyspace.BandOutOfStream:
-			if !r.moveHold(c, t, keyspace.HeldByDLQ, keyspace.HeldByOutOfStream, d.Event.Pos) {
+		case consumerkey.BandOutOfStream:
+			if !r.moveHold(c, t, consumerkey.HeldByDLQ, consumerkey.HeldByOutOfStream, d.Event.Pos) {
 				return nil
 			}
 			if !r.addBytes(c, uint64(d.Event.Size), &t.stats.OutOfStreamBytes, &c.meta.ShardOutOfStreamBytes) {
 				return nil
 			}
-		case keyspace.BandInStream:
-			if _, ok := r.release(c, t, keyspace.HeldByDLQ, d.Event.Pos); !ok {
+		case consumerkey.BandInStream:
+			if _, ok := r.release(c, t, consumerkey.HeldByDLQ, d.Event.Pos); !ok {
 				return nil
 			}
 			if c.queue {
@@ -463,7 +464,7 @@ func (r *streamRun) redrive(op commitrequest.ConsumerRedrive) error {
 					return nil
 				}
 			} else {
-				marker, err := keyspace.ConsumerRedrivePosKey(c.id, t.tenant, d.Event.Pos)
+				marker, err := consumerkey.ConsumerRedrivePosKey(c.id, t.tenant, d.Event.Pos)
 				if err != nil {
 					return err
 				}
@@ -473,13 +474,13 @@ func (r *streamRun) redrive(op commitrequest.ConsumerRedrive) error {
 				}
 			}
 		}
-		p := keyspace.ConsumerPending{
+		p := consumerkey.ConsumerPending{
 			Event: d.Event, RedriveCount: d.RedriveCount + 1, FromRedrive: true, LastError: d.LastError,
 		}
 		if defectOn(defectRedriveKeepsCount) {
 			p.RedriveCount = d.RedriveCount
 		}
-		pos := keyspace.ConsumerQueuePos{QueuedAt: at, EnqueueSeq: next}
+		pos := consumerkey.ConsumerQueuePos{QueuedAt: at, EnqueueSeq: next}
 		next++
 		notePlace(&t.stats, pos)
 		if !r.queue(c, t, band, it.id, pos, p) {
@@ -496,11 +497,11 @@ func (r *streamRun) redrive(op commitrequest.ConsumerRedrive) error {
 // comes back from the DLQ: the band in the Stream for an event of a Queue,
 // and for an event that the Stream still has, and else the band out of the
 // Stream.
-func (r *streamRun) redriveBand(c *runConsumer, t *runCTenant, ev keyspace.ConsumerEvent) (keyspace.ConsumerBand, bool) {
+func (r *streamRun) redriveBand(c *runConsumer, t *runCTenant, ev consumerkey.ConsumerEvent) (consumerkey.ConsumerBand, bool) {
 	if c.queue {
-		return keyspace.BandInStream, true
+		return consumerkey.BandInStream, true
 	}
-	bySeq, err := keyspace.StreamBySeqKey(c.s.id, t.tenant, ev.Seq)
+	bySeq, err := streamkey.StreamBySeqKey(c.s.id, t.tenant, ev.Seq)
 	if err != nil {
 		r.err = err
 		return 0, false
@@ -510,9 +511,9 @@ func (r *streamRun) redriveBand(c *runConsumer, t *runCTenant, ev keyspace.Consu
 		return 0, false
 	}
 	if found {
-		return keyspace.BandInStream, true
+		return consumerkey.BandInStream, true
 	}
-	return keyspace.BandOutOfStream, true
+	return consumerkey.BandOutOfStream, true
 }
 
 // insertDLQ puts the event of op in the DLQ of its Consumer, as one row of
@@ -560,15 +561,15 @@ func (r *streamRun) insertDLQ(op commitrequest.ConsumerInsertDLQ) error {
 	s.events = append(s.events, record)
 	s.shard.NextSeq = seq + 1
 	s.shardDirty = true
-	d := keyspace.ConsumerDeadLetter{
-		Event: keyspace.ConsumerEvent{
-			StreamEventRef: keyspace.StreamEventRef{Pos: pos, Size: uint32(ev.Size())}, Seq: seq, EmittedAt: r.now, VisibleAt: r.now,
+	d := consumerkey.ConsumerDeadLetter{
+		Event: consumerkey.ConsumerEvent{
+			StreamEventRef: streamkey.StreamEventRef{Pos: pos, Size: uint32(ev.Size())}, Seq: seq, EmittedAt: r.now, VisibleAt: r.now,
 			OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey),
 		},
 		Reason: op.Reason, LastError: op.LastError,
 		DeliverCount: op.DeliverCount, DeferCount: op.DeferCount, RedriveCount: op.RedriveCount,
 	}
-	if !r.hold(c, t, keyspace.HeldByDLQ, pos) || !r.putDeadLetter(c, t, ev.EventID, d) {
+	if !r.hold(c, t, consumerkey.HeldByDLQ, pos) || !r.putDeadLetter(c, t, ev.EventID, d) {
 		return nil
 	}
 	r.str.emits = append(r.str.emits, commitrequest.AssignedEmit{EventID: ev.EventID, Seq: seq, EmittedAt: r.at, VisibleAt: r.at})
@@ -617,26 +618,26 @@ func (r *streamRun) prefetchHolds(c *runConsumer, t *runCTenant, kvs []commitreq
 		if kv.Key == nil {
 			continue
 		}
-		d, err := keyspace.DecodeConsumerDeadLetter(kv.Value)
+		d, err := consumerkey.DecodeConsumerDeadLetter(kv.Value)
 		if err != nil {
 			r.err = fmt.Errorf("consumer %d: %w", c.id, err)
 			return false
 		}
-		look(keyspace.ConsumerHeldPosKey(c.id, t.tenant, keyspace.HeldByDLQ, d.Event.Pos))
-		look(keyspace.ConsumerHeldPosKey(c.id, t.tenant, keyspace.HeldByOutOfStream, d.Event.Pos))
+		look(consumerkey.ConsumerHeldPosKey(c.id, t.tenant, consumerkey.HeldByDLQ, d.Event.Pos))
+		look(consumerkey.ConsumerHeldPosKey(c.id, t.tenant, consumerkey.HeldByOutOfStream, d.Event.Pos))
 		if c.queue {
 			continue
 		}
-		look(keyspace.StreamBySeqKey(c.s.id, t.tenant, d.Event.Seq))
+		look(streamkey.StreamBySeqKey(c.s.id, t.tenant, d.Event.Seq))
 		if !free {
 			continue
 		}
 		consumers, _ := r.con.set.Stream(c.s.id)
 		for _, id := range consumers {
 			if id != c.id {
-				look(keyspace.ConsumerShardMetaKey(id), nil)
-				look(keyspace.ConsumerHeldPosKey(id, t.tenant, keyspace.HeldByDLQ, d.Event.Pos))
-				look(keyspace.ConsumerHeldPosKey(id, t.tenant, keyspace.HeldByOutOfStream, d.Event.Pos))
+				look(consumerkey.ConsumerShardMetaKey(id), nil)
+				look(consumerkey.ConsumerHeldPosKey(id, t.tenant, consumerkey.HeldByDLQ, d.Event.Pos))
+				look(consumerkey.ConsumerHeldPosKey(id, t.tenant, consumerkey.HeldByOutOfStream, d.Event.Pos))
 			}
 		}
 	}

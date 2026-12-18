@@ -12,7 +12,7 @@ import (
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -152,7 +152,7 @@ func localTaintFlows(ctx context.Context, l *logging.Logger, v types.Value, p *o
 	_ = dberr.Internal(fmt.Errorf("defect on %d", n)) // want `is not the data of a value`
 }
 
-func otherDataTypes(d decimal.Decimal, ts timeval.Timestamp, dt timeval.Date, iv timeval.Interval, lit *syntax.Literal, r keyspace.Receipt, sched commitrequest.Schedule, em *osmiav1.DeliveredMessage, st *osmiav1.ExtendRequest) { // want otherDataTypes:"p0:safeCause p1:safeCause p2:safeCause p3:safeCause"
+func otherDataTypes(d decimal.Decimal, ts timeval.Timestamp, dt timeval.Date, iv timeval.Interval, lit *syntax.Literal, r streamkey.Receipt, sched commitrequest.Schedule, em *osmiav1.DeliveredMessage, st *osmiav1.ExtendRequest) { // want otherDataTypes:"p0:safeCause p1:safeCause p2:safeCause p3:safeCause"
 	_ = dberr.New(1, fmt.Sprintf("scale %d digits %d at %d obj %d", d.Scale(), d.IntegerDigits(), lit.At, r.ObjectID))
 	_ = dberr.New(1, fmt.Sprintf("sign %d", d.Sign())) // want `is not the data of a value`
 	hi, lo, _ := d.Unscaled(2)

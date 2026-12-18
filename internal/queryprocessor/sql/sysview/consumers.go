@@ -4,7 +4,7 @@ import (
 	"fmt"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -151,16 +151,16 @@ type deliveryCounts struct {
 }
 
 // add adds the counts s of a tenant to d.
-func (d *deliveryCounts) add(s keyspace.ConsumerTenantStats) {
+func (d *deliveryCounts) add(s consumerkey.ConsumerTenantStats) {
 	if n := s.PendingCount(); n > 0 {
 		if d.pending == 0 || s.OldestPendingAt() < d.oldestPendingAt {
 			d.oldestPendingAt = s.OldestPendingAt()
 		}
 		d.pending += n
 	}
-	d.delivering += s.Of(keyspace.StateDelivering)
-	d.retryWaiting += s.Of(keyspace.StateRetryWaiting)
-	d.deferred += s.Of(keyspace.StateDeferred)
+	d.delivering += s.Of(consumerkey.StateDelivering)
+	d.retryWaiting += s.Of(consumerkey.StateRetryWaiting)
+	d.deferred += s.Of(consumerkey.StateDeferred)
 	d.blocked += s.BlockedKeyCount()
 }
 

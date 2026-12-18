@@ -6,6 +6,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
@@ -36,31 +38,31 @@ func (s *consumerViewState) look(lower, upper []byte, fn func(key, value []byte)
 
 // owner adds the key of the lowest position pos of the owner of the
 // tenant kt of the Stream pageStreamID.
-func (s *consumerViewState) owner(kt keyspace.Tenant, pos uint64, owner keyspace.StreamOwner) {
-	part, err := keyspace.EncodeStreamTenantPart(kt)
+func (s *consumerViewState) owner(kt keyspace.Tenant, pos uint64, owner streamkey.StreamOwner) {
+	part, err := streamkey.EncodeStreamTenantPart(kt)
 	if err != nil {
 		s.t.Fatal(err)
 	}
-	s.keys[string(keyspace.StreamShardMinPosKey(pageStreamID, pos, owner))] = part
+	s.keys[string(streamkey.StreamShardMinPosKey(pageStreamID, pos, owner))] = part
 }
 
 // live adds the counts of the live events of the tenant kt to the Stream.
 func (s *consumerViewState) live(kt keyspace.Tenant, pos uint64) {
-	key, err := keyspace.StreamTenantStatsKey(pageStreamID, kt)
+	key, err := streamkey.StreamTenantStatsKey(pageStreamID, kt)
 	if err != nil {
 		s.t.Fatal(err)
 	}
-	s.keys[string(key)] = keyspace.EncodeStreamTenantStats(keyspace.StreamTenantStats{VisibleCount: 1, MinLivePos: pos})
-	s.owner(kt, pos, keyspace.StreamOwnerTenant)
+	s.keys[string(key)] = streamkey.EncodeStreamTenantStats(streamkey.StreamTenantStats{VisibleCount: 1, MinLivePos: pos})
+	s.owner(kt, pos, streamkey.StreamOwnerTenant)
 }
 
 // stats adds the counts of the Consumer id for the tenant kt.
-func (s *consumerViewState) stats(id uint64, kt keyspace.Tenant, st keyspace.ConsumerTenantStats) {
-	key, err := keyspace.ConsumerTenantStatsKey(ids.ObjectID(id), kt)
+func (s *consumerViewState) stats(id uint64, kt keyspace.Tenant, st consumerkey.ConsumerTenantStats) {
+	key, err := consumerkey.ConsumerTenantStatsKey(ids.ObjectID(id), kt)
 	if err != nil {
 		s.t.Fatal(err)
 	}
-	s.keys[string(key)] = keyspace.EncodeConsumerTenantStats(st)
+	s.keys[string(key)] = consumerkey.EncodeConsumerTenantStats(st)
 }
 
 // The tenants of a Consumer are the tenants with live events in its Stream
@@ -73,20 +75,20 @@ func TestReadConsumerTenantsFindsEachTenantOnce(t *testing.T) {
 	const id, other = 5, 6
 	live, held, both, done, others := keyspace.ForTenant(typestest.TenantTypeID, "live"), keyspace.ForTenant(typestest.TenantTypeID, "held"), keyspace.ForTenant(typestest.TenantTypeID, "both"), keyspace.ForTenant(typestest.TenantTypeID, "done"), keyspace.ForTenant(typestest.TenantTypeID, "others")
 	s.live(live, 10)
-	s.stats(id, live, keyspace.ConsumerTenantStats{InStream: keyspace.ConsumerBandCounts{PendingCount: 2}})
-	s.owner(held, 3, keyspace.StreamOwnerConsumer(id))
-	s.stats(id, held, keyspace.ConsumerTenantStats{DLQCount: 1, DLQBytes: 7})
+	s.stats(id, live, consumerkey.ConsumerTenantStats{InStream: consumerkey.ConsumerBandCounts{PendingCount: 2}})
+	s.owner(held, 3, streamkey.StreamOwnerConsumer(id))
+	s.stats(id, held, consumerkey.ConsumerTenantStats{DLQCount: 1, DLQBytes: 7})
 	s.live(both, 20)
-	s.owner(both, 1, keyspace.StreamOwnerConsumer(id))
-	s.stats(id, both, keyspace.ConsumerTenantStats{OutOfStream: keyspace.ConsumerBandCounts{DeferredCount: 1}})
+	s.owner(both, 1, streamkey.StreamOwnerConsumer(id))
+	s.stats(id, both, consumerkey.ConsumerTenantStats{OutOfStream: consumerkey.ConsumerBandCounts{DeferredCount: 1}})
 	s.live(done, 30)
-	s.stats(id, done, keyspace.ConsumerTenantStats{SeekEpoch: 4})
-	s.owner(others, 2, keyspace.StreamOwnerConsumer(other))
-	s.stats(other, others, keyspace.ConsumerTenantStats{DLQCount: 1})
+	s.stats(id, done, consumerkey.ConsumerTenantStats{SeekEpoch: 4})
+	s.owner(others, 2, streamkey.StreamOwnerConsumer(other))
+	s.stats(other, others, consumerkey.ConsumerTenantStats{DLQCount: 1})
 
-	read := func(tn tenant.Key) map[string]keyspace.ConsumerTenantStats {
+	read := func(tn tenant.Key) map[string]consumerkey.ConsumerTenantStats {
 		t.Helper()
-		got := map[string]keyspace.ConsumerTenantStats{}
+		got := map[string]consumerkey.ConsumerTenantStats{}
 		err := ReadConsumerTenants(s.look, pageStatement(t), id, pageStreamID, tn, func(ct ConsumerTenant) error {
 			name, _ := ct.Tenant.ID()
 			if _, dup := got[name]; dup {
@@ -118,8 +120,8 @@ func TestReadConsumerTenantsFindsEachTenantOnce(t *testing.T) {
 // the read finds, and the bytes that the limits of the DLQ of each count.
 func TestReadConsumerTotalsSumsTheShards(t *testing.T) {
 	s := &consumerViewState{t: t, keys: map[string][]byte{}}
-	key := keyspace.ConsumerShardMetaKey(5)
-	s.keys[string(key)] = keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{ShardInProcessCount: 3, ShardDLQCount: 2, ShardDLQBytes: 20, DroppedUnconsumedCount: 4, DLQDroppedCount: 5, RedrivenCount: 6,
+	key := consumerkey.ConsumerShardMetaKey(5)
+	s.keys[string(key)] = consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{ShardInProcessCount: 3, ShardDLQCount: 2, ShardDLQBytes: 20, DroppedUnconsumedCount: 4, DLQDroppedCount: 5, RedrivenCount: 6,
 		ShardInStreamRedrivenBytes: 3, ShardOutOfStreamBytes: 1,
 	})
 	twice := func(lower, upper []byte, fn func(key, value []byte) error) error {
@@ -147,20 +149,20 @@ func TestReadQueueTenantsFindsEachTenantOnce(t *testing.T) {
 	tk := func(name string) keyspace.Tenant { return keyspace.ForTenant(typestest.TenantTypeID, name) }
 	live, scheduled, held, both, done := tk("live"), tk("scheduled"), tk("held"), tk("both"), tk("done")
 	s.live(live, 10)
-	s.stats(id, live, keyspace.ConsumerTenantStats{InStream: keyspace.ConsumerBandCounts{PendingCount: 1}})
-	key, err := keyspace.StreamTenantStatsKey(id, scheduled)
+	s.stats(id, live, consumerkey.ConsumerTenantStats{InStream: consumerkey.ConsumerBandCounts{PendingCount: 1}})
+	key, err := streamkey.StreamTenantStatsKey(id, scheduled)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.keys[string(key)] = keyspace.EncodeStreamTenantStats(keyspace.StreamTenantStats{ScheduledCount: 2, ScheduledBytes: 8, NextScheduledAt: 50, MinLivePos: 15})
-	s.owner(scheduled, 15, keyspace.StreamOwnerTenant)
-	s.owner(held, 3, keyspace.StreamOwnerConsumer(id))
-	s.stats(id, held, keyspace.ConsumerTenantStats{DLQCount: 1, DLQBytes: 7})
+	s.keys[string(key)] = streamkey.EncodeStreamTenantStats(streamkey.StreamTenantStats{ScheduledCount: 2, ScheduledBytes: 8, NextScheduledAt: 50, MinLivePos: 15})
+	s.owner(scheduled, 15, streamkey.StreamOwnerTenant)
+	s.owner(held, 3, streamkey.StreamOwnerConsumer(id))
+	s.stats(id, held, consumerkey.ConsumerTenantStats{DLQCount: 1, DLQBytes: 7})
 	s.live(both, 20)
-	s.owner(both, 1, keyspace.StreamOwnerConsumer(id))
-	s.stats(id, both, keyspace.ConsumerTenantStats{InStream: keyspace.ConsumerBandCounts{DeliveringCount: 1}, DLQCount: 1})
-	s.owner(done, 30, keyspace.StreamOwnerConsumer(id))
-	s.stats(id, done, keyspace.ConsumerTenantStats{SeekEpoch: 4})
+	s.owner(both, 1, streamkey.StreamOwnerConsumer(id))
+	s.stats(id, both, consumerkey.ConsumerTenantStats{InStream: consumerkey.ConsumerBandCounts{DeliveringCount: 1}, DLQCount: 1})
+	s.owner(done, 30, streamkey.StreamOwnerConsumer(id))
+	s.stats(id, done, consumerkey.ConsumerTenantStats{SeekEpoch: 4})
 
 	read := func(tn tenant.Key) map[string]QueueTenant {
 		t.Helper()

@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 )
 
 // A reverse bitmap read holds its prefix and its rows, and its range is the
@@ -15,7 +16,7 @@ import (
 // largest, so that a check of the range alone holds every key of the rows. A
 // point and a plain range have no rows.
 func TestAReverseReadHoldsTheSpanOfItsRows(t *testing.T) {
-	prefix, err := keyspace.BitmapReversePrefix(4, 2, keyspace.NoTenant())
+	prefix, err := tablekey.BitmapReversePrefix(4, 2, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -24,7 +25,7 @@ func TestAReverseReadHoldsTheSpanOfItsRows(t *testing.T) {
 		rows.Add(r)
 	}
 	r := commitrequest.ReverseRead(prefix, rows)
-	want := keyspace.BitmapReverseRowSpan(prefix, 7, 1<<33)
+	want := tablekey.BitmapReverseRowSpan(prefix, 7, 1<<33)
 	if !bytes.Equal(r.Lower, want.Start) || !bytes.Equal(r.Upper, want.End) {
 		t.Fatalf("the reverse read has the range %x to %x, want %x to %x", r.Lower, r.Upper, want.Start, want.End)
 	}
@@ -32,7 +33,7 @@ func TestAReverseReadHoldsTheSpanOfItsRows(t *testing.T) {
 		t.Fatalf("the reverse read holds the prefix %x and the rows %p, want %x and %p", r.ReversePrefix, r.ReverseRows, prefix, rows)
 	}
 	for _, row := range []uint64{7, 300, 1 << 33} {
-		k, err := keyspace.BitmapReverseKey(4, 2, keyspace.NoTenant(), ids.RowID(row))
+		k, err := tablekey.BitmapReverseKey(4, 2, keyspace.NoTenant(), ids.RowID(row))
 		if err != nil {
 			t.Fatal(err)
 		}

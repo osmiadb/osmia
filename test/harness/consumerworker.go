@@ -21,6 +21,7 @@ import (
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 
@@ -28,7 +29,6 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
@@ -747,7 +747,7 @@ func settlementOutcome(err error) (history.Outcome, string, error) {
 // its tenant that it names, or the receipt when it does not decode, as the
 // key of the events that a worker ACKed.
 func ackKey(receipt string) string {
-	r, err := keyspace.DecodeReceipt(receipt)
+	r, err := streamkey.DecodeReceipt(receipt)
 	if err != nil {
 		return receipt
 	}
@@ -757,7 +757,7 @@ func ackKey(receipt string) string {
 // tenantOfReceipt returns the tenant ID of the event of a receipt, or "" for
 // an event of no tenant or a receipt that does not decode.
 func tenantOfReceipt(receipt string) string {
-	r, err := keyspace.DecodeReceipt(receipt)
+	r, err := streamkey.DecodeReceipt(receipt)
 	if err != nil {
 		return ""
 	}

@@ -10,6 +10,8 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -52,15 +54,15 @@ func TestTheEventsOfATransactionCountInItsWrites(t *testing.T) {
 // reads of a request say which Streams they read.
 func TestAReadOfTheEventsOfAStreamNamesTheStream(t *testing.T) {
 	const stream = 0x1234
-	bySeq, err := keyspace.StreamBySeqSpan(stream, keyspace.ForTenant(typestest.TenantTypeID, "tenant-a"))
+	bySeq, err := streamkey.StreamBySeqSpan(stream, keyspace.ForTenant(typestest.TenantTypeID, "tenant-a"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	name, err := keyspace.StreamSchedByNameKey(stream, keyspace.NoTenant(), "n")
+	name, err := streamkey.StreamSchedByNameKey(stream, keyspace.NoTenant(), "n")
 	if err != nil {
 		t.Fatal(err)
 	}
-	every := keyspace.StreamEventGroupSpan(stream)
+	every := streamkey.StreamEventGroupSpan(stream)
 	for _, r := range []Read{
 		spanRead(0, 0, bySeq.Start, bySeq.End),
 		spanRead(0, 0, every.Start, every.End),
@@ -92,12 +94,12 @@ func scheduled(token uint64, ignore bool) commitrequest.Schedule {
 // ID, and its token.
 func TestANameIsTakenAsTheTransactionSeesIt(t *testing.T) {
 	const stream = 1
-	key, err := keyspace.StreamSchedByNameKey(stream, keyspace.NoTenant(), "held")
+	key, err := streamkey.StreamSchedByNameKey(stream, keyspace.NoTenant(), "held")
 	if err != nil {
 		t.Fatal(err)
 	}
 	held := [16]byte{0xff}
-	tx := New(newSnapshot(7, string(key), string(keyspace.EncodeStreamEventIDValue(held))), &counter{}, request(t))
+	tx := New(newSnapshot(7, string(key), string(streamkey.EncodeStreamEventIDValue(held))), &counter{}, request(t))
 	emit := func(name string, id byte, ignore bool) (Emitted, error) {
 		e := logentry.StreamEvent{EventID: [16]byte{id}, HasName: true, Name: name}
 		return tx.Emit(stream, catalog.ObjectStream, "public.s", e, scheduled(uint64(id), ignore), 10)
@@ -113,14 +115,14 @@ func TestANameIsTakenAsTheTransactionSeesIt(t *testing.T) {
 		if err != nil || got.Ignored || got.Index != index {
 			t.Fatalf("%s = %+v, %v, want the event %d", what, got, err, index)
 		}
-		r, err := keyspace.DecodeReceipt(got.Receipt)
-		if err != nil || r != (keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: stream, EventID: [16]byte{id}, Token: uint64(id)}) {
+		r, err := streamkey.DecodeReceipt(got.Receipt)
+		if err != nil || r != (streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: stream, EventID: [16]byte{id}, Token: uint64(id)}) {
 			t.Errorf("%s has the receipt %+v, %v, want the receipt of the event %d", what, r, err, id)
 		}
 	}
 	cancel := func(id [16]byte, token uint64) {
 		t.Helper()
-		if err := tx.Cancel(keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: stream, EventID: id, Token: token}); err != nil {
+		if err := tx.Cancel(streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: stream, EventID: id, Token: token}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -168,7 +170,7 @@ func TestANameIsTakenAsTheTransactionSeesIt(t *testing.T) {
 // operations of the CANCELs need no definition of their Stream.
 func TestTheCancelsOfATransaction(t *testing.T) {
 	tx := New(newSnapshot(7), &counter{}, request(t))
-	r := keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: 3, EventID: [16]byte{1}, Token: 5, Tenant: keyspace.ForTenant(typestest.TenantTypeID, "acme")}
+	r := streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: 3, EventID: [16]byte{1}, Token: 5, Tenant: keyspace.ForTenant(typestest.TenantTypeID, "acme")}
 	if err := tx.Cancel(r); err != nil {
 		t.Fatal(err)
 	}
@@ -268,7 +270,7 @@ func (s eventSnapshot) StreamEvent(id logentry.StreamID, pos uint64) ([]byte, er
 func TestStreamEventAtReadsTheEventOfTheSnapshot(t *testing.T) {
 	snap := eventSnapshot{memSnapshot: newSnapshot(7), events: map[logentry.StreamID]map[uint64][]byte{3: {5: []byte("e")}}}
 	tx := New(snap, &counter{}, request(t))
-	key, err := keyspace.ConsumerDLQByIDKey(9, keyspace.ForTenant(typestest.TenantTypeID, "a"), [16]byte{})
+	key, err := consumerkey.ConsumerDLQByIDKey(9, keyspace.ForTenant(typestest.TenantTypeID, "a"), [16]byte{})
 	if err != nil {
 		t.Fatal(err)
 	}

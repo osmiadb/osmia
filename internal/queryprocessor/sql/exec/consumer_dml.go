@@ -6,7 +6,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -99,7 +99,7 @@ func settleReceipt(tx Txn, s settlement) error {
 	case s.HasReason && len(s.Reason) > commitrequest.MaxReasonBytes:
 		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the REASON has %d bytes, more than the limit of %d bytes", len(s.Reason), commitrequest.MaxReasonBytes))
 	}
-	rc, err := keyspace.DecodeReceipt(s.Receipt)
+	rc, err := streamkey.DecodeReceipt(s.Receipt)
 	if err != nil {
 		//msgcheck:allow the message holds the name of a statement
 		return dberr.New(reasons.ReceiptInvalid, fmt.Sprintf("the receipt is not a receipt; %s takes the receipt of a delivery", s.Action.Name()))
@@ -110,7 +110,7 @@ func settleReceipt(tx Txn, s settlement) error {
 	if err := tx.NameReceipt(rc); err != nil {
 		return err
 	}
-	if rc.Kind != keyspace.ReceiptDelivery || catalog.ObjectID(rc.ObjectID) != s.Target.ID {
+	if rc.Kind != streamkey.ReceiptDelivery || catalog.ObjectID(rc.ObjectID) != s.Target.ID {
 		//msgcheck:allow the message holds the name of a consumer or a queue, which the rule allows
 		return dberr.New(reasons.ReceiptInvalid, fmt.Sprintf("the receipt is not the receipt of a delivery of %s", s.Target.Name))
 	}

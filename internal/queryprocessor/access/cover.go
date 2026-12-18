@@ -5,6 +5,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -80,7 +81,7 @@ func newBitmapCover(t Table, kt keyspace.Tenant, cols []int, where *BitmapExpr, 
 		return nil, err
 	}
 	fixed := fixedColumns(t.Def, specs, where)
-	rowPrefix, err := keyspace.TableRowPrefix(t.Def.ID, kt)
+	rowPrefix, err := tablekey.TableRowPrefix(t.Def.ID, kt)
 	if err != nil {
 		return nil, err
 	}
@@ -213,7 +214,7 @@ func (c *bitmapCover) row(tx Txn, src catalog.ReadSource, rowID uint64, pk []byt
 	var values []types.Value
 	if c.pk {
 		if pk == nil {
-			mapKey, err := keyspace.RowIdMapKey(t.Def.ID, c.kt, ids.RowID(rowID))
+			mapKey, err := tablekey.RowIdMapKey(t.Def.ID, c.kt, ids.RowID(rowID))
 			if err != nil {
 				return Row{}, 0, err
 			}
@@ -246,7 +247,7 @@ func (c *bitmapCover) row(tx Txn, src catalog.ReadSource, rowID uint64, pk []byt
 		if r.given >= 0 {
 			enc = given[r.given]
 		} else {
-			revKey, err := keyspace.BitmapReverseKey(t.Def.ID, r.spec.id, c.kt, ids.RowID(rowID))
+			revKey, err := tablekey.BitmapReverseKey(t.Def.ID, r.spec.id, c.kt, ids.RowID(rowID))
 			if err != nil {
 				return Row{}, 0, err
 			}
@@ -274,7 +275,7 @@ func reverseValue(spec bitmapIndexSpec, enc []byte) (types.Value, error) {
 	if !ok {
 		return types.Value{}, fmt.Errorf("%s has a column of the type %s, which a key does not hold", spec.what, spec.colType)
 	}
-	bv, err := keyspace.DecodeBitmapScalarValue(enc, kind)
+	bv, err := tablekey.DecodeBitmapScalarValue(enc, kind)
 	if err != nil {
 		return types.Value{}, fmt.Errorf("%s: %w", spec.what, err)
 	}

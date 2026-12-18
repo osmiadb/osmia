@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -303,7 +304,7 @@ func TestTheLeasesOfAQueue(t *testing.T) {
 			if sch.Kind == commitrequest.ScheduleNone {
 				return ""
 			}
-			r, err := keyspace.EncodeReceipt(keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: q.ID, EventID: id, Token: sch.Token, Tenant: keyspace.ForTenant(testTenantType, tn)})
+			r, err := streamkey.EncodeReceipt(streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: q.ID, EventID: id, Token: sch.Token, Tenant: keyspace.ForTenant(testTenantType, tn)})
 			if err != nil {
 				t.Fatal(err)
 			}

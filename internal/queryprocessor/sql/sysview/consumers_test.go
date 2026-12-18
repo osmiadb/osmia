@@ -9,6 +9,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -38,33 +40,33 @@ func consumerViews(t *testing.T, s, shard *state, now time.Time) {
 	for _, o := range []struct {
 		kt    keyspace.Tenant
 		pos   uint64
-		owner keyspace.StreamOwner
-	}{{none, 1, keyspace.StreamOwnerTenant}, {acme, 2, keyspace.StreamOwnerConsumer(11)}} {
-		part, err := keyspace.EncodeStreamTenantPart(o.kt)
+		owner streamkey.StreamOwner
+	}{{none, 1, streamkey.StreamOwnerTenant}, {acme, 2, streamkey.StreamOwnerConsumer(11)}} {
+		part, err := streamkey.EncodeStreamTenantPart(o.kt)
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.Put(keyspace.StreamShardMinPosKey(10, o.pos, o.owner), part)
+		s.Put(streamkey.StreamShardMinPosKey(10, o.pos, o.owner), part)
 	}
-	key, err := keyspace.StreamTenantStatsKey(10, none)
+	key, err := streamkey.StreamTenantStatsKey(10, none)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.Put(key, keyspace.EncodeStreamTenantStats(keyspace.StreamTenantStats{VisibleCount: 3, MinLivePos: 1}))
-	stats := func(kt keyspace.Tenant, st keyspace.ConsumerTenantStats) {
-		key, err := keyspace.ConsumerTenantStatsKey(11, kt)
+	s.Put(key, streamkey.EncodeStreamTenantStats(streamkey.StreamTenantStats{VisibleCount: 3, MinLivePos: 1}))
+	stats := func(kt keyspace.Tenant, st consumerkey.ConsumerTenantStats) {
+		key, err := consumerkey.ConsumerTenantStatsKey(11, kt)
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.Put(key, keyspace.EncodeConsumerTenantStats(st))
+		s.Put(key, consumerkey.EncodeConsumerTenantStats(st))
 	}
-	stats(none, keyspace.ConsumerTenantStats{InStream: keyspace.ConsumerBandCounts{PendingCount: 1, DeliveringCount: 1, RetryWaitingCount: 1, BlockedKeyCount: 1, OldestPendingAt: ids.EpochMicros(now.Add(-3 * time.Second).UnixMicro())}})
-	stats(acme, keyspace.ConsumerTenantStats{
-		InStream: keyspace.ConsumerBandCounts{DeliveringCount: 1}, OutOfStream: keyspace.ConsumerBandCounts{DeferredCount: 1},
+	stats(none, consumerkey.ConsumerTenantStats{InStream: consumerkey.ConsumerBandCounts{PendingCount: 1, DeliveringCount: 1, RetryWaitingCount: 1, BlockedKeyCount: 1, OldestPendingAt: ids.EpochMicros(now.Add(-3 * time.Second).UnixMicro())}})
+	stats(acme, consumerkey.ConsumerTenantStats{
+		InStream: consumerkey.ConsumerBandCounts{DeliveringCount: 1}, OutOfStream: consumerkey.ConsumerBandCounts{DeferredCount: 1},
 		DLQCount: 1, DLQBytes: 7, OldestDLQAt: ids.EpochMicros(now.UnixMicro()), InStreamRedrivenBytes: 5, OutOfStreamBytes: 3,
 	})
-	s.Put(keyspace.ConsumerShardMetaKey(11), keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{ShardInProcessCount: 2, DroppedUnconsumedCount: 1}))
-	shard.Put(keyspace.ConsumerShardMetaKey(11), keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{ShardInProcessCount: 2, ShardDLQCount: 1, ShardDLQBytes: 7, DLQDroppedCount: 2,
+	s.Put(consumerkey.ConsumerShardMetaKey(11), consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{ShardInProcessCount: 2, DroppedUnconsumedCount: 1}))
+	shard.Put(consumerkey.ConsumerShardMetaKey(11), consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{ShardInProcessCount: 2, ShardDLQCount: 1, ShardDLQBytes: 7, DLQDroppedCount: 2,
 		ShardInStreamRedrivenBytes: 5, ShardOutOfStreamBytes: 3,
 	}))
 }

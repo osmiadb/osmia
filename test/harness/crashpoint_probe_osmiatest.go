@@ -21,6 +21,9 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -295,8 +298,8 @@ func checkDroppedObjectAbsent(v *statemachine.View, sid ids.ShardID, d catalog.D
 		}
 	case *catalog.Stream:
 		spans := []keyspace.Span{
-			keyspace.StreamEventGroupSpan(obj.ID),
-			keyspace.StreamMetaGroupSpan(obj.ID),
+			streamkey.StreamEventGroupSpan(obj.ID),
+			streamkey.StreamMetaGroupSpan(obj.ID),
 		}
 		for _, sp := range spans {
 			has, err := viewHasKeyInSpan(v, sp)
@@ -313,7 +316,7 @@ func checkDroppedObjectAbsent(v *statemachine.View, sid ids.ShardID, d catalog.D
 			vs = append(vs, check.ShardViolation("SH-3", "shard %q still holds Stream Store root for dropped stream %d after node.Lead", sid, obj.ID))
 		}
 	case *catalog.Consumer:
-		sp := keyspace.ConsumerStateGroupSpan(obj.ID)
+		sp := consumerkey.ConsumerStateGroupSpan(obj.ID)
 		if has, err := viewHasKeyInSpan(v, sp); err != nil {
 			vs = append(vs, check.ShardViolation("SH-3", "scan dropped consumer %d span on shard %q: %v", obj.ID, sid, err))
 		} else if has {
@@ -595,7 +598,7 @@ func maxPreCrashUUIDv7(liveLayers map[ids.ShardID]history.Model) (uuid.UUID, boo
 }
 
 func preCrashAutoInc(m history.Model, tableID, colID uint64, kt keyspace.Tenant) uint64 {
-	k, err := keyspace.AutoIncrementKey(ids.ObjectID(tableID), ids.ColumnID(colID), kt)
+	k, err := tablekey.AutoIncrementKey(ids.ObjectID(tableID), ids.ColumnID(colID), kt)
 	if err != nil {
 		return 0
 	}
@@ -612,20 +615,20 @@ func preCrashAutoInc(m history.Model, tableID, colID uint64, kt keyspace.Tenant)
 
 func preCrashRowID(m history.Model, tableID uint64, kt keyspace.Tenant) uint64 {
 	var best uint64
-	if k, err := keyspace.RowIdCounterKey(ids.ObjectID(tableID), kt); err == nil {
+	if k, err := tablekey.RowIdCounterKey(ids.ObjectID(tableID), kt); err == nil {
 		if raw, ok := m.Tables[string(k)]; ok {
 			if n, derr := access.DecodeRowIDCounter([]byte(raw)); derr == nil && n > best {
 				best = n
 			}
 		}
 	}
-	if sp, err := keyspace.RowIdMapSpan(ids.ObjectID(tableID), kt.Scope()); err == nil {
+	if sp, err := tablekey.RowIdMapSpan(ids.ObjectID(tableID), kt.Scope()); err == nil {
 		for k := range m.Tables {
 			kb := []byte(k)
 			if !sp.Contains(kb) {
 				continue
 			}
-			if _, _, rowID, derr := keyspace.DecodeRowIdMapKey(kb, kt.TypeID()); derr == nil && rowID > ids.RowID(best) {
+			if _, _, rowID, derr := tablekey.DecodeRowIdMapKey(kb, kt.TypeID()); derr == nil && rowID > ids.RowID(best) {
 				best = uint64(rowID)
 			}
 		}
@@ -638,7 +641,7 @@ func readViewRowIDCounter(m *statemachine.Machine, tableID uint64, kt keyspace.T
 	if err != nil {
 		return 0, err
 	}
-	k, err := keyspace.RowIdCounterKey(ids.ObjectID(tableID), kt)
+	k, err := tablekey.RowIdCounterKey(ids.ObjectID(tableID), kt)
 	if err != nil {
 		return 0, errors.Join(err, v.Close())
 	}
@@ -652,18 +655,18 @@ func readViewRowIDCounter(m *statemachine.Machine, tableID uint64, kt keyspace.T
 
 func preCrashStreamSeq(m history.Model, streamID uint64) uint64 {
 	var best uint64
-	if raw, ok := m.Tables[string(keyspace.StreamShardStatsKey(ids.ObjectID(streamID)))]; ok {
-		if st, err := keyspace.DecodeStreamShardStats([]byte(raw)); err == nil && st.NextSeq > 1 {
+	if raw, ok := m.Tables[string(streamkey.StreamShardStatsKey(ids.ObjectID(streamID)))]; ok {
+		if st, err := streamkey.DecodeStreamShardStats([]byte(raw)); err == nil && st.NextSeq > 1 {
 			best = st.NextSeq - 1
 		}
 	}
-	if sp, err := keyspace.StreamBySeqSpan(ids.ObjectID(streamID), keyspace.NoTenant()); err == nil {
+	if sp, err := streamkey.StreamBySeqSpan(ids.ObjectID(streamID), keyspace.NoTenant()); err == nil {
 		for k := range m.Tables {
 			kb := []byte(k)
 			if !sp.Contains(kb) {
 				continue
 			}
-			if _, _, seq, derr := keyspace.DecodeStreamBySeqKey(kb); derr == nil && seq > best {
+			if _, _, seq, derr := streamkey.DecodeStreamBySeqKey(kb); derr == nil && seq > best {
 				best = seq
 			}
 		}
@@ -704,9 +707,9 @@ func probeScheduledAndConsumer(
 		return check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("open the view of %s before Probe 4: %v", shard, err)}), false, false
 	}
 	if hasSchedStream {
-		sp := keyspace.StreamShardSchedSpan(schedID)
+		sp := streamkey.StreamShardSchedSpan(schedID)
 		err = v.Scan(sp.Start, sp.End, func(k, _ []byte) error {
-			_, visAt, _, derr := keyspace.DecodeStreamShardSchedKey(k)
+			_, visAt, _, derr := streamkey.DecodeStreamShardSchedKey(k)
 			if derr != nil {
 				return derr
 			}
@@ -742,9 +745,9 @@ func probeScheduledAndConsumer(
 	}
 	if hasDueSched {
 		remainingDue := false
-		sp := keyspace.StreamShardSchedSpan(schedID)
+		sp := streamkey.StreamShardSchedSpan(schedID)
 		serr := v2.Scan(sp.Start, sp.End, func(k, _ []byte) error {
-			_, visAt, _, derr := keyspace.DecodeStreamShardSchedKey(k)
+			_, visAt, _, derr := streamkey.DecodeStreamShardSchedKey(k)
 			if derr != nil {
 				return derr
 			}
@@ -830,13 +833,13 @@ func probeScheduledAndConsumer(
 }
 
 func countActiveConsumerInflight(v *statemachine.View, consumerID uint64) (int, error) {
-	sp, err := keyspace.ConsumerInflightSpan(ids.ObjectID(consumerID), keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), compactTenant), keyspace.BandInStream)
+	sp, err := consumerkey.ConsumerInflightSpan(ids.ObjectID(consumerID), keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), compactTenant), consumerkey.BandInStream)
 	if err != nil {
 		return 0, err
 	}
 	count := 0
 	err = v.Scan(sp.Start, sp.End, func(_, val []byte) error {
-		f, derr := keyspace.DecodeConsumerInflight(val)
+		f, derr := consumerkey.DecodeConsumerInflight(val)
 		if derr != nil {
 			return derr
 		}

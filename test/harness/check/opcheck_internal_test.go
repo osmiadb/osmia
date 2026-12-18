@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -67,7 +68,7 @@ func onlineReports(t *testing.T, vs []history.Violation, invariant string, texts
 // and a sync that deletes the rows of a table whose definition it deletes,
 // break nothing.
 func TestCheckOnlineChangesReportsARewriteOfRows(t *testing.T) {
-	row, err := keyspace.TableRowPrefix(41, keyspace.NoTenant())
+	row, err := tablekey.TableRowPrefix(41, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +78,7 @@ func TestCheckOnlineChangesReportsARewriteOfRows(t *testing.T) {
 	}
 	onlineReports(t, CheckOnlineChanges(alterFrames(t, []logentry.Mutation{put}, nil), alterOps()), "OP-1", "of an immediate ALTER TABLE writes the key")
 	onlineReports(t, CheckOnlineChanges(alterFrames(t, nil, []logentry.Mutation{put}), alterOps()), "OP-1", "of the sync of the immediate ALTER TABLE of the catalog version 5 writes the row")
-	span := keyspace.TableRowGroupSpan(41)
+	span := tablekey.TableRowGroupSpan(41)
 	rows := logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}
 	onlineReports(t, CheckOnlineChanges(alterFrames(t, nil, []logentry.Mutation{rows}), alterOps()), "OP-1", "deletes the range", "whose definition stays")
 	drop := logentry.TableDelete{Key: catalog.DescriptorKey(41)}

@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/accesstest"
@@ -89,7 +90,7 @@ func (w *world) sealFiles(proj *accesstest.Projection, tns []tenant.Key, rgRows 
 	var kts []keyspace.Tenant
 	var upTo []uint64
 	for _, tn := range tns {
-		k, err := keyspace.RowIdCounterKey(w.tbl.Def.ID, w.kt(tn))
+		k, err := tablekey.RowIdCounterKey(w.tbl.Def.ID, w.kt(tn))
 		if err != nil {
 			w.t.Fatal(err)
 		}
@@ -228,7 +229,7 @@ func TestADecodedRowHasTheTenantOfItsKey(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, kt, _, err := keyspace.DecodeTableRowPrefix([]byte(k), typestest.TenantTypeID)
+		_, kt, _, err := tablekey.DecodeTableRowPrefix([]byte(k), typestest.TenantTypeID)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -11,6 +11,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -33,19 +34,19 @@ func wantSizes(t *testing.T, m *memTxn, tbl Table) (Size, map[string]Size) {
 			err error
 		)
 		switch {
-		case keyspace.TableRowGroupSpan(id).Contains(key):
-			_, kt, _, err = keyspace.DecodeTableRowPrefix(key, ids.TenantTypeID(tbl.Def.TenantTypeID()))
+		case tablekey.TableRowGroupSpan(id).Contains(key):
+			_, kt, _, err = tablekey.DecodeTableRowPrefix(key, ids.TenantTypeID(tbl.Def.TenantTypeID()))
 			row = true
-		case keyspace.IndexEntryGroupSpan(id).Contains(key):
-			_, _, kt, _, err = keyspace.DecodeIndexEntryPrefix(key, ids.TenantTypeID(tbl.Def.TenantTypeID()))
-		case keyspace.UniqueEntryGroupSpan(id).Contains(key):
-			_, _, kt, _, err = keyspace.DecodeUniqueEntryPrefix(key, ids.TenantTypeID(tbl.Def.TenantTypeID()))
-		case keyspace.AutoIncrementGroupSpan(id).Contains(key):
-			_, _, kt, err = keyspace.DecodeAutoIncrementKey(key, ids.TenantTypeID(tbl.Def.TenantTypeID()))
-		case keyspace.RowIdMapGroupSpan(id).Contains(key):
-			_, kt, _, err = keyspace.DecodeRowIdMapKey(key, ids.TenantTypeID(tbl.Def.TenantTypeID()))
-		case keyspace.RowIdCounterGroupSpan(id).Contains(key):
-			_, kt, err = keyspace.DecodeRowIdCounterKey(key, ids.TenantTypeID(tbl.Def.TenantTypeID()))
+		case tablekey.IndexEntryGroupSpan(id).Contains(key):
+			_, _, kt, _, err = tablekey.DecodeIndexEntryPrefix(key, ids.TenantTypeID(tbl.Def.TenantTypeID()))
+		case tablekey.UniqueEntryGroupSpan(id).Contains(key):
+			_, _, kt, _, err = tablekey.DecodeUniqueEntryPrefix(key, ids.TenantTypeID(tbl.Def.TenantTypeID()))
+		case tablekey.AutoIncrementGroupSpan(id).Contains(key):
+			_, _, kt, err = tablekey.DecodeAutoIncrementKey(key, ids.TenantTypeID(tbl.Def.TenantTypeID()))
+		case tablekey.RowIdMapGroupSpan(id).Contains(key):
+			_, kt, _, err = tablekey.DecodeRowIdMapKey(key, ids.TenantTypeID(tbl.Def.TenantTypeID()))
+		case tablekey.RowIdCounterGroupSpan(id).Contains(key):
+			_, kt, err = tablekey.DecodeRowIdCounterKey(key, ids.TenantTypeID(tbl.Def.TenantTypeID()))
 		default:
 			continue
 		}
@@ -100,17 +101,17 @@ func TestTheSizeOfATableCountsEachKeyOfTheTable(t *testing.T) {
 			if tenanted {
 				kt = keyspace.ForTenant(typestest.TenantTypeID, tn)
 			}
-			key, err := keyspace.AutoIncrementKey(tbl.Def.ID, tbl.Def.Columns[2].ID, kt)
+			key, err := tablekey.AutoIncrementKey(tbl.Def.ID, tbl.Def.Columns[2].ID, kt)
 			if err != nil {
 				t.Fatal(err)
 			}
 			m.keys[string(key)] = []byte{1, 2, 3}
-			rcKey, err := keyspace.RowIdCounterKey(tbl.Def.ID, kt)
+			rcKey, err := tablekey.RowIdCounterKey(tbl.Def.ID, kt)
 			if err != nil {
 				t.Fatal(err)
 			}
 			m.keys[string(rcKey)] = []byte{0x08, 0x2a}
-			rmKey, err := keyspace.RowIdMapKey(tbl.Def.ID, kt, 1)
+			rmKey, err := tablekey.RowIdMapKey(tbl.Def.ID, kt, 1)
 			if err != nil {
 				t.Fatal(err)
 			}

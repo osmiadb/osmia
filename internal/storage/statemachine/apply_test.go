@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/storage/kv"
@@ -77,7 +78,7 @@ func newModel() *model {
 }
 
 // endKey returns the key of the end of the stream id.
-func endKey(id uint64) string { return string(keyspace.StreamEndKey(ids.ObjectID(id))) }
+func endKey(id uint64) string { return string(streamkey.StreamEndKey(ids.ObjectID(id))) }
 
 // endValue returns the value of the key of the end n of a stream with no
 // deleted position.

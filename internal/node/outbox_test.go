@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -64,7 +65,7 @@ func tenantOf(id string) keyspace.Tenant {
 // ID, its kind, its name, and its events.
 type asyncTarget struct {
 	id     catalog.ObjectID
-	kind   keyspace.OutboxTargetKind
+	kind   outboxkey.OutboxTargetKind
 	name   string
 	schema catalog.EventSchema
 }
@@ -90,9 +91,9 @@ func emitAsyncIDs(t *testing.T, n *Node, src string, to asyncTarget, dst string,
 		eventIDs = append(eventIDs, id)
 		ops = append(ops, commitrequest.OutboxEmit{
 			Dst: tenantOf(dst), Target: to.id, TargetKind: to.kind, TargetSchema: catalog.PublicName, TargetName: to.name,
-			Payload: keyspace.OutboxPayload{
+			Payload: outboxkey.OutboxPayload{
 				EventID: id, CatalogVersion: ids.CatalogVersion(sh.catalogVersion()), OrderingKey: opt.Some("o"),
-				Headers: []keyspace.OutboxHeader{{Name: "h", Value: "v"}},
+				Headers: []outboxkey.OutboxHeader{{Name: "h", Value: "v"}},
 				Columns: eventPayload(t, to.schema, dst, fmt.Appendf(nil, "%x", id)),
 			},
 		})
@@ -179,8 +180,8 @@ func outboxTargets(t *testing.T, n *Node) (tenantStreamT, globalQueueT asyncTarg
 	sid := createStream(t, n, "events", *s)
 	q := testQueueDef()
 	qid := createQueue(t, n, "jobs", q)
-	return asyncTarget{id: sid, kind: keyspace.OutboxTargetStream, name: "events", schema: s.Schema},
-		asyncTarget{id: qid, kind: keyspace.OutboxTargetQueue, name: "jobs", schema: q.Schema}
+	return asyncTarget{id: sid, kind: outboxkey.OutboxTargetStream, name: "events", schema: s.Schema},
+		asyncTarget{id: qid, kind: outboxkey.OutboxTargetQueue, name: "jobs", schema: q.Schema}
 }
 
 // The delivery stores the events of each group once, in the order of their
@@ -203,7 +204,7 @@ func TestTheDeliveryStoresTheEventsOfEachGroupOnce(t *testing.T) {
 		checkStored(t, n, jobs, "", toJobs)
 		checkStored(t, n, events, a, toA)
 		for _, sh := range n.dataShards {
-			if got := countKeys(t, sh, tagSpan(keys.OutboxMeta)); got != countKeys(t, sh, keyspace.OutboxHourRefSpan()) {
+			if got := countKeys(t, sh, tagSpan(keys.OutboxMeta)); got != countKeys(t, sh, outboxkey.OutboxHourRefSpan()) {
 				t.Errorf("shard %q holds %d outbox_meta keys, want the counts of the hours alone", sh.id, got)
 			}
 			if got := countKeys(t, sh, tagSpan(keys.InboxDedup)); got != 0 {
@@ -252,7 +253,7 @@ func TestAFenceHoldsItsGroupsAlone(t *testing.T) {
 		checkStored(t, n, events, b, nil)
 		checkStored(t, n, events, c, toC)
 		checkStored(t, n, jobs, "", fromC)
-		g := keyspace.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(b), Target: events.id}
+		g := outboxkey.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(b), Target: events.id}
 		if r, ok := n.outbox.lastError(shardOf(n, a).id, g); !ok || r != reasons.TenantFenced.Reason() {
 			t.Errorf("the reason of the group of the fenced receiver = %q, %v, want TENANT_FENCED", r, ok)
 		}
@@ -283,7 +284,7 @@ func TestAFullTargetHoldsItsGroupAlone(t *testing.T) {
 		full := tenantStream()
 		full.HasMaxSizePerTenant, full.MaxSizePerTenantBytes = true, catalog.StreamMaxSizeMinBytes
 		full.ID = createStream(t, n, "full", *full)
-		small := asyncTarget{id: full.ID, kind: keyspace.OutboxTargetStream, name: "full", schema: full.Schema}
+		small := asyncTarget{id: full.ID, kind: outboxkey.OutboxTargetStream, name: "full", schema: full.Schema}
 		ts := distinctTenants(t, 2)
 		a, b := ts[0], ts[1]
 		big := func(tag byte, count int) [][16]byte {
@@ -295,7 +296,7 @@ func TestAFullTargetHoldsItsGroupAlone(t *testing.T) {
 				eventIDs = append(eventIDs, id)
 				ops = append(ops, commitrequest.OutboxEmit{
 					Dst: tenantOf(b), Target: small.id, TargetKind: small.kind, TargetSchema: catalog.PublicName, TargetName: small.name,
-					Payload: keyspace.OutboxPayload{EventID: id, CatalogVersion: ids.CatalogVersion(sh.catalogVersion()), Columns: eventPayload(t, small.schema, b, bytes.Repeat([]byte{tag}, int(catalog.StreamMaxSizeMinBytes)*2/5))},
+					Payload: outboxkey.OutboxPayload{EventID: id, CatalogVersion: ids.CatalogVersion(sh.catalogVersion()), Columns: eventPayload(t, small.schema, b, bytes.Repeat([]byte{tag}, int(catalog.StreamMaxSizeMinBytes)*2/5))},
 				})
 			}
 			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Tenant: tenantOf(a), StreamOps: ops, BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion())})
@@ -313,7 +314,7 @@ func TestAFullTargetHoldsItsGroupAlone(t *testing.T) {
 			t.Fatalf("the full target holds %x, want the first two events %x", got, ids[:2])
 		}
 		checkStored(t, n, jobs, "", toJobs)
-		g := keyspace.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(b), Target: small.id}
+		g := outboxkey.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(b), Target: small.id}
 		if r, ok := n.outbox.lastError(shardOf(n, a).id, g); !ok || r != reasons.TenantQuotaExceeded.Reason() {
 			t.Errorf("the reason of the group of the full target = %q, %v, want TENANT_QUOTA_EXCEEDED", r, ok)
 		}
@@ -358,7 +359,7 @@ func TestPauseOutboxHoldsTheEventsUntilResume(t *testing.T) {
 		ids = append(ids, emitAsync(t, n, ts[0], events, ts[1], 'r', 1)...)
 		n.o.Executor.RunUntilQuiet()
 		checkStored(t, n, events, ts[1], nil)
-		if _, ok := n.outbox.lastError(shardOf(n, ts[0]).id, keyspace.OutboxGroup{Src: tenantOf(ts[0]), Dst: tenantOf(ts[1]), Target: events.id}); ok {
+		if _, ok := n.outbox.lastError(shardOf(n, ts[0]).id, outboxkey.OutboxGroup{Src: tenantOf(ts[0]), Dst: tenantOf(ts[1]), Target: events.id}); ok {
 			t.Error("a group that PAUSE OUTBOX holds has a reason")
 		}
 		setOutboxPaused(t, n, false)
@@ -410,10 +411,10 @@ func TestALostAnswerStoresEachEventOnce(t *testing.T) {
 		ids := emitAsync(t, n, a, events, b, 'l', 3)
 		n.o.Executor.RunUntilQuiet()
 		checkStored(t, n, events, b, ids)
-		if got := countKeys(t, shardOf(n, a), keyspace.OutboxPendingRetireSpan()); got != 0 {
+		if got := countKeys(t, shardOf(n, a), outboxkey.OutboxPendingRetireSpan()); got != 0 {
 			t.Fatalf("the sender keeps %d keys of events to retire before its ack, want 0", got)
 		}
-		g := keyspace.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(b), Target: events.id}
+		g := outboxkey.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(b), Target: events.id}
 		if r, ok := n.outbox.lastError(shardOf(n, a).id, g); !ok || r != reasons.LeaderUnavailable.Reason() {
 			t.Errorf("the reason of the group whose answer was lost = %q, %v, want LEADER_UNAVAILABLE", r, ok)
 		}
@@ -421,7 +422,7 @@ func TestALostAnswerStoresEachEventOnce(t *testing.T) {
 		ft.failAfterStore, ft.failRetire = false, true
 		backgroundtest.RunFor(t, n.o.Executor, v, outboxRetryMax)
 		checkStored(t, n, events, b, ids)
-		if got := countKeys(t, shardOf(n, a), keyspace.OutboxPendingRetireSpan()); got != 1 {
+		if got := countKeys(t, shardOf(n, a), outboxkey.OutboxPendingRetireSpan()); got != 1 {
 			t.Fatalf("the sender keeps %d keys of events to retire while the retirement fails, want 1", got)
 		}
 		if got := countKeys(t, shardOf(n, b), tagSpan(keys.InboxDedup)); got != len(ids) {
@@ -429,7 +430,7 @@ func TestALostAnswerStoresEachEventOnce(t *testing.T) {
 		}
 		ft.failRetire = false
 		backgroundtest.RunFor(t, n.o.Executor, v, outboxRetryMax)
-		if got := countKeys(t, shardOf(n, a), keyspace.OutboxPendingRetireSpan()); got != 0 {
+		if got := countKeys(t, shardOf(n, a), outboxkey.OutboxPendingRetireSpan()); got != 0 {
 			t.Errorf("the sender keeps %d keys of events to retire, want 0", got)
 		}
 		if got := countKeys(t, shardOf(n, b), tagSpan(keys.InboxDedup)); got != 0 {
@@ -457,7 +458,7 @@ func TestTheUpkeepRetiresWhatTheLastNodeLeft(t *testing.T) {
 	ids := emitAsync(t, n, ts[0], events, ts[1], 'k', 2)
 	n.o.Executor.RunUntilQuiet()
 	checkStored(t, n, events, ts[1], ids)
-	if got := countKeys(t, shardOf(n, ts[0]), keyspace.OutboxPendingRetireSpan()); got != 1 {
+	if got := countKeys(t, shardOf(n, ts[0]), outboxkey.OutboxPendingRetireSpan()); got != 1 {
 		t.Fatalf("the sender keeps %d keys of events to retire, want 1", got)
 	}
 	if err := n.Close(t.Context(), true); err != nil {
@@ -465,7 +466,7 @@ func TestTheUpkeepRetiresWhatTheLastNodeLeft(t *testing.T) {
 	}
 	opts.Executor = backgroundtest.New(t, opts.Clock)
 	n = leadNode(t, opts)
-	if got := countKeys(t, shardOf(n, ts[0]), keyspace.OutboxPendingRetireSpan()); got != 0 {
+	if got := countKeys(t, shardOf(n, ts[0]), outboxkey.OutboxPendingRetireSpan()); got != 0 {
 		t.Errorf("after the restart, the sender keeps %d keys of events to retire, want 0", got)
 	}
 	if got := countKeys(t, shardOf(n, ts[1]), tagSpan(keys.InboxDedup)); got != 0 {
@@ -488,7 +489,7 @@ func TestAnInstallForgetsTheStateOfTheGroups(t *testing.T) {
 		emitAsync(t, n, ts[0], events, ts[1], 'i', 1)
 		n.o.Executor.RunUntilQuiet()
 		sh := shardOf(n, ts[0])
-		g := keyspace.OutboxGroup{Src: tenantOf(ts[0]), Dst: tenantOf(ts[1]), Target: events.id}
+		g := outboxkey.OutboxGroup{Src: tenantOf(ts[0]), Dst: tenantOf(ts[1]), Target: events.id}
 		if _, ok := n.outbox.lastError(sh.id, g); !ok {
 			t.Fatal("the group of the fenced receiver has no reason")
 		}
@@ -547,7 +548,7 @@ func TestTheDropOfTheTargetDiscardsItsEvents(t *testing.T) {
 		setOutboxPaused(t, n, false)
 		checkStored(t, n, jobs, "", toJobs)
 		sh := shardOf(n, a)
-		if got := countKeys(t, sh, keyspace.OutboxDestIndexAllSpan()); got != 0 {
+		if got := countKeys(t, sh, outboxkey.OutboxDestIndexAllSpan()); got != 0 {
 			t.Errorf("the sender holds %d groups after the drop of their target, want 0", got)
 		}
 		if _, discarded := n.metricsAgg.outboxOf(sh.id); discarded[targetDroppedCause] != 3 {
@@ -576,7 +577,7 @@ func TestAGroupThatWaitsKeepsItsDroppedTargetLogged(t *testing.T) {
 		events, _ := outboxTargets(t, n)
 		ts := distinctTenants(t, 3)
 		a, b, c := ts[0], ts[1], ts[2]
-		st := &stallTransport{outboxTransport: n.outbox.t, stall: map[keyspace.Tenant]reasons.Error{tenantOf(b): reasons.TenantQuotaExceeded, tenantOf(c): reasons.TenantQuotaExceeded}, tries: map[keyspace.OutboxGroup]int{}}
+		st := &stallTransport{outboxTransport: n.outbox.t, stall: map[keyspace.Tenant]reasons.Error{tenantOf(b): reasons.TenantQuotaExceeded, tenantOf(c): reasons.TenantQuotaExceeded}, tries: map[outboxkey.OutboxGroup]int{}}
 		n.outbox.t = st
 		emitAsync(t, n, a, events, b, 'd', 1)
 		emitAsync(t, n, a, events, c, 'e', 1)
@@ -587,8 +588,8 @@ func TestAGroupThatWaitsKeepsItsDroppedTargetLogged(t *testing.T) {
 			logentry.TableDelete{Key: catalog.NameKey(catalog.PublicID, events.name)},
 		}, nil)
 		sh := shardOf(n, a)
-		gc := keyspace.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(c), Target: events.id}
-		if got := countKeys(t, sh, keyspace.OutboxDestIndexAllSpan()); got != 1 {
+		gc := outboxkey.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(c), Target: events.id}
+		if got := countKeys(t, sh, outboxkey.OutboxDestIndexAllSpan()); got != 1 {
 			t.Fatalf("the sender holds %d groups after the drop of their target, want the group of the receiver that waits", got)
 		}
 		if r, ok := n.outbox.lastError(sh.id, gc); !ok || r != reasons.TenantQuotaExceeded.Reason() {
@@ -596,7 +597,7 @@ func TestAGroupThatWaitsKeepsItsDroppedTargetLogged(t *testing.T) {
 		}
 		delete(st.stall, tenantOf(c))
 		backgroundtest.RunFor(t, n.o.Executor, v, outboxRetryMax)
-		if got := countKeys(t, sh, keyspace.OutboxDestIndexAllSpan()); got != 0 {
+		if got := countKeys(t, sh, outboxkey.OutboxDestIndexAllSpan()); got != 0 {
 			t.Errorf("the sender holds %d groups after the end of the backoff, want 0", got)
 		}
 		if lines := strings.Count(buf.String(), `"event":"outbox_event_discarded"`); lines != 1 {
@@ -808,7 +809,7 @@ func TestTheReleaseOfAStopOfTheOutboxSendsTheHeldGroups(t *testing.T) {
 		n.o.Executor.RunUntilQuiet()
 		checkStored(t, n, events, b, nil)
 		checkStored(t, n, jobs, "", nil)
-		for _, g := range []keyspace.OutboxGroup{
+		for _, g := range []outboxkey.OutboxGroup{
 			{Src: tenantOf(a), Dst: tenantOf(b), Target: events.id},
 			{Src: tenantOf(a), Dst: keyspace.NoTenant(), Target: jobs.id},
 		} {
@@ -845,10 +846,10 @@ func TestTheUpkeepSweepsWhatItRetiredOntoAnEarlierShard(t *testing.T) {
 		n.o.Executor.RunUntilQuiet()
 		checkStored(t, n, events, b, ids)
 		advanceHours(t, n, v, 1)
-		if got := countKeys(t, sender, keyspace.OutboxHourRefSpan()); got != 0 {
+		if got := countKeys(t, sender, outboxkey.OutboxHourRefSpan()); got != 0 {
 			t.Fatalf("the sender holds %d counts of hours after an hour, want 0", got)
 		}
-		if got := countKeys(t, sender, keyspace.OutboxPendingRetireSpan()); got != 1 {
+		if got := countKeys(t, sender, outboxkey.OutboxPendingRetireSpan()); got != 1 {
 			t.Fatalf("the sender keeps %d keys of events to retire while the retirement fails, want 1", got)
 		}
 		ft.failRetire = false
@@ -877,7 +878,7 @@ func TestAFenceEndsTheBackoffOfAGroupOfTheSender(t *testing.T) {
 		n.outbox.t = ft
 		ids := emitAsync(t, n, a, events, b, 'f', 2)
 		n.o.Executor.RunUntilQuiet()
-		g := keyspace.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(b), Target: events.id}
+		g := outboxkey.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(b), Target: events.id}
 		if r, ok := n.outbox.lastError(shardOf(n, a).id, g); !ok || r != reasons.LeaderUnavailable.Reason() {
 			t.Fatalf("the reason of the group that cannot reach its receiver = %q, %v, want LEADER_UNAVAILABLE", r, ok)
 		}
@@ -905,7 +906,7 @@ func TestTheNextPassOfTheDeliveryIsAfterNow(t *testing.T) {
 		n := streamNode(t, v, nil)
 		e := n.outbox
 		s := e.senders[n.dataShards[0].id]
-		g := keyspace.OutboxGroup{Src: keyspace.NoTenant(), Dst: keyspace.NoTenant(), Target: 1}
+		g := outboxkey.OutboxGroup{Src: keyspace.NoTenant(), Dst: keyspace.NoTenant(), Target: 1}
 		e.waited(s, g, e.gens(s, g, -1), waitBackoff, reasons.LeaderUnavailable.Reason())
 		defer e.forget(s, g)
 		if _, err := v.Advance(outboxRetryMin); err != nil {
@@ -936,11 +937,11 @@ func TestDropOutboxWakesTheUpkeep(t *testing.T) {
 		sh := n.global
 		e.drop(t, "DROP OUTBOX TO GLOBAL", 1)
 		n.o.Executor.RunUntilQuiet()
-		if got := countKeys(t, sh, keyspace.OutboxPendingRetireSpan()); got != 0 {
+		if got := countKeys(t, sh, outboxkey.OutboxPendingRetireSpan()); got != 0 {
 			t.Errorf("the sender keeps %d keys of events to retire after DROP OUTBOX, want 0", got)
 		}
 		advanceHours(t, n, v, 2)
-		if got := countKeys(t, sh, keyspace.OutboxHourRefSpan()); got != 0 {
+		if got := countKeys(t, sh, outboxkey.OutboxHourRefSpan()); got != 0 {
 			t.Errorf("the sender holds %d counts of hours after an hour, want 0", got)
 		}
 	})
@@ -978,7 +979,7 @@ func TestAPassOfTheUpkeepThatTheClockPassesIsNotQuiet(t *testing.T) {
 		if testport.Enabled && quiet() == before {
 			t.Fatal("the upkeep ended no quiet pass after it retired the records of the events, with the sweep of their hour at a later time")
 		}
-		if got := countKeys(t, sender, keyspace.OutboxHourRefSpan()); got == 0 {
+		if got := countKeys(t, sender, outboxkey.OutboxHourRefSpan()); got == 0 {
 			t.Fatal("the sender holds no count of the hour of its events before the hour passed")
 		}
 
@@ -999,7 +1000,7 @@ func TestAPassOfTheUpkeepThatTheClockPassesIsNotQuiet(t *testing.T) {
 		if got := quiet() - before; testport.Enabled && got != 1 {
 			t.Errorf("the upkeep recorded %d quiet passes after the move of the clock, want the one after the sweep", got)
 		}
-		if got := countKeys(t, sender, keyspace.OutboxHourRefSpan()); got != 0 {
+		if got := countKeys(t, sender, outboxkey.OutboxHourRefSpan()); got != 0 {
 			t.Errorf("the sender holds %d counts of hours after the quiet pass, want 0", got)
 		}
 	})

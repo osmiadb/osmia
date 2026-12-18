@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -44,7 +45,7 @@ func TestTheScopeOfADropOutboxComesFromItsStatement(t *testing.T) {
 func dropHistory(t *testing.T, count uint64) *TxChecker {
 	t.Helper()
 	h := newObHistory(t, "")
-	g := keyspace.OutboxGroup{Src: obG, Dst: obB, Target: 77}
+	g := outboxkey.OutboxGroup{Src: obG, Dst: obB, Target: 77}
 	evs := h.emit(string(shardmap.GlobalID), g, 2)
 	before := h.at
 	h.discard(string(shardmap.GlobalID), evs...)

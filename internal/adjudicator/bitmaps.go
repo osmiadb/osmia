@@ -9,8 +9,8 @@ import (
 	"unsafe"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
 )
@@ -449,7 +449,7 @@ func (c *bitmapCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, up
 			if e, ok := c.entries[string(m.Key)]; ok {
 				c.removeLocked(e)
 				c.floor = max(c.floor, lsn)
-			} else if keyspace.MayBeBitmapForwardKey(m.Key) {
+			} else if tablekey.MayBeBitmapForwardKey(m.Key) {
 				c.floor = max(c.floor, lsn)
 			}
 		case logentry.TablePut:

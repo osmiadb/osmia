@@ -11,6 +11,19 @@
 // It returns the value, and the bytes after the encoding. It refuses the
 // bytes that the Append function of the kind does not write, so that the
 // encoding of the value it returns is the bytes it read.
+//
+// The package also holds the parts that the codecs of every domain share:
+// the tenant part of a key with Tenant and Scope, the ranges of the keys with
+// Span, and the fields of the values, such as the times and the strings that
+// FieldReader reads. It defines Tenant and Scope so that their encodings read
+// fields that no other package can set: a Tenant always holds the bucket of
+// its type and ID, and a key of a tenant always has that bucket.
+//
+// Only the package keyspace and the packages under it import this package,
+// as Go makes it. The codecs of those packages take typed parts, such as a
+// Tenant or an ID, and build the bytes of a key here. So no other code
+// builds a key from raw bytes, and the encoding of each part is decided in
+// one place.
 package keyenc
 
 import (

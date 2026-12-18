@@ -21,6 +21,9 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -1382,11 +1385,11 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 	e, sharedID, tenantID, tA, tB, shA, shB := r.e, r.sharedID, r.tenantID, r.tA, r.tB, r.shA, r.shB
 
 	// Seed shared_tbl RowIdCounter and RowIdMap on Shard 0.
-	sharedCtrKey, err := keyspace.RowIdCounterKey(ids.ObjectID(sharedID), keyspace.NoTenant())
+	sharedCtrKey, err := tablekey.RowIdCounterKey(ids.ObjectID(sharedID), keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
-	sharedMapKey, err := keyspace.RowIdMapKey(ids.ObjectID(sharedID), keyspace.NoTenant(), 1)
+	sharedMapKey, err := tablekey.RowIdMapKey(ids.ObjectID(sharedID), keyspace.NoTenant(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1394,15 +1397,15 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 	r.put(t, e.router.global, sharedMapKey, []byte("pk-shared-1"))
 
 	// Seed tenant_tbl RowIdCounter and RowIdMap on each tenant's owning Data Shard.
-	tACtrKey, err := keyspace.RowIdCounterKey(ids.ObjectID(tenantID), keyspace.ForTenant(ids.TenantTypeID(r.typeID), tA))
+	tACtrKey, err := tablekey.RowIdCounterKey(ids.ObjectID(tenantID), keyspace.ForTenant(ids.TenantTypeID(r.typeID), tA))
 	if err != nil {
 		t.Fatal(err)
 	}
-	tAMap1, err := keyspace.RowIdMapKey(ids.ObjectID(tenantID), keyspace.ForTenant(ids.TenantTypeID(r.typeID), tA), 1)
+	tAMap1, err := tablekey.RowIdMapKey(ids.ObjectID(tenantID), keyspace.ForTenant(ids.TenantTypeID(r.typeID), tA), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tAMap2, err := keyspace.RowIdMapKey(ids.ObjectID(tenantID), keyspace.ForTenant(ids.TenantTypeID(r.typeID), tA), 2)
+	tAMap2, err := tablekey.RowIdMapKey(ids.ObjectID(tenantID), keyspace.ForTenant(ids.TenantTypeID(r.typeID), tA), 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1410,11 +1413,11 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 	r.put(t, shA, tAMap1, []byte("pk-a-1"))
 	r.put(t, shA, tAMap2, []byte("pk-a-2"))
 
-	tBCtrKey, err := keyspace.RowIdCounterKey(ids.ObjectID(tenantID), keyspace.ForTenant(ids.TenantTypeID(r.typeID), tB))
+	tBCtrKey, err := tablekey.RowIdCounterKey(ids.ObjectID(tenantID), keyspace.ForTenant(ids.TenantTypeID(r.typeID), tB))
 	if err != nil {
 		t.Fatal(err)
 	}
-	tBMap1, err := keyspace.RowIdMapKey(ids.ObjectID(tenantID), keyspace.ForTenant(ids.TenantTypeID(r.typeID), tB), 1)
+	tBMap1, err := tablekey.RowIdMapKey(ids.ObjectID(tenantID), keyspace.ForTenant(ids.TenantTypeID(r.typeID), tB), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1467,15 +1470,15 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 	}
 
 	// 3. Tenant-scoped RowIdCounterSpan, RowIdMapSpan, and RowIdMap sub-range route in O(1) to shA only.
-	tACtrSpan, err := keyspace.RowIdCounterSpan(ids.ObjectID(tenantID), keyspace.ForTenant(ids.TenantTypeID(r.typeID), tA).Scope())
+	tACtrSpan, err := tablekey.RowIdCounterSpan(ids.ObjectID(tenantID), keyspace.ForTenant(ids.TenantTypeID(r.typeID), tA).Scope())
 	if err != nil {
 		t.Fatal(err)
 	}
-	tAMapSpan, err := keyspace.RowIdMapSpan(ids.ObjectID(tenantID), keyspace.ForTenant(ids.TenantTypeID(r.typeID), tA).Scope())
+	tAMapSpan, err := tablekey.RowIdMapSpan(ids.ObjectID(tenantID), keyspace.ForTenant(ids.TenantTypeID(r.typeID), tA).Scope())
 	if err != nil {
 		t.Fatal(err)
 	}
-	tAMap3, err := keyspace.RowIdMapKey(ids.ObjectID(tenantID), keyspace.ForTenant(ids.TenantTypeID(r.typeID), tA), 3)
+	tAMap3, err := tablekey.RowIdMapKey(ids.ObjectID(tenantID), keyspace.ForTenant(ids.TenantTypeID(r.typeID), tA), 3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1512,7 +1515,7 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 	}
 
 	// 4. Cross-tenant RowIdMapGroupSpan scatters across Data Shards and collects both tenants.
-	groupSpan := keyspace.RowIdMapGroupSpan(ids.ObjectID(tenantID))
+	groupSpan := tablekey.RowIdMapGroupSpan(ids.ObjectID(tenantID))
 	var vals []string
 	if err := mv.Scan(nil, groupSpan.Start, groupSpan.End, func(_, v []byte) error {
 		vals = append(vals, string(v))
@@ -1634,15 +1637,15 @@ func TestMultiViewRoutesTheFencesOfTheTenants(t *testing.T) {
 func TestMultiViewReadsTheCountersOfATableWithoutTenantOnTheGlobalShard(t *testing.T) {
 	r := newRouting(t)
 	none := keyspace.NoTenant()
-	auto, err := keyspace.AutoIncrementKey(ids.ObjectID(r.sharedID), 1, none)
+	auto, err := tablekey.AutoIncrementKey(ids.ObjectID(r.sharedID), 1, none)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rowID, err := keyspace.RowIdCounterKey(ids.ObjectID(r.sharedID), none)
+	rowID, err := tablekey.RowIdCounterKey(ids.ObjectID(r.sharedID), none)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rowMap, err := keyspace.RowIdMapKey(ids.ObjectID(r.sharedID), none, 1)
+	rowMap, err := tablekey.RowIdMapKey(ids.ObjectID(r.sharedID), none, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1674,11 +1677,11 @@ func TestMultiViewReadsTheCountersOfATableWithoutTenantOnTheGlobalShard(t *testi
 			t.Fatalf("Get(%x) did not read shard %s", tc.key, tc.on.id)
 		}
 	}
-	autoSpan, err := keyspace.AutoIncrementSpan(ids.ObjectID(r.sharedID), 1, none.Scope())
+	autoSpan, err := tablekey.AutoIncrementSpan(ids.ObjectID(r.sharedID), 1, none.Scope())
 	if err != nil {
 		t.Fatal(err)
 	}
-	rowIDSpan, err := keyspace.RowIdCounterSpan(ids.ObjectID(r.sharedID), none.Scope())
+	rowIDSpan, err := tablekey.RowIdCounterSpan(ids.ObjectID(r.sharedID), none.Scope())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1729,10 +1732,10 @@ func TestMultiViewRoutesStreamKeys(t *testing.T) {
 	const stream = 40
 	a, b, none := keyspace.ForTenant(ids.TenantTypeID(r.typeID), r.tA), keyspace.ForTenant(ids.TenantTypeID(r.typeID), r.tB), keyspace.NoTenant()
 	global := r.e.router.global
-	seqA, timeA, statsA := key(keyspace.StreamBySeqKey(stream, a, 1)), key(keyspace.StreamByEmittedAtKey(stream, a, 5, 1)), key(keyspace.StreamTenantStatsKey(stream, a))
-	seqB := key(keyspace.StreamBySeqKey(stream, b, 2))
-	seqNone, statsNone := key(keyspace.StreamBySeqKey(stream, none, 1)), key(keyspace.StreamTenantStatsKey(stream, none))
-	meta := keyspace.StreamShardStatsKey(stream)
+	seqA, timeA, statsA := key(streamkey.StreamBySeqKey(stream, a, 1)), key(streamkey.StreamByEmittedAtKey(stream, a, 5, 1)), key(streamkey.StreamTenantStatsKey(stream, a))
+	seqB := key(streamkey.StreamBySeqKey(stream, b, 2))
+	seqNone, statsNone := key(streamkey.StreamBySeqKey(stream, none, 1)), key(streamkey.StreamTenantStatsKey(stream, none))
+	meta := streamkey.StreamShardStatsKey(stream)
 	for _, k := range [][]byte{seqA, timeA, statsA, meta} {
 		r.put(t, r.shA, k, []byte("a"))
 	}
@@ -1789,11 +1792,11 @@ func TestMultiViewRoutesStreamKeys(t *testing.T) {
 		on   *instrumentedShard
 		want []string
 	}{
-		{"the events of a tenant", span(keyspace.StreamEventSpan(stream, a.Scope())), r.shA, []string{"a", "a", "a"}},
-		{"the index by sequence number of a tenant", span(keyspace.StreamBySeqSpan(stream, a)), r.shA, []string{"a"}},
-		{"the events with no tenant", span(keyspace.StreamEventSpan(stream, none.Scope())), global, []string{"none", "none"}},
-		{"the events of the Stream", keyspace.StreamEventGroupSpan(stream), nil, []string{"a", "a", "a", "b", "none", "none"}},
-		{"the state of the shards", keyspace.StreamMetaGroupSpan(stream), nil, []string{"a", "b", "none"}},
+		{"the events of a tenant", span(streamkey.StreamEventSpan(stream, a.Scope())), r.shA, []string{"a", "a", "a"}},
+		{"the index by sequence number of a tenant", span(streamkey.StreamBySeqSpan(stream, a)), r.shA, []string{"a"}},
+		{"the events with no tenant", span(streamkey.StreamEventSpan(stream, none.Scope())), global, []string{"none", "none"}},
+		{"the events of the Stream", streamkey.StreamEventGroupSpan(stream), nil, []string{"a", "a", "a", "b", "none", "none"}},
+		{"the state of the shards", streamkey.StreamMetaGroupSpan(stream), nil, []string{"a", "b", "none"}},
 	} {
 		r.e.resetCounters()
 		var vals []string
@@ -1813,7 +1816,7 @@ func TestMultiViewRoutesStreamKeys(t *testing.T) {
 			t.Fatalf("Scan of %s: Shard 0 and the shards of the tenants got %d, %d, and %d scans, want each", tc.name, global.scansCalled.Load(), r.shA.scansCalled.Load(), r.shB.scansCalled.Load())
 		}
 	}
-	tenantSpan := span(keyspace.StreamEventSpan(stream, a.Scope()))
+	tenantSpan := span(streamkey.StreamEventSpan(stream, a.Scope()))
 	var reversed []string
 	if err := mv.ScanReverse(nil, tenantSpan.Start, tenantSpan.End, func(k, _ []byte) error {
 		reversed = append(reversed, string(k))
@@ -1821,7 +1824,7 @@ func TestMultiViewRoutesStreamKeys(t *testing.T) {
 	}); err != nil || len(reversed) != 3 {
 		t.Fatalf("ScanReverse of the events of a tenant gave %d keys, %v, want 3", len(reversed), err)
 	}
-	all := keyspace.StreamEventGroupSpan(stream)
+	all := streamkey.StreamEventGroupSpan(stream)
 	if err := mv.ScanReverse(nil, all.Start, all.End, func(_, _ []byte) error { return nil }); err == nil {
 		t.Fatal("ScanReverse of the events of the Stream across the shards gave no error")
 	}
@@ -1972,18 +1975,18 @@ func (e *multiEnv) seedDLQEvents(streamName, consumerName string, tnStr string, 
 		if err != nil {
 			e.t.Fatal(err)
 		}
-		seqSpan, err := keyspace.StreamBySeqSpan(sID, kt)
+		seqSpan, err := streamkey.StreamBySeqSpan(sID, kt)
 		if err != nil {
 			_ = sv.Close()
 			e.t.Fatal(err)
 		}
 		type emittedRef struct {
-			ref     keyspace.StreamEventRef
+			ref     streamkey.StreamEventRef
 			eventID [16]byte
 		}
 		var refs []emittedRef
 		err = sv.Scan(seqSpan.Start, seqSpan.End, func(_, val []byte) error {
-			bySeq, decErr := keyspace.DecodeStreamBySeqValue(val)
+			bySeq, decErr := streamkey.DecodeStreamBySeqValue(val)
 			if decErr != nil {
 				return decErr
 			}
@@ -2017,24 +2020,24 @@ func (e *multiEnv) seedDLQEvents(streamName, consumerName string, tnStr string, 
 			if i == 0 || at < oldestAt {
 				oldestAt = at
 			}
-			dl := keyspace.ConsumerDeadLetter{
-				Event: keyspace.ConsumerEvent{
+			dl := consumerkey.ConsumerDeadLetter{
+				Event: consumerkey.ConsumerEvent{
 					StreamEventRef: refs[i].ref,
 					Seq:            seq,
 					EmittedAt:      ids.EpochMicros(at - 500),
 					VisibleAt:      ids.EpochMicros(at - 500),
 				},
-				Reason:       keyspace.DeadLetterTerm,
+				Reason:       consumerkey.DeadLetterTerm,
 				DeliverCount: 1,
 			}
-			dlqKey, err := keyspace.ConsumerDLQKey(cID, kt, ids.EpochMicros(at), evID)
+			dlqKey, err := consumerkey.ConsumerDLQKey(cID, kt, ids.EpochMicros(at), evID)
 			if err != nil {
 				e.t.Fatal(err)
 			}
-			muts = append(muts, logentry.TablePut{Key: dlqKey, Value: keyspace.EncodeConsumerDeadLetter(dl)})
+			muts = append(muts, logentry.TablePut{Key: dlqKey, Value: consumerkey.EncodeConsumerDeadLetter(dl)})
 			writes = append(writes, commitrequest.Point(dlqKey))
 		}
-		ageKey, err := keyspace.ConsumerDLQAgeKey(cID, ids.EpochMicros(oldestAt), kt)
+		ageKey, err := consumerkey.ConsumerDLQAgeKey(cID, ids.EpochMicros(oldestAt), kt)
 		if err != nil {
 			e.t.Fatal(err)
 		}
@@ -2135,19 +2138,19 @@ func TestMultiViewRoutesNoTenantConsumerStateToGlobalOnly(t *testing.T) {
 	global := r.e.router.global
 	const consumerID = 77
 	none := keyspace.NoTenant()
-	dlqSpan, err := keyspace.ConsumerDLQSpan(consumerID, none)
+	dlqSpan, err := consumerkey.ConsumerDLQSpan(consumerID, none)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tenantSpan, err := keyspace.ConsumerTenantStateSpan(consumerID, none)
+	tenantSpan, err := consumerkey.ConsumerTenantStateSpan(consumerID, none)
 	if err != nil {
 		t.Fatal(err)
 	}
-	dlqKey, err := keyspace.ConsumerDLQKey(consumerID, none, 1000, [16]byte{1})
+	dlqKey, err := consumerkey.ConsumerDLQKey(consumerID, none, 1000, [16]byte{1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ageKey, err := keyspace.ConsumerDLQAgeKey(consumerID, 1000, none)
+	ageKey, err := consumerkey.ConsumerDLQAgeKey(consumerID, 1000, none)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2197,7 +2200,7 @@ func TestMultiViewRoutesNoTenantConsumerStateToGlobalOnly(t *testing.T) {
 	}
 
 	// Shard-wide ConsumerDLQAgeSpan and ConsumerShardMeta still fan out.
-	ageSpan := keyspace.ConsumerDLQAgeSpan(consumerID)
+	ageSpan := consumerkey.ConsumerDLQAgeSpan(consumerID)
 	r.e.resetCounters()
 	var ageCount int
 	if err := mv.Scan(nil, ageSpan.Start, ageSpan.End, func(_, _ []byte) error {

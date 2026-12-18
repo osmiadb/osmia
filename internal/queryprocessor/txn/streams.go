@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -171,7 +172,7 @@ type streamNames struct {
 // the key of the event by its ID, and its receipt.
 type namedEvent struct {
 	idKey   string
-	receipt keyspace.Receipt
+	receipt streamkey.Receipt
 }
 
 // Emitted is what Emit did with an event.
@@ -206,10 +207,10 @@ func (t *Tx) Emit(id catalog.ObjectID, objectType, name string, e logentry.Strea
 	var nameKey, idKey []byte
 	if e.HasName {
 		var err error
-		if nameKey, err = keyspace.StreamSchedByNameKey(id, tn, e.Name); err != nil {
+		if nameKey, err = streamkey.StreamSchedByNameKey(id, tn, e.Name); err != nil {
 			return Emitted{}, err
 		}
-		if idKey, err = keyspace.StreamSchedByIDKey(id, tn, e.EventID); err != nil {
+		if idKey, err = streamkey.StreamSchedByIDKey(id, tn, e.EventID); err != nil {
 			return Emitted{}, err
 		}
 		taken, err := t.nameTaken(id, tn, nameKey, eventNameOf(objectType, name))
@@ -226,10 +227,10 @@ func (t *Tx) Emit(id catalog.ObjectID, objectType, name string, e logentry.Strea
 		}
 	}
 	var receipt string
-	rc := keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: id, EventID: e.EventID, Token: sch.Token, Tenant: tn}
+	rc := streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: id, EventID: e.EventID, Token: sch.Token, Tenant: tn}
 	if sch.Kind != commitrequest.ScheduleNone {
 		var err error
-		if receipt, err = keyspace.EncodeReceipt(rc); err != nil {
+		if receipt, err = streamkey.EncodeReceipt(rc); err != nil {
 			return Emitted{}, err
 		}
 	}
@@ -305,18 +306,18 @@ func (t *Tx) namedEvent(id catalog.ObjectID, tn keyspace.Tenant, key []byte, src
 	if err != nil || !found {
 		return namedEvent{}, false, false, err
 	}
-	eventID, err := keyspace.DecodeStreamEventIDValue(value)
+	eventID, err := streamkey.DecodeStreamEventIDValue(value)
 	if err != nil {
 		return namedEvent{}, false, false, err
 	}
-	idKey, err := keyspace.StreamSchedByIDKey(id, tn, eventID)
+	idKey, err := streamkey.StreamSchedByIDKey(id, tn, eventID)
 	if err != nil {
 		return namedEvent{}, false, false, err
 	}
 	if _, gone := t.names.canceled[string(idKey)]; gone {
 		return namedEvent{}, false, false, nil
 	}
-	ev = namedEvent{idKey: string(idKey), receipt: keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: id, EventID: eventID, Tenant: tn}}
+	ev = namedEvent{idKey: string(idKey), receipt: streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: id, EventID: eventID, Tenant: tn}}
 	return ev, false, true, nil
 }
 
@@ -329,8 +330,8 @@ func (t *Tx) Emits() int { return t.emits }
 // is its receipt: t reads nothing. The statement names r with NameReceipt
 // first. A CANCEL counts in the writes of t the most that the entry of the
 // commit writes for it, as commitrequest.StreamCancel.MaxWrites says.
-func (t *Tx) Cancel(r keyspace.Receipt) error {
-	idKey, err := keyspace.StreamSchedByIDKey(r.ObjectID, r.Tenant, r.EventID)
+func (t *Tx) Cancel(r streamkey.Receipt) error {
+	idKey, err := streamkey.StreamSchedByIDKey(r.ObjectID, r.Tenant, r.EventID)
 	if err != nil {
 		return err
 	}
@@ -363,7 +364,7 @@ func (t *Tx) Cancel(r keyspace.Receipt) error {
 // conflict of t. Both reads are the read of the event name of the Stream,
 // as for an EMIT.
 func (t *Tx) CancelNamed(id catalog.ObjectID, objectType, stream string, tn keyspace.Tenant, name string) (bool, error) {
-	key, err := keyspace.StreamSchedByNameKey(id, tn, name)
+	key, err := streamkey.StreamSchedByNameKey(id, tn, name)
 	if err != nil {
 		return false, err
 	}
@@ -380,7 +381,7 @@ func (t *Tx) CancelNamed(id catalog.ObjectID, objectType, stream string, tn keys
 		if !found {
 			return false, fmt.Errorf("stream %d has a key of a scheduled event by name and no key of the event by its ID", id)
 		}
-		sched, err := keyspace.DecodeStreamScheduled(value)
+		sched, err := streamkey.DecodeStreamScheduled(value)
 		if err != nil {
 			return false, err
 		}
@@ -498,7 +499,7 @@ func (t *Tx) StreamEvent(key []byte, pos uint64) ([]byte, error) {
 	if err := t.Failed(); err != nil {
 		return nil, err
 	}
-	id, _, _, err := keyspace.DecodeStreamEventPrefix(key)
+	id, _, _, err := streamkey.DecodeStreamEventPrefix(key)
 	if err != nil {
 		return nil, err
 	}

@@ -4,7 +4,7 @@ package adjudicator
 
 import (
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 )
 
 // The release build has no defect switch, so it calls none of these
@@ -17,7 +17,7 @@ func (*streamRun) keptInProcess(*runConsumer, *runCTenant, [16]byte) (held, ok b
 	return false, false, nil
 }
 
-func (*streamRun) redeliverAcked(*runConsumer, *runCTenant, keyspace.ConsumerBand, [16]byte, keyspace.ConsumerInflight, *keyspace.ConsumerInflight) {
+func (*streamRun) redeliverAcked(*runConsumer, *runCTenant, consumerkey.ConsumerBand, [16]byte, consumerkey.ConsumerInflight, *consumerkey.ConsumerInflight) {
 }
 
 func (*streamRun) skipWhenFull(ids.ObjectID, *runFiring, ScheduleFiring, ids.EpochMicros, uint64) {}

@@ -9,6 +9,8 @@ import (
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/ring"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/heapx"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
@@ -131,7 +133,7 @@ func (st *schedTenant) Key() string { return st.part }
 type timer struct {
 	id    [16]byte
 	part  string
-	band  keyspace.ConsumerBand
+	band  consumerkey.ConsumerBand
 	due   ids.EpochMicros
 	seq   uint64
 	index int
@@ -160,7 +162,7 @@ const noTenantPart = "\xff\xfe"
 // tenantStartCursor returns the key at the start of the state of the tenant
 // part of the Consumer id (its 0x01 stats key).
 func tenantStartCursor(id ids.ObjectID, part string) []byte {
-	start := keyspace.ConsumerStateGroupSpan(id).Start
+	start := consumerkey.ConsumerStateGroupSpan(id).Start
 	out := make([]byte, 0, len(start)+len(part)+1)
 	return append(append(append(out, start...), part...), 0x01)
 }
@@ -169,11 +171,11 @@ func tenantStartCursor(id ids.ObjectID, part string) []byte {
 // of the Consumer id, still within ConsumerStateGroupSpan(id).
 func tenantAfterCursor(id ids.ObjectID, part string) []byte {
 	if part == noTenantPart {
-		return keyspace.ConsumerShardTailSpan(id).End
+		return consumerkey.ConsumerShardTailSpan(id).End
 	}
-	start := keyspace.ConsumerStateGroupSpan(id).Start
+	start := consumerkey.ConsumerStateGroupSpan(id).Start
 	out := make([]byte, 0, len(start)+len(part)+1)
-	return append(append(append(out, start...), part...), keyspace.ConsumerTenantEndMark)
+	return append(append(append(out, start...), part...), consumerkey.ConsumerTenantEndMark)
 }
 
 // ringTurn returns the lower bound on schedTenant.part for the next turn of
@@ -182,15 +184,15 @@ func ringTurn(id ids.ObjectID, cursor []byte) string {
 	if len(cursor) == 0 {
 		return ""
 	}
-	cid, tenant, rest, err := keyspace.DecodeConsumerStatePrefix(cursor)
+	cid, tenant, rest, err := consumerkey.DecodeConsumerStatePrefix(cursor)
 	if err != nil || cid != id {
 		return ""
 	}
-	part, err := keyspace.EncodeStreamTenantPart(tenant)
+	part, err := streamkey.EncodeStreamTenantPart(tenant)
 	if err != nil {
 		return ""
 	}
-	if len(rest) > 0 && rest[0] >= keyspace.ConsumerTenantEndMark {
+	if len(rest) > 0 && rest[0] >= consumerkey.ConsumerTenantEndMark {
 		return string(part) + "\x00"
 	}
 	return string(part)
@@ -202,11 +204,11 @@ func pendingCursor(id ids.ObjectID, cursor []byte) (tenant keyspace.Tenant, part
 	if len(cursor) == 0 {
 		return keyspace.Tenant{}, "", false
 	}
-	cid, tn, rest, err := keyspace.DecodeConsumerStatePrefix(cursor)
+	cid, tn, rest, err := consumerkey.DecodeConsumerStatePrefix(cursor)
 	if err != nil || cid != id || len(rest) == 0 || rest[0] != 0x02 {
 		return keyspace.Tenant{}, "", false
 	}
-	p, err := keyspace.EncodeStreamTenantPart(tn)
+	p, err := streamkey.EncodeStreamTenantPart(tn)
 	if err != nil {
 		return keyspace.Tenant{}, "", false
 	}
@@ -270,7 +272,7 @@ func (cs *consumers) fencedPart(part string) bool {
 	if cs.fences == nil || cs.fences.count() == 0 {
 		return false
 	}
-	tenant, err := keyspace.DecodeStreamTenantPart([]byte(part))
+	tenant, err := streamkey.DecodeStreamTenantPart([]byte(part))
 	return err == nil && cs.fenced(tenant)
 }
 
@@ -443,8 +445,8 @@ func (cs *consumers) unparkAll(s *consumerSched) {
 // member.
 func (cs *consumers) overflowed(s *consumerSched) {
 	if len(s.cursor) > 0 {
-		if cid, tn, rest, err := keyspace.DecodeConsumerStatePrefix(s.cursor); err == nil && cid == s.id && len(rest) > 0 && rest[0] == 0x01 {
-			if p, err := keyspace.EncodeStreamTenantPart(tn); err == nil {
+		if cid, tn, rest, err := consumerkey.DecodeConsumerStatePrefix(s.cursor); err == nil && cid == s.id && len(rest) > 0 && rest[0] == 0x01 {
+			if p, err := streamkey.EncodeStreamTenantPart(tn); err == nil {
 				if st := s.members[string(p)]; st != nil && len(st.skip) > 0 {
 					cs.setBytes(s, &s.cursor, st.skip)
 				}
@@ -607,7 +609,7 @@ func (cs *consumers) removeTimer(s *consumerSched, id [16]byte) {
 // band in the Stream alone when inStream is true.
 func (cs *consumers) removeTenantTimers(s *consumerSched, part string, inStream bool) {
 	for _, id := range slices.SortedFunc(maps.Keys(s.timers), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }) {
-		if t := s.timers[id]; t.part == part && (!inStream || t.band == keyspace.BandInStream) {
+		if t := s.timers[id]; t.part == part && (!inStream || t.band == consumerkey.BandInStream) {
 			cs.removeTimer(s, id)
 		}
 	}

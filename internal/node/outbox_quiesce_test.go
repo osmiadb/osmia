@@ -7,7 +7,7 @@ import (
 	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 )
 
 // The commit of a PURGE TENANT or of a FENCE TENANT first waits for the
@@ -25,7 +25,7 @@ func TestPurgeAndFenceStopTheSendsOfTheirTenant(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				n := &Node{outboxGate: newOutboxSendGate(nil)}
-				end, ok := n.outboxGate.begin(keyspace.OutboxGroup{Src: gateShop, Dst: gateCustomer, Target: 1})
+				end, ok := n.outboxGate.begin(outboxkey.OutboxGroup{Src: gateShop, Dst: gateCustomer, Target: 1})
 				if !ok {
 					t.Fatal("a send before the commit did not start")
 				}
@@ -45,7 +45,7 @@ func TestPurgeAndFenceStopTheSendsOfTheirTenant(t *testing.T) {
 				}
 				end()
 				release := <-released
-				for _, g := range []keyspace.OutboxGroup{{Src: gateCustomer, Dst: gateShop, Target: 1}, {Src: gateShop, Dst: gateCustomer, Target: 1}} {
+				for _, g := range []outboxkey.OutboxGroup{{Src: gateCustomer, Dst: gateShop, Target: 1}, {Src: gateShop, Dst: gateCustomer, Target: 1}} {
 					if _, ok := n.outboxGate.begin(g); ok {
 						t.Errorf("a send of the group %+v started during the commit", g)
 					}
@@ -66,7 +66,7 @@ func TestPurgeAndFenceStopTheSendsOfTheirTenant(t *testing.T) {
 					t.Error("the commit did not invalidate the groups")
 				}
 				release()
-				end, ok = n.outboxGate.begin(keyspace.OutboxGroup{Src: gateCustomer, Dst: gateShop, Target: 1})
+				end, ok = n.outboxGate.begin(outboxkey.OutboxGroup{Src: gateCustomer, Dst: gateShop, Target: 1})
 				if !ok {
 					t.Fatal("a send after the commit did not start")
 				}
@@ -75,7 +75,7 @@ func TestPurgeAndFenceStopTheSendsOfTheirTenant(t *testing.T) {
 		})
 	}
 	n := &Node{outboxGate: newOutboxSendGate(nil)}
-	end, _ := n.outboxGate.begin(keyspace.OutboxGroup{Src: gateCustomer, Dst: gateShop, Target: 1})
+	end, _ := n.outboxGate.begin(outboxkey.OutboxGroup{Src: gateCustomer, Dst: gateShop, Target: 1})
 	defer end()
 	release, err := n.quiesceOutbox(t.Context(), plain)
 	if err != nil {
@@ -84,7 +84,7 @@ func TestPurgeAndFenceStopTheSendsOfTheirTenant(t *testing.T) {
 	defer release()
 	gen := n.outboxGate.generation()
 	n.invalidateOutbox(plain, committed, nil)
-	if _, ok := n.outboxGate.begin(keyspace.OutboxGroup{Src: gateShop, Dst: gateCustomer, Target: 1}); !ok || n.outboxGate.generation() != gen {
+	if _, ok := n.outboxGate.begin(outboxkey.OutboxGroup{Src: gateShop, Dst: gateCustomer, Target: 1}); !ok || n.outboxGate.generation() != gen {
 		t.Error("a commit of no PURGE TENANT and no FENCE TENANT stopped a send or invalidated the groups")
 	}
 }

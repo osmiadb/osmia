@@ -12,6 +12,8 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
@@ -182,7 +184,7 @@ type runConsumer struct {
 	s       *runStream
 	queue   bool
 	sched   *consumerSched
-	meta    keyspace.ConsumerShardMeta
+	meta    consumerkey.ConsumerShardMeta
 	metaHas bool
 	tenants []*runCTenant
 	byPart  map[string]*runCTenant
@@ -232,9 +234,9 @@ type runConsumer struct {
 type runCTenant struct {
 	tenant   keyspace.Tenant
 	part     []byte
-	keys     keyspace.ConsumerTenantKeys
+	keys     consumerkey.ConsumerTenantKeys
 	statsKey []byte
-	stats    keyspace.ConsumerTenantStats
+	stats    consumerkey.ConsumerTenantStats
 	has      bool
 	// windows are the ranges of the state of the tenant, by window kind. A
 	// decision reads few of them for most tenants that it touches, so each
@@ -253,7 +255,7 @@ type runCTenant struct {
 // the new timer.
 type timerOp struct {
 	id   [16]byte
-	band keyspace.ConsumerBand
+	band consumerkey.ConsumerBand
 	t    *timer
 }
 
@@ -271,18 +273,18 @@ func (r *streamRun) consumerOf(id ids.ObjectID, stream logentry.StreamID) (c *ru
 	if _, found := r.con.set.Stream(stream); !found {
 		return nil, true
 	}
-	v, found, ok := r.kv.lookup(keyspace.ConsumerShardMetaKey(id))
+	v, found, ok := r.kv.lookup(consumerkey.ConsumerShardMetaKey(id))
 	if !ok {
 		return nil, false
 	}
 	c = &runConsumer{
 		id: id, def: def, s: r.stream(stream), queue: def.IsQueue, sched: r.c.cons.sched(id),
-		byPart: map[string]*runCTenant{}, dlqAge: kvcache.NewWindow(keyspace.ConsumerDLQAgeSpan(id)), waitDue: kvcache.NewWindow(keyspace.ConsumerWaitDueSpan(id)),
+		byPart: map[string]*runCTenant{}, dlqAge: kvcache.NewWindow(consumerkey.ConsumerDLQAgeSpan(id)), waitDue: kvcache.NewWindow(consumerkey.ConsumerWaitDueSpan(id)),
 		touched: map[string]bool{}, truncated: map[string]bool{}, forgotten: map[string]bool{},
 		skips: map[string][]byte{}, released: map[string]bool{}, inserted: map[string][]byte{},
 	}
 	if found {
-		m, err := keyspace.DecodeConsumerShardMeta(v)
+		m, err := consumerkey.DecodeConsumerShardMeta(v)
 		if err != nil {
 			r.err = fmt.Errorf("consumer %d: %w", id, err)
 			return nil, false
@@ -297,7 +299,7 @@ func (r *streamRun) consumerOf(id ids.ObjectID, stream logentry.StreamID) (c *ru
 // ctenant returns the state of c for the tenant, with its counts. ok is
 // false when the run does not have them.
 func (r *streamRun) ctenant(c *runConsumer, tenant keyspace.Tenant) (*runCTenant, bool) {
-	part, err := keyspace.EncodeStreamTenantPart(tenant)
+	part, err := streamkey.EncodeStreamTenantPart(tenant)
 	if err != nil {
 		r.err = err
 		return nil, false
@@ -305,7 +307,7 @@ func (r *streamRun) ctenant(c *runConsumer, tenant keyspace.Tenant) (*runCTenant
 	if t, found := c.byPart[string(part)]; found {
 		return t, true
 	}
-	keys, err := keyspace.NewConsumerTenantKeys(c.id, tenant)
+	keys, err := consumerkey.NewConsumerTenantKeys(c.id, tenant)
 	if err != nil {
 		r.err = err
 		return nil, false
@@ -316,7 +318,7 @@ func (r *streamRun) ctenant(c *runConsumer, tenant keyspace.Tenant) (*runCTenant
 		return nil, false
 	}
 	if found {
-		st, err := keyspace.DecodeConsumerTenantStats(v)
+		st, err := consumerkey.DecodeConsumerTenantStats(v)
 		if err != nil {
 			r.err = fmt.Errorf("consumer %d: %w", c.id, err)
 			return nil, false
@@ -347,14 +349,14 @@ const (
 
 // waitingStates are the states of the events that wait for their next
 // delivery.
-var waitingStates = [...]keyspace.ConsumerDeliveryState{keyspace.StateRetryWaiting, keyspace.StateDeferred}
+var waitingStates = [...]consumerkey.ConsumerDeliveryState{consumerkey.StateRetryWaiting, consumerkey.StateDeferred}
 
 // bands are the two bands of the events of a Consumer that are not settled.
-var bands = [...]keyspace.ConsumerBand{keyspace.BandInStream, keyspace.BandOutOfStream}
+var bands = [...]consumerkey.ConsumerBand{consumerkey.BandInStream, consumerkey.BandOutOfStream}
 
 // stateKind returns the kind of the window of the events of the band b in
 // the state state.
-func stateKind(b keyspace.ConsumerBand, state keyspace.ConsumerDeliveryState) int {
+func stateKind(b consumerkey.ConsumerBand, state consumerkey.ConsumerDeliveryState) int {
 	return stateWindow + 3*int(b) + int(state) - 1
 }
 
@@ -367,37 +369,37 @@ func (t *runCTenant) window(k int) *kvcache.Window {
 	var span keyspace.Span
 	switch {
 	case k < activeWindow:
-		span = t.keys.PendingSpan(keyspace.ConsumerBand(k - pendingWindow))
+		span = t.keys.PendingSpan(consumerkey.ConsumerBand(k - pendingWindow))
 	case k < unsettledWindow:
-		span = t.keys.ActiveSpan(keyspace.ConsumerBand(k - activeWindow))
+		span = t.keys.ActiveSpan(consumerkey.ConsumerBand(k - activeWindow))
 	case k < stateWindow:
-		span = t.keys.BySeqSpan(keyspace.ConsumerBand(k - unsettledWindow))
+		span = t.keys.BySeqSpan(consumerkey.ConsumerBand(k - unsettledWindow))
 	case k < dlqWindow:
-		b, state := keyspace.ConsumerBand((k-stateWindow)/3), keyspace.ConsumerDeliveryState((k-stateWindow)%3+1)
+		b, state := consumerkey.ConsumerBand((k-stateWindow)/3), consumerkey.ConsumerDeliveryState((k-stateWindow)%3+1)
 		span = t.keys.StateDueSpan(b)
 		span = keyspace.Span{Start: append(bytes.Clone(span.Start), byte(state)), End: append(bytes.Clone(span.Start), byte(state)+1)}
 	case k == dlqWindow:
 		span = t.keys.DLQSpan()
 	case k == dlqHeldWindow:
-		span, _ = t.keys.HeldPosSpan(keyspace.HeldByDLQ)
+		span, _ = t.keys.HeldPosSpan(consumerkey.HeldByDLQ)
 	default:
-		span, _ = t.keys.HeldPosSpan(keyspace.HeldByOutOfStream)
+		span, _ = t.keys.HeldPosSpan(consumerkey.HeldByOutOfStream)
 	}
 	w := kvcache.NewWindow(span)
 	t.windows[k] = w
 	return w
 }
 
-func (t *runCTenant) pending(b keyspace.ConsumerBand) *kvcache.Window {
+func (t *runCTenant) pending(b consumerkey.ConsumerBand) *kvcache.Window {
 	return t.window(pendingWindow + int(b))
 }
-func (t *runCTenant) active(b keyspace.ConsumerBand) *kvcache.Window {
+func (t *runCTenant) active(b consumerkey.ConsumerBand) *kvcache.Window {
 	return t.window(activeWindow + int(b))
 }
-func (t *runCTenant) unsettled(b keyspace.ConsumerBand) *kvcache.Window {
+func (t *runCTenant) unsettled(b consumerkey.ConsumerBand) *kvcache.Window {
 	return t.window(unsettledWindow + int(b))
 }
-func (t *runCTenant) state(b keyspace.ConsumerBand, s keyspace.ConsumerDeliveryState) *kvcache.Window {
+func (t *runCTenant) state(b consumerkey.ConsumerBand, s consumerkey.ConsumerDeliveryState) *kvcache.Window {
 	return t.window(stateKind(b, s))
 }
 func (t *runCTenant) dlq() *kvcache.Window     { return t.window(dlqWindow) }
@@ -406,9 +408,9 @@ func (t *runCTenant) outHeld() *kvcache.Window { return t.window(outHeldWindow) 
 
 // truncateBand forgets the windows of the band b of t, whose keys the run
 // deleted.
-func (t *runCTenant) truncateBand(b keyspace.ConsumerBand) {
+func (t *runCTenant) truncateBand(b consumerkey.ConsumerBand) {
 	kinds := []int{pendingWindow + int(b), activeWindow + int(b), unsettledWindow + int(b)}
-	for _, s := range []keyspace.ConsumerDeliveryState{keyspace.StateDelivering, keyspace.StateRetryWaiting, keyspace.StateDeferred} {
+	for _, s := range []consumerkey.ConsumerDeliveryState{consumerkey.StateDelivering, consumerkey.StateRetryWaiting, consumerkey.StateDeferred} {
 		kinds = append(kinds, stateKind(b, s))
 	}
 	for _, k := range kinds {
@@ -426,7 +428,7 @@ func (r *streamRun) cdel(key []byte) { r.kv.delConflict(key) }
 // putMeta writes the state of c on the shard.
 func (r *streamRun) putMeta(c *runConsumer) {
 	c.metaHas = true
-	r.cput(keyspace.ConsumerShardMetaKey(c.id), keyspace.EncodeConsumerShardMeta(c.meta))
+	r.cput(consumerkey.ConsumerShardMetaKey(c.id), consumerkey.EncodeConsumerShardMeta(c.meta))
 }
 
 // putCStats writes the counts of t, a tenant of c, or deletes them when t
@@ -438,12 +440,12 @@ func (r *streamRun) putCStats(c *runConsumer, t *runCTenant) {
 	c.touched[string(t.part)] = true
 	st := t.stats
 	if st.PendingCount() == 0 && st.InProcess() == 0 && st.DLQCount == 0 && st.HeldCount == 0 && st.SeekEpoch == 0 && st.InStreamRedrivenBytes == 0 {
-		t.has, t.stats = false, keyspace.ConsumerTenantStats{}
+		t.has, t.stats = false, consumerkey.ConsumerTenantStats{}
 		r.cdel(t.statsKey)
 		return
 	}
 	t.has = true
-	r.cput(t.statsKey, keyspace.EncodeConsumerTenantStats(st))
+	r.cput(t.statsKey, consumerkey.EncodeConsumerTenantStats(st))
 }
 
 // ensureMeta writes the state of c on the shard when it has none: the place
@@ -453,7 +455,7 @@ func (r *streamRun) ensureMeta(c *runConsumer) {
 	if c.metaHas {
 		return
 	}
-	m := keyspace.ConsumerShardMeta{}
+	m := consumerkey.ConsumerShardMeta{}
 	switch {
 	case c.queue:
 		m.StartVisibleAt, m.BackfillDone = math.MinInt64, true
@@ -475,12 +477,12 @@ func (c *runConsumer) takes(visibleAt ids.EpochMicros) bool {
 
 // consumerEvent returns what the state of a Consumer keeps of the visible
 // event of the key by visible_at key with the value v.
-func consumerEvent(key []byte, v keyspace.StreamByVisibleAtValue) (keyspace.ConsumerEvent, error) {
-	_, _, visibleAt, seq, err := keyspace.DecodeStreamByVisibleAtKey(key)
+func consumerEvent(key []byte, v streamkey.StreamByVisibleAtValue) (consumerkey.ConsumerEvent, error) {
+	_, _, visibleAt, seq, err := streamkey.DecodeStreamByVisibleAtKey(key)
 	if err != nil {
-		return keyspace.ConsumerEvent{}, err
+		return consumerkey.ConsumerEvent{}, err
 	}
-	return keyspace.ConsumerEvent{
+	return consumerkey.ConsumerEvent{
 		StreamEventRef: v.StreamEventRef, Seq: seq, EmittedAt: v.EmittedAt, VisibleAt: visibleAt,
 		OrderingKey: v.OrderingKey,
 	}, nil
@@ -488,7 +490,7 @@ func consumerEvent(key []byte, v keyspace.StreamByVisibleAtValue) (keyspace.Cons
 
 // notePlace records in the counts st that an event of the tenant got the
 // place pos.
-func notePlace(st *keyspace.ConsumerTenantStats, pos keyspace.ConsumerQueuePos) {
+func notePlace(st *consumerkey.ConsumerTenantStats, pos consumerkey.ConsumerQueuePos) {
 	switch {
 	case pos.QueuedAt > st.LastQueuedAt:
 		st.LastQueuedAt, st.NextEnqueueSeq = pos.QueuedAt, pos.EnqueueSeq+1
@@ -500,21 +502,21 @@ func notePlace(st *keyspace.ConsumerTenantStats, pos keyspace.ConsumerQueuePos) 
 // addPending makes the event ev of t, a tenant of c, that became visible
 // wait for a delivery in the band in the Stream, at its place by visible_at
 // and seq.
-func (r *streamRun) addPending(c *runConsumer, t *runCTenant, id [16]byte, ev keyspace.ConsumerEvent) bool {
-	pos := keyspace.VisibleQueuePos(ev)
+func (r *streamRun) addPending(c *runConsumer, t *runCTenant, id [16]byte, ev consumerkey.ConsumerEvent) bool {
+	pos := consumerkey.VisibleQueuePos(ev)
 	notePlace(&t.stats, pos)
-	return r.queue(c, t, keyspace.BandInStream, id, pos, keyspace.ConsumerPending{Event: ev})
+	return r.queue(c, t, consumerkey.BandInStream, id, pos, consumerkey.ConsumerPending{Event: ev})
 }
 
 // queue makes the event id of t, a tenant of c, with the record p wait for
 // a delivery in the band b at the place pos.
-func (r *streamRun) queue(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand, id [16]byte, pos keyspace.ConsumerQueuePos, p keyspace.ConsumerPending) bool {
-	key, err := keyspace.ConsumerPendingKey(c.id, t.tenant, b, pos, id)
+func (r *streamRun) queue(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, pos consumerkey.ConsumerQueuePos, p consumerkey.ConsumerPending) bool {
+	key, err := consumerkey.ConsumerPendingKey(c.id, t.tenant, b, pos, id)
 	if err != nil {
 		r.err = err
 		return false
 	}
-	value := keyspace.EncodeConsumerPending(p)
+	value := consumerkey.EncodeConsumerPending(p)
 	r.cput(key, value)
 	t.pending(b).Insert(key, value)
 	if !r.putUnsettled(c, t, b, id, p.Event, pos) {
@@ -537,7 +539,7 @@ func (r *streamRun) queue(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand
 // of the tenant starts again before it when its cursor is after it.
 func (r *streamRun) noteInserted(c *runConsumer, t *runCTenant, key []byte) {
 	part := string(t.part)
-	at := t.atBand(keyspace.BandInStream, key)
+	at := t.atBand(consumerkey.BandInStream, key)
 	if low, ok := c.inserted[part]; !ok || bytes.Compare(at, low) < 0 {
 		c.inserted[part] = at
 	}
@@ -549,29 +551,29 @@ func (r *streamRun) noteInserted(c *runConsumer, t *runCTenant, key []byte) {
 // putUnsettled writes the keys of the event ev of t, a tenant of c, with the
 // event ID id and the place pos, among the events of the band b that are not
 // settled: by sequence number, and by ordering key when it has one.
-func (r *streamRun) putUnsettled(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand, id [16]byte, ev keyspace.ConsumerEvent, pos keyspace.ConsumerQueuePos) bool {
-	key, err := keyspace.ConsumerUnsettledKey(c.id, t.tenant, b, ev.Seq)
+func (r *streamRun) putUnsettled(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, ev consumerkey.ConsumerEvent, pos consumerkey.ConsumerQueuePos) bool {
+	key, err := consumerkey.ConsumerUnsettledKey(c.id, t.tenant, b, ev.Seq)
 	if err != nil {
 		r.err = err
 		return false
 	}
-	value := keyspace.EncodeConsumerUnsettled(keyspace.ConsumerUnsettled{EventID: id, Pos: ev.Pos, Place: pos})
+	value := consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: id, Pos: ev.Pos, Place: pos})
 	r.cput(key, value)
 	t.unsettled(b).Insert(key, value)
 	if orderingKey, ok := ev.OrderingKey.Get(); ok {
-		ord, err := keyspace.ConsumerUnsettledByOrdKey(c.id, t.tenant, b, orderingKey, ev.Seq)
+		ord, err := consumerkey.ConsumerUnsettledByOrdKey(c.id, t.tenant, b, orderingKey, ev.Seq)
 		if err != nil {
 			r.err = err
 			return false
 		}
-		r.cput(ord, keyspace.EncodeStreamEventIDValue(id))
+		r.cput(ord, streamkey.EncodeStreamEventIDValue(id))
 	}
 	return true
 }
 
 // dropUnsettled deletes the keys that putUnsettled wrote for the event ev.
-func (r *streamRun) dropUnsettled(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand, ev keyspace.ConsumerEvent) bool {
-	key, err := keyspace.ConsumerUnsettledKey(c.id, t.tenant, b, ev.Seq)
+func (r *streamRun) dropUnsettled(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, ev consumerkey.ConsumerEvent) bool {
+	key, err := consumerkey.ConsumerUnsettledKey(c.id, t.tenant, b, ev.Seq)
 	if err != nil {
 		r.err = err
 		return false
@@ -579,7 +581,7 @@ func (r *streamRun) dropUnsettled(c *runConsumer, t *runCTenant, b keyspace.Cons
 	r.cdel(key)
 	t.unsettled(b).Remove(key)
 	if orderingKey, ok := ev.OrderingKey.Get(); ok {
-		ord, err := keyspace.ConsumerUnsettledByOrdKey(c.id, t.tenant, b, orderingKey, ev.Seq)
+		ord, err := consumerkey.ConsumerUnsettledByOrdKey(c.id, t.tenant, b, orderingKey, ev.Seq)
 		if err != nil {
 			r.err = err
 			return false
@@ -592,7 +594,7 @@ func (r *streamRun) dropUnsettled(c *runConsumer, t *runCTenant, b keyspace.Cons
 // removePending deletes the key key of an event ev of t, a tenant of c,
 // that waits for a delivery in the band b and joined the queue at queuedAt.
 // The event stays among the events that are not settled when keep is true.
-func (r *streamRun) removePending(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand, key []byte, queuedAt ids.EpochMicros, ev keyspace.ConsumerEvent, keep bool) bool {
+func (r *streamRun) removePending(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, key []byte, queuedAt ids.EpochMicros, ev consumerkey.ConsumerEvent, keep bool) bool {
 	n := t.stats.Band(b)
 	if n.PendingCount == 0 {
 		r.err = fmt.Errorf("consumer %d deletes an event that waits for a delivery of a tenant with none", c.id)
@@ -615,7 +617,7 @@ func (r *streamRun) removePending(c *runConsumer, t *runCTenant, b keyspace.Cons
 			r.err = fmt.Errorf("consumer %d has a tenant with %d events that wait for a delivery and no such key", c.id, n.PendingCount)
 			return false
 		}
-		_, _, _, pos, _, err := keyspace.DecodeConsumerPendingKey(kv.Key)
+		_, _, _, pos, _, err := consumerkey.DecodeConsumerPendingKey(kv.Key)
 		if err != nil {
 			r.err = err
 			return false
@@ -629,7 +631,7 @@ func (r *streamRun) removePending(c *runConsumer, t *runCTenant, b keyspace.Cons
 // activeOf returns the record of the event id of t, a tenant of c, in
 // process, with its band. found is false when it has none, and ok is false
 // when the run does not have it.
-func (r *streamRun) activeOf(c *runConsumer, t *runCTenant, id [16]byte) (f keyspace.ConsumerInflight, b keyspace.ConsumerBand, found, ok bool) {
+func (r *streamRun) activeOf(c *runConsumer, t *runCTenant, id [16]byte) (f consumerkey.ConsumerInflight, b consumerkey.ConsumerBand, found, ok bool) {
 	for _, b := range bands {
 		f, found, ok := r.activeIn(c, t, b, id)
 		if !ok || found {
@@ -641,8 +643,8 @@ func (r *streamRun) activeOf(c *runConsumer, t *runCTenant, id [16]byte) (f keys
 
 // activeIn returns the record of the event id of t, a tenant of c, in
 // process in the band b.
-func (r *streamRun) activeIn(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand, id [16]byte) (f keyspace.ConsumerInflight, found, ok bool) {
-	key, err := keyspace.ConsumerActiveKey(c.id, t.tenant, b, id)
+func (r *streamRun) activeIn(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte) (f consumerkey.ConsumerInflight, found, ok bool) {
+	key, err := consumerkey.ConsumerActiveKey(c.id, t.tenant, b, id)
 	if err != nil {
 		r.err = err
 		return f, false, false
@@ -651,7 +653,7 @@ func (r *streamRun) activeIn(c *runConsumer, t *runCTenant, b keyspace.ConsumerB
 	if !ok || !found {
 		return f, false, ok
 	}
-	if f, err = keyspace.DecodeConsumerInflight(v); err != nil {
+	if f, err = consumerkey.DecodeConsumerInflight(v); err != nil {
 		r.err = fmt.Errorf("consumer %d: %w", c.id, err)
 		return f, false, false
 	}
@@ -659,12 +661,12 @@ func (r *streamRun) activeIn(c *runConsumer, t *runCTenant, b keyspace.ConsumerB
 }
 
 // waiting reports whether the event of f waits for its next delivery.
-func waiting(f keyspace.ConsumerInflight) bool { return !f.Delivering() }
+func waiting(f consumerkey.ConsumerInflight) bool { return !f.Delivering() }
 
 // stateKey returns the key of the event id of t, a tenant of c, with the
 // record f in the band b by state.
-func (r *streamRun) stateKey(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand, f keyspace.ConsumerInflight) []byte {
-	key, err := keyspace.ConsumerStateDueKey(c.id, t.tenant, b, f.State, f.DueAt, f.Event.Seq)
+func (r *streamRun) stateKey(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, f consumerkey.ConsumerInflight) []byte {
+	key, err := consumerkey.ConsumerStateDueKey(c.id, t.tenant, b, f.State, f.DueAt, f.Event.Seq)
 	if err != nil {
 		r.err = err
 		return nil
@@ -676,8 +678,8 @@ func (r *streamRun) stateKey(c *runConsumer, t *runCTenant, b keyspace.ConsumerB
 // process in the band b, in place of the record old, or as a new record
 // when old is nil, with its key by state, and counts it. It writes the
 // counts of t when they changed.
-func (r *streamRun) putActive(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand, id [16]byte, f keyspace.ConsumerInflight, old *keyspace.ConsumerInflight) bool {
-	key, err := keyspace.ConsumerActiveKey(c.id, t.tenant, b, id)
+func (r *streamRun) putActive(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, f consumerkey.ConsumerInflight, old *consumerkey.ConsumerInflight) bool {
+	key, err := consumerkey.ConsumerActiveKey(c.id, t.tenant, b, id)
 	if err != nil {
 		r.err = err
 		return false
@@ -698,11 +700,11 @@ func (r *streamRun) putActive(c *runConsumer, t *runCTenant, b keyspace.Consumer
 		if newKey == nil {
 			return false
 		}
-		ref := keyspace.EncodeConsumerUnsettled(keyspace.ConsumerUnsettled{EventID: id, Pos: f.Event.Pos, Place: f.Place})
+		ref := consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: id, Pos: f.Event.Pos, Place: f.Place})
 		r.cput(newKey, ref)
 		t.state(b, f.State).Insert(newKey, ref)
 	}
-	value := keyspace.EncodeConsumerInflight(f)
+	value := consumerkey.EncodeConsumerInflight(f)
 	r.cput(key, value)
 	if old != nil {
 		t.active(b).Remove(key)
@@ -764,13 +766,13 @@ func (r *streamRun) putActive(c *runConsumer, t *runCTenant, b keyspace.Consumer
 // removeActive deletes the record f of the event id of t, a tenant of c, in
 // process in the band b: its key by state, the ordering key that it holds,
 // and its keys among the events that are not settled.
-func (r *streamRun) removeActive(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand, id [16]byte, f keyspace.ConsumerInflight) bool {
+func (r *streamRun) removeActive(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, f consumerkey.ConsumerInflight) bool {
 	n := t.stats.Band(b)
 	if n.Of(f.State) == 0 || c.meta.ShardInProcessCount == 0 || (f.Delivering() && c.meta.ShardDeliveringCount == 0) {
 		r.err = fmt.Errorf("consumer %d deletes an event in process, and its counts hold none", c.id)
 		return false
 	}
-	key, err := keyspace.ConsumerActiveKey(c.id, t.tenant, b, id)
+	key, err := consumerkey.ConsumerActiveKey(c.id, t.tenant, b, id)
 	if err != nil {
 		r.err = err
 		return false
@@ -809,7 +811,7 @@ func (r *streamRun) removeActive(c *runConsumer, t *runCTenant, b keyspace.Consu
 
 // releaseKey releases the ordering key of the event ev of t, a tenant of
 // c, with the event ID id in the band b, when the event holds it.
-func (r *streamRun) releaseKey(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand, id [16]byte, ev keyspace.ConsumerEvent) bool {
+func (r *streamRun) releaseKey(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, ev consumerkey.ConsumerEvent) bool {
 	orderingKey, ok := ev.OrderingKey.Get()
 	if !ok {
 		return true
@@ -889,7 +891,7 @@ func (r *streamRun) moveWait(c *runConsumer, t *runCTenant, had, has bool, at id
 // dropWait deletes the key of t, a tenant of c with waiting events, among
 // the earliest waiting events.
 func (r *streamRun) dropWait(c *runConsumer, t *runCTenant) bool {
-	key, err := keyspace.ConsumerWaitDueKey(c.id, t.stats.WaitDueAt, t.tenant)
+	key, err := consumerkey.ConsumerWaitDueKey(c.id, t.stats.WaitDueAt, t.tenant)
 	if err != nil {
 		r.err = err
 		return false
@@ -902,7 +904,7 @@ func (r *streamRun) dropWait(c *runConsumer, t *runCTenant) bool {
 // putWait writes the key of t, a tenant of c with waiting events, among the
 // earliest waiting events, at the time of its earliest waiting event.
 func (r *streamRun) putWait(c *runConsumer, t *runCTenant) bool {
-	key, err := keyspace.ConsumerWaitDueKey(c.id, t.stats.WaitDueAt, t.tenant)
+	key, err := consumerkey.ConsumerWaitDueKey(c.id, t.stats.WaitDueAt, t.tenant)
 	if err != nil {
 		r.err = err
 		return false
@@ -929,7 +931,7 @@ func (r *streamRun) earliestWait(c *runConsumer, t *runCTenant) (ids.EpochMicros
 				r.err = fmt.Errorf("consumer %d has a tenant with waiting events and no key of them by state", c.id)
 				return 0, false
 			}
-			_, _, _, _, due, _, err := keyspace.DecodeConsumerStateDueKey(kv.Key)
+			_, _, _, _, due, _, err := consumerkey.DecodeConsumerStateDueKey(kv.Key)
 			if err != nil {
 				r.err = err
 				return 0, false
@@ -946,8 +948,8 @@ func (r *streamRun) earliestWait(c *runConsumer, t *runCTenant) (ids.EpochMicros
 
 // lockOf returns the key of the ordering key orderingKey of t, a tenant of
 // c, in the band b.
-func (r *streamRun) lockOf(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand, orderingKey string) []byte {
-	key, err := keyspace.ConsumerOrderingKey(c.id, t.tenant, b, orderingKey)
+func (r *streamRun) lockOf(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, orderingKey string) []byte {
+	key, err := consumerkey.ConsumerOrderingKey(c.id, t.tenant, b, orderingKey)
 	if err != nil {
 		r.err = err
 		return nil
@@ -978,7 +980,7 @@ func (r *streamRun) locked(c *runConsumer, t *runCTenant, orderingKey string) (h
 // the Queue: it was settled or moved to the DLQ. Its bytes no longer count
 // in the size limits of the Queue, and its position is deleted when
 // deletePos is true.
-func (r *streamRun) queueLeave(c *runConsumer, t *runCTenant, ev keyspace.ConsumerEvent, deletePos bool) bool {
+func (r *streamRun) queueLeave(c *runConsumer, t *runCTenant, ev consumerkey.ConsumerEvent, deletePos bool) bool {
 	s := c.s
 	if !r.shardStats(s) {
 		return false
@@ -1010,7 +1012,7 @@ func (r *streamRun) queueLeave(c *runConsumer, t *runCTenant, ev keyspace.Consum
 // queueEnter records that the event ev of t, a tenant of the Queue c, came
 // back to the Queue from its DLQ: its bytes count in the size limits of the
 // Queue again, and the Queue holds its position.
-func (r *streamRun) queueEnter(c *runConsumer, t *runCTenant, ev keyspace.ConsumerEvent) bool {
+func (r *streamRun) queueEnter(c *runConsumer, t *runCTenant, ev consumerkey.ConsumerEvent) bool {
 	s := c.s
 	if !r.shardStats(s) {
 		return false
@@ -1128,7 +1130,7 @@ func (r *streamRun) backfill(op commitrequest.ConsumerBackfill) {
 		return
 	}
 	s := c.s
-	group := keyspace.StreamEventGroupSpan(s.id)
+	group := streamkey.StreamEventGroupSpan(s.id)
 	pos := c.sched.backfill
 	if pos == nil {
 		pos = group.Start
@@ -1149,12 +1151,12 @@ func (r *streamRun) backfill(op commitrequest.ConsumerBackfill) {
 		if !found {
 			break
 		}
-		_, tenant, _, err := keyspace.DecodeStreamEventPrefix(kv.Key)
+		_, tenant, _, err := streamkey.DecodeStreamEventPrefix(kv.Key)
 		if err != nil {
 			r.err = err
 			return
 		}
-		scope, err := keyspace.StreamEventSpan(s.id, tenant.Scope())
+		scope, err := streamkey.StreamEventSpan(s.id, tenant.Scope())
 		if err != nil {
 			r.err = err
 			return
@@ -1200,7 +1202,7 @@ func (r *streamRun) backfill(op commitrequest.ConsumerBackfill) {
 	r.putMeta(c)
 	c.backfill, c.backfilled = nil, true
 	c.notify = true
-	w := kvcache.NewWindow(keyspace.ConsumerSeekSpan(c.id))
+	w := kvcache.NewWindow(consumerkey.ConsumerSeekSpan(c.id))
 	r.kv.loads.wantLoose(w.Span(), 1)
 	_, found, ok := r.kv.first(w)
 	r.more = r.more || (ok && found)
@@ -1213,20 +1215,20 @@ func (r *streamRun) backfill(op commitrequest.ConsumerBackfill) {
 // stops within entries, or nil when it took them all.
 func (r *streamRun) backfillEntries(c *runConsumer, s *runStream, t *runTenant, entries []commitrequest.KeyValue, limit int) (n int, next []byte, ok bool) {
 	type candidate struct {
-		ev keyspace.ConsumerEvent
+		ev consumerkey.ConsumerEvent
 		id [16]byte
 	}
 	var cands []candidate
 	missing := false
 	for _, e := range entries {
 		r.con.scanned++
-		_, _, visibleAt, _, err := keyspace.DecodeStreamByVisibleAtKey(e.Key)
+		_, _, visibleAt, _, err := streamkey.DecodeStreamByVisibleAtKey(e.Key)
 		if err != nil {
 			r.err = err
 			return 0, nil, false
 		}
 		key, value := e.Key, e.Value
-		v, err := keyspace.DecodeStreamByVisibleAtValue(value)
+		v, err := streamkey.DecodeStreamByVisibleAtValue(value)
 		if err != nil {
 			r.err = err
 			return 0, nil, false
@@ -1244,7 +1246,7 @@ func (r *streamRun) backfillEntries(c *runConsumer, s *runStream, t *runTenant, 
 			missing = true
 			continue
 		}
-		pkey, err := keyspace.ConsumerPendingKey(c.id, ct.tenant, keyspace.BandInStream, keyspace.VisibleQueuePos(ev), v.EventID)
+		pkey, err := consumerkey.ConsumerPendingKey(c.id, ct.tenant, consumerkey.BandInStream, consumerkey.VisibleQueuePos(ev), v.EventID)
 		if err != nil {
 			r.err = err
 			return 0, nil, false
@@ -1268,7 +1270,7 @@ func (r *streamRun) backfillEntries(c *runConsumer, s *runStream, t *runTenant, 
 	}
 	for i, x := range cands {
 		if i == limit {
-			key, err := keyspace.StreamByVisibleAtKey(s.id, t.tenant, x.ev.VisibleAt, x.ev.Seq)
+			key, err := streamkey.StreamByVisibleAtKey(s.id, t.tenant, x.ev.VisibleAt, x.ev.Seq)
 			if err != nil {
 				r.err = err
 				return 0, nil, false
@@ -1295,7 +1297,7 @@ func (r *streamRun) detach(id ids.ObjectID) (done bool) {
 	if !ok || c == nil {
 		return c == nil && ok
 	}
-	group := keyspace.ConsumerStateGroupSpan(id)
+	group := consumerkey.ConsumerStateGroupSpan(id)
 	pos := group.Start
 	changes := 0
 	for {

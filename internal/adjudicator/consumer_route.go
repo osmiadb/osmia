@@ -5,13 +5,14 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 )
 
 // routeVisible gives the event that became visible, of t, a tenant of s, to
 // each Consumer of s that takes it (takesVisible): it waits for a delivery
 // by each. The event has the key key by visible_at and the value v.
-func (r *streamRun) routeVisible(s *runStream, t *runTenant, key []byte, v keyspace.StreamByVisibleAtValue) bool {
+func (r *streamRun) routeVisible(s *runStream, t *runTenant, key []byte, v streamkey.StreamByVisibleAtValue) bool {
 	consumers, found := r.con.set.Stream(s.id)
 	if !found {
 		return true
@@ -45,7 +46,7 @@ func (r *streamRun) routeVisible(s *runStream, t *runTenant, key []byte, v keysp
 // event ID id, that became visible wait for a delivery by the Queue, and
 // counts its bytes in the size limits of the Queue. The Stream of a Queue
 // has no key of a visible event.
-func (r *streamRun) routeQueue(s *runStream, t *runTenant, id [16]byte, ev keyspace.ConsumerEvent) bool {
+func (r *streamRun) routeQueue(s *runStream, t *runTenant, id [16]byte, ev consumerkey.ConsumerEvent) bool {
 	c, ok := r.consumerOf(s.id, s.id)
 	if !ok {
 		return false
@@ -75,7 +76,7 @@ func (r *streamRun) routeQueue(s *runStream, t *runTenant, id [16]byte, ev keysp
 // that came back from the DLQ moves to the band out of the Stream instead,
 // with its state. held is true when a Consumer still holds the position of
 // the event: in its DLQ, or in its band out of the Stream.
-func (r *streamRun) purgeConsumers(s *runStream, t *runTenant, key []byte, v keyspace.StreamByVisibleAtValue) (held, ok bool) {
+func (r *streamRun) purgeConsumers(s *runStream, t *runTenant, key []byte, v streamkey.StreamByVisibleAtValue) (held, ok bool) {
 	consumers, found := r.con.set.Stream(s.id)
 	if !found {
 		return false, true
@@ -124,8 +125,8 @@ func (r *streamRun) purgeConsumers(s *runStream, t *runTenant, key []byte, v key
 // key of its place by visible_at and seq, so the event alone gives it. An
 // event that came back from the DLQ has the key of the position of the
 // event among the events that came back while the Stream has them.
-func (r *streamRun) dropEventState(c *runConsumer, t *runCTenant, id [16]byte, ev keyspace.ConsumerEvent) (dropped, held, ok bool) {
-	marker, err := keyspace.ConsumerRedrivePosKey(c.id, t.tenant, ev.Pos)
+func (r *streamRun) dropEventState(c *runConsumer, t *runCTenant, id [16]byte, ev consumerkey.ConsumerEvent) (dropped, held, ok bool) {
+	marker, err := consumerkey.ConsumerRedrivePosKey(c.id, t.tenant, ev.Pos)
 	if err != nil {
 		r.err = err
 		return false, false, false
@@ -137,8 +138,8 @@ func (r *streamRun) dropEventState(c *runConsumer, t *runCTenant, id [16]byte, e
 	if redriven {
 		return false, true, r.migrate(c, t, id, ev, marker)
 	}
-	in := keyspace.BandInStream
-	pkey, err := keyspace.ConsumerPendingKey(c.id, t.tenant, in, keyspace.VisibleQueuePos(ev), id)
+	in := consumerkey.BandInStream
+	pkey, err := consumerkey.ConsumerPendingKey(c.id, t.tenant, in, consumerkey.VisibleQueuePos(ev), id)
 	if err != nil {
 		r.err = err
 		return false, false, false
@@ -182,9 +183,9 @@ func (r *streamRun) dropEventState(c *runConsumer, t *runCTenant, id [16]byte, e
 // from the DLQ while the Stream had them to the band out of the Stream, so
 // the bytes that the limits of the DLQ of c count stay. marker is the key of its position among the events that
 // came back from the DLQ while the Stream has them.
-func (r *streamRun) migrate(c *runConsumer, t *runCTenant, id [16]byte, ev keyspace.ConsumerEvent, marker []byte) bool {
-	in, out := keyspace.BandInStream, keyspace.BandOutOfStream
-	ukey, err := keyspace.ConsumerUnsettledKey(c.id, t.tenant, in, ev.Seq)
+func (r *streamRun) migrate(c *runConsumer, t *runCTenant, id [16]byte, ev consumerkey.ConsumerEvent, marker []byte) bool {
+	in, out := consumerkey.BandInStream, consumerkey.BandOutOfStream
+	ukey, err := consumerkey.ConsumerUnsettledKey(c.id, t.tenant, in, ev.Seq)
 	if err != nil {
 		r.err = err
 		return false
@@ -197,12 +198,12 @@ func (r *streamRun) migrate(c *runConsumer, t *runCTenant, id [16]byte, ev keysp
 		r.err = fmt.Errorf("consumer %d has an event that came back from the DLQ and is not among its events that are not settled", c.id)
 		return false
 	}
-	u, err := keyspace.DecodeConsumerUnsettled(uv)
+	u, err := consumerkey.DecodeConsumerUnsettled(uv)
 	if err != nil {
 		r.err = fmt.Errorf("consumer %d: %w", c.id, err)
 		return false
 	}
-	pkey, err := keyspace.ConsumerPendingKey(c.id, t.tenant, in, u.Place, id)
+	pkey, err := consumerkey.ConsumerPendingKey(c.id, t.tenant, in, u.Place, id)
 	if err != nil {
 		r.err = err
 		return false
@@ -212,7 +213,7 @@ func (r *streamRun) migrate(c *runConsumer, t *runCTenant, id [16]byte, ev keysp
 		return false
 	}
 	if found {
-		p, err := keyspace.DecodeConsumerPending(pv)
+		p, err := consumerkey.DecodeConsumerPending(pv)
 		if err != nil {
 			r.err = fmt.Errorf("consumer %d: %w", c.id, err)
 			return false
@@ -250,12 +251,12 @@ func (r *streamRun) migrate(c *runConsumer, t *runCTenant, id [16]byte, ev keysp
 			if lock == nil {
 				return false
 			}
-			r.cput(lock, keyspace.EncodeStreamEventIDValue(id))
+			r.cput(lock, streamkey.EncodeStreamEventIDValue(id))
 			t.stats.OutOfStream.BlockedKeyCount++
 		}
 	}
 	r.cdel(marker)
-	if !r.hold(c, t, keyspace.HeldByOutOfStream, ev.Pos) {
+	if !r.hold(c, t, consumerkey.HeldByOutOfStream, ev.Pos) {
 		return false
 	}
 	size := uint64(ev.Size)
@@ -302,7 +303,7 @@ func (r *streamRun) truncateConsumers(s *runStream, t *runTenant) bool {
 func (r *streamRun) deleteCTenant(c *runConsumer, t *runCTenant) bool {
 	st := t.stats
 	if t.has {
-		delivering := st.Of(keyspace.StateDelivering)
+		delivering := st.Of(consumerkey.StateDelivering)
 		if c.meta.ShardDeliveringCount < delivering || c.meta.ShardInProcessCount < st.InProcess() || c.meta.ShardDLQCount < st.DLQCount ||
 			c.meta.ShardDLQBytes < st.DLQBytes || c.meta.ShardOutOfStreamBytes < st.OutOfStreamBytes || c.meta.ShardInStreamRedrivenBytes < st.InStreamRedrivenBytes {
 			r.err = fmt.Errorf("consumer %d has fewer events on the shard than a tenant has", c.id)
@@ -316,7 +317,7 @@ func (r *streamRun) deleteCTenant(c *runConsumer, t *runCTenant) bool {
 		c.meta.ShardInStreamRedrivenBytes -= st.InStreamRedrivenBytes
 		r.putMeta(c)
 		if st.DLQCount > 0 {
-			age, err := keyspace.ConsumerDLQAgeKey(c.id, st.OldestDLQAt, t.tenant)
+			age, err := consumerkey.ConsumerDLQAgeKey(c.id, st.OldestDLQAt, t.tenant)
 			if err != nil {
 				r.err = err
 				return false
@@ -328,7 +329,7 @@ func (r *streamRun) deleteCTenant(c *runConsumer, t *runCTenant) bool {
 			return false
 		}
 		if st.HeldCount > 0 {
-			r.cdel(keyspace.StreamShardMinPosKey(c.s.id, st.MinHeldPos, keyspace.StreamOwnerConsumer(c.id)))
+			r.cdel(streamkey.StreamShardMinPosKey(c.s.id, st.MinHeldPos, streamkey.StreamOwnerConsumer(c.id)))
 		}
 		if st.SeekBackfill.IsSome() && !r.delSeekKey(c, t) {
 			return false
@@ -339,7 +340,7 @@ func (r *streamRun) deleteCTenant(c *runConsumer, t *runCTenant) bool {
 		t.window(k).Truncate()
 		t.scans[k] = nil
 	}
-	t.has, t.stats = false, keyspace.ConsumerTenantStats{}
+	t.has, t.stats = false, consumerkey.ConsumerTenantStats{}
 	r.kv.clearRange(span)
 	part := string(t.part)
 	c.truncated[part], c.skips[part], c.touched[part], c.notify = true, nil, true, true

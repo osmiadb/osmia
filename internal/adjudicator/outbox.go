@@ -13,6 +13,8 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -109,12 +111,12 @@ func checkOutboxOp(op commitrequest.StreamOp) error {
 		if id, ok := t.ID(); ok && id == "" {
 			return errors.New("has an empty tenant ID")
 		}
-		if _, err := keyspace.OutboxMetaPrefix(t); err != nil {
+		if _, err := outboxkey.OutboxMetaPrefix(t); err != nil {
 			return err
 		}
 		return nil
 	}
-	checkGroup := func(g keyspace.OutboxGroup) error {
+	checkGroup := func(g outboxkey.OutboxGroup) error {
 		if g.Target == 0 {
 			return errors.New("names the target 0, which is no Stream or Queue")
 		}
@@ -135,7 +137,7 @@ func checkOutboxOp(op commitrequest.StreamOp) error {
 		switch {
 		case op.Target == 0:
 			return errors.New("names the target 0, which is no Stream or Queue")
-		case op.TargetKind != keyspace.OutboxTargetStream && op.TargetKind != keyspace.OutboxTargetQueue:
+		case op.TargetKind != outboxkey.OutboxTargetStream && op.TargetKind != outboxkey.OutboxTargetQueue:
 			return fmt.Errorf("has the kind of target %d, which has no meaning", op.TargetKind)
 		case p.EmittedAtMicros != 0 || p.OriginShardID != "":
 			return errors.New("has an event with a commit time or a shard, which the commit gives")
@@ -177,7 +179,7 @@ func checkOutboxOp(op commitrequest.StreamOp) error {
 		}
 		// An event removed twice would leave the counts of its group short
 		// of the events that the group still holds.
-		seen := make(map[keyspace.OutboxPos]bool, len(op.Events))
+		seen := make(map[outboxkey.OutboxPos]bool, len(op.Events))
 		for i, e := range op.Events {
 			if seen[e.Pos] {
 				return fmt.Errorf("has the event %d at the position of an event before it", i)
@@ -221,51 +223,51 @@ func checkOutboxOp(op commitrequest.StreamOp) error {
 
 // outboxEventSize returns the size of the event p that the limits of the
 // outbox count.
-func outboxEventSize(p keyspace.OutboxPayload) uint64 { return commitrequest.OutboxEventSize(p) }
+func outboxEventSize(p outboxkey.OutboxPayload) uint64 { return commitrequest.OutboxEventSize(p) }
 
 // wantOutbox adds to l what the outbox operation op reads first.
 func wantOutbox(l *streamLoads, op commitrequest.StreamOp) {
 	switch op := op.(type) {
 	case commitrequest.OutboxDeliver:
 		s, lim := op.Group.Target, op.Limits
-		l.wantPoint(keyspace.StreamShardStatsKey(s))
-		l.wantPoint(keyspace.StreamEndKey(s))
-		if key, err := keyspace.StreamTenantStatsKey(s, op.Group.Dst); err == nil {
+		l.wantPoint(streamkey.StreamShardStatsKey(s))
+		l.wantPoint(streamkey.StreamEndKey(s))
+		if key, err := streamkey.StreamTenantStatsKey(s, op.Group.Dst); err == nil {
 			l.wantPoint(key)
 		}
 		if lim.MaxAge.IsSome() || (lim.DropOldest && lim.MaxSize.IsSome()) {
-			l.wantWindow(keyspace.StreamShardAgeSpan(s), streamWindow)
+			l.wantWindow(streamkey.StreamShardAgeSpan(s), streamWindow)
 		}
 		for _, e := range op.Events {
-			if key, err := keyspace.InboxDedupEventKey(op.Group.Dst, e.Event.EventID); err == nil {
+			if key, err := outboxkey.InboxDedupEventKey(op.Group.Dst, e.Event.EventID); err == nil {
 				l.wantPoint(key)
 			}
 		}
 	case commitrequest.OutboxAck:
 		g := op.Group
-		if key, err := keyspace.OutboxGroupKey(g); err == nil {
+		if key, err := outboxkey.OutboxGroupKey(g); err == nil {
 			l.wantPoint(key)
 		}
 		for _, e := range op.Events {
-			if key, err := keyspace.OutboxEntryKey(g, e.Pos); err == nil {
+			if key, err := outboxkey.OutboxEntryKey(g, e.Pos); err == nil {
 				l.wantPoint(key)
 			}
 		}
-		if span, err := keyspace.OutboxEntrySpan(g); err == nil {
+		if span, err := outboxkey.OutboxEntrySpan(g); err == nil {
 			l.wantLoose(span, len(op.Events)+1)
 		}
 	case commitrequest.OutboxRetireDedup:
 		for _, id := range op.EventIDs {
-			if key, err := keyspace.InboxDedupEventKey(op.Dst, id); err == nil {
+			if key, err := outboxkey.InboxDedupEventKey(op.Dst, id); err == nil {
 				l.wantPoint(key)
 			}
 		}
 	case commitrequest.TenantPurge:
 		tn := keyspace.ForTenant(op.TenantTypeID, op.Tenant)
-		if key, err := keyspace.OutboxSenderStatsKey(tn); err == nil {
+		if key, err := outboxkey.OutboxSenderStatsKey(tn); err == nil {
 			l.wantPoint(key)
 		}
-		l.wantPoint(keyspace.OutboxShardStatsKey())
+		l.wantPoint(outboxkey.OutboxShardStatsKey())
 	}
 }
 
@@ -281,15 +283,15 @@ func (r *streamRun) obLookup(key []byte, err error) (value []byte, found, ok boo
 
 // obStats returns the counts of the key key, which are zero when the key
 // does not exist. ok is false when the run does not have the key.
-func (r *streamRun) obStats(key []byte) (keyspace.OutboxStats, bool) {
+func (r *streamRun) obStats(key []byte) (outboxkey.OutboxStats, bool) {
 	v, found, ok := r.kv.lookup(key)
 	if !ok || !found {
-		return keyspace.OutboxStats{}, ok
+		return outboxkey.OutboxStats{}, ok
 	}
-	s, err := keyspace.DecodeOutboxStats(v)
+	s, err := outboxkey.DecodeOutboxStats(v)
 	if err != nil {
 		r.err = err
-		return keyspace.OutboxStats{}, false
+		return outboxkey.OutboxStats{}, false
 	}
 	return s, true
 }
@@ -319,7 +321,7 @@ func (r *streamRun) obAddStats(key []byte, n, size uint64, remove bool) bool {
 	case s.Count == 0:
 		r.kv.del(key)
 	default:
-		r.kv.put(key, keyspace.EncodeOutboxStats(s), false)
+		r.kv.put(key, outboxkey.EncodeOutboxStats(s), false)
 	}
 	return true
 }
@@ -334,7 +336,7 @@ func (r *streamRun) obAddCount(key []byte, err error, remove, keepZero bool) boo
 	}
 	var n uint64
 	if found {
-		if n, err = keyspace.DecodeOutboxCount(v); err != nil {
+		if n, err = outboxkey.DecodeOutboxCount(v); err != nil {
 			r.err = err
 			return false
 		}
@@ -351,16 +353,16 @@ func (r *streamRun) obAddCount(key []byte, err error, remove, keepZero bool) boo
 	if n == 0 && !keepZero {
 		r.kv.del(key)
 	} else {
-		r.kv.put(key, keyspace.EncodeOutboxCount(n), false)
+		r.kv.put(key, outboxkey.EncodeOutboxCount(n), false)
 	}
 	return true
 }
 
 // obGroupState is a group of the outbox as a run changes it.
 type obGroupState struct {
-	g    keyspace.OutboxGroup
+	g    outboxkey.OutboxGroup
 	key  []byte
-	meta keyspace.OutboxGroupMeta
+	meta outboxkey.OutboxGroupMeta
 	// has is true while the group has events, and had when it had events
 	// before the run. oldest is the commit time of the oldest event before
 	// the run, and removed is true when the run removed an event.
@@ -371,15 +373,15 @@ type obGroupState struct {
 
 // obGroup returns the group g as the state has it. ok is false when the
 // run does not have it.
-func (r *streamRun) obGroup(g keyspace.OutboxGroup) (*obGroupState, bool) {
-	key, err := keyspace.OutboxGroupKey(g)
+func (r *streamRun) obGroup(g outboxkey.OutboxGroup) (*obGroupState, bool) {
+	key, err := outboxkey.OutboxGroupKey(g)
 	v, found, ok := r.obLookup(key, err)
 	if !ok {
 		return nil, false
 	}
 	st := &obGroupState{g: g, key: key}
 	if found {
-		if st.meta, err = keyspace.DecodeOutboxGroupMeta(v); err != nil {
+		if st.meta, err = outboxkey.DecodeOutboxGroupMeta(v); err != nil {
 			r.err = err
 			return nil, false
 		}
@@ -448,7 +450,7 @@ func outboxQuotaError(reason reasons.Error, msg string) error {
 // with it, and with BUFFER_FULL when the Global Shard does.
 func (r *streamRun) outboxEmit(e commitrequest.OutboxEmit, src keyspace.Tenant) error {
 	o := &r.ob
-	hour, ok := keyspace.OutboxHour(r.now)
+	hour, ok := outboxkey.OutboxHour(r.now)
 	if !ok {
 		return fmt.Errorf("the commit time %d is before the Unix epoch, and an event of EMIT ASYNC INTO takes a later one", r.now)
 	}
@@ -456,9 +458,9 @@ func (r *streamRun) outboxEmit(e commitrequest.OutboxEmit, src keyspace.Tenant) 
 	if err != nil {
 		return err
 	}
-	g := keyspace.OutboxGroup{Src: src, Dst: e.Dst, Target: e.Target}
+	g := outboxkey.OutboxGroup{Src: src, Dst: e.Dst, Target: e.Target}
 	size := outboxEventSize(e.Payload)
-	senderKey, err := keyspace.OutboxSenderStatsKey(src)
+	senderKey, err := outboxkey.OutboxSenderStatsKey(src)
 	if err != nil {
 		return err
 	}
@@ -471,7 +473,7 @@ func (r *streamRun) outboxEmit(e commitrequest.OutboxEmit, src keyspace.Tenant) 
 	switch {
 	case !fits(grp.meta.PendingBytes, size, lim.Group):
 		kind := "stream"
-		if e.TargetKind == keyspace.OutboxTargetQueue {
+		if e.TargetKind == outboxkey.OutboxTargetQueue {
 			kind = "queue"
 		}
 		//msgcheck:allow the kind, the namespace, and the name of the target name an object, which an error can hold
@@ -481,7 +483,7 @@ func (r *streamRun) outboxEmit(e commitrequest.OutboxEmit, src keyspace.Tenant) 
 	case !src.HasTenant() && !fits(sender.Bytes, size, lim.Global):
 		return outboxQuotaError(reasons.BufferFull, fmt.Sprintf("the Global Shard holds %d bytes of events of EMIT ASYNC INTO that are not delivered, and an event of %d bytes would pass the limit of %d bytes", sender.Bytes, size, lim.Global))
 	}
-	pos := keyspace.OutboxPos{OriginShardMapEpoch: epoch, SourceLSN: uint64(o.next), EmitOrdinal: o.ordinal}
+	pos := outboxkey.OutboxPos{OriginShardMapEpoch: epoch, SourceLSN: uint64(o.next), EmitOrdinal: o.ordinal}
 	if o.ordinal == ^uint32(0) {
 		return errors.New("the entry has more events of EMIT ASYNC INTO than an order of an emit holds")
 	}
@@ -489,15 +491,15 @@ func (r *streamRun) outboxEmit(e commitrequest.OutboxEmit, src keyspace.Tenant) 
 	o.usedLSN = true
 	p := e.Payload
 	p.EmittedAtMicros, p.OriginShardID = r.now, r.c.outbox.shardID
-	payload, err := keyspace.EncodeOutboxPayload(p)
+	payload, err := outboxkey.EncodeOutboxPayload(p)
 	if err != nil {
 		return err
 	}
-	payloadKey, err := keyspace.OutboxPayloadKey(hour, g, pos)
+	payloadKey, err := outboxkey.OutboxPayloadKey(hour, g, pos)
 	if err != nil {
 		return err
 	}
-	entryKey, err := keyspace.OutboxEntryKey(g, pos)
+	entryKey, err := outboxkey.OutboxEntryKey(g, pos)
 	if err != nil {
 		return err
 	}
@@ -505,19 +507,19 @@ func (r *streamRun) outboxEmit(e commitrequest.OutboxEmit, src keyspace.Tenant) 
 		return fmt.Errorf("an event of EMIT ASYNC INTO of %d bytes, more than its entry holds", size)
 	}
 	r.kv.put(payloadKey, payload, true)
-	r.kv.put(entryKey, keyspace.EncodeOutboxEntry(keyspace.OutboxEntry{EmitHour: hour, EmittedAtMicros: r.now, EventID: p.EventID, RetainedSize: uint32(size)}), true)
-	if !r.obAddStats(senderKey, 1, size, false) || !r.obAddStats(keyspace.OutboxShardStatsKey(), 1, size, false) {
+	r.kv.put(entryKey, outboxkey.EncodeOutboxEntry(outboxkey.OutboxEntry{EmitHour: hour, EmittedAtMicros: r.now, EventID: p.EventID, RetainedSize: uint32(size)}), true)
+	if !r.obAddStats(senderKey, 1, size, false) || !r.obAddStats(outboxkey.OutboxShardStatsKey(), 1, size, false) {
 		return nil
 	}
-	hourKey, err := keyspace.OutboxSenderHourKey(src, hour)
-	if !r.obAddCount(hourKey, err, false, false) || !r.obAddCount(keyspace.OutboxHourRefKey(hour), nil, false, true) {
+	hourKey, err := outboxkey.OutboxSenderHourKey(src, hour)
+	if !r.obAddCount(hourKey, err, false, false) || !r.obAddCount(outboxkey.OutboxHourRefKey(hour), nil, false, true) {
 		return nil
 	}
 	if grp.has {
 		grp.meta.PendingCount++
 		grp.meta.PendingBytes += size
 	} else {
-		grp.meta = keyspace.OutboxGroupMeta{PendingCount: 1, PendingBytes: size, OldestEmittedAtMicros: r.now, TargetKind: e.TargetKind, TargetSchema: e.TargetSchema, TargetName: e.TargetName}
+		grp.meta = outboxkey.OutboxGroupMeta{PendingCount: 1, PendingBytes: size, OldestEmittedAtMicros: r.now, TargetKind: e.TargetKind, TargetSchema: e.TargetSchema, TargetName: e.TargetName}
 		grp.has = true
 		if !r.obIndexGroup(grp, false) {
 			return nil
@@ -537,12 +539,12 @@ func (r *streamRun) obIndexGroup(grp *obGroupState, remove bool) bool {
 	if remove {
 		oldest = grp.oldest
 	}
-	age, err := keyspace.OutboxGroupAgeKey(oldest, grp.g)
+	age, err := outboxkey.OutboxGroupAgeKey(oldest, grp.g)
 	if err != nil {
 		r.err = err
 		return false
 	}
-	dest, err := keyspace.OutboxDestIndexKey(grp.g)
+	dest, err := outboxkey.OutboxDestIndexKey(grp.g)
 	if err != nil {
 		r.err = err
 		return false
@@ -559,7 +561,7 @@ func (r *streamRun) obIndexGroup(grp *obGroupState, remove bool) bool {
 
 // obPutGroup writes the key of the group grp.
 func (r *streamRun) obPutGroup(grp *obGroupState) bool {
-	v, err := keyspace.EncodeOutboxGroupMeta(grp.meta)
+	v, err := outboxkey.EncodeOutboxGroupMeta(grp.meta)
 	if err != nil {
 		r.err = err
 		return false
@@ -571,13 +573,13 @@ func (r *streamRun) obPutGroup(grp *obGroupState) bool {
 // obEntry returns the event of the group g at pos, as the state has it.
 // found is false when the outbox does not hold it, and ok when the run does
 // not have it.
-func (r *streamRun) obEntry(g keyspace.OutboxGroup, pos keyspace.OutboxPos) (e keyspace.OutboxEntry, found, ok bool) {
-	key, err := keyspace.OutboxEntryKey(g, pos)
+func (r *streamRun) obEntry(g outboxkey.OutboxGroup, pos outboxkey.OutboxPos) (e outboxkey.OutboxEntry, found, ok bool) {
+	key, err := outboxkey.OutboxEntryKey(g, pos)
 	v, found, ok := r.obLookup(key, err)
 	if !ok || !found {
 		return e, false, ok
 	}
-	if e, err = keyspace.DecodeOutboxEntry(v); err != nil {
+	if e, err = outboxkey.DecodeOutboxEntry(v); err != nil {
 		r.err = err
 		return e, false, false
 	}
@@ -586,34 +588,34 @@ func (r *streamRun) obEntry(g keyspace.OutboxGroup, pos keyspace.OutboxPos) (e k
 
 // obRemove removes from the outbox the event e of the group grp at pos:
 // its keys, and its place in the counts.
-func (r *streamRun) obRemove(grp *obGroupState, pos keyspace.OutboxPos, e keyspace.OutboxEntry) bool {
+func (r *streamRun) obRemove(grp *obGroupState, pos outboxkey.OutboxPos, e outboxkey.OutboxEntry) bool {
 	g, size := grp.g, uint64(e.RetainedSize)
 	if grp.meta.PendingCount == 0 || grp.meta.PendingBytes < size {
 		r.err = fmt.Errorf("a group of the outbox with %d events of %d bytes does not hold an event of %d bytes that leaves it", grp.meta.PendingCount, grp.meta.PendingBytes, size)
 		return false
 	}
-	entryKey, err := keyspace.OutboxEntryKey(g, pos)
+	entryKey, err := outboxkey.OutboxEntryKey(g, pos)
 	if err != nil {
 		r.err = err
 		return false
 	}
-	payloadKey, err := keyspace.OutboxPayloadKey(e.EmitHour, g, pos)
+	payloadKey, err := outboxkey.OutboxPayloadKey(e.EmitHour, g, pos)
 	if err != nil {
 		r.err = err
 		return false
 	}
 	r.kv.del(entryKey)
 	r.kv.del(payloadKey)
-	senderKey, err := keyspace.OutboxSenderStatsKey(g.Src)
+	senderKey, err := outboxkey.OutboxSenderStatsKey(g.Src)
 	if err != nil {
 		r.err = err
 		return false
 	}
-	if !r.obAddStats(senderKey, 1, size, true) || !r.obAddStats(keyspace.OutboxShardStatsKey(), 1, size, true) {
+	if !r.obAddStats(senderKey, 1, size, true) || !r.obAddStats(outboxkey.OutboxShardStatsKey(), 1, size, true) {
 		return false
 	}
-	hourKey, err := keyspace.OutboxSenderHourKey(g.Src, e.EmitHour)
-	if !r.obAddCount(hourKey, err, true, false) || !r.obAddCount(keyspace.OutboxHourRefKey(e.EmitHour), nil, true, true) {
+	hourKey, err := outboxkey.OutboxSenderHourKey(g.Src, e.EmitHour)
+	if !r.obAddCount(hourKey, err, true, false) || !r.obAddCount(outboxkey.OutboxHourRefKey(e.EmitHour), nil, true, true) {
 		return false
 	}
 	grp.meta.PendingCount--
@@ -638,7 +640,7 @@ func (r *streamRun) obSettle(grp *obGroupState) bool {
 		r.kv.del(grp.key)
 		return r.obIndexGroup(grp, true)
 	}
-	span, err := keyspace.OutboxEntrySpan(grp.g)
+	span, err := outboxkey.OutboxEntrySpan(grp.g)
 	if err != nil {
 		r.err = err
 		return false
@@ -651,19 +653,19 @@ func (r *streamRun) obSettle(grp *obGroupState) bool {
 		r.err = fmt.Errorf("a group of the outbox has %d events and no key of an event", grp.meta.PendingCount)
 		return false
 	}
-	e, err := keyspace.DecodeOutboxEntry(head[0].Value)
+	e, err := outboxkey.DecodeOutboxEntry(head[0].Value)
 	if err != nil {
 		r.err = err
 		return false
 	}
 	if e.EmittedAtMicros != grp.oldest {
 		grp.meta.OldestEmittedAtMicros = e.EmittedAtMicros
-		before, err := keyspace.OutboxGroupAgeKey(grp.oldest, grp.g)
+		before, err := outboxkey.OutboxGroupAgeKey(grp.oldest, grp.g)
 		if err != nil {
 			r.err = err
 			return false
 		}
-		after, err := keyspace.OutboxGroupAgeKey(e.EmittedAtMicros, grp.g)
+		after, err := outboxkey.OutboxGroupAgeKey(e.EmittedAtMicros, grp.g)
 		if err != nil {
 			r.err = err
 			return false
@@ -680,7 +682,7 @@ func (r *streamRun) obRetire(dst keyspace.Tenant, ids [][16]byte) bool {
 	if len(ids) == 0 {
 		return true
 	}
-	part, err := keyspace.OutboxMetaPrefix(dst)
+	part, err := outboxkey.OutboxMetaPrefix(dst)
 	if err != nil {
 		r.err = err
 		return false
@@ -707,12 +709,12 @@ func (r *streamRun) obFlushRetire() {
 	o := &r.ob
 	for _, part := range o.retireOrder {
 		rt := o.retire[part]
-		key, err := keyspace.OutboxPendingRetireKey(rt.dst, uint64(o.next))
+		key, err := outboxkey.OutboxPendingRetireKey(rt.dst, uint64(o.next))
 		if err != nil {
 			r.err = err
 			return
 		}
-		v, err := keyspace.EncodeOutboxRetire(keyspace.OutboxRetire{AckTimeMicros: r.now, EventIDs: rt.ids})
+		v, err := outboxkey.EncodeOutboxRetire(outboxkey.OutboxRetire{AckTimeMicros: r.now, EventIDs: rt.ids})
 		if err != nil {
 			r.err = err
 			return
@@ -779,7 +781,7 @@ func (r *streamRun) outboxDeliver(d commitrequest.OutboxDeliver) error {
 	if !ok {
 		return nil
 	}
-	hour, ok := keyspace.OutboxHour(r.now)
+	hour, ok := outboxkey.OutboxHour(r.now)
 	if !ok {
 		return fmt.Errorf("the commit time %d is before the Unix epoch, and a delivery of EMIT ASYNC INTO takes a later one", r.now)
 	}
@@ -791,27 +793,27 @@ func (r *streamRun) outboxDeliver(d commitrequest.OutboxDeliver) error {
 	}
 	// cutoffs holds the cutoff of each sender shard and target that the
 	// receiver has, and no entry for one that it does not have.
-	cutoffs := map[cutoffKey]*keyspace.OutboxCutoff{}
+	cutoffs := map[cutoffKey]*outboxkey.OutboxCutoff{}
 	committed := make([]ids.EpochMicros, len(d.Events))
 	dup := make([]bool, len(d.Events))
 	for i, e := range d.Events {
 		if ids.EpochMicros(e.Event.EmittedAt) >= r.now && !defectOn(defectSkipsHLCAdvance) {
 			return fmt.Errorf("an event of EMIT ASYNC INTO committed at %d is delivered at %d, which is not after it", e.Event.EmittedAt, r.now)
 		}
-		key, err := keyspace.InboxDedupEventKey(dst, e.Event.EventID)
+		key, err := outboxkey.InboxDedupEventKey(dst, e.Event.EventID)
 		v, found, ok := r.obLookup(key, err)
 		if ok && found && !defectOn(defectSkipsInboxDedup) {
-			if committed[i], err = keyspace.DecodeDedupCommittedAt(v); err != nil {
+			if committed[i], err = outboxkey.DecodeDedupCommittedAt(v); err != nil {
 				r.err = err
 				return nil
 			}
 			dup[i] = true
 		}
 		for back := uint64(0); back <= commitrequest.OutboxRetiredHours && back <= hour && ok && !found; back++ {
-			key, err := keyspace.RetiredDedupKey(hour-back, dst, e.Event.EventID)
+			key, err := outboxkey.RetiredDedupKey(hour-back, dst, e.Event.EventID)
 			v, found, ok = r.obLookup(key, err)
 			if ok && found {
-				if committed[i], err = keyspace.DecodeDedupCommittedAt(v); err != nil {
+				if committed[i], err = outboxkey.DecodeDedupCommittedAt(v); err != nil {
 					r.err = err
 					return nil
 				}
@@ -823,14 +825,14 @@ func (r *streamRun) outboxDeliver(d commitrequest.OutboxDeliver) error {
 			if _, seen := cutoffs[ck]; seen {
 				continue
 			}
-			key, err := keyspace.InboxDedupCutoffKey(dst, target, e.OriginShardID)
+			key, err := outboxkey.InboxDedupCutoffKey(dst, target, e.OriginShardID)
 			v, found, ok := r.obLookup(key, err)
 			if !ok {
 				continue
 			}
 			cutoffs[ck] = nil
 			if found {
-				c, err := keyspace.DecodeOutboxCutoff(v)
+				c, err := outboxkey.DecodeOutboxCutoff(v)
 				if err != nil {
 					r.err = err
 					return nil
@@ -906,7 +908,7 @@ func (r *streamRun) oldRetired(dst keyspace.Tenant, hour uint64, events []commit
 	if hour < commitrequest.OutboxRetiredHours {
 		return true
 	}
-	end := keyspace.RetiredDedupGroupSpan(hour - commitrequest.OutboxRetiredHours).Start
+	end := outboxkey.RetiredDedupGroupSpan(hour - commitrequest.OutboxRetiredHours).Start
 	old, ok := r.obScanAll(keyspace.Span{Start: keys.RetiredDedup.Tag(), End: end})
 	if !ok || len(old) == 0 {
 		return true
@@ -918,7 +920,7 @@ func (r *streamRun) oldRetired(dst keyspace.Tenant, hour uint64, events []commit
 		}
 	}
 	for _, kv := range old {
-		_, d, id, err := keyspace.DecodeRetiredDedupKey(kv.Key)
+		_, d, id, err := outboxkey.DecodeRetiredDedupKey(kv.Key)
 		if err != nil {
 			r.err = err
 			return false
@@ -930,7 +932,7 @@ func (r *streamRun) oldRetired(dst keyspace.Tenant, hour uint64, events []commit
 			if dup[i] {
 				continue
 			}
-			if committed[i], err = keyspace.DecodeDedupCommittedAt(kv.Value); err != nil {
+			if committed[i], err = outboxkey.DecodeDedupCommittedAt(kv.Value); err != nil {
 				r.err = err
 				return false
 			}
@@ -1029,7 +1031,7 @@ func (r *streamRun) storeDelivered(s *runStream, t *runTenant, d commitrequest.O
 		r.err = err
 		return false
 	}
-	visible := keyspace.StreamByVisibleAtValue{
+	visible := streamkey.StreamByVisibleAtValue{
 		StreamEventRef: ref, EmittedAt: emittedAt, EventID: ev.EventID,
 		OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey),
 	}
@@ -1038,12 +1040,12 @@ func (r *streamRun) storeDelivered(s *runStream, t *runTenant, d commitrequest.O
 	}
 	r.leaveExpiry(lim, r.now)
 	r.added(s, t, wasLive, ref.Pos)
-	key, err := keyspace.InboxDedupEventKey(d.Group.Dst, ev.EventID)
+	key, err := outboxkey.InboxDedupEventKey(d.Group.Dst, ev.EventID)
 	if err != nil {
 		r.err = err
 		return false
 	}
-	r.kv.put(key, keyspace.EncodeDedupCommittedAt(r.now), false)
+	r.kv.put(key, outboxkey.EncodeDedupCommittedAt(r.now), false)
 	return true
 }
 
@@ -1052,7 +1054,7 @@ func (r *streamRun) storeDelivered(s *runStream, t *runTenant, d commitrequest.O
 // records it then retires.
 func (r *streamRun) outboxAck(a commitrequest.OutboxAck) {
 	grp, okGroup := r.obGroup(a.Group)
-	entries := make([]keyspace.OutboxEntry, len(a.Events))
+	entries := make([]outboxkey.OutboxEntry, len(a.Events))
 	held := make([]bool, len(a.Events))
 	ok := okGroup
 	for i, e := range a.Events {
@@ -1091,7 +1093,7 @@ func (r *streamRun) outboxAck(a commitrequest.OutboxAck) {
 // outboxRetireDedup moves the record of each event of d that the receiver
 // still has to the records of the hour of the commit time of the run.
 func (r *streamRun) outboxRetireDedup(d commitrequest.OutboxRetireDedup) {
-	hour, ok := keyspace.OutboxHour(r.now)
+	hour, ok := outboxkey.OutboxHour(r.now)
 	if !ok {
 		r.err = fmt.Errorf("the commit time %d is before the Unix epoch, and a retirement of EMIT ASYNC INTO takes a later one", r.now)
 		return
@@ -1100,7 +1102,7 @@ func (r *streamRun) outboxRetireDedup(d commitrequest.OutboxRetireDedup) {
 	found := make([]bool, len(d.EventIDs))
 	all := true
 	for i, id := range d.EventIDs {
-		key, err := keyspace.InboxDedupEventKey(d.Dst, id)
+		key, err := outboxkey.InboxDedupEventKey(d.Dst, id)
 		var ok bool
 		values[i], found[i], ok = r.obLookup(key, err)
 		all = all && ok
@@ -1109,7 +1111,7 @@ func (r *streamRun) outboxRetireDedup(d commitrequest.OutboxRetireDedup) {
 		return
 	}
 	for i, id := range d.EventIDs {
-		key, err := keyspace.InboxDedupEventKey(d.Dst, id)
+		key, err := outboxkey.InboxDedupEventKey(d.Dst, id)
 		if err != nil {
 			r.err = err
 			return
@@ -1117,7 +1119,7 @@ func (r *streamRun) outboxRetireDedup(d commitrequest.OutboxRetireDedup) {
 		if _, still, _ := r.kv.lookup(key); !found[i] || !still {
 			continue
 		}
-		retired, err := keyspace.RetiredDedupKey(hour, d.Dst, id)
+		retired, err := outboxkey.RetiredDedupKey(hour, d.Dst, id)
 		if err != nil {
 			r.err = err
 			return
@@ -1130,7 +1132,7 @@ func (r *streamRun) outboxRetireDedup(d commitrequest.OutboxRetireDedup) {
 // outboxClearPendingRetire deletes the key of the events to retire that c
 // names, when the shard still has it.
 func (r *streamRun) outboxClearPendingRetire(c commitrequest.OutboxClearPendingRetire) {
-	key, err := keyspace.OutboxPendingRetireKey(c.Dst, c.AckLSN)
+	key, err := outboxkey.OutboxPendingRetireKey(c.Dst, c.AckLSN)
 	if _, found, ok := r.obLookup(key, err); ok && found {
 		r.kv.del(key)
 	}
@@ -1142,14 +1144,14 @@ func (r *streamRun) outboxClearPendingRetire(c commitrequest.OutboxClearPendingR
 // a cutoff of one target that the cutoff of every target covers is not
 // kept, and one that a new cutoff of every target covers is deleted.
 func (r *streamRun) outboxRecordCutoff(c commitrequest.OutboxRecordCutoff) {
-	key, err := keyspace.InboxDedupCutoffKey(c.Dst, c.Target, c.OriginShardID)
+	key, err := outboxkey.InboxDedupCutoffKey(c.Dst, c.Target, c.OriginShardID)
 	v, found, ok := r.obLookup(key, err)
 	if !ok {
 		return
 	}
 	next := c.Cutoff
 	if found {
-		had, err := keyspace.DecodeOutboxCutoff(v)
+		had, err := outboxkey.DecodeOutboxCutoff(v)
 		if err != nil {
 			r.err = err
 			return
@@ -1159,13 +1161,13 @@ func (r *streamRun) outboxRecordCutoff(c commitrequest.OutboxRecordCutoff) {
 		}
 	}
 	if c.Target != 0 {
-		all, err := keyspace.InboxDedupCutoffKey(c.Dst, 0, c.OriginShardID)
+		all, err := outboxkey.InboxDedupCutoffKey(c.Dst, 0, c.OriginShardID)
 		v, found, ok := r.obLookup(all, err)
 		if !ok {
 			return
 		}
 		if found {
-			every, err := keyspace.DecodeOutboxCutoff(v)
+			every, err := outboxkey.DecodeOutboxCutoff(v)
 			if err != nil {
 				r.err = err
 				return
@@ -1174,10 +1176,10 @@ func (r *streamRun) outboxRecordCutoff(c commitrequest.OutboxRecordCutoff) {
 				return
 			}
 		}
-		r.kv.put(key, keyspace.EncodeOutboxCutoff(next), false)
+		r.kv.put(key, outboxkey.EncodeOutboxCutoff(next), false)
 		return
 	}
-	span, err := keyspace.InboxDedupCutoffSpan(c.Dst)
+	span, err := outboxkey.InboxDedupCutoffSpan(c.Dst)
 	if err != nil {
 		r.err = err
 		return
@@ -1187,7 +1189,7 @@ func (r *streamRun) outboxRecordCutoff(c commitrequest.OutboxRecordCutoff) {
 		return
 	}
 	for _, kv := range cutoffs {
-		k, err := keyspace.DecodeInboxDedupKey(kv.Key)
+		k, err := outboxkey.DecodeInboxDedupKey(kv.Key)
 		if err != nil {
 			r.err = err
 			return
@@ -1195,7 +1197,7 @@ func (r *streamRun) outboxRecordCutoff(c commitrequest.OutboxRecordCutoff) {
 		if !k.Cutoff || k.Target == 0 || k.OriginShardID != c.OriginShardID {
 			continue
 		}
-		one, err := keyspace.DecodeOutboxCutoff(kv.Value)
+		one, err := outboxkey.DecodeOutboxCutoff(kv.Value)
 		if err != nil {
 			r.err = err
 			return
@@ -1204,19 +1206,19 @@ func (r *streamRun) outboxRecordCutoff(c commitrequest.OutboxRecordCutoff) {
 			r.kv.del(kv.Key)
 		}
 	}
-	r.kv.put(key, keyspace.EncodeOutboxCutoff(next), false)
+	r.kv.put(key, outboxkey.EncodeOutboxCutoff(next), false)
 }
 
 // obDropHead discards from the head of the group g up to most events: the
 // events that cutoff covers, when it holds one, or every event. It
 // returns the number of the events that it discarded, and rest true when
 // the group has more such events after them.
-func (r *streamRun) obDropHead(g keyspace.OutboxGroup, cutoff opt.Val[keyspace.OutboxCutoff], most int) (n int, rest, ok bool) {
+func (r *streamRun) obDropHead(g outboxkey.OutboxGroup, cutoff opt.Val[outboxkey.OutboxCutoff], most int) (n int, rest, ok bool) {
 	grp, ok := r.obGroup(g)
 	if !ok || !grp.has {
 		return 0, false, ok
 	}
-	span, err := keyspace.OutboxEntrySpan(g)
+	span, err := outboxkey.OutboxEntrySpan(g)
 	if err != nil {
 		r.err = err
 		return 0, false, false
@@ -1228,7 +1230,7 @@ func (r *streamRun) obDropHead(g keyspace.OutboxGroup, cutoff opt.Val[keyspace.O
 	}
 	var ids [][16]byte
 	for _, kv := range entries {
-		k, err := keyspace.DecodeOutboxMetaKey(kv.Key)
+		k, err := outboxkey.DecodeOutboxMetaKey(kv.Key)
 		if err != nil {
 			r.err = err
 			return 0, false, false
@@ -1240,7 +1242,7 @@ func (r *streamRun) obDropHead(g keyspace.OutboxGroup, cutoff opt.Val[keyspace.O
 			rest = true
 			break
 		}
-		e, err := keyspace.DecodeOutboxEntry(kv.Value)
+		e, err := outboxkey.DecodeOutboxEntry(kv.Value)
 		if err != nil {
 			r.err = err
 			return 0, false, false
@@ -1261,7 +1263,7 @@ func (r *streamRun) obDropHead(g keyspace.OutboxGroup, cutoff opt.Val[keyspace.O
 
 // outboxDiscard discards the events at the head of the group of d.
 func (r *streamRun) outboxDiscard(d commitrequest.OutboxDiscard) {
-	n, rest, ok := r.obDropHead(d.Group, opt.None[keyspace.OutboxCutoff](), d.Max)
+	n, rest, ok := r.obDropHead(d.Group, opt.None[outboxkey.OutboxCutoff](), d.Max)
 	if !ok {
 		return
 	}
@@ -1280,9 +1282,9 @@ func (r *streamRun) outboxDrop(d commitrequest.OutboxDrop) {
 	var span keyspace.Span
 	var err error
 	if d.To {
-		span, err = keyspace.OutboxDestIndexSpan(d.Tenant)
+		span, err = outboxkey.OutboxDestIndexSpan(d.Tenant)
 	} else {
-		span, err = keyspace.OutboxGroupSpan(d.Tenant)
+		span, err = outboxkey.OutboxGroupSpan(d.Tenant)
 	}
 	if err != nil {
 		r.err = err
@@ -1296,13 +1298,13 @@ chunks:
 		if !ok {
 			return
 		}
-		var groups []keyspace.OutboxGroup
+		var groups []outboxkey.OutboxGroup
 		for _, kv := range index {
-			var k keyspace.OutboxMetaKey
+			var k outboxkey.OutboxMetaKey
 			if d.To {
-				k, err = keyspace.DecodeOutboxShardMetaKey(kv.Key)
+				k, err = outboxkey.DecodeOutboxShardMetaKey(kv.Key)
 			} else {
-				k, err = keyspace.DecodeOutboxMetaKey(kv.Key)
+				k, err = outboxkey.DecodeOutboxMetaKey(kv.Key)
 			}
 			if err != nil {
 				r.err = err
@@ -1313,10 +1315,10 @@ chunks:
 			}
 		}
 		for _, g := range groups {
-			if key, err := keyspace.OutboxGroupKey(g); err == nil {
+			if key, err := outboxkey.OutboxGroupKey(g); err == nil {
 				r.kv.loads.wantPoint(key)
 			}
-			if entries, err := keyspace.OutboxEntrySpan(g); err == nil {
+			if entries, err := outboxkey.OutboxEntrySpan(g); err == nil {
 				r.kv.loads.wantLoose(entries, min(left, streamWindow)+1)
 			}
 		}
@@ -1353,14 +1355,14 @@ chunks:
 // events take the deletions that are left, and never set More: a later
 // request deletes their runs again.
 func (r *streamRun) outboxSweep() {
-	now, ok := keyspace.OutboxHour(r.now)
+	now, ok := outboxkey.OutboxHour(r.now)
 	if !ok {
 		r.err = fmt.Errorf("the commit time %d is before the Unix epoch, and a sweep of EMIT ASYNC INTO takes a later one", r.now)
 		return
 	}
 	left := maxOutboxSweepRanges
 	if now >= commitrequest.OutboxRetiredHours {
-		end := keyspace.RetiredDedupGroupSpan(now - commitrequest.OutboxRetiredHours + 1).Start
+		end := outboxkey.RetiredDedupGroupSpan(now - commitrequest.OutboxRetiredHours + 1).Start
 		old := keyspace.Span{Start: keys.RetiredDedup.Tag(), End: end}
 		first, _, ok := r.obScan(old, 1)
 		if !ok {
@@ -1371,18 +1373,18 @@ func (r *streamRun) outboxSweep() {
 			left--
 		}
 	}
-	refs, ok := r.obScanAll(keyspace.OutboxHourRefSpan())
+	refs, ok := r.obScanAll(outboxkey.OutboxHourRefSpan())
 	if !ok {
 		return
 	}
 	var partial []uint64
 	for _, kv := range refs {
-		k, err := keyspace.DecodeOutboxShardMetaKey(kv.Key)
+		k, err := outboxkey.DecodeOutboxShardMetaKey(kv.Key)
 		if err != nil {
 			r.err = err
 			return
 		}
-		n, err := keyspace.DecodeOutboxCount(kv.Value)
+		n, err := outboxkey.DecodeOutboxCount(kv.Value)
 		if err != nil {
 			r.err = err
 			return
@@ -1395,7 +1397,7 @@ func (r *streamRun) outboxSweep() {
 			r.more = true
 			return
 		case n == 0:
-			r.kv.truncateRange(keyspace.OutboxPayloadGroupSpan(k.Hour))
+			r.kv.truncateRange(outboxkey.OutboxPayloadGroupSpan(k.Hour))
 			r.kv.del(kv.Key)
 			left--
 		case k.Hour+commitrequest.OutboxPartialSweepHours <= now:
@@ -1421,28 +1423,28 @@ func (r *streamRun) sweepPartial(hour uint64, left int) (int, bool) {
 	// it has in the hour, because a group loses its events from its head.
 	// A group whose oldest event is in the hour holds its events of the
 	// hour from that event on.
-	if hour >= math.MaxInt64/keyspace.MicrosPerHour {
+	if hour >= math.MaxInt64/outboxkey.MicrosPerHour {
 		return left, true
 	}
-	end := ids.EpochMicros(int64(hour+1) * keyspace.MicrosPerHour)
-	ages, ok := r.obScanAll(keyspace.Span{Start: keyspace.OutboxGroupAgeSpan().Start, End: keyspace.OutboxGroupAgeFrom(end)})
+	end := ids.EpochMicros(int64(hour+1) * outboxkey.MicrosPerHour)
+	ages, ok := r.obScanAll(keyspace.Span{Start: outboxkey.OutboxGroupAgeSpan().Start, End: outboxkey.OutboxGroupAgeFrom(end)})
 	if !ok {
 		return left, false
 	}
 	var live []keyspace.Span
 	for _, kv := range ages {
-		k, err := keyspace.DecodeOutboxShardMetaKey(kv.Key)
+		k, err := outboxkey.DecodeOutboxShardMetaKey(kv.Key)
 		if err != nil {
 			r.err = err
 			return left, false
 		}
-		span, err := keyspace.OutboxPayloadGroupHourSpan(hour, k.Group)
+		span, err := outboxkey.OutboxPayloadGroupHourSpan(hour, k.Group)
 		if err != nil {
 			r.err = err
 			return left, false
 		}
-		if h, _ := keyspace.OutboxHour(k.OldestMicros); h == hour {
-			entries, err := keyspace.OutboxEntrySpan(k.Group)
+		if h, _ := outboxkey.OutboxHour(k.OldestMicros); h == hour {
+			entries, err := outboxkey.OutboxEntrySpan(k.Group)
 			if err != nil {
 				r.err = err
 				return left, false
@@ -1455,12 +1457,12 @@ func (r *streamRun) sweepPartial(hour uint64, left int) (int, bool) {
 				r.err = errors.New("a group of the outbox by the commit time of its oldest event has no event")
 				return left, false
 			}
-			hk, err := keyspace.DecodeOutboxMetaKey(head[0].Key)
+			hk, err := outboxkey.DecodeOutboxMetaKey(head[0].Key)
 			if err != nil {
 				r.err = err
 				return left, false
 			}
-			if span.Start, err = keyspace.OutboxPayloadKey(hour, k.Group, hk.Pos); err != nil {
+			if span.Start, err = outboxkey.OutboxPayloadKey(hour, k.Group, hk.Pos); err != nil {
 				r.err = err
 				return left, false
 			}
@@ -1471,7 +1473,7 @@ func (r *streamRun) sweepPartial(hour uint64, left int) (int, bool) {
 		return left, false
 	}
 	slices.SortFunc(live, func(a, b keyspace.Span) int { return bytes.Compare(a.Start, b.Start) })
-	bucket := keyspace.OutboxPayloadGroupSpan(hour)
+	bucket := outboxkey.OutboxPayloadGroupSpan(hour)
 	from := bucket.Start
 	for _, l := range append(live, keyspace.Span{Start: bucket.End, End: bucket.End}) {
 		if left == 0 {

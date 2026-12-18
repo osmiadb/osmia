@@ -11,6 +11,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -94,7 +95,7 @@ func keyTenant(t *catalog.Table, key string) (ref string, ok bool) {
 	if t == nil || !t.HasTenant() {
 		return "", false
 	}
-	_, kt, _, err := keyspace.DecodeTableRowPrefix([]byte(key), ids.TenantTypeID(t.TenantTypeID()))
+	_, kt, _, err := tablekey.DecodeTableRowPrefix([]byte(key), ids.TenantTypeID(t.TenantTypeID()))
 	if err != nil {
 		return "", false
 	}

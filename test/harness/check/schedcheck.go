@@ -11,7 +11,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -80,11 +80,11 @@ func nameOf(ce *committedEvent) nameScope {
 // the event of the key.
 func (c *TxChecker) putSchedKey(lsn logentry.LSN, i int, shard ids.ShardID, m logentry.TablePut, touched map[heldScope]bool, names map[nameScope]bool) {
 	sc := c.streams
-	stream, _, id, err := keyspace.DecodeStreamSchedByIDKey(m.Key)
+	stream, _, id, err := streamkey.DecodeStreamSchedByIDKey(m.Key)
 	if err != nil {
 		return
 	}
-	v, err := keyspace.DecodeStreamScheduled(m.Value)
+	v, err := streamkey.DecodeStreamScheduled(m.Value)
 	if err != nil {
 		c.add("TX-2", "the committed entry at LSN %d writes the key %x of the scheduled index by event ID with a value that does not decode: %v", lsn, m.Key, err)
 		return
@@ -132,7 +132,7 @@ func (sc *streamChecker) readExtends(consumes []history.ConsumeRecord) {
 			continue
 		}
 		for k, a := range rc.Settle.Actions {
-			r, err := keyspace.DecodeReceipt(a.Receipt)
+			r, err := streamkey.DecodeReceipt(a.Receipt)
 			if a.Action != history.SettleExtendScheduled || err != nil {
 				continue
 			}
@@ -151,7 +151,7 @@ func (sc *streamChecker) readExtends(consumes []history.ConsumeRecord) {
 // a lone Extend explains: the event stays as it was, with its receipt, and
 // its visible_at moves to the leader time of the entry plus the period of
 // its VISIBLE AFTER, which is not before the visible_at that it had.
-func (c *TxChecker) checkExtended(lsn logentry.LSN, ce *committedEvent, v keyspace.StreamScheduled) {
+func (c *TxChecker) checkExtended(lsn logentry.LSN, ce *committedEvent, v streamkey.StreamScheduled) {
 	sc := c.streams
 	sc.extended[ce.event.EventID]++
 	old := ce.sched
@@ -379,7 +379,7 @@ func (c *TxChecker) checkCancels(lsn logentry.LSN, i int) {
 			add("has the CANCEL %d, whose receipt is no string that the checks know", j)
 			continue
 		}
-		r, err := keyspace.DecodeReceipt(text)
+		r, err := streamkey.DecodeReceipt(text)
 		if err != nil {
 			add("has the CANCEL %d, whose receipt is not a receipt", j)
 			continue
@@ -466,11 +466,11 @@ func (c *TxChecker) checkNamedCancel(lsn logentry.LSN, i, j int, cs *syntax.Canc
 // receiptNames returns how the receipt text does not name the event ce, or
 // "".
 func receiptNames(text string, ce *committedEvent) string {
-	r, err := keyspace.DecodeReceipt(text)
+	r, err := streamkey.DecodeReceipt(text)
 	switch {
 	case err != nil:
 		return "is not a receipt"
-	case r.Kind != keyspace.ReceiptScheduled:
+	case r.Kind != streamkey.ReceiptScheduled:
 		return "is not the receipt of a scheduled event"
 	case r.EventID != ce.event.EventID || r.ObjectID != ids.ObjectID(uint64(ce.stream)):
 		return "names another event"
@@ -534,7 +534,7 @@ func (c *TxChecker) checkReadReceipts(i, j int, name string, res history.StepRes
 			c.add("", "statement %d of operation %d reads a receipt of the Stream %s that is not a STRING", j, op.ID, name)
 			continue
 		}
-		r, err := keyspace.DecodeReceipt(*v)
+		r, err := streamkey.DecodeReceipt(*v)
 		ce := c.streams.byID[r.EventID]
 		if err != nil || ce == nil {
 			c.add("TX-2", "statement %d of operation %d reads a receipt of the Stream %s that names no committed event", j, op.ID, name)

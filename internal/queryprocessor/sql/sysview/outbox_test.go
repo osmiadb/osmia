@@ -6,6 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
@@ -13,18 +14,18 @@ import (
 
 // putGroup writes the keys of the group g with meta to s: its counts under
 // its sender, and its key by its receiver.
-func (s *state) putGroup(t *testing.T, g keyspace.OutboxGroup, meta keyspace.OutboxGroupMeta) {
+func (s *state) putGroup(t *testing.T, g outboxkey.OutboxGroup, meta outboxkey.OutboxGroupMeta) {
 	t.Helper()
-	key, err := keyspace.OutboxGroupKey(g)
+	key, err := outboxkey.OutboxGroupKey(g)
 	if err != nil {
 		t.Fatal(err)
 	}
-	value, err := keyspace.EncodeOutboxGroupMeta(meta)
+	value, err := outboxkey.EncodeOutboxGroupMeta(meta)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s.Put(key, value)
-	if key, err = keyspace.OutboxDestIndexKey(g); err != nil {
+	if key, err = outboxkey.OutboxDestIndexKey(g); err != nil {
 		t.Fatal(err)
 	}
 	s.Put(key, []byte{})
@@ -44,12 +45,12 @@ func TestSystemOutboxShowsTheGroupsOfEachShard(t *testing.T) {
 	}
 	a := keyspace.ForTenant(typestest.TenantTypeID, "a")
 	gone := keyspace.ForTenant(99, "x")
-	toGlobal := keyspace.OutboxGroup{Src: a, Dst: keyspace.NoTenant(), Target: 5}
-	fromGone := keyspace.OutboxGroup{Src: gone, Dst: a, Target: 6}
-	fromGlobal := keyspace.OutboxGroup{Src: keyspace.NoTenant(), Dst: a, Target: 6}
-	shard1.putGroup(t, toGlobal, keyspace.OutboxGroupMeta{PendingCount: 2, PendingBytes: 200, OldestEmittedAtMicros: 1_000_000, TargetKind: keyspace.OutboxTargetQueue, TargetSchema: "public", TargetName: "jobs"})
-	shard1.putGroup(t, fromGone, keyspace.OutboxGroupMeta{PendingCount: 1, PendingBytes: 64, OldestEmittedAtMicros: 3_000_000, TargetKind: keyspace.OutboxTargetStream, TargetSchema: "public", TargetName: "events"})
-	global.putGroup(t, fromGlobal, keyspace.OutboxGroupMeta{PendingCount: 1, PendingBytes: 70, OldestEmittedAtMicros: 2_000_000, TargetKind: keyspace.OutboxTargetStream, TargetSchema: "public", TargetName: "events"})
+	toGlobal := outboxkey.OutboxGroup{Src: a, Dst: keyspace.NoTenant(), Target: 5}
+	fromGone := outboxkey.OutboxGroup{Src: gone, Dst: a, Target: 6}
+	fromGlobal := outboxkey.OutboxGroup{Src: keyspace.NoTenant(), Dst: a, Target: 6}
+	shard1.putGroup(t, toGlobal, outboxkey.OutboxGroupMeta{PendingCount: 2, PendingBytes: 200, OldestEmittedAtMicros: 1_000_000, TargetKind: outboxkey.OutboxTargetQueue, TargetSchema: "public", TargetName: "jobs"})
+	shard1.putGroup(t, fromGone, outboxkey.OutboxGroupMeta{PendingCount: 1, PendingBytes: 64, OldestEmittedAtMicros: 3_000_000, TargetKind: outboxkey.OutboxTargetStream, TargetSchema: "public", TargetName: "events"})
+	global.putGroup(t, fromGlobal, outboxkey.OutboxGroupMeta{PendingCount: 1, PendingBytes: 70, OldestEmittedAtMicros: 2_000_000, TargetKind: outboxkey.OutboxTargetStream, TargetSchema: "public", TargetName: "events"})
 	shards := []struct {
 		id string
 		s  *state
@@ -70,7 +71,7 @@ func TestSystemOutboxShowsTheGroupsOfEachShard(t *testing.T) {
 		}
 		return nil
 	}
-	c.Server.OutboxLastError = func(shardID ids.ShardID, g keyspace.OutboxGroup) (string, bool) {
+	c.Server.OutboxLastError = func(shardID ids.ShardID, g outboxkey.OutboxGroup) (string, bool) {
 		return "TENANT_FENCED", shardID == "shard_1" && g == fromGone
 	}
 	got := read(t, systemviews.Outbox, c)

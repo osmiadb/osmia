@@ -8,6 +8,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
@@ -73,7 +74,7 @@ func fencedColWorld(t *testing.T) (*pageTestTxn, *colTestTxn) {
 	// A commit writes the counter of the row IDs of each tenant that wrote
 	// a row, which the transaction of the test does not.
 	for _, kt := range sealed {
-		key, err := keyspace.RowIdCounterKey(tbl.ID, kt)
+		key, err := tablekey.RowIdCounterKey(tbl.ID, kt)
 		if err != nil {
 			t.Fatal(err)
 		}

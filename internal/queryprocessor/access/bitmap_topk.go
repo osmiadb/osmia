@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -219,7 +220,7 @@ func (sel *selector) run(bm *bitmap.RoaringBitmap) ([]topEntry, error) {
 		e := &out[i]
 		if e.pk != nil {
 			// The heap holds the primary key, and charged it.
-			mapKey, err := keyspace.RowIdMapKey(ids.ObjectID(s.tableID), s.kt, ids.RowID(e.rid))
+			mapKey, err := tablekey.RowIdMapKey(ids.ObjectID(s.tableID), s.kt, ids.RowID(e.rid))
 			if err != nil {
 				return nil, err
 			}
@@ -314,7 +315,7 @@ func (rc *reverseCursor) close() error { return rc.cur.Close() }
 // the bytes of the key and the value of the entry. rid is larger than the
 // row ID of the call before.
 func (rc *reverseCursor) value(rid uint64) (enc []byte, n int, err error) {
-	key, err := keyspace.BitmapReverseKey(rc.tableID, rc.spec.id, rc.kt, ids.RowID(rid))
+	key, err := tablekey.BitmapReverseKey(rc.tableID, rc.spec.id, rc.kt, ids.RowID(rid))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -342,7 +343,7 @@ func missingReverse(tableID catalog.ObjectID, spec bitmapIndexSpec, rid uint64) 
 // its 0x01 entry, without a record of a read: the scan records the reverse
 // bitmap read of the candidates.
 func (s *orderScan) reverseValue(c orderCol, rid uint64) ([]byte, error) {
-	key, err := keyspace.BitmapReverseKey(ids.ObjectID(s.tableID), c.spec.id, s.kt, ids.RowID(rid))
+	key, err := tablekey.BitmapReverseKey(ids.ObjectID(s.tableID), c.spec.id, s.kt, ids.RowID(rid))
 	if err != nil {
 		return nil, err
 	}
@@ -493,7 +494,7 @@ func (sel *selector) consider(rid uint64, vals [][]byte) error {
 // the files holds before the scan encodes them.
 type rawKey struct {
 	null bool
-	v    keyspace.Value
+	v    tablekey.Value
 }
 
 // rawKeyOf returns the raw key of the encoded value enc of the column c.
@@ -501,7 +502,7 @@ func rawKeyOf(c orderCol, enc []byte) (rawKey, bool) {
 	if bytes.Equal(enc, bitmapNullEncoded) {
 		return rawKey{null: true}, true
 	}
-	bv, rest, err := keyspace.DecodeBitmapValue(enc, c.valKind)
+	bv, rest, err := tablekey.DecodeBitmapValue(enc, c.valKind)
 	if err != nil || len(rest) != 0 || bv.IsNull() {
 		return rawKey{}, false
 	}
@@ -690,7 +691,7 @@ func fixedWidth(t types.Type) (int, bool) {
 	case types.Decimal:
 		// Each DECIMAL value of the column is a 128-bit integer at the scale
 		// of the column.
-		return encodedWidth(keyspace.Int128(0, 0))
+		return encodedWidth(tablekey.Int128(0, 0))
 	default:
 		return 0, false
 	}
@@ -702,8 +703,8 @@ func fixedWidth(t types.Type) (int, bool) {
 }
 
 // encodedWidth returns the width of the encoding of kv in a bitmap index.
-func encodedWidth(kv keyspace.Value) (int, bool) {
-	enc, err := keyspace.EncodeBitmapValue(keyspace.BitmapOf(kv))
+func encodedWidth(kv tablekey.Value) (int, bool) {
+	enc, err := tablekey.EncodeBitmapValue(tablekey.BitmapOf(kv))
 	if err != nil {
 		return 0, false
 	}

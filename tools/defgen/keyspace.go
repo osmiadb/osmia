@@ -3,12 +3,102 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"path"
 	"strings"
 	"unicode"
 )
 
-// keyspaceDir holds the Go package of the codecs of the keys.
+// keyspaceDir holds the Go package of the codecs of the keys that the
+// domains share, and the packages of the codecs of each domain under it.
 const keyspaceDir = "internal/format/keyspace"
+
+// keyspaceImport is the import path of the package in keyspaceDir.
+const keyspaceImport = "github.com/osmiadb/osmia/" + keyspaceDir
+
+// The packages of the codecs of the keys: the shared package in keyspaceDir,
+// and one package under it for each domain.
+const (
+	sharedKeys   = "keyspace"
+	tableKeys    = "tablekey"
+	streamKeys   = "streamkey"
+	consumerKeys = "consumerkey"
+	outboxKeys   = "outboxkey"
+)
+
+// keyPackageOrder is the order of the packages of the codecs.
+var keyPackageOrder = []string{sharedKeys, tableKeys, streamKeys, consumerKeys, outboxKeys}
+
+// keyPackages gives the package of the codecs of each kind, by the name of
+// the kind. checkKeyPackages refuses a kind that it does not name.
+var keyPackages = map[string]string{
+	"table_row":          tableKeys,
+	"index_entry":        tableKeys,
+	"unique_entry":       tableKeys,
+	"auto_increment":     tableKeys,
+	"idempotency_key":    sharedKeys,
+	"job":                sharedKeys,
+	"statement_stats":    sharedKeys,
+	"descriptor":         sharedKeys,
+	"name":               sharedKeys,
+	"id_counter":         sharedKeys,
+	"consumer_state":     consumerKeys,
+	"role":               sharedKeys,
+	"grant":              sharedKeys,
+	"token":              sharedKeys,
+	"issuer":             sharedKeys,
+	"token_hash":         sharedKeys,
+	"cluster_state":      sharedKeys,
+	"stream_end":         streamKeys,
+	"columnar_part":      tableKeys,
+	"columnar_watermark": tableKeys,
+	"shard_map":          sharedKeys,
+	"row_id_counter":     tableKeys,
+	"row_id_map":         tableKeys,
+	"columnar_mark":      tableKeys,
+	"stream_event":       streamKeys,
+	"stream_meta":        streamKeys,
+	"schedule_state":     streamKeys,
+	"tenant_fence":       sharedKeys,
+	"outbox_meta":        outboxKeys,
+	"outbox_payload":     outboxKeys,
+	"inbox_dedup":        outboxKeys,
+	"retired_dedup":      outboxKeys,
+	"control_state":      sharedKeys,
+}
+
+// checkKeyPackages fails when keyPackages gives no package for a kind of
+// the list, or names a kind that the list does not have.
+func (k *keyList) checkKeyPackages() error {
+	names := map[string]bool{}
+	for _, kk := range k.kinds {
+		names[kk.name] = true
+		if _, ok := keyPackages[kk.name]; !ok {
+			return fmt.Errorf("%s: the kind %s has no package of codecs in tools/defgen", k.path, kk.name)
+		}
+	}
+	for name := range keyPackages {
+		if !names[name] {
+			return fmt.Errorf("%s: tools/defgen gives a package of codecs to the kind %s, which the list does not have", k.path, name)
+		}
+	}
+	return nil
+}
+
+// keyPackageDir returns the directory of the package pkg of the codecs.
+func keyPackageDir(pkg string) string {
+	if pkg == sharedKeys {
+		return keyspaceDir
+	}
+	return path.Join(keyspaceDir, pkg)
+}
+
+// codecPkg is the package that a generated file of codecs is in.
+type codecPkg struct {
+	name string
+	// q qualifies the types of the shared package: empty in that package,
+	// and "keyspace." in the others.
+	q string
+}
 
 // typed returns the parts of the kind that the generated code builds and
 // reads: the parts before the first part that the list does not describe.
@@ -102,7 +192,7 @@ func uintTypeOf(p keyPart) (t uintType, ok bool) {
 
 // partType returns the Go type of the parameter of a part. checkParts
 // refuses a part with the encoding uint that uintTypes does not name.
-func partType(p keyPart) string {
+func (c codecPkg) partType(p keyPart) string {
 	switch p.encoding {
 	case encUint:
 		t, _ := uintTypeOf(p)
@@ -110,15 +200,15 @@ func partType(p keyPart) string {
 	case encString:
 		return "string"
 	}
-	return "Tenant"
+	return c.q + "Tenant"
 }
 
 // params returns the parameter list of parts, such as
 // "tableID uint64, tenant Tenant".
-func params(parts []keyPart) string {
+func (c codecPkg) params(parts []keyPart) string {
 	out := make([]string, len(parts))
 	for i, p := range parts {
-		out[i] = partParam(p) + " " + partType(p)
+		out[i] = partParam(p) + " " + c.partType(p)
 	}
 	return strings.Join(out, ", ")
 }
@@ -129,36 +219,64 @@ func appendPart(b *bytes.Buffer, kind string, p keyPart, fail string) {
 	switch p.encoding {
 	case encUint:
 		appender := "AppendID"
-		if partType(p) == "uint64" {
+		if t, _ := uintTypeOf(p); t.goType == "uint64" {
 			appender = "AppendUint"
 		}
 		fmt.Fprintf(b, "\tkey = keyenc.%s(key, %s)\n", appender, partParam(p))
 	case encString:
 		fmt.Fprintf(b, "\tkey = keyenc.AppendString(key, %s)\n", partParam(p))
 	case encTenant:
-		fmt.Fprintf(b, "\tkey, err := appendTenant(key, tenant)\n\tif err != nil {\n\t\treturn %s, fmt.Errorf(\"encode a key of the kind %s: %%w\", err)\n\t}\n", fail, kind)
+		fmt.Fprintf(b, "\tkey, err := keyenc.AppendTenant(key, tenant)\n\tif err != nil {\n\t\treturn %s, fmt.Errorf(\"encode a key of the kind %s: %%w\", err)\n\t}\n", fail, kind)
 	case encTableTenant:
-		fmt.Fprintf(b, "\tkey, err := appendTableTenant(key, tenant)\n\tif err != nil {\n\t\treturn %s, fmt.Errorf(\"encode a key of the kind %s: %%w\", err)\n\t}\n", fail, kind)
+		fmt.Fprintf(b, "\tkey, err := keyenc.AppendTableTenant(key, tenant)\n\tif err != nil {\n\t\treturn %s, fmt.Errorf(\"encode a key of the kind %s: %%w\", err)\n\t}\n", fail, kind)
 	}
 }
 
-// codecFile returns the Go file of the codecs of the keys: for each kind, the
-// functions that build and read the parts that the list describes, and the
-// ranges that those parts give.
-func (k *keyList) codecFile() ([]byte, error) {
-	var b bytes.Buffer
-	fmt.Fprintf(&b, "// Code generated by tools/defgen from %s. DO NOT EDIT.\n\n", k.path)
-	b.WriteString("package keyspace\n\nimport (\n\t\"fmt\"\n\n\t\"github.com/osmiadb/osmia/internal/format/ids\"\n\t\"github.com/osmiadb/osmia/internal/gen/defs/keys\"\n\t\"github.com/osmiadb/osmia/internal/format/keyspace/internal/keyenc\"\n)\n\n")
-	b.WriteString("// used keeps the imports in use when no kind needs one of them.\nvar (\n\t_ = fmt.Errorf\n\t_ ids.ObjectID\n)\n\n")
-	for _, kk := range k.kinds {
-		k.kindCodec(&b, kk)
+// codecFiles returns the Go files of the codecs of the keys, by their
+// paths: for each kind, the functions that build and read the parts that the
+// list describes, and the ranges that those parts give. The file of each
+// package holds the kinds that keyPackages gives it, and the file of the
+// shared package also holds Group and GroupID, which read a key of any kind.
+func (k *keyList) codecFiles() (outputs, error) {
+	if err := k.checkKeyPackages(); err != nil {
+		return nil, err
 	}
-	k.groups(&b)
-	return formatGo(k.path, b.Bytes())
+	out := outputs{}
+	for _, name := range keyPackageOrder {
+		c := codecPkg{name: name, q: "keyspace."}
+		if name == sharedKeys {
+			c.q = ""
+		}
+		var b bytes.Buffer
+		fmt.Fprintf(&b, "// Code generated by tools/defgen from %s. DO NOT EDIT.\n\n", k.path)
+		fmt.Fprintf(&b, "package %s\n\nimport (\n\t\"fmt\"\n\n\t\"github.com/osmiadb/osmia/internal/format/ids\"\n\t\"github.com/osmiadb/osmia/internal/gen/defs/keys\"\n\t\"github.com/osmiadb/osmia/internal/format/keyspace/internal/keyenc\"\n", name)
+		if c.q != "" {
+			fmt.Fprintf(&b, "\t%q\n", keyspaceImport)
+		}
+		b.WriteString(")\n\n// used keeps the imports in use when no kind needs one of them.\nvar (\n\t_ = fmt.Errorf\n\t_ ids.ObjectID\n")
+		if c.q != "" {
+			b.WriteString("\t_ keyspace.Span\n")
+		}
+		b.WriteString(")\n\n")
+		for _, kk := range k.kinds {
+			if keyPackages[kk.name] == name {
+				c.kindCodec(&b, kk)
+			}
+		}
+		if name == sharedKeys {
+			k.groups(&b)
+		}
+		src, err := formatGo(k.path, b.Bytes())
+		if err != nil {
+			return nil, err
+		}
+		out[path.Join(keyPackageDir(name), "zz_generated.go")] = src
+	}
+	return out, nil
 }
 
 // kindCodec writes the functions of one kind.
-func (k *keyList) kindCodec(b *bytes.Buffer, kk keyKind) {
+func (c codecPkg) kindCodec(b *bytes.Buffer, kk keyKind) {
 	name, typed, tenant := goName(kk.name), kk.typed(), kk.tenant()
 	suffix, what := "Key", "the key"
 	if !kk.whole() {
@@ -175,6 +293,7 @@ func (k *keyList) kindCodec(b *bytes.Buffer, kk keyKind) {
 
 	// The function that builds the key, or its start.
 	ret, fail, end := "[]byte", "", "\treturn key\n"
+	q := c.q
 	if tenant >= 0 {
 		ret, fail, end = "([]byte, error)", "nil", "\treturn key, nil\n"
 	}
@@ -185,7 +304,7 @@ func (k *keyList) kindCodec(b *bytes.Buffer, kk keyKind) {
 	if tenant >= 0 {
 		b.WriteString("// It fails when the tenant type ID is not valid, or when the tenant ID has\n// the byte that ends a tenant ID in a key.\n")
 	}
-	fmt.Fprintf(b, "func %s%s(%s) %s {\n\tkey := keys.%s.Tag()\n", name, suffix, params(typed), ret, name)
+	fmt.Fprintf(b, "func %s%s(%s) %s {\n\tkey := keys.%s.Tag()\n", name, suffix, c.params(typed), ret, name)
 	for _, p := range typed {
 		appendPart(b, kk.name, p, fail)
 	}
@@ -193,46 +312,40 @@ func (k *keyList) kindCodec(b *bytes.Buffer, kk keyKind) {
 
 	// The function that reads the key, or its start.
 	if len(typed) > 0 {
-		k.decoder(b, kk, suffix)
+		c.decoder(b, kk, suffix)
 	}
 
 	// The range of the keys of one tenant, or of every tenant.
 	if tenant >= 0 {
 		before := typed[:tenant]
-		args := params(before)
+		args := c.params(before)
 		if args != "" {
 			args += ", "
 		}
 		fmt.Fprintf(b, "// %sSpan returns the range of the keys of the kind %s in the\n// scope: the keys of one tenant, the keys with no tenant ID, the keys of a\n// tenant type in a half-open bucket range, or, for AllTenants, the keys of every tenant. It fails when\n// the tenant ID has the byte that ends a tenant ID in a key, or when a\n// bucket range is not valid.\n", name, kk.name)
-		fmt.Fprintf(b, "func %sSpan(%sscope Scope) (Span, error) {\n\tkey := keys.%s.Tag()\n", name, args, name)
+		fmt.Fprintf(b, "func %sSpan(%sscope %sScope) (%sSpan, error) {\n\tkey := keys.%s.Tag()\n", name, args, q, q, name)
 		for _, p := range before {
-			appendPart(b, kk.name, p, "Span{}")
+			appendPart(b, kk.name, p, q+"Span{}")
 		}
-		bucket := "bucketSpan(key, scope.typeID, scope.start, scope.end)"
-		if typed[tenant].encoding == encTenant {
-			bucket = "typeBucketSpan(key, scope.typeID, scope.start, scope.end)"
-		}
-		fmt.Fprintf(b, "\tswitch scope.kind {\n\tcase scopeAll:\n\t\treturn prefixSpan(key), nil\n\tcase scopeBuckets:\n\t\tspan, err := %s\n\t\tif err != nil {\n\t\t\treturn Span{}, fmt.Errorf(\"encode a key of the kind %s: %%w\", err)\n\t\t}\n\t\treturn span, nil\n\t}\n\ttenant := scope.tenant\n", bucket, kk.name)
-		appendPart(b, kk.name, typed[tenant], "Span{}")
-		b.WriteString("\treturn prefixSpan(key), nil\n}\n\n")
+		fmt.Fprintf(b, "\tspan, err := keyenc.ScopeSpan(key, scope, %t)\n\tif err != nil {\n\t\treturn %sSpan{}, fmt.Errorf(\"encode a key of the kind %s: %%w\", err)\n\t}\n\treturn span, nil\n}\n\n", typed[tenant].encoding == encTableTenant, q, kk.name)
 	}
 
 	// The range of the group: the keys with one value of the first part.
 	if len(kk.parts) > 1 && typed != nil && len(typed) > 0 && typed[0].encoding == encUint {
 		first := typed[:1]
 		fmt.Fprintf(b, "// %sGroupSpan returns the range of the keys of the kind %s with the\n// %s.\n", name, kk.name, partText(first[0]))
-		fmt.Fprintf(b, "func %sGroupSpan(%s) Span {\n\tkey := keys.%s.Tag()\n", name, params(first), name)
+		fmt.Fprintf(b, "func %sGroupSpan(%s) %sSpan {\n\tkey := keys.%s.Tag()\n", name, c.params(first), q, name)
 		appendPart(b, kk.name, first[0], "")
-		b.WriteString("\treturn prefixSpan(key)\n}\n\n")
+		b.WriteString("\treturn keyenc.PrefixSpan(key)\n}\n\n")
 	}
 }
 
 // decoder writes the function that reads the typed parts of a key of kk.
-func (k *keyList) decoder(b *bytes.Buffer, kk keyKind, suffix string) {
+func (c codecPkg) decoder(b *bytes.Buffer, kk keyKind, suffix string) {
 	name, typed, tenant := goName(kk.name), kk.typed(), kk.tenant()
 	results := make([]string, 0, len(typed)+2)
 	for _, p := range typed {
-		results = append(results, partParam(p)+" "+partType(p))
+		results = append(results, partParam(p)+" "+c.partType(p))
 	}
 	zero := make([]string, 0, len(typed)+2)
 	for _, p := range typed {
@@ -242,7 +355,7 @@ func (k *keyList) decoder(b *bytes.Buffer, kk keyKind, suffix string) {
 		case encString:
 			zero = append(zero, `""`)
 		default:
-			zero = append(zero, "Tenant{}")
+			zero = append(zero, c.q+"Tenant{}")
 		}
 	}
 	if !kk.whole() {
@@ -266,7 +379,7 @@ func (k *keyList) decoder(b *bytes.Buffer, kk keyKind, suffix string) {
 	if kk.whole() {
 		b.WriteString("\tvar rest []byte\n")
 	}
-	fmt.Fprintf(b, "\trest, err = cutTag(key, keys.%s)\n\tif err != nil {\n\t\treturn %s, err\n\t}\n", name, fail)
+	fmt.Fprintf(b, "\trest, err = keyenc.CutTag(key, keys.%s)\n\tif err != nil {\n\t\treturn %s, err\n\t}\n", name, fail)
 	wrap := fmt.Sprintf("\tif err != nil {\n\t\treturn %s, fmt.Errorf(\"decode a %s key: %%w\", err)\n\t}\n", fail, kk.name)
 	for _, p := range typed {
 		v := partParam(p)
@@ -281,9 +394,9 @@ func (k *keyList) decoder(b *bytes.Buffer, kk keyKind, suffix string) {
 		case encString:
 			fmt.Fprintf(b, "\t%s, rest, err = keyenc.DecodeString(rest)\n%s", v, wrap)
 		case encTenant:
-			fmt.Fprintf(b, "\ttenant, rest, err = decodeTenant(rest)\n%s", wrap)
+			fmt.Fprintf(b, "\ttenant, rest, err = keyenc.DecodeTenant(rest)\n%s", wrap)
 		case encTableTenant:
-			fmt.Fprintf(b, "\ttenant, rest, err = decodeTableTenant(rest, tenantTypeID)\n%s", wrap)
+			fmt.Fprintf(b, "\ttenant, rest, err = keyenc.DecodeTableTenant(rest, tenantTypeID)\n%s", wrap)
 		}
 	}
 	names := make([]string, len(typed))
@@ -342,7 +455,7 @@ func Group(key []byte) int {
 		fmt.Fprintf(b, "\tcase %s:\n\t\t_, rest, err = keyenc.DecodeUint(key[tag:])\n", strings.Join(uints, ", "))
 	}
 	if len(tenants) > 0 {
-		fmt.Fprintf(b, "\tcase %s:\n\t\t_, rest, err = decodeTenant(key[tag:])\n", strings.Join(tenants, ", "))
+		fmt.Fprintf(b, "\tcase %s:\n\t\t_, rest, err = keyenc.DecodeTenant(key[tag:])\n", strings.Join(tenants, ", "))
 	}
 	b.WriteString(`	default:
 		return tag

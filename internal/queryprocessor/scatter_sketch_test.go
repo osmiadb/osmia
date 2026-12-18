@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -172,14 +173,14 @@ func TestShardViewsReadTheKeysOfTheirShardAlone(t *testing.T) {
 		}
 		return len(got), got
 	}
-	all, err := keyspace.TableRowSpan(ids.ObjectID(tableID), keyspace.AllTenants())
+	all, err := tablekey.TableRowSpan(ids.ObjectID(tableID), keyspace.AllTenants())
 	if err != nil {
 		t.Fatal(err)
 	}
 	total := 0
 	for _, sid := range shardmap.DefaultDataShardIDs() {
 		tn := byShard[sid][0]
-		span, err := keyspace.TableRowSpan(ids.ObjectID(tableID), keyspace.ForTenant(ids.TenantTypeID(typeID), tn).Scope())
+		span, err := tablekey.TableRowSpan(ids.ObjectID(tableID), keyspace.ForTenant(ids.TenantTypeID(typeID), tn).Scope())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -245,15 +246,15 @@ func TestColumnarKeysOfATenantRouteToItsShard(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		w, _ := keyspace.ColumnarWatermarkKey(9, kt)
-		m, _ := keyspace.ColumnarMarkKey(9, kt, 3)
+		w, _ := tablekey.ColumnarWatermarkKey(9, kt)
+		m, _ := tablekey.ColumnarMarkKey(9, kt, 3)
 		for _, key := range [][]byte{w, m} {
 			if sn, err := mv.shardForKey(key); err != nil || sn != byID[sh.ID()] {
 				t.Fatalf("the key %x of the tenant %s goes to %v (%v), want %s", key, tn, sn, err, sh.ID())
 			}
 		}
-		ws, _ := keyspace.ColumnarWatermarkSpan(9, kt.Scope())
-		ms, _ := keyspace.ColumnarMarkSpan(9, kt.Scope())
+		ws, _ := tablekey.ColumnarWatermarkSpan(9, kt.Scope())
+		ms, _ := tablekey.ColumnarMarkSpan(9, kt.Scope())
 		for k, span := range map[keys.Kind]keyspace.Span{keys.ColumnarWatermark: ws, keys.ColumnarMark: ms} {
 			if got, single := singleTenantRange(k, span.Start, span.End, ids.TenantTypeID(typeID)); !single || got != kt {
 				t.Fatalf("the range of the %s keys of the tenant %s is in the tenant: %t", k.Name(), tn, single)

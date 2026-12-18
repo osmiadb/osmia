@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
@@ -30,25 +31,25 @@ func ofTenant(t *testing.T, key []byte, tn keyspace.Tenant) bool {
 	kind, _ := keys.KindOf(key)
 	switch kind {
 	case keys.OutboxMeta:
-		span, err := keyspace.OutboxSenderMetaSpan(tn.Scope())
+		span, err := outboxkey.OutboxSenderMetaSpan(tn.Scope())
 		if err != nil {
 			t.Fatal(err)
 		}
 		return span.Contains(key)
 	case keys.OutboxPayload:
-		_, g, _, err := keyspace.DecodeOutboxPayloadKey(key)
+		_, g, _, err := outboxkey.DecodeOutboxPayloadKey(key)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return g.Src == tn
 	case keys.InboxDedup:
-		k, err := keyspace.DecodeInboxDedupKey(key)
+		k, err := outboxkey.DecodeInboxDedupKey(key)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return k.Dst == tn
 	case keys.RetiredDedup:
-		_, dst, _, err := keyspace.DecodeRetiredDedupKey(key)
+		_, dst, _, err := outboxkey.DecodeRetiredDedupKey(key)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -78,7 +79,7 @@ func TestTenantPurgeRemovesTheStateOfEmitAsyncOfItsTenant(t *testing.T) {
 	// the record of one of them in another hour.
 	for _, dst := range []keyspace.Tenant{acme, beta} {
 		e := oth.must(t, shopT, time.Time{}, oth.emitTo(dst, outboxTarget, 32), oth.emitTo(dst, outboxTarget, 32))
-		d := deliverOf(t, oth, keyspace.OutboxGroup{Src: shopT, Dst: dst, Target: outboxTarget}, 2, commitrequest.StreamLimits{})
+		d := deliverOf(t, oth, outboxkey.OutboxGroup{Src: shopT, Dst: dst, Target: outboxTarget}, 2, commitrequest.StreamLimits{})
 		snd.must(t, global, e.CommitTime.Add(time.Microsecond), d)
 		snd.must(t, global, time.Time{}, commitrequest.OutboxRetireDedup{Dst: dst, EventIDs: [][16]byte{d.Events[0].Event.EventID}})
 	}

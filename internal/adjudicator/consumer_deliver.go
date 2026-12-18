@@ -9,6 +9,8 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 )
 
 // ringPlan is what a decision of the deliveries did to the scheduler: the
@@ -54,12 +56,12 @@ func (c *runConsumer) unparkInPlan(part string) {
 // in the band b waits for a redelivery or is deferred, and is due. A
 // redelivery counts in the deliveries of the event, and the delivery after
 // a DEFER does not.
-func (r *streamRun) redeliver(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand, id [16]byte, f keyspace.ConsumerInflight) bool {
+func (r *streamRun) redeliver(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, f consumerkey.ConsumerInflight) bool {
 	old := f
-	if f.State == keyspace.StateRetryWaiting {
+	if f.State == consumerkey.StateRetryWaiting {
 		f.DeliverCount++
 	}
-	f.State, f.DueAt, f.AckWaitMicros, f.DeliveredAt = keyspace.StateDelivering, r.now.Add(c.def.AckWaitMicros), c.def.AckWaitMicros, r.now
+	f.State, f.DueAt, f.AckWaitMicros, f.DeliveredAt = consumerkey.StateDelivering, r.now.Add(c.def.AckWaitMicros), c.def.AckWaitMicros, r.now
 	f.Token, f.ReceiptSeekEpoch = randomUint64(), t.stats.SeekEpoch
 	if !r.putActive(c, t, b, id, f, &old) {
 		return false
@@ -69,19 +71,19 @@ func (r *streamRun) redeliver(c *runConsumer, t *runCTenant, b keyspace.Consumer
 
 // deliverPending delivers the event of t, a tenant of c, that waits for a
 // delivery in the band b with the key and the value of kv.
-func (r *streamRun) deliverPending(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand, kv commitrequest.KeyValue) bool {
-	_, _, _, pos, id, err := keyspace.DecodeConsumerPendingKey(kv.Key)
+func (r *streamRun) deliverPending(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, kv commitrequest.KeyValue) bool {
+	_, _, _, pos, id, err := consumerkey.DecodeConsumerPendingKey(kv.Key)
 	if err != nil {
 		r.err = err
 		return false
 	}
-	p, err := keyspace.DecodeConsumerPending(kv.Value)
+	p, err := consumerkey.DecodeConsumerPending(kv.Value)
 	if err != nil {
 		r.err = fmt.Errorf("consumer %d: %w", c.id, err)
 		return false
 	}
-	f := keyspace.ConsumerInflight{
-		Event: p.Event, State: keyspace.StateDelivering, DueAt: r.now.Add(c.def.AckWaitMicros), Place: pos,
+	f := consumerkey.ConsumerInflight{
+		Event: p.Event, State: consumerkey.StateDelivering, DueAt: r.now.Add(c.def.AckWaitMicros), Place: pos,
 		AckWaitMicros: c.def.AckWaitMicros, DeliveredAt: r.now, Token: randomUint64(), ReceiptSeekEpoch: t.stats.SeekEpoch,
 		DeliverCount: p.DeliverCount + 1, DeferCount: p.DeferCount, RedriveCount: p.RedriveCount, FromRedrive: p.FromRedrive, LastError: p.LastError,
 	}
@@ -90,7 +92,7 @@ func (r *streamRun) deliverPending(c *runConsumer, t *runCTenant, b keyspace.Con
 		if lock == nil {
 			return false
 		}
-		r.cput(lock, keyspace.EncodeStreamEventIDValue(id))
+		r.cput(lock, streamkey.EncodeStreamEventIDValue(id))
 		t.stats.Band(b).BlockedKeyCount++
 	}
 	if !r.putActive(c, t, b, id, f, nil) || !r.removePending(c, t, b, kv.Key, pos.QueuedAt, p.Event, true) {
@@ -101,9 +103,9 @@ func (r *streamRun) deliverPending(c *runConsumer, t *runCTenant, b keyspace.Con
 
 // delivered records the delivery of the event id of t, a tenant of c, with
 // the record f, for the answer.
-func (r *streamRun) delivered(c *runConsumer, t *runCTenant, id [16]byte, f keyspace.ConsumerInflight) bool {
-	receipt, err := keyspace.EncodeReceipt(keyspace.Receipt{
-		Kind: keyspace.ReceiptDelivery, ObjectID: c.id, EventID: id, SeekEpoch: f.ReceiptSeekEpoch, Token: f.Token, Tenant: t.tenant,
+func (r *streamRun) delivered(c *runConsumer, t *runCTenant, id [16]byte, f consumerkey.ConsumerInflight) bool {
+	receipt, err := streamkey.EncodeReceipt(streamkey.Receipt{
+		Kind: streamkey.ReceiptDelivery, ObjectID: c.id, EventID: id, SeekEpoch: f.ReceiptSeekEpoch, Token: f.Token, Tenant: t.tenant,
 	})
 	if err != nil {
 		r.err = err
@@ -151,7 +153,7 @@ func (c *runConsumer) skipOf(part string) []byte {
 // scan starts, before its first read. gate is the seekGate of the band, or
 // nil.
 type bandScan struct {
-	band    keyspace.ConsumerBand
+	band    consumerkey.ConsumerBand
 	from    []byte
 	gate    []byte
 	loaded  bool
@@ -191,7 +193,7 @@ func (r *streamRun) scanHead(t *runCTenant, s *bandScan) (kv commitrequest.KeyVa
 // atBand returns key, a key of the events of t that wait for a delivery in
 // either band, or a cursor among them, at the same place in the band b. It
 // returns nil, the start of the band, for nil.
-func (t *runCTenant) atBand(b keyspace.ConsumerBand, key []byte) []byte {
+func (t *runCTenant) atBand(b consumerkey.ConsumerBand, key []byte) []byte {
 	mark := t.keys.PendingSpan(b).Start
 	if len(key) < len(mark) {
 		return nil
@@ -214,7 +216,7 @@ func (t *runCTenant) atBand(b keyspace.ConsumerBand, key []byte) []byte {
 // place is before it has an ordering key that an event in process holds. A
 // scan that reached the keys of the decision pauses once it read one key,
 // so that each decision moves the cursor.
-func (r *streamRun) unlockedHead(c *runConsumer, t *runCTenant, start []byte, bound *keyspace.ConsumerQueuePos) (b keyspace.ConsumerBand, kv commitrequest.KeyValue, nextSkip []byte, res scanResult, ok bool) {
+func (r *streamRun) unlockedHead(c *runConsumer, t *runCTenant, start []byte, bound *consumerkey.ConsumerQueuePos) (b consumerkey.ConsumerBand, kv commitrequest.KeyValue, nextSkip []byte, res scanResult, ok bool) {
 	gate, err := seekGate(c, t)
 	if err != nil {
 		r.err = err
@@ -232,17 +234,17 @@ func (r *streamRun) unlockedHead(c *runConsumer, t *runCTenant, start []byte, bo
 		scans = append(scans, s)
 	}
 	skip := start
-	n := len(t.keys.PendingSpan(keyspace.BandInStream).Start)
+	n := len(t.keys.PendingSpan(consumerkey.BandInStream).Start)
 	newest := defectOn(defectOutOfOrder)
 	var found *commitrequest.KeyValue
-	var foundBand keyspace.ConsumerBand
+	var foundBand consumerkey.ConsumerBand
 	read := false
 	for {
 		var cur *bandScan
 		var head commitrequest.KeyValue
 		for _, s := range scans {
 			if found != nil && s.unread() {
-				return foundBand, *found, t.atBand(keyspace.BandInStream, found.Key), scanFound, true
+				return foundBand, *found, t.atBand(consumerkey.BandInStream, found.Key), scanFound, true
 			}
 			e, has, ok := r.scanHead(t, s)
 			if !ok {
@@ -255,7 +257,7 @@ func (r *streamRun) unlockedHead(c *runConsumer, t *runCTenant, start []byte, bo
 		if cur == nil {
 			break
 		}
-		_, _, _, place, _, err := keyspace.DecodeConsumerPendingKey(head.Key)
+		_, _, _, place, _, err := consumerkey.DecodeConsumerPendingKey(head.Key)
 		if err != nil {
 			r.err = fmt.Errorf("consumer %d: %w", c.id, err)
 			return 0, kv, nil, 0, false
@@ -270,7 +272,7 @@ func (r *streamRun) unlockedHead(c *runConsumer, t *runCTenant, start []byte, bo
 		r.con.scanned++
 		read = true
 		cur.entries = cur.entries[1:]
-		p, err := keyspace.DecodeConsumerPending(head.Value)
+		p, err := consumerkey.DecodeConsumerPending(head.Value)
 		if err != nil {
 			r.err = fmt.Errorf("consumer %d: %w", c.id, err)
 			return 0, kv, nil, 0, false
@@ -288,13 +290,13 @@ func (r *streamRun) unlockedHead(c *runConsumer, t *runCTenant, start []byte, bo
 		case free && newest:
 			found, foundBand = &head, cur.band
 		case free:
-			return cur.band, head, t.atBand(keyspace.BandInStream, head.Key), scanFound, true
+			return cur.band, head, t.atBand(consumerkey.BandInStream, head.Key), scanFound, true
 		default:
-			skip = append(t.atBand(keyspace.BandInStream, head.Key), 0)
+			skip = append(t.atBand(consumerkey.BandInStream, head.Key), 0)
 		}
 	}
 	if found != nil {
-		return foundBand, *found, t.atBand(keyspace.BandInStream, found.Key), scanFound, true
+		return foundBand, *found, t.atBand(consumerkey.BandInStream, found.Key), scanFound, true
 	}
 	return 0, kv, skip, scanNone, true
 }
@@ -312,8 +314,8 @@ func seekGate(c *runConsumer, t *runCTenant) ([]byte, error) {
 	if !ok {
 		return nil, nil
 	}
-	pos := keyspace.ConsumerQueuePos{QueuedAt: backfill.At, EnqueueSeq: backfill.Seq}
-	return keyspace.ConsumerPendingKey(c.id, t.tenant, keyspace.BandInStream, pos, [16]byte(bytes.Repeat([]byte{0xff}, 16)))
+	pos := consumerkey.ConsumerQueuePos{QueuedAt: backfill.At, EnqueueSeq: backfill.Seq}
+	return consumerkey.ConsumerPendingKey(c.id, t.tenant, consumerkey.BandInStream, pos, [16]byte(bytes.Repeat([]byte{0xff}, 16)))
 }
 
 // fromWindow returns the keys of the range of the kind k of t from the key
@@ -361,9 +363,9 @@ func (r *streamRun) fromWindow(t *runCTenant, k int, pos []byte) (entries []comm
 // dueRef is an event in process that waits for its next delivery and is
 // due: its band, its event ID, and its place.
 type dueRef struct {
-	band  keyspace.ConsumerBand
+	band  consumerkey.ConsumerBand
 	id    [16]byte
-	place keyspace.ConsumerQueuePos
+	place consumerkey.ConsumerQueuePos
 }
 
 // dueWaiting returns the due event of t, a tenant of c, that waits for a
@@ -389,7 +391,7 @@ func (r *streamRun) dueWaiting(c *runConsumer, t *runCTenant) (ref dueRef, found
 					return ref, false, false
 				}
 				for _, e := range entries {
-					_, _, _, _, due, _, err := keyspace.DecodeConsumerStateDueKey(e.Key)
+					_, _, _, _, due, _, err := consumerkey.DecodeConsumerStateDueKey(e.Key)
 					if err != nil {
 						r.err = err
 						return ref, false, false
@@ -399,7 +401,7 @@ func (r *streamRun) dueWaiting(c *runConsumer, t *runCTenant) (ref dueRef, found
 						break
 					}
 					r.con.scanned++
-					u, err := keyspace.DecodeConsumerUnsettled(e.Value)
+					u, err := consumerkey.DecodeConsumerUnsettled(e.Value)
 					if err != nil {
 						r.err = fmt.Errorf("consumer %d: %w", c.id, err)
 						return ref, false, false
@@ -462,7 +464,7 @@ func (r *streamRun) pick(c *runConsumer, tenant keyspace.Tenant, startSkip []byt
 	}
 	nextSkip = startSkip
 	if room && t.stats.PendingCount() > 0 {
-		var bound *keyspace.ConsumerQueuePos
+		var bound *consumerkey.ConsumerQueuePos
 		if hasDue {
 			bound = &due.place
 		}
@@ -517,7 +519,7 @@ func (r *streamRun) dueTenants(c *runConsumer, limit int) (parts []string, more,
 	}
 	entries := c.waitDue.Peek(limit + 1)
 	for i, e := range entries {
-		_, at, tenant, err := keyspace.DecodeConsumerWaitDueKey(e.Key)
+		_, at, tenant, err := consumerkey.DecodeConsumerWaitDueKey(e.Key)
 		if err != nil {
 			r.err = err
 			return nil, false, false
@@ -528,7 +530,7 @@ func (r *streamRun) dueTenants(c *runConsumer, limit int) (parts []string, more,
 		if i == limit {
 			return parts, true, true
 		}
-		part, err := keyspace.EncodeStreamTenantPart(tenant)
+		part, err := streamkey.EncodeStreamTenantPart(tenant)
 		if err != nil {
 			r.err = err
 			return nil, false, false
@@ -579,7 +581,7 @@ func (r *streamRun) deliver(op commitrequest.ConsumerDeliver) {
 // deliverTenant makes the deliveries of c to tenant alone, at most limit:
 // the turn of the other tenants does not move.
 func (r *streamRun) deliverTenant(c *runConsumer, tenant keyspace.Tenant, limit int) {
-	part, err := keyspace.EncodeStreamTenantPart(tenant)
+	part, err := streamkey.EncodeStreamTenantPart(tenant)
 	if err != nil {
 		r.err = err
 		return
@@ -691,7 +693,7 @@ func (r *streamRun) deliverRing(c *runConsumer, limit int) {
 			r.more = true
 			break
 		}
-		tenant, err := keyspace.DecodeStreamTenantPart([]byte(v.part))
+		tenant, err := streamkey.DecodeStreamTenantPart([]byte(v.part))
 		if err != nil {
 			r.err = err
 			return
@@ -736,7 +738,7 @@ func (r *streamRun) deliverRing(c *runConsumer, limit int) {
 // is due.
 func (r *streamRun) deliverWalking(c *runConsumer, limit int) {
 	s := c.sched
-	group := keyspace.ConsumerStateGroupSpan(c.id)
+	group := consumerkey.ConsumerStateGroupSpan(c.id)
 	from := s.cursor
 	if len(from) == 0 {
 		from = group.Start
@@ -890,7 +892,7 @@ func (r *streamRun) prefetchTenants(c *runConsumer, tenants []stepTenant) bool {
 		if _, ok := c.byPart[wt.part]; ok {
 			continue
 		}
-		key, err := keyspace.ConsumerTenantStatsKey(c.id, wt.tenant)
+		key, err := consumerkey.ConsumerTenantStatsKey(c.id, wt.tenant)
 		if err != nil {
 			r.err = err
 			return false
@@ -905,7 +907,7 @@ func (r *streamRun) prefetchTenants(c *runConsumer, tenants []stepTenant) bool {
 
 func (r *streamRun) prefetchTenantAt(c *runConsumer, part string, tenant keyspace.Tenant, skip []byte) bool {
 	if _, ok := c.byPart[part]; !ok {
-		key, err := keyspace.ConsumerTenantStatsKey(c.id, tenant)
+		key, err := consumerkey.ConsumerTenantStatsKey(c.id, tenant)
 		if err != nil {
 			r.err = err
 			return false
@@ -925,12 +927,12 @@ func (r *streamRun) prefetchVisits(c *runConsumer, q []visit) bool {
 		if _, ok := c.byPart[v.part]; ok {
 			continue
 		}
-		tenant, err := keyspace.DecodeStreamTenantPart([]byte(v.part))
+		tenant, err := streamkey.DecodeStreamTenantPart([]byte(v.part))
 		if err != nil {
 			r.err = err
 			return false
 		}
-		key, err := keyspace.ConsumerTenantStatsKey(c.id, tenant)
+		key, err := consumerkey.ConsumerTenantStatsKey(c.id, tenant)
 		if err != nil {
 			r.err = err
 			return false
@@ -946,7 +948,7 @@ func (r *streamRun) prefetchVisits(c *runConsumer, q []visit) bool {
 // prefetchPending asks for the first events that wait for a delivery in the
 // band in the Stream of tenant of c, starting from skip when non-nil.
 func (r *streamRun) prefetchPending(c *runConsumer, tenant keyspace.Tenant, skip []byte) bool {
-	span, err := keyspace.ConsumerPendingSpan(c.id, tenant, keyspace.BandInStream)
+	span, err := consumerkey.ConsumerPendingSpan(c.id, tenant, consumerkey.BandInStream)
 	if err != nil {
 		r.err = err
 		return false
@@ -965,7 +967,7 @@ func (r *streamRun) prefetchPending(c *runConsumer, tenant keyspace.Tenant, skip
 type stepTenant struct {
 	part       string
 	tenant     keyspace.Tenant
-	stats      keyspace.ConsumerTenantStats
+	stats      consumerkey.ConsumerTenantStats
 	start, end []byte
 }
 
@@ -981,14 +983,14 @@ func walkStep(id ids.ObjectID, entries []commitrequest.KeyValue, pos []byte, mor
 		if bytes.Compare(e.Key, next) < 0 {
 			continue
 		}
-		_, tenant, rest, err := keyspace.DecodeConsumerStatePrefix(e.Key)
+		_, tenant, rest, err := consumerkey.DecodeConsumerStatePrefix(e.Key)
 		if err != nil {
 			return nil, nil, fmt.Errorf("consumer %d: %w", id, err)
 		}
 		if len(rest) == 0 {
 			return nil, nil, fmt.Errorf("consumer %d has a key of its state with no mark", id)
 		}
-		if tail := keyspace.ConsumerShardTailSpan(id); tail.Contains(e.Key) {
+		if tail := consumerkey.ConsumerShardTailSpan(id); tail.Contains(e.Key) {
 			next = tail.End
 			continue
 		}
@@ -999,11 +1001,11 @@ func walkStep(id ids.ObjectID, entries []commitrequest.KeyValue, pos []byte, mor
 		if rest[0] != 0x01 {
 			return nil, nil, fmt.Errorf("consumer %d has a tenant whose first key of its state is not its counts", id)
 		}
-		st, err := keyspace.DecodeConsumerTenantStats(e.Value)
+		st, err := consumerkey.DecodeConsumerTenantStats(e.Value)
 		if err != nil {
 			return nil, nil, fmt.Errorf("consumer %d: %w", id, err)
 		}
-		part, err := keyspace.EncodeStreamTenantPart(tenant)
+		part, err := streamkey.EncodeStreamTenantPart(tenant)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1026,7 +1028,7 @@ func walkStep(id ids.ObjectID, entries []commitrequest.KeyValue, pos []byte, mor
 func (r *streamRun) walkConsumer(c *runConsumer) {
 	r.more = true
 	s := c.sched
-	group := keyspace.ConsumerStateGroupSpan(c.id)
+	group := consumerkey.ConsumerStateGroupSpan(c.id)
 	pos := s.walk
 	if pos == nil {
 		pos = group.Start
@@ -1057,7 +1059,7 @@ func (r *streamRun) walkConsumer(c *runConsumer) {
 				if delivering == 0 {
 					continue
 				}
-				span, err := keyspace.ConsumerStateDueStateSpan(c.id, wt.tenant, b, keyspace.StateDelivering)
+				span, err := consumerkey.ConsumerStateDueStateSpan(c.id, wt.tenant, b, consumerkey.StateDelivering)
 				if err != nil {
 					r.err = err
 					return
@@ -1070,12 +1072,12 @@ func (r *streamRun) walkConsumer(c *runConsumer) {
 					continue
 				}
 				for _, e := range iw.Peek(n) {
-					_, _, _, _, due, seq, err := keyspace.DecodeConsumerStateDueKey(e.Key)
+					_, _, _, _, due, seq, err := consumerkey.DecodeConsumerStateDueKey(e.Key)
 					if err != nil {
 						r.err = err
 						return
 					}
-					u, err := keyspace.DecodeConsumerUnsettled(e.Value)
+					u, err := consumerkey.DecodeConsumerUnsettled(e.Value)
 					if err != nil {
 						r.err = fmt.Errorf("consumer %d: %w", c.id, err)
 						return

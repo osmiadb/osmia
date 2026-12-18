@@ -10,6 +10,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -29,8 +31,8 @@ const unsettledEventsOf = 3*unsettledChunk + 11
 // none.
 type modelEvent struct {
 	seq   uint64
-	band  keyspace.ConsumerBand
-	state keyspace.ConsumerDeliveryState
+	band  consumerkey.ConsumerBand
+	state consumerkey.ConsumerDeliveryState
 	due   int64
 	key   string
 }
@@ -43,9 +45,9 @@ func unsettledModel(seed uint64) []modelEvent {
 	keys := []string{"", "a", "b", "c"}
 	var out []modelEvent
 	for seq := uint64(1); seq <= unsettledEventsOf; seq++ {
-		e := modelEvent{seq: seq, state: keyspace.ConsumerDeliveryState(r.IntN(4)), key: keys[r.IntN(len(keys))]}
+		e := modelEvent{seq: seq, state: consumerkey.ConsumerDeliveryState(r.IntN(4)), key: keys[r.IntN(len(keys))]}
 		if r.IntN(4) == 0 {
-			e.band = keyspace.BandOutOfStream
+			e.band = consumerkey.BandOutOfStream
 		}
 		if e.state != 0 {
 			e.due = 1000 + int64(r.IntN(20))
@@ -113,23 +115,23 @@ func putUnsettled(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant, tn int, ba
 		}
 		pos := base + e.seq
 		tx.events[pos] = data
-		place := keyspace.ConsumerQueuePos{QueuedAt: ids.EpochMicros(int64(e.seq) * 10), EnqueueSeq: e.seq}
-		ev := keyspace.ConsumerEvent{StreamEventRef: keyspace.StreamEventRef{Pos: pos, Size: uint32(len(data))}, Seq: e.seq, EmittedAt: 100, VisibleAt: 200, OrderingKey: optionalKey(e.key)}
-		u := keyspace.EncodeConsumerUnsettled(keyspace.ConsumerUnsettled{EventID: id, Pos: pos, Place: place})
-		key, err := keyspace.ConsumerUnsettledKey(unsettledConsumerID, kt, e.band, e.seq)
+		place := consumerkey.ConsumerQueuePos{QueuedAt: ids.EpochMicros(int64(e.seq) * 10), EnqueueSeq: e.seq}
+		ev := consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Pos: pos, Size: uint32(len(data))}, Seq: e.seq, EmittedAt: 100, VisibleAt: 200, OrderingKey: optionalKey(e.key)}
+		u := consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: id, Pos: pos, Place: place})
+		key, err := consumerkey.ConsumerUnsettledKey(unsettledConsumerID, kt, e.band, e.seq)
 		put(key, err, u)
 		if e.key != "" {
-			key, err := keyspace.ConsumerUnsettledByOrdKey(unsettledConsumerID, kt, e.band, e.key, e.seq)
+			key, err := consumerkey.ConsumerUnsettledByOrdKey(unsettledConsumerID, kt, e.band, e.key, e.seq)
 			put(key, err, id[:])
 		}
 		if e.state == 0 {
-			key, err := keyspace.ConsumerPendingKey(unsettledConsumerID, kt, e.band, place, id)
-			put(key, err, keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: ev, DeliverCount: e.seq % 3, DeferCount: e.seq % 2, RedriveCount: e.seq}))
+			key, err := consumerkey.ConsumerPendingKey(unsettledConsumerID, kt, e.band, place, id)
+			put(key, err, consumerkey.EncodeConsumerPending(consumerkey.ConsumerPending{Event: ev, DeliverCount: e.seq % 3, DeferCount: e.seq % 2, RedriveCount: e.seq}))
 			continue
 		}
-		key, err = keyspace.ConsumerActiveKey(unsettledConsumerID, kt, e.band, id)
-		put(key, err, keyspace.EncodeConsumerInflight(keyspace.ConsumerInflight{Event: ev, State: e.state, DueAt: ids.EpochMicros(e.due), Place: place, DeliveredAt: 50, DeliverCount: e.seq, DeferCount: 2 * e.seq, RedriveCount: 3 * e.seq}))
-		key, err = keyspace.ConsumerStateDueKey(unsettledConsumerID, kt, e.band, e.state, ids.EpochMicros(e.due), e.seq)
+		key, err = consumerkey.ConsumerActiveKey(unsettledConsumerID, kt, e.band, id)
+		put(key, err, consumerkey.EncodeConsumerInflight(consumerkey.ConsumerInflight{Event: ev, State: e.state, DueAt: ids.EpochMicros(e.due), Place: place, DeliveredAt: 50, DeliverCount: e.seq, DeferCount: 2 * e.seq, RedriveCount: 3 * e.seq}))
+		key, err = consumerkey.ConsumerStateDueKey(unsettledConsumerID, kt, e.band, e.state, ids.EpochMicros(e.due), e.seq)
 		put(key, err, u)
 	}
 }
@@ -188,13 +190,13 @@ var unsettledRanges = []UnsettledRange{
 	{AllStates: true},
 	{AllStates: true, HasSeqLower: true, SeqLower: 20, HasSeqUpper: true, SeqUpper: 150},
 	{Pending: true},
-	{States: []keyspace.ConsumerDeliveryState{keyspace.StateDelivering, keyspace.StateDeferred}, HasSeqUpper: true, SeqUpper: 100},
-	{States: []keyspace.ConsumerDeliveryState{keyspace.StateRetryWaiting}, HasDueLower: true, DueLower: 1005},
+	{States: []consumerkey.ConsumerDeliveryState{consumerkey.StateDelivering, consumerkey.StateDeferred}, HasSeqUpper: true, SeqUpper: 100},
+	{States: []consumerkey.ConsumerDeliveryState{consumerkey.StateRetryWaiting}, HasDueLower: true, DueLower: 1005},
 	{Index: UnsettledByOrderingKey, AllStates: true, OrderingKeys: []string{"a"}},
 	{Index: UnsettledByOrderingKey, AllStates: true, OrderingKeys: []string{"a", "c"}, HasSeqLower: true, SeqLower: 9},
 	{Index: UnsettledByOrderingKey, Pending: true, OrderingKeys: []string{"b"}},
-	{Index: UnsettledByState, States: []keyspace.ConsumerDeliveryState{keyspace.StateDelivering, keyspace.StateRetryWaiting, keyspace.StateDeferred}},
-	{Index: UnsettledByState, States: []keyspace.ConsumerDeliveryState{keyspace.StateRetryWaiting, keyspace.StateDeferred}, HasDueLower: true, DueLower: 1003, HasDueUpper: true, DueUpper: 1015, HasSeqLower: true, SeqLower: 30},
+	{Index: UnsettledByState, States: []consumerkey.ConsumerDeliveryState{consumerkey.StateDelivering, consumerkey.StateRetryWaiting, consumerkey.StateDeferred}},
+	{Index: UnsettledByState, States: []consumerkey.ConsumerDeliveryState{consumerkey.StateRetryWaiting, consumerkey.StateDeferred}, HasDueLower: true, DueLower: 1003, HasDueUpper: true, DueUpper: 1015, HasSeqLower: true, SeqLower: 30},
 }
 
 // A read of the unsettled events of a tenant gives the events of the range
@@ -344,7 +346,7 @@ func TestScanUnsettledEndsAPageAtItsLimit(t *testing.T) {
 // another, and no event with no tenant. A Queue has the band in the Stream
 // alone.
 func TestScanUnsettledOfEveryTenantReadsEachTenant(t *testing.T) {
-	es := []modelEvent{{seq: 1}, {seq: 2, band: keyspace.BandOutOfStream}, {seq: 3, state: keyspace.StateDelivering, due: 5}}
+	es := []modelEvent{{seq: 1}, {seq: 2, band: consumerkey.BandOutOfStream}, {seq: 3, state: consumerkey.StateDelivering, due: 5}}
 	acme, beta := keyspace.ForTenant(typestest.TenantTypeID, "acme"), keyspace.ForTenant(typestest.TenantTypeID, "beta")
 	tx := &streamMemTxn{pageMemTxn: newPageMemTxn(), events: map[uint64][]byte{}}
 	putUnsettled(t, tx, beta, 1, 2000, es)
@@ -363,11 +365,11 @@ func TestScanUnsettledOfEveryTenantReadsEachTenant(t *testing.T) {
 	}
 	// The tenants come in the order of their keys.
 	first, second := "acme", "beta"
-	a, err := keyspace.ConsumerStatePrefix(unsettledConsumerID, acme)
+	a, err := consumerkey.ConsumerStatePrefix(unsettledConsumerID, acme)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := keyspace.ConsumerStatePrefix(unsettledConsumerID, beta)
+	b, err := consumerkey.ConsumerStatePrefix(unsettledConsumerID, beta)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -402,7 +404,7 @@ func (m lookupCountTxn) LookupRangeReverse(lower, upper []byte, fn func(key, val
 
 // filteredModel returns n events, each in the state of state(seq) and due
 // at due(seq).
-func filteredModel(n uint64, state func(seq uint64) keyspace.ConsumerDeliveryState, due func(seq uint64) int64) []modelEvent {
+func filteredModel(n uint64, state func(seq uint64) consumerkey.ConsumerDeliveryState, due func(seq uint64) int64) []modelEvent {
 	var es []modelEvent
 	for seq := uint64(1); seq <= n; seq++ {
 		e := modelEvent{seq: seq, state: state(seq)}
@@ -432,14 +434,14 @@ func TestScanUnsettledCountsTheEntriesThatTheRangeDoesNotTake(t *testing.T) {
 		es   []modelEvent
 		rng  UnsettledRange
 	}{
-		{"by seq", filteredModel(300, func(seq uint64) keyspace.ConsumerDeliveryState {
+		{"by seq", filteredModel(300, func(seq uint64) consumerkey.ConsumerDeliveryState {
 			if inflight[seq] {
-				return keyspace.StateDelivering
+				return consumerkey.StateDelivering
 			}
 			return 0
-		}, func(seq uint64) int64 { return 1000 + int64(seq%7) }), UnsettledRange{States: []keyspace.ConsumerDeliveryState{keyspace.StateDelivering}}},
-		{"by due_at", filteredModel(300, func(uint64) keyspace.ConsumerDeliveryState { return keyspace.StateDeferred }, func(seq uint64) int64 { return 1000 + int64(seq%5) }),
-			UnsettledRange{Index: UnsettledByState, States: []keyspace.ConsumerDeliveryState{keyspace.StateDeferred}, HasSeqLower: true, SeqLower: 290}},
+		}, func(seq uint64) int64 { return 1000 + int64(seq%7) }), UnsettledRange{States: []consumerkey.ConsumerDeliveryState{consumerkey.StateDelivering}}},
+		{"by due_at", filteredModel(300, func(uint64) consumerkey.ConsumerDeliveryState { return consumerkey.StateDeferred }, func(seq uint64) int64 { return 1000 + int64(seq%5) }),
+			UnsettledRange{Index: UnsettledByState, States: []consumerkey.ConsumerDeliveryState{consumerkey.StateDeferred}, HasSeqLower: true, SeqLower: 290}},
 	} {
 		tx, o := newUnsettledTxn(t, c.es, kt)
 		o.Events = &tenantEvents
@@ -507,9 +509,9 @@ func TestScanUnsettledCountsTheEntriesThatTheRangeDoesNotTake(t *testing.T) {
 // follow.
 func TestScanUnsettledLooksAheadOneEntry(t *testing.T) {
 	kt := keyspace.ForTenant(typestest.TenantTypeID, "acme")
-	es := filteredModel(300, func(seq uint64) keyspace.ConsumerDeliveryState {
+	es := filteredModel(300, func(seq uint64) consumerkey.ConsumerDeliveryState {
 		if seq <= 3 {
-			return keyspace.StateDelivering
+			return consumerkey.StateDelivering
 		}
 		return 0
 	}, func(uint64) int64 { return 1000 })
@@ -517,7 +519,7 @@ func TestScanUnsettledLooksAheadOneEntry(t *testing.T) {
 	lookups := 0
 	ctx := lookupCountTxn{noReadTxn: tx, lookups: &lookups}
 	n := 0
-	res, err := ScanUnsettled(ctx, pageStatement(t), o, false, kt, UnsettledRange{States: []keyspace.ConsumerDeliveryState{keyspace.StateDelivering}}, UnsettledPageOptions{Paged: true}, func([]types.Value, int) (PageAction, error) {
+	res, err := ScanUnsettled(ctx, pageStatement(t), o, false, kt, UnsettledRange{States: []consumerkey.ConsumerDeliveryState{consumerkey.StateDelivering}}, UnsettledPageOptions{Paged: true}, func([]types.Value, int) (PageAction, error) {
 		if n++; n == 3 {
 			return PageLookahead, nil
 		}

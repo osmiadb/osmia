@@ -5,6 +5,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 )
 
 // A fenced tenant (FENCE TENANT) takes no delivery. The entry that sets a
@@ -98,7 +100,7 @@ func (r *streamRun) fenced(tenant keyspace.Tenant) bool {
 
 // noteFence records the change of the fence of the tenant in the run.
 func (r *streamRun) noteFence(tenant keyspace.Tenant, fenced bool) bool {
-	part, err := keyspace.EncodeStreamTenantPart(tenant)
+	part, err := streamkey.EncodeStreamTenantPart(tenant)
 	if err != nil {
 		r.err = err
 		return false
@@ -141,7 +143,7 @@ func (r *streamRun) eachFenced(tenant keyspace.Tenant, fn func(c *runConsumer, t
 // giveBack makes each event of t, a tenant of c, in delivery in the band b
 // wait for a delivery again. It reads the keys of all of them first, which
 // MaxShardInflight bounds.
-func (r *streamRun) giveBack(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand) bool {
+func (r *streamRun) giveBack(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand) bool {
 	n := t.stats.Band(b).DeliveringCount
 	if n == 0 {
 		return true
@@ -150,7 +152,7 @@ func (r *streamRun) giveBack(c *runConsumer, t *runCTenant, b keyspace.ConsumerB
 		r.err = fmt.Errorf("consumer %d has a tenant with %d events in delivery, more than %d", c.id, n, MaxShardInflight)
 		return false
 	}
-	w := t.state(b, keyspace.StateDelivering)
+	w := t.state(b, consumerkey.StateDelivering)
 	r.kv.loads.wantWindow(w.Span(), int(n)+1)
 	if !r.kv.load(w) {
 		return false
@@ -166,14 +168,14 @@ func (r *streamRun) giveBack(c *runConsumer, t *runCTenant, b keyspace.ConsumerB
 	}
 	ids := make([][16]byte, 0, len(entries))
 	for _, e := range entries {
-		u, err := keyspace.DecodeConsumerUnsettled(e.Value)
+		u, err := consumerkey.DecodeConsumerUnsettled(e.Value)
 		if err != nil {
 			r.err = fmt.Errorf("consumer %d: %w", c.id, err)
 			return false
 		}
 		ids = append(ids, u.EventID)
 	}
-	records := make([]keyspace.ConsumerInflight, len(ids))
+	records := make([]consumerkey.ConsumerInflight, len(ids))
 	missing := false
 	for i, id := range ids {
 		f, found, ok := r.activeIn(c, t, b, id)
@@ -213,13 +215,13 @@ func (r *streamRun) giveBack(c *runConsumer, t *runCTenant, b keyspace.ConsumerB
 // delivery in the band b wait for a delivery again at its place, with one
 // delivery less. Its place may be before the cursor of the scan of the
 // tenant, which noteInserted moves back. It does not write the counts.
-func (r *streamRun) undeliver(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand, id [16]byte, f keyspace.ConsumerInflight) bool {
+func (r *streamRun) undeliver(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, f consumerkey.ConsumerInflight) bool {
 	n := t.stats.Band(b)
 	if f.DeliverCount == 0 || n.DeliveringCount == 0 || c.meta.ShardInProcessCount == 0 || c.meta.ShardDeliveringCount == 0 {
 		r.err = fmt.Errorf("consumer %d gives back an event in delivery, and its counts hold none", c.id)
 		return false
 	}
-	key, err := keyspace.ConsumerActiveKey(c.id, t.tenant, b, id)
+	key, err := consumerkey.ConsumerActiveKey(c.id, t.tenant, b, id)
 	if err != nil {
 		r.err = err
 		return false
@@ -231,17 +233,17 @@ func (r *streamRun) undeliver(c *runConsumer, t *runCTenant, b keyspace.Consumer
 	r.cdel(key)
 	r.cdel(stateKey)
 	t.active(b).Remove(key)
-	t.state(b, keyspace.StateDelivering).Remove(stateKey)
-	n.Add(keyspace.StateDelivering, -1)
+	t.state(b, consumerkey.StateDelivering).Remove(stateKey)
+	n.Add(consumerkey.StateDelivering, -1)
 	c.meta.ShardInProcessCount--
 	c.meta.ShardDeliveringCount--
 	c.timers = append(c.timers, timerOp{id: id, band: b})
-	pkey, err := keyspace.ConsumerPendingKey(c.id, t.tenant, b, f.Place, id)
+	pkey, err := consumerkey.ConsumerPendingKey(c.id, t.tenant, b, f.Place, id)
 	if err != nil {
 		r.err = err
 		return false
 	}
-	value := keyspace.EncodeConsumerPending(keyspace.ConsumerPending{
+	value := consumerkey.EncodeConsumerPending(consumerkey.ConsumerPending{
 		Event: f.Event, DeliverCount: f.DeliverCount - 1, DeferCount: f.DeferCount,
 		RedriveCount: f.RedriveCount, FromRedrive: f.FromRedrive, LastError: f.LastError,
 	})

@@ -21,7 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/node"
@@ -465,7 +465,7 @@ func clMoveRowValues(t *testing.T, shardDir string) {
 	if len(parts) == 0 {
 		t.Fatal("the shard holds no .cpart file")
 	}
-	span := keyspace.TableRowGroupSpan(parts[0].TableID)
+	span := tablekey.TableRowGroupSpan(parts[0].TableID)
 	var keys, values [][]byte
 	err = m.Tables.Scan(span.Start, span.End, func(key, value []byte) error {
 		keys, values = append(keys, slices.Clone(key)), append(values, slices.Clone(value))
@@ -540,7 +540,7 @@ func TestColumnarStateCheckPassesALateInsert(t *testing.T) {
 	parts := m.ColumnarParts()
 	marks := 0
 	if len(parts) > 0 {
-		span := keyspace.ColumnarMarkGroupSpan(parts[0].TableID)
+		span := tablekey.ColumnarMarkGroupSpan(parts[0].TableID)
 		err = m.Tables.Scan(span.Start, span.End, func(_, _ []byte) error {
 			marks++
 			return nil

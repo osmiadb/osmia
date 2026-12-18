@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -39,18 +40,18 @@ func settleEnv(t *testing.T) (*Processor, uint64, uint64) {
 // of an event of the tenant tn, or of no tenant for the zero Key.
 func deliveryReceipt(t *testing.T, consumer uint64, tn tenant.Key) string {
 	t.Helper()
-	return receiptOfKind(t, keyspace.ReceiptDelivery, consumer, tn)
+	return receiptOfKind(t, streamkey.ReceiptDelivery, consumer, tn)
 }
 
 // receiptOfKind returns a receipt of the kind kind that names the object
 // object and an event of the tenant tn, or of no tenant for the zero Key.
-func receiptOfKind(t *testing.T, kind keyspace.ReceiptKind, object uint64, tn tenant.Key) string {
+func receiptOfKind(t *testing.T, kind streamkey.ReceiptKind, object uint64, tn tenant.Key) string {
 	t.Helper()
-	r := keyspace.Receipt{Kind: kind, ObjectID: ids.ObjectID(object), EventID: [16]byte{1}, SeekEpoch: 1, Token: 7}
+	r := streamkey.Receipt{Kind: kind, ObjectID: ids.ObjectID(object), EventID: [16]byte{1}, SeekEpoch: 1, Token: 7}
 	if id, ok := tn.Get(); ok {
 		r.Tenant = keyspace.ForTenant(ids.TenantTypeID(tn.TypeID()), id)
 	}
-	s, err := keyspace.EncodeReceipt(r)
+	s, err := streamkey.EncodeReceipt(r)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +124,7 @@ func TestASettlementChecksItsPartsAndItsReceiptAtTheCommit(t *testing.T) {
 		{"an ACK of a string that is no receipt", tenant.Key{}, step("ACK ON w 'r'"), reasons.ReceiptInvalid, true},
 		{"an ACK of an empty string", tenant.Key{}, step("ACK ON w ''"), reasons.ReceiptInvalid, true},
 		{"an ACK of the receipt of a scheduled event", tenant.Key{}, step("ACK ON w $p1", str(scheduled)), reasons.ReceiptInvalid, true},
-		{"an ACK of a receipt of a scheduled event that names the Consumer", tenant.Key{}, step("ACK ON w $p1", str(receiptOfKind(t, keyspace.ReceiptScheduled, w, tenant.Key{}))), reasons.ReceiptInvalid, true},
+		{"an ACK of a receipt of a scheduled event that names the Consumer", tenant.Key{}, step("ACK ON w $p1", str(receiptOfKind(t, streamkey.ReceiptScheduled, w, tenant.Key{}))), reasons.ReceiptInvalid, true},
 		{"a CANCEL of the receipt of a delivery", tenant.Key{}, step("CANCEL ON s RECEIPT $p1", str(none)), reasons.ReceiptInvalid, true},
 		{"an ACK of a delivery of another Consumer", tenant.Key{}, step("ACK ON w $p1", str(ofNoConsumer)), reasons.ReceiptInvalid, true},
 		{"a DEFER with a NULL DELAY", tenant.Key{}, step("DEFER ON w $p1 DELAY NULL", str(none)), reasons.InvalidValue, true},
@@ -135,7 +136,7 @@ func TestASettlementChecksItsPartsAndItsReceiptAtTheCommit(t *testing.T) {
 		{"an ACK of an event with no tenant with a tenant ID", acme, step("ACK ON tw $p1", str(twNone)), reasons.TenantMismatch, true},
 		{"an ACK of an event of another tenant", acme, step("ACK ON tw $p1", str(ofOther)), reasons.TenantMismatch, true},
 		{"an ACK of an event of the same tenant ID of another tenant type", acme, step("ACK ON tw $p1", str(ofAcmeOfOtherType)), reasons.TenantMismatch, true},
-		{"a CANCEL of a scheduled event of the same tenant ID of another tenant type", acme, step("CANCEL ON ts RECEIPT $p1", str(receiptOfKind(t, keyspace.ReceiptScheduled, 1, acmeOfOtherType))), reasons.TenantMismatch, true},
+		{"a CANCEL of a scheduled event of the same tenant ID of another tenant type", acme, step("CANCEL ON ts RECEIPT $p1", str(receiptOfKind(t, streamkey.ReceiptScheduled, 1, acmeOfOtherType))), reasons.TenantMismatch, true},
 		{"an ACK on a target with no tenant with a tenant ID", acme, step("ACK ON w $p1", str(none)), reasons.InvalidRequest, true},
 		{"an ACK on a target with TENANT KEY with no tenant ID", tenant.Key{}, step("ACK ON tw $p1", str(twNone)), reasons.InvalidRequest, true},
 		{"a NAK with a DELAY of -1 microsecond", tenant.Key{}, step("NAK ON w $p1 DELAY $p2", str(none), iv(-1)), reasons.InvalidValue, true},

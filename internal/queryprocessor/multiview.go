@@ -15,6 +15,10 @@ import (
 	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -472,7 +476,7 @@ var errCatalogAdvanced = errors.New("the projection of the SHARED tables has a l
 func (p *Processor) openCrossShards(ctx context.Context, shards []Shard, tables []ids.ObjectID, catVer logentry.LSN) (*shardSnap, []*shardSnap, error) {
 	reads := make([]commitrequest.Range, 0, 4*len(tables))
 	for _, id := range tables {
-		for _, sp := range []keyspace.Span{keyspace.TableRowGroupSpan(id), keyspace.IndexEntryGroupSpan(id), keyspace.UniqueEntryGroupSpan(id), keyspace.RowIdMapGroupSpan(id)} {
+		for _, sp := range []keyspace.Span{tablekey.TableRowGroupSpan(id), tablekey.IndexEntryGroupSpan(id), tablekey.UniqueEntryGroupSpan(id), tablekey.RowIdMapGroupSpan(id)} {
 			reads = append(reads, commitrequest.Range{Lower: sp.Start, Upper: sp.End})
 		}
 	}
@@ -756,31 +760,31 @@ func outboxParty(k keys.Kind, key []byte) (keyspace.Tenant, keyspace.Span, error
 	)
 	switch k {
 	case keys.OutboxMeta:
-		if keyspace.OutboxShardMetaSpan().Contains(key) {
+		if outboxkey.OutboxShardMetaSpan().Contains(key) {
 			return keyspace.Tenant{}, keyspace.Span{}, errOutboxShardState
 		}
-		if kt, _, err = keyspace.DecodeOutboxMetaPrefix(key); err != nil {
+		if kt, _, err = outboxkey.DecodeOutboxMetaPrefix(key); err != nil {
 			return keyspace.Tenant{}, keyspace.Span{}, err
 		}
-		span, err := keyspace.OutboxSenderMetaSpan(kt.Scope())
+		span, err := outboxkey.OutboxSenderMetaSpan(kt.Scope())
 		return kt, span, err
 	case keys.OutboxPayload:
-		if hour, kt, _, err = keyspace.DecodeOutboxPayloadPrefix(key); err != nil {
+		if hour, kt, _, err = outboxkey.DecodeOutboxPayloadPrefix(key); err != nil {
 			return keyspace.Tenant{}, keyspace.Span{}, err
 		}
-		span, err := keyspace.OutboxPayloadSpan(hour, kt.Scope())
+		span, err := outboxkey.OutboxPayloadSpan(hour, kt.Scope())
 		return kt, span, err
 	case keys.InboxDedup:
-		if kt, _, err = keyspace.DecodeInboxDedupPrefix(key); err != nil {
+		if kt, _, err = outboxkey.DecodeInboxDedupPrefix(key); err != nil {
 			return keyspace.Tenant{}, keyspace.Span{}, err
 		}
-		span, err := keyspace.InboxDedupSpan(kt.Scope())
+		span, err := outboxkey.InboxDedupSpan(kt.Scope())
 		return kt, span, err
 	}
-	if hour, kt, _, err = keyspace.DecodeRetiredDedupPrefix(key); err != nil {
+	if hour, kt, _, err = outboxkey.DecodeRetiredDedupPrefix(key); err != nil {
 		return keyspace.Tenant{}, keyspace.Span{}, err
 	}
-	span, err := keyspace.RetiredDedupSpan(hour, kt.Scope())
+	span, err := outboxkey.RetiredDedupSpan(hour, kt.Scope())
 	return kt, span, err
 }
 
@@ -808,7 +812,7 @@ func (mv *MultiView) outboxShard(kt keyspace.Tenant) (*shardSnap, error) {
 // otherwise. It fails when the range reaches the keys of the state of the
 // delivery on a shard.
 func (mv *MultiView) outboxShards(k keys.Kind, lower, upper []byte) ([]*shardSnap, error) {
-	if band := keyspace.OutboxShardMetaSpan(); k == keys.OutboxMeta && bytes.Compare(lower, band.End) < 0 && (upper == nil || bytes.Compare(upper, band.Start) > 0) {
+	if band := outboxkey.OutboxShardMetaSpan(); k == keys.OutboxMeta && bytes.Compare(lower, band.End) < 0 && (upper == nil || bytes.Compare(upper, band.Start) > 0) {
 		return nil, errOutboxShardState
 	}
 	if kt, span, err := outboxParty(k, lower); err == nil && upper != nil && bytes.Compare(upper, span.End) <= 0 {
@@ -881,66 +885,66 @@ func singleTenantRange(k keys.Kind, lower, upper []byte, typeID ids.TenantTypeID
 	switch k {
 	case keys.TableRow:
 		var tableID ids.ObjectID
-		tableID, kt, _, err = keyspace.DecodeTableRowPrefix(lower, typeID)
+		tableID, kt, _, err = tablekey.DecodeTableRowPrefix(lower, typeID)
 		if err == nil && kt.HasTenant() {
-			span, err = keyspace.TableRowSpan(tableID, kt.Scope())
+			span, err = tablekey.TableRowSpan(tableID, kt.Scope())
 		}
 	case keys.IndexEntry:
 		var tableID ids.ObjectID
 		var indexID ids.IndexID
-		tableID, indexID, kt, _, err = keyspace.DecodeIndexEntryPrefix(lower, typeID)
+		tableID, indexID, kt, _, err = tablekey.DecodeIndexEntryPrefix(lower, typeID)
 		if err == nil && kt.HasTenant() {
-			span, err = keyspace.IndexEntrySpan(tableID, indexID, kt.Scope())
+			span, err = tablekey.IndexEntrySpan(tableID, indexID, kt.Scope())
 		}
 	case keys.UniqueEntry:
 		var tableID ids.ObjectID
 		var constraintID ids.ConstraintID
-		tableID, constraintID, kt, _, err = keyspace.DecodeUniqueEntryPrefix(lower, typeID)
+		tableID, constraintID, kt, _, err = tablekey.DecodeUniqueEntryPrefix(lower, typeID)
 		if err == nil && kt.HasTenant() {
-			span, err = keyspace.UniqueEntrySpan(tableID, constraintID, kt.Scope())
+			span, err = tablekey.UniqueEntrySpan(tableID, constraintID, kt.Scope())
 		}
 	case keys.AutoIncrement:
 		var tableID ids.ObjectID
 		var colID ids.ColumnID
-		tableID, colID, kt, err = keyspace.DecodeAutoIncrementKey(lower, typeID)
+		tableID, colID, kt, err = tablekey.DecodeAutoIncrementKey(lower, typeID)
 		if err == nil && kt.HasTenant() {
-			span, err = keyspace.AutoIncrementSpan(tableID, colID, kt.Scope())
+			span, err = tablekey.AutoIncrementSpan(tableID, colID, kt.Scope())
 		}
 	case keys.RowIdCounter:
 		var tableID ids.ObjectID
-		tableID, kt, err = keyspace.DecodeRowIdCounterKey(lower, typeID)
+		tableID, kt, err = tablekey.DecodeRowIdCounterKey(lower, typeID)
 		if err == nil && kt.HasTenant() {
-			span, err = keyspace.RowIdCounterSpan(tableID, kt.Scope())
+			span, err = tablekey.RowIdCounterSpan(tableID, kt.Scope())
 		}
 	case keys.RowIdMap:
 		var tableID ids.ObjectID
-		tableID, kt, _, err = keyspace.DecodeRowIdMapPrefix(lower, typeID)
+		tableID, kt, _, err = tablekey.DecodeRowIdMapPrefix(lower, typeID)
 		if err == nil && kt.HasTenant() {
-			span, err = keyspace.RowIdMapSpan(tableID, kt.Scope())
+			span, err = tablekey.RowIdMapSpan(tableID, kt.Scope())
 		}
 	case keys.ColumnarWatermark:
 		var tableID ids.ObjectID
-		tableID, kt, err = keyspace.DecodeColumnarWatermarkKey(lower, typeID)
+		tableID, kt, err = tablekey.DecodeColumnarWatermarkKey(lower, typeID)
 		if err == nil && kt.HasTenant() {
-			span, err = keyspace.ColumnarWatermarkSpan(tableID, kt.Scope())
+			span, err = tablekey.ColumnarWatermarkSpan(tableID, kt.Scope())
 		}
 	case keys.ColumnarMark:
 		var tableID ids.ObjectID
-		tableID, kt, _, err = keyspace.DecodeColumnarMarkPrefix(lower, typeID)
+		tableID, kt, _, err = tablekey.DecodeColumnarMarkPrefix(lower, typeID)
 		if err == nil && kt.HasTenant() {
-			span, err = keyspace.ColumnarMarkSpan(tableID, kt.Scope())
+			span, err = tablekey.ColumnarMarkSpan(tableID, kt.Scope())
 		}
 	case keys.StreamEvent:
 		var streamID ids.ObjectID
-		streamID, kt, _, err = keyspace.DecodeStreamEventPrefix(lower)
+		streamID, kt, _, err = streamkey.DecodeStreamEventPrefix(lower)
 		if err == nil && kt.HasTenant() {
-			span, err = keyspace.StreamEventSpan(streamID, kt.Scope())
+			span, err = streamkey.StreamEventSpan(streamID, kt.Scope())
 		}
 	case keys.ConsumerState:
 		var consumerID ids.ObjectID
-		consumerID, kt, _, err = keyspace.DecodeConsumerStatePrefix(lower)
+		consumerID, kt, _, err = consumerkey.DecodeConsumerStatePrefix(lower)
 		if err == nil && kt.HasTenant() {
-			span, err = keyspace.ConsumerStateSpan(consumerID, kt.Scope())
+			span, err = consumerkey.ConsumerStateSpan(consumerID, kt.Scope())
 		}
 	case keys.TenantFence:
 		kt, err = keyspace.DecodeTenantFenceKey(lower)
@@ -965,11 +969,11 @@ func noTenantStreamRange(lower, upper []byte) bool {
 	if upper == nil {
 		return false
 	}
-	streamID, kt, _, err := keyspace.DecodeStreamEventPrefix(lower)
+	streamID, kt, _, err := streamkey.DecodeStreamEventPrefix(lower)
 	if err != nil || kt.HasTenant() {
 		return false
 	}
-	span, err := keyspace.StreamEventSpan(streamID, kt.Scope())
+	span, err := streamkey.StreamEventSpan(streamID, kt.Scope())
 	return err == nil && bytes.Compare(upper, span.End) <= 0
 }
 
@@ -981,11 +985,11 @@ func noTenantConsumerRange(lower, upper []byte) bool {
 	if upper == nil {
 		return false
 	}
-	consumerID, kt, _, err := keyspace.DecodeConsumerStatePrefix(lower)
+	consumerID, kt, _, err := consumerkey.DecodeConsumerStatePrefix(lower)
 	if err != nil || kt.HasTenant() {
 		return false
 	}
-	span, err := keyspace.ConsumerTenantStateSpan(consumerID, kt)
+	span, err := consumerkey.ConsumerTenantStateSpan(consumerID, kt)
 	return err == nil && bytes.Compare(lower, span.Start) >= 0 && bytes.Compare(upper, span.End) <= 0
 }
 
@@ -1057,9 +1061,9 @@ func (mv *MultiView) streamShardForKey(k keys.Kind, key []byte) (*shardSnap, err
 	case keys.StreamMeta:
 		return nil, fmt.Errorf("a key of the kind %s belongs to each shard, so a read of one such key has no shard", k.Name())
 	case keys.ConsumerState:
-		_, kt, _, err = keyspace.DecodeConsumerStatePrefix(key)
+		_, kt, _, err = consumerkey.DecodeConsumerStatePrefix(key)
 	default:
-		_, kt, _, err = keyspace.DecodeStreamEventPrefix(key)
+		_, kt, _, err = streamkey.DecodeStreamEventPrefix(key)
 	}
 	if err != nil {
 		return nil, err
@@ -1112,21 +1116,21 @@ func (mv *MultiView) shardForKey(key []byte) (*shardSnap, error) {
 	var kt keyspace.Tenant
 	switch kind {
 	case keys.TableRow:
-		_, kt, _, err = keyspace.DecodeTableRowPrefix(key, typ)
+		_, kt, _, err = tablekey.DecodeTableRowPrefix(key, typ)
 	case keys.IndexEntry:
-		_, _, kt, _, err = keyspace.DecodeIndexEntryPrefix(key, typ)
+		_, _, kt, _, err = tablekey.DecodeIndexEntryPrefix(key, typ)
 	case keys.UniqueEntry:
-		_, _, kt, _, err = keyspace.DecodeUniqueEntryPrefix(key, typ)
+		_, _, kt, _, err = tablekey.DecodeUniqueEntryPrefix(key, typ)
 	case keys.AutoIncrement:
-		_, _, kt, err = keyspace.DecodeAutoIncrementKey(key, typ)
+		_, _, kt, err = tablekey.DecodeAutoIncrementKey(key, typ)
 	case keys.RowIdCounter:
-		_, kt, err = keyspace.DecodeRowIdCounterKey(key, typ)
+		_, kt, err = tablekey.DecodeRowIdCounterKey(key, typ)
 	case keys.RowIdMap:
-		_, kt, _, err = keyspace.DecodeRowIdMapKey(key, typ)
+		_, kt, _, err = tablekey.DecodeRowIdMapKey(key, typ)
 	case keys.ColumnarWatermark:
-		_, kt, err = keyspace.DecodeColumnarWatermarkKey(key, typ)
+		_, kt, err = tablekey.DecodeColumnarWatermarkKey(key, typ)
 	case keys.ColumnarMark:
-		_, kt, _, err = keyspace.DecodeColumnarMarkKey(key, typ)
+		_, kt, _, err = tablekey.DecodeColumnarMarkKey(key, typ)
 	}
 	if err != nil {
 		return nil, err
@@ -1185,7 +1189,7 @@ func (mv *MultiView) StreamEvent(key []byte, pos uint64) ([]byte, error) {
 	if err := mv.acct.Check(); err != nil {
 		return nil, err
 	}
-	id, _, _, err := keyspace.DecodeStreamEventPrefix(key)
+	id, _, _, err := streamkey.DecodeStreamEventPrefix(key)
 	if err != nil {
 		return nil, err
 	}
@@ -1214,9 +1218,9 @@ func (mv *MultiView) StreamEventAt(streamID logentry.StreamID, key []byte, pos u
 	var err error
 	switch kind, _ := keys.KindOf(key); kind {
 	case keys.ConsumerState:
-		_, kt, _, err = keyspace.DecodeConsumerStatePrefix(key)
+		_, kt, _, err = consumerkey.DecodeConsumerStatePrefix(key)
 	default:
-		_, kt, _, err = keyspace.DecodeStreamEventPrefix(key)
+		_, kt, _, err = streamkey.DecodeStreamEventPrefix(key)
 	}
 	if err != nil {
 		return nil, err

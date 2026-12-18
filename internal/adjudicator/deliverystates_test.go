@@ -11,6 +11,8 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -37,8 +39,8 @@ func (e *consumerEnv) queueBytes(t *testing.T, c Consumer) (uint64, int) {
 	t.Helper()
 	keys := e.streamKeys()
 	var bytes uint64
-	if v, ok := keys[string(keyspace.StreamShardStatsKey(c.Stream))]; ok {
-		st, err := keyspace.DecodeStreamShardStats(v)
+	if v, ok := keys[string(streamkey.StreamShardStatsKey(c.Stream))]; ok {
+		st, err := streamkey.DecodeStreamShardStats(v)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -46,7 +48,7 @@ func (e *consumerEnv) queueBytes(t *testing.T, c Consumer) (uint64, int) {
 	}
 	visible := 0
 	for k := range keys {
-		if _, _, _, err := keyspace.DecodeStreamBySeqKey([]byte(k)); err == nil {
+		if _, _, _, err := streamkey.DecodeStreamBySeqKey([]byte(k)); err == nil {
 			visible++
 		}
 	}
@@ -149,7 +151,7 @@ func TestADeferKeepsTheDeliveriesAndMaxDeferMovesToTheDLQ(t *testing.T) {
 	d := e.deliverTo(t, c, "a", 1)[0]
 	defer1 := func(d commitrequest.Delivery, reason string) {
 		t.Helper()
-		r, err := keyspace.DecodeReceipt(d.Receipt)
+		r, err := streamkey.DecodeReceipt(d.Receipt)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -180,10 +182,10 @@ func TestADeferKeepsTheDeliveriesAndMaxDeferMovesToTheDLQ(t *testing.T) {
 		t.Fatalf("after the second DEFER the deliveries are %+v, want the event with 2 DEFERs and 1 delivery", again)
 	}
 	defer1(again[0], "")
-	part, _ := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
+	part, _ := streamkey.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
 	ts := e.checkConsumer(t, c).tenants[string(part)]
 	dl, ok := ts.dlq[first.Event.EventID]
-	if !ok || dl.Reason != keyspace.DeadLetterMaxDefer || dl.DeferCount != 2 || dl.DeliverCount != 1 || !dl.LastError.IsSome() || dl.LastError != opt.Some("rate limited") {
+	if !ok || dl.Reason != consumerkey.DeadLetterMaxDefer || dl.DeferCount != 2 || dl.DeliverCount != 1 || !dl.LastError.IsSome() || dl.LastError != opt.Some("rate limited") {
 		t.Fatalf("the DEFER at max_defer left the DLQ record %+v, %v, want MAX_DEFER with 2 DEFERs, 1 delivery, and the reason", dl, ok)
 	}
 	if got := e.deliver(t, c, 10); len(got) != 1 || tenantID(got[0].Tenant) != "a" || got[0].EventID == first.Event.EventID {
@@ -227,7 +229,7 @@ func TestARedeliveryKeepsThePlaceOfItsEvent(t *testing.T) {
 	if n := st.meta.ShardInProcessCount; n != 1 {
 		t.Fatalf("%d events in process, want the second event", n)
 	}
-	r, err := keyspace.DecodeReceipt(st.receiptOf(t, emitIDs(evs[1])[0]))
+	r, err := streamkey.DecodeReceipt(st.receiptOf(t, emitIDs(evs[1])[0]))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,11 +258,11 @@ func (s *consumerState) receiptOf(t *testing.T, id [16]byte) string {
 		if !ok {
 			continue
 		}
-		tenant, err := keyspace.DecodeStreamTenantPart([]byte(part))
+		tenant, err := streamkey.DecodeStreamTenantPart([]byte(part))
 		if err != nil {
 			t.Fatal(err)
 		}
-		r, err := keyspace.EncodeReceipt(keyspace.Receipt{Kind: keyspace.ReceiptDelivery, ObjectID: 10, EventID: id, SeekEpoch: f.ReceiptSeekEpoch, Token: f.Token, Tenant: tenant})
+		r, err := streamkey.EncodeReceipt(streamkey.Receipt{Kind: streamkey.ReceiptDelivery, ObjectID: 10, EventID: id, SeekEpoch: f.ReceiptSeekEpoch, Token: f.Token, Tenant: tenant})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -282,7 +284,7 @@ func TestAnEventPutInTheDLQReachesItsConsumerAlone(t *testing.T) {
 	e.mustCommit(t, e.event(1, "a", ""))
 	op := commitrequest.ConsumerInsertDLQ{
 		Stream: 1, Consumer: c1.ID, Event: logentry.StreamEvent{EventID: [16]byte{0x09, 15: 1}, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a", Payload: []byte("x")},
-		Reason: keyspace.DeadLetterMaxDeliver, LastError: opt.Some("502"), DeliverCount: 20, DeferCount: 3, RedriveCount: 1,
+		Reason: consumerkey.DeadLetterMaxDeliver, LastError: opt.Some("502"), DeliverCount: 20, DeferCount: 3, RedriveCount: 1,
 	}
 	ans := e.mustCommit(t, op)
 	if len(ans.Emits) != 1 || ans.Emits[0].Seq != 2 || ans.Emits[0].EventID != op.Event.EventID {
@@ -291,10 +293,10 @@ func TestAnEventPutInTheDLQReachesItsConsumerAlone(t *testing.T) {
 	e.backfillAll(t, c2)
 	e.mustCommit(t, seekOf(c2, "a", commitrequest.SeekEarliest, 0, 0))
 	e.backfillAll(t, c2)
-	part, _ := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
+	part, _ := streamkey.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
 	ts := e.checkConsumer(t, c1).tenants[string(part)]
 	dl, ok := ts.dlq[op.Event.EventID]
-	if !ok || dl.Reason != keyspace.DeadLetterMaxDeliver || dl.DeliverCount != 20 || dl.DeferCount != 3 || dl.RedriveCount != 1 || dl.LastError != opt.Some("502") || dl.Event.Seq != 2 {
+	if !ok || dl.Reason != consumerkey.DeadLetterMaxDeliver || dl.DeliverCount != 20 || dl.DeferCount != 3 || dl.RedriveCount != 1 || dl.LastError != opt.Some("502") || dl.Event.Seq != 2 {
 		t.Fatalf("the DLQ of the Consumer has %+v, %v, want the inserted event", dl, ok)
 	}
 	if got := e.deliver(t, c2, 10); len(got) != 1 || got[0].EventID == op.Event.EventID {
@@ -355,7 +357,7 @@ func TestTheKeyOfTheEarliestWaitingEventFollowsTheWaitingEvents(t *testing.T) {
 	c.AckWaitMicros = ids.DurationMicros(time.Hour.Microseconds())
 	e := newConsumerEnv(newTestSet().add(c))
 	part := func(tn string) string {
-		p, _ := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, tn))
+		p, _ := streamkey.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, tn))
 		return string(p)
 	}
 	e.mustCommit(t, e.event(1, "a", ""), e.event(1, "a", ""), e.event(1, "b", ""))
@@ -492,7 +494,7 @@ func TestADeliveryCountsOnFromTheCountsOfAPendingEvent(t *testing.T) {
 	e := newConsumerEnv(newTestSet().add(c))
 	ev := e.event(1, "a", "")
 	e.mustCommit(t, ev)
-	span, err := keyspace.ConsumerPendingSpan(c.ID, keyspace.ForTenant(testTenantType, "a"), keyspace.BandInStream)
+	span, err := consumerkey.ConsumerPendingSpan(c.ID, keyspace.ForTenant(testTenantType, "a"), consumerkey.BandInStream)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -504,10 +506,10 @@ func TestADeliveryCountsOnFromTheCountsOfAPendingEvent(t *testing.T) {
 			key = k
 		}
 	}
-	p, err := keyspace.DecodeConsumerPending(e.cs.chunks[key])
+	p, err := consumerkey.DecodeConsumerPending(e.cs.chunks[key])
 	if err == nil {
 		p.DeliverCount, p.DeferCount = 2, 5
-		e.cs.put(key, keyspace.EncodeConsumerPending(p))
+		e.cs.put(key, consumerkey.EncodeConsumerPending(p))
 	}
 	e.cs.mu.Unlock()
 	if err != nil {
@@ -518,7 +520,7 @@ func TestADeliveryCountsOnFromTheCountsOfAPendingEvent(t *testing.T) {
 	if len(got) != 1 || got[0].EventID != ev.Event.EventID || got[0].DeliverCount != 3 || got[0].DeferCount != 5 {
 		t.Fatalf("the delivery is %+v, want the event with 3 deliveries and 5 DEFERs", got)
 	}
-	part, err := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
+	part, err := streamkey.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
 	if err != nil {
 		t.Fatal(err)
 	}

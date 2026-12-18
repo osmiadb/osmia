@@ -12,6 +12,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/storage/kv"
@@ -23,7 +24,7 @@ import (
 // data. The name of the table and the definition of the table are parts of
 // the catalog.
 var (
-	rows          = keyspace.TableRowGroupSpan(1)
+	rows          = tablekey.TableRowGroupSpan(1)
 	rowKey        = string(rows.Start) + "r"
 	nameKey       = string(keyspace.NameKey(1, "t"))
 	descriptorKey = string(keyspace.DescriptorKey(1))

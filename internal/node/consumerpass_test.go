@@ -15,7 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -394,7 +394,7 @@ func deadLettersOn(t *testing.T, sh *shardUnit, id ids.ObjectID) uint64 {
 	if err := waitShardApplied(t.Context(), sh); err != nil {
 		t.Fatal(err)
 	}
-	meta := readState(t, sh, func(v *statemachine.View) (keyspace.ConsumerShardMeta, error) {
+	meta := readState(t, sh, func(v *statemachine.View) (consumerkey.ConsumerShardMeta, error) {
 		m, _, err := consumerMeta(v, id)
 		return m, err
 	})

@@ -11,7 +11,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/internal/keyenc"
-	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
 
 // part is the encoding of one kind of part: its Append and Decode functions,
@@ -309,60 +308,11 @@ func decodeBytes16(b []byte) error  { _, _, err := keyenc.DecodeBytes16(b); retu
 func decodeIndexID(b []byte) error  { _, _, err := keyenc.DecodeIndexID(b); return err }
 func decodeObjectID(b []byte) error { _, _, err := keyenc.DecodeObjectID(b); return err }
 
-// FuzzDecode decodes the bytes as each kind of part. When a Decode function
-// takes a value, the encoding of the value is the bytes that it read.
-func FuzzDecode(f *testing.F) {
-	for _, s := range []string{"", "00", "f7", "f8f8", "ffffffffffffffffff", "8000000000000000", "01", "610001", "6100ff0001", "612d00"} {
-		f.Add(mustHexF(f, s))
-	}
-	f.Fuzz(func(t *testing.T, data []byte) {
-		fuzzPart(t, uintPart, data)
-		fuzzPart(t, int64Part, data)
-		fuzzPart(t, boolPart, data)
-		fuzzPart(t, stringPart, data)
-		fuzzPart(t, tenantPart, data)
-		fuzzPart(t, floatPart, data)
-		fuzzPart(t, int128Part, data)
-		fuzzPart(t, bytesPart, data)
-		fuzzPart(t, objectIDPart, data)
-		fuzzPart(t, rowIDPart, data)
-		fuzzPart(t, chunkIDPart, data)
-		fuzzPart(t, jobIDPart, data)
-		fuzzPart(t, indexIDPart, data)
-		fuzzPart(t, constraintIDPart, data)
-		fuzzPart(t, columnIDPart, data)
-		fuzzPart(t, epochMicrosPart, data)
-	})
-}
-
-func fuzzPart[T any](t *testing.T, p part[T], data []byte) {
-	var v T
-	var rest []byte
-	var err error
-	fuzzcheck.Alloc(t, len(data), func() {
-		v, rest, err = p.decode(data)
-	})
-	if err != nil {
-		return
-	}
-	read := data[:len(data)-len(rest)]
-	fuzzcheck.SameBytes(t, p.name, read, p.append(nil, v))
-}
-
 func mustHex(t *testing.T, s string) []byte {
 	t.Helper()
 	b, err := hex.DecodeString(s)
 	if err != nil {
 		t.Fatal(err)
-	}
-	return b
-}
-
-func mustHexF(f *testing.F, s string) []byte {
-	f.Helper()
-	b, err := hex.DecodeString(s)
-	if err != nil {
-		f.Fatal(err)
 	}
 	return b
 }

@@ -9,8 +9,8 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 )
@@ -42,7 +42,7 @@ type StreamEvent struct {
 // StreamEndKey returns the key of the kind stream_end of the stream id: its
 // tag, and the stream ID.
 func StreamEndKey(id logentry.StreamID) string {
-	return string(keyspace.StreamEndKey(id))
+	return string(streamkey.StreamEndKey(id))
 }
 
 // StreamEndValue returns the value of a key of the kind stream_end for the

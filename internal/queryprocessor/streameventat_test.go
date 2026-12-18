@@ -6,6 +6,8 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 )
 
@@ -34,13 +36,13 @@ func TestMultiViewReadsAnEventOnTheShardOfTheKey(t *testing.T) {
 	mv := r.multiView(t)
 	consumerKey := func(tenant keyspace.Tenant) []byte {
 		t.Helper()
-		k, err := keyspace.ConsumerDLQByIDKey(7, tenant, [16]byte{})
+		k, err := consumerkey.ConsumerDLQByIDKey(7, tenant, [16]byte{})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return k
 	}
-	eventKey, err := keyspace.StreamBySeqKey(stream, keyspace.ForTenant(ids.TenantTypeID(r.typeID), r.tA), 1)
+	eventKey, err := streamkey.StreamBySeqKey(stream, keyspace.ForTenant(ids.TenantTypeID(r.typeID), r.tA), 1)
 	if err != nil {
 		t.Fatal(err)
 	}

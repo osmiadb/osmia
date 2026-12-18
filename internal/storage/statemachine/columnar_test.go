@@ -24,6 +24,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
@@ -105,7 +106,7 @@ func (c *colModel) apply(mutations ...logentry.Mutation) {
 // colRowKey returns the key of the row pk of the tenant.
 func colRowKey(t *testing.T, tenant, pk string) []byte {
 	t.Helper()
-	prefix, err := keyspace.TableRowPrefix(colTable, tenantOf(tenant))
+	prefix, err := tablekey.TableRowPrefix(colTable, tenantOf(tenant))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +133,7 @@ func (c *colModel) put(tenant string, value int64, pks ...string) {
 		if !ok {
 			c.counter[tenant]++
 			r.rowID = c.counter[tenant]
-			key, err := keyspace.RowIdMapKey(colTable, tenantOf(tenant), ids.RowID(r.rowID))
+			key, err := tablekey.RowIdMapKey(colTable, tenantOf(tenant), ids.RowID(r.rowID))
 			if err != nil {
 				c.t.Fatal(err)
 			}
@@ -142,7 +143,7 @@ func (c *colModel) put(tenant string, value int64, pks ...string) {
 		c.rows[tenant][pk] = r
 		muts = append(muts, logentry.TablePut{Key: colRowKey(c.t, tenant, pk), Value: rowValue(r.rowID, value)})
 	}
-	counter, err := keyspace.RowIdCounterKey(colTable, tenantOf(tenant))
+	counter, err := tablekey.RowIdCounterKey(colTable, tenantOf(tenant))
 	if err != nil {
 		c.t.Fatal(err)
 	}
@@ -156,7 +157,7 @@ func (c *colModel) del(tenant string, pks ...string) {
 	var muts []logentry.Mutation
 	for _, pk := range pks {
 		r := c.rows[tenant][pk]
-		key, err := keyspace.RowIdMapKey(colTable, tenantOf(tenant), ids.RowID(r.rowID))
+		key, err := tablekey.RowIdMapKey(colTable, tenantOf(tenant), ids.RowID(r.rowID))
 		if err != nil {
 			c.t.Fatal(err)
 		}
@@ -170,15 +171,15 @@ func (c *colModel) del(tenant string, pks ...string) {
 // does.
 func (c *colModel) purge(tenant string) {
 	c.t.Helper()
-	rows, err := keyspace.TableRowSpan(colTable, tenantOf(tenant).Scope())
+	rows, err := tablekey.TableRowSpan(colTable, tenantOf(tenant).Scope())
 	if err != nil {
 		c.t.Fatal(err)
 	}
-	ids, err := keyspace.RowIdMapSpan(colTable, tenantOf(tenant).Scope())
+	ids, err := tablekey.RowIdMapSpan(colTable, tenantOf(tenant).Scope())
 	if err != nil {
 		c.t.Fatal(err)
 	}
-	counter, err := keyspace.RowIdCounterKey(colTable, tenantOf(tenant))
+	counter, err := tablekey.RowIdCounterKey(colTable, tenantOf(tenant))
 	if err != nil {
 		c.t.Fatal(err)
 	}
@@ -190,8 +191,8 @@ func (c *colModel) purge(tenant string) {
 // drop deletes every row of the table, as DROP TABLE does.
 func (c *colModel) drop() {
 	c.t.Helper()
-	rows := keyspace.TableRowGroupSpan(colTable)
-	ids := keyspace.RowIdMapGroupSpan(colTable)
+	rows := tablekey.TableRowGroupSpan(colTable)
+	ids := tablekey.RowIdMapGroupSpan(colTable)
 	c.apply(logentry.TableDeleteRange{Lower: rows.Start, Upper: rows.End}, logentry.TableDeleteRange{Lower: ids.Start, Upper: ids.End})
 	c.rows = map[string]map[string]colRow{}
 }
@@ -297,7 +298,7 @@ func valueOf(value []byte) int64 {
 
 // tenantByEnc returns the tenant ID of the tenant part enc.
 func tenantByEnc(enc []byte) string {
-	_, tn, _, err := keyspace.DecodeTableRowPrefix(append(slices.Clone(keyspace.TableRowGroupSpan(colTable).Start), enc...), colType)
+	_, tn, _, err := tablekey.DecodeTableRowPrefix(append(slices.Clone(tablekey.TableRowGroupSpan(colTable).Start), enc...), colType)
 	if err != nil {
 		return "?"
 	}
@@ -383,7 +384,7 @@ func (c *colModel) readProjection() (merged, files []projRow) {
 			merged = append(merged, r)
 		}
 	}
-	rows := keyspace.TableRowGroupSpan(colTable)
+	rows := tablekey.TableRowGroupSpan(colTable)
 	err = v.Scan(rows.Start, rows.End, func(key, value []byte) error {
 		tn := tenantByEnc(key[len(rows.Start):])
 		wm, mk := state(tn)
@@ -742,7 +743,7 @@ func TestADropRetiresTheFilesAfterTheViewsAndTheCheckpoint(t *testing.T) {
 		}
 	}()
 	var keys int
-	for _, kind := range [][]byte{keyspace.ColumnarPartGroupSpan(colTable).Start, keyspace.ColumnarWatermarkGroupSpan(colTable).Start, keyspace.ColumnarMarkGroupSpan(colTable).Start} {
+	for _, kind := range [][]byte{tablekey.ColumnarPartGroupSpan(colTable).Start, tablekey.ColumnarWatermarkGroupSpan(colTable).Start, tablekey.ColumnarMarkGroupSpan(colTable).Start} {
 		if err := v.Scan(kind, append(slices.Clone(kind), 0xff), func([]byte, []byte) error { keys++; return nil }); err != nil {
 			t.Fatal(err)
 		}
@@ -1041,7 +1042,7 @@ func TestASealOfAStateThatChangedIsStale(t *testing.T) {
 		{"a purge of a tenant with no file", false, true, func(c *colModel) { c.purge("a") }},
 		{"a purge of a tenant with a file", true, true, func(c *colModel) { c.purge("a") }},
 		{"a truncate of another table", false, true, func(c *colModel) {
-			rows := keyspace.TableRowGroupSpan(colTable + 1)
+			rows := tablekey.TableRowGroupSpan(colTable + 1)
 			c.apply(logentry.TableDeleteRange{Lower: rows.Start, Upper: rows.End})
 		}},
 		{"a change of the definition", false, false, func(c *colModel) {
@@ -1103,7 +1104,7 @@ func (c *colModel) insertAt(tenant, pk string, rowID uint64, value int64) {
 		c.rows[tenant] = map[string]colRow{}
 	}
 	c.rows[tenant][pk] = colRow{rowID: rowID, value: value}
-	key, err := keyspace.RowIdMapKey(colTable, tenantOf(tenant), ids.RowID(rowID))
+	key, err := tablekey.RowIdMapKey(colTable, tenantOf(tenant), ids.RowID(rowID))
 	if err != nil {
 		c.t.Fatal(err)
 	}
@@ -1351,7 +1352,7 @@ func buildFromView(m *statemachine.Machine, rewrite bool) (*colStep, error) {
 		s.old = ps[0].Hash()
 		s.b, err = v.BuildRewrite(colTable, colType, s.old, colCols, fill)
 	} else {
-		key, kerr := keyspace.RowIdCounterKey(colTable, tenantOf("a"))
+		key, kerr := tablekey.RowIdCounterKey(colTable, tenantOf("a"))
 		if kerr != nil {
 			return nil, errors.Join(kerr, v.Close())
 		}

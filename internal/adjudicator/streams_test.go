@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -463,29 +464,29 @@ func (m streamModel) keysOf(t *testing.T) map[string][]byte {
 	out := map[string][]byte{}
 	for id, s := range m {
 		sid := id
-		var shard keyspace.StreamShardStats
-		stats := map[string]*keyspace.StreamTenantStats{}
+		var shard streamkey.StreamShardStats
+		stats := map[string]*streamkey.StreamTenantStats{}
 		for _, ev := range s.events {
 			tn := tenantKey(ev.tenant)
-			ref := keyspace.StreamEventRef{Pos: ev.pos, Size: uint32(ev.size)}
+			ref := streamkey.StreamEventRef{Pos: ev.pos, Size: uint32(ev.size)}
 			st, ok := stats[ev.tenant]
 			if !ok {
-				st = &keyspace.StreamTenantStats{MinLivePos: ev.pos}
+				st = &streamkey.StreamTenantStats{MinLivePos: ev.pos}
 				stats[ev.tenant] = st
 			}
 			st.MinLivePos = min(st.MinLivePos, ev.pos)
-			idValue := keyspace.EncodeStreamEventIDValue(ev.id)
+			idValue := streamkey.EncodeStreamEventIDValue(ev.id)
 			if ev.scheduled {
-				out[must(keyspace.StreamSchedByIDKey(sid, tn, ev.id))] = keyspace.EncodeStreamScheduled(keyspace.StreamScheduled{
+				out[must(streamkey.StreamSchedByIDKey(sid, tn, ev.id))] = streamkey.EncodeStreamScheduled(streamkey.StreamScheduled{
 					StreamEventRef: ref, Seq: ev.seq, EmittedAt: ids.EpochMicros(ev.emitted), VisibleAt: ids.EpochMicros(ev.visible), AfterMicros: ids.DurationMicros(ev.after), Token: ev.token,
 					Name: optionalOf(ev.hasName, ev.name),
 				})
-				out[must(keyspace.StreamSchedByTimeKey(sid, tn, ids.EpochMicros(ev.visible), ev.seq))] = idValue
+				out[must(streamkey.StreamSchedByTimeKey(sid, tn, ids.EpochMicros(ev.visible), ev.seq))] = idValue
 				if ev.hasName {
-					out[must(keyspace.StreamSchedByNameKey(sid, tn, ev.name))] = idValue
+					out[must(streamkey.StreamSchedByNameKey(sid, tn, ev.name))] = idValue
 				}
-				out[must(keyspace.StreamSchedBySeqKey(sid, tn, ev.seq))] = idValue
-				out[must(keyspace.StreamSchedByEmittedAtKey(sid, tn, ids.EpochMicros(ev.emitted), ev.seq))] = idValue
+				out[must(streamkey.StreamSchedBySeqKey(sid, tn, ev.seq))] = idValue
+				out[must(streamkey.StreamSchedByEmittedAtKey(sid, tn, ids.EpochMicros(ev.emitted), ev.seq))] = idValue
 				if st.ScheduledCount == 0 || ids.EpochMicros(ev.visible) < st.NextScheduledAt || (ids.EpochMicros(ev.visible) == st.NextScheduledAt && ev.seq < st.NextScheduledSeq) {
 					st.NextScheduledAt, st.NextScheduledSeq = ids.EpochMicros(ev.visible), ev.seq
 				}
@@ -495,9 +496,9 @@ func (m streamModel) keysOf(t *testing.T) map[string][]byte {
 				shard.ScheduledBytes += ev.size
 				continue
 			}
-			out[must(keyspace.StreamBySeqKey(sid, tn, ev.seq))] = keyspace.EncodeStreamBySeqValue(keyspace.StreamBySeqValue{StreamEventRef: ref, EmittedAt: ids.EpochMicros(ev.emitted), VisibleAt: ids.EpochMicros(ev.visible)})
-			out[must(keyspace.StreamByEmittedAtKey(sid, tn, ids.EpochMicros(ev.emitted), ev.seq))] = keyspace.EncodeStreamByEmittedAtValue(keyspace.StreamByEmittedAtValue{StreamEventRef: ref, VisibleAt: ids.EpochMicros(ev.visible)})
-			out[must(keyspace.StreamByVisibleAtKey(sid, tn, ids.EpochMicros(ev.visible), ev.seq))] = keyspace.EncodeStreamByVisibleAtValue(keyspace.StreamByVisibleAtValue{StreamEventRef: ref, EmittedAt: ids.EpochMicros(ev.emitted), EventID: ev.id})
+			out[must(streamkey.StreamBySeqKey(sid, tn, ev.seq))] = streamkey.EncodeStreamBySeqValue(streamkey.StreamBySeqValue{StreamEventRef: ref, EmittedAt: ids.EpochMicros(ev.emitted), VisibleAt: ids.EpochMicros(ev.visible)})
+			out[must(streamkey.StreamByEmittedAtKey(sid, tn, ids.EpochMicros(ev.emitted), ev.seq))] = streamkey.EncodeStreamByEmittedAtValue(streamkey.StreamByEmittedAtValue{StreamEventRef: ref, VisibleAt: ids.EpochMicros(ev.visible)})
+			out[must(streamkey.StreamByVisibleAtKey(sid, tn, ids.EpochMicros(ev.visible), ev.seq))] = streamkey.EncodeStreamByVisibleAtValue(streamkey.StreamByVisibleAtValue{StreamEventRef: ref, EmittedAt: ids.EpochMicros(ev.emitted), EventID: ev.id})
 			if st.VisibleCount == 0 || ids.EpochMicros(ev.visible) < st.OldestVisibleAt || (ids.EpochMicros(ev.visible) == st.OldestVisibleAt && ev.seq < st.OldestVisibleSeq) {
 				st.OldestVisibleAt, st.OldestVisibleSeq = ids.EpochMicros(ev.visible), ev.seq
 			}
@@ -508,21 +509,21 @@ func (m streamModel) keysOf(t *testing.T) map[string][]byte {
 		}
 		if s.emitted {
 			shard.NextSeq = s.nextSeq
-			out[string(keyspace.StreamShardStatsKey(sid))] = keyspace.EncodeStreamShardStats(shard)
+			out[string(streamkey.StreamShardStatsKey(sid))] = streamkey.EncodeStreamShardStats(shard)
 		}
 		for tenant, st := range stats {
-			out[must(keyspace.StreamTenantStatsKey(sid, tenantKey(tenant)))] = keyspace.EncodeStreamTenantStats(*st)
-			part, err := keyspace.EncodeStreamTenantPart(tenantKey(tenant))
+			out[must(streamkey.StreamTenantStatsKey(sid, tenantKey(tenant)))] = streamkey.EncodeStreamTenantStats(*st)
+			part, err := streamkey.EncodeStreamTenantPart(tenantKey(tenant))
 			if err != nil {
 				t.Fatal(err)
 			}
 			if st.VisibleCount > 0 {
-				out[string(keyspace.StreamShardAgeKey(sid, st.OldestVisibleAt, st.OldestVisibleSeq))] = part
+				out[string(streamkey.StreamShardAgeKey(sid, st.OldestVisibleAt, st.OldestVisibleSeq))] = part
 			}
 			if st.ScheduledCount > 0 {
-				out[string(keyspace.StreamShardSchedKey(sid, st.NextScheduledAt, st.NextScheduledSeq))] = part
+				out[string(streamkey.StreamShardSchedKey(sid, st.NextScheduledAt, st.NextScheduledSeq))] = part
 			}
-			out[string(keyspace.StreamShardMinPosKey(sid, st.MinLivePos, keyspace.StreamOwnerTenant))] = part
+			out[string(streamkey.StreamShardMinPosKey(sid, st.MinLivePos, streamkey.StreamOwnerTenant))] = part
 		}
 	}
 	return out
@@ -555,7 +556,7 @@ func (e *streamEnv) check(t *testing.T, m streamModel) {
 		if n != s.end {
 			t.Fatalf("stream %d has %d events in the Stream layer, want %d", id, n, s.end)
 		}
-		if end, _ := decodeStreamEnd(e.cs.chunks[string(keyspace.StreamEndKey(id))]); end != s.end {
+		if end, _ := decodeStreamEnd(e.cs.chunks[string(streamkey.StreamEndKey(id))]); end != s.end {
 			t.Fatalf("stream %d has the end %d, want %d", id, end, s.end)
 		}
 		for _, p := range s.deleted {
@@ -603,8 +604,8 @@ func checkEmits(t *testing.T, ops []commitrequest.StreamOp, ans Answer, ignored 
 			}
 			continue
 		}
-		r, err := keyspace.DecodeReceipt(got.Receipt)
-		want := keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: e.Stream, EventID: e.Event.EventID, Token: e.Schedule.Token, Tenant: tenantKey(e.Event.Tenant)}
+		r, err := streamkey.DecodeReceipt(got.Receipt)
+		want := streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: e.Stream, EventID: e.Event.EventID, Token: e.Schedule.Token, Tenant: tenantKey(e.Event.Tenant)}
 		if err != nil || r != want {
 			t.Fatalf("emit %d has the receipt %+v, %v, want %+v", i, r, err, want)
 		}
@@ -803,7 +804,7 @@ func TestConcurrentEmitsGetIncreasingSequenceNumbers(t *testing.T) {
 // tenant before them conflicts.
 func TestTheWritesOfTheStreamsConflictWithTheirReaders(t *testing.T) {
 	e := newStreamEnv(0)
-	bySeq, err := keyspace.StreamBySeqSpan(3, keyspace.ForTenant(testTenantType, "a"))
+	bySeq, err := streamkey.StreamBySeqSpan(3, keyspace.ForTenant(testTenantType, "a"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -818,7 +819,7 @@ func TestTheWritesOfTheStreamsConflictWithTheirReaders(t *testing.T) {
 		if ans.Kind != Aborted || ans.Reason != Conflict {
 			t.Errorf("a read of the events of the tenant before %s = %+v, want a conflict", name, ans)
 		}
-		other := commit(t, e.a, Request{Snapshot: snapshot, Reads: []Range{Point(keyspace.StreamShardStatsKey(3))}, Mutations: puts("y")})
+		other := commit(t, e.a, Request{Snapshot: snapshot, Reads: []Range{Point(streamkey.StreamShardStatsKey(3))}, Mutations: puts("y")})
 		if other.Kind != Committed {
 			t.Errorf("a read of the counts of the shard before %s = %+v, want Committed", name, other)
 		}
@@ -857,7 +858,7 @@ func TestRejectRefusesTheEventBeforeTheEntry(t *testing.T) {
 // A stream that has given the highest sequence number takes no event.
 func TestAStreamThatGaveEverySequenceNumberRejectsAnEvent(t *testing.T) {
 	e := newStreamEnv(0)
-	e.cs.put(string(keyspace.StreamShardStatsKey(4)), keyspace.EncodeStreamShardStats(keyspace.StreamShardStats{NextSeq: math.MaxUint64 - 1}))
+	e.cs.put(string(streamkey.StreamShardStatsKey(4)), streamkey.EncodeStreamShardStats(streamkey.StreamShardStats{NextSeq: math.MaxUint64 - 1}))
 	if ans := e.mustCommit(t, e.emit(4, "a", 10, commitrequest.StreamLimits{})); ans.Emits[0].Seq != math.MaxUint64-1 {
 		t.Fatalf("the event got the sequence number %d, want %d", ans.Emits[0].Seq, uint64(math.MaxUint64-1))
 	}
@@ -976,11 +977,11 @@ func TestTruncateAndPurgeKeepTheOrderOfTheRequest(t *testing.T) {
 	e.mustCommit(t, commitrequest.StreamPurgeTenant{Stream: 1, TenantTypeID: testTenantType, Tenant: "a"}, commitrequest.StreamPurgeTenant{Stream: 2, TenantTypeID: testTenantType, Tenant: "a"})
 	for k := range e.streamKeys() {
 		if kind, _ := keys.KindOf([]byte(k)); kind == keys.StreamEvent {
-			if _, tenant, _, err := keyspace.DecodeStreamEventPrefix([]byte(k)); err == nil && tenant == keyspace.ForTenant(testTenantType, "a") {
+			if _, tenant, _, err := streamkey.DecodeStreamEventPrefix([]byte(k)); err == nil && tenant == keyspace.ForTenant(testTenantType, "a") {
 				t.Errorf("the purged tenant has the key %x", k)
 			}
-		} else if _, _, _, err := keyspace.DecodeStreamShardAgeKey([]byte(k)); err == nil {
-			if tenant, _ := keyspace.DecodeStreamTenantPart(e.streamKeys()[k]); tenant == keyspace.ForTenant(testTenantType, "a") {
+		} else if _, _, _, err := streamkey.DecodeStreamShardAgeKey([]byte(k)); err == nil {
+			if tenant, _ := streamkey.DecodeStreamTenantPart(e.streamKeys()[k]); tenant == keyspace.ForTenant(testTenantType, "a") {
 				t.Errorf("the purged tenant is in the oldest event %x", k)
 			}
 		}
@@ -1118,7 +1119,7 @@ func TestCommitRefusesStreamOperationsThatItCannotDecide(t *testing.T) {
 		{"a tenant with the tenant type ID 0", Request{StreamOps: []commitrequest.StreamOp{bad(func(o *commitrequest.StreamEmit) { o.Event.TenantTypeID = 0 })}}, "tenant type ID"},
 		{"a PURGE TENANT with the tenant type ID 0", Request{StreamOps: []commitrequest.StreamOp{commitrequest.StreamPurgeTenant{Stream: 1, Tenant: "a"}}}, "tenant type ID"},
 		{"two limits of one stream", Request{StreamOps: []commitrequest.StreamOp{ok, bad(func(o *commitrequest.StreamEmit) { o.Limits.DropOldest = true })}}, "differ"},
-		{"a mutation of the state of the streams", Request{StreamOps: []commitrequest.StreamOp{ok}, Mutations: []logentry.Mutation{logentry.TableDelete{Key: keyspace.StreamShardStatsKey(1)}}}, "writes the state of the streams"},
+		{"a mutation of the state of the streams", Request{StreamOps: []commitrequest.StreamOp{ok}, Mutations: []logentry.Mutation{logentry.TableDelete{Key: streamkey.StreamShardStatsKey(1)}}}, "writes the state of the streams"},
 		{"no operation", Request{StreamOps: []commitrequest.StreamOp{nil}}, "the operations are the types"},
 		{"a tick to a stream", Request{StreamOps: []commitrequest.StreamOp{bad(func(o *commitrequest.StreamEmit) { o.Event.HasTick, o.Event.Trigger = true, logentry.TickManual })}}, "a tick: true"},
 		{"a schedule that is no queue", Request{StreamOps: []commitrequest.StreamOp{bad(func(o *commitrequest.StreamEmit) { o.Limits.IsSchedule = true })}}, "not a queue"},
@@ -1146,8 +1147,8 @@ func TestCommitRefusesStreamOperationsThatItCannotDecide(t *testing.T) {
 func TestAMutationOfTheStateOfAStreamDropsItFromTheCache(t *testing.T) {
 	e := newStreamEnv(0)
 	e.mustCommit(t, e.emit(1, "a", 10, commitrequest.StreamLimits{}))
-	meta := keyspace.StreamMetaGroupSpan(1)
-	events := keyspace.StreamEventGroupSpan(1)
+	meta := streamkey.StreamMetaGroupSpan(1)
+	events := streamkey.StreamEventGroupSpan(1)
 	commit(t, e.a, Request{Snapshot: e.j.last, Mutations: []logentry.Mutation{
 		logentry.TableDeleteRange{Lower: meta.Start, Upper: meta.End},
 		logentry.TableDeleteRange{Lower: events.Start, Upper: events.End},
@@ -1223,7 +1224,7 @@ func TestAPromotionOfManyEventsWritesBoundedEntries(t *testing.T) {
 			case logentry.StreamAppend, logentry.StreamDelete:
 				t.Fatalf("the promotion entry %d has %T, want no change of the Stream layer", i, mu)
 			case logentry.TablePut:
-				if _, _, vat, _, err := keyspace.DecodeStreamByVisibleAtKey(mu.Key); err == nil {
+				if _, _, vat, _, err := streamkey.DecodeStreamByVisibleAtKey(mu.Key); err == nil {
 					first, end = min(first, int64(vat)), max(end, int64(vat))
 					got++
 				}
@@ -1266,7 +1267,7 @@ func TestAPromotionKeepsTheOrderOfTheSequenceNumbersAtOneVisibleAt(t *testing.T)
 		var seqs []uint64
 		for _, mu := range e.j.entry(t, logentry.LSN(before+i+1)).Mutations {
 			if p, ok := mu.(logentry.TablePut); ok {
-				if _, _, _, seq, err := keyspace.DecodeStreamByVisibleAtKey(p.Key); err == nil {
+				if _, _, _, seq, err := streamkey.DecodeStreamByVisibleAtKey(p.Key); err == nil {
 					seqs = append(seqs, seq)
 				}
 			}
@@ -1412,7 +1413,7 @@ func TestAPromotionBeforeARequestConflictsWithItsReads(t *testing.T) {
 	e.mustCommit(t, at(e.emit(3, "a", 10, none), micros(time.Second), 1), e.emit(3, "b", 10, none))
 	snapshot := e.j.last
 	span := func(tenant string) []Range {
-		s, err := keyspace.StreamBySeqSpan(3, keyspace.ForTenant(testTenantType, tenant))
+		s, err := streamkey.StreamBySeqSpan(3, keyspace.ForTenant(testTenantType, tenant))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1460,7 +1461,7 @@ func TestARunAloneMakesTheDueEventsVisibleBeforeItsEntry(t *testing.T) {
 	first, second := at(e.emit(3, "a", 10, none), micros(time.Second), 1), at(e.emit(3, "a", 10, none), micros(time.Second), 2)
 	e.mustCommit(t, first, second)
 	m := replayModel(t, streamModel{}, e.clk.Now().UnixMicro(), []commitrequest.StreamOp{first, second})
-	bySeq, err := keyspace.StreamBySeqSpan(3, keyspace.ForTenant(testTenantType, "a"))
+	bySeq, err := streamkey.StreamBySeqSpan(3, keyspace.ForTenant(testTenantType, "a"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1669,7 +1670,7 @@ func TestTruncateAndPurgeDeleteEveryKeyOfTheTenant(t *testing.T) {
 		e.check(t, replayModel(t, streamModel{}, e.clk.Now().UnixMicro(), ops, []commitrequest.StreamOp{op}))
 		for k, v := range e.streamKeys() {
 			if kind, _ := keys.KindOf([]byte(k)); kind == keys.StreamMeta {
-				if tenant, err := keyspace.DecodeStreamTenantPart(v); err == nil && tenant == keyspace.ForTenant(testTenantType, "a") {
+				if tenant, err := streamkey.DecodeStreamTenantPart(v); err == nil && tenant == keyspace.ForTenant(testTenantType, "a") {
 					t.Errorf("%T left the key %x that holds the tenant", op, k)
 				}
 			}

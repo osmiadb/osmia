@@ -4,11 +4,12 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 )
 
 // RowSpan returns the span of the keys of the rows of the table id, of every
 // tenant.
-func RowSpan(id ObjectID) keyspace.Span { return keyspace.TableRowGroupSpan(id) }
+func RowSpan(id ObjectID) keyspace.Span { return tablekey.TableRowGroupSpan(id) }
 
 // TableSpans returns the spans that hold every key of the table id: the
 // rows, the index entries, the unique entries, the row ID map, the counters of
@@ -16,8 +17,8 @@ func RowSpan(id ObjectID) keyspace.Span { return keyspace.TableRowGroupSpan(id) 
 // no key of another table, and the keys of every tenant.
 func TableSpans(id ObjectID) []keyspace.Span {
 	return append(TruncateSpans(id),
-		keyspace.AutoIncrementGroupSpan(id),
-		keyspace.RowIdCounterGroupSpan(id),
+		tablekey.AutoIncrementGroupSpan(id),
+		tablekey.RowIdCounterGroupSpan(id),
 	)
 }
 
@@ -26,10 +27,10 @@ func TableSpans(id ObjectID) []keyspace.Span {
 // It excludes auto_increment and row_id_counter so TRUNCATE preserves counters.
 func TruncateSpans(id ObjectID) []keyspace.Span {
 	return []keyspace.Span{
-		keyspace.TableRowGroupSpan(id),
-		keyspace.IndexEntryGroupSpan(id),
-		keyspace.UniqueEntryGroupSpan(id),
-		keyspace.RowIdMapGroupSpan(id),
+		tablekey.TableRowGroupSpan(id),
+		tablekey.IndexEntryGroupSpan(id),
+		tablekey.UniqueEntryGroupSpan(id),
+		tablekey.RowIdMapGroupSpan(id),
 	}
 }
 
@@ -55,14 +56,14 @@ func DroppedSpans(old, def *Table) ([]keyspace.Span, error) {
 	}
 	for _, ix := range old.Indexes {
 		if !slices.ContainsFunc(def.Indexes, func(n Index) bool { return n.ID == ix.ID }) {
-			if err := add(keyspace.IndexEntrySpan(id, ix.ID, all)); err != nil {
+			if err := add(tablekey.IndexEntrySpan(id, ix.ID, all)); err != nil {
 				return nil, err
 			}
 		}
 	}
 	for _, u := range old.Uniques {
 		if !slices.ContainsFunc(def.Uniques, func(n Unique) bool { return n.ID == u.ID }) {
-			if err := add(keyspace.UniqueEntrySpan(id, u.ID, all)); err != nil {
+			if err := add(tablekey.UniqueEntrySpan(id, u.ID, all)); err != nil {
 				return nil, err
 			}
 		}
@@ -74,12 +75,12 @@ func DroppedSpans(old, def *Table) ([]keyspace.Span, error) {
 		if pos, found := def.ColumnIndex(c.ID); found && def.Columns[pos].AutoIncrement {
 			continue
 		}
-		if err := add(keyspace.AutoIncrementSpan(id, c.ID, all)); err != nil {
+		if err := add(tablekey.AutoIncrementSpan(id, c.ID, all)); err != nil {
 			return nil, err
 		}
 	}
 	if HasRowIDs(old) && !HasRowIDs(def) {
-		spans = append(spans, keyspace.RowIdMapGroupSpan(id), keyspace.RowIdCounterGroupSpan(id))
+		spans = append(spans, tablekey.RowIdMapGroupSpan(id), tablekey.RowIdCounterGroupSpan(id))
 	}
 	return spans, nil
 }

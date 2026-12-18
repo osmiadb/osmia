@@ -8,7 +8,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
@@ -35,7 +35,7 @@ func schedEventOf(tn string, seq uint64, m int64, emitted, visible int64, name s
 // scheduled events.
 func receiptOf(t *testing.T, e logentry.StreamEvent) string {
 	t.Helper()
-	r, err := keyspace.EncodeReceipt(keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: ids.ObjectID(uint64(schedID)), EventID: e.EventID, Token: tokenOf(e), Tenant: tenantKey(e)})
+	r, err := streamkey.EncodeReceipt(streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: ids.ObjectID(uint64(schedID)), EventID: e.EventID, Token: tokenOf(e), Tenant: tenantKey(e)})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -252,12 +252,10 @@ var (
 	if err != nil {
 		return nil, err
 	}
-	codecs, err := k.codecFile()
+	out, err := k.codecFiles()
 	if err != nil {
 		return nil, err
 	}
-	return outputs{
-		path.Join(listGoDir, "keys", "zz_generated.go"): src,
-		path.Join(keyspaceDir, "zz_generated.go"):       codecs,
-	}, nil
+	out[path.Join(listGoDir, "keys", "zz_generated.go")] = src
+	return out, nil
 }

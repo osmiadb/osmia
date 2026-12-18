@@ -11,6 +11,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -29,7 +30,7 @@ type schedHist struct {
 	// last, state the state of the firing, and ticks the ticks so far.
 	base  time.Time
 	def   catalog.Schedule
-	state keyspace.ScheduleState
+	state streamkey.ScheduleState
 	ticks int
 	// events is the number of the events of the history, and commits the
 	// operation of each entry of an operation.
@@ -79,7 +80,7 @@ func (h *schedHist) entry(shard string, at time.Time, i int, ch *entryChanges, a
 // commitDef commits the definition d at the time at on Meta, and catches
 // the Global Shard up with it at the same time, with the state st of a
 // change that ends a rule, or with no state.
-func (h *schedHist) commitDef(at time.Time, d catalog.Schedule, st *keyspace.ScheduleState) {
+func (h *schedHist) commitDef(at time.Time, d catalog.Schedule, st *streamkey.ScheduleState) {
 	h.t.Helper()
 	h.def = d
 	meta := &entryChanges{schedules: map[catalog.ObjectID]*catalog.Schedule{cronSchedID: &d}, scheduleNames: map[string]catalog.ObjectID{}}
@@ -90,7 +91,7 @@ func (h *schedHist) commitDef(at time.Time, d catalog.Schedule, st *keyspace.Sch
 	global := &entryChanges{schedules: map[catalog.ObjectID]*catalog.Schedule{cronSchedID: &d}}
 	if st != nil {
 		h.state = *st
-		global.schedState = []logentry.Mutation{logentry.TablePut{Key: keyspace.ScheduleStateKey(ids.ObjectID(uint64(cronSchedID))), Value: keyspace.EncodeScheduleState(*st)}}
+		global.schedState = []logentry.Mutation{logentry.TablePut{Key: streamkey.ScheduleStateKey(ids.ObjectID(uint64(cronSchedID))), Value: streamkey.EncodeScheduleState(*st)}}
 	}
 	h.entry(string(shardmap.GlobalID), at, -1, global)
 }
@@ -143,16 +144,16 @@ func (h *schedHist) fire(at time.Time, last int, missed, still uint64, ticks ...
 	st.SkippedStillRunningCount += still
 	switch {
 	case still > 0:
-		st.LastSkipReason = keyspace.SkipStillRunning
+		st.LastSkipReason = streamkey.SkipStillRunning
 	case missed > 0:
-		st.LastSkipReason = keyspace.SkipMissed
+		st.LastSkipReason = streamkey.SkipMissed
 	}
 	h.state = st
 	var appended []*committedEvent
 	for _, s := range ticks {
 		appended = append(appended, h.tick(logentry.TickCron, s, at))
 	}
-	h.entry(string(shardmap.GlobalID), at, -1, &entryChanges{schedState: []logentry.Mutation{logentry.TablePut{Key: keyspace.ScheduleStateKey(ids.ObjectID(uint64(cronSchedID))), Value: keyspace.EncodeScheduleState(st)}}}, appended...)
+	h.entry(string(shardmap.GlobalID), at, -1, &entryChanges{schedState: []logentry.Mutation{logentry.TablePut{Key: streamkey.ScheduleStateKey(ids.ObjectID(uint64(cronSchedID))), Value: streamkey.EncodeScheduleState(st)}}}, appended...)
 	return appended
 }
 
@@ -167,7 +168,7 @@ func (h *schedHist) pause(at time.Time, last int, missed uint64) {
 	}
 	st.SkippedMissedCount += missed
 	if missed > 0 {
-		st.LastSkipReason = keyspace.SkipMissed
+		st.LastSkipReason = streamkey.SkipMissed
 	}
 	h.commitDef(at, d, &st)
 }

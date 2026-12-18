@@ -10,6 +10,8 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -49,23 +51,23 @@ func dlqStream(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant, base uint64, 
 		}
 		pos := base + seq
 		tx.events[pos] = data
-		d := keyspace.ConsumerDeadLetter{
-			Event: keyspace.ConsumerEvent{
-				StreamEventRef: keyspace.StreamEventRef{Pos: pos, Size: uint32(e.Size())},
+		d := consumerkey.ConsumerDeadLetter{
+			Event: consumerkey.ConsumerEvent{
+				StreamEventRef: streamkey.StreamEventRef{Pos: pos, Size: uint32(e.Size())},
 				Seq:            seq, EmittedAt: ids.EpochMicros(int64(seq) * 100), VisibleAt: ids.EpochMicros(int64(seq) * 200),
 			},
-			Reason: keyspace.DeadLetterTerm, DeliverCount: seq, DeferCount: 3 * seq, RedriveCount: 2 * seq,
+			Reason: consumerkey.DeadLetterTerm, DeliverCount: seq, DeferCount: 3 * seq, RedriveCount: 2 * seq,
 		}
 		if seq%2 == 0 {
-			d.Reason, d.LastError = keyspace.DeadLetterMaxDeliver, opt.Some(fmt.Sprintf("r%d", seq))
+			d.Reason, d.LastError = consumerkey.DeadLetterMaxDeliver, opt.Some(fmt.Sprintf("r%d", seq))
 		}
-		key, err := keyspace.ConsumerDLQKey(dlqConsumerID, kt, dlqAt[seq], id)
+		key, err := consumerkey.ConsumerDLQKey(dlqConsumerID, kt, dlqAt[seq], id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		tx.keys[string(key)] = keyspace.EncodeConsumerDeadLetter(d)
+		tx.keys[string(key)] = consumerkey.EncodeConsumerDeadLetter(d)
 	}
-	age, err := keyspace.ConsumerDLQAgeKey(dlqConsumerID, dlqAt[dlqOrder[0]], kt)
+	age, err := consumerkey.ConsumerDLQAgeKey(dlqConsumerID, dlqAt[dlqOrder[0]], kt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +122,7 @@ func TestAnEventOfTheDLQHasTheColumnsOfItsKeyAndValue(t *testing.T) {
 	if !slices.Equal(order, dlqOrder) {
 		t.Errorf("the read gave the events %v, want %v", order, dlqOrder)
 	}
-	span, err := keyspace.ConsumerDLQSpan(dlqConsumerID, kt)
+	span, err := consumerkey.ConsumerDLQSpan(dlqConsumerID, kt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,13 +218,13 @@ func TestScanDeadLetterPageCountsTheSizeOfEachEvent(t *testing.T) {
 func TestScanDeadLetterPageRecordsTheTouchedSpan(t *testing.T) {
 	kt := keyspace.ForTenant(typestest.TenantTypeID, "a")
 	key := func(seq uint64) []byte {
-		k, err := keyspace.ConsumerDLQKey(dlqConsumerID, kt, dlqAt[seq], dlqEventID(seq))
+		k, err := consumerkey.ConsumerDLQKey(dlqConsumerID, kt, dlqAt[seq], dlqEventID(seq))
 		if err != nil {
 			t.Fatal(err)
 		}
 		return k
 	}
-	whole, err := keyspace.ConsumerDLQSpan(dlqConsumerID, kt)
+	whole, err := consumerkey.ConsumerDLQSpan(dlqConsumerID, kt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,20 +277,20 @@ func dlqIndexed(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant) {
 	dlqStream(t, tx, kt, 100, 10)
 	for seq := uint64(1); seq <= 5; seq++ {
 		id := dlqEventID(seq)
-		byID, err := keyspace.ConsumerDLQByIDKey(dlqConsumerID, kt, id)
+		byID, err := consumerkey.ConsumerDLQByIDKey(dlqConsumerID, kt, id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		tx.keys[string(byID)] = keyspace.EncodeConsumerTimeValue(dlqAt[seq])
+		tx.keys[string(byID)] = consumerkey.EncodeConsumerTimeValue(dlqAt[seq])
 		k, ok := dlqOrderingKeys[seq]
 		if !ok {
 			continue
 		}
-		key, err := keyspace.ConsumerDLQKey(dlqConsumerID, kt, dlqAt[seq], id)
+		key, err := consumerkey.ConsumerDLQKey(dlqConsumerID, kt, dlqAt[seq], id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		d, err := keyspace.DecodeConsumerDeadLetter(tx.keys[string(key)])
+		d, err := consumerkey.DecodeConsumerDeadLetter(tx.keys[string(key)])
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -301,8 +303,8 @@ func dlqIndexed(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant) {
 			t.Fatal(err)
 		}
 		d.Event.OrderingKey = opt.Some(k)
-		tx.keys[string(key)] = keyspace.EncodeConsumerDeadLetter(d)
-		byOrd, err := keyspace.ConsumerDLQByOrdKey(dlqConsumerID, kt, k, dlqAt[seq], id)
+		tx.keys[string(key)] = consumerkey.EncodeConsumerDeadLetter(d)
+		byOrd, err := consumerkey.ConsumerDLQByOrdKey(dlqConsumerID, kt, k, dlqAt[seq], id)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -319,24 +321,24 @@ func dlqIndexed(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant) {
 func TestAReadOfTheDLQByItsIndexesReadsTheirKeys(t *testing.T) {
 	kt := keyspace.ForTenant(typestest.TenantTypeID, "acme")
 	idKey := func(seq uint64) []byte {
-		k, err := keyspace.ConsumerDLQByIDKey(dlqConsumerID, kt, dlqEventID(seq))
+		k, err := consumerkey.ConsumerDLQByIDKey(dlqConsumerID, kt, dlqEventID(seq))
 		if err != nil {
 			t.Fatal(err)
 		}
 		return k
 	}
 	ordKey := func(k string, at int64) []byte {
-		key, err := keyspace.ConsumerDLQByOrdKey(dlqConsumerID, kt, k, ids.EpochMicros(at), [16]byte{})
+		key, err := consumerkey.ConsumerDLQByOrdKey(dlqConsumerID, kt, k, ids.EpochMicros(at), [16]byte{})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return key
 	}
-	k1, err := keyspace.ConsumerDLQByOrdSpan(dlqConsumerID, kt, "k1")
+	k1, err := consumerkey.ConsumerDLQByOrdSpan(dlqConsumerID, kt, "k1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	k3, err := keyspace.ConsumerDLQByOrdSpan(dlqConsumerID, kt, "k3")
+	k3, err := consumerkey.ConsumerDLQByOrdSpan(dlqConsumerID, kt, "k3")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -464,7 +466,7 @@ func TestAPageOfTheDLQAfterItsRangeRecordsNoRead(t *testing.T) {
 	at := func(rng DeadLetterRange, seq uint64, reverse bool) DeadLetterPageOptions {
 		return DeadLetterPageOptions{Range: rng, HasBoundary: true, BoundaryAt: int64(dlqAt[seq]), BoundaryID: dlqEventID(seq), Reverse: reverse}
 	}
-	idKey, err := keyspace.ConsumerDLQByIDKey(dlqConsumerID, kt, dlqEventID(3))
+	idKey, err := consumerkey.ConsumerDLQByIDKey(dlqConsumerID, kt, dlqEventID(3))
 	if err != nil {
 		t.Fatal(err)
 	}

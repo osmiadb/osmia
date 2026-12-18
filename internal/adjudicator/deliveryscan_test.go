@@ -9,6 +9,8 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
 )
@@ -31,9 +33,9 @@ func redrivenInDelivery(t *testing.T, e *consumerEnv, c Consumer) commitrequest.
 
 // stateOf returns the record of the event id of the tenant "a" of c, and its
 // band.
-func (s *consumerState) stateOf(t *testing.T, id [16]byte) (keyspace.ConsumerInflight, keyspace.ConsumerBand) {
+func (s *consumerState) stateOf(t *testing.T, id [16]byte) (consumerkey.ConsumerInflight, consumerkey.ConsumerBand) {
 	t.Helper()
-	part, err := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
+	part, err := streamkey.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,15 +59,15 @@ func TestARedrivenDeliveryMovedOutOfTheStreamEndsAtItsAckWait(t *testing.T) {
 	d := redrivenInDelivery(t, e, c)
 	e.clk.add(time.Hour)
 	e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: ids.DurationMicros(time.Minute.Microseconds())})
-	if f, b := e.checkConsumer(t, c).stateOf(t, d.EventID); b != keyspace.BandOutOfStream || !f.Delivering() {
+	if f, b := e.checkConsumer(t, c).stateOf(t, d.EventID); b != consumerkey.BandOutOfStream || !f.Delivering() {
 		t.Fatalf("after max_age the event is in the band %d with the state %d, want in delivery out of the Stream", b, f.State)
 	}
-	if tm := e.a.streams.cons.scheds[c.ID].timers[d.EventID]; tm == nil || tm.band != keyspace.BandOutOfStream {
+	if tm := e.a.streams.cons.scheds[c.ID].timers[d.EventID]; tm == nil || tm.band != consumerkey.BandOutOfStream {
 		t.Fatalf("after max_age the deadline of the delivery is %+v, want one out of the Stream", tm)
 	}
 	e.clk.add(time.Hour)
 	e.run(t, commitrequest.ConsumerExpire{Stream: 1, Consumer: c.ID})
-	if f, _ := e.checkConsumer(t, c).stateOf(t, d.EventID); f.State != keyspace.StateRetryWaiting {
+	if f, _ := e.checkConsumer(t, c).stateOf(t, d.EventID); f.State != consumerkey.StateRetryWaiting {
 		t.Fatalf("after its ack_wait the event has the state %d, want waiting for a redelivery", f.State)
 	}
 }
@@ -102,7 +104,7 @@ func TestATruncateOfAQueueDeletesNoKeyOfTheOldestEvents(t *testing.T) {
 	e := newConsumerEnv(newTestSet().add(q))
 	e.mustCommit(t, e.queueEvent(q, "a"), e.queueEvent(q, "a"))
 	ans := e.mustCommit(t, commitrequest.StreamTruncate{Stream: q.Stream, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a")})
-	ages := keyspace.StreamShardAgeSpan(q.Stream)
+	ages := streamkey.StreamShardAgeSpan(q.Stream)
 	for _, m := range e.j.entry(t, ans.LSN).Mutations {
 		if d, ok := m.(logentry.TableDelete); ok && ages.Contains(d.Key) {
 			t.Fatalf("the TRUNCATE of the Queue deletes the key %x among the oldest visible events", d.Key)
@@ -142,7 +144,7 @@ func heldOutOfTheStream(t *testing.T, e *consumerEnv, c Consumer, n int) commitr
 		t.Fatalf("the first delivery after the REDRIVE is %+v, want an event of k", first)
 	}
 	st := e.checkConsumer(t, c)
-	part, err := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
+	part, err := streamkey.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,8 +161,8 @@ func checkScanCursor(t *testing.T, e *consumerEnv, c Consumer) {
 	t.Helper()
 	s := e.a.streams.cons.scheds[c.ID]
 	check := func(name string, key []byte) {
-		cid, _, rest, err := keyspace.DecodeConsumerStatePrefix(key)
-		if err == nil && cid == c.ID && len(rest) > 0 && rest[0] > 0x02 && rest[0] < keyspace.ConsumerTenantEndMark {
+		cid, _, rest, err := consumerkey.DecodeConsumerStatePrefix(key)
+		if err == nil && cid == c.ID && len(rest) > 0 && rest[0] > 0x02 && rest[0] < consumerkey.ConsumerTenantEndMark {
 			t.Fatalf("the %s %x is not a key of the band in the Stream", name, key)
 		}
 	}
@@ -500,7 +502,7 @@ func TestASeekThatFreesAKeyDeliversTheHeldEventOutOfTheStream(t *testing.T) {
 	if ans := e.mustCommit(t, commitrequest.ConsumerDeliver{Stream: 1, Consumer: c.ID, Max: 10}); len(ans.Deliveries) != 0 {
 		t.Fatalf("while k is held the tenant gave %+v, want nothing", ans.Deliveries)
 	}
-	part, err := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
+	part, err := streamkey.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
 	if err != nil {
 		t.Fatal(err)
 	}

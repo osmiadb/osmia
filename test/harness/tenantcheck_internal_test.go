@@ -14,6 +14,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -119,7 +120,7 @@ func tenantScript(t *testing.T) ([]history.Op, []history.Commit, check.State, hi
 // tableIDOf returns the ID of the table name after the commits.
 func tableIDOf(t *testing.T, commits []history.Commit, name string) catalog.ObjectID {
 	t.Helper()
-	id, _, _, err := keyspace.DecodeTableRowPrefix(rowSpanOf(t, commits, name).Start, 0)
+	id, _, _, err := tablekey.DecodeTableRowPrefix(rowSpanOf(t, commits, name).Start, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +131,7 @@ func tableIDOf(t *testing.T, commits []history.Commit, name string) catalog.Obje
 // the table name, after the commits.
 func tenantRowKey(t *testing.T, commits []history.Commit, name, tn string, k int64) []byte {
 	t.Helper()
-	key, err := keyspace.TableRowKey(tableIDOf(t, commits, name), keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn), []keyspace.Value{keyspace.Int64(k)})
+	key, err := tablekey.TableRowKey(tableIDOf(t, commits, name), keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn), []tablekey.Value{tablekey.Int64(k)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -328,7 +329,7 @@ func TestCheckTransactionsReportsNothingForAReadThatCanPrecedeThePurge(t *testin
 
 func TestCheckTransactionsReportsAPurgeThatTheEntryDoesNotDo(t *testing.T) {
 	ops, commits, _, _ := tenantScript(t)
-	span, err := keyspace.TableRowSpan(tableIDOf(t, commits, "tn0"), keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tenantA).Scope())
+	span, err := tablekey.TableRowSpan(tableIDOf(t, commits, "tn0"), keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tenantA).Scope())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -374,11 +375,11 @@ func TestCheckRemovedKeysReportsRowIDKeysLeftByPurge(t *testing.T) {
 	purgeLSN := commits[commitOf(t, commits, 3)].LSN
 	tid := tableIDOf(t, commits, check.TbmTable)
 	kt := keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tenantA)
-	mapSpan, err := keyspace.RowIdMapSpan(tid, kt.Scope())
+	mapSpan, err := tablekey.RowIdMapSpan(tid, kt.Scope())
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctrKey, err := keyspace.RowIdCounterKey(tid, kt)
+	ctrKey, err := tablekey.RowIdCounterKey(tid, kt)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -9,7 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -60,7 +60,7 @@ func counterOf(t Table, col catalog.Column, id tenant.Key) (commitrequest.Mark, 
 	if err != nil {
 		return commitrequest.Mark{}, err
 	}
-	key, err := keyspace.AutoIncrementKey(t.Def.ID, col.ID, kt)
+	key, err := tablekey.AutoIncrementKey(t.Def.ID, col.ID, kt)
 	if err != nil {
 		return commitrequest.Mark{}, fmt.Errorf("encode the key of the counter of the column %q of the table %d: %w", col.Name, t.Def.ID, err)
 	}

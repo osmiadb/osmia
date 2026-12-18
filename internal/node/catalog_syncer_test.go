@@ -13,7 +13,8 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
@@ -316,7 +317,7 @@ func testConsumer(id, stream catalog.ObjectID) *catalog.Consumer {
 // state of its automatic firing, and that of a namespace nothing more.
 func TestDropMutations(t *testing.T) {
 	got := dropMutations(testConsumer(11, 10))
-	span := keyspace.ConsumerStateGroupSpan(11)
+	span := consumerkey.ConsumerStateGroupSpan(11)
 	if len(got) != 1 {
 		t.Fatalf("the drop of a consumer gives %v, want one range", got)
 	}
@@ -324,13 +325,13 @@ func TestDropMutations(t *testing.T) {
 		t.Errorf("the drop of a consumer gives %v, want the range [%x, %x)", got[0], span.Start, span.End)
 	}
 	q := dropMutations(&catalog.Queue{ID: 12})
-	want := append(streamDropMutations(12), logentry.TableDeleteRange{Lower: keyspace.ConsumerStateGroupSpan(12).Start, Upper: keyspace.ConsumerStateGroupSpan(12).End})
+	want := append(streamDropMutations(12), logentry.TableDeleteRange{Lower: consumerkey.ConsumerStateGroupSpan(12).Start, Upper: consumerkey.ConsumerStateGroupSpan(12).End})
 	if !reflect.DeepEqual(q, want) {
 		t.Errorf("the drop of a queue gives %v, want the drop of its Stream and of its state %v", q, want)
 	}
 	sc := dropMutations(&catalog.Schedule{ID: 13})
-	want = append(streamDropMutations(13), logentry.TableDeleteRange{Lower: keyspace.ConsumerStateGroupSpan(13).Start, Upper: keyspace.ConsumerStateGroupSpan(13).End},
-		logentry.TableDelete{Key: keyspace.ScheduleStateKey(13)})
+	want = append(streamDropMutations(13), logentry.TableDeleteRange{Lower: consumerkey.ConsumerStateGroupSpan(13).Start, Upper: consumerkey.ConsumerStateGroupSpan(13).End},
+		logentry.TableDelete{Key: streamkey.ScheduleStateKey(13)})
 	if !reflect.DeepEqual(sc, want) {
 		t.Errorf("the drop of a schedule gives %v, want the drop of its Stream, of its state, and of the state of its firing %v", sc, want)
 	}

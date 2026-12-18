@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -239,7 +240,7 @@ type outboxSender struct {
 	// sweep.
 	mu           sync.Mutex
 	cursor       []byte
-	groups       map[keyspace.OutboxGroup]*outboxGroupState
+	groups       map[outboxkey.OutboxGroup]*outboxGroupState
 	over         outboxOverflow
 	logged       map[ids.ObjectID]uint64
 	retireCursor []byte
@@ -359,7 +360,7 @@ func newOutboxEngine(n *Node) *outboxEngine {
 	e := &outboxEngine{n: n, t: localOutboxTransport{n: n}, activeMax: maxOutboxActiveGroupsPerShard, senders: map[ids.ShardID]*outboxSender{}, index: map[ids.ShardID]int{}}
 	e.destGens = make([]atomic.Uint64, len(n.dataShards))
 	for i, sh := range n.dataShards {
-		s := &outboxSender{sh: sh, groups: map[keyspace.OutboxGroup]*outboxGroupState{}, logged: map[ids.ObjectID]uint64{}}
+		s := &outboxSender{sh: sh, groups: map[outboxkey.OutboxGroup]*outboxGroupState{}, logged: map[ids.ObjectID]uint64{}}
 		e.senders[sh.id] = s
 		e.order = append(e.order, s)
 		e.index[sh.id] = i
@@ -576,7 +577,7 @@ func (e *outboxEngine) reset(sh *shardUnit) {
 // lastError returns the reason of the error of the last try of the group g
 // of the shard shardID, when its last try waits for an error and the
 // delivery keeps the state of the group.
-func (e *outboxEngine) lastError(shardID ids.ShardID, g keyspace.OutboxGroup) (string, bool) {
+func (e *outboxEngine) lastError(shardID ids.ShardID, g outboxkey.OutboxGroup) (string, bool) {
 	s, ok := e.senders[shardID]
 	if !ok {
 		return "", false
@@ -783,7 +784,7 @@ func (e *outboxEngine) deliverOn(ctx context.Context, s *outboxSender) (done boo
 	s.mu.Lock()
 	from := s.cursor
 	s.mu.Unlock()
-	span := keyspace.OutboxDestIndexAllSpan()
+	span := outboxkey.OutboxDestIndexAllSpan()
 	if from != nil {
 		span.Start = append(bytes.Clone(from), 0)
 	}
@@ -807,7 +808,7 @@ func (e *outboxEngine) deliverOn(ctx context.Context, s *outboxSender) (done boo
 	}
 	now := e.n.o.Clock.Now()
 	for _, key := range index {
-		k, err := keyspace.DecodeOutboxShardMetaKey(key)
+		k, err := outboxkey.DecodeOutboxShardMetaKey(key)
 		if err != nil {
 			return false, err
 		}
@@ -849,7 +850,7 @@ func (e *outboxEngine) destIndex(dst keyspace.Tenant) int {
 // is on the shard dest of the order of the engine or -1, and returns the
 // current generations. A try reads them before it starts, so that a wake
 // during the try ends the wait that the try records.
-func (e *outboxEngine) gens(s *outboxSender, g keyspace.OutboxGroup, dest int) outboxGens {
+func (e *outboxEngine) gens(s *outboxSender, g outboxkey.OutboxGroup, dest int) outboxGens {
 	gens := outboxGens{dest: dest, room: roomBucket(g.Dst, g.Target), roomAll: -1}
 	if dest >= 0 {
 		gens.roomAll = roomAllBucket(e.order[dest].sh.id, g.Target)
@@ -873,7 +874,7 @@ func (e *outboxEngine) gens(s *outboxSender, g keyspace.OutboxGroup, dest int) o
 // the delivery logged it as dropped, as seen by the pass: a group of the
 // target that waits keeps the target logged until its events are
 // discarded.
-func (e *outboxEngine) due(s *outboxSender, g keyspace.OutboxGroup, now time.Time) bool {
+func (e *outboxEngine) due(s *outboxSender, g outboxkey.OutboxGroup, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.logged[g.Target]; ok {
@@ -918,7 +919,7 @@ func (e *outboxEngine) due(s *outboxSender, g keyspace.OutboxGroup, now time.Tim
 // of the try, or for its backoff for waitBackoff. A shard that keeps the
 // state of maxOutboxActiveGroupsPerShard groups records the wait of another
 // group in its summary.
-func (e *outboxEngine) waited(s *outboxSender, g keyspace.OutboxGroup, gens outboxGens, w outboxWait, reason string) {
+func (e *outboxEngine) waited(s *outboxSender, g outboxkey.OutboxGroup, gens outboxGens, w outboxWait, reason string) {
 	now := e.n.o.Clock.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -947,7 +948,7 @@ func (e *outboxEngine) waited(s *outboxSender, g keyspace.OutboxGroup, gens outb
 // receivers alone, and a fenced receiver past the bound of the summary,
 // wait for the backoff of the bucket of the group. The caller holds the
 // lock of s.
-func (e *outboxEngine) overflowed(s *outboxSender, g keyspace.OutboxGroup, gens outboxGens, w outboxWait, reason string, now time.Time) {
+func (e *outboxEngine) overflowed(s *outboxSender, g outboxkey.OutboxGroup, gens outboxGens, w outboxWait, reason string, now time.Time) {
 	o := &s.over
 	o.used = true
 	switch {
@@ -978,7 +979,7 @@ func (e *outboxEngine) overflowed(s *outboxSender, g keyspace.OutboxGroup, gens 
 
 // forget drops the state of the group g of s, which then is due at once and
 // has no error of a last try.
-func (e *outboxEngine) forget(s *outboxSender, g keyspace.OutboxGroup) {
+func (e *outboxEngine) forget(s *outboxSender, g outboxkey.OutboxGroup) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.groups, g)
@@ -989,8 +990,8 @@ func (e *outboxEngine) forget(s *outboxSender, g keyspace.OutboxGroup) {
 // catalog version that built one of them, and the time after the latest
 // commit time of one of them.
 type outboxBatch struct {
-	meta    keyspace.OutboxGroupMeta
-	entries []keyspace.OutboxEntry
+	meta    outboxkey.OutboxGroupMeta
+	entries []outboxkey.OutboxEntry
 	events  []commitrequest.OutboxDeliverEvent
 	catalog logentry.LSN
 	after   time.Time
@@ -999,8 +1000,8 @@ type outboxBatch struct {
 // readOutboxBatch reads the first events of the group g in the state v, at
 // most maxOutboxBatchEvents events and maxOutboxBatchBytes bytes, and at
 // least one. found is false when v has no such group.
-func readOutboxBatch(v *statemachine.View, g keyspace.OutboxGroup) (b outboxBatch, found bool, err error) {
-	key, err := keyspace.OutboxGroupKey(g)
+func readOutboxBatch(v *statemachine.View, g outboxkey.OutboxGroup) (b outboxBatch, found bool, err error) {
+	key, err := outboxkey.OutboxGroupKey(g)
 	if err != nil {
 		return b, false, err
 	}
@@ -1008,21 +1009,21 @@ func readOutboxBatch(v *statemachine.View, g keyspace.OutboxGroup) (b outboxBatc
 	if err != nil || !found {
 		return b, false, err
 	}
-	if b.meta, err = keyspace.DecodeOutboxGroupMeta(raw); err != nil {
+	if b.meta, err = outboxkey.DecodeOutboxGroupMeta(raw); err != nil {
 		return b, false, err
 	}
-	span, err := keyspace.OutboxEntrySpan(g)
+	span, err := outboxkey.OutboxEntrySpan(g)
 	if err != nil {
 		return b, false, err
 	}
-	var positions []keyspace.OutboxPos
+	var positions []outboxkey.OutboxPos
 	var size uint64
 	err = v.Scan(span.Start, span.End, func(key, value []byte) error {
-		k, err := keyspace.DecodeOutboxMetaKey(key)
+		k, err := outboxkey.DecodeOutboxMetaKey(key)
 		if err != nil {
 			return err
 		}
-		ent, err := keyspace.DecodeOutboxEntry(value)
+		ent, err := outboxkey.DecodeOutboxEntry(value)
 		if err != nil {
 			return err
 		}
@@ -1045,7 +1046,7 @@ func readOutboxBatch(v *statemachine.View, g keyspace.OutboxGroup) (b outboxBatc
 	}
 	var latest ids.EpochMicros
 	for i, ent := range b.entries {
-		pkey, err := keyspace.OutboxPayloadKey(ent.EmitHour, g, positions[i])
+		pkey, err := outboxkey.OutboxPayloadKey(ent.EmitHour, g, positions[i])
 		if err != nil {
 			return b, false, err
 		}
@@ -1056,7 +1057,7 @@ func readOutboxBatch(v *statemachine.View, g keyspace.OutboxGroup) (b outboxBatc
 		if !found {
 			return b, false, fmt.Errorf("the outbox holds an event of EMIT ASYNC INTO without its payload")
 		}
-		p, err := keyspace.DecodeOutboxPayload(raw)
+		p, err := outboxkey.DecodeOutboxPayload(raw)
 		if err != nil {
 			return b, false, err
 		}
@@ -1090,7 +1091,7 @@ func readOutboxBatch(v *statemachine.View, g keyspace.OutboxGroup) (b outboxBatc
 // of the DB, or the end of ctx. A group whose sender or receiver the
 // outboxSendGate stops, or whose send is in flight, waits for a wake,
 // which the release of the stop or the end of that send gives.
-func (e *outboxEngine) send(ctx context.Context, s *outboxSender, g keyspace.OutboxGroup) error {
+func (e *outboxEngine) send(ctx context.Context, s *outboxSender, g outboxkey.OutboxGroup) error {
 	sh := s.sh
 	gens := e.gens(s, g, e.destIndex(g.Dst))
 	end, ok := e.n.outboxGate.begin(g)
@@ -1177,7 +1178,7 @@ func laterOf(a, b time.Time) time.Time {
 // returns nil. A receiver that is fenced makes the group wait for a wake,
 // and any other error for its backoff. It returns err when it is the end
 // of ctx or no error of the DB.
-func (e *outboxEngine) failed(ctx context.Context, s *outboxSender, g keyspace.OutboxGroup, gens outboxGens, err error) error {
+func (e *outboxEngine) failed(ctx context.Context, s *outboxSender, g outboxkey.OutboxGroup, gens outboxGens, err error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -1197,7 +1198,7 @@ func (e *outboxEngine) failed(ctx context.Context, s *outboxSender, g keyspace.O
 // target meta names and the catalog no longer has, and logs
 // outbox_event_discarded once for the target on the shard. The send of the
 // group started at the generations gens.
-func (e *outboxEngine) discard(ctx context.Context, s *outboxSender, g keyspace.OutboxGroup, gens outboxGens, meta keyspace.OutboxGroupMeta) error {
+func (e *outboxEngine) discard(ctx context.Context, s *outboxSender, g outboxkey.OutboxGroup, gens outboxGens, meta outboxkey.OutboxGroupMeta) error {
 	sh := s.sh
 	ans, err := commitOutbox(ctx, sh, time.Time{}, func(*catalogView) (commitrequest.StreamOp, bool, error) {
 		return commitrequest.OutboxDiscard{Group: g, Cause: targetDroppedCause, Max: commitrequest.MaxOutboxDiscardEvents}, true, nil
@@ -1216,7 +1217,7 @@ func (e *outboxEngine) discard(ctx context.Context, s *outboxSender, g keyspace.
 		return nil
 	}
 	kind := dberr.Sprintf("STREAM")
-	if meta.TargetKind == keyspace.OutboxTargetQueue {
+	if meta.TargetKind == outboxkey.OutboxTargetQueue {
 		kind = dberr.Sprintf("QUEUE")
 	}
 	//msgcheck:allow the namespace and the name of an object are allowed in a log
@@ -1293,7 +1294,7 @@ func (e *outboxEngine) upkeepOn(ctx context.Context, sh *shardUnit) (done bool, 
 	s.mu.Lock()
 	from := s.retireCursor
 	s.mu.Unlock()
-	span := keyspace.OutboxPendingRetireSpan()
+	span := outboxkey.OutboxPendingRetireSpan()
 	if from != nil {
 		span.Start = append(bytes.Clone(from), 0)
 	}
@@ -1326,9 +1327,9 @@ func (e *outboxEngine) upkeepOn(ctx context.Context, sh *shardUnit) (done bool, 
 	if !sweep {
 		return true, nil
 	}
-	hour, _ := keyspace.OutboxHour(ids.EpochMicrosOf(adj.LeaderTime()))
-	if hour < math.MaxInt64/keyspace.MicrosPerHour {
-		if next := time.UnixMicro(int64(hour+1) * keyspace.MicrosPerHour); e.upDue.IsZero() || next.Before(e.upDue) {
+	hour, _ := outboxkey.OutboxHour(ids.EpochMicrosOf(adj.LeaderTime()))
+	if hour < math.MaxInt64/outboxkey.MicrosPerHour {
+		if next := time.UnixMicro(int64(hour+1) * outboxkey.MicrosPerHour); e.upDue.IsZero() || next.Before(e.upDue) {
 			e.upDue = next
 		}
 	}
@@ -1357,7 +1358,7 @@ func (e *outboxEngine) upkeepOn(ctx context.Context, sh *shardUnit) (done bool, 
 // at a later hour: the count of the live events of an hour, or a record of
 // a retired event.
 func needsSweep(v *statemachine.View) (bool, error) {
-	_, _, found, err := firstKey(v, keyspace.OutboxHourRefSpan())
+	_, _, found, err := firstKey(v, outboxkey.OutboxHourRefSpan())
 	if err != nil || found {
 		return found, err
 	}
@@ -1371,14 +1372,14 @@ func needsSweep(v *statemachine.View) (bool, error) {
 // of at most commitrequest.MaxOutboxEvents events each, and then deletes
 // the key.
 func (e *outboxEngine) retire(ctx context.Context, sh *shardUnit, key, value []byte) error {
-	k, err := keyspace.DecodeOutboxShardMetaKey(key)
+	k, err := outboxkey.DecodeOutboxShardMetaKey(key)
 	if err != nil {
 		return err
 	}
-	if k.Kind != keyspace.OutboxPendingRetire {
+	if k.Kind != outboxkey.OutboxPendingRetire {
 		return fmt.Errorf("a key of the events to retire of the outbox has the kind %#02x", byte(k.Kind))
 	}
-	r, err := keyspace.DecodeOutboxRetire(value)
+	r, err := outboxkey.DecodeOutboxRetire(value)
 	if err != nil {
 		return err
 	}

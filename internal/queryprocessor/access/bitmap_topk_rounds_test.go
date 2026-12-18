@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -88,13 +89,13 @@ func TestResidualCandidateTopKGrowsItsSelections(t *testing.T) {
 			changes = changes[:0]
 		}
 	}
-	counter, err := keyspace.RowIdCounterKey(def.ID, keyspace.NoTenant())
+	counter, err := tablekey.RowIdCounterKey(def.ID, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Row IDs that the tenant used make the candidates sparse.
 	m.keys[string(counter)] = binary.AppendUvarint([]byte{0x08}, 20*n*SparseOrderDenom)
-	prefix, err := keyspace.BitmapReversePrefix(def.ID, idxB, keyspace.NoTenant())
+	prefix, err := tablekey.BitmapReversePrefix(def.ID, idxB, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}

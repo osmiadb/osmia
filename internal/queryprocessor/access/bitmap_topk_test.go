@@ -4,7 +4,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
 )
@@ -48,7 +48,7 @@ func TestTheFixedWidthOfATypeBoundsTheEncodingOfEachValue(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			enc, err := keyspace.EncodeBitmapValue(keyspace.BitmapOf(kv))
+			enc, err := tablekey.EncodeBitmapValue(tablekey.BitmapOf(kv))
 			if err != nil {
 				t.Fatal(err)
 			}

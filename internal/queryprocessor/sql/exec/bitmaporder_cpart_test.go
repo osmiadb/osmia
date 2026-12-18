@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
@@ -58,7 +59,7 @@ func (r *readsTxn) RecordReadRange(_ catalog.ReadSource, lower, upper []byte) er
 }
 
 func (r *readsTxn) RecordReadReverseBitmap(_ catalog.ReadSource, tableID ids.ObjectID, indexID ids.IndexID, kt keyspace.Tenant, rows *bitmap.RoaringBitmap) error {
-	prefix, err := keyspace.BitmapReversePrefix(tableID, indexID, kt)
+	prefix, err := tablekey.BitmapReversePrefix(tableID, indexID, kt)
 	if err != nil {
 		return err
 	}
@@ -133,7 +134,7 @@ func projectedTable(t *testing.T, n int, changed []int64) (*catalog.Table, *page
 			t.Fatal(err)
 		}
 	}
-	counter, err := keyspace.RowIdCounterKey(tbl.ID, keyspace.NoTenant())
+	counter, err := tablekey.RowIdCounterKey(tbl.ID, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,7 +320,7 @@ func TestPagesReadAlikeWithOrWithoutTheFiles(t *testing.T) {
 	const n, size = 8400, 300
 	tbl, kv, proj := projectedTable(t, n, []int64{100, 400, 5000})
 	empty := accesstest.New()
-	counter, err := keyspace.RowIdCounterKey(tbl.ID, keyspace.NoTenant())
+	counter, err := tablekey.RowIdCounterKey(tbl.ID, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}

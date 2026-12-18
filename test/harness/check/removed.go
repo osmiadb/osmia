@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -111,8 +112,8 @@ func CheckRemovedKeys(commits []history.Commit, state State, layers history.Mode
 			}
 		}
 		streamSpans := []keyspace.Span{
-			keyspace.StreamEventGroupSpan(id),
-			keyspace.StreamMetaGroupSpan(id),
+			streamkey.StreamEventGroupSpan(id),
+			streamkey.StreamMetaGroupSpan(id),
 		}
 		for _, span := range streamSpans {
 			i, _ := slices.BinarySearch(sorted, string(span.Start))
@@ -121,7 +122,7 @@ func CheckRemovedKeys(commits []history.Commit, state State, layers history.Mode
 				add("the state at LSN %d has the key %x of the stream %d, which the committed entry at LSN %d dropped", state.LSN, sorted[i], id, lsn)
 			}
 		}
-		if endKey := string(keyspace.StreamEndKey(id)); layers.Tables[endKey] != "" {
+		if endKey := string(streamkey.StreamEndKey(id)); layers.Tables[endKey] != "" {
 			reported[endKey] = true
 			add("the state at LSN %d has stream_end for the stream %d, which the committed entry at LSN %d dropped", state.LSN, id, lsn)
 		}

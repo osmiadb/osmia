@@ -8,13 +8,13 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
 
 	"google.golang.org/protobuf/proto"
 
-	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
@@ -520,7 +520,7 @@ func TestCheckStateDetectsNominalTypeAndSharedSchemaViolations(t *testing.T) {
 			if !bytes.HasPrefix([]byte(k), keys.TableRow.Tag()) {
 				continue
 			}
-			tid, _, _, err := keyspace.DecodeTableRowPrefix([]byte(k), 0)
+			tid, _, _, err := tablekey.DecodeTableRowPrefix([]byte(k), 0)
 			if err == nil && catalog.ObjectID(tid) == cpTableID {
 				delete(m.Tables, k)
 				deleted++

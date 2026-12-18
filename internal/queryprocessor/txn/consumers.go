@@ -4,6 +4,8 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
@@ -28,8 +30,8 @@ import (
 // NameReceipt adds the receipt r to the receipts that the statements of t
 // name. It fails with INVALID_REQUEST when a statement of t named r before,
 // and then adds nothing.
-func (t *Tx) NameReceipt(r keyspace.Receipt) error {
-	key, err := keyspace.EncodeReceipt(r)
+func (t *Tx) NameReceipt(r streamkey.Receipt) error {
+	key, err := streamkey.EncodeReceipt(r)
 	if err != nil {
 		return err
 	}
@@ -208,7 +210,7 @@ func (d *DeadLetterTake) Gone() bool {
 // Taken reports whether a statement of t took the event id of the DLQ
 // before.
 func (d *DeadLetterTake) Taken(id [16]byte) (bool, error) {
-	key, err := keyspace.ConsumerDLQByIDKey(d.consumer(), d.tenant, id)
+	key, err := consumerkey.ConsumerDLQByIDKey(d.consumer(), d.tenant, id)
 	if err != nil {
 		return false, err
 	}
@@ -221,7 +223,7 @@ func (d *DeadLetterTake) Taken(id [16]byte) (bool, error) {
 // first event, and fails with TX_TOO_LARGE when the writes would grow over
 // their limit: d then takes nothing more.
 func (d *DeadLetterTake) Take(it commitrequest.DeadLetter) error {
-	key, err := keyspace.ConsumerDLQByIDKey(d.consumer(), d.tenant, it.EventID)
+	key, err := consumerkey.ConsumerDLQByIDKey(d.consumer(), d.tenant, it.EventID)
 	if err != nil {
 		return err
 	}

@@ -20,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -77,7 +78,7 @@ func TestTenantClusterInvariants(t *testing.T) {
 		ordered := []string{tc.PrevBucket, tc.SameBucketPrev, tc.Target, tc.SameBucketPrefixExt, tc.SameBucketNext, tc.NextBucket}
 		var prev []byte
 		for i, id := range ordered {
-			pref, err := keyspace.TableRowPrefix(10, keyspace.ForTenant(typeID, id))
+			pref, err := tablekey.TableRowPrefix(10, keyspace.ForTenant(typeID, id))
 			if err != nil {
 				t.Fatalf("TableRowPrefix(%q): %v", id, err)
 			}
@@ -452,7 +453,7 @@ func readOverlaps(rr, wr commitrequest.Range) bool {
 	if !bytes.HasPrefix(wr.Lower, rr.ReversePrefix) {
 		return false
 	}
-	rowID, ok := keyspace.DecodeBitmapReverseSuffix(wr.Lower[len(rr.ReversePrefix):])
+	rowID, ok := tablekey.DecodeBitmapReverseSuffix(wr.Lower[len(rr.ReversePrefix):])
 	return ok && rr.ReverseRows.Contains(uint64(rowID))
 }
 

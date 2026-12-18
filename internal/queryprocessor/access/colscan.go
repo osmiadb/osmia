@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -385,12 +386,12 @@ func ScanColumnar(tx ReverseTxn, acct *account.Statement, t Table, r Range, src 
 func (c *colScan) tenantsOf(s keyspace.Span) (tenants []keyspace.Tenant, kv bool, err error) {
 	def := c.t.Def
 	id, typeID := def.ID, def.TenantTypeID()
-	all, err := keyspace.TableRowSpan(id, keyspace.AllTenants())
+	all, err := tablekey.TableRowSpan(id, keyspace.AllTenants())
 	if err != nil {
 		return nil, false, err
 	}
 	if !def.HasTenant() || !bytes.Equal(s.Start, all.Start) {
-		_, kt, _, err := keyspace.DecodeTableRowPrefix(s.Start, ids.TenantTypeID(typeID))
+		_, kt, _, err := tablekey.DecodeTableRowPrefix(s.Start, ids.TenantTypeID(typeID))
 		return []keyspace.Tenant{kt}, false, err
 	}
 	type keyed struct {
@@ -399,19 +400,19 @@ func (c *colScan) tenantsOf(s keyspace.Span) (tenants []keyspace.Tenant, kv bool
 	}
 	var list []keyed
 	add := func(kt keyspace.Tenant) error {
-		prefix, err := keyspace.TableRowPrefix(id, kt)
+		prefix, err := tablekey.TableRowPrefix(id, kt)
 		if err != nil {
 			return err
 		}
 		list = append(list, keyed{prefix, kt})
 		return nil
 	}
-	counters, err := keyspace.RowIdCounterSpan(id, keyspace.AllTenants())
+	counters, err := tablekey.RowIdCounterSpan(id, keyspace.AllTenants())
 	if err != nil {
 		return nil, false, err
 	}
 	err = c.tx.LookupRange(counters.Start, counters.End, func(key, _ []byte) error {
-		_, kt, err := keyspace.DecodeRowIdCounterKey(key, ids.TenantTypeID(typeID))
+		_, kt, err := tablekey.DecodeRowIdCounterKey(key, ids.TenantTypeID(typeID))
 		if err != nil {
 			return err
 		}
@@ -424,7 +425,7 @@ func (c *colScan) tenantsOf(s keyspace.Span) (tenants []keyspace.Tenant, kv bool
 		if deleted {
 			return nil
 		}
-		_, kt, _, err := keyspace.DecodeTableRowPrefix(key, ids.TenantTypeID(typeID))
+		_, kt, _, err := tablekey.DecodeTableRowPrefix(key, ids.TenantTypeID(typeID))
 		if err != nil {
 			return err
 		}
@@ -481,12 +482,12 @@ func (c *colScan) openTenant(kt keyspace.Tenant) (*colTenant, error) {
 	if wm.GetSealedRowId() == 0 || wm.GetSealedRowId() <= wm.GetPurgedUpToRowId() {
 		return nil, errNoProjection
 	}
-	prefix, err := keyspace.TableRowPrefix(id, kt)
+	prefix, err := tablekey.TableRowPrefix(id, kt)
 	if err != nil {
 		return nil, err
 	}
-	ct := &colTenant{view: view, kt: kt, prefix: prefix, enc: prefix[len(keyspace.TableRowGroupSpan(id).Start):], sealed: wm.GetSealedRowId(), purgedUpTo: wm.GetPurgedUpToRowId()}
-	span, err := keyspace.TableRowSpan(id, kt.Scope())
+	ct := &colTenant{view: view, kt: kt, prefix: prefix, enc: prefix[len(tablekey.TableRowGroupSpan(id).Start):], sealed: wm.GetSealedRowId(), purgedUpTo: wm.GetPurgedUpToRowId()}
+	span, err := tablekey.TableRowSpan(id, kt.Scope())
 	if err != nil {
 		return nil, err
 	}
@@ -520,7 +521,7 @@ func HasRows(tx ReverseTxn, t Table) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	span, err := keyspace.RowIdMapSpan(t.Def.ID, kt.Scope())
+	span, err := tablekey.RowIdMapSpan(t.Def.ID, kt.Scope())
 	if err != nil {
 		return false, err
 	}
@@ -584,11 +585,11 @@ func (c *colScan) tenant(kt keyspace.Tenant, fn func(row Row, size int) (bool, e
 		return more, loopErr
 	}
 	// The rows of the hot tail, and the rows that the transaction inserted.
-	lower, err := keyspace.RowIdMapKey(c.t.Def.ID, kt, ids.RowID(ct.sealed+1))
+	lower, err := tablekey.RowIdMapKey(c.t.Def.ID, kt, ids.RowID(ct.sealed+1))
 	if err != nil {
 		return false, err
 	}
-	maps, err := keyspace.RowIdMapSpan(c.t.Def.ID, kt.Scope())
+	maps, err := tablekey.RowIdMapSpan(c.t.Def.ID, kt.Scope())
 	if err != nil {
 		return false, err
 	}
@@ -639,7 +640,7 @@ func (c *colScan) tenant(kt keyspace.Tenant, fn func(row Row, size int) (bool, e
 // kvTenant reads the rows of the tenant kt from the KV Store, through the
 // writes of the transaction, without a record of a read.
 func (c *colScan) kvTenant(kt keyspace.Tenant, fn func(row Row, size int) (bool, error)) (bool, error) {
-	span, err := keyspace.TableRowSpan(c.t.Def.ID, kt.Scope())
+	span, err := tablekey.TableRowSpan(c.t.Def.ID, kt.Scope())
 	if err != nil {
 		return false, err
 	}
@@ -677,7 +678,7 @@ func (c *colScan) kvRow(key, value []byte, fn func(row Row, size int) (bool, err
 // state of the transaction, without a record of a read, and calls fn with
 // it. The row is gone when the row_id_map has no key of r.
 func (c *colScan) mapped(ct *colTenant, r uint64, fn func(row Row, size int) (bool, error)) (bool, error) {
-	mapKey, err := keyspace.RowIdMapKey(c.t.Def.ID, ct.kt, ids.RowID(r))
+	mapKey, err := tablekey.RowIdMapKey(c.t.Def.ID, ct.kt, ids.RowID(r))
 	if err != nil {
 		return false, err
 	}
@@ -1114,7 +1115,7 @@ func scanBitmapColumnar(tx ReverseTxn, acct *account.Statement, t Table, kt keys
 		return loopErr
 	}
 	// The other candidates, in one pass over the rows of the tenant.
-	span, err := keyspace.TableRowSpan(t.Def.ID, kt.Scope())
+	span, err := tablekey.TableRowSpan(t.Def.ID, kt.Scope())
 	if err != nil {
 		return err
 	}
@@ -1155,7 +1156,7 @@ func scanBitmapColumnar(tx ReverseTxn, acct *account.Statement, t Table, kt keys
 // tenant kt that are not sealed: the rows of the hot tail and the marked
 // rows. ct is nil for a tenant whose files the scan does not read.
 func (c *colScan) wide(ct *colTenant, kt keyspace.Tenant, bm *bitmap.RoaringBitmap) (bool, error) {
-	counter, err := keyspace.RowIdCounterKey(c.t.Def.ID, kt)
+	counter, err := tablekey.RowIdCounterKey(c.t.Def.ID, kt)
 	if err != nil {
 		return false, err
 	}
@@ -1194,7 +1195,7 @@ func (c *colScan) wide(ct *colTenant, kt keyspace.Tenant, bm *bitmap.RoaringBitm
 // whose key is key: the key of its row_id_map and its key, as a scan of the
 // candidates of a bitmap reads them.
 func (c *colScan) recordRow(kt keyspace.Tenant, r uint64, key []byte) error {
-	mapKey, err := keyspace.RowIdMapKey(c.t.Def.ID, kt, ids.RowID(r))
+	mapKey, err := tablekey.RowIdMapKey(c.t.Def.ID, kt, ids.RowID(r))
 	if err != nil {
 		return err
 	}

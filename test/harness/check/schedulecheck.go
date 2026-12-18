@@ -15,6 +15,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -385,8 +386,8 @@ type scheduleTrack struct {
 	global   *scheduleVersion
 	// state is the state of the firing that the Global Shard holds, and
 	// states each state that an entry wrote, in their order.
-	state  keyspace.ScheduleState
-	states []keyspace.ScheduleState
+	state  streamkey.ScheduleState
+	states []streamkey.ScheduleState
 	// lastCron is the last cron tick, and lastCronLeft says that it was
 	// settled, or moved to the DLQ, after its entry: from then on it does
 	// not hold the firing back, also when a REDRIVE moves it back.
@@ -428,7 +429,7 @@ func (sc *scheduleChecker) track(id catalog.ObjectID) *scheduleTrack {
 
 // baseline returns the time after which the firing of the version v, whose
 // state is st, counts the scheduled times.
-func baseline(v *scheduleVersion, st keyspace.ScheduleState) int64 {
+func baseline(v *scheduleVersion, st streamkey.ScheduleState) int64 {
 	if st.HasLastScheduled {
 		return max(v.anchor, int64(st.LastScheduledMicros))
 	}
@@ -436,7 +437,7 @@ func baseline(v *scheduleVersion, st keyspace.ScheduleState) int64 {
 }
 
 // skipped returns the number of the skipped times of st.
-func skipped(st keyspace.ScheduleState) uint64 {
+func skipped(st streamkey.ScheduleState) uint64 {
 	return st.SkippedMissedCount + st.SkippedStillRunningCount
 }
 
@@ -470,17 +471,17 @@ func (c *TxChecker) applySchedules(lsn logentry.LSN, i int, ch *entryChanges) er
 	default:
 		return nil
 	}
-	puts := map[catalog.ObjectID]*keyspace.ScheduleState{}
+	puts := map[catalog.ObjectID]*streamkey.ScheduleState{}
 	for _, m := range ch.schedState {
 		put, ok := m.(logentry.TablePut)
 		if !ok {
 			continue
 		}
-		id, err := keyspace.DecodeScheduleStateKey(put.Key)
+		id, err := streamkey.DecodeScheduleStateKey(put.Key)
 		if err != nil {
 			return fmt.Errorf("the committed entry at LSN %d writes a key of the state of a Schedule that does not decode: %w", lsn, err)
 		}
-		st, err := keyspace.DecodeScheduleState(put.Value)
+		st, err := streamkey.DecodeScheduleState(put.Value)
 		if err != nil {
 			return fmt.Errorf("the committed entry at LSN %d writes a state of the Schedule %d that does not decode: %w", lsn, id, err)
 		}
@@ -602,7 +603,7 @@ var tickSize = logentry.StreamEvent{HasTick: true, Trigger: logentry.TickCron}.S
 // the definition of t that the entry writes into the catalog of the Global
 // Shard, or nil, put the state of the firing that the entry writes, or nil,
 // and ticks the ticks of t that it appends.
-func (c *TxChecker) checkFiring(lsn logentry.LSN, i int, at ids.EpochMicros, t *scheduleTrack, d *catalog.Schedule, put *keyspace.ScheduleState, ticks []*committedEvent) {
+func (c *TxChecker) checkFiring(lsn logentry.LSN, i int, at ids.EpochMicros, t *scheduleTrack, d *catalog.Schedule, put *streamkey.ScheduleState, ticks []*committedEvent) {
 	sc := c.schedules
 	add := func(invariant, format string, args ...any) {
 		c.add(invariant, "the committed entry at LSN %d of the Global Shard %s, of the Schedule %s", lsn, fmt.Sprintf(format, args...), t.name)
@@ -651,7 +652,7 @@ func (c *TxChecker) checkFiring(lsn logentry.LSN, i int, at ids.EpochMicros, t *
 		}
 		c.checkFire(add, at, t, view, old, st, cron)
 	}
-	if st.BlockedReason == keyspace.BlockedBufferFull && old.BlockedReason != keyspace.BlockedBufferFull && view != nil {
+	if st.BlockedReason == streamkey.BlockedBufferFull && old.BlockedReason != streamkey.BlockedBufferFull && view != nil {
 		def := view.def
 		if next != nil {
 			def = next.def
@@ -685,7 +686,7 @@ func (c *TxChecker) checkFiring(lsn logentry.LSN, i int, at ids.EpochMicros, t *
 // checkFire checks an entry of the firing of the version view of t, at the
 // leader time at, that moves the state of the firing from old to st and
 // adds the cron ticks cron.
-func (c *TxChecker) checkFire(add func(invariant, format string, args ...any), at ids.EpochMicros, t *scheduleTrack, view *scheduleVersion, old, st keyspace.ScheduleState, cron []*committedEvent) {
+func (c *TxChecker) checkFire(add func(invariant, format string, args ...any), at ids.EpochMicros, t *scheduleTrack, view *scheduleVersion, old, st streamkey.ScheduleState, cron []*committedEvent) {
 	sc := c.schedules
 	if view.def.Paused {
 		add("CR-4", "counts scheduled times or adds %d cron ticks, and the catalog of the Global Shard holds the Schedule paused since %s", len(cron), microsText(view.paused))
@@ -745,7 +746,7 @@ func (c *TxChecker) checkFire(add func(invariant, format string, args ...any), a
 	if still > 0 {
 		sc.scenes[SceneScheduleStillRunning]++
 	}
-	if len(cron) == 1 && old.BlockedReason == keyspace.BlockedBufferFull {
+	if len(cron) == 1 && old.BlockedReason == streamkey.BlockedBufferFull {
 		sc.scenes[SceneScheduleFiredAfterRoom]++
 	}
 }
@@ -756,7 +757,7 @@ func (c *TxChecker) checkFire(add func(invariant, format string, args ...any), a
 // scheduled times of the rule of view that passed up to the new anchor and
 // that no tick took. When next pauses the Schedule, it counts those of the
 // rule of next up to the paused time.
-func (c *TxChecker) checkLiquidation(add func(invariant, format string, args ...any), t *scheduleTrack, view, next *scheduleVersion, old, st keyspace.ScheduleState, cron []*committedEvent) {
+func (c *TxChecker) checkLiquidation(add func(invariant, format string, args ...any), t *scheduleTrack, view, next *scheduleVersion, old, st streamkey.ScheduleState, cron []*committedEvent) {
 	sc := c.schedules
 	if len(cron) > 0 {
 		add("CR-3", "changes the catalog of the Schedule, and adds %d cron ticks", len(cron))
@@ -1097,10 +1098,10 @@ func (c *TxChecker) checkStatsRow(op history.Op, row []history.Value, spans []se
 	if count.Uint64 != nil {
 		n = *count.Uint64
 	}
-	matches := func(st keyspace.ScheduleState) bool {
-		return st.HasLastScheduled == hasLast && (!hasLast || st.LastScheduledMicros == ids.EpochMicros(last.UnixMicro())) && skipped(st) == n && (st.BlockedReason == keyspace.BlockedBufferFull) == blocked
+	matches := func(st streamkey.ScheduleState) bool {
+		return st.HasLastScheduled == hasLast && (!hasLast || st.LastScheduledMicros == ids.EpochMicros(last.UnixMicro())) && skipped(st) == n && (st.BlockedReason == streamkey.BlockedBufferFull) == blocked
 	}
-	if slices.ContainsFunc(append([]keyspace.ScheduleState{{}}, t.states...), matches) {
+	if slices.ContainsFunc(append([]streamkey.ScheduleState{{}}, t.states...), matches) {
 		return
 	}
 	c.add("CR-3", "operation %d read last_scheduled_at %s, skipped_count %d, and blocked_reason %s of the Schedule %s, which no state of its firing that an entry committed has", op.ID, describeValue(lastAt), n, describeValue(blockedReason), t.name)

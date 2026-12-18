@@ -8,6 +8,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -132,25 +134,25 @@ func TestTheQueueViewsReadTheStateOfEachShard(t *testing.T) {
 	if err := putTenant(shard, q.ID, later, 10, laterEvents); err != nil {
 		t.Fatal(err)
 	}
-	part, err := keyspace.EncodeStreamTenantPart(beta)
+	part, err := streamkey.EncodeStreamTenantPart(beta)
 	if err != nil {
 		t.Fatal(err)
 	}
-	shard.Put(keyspace.StreamShardMinPosKey(q.ID, 5, keyspace.StreamOwnerConsumer(q.ID)), part)
-	stats := func(on *state, kt keyspace.Tenant, st keyspace.ConsumerTenantStats) {
-		key, err := keyspace.ConsumerTenantStatsKey(q.ID, kt)
+	shard.Put(streamkey.StreamShardMinPosKey(q.ID, 5, streamkey.StreamOwnerConsumer(q.ID)), part)
+	stats := func(on *state, kt keyspace.Tenant, st consumerkey.ConsumerTenantStats) {
+		key, err := consumerkey.ConsumerTenantStatsKey(q.ID, kt)
 		if err != nil {
 			t.Fatal(err)
 		}
-		on.Put(key, keyspace.EncodeConsumerTenantStats(st))
+		on.Put(key, consumerkey.EncodeConsumerTenantStats(st))
 	}
-	stats(s, acme, keyspace.ConsumerTenantStats{InStream: keyspace.ConsumerBandCounts{
+	stats(s, acme, consumerkey.ConsumerTenantStats{InStream: consumerkey.ConsumerBandCounts{
 		PendingCount: 1, DeliveringCount: 1, BlockedKeyCount: 1, OldestPendingAt: ids.EpochMicros(now.Add(-3 * time.Second).UnixMicro()),
 	}})
-	stats(shard, beta, keyspace.ConsumerTenantStats{
-		OutOfStream: keyspace.ConsumerBandCounts{RetryWaitingCount: 1, DeferredCount: 2}, OutOfStreamBytes: 9, DLQCount: 2, DLQBytes: 30,
+	stats(shard, beta, consumerkey.ConsumerTenantStats{
+		OutOfStream: consumerkey.ConsumerBandCounts{RetryWaitingCount: 1, DeferredCount: 2}, OutOfStreamBytes: 9, DLQCount: 2, DLQBytes: 30,
 	})
-	shard.Put(keyspace.ConsumerShardMetaKey(q.ID), keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{
+	shard.Put(consumerkey.ConsumerShardMetaKey(q.ID), consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{
 		ShardInProcessCount: 3, ShardDLQCount: 2, ShardDLQBytes: 30, DLQDroppedCount: 4,
 	}))
 	ctx := func(tn string) *Context {

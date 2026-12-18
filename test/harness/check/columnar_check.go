@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -255,9 +256,9 @@ func checkTableProjection(v *statemachine.View, def *catalog.Table, parts map[[s
 	add := func(inv, format string, args ...any) { vs = append(vs, columnarViolation(inv, format, args...)) }
 	id, typeID := def.ID, def.TenantTypeID()
 	tenants := map[string]*colTenantState{}
-	group := keyspace.TableRowGroupSpan(id).Start
+	group := tablekey.TableRowGroupSpan(id).Start
 	tenantOf := func(tn keyspace.Tenant) (*colTenantState, error) {
-		prefix, err := keyspace.TableRowPrefix(id, tn)
+		prefix, err := tablekey.TableRowPrefix(id, tn)
 		if err != nil {
 			return nil, err
 		}
@@ -273,9 +274,9 @@ func checkTableProjection(v *statemachine.View, def *catalog.Table, parts map[[s
 		tenants[enc] = t
 		return t, nil
 	}
-	span := keyspace.ColumnarWatermarkGroupSpan(id)
+	span := tablekey.ColumnarWatermarkGroupSpan(id)
 	err := v.Scan(span.Start, span.End, func(key, _ []byte) error {
-		_, tn, err := keyspace.DecodeColumnarWatermarkKey(key, ids.TenantTypeID(typeID))
+		_, tn, err := tablekey.DecodeColumnarWatermarkKey(key, ids.TenantTypeID(typeID))
 		if err != nil {
 			return err
 		}
@@ -356,16 +357,16 @@ func checkTableProjection(v *statemachine.View, def *catalog.Table, parts map[[s
 		if t.sealed == 0 {
 			continue
 		}
-		lower, err := keyspace.RowIdMapKey(id, t.tn, 1)
+		lower, err := tablekey.RowIdMapKey(id, t.tn, 1)
 		if err != nil {
 			return nil, err
 		}
-		upper, err := keyspace.RowIdMapKey(id, t.tn, ids.RowID(t.sealed+1))
+		upper, err := tablekey.RowIdMapKey(id, t.tn, ids.RowID(t.sealed+1))
 		if err != nil {
 			return nil, err
 		}
 		err = v.Scan(lower, upper, func(key, pk []byte) error {
-			_, _, rowID, err := keyspace.DecodeRowIdMapKey(key, ids.TenantTypeID(typeID))
+			_, _, rowID, err := tablekey.DecodeRowIdMapKey(key, ids.TenantTypeID(typeID))
 			if err != nil {
 				return err
 			}

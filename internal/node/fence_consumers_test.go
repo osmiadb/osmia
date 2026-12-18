@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -70,7 +71,7 @@ func TestAWorkerOfAFencedTenantWaitsForTheUnfence(t *testing.T) {
 		}
 		changeFence(t, n, first, token, commitrequest.FenceTransition{Fence: commitrequest.FencePlain})
 
-		r, err := keyspace.DecodeReceipt(d.Receipt)
+		r, err := streamkey.DecodeReceipt(d.Receipt)
 		if err != nil {
 			t.Fatal(err)
 		}

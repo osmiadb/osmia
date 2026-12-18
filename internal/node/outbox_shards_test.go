@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
@@ -28,11 +29,11 @@ import (
 type orderTransport struct {
 	outboxTransport
 	mu       sync.Mutex
-	inFlight map[keyspace.OutboxGroup]bool
+	inFlight map[outboxkey.OutboxGroup]bool
 	senders  map[keyspace.Tenant]bool
 	met      chan struct{}
 	closed   bool
-	overlaps []keyspace.OutboxGroup
+	overlaps []outboxkey.OutboxGroup
 }
 
 func (o *orderTransport) deliver(ctx context.Context, s outboxSend) (outboxReceipt, error) {
@@ -104,7 +105,7 @@ func TestTheDeliveriesOfTheShardsRunAtOnceInTheOrderOfEachGroup(t *testing.T) {
 				events, jobs := outboxTargets(t, n)
 				ts := distinctTenants(t, 4)
 				a, b, c, d := ts[0], ts[1], ts[2], ts[3]
-				ot := &orderTransport{outboxTransport: n.outbox.t, inFlight: map[keyspace.OutboxGroup]bool{}, senders: map[keyspace.Tenant]bool{}}
+				ot := &orderTransport{outboxTransport: n.outbox.t, inFlight: map[outboxkey.OutboxGroup]bool{}, senders: map[keyspace.Tenant]bool{}}
 				if mode == "free" {
 					ot.met = make(chan struct{})
 				}
@@ -158,7 +159,7 @@ type stallTransport struct {
 	outboxTransport
 	mu    sync.Mutex
 	stall map[keyspace.Tenant]reasons.Error
-	tries map[keyspace.OutboxGroup]int
+	tries map[outboxkey.OutboxGroup]int
 }
 
 func (st *stallTransport) deliver(ctx context.Context, s outboxSend) (outboxReceipt, error) {
@@ -173,11 +174,11 @@ func (st *stallTransport) deliver(ctx context.Context, s outboxSend) (outboxRece
 }
 
 // takeTries returns the stores of each group since the last call.
-func (st *stallTransport) takeTries() map[keyspace.OutboxGroup]int {
+func (st *stallTransport) takeTries() map[outboxkey.OutboxGroup]int {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	out := st.tries
-	st.tries = map[keyspace.OutboxGroup]int{}
+	st.tries = map[outboxkey.OutboxGroup]int{}
 	return out
 }
 
@@ -198,9 +199,9 @@ func TestManyWaitingGroupsDoNotSpinAndKeepTheirOwnReasons(t *testing.T) {
 		a := distinctTenants(t, 1)[0]
 		sh := shardOf(n, a)
 		const stalled = testOutboxActiveMax + testOutboxActiveMax/4
-		st := &stallTransport{outboxTransport: n.outbox.t, stall: map[keyspace.Tenant]reasons.Error{}, tries: map[keyspace.OutboxGroup]int{}}
+		st := &stallTransport{outboxTransport: n.outbox.t, stall: map[keyspace.Tenant]reasons.Error{}, tries: map[outboxkey.OutboxGroup]int{}}
 		n.outbox.t = st
-		reasonOf := map[keyspace.OutboxGroup]reasons.Error{}
+		reasonOf := map[outboxkey.OutboxGroup]reasons.Error{}
 		var ops []commitrequest.StreamOp
 		for i := range stalled {
 			dst := fmt.Sprintf("stalled-%04d", i)
@@ -209,15 +210,15 @@ func TestManyWaitingGroupsDoNotSpinAndKeepTheirOwnReasons(t *testing.T) {
 				r = reasons.TenantQuotaExceeded
 			}
 			st.stall[tenantOf(dst)] = r
-			reasonOf[keyspace.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(dst), Target: events.id}] = r
+			reasonOf[outboxkey.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(dst), Target: events.id}] = r
 			ops = append(ops, commitrequest.OutboxEmit{
 				Dst: tenantOf(dst), Target: events.id, TargetKind: events.kind, TargetSchema: catalog.PublicName, TargetName: events.name,
-				Payload: keyspace.OutboxPayload{EventID: [16]byte{0x0c, 12: byte(i >> 8), 13: byte(i)}, CatalogVersion: ids.CatalogVersion(sh.catalogVersion()), Columns: eventPayload(t, events.schema, dst, []byte("s"))},
+				Payload: outboxkey.OutboxPayload{EventID: [16]byte{0x0c, 12: byte(i >> 8), 13: byte(i)}, CatalogVersion: ids.CatalogVersion(sh.catalogVersion()), Columns: eventPayload(t, events.schema, dst, []byte("s"))},
 			})
 		}
 		commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Tenant: tenantOf(a), StreamOps: ops, BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion())})
 		n.outbox.wakeEmit(sh)
-		healthy := keyspace.OutboxGroup{Src: tenantOf(a), Dst: keyspace.NoTenant(), Target: jobs.id}
+		healthy := outboxkey.OutboxGroup{Src: tenantOf(a), Dst: keyspace.NoTenant(), Target: jobs.id}
 		checkReasons := func(when string) {
 			t.Helper()
 			own := 0
@@ -288,7 +289,7 @@ func TestARoomWakesOnlyTheGroupsThatWaitForIt(t *testing.T) {
 		events, jobs := outboxTargets(t, n)
 		ts := distinctTenants(t, 2)
 		a, b := ts[0], ts[1]
-		st := &stallTransport{outboxTransport: n.outbox.t, stall: map[keyspace.Tenant]reasons.Error{tenantOf(b): reasons.TenantQuotaExceeded, keyspace.NoTenant(): reasons.BufferFull}, tries: map[keyspace.OutboxGroup]int{}}
+		st := &stallTransport{outboxTransport: n.outbox.t, stall: map[keyspace.Tenant]reasons.Error{tenantOf(b): reasons.TenantQuotaExceeded, keyspace.NoTenant(): reasons.BufferFull}, tries: map[outboxkey.OutboxGroup]int{}}
 		n.outbox.t = st
 		toB := emitAsync(t, n, a, events, b, 'b', 2)
 		toJobs := emitAsync(t, n, a, jobs, "", 'q', 2)
@@ -435,7 +436,7 @@ type overflowEnv struct {
 	ex *background.Executor
 	s  *outboxSender
 	st *stallTransport
-	x  keyspace.OutboxGroup
+	x  outboxkey.OutboxGroup
 	// xKey is the key of the group x, which comes before the keys of the
 	// other groups.
 	xKey []byte
@@ -456,7 +457,7 @@ func newOverflowEnv(t *testing.T, r reasons.Error) *overflowEnv {
 	events, _ := outboxTargets(t, n)
 	a := distinctTenants(t, 1)[0]
 	sh := shardOf(n, a)
-	st := &stallTransport{outboxTransport: n.outbox.t, stall: map[keyspace.Tenant]reasons.Error{}, tries: map[keyspace.OutboxGroup]int{}}
+	st := &stallTransport{outboxTransport: n.outbox.t, stall: map[keyspace.Tenant]reasons.Error{}, tries: map[outboxkey.OutboxGroup]int{}}
 	n.outbox.t = st
 	var ops []commitrequest.StreamOp
 	for i := range testOutboxActiveMax {
@@ -464,7 +465,7 @@ func newOverflowEnv(t *testing.T, r reasons.Error) *overflowEnv {
 		st.stall[tenantOf(dst)] = reasons.TenantFenced
 		ops = append(ops, commitrequest.OutboxEmit{
 			Dst: tenantOf(dst), Target: events.id, TargetKind: events.kind, TargetSchema: catalog.PublicName, TargetName: events.name,
-			Payload: keyspace.OutboxPayload{EventID: [16]byte{0x0d, 12: byte(i >> 8), 13: byte(i)}, CatalogVersion: ids.CatalogVersion(sh.catalogVersion()), Columns: eventPayload(t, events.schema, dst, []byte("h"))},
+			Payload: outboxkey.OutboxPayload{EventID: [16]byte{0x0d, 12: byte(i >> 8), 13: byte(i)}, CatalogVersion: ids.CatalogVersion(sh.catalogVersion()), Columns: eventPayload(t, events.schema, dst, []byte("h"))},
 		})
 	}
 	commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Tenant: tenantOf(a), StreamOps: ops, BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion())})
@@ -474,7 +475,7 @@ func newOverflowEnv(t *testing.T, r reasons.Error) *overflowEnv {
 	if len(s.groups) != testOutboxActiveMax {
 		t.Fatalf("the shard keeps the state of %d groups, want %d", len(s.groups), testOutboxActiveMax)
 	}
-	x := keyspace.OutboxGroup{Src: tenantOf(a), Dst: tenantOf("a"), Target: events.id}
+	x := outboxkey.OutboxGroup{Src: tenantOf(a), Dst: tenantOf("a"), Target: events.id}
 	st.stall[x.Dst] = r
 	st.takeTries()
 	emitAsync(t, n, a, events, "a", 'x', 1)
@@ -485,7 +486,7 @@ func newOverflowEnv(t *testing.T, r reasons.Error) *overflowEnv {
 	if _, ok := s.groups[x]; ok || !s.over.used {
 		t.Fatal("the group x has a state of its own, want its wait in the summary")
 	}
-	xKey, err := keyspace.OutboxDestIndexKey(x)
+	xKey, err := outboxkey.OutboxDestIndexKey(x)
 	if err != nil {
 		t.Fatal(err)
 	}

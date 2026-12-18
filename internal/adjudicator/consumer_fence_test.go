@@ -11,6 +11,8 @@ import (
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
 
@@ -110,7 +112,7 @@ func TestAFenceGivesBackTheDeliveriesOfItsTenant(t *testing.T) {
 	if p, ok := ts.pending[x.Event.EventID]; !ok || p.DeliverCount != 1 {
 		t.Fatalf("after FENCE TENANT x waits for a delivery %v with %+v, want it with one delivery", ok, p)
 	}
-	if f := ts.inflight[z.Event.EventID]; f.State != keyspace.StateDeferred || ts.stats.WaitDueAt != ids.EpochMicros(zDue) {
+	if f := ts.inflight[z.Event.EventID]; f.State != consumerkey.StateDeferred || ts.stats.WaitDueAt != ids.EpochMicros(zDue) {
 		t.Fatalf("after FENCE TENANT z has the state %d, and the counts the wait %d, want z deferred until %d", f.State, ts.stats.WaitDueAt, zDue)
 	}
 	if len(ts.locks[0]) != 0 || st.meta.ShardDeliveringCount != 1 || st.meta.ShardInProcessCount != 2 {
@@ -175,7 +177,7 @@ func TestAFenceGivesBackTheDeliveriesOfItsTenant(t *testing.T) {
 // tenantPart returns the tenant part of the tenant of the tests.
 func tenantPart(t *testing.T, tenant string) []byte {
 	t.Helper()
-	part, err := keyspace.EncodeStreamTenantPart(tenantKey(tenant))
+	part, err := streamkey.EncodeStreamTenantPart(tenantKey(tenant))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -427,7 +429,7 @@ func TestASettleInTheTransactionOfAFenceFindsTheDeliveryGivenBack(t *testing.T) 
 			if len(ds) != 1 {
 				t.Fatalf("the deliveries are %+v, want x", ds)
 			}
-			r, err := keyspace.DecodeReceipt(ds[0].Receipt)
+			r, err := streamkey.DecodeReceipt(ds[0].Receipt)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -446,7 +448,7 @@ func TestASettleInTheTransactionOfAFenceFindsTheDeliveryGivenBack(t *testing.T) 
 				t.Fatal("the failed transaction fenced the tenant")
 			}
 			st := e.checkConsumer(t, c)
-			if f, ok := tenantOfTest(t, st, "a").inflight[x.Event.EventID]; !ok || f.State != keyspace.StateDelivering {
+			if f, ok := tenantOfTest(t, st, "a").inflight[x.Event.EventID]; !ok || f.State != consumerkey.StateDelivering {
 				t.Fatalf("after the failed transaction x is %+v, %v, want it in delivery", f, ok)
 			}
 			if err := e.settle(t, c, ds[0], commitrequest.SettleAck, 0, false); err != nil {
@@ -477,14 +479,14 @@ func TestAFenceGivesBackARedrivenDelivery(t *testing.T) {
 	if len(ds) != 1 || ds[0].EventID != x.Event.EventID {
 		t.Fatalf("the deliveries after the REDRIVE are %+v, want x", ds)
 	}
-	if st := e.checkConsumer(t, c); tenantOfTest(t, st, "a").bandOf[x.Event.EventID] != keyspace.BandOutOfStream {
+	if st := e.checkConsumer(t, c); tenantOfTest(t, st, "a").bandOf[x.Event.EventID] != consumerkey.BandOutOfStream {
 		t.Fatal("the redriven delivery is not in the band out of the Stream")
 	}
 	token := fenceToken(t, 1)
 	e.fenceTx(t, "a", token, fenceStepPlain)
 	st := e.checkConsumer(t, c)
 	ts := tenantOfTest(t, st, "a")
-	if _, ok := ts.pending[x.Event.EventID]; !ok || ts.bandOf[x.Event.EventID] != keyspace.BandOutOfStream || st.meta.ShardDeliveringCount != 0 {
+	if _, ok := ts.pending[x.Event.EventID]; !ok || ts.bandOf[x.Event.EventID] != consumerkey.BandOutOfStream || st.meta.ShardDeliveringCount != 0 {
 		t.Fatalf("after FENCE TENANT x waits %v in the band %d, and the shard %+v, want it waiting out of the Stream", ok, ts.bandOf[x.Event.EventID], st.meta)
 	}
 	if err := e.settle(t, c, ds[0], commitrequest.SettleAck, 0, false); !hasReason(err, reasons.ReceiptInvalid) {

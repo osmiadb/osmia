@@ -20,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -247,7 +248,7 @@ func (m *bitmapMemTxn) ClearBitmapBit(chunkKey []byte, offset uint16) error {
 }
 
 func (m *bitmapMemTxn) TakeRowID(tableID catalog.ObjectID, ten keyspace.Tenant) (uint64, error) {
-	k, err := keyspace.RowIdCounterKey(tableID, ten)
+	k, err := tablekey.RowIdCounterKey(tableID, ten)
 	if err != nil {
 		return 0, err
 	}
@@ -396,8 +397,8 @@ func rowIDState(t *testing.T, m *bitmapMemTxn, tbl Table) map[string]uint64 {
 	t.Helper()
 	idList := map[string]uint64{}
 	want := map[string]string{}
-	rows := keyspace.TableRowGroupSpan(tbl.Def.ID)
-	idMap := keyspace.RowIdMapGroupSpan(tbl.Def.ID)
+	rows := tablekey.TableRowGroupSpan(tbl.Def.ID)
+	idMap := tablekey.RowIdMapGroupSpan(tbl.Def.ID)
 	got := map[string]string{}
 	for k, v := range m.keys {
 		switch {
@@ -410,11 +411,11 @@ func rowIDState(t *testing.T, m *bitmapMemTxn, tbl Table) map[string]uint64 {
 				t.Fatalf("the row %x has no row ID", k)
 			}
 			idList[k] = id
-			_, kt, pk, err := keyspace.DecodeTableRowPrefix([]byte(k), ids.TenantTypeID(tbl.Def.TenantTypeID()))
+			_, kt, pk, err := tablekey.DecodeTableRowPrefix([]byte(k), ids.TenantTypeID(tbl.Def.TenantTypeID()))
 			if err != nil {
 				t.Fatal(err)
 			}
-			mapKey, err := keyspace.RowIdMapKey(tbl.Def.ID, kt, ids.RowID(id))
+			mapKey, err := tablekey.RowIdMapKey(tbl.Def.ID, kt, ids.RowID(id))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -484,7 +485,7 @@ func TestAnUnindexedTableGivesEachRowARowID(t *testing.T) {
 		m.resetCounters()
 		apply("UPDATE", Change{Old: storedRow(t, m, tbl, c.row(1, "a")), New: encoded(t, tbl, c.row(1, "c"))})
 		wantIDs("after UPDATE", map[int64]uint64{1: 1, 2: 2})
-		mapSpan := keyspace.RowIdMapGroupSpan(tbl.Def.ID)
+		mapSpan := tablekey.RowIdMapGroupSpan(tbl.Def.ID)
 		for k := range m.puts {
 			if mapSpan.Contains([]byte(k)) {
 				t.Errorf("%s: an UPDATE that keeps the primary key writes the row_id_map entry %x", c.name, k)
@@ -527,7 +528,7 @@ func TestAnUnindexedTableGivesEachRowARowID(t *testing.T) {
 func TestAnInsertAfterTheLastRowIDFails(t *testing.T) {
 	tbl := accounts(t, 20)
 	snap := &accessTestSnap{values: map[string][]byte{}, lsn: 1, taken: time.Unix(0, 0)}
-	key, err := keyspace.RowIdCounterKey(tbl.Def.ID, keyspace.NoTenant())
+	key, err := tablekey.RowIdCounterKey(tbl.Def.ID, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -612,22 +613,22 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 	}
 
 	// Verify ARRAY[] wrote 0x01 with count 0 and NO 0x00 bit.
-	rev2Key, _ := keyspace.BitmapReverseKey(22, 3, kt, ids.RowID(r2.RowID()))
+	rev2Key, _ := tablekey.BitmapReverseKey(22, 3, kt, ids.RowID(r2.RowID()))
 	rev2Val, ok := m.keys[string(rev2Key)]
 	if !ok {
 		t.Fatal("ARRAY[] missing 0x01 reverse entry")
 	}
-	elems2, err := keyspace.DecodeBitmapReverseArrayEncoded(rev2Val)
+	elems2, err := tablekey.DecodeBitmapReverseArrayEncoded(rev2Val)
 	if err != nil || len(elems2) != 0 {
 		t.Fatalf("ARRAY[] 0x01 decoded = %v, %v, want empty", elems2, err)
 	}
-	tagsFwdSpan, _ := keyspace.BitmapForwardSpan(22, 3, kt)
+	tagsFwdSpan, _ := tablekey.BitmapForwardSpan(22, 3, kt)
 	_ = m.LookupRange(tagsFwdSpan.Start, tagsFwdSpan.End, func(_, val []byte) error {
 		ch, err := bitmap.DecodeChunk(val)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ch.Contains(keyspace.BitmapChunkOffset(ids.RowID(r2.RowID()))) {
+		if ch.Contains(tablekey.BitmapChunkOffset(ids.RowID(r2.RowID()))) {
 			t.Fatal("ARRAY[] row unexpectedly set a 0x00 bit")
 		}
 		return nil
@@ -643,12 +644,12 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 	if r1Upd.RowID() != r1.RowID() {
 		t.Fatalf("UPDATE changed rowID from %d to %d", r1.RowID(), r1Upd.RowID())
 	}
-	map1Key, _ := keyspace.RowIdMapKey(22, kt, ids.RowID(r1.RowID()))
+	map1Key, _ := tablekey.RowIdMapKey(22, kt, ids.RowID(r1.RowID()))
 	if m.puts[string(map1Key)] != 0 {
 		t.Fatal("same-PK UPDATE unexpectedly rewrote row_id_map")
 	}
 	for _, untouchedIdx := range []uint64{1, 2, 4} {
-		sp, _ := keyspace.IndexEntrySpan(22, ids.IndexID(untouchedIdx), kt.Scope())
+		sp, _ := tablekey.IndexEntrySpan(22, ids.IndexID(untouchedIdx), kt.Scope())
 		for k := range m.puts {
 			if sp.Contains([]byte(k)) {
 				t.Fatalf("UPDATE unexpectedly wrote untouched index %d key %x", untouchedIdx, k)
@@ -661,9 +662,9 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 		}
 	}
 	// Check "b" (unchanged array element) had 0 bitmapOps while "a" and "c" had 1 each!
-	fwdA, _ := keyspace.BitmapForwardKey(22, 3, kt, keyspace.BitmapOf(keyspace.String("a")), 0)
-	fwdB, _ := keyspace.BitmapForwardKey(22, 3, kt, keyspace.BitmapOf(keyspace.String("b")), 0)
-	fwdC, _ := keyspace.BitmapForwardKey(22, 3, kt, keyspace.BitmapOf(keyspace.String("c")), 0)
+	fwdA, _ := tablekey.BitmapForwardKey(22, 3, kt, tablekey.BitmapOf(tablekey.String("a")), 0)
+	fwdB, _ := tablekey.BitmapForwardKey(22, 3, kt, tablekey.BitmapOf(tablekey.String("b")), 0)
+	fwdC, _ := tablekey.BitmapForwardKey(22, 3, kt, tablekey.BitmapOf(tablekey.String("c")), 0)
 	if m.bitmapOps[string(fwdA)] != 1 || m.bitmapOps[string(fwdB)] != 0 || m.bitmapOps[string(fwdC)] != 1 {
 		t.Fatalf("array diff bitmapOps (a,b,c) = (%d,%d,%d), want (1,0,1)", m.bitmapOps[string(fwdA)], m.bitmapOps[string(fwdB)], m.bitmapOps[string(fwdC)])
 	}
@@ -680,7 +681,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 	if m.puts[string(map1Key)] != 1 {
 		t.Fatalf("PK-moving UPDATE puts on row_id_map = %d, want 1", m.puts[string(map1Key)])
 	}
-	_, _, wantPK, _ := keyspace.DecodeTableRowPrefix(r1Moved.key, typestest.TenantTypeID)
+	_, _, wantPK, _ := tablekey.DecodeTableRowPrefix(r1Moved.key, typestest.TenantTypeID)
 	if !bytes.Equal(m.keys[string(map1Key)], wantPK) {
 		t.Fatalf("row_id_map = %x, want %x", m.keys[string(map1Key)], wantPK)
 	}
@@ -718,7 +719,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 	if _, exists := m.keys[string(map1Key)]; exists {
 		t.Fatal("DELETE left row_id_map behind")
 	}
-	rev1Status, _ := keyspace.BitmapReverseKey(22, 1, kt, ids.RowID(r1Moved.RowID()))
+	rev1Status, _ := tablekey.BitmapReverseKey(22, 1, kt, ids.RowID(r1Moved.RowID()))
 	if _, exists := m.keys[string(rev1Status)]; exists {
 		t.Fatal("DELETE left 0x01 reverse entry behind")
 	}
@@ -740,7 +741,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 
 	// 7. 4 KiB index entry key limit (INVALID_VALUE) on exact boundary (4096 ok, 4097 fails),
 	// counted with the chunk of the largest row ID whatever the row ID of the row.
-	probeFwd, _ := keyspace.BitmapForwardKey(22, 1, kt, keyspace.BitmapOf(keyspace.String("")), lastBitmapChunk)
+	probeFwd, _ := tablekey.BitmapForwardKey(22, 1, kt, tablekey.BitmapOf(tablekey.String("")), lastBitmapChunk)
 	maxStrLen := KeyMaxBytes - len(probeFwd)
 	rFit := encoded(t, tbl, makeItemValues(true, "t1", 40, types.StringValue(strings.Repeat("a", maxStrLen)), types.Int64Value(1), strArray(), types.Null(), types.Null()))
 	if err := Apply(m, statement(t), &tbl, "VALUES", Change{New: rFit}); err != nil {
@@ -758,7 +759,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 		if err := Apply(m, statement(t), &tbl, "UPDATE", Change{Old: r3, New: r3Upd}); err != nil {
 			t.Fatal(err)
 		}
-		staleKey, _ := keyspace.BitmapForwardKey(22, 1, kt, keyspace.BitmapOf(keyspace.String("new")), keyspace.BitmapChunkID(ids.RowID(r3.RowID())))
+		staleKey, _ := tablekey.BitmapForwardKey(22, 1, kt, tablekey.BitmapOf(tablekey.String("new")), tablekey.BitmapChunkID(ids.RowID(r3.RowID())))
 		if _, ok := m.keys[string(staleKey)]; !ok {
 			t.Fatal("entry_kept_on_update defect did not preserve stale 0x00 bitmap chunk")
 		}
@@ -1117,18 +1118,18 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	resNot.Release()
-	for _, probeVal := range []keyspace.BitmapValue{
-		keyspace.BitmapOf(keyspace.String("closed")),
-		keyspace.BitmapOf(keyspace.String("open")),
-		keyspace.BitmapOf(keyspace.String("pending")),
-		keyspace.BitmapNull(),
+	for _, probeVal := range []tablekey.BitmapValue{
+		tablekey.BitmapOf(tablekey.String("closed")),
+		tablekey.BitmapOf(tablekey.String("open")),
+		tablekey.BitmapOf(tablekey.String("pending")),
+		tablekey.BitmapNull(),
 	} {
-		k, _ := keyspace.BitmapForwardKey(23, 1, keyspace.NoTenant(), probeVal, 0)
+		k, _ := tablekey.BitmapForwardKey(23, 1, keyspace.NoTenant(), probeVal, 0)
 		if !m.readsOverlapKey(k) {
 			t.Errorf("NOT (status = 'open') OCC reads do not cover %v chunk %x", probeVal, k)
 		}
 	}
-	rmProbe, _ := keyspace.RowIdMapKey(23, keyspace.NoTenant(), 1)
+	rmProbe, _ := tablekey.RowIdMapKey(23, keyspace.NoTenant(), 1)
 	if !m.readsOverlapKey(rmProbe) {
 		t.Error("NOT (status = 'open') OCC reads do not cover row_id_map")
 	}
@@ -1290,7 +1291,7 @@ func TestScanBitmapPageForwardBackwardTiesCutoffLookaheadOCC(t *testing.T) {
 	// Insert 30 rows in chunk 0, then bump row_id_counter to 4096 so next 15 rows land in chunk 1!
 	for i := int64(1); i <= 45; i++ {
 		if i == 31 {
-			ctrKey, _ := keyspace.RowIdCounterKey(26, keyspace.NoTenant())
+			ctrKey, _ := tablekey.RowIdCounterKey(26, keyspace.NoTenant())
 			m.counters[string(ctrKey)] = 4096
 		}
 		pk := (i * 37) % 100 // scrambled PKs so row_id order != PK order!
@@ -1494,9 +1495,9 @@ func TestScanBitmapPageForwardBackwardTiesCutoffLookaheadOCC(t *testing.T) {
 		t.Fatalf("PageLookahead fetched %d table_rows for 2-row page, want 2 (must not fetch lookahead row)", tableRowLookups)
 	}
 	// Score 30 and NULL are strictly past score 10, so OCC reads must NOT overlap them.
-	score30Chunk, _ := keyspace.BitmapForwardKey(26, 2, keyspace.NoTenant(), keyspace.BitmapOf(keyspace.Int64(30)), 0)
-	nullChunk, _ := keyspace.BitmapForwardKey(26, 2, keyspace.NoTenant(), keyspace.BitmapNull(), 0)
-	score10Chunk, _ := keyspace.BitmapForwardKey(26, 2, keyspace.NoTenant(), keyspace.BitmapOf(keyspace.Int64(10)), 0)
+	score30Chunk, _ := tablekey.BitmapForwardKey(26, 2, keyspace.NoTenant(), tablekey.BitmapOf(tablekey.Int64(30)), 0)
+	nullChunk, _ := tablekey.BitmapForwardKey(26, 2, keyspace.NoTenant(), tablekey.BitmapNull(), 0)
+	score10Chunk, _ := tablekey.BitmapForwardKey(26, 2, keyspace.NoTenant(), tablekey.BitmapOf(tablekey.Int64(10)), 0)
 	if !m.readsOverlapKey(score10Chunk) {
 		t.Fatal("page-scoped OCC reads do not cover walked score=10 chunk")
 	}

@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
@@ -56,7 +57,7 @@ func New() *Projection {
 }
 
 func tenantKey(tableID ids.ObjectID, tn keyspace.Tenant) string {
-	prefix, _ := keyspace.TableRowPrefix(tableID, tn)
+	prefix, _ := tablekey.TableRowPrefix(tableID, tn)
 	return string(prefix)
 }
 
@@ -172,23 +173,23 @@ func (p *Projection) SealTenants(t access.Table, tns []keyspace.Tenant, upTo []u
 func (p *Projection) copyRows(t access.Table, tn keyspace.Tenant, upTo uint64, cols []column, state State) ([]row, error) {
 	def := t.Def
 	id := def.ID
-	prefix, err := keyspace.TableRowPrefix(id, tn)
+	prefix, err := tablekey.TableRowPrefix(id, tn)
 	if err != nil {
 		return nil, err
 	}
-	enc := prefix[len(keyspace.TableRowGroupSpan(id).Start):]
+	enc := prefix[len(tablekey.TableRowGroupSpan(id).Start):]
 	from := p.Sealed(id, tn)
-	lower, err := keyspace.RowIdMapKey(id, tn, ids.RowID(from+1))
+	lower, err := tablekey.RowIdMapKey(id, tn, ids.RowID(from+1))
 	if err != nil {
 		return nil, err
 	}
-	upper, err := keyspace.RowIdMapKey(id, tn, ids.RowID(upTo+1))
+	upper, err := tablekey.RowIdMapKey(id, tn, ids.RowID(upTo+1))
 	if err != nil {
 		return nil, err
 	}
 	var rows []row
 	err = state.Scan(lower, upper, func(key, pk []byte) error {
-		_, _, r, err := keyspace.DecodeRowIdMapKey(key, ids.TenantTypeID(def.TenantTypeID()))
+		_, _, r, err := tablekey.DecodeRowIdMapKey(key, ids.TenantTypeID(def.TenantTypeID()))
 		if err != nil {
 			return err
 		}
@@ -218,11 +219,11 @@ func (p *Projection) MarkChanged(t access.Table, tn keyspace.Tenant, state State
 	def := t.Def
 	id := def.ID
 	wm, _ := p.ColumnarWatermark(id, tn)
-	prefix, err := keyspace.TableRowPrefix(id, tn)
+	prefix, err := tablekey.TableRowPrefix(id, tn)
 	if err != nil {
 		return err
 	}
-	enc := prefix[len(keyspace.TableRowGroupSpan(id).Start):]
+	enc := prefix[len(tablekey.TableRowGroupSpan(id).Start):]
 	for _, pv := range p.parts[id] {
 		part := pv.(*Part)
 		for _, rg := range part.rgs {
@@ -230,7 +231,7 @@ func (p *Projection) MarkChanged(t access.Table, tn keyspace.Tenant, state State
 				if !bytes.Equal(r.enc, enc) || uint64(r.rowID) <= wm.GetPurgedUpToRowId() || uint64(r.rowID) > wm.GetSealedRowId() {
 					continue
 				}
-				mapKey, err := keyspace.RowIdMapKey(id, tn, r.rowID)
+				mapKey, err := tablekey.RowIdMapKey(id, tn, r.rowID)
 				if err != nil {
 					return err
 				}

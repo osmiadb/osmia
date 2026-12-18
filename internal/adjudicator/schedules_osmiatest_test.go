@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -88,7 +88,7 @@ func TestDefectScheduleSkipsWhenBufferFull(t *testing.T) {
 	e.mustCommit(t, e.manual(s))
 	e.at(time.Minute)
 	e.fire(t, s)
-	if st := e.firingOf(t, s); st.BlockedReason == keyspace.BlockedBufferFull || st.SkippedMissedCount != 1 {
+	if st := e.firingOf(t, s); st.BlockedReason == streamkey.BlockedBufferFull || st.SkippedMissedCount != 1 {
 		t.Fatalf("with the defect, the state of the firing with no room is %+v, want a missed time and no wait", st)
 	}
 }

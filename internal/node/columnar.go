@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -475,9 +476,9 @@ func sealable(v *statemachine.View, def *catalog.Table, threshold int64) ([]seal
 	id, typeID := def.ID, def.TenantTypeID()
 	var tenants []sealTenant
 	var upper uint64
-	span := keyspace.RowIdCounterGroupSpan(id)
+	span := tablekey.RowIdCounterGroupSpan(id)
 	err := v.Scan(span.Start, span.End, func(key, value []byte) error {
-		_, tn, err := keyspace.DecodeRowIdCounterKey(key, ids.TenantTypeID(typeID))
+		_, tn, err := tablekey.DecodeRowIdCounterKey(key, ids.TenantTypeID(typeID))
 		if err != nil {
 			return err
 		}
@@ -501,11 +502,11 @@ func sealable(v *statemachine.View, def *catalog.Table, threshold int64) ([]seal
 	}
 	var live int64
 	for _, tn := range tenants {
-		lower, err := keyspace.RowIdMapKey(id, tn.tenant, ids.RowID(tn.from+1))
+		lower, err := tablekey.RowIdMapKey(id, tn.tenant, ids.RowID(tn.from+1))
 		if err != nil {
 			return nil, err
 		}
-		end, err := keyspace.RowIdMapKey(id, tn.tenant, ids.RowID(tn.to+1))
+		end, err := tablekey.RowIdMapKey(id, tn.tenant, ids.RowID(tn.to+1))
 		if err != nil {
 			return nil, err
 		}

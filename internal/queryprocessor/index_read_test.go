@@ -11,6 +11,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -171,15 +172,15 @@ func TestAReadByAnIndexRecordsItsEntriesAndTheKeysOfTheColumnsThatItReads(t *tes
 	batch(t, l, createTwinsDDL...)
 	batch(t, l, createTwinsDML...)
 	tab := tableOf(t, l, "idx")
-	entries, err := keyspace.BitmapForwardValueSpan(tab.ID, 1, keyspace.NoTenant(), keyspace.BitmapOf(keyspace.String("b")))
+	entries, err := tablekey.BitmapForwardValueSpan(tab.ID, 1, keyspace.NoTenant(), tablekey.BitmapOf(tablekey.String("b")))
 	if err != nil {
 		t.Fatal(err)
 	}
-	reverseN, err := keyspace.BitmapReverseKey(tab.ID, 2, keyspace.NoTenant(), 2)
+	reverseN, err := tablekey.BitmapReverseKey(tab.ID, 2, keyspace.NoTenant(), 2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	mapKey, err := keyspace.RowIdMapKey(tab.ID, keyspace.NoTenant(), 2)
+	mapKey, err := tablekey.RowIdMapKey(tab.ID, keyspace.NoTenant(), 2)
 	if err != nil {
 		t.Fatal(err)
 	}

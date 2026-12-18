@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
@@ -27,17 +28,17 @@ func readOutbox(c *Context, yield func(row systemviews.OutboxRow[types.Value]) e
 	if c.SystemShardLookup == nil {
 		return errors.New("system.outbox reads the keys of each shard, and the read has no reader of them")
 	}
-	span := keyspace.OutboxDestIndexAllSpan()
+	span := outboxkey.OutboxDestIndexAllSpan()
 	return c.SystemShardLookup(span.Start, span.End, func(shardID ids.ShardID, key, _ []byte) error {
 		if err := c.Acct.Pass(len(key)); err != nil {
 			return err
 		}
-		k, err := keyspace.DecodeOutboxShardMetaKey(key)
+		k, err := outboxkey.DecodeOutboxShardMetaKey(key)
 		if err != nil {
 			return err
 		}
 		g := k.Group
-		gkey, err := keyspace.OutboxGroupKey(g)
+		gkey, err := outboxkey.OutboxGroupKey(g)
 		if err != nil {
 			return err
 		}
@@ -51,7 +52,7 @@ func readOutbox(c *Context, yield func(row systemviews.OutboxRow[types.Value]) e
 		if raw == nil {
 			return fmt.Errorf("the shard %q has a group of EMIT ASYNC INTO by its receiver, and no counts of the group", shardID)
 		}
-		meta, err := keyspace.DecodeOutboxGroupMeta(raw)
+		meta, err := outboxkey.DecodeOutboxGroupMeta(raw)
 		if err != nil {
 			return err
 		}
@@ -68,7 +69,7 @@ func readOutbox(c *Context, yield func(row systemviews.OutboxRow[types.Value]) e
 			return err
 		}
 		target := "STREAM"
-		if meta.TargetKind == keyspace.OutboxTargetQueue {
+		if meta.TargetKind == outboxkey.OutboxTargetQueue {
 			target = "QUEUE"
 		}
 		reason := types.Null()

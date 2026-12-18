@@ -22,6 +22,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
 )
@@ -534,7 +536,7 @@ type ConsumerInsertDLQ struct {
 	// Event is the event, with its event ID, its tenant, and its parts. The
 	// Adjudicator gives its sequence number and its times.
 	Event        logentry.StreamEvent
-	Reason       keyspace.DeadLetterReason
+	Reason       consumerkey.DeadLetterReason
 	LastError    opt.Val[string]
 	DeliverCount uint64
 	DeferCount   uint64
@@ -709,7 +711,7 @@ type Range struct {
 func ReverseRead(prefix []byte, rows *bitmap.RoaringBitmap) Range {
 	lo, _ := rows.Minimum()
 	hi, _ := rows.Maximum()
-	span := keyspace.BitmapReverseRowSpan(prefix, ids.RowID(lo), ids.RowID(hi))
+	span := tablekey.BitmapReverseRowSpan(prefix, ids.RowID(lo), ids.RowID(hi))
 	return Range{Lower: span.Start, Upper: span.End, ReversePrefix: prefix, ReverseRows: rows}
 }
 

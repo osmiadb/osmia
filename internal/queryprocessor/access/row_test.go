@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
@@ -226,22 +227,22 @@ func TestDecodeRowRefusesBytesThatEncodeRowDoesNotWrite(t *testing.T) {
 	prefix := catalog.RowSpan(6).Start
 	// rawKey returns the key of a row of the table 6 with the values, which
 	// need not fit the columns of the primary key.
-	rawKey := func(values ...keyspace.Value) []byte {
-		key, err := keyspace.TableRowKey(6, keyspace.NoTenant(), values)
+	rawKey := func(values ...tablekey.Value) []byte {
+		key, err := tablekey.TableRowKey(6, keyspace.NoTenant(), values)
 		if err != nil {
 			t.Fatalf("TableRowKey: %v", err)
 		}
 		return key
 	}
-	a, aTrue := rawKey(keyspace.String("a")), rawKey(keyspace.String("a"), keyspace.Bool(true))
-	one := rawKey(keyspace.String("a"), keyspace.Bool(true), keyspace.Int64(1))[len(aTrue):]
+	a, aTrue := rawKey(tablekey.String("a")), rawKey(tablekey.String("a"), tablekey.Bool(true))
+	one := rawKey(tablekey.String("a"), tablekey.Bool(true), tablekey.Int64(1))[len(aTrue):]
 	for name, k := range map[string][]byte{
 		"a key of another kind":                   catalog.DescriptorKey(6),
 		"a key of another table":                  append(catalog.RowSpan(7).Start, cKey[len(prefix):]...),
 		"a key with a byte after the primary key": append(slices.Clone(cKey), 0),
 		"a key that ends in the primary key":      cKey[:len(cKey)-1],
 		"a key with no primary key":               prefix,
-		"a key whose STRING is not UTF-8":         rawKey(keyspace.String("\xff"), keyspace.Bool(true), keyspace.Int64(1)),
+		"a key whose STRING is not UTF-8":         rawKey(tablekey.String("\xff"), tablekey.Bool(true), tablekey.Int64(1)),
 		"a key with a BOOL value of 02":           append(append(slices.Clone(a), 2), one...),
 	} {
 		if got, err := c.DecodeRow(k, cValue); err == nil {

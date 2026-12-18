@@ -5,7 +5,7 @@ import (
 	"fmt"
 
 	"github.com/osmiadb/osmia/internal/cron"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -142,20 +142,20 @@ func readScheduleStats(c *Context, yield func(row systemviews.ScheduleStatsRow[t
 			}
 		}
 		switch st.LastSkipReason {
-		case keyspace.SkipNone:
-		case keyspace.SkipMissed:
+		case streamkey.SkipNone:
+		case streamkey.SkipMissed:
 			row.LastSkipReason = types.StringValue(skipMissed)
-		case keyspace.SkipStillRunning:
+		case streamkey.SkipStillRunning:
 			row.LastSkipReason = types.StringValue(skipStillRunning)
 		}
 		if s.Paused {
 			return yield(row)
 		}
 		switch st.BlockedReason {
-		case keyspace.BlockedNone:
-		case keyspace.BlockedBufferFull:
+		case streamkey.BlockedNone:
+		case streamkey.BlockedBufferFull:
 			row.BlockedReason = types.StringValue(blockedBufferFull)
-		case keyspace.BlockedDiskFull:
+		case streamkey.BlockedDiskFull:
 			row.BlockedReason = types.StringValue(blockedDiskFull)
 		}
 		rule, err := cron.Parse(s.Cron, s.TimeZone)
@@ -186,15 +186,15 @@ const (
 
 // readFiring returns the state of the firing of the Schedule id, which the
 // Global Shard holds, or the zero state when it has none.
-func readFiring(look access.Look, c *Context, id catalog.ObjectID) (keyspace.ScheduleState, error) {
-	var st keyspace.ScheduleState
-	key := keyspace.ScheduleStateKey(id)
+func readFiring(look access.Look, c *Context, id catalog.ObjectID) (streamkey.ScheduleState, error) {
+	var st streamkey.ScheduleState
+	key := streamkey.ScheduleStateKey(id)
 	err := look(key, append(bytes.Clone(key), 0), func(k, v []byte) error {
 		if err := c.Acct.Pass(len(k) + len(v)); err != nil {
 			return err
 		}
 		var err error
-		st, err = keyspace.DecodeScheduleState(v)
+		st, err = streamkey.DecodeScheduleState(v)
 		return err
 	})
 	return st, err

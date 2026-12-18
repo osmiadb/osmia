@@ -17,6 +17,9 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -57,28 +60,28 @@ func TestCheckShardPlacementReportsMisplacedBitmapKeys(t *testing.T) {
 	}
 	wrongSharedShard := "shard_1"
 
-	sharedFwd, err := keyspace.BitmapForwardKey(sharedTbl.ID, sharedTbl.Indexes[0].ID, keyspace.NoTenant(), keyspace.BitmapOf(keyspace.Int64(1)), 0)
+	sharedFwd, err := tablekey.BitmapForwardKey(sharedTbl.ID, sharedTbl.Indexes[0].ID, keyspace.NoTenant(), tablekey.BitmapOf(tablekey.Int64(1)), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sharedMap, err := keyspace.RowIdMapKey(sharedTbl.ID, keyspace.NoTenant(), 1)
+	sharedMap, err := tablekey.RowIdMapKey(sharedTbl.ID, keyspace.NoTenant(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sharedCtr, err := keyspace.RowIdCounterKey(sharedTbl.ID, keyspace.NoTenant())
+	sharedCtr, err := tablekey.RowIdCounterKey(sharedTbl.ID, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
 	kt := keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn)
-	tenantFwd, err := keyspace.BitmapForwardKey(tenantTbl.ID, tenantTbl.Indexes[0].ID, kt, keyspace.BitmapOf(keyspace.Int64(1)), 0)
+	tenantFwd, err := tablekey.BitmapForwardKey(tenantTbl.ID, tenantTbl.Indexes[0].ID, kt, tablekey.BitmapOf(tablekey.Int64(1)), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tenantMap, err := keyspace.RowIdMapKey(tenantTbl.ID, kt, 1)
+	tenantMap, err := tablekey.RowIdMapKey(tenantTbl.ID, kt, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tenantCtr, err := keyspace.RowIdCounterKey(tenantTbl.ID, kt)
+	tenantCtr, err := tablekey.RowIdCounterKey(tenantTbl.ID, kt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,26 +183,26 @@ func TestCheckShardPlacementReportsMisplacedStreamAndScheduleState(t *testing.T)
 	}
 	wrongSharedShard := "shard_1"
 
-	tenantConsKey, err := keyspace.ConsumerTenantStatsKey(99, keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn))
+	tenantConsKey, err := consumerkey.ConsumerTenantStatsKey(99, keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn))
 	if err != nil {
 		t.Fatal(err)
 	}
-	consShardMetaKey := keyspace.ConsumerShardMetaKey(99)
-	consDLQAgeKey, err := keyspace.ConsumerDLQAgeKey(99, 1000, keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn))
+	consShardMetaKey := consumerkey.ConsumerShardMetaKey(99)
+	consDLQAgeKey, err := consumerkey.ConsumerDLQAgeKey(99, 1000, keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn))
 	if err != nil {
 		t.Fatal(err)
 	}
-	consWaitKey, err := keyspace.ConsumerWaitDueKey(99, 1000, keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn))
+	consWaitKey, err := consumerkey.ConsumerWaitDueKey(99, 1000, keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn))
 	if err != nil {
 		t.Fatal(err)
 	}
-	consSeekKey, err := keyspace.ConsumerSeekKey(99, keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn))
+	consSeekKey, err := consumerkey.ConsumerSeekKey(99, keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn))
 	if err != nil {
 		t.Fatal(err)
 	}
-	streamEndKey := keyspace.StreamEndKey(keepID)
-	streamMetaKey := keyspace.StreamShardStatsKey(keepID)
-	scheduleStateKey := keyspace.ScheduleStateKey(77)
+	streamEndKey := streamkey.StreamEndKey(keepID)
+	streamMetaKey := streamkey.StreamShardStatsKey(keepID)
+	scheduleStateKey := streamkey.ScheduleStateKey(77)
 
 	sharedEvBytes, err := logentry.EncodeStreamEvent(logentry.StreamEvent{Seq: 1, Payload: []byte("a")})
 	if err != nil {
@@ -327,9 +330,9 @@ func TestCheckShardPlacementReportsMisplacedStreamAndScheduleState(t *testing.T)
 		var tableKeys [][]byte
 		for _, f := range []func() ([]byte, error){
 			func() ([]byte, error) { return keyspace.IdempotencyKeyPrefix(kt) },
-			func() ([]byte, error) { return keyspace.StreamEventPrefix(keepID, kt) },
-			func() ([]byte, error) { return keyspace.ConsumerStatePrefix(99, kt) },
-			func() ([]byte, error) { return keyspace.ConsumerSeekKey(99, kt) },
+			func() ([]byte, error) { return streamkey.StreamEventPrefix(keepID, kt) },
+			func() ([]byte, error) { return consumerkey.ConsumerStatePrefix(99, kt) },
+			func() ([]byte, error) { return consumerkey.ConsumerSeekKey(99, kt) },
 		} {
 			k, err := f()
 			if err != nil {
@@ -533,21 +536,21 @@ func TestCheckShardPlacementReportsMisplacedColumnarKeys(t *testing.T) {
 	}
 	var hash [32]byte
 	hash[0] = 1
-	globalPart := keyspace.ColumnarPartKey(globalTbl.ID, hash)
-	globalWM, err := keyspace.ColumnarWatermarkKey(globalTbl.ID, keyspace.NoTenant())
+	globalPart := tablekey.ColumnarPartKey(globalTbl.ID, hash)
+	globalWM, err := tablekey.ColumnarWatermarkKey(globalTbl.ID, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
-	tenantPart := keyspace.ColumnarPartKey(tenantTbl.ID, hash)
-	tenantWM, err := keyspace.ColumnarWatermarkKey(tenantTbl.ID, kt)
+	tenantPart := tablekey.ColumnarPartKey(tenantTbl.ID, hash)
+	tenantWM, err := tablekey.ColumnarWatermarkKey(tenantTbl.ID, kt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tenantMark, err := keyspace.ColumnarMarkKey(tenantTbl.ID, kt, 0)
+	tenantMark, err := tablekey.ColumnarMarkKey(tenantTbl.ID, kt, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sharedWM, err := keyspace.ColumnarWatermarkKey(sharedTbl.ID, keyspace.NoTenant())
+	sharedWM, err := tablekey.ColumnarWatermarkKey(sharedTbl.ID, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -606,7 +609,7 @@ func TestCheckShardPlacementReportsMisplacedColumnarKeys(t *testing.T) {
 	}
 
 	orphan := history.Model{Tables: maps.Clone(merged.Tables)}
-	orphanWM, err := keyspace.ColumnarWatermarkKey(ids.ObjectID(uint64(globalTbl.ID)+2000), keyspace.NoTenant())
+	orphanWM, err := tablekey.ColumnarWatermarkKey(ids.ObjectID(uint64(globalTbl.ID)+2000), keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}

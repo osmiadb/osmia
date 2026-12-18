@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
@@ -192,7 +193,7 @@ func (r Range) rangesOrder(t Table, acct *account.Statement, reverse bool, fn fu
 		if r.Tenants.Listed {
 			return r.Tenants.spans(t, acct, reverse, fn)
 		}
-		all, err := keyspace.TableRowSpan(t.Def.ID, keyspace.AllTenants())
+		all, err := tablekey.TableRowSpan(t.Def.ID, keyspace.AllTenants())
 		if err != nil {
 			return err
 		}
@@ -415,7 +416,7 @@ func (ts Tenants) spans(t Table, acct *account.Statement, reverse bool, fn func(
 		if err != nil {
 			return err
 		}
-		s, err := keyspace.TableRowSpan(t.Def.ID, kt.Scope())
+		s, err := tablekey.TableRowSpan(t.Def.ID, kt.Scope())
 		if err != nil {
 			return err
 		}
@@ -771,7 +772,7 @@ func keptTenants(tx Txn, acct *account.Statement, t Table, keep func(tenant.Key)
 	if !catalog.HasRowIDs(t.Def) {
 		return fmt.Errorf("a read of the rows of some tenants of the table %d reads the counters of its row IDs, and the table has none", t.Def.ID)
 	}
-	counters, err := keyspace.RowIdCounterSpan(t.Def.ID, keyspace.AllTenants())
+	counters, err := tablekey.RowIdCounterSpan(t.Def.ID, keyspace.AllTenants())
 	if err != nil {
 		return err
 	}
@@ -784,7 +785,7 @@ func keptTenants(tx Txn, acct *account.Statement, t Table, keep func(tenant.Key)
 		batch = batch[:0]
 		var last []byte
 		err := tx.Scan(src, lower, counters.End, func(key, _ []byte) error {
-			_, kt, err := keyspace.DecodeRowIdCounterKey(key, ids.TenantTypeID(typeID))
+			_, kt, err := tablekey.DecodeRowIdCounterKey(key, ids.TenantTypeID(typeID))
 			if err != nil {
 				return err
 			}
@@ -810,7 +811,7 @@ func keptTenants(tx Txn, acct *account.Statement, t Table, keep func(tenant.Key)
 			if !ok {
 				continue
 			}
-			rows, err := keyspace.TableRowSpan(t.Def.ID, kt.Scope())
+			rows, err := tablekey.TableRowSpan(t.Def.ID, kt.Scope())
 			if err != nil {
 				return err
 			}

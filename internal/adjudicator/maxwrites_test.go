@@ -12,6 +12,8 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
 )
@@ -63,7 +65,7 @@ func entryWrites(t *testing.T, j *journal, lsn logentry.LSN) int {
 // the action and the reason.
 func settleOf(t *testing.T, c Consumer, d commitrequest.Delivery, action commitrequest.SettleAction, reason string) commitrequest.ConsumerSettle {
 	t.Helper()
-	r, err := keyspace.DecodeReceipt(d.Receipt)
+	r, err := streamkey.DecodeReceipt(d.Receipt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +172,7 @@ func TestTheEntryOfASeekWritesAtMostItsBound(t *testing.T) {
 	checkBound(t, e, "a REDRIVE ahead of the backfill", redrive.MaxWrites, redrive)
 	del := e.deleteOf(t, c, ds[n-3])
 	checkBound(t, e, "a deletion ahead of the backfill", del.MaxWrites, del)
-	part, err := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, longTenant))
+	part, err := streamkey.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, longTenant))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +207,7 @@ func TestTheEntryOfASettlementWritesAtMostItsBound(t *testing.T) {
 	}
 	settle := func(name string, d commitrequest.Delivery, action commitrequest.SettleAction, reason string) logentry.LSN {
 		t.Helper()
-		r, err := keyspace.DecodeReceipt(d.Receipt)
+		r, err := streamkey.DecodeReceipt(d.Receipt)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -232,7 +234,7 @@ func TestTheEntryOfASettlementWritesAtMostItsBound(t *testing.T) {
 	}
 	settle("a NAK at max_deliver", again[0], commitrequest.SettleNak, "")
 	lsn := settle("an EXTEND", ds[3], commitrequest.SettleExtend, "")
-	stats, err := keyspace.ConsumerTenantStatsKey(c.ID, keyspace.ForTenant(testTenantType, longTenant))
+	stats, err := consumerkey.ConsumerTenantStatsKey(c.ID, keyspace.ForTenant(testTenantType, longTenant))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,7 +293,7 @@ func TestTheEntryOfADLQOperationWritesAtMostItsBound(t *testing.T) {
 		}
 		for _, d := range ds {
 			e.clk.add(time.Second)
-			r, err := keyspace.DecodeReceipt(d.Receipt)
+			r, err := streamkey.DecodeReceipt(d.Receipt)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -386,7 +388,7 @@ func TestTheEntryOfAnInsertionInADLQWritesAtMostItsBound(t *testing.T) {
 				HasOrderingKey: true, OrderingKey: longKey(byte('a' + i)), HasName: true, Name: longName,
 				Headers: []logentry.StreamHeader{{Name: "h", Value: "v"}}, Payload: []byte("payload"),
 			},
-			Reason: keyspace.DeadLetterMaxDefer, LastError: opt.Some(longReason), DeliverCount: math.MaxUint64, DeferCount: math.MaxUint64, RedriveCount: math.MaxUint64,
+			Reason: consumerkey.DeadLetterMaxDefer, LastError: opt.Some(longReason), DeliverCount: math.MaxUint64, DeferCount: math.MaxUint64, RedriveCount: math.MaxUint64,
 		}
 	}
 	for i, x := range []struct {

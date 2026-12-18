@@ -11,6 +11,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -100,7 +101,7 @@ func orderedTable(t *testing.T, rng *rand.Rand, n int, used uint64) (*catalog.Ta
 			t.Fatal(err)
 		}
 	}
-	key, err := keyspace.RowIdCounterKey(tbl.ID, keyspace.NoTenant())
+	key, err := tablekey.RowIdCounterKey(tbl.ID, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}

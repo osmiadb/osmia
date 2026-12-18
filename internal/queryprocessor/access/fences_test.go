@@ -7,6 +7,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -92,11 +94,11 @@ func everyTenantStream(t *testing.T, kts ...keyspace.Tenant) (*streamMemTxn, cat
 			t.Fatal(err)
 		}
 		tx.events[pos] = data
-		bySeq, err := keyspace.StreamBySeqKey(pageStreamID, kt, 1)
+		bySeq, err := streamkey.StreamBySeqKey(pageStreamID, kt, 1)
 		if err != nil {
 			t.Fatal(err)
 		}
-		tx.keys[string(bySeq)] = keyspace.EncodeStreamBySeqValue(keyspace.StreamBySeqValue{StreamEventRef: keyspace.StreamEventRef{Pos: pos, Size: uint32(e.Size())}, EmittedAt: 100, VisibleAt: 100})
+		tx.keys[string(bySeq)] = streamkey.EncodeStreamBySeqValue(streamkey.StreamBySeqValue{StreamEventRef: streamkey.StreamEventRef{Pos: pos, Size: uint32(e.Size())}, EmittedAt: 100, VisibleAt: 100})
 	}
 	return tx, testRef()
 }
@@ -136,7 +138,7 @@ func TestAReadOfEveryTenantLeavesTheFencedTenantsOut(t *testing.T) {
 		t.Errorf("the visible events of every tenant are of %v, want a, c, and e", got)
 	}
 	for _, id := range []string{"b", "d"} {
-		span, err := keyspace.StreamEventSpan(pageStreamID, kt(id).Scope())
+		span, err := streamkey.StreamEventSpan(pageStreamID, kt(id).Scope())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -163,7 +165,7 @@ func TestAReadOfEveryTenantLeavesTheFencedTenantsOut(t *testing.T) {
 		t.Errorf("the scheduled events of every tenant are of %v, want b", tenants)
 	}
 
-	es := []modelEvent{{seq: 1, key: "k"}, {seq: 2, state: keyspace.StateDelivering, due: 5, key: "k"}}
+	es := []modelEvent{{seq: 1, key: "k"}, {seq: 2, state: consumerkey.StateDelivering, due: 5, key: "k"}}
 	un := &streamMemTxn{pageMemTxn: newPageMemTxn(), events: map[uint64][]byte{}}
 	putUnsettled(t, un, kt("acme"), 0, 1000, es)
 	putUnsettled(t, un, kt("beta"), 1, 2000, es)
@@ -173,7 +175,7 @@ func TestAReadOfEveryTenantLeavesTheFencedTenantsOut(t *testing.T) {
 	fenced := fencedOf(t, un)
 	for _, rng := range []UnsettledRange{
 		{AllStates: true, Fenced: fenced},
-		{Index: UnsettledByState, States: []keyspace.ConsumerDeliveryState{keyspace.StateDelivering}, Fenced: fenced},
+		{Index: UnsettledByState, States: []consumerkey.ConsumerDeliveryState{consumerkey.StateDelivering}, Fenced: fenced},
 		{Index: UnsettledByOrderingKey, OrderingKeys: []string{"k"}, AllStates: true, Fenced: fenced},
 	} {
 		events := map[string]int{}

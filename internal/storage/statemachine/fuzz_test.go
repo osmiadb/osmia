@@ -14,8 +14,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/storage/kv"
@@ -347,7 +347,7 @@ func FuzzApplyAndDigest(f *testing.F) {
 				case 2:
 					bad, _ = logentry.EncodeEntry(logentry.Entry{
 						LeaderTime: curTime,
-						Mutations:  []logentry.Mutation{logentry.TablePut{Key: keyspace.StreamEndKey(1), Value: binary.BigEndian.AppendUint64(nil, 1)}},
+						Mutations:  []logentry.Mutation{logentry.TablePut{Key: streamkey.StreamEndKey(1), Value: binary.BigEndian.AppendUint64(nil, 1)}},
 					})
 				case 3:
 					// A mutation of the kind of the field number 5 of

@@ -12,6 +12,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
@@ -136,7 +137,7 @@ func rowKey(t *catalog.Table, kt keyspace.Tenant, pk []types.Value) ([]byte, err
 	if err != nil {
 		return nil, err
 	}
-	return keyspace.TableRowKey(t.ID, kt, values)
+	return tablekey.TableRowKey(t.ID, kt, values)
 }
 
 // keyTenant returns the tenant part of the keys of the rows of t of the
@@ -200,26 +201,26 @@ func tenantSpans(t *catalog.Table, id tenant.Key) ([]keyspace.Span, error) {
 // REF columns, and row_id_map entries, in that order. It preserves
 // row_id_counter and auto_increment counters.
 func tenantKeySpans(t *catalog.Table, kt keyspace.Tenant) ([]keyspace.Span, error) {
-	rows, err := keyspace.TableRowSpan(t.ID, kt.Scope())
+	rows, err := tablekey.TableRowSpan(t.ID, kt.Scope())
 	if err != nil {
 		return nil, err
 	}
 	spans := []keyspace.Span{rows}
 	for _, ix := range t.Indexes {
-		s, err := keyspace.IndexEntrySpan(t.ID, ix.ID, kt.Scope())
+		s, err := tablekey.IndexEntrySpan(t.ID, ix.ID, kt.Scope())
 		if err != nil {
 			return nil, err
 		}
 		spans = append(spans, s)
 	}
 	for _, u := range t.Uniques {
-		s, err := keyspace.UniqueEntrySpan(t.ID, u.ID, kt.Scope())
+		s, err := tablekey.UniqueEntrySpan(t.ID, u.ID, kt.Scope())
 		if err != nil {
 			return nil, err
 		}
 		spans = append(spans, s)
 	}
-	rowIDMap, err := keyspace.RowIdMapSpan(t.ID, kt.Scope())
+	rowIDMap, err := tablekey.RowIdMapSpan(t.ID, kt.Scope())
 	if err != nil {
 		return nil, err
 	}
@@ -242,17 +243,17 @@ func (t Table) keySpan(pk []types.Value) (keyspace.Span, error) {
 	if err != nil {
 		return keyspace.Span{}, err
 	}
-	return keyspace.TableRowValuesSpan(t.Def.ID, kt, values)
+	return tablekey.TableRowValuesSpan(t.Def.ID, kt, values)
 }
 
 // keyValues returns the values pk of the first len(pk) columns of the
 // primary key of t as the values of a key. It fails when pk has more values
 // than the primary key has columns, or when a value does not fit its column.
-func keyValues(t *catalog.Table, pk []types.Value) ([]keyspace.Value, error) {
+func keyValues(t *catalog.Table, pk []types.Value) ([]tablekey.Value, error) {
 	if len(pk) > len(t.PrimaryKey.Columns) {
 		return nil, fmt.Errorf("encode the key of a row of the table %d: the key has %d values, and the primary key has %d columns", t.ID, len(pk), len(t.PrimaryKey.Columns))
 	}
-	values := make([]keyspace.Value, len(pk))
+	values := make([]tablekey.Value, len(pk))
 	for i, v := range pk {
 		c, err := keyColumn(t, i)
 		if err != nil {
@@ -271,39 +272,39 @@ func keyValues(t *catalog.Table, pk []types.Value) ([]keyspace.Value, error) {
 // keyValue returns the value v of the type t as a value of a key. v is not
 // NULL and fits t. It fails when the values of t have no order. A REF holds
 // the value of its key.
-func keyValue(t types.Type, v types.Value) (keyspace.Value, error) {
+func keyValue(t types.Type, v types.Value) (tablekey.Value, error) {
 	t = t.ValueType()
 	// A key holds the kinds with an order. The others fail after the switch.
 	//exhaustive:ignore
 	switch t.Kind() {
 	case types.Bool:
-		return keyspace.Bool(v.AsBool()), nil
+		return tablekey.Bool(v.AsBool()), nil
 	case types.Int64:
-		return keyspace.Int64(v.AsInt64()), nil
+		return tablekey.Int64(v.AsInt64()), nil
 	case types.Uint64:
-		return keyspace.Uint64(v.AsUint64()), nil
+		return tablekey.Uint64(v.AsUint64()), nil
 	case types.Float64:
-		return keyspace.Float64(v.AsFloat64()), nil
+		return tablekey.Float64(v.AsFloat64()), nil
 	case types.Decimal:
 		hi, lo, ok := v.AsDecimal().Unscaled(t.Scale())
 		if !ok {
-			return keyspace.Value{}, fmt.Errorf("the DECIMAL value does not fit the scale %d of the column", t.Scale())
+			return tablekey.Value{}, fmt.Errorf("the DECIMAL value does not fit the scale %d of the column", t.Scale())
 		}
-		return keyspace.Int128(hi, lo), nil
+		return tablekey.Int128(hi, lo), nil
 	case types.String:
-		return keyspace.String(v.AsString()), nil
+		return tablekey.String(v.AsString()), nil
 	case types.Bytes:
-		return keyspace.String(v.AsBytes()), nil
+		return tablekey.String(v.AsBytes()), nil
 	case types.UUID:
-		return keyspace.Bytes16(v.AsUUID()), nil
+		return tablekey.Bytes16(v.AsUUID()), nil
 	case types.Timestamp:
-		return keyspace.Int64(v.AsTimestamp().Micros()), nil
+		return tablekey.Int64(v.AsTimestamp().Micros()), nil
 	case types.Date:
-		return keyspace.Int64(int64(v.AsDate().Days())), nil
+		return tablekey.Int64(int64(v.AsDate().Days())), nil
 	case types.Interval:
-		return keyspace.Int64(v.AsInterval().Micros()), nil
+		return tablekey.Int64(v.AsInterval().Micros()), nil
 	}
-	return keyspace.Value{}, fmt.Errorf("a key has no value of the type %s", t)
+	return tablekey.Value{}, fmt.Errorf("a key has no value of the type %s", t)
 }
 
 // keyColumn returns the column i of the primary key of t.
@@ -318,18 +319,18 @@ func keyColumn(t *catalog.Table, i int) (catalog.Column, error) {
 
 // keyKinds holds the kind of a value in a key for each kind of a column
 // that a primary key can have.
-var keyKinds = map[types.Kind]keyspace.ValueKind{
-	types.Bool:      keyspace.BoolKind,
-	types.Int64:     keyspace.Int64Kind,
-	types.Uint64:    keyspace.Uint64Kind,
-	types.Float64:   keyspace.Float64Kind,
-	types.Decimal:   keyspace.Int128Kind,
-	types.String:    keyspace.StringKind,
-	types.Bytes:     keyspace.StringKind,
-	types.UUID:      keyspace.Bytes16Kind,
-	types.Timestamp: keyspace.Int64Kind,
-	types.Date:      keyspace.Int64Kind,
-	types.Interval:  keyspace.Int64Kind,
+var keyKinds = map[types.Kind]tablekey.ValueKind{
+	types.Bool:      tablekey.BoolKind,
+	types.Int64:     tablekey.Int64Kind,
+	types.Uint64:    tablekey.Uint64Kind,
+	types.Float64:   tablekey.Float64Kind,
+	types.Decimal:   tablekey.Int128Kind,
+	types.String:    tablekey.StringKind,
+	types.Bytes:     tablekey.StringKind,
+	types.UUID:      tablekey.Bytes16Kind,
+	types.Timestamp: tablekey.Int64Kind,
+	types.Date:      tablekey.Int64Kind,
+	types.Interval:  tablekey.Int64Kind,
 }
 
 // rowDecoder is where the key and the value of a row of a table hold the
@@ -341,7 +342,7 @@ type rowDecoder struct {
 	// key, in the order of the key, kinds the kind of its value in a key,
 	// and values the type of the value that the key holds.
 	pk     []int
-	kinds  []keyspace.ValueKind
+	kinds  []tablekey.ValueKind
 	values []types.Type
 	// tenant is the position of the tenant column, or -1 when the table has
 	// none.
@@ -453,7 +454,7 @@ func (d *rowDecoder) decodeKey(t *catalog.Table, key []byte) ([]types.Value, err
 	if d.err != nil {
 		return nil, d.err
 	}
-	id, kt, values, err := keyspace.DecodeTableRowKey(key, ids.TenantTypeID(t.TenantTypeID()), d.kinds)
+	id, kt, values, err := tablekey.DecodeTableRowKey(key, ids.TenantTypeID(t.TenantTypeID()), d.kinds)
 	if err != nil {
 		return nil, fmt.Errorf("decode the key of a row of the table %d: %w", t.ID, err)
 	}
@@ -504,7 +505,7 @@ func (d *rowDecoder) tenantValue(t *catalog.Table, kt keyspace.Tenant) (types.Va
 // keyValueOf returns the value of the type t that the value v of a key
 // holds. v has the kind of keyKinds for t. It fails when v is no value of
 // t. A REF holds the value of its key.
-func keyValueOf(t types.Type, v keyspace.Value) (types.Value, error) {
+func keyValueOf(t types.Type, v tablekey.Value) (types.Value, error) {
 	t = t.ValueType()
 	// The kinds with an order are in a key. TIMESTAMP, DATE, and INTERVAL take the path after the switch.
 	//exhaustive:ignore

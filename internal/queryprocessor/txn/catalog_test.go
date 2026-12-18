@@ -3,7 +3,7 @@ package txn
 import (
 	"testing"
 
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -105,7 +105,7 @@ func TestARequestChangesTheCatalogWhenItWritesAKeyOfTheCatalog(t *testing.T) {
 	}{
 		{"a row", func(tx *Tx) { tx.Put([]byte("\x7frow"), []byte("v")) }, false, false},
 		{"a delete of the rows of a table", func(tx *Tx) {
-			rows := keyspace.TableRowGroupSpan(20)
+			rows := tablekey.TableRowGroupSpan(20)
 			tx.DeleteRange(rows.Start, rows.End)
 		}, false, false},
 		{"a name", func(tx *Tx) { tx.Put(catalog.NameKey(catalog.PublicID, "t"), []byte("v")) }, true, true},

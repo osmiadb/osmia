@@ -7,6 +7,8 @@ import (
 	"github.com/osmiadb/osmia/internal/cron"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 )
 
@@ -65,7 +67,7 @@ type ScheduleFiring struct {
 // the first time of its cron expression after the anchor and after the last
 // counted time. ok is false when no time comes. A time that is not after
 // the leader time is due, or waits for room.
-func (f ScheduleFiring) Next(st keyspace.ScheduleState) (next ids.EpochMicros, ok bool) {
+func (f ScheduleFiring) Next(st streamkey.ScheduleState) (next ids.EpochMicros, ok bool) {
 	return cronNext(f.Cron, baseline(f.AnchorMicros, st))
 }
 
@@ -92,7 +94,7 @@ type ScheduleSkips struct {
 // runFiring is the state of the firing of one Schedule as a run changes it.
 type runFiring struct {
 	key   []byte
-	state keyspace.ScheduleState
+	state streamkey.ScheduleState
 }
 
 // firing returns the state of the firing of the Schedule id in the run. ok
@@ -101,14 +103,14 @@ func (r *streamRun) firing(id ids.ObjectID) (*runFiring, bool) {
 	if f, in := r.firings[id]; in {
 		return f, true
 	}
-	key := keyspace.ScheduleStateKey(id)
+	key := streamkey.ScheduleStateKey(id)
 	v, found, ok := r.kv.lookup(key)
 	if !ok {
 		return nil, false
 	}
 	f := &runFiring{key: key}
 	if found {
-		st, err := keyspace.DecodeScheduleState(v)
+		st, err := streamkey.DecodeScheduleState(v)
 		if err != nil {
 			r.err = fmt.Errorf("schedule %d: %w", id, err)
 			return nil, false
@@ -124,7 +126,7 @@ func (r *streamRun) firing(id ids.ObjectID) (*runFiring, bool) {
 
 // putFiring writes the state of the firing f.
 func (r *streamRun) putFiring(f *runFiring) {
-	r.cput(f.key, keyspace.EncodeScheduleState(f.state))
+	r.cput(f.key, streamkey.EncodeScheduleState(f.state))
 }
 
 // skip counts missed and stillRunning skipped times of the Schedule id in f,
@@ -137,9 +139,9 @@ func (r *streamRun) skip(id ids.ObjectID, f *runFiring, last ids.EpochMicros, mi
 	st.SkippedStillRunningCount += stillRunning
 	switch {
 	case stillRunning > 0:
-		st.LastSkipReason = keyspace.SkipStillRunning
+		st.LastSkipReason = streamkey.SkipStillRunning
 	case missed > 0:
-		st.LastSkipReason = keyspace.SkipMissed
+		st.LastSkipReason = streamkey.SkipMissed
 	}
 	if missed+stillRunning > 0 {
 		if r.skipped == nil {
@@ -154,7 +156,7 @@ func (r *streamRun) skip(id ids.ObjectID, f *runFiring, last ids.EpochMicros, mi
 
 // baseline returns the time after which the firing counts the scheduled
 // times: the anchor, or the last counted time when that is later.
-func baseline(anchor ids.EpochMicros, st keyspace.ScheduleState) ids.EpochMicros {
+func baseline(anchor ids.EpochMicros, st streamkey.ScheduleState) ids.EpochMicros {
 	if st.HasLastScheduled {
 		return max(anchor, st.LastScheduledMicros)
 	}
@@ -164,11 +166,11 @@ func baseline(anchor ids.EpochMicros, st keyspace.ScheduleState) ids.EpochMicros
 // stillRunning reports whether the last tick of the firing of the Schedule
 // id, which st holds, is not settled. ok is false when the run does not have
 // what it needs.
-func (r *streamRun) stillRunning(id ids.ObjectID, st keyspace.ScheduleState) (running, ok bool) {
+func (r *streamRun) stillRunning(id ids.ObjectID, st streamkey.ScheduleState) (running, ok bool) {
 	if !st.HasLastAutoTick {
 		return false, true
 	}
-	key, err := keyspace.ConsumerUnsettledKey(id, keyspace.NoTenant(), keyspace.BandInStream, st.LastAutoTickSeq)
+	key, err := consumerkey.ConsumerUnsettledKey(id, keyspace.NoTenant(), consumerkey.BandInStream, st.LastAutoTickSeq)
 	if err != nil {
 		r.err = err
 		return false, false
@@ -177,7 +179,7 @@ func (r *streamRun) stillRunning(id ids.ObjectID, st keyspace.ScheduleState) (ru
 	if !ok || !found {
 		return false, ok
 	}
-	u, err := keyspace.DecodeConsumerUnsettled(v)
+	u, err := consumerkey.DecodeConsumerUnsettled(v)
 	if err != nil {
 		r.err = fmt.Errorf("schedule %d: %w", id, err)
 		return false, false
@@ -221,7 +223,7 @@ func (r *streamRun) fire(op commitrequest.ScheduleFire) error {
 	}
 	if running && !defectOn(defectFiresWhileStillRunning) {
 		r.skip(op.Schedule, f, latest, count-1, 1)
-		f.state.BlockedReason = keyspace.BlockedNone
+		f.state.BlockedReason = streamkey.BlockedNone
 		r.putFiring(f)
 		r.leaveAfter(fd, latest)
 		return nil
@@ -236,8 +238,8 @@ func (r *streamRun) fire(op commitrequest.ScheduleFire) error {
 			r.skipWhenFull(op.Schedule, f, fd, latest, count)
 			return nil
 		}
-		if f.state.BlockedReason != keyspace.BlockedBufferFull {
-			f.state.BlockedReason = keyspace.BlockedBufferFull
+		if f.state.BlockedReason != streamkey.BlockedBufferFull {
+			f.state.BlockedReason = streamkey.BlockedBufferFull
 			r.putFiring(f)
 		}
 		return nil
@@ -259,7 +261,7 @@ func (r *streamRun) fire(op commitrequest.ScheduleFire) error {
 	if defectOn(defectReplaysLastScheduled) {
 		f.state.HasLastScheduled, f.state.LastScheduledMicros = had, last
 	}
-	f.state.BlockedReason = keyspace.BlockedNone
+	f.state.BlockedReason = streamkey.BlockedNone
 	f.state.HasLastAutoTick, f.state.LastAutoTickID, f.state.LastAutoTickSeq = true, emitted.EventID, emitted.Seq
 	r.putFiring(f)
 	r.leaveAfter(fd, latest)
@@ -287,8 +289,8 @@ func (r *streamRun) liquidate(op commitrequest.ScheduleLiquidate) error {
 	if !ok {
 		return nil
 	}
-	changed := f.state.BlockedReason != keyspace.BlockedNone
-	f.state.BlockedReason = keyspace.BlockedNone
+	changed := f.state.BlockedReason != streamkey.BlockedNone
+	f.state.BlockedReason = streamkey.BlockedNone
 	if count, latest := cronAdvance(old, baseline(op.OldAnchorMicros, f.state), op.UpToMicros); count > 0 {
 		running, ok := r.stillRunning(op.Schedule, f.state)
 		if !ok {

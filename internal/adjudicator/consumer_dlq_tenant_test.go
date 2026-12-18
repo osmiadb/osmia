@@ -8,6 +8,8 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 )
 
@@ -16,7 +18,7 @@ import (
 func insertDLQ(c Consumer, tenant string, n int, id uint32) commitrequest.ConsumerInsertDLQ {
 	ev := logentry.StreamEvent{HasTenant: true, TenantTypeID: testTenantType, Tenant: tenant, Payload: make([]byte, n)}
 	ev.EventID = [16]byte{0x0d, 12: byte(id >> 24), 13: byte(id >> 16), 14: byte(id >> 8), 15: byte(id)}
-	return commitrequest.ConsumerInsertDLQ{Stream: c.Stream, Consumer: c.ID, Event: ev, Reason: keyspace.DeadLetterTerm}
+	return commitrequest.ConsumerInsertDLQ{Stream: c.Stream, Consumer: c.ID, Event: ev, Reason: consumerkey.DeadLetterTerm}
 }
 
 // insertMany puts count events of the tenant with n bytes of payload each
@@ -37,7 +39,7 @@ func (e *consumerEnv) insertMany(t *testing.T, c Consumer, tenant string, n, cou
 // tenantOf returns the state of the tenant of c on the shard.
 func (st *consumerState) tenantOf(t *testing.T, tenant string) *tenantState {
 	t.Helper()
-	part, err := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, tenant))
+	part, err := streamkey.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, tenant))
 	if err != nil {
 		t.Fatal(err)
 	}

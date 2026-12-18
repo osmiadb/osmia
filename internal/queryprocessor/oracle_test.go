@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -421,7 +422,7 @@ func TestWorldRepresentationTLPAndBoundaryOracle(t *testing.T) {
 		if err != nil || !found {
 			t.Fatalf("lookup %s: found=%v err=%v", tableName, found, err)
 		}
-		ctrKey, err := keyspace.RowIdCounterKey(target.ID, keyspace.NoTenant())
+		ctrKey, err := tablekey.RowIdCounterKey(target.ID, keyspace.NoTenant())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -548,7 +549,7 @@ func TestWorldSchemaEvolutionAndBuildAgainOracle(t *testing.T) {
 					_ = v.Close()
 					t.Fatalf("lookup wi_orgs: found=%v err=%v", found, err)
 				}
-				span := keyspace.RowIdMapGroupSpan(target.ID)
+				span := tablekey.RowIdMapGroupSpan(target.ID)
 				var leftover int
 				err = v.Scan(span.Start, span.End, func(_, _ []byte) error {
 					leftover++

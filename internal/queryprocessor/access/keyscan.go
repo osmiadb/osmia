@@ -6,6 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
@@ -32,8 +33,8 @@ type entryKeys struct {
 	columns []entryColumn
 	// decode holds how the entries hold the values of columns, and pk the
 	// kinds of the values of the primary key, for the decode of a key.
-	decode []keyspace.EntryColumn
-	pk     []keyspace.ValueKind
+	decode []tablekey.EntryColumn
+	pk     []tablekey.ValueKind
 }
 
 // entryKeysOf returns the entries of the unique constraint k of t. It fails
@@ -66,7 +67,7 @@ func (t Table) entryKeysOf(k catalog.Key) (*entryKeys, error) {
 			return nil, fmt.Errorf("the key %+v of the table %d has a column of the type %s, which a key does not hold", k, t.Def.ID, col.typ)
 		}
 		e.columns = append(e.columns, col)
-		e.decode = append(e.decode, keyspace.EntryColumn{Kind: kind})
+		e.decode = append(e.decode, tablekey.EntryColumn{Kind: kind})
 	}
 	for i := range t.Def.PrimaryKey.Columns {
 		c, err := keyColumn(t.Def, i)
@@ -88,14 +89,14 @@ func (*entryKeys) nulls() bool { return true }
 
 // values returns the values vs of the first len(vs) columns as the values
 // of an entry.
-func (e *entryKeys) values(vs []types.Value) ([]keyspace.EntryValue, error) {
+func (e *entryKeys) values(vs []types.Value) ([]tablekey.EntryValue, error) {
 	if len(vs) > len(e.columns) {
 		return nil, fmt.Errorf("the entries of the key %+v of the table %d have %d columns, and a range has values of %d", e.key, e.t.Def.ID, len(e.columns), len(vs))
 	}
-	out := make([]keyspace.EntryValue, len(vs))
+	out := make([]tablekey.EntryValue, len(vs))
 	for i, v := range vs {
 		if v.IsNull() {
-			out[i] = keyspace.EntryNull(false)
+			out[i] = tablekey.EntryNull(false)
 			continue
 		}
 		typ, _ := e.column(i)
@@ -103,7 +104,7 @@ func (e *entryKeys) values(vs []types.Value) ([]keyspace.EntryValue, error) {
 		if err != nil {
 			return nil, fmt.Errorf("the value of the column %d of the key %+v of the table %d: %w", i+1, e.key, e.t.Def.ID, err)
 		}
-		out[i] = keyspace.EntryOf(kv, false)
+		out[i] = tablekey.EntryOf(kv, false)
 	}
 	return out, nil
 }
@@ -113,7 +114,7 @@ func (e *entryKeys) span(vs []types.Value) (keyspace.Span, error) {
 	if err != nil {
 		return keyspace.Span{}, err
 	}
-	return keyspace.UniqueEntryValuesSpan(e.t.Def.ID, ids.ConstraintID(e.key.ID), e.kt, values)
+	return tablekey.UniqueEntryValuesSpan(e.t.Def.ID, ids.ConstraintID(e.key.ID), e.kt, values)
 }
 
 func (e *entryKeys) between(vs []types.Value, lower, upper []scanplan.Bound[types.Value]) (keyspace.Span, error) {
@@ -125,14 +126,14 @@ func (e *entryKeys) between(vs []types.Value, lower, upper []scanplan.Bound[type
 		return keyspace.Span{}, fmt.Errorf("the entries of the key %+v of the table %d have %d columns, and a range has bounds on the column %d", e.key, e.t.Def.ID, len(e.columns), len(vs)+1)
 	}
 	typ, _ := e.column(len(vs))
-	ends := func(bs []scanplan.Bound[types.Value]) ([]keyspace.EntryBound, error) {
-		out := make([]keyspace.EntryBound, len(bs))
+	ends := func(bs []scanplan.Bound[types.Value]) ([]tablekey.EntryBound, error) {
+		out := make([]tablekey.EntryBound, len(bs))
 		for i, b := range bs {
 			v, err := keyValue(typ, b.Value)
 			if err != nil {
 				return nil, fmt.Errorf("a bound of the column %d of the key %+v of the table %d: %w", len(vs)+1, e.key, e.t.Def.ID, err)
 			}
-			out[i] = keyspace.EntryBound{Value: v, Inclusive: b.Inclusive}
+			out[i] = tablekey.EntryBound{Value: v, Inclusive: b.Inclusive}
 		}
 		return out, nil
 	}
@@ -144,7 +145,7 @@ func (e *entryKeys) between(vs []types.Value, lower, upper []scanplan.Bound[type
 	if err != nil {
 		return keyspace.Span{}, err
 	}
-	return keyspace.UniqueEntryRangeSpan(e.t.Def.ID, ids.ConstraintID(e.key.ID), e.kt, values, false, lo, hi)
+	return tablekey.UniqueEntryRangeSpan(e.t.Def.ID, ids.ConstraintID(e.key.ID), e.kt, values, false, lo, hi)
 }
 
 // rowKey returns the key of the row of the entry with the key key.
@@ -155,12 +156,12 @@ func (e *entryKeys) rowKey(key []byte) ([]byte, error) {
 
 // decodeEntry decodes key into its base table_row key and the encoded values
 // of the indexed columns.
-func (e *entryKeys) decodeEntry(key []byte) ([]byte, []keyspace.EntryValue, error) {
-	_, _, kt, entryVals, pk, err := keyspace.DecodeUniqueEntryKey(key, ids.TenantTypeID(e.t.Def.TenantTypeID()), e.decode, e.pk)
+func (e *entryKeys) decodeEntry(key []byte) ([]byte, []tablekey.EntryValue, error) {
+	_, _, kt, entryVals, pk, err := tablekey.DecodeUniqueEntryKey(key, ids.TenantTypeID(e.t.Def.TenantTypeID()), e.decode, e.pk)
 	if err != nil {
 		return nil, nil, err
 	}
-	rowKey, err := keyspace.TableRowKey(e.t.Def.ID, kt, pk)
+	rowKey, err := tablekey.TableRowKey(e.t.Def.ID, kt, pk)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -170,7 +171,7 @@ func (e *entryKeys) decodeEntry(key []byte) ([]byte, []keyspace.EntryValue, erro
 // cursorValues returns a copy of values with the entry's column values
 // substituted when any indexed column disagrees with values, or nil when all
 // indexed columns match.
-func (e *entryKeys) cursorValues(values []types.Value, entryVals []keyspace.EntryValue) ([]types.Value, error) {
+func (e *entryKeys) cursorValues(values []types.Value, entryVals []tablekey.EntryValue) ([]types.Value, error) {
 	var cursor []types.Value
 	for i, c := range e.columns {
 		var ev types.Value

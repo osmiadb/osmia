@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 )
 
@@ -22,7 +23,7 @@ const reverseTenantType = 5
 // table tableID and the tenant kt.
 func reversePrefixOf(t *testing.T, tableID, indexID uint64, kt keyspace.Tenant) []byte {
 	t.Helper()
-	p, err := keyspace.BitmapReversePrefix(ids.ObjectID(tableID), ids.IndexID(indexID), kt)
+	p, err := tablekey.BitmapReversePrefix(ids.ObjectID(tableID), ids.IndexID(indexID), kt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,7 +32,7 @@ func reversePrefixOf(t *testing.T, tableID, indexID uint64, kt keyspace.Tenant) 
 
 // reverseKey returns the reverse key of the row rowID under prefix.
 func reverseKey(prefix []byte, rowID uint64) []byte {
-	return keyspace.BitmapReverseRowSpan(prefix, ids.RowID(rowID), ids.RowID(rowID)).Start
+	return tablekey.BitmapReverseRowSpan(prefix, ids.RowID(rowID), ids.RowID(rowID)).Start
 }
 
 // reverseRead returns the reverse read of the rows ids under prefix.
@@ -90,7 +91,7 @@ func TestAReverseReadConflictsOnlyWithTheWritesOfTheKeysOfItsRows(t *testing.T) 
 		}
 		return k
 	}
-	tableSpan := keyspace.IndexEntryGroupSpan(7)
+	tableSpan := tablekey.IndexEntryGroupSpan(7)
 	writeOf := func() Range {
 		prefix := prefixes[rng.IntN(len(prefixes))]
 		switch rng.IntN(20) {
@@ -98,7 +99,7 @@ func TestAReverseReadConflictsOnlyWithTheWritesOfTheKeysOfItsRows(t *testing.T) 
 			// The forward keys of the index, before its reverse keys.
 			return Point(append(bytes.Clone(prefix[:len(prefix)-1]), 0x00, byte(rng.IntN(4))))
 		case 1:
-			s, err := keyspace.BitmapReverseSpan(8, 2, acme)
+			s, err := tablekey.BitmapReverseSpan(8, 2, acme)
 			if err != nil {
 				t.Fatal(err)
 			}

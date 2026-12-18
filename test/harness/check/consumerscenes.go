@@ -6,7 +6,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -209,7 +209,7 @@ func (c *TxChecker) countGroupScenes(shard ids.ShardID, delivered map[cgroup]int
 func (c *TxChecker) countSeekBackfillScene(s *cshard, stmts entryDLQStmts, seekLeft map[cgroup]bool) {
 	cc := c.consumers
 	for g := range seekLeft {
-		key, err := keyspace.ConsumerSeekKey(g.consumer, g.tenant)
+		key, err := consumerkey.ConsumerSeekKey(g.consumer, g.tenant)
 		if err != nil || s.kv[string(key)] != nil || has(stmts.seeks, g) || !s.hasStats(g) {
 			continue
 		}

@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
@@ -353,7 +354,7 @@ func (w *phaseWalk) stoppedSpan() (lower, upper []byte, ok bool) {
 // mark extends the span of the phase of w that the walk records to the value
 // encVal of <col>.
 func (w *phaseWalk) mark(s *orderScan, encVal []byte) error {
-	gSpan, err := keyspace.BitmapForwardValueEncodedSpan(ids.ObjectID(s.tableID), s.cols[0].spec.id, s.kt, encVal)
+	gSpan, err := tablekey.BitmapForwardValueEncodedSpan(ids.ObjectID(s.tableID), s.cols[0].spec.id, s.kt, encVal)
 	if err != nil {
 		return err
 	}
@@ -377,7 +378,7 @@ func (s *orderScan) lookaheadChunk(w *phaseWalk, key, val []byte, encVal []byte,
 	}
 	g := bitmap.NewRoaring()
 	ch.ForEach(func(off uint16) bool {
-		rid := keyspace.BitmapRowID(ids.ChunkID(chunkID), off)
+		rid := tablekey.BitmapRowID(ids.ChunkID(chunkID), off)
 		if s.whereBM != nil && !s.whereBM.Contains(uint64(rid)) {
 			return true
 		}
@@ -479,7 +480,7 @@ func (s *orderScan) anyMatch(g *bitmap.RoaringBitmap, encVal []byte) (bool, erro
 // its value, and its chunk ID.
 func (s *orderScan) parseChunkKey(key []byte) (encVal []byte, orderVal types.Value, chunkID uint64, err error) {
 	c := s.cols[0]
-	_, _, _, bv, cid, err := keyspace.DecodeBitmapForwardKey(key, ids.TenantTypeID(s.t.Def.TenantTypeID()), c.valKind)
+	_, _, _, bv, cid, err := tablekey.DecodeBitmapForwardKey(key, ids.TenantTypeID(s.t.Def.TenantTypeID()), c.valKind)
 	if err != nil {
 		return nil, types.Value{}, 0, err
 	}
@@ -492,7 +493,7 @@ func (s *orderScan) parseChunkKey(key []byte) (encVal []byte, orderVal types.Val
 	}
 	// The exact encoded value slice, directly from the key.
 	rest := key[s.fwdPrefixLen:]
-	_, afterVal, err := keyspace.DecodeBitmapValue(rest, c.valKind)
+	_, afterVal, err := tablekey.DecodeBitmapValue(rest, c.valKind)
 	if err != nil {
 		return nil, types.Value{}, 0, err
 	}
@@ -520,14 +521,14 @@ func buildBitmapPagePhases(t Table, tableID ids.ObjectID, spec bitmapIndexSpec, 
 				}
 			}
 			if includeNonNull {
-				toKeyBounds := func(bs []scanplan.Bound[types.Value]) ([]keyspace.EntryBound, error) {
-					out := make([]keyspace.EntryBound, len(bs))
+				toKeyBounds := func(bs []scanplan.Bound[types.Value]) ([]tablekey.EntryBound, error) {
+					out := make([]tablekey.EntryBound, len(bs))
 					for i, eb := range bs {
 						kv, err := keyValue(spec.colType, eb.Value)
 						if err != nil {
 							return nil, err
 						}
-						out[i] = keyspace.EntryBound{Value: kv, Inclusive: eb.Inclusive}
+						out[i] = tablekey.EntryBound{Value: kv, Inclusive: eb.Inclusive}
 					}
 					return out, nil
 				}
@@ -539,7 +540,7 @@ func buildBitmapPagePhases(t Table, tableID ids.ObjectID, spec bitmapIndexSpec, 
 				if err != nil {
 					return nil, nil, nil, err
 				}
-				nonNullSpan, err = keyspace.BitmapForwardRangeSpan(tableID, spec.id, kt, klo, khi)
+				nonNullSpan, err = tablekey.BitmapForwardRangeSpan(tableID, spec.id, kt, klo, khi)
 				if err != nil {
 					return nil, nil, nil, err
 				}
@@ -548,13 +549,13 @@ func buildBitmapPagePhases(t Table, tableID ids.ObjectID, spec bitmapIndexSpec, 
 				}
 			}
 		} else {
-			nonNullSpan, err = keyspace.BitmapForwardRangeSpan(tableID, spec.id, kt, nil, nil)
+			nonNullSpan, err = tablekey.BitmapForwardRangeSpan(tableID, spec.id, kt, nil, nil)
 			if err != nil {
 				return nil, nil, nil, err
 			}
 		}
 	}
-	nullSpan, err := keyspace.BitmapForwardValueSpan(tableID, spec.id, kt, keyspace.BitmapNull())
+	nullSpan, err := tablekey.BitmapForwardValueSpan(tableID, spec.id, kt, tablekey.BitmapNull())
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -574,7 +575,7 @@ func buildBitmapPagePhases(t Table, tableID ids.ObjectID, spec bitmapIndexSpec, 
 			if err != nil {
 				return nil, nil, nil, invalidPageBoundary()
 			}
-			_, _, pkBytes, err := keyspace.DecodeTableRowPrefix(rk, ids.TenantTypeID(t.Def.TenantTypeID()))
+			_, _, pkBytes, err := tablekey.DecodeTableRowPrefix(rk, ids.TenantTypeID(t.Def.TenantTypeID()))
 			if err != nil {
 				return nil, nil, nil, invalidPageBoundary()
 			}
@@ -601,11 +602,11 @@ func buildBitmapPagePhases(t Table, tableID ids.ObjectID, spec bitmapIndexSpec, 
 					if err != nil {
 						return nil, nil, nil, invalidPageBoundary()
 					}
-					encVal, err := keyspace.EncodeBitmapValue(keyspace.BitmapOf(kv))
+					encVal, err := tablekey.EncodeBitmapValue(tablekey.BitmapOf(kv))
 					if err != nil {
 						return nil, nil, nil, invalidPageBoundary()
 					}
-					bSpan, err := keyspace.BitmapForwardValueEncodedSpan(tableID, spec.id, kt, encVal)
+					bSpan, err := tablekey.BitmapForwardValueEncodedSpan(tableID, spec.id, kt, encVal)
 					if err != nil {
 						return nil, nil, nil, invalidPageBoundary()
 					}
@@ -650,7 +651,7 @@ func buildBitmapPagePhases(t Table, tableID ids.ObjectID, spec bitmapIndexSpec, 
 						if err != nil {
 							return nil, nil, nil, invalidPageBoundary()
 						}
-						bSpan, err := keyspace.BitmapForwardValueSpan(tableID, spec.id, kt, keyspace.BitmapOf(kv))
+						bSpan, err := tablekey.BitmapForwardValueSpan(tableID, spec.id, kt, tablekey.BitmapOf(kv))
 						if err != nil {
 							return nil, nil, nil, invalidPageBoundary()
 						}

@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -33,7 +34,7 @@ func TestBitmapOverlayReadYourOwnWritesModel(t *testing.T) {
 	const numChunks = 24
 	const numPlain = 12
 	chunkKey := func(i int) []byte {
-		k, err := keyspace.BitmapForwardKey(7, 1, keyspace.NoTenant(), keyspace.BitmapOf(keyspace.Int64(int64(i/3))), ids.ChunkID(uint64(i%3)))
+		k, err := tablekey.BitmapForwardKey(7, 1, keyspace.NoTenant(), tablekey.BitmapOf(tablekey.Int64(int64(i/3))), ids.ChunkID(uint64(i%3)))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -121,7 +122,7 @@ func TestBitmapOverlayReadYourOwnWritesModel(t *testing.T) {
 			if hi < numChunks {
 				upper = chunkKey(hi)
 			} else {
-				sp, err := keyspace.BitmapForwardSpan(7, 1, keyspace.NoTenant())
+				sp, err := tablekey.BitmapForwardSpan(7, 1, keyspace.NoTenant())
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -154,7 +155,7 @@ func TestBitmapOverlayReadYourOwnWritesModel(t *testing.T) {
 				t.Fatalf("step %d Lookup(%x) = (%x, %v), want (%x, %v)", step, k, got, found, want, wantFound)
 			}
 		default: // Forward and reverse Scan check across full bitmap span
-			sp, err := keyspace.BitmapForwardSpan(7, 1, keyspace.NoTenant())
+			sp, err := tablekey.BitmapForwardSpan(7, 1, keyspace.NoTenant())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -223,11 +224,11 @@ func TestBitmapOverlayReadYourOwnWritesModel(t *testing.T) {
 // removes previously buffered bitmap edits (unwinding Writes bytes), and that
 // clearing the last bit of a snapshot chunk elides it from Get/Scan/ScanReverse.
 func TestBitmapDeleteRangeClearsEditsAndElidesEmptyChunks(t *testing.T) {
-	k1, err := keyspace.BitmapForwardKey(9, 2, keyspace.NoTenant(), keyspace.BitmapOf(keyspace.Int64(10)), 0)
+	k1, err := tablekey.BitmapForwardKey(9, 2, keyspace.NoTenant(), tablekey.BitmapOf(tablekey.Int64(10)), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	k2, err := keyspace.BitmapForwardKey(9, 2, keyspace.NoTenant(), keyspace.BitmapOf(keyspace.Int64(20)), 0)
+	k2, err := tablekey.BitmapForwardKey(9, 2, keyspace.NoTenant(), tablekey.BitmapOf(tablekey.Int64(20)), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +248,7 @@ func TestBitmapDeleteRangeClearsEditsAndElidesEmptyChunks(t *testing.T) {
 	if _, found, err := tx.Lookup(k1); err != nil || found {
 		t.Fatalf("Lookup(cleared empty chunk) = found=%v, err=%v, want false, nil", found, err)
 	}
-	sp, err := keyspace.BitmapForwardSpan(9, 2, keyspace.NoTenant())
+	sp, err := tablekey.BitmapForwardSpan(9, 2, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -305,7 +306,7 @@ func TestBitmapDeleteRangeClearsEditsAndElidesEmptyChunks(t *testing.T) {
 // for SetBitmapBit / ClearBitmapBit and that rejected edits leave Writes and
 // Recount() consistent.
 func TestBitmapWritesMaxEnforcement(t *testing.T) {
-	k, err := keyspace.BitmapForwardKey(5, 1, keyspace.NoTenant(), keyspace.BitmapOf(keyspace.Int64(1)), 0)
+	k, err := tablekey.BitmapForwardKey(5, 1, keyspace.NoTenant(), tablekey.BitmapOf(tablekey.Int64(1)), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -370,7 +371,7 @@ func TestTakeRowIDMonotonicExhaustionAndNoSaveNumbers(t *testing.T) {
 	if err != nil || failure != nil {
 		t.Fatalf("Request() = %v, %v", failure, err)
 	}
-	ctrKey, err := keyspace.RowIdCounterKey(11, keyspace.ForTenant(typestest.TenantTypeID, "t1"))
+	ctrKey, err := tablekey.RowIdCounterKey(11, keyspace.ForTenant(typestest.TenantTypeID, "t1"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
@@ -78,7 +79,7 @@ var itTenant = keyspace.ForTenant(itType, "a")
 // ID map of rowID.
 func itRowKey(t *testing.T, pk string) []byte {
 	t.Helper()
-	prefix, err := keyspace.TableRowPrefix(itTable, itTenant)
+	prefix, err := tablekey.TableRowPrefix(itTable, itTenant)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +88,7 @@ func itRowKey(t *testing.T, pk string) []byte {
 
 func itMapKey(t *testing.T, rowID uint64) []byte {
 	t.Helper()
-	key, err := keyspace.RowIdMapKey(itTable, itTenant, ids.RowID(rowID))
+	key, err := tablekey.RowIdMapKey(itTable, itTenant, ids.RowID(rowID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,12 +181,12 @@ func (it *itMachine) marksOf(muts ...logentry.Mutation) (*countingReader, []uint
 	}
 	var out []uint64
 	for _, key := range slices.Sorted(maps.Keys(x.marks)) {
-		_, _, chunkID, err := keyspace.DecodeColumnarMarkKey([]byte(key), itType)
+		_, _, chunkID, err := tablekey.DecodeColumnarMarkKey([]byte(key), itType)
 		if err != nil {
 			it.t.Fatal(err)
 		}
 		x.marks[key].chunk.ForEach(func(off uint16) bool {
-			if id := uint64(keyspace.BitmapRowID(chunkID, off)); !slices.Contains(before, id) {
+			if id := uint64(tablekey.BitmapRowID(chunkID, off)); !slices.Contains(before, id) {
 				out = append(out, id)
 			}
 			return true
@@ -280,7 +281,7 @@ func touchChunks(t *testing.T, tn keyspace.Tenant, first uint64, n int) []logent
 	t.Helper()
 	var muts []logentry.Mutation
 	for i := range uint64(n) {
-		key, err := keyspace.RowIdMapKey(itTable, tn, keyspace.BitmapRowID(ids.ChunkID(first+i), 1))
+		key, err := tablekey.RowIdMapKey(itTable, tn, tablekey.BitmapRowID(ids.ChunkID(first+i), 1))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -349,7 +350,7 @@ func TestAPurgeForgetsTheChangedChunksOfTheTenant(t *testing.T) {
 	if a, b := count(); a != 5 || b != 50 {
 		t.Fatalf("before the purge the record holds %d and %d chunks of the tenants, want 5 and 50", a, b)
 	}
-	rows, err := keyspace.TableRowSpan(itTable, itOther.Scope())
+	rows, err := tablekey.TableRowSpan(itTable, itOther.Scope())
 	if err != nil {
 		t.Fatal(err)
 	}

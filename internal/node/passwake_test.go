@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -80,7 +81,7 @@ func TestANewConsumerWakesItsBackfill(t *testing.T) {
 		c := consumerDef()
 		c.StartAt = catalog.StartEarliest
 		id := createConsumer(t, n, "w", def, "jobs", c)
-		meta := readState(t, shardOf(n, "tenant-a"), func(v *statemachine.View) (keyspace.ConsumerShardMeta, error) {
+		meta := readState(t, shardOf(n, "tenant-a"), func(v *statemachine.View) (consumerkey.ConsumerShardMeta, error) {
 			m, _, err := consumerMeta(v, id)
 			return m, err
 		})
@@ -106,7 +107,7 @@ func TestASeekWakesItsBackfill(t *testing.T) {
 		}})
 		n.o.Executor.RunUntilQuiet()
 		seeking := readState(t, sh, func(v *statemachine.View) (bool, error) {
-			_, _, found, err := firstKey(v, keyspace.ConsumerSeekSpan(id))
+			_, _, found, err := firstKey(v, consumerkey.ConsumerSeekSpan(id))
 			return found, err
 		})
 		if seeking {
@@ -219,7 +220,7 @@ func TestAMoveToTheDLQThatStopsWakesThePass(t *testing.T) {
 			next++
 			ev := logentry.StreamEvent{HasTenant: true, TenantTypeID: testTenantType, Tenant: "tenant-a", Payload: make([]byte, payload)}
 			ev.EventID = [16]byte{0x0d, 12: byte(next >> 24), 13: byte(next >> 16), 14: byte(next >> 8), 15: byte(next)}
-			return commitrequest.ConsumerInsertDLQ{Stream: def.ID, Consumer: id, Event: ev, Reason: keyspace.DeadLetterTerm}
+			return commitrequest.ConsumerInsertDLQ{Stream: def.ID, Consumer: id, Event: ev, Reason: consumerkey.DeadLetterTerm}
 		}
 		const small = 1005
 		size := insert(900).(commitrequest.ConsumerInsertDLQ).Event.Size()

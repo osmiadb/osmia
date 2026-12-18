@@ -15,6 +15,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -195,18 +197,18 @@ type cval struct {
 	id    [16]byte
 	// place is the place of the key of an event that waits, pending its
 	// value, and event its event.
-	place    keyspace.ConsumerQueuePos
-	pending  keyspace.ConsumerPending
-	event    keyspace.ConsumerEvent
-	inflight keyspace.ConsumerInflight
-	dlq      keyspace.ConsumerDeadLetter
+	place    consumerkey.ConsumerQueuePos
+	pending  consumerkey.ConsumerPending
+	event    consumerkey.ConsumerEvent
+	inflight consumerkey.ConsumerInflight
+	dlq      consumerkey.ConsumerDeadLetter
 	deadAt   ids.EpochMicros
 	// stats is the value of the key of the counts of a tenant, and meta the
 	// value of the key of the state of a Consumer on the shard.
-	stats keyspace.ConsumerTenantStats
-	meta  keyspace.ConsumerShardMeta
+	stats consumerkey.ConsumerTenantStats
+	meta  consumerkey.ConsumerShardMeta
 	// band is the band of the key of an event that waits or is in process.
-	band keyspace.ConsumerBand
+	band consumerkey.ConsumerBand
 	// orderingKey is the ordering key of a key of an ordering key in
 	// process.
 	orderingKey string
@@ -215,7 +217,7 @@ type cval struct {
 // queuePlace is the place of an event in the queue of its tenant: by the
 // place of its key, and then by its event ID.
 type queuePlace struct {
-	pos keyspace.ConsumerQueuePos
+	pos consumerkey.ConsumerQueuePos
 	id  [16]byte
 }
 
@@ -381,7 +383,7 @@ type seekOwed struct {
 // tenant after that entry, and end the LSN of the entry that ended it, or 0.
 type deliveryStart struct {
 	lsn, end logentry.LSN
-	f        keyspace.ConsumerInflight
+	f        consumerkey.ConsumerInflight
 	epoch    uint64
 }
 
@@ -400,7 +402,7 @@ type seekAt struct {
 // takes reports whether the SEEK k takes the event e, whose Stream held it
 // as visible from the LSN heldAt: TO LATEST takes only the events that
 // became visible after its entry.
-func (k seekAt) takes(e keyspace.ConsumerEvent, heldAt logentry.LSN) bool {
+func (k seekAt) takes(e consumerkey.ConsumerEvent, heldAt logentry.LSN) bool {
 	switch k.to {
 	case syntax.SeekLatest:
 		return heldAt > k.lsn
@@ -494,7 +496,7 @@ func dlqSelectionOf(where, limit syntax.Expr) dlqSel {
 
 // matches reports whether the event d of a DLQ, of the type typ, matches the
 // condition of the selection.
-func (sel dlqSel) matches(d keyspace.ConsumerDeadLetter, typ string) bool {
+func (sel dlqSel) matches(d consumerkey.ConsumerDeadLetter, typ string) bool {
 	switch sel.field {
 	case "type":
 		return typ == sel.value
@@ -505,13 +507,13 @@ func (sel dlqSel) matches(d keyspace.ConsumerDeadLetter, typ string) bool {
 }
 
 // deadLetterReasonName returns the dead_letter_reason of the reason r.
-func deadLetterReasonName(r keyspace.DeadLetterReason) string {
+func deadLetterReasonName(r consumerkey.DeadLetterReason) string {
 	switch r {
-	case keyspace.DeadLetterTerm:
+	case consumerkey.DeadLetterTerm:
 		return "TERM"
-	case keyspace.DeadLetterMaxDefer:
+	case consumerkey.DeadLetterMaxDefer:
 		return "MAX_DEFER"
-	case keyspace.DeadLetterMaxDeliver:
+	case consumerkey.DeadLetterMaxDeliver:
 	}
 	return "MAX_DELIVER"
 }
@@ -569,7 +571,7 @@ func (c *TxChecker) dlqStatements(i int) entryDLQStmts {
 type dlqInsert struct {
 	target string
 	w      wantEvent
-	dlq    keyspace.ConsumerDeadLetter
+	dlq    consumerkey.ConsumerDeadLetter
 }
 
 // dlqSystemColumns are the writable system columns of INSERT INTO
@@ -647,7 +649,7 @@ func (c *TxChecker) dlqRows(i, j int, s *syntax.Insert, params []history.Value, 
 	}
 	var out []dlqRow
 	for row, tuple := range tuples {
-		d := dlqInsert{target: target, dlq: keyspace.ConsumerDeadLetter{Reason: keyspace.DeadLetterTerm, DeliverCount: 1}}
+		d := dlqInsert{target: target, dlq: consumerkey.ConsumerDeadLetter{Reason: consumerkey.DeadLetterTerm, DeliverCount: 1}}
 		w := wantEvent{stream: stream, step: j, headers: headersText(nil), dlqTarget: target}
 		var values []syntax.Expr
 		var sysFails sqlmodel.Failures
@@ -818,11 +820,11 @@ func (d *dlqInsert) set(w *wantEvent, name string, v history.Value) error {
 		r, _ := str()
 		switch r {
 		case "TERM":
-			d.dlq.Reason = keyspace.DeadLetterTerm
+			d.dlq.Reason = consumerkey.DeadLetterTerm
 		case "MAX_DELIVER":
-			d.dlq.Reason = keyspace.DeadLetterMaxDeliver
+			d.dlq.Reason = consumerkey.DeadLetterMaxDeliver
 		case "MAX_DEFER":
-			d.dlq.Reason = keyspace.DeadLetterMaxDefer
+			d.dlq.Reason = consumerkey.DeadLetterMaxDefer
 		default:
 			return sqlmodel.NotRunForm("the reason %q of INSERT INTO dead_letters()", r)
 		}
@@ -920,10 +922,10 @@ func (s *cshard) StateOf(g cgroup, id [16]byte) cstate {
 // decodeConsumerKey decodes the key and the value of the state of a
 // Consumer.
 func decodeConsumerKey(key, value []byte) (cval, error) {
-	if id, err := keyspace.DecodeConsumerShardMetaKey(key); err == nil {
+	if id, err := consumerkey.DecodeConsumerShardMetaKey(key); err == nil {
 		v := cval{kind: ckMeta, group: cgroup{consumer: id}}
 		if len(value) > 0 {
-			m, err := keyspace.DecodeConsumerShardMeta(value)
+			m, err := consumerkey.DecodeConsumerShardMeta(value)
 			if err != nil {
 				return cval{}, err
 			}
@@ -931,10 +933,10 @@ func decodeConsumerKey(key, value []byte) (cval, error) {
 		}
 		return v, nil
 	}
-	if c, tn, err := keyspace.DecodeConsumerTenantStatsKey(key); err == nil {
+	if c, tn, err := consumerkey.DecodeConsumerTenantStatsKey(key); err == nil {
 		v := cval{kind: ckStats, group: cgroup{consumer: c, tenant: tn}}
 		if value != nil {
-			st, err := keyspace.DecodeConsumerTenantStats(value)
+			st, err := consumerkey.DecodeConsumerTenantStats(value)
 			if err != nil {
 				return cval{}, err
 			}
@@ -942,10 +944,10 @@ func decodeConsumerKey(key, value []byte) (cval, error) {
 		}
 		return v, nil
 	}
-	if c, tn, band, pos, id, err := keyspace.DecodeConsumerPendingKey(key); err == nil {
+	if c, tn, band, pos, id, err := consumerkey.DecodeConsumerPendingKey(key); err == nil {
 		v := cval{kind: ckPending, group: cgroup{consumer: c, tenant: tn}, id: id, place: pos, band: band}
 		if value != nil {
-			p, err := keyspace.DecodeConsumerPending(value)
+			p, err := consumerkey.DecodeConsumerPending(value)
 			if err != nil {
 				return cval{}, err
 			}
@@ -953,10 +955,10 @@ func decodeConsumerKey(key, value []byte) (cval, error) {
 		}
 		return v, nil
 	}
-	if c, tn, band, id, err := keyspace.DecodeConsumerInflightKey(key); err == nil {
+	if c, tn, band, id, err := consumerkey.DecodeConsumerInflightKey(key); err == nil {
 		v := cval{kind: ckInflight, group: cgroup{consumer: c, tenant: tn}, id: id, band: band}
 		if value != nil {
-			f, err := keyspace.DecodeConsumerInflight(value)
+			f, err := consumerkey.DecodeConsumerInflight(value)
 			if err != nil {
 				return cval{}, err
 			}
@@ -964,10 +966,10 @@ func decodeConsumerKey(key, value []byte) (cval, error) {
 		}
 		return v, nil
 	}
-	if c, tn, at, id, err := keyspace.DecodeConsumerDLQKey(key); err == nil {
+	if c, tn, at, id, err := consumerkey.DecodeConsumerDLQKey(key); err == nil {
 		v := cval{kind: ckDLQ, group: cgroup{consumer: c, tenant: tn}, id: id, deadAt: at}
 		if value != nil {
-			d, err := keyspace.DecodeConsumerDeadLetter(value)
+			d, err := consumerkey.DecodeConsumerDeadLetter(value)
 			if err != nil {
 				return cval{}, err
 			}
@@ -975,17 +977,17 @@ func decodeConsumerKey(key, value []byte) (cval, error) {
 		}
 		return v, nil
 	}
-	if c, tn, err := keyspace.DecodeConsumerSeekKey(key); err == nil {
+	if c, tn, err := consumerkey.DecodeConsumerSeekKey(key); err == nil {
 		return cval{kind: ckSeek, group: cgroup{consumer: c, tenant: tn}}, nil
 	}
-	if c, tn, _, ok, err := keyspace.DecodeConsumerOrderingKey(key); err == nil {
+	if c, tn, _, ok, err := consumerkey.DecodeConsumerOrderingKey(key); err == nil {
 		v := cval{kind: ckLock, group: cgroup{consumer: c, tenant: tn}, orderingKey: ok}
 		if len(value) == 16 {
 			copy(v.id[:], value)
 		}
 		return v, nil
 	}
-	c, tn, _, err := keyspace.DecodeConsumerStatePrefix(key)
+	c, tn, _, err := consumerkey.DecodeConsumerStatePrefix(key)
 	if err != nil {
 		return cval{}, err
 	}
@@ -994,8 +996,8 @@ func decodeConsumerKey(key, value []byte) (cval, error) {
 
 // deliveryOf returns the delivery that a receipt names.
 func deliveryOf(receipt string) (deliveryKey, bool) {
-	r, err := keyspace.DecodeReceipt(receipt)
-	if err != nil || r.Kind != keyspace.ReceiptDelivery {
+	r, err := streamkey.DecodeReceipt(receipt)
+	if err != nil || r.Kind != streamkey.ReceiptDelivery {
 		return deliveryKey{}, false
 	}
 	return deliveryKey{ev: cevent{consumer: r.ObjectID, id: r.EventID}, token: r.Token}, true
@@ -1282,7 +1284,7 @@ func (c *TxChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 		c.consumerMove(lsn, i, shard, g, ev, b, a, ranged[ev], dlqBefore, acts, stmts, ids.EpochMicros(now))
 		switch {
 		case b.kind == ckPending && a.kind == ckInflight, b.kind == ckOther && a.kind == ckInflight:
-			place := queuePlace{pos: keyspace.VisibleQueuePos(a.val.event), id: ev.id}
+			place := queuePlace{pos: consumerkey.VisibleQueuePos(a.val.event), id: ev.id}
 			if b.kind == ckPending {
 				place = b.val.placeOf()
 			}
@@ -1389,7 +1391,7 @@ func (c *TxChecker) countSeekKeptScene(s *cshard, stmts entryDLQStmts) {
 		kept := false
 		for _, m := range []map[[16]byte]*cval{st.pending, st.inflight} {
 			for _, v := range m {
-				kept = kept || v.band == keyspace.BandOutOfStream
+				kept = kept || v.band == consumerkey.BandOutOfStream
 			}
 		}
 		if kept {
@@ -1495,7 +1497,7 @@ func (c *TxChecker) consumerMove(lsn logentry.LSN, i int, shard ids.ShardID, g c
 		c.checkGiveBack(lsn, g, ev, b.val.inflight, a.val.pending)
 		return
 	}
-	if (b.kind == ckPending || b.kind == ckInflight) && b.val.band == keyspace.BandOutOfStream && a.kind == ckOther && ranged && has(stmts.seeks, g) && !c.clearsTenant(i) {
+	if (b.kind == ckPending || b.kind == ckInflight) && b.val.band == consumerkey.BandOutOfStream && a.kind == ckOther && ranged && has(stmts.seeks, g) && !c.clearsTenant(i) {
 		c.add("EV-2", "the committed entry at LSN %d of a SEEK of the Consumer %s %s deletes the event %s, which a REDRIVE moved back out of its Stream, and a SEEK keeps such events until they are settled", lsn, name, describeGroupTenant(g), tag)
 	}
 	action := ""
@@ -1584,16 +1586,16 @@ func (c *TxChecker) consumerMove(lsn logentry.LSN, i int, shard ids.ShardID, g c
 				c.add("EV-2", "the committed entry at LSN %d deletes the event %s, %s, from the state of the Consumer %s with no ACK and no move to the DLQ, and the event does not leave its Stream", lsn, tag, describeCState(b), name)
 			}
 		case a.kind == ckDLQ:
-			if a.val.dlq.Reason == keyspace.DeadLetterMaxDeliver {
+			if a.val.dlq.Reason == consumerkey.DeadLetterMaxDeliver {
 				cc.scenes[SceneDLQMaxDeliver]++
 			}
-			if settled && action == history.SettleDefer && a.val.dlq.Reason == keyspace.DeadLetterMaxDefer {
+			if settled && action == history.SettleDefer && a.val.dlq.Reason == consumerkey.DeadLetterMaxDefer {
 				cc.scenes[SceneDLQMaxDefer]++
 				if a.val.dlq.DeliverCount != f.DeliverCount || a.val.dlq.DeferCount != f.DeferCount {
 					c.add("EV-1", "the DEFER of the event %s to the Consumer %s at LSN %d moves it to the DLQ with the deliver_count %d and %d DEFERs, after the delivery %d with %d DEFERs", tag, name, lsn, a.val.dlq.DeliverCount, a.val.dlq.DeferCount, f.DeliverCount, f.DeferCount)
 				}
 			}
-			if d := cc.def(ev.consumer); settled && action == history.SettleDefer && d != nil && (a.val.dlq.Reason != keyspace.DeadLetterMaxDefer || f.DeferCount < d.MaxDefer) {
+			if d := cc.def(ev.consumer); settled && action == history.SettleDefer && d != nil && (a.val.dlq.Reason != consumerkey.DeadLetterMaxDefer || f.DeferCount < d.MaxDefer) {
 				c.add("EV-4", "the DEFER of the event %s to the Consumer %s at LSN %d moves it to the DLQ with the reason %d after %d DEFERs, and max_defer is %d", tag, name, lsn, a.val.dlq.Reason, f.DeferCount, d.MaxDefer)
 			}
 			if !settled && f.DueAt > now && f.Delivering() {
@@ -1603,9 +1605,9 @@ func (c *TxChecker) consumerMove(lsn logentry.LSN, i int, shard ids.ShardID, g c
 			switch {
 			case settled && action == history.SettleAck:
 				c.add("EV-3", "the ACK of the event %s to the Consumer %s commits at LSN %d, and the Consumer keeps the event waiting for a redelivery", tag, name, lsn)
-			case settled && action == history.SettleDefer && (a.val.inflight.State != keyspace.StateDeferred || a.val.inflight.DeferCount != f.DeferCount+1):
+			case settled && action == history.SettleDefer && (a.val.inflight.State != consumerkey.StateDeferred || a.val.inflight.DeferCount != f.DeferCount+1):
 				c.add("EV-4", "the DEFER of the event %s to the Consumer %s commits at LSN %d, and the event is in the state %d with %d DEFERs, after %d DEFERs, and not deferred with one more", tag, name, lsn, a.val.inflight.State, a.val.inflight.DeferCount, f.DeferCount)
-			case settled && action == history.SettleNak && a.val.inflight.State != keyspace.StateRetryWaiting:
+			case settled && action == history.SettleNak && a.val.inflight.State != consumerkey.StateRetryWaiting:
 				c.add("EV-4", "the NAK of the event %s to the Consumer %s commits at LSN %d, and the event is in the state %d, not waiting for a redelivery", tag, name, lsn, a.val.inflight.State)
 			case !settled && f.DueAt > now:
 				c.add("EV-4", "the committed entry at LSN %d ends the delivery of the event %s to the Consumer %s with no settlement, at %d microseconds, before its deadline at %d", lsn, tag, name, now, f.DueAt)
@@ -1651,7 +1653,7 @@ func (c *TxChecker) consumerMove(lsn logentry.LSN, i int, shard ids.ShardID, g c
 // the entry that sets a new fence of the tenant gives a delivery back (EV-2,
 // TN-4), with one delivery less, the same DEFERs and REDRIVEs, and no move
 // to the DLQ (EV-1).
-func (c *TxChecker) checkGiveBack(lsn logentry.LSN, g cgroup, ev cevent, f keyspace.ConsumerInflight, p keyspace.ConsumerPending) {
+func (c *TxChecker) checkGiveBack(lsn logentry.LSN, g cgroup, ev cevent, f consumerkey.ConsumerInflight, p consumerkey.ConsumerPending) {
 	cc := c.consumers
 	name, tag := cc.consumerName(ev.consumer), c.eventTagOf(ev.id)
 	if ref := groupRef(g.tenant); ref == "" || c.fences == nil || !c.fences.setting[ref] {
@@ -1705,10 +1707,10 @@ func (c *TxChecker) checkDLQInsert(lsn logentry.LSN, i int, ev cevent, a cstate)
 // ack_wait passed at the entry at lsn, at the leader time now, after which
 // the event waits for its redelivery as f: from retry_delay_min up to
 // retry_delay_max of its Consumer.
-func (c *TxChecker) checkBackoff(lsn logentry.LSN, ev cevent, f keyspace.ConsumerInflight, now ids.EpochMicros) {
+func (c *TxChecker) checkBackoff(lsn logentry.LSN, ev cevent, f consumerkey.ConsumerInflight, now ids.EpochMicros) {
 	cc := c.consumers
 	d := cc.def(ev.consumer)
-	if d == nil || f.State != keyspace.StateRetryWaiting {
+	if d == nil || f.State != consumerkey.StateRetryWaiting {
 		return
 	}
 	if wait := f.DueAt - now; wait < ids.EpochMicros(d.RetryDelayMinMicros) || wait > ids.EpochMicros(d.RetryDelayMaxMicros) {
@@ -1765,7 +1767,7 @@ func (c *TxChecker) trackDelivery(lsn logentry.LSN, s *cshard, g cgroup, ev ceve
 // the counts of the tenant hold it, or 0 when the shard has no counts of the
 // tenant.
 func (s *cshard) seekEpoch(g cgroup) uint64 {
-	key, err := keyspace.ConsumerTenantStatsKey(g.consumer, g.tenant)
+	key, err := consumerkey.ConsumerTenantStatsKey(g.consumer, g.tenant)
 	if err != nil {
 		return 0
 	}
@@ -1796,9 +1798,9 @@ func (c *TxChecker) addSeeks(lsn logentry.LSN, s *cshard, stmts entryDLQStmts, c
 		k := seekAt{lsn: lsn, to: d.seek.To, at: math.MinInt64}
 		switch k.to {
 		case syntax.SeekTimestamp:
-			key, err := keyspace.ConsumerTenantStatsKey(d.group.consumer, d.group.tenant)
+			key, err := consumerkey.ConsumerTenantStatsKey(d.group.consumer, d.group.tenant)
 			v := s.kv[string(key)]
-			if err != nil || v == nil || v.stats.SeekFloor != keyspace.SeekFloorTime {
+			if err != nil || v == nil || v.stats.SeekFloor != consumerkey.SeekFloorTime {
 				break
 			}
 			k.at = v.stats.SeekFloorAt
@@ -1828,7 +1830,7 @@ func (c *TxChecker) addSeeks(lsn logentry.LSN, s *cshard, stmts entryDLQStmts, c
 // deletion of the state of a tenant, by TRUNCATE STREAM, PURGE TENANT, or the
 // drop of its Consumer, deletes them, and a SEEK writes them.
 func (s *cshard) hasStats(g cgroup) bool {
-	key, err := keyspace.ConsumerTenantStatsKey(g.consumer, g.tenant)
+	key, err := consumerkey.ConsumerTenantStatsKey(g.consumer, g.tenant)
 	return err == nil && s.kv[string(key)] != nil
 }
 
@@ -1848,7 +1850,7 @@ func (c *TxChecker) seekGives(lsn logentry.LSN, g cgroup, k seekAt, inDLQ func(c
 		if uint64(ce.stream) != uint64(d.Stream) || e.HasTenant != has || e.Tenant != tn || !ce.heldIn(lsn, lsn) {
 			continue
 		}
-		if !k.takes(keyspace.ConsumerEvent{VisibleAt: ids.EpochMicros(e.VisibleAt), Seq: e.Seq}, ce.heldAt) || inDLQ(g, id) {
+		if !k.takes(consumerkey.ConsumerEvent{VisibleAt: ids.EpochMicros(e.VisibleAt), Seq: e.Seq}, ce.heldAt) || inDLQ(g, id) {
 			continue
 		}
 		owed.ids[id] = true
@@ -1865,7 +1867,7 @@ func (c *TxChecker) checkSeeksGave() {
 	cc := c.consumers
 	for _, g := range slices.SortedFunc(maps.Keys(cc.owed), compareCGroups) {
 		owed := cc.owed[g]
-		key, err := keyspace.ConsumerSeekKey(g.consumer, g.tenant)
+		key, err := consumerkey.ConsumerSeekKey(g.consumer, g.tenant)
 		if err != nil || slices.ContainsFunc(slices.Collect(maps.Values(cc.shards)), func(s *cshard) bool { return s.kv[string(key)] != nil }) {
 			continue
 		}
@@ -1956,14 +1958,14 @@ func (c *TxChecker) checkCounts(lsn logentry.LSN, ev cevent, b, a cstate, redriv
 	case active && b.kind == ckInflight && (!b.val.inflight.Delivering() || b.val.inflight.Token != a.val.inflight.Token):
 		f, p := a.val.inflight, b.val.inflight
 		want := p.DeliverCount + 1
-		if p.State == keyspace.StateDeferred {
+		if p.State == consumerkey.StateDeferred {
 			// A delivery after a DEFER does not count.
 			want = p.DeliverCount
 		}
 		if f.DeliverCount != want || f.RedriveCount != p.RedriveCount || f.DeferCount != p.DeferCount {
 			c.add("EV-1", "the committed entry at LSN %d delivers the event %s to the Consumer %s again with the deliver_count %d, the redrive_count %d, and %d DEFERs, after the delivery %d in the state %d with the redrive_count %d and %d DEFERs", lsn, tag, name, f.DeliverCount, f.RedriveCount, f.DeferCount, p.DeliverCount, p.State, p.RedriveCount, p.DeferCount)
 		}
-	case a.kind == ckInflight && a.val.inflight.State == keyspace.StateDeferred && b.kind == ckInflight && b.val.inflight.Delivering():
+	case a.kind == ckInflight && a.val.inflight.State == consumerkey.StateDeferred && b.kind == ckInflight && b.val.inflight.Delivering():
 		f, p := a.val.inflight, b.val.inflight
 		if f.DeliverCount != p.DeliverCount || f.RedriveCount != p.RedriveCount || f.DeferCount != p.DeferCount+1 {
 			c.add("EV-1", "the committed entry at LSN %d defers the event %s for the Consumer %s with the deliver_count %d, the redrive_count %d, and %d DEFERs, after the delivery %d with the redrive_count %d and %d DEFERs", lsn, tag, name, f.DeliverCount, f.RedriveCount, f.DeferCount, p.DeliverCount, p.RedriveCount, p.DeferCount)
@@ -2232,7 +2234,7 @@ func describeCState(st cstate) string {
 // leader time now of the entry, and no SEEK of the tenant committed after
 // the delivery started, unless the event is in the band band out of the
 // Stream.
-func (c *TxChecker) checkSettleValid(lsn logentry.LSN, i int, g cgroup, ev cevent, f keyspace.ConsumerInflight, band keyspace.ConsumerBand, now ids.EpochMicros, fromSettle bool) {
+func (c *TxChecker) checkSettleValid(lsn logentry.LSN, i int, g cgroup, ev cevent, f consumerkey.ConsumerInflight, band consumerkey.ConsumerBand, now ids.EpochMicros, fromSettle bool) {
 	cc := c.consumers
 	by := "a lone settlement"
 	if !fromSettle && i >= 0 {
@@ -2242,7 +2244,7 @@ func (c *TxChecker) checkSettleValid(lsn logentry.LSN, i int, g cgroup, ev ceven
 		c.add("EV-4", "%s settles the delivery %d of the event %s to the Consumer %s at LSN %d, at %d microseconds, and the ack_wait of the delivery passed at %d", by, f.DeliverCount, c.eventTagOf(ev.id), cc.consumerName(ev.consumer), lsn, now, f.DueAt)
 	}
 	d := cc.deliveries[deliveryKey{ev: ev, token: f.Token}]
-	if d == nil || band == keyspace.BandOutOfStream {
+	if d == nil || band == consumerkey.BandOutOfStream {
 		// A SEEK leaves the events that a REDRIVE moved back out of the
 		// Stream, with their deliveries.
 		return
@@ -2328,7 +2330,7 @@ func (cc *consumerChecker) heldOutOfDLQ(id ids.ObjectID, v cval) bool {
 	if v.kind == ckInflight {
 		redriven = v.inflight.FromRedrive
 	}
-	return v.band == keyspace.BandOutOfStream || cc.queues[id] == nil && redriven
+	return v.band == consumerkey.BandOutOfStream || cc.queues[id] == nil && redriven
 }
 
 // heldBytes returns the bytes that the limits of the DLQ of the Consumer
@@ -2378,7 +2380,7 @@ func (c *TxChecker) checkGroup(lsn logentry.LSN, shard ids.ShardID, g cgroup) {
 	for id, v := range st.inflight {
 		if key, ok := v.inflight.Event.OrderingKey.Get(); ok {
 			held[key] = append(held[key], id)
-			deferred[key] = deferred[key] || v.inflight.State == keyspace.StateDeferred
+			deferred[key] = deferred[key] || v.inflight.State == consumerkey.StateDeferred
 		}
 	}
 	for _, v := range st.pending {
@@ -2409,8 +2411,8 @@ func (c *TxChecker) checkDLQSizes(lsn logentry.LSN, shard ids.ShardID, touched m
 		if d == nil {
 			continue
 		}
-		var meta keyspace.ConsumerShardMeta
-		if v := s.kv[string(keyspace.ConsumerShardMetaKey(id))]; v != nil {
+		var meta consumerkey.ConsumerShardMeta
+		if v := s.kv[string(consumerkey.ConsumerShardMetaKey(id))]; v != nil {
 			meta = v.meta
 		}
 		var n uint64
@@ -2555,7 +2557,7 @@ func (c *TxChecker) capacity(shard ids.ShardID, g cgroup, now ids.EpochMicros) i
 // of such an event would break the order of the places. gated is false when
 // the tenant has no such backfill.
 func (c *TxChecker) seekGate(shard ids.ShardID, g cgroup) (gate queuePlace, gated bool) {
-	key, err := keyspace.ConsumerTenantStatsKey(g.consumer, g.tenant)
+	key, err := consumerkey.ConsumerTenantStatsKey(g.consumer, g.tenant)
 	if err != nil {
 		return queuePlace{}, false
 	}
@@ -2567,7 +2569,7 @@ func (c *TxChecker) seekGate(shard ids.ShardID, g cgroup) (gate queuePlace, gate
 	if !ok {
 		return queuePlace{}, false
 	}
-	gate.pos = keyspace.ConsumerQueuePos{QueuedAt: backfill.At, EnqueueSeq: backfill.Seq}
+	gate.pos = consumerkey.ConsumerQueuePos{QueuedAt: backfill.At, EnqueueSeq: backfill.Seq}
 	for i := range gate.id {
 		gate.id[i] = 0xff
 	}
@@ -2793,13 +2795,13 @@ func (c *TxChecker) checkDeliveries() {
 			continue
 		}
 		d := rc.Delivery
-		r, err := keyspace.DecodeReceipt(d.Receipt)
+		r, err := streamkey.DecodeReceipt(d.Receipt)
 		id, known := consumerIDs[rc.Consumer]
 		rtn, rhas := r.Tenant.ID()
 		if rhas {
 			rtn = sqlmodel.TenantRef(uint64(r.Tenant.TypeID()), rtn)
 		}
-		if err != nil || r.Kind != keyspace.ReceiptDelivery || !known || r.ObjectID != id || EventIDText(r.EventID) != d.EventID || rhas != (d.Tenant != "") || rtn != d.Tenant {
+		if err != nil || r.Kind != streamkey.ReceiptDelivery || !known || r.ObjectID != id || EventIDText(r.EventID) != d.EventID || rhas != (d.Tenant != "") || rtn != d.Tenant {
 			c.add("EV-4", "record %d of the Consumers is a delivery of the event %s to the Consumer %s, %s, and its receipt does not name a delivery of that event of that tenant to that Consumer", rc.Index, d.Tag, rc.Consumer, describeTenant(d.Tenant != "", d.Tenant))
 			continue
 		}

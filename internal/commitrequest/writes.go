@@ -6,6 +6,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
 )
@@ -39,29 +41,29 @@ const StreamDeleteBytes = 3 * 8
 // NAK or a TERM.
 var (
 	largestOrderingKey = strings.Repeat("k", MaxOrderingKeyBytes)
-	largestEvent       = keyspace.ConsumerEvent{OrderingKey: opt.Some(largestOrderingKey)}
+	largestEvent       = consumerkey.ConsumerEvent{OrderingKey: opt.Some(largestOrderingKey)}
 	longestReason      = opt.Some(strings.Repeat("r", MaxReasonBytes))
 )
 
 // The sizes of the values that the operations write: the largest record of
 // an event in process and in the DLQ, and the fixed values.
 var (
-	maxInflightBytes = len(keyspace.EncodeConsumerInflight(keyspace.ConsumerInflight{
-		Event: largestEvent, State: keyspace.StateDelivering, LastError: longestReason,
+	maxInflightBytes = len(consumerkey.EncodeConsumerInflight(consumerkey.ConsumerInflight{
+		Event: largestEvent, State: consumerkey.StateDelivering, LastError: longestReason,
 	}))
-	maxDeadLetterBytes = len(keyspace.EncodeConsumerDeadLetter(keyspace.ConsumerDeadLetter{
-		Event: largestEvent, Reason: keyspace.DeadLetterTerm, LastError: longestReason,
+	maxDeadLetterBytes = len(consumerkey.EncodeConsumerDeadLetter(consumerkey.ConsumerDeadLetter{
+		Event: largestEvent, Reason: consumerkey.DeadLetterTerm, LastError: longestReason,
 	}))
-	maxPendingBytes    = len(keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: largestEvent, FromRedrive: true, LastError: longestReason}))
-	maxVisibleBytes    = len(keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: largestEvent}))
-	unsettledBytes     = len(keyspace.EncodeConsumerUnsettled(keyspace.ConsumerUnsettled{}))
-	eventIDBytes       = len(keyspace.EncodeStreamEventIDValue([16]byte{}))
-	consumerMetaBytes  = len(keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{}))
-	consumerStatsBytes = len(keyspace.EncodeConsumerTenantStats(keyspace.ConsumerTenantStats{}))
-	consumerTimeBytes  = len(keyspace.EncodeConsumerTimeValue(0))
-	consumerHeldBytes  = len(keyspace.EncodeConsumerHeldCount(0))
-	streamStatsBytes   = len(keyspace.EncodeStreamTenantStats(keyspace.StreamTenantStats{}))
-	streamShardBytes   = len(keyspace.EncodeStreamShardStats(keyspace.StreamShardStats{}))
+	maxPendingBytes    = len(consumerkey.EncodeConsumerPending(consumerkey.ConsumerPending{Event: largestEvent, FromRedrive: true, LastError: longestReason}))
+	maxVisibleBytes    = len(consumerkey.EncodeConsumerPending(consumerkey.ConsumerPending{Event: largestEvent}))
+	unsettledBytes     = len(consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{}))
+	eventIDBytes       = len(streamkey.EncodeStreamEventIDValue([16]byte{}))
+	consumerMetaBytes  = len(consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{}))
+	consumerStatsBytes = len(consumerkey.EncodeConsumerTenantStats(consumerkey.ConsumerTenantStats{}))
+	consumerTimeBytes  = len(consumerkey.EncodeConsumerTimeValue(0))
+	consumerHeldBytes  = len(consumerkey.EncodeConsumerHeldCount(0))
+	streamStatsBytes   = len(streamkey.EncodeStreamTenantStats(streamkey.StreamTenantStats{}))
+	streamShardBytes   = len(streamkey.EncodeStreamShardStats(streamkey.StreamShardStats{}))
 )
 
 // writeBound sums the sizes of the writes of an operation, and keeps the
@@ -83,7 +85,7 @@ func (b *writeBound) add(key []byte, err error) {
 // tenantPart returns the bytes of the tenant of an operation in a key, which
 // some values hold. It fails when a key cannot hold the tenant.
 func tenantPart(tenant keyspace.Tenant) (int, error) {
-	part, err := keyspace.EncodeStreamTenantPart(tenant)
+	part, err := streamkey.EncodeStreamTenantPart(tenant)
 	return len(part), err
 }
 
@@ -108,8 +110,8 @@ func eventTenant(ev logentry.StreamEvent) keyspace.Tenant {
 // puts with their values when put is true, or deletes: by sequence number,
 // and by the largest ordering key.
 func unsettledBound(b *writeBound, c ids.ObjectID, tenant keyspace.Tenant, put bool) {
-	b.add(keyspace.ConsumerUnsettledKey(c, tenant, keyspace.BandInStream, 0))
-	b.add(keyspace.ConsumerUnsettledByOrdKey(c, tenant, keyspace.BandInStream, largestOrderingKey, 0))
+	b.add(consumerkey.ConsumerUnsettledKey(c, tenant, consumerkey.BandInStream, 0))
+	b.add(consumerkey.ConsumerUnsettledByOrdKey(c, tenant, consumerkey.BandInStream, largestOrderingKey, 0))
 	if put {
 		b.n += unsettledBytes + eventIDBytes
 	}
@@ -120,11 +122,11 @@ func unsettledBound(b *writeBound, c ids.ObjectID, tenant keyspace.Tenant, put b
 // tenant and of the shard, the key of the tenant among the lowest positions,
 // which moves, and the position.
 func queueBound(b *writeBound, st ids.ObjectID, tenant keyspace.Tenant, part int) {
-	b.add(keyspace.StreamTenantStatsKey(st, tenant))
+	b.add(streamkey.StreamTenantStatsKey(st, tenant))
 	b.n += streamStatsBytes
-	b.add(keyspace.StreamShardStatsKey(st), nil)
+	b.add(streamkey.StreamShardStatsKey(st), nil)
 	b.n += streamShardBytes
-	lowest := keyspace.StreamShardMinPosKey(st, 0, keyspace.StreamOwnerTenant)
+	lowest := streamkey.StreamShardMinPosKey(st, 0, streamkey.StreamOwnerTenant)
 	b.add(lowest, nil)
 	b.add(lowest, nil)
 	b.n += part + StreamDeleteBytes
@@ -166,15 +168,15 @@ func (s ConsumerSettle) MaxWrites() (int, error) {
 		return 0, err
 	}
 	c, st := s.Consumer, s.Stream
-	inflight, err := keyspace.ConsumerInflightKey(c, tenant, s.EventID)
+	inflight, err := consumerkey.ConsumerInflightKey(c, tenant, s.EventID)
 	if err != nil {
 		return 0, err
 	}
-	state, err := keyspace.ConsumerStateDueKey(c, tenant, keyspace.BandInStream, keyspace.StateDelivering, 0, 0)
+	state, err := consumerkey.ConsumerStateDueKey(c, tenant, consumerkey.BandInStream, consumerkey.StateDelivering, 0, 0)
 	if err != nil {
 		return 0, err
 	}
-	wait, err := keyspace.ConsumerWaitDueKey(c, 0, tenant)
+	wait, err := consumerkey.ConsumerWaitDueKey(c, 0, tenant)
 	if err != nil {
 		return 0, err
 	}
@@ -188,15 +190,15 @@ func (s ConsumerSettle) MaxWrites() (int, error) {
 	var end writeBound
 	end.add(inflight, nil)
 	end.add(state, nil)
-	end.add(keyspace.ConsumerOrderingKey(c, tenant, keyspace.BandInStream, largestOrderingKey))
+	end.add(consumerkey.ConsumerOrderingKey(c, tenant, consumerkey.BandInStream, largestOrderingKey))
 	unsettledBound(&end, c, tenant, false)
-	end.add(keyspace.ConsumerRedrivePosKey(c, tenant, 0))
-	end.add(keyspace.ConsumerTenantStatsKey(c, tenant))
+	end.add(consumerkey.ConsumerRedrivePosKey(c, tenant, 0))
+	end.add(consumerkey.ConsumerTenantStatsKey(c, tenant))
 	end.n += consumerStatsBytes
-	end.add(keyspace.ConsumerShardMetaKey(c), nil)
+	end.add(consumerkey.ConsumerShardMetaKey(c), nil)
 	end.n += consumerMetaBytes
-	held := keyspace.StreamShardMinPosKey(st, 0, keyspace.StreamOwnerConsumer(c))
-	end.add(keyspace.ConsumerHeldPosKey(c, tenant, keyspace.HeldByOutOfStream, 0))
+	held := streamkey.StreamShardMinPosKey(st, 0, streamkey.StreamOwnerConsumer(c))
+	end.add(consumerkey.ConsumerHeldPosKey(c, tenant, consumerkey.HeldByOutOfStream, 0))
 	end.n += consumerHeldBytes
 	end.add(held, nil)
 	end.add(held, nil)
@@ -204,13 +206,13 @@ func (s ConsumerSettle) MaxWrites() (int, error) {
 	if s.Action == SettleAck {
 		end.n += StreamDeleteBytes
 	} else {
-		end.add(keyspace.ConsumerDLQKey(c, tenant, 0, s.EventID))
+		end.add(consumerkey.ConsumerDLQKey(c, tenant, 0, s.EventID))
 		end.n += maxDeadLetterBytes
-		end.add(keyspace.ConsumerDLQByIDKey(c, tenant, s.EventID))
+		end.add(consumerkey.ConsumerDLQByIDKey(c, tenant, s.EventID))
 		end.n += consumerTimeBytes
-		end.add(keyspace.ConsumerDLQByOrdKey(c, tenant, largestOrderingKey, 0, s.EventID))
-		end.add(keyspace.ConsumerDLQAgeKey(c, 0, tenant))
-		end.add(keyspace.ConsumerHeldPosKey(c, tenant, keyspace.HeldByDLQ, 0))
+		end.add(consumerkey.ConsumerDLQByOrdKey(c, tenant, largestOrderingKey, 0, s.EventID))
+		end.add(consumerkey.ConsumerDLQAgeKey(c, 0, tenant))
+		end.add(consumerkey.ConsumerHeldPosKey(c, tenant, consumerkey.HeldByDLQ, 0))
 		end.n += consumerHeldBytes
 	}
 	queueBound(&end, st, tenant, part)
@@ -238,20 +240,20 @@ func (c StreamCancel) MaxWrites() (int, error) {
 	}
 	st := c.Stream
 	var b writeBound
-	b.add(keyspace.StreamSchedByIDKey(st, tenant, c.EventID))
-	b.add(keyspace.StreamSchedByNameKey(st, tenant, strings.Repeat("n", MaxEventNameBytes)))
-	b.add(keyspace.StreamSchedByTimeKey(st, tenant, 0, 0))
-	b.add(keyspace.StreamSchedBySeqKey(st, tenant, 0))
-	b.add(keyspace.StreamSchedByEmittedAtKey(st, tenant, 0, 0))
-	b.add(keyspace.StreamTenantStatsKey(st, tenant))
+	b.add(streamkey.StreamSchedByIDKey(st, tenant, c.EventID))
+	b.add(streamkey.StreamSchedByNameKey(st, tenant, strings.Repeat("n", MaxEventNameBytes)))
+	b.add(streamkey.StreamSchedByTimeKey(st, tenant, 0, 0))
+	b.add(streamkey.StreamSchedBySeqKey(st, tenant, 0))
+	b.add(streamkey.StreamSchedByEmittedAtKey(st, tenant, 0, 0))
+	b.add(streamkey.StreamTenantStatsKey(st, tenant))
 	b.n += streamStatsBytes
-	b.add(keyspace.StreamShardStatsKey(st), nil)
+	b.add(streamkey.StreamShardStatsKey(st), nil)
 	b.n += streamShardBytes
-	next := keyspace.StreamShardSchedKey(st, 0, 0)
+	next := streamkey.StreamShardSchedKey(st, 0, 0)
 	b.add(next, nil)
 	b.add(next, nil)
 	b.n += part
-	lowest := keyspace.StreamShardMinPosKey(st, 0, keyspace.StreamOwnerTenant)
+	lowest := streamkey.StreamShardMinPosKey(st, 0, streamkey.StreamOwnerTenant)
 	b.add(lowest, nil)
 	b.add(lowest, nil)
 	b.n += part
@@ -275,18 +277,18 @@ func dlqBound(c ids.ObjectID, tenant keyspace.Tenant, items []DeadLetter) (b wri
 		return writeBound{err: err}, 0
 	}
 	for _, it := range items {
-		b.add(keyspace.ConsumerDLQKey(c, tenant, it.DeadLetteredAt, it.EventID))
-		b.add(keyspace.ConsumerDLQByIDKey(c, tenant, it.EventID))
-		b.add(keyspace.ConsumerDLQByOrdKey(c, tenant, largestOrderingKey, it.DeadLetteredAt, it.EventID))
-		b.add(keyspace.ConsumerDLQAgeKey(c, it.DeadLetteredAt, tenant))
-		b.add(keyspace.ConsumerHeldPosKey(c, tenant, keyspace.HeldByDLQ, 0))
+		b.add(consumerkey.ConsumerDLQKey(c, tenant, it.DeadLetteredAt, it.EventID))
+		b.add(consumerkey.ConsumerDLQByIDKey(c, tenant, it.EventID))
+		b.add(consumerkey.ConsumerDLQByOrdKey(c, tenant, largestOrderingKey, it.DeadLetteredAt, it.EventID))
+		b.add(consumerkey.ConsumerDLQAgeKey(c, it.DeadLetteredAt, tenant))
+		b.add(consumerkey.ConsumerHeldPosKey(c, tenant, consumerkey.HeldByDLQ, 0))
 		b.n += consumerHeldBytes
-		b.add(keyspace.ConsumerSeekSkipKey(c, tenant, 0, 0))
+		b.add(consumerkey.ConsumerSeekSkipKey(c, tenant, 0, 0))
 	}
-	b.add(keyspace.ConsumerDLQAgeKey(c, 0, tenant))
-	b.add(keyspace.ConsumerTenantStatsKey(c, tenant))
+	b.add(consumerkey.ConsumerDLQAgeKey(c, 0, tenant))
+	b.add(consumerkey.ConsumerTenantStatsKey(c, tenant))
 	b.n += consumerStatsBytes
-	b.add(keyspace.ConsumerShardMetaKey(c), nil)
+	b.add(consumerkey.ConsumerShardMetaKey(c), nil)
 	b.n += consumerMetaBytes
 	return b, part
 }
@@ -307,13 +309,13 @@ func (r ConsumerRedrive) MaxWrites() (int, error) {
 	tenant := r.Tenant
 	b, part := dlqBound(r.Consumer, tenant, r.Items)
 	for _, it := range r.Items {
-		b.add(keyspace.ConsumerPendingKey(r.Consumer, tenant, keyspace.BandInStream, keyspace.ConsumerQueuePos{}, it.EventID))
+		b.add(consumerkey.ConsumerPendingKey(r.Consumer, tenant, consumerkey.BandInStream, consumerkey.ConsumerQueuePos{}, it.EventID))
 		b.n += maxPendingBytes
 		unsettledBound(&b, r.Consumer, tenant, true)
-		b.add(keyspace.ConsumerHeldPosKey(r.Consumer, tenant, keyspace.HeldByOutOfStream, 0))
+		b.add(consumerkey.ConsumerHeldPosKey(r.Consumer, tenant, consumerkey.HeldByOutOfStream, 0))
 		b.n += consumerHeldBytes
 	}
-	held := keyspace.StreamShardMinPosKey(r.Stream, 0, keyspace.StreamOwnerConsumer(r.Consumer))
+	held := streamkey.StreamShardMinPosKey(r.Stream, 0, streamkey.StreamOwnerConsumer(r.Consumer))
 	for range r.Items {
 		b.add(held, nil)
 	}
@@ -333,7 +335,7 @@ func (r ConsumerRedrive) MaxWrites() (int, error) {
 // positions of the events count as one range each.
 func (d ConsumerDeleteDLQ) MaxWrites() (int, error) {
 	b, part := dlqBound(d.Consumer, d.Tenant, d.Items)
-	held := keyspace.StreamShardMinPosKey(d.Stream, 0, keyspace.StreamOwnerConsumer(d.Consumer))
+	held := streamkey.StreamShardMinPosKey(d.Stream, 0, streamkey.StreamOwnerConsumer(d.Consumer))
 	for range d.Items {
 		b.add(held, nil)
 		b.n += StreamDeleteBytes
@@ -360,21 +362,21 @@ func (s ConsumerSeek) MaxWrites() (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	span, err := keyspace.ConsumerTransientSpan(s.Consumer, tenant)
+	span, err := consumerkey.ConsumerTransientSpan(s.Consumer, tenant)
 	if err != nil {
 		return 0, err
 	}
 	b := writeBound{n: len(span.Start) + len(span.End)}
-	b.add(keyspace.ConsumerTenantStatsKey(s.Consumer, tenant))
+	b.add(consumerkey.ConsumerTenantStatsKey(s.Consumer, tenant))
 	b.n += consumerStatsBytes
-	b.add(keyspace.ConsumerShardMetaKey(s.Consumer), nil)
+	b.add(consumerkey.ConsumerShardMetaKey(s.Consumer), nil)
 	b.n += consumerMetaBytes
-	wait, err := keyspace.ConsumerWaitDueKey(s.Consumer, 0, tenant)
+	wait, err := consumerkey.ConsumerWaitDueKey(s.Consumer, 0, tenant)
 	b.add(wait, err)
 	b.add(wait, nil)
-	b.add(keyspace.ConsumerSeekKey(s.Consumer, tenant))
+	b.add(consumerkey.ConsumerSeekKey(s.Consumer, tenant))
 	var event writeBound
-	event.add(keyspace.ConsumerPendingKey(s.Consumer, tenant, keyspace.BandInStream, keyspace.ConsumerQueuePos{}, [16]byte{}))
+	event.add(consumerkey.ConsumerPendingKey(s.Consumer, tenant, consumerkey.BandInStream, consumerkey.ConsumerQueuePos{}, [16]byte{}))
 	event.n += maxVisibleBytes
 	unsettledBound(&event, s.Consumer, tenant, true)
 	if event.err != nil {
@@ -410,30 +412,30 @@ func (o ConsumerInsertDLQ) MaxWrites() (int, error) {
 	}
 	c, st := o.Consumer, o.Stream
 	b := writeBound{n: len(record)}
-	b.add(keyspace.StreamShardStatsKey(st), nil)
+	b.add(streamkey.StreamShardStatsKey(st), nil)
 	b.n += streamShardBytes
-	b.add(keyspace.ConsumerDLQKey(c, tenant, 0, ev.EventID))
-	b.n += len(keyspace.EncodeConsumerDeadLetter(keyspace.ConsumerDeadLetter{
-		Event:        keyspace.ConsumerEvent{StreamEventRef: keyspace.StreamEventRef{Pos: math.MaxUint64, Size: math.MaxUint32}, Seq: math.MaxUint64, EmittedAt: math.MaxInt64, VisibleAt: math.MaxInt64, OrderingKey: eventOrderingKey(ev)},
+	b.add(consumerkey.ConsumerDLQKey(c, tenant, 0, ev.EventID))
+	b.n += len(consumerkey.EncodeConsumerDeadLetter(consumerkey.ConsumerDeadLetter{
+		Event:        consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Pos: math.MaxUint64, Size: math.MaxUint32}, Seq: math.MaxUint64, EmittedAt: math.MaxInt64, VisibleAt: math.MaxInt64, OrderingKey: eventOrderingKey(ev)},
 		Reason:       o.Reason,
 		LastError:    o.LastError,
 		DeliverCount: o.DeliverCount, DeferCount: o.DeferCount, RedriveCount: o.RedriveCount,
 	}))
-	b.add(keyspace.ConsumerDLQByIDKey(c, tenant, ev.EventID))
+	b.add(consumerkey.ConsumerDLQByIDKey(c, tenant, ev.EventID))
 	b.n += consumerTimeBytes
 	if key, ok := eventOrderingKey(ev).Get(); ok {
-		b.add(keyspace.ConsumerDLQByOrdKey(c, tenant, key, 0, ev.EventID))
+		b.add(consumerkey.ConsumerDLQByOrdKey(c, tenant, key, 0, ev.EventID))
 	}
-	b.add(keyspace.ConsumerDLQAgeKey(c, 0, tenant))
-	b.add(keyspace.ConsumerHeldPosKey(c, tenant, keyspace.HeldByDLQ, 0))
+	b.add(consumerkey.ConsumerDLQAgeKey(c, 0, tenant))
+	b.add(consumerkey.ConsumerHeldPosKey(c, tenant, consumerkey.HeldByDLQ, 0))
 	b.n += consumerHeldBytes
-	held := keyspace.StreamShardMinPosKey(st, 0, keyspace.StreamOwnerConsumer(c))
+	held := streamkey.StreamShardMinPosKey(st, 0, streamkey.StreamOwnerConsumer(c))
 	b.add(held, nil)
 	b.add(held, nil)
 	b.n += part
-	b.add(keyspace.ConsumerTenantStatsKey(c, tenant))
+	b.add(consumerkey.ConsumerTenantStatsKey(c, tenant))
 	b.n += consumerStatsBytes
-	b.add(keyspace.ConsumerShardMetaKey(c), nil)
+	b.add(consumerkey.ConsumerShardMetaKey(c), nil)
 	b.n += consumerMetaBytes
 	return b.n, b.err
 }

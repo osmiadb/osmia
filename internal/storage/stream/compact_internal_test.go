@@ -8,58 +8,50 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
-// ioHookFS calls hook with the path of each Open and Create, of each ReadAt
-// of the files that it opens for reading, of each WriteAt and Sync of the
-// files that it creates, and with the old path of each Rename.
-type ioHookFS struct {
-	vfs.FS
-	hook func(op, path string)
-}
-
-func (h ioHookFS) Open(name string) (vfs.File, error) {
-	h.hook("open", name)
-	f, err := h.FS.Open(name)
-	if err != nil {
-		return nil, err
+// ioHookFS returns a vfs.FS on fsys that calls hook with the path of each
+// Open and Create, of each ReadAt of the files that it opens for reading, of
+// each WriteAt and Sync of the files that it creates, and with the old path
+// of each Rename.
+func ioHookFS(fsys vfs.FS, hook func(op, path string)) vfs.FS {
+	return &vfstest.HookFS{
+		Base: fsys,
+		OnOpen: func(base vfs.FS, name string) (vfs.File, error) {
+			hook("open", name)
+			f, err := base.Open(name)
+			if err != nil {
+				return nil, err
+			}
+			return &vfstest.HookFile{Base: f, OnReadAt: func(base vfs.File, p []byte, off int64) (int, error) {
+				hook("read", name)
+				return base.ReadAt(p, off)
+			}}, nil
+		},
+		OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
+			hook("create", name)
+			f, err := base.Create(name)
+			if err != nil {
+				return nil, err
+			}
+			return &vfstest.HookFile{
+				Base: f,
+				OnWriteAt: func(base vfs.File, p []byte, off int64) (int, error) {
+					hook("write", name)
+					return base.WriteAt(p, off)
+				},
+				OnSync: func(base vfs.File) error {
+					hook("sync", name)
+					return base.Sync()
+				},
+			}, nil
+		},
+		OnRename: func(base vfs.FS, oldname, newname string) error {
+			hook("rename", oldname)
+			return base.Rename(oldname, newname)
+		},
 	}
-	return ioHookFile{File: f, path: name, hook: h.hook}, nil
-}
-
-func (h ioHookFS) Create(name string) (vfs.File, error) {
-	h.hook("create", name)
-	f, err := h.FS.Create(name)
-	if err != nil {
-		return nil, err
-	}
-	return ioHookFile{File: f, path: name, hook: h.hook}, nil
-}
-
-func (h ioHookFS) Rename(oldname, newname string) error {
-	h.hook("rename", oldname)
-	return h.FS.Rename(oldname, newname)
-}
-
-type ioHookFile struct {
-	vfs.File
-	path string
-	hook func(op, path string)
-}
-
-func (f ioHookFile) ReadAt(p []byte, off int64) (int, error) {
-	f.hook("read", f.path)
-	return f.File.ReadAt(p, off)
-}
-
-func (f ioHookFile) WriteAt(p []byte, off int64) (int, error) {
-	f.hook("write", f.path)
-	return f.File.WriteAt(p, off)
-}
-
-func (f ioHookFile) Sync() error {
-	f.hook("sync", f.path)
-	return f.File.Sync()
 }
 
 // compactable returns a Store on fsys with a stream whose first segment of
@@ -95,7 +87,7 @@ func TestACompactionHoldsNoLockDuringItsReadsAndWrites(t *testing.T) {
 	var s *Store
 	checking := false
 	seen := map[string]bool{}
-	fsys := ioHookFS{FS: vfs.NewMem(), hook: func(op, path string) {
+	fsys := ioHookFS(vfs.NewMem(), func(op, path string) {
 		if !checking {
 			return
 		}
@@ -114,7 +106,7 @@ func TestACompactionHoldsNoLockDuringItsReadsAndWrites(t *testing.T) {
 				t.Errorf("the compaction does not hold the lock of the Store in a %s of %s", op, path)
 			}
 		}
-	}}
+	})
 	s = compactable(t, fsys)
 	checking = true
 	if err := s.Reclaim(4, 5); err != nil {
@@ -141,7 +133,7 @@ func TestACompactionHoldsNoLockDuringItsReadsAndWrites(t *testing.T) {
 func TestAReadOfAFileThatReclaimRemovesReadsItsBytes(t *testing.T) {
 	var s *Store
 	reclaimed := false
-	fsys := ioHookFS{FS: vfs.NewMem(), hook: func(op, path string) {
+	fsys := ioHookFS(vfs.NewMem(), func(op, path string) {
 		if reclaimed || op != "read" || !strings.HasSuffix(path, segmentName(0, 0)) {
 			return
 		}
@@ -154,7 +146,7 @@ func TestAReadOfAFileThatReclaimRemovesReadsItsBytes(t *testing.T) {
 		if _, err := s.fs.Stat(path); err == nil {
 			t.Errorf("Reclaim did not remove %s", path)
 		}
-	}}
+	})
 	s = compactable(t, fsys)
 	if got, err := s.ReadPosition(1, 1<<62, 8); err != nil || string(got) != "08" {
 		t.Errorf("ReadPosition = %q, %v, want 08", got, err)
@@ -179,7 +171,7 @@ func TestADropAndAnAppendDuringACompactionKeepTheNewStream(t *testing.T) {
 	reclaiming, done := false, false
 	mem := vfs.NewMem()
 	var appended []string
-	fsys := ioHookFS{FS: mem, hook: func(op, path string) {
+	fsys := ioHookFS(mem, func(op, path string) {
 		if !reclaiming || done || !strings.Contains(path, "00000000000000000001") {
 			return
 		}
@@ -199,7 +191,7 @@ func TestADropAndAnAppendDuringACompactionKeepTheNewStream(t *testing.T) {
 		if err := s.Append(1, 0, evs); err != nil {
 			t.Fatalf("Append: %v", err)
 		}
-	}}
+	})
 	s = compactable(t, fsys)
 	reclaiming = true
 	if err := s.Reclaim(4, 5); err != nil {

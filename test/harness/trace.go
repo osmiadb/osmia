@@ -15,6 +15,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // A child process traces the writes, the truncates, and the syncs of the WAL
@@ -180,125 +181,116 @@ func (t *tracer) failed() error {
 	return t.err
 }
 
-// traceDisk is a disk that passes each operation to another disk, and traces
-// the operations on the WAL segments.
-type traceDisk struct {
-	vfs.FS
-	t *tracer
-}
-
-func (d traceDisk) wrap(name string, f vfs.File, err error) (vfs.File, error) {
-	if err != nil {
-		return nil, err
-	}
-	if checkpointFile(name) {
-		return &checkpointFileOps{File: f, t: d.t, path: name}, nil
-	}
-	seg, ok := segmentName(name)
-	if !ok {
-		return f, nil
-	}
-	return &traceFile{File: f, t: d.t, name: seg}, nil
-}
-
-func (d traceDisk) Create(name string) (vfs.File, error) {
-	if checkpointFile(name) {
-		d.t.beforeCheckpointOp(name)
-	}
-	f, err := d.FS.Create(name)
-	return d.wrap(name, f, err)
-}
-
-func (d traceDisk) Rename(oldname, newname string) error {
-	if checkpointFile(oldname) {
-		d.t.beforeCheckpointOp(oldname)
-	}
-	return d.FS.Rename(oldname, newname)
-}
-
-// Remove removes the file at name. Only a checkpoint, or a start after a
-// checkpoint that a crash stopped, removes a WAL segment.
-func (d traceDisk) Remove(name string) error {
-	if strings.HasSuffix(name, walSuffix) {
-		d.t.beforeCheckpointOp(name)
-	}
-	return d.FS.Remove(name)
-}
-
-func (d traceDisk) Open(name string) (vfs.File, error) {
-	f, err := d.FS.Open(name)
-	return d.wrap(name, f, err)
-}
-
-func (d traceDisk) OpenReadWrite(name string) (vfs.File, error) {
-	f, err := d.FS.OpenReadWrite(name)
-	return d.wrap(name, f, err)
-}
-
-// traceFile is an open WAL segment of a traceDisk.
-type traceFile struct {
-	vfs.File
-	t    *tracer
-	name string
-}
-
-func (f *traceFile) WriteAt(p []byte, off int64) (int, error) {
-	n, err := f.File.WriteAt(p, off)
-	if err == nil {
-		l := traceLine{Op: traceWrite, File: f.name, Off: off, Len: int64(n)}
-		if l.frame() {
-			// A write after the header of the segment is one whole frame.
-			if first, count, herr := commitlog.FrameFirstLSN(p); herr == nil {
-				l.First, l.Entries = uint64(first), count
-			}
+// newTraceDisk returns a disk that passes each operation to fsys, and traces
+// to t the operations on the WAL segments.
+func newTraceDisk(fsys vfs.FS, t *tracer) vfs.FS {
+	wrap := func(name string, f vfs.File, err error) (vfs.File, error) {
+		if err != nil {
+			return nil, err
 		}
-		f.t.line(l)
+		if checkpointFile(name) {
+			return checkpointFileOps(f, t, name), nil
+		}
+		seg, ok := segmentName(name)
+		if !ok {
+			return f, nil
+		}
+		return traceFile(f, t, seg), nil
 	}
-	return n, err
-}
-
-func (f *traceFile) Write(p []byte) (int, error) {
-	return 0, &fs.PathError{Op: "write", Path: f.name, Err: errors.New("the trace of the disk takes only writes at an offset to a WAL segment")}
-}
-
-func (f *traceFile) Truncate(size int64) error {
-	err := f.File.Truncate(size)
-	if err == nil {
-		f.t.line(traceLine{Op: traceTruncate, File: f.name, Off: size})
+	return &vfstest.HookFS{
+		Base: fsys,
+		OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
+			if checkpointFile(name) {
+				t.beforeCheckpointOp(name)
+			}
+			f, err := base.Create(name)
+			return wrap(name, f, err)
+		},
+		OnRename: func(base vfs.FS, oldname, newname string) error {
+			if checkpointFile(oldname) {
+				t.beforeCheckpointOp(oldname)
+			}
+			return base.Rename(oldname, newname)
+		},
+		// Only a checkpoint, or a start after a checkpoint that a crash
+		// stopped, removes a WAL segment.
+		OnRemove: func(base vfs.FS, name string) error {
+			if strings.HasSuffix(name, walSuffix) {
+				t.beforeCheckpointOp(name)
+			}
+			return base.Remove(name)
+		},
+		OnOpen: func(base vfs.FS, name string) (vfs.File, error) {
+			f, err := base.Open(name)
+			return wrap(name, f, err)
+		},
+		OnOpenReadWrite: func(base vfs.FS, name string) (vfs.File, error) {
+			f, err := base.OpenReadWrite(name)
+			return wrap(name, f, err)
+		},
 	}
-	return err
 }
 
-func (f *traceFile) Sync() error {
-	f.t.beforeSync(f.name)
-	err := f.File.Sync()
-	if err == nil {
-		f.t.line(traceLine{Op: traceSync, File: f.name})
+// traceFile returns f, an open WAL segment of the disk of newTraceDisk, whose
+// writes at an offset, truncates, and syncs it traces to t under the name
+// seg. Its Write fails, because the WAL writes a segment only at an offset.
+func traceFile(f vfs.File, t *tracer, seg string) vfs.File {
+	return &vfstest.HookFile{
+		Base: f,
+		OnWriteAt: func(base vfs.File, p []byte, off int64) (int, error) {
+			n, err := base.WriteAt(p, off)
+			if err == nil {
+				l := traceLine{Op: traceWrite, File: seg, Off: off, Len: int64(n)}
+				if l.frame() {
+					// A write after the header of the segment is one whole frame.
+					if first, count, herr := commitlog.FrameFirstLSN(p); herr == nil {
+						l.First, l.Entries = uint64(first), count
+					}
+				}
+				t.line(l)
+			}
+			return n, err
+		},
+		OnWrite: func(vfs.File, []byte) (int, error) {
+			return 0, &fs.PathError{Op: "write", Path: seg, Err: errors.New("the trace of the disk takes only writes at an offset to a WAL segment")}
+		},
+		OnTruncate: func(base vfs.File, size int64) error {
+			err := base.Truncate(size)
+			if err == nil {
+				t.line(traceLine{Op: traceTruncate, File: seg, Off: size})
+			}
+			return err
+		},
+		OnSync: func(base vfs.File) error {
+			t.beforeSync(seg)
+			err := base.Sync()
+			if err == nil {
+				t.line(traceLine{Op: traceSync, File: seg})
+			}
+			return err
+		},
 	}
-	return err
 }
 
-// checkpointFileOps is an open file of checkpointFiles on a traceDisk. Its
-// writes and its syncs are operations of a checkpoint.
-type checkpointFileOps struct {
-	vfs.File
-	t    *tracer
-	path string
-}
-
-func (f *checkpointFileOps) WriteAt(p []byte, off int64) (int, error) {
-	f.t.beforeCheckpointOp(f.path)
-	return f.File.WriteAt(p, off)
-}
-
-func (f *checkpointFileOps) Write(p []byte) (int, error) {
-	f.t.beforeCheckpointOp(f.path)
-	return f.File.Write(p)
-}
-
-func (f *checkpointFileOps) Sync() error {
-	f.t.beforeCheckpointOp(f.path)
-	return f.File.Sync()
+// checkpointFileOps returns f, an open file of checkpointFiles at path on the
+// disk of newTraceDisk. Its writes and its syncs are operations of a
+// checkpoint.
+func checkpointFileOps(f vfs.File, t *tracer, path string) vfs.File {
+	return &vfstest.HookFile{
+		Base: f,
+		OnWriteAt: func(base vfs.File, p []byte, off int64) (int, error) {
+			t.beforeCheckpointOp(path)
+			return base.WriteAt(p, off)
+		},
+		OnWrite: func(base vfs.File, p []byte) (int, error) {
+			t.beforeCheckpointOp(path)
+			return base.Write(p)
+		},
+		OnSync: func(base vfs.File) error {
+			t.beforeCheckpointOp(path)
+			return base.Sync()
+		},
+	}
 }
 
 // readTrace reads the trace in the file at path. A kill can end the trace in

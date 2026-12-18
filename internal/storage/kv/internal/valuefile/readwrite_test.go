@@ -238,7 +238,7 @@ func TestCreateRefusesBadOptions(t *testing.T) {
 	} {
 		o := options(tc.chunk)
 		o.SyncInterval = tc.sync
-		fsys := newFaultFS()
+		fsys := newFaultFS(vfs.NewMem())
 		if _, err := Create(disk.New(fsys, nil), "v.tmp", o); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("Create with the chunk size %d and the sync interval %d = %v, want an error about the %s", tc.chunk, tc.sync, err, tc.want)
 		}
@@ -249,7 +249,7 @@ func TestCreateRefusesBadOptions(t *testing.T) {
 }
 
 func TestTheWriterSyncsEverySyncIntervalBytesAndAtTheEnd(t *testing.T) {
-	fsys := newFaultFS()
+	fsys := newFaultFS(vfs.NewMem())
 	o := options(8)
 	o.SyncInterval = 10
 	vals := randomValues(rand.New(rand.NewPCG(7, 8)), 3, 23, 5)
@@ -283,7 +283,7 @@ func TestTheWriterSyncsEverySyncIntervalBytesAndAtTheEnd(t *testing.T) {
 }
 
 func TestFinishOfAFileWithNoValueFails(t *testing.T) {
-	fsys := newFaultFS()
+	fsys := newFaultFS(vfs.NewMem())
 	w, err := Create(disk.New(fsys, nil), "v.tmp", options(8))
 	if err != nil {
 		t.Fatal(err)
@@ -347,11 +347,11 @@ func TestEachFailureOfTheDiskFailsTheWriter(t *testing.T) {
 	vals := randomValues(rand.New(rand.NewPCG(9, 10)), 2, 20)
 	o := options(8)
 	o.SyncInterval = 16
-	probe := newFaultFS()
+	probe := newFaultFS(vfs.NewMem())
 	writeValues(t, probe, "v.tmp", o, vals)
 	for _, op := range []string{"create", "write", "sync", "close"} {
 		for at := 1; at <= probe.counts[op]; at++ {
-			fsys := newFaultFS()
+			fsys := newFaultFS(vfs.NewMem())
 			fsys.failOp, fsys.failAt = op, at
 			d := disk.New(fsys, nil)
 			err := func() error {
@@ -460,13 +460,14 @@ func TestEachFailureOfAReadIsCorruptedData(t *testing.T) {
 		_, err = Copy(d, r, []uint32{1}, "c.tmp", 4, 1<<20)
 		return err
 	}
-	probe := &faultFS{FS: memWith(t, "v", file), counts: map[string]int{}}
+	probe := newFaultFS(memWith(t, "v", file))
 	if err := run(probe); err != nil {
 		t.Fatal(err)
 	}
 	for _, op := range []string{"open", "read"} {
 		for at := 1; at <= probe.counts[op]; at++ {
-			fsys := &faultFS{FS: memWith(t, "v", file), counts: map[string]int{}, failOp: op, failAt: at}
+			fsys := newFaultFS(memWith(t, "v", file))
+			fsys.failOp, fsys.failAt = op, at
 			err := run(fsys)
 			if !errors.Is(err, diskerr.ErrDataCorrupted) {
 				t.Errorf("a failure of the %s %d gives %v, want corrupted data", op, at, err)
@@ -477,7 +478,8 @@ func TestEachFailureOfAReadIsCorruptedData(t *testing.T) {
 
 func TestReaderCloseFailureIsCorruptedData(t *testing.T) {
 	w := writeValues(t, vfs.NewMem(), "v.tmp", options(8), []testValue{{key: []byte("k"), value: []byte("v")}})
-	fsys := &faultFS{FS: w.fsys, counts: map[string]int{}, failOp: "close", failAt: 1}
+	fsys := newFaultFS(w.fsys)
+	fsys.failOp, fsys.failAt = "close", 1
 	d := disk.New(fsys, nil)
 	r, err := Open(d, w.path, w.res.TailChecksum)
 	if err != nil {

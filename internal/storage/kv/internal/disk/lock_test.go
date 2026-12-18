@@ -7,26 +7,31 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // lockFS is a vfs.FS that fails a lock or the release of a lock on demand,
 // and counts the locks that reach it.
 type lockFS struct {
-	vfs.FS
+	vfstest.HookFS
 	failLock, failRelease bool
 	locks                 int
 }
 
-func (f *lockFS) Lock(name string) (io.Closer, error) {
-	f.locks++
-	if f.failLock {
-		return nil, errDisk
-	}
-	c, err := f.FS.Lock(name)
-	if err != nil {
-		return nil, err
-	}
-	return &failingRelease{Closer: c, fs: f}, nil
+func newLockFS(fsys vfs.FS) *lockFS {
+	f := &lockFS{}
+	f.HookFS = vfstest.HookFS{Base: fsys, OnLock: func(base vfs.FS, name string) (io.Closer, error) {
+		f.locks++
+		if f.failLock {
+			return nil, errDisk
+		}
+		c, err := base.Lock(name)
+		if err != nil {
+			return nil, err
+		}
+		return &failingRelease{Closer: c, fs: f}, nil
+	}}
+	return f
 }
 
 // failingRelease releases the lock, and then fails when its FS says so.
@@ -122,7 +127,7 @@ func TestAFailedLockBreaksTheFSWithItsMark(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			f := &lockFS{FS: vfs.NewMem()}
+			f := newLockFS(vfs.NewMem())
 			b := &broken{}
 			d := New(f, b.on)
 			err := c.run(f, d)
@@ -138,7 +143,7 @@ func TestAFailedLockBreaksTheFSWithItsMark(t *testing.T) {
 
 func TestABrokenFSRefusesALockAndStillReleasesOne(t *testing.T) {
 	mem := vfs.NewMem()
-	f := &lockFS{FS: mem}
+	f := newLockFS(mem)
 	d := New(f, nil)
 	l, err := d.Lock("lock")
 	if err != nil {

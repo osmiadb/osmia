@@ -16,48 +16,52 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // slowSyncFS is an FS whose files under dir run onSync, when it is not nil,
 // before each File.Sync. While onSync is set, it counts in heldCreates the
 // files that it creates outside dir.
 type slowSyncFS struct {
-	vfs.FS
+	vfstest.HookFS
 	dir         string
 	onSync      atomic.Pointer[func()]
 	heldCreates atomic.Int32
 }
 
-func (f *slowSyncFS) Create(name string) (vfs.File, error) {
-	if f.onSync.Load() != nil && !strings.HasPrefix(filepath.ToSlash(name), f.dir+"/") {
-		f.heldCreates.Add(1)
+func newSlowSyncFS(dir string) *slowSyncFS {
+	f := &slowSyncFS{dir: dir}
+	f.HookFS = vfstest.HookFS{
+		Base: vfs.NewMem(),
+		OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
+			if f.onSync.Load() != nil && !f.inDir(name) {
+				f.heldCreates.Add(1)
+			}
+			file, err := base.Create(name)
+			return f.wrap(name, file, err)
+		},
+		OnOpenReadWrite: func(base vfs.FS, name string) (vfs.File, error) {
+			file, err := base.OpenReadWrite(name)
+			return f.wrap(name, file, err)
+		},
 	}
-	file, err := f.FS.Create(name)
-	return f.wrap(name, file), err
+	return f
 }
 
-func (f *slowSyncFS) OpenReadWrite(name string) (vfs.File, error) {
-	file, err := f.FS.OpenReadWrite(name)
-	return f.wrap(name, file), err
+func (f *slowSyncFS) inDir(name string) bool {
+	return strings.HasPrefix(filepath.ToSlash(name), f.dir+"/")
 }
 
-func (f *slowSyncFS) wrap(name string, file vfs.File) vfs.File {
-	if file == nil || !strings.HasPrefix(filepath.ToSlash(name), f.dir+"/") {
-		return file
+func (f *slowSyncFS) wrap(name string, file vfs.File, err error) (vfs.File, error) {
+	if err != nil || !f.inDir(name) {
+		return file, err
 	}
-	return slowSyncFile{File: file, fs: f}
-}
-
-type slowSyncFile struct {
-	vfs.File
-	fs *slowSyncFS
-}
-
-func (w slowSyncFile) Sync() error {
-	if h := w.fs.onSync.Load(); h != nil {
-		(*h)()
-	}
-	return w.File.Sync()
+	return &vfstest.HookFile{Base: file, OnSync: func(base vfs.File) error {
+		if h := f.onSync.Load(); h != nil {
+			(*h)()
+		}
+		return base.Sync()
+	}}, nil
 }
 
 // slowCheckpoint is a node whose KV Store of the Global Shard holds each
@@ -78,7 +82,7 @@ type slowCheckpoint struct {
 // 2 of the Global Shard, and no hold.
 func openSlowCheckpoint(t *testing.T) *slowCheckpoint {
 	t.Helper()
-	fsys := &slowSyncFS{FS: vfs.NewMem(), dir: filepath.ToSlash(filepath.Join(ShardDir("data", shardmap.GlobalID), "kv"))}
+	fsys := newSlowSyncFS(filepath.ToSlash(filepath.Join(ShardDir("data", shardmap.GlobalID), "kv")))
 	h, _, _ := testHalter()
 	n, err := Open(withExecutor(t, Options{FS: fsys, Dir: "data", Clock: clock.NewVirtual(clock.Real{}), Stop: h.Stop}))
 	if err != nil {

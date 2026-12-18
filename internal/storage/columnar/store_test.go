@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/storage/filepool"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 const testDir = "shard/columnar"
@@ -65,8 +66,64 @@ func (h *halts) counts() (int, int) {
 // the operation and the path: create, write, sync, rename, remove, and
 // syncdir.
 type faultFS struct {
-	vfs.FS
+	vfstest.HookFS
 	fail func(op, path string) error
+}
+
+func newFaultFS() *faultFS {
+	f := &faultFS{}
+	f.HookFS = vfstest.HookFS{
+		Base: vfs.NewMem(),
+		OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
+			if err := f.check("create", name); err != nil {
+				return nil, err
+			}
+			file, err := base.Create(name)
+			if err != nil {
+				return nil, err
+			}
+			return &vfstest.HookFile{
+				Base: file,
+				OnWrite: func(base vfs.File, p []byte) (int, error) {
+					if err := f.check("write", name); err != nil {
+						return 0, err
+					}
+					return base.Write(p)
+				},
+				OnSync: func(base vfs.File) error {
+					if err := f.check("sync", name); err != nil {
+						return err
+					}
+					return base.Sync()
+				},
+			}, nil
+		},
+		OnRename: func(base vfs.FS, oldname, newname string) error {
+			if err := f.check("rename", newname); err != nil {
+				return err
+			}
+			return base.Rename(oldname, newname)
+		},
+		OnRemove: func(base vfs.FS, name string) error {
+			if err := f.check("remove", name); err != nil {
+				return err
+			}
+			return base.Remove(name)
+		},
+		OnOpenDir: func(base vfs.FS, name string) (vfs.Dir, error) {
+			d, err := base.OpenDir(name)
+			if err != nil {
+				return nil, err
+			}
+			return &vfstest.HookDir{Base: d, OnSync: func(base vfs.Dir) error {
+				if err := f.check("syncdir", name); err != nil {
+					return err
+				}
+				return base.Sync()
+			}}, nil
+		},
+	}
+	return f
 }
 
 func (f *faultFS) check(op, path string) error {
@@ -74,72 +131,6 @@ func (f *faultFS) check(op, path string) error {
 		return nil
 	}
 	return f.fail(op, path)
-}
-
-func (f *faultFS) Create(name string) (vfs.File, error) {
-	if err := f.check("create", name); err != nil {
-		return nil, err
-	}
-	file, err := f.FS.Create(name)
-	if err != nil {
-		return nil, err
-	}
-	return &faultFile{File: file, fs: f, name: name}, nil
-}
-
-func (f *faultFS) Rename(oldname, newname string) error {
-	if err := f.check("rename", newname); err != nil {
-		return err
-	}
-	return f.FS.Rename(oldname, newname)
-}
-
-func (f *faultFS) Remove(name string) error {
-	if err := f.check("remove", name); err != nil {
-		return err
-	}
-	return f.FS.Remove(name)
-}
-
-func (f *faultFS) OpenDir(name string) (vfs.Dir, error) {
-	d, err := f.FS.OpenDir(name)
-	if err != nil {
-		return nil, err
-	}
-	return &faultDir{Dir: d, fs: f, name: name}, nil
-}
-
-type faultFile struct {
-	vfs.File
-	fs   *faultFS
-	name string
-}
-
-func (f *faultFile) Write(p []byte) (int, error) {
-	if err := f.fs.check("write", f.name); err != nil {
-		return 0, err
-	}
-	return f.File.Write(p)
-}
-
-func (f *faultFile) Sync() error {
-	if err := f.fs.check("sync", f.name); err != nil {
-		return err
-	}
-	return f.File.Sync()
-}
-
-type faultDir struct {
-	vfs.Dir
-	fs   *faultFS
-	name string
-}
-
-func (d *faultDir) Sync() error {
-	if err := d.fs.check("syncdir", d.name); err != nil {
-		return err
-	}
-	return d.Dir.Sync()
 }
 
 // openStore opens a Store in testDir of fsys, and closes it at the end of
@@ -1012,7 +1003,7 @@ func TestAFailedWriteStopsTheStore(t *testing.T) {
 	for _, op := range []string{"create", "write", "sync", "rename", "syncdir", "stall"} {
 		t.Run(op, func(t *testing.T) {
 			calls := 0
-			disk := &faultFS{FS: vfs.NewMem()}
+			disk := newFaultFS()
 			var h halts
 			s := openStore(t, disk, nil, h.options())
 			disk.fail = func(o, path string) error {
@@ -1040,7 +1031,7 @@ func TestAFailedWriteStopsTheStore(t *testing.T) {
 		})
 	}
 	t.Run("remove", func(t *testing.T) {
-		disk := &faultFS{FS: vfs.NewMem()}
+		disk := newFaultFS()
 		var h halts
 		s := openStore(t, disk, nil, h.options())
 		old := seal(t, s, 10, allColumns, rows)
@@ -1358,29 +1349,26 @@ func TestManySmallTenantsSplitNearTheTarget(t *testing.T) {
 // closeFailFS is a vfs.FS whose files that Open opened fail to close while
 // fail is true.
 type closeFailFS struct {
-	vfs.FS
+	vfstest.HookFS
 	fail bool
 }
 
-func (c *closeFailFS) Open(name string) (vfs.File, error) {
-	f, err := c.FS.Open(name)
-	if err != nil {
-		return nil, err
-	}
-	return &closeFailFile{File: f, fs: c}, nil
-}
-
-type closeFailFile struct {
-	vfs.File
-	fs *closeFailFS
-}
-
-func (f *closeFailFile) Close() error {
-	err := f.File.Close()
-	if f.fs.fail {
-		return fmt.Errorf("the test fails the close: %w", syscall.EIO)
-	}
-	return err
+func newCloseFailFS() *closeFailFS {
+	c := &closeFailFS{}
+	c.HookFS = vfstest.HookFS{Base: vfs.NewMem(), OnOpen: func(base vfs.FS, name string) (vfs.File, error) {
+		f, err := base.Open(name)
+		if err != nil {
+			return nil, err
+		}
+		return &vfstest.HookFile{Base: f, OnClose: func(base vfs.File) error {
+			err := base.Close()
+			if c.fail {
+				return fmt.Errorf("the test fails the close: %w", syscall.EIO)
+			}
+			return err
+		}}, nil
+	}}
+	return c
 }
 
 // TestAFailedCloseForAnotherStoreReachesOnCorrupt puts two Stores on a pool
@@ -1389,7 +1377,7 @@ func (f *closeFailFile) Close() error {
 // the first Store reports the error to OnCorrupt.
 func TestAFailedCloseForAnotherStoreReachesOnCorrupt(t *testing.T) {
 	pool := filepool.New(1)
-	failing := &closeFailFS{FS: vfs.NewMem()}
+	failing := newCloseFailFS()
 	var corrupt []error
 	a := openStore(t, failing, nil, Options{Files: pool, Cache: NewChunkCache(0), OnCorrupt: func(err error) { corrupt = append(corrupt, err) }})
 	b := openStore(t, vfs.NewMem(), nil, Options{Files: pool, Cache: NewChunkCache(0)})

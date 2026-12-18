@@ -21,7 +21,7 @@ import (
 // names, the lock file, and an empty temporary area, or none (SE-5).
 func TestTheEngineWithMovedMemtablesMatchesTheModelAfterAStop(t *testing.T) {
 	for _, seed := range stopSeeds[:3] {
-		fsys := &moves{FS: vfs.NewMem()}
+		fsys := newMoves(vfs.NewMem())
 		if err := kvtest.Run(openStore(pinnedModelFixed(0)), fsys, modelOptions(seed, stopOps)); err != nil {
 			t.Fatal(err)
 		}

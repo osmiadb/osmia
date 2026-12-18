@@ -9,33 +9,30 @@ import (
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
-// keepDisk is the disk of a server process. It passes each call to FS, but
-// before it removes a segment of the WAL in the directory wal, it keeps the
-// segment with keep. The WAL removes the segments whose entries are all in
-// the snapshot of a checkpoint, and the harness reads the commit order from
-// the first entry on, so it reads the kept segments too.
+// newKeepDisk returns the disk of a server process. It passes each call to
+// fsys, but before it removes a segment of the WAL in the directory wal, it
+// keeps the segment with keep. The WAL removes the segments whose entries are
+// all in the snapshot of a checkpoint, and the harness reads the commit order
+// from the first entry on, so it reads the kept segments too.
 //
-// keep does not go through FS. So a fault of FS does not fail it, and a disk
-// that records each write does not record it: a crash of that disk does not
-// lose the commit order.
-type keepDisk struct {
-	vfs.FS
-	wal  string
-	keep func(name string) error
-}
-
-func (d keepDisk) Remove(name string) error {
-	if filepath.Dir(name) == filepath.Clean(d.wal) && strings.HasSuffix(name, walSuffix) {
-		if err := d.keep(name); err != nil {
-			return fmt.Errorf("keep the WAL segment %s before its removal: %w", name, err)
+// keep does not go through fsys. So a fault of fsys does not fail it, and a
+// disk that records each write does not record it: a crash of that disk does
+// not lose the commit order.
+func newKeepDisk(fsys vfs.FS, wal string, keep func(name string) error) vfs.FS {
+	return &vfstest.HookFS{Base: fsys, OnRemove: func(base vfs.FS, name string) error {
+		if filepath.Dir(name) == filepath.Clean(wal) && strings.HasSuffix(name, walSuffix) {
+			if err := keep(name); err != nil {
+				return fmt.Errorf("keep the WAL segment %s before its removal: %w", name, err)
+			}
 		}
-	}
-	return d.FS.Remove(name)
+		return base.Remove(name)
+	}}
 }
 
-// linkInto returns the keep of a keepDisk on the disk of the operating
+// linkInto returns the keep of newKeepDisk on the disk of the operating
 // system: a second name of the segment in the directory dir. A segment that
 // has that second name already is kept: a process that a kill ended after
 // the keep and before the removal left it, and the start after it removes
@@ -59,7 +56,7 @@ func linkInto(dir string) func(name string) error {
 	}
 }
 
-// copyInto returns the keep of a keepDisk on the disk from: a copy of the
+// copyInto returns the keep of newKeepDisk on the disk from: a copy of the
 // segment, in the directory dir on the disk of the operating system.
 func copyInto(from vfs.FS, dir string) func(name string) error {
 	return func(name string) error {

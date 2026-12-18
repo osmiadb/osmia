@@ -31,21 +31,34 @@ import (
 	"github.com/osmiadb/osmia/internal/process/config"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // syncGateFS wraps a vfs.FS and optionally pauses Sync() calls on WAL files
 // until released. Tests use it to deterministically pause a committing RPC
 // while it holds an idempotency key or waits for Journal commit durability.
 type syncGateFS struct {
-	vfs.FS
+	vfstest.HookFS
 	mu      sync.Mutex
 	armed   bool
 	entered chan struct{}
 	release chan struct{}
 }
 
-func newSyncGateFS(base vfs.FS) *syncGateFS {
-	return &syncGateFS{FS: base}
+func newSyncGateFS(fsys vfs.FS) *syncGateFS {
+	g := &syncGateFS{}
+	g.HookFS = vfstest.HookFS{
+		Base: fsys,
+		OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
+			f, err := base.Create(name)
+			return g.wrap(name, f, err)
+		},
+		OnOpenReadWrite: func(base vfs.FS, name string) (vfs.File, error) {
+			f, err := base.OpenReadWrite(name)
+			return g.wrap(name, f, err)
+		},
+	}
+	return g
 }
 
 // arm arms the gate so the next WAL Sync blocks until release is closed.
@@ -71,39 +84,20 @@ func (g *syncGateFS) takeGate() (chan struct{}, chan struct{}, bool) {
 	return g.entered, g.release, true
 }
 
-func (g *syncGateFS) Create(name string) (vfs.File, error) {
-	f, err := g.FS.Create(name)
+func (g *syncGateFS) wrap(name string, f vfs.File, err error) (vfs.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	if strings.Contains(name, ".wal") {
-		return &syncGateFile{File: f, gate: g}, nil
+	if !strings.Contains(name, ".wal") {
+		return f, nil
 	}
-	return f, nil
-}
-
-func (g *syncGateFS) OpenReadWrite(name string) (vfs.File, error) {
-	f, err := g.FS.OpenReadWrite(name)
-	if err != nil {
-		return nil, err
-	}
-	if strings.Contains(name, ".wal") {
-		return &syncGateFile{File: f, gate: g}, nil
-	}
-	return f, nil
-}
-
-type syncGateFile struct {
-	vfs.File
-	gate *syncGateFS
-}
-
-func (f *syncGateFile) Sync() error {
-	if entered, release, ok := f.gate.takeGate(); ok {
-		close(entered)
-		<-release
-	}
-	return f.File.Sync()
+	return &vfstest.HookFile{Base: f, OnSync: func(base vfs.File) error {
+		if entered, release, ok := g.takeGate(); ok {
+			close(entered)
+			<-release
+		}
+		return base.Sync()
+	}}, nil
 }
 
 // testServerEnv runs a full OsmiaDB server (HTTP/2 over in-memory pipes +

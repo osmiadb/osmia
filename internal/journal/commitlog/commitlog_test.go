@@ -24,6 +24,7 @@ import (
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 func TestMultiShardGroupCommitAndMetrics(t *testing.T) {
@@ -39,14 +40,14 @@ func TestMultiShardGroupCommitAndMetrics(t *testing.T) {
 			t.Fatalf("NewRegistry: %v", err)
 		}
 
-		fsys := &hookFS{FS: vfs.NewMem(), hook: func(op, path string) error {
+		fsys := hookFS(vfs.NewMem(), func(op, path string) error {
 			mu.Lock()
 			if counting {
 				counts[op]++
 			}
 			mu.Unlock()
 			return gates.hook(op, path)
-		}}
+		})
 
 		c := mustOpen(t, fsys, Options{Clock: clk, Metrics: reg})
 		gates.freeAtEnd(t)
@@ -531,7 +532,7 @@ func TestWriteFailuresBreakAllShards(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &faults{}
 			mem := vfs.NewMem()
-			c := mustOpen(t, &hookFS{FS: mem, hook: f.hook}, tc.opts)
+			c := mustOpen(t, hookFS(mem, f.hook), tc.opts)
 			s0 := mustShard(t, c, "shard_0")
 			s1 := mustShard(t, c, "shard_1")
 			appendCommitted(t, s0, payload("s0", 1))
@@ -588,14 +589,14 @@ func TestReadFailuresAndRunCorruption(t *testing.T) {
 		mem, _ := build(t)
 		f := &faults{}
 		f.arm(opRead, isSegment)
-		if _, err := Open(&hookFS{FS: mem, hook: f.hook}, dir, Options{}); !errors.Is(err, journal.ErrDataCorrupted) || !errors.Is(err, errInjected) {
+		if _, err := Open(hookFS(mem, f.hook), dir, Options{}); !errors.Is(err, journal.ErrDataCorrupted) || !errors.Is(err, errInjected) {
 			t.Fatalf("Open = %v, want ErrDataCorrupted with errInjected", err)
 		}
 	})
 	t.Run("Run read error", func(t *testing.T) {
 		mem, _ := build(t)
 		f := &faults{}
-		c := mustOpen(t, &hookFS{FS: mem, hook: f.hook}, Options{})
+		c := mustOpen(t, hookFS(mem, f.hook), Options{})
 		s := mustShard(t, c, "shard_0")
 		f.arm(opRead, isSegment)
 		if _, err := tryCollect(t, s, 0); !errors.Is(err, journal.ErrDataCorrupted) {
@@ -716,10 +717,13 @@ func TestShardCloseDrainsAndRejectsFurtherCalls(t *testing.T) {
 	}
 }
 
+// unlinkOrderFS is a vfs.FS that records the removes of segments, and the
+// removes of files that are still open. The remove of the segment pauseSeq
+// closes paused, and waits until release closes.
 type unlinkOrderFS struct {
-	vfs.FS
+	vfstest.HookFS
 	mu               sync.Mutex
-	openFiles        map[*unlinkOrderFile]string
+	openFiles        map[vfs.File]string
 	removedWhileOpen []string
 	removedSeqs      []uint64
 	pauseSeq         uint64
@@ -727,32 +731,45 @@ type unlinkOrderFS struct {
 	release          chan struct{}
 }
 
-func (u *unlinkOrderFS) Create(name string) (vfs.File, error) {
-	f, err := u.FS.Create(name)
-	if err != nil {
-		return nil, err
+func newUnlinkOrderFS(fsys vfs.FS, paused, release chan struct{}) *unlinkOrderFS {
+	u := &unlinkOrderFS{openFiles: map[vfs.File]string{}, paused: paused, release: release}
+	u.HookFS = vfstest.HookFS{
+		Base: fsys,
+		OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
+			return u.track(base.Create(name))(name)
+		},
+		OnOpenReadWrite: func(base vfs.FS, name string) (vfs.File, error) {
+			return u.track(base.OpenReadWrite(name))(name)
+		},
+		OnRename: u.rename,
+		OnRemove: u.remove,
 	}
-	uf := &unlinkOrderFile{File: f, u: u}
-	u.mu.Lock()
-	u.openFiles[uf] = name
-	u.mu.Unlock()
-	return uf, nil
+	return u
 }
 
-func (u *unlinkOrderFS) OpenReadWrite(name string) (vfs.File, error) {
-	f, err := u.FS.OpenReadWrite(name)
-	if err != nil {
-		return nil, err
+// track returns a function that keeps f open at its name until f closes.
+func (u *unlinkOrderFS) track(f vfs.File, err error) func(name string) (vfs.File, error) {
+	return func(name string) (vfs.File, error) {
+		if err != nil {
+			return nil, err
+		}
+		uf := &vfstest.HookFile{Base: f}
+		uf.OnClose = func(base vfs.File) error {
+			err := base.Close()
+			u.mu.Lock()
+			delete(u.openFiles, uf)
+			u.mu.Unlock()
+			return err
+		}
+		u.mu.Lock()
+		u.openFiles[uf] = name
+		u.mu.Unlock()
+		return uf, nil
 	}
-	uf := &unlinkOrderFile{File: f, u: u}
-	u.mu.Lock()
-	u.openFiles[uf] = name
-	u.mu.Unlock()
-	return uf, nil
 }
 
-func (u *unlinkOrderFS) Rename(oldname, newname string) error {
-	if err := u.FS.Rename(oldname, newname); err != nil {
+func (u *unlinkOrderFS) rename(base vfs.FS, oldname, newname string) error {
+	if err := base.Rename(oldname, newname); err != nil {
 		return err
 	}
 	u.mu.Lock()
@@ -765,7 +782,7 @@ func (u *unlinkOrderFS) Rename(oldname, newname string) error {
 	return nil
 }
 
-func (u *unlinkOrderFS) Remove(name string) error {
+func (u *unlinkOrderFS) remove(base vfs.FS, name string) error {
 	seq, isSeg := parseSegmentName(filepath.Base(name))
 	if isSeg {
 		u.mu.Lock()
@@ -785,7 +802,7 @@ func (u *unlinkOrderFS) Remove(name string) error {
 			<-u.release
 		}
 	}
-	if err := u.FS.Remove(name); err != nil {
+	if err := base.Remove(name); err != nil {
 		return err
 	}
 	if isSeg {
@@ -796,19 +813,6 @@ func (u *unlinkOrderFS) Remove(name string) error {
 	return nil
 }
 
-type unlinkOrderFile struct {
-	vfs.File
-	u *unlinkOrderFS
-}
-
-func (f *unlinkOrderFile) Close() error {
-	err := f.File.Close()
-	f.u.mu.Lock()
-	delete(f.u.openFiles, f)
-	f.u.mu.Unlock()
-	return err
-}
-
 func TestConcurrentSegmentUnlinksStayInOrder(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		mem := vfs.NewMem()
@@ -817,12 +821,7 @@ func TestConcurrentSegmentUnlinksStayInOrder(t *testing.T) {
 		endPause := sync.OnceFunc(func() { close(release) })
 		defer endPause()
 
-		ufs := &unlinkOrderFS{
-			FS:        mem,
-			openFiles: make(map[*unlinkOrderFile]string),
-			paused:    paused,
-			release:   release,
-		}
+		ufs := newUnlinkOrderFS(mem, paused, release)
 
 		c := mustOpen(t, ufs, Options{SegmentSize: 1 << 20})
 		s0 := mustShard(t, c, "shard_0")
@@ -997,7 +996,7 @@ func TestScanShard(t *testing.T) {
 func TestScanFramesPreservesMultiShardFrameOrder(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		gates := newSyncGates(1)
-		c := mustOpen(t, &hookFS{FS: vfs.NewMem(), hook: gates.hook}, Options{})
+		c := mustOpen(t, hookFS(vfs.NewMem(), gates.hook), Options{})
 		gates.freeAtEnd(t)
 		sMeta := mustShard(t, c, "meta")
 		s0 := mustShard(t, c, "shard_0")

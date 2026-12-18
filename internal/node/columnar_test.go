@@ -27,18 +27,24 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // limitedDisk is an FS whose disk has the free space avail.
 type limitedDisk struct {
-	vfs.FS
+	vfstest.HookFS
 	avail atomic.Uint64
 }
 
-func (d *limitedDisk) Statfs(name string) (vfs.DiskSpace, error) {
-	space, err := d.FS.Statfs(name)
-	space.Avail = d.avail.Load()
-	return space, err
+func newLimitedDisk(avail uint64) *limitedDisk {
+	d := &limitedDisk{}
+	d.avail.Store(avail)
+	d.HookFS = vfstest.HookFS{Base: vfs.NewMem(), OnStatfs: func(base vfs.FS, name string) (vfs.DiskSpace, error) {
+		space, err := base.Statfs(name)
+		space.Avail = d.avail.Load()
+		return space, err
+	}}
+	return d
 }
 
 // colNode is a node of the tests of the Columnar Store, on a virtual clock.
@@ -68,8 +74,7 @@ func openColNode(t *testing.T) *colNode {
 func openColNodeWith(t *testing.T, wrap func(vfs.FS) vfs.FS, sealRows int64) *colNode {
 	t.Helper()
 	h, _, codes := testHalter()
-	disk := &limitedDisk{FS: vfs.NewMem()}
-	disk.avail.Store(1 << 40)
+	disk := newLimitedDisk(1 << 40)
 	reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
 	if err != nil {
 		t.Fatal(err)

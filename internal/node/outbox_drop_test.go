@@ -26,6 +26,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // outboxDropEnv is a node whose outbox is paused, with the tenant type
@@ -713,37 +714,36 @@ func TestOutboxDropFailsOnAnAbortedRequest(t *testing.T) {
 // walSyncFS is an FS whose files run onSync, when it is not nil, before
 // each File.Sync of a file of the WAL.
 type walSyncFS struct {
-	vfs.FS
+	vfstest.HookFS
 	onSync atomic.Pointer[func()]
 }
 
-func (f *walSyncFS) Create(name string) (vfs.File, error) {
-	file, err := f.FS.Create(name)
-	return f.wrap(name, file), err
-}
-
-func (f *walSyncFS) OpenReadWrite(name string) (vfs.File, error) {
-	file, err := f.FS.OpenReadWrite(name)
-	return f.wrap(name, file), err
-}
-
-func (f *walSyncFS) wrap(name string, file vfs.File) vfs.File {
-	if file == nil || !strings.Contains(filepath.ToSlash(name), "/"+WALDir+"/") {
-		return file
+func newWALSyncFS() *walSyncFS {
+	f := &walSyncFS{}
+	f.HookFS = vfstest.HookFS{
+		Base: vfs.NewMem(),
+		OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
+			file, err := base.Create(name)
+			return f.wrap(name, file, err)
+		},
+		OnOpenReadWrite: func(base vfs.FS, name string) (vfs.File, error) {
+			file, err := base.OpenReadWrite(name)
+			return f.wrap(name, file, err)
+		},
 	}
-	return walSyncFile{File: file, fs: f}
+	return f
 }
 
-type walSyncFile struct {
-	vfs.File
-	fs *walSyncFS
-}
-
-func (w walSyncFile) Sync() error {
-	if h := w.fs.onSync.Load(); h != nil {
-		(*h)()
+func (f *walSyncFS) wrap(name string, file vfs.File, err error) (vfs.File, error) {
+	if err != nil || !strings.Contains(filepath.ToSlash(name), "/"+WALDir+"/") {
+		return file, err
 	}
-	return w.File.Sync()
+	return &vfstest.HookFile{Base: file, OnSync: func(base vfs.File) error {
+		if h := f.onSync.Load(); h != nil {
+			(*h)()
+		}
+		return base.Sync()
+	}}, nil
 }
 
 // A request of DROP OUTBOX whose result is unknown can have discarded
@@ -751,7 +751,7 @@ func (w walSyncFile) Sync() error {
 // after a request that discarded events.
 func TestOutboxDropOfUnknownResultInvalidatesTheGroupsOfTheSenders(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		fsys := &walSyncFS{FS: vfs.NewMem()}
+		fsys := newWALSyncFS()
 		e := newOutboxDropEnv(t, leadNode(t, withExecutor(t, Options{FS: fsys, Dir: "data", Clock: clock.NewVirtual(clock.Real{})})))
 		e.emit(t, "", "EMIT ASYNC INTO g (n) VALUES (1)")
 		synctest.Wait()

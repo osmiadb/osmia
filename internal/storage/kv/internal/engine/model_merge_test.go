@@ -49,7 +49,7 @@ func TestTheEngineWithMergesMatchesTheModel(t *testing.T) {
 			if moving {
 				f.PinnedMemtableMemoryMax = 0
 			}
-			fsys := &moves{FS: vfs.NewMem()}
+			fsys := newMoves(vfs.NewMem())
 			if err := kvtest.Run(openStore(f), fsys, modelOptions(seed, modelOps)); err != nil {
 				t.Fatalf("the seed %d, with moves %t: %v", seed, moving, err)
 			}

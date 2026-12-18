@@ -34,6 +34,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // tkTenant returns the tenant of the tenant ID id of the tenant type
@@ -954,7 +955,7 @@ func TestNodeMetricsAggConcurrentUpdatesMatchFinalState(t *testing.T) {
 // walSyncGateFS wraps a vfs.FS and pauses the next Sync on a CommitLog segment
 // file once armed, signaling hit and blocking until release closes.
 type walSyncGateFS struct {
-	vfs.FS
+	vfstest.HookFS
 	mu      sync.Mutex
 	armed   bool
 	hit     chan struct{}
@@ -973,48 +974,46 @@ func (f *walSyncGateFS) arm() (hit <-chan struct{}, release func()) {
 	return h, func() { once.Do(func() { close(r) }) }
 }
 
-func (f *walSyncGateFS) Create(name string) (vfs.File, error) {
-	file, err := f.FS.Create(name)
+func newWALSyncGateFS() *walSyncGateFS {
+	f := &walSyncGateFS{}
+	f.HookFS = vfstest.HookFS{
+		Base: vfs.NewMem(),
+		OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
+			file, err := base.Create(name)
+			return f.wrap(name, file, err)
+		},
+		OnOpenReadWrite: func(base vfs.FS, name string) (vfs.File, error) {
+			file, err := base.OpenReadWrite(name)
+			return f.wrap(name, file, err)
+		},
+	}
+	return f
+}
+
+func (f *walSyncGateFS) wrap(name string, file vfs.File, err error) (vfs.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	return f.wrap(name, file), nil
-}
-
-func (f *walSyncGateFS) OpenReadWrite(name string) (vfs.File, error) {
-	file, err := f.FS.OpenReadWrite(name)
-	if err != nil {
-		return nil, err
+	if !strings.HasSuffix(name, ".wal") && !strings.HasSuffix(name, ".wal.tmp") {
+		return file, nil
 	}
-	return f.wrap(name, file), nil
+	return &vfstest.HookFile{Base: file, OnSync: f.sync}, nil
 }
 
-func (f *walSyncGateFS) wrap(name string, file vfs.File) vfs.File {
-	if strings.HasSuffix(name, ".wal") || strings.HasSuffix(name, ".wal.tmp") {
-		return &walSyncGateFile{File: file, gate: f}
-	}
-	return file
-}
-
-type walSyncGateFile struct {
-	vfs.File
-	gate *walSyncGateFS
-}
-
-func (f *walSyncGateFile) Sync() error {
-	f.gate.mu.Lock()
+func (f *walSyncGateFS) sync(base vfs.File) error {
+	f.mu.Lock()
 	var hit, release chan struct{}
-	if f.gate.armed {
-		f.gate.armed = false
-		hit = f.gate.hit
-		release = f.gate.release
+	if f.armed {
+		f.armed = false
+		hit = f.hit
+		release = f.release
 	}
-	f.gate.mu.Unlock()
+	f.mu.Unlock()
 	if hit != nil {
 		close(hit)
 		<-release
 	}
-	return f.File.Sync()
+	return base.Sync()
 }
 
 // assertCatalogSyncOrder scans CommitLog frames and checks that before Meta
@@ -1086,7 +1085,7 @@ func TestSchemaLeaseWaitsForUncommittedDDLAfterCallerCancels(t *testing.T) {
 	for _, mode := range []string{"alone", "commit", "stop_waiting"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				gateFS := &walSyncGateFS{FS: vfs.NewMem()}
+				gateFS := newWALSyncGateFS()
 				h, _, codes := testHalter()
 				n, err := Open(withExecutor(t, Options{FS: gateFS, Dir: "/data", Clock: clock.Real{}, Stop: h.Stop}))
 				if err != nil {
@@ -1240,7 +1239,7 @@ func TestSchemaLeaseWaitsForUncommittedDDLAfterCallerCancels(t *testing.T) {
 // or committing a duplicate catalog version.
 func TestCatalogSyncerWaitsForUncommittedDataShardSyncAfterCallerCancels(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		gateFS := &walSyncGateFS{FS: vfs.NewMem()}
+		gateFS := newWALSyncGateFS()
 		h, _, codes := testHalter()
 		n, err := Open(withExecutor(t, Options{FS: gateFS, Dir: "/data", Clock: clock.Real{}, Stop: h.Stop}))
 		if err != nil {

@@ -13,12 +13,13 @@ import (
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // openCountFS is a vfs.FS that counts the opens for reading of each path,
 // and the files of each path that such opens left open.
 type openCountFS struct {
-	vfs.FS
+	vfstest.HookFS
 
 	mu    sync.Mutex
 	opens map[string]int
@@ -28,11 +29,13 @@ type openCountFS struct {
 }
 
 func newOpenCountFS() *openCountFS {
-	return &openCountFS{FS: vfs.NewMem(), opens: map[string]int{}, open: map[string]int{}}
+	c := &openCountFS{opens: map[string]int{}, open: map[string]int{}}
+	c.HookFS = vfstest.HookFS{Base: vfs.NewMem(), OnOpen: c.openFile}
+	return c
 }
 
-func (c *openCountFS) Open(name string) (vfs.File, error) {
-	f, err := c.FS.Open(name)
+func (c *openCountFS) openFile(base vfs.FS, name string) (vfs.File, error) {
+	f, err := base.Open(name)
 	if err != nil {
 		return nil, err
 	}
@@ -40,7 +43,19 @@ func (c *openCountFS) Open(name string) (vfs.File, error) {
 	defer c.mu.Unlock()
 	c.opens[name]++
 	c.open[name]++
-	return &openCountFile{File: f, c: c, name: name}, nil
+	return &vfstest.HookFile{Base: f, OnClose: func(base vfs.File) error {
+		c.mu.Lock()
+		c.open[name]--
+		fail := c.failClose
+		c.mu.Unlock()
+		if err := base.Close(); err != nil {
+			return err
+		}
+		if fail {
+			return errInjected
+		}
+		return nil
+	}}, nil
 }
 
 // counts returns the opens and the open files of each path, and resets the
@@ -56,26 +71,6 @@ func (c *openCountFS) counts() (opens, open map[string]int) {
 	}
 	c.opens = map[string]int{}
 	return opens, open
-}
-
-type openCountFile struct {
-	vfs.File
-	c    *openCountFS
-	name string
-}
-
-func (f *openCountFile) Close() error {
-	f.c.mu.Lock()
-	f.c.open[f.name]--
-	fail := f.c.failClose
-	f.c.mu.Unlock()
-	if err := f.File.Close(); err != nil {
-		return err
-	}
-	if fail {
-		return errInjected
-	}
-	return nil
 }
 
 func (c *openCountFS) setFailClose(fail bool) {

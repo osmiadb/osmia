@@ -354,10 +354,10 @@ func serverDisk(spec serverSpec, dataDir string, hold <-chan struct{}) (_ vfs.FS
 			}
 		}
 		t = &tracer{out: f, kill: kill, killAt: spec.KillFrameSync, killAtCheckpoint: spec.KillCheckpoint}
-		disk = traceDisk{FS: disk, t: t}
+		disk = newTraceDisk(disk, t)
 	}
 	if spec.KeepWAL != "" {
-		disk = keepDisk{FS: disk, wal: filepath.Join(dataDir, serverWALDir), keep: keep}
+		disk = newKeepDisk(disk, filepath.Join(dataDir, serverWALDir), keep)
 	}
 	return disk, t, finish, nil
 }

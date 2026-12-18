@@ -25,10 +25,10 @@ func TestTheDigestSkipsTheColumnarStore(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() {
-		if err := v.Close(); err != nil {
-			t.Error(err)
-		}
-	}()
+			if err := v.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
 		if d, err := v.Digest(); err != nil || d != a {
 			t.Fatalf("%s: the digest of a View is %s, %v, want %s", what, d, err, a)
 		}

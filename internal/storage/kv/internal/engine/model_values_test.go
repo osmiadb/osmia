@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/kvtest"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // valueModelFixed returns the fixed values of the model test of the value
@@ -38,18 +39,22 @@ var valueSeeds = []uint64{31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42}
 // valueWrites is a vfs.FS that counts the value files that the engine
 // renames to their names.
 type valueWrites struct {
-	vfs.FS
+	vfstest.HookFS
 	mu sync.Mutex
 	n  int
 }
 
-func (w *valueWrites) Rename(oldname, newname string) error {
-	if f, ok := base.ParseFileName(path.Base(newname)); ok && f.Kind() == base.ValueFile {
-		w.mu.Lock()
-		w.n++
-		w.mu.Unlock()
-	}
-	return w.FS.Rename(oldname, newname)
+func newValueWrites(fsys vfs.FS) *valueWrites {
+	w := &valueWrites{}
+	w.HookFS = vfstest.HookFS{Base: fsys, OnRename: func(fsys vfs.FS, oldname, newname string) error {
+		if f, ok := base.ParseFileName(path.Base(newname)); ok && f.Kind() == base.ValueFile {
+			w.mu.Lock()
+			w.n++
+			w.mu.Unlock()
+		}
+		return fsys.Rename(oldname, newname)
+	}}
+	return w
 }
 
 // TestTheEngineWithValueFilesMatchesTheModel gives lists with values around
@@ -63,7 +68,7 @@ func TestTheEngineWithValueFilesMatchesTheModel(t *testing.T) {
 	for _, merges := range []bool{false, true} {
 		total := 0
 		for _, seed := range valueSeeds {
-			fsys := &valueWrites{FS: vfs.NewMem()}
+			fsys := newValueWrites(vfs.NewMem())
 			if err := kvtest.Run(openStore(valueModelFixed(merges)), fsys, modelOptions(seed, modelOps)); err != nil {
 				t.Fatalf("the seed %d, with merges %t: %v", seed, merges, err)
 			}

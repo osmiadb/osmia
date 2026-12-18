@@ -15,21 +15,26 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/manifest"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/memtable"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // spaceFS is a vfs.FS whose disk has the free space that the test sets. Its
 // Statfs can also fail, or have no support.
 type spaceFS struct {
-	vfs.FS
+	vfstest.HookFS
 	mu          sync.Mutex
 	avail       uint64
 	err         error
 	unsupported bool
 }
 
-func newSpaceFS(avail uint64) *spaceFS { return &spaceFS{FS: vfs.NewMem(), avail: avail} }
+func newSpaceFS(avail uint64) *spaceFS {
+	s := &spaceFS{avail: avail}
+	s.HookFS = vfstest.HookFS{Base: vfs.NewMem(), OnStatfs: s.statfs}
+	return s
+}
 
-func (s *spaceFS) Statfs(string) (vfs.DiskSpace, error) {
+func (s *spaceFS) statfs(vfs.FS, string) (vfs.DiskSpace, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch {

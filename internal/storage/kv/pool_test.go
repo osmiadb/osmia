@@ -23,49 +23,46 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // countingFS tracks real open .data and .val file descriptors on a vfs.FS.
 type countingFS struct {
-	vfs.FS
+	vfstest.HookFS
 	openCount atomic.Int64
 }
 
-func (c *countingFS) Open(name string) (vfs.File, error) {
-	f, err := c.FS.Open(name)
-	if err != nil {
-		return nil, err
-	}
-	if strings.HasSuffix(name, ".data") || strings.HasSuffix(name, ".val") {
+func newCountingFS() *countingFS {
+	c := &countingFS{}
+	c.HookFS = vfstest.HookFS{Base: vfs.NewMem(), OnOpen: func(base vfs.FS, name string) (vfs.File, error) {
+		f, err := base.Open(name)
+		if err != nil {
+			return nil, err
+		}
+		if !strings.HasSuffix(name, ".data") && !strings.HasSuffix(name, ".val") {
+			return f, nil
+		}
 		c.openCount.Add(1)
-		return &countingFile{File: f, counter: &c.openCount}, nil
-	}
-	return f, nil
+		var closed atomic.Bool
+		return &vfstest.HookFile{Base: f, OnClose: func(base vfs.File) error {
+			if closed.CompareAndSwap(false, true) {
+				c.openCount.Add(-1)
+			}
+			return base.Close()
+		}}, nil
+	}}
+	return c
 }
 
-type countingFile struct {
-	vfs.File
-	counter *atomic.Int64
-	closed  atomic.Bool
-}
-
-func (f *countingFile) Close() error {
-	if f.closed.CompareAndSwap(false, true) {
-		f.counter.Add(-1)
-	}
-	return f.File.Close()
-}
-
-type failTmpFS struct {
-	vfs.FS
-	fail *atomic.Bool
-}
-
-func (f *failTmpFS) Create(name string) (vfs.File, error) {
-	if f.fail.Load() && strings.Contains(name, "/tmp/") {
-		return nil, syscall.EIO
-	}
-	return f.FS.Create(name)
+// failTmpFS returns a vfs.FS whose Create of a file of a temporary directory
+// fails while fail is true.
+func failTmpFS(fail *atomic.Bool) vfs.FS {
+	return &vfstest.HookFS{Base: vfs.NewMem(), OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
+		if fail.Load() && strings.Contains(name, "/tmp/") {
+			return nil, syscall.EIO
+		}
+		return base.Create(name)
+	}}
 }
 
 func poolTestFixed() base.Fixed {
@@ -145,7 +142,7 @@ func TestPoolBoundsResourcesAcrossTenConcurrentStores(t *testing.T) {
 		fses := make([]*countingFS, numStores)
 		stores := make([]*kv.EngineStore, numStores)
 		for i := range numStores {
-			fses[i] = &countingFS{FS: vfs.NewMem()}
+			fses[i] = newCountingFS()
 			stores[i] = openPooled(t, fses[i], fmt.Sprintf("s%d", i), pool, ex, v, &f, nil)
 		}
 
@@ -519,7 +516,7 @@ func TestPoolCrossStoreOldestPinnedMemtableSpillAndFaultIsolation(t *testing.T) 
 			t.Cleanup(func() { _ = pool.Close() })
 
 			var failTmp atomic.Bool
-			badFS := &failTmpFS{FS: vfs.NewMem(), fail: &failTmp}
+			badFS := failTmpFS(&failTmp)
 			var badBroken brokenLog
 			sBad := openPooled(t, badFS, "bad", pool, ex, clk, &baseFixed, badBroken.on)
 			sGood1 := openPooled(t, vfs.NewMem(), "g1", pool, ex, clk, &baseFixed, nil)

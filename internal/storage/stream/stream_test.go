@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/storage/filepool"
 	"github.com/osmiadb/osmia/internal/storage/stream"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // now is an LSN after every LSN of the tests: a read at it reads the
@@ -769,29 +770,26 @@ func TestCutRefusesAChangedEventBeforeTheEnd(t *testing.T) {
 // closeFailFS is a vfs.FS whose files that Open opened fail to close while
 // fail is true.
 type closeFailFS struct {
-	vfs.FS
+	vfstest.HookFS
 	fail bool
 }
 
-func (c *closeFailFS) Open(name string) (vfs.File, error) {
-	f, err := c.FS.Open(name)
-	if err != nil {
-		return nil, err
-	}
-	return &closeFailFile{File: f, fs: c}, nil
-}
-
-type closeFailFile struct {
-	vfs.File
-	fs *closeFailFS
-}
-
-func (f *closeFailFile) Close() error {
-	err := f.File.Close()
-	if f.fs.fail {
-		return fmt.Errorf("the test fails the close: %w", syscall.EIO)
-	}
-	return err
+func newCloseFailFS() *closeFailFS {
+	c := &closeFailFS{}
+	c.HookFS = vfstest.HookFS{Base: vfs.NewMem(), OnOpen: func(base vfs.FS, name string) (vfs.File, error) {
+		f, err := base.Open(name)
+		if err != nil {
+			return nil, err
+		}
+		return &vfstest.HookFile{Base: f, OnClose: func(base vfs.File) error {
+			err := base.Close()
+			if c.fail {
+				return fmt.Errorf("the test fails the close: %w", syscall.EIO)
+			}
+			return err
+		}}, nil
+	}}
+	return c
 }
 
 // TestAFailedCloseForAnotherStoreBreaksTheStore puts two Stores on a pool of
@@ -801,7 +799,7 @@ func (f *closeFailFile) Close() error {
 // it, and calls OnBroken once.
 func TestAFailedCloseForAnotherStoreBreaksTheStore(t *testing.T) {
 	pool := filepool.New(1)
-	failing := &closeFailFS{FS: vfs.NewMem()}
+	failing := newCloseFailFS()
 	var broken []error
 	optsA := small
 	optsA.Files = pool

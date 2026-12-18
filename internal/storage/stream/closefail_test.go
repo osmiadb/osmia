@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/storage/filepool"
 	"github.com/osmiadb/osmia/internal/storage/stream"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // wantBrokenByClose fails the test unless err and the one call of OnBroken
@@ -50,7 +51,7 @@ func TestEachMethodAfterAFailedCloseForAnotherStoreReportsIt(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			pool := filepool.New(1)
-			failing := &closeFailFS{FS: vfs.NewMem()}
+			failing := newCloseFailFS()
 			var broken []error
 			optsA := small
 			optsA.Files = pool
@@ -90,38 +91,36 @@ func TestEachMethodAfterAFailedCloseForAnotherStoreReportsIt(t *testing.T) {
 // hookFS is a vfs.FS whose files that Open opened call onRead before each
 // ReadAt, and fail to close while fail is true.
 type hookFS struct {
-	vfs.FS
+	vfstest.HookFS
 	onRead func(name string)
 	fail   bool
 }
 
-func (c *hookFS) Open(name string) (vfs.File, error) {
-	f, err := c.FS.Open(name)
-	if err != nil {
-		return nil, err
-	}
-	return &hookFile{File: f, fs: c, name: name}, nil
-}
-
-type hookFile struct {
-	vfs.File
-	fs   *hookFS
-	name string
-}
-
-func (f *hookFile) ReadAt(p []byte, off int64) (int, error) {
-	if f.fs.onRead != nil {
-		f.fs.onRead(f.name)
-	}
-	return f.File.ReadAt(p, off)
-}
-
-func (f *hookFile) Close() error {
-	err := f.File.Close()
-	if f.fs.fail {
-		return fmt.Errorf("the test fails the close: %w", syscall.EIO)
-	}
-	return err
+func newHookFS() *hookFS {
+	c := &hookFS{}
+	c.HookFS = vfstest.HookFS{Base: vfs.NewMem(), OnOpen: func(base vfs.FS, name string) (vfs.File, error) {
+		f, err := base.Open(name)
+		if err != nil {
+			return nil, err
+		}
+		return &vfstest.HookFile{
+			Base: f,
+			OnReadAt: func(base vfs.File, p []byte, off int64) (int, error) {
+				if c.onRead != nil {
+					c.onRead(name)
+				}
+				return base.ReadAt(p, off)
+			},
+			OnClose: func(base vfs.File) error {
+				err := base.Close()
+				if c.fail {
+					return fmt.Errorf("the test fails the close: %w", syscall.EIO)
+				}
+				return err
+			},
+		}, nil
+	}}
+	return c
 }
 
 // fillPool opens a file of another Group of pool and keeps it open, so that
@@ -190,7 +189,7 @@ func TestAReadThatFailsReturnsTheFailedCloseOfItsFile(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			pool := filepool.New(1)
-			fsys := &hookFS{FS: vfs.NewMem()}
+			fsys := newHookFS()
 			var broken []error
 			opts := ten
 			opts.Files = pool
@@ -226,7 +225,7 @@ func TestAReadThatFailsReturnsTheFailedCloseOfItsFile(t *testing.T) {
 // Hold returns the error of the close, breaks the Store, and calls OnBroken
 // once.
 func TestAHeldReadThatClosesAnotherFileOfTheStoreReportsItsFailedClose(t *testing.T) {
-	failing := &closeFailFS{FS: vfs.NewMem()}
+	failing := newCloseFailFS()
 	var broken []error
 	opts := small
 	opts.Files = filepool.New(1)
@@ -256,35 +255,26 @@ func TestAHeldReadThatClosesAnotherFileOfTheStoreReportsItsFailedClose(t *testin
 // syncHookFS is a closeFailFS whose files that Create and OpenReadWrite
 // opened call onSync before each Sync.
 type syncHookFS struct {
-	closeFailFS
+	*closeFailFS
 	onSync func()
 }
 
-func (c *syncHookFS) Create(name string) (vfs.File, error) {
-	return c.hook(c.FS.Create(name))
-}
-
-func (c *syncHookFS) OpenReadWrite(name string) (vfs.File, error) {
-	return c.hook(c.FS.OpenReadWrite(name))
-}
-
-func (c *syncHookFS) hook(f vfs.File, err error) (vfs.File, error) {
-	if err != nil {
-		return nil, err
+func newSyncHookFS() *syncHookFS {
+	c := &syncHookFS{closeFailFS: newCloseFailFS()}
+	hook := func(f vfs.File, err error) (vfs.File, error) {
+		if err != nil {
+			return nil, err
+		}
+		return &vfstest.HookFile{Base: f, OnSync: func(base vfs.File) error {
+			if c.onSync != nil {
+				c.onSync()
+			}
+			return base.Sync()
+		}}, nil
 	}
-	return &syncHookFile{File: f, fs: c}, nil
-}
-
-type syncHookFile struct {
-	vfs.File
-	fs *syncHookFS
-}
-
-func (f *syncHookFile) Sync() error {
-	if f.fs.onSync != nil {
-		f.fs.onSync()
-	}
-	return f.File.Sync()
+	c.OnCreate = func(base vfs.FS, name string) (vfs.File, error) { return hook(base.Create(name)) }
+	c.OnOpenReadWrite = func(base vfs.FS, name string) (vfs.File, error) { return hook(base.OpenReadWrite(name)) }
+	return c
 }
 
 // TestCloseReportsAFailedCloseForAnotherStoreWhileItSyncs puts two Stores
@@ -293,7 +283,7 @@ func (f *syncHookFile) Sync() error {
 // Close returns the error of the close and calls OnBroken once.
 func TestCloseReportsAFailedCloseForAnotherStoreWhileItSyncs(t *testing.T) {
 	pool := filepool.New(1)
-	failing := &syncHookFS{closeFailFS: closeFailFS{FS: vfs.NewMem()}}
+	failing := newSyncHookFS()
 	var broken []error
 	optsA := small
 	optsA.Files = pool

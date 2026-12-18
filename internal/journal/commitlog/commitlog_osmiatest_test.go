@@ -51,7 +51,7 @@ func TestIgnoreFailedFsyncDefectPort(t *testing.T) {
 	defer testport.SetDefect("ignore_failed_fsync", false)
 
 	f := &faults{}
-	c := mustOpen(t, &hookFS{FS: vfs.NewMem(), hook: f.hook}, Options{})
+	c := mustOpen(t, hookFS(vfs.NewMem(), f.hook), Options{})
 	s := mustShard(t, c, "shard_0")
 	appendCommitted(t, s, payload("shard_0", 1))
 	f.arm(opSync, isSegment)
@@ -68,7 +68,7 @@ func TestDropsSecondShardDefectPort(t *testing.T) {
 
 		gates := newSyncGates(1)
 		mem := vfs.NewMem()
-		c := mustOpen(t, &hookFS{FS: mem, hook: gates.hook}, Options{})
+		c := mustOpen(t, hookFS(mem, gates.hook), Options{})
 		gates.freeAtEnd(t)
 		s0 := mustShard(t, c, "meta")
 		s1 := mustShard(t, c, "shard_0")

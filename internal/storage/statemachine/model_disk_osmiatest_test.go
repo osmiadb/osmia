@@ -34,6 +34,7 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 const (
@@ -377,7 +378,7 @@ type crossSection struct {
 }
 
 type crossSectionFS struct {
-	vfs.FS
+	vfstest.HookFS
 	mem   *vfs.Mem
 	kvDir string
 	stDir string
@@ -388,12 +389,18 @@ type crossSectionFS struct {
 }
 
 func newCrossSectionFS(mem *vfs.Mem, rootDir string) *crossSectionFS {
-	return &crossSectionFS{
-		FS:    mem,
+	c := &crossSectionFS{
 		mem:   mem,
 		kvDir: filepath.Clean(filepath.Join(rootDir, "kv")),
 		stDir: filepath.Clean(filepath.Join(rootDir, "streams")),
 	}
+	c.HookFS = vfstest.HookFS{
+		Base:      mem,
+		OnRename:  c.rename,
+		OnRemove:  c.remove,
+		OnOpenDir: c.openDir,
+	}
+	return c
 }
 
 func (c *crossSectionFS) capture(label string) {
@@ -404,8 +411,8 @@ func (c *crossSectionFS) capture(label string) {
 	c.mu.Unlock()
 }
 
-func (c *crossSectionFS) Rename(oldname, newname string) error {
-	err := c.FS.Rename(oldname, newname)
+func (c *crossSectionFS) rename(base vfs.FS, oldname, newname string) error {
+	err := base.Rename(oldname, newname)
 	if err == nil && filepath.Clean(filepath.Dir(newname)) == c.kvDir && strings.HasSuffix(newname, ".manifest") {
 		c.mu.Lock()
 		c.manifestRenamed = true
@@ -414,8 +421,8 @@ func (c *crossSectionFS) Rename(oldname, newname string) error {
 	return err
 }
 
-func (c *crossSectionFS) Remove(name string) error {
-	err := c.FS.Remove(name)
+func (c *crossSectionFS) remove(base vfs.FS, name string) error {
+	err := base.Remove(name)
 	if err == nil {
 		clean := filepath.Clean(name)
 		if strings.HasPrefix(clean, c.stDir+string(filepath.Separator)) {
@@ -425,34 +432,27 @@ func (c *crossSectionFS) Remove(name string) error {
 	return err
 }
 
-func (c *crossSectionFS) OpenDir(name string) (vfs.Dir, error) {
-	d, err := c.FS.OpenDir(name)
+func (c *crossSectionFS) openDir(base vfs.FS, name string) (vfs.Dir, error) {
+	d, err := base.OpenDir(name)
 	if err != nil {
 		return nil, err
 	}
-	return &crossSectionDir{Dir: d, parent: c, path: filepath.Clean(name)}, nil
-}
-
-type crossSectionDir struct {
-	vfs.Dir
-	parent *crossSectionFS
-	path   string
-}
-
-func (d *crossSectionDir) Sync() error {
-	if err := d.Dir.Sync(); err != nil {
-		return err
+	if filepath.Clean(name) != c.kvDir {
+		return d, nil
 	}
-	if d.path == d.parent.kvDir {
-		d.parent.mu.Lock()
-		fire := d.parent.manifestRenamed
-		d.parent.manifestRenamed = false
-		d.parent.mu.Unlock()
-		if fire {
-			d.parent.capture("kv-manifest-sync")
+	return &vfstest.HookDir{Base: d, OnSync: func(base vfs.Dir) error {
+		if err := base.Sync(); err != nil {
+			return err
 		}
-	}
-	return nil
+		c.mu.Lock()
+		fire := c.manifestRenamed
+		c.manifestRenamed = false
+		c.mu.Unlock()
+		if fire {
+			c.capture("kv-manifest-sync")
+		}
+		return nil
+	}}, nil
 }
 
 // diskSignature hashes all paths and file contents under dir in sorted order.

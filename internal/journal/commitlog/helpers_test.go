@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 const dir = "/commitlog"
@@ -273,123 +274,103 @@ const (
 	opSyncDir  = "syncdir"
 )
 
-type hookFS struct {
-	vfs.FS
-	hook func(op, path string) error
-}
-
-func (h *hookFS) Create(name string) (vfs.File, error) {
-	if err := h.hook(opCreate, name); err != nil {
-		return nil, &fs.PathError{Op: "open", Path: name, Err: err}
+// hookFS returns a vfs.FS on fsys that calls hook with the kind and the path
+// of each create, rename, and remove, and of each read, write, truncate,
+// and sync of its files and directories, before the operation. When hook
+// returns an error, the operation fails with it and does not reach fsys.
+func hookFS(fsys vfs.FS, hook func(op, path string) error) vfs.FS {
+	call := func(op, path, pathOp string) error {
+		if err := hook(op, path); err != nil {
+			return &fs.PathError{Op: pathOp, Path: path, Err: err}
+		}
+		return nil
 	}
-	return h.wrap(h.FS.Create(name))(name)
-}
-
-func (h *hookFS) Open(name string) (vfs.File, error) {
-	return h.wrap(h.FS.Open(name))(name)
-}
-
-func (h *hookFS) OpenReadWrite(name string) (vfs.File, error) {
-	return h.wrap(h.FS.OpenReadWrite(name))(name)
-}
-
-func (h *hookFS) wrap(f vfs.File, err error) func(string) (vfs.File, error) {
-	return func(name string) (vfs.File, error) {
+	file := func(f vfs.File, err error, path string) (vfs.File, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &hookFile{File: f, h: h, path: name}, nil
+		return &vfstest.HookFile{
+			Base: f,
+			OnRead: func(base vfs.File, p []byte) (int, error) {
+				if err := call(opRead, path, opRead); err != nil {
+					return 0, err
+				}
+				return base.Read(p)
+			},
+			OnReadAt: func(base vfs.File, p []byte, off int64) (int, error) {
+				if err := call(opRead, path, opRead); err != nil {
+					return 0, err
+				}
+				return base.ReadAt(p, off)
+			},
+			OnWrite: func(base vfs.File, p []byte) (int, error) {
+				if err := call(opWrite, path, opWrite); err != nil {
+					return 0, err
+				}
+				return base.Write(p)
+			},
+			OnWriteAt: func(base vfs.File, p []byte, off int64) (int, error) {
+				if err := call(opWrite, path, opWrite); err != nil {
+					return 0, err
+				}
+				return base.WriteAt(p, off)
+			},
+			OnTruncate: func(base vfs.File, size int64) error {
+				if err := call(opTruncate, path, opTruncate); err != nil {
+					return err
+				}
+				return base.Truncate(size)
+			},
+			OnSync: func(base vfs.File) error {
+				if err := call(opSync, path, opSync); err != nil {
+					return err
+				}
+				return base.Sync()
+			},
+		}, nil
 	}
-}
-
-func (h *hookFS) OpenDir(name string) (vfs.Dir, error) {
-	d, err := h.FS.OpenDir(name)
-	if err != nil {
-		return nil, err
+	return &vfstest.HookFS{
+		Base: fsys,
+		OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
+			if err := call(opCreate, name, "open"); err != nil {
+				return nil, err
+			}
+			f, err := base.Create(name)
+			return file(f, err, name)
+		},
+		OnOpen: func(base vfs.FS, name string) (vfs.File, error) {
+			f, err := base.Open(name)
+			return file(f, err, name)
+		},
+		OnOpenReadWrite: func(base vfs.FS, name string) (vfs.File, error) {
+			f, err := base.OpenReadWrite(name)
+			return file(f, err, name)
+		},
+		OnOpenDir: func(base vfs.FS, name string) (vfs.Dir, error) {
+			d, err := base.OpenDir(name)
+			if err != nil {
+				return nil, err
+			}
+			return &vfstest.HookDir{Base: d, OnSync: func(base vfs.Dir) error {
+				if err := call(opSyncDir, name, opSync); err != nil {
+					return err
+				}
+				return base.Sync()
+			}}, nil
+		},
+		OnRename: func(base vfs.FS, oldname, newname string) error {
+			if err := call(opRename, oldname, opRename); err != nil {
+				return err
+			}
+			return base.Rename(oldname, newname)
+		},
+		OnRemove: func(base vfs.FS, name string) error {
+			if err := call(opRemove, name, opRemove); err != nil {
+				return err
+			}
+			return base.Remove(name)
+		},
 	}
-	return &hookDir{Dir: d, h: h, path: name}, nil
-}
-
-func (h *hookFS) Rename(oldname, newname string) error {
-	if err := h.hook(opRename, oldname); err != nil {
-		return &fs.PathError{Op: "rename", Path: oldname, Err: err}
-	}
-	return h.FS.Rename(oldname, newname)
-}
-
-func (h *hookFS) Remove(name string) error {
-	if err := h.hook(opRemove, name); err != nil {
-		return &fs.PathError{Op: "remove", Path: name, Err: err}
-	}
-	return h.FS.Remove(name)
-}
-
-type hookFile struct {
-	vfs.File
-	h    *hookFS
-	path string
-}
-
-func (f *hookFile) call(op string) error {
-	if err := f.h.hook(op, f.path); err != nil {
-		return &fs.PathError{Op: op, Path: f.path, Err: err}
-	}
-	return nil
-}
-
-func (f *hookFile) Read(p []byte) (int, error) {
-	if err := f.call(opRead); err != nil {
-		return 0, err
-	}
-	return f.File.Read(p)
-}
-
-func (f *hookFile) ReadAt(p []byte, off int64) (int, error) {
-	if err := f.call(opRead); err != nil {
-		return 0, err
-	}
-	return f.File.ReadAt(p, off)
-}
-
-func (f *hookFile) Write(p []byte) (int, error) {
-	if err := f.call(opWrite); err != nil {
-		return 0, err
-	}
-	return f.File.Write(p)
-}
-
-func (f *hookFile) WriteAt(p []byte, off int64) (int, error) {
-	if err := f.call(opWrite); err != nil {
-		return 0, err
-	}
-	return f.File.WriteAt(p, off)
-}
-
-func (f *hookFile) Truncate(size int64) error {
-	if err := f.call(opTruncate); err != nil {
-		return err
-	}
-	return f.File.Truncate(size)
-}
-
-func (f *hookFile) Sync() error {
-	if err := f.call(opSync); err != nil {
-		return err
-	}
-	return f.File.Sync()
-}
-
-type hookDir struct {
-	vfs.Dir
-	h    *hookFS
-	path string
-}
-
-func (d *hookDir) Sync() error {
-	if err := d.h.hook(opSyncDir, d.path); err != nil {
-		return &fs.PathError{Op: "sync", Path: d.path, Err: err}
-	}
-	return d.Dir.Sync()
 }
 
 type faults struct {

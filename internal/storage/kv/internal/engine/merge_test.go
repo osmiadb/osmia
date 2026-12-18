@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/manifest"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // keyState returns a hand-made state whose places hold the keys: places[0]
@@ -568,31 +569,25 @@ func TestAMergeCutsItsFilesAtTheTarget(t *testing.T) {
 	}
 }
 
-// readCountFS wraps a vfs.FS and counts ReadAt calls on data files.
+// readCountFS is a vfs.FS that counts the ReadAt calls on data files.
 type readCountFS struct {
-	vfs.FS
+	vfstest.HookFS
 	dataReads atomic.Int64
 }
 
-func (f *readCountFS) Open(name string) (vfs.File, error) {
-	file, err := f.FS.Open(name)
-	if err != nil {
-		return nil, err
-	}
-	if strings.HasSuffix(name, ".data") {
-		return &readCountFile{File: file, count: &f.dataReads}, nil
-	}
-	return file, nil
-}
-
-type readCountFile struct {
-	vfs.File
-	count *atomic.Int64
-}
-
-func (f *readCountFile) ReadAt(p []byte, off int64) (int, error) {
-	f.count.Add(1)
-	return f.File.ReadAt(p, off)
+func newReadCountFS(base vfs.FS) *readCountFS {
+	f := &readCountFS{}
+	f.HookFS = vfstest.HookFS{Base: base, OnOpen: func(base vfs.FS, name string) (vfs.File, error) {
+		file, err := base.Open(name)
+		if err != nil || !strings.HasSuffix(name, ".data") {
+			return file, err
+		}
+		return &vfstest.HookFile{Base: file, OnReadAt: func(base vfs.File, p []byte, off int64) (int, error) {
+			f.dataReads.Add(1)
+			return base.ReadAt(p, off)
+		}}, nil
+	}}
+	return f
 }
 
 func compareAllReads(t *testing.T, filtered, unfiltered *Engine, pointKeys [][]byte, ranges []base.Range) {
@@ -758,7 +753,7 @@ func TestSuRFPrunesAbsentScansAndCursorsWithoutReadingBlocks(t *testing.T) {
 		its = append(its, val(fmt.Sprintf("idx/t01/k%06d/row", 2*i), "v"))
 	}
 	makeEngine := func(level int) (*Engine, *readCountFS) {
-		fsys := &readCountFS{FS: vfs.NewMem()}
+		fsys := newReadCountFS(vfs.NewMem())
 		f := testFixed()
 		f.BlockCacheSize = 0
 		e := mustOpen(t, options(fsys, f, nil))

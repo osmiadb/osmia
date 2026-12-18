@@ -1,48 +1,80 @@
 // Command archcheck checks the dependency boundaries across the packages of the
 // module.
 //
-// Under internal/, every package belongs to one of four kinds:
+// Under internal/, each package has a rule of its exact path, and a package
+// without one is a finding. A directory that only groups packages, such as
+// internal/environment, holds no Go files, so it needs no rule. A package
+// belongs to one of these tiers:
 //
 //   - test-only helpers: packages under internal/testkit/ (except
 //     internal/testkit/testport) and packages whose directory name ends in
-//     "test". Only test files and other test-only helpers may import them.
+//     "test". Only test files and other test-only helpers import them. A
+//     helper is test code of the package of its parent directory, and the
+//     helpers under internal/testkit/ are test code of a platform package. An
+//     import of a helper outside internal/testkit/ is an import of the package
+//     whose test code it is.
 //   - generated definitions: packages under internal/gen/. They import no other
 //     internal package.
-//   - foundation packages: low-level cross-cutting abstractions (errors, logs,
-//     metrics, background execution, environment, time zones, version, memory
-//     limit, test ports, and the tokens that clients make). Any internal package except internal/gen/ may
-//     import them, and they import only foundation packages and internal/gen/.
-//   - components: named architectural subtrees with an explicit allowlist of
-//     other components they may import. Components that belong to one of the
-//     four responsibilities (Query Processor, Adjudicator, Journal, Storage)
-//     never import components of another responsibility. Under
-//     internal/format, internal/queryprocessor/types, and
-//     internal/storage/kv/internal, each package is a component of its own,
-//     so the imports among these leaf packages form an explicit acyclic
-//     graph, and a new package there needs a rule of its own.
+//   - leaf foundation packages (Leaf): errors, cron expressions, time zones,
+//     version, the tokens that clients make, and the kinds of disk errors.
+//     They import only other leaf packages and internal/gen/.
+//   - platform foundation packages (Platform): logs, metrics, background
+//     execution, the clock, the file system, the memory limit, and the test
+//     ports. They import only foundation packages and internal/gen/.
+//   - components: packages with an explicit list of the components they may
+//     import (MayUse).
+//
+// The first element of the path of a component is its root, and the root
+// gives the kind of the component. The kinds rank from the bottom up:
+//
+//	format < boundary < engine < wiring < entry
+//
+// The byte formats (format) are at the bottom. The values that cross the
+// responsibilities (commitrequest) are the boundary. The four responsibilities
+// (queryprocessor, adjudicator, journal, storage) are the engines. The node
+// and the process (node, process) wire the engines together. The server and
+// the command line (server, cli) are the entries. Each entry of MayUse and
+// MayTestUse obeys three rules. It never names a component of a higher kind,
+// so the tests of a component that is not an entry never import an entry. In
+// MayUse, an engine names another engine only under its own root. It names a
+// private package only from under the parent of that package. A component
+// imports the foundation packages and internal/gen/, except that a format
+// component imports no platform package.
+//
+// A package <parent>/internal, or a package under it, is private to <parent>,
+// as Go makes it.
+// When <parent> is not a root, it is a component of its own. A private
+// package is a component of its own path. It takes its kind from its root,
+// takes nothing of the MayUse of its parent, and never lists its parent in
+// MayUse. So a component splits its code into private packages, each with a
+// rule of its own, without a new root.
 //
 // The test files of a package of internal/ may import what the package may
 // import, the test-only helpers, and the components that the MayTestUse of
 // its component lists, such as a white-box test that runs the component with
-// other components. The tests of another component never import
-// internal/server or internal/cli.
+// other components.
 //
-// Outside internal/, archcheck also checks that production code under cmd/
-// imports no test-only helper, that cmd/osmia imports only the server, the
-// command line, the packages that start the process, and the generated
-// definitions, that test/conformance stays black-box, that
-// test/boundary depends only on the Journal boundary and its test helpers,
-// and that the data and the SQL model of test/harness stay independent of
-// the code that they check: test/harness/history imports only the byte
-// formats and the generated definitions, and test/harness/sqlmodel
-// imports only those, test/harness/history, the syntax, the catalog, and the
-// types of SQL, and none of the binder, the planner, the executor, the
-// access layer, the Adjudicator, the node, or the server; and that the
-// checks of test/harness (test/harness/check) import only the packages of
-// internal/ of an explicit list, which holds none of the Query Processor, the
-// binder, the planner, the executor, the Adjudicator, the node, or the
-// server that run a live server, and not the harness that runs one
-// (test/harness).
+// Outside internal/, archcheck also checks that the commands under cmd/
+// import only the server, the command line, the packages that start the
+// process, the generated definitions, and in their tests the test-only
+// helpers of internal/testkit/ and of those packages; that test/conformance
+// stays black-box, and imports of the module only the generators
+// test/querygen and test/rangegen, whose code imports only a short list of
+// internal/ and no other package of the module; that test/boundary depends
+// only on the Journal boundary and its test helpers; and that the data and
+// the SQL model of test/harness stay independent of the code that they check:
+// test/harness/history imports only the byte formats and the generated
+// definitions, and test/harness/sqlmodel imports only those,
+// test/harness/history, the syntax, the catalog, and the types of SQL, and
+// none of the binder, the planner, the executor, the access layer, the
+// Adjudicator, the node, or the server; and that the checks of test/harness
+// (test/harness/check) import only the packages of internal/ of an explicit
+// list, which holds none of the Query Processor, the binder, the planner, the
+// executor, the Adjudicator, the node, or the server that run a live server,
+// and not the harness that runs one (test/harness).
+//
+// The tests of archcheck also report each rule that the repository does not
+// use, such as an entry of MayUse that no import of the code needs.
 //
 // archcheck inspects both the release build and the osmiatest build:
 //
@@ -75,73 +107,83 @@ const (
 // test-only build.
 var tags = []string{"", "osmiatest"}
 
-// Responsibility identifies one of the four transaction-processing
-// responsibilities, or None for packages outside them.
-type Responsibility string
+// Kind is the layer of the components of a root. A component never uses a
+// component of a higher kind.
+type Kind int
 
 const (
-	None           Responsibility = ""
-	QueryProcessor Responsibility = "Query Processor"
-	Adjudicator    Responsibility = "Adjudicator"
-	Journal        Responsibility = "Journal"
-	Storage        Responsibility = "Storage"
+	Format Kind = iota + 1
+	Boundary
+	Engine
+	Wiring
+	Entry
 )
 
-// Component defines the dependency boundary of a package subtree under
-// internal/. Packages owned by the component may import each other, foundation
-// packages, internal/gen/..., and packages owned by components in MayUse.
-// Their test files may also import the test-only helpers and the packages
-// owned by components in MayTestUse, such as a white-box test that runs the
-// component with other components.
-type Component struct {
-	Responsibility Responsibility
-	MayUse         []string
-	MayTestUse     []string
+func (k Kind) String() string {
+	switch k {
+	case Format:
+		return "format"
+	case Boundary:
+		return "boundary"
+	case Engine:
+		return "engine"
+	case Wiring:
+		return "wiring"
+	case Entry:
+		return "entry"
+	}
+	return fmt.Sprintf("Kind(%d)", int(k))
 }
 
-// upperComponents are the components at the top of the layers. Only their
-// own tests import them.
-var upperComponents = []string{"cli", "server"}
+// Component defines the dependency boundary of one package under internal/.
+// The package imports foundation packages, internal/gen/..., and the
+// components in MayUse. Its test files also import the test-only helpers and
+// the components in MayTestUse, such as a white-box test that runs the
+// component with other components.
+type Component struct {
+	MayUse     []string
+	MayTestUse []string
+}
 
 // Rules holds the architectural classification and allowed component edges.
-//
-// A package under a directory of LeafTrees belongs only to a component of its
-// own path: a new package there has no rule until it gets one. Elsewhere, a
-// package belongs to the component of its nearest registered ancestor.
+// Each entry of Leaf, Platform, and Components is the exact path of one
+// package under internal/.
 type Rules struct {
-	GroupingDirs []string
-	LeafTrees    []string
-	Foundation   []string
-	Components   map[string]Component
+	Roots      map[string]Kind
+	Leaf       []string
+	Platform   []string
+	Components map[string]Component
 }
 
 var defaultRules = Rules{
-	GroupingDirs: []string{
-		"environment",
-		"format",
-		"process",
-		"storage",
-		"testkit",
+	Roots: map[string]Kind{
+		"format":         Format,
+		"commitrequest":  Boundary,
+		"queryprocessor": Engine,
+		"adjudicator":    Engine,
+		"journal":        Engine,
+		"storage":        Engine,
+		"node":           Wiring,
+		"process":        Wiring,
+		"server":         Entry,
+		"cli":            Entry,
 	},
-	LeafTrees: []string{
-		"format",
-		"queryprocessor/types",
-		"storage/kv/internal",
-	},
-	Foundation: []string{
-		"background",
+	Leaf: []string{
 		"cron",
 		"dberr",
-		"environment/clock",
 		"environment/diskerr",
-		"environment/vfs",
 		"fencetoken",
+		"tzdata",
+		"version",
+	},
+	Platform: []string{
+		"background",
+		"environment/clock",
+		"environment/vfs",
 		"logging",
 		"metrics",
 		"process/memlimit",
 		"testkit/testport",
-		"tzdata",
-		"version",
 	},
 	Components: map[string]Component{
 		"server": {
@@ -182,7 +224,6 @@ var defaultRules = Rules{
 				"adjudicator",
 				"journal",
 				"journal/commitlog",
-				"journal/mem",
 				"storage/statemachine",
 				"storage/kv",
 				"storage/stream",
@@ -197,6 +238,7 @@ var defaultRules = Rules{
 				"queryprocessor/types/tenant",
 			},
 			MayTestUse: []string{
+				"journal/mem",
 				"queryprocessor/sql/bind",
 				"queryprocessor/sql/exec",
 				"queryprocessor/sql/syntax",
@@ -208,7 +250,6 @@ var defaultRules = Rules{
 			MayTestUse: []string{"journal"},
 		},
 		"queryprocessor": {
-			Responsibility: QueryProcessor,
 			MayUse: []string{
 				"queryprocessor/sql/exec",
 				"queryprocessor/sql/plan",
@@ -242,7 +283,6 @@ var defaultRules = Rules{
 			},
 		},
 		"queryprocessor/sql/exec": {
-			Responsibility: QueryProcessor,
 			MayUse: []string{
 				"queryprocessor/sql/plan",
 				"queryprocessor/sql/bind",
@@ -266,7 +306,6 @@ var defaultRules = Rules{
 			},
 		},
 		"queryprocessor/sql/sysview": {
-			Responsibility: QueryProcessor,
 			MayUse: []string{
 				"queryprocessor/access",
 				"queryprocessor/catalog",
@@ -282,7 +321,6 @@ var defaultRules = Rules{
 			},
 		},
 		"queryprocessor/access": {
-			Responsibility: QueryProcessor,
 			MayUse: []string{
 				"queryprocessor/scanplan",
 				"queryprocessor/txn",
@@ -301,7 +339,6 @@ var defaultRules = Rules{
 			},
 		},
 		"queryprocessor/txn": {
-			Responsibility: QueryProcessor,
 			MayUse: []string{
 				"queryprocessor/catalog",
 				"queryprocessor/account",
@@ -315,7 +352,6 @@ var defaultRules = Rules{
 			},
 		},
 		"queryprocessor/ddl": {
-			Responsibility: QueryProcessor,
 			MayUse: []string{
 				"queryprocessor/catalog",
 				"queryprocessor/account",
@@ -325,7 +361,6 @@ var defaultRules = Rules{
 			MayTestUse: []string{"queryprocessor/types/tenant"},
 		},
 		"queryprocessor/sql/plan": {
-			Responsibility: QueryProcessor,
 			MayUse: []string{
 				"queryprocessor/sql/bind",
 				"queryprocessor/sql/syntax",
@@ -338,14 +373,9 @@ var defaultRules = Rules{
 			MayTestUse: []string{"queryprocessor/types/tenant"},
 		},
 		"queryprocessor/scanplan": {
-			Responsibility: QueryProcessor,
-			MayUse: []string{
-				"queryprocessor/catalog",
-				"queryprocessor/types",
-			},
+			MayUse: []string{"queryprocessor/catalog"},
 		},
 		"queryprocessor/sql/bind": {
-			Responsibility: QueryProcessor,
 			MayUse: []string{
 				"queryprocessor/sql/ddlsettings",
 				"queryprocessor/sql/syntax",
@@ -363,19 +393,14 @@ var defaultRules = Rules{
 			},
 		},
 		"queryprocessor/sql/ddlsettings": {
-			Responsibility: QueryProcessor,
 			MayUse: []string{
 				"queryprocessor/sql/syntax",
 				"queryprocessor/catalog",
-				"queryprocessor/types",
 				"queryprocessor/types/timeval",
 			},
 		},
-		"queryprocessor/sql/syntax": {
-			Responsibility: QueryProcessor,
-		},
+		"queryprocessor/sql/syntax": {},
 		"queryprocessor/catalog": {
-			Responsibility: QueryProcessor,
 			MayUse: []string{
 				"queryprocessor/types",
 				"format/keyspace",
@@ -388,14 +413,12 @@ var defaultRules = Rules{
 			},
 		},
 		"queryprocessor/account": {
-			Responsibility: QueryProcessor,
 			MayUse: []string{
 				"queryprocessor/types",
 				"queryprocessor/types/tenant",
 			},
 		},
 		"queryprocessor/types": {
-			Responsibility: QueryProcessor,
 			MayUse: []string{
 				"queryprocessor/types/decimal",
 				"queryprocessor/types/jsonvalue",
@@ -403,7 +426,6 @@ var defaultRules = Rules{
 			},
 		},
 		"queryprocessor/types/cast": {
-			Responsibility: QueryProcessor,
 			MayUse: []string{
 				"queryprocessor/types",
 				"queryprocessor/types/decimal",
@@ -413,18 +435,12 @@ var defaultRules = Rules{
 				"queryprocessor/types/uuidvalue",
 			},
 		},
-		"queryprocessor/types/decimal": {
-			Responsibility: QueryProcessor,
-		},
-		"queryprocessor/types/jsonvalue": {
-			Responsibility: QueryProcessor,
-		},
+		"queryprocessor/types/decimal":   {},
+		"queryprocessor/types/jsonvalue": {},
 		"queryprocessor/types/numeric": {
-			Responsibility: QueryProcessor,
-			MayUse:         []string{"queryprocessor/types/decimal"},
+			MayUse: []string{"queryprocessor/types/decimal"},
 		},
 		"queryprocessor/types/sketch": {
-			Responsibility: QueryProcessor,
 			MayUse: []string{
 				"queryprocessor/types",
 				"queryprocessor/types/jsonvalue",
@@ -432,21 +448,15 @@ var defaultRules = Rules{
 			MayTestUse: []string{"queryprocessor/types/decimal"},
 		},
 		"queryprocessor/types/tenant": {
-			Responsibility: QueryProcessor,
 			MayUse: []string{
 				"queryprocessor/types",
 				"queryprocessor/types/numeric",
 				"queryprocessor/types/uuidvalue",
 			},
 		},
-		"queryprocessor/types/timeval": {
-			Responsibility: QueryProcessor,
-		},
-		"queryprocessor/types/uuidvalue": {
-			Responsibility: QueryProcessor,
-		},
+		"queryprocessor/types/timeval":   {},
+		"queryprocessor/types/uuidvalue": {},
 		"adjudicator": {
-			Responsibility: Adjudicator,
 			MayUse: []string{
 				"adjudicator/internal/ring",
 				"adjudicator/internal/kvcache",
@@ -456,11 +466,8 @@ var defaultRules = Rules{
 				"format/logentry",
 			},
 		},
-		"adjudicator/internal/ring": {
-			Responsibility: Adjudicator,
-		},
+		"adjudicator/internal/ring": {},
 		"adjudicator/internal/kvcache": {
-			Responsibility: Adjudicator,
 			MayUse: []string{
 				"commitrequest",
 				"format/keyspace",
@@ -468,25 +475,22 @@ var defaultRules = Rules{
 			},
 		},
 		"journal": {
-			Responsibility: Journal,
-			MayUse:         []string{"format/logentry"},
+			MayUse:     []string{"format/logentry"},
+			MayTestUse: []string{"journal/mem"},
 		},
 		"journal/commitlog": {
-			Responsibility: Journal,
 			MayUse: []string{
 				"journal",
 				"format/logentry",
 			},
 		},
 		"journal/mem": {
-			Responsibility: Journal,
 			MayUse: []string{
 				"journal",
 				"format/logentry",
 			},
 		},
 		"storage/statemachine": {
-			Responsibility: Storage,
 			MayUse: []string{
 				"storage/kv",
 				"storage/stream",
@@ -498,11 +502,8 @@ var defaultRules = Rules{
 				"format/logentry",
 			},
 		},
-		"storage/filepool": {
-			Responsibility: Storage,
-		},
+		"storage/filepool": {},
 		"storage/kv": {
-			Responsibility: Storage,
 			MayUse: []string{
 				"storage/filepool",
 				"storage/kv/internal/base",
@@ -515,35 +516,24 @@ var defaultRules = Rules{
 				"format/keyspace/bitmap",
 			},
 		},
-		"storage/kv/internal/base": {
-			Responsibility: Storage,
-		},
+		"storage/kv/internal/base": {},
 		"storage/kv/internal/block": {
-			Responsibility: Storage,
-			MayUse:         []string{"storage/kv/internal/base"},
+			MayUse: []string{"storage/kv/internal/base"},
 		},
 		"storage/kv/internal/cache": {
-			Responsibility: Storage,
-			MayUse: []string{
-				"storage/kv/internal/base",
-				"storage/kv/internal/disk",
-			},
+			MayUse: []string{"storage/kv/internal/base"},
 		},
 		"storage/kv/internal/datafile": {
-			Responsibility: Storage,
 			MayUse: []string{
-				"storage/internal",
+				"storage/internal/binaryfuse",
 				"storage/kv/internal/base",
 				"storage/kv/internal/block",
 				"storage/kv/internal/cache",
 				"storage/kv/internal/disk",
 			},
 		},
-		"storage/kv/internal/disk": {
-			Responsibility: Storage,
-		},
+		"storage/kv/internal/disk": {},
 		"storage/kv/internal/engine": {
-			Responsibility: Storage,
 			MayUse: []string{
 				"storage/filepool",
 				"storage/kv/internal/base",
@@ -557,7 +547,6 @@ var defaultRules = Rules{
 			MayTestUse: []string{"storage/kv"},
 		},
 		"storage/kv/internal/manifest": {
-			Responsibility: Storage,
 			MayUse: []string{
 				"storage/kv/internal/base",
 				"storage/kv/internal/block",
@@ -565,8 +554,7 @@ var defaultRules = Rules{
 			},
 		},
 		"storage/kv/internal/memtable": {
-			Responsibility: Storage,
-			MayUse:         []string{"storage/kv/internal/base"},
+			MayUse: []string{"storage/kv/internal/base"},
 			MayTestUse: []string{
 				"storage/kv/internal/block",
 				"storage/kv/internal/cache",
@@ -575,7 +563,6 @@ var defaultRules = Rules{
 			},
 		},
 		"storage/kv/internal/valuefile": {
-			Responsibility: Storage,
 			MayUse: []string{
 				"storage/kv/internal/base",
 				"storage/kv/internal/block",
@@ -583,25 +570,19 @@ var defaultRules = Rules{
 			},
 		},
 		"storage/stream": {
-			Responsibility: Storage,
 			MayUse: []string{
 				"storage/filepool",
-				"storage/internal",
 				"format/keyspace/bitmap",
 				"format/logentry",
 			},
 		},
 		"storage/columnar": {
-			Responsibility: Storage,
 			MayUse: []string{
 				"storage/filepool",
-				"storage/internal",
 				"format/colpart",
 			},
 		},
-		"storage/internal": {
-			Responsibility: Storage,
-		},
+		"storage/internal/binaryfuse": {},
 		"commitrequest": {
 			MayUse: []string{
 				"format/keyspace",
@@ -670,72 +651,89 @@ func run(w io.Writer) (int, error) {
 	return 0, nil
 }
 
-// validateRules checks that r is internally consistent, free of cross-responsibility
-// allowlist edges, and forms a strict directed acyclic graph across components.
+// root returns the first element of the path rel.
+func root(rel string) string {
+	r, _, _ := strings.Cut(rel, "/")
+	return r
+}
+
+// privateParent returns the directory that holds the last internal element
+// of the path rel: Go lets only the packages under it import rel.
+func privateParent(rel string) (string, bool) {
+	i := strings.LastIndex(rel+"/", "/internal/")
+	if i < 0 {
+		return "", false
+	}
+	return rel[:i], true
+}
+
+// edgeErr returns why the component a may not list the component b in MayUse,
+// or in MayTestUse when test is true, or nil when it may.
+func edgeErr(r Rules, a, b string, test bool) error {
+	ka, kb := r.Roots[root(a)], r.Roots[root(b)]
+	switch {
+	case kb > ka:
+		return fmt.Errorf("%s (%s) may not use %s (%s) of a higher kind", a, ka, b, kb)
+	case !test && ka == Engine && kb == Engine && root(a) != root(b):
+		return fmt.Errorf("%s may not use %s; engines do not use each other", a, b)
+	case !test && strings.HasPrefix(a+"/", b+"/internal/"):
+		return fmt.Errorf("%s may not use %s, which holds it", a, b)
+	}
+	if p, ok := privateParent(b); ok && a != p && !strings.HasPrefix(a, p+"/") {
+		return fmt.Errorf("%s may not use %s, which is private to internal/%s", a, b, p)
+	}
+	return nil
+}
+
+// validateRules checks that r is internally consistent, that each edge obeys
+// edgeErr, and that MayUse forms a directed acyclic graph.
 func validateRules(r Rules) error {
-	seenFound := map[string]bool{}
-	for _, f := range r.Foundation {
-		if f == "" {
-			return errors.New("foundation contains an empty path")
+	for name, k := range r.Roots {
+		if name == "" || strings.Contains(name, "/") || k < Format || k > Entry {
+			return fmt.Errorf("invalid root %q of kind %s", name, k)
 		}
-		if seenFound[f] {
-			return fmt.Errorf("duplicate foundation entry %q", f)
+	}
+	seen := map[string]bool{}
+	for _, p := range slices.Concat(r.Leaf, r.Platform, slices.Sorted(maps.Keys(r.Components))) {
+		switch {
+		case p == "":
+			return errors.New("the rules contain an empty path")
+		case seen[p]:
+			return fmt.Errorf("the rules hold %q twice", p)
+		case isGen(p) || isTestOnly(p):
+			return fmt.Errorf("rule %q overlaps gen or test-only packages", p)
 		}
-		seenFound[f] = true
-		if isGen(f) || isTestOnly(f) {
-			return fmt.Errorf("foundation entry %q overlaps gen or test-only packages", f)
-		}
+		seen[p] = true
 	}
 
 	compNames := slices.Sorted(maps.Keys(r.Components))
 	for _, name := range compNames {
-		if name == "" {
-			return errors.New("components contains an empty key")
+		if _, ok := r.Roots[root(name)]; !ok {
+			return fmt.Errorf("component %q has the unclassified root %q", name, root(name))
 		}
-		if isGen(name) || isTestOnly(name) {
-			return fmt.Errorf("component %q overlaps gen or test-only packages", name)
-		}
-		if under(name, r.Foundation) {
-			return fmt.Errorf("component %q is under a foundation package", name)
-		}
-		for _, f := range r.Foundation {
-			if under(f, []string{name}) {
-				return fmt.Errorf("foundation package %q is under component %q", f, name)
+		if p, ok := privateParent(name); ok && p != root(name) {
+			if _, ok := r.Components[p]; !ok {
+				return fmt.Errorf("component %q is private to internal/%s, which is no component", name, p)
 			}
 		}
 		comp := r.Components[name]
-		seenUse := map[string]bool{}
-		for _, target := range comp.MayUse {
-			if target == name {
-				return fmt.Errorf("component %q lists itself in MayUse", name)
-			}
-			if seenUse[target] {
-				return fmt.Errorf("component %q lists %q twice in MayUse", name, target)
-			}
-			seenUse[target] = true
-			targetComp, ok := r.Components[target]
-			if !ok {
-				return fmt.Errorf("component %q MayUse references unknown component %q", name, target)
-			}
-			if comp.Responsibility != None && targetComp.Responsibility != None && comp.Responsibility != targetComp.Responsibility {
-				return fmt.Errorf("component %q (%s) MayUse references %q (%s) of another responsibility", name, comp.Responsibility, target, targetComp.Responsibility)
-			}
-		}
-		seenTest := map[string]bool{}
-		for _, target := range comp.MayTestUse {
-			switch {
-			case target == name:
-				return fmt.Errorf("component %q lists itself in MayTestUse", name)
-			case seenTest[target]:
-				return fmt.Errorf("component %q lists %q twice in MayTestUse", name, target)
-			case seenUse[target]:
-				return fmt.Errorf("component %q lists %q in both MayUse and MayTestUse", name, target)
-			case slices.Contains(upperComponents, target):
-				return fmt.Errorf("component %q MayTestUse references %q; the tests of a lower layer do not import the server or the command line", name, target)
-			}
-			seenTest[target] = true
-			if _, ok := r.Components[target]; !ok {
-				return fmt.Errorf("component %q MayTestUse references unknown component %q", name, target)
+		for i, list := range [][]string{comp.MayUse, comp.MayTestUse} {
+			field := []string{"MayUse", "MayTestUse"}[i]
+			for j, target := range list {
+				switch {
+				case target == name:
+					return fmt.Errorf("component %q lists itself in %s", name, field)
+				case slices.Contains(list[:j], target):
+					return fmt.Errorf("component %q lists %q twice in %s", name, target, field)
+				case i == 1 && slices.Contains(comp.MayUse, target):
+					return fmt.Errorf("component %q lists %q in both MayUse and MayTestUse", name, target)
+				}
+				if _, ok := r.Components[target]; !ok {
+					return fmt.Errorf("component %q %s references unknown component %q", name, field, target)
+				}
+				if err := edgeErr(r, name, target, i == 1); err != nil {
+					return fmt.Errorf("component %q %s: %w", name, field, err)
+				}
 			}
 		}
 	}
@@ -815,178 +813,206 @@ func listPackages(dir, tag string, args ...string) ([]Package, error) {
 	}
 }
 
-// check returns a finding for each unclassified package under internal/, each
-// forbidden import across internal/ boundaries, each non-test import of a
-// test-only package from cmd/..., and each forbidden internal/ import from
-// test/conformance or test/boundary.
+// Tier is the kind of rule that holds a package of internal/.
+type Tier int
+
+const (
+	Unruled Tier = iota
+	Gen
+	Leaf
+	Platform
+	Comp
+)
+
+// owner is the rule that holds the code of a package: its tier and, for a
+// component, the path of the component.
+type owner struct {
+	tier Tier
+	comp string
+}
+
+func (o owner) String() string {
+	switch o.tier {
+	case Gen:
+		return "generated package"
+	case Leaf:
+		return "leaf foundation package"
+	case Platform:
+		return "platform foundation package"
+	case Unruled:
+		return "package without a rule"
+	case Comp:
+	}
+	return "component " + o.comp
+}
+
+// ownerOf returns the rule of the exact path internal/<rel>, which is not a
+// test-only helper.
+func ownerOf(r Rules, rel string) owner {
+	switch {
+	case isGen(rel):
+		return owner{tier: Gen}
+	case slices.Contains(r.Leaf, rel):
+		return owner{tier: Leaf}
+	case slices.Contains(r.Platform, rel):
+		return owner{tier: Platform}
+	}
+	if _, ok := r.Components[rel]; ok {
+		return owner{tier: Comp, comp: rel}
+	}
+	return owner{}
+}
+
+// helperOwner returns the rule of the test-only helper internal/<rel>: the
+// rule of the package whose test code it is, and the rule of a platform
+// package under internal/testkit/.
+func helperOwner(r Rules, rel string) owner {
+	if strings.HasPrefix(rel, "testkit/") {
+		return owner{tier: Platform}
+	}
+	return ownerOf(r, imported(rel))
+}
+
+// imported returns the package whose rule an import of internal/<rel> obeys.
+// A test-only helper outside internal/testkit/ is test code of the package of
+// its parent directory, so an import of the helper is an import of that
+// package.
+func imported(rel string) string {
+	for isTestOnly(rel) && !strings.HasPrefix(rel, "testkit/") {
+		rel = path.Dir(rel)
+	}
+	return rel
+}
+
+// check returns a finding for each package under internal/ without a rule,
+// each forbidden import across internal/ boundaries, and each forbidden import
+// of cmd/... and of the suites under test/.
 func check(r Rules, pkgs []Package) []string {
 	var findings []string
 	for _, p := range pkgs {
-		if isCmd(p.ImportPath) {
-			pkgName := strings.TrimPrefix(p.ImportPath, module+"/")
-			for _, imp := range p.Imports {
-				to, ok := strings.CutPrefix(imp, prefix)
-				if !ok {
-					continue
-				}
-				switch {
-				case isTestOnly(to):
-					findings = append(findings, fmt.Sprintf("%s imports internal/%s, which only test files use", pkgName, to))
-				case isUnder(p.ImportPath, "cmd/osmia") && !osmiaAllowedInternal(to):
-					findings = append(findings, fmt.Sprintf("%s imports internal/%s; %s", pkgName, to, osmiaPolicy))
-				}
-			}
-			if isUnder(p.ImportPath, "cmd/osmia") {
-				findings = append(findings, checkSuiteImports(
-					Package{ImportPath: p.ImportPath, TestImports: p.TestImports, XTestImports: p.XTestImports},
-					func(to string) bool { return osmiaAllowedInternal(to) || isTestOnly(to) },
-					osmiaPolicy+", and the test-only helpers in its tests",
-				)...)
-			}
-			continue
-		}
-		if isConformance(p.ImportPath) {
-			findings = append(findings, checkSuiteImports(
-				p,
-				conformanceAllowedInternal,
-				"test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, internal/gen/osmia/v1/..., and internal/gen/defs/...",
-			)...)
-			continue
-		}
-		if isBoundary(p.ImportPath) {
-			findings = append(findings, checkSuiteImports(
-				p,
-				boundaryAllowedInternal,
-				"test/boundary may import only internal/journal/..., internal/format/logentry, internal/environment/..., and internal/testkit/...",
-			)...)
-			continue
-		}
-		if isUnder(p.ImportPath, "test/harness/history") {
+		prod := Package{ImportPath: p.ImportPath, Imports: p.Imports}
+		tests := Package{ImportPath: p.ImportPath, TestImports: p.TestImports, XTestImports: p.XTestImports}
+		switch {
+		case isUnder(p.ImportPath, "cmd"):
+			findings = append(findings, checkSuiteImports(prod, cmdAllowedInternal, cmdPolicy)...)
+			findings = append(findings, checkSuiteImports(tests, cmdTestAllowedInternal, cmdTestPolicy)...)
+		case isUnder(p.ImportPath, "test/conformance"):
+			findings = append(findings, checkSuiteImports(p, conformanceAllowedInternal, conformancePolicy)...)
+			findings = append(findings, checkModuleImports(p, conformanceAllowedModule, conformanceModulePolicy)...)
+		case isUnder(p.ImportPath, "test/querygen") || isUnder(p.ImportPath, "test/rangegen"):
+			findings = append(findings, checkSuiteImports(prod, generatorAllowedInternal, generatorPolicy)...)
+			findings = append(findings, checkModuleImports(prod, generatorAllowedModule, generatorModulePolicy)...)
+		case isUnder(p.ImportPath, "test/boundary"):
+			findings = append(findings, checkSuiteImports(p, boundaryAllowedInternal, boundaryPolicy)...)
+		case isUnder(p.ImportPath, "test/harness/history"):
 			findings = append(findings, checkSuiteImports(p, historyAllowedInternal, historyPolicy)...)
 			findings = append(findings, checkModuleImports(p, historyAllowedModule, historyModulePolicy)...)
-			continue
-		}
-		if isUnder(p.ImportPath, "test/harness/sqlmodel") {
+		case isUnder(p.ImportPath, "test/harness/sqlmodel"):
 			findings = append(findings, checkSuiteImports(p, sqlmodelAllowedInternal, sqlmodelPolicy)...)
 			findings = append(findings, checkModuleImports(p, sqlmodelAllowedModule, sqlmodelModulePolicy)...)
-			continue
-		}
-		if isUnder(p.ImportPath, "test/harness/check") {
+		case isUnder(p.ImportPath, "test/harness/check"):
 			findings = append(findings, checkSuiteImports(p, checkAllowedInternal, checkPolicy)...)
 			findings = append(findings, checkModuleImports(p, checkAllowedModule, checkModulePolicy)...)
-			continue
+		default:
+			if from, ok := strings.CutPrefix(p.ImportPath, prefix); ok {
+				findings = append(findings, checkPackage(r, p, from)...)
+			}
 		}
-
-		from, ok := strings.CutPrefix(p.ImportPath, prefix)
-		if !ok {
-			continue
-		}
-		if slices.Contains(r.GroupingDirs, from) {
-			findings = append(findings, fmt.Sprintf("internal/%s is a grouping directory and must hold no Go files", from))
-			continue
-		}
-		if isTestOnly(from) {
-			continue
-		}
-
-		fromGen := isGen(from)
-		fromFound := !fromGen && under(from, r.Foundation)
-		var fromKey string
-		var fromComp Component
-		if !fromGen && !fromFound {
-			var compOk bool
-			fromKey, compOk = owner(r, from)
-			if !compOk {
-				findings = append(findings, fmt.Sprintf("internal/%s has no architecture rule: classify it in tools/archcheck", from))
-				continue
-			}
-			fromComp = r.Components[fromKey]
-		}
-
-		for _, imp := range p.Imports {
-			to, ok := strings.CutPrefix(imp, prefix)
-			if !ok {
-				continue
-			}
-			if slices.Contains(r.GroupingDirs, to) {
-				continue
-			}
-			if isTestOnly(to) {
-				findings = append(findings, fmt.Sprintf("internal/%s imports internal/%s, which only test files use", from, to))
-				continue
-			}
-			if fromGen {
-				if !isGen(to) {
-					findings = append(findings, fmt.Sprintf("internal/%s imports internal/%s; generated packages under internal/gen use no other internal package", from, to))
-				}
-				continue
-			}
-			if fromFound {
-				if !isGen(to) && !under(to, r.Foundation) {
-					findings = append(findings, fmt.Sprintf("internal/%s imports internal/%s; foundation packages use only foundation packages and internal/gen", from, to))
-				}
-				continue
-			}
-			if isGen(to) || under(to, r.Foundation) {
-				continue
-			}
-			toKey, ok := owner(r, to)
-			if !ok || toKey == fromKey {
-				continue
-			}
-			if slices.Contains(fromComp.MayUse, toKey) {
-				continue
-			}
-			toComp := r.Components[toKey]
-			if fromComp.Responsibility != None && toComp.Responsibility != None && fromComp.Responsibility != toComp.Responsibility {
-				findings = append(findings, fmt.Sprintf("internal/%s of %s imports internal/%s of %s; responsibilities do not import each other", from, fromComp.Responsibility, to, toComp.Responsibility))
-				continue
-			}
-			findings = append(findings, fmt.Sprintf("internal/%s (component %s) imports internal/%s (component %s), which is not in its allowed dependencies", from, fromKey, to, toKey))
-		}
-		findings = append(findings, checkTestImports(r, p, from, fromKey)...)
 	}
 	return findings
 }
 
-// checkTestImports returns a finding for each import of the test files of
-// the package internal/<from> that the rules do not allow. The test files
-// may import what the package may import, the test-only helpers, and the
-// components of MayTestUse of the component fromKey. They do not import the
-// server or the command line from another component. fromKey is "" for a
-// generated or foundation package, whose test files import only generated,
-// foundation, and test-only packages.
-func checkTestImports(r Rules, p Package, from, fromKey string) []string {
+// checkPackage returns the findings of the package internal/<from>.
+func checkPackage(r Rules, p Package, from string) []string {
+	if isTestOnly(from) {
+		o := helperOwner(r, from)
+		if o.tier == Unruled {
+			return []string{fmt.Sprintf("internal/%s is a test-only helper of internal/%s, which has no architecture rule: classify it in tools/archcheck", from, imported(from))}
+		}
+		who := fmt.Sprintf("internal/%s (test code of the %s) imports", from, o)
+		return checkImports(r, o, who, slices.Concat(p.Imports, p.TestImports, p.XTestImports), nil, true)
+	}
+	o := ownerOf(r, from)
+	if o.tier == Unruled {
+		return []string{fmt.Sprintf("internal/%s has no architecture rule: classify it in tools/archcheck", from)}
+	}
+	who := fmt.Sprintf("internal/%s (%s)", from, o)
+	findings := checkImports(r, o, who+" imports", p.Imports, nil, false)
+	return append(findings, checkImports(r, o, "test files of "+who+" import", slices.Concat(p.TestImports, p.XTestImports), p.Imports, true)...)
+}
+
+// checkImports returns a finding for each import of imports, outside skip,
+// that the code of the owner o may not import. test tells whether the code
+// is test code.
+func checkImports(r Rules, o owner, who string, imports, skip []string, test bool) []string {
 	var findings []string
-	seen := map[string]bool{}
-	for _, imp := range slices.Concat(p.TestImports, p.XTestImports) {
+	var seen []string
+	for _, imp := range imports {
 		to, ok := strings.CutPrefix(imp, prefix)
-		if !ok || seen[to] || slices.Contains(p.Imports, imp) || slices.Contains(r.GroupingDirs, to) {
+		if !ok || slices.Contains(seen, to) || slices.Contains(skip, imp) {
 			continue
 		}
-		seen[to] = true
-		if isTestOnly(to) || isGen(to) || under(to, r.Foundation) {
-			continue
+		seen = append(seen, to)
+		if why := importErr(r, o, to, test); why != "" {
+			findings = append(findings, fmt.Sprintf("%s internal/%s; %s", who, to, why))
 		}
-		toKey, ok := owner(r, to)
-		if !ok || toKey == fromKey {
-			continue
-		}
-		if fromKey == "" {
-			findings = append(findings, fmt.Sprintf("test files of internal/%s import internal/%s; the tests of generated and foundation packages use only generated, foundation, and test-only packages", from, to))
-			continue
-		}
-		if slices.Contains(upperComponents, toKey) {
-			findings = append(findings, fmt.Sprintf("test files of internal/%s (component %s) import internal/%s (component %s); the tests of a lower layer do not import the server or the command line", from, fromKey, to, toKey))
-			continue
-		}
-		comp := r.Components[fromKey]
-		if slices.Contains(comp.MayUse, toKey) || slices.Contains(comp.MayTestUse, toKey) {
-			continue
-		}
-		findings = append(findings, fmt.Sprintf("test files of internal/%s (component %s) import internal/%s (component %s), which is in neither its MayUse nor its MayTestUse", from, fromKey, to, toKey))
 	}
 	return findings
+}
+
+// importErr returns why the code of the owner o may not import internal/<to>,
+// or "" when it may. test tells whether the code is test code.
+func importErr(r Rules, o owner, to string, test bool) string {
+	if isTestOnly(to) {
+		switch {
+		case !test:
+			return "only test files use it"
+		case strings.HasPrefix(to, "testkit/"):
+			return ""
+		}
+	}
+	t := ownerOf(r, imported(to))
+	switch o.tier {
+	case Unruled:
+		return ""
+	case Gen:
+		if t.tier != Gen && t.tier != Unruled {
+			return "generated packages under internal/gen use no other internal package"
+		}
+		return ""
+	case Leaf:
+		if t.tier == Platform || t.tier == Comp {
+			return "leaf foundation packages use only leaf foundation packages and internal/gen"
+		}
+		return ""
+	case Platform:
+		if t.tier == Comp {
+			return "platform foundation packages use only foundation packages and internal/gen"
+		}
+		return ""
+	case Comp:
+	}
+	switch t.tier {
+	case Unruled, Gen, Leaf:
+		return ""
+	case Platform:
+		if r.Roots[root(o.comp)] == Format {
+			return "format components use no platform foundation package"
+		}
+		return ""
+	case Comp:
+	}
+	comp := r.Components[o.comp]
+	if t.comp == o.comp || slices.Contains(comp.MayUse, t.comp) || test && slices.Contains(comp.MayTestUse, t.comp) {
+		return ""
+	}
+	if err := edgeErr(r, o.comp, t.comp, test); err != nil {
+		return err.Error()
+	}
+	if test {
+		return fmt.Sprintf("component %s lists %s in neither MayUse nor MayTestUse", o.comp, t.comp)
+	}
+	return fmt.Sprintf("component %s does not list %s in MayUse", o.comp, t.comp)
 }
 
 func checkSuiteImports(p Package, allowed func(string) bool, policy string) []string {
@@ -1030,16 +1056,21 @@ func checkModuleImports(p Package, allowed func(string) bool, policy string) []s
 	return findings
 }
 
-// The rules of test/harness/history, test/harness/sqlmodel, and
-// test/harness/check.
+// The rules of the commands and of the suites under test/.
 const (
-	checkPolicy          = "test/harness/check may import only the packages of internal/ that tools/archcheck lists for it, and no binder, planner, executor, Adjudicator, node, or server"
-	osmiaPolicy          = "cmd/osmia may import only internal/cli, internal/server, internal/process/{config,halt,memlimit}, internal/logging, internal/environment/clock, internal/testkit/testport, and internal/gen/..."
-	checkModulePolicy    = "test/harness/check may import of the module only test/harness/history and test/harness/sqlmodel"
-	historyPolicy        = "test/harness/history may import only internal/format/..., internal/gen/..., and internal/testkit/leakcheck"
-	historyModulePolicy  = "test/harness/history may import no package of the module outside internal/"
-	sqlmodelPolicy       = "test/harness/sqlmodel may import only internal/queryprocessor/sql/syntax, internal/queryprocessor/catalog, internal/queryprocessor/types/..., internal/format/..., internal/gen/..., and internal/testkit/leakcheck"
-	sqlmodelModulePolicy = "test/harness/sqlmodel may import of the module only test/harness/history"
+	cmdPolicy               = "the commands under cmd/ may import only internal/cli, internal/server, internal/process/{config,halt,memlimit}, internal/logging, internal/environment/clock, internal/testkit/testport, and internal/gen/..."
+	cmdTestPolicy           = cmdPolicy + ", and in their tests the test-only helpers of internal/testkit/ and of those packages"
+	conformancePolicy       = "test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, internal/gen/osmia/v1/..., and internal/gen/defs/..."
+	conformanceModulePolicy = "test/conformance may import of the module only test/querygen and test/rangegen"
+	generatorPolicy         = "the code of test/querygen and test/rangegen, which test/conformance runs, may import only internal/format/keyspace/bitmap, internal/testkit/choice, and internal/testkit/testport"
+	generatorModulePolicy   = "the code of test/querygen and test/rangegen, which test/conformance runs, may import no package of the module outside internal/"
+	boundaryPolicy          = "test/boundary may import only internal/journal/..., internal/format/logentry, internal/environment/..., and internal/testkit/..."
+	checkPolicy             = "test/harness/check may import only the packages of internal/ that tools/archcheck lists for it, and no binder, planner, executor, Adjudicator, node, or server"
+	checkModulePolicy       = "test/harness/check may import of the module only test/harness/history and test/harness/sqlmodel"
+	historyPolicy           = "test/harness/history may import only internal/format/..., internal/gen/..., and internal/testkit/leakcheck"
+	historyModulePolicy     = "test/harness/history may import no package of the module outside internal/"
+	sqlmodelPolicy          = "test/harness/sqlmodel may import only internal/queryprocessor/sql/syntax, internal/queryprocessor/catalog, internal/queryprocessor/types/..., internal/format/..., internal/gen/..., and internal/testkit/leakcheck"
+	sqlmodelModulePolicy    = "test/harness/sqlmodel may import of the module only test/harness/history"
 )
 
 // historyAllowedInternal reports whether test/harness/history may import
@@ -1114,10 +1145,17 @@ var checkInternal = []string{
 // internal/<to>: a package of checkInternal.
 func checkAllowedInternal(to string) bool { return slices.Contains(checkInternal, to) }
 
-// osmiaInternal are the packages of internal/ outside internal/gen that the
-// command cmd/osmia may import. The command parses its flags and starts the
+// checkAllowedModule reports whether test/harness/check may import the
+// package <to> of the module: the history and the model of SQL, and not the
+// harness that runs a server.
+func checkAllowedModule(to string) bool {
+	return under(to, []string{"test/harness/history", "test/harness/sqlmodel"})
+}
+
+// cmdInternal are the packages of internal/ outside internal/gen that the
+// commands under cmd/ may import. A command parses its flags and starts the
 // server or the command line client, so it uses no layer below them.
-var osmiaInternal = []string{
+var cmdInternal = []string{
 	"cli",
 	"environment/clock",
 	"logging",
@@ -1128,17 +1166,60 @@ var osmiaInternal = []string{
 	"testkit/testport",
 }
 
-// osmiaAllowedInternal reports whether cmd/osmia may import internal/<to>: a
-// package under internal/gen, or of osmiaInternal.
-func osmiaAllowedInternal(to string) bool {
-	return isGen(to) || slices.Contains(osmiaInternal, to)
+// cmdAllowedInternal reports whether a command may import internal/<to>: a
+// package under internal/gen, or of cmdInternal.
+func cmdAllowedInternal(to string) bool {
+	return isGen(to) || slices.Contains(cmdInternal, to)
 }
 
-// checkAllowedModule reports whether test/harness/check may import the
-// package <to> of the module: the history and the model of SQL, and not the
-// harness that runs a server.
-func checkAllowedModule(to string) bool {
-	return under(to, []string{"test/harness/history", "test/harness/sqlmodel"})
+// cmdTestAllowedInternal reports whether the test files of a command may
+// import internal/<to>: what a command may import, the test-only helpers
+// under internal/testkit/, and the test-only helpers of those packages.
+func cmdTestAllowedInternal(to string) bool {
+	return cmdAllowedInternal(imported(to)) || isTestOnly(to) && strings.HasPrefix(to, "testkit/")
+}
+
+// conformanceAllowedInternal reports whether test/conformance may import
+// internal/<to>. Only test-runner plumbing and generated definitions are
+// permitted so conformance tests stay black-box.
+func conformanceAllowedInternal(to string) bool {
+	return under(to, []string{"testkit/leakcheck", "testkit/testworkers", "environment/clock", "gen/osmia/v1", "gen/defs"})
+}
+
+// conformanceAllowedModule reports whether test/conformance may import the
+// package <to> of the module: the generators of statements, and not the
+// harness, which runs a server in the process.
+func conformanceAllowedModule(to string) bool {
+	return under(to, []string{"test/querygen", "test/rangegen"})
+}
+
+// generatorInternal are the packages of internal/ that the code of the
+// generators test/querygen and test/rangegen may import. Black-box
+// conformance tests run the generators, so the code of the generators
+// imports no package that runs the server: only a byte format, the choices
+// of a test, and the test ports. Their own test files run a node and may
+// import more.
+var generatorInternal = []string{
+	"format/keyspace/bitmap",
+	"testkit/choice",
+	"testkit/testport",
+}
+
+// generatorAllowedInternal reports whether the code of a generator may
+// import internal/<to>: a package of generatorInternal.
+func generatorAllowedInternal(to string) bool { return slices.Contains(generatorInternal, to) }
+
+// generatorAllowedModule reports whether the code of a generator may import
+// the package <to> of the module outside internal/: none, so that no import
+// of test/conformance reaches the harness that runs a server.
+func generatorAllowedModule(string) bool { return false }
+
+// boundaryAllowedInternal reports whether test/boundary may import
+// internal/<to>. Boundary tests check the Journal contract with a recorder in
+// place of Storage and never import Storage, Adjudicator, Query Processor, or
+// node packages.
+func boundaryAllowedInternal(to string) bool {
+	return under(to, []string{"journal", "format/logentry", "environment", "testkit"})
 }
 
 // isUnder reports whether the package importPath is the package rel of the
@@ -1160,7 +1241,7 @@ func isTestOnly(rel string) bool {
 
 // isGen reports whether internal/<rel> is under internal/gen/.
 func isGen(rel string) bool {
-	return rel == "gen" || strings.HasPrefix(rel, "gen/")
+	return under(rel, []string{"gen"})
 }
 
 // under reports whether rel equals one of paths or is inside a subtree of paths.
@@ -1171,67 +1252,4 @@ func under(rel string, paths []string) bool {
 		}
 	}
 	return false
-}
-
-// owner returns the longest registered component key that equals rel or is an
-// ancestor directory of rel. Under a directory of r.LeafTrees, only the key
-// rel itself owns rel.
-func owner(r Rules, rel string) (string, bool) {
-	if _, ok := r.Components[rel]; ok {
-		return rel, true
-	}
-	for _, t := range r.LeafTrees {
-		if strings.HasPrefix(rel, t+"/") {
-			return "", false
-		}
-	}
-	for p := rel; ; {
-		if _, ok := r.Components[p]; ok {
-			return p, true
-		}
-		i := strings.LastIndexByte(p, '/')
-		if i < 0 {
-			return "", false
-		}
-		p = p[:i]
-	}
-}
-
-func isCmd(importPath string) bool {
-	return importPath == module+"/cmd" || strings.HasPrefix(importPath, module+"/cmd/")
-}
-
-func isConformance(importPath string) bool {
-	return importPath == module+"/test/conformance" || strings.HasPrefix(importPath, module+"/test/conformance/")
-}
-
-func isBoundary(importPath string) bool {
-	return importPath == module+"/test/boundary" || strings.HasPrefix(importPath, module+"/test/boundary/")
-}
-
-// conformanceAllowedInternal reports whether test/conformance may import
-// internal/<to>. Only test-runner plumbing and generated definitions are
-// permitted so conformance tests stay black-box.
-func conformanceAllowedInternal(to string) bool {
-	return to == "testkit/leakcheck" ||
-		to == "testkit/testworkers" ||
-		to == "environment/clock" ||
-		to == "gen/osmia/v1" ||
-		strings.HasPrefix(to, "gen/osmia/v1/") ||
-		to == "gen/defs" ||
-		strings.HasPrefix(to, "gen/defs/")
-}
-
-// boundaryAllowedInternal reports whether test/boundary may import
-// internal/<to>. Boundary tests check the Journal contract with a recorder in
-// place of Storage and never import Storage, Adjudicator, Query Processor, or
-// node packages.
-func boundaryAllowedInternal(to string) bool {
-	return to == "journal" ||
-		strings.HasPrefix(to, "journal/") ||
-		to == "format/logentry" ||
-		to == "environment" ||
-		strings.HasPrefix(to, "environment/") ||
-		to == "testkit" ||
-		strings.HasPrefix(to, "testkit/")
 }

@@ -378,3 +378,110 @@ func TestAChainOfPagesTakesARowBackPastAPageThatStopped(t *testing.T) {
 		t.Fatalf("violations = %v, want none", c.violations)
 	}
 }
+
+// A walk of the pages of one Transaction reads one state. A page that
+// stopped at the limit of its scan with no row does not tell where it
+// stopped, so the reads of the walk fit the state before a commit that
+// ended before the walk began, and the state after it. The walk gives the
+// rows of the read at the state after the commit, and the check passes it.
+// A walk that misses a row at each state of its window is a violation.
+func TestAWalkWithAPageThatStoppedWithNoRowReadsAStateOfItsWindow(t *testing.T) {
+	const sql = "SELECT k, v FROM t WHERE v >= 0 ORDER BY k"
+	tbl := catalog.NewTable(10)
+	k, err := tbl.AddColumn("k", types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tbl.AddColumn("v", types.Of(types.Int64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tbl.SetPrimaryKey("t_pk", []catalog.ColumnID{k}); err != nil {
+		t.Fatal(err)
+	}
+	// The commit at LSN 2 takes the row k = 1 out of WHERE.
+	excluded := append([][]history.Value{{history.Int64Value(1), history.Int64Value(-10)}}, kRows(2, 3)...)
+	type page struct {
+		token, dir string
+		rows       [][]history.Value
+		next, prev string
+	}
+	for _, c := range []struct {
+		name       string
+		second     [][]history.Value
+		violations []string
+	}{
+		{name: "the rows of the later state", second: kRows(2, 3)},
+		{name: "a missing row", second: kRows(3), violations: []string{"forward pagination", "backward pagination"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			pages := []page{
+				{"", history.PageForward, kRows(), "n1", ""},
+				{"n1", history.PageForward, c.second, "", "p2"},
+				{"p2", history.PageBackward, kRows(), "n3", "p3"},
+				{"p3", history.PageBackward, kRows(), "n4", ""},
+			}
+			walk := history.Op{
+				ID: 2, Outcome: history.OK, Invoked: 3, Ended: 6,
+				Request:  &history.Request{Method: history.MethodTransaction, ReadOnly: true},
+				Response: &history.Response{},
+			}
+			for _, p := range pages {
+				walk.Request.Steps = append(walk.Request.Steps, history.Step{SQL: sql, PageSize: 2, PageToken: p.token, PageDir: p.dir})
+				walk.Response.Results = append(walk.Response.Results, history.StepResult{
+					Count: uint64(len(p.rows)), Columns: []history.Column{{Name: "k"}, {Name: "v"}}, Rows: p.rows, NextPageToken: p.next, PrevPageToken: p.prev,
+				})
+			}
+			write := func(id, invoked, ended int, sql string) history.Op {
+				return history.Op{
+					ID: id, Outcome: history.OK, Invoked: invoked, Ended: ended,
+					Request:  &history.Request{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: sql}}},
+					Response: &history.Response{Results: []history.StepResult{{Count: 1}}},
+				}
+			}
+			ops := []history.Op{
+				write(0, 0, 1, "INSERT INTO t (k, v) VALUES (1, 10), (2, 20), (3, 30)"),
+				write(1, 2, 4, "UPDATE t SET v = -10 WHERE k = 1"),
+				walk,
+			}
+			var stmts [][]syntax.Statement
+			for _, op := range ops {
+				var s []syntax.Statement
+				for _, st := range op.Request.Steps {
+					p, err := syntax.Parse(st.SQL)
+					if err != nil {
+						t.Fatal(err)
+					}
+					s = append(s, p.Statement)
+				}
+				stmts = append(stmts, s)
+			}
+			m := newTxModel()
+			m.versions = map[string][]*tableVersion{"t": {{lsn: 1, table: tbl, rows: kRows(1, 2, 3)}, {lsn: 2, table: tbl, rows: excluded}}}
+			ch := &TxChecker{
+				ops: ops, statements: stmts, model: m,
+				refused: map[int]bool{}, group: []int{-1, -1, -1},
+				committed:         map[int][]logentry.LSN{0: {1}, 1: {2}},
+				commitOp:          map[logentry.LSN]int{1: 0, 2: 1},
+				lsns:              []logentry.LSN{1, 2},
+				matchedLSN:        map[int]logentry.LSN{},
+				matchedSharedSnap: map[int]sharedSnap{},
+				scenes:            Scenes{},
+			}
+			ch.buildTokenBounds()
+			if err := ch.checkReads(); err != nil {
+				t.Fatalf("checkReads = %v, want no error", err)
+			}
+			if err := ch.checkSingleSnapshotPagination(); err != nil {
+				t.Fatalf("checkSingleSnapshotPagination = %v, want no error", err)
+			}
+			if len(ch.violations) != len(c.violations) {
+				t.Fatalf("violations = %v, want %d of TX-3", ch.violations, len(c.violations))
+			}
+			for n, v := range ch.violations {
+				if v.Invariant != "TX-3" || !strings.Contains(v.Message, c.violations[n]) {
+					t.Errorf("violation %d = %v, want TX-3 on the %s", n, v, c.violations[n])
+				}
+			}
+		})
+	}
+}

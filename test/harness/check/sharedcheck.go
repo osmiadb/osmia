@@ -922,8 +922,9 @@ func (iv shardLSNInterval) leastAtOrAbove(target logentry.LSN) (logentry.LSN, bo
 // matchTenantSharedIn checks whether a tenanted read that touches a SHARED
 // table matches a same-epoch, causally consistent pair of snapshots
 // (tenantShardLSN, shard0LSN) within each shard's real-time window, preserving
-// TX-3 causality and TX-4 read-after-write visibility on both shards.
-func (c *TxChecker) matchTenantSharedIn(i int, obs []observation, done []int) (sharedSnap, bool, error) {
+// TX-3 causality and TX-4 read-after-write visibility on both shards. A pair
+// must also pass accept, when it is not nil.
+func (c *TxChecker) matchTenantSharedIn(i int, obs []observation, done []int, accept acceptState) (sharedSnap, bool, error) {
 	const maxPairs = 4096
 	sm := shardmap.Default()
 	tn := c.ops[i].Request.Tenant
@@ -1084,9 +1085,13 @@ func (c *TxChecker) matchTenantSharedIn(i int, obs []observation, done []int) (s
 					return sharedSnap{}, false, nil
 				}
 				evals++
-				matched, err := c.model.matchesWithSource(obs, func(reqTn string) source {
+				srcOf := func(reqTn string) source {
 					return c.model.tenantSharedSource(mLSN, tLSN, s0LSN, reqTn)
-				}, 0, c.tokenBounds)
+				}
+				matched, err := c.model.matchesWithSource(obs, srcOf, 0, c.tokenBounds)
+				if err == nil && matched && accept != nil {
+					matched, err = accept(srcOf)
+				}
 				if err != nil {
 					return sharedSnap{}, false, err
 				}

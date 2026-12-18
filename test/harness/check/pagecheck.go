@@ -579,7 +579,15 @@ func (c *TxChecker) checkPageChains() {
 // backward walk equivalence against the unpaginated reference model for
 // multi-page single-snapshot ExecuteTx / Transaction operations, and counts
 // SceneInteractiveSameSnapshotPagination.
+//
+// The pages of a walk read one state. checkReads matched the reads of the
+// operation at the first state that each page fits, but a page that stopped
+// past ScanLimit with no row does not tell where it stopped, and so fits
+// more than one state of the window of the operation. When the walk does not
+// give the rows of the read at that state, the check looks for a state of
+// the window that the reads and the walk both match.
 func (c *TxChecker) checkSingleSnapshotPagination() error {
+	done := c.done()
 	for i, op := range c.ops {
 		if op.Request == nil || op.Request.Method == history.MethodQuery || Replayed(op) || c.refused[i] {
 			continue
@@ -704,31 +712,58 @@ func (c *TxChecker) checkSingleSnapshotPagination() error {
 		// Verify forward concatenation and backward walk against the unpaginated
 		// model result with PK tie-breaking at snapLSN.
 		if fwdComplete && fwdChained {
-			src := c.model.source(snapLSN, op.Request.Tenant)
-			if !hasSnap && hasSharedSnap {
-				src = c.model.tenantSharedSource(snapShared.meta, snapShared.tenant, snapShared.shard0, op.Request.Tenant)
+			var bwdAll []string
+			hasBwd := bwdComplete && bwdChained && len(bwdPages) > 0
+			if hasBwd {
+				for p := len(bwdPages) - 1; p >= 0; p-- {
+					bwdAll = append(bwdAll, bwdPages[p]...)
+				}
+				bwdAll = append(bwdAll, lastFwdPage...)
 			}
-			ps, err := spec.page(c.model, src, op.Request.Tenant, firstStep.Params)
-			if _, failed := errors.AsType[*sqlmodel.FailError](err); err != nil && !failed {
+			// walk returns the rows of the unpaginated read on the state
+			// whose tables srcOf gives, and whether the forward and the
+			// backward walks give them. failed is true when the read fails
+			// on the state.
+			walk := func(srcOf func(tn string) source) (want []string, fwdOK, bwdOK, failed bool, err error) {
+				ps, err := spec.page(c.model, srcOf(op.Request.Tenant), op.Request.Tenant, firstStep.Params)
+				if _, f := errors.AsType[*sqlmodel.FailError](err); f {
+					return nil, false, false, true, nil
+				}
+				if err != nil {
+					return nil, false, false, false, err
+				}
+				want = make([]string, len(ps.Rows))
+				for r, pr := range ps.Rows {
+					want[r] = pr.Text
+				}
+				return want, slices.Equal(fwdRows, want), !hasBwd || slices.Equal(bwdAll, want), false, nil
+			}
+			srcOf := func(tn string) source { return c.model.source(snapLSN, tn) }
+			if !hasSnap && hasSharedSnap {
+				srcOf = func(tn string) source {
+					return c.model.tenantSharedSource(snapShared.meta, snapShared.tenant, snapShared.shard0, tn)
+				}
+			}
+			wantAll, fwdOK, bwdOK, failed, err := walk(srcOf)
+			if err != nil {
 				return fmt.Errorf("operation %d at LSN %d: %w", op.ID, snapLSN, err)
 			}
-			if err == nil {
-				wantAll := make([]string, len(ps.Rows))
-				for r, pr := range ps.Rows {
-					wantAll[r] = pr.Text
+			if !failed && (!fwdOK || !bwdOK) && !fromCommit {
+				found, err := c.matchWalk(i, hasSnap, done, func(srcOf func(tn string) source) (bool, error) {
+					_, fwdOK, bwdOK, failed, err := walk(srcOf)
+					return !failed && fwdOK && bwdOK, err
+				})
+				if err != nil {
+					return fmt.Errorf("operation %d: %w", op.ID, err)
 				}
-				if !slices.Equal(fwdRows, wantAll) {
+				fwdOK, bwdOK = fwdOK || found, bwdOK || found
+			}
+			if !failed {
+				if !fwdOK {
 					c.add("TX-3", "single-snapshot forward pagination of operation %d at LSN %d returned %d rows, differing from the unpaginated PK-tie-broken result (%d rows)", op.ID, snapLSN, len(fwdRows), len(wantAll))
 				}
-				if bwdComplete && bwdChained && len(bwdPages) > 0 {
-					var bwdAll []string
-					for p := len(bwdPages) - 1; p >= 0; p-- {
-						bwdAll = append(bwdAll, bwdPages[p]...)
-					}
-					bwdAll = append(bwdAll, lastFwdPage...)
-					if !slices.Equal(bwdAll, wantAll) {
-						c.add("TX-3", "single-snapshot backward pagination of operation %d at LSN %d reassembled %d rows, differing from the unpaginated PK-tie-broken result (%d rows)", op.ID, snapLSN, len(bwdAll), len(wantAll))
-					}
+				if !bwdOK {
+					c.add("TX-3", "single-snapshot backward pagination of operation %d at LSN %d reassembled %d rows, differing from the unpaginated PK-tie-broken result (%d rows)", op.ID, snapLSN, len(bwdAll), len(wantAll))
 				}
 			}
 		}
@@ -741,6 +776,24 @@ func (c *TxChecker) checkSingleSnapshotPagination() error {
 		}
 	}
 	return nil
+}
+
+// matchWalk reports whether the reads of operation i match a state of its
+// window that also passes accept: a state at one LSN when hasSnap is true,
+// as checkReads matched the reads, and a pair of the states of the shards
+// of a read of a SHARED table otherwise. done is what c.done returns.
+func (c *TxChecker) matchWalk(i int, hasSnap bool, done []int, accept acceptState) (bool, error) {
+	obs, err := c.observations(i)
+	if err != nil {
+		return false, err
+	}
+	if hasSnap {
+		lower, upper, _ := c.window(i, done)
+		_, found, err := c.matchIn(obs, lower, upper, accept)
+		return found, err
+	}
+	_, found, err := c.matchTenantSharedIn(i, obs, done, accept)
+	return found, err
 }
 
 // snapshotStatement returns statement j of operation i in the names of the

@@ -532,31 +532,35 @@ func (c *TxChecker) renamedSteps(i int, at logentry.LSN) (steps []history.Step, 
 	return steps, stmts, true, nil
 }
 
-// commitStatements returns the statements of operation i as its last commit
-// ran them: those of boundSteps when the commit ran across a rename, and its
-// own otherwise.
-func (c *TxChecker) commitStatements(i int) ([]syntax.Statement, error) {
+// commitStatements returns the steps of operation i as its last commit ran
+// them, and their statements: those of boundSteps when the commit ran across
+// a rename, and its own otherwise. The steps of boundSteps are those of the
+// send that made the commit, which can be another send of the key of
+// operation i: a Transaction that got the first answer of its key replayed
+// sent no statements.
+func (c *TxChecker) commitStatements(i int) ([]history.Step, []syntax.Statement, error) {
+	own := c.ops[i].Request.Steps
 	lsns := c.committed[i]
 	if len(lsns) == 0 {
-		return c.statements[i], nil
+		return own, c.statements[i], nil
 	}
 	steps, ok := c.boundSteps[lsns[len(lsns)-1]]
 	if !ok {
-		return c.statements[i], nil
+		return own, c.statements[i], nil
 	}
 	out := make([]syntax.Statement, len(steps))
 	for j, st := range steps {
 		p, perr := syntax.Parse(st.SQL)
 		if perr != nil {
-			return nil, fmt.Errorf("statement %d of operation %d: %w", j, c.ops[i].ID, perr)
+			return nil, nil, fmt.Errorf("statement %d of operation %d: %w", j, c.ops[i].ID, perr)
 		}
 		stmt, err := sqlmodel.Resolve(p.Statement, st.Params)
 		if err != nil {
-			return nil, fmt.Errorf("statement %d of operation %d: %w", j, c.ops[i].ID, err)
+			return nil, nil, fmt.Errorf("statement %d of operation %d: %w", j, c.ops[i].ID, err)
 		}
 		out[j] = stmt
 	}
-	return out, nil
+	return steps, out, nil
 }
 
 // latestLSN is an LSN after every commit: the definitions of the objects of

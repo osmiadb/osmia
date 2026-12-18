@@ -23,16 +23,38 @@ func AllowedWorker(ch chan struct{}) {
 		//detcheck:allow channel coordination wait
 		select {
 		case <-ch:
-		default:
+		case ch <- struct{}{}:
 		}
 	}()
 }
 
-func UnallowedSelect(ch chan struct{}) { // want UnallowedSelect:"has no select"
+func UnallowedSelect(ch, done chan struct{}) { // want UnallowedSelect:"has no select"
 	select { // want `has no select`
 	case <-ch:
+	case <-done:
 	default:
 	}
+}
+
+func UnallowedBlockingSelect(ch chan struct{}) { // want UnallowedBlockingSelect:"has no select"
+	select { // want `has no select`
+	case <-ch:
+	}
+}
+
+// Probe has a select of one channel case and a default, which has no choice
+// to make: detcheck reports nothing, and gives the function no fact.
+func Probe(ch chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+func IndirectProbe(ch chan struct{}) bool {
+	return Probe(ch)
 }
 
 func AllowedCannotSilenceMap(m map[string]int) { // want AllowedCannotSilenceMap:"ranges over no map"
@@ -57,7 +79,7 @@ func MissingReason(ch chan struct{}) {
 	//detcheck:allow
 	select {
 	case <-ch:
-	default:
+	case ch <- struct{}{}:
 	}
 }
 

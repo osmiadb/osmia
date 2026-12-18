@@ -35,7 +35,7 @@ var notElements = []string{arrayType, "JSON"}
 // systemViewIdents are the identifiers that the Go code of the list of the
 // system views declares for itself, other than the constants of the rules.
 // No view and no statement can give one of them.
-var systemViewIdents = []string{"Access", "View", "Column", "Lookup", "All", "Reader", "Handlers", "NewTable", "Table"}
+var systemViewIdents = []string{"Access", "View", "Column", "Lookup", "All", "Reader", "Handlers", "NewReaders", "Readers"}
 
 // systemViewList is the list of the system views that defgen has read and
 // checked.
@@ -348,7 +348,7 @@ func (c *columnDef) check(typ, element string, types *sqlTypeList) error {
 // of the list.
 func (l *systemViewList) checkIdents() error {
 	idents := map[string]string{}
-	for _, id := range systemViewIdents {
+	for _, id := range append(slices.Clone(systemViewIdents), l.tokens().reserved()...) {
 		idents[id] = "the Go code of the list"
 	}
 	add := func(id, item string) error {
@@ -380,6 +380,18 @@ func (l *systemViewList) checkIdents() error {
 		}
 	}
 	return nil
+}
+
+// tokens returns the Go code of the list that every list of tokens has.
+func (l *systemViewList) tokens() tokenTable {
+	t := tokenTable{
+		names: defaultTableNames, token: "View", recv: "v", item: "view", items: "views",
+		entries: "viewTable", entry: "viewEntry", identName: "name", identDoc: "the name of the view, as Name returns it",
+	}
+	for _, v := range l.views {
+		t.idents = append(t.idents, v.ident)
+	}
+	return t
 }
 
 // goFiles returns the Go package of the list.
@@ -523,22 +535,22 @@ type Handlers[C, V any] interface {
 	for _, v := range l.views {
 		p("\t// %s returns what reads system.%s.\n\t%s(v View) Reader[C, %sRow[V]]\n", v.ident, v.name, v.ident, v.ident)
 	}
-	p("}\n\n// NewTable returns what impl gives for each view.\nfunc NewTable[C, V any](impl Handlers[C, V]) Table[C, V] {\n\tt := Table[C, V]{r: make([]Reader[C, []V], len(viewTable))}\n")
+	p("}\n\n// NewReaders returns what impl gives for each view.\nfunc NewReaders[C, V any](impl Handlers[C, V]) Readers[C, V] {\n\tt := Readers[C, V]{r: make([]Reader[C, []V], len(viewTable))}\n")
 	for i, v := range l.views {
 		p("\tt.r[%d] = values(impl.%s(%s))\n", i+1, v.ident, v.ident)
 	}
 	p(`	return t
 }
 
-// Table holds what reads each view.
-type Table[C, V any] struct {
+// Readers holds what reads each view.
+type Readers[C, V any] struct {
 	r []Reader[C, []V]
 }
 
 // Of returns what reads the view v, which passes each row as its values in
 // the order of the columns. It returns nil for a view that the server does
 // not build, and for the zero View.
-func (t Table[C, V]) Of(v View) Reader[C, []V] { return t.r[v.i] }
+func (t Readers[C, V]) Of(v View) Reader[C, []V] { return t.r[v.i] }
 
 // values returns what passes each row that r reads as its values, or nil
 // when r is nil.
@@ -565,7 +577,8 @@ func values[C, V any, R interface{ Values() []V }](r Reader[C, R]) Reader[C, []V
 		writeColumns(&b, v.columns)
 		p("\t}},\n")
 	}
-	p("}\n")
+	p("}\n\n")
+	l.tokens().write(&b)
 	for _, r := range l.statements {
 		p("\n// %sColumns holds the columns of the rows of %s.\nvar %sColumns = []Column{\n", lowerFirst(r.ident), r.name, lowerFirst(r.ident))
 		writeColumns(&b, r.columns)

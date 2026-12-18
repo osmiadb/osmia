@@ -485,7 +485,10 @@ func (b *binder) arithParamExpect(p syntax.Expr, op syntax.BinaryOp, known types
 		}
 		t = base
 	}
-	k := sqlType(t.Kind())
+	k, ok := t.Kind().SQLType()
+	if !ok {
+		return expect{}, nil
+	}
 	var cands []sqltypes.Type
 	for _, f := range arithOperators[op].Forms() {
 		ts := f.Operands()
@@ -601,9 +604,9 @@ func arithStep(s syntax.Step, x types.Type, y *Expr) (foldStep, types.Type, erro
 	if err != nil {
 		return foldStep{}, types.Type{}, err
 	}
-	form, ok := op.Form(sqlType(xt.Kind()), sqlType(yt.Kind()))
+	form, ok := formOf(op, xt, yt)
 	if !ok {
-		if _, other := op.Form(sqlType(yt.Kind()), sqlType(xt.Kind())); other {
+		if _, other := formOf(op, yt, xt); other {
 			return foldStep{}, types.Type{}, mismatch(s.At, fmt.Sprintf("the operator %s does not take the types %s and %s in this order; write the operand of the type %s first", name, x, y.typ, y.typ))
 		}
 		return foldStep{}, types.Type{}, mismatch(s.At, fmt.Sprintf("the operator %s does not take operands of the types %s and %s", name, x, y.typ))
@@ -660,6 +663,22 @@ func nominalOperands(s syntax.Step, name string, x, y types.Type) (types.Type, t
 	return types.Type{}, types.Type{}, mismatch(s.At, fmt.Sprintf("the operator %s does not take operands of the types %s and %s", name, x, y))
 }
 
+// formOf returns the form of the operator op that takes operands of the
+// types ts. The second result is false when op has no such form, as for an
+// operand of a kind that the list of the types does not have, such as
+// Nominal.
+func formOf(op operators.Operator, ts ...types.Type) (operators.Form, bool) {
+	operands := make([]sqltypes.Type, len(ts))
+	for i, t := range ts {
+		st, ok := t.Kind().SQLType()
+		if !ok {
+			return operators.Form{}, false
+		}
+		operands[i] = st
+	}
+	return op.Form(operands...)
+}
+
 // operandTypes returns the types x and y of the operands of the step s,
 // whose operator op has the name name, with a type for NULL alone: the type
 // of the other operand, where the operator takes two operands of that type,
@@ -673,9 +692,9 @@ func operandTypes(s syntax.Step, op operators.Operator, name string, x, y types.
 	case !isNull(y):
 		return x, y, nil
 	}
-	k := sqlType(known.Kind())
+	k, listed := known.Kind().SQLType()
 	t, ok := known.NonNull(), false
-	if _, ok = op.Form(k, k); !ok {
+	if _, ok = formOf(op, known, known); !ok && listed {
 		for _, f := range op.Forms() {
 			ts := f.Operands()
 			switch {
@@ -718,7 +737,7 @@ func (b *binder) compileNeg(e *syntax.Unary, sc *scope, want expect) (*Expr, err
 	var kernel opKernel
 	var where site
 	if !isNull(x.typ) {
-		form, ok := operators.Negate.Form(sqlType(x.typ.Kind()))
+		form, ok := formOf(operators.Negate, x.typ)
 		if !ok {
 			var takes []string
 			for _, f := range operators.Negate.Forms() {

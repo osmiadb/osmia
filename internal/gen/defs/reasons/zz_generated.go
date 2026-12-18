@@ -110,6 +110,7 @@ var (
 )
 
 type errorEntry struct {
+	name     string
 	reason   string
 	code     connect.Code
 	metadata []MetadataField
@@ -119,185 +120,427 @@ type errorEntry struct {
 var errorTable = [...]errorEntry{
 	{},
 	{
+		name:     "TX_CONFLICT",
 		reason:   "TX_CONFLICT",
 		code:     10, // ABORTED
 		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataKeyType, MetadataKeyName, MetadataRangeColumns, MetadataPath},
 	},
 	{
+		name:   "LEADER_UNAVAILABLE",
 		reason: "LEADER_UNAVAILABLE",
 		code:   14, // UNAVAILABLE
 	},
 	{
+		name:   "ISSUER_KEYS_UNAVAILABLE",
 		reason: "ISSUER_KEYS_UNAVAILABLE",
 		code:   14, // UNAVAILABLE
 	},
 	{
+		name:   "COMMIT_RESULT_UNKNOWN",
 		reason: "COMMIT_RESULT_UNKNOWN",
 		code:   2, // UNKNOWN
 	},
 	{
+		name:   "QUERY_KILLED",
 		reason: "QUERY_KILLED",
 		code:   1, // CANCELLED
 	},
 	{
+		name:   "ASSERTION_FAILED",
 		reason: "ASSERTION_FAILED",
 		code:   9, // FAILED_PRECONDITION
 	},
 	{
+		name:   "RECEIPT_INVALID",
 		reason: "RECEIPT_INVALID",
 		code:   9, // FAILED_PRECONDITION
 	},
 	{
+		name:   "IDEMPOTENCY_KEY_REUSED",
 		reason: "IDEMPOTENCY_KEY_REUSED",
 		code:   9, // FAILED_PRECONDITION
 	},
 	{
+		name:     "CHECK_VIOLATION",
 		reason:   "CHECK_VIOLATION",
 		code:     9, // FAILED_PRECONDITION
 		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataConstraint},
 	},
 	{
+		name:     "NOT_NULL_VIOLATION",
 		reason:   "NOT_NULL_VIOLATION",
 		code:     9, // FAILED_PRECONDITION
 		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataColumn},
 	},
 	{
+		name:     "REFERENCE_VIOLATION",
 		reason:   "REFERENCE_VIOLATION",
 		code:     9, // FAILED_PRECONDITION
 		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataLink},
 	},
 	{
+		name:     "DEPENDENTS_EXIST",
 		reason:   "DEPENDENTS_EXIST",
 		code:     9, // FAILED_PRECONDITION
 		metadata: []MetadataField{MetadataObjectType, MetadataObjectName},
 	},
 	{
+		name:     "JOB_IN_PROGRESS",
 		reason:   "JOB_IN_PROGRESS",
 		code:     9, // FAILED_PRECONDITION
 		metadata: []MetadataField{MetadataJobId},
 	},
 	{
+		name:   "INVALID_STATE",
 		reason: "INVALID_STATE",
 		code:   9, // FAILED_PRECONDITION
 	},
 	{
+		name:     "TENANT_NOT_DRAINED",
 		reason:   "TENANT_NOT_DRAINED",
 		code:     9, // FAILED_PRECONDITION
 		metadata: []MetadataField{MetadataPendingCategory, MetadataPendingCount},
 	},
 	{
+		name:     "TENANT_FENCED",
 		reason:   "TENANT_FENCED",
 		code:     9, // FAILED_PRECONDITION
 		metadata: []MetadataField{MetadataTenantType, MetadataTenant, MetadataFenceId},
 	},
 	{
+		name:     "UNIQUE_VIOLATION",
 		reason:   "UNIQUE_VIOLATION",
 		code:     6, // ALREADY_EXISTS
 		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataConstraint},
 	},
 	{
+		name:     "NAMED_EVENT_EXISTS",
 		reason:   "NAMED_EVENT_EXISTS",
 		code:     6, // ALREADY_EXISTS
 		metadata: []MetadataField{MetadataObjectType, MetadataObjectName},
 	},
 	{
+		name:     "OBJECT_ALREADY_EXISTS",
 		reason:   "OBJECT_ALREADY_EXISTS",
 		code:     6, // ALREADY_EXISTS
 		metadata: []MetadataField{MetadataObjectType, MetadataObjectName},
 	},
 	{
+		name:     "OBJECT_NOT_FOUND",
 		reason:   "OBJECT_NOT_FOUND",
 		code:     5, // NOT_FOUND
 		metadata: []MetadataField{MetadataObjectType, MetadataObjectName},
 	},
 	{
+		name:     "SQL_SYNTAX",
 		reason:   "SQL_SYNTAX",
 		code:     3, // INVALID_ARGUMENT
 		metadata: []MetadataField{MetadataSqlOffset},
 	},
 	{
+		name:     "TYPE_MISMATCH",
 		reason:   "TYPE_MISMATCH",
 		code:     3, // INVALID_ARGUMENT
 		metadata: []MetadataField{MetadataSqlOffset},
 	},
 	{
+		name:   "TENANT_MISMATCH",
 		reason: "TENANT_MISMATCH",
 		code:   3, // INVALID_ARGUMENT
 	},
 	{
+		name:     "INVALID_REQUEST",
 		reason:   "INVALID_REQUEST",
 		code:     3, // INVALID_ARGUMENT
 		metadata: []MetadataField{MetadataObjectType, MetadataObjectName},
 	},
 	{
+		name:   "INVALID_VALUE",
 		reason: "INVALID_VALUE",
 		code:   3, // INVALID_ARGUMENT
 	},
 	{
+		name:   "VALUE_OUT_OF_RANGE",
 		reason: "VALUE_OUT_OF_RANGE",
 		code:   11, // OUT_OF_RANGE
 	},
 	{
+		name:   "DIVISION_BY_ZERO",
 		reason: "DIVISION_BY_ZERO",
 		code:   11, // OUT_OF_RANGE
 	},
 	{
+		name:     "BUFFER_FULL",
 		reason:   "BUFFER_FULL",
 		code:     8, // RESOURCE_EXHAUSTED
 		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataLimit},
 	},
 	{
+		name:     "TENANT_QUOTA_EXCEEDED",
 		reason:   "TENANT_QUOTA_EXCEEDED",
 		code:     8, // RESOURCE_EXHAUSTED
 		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataLimit},
 	},
 	{
+		name:   "DISK_FULL",
 		reason: "DISK_FULL",
 		code:   8, // RESOURCE_EXHAUSTED
 	},
 	{
+		name:     "TX_TOO_LARGE",
 		reason:   "TX_TOO_LARGE",
 		code:     8, // RESOURCE_EXHAUSTED
 		metadata: []MetadataField{MetadataLimit},
 	},
 	{
+		name:   "SNAPSHOT_EXPIRED",
 		reason: "SNAPSHOT_EXPIRED",
 		code:   8, // RESOURCE_EXHAUSTED
 	},
 	{
+		name:     "SIZE_LIMIT_EXCEEDED",
 		reason:   "SIZE_LIMIT_EXCEEDED",
 		code:     8, // RESOURCE_EXHAUSTED
 		metadata: []MetadataField{MetadataLimit},
 	},
 	{
+		name:     "SERVER_BUSY",
 		reason:   "SERVER_BUSY",
 		code:     8, // RESOURCE_EXHAUSTED
 		metadata: []MetadataField{MetadataLimit},
 	},
 	{
+		name:   "DEADLINE_EXCEEDED",
 		reason: "",
 		code:   4, // DEADLINE_EXCEEDED
 	},
 	{
+		name:   "CANCELLED",
 		reason: "",
 		code:   1, // CANCELLED
 	},
 	{
+		name:   "PERMISSION_DENIED",
 		reason: "",
 		code:   7, // PERMISSION_DENIED
 	},
 	{
+		name:   "UNAUTHENTICATED",
 		reason: "",
 		code:   16, // UNAUTHENTICATED
 	},
 	{
+		name:   "UNIMPLEMENTED",
 		reason: "",
 		code:   12, // UNIMPLEMENTED
 	},
 	{
+		name:   "INTERNAL",
 		reason: "",
 		code:   13, // INTERNAL
 	},
+}
+
+// Count is the number of the errors of the list.
+const Count = 40
+
+// errorTable has one entry for each error, after the entry of the zero Error.
+var _ *[Count + 1]errorEntry = &errorTable
+
+// IdentName returns the reason of the error, or its gRPC code
+// when it has no reason.
+// An error or a log line names the error with it.
+func (e Error) IdentName() string { return errorTable[e.i].name }
+
+// Cases holds one value of V for each error of the list. exhaustruct fails on
+// a literal of it that does not set every field, so a new error of the list
+// does not compile until each literal gives its value.
+//
+//exhaustruct:enforce
+type Cases[V any] struct {
+	TxConflict            V
+	LeaderUnavailable     V
+	IssuerKeysUnavailable V
+	CommitResultUnknown   V
+	QueryKilled           V
+	AssertionFailed       V
+	ReceiptInvalid        V
+	IdempotencyKeyReused  V
+	CheckViolation        V
+	NotNullViolation      V
+	ReferenceViolation    V
+	DependentsExist       V
+	JobInProgress         V
+	InvalidState          V
+	TenantNotDrained      V
+	TenantFenced          V
+	UniqueViolation       V
+	NamedEventExists      V
+	ObjectAlreadyExists   V
+	ObjectNotFound        V
+	SqlSyntax             V
+	TypeMismatch          V
+	TenantMismatch        V
+	InvalidRequest        V
+	InvalidValue          V
+	ValueOutOfRange       V
+	DivisionByZero        V
+	BufferFull            V
+	TenantQuotaExceeded   V
+	DiskFull              V
+	TxTooLarge            V
+	SnapshotExpired       V
+	SizeLimitExceeded     V
+	ServerBusy            V
+	DeadlineExceeded      V
+	Cancelled             V
+	PermissionDenied      V
+	Unauthenticated       V
+	Unimplemented         V
+	Internal              V
+}
+
+// Table holds one value of V for each error of the list.
+type Table[V any] struct {
+	v [Count + 1]V
+}
+
+// NewTable returns the table of the values of c.
+func NewTable[V any](c Cases[V]) Table[V] {
+	return Table[V]{v: [Count + 1]V{
+		1:  c.TxConflict,
+		2:  c.LeaderUnavailable,
+		3:  c.IssuerKeysUnavailable,
+		4:  c.CommitResultUnknown,
+		5:  c.QueryKilled,
+		6:  c.AssertionFailed,
+		7:  c.ReceiptInvalid,
+		8:  c.IdempotencyKeyReused,
+		9:  c.CheckViolation,
+		10: c.NotNullViolation,
+		11: c.ReferenceViolation,
+		12: c.DependentsExist,
+		13: c.JobInProgress,
+		14: c.InvalidState,
+		15: c.TenantNotDrained,
+		16: c.TenantFenced,
+		17: c.UniqueViolation,
+		18: c.NamedEventExists,
+		19: c.ObjectAlreadyExists,
+		20: c.ObjectNotFound,
+		21: c.SqlSyntax,
+		22: c.TypeMismatch,
+		23: c.TenantMismatch,
+		24: c.InvalidRequest,
+		25: c.InvalidValue,
+		26: c.ValueOutOfRange,
+		27: c.DivisionByZero,
+		28: c.BufferFull,
+		29: c.TenantQuotaExceeded,
+		30: c.DiskFull,
+		31: c.TxTooLarge,
+		32: c.SnapshotExpired,
+		33: c.SizeLimitExceeded,
+		34: c.ServerBusy,
+		35: c.DeadlineExceeded,
+		36: c.Cancelled,
+		37: c.PermissionDenied,
+		38: c.Unauthenticated,
+		39: c.Unimplemented,
+		40: c.Internal,
+	}}
+}
+
+// Get returns the value of the error e, or the zero V for the zero Error.
+func (tb Table[V]) Get(e Error) V { return tb.v[e.i] }
+
+// Match returns the field of c for the error e, or the zero R for the zero
+// Error.
+func (e Error) Match[R any](c Cases[R]) R {
+	switch e.i {
+	case 1:
+		return c.TxConflict
+	case 2:
+		return c.LeaderUnavailable
+	case 3:
+		return c.IssuerKeysUnavailable
+	case 4:
+		return c.CommitResultUnknown
+	case 5:
+		return c.QueryKilled
+	case 6:
+		return c.AssertionFailed
+	case 7:
+		return c.ReceiptInvalid
+	case 8:
+		return c.IdempotencyKeyReused
+	case 9:
+		return c.CheckViolation
+	case 10:
+		return c.NotNullViolation
+	case 11:
+		return c.ReferenceViolation
+	case 12:
+		return c.DependentsExist
+	case 13:
+		return c.JobInProgress
+	case 14:
+		return c.InvalidState
+	case 15:
+		return c.TenantNotDrained
+	case 16:
+		return c.TenantFenced
+	case 17:
+		return c.UniqueViolation
+	case 18:
+		return c.NamedEventExists
+	case 19:
+		return c.ObjectAlreadyExists
+	case 20:
+		return c.ObjectNotFound
+	case 21:
+		return c.SqlSyntax
+	case 22:
+		return c.TypeMismatch
+	case 23:
+		return c.TenantMismatch
+	case 24:
+		return c.InvalidRequest
+	case 25:
+		return c.InvalidValue
+	case 26:
+		return c.ValueOutOfRange
+	case 27:
+		return c.DivisionByZero
+	case 28:
+		return c.BufferFull
+	case 29:
+		return c.TenantQuotaExceeded
+	case 30:
+		return c.DiskFull
+	case 31:
+		return c.TxTooLarge
+	case 32:
+		return c.SnapshotExpired
+	case 33:
+		return c.SizeLimitExceeded
+	case 34:
+		return c.ServerBusy
+	case 35:
+		return c.DeadlineExceeded
+	case 36:
+		return c.Cancelled
+	case 37:
+		return c.PermissionDenied
+	case 38:
+		return c.Unauthenticated
+	case 39:
+		return c.Unimplemented
+	case 40:
+		return c.Internal
+	}
+	var zero R
+	return zero
 }
 
 type fieldEntry struct {

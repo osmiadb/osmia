@@ -13,6 +13,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
@@ -931,5 +932,74 @@ func TestAStoredColumnHasNoNullableCollection(t *testing.T) {
 	}
 	if found == 0 {
 		t.Fatal("no type had a Nullable Array or Map")
+	}
+}
+
+// Each kind before Nominal has one type of the list of the types of SQL,
+// and KindOf gives the kind back. Nominal and a value that is not a kind
+// have none.
+func TestEachKindBeforeNominalIsATypeOfTheList(t *testing.T) {
+	seen := map[types.Kind]bool{}
+	for _, st := range sqltypes.All() {
+		k := types.KindOf(st)
+		if !k.Valid() || k == types.Nominal || seen[k] {
+			t.Errorf("KindOf(%s) = %v, which is not a new kind before Nominal", st.Name(), k)
+		}
+		seen[k] = true
+		if got, ok := k.SQLType(); !ok || got != st {
+			t.Errorf("the kind %v of the type %s gives the type %s, %v", k, st.Name(), got.Name(), ok)
+		}
+		if k.String() != st.Name() {
+			t.Errorf("the kind of the type %s has the name %q", st.Name(), k.String())
+		}
+	}
+	for k := types.Int64; k < types.Nominal; k++ {
+		if !seen[k] {
+			t.Errorf("the kind %v is not the kind of a type of the list", k)
+		}
+	}
+	for _, k := range []types.Kind{0, types.Nominal, types.Nominal + 1} {
+		if got, ok := k.SQLType(); ok {
+			t.Errorf("the kind %v gives the type %s, want none", k, got.Name())
+		}
+	}
+	if types.KindOf(sqltypes.Type{}) != 0 {
+		t.Error("KindOf gives a kind for the zero sqltypes.Type")
+	}
+}
+
+// Each kind is in the groups that its values are in, and Nominal and a
+// value that is not a kind are in none.
+func TestTheGroupsOfEachKind(t *testing.T) {
+	type groups struct{ numeric, integer, textOrBytes, temporal, composite, ordered bool }
+	want := map[types.Kind]groups{
+		types.Bool:        {ordered: true},
+		types.Int64:       {numeric: true, integer: true, ordered: true},
+		types.Uint64:      {numeric: true, integer: true, ordered: true},
+		types.Decimal:     {numeric: true, ordered: true},
+		types.Float64:     {numeric: true, ordered: true},
+		types.String:      {textOrBytes: true, ordered: true},
+		types.Bytes:       {textOrBytes: true, ordered: true},
+		types.UUID:        {ordered: true},
+		types.Timestamp:   {temporal: true, ordered: true},
+		types.Date:        {temporal: true, ordered: true},
+		types.Interval:    {temporal: true, ordered: true},
+		types.JSON:        {},
+		types.Array:       {composite: true},
+		types.Struct:      {composite: true},
+		types.Map:         {composite: true},
+		types.Nominal:     {ordered: true},
+		0:                 {},
+		types.Nominal + 1: {},
+	}
+	for k := types.Kind(0); k <= types.Nominal+1; k++ {
+		w, ok := want[k]
+		if !ok {
+			t.Fatalf("the test gives no groups for the kind %v", k)
+		}
+		got := groups{k.IsNumeric(), k.IsInteger(), k.IsTextOrBytes(), k.IsTemporal(), k.IsComposite(), k.Ordered()}
+		if got != w {
+			t.Errorf("the kind %v is in the groups %+v, want %+v", k, got, w)
+		}
 	}
 }

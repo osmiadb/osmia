@@ -400,11 +400,28 @@ func (l *functionList) nameMethods() error {
 	return nil
 }
 
+// functionTableNames are the names of tableNames in the package of the
+// functions, where the function count and the interface Table take the
+// default names.
+var functionTableNames = tableNames{count: "FunctionCount", newTable: "NewFunctionTable", table: "FunctionTable"}
+
+// tokens returns the Go code of the list that every list of tokens has.
+func (l *functionList) tokens() tokenTable {
+	t := tokenTable{
+		names: functionTableNames, token: "Function", recv: "f", item: "function", items: "functions",
+		entries: "functionTable", entry: "functionEntry", identName: "name", identDoc: "the name of the function, as Name returns it",
+	}
+	for _, f := range l.functions {
+		t.idents = append(t.idents, f.ident)
+	}
+	return t
+}
+
 // checkIdents checks that the functions give distinct Go identifiers, and
 // that no function gives an identifier of the Go code of the list.
 func (l *functionList) checkIdents() error {
 	idents := map[string]string{}
-	for _, id := range functionIdents {
+	for _, id := range append(slices.Clone(functionIdents), l.tokens().reserved()...) {
 		idents[id] = "the Go code of the list"
 	}
 	for _, values := range [][]*enumText{l.kinds, l.dependences, l.empties} {
@@ -676,7 +693,8 @@ type signatureEntry struct {
 	for _, f := range l.functions {
 		p("\t%s: %s,\n", strconv.Quote(f.name), f.ident)
 	}
-	p("}\n")
+	p("}\n\n")
+	l.tokens().write(&b)
 	src, err := formatGo(l.path, b.Bytes())
 	if err != nil {
 		return nil, err

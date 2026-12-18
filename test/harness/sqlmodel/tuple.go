@@ -95,7 +95,7 @@ func (ev *evaluator) tupleIn(e *syntax.In, left *syntax.Tuple) (outcome, error) 
 		if err != nil {
 			return outcome{}, err
 		}
-		if t.Kind().Composite() || t.Kind() == types.JSON {
+		if t.Kind().IsComposite() || t.Kind() == types.JSON {
 			return outcome{}, NotRunForm("IN of a tuple of %s", t)
 		}
 		for i, o := range args {
@@ -155,7 +155,7 @@ func (ev *evaluator) tupleInQuery(e *syntax.In, left *syntax.Tuple) (outcome, er
 		if err := comparable(syntax.OpEq, xs[j].t, r.cols[j].Type); err != nil {
 			return outcome{}, err
 		}
-		if k := xs[j].t.Kind(); k.Composite() || k == types.JSON {
+		if k := xs[j].t.Kind(); k.IsComposite() || k == types.JSON {
 			return outcome{}, NotRunForm("IN of a tuple of %s", xs[j].t)
 		}
 		out.fails |= xs[j].fails

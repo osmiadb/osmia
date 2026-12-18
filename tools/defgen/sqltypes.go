@@ -223,7 +223,7 @@ func protoTypeName(fd protoreflect.FieldDescriptor, pkg protoreflect.FullName) s
 // identifiers.
 func (l *sqlTypeList) checkIdents() error {
 	idents := map[string]string{}
-	for _, id := range sqlTypeIdents {
+	for _, id := range append(slices.Clone(sqlTypeIdents), l.tokens().reserved()...) {
 		idents[id] = "the Go code of the list"
 	}
 	add := func(id, item string) error {
@@ -244,6 +244,18 @@ func (l *sqlTypeList) checkIdents() error {
 		}
 	}
 	return nil
+}
+
+// tokens returns the Go code of the list that every list of tokens has.
+func (l *sqlTypeList) tokens() tokenTable {
+	t := tokenTable{
+		names: defaultTableNames, token: "Type", recv: "t", item: "type", items: "types",
+		entries: "typeTable", entry: "typeEntry", identName: "name", identDoc: "the name of the type, as Name returns it",
+	}
+	for _, ty := range l.types {
+		t.idents = append(t.idents, ty.ident)
+	}
+	return t
 }
 
 // goFiles returns the Go package of the list.
@@ -294,6 +306,7 @@ func (l *sqlTypeList) goFiles() (outputs, error) {
 		p("\t{name: %s, equality: %t, order: %t, key: %t, index: %t, nullable: %t},\n", strconv.Quote(t.name), t.equality, t.order, t.key, t.index, t.nullable)
 	}
 	p("}\n\n")
+	l.tokens().write(&b)
 	l.patterns.goSource(&b)
 	src, err := formatGo(l.path, b.Bytes())
 	if err != nil {

@@ -83,7 +83,7 @@ func (n NominalTarget) FullName() string {
 // BYTES, UUID, TIMESTAMP, DATE, INTERVAL, or JSON. It
 // panics for a kind that has arguments.
 func Of(k Kind) Type {
-	if !k.Valid() || k == Decimal || k == Nominal || k.Composite() {
+	if !k.Valid() || k == Decimal || k == Nominal || k.IsComposite() {
 		panic(fmt.Sprintf("types: Of the kind %s, which has arguments or is no kind", k))
 	}
 	return Type{kind: k}

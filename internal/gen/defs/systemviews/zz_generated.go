@@ -255,9 +255,9 @@ type Handlers[C, V any] interface {
 	Grants(v View) Reader[C, GrantsRow[V]]
 }
 
-// NewTable returns what impl gives for each view.
-func NewTable[C, V any](impl Handlers[C, V]) Table[C, V] {
-	t := Table[C, V]{r: make([]Reader[C, []V], len(viewTable))}
+// NewReaders returns what impl gives for each view.
+func NewReaders[C, V any](impl Handlers[C, V]) Readers[C, V] {
+	t := Readers[C, V]{r: make([]Reader[C, []V], len(viewTable))}
 	t.r[1] = values(impl.Server(Server))
 	t.r[2] = values(impl.Cluster(Cluster))
 	t.r[3] = values(impl.Shards(Shards))
@@ -295,15 +295,15 @@ func NewTable[C, V any](impl Handlers[C, V]) Table[C, V] {
 	return t
 }
 
-// Table holds what reads each view.
-type Table[C, V any] struct {
+// Readers holds what reads each view.
+type Readers[C, V any] struct {
 	r []Reader[C, []V]
 }
 
 // Of returns what reads the view v, which passes each row as its values in
 // the order of the columns. It returns nil for a view that the server does
 // not build, and for the zero View.
-func (t Table[C, V]) Of(v View) Reader[C, []V] { return t.r[v.i] }
+func (t Readers[C, V]) Of(v View) Reader[C, []V] { return t.r[v.i] }
 
 // values returns what passes each row that r reads as its values, or nil
 // when r is nil.
@@ -1501,6 +1501,183 @@ var viewTable = [...]viewEntry{
 		{name: "schema_name", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The namespace of the object. `NULL` for a privilege with no `ON`"},
 		{name: "object_name", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The name of the table, the Stream, or the Consumer. `NULL` when `object_type` is `'SCHEMA'`, and for a privilege with no `ON`"},
 	}},
+}
+
+// Count is the number of the views of the list.
+const Count = 34
+
+// viewTable has one entry for each view, after the entry of the zero View.
+var _ *[Count + 1]viewEntry = &viewTable
+
+// IdentName returns the name of the view, as Name returns it.
+// An error or a log line names the view with it.
+func (v View) IdentName() string { return viewTable[v.i].name }
+
+// Cases holds one value of V for each view of the list. exhaustruct fails on
+// a literal of it that does not set every field, so a new view of the list
+// does not compile until each literal gives its value.
+//
+//exhaustruct:enforce
+type Cases[V any] struct {
+	Server          V
+	Cluster         V
+	Shards          V
+	Settings        V
+	Schemas         V
+	Types           V
+	Tables          V
+	TableStats      V
+	TableTenants    V
+	TenantFences    V
+	Columns         V
+	AutoIncrements  V
+	Indexes         V
+	Links           V
+	Constraints     V
+	Streams         V
+	StreamStats     V
+	StreamTenants   V
+	Queues          V
+	QueueStats      V
+	QueueTenants    V
+	Consumers       V
+	ConsumerStats   V
+	ConsumerTenants V
+	Outbox          V
+	Schedules       V
+	ScheduleStats   V
+	Jobs            V
+	Queries         V
+	StatementStats  V
+	Tokens          V
+	TokenIssuers    V
+	Roles           V
+	Grants          V
+}
+
+// Table holds one value of V for each view of the list.
+type Table[V any] struct {
+	v [Count + 1]V
+}
+
+// NewTable returns the table of the values of c.
+func NewTable[V any](c Cases[V]) Table[V] {
+	return Table[V]{v: [Count + 1]V{
+		1:  c.Server,
+		2:  c.Cluster,
+		3:  c.Shards,
+		4:  c.Settings,
+		5:  c.Schemas,
+		6:  c.Types,
+		7:  c.Tables,
+		8:  c.TableStats,
+		9:  c.TableTenants,
+		10: c.TenantFences,
+		11: c.Columns,
+		12: c.AutoIncrements,
+		13: c.Indexes,
+		14: c.Links,
+		15: c.Constraints,
+		16: c.Streams,
+		17: c.StreamStats,
+		18: c.StreamTenants,
+		19: c.Queues,
+		20: c.QueueStats,
+		21: c.QueueTenants,
+		22: c.Consumers,
+		23: c.ConsumerStats,
+		24: c.ConsumerTenants,
+		25: c.Outbox,
+		26: c.Schedules,
+		27: c.ScheduleStats,
+		28: c.Jobs,
+		29: c.Queries,
+		30: c.StatementStats,
+		31: c.Tokens,
+		32: c.TokenIssuers,
+		33: c.Roles,
+		34: c.Grants,
+	}}
+}
+
+// Get returns the value of the view v, or the zero V for the zero View.
+func (tb Table[V]) Get(v View) V { return tb.v[v.i] }
+
+// Match returns the field of c for the view v, or the zero R for the zero
+// View.
+func (v View) Match[R any](c Cases[R]) R {
+	switch v.i {
+	case 1:
+		return c.Server
+	case 2:
+		return c.Cluster
+	case 3:
+		return c.Shards
+	case 4:
+		return c.Settings
+	case 5:
+		return c.Schemas
+	case 6:
+		return c.Types
+	case 7:
+		return c.Tables
+	case 8:
+		return c.TableStats
+	case 9:
+		return c.TableTenants
+	case 10:
+		return c.TenantFences
+	case 11:
+		return c.Columns
+	case 12:
+		return c.AutoIncrements
+	case 13:
+		return c.Indexes
+	case 14:
+		return c.Links
+	case 15:
+		return c.Constraints
+	case 16:
+		return c.Streams
+	case 17:
+		return c.StreamStats
+	case 18:
+		return c.StreamTenants
+	case 19:
+		return c.Queues
+	case 20:
+		return c.QueueStats
+	case 21:
+		return c.QueueTenants
+	case 22:
+		return c.Consumers
+	case 23:
+		return c.ConsumerStats
+	case 24:
+		return c.ConsumerTenants
+	case 25:
+		return c.Outbox
+	case 26:
+		return c.Schedules
+	case 27:
+		return c.ScheduleStats
+	case 28:
+		return c.Jobs
+	case 29:
+		return c.Queries
+	case 30:
+		return c.StatementStats
+	case 31:
+		return c.Tokens
+	case 32:
+		return c.TokenIssuers
+	case 33:
+		return c.Roles
+	case 34:
+		return c.Grants
+	}
+	var zero R
+	return zero
 }
 
 // explainColumns holds the columns of the rows of EXPLAIN.

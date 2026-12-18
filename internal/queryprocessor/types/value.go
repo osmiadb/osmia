@@ -271,7 +271,7 @@ func (v Value) Entry(i int) (key, value Value) {
 // of the fields of a Struct, or of the keys and the values of a Map. It is 0
 // for NULL and for the other kinds, whose values have a fixed size.
 func (v Value) Len() int {
-	if v.kind.Composite() {
+	if v.kind.IsComposite() {
 		return len(v.elems)
 	}
 	return len(v.s)

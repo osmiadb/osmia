@@ -10,35 +10,28 @@ import "bytes"
 // Kind is one kind of keys. Code outside this package can make only the zero
 // value, which is not a kind of the list.
 type Kind struct {
-	f fields
-}
-
-type fields struct {
-	name    string
-	tag     string
-	end     string
-	catalog bool
+	i int
 }
 
 // Name returns the name of the kind.
-func (k Kind) Name() string { return k.f.name }
+func (k Kind) Name() string { return kindTable[k.i].name }
 
 // Tag returns the bytes at the start of every key of the kind.
-func (k Kind) Tag() []byte { return []byte(k.f.tag) }
+func (k Kind) Tag() []byte { return []byte(kindTable[k.i].tag) }
 
 // End returns the first key after every key of the kind: the upper bound of a
 // scan of all the keys of the kind.
-func (k Kind) End() []byte { return []byte(k.f.end) }
+func (k Kind) End() []byte { return []byte(kindTable[k.i].end) }
 
 // Catalog reports whether the keys of the kind are a part of the catalog.
-func (k Kind) Catalog() bool { return k.f.catalog }
+func (k Kind) Catalog() bool { return kindTable[k.i].catalog }
 
 // KindOf returns the kind of key: the kind whose tag begins key. found is
 // false when no tag begins key.
 func KindOf(key []byte) (k Kind, found bool) {
-	for _, kind := range kinds {
-		if bytes.HasPrefix(key, []byte(kind.f.tag)) {
-			return kind, true
+	for i := 1; i < len(kindTable); i++ {
+		if bytes.HasPrefix(key, []byte(kindTable[i].tag)) {
+			return Kind{i}, true
 		}
 	}
 	return Kind{}, false
@@ -49,40 +42,256 @@ func Kinds() []Kind { return append([]Kind(nil), kinds...) }
 
 // The kinds, in the order of the list.
 var (
-	TableRow          = Kind{f: fields{name: "table_row", tag: "\x01", end: "\x02", catalog: false}}
-	IndexEntry        = Kind{f: fields{name: "index_entry", tag: "\x02", end: "\x03", catalog: false}}
-	UniqueEntry       = Kind{f: fields{name: "unique_entry", tag: "\x03", end: "\x04", catalog: false}}
-	AutoIncrement     = Kind{f: fields{name: "auto_increment", tag: "\x04", end: "\x05", catalog: false}}
-	IdempotencyKey    = Kind{f: fields{name: "idempotency_key", tag: "\x05", end: "\x06", catalog: false}}
-	Job               = Kind{f: fields{name: "job", tag: "\x06", end: "\a", catalog: false}}
-	StatementStats    = Kind{f: fields{name: "statement_stats", tag: "\a", end: "\b", catalog: false}}
-	Descriptor        = Kind{f: fields{name: "descriptor", tag: "\b", end: "\t", catalog: true}}
-	Name              = Kind{f: fields{name: "name", tag: "\t", end: "\n", catalog: true}}
-	IdCounter         = Kind{f: fields{name: "id_counter", tag: "\n", end: "\v", catalog: true}}
-	ConsumerState     = Kind{f: fields{name: "consumer_state", tag: "\v", end: "\f", catalog: false}}
-	Role              = Kind{f: fields{name: "role", tag: "\r", end: "\x0e", catalog: true}}
-	Grant             = Kind{f: fields{name: "grant", tag: "\x0e", end: "\x0f", catalog: true}}
-	Token             = Kind{f: fields{name: "token", tag: "\x0f", end: "\x10", catalog: true}}
-	Issuer            = Kind{f: fields{name: "issuer", tag: "\x10", end: "\x11", catalog: true}}
-	TokenHash         = Kind{f: fields{name: "token_hash", tag: "\x11", end: "\x12", catalog: true}}
-	ClusterState      = Kind{f: fields{name: "cluster_state", tag: "\x13", end: "\x14", catalog: false}}
-	StreamEnd         = Kind{f: fields{name: "stream_end", tag: "\x14", end: "\x15", catalog: false}}
-	ColumnarPart      = Kind{f: fields{name: "columnar_part", tag: "\x15", end: "\x16", catalog: false}}
-	ColumnarWatermark = Kind{f: fields{name: "columnar_watermark", tag: "\x16", end: "\x17", catalog: false}}
-	ShardMap          = Kind{f: fields{name: "shard_map", tag: "\x17", end: "\x18", catalog: false}}
-	RowIdCounter      = Kind{f: fields{name: "row_id_counter", tag: "\x18", end: "\x19", catalog: false}}
-	RowIdMap          = Kind{f: fields{name: "row_id_map", tag: "\x19", end: "\x1a", catalog: false}}
-	ColumnarMark      = Kind{f: fields{name: "columnar_mark", tag: "\x1a", end: "\x1b", catalog: false}}
-	StreamEvent       = Kind{f: fields{name: "stream_event", tag: "\x1b", end: "\x1c", catalog: false}}
-	StreamMeta        = Kind{f: fields{name: "stream_meta", tag: "\x1c", end: "\x1d", catalog: false}}
-	ScheduleState     = Kind{f: fields{name: "schedule_state", tag: "\x1d", end: "\x1e", catalog: false}}
-	TenantFence       = Kind{f: fields{name: "tenant_fence", tag: "\x1e", end: "\x1f", catalog: false}}
-	OutboxMeta        = Kind{f: fields{name: "outbox_meta", tag: "\x1f", end: " ", catalog: false}}
-	OutboxPayload     = Kind{f: fields{name: "outbox_payload", tag: " ", end: "!", catalog: false}}
-	InboxDedup        = Kind{f: fields{name: "inbox_dedup", tag: "!", end: "\"", catalog: false}}
-	RetiredDedup      = Kind{f: fields{name: "retired_dedup", tag: "\"", end: "#", catalog: false}}
-	ControlState      = Kind{f: fields{name: "control_state", tag: "#", end: "$", catalog: true}}
+	TableRow          = Kind{1}  // table_row
+	IndexEntry        = Kind{2}  // index_entry
+	UniqueEntry       = Kind{3}  // unique_entry
+	AutoIncrement     = Kind{4}  // auto_increment
+	IdempotencyKey    = Kind{5}  // idempotency_key
+	Job               = Kind{6}  // job
+	StatementStats    = Kind{7}  // statement_stats
+	Descriptor        = Kind{8}  // descriptor
+	Name              = Kind{9}  // name
+	IdCounter         = Kind{10} // id_counter
+	ConsumerState     = Kind{11} // consumer_state
+	Role              = Kind{12} // role
+	Grant             = Kind{13} // grant
+	Token             = Kind{14} // token
+	Issuer            = Kind{15} // issuer
+	TokenHash         = Kind{16} // token_hash
+	ClusterState      = Kind{17} // cluster_state
+	StreamEnd         = Kind{18} // stream_end
+	ColumnarPart      = Kind{19} // columnar_part
+	ColumnarWatermark = Kind{20} // columnar_watermark
+	ShardMap          = Kind{21} // shard_map
+	RowIdCounter      = Kind{22} // row_id_counter
+	RowIdMap          = Kind{23} // row_id_map
+	ColumnarMark      = Kind{24} // columnar_mark
+	StreamEvent       = Kind{25} // stream_event
+	StreamMeta        = Kind{26} // stream_meta
+	ScheduleState     = Kind{27} // schedule_state
+	TenantFence       = Kind{28} // tenant_fence
+	OutboxMeta        = Kind{29} // outbox_meta
+	OutboxPayload     = Kind{30} // outbox_payload
+	InboxDedup        = Kind{31} // inbox_dedup
+	RetiredDedup      = Kind{32} // retired_dedup
+	ControlState      = Kind{33} // control_state
 )
 
 // kinds are the kinds of the list, in its order.
 var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarWatermark, ShardMap, RowIdCounter, RowIdMap, ColumnarMark, StreamEvent, StreamMeta, ScheduleState, TenantFence, OutboxMeta, OutboxPayload, InboxDedup, RetiredDedup, ControlState}
+
+type kindEntry struct {
+	name, tag, end string
+	catalog        bool
+}
+
+// kindTable holds the kinds. Its first entry is the zero value of Kind.
+var kindTable = [...]kindEntry{
+	{},
+	{name: "table_row", tag: "\x01", end: "\x02", catalog: false},
+	{name: "index_entry", tag: "\x02", end: "\x03", catalog: false},
+	{name: "unique_entry", tag: "\x03", end: "\x04", catalog: false},
+	{name: "auto_increment", tag: "\x04", end: "\x05", catalog: false},
+	{name: "idempotency_key", tag: "\x05", end: "\x06", catalog: false},
+	{name: "job", tag: "\x06", end: "\a", catalog: false},
+	{name: "statement_stats", tag: "\a", end: "\b", catalog: false},
+	{name: "descriptor", tag: "\b", end: "\t", catalog: true},
+	{name: "name", tag: "\t", end: "\n", catalog: true},
+	{name: "id_counter", tag: "\n", end: "\v", catalog: true},
+	{name: "consumer_state", tag: "\v", end: "\f", catalog: false},
+	{name: "role", tag: "\r", end: "\x0e", catalog: true},
+	{name: "grant", tag: "\x0e", end: "\x0f", catalog: true},
+	{name: "token", tag: "\x0f", end: "\x10", catalog: true},
+	{name: "issuer", tag: "\x10", end: "\x11", catalog: true},
+	{name: "token_hash", tag: "\x11", end: "\x12", catalog: true},
+	{name: "cluster_state", tag: "\x13", end: "\x14", catalog: false},
+	{name: "stream_end", tag: "\x14", end: "\x15", catalog: false},
+	{name: "columnar_part", tag: "\x15", end: "\x16", catalog: false},
+	{name: "columnar_watermark", tag: "\x16", end: "\x17", catalog: false},
+	{name: "shard_map", tag: "\x17", end: "\x18", catalog: false},
+	{name: "row_id_counter", tag: "\x18", end: "\x19", catalog: false},
+	{name: "row_id_map", tag: "\x19", end: "\x1a", catalog: false},
+	{name: "columnar_mark", tag: "\x1a", end: "\x1b", catalog: false},
+	{name: "stream_event", tag: "\x1b", end: "\x1c", catalog: false},
+	{name: "stream_meta", tag: "\x1c", end: "\x1d", catalog: false},
+	{name: "schedule_state", tag: "\x1d", end: "\x1e", catalog: false},
+	{name: "tenant_fence", tag: "\x1e", end: "\x1f", catalog: false},
+	{name: "outbox_meta", tag: "\x1f", end: " ", catalog: false},
+	{name: "outbox_payload", tag: " ", end: "!", catalog: false},
+	{name: "inbox_dedup", tag: "!", end: "\"", catalog: false},
+	{name: "retired_dedup", tag: "\"", end: "#", catalog: false},
+	{name: "control_state", tag: "#", end: "$", catalog: true},
+}
+
+// Count is the number of the kinds of the list.
+const Count = 33
+
+// kindTable has one entry for each kind, after the entry of the zero Kind.
+var _ *[Count + 1]kindEntry = &kindTable
+
+// IdentName returns the name of the kind, as Name returns it.
+// An error or a log line names the kind with it.
+func (k Kind) IdentName() string { return kindTable[k.i].name }
+
+// Cases holds one value of V for each kind of the list. exhaustruct fails on
+// a literal of it that does not set every field, so a new kind of the list
+// does not compile until each literal gives its value.
+//
+//exhaustruct:enforce
+type Cases[V any] struct {
+	TableRow          V
+	IndexEntry        V
+	UniqueEntry       V
+	AutoIncrement     V
+	IdempotencyKey    V
+	Job               V
+	StatementStats    V
+	Descriptor        V
+	Name              V
+	IdCounter         V
+	ConsumerState     V
+	Role              V
+	Grant             V
+	Token             V
+	Issuer            V
+	TokenHash         V
+	ClusterState      V
+	StreamEnd         V
+	ColumnarPart      V
+	ColumnarWatermark V
+	ShardMap          V
+	RowIdCounter      V
+	RowIdMap          V
+	ColumnarMark      V
+	StreamEvent       V
+	StreamMeta        V
+	ScheduleState     V
+	TenantFence       V
+	OutboxMeta        V
+	OutboxPayload     V
+	InboxDedup        V
+	RetiredDedup      V
+	ControlState      V
+}
+
+// Table holds one value of V for each kind of the list.
+type Table[V any] struct {
+	v [Count + 1]V
+}
+
+// NewTable returns the table of the values of c.
+func NewTable[V any](c Cases[V]) Table[V] {
+	return Table[V]{v: [Count + 1]V{
+		1:  c.TableRow,
+		2:  c.IndexEntry,
+		3:  c.UniqueEntry,
+		4:  c.AutoIncrement,
+		5:  c.IdempotencyKey,
+		6:  c.Job,
+		7:  c.StatementStats,
+		8:  c.Descriptor,
+		9:  c.Name,
+		10: c.IdCounter,
+		11: c.ConsumerState,
+		12: c.Role,
+		13: c.Grant,
+		14: c.Token,
+		15: c.Issuer,
+		16: c.TokenHash,
+		17: c.ClusterState,
+		18: c.StreamEnd,
+		19: c.ColumnarPart,
+		20: c.ColumnarWatermark,
+		21: c.ShardMap,
+		22: c.RowIdCounter,
+		23: c.RowIdMap,
+		24: c.ColumnarMark,
+		25: c.StreamEvent,
+		26: c.StreamMeta,
+		27: c.ScheduleState,
+		28: c.TenantFence,
+		29: c.OutboxMeta,
+		30: c.OutboxPayload,
+		31: c.InboxDedup,
+		32: c.RetiredDedup,
+		33: c.ControlState,
+	}}
+}
+
+// Get returns the value of the kind k, or the zero V for the zero Kind.
+func (tb Table[V]) Get(k Kind) V { return tb.v[k.i] }
+
+// Match returns the field of c for the kind k, or the zero R for the zero
+// Kind.
+func (k Kind) Match[R any](c Cases[R]) R {
+	switch k.i {
+	case 1:
+		return c.TableRow
+	case 2:
+		return c.IndexEntry
+	case 3:
+		return c.UniqueEntry
+	case 4:
+		return c.AutoIncrement
+	case 5:
+		return c.IdempotencyKey
+	case 6:
+		return c.Job
+	case 7:
+		return c.StatementStats
+	case 8:
+		return c.Descriptor
+	case 9:
+		return c.Name
+	case 10:
+		return c.IdCounter
+	case 11:
+		return c.ConsumerState
+	case 12:
+		return c.Role
+	case 13:
+		return c.Grant
+	case 14:
+		return c.Token
+	case 15:
+		return c.Issuer
+	case 16:
+		return c.TokenHash
+	case 17:
+		return c.ClusterState
+	case 18:
+		return c.StreamEnd
+	case 19:
+		return c.ColumnarPart
+	case 20:
+		return c.ColumnarWatermark
+	case 21:
+		return c.ShardMap
+	case 22:
+		return c.RowIdCounter
+	case 23:
+		return c.RowIdMap
+	case 24:
+		return c.ColumnarMark
+	case 25:
+		return c.StreamEvent
+	case 26:
+		return c.StreamMeta
+	case 27:
+		return c.ScheduleState
+	case 28:
+		return c.TenantFence
+	case 29:
+		return c.OutboxMeta
+	case 30:
+		return c.OutboxPayload
+	case 31:
+		return c.InboxDedup
+	case 32:
+		return c.RetiredDedup
+	case 33:
+		return c.ControlState
+	}
+	var zero R
+	return zero
+}

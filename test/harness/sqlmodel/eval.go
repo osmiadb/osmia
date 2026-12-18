@@ -406,7 +406,7 @@ func typeOfValue(v Value) types.Type {
 	switch {
 	case k == types.Decimal:
 		return decimalType(ScaleOf(*v.Decimal))
-	case k == 0 || k.Composite():
+	case k == 0 || k.IsComposite():
 		return types.Type{}
 	}
 	return types.Of(k)
@@ -988,7 +988,7 @@ func (ev *evaluator) in(e *syntax.In) (outcome, error) {
 	if err != nil {
 		return outcome{}, err
 	}
-	if t.Kind().Composite() || t.Kind() == types.JSON {
+	if t.Kind().IsComposite() || t.Kind() == types.JSON {
 		return outcome{}, NotRunForm("IN of %s", t)
 	}
 	x, elems := args[0], args[1:]

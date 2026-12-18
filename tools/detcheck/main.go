@@ -5,7 +5,10 @@
 // reports, directly and transitively across internal packages:
 //
 //   - a go statement, sync.WaitGroup.Go, or errgroup.Group.Go/TryGo,
-//   - a select statement or reflect.Select,
+//   - a select statement or reflect.Select, except outside
+//     internal/storage/statemachine and internal/format a select of one
+//     channel case and a default, which has no choice to make and does not
+//     block,
 //   - a range over a map, maps.DeleteFunc, maps.EqualFunc, sync.Map.Range, or
 //     reflect.Value.MapRange/MapKeys,
 //   - a use of maps.Keys, maps.Values, or maps.All, except

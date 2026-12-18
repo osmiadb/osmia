@@ -41,3 +41,25 @@ func Unused() {
 	//detcheck:allow nothing starts here // want `allows nothing here`
 	_ = 1
 }
+
+func Selects(c, d chan int) { // want Selects:"has no select"
+	select {
+	case <-c:
+	case <-d:
+	}
+}
+
+func Probes(c chan int) {
+	select {
+	case c <- 1:
+	default:
+	}
+}
+
+func StaleProbeAllowance(c chan int) {
+	//detcheck:allow a probe needs no allowance // want `allows nothing here`
+	select {
+	case <-c:
+	default:
+	}
+}

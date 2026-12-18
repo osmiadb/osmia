@@ -464,3 +464,152 @@ var levelTable = [...]levelEntry{
 	{name: "and", associativity: AssociativityLeft, operators: []Operator{And}},
 	{name: "or", associativity: AssociativityLeft, operators: []Operator{Or}},
 }
+
+// Count is the number of the operators of the list.
+const Count = 27
+
+// operatorTable has one entry for each operator, after the entry of the zero Operator.
+var _ *[Count + 1]operatorEntry = &operatorTable
+
+// IdentName returns the name of the operator, as Name returns it.
+// An error or a log line names the operator with it.
+func (o Operator) IdentName() string { return operatorTable[o.i].name }
+
+// Cases holds one value of V for each operator of the list. exhaustruct fails on
+// a literal of it that does not set every field, so a new operator of the list
+// does not compile until each literal gives its value.
+//
+//exhaustruct:enforce
+type Cases[V any] struct {
+	Add            V
+	Subtract       V
+	Multiply       V
+	Divide         V
+	Negate         V
+	Modulo         V
+	Equal          V
+	NotEqual       V
+	Less           V
+	LessOrEqual    V
+	Greater        V
+	GreaterOrEqual V
+	IsNull         V
+	IsDistinctFrom V
+	Between        V
+	In             V
+	And            V
+	Or             V
+	Not            V
+	Concat         V
+	Like           V
+	Element        V
+	MapValue       V
+	Field          V
+	Project        V
+	JsonGet        V
+	JsonGetText    V
+}
+
+// Table holds one value of V for each operator of the list.
+type Table[V any] struct {
+	v [Count + 1]V
+}
+
+// NewTable returns the table of the values of c.
+func NewTable[V any](c Cases[V]) Table[V] {
+	return Table[V]{v: [Count + 1]V{
+		1:  c.Add,
+		2:  c.Subtract,
+		3:  c.Multiply,
+		4:  c.Divide,
+		5:  c.Negate,
+		6:  c.Modulo,
+		7:  c.Equal,
+		8:  c.NotEqual,
+		9:  c.Less,
+		10: c.LessOrEqual,
+		11: c.Greater,
+		12: c.GreaterOrEqual,
+		13: c.IsNull,
+		14: c.IsDistinctFrom,
+		15: c.Between,
+		16: c.In,
+		17: c.And,
+		18: c.Or,
+		19: c.Not,
+		20: c.Concat,
+		21: c.Like,
+		22: c.Element,
+		23: c.MapValue,
+		24: c.Field,
+		25: c.Project,
+		26: c.JsonGet,
+		27: c.JsonGetText,
+	}}
+}
+
+// Get returns the value of the operator o, or the zero V for the zero Operator.
+func (tb Table[V]) Get(o Operator) V { return tb.v[o.i] }
+
+// Match returns the field of c for the operator o, or the zero R for the zero
+// Operator.
+func (o Operator) Match[R any](c Cases[R]) R {
+	switch o.i {
+	case 1:
+		return c.Add
+	case 2:
+		return c.Subtract
+	case 3:
+		return c.Multiply
+	case 4:
+		return c.Divide
+	case 5:
+		return c.Negate
+	case 6:
+		return c.Modulo
+	case 7:
+		return c.Equal
+	case 8:
+		return c.NotEqual
+	case 9:
+		return c.Less
+	case 10:
+		return c.LessOrEqual
+	case 11:
+		return c.Greater
+	case 12:
+		return c.GreaterOrEqual
+	case 13:
+		return c.IsNull
+	case 14:
+		return c.IsDistinctFrom
+	case 15:
+		return c.Between
+	case 16:
+		return c.In
+	case 17:
+		return c.And
+	case 18:
+		return c.Or
+	case 19:
+		return c.Not
+	case 20:
+		return c.Concat
+	case 21:
+		return c.Like
+	case 22:
+		return c.Element
+	case 23:
+		return c.MapValue
+	case 24:
+		return c.Field
+	case 25:
+		return c.Project
+	case 26:
+		return c.JsonGet
+	case 27:
+		return c.JsonGetText
+	}
+	var zero R
+	return zero
+}

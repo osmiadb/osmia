@@ -754,3 +754,232 @@ var byName = map[string]Function{
 	"scheduled_events":      ScheduledEvents,
 	"unsettled_events":      UnsettledEvents,
 }
+
+// FunctionCount is the number of the functions of the list.
+const FunctionCount = 47
+
+// functionTable has one entry for each function, after the entry of the zero Function.
+var _ *[FunctionCount + 1]functionEntry = &functionTable
+
+// IdentName returns the name of the function, as Name returns it.
+// An error or a log line names the function with it.
+func (f Function) IdentName() string { return functionTable[f.i].name }
+
+// Cases holds one value of V for each function of the list. exhaustruct fails on
+// a literal of it that does not set every field, so a new function of the list
+// does not compile until each literal gives its value.
+//
+//exhaustruct:enforce
+type Cases[V any] struct {
+	NonNull             V
+	Lower               V
+	Upper               V
+	CharLength          V
+	ByteLength          V
+	Trim                V
+	Substring           V
+	Abs                 V
+	Round               V
+	RoundHalfEven       V
+	Now                 V
+	ToDate              V
+	ToTimestamp         V
+	ParseTimestamp      V
+	DateTrunc           V
+	TimeBucket          V
+	DatePart            V
+	AddMonths           V
+	JsonValue           V
+	JsonQuery           V
+	JsonExists          V
+	JsonObject          V
+	JsonArray           V
+	JsonContains        V
+	JsonSet             V
+	JsonRemove          V
+	Has                 V
+	HasAny              V
+	HasAll              V
+	Length              V
+	MapContainsKey      V
+	MapKeys             V
+	Uuidv7              V
+	Uuidv4              V
+	LastInsertValue     V
+	Count               V
+	Sum                 V
+	Avg                 V
+	Min                 V
+	Max                 V
+	Percentile          V
+	ApproxCountDistinct V
+	ApproxPercentile    V
+	Unnest              V
+	DeadLetters         V
+	ScheduledEvents     V
+	UnsettledEvents     V
+}
+
+// FunctionTable holds one value of V for each function of the list.
+type FunctionTable[V any] struct {
+	v [FunctionCount + 1]V
+}
+
+// NewFunctionTable returns the table of the values of c.
+func NewFunctionTable[V any](c Cases[V]) FunctionTable[V] {
+	return FunctionTable[V]{v: [FunctionCount + 1]V{
+		1:  c.NonNull,
+		2:  c.Lower,
+		3:  c.Upper,
+		4:  c.CharLength,
+		5:  c.ByteLength,
+		6:  c.Trim,
+		7:  c.Substring,
+		8:  c.Abs,
+		9:  c.Round,
+		10: c.RoundHalfEven,
+		11: c.Now,
+		12: c.ToDate,
+		13: c.ToTimestamp,
+		14: c.ParseTimestamp,
+		15: c.DateTrunc,
+		16: c.TimeBucket,
+		17: c.DatePart,
+		18: c.AddMonths,
+		19: c.JsonValue,
+		20: c.JsonQuery,
+		21: c.JsonExists,
+		22: c.JsonObject,
+		23: c.JsonArray,
+		24: c.JsonContains,
+		25: c.JsonSet,
+		26: c.JsonRemove,
+		27: c.Has,
+		28: c.HasAny,
+		29: c.HasAll,
+		30: c.Length,
+		31: c.MapContainsKey,
+		32: c.MapKeys,
+		33: c.Uuidv7,
+		34: c.Uuidv4,
+		35: c.LastInsertValue,
+		36: c.Count,
+		37: c.Sum,
+		38: c.Avg,
+		39: c.Min,
+		40: c.Max,
+		41: c.Percentile,
+		42: c.ApproxCountDistinct,
+		43: c.ApproxPercentile,
+		44: c.Unnest,
+		45: c.DeadLetters,
+		46: c.ScheduledEvents,
+		47: c.UnsettledEvents,
+	}}
+}
+
+// Get returns the value of the function f, or the zero V for the zero Function.
+func (tb FunctionTable[V]) Get(f Function) V { return tb.v[f.i] }
+
+// Match returns the field of c for the function f, or the zero R for the zero
+// Function.
+func (f Function) Match[R any](c Cases[R]) R {
+	switch f.i {
+	case 1:
+		return c.NonNull
+	case 2:
+		return c.Lower
+	case 3:
+		return c.Upper
+	case 4:
+		return c.CharLength
+	case 5:
+		return c.ByteLength
+	case 6:
+		return c.Trim
+	case 7:
+		return c.Substring
+	case 8:
+		return c.Abs
+	case 9:
+		return c.Round
+	case 10:
+		return c.RoundHalfEven
+	case 11:
+		return c.Now
+	case 12:
+		return c.ToDate
+	case 13:
+		return c.ToTimestamp
+	case 14:
+		return c.ParseTimestamp
+	case 15:
+		return c.DateTrunc
+	case 16:
+		return c.TimeBucket
+	case 17:
+		return c.DatePart
+	case 18:
+		return c.AddMonths
+	case 19:
+		return c.JsonValue
+	case 20:
+		return c.JsonQuery
+	case 21:
+		return c.JsonExists
+	case 22:
+		return c.JsonObject
+	case 23:
+		return c.JsonArray
+	case 24:
+		return c.JsonContains
+	case 25:
+		return c.JsonSet
+	case 26:
+		return c.JsonRemove
+	case 27:
+		return c.Has
+	case 28:
+		return c.HasAny
+	case 29:
+		return c.HasAll
+	case 30:
+		return c.Length
+	case 31:
+		return c.MapContainsKey
+	case 32:
+		return c.MapKeys
+	case 33:
+		return c.Uuidv7
+	case 34:
+		return c.Uuidv4
+	case 35:
+		return c.LastInsertValue
+	case 36:
+		return c.Count
+	case 37:
+		return c.Sum
+	case 38:
+		return c.Avg
+	case 39:
+		return c.Min
+	case 40:
+		return c.Max
+	case 41:
+		return c.Percentile
+	case 42:
+		return c.ApproxCountDistinct
+	case 43:
+		return c.ApproxPercentile
+	case 44:
+		return c.Unnest
+	case 45:
+		return c.DeadLetters
+	case 46:
+		return c.ScheduledEvents
+	case 47:
+		return c.UnsettledEvents
+	}
+	var zero R
+	return zero
+}

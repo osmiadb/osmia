@@ -54,9 +54,9 @@ func launder(s string, n named.Name, p *named.Name, e Embeds, ss []string) dberr
 	var h holder
 	_ = unsafe.Pointer(&h) // want `is made only in its own package`
 	_ = (*holder)(u)       // want `is made only in its own package`
-	_ = (*same)(u)
+	_ = (*same)(u)         // want `is made only in its own package`
 	_ = forge[named.Name](same{Text: s})
-	_ = forgePtr[named.Name](unsafe.Pointer(&same{Text: s}))
+	_ = forgePtr[named.Name](unsafe.Pointer(&same{Text: s})) // want `is made only in its own package`
 	_ = literal[named.Name](s)
 	_ = []*named.Name{{Text: s}} // want `is made only in its own package`
 	_ = named.Name{Text: s}      //msgcheck:allow // want `is made only in its own package` `allows nothing here`
@@ -105,13 +105,13 @@ func reveal[P ~*named.Name](p P) *same { // want reveal:"r0:p0"
 }
 
 func forgeViaArray[T any](x *same) T { // want forgeViaArray:"r0:p0"
-	return (*[1]T)(unsafe.Pointer(x))[0] // want `is made only in its own package`
+	return (*[1]T)(unsafe.Pointer(x))[0] // want `is made only in its own package` `is made only in its own package`
 }
 
 type box[T any] struct{ v T }
 
 func forgeViaStruct[T any](x *same) T {
-	return (*box[T])(unsafe.Pointer(x)).v // want `is made only in its own package`
+	return (*box[T])(unsafe.Pointer(x)).v // want `is made only in its own package` `is made only in its own package`
 }
 
 func toUnsafe[T any](p *T) unsafe.Pointer { // want toUnsafe:"r0:p0"
@@ -127,8 +127,8 @@ func viaPtrT[T shape](x unsafe.Pointer) ptrT[T] { // want viaPtrT:"r0:p0"
 type myUnsafe unsafe.Pointer
 
 func viaMyUnsafe(n *named.Name) *same { // want viaMyUnsafe:"r0:p0"
-	u := myUnsafe(n) // want `is made only in its own package`
-	return (*same)(u)
+	u := myUnsafe(n)  // want `is made only in its own package`
+	return (*same)(u) // want `is made only in its own package`
 }
 
 func toHolder(u myUnsafe) *holder { // want toHolder:"r0:p0"
@@ -149,4 +149,22 @@ type unionIface interface{ namedPtrIface | ~*same }
 
 func revealUnionIface[P unionIface](p P) *same { // want revealUnionIface:"r0:p0"
 	return (*same)(p) // want `is made only in its own package`
+}
+
+type myPtr *named.Name
+
+type ptrTo[T any] *T
+
+func definedPointers(s string, p myPtr, q ptrTo[named.Name]) *same {
+	_ = []myPtr{{Text: s}}             // want `is made only in its own package`
+	_ = []ptrTo[named.Name]{{Text: s}} // want `is made only in its own package`
+	_, _ = p, q
+	return nil
+}
+
+func unsafeShapes(m map[int]named.Name, ch chan named.Name, fn func() named.Name, i any) {
+	_ = (*map[int]named.Name)(unsafe.Pointer(&m)) // want `is made only in its own package` `is made only in its own package`
+	_ = (*chan named.Name)(unsafe.Pointer(&ch))   // want `is made only in its own package` `is made only in its own package`
+	_ = (*func() named.Name)(unsafe.Pointer(&fn)) // want `is made only in its own package` `is made only in its own package`
+	_ = unsafe.Pointer(&i)                        // want `is made only in its own package`
 }

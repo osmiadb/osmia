@@ -36,9 +36,9 @@ const (
 // set has IdentName, and so implements dberr.Named, also through an embedded
 // field. Outside the package of a type of named, and outside internal/gen, it
 // reports each composite literal with an element of the type, of a type
-// parameter, or of a pointer to one of them, each conversion that forges reports, and each write of the field
-// that its IdentName returns, or each address of that field. No
-// //msgcheck:allow silences these reports.
+// parameter, or of a pointer to one of them, each conversion that forges
+// reports, and each write of the field that its IdentName returns, or each
+// address of that field. No //msgcheck:allow silences these reports.
 // It does not check test files.
 func checkOrigins(pass *analysis.Pass, named map[pkgType]string) {
 	gen := strings.HasPrefix(pass.Pkg.Path(), moduleInternal+"gen/")
@@ -96,7 +96,7 @@ func checkOrigins(pass *analysis.Pass, named map[pkgType]string) {
 			switch n := n.(type) {
 			case *ast.CompositeLit:
 				// T{} is the zero value, as var x T is, and holds no text.
-				if t := pass.TypesInfo.TypeOf(n); len(n.Elts) > 0 && (guarded(t) || isTypeParam(elem(t))) {
+				if e := elem(pass.TypesInfo.TypeOf(n)); len(n.Elts) > 0 && (guarded(e) || isTypeParam(e)) {
 					pass.Reportf(n.Pos(), "%s", notOrigin)
 				}
 			case *ast.CallExpr:
@@ -137,61 +137,22 @@ func checkOrigins(pass *analysis.Pass, named map[pkgType]string) {
 // type to can make a value of a guarded type, or a pointer through which a
 // write can change one. Such a conversion is one to a guarded type, to a type
 // parameter or a pointer to one, which an instance can make a guarded type,
-// to a pointer from a pointer to a guarded type, or one between
-// unsafe.Pointer and a type that reaches a guarded type.
+// to a pointer from a pointer to a guarded type, or one from or to
+// unsafe.Pointer, which can make any type from any other.
 func forges(guarded func(types.Type) bool, to, from types.Type) bool {
 	to, from = types.Unalias(to), types.Unalias(from)
-	if guarded(to) || isTypeParam(to) {
+	if guarded(to) || guarded(elem(to)) || isTypeParam(to) || isTypeParam(elem(to)) {
 		return true
 	}
-	if isTypeParam(elem(to)) {
+	if isUnsafePointer(from) || isUnsafePointer(to) {
 		return true
-	}
-	if isUnsafePointer(from) {
-		return reaches(guarded, to, map[types.Type]bool{})
-	}
-	if isUnsafePointer(to) {
-		return reaches(guarded, from, map[types.Type]bool{})
 	}
 	if _, ok := to.Underlying().(*types.Pointer); !ok {
 		return false
 	}
 	for _, t := range terms(from) {
-		if _, ok := t.Underlying().(*types.Pointer); ok && guarded(t) {
+		if p, ok := t.Underlying().(*types.Pointer); ok && guarded(p.Elem()) {
 			return true
-		}
-	}
-	return false
-}
-
-// reaches reports whether t is a guarded type, or holds one through a
-// pointer, an element, or a field. A type parameter reaches one, because an
-// instance can make it a guarded type whatever its constraint.
-func reaches(guarded func(types.Type) bool, t types.Type, seen map[types.Type]bool) bool {
-	t = types.Unalias(t)
-	if seen[t] {
-		return false
-	}
-	seen[t] = true
-	if _, ok := t.(*types.Pointer); !ok && guarded(t) {
-		return true
-	}
-	switch t := t.(type) {
-	case *types.Named:
-		return reaches(guarded, t.Underlying(), seen)
-	case *types.TypeParam:
-		return true
-	case *types.Pointer:
-		return reaches(guarded, t.Elem(), seen)
-	case *types.Slice:
-		return reaches(guarded, t.Elem(), seen)
-	case *types.Array:
-		return reaches(guarded, t.Elem(), seen)
-	case *types.Struct:
-		for f := range t.Fields() {
-			if reaches(guarded, f.Type(), seen) {
-				return true
-			}
 		}
 	}
 	return false

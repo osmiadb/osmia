@@ -160,6 +160,9 @@ func TestValidateRulesRejectsBrokenDefinitions(t *testing.T) {
 		"private package of another parent": {
 			withEdge("storage/stream", "storage/kv/internal/base", false), "private to internal/storage/kv",
 		},
+		"private package named internal": {
+			withEdge("storage/stream", "storage/kv/internal", false, "storage/kv/internal"), "private to internal/storage/kv",
+		},
 		"private package of no component": {
 			Rules{Roots: roots, Components: map[string]Component{"queryprocessor/x/internal/y": {}}}, "which is no component",
 		},
@@ -267,7 +270,9 @@ func TestCheckEnforcesBoundariesOnDefaultRules(t *testing.T) {
 // Each loophole of the rules is a finding: a foundation package that uses a
 // higher tier, a format package that uses a platform package, a test-only
 // helper that its owner may not use, a private package without a rule, and
-// a suite that imports what it checks.
+// a suite that imports what it checks. A test-only helper outside
+// internal/testkit/ is test code of the package of its parent directory, so
+// an import of it is an import of that package.
 func TestCheckClosesTheLoopholes(t *testing.T) {
 	r := defaultRules
 	r.Leaf = append(slices.Clone(r.Leaf), "dberr/internal/x")
@@ -284,7 +289,13 @@ func TestCheckClosesTheLoopholes(t *testing.T) {
 		{ImportPath: prefix + "queryprocessor/sql/bind/inner", Imports: []string{prefix + "queryprocessor/access"}},
 		{ImportPath: module + "/test/conformance", TestImports: []string{module + "/test/harness", module + "/test/querygen", module + "/test/rangegen"}},
 		{ImportPath: module + "/test/rangegen", Imports: []string{prefix + "testkit/choice", prefix + "format/keyspace"}, TestImports: []string{prefix + "node"}},
-		{ImportPath: module + "/test/querygen", Imports: []string{prefix + "queryprocessor/sql/syntax"}},
+		{ImportPath: module + "/test/querygen", Imports: []string{prefix + "queryprocessor/sql/syntax", module + "/test/rangegen"}},
+		{ImportPath: module + "/test/rangegen/deeper", Imports: []string{module + "/test/harness"}, TestImports: []string{module + "/test/harness"}},
+		{ImportPath: prefix + "node", TestImports: []string{prefix + "server/servertest"}},
+		{ImportPath: prefix + "dberr", TestImports: []string{prefix + "storage/kv/kvtest"}},
+		{ImportPath: prefix + "testkit/sim", Imports: []string{prefix + "storage/kv/kvtest", prefix + "dberr/dberrtest", prefix + "testkit/leakcheck"}},
+		{ImportPath: prefix + "format/keyspace/bitmap", XTestImports: []string{prefix + "logging/loggingtest"}},
+		{ImportPath: prefix + "storage/kv/internal/memtable", TestImports: []string{prefix + "storage/kv/kvtest"}},
 	}
 	want := []string{
 		"internal/format/keyspace (component format/keyspace) imports internal/environment/clock; format components use no platform foundation package",
@@ -304,6 +315,13 @@ func TestCheckClosesTheLoopholes(t *testing.T) {
 		"test/conformance imports test/harness; " + conformanceModulePolicy,
 		"test/rangegen imports internal/format/keyspace; " + generatorPolicy,
 		"test/querygen imports internal/queryprocessor/sql/syntax; " + generatorPolicy,
+		"test/querygen imports test/rangegen; " + generatorModulePolicy,
+		"test/rangegen/deeper imports test/harness; " + generatorModulePolicy,
+		"test files of internal/node (component node) import internal/server/servertest; node (wiring) may not use server (entry) of a higher kind",
+		"test files of internal/dberr (leaf foundation package) import internal/storage/kv/kvtest; leaf foundation packages use only leaf foundation packages and internal/gen",
+		"internal/testkit/sim (test code of the platform foundation package) imports internal/storage/kv/kvtest; platform foundation packages use only foundation packages and internal/gen",
+		"test files of internal/format/keyspace/bitmap (component format/keyspace/bitmap) import internal/logging/loggingtest; format components use no platform foundation package",
+		"test files of internal/storage/kv/internal/memtable (component storage/kv/internal/memtable) import internal/storage/kv/kvtest; component storage/kv/internal/memtable lists storage/kv in neither MayUse nor MayTestUse",
 	}
 	if got := check(r, pkgs); !slices.Equal(got, want) {
 		t.Errorf("check =\n%q\nwant\n%q", got, want)
@@ -396,7 +414,7 @@ func TestCheckIsolatesCmdConformanceAndBoundarySuites(t *testing.T) {
 		"cmd/osmia imports internal/testkit/testworkers; " + cmdPolicy,
 		"cmd/osmia imports internal/journal/journaltest; " + cmdPolicy,
 		"cmd/other imports internal/node; " + cmdPolicy,
-		"cmd/other imports internal/storage/kv; " + cmdPolicy + ", and the test-only helpers in their tests",
+		"cmd/other imports internal/storage/kv; " + cmdTestPolicy,
 		"test/conformance imports internal/gen/internalv1; " + conformancePolicy,
 		"test/conformance imports internal/queryprocessor/catalog; " + conformancePolicy,
 		"test/conformance imports internal/storage/statemachine; " + conformancePolicy,
@@ -477,7 +495,8 @@ func TestCheckKeepsTheHarnessHistoryAndModelIndependent(t *testing.T) {
 // stale returns a line for each rule that pkgs do not use: a root of no
 // component, a foundation package or a component that is no package, an
 // entry of MayUse that no import of the code of its component uses, and an
-// entry of MayTestUse that no import of its test code uses.
+// entry of MayTestUse that no import of its test code uses. An import of a
+// test-only helper uses the package that imported gives for it.
 func stale(r Rules, pkgs []Package) []string {
 	used := map[string]bool{}
 	edges := map[[3]string]bool{}
@@ -496,7 +515,7 @@ func stale(r Rules, pkgs []Package) []string {
 		for field, imports := range map[string][]string{"MayUse": code, "MayTestUse": tests} {
 			for _, imp := range imports {
 				if to, ok := strings.CutPrefix(imp, prefix); ok && o.tier == Comp {
-					edges[[3]string{o.comp, field, to}] = true
+					edges[[3]string{o.comp, field, imported(to)}] = true
 				}
 			}
 		}
@@ -531,7 +550,8 @@ func stale(r Rules, pkgs []Package) []string {
 }
 
 // A rule that no package uses is stale: an entry of MayUse that only test
-// files use belongs in MayTestUse.
+// files use belongs in MayTestUse. An import of a test-only helper outside
+// internal/testkit/ uses the package of its parent directory.
 func TestStaleFindsRulesThatNoImportUses(t *testing.T) {
 	r := Rules{
 		Roots:    map[string]Kind{"node": Wiring, "journal": Engine, "format": Format, "server": Entry},
@@ -539,7 +559,7 @@ func TestStaleFindsRulesThatNoImportUses(t *testing.T) {
 		Platform: []string{"logging"},
 		Components: map[string]Component{
 			"node":              {MayUse: []string{"journal", "journal/mem", "format/keyspace"}, MayTestUse: []string{"journal/commitlog"}},
-			"journal":           {MayTestUse: []string{"journal/mem"}},
+			"journal":           {MayTestUse: []string{"journal/mem", "journal/commitlog"}},
 			"journal/mem":       {MayUse: []string{"journal"}},
 			"journal/commitlog": {MayUse: []string{"journal"}},
 			"format/keyspace":   {},
@@ -549,7 +569,7 @@ func TestStaleFindsRulesThatNoImportUses(t *testing.T) {
 		{ImportPath: prefix + "dberr"},
 		{ImportPath: prefix + "logging", Imports: []string{prefix + "dberr"}},
 		{ImportPath: prefix + "node", Imports: []string{prefix + "journal", prefix + "logging"}, TestImports: []string{prefix + "journal/mem"}},
-		{ImportPath: prefix + "journal"},
+		{ImportPath: prefix + "journal", TestImports: []string{prefix + "journal/commitlog/commitlogtest"}},
 		{ImportPath: prefix + "journal/journaltest", XTestImports: []string{prefix + "journal/mem"}},
 		{ImportPath: prefix + "journal/mem", Imports: []string{prefix + "journal"}},
 		{ImportPath: prefix + "journal/commitlog"},
@@ -738,7 +758,8 @@ func TestCheckEnforcesTheTestImports(t *testing.T) {
 }
 
 // The command imports only the server, the command line, and the packages
-// that start the process, in its test files too.
+// that start the process, in its test files too, where a test-only helper
+// counts as the package whose test code it is.
 func TestCheckKeepsTheCommandAboveTheServer(t *testing.T) {
 	pkgs := []Package{
 		{
@@ -751,14 +772,15 @@ func TestCheckKeepsTheCommandAboveTheServer(t *testing.T) {
 				prefix + "dberr",
 			},
 			TestImports:  []string{prefix + "testkit/leakcheck", prefix + "server"},
-			XTestImports: []string{prefix + "storage/kv"},
+			XTestImports: []string{prefix + "storage/kv", prefix + "server/servertest", prefix + "storage/kv/kvtest"},
 		},
 	}
 	want := []string{
 		"cmd/osmia imports internal/queryprocessor; " + cmdPolicy,
 		"cmd/osmia imports internal/node; " + cmdPolicy,
 		"cmd/osmia imports internal/dberr; " + cmdPolicy,
-		"cmd/osmia imports internal/storage/kv; " + cmdPolicy + ", and the test-only helpers in their tests",
+		"cmd/osmia imports internal/storage/kv; " + cmdTestPolicy,
+		"cmd/osmia imports internal/storage/kv/kvtest; " + cmdTestPolicy,
 	}
 	if got := check(defaultRules, pkgs); !slices.Equal(got, want) {
 		t.Errorf("check =\n%q\nwant\n%q", got, want)

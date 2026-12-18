@@ -10,12 +10,14 @@
 //     internal/testkit/testport) and packages whose directory name ends in
 //     "test". Only test files and other test-only helpers import them. A
 //     helper is test code of the package of its parent directory, and the
-//     helpers under internal/testkit/ are test code of a platform package.
+//     helpers under internal/testkit/ are test code of a platform package. An
+//     import of a helper outside internal/testkit/ is an import of the package
+//     whose test code it is.
 //   - generated definitions: packages under internal/gen/. They import no other
 //     internal package.
-//   - leaf foundation packages (Leaf): errors, time zones, version, the
-//     tokens that clients make, and the kinds of disk errors. They import only
-//     other leaf packages and internal/gen/.
+//   - leaf foundation packages (Leaf): errors, cron expressions, time zones,
+//     version, the tokens that clients make, and the kinds of disk errors.
+//     They import only other leaf packages and internal/gen/.
 //   - platform foundation packages (Platform): logs, metrics, background
 //     execution, the clock, the file system, the memory limit, and the test
 //     ports. They import only foundation packages and internal/gen/.
@@ -32,13 +34,15 @@
 // (queryprocessor, adjudicator, journal, storage) are the engines. The node
 // and the process (node, process) wire the engines together. The server and
 // the command line (server, cli) are the entries. Each entry of MayUse and
-// MayTestUse obeys three rules. It never names a component of a higher kind.
-// In MayUse, an engine names another engine only under its own root. So the
-// tests of a component that is not an entry never import an entry. A
-// component imports the foundation packages and internal/gen/, except that a
-// format component imports no platform package.
+// MayTestUse obeys three rules. It never names a component of a higher kind,
+// so the tests of a component that is not an entry never import an entry. In
+// MayUse, an engine names another engine only under its own root. It names a
+// private package only from under the parent of that package. A component
+// imports the foundation packages and internal/gen/, except that a format
+// component imports no platform package.
 //
-// A package under <parent>/internal/ is private to <parent>, as Go makes it.
+// A package <parent>/internal, or a package under it, is private to <parent>,
+// as Go makes it.
 // When <parent> is not a root, it is a component of its own. A private
 // package is a component of its own path. It takes its kind from its root,
 // takes nothing of the MayUse of its parent, and never lists its parent in
@@ -52,12 +56,13 @@
 //
 // Outside internal/, archcheck also checks that the commands under cmd/
 // import only the server, the command line, the packages that start the
-// process, the generated definitions, and the test-only helpers in their
-// tests; that test/conformance stays black-box, and imports of the module
-// only the generators test/querygen and test/rangegen, whose code imports
-// only a short list of internal/; that test/boundary depends only on the
-// Journal boundary and its test helpers; and that the data and the SQL model
-// of test/harness stay independent of the code that they check:
+// process, the generated definitions, and in their tests the test-only
+// helpers of internal/testkit/ and of those packages; that test/conformance
+// stays black-box, and imports of the module only the generators
+// test/querygen and test/rangegen, whose code imports only a short list of
+// internal/ and no other package of the module; that test/boundary depends
+// only on the Journal boundary and its test helpers; and that the data and
+// the SQL model of test/harness stay independent of the code that they check:
 // test/harness/history imports only the byte formats and the generated
 // definitions, and test/harness/sqlmodel imports only those,
 // test/harness/history, the syntax, the catalog, and the types of SQL, and
@@ -655,7 +660,7 @@ func root(rel string) string {
 // privateParent returns the directory that holds the last internal element
 // of the path rel: Go lets only the packages under it import rel.
 func privateParent(rel string) (string, bool) {
-	i := strings.LastIndex(rel, "/internal/")
+	i := strings.LastIndex(rel+"/", "/internal/")
 	if i < 0 {
 		return "", false
 	}
@@ -859,13 +864,24 @@ func ownerOf(r Rules, rel string) owner {
 }
 
 // helperOwner returns the rule of the test-only helper internal/<rel>: the
-// rule of the package of its parent directory, whose test code it is, and
-// the rule of a platform package under internal/testkit/.
+// rule of the package whose test code it is, and the rule of a platform
+// package under internal/testkit/.
 func helperOwner(r Rules, rel string) owner {
 	if strings.HasPrefix(rel, "testkit/") {
 		return owner{tier: Platform}
 	}
-	return ownerOf(r, path.Dir(rel))
+	return ownerOf(r, imported(rel))
+}
+
+// imported returns the package whose rule an import of internal/<rel> obeys.
+// A test-only helper outside internal/testkit/ is test code of the package of
+// its parent directory, so an import of the helper is an import of that
+// package.
+func imported(rel string) string {
+	for isTestOnly(rel) && !strings.HasPrefix(rel, "testkit/") {
+		rel = path.Dir(rel)
+	}
+	return rel
 }
 
 // check returns a finding for each package under internal/ without a rule,
@@ -879,12 +895,13 @@ func check(r Rules, pkgs []Package) []string {
 		switch {
 		case isUnder(p.ImportPath, "cmd"):
 			findings = append(findings, checkSuiteImports(prod, cmdAllowedInternal, cmdPolicy)...)
-			findings = append(findings, checkSuiteImports(tests, func(to string) bool { return cmdAllowedInternal(to) || isTestOnly(to) }, cmdPolicy+", and the test-only helpers in their tests")...)
+			findings = append(findings, checkSuiteImports(tests, cmdTestAllowedInternal, cmdTestPolicy)...)
 		case isUnder(p.ImportPath, "test/conformance"):
 			findings = append(findings, checkSuiteImports(p, conformanceAllowedInternal, conformancePolicy)...)
 			findings = append(findings, checkModuleImports(p, conformanceAllowedModule, conformanceModulePolicy)...)
 		case isUnder(p.ImportPath, "test/querygen") || isUnder(p.ImportPath, "test/rangegen"):
 			findings = append(findings, checkSuiteImports(prod, generatorAllowedInternal, generatorPolicy)...)
+			findings = append(findings, checkModuleImports(prod, generatorAllowedModule, generatorModulePolicy)...)
 		case isUnder(p.ImportPath, "test/boundary"):
 			findings = append(findings, checkSuiteImports(p, boundaryAllowedInternal, boundaryPolicy)...)
 		case isUnder(p.ImportPath, "test/harness/history"):
@@ -910,7 +927,7 @@ func checkPackage(r Rules, p Package, from string) []string {
 	if isTestOnly(from) {
 		o := helperOwner(r, from)
 		if o.tier == Unruled {
-			return []string{fmt.Sprintf("internal/%s is a test-only helper of internal/%s, which has no architecture rule: classify it in tools/archcheck", from, path.Dir(from))}
+			return []string{fmt.Sprintf("internal/%s is a test-only helper of internal/%s, which has no architecture rule: classify it in tools/archcheck", from, imported(from))}
 		}
 		who := fmt.Sprintf("internal/%s (test code of the %s) imports", from, o)
 		return checkImports(r, o, who, slices.Concat(p.Imports, p.TestImports, p.XTestImports), nil, true)
@@ -947,12 +964,14 @@ func checkImports(r Rules, o owner, who string, imports, skip []string, test boo
 // or "" when it may. test tells whether the code is test code.
 func importErr(r Rules, o owner, to string, test bool) string {
 	if isTestOnly(to) {
-		if test {
+		switch {
+		case !test:
+			return "only test files use it"
+		case strings.HasPrefix(to, "testkit/"):
 			return ""
 		}
-		return "only test files use it"
 	}
-	t := ownerOf(r, to)
+	t := ownerOf(r, imported(to))
 	switch o.tier {
 	case Unruled:
 		return ""
@@ -1040,9 +1059,11 @@ func checkModuleImports(p Package, allowed func(string) bool, policy string) []s
 // The rules of the commands and of the suites under test/.
 const (
 	cmdPolicy               = "the commands under cmd/ may import only internal/cli, internal/server, internal/process/{config,halt,memlimit}, internal/logging, internal/environment/clock, internal/testkit/testport, and internal/gen/..."
+	cmdTestPolicy           = cmdPolicy + ", and in their tests the test-only helpers of internal/testkit/ and of those packages"
 	conformancePolicy       = "test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, internal/gen/osmia/v1/..., and internal/gen/defs/..."
 	conformanceModulePolicy = "test/conformance may import of the module only test/querygen and test/rangegen"
 	generatorPolicy         = "the code of test/querygen and test/rangegen, which test/conformance runs, may import only internal/format/keyspace/bitmap, internal/testkit/choice, and internal/testkit/testport"
+	generatorModulePolicy   = "the code of test/querygen and test/rangegen, which test/conformance runs, may import no package of the module outside internal/"
 	boundaryPolicy          = "test/boundary may import only internal/journal/..., internal/format/logentry, internal/environment/..., and internal/testkit/..."
 	checkPolicy             = "test/harness/check may import only the packages of internal/ that tools/archcheck lists for it, and no binder, planner, executor, Adjudicator, node, or server"
 	checkModulePolicy       = "test/harness/check may import of the module only test/harness/history and test/harness/sqlmodel"
@@ -1151,6 +1172,13 @@ func cmdAllowedInternal(to string) bool {
 	return isGen(to) || slices.Contains(cmdInternal, to)
 }
 
+// cmdTestAllowedInternal reports whether the test files of a command may
+// import internal/<to>: what a command may import, the test-only helpers
+// under internal/testkit/, and the test-only helpers of those packages.
+func cmdTestAllowedInternal(to string) bool {
+	return cmdAllowedInternal(imported(to)) || isTestOnly(to) && strings.HasPrefix(to, "testkit/")
+}
+
 // conformanceAllowedInternal reports whether test/conformance may import
 // internal/<to>. Only test-runner plumbing and generated definitions are
 // permitted so conformance tests stay black-box.
@@ -1180,6 +1208,11 @@ var generatorInternal = []string{
 // generatorAllowedInternal reports whether the code of a generator may
 // import internal/<to>: a package of generatorInternal.
 func generatorAllowedInternal(to string) bool { return slices.Contains(generatorInternal, to) }
+
+// generatorAllowedModule reports whether the code of a generator may import
+// the package <to> of the module outside internal/: none, so that no import
+// of test/conformance reaches the harness that runs a server.
+func generatorAllowedModule(string) bool { return false }
 
 // boundaryAllowedInternal reports whether test/boundary may import
 // internal/<to>. Boundary tests check the Journal contract with a recorder in

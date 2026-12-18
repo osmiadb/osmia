@@ -41,7 +41,9 @@
 // when the snapshot has one and the transaction wrote no key of the
 // catalog, and the keys of the rows that it wrote, so that a scan reads the
 // rows that it wrote from its writes and not from the projection. The
-// projection is no read of the transaction.
+// projection is no read of the transaction. A read of the files of the
+// projection returns its failure, and Projected returns it too, so a failure
+// never reads as a projection without files.
 //
 // A transaction with an idempotency key writes the record of the key at its
 // commit, in the entry of the commit. The Adjudicator fills the commit time
@@ -106,20 +108,21 @@ type Snapshot interface {
 	// StreamEvent returns the bytes of the event at the position pos of the
 	// Stream id in the state.
 	StreamEvent(id logentry.StreamID, pos uint64) ([]byte, error)
+	// Columnar returns the columnar projection of the state, and false when
+	// the state has none.
+	Columnar() (ColumnarReader, bool)
 	// Close ends the snapshot.
 	Close() error
 }
 
-// ColumnarView is the columnar projection of the state of a snapshot: the
-// .cpart files of each table that is not SHARED, and the watermark and the
-// marks of each tenant of such a table. The keys of the watermarks and the
-// marks are local to the replica, so a read of them is no read of a
-// transaction.
-type ColumnarView interface {
-	// TableProjection returns the .cpart files of the table tableID. A
-	// view that fails to read them, such as the view of a query that ended,
-	// returns a FailedProjection.
-	TableProjection(tableID ids.ObjectID) colpart.TableProjection
+// ColumnarReader is the columnar projection of the state of a snapshot, as
+// colpart.State gives it, through a reader that can fail: the reader of a
+// query that ended reads no file.
+type ColumnarReader interface {
+	// TableProjection returns the .cpart files of the table tableID: no
+	// file when the state has none of the table. It fails when the reader
+	// cannot read them.
+	TableProjection(tableID ids.ObjectID) (colpart.TableProjection, error)
 	// ColumnarWatermark returns the watermark of the tenant tn of the table
 	// tableID: the zero watermark when the state has none.
 	ColumnarWatermark(tableID ids.ObjectID, tn keyspace.Tenant) (*internalv1.ColumnarWatermark, error)
@@ -128,18 +131,31 @@ type ColumnarView interface {
 	ColumnarMarks(tableID ids.ObjectID, tn keyspace.Tenant) (*bitmap.RoaringBitmap, error)
 }
 
-// FailedProjection is the TableProjection of a ColumnarView that failed to
-// read the files of the table: it holds no file, and Err is the failure.
-type FailedProjection struct{ Err error }
+// StateReader returns the ColumnarReader of the state s, whose reads of the
+// files cannot fail.
+func StateReader(s colpart.State) ColumnarReader { return stateReader{s} }
 
-// Parts returns no file.
-func (FailedProjection) Parts() []colpart.PartView { return nil }
+type stateReader struct{ colpart.State }
 
-// ColumnarSnapshot is a Snapshot that can have a columnar projection.
-type ColumnarSnapshot interface {
-	// Columnar returns the projection of the state of the snapshot, or nil
-	// when it has none.
-	Columnar() ColumnarView
+func (s stateReader) TableProjection(tableID ids.ObjectID) (colpart.TableProjection, error) {
+	return s.State.TableProjection(tableID), nil
+}
+
+// Columnar is the columnar projection of the state that a transaction reads,
+// with the writes of the transaction over that state.
+type Columnar interface {
+	// ColumnarView returns the projection of the state that holds the rows of
+	// the tenant kt of the table tableID, and false when the state has none.
+	// It returns one comparable value, such as a pointer, for the tenants of
+	// one projection, so that a scan of several tenants reads the files of
+	// a projection once.
+	ColumnarView(tableID ids.ObjectID, kt keyspace.Tenant) (ColumnarReader, bool, error)
+	// Written calls fn with each key from lower up to upper that the
+	// transaction wrote, as Tx.Written does.
+	Written(lower []byte, upper opt.Val[[]byte], fn func(key []byte, deleted bool) error) (ranged bool, err error)
+	// Projected reports whether the projection of the state holds a file of
+	// the table tableID. It fails when the reader cannot read the files.
+	Projected(tableID ids.ObjectID) (bool, error)
 }
 
 // Tx is one transaction: a snapshot, and the writes of its statements over
@@ -281,35 +297,50 @@ func NewWithShared(s, shared Snapshot, lead Leader, req *account.Request) *Tx {
 	return &Tx{snapshot: s, sharedSnapshot: shared, acct: acct, writes: newBuffer(acct), reads: readSet{acct: acct}, lead: lead, step: -1, outboxLimits: commitrequest.OutboxQuotas()}
 }
 
+var _ Columnar = (*Tx)(nil)
+
+// Columnar returns the columnar projection of the state that t reads, and
+// false when its snapshot has none.
+func (t *Tx) Columnar() (Columnar, bool) {
+	if _, ok := t.snapshot.Columnar(); !ok {
+		return nil, false
+	}
+	return t, true
+}
+
 // ColumnarView returns the projection of the snapshot that t reads, which
-// holds the rows of the tenant kt of the table tableID, or nil when the
+// holds the rows of the tenant kt of the table tableID, and false when the
 // snapshot has none, when the table is SHARED, or when t wrote a key of the
 // catalog: the statements of t then read tables whose definitions can
 // differ from the definitions of the projection.
-func (t *Tx) ColumnarView(tableID ids.ObjectID, kt keyspace.Tenant) (ColumnarView, error) {
-	cs, ok := t.snapshot.(ColumnarSnapshot)
+func (t *Tx) ColumnarView(tableID ids.ObjectID, kt keyspace.Tenant) (ColumnarReader, bool, error) {
+	cr, ok := t.snapshot.Columnar()
 	if !ok || t.wroteCatalog {
-		return nil, nil
+		return nil, false, nil
 	}
 	prefix, err := tablekey.TableRowPrefix(tableID, kt)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if shared, err := t.isSharedKey(prefix); err != nil || shared {
-		return nil, err
+		return nil, false, err
 	}
-	return cs.Columnar(), nil
+	return cr, true, nil
 }
 
 // Projected reports whether the projection of the snapshot that t reads
-// holds a file of the table tableID, as ColumnarView gives it.
+// holds a file of the table tableID, as ColumnarView gives it. It fails
+// when the projection fails to read the files.
 func (t *Tx) Projected(tableID ids.ObjectID) (bool, error) {
-	cv, err := t.ColumnarView(tableID, keyspace.NoTenant())
-	if err != nil || cv == nil {
+	cr, ok, err := t.ColumnarView(tableID, keyspace.NoTenant())
+	if err != nil || !ok {
 		return false, err
 	}
-	proj := cv.TableProjection(tableID)
-	return proj != nil && len(proj.Parts()) > 0, nil
+	proj, err := cr.TableProjection(tableID)
+	if err != nil {
+		return false, err
+	}
+	return len(proj.Parts()) > 0, nil
 }
 
 // Written calls fn with each key from lower up to upper that t wrote, in the

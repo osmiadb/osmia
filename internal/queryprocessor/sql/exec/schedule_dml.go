@@ -26,7 +26,7 @@ import (
 // _emitted_at, _visible_at, _caused_by, or _scheduled_at without AT gets
 // its value from the commit: the result has Complete, which the commit
 // calls.
-func (r *run) triggerSchedule(p *plan.TriggerSchedule, env *bind.Env) (Result, error) {
+func (r *writeRun) triggerSchedule(p *plan.TriggerSchedule, env *bind.Env) (Result, error) {
 	s := p.Schedule
 	r.tx.UseSchedule(s.ID, s.Schema, s.Object)
 	e := logentry.StreamEvent{EventID: r.lead.NewV7(), HasTick: true, Trigger: logentry.TickManual}

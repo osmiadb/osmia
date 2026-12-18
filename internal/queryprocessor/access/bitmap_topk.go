@@ -301,7 +301,7 @@ type reverseCursor struct {
 
 // openReverseCursor returns a reverseCursor of the index spec of the table
 // tableID and the tenant kt. The caller closes it.
-func openReverseCursor(tx ReverseTxn, tableID catalog.ObjectID, spec bitmapIndexSpec, kt keyspace.Tenant) (*reverseCursor, error) {
+func openReverseCursor(tx Reader, tableID catalog.ObjectID, spec bitmapIndexSpec, kt keyspace.Tenant) (*reverseCursor, error) {
 	cur, err := tx.Cursor()
 	if err != nil {
 		return nil, err

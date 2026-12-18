@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -76,6 +77,8 @@ type lookupCountTxn struct {
 	*pageTestTxn
 	looked int
 }
+
+func (*lookupCountTxn) Columnar() (txn.Columnar, bool) { return nil, false }
 
 func (m *lookupCountTxn) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
 	return m.pageTestTxn.LookupRange(lower, upper, func(key, value []byte) error {

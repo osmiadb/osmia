@@ -12,7 +12,7 @@ import (
 // statement, and the fence ID of REPLACE, in the transaction. The commit
 // decides the fence on the state at the commit, and the statement returns
 // no row.
-func (r *run) fenceTenant(p *plan.FenceTenant, env *bind.Env) (Result, error) {
+func (r *writeRun) fenceTenant(p *plan.FenceTenant, env *bind.Env) (Result, error) {
 	step, replace := commitrequest.FencePlain, [16]byte{}
 	switch {
 	case p.Force:
@@ -33,7 +33,7 @@ func (r *run) fenceTenant(p *plan.FenceTenant, env *bind.Env) (Result, error) {
 // unfenceTenant runs the plan p of an UNFENCE TENANT: it records the form of
 // the statement in the transaction, which removes the fence at the commit.
 // The statement returns no row.
-func (r *run) unfenceTenant(p *plan.UnfenceTenant) (Result, error) {
+func (r *writeRun) unfenceTenant(p *plan.UnfenceTenant) (Result, error) {
 	step := commitrequest.UnfencePlain
 	if p.Force {
 		step = commitrequest.UnfenceForce

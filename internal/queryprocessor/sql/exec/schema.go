@@ -8,7 +8,7 @@ import (
 
 // createSchema runs the plan p of a CREATE SCHEMA. The namespace gets an
 // object ID that the instance never gave, as a table does in createTable.
-func (r *run) createSchema(p *plan.CreateSchema) (Result, error) {
+func (r *writeRun) createSchema(p *plan.CreateSchema) (Result, error) {
 	id, err := r.tx.NewObjectID()
 	if err != nil {
 		return Result{}, err
@@ -18,7 +18,7 @@ func (r *run) createSchema(p *plan.CreateSchema) (Result, error) {
 
 // createType runs the plan p of a CREATE TYPE. The nominal type gets an object
 // ID that the instance never gave, as a namespace or table does.
-func (r *run) createType(p *plan.CreateType) (Result, error) {
+func (r *writeRun) createType(p *plan.CreateType) (Result, error) {
 	id, err := r.tx.NewObjectID()
 	if err != nil {
 		return Result{}, err

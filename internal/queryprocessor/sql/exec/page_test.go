@@ -2,6 +2,7 @@ package exec
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -54,6 +55,8 @@ type pageTestTxn struct {
 	// number of keys, as a test that adds a key to keys makes it.
 	sorted []string
 }
+
+func (*pageTestTxn) Columnar() (txn.Columnar, bool) { return nil, false }
 
 func newPageTestTxn(cat catalog.Reader) *pageTestTxn {
 	return &pageTestTxn{
@@ -295,6 +298,14 @@ func (l *pageTestLeader) NewV4() uuid.UUID {
 }
 
 func (l *pageTestLeader) Server() sysview.Server { return sysview.Server{} }
+
+func (l *pageTestLeader) SystemLookup(context.Context, tenant.Key, catalog.Scan) sysview.LookupFunc {
+	return nil
+}
+
+func (l *pageTestLeader) SystemShardLookup(context.Context, tenant.Key, catalog.Scan) sysview.ShardLookupFunc {
+	return nil
+}
 
 type pageStreamSink struct {
 	rows [][]types.Value
@@ -998,4 +1009,10 @@ func paramSlots(vs []types.Value) map[string]bind.ParamSlot {
 
 func (*pageTestTxn) RecordReadReverseBitmap(catalog.ReadSource, ids.ObjectID, ids.IndexID, keyspace.Tenant, *bitmap.RoaringBitmap) error {
 	return nil
+}
+
+// streamQuery runs the query p without a page, as StreamPage does.
+func streamQuery(tx ReadContext, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader, out Rows) error {
+	_, err := StreamPage(tx, acct, p, params, lead, PageRequest{}, out)
+	return err
 }

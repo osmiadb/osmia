@@ -10,6 +10,13 @@
 // reads. The executor reads no name and builds no key: the plan holds the
 // tables, and access builds the keys.
 //
+// A statement reads through a ReadContext, which has no method that writes.
+// The functions that run the nodes of a plan are methods of run, which holds
+// the ReadContext alone, so a node cannot write: a write that a node calls
+// fails to compile. A statement that writes runs through writeRun, which
+// Execute and ExecutePage make, and which holds the Txn as well. A query
+// runs through StreamPage, which takes a ReadContext alone.
+//
 // The plan holds no tenant ID: the requests of every tenant of a tenant
 // type share it. The executor gives each table, Stream, Queue, and DLQ
 // that a statement reads or writes the tenant of the Txn, and fills the
@@ -49,6 +56,7 @@
 package exec
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -76,11 +84,14 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-// Txn is the transaction in which a statement runs. The statement reads and
-// writes the keys of the tables through package access, and the keys of the
-// catalog through package ddl.
+// Txn is the transaction in which a statement that writes runs. The
+// statement reads through its ReadContext, records its uses through its
+// Uses, and writes the keys of the tables through package access, and the
+// keys of the catalog through package ddl.
 type Txn interface {
-	access.StreamReader
+	ReadContext
+	Uses
+	access.Txn
 	ddl.Txn
 	// NewObjectID returns an object ID that the instance never gave, for a
 	// new object. It is not a read of the transaction, so transactions that
@@ -106,44 +117,6 @@ type Txn interface {
 	// def, for last_insert_value().
 	Inserted(def *catalog.Table, values []types.Value)
 	bind.Inserts
-	// UseTable records that a statement used the definition of the table
-	// id, which bind read from the catalog of the transaction, and whose
-	// namespace and name are schema and object. A transaction that wrote
-	// conflicts at its commit when a transaction that committed after its
-	// snapshot dropped the table, and the conflict names the table.
-	UseTable(id catalog.ObjectID, schema, object string)
-	// UseType records that a statement used the nominal type id, whose
-	// namespace and name are schema and object.
-	UseType(id catalog.ObjectID, schema, object string)
-	// UseLink records that a statement traversed or checked the LINK link of
-	// table, a table, a Stream, or a Queue, whose name with its namespace is
-	// tableName, and whose link name is linkName.
-	UseLink(table catalog.ObjectID, link catalog.LinkID, tableName, linkName string)
-	// DeferDDLCheck registers fn to run at the end of a DDL transaction
-	// against the transaction's final catalog view before committing.
-	DeferDDLCheck(fn func(catalog.Reader) error)
-	// UseColumns records that a statement used the columns of the table
-	// def, whose namespace and name are schema and object, as use says. The
-	// commit of a transaction that wrote a column by its name that a
-	// transaction that committed after its snapshot dropped fails with
-	// OBJECT_NOT_FOUND. The commit of a transaction that wrote, and that
-	// read such a column, or used a part of the definition of a column that
-	// such a transaction changed, conflicts on the definition of the table.
-	UseColumns(def *catalog.Table, schema, object string, use txn.ColumnUse)
-	// UseEventColumns records that a statement used the columns of events,
-	// the events of the Stream or the Queue id, whose namespace and name
-	// are schema and object, as use says, as UseColumns does for a table.
-	UseEventColumns(id catalog.ObjectID, events *catalog.EventSchema, schema, object string, use txn.ColumnUse)
-	// DeleteRanges removes the ranges that r builds in the catalog of the
-	// transaction. The commit builds them again in the catalog of the
-	// commit when the catalog changed after the snapshot.
-	DeleteRanges(r txn.Ranges) error
-	// UseStream records that a statement used the definition of the Stream
-	// id, as UseTable does for a table, UseQueue the definition of the
-	// Queue id, and UseSchedule the definition of the Schedule id.
-	UseStream(id catalog.ObjectID, schema, object string)
-	UseQueue(id catalog.ObjectID, schema, object string)
-	UseSchedule(id catalog.ObjectID, schema, object string)
 	// Emit adds the event e to the Stream or the Queue id, of the kind
 	// kind, whose name with its namespace is name, at the commit, to become visible as sch says, and counts
 	// size in the writes of the transaction. It returns what it did with the
@@ -209,6 +182,21 @@ type Txn interface {
 	// of the tenant of the transaction with them.
 	FenceTenant(step commitrequest.FenceStep, replace [16]byte) error
 	UnfenceTenant(step commitrequest.UnfenceStep) error
+	// DeferDDLCheck registers fn to run at the end of a DDL transaction
+	// against the transaction's final catalog view before committing.
+	DeferDDLCheck(fn func(catalog.Reader) error)
+	// DeleteRanges removes the ranges that r builds in the catalog of the
+	// transaction. The commit builds them again in the catalog of the
+	// commit when the catalog changed after the snapshot.
+	DeleteRanges(r txn.Ranges) error
+}
+
+// ReadContext is the transaction in which a statement reads: the keys, the
+// events, and the catalog of its snapshot, its tenant, and its time. A query
+// runs in a ReadContext alone, so no function that runs a node of a query
+// can write.
+type ReadContext interface {
+	access.EventReader
 	// Tenant returns the tenant of the transaction, or the zero Key when it
 	// has none.
 	Tenant() tenant.Key
@@ -218,9 +206,43 @@ type Txn interface {
 	// Catalog returns the catalog as the statements of the transaction
 	// read it. Its reads are not reads of the transaction.
 	Catalog() catalog.Reader
-	// Cursor returns a cursor whose reads are reads of Scan, made one after
-	// another. The statement closes it before it ends.
-	Cursor() (txn.ReadCursor, error)
+}
+
+// Uses records the definitions that a statement used, which the commit of a
+// transaction that writes checks. A query does not commit, so it records
+// them in queryOnly, which keeps nothing.
+type Uses interface {
+	// UseTable records that a statement used the definition of the table
+	// id, which bind read from the catalog of the transaction, and whose
+	// namespace and name are schema and object. A transaction that wrote
+	// conflicts at its commit when a transaction that committed after its
+	// snapshot dropped the table, and the conflict names the table.
+	UseTable(id catalog.ObjectID, schema, object string)
+	// UseType records that a statement used the nominal type id, whose
+	// namespace and name are schema and object.
+	UseType(id catalog.ObjectID, schema, object string)
+	// UseLink records that a statement traversed or checked the LINK link of
+	// table, a table, a Stream, or a Queue, whose name with its namespace is
+	// tableName, and whose link name is linkName.
+	UseLink(table catalog.ObjectID, link catalog.LinkID, tableName, linkName string)
+	// UseColumns records that a statement used the columns of the table
+	// def, whose namespace and name are schema and object, as use says. The
+	// commit of a transaction that wrote a column by its name that a
+	// transaction that committed after its snapshot dropped fails with
+	// OBJECT_NOT_FOUND. The commit of a transaction that wrote, and that
+	// read such a column, or used a part of the definition of a column that
+	// such a transaction changed, conflicts on the definition of the table.
+	UseColumns(def *catalog.Table, schema, object string, use txn.ColumnUse)
+	// UseEventColumns records that a statement used the columns of events,
+	// the events of the Stream or the Queue id, whose namespace and name
+	// are schema and object, as use says, as UseColumns does for a table.
+	UseEventColumns(id catalog.ObjectID, events *catalog.EventSchema, schema, object string, use txn.ColumnUse)
+	// UseStream records that a statement used the definition of the Stream
+	// id, as UseTable does for a table, UseQueue the definition of the
+	// Queue id, and UseSchedule the definition of the Schedule id.
+	UseStream(id catalog.ObjectID, schema, object string)
+	UseQueue(id catalog.ObjectID, schema, object string)
+	UseSchedule(id catalog.ObjectID, schema, object string)
 }
 
 // Leader is what the leader gives the statements: the UUIDs of uuidv7()
@@ -229,6 +251,13 @@ type Leader interface {
 	bind.IDs
 	// Server returns the state of the server.
 	Server() sysview.Server
+	// SystemLookup returns the read of the keys of every shard that the
+	// views of the namespace system of a statement of the tenant tn read,
+	// whose reads of the local state go through localLook, or nil when the
+	// views read the local state alone. SystemShardLookup returns the read
+	// of the keys of each shard with the ID of the shard, in the same way.
+	SystemLookup(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.LookupFunc
+	SystemShardLookup(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.ShardLookupFunc
 }
 
 // Result is the result of one statement: its count, and the rows that it
@@ -319,20 +348,19 @@ func notSendable(kind statements.Kind, rpc statements.Rpc) error {
 // statement is one statement as it runs: what the runs of the statement
 // and of its subqueries share.
 type statement struct {
-	tx   Txn
+	tx   ReadContext
 	lead Leader
 	// subqueries holds the node of each subquery of the statement, at the
 	// Index of its bind.Subquery.
 	subqueries []plan.Node
-	// kept holds what the statement keeps of its subqueries, by the Index
-	// of their bind.Subquery, and followed the last row of each of its
-	// paths, by the Index of their bind.Path.
-	kept      map[int]any
+	// subs holds what the statement keeps of its subqueries, and followed
+	// the last row of each of its paths, by the Index of their bind.Path.
+	subs      *bind.SubqueryCache
 	followed  map[int]*followed
 	pathBatch map[int]map[string]batchFollowed
-	// cursors holds the cursor of each scan, by its node, and of each path,
-	// by the pathCursor of its Index.
-	cursors map[any]*cursor
+	// cursors holds the cursor of each scan, by the scanCursor of its node,
+	// and of each path, by the pathCursor of its Index.
+	cursors map[CursorKey]*cursor
 	// runs holds the run of each subquery that ran, at the Index of its
 	// bind.Subquery, and sorts the buffers of each Sort that ran. A later
 	// run of the subquery or the Sort resets them.
@@ -373,11 +401,12 @@ type scanWant struct {
 }
 
 // newStatement returns the statement that runs in tx, with the leader
-// lead, and whose subqueries have the nodes subqueries.
-func newStatement(tx Txn, lead Leader, subqueries []plan.Node) *statement {
+// lead, and whose subqueries have the nodes subqueries. The results that it
+// keeps of its subqueries count in the account acct of the statement.
+func newStatement(tx ReadContext, acct *account.Statement, lead Leader, subqueries []plan.Node) *statement {
 	return &statement{
 		tx: tx, lead: lead, subqueries: subqueries,
-		kept: map[int]any{}, followed: map[int]*followed{}, cursors: map[any]*cursor{},
+		subs: bind.NewSubqueryCache(acct), followed: map[int]*followed{}, cursors: map[CursorKey]*cursor{},
 		runs: make([]*subRun, len(subqueries)), sorts: map[*plan.Sort]*sortBuffer{},
 		tables:    map[*catalog.Table]access.Table{},
 		wants:     map[*plan.Scan]scanWant{},
@@ -446,24 +475,52 @@ type run struct {
 // values params of its parameters and the OPTIONAL items that they omit,
 // or with no parameter when params is nil, and the leader lead, which
 // gives the UUIDs. Its expressions read the transaction time of tx, to the
-// microsecond of a TIMESTAMP, and count their work in acct. The statement
-// uses the definition of each table that it scans, and of each table that
-// a path reads.
-func newRun(tx Txn, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader) (*run, *bind.Env) {
-	useTables(tx, p)
-	r := &run{statement: newStatement(tx, lead, plan.Subqueries(p)), acct: acct}
+// microsecond of a TIMESTAMP, count their work in acct, and read the rows
+// that the transaction added from ins. The statement records in uses the
+// definition of each table that it scans, and of each table that a path
+// reads.
+func newRun(tx ReadContext, uses Uses, ins bind.Inserts, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader) (*run, *bind.Env) {
+	useTables(uses, p)
+	r := &run{statement: newStatement(tx, acct, lead, plan.Subqueries(p)), acct: acct}
 	r.fences.setPlan(p, acct)
 	r.ownSemis(p)
-	env := &bind.Env{Now: transactionTime(tx), IDs: lead, Work: acct, Queries: r, Inserts: tx}
+	env := &bind.Env{Now: transactionTime(tx), IDs: lead, Work: acct, Queries: r, Inserts: ins}
 	if params != nil {
 		env.Params, env.Omitted = params.Values, params.Omitted
 	}
 	return r, env
 }
 
+// writeRun is the run of a statement that can write: its run, which reads,
+// and the Txn through which it writes. Only Execute and ExecutePage make
+// one, so the functions that run the nodes of a query, which are methods of
+// run, cannot write.
+type writeRun struct {
+	*run
+	tx Txn
+}
+
+// queryOnly is the record of the uses and of the inserts of a query: a
+// query does not commit, so it records no use, and it adds no row.
+type queryOnly struct{}
+
+func (queryOnly) UseTable(catalog.ObjectID, string, string)                {}
+func (queryOnly) UseType(catalog.ObjectID, string, string)                 {}
+func (queryOnly) UseLink(catalog.ObjectID, catalog.LinkID, string, string) {}
+func (queryOnly) UseColumns(*catalog.Table, string, string, txn.ColumnUse) {}
+func (queryOnly) UseStream(catalog.ObjectID, string, string)               {}
+func (queryOnly) UseQueue(catalog.ObjectID, string, string)                {}
+func (queryOnly) UseSchedule(catalog.ObjectID, string, string)             {}
+func (queryOnly) LastInserted(catalog.ObjectID) (*catalog.Table, []types.Value, bool) {
+	return nil, nil, false
+}
+
+func (queryOnly) UseEventColumns(catalog.ObjectID, *catalog.EventSchema, string, string, txn.ColumnUse) {
+}
+
 // transactionTime returns the transaction time of tx, to the microsecond
 // of a TIMESTAMP.
-func transactionTime(tx Txn) time.Time {
+func transactionTime(tx ReadContext) time.Time {
 	if defectOn(defectNowGoesBack) {
 		return clock.Real{}.Now().Truncate(time.Microsecond)
 	}
@@ -481,7 +538,7 @@ func transactionTime(tx Txn) time.Time {
 // order of the commits. It also records the columns whose DEFAULT an INSERT
 // or an EMIT uses, the columns that it leaves out, and the generated
 // columns whose expressions an INSERT, an UPDATE, or an EMIT computes.
-func useTables(tx Txn, p plan.Plan) {
+func useTables(tx Uses, p plan.Plan) {
 	for _, s := range plan.Scans(p) {
 		tx.UseTable(s.Table.Def.ID, s.Table.Schema, s.Table.Object)
 		read := readColumns(s.Table)
@@ -604,11 +661,11 @@ func useTables(tx Txn, p plan.Plan) {
 	}
 }
 
-func useTableNominalTypes(tx Txn, def *catalog.Table) {
+func useTableNominalTypes(tx Uses, def *catalog.Table) {
 	useColumnsNominalTypes(tx, def.Columns)
 }
 
-func useColumnsNominalTypes(tx Txn, cols []catalog.Column) {
+func useColumnsNominalTypes(tx Uses, cols []catalog.Column) {
 	for _, c := range cols {
 		useTypeNominal(tx, c.Type)
 	}
@@ -617,7 +674,7 @@ func useColumnsNominalTypes(tx Txn, cols []catalog.Column) {
 // useEventColumns records that the statement uses the columns of events,
 // the events of the Stream or the Queue id, as use says, with the nominal
 // types of those columns.
-func useEventColumns(tx Txn, id catalog.ObjectID, events *catalog.EventSchema, schema, object string, use txn.ColumnUse) {
+func useEventColumns(tx Uses, id catalog.ObjectID, events *catalog.EventSchema, schema, object string, use txn.ColumnUse) {
 	tx.UseEventColumns(id, events, schema, object, use)
 	useColumnsUseNominalTypes(tx, events.Columns, use)
 }
@@ -627,7 +684,7 @@ func useEventColumns(tx Txn, id catalog.ObjectID, events *catalog.EventSchema, s
 // whose DLQ or unsettled events it reads or writes: the Stream of its
 // Consumer, or its Queue or Schedule, the columns of the events that it
 // reads, and the columns that use writes or computes.
-func useDeadLetterColumns(tx Txn, d *bind.EventOwner, use txn.ColumnUse) {
+func useDeadLetterColumns(tx Uses, d *bind.EventOwner, use txn.ColumnUse) {
 	switch d.Kind {
 	case catalog.KindQueue:
 		tx.UseQueue(d.EventsObjectID, d.EventsSchema, d.EventsObject)
@@ -643,7 +700,7 @@ func useDeadLetterColumns(tx Txn, d *bind.EventOwner, use txn.ColumnUse) {
 // useColumnsUseNominalTypes records the nominal types of the columns of
 // cols that use reads, writes, or computes, and of the columns whose
 // DEFAULT it uses that have one.
-func useColumnsUseNominalTypes(tx Txn, cols []catalog.Column, use txn.ColumnUse) {
+func useColumnsUseNominalTypes(tx Uses, cols []catalog.Column, use txn.ColumnUse) {
 	useColumnNominalTypes(tx, cols, use.Read)
 	useColumnNominalTypes(tx, cols, use.Written)
 	useColumnNominalTypes(tx, cols, use.Generated)
@@ -657,7 +714,7 @@ func useColumnsUseNominalTypes(tx Txn, cols []catalog.Column, use txn.ColumnUse)
 // useTouchedLinks records each link of links that points to the table and
 // whose key a write of the columns at the positions written can take away
 // from a row: the statement checks the rows that point to it.
-func useTouchedLinks(tx Txn, links *catalog.Links, written []int) {
+func useTouchedLinks(tx Uses, links *catalog.Links, written []int) {
 	for i := range links.TableIncoming {
 		if in := &links.TableIncoming[i]; in.Touches(written) {
 			tx.UseLink(in.Def.ID, in.Link.ID, in.Name, in.Link.Name)
@@ -665,7 +722,7 @@ func useTouchedLinks(tx Txn, links *catalog.Links, written []int) {
 	}
 }
 
-func useColumnNominalTypes(tx Txn, cols []catalog.Column, ids []catalog.ColumnID) {
+func useColumnNominalTypes(tx Uses, cols []catalog.Column, ids []catalog.ColumnID) {
 	for _, id := range ids {
 		if pos := columnPos(cols, id); pos >= 0 {
 			useTypeNominal(tx, cols[pos].Type)
@@ -678,7 +735,7 @@ func columnPos(cols []catalog.Column, id catalog.ColumnID) int {
 	return slices.IndexFunc(cols, func(c catalog.Column) bool { return c.ID == id })
 }
 
-func useTypeNominal(tx Txn, t types.Type) {
+func useTypeNominal(tx Uses, t types.Type) {
 	t = t.NonNull()
 	//exhaustive:ignore
 	switch t.Kind() {
@@ -769,8 +826,9 @@ func columnIDs(def *catalog.ColumnSchema, pos []int) []catalog.ColumnID {
 // fails, tx can hold a part of the writes of the statement, and the
 // transaction must not commit.
 func Execute(tx Txn, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader) (Result, error) {
-	r, env := newRun(tx, acct, p, params, lead)
-	res, err := r.execute(p, env)
+	r, env := newRun(tx, tx, tx, acct, p, params, lead)
+	w := &writeRun{run: r, tx: tx}
+	res, err := w.execute(p, env)
 	if cerr := r.closeCursors(); cerr != nil {
 		return Result{}, errors.Join(err, cerr)
 	}
@@ -779,7 +837,7 @@ func Execute(tx Txn, acct *account.Statement, p plan.Plan, params *bind.ParamVal
 
 // execute runs the plan p of the statement of r in the Env env, as Execute
 // does.
-func (r *run) execute(p plan.Plan, env *bind.Env) (Result, error) {
+func (r *writeRun) execute(p plan.Plan, env *bind.Env) (Result, error) {
 	tx, acct := r.tx, r.acct
 	switch p := p.(type) {
 	case *plan.Select:
@@ -876,32 +934,4 @@ func (r *run) execute(p plan.Plan, env *bind.Env) (Result, error) {
 		return Result{}, nil
 	}
 	return Result{}, fmt.Errorf("the executor has no function for the plan %T", p)
-}
-
-// Stream runs the plan p of a query with the values params of its
-// parameters and the leader lead in tx, as Execute does. It passes the
-// columns of the result to out, and then each row, in the order of the
-// result. A SELECT passes each row as soon as it has it, so out can make
-// the statement wait, and the statement reads no more meanwhile. When
-// Stream fails after it passed rows, those rows are the first rows of the
-// result.
-func Stream(tx Txn, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader, out Rows) error {
-	if s, ok := p.(*plan.Select); ok {
-		r, env := newRun(tx, acct, p, params, lead)
-		_, err := r.selectRows(s, env, out)
-		return errors.Join(err, r.closeCursors())
-	}
-	res, err := Execute(tx, acct, p, params, lead)
-	if err != nil {
-		return err
-	}
-	if err := out.Columns(res.Columns); err != nil {
-		return err
-	}
-	for _, row := range res.Rows {
-		if err := out.Row(row); err != nil {
-			return err
-		}
-	}
-	return nil
 }

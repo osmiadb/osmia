@@ -54,6 +54,8 @@ type bitmapMemTxn struct {
 	sorted []string
 }
 
+func (*bitmapMemTxn) Columnar() (txn.Columnar, bool) { return nil, false }
+
 func newBitmapMemTxn() *bitmapMemTxn {
 	return &bitmapMemTxn{
 		keys:         map[string][]byte{},
@@ -1635,6 +1637,8 @@ type accessTestSnap struct {
 	lsn    logentry.LSN
 	taken  time.Time
 }
+
+func (*accessTestSnap) Columnar() (txn.ColumnarReader, bool) { return nil, false }
 
 func (s *accessTestSnap) Get(key []byte) ([]byte, bool, error) {
 	v, ok := s.values[string(key)]

@@ -232,7 +232,7 @@ func streamBound(b scanplan.Bound[*bind.Expr], byTime, lower bool, left []types.
 
 // createStream runs the plan p of a CREATE STREAM. The Stream gets an object
 // ID that the instance never gave, which is not a read of the transaction.
-func (r *run) createStream(p *plan.CreateStream) (Result, error) {
+func (r *writeRun) createStream(p *plan.CreateStream) (Result, error) {
 	id, err := r.tx.NewObjectID()
 	if err != nil {
 		return Result{}, err
@@ -244,7 +244,7 @@ func (r *run) createStream(p *plan.CreateStream) (Result, error) {
 
 // createQueue runs the plan p of a CREATE QUEUE, as createStream runs a
 // CREATE STREAM.
-func (r *run) createQueue(p *plan.CreateQueue) (Result, error) {
+func (r *writeRun) createQueue(p *plan.CreateQueue) (Result, error) {
 	id, err := r.tx.NewObjectID()
 	if err != nil {
 		return Result{}, err
@@ -257,7 +257,7 @@ func (r *run) createQueue(p *plan.CreateQueue) (Result, error) {
 // truncateQueue runs the plan p of a TRUNCATE QUEUE, as truncateStream runs
 // a TRUNCATE STREAM. The commit fails with OBJECT_NOT_FOUND when the Queue
 // is gone.
-func (r *run) truncateQueue(p *plan.TruncateQueue) (Result, error) {
+func (r *writeRun) truncateQueue(p *plan.TruncateQueue) (Result, error) {
 	r.tx.UseQueue(p.ID, p.Schema, p.Object)
 	r.tx.TruncateQueue(p.ID, p.Name, r.tx.Tenant())
 	access.WroteQueue(r.tx, p.ID, p.Name)
@@ -268,7 +268,7 @@ func (r *run) truncateQueue(p *plan.TruncateQueue) (Result, error) {
 // of the tenant of the transaction, or the events with no tenant, at the
 // commit, so it reads no event, and the reads of the transaction see the
 // events. The statement has no count.
-func (r *run) truncateStream(p *plan.TruncateStream) (Result, error) {
+func (r *writeRun) truncateStream(p *plan.TruncateStream) (Result, error) {
 	s := p.Stream
 	r.tx.UseStream(s.ID, s.Schema, s.Object)
 	r.tx.TruncateStream(s.ID, s.Name, r.tx.Tenant())
@@ -278,7 +278,7 @@ func (r *run) truncateStream(p *plan.TruncateStream) (Result, error) {
 
 // useEvents records that a statement of tx used the definition of the
 // Stream or the Queue s.
-func useEvents(tx Txn, s bind.Stream) {
+func useEvents(tx Uses, s bind.Stream) {
 	if s.Kind == catalog.KindQueue {
 		tx.UseQueue(s.ID, s.Schema, s.Object)
 		return
@@ -305,7 +305,7 @@ const visibleMaxMicros = 365 * 24 * 60 * 60 * 1_000_000
 // value from the commit: the result has Complete, which the commit calls.
 // The rows of RETURNING count in the working memory of the statement, and
 // so does the row of each event whose item the commit evaluates.
-func (r *run) emit(p *plan.Emit, env *bind.Env) (Result, error) {
+func (r *writeRun) emit(p *plan.Emit, env *bind.Env) (Result, error) {
 	if p.Async {
 		return r.emitAsync(p, env)
 	}
@@ -361,7 +361,7 @@ func (r *run) emit(p *plan.Emit, env *bind.Env) (Result, error) {
 // names, or for the Global Shard. RETURNING gives one row for each event;
 // an item that reads _emitted_at or _caused_by gets its value from the
 // commit.
-func (r *run) emitAsync(p *plan.Emit, env *bind.Env) (Result, error) {
+func (r *writeRun) emitAsync(p *plan.Emit, env *bind.Env) (Result, error) {
 	s := p.Stream
 	useEvents(r.tx, s)
 	first := r.tx.Emits()
@@ -788,7 +788,7 @@ func checkEventName(name string) error {
 // is a conflict of the transaction. A NULL receipt fails with
 // INVALID_VALUE. The statement cancels the event of the receipt as
 // cancelReceipt does, and its count is 1.
-func (r *run) cancel(p *plan.Cancel, env *bind.Env) (Result, error) {
+func (r *writeRun) cancel(p *plan.Cancel, env *bind.Env) (Result, error) {
 	useTarget(r.tx, p.Target)
 	if p.Receipt == nil {
 		return r.cancelNamed(p, env)
@@ -808,7 +808,7 @@ func (r *run) cancel(p *plan.Cancel, env *bind.Env) (Result, error) {
 
 // useTarget records that a statement of tx used the definition of the
 // Stream or the Queue t.
-func useTarget(tx Txn, t bind.EventTarget) {
+func useTarget(tx Uses, t bind.EventTarget) {
 	if t.Kind == catalog.KindQueue {
 		tx.UseQueue(t.ID, t.Schema, t.Object)
 		return
@@ -867,7 +867,7 @@ func receiptTenant(tx Txn, tn keyspace.Tenant) error {
 // without a tenant ID, as the transaction sees it. The count is 1 when there
 // is such an event, and 0 otherwise. A NULL name, and a name that no event
 // can have, fail with INVALID_VALUE, as in an EMIT.
-func (r *run) cancelNamed(p *plan.Cancel, env *bind.Env) (Result, error) {
+func (r *writeRun) cancelNamed(p *plan.Cancel, env *bind.Env) (Result, error) {
 	v, err := p.Name.Eval(nil, env)
 	if err != nil {
 		return Result{}, err

@@ -93,7 +93,7 @@ func slot(k int) *bind.Expr { return new(bind.Expr).Stored(k) }
 // newRunOf returns a statement with the nodes subqueries of its subqueries.
 func newRunOf(t *testing.T, subqueries ...plan.Node) *run {
 	r := sortRun(t, func() error { return nil })
-	r.statement = newStatement(nil, nil, subqueries)
+	r.statement = newStatement(nil, nil, nil, subqueries)
 	return r
 }
 

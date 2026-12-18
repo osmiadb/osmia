@@ -22,7 +22,6 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
-	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -49,7 +48,7 @@ type Projection struct {
 	Corrupt error
 }
 
-var _ txn.ColumnarView = (*Projection)(nil)
+var _ colpart.State = (*Projection)(nil)
 
 // New returns a projection with no file.
 func New() *Projection {

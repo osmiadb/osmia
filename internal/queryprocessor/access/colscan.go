@@ -70,26 +70,9 @@ import (
 // table with a Struct column, whose fields can change, the scan of whole
 // rows reads each row from the KV Store, and counts its size there.
 
-// Columnar is the columnar projection of the state that a transaction reads,
-// with the writes of the transaction over that state.
-type Columnar interface {
-	// ColumnarView returns the projection of the state that holds the rows of
-	// the tenant kt of the table tableID, or nil when the state has none.
-	// It returns one comparable value, such as a pointer, for the tenants of
-	// one projection, so that a scan of several tenants reads the files of
-	// a projection once.
-	ColumnarView(tableID ids.ObjectID, kt keyspace.Tenant) (txn.ColumnarView, error)
-	// Written calls fn with each key from lower up to upper that the
-	// transaction wrote, as txn.Tx.Written does.
-	Written(lower []byte, upper opt.Val[[]byte], fn func(key []byte, deleted bool) error) (ranged bool, err error)
-	// Projected reports whether the projection of the state holds a file of
-	// the table tableID.
-	Projected(tableID ids.ObjectID) (bool, error)
-}
-
 // ColumnarScan says what ScanColumnar reads.
 type ColumnarScan struct {
-	Columnar Columnar
+	Columnar txn.Columnar
 	// Columns holds the positions of the columns that the caller reads, or
 	// is nil for every column. A row holds NULL in each other column.
 	Columns []int
@@ -227,8 +210,8 @@ const (
 
 // colScan is one columnar scan of a table.
 type colScan struct {
-	tx   ReverseTxn
-	col  Columnar
+	tx   Reader
+	col  txn.Columnar
 	acct *account.Statement
 	t    Table
 	d    *rowDecoder
@@ -251,7 +234,7 @@ type colScan struct {
 	cb     ColBatch
 	// index holds the tenant spans of the Row Groups of each projection
 	// that the scan read.
-	index map[txn.ColumnarView]*spanIndex
+	index map[txn.ColumnarReader]*spanIndex
 }
 
 // spanIndex is the span of each tenant in each Row Group of the files of the
@@ -265,7 +248,7 @@ type spanIndex struct {
 }
 
 // newColScan returns the columnar scan of t through tx and col.
-func newColScan(tx ReverseTxn, acct *account.Statement, t Table, src catalog.ReadSource, opts *ColumnarScan) *colScan {
+func newColScan(tx Reader, acct *account.Statement, t Table, src catalog.ReadSource, opts *ColumnarScan) *colScan {
 	def := t.Def
 	c := &colScan{tx: tx, col: opts.Columnar, acct: acct, t: t, d: t.rowDecoder(), src: src, opts: opts, kvRows: opts.Whole && !SealedSizes(def)}
 	c.uses = make([]colUse, len(def.Columns))
@@ -340,7 +323,7 @@ func RowMemorySize(encodedBytes int, values []types.Value) int {
 // no condition on its columns: each range is every row of a tenant, or of
 // every tenant. The rows of a range are in no order. The reads of the scan
 // are the ranges of r, as for Scan.
-func ScanColumnar(tx ReverseTxn, acct *account.Statement, t Table, r Range, src catalog.ReadSource, opts *ColumnarScan, fn func(row Row, size int) (bool, error)) error {
+func ScanColumnar(tx Reader, acct *account.Statement, t Table, r Range, src catalog.ReadSource, opts *ColumnarScan, fn func(row Row, size int) (bool, error)) error {
 	if r.Key.Kind != catalog.PrimaryKeyKind || len(r.Columns) > 0 {
 		return fmt.Errorf("a columnar scan of the table %d reads every row of a tenant, and its ranges have conditions on %d columns of the key %+v", t.Def.ID, len(r.Columns), r.Key)
 	}
@@ -453,7 +436,7 @@ func (c *colScan) tenantsOf(s keyspace.Span) (tenants []keyspace.Tenant, kv bool
 // projection, the watermark, the marks, and the keys of the rows that the
 // transaction wrote.
 type colTenant struct {
-	view       txn.ColumnarView
+	view       txn.ColumnarReader
 	kt         keyspace.Tenant
 	prefix     []byte
 	enc        []byte
@@ -474,11 +457,11 @@ var errNoProjection = errors.New("the tenant has no projection that the scan rea
 // projection, or errNoProjection when it reads the KV Store alone.
 func (c *colScan) openTenant(kt keyspace.Tenant) (*colTenant, error) {
 	id := c.t.Def.ID
-	view, err := c.col.ColumnarView(id, kt)
+	view, ok, err := c.col.ColumnarView(id, kt)
 	if err != nil {
 		return nil, err
 	}
-	if view == nil {
+	if !ok {
 		return nil, errNoProjection
 	}
 	wm, err := view.ColumnarWatermark(id, kt)
@@ -522,7 +505,7 @@ func (c *colScan) openTenant(kt keyspace.Tenant) (*colTenant, error) {
 
 // HasRows reports whether the tenant of t has a row in the state of tx: a
 // key of its row_id_map. It records no read.
-func HasRows(tx ReverseTxn, t Table) (bool, error) {
+func HasRows(tx Reader, t Table) (bool, error) {
 	kt, err := keyTenant(t.Def, t.Tenant)
 	if err != nil {
 		return false, err
@@ -744,16 +727,13 @@ func (c *colScan) groups(ct *colTenant) ([]colGroup, error) {
 
 // indexOf returns the index of the spans of the files of the table in the
 // projection view, which it makes at the first read of the projection.
-func (c *colScan) indexOf(view txn.ColumnarView) (*spanIndex, error) {
+func (c *colScan) indexOf(view txn.ColumnarReader) (*spanIndex, error) {
 	if ix := c.index[view]; ix != nil {
 		return ix, nil
 	}
-	proj := view.TableProjection(c.t.Def.ID)
-	if f, ok := proj.(txn.FailedProjection); ok {
-		return nil, f.Err
-	}
-	if proj == nil {
-		return nil, fmt.Errorf("a columnar scan of the table %d: the projection of the state holds no files of the table", c.t.Def.ID)
+	proj, err := view.TableProjection(c.t.Def.ID)
+	if err != nil {
+		return nil, err
 	}
 	ix := &spanIndex{}
 	for _, p := range proj.Parts() {
@@ -770,7 +750,7 @@ func (c *colScan) indexOf(view txn.ColumnarView) (*spanIndex, error) {
 		return cmp.Compare(a.sp.MinRowID, b.sp.MinRowID)
 	})
 	if c.index == nil {
-		c.index = map[txn.ColumnarView]*spanIndex{}
+		c.index = map[txn.ColumnarReader]*spanIndex{}
 	}
 	c.index[view] = ix
 	return ix, nil
@@ -1029,7 +1009,7 @@ func VecValue(t types.Type, v *colpart.Vec, i int) (types.Value, error) {
 // row holds the values of the primary key, as each row of a columnar scan
 // does: the caller reads rows again only for a scan that gave a row that
 // LacksLate.
-func Materialize(tx Txn, t Table, row []types.Value, late []int) error {
+func Materialize(tx KVReader, t Table, row []types.Value, late []int) error {
 	def := t.Def
 	if !slices.ContainsFunc(late, func(pos int) bool { return row[pos].IsNull() }) {
 		return nil
@@ -1081,7 +1061,7 @@ const wideKVRows = 64
 // the others with fetch, in the order of their Row IDs, or, when opts is
 // Unordered and they are many, in one pass over the rows of the tenant in
 // the KV Store, in the order of the keys.
-func scanBitmapColumnar(tx ReverseTxn, acct *account.Statement, t Table, kt keyspace.Tenant, opts BitmapScanOptions, bm *bitmap.RoaringBitmap, probe func(rowID uint64) (bool, error), fetch func(rowID uint64) (bool, error), fn func(row Row, size int) (bool, error)) error {
+func scanBitmapColumnar(tx Reader, acct *account.Statement, t Table, kt keyspace.Tenant, opts BitmapScanOptions, bm *bitmap.RoaringBitmap, probe func(rowID uint64) (bool, error), fetch func(rowID uint64) (bool, error), fn func(row Row, size int) (bool, error)) error {
 	c := newColScan(tx, acct, t, opts.RowSource, opts.Columnar)
 	ct, err := c.openTenant(kt)
 	switch {

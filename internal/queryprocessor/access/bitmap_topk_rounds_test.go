@@ -27,6 +27,8 @@ type sortedTxn struct {
 	reads   int
 }
 
+func (*sortedTxn) Columnar() (txn.Columnar, bool) { return nil, false }
+
 func newSortedTxn(m *bitmapMemTxn, counted []byte) *sortedTxn {
 	return &sortedTxn{bitmapMemTxn: m, sorted: slices.Sorted(maps.Keys(m.keys)), counted: string(counted)}
 }

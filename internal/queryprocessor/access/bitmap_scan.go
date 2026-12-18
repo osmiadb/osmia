@@ -88,7 +88,7 @@ func compareEncodedBitmapValues(a, b []byte, desc, nullsFirst bool) int {
 // indexes reads through ScanBitmapPage. When the keys
 // of the scan hold every column of opts.Columns, it gives each row from them
 // instead, and fn gets the bytes of the keys that the scan read for the row.
-func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScanOptions, fn func(row Row, size int) (bool, error)) error {
+func ScanBitmap(tx Reader, acct *account.Statement, t Table, opts BitmapScanOptions, fn func(row Row, size int) (bool, error)) error {
 	if opts.Where == nil && len(opts.LazyLinks) == 0 && !opts.OrderByKey {
 		return fmt.Errorf("bitmap scan on table %d: Where expression is nil", t.Def.ID)
 	}
@@ -262,7 +262,7 @@ func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScan
 // cross-link chose the lazy-probe branch. It records a single half-open OCC
 // span up to the stopped key and halts immediately when fn returns false.
 func streamLazyLinkOrigin(
-	tx ReverseTxn,
+	tx Reader,
 	acct *account.Statement,
 	t Table,
 	kt keyspace.Tenant,
@@ -458,7 +458,7 @@ func streamLazyLinkOrigin(
 // primary-key prefix of t. Small targets pull back into sorted table_row prefix
 // spans; large targets stream table_row with memoized PeekRowID probes and stop
 // immediately on LIMIT.
-func scanNoBitmapCrossLink(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScanOptions, fn func(row Row, size int) (bool, error)) error {
+func scanNoBitmapCrossLink(tx Reader, acct *account.Statement, t Table, opts BitmapScanOptions, fn func(row Row, size int) (bool, error)) error {
 	kt, err := keyTenant(t.Def, t.Tenant)
 	if err != nil {
 		return err

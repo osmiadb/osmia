@@ -35,6 +35,8 @@ type stagedEvents struct {
 	nameReads int
 }
 
+func (*stagedEvents) Columnar() (txn.Columnar, bool) { return nil, false }
+
 func newStagedEvents(t *testing.T, kind catalog.ObjectKind) *stagedEvents {
 	return &stagedEvents{pageTestTxn: newPageTestTxn(newEventsCatalog(t, kind)), taken: map[string]bool{}}
 }

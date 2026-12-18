@@ -21,7 +21,7 @@ import (
 // statement adds to an object with events holds for the values of those
 // events, or the statement fails with CHECK_VIOLATION. A new name of the
 // object moves its name.
-func (r *run) alterEvents(p *plan.AlterStream, env *bind.Env) (Result, error) {
+func (r *writeRun) alterEvents(p *plan.AlterStream, env *bind.Env) (Result, error) {
 	def := p.Def
 	if o := p.Origin; o != nil {
 		v, err := o.Value.Eval(nil, env)

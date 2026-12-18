@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
@@ -26,6 +27,8 @@ type unsettledPageTxn struct {
 	*pageTestTxn
 	events map[uint64][]byte
 }
+
+func (*unsettledPageTxn) Columnar() (txn.Columnar, bool) { return nil, false }
 
 func (m *unsettledPageTxn) StreamEventAt(_ logentry.StreamID, _ []byte, pos uint64) ([]byte, error) {
 	return m.events[pos], nil

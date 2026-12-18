@@ -522,6 +522,9 @@ type lazyShared struct {
 
 var _ txn.Snapshot = (*lazyShared)(nil)
 
+// Columnar reports false: the SHARED tables have no columnar projection.
+func (l *lazyShared) Columnar() (txn.ColumnarReader, bool) { return nil, false }
+
 // errSharedMoved is the failure of a read of a SHARED table that an entry of
 // the Global Shard after the begin of the transaction changed.
 func errSharedMoved() error {

@@ -24,10 +24,10 @@ type RowIDTxn interface {
 	TakeRowID(tableID catalog.ObjectID, ten keyspace.Tenant) (uint64, error)
 }
 
-// BitmapTxn extends ReverseTxn with internal row ID allocation and forward
+// BitmapTxn extends Reader with internal row ID allocation and forward
 // bitmap chunk bit mutations used by single-column bitmap indexes.
 type BitmapTxn interface {
-	ReverseTxn
+	Reader
 	RowIDTxn
 	// SetBitmapBit buffers setting bit offset (0..4095) in the 4,096-bit
 	// forward bitmap chunk at chunkKey.

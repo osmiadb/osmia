@@ -19,7 +19,7 @@ var explainColumns = bind.ListColumns(systemviews.ExplainColumns())
 // EXPLAIN shows them, so a transaction that wrote conflicts when another
 // drops one of them before its commit. It holds the rows of its result in
 // the account acct, as a SELECT does.
-func explain(tx Txn, acct *account.Statement, p *plan.Explain) (Result, error) {
+func explain(tx Uses, acct *account.Statement, p *plan.Explain) (Result, error) {
 	useTables(tx, p.Of)
 	switch of := p.Of.(type) {
 	case *plan.Insert:

@@ -233,10 +233,8 @@ func (r *oneScan) Run(q *Subquery, row []types.Value, env *Env, fn func(row []ty
 	return nil
 }
 
-// Keep builds the result at each call: oneScan keeps nothing.
-func (r *oneScan) Keep(_ *Subquery, build func(hold func(size int) error) (any, error)) (any, error) {
-	return build(func(int) error { return nil })
-}
+// SubqueryCache returns a new cache at each call: oneScan keeps nothing.
+func (r *oneScan) SubqueryCache() *SubqueryCache { return NewSubqueryCache(testStatement()) }
 
 // Follow finds no row: the tests of oneScan follow no path.
 func (*oneScan) SemiMode(*SemiJoin, *Env) (SemiMode, error) { return SemiUnchosen, nil }

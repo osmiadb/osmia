@@ -82,7 +82,7 @@ func (o StreamPageOptions) limit() int64 {
 // limit, except for the first event, and a lookahead reads one key and no
 // event. It records the read of the keys that it touched, and of the keys of
 // the index by emitted_at that bound the range.
-func ScanStreamPage(tx StreamReader, src catalog.ReadSource, acct *account.Statement, s catalog.StreamRef, seq, time StreamRange, opts StreamPageOptions, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, error) {
+func ScanStreamPage(tx EventReader, src catalog.ReadSource, acct *account.Statement, s catalog.StreamRef, seq, time StreamRange, opts StreamPageOptions, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, error) {
 	id := s.ID
 	r := StreamRange{Tenant: seq.Tenant, HasLower: seq.HasLower, HasUpper: seq.HasUpper, SeqLower: seq.SeqLower, SeqUpper: seq.SeqUpper}
 	lowerAt := func(v uint64) {
@@ -141,7 +141,7 @@ func ScanStreamPage(tx StreamReader, src catalog.ReadSource, acct *account.State
 // opts. It calls fn with the values of each event, in the order of
 // StreamColumns and then receipt. It records the read of the keys of the
 // index by visible_at that it touched.
-func ScanScheduledPage(tx StreamReader, src catalog.ReadSource, acct *account.Statement, s catalog.StreamRef, rng StreamRange, opts StreamPageOptions, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, error) {
+func ScanScheduledPage(tx EventReader, src catalog.ReadSource, acct *account.Statement, s catalog.StreamRef, rng StreamRange, opts StreamPageOptions, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, error) {
 	id := s.ID
 	rng.Index = catalog.IndexVisibleAt
 	lower, upper, ok, err := rng.scheduledSpan(id)
@@ -203,7 +203,7 @@ type eventReader interface {
 // opts.Reverse is true. er reads the event of each key, and fn takes it, as
 // ScanStreamPage says. It records the read of the keys that it touched
 // through the source src.
-func scanEventPage(tx StreamReader, src catalog.ReadSource, lower, upper []byte, opts StreamPageOptions, er eventReader, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, error) {
+func scanEventPage(tx EventReader, src catalog.ReadSource, lower, upper []byte, opts StreamPageOptions, er eventReader, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, error) {
 	var (
 		res     PageScanResult
 		limit   = opts.limit()
@@ -272,7 +272,7 @@ func scanEventPage(tx StreamReader, src catalog.ReadSource, lower, upper []byte,
 // visibleReader reads the visible events of the keys of the index by
 // sequence number.
 type visibleReader struct {
-	tx   StreamReader
+	tx   EventReader
 	acct *account.Statement
 	// cols are the columns of the EventSchema of the events.
 	cols       []catalog.Column
@@ -308,7 +308,7 @@ func (r *visibleReader) values() ([]types.Value, error) {
 // id, of the keys of an index of the scheduled events, whose values are the
 // event IDs.
 type scheduledReader struct {
-	tx   StreamReader
+	tx   EventReader
 	acct *account.Statement
 	id   ids.ObjectID
 	kt   keyspace.Tenant
@@ -376,7 +376,7 @@ func (r *scheduledReader) values() ([]types.Value, error) {
 // the transaction is in them. A read of every tenant reads the index by
 // visible_at of each tenant with scheduled events, and reads no event with
 // no tenant.
-func ScanScheduled(tx StreamReader, src catalog.ReadSource, acct *account.Statement, s catalog.StreamRef, r StreamRange, fn func(values []types.Value) error) error {
+func ScanScheduled(tx EventReader, src catalog.ReadSource, acct *account.Statement, s catalog.StreamRef, r StreamRange, fn func(values []types.Value) error) error {
 	id := s.ID
 	if !r.Every {
 		return scanScheduled(tx, src, acct, id, s.Events.Columns, r, fn)
@@ -397,7 +397,7 @@ func ScanScheduled(tx StreamReader, src catalog.ReadSource, acct *account.Statem
 // scanScheduled calls fn with the values of each scheduled event of the
 // Stream or the Queue id, whose events have the columns cols, in the range r
 // of one tenant, as ScanScheduled does.
-func scanScheduled(tx StreamReader, src catalog.ReadSource, acct *account.Statement, id ids.ObjectID, cols []catalog.Column, r StreamRange, fn func(values []types.Value) error) error {
+func scanScheduled(tx EventReader, src catalog.ReadSource, acct *account.Statement, id ids.ObjectID, cols []catalog.Column, r StreamRange, fn func(values []types.Value) error) error {
 	er := &scheduledReader{tx: tx, acct: acct, id: id, kt: r.Tenant, cols: cols}
 	visit := func(key, value []byte) error {
 		if _, err := er.size(key, value); err != nil {
@@ -474,7 +474,7 @@ func (r StreamRange) scheduledSpan(id ids.ObjectID) (lower, upper []byte, ok boo
 // kt of the Stream id whose emitted_at is at or after t, in microseconds.
 // found is false when no event is. It records the read of the keys of the
 // index by emitted_at from t up to that event, or up to the end of the index.
-func firstSeqFrom(tx StreamReader, src catalog.ReadSource, acct *account.Statement, id ids.ObjectID, kt keyspace.Tenant, t int64) (seq uint64, found bool, err error) {
+func firstSeqFrom(tx EventReader, src catalog.ReadSource, acct *account.Statement, id ids.ObjectID, kt keyspace.Tenant, t int64) (seq uint64, found bool, err error) {
 	whole, err := streamkey.StreamByEmittedAtSpan(id, kt)
 	if err != nil {
 		// A tenant ID with the byte that ends a tenant ID in a key has no

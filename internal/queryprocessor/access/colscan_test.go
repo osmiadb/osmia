@@ -315,13 +315,13 @@ func (s *colSnap) keys() []string {
 	return s.sorted
 }
 
-var _ txn.ColumnarSnapshot = (*colSnap)(nil)
+var _ txn.Snapshot = (*colSnap)(nil)
 
-func (s *colSnap) Columnar() txn.ColumnarView {
+func (s *colSnap) Columnar() (txn.ColumnarReader, bool) {
 	if s.proj == nil {
-		return nil
+		return nil, false
 	}
-	return s.proj
+	return txn.StateReader(s.proj), true
 }
 
 func (s *colSnap) Get(key []byte) ([]byte, bool, error) {
@@ -860,8 +860,8 @@ type failingView struct {
 	err error
 }
 
-func (f failingView) ColumnarView(ids.ObjectID, keyspace.Tenant) (txn.ColumnarView, error) {
-	return nil, f.err
+func (f failingView) ColumnarView(ids.ObjectID, keyspace.Tenant) (txn.ColumnarReader, bool, error) {
+	return nil, false, f.err
 }
 
 // failingFiles is a Columnar whose view fails to read the files of a table.
@@ -870,20 +870,20 @@ type failingFiles struct {
 	err error
 }
 
-func (f failingFiles) ColumnarView(tableID ids.ObjectID, kt keyspace.Tenant) (txn.ColumnarView, error) {
-	cv, err := f.Tx.ColumnarView(tableID, kt)
-	return failingFilesView{ColumnarView: cv, err: f.err}, err
+func (f failingFiles) ColumnarView(tableID ids.ObjectID, kt keyspace.Tenant) (txn.ColumnarReader, bool, error) {
+	cv, ok, err := f.Tx.ColumnarView(tableID, kt)
+	return failingFilesView{ColumnarReader: cv, err: f.err}, ok, err
 }
 
-// failingFilesView is a ColumnarView that fails to read the files of a
+// failingFilesView is a ColumnarReader that fails to read the files of a
 // table.
 type failingFilesView struct {
-	txn.ColumnarView
+	txn.ColumnarReader
 	err error
 }
 
-func (f failingFilesView) TableProjection(ids.ObjectID) colpart.TableProjection {
-	return txn.FailedProjection{Err: f.err}
+func (f failingFilesView) TableProjection(ids.ObjectID) (colpart.TableProjection, error) {
+	return nil, f.err
 }
 
 // A columnar scan fails with the error of the read of the projection, and
@@ -897,7 +897,7 @@ func TestAColumnarScanFailsWithTheErrorOfTheProjection(t *testing.T) {
 	tx := w.tx(true, nil)
 	tbl := w.tbl
 	tbl.Tenant = w.tenants[0]
-	for _, col := range []access.Columnar{failingView{tx, failure}, failingFiles{tx, failure}} {
+	for _, col := range []txn.Columnar{failingView{tx, failure}, failingFiles{tx, failure}} {
 		opts := &access.ColumnarScan{Columnar: col, Columns: []int{colTenant, colID}}
 		err := access.ScanColumnar(tx, tx.Statement(0), tbl, access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}, colSource("rows"), opts, func(access.Row, int) (bool, error) {
 			return true, nil

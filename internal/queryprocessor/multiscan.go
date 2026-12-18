@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/sysview"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -454,6 +455,21 @@ func (mc *multiCursor) Close() error {
 	}
 	mc.entries = nil
 	return errors.Join(errs...)
+}
+
+// viewLeader is the leader of a query of the MultiView mv: the views of the
+// namespace system read the keys of every shard through mv.
+type viewLeader struct {
+	exec.Leader
+	mv *MultiView
+}
+
+func (l viewLeader) SystemLookup(context.Context, tenant.Key, catalog.Scan) sysview.LookupFunc {
+	return l.mv.SystemLookup
+}
+
+func (l viewLeader) SystemShardLookup(context.Context, tenant.Key, catalog.Scan) sysview.ShardLookupFunc {
+	return l.mv.SystemShardLookup
 }
 
 // SystemLookup scans the data keys of t across the owning shards ("global"

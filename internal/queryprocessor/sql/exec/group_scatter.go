@@ -17,23 +17,24 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-// ShardView is the read of one Data Shard of a CROSS TENANT query: a Txn
-// that reads the rows of the tenants of the shard alone, and the rows of
+// ShardView is the read of one Data Shard of a CROSS TENANT query: a
+// ReadContext that reads the rows of the tenants of the shard alone, and the rows of
 // the tables without a tenant column, and the account of its reads. A part
-// of a statement that runs on the view uses no other Txn and no other
+// of a statement that runs on the view uses no other ReadContext and no other
 // account of a transaction, so the parts on the views of the shards run at
 // one time.
 type ShardView struct {
-	Txn     Txn
+	Txn     ReadContext
 	Account *account.Transaction
 }
 
-// ShardedTxn is a Txn that reads the Data Shards of a CROSS TENANT query.
+// ShardedTxn is a ReadContext that reads the Data Shards of a CROSS TENANT
+// query.
 type ShardedTxn interface {
 	// ShardViews returns the view of each Data Shard that the query reads,
 	// in an order that does not change during the query, or nil when the
 	// query reads one Data Shard or none, or is not CROSS TENANT. The views
-	// of the shards together read the rows that the Txn reads, and two
+	// of the shards together read the rows that the ReadContext reads, and two
 	// views read no row twice.
 	ShardViews() []ShardView
 }
@@ -87,9 +88,9 @@ func shardLocal(n plan.Node) bool {
 // with its own account of the statement, and its environment from env.
 func (r *run) onShard(v ShardView, env *bind.Env) (*run, *bind.Env) {
 	acct := v.Account.Statement()
-	sr := &run{statement: newStatement(v.Txn, r.lead, nil), acct: acct}
+	sr := &run{statement: newStatement(v.Txn, acct, r.lead, nil), acct: acct}
 	sr.fences.excluding, sr.fences.acct = r.fences.excluding, acct
-	return sr, &bind.Env{Params: env.Params, Omitted: env.Omitted, Now: env.Now, IDs: env.IDs, Work: acct, Queries: sr, Inserts: v.Txn}
+	return sr, &bind.Env{Params: env.Params, Omitted: env.Omitted, Now: env.Now, IDs: env.IDs, Work: acct, Queries: sr, Inserts: queryOnly{}}
 }
 
 // plain reports whether x is nil, or reads the row alone: it runs no

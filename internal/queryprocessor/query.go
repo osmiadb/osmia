@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
@@ -19,7 +20,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/keyroute"
@@ -204,15 +204,12 @@ func (r *reader) queryPageOn(s, shared *snapshot, req *account.Request, parsed *
 	if err == nil {
 		var st *account.Statement
 		if st, err = r.statement(q.acct); err == nil {
-			var runTx exec.Txn = q
+			var runTx exec.ReadContext = q
 			if pr.crossed {
 				runTx = crossedRead{queryRead: q, tn: pr.filler}
 			}
 			tokens, err = exec.StreamPage(runTx, st, pr.plan, pr.values, r.lead, page, out)
 		}
-	}
-	if werr := q.WriteErr(); err == nil {
-		err = werr
 	}
 	if cerr := q.close(); cerr != nil {
 		return exec.PageTokens{}, errors.Join(err, cerr)
@@ -231,8 +228,8 @@ const (
 // errChunkFull stops the scan of one chunk.
 var errChunkFull = errors.New("the chunk of the scan is full")
 
-// queryRead is the exec.Txn of a query. It reads the view of the query at
-// its snapshot, and records no read.
+// queryRead is the exec.ReadContext of a query. It reads the view of the
+// query at its snapshot, and records no read.
 //
 // It scans in chunks: it copies the keys and the values of a chunk, and
 // passes them on after it has left the view. So no read of the view is open
@@ -268,13 +265,9 @@ type queryRead struct {
 	// cv is the columnar projection of the view, which columnar makes once.
 	// Only the goroutine of the query uses it.
 	cv *viewColumnar
-
-	// ReadOnly gives the methods of exec.Txn that write, and keeps the
-	// error of a write of the executor.
-	exec.ReadOnly
 }
 
-var _ exec.Txn = (*queryRead)(nil)
+var _ exec.ReadContext = (*queryRead)(nil)
 
 // isSharedKey reports whether key targets table data of a SHARED table when
 // q holds a pinned snapshot of the SHARED tables. Called outside q.mu.
@@ -306,42 +299,43 @@ func (q *queryRead) isSharedKey(key []byte) (bool, error) {
 	return shared, nil
 }
 
-var _ access.Columnar = (*queryRead)(nil)
+var _ txn.Columnar = (*queryRead)(nil)
+
+// Columnar returns the columnar projection of the view of the query.
+func (q *queryRead) Columnar() (txn.Columnar, bool) { return q, true }
 
 // ColumnarView returns the columnar projection of the view of the query,
-// which holds the rows of the tenant kt of the table tableID, or nil when
-// the view has none, or when the query reads the table from its snapshot
-// of the SHARED tables.
-func (q *queryRead) ColumnarView(tableID ids.ObjectID, kt keyspace.Tenant) (txn.ColumnarView, error) {
+// which holds the rows of the tenant kt of the table tableID, and false
+// when the view has none, or when the query reads the table from its
+// snapshot of the SHARED tables.
+func (q *queryRead) ColumnarView(tableID ids.ObjectID, kt keyspace.Tenant) (txn.ColumnarReader, bool, error) {
 	prefix, err := tablekey.TableRowPrefix(tableID, kt)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if shared, err := q.isSharedKey(prefix); err != nil || shared {
-		return nil, err
+		return nil, false, err
 	}
-	var has bool
-	if err := q.read(func(v View) error {
-		_, has = v.(txn.ColumnarView)
-		return nil
-	}); err != nil || !has {
-		return nil, err
+	cv, ok, err := q.columnar()
+	if err != nil || !ok {
+		return nil, false, err
 	}
-	return q.columnar(), nil
+	return cv, true, nil
 }
 
 // Projected reports whether the projection of the view of the query holds a
-// file of the table tableID.
+// file of the table tableID. It fails when the view fails to read the
+// files, as the view of a query that ended does.
 func (q *queryRead) Projected(tableID ids.ObjectID) (bool, error) {
-	cv, err := q.ColumnarView(tableID, keyspace.NoTenant())
-	if err != nil || cv == nil {
+	cv, ok, err := q.ColumnarView(tableID, keyspace.NoTenant())
+	if err != nil || !ok {
 		return false, err
 	}
-	proj := cv.TableProjection(tableID)
-	if f, ok := proj.(txn.FailedProjection); ok {
-		return false, f.Err
+	proj, err := cv.TableProjection(tableID)
+	if err != nil {
+		return false, err
 	}
-	return proj != nil && len(proj.Parts()) > 0, nil
+	return len(proj.Parts()) > 0, nil
 }
 
 // Written calls fn with no key: a query writes nothing.
@@ -349,14 +343,25 @@ func (q *queryRead) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (
 	return false, nil
 }
 
-// columnar returns the columnar projection of the view of q. Its decodes
-// take the lock of q, as its reads do: a read checks the account of the
-// query, which a decode can end.
-func (q *queryRead) columnar() *viewColumnar {
-	if q.cv == nil {
-		q.cv = &viewColumnar{read: q.read, decode: q.read}
+// columnar returns the columnar projection of the view of q, and false
+// when the view has none. Its decodes take the lock of q, as its reads do:
+// a read checks the account of the query, which a decode can end.
+func (q *queryRead) columnar() (*viewColumnar, bool, error) {
+	if q.cv != nil {
+		return q.cv, true, nil
 	}
-	return q.cv
+	var (
+		state colpart.State
+		ok    bool
+	)
+	if err := q.read(func(v View) error {
+		state, ok = v.Columnar()
+		return nil
+	}); err != nil || !ok {
+		return nil, false, err
+	}
+	q.cv = &viewColumnar{state: state, read: q.read, decode: q.read}
+	return q.cv, true, nil
 }
 
 // read calls fn with the Data Shard view, after its account checked that the

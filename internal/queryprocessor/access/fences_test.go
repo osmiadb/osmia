@@ -30,7 +30,7 @@ func putFences(t *testing.T, tx interface{ Put(key, value []byte) }, typeID uint
 }
 
 // fencedOf returns the fenced tenants of the tenant type of the tests in tx.
-func fencedOf(t *testing.T, tx ReverseTxn) FencedSet {
+func fencedOf(t *testing.T, tx Reader) FencedSet {
 	t.Helper()
 	set, err := ReadFencedTenants(tx, pageStatement(t), typestest.TenantTypeID, nil)
 	if err != nil {

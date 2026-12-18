@@ -82,22 +82,6 @@ func (s *subRun) holdRow(row []types.Value, size int) (bool, error) {
 	return s.fn(row, size)
 }
 
-// Keep returns what build gives for the subquery q, and keeps it for the
-// statement: the first call for q in the statement calls build, and each
-// later call, from any run of the statement, returns what it returned. The
-// rows that build holds count in the working memory of the statement in a
-// scope of their own, which a build that fails releases, and which the
-// statement holds until it ends.
-func (r *run) Keep(q *bind.Subquery, build func(hold func(size int) error) (any, error)) (any, error) {
-	if v, ok := r.kept[q.Index]; ok {
-		return v, nil
-	}
-	acct := r.acct.Scope()
-	v, err := build(acct.Hold)
-	if err != nil {
-		acct.Release()
-		return nil, err
-	}
-	r.kept[q.Index] = v
-	return v, nil
-}
+// SubqueryCache returns what the statement of r keeps of its subqueries,
+// which every run of the statement shares.
+func (r *run) SubqueryCache() *bind.SubqueryCache { return r.subs }

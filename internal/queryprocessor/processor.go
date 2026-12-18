@@ -109,11 +109,11 @@
 // several shards: a heap merge of the forward scans, and a reverse scan in
 // chunks. multicol.go holds the columnar projection over the shards.
 //
-// A query only reads. queryRead and MultiView give the reads of exec.Txn
-// themselves, and embed exec.ReadOnly for its methods that write, so a
-// write of the executor in a query fails the query. bind reads a narrower
-// bindSource, so the bind of a query over several shards reads the catalog
-// of Meta through metaBindView before the other snapshots open.
+// A query only reads. queryRead and MultiView are an exec.ReadContext, which
+// has no method that writes, so the executor of a query cannot write. bind
+// reads a narrower bindSource, so the bind of a query over several shards
+// reads the catalog of Meta through metaBindView before the other
+// snapshots open.
 //
 // Each batch, interactive transaction, and query has the account of its
 // request, of the class account.User. Each run of a batch, an interactive
@@ -141,6 +141,7 @@ import (
 	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -193,6 +194,9 @@ type View interface {
 	// catalog. The view reads it with LSN, from the state that it reads, so
 	// two views with one catalog version read the same catalog.
 	CatalogVersion() logentry.LSN
+	// Columnar returns the columnar projection of the state, and false when
+	// the view has none. The view holds the projection until it closes.
+	Columnar() (colpart.State, bool)
 	// Close ends the view.
 	Close() error
 }
@@ -799,11 +803,20 @@ func (s *snapshot) Check() error { return s.snapshots.check(s.entry, holderTrans
 var _ txn.Snapshot = (*snapshot)(nil)
 
 // Columnar returns the columnar projection of the state of the view of s,
-// or nil when the view has none.
-func (s *snapshot) Columnar() txn.ColumnarView {
-	cv, _ := s.View.(txn.ColumnarView)
-	return cv
+// and false when the view has none.
+func (s *snapshot) Columnar() (txn.ColumnarReader, bool) {
+	state, ok := s.View.Columnar()
+	if !ok {
+		return nil, false
+	}
+	return txn.StateReader(state), true
 }
+
+// snapshotView is the snapshot s as a View, whose Close closes s.
+type snapshotView struct{ *snapshot }
+
+// Columnar returns the columnar projection of the view of s.
+func (v snapshotView) Columnar() (colpart.State, bool) { return v.View.Columnar() }
 
 // Close removes the snapshot from the registry, releases its catalog, and
 // closes its view. A second Close does nothing, and returns nil, so that it

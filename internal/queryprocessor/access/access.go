@@ -18,13 +18,15 @@
 // it. So no caller gives the tenant ID of a key, and a key always has the
 // tenant ID of its row.
 //
-// The functions read and write through a Txn: the transaction of the
+// The functions that write go through a Txn: the transaction of the
 // statement, which records the reads that decide its conflicts. The
-// transaction keeps the table with each write of a row. When the definition
-// of the table changed before the commit, the commit builds the writes of
-// the rows again with the new definition through a Builder (rebuild.go),
-// which turns the change of each row into its writes as a statement does
-// (changes.go).
+// functions that only read go through a Reader, or an EventReader for the
+// events of the Streams, which has no method that writes, so a scan cannot
+// write. The transaction keeps the table with each write of a row. When the
+// definition of the table changed before the commit, the commit builds the
+// writes of the rows again with the new definition through a Builder
+// (rebuild.go), which turns the change of each row into its writes as a
+// statement does (changes.go).
 //
 // The events of the Streams are no rows: stream.go checks the parts of an
 // event, which the transaction keeps until its commit, and reads the events
@@ -136,10 +138,17 @@ type Txn interface {
 	Lookup(key []byte) (value []byte, found bool, err error)
 }
 
-// ReverseTxn extends Txn with reverse range scanning and explicit OCC read
-// recording used by reverse scans and key-order pagination.
-type ReverseTxn interface {
-	Txn
+// KVReader reads the keys of the state that a transaction reads, with the
+// writes of the transaction over that state.
+type KVReader interface {
+	// Get returns the value at key, as Txn.Get does.
+	Get(src catalog.ReadSource, key []byte) (value []byte, found bool, err error)
+	// Scan calls fn with each key from lower up to upper and its value, as
+	// Txn.Scan does.
+	Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error
+	// Lookup returns the value at key, as Get does, and adds nothing to the
+	// reads of the transaction.
+	Lookup(key []byte) (value []byte, found bool, err error)
 	// ScanReverse calls fn with each key from lower up to upper and its value,
 	// in reverse key order, and adds the range to the reads of the transaction.
 	ScanReverse(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error
@@ -150,6 +159,15 @@ type ReverseTxn interface {
 	// value, in reverse key order, without adding the range to the reads of
 	// the transaction.
 	LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error
+	// Cursor returns a ReadCursor whose reads are LookupRange reads of the
+	// transaction, through one cursor of the state that moves forward when
+	// the ranges come in the order of their keys. The caller closes it.
+	Cursor() (txn.ReadCursor, error)
+}
+
+// OCCRecorder adds reads to the record of the reads of a transaction, which
+// decide its conflicts, without reading their values.
+type OCCRecorder interface {
 	// RecordReadRange adds the half-open range [lower, upper) to the reads of
 	// the transaction under src without scanning.
 	RecordReadRange(src catalog.ReadSource, lower, upper []byte) error
@@ -162,16 +180,23 @@ type ReverseTxn interface {
 	// A later write conflicts with it only when it writes the reverse key of
 	// one of the rows. The transaction keeps a copy of rows.
 	RecordReadReverseBitmap(src catalog.ReadSource, tableID ids.ObjectID, indexID ids.IndexID, kt keyspace.Tenant, rows *bitmap.RoaringBitmap) error
-	// Cursor returns a ReadCursor whose reads are LookupRange reads of the
-	// transaction, through one cursor of the state that moves forward when
-	// the ranges come in the order of their keys. The caller closes it.
-	Cursor() (txn.ReadCursor, error)
 	// RemainingReadRecord returns the bytes by which the record of the
 	// reads of the transaction can still grow before it reaches its limit.
 	RemainingReadRecord() int64
 }
 
-var _ ReverseTxn = (*txn.Tx)(nil)
+// Reader is a transaction as the reads of a statement use it: the keys of
+// its state, the record of its reads, and the columnar projection of its
+// state. A Reader has no method that writes.
+type Reader interface {
+	KVReader
+	OCCRecorder
+	// Columnar returns the columnar projection of the state that the
+	// transaction reads, and false when the state has none.
+	Columnar() (txn.Columnar, bool)
+}
+
+var _ Reader = (*txn.Tx)(nil)
 
 // Table is a table as one statement reads and writes it, with the decoder
 // of its rows when Prepare made it. Its methods encode and decode the rows of

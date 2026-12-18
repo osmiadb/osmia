@@ -3,6 +3,7 @@ package exec
 import (
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/heapx"
@@ -21,15 +22,16 @@ func ExecutePage(tx Txn, acct *account.Statement, p plan.Plan, params *bind.Para
 	if page.Size == 0 {
 		return Execute(tx, acct, p, params, lead)
 	}
-	r, env := newRun(tx, acct, p, params, lead)
-	res, err := r.executePage(p, env, page)
+	r, env := newRun(tx, tx, tx, acct, p, params, lead)
+	w := &writeRun{run: r, tx: tx}
+	res, err := w.executePage(p, env, page)
 	if cerr := r.closeCursors(); cerr != nil {
 		return Result{}, errors.Join(err, cerr)
 	}
 	return res, err
 }
 
-func (r *run) executePage(p plan.Plan, env *bind.Env, page PageRequest) (Result, error) {
+func (r *writeRun) executePage(p plan.Plan, env *bind.Env, page PageRequest) (Result, error) {
 	switch p := p.(type) {
 	case *plan.Select:
 		res := collected{acct: r.acct, rows: [][]types.Value{}}
@@ -53,30 +55,52 @@ func (r *run) executePage(p plan.Plan, env *bind.Env, page PageRequest) (Result,
 	return r.execute(p, env)
 }
 
-// StreamPage runs the plan p of a query with optional pagination parameters
-// page, passing columns and rows to out and returning the page tokens.
-func StreamPage(tx Txn, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader, page PageRequest, out Rows) (PageTokens, error) {
-	if page.Size == 0 {
-		return PageTokens{}, Stream(tx, acct, p, params, lead, out)
-	}
-	if s, ok := p.(*plan.Select); ok {
-		r, env := newRun(tx, acct, p, params, lead)
-		_, tokens, err := r.selectPage(s, env, page, out)
-		return tokens, errors.Join(err, r.closeCursors())
-	}
-	res, err := ExecutePage(tx, acct, p, params, lead, page)
-	if err != nil {
-		return PageTokens{}, err
-	}
-	if err := out.Columns(res.Columns); err != nil {
-		return PageTokens{}, err
-	}
-	for _, row := range res.Rows {
-		if err := out.Row(row); err != nil {
+// StreamPage runs the plan p of a query, a SELECT or an EXPLAIN, in tx with
+// the values params of its parameters, the leader lead, and the optional
+// pagination parameters page. It passes the columns of the result to out,
+// and then each row, in the order of the result, and returns the page
+// tokens. A SELECT passes each row as soon as it has it, so out can make
+// the statement wait, and the statement reads no more meanwhile. When
+// StreamPage fails after it passed rows, those rows are the first rows of
+// the result. A query does not commit, so it records no use of a
+// definition.
+func StreamPage(tx ReadContext, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader, page PageRequest, out Rows) (PageTokens, error) {
+	r, env := newRun(tx, queryOnly{}, queryOnly{}, acct, p, params, lead)
+	tokens, err := r.query(p, env, page, out)
+	return tokens, errors.Join(err, r.closeCursors())
+}
+
+// query runs the plan p of a query in the Env env, as StreamPage does.
+func (r *run) query(p plan.Plan, env *bind.Env, page PageRequest, out Rows) (PageTokens, error) {
+	switch p := p.(type) {
+	case *plan.Select:
+		if page.Size == 0 {
+			_, err := r.selectRows(p, env, out)
 			return PageTokens{}, err
 		}
+		_, tokens, err := r.selectPage(p, env, page, out)
+		return tokens, err
+	case *plan.Explain:
+		if page.Size > 0 {
+			if err := validateExplainPageToken(p, env, page); err != nil {
+				return PageTokens{}, err
+			}
+		}
+		res, err := explain(queryOnly{}, r.acct, p)
+		if err != nil {
+			return PageTokens{}, err
+		}
+		if err := out.Columns(res.Columns); err != nil {
+			return PageTokens{}, err
+		}
+		for _, row := range res.Rows {
+			if err := out.Row(row); err != nil {
+				return PageTokens{}, err
+			}
+		}
+		return PageTokens{}, nil
 	}
-	return PageTokens{Next: res.NextPageToken, Prev: res.PrevPageToken}, nil
+	return PageTokens{}, fmt.Errorf("a query runs a SELECT or an EXPLAIN, and not the plan %T", p)
 }
 
 // validateExplainPageToken checks the page token of the request page of the
@@ -853,7 +877,7 @@ func (r *run) bitmapOrderOptions(s *plan.Scan, left []types.Value, env *bind.Env
 		opts.ThenBy = append(opts.ThenBy, c)
 	}
 	opts.OrderSource, opts.RowSource = oc.Source, rowSource
-	if col := r.columnar(); col != nil && !s.Table.Def.Shared && r.projected(col, s) {
+	if col, ok := r.tx.Columnar(); ok && !s.Table.Def.Shared && r.projected(col, s) {
 		opts.Columnar = col
 	}
 	return opts, scope, false, nil

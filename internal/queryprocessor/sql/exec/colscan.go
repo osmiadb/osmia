@@ -7,6 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -52,13 +53,6 @@ type colHook struct {
 	zones     []access.ZoneBound
 }
 
-// columnar returns the columnar projection of the transaction of r, or nil
-// when it has none.
-func (r *run) columnar() access.Columnar {
-	c, _ := r.tx.(access.Columnar)
-	return c
-}
-
 // colScan returns how the scan s reads the columnar projection of its
 // table, or nil when it reads the KV Store alone: the table is SHARED, the
 // transaction has no projection, every is false because the ranges of the
@@ -66,8 +60,8 @@ func (r *run) columnar() access.Columnar {
 // of the keys, or a node above holds its rows by the size of the row in the
 // table.
 func (r *run) colScan(s *plan.Scan, hook *colHook, every bool, env *bind.Env) *access.ColumnarScan {
-	col := r.columnar()
-	if col == nil || s.Table.Def.Shared || s.SizedColumns || !every || !s.Unordered && (hook == nil || !hook.unordered) || !r.projected(col, s) {
+	col, ok := r.tx.Columnar()
+	if !ok || s.Table.Def.Shared || s.SizedColumns || !every || !s.Unordered && (hook == nil || !hook.unordered) || !r.projected(col, s) {
 		return nil
 	}
 	opts := colOpts(col, s, env)
@@ -79,7 +73,7 @@ func (r *run) colScan(s *plan.Scan, hook *colHook, every bool, env *bind.Env) *a
 
 // colOpts returns the columns that the scan s reads from the projection of
 // col in a run in env.
-func colOpts(col access.Columnar, s *plan.Scan, env *bind.Env) *access.ColumnarScan {
+func colOpts(col txn.Columnar, s *plan.Scan, env *bind.Env) *access.ColumnarScan {
 	opts := &access.ColumnarScan{Columnar: col, Columns: s.ColumnsIn(env), Late: s.LateIn(env), Whole: s.Columns == nil}
 	if needed, ok := s.Needed(env); ok {
 		opts.Columns = needed
@@ -93,14 +87,14 @@ func colOpts(col access.Columnar, s *plan.Scan, env *bind.Env) *access.ColumnarS
 // the table is not SHARED and has a file, and no node above holds its rows
 // by the size of the row in the table.
 func (r *run) columnarScan(s *plan.Scan) bool {
-	col := r.columnar()
-	return col != nil && (s.Bitmap != nil || len(s.Range.Columns) == 0) && !s.Table.Def.Shared && !s.SizedColumns && r.projected(col, s)
+	col, ok := r.tx.Columnar()
+	return ok && (s.Bitmap != nil || len(s.Range.Columns) == 0) && !s.Table.Def.Shared && !s.SizedColumns && r.projected(col, s)
 }
 
 // projected reports whether the projection of col holds a file of the
 // table of s. A failure of the read reads the KV Store alone, whose read
 // gives the failure again.
-func (r *run) projected(col access.Columnar, s *plan.Scan) bool {
+func (r *run) projected(col txn.Columnar, s *plan.Scan) bool {
 	ok, err := col.Projected(s.Table.Def.ID)
 	return ok && err == nil
 }
@@ -112,8 +106,8 @@ func (r *run) projected(col access.Columnar, s *plan.Scan) bool {
 // KV Store does not keep, and when a node above holds its rows by the size
 // of the row in the table.
 func (r *run) colBitmap(s *plan.Scan, unordered bool, env *bind.Env) *access.ColumnarScan {
-	col := r.columnar()
-	if col == nil || s.Table.Def.Shared || s.SizedColumns || !unordered && !r.projected(col, s) {
+	col, ok := r.tx.Columnar()
+	if !ok || s.Table.Def.Shared || s.SizedColumns || !unordered && !r.projected(col, s) {
 		return nil
 	}
 	return colOpts(col, s, env)
@@ -283,15 +277,11 @@ func (f *tenantFoldRow) row() []types.Value {
 	if !def.HasTenant() || s.Table.EveryTenant() {
 		return nil
 	}
-	tx, ok := f.r.tx.(access.ReverseTxn)
-	if !ok {
-		return nil
-	}
 	if _, skip, err := f.r.foldRow(s, nil, f.env); err != nil || skip {
 		f.err = err
 		return nil
 	}
-	has, err := access.HasRows(tx, f.r.table(s.Table.TableRef))
+	has, err := access.HasRows(f.r.tx, f.r.table(s.Table.TableRef))
 	if err != nil || !has {
 		f.err = err
 		return nil

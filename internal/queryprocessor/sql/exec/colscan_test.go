@@ -46,8 +46,10 @@ func (c *colTestTxn) LookupRange(lower, upper []byte, fn func(key, value []byte)
 	})
 }
 
-func (c *colTestTxn) ColumnarView(ids.ObjectID, keyspace.Tenant) (txn.ColumnarView, error) {
-	return c.proj, nil
+func (c *colTestTxn) Columnar() (txn.Columnar, bool) { return c, true }
+
+func (c *colTestTxn) ColumnarView(ids.ObjectID, keyspace.Tenant) (txn.ColumnarReader, bool, error) {
+	return txn.StateReader(c.proj), true, nil
 }
 
 func (c *colTestTxn) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {

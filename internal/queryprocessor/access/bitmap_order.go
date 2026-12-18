@@ -176,7 +176,7 @@ func keyPlaceOf(t Table, col catalog.ColumnID) (keyPlace, []types.Value, error) 
 
 // orderScan is one scan of ScanBitmapPage.
 type orderScan struct {
-	tx           ReverseTxn
+	tx           Reader
 	acct         *account.Statement
 	t            Table
 	opts         BitmapPageOptions
@@ -237,7 +237,7 @@ type orderScan struct {
 	probed    int
 }
 
-func newOrderScan(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapPageOptions, whereBM *bitmap.RoaringBitmap, probes []*lazyLinkProbe, initial int64, fn func(row Row, size int) (PageAction, error)) (*orderScan, error) {
+func newOrderScan(tx Reader, acct *account.Statement, t Table, opts BitmapPageOptions, whereBM *bitmap.RoaringBitmap, probes []*lazyLinkProbe, initial int64, fn func(row Row, size int) (PageAction, error)) (*orderScan, error) {
 	if opts.ExtraNullWhere != nil && len(opts.ThenBy) > 0 {
 		return nil, fmt.Errorf("bitmap page scan on table %d: a scan with ExtraNullWhere orders by one index", t.Def.ID)
 	}

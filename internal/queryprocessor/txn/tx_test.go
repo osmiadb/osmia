@@ -93,6 +93,8 @@ func (s *memSnapshot) Taken() time.Time  { return time.Time{} }
 func (s *memSnapshot) Check() error      { return s.expired }
 func (s *memSnapshot) Close() error      { return nil }
 
+func (s *memSnapshot) Columnar() (ColumnarReader, bool) { return nil, false }
+
 // Cursor returns a RangeCursor whose reads are the scans of s, and which counts
 // its reads and its closes.
 func (s *memSnapshot) Cursor() (cursor.RangeCursor, error) { return &memCursor{s: s}, nil }

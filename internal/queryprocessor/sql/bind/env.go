@@ -4,6 +4,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -77,14 +78,10 @@ type QueryRunner interface {
 	// and the rows of env.Outer as the rows of the levels that enclose it.
 	// Each call runs q again.
 	Run(q *Subquery, row []types.Value, env *Env, fn func(row []types.Value, size int) (bool, error)) error
-	// Keep returns the result of the subquery q that build gives, for a q
-	// that gives the same rows at each run. The first call for q in a run
-	// of the statement calls build, and each later call returns what that
-	// call returned. hold counts a row that the result holds, of size
-	// bytes, in the working memory of the statement until the statement
-	// ends. When build fails, Keep keeps nothing, the statement holds none
-	// of the rows that build held, and the next call calls build again.
-	Keep(q *Subquery, build func(hold func(size int) error) (any, error)) (any, error)
+	// SubqueryCache returns what the statement keeps of the results of its
+	// subqueries that give the same rows at each run, which Keep reads and
+	// fills.
+	SubqueryCache() *SubqueryCache
 	// Follow returns the row that the primary key values key name in the target
 	// of the path p: a value for each column of the target. found is false
 	// when the target has no such row. tenantID is the tenant ID of the origin
@@ -103,6 +100,73 @@ type QueryRunner interface {
 	// through a run of the Probe of s. The reads of the run are reads of the
 	// transaction.
 	ProbeSemi(s *SemiJoin, key, row []types.Value, env *Env) (bool, error)
+}
+
+// SubqueryCache is what a statement keeps of the results of its fixed
+// subqueries: the result of each, by the Index of its Subquery. A result is
+// a bool, a Value, or a set of values, and each shape has its own table, so
+// a slot of one shape never reads a result of another. The rows that a
+// result holds count in the working memory of the statement until it ends.
+type SubqueryCache struct {
+	acct   *account.Statement
+	bools  map[int]bool
+	values map[int]types.Value
+	sets   map[int]*valueSet
+}
+
+// NewSubqueryCache returns a SubqueryCache that keeps nothing, whose results
+// count their rows in scopes of acct, the account of the statement.
+func NewSubqueryCache(acct *account.Statement) *SubqueryCache {
+	return &SubqueryCache{acct: acct, bools: map[int]bool{}, values: map[int]types.Value{}, sets: map[int]*valueSet{}}
+}
+
+// SubquerySlot is the place in a SubqueryCache of the result of one
+// subquery, which is a T. Its table is the one of the SubqueryCache that
+// keeps the results of type T.
+type SubquerySlot[T any] struct {
+	index int
+	table func(*SubqueryCache) map[int]T
+}
+
+// BoolSlot returns the SubquerySlot of the result of the subquery q, which
+// is a bool.
+func BoolSlot(q *Subquery) SubquerySlot[bool] {
+	return SubquerySlot[bool]{index: q.Index, table: func(c *SubqueryCache) map[int]bool { return c.bools }}
+}
+
+// ValueSlot returns the SubquerySlot of the result of the subquery q, which
+// is a Value.
+func ValueSlot(q *Subquery) SubquerySlot[types.Value] {
+	return SubquerySlot[types.Value]{index: q.Index, table: func(c *SubqueryCache) map[int]types.Value { return c.values }}
+}
+
+// valueSetSlot returns the SubquerySlot of the result of the subquery q,
+// which is a set of values.
+func valueSetSlot(q *Subquery) SubquerySlot[*valueSet] {
+	return SubquerySlot[*valueSet]{index: q.Index, table: func(c *SubqueryCache) map[int]*valueSet { return c.sets }}
+}
+
+// Keep returns the result in c of the subquery of slot that build gives.
+// The first call for the slot calls build, and each later call returns what
+// that call returned. hold counts a row that the result holds, of size
+// bytes, in the working memory of the statement until the statement ends.
+// When build fails, Keep keeps nothing, the statement holds none of the rows
+// that build held, and the next call calls build again. Keep is a function,
+// not a method of SubqueryCache, because a method has no type parameters.
+func Keep[T any](c *SubqueryCache, slot SubquerySlot[T], build func(hold func(size int) error) (T, error)) (T, error) {
+	kept := slot.table(c)
+	if v, ok := kept[slot.index]; ok {
+		return v, nil
+	}
+	scope := c.acct.Scope()
+	v, err := build(scope.Hold)
+	if err != nil {
+		scope.Release()
+		var none T
+		return none, err
+	}
+	kept[slot.index] = v
+	return v, nil
 }
 
 // IDs gives new UUIDs. Its methods are safe for concurrent use.

@@ -14,7 +14,7 @@ import (
 // DEFAULT of a column that the statement adds gives the value of the rows
 // that are there, at the transaction time of env. A new name of the table
 // moves its name.
-func (r *run) alterTable(p *plan.AlterTable, env *bind.Env) (Result, error) {
+func (r *writeRun) alterTable(p *plan.AlterTable, env *bind.Env) (Result, error) {
 	def := p.Def
 	if o := p.Origin; o != nil {
 		v, err := o.Value.Eval(nil, env)

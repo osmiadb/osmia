@@ -231,7 +231,7 @@ func boundarySpan(t Table, k catalog.Key, b *PageBoundary) (keyspace.Span, error
 // (reading the first entry unconditionally), supports 1-entry raw lookahead
 // excluded from the byte cutoff, and records only the touched half-open KV
 // range and fetched base row point reads in tx under src.
-func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src catalog.ReadSource, opts PageScanOptions, fn func(row Row, size int) (PageAction, error)) (PageScanResult, error) {
+func ScanPage(tx Reader, acct *account.Statement, t Table, r Range, src catalog.ReadSource, opts PageScanOptions, fn func(row Row, size int) (PageAction, error)) (PageScanResult, error) {
 	scanLimit := opts.ScanLimit
 	if scanLimit == 0 {
 		scanLimit = pageScanLimit()
@@ -613,7 +613,7 @@ func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src cata
 // passedRow returns the values of the row of the entry of e with the key
 // key, which a scan passed over, with the values of the entry in the
 // columns of the constraint, and records the read of the row under src.
-func passedRow(tx ReverseTxn, acct *account.Statement, t Table, e *entryKeys, src catalog.ReadSource, key []byte) ([]types.Value, error) {
+func passedRow(tx Reader, acct *account.Statement, t Table, e *entryKeys, src catalog.ReadSource, key []byte) ([]types.Value, error) {
 	rowKey, entryVals, err := e.decodeEntry(key)
 	if err != nil {
 		return nil, err

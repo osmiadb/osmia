@@ -46,7 +46,7 @@ import (
 // row: an INSERT ... VALUES gives each row as it writes it, and an INSERT
 // ... SELECT gives its last row after it wrote them all, so its query never
 // reads a row of the statement through last_insert_value().
-func (r *run) insert(p *plan.Insert, env *bind.Env) (Result, error) {
+func (r *writeRun) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 	t := r.table(p.Table.TableRef)
 	r.tx.UseTable(t.Def.ID, p.Table.Schema, p.Table.Object)
 	if err := r.fillTenant(&p.Table.Def.ColumnSchema, p.Table.Name, p.FillsTenant); err != nil {
@@ -359,7 +359,7 @@ func atRow(err error) error {
 // one that it writes raises its counter to the value. Each generated column
 // then gets the value of its expression for the row. It fails with
 // CHECK_VIOLATION when the row breaks a CHECK constraint of the table.
-func (r *run) insertRow(p *plan.Insert, values []types.Value, env *bind.Env) (access.Row, error) {
+func (r *writeRun) insertRow(p *plan.Insert, values []types.Value, env *bind.Env) (access.Row, error) {
 	t := r.table(p.Table.TableRef)
 	row, err := r.filledRow(p, values, env)
 	if err != nil {
@@ -378,7 +378,7 @@ func (r *run) insertRow(p *plan.Insert, values []types.Value, env *bind.Env) (ac
 // DEFAULT of each column that the INSERT does not write, evaluated for the
 // row, and the next number of each AUTO_INCREMENT column that it does not
 // write.
-func (r *run) filledRow(p *plan.Insert, values []types.Value, env *bind.Env) ([]types.Value, error) {
+func (r *writeRun) filledRow(p *plan.Insert, values []types.Value, env *bind.Env) ([]types.Value, error) {
 	t := r.table(p.Table.TableRef)
 	row := make([]types.Value, len(t.Def.Columns))
 	for j, v := range values {
@@ -407,7 +407,7 @@ func (r *run) filledRow(p *plan.Insert, values []types.Value, env *bind.Env) ([]
 // of the tenant of the row, so the row has its tenant column already. The
 // number is not a read of the transaction. It fails with VALUE_OUT_OF_RANGE
 // when the counter gave the largest value of the type of the column.
-func (r *run) number(t access.Table, auto []bind.AutoColumn, row []types.Value) error {
+func (r *writeRun) number(t access.Table, auto []bind.AutoColumn, row []types.Value) error {
 	for _, a := range auto {
 		col := t.Def.Columns[a.Pos]
 		raise, ok := access.Raises(col, row[a.Pos])
@@ -468,7 +468,7 @@ func encodeRow(t access.Table, row []types.Value, generated []bind.ColumnExpr, e
 // item the request omits keeps the value of its column. When the request
 // omits every assignment, the statement writes nothing: it counts the rows
 // for which WHERE holds, and RETURNING reads them as they are.
-func (r *run) update(p *plan.Update, env *bind.Env) (Result, error) {
+func (r *writeRun) update(p *plan.Update, env *bind.Env) (Result, error) {
 	t := r.table(p.Scan.Table.TableRef)
 	set := usedAssignments(p.Optional, env)
 	if len(set) == 0 {
@@ -582,7 +582,7 @@ func assign(row, src []types.Value, targets []int, values []*bind.Expr, set []in
 // LIMIT take (writtenRows), in the order of ORDER BY. The count is the
 // number of the rows that it removes. The statement holds each row that it
 // removes until it writes them, and counts it in its working memory.
-func (r *run) delete(p *plan.Delete, env *bind.Env) (Result, error) {
+func (r *writeRun) delete(p *plan.Delete, env *bind.Env) (Result, error) {
 	t := r.table(p.Scan.Table.TableRef)
 	var removed []access.Change
 	err := r.writtenRows(&p.Scan, p.Where, p.Written, env, func(old access.Row, size int) error {
@@ -703,7 +703,7 @@ func (r *run) returned(ret bind.Returning, n uint64, rows []access.Row, env *bin
 // column. It removes them as ranges of keys, so it reads no row, and holds
 // none. The rows that the transaction writes after it stay. The statement
 // has no count.
-func (r *run) truncateTable(p *plan.TruncateTable) (Result, error) {
+func (r *writeRun) truncateTable(p *plan.TruncateTable) (Result, error) {
 	t := r.table(p.Table.TableRef)
 	r.tx.UseTable(t.Def.ID, p.Table.Schema, p.Table.Object)
 	if err := access.TruncateTable(r.tx, t); err != nil {
@@ -723,7 +723,7 @@ func (r *run) truncateTable(p *plan.TruncateTable) (Result, error) {
 // of the table that drops the table or the column fails the commit with
 // OBJECT_NOT_FOUND. A transaction that raises no counter and writes nothing
 // else commits nothing, and has no such check. The statement has no count.
-func (r *run) setAutoIncrement(p *plan.SetAutoIncrement, env *bind.Env) (Result, error) {
+func (r *writeRun) setAutoIncrement(p *plan.SetAutoIncrement, env *bind.Env) (Result, error) {
 	t := r.table(p.Table.TableRef)
 	r.tx.UseTable(t.Def.ID, p.Table.Schema, p.Table.Object)
 	access.Wrote(r.tx, t)
@@ -751,7 +751,7 @@ func (r *run) setAutoIncrement(p *plan.SetAutoIncrement, env *bind.Env) (Result,
 // it first fails with TENANT_NOT_DRAINED when the tenant has events that
 // are not finished, as Tx.CheckDrained says; the commit checks them again.
 // The statement has no count.
-func (r *run) purgeTenant(p *plan.PurgeTenant) (Result, error) {
+func (r *writeRun) purgeTenant(p *plan.PurgeTenant) (Result, error) {
 	id := r.tx.Tenant()
 	if _, ok := id.Get(); !ok {
 		return Result{}, errors.New("PURGE TENANT runs in a transaction without a tenant")
@@ -772,7 +772,7 @@ func (r *run) purgeTenant(p *plan.PurgeTenant) (Result, error) {
 // that the instance never gave, which is not a read of the transaction, so
 // two transactions that create tables of other names at the same time do
 // not conflict. DDL has no count.
-func (r *run) createTable(p *plan.CreateTable) (Result, error) {
+func (r *writeRun) createTable(p *plan.CreateTable) (Result, error) {
 	id, err := r.tx.NewObjectID()
 	if err != nil {
 		return Result{}, err

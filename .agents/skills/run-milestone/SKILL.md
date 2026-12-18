@@ -40,6 +40,7 @@ Include in each self-contained brief:
 * The milestone goal in one sentence and the assigned issue (`#<number>: <title>`).
 * Whether the worker stops at an open ready-for-review PR (default) or at a verified branch, and that the coordinator never merges unverified code.
 * Any extra constraint from earlier waves (such as the current `main` SHA).
+* That the coordinator audits the PR with [`review-code`](/.agents/skills/review-code/SKILL.md), and that a `REDESIGN_BOUNDARY` verdict stops the task until its `Design` changes.
 
 ## 4. Handle escalations without permitting workarounds
 
@@ -52,6 +53,11 @@ Include in each self-contained brief:
 ## 5. Audit every worker PR adversarially before merge
 
 Never trust a worker's summary alone. Before approving or merging any worker PR:
+
+* **Run [`review-code`](/.agents/skills/review-code/SKILL.md) with fresh context** (a reviewer that did not write the diff), and act on its verdict:
+  * `APPROVE`: continue with the checks below.
+  * `FIX_IN_PR`: send the findings back to the worker. The worker fixes them inside the same package and type boundary.
+  * `REDESIGN_BOUNDARY`: do not merge, and do not ask for a workaround. Halt the tasks that depend on this one. Revise the package and type boundary in the task's `Design` (and in each downstream `task` issue that shares it) as in Step 4, then send the revised design to the worker or dispatch a fresh one.
 
 * Read `git diff` against `main` and check CI status at the exact PR head SHA.
 * **Check the gates mechanically:** Confirm that the PR reports `archcheck`, `detcheck`, `testcheck`, and `msgcheck` on both builds, the seed corpus and a short run of each new `Fuzz` target, and `BGFREE` and `SHORTRUN-FIXED` where [`work-task`](/.agents/skills/work-task/SKILL.md) asks for them. Send back a PR that adds a `MayUse`, `MayTestUse`, or `test/harness/check` entry that `Design` does not allow, or a `//detcheck:allow` or `//testcheck:allow` whose reason does not hold.

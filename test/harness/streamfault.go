@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 
@@ -465,7 +466,7 @@ func planServerStreamWrite(s Seed) []serverLife {
 		f.Op, f.After = DiskSync, 0
 	}
 	return []serverLife{
-		{load: true, small: true, compactLoad: true, disk: []DiskFault{f}, want: events.WriteFailed("").Event()},
+		{load: true, small: true, compactLoad: true, disk: []DiskFault{f}, want: events.WriteFailed(dberr.Msg{}).Event()},
 		{small: true},
 	}
 }
@@ -489,7 +490,7 @@ func planServerStreamCompactWrite(s Seed) []serverLife {
 		f.Op, f.After = DiskSync, 0
 	}
 	return []serverLife{
-		{load: true, small: true, compactLoad: true, compactStream: true, disk: []DiskFault{f}, want: events.WriteFailed("").Event()},
+		{load: true, small: true, compactLoad: true, compactStream: true, disk: []DiskFault{f}, want: events.WriteFailed(dberr.Msg{}).Event()},
 		{small: true},
 	}
 }

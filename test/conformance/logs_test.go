@@ -6,6 +6,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -35,42 +36,45 @@ type logEvent struct {
 // with every optional field.
 func definedEvents(t *testing.T) map[string]logEvent {
 	t.Helper()
-	s := ""
-	pairs := [][2]events.Record{
-		{events.ServerStarted("", "", nil), events.ServerStarted("", "", nil)},
-		{events.ServerStopping(), events.ServerStopping()},
-		{events.ServerStopped(), events.ServerStopped()},
-		{events.StartupFailed(""), events.StartupFailed("")},
-		{events.InMemoryMode(), events.InMemoryMode()},
-		{events.AdminTokenCreated(nil), events.AdminTokenCreated(&s)},
-		{events.DataCorrupted(""), events.DataCorrupted("")},
-		{events.WriteFailed(""), events.WriteFailed("")},
-		{events.WriteStalled(""), events.WriteStalled("")},
-		{events.BugDetected(""), events.BugDetected("")},
-		{events.AuditWriteFailed(), events.AuditWriteFailed()},
-		{events.InternalError("", "", ""), events.InternalError("", "", "")},
-		{events.DiskSpaceLow(0, 0), events.DiskSpaceLow(0, 0)},
-		{events.DiskSpaceRecovered(0, 0), events.DiskSpaceRecovered(0, 0)},
-		{events.WritesRejected(0, 0), events.WritesRejected(0, 0)},
-		{events.WritesResumed(0, 0), events.WritesResumed(0, 0)},
-		{events.BackupFailing(0), events.BackupFailing(0)},
-		{events.BackupRecovered(0), events.BackupRecovered(0)},
-		{events.BackupDestinationInUse("", ""), events.BackupDestinationInUse("", "")},
-		{events.JwksFetchFailing(""), events.JwksFetchFailing("")},
-		{events.JwksFetchRecovered(""), events.JwksFetchRecovered("")},
-		{events.LeaderChanged("", ""), events.LeaderChanged("", "")},
-		{events.ShardMoved("", "", ""), events.ShardMoved("", "", "")},
-		{events.ShardSplit("", 0), events.ShardSplit("", 0)},
-		{events.MemberAdded(""), events.MemberAdded("")},
-		{events.MemberRemoved(""), events.MemberRemoved("")},
-		{events.NodeUnreachable(""), events.NodeUnreachable("")},
-		{events.NodeReachable(""), events.NodeReachable("")},
-		{events.StateDiverged("", ""), events.StateDiverged("", "")},
-		{events.UpgradeFinalized(0, 0), events.UpgradeFinalized(0, 0)},
-		{events.JobStateChanged("", "", ""), events.JobStateChanged("", "", "")},
-		{events.JobFailed("", ""), events.JobFailed("", "")},
-		{events.OutboxEventDiscarded("", "", "", "", ""), events.OutboxEventDiscarded("", "", "", "", "")},
-		{events.Audit("", nil, nil, nil, nil, ""), events.Audit("", nil, &s, &s, &s, "")},
+	funcs := []any{
+		events.ServerStarted,
+		events.ServerStopping,
+		events.ServerStopped,
+		events.StartupFailed,
+		events.InMemoryMode,
+		events.AdminTokenCreated,
+		events.DataCorrupted,
+		events.WriteFailed,
+		events.WriteStalled,
+		events.BugDetected,
+		events.AuditWriteFailed,
+		events.InternalError,
+		events.DiskSpaceLow,
+		events.DiskSpaceRecovered,
+		events.WritesRejected,
+		events.WritesResumed,
+		events.BackupFailing,
+		events.BackupRecovered,
+		events.BackupDestinationInUse,
+		events.JwksFetchFailing,
+		events.JwksFetchRecovered,
+		events.LeaderChanged,
+		events.ShardMoved,
+		events.ShardSplit,
+		events.MemberAdded,
+		events.MemberRemoved,
+		events.NodeUnreachable,
+		events.NodeReachable,
+		events.StateDiverged,
+		events.UpgradeFinalized,
+		events.JobStateChanged,
+		events.JobFailed,
+		events.OutboxEventDiscarded,
+		events.Audit,
+	}
+	var pairs [][2]events.Record
+	for _, f := range funcs {
+		pairs = append(pairs, [2]events.Record{callEvent(f, false), callEvent(f, true)})
 	}
 	keys := func(r events.Record) []string {
 		var ks []string
@@ -95,6 +99,23 @@ func definedEvents(t *testing.T) map[string]logEvent {
 		defined[least.Event()] = e
 	}
 	return defined
+}
+
+// callEvent calls the function f of an event with the zero value of each
+// parameter. An optional field has a pointer parameter, which is nil unless
+// optional is true. The arguments are built by their types, so that the test
+// needs no package other than the events.
+func callEvent(f any, optional bool) events.Record {
+	v := reflect.ValueOf(f)
+	args := make([]reflect.Value, v.Type().NumIn())
+	for i := range args {
+		in := v.Type().In(i)
+		args[i] = reflect.Zero(in)
+		if optional && in.Kind() == reflect.Pointer {
+			args[i] = reflect.New(in.Elem())
+		}
+	}
+	return v.Call(args)[0].Interface().(events.Record)
 }
 
 // logKeys are the keys that every log line can have, in addition to the

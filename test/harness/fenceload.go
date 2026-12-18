@@ -18,6 +18,7 @@ import (
 
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -166,7 +167,7 @@ func fenceRun(s Seed, kind fenceFault, defects []string) serverRun {
 	case fenceCut:
 		lives[0].cut = cutInRequest
 	case fenceFlip:
-		corrupted := events.DataCorrupted("").Event()
+		corrupted := events.DataCorrupted(dberr.Msg{}).Event()
 		// The first life keeps its WAL whole: it makes no checkpoint while
 		// it serves, and a kill ends it.
 		lives = []serverLife{{load: true}, {flip: &Flip{Seed: rng.Uint64()}, want: corrupted}, {want: corrupted, restore: true}, {small: true}}

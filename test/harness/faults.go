@@ -16,6 +16,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/check"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
@@ -668,7 +669,7 @@ func planWrite(s Seed, variant int) []Life {
 		}
 	}
 	return []Life{
-		{Load: true, StateOnDisk: true, Checkpoint: every, Disk: []DiskFault{f}, Want: events.WriteFailed("").Event()},
+		{Load: true, StateOnDisk: true, Checkpoint: every, Disk: []DiskFault{f}, Want: events.WriteFailed(dberr.Msg{}).Event()},
 		{StateOnDisk: true, KeepState: true},
 	}
 }
@@ -683,7 +684,7 @@ func planWrite(s Seed, variant int) []Life {
 func planCorruption(s Seed, variant int) []Life {
 	r := s.Rand(StreamFaults)
 	every := checkpointEvery(r)
-	corrupted := events.DataCorrupted("").Event()
+	corrupted := events.DataCorrupted(dberr.Msg{}).Event()
 	if variant < 2 {
 		return []Life{
 			{Load: true, StateOnDisk: true, Checkpoint: every},

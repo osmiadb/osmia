@@ -49,6 +49,7 @@ Check each axis that applies to this slice:
 | A mutation that can fail | A sticky error field (`r.err`, `tx.err`) that a later call checks | Each mutating method returns `error` |
 | An optional capability | A type assertion `x.(interface{ ... })` | The method in the interface, or a separate narrow interface as a parameter |
 | An ID, position, or unit | A raw `uint64` or `string` passed between packages | A distinct named type per domain, converted in one place |
+| A name or a text in an error or a log line | A raw `string` with a `//msgcheck:allow` comment | A `dberr.Ident` from a `dberr.Named` type, or a `dberr.Msg` from `dberr.Sprintf` |
 | A check that fails | A new comment that silences the check | A change of the type or the code, so that the check passes |
 | New state, mutex, loop, or codec | A field or goroutine in a hub package | The package of its domain, or `<parent>/internal/<subpkg>` with a narrow `MayUse` |
 | A thin wrapper | A new file or type that only passes calls on | The caller uses the owner directly |

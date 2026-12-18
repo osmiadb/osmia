@@ -20,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 )
 
@@ -545,7 +546,7 @@ func stopScenes(life Life) []string {
 		}
 	}
 	switch life.Want {
-	case events.WriteFailed("").Event():
+	case events.WriteFailed(dberr.Msg{}).Event():
 		for _, f := range life.Disk {
 			switch {
 			case f.Op == DiskSync:
@@ -560,7 +561,7 @@ func stopScenes(life Life) []string {
 				add(check.SceneStopOnMergeFailure)
 			}
 		}
-	case events.DataCorrupted("").Event():
+	case events.DataCorrupted(dberr.Msg{}).Event():
 		for _, f := range life.Disk {
 			if f.Op == DiskRead {
 				add(check.SceneStopOnReadError)

@@ -18,3 +18,12 @@ func TestAnalyzerReportsValuesInErrorsAndLogLines(t *testing.T) {
 		"github.com/osmiadb/osmia/internal/caller",
 	)
 }
+
+func TestAnalyzerKeepsTheNamesOfNamedInTheirPackage(t *testing.T) {
+	a := newAnalyzer(map[pkgType]string{{"github.com/osmiadb/osmia/internal/named", "Name"}: "Text"})
+	analysistest.Run(t, analysistest.TestData(), a,
+		"github.com/osmiadb/osmia/internal/named",
+		"github.com/osmiadb/osmia/internal/launder",
+		"github.com/osmiadb/osmia/internal/gen/defs/gennamed",
+	)
+}

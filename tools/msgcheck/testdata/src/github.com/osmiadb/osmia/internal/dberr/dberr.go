@@ -16,3 +16,21 @@ func (e *Error) Error() string { return "" }
 func (e *Error) Within(what string) *Error { return e }
 
 func (e *Error) Reason() int { return 0 }
+
+type Ident struct{ s string }
+
+type Msg struct{ s string }
+
+type ConstMsg string
+
+type Named interface{ IdentName() string }
+
+func IdentOf(n Named) Ident { return Ident{s: n.IdentName()} }
+
+func Sprintf(format ConstMsg, args ...any) Msg { return Msg{} }
+
+func FieldIdent(f int, v Ident) FieldValue { return FieldValue{} }
+
+func FieldInt(f int, v int64) FieldValue { return FieldValue{} }
+
+func FieldUint(f int, v uint64) FieldValue { return FieldValue{} }

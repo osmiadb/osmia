@@ -116,7 +116,7 @@ func errorsInterceptor(d Deps) connect.ServerInterceptor {
 			e := toListed(ctx, err)
 			if e.Reason() == reasons.Internal {
 				//msgcheck:allow the trace ID has the 32 hex digits that the DB issued, the name is the name of a method in the schema of the API, and halt.Detail returns only the text of a typed error whose construction msgcheck checks, or the types of the errors of the chain
-				d.Logger.Log(ctx, events.InternalError(traceID, methodName(spec), halt.Detail(err)))
+				d.Logger.Log(ctx, events.InternalError(dberr.Sprintf("%s", traceID), dberr.Sprintf("%s", methodName(spec)), dberr.Sprintf("%s", halt.Detail(err))))
 			}
 			return e.Wire(traceID)
 		}

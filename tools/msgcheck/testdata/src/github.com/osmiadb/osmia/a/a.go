@@ -191,7 +191,7 @@ func logLines(ctx context.Context, l *logging.Logger, name string, n uint64, d t
 	l.Debug(ctx, "x", attrs...)                  // want `an attribute of a log line is a call of a function of log/slog with a constant key`
 	logging.Other{}.Debug(ctx, name)
 	_ = events.DiskSpaceLow(n, 10)
-	_ = events.ServerStarted("v1", name, nil) // want `an argument of an error or a log line is a constant`
+	_ = events.ServerStarted(dberr.Sprintf("v1"), dberr.Sprintf("%s", name), nil) // want `an argument of an error or a log line is a constant`
 	_ = events.Name(name)
 	_ = events.DiskSpaceLow(n, 1).Event()
 }
@@ -207,4 +207,19 @@ func marks(name string) { // want marks:"p0:constMsg"
 
 	x := 1 //msgcheck:allow the comment is at the end of another line // want `allows nothing here`
 	_ = x
+}
+
+func typedTexts(name string, n int64, u uint64, id dberr.Ident, m dberr.Msg, ms []dberr.Msg, f dberr.ConstMsg, v types.Value) { // want typedTexts:"p0:safeArg|safeCause p1:safeArg p2:safeArg p3:safeArg p4:safeArg p5:safeArg p6:constMsg p7:safeCause"
+	_ = dberr.Sprintf("table %s has %d rows", id, n)
+	_ = events.ServerStarted(m, dberr.Sprintf("%s", m), nil)
+	_ = events.Audit(m, ms, &m)
+	_ = dberr.New(1, "x", dberr.FieldIdent(2, id), dberr.FieldInt(3, n), dberr.FieldUint(4, u))
+	_ = dberr.Sprintf(f)                                  // want `the message of an error or a log line is a constant`
+	_ = dberr.Sprintf(dberr.ConstMsg(name))               // want `the message of an error or a log line is a constant`
+	_ = dberr.Sprintf("table %s", name)                   // want `an argument of an error or a log line is a constant`
+	_ = dberr.Sprintf("%d %d", []any{n, n}...)            // want `an argument of an error or a log line is a constant`
+	_ = dberr.Sprintf("the value %d", v.AsInt64())        // want `is not the data of a value`
+	_ = dberr.New(1, "x", dberr.FieldInt(3, v.AsInt64())) // want `is not the data of a value`
+	//msgcheck:allow the name of a table is what logs may hold
+	_ = events.ServerStarted(dberr.Sprintf("%s", name), m, nil)
 }

@@ -1,9 +1,9 @@
-// Package dberr holds the errors that the server returns to clients.
 package dberr
 
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"unicode/utf8"
 
 	"connectrpc.com/connect/v2"
@@ -46,6 +46,23 @@ type FieldValue struct {
 // Field returns the field f of the metadata with the value v.
 func Field(f reasons.MetadataField, v string) FieldValue {
 	return FieldValue{field: f, value: v}
+}
+
+// FieldIdent returns the field f of the metadata with the identifier v.
+func FieldIdent(f reasons.MetadataField, v Ident) FieldValue {
+	return FieldValue{field: f, value: v.s}
+}
+
+// FieldInt returns the field f of the metadata with the integer v, in
+// decimal.
+func FieldInt(f reasons.MetadataField, v int64) FieldValue {
+	return FieldValue{field: f, value: strconv.FormatInt(v, 10)}
+}
+
+// FieldUint returns the field f of the metadata with the unsigned integer v,
+// in decimal.
+func FieldUint(f reasons.MetadataField, v uint64) FieldValue {
+	return FieldValue{field: f, value: strconv.FormatUint(v, 10)}
 }
 
 // New returns the error e with the message and the fields of the metadata.

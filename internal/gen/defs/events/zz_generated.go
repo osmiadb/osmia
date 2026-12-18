@@ -8,6 +8,8 @@ package events
 import (
 	"log/slog"
 	"slices"
+
+	"github.com/osmiadb/osmia/internal/dberr"
 )
 
 // Record is the content of one line of a log event: the event, its level,
@@ -34,6 +36,18 @@ func (r Record) Message() string { return r.message }
 // not have an optional field that the record leaves out.
 func (r Record) Fields() []slog.Attr { return slices.Clone(r.fields) }
 
+// msgStrings returns the texts of ms, and nil for nil.
+func msgStrings(ms []dberr.Msg) []string {
+	if ms == nil {
+		return nil
+	}
+	s := make([]string, len(ms))
+	for i, m := range ms {
+		s[i] = m.String()
+	}
+	return s
+}
+
 // ServerStarted returns a record of the event server_started, at the level info.
 //
 // When: The server started and began to accept requests.
@@ -45,8 +59,8 @@ func (r Record) Fields() []slog.Attr { return slices.Clone(r.fields) }
 // Field address (string): the address on which the server listens; when `--listen` has the port 0, it has the port that the operating system chose.
 //
 // Field settings (object).
-func ServerStarted(version, address string, settings []slog.Attr) Record {
-	return Record{event: "server_started", level: slog.LevelInfo, message: "server started", fields: []slog.Attr{{Key: "version", Value: slog.StringValue(version)}, {Key: "address", Value: slog.StringValue(address)}, {Key: "settings", Value: slog.GroupValue(settings...)}}}
+func ServerStarted(version, address dberr.Msg, settings []slog.Attr) Record {
+	return Record{event: "server_started", level: slog.LevelInfo, message: "server started", fields: []slog.Attr{{Key: "version", Value: slog.StringValue(dberr.Msg.String(version))}, {Key: "address", Value: slog.StringValue(dberr.Msg.String(address))}, {Key: "settings", Value: slog.GroupValue(settings...)}}}
 }
 
 // ServerStopping returns a record of the event server_stopping, at the level info.
@@ -74,8 +88,8 @@ func ServerStopped() Record {
 // Message: "server did not start".
 //
 // Field error (string): the reason why the server did not start.
-func StartupFailed(error_ string) Record {
-	return Record{event: "startup_failed", level: slog.LevelError, message: "server did not start", fields: []slog.Attr{{Key: "error", Value: slog.StringValue(error_)}}}
+func StartupFailed(error_ dberr.Msg) Record {
+	return Record{event: "startup_failed", level: slog.LevelError, message: "server did not start", fields: []slog.Attr{{Key: "error", Value: slog.StringValue(dberr.Msg.String(error_))}}}
 }
 
 // InMemoryMode returns a record of the event in_memory_mode, at the level warn.
@@ -94,10 +108,10 @@ func InMemoryMode() Record {
 // Message: "first admin token created".
 //
 // Field path (string): the line has it only when the server wrote the token to a file. A nil value leaves the field out of the line.
-func AdminTokenCreated(path *string) Record {
+func AdminTokenCreated(path *dberr.Msg) Record {
 	r := Record{event: "admin_token_created", level: slog.LevelInfo, message: "first admin token created"}
 	if path != nil {
-		r.fields = append(r.fields, slog.Attr{Key: "path", Value: slog.StringValue(*path)})
+		r.fields = append(r.fields, slog.Attr{Key: "path", Value: slog.StringValue(dberr.Msg.String(*path))})
 	}
 	return r
 }
@@ -109,8 +123,8 @@ func AdminTokenCreated(path *string) Record {
 // Message: "committed data could not be read correctly".
 //
 // Field error (string): what failed, where, and why.
-func DataCorrupted(error_ string) Record {
-	return Record{event: "data_corrupted", level: slog.LevelError, message: "committed data could not be read correctly", fields: []slog.Attr{{Key: "error", Value: slog.StringValue(error_)}}}
+func DataCorrupted(error_ dberr.Msg) Record {
+	return Record{event: "data_corrupted", level: slog.LevelError, message: "committed data could not be read correctly", fields: []slog.Attr{{Key: "error", Value: slog.StringValue(dberr.Msg.String(error_))}}}
 }
 
 // WriteFailed returns a record of the event write_failed, at the level error.
@@ -120,8 +134,8 @@ func DataCorrupted(error_ string) Record {
 // Message: "write could not be made durable".
 //
 // Field error (string): what failed, where, and why.
-func WriteFailed(error_ string) Record {
-	return Record{event: "write_failed", level: slog.LevelError, message: "write could not be made durable", fields: []slog.Attr{{Key: "error", Value: slog.StringValue(error_)}}}
+func WriteFailed(error_ dberr.Msg) Record {
+	return Record{event: "write_failed", level: slog.LevelError, message: "write could not be made durable", fields: []slog.Attr{{Key: "error", Value: slog.StringValue(dberr.Msg.String(error_))}}}
 }
 
 // WriteStalled returns a record of the event write_stalled, at the level error.
@@ -131,8 +145,8 @@ func WriteFailed(error_ string) Record {
 // Message: "write or sync did not return".
 //
 // Field error (string): the call, the file, and the time limit.
-func WriteStalled(error_ string) Record {
-	return Record{event: "write_stalled", level: slog.LevelError, message: "write or sync did not return", fields: []slog.Attr{{Key: "error", Value: slog.StringValue(error_)}}}
+func WriteStalled(error_ dberr.Msg) Record {
+	return Record{event: "write_stalled", level: slog.LevelError, message: "write or sync did not return", fields: []slog.Attr{{Key: "error", Value: slog.StringValue(dberr.Msg.String(error_))}}}
 }
 
 // BugDetected returns a record of the event bug_detected, at the level error.
@@ -142,8 +156,8 @@ func WriteStalled(error_ string) Record {
 // Message: "defect in the database detected".
 //
 // Field error (string): the details of the defect.
-func BugDetected(error_ string) Record {
-	return Record{event: "bug_detected", level: slog.LevelError, message: "defect in the database detected", fields: []slog.Attr{{Key: "error", Value: slog.StringValue(error_)}}}
+func BugDetected(error_ dberr.Msg) Record {
+	return Record{event: "bug_detected", level: slog.LevelError, message: "defect in the database detected", fields: []slog.Attr{{Key: "error", Value: slog.StringValue(dberr.Msg.String(error_))}}}
 }
 
 // AuditWriteFailed returns a record of the event audit_write_failed, at the level error.
@@ -166,8 +180,8 @@ func AuditWriteFailed() Record {
 // Field method (string).
 //
 // Field error (string): the details of the defect.
-func InternalError(traceID, method, error_ string) Record {
-	return Record{event: "internal_error", level: slog.LevelError, message: "internal error", fields: []slog.Attr{{Key: "trace_id", Value: slog.StringValue(traceID)}, {Key: "method", Value: slog.StringValue(method)}, {Key: "error", Value: slog.StringValue(error_)}}}
+func InternalError(traceID, method, error_ dberr.Msg) Record {
+	return Record{event: "internal_error", level: slog.LevelError, message: "internal error", fields: []slog.Attr{{Key: "trace_id", Value: slog.StringValue(dberr.Msg.String(traceID))}, {Key: "method", Value: slog.StringValue(dberr.Msg.String(method))}, {Key: "error", Value: slog.StringValue(dberr.Msg.String(error_))}}}
 }
 
 // DiskSpaceLow returns a record of the event disk_space_low, at the level warn.
@@ -253,8 +267,8 @@ func BackupRecovered(backupPendingWalBytes uint64) Record {
 // Field database_id (string): the ID of the DB of this server.
 //
 // Field destination_database_id (string): the ID of the DB in the marker file of the destination.
-func BackupDestinationInUse(databaseID, destinationDatabaseID string) Record {
-	return Record{event: "backup_destination_in_use", level: slog.LevelError, message: "backup destination is used by another database", fields: []slog.Attr{{Key: "database_id", Value: slog.StringValue(databaseID)}, {Key: "destination_database_id", Value: slog.StringValue(destinationDatabaseID)}}}
+func BackupDestinationInUse(databaseID, destinationDatabaseID dberr.Msg) Record {
+	return Record{event: "backup_destination_in_use", level: slog.LevelError, message: "backup destination is used by another database", fields: []slog.Attr{{Key: "database_id", Value: slog.StringValue(dberr.Msg.String(databaseID))}, {Key: "destination_database_id", Value: slog.StringValue(dberr.Msg.String(destinationDatabaseID))}}}
 }
 
 // JwksFetchFailing returns a record of the event jwks_fetch_failing, at the level warn.
@@ -264,8 +278,8 @@ func BackupDestinationInUse(databaseID, destinationDatabaseID string) Record {
 // Message: "fetching JWKS is failing".
 //
 // Field token_issuer_name (string).
-func JwksFetchFailing(tokenIssuerName string) Record {
-	return Record{event: "jwks_fetch_failing", level: slog.LevelWarn, message: "fetching JWKS is failing", fields: []slog.Attr{{Key: "token_issuer_name", Value: slog.StringValue(tokenIssuerName)}}}
+func JwksFetchFailing(tokenIssuerName dberr.Msg) Record {
+	return Record{event: "jwks_fetch_failing", level: slog.LevelWarn, message: "fetching JWKS is failing", fields: []slog.Attr{{Key: "token_issuer_name", Value: slog.StringValue(dberr.Msg.String(tokenIssuerName))}}}
 }
 
 // JwksFetchRecovered returns a record of the event jwks_fetch_recovered, at the level info.
@@ -275,8 +289,8 @@ func JwksFetchFailing(tokenIssuerName string) Record {
 // Message: "fetching JWKS recovered".
 //
 // Field token_issuer_name (string).
-func JwksFetchRecovered(tokenIssuerName string) Record {
-	return Record{event: "jwks_fetch_recovered", level: slog.LevelInfo, message: "fetching JWKS recovered", fields: []slog.Attr{{Key: "token_issuer_name", Value: slog.StringValue(tokenIssuerName)}}}
+func JwksFetchRecovered(tokenIssuerName dberr.Msg) Record {
+	return Record{event: "jwks_fetch_recovered", level: slog.LevelInfo, message: "fetching JWKS recovered", fields: []slog.Attr{{Key: "token_issuer_name", Value: slog.StringValue(dberr.Msg.String(tokenIssuerName))}}}
 }
 
 // TlsReloadFailing returns a record of the event tls_reload_failing, at the level warn.
@@ -288,8 +302,8 @@ func JwksFetchRecovered(tokenIssuerName string) Record {
 // Field certificate (string).
 //
 // Field error (string).
-func TlsReloadFailing(certificate, error_ string) Record {
-	return Record{event: "tls_reload_failing", level: slog.LevelWarn, message: "reloading a TLS file is failing", fields: []slog.Attr{{Key: "certificate", Value: slog.StringValue(certificate)}, {Key: "error", Value: slog.StringValue(error_)}}}
+func TlsReloadFailing(certificate, error_ dberr.Msg) Record {
+	return Record{event: "tls_reload_failing", level: slog.LevelWarn, message: "reloading a TLS file is failing", fields: []slog.Attr{{Key: "certificate", Value: slog.StringValue(dberr.Msg.String(certificate))}, {Key: "error", Value: slog.StringValue(dberr.Msg.String(error_))}}}
 }
 
 // TlsReloadRecovered returns a record of the event tls_reload_recovered, at the level info.
@@ -299,8 +313,8 @@ func TlsReloadFailing(certificate, error_ string) Record {
 // Message: "reloading a TLS file recovered".
 //
 // Field certificate (string).
-func TlsReloadRecovered(certificate string) Record {
-	return Record{event: "tls_reload_recovered", level: slog.LevelInfo, message: "reloading a TLS file recovered", fields: []slog.Attr{{Key: "certificate", Value: slog.StringValue(certificate)}}}
+func TlsReloadRecovered(certificate dberr.Msg) Record {
+	return Record{event: "tls_reload_recovered", level: slog.LevelInfo, message: "reloading a TLS file recovered", fields: []slog.Attr{{Key: "certificate", Value: slog.StringValue(dberr.Msg.String(certificate))}}}
 }
 
 // LeaderChanged returns a record of the event leader_changed, at the level info.
@@ -312,8 +326,8 @@ func TlsReloadRecovered(certificate string) Record {
 // Field shard_id (string).
 //
 // Field node_id (string): the new leader.
-func LeaderChanged(shardID, nodeID string) Record {
-	return Record{event: "leader_changed", level: slog.LevelInfo, message: "leader changed", fields: []slog.Attr{{Key: "shard_id", Value: slog.StringValue(shardID)}, {Key: "node_id", Value: slog.StringValue(nodeID)}}}
+func LeaderChanged(shardID, nodeID dberr.Msg) Record {
+	return Record{event: "leader_changed", level: slog.LevelInfo, message: "leader changed", fields: []slog.Attr{{Key: "shard_id", Value: slog.StringValue(dberr.Msg.String(shardID))}, {Key: "node_id", Value: slog.StringValue(dberr.Msg.String(nodeID))}}}
 }
 
 // ShardMoved returns a record of the event shard_moved, at the level info.
@@ -327,8 +341,8 @@ func LeaderChanged(shardID, nodeID string) Record {
 // Field from_node_id (string).
 //
 // Field to_node_id (string).
-func ShardMoved(shardID, fromNodeID, toNodeID string) Record {
-	return Record{event: "shard_moved", level: slog.LevelInfo, message: "shard moved", fields: []slog.Attr{{Key: "shard_id", Value: slog.StringValue(shardID)}, {Key: "from_node_id", Value: slog.StringValue(fromNodeID)}, {Key: "to_node_id", Value: slog.StringValue(toNodeID)}}}
+func ShardMoved(shardID, fromNodeID, toNodeID dberr.Msg) Record {
+	return Record{event: "shard_moved", level: slog.LevelInfo, message: "shard moved", fields: []slog.Attr{{Key: "shard_id", Value: slog.StringValue(dberr.Msg.String(shardID))}, {Key: "from_node_id", Value: slog.StringValue(dberr.Msg.String(fromNodeID))}, {Key: "to_node_id", Value: slog.StringValue(dberr.Msg.String(toNodeID))}}}
 }
 
 // ShardSplit returns a record of the event shard_split, at the level info.
@@ -340,8 +354,8 @@ func ShardMoved(shardID, fromNodeID, toNodeID string) Record {
 // Field shard_id (string).
 //
 // Field epoch (unsigned integer).
-func ShardSplit(shardID string, epoch uint64) Record {
-	return Record{event: "shard_split", level: slog.LevelInfo, message: "shard split", fields: []slog.Attr{{Key: "shard_id", Value: slog.StringValue(shardID)}, {Key: "epoch", Value: slog.Uint64Value(epoch)}}}
+func ShardSplit(shardID dberr.Msg, epoch uint64) Record {
+	return Record{event: "shard_split", level: slog.LevelInfo, message: "shard split", fields: []slog.Attr{{Key: "shard_id", Value: slog.StringValue(dberr.Msg.String(shardID))}, {Key: "epoch", Value: slog.Uint64Value(epoch)}}}
 }
 
 // MemberAdded returns a record of the event member_added, at the level info.
@@ -351,8 +365,8 @@ func ShardSplit(shardID string, epoch uint64) Record {
 // Message: "member added".
 //
 // Field node_id (string).
-func MemberAdded(nodeID string) Record {
-	return Record{event: "member_added", level: slog.LevelInfo, message: "member added", fields: []slog.Attr{{Key: "node_id", Value: slog.StringValue(nodeID)}}}
+func MemberAdded(nodeID dberr.Msg) Record {
+	return Record{event: "member_added", level: slog.LevelInfo, message: "member added", fields: []slog.Attr{{Key: "node_id", Value: slog.StringValue(dberr.Msg.String(nodeID))}}}
 }
 
 // MemberRemoved returns a record of the event member_removed, at the level info.
@@ -362,8 +376,8 @@ func MemberAdded(nodeID string) Record {
 // Message: "member removed".
 //
 // Field node_id (string).
-func MemberRemoved(nodeID string) Record {
-	return Record{event: "member_removed", level: slog.LevelInfo, message: "member removed", fields: []slog.Attr{{Key: "node_id", Value: slog.StringValue(nodeID)}}}
+func MemberRemoved(nodeID dberr.Msg) Record {
+	return Record{event: "member_removed", level: slog.LevelInfo, message: "member removed", fields: []slog.Attr{{Key: "node_id", Value: slog.StringValue(dberr.Msg.String(nodeID))}}}
 }
 
 // NodeUnreachable returns a record of the event node_unreachable, at the level warn.
@@ -373,8 +387,8 @@ func MemberRemoved(nodeID string) Record {
 // Message: "node unreachable".
 //
 // Field node_id (string).
-func NodeUnreachable(nodeID string) Record {
-	return Record{event: "node_unreachable", level: slog.LevelWarn, message: "node unreachable", fields: []slog.Attr{{Key: "node_id", Value: slog.StringValue(nodeID)}}}
+func NodeUnreachable(nodeID dberr.Msg) Record {
+	return Record{event: "node_unreachable", level: slog.LevelWarn, message: "node unreachable", fields: []slog.Attr{{Key: "node_id", Value: slog.StringValue(dberr.Msg.String(nodeID))}}}
 }
 
 // NodeReachable returns a record of the event node_reachable, at the level info.
@@ -384,8 +398,8 @@ func NodeUnreachable(nodeID string) Record {
 // Message: "node reachable".
 //
 // Field node_id (string).
-func NodeReachable(nodeID string) Record {
-	return Record{event: "node_reachable", level: slog.LevelInfo, message: "node reachable", fields: []slog.Attr{{Key: "node_id", Value: slog.StringValue(nodeID)}}}
+func NodeReachable(nodeID dberr.Msg) Record {
+	return Record{event: "node_reachable", level: slog.LevelInfo, message: "node reachable", fields: []slog.Attr{{Key: "node_id", Value: slog.StringValue(dberr.Msg.String(nodeID))}}}
 }
 
 // StateDiverged returns a record of the event state_diverged, at the level error.
@@ -397,8 +411,8 @@ func NodeReachable(nodeID string) Record {
 // Field shard_id (string).
 //
 // Field error (string): the position of the comparison, and the digest that each node reported.
-func StateDiverged(shardID, error_ string) Record {
-	return Record{event: "state_diverged", level: slog.LevelError, message: "state differs between nodes", fields: []slog.Attr{{Key: "shard_id", Value: slog.StringValue(shardID)}, {Key: "error", Value: slog.StringValue(error_)}}}
+func StateDiverged(shardID, error_ dberr.Msg) Record {
+	return Record{event: "state_diverged", level: slog.LevelError, message: "state differs between nodes", fields: []slog.Attr{{Key: "shard_id", Value: slog.StringValue(dberr.Msg.String(shardID))}, {Key: "error", Value: slog.StringValue(dberr.Msg.String(error_))}}}
 }
 
 // UpgradeFinalized returns a record of the event upgrade_finalized, at the level info.
@@ -425,8 +439,8 @@ func UpgradeFinalized(formatVersion, featureLevel uint64) Record {
 // Field kind (string).
 //
 // Field state (string).
-func JobStateChanged(jobID, kind, state string) Record {
-	return Record{event: "job_state_changed", level: slog.LevelInfo, message: "job state changed", fields: []slog.Attr{{Key: "job_id", Value: slog.StringValue(jobID)}, {Key: "kind", Value: slog.StringValue(kind)}, {Key: "state", Value: slog.StringValue(state)}}}
+func JobStateChanged(jobID, kind, state dberr.Msg) Record {
+	return Record{event: "job_state_changed", level: slog.LevelInfo, message: "job state changed", fields: []slog.Attr{{Key: "job_id", Value: slog.StringValue(dberr.Msg.String(jobID))}, {Key: "kind", Value: slog.StringValue(dberr.Msg.String(kind))}, {Key: "state", Value: slog.StringValue(dberr.Msg.String(state))}}}
 }
 
 // JobFailed returns a record of the event job_failed, at the level warn.
@@ -438,8 +452,8 @@ func JobStateChanged(jobID, kind, state string) Record {
 // Field job_id (string).
 //
 // Field kind (string).
-func JobFailed(jobID, kind string) Record {
-	return Record{event: "job_failed", level: slog.LevelWarn, message: "job failed", fields: []slog.Attr{{Key: "job_id", Value: slog.StringValue(jobID)}, {Key: "kind", Value: slog.StringValue(kind)}}}
+func JobFailed(jobID, kind dberr.Msg) Record {
+	return Record{event: "job_failed", level: slog.LevelWarn, message: "job failed", fields: []slog.Attr{{Key: "job_id", Value: slog.StringValue(dberr.Msg.String(jobID))}, {Key: "kind", Value: slog.StringValue(dberr.Msg.String(kind))}}}
 }
 
 // OutboxEventDiscarded returns a record of the event outbox_event_discarded, at the level warn.
@@ -457,8 +471,8 @@ func JobFailed(jobID, kind string) Record {
 // Field target_name (string).
 //
 // Field cause (string): `target_dropped`.
-func OutboxEventDiscarded(shardID, targetType, targetSchema, targetName, cause string) Record {
-	return Record{event: "outbox_event_discarded", level: slog.LevelWarn, message: "outbox events discarded", fields: []slog.Attr{{Key: "shard_id", Value: slog.StringValue(shardID)}, {Key: "target_type", Value: slog.StringValue(targetType)}, {Key: "target_schema", Value: slog.StringValue(targetSchema)}, {Key: "target_name", Value: slog.StringValue(targetName)}, {Key: "cause", Value: slog.StringValue(cause)}}}
+func OutboxEventDiscarded(shardID, targetType, targetSchema, targetName, cause dberr.Msg) Record {
+	return Record{event: "outbox_event_discarded", level: slog.LevelWarn, message: "outbox events discarded", fields: []slog.Attr{{Key: "shard_id", Value: slog.StringValue(dberr.Msg.String(shardID))}, {Key: "target_type", Value: slog.StringValue(dberr.Msg.String(targetType))}, {Key: "target_schema", Value: slog.StringValue(dberr.Msg.String(targetSchema))}, {Key: "target_name", Value: slog.StringValue(dberr.Msg.String(targetName))}, {Key: "cause", Value: slog.StringValue(dberr.Msg.String(cause))}}}
 }
 
 // Audit returns a record of the event audit, at the level info.
@@ -478,19 +492,19 @@ func OutboxEventDiscarded(shardID, targetType, targetSchema, targetName, cause s
 // Field subject (string): the value of `sub` of the JWT; the line does not have it when the request does not use a JWT. A nil value leaves the field out of the line.
 //
 // Field trace_id (string): the trace ID of the request.
-func Audit(statement string, roleNames []string, tokenName, tokenIssuerName, subject *string, traceID string) Record {
+func Audit(statement dberr.Msg, roleNames []dberr.Msg, tokenName, tokenIssuerName, subject *dberr.Msg, traceID dberr.Msg) Record {
 	r := Record{event: "audit", level: slog.LevelInfo, message: "statement audited"}
-	r.fields = append(r.fields, slog.Attr{Key: "statement", Value: slog.StringValue(statement)})
-	r.fields = append(r.fields, slog.Attr{Key: "role_names", Value: slog.AnyValue(slices.Clone(roleNames))})
+	r.fields = append(r.fields, slog.Attr{Key: "statement", Value: slog.StringValue(dberr.Msg.String(statement))})
+	r.fields = append(r.fields, slog.Attr{Key: "role_names", Value: slog.AnyValue(msgStrings(roleNames))})
 	if tokenName != nil {
-		r.fields = append(r.fields, slog.Attr{Key: "token_name", Value: slog.StringValue(*tokenName)})
+		r.fields = append(r.fields, slog.Attr{Key: "token_name", Value: slog.StringValue(dberr.Msg.String(*tokenName))})
 	}
 	if tokenIssuerName != nil {
-		r.fields = append(r.fields, slog.Attr{Key: "token_issuer_name", Value: slog.StringValue(*tokenIssuerName)})
+		r.fields = append(r.fields, slog.Attr{Key: "token_issuer_name", Value: slog.StringValue(dberr.Msg.String(*tokenIssuerName))})
 	}
 	if subject != nil {
-		r.fields = append(r.fields, slog.Attr{Key: "subject", Value: slog.StringValue(*subject)})
+		r.fields = append(r.fields, slog.Attr{Key: "subject", Value: slog.StringValue(dberr.Msg.String(*subject))})
 	}
-	r.fields = append(r.fields, slog.Attr{Key: "trace_id", Value: slog.StringValue(traceID)})
+	r.fields = append(r.fields, slog.Attr{Key: "trace_id", Value: slog.StringValue(dberr.Msg.String(traceID))})
 	return r
 }

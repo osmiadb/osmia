@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -182,7 +183,7 @@ func checkChangedEngine(c engineChange, stop check.Stop, h []history.Event, life
 	}
 	if stop.Stopped {
 		for _, l := range stop.Lines {
-			if l.Event == events.DataCorrupted("").Event() && !strings.Contains(l.Text, c.name) {
+			if l.Event == events.DataCorrupted(dberr.Msg{}).Event() && !strings.Contains(l.Text, c.name) {
 				return se6("after a change of a bit of the committed file %s, the server stopped with data_corrupted at another place: %s", c.name, l.Text), nil
 			}
 		}
@@ -392,7 +393,7 @@ func planServerStepWrite(s Seed, step string) []serverLife {
 		f.Op, f.After = DiskSync, r.IntN(2)
 	}
 	return []serverLife{
-		{load: true, small: true, disk: []DiskFault{f}, want: events.WriteFailed("").Event()},
+		{load: true, small: true, disk: []DiskFault{f}, want: events.WriteFailed(dberr.Msg{}).Event()},
 		{small: true},
 	}
 }
@@ -431,7 +432,7 @@ func planServerEngineRead(s Seed) []serverLife {
 	r := s.Rand(StreamFaults)
 	return []serverLife{
 		{load: true, small: true},
-		{small: true, disk: []DiskFault{{Op: DiskRead, File: ".data", After: r.IntN(3), Errno: syscall.EIO}}, want: events.DataCorrupted("").Event()},
+		{small: true, disk: []DiskFault{{Op: DiskRead, File: ".data", After: r.IntN(3), Errno: syscall.EIO}}, want: events.DataCorrupted(dberr.Msg{}).Event()},
 		{small: true},
 	}
 }

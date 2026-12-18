@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/gen/defs/serverexitcodes"
 )
@@ -75,10 +76,10 @@ func ParseLogLines(out []byte) ([]LogLine, error) {
 // SIGTERM asks for.
 var (
 	StopEvents = map[string]bool{
-		events.DataCorrupted("").Event():  true,
-		events.WriteFailed("").Event():    true,
-		events.BugDetected("").Event():    true,
-		events.AuditWriteFailed().Event(): true,
+		events.DataCorrupted(dberr.Msg{}).Event(): true,
+		events.WriteFailed(dberr.Msg{}).Event():   true,
+		events.BugDetected(dberr.Msg{}).Event():   true,
+		events.AuditWriteFailed().Event():         true,
 	}
 	asked = []string{events.ServerStopping().Event(), events.ServerStopped().Event()}
 )
@@ -158,7 +159,7 @@ func engineStop(s Stop) (invariant, text string) {
 		return m[1], s.Cause
 	}
 	for _, l := range s.Lines {
-		if l.Event != events.BugDetected("").Event() {
+		if l.Event != events.BugDetected(dberr.Msg{}).Event() {
 			continue
 		}
 		if m := engineInvariant.FindStringSubmatch(l.Text); m != nil {

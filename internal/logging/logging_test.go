@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 )
 
@@ -75,7 +76,7 @@ func decodeLines(t *testing.T, b []byte) []map[string]any {
 func TestAuditLineIgnoresTheLevelAndHasTheCategory(t *testing.T) {
 	var b bytes.Buffer
 	l := New(&b, slog.LevelError)
-	l.Log(t.Context(), events.Audit("CREATE ROLE r", []string{"admin"}, nil, nil, nil, "0af7651916cd43dd8448eb211c80319c"))
+	l.Log(t.Context(), events.Audit(dberr.Sprintf("CREATE ROLE r"), []dberr.Msg{dberr.Sprintf("admin")}, nil, nil, nil, dberr.Sprintf("0af7651916cd43dd8448eb211c80319c")))
 	l.Log(t.Context(), events.ServerStopping())
 	lines := decodeLines(t, b.Bytes())
 	if len(lines) != 1 {
@@ -109,7 +110,7 @@ func TestAFailedAuditLineStopsTheProcess(t *testing.T) {
 	l := New(&w, slog.LevelInfo)
 	code := -1
 	l.exit = func(c int) { code = c }
-	l.Log(t.Context(), events.Audit("CREATE ROLE r", nil, nil, nil, nil, "0af7651916cd43dd8448eb211c80319c"))
+	l.Log(t.Context(), events.Audit(dberr.Sprintf("CREATE ROLE r"), nil, nil, nil, nil, dberr.Sprintf("0af7651916cd43dd8448eb211c80319c")))
 	if code != 1 {
 		t.Errorf("exit code = %d, want 1", code)
 	}
@@ -127,7 +128,7 @@ func TestLineGetsTheTraceIDOfTheContext(t *testing.T) {
 	l := New(&b, slog.LevelDebug)
 	ctx := WithTraceID(t.Context(), "0af7651916cd43dd8448eb211c80319c")
 	l.Debug(ctx, "detail")
-	l.Log(ctx, events.InternalError("4bf92f3577b34da6a3ce929d0e0e4736", "GetServerInfo", "defect"))
+	l.Log(ctx, events.InternalError(dberr.Sprintf("4bf92f3577b34da6a3ce929d0e0e4736"), dberr.Sprintf("GetServerInfo"), dberr.Sprintf("defect")))
 	lines := decodeLines(t, b.Bytes())
 	if lines[0]["trace_id"] != "0af7651916cd43dd8448eb211c80319c" {
 		t.Errorf("debug line = %v, want the trace ID of the context", lines[0])
@@ -153,13 +154,13 @@ func TestNoLineFollowsTheLastLine(t *testing.T) {
 	var b bytes.Buffer
 	l := New(&b, slog.LevelDebug)
 	l.exit = func(code int) { t.Errorf("exit(%d) after the last line", code) }
-	if !l.LogLast(t.Context(), events.DataCorrupted("read a block: checksum")) {
+	if !l.LogLast(t.Context(), events.DataCorrupted(dberr.Sprintf("read a block: checksum"))) {
 		t.Fatal("LogLast did not write the last line")
 	}
-	l.Log(t.Context(), events.ServerStarted("0.0.0", "127.0.0.1:1", nil))
+	l.Log(t.Context(), events.ServerStarted(dberr.Sprintf("0.0.0"), dberr.Sprintf("127.0.0.1:1"), nil))
 	l.Debug(t.Context(), "detail")
-	l.Log(t.Context(), events.Audit("CREATE ROLE r", nil, nil, nil, nil, "0af7651916cd43dd8448eb211c80319c"))
-	if l.LogLast(t.Context(), events.WriteFailed("sync")) {
+	l.Log(t.Context(), events.Audit(dberr.Sprintf("CREATE ROLE r"), nil, nil, nil, nil, dberr.Sprintf("0af7651916cd43dd8448eb211c80319c")))
+	if l.LogLast(t.Context(), events.WriteFailed(dberr.Sprintf("sync"))) {
 		t.Error("a second LogLast wrote a line")
 	}
 	lines := decodeLines(t, b.Bytes())
@@ -182,7 +183,7 @@ func TestNoLineFollowsAFailedAuditLine(t *testing.T) {
 		codes = append(codes, c)
 		l.Log(t.Context(), events.ServerStopping())
 	}
-	l.Log(t.Context(), events.Audit("CREATE ROLE r", nil, nil, nil, nil, "0af7651916cd43dd8448eb211c80319c"))
+	l.Log(t.Context(), events.Audit(dberr.Sprintf("CREATE ROLE r"), nil, nil, nil, nil, dberr.Sprintf("0af7651916cd43dd8448eb211c80319c")))
 	lines := decodeLines(t, w.b.Bytes())
 	if len(lines) != 1 || lines[0]["event"] != "audit_write_failed" {
 		t.Errorf("lines = %v, want only the line of audit_write_failed", lines)

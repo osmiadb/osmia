@@ -23,6 +23,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/check"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -232,7 +233,7 @@ type startedWriter struct {
 }
 
 func (s startedWriter) Write(p []byte) (int, error) {
-	if !served.Load() && bytes.Contains(p, []byte(`"event":"`+events.ServerStarted("", "", nil).Event()+`"`)) {
+	if !served.Load() && bytes.Contains(p, []byte(`"event":"`+events.ServerStarted(dberr.Msg{}, dberr.Msg{}, nil).Event()+`"`)) {
 		served.Store(true)
 	}
 	n, err := s.w.Write(p)
@@ -365,7 +366,7 @@ func serverDisk(spec serverSpec, dataDir string, hold <-chan struct{}) (_ vfs.FS
 // because of err, and returns the exit code for it.
 func startupFailed(ctx context.Context, logger *logging.Logger, err error) serverexitcodes.Item {
 	//msgcheck:allow the error of the start names settings and their values, paths, and addresses, as in the osmia binary
-	logger.Log(ctx, events.StartupFailed(err.Error()))
+	logger.Log(ctx, events.StartupFailed(dberr.Sprintf("%s", err.Error())))
 	return serverexitcodes.Code3
 }
 
@@ -606,7 +607,7 @@ func (s *startedLines) Write(b []byte) (int, error) {
 			Event   string `json:"event"`
 			Address string `json:"address"`
 		}
-		if json.Unmarshal(line, &l) == nil && l.Event == events.ServerStarted("", "", nil).Event() && l.Address != "" {
+		if json.Unmarshal(line, &l) == nil && l.Event == events.ServerStarted(dberr.Msg{}, dberr.Msg{}, nil).Event() && l.Address != "" {
 			s.addr = l.Address
 			s.once.Do(func() { close(s.ready) })
 			break

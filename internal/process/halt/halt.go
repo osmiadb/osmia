@@ -181,11 +181,11 @@ func (e *Error) Unwrap() error { return e.err }
 // defect in the DB. The line has the detail of err in the field error.
 func Record(err error) events.Record {
 	//msgcheck:allow Detail returns only the text of a typed error whose construction msgcheck checks, or the types of the errors of the chain
-	return record(err, Detail(err))
+	return record(err, dberr.Sprintf("%s", Detail(err)))
 }
 
 // record returns the line of the case of err with the detail d.
-func record(err error, d string) events.Record {
+func record(err error, d dberr.Msg) events.Record {
 	switch {
 	case corrupted(err):
 		return events.DataCorrupted(d)

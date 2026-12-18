@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -157,7 +158,7 @@ func TestColumnarChangedBitOfAFileStopsTheServer(t *testing.T) {
 	if res.Scenes[SceneCpartByteChanged] != 1 {
 		t.Fatalf("the run changed %d bits of .cpart files, want 1", res.Scenes[SceneCpartByteChanged])
 	}
-	if !res.Stop.Stopped || res.Stop.Want != events.DataCorrupted("").Event() {
+	if !res.Stop.Stopped || res.Stop.Want != events.DataCorrupted(dberr.Msg{}).Event() {
 		t.Fatalf("the server ended the life with the changed bit with %+v, want a stop with data_corrupted", res.Stop)
 	}
 }

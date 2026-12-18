@@ -362,6 +362,9 @@ func run(pass *analysis.Pass) (any, error) {
 		case *ast.GoStmt:
 			startsGoroutine(n.Pos(), "the state machine starts no goroutine, because the order in which goroutines run changes from run to run", "a go statement")
 		case *ast.SelectStmt:
+			if !forbidAllow && isProbe(n) {
+				break
+			}
 			checkAndRecord(n.Pos(), "the state machine has no select, because select picks among the ready cases at random", true)
 		case *ast.RangeStmt:
 			if t := pass.TypesInfo.TypeOf(n.X); t != nil && isMap(t) {
@@ -667,6 +670,21 @@ func run(pass *analysis.Pass) (any, error) {
 
 	reportUnused(pass, allowed, forbidAllow, leaderRand)
 	return nil, nil
+}
+
+// isProbe reports whether s is a select of one channel case and a default.
+// It has no choice to make and does not block, so its result is the same in
+// every run that reaches it with the same state of the channel.
+func isProbe(s *ast.SelectStmt) bool {
+	channels, def := 0, false
+	for _, c := range s.Body.List {
+		if c.(*ast.CommClause).Comm != nil {
+			channels++
+		} else {
+			def = true
+		}
+	}
+	return channels == 1 && def
 }
 
 // reportUnused reports each allowance that no finding used.

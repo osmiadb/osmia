@@ -946,7 +946,6 @@ func (a *Adjudicator) Alone(ctx context.Context) (*Alone, error) {
 		return &Alone{a: a, lsn: lsn}, nil
 	}
 	applied := a.waitApplied(lsn)
-	//detcheck:allow a run alone reads whether the shard applied the entries before it, without a wait
 	select {
 	case <-applied:
 		return &Alone{a: a, lsn: lsn}, nil
@@ -1825,7 +1824,6 @@ func (q *tenantRefQueue) wake() {
 
 // closed reports whether the channel c is closed.
 func closed(c <-chan struct{}) bool {
-	//detcheck:allow a select of one case and a default has no choice to make
 	select {
 	case <-c:
 		return true

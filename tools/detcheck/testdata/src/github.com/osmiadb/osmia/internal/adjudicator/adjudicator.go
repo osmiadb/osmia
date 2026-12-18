@@ -9,11 +9,11 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func allowedLeaderOps(ch chan struct{}) {
+func allowedLeaderOps(ch, done chan struct{}) {
 	//detcheck:allow serializes callers entering the adjudicator
 	select {
 	case <-ch:
-	default:
+	case <-done:
 	}
 	var b [8]byte
 	//detcheck:allow leader UUIDv7 and token randomness
@@ -31,4 +31,35 @@ func forbiddenLeaderOps(m map[string]int, msg proto.Message, sm *sync.Map, rv re
 	_, _ = proto.Marshal(msg)                      // want `calls no proto.Marshal`
 	sm.Range(func(any, any) bool { return true })  // want `calls no sync.Map.Range`
 	_ = rv.MapRange()                              // want `calls no reflect.Value.MapRange`
+}
+
+func probe(ch chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+func staleProbeAllowance(ch chan struct{}) {
+	//detcheck:allow a probe needs no allowance // want `allows nothing here`
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func twoCases(ch, done chan struct{}) { // want twoCases:"has no select"
+	select { // want `has no select`
+	case <-ch:
+	case <-done:
+	default:
+	}
+}
+
+func blocks(ch chan struct{}) { // want blocks:"has no select"
+	select { // want `has no select`
+	case <-ch:
+	}
 }

@@ -49,7 +49,6 @@ func (e *Executor) disarmLocked() {
 
 // signalTimer wakes the goroutine of the timers. It does not wait.
 func (e *Executor) signalTimer() {
-	//detcheck:allow non-blocking wake of the goroutine of the timers
 	select {
 	case e.rearm <- struct{}{}:
 	default:

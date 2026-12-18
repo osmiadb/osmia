@@ -265,7 +265,6 @@ func Open(fsys vfs.FS, dir string, o Options) (*EngineStore, error) {
 
 // signal puts a value in c, unless it holds one. It does not wait.
 func signal(c chan struct{}) {
-	//detcheck:allow non-blocking wakeup signal to the stage of the flushes
 	select {
 	case c <- struct{}{}:
 	default:
@@ -298,7 +297,6 @@ func (s *EngineStore) Broken() error {
 
 // isBroken reports whether the storage engine broke.
 func (s *EngineStore) isBroken() bool {
-	//detcheck:allow non-blocking check for closed broken channel
 	select {
 	case <-s.broken:
 		return true

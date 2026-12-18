@@ -1,0 +1,61 @@
+package ids_test
+
+import (
+	"math"
+	"testing"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/format/ids"
+)
+
+func TestEpochMicrosCutsTowardThePastAndRoundTrips(t *testing.T) {
+	cases := []struct {
+		t    time.Time
+		want ids.EpochMicros
+	}{
+		{time.Unix(0, 0), 0},
+		{time.Unix(1, 999), 1_000_000},
+		{time.Unix(1, 1999), 1_000_001},
+		{time.Unix(-1, 999_999_999), -1},
+		{time.Unix(-1, 1), -1_000_000},
+		{time.Date(2026, 12, 18, 1, 2, 3, 4000, time.FixedZone("x", 9*3600)), ids.EpochMicros(time.Date(2026, 12, 17, 16, 2, 3, 4000, time.UTC).UnixMicro())},
+	}
+	for _, c := range cases {
+		got := ids.EpochMicrosOf(c.t)
+		if got != c.want {
+			t.Errorf("EpochMicrosOf(%v) = %d; want %d", c.t, got, c.want)
+		}
+		back := got.Time()
+		if back.Location() != time.UTC || ids.EpochMicrosOf(back) != got || back.After(c.t) || c.t.Sub(back) >= time.Microsecond {
+			t.Errorf("EpochMicros(%d).Time() = %v; want the time of %v cut to microseconds, in UTC", got, back, c.t)
+		}
+	}
+}
+
+func TestDurationMicrosCutsTowardZeroAndKeepsTheRange(t *testing.T) {
+	for _, c := range []struct {
+		d    time.Duration
+		want ids.DurationMicros
+	}{
+		{0, 0},
+		{1999 * time.Nanosecond, 1},
+		{-1999 * time.Nanosecond, -1},
+		{time.Hour, 3_600_000_000},
+		{math.MaxInt64, math.MaxInt64 / 1000},
+		{math.MinInt64, math.MinInt64 / 1000},
+	} {
+		got := ids.DurationMicrosOf(c.d)
+		if got != c.want {
+			t.Errorf("DurationMicrosOf(%v) = %d; want %d", c.d, got, c.want)
+		}
+		back, ok := got.Duration()
+		if !ok || ids.DurationMicrosOf(back) != got {
+			t.Errorf("DurationMicros(%d).Duration() = %v, %t; want a Duration of %d microseconds", got, back, ok, got)
+		}
+	}
+	for _, m := range []ids.DurationMicros{math.MaxInt64/1000 + 1, math.MinInt64/1000 - 1, math.MaxInt64, math.MinInt64} {
+		if d, ok := m.Duration(); ok {
+			t.Errorf("DurationMicros(%d).Duration() = %v, true; want false outside the range of a Duration", m, d)
+		}
+	}
+}

@@ -82,7 +82,7 @@ func TestResidualCandidateTopKGrowsItsSelections(t *testing.T) {
 		// b orders the rows in the reverse of their ids.
 		changes = append(changes, Change{New: encoded(t, tbl, []types.Value{types.Int64Value(id), types.Int64Value(1), types.Int64Value(n - id)}), N: int(id)})
 		if len(changes) == 5000 || id == n-1 {
-			if err := ApplyBitmap(m, statement(t), &tbl, "VALUES", changes...); err != nil {
+			if err := Apply(m, statement(t), &tbl, "VALUES", changes...); err != nil {
 				t.Fatal(err)
 			}
 			changes = changes[:0]

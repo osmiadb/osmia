@@ -8,9 +8,9 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
-	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -62,7 +62,7 @@ type countedView struct {
 	open int
 }
 
-func (v *countedView) Cursor() (txn.Cursor, error) {
+func (v *countedView) Cursor() (cursor.RangeCursor, error) {
 	v.s.mu.Lock()
 	defer v.s.mu.Unlock()
 	if v.s.fail != nil {
@@ -74,7 +74,7 @@ func (v *countedView) Cursor() (txn.Cursor, error) {
 	}
 	v.s.opened++
 	v.open++
-	return &countedCursor{Cursor: c, v: v}, nil
+	return &countedCursor{RangeCursor: c, v: v}, nil
 }
 
 func (v *countedView) Close() error {
@@ -86,7 +86,7 @@ func (v *countedView) Close() error {
 
 // countedCursor is a cursor of a countedView.
 type countedCursor struct {
-	txn.Cursor
+	cursor.RangeCursor
 	v *countedView
 }
 
@@ -94,14 +94,14 @@ func (c *countedCursor) Scan(lower, upper []byte, fn func(key, value []byte) err
 	c.v.s.mu.Lock()
 	c.v.s.scans++
 	c.v.s.mu.Unlock()
-	return c.Cursor.Scan(lower, upper, fn)
+	return c.RangeCursor.Scan(lower, upper, fn)
 }
 
 func (c *countedCursor) ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error {
 	c.v.s.mu.Lock()
 	c.v.s.scans++
 	c.v.s.mu.Unlock()
-	return c.Cursor.ScanReverse(lower, upper, fn)
+	return c.RangeCursor.ScanReverse(lower, upper, fn)
 }
 
 func (c *countedCursor) Close() error {
@@ -110,7 +110,7 @@ func (c *countedCursor) Close() error {
 	c.v.open--
 	failClose := c.v.s.failClose
 	c.v.s.mu.Unlock()
-	return errors.Join(c.Cursor.Close(), failClose)
+	return errors.Join(c.RangeCursor.Close(), failClose)
 }
 
 // A statement reads the rows of each scan and of each path through one

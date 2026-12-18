@@ -55,9 +55,7 @@ func FuzzDecodeKeyspaceKeys(f *testing.F) {
 	// Valid seeds across all key kinds.
 	addErr(0, func() ([]byte, error) { return keyspace.TableRowKey(1, noTenant, []keyspace.Value{keyspace.Int64(-5)}) })
 	addErr(1, func() ([]byte, error) { return keyspace.TableRowKey(2, tenant, []keyspace.Value{keyspace.Int64(42)}) })
-	addErr(0, func() ([]byte, error) {
-		return keyspace.IndexEntryKey(1, 2, noTenant, []keyspace.EntryValue{keyspace.EntryOf(keyspace.Int64(7), false), keyspace.EntryNull(false)}, []keyspace.Value{keyspace.Int64(9)})
-	})
+	addErr(0, func() ([]byte, error) { return keyspace.IndexEntryPrefix(1, 2, noTenant) })
 	addErr(0x09, func() ([]byte, error) {
 		return keyspace.UniqueEntryKey(1, 2, tenant, []keyspace.EntryValue{keyspace.EntryOf(keyspace.Int64(7), true), keyspace.EntryOf(keyspace.Int64(8), false)}, []keyspace.Value{keyspace.Int64(9)})
 	})
@@ -359,7 +357,7 @@ func fuzzAllKeyspaceKeyDecoders(t *testing.T, data []byte, tenantType uint64, ki
 		}
 	}
 
-	// Row, index, unique, and bitmap key decoders.
+	// Row, unique, and bitmap key decoders.
 	{
 		var tid uint64
 		var tn keyspace.Tenant
@@ -368,17 +366,6 @@ func fuzzAllKeyspaceKeyDecoders(t *testing.T, data []byte, tenantType uint64, ki
 		fuzzcheck.Alloc(t, n, func() { tid, tn, vals, err = keyspace.DecodeTableRowKey(data, tenantType, pk) })
 		if err == nil {
 			checkCanonicalKey(t, "table_row key", data, func() ([]byte, error) { return keyspace.TableRowKey(tid, tn, vals) })
-		}
-	}
-	{
-		var tid, iid uint64
-		var tn keyspace.Tenant
-		var vals []keyspace.EntryValue
-		var pkv []keyspace.Value
-		var err error
-		fuzzcheck.Alloc(t, n, func() { tid, iid, tn, vals, pkv, err = keyspace.DecodeIndexEntryKey(data, tenantType, cols, pk) })
-		if err == nil {
-			checkCanonicalKey(t, "index_entry key", data, func() ([]byte, error) { return keyspace.IndexEntryKey(tid, iid, tn, vals, pkv) })
 		}
 	}
 	{

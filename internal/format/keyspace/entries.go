@@ -160,49 +160,11 @@ func decodeEntry(rest []byte, kind keys.Kind, columns []EntryColumn, pk []ValueK
 	return values, pkValues, nil
 }
 
-// IndexEntryKey returns the key of the entry of the index indexID of the
-// table tableID for tenant, with the values values of the columns of the
-// index, in the order of its key, and the values pk of the primary key of
-// the row. It fails when a value has no kind, and when the tenant ID has
-// the byte that ends a tenant ID in a key.
-func IndexEntryKey(tableID, indexID uint64, tenant Tenant, values []EntryValue, pk []Value) ([]byte, error) {
-	prefix, err := IndexEntryPrefix(tableID, indexID, tenant)
-	if err != nil {
-		return nil, err
-	}
-	return entryKey(prefix, keys.IndexEntry, values, pk)
-}
-
-// IndexEntryValuesSpan returns the range of the keys of the entries of the
-// index indexID of the table tableID for tenant whose first len(values)
-// columns have the values values. With no value, it is the range of every
-// entry of the tenant. It fails as IndexEntryKey does.
-func IndexEntryValuesSpan(tableID, indexID uint64, tenant Tenant, values []EntryValue) (Span, error) {
-	key, err := IndexEntryKey(tableID, indexID, tenant, values, nil)
-	if err != nil {
-		return Span{}, err
-	}
-	return prefixSpan(key), nil
-}
-
-// DecodeIndexEntryKey reads a key of an entry of an index: the table ID,
-// the index ID, the tenant ID when tenantTypeID is not 0, a value for each of
-// columns, and the values of the primary key, one for each kind of pk. It
-// fails when the key does not have these parts, or has bytes after them.
-func DecodeIndexEntryKey(key []byte, tenantTypeID uint64, columns []EntryColumn, pk []ValueKind) (tableID, indexID uint64, tenant Tenant, values []EntryValue, pkValues []Value, err error) {
-	tableID, indexID, tenant, rest, err := DecodeIndexEntryPrefix(key, tenantTypeID)
-	if err != nil {
-		return 0, 0, Tenant{}, nil, nil, err
-	}
-	if values, pkValues, err = decodeEntry(rest, keys.IndexEntry, columns, pk); err != nil {
-		return 0, 0, Tenant{}, nil, nil, err
-	}
-	return tableID, indexID, tenant, values, pkValues, nil
-}
-
 // UniqueEntryKey returns the key of the entry of the unique constraint
-// constraintID of the table tableID for tenant, as IndexEntryKey does for
-// an index.
+// constraintID of the table tableID for tenant, with the values values of
+// the columns of the constraint, in the order of its key, and the values pk
+// of the primary key of the row. It fails when a value has no kind, and when
+// the tenant ID has the byte that ends a tenant ID in a key.
 func UniqueEntryKey(tableID, constraintID uint64, tenant Tenant, values []EntryValue, pk []Value) ([]byte, error) {
 	prefix, err := UniqueEntryPrefix(tableID, constraintID, tenant)
 	if err != nil {
@@ -213,8 +175,8 @@ func UniqueEntryKey(tableID, constraintID uint64, tenant Tenant, values []EntryV
 
 // UniqueEntryValuesSpan returns the range of the keys of the entries of the
 // unique constraint constraintID of the table tableID for tenant whose
-// first len(values) columns have the values values, as IndexEntryValuesSpan
-// does for an index.
+// first len(values) columns have the values values. With no value, it is
+// the range of every entry of the tenant. It fails as UniqueEntryKey does.
 func UniqueEntryValuesSpan(tableID, constraintID uint64, tenant Tenant, values []EntryValue) (Span, error) {
 	key, err := UniqueEntryKey(tableID, constraintID, tenant, values, nil)
 	if err != nil {
@@ -223,8 +185,11 @@ func UniqueEntryValuesSpan(tableID, constraintID uint64, tenant Tenant, values [
 	return prefixSpan(key), nil
 }
 
-// DecodeUniqueEntryKey reads a key of an entry of a unique constraint, as
-// DecodeIndexEntryKey does for an index.
+// DecodeUniqueEntryKey reads a key of an entry of a unique constraint: the
+// table ID, the constraint ID, the tenant ID when tenantTypeID is not 0, a
+// value for each of columns, and the values of the primary key, one for each
+// kind of pk. It fails when the key does not have these parts, or has bytes
+// after them.
 func DecodeUniqueEntryKey(key []byte, tenantTypeID uint64, columns []EntryColumn, pk []ValueKind) (tableID, constraintID uint64, tenant Tenant, values []EntryValue, pkValues []Value, err error) {
 	tableID, constraintID, tenant, rest, err := DecodeUniqueEntryPrefix(key, tenantTypeID)
 	if err != nil {

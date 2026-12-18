@@ -3,7 +3,6 @@ package cli
 import (
 	"encoding/hex"
 	"encoding/json/jsontext"
-	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -16,11 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/cast"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/jsonvalue"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/numeric"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/uuidvalue"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/wirevalue"
 )
 
 // resultWriter writes the results of the statements to the standard output,
@@ -73,161 +68,13 @@ func rowValues(cols []column, values []*osmiav1.Value) ([]types.Value, error) {
 	}
 	out := make([]types.Value, len(cols))
 	for i, c := range cols {
-		v, err := valueOf(values[i], c.typ)
+		v, err := wirevalue.DecodeTyped(values[i], c.typ)
 		if err != nil {
 			return nil, fmt.Errorf("the value of the column %d of a row is not of its type %s: %w", i+1, c.typ, err)
 		}
 		out[i] = v
 	}
 	return out, nil
-}
-
-// valueOf returns v as a value of the type t. It fails when v is not a value
-// of t.
-func valueOf(v *osmiav1.Value, t types.Type) (types.Value, error) {
-	if _, null := v.GetKind().(*osmiav1.Value_Null); null {
-		return types.Null(), nil
-	}
-	switch k := v.GetKind().(type) {
-	case *osmiav1.Value_BoolValue:
-		if err := ofKind(types.Bool, t); err != nil {
-			return types.Value{}, err
-		}
-		return types.BoolValue(k.BoolValue), nil
-	case *osmiav1.Value_Int64Value:
-		if err := ofKind(types.Int64, t); err != nil {
-			return types.Value{}, err
-		}
-		return types.Int64Value(k.Int64Value), nil
-	case *osmiav1.Value_Uint64Value:
-		if err := ofKind(types.Uint64, t); err != nil {
-			return types.Value{}, err
-		}
-		return types.Uint64Value(k.Uint64Value), nil
-	case *osmiav1.Value_Float64Value:
-		if err := ofKind(types.Float64, t); err != nil {
-			return types.Value{}, err
-		}
-		f, err := numeric.Float64(k.Float64Value)
-		if err != nil {
-			return types.Value{}, err
-		}
-		return types.Float64Value(f), nil
-	case *osmiav1.Value_DecimalValue:
-		if err := ofKind(types.Decimal, t); err != nil {
-			return types.Value{}, err
-		}
-		d, err := decimal.Parse(k.DecimalValue)
-		if err != nil {
-			return types.Value{}, err
-		}
-		if vt := t.ValueType(); vt.Kind() == types.Decimal && !d.FitsIn(vt.Precision(), vt.Scale()) {
-			return types.Value{}, errors.New("the DECIMAL does not fit its type")
-		}
-		return types.DecimalValue(d), nil
-	case *osmiav1.Value_StringValue:
-		if err := ofKind(types.String, t); err != nil {
-			return types.Value{}, err
-		}
-		return types.StringValue(k.StringValue), nil
-	case *osmiav1.Value_BytesValue:
-		if err := ofKind(types.Bytes, t); err != nil {
-			return types.Value{}, err
-		}
-		return types.BytesValue(string(k.BytesValue)), nil
-	case *osmiav1.Value_UuidValue:
-		if err := ofKind(types.UUID, t); err != nil {
-			return types.Value{}, err
-		}
-		u, err := uuidvalue.Parse(k.UuidValue)
-		if err != nil {
-			return types.Value{}, err
-		}
-		return types.UUIDValue(u), nil
-	case *osmiav1.Value_TimestampValue:
-		if err := ofKind(types.Timestamp, t); err != nil {
-			return types.Value{}, err
-		}
-		ts, err := timeval.TimestampFromUnix(k.TimestampValue.GetSeconds(), k.TimestampValue.GetNanos())
-		if err != nil {
-			return types.Value{}, err
-		}
-		return types.TimestampValue(ts), nil
-	case *osmiav1.Value_DateValue:
-		if err := ofKind(types.Date, t); err != nil {
-			return types.Value{}, err
-		}
-		d, err := timeval.DateFromCivil(int64(k.DateValue.GetYear()), int64(k.DateValue.GetMonth()), int64(k.DateValue.GetDay()))
-		if err != nil {
-			return types.Value{}, err
-		}
-		return types.DateValue(d), nil
-	case *osmiav1.Value_IntervalValue:
-		if err := ofKind(types.Interval, t); err != nil {
-			return types.Value{}, err
-		}
-		iv, ok := interval(k.IntervalValue.GetSeconds(), k.IntervalValue.GetNanos())
-		if !ok {
-			return types.Value{}, errors.New("the INTERVAL is not whole microseconds inside the range of INTERVAL")
-		}
-		return types.IntervalValue(iv), nil
-	case *osmiav1.Value_JsonValue:
-		if err := ofKind(types.JSON, t); err != nil {
-			return types.Value{}, err
-		}
-		text, err := jsonvalue.Parse(k.JsonValue)
-		if err != nil {
-			return types.Value{}, err
-		}
-		return types.JSONValue(text), nil
-	case *osmiav1.Value_ArrayValue:
-		if err := ofKind(types.Array, t); err != nil {
-			return types.Value{}, err
-		}
-		elems := make([]types.Value, len(k.ArrayValue.GetValues()))
-		for i, e := range k.ArrayValue.GetValues() {
-			x, err := valueOf(e, t.Elem())
-			if err != nil {
-				return types.Value{}, fmt.Errorf("the element %d: %w", i+1, err)
-			}
-			elems[i] = x
-		}
-		return types.ArrayValue(elems), nil
-	case *osmiav1.Value_StructValue:
-		if err := ofKind(types.Struct, t); err != nil {
-			return types.Value{}, err
-		}
-		fs := k.StructValue.GetFields()
-		if len(fs) != len(t.Fields()) {
-			return types.Value{}, fmt.Errorf("the Struct has %d fields, and its type %d", len(fs), len(t.Fields()))
-		}
-		fields := make([]types.Value, len(fs))
-		for i, f := range fs {
-			x, err := valueOf(f, t.Fields()[i].Type)
-			if err != nil {
-				return types.Value{}, fmt.Errorf("the field %d: %w", i+1, err)
-			}
-			fields[i] = x
-		}
-		return types.StructValue(fields), nil
-	case *osmiav1.Value_MapValue:
-		if err := ofKind(types.Map, t); err != nil {
-			return types.Value{}, err
-		}
-		entries := k.MapValue.GetEntries()
-		keys, values := make([]types.Value, len(entries)), make([]types.Value, len(entries))
-		for i, e := range entries {
-			var err error
-			if keys[i], err = valueOf(e.GetKey(), t.Key()); err != nil {
-				return types.Value{}, fmt.Errorf("the key of the entry %d: %w", i+1, err)
-			}
-			if values[i], err = valueOf(e.GetValue(), t.Value()); err != nil {
-				return types.Value{}, fmt.Errorf("the value of the entry %d: %w", i+1, err)
-			}
-		}
-		return types.MapValue(keys, values)
-	}
-	return types.Value{}, errors.New("it has no kind that osmia sql knows")
 }
 
 // valueType returns the type of the value v of the type t: for an unresolved
@@ -245,33 +92,6 @@ func valueType(v types.Value, t types.Type) types.Type {
 		return vt
 	}
 	return t
-}
-
-// ofKind fails when the type t does not have the kind k of a value. An
-// unresolved Nominal type takes a value of any ordered scalar kind.
-func ofKind(k types.Kind, t types.Type) error {
-	if t.Kind() == types.Nominal {
-		if base, ok := t.BaseType(); ok {
-			t = base
-		} else if k.Ordered() {
-			return nil
-		}
-	}
-	if t.Kind() != k {
-		return fmt.Errorf("it is a value of %s", k)
-	}
-	return nil
-}
-
-// interval returns the INTERVAL of a duration of Protobuf with sec seconds
-// and nanos nanoseconds, and true. It returns false when the duration is not
-// whole microseconds inside the range of INTERVAL.
-func interval(sec int64, nanos int32) (timeval.Interval, bool) {
-	const maxSec = timeval.MaxIntervalMicros / 1e6
-	if nanos%1000 != 0 || sec > maxSec || sec < -maxSec {
-		return timeval.Interval{}, false
-	}
-	return timeval.IntervalFromMicros(sec*1e6 + int64(nanos)/1000)
 }
 
 // jsonWriter writes JSON Lines: one JSON object for each row, with a member

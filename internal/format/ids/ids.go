@@ -1,0 +1,113 @@
+// Package ids holds a distinct type for each kind of ID, version, and unit
+// that crosses packages.
+//
+// Each type has its own name, so the compiler rejects a value of one kind
+// where another kind belongs: a column ID where an index ID belongs, a row ID
+// where a chunk ID belongs, a catalog version where an epoch of the shard map
+// belongs, or microseconds of a duration where microseconds since the epoch
+// belong. A raw integer or string becomes one of these types in one place,
+// where it is read from or written to a byte format.
+//
+// The kinds:
+//
+//   - ObjectID: a catalog object, of any kind. A table has an ObjectID, and
+//     no ID of its own kind. 0 is no object.
+//   - TenantTypeID: the tenant type that a table is keyed by. NoTenantType
+//     is a table with no tenant type.
+//   - ColumnID, IndexID, ConstraintID, LinkID: a column, an index, a
+//     constraint, and a table-level LINK, each in its table.
+//   - RowID: the internal ID of a row in its table. ChunkID: the bitmap
+//     chunk that holds a row ID.
+//   - CatalogVersion: a version of the catalog. ShardMapEpoch: a version of
+//     the shard map.
+//   - ShardID: a shard. TraceID: the trace of a request. JobID: a job.
+//   - EpochMicros: a time, in microseconds since the Unix epoch.
+//     DurationMicros: a length of time, in microseconds.
+//
+// The types hold no state, and convert to and from their raw form with a
+// Go conversion. The package imports no other package of the module.
+package ids
+
+import "time"
+
+// ObjectID is the ID of a namespace, nominal type, table, Stream, Queue,
+// Consumer, Schedule, or token. The instance gives the IDs from 1 up, and
+// never gives an ID twice, also after the object is dropped. 0 is no object.
+type ObjectID uint64
+
+// TenantTypeID is the ID of the tenant type that a table is keyed by.
+type TenantTypeID uint64
+
+// NoTenantType is the TenantTypeID of a table that has no tenant type.
+const NoTenantType TenantTypeID = 0
+
+// ColumnID is the ID of a column in its table. The table gives the IDs from
+// 1 up, and never gives an ID twice, also after the column is dropped. A row
+// holds the value of a column under its ID.
+type ColumnID uint32
+
+// IndexID is the ID of an index in its table, given like a ColumnID.
+type IndexID uint32
+
+// ConstraintID is the ID of a constraint in its table, given like a
+// ColumnID. The primary key is a constraint.
+type ConstraintID uint32
+
+// LinkID is the ID of a table-level LINK in its table, given like a
+// ColumnID.
+type LinkID uint32
+
+// RowID is the internal ID of a row in its table.
+type RowID uint64
+
+// ChunkID is the ID of the bitmap chunk that holds a range of row IDs.
+type ChunkID uint64
+
+// CatalogVersion is a version of the catalog.
+type CatalogVersion uint64
+
+// ShardMapEpoch is a version of the shard map. It increases with each
+// change of the placement.
+type ShardMapEpoch uint64
+
+// ShardID is the ID of a shard.
+type ShardID string
+
+// TraceID is the ID of the trace of a request.
+type TraceID string
+
+// JobID is the ID of a job.
+type JobID uint64
+
+// EpochMicros is a time, in microseconds since the Unix epoch, in UTC.
+type EpochMicros int64
+
+// EpochMicrosOf returns t in microseconds since the Unix epoch. It cuts the
+// part of a microsecond of t toward the past.
+func EpochMicrosOf(t time.Time) EpochMicros {
+	return EpochMicros(t.UnixMicro())
+}
+
+// Time returns e as a time in UTC.
+func (e EpochMicros) Time() time.Time {
+	return time.UnixMicro(int64(e)).UTC()
+}
+
+// DurationMicros is a length of time, in microseconds.
+type DurationMicros int64
+
+// DurationMicrosOf returns d in microseconds. It cuts the part of a
+// microsecond of d toward 0.
+func DurationMicrosOf(d time.Duration) DurationMicros {
+	return DurationMicros(d.Microseconds())
+}
+
+// Duration returns m as a time.Duration. It returns false when m is outside
+// the range of a time.Duration.
+func (m DurationMicros) Duration() (time.Duration, bool) {
+	const limit = int64(1<<63-1) / int64(time.Microsecond)
+	if int64(m) > limit || int64(m) < -limit {
+		return 0, false
+	}
+	return time.Duration(m) * time.Microsecond, true
+}

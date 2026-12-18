@@ -7,14 +7,16 @@ import (
 	"io"
 	"uuid"
 
-	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
-	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
+
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/node"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/wirevalue"
 )
 
 // Consume attaches the stream to a Consumer, a Queue, or a Schedule as a
@@ -193,7 +195,7 @@ func deliveredMessage(d node.Delivered) *osmiav1.DeliveredMessage {
 	}
 	for i, c := range d.Columns {
 		m.Columns[i] = &osmiav1.Column{Name: c.Name, Type: c.Type.String()}
-		m.Values[i] = value(d.Values[i], c.Type)
+		m.Values[i] = wirevalue.Encode(d.Values[i], c.Type)
 	}
 	for i, id := range d.CausedBy {
 		m.CausedBy[i] = uuid.UUID(id).String()

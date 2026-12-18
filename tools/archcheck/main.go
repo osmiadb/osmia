@@ -16,9 +16,10 @@
 //   - generated definitions: packages under internal/gen/. They import no other
 //     internal package.
 //   - leaf foundation packages (Leaf): errors, cron expressions, time zones,
-//     version, the tokens that clients make, the kinds of disk errors, and
-//     the generic heap.
-//     They import only other leaf packages and internal/gen/.
+//     version, the tokens that clients make, the kinds of disk errors, the
+//     generic heap, the values that may be missing, the release of a pin, and
+//     the cursor of a range of keys. They import only other leaf packages and
+//     internal/gen/.
 //   - platform foundation packages (Platform): logs, metrics, background
 //     execution, the clock, the file system, the memory limit, and the test
 //     ports. They import only foundation packages and internal/gen/.
@@ -64,8 +65,9 @@
 // internal/ and no other package of the module; that test/boundary depends
 // only on the Journal boundary and its test helpers; and that the data and
 // the SQL model of test/harness stay independent of the code that they check:
-// test/harness/history imports only the byte formats and the generated
-// definitions, and test/harness/sqlmodel imports only those,
+// test/harness/history imports only the byte formats, the generated
+// definitions, and the values that may be missing, and
+// test/harness/sqlmodel imports only those,
 // test/harness/history, the syntax, the catalog, and the types of SQL, and
 // none of the binder, the planner, the executor, the access layer, the
 // Adjudicator, the node, or the server; and that the checks of test/harness
@@ -170,11 +172,14 @@ var defaultRules = Rules{
 		"cli":            Entry,
 	},
 	Leaf: []string{
+		"closeonce",
 		"cron",
+		"cursor",
 		"dberr",
 		"environment/diskerr",
 		"fencetoken",
 		"heapx",
+		"opt",
 		"tzdata",
 		"version",
 	},
@@ -195,12 +200,8 @@ var defaultRules = Rules{
 				"queryprocessor/types",
 				"process/config",
 				"process/halt",
-				"queryprocessor/types/decimal",
-				"queryprocessor/types/jsonvalue",
-				"queryprocessor/types/numeric",
 				"queryprocessor/types/tenant",
-				"queryprocessor/types/timeval",
-				"queryprocessor/types/uuidvalue",
+				"queryprocessor/types/wirevalue",
 			},
 		},
 		"cli": {
@@ -209,11 +210,7 @@ var defaultRules = Rules{
 				"queryprocessor/sql/syntax",
 				"queryprocessor/types",
 				"queryprocessor/types/cast",
-				"queryprocessor/types/decimal",
-				"queryprocessor/types/jsonvalue",
-				"queryprocessor/types/numeric",
-				"queryprocessor/types/timeval",
-				"queryprocessor/types/uuidvalue",
+				"queryprocessor/types/wirevalue",
 			},
 		},
 		"node": {
@@ -405,6 +402,7 @@ var defaultRules = Rules{
 		"queryprocessor/catalog": {
 			MayUse: []string{
 				"queryprocessor/types",
+				"format/ids",
 				"format/keyspace",
 				"format/logentry",
 				"queryprocessor/types/tenant",
@@ -458,6 +456,16 @@ var defaultRules = Rules{
 		},
 		"queryprocessor/types/timeval":   {},
 		"queryprocessor/types/uuidvalue": {},
+		"queryprocessor/types/wirevalue": {
+			MayUse: []string{
+				"queryprocessor/types",
+				"queryprocessor/types/decimal",
+				"queryprocessor/types/jsonvalue",
+				"queryprocessor/types/numeric",
+				"queryprocessor/types/timeval",
+				"queryprocessor/types/uuidvalue",
+			},
+		},
 		"adjudicator": {
 			MayUse: []string{
 				"adjudicator/internal/ring",
@@ -593,6 +601,7 @@ var defaultRules = Rules{
 			},
 		},
 		"format/colpart": {},
+		"format/ids":     {},
 		"format/keyspace": {
 			MayUse: []string{
 				"format/keyspace/bitmap",
@@ -1069,17 +1078,18 @@ const (
 	boundaryPolicy          = "test/boundary may import only internal/journal/..., internal/format/logentry, internal/environment/..., and internal/testkit/..."
 	checkPolicy             = "test/harness/check may import only the packages of internal/ that tools/archcheck lists for it, and no binder, planner, executor, Adjudicator, node, or server"
 	checkModulePolicy       = "test/harness/check may import of the module only test/harness/history and test/harness/sqlmodel"
-	historyPolicy           = "test/harness/history may import only internal/format/..., internal/gen/..., and internal/testkit/leakcheck"
+	historyPolicy           = "test/harness/history may import only internal/format/..., internal/gen/..., internal/opt, and internal/testkit/leakcheck"
 	historyModulePolicy     = "test/harness/history may import no package of the module outside internal/"
-	sqlmodelPolicy          = "test/harness/sqlmodel may import only internal/queryprocessor/sql/syntax, internal/queryprocessor/catalog, internal/queryprocessor/types/..., internal/format/..., internal/gen/..., and internal/testkit/leakcheck"
+	sqlmodelPolicy          = "test/harness/sqlmodel may import only internal/queryprocessor/sql/syntax, internal/queryprocessor/catalog, internal/queryprocessor/types/..., internal/format/..., internal/gen/..., internal/opt, and internal/testkit/leakcheck"
 	sqlmodelModulePolicy    = "test/harness/sqlmodel may import of the module only test/harness/history"
 )
 
 // historyAllowedInternal reports whether test/harness/history may import
 // internal/<to>: the byte formats and the generated definitions, which a
-// history holds, and the check of the goroutines of its tests.
+// history holds, the values that may be missing, which a record of a history
+// holds, and the check of the goroutines of its tests.
 func historyAllowedInternal(to string) bool {
-	return under(to, []string{"format", "gen", "testkit/leakcheck"})
+	return under(to, []string{"format", "gen", "opt", "testkit/leakcheck"})
 }
 
 // historyAllowedModule reports whether test/harness/history may import the
@@ -1092,7 +1102,7 @@ func historyAllowedModule(string) bool { return false }
 // the values of the types, and never imports the code of the server that
 // binds, plans, runs, and stores the statements, whose defects it must see.
 func sqlmodelAllowedInternal(to string) bool {
-	return under(to, []string{"queryprocessor/sql/syntax", "queryprocessor/types", "format", "gen", "testkit/leakcheck"}) || to == "queryprocessor/catalog"
+	return under(to, []string{"queryprocessor/sql/syntax", "queryprocessor/types", "format", "gen", "opt", "testkit/leakcheck"}) || to == "queryprocessor/catalog"
 }
 
 // sqlmodelAllowedModule reports whether test/harness/sqlmodel may import the

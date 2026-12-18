@@ -95,7 +95,7 @@ func orderedTable(t *testing.T, rng *rand.Rand, n int, used uint64) (*catalog.Ta
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := access.ApplyBitmap(tx, acct, &at, "VALUES", access.Change{New: &row}); err != nil {
+		if err := access.Apply(tx, acct, &at, "VALUES", access.Change{New: &row}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -421,7 +421,7 @@ func keyOrderTable(t *testing.T, pk []string) (*catalog.Table, *pageTestTxn, []k
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := access.ApplyBitmap(tx, acct, &at, "VALUES", access.Change{New: &row}); err != nil {
+		if err := access.Apply(tx, acct, &at, "VALUES", access.Change{New: &row}); err != nil {
 			t.Fatal(err)
 		}
 	}

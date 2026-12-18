@@ -128,7 +128,7 @@ func colWorld(t *testing.T, n int, seed uint64, docBytes int, changes int) (*pag
 	}
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	apply := func(c access.Change) {
-		if err := access.ApplyBitmap(kv, acct, &at, "VALUES", c); err != nil {
+		if err := access.Apply(kv, acct, &at, "VALUES", c); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -393,7 +393,7 @@ func arrWorld(t *testing.T, n, elems int) (*pageTestTxn, *colTestTxn) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := access.ApplyBitmap(kv, acct, &at, "VALUES", access.Change{New: &row}); err != nil {
+		if err := access.Apply(kv, acct, &at, "VALUES", access.Change{New: &row}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -630,7 +630,7 @@ func arrivalWorld(t *testing.T, tbl *catalog.Table, vals ...[]types.Value) (*pag
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := access.ApplyBitmap(kv, acct, &at, "VALUES", access.Change{New: &row}); err != nil {
+		if err := access.Apply(kv, acct, &at, "VALUES", access.Change{New: &row}); err != nil {
 			t.Fatal(err)
 		}
 	}

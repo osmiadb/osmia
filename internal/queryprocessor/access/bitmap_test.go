@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
@@ -373,8 +374,8 @@ func TestAnUnindexedSharedTableWritesNoRowIDKey(t *testing.T) {
 		types.BoolValue(true),
 		types.Null(),
 	})
-	if err := ApplyBitmap(m, statement(t), &tbl, "VALUES", Change{New: row}); err != nil {
-		t.Fatalf("ApplyBitmap: %v", err)
+	if err := Apply(m, statement(t), &tbl, "VALUES", Change{New: row}); err != nil {
+		t.Fatalf("Apply: %v", err)
 	}
 	if len(m.keys) != 1 {
 		t.Fatalf("unindexed SHARED table wrote %d keys, want 1 (table_row only)", len(m.keys))
@@ -456,7 +457,7 @@ func TestAnUnindexedTableGivesEachRowARowID(t *testing.T) {
 		m := newBitmapMemTxn()
 		apply := func(what string, changes ...Change) {
 			t.Helper()
-			if err := ApplyBitmap(m, statement(t), &tbl, what, changes...); err != nil {
+			if err := Apply(m, statement(t), &tbl, what, changes...); err != nil {
 				t.Fatalf("%s: %s: %v", c.name, what, err)
 			}
 		}
@@ -550,7 +551,7 @@ func TestBitmapRowIDPrefixAnd32MiBLimit(t *testing.T) {
 	m := newBitmapMemTxn()
 
 	// Build a row whose user-column encoding is at the exact 32 MiB limit:
-	// Encode succeeds, and ApplyBitmap still prepends [0x00, uvarint(row_id)]
+	// Encode succeeds, and Apply still prepends [0x00, uvarint(row_id)]
 	// after the user-column limit check.
 	baseRow := encoded(t, tbl, makeItemValues(false, "", 1, types.StringValue("open"), types.Int64Value(10), strArray("a"), types.Null(), types.StringValue("")))
 	emptyNoteLen := len(baseRow.value)
@@ -560,8 +561,8 @@ func TestBitmapRowIDPrefixAnd32MiBLimit(t *testing.T) {
 	if len(maxRow.value) != rowMaxBytes {
 		t.Fatalf("maxRow user value = %d bytes, want %d", len(maxRow.value), rowMaxBytes)
 	}
-	if err := ApplyBitmap(m, statement(t), &tbl, "VALUES", Change{New: maxRow}); err != nil {
-		t.Fatalf("ApplyBitmap at exact 32 MiB user row: %v", err)
+	if err := Apply(m, statement(t), &tbl, "VALUES", Change{New: maxRow}); err != nil {
+		t.Fatalf("Apply at exact 32 MiB user row: %v", err)
 	}
 	stored := m.keys[string(maxRow.key)]
 	if len(stored) != rowMaxBytes+2 || stored[0] != 0x00 || stored[1] != 1 {
@@ -602,7 +603,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 	// 1. INSERT with duplicate array elements and ARRAY[] row.
 	r1 := encoded(t, tbl, makeItemValues(true, "t1", 10, types.StringValue("open"), types.Int64Value(100), strArray("b", "a", "b"), types.Int64Value(500), types.StringValue("n1")))
 	r2 := encoded(t, tbl, makeItemValues(true, "t1", 20, types.Null(), types.Null(), strArray(), types.Null(), types.Null()))
-	if err := ApplyBitmap(m, statement(t), &tbl, "VALUES", Change{New: r1, N: 0}, Change{New: r2, N: 1}); err != nil {
+	if err := Apply(m, statement(t), &tbl, "VALUES", Change{New: r1, N: 0}, Change{New: r2, N: 1}); err != nil {
 		t.Fatalf("INSERT: %v", err)
 	}
 	if r1.RowID() != 1 || r2.RowID() != 2 {
@@ -635,7 +636,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 	// status (1), score (2), parent (4), and row_id_map must NOT be written at all!
 	m.resetCounters()
 	r1Upd := encoded(t, tbl, makeItemValues(true, "t1", 10, types.StringValue("open"), types.Int64Value(100), strArray("b", "c"), types.Int64Value(500), types.StringValue("n1-updated")))
-	if err := ApplyBitmap(m, statement(t), &tbl, "UPDATE", Change{Old: r1, New: r1Upd, N: 0}); err != nil {
+	if err := Apply(m, statement(t), &tbl, "UPDATE", Change{Old: r1, New: r1Upd, N: 0}); err != nil {
 		t.Fatalf("UPDATE same PK: %v", err)
 	}
 	if r1Upd.RowID() != r1.RowID() {
@@ -669,7 +670,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 	// 3. UPDATE changing primary key preserves rowID and rewrites row_id_map.
 	m.resetCounters()
 	r1Moved := encoded(t, tbl, makeItemValues(true, "t1", 11, types.StringValue("open"), types.Int64Value(100), strArray("b", "c"), types.Int64Value(500), types.StringValue("n1-updated")))
-	if err := ApplyBitmap(m, statement(t), &tbl, "UPDATE", Change{Old: r1Upd, New: r1Moved, N: 0}); err != nil {
+	if err := Apply(m, statement(t), &tbl, "UPDATE", Change{Old: r1Upd, New: r1Moved, N: 0}); err != nil {
 		t.Fatalf("UPDATE PK move: %v", err)
 	}
 	if r1Moved.RowID() != r1.RowID() {
@@ -703,14 +704,14 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 		},
 	}, Tenant: tenantID(t, "t1")}
 	pRow := encoded(t, parentTbl, []types.Value{types.StringValue("t1"), types.Int64Value(500)})
-	if err := ApplyBitmap(m, statement(t), &parentTbl, "VALUES", Change{New: pRow}); err != nil {
+	if err := Apply(m, statement(t), &parentTbl, "VALUES", Change{New: pRow}); err != nil {
 		t.Fatal(err)
 	}
-	err = ApplyBitmap(m, statement(t), &parentTbl, "DELETE", Change{Old: pRow})
+	err = Apply(m, statement(t), &parentTbl, "DELETE", Change{Old: pRow})
 	wantReason(t, "parent DELETE with the LINK index bitmap", err, reasons.DependentsExist)
 
 	// 5. DELETE removes table_row, row_id_map, 0x01, clears 0x00, and allows parent delete.
-	if err := ApplyBitmap(m, statement(t), &tbl, "DELETE", Change{Old: r1Moved}); err != nil {
+	if err := Apply(m, statement(t), &tbl, "DELETE", Change{Old: r1Moved}); err != nil {
 		t.Fatalf("DELETE: %v", err)
 	}
 	if _, exists := m.keys[string(map1Key)]; exists {
@@ -720,7 +721,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 	if _, exists := m.keys[string(rev1Status)]; exists {
 		t.Fatal("DELETE left 0x01 reverse entry behind")
 	}
-	if err := ApplyBitmap(m, statement(t), &parentTbl, "DELETE", Change{Old: pRow}); err != nil {
+	if err := Apply(m, statement(t), &parentTbl, "DELETE", Change{Old: pRow}); err != nil {
 		t.Fatalf("parent DELETE after child DELETE failed: %v", err)
 	}
 
@@ -729,7 +730,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 		t.Fatalf("TruncateTenant: %v", err)
 	}
 	r3 := encoded(t, tbl, makeItemValues(true, "t1", 30, types.StringValue("new"), types.Int64Value(1), strArray("z"), types.Null(), types.Null()))
-	if err := ApplyBitmap(m, statement(t), &tbl, "VALUES", Change{New: r3}); err != nil {
+	if err := Apply(m, statement(t), &tbl, "VALUES", Change{New: r3}); err != nil {
 		t.Fatalf("post-TRUNCATE INSERT: %v", err)
 	}
 	if r3.RowID() != 3 {
@@ -741,11 +742,11 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 	probeFwd, _ := keyspace.BitmapForwardKey(22, 1, kt, keyspace.BitmapOf(keyspace.String("")), lastBitmapChunk)
 	maxStrLen := KeyMaxBytes - len(probeFwd)
 	rFit := encoded(t, tbl, makeItemValues(true, "t1", 40, types.StringValue(strings.Repeat("a", maxStrLen)), types.Int64Value(1), strArray(), types.Null(), types.Null()))
-	if err := ApplyBitmap(m, statement(t), &tbl, "VALUES", Change{New: rFit}); err != nil {
+	if err := Apply(m, statement(t), &tbl, "VALUES", Change{New: rFit}); err != nil {
 		t.Fatalf("4 KiB exact index key failed: %v", err)
 	}
 	rOver := encoded(t, tbl, makeItemValues(true, "t1", 41, types.StringValue(strings.Repeat("a", maxStrLen+1)), types.Int64Value(1), strArray(), types.Null(), types.Null()))
-	err = ApplyBitmap(m, statement(t), &tbl, "VALUES", Change{New: rOver})
+	err = Apply(m, statement(t), &tbl, "VALUES", Change{New: rOver})
 	wantReason(t, "4 KiB + 1 index key", err, reasons.InvalidValue)
 
 	// 8. entry_kept_on_update defect leaves stale 0x00 bit when enabled (osmiatest build).
@@ -753,7 +754,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 		testport.SetDefect(defectEntryKeptOnUpdate, true)
 		defer testport.SetDefect(defectEntryKeptOnUpdate, false)
 		r3Upd := encoded(t, tbl, makeItemValues(true, "t1", 30, types.StringValue("changed"), types.Int64Value(1), strArray("z"), types.Null(), types.Null()))
-		if err := ApplyBitmap(m, statement(t), &tbl, "UPDATE", Change{Old: r3, New: r3Upd}); err != nil {
+		if err := Apply(m, statement(t), &tbl, "UPDATE", Change{Old: r3, New: r3Upd}); err != nil {
 			t.Fatal(err)
 		}
 		staleKey, _ := keyspace.BitmapForwardKey(22, 1, kt, keyspace.BitmapOf(keyspace.String("new")), keyspace.BitmapChunkID(r3.RowID()))
@@ -796,7 +797,7 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 		for _, sc := range scores {
 			for _, tg := range tagSets {
 				r := encoded(t, tbl, makeItemValues(false, "", id, st, sc, tg, types.Null(), types.Null()))
-				if err := ApplyBitmap(m, statement(t), &tbl, "VALUES", Change{New: r}); err != nil {
+				if err := Apply(m, statement(t), &tbl, "VALUES", Change{New: r}); err != nil {
 					t.Fatal(err)
 				}
 				allRows = append(allRows, modelRow{id: id, rowID: r.RowID(), status: st, score: sc, tags: tg})
@@ -1088,7 +1089,7 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 	}}
 	for i := int64(1); i <= 5; i++ {
 		r := encoded(t, notNullArrTbl, []types.Value{types.Int64Value(i), strArray()})
-		if err := ApplyBitmap(m, statement(t), &notNullArrTbl, "VALUES", Change{New: r}); err != nil {
+		if err := Apply(m, statement(t), &notNullArrTbl, "VALUES", Change{New: r}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1185,7 +1186,7 @@ func TestBitmapReverseOrderBySortsBeforeFetchingRows(t *testing.T) {
 	rowKeys := map[int64][]byte{}
 	for _, rd := range rowsData {
 		r := encoded(t, tbl, makeItemValues(false, "", rd.id, types.StringValue(rd.status), rd.score, strArray(), types.Null(), types.Null()))
-		if err := ApplyBitmap(m, statement(t), &tbl, "VALUES", Change{New: r}); err != nil {
+		if err := Apply(m, statement(t), &tbl, "VALUES", Change{New: r}); err != nil {
 			t.Fatal(err)
 		}
 		rowKeys[rd.id] = r.key
@@ -1305,7 +1306,7 @@ func TestScanBitmapPageForwardBackwardTiesCutoffLookaheadOCC(t *testing.T) {
 		}
 		sc := scorePool[rng.IntN(len(scorePool))]
 		r := encoded(t, tbl, makeItemValues(false, "", pk, types.StringValue(st), sc, strArray(), types.Null(), types.StringValue("payload")))
-		if err := ApplyBitmap(m, statement(t), &tbl, "VALUES", Change{New: r}); err != nil {
+		if err := Apply(m, statement(t), &tbl, "VALUES", Change{New: r}); err != nil {
 			t.Fatal(err)
 		}
 		dataset = append(dataset, item{id: pk, status: st, score: sc})
@@ -1565,7 +1566,7 @@ func TestScanBitmapPageForwardBackwardTiesCutoffLookaheadOCC(t *testing.T) {
 }
 
 // TestBitmapAccessWithRealTxnTx verifies end-to-end integration of access
-// ApplyBitmap + EvalBitmap + ScanBitmap + ScanBitmapPage over a real *txn.Tx
+// Apply + EvalBitmap + ScanBitmap + ScanBitmapPage over a real *txn.Tx
 // (including uncommitted read-your-own-writes, TRUNCATE, and Recount()).
 func TestBitmapAccessWithRealTxnTx(t *testing.T) {
 	tbl := bitmapItemsTable(t, 27, false)
@@ -1578,8 +1579,8 @@ func TestBitmapAccessWithRealTxnTx(t *testing.T) {
 
 	r1 := encoded(t, tbl, makeItemValues(false, "", 1, types.StringValue("a"), types.Int64Value(20), strArray("t1", "t2"), types.Null(), types.StringValue("one")))
 	r2 := encoded(t, tbl, makeItemValues(false, "", 2, types.StringValue("b"), types.Int64Value(10), strArray("t2"), types.Null(), types.StringValue("two")))
-	if err := ApplyBitmap(tx, acct, &tbl, "VALUES", Change{New: r1, N: 0}, Change{New: r2, N: 1}); err != nil {
-		t.Fatalf("ApplyBitmap on real txn.Tx: %v", err)
+	if err := Apply(tx, acct, &tbl, "VALUES", Change{New: r1, N: 0}, Change{New: r2, N: 1}); err != nil {
+		t.Fatalf("Apply on real txn.Tx: %v", err)
 	}
 	if err := tx.Recount(); err != nil {
 		t.Fatalf("Recount after INSERT: %v", err)
@@ -1652,11 +1653,11 @@ func (s *accessTestSnap) ScanReverse(lower, upper []byte, fn func(key, value []b
 	}
 	return nil
 }
-func (s *accessTestSnap) LSN() logentry.LSN           { return s.lsn }
-func (s *accessTestSnap) Taken() time.Time            { return s.taken }
-func (s *accessTestSnap) Catalog() *catalog.Version   { return catalog.NewVersions().Take(0) }
-func (s *accessTestSnap) Check() error                { return nil }
-func (s *accessTestSnap) Cursor() (txn.Cursor, error) { return accessTestCursor{s}, nil }
+func (s *accessTestSnap) LSN() logentry.LSN                   { return s.lsn }
+func (s *accessTestSnap) Taken() time.Time                    { return s.taken }
+func (s *accessTestSnap) Catalog() *catalog.Version           { return catalog.NewVersions().Take(0) }
+func (s *accessTestSnap) Check() error                        { return nil }
+func (s *accessTestSnap) Cursor() (cursor.RangeCursor, error) { return accessTestCursor{s}, nil }
 func (s *accessTestSnap) StreamEvent(logentry.StreamID, uint64) ([]byte, error) {
 	return nil, errors.New("the snapshot of the test holds no event")
 }
@@ -1758,7 +1759,7 @@ func TestMultiHopPullBackThroughZeroBitmapIntermediate(t *testing.T) {
 		{types.Int64Value(10), types.StringValue("ACTIVE")},
 		{types.Int64Value(20), types.StringValue("CLOSED")},
 	} {
-		if err := ApplyBitmap(tx, acct, &projects, "VALUES", Change{New: encoded(t, projects, r)}); err != nil {
+		if err := Apply(tx, acct, &projects, "VALUES", Change{New: encoded(t, projects, r)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1776,7 +1777,7 @@ func TestMultiHopPullBackThroughZeroBitmapIntermediate(t *testing.T) {
 		{types.Int64Value(2), types.Int64Value(10), types.Int64Value(2)},
 		{types.Int64Value(3), types.Int64Value(20), types.Int64Value(1)},
 	} {
-		if err := ApplyBitmap(tx, acct, &tasks, "VALUES", Change{New: encoded(t, tasks, r)}); err != nil {
+		if err := Apply(tx, acct, &tasks, "VALUES", Change{New: encoded(t, tasks, r)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1876,7 +1877,7 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 		tx := newBitmapMemTxn()
 		acct := statement(t)
 
-		if err := ApplyBitmap(tx, acct, &projects, "VALUES", Change{New: encoded(t, projects, []types.Value{types.Int64Value(1), types.StringValue("Alpha")})}); err != nil {
+		if err := Apply(tx, acct, &projects, "VALUES", Change{New: encoded(t, projects, []types.Value{types.Int64Value(1), types.StringValue("Alpha")})}); err != nil {
 			t.Fatal(err)
 		}
 		payload := strings.Repeat("x", 1000)
@@ -1959,11 +1960,11 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 		// Seed 1030 matching targets (flag=1) so lazyProbes triggers (|B_target| > 1024),
 		// plus 1 non-matching target (2000, flag=0).
 		for i := int64(1); i <= 1030; i++ {
-			if err := ApplyBitmap(tx, acct, &targets, "VALUES", Change{New: encoded(t, targets, []types.Value{types.Int64Value(i), types.Int64Value(1)})}); err != nil {
+			if err := Apply(tx, acct, &targets, "VALUES", Change{New: encoded(t, targets, []types.Value{types.Int64Value(i), types.Int64Value(1)})}); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if err := ApplyBitmap(tx, acct, &targets, "VALUES", Change{New: encoded(t, targets, []types.Value{types.Int64Value(2000), types.Int64Value(0)})}); err != nil {
+		if err := Apply(tx, acct, &targets, "VALUES", Change{New: encoded(t, targets, []types.Value{types.Int64Value(2000), types.Int64Value(0)})}); err != nil {
 			t.Fatal(err)
 		}
 		// grp=1 has 3 rejected items (target 2000), 2 matched items (targets 1, 2),
@@ -1977,7 +1978,7 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 			{types.Int64Value(6), types.Int64Value(2000), types.Int64Value(1)},
 			{types.Int64Value(7), types.Int64Value(2000), types.Int64Value(1)},
 		} {
-			if err := ApplyBitmap(tx, acct, &items, "VALUES", Change{New: encoded(t, items, r)}); err != nil {
+			if err := Apply(tx, acct, &items, "VALUES", Change{New: encoded(t, items, r)}); err != nil {
 				t.Fatal(err)
 			}
 		}

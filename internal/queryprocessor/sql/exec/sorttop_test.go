@@ -58,7 +58,7 @@ func orderTable(t *testing.T, n, padBytes int) (*catalog.Table, *pageTestTxn) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := access.ApplyBitmap(tx, acct, &at, "VALUES", access.Change{New: &row}); err != nil {
+		if err := access.Apply(tx, acct, &at, "VALUES", access.Change{New: &row}); err != nil {
 			t.Fatal(err)
 		}
 	}

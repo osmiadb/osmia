@@ -8,7 +8,6 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -273,24 +272,4 @@ func rowKeyTenantAndPK(def *catalog.Table, row *Row) (keyspace.Tenant, []byte, e
 		return keyspace.Tenant{}, nil, err
 	}
 	return kt, pkBytes, nil
-}
-
-// ApplyBitmap writes changes to t as Apply does: with internal row IDs when
-// HasRowIDs(t.Def) is true, with single-column bitmap indexes when
-// HasBitmapIndexes(t.Def) is true, and with only table_row (plus
-// unique_entry when present) and no row ID key when HasRowIDs(t.Def) is
-// false.
-func ApplyBitmap(tx BitmapTxn, acct *account.Statement, t *Table, of string, changes ...Change) error {
-	return Apply(tx, acct, t, of, changes...)
-}
-
-// ApplyBitmap writes changes to t as Apply does, deferring LINK checks until
-// FinishBitmap.
-func (c *Checks) ApplyBitmap(tx BitmapTxn, acct *account.Statement, t *Table, of string, changes ...Change) error {
-	return c.Apply(tx, acct, t, of, changes...)
-}
-
-// FinishBitmap runs deferred LINK checks.
-func (c *Checks) FinishBitmap(tx BitmapTxn, acct *account.Statement) error {
-	return c.Finish(tx, acct)
 }

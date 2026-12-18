@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
@@ -887,7 +888,7 @@ func (v *engineView) ScanReverse(lower, upper []byte, fn func(key, value []byte)
 	return v.s.storeErr(v.snap.ScanReverse(rangeOf(lower, upper), fn))
 }
 
-func (v *engineView) Cursor() (Cursor, error) {
+func (v *engineView) Cursor() (cursor.RangeCursor, error) {
 	c, err := v.snap.Cursor()
 	if err != nil {
 		return nil, v.s.storeErr(err)

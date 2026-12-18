@@ -7,6 +7,7 @@ package kv_test
 // shows.
 
 import (
+	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/kv/kvtest"
@@ -36,9 +37,9 @@ type liveView struct{ kv.Store }
 
 func (liveView) Close() error { return nil }
 
-func (v liveView) Cursor() (kv.Cursor, error) { return liveCursor(v), nil }
+func (v liveView) Cursor() (cursor.RangeCursor, error) { return liveCursor(v), nil }
 
-// liveCursor is a Cursor of liveView. Its reads are the reads of the Store.
+// liveCursor is a RangeCursor of liveView. Its reads are the reads of the Store.
 type liveCursor struct{ kv.Store }
 
 func (c liveCursor) Close() error { return nil }

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
@@ -221,26 +222,26 @@ func (v *view) ScanReverse(lower, upper []byte, fn func(key, value []byte) error
 
 func (v *view) Applied() ([]byte, error) { return v.snap.Applied() }
 
-func (v *view) Cursor() (kv.Cursor, error) {
+func (v *view) Cursor() (cursor.RangeCursor, error) {
 	c, err := v.snap.Cursor()
 	if err != nil {
 		return nil, err
 	}
-	return cursor{c}, nil
+	return modelCursor{c}, nil
 }
 
-// cursor is a Cursor of the engine as a kv.Cursor.
-type cursor struct{ c *engine.Cursor }
+// modelCursor is a Cursor of the engine as a cursor.RangeCursor.
+type modelCursor struct{ c *engine.Cursor }
 
-func (c cursor) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
+func (c modelCursor) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
 	return c.c.Scan(bounds(lower, upper), fn)
 }
 
-func (c cursor) ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error {
+func (c modelCursor) ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error {
 	return c.c.ScanReverse(bounds(lower, upper), fn)
 }
 
-func (c cursor) Close() error { return c.c.Close() }
+func (c modelCursor) Close() error { return c.c.Close() }
 
 func (v *view) Close() error {
 	v.s.views = slices.DeleteFunc(v.s.views, func(s *engine.Snapshot) bool { return s == v.snap })

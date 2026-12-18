@@ -16,6 +16,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
@@ -224,7 +225,7 @@ func (w *world) encode(values []types.Value) *access.Row {
 
 func (w *world) apply(tx *txn.Tx, acct *account.Statement, c access.Change) {
 	w.t.Helper()
-	if err := access.ApplyBitmap(tx, acct, &w.tbl, "VALUES", c); err != nil {
+	if err := access.Apply(tx, acct, &w.tbl, "VALUES", c); err != nil {
 		w.t.Fatal(err)
 	}
 }
@@ -356,12 +357,12 @@ func (s *colSnap) ScanReverse(lower, upper []byte, fn func(key, value []byte) er
 	return nil
 }
 
-func (s *colSnap) LSN() logentry.LSN           { return 1 }
-func (s *colSnap) Taken() time.Time            { return time.Unix(0, 0) }
-func (s *colSnap) Catalog() *catalog.Version   { return catalog.NewVersions().Take(0) }
-func (s *colSnap) Check() error                { return nil }
-func (s *colSnap) Cursor() (txn.Cursor, error) { return colCursor{s}, nil }
-func (s *colSnap) Close() error                { return nil }
+func (s *colSnap) LSN() logentry.LSN                   { return 1 }
+func (s *colSnap) Taken() time.Time                    { return time.Unix(0, 0) }
+func (s *colSnap) Catalog() *catalog.Version           { return catalog.NewVersions().Take(0) }
+func (s *colSnap) Check() error                        { return nil }
+func (s *colSnap) Cursor() (cursor.RangeCursor, error) { return colCursor{s}, nil }
+func (s *colSnap) Close() error                        { return nil }
 func (s *colSnap) StreamEvent(logentry.StreamID, uint64) ([]byte, error) {
 	return nil, errors.New("the snapshot of the test holds no event")
 }

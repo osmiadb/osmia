@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -92,9 +93,9 @@ func (s *memSnapshot) Taken() time.Time  { return time.Time{} }
 func (s *memSnapshot) Check() error      { return s.expired }
 func (s *memSnapshot) Close() error      { return nil }
 
-// Cursor returns a Cursor whose reads are the scans of s, and which counts
+// Cursor returns a RangeCursor whose reads are the scans of s, and which counts
 // its reads and its closes.
-func (s *memSnapshot) Cursor() (Cursor, error) { return &memCursor{s: s}, nil }
+func (s *memSnapshot) Cursor() (cursor.RangeCursor, error) { return &memCursor{s: s}, nil }
 func (s *memSnapshot) StreamEvent(logentry.StreamID, uint64) ([]byte, error) {
 	return nil, errors.New("the snapshot of the test holds no event")
 }

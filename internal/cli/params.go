@@ -8,17 +8,13 @@ import (
 	"slices"
 	"strings"
 
-	"google.golang.org/genproto/googleapis/type/date"
-	"google.golang.org/protobuf/types/known/durationpb"
-	"google.golang.org/protobuf/types/known/structpb"
-	"google.golang.org/protobuf/types/known/timestamppb"
-
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/wirevalue"
 )
 
 // param is a named parameter of osmia sql: the text of its value as the
@@ -87,71 +83,7 @@ func paramValue(text string) (*osmiav1.Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	return wireValue(v, t), nil
-}
-
-// wireValue returns v, a value of the type t, as a Value of osmia.v1. A
-// DECIMAL has the digits of the scale of t.
-func wireValue(v types.Value, t types.Type) *osmiav1.Value {
-	t = t.ValueType()
-	if v.IsNull() {
-		return &osmiav1.Value{Kind: &osmiav1.Value_Null{Null: structpb.NullValue_NULL_VALUE}}
-	}
-	// A constant has no named type, so it has no value of the kind Nominal.
-	//exhaustive:ignore
-	switch v.Kind() {
-	case types.Bool:
-		return &osmiav1.Value{Kind: &osmiav1.Value_BoolValue{BoolValue: v.AsBool()}}
-	case types.Int64:
-		return &osmiav1.Value{Kind: &osmiav1.Value_Int64Value{Int64Value: v.AsInt64()}}
-	case types.Uint64:
-		return &osmiav1.Value{Kind: &osmiav1.Value_Uint64Value{Uint64Value: v.AsUint64()}}
-	case types.Float64:
-		return &osmiav1.Value{Kind: &osmiav1.Value_Float64Value{Float64Value: v.AsFloat64()}}
-	case types.Decimal:
-		scale := v.AsDecimal().Scale()
-		if t.Kind() == types.Decimal {
-			scale = t.Scale()
-		}
-		return &osmiav1.Value{Kind: &osmiav1.Value_DecimalValue{DecimalValue: v.AsDecimal().Format(scale)}}
-	case types.String:
-		return &osmiav1.Value{Kind: &osmiav1.Value_StringValue{StringValue: v.AsString()}}
-	case types.Bytes:
-		return &osmiav1.Value{Kind: &osmiav1.Value_BytesValue{BytesValue: []byte(v.AsBytes())}}
-	case types.UUID:
-		return &osmiav1.Value{Kind: &osmiav1.Value_UuidValue{UuidValue: v.AsUUID().String()}}
-	case types.Timestamp:
-		sec, nsec := v.AsTimestamp().Unix()
-		return &osmiav1.Value{Kind: &osmiav1.Value_TimestampValue{TimestampValue: &timestamppb.Timestamp{Seconds: sec, Nanos: nsec}}}
-	case types.Date:
-		y, m, d := v.AsDate().Civil()
-		return &osmiav1.Value{Kind: &osmiav1.Value_DateValue{DateValue: &date.Date{Year: int32(y), Month: int32(m), Day: int32(d)}}}
-	case types.Interval:
-		micros := v.AsInterval().Micros()
-		return &osmiav1.Value{Kind: &osmiav1.Value_IntervalValue{IntervalValue: &durationpb.Duration{Seconds: micros / 1e6, Nanos: int32(micros%1e6) * 1000}}}
-	case types.JSON:
-		return &osmiav1.Value{Kind: &osmiav1.Value_JsonValue{JsonValue: v.AsJSON()}}
-	case types.Array:
-		out := make([]*osmiav1.Value, len(v.Elems()))
-		for i, e := range v.Elems() {
-			out[i] = wireValue(e, t.Elem())
-		}
-		return &osmiav1.Value{Kind: &osmiav1.Value_ArrayValue{ArrayValue: &osmiav1.ArrayValue{Values: out}}}
-	case types.Struct:
-		out := make([]*osmiav1.Value, len(v.Fields()))
-		for i, f := range v.Fields() {
-			out[i] = wireValue(f, t.Fields()[i].Type)
-		}
-		return &osmiav1.Value{Kind: &osmiav1.Value_StructValue{StructValue: &osmiav1.StructValue{Fields: out}}}
-	case types.Map:
-		out := make([]*osmiav1.MapEntry, v.Entries())
-		for i := range out {
-			k, e := v.Entry(i)
-			out[i] = &osmiav1.MapEntry{Key: wireValue(k, t.Key()), Value: wireValue(e, t.Value())}
-		}
-		return &osmiav1.Value{Kind: &osmiav1.Value_MapValue{MapValue: &osmiav1.MapValue{Entries: out}}}
-	}
-	panic(fmt.Sprintf("cli: a constant has the kind %s, which has no Value of osmia.v1", v.Kind()))
+	return wirevalue.Encode(v, t), nil
 }
 
 // paramsOf returns the parameters of the session that the statement sql

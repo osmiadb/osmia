@@ -6,10 +6,9 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 )
 
-// A read of the entries of an index or of a unique constraint can take the
-// entries whose first columns have some values, and whose next column has a
-// value between two ends. The functions of this file give the keys of such a
-// range. NULL is in no range between two ends, because a comparison with
+// A read of the entries of a unique constraint can take the entries whose
+// first columns have some values, and whose next column has a value between
+// two ends. The functions of this file give the keys of such a range. NULL is in no range between two ends, because a comparison with
 // NULL is never TRUE, so the range holds only the values of the column with
 // the mark of a value. A column in descending order holds its values in the
 // reverse order, so the lower end of its values is the upper end of its keys.
@@ -21,26 +20,15 @@ type EntryBound struct {
 	Inclusive bool
 }
 
-// IndexEntryRangeSpan returns the range of the keys of the entries of the
-// index indexID of the table tableID for tenant whose first len(values)
-// columns have the values values, and whose next column has a value that is
-// not NULL, after each bound of lower, and before each bound of upper. desc
-// is true when the next column is in descending order. With no bound, it is
-// the range of every value of the next column but NULL. The range is empty,
-// with End not after Start, when no value is in it. It fails when a value
-// has no kind, and when the tenant ID has the byte that ends a tenant ID in
-// a key.
-func IndexEntryRangeSpan(tableID, indexID uint64, tenant Tenant, values []EntryValue, desc bool, lower, upper []EntryBound) (Span, error) {
-	prefix, err := IndexEntryPrefix(tableID, indexID, tenant)
-	if err != nil {
-		return Span{}, err
-	}
-	return entryRangeSpan(prefix, keys.IndexEntry, values, desc, lower, upper)
-}
-
 // UniqueEntryRangeSpan returns the range of the keys of the entries of the
-// unique constraint constraintID of the table tableID for tenant, as
-// IndexEntryRangeSpan does for an index.
+// unique constraint constraintID of the table tableID for tenant whose first
+// len(values) columns have the values values, and whose next column has a
+// value that is not NULL, after each bound of lower, and before each bound
+// of upper. desc is true when the next column is in descending order. With
+// no bound, it is the range of every value of the next column but NULL. The
+// range is empty, with End not after Start, when no value is in it. It fails
+// when a value has no kind, and when the tenant ID has the byte that ends a
+// tenant ID in a key.
 func UniqueEntryRangeSpan(tableID, constraintID uint64, tenant Tenant, values []EntryValue, desc bool, lower, upper []EntryBound) (Span, error) {
 	prefix, err := UniqueEntryPrefix(tableID, constraintID, tenant)
 	if err != nil {

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -95,9 +96,9 @@ func (v *View) ScanReverse(lower, upper []byte, fn func(key, value []byte) error
 	return v.tables.ScanReverse(lower, upper, fn)
 }
 
-// Cursor returns a kv.Cursor of the state of v. The caller closes it before
+// Cursor returns a RangeCursor of the state of v. The caller closes it before
 // v.
-func (v *View) Cursor() (kv.Cursor, error) { return v.tables.Cursor() }
+func (v *View) Cursor() (cursor.RangeCursor, error) { return v.tables.Cursor() }
 
 // StreamEvent returns the bytes of the event at the position pos of the
 // stream id in the state of v. It fails with ErrNoEvent when the state has

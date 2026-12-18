@@ -15,6 +15,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -28,7 +29,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
-	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -127,7 +127,7 @@ func (v *instrumentedView) Scan(lower, upper []byte, fn func(key, value []byte) 
 	})
 }
 
-func (v *instrumentedView) Cursor() (txn.Cursor, error) {
+func (v *instrumentedView) Cursor() (cursor.RangeCursor, error) {
 	c, err := v.View.Cursor()
 	if err != nil {
 		return nil, err
@@ -136,7 +136,7 @@ func (v *instrumentedView) Cursor() (txn.Cursor, error) {
 }
 
 type instrumentedCursor struct {
-	c txn.Cursor
+	c cursor.RangeCursor
 	s *instrumentedShard
 }
 

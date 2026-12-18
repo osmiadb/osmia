@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 )
@@ -131,7 +132,7 @@ type runner struct {
 // back, while the Store writes and runs steps.
 type openView struct {
 	v       kv.View
-	c       kv.Cursor
+	c       cursor.RangeCursor
 	batches int
 }
 
@@ -368,7 +369,7 @@ func (r *runner) do(o Op) error {
 // applied record of the same reader.
 func (r *runner) read(o Op) error {
 	var reader kv.Reader = r.s
-	var cursor kv.Cursor
+	var cursor cursor.RangeCursor
 	applied := r.s.Applied
 	batches := r.h.Batches()
 	if o.View != 0 {

@@ -441,7 +441,7 @@ func TestCheckKeepsTheHarnessHistoryAndModelIndependent(t *testing.T) {
 			ImportPath: module + "/test/harness/history",
 			Imports: []string{
 				prefix + "format/logentry", prefix + "format/keyspace/bitmap", prefix + "gen/defs/keys",
-				prefix + "gen/osmia/v1",
+				prefix + "gen/osmia/v1", prefix + "opt",
 				prefix + "storage/statemachine",
 				prefix + "queryprocessor/types",
 			},
@@ -456,6 +456,7 @@ func TestCheckKeepsTheHarnessHistoryAndModelIndependent(t *testing.T) {
 			Imports: []string{
 				prefix + "queryprocessor/sql/syntax", prefix + "queryprocessor/catalog", prefix + "queryprocessor/types/timeval",
 				prefix + "format/keyspace", prefix + "gen/defs/reasons", module + "/test/harness/history", prefix + "gen/osmia/v1",
+				prefix + "opt",
 				prefix + "queryprocessor/sql/bind",
 				prefix + "queryprocessor/sql/plan",
 				prefix + "queryprocessor/sql/exec",

@@ -20,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // memTable creates a single-table catalog with columns (id INT64 PRIMARY KEY,
@@ -838,7 +839,7 @@ func TestCastAndMapKeysEnforceComputedValueLimit(t *testing.T) {
 			b.WriteString("{}")
 		}
 		b.WriteByte(']')
-		return types.JSONValue(b.String())
+		return typestest.JSON(b.String())
 	}
 
 	_, emptyTx := memTable(t, nil, [][]types.Value{{types.Int64Value(1)}})

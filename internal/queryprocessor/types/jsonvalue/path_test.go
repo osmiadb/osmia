@@ -100,13 +100,13 @@ func TestFindFollowsThePath(t *testing.T) {
 		{`$.g[0]`, "", false},
 	} {
 		got, ok := Find(doc, mustPath(t, c.path))
-		if got != c.want || ok != c.ok {
+		if got.Text() != c.want || ok != c.ok {
 			t.Errorf("Find(%s) = %q, %v, want %q, %v", c.path, got, ok, c.want, c.ok)
 		}
 	}
 	// A string with brackets and escaped quotes does not end the value.
 	tricky := mustParse(t, `[{"a":"]}\"{["},"x"]`)
-	if got, ok := Find(tricky, mustPath(t, `$[1]`)); !ok || got != `"x"` {
+	if got, ok := Find(tricky, mustPath(t, `$[1]`)); !ok || got.Text() != `"x"` {
 		t.Errorf("Find($[1]) of %s = %q, %v", tricky, got, ok)
 	}
 }
@@ -157,11 +157,11 @@ func TestSetFollowsTheTable(t *testing.T) {
 		{`{"A":1}`, `$."\n"`, `2`, `{"\n":2,"A":1}`},
 	} {
 		got, err := Set(mustParse(t, c.doc), mustPath(t, c.path), c.value)
-		if err != nil || got != c.want {
+		if err != nil || got.Text() != c.want {
 			t.Errorf("Set(%s, %s, %s) = %q, %v, want %q", c.doc, c.path, c.value, got, err, c.want)
 			continue
 		}
-		if canon := mustParse(t, got); canon != got {
+		if canon := mustParse(t, got.Text()); canon != got.Text() {
 			t.Errorf("Set(%s, %s, %s) = %q, which is not a text form (%q)", c.doc, c.path, c.value, got, canon)
 		}
 	}
@@ -200,11 +200,11 @@ func TestSetFails(t *testing.T) {
 // path and the levels of the value.
 func TestSetKeepsTheDepth(t *testing.T) {
 	value := strings.Repeat("[", MaxDepth-2) + strings.Repeat("]", MaxDepth-2)
-	if got, err := Set(`{}`, mustPath(t, `$.a.b`), value); err != nil || Depth(got) != MaxDepth {
-		t.Errorf("Set at depth %d: %v, depth %d", MaxDepth, err, Depth(got))
+	if got, err := Set(`{}`, mustPath(t, `$.a.b`), value); err != nil || Depth(got.Text()) != MaxDepth {
+		t.Errorf("Set at depth %d: %v, depth %d", MaxDepth, err, Depth(got.Text()))
 	}
 	if got, err := Set(`{}`, mustPath(t, `$.a.b.c`), value); err == nil || !strings.Contains(err.Error(), "limit of 100 levels") {
-		t.Errorf("Set at depth %d = %d levels, %v, want an error", MaxDepth+1, Depth(got), err)
+		t.Errorf("Set at depth %d = %d levels, %v, want an error", MaxDepth+1, Depth(got.Text()), err)
 	}
 }
 
@@ -232,7 +232,7 @@ func TestRemove(t *testing.T) {
 		{`[1]`, `$.a`, `[1]`},
 	} {
 		got, err := Remove(mustParse(t, c.doc), mustPath(t, c.path))
-		if err != nil || got != c.want {
+		if err != nil || got.Text() != c.want {
 			t.Errorf("Remove(%s, %s) = %q, %v, want %q", c.doc, c.path, got, err, c.want)
 		}
 	}

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/jsonvalue"
 )
 
 // Nullable returns Nullable(t). It panics when t cannot be Nullable, so a
@@ -36,4 +37,14 @@ const TenantTypeID = 900
 func Tenant(base types.Type) types.Type {
 	name := "tk_" + strings.ToLower(base.String())
 	return types.NominalOf(types.NominalTarget{ID: TenantTypeID, Schema: "public", Name: name, IsTenant: true}, base)
+}
+
+// JSON returns the JSON value of the document text. It panics when text is
+// not a document, a mistake of the test.
+func JSON(text string) types.Value {
+	doc, err := jsonvalue.Parse(text)
+	if err != nil {
+		panic(err)
+	}
+	return types.JSONValue(doc)
 }

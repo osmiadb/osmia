@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // jsonRows returns a probe that passes one row for each text of texts, a
@@ -20,7 +21,7 @@ import (
 func jsonRows(texts ...string) *probe {
 	rows := make([][]types.Value, len(texts))
 	for i, s := range texts {
-		rows[i] = []types.Value{types.JSONValue(s)}
+		rows[i] = []types.Value{typestest.JSON(s)}
 	}
 	return &probe{rows: func([]types.Value) [][]types.Value { return rows }, size: 10}
 }

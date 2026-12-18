@@ -78,11 +78,11 @@ func compositeToJSON(from, to types.Type) (Func, error) {
 		return nil, err
 	}
 	return func(v types.Value) (types.Value, error) {
-		text, err := ToJSON(v, from)
+		doc, err := ToJSON(v, from)
 		if err != nil {
 			return types.Value{}, err
 		}
-		return types.JSONValue(text), nil
+		return types.JSONValue(doc), nil
 	}, nil
 }
 
@@ -90,44 +90,38 @@ func compositeToJSON(from, to types.Type) (Func, error) {
 const jsonNull = "null"
 
 // jsonToComposite is the rule of a CAST of JSON to an Array, a Struct, or a
-// Map with STRING keys. The null of JSON gives NULL for an Array and a Map,
-// as NULL does. A Struct does not take it.
+// Map with STRING keys. Compile gives NULL for the null of JSON where to
+// takes it, and FromJSON refuses it for a Struct that is not Nullable.
 func jsonToComposite(from, to types.Type) (Func, error) {
 	if err := jsonable(to, from, to); err != nil {
 		return nil, err
 	}
-	null := to.Kind() != types.Struct
-	return func(v types.Value) (types.Value, error) {
-		if null && v.AsJSON() == jsonNull {
-			return types.Null(), nil
-		}
-		return FromJSON(v.AsJSON(), to)
-	}, nil
+	return fromJSONRule(to), nil
 }
 
 // jsonToScalar is the rule of a CAST of JSON to BOOL, a numeric type, UUID,
-// TIMESTAMP, DATE, or INTERVAL: the value of JSON of the type, as an element
-// of an Array of the type takes it. The null of JSON gives NULL.
-func jsonToScalar(_, to types.Type) (Func, error) {
-	return func(v types.Value) (types.Value, error) {
-		if v.AsJSON() == jsonNull {
-			return types.Null(), nil
-		}
-		return FromJSON(v.AsJSON(), to)
-	}, nil
+// TIMESTAMP, DATE, INTERVAL, or a Nominal type: the value of JSON of the
+// type, as an element of an Array of the type takes it. Compile gives NULL
+// for the null of JSON.
+func jsonToScalar(_, to types.Type) (Func, error) { return fromJSONRule(to), nil }
+
+// fromJSONRule returns the conversion of a JSON to the type to, which is not
+// Nullable, as FromJSON reads it.
+func fromJSONRule(to types.Type) Func {
+	return func(v types.Value) (types.Value, error) { return FromJSON(v.AsJSON(), to) }
 }
 
-// ToJSON returns the text form of the value of JSON of v, a value of the
+// ToJSON returns the document of the value of JSON of v, a value of the
 // type t, as json_object stores a value. t has a value of JSON: no Map in it
 // has keys other than STRING. ToJSON fails with INVALID_VALUE when the
 // value nests objects and arrays deeper than the limit of JSON, as a JSON
 // in a Struct can.
-func ToJSON(v types.Value, t types.Type) (string, error) {
-	text, perr := jsonvalue.Parse(string(AppendJSON(nil, v, t)))
+func ToJSON(v types.Value, t types.Type) (jsonvalue.Doc, error) {
+	doc, perr := jsonvalue.Parse(string(AppendJSON(nil, v, t)))
 	if perr != nil {
-		return "", perr.DBError("the value of JSON of the value")
+		return jsonvalue.Doc{}, perr.DBError("the value of JSON of the value")
 	}
-	return text, nil
+	return doc, nil
 }
 
 // AppendJSON appends the value of JSON of v, a value of the type t, as
@@ -242,7 +236,11 @@ func fromJSON(dec *jsontext.Decoder, t types.Type) (types.Value, error) {
 	case t.Kind() == types.JSON && (k != jsontext.KindNull || !t.Nullable()):
 		raw, err := dec.ReadValue()
 		mustRead(err)
-		return types.JSONValue(string(raw)), nil
+		doc, perr := jsonvalue.Parse(string(raw))
+		if perr != nil {
+			return types.Value{}, types.ValueError(perr)
+		}
+		return types.JSONValue(doc), nil
 	case k == jsontext.KindNull:
 		mustRead(dec.SkipValue())
 		if !t.Nullable() {
@@ -324,7 +322,7 @@ func notTaken(k jsontext.Kind, t types.Type) error {
 func jsonNumber(text string, t types.Type) (types.Value, error) {
 	n, err := numeric.ParseNumber(text)
 	if err != nil {
-		return types.Value{}, valueError(err)
+		return types.Value{}, types.ValueError(err)
 	}
 	// The other kinds are not numeric: the caller passes a numeric type.
 	//exhaustive:ignore
@@ -332,25 +330,25 @@ func jsonNumber(text string, t types.Type) (types.Value, error) {
 	case types.Int64:
 		i, err := n.Int64()
 		if err != nil {
-			return types.Value{}, valueError(err)
+			return types.Value{}, types.ValueError(err)
 		}
 		return types.Int64Value(i), nil
 	case types.Uint64:
 		u, err := n.Uint64()
 		if err != nil {
-			return types.Value{}, valueError(err)
+			return types.Value{}, types.ValueError(err)
 		}
 		return types.Uint64Value(u), nil
 	case types.Decimal:
 		d, err := n.Decimal(t.Precision(), t.Scale())
 		if err != nil {
-			return types.Value{}, valueError(err)
+			return types.Value{}, types.ValueError(err)
 		}
 		return types.DecimalValue(d), nil
 	}
 	f, err := n.Float64()
 	if err != nil {
-		return types.Value{}, valueError(err)
+		return types.Value{}, types.ValueError(err)
 	}
 	return types.Float64Value(f), nil
 }

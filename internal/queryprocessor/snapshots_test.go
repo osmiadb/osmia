@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // setClock is a clock that stands still at the time that the test sets.
@@ -229,8 +230,8 @@ func TestAQueryFailsWhenTheEvaluationOfOneRowPassesTheLimit(t *testing.T) {
 		doc[i] = fmt.Sprintf(`{"k":%d}`, i)
 		candidate[i] = fmt.Sprintf(`{"k":%d}`, n-1-i)
 	}
-	array := func(elems []string) types.Value { return types.JSONValue("[" + strings.Join(elems, ",") + "]") }
-	batch(t, l, step("INSERT INTO t (id, doc) VALUES (1, $p1), (2, $p2)", types.JSONValue("[]"), array(doc)))
+	array := func(elems []string) types.Value { return typestest.JSON("[" + strings.Join(elems, ",") + "]") }
+	batch(t, l, step("INSERT INTO t (id, doc) VALUES (1, $p1), (2, $p2)", typestest.JSON("[]"), array(doc)))
 	rows := &queryRows{wait: func() { c.start(time.Minute) }}
 	err := l.Query(t.Context(), tenant.Key{}, "SELECT id, json_contains(doc, $p1) FROM t", paramsOf(array(candidate)), rows)
 	wantReason(t, "a query whose evaluation of one row passed the limit", err, reasons.SnapshotExpired)

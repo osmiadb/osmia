@@ -6,6 +6,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/cast"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // compareRow returns a row of the table wide, with the values of rowValues
@@ -26,7 +27,7 @@ func compareRow(t *testing.T) map[string]types.Value {
 		return v
 	}
 	row := map[string]types.Value{
-		"j": types.JSONValue(`{"a":1}`),
+		"j": typestest.JSON(`{"a":1}`),
 		"a": fromJSON("a", "[1, 2]"),
 		"r": fromJSON("r", `{"x": 1, "y": null}`),
 		"m": fromJSON("m", `{"k": [1]}`),

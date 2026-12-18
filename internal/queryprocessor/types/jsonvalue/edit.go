@@ -1,6 +1,10 @@
 package jsonvalue
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/osmiadb/osmia/internal/dberr"
+)
 
 // Set returns the text form doc with the text form value at the path p. It
 // follows p from the start. A step .key that is there goes on to the value
@@ -12,18 +16,18 @@ import "strings"
 // object, when a step [n] is on a value that is not an array, and when the
 // result nests objects and arrays deeper than MaxDepth. A p without steps
 // gives value.
-func Set(doc string, p Path, value string) (string, *PathError) {
+func Set(doc string, p Path, value string) (Doc, *PathError) {
 	if len(p) == 0 {
-		return value, nil
+		return Doc{text: value}, nil
 	}
 	if len(p)+Depth(value) > MaxDepth {
-		return "", pathErrorf("puts the value at a depth where the result nests objects and arrays more than the limit of %d levels", MaxDepth)
+		return Doc{}, pathError(dberr.Sprintf("puts the value at a depth where the result nests objects and arrays more than the limit of %d levels", MaxDepth))
 	}
 	start, end := 0, len(doc)
 	for k, s := range p {
 		v := doc[start:end]
 		if err := kindOf(v, s, k); err != nil {
-			return "", err
+			return Doc{}, err
 		}
 		cs, ce, ok := child(v, s)
 		if ok {
@@ -31,17 +35,17 @@ func Set(doc string, p Path, value string) (string, *PathError) {
 			continue
 		}
 		if s.IsIndex {
-			return "", pathErrorf("has the step %d [n], and the array there has no element n; an array does not grow", k+1)
+			return Doc{}, pathError(dberr.Sprintf("has the step %d [n], and the array there has no element n; an array does not grow", k+1))
 		}
 		rest, err := built(p[k+1:], k+1, value)
 		if err != nil {
-			return "", err
+			return Doc{}, err
 		}
 		at, member := insertion(v, s.Key, rest)
 		at += start
-		return doc[:at] + member + doc[at:], nil
+		return Doc{text: doc[:at] + member + doc[at:]}, nil
 	}
-	return doc[:start] + value + doc[end:], nil
+	return Doc{text: doc[:start] + value + doc[end:]}, nil
 }
 
 // kindOf fails when the step s, the step k of a path from 0, is on the
@@ -49,10 +53,10 @@ func Set(doc string, p Path, value string) (string, *PathError) {
 // that is not an object, or a step [n] on a value that is not an array.
 func kindOf(v string, s Step, k int) *PathError {
 	if s.IsIndex && v[0] != '[' {
-		return pathErrorf("has the step %d [n], and the value there is not an array", k+1)
+		return pathError(dberr.Sprintf("has the step %d [n], and the value there is not an array", k+1))
 	}
 	if !s.IsIndex && v[0] != '{' {
-		return pathErrorf("has the step %d .key, and the value there is not an object", k+1)
+		return pathError(dberr.Sprintf("has the step %d .key, and the value there is not an object", k+1))
 	}
 	return nil
 }
@@ -65,7 +69,7 @@ func built(p Path, first int, value string) (string, *PathError) {
 	var b strings.Builder
 	for k, s := range p {
 		if s.IsIndex {
-			return "", pathErrorf("has the step %d [n], and the value there is not an array", first+k+1)
+			return "", pathError(dberr.Sprintf("has the step %d [n], and the value there is not an array", first+k+1))
 		}
 		b.WriteByte('{')
 		b.WriteString(quote(s.Key))
@@ -98,15 +102,15 @@ func insertion(o, key, value string) (int, string) {
 // member of an object without its key, or an element of an array, whose
 // later elements move forward. A p that matches nothing gives doc. Remove
 // fails for a p without steps, as it would remove the whole document.
-func Remove(doc string, p Path) (string, *PathError) {
+func Remove(doc string, p Path) (Doc, *PathError) {
 	if len(p) == 0 {
-		return "", pathErrorf("is $ alone, and the whole document cannot be removed")
+		return Doc{}, pathError(dberr.Sprintf("is $ alone, and the whole document cannot be removed"))
 	}
 	start, end := 0, len(doc)
 	for _, s := range p[:len(p)-1] {
 		cs, ce, ok := child(doc[start:end], s)
 		if !ok {
-			return doc, nil
+			return Doc{text: doc}, nil
 		}
 		start, end = start+cs, start+ce
 	}
@@ -114,7 +118,7 @@ func Remove(doc string, p Path) (string, *PathError) {
 	last := p[len(p)-1]
 	from, to, ok := child(parent, last)
 	if !ok {
-		return doc, nil
+		return Doc{text: doc}, nil
 	}
 	if !last.IsIndex {
 		// The member begins at its key, before the value.
@@ -131,7 +135,7 @@ func Remove(doc string, p Path) (string, *PathError) {
 	case parent[from-1] == ',':
 		from--
 	}
-	return doc[:start+from] + doc[start+to:], nil
+	return Doc{text: doc[:start+from] + doc[start+to:]}, nil
 }
 
 // Work counts the work of Contains, and stops it.

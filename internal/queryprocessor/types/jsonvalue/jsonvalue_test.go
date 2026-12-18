@@ -50,7 +50,7 @@ func TestParseReturnsTheTextForm(t *testing.T) {
 		{`{"\u0041\n":1}`, `{"A\n":1}`},
 	} {
 		got, err := Parse(c.in)
-		if err != nil || got != c.want {
+		if err != nil || got.Text() != c.want {
 			t.Errorf("Parse(%q) = %q, %v, want %q", c.in, got, err, c.want)
 		}
 	}
@@ -70,7 +70,7 @@ func TestParseReturnsTheTextForm(t *testing.T) {
 			want = `"\r"`
 		}
 		in := `"\u` + strings.ToUpper(strconv.FormatUint(uint64(c)+0x10000, 16)[1:]) + `"`
-		if got, err := Parse(in); err != nil || got != want {
+		if got, err := Parse(in); err != nil || got.Text() != want {
 			t.Errorf("Parse(%q) = %q, %v, want %q", in, got, err, want)
 		}
 	}
@@ -83,7 +83,7 @@ func TestATextFormIsItsOwnTextForm(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Parse(%q): %v", in, err)
 		}
-		if again, err := Parse(form); err != nil || again != form {
+		if again, err := Parse(form.Text()); err != nil || again != form {
 			t.Errorf("Parse(%q) = %q, %v, want the text form itself", form, again, err)
 		}
 	}
@@ -233,7 +233,7 @@ func TestParseFollowsJSONTestSuite(t *testing.T) {
 			if e := perr.DBError("the file"); e.Reason() != reasons.InvalidValue {
 				t.Errorf("Parse of %s fails with %v, want INVALID_VALUE", name, e.Reason())
 			}
-		case got != independentTextForm(t, string(b)):
+		case got.Text() != independentTextForm(t, string(b)):
 			t.Errorf("Parse of %s = %q, want %q", name, got, independentTextForm(t, string(b)))
 		}
 	}
@@ -331,13 +331,13 @@ func FuzzParse(f *testing.F) {
 		if err != nil {
 			return
 		}
-		if want := independentTextForm(t, text); form != want {
+		if want := independentTextForm(t, text); form.Text() != want {
 			t.Fatalf("Parse(%q) = %q, want %q", text, form, want)
 		}
-		if again, err := Parse(form); err != nil || again != form {
+		if again, err := Parse(form.Text()); err != nil || again != form {
 			t.Fatalf("Parse(%q) = %q, %v, want the text form itself", form, again, err)
 		}
-		if !Equal(form, form) {
+		if !Equal(form.Text(), form.Text()) {
 			t.Fatalf("Equal(%q, itself) = false", form)
 		}
 	})

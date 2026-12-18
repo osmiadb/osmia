@@ -160,13 +160,13 @@ func decode(v *osmiav1.Value, want opt.Val[types.Type], depth int) (types.Value,
 	case *osmiav1.Value_Float64Value:
 		f, err := numeric.Float64(k.Float64Value)
 		if err != nil {
-			return types.Value{}, checkError(err)
+			return types.Value{}, types.ValueError(err)
 		}
 		return types.Float64Value(f), nil
 	case *osmiav1.Value_DecimalValue:
 		d, err := decimal.Parse(k.DecimalValue)
 		if err != nil {
-			return types.Value{}, checkError(err)
+			return types.Value{}, types.ValueError(err)
 		}
 		if typed && t.Kind() == types.Decimal && !d.FitsIn(t.Precision(), t.Scale()) {
 			return types.Value{}, dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("the DECIMAL has more digits than DECIMAL(%d, %d), its type", t.Precision(), t.Scale()))
@@ -179,7 +179,7 @@ func decode(v *osmiav1.Value, want opt.Val[types.Type], depth int) (types.Value,
 	case *osmiav1.Value_UuidValue:
 		u, err := uuidvalue.Parse(k.UuidValue)
 		if err != nil {
-			return types.Value{}, checkError(err)
+			return types.Value{}, types.ValueError(err)
 		}
 		return types.UUIDValue(u), nil
 	case *osmiav1.Value_TimestampValue:
@@ -201,11 +201,11 @@ func decode(v *osmiav1.Value, want opt.Val[types.Type], depth int) (types.Value,
 		}
 		return types.IntervalValue(iv), nil
 	case *osmiav1.Value_JsonValue:
-		text, err := jsonvalue.Parse(k.JsonValue)
+		doc, err := jsonvalue.Parse(k.JsonValue)
 		if err != nil {
-			return types.Value{}, checkError(err)
+			return types.Value{}, types.ValueError(err)
 		}
-		return types.JSONValue(text), nil
+		return types.JSONValue(doc), nil
 	case *osmiav1.Value_ArrayValue:
 		if err := nestable(depth); err != nil {
 			return types.Value{}, err
@@ -386,25 +386,6 @@ func magnitude(n int64) uint64 {
 		return uint64(-(n + 1)) + 1
 	}
 	return uint64(n)
-}
-
-// checkError returns err, the failure of the check of a value by its
-// package, as an error of the DB with the reason of the failure.
-func checkError(err error) error {
-	var r interface{ Reason() reasons.Error }
-	if errors.As(err, &r) {
-		//msgcheck:allow the packages of the values write messages with positions, numbers of digits, and limits, and no value
-		return dberr.New(r.Reason(), err.Error())
-	}
-	var j *jsonvalue.Error
-	if errors.As(err, &j) {
-		return j.DBError("it")
-	}
-	var u *uuidvalue.Error
-	if errors.As(err, &u) {
-		return u.DBError("it")
-	}
-	return err
 }
 
 // inPlace returns err, an error of a value, with place, which names the

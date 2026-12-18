@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // unlimited is a Work that never stops an evaluation.
@@ -52,7 +53,7 @@ func evalWith(t *testing.T, expr string, params []types.Value, w Work) (types.Va
 // size.
 var (
 	long      = types.StringValue(strings.Repeat("a", 64<<10))
-	longJSON  = types.JSONValue("[" + strings.Repeat("1,", 8<<10) + "1]")
+	longJSON  = typestest.JSON("[" + strings.Repeat("1,", 8<<10) + "1]")
 	longArray = types.ArrayValue(slices.Repeat([]types.Value{types.StringValue("a")}, 8<<10))
 )
 
@@ -128,7 +129,7 @@ func TestALongLoopStopsWithTheAccount(t *testing.T) {
 			}
 			parts[i] = fmt.Sprintf(`{"k":%d}`, k)
 		}
-		return types.JSONValue("[" + strings.Join(parts, ",") + "]")
+		return typestest.JSON("[" + strings.Join(parts, ",") + "]")
 	}
 	// Structs that differ only in a JSON field have one hash.
 	structs := func(n int, reverse bool) types.Value {
@@ -138,7 +139,7 @@ func TestALongLoopStopsWithTheAccount(t *testing.T) {
 			if reverse {
 				k = n - 1 - i
 			}
-			elems[i] = types.StructValue([]types.Value{types.JSONValue(fmt.Sprint(k))})
+			elems[i] = types.StructValue([]types.Value{typestest.JSON(fmt.Sprint(k))})
 		}
 		return types.ArrayValue(elems)
 	}

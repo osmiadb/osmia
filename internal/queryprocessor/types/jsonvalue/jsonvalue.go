@@ -7,12 +7,16 @@
 // surrogate pair, and objects and arrays that nest more than MaxDepth levels.
 // Whitespace may surround the value.
 //
-// The text form of a document is the value that the DB keeps. It has no
-// whitespace. The members of each object are in the order of the UTF-8 bytes
-// of their keys. Each number is as the document writes it. Each string escapes
-// only '"', '\', and the control characters U+0000 to U+001F: \b, \t, \n, \f,
-// and \r for those five, and \u00XX with lowercase hexadecimal digits for the
-// others. So the text form depends only on the content of the document.
+// The text form of a document is the value that the DB keeps, as a Doc. It
+// has no whitespace. The members of each object are in the order of the
+// UTF-8 bytes of their keys. Each number is as the document writes it. Each
+// string escapes only '"', '\', and the control characters U+0000 to
+// U+001F: \b, \t, \n, \f, and \r for those five, and \u00XX with lowercase
+// hexadecimal digits for the others. So the text form depends only on the
+// content of the document.
+//
+// The functions that read or change a document take its text form, the text
+// of a Doc, and trust it. Parse, Find, Set, and Remove return a Doc.
 //
 // Equal compares two documents as the operator = of SQL does. Elements reads
 // the elements of an array. ParsePath reads a path, Find and Scalar read the
@@ -41,46 +45,63 @@ import (
 // false, and null add no level.
 const MaxDepth = 100
 
+// Doc is a document in its text form. Only Parse and the functions of the
+// package that build a document from text forms make one, so a Doc is
+// always a valid document. The zero Doc is no document: no function returns
+// it without an error.
+type Doc struct {
+	text string
+}
+
+// Text returns the text form of the document.
+func (d Doc) Text() string { return d.text }
+
 // Error says why Parse refuses a text. Its message holds no part of the text,
 // only offsets and limits, because the text is data.
 type Error struct {
 	// problem says what is wrong with the text. It follows "it" in the
 	// message.
-	problem string
+	problem dberr.Msg
 }
 
 // Error returns the message.
-func (e *Error) Error() string { return "the text is not a valid JSON document: it " + e.problem }
+func (e *Error) Error() string { return e.Msg().String() }
+
+// Msg returns the message, which names the text "the text".
+func (e *Error) Msg() dberr.Msg {
+	return dberr.Sprintf("the text is not a valid JSON document: it %s", e.problem)
+}
+
+// Reason returns INVALID_VALUE.
+func (e *Error) Reason() reasons.Error { return reasons.InvalidValue }
 
 // DBError returns the error INVALID_VALUE for the text, which of names in
 // the message, such as "the parameter 2 of the statement 1". of names the
 // text by its place, and never holds a value of the data.
 func (e *Error) DBError(of string) *dberr.Error {
 	//msgcheck:allow of names a text by its place, and problem has only constants, offsets, and limits
-	return dberr.New(reasons.InvalidValue, of+" is not a valid JSON document: it "+e.problem)
+	return dberr.New(reasons.InvalidValue, of+" is not a valid JSON document: it "+e.problem.String())
 }
 
-// errorf returns the Error whose problem is the format with the arguments.
-// The arguments are offsets and limits.
-func errorf(format string, args ...any) *Error {
-	return &Error{problem: fmt.Sprintf(format, args...)}
-}
+// textError returns the Error whose problem is problem, which holds
+// offsets and limits.
+func textError(problem dberr.Msg) *Error { return &Error{problem: problem} }
 
-// Parse checks that text is a document of JSON, and returns its text form.
-// The offsets in the error count the bytes of text from 0.
-func Parse(text string) (string, *Error) {
+// Parse checks that text is a document of JSON, and returns it in its text
+// form. The offsets in the error count the bytes of text from 0.
+func Parse(text string) (Doc, *Error) {
 	if at, ok := invalidUTF8(text); ok {
-		return "", errorf("has a byte that is not valid UTF-8 at the byte offset %d", at)
+		return Doc{}, textError(dberr.Sprintf("has a byte that is not valid UTF-8 at the byte offset %d", at))
 	}
 	p := parser{dec: jsontext.NewDecoder(bytes.NewBufferString(text))}
 	if err := p.value(0); err != nil {
-		return "", p.problem(text, err)
+		return Doc{}, p.problem(text, err)
 	}
 	end := int(p.dec.InputOffset())
 	if rest := strings.TrimLeft(text[end:], " \t\n\r"); rest != "" {
-		return "", errorf("has text after its value, at the byte offset %d", len(text)-len(rest))
+		return Doc{}, textError(dberr.Sprintf("has text after its value, at the byte offset %d", len(text)-len(rest)))
 	}
-	return string(p.out), nil
+	return Doc{text: string(p.out)}, nil
 }
 
 // invalidUTF8 returns the offset of the first byte of s that is not valid
@@ -124,7 +145,7 @@ func (p *parser) value(depth int) error {
 	switch k := tok.Kind(); k {
 	case jsontext.KindBeginObject, jsontext.KindBeginArray:
 		if depth == MaxDepth {
-			return errorf("nests objects and arrays more than the limit of %d levels, at the byte offset %d", MaxDepth, p.dec.InputOffset()-1)
+			return textError(dberr.Sprintf("nests objects and arrays more than the limit of %d levels, at the byte offset %d", MaxDepth, p.dec.InputOffset()-1))
 		}
 		if k == jsontext.KindBeginObject {
 			return p.object(depth + 1)
@@ -227,10 +248,10 @@ func (p *parser) problem(text string, err error) *Error {
 		return e
 	}
 	if errors.Is(err, io.EOF) {
-		return errorf("has no value")
+		return textError(dberr.Sprintf("has no value"))
 	}
 	if errors.Is(err, io.ErrUnexpectedEOF) {
-		return errorf("ends before its value is complete")
+		return textError(dberr.Sprintf("ends before its value is complete"))
 	}
 	at := p.dec.InputOffset()
 	if se, ok := errors.AsType[*jsontext.SyntacticError](err); ok {
@@ -238,11 +259,11 @@ func (p *parser) problem(text string, err error) *Error {
 	}
 	switch {
 	case errors.Is(err, jsontext.ErrDuplicateName):
-		return errorf("has the same key twice in one object, at the byte offset %d", at)
+		return textError(dberr.Sprintf("has the same key twice in one object, at the byte offset %d", at))
 	case escapedSurrogate(text[min(int(at), len(text)):]):
-		return errorf("has a surrogate that is not part of a surrogate pair, at the byte offset %d", at)
+		return textError(dberr.Sprintf("has a surrogate that is not part of a surrogate pair, at the byte offset %d", at))
 	}
-	return errorf("has a syntax error at the byte offset %d", at)
+	return textError(dberr.Sprintf("has a syntax error at the byte offset %d", at))
 }
 
 // escapedSurrogate reports whether s begins with the escape of a surrogate:

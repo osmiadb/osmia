@@ -120,11 +120,11 @@ func ParamValue(v Value) (Value, error) {
 		}
 		return IntervalValue(iv), nil
 	case types.JSON:
-		text, err := jsonvalue.Parse(*v.JSON)
+		doc, err := jsonvalue.Parse(*v.JSON)
 		if err != nil {
 			return Value{}, err
 		}
-		return history.JSONValue(text), nil
+		return history.JSONValue(doc.Text()), nil
 	case types.Array:
 		elems, err := ParamValues(*v.Array, "an element of an Array")
 		if err != nil {

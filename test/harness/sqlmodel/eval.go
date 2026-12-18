@@ -569,7 +569,7 @@ func typedLiteral(kind syntax.TypeKind, text string) (outcome, error) {
 		if err != nil {
 			return outcome{}, NotRunForm("the JSON literal %q: %v", text, err)
 		}
-		return give(history.JSONValue(doc), types.Of(types.JSON)), nil
+		return give(history.JSONValue(doc.Text()), types.Of(types.JSON)), nil
 	}
 	return outcome{}, NotRunForm("a typed literal of the type %d", kind)
 }

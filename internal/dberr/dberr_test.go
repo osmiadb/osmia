@@ -34,6 +34,15 @@ func TestWireHasTheCodeTheMessageAndErrorInfo(t *testing.T) {
 	}
 }
 
+// NewMsg gives the error with the text of the Msg as its message, and the
+// metadata.
+func TestNewMsgHasTheTextOfTheMsg(t *testing.T) {
+	e := NewMsg(reasons.InvalidValue, Sprintf("the text has %d bytes", 3), FieldInt(reasons.MetadataLimit, 2))
+	if limit, ok := e.Value(reasons.MetadataLimit); e.Reason() != reasons.InvalidValue || e.Error() != "the text has 3 bytes" || !ok || limit != "2" {
+		t.Errorf("NewMsg = %v %q %q, want INVALID_VALUE with the text and the limit 2", e.Reason(), e.Error(), limit)
+	}
+}
+
 func TestInternalDoesNotSendTheCause(t *testing.T) {
 	cause := errors.New("the secret cause")
 	e := Internal(cause)

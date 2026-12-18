@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // groupOf returns the Group of the plan of sql, a SELECT of the table t (id
@@ -59,7 +60,7 @@ func groupOf(t *testing.T, sql string, rows ...[]types.Value) *plan.Group {
 func row(id int64, k string, v *int64) []types.Value {
 	out := []types.Value{types.Int64Value(id), types.Null(), types.Null(), types.Null()}
 	if k != "" {
-		out[1] = types.JSONValue(k)
+		out[1] = typestest.JSON(k)
 	}
 	if v != nil {
 		out[2] = types.Int64Value(*v)
@@ -130,16 +131,16 @@ func TestAGroupGivesARowForEachGroup(t *testing.T) {
 	sizeOf := func(vs ...types.Value) string { return "/" + strconv.Itoa(account.ValuesMemorySize(vs)) }
 	i := types.Int64Value
 	want := []string{
-		`{"a":1},3,3,2,16` + sizeOf(types.JSONValue(`{"a":1}`), i(3), i(3), i(2), i(16)),
+		`{"a":1},3,3,2,16` + sizeOf(typestest.JSON(`{"a":1}`), i(3), i(3), i(2), i(16)),
 		"NULL,2,1,1,7" + sizeOf(types.Null(), i(2), i(1), i(1), i(7)),
-		"[2],1,0,0,NULL" + sizeOf(types.JSONValue("[2]"), i(1), i(0), i(0), types.Null()),
+		"[2],1,0,0,NULL" + sizeOf(typestest.JSON("[2]"), i(1), i(0), i(0), types.Null()),
 	}
 	if err != nil || !slices.Equal(got, want) {
 		t.Errorf("the Group = %v with %q, want %q", err, got, want)
 	}
-	held := account.GroupMemorySize([]types.Value{types.JSONValue(`{"a":1}`)}, 4, 1) +
+	held := account.GroupMemorySize([]types.Value{typestest.JSON(`{"a":1}`)}, 4, 1) +
 		account.GroupMemorySize([]types.Value{types.Null()}, 4, 1) +
-		account.GroupMemorySize([]types.Value{types.JSONValue("[2]")}, 4, 1)
+		account.GroupMemorySize([]types.Value{typestest.JSON("[2]")}, 4, 1)
 	held += account.HashEntrySize([]types.Value{i(5)}) + account.HashEntrySize([]types.Value{i(6)}) + account.HashEntrySize([]types.Value{i(7)})
 	if peakMem != int64(held) || r.acct.Memory() != 0 {
 		t.Errorf("the Group peaked at %d bytes and left %d bytes, want %d and 0", peakMem, r.acct.Memory(), held)

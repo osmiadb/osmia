@@ -1147,14 +1147,14 @@ func decodePayload(t types.Type, maxField types.FieldID, b []byte) (types.Value,
 		}
 		return types.UUIDValue([16]byte(b)), nil
 	case types.JSON:
-		text, jerr := jsonvalue.Parse(string(b))
+		doc, jerr := jsonvalue.Parse(string(b))
 		if jerr != nil {
 			return types.Value{}, fmt.Errorf("the JSON value: %w", jerr)
 		}
-		if text != string(b) {
+		if doc.Text() != string(b) {
 			return types.Value{}, fmt.Errorf("the JSON value is not in its text form")
 		}
-		return types.JSONValue(text), nil
+		return types.JSONValue(doc), nil
 	case types.Array:
 		return decodeArray(t, maxField, b)
 	case types.Map:

@@ -322,7 +322,7 @@ func numberLiteral(l *syntax.Literal, negative bool, want expect) (*Expr, error)
 	case types.Uint64:
 		u, err := n.Uint64()
 		if err != nil {
-			return wrapNominal(failing(types.Of(types.Uint64), literalError(numberError(err), l.At)))
+			return wrapNominal(failing(types.Of(types.Uint64), literalError(types.ValueError(err), l.At)))
 		}
 		return wrapNominal(constantOf(types.Uint64Value(u), types.Of(types.Uint64)), nil)
 	case types.Float64:
@@ -355,21 +355,10 @@ func numberLiteral(l *syntax.Literal, negative bool, want expect) (*Expr, error)
 	return x, nil
 }
 
-// numberError returns err, a failure of package numeric, as an error of the
-// DB with its reason.
-func numberError(err error) error {
-	var r interface{ Reason() reasons.Error }
-	if errors.As(err, &r) {
-		//msgcheck:allow package numeric writes messages with the names of types, numbers of digits, and limits, and no value
-		return dberr.New(r.Reason(), err.Error())
-	}
-	return err
-}
-
 func int64Literal(n numeric.Number, at int) (*Expr, error) {
 	i, err := n.Int64()
 	if err != nil {
-		return failing(types.Of(types.Int64), literalError(numberError(err), at))
+		return failing(types.Of(types.Int64), literalError(types.ValueError(err), at))
 	}
 	return constantOf(types.Int64Value(i), types.Of(types.Int64)), nil
 }
@@ -377,7 +366,7 @@ func int64Literal(n numeric.Number, at int) (*Expr, error) {
 func float64Literal(n numeric.Number, at int) (*Expr, error) {
 	f, err := n.Float64()
 	if err != nil {
-		return failing(types.Of(types.Float64), literalError(numberError(err), at))
+		return failing(types.Of(types.Float64), literalError(types.ValueError(err), at))
 	}
 	return constantOf(types.Float64Value(f), types.Of(types.Float64)), nil
 }
@@ -396,7 +385,7 @@ func decimalOf(n numeric.Number, precision, scale int64, at int) (*Expr, error) 
 	}
 	d, err := n.Decimal(int(precision), int(scale))
 	if err != nil {
-		return failing(t, literalError(numberError(err), at))
+		return failing(t, literalError(types.ValueError(err), at))
 	}
 	return constantOf(types.DecimalValue(d), t), nil
 }

@@ -79,7 +79,7 @@ func (n *jnode) text() string {
 	if err != nil {
 		panic("harness: the model wrote a JSON text that does not parse: " + err.Error())
 	}
-	return doc
+	return doc.Text()
 }
 
 func (n *jnode) append(b []byte) []byte {

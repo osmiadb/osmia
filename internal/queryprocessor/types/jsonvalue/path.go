@@ -2,7 +2,6 @@ package jsonvalue
 
 import (
 	"encoding/json/jsontext"
-	"fmt"
 	"math"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -41,31 +40,35 @@ type Path []Step
 type PathError struct {
 	// problem says what is wrong. It follows the name of the place in the
 	// message.
-	problem string
+	problem dberr.Msg
 }
 
 // Error returns the message.
-func (e *PathError) Error() string { return "the path " + e.problem }
+func (e *PathError) Error() string { return e.Msg().String() }
+
+// Msg returns the message, which names the path "the path".
+func (e *PathError) Msg() dberr.Msg { return dberr.Sprintf("the path %s", e.problem) }
+
+// Reason returns INVALID_VALUE.
+func (e *PathError) Reason() reasons.Error { return reasons.InvalidValue }
 
 // DBError returns the error INVALID_VALUE, whose message begins with of:
 // the name of the place, such as "the path of the function json_value at
 // the offset 12". of never holds a value of the data.
 func (e *PathError) DBError(of string) *dberr.Error {
 	//msgcheck:allow of names a path by its place, and problem has only constants, offsets, and limits
-	return dberr.New(reasons.InvalidValue, of+" "+e.problem)
+	return dberr.New(reasons.InvalidValue, of+" "+e.problem.String())
 }
 
-// pathErrorf returns the PathError whose problem is the format with the
-// arguments, which are offsets, positions, and limits.
-func pathErrorf(format string, args ...any) *PathError {
-	return &PathError{problem: fmt.Sprintf(format, args...)}
-}
+// pathError returns the PathError whose problem is problem, which holds
+// offsets, positions, and limits.
+func pathError(problem dberr.Msg) *PathError { return &PathError{problem: problem} }
 
 // ParsePath returns the steps of the path text. It fails when text is not a
 // path. The offsets in the error count the bytes of text from 0.
 func ParsePath(text string) (Path, *PathError) {
 	if text == "" || text[0] != '$' {
-		return nil, pathErrorf("is not valid: it does not begin with $")
+		return nil, pathError(dberr.Sprintf("is not valid: it does not begin with $"))
 	}
 	var p Path
 	for i := 1; i < len(text); {
@@ -77,7 +80,7 @@ func ParsePath(text string) (Path, *PathError) {
 		case '[':
 			s, i, err = parseIndex(text, i+1)
 		default:
-			err = pathErrorf("is not valid: it has a step that is not .key, .\"key\", or [n] at the byte offset %d", i)
+			err = pathError(dberr.Sprintf("is not valid: it has a step that is not .key, .\"key\", or [n] at the byte offset %d", i))
 		}
 		if err != nil {
 			return nil, err
@@ -94,11 +97,11 @@ func parseKey(text string, i int) (Step, int, *PathError) {
 	if i < len(text) && text[i] == '"' {
 		end, ok := quotedEnd(text, i)
 		if !ok {
-			return Step{}, 0, pathErrorf("is not valid: it has a key in quotes without its closing quote, at the byte offset %d", i)
+			return Step{}, 0, pathError(dberr.Sprintf("is not valid: it has a key in quotes without its closing quote, at the byte offset %d", i))
 		}
 		key, err := jsontext.AppendUnquote(nil, text[i:end])
 		if err != nil {
-			return Step{}, 0, pathErrorf("is not valid: it has a key in quotes that is not a string of JSON, at the byte offset %d", i)
+			return Step{}, 0, pathError(dberr.Sprintf("is not valid: it has a key in quotes that is not a string of JSON, at the byte offset %d", i))
 		}
 		return Step{Key: string(key)}, end, nil
 	}
@@ -107,7 +110,7 @@ func parseKey(text string, i int) (Step, int, *PathError) {
 		i++
 	}
 	if i == start {
-		return Step{}, 0, pathErrorf("is not valid: it has a key that is not a letter, a digit, or _ or that begins with a digit, at the byte offset %d; write such a key in quotes", start)
+		return Step{}, 0, pathError(dberr.Sprintf("is not valid: it has a key that is not a letter, a digit, or _ or that begins with a digit, at the byte offset %d; write such a key in quotes", start))
 	}
 	return Step{Key: text[start:i]}, i, nil
 }
@@ -142,7 +145,7 @@ func parseIndex(text string, i int) (Step, int, *PathError) {
 		i++
 	}
 	if i == start || i == len(text) || text[i] != ']' {
-		return Step{}, 0, pathErrorf("is not valid: it has a step [ that is not [n] with n of decimal digits, at the byte offset %d", start-1)
+		return Step{}, 0, pathError(dberr.Sprintf("is not valid: it has a step [ that is not [n] with n of decimal digits, at the byte offset %d", start-1))
 	}
 	return Step{Index: n, IsIndex: true}, i + 1, nil
 }
@@ -151,18 +154,18 @@ func isLetter(c byte) bool { return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z'
 
 func isDigit(c byte) bool { return '0' <= c && c <= '9' }
 
-// Find returns the value at the path p in the text form doc, as a text
-// form, and true. It returns false when p matches nothing.
-func Find(doc string, p Path) (string, bool) {
+// Find returns the value at the path p in the text form doc, as a
+// document, and true. It returns false when p matches nothing.
+func Find(doc string, p Path) (Doc, bool) {
 	v := doc
 	for _, s := range p {
 		start, end, ok := child(v, s)
 		if !ok {
-			return "", false
+			return Doc{}, false
 		}
 		v = v[start:end]
 	}
-	return v, true
+	return Doc{text: v}, true
 }
 
 // child returns the offsets in the text form v of the value that the step s

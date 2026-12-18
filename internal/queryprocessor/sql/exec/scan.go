@@ -1158,7 +1158,10 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 // scanRows runs the Scan n: it passes the rows of its ranges, each with the
 // size of its key and of its value as the table stores them.
 func (r *run) scanRows(n *plan.Scan, env *bind.Env, left []types.Value, out emit) error {
-	return r.scan(n, env, left, func(row access.Row, size int) (bool, error) { return out(row.Values, size) })
+	return r.scan(n, env, left, func(row access.Row, size int) (bool, error) {
+		r.markLate(n, row)
+		return out(row.Values, size)
+	})
 }
 
 // scanWhere reads the rows of the ranges of s, the scan of a statement that

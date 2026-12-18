@@ -450,3 +450,20 @@ func TestTheStreamKeysRefuseATenantIDWithTheEndByte(t *testing.T) {
 		}
 	}
 }
+
+// The sizes of the fixed values of the keys of a Stream are the lengths of
+// the values that the encoders make.
+func TestTheSizesOfTheFixedValuesOfAStreamAreTheLengthsOfTheirEncodings(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		size, got int
+	}{
+		{"StreamEventIDValueSize", streamkey.StreamEventIDValueSize, len(streamkey.EncodeStreamEventIDValue([16]byte{}))},
+		{"StreamTenantStatsValueSize", streamkey.StreamTenantStatsValueSize, len(streamkey.EncodeStreamTenantStats(streamkey.StreamTenantStats{}))},
+		{"StreamShardStatsValueSize", streamkey.StreamShardStatsValueSize, len(streamkey.EncodeStreamShardStats(streamkey.StreamShardStats{}))},
+	} {
+		if tc.size != tc.got {
+			t.Errorf("%s = %d, want the length %d of the value", tc.name, tc.size, tc.got)
+		}
+	}
+}

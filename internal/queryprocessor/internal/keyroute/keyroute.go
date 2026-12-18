@@ -1,0 +1,149 @@
+// Package keyroute holds what the Query Processor knows of each kind of key
+// of the KV Store to route a read of it: the shard that holds the keys of
+// the kind, which also says whether they are the data of the rows of a
+// table, and whether they begin with the ID of an object.
+//
+// One table gives these facts for every kind of the list of keys. A new kind
+// does not compile until the table gives its facts, so no code routes a kind
+// by a fallback that it did not choose.
+package keyroute
+
+import (
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+)
+
+// Placement is the shard that holds the keys of a kind, in a read of
+// several shards.
+type Placement uint8
+
+// The placements of the kinds.
+const (
+	// Meta is the Meta Shard: the catalog, the ShardMap, the state of the
+	// cluster, and the jobs.
+	Meta Placement = iota + 1
+	// Global is the Global Shard, or the Meta Shard for a read without the
+	// Global Shard.
+	Global
+	// Stream is the Data Shard of the tenant of the key, or the Global Shard
+	// for a key with no tenant: the events of a Stream and the state of a
+	// Consumer. Each shard has its own stream_meta keys and its own keys of
+	// the state of a Consumer on the shard, under the prefix of no tenant.
+	Stream
+	// Fence is the Data Shard of the tenant of the key, which every key of
+	// the kind has.
+	Fence
+	// Outbox is the shard of the party of the key: the Data Shard of a
+	// tenant, or the Global Shard for no tenant. The outbox_meta keys of the
+	// state of the delivery are on each shard under the same bytes.
+	Outbox
+	// RowData is the Data Shard of the tenant of the key, or the shard of
+	// the tables without a tenant column for a table without one: the data
+	// of the rows of a table, which are its rows, its row ID map, and the
+	// entries of its indexes and of its unique constraints. The projection
+	// of the SHARED tables holds these keys of each SHARED table.
+	RowData
+	// Table is the Data Shard of the tenant of the key, or the shard of the
+	// tables without a tenant column for a table without one: the other
+	// keys of a table but its counters.
+	Table
+	// TableCounter is the Data Shard of the tenant of the key, or the Global
+	// Shard for a table without a tenant column: the projection of the
+	// SHARED tables holds no counter.
+	TableCounter
+)
+
+// Route is what the Query Processor knows of the keys of one kind.
+type Route struct {
+	Placement Placement
+	// Object is true when the keys begin with the ID of an object: the
+	// table of a row or of an entry, the Stream of an event, the object of
+	// a descriptor, or the namespace of a name.
+	Object bool
+}
+
+// RowData reports whether the keys are the data of the rows of a table.
+func (r Route) RowData() bool { return r.Placement == RowData }
+
+var (
+	meta         = Route{Placement: Meta}
+	metaObject   = Route{Placement: Meta, Object: true}
+	global       = Route{Placement: Global}
+	stream       = Route{Placement: Stream}
+	outbox       = Route{Placement: Outbox}
+	table        = Route{Placement: Table}
+	tableCounter = Route{Placement: TableCounter}
+	rowData      = Route{Placement: RowData, Object: true}
+)
+
+var routes = keys.NewTable(keys.Cases[Route]{
+	TableRow:          rowData,
+	IndexEntry:        rowData,
+	UniqueEntry:       rowData,
+	AutoIncrement:     tableCounter,
+	IdempotencyKey:    global,
+	Job:               meta,
+	StatementStats:    global,
+	Descriptor:        metaObject,
+	Name:              metaObject,
+	IdCounter:         meta,
+	ConsumerState:     stream,
+	Role:              meta,
+	Grant:             meta,
+	Token:             meta,
+	Issuer:            meta,
+	TokenHash:         meta,
+	ClusterState:      meta,
+	StreamEnd:         global,
+	ColumnarPart:      global,
+	ColumnarWatermark: table,
+	ShardMap:          meta,
+	RowIdCounter:      tableCounter,
+	RowIdMap:          rowData,
+	ColumnarMark:      table,
+	StreamEvent:       Route{Placement: Stream, Object: true},
+	StreamMeta:        stream,
+	ScheduleState:     global,
+	TenantFence:       Route{Placement: Fence},
+	OutboxMeta:        outbox,
+	OutboxPayload:     outbox,
+	InboxDedup:        outbox,
+	RetiredDedup:      outbox,
+	ControlState:      meta,
+})
+
+// Of returns the route of the keys of the kind k, or the zero Route for
+// the zero Kind.
+func Of(k keys.Kind) Route { return routes.Get(k) }
+
+// Key returns the kind of key and its route. found is false when no tag
+// begins key.
+func Key(key []byte) (k keys.Kind, r Route, found bool) {
+	k, found = keys.KindOf(key)
+	if !found {
+		return keys.Kind{}, Route{}, false
+	}
+	return k, routes.Get(k), true
+}
+
+// Object returns the kind of key, and the ID of the object at its start. The
+// ID is 0 when the keys of the kind do not begin with the ID of an object,
+// and when key ends before the ID.
+func Object(key []byte) (keys.Kind, uint64) {
+	kind, id, ok := keyspace.GroupID(key)
+	if ok && routes.Get(kind).Object {
+		return kind, id
+	}
+	return kind, 0
+}
+
+// RowDataTable returns the table of key when key is of the data of the rows
+// of a table, and false otherwise.
+func RowDataTable(key []byte) (ids.ObjectID, bool) {
+	kind, id, ok := keyspace.GroupID(key)
+	if !ok || !routes.Get(kind).RowData() {
+		return 0, false
+	}
+	return ids.ObjectID(id), true
+}

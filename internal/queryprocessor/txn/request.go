@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/keyroute"
 )
 
 // Request returns the commit request of t. The caller calls it before Close,
@@ -331,7 +332,7 @@ func (t *Tx) conflictReads() (reads, sharedReads []commitrequest.Range) {
 	noRows := defectOn(defectNoConflictCheck)
 	for r := range t.requested() {
 		rng := commitrequest.Range{Lower: r.Lower, Upper: r.Upper, ReversePrefix: r.prefix, ReverseRows: r.rows}
-		if noRows && tableData(r.Kind) {
+		if noRows && keyroute.Of(r.Kind).RowData() {
 			rng = commitrequest.Range{Lower: r.Lower, Upper: r.Lower}
 		}
 		if !t.reads.hasShared {

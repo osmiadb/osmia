@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -496,3 +497,43 @@ func checkStableOutboxValue[T any](t *testing.T, what string, v T, encode func(T
 
 // testTenantType is the tenant type ID of the tenants of the tests.
 const testTenantType = 1
+
+// MaxOutboxGroupMetaSize is the length of the value of a group with the
+// largest counts and a time that is not 0, for each kind of target and each
+// size of its namespace and its name, and the fixed sizes are the lengths of
+// their values.
+func TestTheSizesOfTheValuesOfEmitAsyncIntoAreTheLengthsOfTheirEncodings(t *testing.T) {
+	for _, kind := range []outboxkey.OutboxTargetKind{outboxkey.OutboxTargetStream, outboxkey.OutboxTargetQueue} {
+		for _, schema := range []int{0, 1, 127, 128, 1 << 14} {
+			for _, name := range []int{0, 5, 200} {
+				for _, oldest := range []ids.EpochMicros{-1, 1, math.MinInt64, math.MaxInt64} {
+					value, err := outboxkey.EncodeOutboxGroupMeta(outboxkey.OutboxGroupMeta{
+						PendingCount: math.MaxUint64, PendingBytes: math.MaxUint64, OldestEmittedAtMicros: oldest,
+						TargetKind: kind, TargetSchema: strings.Repeat("s", schema), TargetName: strings.Repeat("n", name),
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got, err := outboxkey.MaxOutboxGroupMetaSize(kind, schema, name); err != nil || got != len(value) {
+						t.Errorf("MaxOutboxGroupMetaSize(%d, %d, %d) = %d, %v, want %d", kind, schema, name, got, err, len(value))
+					}
+				}
+			}
+		}
+	}
+	if _, err := outboxkey.MaxOutboxGroupMetaSize(0, 1, 1); err == nil {
+		t.Error("MaxOutboxGroupMetaSize of no kind of target returned no error")
+	}
+	for _, tc := range []struct {
+		name      string
+		size, got int
+	}{
+		{"OutboxEntrySize", outboxkey.OutboxEntrySize, len(outboxkey.EncodeOutboxEntry(outboxkey.OutboxEntry{}))},
+		{"OutboxStatsSize", outboxkey.OutboxStatsSize, len(outboxkey.EncodeOutboxStats(outboxkey.OutboxStats{}))},
+		{"OutboxCountSize", outboxkey.OutboxCountSize, len(outboxkey.EncodeOutboxCount(math.MaxUint64))},
+	} {
+		if tc.size != tc.got {
+			t.Errorf("%s = %d, want the length %d of the value", tc.name, tc.size, tc.got)
+		}
+	}
+}

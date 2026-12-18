@@ -689,3 +689,62 @@ func TestTheConsumerValuesRefuseAnOverlongLength(t *testing.T) {
 		}
 	}
 }
+
+// The sizes of the values of the state of a Consumer are the lengths of the
+// values that the encoders make, for each size of the ordering key and of the
+// last error, missing or not, with the largest numbers.
+func TestTheSizesOfTheValuesOfAConsumerAreTheLengthsOfTheirEncodings(t *testing.T) {
+	sizes := []opt.Val[int]{opt.None[int](), opt.Some(0), opt.Some(1), opt.Some(127), opt.Some(128), opt.Some(255), opt.Some(1 << 10), opt.Some(1 << 14)}
+	text := func(n opt.Val[int]) opt.Val[string] {
+		if l, ok := n.Get(); ok {
+			return opt.Some(strings.Repeat("x", l))
+		}
+		return opt.None[string]()
+	}
+	for _, key := range sizes {
+		for _, last := range sizes {
+			ev := consumerkey.ConsumerEvent{
+				StreamEventRef: streamkey.StreamEventRef{Pos: math.MaxUint64, Size: math.MaxUint32},
+				Seq:            math.MaxUint64, EmittedAt: math.MaxInt64, VisibleAt: math.MaxInt64, OrderingKey: text(key),
+			}
+			for _, counts := range []bool{false, true} {
+				p := consumerkey.ConsumerPending{Event: ev, RedriveCount: math.MaxUint64, FromRedrive: true, LastError: text(last)}
+				if counts {
+					p.DeliverCount, p.DeferCount = math.MaxUint64, math.MaxUint64
+				}
+				if got, want := consumerkey.ConsumerPendingSize(key, last, counts), len(consumerkey.EncodeConsumerPending(p)); got != want {
+					t.Errorf("ConsumerPendingSize(%v, %v, %v) = %d, want %d", key, last, counts, got, want)
+				}
+			}
+			f := consumerkey.ConsumerInflight{
+				Event: ev, State: consumerkey.StateDelivering, DueAt: math.MaxInt64, DeliveredAt: math.MaxInt64, AckWaitMicros: math.MaxInt64,
+				Token: math.MaxUint64, ReceiptSeekEpoch: math.MaxUint64, DeliverCount: math.MaxUint64, DeferCount: math.MaxUint64, RedriveCount: math.MaxUint64,
+				LastError: text(last), FromRedrive: true,
+			}
+			if got, want := consumerkey.ConsumerInflightSize(key, last), len(consumerkey.EncodeConsumerInflight(f)); got != want {
+				t.Errorf("ConsumerInflightSize(%v, %v) = %d, want %d", key, last, got, want)
+			}
+			d := consumerkey.ConsumerDeadLetter{
+				Event: ev, Reason: consumerkey.DeadLetterMaxDefer, LastError: text(last),
+				DeliverCount: math.MaxUint64, DeferCount: math.MaxUint64, RedriveCount: math.MaxUint64,
+			}
+			if got, want := consumerkey.ConsumerDeadLetterSize(key, last), len(consumerkey.EncodeConsumerDeadLetter(d)); got != want {
+				t.Errorf("ConsumerDeadLetterSize(%v, %v) = %d, want %d", key, last, got, want)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name      string
+		size, got int
+	}{
+		{"ConsumerUnsettledValueSize", consumerkey.ConsumerUnsettledValueSize, len(consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{Pos: math.MaxUint64}))},
+		{"ConsumerShardMetaValueSize", consumerkey.ConsumerShardMetaValueSize, len(consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{}))},
+		{"ConsumerTenantStatsValueSize", consumerkey.ConsumerTenantStatsValueSize, len(consumerkey.EncodeConsumerTenantStats(consumerkey.ConsumerTenantStats{}))},
+		{"ConsumerTimeValueSize", consumerkey.ConsumerTimeValueSize, len(consumerkey.EncodeConsumerTimeValue(math.MaxInt64))},
+		{"ConsumerCountValueSize", consumerkey.ConsumerCountValueSize, len(consumerkey.EncodeConsumerHeldCount(math.MaxUint64))},
+	} {
+		if tc.size != tc.got {
+			t.Errorf("%s = %d, want the length %d of the value", tc.name, tc.size, tc.got)
+		}
+	}
+}

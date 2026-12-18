@@ -131,12 +131,12 @@ const (
 
 // The sizes of the fixed values of the keys of the kind consumer_state.
 const (
-	consumerShardMetaValueSize   = 8 + 1 + 10*8
-	consumerTenantStatsValueSize = 10*8 + 2*consumerBandCountsSize + 6*8 + 2
+	ConsumerShardMetaValueSize   = 8 + 1 + 10*8
+	ConsumerTenantStatsValueSize = 10*8 + 2*consumerBandCountsSize + 6*8 + 2
 	consumerBandCountsSize       = 5*8 + 8
-	consumerTimeValueSize        = 8
-	consumerCountValueSize       = 8
-	consumerUnsettledValueSize   = 16 + 8 + 8 + 8
+	ConsumerTimeValueSize        = 8
+	ConsumerCountValueSize       = 8
+	ConsumerUnsettledValueSize   = 16 + 8 + 8 + 8
 )
 
 // ConsumerBand is a band of the events of a Consumer for a tenant that are
@@ -1068,7 +1068,7 @@ const (
 // EncodeConsumerShardMeta returns the value of the key of the state of a
 // Consumer on a shard.
 func EncodeConsumerShardMeta(m ConsumerShardMeta) []byte {
-	v := keyenc.AppendTime(make([]byte, 0, consumerShardMetaValueSize), m.StartVisibleAt)
+	v := keyenc.AppendTime(make([]byte, 0, ConsumerShardMetaValueSize), m.StartVisibleAt)
 	var flags byte
 	if m.LatestMode {
 		flags |= consumerLatestModeFlag
@@ -1088,8 +1088,8 @@ func EncodeConsumerShardMeta(m ConsumerShardMeta) []byte {
 
 // DecodeConsumerShardMeta reads a value that EncodeConsumerShardMeta made.
 func DecodeConsumerShardMeta(value []byte) (ConsumerShardMeta, error) {
-	if len(value) != consumerShardMetaValueSize {
-		return ConsumerShardMeta{}, fmt.Errorf("decode the state of a Consumer on a shard: the value has %d bytes, want %d", len(value), consumerShardMetaValueSize)
+	if len(value) != ConsumerShardMetaValueSize {
+		return ConsumerShardMeta{}, fmt.Errorf("decode the state of a Consumer on a shard: the value has %d bytes, want %d", len(value), ConsumerShardMetaValueSize)
 	}
 	flags := value[8]
 	if flags&^(consumerLatestModeFlag|consumerBackfillDoneFlag) != 0 {
@@ -1349,7 +1349,7 @@ const consumerSeekBackfillFlag byte = 1 << 0
 // EncodeConsumerTenantStats returns the value of the key of the counts of a
 // Consumer for a tenant.
 func EncodeConsumerTenantStats(s ConsumerTenantStats) []byte {
-	v := make([]byte, 0, consumerTenantStatsValueSize)
+	v := make([]byte, 0, ConsumerTenantStatsValueSize)
 	backfill, hasBackfill := s.SeekBackfill.Get()
 	for _, n := range []uint64{s.SeekEpoch, s.OutOfStreamBytes, s.DLQCount, s.DLQBytes, s.HeldCount, s.MinHeldPos, s.NextEnqueueSeq, s.SeekFloorSeq, backfill.Seq, s.InStreamRedrivenBytes} {
 		v = binary.BigEndian.AppendUint64(v, n)
@@ -1368,8 +1368,8 @@ func EncodeConsumerTenantStats(s ConsumerTenantStats) []byte {
 // DecodeConsumerTenantStats reads a value that EncodeConsumerTenantStats
 // made.
 func DecodeConsumerTenantStats(value []byte) (ConsumerTenantStats, error) {
-	if len(value) != consumerTenantStatsValueSize {
-		return ConsumerTenantStats{}, fmt.Errorf("decode the counts of a Consumer for a tenant: the value has %d bytes, want %d", len(value), consumerTenantStatsValueSize)
+	if len(value) != ConsumerTenantStatsValueSize {
+		return ConsumerTenantStats{}, fmt.Errorf("decode the counts of a Consumer for a tenant: the value has %d bytes, want %d", len(value), ConsumerTenantStatsValueSize)
 	}
 	n := func(i int) uint64 { return binary.BigEndian.Uint64(value[8*i:]) }
 	bands := value[10*8:]
@@ -1414,6 +1414,41 @@ type ConsumerEvent struct {
 
 // consumerEventFixedSize is the size of the fixed fields of a ConsumerEvent.
 const consumerEventFixedSize = 8 + 4 + 8 + 8 + 8
+
+// consumerEventSize returns the size of a ConsumerEvent whose ordering key
+// has orderingKey bytes, or that has none.
+func consumerEventSize(orderingKey opt.Val[int]) int {
+	return consumerEventFixedSize + keyenc.OptionalSize(orderingKey)
+}
+
+// ConsumerPendingSize returns the size of the value that
+// EncodeConsumerPending makes of an event whose ordering key has
+// orderingKey bytes and whose last error has lastError bytes, or that has
+// none of them, with the counts of its deliveries and of its DEFERs when
+// counts is true: when one of them is not 0.
+func ConsumerPendingSize(orderingKey, lastError opt.Val[int], counts bool) int {
+	n := consumerEventSize(orderingKey) + 8 + 1 + keyenc.OptionalSize(lastError)
+	if counts {
+		n += 16
+	}
+	return n
+}
+
+// ConsumerInflightSize returns the size of the value that
+// EncodeConsumerInflight makes of an event whose ordering key has
+// orderingKey bytes and whose last error has lastError bytes, or that has
+// none of them.
+func ConsumerInflightSize(orderingKey, lastError opt.Val[int]) int {
+	return consumerEventSize(orderingKey) + 1 + 10*8 + 1 + keyenc.OptionalSize(lastError)
+}
+
+// ConsumerDeadLetterSize returns the size of the value that
+// EncodeConsumerDeadLetter makes of an event whose ordering key has
+// orderingKey bytes and whose last error has lastError bytes, or that has
+// none of them.
+func ConsumerDeadLetterSize(orderingKey, lastError opt.Val[int]) int {
+	return consumerEventSize(orderingKey) + 3*8 + 1 + keyenc.OptionalSize(lastError)
+}
 
 func appendConsumerEvent(v []byte, e ConsumerEvent) []byte {
 	v = binary.BigEndian.AppendUint64(streamkey.AppendEventRef(v, e.StreamEventRef), e.Seq)
@@ -1598,14 +1633,14 @@ type ConsumerUnsettled struct {
 // EncodeConsumerUnsettled returns the value of a key of an event that is not
 // settled.
 func EncodeConsumerUnsettled(u ConsumerUnsettled) []byte {
-	v := append(make([]byte, 0, consumerUnsettledValueSize), u.EventID[:]...)
+	v := append(make([]byte, 0, ConsumerUnsettledValueSize), u.EventID[:]...)
 	return appendPlace(binary.BigEndian.AppendUint64(v, u.Pos), u.Place)
 }
 
 // DecodeConsumerUnsettled reads a value that EncodeConsumerUnsettled made.
 func DecodeConsumerUnsettled(value []byte) (ConsumerUnsettled, error) {
-	if len(value) != consumerUnsettledValueSize {
-		return ConsumerUnsettled{}, fmt.Errorf("decode an event that is not settled: the value has %d bytes, want %d", len(value), consumerUnsettledValueSize)
+	if len(value) != ConsumerUnsettledValueSize {
+		return ConsumerUnsettled{}, fmt.Errorf("decode an event that is not settled: the value has %d bytes, want %d", len(value), ConsumerUnsettledValueSize)
 	}
 	return ConsumerUnsettled{EventID: [16]byte(value), Pos: binary.BigEndian.Uint64(value[16:]), Place: decodePlace(value[24:])}, nil
 }
@@ -1669,13 +1704,13 @@ func DecodeConsumerDeadLetter(value []byte) (ConsumerDeadLetter, error) {
 // by event ID: the time at which the event moved to the DLQ, in microseconds
 // since the Unix epoch.
 func EncodeConsumerTimeValue(at ids.EpochMicros) []byte {
-	return keyenc.AppendTime(make([]byte, 0, consumerTimeValueSize), at)
+	return keyenc.AppendTime(make([]byte, 0, ConsumerTimeValueSize), at)
 }
 
 // DecodeConsumerTimeValue reads a value that EncodeConsumerTimeValue made.
 func DecodeConsumerTimeValue(value []byte) (ids.EpochMicros, error) {
-	if len(value) != consumerTimeValueSize {
-		return 0, fmt.Errorf("decode the time of an event in the DLQ: the value has %d bytes, want %d", len(value), consumerTimeValueSize)
+	if len(value) != ConsumerTimeValueSize {
+		return 0, fmt.Errorf("decode the time of an event in the DLQ: the value has %d bytes, want %d", len(value), ConsumerTimeValueSize)
 	}
 	return keyenc.DecodeTime(value), nil
 }
@@ -1683,14 +1718,14 @@ func DecodeConsumerTimeValue(value []byte) (ids.EpochMicros, error) {
 // EncodeConsumerHeldCount returns the value of a key of a held position:
 // the number of the events that hold it.
 func EncodeConsumerHeldCount(count uint64) []byte {
-	return binary.BigEndian.AppendUint64(make([]byte, 0, consumerCountValueSize), count)
+	return binary.BigEndian.AppendUint64(make([]byte, 0, ConsumerCountValueSize), count)
 }
 
 // DecodeConsumerHeldCount reads a value that EncodeConsumerHeldCount made.
 // It fails on the count 0: a position that no event holds has no key.
 func DecodeConsumerHeldCount(value []byte) (uint64, error) {
-	if len(value) != consumerCountValueSize {
-		return 0, fmt.Errorf("decode the count of a held position: the value has %d bytes, want %d", len(value), consumerCountValueSize)
+	if len(value) != ConsumerCountValueSize {
+		return 0, fmt.Errorf("decode the count of a held position: the value has %d bytes, want %d", len(value), ConsumerCountValueSize)
 	}
 	n := binary.BigEndian.Uint64(value)
 	if n == 0 {

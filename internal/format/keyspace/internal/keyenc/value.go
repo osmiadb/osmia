@@ -52,6 +52,25 @@ func AppendField(v []byte, s string) []byte {
 	return append(binary.AppendUvarint(v, uint64(len(s))), s...)
 }
 
+// FieldSize returns the number of the bytes that AppendField appends for a
+// field of n bytes.
+func FieldSize(n int) int {
+	size := 1
+	for x := uint64(n); x >= 0x80; x >>= 7 {
+		size++
+	}
+	return size + n
+}
+
+// OptionalSize returns the number of the bytes that AppendOptional appends
+// for a field of n bytes, or for a field with no value.
+func OptionalSize(n opt.Val[int]) int {
+	if l, ok := n.Get(); ok {
+		return 1 + FieldSize(l)
+	}
+	return 1
+}
+
 // AppendOptional appends the byte 1 and the field s when field has a value,
 // and the byte 0 alone otherwise.
 func AppendOptional(v []byte, field opt.Val[string]) []byte {

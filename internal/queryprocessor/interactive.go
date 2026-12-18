@@ -17,10 +17,10 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
-	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/keyroute"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -531,8 +531,7 @@ func errSharedMoved() error {
 // verify pins the snapshot of the projection, when it is not pinned yet, and
 // checks the SHARED table of key, when it did not check it before.
 func (l *lazyShared) verify(key []byte) error {
-	kind, group, ok := keyspace.GroupID(key)
-	id := ids.ObjectID(group)
+	id, ok := keyroute.RowDataTable(key)
 	if l.pinned == nil {
 		if err := l.p.ref.Wait(l.ctx, l.floor); err != nil {
 			return err
@@ -557,7 +556,7 @@ func (l *lazyShared) verify(key []byte) error {
 			l.p.snapshots.watch(pinned.entry, holderTransaction, l.expire)
 		}
 	}
-	if !ok || (kind != keys.TableRow && kind != keys.IndexEntry && kind != keys.UniqueEntry && kind != keys.RowIdMap) {
+	if !ok {
 		return nil
 	}
 	if _, done := l.verified[id]; done {

@@ -454,6 +454,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -1437,14 +1438,13 @@ func (a *Adjudicator) fill(mutations []logentry.Mutation, marks []commitrequest.
 	var counters []filled
 	for _, m := range marks {
 		var v uint64
-		appendNumber := binary.AppendUvarint
 		switch m.Value {
 		case commitrequest.HighestObjectID:
 			v = a.ids.last()
 		case commitrequest.LeaderTime:
 			// The leader time does not go back, and starts after the epoch.
-			v = uint64(now.UnixNano())
-			appendNumber = binary.BigEndian.AppendUint64
+			out = append(out, logentry.TablePut{Key: m.Key, Value: m.FillLeaderTime(now, opt.None[[]byte]())})
+			continue
 		case commitrequest.Counter:
 			if r, ok := raises[string(m.Key)]; ok {
 				var c *counter
@@ -1469,10 +1469,10 @@ func (a *Adjudicator) fill(mutations []logentry.Mutation, marks []commitrequest.
 			v = high
 			counters = append(counters, filled{c: c, value: v})
 		}
-		value := make([]byte, 0, len(m.Prefix)+(1+len(m.Plus))*binary.MaxVarintLen64+len(m.Suffix))
-		value = appendNumber(append(value, m.Prefix...), v)
+		value := make([]byte, 0, m.EncodedLen())
+		value = binary.AppendUvarint(append(value, m.Prefix...), v)
 		for _, plus := range m.Plus {
-			value = appendNumber(value, v+plus)
+			value = binary.AppendUvarint(value, v+plus)
 		}
 		value = append(value, m.Suffix...)
 		out = append(out, logentry.TablePut{Key: m.Key, Value: value})

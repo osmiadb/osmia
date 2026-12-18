@@ -3,7 +3,6 @@ package queryprocessor
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"sync"
@@ -139,8 +138,8 @@ func decodeRecord(value []byte) (record, error) {
 	}
 	copy(r.hash[:], value[at:])
 	at += sha256.Size
-	r.committed = time.Unix(0, int64(binary.BigEndian.Uint64(value[at:])))
-	r.expires = time.Unix(0, int64(binary.BigEndian.Uint64(value[at+commitrequest.LeaderTimeBytes:])))
+	r.committed = commitrequest.DecodeLeaderTime([commitrequest.LeaderTimeBytes]byte(value[at:]))
+	r.expires = commitrequest.DecodeLeaderTime([commitrequest.LeaderTimeBytes]byte(value[at+commitrequest.LeaderTimeBytes:]))
 	r.response = value[header:]
 	return r, nil
 }

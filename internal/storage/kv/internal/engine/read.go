@@ -2,11 +2,11 @@ package engine
 
 import (
 	"bytes"
-	"container/heap"
 	"errors"
 	"fmt"
 	"sort"
 
+	"github.com/osmiadb/osmia/internal/heapx"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/datafile"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/manifest"
@@ -96,11 +96,11 @@ func (e *Engine) scan(s *Snapshot, r base.Range, fn func(key, value []byte) erro
 	}()
 	w := &walker{e: e, state: s.state, fn: fn}
 	srcs, w.dels = e.sources(s, r)
-	m := &merge{srcs: srcs, items: make([]base.Item, len(srcs))}
+	m := newMerge(srcs, false)
 	for i, src := range srcs {
 		if src.First() {
 			m.items[i] = src.Item()
-			m.h = append(m.h, i)
+			m.h.Push(i)
 			continue
 		}
 		if err := src.Err(); err != nil {
@@ -126,11 +126,11 @@ func (e *Engine) scanReverse(s *Snapshot, r base.Range, fn func(key, value []byt
 	}()
 	w := &walker{e: e, state: s.state, fn: fn}
 	srcs, w.dels = e.sources(s, r)
-	m := &merge{srcs: srcs, items: make([]base.Item, len(srcs)), rev: true}
+	m := newMerge(srcs, true)
 	for i, src := range srcs {
 		if src.Last() {
 			m.items[i] = src.Item()
-			m.h = append(m.h, i)
+			m.h.Push(i)
 			continue
 		}
 		if err := src.Err(); err != nil {
@@ -196,8 +196,8 @@ func (w *walker) hidden(i int, key []byte) bool {
 // items at which the sources in its heap are, which m.items holds. A source
 // that has an item at upper or after it stays at that item.
 func (w *walker) walk(m *merge, upper base.Upper) error {
-	if len(m.h) == 1 {
-		i := m.h[0]
+	if m.h.Len() == 1 {
+		i, _ := m.h.Peek()
 		return w.walkOne(i, m.srcs[i], upper)
 	}
 	return w.walkMerged(m, upper)
@@ -223,30 +223,34 @@ func (w *walker) walkOne(i int, src base.Iterator, upper base.Upper) error {
 // before upper, in the order of the keys, when it has a value and no newer
 // range deletion hides it.
 func (w *walker) walkMerged(m *merge, upper base.Upper) error {
-	heap.Init(m)
 	var key []byte
-	for m.Len() > 0 && upper.After(m.items[m.h[0]].Key) {
-		top := m.h[0]
+	for {
+		top, ok := m.h.Peek()
+		if !ok || !upper.After(m.items[top].Key) {
+			return nil
+		}
 		if err := w.emit(top, m.items[top]); err != nil {
 			return err
 		}
 		// The item of each source is valid until the source moves, so the
 		// key stays in a buffer of its own while the sources move.
 		key = append(key[:0], m.items[top].Key...)
-		for m.Len() > 0 && bytes.Equal(m.items[m.h[0]].Key, key) {
-			i := m.h[0]
+		for {
+			i, ok := m.h.Peek()
+			if !ok || !bytes.Equal(m.items[i].Key, key) {
+				break
+			}
 			if m.srcs[i].Next() {
 				m.items[i] = m.srcs[i].Item()
-				heap.Fix(m, 0)
+				m.h.Fix(0)
 				continue
 			}
 			if err := m.srcs[i].Err(); err != nil {
 				return err
 			}
-			heap.Pop(m)
+			m.h.Pop()
 		}
 	}
-	return nil
 }
 
 // walkReverse calls fn with the items of the sources of m not before lower,
@@ -254,8 +258,8 @@ func (w *walker) walkMerged(m *merge, upper base.Upper) error {
 // its heap are, which m.items holds. A source that has an item before lower
 // stays at that item.
 func (w *walker) walkReverse(m *merge, lower []byte) error {
-	if len(m.h) == 1 {
-		i := m.h[0]
+	if m.h.Len() == 1 {
+		i, _ := m.h.Peek()
 		return w.walkOneReverse(i, m.srcs[i], lower)
 	}
 	return w.walkMergedReverse(m, lower)
@@ -281,30 +285,34 @@ func (w *walker) walkOneReverse(i int, src base.Iterator, lower []byte) error {
 // of m not before lower, in the reverse order of the keys, when it has a value
 // and no newer range deletion hides it.
 func (w *walker) walkMergedReverse(m *merge, lower []byte) error {
-	heap.Init(m)
 	var key []byte
-	for m.Len() > 0 && bytes.Compare(m.items[m.h[0]].Key, lower) >= 0 {
-		top := m.h[0]
+	for {
+		top, ok := m.h.Peek()
+		if !ok || bytes.Compare(m.items[top].Key, lower) < 0 {
+			return nil
+		}
 		if err := w.emit(top, m.items[top]); err != nil {
 			return err
 		}
 		// The item of each source is valid until the source moves, so the
 		// key stays in a buffer of its own while the sources move.
 		key = append(key[:0], m.items[top].Key...)
-		for m.Len() > 0 && bytes.Equal(m.items[m.h[0]].Key, key) {
-			i := m.h[0]
+		for {
+			i, ok := m.h.Peek()
+			if !ok || !bytes.Equal(m.items[i].Key, key) {
+				break
+			}
 			if m.srcs[i].Prev() {
 				m.items[i] = m.srcs[i].Item()
-				heap.Fix(m, 0)
+				m.h.Fix(0)
 				continue
 			}
 			if err := m.srcs[i].Err(); err != nil {
 				return err
 			}
-			heap.Pop(m)
+			m.h.Pop()
 		}
 	}
-	return nil
 }
 
 // emit calls fn with the key and the value of it, the item of the source i,
@@ -338,15 +346,21 @@ func (w *walker) emit(i int, it base.Item) error {
 // ordered descending while the newer source still wins for equal keys.
 type merge struct {
 	srcs  []base.Iterator
-	items []base.Item // the item of each source
-	h     []int       // the indexes of the sources that are at an item
+	items []base.Item     // the item of each source
+	h     heapx.Heap[int] // the indexes of the sources that are at an item
 	rev   bool
 }
 
-func (m *merge) Len() int { return len(m.h) }
+// newMerge returns an empty merge of srcs, in the reverse order of the keys
+// when rev is true.
+func newMerge(srcs []base.Iterator, rev bool) *merge {
+	m := &merge{srcs: srcs, items: make([]base.Item, len(srcs)), rev: rev}
+	m.h = heapx.New(m.less)
+	return m
+}
 
-func (m *merge) Less(a, b int) bool {
-	i, j := m.h[a], m.h[b]
+// less reports whether the source i comes before the source j.
+func (m *merge) less(i, j int) bool {
 	if c := bytes.Compare(m.items[i].Key, m.items[j].Key); c != 0 {
 		if m.rev {
 			return c > 0
@@ -354,17 +368,6 @@ func (m *merge) Less(a, b int) bool {
 		return c < 0
 	}
 	return i < j
-}
-
-func (m *merge) Swap(a, b int) { m.h[a], m.h[b] = m.h[b], m.h[a] }
-
-func (m *merge) Push(x any) { m.h = append(m.h, x.(int)) }
-
-func (m *merge) Pop() any {
-	n := len(m.h) - 1
-	x := m.h[n]
-	m.h = m.h[:n]
-	return x
 }
 
 // runIter is a base.Iterator over the items of a run whose keys are in

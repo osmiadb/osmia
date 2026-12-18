@@ -207,7 +207,7 @@ func scanOf(n plan.Node) *plan.Scan {
 // whose part fails.
 func (r *run) topShards(n *plan.Sort, k int64, env *bind.Env, views []ShardView, scope *account.Statement) ([]held, error) {
 	parts := make([][]held, len(views))
-	sizes := make([]largest, len(views))
+	sizes := make([][]int, len(views))
 	errs := make([]error, len(views))
 	background.ForkJoin(len(views), func(i int) {
 		sr, senv := r.onShard(views[i], env)

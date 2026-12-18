@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/heapx"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -1135,12 +1136,10 @@ func (r *run) splitOrderWhere(where *plan.BitmapExpr, orderKey catalog.Key, left
 func (r *run) runHeapPage(pp *plan.PagePlan, scan func(fn func(row access.Row, size int) (bool, error)) error, hasTok bool, tok decodedPageToken, page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
 	isPrev := hasTok && tok.isPrev
 	maxHeap := uint64(page.Size) + 1
-	initCap := int(min(maxHeap, 1024))
 
 	heapScope := r.acct.Scope()
 	defer heapScope.Release()
 
-	h := make([]held, 0, initCap)
 	better := func(a, b held) bool {
 		c := compareTuple(a.keys, b.keys, pp.Order)
 		if isPrev {
@@ -1148,6 +1147,8 @@ func (r *run) runHeapPage(pp *plan.PagePlan, scan func(fn func(row access.Row, s
 		}
 		return c < 0
 	}
+	// bounded holds the best rows that came, with the worst of them first.
+	bounded := heapx.New(func(a, b held) bool { return better(b, a) })
 
 	err := scan(func(row access.Row, size int) (bool, error) {
 		keys, err := r.heldPageOrderKey(pp, row.Values, env)
@@ -1178,30 +1179,31 @@ func (r *run) runHeapPage(pp *plan.PagePlan, scan func(fn func(row access.Row, s
 		}
 		heldSize := account.SortRowOverhead + account.RowMemorySize(size, row.Values) + orderKeysMemorySize(pp.Order, keys)
 		cand := held{row: row.Values, keys: keys, size: heldSize}
-		if uint64(len(h)) < maxHeap {
+		if uint64(bounded.Len()) < maxHeap {
 			if err := heapScope.Hold(heldSize); err != nil {
 				return false, err
 			}
-			h = append(h, cand)
-			pageHeapSiftUp(h, len(h)-1, better)
+			bounded.Push(cand)
 			return true, nil
 		}
-		if !better(cand, h[0]) {
+		worst, _ := bounded.Peek()
+		if !better(cand, worst) {
 			return true, nil
 		}
-		evicted := h[0].size
+		evicted := worst.size
 		heapScope.ReleaseBytes(evicted)
 		if err := heapScope.Hold(heldSize); err != nil {
+			//msgcheck:allow evicted is the count of bytes that account gave the row, not a value of the row
 			_ = heapScope.Hold(evicted)
 			return false, err
 		}
-		h[0] = cand
-		pageHeapSiftDown(h, 0, better)
+		bounded.Replace(0, cand)
 		return true, nil
 	})
 	if err != nil {
 		return 0, PageTokens{}, err
 	}
+	h := bounded.Take()
 
 	hasMore := uint64(len(h)) > uint64(page.Size)
 	if hasMore {
@@ -1301,36 +1303,4 @@ func compareTuple(a, b []types.Value, order []bind.SortKey) int {
 		}
 	}
 	return 0
-}
-
-// pageHeapSiftUp maintains the worst element at h[0] (i.e. parent is worse
-// than or equal to children under better).
-func pageHeapSiftUp(h []held, i int, better func(a, b held) bool) {
-	for i > 0 {
-		p := (i - 1) / 2
-		if !better(h[p], h[i]) {
-			break
-		}
-		h[p], h[i] = h[i], h[p]
-		i = p
-	}
-}
-
-func pageHeapSiftDown(h []held, i int, better func(a, b held) bool) {
-	n := len(h)
-	for {
-		left := 2*i + 1
-		if left >= n {
-			break
-		}
-		worst := left
-		if right := left + 1; right < n && better(h[worst], h[right]) {
-			worst = right
-		}
-		if !better(h[i], h[worst]) {
-			break
-		}
-		h[i], h[worst] = h[worst], h[i]
-		i = worst
-	}
 }

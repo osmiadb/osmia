@@ -16,7 +16,8 @@
 //   - generated definitions: packages under internal/gen/. They import no other
 //     internal package.
 //   - leaf foundation packages (Leaf): errors, cron expressions, time zones,
-//     version, the tokens that clients make, and the kinds of disk errors.
+//     version, the tokens that clients make, the kinds of disk errors, and
+//     the generic heap.
 //     They import only other leaf packages and internal/gen/.
 //   - platform foundation packages (Platform): logs, metrics, background
 //     execution, the clock, the file system, the memory limit, and the test
@@ -173,6 +174,7 @@ var defaultRules = Rules{
 		"dberr",
 		"environment/diskerr",
 		"fencetoken",
+		"heapx",
 		"tzdata",
 		"version",
 	},

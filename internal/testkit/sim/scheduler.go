@@ -1,13 +1,14 @@
 package sim
 
 import (
-	"container/heap"
 	"fmt"
 	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/osmiadb/osmia/internal/heapx"
 )
 
 // Mode is how a Scheduler picks the actor of the next step.
@@ -101,12 +102,11 @@ type Scheduler struct {
 	steps uint64
 
 	// future holds the events that are not due, with the earliest first.
-	future eventHeap
+	future heapx.Heap[*Event]
 	actors map[ActorID]*actor
-	// runnable holds the actors that have a due event: in the order of
-	// their names for Uniform, and as a heap of the highest priority first
-	// for PCT.
-	runnable []*actor
+	// runnable holds the actors that have a due event: a byName for
+	// Uniform, and a byPriority for PCT.
+	runnable runQueue
 
 	// last is the actor of the last step, and streak the number of steps
 	// in a row that picked it while other actors were runnable.
@@ -165,7 +165,7 @@ func (e *Event) Cancel() bool {
 	defer s.mu.Unlock()
 	switch e.state {
 	case pending:
-		heap.Remove(&s.future, e.index)
+		s.future.Remove(e.index)
 	case due:
 		a := e.actor
 		a.live--
@@ -191,6 +191,7 @@ func NewScheduler(cfg SchedulerConfig) *Scheduler {
 		seed:   cfg.Seed,
 		pick:   Stream(cfg.Seed, "sched/pick"),
 		actors: map[ActorID]*actor{},
+		future: heapx.NewIndexed(eventBefore, func(e *Event, i int) { e.index = i }),
 	}
 	setup := Stream(cfg.Seed, "sched/setup")
 	modeDraw, depthDraw := setup.IntN(2), setup.IntN(2)
@@ -200,6 +201,11 @@ func NewScheduler(cfg SchedulerConfig) *Scheduler {
 	case Uniform, PCT:
 	default:
 		panic(fmt.Sprintf("sim: the scheduler mode is %d; it must be uniform or pct", cfg.Mode))
+	}
+	if s.mode == Uniform {
+		s.runnable = &byName{}
+	} else {
+		s.runnable = newByPriority()
 	}
 	switch s.depth {
 	case 0:
@@ -248,7 +254,7 @@ func (s *Scheduler) Steps() uint64 {
 func (s *Scheduler) Pending() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.runnable) > 0 || len(s.future) > 0
+	return s.runnable.len() > 0 || s.future.Len() > 0
 }
 
 // At schedules fn on actor at the virtual time at, and returns the event.
@@ -262,7 +268,7 @@ func (s *Scheduler) At(at time.Duration, actor ActorID, fn func()) *Event {
 	if e.at <= s.now {
 		s.dueLocked(e)
 	} else {
-		heap.Push(&s.future, e)
+		s.future.Push(e)
 	}
 	return e
 }
@@ -313,22 +319,28 @@ func (s *Scheduler) dueLocked(e *Event) {
 	a.ready = append(a.ready, e)
 	a.live++
 	if a.index < 0 {
-		s.run(a)
+		s.runnable.add(a)
 	}
 }
 
 // nextLocked takes the event of the next step, or returns nil.
 func (s *Scheduler) nextLocked() *Event {
-	if len(s.runnable) == 0 {
-		if len(s.future) == 0 {
+	if s.runnable.len() == 0 {
+		first, ok := s.future.Peek()
+		if !ok {
 			return nil
 		}
-		s.now = s.future[0].at
-		for len(s.future) > 0 && s.future[0].at <= s.now {
-			s.dueLocked(heap.Pop(&s.future).(*Event))
+		s.now = first.at
+		for {
+			e, ok := s.future.Peek()
+			if !ok || e.at > s.now {
+				break
+			}
+			s.future.Pop()
+			s.dueLocked(e)
 		}
 	}
-	a := s.pickLocked()
+	a := s.runnable.pick(s.pick)
 	s.steps++
 	if s.mode == PCT {
 		s.prioritizeLocked(a)
@@ -359,14 +371,7 @@ func (s *Scheduler) nextLocked() *Event {
 func (s *Scheduler) idleLocked(a *actor) {
 	clear(a.ready[a.head:])
 	a.ready, a.head = a.ready[:0], 0
-	s.unrun(a)
-}
-
-func (s *Scheduler) pickLocked() *actor {
-	if s.mode == Uniform {
-		return s.runnable[s.pick.IntN(len(s.runnable))]
-	}
-	return s.runnable[0]
+	s.runnable.remove(a)
 }
 
 // prioritizeLocked drops the priority of a, the actor of this step, at a
@@ -374,7 +379,7 @@ func (s *Scheduler) pickLocked() *actor {
 // actors were runnable.
 func (s *Scheduler) prioritizeLocked(a *actor) {
 	switch {
-	case len(s.runnable) == 1:
+	case s.runnable.len() == 1:
 		s.streak = 0
 	case a == s.last:
 		s.streak++
@@ -391,109 +396,94 @@ func (s *Scheduler) prioritizeLocked(a *actor) {
 		s.streak = 0
 		a.prio = s.floor
 		s.floor--
-		heap.Fix(actorHeap{s}, a.index)
+		s.runnable.fix(a)
 	}
 }
 
-// run adds a to the runnable actors.
-func (s *Scheduler) run(a *actor) {
-	if s.mode == Uniform {
-		i, _ := slices.BinarySearchFunc(s.runnable, a.id, func(b *actor, id ActorID) int { return strings.Compare(string(b.id), string(id)) })
-		s.runnable = slices.Insert(s.runnable, i, a)
-		s.renumber(i)
-		return
-	}
-	heap.Push(actorHeap{s}, a)
+// runQueue holds the runnable actors of a Scheduler, and keeps the index of
+// each actor at its place in the queue.
+type runQueue interface {
+	len() int
+	add(a *actor)
+	remove(a *actor)
+	// fix restores the order of the queue after the priority of a changed.
+	fix(a *actor)
+	// pick returns the actor of the next step, drawn from rng when the
+	// queue picks at random.
+	pick(rng *rand.Rand) *actor
 }
 
-// unrun removes a from the runnable actors.
-func (s *Scheduler) unrun(a *actor) {
-	if s.mode == Uniform {
-		i := a.index
-		s.runnable = slices.Delete(s.runnable, i, i+1)
-		a.index = -1
-		s.renumber(i)
-		return
-	}
-	heap.Remove(actorHeap{s}, a.index)
+// byName holds the runnable actors of a Uniform Scheduler in the order of
+// their names, and picks one at random.
+type byName struct{ actors []*actor }
+
+func (q *byName) len() int { return len(q.actors) }
+
+func (q *byName) add(a *actor) {
+	i, _ := slices.BinarySearchFunc(q.actors, a.id, func(b *actor, id ActorID) int { return strings.Compare(string(b.id), string(id)) })
+	q.actors = slices.Insert(q.actors, i, a)
+	q.renumber(i)
 }
 
-// renumber sets the index of each Uniform runnable actor from place i on.
-func (s *Scheduler) renumber(i int) {
-	for ; i < len(s.runnable); i++ {
-		s.runnable[i].index = i
-	}
-}
-
-// actorHeap is the heap of the runnable actors of a PCT Scheduler, with the
-// highest priority first. Actors of the same priority come in the order of
-// their names.
-type actorHeap struct{ s *Scheduler }
-
-func (h actorHeap) Len() int { return len(h.s.runnable) }
-
-func (h actorHeap) Less(i, j int) bool {
-	a, b := h.s.runnable[i], h.s.runnable[j]
-	if a.prio != b.prio {
-		return a.prio > b.prio
-	}
-	return a.id < b.id
-}
-
-func (h actorHeap) Swap(i, j int) {
-	r := h.s.runnable
-	r[i], r[j] = r[j], r[i]
-	r[i].index, r[j].index = i, j
-}
-
-func (h actorHeap) Push(x any) {
-	a := x.(*actor)
-	a.index = len(h.s.runnable)
-	h.s.runnable = append(h.s.runnable, a)
-}
-
-func (h actorHeap) Pop() any {
-	r := h.s.runnable
-	a := r[len(r)-1]
-	r[len(r)-1] = nil
-	h.s.runnable = r[:len(r)-1]
+func (q *byName) remove(a *actor) {
+	i := a.index
+	q.actors = slices.Delete(q.actors, i, i+1)
 	a.index = -1
+	q.renumber(i)
+}
+
+// fix does nothing: the order of names does not depend on priorities.
+func (q *byName) fix(*actor) {}
+
+func (q *byName) pick(rng *rand.Rand) *actor { return q.actors[rng.IntN(len(q.actors))] }
+
+// renumber sets the index of each actor from place i on.
+func (q *byName) renumber(i int) {
+	for ; i < len(q.actors); i++ {
+		q.actors[i].index = i
+	}
+}
+
+// byPriority holds the runnable actors of a PCT Scheduler, with the highest
+// priority first. Actors of the same priority come in the order of their
+// names.
+type byPriority struct{ h heapx.Heap[*actor] }
+
+func newByPriority() *byPriority {
+	return &byPriority{h: heapx.NewIndexed(
+		func(a, b *actor) bool {
+			if a.prio != b.prio {
+				return a.prio > b.prio
+			}
+			return a.id < b.id
+		},
+		func(a *actor, i int) { a.index = i },
+	)}
+}
+
+func (q *byPriority) len() int { return q.h.Len() }
+
+func (q *byPriority) add(a *actor) { q.h.Push(a) }
+
+func (q *byPriority) remove(a *actor) { q.h.Remove(a.index) }
+
+func (q *byPriority) fix(a *actor) { q.h.Fix(a.index) }
+
+func (q *byPriority) pick(*rand.Rand) *actor {
+	a, _ := q.h.Peek()
 	return a
 }
 
-// eventHeap is a heap of pending events, with the earliest first. Events of
+// eventBefore orders the pending events with the earliest first. Events of
 // the same time come in the order of the names of their actors, and of their
 // scheduling on one actor, so the order does not depend on which goroutine
 // scheduled first.
-type eventHeap []*Event
-
-func (h eventHeap) Len() int { return len(h) }
-
-func (h eventHeap) Less(i, j int) bool {
-	if h[i].at != h[j].at {
-		return h[i].at < h[j].at
+func eventBefore(a, b *Event) bool {
+	if a.at != b.at {
+		return a.at < b.at
 	}
-	if h[i].actor != h[j].actor {
-		return h[i].actor.id < h[j].actor.id
+	if a.actor != b.actor {
+		return a.actor.id < b.actor.id
 	}
-	return h[i].seq < h[j].seq
-}
-
-func (h eventHeap) Swap(i, j int) {
-	h[i], h[j] = h[j], h[i]
-	h[i].index, h[j].index = i, j
-}
-
-func (h *eventHeap) Push(x any) {
-	e := x.(*Event)
-	e.index = len(*h)
-	*h = append(*h, e)
-}
-
-func (h *eventHeap) Pop() any {
-	old := *h
-	e := old[len(old)-1]
-	old[len(old)-1] = nil
-	*h = old[:len(old)-1]
-	return e
+	return a.seq < b.seq
 }

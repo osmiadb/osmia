@@ -18,7 +18,7 @@ import (
 type Cursor struct {
 	s *Snapshot
 	w walker
-	m merge
+	m *merge
 	// err is ErrClosed after Close, and else the error of a source that
 	// failed: a source that failed gives no item after that.
 	err error
@@ -30,8 +30,9 @@ func (s *Snapshot) Cursor() (*Cursor, error) {
 		return nil, err
 	}
 	c := &Cursor{s: s, w: walker{e: s.e, state: s.state}}
-	c.m.srcs, c.w.dels = s.e.sources(s, base.Range{Upper: base.NoUpper()})
-	c.m.items = make([]base.Item, len(c.m.srcs))
+	var srcs []base.Iterator
+	srcs, c.w.dels = s.e.sources(s, base.Range{Upper: base.NoUpper()})
+	c.m = newMerge(srcs, false)
 	return c, nil
 }
 
@@ -54,7 +55,7 @@ func (c *Cursor) Scan(r base.Range, fn func(key, value []byte) error) error {
 		c.w.buf = nil
 	}()
 	c.m.rev = false
-	c.m.h = c.m.h[:0]
+	c.m.h.Clear()
 	for i, src := range c.m.srcs {
 		if run, ok := src.(*runIter); ok {
 			run.SetBounds(r)
@@ -68,13 +69,13 @@ func (c *Cursor) Scan(r base.Range, fn func(key, value []byte) error) error {
 		}
 		c.m.items[i] = src.Item()
 		if r.Upper.After(c.m.items[i].Key) {
-			c.m.h = append(c.m.h, i)
+			c.m.h.Push(i)
 		}
 	}
-	if len(c.m.h) == 0 {
+	if c.m.h.Len() == 0 {
 		return nil
 	}
-	err := c.w.walk(&c.m, r.Upper)
+	err := c.w.walk(c.m, r.Upper)
 	for _, src := range c.m.srcs {
 		if serr := src.Err(); serr != nil {
 			c.err = serr
@@ -102,7 +103,7 @@ func (c *Cursor) ScanReverse(r base.Range, fn func(key, value []byte) error) err
 		c.w.buf = nil
 	}()
 	c.m.rev = true
-	c.m.h = c.m.h[:0]
+	c.m.h.Clear()
 	u, hasUpper := r.Upper.Key()
 	for i, src := range c.m.srcs {
 		if run, ok := src.(*runIter); ok {
@@ -123,13 +124,13 @@ func (c *Cursor) ScanReverse(r base.Range, fn func(key, value []byte) error) err
 		}
 		c.m.items[i] = src.Item()
 		if bytes.Compare(c.m.items[i].Key, r.Lower) >= 0 {
-			c.m.h = append(c.m.h, i)
+			c.m.h.Push(i)
 		}
 	}
-	if len(c.m.h) == 0 {
+	if c.m.h.Len() == 0 {
 		return nil
 	}
-	err := c.w.walkReverse(&c.m, r.Lower)
+	err := c.w.walkReverse(c.m, r.Lower)
 	for _, src := range c.m.srcs {
 		if serr := src.Err(); serr != nil {
 			c.err = serr

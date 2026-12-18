@@ -113,7 +113,6 @@
 package background
 
 import (
-	"container/heap"
 	"fmt"
 	"slices"
 	"strings"
@@ -121,6 +120,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/heapx"
 )
 
 // Class is a class of tasks. Pause and Resume stop and start the tasks of
@@ -227,6 +227,10 @@ func New(o Options) *Executor {
 		clock: c, stepped: o.Stepped, pick: o.Pick,
 		steps: make(map[string]int),
 		rearm: make(chan struct{}, 1),
+	}
+	for c := range classCount {
+		e.waiting[c] = newDeadlines()
+		e.elapsing[c] = newDeadlines()
 	}
 	e.cond.L = &e.mu
 	e.started = e.elapsedNow()
@@ -368,7 +372,7 @@ func (e *Executor) earliestLocked() time.Time {
 		if e.paused[c] {
 			continue
 		}
-		for _, t := range e.elapsing[c] {
+		for t := range e.elapsing[c].All() {
 			if !ok || t.clockAt.Before(at) {
 				at, ok = t.clockAt, true
 			}
@@ -383,11 +387,12 @@ func earliestOf(hs *[classCount]deadlines, paused *[classCount]bool) (time.Time,
 	var at time.Time
 	found := false
 	for c := range classCount {
-		if paused[c] || len(hs[c]) == 0 {
+		top, ok := hs[c].Peek()
+		if paused[c] || !ok {
 			continue
 		}
-		if top := hs[c][0].at; !found || top.Before(at) {
-			at, found = top, true
+		if !found || top.at.Before(at) {
+			at, found = top.at, true
 		}
 	}
 	return at, found
@@ -408,57 +413,45 @@ func (e *Executor) fireDueLocked(now time.Time) {
 func (e *Executor) fireLocked(hs *[classCount]deadlines, now time.Time) {
 	for {
 		first := -1
+		var firstAt time.Time
 		for c := range classCount {
 			if e.paused[c] || !hs[c].dueAt(now) {
 				continue
 			}
-			if first < 0 || hs[c][0].at.Before(hs[first][0].at) {
-				first = c
+			if top, _ := hs[c].Peek(); first < 0 || top.at.Before(firstAt) {
+				first, firstAt = c, top.at
 			}
 		}
 		if first < 0 {
 			return
 		}
-		t := heap.Pop(&hs[first]).(*Task)
+		t, _ := hs[first].Pop()
 		e.readyLocked(t)
 	}
 }
 
 // deadlines is a heap of tasks with the earliest time first: the deadlines
-// on the clock, or the ends of the durations on the monotonic clock.
-type deadlines []*Task
+// on the clock, or the ends of the durations on the monotonic clock. The
+// index of each task is its place in the heap.
+type deadlines struct{ heapx.Heap[*Task] }
 
-func (h deadlines) Len() int { return len(h) }
-
-func (h deadlines) Less(i, j int) bool { return h[i].at.Before(h[j].at) }
-
-func (h deadlines) Swap(i, j int) {
-	h[i], h[j] = h[j], h[i]
-	h[i].index, h[j].index = i, j
-}
-
-func (h *deadlines) Push(x any) {
-	t := x.(*Task)
-	t.index = len(*h)
-	*h = append(*h, t)
-}
-
-func (h *deadlines) Pop() any {
-	old := *h
-	t := old[len(old)-1]
-	old[len(old)-1] = nil
-	t.index = -1
-	*h = old[:len(old)-1]
-	return t
+func newDeadlines() deadlines {
+	return deadlines{heapx.NewIndexed(
+		func(a, b *Task) bool { return a.at.Before(b.at) },
+		func(t *Task, i int) { t.index = i },
+	)}
 }
 
 // dueAt reports whether the earliest time of h is at now or before it.
-func (h deadlines) dueAt(now time.Time) bool { return len(h) > 0 && !h[0].at.After(now) }
+func (h *deadlines) dueAt(now time.Time) bool {
+	t, ok := h.Peek()
+	return ok && !t.at.After(now)
+}
 
 // clockDueAt reports whether a task of h that waits for a duration has its
 // deadline on the clock at now or before it.
-func (h deadlines) clockDueAt(now time.Time) bool {
-	for _, t := range h {
+func (h *deadlines) clockDueAt(now time.Time) bool {
+	for t := range h.All() {
 		if !t.clockAt.After(now) {
 			return true
 		}

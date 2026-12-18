@@ -71,7 +71,7 @@ func queue(name *syntax.ObjectName, c catalog.Reader) (*catalog.Queue, string, e
 // through Reads, so the transaction reads that the name is not used. With
 // IF NOT EXISTS, a name that an object already has binds to Nothing, and the
 // statement does not check its definition.
-func (b *binder) bindCreateQueue(s *syntax.CreateQueue) (Statement, error) {
+func (b binder) bindCreateQueue(s *syntax.CreateQueue) (Statement, error) {
 	n, err := b.newObject(s.Name, s.IfNotExists, catalog.ObjectQueue)
 	if err != nil || n == nil {
 		return nothingOr(n, err)
@@ -107,7 +107,7 @@ func setQueue(def *catalog.Queue, values map[string]ddlsettings.Value) error {
 
 // bindAlterQueue binds ALTER QUEUE <queue> SET (<setting> = <value>, ...)
 // and ALTER QUEUE <queue> <action>, as bindAlterEvents does.
-func (b *binder) bindAlterQueue(s *syntax.AlterQueue) (Statement, error) {
+func (b binder) bindAlterQueue(s *syntax.AlterQueue) (Statement, error) {
 	return b.bindAlterEvents(catalog.KindQueue, &s.AlterEvents)
 }
 
@@ -116,7 +116,7 @@ func (b *binder) bindAlterQueue(s *syntax.AlterQueue) (Statement, error) {
 // through Reads, so the transaction reads the definition that it changes.
 // Nothing depends on a Queue, so CASCADE binds to the same. With IF EXISTS,
 // a Queue that does not exist binds to Nothing.
-func (b *binder) bindDropQueue(s *syntax.DropQueue) (Statement, error) {
+func (b binder) bindDropQueue(s *syntax.DropQueue) (Statement, error) {
 	def, nsName, err := queue(s.Name, b.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {
@@ -137,7 +137,7 @@ func (b *binder) bindDropQueue(s *syntax.DropQueue) (Statement, error) {
 // type of the transaction, and of the Queue for a Queue without TENANT KEY
 // in a transaction without a tenant ID. Another pair fails with
 // INVALID_REQUEST: the statement truncates no other partition.
-func (b *binder) bindTruncateQueue(s *syntax.TruncateQueue) (Statement, error) {
+func (b binder) bindTruncateQueue(s *syntax.TruncateQueue) (Statement, error) {
 	q, nsName, err := queue(s.Queue, b.catalog.Uses)
 	if err != nil {
 		return nil, err

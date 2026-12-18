@@ -28,7 +28,7 @@ type foldStep struct {
 // compileFold checks the Fold e: a chain of postfix operators, or of
 // arithmetic operators. All the steps of a Fold have operators of one
 // level.
-func (b *binder) compileFold(e *syntax.Fold, sc *scope) (*Expr, error) {
+func (b binder) compileFold(e *syntax.Fold, sc *scope) (*Expr, error) {
 	if isPostfix(e.Steps[0].Op) {
 		return b.compilePostfix(e, sc)
 	}

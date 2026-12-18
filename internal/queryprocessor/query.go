@@ -23,6 +23,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/keyroute"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -198,7 +199,7 @@ func (r *reader) queryPageOn(s, shared *snapshot, req *account.Request, parsed *
 	if shared != nil {
 		shared.snapshots.watch(shared.entry, holderQuery, q.expire)
 	}
-	pr, err := r.plans.prepare(q, parsed, params, true, true, page.Size > 0, nil)
+	pr, err := r.plans.prepare(q, parsed, params, bind.Request{Scope: bind.ScopeOf(q.Tenant()), Query: true, ReadOnly: true, Paginated: page.Size > 0}, nil)
 	var tokens exec.PageTokens
 	if err == nil {
 		var st *account.Statement

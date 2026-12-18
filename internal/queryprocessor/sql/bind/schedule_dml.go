@@ -45,7 +45,7 @@ func (*TriggerSchedule) bound() {}
 // [RETURNING <item>, ...]. The request has no tenant, as for every
 // statement on a Schedule. AT takes TIMESTAMP, or NULL, which the statement
 // checks when it runs.
-func (b *binder) bindTriggerSchedule(s *syntax.TriggerSchedule) (Statement, error) {
+func (b binder) bindTriggerSchedule(s *syntax.TriggerSchedule) (Statement, error) {
 	sc, err := b.useSchedule(s.Name)
 	if err != nil {
 		return nil, err
@@ -78,7 +78,7 @@ func (b *binder) bindTriggerSchedule(s *syntax.TriggerSchedule) (Statement, erro
 // uses it. It reads the names and the definition from the catalog Uses. A
 // name that no Schedule has fails with OBJECT_NOT_FOUND, and a request with
 // a tenant with INVALID_REQUEST.
-func (b *binder) useSchedule(name *syntax.ObjectName) (Stream, error) {
+func (b binder) useSchedule(name *syntax.ObjectName) (Stream, error) {
 	target, nsName, found, err := lookupObject(name, b.catalog.Uses)
 	if err != nil {
 		return Stream{}, at(err, name.Pos())
@@ -96,16 +96,18 @@ func (b *binder) useSchedule(name *syntax.ObjectName) (Stream, error) {
 		return Stream{}, fmt.Errorf("the name of the schedule %d names no definition of a schedule", target.ID)
 	}
 	ref := catalog.StreamRef{Kind: catalog.KindSchedule, ID: target.ID, Events: def.Events(), Name: full, Every: b.cross}
-	if err := b.checkEventsAccess(ref); err != nil {
+	across, err := b.checkEventsAccess(ref)
+	if err != nil {
 		return Stream{}, err
 	}
+	b.readsAcross(across)
 	return Stream{StreamRef: ref, Schema: nsName, Object: name.Name.Name, As: name.Name.Name, Reads: newColumnSet(0)}, nil
 }
 
 // noScheduleEvents fails with INVALID_REQUEST when the name name of the
 // statement stmt, which adds events or cancels a scheduled event, names a
 // Schedule: only the automatic firing and TRIGGER SCHEDULE add ticks.
-func (b *binder) noScheduleEvents(name *syntax.ObjectName, stmt string) error {
+func (b binder) noScheduleEvents(name *syntax.ObjectName, stmt string) error {
 	target, nsName, found, err := lookupObject(name, b.catalog.Uses)
 	if err != nil || !found || target.Kind != catalog.KindSchedule {
 		return nil

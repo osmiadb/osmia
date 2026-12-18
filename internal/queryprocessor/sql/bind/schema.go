@@ -37,7 +37,7 @@ func (*DropSchema) bound()   {}
 // used. The namespace system has no name key and still exists, so its name
 // is taken as a name that a namespace has. With IF NOT EXISTS, a name that a
 // namespace has binds to Nothing.
-func (b *binder) bindCreateSchema(s *syntax.CreateSchema) (Statement, error) {
+func (b binder) bindCreateSchema(s *syntax.CreateSchema) (Statement, error) {
 	name := s.Name.Name
 	found := name == catalog.SystemName
 	if !found {
@@ -67,7 +67,7 @@ func (b *binder) bindCreateSchema(s *syntax.CreateSchema) (Statement, error) {
 // INVALID_REQUEST, also with IF EXISTS. It reads the name through Reads, so
 // the transaction reads the namespace that it drops. With IF EXISTS, a
 // namespace that does not exist binds to Nothing.
-func (b *binder) bindDropSchema(s *syntax.DropSchema) (Statement, error) {
+func (b binder) bindDropSchema(s *syntax.DropSchema) (Statement, error) {
 	name := s.Name.Name
 	if catalog.BuiltIn(name) {
 		//msgcheck:allow the name of a namespace is allowed in an error

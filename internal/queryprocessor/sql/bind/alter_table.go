@@ -90,7 +90,7 @@ func (*AlterTable) bound() {}
 // defaults, and the drops of indexes and constraints in alter_columns.go,
 // and the types, the fields, and the indexes and
 // constraints that a statement adds or rebuilds in alter_types.go.
-func (b *binder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
+func (b binder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 	t, nsName, err := table(s.Name, b.catalog.Reads)
 	if err != nil {
 		return nil, err
@@ -136,7 +136,7 @@ func ColumnDefault(t *catalog.Table, col catalog.Column, now time.Time, ids IDs)
 	if col.Default == nil {
 		return types.Null(), nil
 	}
-	b := &binder{}
+	b := newBinder(bindConfig{}, 0)
 	x, err := b.keptExpr(writeRow{def: tableDef{t}}, col, col.Default, b.columnDefault)
 	if err != nil {
 		return types.Value{}, err

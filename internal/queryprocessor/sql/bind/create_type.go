@@ -22,7 +22,7 @@ import (
 // built-in ordered scalar types, or of STRING, UUID, INT64, and UINT64 for
 // a tenant type. The executor checks the limit of the number of the tenant
 // types, after IF NOT EXISTS finds no type.
-func (b *binder) bindCreateType(s *syntax.CreateType) (Statement, error) {
+func (b binder) bindCreateType(s *syntax.CreateType) (Statement, error) {
 	statement := "CREATE TYPE"
 	if s.Tenant {
 		statement = "CREATE TENANT TYPE"
@@ -78,7 +78,7 @@ func (b *binder) bindCreateType(s *syntax.CreateType) (Statement, error) {
 // namespace, the name, and the descriptor through Reads so the transaction
 // conflicts with a concurrent table creation or alteration using the type.
 // With IF EXISTS, a missing namespace or type binds to Nothing.
-func (b *binder) bindDropType(s *syntax.DropType) (Statement, error) {
+func (b binder) bindDropType(s *syntax.DropType) (Statement, error) {
 	nt, ns, nsName, err := nominalTypeDesc(s.Name, b.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {
@@ -142,7 +142,7 @@ func nominalTypeDesc(name *syntax.ObjectName, c catalog.Reader) (*catalog.Nomina
 // nominalType returns a namedType resolver that looks up nominal types in c
 // and records each resolved nominal type in b.usedTypes so the executor calls
 // UseType on the transaction.
-func (b *binder) nominalType(c catalog.Reader) namedType {
+func (b binder) nominalType(c catalog.Reader) namedType {
 	return func(st *syntax.Type) (types.Type, error) {
 		nt, _, nsName, err := nominalTypeDesc(st.Name, c)
 		if err != nil {
@@ -162,6 +162,6 @@ func (b *binder) nominalType(c catalog.Reader) namedType {
 // bindColumnType binds st as the type of a table column or Struct field,
 // resolving nominal types through Reads so DDL conflicts with concurrent DROP
 // TYPE.
-func (b *binder) bindColumnType(st *syntax.Type) (types.Type, error) {
+func (b binder) bindColumnType(st *syntax.Type) (types.Type, error) {
 	return bindType(st, b.nominalType(b.catalog.Reads))
 }

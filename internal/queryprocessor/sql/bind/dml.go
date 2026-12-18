@@ -19,7 +19,7 @@ import (
 // transaction when it has one. A generated column gets the value of its
 // expression. It checks every expression, so the statement fails before it
 // writes a row when one does not bind.
-func (b *binder) bindInsert(s *syntax.Insert) (Statement, error) {
+func (b binder) bindInsert(s *syntax.Insert) (Statement, error) {
 	t, err := b.writtenTable(s.Table)
 	if err != nil {
 		return nil, err
@@ -50,10 +50,9 @@ func (b *binder) bindInsert(s *syntax.Insert) (Statement, error) {
 		}
 		out.ErrorRowIndexed = out.RowIndexed
 	} else {
-		prev := b.deferRowLiteralErr
-		b.deferRowLiteralErr = s.OnRowErrorSkip
-		out.Rows, err = b.insertValues(s.Values, t.row(), targets)
-		b.deferRowLiteralErr = prev
+		rowBinder := b
+		rowBinder.deferRowLiteralErr = s.OnRowErrorSkip
+		out.Rows, err = rowBinder.insertValues(s.Values, t.row(), targets)
 		if err != nil {
 			return nil, err
 		}
@@ -85,8 +84,7 @@ func (b *binder) bindInsert(s *syntax.Insert) (Statement, error) {
 // targets of the row w, positions in the columns of w. With two or more
 // rows, an error of a row names it by rowIndex, and so does an error of
 // the value of a parameter that only one row holds.
-func (b *binder) insertValues(values [][]syntax.Expr, w writeRow, targets []int) ([][]*Expr, error) {
-	defer func() { b.valueRow = 0 }()
+func (b binder) insertValues(values [][]syntax.Expr, w writeRow, targets []int) ([][]*Expr, error) {
 	rows := make([][]*Expr, len(values))
 	for i, row := range values {
 		if len(row) != len(targets) {
@@ -115,7 +113,7 @@ func (b *binder) insertValues(values [][]syntax.Expr, w writeRow, targets []int)
 // that column with the tenant ID of its transaction. It adds the column
 // when w has a tenant column that targets does not have, and the request
 // has a tenant, and returns targets and false otherwise.
-func (b *binder) fillTenant(w writeRow, targets []int) ([]int, bool) {
+func (b binder) fillTenant(w writeRow, targets []int) ([]int, bool) {
 	spec, has := w.def.columns().TenantSpec()
 	if !b.scope.HasTenant || !has {
 		return targets, false
@@ -153,7 +151,7 @@ func insertColumns(names []*syntax.Ident, w writeRow) ([]int, error) {
 // bindUpdate binds UPDATE <table> [AS <alias>] SET <column> = <expression>,
 // ... [WHERE <condition>] [ORDER BY <item>, ...] [LIMIT <count>]. The
 // expressions of SET read the values of the row before the statement.
-func (b *binder) bindUpdate(s *syntax.Update) (Statement, error) {
+func (b binder) bindUpdate(s *syntax.Update) (Statement, error) {
 	t, err := b.writtenTable(s.Table)
 	if err != nil {
 		return nil, err
@@ -191,7 +189,7 @@ func (b *binder) bindUpdate(s *syntax.Update) (Statement, error) {
 // expressions of ORDER BY read the row of the table of the scope sc. A name
 // alone in ORDER BY is a column of the table. ORDER BY calls no aggregate
 // function, as WHERE does, and is no ORDER BY SWITCH.
-func (b *binder) writtenRows(order []*syntax.OrderItem, sw *syntax.OrderSwitch, limit syntax.Expr, sc *scope) (Rows, error) {
+func (b binder) writtenRows(order []*syntax.OrderItem, sw *syntax.OrderSwitch, limit syntax.Expr, sc *scope) (Rows, error) {
 	if sw != nil {
 		return Rows{}, topOnlySwitch()
 	}
@@ -218,7 +216,7 @@ func (b *binder) writtenRows(order []*syntax.OrderItem, sw *syntax.OrderSwitch, 
 // the tenant of a row never change, so a link that points to a row keeps
 // pointing to it. It cannot name a generated column either: the statement
 // computes it from the row after SET.
-func (b *binder) assignments(set []*syntax.Assignment, t Table, sc *scope) ([]int, []*Expr, []int, error) {
+func (b binder) assignments(set []*syntax.Assignment, t Table, sc *scope) ([]int, []*Expr, []int, error) {
 	targets, values, items := make([]int, len(set)), make([]*Expr, len(set)), make([]int, len(set))
 	for i, a := range set {
 		pos, ok := t.Def.ColumnIndexByName(a.Column.Name)
@@ -241,7 +239,7 @@ func (b *binder) assignments(set []*syntax.Assignment, t Table, sc *scope) ([]in
 			return nil, nil, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the statement sets the column %s, which is a column of the primary key of the table %s; the primary key of a row does not change, so delete the row and insert a new one", a.Column.Name, t.Name))
 		}
 		targets[i] = pos
-		check := func() (err error) {
+		check := func(b binder) (err error) {
 			values[i], err = b.assigned(a.Value, t.Def.Columns[pos], sc)
 			return err
 		}
@@ -249,7 +247,7 @@ func (b *binder) assignments(set []*syntax.Assignment, t Table, sc *scope) ([]in
 		if a.Optional {
 			items[i], err = b.inOptional(a.At, check)
 		} else {
-			err = check()
+			err = check(b)
 		}
 		if err != nil {
 			return nil, nil, nil, err
@@ -260,7 +258,7 @@ func (b *binder) assignments(set []*syntax.Assignment, t Table, sc *scope) ([]in
 
 // bindDelete binds DELETE FROM <table> [AS <alias>] [WHERE <condition>]
 // [ORDER BY <item>, ...] [LIMIT <count>].
-func (b *binder) bindDelete(s *syntax.Delete) (Statement, error) {
+func (b binder) bindDelete(s *syntax.Delete) (Statement, error) {
 	t, err := b.writtenTable(s.Table)
 	if err != nil {
 		return nil, err
@@ -287,7 +285,7 @@ func (b *binder) bindDelete(s *syntax.Delete) (Statement, error) {
 // bindTruncateTable binds TRUNCATE TABLE <table>. The statement only uses
 // the definition of the table, as DELETE does, with the ENFORCED links that
 // point to it, which its check reads.
-func (b *binder) bindTruncateTable(s *syntax.TruncateTable) (Statement, error) {
+func (b binder) bindTruncateTable(s *syntax.TruncateTable) (Statement, error) {
 	t, err := b.writtenTable(s.Table)
 	if err != nil {
 		return nil, err
@@ -297,7 +295,7 @@ func (b *binder) bindTruncateTable(s *syntax.TruncateTable) (Statement, error) {
 
 // bindPurgeTenant binds PURGE TENANT [FORCE]. The statement removes the
 // tenant of the request, which exec.Check requires, and names none itself.
-func (b *binder) bindPurgeTenant(s *syntax.PurgeTenant) (Statement, error) {
+func (b binder) bindPurgeTenant(s *syntax.PurgeTenant) (Statement, error) {
 	return &PurgeTenant{Force: s.Force}, nil
 }
 
@@ -329,10 +327,8 @@ func paramUnnest(q *syntax.Query) bool {
 // whether the query is direct: it is row-indexed, and its items read no
 // subquery and no path, so it reads no row of a table, and the statement
 // can write each of its rows as the query gives it.
-func (b *binder) bindRowQuery(q *syntax.Query, sc *scope) (out *Query, indexed, direct bool, err error) {
-	prevLevel, prevSelects := b.insertLevel, b.insertSelects
+func (b binder) bindRowQuery(q *syntax.Query, sc *scope) (out *Query, indexed, direct bool, err error) {
 	b.insertLevel, b.insertSelects = sc.level, q.Selects
-	defer func() { b.insertLevel, b.insertSelects = prevLevel, prevSelects }()
 	subqueries, paths := len(b.subqueries), len(b.paths)
 	if out, err = b.bindQuery(q, sc); err != nil {
 		return nil, false, false, err
@@ -384,7 +380,7 @@ func AtRow(err error, row int) error {
 // rowIndexed marks the parameter of the standalone FROM unnest(<parameter>)
 // of the query q, for which paramUnnest holds, as RowIndexed: an error of
 // an element of its value names the element by rowIndex.
-func (b *binder) rowIndexed(q *syntax.Query) {
+func (b binder) rowIndexed(q *syntax.Query) {
 	p := q.Selects[0].From.First.(*syntax.TableFunc).Args[0].(*syntax.Param)
 	if p.Index >= 0 && p.Index < len(b.params) {
 		b.params[p.Index].RowIndexed = true

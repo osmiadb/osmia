@@ -29,7 +29,7 @@ func (*UnfenceTenant) bound() {}
 // and names none itself. The expression of REPLACE takes UUID, or a nominal
 // type over UUID, and a bare parameter takes UUID. It also takes NULL,
 // which the statement checks when it runs.
-func (b *binder) bindFenceTenant(s *syntax.FenceTenant) (Statement, error) {
+func (b binder) bindFenceTenant(s *syntax.FenceTenant) (Statement, error) {
 	out := &FenceTenant{Force: s.Force}
 	if s.Replace == nil {
 		return out, nil
@@ -47,6 +47,6 @@ func (b *binder) bindFenceTenant(s *syntax.FenceTenant) (Statement, error) {
 
 // bindUnfenceTenant binds UNFENCE TENANT [FORCE], which removes the fence
 // of the tenant of the request.
-func (b *binder) bindUnfenceTenant(s *syntax.UnfenceTenant) (Statement, error) {
+func (b binder) bindUnfenceTenant(s *syntax.UnfenceTenant) (Statement, error) {
 	return &UnfenceTenant{Force: s.Force}, nil
 }

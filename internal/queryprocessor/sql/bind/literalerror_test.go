@@ -103,7 +103,8 @@ func compileLiteral(t *testing.T, sql string, want types.Type, deferred bool) (*
 	if perr != nil {
 		t.Fatalf("parse %q: %v", sql, perr)
 	}
-	b := &binder{deferRowLiteralErr: deferred}
+	b := newBinder(bindConfig{}, 0)
+	b.deferRowLiteralErr = deferred
 	return b.compileAs(e, newScope(nil), expect{t: want})
 }
 

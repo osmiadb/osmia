@@ -261,7 +261,7 @@ func failing(typ types.Type, err error) (*Expr, error) {
 // of a literal of a known type is an error of the row: it returns the
 // expression that fails with it, and the statement skips the row when it
 // evaluates the expression. Another failure fails the statement.
-func (b *binder) rowLiteral(x *Expr, err error) (*Expr, error) {
+func (b binder) rowLiteral(x *Expr, err error) (*Expr, error) {
 	if err == nil {
 		return x, nil
 	}
@@ -408,7 +408,7 @@ func decimalLiteral(text string, at int) (*Expr, error) {
 }
 
 // compileArray checks ARRAY[...], where its place expects want.
-func (b *binder) compileArray(e *syntax.ArrayLit, sc *scope, want expect) (*Expr, error) {
+func (b binder) compileArray(e *syntax.ArrayLit, sc *scope, want expect) (*Expr, error) {
 	w := want.t.NonNull()
 	var elems []*Expr
 	var err error
@@ -468,7 +468,7 @@ func (b *binder) compileArray(e *syntax.ArrayLit, sc *scope, want expect) (*Expr
 }
 
 // compileMap checks MAP[...], where its place expects want.
-func (b *binder) compileMap(e *syntax.MapLit, sc *scope, want expect) (*Expr, error) {
+func (b binder) compileMap(e *syntax.MapLit, sc *scope, want expect) (*Expr, error) {
 	w := want.t.NonNull()
 	var keys, values []*Expr
 	var err error
@@ -546,7 +546,7 @@ func (b *binder) compileMap(e *syntax.MapLit, sc *scope, want expect) (*Expr, er
 // compileStruct checks STRUCT(...), where its place expects want. A
 // STRUCT(...) without names takes the names from the Struct that its place
 // expects, which has as many fields.
-func (b *binder) compileStruct(e *syntax.StructLit, sc *scope, want expect) (*Expr, error) {
+func (b binder) compileStruct(e *syntax.StructLit, sc *scope, want expect) (*Expr, error) {
 	w := want.t.NonNull()
 	named := e.Fields[0].Name != nil
 	usable := w.Kind() == types.Struct && w.Complete() && len(w.Fields()) == len(e.Fields)
@@ -662,7 +662,7 @@ func inLiteral(err error, what string, at int) error {
 // paramOnly), propagating the unified non-null type to lower-priority ranks.
 // Non-parameter literals keep compare: true so DECIMAL literals retain their
 // own digits for unification, while '?' uses paramCompare.
-func (b *binder) compileRanked(es []syntax.Expr, sc *scope, paramCompare bool) ([]*Expr, error) {
+func (b binder) compileRanked(es []syntax.Expr, sc *scope, paramCompare bool) ([]*Expr, error) {
 	xs := make([]*Expr, len(es))
 	var want types.Type
 	for _, r := range []int{ownType, zoneOnly, takesAll, paramOnly} {
@@ -801,7 +801,7 @@ func unifyNonNull(a, b types.Type) (types.Type, bool) {
 // converts its value: a CAST between two types that CAST does not convert
 // fails with TYPE_MISMATCH. The result has the type that cast.Compile
 // gives.
-func (b *binder) compileCast(e *syntax.Cast, sc *scope) (*Expr, error) {
+func (b binder) compileCast(e *syntax.Cast, sc *scope) (*Expr, error) {
 	to, err := bindType(e.Type, b.nominalType(b.catalog.Uses))
 	if err != nil {
 		return nil, err

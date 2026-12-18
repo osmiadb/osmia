@@ -188,6 +188,38 @@ func TestDDLOfANameThatIsUsedOrMissingBindsToNothingWithIf(t *testing.T) {
 	}
 }
 
+// CREATE ... IF NOT EXISTS of an existing object skips its body, so
+// parameters in the skipped body or settings bind to Nothing without error.
+func TestCreateIfNotExistsWithParamsInSkippedBodyBindsToNothing(t *testing.T) {
+	var n int
+	tc := oneTable{t: items(t), reads: &n}
+	sc := newStreamsCatalog()
+	sch := newSchedulesCatalog()
+	cases := []struct {
+		sql string
+		cat catalog.Reader
+	}{
+		{"CREATE TABLE IF NOT EXISTS t (id INT64, x INT64 DEFAULT $p, PRIMARY KEY (id))", tc},
+		{"CREATE STREAM IF NOT EXISTS jobs (x INT64 DEFAULT $p) WITH (retention = $r)", sc},
+		{"CREATE QUEUE IF NOT EXISTS jobs (x INT64 DEFAULT $p) WITH (max_size = $s)", sc},
+		{"CREATE CONSUMER IF NOT EXISTS mail ON nope START AT TIMESTAMP $t WITH (max_inflight = $m)", sc},
+		{"CREATE SCHEDULE IF NOT EXISTS nightly WITH (cron = $c)", sch},
+	}
+	for _, c := range cases {
+		got, err := bindInBound(t, c.sql, c.cat, c.cat)
+		if err != nil {
+			t.Errorf("bind %q: %v", c.sql, err)
+			continue
+		}
+		if _, nothing := got.Statement.(*Nothing); !nothing {
+			t.Errorf("bind %q = %T, want *Nothing", c.sql, got.Statement)
+		}
+		if len(got.Params) != 0 || len(got.Optionals) != 0 {
+			t.Errorf("bind %q: params=%d optionals=%d, want 0 and 0", c.sql, len(got.Params), len(got.Optionals))
+		}
+	}
+}
+
 // PURGE TENANT names no tenant: it binds to the purge of the tenant of the
 // request.
 func TestPurgeTenantNamesNoTenant(t *testing.T) {

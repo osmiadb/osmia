@@ -7,6 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -56,7 +57,7 @@ func TestTheAccountOfAStatementCountsTheRowsThatItHolds(t *testing.T) {
 			t.Fatal(err)
 		}
 		st := tx.Statement(i)
-		pr, err := (&planCache{}).prepare(tx, parsed, nil, false, false, false, nil)
+		pr, err := (&planCache{}).prepare(tx, parsed, nil, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil)
 		p := pr.plan
 		if err != nil {
 			t.Fatalf("%s: %v", c.sql, err)

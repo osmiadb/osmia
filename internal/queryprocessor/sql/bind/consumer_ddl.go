@@ -91,7 +91,7 @@ func consumer(name *syntax.ObjectName, c catalog.Reader) (*catalog.Consumer, cat
 //
 // A Consumer of a Stream with TENANT KEY takes max_inflight_per_tenant, and
 // a Consumer of a Stream without it takes max_inflight.
-func (b *binder) bindCreateConsumer(s *syntax.CreateConsumer) (Statement, error) {
+func (b binder) bindCreateConsumer(s *syntax.CreateConsumer) (Statement, error) {
 	n, err := b.newObject(s.Name, s.IfNotExists, catalog.ObjectConsumer)
 	if err != nil || n == nil {
 		return nothingOr(n, err)
@@ -129,7 +129,7 @@ func (b *binder) bindCreateConsumer(s *syntax.CreateConsumer) (Statement, error)
 // Reads, so the transaction reads the definition that it changes. The
 // Consumer takes the one of max_inflight_per_tenant and max_inflight that
 // it has. START AT does not change after CREATE CONSUMER.
-func (b *binder) bindAlterConsumer(s *syntax.AlterConsumer) (Statement, error) {
+func (b binder) bindAlterConsumer(s *syntax.AlterConsumer) (Statement, error) {
 	old, _, nsName, err := consumer(s.Name, b.catalog.Reads)
 	if err != nil {
 		return nil, err
@@ -215,7 +215,7 @@ func sizeSetting(v ddlsettings.Value) opt.Val[uint64] {
 // transaction reads the definition that it removes. Nothing depends on a
 // Consumer, so CASCADE binds to the same. With IF EXISTS, a Consumer that
 // does not exist binds to Nothing.
-func (b *binder) bindDropConsumer(s *syntax.DropConsumer) (Statement, error) {
+func (b binder) bindDropConsumer(s *syntax.DropConsumer) (Statement, error) {
 	def, ns, _, err := consumer(s.Name, b.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {

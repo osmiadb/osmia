@@ -32,7 +32,7 @@ import (
 // constraint, into a: SET DATA TYPE, DROP EXPRESSION, ADD FIELD, RENAME
 // FIELD, and DROP FIELD here, and ADD INDEX, REBUILD INDEX, ADD CONSTRAINT,
 // and REBUILD CONSTRAINT in alter_same_tx.go.
-func (b *binder) alterTypes(s *syntax.SchemaAlteration, a *alteration) error {
+func (b binder) alterTypes(s *syntax.SchemaAlteration, a *alteration) error {
 	//exhaustive:ignore
 	switch s.Action {
 	case syntax.AlterSetDataType:
@@ -132,7 +132,7 @@ func changeOf(col catalog.Column, to types.Type, full string) (typeChange, error
 // DEPENDENTS_EXIST. A REF that turns into the type of its key loses its key
 // and its place among the links that point to its target. A REF that stops
 // allowing NULL closes no cycle of such links (alter_same_tx.go).
-func (b *binder) setDataType(s *syntax.SchemaAlteration, a *alteration) error {
+func (b binder) setDataType(s *syntax.SchemaAlteration, a *alteration) error {
 	pos, err := alteredColumn(s, a)
 	if err != nil {
 		return err
@@ -201,7 +201,7 @@ func keepsNotNull(d schemaDef, col catalog.Column, full string) error {
 // d, or a column of the key of a table d that a link names. For
 // nominal-to-base switches (nominalSwitch == true), LINK agreement is
 // checked at the end of the DDL ExecuteTx instead of immediately.
-func (b *binder) checkLinkedKey(d schemaDef, col catalog.Column, to types.Type, nominalSwitch bool, full string) error {
+func (b binder) checkLinkedKey(d schemaDef, col catalog.Column, to types.Type, nominalSwitch bool, full string) error {
 	if nominalSwitch || col.Type.NonNull().Equal(to.NonNull()) {
 		return nil
 	}
@@ -244,7 +244,7 @@ func checkLinkedTarget(d schemaDef, col catalog.Column) error {
 
 // checkNotNullTableLinks checks that making colID non-Nullable on the
 // definition of a does not close a cycle of mandatory LINKs.
-func (b *binder) checkNotNullTableLinks(a *alteration, colID catalog.ColumnID) error {
+func (b binder) checkNotNullTableLinks(a *alteration, colID catalog.ColumnID) error {
 	def, full, id := a.def.columns(), a.full, a.def.objectID()
 	for _, l := range def.Links {
 		if !slices.Contains(l.Columns, colID) || !isMandatoryLink(def, l) {
@@ -271,7 +271,7 @@ func (b *binder) checkNotNullTableLinks(a *alteration, colID catalog.ColumnID) e
 // with the definition after the change: each DEFAULT, each generated
 // column, and each CHECK constraint. The first that does not bind fails the
 // statement, which changes the column column, with DEPENDENTS_EXIST.
-func (b *binder) checkDependents(a *alteration, column string) error {
+func (b binder) checkDependents(a *alteration, column string) error {
 	t := a.def.columns()
 	for _, c := range t.Columns {
 		if c.Default != nil {
@@ -306,7 +306,7 @@ func (b *binder) checkDependents(a *alteration, column string) error {
 // for the column col, as check binds it. A text that does not parse is a
 // defect, which fails with INTERNAL. An error of the bind is the error of
 // check.
-func (b *binder) keptAgain(d schemaDef, full string, col catalog.Column, x *catalog.Expression, check func(schemaDef, string, catalog.Column, syntax.Expr) (*Expr, error)) (*Expr, error) {
+func (b binder) keptAgain(d schemaDef, full string, col catalog.Column, x *catalog.Expression, check func(schemaDef, string, catalog.Column, syntax.Expr) (*Expr, error)) (*Expr, error) {
 	e, err := parseKept(d, x.SQL)
 	if err != nil {
 		return nil, err
@@ -336,7 +336,7 @@ func dependent(cause error, objectType, name, what, column, full string) error {
 // column becomes a column that a statement writes, with no DEFAULT. The
 // stored values stay. A column that is not generated fails with
 // INVALID_REQUEST.
-func (b *binder) dropExpression(s *syntax.SchemaAlteration, a *alteration) error {
+func (b binder) dropExpression(s *syntax.SchemaAlteration, a *alteration) error {
 	pos, err := alteredColumn(s, a)
 	if err != nil {
 		return err
@@ -357,7 +357,7 @@ func (b *binder) dropExpression(s *syntax.SchemaAlteration, a *alteration) error
 // their bytes. RENAME FIELD also renames the field in each expression of
 // the table that reads it. Then the expressions bind again, as after SET
 // DATA TYPE.
-func (b *binder) alterField(s *syntax.SchemaAlteration, a *alteration) error {
+func (b binder) alterField(s *syntax.SchemaAlteration, a *alteration) error {
 	pos, err := alteredColumn(s, a)
 	if err != nil {
 		return err

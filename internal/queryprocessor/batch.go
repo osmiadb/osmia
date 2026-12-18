@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -722,7 +723,7 @@ func execute(tx *txn.Tx, plans *planCache, i int, parsed *syntax.Parsed, s Step,
 		return exec.Result{}, dberr.New(reasons.InvalidRequest, parsed.Statement.Kind().Name()+" runs after UNFENCE TENANT in the transaction; UNFENCE TENANT is the last statement of a transaction")
 	}
 	acct := tx.Statement(i)
-	pr, err := plans.prepare(tx, parsed, s.Params, false, readOnly, page.Size > 0, reuse)
+	pr, err := plans.prepare(tx, parsed, s.Params, bind.Request{Scope: bind.ScopeOf(tx.Tenant()), ReadOnly: readOnly, Paginated: page.Size > 0}, reuse)
 	if err != nil {
 		return exec.Result{}, err
 	}

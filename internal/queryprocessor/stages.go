@@ -46,25 +46,22 @@ type prepared struct {
 }
 
 // prepare returns the parsed statement ready to run in tx, with its plan
-// from the cache c, or from a bind in the catalog of tx that uses only
-// static SQL and schema context, with pagination eligibility when
-// paginated is true. It checks the named parameters params of the request
-// against the parameters of the statement, as CachedBound.values says.
-// query is true when running via Query RPC, false for ExecuteTx and
-// Transaction. readOnly is true for a request that commits nothing: Query,
-// and a read-only transaction. A batch passes the plan of the statement in
+// from the cache c, or from a bind of the request req in the catalog of tx
+// that uses only static SQL and schema context. The Scope of req is the
+// TenantScope of the tenant of tx. It checks the named parameters params of
+// the request against the parameters of the statement, as
+// CachedBound.values says. A batch passes the plan of the statement in
 // its run before in reuse, which it takes when tx has the same catalog
 // version: the plan is the one that the cache gives, without the lookup.
 // prepare then sets reuse to the plan of this run. reuse is nil outside a
 // batch.
-func (c *planCache) prepare(tx bindSource, parsed *syntax.Parsed, params ParamMap, query, readOnly, paginated bool, reuse *reusedPlan) (prepared, error) {
+func (c *planCache) prepare(tx bindSource, parsed *syntax.Parsed, params ParamMap, req bind.Request, reuse *reusedPlan) (prepared, error) {
 	var cp cachedPlan
 	if reuse != nil && reuse.cp.cached && reuse.version == tx.CatalogVersion() && !tx.WroteCatalog() {
 		c.reuses.Add(1)
 		cp = reuse.cp
 	} else {
 		var err error
-		req := bind.Request{Scope: bind.ScopeOf(tx.Tenant()), Query: query, ReadOnly: readOnly, Paginated: paginated}
 		if cp, err = c.lookup(tx, parsed, req); err != nil {
 			return prepared{}, err
 		}

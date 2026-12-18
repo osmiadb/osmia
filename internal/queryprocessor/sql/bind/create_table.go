@@ -29,7 +29,7 @@ const reservedPrefix = "_"
 // Reads, so the transaction reads that the name is not used. With IF NOT
 // EXISTS, a name that an object already has binds to Nothing, and the
 // statement does not check its definition.
-func (b *binder) bindCreateTable(s *syntax.CreateTable) (Statement, error) {
+func (b binder) bindCreateTable(s *syntax.CreateTable) (Statement, error) {
 	ns, nsName, err := namespace(s.Name.Schema, b.catalog.Reads)
 	if err != nil {
 		return nil, err
@@ -62,7 +62,7 @@ func (b *binder) bindCreateTable(s *syntax.CreateTable) (Statement, error) {
 // through Reads, so the transaction reads the definition that it changes. No
 // object depends on a table, so CASCADE binds to the same. With IF EXISTS, a
 // table that does not exist binds to Nothing.
-func (b *binder) bindDropTable(s *syntax.DropTable) (Statement, error) {
+func (b binder) bindDropTable(s *syntax.DropTable) (Statement, error) {
 	t, _, err := table(s.Name, b.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {
@@ -87,7 +87,7 @@ func (b *binder) bindDropTable(s *syntax.DropTable) (Statement, error) {
 //
 // It binds the columns, the primary key, and TENANT KEY, and then passes the
 // definition to each step of tableSteps, in order.
-func (b *binder) tableDefinition(s *syntax.CreateTable, full string) (*catalog.Table, error) {
+func (b binder) tableDefinition(s *syntax.CreateTable, full string) (*catalog.Table, error) {
 	short := s.Name.Name.Name
 	if err := types.CheckName("table", short); err != nil {
 		return nil, err
@@ -160,7 +160,7 @@ func (b *binder) tableDefinition(s *syntax.CreateTable, full string) (*catalog.T
 // t, in their order, each with its name and its type, which follow the
 // rules of a column. full is the name of the object of t with its
 // namespace.
-func (b *binder) declaredColumns(t *catalog.ColumnSchema, cols []*syntax.ColumnDef, full string) error {
+func (b binder) declaredColumns(t *catalog.ColumnSchema, cols []*syntax.ColumnDef, full string) error {
 	for _, c := range cols {
 		if err := checkColumnName(c.Name.Name); err != nil {
 			return err
@@ -242,7 +242,7 @@ type tableStep func(t *catalog.Table, s *syntax.CreateTable, full string) error
 // the file of its area. The links come after the unique constraints, as a
 // link of the table to itself can name one, and before the expressions,
 // which a link fails.
-func (b *binder) tableSteps() []tableStep {
+func (b binder) tableSteps() []tableStep {
 	expressions := func(t *catalog.Table, s *syntax.CreateTable, full string) error {
 		return b.columnExpressions(tableDef{t}, s.Columns, full)
 	}

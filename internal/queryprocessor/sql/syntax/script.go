@@ -37,17 +37,8 @@ func SplitScript(text string) (statements []string, rest string) {
 
 // skipped runs skip, and returns false when skip stops at text that does not
 // close.
-func skipped(skip func()) (ok bool) {
-	defer func() {
-		if r := recover(); r != nil {
-			if _, isErr := r.(*Error); !isErr {
-				panic(r)
-			}
-			ok = false
-		}
-	}()
-	skip()
-	return true
+func skipped(skip func()) bool {
+	return confine(skip) == nil
 }
 
 // Blank says whether text has only white space and comments. A comment that
@@ -87,15 +78,15 @@ type ForTenant struct {
 // empty tenant ID after FOR TENANT. The statement can end with ';'.
 func ParseTxControl(sql string) (tc TxControl, ok bool, err *Error) {
 	p := &parser{lex: lexer{src: sql}}
-	defer func() {
-		if r := recover(); r != nil {
-			e, isErr := r.(*Error)
-			if !isErr {
-				panic(r)
-			}
-			tc, ok, err = TxControl{}, true, e
-		}
-	}()
+	if err := confine(func() { tc, ok = p.txControl() }); err != nil {
+		return TxControl{}, true, err
+	}
+	return tc, ok, nil
+}
+
+// txControl reads the statement of ParseTxControl. ok is false when the
+// statement begins with another word than BEGIN, COMMIT, or ROLLBACK.
+func (p *parser) txControl() (tc TxControl, ok bool) {
 	switch first := p.peek(); {
 	case isWord(first, "BEGIN"):
 		tc.Kind = statements.Begin
@@ -104,7 +95,7 @@ func ParseTxControl(sql string) (tc TxControl, ok bool, err *Error) {
 	case isWord(first, "ROLLBACK"):
 		tc.Kind = statements.Rollback
 	default:
-		return TxControl{}, false, nil
+		return TxControl{}, false
 	}
 	p.advance()
 	if tc.Kind == statements.Begin {
@@ -138,25 +129,20 @@ func ParseTxControl(sql string) (tc TxControl, ok bool, err *Error) {
 	if p.peek().kind != tEOF {
 		p.unexpected("the end of the statement")
 	}
-	return tc, true, nil
+	return tc, true
 }
 
 // ParseObjectName reads text as the name of an object, with or without its
 // namespace, and nothing else.
 func ParseObjectName(text string) (name *ObjectName, err *Error) {
 	p := &parser{lex: lexer{src: text}}
-	defer func() {
-		if r := recover(); r != nil {
-			e, isErr := r.(*Error)
-			if !isErr {
-				panic(r)
-			}
-			name, err = nil, e
+	if err := confine(func() {
+		name = p.objectName("the name of an object")
+		if p.peek().kind != tEOF {
+			p.unexpected("the end of the name")
 		}
-	}()
-	name = p.objectName("the name of an object")
-	if p.peek().kind != tEOF {
-		p.unexpected("the end of the name")
+	}); err != nil {
+		return nil, err
 	}
 	return name, nil
 }

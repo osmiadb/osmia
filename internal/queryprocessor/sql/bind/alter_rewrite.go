@@ -85,7 +85,7 @@ type namedAt struct {
 // targets of the links of d through Uses. The definition keeps the texts,
 // so a text that does not parse is a defect, which fails with INTERNAL; a
 // text that does not bind fails with the error of the bind.
-func (b *binder) keptNames(d schemaDef, full string, f func(k keptText, names []namedAt) error) error {
+func (b binder) keptNames(d schemaDef, full string, f func(k keptText, names []namedAt) error) error {
 	var names []namedAt
 	record := func(n *syntax.Ident, use nameUse) { names = append(names, namedAt{n: n, use: use}) }
 	def := d.columns()
@@ -99,8 +99,8 @@ func (b *binder) keptNames(d schemaDef, full string, f func(k keptText, names []
 		}
 		rule := generatedRule(d, c)
 		rule.names, names = record, nil
-		cb := &binder{catalog: b.catalog, scope: b.scope}
-		if _, err := cb.kept(rule, full, func(sc *scope) (*Expr, error) { return cb.assigned(e, c, sc) }); err != nil {
+		cb := newBinder(bindConfig{catalog: b.catalog, scope: b.scope}, 0)
+		if _, err := cb.kept(rule, full, func(b binder, sc *scope) (*Expr, error) { return b.assigned(e, c, sc) }); err != nil {
 			return err
 		}
 		if err := f(keptText{col: i, check: -1}, names); err != nil {
@@ -113,7 +113,8 @@ func (b *binder) keptNames(d schemaDef, full string, f func(k keptText, names []
 			return err
 		}
 		names = nil
-		cb := &binder{catalog: b.catalog, scope: b.scope, rule: &exprRule{what: "the condition of a CHECK constraint", def: d, deterministic: true, names: record}}
+		cb := newBinder(bindConfig{catalog: b.catalog, scope: b.scope}, 0)
+		cb.rule = &exprRule{what: "the condition of a CHECK constraint", def: d, deterministic: true, names: record}
 		if _, err := cb.condition(e, checkScope(d, full, nil), "CHECK"); err != nil {
 			return err
 		}
@@ -216,12 +217,12 @@ func (c changedObjects) Descriptor(id catalog.ObjectID) (catalog.Descriptor, boo
 // after the change. An expression that no longer binds fails with the
 // error of the bind, such as a name that now names both the table and a
 // column.
-func (b *binder) checkKept(a *alteration, full string) error {
+func (b binder) checkKept(a *alteration, full string) error {
 	defs := []catalog.Descriptor{a.object}
 	for _, p := range a.peers {
 		defs = append(defs, p.Def)
 	}
-	cb := &binder{catalog: Catalog{Uses: changedObjects{base: b.catalog.Uses, defs: defs}, Reads: b.catalog.Reads, Snapshot: b.catalog.Snapshot}, scope: b.scope}
+	cb := newBinder(bindConfig{catalog: Catalog{Uses: changedObjects{base: b.catalog.Uses, defs: defs}, Reads: b.catalog.Reads, Snapshot: b.catalog.Snapshot}, scope: b.scope}, 0)
 	none := func(keptText, []namedAt) error { return nil }
 	if err := cb.keptNames(a.def, full, none); err != nil {
 		return err

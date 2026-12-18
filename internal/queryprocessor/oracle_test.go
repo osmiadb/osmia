@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -894,7 +895,7 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parse %q: %v", sql, err)
 			}
-			pr, err := (&planCache{}).prepare(tx, parsed, nil, false, false, false, nil)
+			pr, err := (&planCache{}).prepare(tx, parsed, nil, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil)
 			pl := pr.plan
 			if err != nil {
 				t.Fatalf("prepare %q: %v", sql, err)

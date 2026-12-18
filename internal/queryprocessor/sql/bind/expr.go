@@ -297,7 +297,7 @@ func newExpr(typ types.Type, eval evalFunc, xs ...*Expr) *Expr {
 
 // compile checks the expression e in the scope sc, where its place expects
 // no type, and returns it.
-func (b *binder) compile(e syntax.Expr, sc *scope) (*Expr, error) {
+func (b binder) compile(e syntax.Expr, sc *scope) (*Expr, error) {
 	return b.compileAs(e, sc, expect{})
 }
 
@@ -306,7 +306,7 @@ func (b *binder) compile(e syntax.Expr, sc *scope) (*Expr, error) {
 // expects. Each form of expression has its check in the file of its area.
 // In a scope of a grouped query, an expression that is a key of GROUP BY
 // reads the key from the row of a group.
-func (b *binder) compileAs(e syntax.Expr, sc *scope, want expect) (*Expr, error) {
+func (b binder) compileAs(e syntax.Expr, sc *scope, want expect) (*Expr, error) {
 	if x := sc.group.key(e); x != nil {
 		return x, nil
 	}
@@ -314,7 +314,7 @@ func (b *binder) compileAs(e syntax.Expr, sc *scope, want expect) (*Expr, error)
 }
 
 // compileForm checks the expression e by its form.
-func (b *binder) compileForm(e syntax.Expr, sc *scope, want expect) (*Expr, error) {
+func (b binder) compileForm(e syntax.Expr, sc *scope, want expect) (*Expr, error) {
 	switch e := e.(type) {
 	case *syntax.Literal:
 		return b.rowLiteral(literal(e, false, want))
@@ -439,7 +439,7 @@ func outerColumn(level, slot int, name string, t types.Type) *Expr {
 
 // compileNot checks NOT. Its operand is a BOOL, and NOT of UNKNOWN is
 // UNKNOWN.
-func (b *binder) compileNot(e *syntax.Unary, sc *scope) (*Expr, error) {
+func (b binder) compileNot(e *syntax.Unary, sc *scope) (*Expr, error) {
 	x, err := b.compileAs(e.X, sc, expect{t: types.Of(types.Bool)})
 	if err != nil {
 		return nil, err
@@ -478,7 +478,7 @@ var binaryNames = map[syntax.BinaryOp]string{
 const notBuiltBinary = "this server runs only the binary operators +, -, =, !=, <, <=, >, >=, IS DISTINCT FROM, and IS NOT DISTINCT FROM"
 
 // compileBinary checks the comparison e.
-func (b *binder) compileBinary(e *syntax.Binary, sc *scope) (*Expr, error) {
+func (b binder) compileBinary(e *syntax.Binary, sc *scope) (*Expr, error) {
 	name, ok := binaryNames[e.Op]
 	test := comparisons[e.Op]
 	if !ok || test == nil {
@@ -513,7 +513,7 @@ func (b *binder) compileBinary(e *syntax.Binary, sc *scope) (*Expr, error) {
 // operands checks the operands l and r of a comparison in the scope sc. The
 // operand of the lower rank is checked first, and the other expects its
 // type, unless both are literals that take their types from their place.
-func (b *binder) operands(l, r syntax.Expr, sc *scope) (*Expr, *Expr, error) {
+func (b binder) operands(l, r syntax.Expr, sc *scope) (*Expr, *Expr, error) {
 	if rank(r) < rank(l) {
 		y, x, err := b.ordered(r, l, sc)
 		return x, y, err
@@ -523,7 +523,7 @@ func (b *binder) operands(l, r syntax.Expr, sc *scope) (*Expr, *Expr, error) {
 
 // ordered checks first, and then second, which expects the type of first
 // unless first takes its type from its place.
-func (b *binder) ordered(first, second syntax.Expr, sc *scope) (*Expr, *Expr, error) {
+func (b binder) ordered(first, second syntax.Expr, sc *scope) (*Expr, *Expr, error) {
 	x, err := b.compile(first, sc)
 	if err != nil {
 		return nil, nil, err
@@ -682,7 +682,7 @@ func alike(a, b types.Type) bool {
 // looks only at the value as a whole: a Struct whose fields are NULL is not
 // NULL. Its result is never NULL. IS NULL without NOT has the form
 // FormIsNull, with the operand X.
-func (b *binder) compileIsNull(e *syntax.IsNull, sc *scope) (*Expr, error) {
+func (b binder) compileIsNull(e *syntax.IsNull, sc *scope) (*Expr, error) {
 	x, err := b.compile(e.X, sc)
 	if err != nil {
 		return nil, err
@@ -713,7 +713,7 @@ func (b *binder) compileIsNull(e *syntax.IsNull, sc *scope) (*Expr, error) {
 // in the same order, and the planner narrows a scan by the terms of the
 // outermost chain of AND: parentheses do not change the range that a
 // statement reads.
-func (b *binder) compileLogic(e *syntax.Chain, sc *scope) (*Expr, error) {
+func (b binder) compileLogic(e *syntax.Chain, sc *scope) (*Expr, error) {
 	stop, name, form := e.Op == syntax.OpOr, "AND", FormAnd
 	if stop {
 		name, form = "OR", FormOr
@@ -761,7 +761,7 @@ func (b *binder) compileLogic(e *syntax.Chain, sc *scope) (*Expr, error) {
 
 // condition checks the expression e of the clause clause, WHERE or ON, in
 // the scope sc. Its type is BOOL.
-func (b *binder) condition(e syntax.Expr, sc *scope, clause string) (*Expr, error) {
+func (b binder) condition(e syntax.Expr, sc *scope, clause string) (*Expr, error) {
 	x, err := b.compileAs(e, sc, expect{t: types.Of(types.Bool)})
 	if err != nil {
 		return nil, err
@@ -774,7 +774,7 @@ func (b *binder) condition(e syntax.Expr, sc *scope, clause string) (*Expr, erro
 
 // where checks the condition e of the WHERE of a scan of the tables of the
 // scope sc, as condition does, and makes the semi-joins of its terms.
-func (b *binder) where(e syntax.Expr, sc *scope) (*Expr, error) {
+func (b binder) where(e syntax.Expr, sc *scope) (*Expr, error) {
 	x, err := b.condition(e, sc, "WHERE")
 	if err == nil {
 		semiTerms(x)
@@ -784,7 +784,7 @@ func (b *binder) where(e syntax.Expr, sc *scope) (*Expr, error) {
 
 // assigned checks the expression e, whose value a statement writes to the
 // column col of a table. sc is the scope of the expression.
-func (b *binder) assigned(e syntax.Expr, col catalog.Column, sc *scope) (*Expr, error) {
+func (b binder) assigned(e syntax.Expr, col catalog.Column, sc *scope) (*Expr, error) {
 	x, err := b.compileAs(e, sc, expect{t: col.Type})
 	if err != nil {
 		return nil, err

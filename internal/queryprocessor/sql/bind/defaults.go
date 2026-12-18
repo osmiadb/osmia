@@ -55,10 +55,9 @@ type exprRule struct {
 // kept checks an expression of the definition of the table of the rule r,
 // by r: check checks the expression in the scope of a row of the table,
 // whose name with its namespace is full.
-func (b *binder) kept(r *exprRule, full string, check func(sc *scope) (*Expr, error)) (*Expr, error) {
+func (b binder) kept(r *exprRule, full string, check func(b binder, sc *scope) (*Expr, error)) (*Expr, error) {
 	b.rule = r
-	defer func() { b.rule = nil }()
-	return check(rowScope(r.def, full, r.reads))
+	return check(b, rowScope(r.def, full, r.reads))
 }
 
 // rowScope returns the scope of an expression that reads a row of d, whose
@@ -193,7 +192,7 @@ type ColumnExpr struct {
 // columns cols of a statement that creates d, and keeps their texts in d. A
 // generated column is in no primary key and is no tenant column. Each
 // DEFAULT passes checkedDefault.
-func (b *binder) columnExpressions(d schemaDef, cols []*syntax.ColumnDef, full string) error {
+func (b binder) columnExpressions(d schemaDef, cols []*syntax.ColumnDef, full string) error {
 	cs := d.columns()
 	for i, c := range cols {
 		if c.Default != nil {
@@ -242,7 +241,7 @@ func generatedKey(d schemaDef, col catalog.Column, full string) error {
 // with its namespace is full, as columnDefault does, and returns it. A
 // DEFAULT of a column that does not allow NULL is not NULL alone, which
 // would fail each INSERT that uses it.
-func (b *binder) checkedDefault(d schemaDef, full string, col catalog.Column, e syntax.Expr) (*Expr, error) {
+func (b binder) checkedDefault(d schemaDef, full string, col catalog.Column, e syntax.Expr) (*Expr, error) {
 	x, err := b.columnDefault(d, full, col, e)
 	if err != nil {
 		return nil, err
@@ -256,27 +255,27 @@ func (b *binder) checkedDefault(d schemaDef, full string, col catalog.Column, e 
 
 // columnDefault checks the DEFAULT e of the column col of d, whose name
 // with its namespace is full, and returns it.
-func (b *binder) columnDefault(d schemaDef, full string, col catalog.Column, e syntax.Expr) (*Expr, error) {
-	return b.kept(defaultRule(d, col), full, func(sc *scope) (*Expr, error) { return b.assigned(e, col, sc) })
+func (b binder) columnDefault(d schemaDef, full string, col catalog.Column, e syntax.Expr) (*Expr, error) {
+	return b.kept(defaultRule(d, col), full, func(b binder, sc *scope) (*Expr, error) { return b.assigned(e, col, sc) })
 }
 
 // generatedValue checks the expression e of the generated column col of d,
 // whose name with its namespace is full, and returns it.
-func (b *binder) generatedValue(d schemaDef, full string, col catalog.Column, e syntax.Expr) (*Expr, error) {
+func (b binder) generatedValue(d schemaDef, full string, col catalog.Column, e syntax.Expr) (*Expr, error) {
 	return b.generatedReading(d, full, col, e, nil)
 }
 
 // generatedReading checks the expression e as generatedValue does, and adds
 // the position of each column that e reads to reads, when reads is not nil.
-func (b *binder) generatedReading(d schemaDef, full string, col catalog.Column, e syntax.Expr, reads *ColumnSet) (*Expr, error) {
+func (b binder) generatedReading(d schemaDef, full string, col catalog.Column, e syntax.Expr, reads *ColumnSet) (*Expr, error) {
 	r := generatedRule(d, col)
 	r.reads = reads
-	return b.kept(r, full, func(sc *scope) (*Expr, error) { return b.assigned(e, col, sc) })
+	return b.kept(r, full, func(b binder, sc *scope) (*Expr, error) { return b.assigned(e, col, sc) })
 }
 
 // insertDefaults returns the DEFAULT of each column of the row w that a
 // write does not write: whose position is not in targets.
-func (b *binder) insertDefaults(w writeRow, targets []int) ([]ColumnExpr, error) {
+func (b binder) insertDefaults(w writeRow, targets []int) ([]ColumnExpr, error) {
 	var out []ColumnExpr
 	for pos, col := range w.def.columns().Columns {
 		if col.Default == nil || slices.Contains(targets, pos) {
@@ -295,7 +294,7 @@ func (b *binder) insertDefaults(w writeRow, targets []int) ([]ColumnExpr, error)
 // row w, which a write of the row computes from the row. The statement
 // reads the columns that the expressions read, so they count in the reads
 // of w, as the columns that its CHECK conditions read do.
-func (b *binder) generatedColumns(w writeRow) ([]ColumnExpr, error) {
+func (b binder) generatedColumns(w writeRow) ([]ColumnExpr, error) {
 	var out []ColumnExpr
 	for pos, col := range w.def.columns().Columns {
 		if col.Generated == nil {
@@ -316,7 +315,7 @@ func (b *binder) generatedColumns(w writeRow) ([]ColumnExpr, error) {
 // row w keeps for the column col, with check. The statement that made the
 // column checked the expression, so a text that does not parse or bind is a
 // defect, which fails with INTERNAL.
-func (b *binder) keptExpr(w writeRow, col catalog.Column, x *catalog.Expression, check func(schemaDef, string, catalog.Column, syntax.Expr) (*Expr, error)) (*Expr, error) {
+func (b binder) keptExpr(w writeRow, col catalog.Column, x *catalog.Expression, check func(schemaDef, string, catalog.Column, syntax.Expr) (*Expr, error)) (*Expr, error) {
 	e, perr := syntax.ParseExpression(x.SQL)
 	if perr != nil {
 		return nil, dberr.Internal(fmt.Errorf("the object %d keeps an expression of the column %q that does not parse: %w", w.def.objectID(), col.Name, perr))

@@ -36,7 +36,7 @@ type Union struct {
 // value converts to the type of another part. A literal in a part after the
 // first is the literal of the type of the column of the first part, as a
 // literal is where the clause expects a type.
-func (b *binder) takeDeferred(lv *level) []deferredParam {
+func (b binder) takeDeferred(lv *level) []deferredParam {
 	if b.deferred == nil || lv == nil {
 		return nil
 	}
@@ -45,7 +45,7 @@ func (b *binder) takeDeferred(lv *level) []deferredParam {
 	return ds
 }
 
-func (b *binder) bindUnion(q *syntax.Query, sc *scope, sel *selectPart) error {
+func (b binder) bindUnion(q *syntax.Query, sc *scope, sel *selectPart) error {
 	if len(q.Selects) == 1 {
 		return nil
 	}
@@ -161,7 +161,7 @@ func selectItemExpr(s *syntax.Select, j int) syntax.Expr {
 // unionColumn checks the column j of the SELECT part part, whose syntax is
 // s, against the type t of the column of the first part. A literal of
 // another type becomes a literal of t.
-func (b *binder) unionColumn(s *syntax.Select, part selectPart, j int, t types.Type) error {
+func (b binder) unionColumn(s *syntax.Select, part selectPart, j int, t types.Type) error {
 	p := part.query
 	got := p.Columns[j].Type
 	if got.NonNull().Equal(t.NonNull()) {
@@ -209,7 +209,7 @@ func isLiteral(e syntax.Expr) bool {
 // query q. It takes the type colType of the column of another part of a
 // UNION, or else the type of the other occurrences of its name that the
 // binder met. Without either, it fails with TYPE_MISMATCH.
-func (b *binder) resolveDeferred(q *Query, dp deferredParam, colType types.Type) error {
+func (b binder) resolveDeferred(q *Query, dp deferredParam, colType types.Type) error {
 	var x *Expr
 	var err error
 	if !isNull(colType) {
@@ -236,7 +236,7 @@ func (b *binder) resolveDeferred(q *Query, dp deferredParam, colType types.Type)
 // resolveOwnDeferred binds the deferred items of the single SELECT part q
 // at the level lv from the other occurrences of their names. A query of a
 // UNION has resolved them already, and has none left.
-func (b *binder) resolveOwnDeferred(lv *level, q *Query) error {
+func (b binder) resolveOwnDeferred(lv *level, q *Query) error {
 	for _, dp := range b.takeDeferred(lv) {
 		if err := b.resolveDeferred(q, dp, types.Type{}); err != nil {
 			return err

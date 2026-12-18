@@ -22,34 +22,40 @@ import (
 //     tables. It cannot access a TENANT KEY table.
 //
 // The checks are static: they depend on the definition of t alone, and not
-// on the rows.
-func (b *binder) checkTableAccess(t *catalog.Table, full string) error {
+// on the rows. across reports whether t is a target of a CROSS TENANT
+// query, which the caller records with readsAcross.
+func (b binder) checkTableAccess(t *catalog.Table, full string) (across bool, err error) {
 	if b.scope.HasTenant {
 		switch {
 		case t.HasTenant() && t.TenantTypeID() != b.scope.TenantTypeID:
 			//msgcheck:allow the message holds the names of a table and of its tenant type, which the rule allows
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the TENANT KEY table %s has the tenant type %s, and the tenant of the request has another tenant type; a request with a tenant accesses only the TENANT KEY tables of its tenant type", full, tenantTypeName(t)))
+			return false, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the TENANT KEY table %s has the tenant type %s, and the tenant of the request has another tenant type; a request with a tenant accesses only the TENANT KEY tables of its tenant type", full, tenantTypeName(t)))
 		case !t.HasTenant() && !t.Shared:
 			//msgcheck:allow full is the qualified name of the table
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("a request with a tenant ID cannot access the non-tenant table %s; send it without a tenant ID", full))
+			return false, dberr.New(reasons.InvalidRequest, fmt.Sprintf("a request with a tenant ID cannot access the non-tenant table %s; send it without a tenant ID", full))
 		}
-		return nil
+		return false, nil
 	}
 	if b.cross {
 		if !t.HasTenant() && !t.Shared {
 			//msgcheck:allow full is the qualified name of the table
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("a CROSS TENANT query cannot read the GLOBAL table %s; read it with a query without CROSS TENANT", full))
+			return false, dberr.New(reasons.InvalidRequest, fmt.Sprintf("a CROSS TENANT query cannot read the GLOBAL table %s; read it with a query without CROSS TENANT", full))
 		}
-		if t.HasTenant() {
-			b.crossTargets++
-		}
-		return nil
+		return t.HasTenant(), nil
 	}
 	if t.HasTenant() {
 		//msgcheck:allow full is the qualified name of the table
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("a request without a tenant cannot access the TENANT KEY table %s; specify the tenant on the request, or read the rows of every tenant with CROSS TENANT on Query", full))
+		return false, dberr.New(reasons.InvalidRequest, fmt.Sprintf("a request without a tenant cannot access the TENANT KEY table %s; specify the tenant on the request, or read the rows of every tenant with CROSS TENANT on Query", full))
 	}
-	return nil
+	return false, nil
+}
+
+// readsAcross records that the statement reads a target of a CROSS TENANT
+// query when across is true.
+func (b binder) readsAcross(across bool) {
+	if across {
+		b.crossTargets++
+	}
 }
 
 // tenantTypeName returns the name of the tenant type of t, which has a
@@ -63,7 +69,7 @@ func tenantTypeName(t *catalog.Table) string {
 // checkTableWriteTarget rejects writes and TRUNCATE TABLE against a SHARED
 // table from a request with a tenant ID, while leaving reads of SHARED tables
 // inside subqueries or INSERT ... SELECT allowed.
-func (b *binder) checkTableWriteTarget(name *syntax.ObjectName) error {
+func (b binder) checkTableWriteTarget(name *syntax.ObjectName) error {
 	if !b.scope.HasTenant {
 		return nil
 	}
@@ -79,28 +85,28 @@ func (b *binder) checkTableWriteTarget(name *syntax.ObjectName) error {
 	return nil
 }
 
-func (b *binder) bindInsertAccess(s *syntax.Insert) (Statement, error) {
+func (b binder) bindInsertAccess(s *syntax.Insert) (Statement, error) {
 	if err := b.checkTableWriteTarget(s.Table); err != nil {
 		return nil, err
 	}
 	return b.bindInsert(s)
 }
 
-func (b *binder) bindUpdateAccess(s *syntax.Update) (Statement, error) {
+func (b binder) bindUpdateAccess(s *syntax.Update) (Statement, error) {
 	if err := b.checkTableWriteTarget(s.Table); err != nil {
 		return nil, err
 	}
 	return b.bindUpdate(s)
 }
 
-func (b *binder) bindDeleteAccess(s *syntax.Delete) (Statement, error) {
+func (b binder) bindDeleteAccess(s *syntax.Delete) (Statement, error) {
 	if err := b.checkTableWriteTarget(s.Table); err != nil {
 		return nil, err
 	}
 	return b.bindDelete(s)
 }
 
-func (b *binder) bindTruncateTableAccess(s *syntax.TruncateTable) (Statement, error) {
+func (b binder) bindTruncateTableAccess(s *syntax.TruncateTable) (Statement, error) {
 	if err := b.checkTableWriteTarget(s.Table); err != nil {
 		return nil, err
 	}

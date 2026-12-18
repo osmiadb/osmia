@@ -32,7 +32,7 @@ func sameName(a, b *syntax.ObjectName) bool {
 }
 
 // links binds the table-level LINK declarations of CREATE TABLE s into t.
-func (b *binder) links(t *catalog.Table, s *syntax.CreateTable, full string) error {
+func (b binder) links(t *catalog.Table, s *syntax.CreateTable, full string) error {
 	counts := map[uint64]int{}
 	for _, ld := range s.Links {
 		if err := b.addTableLink(tableDef{t}, ld, s, full, counts, nil); err != nil {
@@ -45,7 +45,7 @@ func (b *binder) links(t *catalog.Table, s *syntax.CreateTable, full string) err
 // linkIndexes checks that each ENFORCED link of CREATE TABLE s has the
 // indexes that it needs, after the step of the indexes: the order of LINK and
 // INDEX in the statement does not matter.
-func (*binder) linkIndexes(t *catalog.Table, _ *syntax.CreateTable, full string) error {
+func (binder) linkIndexes(t *catalog.Table, _ *syntax.CreateTable, full string) error {
 	for _, l := range t.Links {
 		if err := checkLinkIndexes(t, l, full); err != nil {
 			return err
@@ -117,7 +117,7 @@ func linkScopeAllowed(child schemaDef, target *catalog.Table, enforced bool) boo
 // without a Nullable column, and per-table and incoming link limits. ALTER
 // TABLE also checks the indexes of an ENFORCED link, which CREATE TABLE checks
 // after its INDEX elements.
-func (b *binder) addTableLink(d schemaDef, ld *syntax.LinkDef, s *syntax.CreateTable, full string, counts map[uint64]int, a *alteration) error {
+func (b binder) addTableLink(d schemaDef, ld *syntax.LinkDef, s *syntax.CreateTable, full string, counts map[uint64]int, a *alteration) error {
 	t, isTable := d.table()
 	cs := d.columns()
 	name := ld.Name.Name
@@ -338,7 +338,7 @@ func sameColumns(a, b []catalog.ColumnID) bool {
 // read: the target of each ENFORCED link of the table, and the table of each
 // ENFORCED link that points to it. The statement only uses them. A default
 // LINK has no check.
-func (b *binder) writtenTable(name *syntax.ObjectName) (Table, error) {
+func (b binder) writtenTable(name *syntax.ObjectName) (Table, error) {
 	t, err := b.useTable(name)
 	if err != nil {
 		return Table{}, err
@@ -408,7 +408,7 @@ func (b *binder) writtenTable(name *syntax.ObjectName) (Table, error) {
 
 // usedTable returns the definition of the table id, which the statement
 // only uses: self when id is its ID.
-func (b *binder) usedTable(id catalog.ObjectID, self *catalog.Table) (*catalog.Table, error) {
+func (b binder) usedTable(id catalog.ObjectID, self *catalog.Table) (*catalog.Table, error) {
 	if id == self.ID {
 		return self, nil
 	}

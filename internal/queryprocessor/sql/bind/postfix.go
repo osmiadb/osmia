@@ -12,7 +12,7 @@ import (
 // postfixRule checks a step s of a chain of postfix operators, where the
 // value so far has the type t: it checks the operand of the step in the
 // scope sc, and returns the step, and the type of the value after it.
-type postfixRule func(b *binder, t types.Type, s syntax.Step, sc *scope) (foldStep, types.Type, error)
+type postfixRule func(b binder, t types.Type, s syntax.Step, sc *scope) (foldStep, types.Type, error)
 
 // isPostfix reports whether op is a postfix operator: [i], .name, .(...),
 // ->'k', or ->>'k'.
@@ -38,7 +38,7 @@ func postfixRuleOf(op syntax.BinaryOp) (postfixRule, error) {
 
 // projectRule is the postfixRule for OpProject used when evaluating a
 // non-LINK postfix chain (such as after JSON operators).
-func projectRule(_ *binder, t types.Type, s syntax.Step, _ *scope) (foldStep, types.Type, error) {
+func projectRule(_ binder, t types.Type, s syntax.Step, _ *scope) (foldStep, types.Type, error) {
 	outType, fn, err := compileStructProject(t, s.Project, s.At)
 	if err != nil {
 		return foldStep{}, types.Type{}, err
@@ -50,7 +50,7 @@ func projectRule(_ *binder, t types.Type, s syntax.Step, _ *scope) (foldStep, ty
 
 // compilePostfix checks a chain of postfix operators, such as m['k'][1].a,
 // doc->'a'->>'b', or t.project.(id, name).
-func (b *binder) compilePostfix(e *syntax.Fold, sc *scope) (*Expr, error) {
+func (b binder) compilePostfix(e *syntax.Fold, sc *scope) (*Expr, error) {
 	var (
 		x   *Expr
 		h   *linkHandle

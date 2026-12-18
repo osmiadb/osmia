@@ -27,7 +27,7 @@ func (*Explain) bound() {}
 // job of ALTER TABLE. A statement that Query does not send binds as in a
 // request that may write, as it binds alone, even when the EXPLAIN is sent
 // with Query or in a read-only transaction.
-func (b *binder) bindExplain(e *syntax.Explain) (Statement, error) {
+func (b binder) bindExplain(e *syntax.Explain) (Statement, error) {
 	kind := e.Statement.Kind()
 	if kind == statements.Explain {
 		return nil, dberr.New(reasons.InvalidRequest, "EXPLAIN takes no EXPLAIN")
@@ -39,12 +39,10 @@ func (b *binder) bindExplain(e *syntax.Explain) (Statement, error) {
 	if j, ok := e.Statement.(*syntax.StartJob); ok && j.Statement.Kind() == statements.AlterTable {
 		return nil, dberr.New(reasons.InvalidRequest, "EXPLAIN takes no START JOB ALTER TABLE: the job of a DDL statement reads no rows that EXPLAIN shows")
 	}
-	prevQuery, prevReadOnly := b.query, b.readOnly
 	if !kind.Class().Sends(statements.RpcQuery) {
 		b.query, b.readOnly = false, false
 	}
 	s, err := b.statement(e.Statement)
-	b.query, b.readOnly = prevQuery, prevReadOnly
 	if err != nil {
 		return nil, err
 	}
@@ -59,7 +57,7 @@ func (b *binder) bindExplain(e *syntax.Explain) (Statement, error) {
 // DELETE of a job takes no ORDER BY, LIMIT, or RETURNING: the job applies
 // the statement to each row once, a chunk at a time, so it has no order of
 // all the rows to cut, and no result to return.
-func (b *binder) bindStartJob(s *syntax.StartJob) (Statement, error) {
+func (b binder) bindStartJob(s *syntax.StartJob) (Statement, error) {
 	if err := jobRows(s.Statement); err != nil {
 		return nil, err
 	}
@@ -67,7 +65,6 @@ func (b *binder) bindStartJob(s *syntax.StartJob) (Statement, error) {
 		return nil, notBuilt("this server does not build START JOB CROSS TENANT")
 	}
 	b.job = true
-	defer func() { b.job = false }()
 	if _, err := b.statement(s.Statement); err != nil {
 		return nil, err
 	}

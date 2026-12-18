@@ -71,14 +71,43 @@ type gate struct {
 }
 
 // gate returns the place that the binder checks.
-func (b *binder) gate() gate { return gate{in: b.in, optional: b.optional > 0} }
+func (b binder) gate() gate { return gate{in: b.in, optional: b.optional > 0} }
+
+// prune drops the subqueries and the paths of the statement that no place
+// of the statement runs, and gives the others their Index in the order in
+// which the binder met them. A place runs when it is outside every
+// subquery, or in a subquery that a place runs. The subquery of a query of
+// WITH that no item of FROM names has no gate, so no place runs it, or the
+// subqueries and the paths inside it.
+func (b binder) prune() {
+	memo := map[*Subquery]bool{}
+	var runs func(gs []gate) bool
+	run := func(q *Subquery) bool {
+		v, ok := memo[q]
+		if !ok {
+			v = runs(q.gates)
+			memo[q] = v
+		}
+		return v
+	}
+	runs = func(gs []gate) bool {
+		return slices.ContainsFunc(gs, func(g gate) bool { return g.in == nil || run(g.in) })
+	}
+	b.subqueries = slices.DeleteFunc(b.subqueries, func(q *Subquery) bool { return !run(q) })
+	for i, q := range b.subqueries {
+		q.Index = i
+	}
+	b.paths = slices.DeleteFunc(b.paths, func(p *Path) bool { return !runs(p.gates) })
+	for i, p := range b.paths {
+		p.Index = i
+	}
+}
 
 // resolveOptional sets Optional of each subquery and of each path of the
-// statement: a place runs only under an OPTIONAL item when it is inside
-// one, or when its subquery runs only under such items. A place in a
-// subquery that the binder checked and then dropped, as the check of a
-// query of WITH does, runs nothing.
-func (b *binder) resolveOptional() {
+// statement, after prune: a place runs only under an OPTIONAL item when it
+// is inside one, or when its subquery runs only under such items. A place
+// in a subquery that prune dropped runs nothing.
+func (b binder) resolveOptional() {
 	live := make(map[*Subquery]bool, len(b.subqueries))
 	for _, q := range b.subqueries {
 		live[q] = true
@@ -156,33 +185,50 @@ func (n *Nested) nest(qs []*Subquery, ps []*Path, ts []UsedType, ls []UsedLink) 
 // it to the subqueries of the statement. The query reads the columns of sc
 // and of the levels that enclose it by their names, after the columns of
 // its own FROM.
-func (b *binder) subquery(q *syntax.Query, sc *scope) (*Subquery, error) {
+func (b binder) subquery(q *syntax.Query, sc *scope) (*Subquery, error) {
 	return b.subqueryWithInTarget(q, sc, types.Type{})
 }
 
-func (b *binder) subqueryWithInTarget(q *syntax.Query, sc *scope, inTarget types.Type) (*Subquery, error) {
+// subqueryWithInTarget binds the query q of X IN (<query>) as subquery
+// does, where target is the static type of X when X was compiled before
+// the query, and the zero Type otherwise.
+func (b binder) subqueryWithInTarget(q *syntax.Query, sc *scope, target types.Type) (*Subquery, error) {
+	sq, err := b.bindSubquery(q, sc, target)
+	if err != nil {
+		return nil, err
+	}
+	b.runs(sq)
+	return sq, nil
+}
+
+// runs records that the place that the binder checks runs the subquery sq:
+// the place is a gate of sq, and the subquery that holds the place is
+// Volatile when sq is.
+func (b binder) runs(sq *Subquery) {
+	sq.gates = append(sq.gates, b.gate())
+	if sq.Volatile && b.in != nil {
+		b.in.Volatile = true
+	}
+}
+
+// bindSubquery binds the query q in the scope sc as a subquery of the
+// statement that no place runs yet, as subqueryWithInTarget does.
+func (b binder) bindSubquery(q *syntax.Query, sc *scope, target types.Type) (*Subquery, error) {
 	if err := b.rule.subquery(q.At); err != nil {
 		return nil, err
 	}
-	sq := &Subquery{Index: len(b.subqueries), gates: []gate{b.gate()}}
+	sq := &Subquery{}
 	b.subqueries = append(b.subqueries, sq)
-	volatile := b.volatile
-	in := b.in
 	b.in = sq
-	defer func() { b.in = in }()
 	inner := newScope(sc)
-	if inTarget.NonNull().Complete() {
-		if b.inTargets == nil {
-			b.inTargets = map[*level]types.Type{}
-		}
-		b.inTargets[inner.level] = inTarget
-		defer delete(b.inTargets, inner.level)
+	if target.NonNull().Complete() {
+		b.inTarget = inTarget{at: inner.level, t: target}
 	}
 	bound, err := b.bindQuery(q, inner)
 	if err != nil {
 		return nil, err
 	}
-	sq.Query, sq.Deps, sq.Volatile = bound, inner.level.outer, b.volatile > volatile
+	sq.Query, sq.Deps = bound, inner.level.outer
 	sq.Slots, sq.Opaque = slices.Sorted(maps.Keys(inner.level.slots)), inner.level.opaque
 	return sq, nil
 }
@@ -237,7 +283,7 @@ func oneColumn(q *Subquery, what string, at int) (Column, error) {
 // subquery stops at its first row, and can have any number of columns. It
 // has the form FormExists, and a semi-join reads its rows when the check of
 // WHERE makes one (semijoin.go).
-func (b *binder) compileExists(e *syntax.Exists, sc *scope) (*Expr, error) {
+func (b binder) compileExists(e *syntax.Exists, sc *scope) (*Expr, error) {
 	q, err := b.subquery(e.Query, sc)
 	if err != nil {
 		return nil, err
@@ -292,7 +338,7 @@ func columnsStruct(cols []Column, what string, at int) (types.Type, error) {
 // (NULL on 0 rows; a Struct of all columns on 1 row, charged against
 // computed_value and statement_memory). A second row fails with
 // VALUE_OUT_OF_RANGE.
-func (b *binder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, error) {
+func (b binder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, error) {
 	q, err := b.subquery(e.Query, sc)
 	if err != nil {
 		return nil, err
@@ -354,7 +400,7 @@ func (b *binder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, error
 // and IN looks X up in it. Another subquery runs at each evaluation, and
 // stops at the first value that X equals. A semi-join of IN that the
 // statement probes lazily runs its Probe instead (semijoin.go).
-func (b *binder) compileInQuery(e *syntax.In, sc *scope) (*Expr, error) {
+func (b binder) compileInQuery(e *syntax.In, sc *scope) (*Expr, error) {
 	name := "the operator IN"
 	if e.Not {
 		name = "the operator NOT IN"
@@ -482,7 +528,7 @@ func (x *Expr) ValuesWithNull(env *Env) ([]types.Value, bool, error) {
 // their values, as the rows of DISTINCT do: the run of the subquery holds
 // them until it ends, and a Fixed subquery, whose Array the statement
 // keeps, holds them until the statement ends.
-func (b *binder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, error) {
+func (b binder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, error) {
 	q, err := b.subquery(e.Query, sc)
 	if err != nil {
 		return nil, err

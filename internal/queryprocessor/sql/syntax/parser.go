@@ -126,33 +126,48 @@ func parse(sql string, canonical bool) (parsed *Parsed, err *Error) {
 		}
 	}
 	p := &parser{lex: lexer{src: sql}, record: canonical}
+	if err := confine(func() {
+		if at, ok := invalidUTF8(sql); ok {
+			fail(at, "the statement has a byte that is not valid UTF-8")
+		}
+		s := p.statement()
+		if p.peek().kind == tSemicolon {
+			p.advance()
+			if p.peek().kind != tEOF {
+				panic(&Error{reason: reasons.InvalidRequest, offset: p.peek().pos, message: "the text has more than one statement; send each statement in its own step"})
+			}
+		}
+		if p.peek().kind != tEOF {
+			p.unexpected("the end of the statement")
+		}
+		parsed = &Parsed{Text: sql, Statement: s, Params: p.params, ParamNames: p.paramNames}
+		if canonical {
+			parsed.Canonical = p.canonical(s)
+		}
+	}); err != nil {
+		return nil, err
+	}
+	return parsed, nil
+}
+
+// confine runs parse, and returns the error that stops it. A part of the
+// parser that finds an error in the text stops the parse with a panic of
+// the *Error, as fail does, and confine is the one place that turns it
+// back into a value: each function of the package that reads text runs its
+// reading in confine, so no *Error leaves the package as a panic. A panic
+// of another value is a defect of the parser, and goes on.
+func confine(parse func()) (err *Error) {
 	defer func() {
 		if r := recover(); r != nil {
 			e, ok := r.(*Error)
 			if !ok {
 				panic(r)
 			}
-			parsed, err = nil, e
+			err = e
 		}
 	}()
-	if at, ok := invalidUTF8(sql); ok {
-		fail(at, "the statement has a byte that is not valid UTF-8")
-	}
-	s := p.statement()
-	if p.peek().kind == tSemicolon {
-		p.advance()
-		if p.peek().kind != tEOF {
-			panic(&Error{reason: reasons.InvalidRequest, offset: p.peek().pos, message: "the text has more than one statement; send each statement in its own step"})
-		}
-	}
-	if p.peek().kind != tEOF {
-		p.unexpected("the end of the statement")
-	}
-	out := &Parsed{Text: sql, Statement: s, Params: p.params, ParamNames: p.paramNames}
-	if canonical {
-		out.Canonical = p.canonical(s)
-	}
-	return out, nil
+	parse()
+	return nil
 }
 
 // ParseType parses a type as a statement writes it, such as
@@ -167,21 +182,16 @@ func ParseType(text string) (typ *Type, err *Error) {
 		}
 	}
 	p := &parser{lex: lexer{src: text}}
-	defer func() {
-		if r := recover(); r != nil {
-			e, ok := r.(*Error)
-			if !ok {
-				panic(r)
-			}
-			typ, err = nil, e
+	if err := confine(func() {
+		if at, ok := invalidUTF8(text); ok {
+			fail(at, "the type has a byte that is not valid UTF-8")
 		}
-	}()
-	if at, ok := invalidUTF8(text); ok {
-		fail(at, "the type has a byte that is not valid UTF-8")
-	}
-	typ = p.typ()
-	if p.peek().kind != tEOF {
-		p.unexpected("the end of the type")
+		typ = p.typ()
+		if p.peek().kind != tEOF {
+			p.unexpected("the end of the type")
+		}
+	}); err != nil {
+		return nil, err
 	}
 	return typ, nil
 }
@@ -199,21 +209,16 @@ func ParseExpression(text string) (expr Expr, err *Error) {
 		}
 	}
 	p := &parser{lex: lexer{src: text}}
-	defer func() {
-		if r := recover(); r != nil {
-			e, ok := r.(*Error)
-			if !ok {
-				panic(r)
-			}
-			expr, err = nil, e
+	if err := confine(func() {
+		if at, ok := invalidUTF8(text); ok {
+			fail(at, "the expression has a byte that is not valid UTF-8")
 		}
-	}()
-	if at, ok := invalidUTF8(text); ok {
-		fail(at, "the expression has a byte that is not valid UTF-8")
-	}
-	expr = p.expr()
-	if p.peek().kind != tEOF {
-		p.unexpected("the end of the expression")
+		expr = p.expr()
+		if p.peek().kind != tEOF {
+			p.unexpected("the end of the expression")
+		}
+	}); err != nil {
+		return nil, err
 	}
 	return expr, nil
 }

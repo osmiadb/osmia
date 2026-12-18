@@ -47,7 +47,8 @@ func TestTheClassOfAnActionAndStartJobDecideWhetherItBinds(t *testing.T) {
 			snap = tbl
 		}
 		var reads int
-		b := &binder{catalog: Catalog{Snapshot: oneTable{t: snap, reads: &reads}}, job: c.job}
+		b := newBinder(bindConfig{catalog: Catalog{Snapshot: oneTable{t: snap, reads: &reads}}}, 0)
+		b.job = c.job
 		s := &syntax.SchemaAlteration{Action: syntax.AlterAddIndex}
 		err := b.checkAlterClass(s, &alteration{full: "public.t", kind: catalog.KindTable, old: tableDef{tbl}, def: tableDef{tbl}}, c.class)
 		if got := reasonOf(err); got != c.want {

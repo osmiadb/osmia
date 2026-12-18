@@ -35,7 +35,7 @@ func (*SystemView) source() {}
 // without CROSS TENANT the views of the mode 2, and a CROSS TENANT query
 // the views of the mode 3. Each view of the mode 3 is a target of the
 // CROSS TENANT query.
-func (b *binder) systemView(name *syntax.TableName, sc *scope) (Source, error) {
+func (b binder) systemView(name *syntax.TableName, sc *scope) (Source, error) {
 	object := name.Name.Name.Name
 	v, ok := systemviews.Lookup(object)
 	if !ok {
@@ -62,9 +62,7 @@ func (b *binder) systemView(name *syntax.TableName, sc *scope) (Source, error) {
 	if !spec.Allows(mode) {
 		return nil, viewMode(v, spec, mode)
 	}
-	if mode == catalog.ModeCrossTenant {
-		b.crossTargets++
-	}
+	b.readsAcross(mode == catalog.ModeCrossTenant)
 	r := &relation{name: object, columns: ListColumns(v.Columns())}
 	if name.Alias != nil {
 		r.name = name.Alias.Name

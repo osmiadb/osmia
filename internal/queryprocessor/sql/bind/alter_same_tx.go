@@ -23,7 +23,7 @@ import (
 // addOrRebuild binds ADD INDEX, ADD CONSTRAINT, ADD LINK, REBUILD INDEX,
 // and REBUILD CONSTRAINT on a table that the transaction created, and ADD
 // CONSTRAINT ... CHECK and ADD LINK on the events of a Stream or a Queue.
-func (b *binder) addOrRebuild(s *syntax.SchemaAlteration, a *alteration) error {
+func (b binder) addOrRebuild(s *syntax.SchemaAlteration, a *alteration) error {
 	switch {
 	case s.Action == syntax.AlterAddLink:
 		return b.addTableLink(a.def, s.Link, nil, a.full, map[uint64]int{}, a)

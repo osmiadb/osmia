@@ -16,7 +16,7 @@ import (
 // An item that is a column alone, without AS, has the name of the column,
 // and another item without AS has no name. A name that AS gives follows
 // types.CheckOutputName, which keeps the case of a name in quotes.
-func (b *binder) selectItems(list []*syntax.SelectItem, sc *scope) ([]Column, []*Expr, map[string]*Expr, error) {
+func (b binder) selectItems(list []*syntax.SelectItem, sc *scope) ([]Column, []*Expr, map[string]*Expr, error) {
 	var cols []Column
 	var items []*Expr
 	aliases := map[string]*Expr{}
@@ -84,7 +84,7 @@ func (b *binder) selectItems(list []*syntax.SelectItem, sc *scope) ([]Column, []
 // the column at the index col of the result, in the scope sc. An item that
 // is written to a column of a table takes the type of that column, as a
 // value of VALUES does: target is then true.
-func (b *binder) selectItem(e syntax.Expr, sc *scope, col int) (x *Expr, target bool, deferred *syntax.Param, err error) {
+func (b binder) selectItem(e syntax.Expr, sc *scope, col int) (x *Expr, target bool, deferred *syntax.Param, err error) {
 	if sc.level != nil && col < len(sc.level.targets) {
 		x, err = b.compileAs(e, sc, expect{t: sc.level.targets[col]})
 		return x, true, nil, err
@@ -94,8 +94,8 @@ func (b *binder) selectItem(e syntax.Expr, sc *scope, col int) (x *Expr, target 
 			return nil, false, nil, err
 		}
 		if sc.level != nil && col == 0 {
-			if inT, ok := b.inTargets[sc.level]; ok && inT.NonNull().Complete() {
-				x, err = b.compileParam(p, expect{t: inT, compare: true})
+			if b.inTarget.at == sc.level {
+				x, err = b.compileParam(p, expect{t: b.inTarget.t, compare: true})
 				return x, false, nil, err
 			}
 		}
@@ -127,7 +127,7 @@ const MaxOrderItems = 64
 // An item that is a name alone, and the name of an item of the SELECT with
 // AS, sorts by that item. Another item is an expression in the scope of
 // sel. An ORDER BY with more than MaxOrderItems items is INVALID_VALUE.
-func (b *binder) orderBy(order []*syntax.OrderItem, sel selectPart) ([]SortKey, error) {
+func (b binder) orderBy(order []*syntax.OrderItem, sel selectPart) ([]SortKey, error) {
 	if len(order) > MaxOrderItems {
 		return nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("ORDER BY has %d items, more than the limit of %d", len(order), MaxOrderItems))
 	}
@@ -166,7 +166,7 @@ func (b *binder) orderBy(order []*syntax.OrderItem, sel selectPart) ([]SortKey, 
 // count checks the expression e of LIMIT. It reads no column, and its type
 // is INT64. It returns nil when e is nil. The statement checks its value
 // when it runs.
-func (b *binder) count(e syntax.Expr) (*Expr, error) {
+func (b binder) count(e syntax.Expr) (*Expr, error) {
 	if e == nil {
 		return nil, nil
 	}

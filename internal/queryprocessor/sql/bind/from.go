@@ -51,7 +51,7 @@ func tableScope(t Table, alias *syntax.Ident) *scope {
 // bindFrom binds the items of FROM in their order, and adds the relation of
 // each to the scope sc. The argument of unnest after the comma reads the
 // first item.
-func (b *binder) bindFrom(f *syntax.From, sc *scope) ([]FromItem, error) {
+func (b binder) bindFrom(f *syntax.From, sc *scope) ([]FromItem, error) {
 	if f == nil {
 		return nil, nil
 	}
@@ -72,7 +72,7 @@ func (b *binder) bindFrom(f *syntax.From, sc *scope) ([]FromItem, error) {
 
 // fromItem binds the item ref of FROM: it adds the relation of the item to
 // the scope sc, and returns the source of its rows.
-func (b *binder) fromItem(ref syntax.TableRef, sc *scope) (Source, error) {
+func (b binder) fromItem(ref syntax.TableRef, sc *scope) (Source, error) {
 	name, ok := ref.(*syntax.TableName)
 	if !ok {
 		return b.tableFunction(ref.(*syntax.TableFunc), sc)

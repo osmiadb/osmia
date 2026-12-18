@@ -676,7 +676,7 @@ func edgeErr(r Rules, a, b string, test bool) error {
 		return fmt.Errorf("%s (%s) may not use %s (%s) of a higher kind", a, ka, b, kb)
 	case !test && ka == Engine && kb == Engine && root(a) != root(b):
 		return fmt.Errorf("%s may not use %s; engines do not use each other", a, b)
-	case !test && strings.HasPrefix(a, b+"/internal/"):
+	case !test && strings.HasPrefix(a+"/", b+"/internal/"):
 		return fmt.Errorf("%s may not use %s, which holds it", a, b)
 	}
 	if p, ok := privateParent(b); ok && a != p && !strings.HasPrefix(a, p+"/") {

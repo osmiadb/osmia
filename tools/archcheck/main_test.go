@@ -157,6 +157,9 @@ func TestValidateRulesRejectsBrokenDefinitions(t *testing.T) {
 		"private package uses its parent": {
 			withEdge("storage/kv/internal/memtable", "storage/kv", false), "which holds it",
 		},
+		"private package named internal uses its parent": {
+			withEdge("storage/kv/internal", "storage/kv", false, "storage/kv/internal"), "which holds it",
+		},
 		"private package of another parent": {
 			withEdge("storage/stream", "storage/kv/internal/base", false), "private to internal/storage/kv",
 		},

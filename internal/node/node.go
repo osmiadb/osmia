@@ -11,9 +11,10 @@
 //
 // A node runs 10 shards: "meta" (catalog, auth, and ShardMap), "global"
 // (global shared tables and tenantless events), and "shard_1".."shard_8"
-// (tenant Data Shards). All 10 shards share one CommitLog, one kv.Pool, and
-// one catalog.Versions cache, while each shard owns an independent State
-// Machine, ShardLog, Adjudicator, and Query Processor. Options.Journals can
+// (tenant Data Shards). All 10 shards share one CommitLog (a mem.Cluster
+// for Options.InMemory), one kv.Pool, and one catalog.Versions cache, while
+// each shard owns an independent State Machine, Journal, Adjudicator, and
+// Query Processor. Options.Journals can
 // give the Journal of each shard in place of the CommitLog, such as the
 // Journals of a simulated cluster of several nodes. The State Machine of
 // "meta" holds no stream and no table with a projection, so it opens with
@@ -207,6 +208,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/serverflags"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/mem"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/process/halt"
@@ -339,10 +341,22 @@ func (sh *shardUnit) catalogVersion() logentry.LSN {
 	return sh.machine.Views().CatalogVersion()
 }
 
+// clusterLog holds the Journals of the shards of a node: a CommitLog on the
+// disk, or a Cluster in memory for --in-memory.
+type clusterLog interface {
+	// PendingBytes returns the bytes of the entries that wait for a
+	// checkpoint.
+	PendingBytes() int64
+	// Close stops every Journal of the shards.
+	Close() error
+}
+
 // Node is a multi-shard node. Open returns it.
 type Node struct {
-	commitLog *commitlog.CommitLog
-	pool      *kv.Pool
+	// cluster holds the Journals of the shards, or is nil when the options
+	// give the Journals.
+	cluster clusterLog
+	pool    *kv.Pool
 	// memory is the budget of the memory of the node, which the memtables
 	// of the KV Pool, colCache, and the history and the caches of the
 	// Adjudicators share, or nil for no budget.
@@ -481,7 +495,8 @@ func open(o Options) (*Node, error) {
 			return nil, fmt.Errorf("open the node: the options give no journal of shard %q", id)
 		}
 	}
-	var cl *commitlog.CommitLog
+	var cl clusterLog
+	var shardLog func(id string) (journal.Log, error)
 	if !o.InMemory {
 		if err := makeDataDir(o.FS, o.Dir); err != nil {
 			_ = pool.Close()
@@ -499,10 +514,10 @@ func open(o Options) (*Node, error) {
 	switch {
 	case o.Journals != nil:
 	case o.InMemory:
-		cl = commitlog.OpenMem()
+		c := mem.NewCluster()
+		cl, shardLog = c, func(id string) (journal.Log, error) { return c.Shard(id) }
 	default:
-		var err error
-		cl, err = commitlog.Open(o.FS, filepath.Join(o.Dir, WALDir), commitlog.Options{
+		c, err := commitlog.Open(o.FS, filepath.Join(o.Dir, WALDir), commitlog.Options{
 			SegmentSize: o.SegmentSize,
 			Clock:       o.Clock,
 			Metrics:     o.Metrics,
@@ -512,6 +527,7 @@ func open(o Options) (*Node, error) {
 			_ = pool.Close()
 			return nil, fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
 		}
+		cl, shardLog = c, func(id string) (journal.Log, error) { return c.Shard(id) }
 	}
 
 	shards := make([]*shardUnit, 0, len(ids))
@@ -525,7 +541,7 @@ func open(o Options) (*Node, error) {
 		}
 		if cl != nil {
 			if cerr := cl.Close(); cerr != nil {
-				cause = errors.Join(cause, fmt.Errorf("close the CommitLog: %w", cerr))
+				cause = errors.Join(cause, fmt.Errorf("close the journals of the shards: %w", cerr))
 			}
 		}
 		for _, sh := range shards {
@@ -542,15 +558,14 @@ func open(o Options) (*Node, error) {
 	}
 
 	logs := make([]journal.Log, 0, len(ids))
-	var walLogs []*commitlog.ShardLog
 	for _, id := range ids {
 		if cl == nil {
 			logs = append(logs, o.Journals[id])
 			continue
 		}
-		sl, err := cl.Shard(id)
+		sl, err := shardLog(id)
 		if err != nil {
-			for _, opened := range walLogs {
+			for _, opened := range logs {
 				_ = opened.Close()
 			}
 			_ = cl.Close()
@@ -561,7 +576,6 @@ func open(o Options) (*Node, error) {
 			return nil, err
 		}
 		logs = append(logs, sl)
-		walLogs = append(walLogs, sl)
 	}
 
 	machines := make([]*statemachine.Machine, len(ids))
@@ -578,8 +592,8 @@ func open(o Options) (*Node, error) {
 
 	var firstErr error
 	for i, id := range ids {
-		if openErrs[i] == nil && machines[i] != nil && walLogs != nil {
-			openErrs[i] = checkWALEnd(id, machines[i], walLogs[i])
+		if openErrs[i] == nil && machines[i] != nil && cl != nil {
+			openErrs[i] = checkWALEnd(id, machines[i], logs[i])
 		}
 		if openErrs[i] != nil && firstErr == nil {
 			firstErr = openErrs[i]
@@ -628,7 +642,7 @@ func open(o Options) (*Node, error) {
 // State Machine applies only committed entries, so the WAL lost the entries
 // that the state holds, and can never give them again. The Run of the WAL
 // refuses a Machine past its end.
-func checkWALEnd(id string, m *statemachine.Machine, l *commitlog.ShardLog) error {
+func checkWALEnd(id string, m *statemachine.Machine, l journal.Log) error {
 	state, committed := m.AppliedLSN(), l.CommittedLSN()
 	if state <= committed {
 		return nil
@@ -638,7 +652,7 @@ func checkWALEnd(id string, m *statemachine.Machine, l *commitlog.ShardLog) erro
 
 // startNode starts the node on the opened parts. It registers the tasks of
 // the node that need no leader, and starts the runs of the Journals.
-func startNode(cl *commitlog.CommitLog, pool *kv.Pool, memory *memlimit.Budget, colCache *columnar.ChunkCache, shards []*shardUnit, ref *refKV, durable bool, o Options) *Node {
+func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *columnar.ChunkCache, shards []*shardUnit, ref *refKV, durable bool, o Options) *Node {
 	if o.MaxSharedDataBytes <= 0 {
 		o.MaxSharedDataBytes = defaultMaxSharedDataBytes
 	}
@@ -654,7 +668,7 @@ func startNode(cl *commitlog.CommitLog, pool *kv.Pool, memory *memlimit.Budget, 
 		}
 	}
 	n := &Node{
-		commitLog:      cl,
+		cluster:        cl,
 		pool:           pool,
 		memory:         memory,
 		colCache:       colCache,
@@ -1026,12 +1040,12 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 			err = errors.Join(err, fmt.Errorf("write out and close shard %q journal: %w", sh.id, cerr))
 		}
 	}
-	if n.commitLog != nil {
-		if cerr := n.commitLog.Close(); cerr != nil {
+	if n.cluster != nil {
+		if cerr := n.cluster.Close(); cerr != nil {
 			if halt.Fatal(cerr) {
 				cerr = n.o.Stop(context.WithoutCancel(ctx), cerr)
 			}
-			err = errors.Join(err, fmt.Errorf("close the CommitLog: %w", cerr))
+			err = errors.Join(err, fmt.Errorf("close the journals of the shards: %w", cerr))
 		}
 	}
 	for _, sh := range n.shards {
@@ -1275,13 +1289,13 @@ func (u *untilApplied) Apply(lsn logentry.LSN, data []byte) error {
 	return err
 }
 
-// pending returns the bytes of the CommitLog that wait for a checkpoint, or
-// 0 when the Journals of the options replace the CommitLog.
+// pending returns the bytes of the Journals of the shards that wait for a
+// checkpoint, or 0 when the Journals of the options replace the cluster.
 func (n *Node) pending() int64 {
-	if n.commitLog == nil {
+	if n.cluster == nil {
 		return 0
 	}
-	return n.commitLog.PendingBytes()
+	return n.cluster.PendingBytes()
 }
 
 // Machine returns Shard 0's State Machine for tests and diagnostics.

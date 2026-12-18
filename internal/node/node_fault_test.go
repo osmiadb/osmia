@@ -158,7 +158,7 @@ func TestTheNodeStopsWhenTheTablesFailWhileNoEntryIsApplied(t *testing.T) {
 			t.Errorf("close shard %q journal: %v", sh.id, err)
 		}
 	}
-	if err := s.commitLog.Close(); err != nil {
+	if err := s.cluster.Close(); err != nil {
 		t.Errorf("close the CommitLog: %v", err)
 	}
 	for _, sh := range s.shards {

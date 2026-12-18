@@ -224,6 +224,7 @@ var defaultRules = Rules{
 				"adjudicator",
 				"journal",
 				"journal/commitlog",
+				"journal/mem",
 				"storage/statemachine",
 				"storage/kv",
 				"storage/stream",
@@ -238,7 +239,6 @@ var defaultRules = Rules{
 				"queryprocessor/types/tenant",
 			},
 			MayTestUse: []string{
-				"journal/mem",
 				"queryprocessor/sql/bind",
 				"queryprocessor/sql/exec",
 				"queryprocessor/sql/syntax",

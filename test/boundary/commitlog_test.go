@@ -11,29 +11,39 @@ import (
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
+	"github.com/osmiadb/osmia/internal/journal/mem"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
+
+// shardCluster is the Journals of the shards of a node.
+type shardCluster struct {
+	shard func(id string) (journal.Log, error)
+	close func() error
+}
 
 func TestCommitLogMultiShardBoundaries(t *testing.T) {
 	openPair := []struct {
 		name    string
 		durable bool
-		open    func(t *testing.T, dir string) *commitlog.CommitLog
+		open    func(t *testing.T, dir string) shardCluster
 	}{
 		{
 			name:    "mem",
 			durable: false,
-			open:    func(*testing.T, string) *commitlog.CommitLog { return commitlog.OpenMem() },
+			open: func(*testing.T, string) shardCluster {
+				c := mem.NewCluster()
+				return shardCluster{shard: func(id string) (journal.Log, error) { return c.Shard(id) }, close: c.Close}
+			},
 		},
 		{
 			name:    "disk",
 			durable: true,
-			open: func(t *testing.T, dir string) *commitlog.CommitLog {
+			open: func(t *testing.T, dir string) shardCluster {
 				cl, err := commitlog.Open(vfs.OS{}, dir, commitlog.Options{SegmentSize: walSegmentSize})
 				if err != nil {
 					t.Fatalf("commitlog.Open: %v", err)
 				}
-				return cl
+				return shardCluster{shard: func(id string) (journal.Log, error) { return cl.Shard(id) }, close: cl.Close}
 			},
 		},
 	}
@@ -42,16 +52,16 @@ func TestCommitLogMultiShardBoundaries(t *testing.T) {
 		t.Run(kind.name, func(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "commitlog")
 			cl := kind.open(t, dir)
-			closeCL := func(c *commitlog.CommitLog) {
-				if err := c.Close(); err != nil && !errors.Is(err, journal.ErrClosed) {
-					t.Errorf("CommitLog.Close: %v", err)
+			closeCL := func(c shardCluster) {
+				if err := c.close(); err != nil && !errors.Is(err, journal.ErrClosed) {
+					t.Errorf("close the journals of the shards: %v", err)
 				}
 			}
 
 			shardIDs := []string{"meta", "shard_0", "shard_1", "shard_idle"}
-			shards := make(map[string]*commitlog.ShardLog, len(shardIDs))
+			shards := make(map[string]journal.Log, len(shardIDs))
 			for _, id := range shardIDs {
-				s, err := cl.Shard(id)
+				s, err := cl.shard(id)
 				if err != nil {
 					t.Fatalf("Shard(%q): %v", id, err)
 				}
@@ -116,7 +126,7 @@ func TestCommitLogMultiShardBoundaries(t *testing.T) {
 				closeCL(cl)
 				return
 			}
-			if err := cl.Close(); err != nil {
+			if err := cl.close(); err != nil {
 				t.Fatalf("CommitLog.Close: %v", err)
 			}
 
@@ -125,7 +135,7 @@ func TestCommitLogMultiShardBoundaries(t *testing.T) {
 			cl = kind.open(t, dir)
 			defer closeCL(cl)
 
-			idle2, err := cl.Shard("shard_idle")
+			idle2, err := cl.shard("shard_idle")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -144,7 +154,7 @@ func TestCommitLogMultiShardBoundaries(t *testing.T) {
 			}
 
 			for _, id := range []string{"meta", "shard_0"} {
-				s, err := cl.Shard(id)
+				s, err := cl.shard(id)
 				if err != nil {
 					t.Fatal(err)
 				}

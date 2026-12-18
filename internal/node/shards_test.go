@@ -887,7 +887,7 @@ func TestCatalogSyncerDoesNotCommitDuplicateCatalogVersionAfterCanceledWait(t *t
 	}
 
 	var count int
-	if err := n.commitLog.ScanFrames(t.Context(), func(frames []commitlog.FrameEntry) error {
+	if err := diskCommitLog(t, n).ScanFrames(t.Context(), func(frames []commitlog.FrameEntry) error {
 		for _, f := range frames {
 			if f.ShardID != "global" {
 				continue
@@ -1019,6 +1019,16 @@ func (f *walSyncGateFile) Sync() error {
 
 // assertCatalogSyncOrder scans CommitLog frames and checks that before Meta
 // commits catalog version V_{k+1}, every Data Shard already committed >= V_k.
+// diskCommitLog returns the CommitLog of n, which the test opened on a disk.
+func diskCommitLog(t *testing.T, n *Node) *commitlog.CommitLog {
+	t.Helper()
+	cl, ok := n.cluster.(*commitlog.CommitLog)
+	if !ok {
+		t.Fatalf("the journals of the node are %T, want a CommitLog on a disk", n.cluster)
+	}
+	return cl
+}
+
 func assertCatalogSyncOrder(t *testing.T, cl *commitlog.CommitLog) []logentry.LSN {
 	t.Helper()
 	var metaVersions []logentry.LSN
@@ -1215,7 +1225,7 @@ func TestSchemaLeaseWaitsForUncommittedDDLAfterCallerCancels(t *testing.T) {
 				if v3 <= v1+1 {
 					t.Fatalf("DDL #2 committed at LSN %d, want > %d (after DDL #1 at %d)", v3, v1+1, v1+1)
 				}
-				metaVersions := assertCatalogSyncOrder(t, n.commitLog)
+				metaVersions := assertCatalogSyncOrder(t, diskCommitLog(t, n))
 				if !slices.Contains(metaVersions, v1+1) || !slices.Contains(metaVersions, v3) {
 					t.Fatalf("meta catalog versions = %v, want both %d and %d", metaVersions, v1+1, v3)
 				}
@@ -1282,7 +1292,7 @@ func TestCatalogSyncerWaitsForUncommittedDataShardSyncAfterCallerCancels(t *test
 		}
 
 		var count int
-		if err := n.commitLog.ScanFrames(t.Context(), func(frames []commitlog.FrameEntry) error {
+		if err := diskCommitLog(t, n).ScanFrames(t.Context(), func(frames []commitlog.FrameEntry) error {
 			for _, f := range frames {
 				if f.ShardID != "global" {
 					continue

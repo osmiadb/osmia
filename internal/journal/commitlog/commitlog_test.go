@@ -134,51 +134,13 @@ func TestMultiShardGroupCommitAndMetrics(t *testing.T) {
 	})
 }
 
-func TestOpenMemMultiShardAndPendingBytes(t *testing.T) {
-	c := OpenMem()
-	defer mustClose(t, c)
-
-	if _, err := c.Shard(""); err == nil {
-		t.Fatal("Shard(\"\") succeeded, want error")
-	}
-	s0 := mustShard(t, c, "meta")
-	s1 := mustShard(t, c, "shard_0")
-	if got := c.PendingBytes(); got != 0 {
-		t.Fatalf("initial PendingBytes = %d, want 0", got)
-	}
-
-	appendCommitted(t, s0, []byte("aaaa"), []byte("bbbb"))
-	appendCommitted(t, s1, []byte("cccccc"))
-	if got := c.PendingBytes(); got != 14 {
-		t.Fatalf("PendingBytes = %d, want 14", got)
-	}
-	if err := s0.Checkpointed(1); err != nil {
-		t.Fatal(err)
-	}
-	if got := c.PendingBytes(); got != 10 {
-		t.Fatalf("PendingBytes after s0 checkpoint(1) = %d, want 10", got)
-	}
-	if err := s0.Checkpointed(2); err != nil {
-		t.Fatal(err)
-	}
-	if err := s1.Checkpointed(1); err != nil {
-		t.Fatal(err)
-	}
-	if got := c.PendingBytes(); got != 0 {
-		t.Fatalf("PendingBytes after all checkpointed = %d, want 0", got)
-	}
-
-	if err := journaltest.RunTo(t.Context(), s0, &collector{applied: 1}, 2); !errors.Is(err, journal.ErrDataCorrupted) {
-		t.Fatalf("Run below checkpoint = %v, want ErrDataCorrupted", err)
-	}
-	checkCollected(t, collect(t, s0, 2), 2, nil)
-	checkCollected(t, collect(t, s1, 1), 1, nil)
-}
-
 func TestSegmentReclamationIdleShardAndPendingBytes(t *testing.T) {
 	fsys := vfs.NewMem()
 	opts := Options{SegmentSize: 1}
 	c := mustOpen(t, fsys, opts)
+	if _, err := c.Shard(""); err == nil {
+		t.Fatal("Shard(\"\") succeeded, want error")
+	}
 	meta := mustShard(t, c, "meta")
 	s0 := mustShard(t, c, "shard_0")
 	idle := mustShard(t, c, "shard_idle")
@@ -1030,28 +992,6 @@ func TestScanShard(t *testing.T) {
 			t.Fatalf("ScanShard with deleted segments = %v, want ErrDataCorrupted", err)
 		}
 	})
-
-	t.Run("in-memory", func(t *testing.T) {
-		c := OpenMem()
-		defer mustClose(t, c)
-		s := mustShard(t, c, "shard_0")
-		want := [][]byte{payload("shard_0", 1), payload("shard_0", 2)}
-		for _, p := range want {
-			appendCommitted(t, s, p)
-		}
-		col := &collector{}
-		if err := c.ScanShard(t.Context(), "shard_0", col.Apply); err != nil {
-			t.Fatalf("ScanShard(mem): %v", err)
-		}
-		checkCollected(t, col.got, 0, want)
-
-		if err := s.Checkpointed(1); err != nil {
-			t.Fatalf("Checkpointed(1): %v", err)
-		}
-		if err := c.ScanShard(t.Context(), "shard_0", func(logentry.LSN, []byte) error { return nil }); !errors.Is(err, journal.ErrDataCorrupted) {
-			t.Fatalf("ScanShard(mem after Checkpointed) = %v, want ErrDataCorrupted", err)
-		}
-	})
 }
 
 func TestScanFramesPreservesMultiShardFrameOrder(t *testing.T) {
@@ -1105,7 +1045,7 @@ func TestScanFramesPreservesMultiShardFrameOrder(t *testing.T) {
 // The Close of the CommitLog ends the leadership of each open ShardLog: the
 // channel of LeaderState closes, and the handle no longer leads.
 func TestCloseOfTheCommitLogEndsTheLeadershipOfItsShards(t *testing.T) {
-	c := OpenMem()
+	c := mustOpen(t, vfs.NewMem(), Options{})
 	s := mustShard(t, c, "shard_0")
 	st, changed := s.LeaderState()
 	if !st.Leading || !st.Ready {

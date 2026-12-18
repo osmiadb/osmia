@@ -48,16 +48,16 @@ var logLayers = []logLayer{{
 	name: "mem",
 	open: func(*testing.T) journal.Log { return mem.New() },
 }, {
-	name: "commitlog-mem",
+	name: "mem-cluster",
 	open: func(t *testing.T) journal.Log {
-		c := commitlog.OpenMem()
+		c := mem.NewCluster()
 		s, err := c.Shard("shard_0")
 		if err != nil {
 			t.Fatalf("Shard: %v", err)
 		}
 		t.Cleanup(func() {
-			if err := c.Close(); err != nil && !errors.Is(err, journal.ErrClosed) {
-				t.Errorf("CommitLog.Close: %v", err)
+			if err := c.Close(); err != nil {
+				t.Errorf("Cluster.Close: %v", err)
 			}
 		})
 		return s

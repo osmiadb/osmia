@@ -38,7 +38,7 @@ func closeStopped(t *testing.T, n *Node) {
 			t.Errorf("close shard %q journal: %v", sh.id, err)
 		}
 	}
-	if err := n.commitLog.Close(); err != nil {
+	if err := n.cluster.Close(); err != nil {
 		t.Errorf("close the CommitLog: %v", err)
 	}
 	for _, sh := range n.shards {

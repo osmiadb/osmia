@@ -1,7 +1,17 @@
 // Package mem is the Journal for --in-memory. It keeps the entries in
 // memory, and commits each entry when it receives it. It writes nothing to
-// the disk, so the entries end with the process. It is the leader of term 1
-// from New to Close.
+// the disk, so the entries end with the process. A Log is the leader of term
+// 1 from New or Cluster.Shard to Close.
+//
+// A Cluster holds the Logs of the shards of a node. The Logs of one Cluster
+// share one counter: each entry takes the next value of it while the lock of
+// its Log is held, so the values order the entries of each Log by LSN, and
+// order the entries of all the Logs by the time of their Append. ScanFrames
+// passes the entries in that order.
+//
+// A Log keeps only the entries after its last checkpoint. Checkpointed drops
+// the others, so the memory of a Log is bounded by the entries that no
+// checkpoint holds yet, which Cluster.PendingBytes reports.
 package mem
 
 import (
@@ -11,6 +21,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -33,7 +44,20 @@ type Log struct {
 	// entries holds the entries after the last checkpoint. entries[i] has
 	// the LSN checkpointed + 1 + i. The Log never changes an entry after
 	// Append.
-	entries [][]byte
+	entries []entry
+	// bytes is the sum of the sizes of the data of entries.
+	bytes int64
+	// order gives each entry its place among the entries of the Logs that
+	// share it.
+	order *atomic.Uint64
+}
+
+// entry is an entry that a Log keeps.
+type entry struct {
+	// order is the place of the entry among the entries of the Logs that
+	// share the counter of its Log.
+	order uint64
+	data  []byte
 }
 
 var _ journal.Log = (*Log)(nil)
@@ -43,7 +67,12 @@ const term logentry.Term = 1
 
 // New returns a Log with no entries.
 func New() *Log {
-	return &Log{changed: make(chan struct{}), leading: make(chan struct{})}
+	return newLog(new(atomic.Uint64))
+}
+
+// newLog returns a Log with no entries that orders its entries with order.
+func newLog(order *atomic.Uint64) *Log {
+	return &Log{changed: make(chan struct{}), leading: make(chan struct{}), order: order}
 }
 
 // last returns the LSN of the last entry. l.mu must be held.
@@ -67,7 +96,8 @@ func (l *Log) Append(ctx context.Context, data []byte) (logentry.Ticket, error) 
 	if l.closed {
 		return logentry.Ticket{}, journal.ErrClosed
 	}
-	l.entries = append(l.entries, bytes.Clone(data))
+	l.entries = append(l.entries, entry{order: l.order.Add(1), data: bytes.Clone(data)})
+	l.bytes += int64(len(data))
 	l.notify()
 	return logentry.NewTicket(term, l.last()), nil
 }
@@ -173,12 +203,12 @@ func (l *Log) Run(ctx context.Context, sm journal.StateMachine) error {
 		first := next
 		pending := l.entries[first-l.checkpointed-1:]
 		l.mu.Unlock()
-		for i, data := range pending {
+		for i, e := range pending {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			lsn := first + logentry.LSN(i)
-			if err := sm.Apply(lsn, data); err != nil {
+			if err := sm.Apply(lsn, e.data); err != nil {
 				return fmt.Errorf("pass the entry at LSN %d to the state machine: %w", lsn, err)
 			}
 			next = lsn + 1
@@ -198,21 +228,52 @@ func (l *Log) Checkpointed(lsn logentry.LSN) error {
 	case lsn <= l.checkpointed:
 		return nil
 	}
-	l.entries = slices.Clone(l.entries[lsn-l.checkpointed:])
+	drop := lsn - l.checkpointed
+	for _, e := range l.entries[:drop] {
+		l.bytes -= int64(len(e.data))
+	}
+	l.entries = slices.Clone(l.entries[drop:])
 	l.checkpointed = lsn
 	return nil
 }
 
+// pending returns the size of the data of the entries after the last
+// checkpoint.
+func (l *Log) pending() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.bytes
+}
+
+// kept returns the LSN of the last checkpoint and the entries after it. The
+// entries do not change after Append, and Checkpointed puts the entries that
+// it keeps in a new slice, so the caller reads them without the lock.
+func (l *Log) kept() (logentry.LSN, []entry) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.checkpointed, l.entries
+}
+
 // Close drops every entry.
 func (l *Log) Close() error {
+	if !l.end() {
+		return journal.ErrClosed
+	}
+	return nil
+}
+
+// end closes the Log, drops every entry, and reports whether the Log was
+// open.
+func (l *Log) end() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.closed {
-		return journal.ErrClosed
+		return false
 	}
 	l.closed = true
 	l.entries = nil
+	l.bytes = 0
 	l.notify()
 	close(l.leading)
-	return nil
+	return true
 }

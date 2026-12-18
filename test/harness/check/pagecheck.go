@@ -580,12 +580,14 @@ func (c *TxChecker) checkPageChains() {
 // multi-page single-snapshot ExecuteTx / Transaction operations, and counts
 // SceneInteractiveSameSnapshotPagination.
 //
-// The pages of a walk read one state. checkReads matched the reads of the
-// operation at the first state that each page fits, but a page that stopped
-// past ScanLimit with no row does not tell where it stopped, and so fits
-// more than one state of the window of the operation. When the walk does not
-// give the rows of the read at that state, the check looks for a state of
-// the window that the reads and the walk both match.
+// The pages of a walk read one state. The walk of an operation that
+// committed reads the state before its commit, in the order of the
+// commits. An operation that did not commit can read any state of its
+// window. checkReads matched its reads at the first state that each page
+// fits, but a page that stopped past ScanLimit with no row does not tell
+// where it stopped, and so fits more than one state of the window. When the
+// walk does not give the rows of the read at that state, the check looks for
+// a state of the window that the reads and the walk both match.
 func (c *TxChecker) checkSingleSnapshotPagination() error {
 	done := c.done()
 	for i, op := range c.ops {
@@ -609,13 +611,24 @@ func (c *TxChecker) checkSingleSnapshotPagination() error {
 		// A snapshot that checkReads matched is the state that the statements
 		// of the operation read as sent. A snapshot from the commit is the
 		// state before the commit, whose names are those of snapshotStatement.
+		// A key that committed more than once, or another send of the key,
+		// does not tell which commit the reads come before, and keeps the
+		// snapshot that checkReads matched.
 		snapLSN, hasSnap := c.matchedLSN[i]
 		snapShared, hasSharedSnap := c.matchedSharedSnap[i]
+		// sceneLSN is the first state that the reads match, or the state
+		// before the commit when checkReads matched none.
+		sceneLSN := snapLSN
+		if !hasSnap {
+			sceneLSN = snapShared.tenant
+		}
+		committed := len(c.committed[i]) > 0
 		fromCommit := false
-		if !hasSnap && !hasSharedSnap {
-			if at := c.committed[i]; len(at) == 1 && (c.group[i] < 0 || c.executor(c.group[i]) == i) {
-				snapLSN, hasSnap, fromCommit = c.prevLSN(at[0]), true, true
+		if at := c.committed[i]; len(at) == 1 && (c.group[i] < 0 || c.executor(c.group[i]) == i) {
+			if !hasSnap && !hasSharedSnap {
+				sceneLSN = c.prevLSN(at[0])
 			}
+			snapLSN, hasSnap, hasSharedSnap, fromCommit = c.prevLSN(at[0]), true, false, true
 		}
 		if !hasSnap && !hasSharedSnap {
 			continue
@@ -739,7 +752,10 @@ func (c *TxChecker) checkSingleSnapshotPagination() error {
 				return want, slices.Equal(fwdRows, want), !hasBwd || slices.Equal(bwdAll, want), false, nil
 			}
 			srcOf := func(tn string) source { return c.model.source(snapLSN, tn) }
-			if !hasSnap && hasSharedSnap {
+			switch {
+			case fromCommit:
+				srcOf = c.commitSource(c.committed[i][0])
+			case !hasSnap:
 				srcOf = func(tn string) source {
 					return c.model.tenantSharedSource(snapShared.meta, snapShared.tenant, snapShared.shard0, tn)
 				}
@@ -748,15 +764,18 @@ func (c *TxChecker) checkSingleSnapshotPagination() error {
 			if err != nil {
 				return fmt.Errorf("operation %d at LSN %d: %w", op.ID, snapLSN, err)
 			}
-			if !failed && (!fwdOK || !bwdOK) && !fromCommit {
-				found, err := c.matchWalk(i, hasSnap, done, func(srcOf func(tn string) source) (bool, error) {
+			if !failed && (!fwdOK || !bwdOK) && !committed {
+				matched, found, err := c.matchWalk(i, hasSnap, done, func(srcOf func(tn string) source) (bool, error) {
 					_, fwdOK, bwdOK, failed, err := walk(srcOf)
 					return !failed && fwdOK && bwdOK, err
 				})
 				if err != nil {
 					return fmt.Errorf("operation %d: %w", op.ID, err)
 				}
-				fwdOK, bwdOK = fwdOK || found, bwdOK || found
+				if found {
+					fwdOK, bwdOK = true, true
+					snapLSN, sceneLSN = matched.tenant, matched.tenant
+				}
 			}
 			if !failed {
 				if !fwdOK {
@@ -771,29 +790,54 @@ func (c *TxChecker) checkSingleSnapshotPagination() error {
 		// Transaction performed >= 2 paginated steps on one consistent snapshot
 		// while another worker committed a mutation to the same table and tenant
 		// between pages.
-		if op.Request.Method == history.MethodTransaction && c.hasConcurrentCommitMutation(i, snapLSN, spec.tables[0], op.Request.Tenant) {
+		if op.Request.Method == history.MethodTransaction && c.hasConcurrentCommitMutation(i, sceneLSN, spec.tables[0], op.Request.Tenant) {
 			c.scenes[SceneInteractiveSameSnapshotPagination]++
 		}
 	}
 	return nil
 }
 
-// matchWalk reports whether the reads of operation i match a state of its
-// window that also passes accept: a state at one LSN when hasSnap is true,
-// as checkReads matched the reads, and a pair of the states of the shards
-// of a read of a SHARED table otherwise. done is what c.done returns.
-func (c *TxChecker) matchWalk(i int, hasSnap bool, done []int, accept acceptState) (bool, error) {
+// matchWalk returns a state of the window of operation i that the reads of
+// the operation match and that also passes accept, and whether there is
+// one. The state is at one LSN, the tenant field of the snapshot, as
+// checkReads matches the reads, or a pair of the states of the shards of a
+// read with a tenant ID of a SHARED table. When hasSnap is true, checkReads
+// matched the reads at one LSN, and a pair counts when no state at one LSN
+// passes accept. done is what c.done returns.
+func (c *TxChecker) matchWalk(i int, hasSnap bool, done []int, accept acceptState) (sharedSnap, bool, error) {
 	obs, err := c.observations(i)
 	if err != nil {
-		return false, err
+		return sharedSnap{}, false, err
 	}
 	if hasSnap {
 		lower, upper, _ := c.window(i, done)
-		_, found, err := c.matchIn(obs, lower, upper, accept)
-		return found, err
+		lsn, found, err := c.matchIn(obs, lower, upper, accept)
+		if err != nil || found {
+			return sharedSnap{tenant: lsn}, found, err
+		}
+		if !c.multiShard || c.ops[i].Request.Tenant == "" || !c.obsReadsShared(obs) {
+			return sharedSnap{}, false, nil
+		}
 	}
-	_, found, err := c.matchTenantSharedIn(i, obs, done, accept)
-	return found, err
+	return c.matchTenantSharedIn(i, obs, done, accept)
+}
+
+// commitSource returns the tables of the state before the commit at, as a
+// read with each tenant ID sees them. A commit on a Data Shard that ran on
+// an earlier Shard 0 state reads its SHARED tables there, with the
+// definitions of the snapshot whose names it ran in when it comes before
+// the Meta commits after that snapshot.
+func (c *TxChecker) commitSource(at logentry.LSN) func(tn string) source {
+	prev := c.prevLSN(at)
+	s0, linearized := c.sharedLinearize[at]
+	if !linearized {
+		return func(tn string) source { return c.model.source(prev, tn) }
+	}
+	meta := prev
+	if m, ok := c.beforeMeta[at]; ok {
+		meta = m
+	}
+	return func(tn string) source { return c.model.tenantSharedSource(meta, prev, s0, tn) }
 }
 
 // snapshotStatement returns statement j of operation i in the names of the

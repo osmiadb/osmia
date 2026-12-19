@@ -7,6 +7,7 @@ import (
 	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -28,10 +29,8 @@ func changeFence(t *testing.T, n *Node, id string, token fencetoken.Digest, tr c
 
 // queued returns the number of the deliveries that w holds and did not
 // give, and whether w is closed.
-func queued(n *Node, w *Worker) (int, bool) {
-	n.consumers.mu.Lock()
-	defer n.consumers.mu.Unlock()
-	return len(w.queue), w.closed
+func queued(_ *Node, w *delivery.Worker) (int, bool) {
+	return w.Queued(), w.Closed()
 }
 
 // A fenced tenant takes no delivery: the worker of the tenant alone stays
@@ -48,7 +47,7 @@ func TestAWorkerOfAFencedTenantWaitsForTheUnfence(t *testing.T) {
 		createConsumer(t, n, "w", def, "jobs", consumerDef())
 		first, second := sameShardTenants(t)
 		emitEvents(t, n, def.ID, *def, first, 2)
-		w, err := n.Subscribe(t.Context(), "w", testTenant(t, first), 0)
+		w, err := n.Delivery().Subscribe(t.Context(), "w", testTenant(t, first), 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -78,7 +77,7 @@ func TestAWorkerOfAFencedTenantWaitsForTheUnfence(t *testing.T) {
 		sh := shardOf(n, first)
 		ext := commitrequest.ConsumerSettle{
 			Stream: def.ID, Consumer: r.ObjectID, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), first),
-			EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token, Action: commitrequest.SettleExtend, LatestMicros: latestTimestampMicros,
+			EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token, Action: commitrequest.SettleExtend, LatestMicros: testLatestTimestampMicros,
 		}
 		_, err = n.consumerCommitOf(t.Context(), sh, ext, keyspace.ForTenant(testTenantType, first))
 		if rejected, ok := errors.AsType[*commitrequest.FenceRejected](err); !ok || !rejected.Fenced {

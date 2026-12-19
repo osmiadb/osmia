@@ -12,9 +12,9 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/version"
@@ -25,11 +25,11 @@ import (
 type databaseService struct {
 	osmiav1connect.UnimplementedDatabaseServiceHandler
 	d Deps
-	// leader runs the transactions and the queries, and node the deliveries
-	// and the settlements of the Consumers. Each is nil until the storage is
-	// open.
-	leader atomic.Pointer[queryprocessor.Processor]
-	node   atomic.Pointer[node.Node]
+	// leader runs the transactions and the queries, and delivery the
+	// deliveries and the settlements of the Consumers. Each is nil until the
+	// storage is open.
+	leader   atomic.Pointer[queryprocessor.Processor]
+	delivery atomic.Pointer[delivery.Service]
 	// conns tells the streams of Consume when the server ends them.
 	conns *conns
 	// consumeStreams is the number of the open streams of Consume, at most
@@ -421,12 +421,12 @@ func (s *databaseService) running() (*queryprocessor.Processor, error) {
 	return l, nil
 }
 
-// consumers returns the node, which runs the Consumers. It fails with
-// LEADER_UNAVAILABLE before the storage is open.
-func (s *databaseService) consumers() (*node.Node, error) {
-	n := s.node.Load()
-	if n == nil {
+// consumers returns the delivery service, which runs the Consumers. It fails
+// with LEADER_UNAVAILABLE before the storage is open.
+func (s *databaseService) consumers() (*delivery.Service, error) {
+	d := s.delivery.Load()
+	if d == nil {
 		return nil, dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
 	}
-	return n, nil
+	return d, nil
 }

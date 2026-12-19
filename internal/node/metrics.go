@@ -371,17 +371,10 @@ func forgetDropped[V any](counters map[ids.ObjectID]V, live map[ids.ObjectID]boo
 // consumerWorkers returns the number of the Consume streams connected to the
 // Consumer or the Queue id.
 func (n *Node) consumerWorkers(id catalog.ObjectID) uint64 {
-	e := n.consumers
-	if e == nil {
+	if n.consumers == nil {
 		return 0
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	var workers uint64
-	for _, sub := range e.subs[id] {
-		workers += uint64(len(sub.workers))
-	}
-	return workers
+	return n.consumers.Workers(id)
 }
 
 // deliveryTarget is a Consumer or a Queue of the catalog, whose deliveries

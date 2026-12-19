@@ -14,17 +14,16 @@ import (
 
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 
-	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/metrics"
-	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/process/config"
 	"github.com/osmiadb/osmia/internal/process/halt"
-	"github.com/osmiadb/osmia/internal/testkit/testport"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
 )
 
 // Deps is what the server needs from the process.
@@ -54,125 +53,86 @@ type StartupError struct {
 	err error
 }
 
+// NewStartupError wraps err as a *StartupError.
+func NewStartupError(err error) *StartupError { return &StartupError{err: err} }
+
 func (e *StartupError) Error() string { return e.err.Error() }
 
 func (e *StartupError) Unwrap() error { return e.err }
 
-// Run starts the server, and serves until ctx ends. Then it stops the server
-// and returns nil. It returns a *StartupError when the server does not start.
-// When the server finds a case where it stops itself, it stops the process
-// through d.Halt. Run returns the error of that stop only when the exit
-// function of d.Halt returns.
-func Run(ctx context.Context, d Deps) error {
-	d, err := withInMemory(d)
-	if err != nil {
-		return &StartupError{err}
-	}
-	if err := checkLoopback(ctx, d.Config.Listen, net.DefaultResolver.LookupIPAddr); err != nil {
-		return &StartupError{err}
-	}
-	reg, err := metrics.NewRegistry(d.Logger.WriteFailures, d.MemoryLimit)
-	if err != nil {
-		return d.Halt.Stop(ctx, fmt.Errorf("make the registry of the metrics: %w", err))
-	}
+// Server owns the HTTP/gRPC server, RPC handlers, connection tracking, and
+// phase state of one OsmiaDB server instance.
+type Server struct {
+	d      Deps
+	st     *state
+	db     *databaseService
+	ts     *testService
+	hs     *http.Server
+	ln     net.Listener
+	served chan error
+}
+
+// New builds a Server using d and reg without starting its listener.
+func New(d Deps, reg *metrics.Registry) *Server {
 	st := newState(d)
-	// The port opens before the node, so a probe can tell a server that
-	// starts from one that does not run, also while the node replays a long
-	// WAL.
-	ln, err := net.Listen("tcp", d.Config.Listen)
-	if err != nil {
-		return &StartupError{fmt.Errorf("listen on %s: %w", d.Config.Listen, err)}
-	}
 	db := newDatabaseService(d, st.conns)
 	ts := newTestService(d)
 	hs := newHTTPServer(d, reg, st, db, ts)
-	served := make(chan error, 1)
+	return &Server{d: d, st: st, db: db, ts: ts, hs: hs}
+}
+
+// Handler returns the HTTP handler serving RPCs and operational endpoints.
+func (s *Server) Handler() http.Handler { return s.hs.Handler }
+
+// SetHandler replaces the HTTP handler before Start is called.
+func (s *Server) SetHandler(h http.Handler) { s.hs.Handler = h }
+
+// Start begins serving HTTP/gRPC traffic on ln in a background goroutine.
+func (s *Server) Start(ln net.Listener) {
+	s.ln = ln
+	s.served = make(chan error, 1)
 	//detcheck:allow the server of net/http, whose end Run waits for
-	go func() { served <- hs.Serve(ln) }()
-	stallStartup()
-	fsys := disk(d.Disk, d.Halt)
-	// The node writes nothing after Run returns.
-	defer fsys.Close()
-	ex := background.New(background.Options{Clock: d.Clock})
-	n, err := openNode(ctx, d, fsys, reg, ex)
-	if err != nil {
-		if cerr := closeHTTP(hs, served, d.Config.Listen); cerr != nil {
-			err = errors.Join(err, cerr)
-		}
-		if cerr := ex.Close(); cerr != nil {
-			err = errors.Join(err, cerr)
-		}
-		return err
-	}
-	lead, err := n.Lead(ctx)
-	if err == nil {
-		var t transitioner = n
-		ts.transitions.Store(&t)
-		db.node.Store(n)
-		db.leader.Store(lead)
-		err = serve(ctx, d, st, hs, ln, served, n.Failed(), lead.StopWaiting)
-	} else {
-		err = stopStarting(ctx, d, st, hs, served, err)
-	}
-	// Close of the HTTP server ends the requests in progress, and does not
-	// wait for their handlers. A handler that still runs ends when its
-	// request ends. The node waits for them before its stores close. The
-	// node writes out the WAL after the server stopped serving, also when
-	// the server stops itself. After a stop that SIGTERM began, it also makes
-	// a checkpoint. A server that stops itself makes none, because its state
-	// can be wrong. The close of the node ends the handlers of the streams of
-	// Consume that still run, and the readers of their credits end after
-	// them.
-	cerr := n.Close(context.WithoutCancel(ctx), err == nil)
-	db.creditReaders.wait()
-	if xerr := ex.Close(); xerr != nil {
-		cerr = errors.Join(cerr, xerr)
-	}
-	if cerr != nil {
-		if err != nil {
-			return errors.Join(err, cerr)
-		}
-		return d.Halt.Stop(ctx, cerr)
-	}
-	if err != nil {
-		return err
-	}
-	st.stopped(context.WithoutCancel(ctx))
-	return nil
+	go func() { s.served <- s.hs.Serve(ln) }()
 }
 
-// openNode opens the node of the settings of d on fsys, which records its
-// metrics in reg, and gives its background work to ex. With --in-memory, the
-// node keeps its data in memory.
-// Otherwise, it keeps it in the data directory, which it makes when it does
-// not exist. The node stops the process through d.Halt after a failure. When
-// opening finds such a failure, openNode also stops the process. Any other
-// failure to open returns a *StartupError.
-func openNode(ctx context.Context, d Deps, fsys vfs.FS, reg *metrics.Registry, ex *background.Executor) (*node.Node, error) {
-	n, err := node.Open(node.Options{
-		FS: fsys, Dir: d.Config.DataDir, InMemory: d.Config.InMemory,
-		Clock: d.Clock, Metrics: reg, Stop: d.Halt.Stop, MemoryBudget: d.MemoryLimit, MemoryLimit: d.MemoryLimit,
-		Executor: ex, Logger: d.Logger,
-	})
-	if err != nil {
-		if halt.Fatal(err) {
-			return nil, d.Halt.Stop(ctx, err)
-		}
-		return nil, &StartupError{err}
+// Attach wires the leading Query Processor, delivery service, and transition
+// runner into the RPC handlers.
+func (s *Server) Attach(lead *queryprocessor.Processor, del *delivery.Service, tr Transitioner) {
+	if tr != nil {
+		s.ts.transitions.Store(&tr)
 	}
-	return n, nil
+	s.db.delivery.Store(del)
+	s.db.leader.Store(lead)
 }
 
-// faultStartupStall is the disk fault that makes the server wait before it
-// opens the node, as a long replay of the WAL would.
-const faultStartupStall = "startup_stall"
+// Serving records that the server is serving on addr.
+func (s *Server) Serving(ctx context.Context, addr string) { s.st.serving(ctx, addr) }
 
-// stallStartup waits while the fault faultStartupStall is on.
-func stallStartup() {
-	if testport.Enabled {
-		testport.Stall(testport.Disk, faultStartupStall)
-	}
+// Started returns a channel closed once the server begins serving.
+func (s *Server) Started() <-chan struct{} { return s.st.started }
+
+// Serve runs until ctx ends or a fatal failure arrives, then drains active
+// requests and Consume streams.
+func (s *Server) Serve(ctx context.Context, failed <-chan error, stopWaiting func() []context.Context) error {
+	return serve(ctx, s.d, s.st, s.hs, s.ln, s.served, failed, stopWaiting)
 }
+
+// StopStarting stops a server whose node failed to lead before Serve began.
+func (s *Server) StopStarting(ctx context.Context, err error) error {
+	return stopStarting(ctx, s.d, s.st, s.hs, s.served, err)
+}
+
+// Close closes the HTTP listener and waits for Serve to return.
+func (s *Server) Close() error {
+	return closeHTTP(s.hs, s.served, s.d.Config.Listen)
+}
+
+// WaitCreditReaders prevents new Consume credit readers from starting and
+// waits for existing readers to finish. Callers end Consume handlers first.
+func (s *Server) WaitCreditReaders() { s.db.creditReaders.wait() }
+
+// Stopped records that the server finished stopping cleanly.
+func (s *Server) Stopped(ctx context.Context) { s.st.stopped(ctx) }
 
 // newHTTPServer returns the server of gRPC, Connect, /metrics, /healthz,
 // and /readyz. db serves DatabaseService, and ts TestService.
@@ -301,7 +261,7 @@ func serve(ctx context.Context, d Deps, st *state, hs *http.Server, ln net.Liste
 	// Shutdown makes each connection close after its request: it closes each
 	// idle connection at once, and waits for the others, up to the same
 	// limit. A request that came after the stop is refused, so it ends soon.
-	waitCtx, cancel := context.WithTimeout(stopCtx, stopWait())
+	waitCtx, cancel := context.WithTimeout(stopCtx, StopWait())
 	defer cancel()
 	select {
 	case <-inProgress:
@@ -329,11 +289,11 @@ func serve(ctx context.Context, d Deps, st *state, hs *http.Server, ln net.Liste
 	return nil
 }
 
-// checkLoopback fails when the address addr is not a loopback address. The
+// CheckLoopback fails when the address addr is not a loopback address. The
 // server has no authentication, so it accepts connections only from the same
 // host. A host name must resolve to at least one address, and only to
 // loopback addresses. lookup resolves a host name.
-func checkLoopback(ctx context.Context, addr string, lookup func(context.Context, string) ([]net.IPAddr, error)) error {
+func CheckLoopback(ctx context.Context, addr string, lookup func(context.Context, string) ([]net.IPAddr, error)) error {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		return fmt.Errorf("--listen %s is not a host and a port: %w", addr, err)

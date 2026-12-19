@@ -30,6 +30,7 @@ func (l outboxLeader) LeaderTime() time.Time     { return l.adj.LeaderTime() }
 func (l outboxLeader) AppendedLSN() logentry.LSN { return l.adj.AppendedLSN() }
 
 type outboxShard struct {
+	n  *Node
 	sh *shardUnit
 }
 
@@ -44,7 +45,7 @@ func (s outboxShard) Leading() (outbox.Leader, error) {
 }
 
 func (s outboxShard) WaitApplied(ctx context.Context) error {
-	return waitShardApplied(ctx, s.sh)
+	return s.n.waitShardApplied(ctx, s.sh)
 }
 
 func (s outboxShard) View() (outbox.KVView, error) {
@@ -82,7 +83,7 @@ func (c outboxCommitter) CommitOutbox(ctx context.Context, shardID ids.ShardID, 
 	if err != nil {
 		return commitrequest.Answer{}, err
 	}
-	return commitOutbox(ctx, sh, after, func(*catalogView) (commitrequest.StreamOp, bool, error) {
+	return commitOutbox(ctx, c.n, sh, after, func(*catalogView) (commitrequest.StreamOp, bool, error) {
 		return op, true, nil
 	})
 }
@@ -102,10 +103,10 @@ func (c outboxCommitter) CommitDrop(ctx context.Context, shardID ids.ShardID, op
 			}, true, nil
 		},
 		aborted:      policy.Aborted,
-		buildAgain:   waitCatalog(sh),
+		buildAgain:   waitCatalog(c.n, sh),
 		committed:    policy.Committed,
 		unknown:      policy.Unknown,
-		beforeCommit: requestHook(&c.n.beforeOutboxDrop, sh),
+		beforeCommit: c.n.hooks.outboxDropHook(sh),
 	}.commit(ctx)
 }
 
@@ -149,7 +150,7 @@ func (t localOutboxTransport) Deliver(ctx context.Context, s outbox.Send) (outbo
 		return outbox.Receipt{}, err
 	}
 	d := commitrequest.OutboxDeliver{Group: s.Group, Name: s.Name, Events: s.Events}
-	ans, err := commitOutbox(ctx, sh, s.After, func(v *catalogView) (commitrequest.StreamOp, bool, error) {
+	ans, err := commitOutbox(ctx, t.n, sh, s.After, func(v *catalogView) (commitrequest.StreamOp, bool, error) {
 		limits, found, err := v.targetLimits(s.Group.Target, s.Kind)
 		if err != nil || !found {
 			return nil, found, err
@@ -168,7 +169,7 @@ func (t localOutboxTransport) Retire(ctx context.Context, dst keyspace.Tenant, i
 	if err != nil {
 		return err
 	}
-	_, err = commitOutbox(ctx, sh, after, func(*catalogView) (commitrequest.StreamOp, bool, error) {
+	_, err = commitOutbox(ctx, t.n, sh, after, func(*catalogView) (commitrequest.StreamOp, bool, error) {
 		return commitrequest.OutboxRetireDedup{Dst: dst, EventIDs: ids}, true, nil
 	})
 	return err
@@ -213,7 +214,7 @@ const maxOutboxBuilds = 8
 // nothing: the answer is the zero Answer, with no error. A request that
 // the Adjudicator does not commit fails with LEADER_UNAVAILABLE, or with
 // the error of its unknown result.
-func commitOutbox(ctx context.Context, sh *shardUnit, after time.Time, build func(*catalogView) (commitrequest.StreamOp, bool, error)) (commitrequest.Answer, error) {
+func commitOutbox(ctx context.Context, n *Node, sh *shardUnit, after time.Time, build func(*catalogView) (commitrequest.StreamOp, bool, error)) (commitrequest.Answer, error) {
 	builds := 0
 	return shardCommitter{
 		sh: sh,
@@ -223,7 +224,7 @@ func commitOutbox(ctx context.Context, sh *shardUnit, after time.Time, build fun
 				return commitrequest.Request{}, false, dberr.New(reasons.LeaderUnavailable, fmt.Sprintf("the catalog of shard %q changed while the server built a request of EMIT ASYNC INTO %d times; the server tries again later", sh.id, maxOutboxBuilds))
 			}
 			builds++
-			if err := waitShardCatalogApplied(ctx, sh); err != nil {
+			if err := n.waitShardCatalogApplied(ctx, sh); err != nil {
 				return commitrequest.Request{}, false, err
 			}
 			v, err := sh.machine.Views().View()

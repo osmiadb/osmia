@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/metrics"
@@ -322,8 +323,8 @@ func (s *scaleNode) runFor(d time.Duration) {
 
 // take attaches a worker to the Consumer name, takes n deliveries, and
 // detaches it.
-func (s *scaleNode) take(name string, n int) ([]node.Delivered, error) {
-	w, err := s.n.Subscribe(s.ctx, name, tenant.Key{}, 0)
+func (s *scaleNode) take(name string, n int) ([]delivery.Delivered, error) {
+	w, err := s.n.Delivery().Subscribe(s.ctx, name, tenant.Key{}, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -339,7 +340,7 @@ func (s *scaleNode) take(name string, n int) ([]node.Delivered, error) {
 	// The dispatcher of the Consumer is a task of the executor, so it
 	// delivers only while the work runs until quiet.
 	s.quiet()
-	out := make([]node.Delivered, 0, n)
+	out := make([]delivery.Delivered, 0, n)
 	for range n {
 		d, err := w.Next(s.ctx)
 		if err != nil {
@@ -352,7 +353,7 @@ func (s *scaleNode) take(name string, n int) ([]node.Delivered, error) {
 
 // settle settles each delivery of ds of the Consumer consumer, each in a
 // batch of its tenant, with the statement that kind gives: ACK or TERM.
-func (s *scaleNode) settle(consumer string, ds []node.Delivered, kind func(node.Delivered) string) error {
+func (s *scaleNode) settle(consumer string, ds []delivery.Delivered, kind func(delivery.Delivered) string) error {
 	for i, d := range ds {
 		step := queryprocessor.Step{SQL: kind(d) + " ON " + consumer + " $p1", Params: paramsOf(types.StringValue(d.Receipt))}
 		if err := s.run(d.Tenant, step); err != nil {
@@ -470,7 +471,7 @@ func scaleWork(ctx context.Context, dir string, setup []string, idle, active int
 	if err != nil {
 		return err
 	}
-	if err := s.settle("idle_c", ds, func(node.Delivered) string { return "ACK" }); err != nil {
+	if err := s.settle("idle_c", ds, func(delivery.Delivered) string { return "ACK" }); err != nil {
 		return err
 	}
 	for i := range active {
@@ -531,7 +532,7 @@ func MeasureConsumerDiskWithFlushes(ctx context.Context, dir string, flushAt fun
 				return ConsumerDisk{}, err
 			}
 			s.rng.Shuffle(len(ds), func(i, j int) { ds[i], ds[j] = ds[j], ds[i] })
-			if err := s.settle(c, ds, func(node.Delivered) string {
+			if err := s.settle(c, ds, func(delivery.Delivered) string {
 				if s.rng.IntN(diskTermOneIn) == 0 {
 					return "TERM"
 				}

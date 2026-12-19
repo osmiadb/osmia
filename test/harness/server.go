@@ -34,6 +34,7 @@ import (
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/server"
+	"github.com/osmiadb/osmia/internal/server/boot"
 	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -195,7 +196,7 @@ func runServer(path string) serverexitcodes.Item {
 	if err != nil {
 		return startupFailed(ctx, logger, fmt.Errorf("derive the memory limit: %w", err))
 	}
-	err = server.Run(ctx, server.Deps{Config: cfg, Logger: logger, Clock: clock.Real{}, Halt: halter, Disk: disk, MemoryLimit: limit})
+	err = boot.Run(ctx, server.Deps{Config: cfg, Logger: logger, Clock: clock.Real{}, Halt: halter, Disk: disk, MemoryLimit: limit})
 	if _, ok := errors.AsType[*server.StartupError](err); ok {
 		return startupFailed(ctx, logger, err)
 	} else if err != nil {

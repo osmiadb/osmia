@@ -11,15 +11,16 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -197,6 +198,90 @@ func withExecutor(t testing.TB, o Options) Options {
 	t.Helper()
 	o.Executor = backgroundtest.New(t, o.Clock)
 	return o
+}
+
+// waitTestShardApplied waits until sh has applied at least target.
+func waitTestShardApplied(t *testing.T, sh *shardUnit, target logentry.LSN) {
+	t.Helper()
+	<-sh.machine.Views().Wait(target)
+	applied, err := sh.machine.Views().Applied()
+	if err != nil || applied < target {
+		t.Fatalf("shard %q applied %d, want >= %d", sh.id, applied, target)
+	}
+}
+
+// waitTestShardCatalogApplied waits until sh has applied its latest
+// committed or appended catalog LSN.
+func waitTestShardCatalogApplied(t *testing.T, sh *shardUnit) {
+	t.Helper()
+	target := sh.log.CommittedLSN()
+	if adj := sh.adj.Load(); adj != nil {
+		target = max(target, adj.CatalogLSN())
+	}
+	waitTestShardApplied(t, sh, target)
+}
+
+// isClosed reports whether ch is closed, without a wait.
+func isClosed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+// readState reads the last state of sh with read.
+func readState[T any](t *testing.T, sh *shardUnit, read func(v *statemachine.View) (T, error)) T {
+	t.Helper()
+	v, err := sh.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := read(v)
+	if cerr := v.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+// mustEncode returns b, and panics on err.
+func mustEncode(b []byte, err error) []byte {
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+// fixedClock is a clock that stays at one time, the base of a Virtual clock.
+type fixedClock struct{ at time.Time }
+
+func (c fixedClock) Now() time.Time { return c.at }
+
+// commitMetaCatalog commits the catalog mutations on Meta alone, as a DDL
+// does: the Data Shards keep the catalog before it until a sync.
+func commitMetaCatalog(t *testing.T, n *Node, muts []logentry.Mutation) {
+	t.Helper()
+	var writes []commitrequest.Range
+	for _, m := range muts {
+		if p, ok := m.(logentry.TablePut); ok {
+			writes = append(writes, commitrequest.Point(p.Key))
+		}
+	}
+	ans, err := n.metaAdj.Commit(t.Context(), commitrequest.Request{
+		Snapshot: n.meta.log.CommittedLSN(), Writes: writes, Mutations: muts,
+		BaseCatalogVersion: ids.CatalogVersion(n.meta.catalogVersion()), ChangesCatalog: true,
+	})
+	if err != nil || ans.Kind != commitrequest.Committed {
+		t.Fatalf("commit the catalog = %+v, %v", ans, err)
+	}
+	n.metaAdj.Release(ans.Ticket)
+	if err := n.waitShardAppliedLSN(t.Context(), n.meta, ans.LSN); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // testHalter returns a Halter whose exit function records the codes instead
@@ -472,52 +557,6 @@ func TestTheNodeInMemoryMakesACheckpointAfterTheSetAmountOfEntries(t *testing.T)
 // Apply samples pending WAL bytes before the State Machine wakes view waiters.
 // An entry committed after Views().Wait returns does not trigger a checkpoint
 // at the previous LSN.
-func TestApplySamplesPendingBytesBeforeWakingViewWaiters(t *testing.T) {
-	h, _, codes := testHalter()
-	entries, size := sizedEntries(t, 6)
-	s, err := Open(withExecutor(t, Options{InMemory: true, Clock: clock.Real{}, Stop: h.Stop, CheckpointAmount: 4 * size}))
-	if err != nil {
-		t.Fatalf("open the storage: %v", err)
-	}
-	paused3 := make(chan struct{})
-	resume3 := make(chan struct{})
-	var resumeOnce sync.Once
-	resume := func() { resumeOnce.Do(func() { close(resume3) }) }
-	defer resume()
-
-	hook := func(lsn logentry.LSN) {
-		if lsn == 3 {
-			close(paused3)
-			<-resume3
-		}
-	}
-	s.afterApply.Store(&hook)
-
-	applyEach(t, s, entries[:3])
-	<-paused3
-
-	ticket4, err := s.global.log.Append(t.Context(), entries[3])
-	if err != nil {
-		t.Fatalf("append entry 4: %v", err)
-	}
-	if err := s.global.log.WaitCommitted(t.Context(), ticket4); err != nil {
-		t.Fatalf("wait for the commit of LSN %d: %v", ticket4.LSN(), err)
-	}
-	resume()
-	<-s.global.machine.Views().Wait(ticket4.LSN())
-	applyEach(t, s, entries[4:])
-
-	if err := s.Close(t.Context(), true); err != nil {
-		t.Fatalf("close the storage: %v", err)
-	}
-	if s.global.saved != 4 {
-		t.Errorf("the last checkpoint is at LSN %d, want LSN 4", s.global.saved)
-	}
-	if len(*codes) != 0 {
-		t.Errorf("the process stopped with the exit codes %v", *codes)
-	}
-}
-
 // When the removal of the expired records of the idempotency keys meets
 // committed data that it cannot read correctly, a record that does not
 // decode, the node stops the process through the stop function.

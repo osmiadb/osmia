@@ -18,13 +18,13 @@ func TestDefaultRulesSatisfyArchitecturalInvariants(t *testing.T) {
 		t.Fatalf("validateRules(defaultRules): %v", err)
 	}
 
-	// Only Query Processor, Adjudicator, node, and outbox may depend on commitrequest.
+	// Only Query Processor, Adjudicator, node, delivery, and outbox may depend on commitrequest.
 	for name, comp := range defaultRules.Components {
 		if !slices.Contains(comp.MayUse, "commitrequest") {
 			continue
 		}
-		if name != "node" && name != "outbox" && root(name) != "queryprocessor" && root(name) != "adjudicator" {
-			t.Errorf("component %q may use commitrequest; only node, outbox, Query Processor, and Adjudicator may use it", name)
+		if name != "node" && name != "delivery" && name != "outbox" && root(name) != "queryprocessor" && root(name) != "adjudicator" {
+			t.Errorf("component %q may use commitrequest; only node, delivery, outbox, Query Processor, and Adjudicator may use it", name)
 		}
 	}
 
@@ -851,6 +851,7 @@ func TestCheckEnforcesTheTestImports(t *testing.T) {
 		"test files of internal/queryprocessor (component queryprocessor) import internal/server; queryprocessor (engine) may not use server (entry) of a higher kind",
 		"test files of internal/queryprocessor/types/timeval (component queryprocessor/types/timeval) import internal/cli; queryprocessor/types/timeval (engine) may not use cli (entry) of a higher kind",
 		"test files of internal/dberr (leaf foundation package) import internal/node; leaf foundation packages use only leaf foundation packages and internal/gen",
+		"test files of internal/server (component server) import internal/node; component server lists node in neither MayUse nor MayTestUse",
 		"test files of internal/server (component server) import internal/queryprocessor/sql/plan; component server lists queryprocessor/sql/plan in neither MayUse nor MayTestUse",
 	}
 	if got := check(defaultRules, pkgs); !slices.Equal(got, want) {

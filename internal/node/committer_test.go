@@ -38,7 +38,7 @@ func TestAShardCommitterFollowsItsPolicy(t *testing.T) {
 				}
 				return nil
 			},
-			buildAgain: waitCatalog(sh),
+			buildAgain: waitCatalog(n, sh),
 			committed: func(context.Context, commitrequest.Answer) error {
 				t.Error("a request that reads every key from the snapshot 0 committed")
 				return nil
@@ -62,7 +62,7 @@ func TestAShardCommitterFollowsItsPolicy(t *testing.T) {
 			sh:         sh,
 			build:      func(context.Context) (commitrequest.Request, bool, error) { return request(), true, nil },
 			aborted:    func(commitrequest.Answer) error { return errors.New("a request that reads nothing aborted") },
-			buildAgain: waitCatalog(sh),
+			buildAgain: waitCatalog(n, sh),
 			committed: func(_ context.Context, ans commitrequest.Answer) error {
 				committed++
 				return failed

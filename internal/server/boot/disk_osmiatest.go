@@ -1,6 +1,6 @@
 //go:build osmiatest
 
-package server
+package boot
 
 import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"

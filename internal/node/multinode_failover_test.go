@@ -161,7 +161,7 @@ func TestALeaderThatStopsLeadingEndsItsRequests(t *testing.T) {
 		n1 := c.nodes[1].n
 		ctx, cancel := c.within(time.Minute)
 		defer cancel()
-		w, err := n1.Subscribe(ctx, "c", tenant.Key{}, 0)
+		w, err := n1.Delivery().Subscribe(ctx, "c", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -188,7 +188,7 @@ func TestALeaderThatStopsLeadingEndsItsRequests(t *testing.T) {
 		wantLeaderUnavailable(t, "the next delivery after the end of the term", err)
 		err = execOn(ctx, p1, ta, "INSERT INTO kv (id, v) VALUES (7, 70)")
 		wantLeaderUnavailable(t, "a transaction after the end of the term", err)
-		_, err = n1.Subscribe(ctx, "c", tenant.Key{}, 0)
+		_, err = n1.Delivery().Subscribe(ctx, "c", tenant.Key{}, 0)
 		wantLeaderUnavailable(t, "Subscribe after the end of the term", err)
 		c.sim.Heal(1)
 	})

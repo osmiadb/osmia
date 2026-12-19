@@ -344,7 +344,7 @@ func (n *Node) shardTransition(ctx context.Context, sh *shardUnit) (bool, error)
 			return false, err
 		}
 	}
-	if err := waitShardApplied(ctx, sh); err != nil {
+	if err := n.waitShardApplied(ctx, sh); err != nil {
 		return false, err
 	}
 	v, err := sh.machine.Views().View()
@@ -472,7 +472,7 @@ func (n *Node) shardRetire(ctx context.Context, sh *shardUnit) (bool, error) {
 	if sh.adj.Load() == nil {
 		return false, nil
 	}
-	if err := waitShardApplied(ctx, sh); err != nil {
+	if err := n.waitShardApplied(ctx, sh); err != nil {
 		return false, err
 	}
 	v, err := sh.machine.Views().View()

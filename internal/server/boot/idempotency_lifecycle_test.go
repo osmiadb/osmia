@@ -1,4 +1,4 @@
-package server
+package boot
 
 import (
 	"bytes"
@@ -31,6 +31,7 @@ import (
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/process/config"
 	"github.com/osmiadb/osmia/internal/process/halt"
+	"github.com/osmiadb/osmia/internal/server"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
@@ -101,6 +102,47 @@ func (g *syncGateFS) wrap(name string, f vfs.File, err error) (vfs.File, error) 
 	}}, nil
 }
 
+// pipeListener is a listener whose connections are pipes in memory.
+type pipeListener struct {
+	queue chan net.Conn
+	once  sync.Once
+}
+
+func newPipeListener() *pipeListener { return &pipeListener{queue: make(chan net.Conn, 1)} }
+
+func (l *pipeListener) dial() net.Conn {
+	client, srv := net.Pipe()
+	l.queue <- srv
+	return client
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	conn, ok := <-l.queue
+	if !ok {
+		return nil, net.ErrClosed
+	}
+	return conn, nil
+}
+
+func (l *pipeListener) Close() error {
+	l.once.Do(func() { close(l.queue) })
+	return nil
+}
+
+func (l *pipeListener) Addr() net.Addr { return pipeAddr{} }
+
+type pipeAddr struct{}
+
+func (pipeAddr) Network() string { return "pipe" }
+func (pipeAddr) String() string  { return "pipe" }
+
+func tenantKey(id string) *osmiav1.TenantKey {
+	if id == "" {
+		return nil
+	}
+	return &osmiav1.TenantKey{Type: "tk_string", Id: id}
+}
+
 // testServerEnv runs a full OsmiaDB server (HTTP/2 over in-memory pipes +
 // Node + Adjudicators + QueryProcessors) inside a synctest bubble. The
 // background work of the node runs on ex, an executor of backgroundtest.
@@ -109,8 +151,6 @@ type testServerEnv struct {
 	fs     *syncGateFS
 	ex     *background.Executor
 	ln     *pipeListener
-	st     *state
-	hs     *http.Server
 	reg    *metrics.Registry
 	node   *node.Node
 	tr     *http.Transport
@@ -130,7 +170,7 @@ func startTestServer(t *testing.T, baseFS vfs.FS) *testServerEnv {
 // startTestServerWith is startTestServer with the Deps that edit changes,
 // when edit is not nil, and with the handler of the HTTP server that wrap
 // makes of it, when wrap is not nil.
-func startTestServerWith(t *testing.T, baseFS vfs.FS, edit func(*Deps), wrap func(http.Handler) http.Handler) *testServerEnv {
+func startTestServerWith(t *testing.T, baseFS vfs.FS, edit func(*server.Deps), wrap func(http.Handler) http.Handler) *testServerEnv {
 	t.Helper()
 	if baseFS == nil {
 		baseFS = vfs.NewMem()
@@ -140,7 +180,7 @@ func startTestServerWith(t *testing.T, baseFS vfs.FS, edit func(*Deps), wrap fun
 	logger := logging.New(&logBuf, slog.LevelInfo)
 	var codes []int
 	h := halt.New(logger, func(code int) { codes = append(codes, code) })
-	d := Deps{
+	d := server.Deps{
 		Config: config.Config{Listen: "pipe", DataDir: "data"},
 		Logger: logger,
 		Clock:  clock.Real{},
@@ -154,40 +194,33 @@ func startTestServerWith(t *testing.T, baseFS vfs.FS, edit func(*Deps), wrap fun
 	if err != nil {
 		t.Fatalf("metrics.NewRegistry: %v", err)
 	}
-	st := newState(d)
 	ln := newPipeListener()
-	db := newDatabaseService(d, st.conns)
-	ts := newTestService(d)
-	hs := newHTTPServer(d, reg, st, db, ts)
+	srv := server.New(d, reg)
 	if wrap != nil {
-		hs.Handler = wrap(hs.Handler)
+		srv.SetHandler(wrap(srv.Handler()))
 	}
-	served := make(chan error, 1)
-	go func() { served <- hs.Serve(ln) }()
+	srv.Start(ln)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	ex := backgroundtest.New(t, d.Clock)
 	n, err := openNode(ctx, d, gate, reg, ex)
 	if err != nil {
 		cancel()
-		_ = closeHTTP(hs, served, "pipe")
+		_ = srv.Close()
 		t.Fatalf("openNode: %v", err)
 	}
 	lead, err := n.Lead(ctx)
 	if err != nil {
 		cancel()
 		_ = n.Close(context.WithoutCancel(ctx), false)
-		_ = closeHTTP(hs, served, "pipe")
+		_ = srv.Close()
 		t.Fatalf("node.Lead: %v", err)
 	}
-	var trs transitioner = n
-	ts.transitions.Store(&trs)
-	db.node.Store(n)
-	db.leader.Store(lead)
+	srv.Attach(lead, n.Delivery(), n)
 
 	done := make(chan error, 1)
 	go func() {
-		err := serve(ctx, d, st, hs, ln, served, n.Failed(), lead.StopWaiting)
+		err := srv.Serve(ctx, n.Failed(), lead.StopWaiting)
 		if cerr := n.Close(context.WithoutCancel(ctx), err == nil); cerr != nil {
 			if err != nil {
 				err = errors.Join(err, cerr)
@@ -195,13 +228,13 @@ func startTestServerWith(t *testing.T, baseFS vfs.FS, edit func(*Deps), wrap fun
 				err = cerr
 			}
 		}
-		db.creditReaders.wait()
+		srv.WaitCreditReaders()
 		if err == nil {
-			st.stopped(context.WithoutCancel(ctx))
+			srv.Stopped(context.WithoutCancel(ctx))
 		}
 		done <- err
 	}()
-	<-st.started
+	<-srv.Started()
 
 	var h2 http.Protocols
 	h2.SetUnencryptedHTTP2(true)
@@ -221,8 +254,6 @@ func startTestServerWith(t *testing.T, baseFS vfs.FS, edit func(*Deps), wrap fun
 		fs:     gate,
 		ex:     ex,
 		ln:     ln,
-		st:     st,
-		hs:     hs,
 		reg:    reg,
 		node:   n,
 		tr:     tr,

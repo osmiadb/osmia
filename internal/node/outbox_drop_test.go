@@ -1,3 +1,5 @@
+//go:build osmiatest
+
 package node
 
 import (
@@ -26,35 +28,9 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
-
-// outboxDropEnv is a node whose outbox is paused, with the tenant type
-// tk_string and the targets of EMIT ASYNC INTO: the Stream ev and the Queue
-// q with TENANT KEY, and the Stream g without.
-type outboxDropEnv struct {
-	n    *Node
-	lead *queryprocessor.Processor
-}
-
-// newOutboxDropEnv leads the node n, creates the targets, and pauses the
-// outbox, so that no send takes the events that the tests discard.
-func newOutboxDropEnv(t *testing.T, n *Node) *outboxDropEnv {
-	t.Helper()
-	e := &outboxDropEnv{n: n, lead: n.leader}
-	tkTenant(t, e.lead, "x")
-	if err := runSQL(t, e.lead,
-		"CREATE STREAM ev (ws tk_string, n INT64) TENANT KEY (ws)",
-		"CREATE QUEUE q (ws tk_string, n INT64) TENANT KEY (ws)",
-		"CREATE STREAM g (n INT64)",
-	); err != nil {
-		t.Fatalf("create the targets: %v", err)
-	}
-	e.control(t, "PAUSE OUTBOX")
-	return e
-}
 
 // tenant returns the tenant id of tk_string.
 func (e *outboxDropEnv) tenant(t *testing.T, id string) keyspace.Tenant {
@@ -73,42 +49,6 @@ func (e *outboxDropEnv) shardOf(t *testing.T, id string) *shardUnit {
 	return e.n.router.byID[sid].unit
 }
 
-// emit sends the statements sql from the tenant from of tk_string, or from
-// no tenant for "".
-func (e *outboxDropEnv) emit(t *testing.T, from string, sql ...string) {
-	t.Helper()
-	var tn tenant.Key
-	if from != "" {
-		tn = tkTenant(t, e.lead, from)
-	}
-	steps := make([]queryprocessor.Step, len(sql))
-	for i, s := range sql {
-		steps[i] = queryprocessor.Step{SQL: s}
-	}
-	if _, err := e.lead.ExecuteTx(t.Context(), tn, steps, nil, nil); err != nil {
-		t.Fatalf("emit from %q: %v", from, err)
-	}
-}
-
-// control runs sql with Control, and fails the test on an error.
-func (e *outboxDropEnv) control(t *testing.T, sql string) queryprocessor.ControlResult {
-	t.Helper()
-	res, err := e.lead.Control(t.Context(), sql, nil)
-	if err != nil {
-		t.Fatalf("Control %q: %v", sql, err)
-	}
-	return res
-}
-
-// drop runs sql, a DROP OUTBOX, and fails the test unless it discards
-// want events.
-func (e *outboxDropEnv) drop(t *testing.T, sql string, want uint64) {
-	t.Helper()
-	if res := e.control(t, sql); res != (queryprocessor.ControlResult{Count: want, Changed: want > 0}) {
-		t.Errorf("%s = %+v, want the count %d", sql, res, want)
-	}
-}
-
 // targetID returns the object ID of the Stream or the Queue name.
 func (e *outboxDropEnv) targetID(t *testing.T, name string) uint64 {
 	t.Helper()
@@ -124,7 +64,7 @@ func (e *outboxDropEnv) targetID(t *testing.T, name string) uint64 {
 	return uint64(target.ID)
 }
 
-// cutoff returns the cutoff that the shard sh holds for the receiver dst,
+// cutoffOn returns the cutoff that the shard sh holds for the receiver dst,
 // the target target, and the sender shard origin.
 func cutoffOn(t *testing.T, sh *shardUnit, dst keyspace.Tenant, target uint64, origin string) (outboxkey.OutboxCutoff, bool) {
 	t.Helper()
@@ -152,9 +92,7 @@ func cutoffOn(t *testing.T, sh *shardUnit, dst keyspace.Tenant, target uint64, o
 // Journal committed.
 func appliedView(t *testing.T, sh *shardUnit) *statemachine.View {
 	t.Helper()
-	if err := waitShardAppliedLSN(t.Context(), sh, sh.log.CommittedLSN()); err != nil {
-		t.Fatal(err)
-	}
+	waitTestShardApplied(t, sh, sh.log.CommittedLSN())
 	v, err := sh.machine.Views().View()
 	if err != nil {
 		t.Fatal(err)
@@ -189,6 +127,13 @@ func (e *outboxDropEnv) pendingAll(t *testing.T) uint64 {
 	return n
 }
 
+func wantDropReason(t *testing.T, what string, err error, want reasons.Error) {
+	t.Helper()
+	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != want {
+		t.Fatalf("%s = %v, want %v", what, err, want)
+	}
+}
+
 // onDrop sets the hook that runs before each request of DROP OUTBOX until
 // the end of the test.
 func (e *outboxDropEnv) onDrop(t *testing.T, f func(*shardUnit)) {
@@ -198,15 +143,8 @@ func (e *outboxDropEnv) onDrop(t *testing.T, f func(*shardUnit)) {
 // onDropRequest sets the hook that runs before each request of DROP OUTBOX
 // with the request, which it can change, until the end of the test.
 func (e *outboxDropEnv) onDropRequest(t *testing.T, f func(*shardUnit, *commitrequest.Request)) {
-	e.n.beforeOutboxDrop.Store(&f)
-	t.Cleanup(func() { e.n.beforeOutboxDrop.Store(nil) })
-}
-
-func wantDropReason(t *testing.T, what string, err error, want reasons.Error) {
-	t.Helper()
-	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != want {
-		t.Fatalf("%s = %v, want %v", what, err, want)
-	}
+	e.n.hooks.beforeOutboxDrop.Store(&f)
+	t.Cleanup(func() { e.n.hooks.beforeOutboxDrop.Store(nil) })
 }
 
 // DROP OUTBOX TO discards the events for its receiver from every sender,
@@ -334,7 +272,7 @@ func TestOutboxDropThatFailsAfterItBeganIsOfUnknownResult(t *testing.T) {
 			})
 			before := e.pendingAll(t)
 			_, err := e.lead.Control(t.Context(), "DROP OUTBOX TO TENANT tk_string 'x'", nil)
-			e.n.beforeOutboxDrop.Store(nil)
+			e.n.hooks.beforeOutboxDrop.Store(nil)
 			if adj == nil {
 				t.Fatalf("DROP OUTBOX TO sent nothing to %s", down.id)
 			}
@@ -625,8 +563,8 @@ func TestOutboxDropWaitsForTheCatalogOfItsShard(t *testing.T) {
 				<-release
 			}
 		}
-		e.n.beforeApply.Store(&hold)
-		defer e.n.beforeApply.Store(nil)
+		e.n.hooks.beforeApply.Store(&hold)
+		defer e.n.hooks.beforeApply.Store(nil)
 		synced := make(chan error, 1)
 		go func() { synced <- e.n.syncer.SyncShardsTo(context.Background(), version, sh.id) }()
 		synctest.Wait()
@@ -708,7 +646,7 @@ func TestOutboxDropFailsOnAnAbortedRequest(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "aborted") || requests != 1 {
 			t.Fatalf("DROP OUTBOX with an aborted request = %v after %d requests, want its failure after 1", err, requests)
 		}
-		e.n.beforeOutboxDrop.Store(nil)
+		e.n.hooks.beforeOutboxDrop.Store(nil)
 		e.drop(t, "DROP OUTBOX FROM GLOBAL", 1)
 	})
 }
@@ -806,7 +744,7 @@ func TestOutboxDropFromThatFailsAfterAFirstDiscardIsOfUnknownResult(t *testing.T
 			}
 		})
 		_, err := e.lead.Control(t.Context(), "DROP OUTBOX FROM GLOBAL", nil)
-		e.n.beforeOutboxDrop.Store(nil)
+		e.n.hooks.beforeOutboxDrop.Store(nil)
 		if adj == nil {
 			t.Fatalf("DROP OUTBOX FROM GLOBAL of %d events sent %d requests, want 2", total, requests)
 		}
@@ -841,7 +779,7 @@ func TestOutboxDropToThatFailsBetweenTheCutoffsIsOfUnknownResult(t *testing.T) {
 			}
 		})
 		_, err := e.lead.Control(t.Context(), "DROP OUTBOX TO TENANT tk_string 'x'", nil)
-		e.n.beforeOutboxDrop.Store(nil)
+		e.n.hooks.beforeOutboxDrop.Store(nil)
 		if adj == nil {
 			t.Fatalf("DROP OUTBOX TO sent %d requests to the shard of the receiver, want 2", requests)
 		}

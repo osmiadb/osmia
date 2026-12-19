@@ -1,3 +1,5 @@
+//go:build osmiatest
+
 package node
 
 import (
@@ -200,10 +202,10 @@ func checkpointWith(t *testing.T, n *Node, key string) logentry.LSN {
 			<-release
 		}
 	}
-	n.beforeApply.Store(&hold)
+	n.hooks.beforeApply.Store(&hold)
 	defer func() {
 		close(release)
-		n.beforeApply.Store(nil)
+		n.hooks.beforeApply.Store(nil)
 	}()
 	lsn := appendWaiting(t, n, key)
 	if err := n.checkpoint(); err != nil {

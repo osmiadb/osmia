@@ -227,9 +227,7 @@ func ignoreStale(err error) error {
 // retired a file makes the checkpoint due, and makes it at once while the
 // disk is full, so that the rewrite frees its space.
 func (n *Node) install(sh *shardUnit, v *statemachine.View, b *statemachine.ProjectionBuild) error {
-	if fn := n.afterBuild.Load(); fn != nil {
-		(*fn)(sh)
-	}
+	n.hooks.onAfterBuild(sh)
 	sh.applyMu.Lock()
 	retired, err := sh.machine.InstallProjection(b)
 	sh.applyMu.Unlock()
@@ -370,9 +368,7 @@ func (n *Node) rewrite(sh *shardUnit, tableID ids.ObjectID, hash [sha256.Size]by
 
 // beforeStepView runs the hook beforeView of n, when a test set it.
 func (n *Node) beforeStepView(sh *shardUnit) {
-	if fn := n.beforeView.Load(); fn != nil {
-		(*fn)(sh)
-	}
+	n.hooks.onBeforeView(sh)
 }
 
 // stepTableDef returns the definition of the table tableID in the state of

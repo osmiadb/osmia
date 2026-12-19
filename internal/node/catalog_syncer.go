@@ -72,7 +72,7 @@ func (s *CatalogSyncer) RecordDelta(version logentry.LSN, mutations []logentry.M
 		s.node.transitions.wake()
 	}
 	for _, id := range dropped {
-		err = errors.Join(err, s.node.consumers.drop(id))
+		err = errors.Join(err, s.node.consumers.Drop(id))
 	}
 	return err
 }
@@ -348,7 +348,7 @@ func (s *CatalogSyncer) syncShard(ctx context.Context, sh *shardUnit, target log
 	}
 	defer func() { <-sh.syncGate }()
 
-	if err := waitShardCatalogApplied(ctx, sh); err != nil {
+	if err := s.node.waitShardCatalogApplied(ctx, sh); err != nil {
 		return err
 	}
 	cur := sh.catalogVersion()
@@ -441,7 +441,7 @@ func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version l
 			return nil
 		},
 		buildAgain: func(ctx context.Context, ans commitrequest.Answer) (bool, error) {
-			if err := waitShardAppliedLSN(ctx, sh, max(sh.log.CommittedLSN(), ans.Catalog)); err != nil {
+			if err := s.node.waitShardAppliedLSN(ctx, sh, max(sh.log.CommittedLSN(), ans.Catalog)); err != nil {
 				return false, err
 			}
 			cur := sh.catalogVersion()
@@ -449,7 +449,7 @@ func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version l
 			return cur < version, nil
 		},
 		committed: func(ctx context.Context, ans commitrequest.Answer) error {
-			if err := waitShardAppliedLSN(ctx, sh, ans.LSN); err != nil {
+			if err := s.node.waitShardAppliedLSN(ctx, sh, ans.LSN); err != nil {
 				return err
 			}
 			// The change can add a Consumer, or change where it starts,
@@ -516,7 +516,7 @@ func (n *Node) wakeUnpaused(sh *shardUnit, lsn logentry.LSN, data []byte) error 
 		return err
 	}
 	if len(consumers) > 0 {
-		n.consumers.ready(sh, consumers)
+		n.consumers.Ready(sh.id, consumers)
 	}
 	if schedules {
 		n.transitions.wake()
@@ -605,7 +605,7 @@ func isDefinition(m logentry.TablePut) (bool, error) {
 }
 
 func (s *CatalogSyncer) syncFromDiff(ctx context.Context, sh *shardUnit, target logentry.LSN) error {
-	if err := waitShardApplied(ctx, s.node.meta); err != nil {
+	if err := s.node.waitShardApplied(ctx, s.node.meta); err != nil {
 		return err
 	}
 	metaView, err := s.node.meta.machine.Views().View()
@@ -614,7 +614,7 @@ func (s *CatalogSyncer) syncFromDiff(ctx context.Context, sh *shardUnit, target 
 	}
 	defer func() { _ = metaView.Close() }()
 
-	if err := waitShardCatalogApplied(ctx, sh); err != nil {
+	if err := s.node.waitShardCatalogApplied(ctx, sh); err != nil {
 		return err
 	}
 	shView, err := sh.machine.Views().View()
@@ -644,19 +644,19 @@ func (s *CatalogSyncer) syncFromDiff(ctx context.Context, sh *shardUnit, target 
 	return s.applyDelta(ctx, sh, metaVer, mutations)
 }
 
-func waitShardApplied(ctx context.Context, sh *shardUnit) error {
-	return waitShardAppliedLSN(ctx, sh, sh.log.CommittedLSN())
+func (n *Node) waitShardApplied(ctx context.Context, sh *shardUnit) error {
+	return n.waitShardAppliedLSN(ctx, sh, sh.log.CommittedLSN())
 }
 
-func waitShardCatalogApplied(ctx context.Context, sh *shardUnit) error {
+func (n *Node) waitShardCatalogApplied(ctx context.Context, sh *shardUnit) error {
 	target := sh.log.CommittedLSN()
 	if adj := sh.adj.Load(); adj != nil {
 		target = max(target, adj.CatalogLSN())
 	}
-	return waitShardAppliedLSN(ctx, sh, target)
+	return n.waitShardAppliedLSN(ctx, sh, target)
 }
 
-func waitShardAppliedLSN(ctx context.Context, sh *shardUnit, target logentry.LSN) error {
+func (n *Node) waitShardAppliedLSN(ctx context.Context, sh *shardUnit, target logentry.LSN) error {
 	var stopped <-chan struct{}
 	if adj := sh.adj.Load(); adj != nil {
 		stopped = adj.Stopped()
@@ -670,8 +670,8 @@ func waitShardAppliedLSN(ctx context.Context, sh *shardUnit, target logentry.LSN
 		return nil
 	case <-stopped:
 		return dberr.New(reasons.LeaderUnavailable, "the server is stopping, so catalog sync did not wait for apply")
-	case <-sh.node.stopCh:
-		return sh.node.failureErr()
+	case <-n.stopCh:
+		return n.failureErr()
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -731,7 +731,7 @@ func (m *metaAdjudicator) Alone(ctx context.Context) (queryprocessor.Alone, erro
 }
 
 func (m *metaAdjudicator) syncPrevVersion(ctx context.Context) error {
-	if err := waitShardCatalogApplied(ctx, m.meta); err != nil {
+	if err := m.n.waitShardCatalogApplied(ctx, m.meta); err != nil {
 		return err
 	}
 	v := m.meta.catalogVersion()

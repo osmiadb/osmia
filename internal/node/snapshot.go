@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -96,7 +97,7 @@ func (a shardApplier) InstallSnapshot(snap journal.Snapshot) error {
 func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) error {
 	sh := a.sh
 	lsn := snap.LSN()
-	var gone []*subscription
+	var gone []*delivery.Subscription
 	sh.colTurn <- struct{}{}
 	defer func() { <-sh.colTurn }()
 	// A checkpoint flushes the State Machine without the lock of the apply,
@@ -116,7 +117,7 @@ func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) 
 	sh.applyMu.Unlock()
 	// A step of a dispatcher can wait for the install, so the dispatchers
 	// of the Consumers that the snapshot does not have close after it.
-	err = errors.Join(err, closeDispatchers(gone))
+	err = errors.Join(err, delivery.CloseDispatchers(gone))
 	if err != nil {
 		return fmt.Errorf("install a snapshot of shard %q: %w", sh.id, err)
 	}
@@ -128,9 +129,9 @@ func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) 
 // published yet, so it reads that state from v. On Meta, it returns the
 // subscriptions of the Consumers that the snapshot does not have, whose
 // workers it detached, and whose dispatchers the caller closes.
-func (n *Node) installed(sh *shardUnit, v *statemachine.View) ([]*subscription, error) {
+func (n *Node) installed(sh *shardUnit, v *statemachine.View) ([]*delivery.Subscription, error) {
 	lsn := v.LSN()
-	var gone []*subscription
+	var gone []*delivery.Subscription
 	stale := defectOn(defectNodeKeepsStaleState)
 	switch sh.id {
 	case shardmap.GlobalID:
@@ -141,7 +142,7 @@ func (n *Node) installed(sh *shardUnit, v *statemachine.View) ([]*subscription, 
 		if !stale {
 			n.syncer.reset(v.CatalogVersion())
 			var err error
-			gone, err = n.consumers.detachMissing(func(id ids.ObjectID) (bool, error) { return consumerIn(v, id) })
+			gone, err = n.consumers.DetachMissing(func(id ids.ObjectID) (bool, error) { return delivery.ConsumerIn(v.Get, id) })
 			if err != nil {
 				return gone, fmt.Errorf("detach the workers of the consumers that the snapshot of shard %q at LSN %d does not have: %w", sh.id, lsn, err)
 			}

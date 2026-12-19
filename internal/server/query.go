@@ -8,7 +8,6 @@ import (
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 
-	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -50,7 +49,7 @@ func (s *databaseService) Query(ctx context.Context, req *osmiav1.QueryRequest, 
 	if err != nil {
 		return err
 	}
-	ctx = queryprocessor.WithCatalogVersionReport(ctx, func(ver node.LSN) { setCatalogVersionHeader(ctx, uint64(ver)) })
+	ctx = queryprocessor.WithCatalogVersionReport(ctx, func(ver queryprocessor.LSN) { setCatalogVersionHeader(ctx, uint64(ver)) })
 	out := &queryParts{stream: stream}
 	tokens, err := l.FencedQueryPage(ctx, tn, fence, req.GetSql(), ps, req.GetPageSize(), req.GetPageToken(), out)
 	if err != nil {

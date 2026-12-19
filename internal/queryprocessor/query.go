@@ -144,6 +144,9 @@ func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, fe
 	return p.queryPageOn(s, shared, req, parsed, params, page, out)
 }
 
+// LSN is the position of an entry in the log of a shard.
+type LSN = logentry.LSN
+
 // catalogVersionReport is the key of the context value of
 // WithCatalogVersionReport.
 type catalogVersionReport struct{}

@@ -215,9 +215,7 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 		sh.proc.RecountIdempotencyRecords()
 		sh.proc.ResumeNew()
 	}
-	if fn := n.beforeTerm.Load(); fn != nil {
-		(*fn)(sh)
-	}
+	n.hooks.onBeforeTerm(sh)
 	sh.adj.Store(adj)
 	return nil
 }
@@ -237,7 +235,7 @@ func (n *Node) endTerm(sh *shardUnit) {
 	}
 	adj.StopWaiting()
 	n.outbox.Reset(sh.id)
-	if derr := n.consumers.detachShard(sh, err); derr != nil {
+	if derr := n.consumers.DetachShard(sh.id, err); derr != nil {
 		n.stopOnFailure(derr)
 	}
 }

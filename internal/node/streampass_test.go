@@ -108,7 +108,7 @@ func stepBehindClient(t *testing.T, n *Node, ex *background.Executor, sh *shardU
 	if name := <-ran; name != n.transitions.name {
 		t.Fatalf("the step that ran is of %q, want %q", name, n.transitions.name)
 	}
-	if err := waitShardApplied(t.Context(), sh); err != nil {
+	if err := n.waitShardApplied(t.Context(), sh); err != nil {
 		t.Fatal(err)
 	}
 }

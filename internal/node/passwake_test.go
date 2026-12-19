@@ -1,3 +1,5 @@
+//go:build osmiatest
+
 package node
 
 import (
@@ -51,23 +53,6 @@ func commitAsProcessor(t *testing.T, n *Node, sh *shardUnit, req commitrequest.R
 		t.Fatalf("commit on shard %q = %+v, %v", sh.id, ans, err)
 	}
 	sh.adj.Load().Release(ans.Ticket)
-}
-
-// readState reads the last state of sh with read.
-func readState[T any](t *testing.T, sh *shardUnit, read func(v *statemachine.View) (T, error)) T {
-	t.Helper()
-	v, err := sh.machine.Views().View()
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := read(v)
-	if cerr := v.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	return got
 }
 
 // A change of the catalog that adds a Consumer that starts at the earliest
@@ -173,7 +158,7 @@ func TestAWokenPassReadsTheEntryThatWokeIt(t *testing.T) {
 				})
 			}
 		}
-		n.afterApply.Store(&hook)
+		n.hooks.afterApply.Store(&hook)
 		var eid [16]byte
 		eid[0] = 0x03
 		ans, err := sh.adj.Load().Commit(t.Context(), commitrequest.Request{Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), StreamOps: []commitrequest.StreamOp{

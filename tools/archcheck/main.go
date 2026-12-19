@@ -177,6 +177,7 @@ var defaultRules = Rules{
 		"journal":        Engine,
 		"storage":        Engine,
 		"node":           Wiring,
+		"delivery":       Wiring,
 		"outbox":         Wiring,
 		"process":        Wiring,
 		"server":         Entry,
@@ -206,13 +207,23 @@ var defaultRules = Rules{
 	Components: map[string]Component{
 		"server": {
 			MayUse: []string{
-				"node",
+				"delivery",
 				"queryprocessor",
 				"queryprocessor/types",
 				"process/config",
 				"process/halt",
 				"queryprocessor/types/tenant",
 				"queryprocessor/types/wirevalue",
+			},
+		},
+		"server/boot": {
+			MayUse: []string{
+				"node",
+				"process/halt",
+				"server",
+			},
+			MayTestUse: []string{
+				"process/config",
 			},
 		},
 		"cli": {
@@ -226,13 +237,13 @@ var defaultRules = Rules{
 		},
 		"node": {
 			MayUse: []string{
+				"delivery",
 				"outbox",
 				"queryprocessor",
 				"queryprocessor/access",
 				"queryprocessor/access/colproj",
 				"queryprocessor/catalog",
 				"queryprocessor/sql/sysview",
-				"queryprocessor/types",
 				"adjudicator",
 				"journal",
 				"journal/commitlog",
@@ -259,6 +270,20 @@ var defaultRules = Rules{
 				"queryprocessor/sql/bind",
 				"queryprocessor/sql/exec",
 				"queryprocessor/sql/syntax",
+				"queryprocessor/types",
+			},
+		},
+		"delivery": {
+			MayUse: []string{
+				"commitrequest",
+				"format/ids",
+				"format/keyspace",
+				"format/keyspace/streamkey",
+				"format/logentry",
+				"queryprocessor/access",
+				"queryprocessor/catalog",
+				"queryprocessor/types",
+				"queryprocessor/types/tenant",
 			},
 		},
 		"outbox": {
@@ -1396,6 +1421,7 @@ var cmdInternal = []string{
 	"process/halt",
 	"process/memlimit",
 	"server",
+	"server/boot",
 	"testkit/testport",
 }
 

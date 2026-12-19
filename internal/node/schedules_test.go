@@ -158,7 +158,7 @@ func TestTheSettlementOfATickWakesTheFiringThatWaitsForRoom(t *testing.T) {
 		if got := scheduleStat(t, n.leader, "full", "blocked_reason"); got.IsNull() {
 			t.Fatal("with no room after RESUME, blocked_reason is NULL, want 'BUFFER_FULL'")
 		}
-		w, err := n.Subscribe(t.Context(), "full", tenant.Key{}, 0)
+		w, err := n.Delivery().Subscribe(t.Context(), "full", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -36,7 +36,7 @@ func TestAdvanceClockRunsTheTransitionsOfTheNode(t *testing.T) {
 		t.Fatalf("AdvanceClock before the node leads: %v", err)
 	}
 	rec := &recordedTransitions{}
-	var tr transitioner = rec
+	var tr Transitioner = rec
 	s.transitions.Store(&tr)
 	resp, err := s.AdvanceClock(t.Context(), req)
 	if err != nil {
@@ -58,7 +58,7 @@ func TestFreezeClockRunsTheTransitionsAtTheTimeAtWhichTheClockStands(t *testing.
 	clk := clock.NewVirtual(clock.Real{})
 	s := newTestService(Deps{Clock: clk})
 	rec := &recordedTransitions{}
-	var tr transitioner = rec
+	var tr Transitioner = rec
 	s.transitions.Store(&tr)
 	frozen, err := s.FreezeClock(t.Context(), &osmiav1.FreezeClockRequest{})
 	if err != nil {

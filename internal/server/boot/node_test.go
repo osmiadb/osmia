@@ -1,4 +1,4 @@
-package server
+package boot
 
 import (
 	"bytes"
@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/process/config"
 	"github.com/osmiadb/osmia/internal/process/halt"
+	"github.com/osmiadb/osmia/internal/server"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
@@ -28,8 +29,8 @@ func testHalter() (*halt.Halter, *bytes.Buffer, *[]int) {
 
 // nodeDeps returns the Deps of a server on the data directory dir, with the
 // Halter h.
-func nodeDeps(dir string, h *halt.Halter) Deps {
-	return Deps{Config: config.Config{DataDir: dir}, Clock: clock.Real{}, Halt: h}
+func nodeDeps(dir string, h *halt.Halter) server.Deps {
+	return server.Deps{Config: config.Config{DataDir: dir}, Clock: clock.Real{}, Halt: h}
 }
 
 // A data directory that cannot be opened for another reason than a failed
@@ -49,7 +50,7 @@ func TestOpenNodeFailureIsAStartupError(t *testing.T) {
 	})
 	// The WAL of the first node holds the lock of the directory.
 	_, err = openNode(t.Context(), nodeDeps(dir, h), vfs.OS{}, nil, ex)
-	if _, ok := errors.AsType[*StartupError](err); !ok {
+	if _, ok := errors.AsType[*server.StartupError](err); !ok {
 		t.Errorf("open a locked data directory = %v, want a *StartupError", err)
 	}
 	if got := *codes; len(got) != 0 {

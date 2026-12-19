@@ -72,14 +72,14 @@ func emitQueue(t *testing.T, n *Node, q catalog.Queue, b byte, size int) error {
 		t.Fatalf("the EMIT to the queue = %+v", ans)
 	}
 	sh.adj.Load().Release(ans.Ticket)
-	return waitShardAppliedLSN(t.Context(), sh, ans.LSN)
+	return n.waitShardAppliedLSN(t.Context(), sh, ans.LSN)
 }
 
 // keysOf returns the number of the keys of the state of the Global Shard in
 // span, after the shard applied its committed entries.
 func keysOf(t *testing.T, n *Node, span keyspace.Span) int {
 	t.Helper()
-	if err := waitShardApplied(t.Context(), n.global); err != nil {
+	if err := n.waitShardApplied(t.Context(), n.global); err != nil {
 		t.Fatal(err)
 	}
 	v, err := n.global.machine.Views().View()
@@ -112,7 +112,7 @@ func TestAWorkerOfAQueueGetsItsEventsAndAnACKFreesItsRoom(t *testing.T) {
 		if got := keysOf(t, n, streamkey.StreamEventGroupSpan(q.ID)); got != 1 {
 			t.Fatalf("the Stream of the queue has %d keys, want the counts of the events alone", got)
 		}
-		w, err := n.Subscribe(t.Context(), "jobs", tenant.Key{}, 0)
+		w, err := n.Delivery().Subscribe(t.Context(), "jobs", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -151,7 +151,7 @@ func TestTheDropOfAQueueDetachesItsWorkersAndDeletesItsState(t *testing.T) {
 		if err := emitQueue(t, n, q, 1, 10); err != nil {
 			t.Fatal(err)
 		}
-		w, err := n.Subscribe(t.Context(), "jobs", tenant.Key{}, 0)
+		w, err := n.Delivery().Subscribe(t.Context(), "jobs", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -174,7 +174,7 @@ func TestTheDropOfAQueueDetachesItsWorkersAndDeletesItsState(t *testing.T) {
 				t.Errorf("after the drop of the queue its %s have %d keys, want none", name, got)
 			}
 		}
-		if _, err := n.Subscribe(t.Context(), "jobs", tenant.Key{}, 0); reasonOf(err) != reasons.ObjectNotFound {
+		if _, err := n.Delivery().Subscribe(t.Context(), "jobs", tenant.Key{}, 0); reasonOf(err) != reasons.ObjectNotFound {
 			t.Fatalf("a subscription to the dropped queue = %v, want OBJECT_NOT_FOUND", err)
 		}
 	})

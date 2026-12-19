@@ -17,6 +17,7 @@ import (
 )
 
 type nodeShard struct {
+	n    *Node
 	unit *shardUnit
 }
 
@@ -26,7 +27,7 @@ func (s nodeShard) ID() ids.ShardID                 { return s.unit.id }
 func (s nodeShard) Storage() queryprocessor.Storage { return stateViews{s.unit.machine.Views()} }
 func (s nodeShard) Journal() queryprocessor.Journal { return s.unit.log }
 func (s nodeShard) LeaderTime() time.Time {
-	return termAdjudicator{n: s.unit.node, sh: s.unit}.LeaderTime()
+	return termAdjudicator{n: s.n, sh: s.unit}.LeaderTime()
 }
 func (s nodeShard) Processor() *queryprocessor.Processor { return s.unit.proc }
 
@@ -52,7 +53,7 @@ var _ queryprocessor.ShardRouter = (*nodeRouter)(nil)
 func newNodeRouter(n *Node) *nodeRouter {
 	byID := make(map[ids.ShardID]nodeShard, len(n.shards))
 	for _, sh := range n.shards {
-		byID[sh.id] = nodeShard{unit: sh}
+		byID[sh.id] = nodeShard{n: n, unit: sh}
 	}
 	data := make([]nodeShard, 0, len(shardmap.DefaultDataShardIDs()))
 	for _, id := range shardmap.DefaultDataShardIDs() {
@@ -121,7 +122,7 @@ func (r *nodeRouter) MetaCatalogVersion(ctx context.Context) (logentry.LSN, erro
 	if err != nil {
 		return 0, readLSNError(ctx, r.node.meta, err)
 	}
-	if err := waitShardAppliedLSN(ctx, r.node.meta, lsn); err != nil {
+	if err := r.node.waitShardAppliedLSN(ctx, r.node.meta, lsn); err != nil {
 		return 0, err
 	}
 	v, err := r.node.meta.machine.Views().View()

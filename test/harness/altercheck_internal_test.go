@@ -433,12 +433,18 @@ func TestCheckTransactionsReportsATypeMismatchThatNoStateGives(t *testing.T) {
 	fits := history.Step{SQL: "INSERT INTO t (k, s) VALUES (2, $p1)", Params: []history.Value{history.StructValue(history.Int64Value(2), history.StringValue("b"), history.NullValue())}}
 	edited := withStep(ops, partsOpMismatch, 0, fits)
 	checkReports(t, edited, commits, "TX-4", "operation 4 failed with TYPE_MISMATCH", "on no committed state")
-	txMismatch, ok := edited[partsOpMismatch].Request.Transaction()
+	exMismatch, ok := edited[partsOpMismatch].Request.ExecuteTx()
 	if !ok {
-		t.Fatalf("operation %d is not a Transaction", partsOpMismatch)
+		t.Fatalf("operation %d is not ExecuteTx", partsOpMismatch)
 	}
-	txMismatch.Straddle = opt.Some(workload.StraddleUnusedPartWrite)
-	edited[partsOpMismatch].Request.Body = txMismatch
+	edited[partsOpMismatch].Request.Body = history.TransactionRequest{
+		Key:           exMismatch.Key,
+		TTLSeconds:    exMismatch.TTLSeconds,
+		KeyReuseProbe: exMismatch.KeyReuseProbe,
+		ReadOnly:      exMismatch.ReadOnly,
+		Straddle:      opt.Some(workload.StraddleUnusedPartWrite),
+		Steps:         exMismatch.Steps,
+	}
 	checkReports(t, edited, commits, "TX-4", "operation 4 failed with TYPE_MISMATCH", "on no committed state")
 }
 

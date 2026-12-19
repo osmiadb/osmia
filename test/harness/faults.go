@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -219,8 +220,8 @@ func faultVariants(fault string) []faultVariant {
 			return func(s Seed) []serverLife { return planServerCut(kind) }
 		}
 		vs = []faultVariant{
-			{"cuts of the connections of clients of a server in the middle of their requests", []string{check.SceneCutInRequest}, serverFaultRun(cut(cutInRequest))},
-			{"cuts of the connections of clients of a server after they sent CommitTx", []string{check.SceneCutAfterCommit}, serverFaultRun(cut(cutAfterCommit))},
+			{"cuts of the connections of clients of a server in the middle of their requests", []string{check.SceneCutInRequest}, serverFaultRun(cut(workload.CutInRequest))},
+			{"cuts of the connections of clients of a server after they sent CommitTx", []string{check.SceneCutAfterCommit}, serverFaultRun(cut(workload.CutAfterCommit))},
 			{"cuts of the connections of clients of a server in the middle of the requests of fenced tenants", []string{check.SceneCutInRequest}, fenceFaultRun(fenceCut)},
 		}
 	}
@@ -777,11 +778,11 @@ func (l load) operations() int {
 // the seed s: 2 to 6 jumps, at least one forward and one back. A jump back
 // is at least one second, so that the reading after it is before the
 // reading before it.
-func clockPlan(s Seed, plan load) []check.ClockJump {
+func clockPlan(s Seed, plan load) []workload.ClockJump {
 	r := s.Rand(StreamFaults)
 	n := 2 + r.IntN(5)
 	readings := max(2, plan.operations())
-	jumps := make([]check.ClockJump, n)
+	jumps := make([]workload.ClockJump, n)
 	back := r.IntN(2)
 	for i := range jumps {
 		jumps[i].At = 1 + r.IntN(readings-1)
@@ -804,7 +805,7 @@ type jumpClock struct {
 
 	mu sync.Mutex
 	// jumps are the jumps that the clock did not make yet, in order.
-	jumps  []check.ClockJump
+	jumps  []workload.ClockJump
 	reads  int
 	offset time.Duration
 	last   time.Time
@@ -837,7 +838,7 @@ func (c *jumpClock) Now() time.Time {
 // and back.
 type clockFaults struct {
 	NoFaults
-	jumps []check.ClockJump
+	jumps []workload.ClockJump
 	clock *jumpClock
 }
 
@@ -846,7 +847,7 @@ func newClockFaults(s Seed) *clockFaults {
 }
 
 func (f *clockFaults) Clock(c clock.Clock) clock.Clock {
-	f.clock = &jumpClock{base: c, jumps: append([]check.ClockJump(nil), f.jumps...)}
+	f.clock = &jumpClock{base: c, jumps: append([]workload.ClockJump(nil), f.jumps...)}
 	return f.clock
 }
 

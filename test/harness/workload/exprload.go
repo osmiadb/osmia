@@ -1,4 +1,4 @@
-package harness
+package workload
 
 import (
 	"fmt"
@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
@@ -42,7 +41,7 @@ import (
 
 // The tables of the load of the expressions.
 const (
-	exTable = "ex"
+	ExTable = "ex"
 )
 
 // The statements that create the tables of the load of the expressions. The
@@ -50,11 +49,11 @@ const (
 // the number of the row in the batch, from 0, in the order in which the
 // batch evaluates its calls, and t the value of NOW().
 const (
-	createExTable = "CREATE TABLE " + exTable + " (k INT64, i Nullable(INT64), u Nullable(UINT64), f Nullable(FLOAT64), " +
+	CreateExTable = "CREATE TABLE " + ExTable + " (k INT64, i Nullable(INT64), u Nullable(UINT64), f Nullable(FLOAT64), " +
 		"d Nullable(DECIMAL(12, 4)), e Nullable(DECIMAL(38, 2)), s Nullable(STRING), y Nullable(BYTES), " +
 		"ts Nullable(TIMESTAMP), dt Nullable(DATE), iv Nullable(INTERVAL), a Array(INT64), m Map(STRING, INT64), " +
 		"st Nullable(Struct(x INT64, w Nullable(STRING), z Struct(v DECIMAL(12, 4), a Array(INT64)))), j Nullable(JSON), PRIMARY KEY (k))"
-	createGenTable = "CREATE TABLE " + check.GenTable + " (u UUID, m INT64, i INT64, t TIMESTAMP, PRIMARY KEY (u))"
+	CreateGenTable = "CREATE TABLE " + GenTable + " (u UUID, m INT64, i INT64, t TIMESTAMP, PRIMARY KEY (u))"
 )
 
 // exColumns are the columns of exTable after its key, which an insert
@@ -69,66 +68,66 @@ const exHot = 4
 // expressions in about one in exprOpOneIn.
 const exprOpOneIn = 4
 
-// idQuery is the Query of uuidv7() and NOW() without FROM.
-const idQuery = "SELECT uuidv7() AS u, NOW() AS t"
+// IDQuery is the Query of uuidv7() and NOW() without FROM.
+const IDQuery = "SELECT uuidv7() AS u, NOW() AS t"
 
 // exprCreateSteps returns the statements that create the tables of the load
 // of the expressions.
-func exprCreateSteps() []history.Step {
-	return []history.Step{{SQL: createExTable}, {SQL: createGenTable}}
+func ExprCreateSteps() []history.Step {
+	return []history.Step{{SQL: CreateExTable}, {SQL: CreateGenTable}}
 }
 
 // exprInsertSteps returns the statement that inserts the rows at the hot
 // keys of exTable.
-func exprInsertSteps(r *rand.Rand) []history.Step {
+func ExprInsertSteps(r *rand.Rand) []history.Step {
 	g := exValues{r: r}
 	var tuples []string
 	var params []history.Value
 	for k := range exHot {
-		tuples = append(tuples, "("+check.ParamMarks(len(params), len(exColumns)+1)+")")
+		tuples = append(tuples, "("+ParamMarks(len(params), len(exColumns)+1)+")")
 		params = append(params, history.Int64Value(int64(k)))
 		params = append(params, g.row()...)
 	}
 	return []history.Step{
-		{SQL: "INSERT INTO " + exTable + " (k, " + strings.Join(exColumns, ", ") + ") VALUES " + strings.Join(tuples, ", "), Params: params},
+		{SQL: "INSERT INTO " + ExTable + " (k, " + strings.Join(exColumns, ", ") + ") VALUES " + strings.Join(tuples, ", "), Params: params},
 	}
 }
 
 // exprFinalReads returns the requests that read the tables of the load of
 // the expressions after the load, and the Query of uuidv7() and NOW().
-func exprFinalReads() []txOp {
-	return []txOp{
-		{method: history.MethodQuery, steps: []history.Step{{SQL: "SELECT * FROM " + exTable + " ORDER BY k"}}},
-		{method: history.MethodQuery, steps: []history.Step{{SQL: "SELECT * FROM " + check.GenTable + " ORDER BY u"}}},
-		{method: history.MethodQuery, steps: []history.Step{{SQL: idQuery}}},
+func ExprFinalReads() []TxOp {
+	return []TxOp{
+		{Method: history.MethodQuery, Steps: []history.Step{{SQL: "SELECT * FROM " + ExTable + " ORDER BY k"}}},
+		{Method: history.MethodQuery, Steps: []history.Step{{SQL: "SELECT * FROM " + GenTable + " ORDER BY u"}}},
+		{Method: history.MethodQuery, Steps: []history.Step{{SQL: IDQuery}}},
 	}
 }
 
 // exprOp returns the next request of a worker with expressions, which reads
 // its random numbers from rng.
-func (p *planner) exprOp(rng *rand.Rand) txOp {
-	batch := func(steps []history.Step) txOp { return txOp{method: history.MethodExecuteTx, steps: steps} }
-	var op txOp
+func (p *Planner) ExprOp(rng *rand.Rand) TxOp {
+	batch := func(steps []history.Step) TxOp { return TxOp{Method: history.MethodExecuteTx, Steps: steps} }
+	var op TxOp
 	switch k := rng.IntN(100); {
 	case k < 25:
-		op = txOp{method: history.MethodQuery, steps: []history.Step{exprRead(rng)}}
+		op = TxOp{Method: history.MethodQuery, Steps: []history.Step{exprRead(rng)}}
 	case k < 35:
-		op = batch(p.marked([]history.Step{exprRead(rng)}))
+		op = batch(p.Marked([]history.Step{exprRead(rng)}))
 	case k < 60:
-		op = batch(p.marked([]history.Step{exprUpdate(rng)}))
+		op = batch(p.Marked([]history.Step{exprUpdate(rng)}))
 	case k < 75:
-		op = batch(p.marked([]history.Step{p.exprInsert(rng)}))
+		op = batch(p.Marked([]history.Step{p.exprInsert(rng)}))
 	case k < 88:
-		steps := []history.Step{p.idInsert(rng, 0)}
+		steps := []history.Step{p.IDInsert(rng, 0)}
 		if rng.IntN(3) == 0 {
-			steps = append(steps, p.idInsert(rng, int64(len(steps[0].Params)/2)))
+			steps = append(steps, p.IDInsert(rng, int64(len(steps[0].Params)/2)))
 		}
-		op = batch(p.marked(steps))
+		op = batch(p.Marked(steps))
 	default:
-		op = txOp{method: history.MethodQuery, steps: []history.Step{{SQL: idQuery}}}
+		op = TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: IDQuery}}}
 	}
-	if op.method == history.MethodExecuteTx && rng.IntN(100) < sameStatementsPercent {
-		op.method, op.rollback = history.MethodTransaction, rng.IntN(rollbackOneIn) == 0
+	if op.Method == history.MethodExecuteTx && rng.IntN(100) < SameStatementsPercent {
+		op.Method, op.Rollback = history.MethodTransaction, rng.IntN(rollbackOneIn) == 0
 	}
 	return op
 }
@@ -138,13 +137,13 @@ func (p *planner) exprOp(rng *rand.Rand) txOp {
 // the order of the key.
 func exprRead(rng *rand.Rand) history.Step {
 	g := &exprGen{r: rng, cols: true}
-	name := exTable
-	from := exTable
+	name := ExTable
+	from := ExTable
 	switch rng.IntN(4) {
 	case 0:
-		name, from = "x", exTable+" AS x"
+		name, from = "x", ExTable+" AS x"
 	case 1:
-		g.qualify = exTable
+		g.qualify = ExTable
 	}
 	if name == "x" {
 		g.qualify = "x"
@@ -157,7 +156,7 @@ func exprRead(rng *rand.Rand) history.Step {
 	switch rng.IntN(4) {
 	case 0:
 		lo := rng.IntN(exHot)
-		where = " WHERE k >= " + check.Mark(len(g.params)) + " AND k < " + check.Mark(len(g.params)+1)
+		where = " WHERE k >= " + Mark(len(g.params)) + " AND k < " + Mark(len(g.params)+1)
 		g.params = append(g.params, history.Int64Value(int64(lo)), history.Int64Value(int64(lo+1+rng.IntN(exHot))))
 		if rng.IntN(2) == 0 {
 			where += " AND " + g.boolean(2)
@@ -165,7 +164,7 @@ func exprRead(rng *rand.Rand) history.Step {
 	case 1:
 		where = " WHERE " + g.boolean(2)
 	case 2:
-		where = " WHERE k = " + check.Mark(len(g.params)) + " AND "
+		where = " WHERE k = " + Mark(len(g.params)) + " AND "
 		g.params = append(g.params, history.Int64Value(int64(rng.IntN(exHot))))
 		where += g.boolean(1)
 	}
@@ -180,18 +179,18 @@ func exprUpdate(rng *rand.Rand) history.Step {
 	for _, i := range rng.Perm(len(exColumns))[:1+rng.IntN(3)] {
 		sets = append(sets, exColumns[i]+" = "+g.column(exColumns[i], 2))
 	}
-	cond := "k = " + check.Mark(len(g.params))
+	cond := "k = " + Mark(len(g.params))
 	g.params = append(g.params, history.Int64Value(int64(rng.IntN(exHot))))
 	if rng.IntN(3) == 0 {
 		cond += " AND " + g.boolean(1)
 	}
-	return history.Step{SQL: "UPDATE " + exTable + " SET " + strings.Join(sets, ", ") + " WHERE " + cond, Params: g.params}
+	return history.Step{SQL: "UPDATE " + ExTable + " SET " + strings.Join(sets, ", ") + " WHERE " + cond, Params: g.params}
 }
 
 // exprInsert returns a statement that inserts one or two rows into exTable,
 // at keys of the batch alone, or now and then at a hot key, which can have a
 // row. Its values are parameters, and expressions of parameters and literals.
-func (p *planner) exprInsert(rng *rand.Rand) history.Step {
+func (p *Planner) exprInsert(rng *rand.Rand) history.Step {
 	g := &exprGen{r: rng}
 	var tuples []string
 	for range 1 + rng.IntN(2) {
@@ -199,12 +198,12 @@ func (p *planner) exprInsert(rng *rand.Rand) history.Step {
 		if rng.IntN(10) == 0 {
 			k = history.Int64Value(int64(rng.IntN(exHot)))
 		}
-		values := []string{check.Mark(len(g.params))}
+		values := []string{Mark(len(g.params))}
 		g.params = append(g.params, k)
 		ev := exValues{r: rng}
 		for _, c := range exColumns {
 			if rng.IntN(2) == 0 {
-				values = append(values, check.Mark(len(g.params)))
+				values = append(values, Mark(len(g.params)))
 				g.params = append(g.params, ev.of(c))
 				continue
 			}
@@ -212,32 +211,32 @@ func (p *planner) exprInsert(rng *rand.Rand) history.Step {
 		}
 		tuples = append(tuples, "("+strings.Join(values, ", ")+")")
 	}
-	return history.Step{SQL: "INSERT INTO " + exTable + " (k, " + strings.Join(exColumns, ", ") + ") VALUES " + strings.Join(tuples, ", "), Params: g.params}
+	return history.Step{SQL: "INSERT INTO " + ExTable + " (k, " + strings.Join(exColumns, ", ") + ") VALUES " + strings.Join(tuples, ", "), Params: g.params}
 }
 
 // exKey returns a key of exTable for a row that only the next batch
 // inserts. A batch inserts at most rowsPerBatch rows into exTable at such
 // keys.
-func (p *planner) exKey() int64 {
-	if p.exKeyMarker != p.markers {
-		p.exKeyMarker, p.exKeyRow = p.markers, 0
+func (p *Planner) exKey() int64 {
+	if p.ExKeyMarker != p.Markers {
+		p.ExKeyMarker, p.ExKeyRow = p.Markers, 0
 	}
-	k := uniqueKeys + (p.markers+1)*rowsPerBatch + p.exKeyRow
-	p.exKeyRow++
+	k := UniqueKeys + (p.Markers+1)*RowsPerBatch + p.ExKeyRow
+	p.ExKeyRow++
 	return k
 }
 
-// idInsert returns a statement that inserts one to three rows into
+// IDInsert returns a statement that inserts one to three rows into
 // genTable, with the values of uuidv7() and NOW(), the marker of the next
 // batch, and the numbers of the rows from first.
-func (p *planner) idInsert(rng *rand.Rand, first int64) history.Step {
+func (p *Planner) IDInsert(rng *rand.Rand, first int64) history.Step {
 	var tuples []string
 	var params []history.Value
 	for i := range 1 + rng.IntN(3) {
-		tuples = append(tuples, "(uuidv7(), "+check.ParamMarks(len(params), 2)+", NOW())")
-		params = append(params, history.Int64Value(p.markers+1), history.Int64Value(first+int64(i)))
+		tuples = append(tuples, "(uuidv7(), "+ParamMarks(len(params), 2)+", NOW())")
+		params = append(params, history.Int64Value(p.Markers+1), history.Int64Value(first+int64(i)))
 	}
-	return history.Step{SQL: "INSERT INTO " + check.GenTable + " (u, m, i, t) VALUES " + strings.Join(tuples, ", "), Params: params}
+	return history.Step{SQL: "INSERT INTO " + GenTable + " (u, m, i, t) VALUES " + strings.Join(tuples, ", "), Params: params}
 }
 
 // exValues makes the values of the columns of exTable, which go in through

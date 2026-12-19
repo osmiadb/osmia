@@ -16,6 +16,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
@@ -53,28 +54,6 @@ func keptSE10Violation(injected string) (string, error) {
 type engineChange struct {
 	change bitChange
 	name   string
-}
-
-// flipTable holds one row, which the setup of the load writes and no other
-// request changes, and which each life reads. Its value flipValue is a
-// string that no other item of the storage engine holds, so that a changed
-// bit of a committed file can land in a value that a Query of the life
-// reads: a read that does not check the checksum of its block then returns
-// another row (SE-6).
-const (
-	flipTable       = "flip_target"
-	flipValue       = "the value of the row that a changed bit of a committed file of the storage engine reaches"
-	createFlipTable = "CREATE TABLE " + flipTable + " (id INT64, v STRING, PRIMARY KEY (id))"
-)
-
-// flipSetupStep returns the insert of the row of flipTable.
-func flipSetupStep() history.Step {
-	return history.Step{SQL: "INSERT INTO " + flipTable + " (id, v) VALUES (1, $p1)", Params: []history.Value{history.StringValue(flipValue)}}
-}
-
-// flipFinalRead returns the Query of the row of flipTable.
-func flipFinalRead() txOp {
-	return txOp{method: history.MethodQuery, steps: []history.Step{selectAll(flipTable)}}
 }
 
 // engineFiles returns the paths of the data files in each shard's KV
@@ -142,17 +121,17 @@ func flipEngineValue(shardsDir string, f Flip) (engineChange, error) {
 		if err != nil {
 			return engineChange{}, err
 		}
-		c := bytes.Count(data, []byte(flipValue))
+		c := bytes.Count(data, []byte(workload.FlipValue))
 		if c > 0 && n == 0 {
-			found, path, at = data, p, bytes.Index(data, []byte(flipValue))
+			found, path, at = data, p, bytes.Index(data, []byte(workload.FlipValue))
 		}
 		n += c
 	}
 	if n != 1 {
-		return engineChange{}, fmt.Errorf("the data files in %s hold the value of the row of %s %d times, want once", shardsDir, flipTable, n)
+		return engineChange{}, fmt.Errorf("the data files in %s hold the value of the row of %s %d times, want once", shardsDir, workload.FlipTable, n)
 	}
 	r := rand.New(rand.NewPCG(f.Seed, 1))
-	return writeEngineChange(path, found, int64(at+r.IntN(len(flipValue))), 1<<r.IntN(7))
+	return writeEngineChange(path, found, int64(at+r.IntN(len(workload.FlipValue))), 1<<r.IntN(7))
 }
 
 // writeEngineChange changes the bit bit of the byte at off of data, the
@@ -198,11 +177,15 @@ func checkChangedEngine(c engineChange, stop check.Stop, h []history.Event, life
 	before := queryResults(ops, life-1)
 	var vs []history.Violation
 	for _, op := range ops {
-		if op.Request == nil || op.Request.Life != life || op.Request.Method != history.MethodQuery || op.Outcome == history.Unknown {
+		if op.Request == nil || op.Request.Life != life || op.Outcome == history.Unknown {
 			continue
 		}
-		sql := op.Request.Steps[0].SQL
-		want, ok := before[queryKey{tenant: op.Request.Tenant, sql: sql}]
+		q, ok := op.Request.Query()
+		if !ok {
+			continue
+		}
+		sql := q.Step.SQL
+		want, ok := before[queryKey{tenant: valOrZero(op.Request.Tenant), sql: sql}]
 		if !ok {
 			continue
 		}
@@ -293,8 +276,8 @@ func readsAgingStream(sql string) bool {
 	if !ok {
 		return false
 	}
-	spec, ok := check.StreamSpecOf(name)
-	return ok && (spec.MaxAge > 0 || name == check.SchedStream || isConsumerStreamName(name))
+	spec, ok := workload.StreamSpecOf(name)
+	return ok && (spec.MaxAge > 0 || name == workload.SchedStream || workload.IsConsumerStreamName(name))
 }
 
 // queryKey is a Query of a life: its tenant ID, or "" for none, and its
@@ -308,10 +291,14 @@ type queryKey struct {
 func queryResults(ops []history.Op, life int) map[queryKey]*history.Response {
 	out := map[queryKey]*history.Response{}
 	for _, op := range ops {
-		if op.Request == nil || op.Request.Life != life || op.Request.Method != history.MethodQuery || op.Outcome != history.OK {
+		if op.Request == nil || op.Request.Life != life || op.Outcome != history.OK {
 			continue
 		}
-		out[queryKey{tenant: op.Request.Tenant, sql: op.Request.Steps[0].SQL}] = op.Response
+		q, ok := op.Request.Query()
+		if !ok {
+			continue
+		}
+		out[queryKey{tenant: valOrZero(op.Request.Tenant), sql: q.Step.SQL}] = op.Response
 	}
 	return out
 }

@@ -6,10 +6,12 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
@@ -46,7 +48,7 @@ func receiptOf(t *testing.T, e logentry.StreamEvent) string {
 // events with the clauses after its VALUES and their parameters.
 func emitStep(e logentry.StreamEvent, clauses string, params ...history.Value) history.Step {
 	typ, payload := EventText(e)
-	return history.Step{SQL: "EMIT INTO " + SchedStream + " (type, payload) VALUES ($p1, $p2)" + clauses, Params: append([]history.Value{history.StringValue(typ), history.BytesValue([]byte(payload))}, params...)}
+	return history.Step{SQL: "EMIT INTO " + workload.SchedStream + " (type, payload) VALUES ($p1, $p2)" + clauses, Params: append([]history.Value{history.StringValue(typ), history.BytesValue([]byte(payload))}, params...)}
 }
 
 // afterValue returns the INTERVAL of the period d.
@@ -71,7 +73,7 @@ func scheduledResult(t *testing.T, events ...logentry.StreamEvent) history.StepR
 }
 
 // The name of the events of goodScheduledHistory.
-const schedName = MarkerEventName + ".0"
+const schedName = workload.MarkerEventName + ".0"
 
 // The events of goodScheduledHistory: an event with a name that stays
 // scheduled for an hour, an event that becomes visible after 50
@@ -103,11 +105,11 @@ func goodScheduledHistory(t *testing.T) *streamHistory {
 	h.addOp(history.MethodExecuteTx, tenantA, history.OK, &history.Response{}, emitStep(evNamed, " VISIBLE AFTER $p3 NAMED $p4", afterValue(time.Hour), history.StringValue(schedName)))
 	h.addOp(history.MethodExecuteTx, tenantA, history.OK, &history.Response{}, emitStep(evShort, " VISIBLE AFTER $p3", afterValue(50*time.Millisecond)))
 	h.addOp(history.MethodExecuteTx, tenantA, history.OK, &history.Response{}, emitStep(evCanceled, " VISIBLE AFTER $p3", afterValue(time.Hour)))
-	h.addOp(history.MethodExecuteTx, tenantA, history.OK, &history.Response{}, history.Step{SQL: "CANCEL ON " + SchedStream + " RECEIPT $p1", Params: []history.Value{history.StringValue(receiptOf(t, evCanceled))}})
+	h.addOp(history.MethodExecuteTx, tenantA, history.OK, &history.Response{}, history.Step{SQL: "CANCEL ON " + workload.SchedStream + " RECEIPT $p1", Params: []history.Value{history.StringValue(receiptOf(t, evCanceled))}})
 	ignored := schedEventOf(tenantA, 9, 14, 0, 0, schedName)
 	h.addOp(history.MethodExecuteTx, tenantA, history.OK, &history.Response{}, emitStep(ignored, " VISIBLE AFTER $p3 NAMED $p4 ON CONFLICT IGNORE", afterValue(time.Hour), history.StringValue(schedName)))
-	h.addOp(history.MethodQuery, tenantA, history.OK, &history.Response{Results: []history.StepResult{scheduledResult(t, evNamed)}}, history.Step{SQL: ScheduledRead})
-	h.addOp(history.MethodQuery, tenantA, history.OK, &history.Response{Results: []history.StepResult{readResult(evShort)}}, history.Step{SQL: "SELECT * FROM " + SchedStream})
+	h.addOp(history.MethodQuery, tenantA, history.OK, &history.Response{Results: []history.StepResult{scheduledResult(t, evNamed)}}, history.Step{SQL: workload.ScheduledRead})
+	h.addOp(history.MethodQuery, tenantA, history.OK, &history.Response{Results: []history.StepResult{readResult(evShort)}}, history.Step{SQL: "SELECT * FROM " + workload.SchedStream})
 	h.addOp(history.MethodExecuteTx, tenantA, history.OK, &history.Response{}, emitStep(evPast, " VISIBLE AT $p3", history.TimestampValue(0, 0)))
 	of := func(e logentry.StreamEvent) []streamEventOf { return []streamEventOf{{schedID, e}} }
 	h.commits = []streamCommit{
@@ -170,24 +172,24 @@ func TestScheduledChecksReportACanceledEventThatBecomesVisible(t *testing.T) {
 // CANCEL canceled, or that an entry deleted, does not commit.
 func TestScheduledChecksReportACancelOfAnInvalidReceipt(t *testing.T) {
 	h := goodScheduledHistory(t)
-	h.ops[opSchedCancel].Request.Steps[0].Params[0] = history.StringValue(receiptOf(t, evShort))
+	h.ops[opSchedCancel].Request.Steps()[0].Params[0] = history.StringValue(receiptOf(t, evShort))
 	wantStreamViolation(t, h.check(), "EV-5", "has the CANCEL 0 of the event e12.0, which became visible at LSN 3")
 
 	h = goodScheduledHistory(t)
-	again := h.addOp(history.MethodExecuteTx, tenantA, history.OK, &history.Response{}, history.Step{SQL: "CANCEL ON " + SchedStream + " RECEIPT $p1", Params: []history.Value{history.StringValue(receiptOf(t, evCanceled))}})
+	again := h.addOp(history.MethodExecuteTx, tenantA, history.OK, &history.Response{}, history.Step{SQL: "CANCEL ON " + workload.SchedStream + " RECEIPT $p1", Params: []history.Value{history.StringValue(receiptOf(t, evCanceled))}})
 	h.commits = append(h.commits, streamCommit{op: again, shard: shardA, leader: 90000})
 	wantStreamViolation(t, h.check(), "EV-5", "has the CANCEL 0 of the event e13.0, which the CANCEL of operation 3 canceled at LSN 5")
 
 	h = goodScheduledHistory(t)
 	h.commits[4].more = []logentry.Mutation{purgeRange(t, schedID, tenantA)}
-	h.ops[opSchedCancel].Request.Steps = []history.Step{{SQL: "PURGE TENANT"}}
-	h.ops[opSchedIgnored].Request.Steps = []history.Step{{SQL: "CANCEL ON " + SchedStream + " RECEIPT $p1", Params: []history.Value{history.StringValue(receiptOf(t, evNamed))}}}
+	h.ops[opSchedCancel].Request = new(replaceSteps(*h.ops[opSchedCancel].Request, []history.Step{{SQL: "PURGE TENANT"}}))
+	h.ops[opSchedIgnored].Request = new(replaceSteps(*h.ops[opSchedIgnored].Request, []history.Step{{SQL: "CANCEL ON " + workload.SchedStream + " RECEIPT $p1", Params: []history.Value{history.StringValue(receiptOf(t, evNamed))}}}))
 	h.ops[opSchedReadScheduled].Response = &history.Response{Results: []history.StepResult{scheduledResult(t)}}
 	h.ops[opSchedReadVisible].Response = &history.Response{Results: []history.StepResult{readResult()}}
 	wantStreamViolation(t, h.check(), "EV-5", "has the CANCEL 0 of the event e11.0, which the committed entry at LSN 5 deleted")
 
 	h = goodScheduledHistory(t)
-	h.ops[opSchedPast].Request.Steps = append(h.ops[opSchedPast].Request.Steps, history.Step{SQL: "CANCEL ON " + SchedStream + " RECEIPT $p1", Params: []history.Value{history.StringValue(receiptOf(t, evPast))}})
+	h.ops[opSchedPast].Request = new(replaceSteps(*h.ops[opSchedPast].Request, append(h.ops[opSchedPast].Request.Steps(), history.Step{SQL: "CANCEL ON " + workload.SchedStream + " RECEIPT $p1", Params: []history.Value{history.StringValue(receiptOf(t, evPast))}})))
 	wantStreamViolation(t, h.check(), "EV-5", "has the CANCEL 1 of the event e18.0, which is visible at its commit")
 }
 
@@ -196,7 +198,7 @@ func TestScheduledChecksReportACancelOfAnInvalidReceipt(t *testing.T) {
 func TestScheduledChecksReportTwoScheduledEventsWithOneName(t *testing.T) {
 	h := goodScheduledHistory(t)
 	second := schedEventOf(tenantA, 5, 14, 76000, 76000+time.Hour.Microseconds(), schedName)
-	h.ops[opSchedIgnored].Request.Steps[0] = emitStep(second, " VISIBLE AFTER $p3 NAMED $p4 ON CONFLICT IGNORE", afterValue(time.Hour), history.StringValue(schedName))
+	h.ops[opSchedIgnored].Request.Steps()[0] = emitStep(second, " VISIBLE AFTER $p3 NAMED $p4 ON CONFLICT IGNORE", afterValue(time.Hour), history.StringValue(schedName))
 	h.commits[5].sched = []streamEventOf{{schedID, second}}
 	vs := h.check()
 	wantStreamViolation(t, vs, "EV-5", "after the committed entry at LSN 6, 2 scheduled events of the Stream ev_sched of the tenant tenant-a have one name, such as the events e11.0 and e14.0")
@@ -205,7 +207,7 @@ func TestScheduledChecksReportTwoScheduledEventsWithOneName(t *testing.T) {
 	h = goodScheduledHistory(t)
 	h.commits[0].sched = nil
 	h.commits[0].events = []streamEventOf{{schedID, schedEventOf(tenantA, 1, 11, 1000, 1000, schedName)}}
-	h.ops[opSchedNamed].Request.Steps[0] = emitStep(evNamed, " VISIBLE AFTER $p3 NAMED $p4", afterValue(0), history.StringValue(schedName))
+	h.ops[opSchedNamed].Request.Steps()[0] = emitStep(evNamed, " VISIBLE AFTER $p3 NAMED $p4", afterValue(0), history.StringValue(schedName))
 	h.ops[opSchedReadScheduled].Response = &history.Response{Results: []history.StepResult{scheduledResult(t)}}
 	wantStreamViolation(t, h.check(), "TX-2", "does not append the event e14.0 that its batch emits to the Stream ev_sched")
 }
@@ -235,11 +237,11 @@ func TestScheduledScenesAreCounted(t *testing.T) {
 	h := goodScheduledHistory(t)
 	// The time of VISIBLE AT of the event of the past came after the commit
 	// of the ignored EMIT, at 76000, and before its own commit, at 80000.
-	h.ops[opSchedPast].Request.Steps[0] = emitStep(evPast, " VISIBLE AT $p3", microsValue(79000))
+	h.ops[opSchedPast].Request.Steps()[0] = emitStep(evPast, " VISIBLE AT $p3", microsValue(79000))
 	// A CANCEL of the short event starts after its commit, at LSN 2, and
 	// fails: the event became visible at LSN 3, before the commit of the
 	// CANCEL.
-	lost := h.addOp(history.MethodExecuteTx, tenantA, history.Fail, nil, history.Step{SQL: "CANCEL ON " + SchedStream + " RECEIPT $p1", Params: []history.Value{history.StringValue(receiptOf(t, evShort))}})
+	lost := h.addOp(history.MethodExecuteTx, tenantA, history.Fail, nil, history.Step{SQL: "CANCEL ON " + workload.SchedStream + " RECEIPT $p1", Params: []history.Value{history.StringValue(receiptOf(t, evShort))}})
 	h.ops[lost].Reason, h.ops[lost].Invoked, h.ops[lost].Ended = "RECEIPT_INVALID", 3, 4
 	// An EMIT of the name of the first EMIT of another worker overlaps it,
 	// and fails.
@@ -259,17 +261,17 @@ func TestScheduledScenesAreCounted(t *testing.T) {
 	// An event VISIBLE AFTER the limit of 365 days, which a CANCEL NAMED
 	// cancels, and an EMIT past the limit and one that breaks a CHECK
 	// constraint, which fail.
-	far := schedEventOf(tenantA, 10, 16, 90000, 90000+VisibleLimit.Microseconds(), schedName+".far")
-	farOp := h.addOp(history.MethodExecuteTx, tenantA, history.OK, &history.Response{}, emitStep(far, " VISIBLE AFTER $p3 NAMED $p4", afterValue(VisibleLimit), history.StringValue(far.Name)))
-	cancelOp := h.addOp(history.MethodExecuteTx, tenantA, history.OK, &history.Response{}, history.Step{SQL: "CANCEL ON " + SchedStream + " NAMED $p1", Params: []history.Value{history.StringValue(far.Name)}})
+	far := schedEventOf(tenantA, 10, 16, 90000, 90000+workload.VisibleLimit.Microseconds(), schedName+".far")
+	farOp := h.addOp(history.MethodExecuteTx, tenantA, history.OK, &history.Response{}, emitStep(far, " VISIBLE AFTER $p3 NAMED $p4", afterValue(workload.VisibleLimit), history.StringValue(far.Name)))
+	cancelOp := h.addOp(history.MethodExecuteTx, tenantA, history.OK, &history.Response{}, history.Step{SQL: "CANCEL ON " + workload.SchedStream + " NAMED $p1", Params: []history.Value{history.StringValue(far.Name)}})
 	of := func(e logentry.StreamEvent) []streamEventOf { return []streamEventOf{{schedID, e}} }
 	h.commits = append(h.commits,
 		streamCommit{op: farOp, shard: shardA, sched: of(far), leader: far.EmittedAt},
 		streamCommit{op: cancelOp, shard: shardA, more: []logentry.Mutation{scheduledDelete(t, of(far)[0])}, leader: 95000},
 	)
 	for _, reason := range []string{"INVALID_VALUE", "CHECK_VIOLATION"} {
-		k := h.addOp(history.MethodExecuteTx, tenantA, history.Fail, nil, emitStep(schedEventOf(tenantA, 11, 17, 0, 0, ""), " VISIBLE AFTER $p3", afterValue(2*VisibleLimit)))
-		h.ops[k].Reason, h.ops[k].Request.FailsWith = reason, reason
+		k := h.addOp(history.MethodExecuteTx, tenantA, history.Fail, nil, emitStep(schedEventOf(tenantA, 11, 17, 0, 0, ""), " VISIBLE AFTER $p3", afterValue(2*workload.VisibleLimit)))
+		h.ops[k].Reason, h.ops[k].Request.FailsWith = reason, opt.Some(reason)
 	}
 	c := h.checker()
 	if len(c.violations) > 0 {
@@ -280,7 +282,7 @@ func TestScheduledScenesAreCounted(t *testing.T) {
 	}
 	// The clock jumped back after the first EMIT ended, and the event of the
 	// first EMIT is still scheduled at the commit of a later request.
-	c.scenes.Add(CountLifeScheduledScenes(c, LifeEnds{Killed: []int{0}, Back: []ClockJump{{At: 2}}}))
+	c.scenes.Add(CountLifeScheduledScenes(c, workload.LifeEnds{Killed: []int{0}, Back: []workload.ClockJump{{At: 2}}}))
 	for _, name := range ScheduledSceneNames {
 		if c.scenes[name] != 1 {
 			t.Errorf("the checks counted the scene %s %d times, want 1: %v", name, c.scenes[name], c.scenes)
@@ -294,7 +296,7 @@ func TestScheduledScenesAreCounted(t *testing.T) {
 func extended(t *testing.T, entry bool, at int64) *streamHistory {
 	h := goodScheduledHistory(t)
 	h.consumes = []history.ConsumeRecord{{Kind: history.ConsumeSettle, Settle: &history.SettleRecord{
-		Actions: []history.Settlement{{Receipt: receiptOf(t, evNamed), Action: history.SettleExtendScheduled, Target: SchedStream}}, Outcome: history.OK, Reasons: []string{""},
+		Actions: []history.Settlement{{Receipt: receiptOf(t, evNamed), Action: history.SettleExtendScheduled, Target: workload.SchedStream}}, Outcome: history.OK, Reasons: []string{""},
 	}}}
 	if entry {
 		e := evNamed
@@ -323,7 +325,7 @@ func TestScheduledChecksFollowAnExtension(t *testing.T) {
 // A CANCEL NAMED deletes the scheduled event of its name.
 func TestScheduledChecksReportACancelByNameThatKeepsTheEvent(t *testing.T) {
 	h := goodScheduledHistory(t)
-	h.addOp(history.MethodExecuteTx, tenantA, history.OK, &history.Response{}, history.Step{SQL: "CANCEL ON " + SchedStream + " NAMED $p1", Params: []history.Value{history.StringValue(schedName)}})
+	h.addOp(history.MethodExecuteTx, tenantA, history.OK, &history.Response{}, history.Step{SQL: "CANCEL ON " + workload.SchedStream + " NAMED $p1", Params: []history.Value{history.StringValue(schedName)}})
 	h.commits = append(h.commits, streamCommit{op: len(h.ops) - 1, shard: shardA, leader: 99000})
 	wantStreamViolation(t, h.check(), "EV-5", "by its name, and keeps the event in the scheduled index")
 }
@@ -331,8 +333,8 @@ func TestScheduledChecksReportACancelByNameThatKeepsTheEvent(t *testing.T) {
 // No event becomes visible more than 365 days after its commit.
 func TestScheduledChecksReportAnEventVisibleAfterTheLimit(t *testing.T) {
 	h := goodScheduledHistory(t)
-	far := schedEventOf(tenantA, 10, 16, 90000, 90000+VisibleLimit.Microseconds()+1, "")
-	h.addOp(history.MethodExecuteTx, tenantA, history.OK, &history.Response{}, emitStep(far, " VISIBLE AFTER $p3", afterValue(VisibleLimit+time.Microsecond)))
+	far := schedEventOf(tenantA, 10, 16, 90000, 90000+workload.VisibleLimit.Microseconds()+1, "")
+	h.addOp(history.MethodExecuteTx, tenantA, history.OK, &history.Response{}, emitStep(far, " VISIBLE AFTER $p3", afterValue(workload.VisibleLimit+time.Microsecond)))
 	h.commits = append(h.commits, streamCommit{op: len(h.ops) - 1, shard: shardA, sched: []streamEventOf{{schedID, far}}, leader: far.EmittedAt})
 	wantStreamViolation(t, h.check(), "EV-5", "more than the 31536000000000 that VISIBLE AT and VISIBLE AFTER take")
 }

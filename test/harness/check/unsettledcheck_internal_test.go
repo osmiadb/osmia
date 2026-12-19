@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
 func strPtr(s string) *string { return &s }
@@ -15,10 +16,10 @@ func intPtr(n int64) *int64   { return &n }
 // and an event in process of the key j whose link names no row.
 func keptWalk() *history.WalkRecord {
 	rows := []history.UnsettledRow{
-		{Seq: 1, State: StatePending, Key: strPtr("k"), Visible: true, HasLink: true},
-		{Seq: 2, State: StateInflight, Key: strPtr("j"), Delivered: true, Due: intPtr(50), DeliverCount: 1, Visible: true, HasLink: true, LK: intPtr(9)},
-		{Seq: 3, State: StateDeferred, Delivered: true, Due: intPtr(40), DeliverCount: 2, DeferCount: 1, Visible: true, HasLink: true, LK: intPtr(7), LinkW: strPtr("w7")},
-		{Seq: 4, State: StatePending, Key: strPtr("j"), Visible: true, HasLink: true},
+		{Seq: 1, State: workload.StatePending, Key: strPtr("k"), Visible: true, HasLink: true},
+		{Seq: 2, State: workload.StateInflight, Key: strPtr("j"), Delivered: true, Due: intPtr(50), DeliverCount: 1, Visible: true, HasLink: true, LK: intPtr(9)},
+		{Seq: 3, State: workload.StateDeferred, Delivered: true, Due: intPtr(40), DeliverCount: 2, DeferCount: 1, Visible: true, HasLink: true, LK: intPtr(7), LinkW: strPtr("w7")},
+		{Seq: 4, State: workload.StatePending, Key: strPtr("j"), Visible: true, HasLink: true},
 	}
 	pick := func(keep func(history.UnsettledRow) bool) []history.UnsettledRow {
 		var out []history.UnsettledRow
@@ -29,14 +30,14 @@ func keptWalk() *history.WalkRecord {
 		}
 		return out
 	}
-	inProcess := pick(func(r history.UnsettledRow) bool { return r.State != StatePending })
+	inProcess := pick(func(r history.UnsettledRow) bool { return r.State != workload.StatePending })
 	inProcess[0], inProcess[1] = inProcess[1], inProcess[0]
 	return &history.WalkRecord{
-		Target: QueueName, Tenant: FirstTenant, Method: history.MethodTransaction, Outcome: history.OK,
+		Target: workload.QueueName, Tenant: workload.FirstTenant, Method: history.MethodTransaction, Outcome: history.OK,
 		Paths: []history.WalkPath{
-			{Path: PathEventSeq, Pages: 2, Rows: rows},
-			{Path: PathDeliveryState, Pages: 1, Rows: inProcess},
-			{Path: PathOrderingKey, Key: "j", Pages: 1, Rows: pick(func(r history.UnsettledRow) bool { return r.Key != nil && *r.Key == "j" })},
+			{Path: workload.PathEventSeq, Pages: 2, Rows: rows},
+			{Path: workload.PathDeliveryState, Pages: 1, Rows: inProcess},
+			{Path: workload.PathOrderingKey, Key: "j", Pages: 1, Rows: pick(func(r history.UnsettledRow) bool { return r.Key != nil && *r.Key == "j" })},
 		},
 		Links: map[int64]*string{7: strPtr("w7"), 9: nil},
 	}
@@ -78,7 +79,7 @@ func TestTheChecksOfTheUnsettledEventsReportTheFaultsOfARead(t *testing.T) {
 			w.Outcome, w.Reason, w.Paths = history.Fail, "INVALID_REQUEST", nil
 		}},
 		{"internal", "TX-3", "(internal)", func(w *history.WalkRecord) {
-			w.Outcome, w.Code, w.Paths = history.Fail, CodeInternal, nil
+			w.Outcome, w.Code, w.Paths = history.Fail, workload.CodeInternal, nil
 		}},
 		{"order of _seq", "TX-3", "out of the order of _seq", func(w *history.WalkRecord) {
 			r := w.Paths[0].Rows
@@ -107,7 +108,7 @@ func TestTheChecksOfTheUnsettledEventsReportTheFaultsOfARead(t *testing.T) {
 			w.Paths[0].Rows[2].LinkW = strPtr("w8")
 		}},
 		{"link of another table", "TX-3", `whose link el gives w "w8", and the row of sh_cfg on the snapshot`, func(w *history.WalkRecord) {
-			w.Target, w.Tenant = TpqQueue, ""
+			w.Target, w.Tenant = workload.TpqQueue, ""
 			w.Paths[0].Rows[2].LinkW = strPtr("w8")
 		}},
 		{"missing link", "TX-3", `whose link el gives w "w9"`, func(w *history.WalkRecord) {
@@ -156,12 +157,12 @@ func TestTheChecksOfTheUnsettledEventsReportTheFaultsOfARead(t *testing.T) {
 		}},
 		{"ordering key", "EV-6", "another event of its ordering key j in process", func(w *history.WalkRecord) {
 			w.Paths = w.Paths[:1]
-			w.Paths[0].Rows[3] = history.UnsettledRow{Seq: 4, State: StateRetryWaiting, Key: strPtr("j"), Delivered: true, Due: intPtr(60), DeliverCount: 1, Visible: true, HasLink: true}
+			w.Paths[0].Rows[3] = history.UnsettledRow{Seq: 4, State: workload.StateRetryWaiting, Key: strPtr("j"), Delivered: true, Due: intPtr(60), DeliverCount: 1, Visible: true, HasLink: true}
 		}},
 		{"max_inflight_per_tenant", "EV-7", "4 events in process", func(w *history.WalkRecord) {
 			w.Paths = w.Paths[:1]
-			w.Paths[0].Rows[0] = history.UnsettledRow{Seq: 1, State: StateRetryWaiting, Key: strPtr("k"), Delivered: true, Due: intPtr(60), DeliverCount: 1, Visible: true, HasLink: true}
-			w.Paths[0].Rows[3] = history.UnsettledRow{Seq: 4, State: StateInflight, Delivered: true, Due: intPtr(60), DeliverCount: 1, Visible: true, HasLink: true}
+			w.Paths[0].Rows[0] = history.UnsettledRow{Seq: 1, State: workload.StateRetryWaiting, Key: strPtr("k"), Delivered: true, Due: intPtr(60), DeliverCount: 1, Visible: true, HasLink: true}
+			w.Paths[0].Rows[3] = history.UnsettledRow{Seq: 4, State: workload.StateInflight, Delivered: true, Due: intPtr(60), DeliverCount: 1, Visible: true, HasLink: true}
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -210,9 +211,9 @@ func TestTheChecksOfTheUnsettledEventsLeaveAReadThatSaysNothing(t *testing.T) {
 	cut := keptWalk()
 	cut.Outcome, cut.Reason, cut.Paths = history.Unknown, "", nil
 	query := keptWalk()
-	query.Method, query.Target = history.MethodQuery, CwFanName
+	query.Method, query.Target = history.MethodQuery, workload.CwFanName
 	query.Paths = []history.WalkPath{query.Paths[0]}
-	query.Paths[0].Rows[3] = history.UnsettledRow{Seq: 4, State: StateRetryWaiting, Key: strPtr("j"), Delivered: true, Due: intPtr(60), DeliverCount: 1, Visible: true, HasLink: true}
+	query.Paths[0].Rows[3] = history.UnsettledRow{Seq: 4, State: workload.StateRetryWaiting, Key: strPtr("j"), Delivered: true, Due: intPtr(60), DeliverCount: 1, Visible: true, HasLink: true}
 	truncated := keptWalk()
 	truncated.Paths[0].Truncated, truncated.Paths[0].Rows = true, truncated.Paths[0].Rows[:1]
 	for _, w := range []*history.WalkRecord{cut, query, truncated} {
@@ -225,7 +226,7 @@ func TestTheChecksOfTheUnsettledEventsLeaveAReadThatSaysNothing(t *testing.T) {
 // A read overlaps the deliveries and the settlements of the other workers,
 // and the requests with ALTER STREAM or ALTER QUEUE.
 func TestTheChecksOfTheUnsettledEventsCountTheOverlapsOfARead(t *testing.T) {
-	alter := history.Op{ID: 0, Request: &history.Request{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "ALTER QUEUE alt_ev_q SET (max_inflight = 2)"}}}, Invoked: 3, Ended: 9}
+	alter := history.Op{ID: 0, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "ALTER QUEUE alt_ev_q SET (max_inflight = 2)"}}}}, Invoked: 3, Ended: 9}
 	h := newConsumerHistory(t, alter)
 	w := keptWalk()
 	w.Start = 5
@@ -271,15 +272,15 @@ func TestTheChecksOfTheUnsettledEventsReportARefusalThatDiffers(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newConsumerHistory(t)
 			p := tc.got
-			p.Step, p.Want, p.WantType, p.WantName = RefusalDropStreamType, "DEPENDENTS_EXIST", "COLUMN", "public.ev_tps.g"
-			h.c.consumes = append(h.c.consumes, history.ConsumeRecord{Kind: ConsumeRefusal, Probe: &p})
+			p.Step, p.Want, p.WantType, p.WantName = workload.RefusalDropStreamType, "DEPENDENTS_EXIST", "COLUMN", "public.ev_tps.g"
+			h.c.consumes = append(h.c.consumes, history.ConsumeRecord{Kind: workload.ConsumeRefusal, Probe: &p})
 			vs := h.violations()
 			if tc.want == "" {
 				if len(vs) > 0 {
 					t.Errorf("the checks report %v for a request that the server answered as it says, or did not answer", vs)
 				}
-				if want := uint64(BoolInt(tc.got.Outcome == history.Fail)); h.c.consumers.scenes[RefusalDropStreamType] != want {
-					t.Errorf("the request counts %d scenes, want %d", h.c.consumers.scenes[RefusalDropStreamType], want)
+				if want := uint64(BoolInt(tc.got.Outcome == history.Fail)); h.c.consumers.scenes[workload.RefusalDropStreamType] != want {
+					t.Errorf("the request counts %d scenes, want %d", h.c.consumers.scenes[workload.RefusalDropStreamType], want)
 				}
 				return
 			}
@@ -287,7 +288,7 @@ func TestTheChecksOfTheUnsettledEventsReportARefusalThatDiffers(t *testing.T) {
 		})
 	}
 	h := newConsumerHistory(t)
-	h.c.consumes = append(h.c.consumes, history.ConsumeRecord{Kind: ConsumeRefusal, Probe: &history.ProbeRecord{Step: RefusalExtendStale, Want: "RECEIPT_INVALID", Outcome: history.Fail, Reason: "RECEIPT_INVALID", ObjectType: "CONSUMER", ObjectName: "public.c_fan"}})
+	h.c.consumes = append(h.c.consumes, history.ConsumeRecord{Kind: workload.ConsumeRefusal, Probe: &history.ProbeRecord{Step: workload.RefusalExtendStale, Want: "RECEIPT_INVALID", Outcome: history.Fail, Reason: "RECEIPT_INVALID", ObjectType: "CONSUMER", ObjectName: "public.c_fan"}})
 	if vs := h.violations(); len(vs) > 0 {
 		t.Errorf("the checks report %v for a request whose rule names no object", vs)
 	}
@@ -300,7 +301,7 @@ func keptReconcile() *history.ReconcileRecord {
 	all := a
 	all.Add(b)
 	return &history.ReconcileRecord{
-		Target: QueueName, Queue: true, Quiet: true,
+		Target: workload.QueueName, Queue: true, Quiet: true,
 		Unsettled: map[string]history.DeliveryCounts{"tenant-0": a, "tenant-2": b},
 		Tenants:   map[string]history.DeliveryCounts{"tenant-0": a, "tenant-2": b, "tenant-3": {}},
 		Stats:     all, Metrics: all, Scheduled: 3, Buffer: all.Total() + 3,

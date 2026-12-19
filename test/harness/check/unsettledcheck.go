@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -47,7 +48,7 @@ func (c *TxChecker) checkUnsettled() {
 		switch {
 		case rc.Kind == history.ConsumeWalk && rc.Walk != nil:
 			c.checkWalk(rc)
-		case rc.Kind == ConsumeRefusal && rc.Probe != nil:
+		case rc.Kind == workload.ConsumeRefusal && rc.Probe != nil:
 			c.checkRefusal(rc)
 		case rc.Kind == history.ConsumeReconcile && rc.Reconcile != nil:
 			c.checkReconcile(rc)
@@ -59,12 +60,12 @@ func (c *TxChecker) checkUnsettled() {
 func (c *TxChecker) checkWalk(rc history.ConsumeRecord) {
 	w, cc := rc.Walk, c.consumers
 	if w.Outcome != history.OK {
-		if w.Reason == reasons.TxConflict.Reason() || w.Reason == reasons.InvalidRequest.Reason() || w.Code == CodeInternal {
+		if w.Reason == reasons.TxConflict.Reason() || w.Reason == reasons.InvalidRequest.Reason() || w.Code == workload.CodeInternal {
 			c.add("TX-3", "record %d of the Consumers is a read_only read of unsettled_events(%s) with %s, which failed with %s (%s): a read of unsettled_events() reads its snapshot alone", rc.Index, w.Target, w.Method, w.Reason, w.Code)
 		}
 		return
 	}
-	t, _ := UnsettledTargetOf(w.Target)
+	t, _ := workload.UnsettledTargetOf(w.Target)
 	what := fmt.Sprintf("record %d of the Consumers, a read of unsettled_events(%s) with %s", rc.Index, w.Target, w.Method)
 	var all *history.WalkPath
 	for i := range w.Paths {
@@ -73,7 +74,7 @@ func (c *TxChecker) checkWalk(rc history.ConsumeRecord) {
 		if len(p.Rows) > 0 {
 			cc.scenes[pathScenes[p.Path]]++
 		}
-		if p.Path == PathEventSeq {
+		if p.Path == workload.PathEventSeq {
 			all = p
 		}
 	}
@@ -105,17 +106,17 @@ func (c *TxChecker) checkWalk(rc history.ConsumeRecord) {
 
 // pathScenes are the scenes of the paths of a read that returned rows.
 var pathScenes = map[string]string{
-	PathOrderingKey: SceneUnsettledOrderingKey, PathDeliveryState: SceneUnsettledDeliveryState, PathEventSeq: SceneUnsettledEventSeq,
+	workload.PathOrderingKey: SceneUnsettledOrderingKey, workload.PathDeliveryState: SceneUnsettledDeliveryState, workload.PathEventSeq: SceneUnsettledEventSeq,
 }
 
 // checkWalkPath checks the rows of the path p of the read what of the target
 // t, with the rows of the table of its link that links holds, which its
 // snapshot read, or nil. oneSnapshot is whether all the pages of p read one
 // snapshot.
-func (c *TxChecker) checkWalkPath(what string, t UnsettledTarget, p *history.WalkPath, links map[int64]*string, oneSnapshot bool) {
+func (c *TxChecker) checkWalkPath(what string, t workload.UnsettledTarget, p *history.WalkPath, links map[int64]*string, oneSnapshot bool) {
 	seen := map[uint64]bool{}
 	for k, r := range p.Rows {
-		if seen[r.Seq] && p.Path == PathDeliveryState && oneSnapshot {
+		if seen[r.Seq] && p.Path == workload.PathDeliveryState && oneSnapshot {
 			// The order of _due_at does not find an event that comes again
 			// with a later _due_at. Each page of a Query reads a later
 			// snapshot, and the event can move to a later _due_at between
@@ -133,9 +134,9 @@ func (c *TxChecker) checkWalkPath(what string, t UnsettledTarget, p *history.Wal
 			c.add(inv, "%s returned on the path %s the event %d, which %s", what, p.Path, r.Seq, msg)
 		}
 		switch {
-		case p.Path == PathDeliveryState && r.State == StatePending:
+		case p.Path == workload.PathDeliveryState && r.State == workload.StatePending:
 			c.add("TX-3", "%s returned on the path %s the event %d, which waits for a delivery, and the path reads the events in process", what, p.Path, r.Seq)
-		case p.Path == PathOrderingKey && (r.Key == nil || *r.Key != p.Key):
+		case p.Path == workload.PathOrderingKey && (r.Key == nil || *r.Key != p.Key):
 			c.add("TX-3", "%s returned on the path %s of the ordering key %s the event %d, of another ordering key", what, p.Path, p.Key, r.Seq)
 		}
 		if r.HasLink {
@@ -151,7 +152,7 @@ func (c *TxChecker) checkWalkPath(what string, t UnsettledTarget, p *history.Wal
 			continue
 		}
 		prev := p.Rows[k-1]
-		if p.Path == PathDeliveryState {
+		if p.Path == workload.PathDeliveryState {
 			if r.Due != nil && prev.Due != nil && cmp.Or(cmp.Compare(*prev.Due, *r.Due), cmp.Compare(prev.Seq, r.Seq)) >= 0 {
 				c.add("TX-3", "%s returned on the path %s the event %d after the event %d, out of the order of _due_at and _seq", what, p.Path, r.Seq, prev.Seq)
 			}
@@ -165,19 +166,19 @@ func (c *TxChecker) checkWalkPath(what string, t UnsettledTarget, p *history.Wal
 
 // unsettledRowFault returns what is wrong with the row r of the target t, or
 // "".
-func unsettledRowFault(r history.UnsettledRow, t UnsettledTarget) string {
+func unsettledRowFault(r history.UnsettledRow, t workload.UnsettledTarget) string {
 	switch {
 	case !r.Visible:
 		return "is not visible yet"
-	case r.State == StatePending && (r.Delivered || r.Due != nil || r.DeliverCount != 0 || r.DeferCount != 0):
+	case r.State == workload.StatePending && (r.Delivered || r.Due != nil || r.DeliverCount != 0 || r.DeferCount != 0):
 		return fmt.Sprintf("waits for a delivery, with a delivery (%v), a deadline (%v), %d deliveries, and %d DEFERs", r.Delivered, r.Due != nil, r.DeliverCount, r.DeferCount)
-	case r.State == StatePending:
+	case r.State == workload.StatePending:
 		return ""
-	case r.State != StateInflight && r.State != StateRetryWaiting && r.State != StateDeferred:
+	case r.State != workload.StateInflight && r.State != workload.StateRetryWaiting && r.State != workload.StateDeferred:
 		return fmt.Sprintf("has the state %q", r.State)
 	case !r.Delivered || r.Due == nil || r.DeliverCount == 0:
 		return fmt.Sprintf("is %s, with a delivery (%v), a deadline (%v), and %d deliveries", r.State, r.Delivered, r.Due != nil, r.DeliverCount)
-	case r.State == StateDeferred && r.DeferCount == 0:
+	case r.State == workload.StateDeferred && r.DeferCount == 0:
 		return "is DEFERRED with no DEFER"
 	case t.Queue && (r.DeliverCount > t.MaxDeliver || r.DeferCount > t.MaxDefer):
 		return fmt.Sprintf("is %s with %d deliveries and %d DEFERs, past the max_deliver %d or the max_defer %d of the Queue", r.State, r.DeliverCount, r.DeferCount, t.MaxDeliver, t.MaxDefer)
@@ -190,7 +191,7 @@ func unsettledRowFault(r history.UnsettledRow, t UnsettledTarget) string {
 // an ordering key are those of all, and on a Queue, the ordering keys and
 // the limit of the events in process hold. It checks nothing when a path
 // stopped before its last page.
-func (c *TxChecker) checkSnapshot(what string, t UnsettledTarget, all history.WalkPath, paths []history.WalkPath) {
+func (c *TxChecker) checkSnapshot(what string, t workload.UnsettledTarget, all history.WalkPath, paths []history.WalkPath) {
 	if slices.ContainsFunc(paths, func(p history.WalkPath) bool { return p.Truncated }) {
 		// A path that stopped before its last page holds only some of the
 		// rows of its snapshot.
@@ -199,9 +200,9 @@ func (c *TxChecker) checkSnapshot(what string, t UnsettledTarget, all history.Wa
 	for _, p := range paths {
 		var keep func(history.UnsettledRow) bool
 		switch p.Path {
-		case PathDeliveryState:
-			keep = func(r history.UnsettledRow) bool { return r.State != StatePending }
-		case PathOrderingKey:
+		case workload.PathDeliveryState:
+			keep = func(r history.UnsettledRow) bool { return r.State != workload.StatePending }
+		case workload.PathOrderingKey:
 			keep = func(r history.UnsettledRow) bool { return r.Key != nil && *r.Key == p.Key }
 		default:
 			continue
@@ -218,12 +219,12 @@ func (c *TxChecker) checkSnapshot(what string, t UnsettledTarget, all history.Wa
 		}
 		for _, seq := range slices.Sorted(maps.Keys(want)) {
 			if g, ok := got[seq]; !ok || !sameUnsettled(g, want[seq]) {
-				c.add("TX-3", "%s returned on one snapshot the event %d on the path %s as %s, and on the path %s as %s", what, seq, PathEventSeq, unsettledText(want[seq]), p.Path, unsettledText(g))
+				c.add("TX-3", "%s returned on one snapshot the event %d on the path %s as %s, and on the path %s as %s", what, seq, workload.PathEventSeq, unsettledText(want[seq]), p.Path, unsettledText(g))
 			}
 		}
 		for _, seq := range slices.Sorted(maps.Keys(got)) {
 			if _, ok := want[seq]; !ok {
-				c.add("TX-3", "%s returned on one snapshot the event %d on the path %s, and not on the path %s", what, seq, p.Path, PathEventSeq)
+				c.add("TX-3", "%s returned on one snapshot the event %d on the path %s, and not on the path %s", what, seq, p.Path, workload.PathEventSeq)
 			}
 		}
 	}
@@ -233,7 +234,7 @@ func (c *TxChecker) checkSnapshot(what string, t UnsettledTarget, all history.Wa
 	held := map[string]uint64{}
 	inProcess := uint64(0)
 	for _, r := range all.Rows {
-		if r.State == StatePending {
+		if r.State == workload.StatePending {
 			continue
 		}
 		inProcess++
@@ -286,7 +287,7 @@ func (c *TxChecker) checkRefusal(rc history.ConsumeRecord) {
 	if p.Outcome == history.Unknown {
 		return
 	}
-	inv := refusalInvariant[p.Step]
+	inv := workload.RefusalInvariant[p.Step]
 	switch {
 	case p.Outcome == history.OK:
 		c.add(inv, "record %d of the Consumers is the request %s, which succeeded, and the server refuses it with %s", rc.Index, p.Step, p.Want)

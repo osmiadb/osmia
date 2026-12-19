@@ -11,6 +11,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 
@@ -113,7 +114,7 @@ const (
 )
 
 // streamScheduleDrive is the stream of the random numbers of the drive.
-const streamScheduleDrive = streamConsumerWorkers + 2<<16
+const streamScheduleDrive = workload.StreamConsumerWorkers + 2<<16
 
 // scheduleFault is the fault of a run of the Schedules.
 type scheduleFault int
@@ -168,13 +169,13 @@ func scheduleRun(s Seed, kind scheduleFault, fill bool, steps int, defects []str
 	return serverRun{
 		seed: s, defects: defects,
 		lives: []serverLife{{load: true, small: !fill, clockAt: start}, {small: true, clockAt: stopped}},
-		script: func(_ txLoad, p *planner) []txOp {
+		script: func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
 			d.p = p
 			var steps []history.Step
 			for _, name := range []string{schedRun, schedAlt} {
 				steps = append(steps, history.Step{SQL: scheduleCreates[name]})
 			}
-			return []txOp{p.ddlOp(steps)}
+			return []workload.TxOp{p.DDLOp(steps)}
 		},
 		drive: d.run,
 		reads: scheduleReads,
@@ -184,24 +185,24 @@ func scheduleRun(s Seed, kind scheduleFault, fill bool, steps int, defects []str
 // scheduleReads returns the reads of the Schedules that each life without
 // load sends: the views of the Schedules, and the ticks and the DLQ of
 // sc_run.
-func scheduleReads() []txOp {
-	return []txOp{scheduleStatsOp(), scheduleDefsOp(), unsettledTicksOp(schedRun), deadTicksOp(schedRun)}
+func scheduleReads() []workload.TxOp {
+	return []workload.TxOp{scheduleStatsOp(), scheduleDefsOp(), unsettledTicksOp(schedRun), deadTicksOp(schedRun)}
 }
 
-func scheduleStatsOp() txOp {
-	return txOp{method: history.MethodQuery, steps: []history.Step{{SQL: check.ScheduleStatsSQL}}}
+func scheduleStatsOp() workload.TxOp {
+	return workload.TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: workload.ScheduleStatsSQL}}}
 }
 
-func scheduleDefsOp() txOp {
-	return txOp{method: history.MethodQuery, steps: []history.Step{{SQL: "SELECT schedule_name, cron, time_zone FROM system.schedules ORDER BY schedule_name"}}}
+func scheduleDefsOp() workload.TxOp {
+	return workload.TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: "SELECT schedule_name, cron, time_zone FROM system.schedules ORDER BY schedule_name"}}}
 }
 
-func unsettledTicksOp(name string) txOp {
-	return txOp{method: history.MethodQuery, steps: []history.Step{{SQL: check.UnsettledTicksSQL(name)}}}
+func unsettledTicksOp(name string) workload.TxOp {
+	return workload.TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: workload.UnsettledTicksSQL(name)}}}
 }
 
-func deadTicksOp(name string) txOp {
-	return txOp{method: history.MethodQuery, steps: []history.Step{{SQL: "SELECT _event_id, _scheduled_at, _trigger FROM dead_letters(" + name + ")"}}}
+func deadTicksOp(name string) workload.TxOp {
+	return workload.TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: "SELECT _event_id, _scheduled_at, _trigger FROM dead_letters(" + name + ")"}}}
 }
 
 // scheduleStat is the state of the firing of a Schedule, as
@@ -220,7 +221,7 @@ type scheduleDrive struct {
 	fill   bool
 	steps  int
 	rng    *rand.Rand
-	p      *planner
+	p      *workload.Planner
 	s      scriptServer
 	client *serverClient
 	// now is the time of the clock of the server, and start its time at
@@ -270,12 +271,12 @@ func (d *scheduleDrive) run(ctx context.Context, srv scriptServer) (err error) {
 
 // send sends op as the worker of the drive, and returns its outcome, the
 // reason of its error, and its answer.
-func (d *scheduleDrive) send(ctx context.Context, op txOp) (history.Outcome, string, *history.Response, error) {
+func (d *scheduleDrive) send(ctx context.Context, op workload.TxOp) (history.Outcome, string, *history.Response, error) {
 	return d.client.sendOp(ctx, 0, d.s.worker, op, d.s.rec)
 }
 
 // sendAll sends ops one after the other.
-func (d *scheduleDrive) sendAll(ctx context.Context, ops ...txOp) error {
+func (d *scheduleDrive) sendAll(ctx context.Context, ops ...workload.TxOp) error {
 	for _, op := range ops {
 		if _, _, _, err := d.send(ctx, op); err != nil {
 			return err
@@ -318,17 +319,17 @@ func (d *scheduleDrive) stats(ctx context.Context) (map[string]scheduleStat, err
 	}
 	out := map[string]scheduleStat{}
 	for _, row := range res.Results[0].Rows {
-		if len(row) != check.ScheduleStatsColumns || row[0].String == nil {
+		if len(row) != workload.ScheduleStatsColumns || row[0].String == nil {
 			continue
 		}
 		st := scheduleStat{
 			paused: row[1].String != nil && *row[1].String == check.StatePaused,
 			waits:  row[4].String != nil && *row[4].String == "BUFFER_FULL",
 		}
-		if t, ok := check.ValueTime(row[3]); ok {
+		if t, ok := workload.ValueTime(row[3]); ok {
 			st.hasNext, st.next = true, t
 		}
-		st.last, _ = check.ValueTime(row[5])
+		st.last, _ = workload.ValueTime(row[5])
 		if row[6].Uint64 != nil {
 			st.skipped = *row[6].Uint64
 		}
@@ -368,19 +369,19 @@ func (d *scheduleDrive) settle(ctx context.Context) (map[string]scheduleStat, er
 // commits in order with them. A PAUSE goes right after the move of the
 // clock before it, so that it counts the time that passed.
 func (d *scheduleDrive) control(ctx context.Context, action, name string) error {
-	if action == check.ActionResume {
+	if action == workload.ActionResume {
 		if err := d.sendAll(ctx, d.globalMarkerOp()); err != nil {
 			return err
 		}
 	}
-	r, err := sendControl(ctx, d.client.db, d.s.rec, d.s.worker, 0, action, check.KindSchedule, name)
+	r, err := sendControl(ctx, d.client.db, d.s.rec, d.s.worker, 0, action, workload.KindSchedule, name)
 	if err != nil {
 		return err
 	}
 	if r.Outcome == history.OK {
-		d.paused[name] = action == check.ActionPause
+		d.paused[name] = action == workload.ActionPause
 	}
-	if action == check.ActionPause {
+	if action == workload.ActionPause {
 		return d.sendAll(ctx, d.globalMarkerOp())
 	}
 	return nil
@@ -388,8 +389,8 @@ func (d *scheduleDrive) control(ctx context.Context, action, name string) error 
 
 // globalMarkerOp returns a batch without a tenant that inserts its marker
 // into a global table.
-func (d *scheduleDrive) globalMarkerOp() txOp {
-	return txOp{method: history.MethodExecuteTx, steps: d.p.marked(nil)}
+func (d *scheduleDrive) globalMarkerOp() workload.TxOp {
+	return workload.TxOp{Method: history.MethodExecuteTx, Steps: d.p.Marked(nil)}
 }
 
 // triggerStep returns TRIGGER SCHEDULE name, with AT at when at is not
@@ -404,9 +405,9 @@ func triggerStep(name string, at time.Time) history.Step {
 // triggerOp returns a batch without a tenant that triggers name, emits an
 // event to the global Queue ev_gq, and inserts its marker into a global
 // table.
-func (d *scheduleDrive) triggerOp(name string, at time.Time) txOp {
-	op := d.p.eventsOf("", check.GqueueName, check.CwJobType, 1, 8, "")
-	op.steps = append([]history.Step{triggerStep(name, at)}, op.steps...)
+func (d *scheduleDrive) triggerOp(name string, at time.Time) workload.TxOp {
+	op := d.p.EventsOf("", workload.GqueueName, workload.CwJobType, 1, 8, "")
+	op.Steps = append([]history.Step{triggerStep(name, at)}, op.Steps...)
 	return op
 }
 
@@ -511,7 +512,7 @@ func (d *scheduleDrive) prologue(ctx context.Context) error {
 		return err
 	}
 	// A REDRIVE and a manual tick wait while the next time fires.
-	if err := d.sendAll(ctx, txOp{method: history.MethodExecuteTx, steps: d.p.marked([]history.Step{{SQL: "REDRIVE FROM dead_letters(" + schedRun + ")"}})}, d.triggerOp(schedRun, time.Time{})); err != nil {
+	if err := d.sendAll(ctx, workload.TxOp{Method: history.MethodExecuteTx, Steps: d.p.Marked([]history.Step{{SQL: "REDRIVE FROM dead_letters(" + schedRun + ")"}})}, d.triggerOp(schedRun, time.Time{})); err != nil {
 		return err
 	}
 	if _, err := d.take(ctx, schedRun, 1, settleWith(history.SettleAck)); err != nil {
@@ -539,7 +540,7 @@ func (d *scheduleDrive) prologue(ctx context.Context) error {
 	if err := d.move(time.Minute); err != nil {
 		return err
 	}
-	if err := d.control(ctx, check.ActionPause, schedRun); err != nil {
+	if err := d.control(ctx, workload.ActionPause, schedRun); err != nil {
 		return err
 	}
 	d.s.scenes[check.SceneSchedulePauseRace]++
@@ -552,7 +553,7 @@ func (d *scheduleDrive) prologue(ctx context.Context) error {
 	if err := d.drain(ctx, schedRun); err != nil {
 		return err
 	}
-	if err := d.control(ctx, check.ActionResume, schedRun); err != nil {
+	if err := d.control(ctx, workload.ActionResume, schedRun); err != nil {
 		return err
 	}
 	if err := d.advance(ctx, time.Minute); err != nil {
@@ -565,7 +566,7 @@ func (d *scheduleDrive) prologue(ctx context.Context) error {
 // 'BUFFER_FULL', as the comment of the runs of the Schedules says, and
 // drops it.
 func (d *scheduleDrive) bufferFull(ctx context.Context) error {
-	if err := d.sendAll(ctx, d.p.ddlOp([]history.Step{{SQL: scheduleCreates[schedFull]}})); err != nil {
+	if err := d.sendAll(ctx, d.p.DDLOp([]history.Step{{SQL: scheduleCreates[schedFull]}})); err != nil {
 		return err
 	}
 	for range fullTicks / fillBatch {
@@ -573,7 +574,7 @@ func (d *scheduleDrive) bufferFull(ctx context.Context) error {
 		for k := range steps {
 			steps[k] = triggerStep(schedFull, time.Time{})
 		}
-		if err := d.sendAll(ctx, txOp{method: history.MethodExecuteTx, steps: d.p.marked(steps)}); err != nil {
+		if err := d.sendAll(ctx, workload.TxOp{Method: history.MethodExecuteTx, Steps: d.p.Marked(steps)}); err != nil {
 			return err
 		}
 	}
@@ -586,10 +587,10 @@ func (d *scheduleDrive) bufferFull(ctx context.Context) error {
 	if err := d.advance(ctx, 2*time.Minute); err != nil {
 		return err
 	}
-	if err := d.control(ctx, check.ActionPause, schedFull); err != nil {
+	if err := d.control(ctx, workload.ActionPause, schedFull); err != nil {
 		return err
 	}
-	if err := d.control(ctx, check.ActionResume, schedFull); err != nil {
+	if err := d.control(ctx, workload.ActionResume, schedFull); err != nil {
 		return err
 	}
 	if err := d.advance(ctx, 2*time.Minute); err != nil {
@@ -601,7 +602,7 @@ func (d *scheduleDrive) bufferFull(ctx context.Context) error {
 	if err := d.fired(ctx, schedFull); err != nil {
 		return err
 	}
-	return d.sendAll(ctx, d.p.ddlOp([]history.Step{{SQL: "DROP SCHEDULE " + schedFull}}))
+	return d.sendAll(ctx, d.p.DDLOp([]history.Step{{SQL: "DROP SCHEDULE " + schedFull}}))
 }
 
 // room takes ticks of name one at a time, each with an ACK, until an ACK
@@ -707,25 +708,25 @@ func (d *scheduleDrive) step(ctx context.Context) error {
 		return d.sendAll(ctx, d.triggerOp(name, at))
 	case k < 35:
 		op := d.triggerOp(name, time.Time{})
-		op.method, op.rollback = history.MethodTransaction, d.rng.IntN(3) == 0
+		op.Method, op.Rollback = history.MethodTransaction, d.rng.IntN(3) == 0
 		return d.sendAll(ctx, op)
 	case k < 60:
 		_, err := d.take(ctx, name, 1+d.rng.IntN(2), d.randomSettle)
 		return err
 	case k < 70:
-		action := check.ActionPause
+		action := workload.ActionPause
 		if d.paused[name] {
-			action = check.ActionResume
+			action = workload.ActionResume
 		}
 		return d.control(ctx, action, name)
 	case k < 75:
-		return d.sendAll(ctx, d.p.ddlOp([]history.Step{{SQL: "ALTER SCHEDULE " + schedAlt + " SET (" + scheduleAltRules[d.rng.IntN(len(scheduleAltRules))] + ")"}}))
+		return d.sendAll(ctx, d.p.DDLOp([]history.Step{{SQL: "ALTER SCHEDULE " + schedAlt + " SET (" + scheduleAltRules[d.rng.IntN(len(scheduleAltRules))] + ")"}}))
 	case k < 80:
-		return d.sendAll(ctx, txOp{method: history.MethodExecuteTx, steps: d.p.marked([]history.Step{{SQL: "REDRIVE FROM dead_letters(" + schedRun + ")"}})})
+		return d.sendAll(ctx, workload.TxOp{Method: history.MethodExecuteTx, Steps: d.p.Marked([]history.Step{{SQL: "REDRIVE FROM dead_letters(" + schedRun + ")"}})})
 	case k < 83:
-		return d.sendAll(ctx, txOp{method: history.MethodExecuteTx, steps: d.p.marked([]history.Step{{SQL: "DELETE FROM dead_letters(" + schedRun + ")"}})})
+		return d.sendAll(ctx, workload.TxOp{Method: history.MethodExecuteTx, Steps: d.p.Marked([]history.Step{{SQL: "DELETE FROM dead_letters(" + schedRun + ")"}})})
 	default:
-		return d.sendAll(ctx, []txOp{scheduleStatsOp(), scheduleDefsOp(), unsettledTicksOp(name), deadTicksOp(name)}[d.rng.IntN(4)])
+		return d.sendAll(ctx, []workload.TxOp{scheduleStatsOp(), scheduleDefsOp(), unsettledTicksOp(name), deadTicksOp(name)}[d.rng.IntN(4)])
 	}
 }
 
@@ -767,7 +768,7 @@ func (d *scheduleDrive) randomSettle(cw *consumerWorker, msg *osmiav1.DeliveredM
 
 // ScheduleRefusalSceneNames are the refusals of the Schedules.
 var ScheduleRefusalSceneNames = []string{
-	check.RefusalScheduleEmit, check.RefusalScheduleCancel, check.RefusalScheduleRead, check.RefusalScheduleTriggerTenant, check.RefusalScheduleTriggerNull,
+	workload.RefusalScheduleEmit, workload.RefusalScheduleCancel, workload.RefusalScheduleRead, workload.RefusalScheduleTriggerTenant, workload.RefusalScheduleTriggerNull,
 }
 
 // refusals sends the requests that a Schedule does not take, each once.
@@ -779,16 +780,16 @@ func (d *scheduleDrive) refusals(ctx context.Context) error {
 		st       history.Step
 		want     string
 	}{
-		{check.RefusalScheduleEmit, "", history.Step{SQL: "EMIT INTO " + schedRun}, invalid},
-		{check.RefusalScheduleCancel, "", history.Step{SQL: "CANCEL ON " + schedRun + " NAMED 'n'"}, invalid},
-		{check.RefusalScheduleTriggerTenant, check.FirstTenant, history.Step{SQL: "TRIGGER SCHEDULE " + schedRun}, invalid},
-		{check.RefusalScheduleTriggerNull, "", history.Step{SQL: "TRIGGER SCHEDULE " + schedRun + " AT $p1", Params: []history.Value{history.NullValue()}}, value},
+		{workload.RefusalScheduleEmit, "", history.Step{SQL: "EMIT INTO " + schedRun}, invalid},
+		{workload.RefusalScheduleCancel, "", history.Step{SQL: "CANCEL ON " + schedRun + " NAMED 'n'"}, invalid},
+		{workload.RefusalScheduleTriggerTenant, workload.FirstTenant, history.Step{SQL: "TRIGGER SCHEDULE " + schedRun}, invalid},
+		{workload.RefusalScheduleTriggerNull, "", history.Step{SQL: "TRIGGER SCHEDULE " + schedRun + " AT $p1", Params: []history.Value{history.NullValue()}}, value},
 	} {
 		if _, err := cw.refuseBatch(ctx, r.step, r.tn, r.st, r.want, "", ""); err != nil {
 			return err
 		}
 	}
-	_, err := cw.refuseQuery(ctx, check.RefusalScheduleRead, "", "SELECT * FROM "+schedRun, "", "")
+	_, err := cw.refuseQuery(ctx, workload.RefusalScheduleRead, "", "SELECT * FROM "+schedRun, "", "")
 	return err
 }
 
@@ -796,7 +797,7 @@ func (d *scheduleDrive) refusals(ctx context.Context) error {
 func (d *scheduleDrive) resumeAll(ctx context.Context) error {
 	for _, name := range []string{schedRun, schedAlt} {
 		if d.paused[name] {
-			if err := d.control(ctx, check.ActionResume, name); err != nil {
+			if err := d.control(ctx, workload.ActionResume, name); err != nil {
 				return err
 			}
 		}

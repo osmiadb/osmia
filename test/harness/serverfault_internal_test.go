@@ -9,8 +9,10 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"connectrpc.com/connect/v2"
 )
@@ -27,7 +29,7 @@ func TestOutcomeOfAnErrorThatTheClientMadeIsUnknown(t *testing.T) {
 		code string
 	}{
 		{connect.NewError(connect.CodeInternal, "protocol error: incomplete envelope: unexpected EOF"), ""},
-		{connect.NewError(connect.CodeInternal, "a defect").WithRemote(), check.CodeInternal},
+		{connect.NewError(connect.CodeInternal, "a defect").WithRemote(), workload.CodeInternal},
 	} {
 		o, code, reason, err := outcomeOf(tc.err)
 		if err != nil || o != history.Unknown || code != tc.code || reason != "" {
@@ -128,8 +130,8 @@ func fillers(t *testing.T, res *Result) int {
 	}
 	n := 0
 	for _, op := range ops {
-		if slices.ContainsFunc(op.Request.Steps, func(s history.Step) bool {
-			return len(s.Params) == 1 && s.Params[0].Int64 != nil && *s.Params[0].Int64 >= fillerMarkers
+		if slices.ContainsFunc(op.Request.Steps(), func(s history.Step) bool {
+			return len(s.Params) == 1 && s.Params[0].Int64 != nil && *s.Params[0].Int64 >= workload.FillerMarkers
 		}) {
 			n++
 		}
@@ -331,24 +333,24 @@ func TestTheServerAnsweredEveryRequestOfALifeOnlyWhenNoOutcomeIsUnknown(t *testi
 	if !answered(h, 2) {
 		t.Error("a life whose requests all succeeded has a request without an answer")
 	}
-	failed := &history.Request{Method: history.MethodQuery, Life: 2, Steps: []history.Step{{SQL: "SELECT * FROM d0"}}}
+	failed := history.Request{Life: 2, Body: history.QueryRequest{Step: history.Step{SQL: "SELECT * FROM d0"}}}
 	h = append(h,
-		history.Event{Index: len(h), Op: 2, Type: history.TypeInvoke, Request: failed},
-		history.Event{Index: len(h) + 1, Op: 2, Type: string(history.Fail), Code: "not_found", Reason: "OBJECT_NOT_FOUND"},
+		history.Event{Index: len(h), Op: 2, Kind: history.InvokeRequestEvent{Request: failed}},
+		history.Event{Index: len(h) + 1, Op: 2, Kind: history.EndRequestEvent{Outcome: history.Fail, Code: opt.Some("not_found"), Reason: opt.Some("OBJECT_NOT_FOUND")}},
 	)
 	if !answered(h, 2) {
 		t.Error("a request that failed with an answer of the server has no answer")
 	}
-	refused := &history.Request{Method: history.MethodQuery, Life: 3, Steps: []history.Step{{SQL: "SELECT k FROM ex ORDER BY k"}}}
+	refused := history.Request{Life: 3, Body: history.QueryRequest{Step: history.Step{SQL: "SELECT k FROM ex ORDER BY k"}}}
 	h3 := append(slices.Clone(h),
-		history.Event{Index: len(h), Op: 3, Type: history.TypeInvoke, Request: refused},
-		history.Event{Index: len(h) + 1, Op: 3, Type: string(history.Fail), Code: "unavailable", Reason: "LEADER_UNAVAILABLE"},
+		history.Event{Index: len(h), Op: 3, Kind: history.InvokeRequestEvent{Request: refused}},
+		history.Event{Index: len(h) + 1, Op: 3, Kind: history.EndRequestEvent{Outcome: history.Fail, Code: opt.Some("unavailable"), Reason: opt.Some("LEADER_UNAVAILABLE")}},
 	)
 	if answered(h3, 3) {
 		t.Error("a request that a stopping server refused with LEADER_UNAVAILABLE has an answer of a server that serves")
 	}
-	cut := &history.Request{Method: history.MethodQuery, Life: 2, Steps: []history.Step{{SQL: "SELECT k FROM ex ORDER BY k"}}}
-	h = append(h, history.Event{Index: len(h), Op: 3, Type: history.TypeInvoke, Request: cut})
+	cut := history.Request{Life: 2, Body: history.QueryRequest{Step: history.Step{SQL: "SELECT k FROM ex ORDER BY k"}}}
+	h = append(h, history.Event{Index: len(h), Op: 3, Kind: history.InvokeRequestEvent{Request: cut}})
 	if answered(h, 2) {
 		t.Error("a request without an end has an answer")
 	}

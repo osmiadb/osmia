@@ -5,8 +5,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -20,7 +22,15 @@ import (
 // and a key of two tenants that the server answered.
 func TestCountKeyScenes(t *testing.T) {
 	send := func(w, invoked, ended int, method, tn string, o history.Outcome) history.Op {
-		return history.Op{Worker: w, Invoked: invoked, Ended: ended, Outcome: o, Request: &history.Request{Method: method, Tenant: tn, Key: "k"}}
+		var tnOpt opt.Val[string]
+		if tn != "" {
+			tnOpt = opt.Some(tn)
+		}
+		var body history.RequestBody = history.ExecuteTxRequest{Key: opt.Some("k")}
+		if method == history.MethodTransaction {
+			body = history.TransactionRequest{Key: opt.Some("k")}
+		}
+		return history.Op{Worker: w, Invoked: invoked, Ended: ended, Outcome: o, Request: &history.Request{Tenant: tnOpt, Body: body}}
 	}
 	for _, tc := range []struct {
 		name string
@@ -81,7 +91,7 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 
 	t.Run("M=0 unmarked Transaction replay is TX-6", func(t *testing.T) {
 		ops := []history.Op{
-			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Method: history.MethodTransaction, Key: "k0"}, Response: &history.Response{Replayed: true}},
+			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Body: history.TransactionRequest{Key: opt.Some("k0")}}, Response: &history.Response{Replayed: true}},
 		}
 		c := makeSyntheticChecker(ops, map[int][]logentry.LSN{}, map[logentry.LSN]int{}, nil, map[logentry.LSN]time.Time{}, nil)
 		if err := c.groupKeys(); err != nil {
@@ -96,9 +106,9 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 	t.Run("M=1 dead-zone replay before first commit is TX-6", func(t *testing.T) {
 		ops := []history.Op{
 			// op 0: replay ends BEFORE op 1 even starts!
-			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Key: "k1"}, Response: &history.Response{Replayed: true, Results: []history.StepResult{{Count: 1}}}},
+			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("k1")}}, Response: &history.Response{Replayed: true, Results: []history.StepResult{{Count: 1}}}},
 			// op 1: commits key k1 at LSN 10
-			{Worker: 1, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Key: "k1"}, Response: &history.Response{Results: []history.StepResult{{Count: 1}}}},
+			{Worker: 1, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("k1")}}, Response: &history.Response{Results: []history.StepResult{{Count: 1}}}},
 		}
 		c := makeSyntheticChecker(ops,
 			map[int][]logentry.LSN{0: {10}, 1: {10}},
@@ -134,8 +144,8 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 			{"a result without CommitTx.steps", 0, []history.StepResult{marker}, true},
 		} {
 			ops := []history.Op{
-				{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Method: history.MethodTransaction, Key: "ktx", CommitSteps: tc.commitSteps, Steps: []history.Step{{SQL: "SELECT k FROM t0"}, MarkerStep(1)}}, Response: &history.Response{Results: []history.StepResult{read, marker}}},
-				{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Method: history.MethodTransaction, Key: "ktx"}, Response: &history.Response{Replayed: true, Results: tc.replay}},
+				{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Body: history.TransactionRequest{Key: opt.Some("ktx"), CommitSteps: tc.commitSteps, Steps: []history.Step{{SQL: "SELECT k FROM t0"}, workload.MarkerStep(1)}}}, Response: &history.Response{Results: []history.StepResult{read, marker}}},
+				{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Body: history.TransactionRequest{Key: opt.Some("ktx")}}, Response: &history.Response{Replayed: true, Results: tc.replay}},
 			}
 			c := makeSyntheticChecker(ops,
 				map[int][]logentry.LSN{0: {10}, 1: {10}},
@@ -158,8 +168,8 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 
 	t.Run("M=1 tampered Transaction Emits on replay is TX-6", func(t *testing.T) {
 		ops := []history.Op{
-			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Method: history.MethodTransaction, Key: "ktx", Steps: []history.Step{MarkerStep(1)}}, Response: &history.Response{Emits: []history.EmitResult{{EventID: id1, Seq: 1, Receipt: "r1"}}}},
-			{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Method: history.MethodTransaction, Key: "ktx"}, Response: &history.Response{Replayed: true, Emits: []history.EmitResult{{EventID: id2, Seq: 1, Receipt: "r1"}}}},
+			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Body: history.TransactionRequest{Key: opt.Some("ktx"), Steps: []history.Step{workload.MarkerStep(1)}}}, Response: &history.Response{Emits: []history.EmitResult{{EventID: id1, Seq: 1, Receipt: "r1"}}}},
+			{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Body: history.TransactionRequest{Key: opt.Some("ktx")}}, Response: &history.Response{Replayed: true, Emits: []history.EmitResult{{EventID: id2, Seq: 1, Receipt: "r1"}}}},
 		}
 		c := makeSyntheticChecker(ops,
 			map[int][]logentry.LSN{0: {10}, 1: {10}},
@@ -182,13 +192,13 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		build := func(replayRes *history.Response, deadZone bool) *TxChecker {
 			ops := []history.Op{
 				// op 0: Epoch 1 commit (m=1, TTL=1s) at LSN 10, t=0s
-				{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Key: "k2", TTLSeconds: 1, Steps: []history.Step{MarkerStep(1)}}, Response: &history.Response{Results: []history.StepResult{{Count: 1}}, Emits: []history.EmitResult{{EventID: id1, Seq: 1}}}},
+				{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("k2"), TTLSeconds: opt.Some[int64](1), Steps: []history.Step{workload.MarkerStep(1)}}}, Response: &history.Response{Results: []history.StepResult{{Count: 1}}, Emits: []history.EmitResult{{EventID: id1, Seq: 1}}}},
 				// op 1: TTL probe at LSN 11, t=2s
-				{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Steps: []history.Step{MarkerStep(99)}}, Response: &history.Response{}},
+				{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{workload.MarkerStep(99)}}}, Response: &history.Response{}},
 				// op 2: Epoch 2 commit (m=2, TTL=7200s) at LSN 12, t=2.1s
-				{Worker: 0, Invoked: 6, Ended: 7, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Key: "k2", TTLSeconds: LongTTLSeconds, Steps: []history.Step{MarkerStep(2)}}, Response: &history.Response{Results: []history.StepResult{{Count: 2}}, Emits: []history.EmitResult{{EventID: id2, Seq: 2}}}},
+				{Worker: 0, Invoked: 6, Ended: 7, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("k2"), TTLSeconds: opt.Some[int64](workload.LongTTLSeconds), Steps: []history.Step{workload.MarkerStep(2)}}}, Response: &history.Response{Results: []history.StepResult{{Count: 2}}, Emits: []history.EmitResult{{EventID: id2, Seq: 2}}}},
 				// op 3: Epoch 2 duplicate replay
-				{Worker: 0, Invoked: 8, Ended: 9, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Key: "k2", TTLSeconds: LongTTLSeconds, Steps: []history.Step{MarkerStep(2)}}, Response: replayRes},
+				{Worker: 0, Invoked: 8, Ended: 9, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("k2"), TTLSeconds: opt.Some[int64](workload.LongTTLSeconds), Steps: []history.Step{workload.MarkerStep(2)}}}, Response: replayRes},
 			}
 			commits := map[int][]logentry.LSN{0: {10}, 1: {11}, 2: {12}, 3: {12}}
 			if deadZone {
@@ -233,8 +243,8 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 
 		// Early Epoch-2 commit before Epoch-1 TTL expiry is caught as TX-6.
 		opsEarly := []history.Op{
-			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Key: "k2e", TTLSeconds: LongTTLSeconds, Steps: []history.Step{MarkerStep(1)}}, Response: &history.Response{}},
-			{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Key: "k2e", TTLSeconds: LongTTLSeconds, Steps: []history.Step{MarkerStep(2)}}, Response: &history.Response{}},
+			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("k2e"), TTLSeconds: opt.Some[int64](workload.LongTTLSeconds), Steps: []history.Step{workload.MarkerStep(1)}}}, Response: &history.Response{}},
+			{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("k2e"), TTLSeconds: opt.Some[int64](workload.LongTTLSeconds), Steps: []history.Step{workload.MarkerStep(2)}}}, Response: &history.Response{}},
 		}
 		cEarly := makeSyntheticChecker(opsEarly,
 			map[int][]logentry.LSN{0: {10}, 1: {11}},
@@ -256,10 +266,10 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 	t.Run("M=2 PURGE TENANT-separated dead-zone replay and stale replay are TX-6", func(t *testing.T) {
 		runPurged := func(deadZone, stale bool) []history.Violation {
 			ops := []history.Op{
-				{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "t1", Key: "kp", Steps: []history.Step{MarkerStepIn("t1", 1)}}, Response: &history.Response{Results: []history.StepResult{{Count: 1}}}},
-				{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "t1", Steps: []history.Step{{SQL: "PURGE TENANT"}, MarkerStepIn("t1", 2)}}, Response: &history.Response{}},
-				{Worker: 0, Invoked: 6, Ended: 7, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "t1", Key: "kp", Steps: []history.Step{MarkerStepIn("t1", 1)}}, Response: &history.Response{Results: []history.StepResult{{Count: 2}}}},
-				{Worker: 0, Invoked: 8, Ended: 9, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "t1", Key: "kp", Steps: []history.Step{MarkerStepIn("t1", 1)}}, Response: &history.Response{Replayed: true, Results: []history.StepResult{{Count: 2}}}},
+				{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("t1"), Body: history.ExecuteTxRequest{Key: opt.Some("kp"), Steps: []history.Step{workload.MarkerStepIn("t1", 1)}}}, Response: &history.Response{Results: []history.StepResult{{Count: 1}}}},
+				{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("t1"), Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "PURGE TENANT"}, workload.MarkerStepIn("t1", 2)}}}, Response: &history.Response{}},
+				{Worker: 0, Invoked: 6, Ended: 7, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("t1"), Body: history.ExecuteTxRequest{Key: opt.Some("kp"), Steps: []history.Step{workload.MarkerStepIn("t1", 1)}}}, Response: &history.Response{Results: []history.StepResult{{Count: 2}}}},
+				{Worker: 0, Invoked: 8, Ended: 9, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("t1"), Body: history.ExecuteTxRequest{Key: opt.Some("kp"), Steps: []history.Step{workload.MarkerStepIn("t1", 1)}}}, Response: &history.Response{Replayed: true, Results: []history.StepResult{{Count: 2}}}},
 			}
 			if deadZone {
 				ops[3].Invoked, ops[3].Ended = 4, 5
@@ -304,10 +314,10 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		// Op 1 commits on shardB at t=10s (skewed ahead of shardA!) before Op 2 starts.
 		// Op 2 replays Op 0 on shardA, followed by Op 3 committing on shardA at t=0.5s (still within shardA's TTL!).
 		ops := []history.Op{
-			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "tenant-0", Key: "kskew", TTLSeconds: 1}, Response: &history.Response{Results: []history.StepResult{{Count: 1}}}},
-			{Worker: 1, Invoked: 1, Ended: 2, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx}, Response: &history.Response{}},
-			{Worker: 0, Invoked: 3, Ended: 4, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "tenant-0", Key: "kskew", TTLSeconds: 1}, Response: &history.Response{Replayed: true, Results: []history.StepResult{{Count: 1}}}},
-			{Worker: 0, Invoked: 5, Ended: 6, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "tenant-0"}, Response: &history.Response{}},
+			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("tenant-0"), Body: history.ExecuteTxRequest{Key: opt.Some("kskew"), TTLSeconds: opt.Some[int64](1)}}, Response: &history.Response{Results: []history.StepResult{{Count: 1}}}},
+			{Worker: 1, Invoked: 1, Ended: 2, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Response: &history.Response{}},
+			{Worker: 0, Invoked: 3, Ended: 4, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("tenant-0"), Body: history.ExecuteTxRequest{Key: opt.Some("kskew"), TTLSeconds: opt.Some[int64](1)}}, Response: &history.Response{Replayed: true, Results: []history.StepResult{{Count: 1}}}},
+			{Worker: 0, Invoked: 5, Ended: 6, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("tenant-0"), Body: history.ExecuteTxRequest{}}, Response: &history.Response{}},
 		}
 		shardOf := map[logentry.LSN]ids.ShardID{10: shardA, 11: shardB, 12: shardA}
 		times := map[logentry.LSN]time.Time{
@@ -337,7 +347,7 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		// Conversely, if Op 2 ran again on shardA after shardA expired (t=2s),
 		// a lagging shardB commit (t=0.2s) after Op 2 must NOT falsely trigger TX-6.
 		opsLag := slices.Clone(ops)
-		opsLag[2] = history.Op{Worker: 0, Invoked: 3, Ended: 4, Outcome: history.Fail, Reason: reasons.UniqueViolation.Reason(), Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "tenant-0", Key: "kskew", TTLSeconds: 1}}
+		opsLag[2] = history.Op{Worker: 0, Invoked: 3, Ended: 4, Outcome: history.Fail, Reason: reasons.UniqueViolation.Reason(), Request: &history.Request{Tenant: opt.Some("tenant-0"), Body: history.ExecuteTxRequest{Key: opt.Some("kskew"), TTLSeconds: opt.Some[int64](1)}}}
 		// Op 1 commits on shardA at t=2s (advancing shardA past expiry!), Op 3 commits on shardB at t=0.2s (lagging!).
 		cLag := makeSyntheticChecker(opsLag,
 			map[int][]logentry.LSN{0: {10}, 1: {11}, 2: {10}, 3: {12}},
@@ -360,13 +370,13 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		runProbe := func(outcome history.Outcome, reason string, replayedResp bool, probeCommitted bool) (*TxChecker, []history.Violation) {
 			probe := history.Op{
 				Worker: 0, Invoked: 2, Ended: 3, Outcome: outcome, Reason: reason,
-				Request: &history.Request{Method: history.MethodExecuteTx, Key: "kr", KeyReuseProbe: true},
+				Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("kr"), KeyReuseProbe: true}},
 			}
 			if replayedResp {
 				probe.Response = &history.Response{Replayed: true}
 			}
 			ops := []history.Op{
-				{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Key: "kr"}, Response: &history.Response{Results: []history.StepResult{{Count: 1}}}},
+				{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("kr")}}, Response: &history.Response{Results: []history.StepResult{{Count: 1}}}},
 				probe,
 			}
 			commits := map[int][]logentry.LSN{0: {10}}
@@ -408,9 +418,9 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		// Resent fresh-marker KeyReuseProbe whose base tx never committed: sends()
 		// attributes the commit to both resends and picks the OK resend in byMarker.
 		opsCut := []history.Op{
-			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.Fail, Cut: true, Request: &history.Request{Method: history.MethodTransaction, Key: "krcut", Steps: []history.Step{MarkerStep(1)}}},
-			{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.Unknown, Cut: true, Request: &history.Request{Method: history.MethodExecuteTx, Key: "krcut", KeyReuseProbe: true, Steps: []history.Step{MarkerStep(2)}}},
-			{Worker: 0, Invoked: 4, Ended: 5, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Key: "krcut", KeyReuseProbe: true, Steps: []history.Step{MarkerStep(2)}}, Response: &history.Response{Results: []history.StepResult{{Count: 1}}}},
+			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.Fail, Cut: true, Request: &history.Request{Body: history.TransactionRequest{Key: opt.Some("krcut"), Steps: []history.Step{workload.MarkerStep(1)}}}},
+			{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.Unknown, Cut: true, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("krcut"), KeyReuseProbe: true, Steps: []history.Step{workload.MarkerStep(2)}}}},
+			{Worker: 0, Invoked: 4, Ended: 5, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("krcut"), KeyReuseProbe: true, Steps: []history.Step{workload.MarkerStep(2)}}}, Response: &history.Response{Results: []history.StepResult{{Count: 1}}}},
 		}
 		cCut := makeSyntheticChecker(opsCut, map[int][]logentry.LSN{}, nil, []logentry.LSN{10}, map[logentry.LSN]time.Time{10: base}, nil)
 		if err := cCut.readRequests(); err != nil {
@@ -428,11 +438,11 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		// after CommitTx. The resend gets the first response of the probe
 		// replayed at BeginTx, and sends no marker. It takes the marker of
 		// the first send, so the commit is its own, and no violation.
-		fp0, fp1 := FingerprintFor("krfp", 0), FingerprintFor("krfp", 1)
+		fp0, fp1 := workload.FingerprintFor("krfp", 0), workload.FingerprintFor("krfp", 1)
 		opsFp := []history.Op{
-			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.Fail, Reason: reasons.TxConflict.Reason(), Request: &history.Request{Method: history.MethodTransaction, Tenant: "t1", Key: "krfp", TTLSeconds: LongTTLSeconds, Fingerprint: fp0, Steps: []history.Step{MarkerStepIn("t1", 1)}}},
-			{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.Unknown, Cut: true, Request: &history.Request{Method: history.MethodTransaction, Tenant: "t1", Key: "krfp", TTLSeconds: LongTTLSeconds, Fingerprint: fp1, FailsWith: reasons.IdempotencyKeyReused.Reason(), Steps: []history.Step{MarkerStepIn("t1", 2)}}},
-			{Worker: 0, Invoked: 4, Ended: 5, Outcome: history.OK, Request: &history.Request{Method: history.MethodTransaction, Tenant: "t1", Key: "krfp", TTLSeconds: LongTTLSeconds, Fingerprint: fp1, FailsWith: reasons.IdempotencyKeyReused.Reason()}, Response: &history.Response{Replayed: true}},
+			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.Fail, Reason: reasons.TxConflict.Reason(), Request: &history.Request{Tenant: opt.Some("t1"), Body: history.TransactionRequest{Key: opt.Some("krfp"), TTLSeconds: opt.Some[int64](workload.LongTTLSeconds), Fingerprint: opt.Some(fp0), Steps: []history.Step{workload.MarkerStepIn("t1", 1)}}}},
+			{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.Unknown, Cut: true, Request: &history.Request{Tenant: opt.Some("t1"), FailsWith: opt.Some(reasons.IdempotencyKeyReused.Reason()), Body: history.TransactionRequest{Key: opt.Some("krfp"), TTLSeconds: opt.Some[int64](workload.LongTTLSeconds), Fingerprint: opt.Some(fp1), Steps: []history.Step{workload.MarkerStepIn("t1", 2)}}}},
+			{Worker: 0, Invoked: 4, Ended: 5, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("t1"), FailsWith: opt.Some(reasons.IdempotencyKeyReused.Reason()), Body: history.TransactionRequest{Key: opt.Some("krfp"), TTLSeconds: opt.Some[int64](workload.LongTTLSeconds), Fingerprint: opt.Some(fp1)}}, Response: &history.Response{Replayed: true}},
 		}
 		cFp := makeSyntheticChecker(opsFp, map[int][]logentry.LSN{1: {10}}, map[logentry.LSN]int{10: 1}, []logentry.LSN{10}, map[logentry.LSN]time.Time{10: base}, nil)
 		if err := cFp.readRequests(); err != nil {
@@ -452,9 +462,9 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		// Fresh-marker Epoch-2 op arriving before Epoch-1 expires (e.g. backward
 		// clock jump) legitimately receives IDEMPOTENCY_KEY_REUSED with zero violations.
 		opsBack := []history.Op{
-			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Key: "kback", TTLSeconds: 1, Steps: []history.Step{MarkerStep(1)}}, Response: &history.Response{Results: []history.StepResult{{Count: 1}}}},
-			{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.Fail, Reason: reasons.IdempotencyKeyReused.Reason(), Request: &history.Request{Method: history.MethodExecuteTx, Key: "kback", TTLSeconds: LongTTLSeconds, Steps: []history.Step{MarkerStep(2)}}},
-			{Worker: 0, Invoked: 4, Ended: 5, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Steps: []history.Step{MarkerStep(3)}}, Response: &history.Response{}},
+			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("kback"), TTLSeconds: opt.Some[int64](1), Steps: []history.Step{workload.MarkerStep(1)}}}, Response: &history.Response{Results: []history.StepResult{{Count: 1}}}},
+			{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.Fail, Reason: reasons.IdempotencyKeyReused.Reason(), Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("kback"), TTLSeconds: opt.Some[int64](workload.LongTTLSeconds), Steps: []history.Step{workload.MarkerStep(2)}}}},
+			{Worker: 0, Invoked: 4, Ended: 5, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{workload.MarkerStep(3)}}}, Response: &history.Response{}},
 		}
 		cBack := makeSyntheticChecker(opsBack,
 			map[int][]logentry.LSN{0: {10}, 2: {11}},
@@ -477,16 +487,16 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		var ev1ID, ev2ID [16]byte
 		ev1ID[6], ev1ID[8], ev1ID[15] = 0x70, 0x80, 1
 		ev2ID[6], ev2ID[8], ev2ID[15] = 0x70, 0x80, 2
-		emitMut := []history.Emit{{Stream: KeepStream, Type: "e", Payload: []byte("m2p")}}
+		emitMut := []history.Emit{{Stream: workload.KeepStream, Type: "e", Payload: []byte("m2p")}}
 		runEmitCheck := func(tamperSeq bool) []history.Violation {
 			e2Seq := uint64(2)
 			if tamperSeq {
 				e2Seq = 99
 			}
 			ops := []history.Op{
-				{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "t1", Key: "ke", Steps: []history.Step{MarkerStepIn("t1", 1)}, Emits: emitMut}, Response: &history.Response{Emits: []history.EmitResult{{EventID: EventIDText(ev1ID), Seq: 1}}}},
-				{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "t1", Steps: []history.Step{{SQL: "PURGE TENANT"}, MarkerStepIn("t1", 2)}}, Response: &history.Response{}},
-				{Worker: 0, Invoked: 4, Ended: 5, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "t1", Key: "ke", Steps: []history.Step{MarkerStepIn("t1", 1)}, Emits: emitMut}, Response: &history.Response{Emits: []history.EmitResult{{EventID: EventIDText(ev2ID), Seq: e2Seq}}}},
+				{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("t1"), Body: history.ExecuteTxRequest{Key: opt.Some("ke"), Steps: []history.Step{workload.MarkerStepIn("t1", 1)}, Emits: emitMut}}, Response: &history.Response{Emits: []history.EmitResult{{EventID: EventIDText(ev1ID), Seq: 1}}}},
+				{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("t1"), Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "PURGE TENANT"}, workload.MarkerStepIn("t1", 2)}}}, Response: &history.Response{}},
+				{Worker: 0, Invoked: 4, Ended: 5, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("t1"), Body: history.ExecuteTxRequest{Key: opt.Some("ke"), Steps: []history.Step{workload.MarkerStepIn("t1", 1)}, Emits: emitMut}}, Response: &history.Response{Emits: []history.EmitResult{{EventID: EventIDText(ev2ID), Seq: e2Seq}}}},
 			}
 			c := makeSyntheticChecker(ops,
 				map[int][]logentry.LSN{0: {10, 12}, 1: {11}, 2: {10, 12}},
@@ -525,7 +535,7 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 func TestGroupKeysPutsASendWithoutAMarkerInTheGroupOfItsTTL(t *testing.T) {
 	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	tx := func(invoked int, ttl int64, o history.Outcome, steps ...history.Step) history.Op {
-		op := history.Op{Worker: 0, Invoked: invoked, Ended: invoked + 1, Outcome: o, Request: &history.Request{Method: history.MethodTransaction, Tenant: "t1", Key: "k", TTLSeconds: ttl, Steps: steps}}
+		op := history.Op{Worker: 0, Invoked: invoked, Ended: invoked + 1, Outcome: o, Request: &history.Request{Tenant: opt.Some("t1"), Body: history.TransactionRequest{Key: opt.Some("k"), TTLSeconds: opt.Some(ttl), Steps: steps}}}
 		if o == history.OK {
 			op.Response = &history.Response{}
 		} else {
@@ -536,10 +546,10 @@ func TestGroupKeysPutsASendWithoutAMarkerInTheGroupOfItsTTL(t *testing.T) {
 
 	t.Run("the first send of the reuse after the TTL sent no marker", func(t *testing.T) {
 		ops := []history.Op{
-			tx(0, ShortTTLSeconds, history.OK, MarkerStepIn("t1", 1)),
-			{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "t1", Steps: []history.Step{MarkerStepIn("t1", 99)}}, Response: &history.Response{}},
-			tx(4, LongTTLSeconds, history.Fail),
-			tx(6, LongTTLSeconds, history.OK, MarkerStepIn("t1", 2)),
+			tx(0, workload.ShortTTLSeconds, history.OK, workload.MarkerStepIn("t1", 1)),
+			{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("t1"), Body: history.ExecuteTxRequest{Steps: []history.Step{workload.MarkerStepIn("t1", 99)}}}, Response: &history.Response{}},
+			tx(4, workload.LongTTLSeconds, history.Fail),
+			tx(6, workload.LongTTLSeconds, history.OK, workload.MarkerStepIn("t1", 2)),
 		}
 		c := makeSyntheticChecker(ops,
 			map[int][]logentry.LSN{0: {10}, 1: {11}, 2: {12}, 3: {12}},
@@ -562,7 +572,7 @@ func TestGroupKeysPutsASendWithoutAMarkerInTheGroupOfItsTTL(t *testing.T) {
 	})
 
 	t.Run("no send of either request sent a marker", func(t *testing.T) {
-		ops := []history.Op{tx(0, ShortTTLSeconds, history.Fail), tx(2, LongTTLSeconds, history.Fail), tx(4, LongTTLSeconds, history.Fail)}
+		ops := []history.Op{tx(0, workload.ShortTTLSeconds, history.Fail), tx(2, workload.LongTTLSeconds, history.Fail), tx(4, workload.LongTTLSeconds, history.Fail)}
 		c := makeSyntheticChecker(ops, map[int][]logentry.LSN{}, nil, nil, map[logentry.LSN]time.Time{}, nil)
 		if err := c.readRequests(); err != nil {
 			t.Fatal(err)
@@ -574,9 +584,9 @@ func TestGroupKeysPutsASendWithoutAMarkerInTheGroupOfItsTTL(t *testing.T) {
 
 	t.Run("a send without a marker whose TTL two markers of the key have is a load error", func(t *testing.T) {
 		ops := []history.Op{
-			tx(0, LongTTLSeconds, history.OK, MarkerStepIn("t1", 1)),
-			tx(2, LongTTLSeconds, history.OK, MarkerStepIn("t1", 2)),
-			tx(4, LongTTLSeconds, history.Fail),
+			tx(0, workload.LongTTLSeconds, history.OK, workload.MarkerStepIn("t1", 1)),
+			tx(2, workload.LongTTLSeconds, history.OK, workload.MarkerStepIn("t1", 2)),
+			tx(4, workload.LongTTLSeconds, history.Fail),
 		}
 		c := makeSyntheticChecker(ops, map[int][]logentry.LSN{}, nil, nil, map[logentry.LSN]time.Time{}, nil)
 		if err := c.readRequests(); err == nil {

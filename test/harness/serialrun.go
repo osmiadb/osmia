@@ -11,6 +11,7 @@ import (
 
 	"connectrpc.com/connect/v2"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
@@ -96,7 +97,18 @@ func sendSerial(ctx context.Context, addr string, request func(check.SerialStep)
 		// The serial run sends each transaction once, and so with no
 		// idempotency key.
 		req := request(steps[k])
-		req.Key, req.TTLSeconds, req.MinCatalogVersion = "", 0, ""
+		req.MinCatalogVersion = opt.None[string]()
+		req.Body = req.Match(history.RequestBodyCases[history.RequestBody]{
+			ExecuteTx: func(b history.ExecuteTxRequest) history.RequestBody {
+				b.Key, b.TTLSeconds = opt.None[string](), opt.None[int64]()
+				return b
+			},
+			Query: func(b history.QueryRequest) history.RequestBody { return b },
+			Transaction: func(b history.TransactionRequest) history.RequestBody {
+				b.Key, b.TTLSeconds = opt.None[string](), opt.None[int64]()
+				return b
+			},
+		})
 		c, ok := clients[req.EntryPoint]
 		if !ok {
 			var err error

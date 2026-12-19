@@ -7,7 +7,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
@@ -64,40 +66,40 @@ const (
 
 // tenantRequests are requests that one worker sends one after the other, on
 // the table t0 without a tenant column and the table tn0 with one.
-func tenantRequests() []txOp {
-	in := func(tn string, steps ...history.Step) txOp {
-		return txOp{method: history.MethodExecuteTx, tenant: tn, steps: steps}
+func tenantRequests() []workload.TxOp {
+	in := func(tn string, steps ...history.Step) workload.TxOp {
+		return workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: steps}
 	}
-	marker := func(m int64) history.Step { return check.MarkerStep(m) }
-	markerIn := func(tn string, m int64) history.Step { return check.MarkerStepIn(tn, m) }
+	marker := func(m int64) history.Step { return workload.MarkerStep(m) }
+	markerIn := func(tn string, m int64) history.Step { return workload.MarkerStepIn(tn, m) }
 	row := func(k int64, m int64) []history.Value {
-		return []history.Value{history.Int64Value(k), history.StringValue(fmt.Sprintf("m%d", m)), history.NullValue(), history.Int64Value(startAmount)}
+		return []history.Value{history.Int64Value(k), history.StringValue(fmt.Sprintf("m%d", m)), history.NullValue(), history.Int64Value(workload.StartAmount)}
 	}
 	insert := func(table string, rows ...[]history.Value) history.Step {
-		s := history.Step{SQL: "INSERT INTO " + table + " " + insertColumns + " VALUES " + check.ParamTuples(len(rows), 4)}
+		s := history.Step{SQL: "INSERT INTO " + table + " " + workload.InsertColumns + " VALUES " + workload.ParamTuples(len(rows), 4)}
 		for _, r := range rows {
 			s.Params = append(s.Params, r...)
 		}
 		return s
 	}
 	key := history.Step{SQL: "SELECT * FROM tn0 WHERE k >= $p1 AND k < $p2", Params: []history.Value{history.Int64Value(0), history.Int64Value(10)}}
-	return []txOp{
-		opTenantDDL:        {method: history.MethodExecuteTx, steps: []history.Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: check.CreateData("t0", false)}, {SQL: check.CreateData("tn0", false)}}, key: ddlMarkerKey(markerTenantDDL)},
+	return []workload.TxOp{
+		opTenantDDL:        {Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: workload.CreateTenantType}, {SQL: workload.CreateMarkerTable}, {SQL: workload.CreateTenantMarkerTable}, {SQL: workload.CreateData("t0", false)}, {SQL: workload.CreateData("tn0", false)}}, Key: workload.DDLMarkerKey(markerTenantDDL)},
 		opTenantSetupPlain: in("", insert("t0", row(1, markerTenantSetupPlain)), marker(markerTenantSetupPlain)),
 		opTenantSetupA:     in(tenantA, insert("tn0", row(1, markerTenantSetupA), row(2, markerTenantSetupA)), markerIn(tenantA, markerTenantSetupA)),
 		opTenantSetupB:     in(tenantB, insert("tn0", row(1, markerTenantSetupB), row(2, markerTenantSetupB)), markerIn(tenantB, markerTenantSetupB)),
 		opInsertInA:        in(tenantA, insert("tn0", row(3, markerInsertInA)), markerIn(tenantA, markerInsertInA)),
-		opQueryInA:         {method: history.MethodQuery, tenant: tenantA, steps: []history.Step{selectAll("tn0")}},
+		opQueryInA:         {Method: history.MethodQuery, Tenant: tenantA, Steps: []history.Step{workload.SelectAll("tn0")}},
 		opUpdateInB:        in(tenantB, history.Step{SQL: "UPDATE tn0 SET n = n + $p1, w = $p2 WHERE k = $p3", Params: []history.Value{history.Int64Value(5), history.StringValue(fmt.Sprintf("m%d", markerUpdateInB)), history.Int64Value(1)}}, markerIn(tenantB, markerUpdateInB)),
 		opDeleteInB:        in(tenantB, history.Step{SQL: "DELETE FROM tn0 WHERE k = $p1", Params: []history.Value{history.Int64Value(2)}}, markerIn(tenantB, markerDeleteInB)),
 		opTruncateInA:      in(tenantA, history.Step{SQL: "TRUNCATE TABLE tn0"}, insert("tn0", row(5, markerTruncateInA)), markerIn(tenantA, markerTruncateInA)),
 		opReadInB:          in(tenantB, key),
 		opTruncatePlain:    in("", history.Step{SQL: "TRUNCATE TABLE t0"}, marker(markerTruncatePlain)),
-		opQueryEveryTenant: {method: history.MethodQuery, steps: []history.Step{{SQL: "CROSS TENANT " + selectAll("tn0").SQL}}},
+		opQueryEveryTenant: {Method: history.MethodQuery, Steps: []history.Step{{SQL: "CROSS TENANT " + workload.SelectAll("tn0").SQL}}},
 		opInsertInB:        in(tenantB, insert("tn0", row(6, markerInsertInB)), markerIn(tenantB, markerInsertInB)),
 		opTruncateForB:     in(tenantB, history.Step{SQL: "TRUNCATE TABLE tn0"}, markerIn(tenantB, markerTruncateForB)),
 		opPurgeA:           in(tenantA, history.Step{SQL: "PURGE TENANT"}, markerIn(tenantA, markerPurgeA)),
-		opQueryAfterPurge:  {method: history.MethodQuery, steps: []history.Step{{SQL: "CROSS TENANT " + selectAll("tn0").SQL}}},
+		opQueryAfterPurge:  {Method: history.MethodQuery, Steps: []history.Step{{SQL: "CROSS TENANT " + workload.SelectAll("tn0").SQL}}},
 	}
 }
 
@@ -177,7 +179,7 @@ func TestTheChecksFindNoViolationInTheTenantScript(t *testing.T) {
 
 func TestCheckTransactionsReportsAReadOfAnotherTenant(t *testing.T) {
 	ops, commits, _, _ := tenantScript(t)
-	other := []history.Value{history.StringValue(tenantB), history.Int64Value(2), history.StringValue("m1"), history.NullValue(), history.Int64Value(startAmount)}
+	other := []history.Value{history.StringValue(tenantB), history.Int64Value(2), history.StringValue("m1"), history.NullValue(), history.Int64Value(workload.StartAmount)}
 	for _, tc := range []struct {
 		name string
 		op   int
@@ -286,7 +288,7 @@ func TestCheckRemovedKeysReportsARowThatATruncateLeaves(t *testing.T) {
 // rowOfA5 is the row 5 of the tenant A of tn0, which the truncate of A
 // inserted, and the purge of A removed.
 func rowOfA5() []history.Value {
-	return []history.Value{history.StringValue(tenantA), history.Int64Value(5), history.StringValue(fmt.Sprintf("m%d", markerTruncateInA)), history.NullValue(), history.Int64Value(startAmount)}
+	return []history.Value{history.StringValue(tenantA), history.Int64Value(5), history.StringValue(fmt.Sprintf("m%d", markerTruncateInA)), history.NullValue(), history.Int64Value(workload.StartAmount)}
 }
 
 func TestCheckTransactionsReportsARowOfAPurgedTenant(t *testing.T) {
@@ -358,22 +360,22 @@ func TestCheckRemovedKeysReportsARowThatAPurgeLeaves(t *testing.T) {
 }
 
 func TestCheckRemovedKeysReportsRowIDKeysLeftByPurge(t *testing.T) {
-	reqs := []txOp{
-		{method: history.MethodExecuteTx, steps: []history.Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createRuleTables[2]}, {SQL: createRuleTables[6]}}, key: ddlMarkerKey(1)},
-		{method: history.MethodExecuteTx, tenant: tenantA, steps: []history.Step{
-			{SQL: "INSERT INTO " + check.TbmTable + " (id, cat, flag, tags, p, w) VALUES ($p1, $p2, $p3, $p4, $p5, $p6)", Params: []history.Value{history.Int64Value(1), history.Int64Value(10), history.BoolValue(true), history.ArrayValue(history.Int64Value(1), history.Int64Value(2)), history.NullValue(), history.StringValue("a")}},
-			check.MarkerStepIn(tenantA, 2),
+	reqs := []workload.TxOp{
+		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: workload.CreateTenantType}, {SQL: workload.CreateMarkerTable}, {SQL: workload.CreateTenantMarkerTable}, {SQL: workload.CreateRuleTables[2]}, {SQL: workload.CreateRuleTables[6]}}, Key: workload.DDLMarkerKey(1)},
+		{Method: history.MethodExecuteTx, Tenant: tenantA, Steps: []history.Step{
+			{SQL: "INSERT INTO " + workload.TbmTable + " (id, cat, flag, tags, p, w) VALUES ($p1, $p2, $p3, $p4, $p5, $p6)", Params: []history.Value{history.Int64Value(1), history.Int64Value(10), history.BoolValue(true), history.ArrayValue(history.Int64Value(1), history.Int64Value(2)), history.NullValue(), history.StringValue("a")}},
+			workload.MarkerStepIn(tenantA, 2),
 		}},
-		{method: history.MethodExecuteTx, tenant: tenantA, steps: []history.Step{
+		{Method: history.MethodExecuteTx, Tenant: tenantA, Steps: []history.Step{
 			{SQL: "PURGE TENANT"},
-			check.MarkerStepIn(tenantA, 3),
+			workload.MarkerStepIn(tenantA, 3),
 		}},
 	}
 	_, commits, layers := runScript(t, reqs, []history.Outcome{history.OK, history.OK, history.OK})
 	state := check.State{LSN: commits[len(commits)-1].LSN}
 	ins := commits[commitOf(t, commits, 2)]
 	purgeLSN := commits[commitOf(t, commits, 3)].LSN
-	tid := tableIDOf(t, commits, check.TbmTable)
+	tid := tableIDOf(t, commits, workload.TbmTable)
 	kt := keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tenantA)
 	mapSpan, err := tablekey.RowIdMapSpan(tid, kt.Scope())
 	if err != nil {
@@ -494,67 +496,67 @@ const (
 // of staticRefusal refuse, deletes of rows that links name, a Transaction
 // of ForcedGlobalBeforeRead, and the PURGE TENANT of the tenant 42 of
 // h_acct.
-func tenantTypeRequests() []txOp {
+func tenantTypeRequests() []workload.TxOp {
 	w := func(m int64) history.Value { return history.StringValue(fmt.Sprintf("m%d", m)) }
-	in := func(tn string, m int64, steps ...history.Step) txOp {
-		return txOp{method: history.MethodExecuteTx, tenant: tn, steps: append(steps, check.MarkerStepIn(tn, m))}
+	in := func(tn string, m int64, steps ...history.Step) workload.TxOp {
+		return workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: append(steps, workload.MarkerStepIn(tn, m))}
 	}
-	query := func(tn, sql string, params ...history.Value) txOp {
-		return txOp{method: history.MethodQuery, tenant: tn, steps: []history.Step{{SQL: sql, Params: params}}}
+	query := func(tn, sql string, params ...history.Value) workload.TxOp {
+		return workload.TxOp{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{{SQL: sql, Params: params}}}
 	}
-	refused := func(op txOp) txOp {
-		op.refusal = true
+	refused := func(op workload.TxOp) workload.TxOp {
+		op.Refusal = true
 		return op
 	}
-	ddl := slices.Concat(tenantTypeCreateSteps(), []history.Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}}, ktCreateSteps())
-	between := txOp{method: history.MethodExecuteTx, steps: []history.Step{
-		{SQL: "UPDATE " + ktGlob + " SET v = v + 1, w = $p1 WHERE k = $p2", Params: []history.Value{w(markerTTForcedBetween), history.Int64Value(ktForcedKey)}},
-		check.MarkerStep(markerTTForcedBetween),
+	ddl := slices.Concat(workload.TenantTypeCreateSteps(), []history.Step{{SQL: workload.CreateMarkerTable}, {SQL: workload.CreateTenantMarkerTable}}, workload.KTCreateSteps())
+	between := workload.TxOp{Method: history.MethodExecuteTx, Steps: []history.Step{
+		{SQL: "UPDATE " + workload.KTGlob + " SET v = v + 1, w = $p1 WHERE k = $p2", Params: []history.Value{w(markerTTForcedBetween), history.Int64Value(workload.KTForcedKey)}},
+		workload.MarkerStep(markerTTForcedBetween),
 	}}
 	rest := []history.Step{
-		{SQL: "SELECT k, v, w FROM " + check.KtShx + " WHERE k = 0"},
-		{SQL: "UPDATE " + ktDev + " SET n = n + 1, w = $p1 WHERE k = 1", Params: []history.Value{w(markerTTForced)}},
-		check.MarkerStepIn(ktForcedTenant, markerTTForced),
+		{SQL: "SELECT k, v, w FROM " + workload.KtShx + " WHERE k = 0"},
+		{SQL: "UPDATE " + workload.KTDev + " SET n = n + 1, w = $p1 WHERE k = 1", Params: []history.Value{w(markerTTForced)}},
+		workload.MarkerStepIn(workload.KTForcedTenant, markerTTForced),
 	}
-	return []txOp{
-		opTTDDL: {method: history.MethodExecuteTx, steps: ddl, key: ddlMarkerKey(markerTTDDL)},
+	return []workload.TxOp{
+		opTTDDL: {Method: history.MethodExecuteTx, Steps: ddl, Key: workload.DDLMarkerKey(markerTTDDL)},
 		opTTShared: in("", markerTTShared,
-			history.Step{SQL: "INSERT INTO " + ktSh + " (k, v, label, w) VALUES (0, 0, 'L0', $p1), (1, 10, 'L1', $p1)", Params: []history.Value{w(markerTTShared)}},
-			history.Step{SQL: "INSERT INTO " + check.KtShx + " (k, v, w) VALUES (0, 0, $p1), (1, 0, $p1)", Params: []history.Value{w(markerTTShared)}},
-			history.Step{SQL: "INSERT INTO " + ktGlob + " (k, v, w) VALUES (0, 0, $p1), ($p2, 0, $p1)", Params: []history.Value{w(markerTTShared), history.Int64Value(ktForcedKey)}}),
+			history.Step{SQL: "INSERT INTO " + workload.KTSh + " (k, v, label, w) VALUES (0, 0, 'L0', $p1), (1, 10, 'L1', $p1)", Params: []history.Value{w(markerTTShared)}},
+			history.Step{SQL: "INSERT INTO " + workload.KtShx + " (k, v, w) VALUES (0, 0, $p1), (1, 0, $p1)", Params: []history.Value{w(markerTTShared)}},
+			history.Step{SQL: "INSERT INTO " + workload.KTGlob + " (k, v, w) VALUES (0, 0, $p1), ($p2, 0, $p1)", Params: []history.Value{w(markerTTShared), history.Int64Value(workload.KTForcedKey)}}),
 		opTTOrg: in(ttOrg, markerTTOrg,
-			history.Step{SQL: "INSERT INTO " + ktWs + " (name, w) VALUES ('ws', $p1)", Params: []history.Value{w(markerTTOrg)}},
-			history.Step{SQL: "INSERT INTO " + ktDoc + " (k, cfg, w) VALUES (1, 0, $p1), (2, 9, $p1), (3, NULL, $p1)", Params: []history.Value{w(markerTTOrg)}}),
+			history.Step{SQL: "INSERT INTO " + workload.KTWs + " (name, w) VALUES ('ws', $p1)", Params: []history.Value{w(markerTTOrg)}},
+			history.Step{SQL: "INSERT INTO " + workload.KTDoc + " (k, cfg, w) VALUES (1, 0, $p1), (2, 9, $p1), (3, NULL, $p1)", Params: []history.Value{w(markerTTOrg)}}),
 		opTTAcct: in(ttAcct, markerTTAcct,
-			history.Step{SQL: "INSERT INTO " + ktAcctP + " (x, y, label, w) VALUES (0, 0, 'p00', $p1), (0, 1, 'p01', $p1)", Params: []history.Value{w(markerTTAcct)}},
-			history.Step{SQL: "INSERT INTO " + ktAcctC + " (x, y, seq, w) VALUES (0, 0, 1, $p1)", Params: []history.Value{w(markerTTAcct)}},
-			history.Step{SQL: "INSERT INTO " + ktAcctI + " (id, x, y, w) VALUES (1, 0, 1, $p1), (2, NULL, 1, $p1)", Params: []history.Value{w(markerTTAcct)}}),
+			history.Step{SQL: "INSERT INTO " + workload.KTAcctP + " (x, y, label, w) VALUES (0, 0, 'p00', $p1), (0, 1, 'p01', $p1)", Params: []history.Value{w(markerTTAcct)}},
+			history.Step{SQL: "INSERT INTO " + workload.KTAcctC + " (x, y, seq, w) VALUES (0, 0, 1, $p1)", Params: []history.Value{w(markerTTAcct)}},
+			history.Step{SQL: "INSERT INTO " + workload.KTAcctI + " (id, x, y, w) VALUES (1, 0, 1, $p1), (2, NULL, 1, $p1)", Params: []history.Value{w(markerTTAcct)}}),
 		opTTMember: in(ttMember, markerTTMember,
-			history.Step{SQL: "INSERT INTO " + ktMemP + " (k, label, w) VALUES (1, 'a', $p1)", Params: []history.Value{w(markerTTMember)}},
-			history.Step{SQL: "INSERT INTO " + ktMemT + " (k, p, n, w) VALUES (1, 1, 10, $p1), (2, 3, 20, $p1), (3, NULL, 30, $p1)", Params: []history.Value{w(markerTTMember)}}),
+			history.Step{SQL: "INSERT INTO " + workload.KTMemP + " (k, label, w) VALUES (1, 'a', $p1)", Params: []history.Value{w(markerTTMember)}},
+			history.Step{SQL: "INSERT INTO " + workload.KTMemT + " (k, p, n, w) VALUES (1, 1, 10, $p1), (2, 3, 20, $p1), (3, NULL, 30, $p1)", Params: []history.Value{w(markerTTMember)}}),
 		opTTPlain: in(ttPlain, markerTTPlain,
-			history.Step{SQL: "INSERT INTO " + ktHten + " (k, n, w) VALUES (1, 1, $p1), (2, 2, $p1)", Params: []history.Value{w(markerTTPlain)}}),
-		opTTForcedSetup: in(ktForcedTenant, markerTTForcedSetup,
-			history.Step{SQL: "INSERT INTO " + ktDev + " (k, n, w) VALUES (1, 1, $p1)", Params: []history.Value{w(markerTTForcedSetup)}}),
-		opTTReadOrg:         query(ttOrg, "SELECT d.o, d.k, d.cfg, d.cf.v, d.cf.label, d.w FROM "+ktDoc+" AS d ORDER BY d.k"),
-		opTTReadMemberNull:  query(ttMember, "SELECT t.m, t.k, t.p, t.pl.label, t.w FROM "+ktMemT+" AS t WHERE t.pl.label IS NULL ORDER BY t.k"),
-		opTTReadMemberLabel: query(ttMember, "SELECT t.m, t.k, t.p, t.pl.label, t.w FROM "+ktMemT+" AS t WHERE t.pl.label = $p1 ORDER BY t.pl.label, t.k", history.StringValue("a")),
-		opTTCrossAcct:       query("", ktCrossReads[2]),
-		opTTRefusedType:     refused(query(ttOrg, "SELECT a, x, y, label, w FROM "+ktAcctP+" ORDER BY x, y")),
-		opTTRefusedCross:    refused(query("", ktCrossRefused[1])),
-		opTTRefusedPlain:    refused(query("", "SELECT o, k, cfg, w FROM "+ktDoc+" ORDER BY k")),
-		opTTRefusedKey:      refused(in(ttAcct, markerTTRefusedKey, history.Step{SQL: "UPDATE " + ktAcctP + " SET y = 5 WHERE x = 0 AND y = 0"})),
-		opTTDeleteParent:    in(ttAcct, markerTTDeleteParent, history.Step{SQL: "DELETE FROM " + ktAcctP + " WHERE x = 0 AND y = 0"}),
+			history.Step{SQL: "INSERT INTO " + workload.KTHten + " (k, n, w) VALUES (1, 1, $p1), (2, 2, $p1)", Params: []history.Value{w(markerTTPlain)}}),
+		opTTForcedSetup: in(workload.KTForcedTenant, markerTTForcedSetup,
+			history.Step{SQL: "INSERT INTO " + workload.KTDev + " (k, n, w) VALUES (1, 1, $p1)", Params: []history.Value{w(markerTTForcedSetup)}}),
+		opTTReadOrg:         query(ttOrg, "SELECT d.o, d.k, d.cfg, d.cf.v, d.cf.label, d.w FROM "+workload.KTDoc+" AS d ORDER BY d.k"),
+		opTTReadMemberNull:  query(ttMember, "SELECT t.m, t.k, t.p, t.pl.label, t.w FROM "+workload.KTMemT+" AS t WHERE t.pl.label IS NULL ORDER BY t.k"),
+		opTTReadMemberLabel: query(ttMember, "SELECT t.m, t.k, t.p, t.pl.label, t.w FROM "+workload.KTMemT+" AS t WHERE t.pl.label = $p1 ORDER BY t.pl.label, t.k", history.StringValue("a")),
+		opTTCrossAcct:       query("", workload.KTCrossReads[2]),
+		opTTRefusedType:     refused(query(ttOrg, "SELECT a, x, y, label, w FROM "+workload.KTAcctP+" ORDER BY x, y")),
+		opTTRefusedCross:    refused(query("", workload.KTCrossRefused[1])),
+		opTTRefusedPlain:    refused(query("", "SELECT o, k, cfg, w FROM "+workload.KTDoc+" ORDER BY k")),
+		opTTRefusedKey:      refused(in(ttAcct, markerTTRefusedKey, history.Step{SQL: "UPDATE " + workload.KTAcctP + " SET y = 5 WHERE x = 0 AND y = 0"})),
+		opTTDeleteParent:    in(ttAcct, markerTTDeleteParent, history.Step{SQL: "DELETE FROM " + workload.KTAcctP + " WHERE x = 0 AND y = 0"}),
 		opTTDeleteMemberParent: in(ttMember, markerTTDeleteMemberParent,
-			history.Step{SQL: "DELETE FROM " + ktMemP + " WHERE k = 1"}),
-		opTTForced: {method: history.MethodTransaction, tenant: ktForcedTenant, forced: check.ForcedGlobalBeforeRead,
-			steps: []history.Step{{SQL: "SELECT d, k, n, w FROM " + ktDev + " WHERE k = 1"}}, between: &between,
-			decide: func([]history.StepResult) ([]history.Step, bool) { return rest, false }},
-		opTTForcedRead:     query(ktForcedTenant, "SELECT x.d, x.k, x.n, x.w, (SELECT s.v FROM "+check.KtShx+" AS s WHERE s.k = 0) AS v FROM "+ktDev+" AS x WHERE x.k = 1"),
+			history.Step{SQL: "DELETE FROM " + workload.KTMemP + " WHERE k = 1"}),
+		opTTForced: {Method: history.MethodTransaction, Tenant: workload.KTForcedTenant, Forced: workload.ForcedGlobalBeforeRead,
+			Steps: []history.Step{{SQL: "SELECT d, k, n, w FROM " + workload.KTDev + " WHERE k = 1"}}, Between: &between,
+			Decide: func([]history.StepResult) ([]history.Step, bool) { return rest, false }},
+		opTTForcedRead:     query(workload.KTForcedTenant, "SELECT x.d, x.k, x.n, x.w, (SELECT s.v FROM "+workload.KtShx+" AS s WHERE s.k = 0) AS v FROM "+workload.KTDev+" AS x WHERE x.k = 1"),
 		opTTPurgeAcct:      in(ttAcct, markerTTPurgeAcct, history.Step{SQL: "PURGE TENANT"}),
-		opTTCrossPlain:     query("", "CROSS TENANT SELECT g, k, n, w FROM "+ktHten+" ORDER BY g, k"),
-		opTTCrossAcctAfter: query("", "CROSS TENANT SELECT a, x, y, label, w FROM "+ktAcctP+" ORDER BY a, x, y"),
-		opTTCrossMember:    query("", "CROSS TENANT SELECT t.m, t.k, t.p, t.pl.label, t.w FROM "+ktMemT+" AS t ORDER BY t.m, t.k"),
+		opTTCrossPlain:     query("", "CROSS TENANT SELECT g, k, n, w FROM "+workload.KTHten+" ORDER BY g, k"),
+		opTTCrossAcctAfter: query("", "CROSS TENANT SELECT a, x, y, label, w FROM "+workload.KTAcctP+" ORDER BY a, x, y"),
+		opTTCrossMember:    query("", "CROSS TENANT SELECT t.m, t.k, t.p, t.pl.label, t.w FROM "+workload.KTMemT+" AS t ORDER BY t.m, t.k"),
 	}
 }
 
@@ -640,14 +642,14 @@ func TestTheChecksFindNoViolationInTheTenantTypeScript(t *testing.T) {
 		}
 		return n
 	}
-	for _, name := range []string{ktAcctP, ktAcctC, ktAcctI} {
+	for _, name := range []string{workload.KTAcctP, workload.KTAcctC, workload.KTAcctI} {
 		if n := keysIn(name, ttAcct); n != 0 {
 			t.Errorf("the state has %d keys of the purged tenant %s in %s, want none", n, ttAcct, name)
 		}
 	}
 	// Each row of the tenant 42 of h_tenant has its row ID map entry.
-	if n := keysIn(ktHten, ttPlain); n != 4 {
-		t.Errorf("the state has %d keys of the tenant %s in %s, want its 2 rows and their 2 row ID map entries", n, ttPlain, ktHten)
+	if n := keysIn(workload.KTHten, ttPlain); n != 4 {
+		t.Errorf("the state has %d keys of the tenant %s in %s, want its 2 rows and their 2 row ID map entries", n, ttPlain, workload.KTHten)
 	}
 }
 
@@ -657,8 +659,8 @@ func TestCheckTransactionsReportsAPurgeThatDeletesATenantOfAnotherType(t *testin
 	for _, tc := range []struct {
 		table, tn string
 	}{
-		{ktHten, ttPlain},
-		{ktDoc, ttOrg},
+		{workload.KTHten, ttPlain},
+		{workload.KTDoc, ttOrg},
 	} {
 		t.Run(tc.tn, func(t *testing.T) {
 			spans, err := check.TenantSpans(tablesAfter(t, commits[:purge])[tc.table], tc.tn)
@@ -706,7 +708,7 @@ func TestCheckTransactionsReportsACommitThatTheRulesOfTheModesRefuse(t *testing.
 	// the tables of h_acct, and its entry committed.
 	edited := slices.Clone(ops)
 	req := *edited[opTTAcct].Request
-	req.Tenant = ttOrg
+	req.Tenant = opt.Some(ttOrg)
 	edited[opTTAcct].Request = &req
 	at := commits[commitOf(t, commits, markerTTAcct)].LSN
 	checkReports(t, edited, commits, "TN-1", fmt.Sprintf("the committed entry at LSN %d is of operation %d, which the server refuses with INVALID_REQUEST", at, opTTAcct))
@@ -735,13 +737,13 @@ func TestCheckTransactionsReportsAConflictOfAGlobalWrite(t *testing.T) {
 	}
 	t.Run("alone", func(t *testing.T) {
 		edited, cs := conflicted()
-		checkReports(t, edited, cs, "TX-3", fmt.Sprintf("operation %d, a Transaction with the tenant %s whose client sent a batch without a tenant that wrote only a GLOBAL table", opTTForced, ktForcedTenant))
+		checkReports(t, edited, cs, "TX-3", fmt.Sprintf("operation %d, a Transaction with the tenant %s whose client sent a batch without a tenant that wrote only a GLOBAL table", opTTForced, workload.KTForcedTenant))
 	})
 	t.Run("with a PAUSE in its time", func(t *testing.T) {
 		edited, cs := conflicted()
 		tx := edited[opTTForced]
 		for _, o := range []history.Outcome{history.Fail, history.OK} {
-			pause := history.ConsumeRecord{Kind: history.ConsumeControl, Consumer: check.QueueName, At: tx.Invoked + 1, Control: &history.ControlRecord{Action: check.ActionPause, Kind: check.KindQueue, Invoked: tx.Invoked, Outcome: o}}
+			pause := history.ConsumeRecord{Kind: history.ConsumeControl, Consumer: workload.QueueName, At: tx.Invoked + 1, Control: &history.ControlRecord{Action: workload.ActionPause, Kind: workload.KindQueue, Invoked: tx.Invoked, Outcome: o}}
 			c, err := check.CheckRunTransactions(edited, cs, nil, []history.ConsumeRecord{pause})
 			if err != nil {
 				t.Fatal(err)

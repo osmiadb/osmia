@@ -1,4 +1,4 @@
-package harness
+package workload
 
 import (
 	"math/rand/v2"
@@ -10,7 +10,6 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
-	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
 
@@ -536,7 +535,7 @@ func (g *exprGen) param(k sqltypes.Type) string {
 		}
 	}
 	g.params = append(g.params, v)
-	return "CAST(" + check.Mark(len(g.params)-1) + " AS " + k.Name() + ")"
+	return "CAST(" + Mark(len(g.params)-1) + " AS " + k.Name() + ")"
 }
 
 // column returns an expression for the column c of exTable in an INSERT or
@@ -551,7 +550,7 @@ func (g *exprGen) column(c string, d int) string {
 		ev := exValues{r: g.r}
 		v := ev.of(c)
 		g.params = append(g.params, v)
-		return check.Mark(len(g.params) - 1)
+		return Mark(len(g.params) - 1)
 	case "d":
 		if g.r.IntN(4) == 0 {
 			return g.expr(sqltypes.Decimal, d)

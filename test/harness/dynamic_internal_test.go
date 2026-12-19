@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/test/harness/history"
 
@@ -20,16 +21,16 @@ import (
 // other: an UPDATE whose OPTIONAL items of SET the request all leaves out,
 // whose WHERE matches the row of key 1, and whose assert passes, and the
 // same UPDATE whose assert does not pass, which fails with ASSERTION_FAILED.
-func omittedUpdateScript() ([]txOp, []history.Outcome) {
+func omittedUpdateScript() ([]workload.TxOp, []history.Outcome) {
 	omit := history.OmittedValue()
 	update := func(a *history.Assert) history.Step {
-		return history.Step{SQL: fmt.Sprintf(optionalUpdate, "t0"), Params: []history.Value{omit, omit, omit, history.Int64Value(1), history.NullValue()}, Assert: a}
+		return history.Step{SQL: fmt.Sprintf(workload.OptionalUpdate, "t0"), Params: []history.Value{omit, omit, omit, history.Int64Value(1), history.NullValue()}, Assert: a}
 	}
-	return []txOp{
-		{method: history.MethodExecuteTx, steps: []history.Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: check.CreateData("t0", false)}}, key: ddlMarkerKey(1)},
-		{method: history.MethodExecuteTx, steps: []history.Step{{SQL: "INSERT INTO t0 " + insertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{history.Int64Value(1), history.StringValue("a"), history.NullValue(), history.Int64Value(startAmount)}}, check.MarkerStep(2)}},
-		{method: history.MethodExecuteTx, steps: []history.Step{update(&history.Assert{Kind: history.AssertEq, N: 1}), check.MarkerStep(3)}},
-		{method: history.MethodExecuteTx, steps: []history.Step{update(&history.Assert{Kind: history.AssertMax, N: 0}), check.MarkerStep(4)}},
+	return []workload.TxOp{
+		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: workload.CreateTenantType}, {SQL: workload.CreateMarkerTable}, {SQL: workload.CreateTenantMarkerTable}, {SQL: workload.CreateData("t0", false)}}, Key: workload.DDLMarkerKey(1)},
+		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "INSERT INTO t0 " + workload.InsertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{history.Int64Value(1), history.StringValue("a"), history.NullValue(), history.Int64Value(workload.StartAmount)}}, workload.MarkerStep(2)}},
+		{Method: history.MethodExecuteTx, Steps: []history.Step{update(&history.Assert{Kind: history.AssertEq, N: 1}), workload.MarkerStep(3)}},
+		{Method: history.MethodExecuteTx, Steps: []history.Step{update(&history.Assert{Kind: history.AssertMax, N: 0}), workload.MarkerStep(4)}},
 	}, []history.Outcome{
 		history.OK, history.OK, history.OK, history.Fail,
 	}
@@ -57,7 +58,13 @@ func TestCheckTransactionsJudgesTheCountOfAnUpdateWithoutWrites(t *testing.T) {
 		out := slices.Clone(ops)
 		op := out[i]
 		req, res := *op.Request, *op.Response
-		req.Steps, res.Results = slices.Clone(req.Steps), slices.Clone(res.Results)
+		steps := slices.Clone(req.Steps())
+		res.Results = slices.Clone(res.Results)
+		var err error
+		req, err = req.WithSteps(steps)
+		if err != nil {
+			panic(err)
+		}
 		op.Request, op.Response = &req, &res
 		f(&op)
 		out[i] = op
@@ -68,7 +75,13 @@ func TestCheckTransactionsJudgesTheCountOfAnUpdateWithoutWrites(t *testing.T) {
 	})
 	t.Run("assert", func(t *testing.T) {
 		bad := edit(2, func(op *history.Op) {
-			op.Request.Steps[0].Assert = &history.Assert{Kind: history.AssertMax, N: 0}
+			steps := slices.Clone(op.Request.Steps())
+			steps[0].Assert = &history.Assert{Kind: history.AssertMax, N: 0}
+			req, err := op.Request.WithSteps(steps)
+			if err != nil {
+				panic(err)
+			}
+			op.Request = &req
 			op.Response.Results[0].Count = 0
 		})
 		checkReports(t, bad, commits, "TX-3", "operation 2", "count on the state before the entry is 1, which does not pass its assert max 0")
@@ -77,8 +90,12 @@ func TestCheckTransactionsJudgesTheCountOfAnUpdateWithoutWrites(t *testing.T) {
 		bad := slices.Clone(ops)
 		op := bad[3]
 		req := *op.Request
-		req.Steps = slices.Clone(req.Steps)
-		req.Steps[0].Assert = &history.Assert{Kind: history.AssertEq, N: 1}
+		steps := slices.Clone(req.Steps())
+		steps[0].Assert = &history.Assert{Kind: history.AssertEq, N: 1}
+		req, err := req.WithSteps(steps)
+		if err != nil {
+			panic(err)
+		}
 		op.Request = &req
 		bad[3] = op
 		checkReports(t, bad, commits, "TX-4", "operation 3 failed with ASSERTION_FAILED")
@@ -92,24 +109,24 @@ func TestCheckTransactionsJudgesTheCountOfAnUpdateWithoutWrites(t *testing.T) {
 // event with the same name (renameOp). A Transaction with an idempotency key
 // that emits an event in CommitTx.steps then goes twice, and its second send
 // gets the results of the statements of CommitTx.steps of the first.
-func commitEmitScript() ([]txOp, []history.Outcome) {
-	spec, _ := check.StreamSpecOf(check.SchedStream)
-	p := &planner{markers: 1}
+func commitEmitScript() ([]workload.TxOp, []history.Outcome) {
+	spec, _ := workload.StreamSpecOf(workload.SchedStream)
+	p := &workload.Planner{Markers: 1}
 	rng := rand.New(rand.NewPCG(1, 2))
 	const tn = "tenant-a"
-	events := p.events(rng, tn, 1, false)
-	events[0].stream, events[0].structured = check.SchedStream, false
-	events[0].vis = visibility{kind: visAfter, after: time.Hour, committed: true}
-	steps, _, _ := p.emitStepsSoon(tn, events)
-	first := txOp{method: history.MethodTransaction, tenant: tn, steps: p.markedIn(tn, steps), commitSteps: 2, commitOnly: true}
-	rename := p.renameOp(rng, tn)
-	keyed := p.events(rng, tn, 1, false)
-	keyed[0].stream, keyed[0].structured = check.SchedStream, false
-	keyed[0].vis = visibility{committed: true}
-	steps, _, _ = p.emitStepsSoon(tn, keyed)
-	again := txOp{method: history.MethodTransaction, tenant: tn, steps: p.markedIn(tn, steps), commitSteps: 2, commitOnly: true, key: "key-commit-steps", ttlSeconds: check.LongTTLSeconds}
-	return []txOp{
-		{method: history.MethodExecuteTx, steps: []history.Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: "CREATE TYPE " + check.NomCodeType + " AS STRING"}, {SQL: spec.Create()}}, key: ddlMarkerKey(1)},
+	events := p.Events(rng, tn, 1, false)
+	events[0].Stream, events[0].Structured = workload.SchedStream, false
+	events[0].Vis = workload.Visibility{Kind: workload.VisAfter, After: time.Hour, Committed: true}
+	steps, _, _ := p.EmitStepsSoon(tn, events)
+	first := workload.TxOp{Method: history.MethodTransaction, Tenant: tn, Steps: p.MarkedIn(tn, steps), CommitSteps: 2, CommitOnly: true}
+	rename := p.RenameOp(rng, tn)
+	keyed := p.Events(rng, tn, 1, false)
+	keyed[0].Stream, keyed[0].Structured = workload.SchedStream, false
+	keyed[0].Vis = workload.Visibility{Committed: true}
+	steps, _, _ = p.EmitStepsSoon(tn, keyed)
+	again := workload.TxOp{Method: history.MethodTransaction, Tenant: tn, Steps: p.MarkedIn(tn, steps), CommitSteps: 2, CommitOnly: true, Key: "key-commit-steps", TTLSeconds: workload.LongTTLSeconds}
+	return []workload.TxOp{
+		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: workload.CreateTenantType}, {SQL: workload.CreateMarkerTable}, {SQL: workload.CreateTenantMarkerTable}, {SQL: "CREATE TYPE " + workload.NomCodeType + " AS STRING"}, {SQL: spec.Create()}}, Key: workload.DDLMarkerKey(1)},
 		first, rename, again, again,
 	}, []history.Outcome{history.OK, history.OK, history.OK, history.OK, history.OK}
 }
@@ -123,8 +140,12 @@ func TestCheckTransactionsJudgesTheEmitsOfCommitSteps(t *testing.T) {
 	reqs, want := commitEmitScript()
 	ops, commits, _ := runScript(t, reqs, want)
 	for _, i := range []int{1, 2, 3} {
-		if n := ops[i].Request.CommitSteps; n != reqs[i].commitSteps {
-			t.Fatalf("operation %d sent %d statements in CommitTx.steps, want %d", i, n, reqs[i].commitSteps)
+		tx, ok := ops[i].Request.Transaction()
+		if !ok {
+			t.Fatalf("operation %d is not a Transaction", i)
+		}
+		if n := tx.CommitSteps; n != reqs[i].CommitSteps {
+			t.Fatalf("operation %d sent %d statements in CommitTx.steps, want %d", i, n, reqs[i].CommitSteps)
 		}
 	}
 	if !check.Replayed(ops[4]) || len(ops[4].Response.Results) != 2 {
@@ -181,7 +202,7 @@ func TestCheckTransactionsJudgesTheEmitsOfCommitSteps(t *testing.T) {
 		checkReports(t, short, commits, "TX-6", "operation 4 got a replayed response")
 	})
 	t.Run("renamed event left out", func(t *testing.T) {
-		emit := ops[2].Request.Steps[2]
+		emit := ops[2].Request.Steps()[2]
 		payload := emit.Params[slices.IndexFunc(emit.Params, func(v history.Value) bool { return v.Bytes != nil })]
 		raw, err := hex.DecodeString(*payload.Bytes)
 		if err != nil {
@@ -217,19 +238,19 @@ func TestCheckTransactionsJudgesTheEmitsOfCommitSteps(t *testing.T) {
 // statement gets none.
 func TestWithCutsCutsBeforeTheStatementsOfCommitOnly(t *testing.T) {
 	steps := []history.Step{{SQL: "SELECT 1"}, {SQL: "SELECT 2"}, {SQL: "SELECT 3"}}
-	var ops []txOp
+	var ops []workload.TxOp
 	for range 200 {
-		ops = append(ops, txOp{method: history.MethodTransaction, steps: steps, commitSteps: 2, commitOnly: true}, txOp{method: history.MethodTransaction, steps: steps[:2], commitSteps: 2, commitOnly: true})
+		ops = append(ops, workload.TxOp{Method: history.MethodTransaction, Steps: steps, CommitSteps: 2, CommitOnly: true}, workload.TxOp{Method: history.MethodTransaction, Steps: steps[:2], CommitSteps: 2, CommitOnly: true})
 	}
 	cuts := 0
-	for _, w := range (txLoad{workers: []txWorker{{ops: ops}}}).withCuts(Seed(1), cutInRequest) {
-		for _, op := range w.ops {
-			if op.cut == nil {
+	for _, w := range (workload.TxLoad{Workers: []workload.TxWorker{{Ops: ops}}}).WithCuts(1, workload.CutInRequest) {
+		for _, op := range w.Ops {
+			if op.Cut == nil {
 				continue
 			}
 			cuts++
-			if op.cut.step > len(op.steps)-op.commitSteps {
-				t.Errorf("a Transaction of %d statements, whose last %d go only in CommitTx.steps, cuts at its statement %d", len(op.steps), op.commitSteps, op.cut.step)
+			if op.Cut.Step > len(op.Steps)-op.CommitSteps {
+				t.Errorf("a Transaction of %d statements, whose last %d go only in CommitTx.steps, cuts at its statement %d", len(op.Steps), op.CommitSteps, op.Cut.Step)
 			}
 		}
 	}
@@ -242,12 +263,12 @@ func TestWithCutsCutsBeforeTheStatementsOfCommitOnly(t *testing.T) {
 // other: a table with a row, a Query with only one of the two control
 // parameters of an OPTIONAL term, and a paginated Query with a label of
 // ORDER BY SWITCH that no branch has. The server refuses both Queries.
-func refusedReadScript() ([]txOp, []history.Outcome) {
-	return []txOp{
-		{method: history.MethodExecuteTx, steps: []history.Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: check.CreateData("t0", false)}}, key: ddlMarkerKey(1)},
-		{method: history.MethodExecuteTx, steps: []history.Step{{SQL: "INSERT INTO t0 " + insertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{history.Int64Value(1), history.StringValue("a"), history.NullValue(), history.Int64Value(startAmount)}}, check.MarkerStep(2)}},
-		{method: history.MethodQuery, steps: []history.Step{{SQL: fmt.Sprintf(optionalSearches[0], "t0"), Params: []history.Value{history.Int64Value(0), history.OmittedValue(), history.NullValue(), history.OmittedValue(), history.OmittedValue()}}}, probe: true},
-		{method: history.MethodQuery, steps: []history.Step{{SQL: "SELECT k, w, b, n FROM t0" + fmt.Sprintf(switchOrder, "by_key"), Params: []history.Value{history.StringValue("no_branch")}, PageSize: 2}}, probe: true},
+func refusedReadScript() ([]workload.TxOp, []history.Outcome) {
+	return []workload.TxOp{
+		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: workload.CreateTenantType}, {SQL: workload.CreateMarkerTable}, {SQL: workload.CreateTenantMarkerTable}, {SQL: workload.CreateData("t0", false)}}, Key: workload.DDLMarkerKey(1)},
+		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "INSERT INTO t0 " + workload.InsertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{history.Int64Value(1), history.StringValue("a"), history.NullValue(), history.Int64Value(workload.StartAmount)}}, workload.MarkerStep(2)}},
+		{Method: history.MethodQuery, Steps: []history.Step{{SQL: fmt.Sprintf(workload.OptionalSearches[0], "t0"), Params: []history.Value{history.Int64Value(0), history.OmittedValue(), history.NullValue(), history.OmittedValue(), history.OmittedValue()}}}, Probe: true},
+		{Method: history.MethodQuery, Steps: []history.Step{{SQL: "SELECT k, w, b, n FROM t0" + fmt.Sprintf(workload.SwitchOrder, "by_key"), Params: []history.Value{history.StringValue("no_branch")}, PageSize: 2}}, Probe: true},
 	}, []history.Outcome{history.OK, history.OK, history.Fail, history.Fail}
 }
 
@@ -284,7 +305,7 @@ func TestCheckTransactionsJudgesOnlyTheAnswerOfARefusedRead(t *testing.T) {
 		op.Response = &history.Response{Results: []history.StepResult{{
 			Count:   1,
 			Columns: []history.Column{{Name: "k", Type: "INT64"}, {Name: "w", Type: "STRING"}, {Name: "b", Type: "BOOL"}, {Name: "n", Type: "INT64"}},
-			Rows:    [][]history.Value{{history.Int64Value(1), history.StringValue("a"), history.NullValue(), history.Int64Value(startAmount)}},
+			Rows:    [][]history.Value{{history.Int64Value(1), history.StringValue("a"), history.NullValue(), history.Int64Value(workload.StartAmount)}},
 		}}}
 	}
 	for _, i := range []int{2, 3} {

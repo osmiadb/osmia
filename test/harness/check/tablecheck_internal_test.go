@@ -6,8 +6,10 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -47,7 +49,11 @@ func TestCheckNumbersReportsANumberThatACounterGivesTwice(t *testing.T) {
 // of one worker, and batches that do not overlap, do not count.
 func TestCountRuleScenesCountsTheScenesOfTheHistory(t *testing.T) {
 	op := func(w, invoked, ended int, tn string, o history.Outcome, steps ...history.Step) history.Op {
-		req := &history.Request{Method: history.MethodExecuteTx, Tenant: tn, Steps: steps}
+		var tnOpt opt.Val[string]
+		if tn != "" {
+			tnOpt = opt.Some(tn)
+		}
+		req := &history.Request{Tenant: tnOpt, Body: history.ExecuteTxRequest{Steps: steps}}
 		return history.Op{Worker: w, Request: req, Outcome: o, Invoked: invoked, Ended: ended}
 	}
 	i, s := history.Int64Value, history.StringValue
@@ -120,7 +126,7 @@ func TestCheckAutoIncrementsReportsTheBreaks(t *testing.T) {
 		{"a value that the counter never had", withRead(func(_ []history.Op, r []history.Value) { r[4] = history.Uint64Value(*r[4].Uint64 + 1) }), "TX-3", "last_value"},
 		{"a counter of apTable without a tenant", withRead(func(ops []history.Op, _ []history.Value) {
 			req := *ops[fenceOpCounters].Request
-			req.Tenant = ""
+			req.Tenant = opt.None[string]()
 			ops[fenceOpCounters].Request = &req
 		}), "TX-3", "without a tenant"},
 		{"a counter of another tenant", withRead(func(_ []history.Op, r []history.Value) { r[3] = history.StringValue("fence-z") }), "TN-1", "reads the counter of the tenant"},
@@ -136,8 +142,9 @@ func TestCheckAutoIncrementsReportsTheBreaks(t *testing.T) {
 	}
 	raised := slices.Clone(ops)
 	req := *raised[fenceOpFence].Request
-	req.Steps = slices.Clone(req.Steps)
-	req.Steps[1].Params = []history.Value{history.Int64Value(1 << 20)}
+	steps := slices.Clone(req.Steps())
+	steps[1].Params = []history.Value{history.Int64Value(1 << 20)}
+	req = replaceSteps(req, steps)
 	raised[fenceOpFence].Request = &req
 	vs := checkFenceFixture(t, raised, commits, shardOf).Violations()
 	wantViolation(t, "a SET AUTO_INCREMENT above the counter of its entry", vs, "TX-2", "raises it to 1048576")
@@ -176,11 +183,11 @@ func TestCheckRaisesChecksEachNumberAgainstTheRaisesBeforeIt(t *testing.T) {
 	}
 	check := func(first, second int64) []history.Violation {
 		b := &batchRun{
-			ddl:            sqlmodel.NewDDLBatch(cat),
-			numbers:        map[string][]history.Value{},
-			counters:       map[string]bool{},
-			raises:         map[string][]counterRaise{},
-			recorded:       map[string][]history.Value{},
+			ddl:      sqlmodel.NewDDLBatch(cat),
+			numbers:  map[string][]history.Value{},
+			counters: map[string]bool{},
+			raises:   map[string][]counterRaise{},
+			recorded: map[string][]history.Value{},
 		}
 		recorded := []history.Value{history.Int64Value(first), history.Int64Value(second)}
 		b.recorded[key] = recorded
@@ -205,7 +212,7 @@ func TestCheckRaisesChecksEachNumberAgainstTheRaisesBeforeIt(t *testing.T) {
 // TENANT: a failure of another statement of such a batch, such as
 // NOT_NULL_VIOLATION, is an error that the checks compute.
 func TestRowStatementRunsTheStatementsWithoutRows(t *testing.T) {
-	for _, sql := range []string{"SET AUTO_INCREMENT ON " + ApTable + " (id) = $p1", "FENCE TENANT REPLACE $p1", "FENCE TENANT FORCE", "UNFENCE TENANT"} {
+	for _, sql := range []string{"SET AUTO_INCREMENT ON " + workload.ApTable + " (id) = $p1", "FENCE TENANT REPLACE $p1", "FENCE TENANT FORCE", "UNFENCE TENANT"} {
 		p, err := syntax.Parse(sql)
 		if err != nil {
 			t.Fatal(err)

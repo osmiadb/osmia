@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -18,7 +19,7 @@ import (
 // EMIT.
 func TestAlterEmitsLeaveOutTheRowsThatSkipFails(t *testing.T) {
 	d := eventsDefOf(t, evTestID, "CREATE STREAM alt_ev_t (k INT64, w STRING, v Nullable(STRING) DEFAULT 'x')")
-	params := []history.Value{history.Int64Value(7), history.StringValue("m1"), history.StringValue(MarkerEventName + "-k"), history.StringValue("m1")}
+	params := []history.Value{history.Int64Value(7), history.StringValue("m1"), history.StringValue(workload.MarkerEventName + "-k"), history.StringValue("m1")}
 	for _, tc := range []struct {
 		sql      string
 		payloads int
@@ -29,7 +30,7 @@ func TestAlterEmitsLeaveOutTheRowsThatSkipFails(t *testing.T) {
 	} {
 		c := &TxChecker{model: newTxModel(), streams: newStreamChecker(), scenes: Scenes{}, committed: map[int][]logentry.LSN{0: {3}}}
 		c.model.events.hist.Seed("alt_ev_t", 1, d)
-		c.ops = []history.Op{{Request: &history.Request{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: tc.sql, Params: params}}}}}
+		c.ops = []history.Op{{Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: tc.sql, Params: params}}}}}}
 		p, perr := syntax.Parse(tc.sql)
 		if perr != nil {
 			t.Fatal(perr)

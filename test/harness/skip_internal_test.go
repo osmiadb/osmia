@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
@@ -33,47 +34,47 @@ func skipKinds(steps []history.Step) []int {
 // marker, and the aborted batch has an assert. The load of the crash points
 // has a keyed batch too.
 func TestSkipMixOpsCombineATableAnEventAndADeadLetter(t *testing.T) {
-	combined := func(op txOp) bool {
-		kinds := skipKinds(op.steps)
+	combined := func(op workload.TxOp) bool {
+		kinds := skipKinds(op.Steps)
 		return len(kinds) >= 3 && slices.Equal(kinds[:3], []int{check.SkipTable, check.SkipEvent, check.SkipDeadLetter})
 	}
 	for _, seed := range []Seed{1, 2, 3, 37} {
-		l := newTxLoad(seed)
+		l := workload.NewTxLoad(uint64(seed))
 		modes := map[int]int{}
 		seen := map[int64]bool{}
-		for _, w := range l.workers {
-			for i, op := range w.ops {
+		for _, w := range l.Workers {
+			for i, op := range w.Ops {
 				if !combined(op) {
 					continue
 				}
-				m, marked := opMarker(op)
+				m, marked := workload.OpMarker(op)
 				if marked && seen[m] {
 					continue
 				}
 				seen[m] = true
 				switch {
-				case op.dryRun:
-					modes[skipMixDryRun]++
+				case op.DryRun:
+					modes[workload.SkipMixDryRun]++
 					if marked {
-						t.Errorf("seed %d: the dry run %v has a marker", seed, op.steps)
+						t.Errorf("seed %d: the dry run %v has a marker", seed, op.Steps)
 					}
-				case op.commitSteps > 0:
-					if check.SkipKindOf(op.steps[len(op.steps)-op.commitSteps].SQL) == check.SkipNone && check.SkipKindOf(op.steps[len(op.steps)-2].SQL) == check.SkipNone {
+				case op.CommitSteps > 0:
+					if check.SkipKindOf(op.Steps[len(op.Steps)-op.CommitSteps].SQL) == check.SkipNone && check.SkipKindOf(op.Steps[len(op.Steps)-2].SQL) == check.SkipNone {
 						t.Errorf("seed %d: the Transaction has no statement with ON ROW ERROR SKIP in CommitTx.steps", seed)
 					}
-					modes[skipMixCommitSteps]++
-				case op.rollback || op.steps[0].Assert != nil:
-					modes[skipMixAborted]++
-				case op.key != "" && slices.ContainsFunc(w.ops[i+1:], func(o txOp) bool { return o.key == op.key }):
-					modes[skipMixKeyed]++
+					modes[workload.SkipMixCommitSteps]++
+				case op.Rollback || op.Steps[0].Assert != nil:
+					modes[workload.SkipMixAborted]++
+				case op.Key != "" && slices.ContainsFunc(w.Ops[i+1:], func(o workload.TxOp) bool { return o.Key == op.Key }):
+					modes[workload.SkipMixKeyed]++
 				default:
 					t.Errorf("seed %d: the combined request %+v is of no way of skipMixModes", seed, op)
 				}
 			}
 		}
-		for mode := range skipMixModes {
-			want := skipMixOps / skipMixModes
-			if mode < skipMixOps%skipMixModes {
+		for mode := range workload.SkipMixModes {
+			want := workload.SkipMixOps / workload.SkipMixModes
+			if mode < workload.SkipMixOps%workload.SkipMixModes {
 				want++
 			}
 			if modes[mode] != want {
@@ -82,9 +83,9 @@ func TestSkipMixOpsCombineATableAnEventAndADeadLetter(t *testing.T) {
 		}
 		crash := newCrashTxLoad(seed)
 		keyed := 0
-		for _, w := range crash.workers {
-			for _, op := range w.ops {
-				if combined(op) && op.key != "" {
+		for _, w := range crash.Workers {
+			for _, op := range w.Ops {
+				if combined(op) && op.Key != "" {
 					keyed++
 				}
 			}
@@ -100,7 +101,7 @@ func TestSkipMixOpsCombineATableAnEventAndADeadLetter(t *testing.T) {
 // an INSERT into a table, an EMIT, and an INSERT INTO dead_letters(), whose
 // columns w name the markers of their batches.
 func TestSQLSkipStatementsAreATableAnEventAndADeadLetter(t *testing.T) {
-	sqls := sqlSkipStatements(sqlSkipCLIMarkers, newTxLoad(Seed(1)).tenantTables[0])
+	sqls := sqlSkipStatements(sqlSkipCLIMarkers, workload.NewTxLoad(1).TenantTables[0])
 	var kinds []int
 	for _, sql := range sqls {
 		if _, err := syntax.Parse(sql); err != nil {
@@ -121,7 +122,7 @@ func TestSQLSkipStatementsAreATableAnEventAndADeadLetter(t *testing.T) {
 		if !ok {
 			t.Fatalf("the INSERT writes w = %v, want a literal", row[1])
 		}
-		if m, ok := check.WriterMarker(lit.Text); !ok || m != sqlSkipCLIMarkers+1 {
+		if m, ok := workload.WriterMarker(lit.Text); !ok || m != sqlSkipCLIMarkers+1 {
 			t.Errorf("the INSERT writes w = %q, want the writer of the marker %d", lit.Text, sqlSkipCLIMarkers+1)
 		}
 	}
@@ -150,14 +151,23 @@ func skipAnswer(steps []history.Step, errs bool) []history.StepResult {
 // requests of a load, and that it counts none for requests that skipped no
 // row, that rolled back, or that failed otherwise.
 func TestCountSkipScenesCountsTheSkipsOfTheHistory(t *testing.T) {
-	_, p := newTxLoadWithPlanner(Seed(1))
+	_, p := workload.NewTxLoadWithPlanner(1)
 	rng := rand.New(rand.NewPCG(1, 2))
-	keyed := p.skipMixOp(rng, skipMixKeyed)[0]
-	tx := p.skipMixOp(rng, skipMixCommitSteps)[0]
-	dry := p.skipMixOp(rng, skipMixDryRun)[0]
-	opOf := func(op txOp, method string, o history.Outcome, reason string, errs bool, edit func(*history.Request, *history.Response)) history.Op {
-		req := &history.Request{Method: method, Tenant: op.tenant, Steps: op.steps, DryRun: op.dryRun, CommitSteps: op.commitSteps}
-		res := &history.Response{Results: skipAnswer(op.steps, errs)}
+	keyed := p.SkipMixOp(rng, workload.SkipMixKeyed)[0]
+	tx := p.SkipMixOp(rng, workload.SkipMixCommitSteps)[0]
+	dry := p.SkipMixOp(rng, workload.SkipMixDryRun)[0]
+	opOf := func(op workload.TxOp, method string, o history.Outcome, reason string, errs bool, edit func(*history.Request, *history.Response)) history.Op {
+		var body history.RequestBody
+		switch method {
+		case history.MethodExecuteTx:
+			body = history.ExecuteTxRequest{Steps: op.Steps, DryRun: op.DryRun}
+		case history.MethodTransaction:
+			body = history.TransactionRequest{Steps: op.Steps, CommitSteps: op.CommitSteps}
+		default:
+			t.Fatalf("unexpected method %q", method)
+		}
+		req := &history.Request{Tenant: optString(op.Tenant), Body: body}
+		res := &history.Response{Results: skipAnswer(op.Steps, errs)}
 		if edit != nil {
 			edit(req, res)
 		}
@@ -167,9 +177,9 @@ func TestCountSkipScenesCountsTheSkipsOfTheHistory(t *testing.T) {
 		return history.Op{Request: req, Outcome: o, Reason: reason, Response: res}
 	}
 	rowScenes := map[int]string{check.SkipTable: check.SceneSkipTableRows, check.SkipEvent: check.SceneSkipEventRows, check.SkipDeadLetter: check.SceneSkipDeadLetterRows}
-	rowsOf := func(op txOp, extra check.Scenes) check.Scenes {
+	rowsOf := func(op workload.TxOp, extra check.Scenes) check.Scenes {
 		s := check.Scenes{check.SceneSkipCombined: 1}
-		for _, st := range op.steps {
+		for _, st := range op.Steps {
 			if k := check.SkipKindOf(st.SQL); k != check.SkipNone && strings.Contains(st.SQL, " RETURNING ") {
 				s[rowScenes[k]]++
 			}

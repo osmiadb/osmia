@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
@@ -48,49 +49,49 @@ const (
 // so both have a row at the key 1, and each has a child of it in acTable.
 // In emTable, the tenant ta has the row 0, its reports 1 and 2, and 3, the
 // report of 1.
-func ruleRequests() []txOp {
+func ruleRequests() []workload.TxOp {
 	i, s, null := history.Int64Value, history.StringValue, history.NullValue()
 	step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
-	query := func(sql string, params ...history.Value) txOp {
-		return txOp{method: history.MethodQuery, steps: []history.Step{step(sql, params...)}}
+	query := func(sql string, params ...history.Value) workload.TxOp {
+		return workload.TxOp{Method: history.MethodQuery, Steps: []history.Step{step(sql, params...)}}
 	}
-	batch := func(tn string, steps ...history.Step) txOp {
-		return txOp{method: history.MethodExecuteTx, tenant: tn, steps: steps}
+	batch := func(tn string, steps ...history.Step) workload.TxOp {
+		return workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: steps}
 	}
-	ddl := []history.Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}}
-	for _, sql := range createRuleTables {
+	ddl := []history.Step{{SQL: workload.CreateTenantType}, {SQL: workload.CreateMarkerTable}, {SQL: workload.CreateTenantMarkerTable}}
+	for _, sql := range workload.CreateRuleTables {
 		ddl = append(ddl, history.Step{SQL: sql})
 	}
-	return []txOp{
-		rDDL: {method: history.MethodExecuteTx, steps: ddl, key: ddlMarkerKey(10)},
+	return []workload.TxOp{
+		rDDL: {Method: history.MethodExecuteTx, Steps: ddl, Key: workload.DDLMarkerKey(10)},
 		rSetupShared: batch("",
 			step("INSERT INTO np (id, u, c, w) VALUES ($p1, $p2, $p3, $p4), ($p5, $p6, $p7, $p8)", i(0), i(0), i(0), s("a"), i(1), i(1), i(1), s("b")),
 			step("INSERT INTO nc (id, p, w) VALUES ($p1, $p2, $p3)", i(10), i(0), s("c")),
-			check.MarkerStep(1)),
+			workload.MarkerStep(1)),
 		rSetupTA: batch("ta",
 			step("INSERT INTO ap (n, w) VALUES ($p1, $p2), ($p3, $p4)", i(100), s("a1"), i(90), s("a2")),
 			step("INSERT INTO ac (p, k, w) VALUES ($p1, $p2, $p3)", i(1), i(0), s("x")),
 			step("INSERT INTO em (id, m, w) VALUES ($p1, $p2, $p3), ($p4, $p5, $p6), ($p7, $p8, $p9), ($p10, $p11, $p12)",
 				i(0), null, s("e0"), i(1), i(0), s("e1"), i(2), i(0), s("e2"), i(3), i(1), s("e3")),
-			check.MarkerStepIn("ta", 11)),
+			workload.MarkerStepIn("ta", 11)),
 		rSetupTB: batch("tb",
 			step("INSERT INTO ap (n, w) VALUES ($p1, $p2)", i(100), s("b1")),
 			step("INSERT INTO ac (p, k, w) VALUES ($p1, $p2, $p3)", i(1), i(0), s("y")),
-			check.MarkerStepIn("tb", 12)),
-		rPaths:      query("CROSS TENANT " + check.PathsAndChildren),
+			workload.MarkerStepIn("tb", 12)),
+		rPaths:      query("CROSS TENANT " + workload.PathsAndChildren),
 		rChildren:   query("CROSS TENANT SELECT x.g, x.id, x.n, x.d, ARRAY(SELECT c.k FROM ac AS c WHERE c.p = x.id AND c.g = x.g ORDER BY k) AS ks FROM ap AS x"),
 		rChildPaths: query("CROSS TENANT SELECT c.g, c.p, c.pl.n, c.pl.d FROM ac AS c"),
 		rIn:         query("SELECT c.id FROM nc AS c WHERE c.p IN (SELECT x.id FROM np AS x WHERE x.c = $p1)", i(0)),
-		rUnique:     batch("", step("INSERT INTO np (id, u, c, w) VALUES ($p1, $p2, $p3, $p4)", i(5), i(1), i(0), s("f")), check.MarkerStep(2)),
-		rCheck:      batch("ta", step("UPDATE ap SET n = n + $p1, w = $p2 WHERE id = $p3", i(-200), s("f"), i(1)), check.MarkerStepIn("ta", 3)),
-		rReference:  batch("tb", step("INSERT INTO ac (p, k, w) VALUES ($p1, $p2, $p3)", i(2), i(5), s("f")), check.MarkerStepIn("tb", 4)),
-		rDependents: batch("", step("DELETE FROM np WHERE id = $p1", i(0)), check.MarkerStep(5)),
+		rUnique:     batch("", step("INSERT INTO np (id, u, c, w) VALUES ($p1, $p2, $p3, $p4)", i(5), i(1), i(0), s("f")), workload.MarkerStep(2)),
+		rCheck:      batch("ta", step("UPDATE ap SET n = n + $p1, w = $p2 WHERE id = $p3", i(-200), s("f"), i(1)), workload.MarkerStepIn("ta", 3)),
+		rReference:  batch("tb", step("INSERT INTO ac (p, k, w) VALUES ($p1, $p2, $p3)", i(2), i(5), s("f")), workload.MarkerStepIn("tb", 4)),
+		rDependents: batch("", step("DELETE FROM np WHERE id = $p1", i(0)), workload.MarkerStep(5)),
 		rNumbers: batch("ta",
 			step("INSERT INTO ap (n, w) VALUES ($p1, $p2), ($p3, $p4) RETURNING id, n, d", i(100), s("a3"), i(80), s("a4")),
 			step("UPDATE ap SET n = n + $p1, w = $p2 WHERE id = $p3 RETURNING id, n, d", i(10), s("a1"), i(1)),
-			check.MarkerStepIn("ta", 6)),
-		rIndexed: batch("", step("UPDATE np SET c = $p1, u = $p2, w = $p3 WHERE id = $p4", i(2), null, s("b"), i(1)), check.MarkerStep(7)),
-		rManager: batch("ta", step("DELETE FROM em WHERE id = $p1 OR m = $p2", i(1), i(1)), check.MarkerStepIn("ta", 8)),
+			workload.MarkerStepIn("ta", 6)),
+		rIndexed: batch("", step("UPDATE np SET c = $p1, u = $p2, w = $p3 WHERE id = $p4", i(2), null, s("b"), i(1)), workload.MarkerStep(7)),
+		rManager: batch("ta", step("DELETE FROM em WHERE id = $p1 OR m = $p2", i(1), i(1)), workload.MarkerStepIn("ta", 8)),
 		rAfter:   query("SELECT x.id, x.u, x.c FROM np AS x WHERE x.c = $p1", i(2)),
 	}
 }
@@ -184,9 +185,13 @@ func withParam(ops []history.Op, i, j, k int, v history.Value) []history.Op {
 	ops = slices.Clone(ops)
 	op := ops[i]
 	req := *op.Request
-	req.Steps = slices.Clone(req.Steps)
-	req.Steps[j].Params = slices.Clone(req.Steps[j].Params)
-	req.Steps[j].Params[k] = v
+	steps := slices.Clone(req.Steps())
+	steps[j].Params = slices.Clone(steps[j].Params)
+	steps[j].Params[k] = v
+	req, err := req.WithSteps(steps)
+	if err != nil {
+		panic(err)
+	}
 	op.Request = &req
 	ops[i] = op
 	return ops
@@ -243,7 +248,7 @@ func TestCheckTransactionsReportsAPathAndChildrenOfAnotherTenant(t *testing.T) {
 // expression gives writes that its statements do not give (TX-3).
 func TestCheckTransactionsReportsAGeneratedColumnOfAnotherValue(t *testing.T) {
 	ops, commits, state := ruleScript(t)
-	ap := tableOf(t, state, check.ApTable)
+	ap := tableOf(t, state, workload.ApTable)
 	d, _ := ap.ColumnIndexByName("d")
 	k := commitOf(t, commits, 6)
 	commits = slices.Clone(commits)
@@ -274,7 +279,7 @@ func TestCheckTransactionsReportsAGeneratedColumnOfAnotherValue(t *testing.T) {
 // entry that no statement writes, breaks TX-2.
 func TestCheckTransactionsReportsTheEntriesOfAnIndexThatNoStatementWrites(t *testing.T) {
 	ops, commits, state := ruleScript(t)
-	np := tableOf(t, state, check.NpTable)
+	np := tableOf(t, state, workload.NpTable)
 	k := commitOf(t, commits, 7)
 	isEntry := func(eff logentry.Mutation) bool {
 		p, ok := eff.(logentry.TablePut)
@@ -302,7 +307,7 @@ func TestCheckTransactionsReportsTheEntriesOfAnIndexThatNoStatementWrites(t *tes
 // no statement of its batch takes breaks TX-2.
 func TestCheckTransactionsReportsACounterThatNoStatementTakes(t *testing.T) {
 	ops, commits, state := ruleScript(t)
-	ap := tableOf(t, state, check.ApTable)
+	ap := tableOf(t, state, workload.ApTable)
 	id, _ := ap.ColumnIndexByName("id")
 	key, err := check.CounterKey(ap, id, "tb")
 	if err != nil {
@@ -323,21 +328,21 @@ func TestCheckTransactionsReportsACounterThatNoStatementTakes(t *testing.T) {
 func TestCheckTransactionsTransientTenantRowIDDoesNotCollideAcrossTenants(t *testing.T) {
 	i, s := history.Int64Value, history.StringValue
 	step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
-	batch := func(tn string, steps ...history.Step) txOp {
-		return txOp{method: history.MethodExecuteTx, tenant: tn, steps: steps}
+	batch := func(tn string, steps ...history.Step) workload.TxOp {
+		return workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: steps}
 	}
-	reqs := []txOp{
-		{method: history.MethodExecuteTx, steps: []history.Step{{SQL: createTenantType}, {SQL: createTenantMarkerTable}, {SQL: createRuleTables[2]}}, key: ddlMarkerKey(10)},
+	reqs := []workload.TxOp{
+		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: workload.CreateTenantType}, {SQL: workload.CreateTenantMarkerTable}, {SQL: workload.CreateRuleTables[2]}}, Key: workload.DDLMarkerKey(10)},
 		batch("tenant-0",
 			step("INSERT INTO ap (n, w) VALUES ($p1, $p2), ($p3, $p4)", i(100), s("t0-1"), i(100), s("t0-2")),
-			check.MarkerStepIn("tenant-0", 1)),
+			workload.MarkerStepIn("tenant-0", 1)),
 		batch("tenant-1",
 			step("INSERT INTO ap (n, w) VALUES ($p1, $p2)", i(100), s("t1-1")),
-			check.MarkerStepIn("tenant-1", 2)),
+			workload.MarkerStepIn("tenant-1", 2)),
 		batch("tenant-1",
 			step("INSERT INTO ap (n, w) VALUES ($p1, $p2)", i(100), s("t1-2")),
 			step("DELETE FROM ap WHERE id = $p1", i(2)),
-			check.MarkerStepIn("tenant-1", 3)),
+			workload.MarkerStepIn("tenant-1", 3)),
 	}
 	want := []history.Outcome{history.OK, history.OK, history.OK, history.OK}
 	ops, commits, state := runScript(t, reqs, want)
@@ -359,8 +364,8 @@ func TestCheckTransactionsReportsARowOfASkippedInputRow(t *testing.T) {
 	ops, commits, _ := skipScript(t)
 	commits = slices.Clone(commits)
 	k := commitOf(t, commits, 2)
-	written := rowKeyIn(t, commits, check.NpTable, history.Int64Value(3), history.NullValue(), history.Int64Value(1), history.StringValue("b"))
-	skipped := rowKeyIn(t, commits, check.NpTable, history.Int64Value(5), history.NullValue(), history.Int64Value(1), history.StringValue("b"))
+	written := rowKeyIn(t, commits, workload.NpTable, history.Int64Value(3), history.NullValue(), history.Int64Value(1), history.StringValue("b"))
+	skipped := rowKeyIn(t, commits, workload.NpTable, history.Int64Value(5), history.NullValue(), history.Int64Value(1), history.StringValue("b"))
 	commits[k] = editEntry(t, commits[k], func(mutations []logentry.Mutation) []logentry.Mutation {
 		for _, m := range mutations {
 			if p, ok := m.(logentry.TablePut); ok && bytes.Equal(p.Key, written) {
@@ -377,7 +382,7 @@ func TestCheckTransactionsReportsARowOfASkippedInputRow(t *testing.T) {
 // key is in the span that span gives for the table np.
 func rowIDPutOf(t *testing.T, commits []history.Commit, m int64, span func(ids.ObjectID) keyspace.Span) logentry.TablePut {
 	t.Helper()
-	np := rowSpanOf(t, commits, check.NpTable)
+	np := rowSpanOf(t, commits, workload.NpTable)
 	id, err := check.RowTable(np.Start)
 	if err != nil {
 		t.Fatal(err)
@@ -443,7 +448,7 @@ func TestCheckTransactionsReportsTheNumberOfASkippedInputRow(t *testing.T) {
 		t.Fatalf("the insert into ap of the skip script gave the numbers %d and %d, with no number between them for its skipped row", first, second)
 	}
 	tables := tablesAfter(t, commits)
-	ap := tables[check.ApTable]
+	ap := tables[workload.ApTable]
 	g, err := sqlmodel.TenantValue(ap.Columns[0], "ta")
 	if err != nil {
 		t.Fatal(err)

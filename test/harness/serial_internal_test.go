@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/test/harness/history"
 
@@ -23,8 +24,8 @@ const opReadOnly = scriptLen
 
 // serialRequests are the requests of scriptRequests, and then a batch that
 // only reads two tables.
-func serialRequests() []txOp {
-	return append(scriptRequests(), txOp{method: history.MethodExecuteTx, steps: []history.Step{selectAll("t0"), selectAll("t1")}})
+func serialRequests() []workload.TxOp {
+	return append(scriptRequests(), workload.TxOp{Method: history.MethodExecuteTx, Steps: []history.Step{workload.SelectAll("t0"), workload.SelectAll("t1")}})
 }
 
 // serialScript runs serialRequests on a server, and returns the history,
@@ -92,8 +93,12 @@ func TestCheckSerialReportsACommittedBatchThatFailsInTheSerialRun(t *testing.T) 
 	// The serial run sends the transfer E to a table that does not exist.
 	op := ops[opTransferE]
 	req := *op.Request
-	req.Steps = slices.Clone(req.Steps)
-	req.Steps[0].SQL = strings.Replace(req.Steps[0].SQL, "t0", "t9", 1)
+	steps := slices.Clone(req.Steps())
+	steps[0].SQL = strings.Replace(steps[0].SQL, "t0", "t9", 1)
+	req, err := req.WithSteps(steps)
+	if err != nil {
+		t.Fatal(err)
+	}
 	op.Request = &req
 	ops[opTransferE] = op
 	serialReports(t, ops, commits, state, "the transaction of operation 8, committed at LSN", "fails in the serial run with the error OBJECT_NOT_FOUND")
@@ -104,7 +109,7 @@ func TestCheckSerialReportsABatchThatOnlyReadsWithResultsOfNoState(t *testing.T)
 	ops = slices.Clone(ops)
 	op := ops[opReadOnly]
 	res := &history.Response{Results: slices.Clone(op.Response.Results)}
-	res.Results[1].Rows = append(slices.Clone(res.Results[1].Rows), []history.Value{history.Int64Value(99), history.StringValue("x"), history.NullValue(), history.Int64Value(startAmount)})
+	res.Results[1].Rows = append(slices.Clone(res.Results[1].Rows), []history.Value{history.Int64Value(99), history.StringValue("x"), history.NullValue(), history.Int64Value(workload.StartAmount)})
 	op.Response = res
 	ops[opReadOnly] = op
 	serialReports(t, ops, commits, state, "the transaction of operation 24, which only reads, gives its results in the serial run on no state of the run", "gives other rows for statement 1 than the serial run: rows only in the run: 1, such as")
@@ -135,19 +140,19 @@ const (
 // purgedKeyRequests send a key of the tenant a, PURGE TENANT of a, and the
 // key again. The purge removes the row of the key and the record of the
 // key, so the second send runs again and updates no row.
-func purgedKeyRequests() []txOp {
-	key := txOp{method: history.MethodExecuteTx, tenant: "a", key: "key-p", steps: []history.Step{
+func purgedKeyRequests() []workload.TxOp {
+	key := workload.TxOp{Method: history.MethodExecuteTx, Tenant: "a", Key: "key-p", Steps: []history.Step{
 		{SQL: "UPDATE tn0 SET n = n + $p1, w = $p2 WHERE k = $p3 RETURNING k, n", Params: []history.Value{history.Int64Value(1), history.StringValue("p"), history.Int64Value(1)}},
-		check.MarkerStepIn("a", 3),
+		workload.MarkerStepIn("a", 3),
 	}}
-	return []txOp{
+	return []workload.TxOp{
 		opPurgedKeySetup: scriptRequests()[opSetup],
-		opPurgedKeyRow: {method: history.MethodExecuteTx, tenant: "a", steps: []history.Step{
-			{SQL: "INSERT INTO tn0 " + insertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{history.Int64Value(1), history.StringValue("r"), history.NullValue(), history.Int64Value(startAmount)}},
-			check.MarkerStepIn("a", 2),
+		opPurgedKeyRow: {Method: history.MethodExecuteTx, Tenant: "a", Steps: []history.Step{
+			{SQL: "INSERT INTO tn0 " + workload.InsertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{history.Int64Value(1), history.StringValue("r"), history.NullValue(), history.Int64Value(workload.StartAmount)}},
+			workload.MarkerStepIn("a", 2),
 		}},
 		opPurgedKeyFirst:  key,
-		opPurgedKeyPurge:  {method: history.MethodExecuteTx, tenant: "a", steps: []history.Step{{SQL: "PURGE TENANT"}, check.MarkerStepIn("a", 4)}},
+		opPurgedKeyPurge:  {Method: history.MethodExecuteTx, Tenant: "a", Steps: []history.Step{{SQL: "PURGE TENANT"}, workload.MarkerStepIn("a", 4)}},
 		opPurgedKeySecond: key,
 	}
 }
@@ -227,22 +232,22 @@ func TestCheckSerialStateReportsAKeyThatTheSerialRunDoesNotWrite(t *testing.T) {
 }
 
 func TestCheckSerialStateReportsStreamDivergence(t *testing.T) {
-	reqs := []txOp{
-		{method: history.MethodExecuteTx, steps: []history.Step{
-			{SQL: createMarkerTable},
-			{SQL: "CREATE TYPE " + check.NomCodeType + " AS STRING"}, {SQL: createRuleTables[0]},
-			{SQL: check.GlobalKeepSpec.Create()},
-		}, key: ddlMarkerKey(1)},
-		{method: history.MethodExecuteTx, steps: []history.Step{
-			{SQL: "EMIT INTO " + check.GlobalKeepStream + " (type, payload) VALUES ($p1, $p2)", Params: []history.Value{history.StringValue("order.created"), history.BytesValue([]byte("e1.0;ok"))}},
-			{SQL: "INSERT INTO " + check.MarkerTable + " (id) VALUES ($p1)", Params: []history.Value{history.Int64Value(2)}},
+	reqs := []workload.TxOp{
+		{Method: history.MethodExecuteTx, Steps: []history.Step{
+			{SQL: workload.CreateMarkerTable},
+			{SQL: "CREATE TYPE " + workload.NomCodeType + " AS STRING"}, {SQL: workload.CreateRuleTables[0]},
+			{SQL: workload.GlobalKeepSpec.Create()},
+		}, Key: workload.DDLMarkerKey(1)},
+		{Method: history.MethodExecuteTx, Steps: []history.Step{
+			{SQL: "EMIT INTO " + workload.GlobalKeepStream + " (type, payload) VALUES ($p1, $p2)", Params: []history.Value{history.StringValue("order.created"), history.BytesValue([]byte("e1.0;ok"))}},
+			{SQL: "INSERT INTO " + workload.MarkerTable + " (id) VALUES ($p1)", Params: []history.Value{history.Int64Value(2)}},
 		}},
 	}
 	ops, commits, state := runScript(t, reqs, []history.Outcome{history.OK, history.OK})
 	if vs := runSerialCheck(t, ops, commits, state); len(vs) > 0 {
 		t.Fatalf("runSerialCheck on a clean script reported %v, want none", vs)
 	}
-	keepTarget, err := catalog.DecodeNameTarget([]byte(state.Tables[string(catalog.NameKey(catalog.PublicID, check.GlobalKeepStream))]))
+	keepTarget, err := catalog.DecodeNameTarget([]byte(state.Tables[string(catalog.NameKey(catalog.PublicID, workload.GlobalKeepStream))]))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,7 +258,7 @@ func TestCheckSerialStateReportsStreamDivergence(t *testing.T) {
 			Tables:  maps.Clone(state.Tables),
 			Streams: map[logentry.StreamID][]history.StreamEvent{keepID: nil},
 		}
-		serialReports(t, ops, commits, m, "the Stream "+check.GlobalKeepStream+" has other events")
+		serialReports(t, ops, commits, m, "the Stream "+workload.GlobalKeepStream+" has other events")
 	})
 }
 
@@ -274,13 +279,13 @@ func TestCheckSerialTakesAPageThatStoppedAtTheLimitOfItsScanAtOtherRowIDs(t *tes
 		return history.Step{SQL: "INSERT INTO tn1 (g, k, w, b, n) VALUES ($p1, $p2, $p3, $p4, 100)", Params: []history.Value{history.StringValue(tn), history.Int64Value(k), history.StringValue(w), b}}
 	}
 	page := history.Step{SQL: "SELECT g, k, n, b, w FROM tn1 WHERE (b = true OR n >= $p1) AND NOT (b = false) ORDER BY n ASC", Params: []history.Value{history.Int64Value(95)}, PageSize: 2, PageDir: history.PageForward}
-	reqs := []txOp{
-		{method: history.MethodExecuteTx, steps: []history.Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: "CREATE TABLE tn1 (g h_tenant, k INT64, w STRING, b Nullable(BOOL), n INT64, PRIMARY KEY (k), INDEX (b), INDEX (n)) TENANT KEY (g)"}}, key: ddlMarkerKey(1)},
-		{method: history.MethodExecuteTx, tenant: tn, steps: []history.Step{insert(1053758, "m1295", history.BoolValue(true)), check.MarkerStepIn(tn, 2)}},
+	reqs := []workload.TxOp{
+		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: workload.CreateTenantType}, {SQL: workload.CreateMarkerTable}, {SQL: workload.CreateTenantMarkerTable}, {SQL: "CREATE TABLE tn1 (g h_tenant, k INT64, w STRING, b Nullable(BOOL), n INT64, PRIMARY KEY (k), INDEX (b), INDEX (n)) TENANT KEY (g)"}}, Key: workload.DDLMarkerKey(1)},
+		{Method: history.MethodExecuteTx, Tenant: tn, Steps: []history.Step{insert(1053758, "m1295", history.BoolValue(true)), workload.MarkerStepIn(tn, 2)}},
 		// The second row has the key of the row before, so the batch fails.
-		{method: history.MethodExecuteTx, tenant: tn, steps: []history.Step{insert(5, "x", history.BoolValue(false)), insert(1053758, "x", history.BoolValue(false)), check.MarkerStepIn(tn, 3)}},
-		{method: history.MethodExecuteTx, tenant: tn, steps: []history.Step{insert(1051141, "m641", history.BoolValue(true)), insert(1051142, "m641", history.NullValue()), check.MarkerStepIn(tn, 4)}},
-		{method: history.MethodTransaction, tenant: tn, readOnly: true, steps: []history.Step{page}},
+		{Method: history.MethodExecuteTx, Tenant: tn, Steps: []history.Step{insert(5, "x", history.BoolValue(false)), insert(1053758, "x", history.BoolValue(false)), workload.MarkerStepIn(tn, 3)}},
+		{Method: history.MethodExecuteTx, Tenant: tn, Steps: []history.Step{insert(1051141, "m641", history.BoolValue(true)), insert(1051142, "m641", history.NullValue()), workload.MarkerStepIn(tn, 4)}},
+		{Method: history.MethodTransaction, Tenant: tn, ReadOnly: true, Steps: []history.Step{page}},
 	}
 	ops, commits, state := runScript(t, reqs, []history.Outcome{history.OK, history.OK, history.Fail, history.OK, history.OK})
 	if r := ops[4].Response.Results[0]; r.Count != 1 || r.NextPageToken == "" {

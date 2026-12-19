@@ -848,10 +848,15 @@ func CheckCatalogSync(frames []commitlog.FrameEntry, ops []history.Op) []history
 	earliestInvoked := map[ddlKeyID]int{}
 	replayEnds := map[ddlKeyID][]int{}
 	for _, op := range ops {
-		if op.Request == nil || op.Request.Method != history.MethodExecuteTx || op.Request.Key == "" || op.Request.IsKeyReuseProbe() {
+		if op.Request == nil || op.Request.Method() != history.MethodExecuteTx || op.Request.IsKeyReuseProbe() {
 			continue
 		}
-		k := ddlKeyID{life: op.Request.Life, tenant: op.Request.Tenant, key: op.Request.Key}
+		key, hasKey := op.Request.Key().Get()
+		if !hasKey {
+			continue
+		}
+		tn, _ := op.Request.Tenant.Get()
+		k := ddlKeyID{life: op.Request.Life, tenant: tn, key: key}
 		if Replayed(op) {
 			if op.Outcome == history.OK && op.Ended >= 0 {
 				replayEnds[k] = append(replayEnds[k], op.Ended)
@@ -869,10 +874,12 @@ func CheckCatalogSync(frames []commitlog.FrameEntry, ops []history.Op) []history
 		if op.Outcome == history.OK {
 			return op.Invoked, op.Ended, true
 		}
-		if op.Outcome != history.Unknown || op.Request.Key == "" || op.Request.IsKeyReuseProbe() {
+		key, hasKey := op.Request.Key().Get()
+		if op.Outcome != history.Unknown || !hasKey || op.Request.IsKeyReuseProbe() {
 			return op.Invoked, op.Ended, false
 		}
-		k := ddlKeyID{life: op.Request.Life, tenant: op.Request.Tenant, key: op.Request.Key}
+		tn, _ := op.Request.Tenant.Get()
+		k := ddlKeyID{life: op.Request.Life, tenant: tn, key: key}
 		if hasDirectOK[k] {
 			return op.Invoked, op.Ended, false
 		}
@@ -899,10 +906,10 @@ func CheckCatalogSync(frames []commitlog.FrameEntry, ops []history.Op) []history
 	}
 	var ddls []ddlEvent
 	for _, op := range ops {
-		if op.Request == nil || op.Request.Method != history.MethodExecuteTx || Replayed(op) {
+		if op.Request == nil || op.Request.Method() != history.MethodExecuteTx || Replayed(op) {
 			continue
 		}
-		for _, st := range op.Request.Steps {
+		for _, st := range op.Request.Steps() {
 			p, err := syntax.Parse(st.SQL)
 			if err != nil {
 				continue
@@ -974,7 +981,7 @@ func CheckCatalogSync(frames []commitlog.FrameEntry, ops []history.Op) []history
 		} else if missingPartOfTable(op.Error) {
 			continue
 		} else if op.Error == "" || !strings.Contains(op.Error, " does not exist") {
-			for _, st := range op.Request.Steps {
+			for _, st := range op.Request.Steps() {
 				p, err := syntax.Parse(st.SQL)
 				if err != nil {
 					continue
@@ -1021,9 +1028,9 @@ func CheckCatalogSync(frames []commitlog.FrameEntry, ops []history.Op) []history
 			}
 			if !droppedSinceCreate {
 				msg := fmt.Sprintf("operation %d referencing table %q failed with OBJECT_NOT_FOUND after CREATE TABLE succeeded with no overlapping DROP TABLE", op.ID, tname)
-				if op.Request.MinCatalogVersion != "" {
-					if _, err := strconv.ParseUint(op.Request.MinCatalogVersion, 10, 64); err == nil {
-						msg += fmt.Sprintf(" (x-osmia-min-catalog-version=%s)", op.Request.MinCatalogVersion)
+				if minCat, ok := op.Request.MinCatalogVersion.Get(); ok {
+					if _, err := strconv.ParseUint(minCat, 10, 64); err == nil {
+						msg += fmt.Sprintf(" (x-osmia-min-catalog-version=%s)", minCat)
 					}
 				}
 				vs = append(vs, ShardViolation("SH-3", "%s", msg))

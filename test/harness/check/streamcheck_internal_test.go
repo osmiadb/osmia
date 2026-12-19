@@ -7,8 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -82,7 +84,18 @@ type streamEventOf struct {
 // ended with the outcome o and the response res, and returns its index.
 func (h *streamHistory) addOp(method, tenant string, o history.Outcome, res *history.Response, steps ...history.Step) int {
 	i := len(h.ops)
-	h.ops = append(h.ops, history.Op{ID: i, Request: &history.Request{Method: method, Tenant: tenant, Steps: steps}, Outcome: o, Response: res, Invoked: 2 * i, Ended: 2*i + 1})
+	var tnOpt opt.Val[string]
+	if tenant != "" {
+		tnOpt = opt.Some(tenant)
+	}
+	var body history.RequestBody = history.ExecuteTxRequest{Steps: steps}
+	switch method {
+	case history.MethodQuery:
+		body = history.QueryRequest{Step: steps[0]}
+	case history.MethodTransaction:
+		body = history.TransactionRequest{Steps: steps}
+	}
+	h.ops = append(h.ops, history.Op{ID: i, Request: &history.Request{Tenant: tnOpt, Body: body}, Outcome: o, Response: res, Invoked: 2 * i, Ended: 2*i + 1})
 	return i
 }
 
@@ -92,14 +105,14 @@ func (h *streamHistory) addOp(method, tenant string, o history.Outcome, res *his
 func eventOf(tn string, seq uint64, m int64, k int, size int) logentry.StreamEvent {
 	e := logentry.StreamEvent{Seq: seq, EmittedAt: int64(seq) * 1000, VisibleAt: int64(seq) * 1000, HasTenant: tn != "", TenantTypeID: sqlmodel.TenantType, Tenant: tn}
 	e.EventID[0], e.EventID[1], e.EventID[15] = byte(m), byte(k), byte(seq)
-	e.Payload = loadEventBytes("order.created", EventTag(m, k)+strings.Repeat("x", size))
+	e.Payload = loadEventBytes("order.created", workload.EventTag(m, k)+strings.Repeat("x", size))
 	return e
 }
 
 // loadEventBytes returns the bytes of the columns of an event of the load
 // of the type typ and the payload payload.
 func loadEventBytes(typ, payload string) []byte {
-	data, err := access.EncodeEventColumns(eventDecodeColumns, []types.Value{types.StringValue(typ), types.BytesValue(payload)})
+	data, err := access.EncodeEventColumns(workload.EventDecodeColumns, []types.Value{types.StringValue(typ), types.BytesValue(payload)})
 	if err != nil {
 		panic(err)
 	}
@@ -169,7 +182,7 @@ func (h *streamHistory) checker() *TxChecker {
 	for i, op := range h.ops {
 		c.group[i] = -1
 		var stmts []syntax.Statement
-		for _, s := range op.Request.Steps {
+		for _, s := range op.Request.Steps() {
 			p, err := syntax.Parse(s.SQL)
 			if err != nil {
 				h.t.Fatal(err)
@@ -178,7 +191,7 @@ func (h *streamHistory) checker() *TxChecker {
 		}
 		c.statements = append(c.statements, stmts)
 	}
-	for id, name := range map[logentry.StreamID]string{keepID: "ev_keep", limitID: "ev_drop", schedID: SchedStream} {
+	for id, name := range map[logentry.StreamID]string{keepID: "ev_keep", limitID: "ev_drop", schedID: workload.SchedStream} {
 		c.streams.names[id], c.streams.ids[name] = name, id
 		c.streams.tables[name] = testEventTable(id)
 		if t := h.tables[name]; t != nil {
@@ -240,9 +253,9 @@ func (h *streamHistory) checker() *TxChecker {
 }
 
 // testEventTable returns the shape of the events of the Stream id of the
-// tests: the columns type and payload of eventDecodeColumns.
+// tests: the columns type and payload of workload.EventDecodeColumns.
 func testEventTable(id logentry.StreamID) *catalog.Table {
-	return sqlmodel.EventTable(catalog.ObjectID(id), catalog.EventSchema{ColumnSchema: catalog.ColumnSchema{Columns: slices.Clone(eventDecodeColumns), MaxColumnID: 3}})
+	return sqlmodel.EventTable(catalog.ObjectID(id), catalog.EventSchema{ColumnSchema: catalog.ColumnSchema{Columns: slices.Clone(workload.EventDecodeColumns), MaxColumnID: 3}})
 }
 
 // visiblePut returns the write of the key of the index by sequence number of
@@ -372,7 +385,7 @@ func TestStreamChecksPassAHistoryThatKeepsTheirRules(t *testing.T) {
 func TestStreamChecksReportAnEntryThatAppendsOtherEvents(t *testing.T) {
 	h := goodStreamHistory(t)
 	other := eventA1
-	other.Payload = loadEventBytes("order.created", EventTag(9, 0))
+	other.Payload = loadEventBytes("order.created", workload.EventTag(9, 0))
 	h.commits[0].events[0].event = other
 	vs := h.check()
 	wantStreamViolation(t, vs, "TX-2", "does not append the event e1.0")
@@ -477,7 +490,7 @@ func TestStreamChecksGiveAReplayedTransactionTheBoundStepsOfItsCommit(t *testing
 // EV-9: a Stream holds at most max_size bytes on a shard, and at most
 // max_size_per_tenant bytes of a tenant.
 func TestStreamChecksReportAStreamOverItsLimits(t *testing.T) {
-	spec, _ := StreamSpecOf("ev_drop")
+	spec, _ := workload.StreamSpecOf("ev_drop")
 	big := func(tn string, seq uint64, m int64) logentry.StreamEvent {
 		return eventOf(tn, seq, m, 0, int(spec.MaxSize/2))
 	}
@@ -512,11 +525,11 @@ func TestStreamChecksReportAnEventOfAnotherTenant(t *testing.T) {
 // typed columns: a column that an EMIT leaves out has its DEFAULT.
 func TestStreamChecksReportAnEventWithOtherValuesOfItsColumns(t *testing.T) {
 	n := catalog.Column{ID: 4, Name: "n", Type: types.Of(types.Int64), Default: &catalog.Expression{SQL: "1"}}
-	cols := append(slices.Clone(eventDecodeColumns), n)
+	cols := append(slices.Clone(workload.EventDecodeColumns), n)
 	for _, value := range []int64{1, 2} {
 		h := &streamHistory{t: t, tables: map[string]*catalog.Table{"ev_keep": sqlmodel.EventTable(catalog.ObjectID(keepID), catalog.EventSchema{ColumnSchema: catalog.ColumnSchema{Columns: cols, MaxColumnID: 4}})}}
 		e := eventOf(tenantA, 1, 1, 0, 10)
-		data, err := access.EncodeEventColumns(cols, []types.Value{types.StringValue("order.created"), types.BytesValue(EventTag(1, 0) + strings.Repeat("x", 10)), types.Int64Value(value)})
+		data, err := access.EncodeEventColumns(cols, []types.Value{types.StringValue("order.created"), types.BytesValue(workload.EventTag(1, 0) + strings.Repeat("x", 10)), types.Int64Value(value)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -566,7 +579,7 @@ func TestStreamChecksReportATruncationThatKeepsARowOfAnEarlierEmit(t *testing.T)
 func TestStreamChecksFollowTheRowsThatAnEmitSkips(t *testing.T) {
 	typ, payload := EventText(eventA1)
 	emit := history.Step{SQL: "EMIT INTO ev_keep (type, payload) VALUES ($p1, $p2), ($p3, $p4) ON ROW ERROR SKIP", Params: []history.Value{
-		history.StringValue(typ), history.BytesValue([]byte(payload)), history.NullValue(), history.BytesValue([]byte(EventTag(1, 1))),
+		history.StringValue(typ), history.BytesValue([]byte(payload)), history.NullValue(), history.BytesValue([]byte(workload.EventTag(1, 1))),
 	}}
 	skipped := history.RowError{RowIndex: 1, Reason: "NOT_NULL_VIOLATION", Message: "the column type has NULL", Metadata: map[string]string{"column": "type"}}
 	historyOf := func(errs []history.RowError, events ...streamEventOf) *streamHistory {

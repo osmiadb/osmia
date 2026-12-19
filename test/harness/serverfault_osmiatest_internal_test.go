@@ -13,6 +13,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 )
@@ -124,8 +125,8 @@ func TestStopCheckReportsAServerThatDoesNotStopAfterAFailedSync(t *testing.T) {
 // entries do not go back (TX-7), and the checks pass.
 func TestClockJumpsOfAServer(t *testing.T) {
 	const seed = 11
-	plan := serverClockPlan(seed, newTxLoad(seed))
-	if !slices.ContainsFunc(plan, func(j check.ClockJump) bool { return j.By > 0 && j.By <= vfs.StallLimit/2 }) || !slices.ContainsFunc(plan, func(j check.ClockJump) bool { return j.By <= -time.Second }) {
+	plan := serverClockPlan(seed, workload.NewTxLoad(seed))
+	if !slices.ContainsFunc(plan, func(j workload.ClockJump) bool { return j.By > 0 && j.By <= vfs.StallLimit/2 }) || !slices.ContainsFunc(plan, func(j workload.ClockJump) bool { return j.By <= -time.Second }) {
 		t.Fatalf("the plan %+v has no jump forward within half the limit of a stall, or no jump back by a second", plan)
 	}
 	res := runServerFaultLives(t, serverRun{seed: seed, lives: []serverLife{{load: true, small: true, clock: plan}, {small: true}}})
@@ -157,11 +158,11 @@ func TestTheLifeOfAClockRunThatHoldsTheStepsServesAfterItsOwnEntries(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	ops := []txOp{{method: history.MethodExecuteTx, steps: []history.Step{{SQL: "CREATE TABLE wide (k INT64, w STRING, PRIMARY KEY (k))"}}}}
+	ops := []workload.TxOp{{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "CREATE TABLE wide (k INT64, w STRING, PRIMARY KEY (k))"}}}}
 	for k := range rows {
-		ops = append(ops, txOp{method: history.MethodExecuteTx, steps: []history.Step{{SQL: "INSERT INTO wide (k, w) VALUES ($p1, $p2)", Params: []history.Value{history.Int64Value(int64(k)), history.StringValue(strings.Repeat("w", 4<<10))}}}})
+		ops = append(ops, workload.TxOp{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "INSERT INTO wide (k, w) VALUES ($p1, $p2)", Params: []history.Value{history.Int64Value(int64(k)), history.StringValue(strings.Repeat("w", 4<<10))}}}})
 	}
-	ops = append(ops, txOp{method: history.MethodQuery, steps: []history.Step{{SQL: "SELECT k FROM wide"}}})
+	ops = append(ops, workload.TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: "SELECT k FROM wide"}}})
 	rec := &recorder{}
 	var loadErr error
 	if p.addr != "" {
@@ -212,7 +213,7 @@ func TestAServerProcessDoesNotHoldTheStepsWithTheSmallThresholds(t *testing.T) {
 // an error.
 func TestClockJumpBackInTheSetupOfAServerWithADefect(t *testing.T) {
 	NeedProcesses(t)
-	lives := []serverLife{{load: true, small: true, clock: []check.ClockJump{{At: 1, By: -time.Hour}}}, {small: true}}
+	lives := []serverLife{{load: true, small: true, clock: []workload.ClockJump{{At: 1, By: -time.Hour}}}, {small: true}}
 	res, _, err := runServerFault(Context(t), t.TempDir(), serverRun{seed: 5, lives: lives, defects: []string{"leader_time_goes_back"}})
 	if err != nil {
 		t.Fatal(err)
@@ -285,7 +286,7 @@ func TestCommitWithoutFsyncServerCrashPointsLoseUnsyncedReportTheLostCommits(t *
 	}
 	hist := sc.rec.history()
 	plan := crashTxLoad(run.seed)
-	setupWorker := len(plan.workers)
+	setupWorker := len(plan.Workers)
 	setupEnd := -1
 	for i, ev := range hist {
 		if ev.Worker == setupWorker {

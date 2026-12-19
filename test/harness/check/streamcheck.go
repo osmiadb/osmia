@@ -13,6 +13,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -110,7 +111,7 @@ func isStreamRange(r logentry.TableDeleteRange) bool {
 // statement s of the load gives its Stream.
 func sameStream(s *syntax.CreateStream, d *catalog.Stream) error {
 	name := s.Name.Name.Name
-	spec, ok := StreamSpecOf(name)
+	spec, ok := workload.StreamSpecOf(name)
 	if !ok {
 		return fmt.Errorf("the load has no Stream %s", name)
 	}
@@ -148,7 +149,7 @@ func sameStream(s *syntax.CreateStream, d *catalog.Stream) error {
 // sameEventColumns returns an error when e is not the definition of the
 // events of the columns of the Stream or the Queue spec: the columns of its
 // shape, with TENANT KEY when its shape has one.
-func sameEventColumns(spec StreamSpec, e catalog.EventSchema) error {
+func sameEventColumns(spec workload.StreamSpec, e catalog.EventSchema) error {
 	var names []string
 	for _, c := range e.Columns {
 		names = append(names, c.Name)
@@ -186,7 +187,7 @@ func (c *TxChecker) eventsLinkTo(b *batchRun, ch *entryChanges, target catalog.O
 // statement s of the load gives its Queue.
 func sameQueue(s *syntax.CreateQueue, d *catalog.Queue) error {
 	name := s.Name.Name.Name
-	spec, ok := StreamSpecOf(name)
+	spec, ok := workload.StreamSpecOf(name)
 	if !ok || !spec.Queue {
 		return fmt.Errorf("the load has no Queue %s", name)
 	}
@@ -267,7 +268,7 @@ func (e *committedEvent) payload() string {
 		return payload
 	}
 	for _, h := range e.event.Headers {
-		if h.Name == TagHeader {
+		if h.Name == workload.TagHeader {
 			return h.Value
 		}
 	}
@@ -278,7 +279,7 @@ func (e *committedEvent) payload() string {
 // which the bytes of its columns hold, or a description of bytes that are
 // not such columns in place of each.
 func EventText(e logentry.StreamEvent) (typ, payload string) {
-	typ, payload, err := eventColumns(e.Payload)
+	typ, payload, err := workload.EventColumns(e.Payload)
 	if err != nil {
 		bad := fmt.Sprintf("<columns of %d bytes that do not decode: %v>", len(e.Payload), err)
 		return bad, bad
@@ -586,12 +587,13 @@ func (c *TxChecker) batchEvents(i int) ([]wantEvent, []truncation, error) {
 			out = append(out, wantEvent{stream: s.Name.Name.Name, tick: tickTrigger(logentry.TickManual), step: j})
 		case *syntax.TruncateStream:
 			t := truncation{step: j, stream: s.Stream.Name.Name}
-			if op.Request.Tenant != "" {
-				t.hasTenant, t.tenant = true, op.Request.Tenant
+			if tn, ok := op.Request.Tenant.Get(); ok {
+				t.hasTenant, t.tenant = true, tn
 			}
 			cuts = append(cuts, t)
 		case *syntax.PurgeTenant:
-			tn, err := batchPurgedTenant(op.Request.Tenant)
+			opTn, _ := op.Request.Tenant.Get()
+			tn, err := batchPurgedTenant(opTn)
 			if err != nil {
 				continue
 			}
@@ -605,17 +607,20 @@ func (c *TxChecker) batchEvents(i int) ([]wantEvent, []truncation, error) {
 	for _, d := range inserts {
 		out = append(out, d.w)
 	}
-	for _, e := range op.Request.Emits {
-		w := wantEvent{stream: e.Stream, typ: e.Type, hasKey: e.OrderingKey != "", orderingKey: e.OrderingKey, hasName: e.Name != "", name: e.Name, headers: headersText(e.Headers), payload: string(e.Payload), step: -1}
-		w.cols = c.structuredCols(e, op.Request.Tenant)
-		switch {
-		case e.VisibleAt != nil:
-			w.vis = wantVis{at: true, micros: e.VisibleAt.UnixMicro()}
-		case e.VisibleAfter != nil:
-			w.vis = wantVis{after: true, micros: *e.VisibleAfter}
+	if ex, ok := op.Request.ExecuteTx(); ok {
+		opTn, _ := op.Request.Tenant.Get()
+		for _, e := range ex.Emits {
+			w := wantEvent{stream: e.Stream, typ: e.Type, hasKey: e.OrderingKey != "", orderingKey: e.OrderingKey, hasName: e.Name != "", name: e.Name, headers: headersText(e.Headers), payload: string(e.Payload), step: -1}
+			w.cols = c.structuredCols(e, opTn)
+			switch {
+			case e.VisibleAt != nil:
+				w.vis = wantVis{at: true, micros: e.VisibleAt.UnixMicro()}
+			case e.VisibleAfter != nil:
+				w.vis = wantVis{after: true, micros: *e.VisibleAfter}
+			}
+			w.vis.ignore = e.IgnoreConflict
+			out = append(out, w)
 		}
-		w.vis.ignore = e.IgnoreConflict
-		out = append(out, w)
 	}
 	return out, cuts, nil
 }
@@ -638,13 +643,14 @@ func (c *TxChecker) loadEmits(i, j int, w wantEvent, s *syntax.Emit, params []hi
 		return []wantEvent{w}, nil
 	}
 	if s.OnRowErrorSkip {
-		rows, err := c.emitRowOutcomes(t, s, params, op.Request.Tenant)
+		opTn, _ := op.Request.Tenant.Get()
+		rows, err := c.emitRowOutcomes(t, s, params, opTn)
 		if err != nil {
 			return nil, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
 		}
 		var out []wantEvent
 		for k, r := range rows {
-			if r.Failed || w.vis.after && w.vis.micros > VisibleLimit.Microseconds() {
+			if r.Failed || w.vis.after && w.vis.micros > workload.VisibleLimit.Microseconds() {
 				continue
 			}
 			e := rowEvent(t, w, r.Values)
@@ -654,7 +660,8 @@ func (c *TxChecker) loadEmits(i, j int, w wantEvent, s *syntax.Emit, params []hi
 		}
 		return out, nil
 	}
-	rows, err := c.emitRows(t, s, params, op.Request.Tenant)
+	opTn, _ := op.Request.Tenant.Get()
+	rows, err := c.emitRows(t, s, params, opTn)
 	if sqlmodel.NotRun(err) {
 		return nil, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
 	}
@@ -708,7 +715,7 @@ func (c *TxChecker) emitFails(s *syntax.Emit, params []history.Value, tn string,
 	if err != nil {
 		return nil, nil
 	}
-	late := w.vis.after && w.vis.micros > VisibleLimit.Microseconds() || w.vis.at && w.vis.micros > at.Add(VisibleLimit).UnixMicro()
+	late := w.vis.after && w.vis.micros > workload.VisibleLimit.Microseconds() || w.vis.at && w.vis.micros > at.Add(workload.VisibleLimit).UnixMicro()
 	var out *sqlmodel.RowOutcomes
 	if n, indexed := sqlmodel.RowInputs(s, params); indexed {
 		out = sqlmodel.NewRowOutcomes(n, s.Returning != nil)
@@ -856,7 +863,7 @@ func emitOf(s *syntax.Emit, params []history.Value) (wantEvent, error) {
 		}
 		switch strings.Join(names, ", ") {
 		case "_receipt":
-		case CommittedReturning:
+		case workload.CommittedReturning:
 			w.vis.committed = true
 		default:
 			return wantEvent{}, sqlmodel.NotRunForm("an EMIT that returns the columns %v", names)
@@ -1173,8 +1180,8 @@ func (c *TxChecker) checkNewEvent(ce *committedEvent) {
 		sc.lastSeq[s] = seqAt{seq: ce.event.Seq, lsn: ce.lsn}
 	}
 	// NOW() of the statement of an EMIT is at or before its commit time.
-	if ahead := ce.event.VisibleAt - ce.event.EmittedAt; ahead > VisibleLimit.Microseconds() {
-		c.add("EV-5", "the event %s of the committed entry at LSN %d becomes visible %d microseconds after its commit time, more than the %d that VISIBLE AT and VISIBLE AFTER take", ce.tag(), ce.lsn, ahead, VisibleLimit.Microseconds())
+	if ahead := ce.event.VisibleAt - ce.event.EmittedAt; ahead > workload.VisibleLimit.Microseconds() {
+		c.add("EV-5", "the event %s of the committed entry at LSN %d becomes visible %d microseconds after its commit time, more than the %d that VISIBLE AT and VISIBLE AFTER take", ce.tag(), ce.lsn, ahead, workload.VisibleLimit.Microseconds())
 	}
 }
 
@@ -1201,7 +1208,7 @@ func (c *TxChecker) checkLimits(lsn logentry.LSN, touched map[heldScope]bool) {
 	for _, s := range slices.SortedFunc(maps.Keys(touched), func(a, b heldScope) int {
 		return strings.Compare(fmt.Sprint(a), fmt.Sprint(b))
 	}) {
-		spec, ok := StreamSpecOf(sc.names[s.stream])
+		spec, ok := workload.StreamSpecOf(sc.names[s.stream])
 		if !ok {
 			continue
 		}
@@ -1236,8 +1243,9 @@ func (c *TxChecker) checkBatchEvents(lsn logentry.LSN, i int, appended []*commit
 			w = c.alterEventContent(lsn, ce, w)
 		}
 		got[w] = append(got[w], ce)
-		if ce.event.HasTenant != (op.Request.Tenant != "") || ce.event.Tenant != op.Request.Tenant {
-			add("TN-1", "appends the event %s %s, and the transaction has %s", ce.tag(), describeTenant(ce.event.HasTenant, ce.event.Tenant), describeTxTenant(op.Request.Tenant))
+		opTn, hasTn := op.Request.Tenant.Get()
+		if ce.event.HasTenant != hasTn || ce.event.Tenant != opTn {
+			add("TN-1", "appends the event %s %s, and the transaction has %s", ce.tag(), describeTenant(ce.event.HasTenant, ce.event.Tenant), describeTxTenant(opTn))
 		}
 	}
 	// byStep holds the events of each EMIT of the batch, and vis the
@@ -1357,7 +1365,7 @@ func (c *TxChecker) checkEmitResultsAt(i int, lsn logentry.LSN, add func(invaria
 	if err != nil {
 		return err
 	}
-	if op.Request.Method == history.MethodExecuteTx {
+	if op.Request.Method() == history.MethodExecuteTx {
 		want = slices.DeleteFunc(want, func(w wantEvent) bool { return w.step >= 0 })
 	}
 	if len(want) != len(op.Response.Emits) {
@@ -1535,13 +1543,13 @@ func StreamRead(s syntax.Statement) (name string, scheduled, ok bool) {
 			return "", false, false
 		}
 		c, isCol := f.Args[0].(*syntax.ColumnRef)
-		if !isCol || len(c.Parts) != 1 || !isStreamName(c.Parts[0].Name) && !IsAlterEventsName(c.Parts[0].Name) {
+		if !isCol || len(c.Parts) != 1 || !workload.IsStreamName(c.Parts[0].Name) && !IsAlterEventsName(c.Parts[0].Name) {
 			return "", false, false
 		}
 		return c.Parts[0].Name, true, true
 	}
 	name, _, err := fromName(q.Selects[0].From.First)
-	if err != nil || !isStreamName(name) && !IsAlterEventsName(name) {
+	if err != nil || !workload.IsStreamName(name) && !IsAlterEventsName(name) {
 		return "", false, false
 	}
 	return name, false, true
@@ -1792,7 +1800,7 @@ func (c *TxChecker) checkStreamReads() error {
 				if sc.names[ce.stream] != name {
 					c.add("TX-2", "statement %d of operation %d reads the Stream %s, and returns the event %s of the Stream %s", j, op.ID, name, ce.tag(), sc.names[ce.stream])
 				}
-				if tn := op.Request.Tenant; tn != "" && (!ce.event.HasTenant || ce.event.Tenant != tn) {
+				if tn, hasTn := op.Request.Tenant.Get(); hasTn && (!ce.event.HasTenant || ce.event.Tenant != tn) {
 					c.add("TN-1", "statement %d of operation %d with the tenant %s reads the event %s %s", j, op.ID, tn, ce.tag(), describeTenant(ce.event.HasTenant, ce.event.Tenant))
 				}
 				for _, p := range purges {
@@ -1816,7 +1824,7 @@ func (c *TxChecker) checkStreamReads() error {
 					c.add("TX-2", "statement %d of operation %d reads the event %s, which the committed entry at LSN %d of operation %d deleted, and a batch that succeeded before the read started committed at LSN %d", j, op.ID, ce.tag(), ce.removedAt, c.ops[ce.removedBy].ID, lower)
 				}
 			}
-			if lo, hi, ok := quiet(i); ok && len(res[j].Rows) == len(read) && wholeRead(q, op.Request.Steps[j]) {
+			if lo, hi, ok := quiet(i); ok && len(res[j].Rows) == len(read) && wholeRead(q, op.Request.Steps()[j]) {
 				c.checkQuietRead(i, j, name, scheduled, seen, lo, hi)
 			}
 		}
@@ -1868,7 +1876,7 @@ func (c *TxChecker) checkReadOrder(i, j int, name string, read []readEvent) {
 			}
 		}
 	}
-	if params := op.Request.Steps[j].Params; len(params) == 1 && params[0].Uint64 != nil {
+	if params := op.Request.Steps()[j].Params; len(params) == 1 && params[0].Uint64 != nil {
 		for _, e := range read {
 			if e.seq < *params[0].Uint64 {
 				c.add("TX-3", "statement %d of operation %d reads the events of the Stream %s from the sequence number %d, and returns the sequence number %d", j, op.ID, name, *params[0].Uint64, e.seq)
@@ -1888,7 +1896,7 @@ func (c *TxChecker) checkReadOrder(i, j int, name string, read []readEvent) {
 // load.
 func (c *TxChecker) quietWindows() func(i int) (lo, hi logentry.LSN, ok bool) {
 	writes := func(j int) bool {
-		return c.ops[j].Request.Method != history.MethodQuery && (c.marker[j] != 0 || !onlyStreamReads(c.statements[j]))
+		return c.ops[j].Request.Method() != history.MethodQuery && (c.marker[j] != 0 || !onlyStreamReads(c.statements[j]))
 	}
 	return func(i int) (lo, hi logentry.LSN, ok bool) {
 		op := c.ops[i]
@@ -1934,10 +1942,11 @@ func (c *TxChecker) checkQuietRead(i, j int, name string, scheduled bool, seen m
 		if sc.names[ce.stream] != name {
 			return false
 		}
-		if op.Request.Tenant == "" {
+		if opTn, hasTn := op.Request.Tenant.Get(); !hasTn {
 			return ce.event.HasTenant == cross
+		} else {
+			return ce.event.HasTenant && ce.event.Tenant == opTn
 		}
-		return ce.event.HasTenant && ce.event.Tenant == op.Request.Tenant
 	}
 	through, in, what := (*committedEvent).heldThrough, (*committedEvent).heldIn, "the Stream holds"
 	if scheduled {
@@ -1951,7 +1960,8 @@ func (c *TxChecker) checkQuietRead(i, j int, name string, scheduled bool, seen m
 	}
 	if len(missing) > 0 {
 		slices.SortFunc(missing, func(a, b *committedEvent) int { return strings.Compare(a.tag(), b.tag()) })
-		c.add("TX-2", "statement %d of operation %d reads the Stream %s %s after the load, and does not return %d events that %s from LSN %d to LSN %d, such as the event %s of the committed entry at LSN %d", j, op.ID, name, describeReadTenant(op.Request.Tenant), len(missing), what, lo, hi, missing[0].tag(), missing[0].lsn)
+		opTn, _ := op.Request.Tenant.Get()
+		c.add("TX-2", "statement %d of operation %d reads the Stream %s %s after the load, and does not return %d events that %s from LSN %d to LSN %d, such as the event %s of the committed entry at LSN %d", j, op.ID, name, describeReadTenant(opTn), len(missing), what, lo, hi, missing[0].tag(), missing[0].lsn)
 	}
 	for _, ce := range slices.SortedFunc(maps.Keys(seen), func(a, b *committedEvent) int { return strings.Compare(a.tag(), b.tag()) }) {
 		if inScope(ce) && !in(ce, lo, hi) {

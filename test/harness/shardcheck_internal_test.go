@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
@@ -28,15 +29,15 @@ import (
 )
 
 func TestCheckShardPlacementReportsMisplacedBitmapKeys(t *testing.T) {
-	reqs := []txOp{
-		{method: history.MethodExecuteTx, steps: []history.Step{
-			{SQL: createTenantType},
-			{SQL: createMarkerTable},
-			{SQL: createRuleTables[0]}, // np
-			{SQL: createRuleTables[2]}, // ap
-			{SQL: createRuleTables[5]}, // bm
-			{SQL: createRuleTables[6]}, // tn_bm
-		}, key: ddlMarkerKey(1)},
+	reqs := []workload.TxOp{
+		{Method: history.MethodExecuteTx, Steps: []history.Step{
+			{SQL: workload.CreateTenantType},
+			{SQL: workload.CreateMarkerTable},
+			{SQL: workload.CreateRuleTables[0]}, // np
+			{SQL: workload.CreateRuleTables[2]}, // ap
+			{SQL: workload.CreateRuleTables[5]}, // bm
+			{SQL: workload.CreateRuleTables[6]}, // tn_bm
+		}, Key: workload.DDLMarkerKey(1)},
 	}
 	_, _, merged := runScript(t, reqs, []history.Outcome{history.OK})
 	smBytes := merged.Tables[string(keyspace.ShardMapKey())]
@@ -47,8 +48,8 @@ func TestCheckShardPlacementReportsMisplacedBitmapKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sharedTbl := tableOf(t, merged, check.BmTable)
-	tenantTbl := tableOf(t, merged, check.TbmTable)
+	sharedTbl := tableOf(t, merged, workload.BmTable)
+	tenantTbl := tableOf(t, merged, workload.TbmTable)
 	sharedDesc := merged.Tables[string(catalog.DescriptorKey(sharedTbl.ID))]
 	tenantDesc := merged.Tables[string(catalog.DescriptorKey(tenantTbl.ID))]
 
@@ -156,12 +157,12 @@ func TestCheckShardPlacementReportsMisplacedBitmapKeys(t *testing.T) {
 }
 
 func TestCheckShardPlacementReportsMisplacedStreamAndScheduleState(t *testing.T) {
-	reqs := []txOp{
-		{method: history.MethodExecuteTx, steps: []history.Step{
-			{SQL: createMarkerTable},
-			{SQL: "CREATE TYPE " + check.NomCodeType + " AS STRING"}, {SQL: createRuleTables[0]},
-			{SQL: check.GlobalKeepSpec.Create()},
-		}, key: ddlMarkerKey(1)},
+	reqs := []workload.TxOp{
+		{Method: history.MethodExecuteTx, Steps: []history.Step{
+			{SQL: workload.CreateMarkerTable},
+			{SQL: "CREATE TYPE " + workload.NomCodeType + " AS STRING"}, {SQL: workload.CreateRuleTables[0]},
+			{SQL: workload.GlobalKeepSpec.Create()},
+		}, Key: workload.DDLMarkerKey(1)},
 	}
 	_, _, merged := runScript(t, reqs, []history.Outcome{history.OK})
 	smBytes := merged.Tables[string(keyspace.ShardMapKey())]
@@ -169,7 +170,7 @@ func TestCheckShardPlacementReportsMisplacedStreamAndScheduleState(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	keepTarget, err := catalog.DecodeNameTarget([]byte(merged.Tables[string(catalog.NameKey(catalog.PublicID, check.GlobalKeepStream))]))
+	keepTarget, err := catalog.DecodeNameTarget([]byte(merged.Tables[string(catalog.NameKey(catalog.PublicID, workload.GlobalKeepStream))]))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -397,16 +398,16 @@ func refKVScript(t *testing.T) (string, check.State, history.Model) {
 	NeedProcesses(t)
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
-	ddl := slices.Concat(tenantTypeCreateSteps(), []history.Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}}, ktCreateSteps())
-	reqs := []txOp{
-		{method: history.MethodExecuteTx, steps: ddl, key: ddlMarkerKey(1)},
-		{method: history.MethodExecuteTx, steps: []history.Step{
-			{SQL: "INSERT INTO " + ktSh + " (k, v, label, w) VALUES (0, 0, 'L0', 'm2'), (1, 1, 'L1', 'm2'), (2, 2, 'L2', 'm2')"},
-			{SQL: "INSERT INTO " + ktGlob + " (k, v, w) VALUES (0, 0, 'm2')"},
-			check.MarkerStep(2),
+	ddl := slices.Concat(workload.TenantTypeCreateSteps(), []history.Step{{SQL: workload.CreateMarkerTable}, {SQL: workload.CreateTenantMarkerTable}}, workload.KTCreateSteps())
+	reqs := []workload.TxOp{
+		{Method: history.MethodExecuteTx, Steps: ddl, Key: workload.DDLMarkerKey(1)},
+		{Method: history.MethodExecuteTx, Steps: []history.Step{
+			{SQL: "INSERT INTO " + workload.KTSh + " (k, v, label, w) VALUES (0, 0, 'L0', 'm2'), (1, 1, 'L1', 'm2'), (2, 2, 'L2', 'm2')"},
+			{SQL: "INSERT INTO " + workload.KTGlob + " (k, v, w) VALUES (0, 0, 'm2')"},
+			workload.MarkerStep(2),
 		}},
-		{method: history.MethodExecuteTx, steps: []history.Step{{SQL: "DELETE FROM " + ktSh + " WHERE k = 1"}, {SQL: "UPDATE " + ktSh + " SET v = 7 WHERE k = 2"}, check.MarkerStep(3)}},
-		{method: history.MethodExecuteTx, tenant: ttOrg, steps: []history.Step{{SQL: "INSERT INTO " + ktWs + " (name, w) VALUES ('ws', 'm4')"}, check.MarkerStepIn(ttOrg, 4)}},
+		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "DELETE FROM " + workload.KTSh + " WHERE k = 1"}, {SQL: "UPDATE " + workload.KTSh + " SET v = 7 WHERE k = 2"}, workload.MarkerStep(3)}},
+		{Method: history.MethodExecuteTx, Tenant: ttOrg, Steps: []history.Step{{SQL: "INSERT INTO " + workload.KTWs + " (name, w) VALUES ('ws', 'm4')"}, workload.MarkerStepIn(ttOrg, 4)}},
 	}
 	rec := &recorder{}
 	if _, err := runServerLife(Context(t), dir, 0, dataDir, func(addr string) error {
@@ -501,15 +502,15 @@ func sharedTableID(t *testing.T, m history.Model) uint64 {
 // its tenant, a key on Meta, and a key of a SHARED table are violations of
 // SH-1. The checks of the state report a key of a table with no descriptor.
 func TestCheckShardPlacementReportsMisplacedColumnarKeys(t *testing.T) {
-	reqs := []txOp{
-		{method: history.MethodExecuteTx, steps: []history.Step{
-			{SQL: createTenantType},
-			{SQL: createMarkerTable},
-			{SQL: createRuleTables[0]}, // np
-			{SQL: createRuleTables[2]}, // ap
-			{SQL: createRuleTables[5]}, // bm
-			{SQL: createRuleTables[6]}, // tn_bm
-		}, key: ddlMarkerKey(1)},
+	reqs := []workload.TxOp{
+		{Method: history.MethodExecuteTx, Steps: []history.Step{
+			{SQL: workload.CreateTenantType},
+			{SQL: workload.CreateMarkerTable},
+			{SQL: workload.CreateRuleTables[0]}, // np
+			{SQL: workload.CreateRuleTables[2]}, // ap
+			{SQL: workload.CreateRuleTables[5]}, // bm
+			{SQL: workload.CreateRuleTables[6]}, // tn_bm
+		}, Key: workload.DDLMarkerKey(1)},
 	}
 	_, _, merged := runScript(t, reqs, []history.Outcome{history.OK})
 	smBytes := merged.Tables[string(keyspace.ShardMapKey())]
@@ -517,8 +518,8 @@ func TestCheckShardPlacementReportsMisplacedColumnarKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	globalTbl := tableOf(t, merged, check.BmTable)
-	tenantTbl := tableOf(t, merged, check.TbmTable)
+	globalTbl := tableOf(t, merged, workload.BmTable)
+	tenantTbl := tableOf(t, merged, workload.TbmTable)
 	sharedTbl := *globalTbl
 	sharedTbl.ID = globalTbl.ID + 1000
 	sharedTbl.Shared = true

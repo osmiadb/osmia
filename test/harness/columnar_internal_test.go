@@ -17,6 +17,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -31,21 +32,21 @@ import (
 // The tests of the columnar projection run scripts on a server. The setup of
 // each load creates clGlob and the tables of the analytic queries, and
 // inserts fewer rows into each table than a shard seals. A script then
-// inserts clRows rows into clGlob, which the shard seals into one .cpart file
+// inserts workload.CLRows rows into clGlob, which the shard seals into one .cpart file
 // of its own, and waits until the server holds the file. The last life reads every table, and
 // the check of the projection runs on the state of its stop.
 
-// clScript returns the script that inserts clRows rows into clGlob, waits
+// clScript returns the script that inserts workload.CLRows rows into clGlob, waits
 // for their seal, and then sends the requests of then, which gets the first
 // ID of the rows.
-func clScript(then func(p *planner, rng *rand.Rand, lo int64) []txOp) func(l txLoad, p *planner) []txOp {
-	return func(_ txLoad, p *planner) []txOp {
+func clScript(then func(p *workload.Planner, rng *rand.Rand, lo int64) []workload.TxOp) func(l workload.TxLoad, p *workload.Planner) []workload.TxOp {
+	return func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
 		rng := rand.New(rand.NewPCG(14, 14))
-		lo := clBulkIDs + (p.markers+1)*clBulkSpan
+		lo := workload.CLBulkIDs + (p.Markers+1)*workload.CLBulkSpan
 		settle := clSettle(lo)
-		settle.awaitParts = 1
-		ops := []txOp{
-			{method: history.MethodExecuteTx, steps: p.marked([]history.Step{p.clRows(rng, lo)})},
+		settle.AwaitParts = 1
+		ops := []workload.TxOp{
+			{Method: history.MethodExecuteTx, Steps: p.Marked([]history.Step{p.CLRows(rng, lo)})},
 			settle,
 		}
 		if then != nil {
@@ -57,16 +58,16 @@ func clScript(then func(p *planner, rng *rand.Rand, lo int64) []txOp) func(l txL
 
 // clSettle returns a Query of clGlob after the time that the steps of the
 // projection take to seal its rows, which have the IDs from lo on.
-func clSettle(lo int64) txOp {
-	return txOp{method: history.MethodQuery, wait: clStepWait, steps: []history.Step{{SQL: "SELECT count(*) AS c FROM " + clGlob + " AS e WHERE e.id >= $p1", Params: []history.Value{history.Int64Value(lo)}}}}
+func clSettle(lo int64) workload.TxOp {
+	return workload.TxOp{Method: history.MethodQuery, Wait: workload.CLStepWait, Steps: []history.Step{{SQL: "SELECT count(*) AS c FROM " + workload.CLGlob + " AS e WHERE e.id >= $p1", Params: []history.Value{history.Int64Value(lo)}}}}
 }
 
 // clMarkQuarter returns a batch that changes a quarter of the rows of
 // clGlob, from the ID lo on, and a Query after the time of a rewrite.
-func clMarkQuarter(p *planner, _ *rand.Rand, lo int64) []txOp {
-	return []txOp{
-		{method: history.MethodExecuteTx, steps: p.marked([]history.Step{{
-			SQL: "UPDATE " + clGlob + " SET n = n + 1, w = $p1 WHERE id >= $p2 AND id < $p3", Params: []history.Value{p.writer(), history.Int64Value(lo), history.Int64Value(lo + clRows/4)},
+func clMarkQuarter(p *workload.Planner, _ *rand.Rand, lo int64) []workload.TxOp {
+	return []workload.TxOp{
+		{Method: history.MethodExecuteTx, Steps: p.Marked([]history.Step{{
+			SQL: "UPDATE " + workload.CLGlob + " SET n = n + 1, w = $p1 WHERE id >= $p2 AND id < $p3", Params: []history.Value{p.Writer(), history.Int64Value(lo), history.Int64Value(lo + workload.CLRows/4)},
 		}})},
 		clSettle(lo),
 	}
@@ -97,7 +98,7 @@ func TestColumnarRunReportsAWriteOfASealedRowWithNoMark(t *testing.T) {
 func TestColumnarStateCheckReportsADefectOfTheProjection(t *testing.T) {
 	for _, tc := range []struct {
 		name, defect string
-		then         func(p *planner, rng *rand.Rand, lo int64) []txOp
+		then         func(p *workload.Planner, rng *rand.Rand, lo int64) []workload.TxOp
 	}{
 		{"a seal that drops a row", "cpart_seal_drops_a_row", nil},
 		{"a write of a sealed row with no mark", "cpart_skip_mark_on_write", clMarkQuarter},
@@ -125,8 +126,8 @@ func TestColumnarRunReportsBytesOfASealThatDependOnTheNode(t *testing.T) {
 // server stops by itself, which the stop check reports.
 func TestColumnarRunReportsAViewThatDoesNotHoldItsFiles(t *testing.T) {
 	stop := violationKind{name: "a stop of the server by itself", is: func(v history.Violation) bool { return v.Check == history.CheckNameStop }}
-	checkDefect(t, "cpart_unlinked_while_pinned", stop, serverScript(clScript(func(p *planner, rng *rand.Rand, lo int64) []txOp {
-		return []txOp{p.clOpenView(rng, lo)}
+	checkDefect(t, "cpart_unlinked_while_pinned", stop, serverScript(clScript(func(p *workload.Planner, rng *rand.Rand, lo int64) []workload.TxOp {
+		return []workload.TxOp{p.CLOpenView(rng, lo)}
 	})))
 }
 
@@ -180,13 +181,13 @@ func TestColumnarRunReportsARewriteThatSkipsChecksums(t *testing.T) {
 // ColumnarSceneNames happens, and the run reports no violation.
 func TestColumnarScriptReachesEachScene(t *testing.T) {
 	NeedProcesses(t)
-	script := clScript(func(p *planner, rng *rand.Rand, lo int64) []txOp {
-		dev := clDevTenant()
-		_, _, bulk := p.clBulk(rng, dev, anEv("h_dev"), clRows)
-		return []txOp{
+	script := clScript(func(p *workload.Planner, rng *rand.Rand, lo int64) []workload.TxOp {
+		dev := workload.CLDevTenant()
+		_, _, bulk := p.CLBulk(rng, dev, workload.AnEv("h_dev"), workload.CLRows)
+		return []workload.TxOp{
 			bulk,
-			p.clOpenView(rng, lo),
-			{method: history.MethodExecuteTx, tenant: dev, wait: clStepWait, steps: p.markedIn(dev, []history.Step{{SQL: "TRUNCATE TABLE " + anEv("h_dev")}})},
+			p.CLOpenView(rng, lo),
+			{Method: history.MethodExecuteTx, Tenant: dev, Wait: workload.CLStepWait, Steps: p.MarkedIn(dev, []history.Step{{SQL: "TRUNCATE TABLE " + workload.AnEv("h_dev")}})},
 			clSettle(lo),
 		}
 	})
@@ -219,21 +220,21 @@ const clRowGroupMax = 4500
 // half of a Row Group each, so that the shard seals them into a file of two
 // Row Groups, and a Query of the aggregates of an_g after the shard holds
 // parts .cpart files.
-func (p *planner) clRowGroupBulk(rng *rand.Rand, parts int) []txOp {
+func clRowGroupBulk(p *workload.Planner, rng *rand.Rand, parts int) []workload.TxOp {
 	half := func() int { return colpart.RowGroupRows/2 + 1 + rng.IntN(clRowGroupMax-colpart.RowGroupRows/2) }
-	_, _, op := p.clBulk(rng, "", anGlob, half(), half())
-	return []txOp{op, {method: history.MethodQuery, awaitParts: parts, steps: []history.Step{{SQL: "SELECT count(*) AS c, sum(e.n) AS s, min(e.at) AS lo, approx_count_distinct(e.s) AS d, approx_percentile(e.f, 0.5) AS q FROM " + anGlob + " AS e"}}}}
+	_, _, op := p.CLBulk(rng, "", workload.AnGlob, half(), half())
+	return []workload.TxOp{op, {Method: history.MethodQuery, AwaitParts: parts, Steps: []history.Step{{SQL: "SELECT count(*) AS c, sum(e.n) AS s, min(e.at) AS lo, approx_count_distinct(e.s) AS d, approx_percentile(e.f, 0.5) AS q FROM " + workload.AnGlob + " AS e"}}}}
 }
 
 // clServerRun runs the setup of the load of the first fixed seed and the
 // requests of script on a server, in one life that SIGTERM ends, and
 // returns the data directory of the server, the committed entries that the
 // harness read back from its WAL, and the history.
-func clServerRun(t *testing.T, script func(l txLoad, p *planner) []txOp) (string, *multiReadBack, []history.Op) {
+func clServerRun(t *testing.T, script func(l workload.TxLoad, p *workload.Planner) []workload.TxOp) (string, *multiReadBack, []history.Op) {
 	t.Helper()
 	NeedProcesses(t)
-	l, p := newTxLoadWithPlanner(FixedSeeds()[0])
-	ops := slices.Concat(l.setup, script(l, p))
+	l, p := workload.NewTxLoadWithPlanner(uint64(FixedSeeds()[0]))
+	ops := slices.Concat(l.Setup, script(l, p))
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
 	rec := &recorder{}
@@ -266,8 +267,8 @@ func clServerRun(t *testing.T, script func(l txLoad, p *planner) []txOp) (string
 // committed entries of each shard from the empty state, with no file, has
 // the digest of that state (CL-2).
 func TestColumnarRowGroupsOfABulkInsertKeepTheInvariants(t *testing.T) {
-	dataDir, mr, ops := clServerRun(t, clScript(func(p *planner, rng *rand.Rand, lo int64) []txOp {
-		return append(p.clRowGroupBulk(rng, 2), clSettle(lo))
+	dataDir, mr, ops := clServerRun(t, clScript(func(p *workload.Planner, rng *rand.Rand, lo int64) []workload.TxOp {
+		return append(clRowGroupBulk(p, rng, 2), clSettle(lo))
 	}))
 	commits, _, _, _, err := check.BuildEpochCommits(mr.frames)
 	if err != nil {
@@ -418,8 +419,8 @@ func TestColumnarStateCheckReportsAChangedFileAndAStaleRow(t *testing.T) {
 			if err = errors.Join(err, v.Close(), m.Close()); err != nil {
 				t.Fatal(err)
 			}
-			if p := c.Projection; p.Files == 0 || p.CpartRows < clRows || p.KVRows != p.CpartRows {
-				t.Fatalf("the check of the Global Shard read %d files with %d rows, and %d rows of the KV Store, want a file with at least %d rows", p.Files, p.CpartRows, p.KVRows, clRows)
+			if p := c.Projection; p.Files == 0 || p.CpartRows < workload.CLRows || p.KVRows != p.CpartRows {
+				t.Fatalf("the check of the Global Shard read %d files with %d rows, and %d rows of the KV Store, want a file with at least %d rows", p.Files, p.CpartRows, p.KVRows, workload.CLRows)
 			}
 		})
 	}
@@ -508,21 +509,21 @@ func clMoveRowValues(t *testing.T, shardDir string) {
 // stop has a mark of clGlob and passes the checks of the projection, with
 // the check of the state of the node.
 func TestColumnarStateCheckPassesALateInsert(t *testing.T) {
-	dataDir, mr, _ := clServerRun(t, clScript(func(p *planner, rng *rand.Rand, lo int64) []txOp {
-		late := lo + clRows
-		w := p.writer()
-		p.markers++
-		m := p.markers
-		bulk := txOp{method: history.MethodExecuteTx, steps: p.marked([]history.Step{p.clRows(rng, late+1)})}
+	dataDir, mr, _ := clServerRun(t, clScript(func(p *workload.Planner, rng *rand.Rand, lo int64) []workload.TxOp {
+		late := lo + workload.CLRows
+		w := p.Writer()
+		p.Markers++
+		m := p.Markers
+		bulk := workload.TxOp{Method: history.MethodExecuteTx, Steps: p.Marked([]history.Step{p.CLRows(rng, late+1)})}
 		settle := clSettle(late + 1)
-		settle.awaitParts = 2
-		return []txOp{{
-			method:      history.MethodTransaction,
-			steps:       []history.Step{{SQL: "INSERT INTO " + clGlob + " (id, n, s, w) VALUES ($p1, 1, 'a', $p2)", Params: []history.Value{history.Int64Value(late), w}}},
-			between:     &bulk,
-			betweenMore: []txOp{settle},
-			decide: func([]history.StepResult) ([]history.Step, bool) {
-				return []history.Step{check.MarkerStep(m)}, false
+		settle.AwaitParts = 2
+		return []workload.TxOp{{
+			Method:      history.MethodTransaction,
+			Steps:       []history.Step{{SQL: "INSERT INTO " + workload.CLGlob + " (id, n, s, w) VALUES ($p1, 1, 'a', $p2)", Params: []history.Value{history.Int64Value(late), w}}},
+			Between:     &bulk,
+			BetweenMore: []workload.TxOp{settle},
+			Decide: func([]history.StepResult) ([]history.Step, bool) {
+				return []history.Step{workload.MarkerStep(m)}, false
 			},
 		}, clSettle(lo)}
 	}))

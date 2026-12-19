@@ -10,8 +10,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 
@@ -60,14 +60,14 @@ type pauseTarget struct {
 // c_work, whose Streams have TENANT KEY, ev_q, which has TENANT KEY and two
 // workers, one of them for one tenant, and ev_gq, which has none.
 var pauseTargets = []pauseTarget{
-	{kind: check.KindConsumer, name: check.CwFanName, tenant: check.FirstTenant, stream: check.CwFanStream},
-	{kind: check.KindConsumer, name: check.CwWorkName, tenant: check.FirstTenant, stream: check.CwWorkStream},
-	{kind: check.KindQueue, name: check.QueueName, tenant: check.FirstTenant, stream: check.QueueName, dlq: true},
-	{kind: check.KindQueue, name: check.GqueueName, stream: check.GqueueName},
+	{kind: workload.KindConsumer, name: workload.CwFanName, tenant: workload.FirstTenant, stream: workload.CwFanStream},
+	{kind: workload.KindConsumer, name: workload.CwWorkName, tenant: workload.FirstTenant, stream: workload.CwWorkStream},
+	{kind: workload.KindQueue, name: workload.QueueName, tenant: workload.FirstTenant, stream: workload.QueueName, dlq: true},
+	{kind: workload.KindQueue, name: workload.GqueueName, stream: workload.GqueueName},
 }
 
 // idleTarget is c_idle, which the controller pauses for the whole load.
-var idleTarget = pauseTarget{kind: check.KindConsumer, name: check.CwIdleName}
+var idleTarget = pauseTarget{kind: workload.KindConsumer, name: workload.CwIdleName}
 
 // The pace of the controller. pauseCycles is the most cycles of a life,
 // pauseHold the shortest time for which a cycle holds its target paused
@@ -83,28 +83,7 @@ const (
 
 // streamPauseControl is the stream of the random numbers of the controller,
 // apart from the streams of the workers of the Consumers.
-const streamPauseControl = streamConsumerWorkers + 1<<16
-
-// pauseStatsOp returns the Query of the state and of paused_at of the
-// Consumer or the Queue name of the kind kind.
-func pauseStatsOp(kind, name string) txOp {
-	return txOp{method: history.MethodQuery, steps: []history.Step{{SQL: check.PauseStatsSQL(kind, name)}}}
-}
-
-// pauseStatsReads returns the Queries of the state of each Consumer and
-// each Queue of the load, which the last life reads.
-func pauseStatsReads() []txOp {
-	var ops []txOp
-	for _, c := range check.ConsumerSpecs {
-		ops = append(ops, pauseStatsOp(check.KindConsumer, c.Name))
-	}
-	for _, q := range check.LoadQueues {
-		if q.Queue {
-			ops = append(ops, pauseStatsOp(check.KindQueue, q.Name))
-		}
-	}
-	return ops
-}
+const streamPauseControl = workload.StreamConsumerWorkers + 1<<16
 
 // pauseController is the controller of a life.
 type pauseController struct {
@@ -115,7 +94,7 @@ type pauseController struct {
 	// p gives the markers and the tags of the batches of the controller,
 	// from consumerMarkers + len(consumerWorkerOf) times
 	// consumerMarkerSpan.
-	p *planner
+	p *workload.Planner
 }
 
 // runPauseController runs the controller of the life life, the worker w of
@@ -129,9 +108,9 @@ func runPauseController(ctx context.Context, addr string, life, w int, seed Seed
 	defer client.close()
 	pc := &pauseController{
 		w: w, life: life, rng: seed.Rand(streamPauseControl), rec: rec, client: client,
-		p: &planner{markers: consumerMarkers + int64(len(consumerWorkerOf))*consumerMarkerSpan},
+		p: &workload.Planner{Markers: consumerMarkers + int64(len(consumerWorkerOf))*consumerMarkerSpan},
 	}
-	if _, err := pc.control(ctx, check.ActionPause, idleTarget); err != nil {
+	if _, err := pc.control(ctx, workload.ActionPause, idleTarget); err != nil {
 		return err
 	}
 	for range pauseCycles {
@@ -147,7 +126,7 @@ func runPauseController(ctx context.Context, addr string, life, w int, seed Seed
 		<-clock.NewTimer(clock.Real{}, pauseGap).C()
 	}
 	for _, t := range append(slices.Clone(pauseTargets), idleTarget) {
-		if _, err := pc.control(ctx, check.ActionResume, t); err != nil {
+		if _, err := pc.control(ctx, workload.ActionResume, t); err != nil {
 			return err
 		}
 	}
@@ -161,41 +140,41 @@ func (pc *pauseController) wait(d time.Duration) {
 
 // cycle pauses t, sends the requests of a paused target, and resumes it.
 func (pc *pauseController) cycle(ctx context.Context, t pauseTarget) error {
-	r, err := pc.control(ctx, check.ActionPause, t)
+	r, err := pc.control(ctx, workload.ActionPause, t)
 	if err != nil || r.Outcome != history.OK {
 		return err
 	}
 	if pc.rng.IntN(3) == 0 {
-		if _, err := pc.control(ctx, check.ActionPause, t); err != nil {
+		if _, err := pc.control(ctx, workload.ActionPause, t); err != nil {
 			return err
 		}
 	}
-	ops := []txOp{pauseStatsOp(t.kind, t.name), pc.p.eventsOf(t.tenant, t.stream, check.CwJobType, 1+pc.rng.IntN(pauseEvents), 8, "")}
+	ops := []workload.TxOp{workload.PauseStatsOp(t.kind, t.name), pc.p.EventsOf(t.tenant, t.stream, workload.CwJobType, 1+pc.rng.IntN(pauseEvents), 8, "")}
 	if t.dlq {
-		insert := txOp{method: history.MethodExecuteTx, tenant: t.tenant, steps: pc.p.markedIn(t.tenant, []history.Step{pc.p.dlqInsertStep(pc.rng, t.name, 1)})}
-		redrive := txOp{method: history.MethodExecuteTx, tenant: t.tenant, steps: pc.p.markedIn(t.tenant, []history.Step{{SQL: "REDRIVE FROM dead_letters(" + t.name + ") WHERE type = '" + check.CwJobType + "'"}})}
+		insert := workload.TxOp{Method: history.MethodExecuteTx, Tenant: t.tenant, Steps: pc.p.MarkedIn(t.tenant, []history.Step{pc.p.DLQInsertStep(pc.rng, t.name, 1)})}
+		redrive := workload.TxOp{Method: history.MethodExecuteTx, Tenant: t.tenant, Steps: pc.p.MarkedIn(t.tenant, []history.Step{{SQL: "REDRIVE FROM dead_letters(" + t.name + ") WHERE type = '" + workload.CwJobType + "'"}})}
 		ops = append(ops, insert, redrive)
 	}
 	if err := pc.send(ctx, ops...); err != nil {
 		return err
 	}
 	pc.wait(pauseHold)
-	if err := pc.send(ctx, pauseStatsOp(t.kind, t.name)); err != nil {
+	if err := pc.send(ctx, workload.PauseStatsOp(t.kind, t.name)); err != nil {
 		return err
 	}
-	if _, err := pc.control(ctx, check.ActionResume, t); err != nil {
+	if _, err := pc.control(ctx, workload.ActionResume, t); err != nil {
 		return err
 	}
 	if pc.rng.IntN(3) == 0 {
-		if _, err := pc.control(ctx, check.ActionResume, t); err != nil {
+		if _, err := pc.control(ctx, workload.ActionResume, t); err != nil {
 			return err
 		}
 	}
-	return pc.send(ctx, pauseStatsOp(t.kind, t.name))
+	return pc.send(ctx, workload.PauseStatsOp(t.kind, t.name))
 }
 
 // send sends ops one after the other.
-func (pc *pauseController) send(ctx context.Context, ops ...txOp) error {
+func (pc *pauseController) send(ctx context.Context, ops ...workload.TxOp) error {
 	for _, op := range ops {
 		if _, _, _, err := pc.client.sendOp(ctx, pc.life, pc.w, op, pc.rec); err != nil {
 			return err

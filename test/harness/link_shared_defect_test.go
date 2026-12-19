@@ -15,13 +15,15 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
 // runDefectScript executes reqs on a child server process configured with
 // defects, returning the recorded ops, global commits, shard map, and merged
 // final state.
-func runDefectScript(t *testing.T, reqs []txOp, defects []string) ([]history.Op, []history.Commit, map[logentry.LSN]ids.ShardID, history.Model) {
+func runDefectScript(t *testing.T, reqs []workload.TxOp, defects []string) ([]history.Op, []history.Commit, map[logentry.LSN]ids.ShardID, history.Model) {
 	t.Helper()
 	NeedProcesses(t)
 	dir := t.TempDir()
@@ -82,7 +84,7 @@ func runDefectScript(t *testing.T, reqs []txOp, defects []string) ([]history.Op,
 // erroneously, and CheckTransactions catches it as a TX-3 violation. Without
 // the defect, the Transaction fails with TX_CONFLICT and zero violations.
 func TestDefectShard0SharedOCCBypassed(t *testing.T) {
-	buildScript := func() []txOp {
+	buildScript := func() []workload.TxOp {
 		i, s := history.Int64Value, history.StringValue
 		step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
 
@@ -91,54 +93,54 @@ func TestDefectShard0SharedOCCBypassed(t *testing.T) {
 		// 1. Shard 0 UPDATE sh_cfg SET v = 20 WHERE k = 0 (completes first)
 		// 2. Data Shard barrier write on tenant "ta" starting strictly after
 		//    the Shard 0 update ended, advancing maxSharedLSN past Shard 0's commit.
-		updOnShard0 := txOp{
-			method:           history.MethodExecuteTx,
-			minLatestCatalog: true,
-			steps: []history.Step{
+		updOnShard0 := workload.TxOp{
+			Method:           history.MethodExecuteTx,
+			MinLatestCatalog: true,
+			Steps: []history.Step{
 				step("UPDATE sh_cfg SET v = $p1, tag = $p2, w = $p3 WHERE k = $p4", i(20), s("v2"), s("s0"), i(0)),
-				check.MarkerStep(3),
+				workload.MarkerStep(3),
 			},
 		}
-		barrier := txOp{
-			method:           history.MethodExecuteTx,
-			tenant:           "ta",
-			minLatestCatalog: true,
-			steps: []history.Step{
+		barrier := workload.TxOp{
+			Method:           history.MethodExecuteTx,
+			Tenant:           "ta",
+			MinLatestCatalog: true,
+			Steps: []history.Step{
 				step("INSERT INTO tn_sh_out (k, cfg_k, seen_v, w) VALUES ($p1, $p2, $p3, $p4)", i(99), i(0), i(20), s("barrier")),
-				check.MarkerStepIn("ta", 4),
+				workload.MarkerStepIn("ta", 4),
 			},
 		}
 
-		straddle := txOp{
-			method:           history.MethodTransaction,
-			tenant:           "ta",
-			minLatestCatalog: true,
-			steps:            []history.Step{step("SELECT k, v, tag FROM sh_cfg WHERE k = $p1", i(0))},
-			between:          &updOnShard0,
-			betweenMore:      []txOp{barrier},
-			decide: func(res []history.StepResult) ([]history.Step, bool) {
+		straddle := workload.TxOp{
+			Method:           history.MethodTransaction,
+			Tenant:           "ta",
+			MinLatestCatalog: true,
+			Steps:            []history.Step{step("SELECT k, v, tag FROM sh_cfg WHERE k = $p1", i(0))},
+			Between:          &updOnShard0,
+			BetweenMore:      []workload.TxOp{barrier},
+			Decide: func(res []history.StepResult) ([]history.Step, bool) {
 				seenV := i(0)
 				if len(res) > 0 && len(res[0].Rows) > 0 && len(res[0].Rows[0]) >= 2 && res[0].Rows[0][1].Int64 != nil {
 					seenV = i(*res[0].Rows[0][1].Int64)
 				}
 				return []history.Step{
 					step("INSERT INTO tn_sh_out (k, cfg_k, seen_v, w) VALUES ($p1, $p2, $p3, $p4)", i(1), i(0), seenV, s("stale")),
-					check.MarkerStepIn("ta", 5),
+					workload.MarkerStepIn("ta", 5),
 				}, false
 			},
 		}
 
-		return []txOp{
-			{method: history.MethodExecuteTx, key: ddlMarkerKey(1), steps: []history.Step{
-				{SQL: createTenantType},
-				{SQL: createMarkerTable},
-				{SQL: createTenantMarkerTable},
+		return []workload.TxOp{
+			{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(1), Steps: []history.Step{
+				{SQL: workload.CreateTenantType},
+				{SQL: workload.CreateMarkerTable},
+				{SQL: workload.CreateTenantMarkerTable},
 				{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, tag STRING, w STRING, PRIMARY KEY (k)) SHARED"},
 				{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, cfg_k INT64, seen_v INT64, w STRING, PRIMARY KEY (k)) TENANT KEY (g)"},
 			}},
-			{method: history.MethodExecuteTx, minLatestCatalog: true, steps: []history.Step{
+			{Method: history.MethodExecuteTx, MinLatestCatalog: true, Steps: []history.Step{
 				step("INSERT INTO sh_cfg (k, v, tag, w) VALUES ($p1, $p2, $p3, $p4)", i(0), i(10), s("v1"), s("setup")),
-				check.MarkerStep(2),
+				workload.MarkerStep(2),
 			}},
 			straddle,
 		}
@@ -150,7 +152,7 @@ func TestDefectShard0SharedOCCBypassed(t *testing.T) {
 		var straddleOp history.Op
 		found := false
 		for _, op := range ops {
-			if op.Request != nil && op.Request.Method == history.MethodTransaction && op.Request.Tenant == "ta" && check.OpReadsTable(op, "sh_cfg") {
+			if op.Request != nil && op.Request.Method() == history.MethodTransaction && op.Request.Tenant == opt.Some("ta") && check.OpReadsTable(op, "sh_cfg") {
 				straddleOp, found = op, true
 				break
 			}
@@ -192,43 +194,43 @@ func TestDefectShard0SharedOCCBypassed(t *testing.T) {
 // reports TX-5. Without the defect, the parent DELETE fails with TX_CONFLICT
 // and zero violations.
 func TestDefectCompositeLinkDeleteCheckBypassed(t *testing.T) {
-	buildScript := func() []txOp {
+	buildScript := func() []workload.TxOp {
 		i, s := history.Int64Value, history.StringValue
 		step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
 
 		// Concurrent child INSERT into cc referencing composite parent (1, 2)
 		// runs while the parent DELETE interactive Transaction holds its snapshot.
-		insertChild := txOp{
-			method:           history.MethodExecuteTx,
-			tenant:           "ta",
-			minLatestCatalog: true,
-			steps: []history.Step{
+		insertChild := workload.TxOp{
+			Method:           history.MethodExecuteTx,
+			Tenant:           "ta",
+			MinLatestCatalog: true,
+			Steps: []history.Step{
 				step("INSERT INTO cc (id, a, b, w) VALUES ($p1, $p2, $p3, $p4)", i(10), i(1), i(2), s("child")),
-				check.MarkerStepIn("ta", 3),
+				workload.MarkerStepIn("ta", 3),
 			},
 		}
-		deleteParent := txOp{
-			method:           history.MethodTransaction,
-			tenant:           "ta",
-			minLatestCatalog: true,
-			steps:            []history.Step{step("DELETE FROM cp WHERE a = $p1 AND b = $p2", i(1), i(2))},
-			between:          &insertChild,
-			decide: func([]history.StepResult) ([]history.Step, bool) {
-				return []history.Step{check.MarkerStepIn("ta", 4)}, false
+		deleteParent := workload.TxOp{
+			Method:           history.MethodTransaction,
+			Tenant:           "ta",
+			MinLatestCatalog: true,
+			Steps:            []history.Step{step("DELETE FROM cp WHERE a = $p1 AND b = $p2", i(1), i(2))},
+			Between:          &insertChild,
+			Decide: func([]history.StepResult) ([]history.Step, bool) {
+				return []history.Step{workload.MarkerStepIn("ta", 4)}, false
 			},
 		}
 
-		return []txOp{
-			{method: history.MethodExecuteTx, key: ddlMarkerKey(1), steps: []history.Step{
-				{SQL: createTenantType},
-				{SQL: createMarkerTable},
-				{SQL: createTenantMarkerTable},
+		return []workload.TxOp{
+			{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(1), Steps: []history.Step{
+				{SQL: workload.CreateTenantType},
+				{SQL: workload.CreateMarkerTable},
+				{SQL: workload.CreateTenantMarkerTable},
 				{SQL: "CREATE TABLE cp (g h_tenant, a INT64, b INT64, w STRING, PRIMARY KEY (a, b)) TENANT KEY (g)"},
 				{SQL: "CREATE TABLE cc (g h_tenant, id INT64, a Nullable(INT64), b Nullable(INT64), w STRING, PRIMARY KEY (id), LINK l1 (a, b) TO cp ENFORCED, INDEX (a), INDEX (b)) TENANT KEY (g)"},
 			}},
-			{method: history.MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []history.Step{
+			{Method: history.MethodExecuteTx, Tenant: "ta", MinLatestCatalog: true, Steps: []history.Step{
 				step("INSERT INTO cp (a, b, w) VALUES ($p1, $p2, $p3)", i(1), i(2), s("parent")),
-				check.MarkerStepIn("ta", 2),
+				workload.MarkerStepIn("ta", 2),
 			}},
 			deleteParent,
 		}
@@ -239,7 +241,7 @@ func TestDefectCompositeLinkDeleteCheckBypassed(t *testing.T) {
 		var delOp history.Op
 		found := false
 		for _, op := range ops {
-			if op.Request != nil && op.Request.Method == history.MethodTransaction && op.Request.Tenant == "ta" {
+			if op.Request != nil && op.Request.Method() == history.MethodTransaction && op.Request.Tenant == opt.Some("ta") {
 				delOp, found = op, true
 				break
 			}

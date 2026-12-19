@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/test/harness/history"
 )
@@ -43,12 +44,12 @@ const (
 // queryRequests are requests with queries that one worker sends one after
 // the other, so that the history and the commits are the same in each run.
 // The setup creates t0 and t1, and inserts three rows into each.
-func queryRequests() []txOp {
+func queryRequests() []workload.TxOp {
 	row := func(k int64, w string, b history.Value, n int64) []history.Value {
 		return []history.Value{history.Int64Value(k), history.StringValue(w), b, history.Int64Value(n)}
 	}
 	insert := func(table string, rows ...[]history.Value) history.Step {
-		s := history.Step{SQL: "INSERT INTO " + table + " " + insertColumns + " VALUES " + check.ParamTuples(len(rows), 4)}
+		s := history.Step{SQL: "INSERT INTO " + table + " " + workload.InsertColumns + " VALUES " + workload.ParamTuples(len(rows), 4)}
 		for _, r := range rows {
 			s.Params = append(s.Params, r...)
 		}
@@ -62,24 +63,26 @@ func queryRequests() []txOp {
 		}
 		return out
 	}
-	query := func(sql string, params ...history.Value) txOp {
-		return txOp{method: history.MethodQuery, steps: []history.Step{step(sql, params...)}}
+	query := func(sql string, params ...history.Value) workload.TxOp {
+		return workload.TxOp{Method: history.MethodQuery, Steps: []history.Step{step(sql, params...)}}
 	}
-	batch := func(steps ...history.Step) txOp { return txOp{method: history.MethodExecuteTx, steps: steps} }
-	return []txOp{
+	batch := func(steps ...history.Step) workload.TxOp {
+		return workload.TxOp{Method: history.MethodExecuteTx, Steps: steps}
+	}
+	return []workload.TxOp{
 		qDDL: {
-			method: history.MethodExecuteTx,
-			steps:  []history.Step{{SQL: createMarkerTable}, {SQL: check.CreateData("t0", false)}, {SQL: check.CreateData("t1", false)}},
-			key:    ddlMarkerKey(10),
+			Method: history.MethodExecuteTx,
+			Steps:  []history.Step{{SQL: workload.CreateMarkerTable}, {SQL: workload.CreateData("t0", false)}, {SQL: workload.CreateData("t1", false)}},
+			Key:    workload.DDLMarkerKey(10),
 		},
 		qSetup: batch(
 			insert("t0", row(1, "a", history.NullValue(), 100), row(2, "b", history.BoolValue(true), 100), row(3, "c", history.BoolValue(false), 90)),
 			insert("t1", row(1, "x", history.BoolValue(true), 100), row(2, "y", history.NullValue(), 120), row(4, "z", history.BoolValue(false), 100)),
-			check.MarkerStep(1)),
+			workload.MarkerStep(1)),
 		qPaired: query("SELECT x.k AS xk, x.n, (SELECT y.k FROM t1 AS y WHERE y.k = x.k) AS yk, (SELECT y.n FROM t1 AS y WHERE y.k = x.k) AS yn FROM t0 AS x "+
 			"WHERE x.k >= $p1 AND x.k < $p2 AND EXISTS (SELECT 1 FROM t1 AS y WHERE y.k = x.k)", ints(1, 10)...),
 		qMissing: query("SELECT x.k, x.w, (SELECT y.w FROM t1 AS y WHERE y.k = x.k AND y.b IS NOT NULL) AS yw, (SELECT y.b FROM t1 AS y WHERE y.k = x.k AND y.b IS NOT NULL) AS b FROM t0 AS x"),
-		qReads: {method: history.MethodExecuteTx, steps: []history.Step{
+		qReads: {Method: history.MethodExecuteTx, Steps: []history.Step{
 			qReadExists: step("SELECT x.k, x.n FROM t0 AS x WHERE EXISTS (SELECT 1 FROM t1 AS y WHERE y.k = x.k AND y.n >= x.n)"),
 			qReadIn:     step("SELECT x.k, x.b FROM t0 AS x WHERE x.b IN (SELECT y.b FROM t1 AS y)"),
 			qReadScalar: step("SELECT x.k, (SELECT y.n FROM t1 AS y WHERE y.k = x.k) AS yn FROM t0 AS x"),
@@ -99,15 +102,15 @@ func queryRequests() []txOp {
 		qReadWrite: batch(
 			step("SELECT x.k, (SELECT y.n FROM t1 AS y WHERE y.k = x.k) AS yn FROM t0 AS x WHERE EXISTS (SELECT 1 FROM t1 AS y WHERE y.k = x.k)"),
 			step("UPDATE t0 SET n = n + $p1, w = $p2 WHERE k = $p3 AND EXISTS (SELECT 1 FROM t1 AS y WHERE y.k = t0.k AND y.n >= $p4) RETURNING k, n, w", history.Int64Value(5), history.StringValue("m2"), history.Int64Value(2), history.Int64Value(100)),
-			check.MarkerStep(2)),
+			workload.MarkerStep(2)),
 		qInsertSelect: batch(
 			step("INSERT INTO t1 (k, w, b, n) SELECT $p1 + x.k, $p2, x.b, x.n FROM t0 AS x WHERE x.k >= $p3 AND x.k < $p4 RETURNING *", history.Int64Value(10), history.StringValue("m3"), history.Int64Value(1), history.Int64Value(3)),
-			check.MarkerStep(3)),
-		qTransaction: {method: history.MethodTransaction, steps: []history.Step{
+			workload.MarkerStep(3)),
+		qTransaction: {Method: history.MethodTransaction, Steps: []history.Step{
 			step("SELECT x.*, (SELECT y.w FROM t1 AS y WHERE y.k = x.k) AS yw FROM t0 AS x WHERE x.k = $p1", history.Int64Value(1)),
 			step("UPDATE t0 SET n = coalesce((SELECT y.n FROM t1 AS y WHERE y.k = $p1), n), w = $p2 WHERE k = $p3 RETURNING *", history.Int64Value(12), history.StringValue("m4"), history.Int64Value(3)),
 			step("DELETE FROM t1 WHERE k IN (SELECT y.k FROM t0 AS y WHERE y.k >= $p1 AND y.k < $p2 AND y.b IS NULL) RETURNING *", ints(1, 3)...),
-			check.MarkerStep(4),
+			workload.MarkerStep(4),
 		}},
 		qAfter: query("SELECT x.*, (SELECT y.w FROM t1 AS y WHERE y.k = x.k) AS yw, (SELECT y.n FROM t1 AS y WHERE y.k = x.k) AS yn FROM t0 AS x"),
 	}
@@ -324,10 +327,15 @@ func TestCheckTransactionsReportsAnInsertSelectThatWritesOtherRows(t *testing.T)
 	ops = slices.Clone(ops)
 	op := ops[qInsertSelect]
 	req := *op.Request
-	req.Steps = slices.Clone(req.Steps)
-	params := slices.Clone(req.Steps[0].Params)
+	steps := slices.Clone(req.Steps())
+	params := slices.Clone(steps[0].Params)
 	params[3] = history.Int64Value(2)
-	req.Steps[0].Params = params
+	steps[0].Params = params
+	var err error
+	req, err = req.WithSteps(steps)
+	if err != nil {
+		t.Fatal(err)
+	}
 	op.Request = &req
 	ops[qInsertSelect] = op
 	checkReports(t, ops, commits, "TX-2", "operation 8", "which no statement of the batch writes")
@@ -340,10 +348,15 @@ func TestCheckTransactionsReportsAnUpdateWhoseSubqueryFindsOtherRows(t *testing.
 	ops = slices.Clone(ops)
 	op := ops[qReadWrite]
 	req := *op.Request
-	req.Steps = slices.Clone(req.Steps)
-	params := slices.Clone(req.Steps[1].Params)
+	steps := slices.Clone(req.Steps())
+	params := slices.Clone(steps[1].Params)
 	params[3] = history.Int64Value(200)
-	req.Steps[1].Params = params
+	steps[1].Params = params
+	var err error
+	req, err = req.WithSteps(steps)
+	if err != nil {
+		t.Fatal(err)
+	}
 	op.Request = &req
 	ops[qReadWrite] = op
 	checkReports(t, ops, commits, "TX-2", "operation 7", "which no statement of the batch writes")
@@ -355,37 +368,39 @@ func TestCheckTransactionsReportsAnUpdateWhoseSubqueryFindsOtherRows(t *testing.
 // 2 of tb. The values of a key name the rows of the tenant of their row, so
 // a correlated subquery and IN match the rows of one tenant, and UNION keeps the keys of
 // two tenants apart.
-func tenantQueryRequests() []txOp {
+func tenantQueryRequests() []workload.TxOp {
 	step := func(sql string) history.Step { return history.Step{SQL: sql} }
-	query := func(sql string) txOp { return txOp{method: history.MethodQuery, steps: []history.Step{step(sql)}} }
-	return []txOp{
+	query := func(sql string) workload.TxOp {
+		return workload.TxOp{Method: history.MethodQuery, Steps: []history.Step{step(sql)}}
+	}
+	return []workload.TxOp{
 		{
-			method: history.MethodExecuteTx,
-			steps: []history.Step{
-				step(createTenantType),
-				step(createMarkerTable),
-				step(createTenantMarkerTable),
-				step(check.CreateData("tn1", false)),
+			Method: history.MethodExecuteTx,
+			Steps: []history.Step{
+				step(workload.CreateTenantType),
+				step(workload.CreateMarkerTable),
+				step(workload.CreateTenantMarkerTable),
+				step(workload.CreateData("tn1", false)),
 				step("CREATE TABLE tn0 (g h_tenant, k INT64, p INT64, PRIMARY KEY (k), LINK pl (p) TO tn1 ENFORCED, INDEX (p)) TENANT KEY (g)"),
 			},
-			key: ddlMarkerKey(1),
+			Key: workload.DDLMarkerKey(1),
 		},
 		{
-			method: history.MethodExecuteTx,
-			tenant: "ta",
-			steps: []history.Step{
+			Method: history.MethodExecuteTx,
+			Tenant: "ta",
+			Steps: []history.Step{
 				step("INSERT INTO tn1 (k, w, b, n) VALUES (1, 'x', NULL, 3)"),
 				step("INSERT INTO tn0 (k, p) VALUES (1, 1)"),
-				check.MarkerStepIn("ta", 2),
+				workload.MarkerStepIn("ta", 2),
 			},
 		},
 		{
-			method: history.MethodExecuteTx,
-			tenant: "tb",
-			steps: []history.Step{
+			Method: history.MethodExecuteTx,
+			Tenant: "tb",
+			Steps: []history.Step{
 				step("INSERT INTO tn1 (k, w, b, n) VALUES (1, 'y', NULL, 4)"),
 				step("INSERT INTO tn0 (k, p) VALUES (1, 1)"),
-				check.MarkerStepIn("tb", 3),
+				workload.MarkerStepIn("tb", 3),
 			},
 		},
 		query("CROSS TENANT SELECT x.g, x.k AS xk, x.pl.n AS yn FROM tn0 AS x"),

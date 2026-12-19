@@ -12,6 +12,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -403,11 +404,13 @@ func (c *TxChecker) extractStmtsScope(i int, stmts []syntax.Statement) *objectSc
 		}
 	}
 	if req := c.ops[i].Request; req != nil {
-		for _, em := range req.Emits {
-			s.streams[em.Stream] = true
-		}
-		if len(req.Settlements) > 0 {
-			s.hasConsumer = true
+		if ex, ok := req.ExecuteTx(); ok {
+			for _, em := range ex.Emits {
+				s.streams[em.Stream] = true
+			}
+			if len(ex.Settlements) > 0 {
+				s.hasConsumer = true
+			}
 		}
 	}
 	return s
@@ -509,7 +512,7 @@ func (c *TxChecker) entryReadsMatch(before checkMark, i int) bool {
 		if rc.step >= len(got) {
 			continue
 		}
-		if entryReadDiff(op.Request.Method, rc, got[rc.step]) != "" {
+		if entryReadDiff(op.Request.Method(), rc, got[rc.step]) != "" {
 			return false
 		}
 	}
@@ -928,7 +931,7 @@ func (iv shardLSNInterval) leastAtOrAbove(target logentry.LSN) (logentry.LSN, bo
 func (c *TxChecker) matchTenantSharedIn(i int, obs []observation, done []int, accept acceptState) (sharedSnap, bool, error) {
 	const maxPairs = 4096
 	sm := shardmap.Default()
-	tn := c.ops[i].Request.Tenant
+	tn, _ := c.ops[i].Request.Tenant.Get()
 	sid := sqlmodel.ShardOfTenant(sm, tn)
 	opEnd := c.ops[i].Ended
 
@@ -1253,7 +1256,7 @@ func (m *txModel) tenantSharedSource(mLSN, tLSN, s0LSN logentry.LSN, tn string) 
 // (including SHARED tables) or when reading any non-SHARED non-tenant table.
 func (c *TxChecker) checkSharedIsolation() {
 	for i, op := range c.ops {
-		if op.Request == nil || op.Request.Tenant == "" {
+		if op.Request == nil || !op.Request.Tenant.IsSome() {
 			continue
 		}
 		if op.Outcome != history.OK && len(c.committed[i]) == 0 {
@@ -1277,7 +1280,8 @@ func (c *TxChecker) checkSharedIsolation() {
 			}
 			if writeTable != "" {
 				if t := c.latestTable(writeTable); t != nil && !t.HasTenant() {
-					c.add("SH-1", "statement %d of tenanted operation %d (tenant %q) wrote non-tenant table %s", j, op.ID, op.Request.Tenant, writeTable)
+					opTn, _ := op.Request.Tenant.Get()
+					c.add("SH-1", "statement %d of tenanted operation %d (tenant %q) wrote non-tenant table %s", j, op.ID, opTn, writeTable)
 				}
 			}
 			var readNames []string
@@ -1288,7 +1292,8 @@ func (c *TxChecker) checkSharedIsolation() {
 			})
 			for _, name := range readNames {
 				if t := c.latestTable(name); t != nil && !t.HasTenant() && !t.Shared {
-					c.add("SH-1", "statement %d of tenanted operation %d (tenant %q) read non-SHARED non-tenant table %s", j, op.ID, op.Request.Tenant, name)
+					opTn, _ := op.Request.Tenant.Get()
+					c.add("SH-1", "statement %d of tenanted operation %d (tenant %q) read non-SHARED non-tenant table %s", j, op.ID, opTn, name)
 				}
 			}
 		}
@@ -1545,14 +1550,6 @@ func tableScopes(stmts [][]syntax.Statement) map[string]tableScope {
 	return out
 }
 
-// RefTypeName returns the name of the tenant type of the tenant ref.
-func RefTypeName(ref string) string {
-	if name, _, found := strings.Cut(ref, sqlmodel.TenantRefSep); found {
-		return name
-	}
-	return sqlmodel.TenantTypeName
-}
-
 // staticRefusal returns why the server refuses the request req with the
 // statements stmts with INVALID_REQUEST before they run, or "" when no rule
 // refuses it, and the invariant that a success of the request breaks. The
@@ -1574,11 +1571,12 @@ func staticRefusal(req *history.Request, stmts []syntax.Statement, scopes map[st
 			s = ex.Statement
 		}
 		q, _ := s.(*syntax.Query)
+		tn, hasTn := req.Tenant.Get()
 		cross := q != nil && q.CrossTenant
-		if cross && req.Tenant != "" {
-			return fmt.Sprintf("statement %d of a request with the tenant %s is CROSS TENANT, which only a Query without a tenant sends", j, req.Tenant), "TN-1"
+		if cross && hasTn {
+			return fmt.Sprintf("statement %d of a request with the tenant %s is CROSS TENANT, which only a Query without a tenant sends", j, tn), "TN-1"
 		}
-		if cross && req.Method != history.MethodQuery {
+		if cross && req.Method() != history.MethodQuery {
 			return fmt.Sprintf("statement %d is CROSS TENANT, which only a Query without a tenant sends", j), "TX-3"
 		}
 		write, rows := writtenTable(s)
@@ -1603,13 +1601,13 @@ func staticRefusal(req *history.Request, stmts []syntax.Statement, scopes map[st
 			case cross && sc.global():
 				return fmt.Sprintf("statement %d is CROSS TENANT, and reads the GLOBAL table %s", j, name), "TX-3"
 			case cross:
-			case req.Tenant != "" && sc.global():
-				return fmt.Sprintf("statement %d of a request with the tenant %s reads or writes the GLOBAL table %s", j, req.Tenant, name), "TN-1"
-			case req.Tenant != "" && sc.tenantType != "" && sc.tenantType != RefTypeName(req.Tenant):
-				return fmt.Sprintf("statement %d of a request with the tenant %s reads or writes the table %s of the tenant type %s", j, req.Tenant, name, sc.tenantType), "TN-1"
-			case req.Tenant != "" && sc.shared && name == write:
-				return fmt.Sprintf("statement %d of a request with the tenant %s writes the SHARED table %s", j, req.Tenant, name), "TX-3"
-			case req.Tenant == "" && sc.tenantType != "":
+			case hasTn && sc.global():
+				return fmt.Sprintf("statement %d of a request with the tenant %s reads or writes the GLOBAL table %s", j, tn, name), "TN-1"
+			case hasTn && sc.tenantType != "" && sc.tenantType != workload.RefTypeName(tn):
+				return fmt.Sprintf("statement %d of a request with the tenant %s reads or writes the table %s of the tenant type %s", j, tn, name, sc.tenantType), "TN-1"
+			case hasTn && sc.shared && name == write:
+				return fmt.Sprintf("statement %d of a request with the tenant %s writes the SHARED table %s", j, tn, name), "TX-3"
+			case !hasTn && sc.tenantType != "":
 				return fmt.Sprintf("statement %d of a request without a tenant and without CROSS TENANT reads or writes the table %s with TENANT KEY", j, name), "TX-3"
 			}
 		}

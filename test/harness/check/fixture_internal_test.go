@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
@@ -231,12 +232,12 @@ func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
 			lsnD1 logentry.LSN = 6
 		)
 		synOps := []history.Op{
-			{ID: 1, Invoked: 0, Ended: 2, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx}},
-			{ID: 2, Invoked: 4, Ended: 6, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx}},
-			{ID: 3, Invoked: 10, Ended: 40, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx}},
-			{ID: 4, Invoked: 12, Ended: 18, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx}},
-			{ID: 5, Invoked: 20, Ended: 22, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "tenant-1"}},
-			{ID: 6, Invoked: 15, Ended: 35, Outcome: history.OK, Request: &history.Request{Method: history.MethodTransaction, Tenant: "tenant-1"}},
+			{ID: 1, Invoked: 0, Ended: 2, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
+			{ID: 2, Invoked: 4, Ended: 6, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
+			{ID: 3, Invoked: 10, Ended: 40, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
+			{ID: 4, Invoked: 12, Ended: 18, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
+			{ID: 5, Invoked: 20, Ended: 22, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("tenant-1"), Body: history.ExecuteTxRequest{}}},
+			{ID: 6, Invoked: 15, Ended: 35, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("tenant-1"), Body: history.TransactionRequest{}}},
 		}
 		c := &TxChecker{
 			ops:        synOps,
@@ -544,7 +545,7 @@ func TestSharedLinearizeNominalTypeScope(t *testing.T) {
 	} {
 		t.Run("commit_scope_"+tc.name, func(t *testing.T) {
 			probe := &TxChecker{
-				ops:          []history.Op{{ID: 1, Request: &history.Request{Method: history.MethodTransaction, Tenant: "tenant-1"}}},
+				ops:          []history.Op{{ID: 1, Request: &history.Request{Tenant: opt.Some("tenant-1"), Body: history.TransactionRequest{}}}},
 				statements:   [][]syntax.Statement{{tc.stmt}},
 				model:        cClean.model,
 				multiShard:   true,
@@ -591,10 +592,10 @@ func TestSharedLinearizeNominalTypeScope(t *testing.T) {
 			m := newTxModel()
 			m.versions["sh_cfg"] = []*tableVersion{{lsn: lsnM1}}
 			roOps := []history.Op{
-				{ID: 1, Invoked: 0, Ended: 2, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx}},
-				{ID: 2, Invoked: 4, Ended: 6, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx}},
-				{ID: 3, Invoked: 20, Ended: 22, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx}},
-				{ID: 4, Invoked: 10, Ended: 12, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx}},
+				{ID: 1, Invoked: 0, Ended: 2, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
+				{ID: 2, Invoked: 4, Ended: 6, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
+				{ID: 3, Invoked: 20, Ended: 22, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
+				{ID: 4, Invoked: 10, Ended: 12, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
 			}
 			rc := &TxChecker{
 				ops:        roOps,
@@ -664,10 +665,7 @@ func TestMatchCrossTenantInFindsWideWindowPivotMatch(t *testing.T) {
 		Invoked: setupOps[len(setupOps)-1].Ended + 1,
 		Ended:   setupOps[len(setupOps)-1].Ended + 2,
 		Outcome: history.OK,
-		Request: &history.Request{
-			Method: history.MethodQuery,
-			Steps:  []history.Step{{SQL: "SELECT * FROM tn0 ORDER BY k"}},
-		},
+		Request: &history.Request{Body: history.QueryRequest{Step: history.Step{SQL: "SELECT * FROM tn0 ORDER BY k"}}},
 	})
 	c.marker = make([]int64, len(c.ops))
 	c.byMarker = map[int64]int{}

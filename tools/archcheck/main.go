@@ -71,11 +71,16 @@
 // only on the Journal boundary and its test helpers; and that the data and
 // the SQL model of test/harness stay independent of the code that they check:
 // test/harness/history imports only the byte formats, the generated
-// definitions, and the values that may be missing, and
+// definitions, and the values that may be missing,
 // test/harness/sqlmodel imports only those,
-// test/harness/history, the syntax, the catalog, and the types of SQL, and
-// none of the binder, the planner, the executor, the access layer, the
-// Adjudicator, the node, or the server; and that the checks of test/harness
+// test/harness/history, the syntax, the catalog, and the types of SQL,
+// test/harness/workload imports only the values that may be missing,
+// the byte formats, the generated definitions, the fence token, the catalog,
+// event decoding, the syntax, the types of SQL, testkit helpers other than
+// backgroundtest, test/harness/history, and test/harness/sqlmodel,
+// and none of the binder, the planner, the executor, the access layer (for
+// sqlmodel), the Adjudicator, the node, the server, delivery, outbox, or
+// Storage; and that the checks of test/harness
 // (test/harness/check) import only the packages of internal/ of an explicit
 // list, which holds none of the Query Processor, the binder, the planner, the
 // executor, the Adjudicator, the node, or the server that run a live server,
@@ -1091,6 +1096,9 @@ func check(r Rules, pkgs []Package) []string {
 		case isUnder(p.ImportPath, "test/harness/sqlmodel"):
 			findings = append(findings, checkSuiteImports(p, sqlmodelAllowedInternal, sqlmodelPolicy)...)
 			findings = append(findings, checkModuleImports(p, sqlmodelAllowedModule, sqlmodelModulePolicy)...)
+		case isUnder(p.ImportPath, "test/harness/workload"):
+			findings = append(findings, checkSuiteImports(p, workloadAllowedInternal, workloadPolicy)...)
+			findings = append(findings, checkModuleImports(p, workloadAllowedModule, workloadModulePolicy)...)
 		case isUnder(p.ImportPath, "test/harness/check"):
 			findings = append(findings, checkSuiteImports(p, checkAllowedInternal, checkPolicy)...)
 			findings = append(findings, checkModuleImports(p, checkAllowedModule, checkModulePolicy)...)
@@ -1249,7 +1257,9 @@ const (
 	rangegenModulePolicy    = "the code of test/rangegen may import of the module only test/harness/history and test/harness/sqlmodel"
 	boundaryPolicy          = "test/boundary may import only internal/journal/..., internal/format/logentry, internal/environment/..., and internal/testkit/..."
 	checkPolicy             = "test/harness/check may import only the packages of internal/ that tools/archcheck lists for it, and no binder, planner, executor, Adjudicator, node, or server"
-	checkModulePolicy       = "test/harness/check may import of the module only test/harness/history and test/harness/sqlmodel"
+	checkModulePolicy       = "test/harness/check may import of the module only test/harness/history, test/harness/sqlmodel, and test/harness/workload"
+	workloadPolicy          = "test/harness/workload may import only internal/opt, internal/fencetoken, internal/format/..., internal/gen/..., internal/queryprocessor/catalog, internal/queryprocessor/access, internal/queryprocessor/sql/syntax, internal/queryprocessor/types/..., and internal/testkit/... (except internal/testkit/backgroundtest)"
+	workloadModulePolicy    = "test/harness/workload may import of the module only test/harness/history and test/harness/sqlmodel"
 	historyPolicy           = "test/harness/history may import only internal/format/..., internal/gen/..., internal/opt, and internal/testkit/leakcheck"
 	historyModulePolicy     = "test/harness/history may import no package of the module outside internal/"
 	sqlmodelPolicy          = "test/harness/sqlmodel may import only internal/queryprocessor/sql/syntax, internal/queryprocessor/catalog, internal/queryprocessor/types/..., internal/format/..., internal/gen/..., internal/opt, and internal/testkit/leakcheck"
@@ -1281,6 +1291,28 @@ func sqlmodelAllowedInternal(to string) bool {
 // package <to> of the module: test/harness/history.
 func sqlmodelAllowedModule(to string) bool {
 	return under(to, []string{"test/harness/history"})
+}
+
+// workloadAllowedInternal reports whether test/harness/workload may import
+// internal/<to>: value, codec, syntax, catalog, event-decoding, and testkit
+// packages (excluding backgroundtest), and no live server, node, delivery,
+// outbox, Adjudicator, Storage, binder, planner, executor, sysview, or DDL.
+func workloadAllowedInternal(to string) bool {
+	if to == "testkit/backgroundtest" || strings.HasPrefix(to, "testkit/backgroundtest/") {
+		return false
+	}
+	return under(to, []string{"format", "gen", "queryprocessor/types", "queryprocessor/sql/syntax", "testkit"}) ||
+		to == "opt" ||
+		to == "fencetoken" ||
+		to == "queryprocessor/catalog" ||
+		to == "queryprocessor/access"
+}
+
+// workloadAllowedModule reports whether test/harness/workload may import the
+// package <to> of the module: test/harness/history and test/harness/sqlmodel,
+// and never test/harness or test/harness/check.
+func workloadAllowedModule(to string) bool {
+	return under(to, []string{"test/harness/history", "test/harness/sqlmodel"})
 }
 
 // checkInternal are the packages of internal/ that test/harness/check may
@@ -1336,10 +1368,10 @@ var checkInternal = []string{
 func checkAllowedInternal(to string) bool { return slices.Contains(checkInternal, to) }
 
 // checkAllowedModule reports whether test/harness/check may import the
-// package <to> of the module: the history and the model of SQL, and not the
-// harness that runs a server.
+// package <to> of the module: the history, the model of SQL, and the
+// workload definitions, and not the harness that runs a server.
 func checkAllowedModule(to string) bool {
-	return under(to, []string{"test/harness/history", "test/harness/sqlmodel"})
+	return under(to, []string{"test/harness/history", "test/harness/sqlmodel", "test/harness/workload"})
 }
 
 // genImports are the packages of internal/ outside internal/gen that a

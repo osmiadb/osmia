@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 
@@ -156,7 +157,7 @@ const (
 )
 
 // streamOutboxDrive is the stream of the random numbers of the drive.
-const streamOutboxDrive = streamConsumerWorkers + 4<<16
+const streamOutboxDrive = workload.StreamConsumerWorkers + 4<<16
 
 // The events that reach the limits of the outbox with the small
 // thresholds: payloads of outboxCapEvent bytes, at most outboxCapEvents of
@@ -197,8 +198,8 @@ var outboxClockScenes = []string{check.SceneOutboxClockBack, check.SceneOutboxRe
 
 // OutboxRefusalSceneNames are the refusals of the requests of the outboxes.
 var OutboxRefusalSceneNames = []string{
-	check.RefusalEmitAsyncVisible, check.RefusalEmitAsyncReceipt, check.RefusalEmitAsyncTenantKey,
-	check.RefusalPurgePending, check.RefusalPurgeDLQ, check.RefusalPurgeScheduled, check.RefusalPurgeOutbox,
+	workload.RefusalEmitAsyncVisible, workload.RefusalEmitAsyncReceipt, workload.RefusalEmitAsyncTenantKey,
+	workload.RefusalPurgePending, workload.RefusalPurgeDLQ, workload.RefusalPurgeScheduled, workload.RefusalPurgeOutbox,
 }
 
 // OutboxRun is the run of the outboxes of the seed s with no fault, with
@@ -251,7 +252,7 @@ type outboxDrive struct {
 	other     string
 	now, high time.Time
 	stopped   time.Time
-	p         *planner
+	p         *workload.Planner
 	s         scriptServer
 	client    *serverClient
 	cw        *consumerWorker
@@ -259,16 +260,16 @@ type outboxDrive struct {
 
 // script returns the requests that create the objects of the run, and
 // write the receivers of obDst.
-func (d *outboxDrive) script(_ txLoad, p *planner) []txOp {
+func (d *outboxDrive) script(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
 	d.p = p
 	rows := []history.Step{{
 		SQL:    "INSERT INTO " + obDst + " (k, d) VALUES (1, $p1), (2, $p2), (3, $p3)",
 		Params: []history.Value{history.StringValue(obA), history.StringValue(d.other), history.StringValue(obR)},
 	}}
-	return []txOp{
-		p.ddlOp([]history.Step{{SQL: "CREATE TABLE " + obDst + " (k INT64, d STRING, PRIMARY KEY (k))"}}),
-		p.ddlOp([]history.Step{{SQL: check.OutboxStreams[0].Create()}}),
-		{method: history.MethodExecuteTx, steps: p.marked(rows)},
+	return []workload.TxOp{
+		p.DDLOp([]history.Step{{SQL: "CREATE TABLE " + obDst + " (k INT64, d STRING, PRIMARY KEY (k))"}}),
+		p.DDLOp([]history.Step{{SQL: workload.OutboxStreams[0].Create()}}),
+		{Method: history.MethodExecuteTx, Steps: p.Marked(rows)},
 	}
 }
 
@@ -280,7 +281,7 @@ func (d *outboxDrive) run(ctx context.Context, srv scriptServer) (err error) {
 	}
 	defer d.client.close()
 	d.cw = &consumerWorker{
-		w: srv.worker + 1, consumer: check.OrgQueueName, rng: rand.New(rand.NewPCG(d.rng.Uint64(), 0)), rec: srv.rec, client: d.client,
+		w: srv.worker + 1, consumer: workload.OrgQueueName, rng: rand.New(rand.NewPCG(d.rng.Uint64(), 0)), rec: srv.rec, client: d.client,
 		markers: consumerMarkers + int64(len(consumerWorkerOf)+1)*consumerMarkerSpan, acked: map[string]int{}, termed: map[string]int{},
 	}
 	for _, step := range d.steps {
@@ -309,13 +310,13 @@ func (d *outboxDrive) restart(ctx context.Context, srv scriptServer, _ int) (err
 
 // send sends op as the worker of the drive, and returns its outcome and its
 // answer.
-func (d *outboxDrive) send(ctx context.Context, op txOp) (history.Outcome, *history.Response, error) {
+func (d *outboxDrive) send(ctx context.Context, op workload.TxOp) (history.Outcome, *history.Response, error) {
 	o, _, res, err := d.client.sendOp(ctx, 0, d.s.worker, op, d.s.rec)
 	return o, res, err
 }
 
 // sendAll sends ops one after the other.
-func (d *outboxDrive) sendAll(ctx context.Context, ops ...txOp) error {
+func (d *outboxDrive) sendAll(ctx context.Context, ops ...workload.TxOp) error {
 	for _, op := range ops {
 		if _, _, err := d.send(ctx, op); err != nil {
 			return err
@@ -332,7 +333,7 @@ func (d *outboxDrive) payload(k int) history.Value {
 
 // payloadBytes returns the bytes of payload(k).
 func (d *outboxDrive) payloadBytes(k int) []byte {
-	return []byte(check.EventTag(d.p.markers+1, k) + outboxPayloadMarker)
+	return []byte(workload.EventTag(d.p.Markers+1, k) + outboxPayloadMarker)
 }
 
 // emitTo returns an EMIT ASYNC INTO of target, of one event to each tenant
@@ -348,24 +349,24 @@ func (d *outboxDrive) emitTo(target string, dsts []string, more string) history.
 		if k > 0 {
 			sql += ", "
 		}
-		sql += "(" + check.Mark(len(params)) + ", 'ob.job', " + check.Mark(len(params)+1) + ")"
+		sql += "(" + workload.Mark(len(params)) + ", 'ob.job', " + workload.Mark(len(params)+1) + ")"
 		params = append(params, history.StringValue(dst), d.payload(k))
 	}
 	return history.Step{SQL: sql + more, Params: params}
 }
 
 // batch returns the batch of the tenant ref tn with steps and its marker.
-func (d *outboxDrive) batch(tn string, steps ...history.Step) txOp {
+func (d *outboxDrive) batch(tn string, steps ...history.Step) workload.TxOp {
 	if tn == "" {
-		return txOp{method: history.MethodExecuteTx, steps: d.p.marked(steps)}
+		return workload.TxOp{Method: history.MethodExecuteTx, Steps: d.p.Marked(steps)}
 	}
-	return txOp{method: history.MethodExecuteTx, tenant: tn, steps: d.p.markedIn(tn, steps)}
+	return workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: d.p.MarkedIn(tn, steps)}
 }
 
 // control sends the statement sql of the outbox with Control, and records
 // it, with the action action.
 func (d *outboxDrive) control(ctx context.Context, action, sql string) (*history.ControlRecord, error) {
-	return sendControlSQL(ctx, d.client.db, d.s.rec, d.s.worker, 0, action, check.KindOutbox, "", sql)
+	return sendControlSQL(ctx, d.client.db, d.s.rec, d.s.worker, 0, action, workload.KindOutbox, "", sql)
 }
 
 // pause sends PAUSE OUTBOX or RESUME OUTBOX twice: the second finds the
@@ -467,9 +468,9 @@ func (d *outboxDrive) refusals(ctx context.Context) error {
 		step string
 		st   history.Step
 	}{
-		{check.RefusalEmitAsyncVisible, d.later(d.emitTo(check.OrgStream, []string{obOrgID}, ""))},
-		{check.RefusalEmitAsyncReceipt, d.emitTo(check.OrgStream, []string{obOrgID}, " RETURNING _receipt")},
-		{check.RefusalEmitAsyncTenantKey, d.emitTo(check.OrgStream, nil, "")},
+		{workload.RefusalEmitAsyncVisible, d.later(d.emitTo(workload.OrgStream, []string{obOrgID}, ""))},
+		{workload.RefusalEmitAsyncReceipt, d.emitTo(workload.OrgStream, []string{obOrgID}, " RETURNING _receipt")},
+		{workload.RefusalEmitAsyncTenantKey, d.emitTo(workload.OrgStream, nil, "")},
 	} {
 		if _, err := d.cw.refuseBatch(ctx, r.step, obA, r.st, invalid, "", ""); err != nil {
 			return err
@@ -482,23 +483,23 @@ func (d *outboxDrive) refusals(ctx context.Context) error {
 // waits until they are stored.
 func (d *outboxDrive) basic(ctx context.Context) error {
 	headers := history.Value{Map: &[]history.MapEntry{{Key: history.StringValue("h"), Value: history.StringValue("v")}}}
-	toOrg := d.emitTo(check.OrgStream, []string{obOrgID, obOrgID}, " ORDERING KEY 'ok' HEADERS "+check.Mark(4)+" RETURNING _event_id, _emitted_at, _caused_by, g")
+	toOrg := d.emitTo(workload.OrgStream, []string{obOrgID, obOrgID}, " ORDERING KEY 'ok' HEADERS "+workload.Mark(4)+" RETURNING _event_id, _emitted_at, _caused_by, g")
 	toOrg.Params = append(toOrg.Params, headers)
 	skip := history.Step{
-		SQL:    "EMIT ASYNC INTO " + check.OrgStream + " (g, type, payload, n) VALUES ($p1, 'ob.job', $p2, 1), ($p1, 'ob.job', $p3, -1) ON ROW ERROR SKIP RETURNING _event_id",
+		SQL:    "EMIT ASYNC INTO " + workload.OrgStream + " (g, type, payload, n) VALUES ($p1, 'ob.job', $p2, 1), ($p1, 'ob.job', $p3, -1) ON ROW ERROR SKIP RETURNING _event_id",
 		Params: []history.Value{history.StringValue(obOrgID), d.payload(0), d.payload(1)},
 	}
-	rolledBack := d.batch(obA, d.emitTo(check.OrgStream, []string{obOrgID}, ""))
-	rolledBack.method, rolledBack.rollback = history.MethodTransaction, true
-	fanOut := history.Step{SQL: "EMIT ASYNC INTO " + check.KeepStream + " (g, type, payload) VALUES (CAST(h.d AS h_tenant), 'ob.fan', $p1) FROM " + obDst + " AS h ORDER BY h.k RETURNING _event_id, g", Params: []history.Value{d.payload(0)}}
-	ops := []txOp{
-		d.batch(obA, toOrg, d.emitTo(check.OrgQueueName, []string{obOrgID}, "")),
+	rolledBack := d.batch(obA, d.emitTo(workload.OrgStream, []string{obOrgID}, ""))
+	rolledBack.Method, rolledBack.Rollback = history.MethodTransaction, true
+	fanOut := history.Step{SQL: "EMIT ASYNC INTO " + workload.KeepStream + " (g, type, payload) VALUES (CAST(h.d AS h_tenant), 'ob.fan', $p1) FROM " + obDst + " AS h ORDER BY h.k RETURNING _event_id, g", Params: []history.Value{d.payload(0)}}
+	ops := []workload.TxOp{
+		d.batch(obA, toOrg, d.emitTo(workload.OrgQueueName, []string{obOrgID}, "")),
 		d.batch(obA, skip),
 		rolledBack,
-		d.batch(obOrg, d.emitTo(check.KeepStream, []string{obA, d.other}, ""), d.emitTo(check.QueueName, []string{obA}, "")),
+		d.batch(obOrg, d.emitTo(workload.KeepStream, []string{obA, d.other}, ""), d.emitTo(workload.QueueName, []string{obA}, "")),
 		d.batch("", fanOut),
-		d.batch(obA, d.emitTo(check.GlobalKeepStream, nil, ""), d.emitTo(check.GqueueName, nil, "")),
-		d.batch(obR, d.emitTo(check.GlobalKeepStream, nil, "")),
+		d.batch(obA, d.emitTo(workload.GlobalKeepStream, nil, ""), d.emitTo(workload.GqueueName, nil, "")),
+		d.batch(obR, d.emitTo(workload.GlobalKeepStream, nil, "")),
 	}
 	if err := d.sendAll(ctx, ops...); err != nil {
 		return err
@@ -511,9 +512,9 @@ func (d *outboxDrive) basic(ctx context.Context) error {
 // INTO, and waits until the answers are stored.
 func (d *outboxDrive) commitSteps(ctx context.Context) error {
 	cw := d.cw
-	c, err := openConsumeWith(ctx, d.client.db, check.OrgQueueName, "", cw.conns, 1)
+	c, err := openConsumeWith(ctx, d.client.db, workload.OrgQueueName, "", cw.conns, 1)
 	if err != nil {
-		return fmt.Errorf("open a stream of Consume of %s: %w", check.OrgQueueName, err)
+		return fmt.Errorf("open a stream of Consume of %s: %w", workload.OrgQueueName, err)
 	}
 	cw.conn = c
 	cw.conns++
@@ -532,11 +533,11 @@ func (d *outboxDrive) commitSteps(ctx context.Context) error {
 		took++
 		cw.markers++
 		steps := []history.Step{
-			d.emitTo(check.QueueName, []string{obA}, ""),
-			{SQL: "ACK ON " + check.OrgQueueName + " $p1", Params: []history.Value{history.StringValue(msg.GetReceipt())}},
-			check.MarkerStepIn(obOrg, cw.markers),
+			d.emitTo(workload.QueueName, []string{obA}, ""),
+			{SQL: "ACK ON " + workload.OrgQueueName + " $p1", Params: []history.Value{history.StringValue(msg.GetReceipt())}},
+			workload.MarkerStepIn(obOrg, cw.markers),
 		}
-		op := txOp{method: history.MethodTransaction, tenant: deliveryTenant(msg), steps: steps, commitSteps: len(steps)}
+		op := workload.TxOp{Method: history.MethodTransaction, Tenant: deliveryTenant(msg), Steps: steps, CommitSteps: len(steps)}
 		if _, _, _, err := cw.client.sendOp(ctx, cw.life, cw.w, op, cw.rec); err != nil {
 			return errors.Join(err, cw.closeConn())
 		}
@@ -548,7 +549,7 @@ func (d *outboxDrive) commitSteps(ctx context.Context) error {
 		return err
 	}
 	if took < outboxOrgEvents {
-		return fmt.Errorf("the worker took %d events of %s, want %d", took, check.OrgQueueName, outboxOrgEvents)
+		return fmt.Errorf("the worker took %d events of %s, want %d", took, workload.OrgQueueName, outboxOrgEvents)
 	}
 	return d.drained(ctx)
 }
@@ -562,9 +563,9 @@ func (d *outboxDrive) paused(ctx context.Context) error {
 	}
 	alt := history.Step{SQL: "EMIT ASYNC INTO alt_ev_t (g, k, w) VALUES ($p1, 1, 'ob')", Params: []history.Value{history.StringValue(d.other)}}
 	if err := d.sendAll(ctx,
-		d.batch(obA, d.emitTo(check.KeepStream, []string{d.other}, "")),
-		d.batch(obA, d.emitTo(check.KeepStream, []string{d.other}, ""), alt),
-		d.batch(obOrg, d.emitTo(check.QueueName, []string{obA}, "")),
+		d.batch(obA, d.emitTo(workload.KeepStream, []string{d.other}, "")),
+		d.batch(obA, d.emitTo(workload.KeepStream, []string{d.other}, ""), alt),
+		d.batch(obOrg, d.emitTo(workload.QueueName, []string{obA}, "")),
 	); err != nil {
 		return err
 	}
@@ -573,7 +574,7 @@ func (d *outboxDrive) paused(ctx context.Context) error {
 	if err := d.wait(ctx, "the groups that the pause holds", func(gs []obGroup) bool { return len(gs) >= 3 || len(gs) == 0 }); err != nil {
 		return err
 	}
-	o, _, err := d.send(ctx, d.p.ddlOp([]history.Step{{SQL: "ALTER STREAM alt_ev_t ADD COLUMN ob Nullable(STRING) DEFAULT 'ob'"}}))
+	o, _, err := d.send(ctx, d.p.DDLOp([]history.Step{{SQL: "ALTER STREAM alt_ev_t ADD COLUMN ob Nullable(STRING) DEFAULT 'ob'"}}))
 	if err != nil {
 		return err
 	}
@@ -616,12 +617,12 @@ func (d *outboxDrive) fenced(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	fence := txOp{method: history.MethodExecuteTx, tenant: obFenced, fenceToken: tok, steps: d.p.markedIn(obFenced, []history.Step{{SQL: "FENCE TENANT"}})}
-	unfence := txOp{method: history.MethodExecuteTx, tenant: obFenced, fenceToken: tok, steps: append(d.p.markedIn(obFenced, nil), history.Step{SQL: "UNFENCE TENANT"})}
-	if err := d.sendAll(ctx, fence, d.batch(obA, d.emitTo(check.KeepStream, []string{obFenced, d.other}, ""), d.emitTo(check.GlobalKeepStream, nil, ""))); err != nil {
+	fence := workload.TxOp{Method: history.MethodExecuteTx, Tenant: obFenced, FenceToken: tok, Steps: d.p.MarkedIn(obFenced, []history.Step{{SQL: "FENCE TENANT"}})}
+	unfence := workload.TxOp{Method: history.MethodExecuteTx, Tenant: obFenced, FenceToken: tok, Steps: append(d.p.MarkedIn(obFenced, nil), history.Step{SQL: "UNFENCE TENANT"})}
+	if err := d.sendAll(ctx, fence, d.batch(obA, d.emitTo(workload.KeepStream, []string{obFenced, d.other}, ""), d.emitTo(workload.GlobalKeepStream, nil, ""))); err != nil {
 		return err
 	}
-	held, err := d.heldAlone(ctx, check.KeepStream, obFenced, reasons.TenantFenced.Reason())
+	held, err := d.heldAlone(ctx, workload.KeepStream, obFenced, reasons.TenantFenced.Reason())
 	if err != nil {
 		return err
 	}
@@ -684,8 +685,8 @@ func (d *outboxDrive) capped(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	fence := txOp{method: history.MethodExecuteTx, tenant: obFenced, fenceToken: tok, steps: d.p.markedIn(obFenced, []history.Step{{SQL: "FENCE TENANT"}})}
-	unfence := txOp{method: history.MethodExecuteTx, tenant: obFenced, fenceToken: tok, steps: append(d.p.markedIn(obFenced, nil), history.Step{SQL: "UNFENCE TENANT"})}
+	fence := workload.TxOp{Method: history.MethodExecuteTx, Tenant: obFenced, FenceToken: tok, Steps: d.p.MarkedIn(obFenced, []history.Step{{SQL: "FENCE TENANT"}})}
+	unfence := workload.TxOp{Method: history.MethodExecuteTx, Tenant: obFenced, FenceToken: tok, Steps: append(d.p.MarkedIn(obFenced, nil), history.Step{SQL: "UNFENCE TENANT"})}
 	quota := reasons.TenantQuotaExceeded.Reason()
 	if err := d.sendAll(ctx, fence); err != nil {
 		return err
@@ -697,10 +698,10 @@ func (d *outboxDrive) capped(ctx context.Context) error {
 	if reason != "" && (n == 0 || reason != quota) {
 		return fmt.Errorf("the group of %s to the fenced %s took %d events and then failed with %q, want some events and then %s", obA, obFenced, n, reason, quota)
 	}
-	if err := d.sendAll(ctx, d.batch(obA, d.emitTo(check.KeepStream, []string{d.other}, ""))); err != nil {
+	if err := d.sendAll(ctx, d.batch(obA, d.emitTo(workload.KeepStream, []string{d.other}, ""))); err != nil {
 		return err
 	}
-	held, err := d.heldAlone(ctx, check.KeepStream, obFenced, reasons.TenantFenced.Reason())
+	held, err := d.heldAlone(ctx, workload.KeepStream, obFenced, reasons.TenantFenced.Reason())
 	if err != nil {
 		return err
 	}
@@ -754,28 +755,28 @@ func (d *outboxDrive) fillGroups(ctx context.Context, tn, last, scene string) er
 }
 
 // fill sends events of outboxCapEvent bytes from the sender tn to the
-// receiver dst of check.KeepStream, one batch each, until one fails or it
+// receiver dst of workload.KeepStream, one batch each, until one fails or it
 // sent outboxCapEvents. It returns the number of the events before the
 // failure, and the reason of its error, or "" when none failed.
 func (d *outboxDrive) fill(ctx context.Context, tn, dst string) (int, string, error) {
 	for n := range outboxCapEvents {
 		payload := slices.Concat(d.payloadBytes(0), bytes.Repeat([]byte{'c'}, outboxCapEvent))
 		st := history.Step{
-			SQL:    "EMIT ASYNC INTO " + check.KeepStream + " (g, type, payload) VALUES (" + check.Mark(0) + ", 'ob.job', " + check.Mark(1) + ")",
+			SQL:    "EMIT ASYNC INTO " + workload.KeepStream + " (g, type, payload) VALUES (" + workload.Mark(0) + ", 'ob.job', " + workload.Mark(1) + ")",
 			Params: []history.Value{history.StringValue(dst), history.BytesValue(payload)},
 		}
 		end, _, err := d.client.sendOpEnd(ctx, 0, d.s.worker, d.batch(tn, st), d.s.rec)
 		if err != nil {
 			return 0, "", err
 		}
-		switch history.Outcome(end.Type) {
+		switch end.Outcome {
 		case history.OK:
 			continue
 		case history.Fail:
-			return n, end.Reason, nil
+			return n, valOrZero(end.Reason), nil
 		case history.Unknown:
 		}
-		return 0, "", fmt.Errorf("an EMIT ASYNC INTO from %q to %s ended with %s: %s", tn, dst, end.Type, end.Error)
+		return 0, "", fmt.Errorf("an EMIT ASYNC INTO from %q to %s ended with %s: %s", tn, dst, end.Outcome, valOrZero(end.Error))
 	}
 	return outboxCapEvents, "", nil
 }
@@ -788,16 +789,16 @@ func (d *outboxDrive) drops(ctx context.Context) error {
 		return err
 	}
 	if err := d.sendAll(ctx,
-		d.batch(obA, d.emitTo(check.KeepStream, []string{d.other}, ""), d.emitTo(check.OrgStream, []string{obOrgID}, "")),
-		d.batch("", d.emitTo(check.KeepStream, []string{obA}, "")),
-		d.batch(obOrg, d.emitTo(check.QueueName, []string{obA}, "")),
+		d.batch(obA, d.emitTo(workload.KeepStream, []string{d.other}, ""), d.emitTo(workload.OrgStream, []string{obOrgID}, "")),
+		d.batch("", d.emitTo(workload.KeepStream, []string{obA}, "")),
+		d.batch(obOrg, d.emitTo(workload.QueueName, []string{obA}, "")),
 	); err != nil {
 		return err
 	}
 	for _, sql := range []string{
-		"DROP OUTBOX FROM TENANT " + sqlmodel.TenantTypeName + " '" + obA + "' ON " + check.KeepStream,
+		"DROP OUTBOX FROM TENANT " + sqlmodel.TenantTypeName + " '" + obA + "' ON " + workload.KeepStream,
 		"DROP OUTBOX TO TENANT h_org '" + obOrgID + "'",
-		"DROP OUTBOX FROM GLOBAL ON " + check.KeepStream,
+		"DROP OUTBOX FROM GLOBAL ON " + workload.KeepStream,
 	} {
 		if _, err := d.control(ctx, check.ActionDropOutbox, sql); err != nil {
 			return err
@@ -815,8 +816,8 @@ func (d *outboxDrive) targetDropped(ctx context.Context) error {
 		return err
 	}
 	if err := d.sendAll(ctx,
-		d.batch(obA, d.emitTo(check.OutboxDropStream, []string{d.other}, "")),
-		d.p.ddlOp([]history.Step{{SQL: "DROP STREAM " + check.OutboxDropStream}}),
+		d.batch(obA, d.emitTo(workload.OutboxDropStream, []string{d.other}, "")),
+		d.p.DDLOp([]history.Step{{SQL: "DROP STREAM " + workload.OutboxDropStream}}),
 	); err != nil {
 		return err
 	}
@@ -831,22 +832,22 @@ func (d *outboxDrive) targetDropped(ctx context.Context) error {
 // TENANT FORCE; a PURGE TENANT of obR, which has none; and events to obR
 // after its purge.
 func (d *outboxDrive) purges(ctx context.Context) error {
-	scheduled := d.later(d.emitSync(check.QueueName))
+	scheduled := d.later(d.emitSync(workload.QueueName))
 	for k, c := range []struct {
 		step, category string
 		steps          []history.Step
 	}{
-		{check.RefusalPurgePending, "pending", []history.Step{d.emitSync(check.QueueName)}},
-		{check.RefusalPurgeDLQ, "dlq", []history.Step{{SQL: "INSERT INTO dead_letters(" + check.QueueName + ") (type, payload) VALUES ('ob.job', $p1)", Params: []history.Value{d.payload(0)}}}},
-		{check.RefusalPurgeScheduled, "scheduled", []history.Step{scheduled}},
-		{check.RefusalPurgeOutbox, "outbox", nil},
+		{workload.RefusalPurgePending, "pending", []history.Step{d.emitSync(workload.QueueName)}},
+		{workload.RefusalPurgeDLQ, "dlq", []history.Step{{SQL: "INSERT INTO dead_letters(" + workload.QueueName + ") (type, payload) VALUES ('ob.job', $p1)", Params: []history.Value{d.payload(0)}}}},
+		{workload.RefusalPurgeScheduled, "scheduled", []history.Step{scheduled}},
+		{workload.RefusalPurgeOutbox, "outbox", nil},
 	} {
 		tn := fmt.Sprintf("%s%d", obPurged, k)
 		if c.steps == nil {
 			if err := d.pause(ctx, false); err != nil {
 				return err
 			}
-			c.steps = []history.Step{d.emitTo(check.KeepStream, []string{d.other}, "")}
+			c.steps = []history.Step{d.emitTo(workload.KeepStream, []string{d.other}, "")}
 		}
 		if err := d.sendAll(ctx, d.batch(tn, c.steps...)); err != nil {
 			return err
@@ -863,7 +864,7 @@ func (d *outboxDrive) purges(ctx context.Context) error {
 			}
 		}
 	}
-	fanOut := history.Step{SQL: "EMIT ASYNC INTO " + check.KeepStream + " (g, type, payload) VALUES (CAST(h.d AS h_tenant), 'ob.fan', $p1) FROM " + obDst + " AS h ORDER BY h.k", Params: []history.Value{d.payload(0)}}
+	fanOut := history.Step{SQL: "EMIT ASYNC INTO " + workload.KeepStream + " (g, type, payload) VALUES (CAST(h.d AS h_tenant), 'ob.fan', $p1) FROM " + obDst + " AS h ORDER BY h.k", Params: []history.Value{d.payload(0)}}
 	if err := d.sendAll(ctx, d.batch(obR, history.Step{SQL: "PURGE TENANT"}), d.batch("", fanOut)); err != nil {
 		return err
 	}
@@ -873,7 +874,7 @@ func (d *outboxDrive) purges(ctx context.Context) error {
 // later returns st with VISIBLE AFTER an hour.
 func (d *outboxDrive) later(st history.Step) history.Step {
 	iv, _ := timeval.IntervalFromMicros(time.Hour.Microseconds())
-	st.SQL += " VISIBLE AFTER " + check.Mark(len(st.Params))
+	st.SQL += " VISIBLE AFTER " + workload.Mark(len(st.Params))
 	st.Params = append(slices.Clone(st.Params), sqlmodel.IntervalValue(iv))
 	return st
 }
@@ -891,7 +892,7 @@ func (d *outboxDrive) refusePurge(ctx context.Context, step, tn, category string
 	cw := d.cw
 	cw.markers++
 	var steps []*osmiav1.SqlStep
-	for _, s := range []history.Step{{SQL: "PURGE TENANT"}, check.MarkerStepIn(tn, cw.markers)} {
+	for _, s := range []history.Step{{SQL: "PURGE TENANT"}, workload.MarkerStepIn(tn, cw.markers)} {
 		p, err := protoStep(s)
 		if err != nil {
 			return err
@@ -968,8 +969,8 @@ func (d *outboxDrive) clockBack(ctx context.Context) error {
 	d.now = back
 	d.s.jumped()
 	o, res, err := d.send(ctx, d.batch(obA,
-		d.emitTo(check.OrgStream, []string{obOrgID}, " RETURNING _emitted_at"),
-		d.emitTo(check.KeepStream, []string{d.other}, ""),
+		d.emitTo(workload.OrgStream, []string{obOrgID}, " RETURNING _emitted_at"),
+		d.emitTo(workload.KeepStream, []string{d.other}, ""),
 	))
 	if err != nil {
 		return err
@@ -1004,7 +1005,7 @@ func (d *outboxDrive) killInDelivery(ctx context.Context) error {
 	if _, err := d.s.ctl.do(controlRequest{Op: "fault", Kind: string(testport.Disk), Name: hold, On: true}); err != nil {
 		return fmt.Errorf("hold the sends of the outboxes before their removals: %w", err)
 	}
-	if err := d.sendAll(ctx, d.batch(obA, d.emitTo(check.KeepStream, []string{d.other}, ""))); err != nil {
+	if err := d.sendAll(ctx, d.batch(obA, d.emitTo(workload.KeepStream, []string{d.other}, ""))); err != nil {
 		return err
 	}
 	if _, err := d.s.ctl.do(controlRequest{Op: "stalled", Kind: string(testport.Disk), Name: hold, Count: 1}); err != nil {
@@ -1023,7 +1024,7 @@ func (d *outboxDrive) upkeepQuiet(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := d.sendAll(ctx, d.batch(obIdle, history.Step{SQL: "TRUNCATE STREAM " + check.KeepStream})); err != nil {
+	if err := d.sendAll(ctx, d.batch(obIdle, history.Step{SQL: "TRUNCATE STREAM " + workload.KeepStream})); err != nil {
 		return err
 	}
 	for range outboxPollTries {

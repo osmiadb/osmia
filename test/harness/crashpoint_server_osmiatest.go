@@ -22,6 +22,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -66,7 +67,7 @@ const crashDataDir = "/data"
 // PURGE TENANT, and CREATE/EMIT/DROP STREAM, plus a compact online ALTER
 // TABLE worker, so that the recording stays short while sweeping the stores
 // and DDL.
-func crashTxLoad(s Seed) txLoad {
+func crashTxLoad(s Seed) workload.TxLoad {
 	return newCrashTxLoad(s)
 }
 
@@ -429,13 +430,20 @@ func recordServerLoad(ctx context.Context, addr, marksPath string, s Seed, small
 	m := &marks{conn: conn}
 	rec.mark = m.mark
 	plan, tailOps := newCrashTxLoadWithTail(s)
-	driver := len(plan.workers)
-	if err := sendAll(ctx, addr, history.EntryGRPC, 0, driver, plan.setup, rec); err != nil {
+	driver := len(plan.Workers)
+	if err := sendAll(ctx, addr, history.EntryGRPC, 0, driver, plan.Setup, rec); err != nil {
 		return nil, nil, err
 	}
 	for _, ev := range rec.history() {
-		if ev.Type != history.TypeInvoke && ev.Type != history.TypeStep && ev.Type != string(history.OK) {
-			return nil, nil, fmt.Errorf("the setup of the crash scenario did not succeed: %s", ev.Error)
+		if ev.Type() != history.TypeInvoke && ev.Type() != history.TypeStep && ev.Type() != string(history.OK) {
+			errMsg := ev.Match(history.EventKindCases[string]{
+				InvokeEntry:   func(history.InvokeEntryEvent) string { return "" },
+				InvokeRequest: func(history.InvokeRequestEvent) string { return "" },
+				Step:          func(history.StepEvent) string { return "" },
+				EndEntry:      func(k history.EndEntryEvent) string { return valOrZero(k.Error) },
+				EndRequest:    func(k history.EndRequestEvent) string { return valOrZero(k.Error) },
+			})
+			return nil, nil, fmt.Errorf("the setup of the crash scenario did not succeed: %s", errMsg)
 		}
 	}
 	if afterSetup != nil {
@@ -444,17 +452,17 @@ func recordServerLoad(ctx context.Context, addr, marksPath string, s Seed, small
 		}
 	}
 	var cMarks []consumeMark
-	err = runTxWorkers(ctx, addr, 0, plan.workers, rec)
+	err = runTxWorkers(ctx, addr, 0, plan.Workers, rec)
 	if err == nil && smallThresholds {
 		// The crash points are at the operations of the disk that the load
 		// made, whether a compaction ran or not, so the scenario goes on
 		// when the drive is stuck.
-		err = sendAll(ctx, addr, history.EntryGRPC, 0, driver+1, []txOp{streamCompactTruncateOp()}, rec)
+		err = sendAll(ctx, addr, history.EntryGRPC, 0, driver+1, []workload.TxOp{streamCompactTruncateOp()}, rec)
 		if err == nil {
 			cMarks, _, err = driveCompactStreamConsumerMarked(ctx, addr, 0, driver+1, rec)
 		}
 		if err == nil {
-			err = sendAll(ctx, addr, history.EntryGRPC, 0, driver+1, []txOp{streamCompactCheckpointOp(0)}, rec)
+			err = sendAll(ctx, addr, history.EntryGRPC, 0, driver+1, []workload.TxOp{streamCompactCheckpointOp(0)}, rec)
 		}
 		if err == nil && len(tailOps) > 0 {
 			err = sendAll(ctx, addr, history.EntryGRPC, 0, driver+2, tailOps, rec)
@@ -462,7 +470,7 @@ func recordServerLoad(ctx context.Context, addr, marksPath string, s Seed, small
 	}
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
-	return plan.tenants, cMarks, errors.Join(err, m.err)
+	return plan.Tenants, cMarks, errors.Join(err, m.err)
 }
 
 // readAllCommits reads every committed entry of the WAL of the crash

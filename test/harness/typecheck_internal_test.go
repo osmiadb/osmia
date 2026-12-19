@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/test/harness/history"
 
@@ -36,21 +37,23 @@ const (
 // with a part of a microsecond, and the entries of a Map out of the order of
 // their keys. The table kf has a FLOAT64 key, and the reads of kf are in its
 // order.
-func typeScriptRequests() []txOp {
+func typeScriptRequests() []workload.TxOp {
 	negZero := history.Float64Value(math.Copysign(0, -1))
-	batch := func(steps ...history.Step) txOp { return txOp{method: history.MethodExecuteTx, steps: steps} }
-	query := func(sql string, params ...history.Value) txOp {
-		return txOp{method: history.MethodQuery, steps: []history.Step{{SQL: sql, Params: params}}}
+	batch := func(steps ...history.Step) workload.TxOp {
+		return workload.TxOp{Method: history.MethodExecuteTx, Steps: steps}
 	}
-	return []txOp{
+	query := func(sql string, params ...history.Value) workload.TxOp {
+		return workload.TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: sql, Params: params}}}
+	}
+	return []workload.TxOp{
 		typeOpDDL: {
-			method: history.MethodExecuteTx,
-			steps: []history.Step{
-				{SQL: createMarkerTable},
+			Method: history.MethodExecuteTx,
+			Steps: []history.Step{
+				{SQL: workload.CreateMarkerTable},
 				{SQL: "CREATE TABLE kf (k FLOAT64, v INT64, PRIMARY KEY (k))"},
 				{SQL: "CREATE TABLE tv (k INT64, d DECIMAL(10, 2), s Struct(a INT64, b Nullable(STRING)), m Map(FLOAT64, STRING), ts TIMESTAMP, PRIMARY KEY (k))"},
 			},
-			key: ddlMarkerKey(10),
+			Key: workload.DDLMarkerKey(10),
 		},
 		typeOpSetup: batch(
 			history.Step{SQL: "INSERT INTO kf (k, v) VALUES ($p1, $p2), ($p3, $p4), ($p5, $p6)", Params: []history.Value{history.Float64Value(2.5), history.Int64Value(1), negZero, history.Int64Value(2), history.Float64Value(-1.5), history.Int64Value(3)}},
@@ -59,11 +62,11 @@ func typeScriptRequests() []txOp {
 				history.MapValue(history.MapEntry{Key: history.Float64Value(2.5), Value: history.StringValue("b")}, history.MapEntry{Key: negZero, Value: history.StringValue("a")}),
 				history.TimestampValue(-1, 999999500),
 			}},
-			check.MarkerStep(1),
+			workload.MarkerStep(1),
 		),
 		typeOpOrderedRead: query("SELECT * FROM kf ORDER BY k"),
 		typeOpRead:        query("SELECT * FROM tv"),
-		typeOpUpdate:      batch(history.Step{SQL: "UPDATE tv SET d = $p1 WHERE k = $p2", Params: []history.Value{history.DecimalValue("+2.500"), history.Int64Value(1)}}, check.MarkerStep(2)),
+		typeOpUpdate:      batch(history.Step{SQL: "UPDATE tv SET d = $p1 WHERE k = $p2", Params: []history.Value{history.DecimalValue("+2.500"), history.Int64Value(1)}}, workload.MarkerStep(2)),
 		typeOpRangeRead:   query("SELECT * FROM kf WHERE k >= $p1 AND k < $p2 ORDER BY k", negZero, history.Float64Value(3)),
 	}
 }

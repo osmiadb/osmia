@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
@@ -49,11 +50,11 @@ const streamFlipValue = "the payload of the event that a changed bit of a segmen
 
 // streamSeedMarker is a reserved marker above regular load markers and below
 // finalMarkers used by streamSeedOp.
-const streamSeedMarker = finalMarkers - 1024
+const streamSeedMarker = workload.FinalMarkers - 1024
 
 // streamCompactCheckpointMarker is a reserved marker used by the checkpoint
 // trigger batch after driveCompactStreamConsumer.
-const streamCompactCheckpointMarker = finalMarkers - 1023
+const streamCompactCheckpointMarker = workload.FinalMarkers - 1023
 
 // The tenants of the events of the first segment of cwWorkStream in the
 // load of the compaction (newCrashTxLoad): compactTenant has one of its
@@ -64,50 +65,50 @@ const compactTenant = "compact-a"
 
 // compactTruncatedTenant returns the tenant of the events of the first
 // segment of cwWorkStream that streamCompactTruncateOp deletes.
-func compactTruncatedTenant() string { return tenantOnShardOf(compactTenant, "compact-b") }
+func compactTruncatedTenant() string { return workload.TenantOnShardOf(compactTenant, "compact-b") }
 
 // streamCompactTruncateMarker is a reserved marker used by
 // streamCompactTruncateOp.
-const streamCompactTruncateMarker = finalMarkers - 2048
+const streamCompactTruncateMarker = workload.FinalMarkers - 2048
 
 // streamCompactTruncateOp returns the batch of compactTruncatedTenant that
 // truncates cwWorkStream, so that the first segment of the Stream on the
 // shard of compactTenant keeps one live record of three.
-func streamCompactTruncateOp() txOp {
+func streamCompactTruncateOp() workload.TxOp {
 	tn := compactTruncatedTenant()
-	return txOp{method: history.MethodExecuteTx, tenant: tn, steps: []history.Step{{SQL: "TRUNCATE STREAM " + check.CwWorkStream}, check.MarkerStepIn(tn, streamCompactTruncateMarker)}}
+	return workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: []history.Step{{SQL: "TRUNCATE STREAM " + workload.CwWorkStream}, workload.MarkerStepIn(tn, streamCompactTruncateMarker)}}
 }
 
 // streamSeedOp returns a batch that emits one event carrying streamFlipValue
 // to globalKeepStream so that a segment file holding it exists after workers
 // finish.
-func streamSeedOp() txOp {
-	payload := append([]byte(check.EventTag(streamSeedMarker, 0)), []byte(streamFlipValue)...)
-	return txOp{
-		method: history.MethodExecuteTx,
-		steps: []history.Step{
+func streamSeedOp() workload.TxOp {
+	payload := append([]byte(workload.EventTag(streamSeedMarker, 0)), []byte(streamFlipValue)...)
+	return workload.TxOp{
+		Method: history.MethodExecuteTx,
+		Steps: []history.Step{
 			{
-				SQL:    "EMIT INTO " + check.GlobalKeepStream + " (type, payload) VALUES ($p1, $p2)",
-				Params: []history.Value{history.StringValue(eventTypes[0]), history.BytesValue(payload)},
+				SQL:    "EMIT INTO " + workload.GlobalKeepStream + " (type, payload) VALUES ($p1, $p2)",
+				Params: []history.Value{history.StringValue(workload.EventTypes[0]), history.BytesValue(payload)},
 			},
-			check.MarkerStep(streamSeedMarker),
+			workload.MarkerStep(streamSeedMarker),
 		},
 	}
 }
 
 // streamCompactCheckpointOp returns a batch large enough (~4.5 KiB) to exceed
 // smallCheckpointAmount so the node triggers Checkpoint and Stream Reclaim.
-func streamCompactCheckpointOp(seq int) txOp {
+func streamCompactCheckpointOp(seq int) workload.TxOp {
 	m := streamCompactCheckpointMarker - int64(seq)
-	key := int64(uniqueKeys) + 100000 + int64(seq)
-	return txOp{
-		method: history.MethodExecuteTx,
-		steps: []history.Step{
+	key := int64(workload.UniqueKeys) + 100000 + int64(seq)
+	return workload.TxOp{
+		Method: history.MethodExecuteTx,
+		Steps: []history.Step{
 			{
 				SQL:    "INSERT INTO t0 (k, w, b, n) VALUES ($p1, $p2, true, 1)",
 				Params: []history.Value{history.Int64Value(key), history.StringValue(strings.Repeat("c", 4600))},
 			},
-			check.MarkerStep(m),
+			workload.MarkerStep(m),
 		},
 	}
 }
@@ -294,7 +295,7 @@ type compactConsume struct {
 
 // compactWaitingSQL counts the Consumers c_work that have an event that waits
 // for a delivery or is in process.
-const compactWaitingSQL = "SELECT count(*) FROM system.consumer_stats WHERE consumer_name = '" + check.CwWorkName + "' AND (pending_count > 0 OR inflight_count > 0)"
+const compactWaitingSQL = "SELECT count(*) FROM system.consumer_stats WHERE consumer_name = '" + workload.CwWorkName + "' AND (pending_count > 0 OR inflight_count > 0)"
 
 // errNoAnswer is the error of a request of the drive of a compaction to which
 // the server gave no answer, or an error that a server that stops gives.
@@ -307,17 +308,17 @@ func (c *compactConsume) waiting(ctx context.Context) (bool, error) {
 		if oerr == nil && (o == history.Unknown || reason == reasons.LeaderUnavailable.Reason()) {
 			return false, fmt.Errorf("%w: %w", errNoAnswer, err)
 		}
-		return false, fmt.Errorf("count the Consumers %s that have an event to deliver: %w", check.CwWorkName, errors.Join(err, oerr))
+		return false, fmt.Errorf("count the Consumers %s that have an event to deliver: %w", workload.CwWorkName, errors.Join(err, oerr))
 	}
 	if len(rows) != 1 || len(rows[0].GetValues()) != 1 {
-		return false, fmt.Errorf("the count of the Consumers %s that have an event to deliver has %d rows, want one row of one value", check.CwWorkName, len(rows))
+		return false, fmt.Errorf("the count of the Consumers %s that have an event to deliver has %d rows, want one row of one value", workload.CwWorkName, len(rows))
 	}
 	n, err := sqlmodel.ValueOfProto(rows[0].GetValues()[0])
 	if err != nil {
 		return false, err
 	}
 	if n.Int64 == nil {
-		return false, fmt.Errorf("the count of the Consumers %s that have an event to deliver is not an INT64", check.CwWorkName)
+		return false, fmt.Errorf("the count of the Consumers %s that have an event to deliver is not an INT64", workload.CwWorkName)
 	}
 	return *n.Int64 > 0, nil
 }
@@ -380,7 +381,7 @@ func driveCompact(ctx context.Context, side compactSide, life, w int, rec *recor
 		defer rec.mu.Unlock()
 		return rec.mark()
 	}
-	initReq := &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: check.CwWorkName}}}
+	initReq := &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: workload.CwWorkName}}}
 	if err := side.send(initReq); err != nil {
 		return nil, false, nil
 	}
@@ -416,13 +417,13 @@ func driveCompact(ctx context.Context, side compactSide, life, w int, rec *recor
 			OrderingKey: msg.GetOrderingKey(), DeliverCount: msg.GetDeliverCount(), AckWaitMicros: msg.GetAckWait().AsDuration().Microseconds(),
 			Tag: check.PayloadTag(deliveredPayload(msg)),
 		}
-		rec.consume(history.ConsumeRecord{Worker: w, Life: life, Kind: history.ConsumeDelivery, Consumer: check.CwWorkName, Conn: 1, Delivery: d})
+		rec.consume(history.ConsumeRecord{Worker: w, Life: life, Kind: history.ConsumeDelivery, Consumer: workload.CwWorkName, Conn: 1, Delivery: d})
 		marks = append(marks, consumeMark{invoke: inv, done: done})
 		if acked == compactAcks {
 			unsettled++
 			break
 		}
-		s := history.Settlement{Receipt: msg.GetReceipt(), Action: history.SettleAck, Target: check.CwWorkName, Tenant: deliveryTenant(msg)}
+		s := history.Settlement{Receipt: msg.GetReceipt(), Action: history.SettleAck, Target: workload.CwWorkName, Tenant: deliveryTenant(msg)}
 		srec := &history.SettleRecord{Invoked: rec.position(), Actions: []history.Settlement{s}}
 		sInv := markNow()
 		ans, serr := side.settle(ctx, s)
@@ -437,7 +438,7 @@ func driveCompact(ctx context.Context, side compactSide, life, w int, rec *recor
 		} else {
 			srec.Reason = ans.reason
 		}
-		rec.consume(history.ConsumeRecord{Worker: w, Life: life, Kind: history.ConsumeSettle, Consumer: check.CwWorkName, Settle: srec})
+		rec.consume(history.ConsumeRecord{Worker: w, Life: life, Kind: history.ConsumeSettle, Consumer: workload.CwWorkName, Settle: srec})
 		marks = append(marks, consumeMark{invoke: sInv, done: sDone})
 		if o != history.OK {
 			unsettled++
@@ -452,7 +453,7 @@ func driveCompact(ctx context.Context, side compactSide, life, w int, rec *recor
 	}
 	side.close()
 	discMark := markNow()
-	rec.consume(history.ConsumeRecord{Worker: w, Life: life, Kind: history.ConsumeDisconnect, Consumer: check.CwWorkName, Conn: 1, Unsettled: unsettled})
+	rec.consume(history.ConsumeRecord{Worker: w, Life: life, Kind: history.ConsumeDisconnect, Consumer: workload.CwWorkName, Conn: 1, Unsettled: unsettled})
 	marks = append(marks, consumeMark{invoke: discMark, done: discMark})
 	return marks, stuck, nil
 }

@@ -9,8 +9,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -45,14 +45,14 @@ type plannedOp struct {
 // the same entry. Each entry starts with a TablePut or a StreamAppend, which
 // holds such a value.
 func newLoad(seed Seed) load {
-	shape := seed.Rand(streamShape)
+	shape := seed.Rand(workload.StreamShape)
 	workers := 2 + shape.IntN(5)
 	opsPerWorker := 10 + shape.IntN(31)
 	keys := 4 + shape.IntN(13)
 	streams := 1 + shape.IntN(3)
 	l := load{workers: make([][]plannedOp, workers)}
 	for w := range workers {
-		rng := seed.Rand(streamWorker + uint64(w))
+		rng := seed.Rand(workload.StreamWorker + uint64(w))
 		ops := make([]plannedOp, opsPerWorker)
 		for i := range ops {
 			n := 1 + rng.IntN(5)
@@ -94,7 +94,7 @@ func newLoad(seed Seed) load {
 	return l
 }
 
-// seedClock is the clock of the leader of a run. It starts at check.ClockStart.
+// seedClock is the clock of the leader of a run. It starts at workload.ClockStart.
 // Each reading moves it forward by 0 to 2 milliseconds, by the seed. So its
 // times depend only on the seed and on the number of readings.
 type seedClock struct {
@@ -106,7 +106,7 @@ type seedClock struct {
 var _ clock.Clock = (*seedClock)(nil)
 
 func newSeedClock(seed Seed) *seedClock {
-	return &seedClock{now: check.ClockStart, rng: seed.Rand(streamClock)}
+	return &seedClock{now: workload.ClockStart, rng: seed.Rand(workload.StreamClock)}
 }
 
 // Now returns the time, and then moves the clock.

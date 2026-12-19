@@ -12,6 +12,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
@@ -279,7 +280,7 @@ func (c *TxChecker) renamedSteps(i int, at logentry.LSN) (steps []history.Step, 
 	if err != nil {
 		return nil, nil, false, err
 	}
-	steps = slices.Clone(c.ops[i].Request.Steps)
+	steps = slices.Clone(c.ops[i].Request.Steps())
 	for j, st := range steps {
 		p, perr := syntax.Parse(st.SQL)
 		if perr != nil {
@@ -321,7 +322,7 @@ func (c *TxChecker) renamedSteps(i int, at logentry.LSN) (steps []history.Step, 
 // operation i: a Transaction that got the first answer of its key replayed
 // sent no statements.
 func (c *TxChecker) commitStatements(i int) ([]history.Step, []syntax.Statement, error) {
-	own := c.ops[i].Request.Steps
+	own := c.ops[i].Request.Steps()
 	lsns := c.committed[i]
 	if len(lsns) == 0 {
 		return own, c.statements[i], nil
@@ -678,7 +679,8 @@ func (c *TxChecker) alterEmits(i, j int, w wantEvent, s *syntax.Emit, params []h
 		return []wantEvent{w}, nil
 	}
 	if s.OnRowErrorSkip {
-		rows, err := c.emitRowOutcomes(v.Table, s, params, op.Request.Tenant)
+		tn, _ := op.Request.Tenant.Get()
+		rows, err := c.emitRowOutcomes(v.Table, s, params, tn)
 		if err != nil {
 			return nil, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
 		}
@@ -694,7 +696,8 @@ func (c *TxChecker) alterEmits(i, j int, w wantEvent, s *syntax.Emit, params []h
 		}
 		return out, nil
 	}
-	rows, err := c.emitRows(v.Table, s, params, op.Request.Tenant)
+	tn, _ := op.Request.Tenant.Get()
+	rows, err := c.emitRows(v.Table, s, params, tn)
 	if sqlmodel.NotRun(err) {
 		return nil, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
 	}
@@ -936,7 +939,7 @@ func (c *TxChecker) checkAlterEventRead(i, j int, name string, scheduled bool, q
 	if !matched {
 		c.add("EV-1", "statement %d of operation %d reads the events of %s with values that no definition of it from LSN %d to LSN %d gives: %s", j, op.ID, name, lower, upper, why)
 	}
-	seq, bySeq := SeqEqualRead(q, op.Request.Steps[j])
+	seq, bySeq := SeqEqualRead(q, op.Request.Steps()[j])
 	bySeq = bySeq && !scheduled
 	if bySeq {
 		for _, ce := range read {
@@ -945,7 +948,7 @@ func (c *TxChecker) checkAlterEventRead(i, j int, name string, scheduled bool, q
 			}
 		}
 	}
-	if !bySeq && !wholeRead(q, op.Request.Steps[j]) {
+	if !bySeq && !wholeRead(q, op.Request.Steps()[j]) {
 		return
 	}
 	for _, ce := range c.model.events.byObject[id] {
@@ -956,7 +959,7 @@ func (c *TxChecker) checkAlterEventRead(i, j int, name string, scheduled bool, q
 		if scheduled {
 			held = ce.scheduledThrough(lower, upper)
 		}
-		if tn := op.Request.Tenant; held && !seen[ce] && (tn == "" || ce.event.HasTenant && ce.event.Tenant == tn) {
+		if tn, hasTn := op.Request.Tenant.Get(); held && !seen[ce] && (!hasTn || ce.event.HasTenant && ce.event.Tenant == tn) {
 			c.add("TX-2", "statement %d of operation %d reads %s, and does not return its event %s of the committed entry at LSN %d, which it held from LSN %d to LSN %d", j, op.ID, name, EventIDText(ce.event.EventID), ce.lsn, lower, upper)
 		}
 	}
@@ -1024,7 +1027,7 @@ func (c *TxChecker) checkReadEvent(i, j int, row []history.Value, rc readColumns
 			c.add("EV-1", "statement %d of operation %d reads the event %s with the %s %s, and its entry gives it %d", j, op.ID, tag, col, history.RowText([]history.Value{row[k]}), want)
 		}
 	}
-	if tn := op.Request.Tenant; tn != "" && (!ce.event.HasTenant || ce.event.Tenant != tn) {
+	if tn, hasTn := op.Request.Tenant.Get(); hasTn && (!ce.event.HasTenant || ce.event.Tenant != tn) {
 		c.add("TN-1", "statement %d of operation %d with the tenant %s reads the event %s %s", j, op.ID, tn, tag, describeTenant(ce.event.HasTenant, ce.event.Tenant))
 	}
 	switch {
@@ -1129,11 +1132,15 @@ func (c *TxChecker) lifeOf(lsn logentry.LSN) (int, bool) {
 // while it ran.
 func eventStraddleOf(ops []history.Op, i int) (straddleRun, bool) {
 	tx := ops[i]
-	if tx.Request == nil || tx.Request.Straddle == "" || tx.Outcome == history.Unknown || tx.Ended < 0 || tx.Cut {
+	if tx.Request == nil || tx.Outcome == history.Unknown || tx.Ended < 0 || tx.Cut {
+		return straddleRun{}, false
+	}
+	txBody, ok := tx.Request.Transaction()
+	if !ok || !txBody.Straddle.IsSome() {
 		return straddleRun{}, false
 	}
 	for _, op := range ops {
-		if op.Worker != tx.Worker || op.Invoked <= tx.Invoked || op.Invoked >= tx.Ended || op.Request == nil || op.Request.Method == history.MethodTransaction || !EventAlters(op.Request.Steps) {
+		if op.Worker != tx.Worker || op.Invoked <= tx.Invoked || op.Invoked >= tx.Ended || op.Request == nil || op.Request.Method() == history.MethodTransaction || !EventAlters(op.Request.Steps()) {
 			continue
 		}
 		return straddleRun{tx: tx, change: op}, op.Outcome == history.OK
@@ -1178,14 +1185,16 @@ func (c *TxChecker) checkEventStraddles() {
 			continue
 		}
 		want, got := st.expect(), st.got()
+		txBody, _ := st.tx.Request.Transaction()
+		straddle, _ := txBody.Straddle.Get()
 		switch {
 		case got == want:
-			c.scenes[EventStraddleScenes[st.tx.Request.Straddle]]++
+			c.scenes[EventStraddleScenes[straddle]]++
 		case got == committed:
-			c.add("TX-3", "operation %d, a Transaction of the kind %s across the change of operation %d of an object of the changes, committed, and the change gives it %s, as its run after the change in the commit order fails or gives another result", st.tx.ID, st.tx.Request.Straddle, st.change.ID, want)
-		case NoAnswer(got):
+			c.add("TX-3", "operation %d, a Transaction of the kind %s across the change of operation %d of an object of the changes, committed, and the change gives it %s, as its run after the change in the commit order fails or gives another result", st.tx.ID, straddle, st.change.ID, want)
+		case workload.NoAnswer(got):
 		default:
-			c.add("OP-1", "operation %d, a Transaction of the kind %s across the change of operation %d of an object of the changes, failed with %s, and the change gives it %s: %s", st.tx.ID, st.tx.Request.Straddle, st.change.ID, got, want, strings.TrimSpace(st.tx.Error))
+			c.add("OP-1", "operation %d, a Transaction of the kind %s across the change of operation %d of an object of the changes, failed with %s, and the change gives it %s: %s", st.tx.ID, straddle, st.change.ID, got, want, strings.TrimSpace(st.tx.Error))
 		}
 	}
 }

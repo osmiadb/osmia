@@ -12,6 +12,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -128,7 +129,7 @@ func runServerLives(ctx context.Context, seed Seed, dir string, res *Result) err
 // committed entry. Then checkServerRun also checks the state of that
 // checkpoint, and with serial, it runs the serial run. ends is what the
 // lives did.
-func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean, serial bool, ends check.LifeEnds) error {
+func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean, serial bool, ends workload.LifeEnds) error {
 	mr, err := readMultiCommits(ctx, filepath.Join(dataDir, serverWALDir), filepath.Join(dir, removedWALDir), filepath.Join(dir, "readback"))
 	if v, ok := check.EngineFailure(err); ok {
 		res.Violations = append(res.Violations, v)

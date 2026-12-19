@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/osmiadb/osmia/test/harness/workload"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
@@ -230,7 +231,7 @@ type purgeCostRun struct {
 // the maintenance tasks, whose steps include the rewrites of the storage
 // engine; the flushes of the storage engine are not tasks, and go on.
 func (m *purgeCostRun) fill() error {
-	if err := m.run(createTenantType); err != nil {
+	if err := m.run(workload.CreateTenantType); err != nil {
 		return err
 	}
 	if err := m.run("CREATE TABLE t (g h_tenant, k INT64, v STRING, PRIMARY KEY (k)) TENANT KEY (g)"); err != nil {

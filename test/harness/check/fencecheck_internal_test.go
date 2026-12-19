@@ -7,8 +7,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -96,7 +98,8 @@ func TestCheckFencesReportTheBreaksOfTheFence(t *testing.T) {
 			ops[fenceOpStaleQuery].Request = withToken(ops[fenceOpStaleQuery].Request, "")
 		}, "TX-4", "does not refuse it"},
 		{"a refusal of a read with the fence_token of the fence", func(ops []history.Op) {
-			ops[fenceOpRefusedQuery].Request = withToken(ops[fenceOpRefusedQuery].Request, ops[fenceOpFence].Request.FenceToken)
+			tok, _ := ops[fenceOpFence].Request.FenceToken.Get()
+			ops[fenceOpRefusedQuery].Request = withToken(ops[fenceOpRefusedQuery].Request, tok)
 		}, "TX-4", "does not refuse it"},
 		{"a FENCE TENANT with another fence_token than the digest of its entry", func(ops []history.Op) {
 			ops[fenceOpFence].Request = withToken(ops[fenceOpFence].Request, "osmia_fence_"+strings.Repeat("A", 43))
@@ -115,7 +118,7 @@ func TestCheckFencesReportTheBreaksOfTheFence(t *testing.T) {
 func crossRead(ops []history.Op, k int, sql string, o history.Outcome, rows [][]history.Value) []history.Op {
 	out := slices.Clone(ops)
 	op := out[k]
-	op.Request = &history.Request{Method: history.MethodQuery, Steps: []history.Step{{SQL: sql}}}
+	op.Request = &history.Request{Body: history.QueryRequest{Step: history.Step{SQL: sql}}}
 	op.Outcome, op.Response = o, nil
 	if o == history.OK {
 		op.Reason, op.Code = "", ""
@@ -134,7 +137,7 @@ func crossRead(ops []history.Op, k int, sql string, o history.Outcome, rows [][]
 // changed rows breaks the rules of the fences.
 func TestCheckFencesReportTheBreaksOfTheCrossTenantReads(t *testing.T) {
 	ops, commits, shardOf := loadScript(t, "fence_tenant")
-	tn := ops[fenceOpFence].Request.Tenant
+	tn, _ := ops[fenceOpFence].Request.Tenant.Get()
 	fenced := checkFenceFixture(t, ops, commits, shardOf).fences.log[tn]
 	if len(fenced) == 0 || fenced[0].fence == nil {
 		t.Fatalf("the fixture has the fences %v of the tenant %q", fenced, tn)
@@ -184,7 +187,7 @@ func TestCheckFencesReportTheBreaksOfTheCrossTenantReads(t *testing.T) {
 		{"a read of another fence ID of a fenced tenant", crossRead(ops, fenceOpTokenQuery, FenceViewSQL, history.OK, view("00000000-0000-0000-0000-000000000000")), "TX-3", "returns the fence ID"},
 		{"a read of the fences that leaves out a fenced tenant", crossRead(ops, fenceOpTokenQuery, FenceViewSQL, history.OK, nil), "TX-3", "returns no row of the tenant"},
 		{"a read of the fences that failed with TENANT_FENCED", crossRead(ops, fenceOpTokenQuery, FenceViewSQL, history.Fail, nil), "TX-4", "reads only system views"},
-		{"a read of the counters that failed with TENANT_FENCED", crossRead(ops, fenceOpTokenQuery, "CROSS TENANT "+AutoIncrementsSQL, history.Fail, nil), "TX-4", "reads only system views"},
+		{"a read of the counters that failed with TENANT_FENCED", crossRead(ops, fenceOpTokenQuery, "CROSS TENANT "+workload.AutoIncrementsSQL, history.Fail, nil), "TX-4", "reads only system views"},
 	} {
 		wantViolation(t, tc.name, checkFenceFixture(t, tc.ops, commits, shardOf).Violations(), tc.inv, tc.part)
 	}
@@ -193,7 +196,11 @@ func TestCheckFencesReportTheBreaksOfTheCrossTenantReads(t *testing.T) {
 // withToken returns a copy of req with the fence_token tok.
 func withToken(req *history.Request, tok string) *history.Request {
 	out := *req
-	out.FenceToken = tok
+	if tok == "" {
+		out.FenceToken = opt.None[string]()
+	} else {
+		out.FenceToken = opt.Some(tok)
+	}
 	return &out
 }
 
@@ -307,7 +314,7 @@ func TestFenceRefusesFollowsTheRulesOfTheFences(t *testing.T) {
 // its random part are violations.
 func TestCheckFenceTokenLeaksFindsAToken(t *testing.T) {
 	ops, commits, _ := loadScript(t, "fence_tenant")
-	tok := ops[fenceOpFence].Request.FenceToken
+	tok, _ := ops[fenceOpFence].Request.FenceToken.Get()
 	if vs := CheckFenceTokenLeaks(ops, commits, history.Model{Tables: map[string]string{"k": "v"}}); len(vs) > 0 {
 		t.Fatalf("CheckFenceTokenLeaks reported %v on the fixture", vs)
 	}
@@ -332,7 +339,8 @@ func TestCheckFencesReportsARefusedLoneSettlementOfATenantWithoutAFence(t *testi
 			Outcome: history.Fail, Reason: reasons.TenantFenced.Reason(), Actions: []history.Settlement{{Action: history.SettleAck, Tenant: tn}},
 		}}}
 	}
-	c, err := CheckRunTransactions(ops, commits, shardOf, refused(ops[fenceOpFence].Request.Tenant))
+	tn, _ := ops[fenceOpFence].Request.Tenant.Get()
+	c, err := CheckRunTransactions(ops, commits, shardOf, refused(tn))
 	if err != nil {
 		t.Fatal(err)
 	}

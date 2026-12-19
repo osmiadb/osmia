@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
@@ -152,7 +153,7 @@ var ConsumerSceneNames = []string{
 
 // floodPending is the number of the events that a tenant has waiting for
 // their deliveries in a flood.
-const floodPending = FloodEvents / 2
+const floodPending = workload.FloodEvents / 2
 
 // countAlterScene counts SceneAlterWhileDelivering for the commit of the
 // batch of operation i, when it alters a Consumer that has an event in
@@ -300,15 +301,17 @@ func (c *TxChecker) countConsumerScenes() {
 	}
 	receiptsOf := func(op history.Op) []string {
 		var out []string
-		for _, st := range op.Request.Steps {
+		for _, st := range op.Request.Steps() {
 			for _, v := range st.Params {
 				if v.String != nil {
 					out = append(out, *v.String)
 				}
 			}
 		}
-		for _, st := range op.Request.Settlements {
-			out = append(out, st.Receipt)
+		if ex, ok := op.Request.ExecuteTx(); ok {
+			for _, st := range ex.Settlements {
+				out = append(out, st.Receipt)
+			}
 		}
 		return out
 	}
@@ -357,7 +360,11 @@ func (c *TxChecker) countConsumerScenes() {
 func (c *TxChecker) redriveDrains() uint64 {
 	var n uint64
 	for k, op := range c.ops {
-		if op.Request == nil || !op.Request.RedriveProbe || op.Outcome != history.Fail || op.Reason != reasons.TxTooLarge.Reason() || op.ErrorLimit != "writes" {
+		if op.Request == nil {
+			continue
+		}
+		ex, isExec := op.Request.ExecuteTx()
+		if !isExec || !ex.RedriveProbe || op.Outcome != history.Fail || op.Reason != reasons.TxTooLarge.Reason() || op.ErrorLimit != "writes" {
 			continue
 		}
 		moved := false
@@ -392,7 +399,7 @@ func (c *TxChecker) redriveDrains() uint64 {
 // which was in process at the last commit of a batch of the life, before
 // its deadline. The kill came after that commit, while the workers sent
 // their batches.
-func CountLifeConsumerScenes(c *TxChecker, ends LifeEnds) Scenes {
+func CountLifeConsumerScenes(c *TxChecker, ends workload.LifeEnds) Scenes {
 	s := Scenes{SceneKillAfterDelivery: 0}
 	last := map[int]logentry.LSN{}
 	for _, lsn := range c.lsns {

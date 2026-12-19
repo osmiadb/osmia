@@ -7,6 +7,7 @@ import (
 	"syscall"
 
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
@@ -71,12 +72,12 @@ func storeKillScenes(disk []DiskFault) []string {
 // runTxWorkers runs the workers of the load against the server at addr, in
 // the life life, and waits for them. The workers start together, so that
 // their requests overlap.
-func runTxWorkers(ctx context.Context, addr string, life int, workers []txWorker, rec *recorder) error {
+func runTxWorkers(ctx context.Context, addr string, life int, workers []workload.TxWorker, rec *recorder) error {
 	errs := make([]error, len(workers))
 	begin := make(chan struct{})
 	calls := testworkers.Start(len(workers), func(w int) error {
 		<-begin
-		errs[w] = sendAll(ctx, addr, workers[w].entry, life, w, workers[w].ops, rec)
+		errs[w] = sendAll(ctx, addr, workers[w].Entry, life, w, workers[w].Ops, rec)
 		return nil
 	})
 	close(begin)

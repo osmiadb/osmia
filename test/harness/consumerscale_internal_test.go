@@ -8,7 +8,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/storage/kv"
@@ -25,7 +25,7 @@ import (
 func TestAScaleNodeRunsNoBackgroundWorkWhileTimePasses(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		dir := t.TempDir()
-		s, closeNode, err := openScaleNode(t.Context(), dir, 0, createTenantType, "CREATE STREAM st "+check.LoadEventColumns, "CREATE CONSUMER c ON st")
+		s, closeNode, err := openScaleNode(t.Context(), dir, 0, workload.CreateTenantType, "CREATE STREAM st "+workload.LoadEventColumns, "CREATE CONSUMER c ON st")
 		if err != nil {
 			t.Fatal(err)
 		}

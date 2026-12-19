@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -84,10 +85,10 @@ func TestRenamedStepsBindAtTheSnapshotAndUnparseInTheNamesOfTheState(t *testing.
 	if err := m.buildCatalog(); err != nil {
 		t.Fatal(err)
 	}
-	c := &TxChecker{ops: []history.Op{{ID: 0, Request: &history.Request{Steps: []history.Step{
+	c := &TxChecker{ops: []history.Op{{ID: 0, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{
 		{SQL: "UPDATE b SET c = 1 WHERE k = $p1", Params: []history.Value{history.Int64Value(2)}},
 		{SQL: "SELECT c FROM b WHERE k = 2"},
-	}}}}, model: m, streams: newStreamChecker()}
+	}}}}}, model: m, streams: newStreamChecker()}
 	steps, stmts, ok, err := c.renamedSteps(0, 4)
 	if err != nil || !ok {
 		t.Fatalf("renamedSteps = %v, %v", ok, err)
@@ -382,7 +383,7 @@ func eventsCases() []eventsCase {
 			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"settings": func(_ *testing.T, d sqlmodel.EventDef) { d.Stream.HasMaxAge = false }}},
 		{name: "queue settings", base: evTestQueue, stmts: []string{"ALTER QUEUE alt_ev_q SET (max_inflight = 8, ack_wait = '10 seconds', max_deliver = 5, max_size = '1 MiB')"},
 			edit: func(_ *testing.T, d sqlmodel.EventDef) {
-				d.Queue.MaxInflight, d.Queue.AckWait, d.Queue.MaxDeliver, d.Queue.MaxSizeBytes = opt.Some[uint64](8), micros(10*time.Second), 5, 1<<20
+				d.Queue.MaxInflight, d.Queue.AckWait, d.Queue.MaxDeliver, d.Queue.MaxSizeBytes = opt.Some[uint64](8), workload.Micros(10*time.Second), 5, 1<<20
 			},
 			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"settings": otherSize}},
 		{name: "ADD COLUMN Nullable", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s ADD COLUMN c1 Nullable(INT64)"},
@@ -399,9 +400,9 @@ func eventsCases() []eventsCase {
 			}},
 		{name: "ADD COLUMN with the DEFAULT NOW() and DROP DEFAULT", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s ADD COLUMN ct Nullable(TIMESTAMP) DEFAULT NOW()", "ALTER STREAM alt_ev_s ALTER COLUMN ct DROP DEFAULT"},
 			edit: func(t *testing.T, d sqlmodel.EventDef) {
-				addColumn(t, d, "ct", "Nullable(TIMESTAMP)", "", timestampAt(ClockStart))
+				addColumn(t, d, "ct", "Nullable(TIMESTAMP)", "", timestampAt(workload.ClockStart))
 			},
-			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"after the leader time": setOrigin("ct", timestampAt(ClockStart.Add(time.Hour)))}},
+			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"after the leader time": setOrigin("ct", timestampAt(workload.ClockStart.Add(time.Hour)))}},
 		{name: "DROP COLUMN", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s DROP COLUMN v"},
 			edit: func(t *testing.T, d sqlmodel.EventDef) {
 				e := schemaOf(d)
@@ -422,10 +423,14 @@ func eventsCases() []eventsCase {
 				column(t, d, "p").Type = mustType(t, "Nullable(DECIMAL(12, 2))")
 				column(t, d, "w").Type = mustType(t, "Nullable(STRING)")
 			},
-			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"DECIMAL(10, 2)": func(t *testing.T, d sqlmodel.EventDef) { column(t, d, "p").Type = mustType(t, "Nullable(DECIMAL(10, 2))") }}},
+			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"DECIMAL(10, 2)": func(t *testing.T, d sqlmodel.EventDef) {
+				column(t, d, "p").Type = mustType(t, "Nullable(DECIMAL(10, 2))")
+			}}},
 		{name: "DROP EXPRESSION", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s ALTER COLUMN gx DROP EXPRESSION"},
-			edit:   func(t *testing.T, d sqlmodel.EventDef) { column(t, d, "gx").Generated = nil },
-			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"k * 10": func(t *testing.T, d sqlmodel.EventDef) { column(t, d, "gx").Generated = &catalog.Expression{SQL: "k * 10"} }}},
+			edit: func(t *testing.T, d sqlmodel.EventDef) { column(t, d, "gx").Generated = nil },
+			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"k * 10": func(t *testing.T, d sqlmodel.EventDef) {
+				column(t, d, "gx").Generated = &catalog.Expression{SQL: "k * 10"}
+			}}},
 		{name: "ADD, RENAME, and DROP FIELD", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s ALTER COLUMN s ADD FIELD c Nullable(INT64)", "ALTER STREAM alt_ev_s ALTER COLUMN s RENAME FIELD b TO bb", "ALTER STREAM alt_ev_s ALTER COLUMN s DROP FIELD a", "ALTER STREAM alt_ev_s ALTER COLUMN s ADD FIELD a Nullable(INT64)"},
 			edit: func(t *testing.T, d sqlmodel.EventDef) {
 				c := column(t, d, "s")
@@ -474,7 +479,7 @@ func eventsCases() []eventsCase {
 // definition, which it reports as a violation of TX-2 or of TX-7. A RENAME
 // TO whose entry does not move the name is a violation too.
 func TestEventAltersReplayEachChange(t *testing.T) {
-	at := ClockStart.Add(time.Minute)
+	at := workload.ClockStart.Add(time.Minute)
 	for _, tc := range eventsCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			name := "alt_ev_s"
@@ -534,7 +539,7 @@ func TestEventAltersFailTheCheckOnTheValuesFromBefore(t *testing.T) {
 // a name of an object of the changes.
 func TestEventAltersReportAWriteThatNoStatementGives(t *testing.T) {
 	b := eventsBatch(t, "alt_ev_q", eventsDefOf(t, evTestID, evTestQueue))
-	vs := checkEventsEntry(b, eventsDefOf(t, evTestID, evTestQueue), map[string]catalog.ObjectID{"alt_ev_q9": evTestID}, ClockStart)
+	vs := checkEventsEntry(b, eventsDefOf(t, evTestID, evTestQueue), map[string]catalog.ObjectID{"alt_ev_q9": evTestID}, workload.ClockStart)
 	if len(vs) != 2 || !strings.Contains(vs[0], "the name alt_ev_q9") || !strings.Contains(vs[1], "no statement of the batch creates or changes") {
 		t.Fatalf("the checks report %q, want the name and the definition that no statement gives", vs)
 	}
@@ -575,9 +580,9 @@ func timestampAt(at time.Time) types.Value {
 // the change forbids breaks TX-3, and another error OP-1. A Transaction
 // across an ALTER TABLE is no Transaction across a change of the events.
 func TestEventStraddlesEndAsTheChangesSay(t *testing.T) {
-	change := history.Op{ID: 1, Worker: 0, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "ALTER STREAM alt_ev_s DROP COLUMN d0"}}}}
+	change := history.Op{ID: 1, Worker: 0, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "ALTER STREAM alt_ev_s DROP COLUMN d0"}}}}}
 	tx := func(kind string, outcome history.Outcome, reason string) history.Op {
-		return history.Op{ID: 0, Worker: 0, Invoked: 1, Ended: 4, Outcome: outcome, Reason: reason, Request: &history.Request{Method: history.MethodTransaction, Straddle: kind}}
+		return history.Op{ID: 0, Worker: 0, Invoked: 1, Ended: 4, Outcome: outcome, Reason: reason, Request: &history.Request{Body: history.TransactionRequest{Straddle: opt.Some(kind)}}}
 	}
 	conflict, notFound := reasons.TxConflict.Reason(), reasons.ObjectNotFound.Reason()
 	for _, tc := range []struct {
@@ -585,18 +590,18 @@ func TestEventStraddlesEndAsTheChangesSay(t *testing.T) {
 		outcome           history.Outcome
 		reason, invariant string
 	}{
-		{kind: StraddleReadOnly, outcome: history.OK},
-		{kind: StraddleDisjointWrite, outcome: history.OK},
-		{kind: StraddleAddColumnWrite, outcome: history.OK},
-		{kind: StraddleUnusedPartWrite, outcome: history.OK},
-		{kind: StraddleWriteDropped, outcome: history.Fail, reason: notFound},
-		{kind: StraddleReadDroppedWrite, outcome: history.Fail, reason: conflict},
-		{kind: StraddleUsedPartWrite, outcome: history.Fail, reason: conflict},
-		{kind: StraddleUsedPartWrite, outcome: history.OK, invariant: "TX-3"},
-		{kind: StraddleWriteDropped, outcome: history.OK, invariant: "TX-3"},
-		{kind: StraddleReadDroppedWrite, outcome: history.OK, invariant: "TX-3"},
-		{kind: StraddleDisjointWrite, outcome: history.Fail, reason: conflict, invariant: "OP-1"},
-		{kind: StraddleUsedPartWrite, outcome: history.Fail, reason: reasons.LeaderUnavailable.Reason()},
+		{kind: workload.StraddleReadOnly, outcome: history.OK},
+		{kind: workload.StraddleDisjointWrite, outcome: history.OK},
+		{kind: workload.StraddleAddColumnWrite, outcome: history.OK},
+		{kind: workload.StraddleUnusedPartWrite, outcome: history.OK},
+		{kind: workload.StraddleWriteDropped, outcome: history.Fail, reason: notFound},
+		{kind: workload.StraddleReadDroppedWrite, outcome: history.Fail, reason: conflict},
+		{kind: workload.StraddleUsedPartWrite, outcome: history.Fail, reason: conflict},
+		{kind: workload.StraddleUsedPartWrite, outcome: history.OK, invariant: "TX-3"},
+		{kind: workload.StraddleWriteDropped, outcome: history.OK, invariant: "TX-3"},
+		{kind: workload.StraddleReadDroppedWrite, outcome: history.OK, invariant: "TX-3"},
+		{kind: workload.StraddleDisjointWrite, outcome: history.Fail, reason: conflict, invariant: "OP-1"},
+		{kind: workload.StraddleUsedPartWrite, outcome: history.Fail, reason: reasons.LeaderUnavailable.Reason()},
 	} {
 		t.Run(tc.kind+"/"+string(tc.outcome)+tc.reason, func(t *testing.T) {
 			c := &TxChecker{ops: []history.Op{tx(tc.kind, tc.outcome, tc.reason), change}, scenes: Scenes{}}
@@ -607,7 +612,7 @@ func TestEventStraddlesEndAsTheChangesSay(t *testing.T) {
 				if len(c.violations) != 1 || c.violations[0].Invariant != tc.invariant || c.scenes[scene] != 0 {
 					t.Fatalf("checkEventStraddles reported %v and the scenes %v, want one violation of %s and no scene", c.violations, c.scenes, tc.invariant)
 				}
-			case NoAnswer(tc.reason) && tc.outcome == history.Fail:
+			case workload.NoAnswer(tc.reason) && tc.outcome == history.Fail:
 				if len(c.violations) > 0 || c.scenes[scene] != 0 {
 					t.Fatalf("checkEventStraddles reported %v and the scenes %v on a failure without an answer, want neither", c.violations, c.scenes)
 				}
@@ -619,8 +624,8 @@ func TestEventStraddlesEndAsTheChangesSay(t *testing.T) {
 		})
 	}
 	table := change
-	table.Request = &history.Request{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "ALTER TABLE alta DROP COLUMN dk0"}}}
-	c := &TxChecker{ops: []history.Op{tx(StraddleWriteDropped, history.OK, ""), table}, scenes: Scenes{}}
+	table.Request = &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "ALTER TABLE alta DROP COLUMN dk0"}}}}
+	c := &TxChecker{ops: []history.Op{tx(workload.StraddleWriteDropped, history.OK, ""), table}, scenes: Scenes{}}
 	c.checkEventStraddles()
 	if len(c.violations) > 0 {
 		t.Fatalf("checkEventStraddles reported %v on a Transaction across an ALTER TABLE, want none", c.violations)
@@ -634,7 +639,11 @@ func TestEventStraddlesEndAsTheChangesSay(t *testing.T) {
 // of the plan, count no scene.
 func TestCountAlterScenesCountsEventProbesAndLimits(t *testing.T) {
 	planned := func(reason, failsWith, sql string) history.Op {
-		return history.Op{Outcome: history.Fail, Reason: reason, Request: &history.Request{Method: history.MethodExecuteTx, Planned: true, FailsWith: failsWith, Steps: []history.Step{{SQL: sql}}}}
+		fail := opt.None[string]()
+		if failsWith != "" {
+			fail = opt.Some(failsWith)
+		}
+		return history.Op{Outcome: history.Fail, Reason: reason, Request: &history.Request{Planned: true, FailsWith: fail, Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: sql}}}}}
 	}
 	invalid, full, quota := reasons.InvalidRequest.Reason(), reasons.BufferFull.Reason(), reasons.TenantQuotaExceeded.Reason()
 	emit := "EMIT INTO alt_ev_cap (k, pad) VALUES ($p1, $p2)"
@@ -646,7 +655,7 @@ func TestCountAlterScenesCountsEventProbesAndLimits(t *testing.T) {
 		planned(full, quota, emit),
 		planned(invalid, "", "ALTER STREAM alt_ev_s ADD INDEX (k)"),
 	}
-	ops = append(ops, history.Op{Outcome: history.Fail, Reason: full, Request: &history.Request{Method: history.MethodExecuteTx, FailsWith: full, Steps: []history.Step{{SQL: emit}}}})
+	ops = append(ops, history.Op{Outcome: history.Fail, Reason: full, Request: &history.Request{FailsWith: opt.Some(full), Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: emit}}}}})
 	c := &TxChecker{statements: make([][]syntax.Statement, len(ops))}
 	s := CountAlterScenes(ops, c, nil)
 	if s[SceneEventsAlterProbe] != 2 || s[SceneEventsLimitRejected] != 2 {
@@ -656,6 +665,41 @@ func TestCountAlterScenesCountsEventProbesAndLimits(t *testing.T) {
 		if _, ok := s[name]; !ok {
 			t.Errorf("countAlterScenes has no count of the scene %s", name)
 		}
+	}
+}
+
+func TestCountAlterScenesSkipsEntryOps(t *testing.T) {
+	p, err := syntax.Parse("ALTER TABLE " + workload.AltTypes + " ALTER COLUMN c DROP DEFAULT")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		ops   []history.Op
+		stmts [][]syntax.Statement
+	}{
+		{
+			name:  "only entry op",
+			ops:   []history.Op{{ID: 0, Request: nil}},
+			stmts: make([][]syntax.Statement, 1),
+		},
+		{
+			name: "entry op alongside part-changing alter",
+			ops: []history.Op{
+				{ID: 0, Request: nil},
+				{ID: 1, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
+			},
+			stmts: [][]syntax.Statement{nil, {p.Statement}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := CountAlterScenes(tc.ops, &TxChecker{statements: tc.stmts}, nil)
+			for _, name := range []string{SceneWritesAcrossPartChange, SceneEventsAlterProbe, SceneEventsLimitRejected} {
+				if s[name] != 0 {
+					t.Errorf("scene %s = %d, want 0", name, s[name])
+				}
+			}
+		})
 	}
 }
 

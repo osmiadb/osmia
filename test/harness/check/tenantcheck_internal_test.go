@@ -1,6 +1,7 @@
 package check
 
 import (
+	"github.com/osmiadb/osmia/test/harness/workload"
 	"strings"
 	"testing"
 
@@ -24,8 +25,8 @@ func TestSameDefinitionComparesTheTenantColumn(t *testing.T) {
 		}
 		return p.Statement.(*syntax.CreateTable)
 	}
-	withTenant := parse(CreateData("tn0", false))
-	without := parse(CreateData("t0", false))
+	withTenant := parse(workload.CreateData("tn0", false))
+	without := parse(workload.CreateData("t0", false))
 	table := func(tenant bool) *catalog.Table {
 		cols := []catalog.Column{
 			{ID: 1, Name: "g", Type: types.NominalOf(types.NominalTarget{ID: 900, Schema: catalog.PublicName, Name: "h_tenant", IsTenant: true}, types.Of(types.String))},

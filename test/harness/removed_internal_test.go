@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 
@@ -39,26 +40,26 @@ const (
 // which both fail with OBJECT_NOT_FOUND; a drop of t1 with IF EXISTS, which
 // changes nothing; a batch that drops t0 with IF EXISTS and creates it
 // again, followed by an insert into t0; and a Query of the new t0.
-func dropRequests() []txOp {
-	marked := func(m int64, steps ...history.Step) txOp {
-		marker := history.Step{SQL: "INSERT INTO " + check.MarkerTable + " (id) VALUES ($p1)", Params: []history.Value{history.Int64Value(m)}}
-		return txOp{method: history.MethodExecuteTx, steps: append(steps, marker)}
+func dropRequests() []workload.TxOp {
+	marked := func(m int64, steps ...history.Step) workload.TxOp {
+		marker := history.Step{SQL: "INSERT INTO " + workload.MarkerTable + " (id) VALUES ($p1)", Params: []history.Value{history.Int64Value(m)}}
+		return workload.TxOp{Method: history.MethodExecuteTx, Steps: append(steps, marker)}
 	}
-	ddl := func(m int64, steps ...history.Step) txOp {
-		return txOp{method: history.MethodExecuteTx, steps: steps, key: ddlMarkerKey(m)}
+	ddl := func(m int64, steps ...history.Step) workload.TxOp {
+		return workload.TxOp{Method: history.MethodExecuteTx, Steps: steps, Key: workload.DDLMarkerKey(m)}
 	}
 	insert := func(table string, k int64) history.Step {
-		return history.Step{SQL: "INSERT INTO " + table + " " + insertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{history.Int64Value(k), history.StringValue("g"), history.NullValue(), history.Int64Value(startAmount)}}
+		return history.Step{SQL: "INSERT INTO " + table + " " + workload.InsertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{history.Int64Value(k), history.StringValue("g"), history.NullValue(), history.Int64Value(workload.StartAmount)}}
 	}
 	return append(scriptRequests(),
 		marked(markerInsertC, insert("t1", 1)),
-		ddl(markerDropC, dropData("t1", false)),
-		txOp{method: history.MethodQuery, steps: []history.Step{selectAll("t1")}},
+		ddl(markerDropC, workload.DropData("t1", false)),
+		workload.TxOp{Method: history.MethodQuery, Steps: []history.Step{workload.SelectAll("t1")}},
 		marked(9, insert("t1", 2)),
-		ddl(10, dropData("t1", true)),
-		ddl(markerRecreateT0, dropData("t0", true), history.Step{SQL: check.CreateData("t0", false)}),
+		ddl(10, workload.DropData("t1", true)),
+		ddl(markerRecreateT0, workload.DropData("t0", true), history.Step{SQL: workload.CreateData("t0", false)}),
 		marked(markerInsertT0, insert("t0", 5)),
-		txOp{method: history.MethodQuery, steps: []history.Step{selectAll("t0")}},
+		workload.TxOp{Method: history.MethodQuery, Steps: []history.Step{workload.SelectAll("t0")}},
 	)
 }
 

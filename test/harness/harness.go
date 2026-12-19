@@ -28,9 +28,11 @@
 // checkers are functions of that record in test/harness/check, so that a
 // test can give each checker a record that breaks its invariant, and they
 // run the statements of the load with the model of SQL of
-// test/harness/sqlmodel. tools/archcheck keeps the three packages away from
-// a live server: only this package starts the server processes, runs the
-// load, and injects the faults, and it calls the checkers on the record. A
+// test/harness/sqlmodel, and the workload schemas, DDL builders, and
+// black-box load generators live in test/harness/workload. tools/archcheck
+// keeps the four packages away from a live server: only this package starts
+// the server processes, runs the load, and injects the faults, and it calls
+// the checkers on the record. A
 // serial run (checkSerial) sends the plan of the checkers (SerialPlan) to a
 // new server, and gives the checkers its answers.
 //
@@ -49,6 +51,8 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"strconv"
+
+	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
 // Seed decides the load of a run and the plan of its faults. Two runs with
@@ -68,160 +72,9 @@ func ParseSeed(text string) (Seed, error) {
 	return Seed(v), nil
 }
 
-// The streams of random numbers that a seed gives. Each part of a run reads
-// its own stream, so that a change to one part does not change the others.
-const (
-	// streamShape decides the shape of the load.
-	streamShape uint64 = iota
-	// streamClock moves the clock of the leader.
-	streamClock
-	// StreamFaults is the stream for the plan of the faults.
-	StreamFaults
-	// streamWorker is the stream of worker 0. Worker w reads streamWorker + w.
-	streamWorker
-)
-
-// The streams that decide how a run on a server makes its batches conflict.
-// Their numbers are far from the streams of the workers.
-const (
-	// streamLongBatches decides whether the batches of a run on a server
-	// count as long.
-	streamLongBatches uint64 = 1<<32 + iota
-	// streamContention decides whether many workers write one hot row.
-	streamContention
-	// streamTenants decides the tables with a tenant column of a run on a
-	// server, and the tenants of its load.
-	streamTenants
-	// streamCuts decides which requests of a run on a server cut their
-	// connections, and where.
-	streamCuts
-	// streamKeys decides the idempotency keys of the load of a run on a
-	// server, and how the clients send them again.
-	streamKeys
-)
-
-// streamSendModes is the stream that decides how worker 0 of a run on a
-// server sends its batches: as batches, or as interactive transactions.
-// Worker w reads streamSendModes + w, so that the choice leaves the stream
-// of the worker as it is.
-const streamSendModes uint64 = 1 << 33
-
-// The streams of the load of the types of a run on a server. streamTypeShape
-// decides the hot keys of the tables of the types and the rows that the
-// setup inserts. streamTypes is the stream of the requests of worker 0 on
-// the tables of the types: worker w reads streamTypes + w, so that these
-// requests leave the stream of the worker as it is.
-const (
-	streamTypeShape uint64 = 1 << 34
-	streamTypes     uint64 = 1<<34 + 1
-)
-
-// The streams of the load of the expressions of a run on a server.
-// streamExprShape decides the rows that the setup inserts into exTable.
-// streamExprs is the stream of the requests of worker 0 with expressions:
-// worker w reads streamExprs + w, so that these requests leave the other
-// streams of the worker as they are.
-const (
-	streamExprShape uint64 = 1 << 35
-	streamExprs     uint64 = 1<<35 + 1
-)
-
-// streamQueries is the stream of the requests of worker 0 of a run on a
-// server with queries: worker w reads streamQueries + w, so that these
-// requests leave the other streams of the worker as they are.
-const streamQueries uint64 = 1 << 36
-
-// The streams of the load of the rules of the tables of a run on a server.
-// streamRuleShape decides the number of the hot rows of its tables.
-// streamRules is the stream of the requests of worker 0 on these tables:
-// worker w reads streamRules + w, so that these requests leave the other
-// streams of the worker as they are.
-const (
-	streamRuleShape uint64 = 1 << 37
-	streamRules     uint64 = 1<<37 + 1
-)
-
-// streamPages is the stream of the paginated requests of worker 0 of a run
-// on a server: worker w reads streamPages + w, so that these requests leave
-// the other streams of the worker as they are.
-const streamPages uint64 = 1 << 38
-
-// streamBitmapMemProbe decides whether a run on a server schedules a bitmap
-// working-memory limit probe alongside concurrent worker traffic.
-const streamBitmapMemProbe uint64 = 1 << 39
-
-// streamSkipMix decides the combined requests of ON ROW ERROR SKIP of the
-// load of a run on a server (addSkipMixOps).
-const streamSkipMix uint64 = 1 << 42
-
-// streamEvents is the stream of the requests of worker 0 of a run on a
-// server on the Streams: worker w reads streamEvents + w, so that these
-// requests leave the other streams of the worker as they are.
-const streamEvents uint64 = 1 << 40
-
-// streamStreamShape decides the requests on the Streams that each load of a
-// run on a server has: its burst, its purge of a tenant, and whether it
-// waits for the max_age of a Stream.
-const streamStreamShape uint64 = 1 << 41
-
-// streamScheduled is the stream of the requests of worker 0 of a run on a
-// server on the scheduled events: worker w reads streamScheduled + w, so that
-// these requests leave the other streams of the worker as they are.
-// streamScheduledShape decides the requests on the scheduled events that
-// each load has: its drop of a Stream.
-const (
-	streamScheduled      uint64 = 1 << 46
-	streamScheduledShape uint64 = 1 << 47
-)
-
-// The streams of the load of the changes of the definitions of a run on a
-// server (alterload.go). streamAlterShape decides the rows that the setup
-// inserts into the tables of the changes, and streamAlterPlan the requests
-// of the worker of the changes. streamAlters is the stream of the requests
-// of worker 0 on those tables: worker w reads streamAlters + w, so that
-// these requests leave the other streams of the worker as they are.
-const (
-	streamAlterShape uint64 = 1 << 49
-	streamAlterPlan  uint64 = 1<<49 + 1
-	streamAlters     uint64 = 1 << 50
-)
-
-// The streams of the load of the Consumers of a run on a server
-// (consumerload.go). streamConsumers is the stream of the requests of worker
-// 0 on the Streams of the Consumers: worker w reads streamConsumers + w, so
-// that these requests leave the other streams of the worker as they are.
-// streamConsumerShape decides the requests on the Consumers that each load
-// has, and streamConsumerWorkers is the stream of worker 0 of the Consumers:
-// worker k reads streamConsumerWorkers + k.
-const (
-	streamConsumers       uint64 = 1 << 51
-	streamConsumerShape   uint64 = 1 << 52
-	streamConsumerWorkers uint64 = 1<<52 + 1
-)
-
-// streamRedriveProbe decides whether a run on a server sends the probe of
-// the REDRIVE near the limit of the writes of a transaction
-// (consumerworker.go).
-const streamRedriveProbe uint64 = 1 << 53
-
-// streamDynamic is the stream of the requests of the dynamic SQL of worker
-// 0 of a run on a server: worker w reads streamDynamic + w, so that these
-// requests leave the random numbers of the other requests as they are
-// (txload.go).
-const streamDynamic uint64 = 1 << 54
-
-// The streams of the loads of the analytic queries and of the columnar
-// projection of a run on a server (analytics_load.go, columnar_load.go).
-// streamAnalyticsShape decides the rows that the setup inserts into the
-// tables of the analytic queries, and streamColumnarPlan the requests of the
-// worker of the projection. streamAnalytics is the stream of the analytic
-// requests of worker 0: worker w reads streamAnalytics + w, so that these
-// requests leave the other streams of the worker as they are.
-const (
-	streamAnalyticsShape uint64 = 1 << 56
-	streamColumnarPlan   uint64 = 1<<56 + 1
-	streamAnalytics      uint64 = 1 << 57
-)
+// StreamFaults is the stream for the plan of the faults. Other per-subsystem
+// stream numbers live in test/harness/workload.
+const StreamFaults = workload.StreamFaults
 
 // Rand returns the stream of random numbers with the number stream.
 func (s Seed) Rand(stream uint64) *rand.Rand {

@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -31,8 +32,8 @@ import (
 // another tenant from the state before the entry.
 func (c *TxChecker) checkTenantWrites(lsn logentry.LSN, i int, ch *entryChanges) {
 	op := c.ops[i]
-	tn := op.Request.Tenant
-	if tn == "" {
+	tn, hasTn := op.Request.Tenant.Get()
+	if !hasTn {
 		return
 	}
 	report := func(what string, others []string) {
@@ -119,8 +120,9 @@ func describeTenantRow(key, tn string) string {
 // reads compare all the rows of the other reads with the rows of the tenant.
 func (c *TxChecker) checkTenantReads() {
 	for i, op := range c.ops {
-		tn, res := op.Request.Tenant, results(op)
-		if tn == "" || len(res) == 0 {
+		tn, hasTn := op.Request.Tenant.Get()
+		res := results(op)
+		if !hasTn || len(res) == 0 {
 			continue
 		}
 		for j, s := range c.statements[i] {
@@ -202,7 +204,8 @@ func (c *TxChecker) purges() []purge {
 			}
 			// The check of the entry reports a tenant ID that the batch
 			// cannot purge.
-			if tn, err := batchPurgedTenant(op.Request.Tenant); err == nil {
+			opTn, _ := op.Request.Tenant.Get()
+			if tn, err := batchPurgedTenant(opTn); err == nil {
 				out = append(out, purge{tenant: tn, lsn: lsn, op: i})
 			}
 		}
@@ -290,7 +293,7 @@ func (c *TxChecker) writerCommit(w history.Value) (logentry.LSN, bool) {
 	if w.String == nil {
 		return 0, false
 	}
-	m, ok := WriterMarker(*w.String)
+	m, ok := workload.WriterMarker(*w.String)
 	if !ok {
 		return 0, false
 	}

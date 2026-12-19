@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -195,7 +196,7 @@ func (h *schedHist) op(req *history.Request, res *history.Response) int {
 // commits at the time at.
 func (h *schedHist) marker(at time.Time) {
 	h.t.Helper()
-	i := h.op(&history.Request{Method: history.MethodExecuteTx, Steps: []history.Step{MarkerStep(int64(1 + len(h.c.ops)))}}, &history.Response{Results: []history.StepResult{{}}})
+	i := h.op(&history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{workload.MarkerStep(int64(1 + len(h.c.ops)))}}}, &history.Response{Results: []history.StepResult{{}}})
 	h.entry(string(shardmap.GlobalID), at, -1, &entryChanges{})
 	h.commits[h.lsn] = i
 }
@@ -204,7 +205,7 @@ func (h *schedHist) marker(at time.Time) {
 // ended with o, count, and changed at the event after it.
 func (h *schedHist) control(action string, o history.Outcome, count uint64, changed bool) {
 	h.c.consumes = append(h.c.consumes, history.ConsumeRecord{Index: len(h.c.consumes), At: h.events + 2, Kind: history.ConsumeControl, Consumer: "s", Control: &history.ControlRecord{
-		Action: action, Kind: KindSchedule, Invoked: h.events + 1, Before: len(h.c.consumes), Outcome: o, Count: count, Changed: changed,
+		Action: action, Kind: workload.KindSchedule, Invoked: h.events + 1, Before: len(h.c.consumes), Outcome: o, Count: count, Changed: changed,
 	}})
 	h.events += 2
 }
@@ -218,7 +219,7 @@ func statsRow(state string, pausedAt, next history.Value) []history.Value {
 
 // read adds a read of system.schedule_stats that returned row.
 func (h *schedHist) read(row []history.Value) {
-	h.op(&history.Request{Method: history.MethodQuery, Steps: []history.Step{{SQL: ScheduleStatsSQL}}}, &history.Response{Results: []history.StepResult{{Rows: [][]history.Value{row}}}})
+	h.op(&history.Request{Body: history.QueryRequest{Step: history.Step{SQL: workload.ScheduleStatsSQL}}}, &history.Response{Results: []history.StepResult{{Rows: [][]history.Value{row}}}})
 }
 
 // ends runs the checks of the Schedules that need the whole run.
@@ -383,13 +384,13 @@ func (h *schedHist) pausedWithoutGlobal(fire bool) {
 	h.settle(first[0], false)
 	h.marker(h.at(1, 20))
 	h.pauseMeta(h.at(1, 30))
-	h.control(ActionPause, history.OK, 0, true)
+	h.control(workload.ActionPause, history.OK, 0, true)
 	h.marker(h.at(1, 40))
 	if fire {
 		h.fire(h.at(2, 5), 2, 0, 0, h.at(2, 0))
 	}
 	h.marker(h.at(2, 10))
-	h.control(ActionResume, history.OK, 0, true)
+	h.control(workload.ActionResume, history.OK, 0, true)
 }
 
 // A firing that the Global Shard commits after a PAUSE answered and before
@@ -420,23 +421,23 @@ func TestScheduleCheckAcceptsAFiringOutsideAPausedWindow(t *testing.T) {
 			h.marker(h.at(0, 20))
 			h.pauseMeta(h.at(1, 30))
 			h.fire(h.at(1, 35), 1, 0, 0, h.at(1, 0))
-			h.control(ActionPause, history.OK, 0, true)
+			h.control(workload.ActionPause, history.OK, 0, true)
 			h.marker(h.at(1, 40))
-			h.control(ActionResume, history.OK, 0, true)
+			h.control(workload.ActionResume, history.OK, 0, true)
 		}},
 		{"after the RESUME was sent", func(h *schedHist) {
 			h.create(h.at(0, 10))
 			h.pauseMeta(h.at(0, 30))
-			h.control(ActionPause, history.OK, 0, true)
+			h.control(workload.ActionPause, history.OK, 0, true)
 			h.marker(h.at(0, 40))
-			h.control(ActionResume, history.Unknown, 0, false)
+			h.control(workload.ActionResume, history.Unknown, 0, false)
 			h.fire(h.at(1, 5), 1, 0, 0, h.at(1, 0))
 			h.marker(h.at(1, 10))
 		}},
 		{"with no answer of the PAUSE", func(h *schedHist) {
 			h.create(h.at(0, 10))
 			h.pauseMeta(h.at(0, 30))
-			h.control(ActionPause, history.Unknown, 0, false)
+			h.control(workload.ActionPause, history.Unknown, 0, false)
 			h.marker(h.at(0, 40))
 			h.fire(h.at(1, 5), 1, 0, 0, h.at(1, 0))
 			h.marker(h.at(1, 10))
@@ -444,10 +445,10 @@ func TestScheduleCheckAcceptsAFiringOutsideAPausedWindow(t *testing.T) {
 		{"with no batch after the answer before it", func(h *schedHist) {
 			h.create(h.at(0, 10))
 			h.pauseMeta(h.at(0, 30))
-			h.control(ActionPause, history.OK, 0, true)
+			h.control(workload.ActionPause, history.OK, 0, true)
 			h.fire(h.at(1, 5), 1, 0, 0, h.at(1, 0))
 			h.marker(h.at(1, 10))
-			h.control(ActionResume, history.OK, 0, true)
+			h.control(workload.ActionResume, history.OK, 0, true)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -473,42 +474,42 @@ func TestScheduleCheckReportsEachPauseAnswerAndRead(t *testing.T) {
 		run        func(h *schedHist)
 	}{
 		{"a count that is not 0", "with the count 2", func(h *schedHist) {
-			h.control(ActionPause, history.OK, 2, true)
+			h.control(workload.ActionPause, history.OK, 2, true)
 		}},
 		{"a PAUSE of a paused Schedule that changed it", "succeeded with changed true", func(h *schedHist) {
-			h.control(ActionPause, history.OK, 0, true)
-			h.control(ActionPause, history.OK, 0, true)
+			h.control(workload.ActionPause, history.OK, 0, true)
+			h.control(workload.ActionPause, history.OK, 0, true)
 		}},
 		{"a RESUME of an active Schedule that changed it", "succeeded with changed true", func(h *schedHist) {
-			h.control(ActionResume, history.OK, 0, true)
+			h.control(workload.ActionResume, history.OK, 0, true)
 		}},
 		{"a PAUSE of an active Schedule that did not change it", "succeeded with changed false", func(h *schedHist) {
-			h.control(ActionPause, history.OK, 0, false)
+			h.control(workload.ActionPause, history.OK, 0, false)
 		}},
 		{"a read of ACTIVE while paused", "which was PAUSED", func(h *schedHist) {
-			h.control(ActionPause, history.OK, 0, true)
+			h.control(workload.ActionPause, history.OK, 0, true)
 			h.read(statsRow(stateActive, history.NullValue(), stamp(h.at(1, 0))))
 		}},
 		{"a read of PAUSED with no paused_at", "which was PAUSED", func(h *schedHist) {
-			h.control(ActionPause, history.OK, 0, true)
+			h.control(workload.ActionPause, history.OK, 0, true)
 			h.read(statsRow(StatePaused, history.NullValue(), history.NullValue()))
 		}},
 		{"a read of a next time while paused", "a paused Schedule has no next time", func(h *schedHist) {
-			h.control(ActionPause, history.OK, 0, true)
+			h.control(workload.ActionPause, history.OK, 0, true)
 			h.read(statsRow(StatePaused, stamp(h.at(0, 30)), stamp(h.at(1, 0))))
 		}},
 		{"a read of no next time while active", "read no next_at", func(h *schedHist) {
 			h.read(statsRow(stateActive, history.NullValue(), history.NullValue()))
 		}},
 		{"two paused times in one window", "in the same paused window", func(h *schedHist) {
-			h.control(ActionPause, history.OK, 0, true)
+			h.control(workload.ActionPause, history.OK, 0, true)
 			h.read(statsRow(StatePaused, stamp(h.at(0, 30)), history.NullValue()))
-			h.control(ActionPause, history.OK, 0, false)
+			h.control(workload.ActionPause, history.OK, 0, false)
 			h.read(statsRow(StatePaused, stamp(h.at(0, 40)), history.NullValue()))
 		}},
 		{"a read of PAUSED after the RESUME", "which was ACTIVE", func(h *schedHist) {
-			h.control(ActionPause, history.OK, 0, true)
-			h.control(ActionResume, history.OK, 0, true)
+			h.control(workload.ActionPause, history.OK, 0, true)
+			h.control(workload.ActionResume, history.OK, 0, true)
 			h.read(statsRow(StatePaused, stamp(h.at(0, 30)), history.NullValue()))
 		}},
 	} {
@@ -526,13 +527,13 @@ func TestScheduleCheckReportsEachPauseAnswerAndRead(t *testing.T) {
 	h := newSchedHist(t)
 	h.create(h.at(0, 10))
 	h.read(statsRow(stateActive, history.NullValue(), stamp(h.at(1, 0))))
-	h.control(ActionPause, history.OK, 0, true)
+	h.control(workload.ActionPause, history.OK, 0, true)
 	h.read(statsRow(StatePaused, stamp(h.at(0, 30)), history.NullValue()))
-	h.control(ActionPause, history.OK, 0, false)
+	h.control(workload.ActionPause, history.OK, 0, false)
 	h.read(statsRow(StatePaused, stamp(h.at(0, 30)), history.NullValue()))
-	h.control(ActionResume, history.OK, 0, true)
+	h.control(workload.ActionResume, history.OK, 0, true)
 	h.read(statsRow(stateActive, history.NullValue(), stamp(h.at(1, 0))))
-	h.control(ActionResume, history.OK, 0, false)
+	h.control(workload.ActionResume, history.OK, 0, false)
 	h.ends()
 	if vs := h.violations(""); len(vs) > 0 {
 		t.Fatalf("answers and reads by the rules got %v", vs)

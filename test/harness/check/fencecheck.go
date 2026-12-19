@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -78,8 +79,8 @@ import (
 // FenceExcludingSQL those of every tenant without a fence. FenceViewSQL
 // reads the fences of every tenant.
 const (
-	FenceCrossSQL     = "CROSS TENANT SELECT g, id FROM " + ApTable
-	FenceExcludingSQL = "CROSS TENANT EXCLUDING FENCED SELECT g, id FROM " + ApTable
+	FenceCrossSQL     = "CROSS TENANT SELECT g, id FROM " + workload.ApTable
+	FenceExcludingSQL = "CROSS TENANT EXCLUDING FENCED SELECT g, id FROM " + workload.ApTable
 	FenceViewSQL      = "CROSS TENANT SELECT tenant_type, tenant, fence_id FROM system.tenant_fences"
 )
 
@@ -209,8 +210,8 @@ type fenceRequest struct {
 func (c *TxChecker) fenceRequestOf(i int) fenceRequest {
 	req := c.ops[i].Request
 	var out fenceRequest
-	if req.FenceToken != "" {
-		out.digest, out.token = sha256.Sum256([]byte(req.FenceToken)), true
+	if tok, ok := req.FenceToken.Get(); ok {
+		out.digest, out.token = sha256.Sum256([]byte(tok)), true
 	}
 	stmts := c.statements[i]
 	if len(stmts) == 0 {
@@ -220,8 +221,8 @@ func (c *TxChecker) fenceRequestOf(i int) fenceRequest {
 		switch {
 		case f.Replace != nil:
 			out.kind = fenceReplace
-			if p, ok := f.Replace.(*syntax.Param); ok && len(req.Steps) > 0 {
-				if v, given := sqlmodel.ParamOf(req.Steps[0].Params, p); given && v.UUID != nil {
+			if p, ok := f.Replace.(*syntax.Param); ok && len(req.Steps()) > 0 {
+				if v, given := sqlmodel.ParamOf(req.Steps()[0].Params, p); given && v.UUID != nil {
 					if id, err := parseUUID(*v.UUID); err == nil {
 						out.replaceID, out.hasID = id, true
 					}
@@ -327,7 +328,8 @@ func (c *TxChecker) applyFences(lsn logentry.LSN, i int, ch *entryChanges) {
 	tn := ""
 	var fr fenceRequest
 	if i >= 0 {
-		tn, fr = c.ops[i].Request.Tenant, c.fenceRequestOf(i)
+		tn, _ = c.ops[i].Request.Tenant.Get()
+		fr = c.fenceRequestOf(i)
 		if tn != "" {
 			before := c.fences.current(tn)
 			if fenceRefuses(fr, before, false) {
@@ -426,7 +428,8 @@ func (c *TxChecker) checkFenceWrite(lsn logentry.LSN, i int, tn string, fr fence
 // the tenant with no marker that did not fail made it, and passes on old.
 func (c *TxChecker) claimFenceWrite(lsn logentry.LSN, ref string, old, next *keyspace.TenantFence) {
 	for j, op := range c.ops {
-		if c.fences.claimed[j] || c.marker[j] != 0 || op.Request.Tenant != ref || op.Outcome == history.Fail {
+		opTn, _ := op.Request.Tenant.Get()
+		if c.fences.claimed[j] || c.marker[j] != 0 || opTn != ref || op.Outcome == history.Fail {
 			continue
 		}
 		fr := c.fenceRequestOf(j)
@@ -485,14 +488,15 @@ func (c *TxChecker) checkFences() {
 	done := c.done()
 	for i, op := range c.ops {
 		req := op.Request
-		if op.Cut && req.Tenant != "" && req.FenceToken == "" && slices.ContainsFunc(c.fenceWindow(i, done, req.Tenant), func(f *keyspace.TenantFence) bool { return f != nil }) {
+		tn, hasTn := req.Tenant.Get()
+		if op.Cut && hasTn && !req.FenceToken.IsSome() && slices.ContainsFunc(c.fenceWindow(i, done, tn), func(f *keyspace.TenantFence) bool { return f != nil }) {
 			c.scenes[SceneFenceCutWhileFenced]++
 		}
 		switch {
 		case op.Outcome == history.Unknown || len(c.committed[i]) > 0 && !Replayed(op):
-		case req.Tenant != "":
+		case hasTn:
 			c.checkTenantFence(i, done)
-		case len(req.Steps) == 1 && strings.HasPrefix(req.Steps[0].SQL, "CROSS TENANT "):
+		case len(req.Steps()) == 1 && strings.HasPrefix(req.Steps()[0].SQL, "CROSS TENANT "):
 			c.checkCrossFence(i, done)
 		}
 	}
@@ -503,7 +507,7 @@ func (c *TxChecker) checkFences() {
 // TENANT_FENCED fails on one.
 func (c *TxChecker) checkTenantFence(i int, done []int) {
 	op := c.ops[i]
-	tn := op.Request.Tenant
+	tn, _ := op.Request.Tenant.Get()
 	fr := c.fenceRequestOf(i)
 	fences := c.fenceWindow(i, done, tn)
 	replayed := Replayed(op)
@@ -524,15 +528,16 @@ func (c *TxChecker) checkTenantFence(i int, done []int) {
 			c.add("TX-4", "operation %d of the tenant %q failed with TENANT_FENCED, whose fence_token %s, and the tenant has %s in its window, which does not refuse it", op.ID, tn, describeToken(fr), describeFences(fences))
 			return
 		}
+		txBody, isTx := op.Request.Transaction()
 		switch {
-		case op.Request.FenceRace != "":
+		case isTx && txBody.FenceRace.IsSome():
 			c.scenes[SceneFenceRaceAborted]++
 		case fr.kind != fenceNone:
 		case fr.token:
 			c.scenes[SceneFenceRefusedStaleToken]++
-		case op.Request.Method == history.MethodQuery:
+		case op.Request.Method() == history.MethodQuery:
 			c.scenes[SceneFenceRefusedQuery]++
-		case op.Request.Method == history.MethodTransaction:
+		case op.Request.Method() == history.MethodTransaction:
 			c.scenes[SceneFenceRefusedTransaction]++
 		default:
 			c.scenes[SceneFenceRefusedBatch]++
@@ -586,7 +591,7 @@ func describeFences(fs []*keyspace.TenantFence) string {
 // no committed entry, against the fences of the tenants of the history.
 func (c *TxChecker) checkCrossFence(i int, done []int) {
 	op := c.ops[i]
-	sql := op.Request.Steps[0].SQL
+	sql := op.Request.Steps()[0].SQL
 	// fencedThrough holds the tenants that have a fence at each LSN of the
 	// window of the read on their shard, and fencedIn those that have one at
 	// some LSN of it.
@@ -648,7 +653,7 @@ func readsSystemViews(sql string) bool {
 
 // isLoadTenant reports whether the tenant ref is a tenant of h_tenant, the
 // tenant type of apTable.
-func isLoadTenant(ref string) bool { return RefTypeName(ref) == sqlmodel.TenantTypeName }
+func isLoadTenant(ref string) bool { return workload.RefTypeName(ref) == sqlmodel.TenantTypeName }
 
 // checkExcludingRead checks the read FenceExcludingSQL of operation i: it
 // returns no row of the tenants of fencedThrough, and the rows of each
@@ -709,7 +714,7 @@ func (c *TxChecker) loadTenants() []string {
 		return c.fences.apTenants
 	}
 	set := map[string]bool{}
-	for _, v := range c.model.versions[ApTable] {
+	for _, v := range c.model.versions[workload.ApTable] {
 		if v.table == nil {
 			continue
 		}
@@ -730,13 +735,13 @@ func (c *TxChecker) loadTenants() []string {
 // as texts of rows, at some LSN from lower to upper.
 func (c *TxChecker) tenantIDsIn(ref string, lower, upper logentry.LSN, want []string) bool {
 	lsns := []logentry.LSN{lower}
-	for _, v := range c.model.versions[ApTable] {
+	for _, v := range c.model.versions[workload.ApTable] {
 		if v.lsn > lower && v.lsn <= upper {
 			lsns = append(lsns, v.lsn)
 		}
 	}
 	for _, lsn := range lsns {
-		v := c.model.version(ApTable, lsn)
+		v := c.model.version(workload.ApTable, lsn)
 		if v == nil || v.table == nil {
 			continue
 		}
@@ -815,10 +820,13 @@ func parseUUID(text string) ([16]byte, error) {
 func fenceTokenTexts(ops []history.Op) map[string]string {
 	out := map[string]string{}
 	for _, op := range ops {
-		if op.Request == nil || op.Request.FenceToken == "" {
+		if op.Request == nil {
 			continue
 		}
-		tok := op.Request.FenceToken
+		tok, ok := op.Request.FenceToken.Get()
+		if !ok {
+			continue
+		}
 		out[tok] = "a fence_token"
 		if _, body, ok := strings.Cut(tok, "osmia_fence_"); ok && body != "" {
 			out[body] = "the random part of a fence_token"

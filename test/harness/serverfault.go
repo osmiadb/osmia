@@ -17,6 +17,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -85,7 +86,7 @@ type serverRun struct {
 	// load, one worker sends them one after the other, and no worker of
 	// the Consumers runs. It gets the load and its planner, which gives
 	// the next markers. Tests set it to aim a run at one path.
-	script func(l txLoad, p *planner) []txOp
+	script func(l workload.TxLoad, p *workload.Planner) []workload.TxOp
 	// drive, when it is not nil, runs in the life with the load after the
 	// requests of script. Tests set it to take the deliveries of a
 	// Consumer, settle them, and move the clock of the server one step at a
@@ -93,7 +94,7 @@ type serverRun struct {
 	drive func(ctx context.Context, s scriptServer) error
 	// reads, when it is not nil, gives more requests that each life without
 	// load sends after the reads of every table of the load.
-	reads func() []txOp
+	reads func() []workload.TxOp
 	// restart, when it is not nil, runs at the start of each life without
 	// load that serves and expects no stop, before the reads of every table
 	// of the load. It gets the number of the life.
@@ -142,7 +143,7 @@ type serverLife struct {
 	// clock holds the jumps of the clock of the operating system, as the
 	// server of a life with load reads it. A jump runs after the event of
 	// the history with its number. They need the test-only build.
-	clock []check.ClockJump
+	clock []workload.ClockJump
 	// want is the event of the case where the server stops in this life,
 	// or "" when the life must end without a stop.
 	want string
@@ -245,9 +246,6 @@ const (
 	// fillerLimit is the most batches that a life sends. A fault that has
 	// not landed then is a defect in the plan of the fault.
 	fillerLimit = 4000
-	// fillerMarkers is the marker of the first batch. No batch of the load
-	// has a marker as high.
-	fillerMarkers = 1 << 40
 )
 
 // stopWait is the longest time for which a life waits for the stop of a
@@ -256,20 +254,14 @@ const (
 // it with SIGKILL.
 const stopWait = 2 * time.Second
 
-// fillerOp returns batch number i that a life sends after the workers: an
-// insert of its marker, and nothing else.
-func fillerOp(i int) txOp {
-	return txOp{method: history.MethodExecuteTx, steps: []history.Step{{SQL: "INSERT INTO " + check.MarkerTable + " (id) VALUES ($p1)", Params: []history.Value{history.Int64Value(fillerMarkers + int64(i))}}}}
-}
-
 // events returns the least number of the events of the history of the
 // setup and the workers of the load: a start and an end of each request. A
 // Transaction also has an event for each statement that it sends, which it
 // decides while it runs.
-func (l txLoad) events() int {
-	n := len(l.setup)
-	for _, w := range l.workers {
-		n += len(w.ops)
+func txLoadEvents(l workload.TxLoad) int {
+	n := len(l.Setup)
+	for _, w := range l.Workers {
+		n += len(w.Ops)
 	}
 	return 2 * n
 }
@@ -324,7 +316,7 @@ func runServerFault(ctx context.Context, root string, run serverRun) (*Result, i
 type serverLives struct {
 	run          serverRun
 	dir, dataDir string
-	plan         txLoad
+	plan         workload.TxLoad
 	rec          *recorder
 	// fillers is the number of the batches that the lives sent after the
 	// workers of the load.
@@ -356,10 +348,10 @@ type serverLives struct {
 
 // reads returns the reads of the life life after the load. After a kill, a
 // batch that makes the scheduled events whose time came visible ends them.
-func (l *serverLives) reads(life int) []txOp {
-	ops := l.plan.finalReads()
+func (l *serverLives) reads(life int) []workload.TxOp {
+	ops := l.plan.FinalReads()
 	if l.killed {
-		ops = append(ops, promoteOps(life, l.plan.tenants)...)
+		ops = append(ops, workload.PromoteOps(life, l.plan.Tenants)...)
 	}
 	if l.run.reads != nil {
 		ops = append(ops, l.run.reads()...)
@@ -370,26 +362,26 @@ func (l *serverLives) reads(life int) []txOp {
 // driver returns the worker of the requests of the setup, of the batches
 // after the workers, and of the reads of the last life: one more worker,
 // after the workers of the load.
-func (l *serverLives) driver() int { return len(l.plan.workers) }
+func (l *serverLives) driver() int { return len(l.plan.Workers) }
 
 // newServerLives returns the lives of run in the directory dir.
 func newServerLives(run serverRun, dir string) (*serverLives, error) {
-	plan := newTxLoad(run.seed)
+	plan := workload.NewTxLoad(uint64(run.seed))
 	if len(run.lives) > 0 && run.lives[0].compactLoad {
 		plan = newCrashTxLoad(run.seed)
 	}
 	if run.script != nil {
-		var p *planner
-		plan, p = newTxLoadWithPlanner(run.seed)
-		plan.workers = []txWorker{{entry: history.EntryGRPC, ops: run.script(plan, p)}}
+		var p *workload.Planner
+		plan, p = workload.NewTxLoadWithPlanner(uint64(run.seed))
+		plan.Workers = []workload.TxWorker{{Entry: history.EntryGRPC, Ops: run.script(plan, p)}}
 	}
 	l := &serverLives{
 		run: run, dir: dir, dataDir: filepath.Join(dir, "data"), plan: plan, rec: &recorder{},
-		long:   testport.Enabled && run.seed.Rand(streamLongBatches).IntN(longBatchesOneIn) == 0,
+		long:   testport.Enabled && run.seed.Rand(workload.StreamLongBatches).IntN(longBatchesOneIn) == 0,
 		scenes: check.Scenes{},
 	}
 	if run.waits {
-		l.plan = l.plan.withAged()
+		l.plan = l.plan.WithAged()
 	}
 	if err := os.MkdirAll(filepath.Join(dir, removedWALDir), 0o755); err != nil {
 		return nil, fmt.Errorf("make the directory of the removed WAL segments: %w", err)
@@ -417,7 +409,7 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 		// run, and that SIGTERM stopped it.
 		clean bool
 		// ends is what the lives did that the checks of the run need.
-		ends check.LifeEnds
+		ends workload.LifeEnds
 	)
 	for i, life := range run.lives {
 		if life.flip != nil {
@@ -660,8 +652,8 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 			// The trigger writes the marker table, so the life does not read
 			// it: the check of the changed file compares the reads of the
 			// life with those of the life before it.
-			loadErr = sendAll(ctx, p.addr, history.EntryHTTPJSON, i, l.driver(), []txOp{cpartTrigger(i)}, l.rec)
-			reads = slices.DeleteFunc(reads, func(op txOp) bool { return op.steps[0].SQL == selectAll(check.MarkerTable).SQL })
+			loadErr = sendAll(ctx, p.addr, history.EntryHTTPJSON, i, l.driver(), []workload.TxOp{cpartTrigger(i)}, l.rec)
+			reads = slices.DeleteFunc(reads, func(op workload.TxOp) bool { return op.Steps[0].SQL == workload.SelectAll(workload.MarkerTable).SQL })
 			if loadErr == nil && p.waitExit(cpartStopWait) {
 				reads = nil
 			}
@@ -882,7 +874,7 @@ func (l *serverLives) load(ctx context.Context, p *serverProcess, life serverLif
 		}()
 	}
 	setupBefore := len(l.rec.history())
-	if err := sendAll(ctx, p.addr, history.EntryGRPC, 0, l.driver(), l.plan.setup, l.rec); err != nil {
+	if err := sendAll(ctx, p.addr, history.EntryGRPC, 0, l.driver(), l.plan.Setup, l.rec); err != nil {
 		return 0, err
 	}
 	// The fault of the life can land during the setup. A jump of the clock
@@ -891,17 +883,24 @@ func (l *serverLives) load(ctx context.Context, p *serverProcess, life serverLif
 	stops := fault || len(life.clock) > 0
 	if len(l.run.defects) == 0 {
 		for _, ev := range l.rec.history()[setupBefore:] {
-			if ev.Type != history.TypeInvoke && ev.Type != history.TypeStep && ev.Type != string(history.OK) && (!stops || !p.waitExit(stopWait)) {
-				return 0, fmt.Errorf("the setup of the load did not succeed: %s", ev.Error)
+			if ev.Type() != history.TypeInvoke && ev.Type() != history.TypeStep && ev.Type() != string(history.OK) && (!stops || !p.waitExit(stopWait)) {
+				errMsg := ev.Match(history.EventKindCases[string]{
+					InvokeEntry:   func(history.InvokeEntryEvent) string { return "" },
+					InvokeRequest: func(history.InvokeRequestEvent) string { return "" },
+					Step:          func(history.StepEvent) string { return "" },
+					EndEntry:      func(k history.EndEntryEvent) string { return valOrZero(k.Error) },
+					EndRequest:    func(k history.EndRequestEvent) string { return valOrZero(k.Error) },
+				})
+				return 0, fmt.Errorf("the setup of the load did not succeed: %s", errMsg)
 			}
 		}
 	}
 	if l.exited(p) {
 		return 0, nil
 	}
-	workers := l.plan.workers
-	if life.cut != cutNone {
-		workers = l.plan.withCuts(l.run.seed, life.cut)
+	workers := l.plan.Workers
+	if life.cut != workload.CutNone {
+		workers = l.plan.WithCuts(uint64(l.run.seed), life.cut)
 	}
 	if life.compactLoad || l.run.script != nil {
 		if err := runTxWorkers(ctx, p.addr, 0, workers, l.rec); err != nil {
@@ -922,19 +921,19 @@ func (l *serverLives) load(ctx context.Context, p *serverProcess, life serverLif
 			return 0, err
 		}
 	}
-	if life.cut != cutNone && !cutLanded(l.rec.history(), life.cut) {
-		if err := sendAll(ctx, p.addr, history.EntryGRPC, 0, l.driver(), []txOp{cutFiller(l.fillers, life.cut)}, l.rec); err != nil {
+	if life.cut != workload.CutNone && !cutLanded(l.rec.history(), life.cut) {
+		if err := sendAll(ctx, p.addr, history.EntryGRPC, 0, l.driver(), []workload.TxOp{cutFiller(l.fillers, life.cut)}, l.rec); err != nil {
 			return 0, err
 		}
 		l.fillers++
 	}
 	if life.streamSeed && !l.exited(p) {
-		if err := sendAll(ctx, p.addr, history.EntryGRPC, 0, l.driver(), []txOp{streamSeedOp()}, l.rec); err != nil {
+		if err := sendAll(ctx, p.addr, history.EntryGRPC, 0, l.driver(), []workload.TxOp{streamSeedOp()}, l.rec); err != nil {
 			return 0, err
 		}
 	}
 	if life.compactStream && !l.exited(p) {
-		if err := sendAll(ctx, p.addr, history.EntryGRPC, 0, l.driver(), []txOp{streamCompactTruncateOp()}, l.rec); err != nil {
+		if err := sendAll(ctx, p.addr, history.EntryGRPC, 0, l.driver(), []workload.TxOp{streamCompactTruncateOp()}, l.rec); err != nil {
 			return 0, err
 		}
 		stuck, err := driveCompactStreamConsumer(ctx, p.addr, 0, l.driver()+1, l.rec)
@@ -947,12 +946,12 @@ func (l *serverLives) load(ctx context.Context, p *serverProcess, life serverLif
 			// server lose the events of the Consumer, and the checks of the
 			// run report what the defect broke.
 			if len(l.run.defects) == 0 {
-				return 0, fmt.Errorf("the Consumer %s has no event to deliver before %d ACKs succeeded, so no segment of the Stream %s becomes compactable, and the fault of the life cannot land", check.CwWorkName, compactAcks, check.CwWorkStream)
+				return 0, fmt.Errorf("the Consumer %s has no event to deliver before %d ACKs succeeded, so no segment of the Stream %s becomes compactable, and the fault of the life cannot land", workload.CwWorkName, compactAcks, workload.CwWorkStream)
 			}
 			fault = false
 		}
 		if !l.exited(p) {
-			if err := sendAll(ctx, p.addr, history.EntryGRPC, 0, l.driver(), []txOp{streamCompactCheckpointOp(0)}, l.rec); err != nil {
+			if err := sendAll(ctx, p.addr, history.EntryGRPC, 0, l.driver(), []workload.TxOp{streamCompactCheckpointOp(0)}, l.rec); err != nil {
 				return 0, err
 			}
 		}
@@ -1007,26 +1006,26 @@ func (l *serverLives) fill(ctx context.Context, p *serverProcess, life serverLif
 // fillerOpFor returns a targeted filler batch for store-specific disk faults
 // so stream writes and compactions always land quickly without hitting
 // fillerLimit.
-func (l *serverLives) fillerOpFor(life serverLife, i int) txOp {
+func (l *serverLives) fillerOpFor(life serverLife, i int) workload.TxOp {
 	for _, f := range life.disk {
 		if f.Step == StepStreamCompact {
 			return streamCompactCheckpointOp(i + 1)
 		}
 		if f.Step == "" && f.File == ".seg" {
-			m := fillerMarkers + int64(i)
-			return txOp{
-				method: history.MethodExecuteTx,
-				steps: []history.Step{
+			m := workload.FillerMarkers + int64(i)
+			return workload.TxOp{
+				Method: history.MethodExecuteTx,
+				Steps: []history.Step{
 					{
-						SQL:    "EMIT INTO " + check.GlobalKeepStream + " (type, payload) VALUES ($p1, $p2)",
-						Params: []history.Value{history.StringValue(eventTypes[0]), history.BytesValue([]byte(check.EventTag(m, 0) + strings.Repeat("s", 1600)))},
+						SQL:    "EMIT INTO " + workload.GlobalKeepStream + " (type, payload) VALUES ($p1, $p2)",
+						Params: []history.Value{history.StringValue(workload.EventTypes[0]), history.BytesValue([]byte(workload.EventTag(m, 0) + strings.Repeat("s", 1600)))},
 					},
-					check.MarkerStep(m),
+					workload.MarkerStep(m),
 				},
 			}
 		}
 	}
-	return fillerOp(i)
+	return workload.FillerOp(i)
 }
 
 // exited reports whether the life sees that the server process p exited.
@@ -1063,12 +1062,12 @@ const maxForwardJump = vfs.StallLimit / 2
 // the load plan with the seed s: 2 to 6 jumps, after events of the history
 // of the setup and the workers. One jump is forward, and the others go
 // back. A jump back is at least one second.
-func serverClockPlan(s Seed, plan txLoad) []check.ClockJump {
+func serverClockPlan(s Seed, plan workload.TxLoad) []workload.ClockJump {
 	r := s.Rand(StreamFaults)
 	n := 2 + r.IntN(5)
-	events := plan.events()
+	events := txLoadEvents(plan)
 	forward := r.IntN(n)
-	jumps := make([]check.ClockJump, n)
+	jumps := make([]workload.ClockJump, n)
 	for i := range jumps {
 		jumps[i].At = 1 + r.IntN(events-1)
 		if i == forward {
@@ -1087,7 +1086,7 @@ func serverClockPlan(s Seed, plan txLoad) []check.ClockJump {
 type serverClock struct {
 	control *control
 	// jumps are the jumps that are not made yet, in order.
-	jumps []check.ClockJump
+	jumps []workload.ClockJump
 	// now is the time of the clock after the last jump, or zero before the
 	// first. Before the first jump, the clock of the server is the clock of
 	// the operating system. high is the latest time of the clock so far, from
@@ -1154,14 +1153,14 @@ func (c *serverClock) forward(d time.Duration) {
 // clockScenes returns the scenes of the jumps of the clock made: a jump
 // back after which a request starts, so that the leader reads the clock
 // again, and the reading is before the reading before it.
-func clockScenes(made []check.ClockJump, h []history.Event) check.Scenes {
+func clockScenes(made []workload.ClockJump, h []history.Event) check.Scenes {
 	s := check.Scenes{}
 	for _, j := range made {
 		if j.By >= 0 {
 			continue
 		}
 		for _, ev := range h[min(j.At, len(h)):] {
-			if ev.Type == history.TypeInvoke {
+			if ev.Type() == history.TypeInvoke {
 				s[check.SceneClockBack]++
 				break
 			}
@@ -1204,7 +1203,7 @@ func planServerKill(s Seed, kind int) []serverLife {
 		// also removes the WAL segments that it holds.
 		k.Checkpoint = 5 + r.IntN(20)
 	default:
-		k.Events = 1 + r.IntN(newTxLoad(s).events())
+		k.Events = 1 + r.IntN(txLoadEvents(workload.NewTxLoad(uint64(s))))
 	}
 	return []serverLife{{load: true, small: true, kill: k}, {small: true}}
 }
@@ -1263,7 +1262,7 @@ func planServerFlip(s Seed, last bool) []serverLife {
 	r := s.Rand(StreamFaults)
 	corrupted := events.DataCorrupted(dberr.Msg{}).Event()
 	return []serverLife{
-		{load: true, kill: &serverKill{Events: newTxLoad(s).events()}},
+		{load: true, kill: &serverKill{Events: txLoadEvents(workload.NewTxLoad(uint64(s)))}},
 		{flip: &Flip{Last: last, Seed: r.Uint64()}, want: corrupted},
 		{want: corrupted, restore: true},
 		{},
@@ -1320,7 +1319,7 @@ func planServerCut(kind int) []serverLife {
 // advance, where it would look stalled. So it has the release thresholds.
 func planServerClock(s Seed) []serverLife {
 	return []serverLife{
-		{load: true, small: true, clock: serverClockPlan(s, newTxLoad(s))},
+		{load: true, small: true, clock: serverClockPlan(s, workload.NewTxLoad(uint64(s)))},
 		{holdSteps: true, sqlCLIPagination: true, sqlCLIClockAdvance: true, dlqCLI: true, sqlSkipCLI: true},
 	}
 }
@@ -1339,11 +1338,11 @@ const cpartStopWait = 2 * time.Second
 // an UPDATE of a quarter of the rows of clGlob that changes no value, which
 // marks them, so that the shard rewrites their file. Its marker is below
 // the markers of fillerOp, and above those of the load.
-func cpartTrigger(life int) txOp {
-	m := fillerMarkers - 1 - int64(life)
-	return txOp{method: history.MethodExecuteTx, steps: []history.Step{
-		{SQL: "UPDATE " + clGlob + " SET n = n WHERE id % 4 = 0"},
-		check.MarkerStep(m),
+func cpartTrigger(life int) workload.TxOp {
+	m := workload.FillerMarkers - 1 - int64(life)
+	return workload.TxOp{Method: history.MethodExecuteTx, Steps: []history.Step{
+		{SQL: "UPDATE " + workload.CLGlob + " SET n = n WHERE id % 4 = 0"},
+		workload.MarkerStep(m),
 	}}
 }
 

@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
 
@@ -31,11 +32,19 @@ func invoke(t *testing.T, index, op, worker int, e logentry.Entry) history.Event
 			t.Fatalf("mutation of the type %T", eff)
 		}
 	}
-	return history.Event{Index: index, Op: op, Worker: worker, Type: "invoke", Entry: &history.EntryRecord{LeaderTime: e.LeaderTime, Effects: mutations}}
+	return history.Event{Index: index, Op: op, Worker: worker, Kind: history.InvokeEntryEvent{Entry: history.EntryRecord{LeaderTime: e.LeaderTime, Effects: mutations}}}
 }
 
 func end(index, op, worker int, o history.Outcome, lsn logentry.LSN, err string) history.Event {
-	return history.Event{Index: index, Op: op, Worker: worker, Type: string(o), LSN: lsn, Error: err}
+	var lsnOpt opt.Val[logentry.LSN]
+	if lsn != 0 {
+		lsnOpt = opt.Some(lsn)
+	}
+	var errOpt opt.Val[string]
+	if err != "" {
+		errOpt = opt.Some(err)
+	}
+	return history.Event{Index: index, Op: op, Worker: worker, Kind: history.EndEntryEvent{Outcome: o, LSN: lsnOpt, Error: errOpt}}
 }
 
 // sampleHistory has two workers whose operations overlap, and an operation
@@ -85,15 +94,15 @@ func TestOpsRefusesAHistoryThatTheHarnessDoesNotRecord(t *testing.T) {
 	}{
 		{"an index out of order", []history.Event{invoke(t, 1, 0, 0, entryA)}},
 		{"an operation that starts out of order", []history.Event{invoke(t, 0, 1, 0, entryA)}},
-		{"a start without an entry", []history.Event{{Index: 0, Op: 0, Type: "invoke"}}},
+		{"a start without an entry", []history.Event{{Index: 0, Op: 0}}},
 		{"an end without a start", []history.Event{end(0, 0, 0, history.OK, 1, "")}},
 		{"an operation that ends twice", append(h[:4:4], end(4, 0, 0, history.OK, 1, ""))},
 		{"an end by another worker", []history.Event{invoke(t, 0, 0, 0, entryA), end(1, 0, 1, history.OK, 1, "")}},
-		{"an unknown type", []history.Event{invoke(t, 0, 0, 0, entryA), {Index: 1, Op: 0, Type: "done"}}},
-		{"a mutation with two members", []history.Event{{Index: 0, Op: 0, Type: "invoke", Entry: &history.EntryRecord{
+		{"an unknown type", []history.Event{invoke(t, 0, 0, 0, entryA), {Index: 1, Op: 0, Kind: history.EndEntryEvent{Outcome: "done"}}}},
+		{"a mutation with two members", []history.Event{{Index: 0, Op: 0, Kind: history.InvokeEntryEvent{Entry: history.EntryRecord{
 			LeaderTime: at(0),
 			Effects:    []history.EffectRecord{{Put: &history.PutRecord{Key: "k"}, Delete: &history.DeleteRecord{Key: "k"}}},
-		}}}},
+		}}}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := history.Ops(tc.history); err == nil {
@@ -110,12 +119,12 @@ func transactionHistory() []history.Event {
 	insert := history.Step{SQL: "INSERT INTO marker (id) VALUES ($p1)", Params: []history.Value{history.Int64Value(7)}}
 	result := history.StepResult{Columns: []history.Column{{Name: "k", Type: "INT64"}}, Rows: [][]history.Value{{history.Int64Value(1)}}}
 	return []history.Event{
-		{Index: 0, Op: 0, Worker: 0, Type: "invoke", Request: &history.Request{Method: history.MethodTransaction, EntryPoint: history.EntryGRPC, Tenant: "a"}},
-		{Index: 1, Op: 0, Worker: 0, Type: "step", Step: &read},
-		{Index: 2, Op: 1, Worker: 1, Type: "invoke", Request: &history.Request{Method: history.MethodExecuteTx, EntryPoint: history.EntryGRPC, Steps: []history.Step{read}}},
-		{Index: 3, Op: 0, Worker: 0, Type: "step", Step: &insert},
-		{Index: 4, Op: 0, Worker: 0, Type: "ok", Response: &history.Response{Results: []history.StepResult{result, {Count: 1}}}, Finish: history.FinishCommit},
-		{Index: 5, Op: 1, Worker: 1, Type: "fail", Reason: "TX_CONFLICT"},
+		{Index: 0, Op: 0, Worker: 0, Kind: history.InvokeRequestEvent{Request: history.Request{EntryPoint: history.EntryGRPC, Tenant: opt.Some("a"), Body: history.TransactionRequest{}}}},
+		{Index: 1, Op: 0, Worker: 0, Kind: history.StepEvent{Step: read}},
+		{Index: 2, Op: 1, Worker: 1, Kind: history.InvokeRequestEvent{Request: history.Request{EntryPoint: history.EntryGRPC, Body: history.ExecuteTxRequest{Steps: []history.Step{read}}}}},
+		{Index: 3, Op: 0, Worker: 0, Kind: history.StepEvent{Step: insert}},
+		{Index: 4, Op: 0, Worker: 0, Kind: history.EndRequestEvent{Outcome: history.OK, Response: opt.Some(history.Response{Results: []history.StepResult{result, {Count: 1}}}), Finish: opt.Some(history.FinishCommit)}},
+		{Index: 5, Op: 1, Worker: 1, Kind: history.EndRequestEvent{Outcome: history.Fail, Reason: opt.Some("TX_CONFLICT")}},
 	}
 }
 
@@ -128,33 +137,63 @@ func TestOpsPutsTheStatementsOfATransactionInItsRequest(t *testing.T) {
 		t.Fatalf("Ops: %v", err)
 	}
 	tx := ops[0]
-	want := []history.Step{*h[1].Step, *h[3].Step}
-	if !reflect.DeepEqual(tx.Request.Steps, want) || tx.Request.Tenant != "a" {
+	var step1, step3 history.Step
+	h[1].Match(history.EventKindCases[struct{}]{
+		InvokeEntry:   func(history.InvokeEntryEvent) struct{} { return struct{}{} },
+		InvokeRequest: func(history.InvokeRequestEvent) struct{} { return struct{}{} },
+		Step:          func(k history.StepEvent) struct{} { step1 = k.Step; return struct{}{} },
+		EndEntry:      func(history.EndEntryEvent) struct{} { return struct{}{} },
+		EndRequest:    func(history.EndRequestEvent) struct{} { return struct{}{} },
+	})
+	h[3].Match(history.EventKindCases[struct{}]{
+		InvokeEntry:   func(history.InvokeEntryEvent) struct{} { return struct{}{} },
+		InvokeRequest: func(history.InvokeRequestEvent) struct{} { return struct{}{} },
+		Step:          func(k history.StepEvent) struct{} { step3 = k.Step; return struct{}{} },
+		EndEntry:      func(history.EndEntryEvent) struct{} { return struct{}{} },
+		EndRequest:    func(history.EndRequestEvent) struct{} { return struct{}{} },
+	})
+	want := []history.Step{step1, step3}
+	if !reflect.DeepEqual(tx.Request.Steps(), want) || tx.Request.Tenant != opt.Some("a") {
 		t.Errorf("the Transaction has the request %+v, want the tenant a and the statements %+v", tx.Request, want)
 	}
 	if tx.Outcome != history.OK || tx.Finish != history.FinishCommit || tx.Cut || len(tx.Response.Results) != 2 {
 		t.Errorf("the Transaction ended as %+v, want OK after CommitTx with 2 results", tx)
 	}
-	if len(h[0].Request.Steps) != 0 {
-		t.Errorf("Ops changed the start of the Transaction in the history to %+v", h[0].Request)
+	var startReq history.Request
+	h[0].Match(history.EventKindCases[struct{}]{
+		InvokeEntry:   func(history.InvokeEntryEvent) struct{} { return struct{}{} },
+		InvokeRequest: func(k history.InvokeRequestEvent) struct{} { startReq = k.Request; return struct{}{} },
+		Step:          func(history.StepEvent) struct{} { return struct{}{} },
+		EndEntry:      func(history.EndEntryEvent) struct{} { return struct{}{} },
+		EndRequest:    func(history.EndRequestEvent) struct{} { return struct{}{} },
+	})
+	if len(startReq.Steps()) != 0 {
+		t.Errorf("Ops changed the start of the Transaction in the history to %+v", startReq)
 	}
-	if ops[1].Outcome != history.Fail || len(ops[1].Request.Steps) != 1 {
+	if ops[1].Outcome != history.Fail || len(ops[1].Request.Steps()) != 1 {
 		t.Errorf("the batch is %+v, want a failure with its one statement", ops[1])
 	}
 }
 
 func TestOpsRefusesAStatementOutsideATransaction(t *testing.T) {
 	h := transactionHistory()
-	step := *h[1].Step
+	var step history.Step
+	h[1].Match(history.EventKindCases[struct{}]{
+		InvokeEntry:   func(history.InvokeEntryEvent) struct{} { return struct{}{} },
+		InvokeRequest: func(history.InvokeRequestEvent) struct{} { return struct{}{} },
+		Step:          func(k history.StepEvent) struct{} { step = k.Step; return struct{}{} },
+		EndEntry:      func(history.EndEntryEvent) struct{} { return struct{}{} },
+		EndRequest:    func(history.EndRequestEvent) struct{} { return struct{}{} },
+	})
 	for _, tc := range []struct {
 		name    string
 		history []history.Event
 	}{
-		{"a statement of a batch", append(h[:3:3], history.Event{Index: 3, Op: 1, Worker: 1, Type: "step", Step: &step})},
-		{"a statement after the end", append(h[:5:5], history.Event{Index: 5, Op: 0, Worker: 0, Type: "step", Step: &step})},
-		{"a statement before the start", []history.Event{{Index: 0, Op: 0, Type: "step", Step: &step}}},
-		{"a statement of another worker", append(h[:1:1], history.Event{Index: 1, Op: 0, Worker: 1, Type: "step", Step: &step})},
-		{"an event of a statement without one", append(h[:1:1], history.Event{Index: 1, Op: 0, Worker: 0, Type: "step"})},
+		{"a statement of a batch", append(h[:3:3], history.Event{Index: 3, Op: 1, Worker: 1, Kind: history.StepEvent{Step: step}})},
+		{"a statement after the end", append(h[:5:5], history.Event{Index: 5, Op: 0, Worker: 0, Kind: history.StepEvent{Step: step}})},
+		{"a statement before the start", []history.Event{{Index: 0, Op: 0, Kind: history.StepEvent{Step: step}}}},
+		{"a statement of another worker", append(h[:1:1], history.Event{Index: 1, Op: 0, Worker: 1, Kind: history.StepEvent{Step: step}})},
+		{"an event of a statement without one", append(h[:1:1], history.Event{Index: 1, Op: 0, Worker: 0})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := history.Ops(tc.history); err == nil {

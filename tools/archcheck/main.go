@@ -89,13 +89,17 @@
 // archcheck also scans Go comments under cmd/, internal/, tools/, and test/
 // (skipping testdata directories) and rejects any line or block comment that
 // starts immediately with exhaustive:ignore, nolint, or archcheck (with no
-// space after the comment opener).
+// space after the comment opener), as well as any line comment whose text
+// after trimming leading '/', ' ', and '\t' starts with nolint followed by the
+// end of the comment, ':', ' ', or '\t'.
 //
 // The tests of archcheck also report each rule that the repository does not
 // use, such as an entry of MayUse that no import of the code needs. They also
-// prove statically with reaches that no component permitted for
+// prove statically that no component or test-only helper permitted for
 // test/harness/check, test/harness/sqlmodel, or test/harness/workload equals
-// or transitively reaches a forbidden live-server component through MayUse.
+// or transitively reaches a forbidden live-server component (or a sub-package
+// under it, other than passive sub-packages of queryprocessor) through MayUse,
+// or through a helper parent's MayTestUse.
 // They also check that the sorted, deduplicated union of external MayUse
 // entries across internal/node and internal/node/internal/...
 // (effectiveExternalMayUse) stays inside an explicit envelope, so neither
@@ -1594,18 +1598,39 @@ var (
 	}
 )
 
-// matchedBannedDirective returns the banned directive prefix when text starts
-// with a line or block comment opener immediately followed by a name in
-// bannedDirectiveNames.
+// isNolintLineDirective reports whether rest (the text after "//") starts with
+// optional '/', ' ', or '\t' followed by "nolint" and then end-of-comment, ':',
+// ' ', or '\t', mirroring golangci-lint's directive matching.
+func isNolintLineDirective(rest string) bool {
+	after, ok := strings.CutPrefix(strings.TrimLeft(rest, "/ \t"), "nolint")
+	if !ok {
+		return false
+	}
+	return after == "" || after[0] == ':' || after[0] == ' ' || after[0] == '\t'
+}
+
+// matchedBannedDirective returns the banned directive prefix when text is a
+// banned directive comment. Line comments match nolint after trimming leading
+// '/', ' ', and '\t' when followed by end-of-comment, ':', ' ', or '\t'.
+// Other line and block comments match only when the comment opener is
+// immediately followed by a name in bannedDirectiveNames.
 func matchedBannedDirective(text string) (string, bool) {
-	for _, mark := range []string{"//", "/*"} {
-		rest, ok := strings.CutPrefix(text, mark)
-		if !ok {
-			continue
+	if rest, ok := strings.CutPrefix(text, "//"); ok {
+		if isNolintLineDirective(rest) {
+			// Split the marker so this file stays clean under directive greps.
+			return "/" + "/nolint", true
 		}
 		for _, name := range bannedDirectiveNames {
 			if strings.HasPrefix(rest, name) {
-				return mark + name, true
+				return "//" + name, true
+			}
+		}
+		return "", false
+	}
+	if rest, ok := strings.CutPrefix(text, "/*"); ok {
+		for _, name := range bannedDirectiveNames {
+			if strings.HasPrefix(rest, name) {
+				return "/*" + name, true
 			}
 		}
 	}

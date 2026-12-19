@@ -224,9 +224,11 @@ linters:
         linters:
           - errorlint
         text: type switch on error will fail on wrapped errors
+        source: 'switch u := e\.\(type\)'
       # net/http ends a request quietly only for http.ErrAbortHandler itself,
       # and not for an error that wraps it.
       - path: ^internal/server/errors\.go$
         linters:
           - errorlint
         text: comparing with == will fail on wrapped errors
+        source: 'r == http\.ErrAbortHandler'

@@ -13,6 +13,4 @@ import (
 
 func rewrittenRows(*shardUnit, []logentry.Mutation) ([]logentry.Mutation, error) { return nil, nil }
 
-func reverseBatch(*outboxBatch) {}
-
 func sealDefects(fill statemachine.RowFill) statemachine.RowFill { return fill }

@@ -1536,5 +1536,5 @@ func signal(c chan struct{}) {
 // and for it can go again, so it wakes their delivery.
 func (n *Node) onShardTenantUnfenced(_ *shardUnit, _ keyspace.Tenant) {
 	n.transitions.wake()
-	n.outbox.wakeRetry()
+	n.outbox.WakeRetry()
 }

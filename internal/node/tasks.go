@@ -34,7 +34,7 @@ import (
 //     .cpart files of one table of one shard each, as columnar.go says.
 //   - The delivery of the outboxes of EMIT ASYNC INTO (Autonomous) sends one
 //     group of events each, and their upkeep (Maintenance) retires the
-//     records of one ack or sweeps one shard each, as outbox.go says.
+//     records of one ack or sweeps one shard each, as package outbox says.
 //
 // startNode registers the checkpoint by time, Lead the tasks that need the
 // leader and a stage for each shard that watches its leadership, and the

@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/outbox"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -425,8 +426,8 @@ func (n *Node) transition(ctx context.Context, sh *shardUnit, catalogVersion log
 	case commitrequest.Committed:
 		if ans.LSN != 0 {
 			adj.Release(ans.Ticket)
-			if room, ok := outboxRoomOf(sh, op); ok {
-				n.outbox.wakeRoom(room)
+			if room, ok := outbox.RoomOf(sh.id, op); ok {
+				n.outbox.WakeRoom(room)
 			}
 			return nil
 		}
@@ -534,7 +535,7 @@ func (n *Node) AdvanceTransitions(_ context.Context, _ time.Time) error {
 	n.transitions.wake()
 	n.retirement.wake()
 	n.columnar.task.Wake()
-	n.outbox.wakeRetry()
+	n.outbox.WakeRetry()
 	n.o.Executor.RunUntilQuiet()
 	return nil
 }
@@ -558,7 +559,7 @@ func (n *Node) wakeTransitions(sh *shardUnit) {
 // rest to the pass of the transitions, and TRUNCATE STREAM and PURGE TENANT
 // leave positions to the pass of the retirement. An EMIT ASYNC INTO leaves
 // events to the delivery of the outbox of sh, and an operation that
-// outboxRoomOf names can leave room in a target that events of other
+// outbox.RoomOf names can leave room in a target that events of other
 // outboxes wait for. It does not wait.
 func (n *Node) wakeForWork(sh *shardUnit, req commitrequest.Request, ans commitrequest.Answer, err error) {
 	if err != nil || ans.Kind != commitrequest.Committed {
@@ -568,43 +569,19 @@ func (n *Node) wakeForWork(sh *shardUnit, req commitrequest.Request, ans commitr
 		n.transitions.wake()
 	}
 	for _, op := range req.StreamOps {
-		if room, ok := outboxRoomOf(sh, op); ok {
-			n.outbox.wakeRoom(room)
+		if room, ok := outbox.RoomOf(sh.id, op); ok {
+			n.outbox.WakeRoom(room)
 		}
 		switch op.(type) {
 		case commitrequest.ConsumerSeek:
 			n.transitions.wake()
 		case commitrequest.StreamTruncate, commitrequest.StreamPurgeTenant, commitrequest.TenantPurge:
 			n.retirement.wake()
-			n.outbox.wakeUpkeep()
+			n.outbox.WakeUpkeep()
 		case commitrequest.OutboxEmit:
-			n.outbox.wakeEmit(sh)
+			n.outbox.WakeEmit(sh.id)
 		}
 	}
-}
-
-// outboxRoomOf returns the room that the operation op, which an entry of sh
-// holds, can leave for the events of EMIT ASYNC INTO: a settlement of an
-// event of a Queue and a TRUNCATE or a PURGE TENANT of a Stream or a Queue,
-// in the target for the tenant of the operation, and an expiry of the
-// events of a Stream, in the Stream for each receiver of sh. ok is false
-// for any other operation, such as a settlement of an event of a Stream,
-// whose events stay after their Consumers settle them.
-func outboxRoomOf(sh *shardUnit, op commitrequest.StreamOp) (room outboxRoom, ok bool) {
-	switch op := op.(type) {
-	case commitrequest.ConsumerSettle:
-		if op.Consumer != op.Stream {
-			return outboxRoom{}, false
-		}
-		return outboxRoom{shard: sh.id, target: op.Stream, tenant: op.Tenant}, true
-	case commitrequest.StreamTruncate:
-		return outboxRoom{shard: sh.id, target: op.Stream, tenant: op.Tenant}, true
-	case commitrequest.StreamPurgeTenant:
-		return outboxRoom{shard: sh.id, target: op.Stream, tenant: keyspace.ForTenant(op.TenantTypeID, op.Tenant)}, true
-	case commitrequest.StreamExpire:
-		return outboxRoom{shard: sh.id, target: op.Stream, anyTenant: true}, true
-	}
-	return outboxRoom{}, false
 }
 
 // retire commits the StreamDelete d of the dead positions of a stream on sh,

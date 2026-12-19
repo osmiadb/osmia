@@ -66,11 +66,11 @@ func (e *outboxDropEnv) tenant(t *testing.T, id string) keyspace.Tenant {
 // shardOf returns the Data Shard of the tenant id of tk_string.
 func (e *outboxDropEnv) shardOf(t *testing.T, id string) *shardUnit {
 	t.Helper()
-	sh, err := e.n.outboxShard(e.tenant(t, id))
+	sid, err := (outboxPlacement{n: e.n}).ShardForTenant(e.n.router.currentMap(), e.tenant(t, id))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return sh
+	return e.n.router.byID[sid].unit
 }
 
 // emit sends the statements sql from the tenant from of tk_string, or from
@@ -514,7 +514,7 @@ func TestOutboxDropWaitsForTheSendsInFlight(t *testing.T) {
 		e := newOutboxDropEnv(t, streamNode(t, clock.NewVirtual(clock.Real{}), nil))
 		e.emit(t, "a", "EMIT ASYNC INTO ev (ws, n) VALUES ('x', 1), ('y', 2)")
 		x, y, a, ev := e.tenant(t, "x"), e.tenant(t, "y"), e.tenant(t, "a"), e.targetID(t, "ev")
-		other, ok := e.n.outboxGate.begin(outboxkey.OutboxGroup{Src: e.tenant(t, "b"), Dst: y, Target: ids.ObjectID(ev)})
+		other, ok := e.n.outboxGate.Begin(outboxkey.OutboxGroup{Src: e.tenant(t, "b"), Dst: y, Target: ids.ObjectID(ev)})
 		if !ok {
 			t.Fatal("a send of another party did not begin")
 		}
@@ -526,7 +526,7 @@ func TestOutboxDropWaitsForTheSendsInFlight(t *testing.T) {
 			{"DROP OUTBOX TO TENANT tk_string 'x'", outboxkey.OutboxGroup{Src: keyspace.NoTenant(), Dst: x, Target: ids.ObjectID(ev)}},
 			{"DROP OUTBOX FROM TENANT tk_string 'a'", outboxkey.OutboxGroup{Src: a, Dst: keyspace.NoTenant(), Target: ids.ObjectID(ev)}},
 		} {
-			end, ok := e.n.outboxGate.begin(c.send)
+			end, ok := e.n.outboxGate.Begin(c.send)
 			if !ok {
 				t.Fatalf("the send %+v did not begin", c.send)
 			}
@@ -771,12 +771,12 @@ func TestOutboxDropOfUnknownResultInvalidatesTheGroupsOfTheSenders(t *testing.T)
 				fsys.onSync.Store(&hold)
 			}
 		})
-		gen := e.n.outboxGate.generation()
+		gen := e.n.outboxGate.Generation()
 		_, err := e.n.router.DropOutbox(ctx, queryprocessor.OutboxDrop{Tenant: keyspace.NoTenant()})
 		fsys.onSync.Store(nil)
 		close(release)
 		wantDropReason(t, "DROP OUTBOX whose request is of unknown result", err, reasons.CommitResultUnknown)
-		if e.n.outboxGate.generation() == gen {
+		if e.n.outboxGate.Generation() == gen {
 			t.Error("DROP OUTBOX of unknown result left the groups of the senders valid")
 		}
 	})

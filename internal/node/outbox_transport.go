@@ -5,58 +5,119 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/outbox"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
-// outboxTransport carries the requests of a sender of the events of EMIT
-// ASYNC INTO to the shard of their receiver: the store of a group of
-// events, and the retirement of the records of the stored events. The
-// sender knows the receiver alone, and not its shard.
-type outboxTransport interface {
-	// deliver stores the events of s on the shard of their receiver. The
-	// receipt is dropped when the catalog of that shard, at the catalog
-	// version of the events or later, has no target of s. An error of the
-	// DB says why the events wait.
-	deliver(ctx context.Context, s outboxSend) (outboxReceipt, error)
-	// retire moves the records of the stored events ids of the receiver
-	// dst to the records of their hour of retirement, at a commit time at
-	// or after after.
-	retire(ctx context.Context, dst keyspace.Tenant, ids [][16]byte, after time.Time) error
-	// receiverShard returns the ID of the shard that holds the receiver
-	// dst.
-	receiverShard(dst keyspace.Tenant) (ids.ShardID, error)
+type outboxLeader struct {
+	adj *adjudicator.Adjudicator
 }
 
-// outboxSend is a group of events that a sender sends: its group, the kind
-// and the name of its target as the sender has them, the latest catalog
-// version of its events, the earliest commit time of their store, and the
-// events in the order of the group.
-type outboxSend struct {
-	group   outboxkey.OutboxGroup
-	kind    outboxkey.OutboxTargetKind
-	name    string
-	catalog logentry.LSN
-	after   time.Time
-	events  []commitrequest.OutboxDeliverEvent
+func (l outboxLeader) TenantFence(t keyspace.Tenant) bool {
+	_, fenced := l.adj.TenantFence(t)
+	return fenced
+}
+func (l outboxLeader) LeaderTime() time.Time     { return l.adj.LeaderTime() }
+func (l outboxLeader) AppendedLSN() logentry.LSN { return l.adj.AppendedLSN() }
+
+type outboxShard struct {
+	sh *shardUnit
 }
 
-// outboxReceipt is what the receiver did with the events of an
-// outboxSend: what it did with each event, and the commit time of the
-// events that it stored, or dropped when the target was dropped.
-type outboxReceipt struct {
-	dropped    bool
-	outcomes   []commitrequest.OutboxDeliverOutcome
-	commitTime time.Time
+func (s outboxShard) ID() ids.ShardID { return s.sh.id }
+
+func (s outboxShard) Leader() (outbox.Leader, bool) {
+	adj := s.sh.adj.Load()
+	if adj == nil {
+		return nil, false
+	}
+	return outboxLeader{adj: adj}, true
 }
 
-// localOutboxTransport is the outboxTransport of a node that holds the
+func (s outboxShard) Leading() (outbox.Leader, error) {
+	adj, err := s.sh.leading()
+	if err != nil {
+		return nil, err
+	}
+	return outboxLeader{adj: adj}, nil
+}
+
+func (s outboxShard) WaitApplied(ctx context.Context) error {
+	return waitShardApplied(ctx, s.sh)
+}
+
+func (s outboxShard) View() (outbox.KVView, error) {
+	return s.sh.machine.Views().View()
+}
+
+type outboxPlacement struct{ n *Node }
+
+func (p outboxPlacement) CurrentMap() shardmap.Map { return p.n.router.currentMap() }
+
+func (p outboxPlacement) ShardForTenant(m shardmap.Map, t keyspace.Tenant) (ids.ShardID, error) {
+	id, ok := t.ID()
+	if !ok {
+		return p.n.global.id, nil
+	}
+	sh, err := p.n.router.shardForTenantIn(m, t.TypeID(), id)
+	if err != nil {
+		return "", err
+	}
+	return sh.unit.id, nil
+}
+
+type outboxCommitter struct{ n *Node }
+
+func (c outboxCommitter) shard(id ids.ShardID) (*shardUnit, error) {
+	ns, ok := c.n.router.byID[id]
+	if !ok {
+		return nil, fmt.Errorf("shard %q for EMIT ASYNC INTO is not open on this node", id)
+	}
+	return ns.unit, nil
+}
+
+func (c outboxCommitter) CommitOutbox(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp, after time.Time) (commitrequest.Answer, error) {
+	sh, err := c.shard(shardID)
+	if err != nil {
+		return commitrequest.Answer{}, err
+	}
+	return commitOutbox(ctx, sh, after, func(*catalogView) (commitrequest.StreamOp, bool, error) {
+		return op, true, nil
+	})
+}
+
+func (c outboxCommitter) CommitDrop(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp, policy outbox.CommitPolicy) (commitrequest.Answer, error) {
+	sh, err := c.shard(shardID)
+	if err != nil {
+		return commitrequest.Answer{}, err
+	}
+	return shardCommitter{
+		sh: sh,
+		build: func(context.Context) (commitrequest.Request, bool, error) {
+			return commitrequest.Request{
+				Snapshot:           sh.log.CommittedLSN(),
+				StreamOps:          []commitrequest.StreamOp{op},
+				BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
+			}, true, nil
+		},
+		aborted:      policy.Aborted,
+		buildAgain:   waitCatalog(sh),
+		committed:    policy.Committed,
+		unknown:      policy.Unknown,
+		beforeCommit: requestHook(&c.n.beforeOutboxDrop, sh),
+	}.commit(ctx)
+}
+
+// localOutboxTransport is the outbox.Transport of a node that holds the
 // shards of the receivers itself: it commits the requests with the
 // Adjudicators of those shards.
 type localOutboxTransport struct{ n *Node }
@@ -79,7 +140,7 @@ func (t localOutboxTransport) receiver(dst keyspace.Tenant) (*shardUnit, error) 
 	return ns.unit, nil
 }
 
-func (t localOutboxTransport) receiverShard(dst keyspace.Tenant) (ids.ShardID, error) {
+func (t localOutboxTransport) ReceiverShard(dst keyspace.Tenant) (ids.ShardID, error) {
 	sh, err := t.receiver(dst)
 	if err != nil {
 		return "", err
@@ -87,17 +148,17 @@ func (t localOutboxTransport) receiverShard(dst keyspace.Tenant) (ids.ShardID, e
 	return sh.id, nil
 }
 
-func (t localOutboxTransport) deliver(ctx context.Context, s outboxSend) (outboxReceipt, error) {
-	sh, err := t.receiver(s.group.Dst)
+func (t localOutboxTransport) Deliver(ctx context.Context, s outbox.Send) (outbox.Receipt, error) {
+	sh, err := t.receiver(s.Group.Dst)
 	if err != nil {
-		return outboxReceipt{}, err
+		return outbox.Receipt{}, err
 	}
-	if err := t.n.syncer.SyncShardsTo(ctx, s.catalog, sh.id); err != nil {
-		return outboxReceipt{}, err
+	if err := t.n.syncer.SyncShardsTo(ctx, s.Catalog, sh.id); err != nil {
+		return outbox.Receipt{}, err
 	}
-	d := commitrequest.OutboxDeliver{Group: s.group, Name: s.name, Events: s.events}
-	ans, err := commitOutbox(ctx, sh, s.after, func(v *catalogView) (commitrequest.StreamOp, bool, error) {
-		limits, found, err := v.targetLimits(s.group.Target, s.kind)
+	d := commitrequest.OutboxDeliver{Group: s.Group, Name: s.Name, Events: s.Events}
+	ans, err := commitOutbox(ctx, sh, s.After, func(v *catalogView) (commitrequest.StreamOp, bool, error) {
+		limits, found, err := v.targetLimits(s.Group.Target, s.Kind)
 		if err != nil || !found {
 			return nil, found, err
 		}
@@ -105,12 +166,12 @@ func (t localOutboxTransport) deliver(ctx context.Context, s outboxSend) (outbox
 		return d, true, nil
 	})
 	if err != nil || ans.Kind != commitrequest.Committed {
-		return outboxReceipt{dropped: err == nil}, err
+		return outbox.Receipt{Dropped: err == nil}, err
 	}
-	return outboxReceipt{outcomes: ans.OutboxDeliver, commitTime: ans.CommitTime}, nil
+	return outbox.Receipt{Outcomes: ans.OutboxDeliver, CommitTime: ans.CommitTime}, nil
 }
 
-func (t localOutboxTransport) retire(ctx context.Context, dst keyspace.Tenant, ids [][16]byte, after time.Time) error {
+func (t localOutboxTransport) Retire(ctx context.Context, dst keyspace.Tenant, ids [][16]byte, after time.Time) error {
 	sh, err := t.receiver(dst)
 	if err != nil {
 		return err
@@ -195,11 +256,10 @@ func commitOutbox(ctx context.Context, sh *shardUnit, after time.Time, build fun
 		// The catalog changed, or the history did not tell what the
 		// entries after the snapshot wrote: the request is built again on
 		// the last state.
-		aborted:    func(commitrequest.Answer) error { return nil },
-		buildAgain: func(context.Context, commitrequest.Answer) (bool, error) { return true, nil },
-		committed:  committedOnly,
-		unknown:    unknownErr,
-
+		aborted:      func(commitrequest.Answer) error { return nil },
+		buildAgain:   func(context.Context, commitrequest.Answer) (bool, error) { return true, nil },
+		committed:    committedOnly,
+		unknown:      unknownErr,
 		beforeCommit: nil,
 	}.commit(ctx)
 }

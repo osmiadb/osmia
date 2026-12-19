@@ -18,13 +18,13 @@ func TestDefaultRulesSatisfyArchitecturalInvariants(t *testing.T) {
 		t.Fatalf("validateRules(defaultRules): %v", err)
 	}
 
-	// Only Query Processor, Adjudicator, and node may depend on commitrequest.
+	// Only Query Processor, Adjudicator, node, and outbox may depend on commitrequest.
 	for name, comp := range defaultRules.Components {
 		if !slices.Contains(comp.MayUse, "commitrequest") {
 			continue
 		}
-		if name != "node" && root(name) != "queryprocessor" && root(name) != "adjudicator" {
-			t.Errorf("component %q may use commitrequest; only node, Query Processor, and Adjudicator may use it", name)
+		if name != "node" && name != "outbox" && root(name) != "queryprocessor" && root(name) != "adjudicator" {
+			t.Errorf("component %q may use commitrequest; only node, outbox, Query Processor, and Adjudicator may use it", name)
 		}
 	}
 

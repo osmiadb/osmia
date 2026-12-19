@@ -3,6 +3,9 @@ package main
 import (
 	"go/token"
 	"go/types"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -118,4 +121,223 @@ func TestCyclicGraph(t *testing.T) {
 			t.Fatalf("%s: leftover stack=%d index=%d", node.name, len(chk.stack), len(chk.index))
 		}
 	}
+}
+
+func TestIncompleteIndirectPackage(t *testing.T) {
+	optPkg := types.NewPackage(optPkgPath, "opt")
+	optTP := types.NewTypeParam(types.NewTypeName(token.NoPos, optPkg, "T", nil), types.Universe.Lookup("any").Type())
+	valNamed := types.NewNamed(types.NewTypeName(token.NoPos, optPkg, "Val", nil), types.NewStruct(nil, nil), nil)
+	valNamed.SetTypeParams([]*types.TypeParam{optTP})
+	optPkg.Scope().Insert(valNamed.Obj())
+	optPkg.MarkComplete()
+
+	// deep mimics an indirect in-module package loaded from gcexportdata:
+	// Complete() is false and Imports() is nil.
+	deepPkg := types.NewPackage("github.com/osmiadb/osmia/deep", "deep")
+	deepTP := types.NewTypeParam(types.NewTypeName(token.NoPos, deepPkg, "T", nil), types.Universe.Lookup("any").Type())
+	deepVal, err := types.Instantiate(nil, valNamed, []types.Type{deepTP}, false)
+	if err != nil {
+		t.Fatalf("instantiate opt.Val[T]: %v", err)
+	}
+	deepBox := types.NewNamed(
+		types.NewTypeName(token.NoPos, deepPkg, "DeepBox", nil),
+		types.NewStruct([]*types.Var{types.NewField(token.NoPos, deepPkg, "V", deepVal, false)}, nil),
+		nil,
+	)
+	deepBox.SetTypeParams([]*types.TypeParam{deepTP})
+	deepPkg.Scope().Insert(deepBox.Obj())
+
+	// mid does not directly import internal/opt; it only lists deep.
+	midPkg := types.NewPackage("github.com/osmiadb/osmia/mid", "mid")
+	midPkg.SetImports([]*types.Package{deepPkg})
+	midTP := types.NewTypeParam(types.NewTypeName(token.NoPos, midPkg, "T", nil), types.Universe.Lookup("any").Type())
+	deepBoxOfT, err := types.Instantiate(nil, deepBox, []types.Type{midTP}, false)
+	if err != nil {
+		t.Fatalf("instantiate deep.DeepBox[T]: %v", err)
+	}
+	midBox := types.NewNamed(
+		types.NewTypeName(token.NoPos, midPkg, "MidBox", nil),
+		types.NewStruct([]*types.Var{types.NewField(token.NoPos, midPkg, "V", deepBoxOfT, false)}, nil),
+		nil,
+	)
+	midBox.SetTypeParams([]*types.TypeParam{midTP})
+	midPkg.Scope().Insert(midBox.Obj())
+	midPkg.MarkComplete()
+
+	transPkg := types.NewPackage("github.com/osmiadb/osmia/trans", "trans")
+	transPkg.SetImports([]*types.Package{midPkg})
+	transPkg.MarkComplete()
+
+	// ext is an external incomplete package; it cannot import internal/opt,
+	// even if its underlying struct happened to mention a forbidden opt.Val.
+	extPkg := types.NewPackage("example.com/ext", "ext")
+	extTP := types.NewTypeParam(types.NewTypeName(token.NoPos, extPkg, "T", nil), types.Universe.Lookup("any").Type())
+	extBadVal, err := types.Instantiate(nil, valNamed, []types.Type{types.NewPointer(types.Typ[types.Int])}, false)
+	if err != nil {
+		t.Fatalf("instantiate opt.Val[*int]: %v", err)
+	}
+	extBox := types.NewNamed(
+		types.NewTypeName(token.NoPos, extPkg, "Box", nil),
+		types.NewStruct([]*types.Var{
+			types.NewField(token.NoPos, extPkg, "V", extTP, false),
+			types.NewField(token.NoPos, extPkg, "Ignored", extBadVal, false),
+		}, nil),
+		nil,
+	)
+	extBox.SetTypeParams([]*types.TypeParam{extTP})
+	extPkg.Scope().Insert(extBox.Obj())
+
+	// A sibling module sharing the same prefix without a slash is also external.
+	siblingPkg := types.NewPackage("github.com/osmiadb/osmia-other/pkg", "pkg")
+
+	pkgOpt := map[*types.Package]bool{}
+	for _, tc := range []struct {
+		pkg  *types.Package
+		want bool
+	}{
+		{deepPkg, true},
+		{midPkg, true},
+		{transPkg, true},
+		{extPkg, false},
+		{siblingPkg, false},
+	} {
+		if got := pkgImportsOpt(tc.pkg, pkgOpt); got != tc.want {
+			t.Fatalf("pkgImportsOpt(%s) = %v, want %v", tc.pkg.Path(), got, tc.want)
+		}
+	}
+
+	ptrInt := types.NewPointer(types.Typ[types.Int])
+	midBoxPtr, err := types.Instantiate(nil, midBox, []types.Type{ptrInt}, false)
+	if err != nil {
+		t.Fatalf("instantiate mid.MidBox[*int]: %v", err)
+	}
+	extBoxMidPtr, err := types.Instantiate(nil, extBox, []types.Type{midBoxPtr}, false)
+	if err != nil {
+		t.Fatalf("instantiate ext.Box[mid.MidBox[*int]]: %v", err)
+	}
+	extBoxInt, err := types.Instantiate(nil, extBox, []types.Type{types.Typ[types.Int]}, false)
+	if err != nil {
+		t.Fatalf("instantiate ext.Box[int]: %v", err)
+	}
+
+	chk := &optChecker{
+		cache:  map[types.Type]string{},
+		index:  map[types.Type]int{},
+		pkgOpt: pkgOpt,
+	}
+	if msg, _ := chk.find(midBoxPtr); !strings.Contains(msg, "uses a pointer type") {
+		t.Fatalf("mid.MidBox[*int]: expected pointer diagnostic, got %q", msg)
+	}
+	if msg, _ := chk.find(extBoxMidPtr); !strings.Contains(msg, "uses a pointer type") {
+		t.Fatalf("ext.Box[mid.MidBox[*int]]: expected pointer diagnostic, got %q", msg)
+	}
+	if msg, _ := chk.find(extBoxInt); msg != "" {
+		t.Fatalf("ext.Box[int]: expected external body to be skipped, got %q", msg)
+	}
+}
+
+func TestIndirectExportData(t *testing.T) {
+	root := t.TempDir()
+	bin := filepath.Join(root, "optcheck")
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", bin, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build optcheck: %v\n%s", err, out)
+	}
+
+	write := func(rel, content string) {
+		t.Helper()
+		path := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", path, err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+
+	write("extmod/go.mod", "module example.com/ext\n\ngo 1.27\n")
+	write("extmod/ext.go", `package ext
+
+type Box[T any] struct{ V T }
+`)
+	write("mod/go.mod", `module github.com/osmiadb/osmia
+
+go 1.27
+
+require example.com/ext v0.0.0
+
+replace example.com/ext => ../extmod
+`)
+	write("mod/internal/opt/opt.go", `package opt
+
+type Val[T any] struct {
+	val T
+	ok  bool
+}
+
+func Some[T any](v T) Val[T] { return Val[T]{val: v, ok: true} }
+`)
+	write("mod/deep/deep.go", `package deep
+
+import "github.com/osmiadb/osmia/internal/opt"
+
+type DeepBox[T any] struct{ V opt.Val[T] }
+
+func Wrap[T any](v T) DeepBox[T] { return DeepBox[T]{V: opt.Some(v)} }
+`)
+	write("mod/mid/mid.go", `package mid
+
+import "github.com/osmiadb/osmia/deep"
+
+type MidBox[T any] struct{ V deep.DeepBox[T] }
+
+func Wrap[T any](v T) deep.DeepBox[T] { return deep.Wrap(v) }
+`)
+	write("mod/trans/trans.go", `package trans
+
+import "github.com/osmiadb/osmia/mid"
+
+var _ mid.MidBox[*int]
+
+func bad(p *int) { _ = mid.Wrap(p) }
+`)
+	write("mod/extuse/extuse.go", `package extuse
+
+import (
+	"example.com/ext"
+	"github.com/osmiadb/osmia/mid"
+)
+
+var _ ext.Box[mid.MidBox[*int]]
+`)
+	write("mod/clean/clean.go", `package clean
+
+import (
+	"example.com/ext"
+	"github.com/osmiadb/osmia/mid"
+)
+
+var _ ext.Box[mid.MidBox[int]]
+`)
+
+	modDir := filepath.Join(root, "mod")
+	runVet := func(pkg string, wantErr bool, wantCount int) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "go", "vet", "-vettool="+bin, pkg)
+		cmd.Dir = modDir
+		out, err := cmd.CombinedOutput()
+		if wantErr && err == nil {
+			t.Fatalf("go vet %s unexpectedly succeeded:\n%s", pkg, out)
+		}
+		if !wantErr && err != nil {
+			t.Fatalf("go vet %s failed: %v\n%s", pkg, err, out)
+		}
+		if got := strings.Count(string(out), "uses a pointer type"); got != wantCount {
+			t.Fatalf("go vet %s reported %d pointer diagnostics, want %d:\n%s", pkg, got, wantCount, out)
+		}
+	}
+
+	runVet("./trans", true, 2)
+	runVet("./extuse", true, 2)
+	runVet("./clean", false, 0)
 }

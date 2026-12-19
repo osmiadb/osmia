@@ -24,6 +24,7 @@ import (
 	"go/token"
 	"go/types"
 	"slices"
+	"strings"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/passes/inspect"
@@ -31,7 +32,11 @@ import (
 	"golang.org/x/tools/go/ast/inspector"
 )
 
-const optPkgPath = "github.com/osmiadb/osmia/internal/opt"
+const (
+	optPkgPath      = "github.com/osmiadb/osmia/internal/opt"
+	optModulePath   = "github.com/osmiadb/osmia"
+	optModulePrefix = optModulePath + "/"
+)
 
 // Analyzer checks that opt.Val, opt.Some, and opt.None are never instantiated
 // with unsafe.Pointer, a pointer, func, chan, map, interface, or a type
@@ -160,7 +165,20 @@ func pkgImportsOpt(pkg *types.Package, memo map[*types.Package]bool) bool {
 	if has, ok := memo[pkg]; ok {
 		return has
 	}
-	if pkg.Path() == optPkgPath {
+	path := pkg.Path()
+	if path == optPkgPath {
+		memo[pkg] = true
+		return true
+	}
+	// Only packages in this module can import its internal/opt package.
+	if path != optModulePath && !strings.HasPrefix(path, optModulePrefix) {
+		memo[pkg] = false
+		return false
+	}
+	// Indirect packages loaded from export data have Complete() == false and
+	// Imports() == nil, so conservatively treat incomplete in-module packages
+	// as possibly importing internal/opt.
+	if !pkg.Complete() {
 		memo[pkg] = true
 		return true
 	}

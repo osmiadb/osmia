@@ -1,8 +1,6 @@
 package check
 
 import (
-	"bytes"
-	"cmp"
 	"errors"
 	"fmt"
 	"maps"
@@ -15,10 +13,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/gen/defs/keys"
-	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -57,90 +52,17 @@ import (
 // (serialValues), and the checks of the Streams compare the events of
 // their EMIT statements (commitStatements).
 
-// alteredTable is a table that the ALTER TABLE statements of a batch change:
-// its definition before the batch, and the shape that the statements give
-// it so far.
-type alteredTable struct {
-	before *catalog.Table
-	shape  *sqlmodel.TableShape
-}
-
 // alterTable runs the ALTER TABLE statement s.
 func (b *batchRun) alterTable(s *syntax.AlterTable) error {
-	name := s.Name.Name.Name
-	t, err := b.table(name)
+	oldName, newName, renamed, err := b.ddl.AlterTable(s, originValue)
 	if err != nil {
 		return err
 	}
-	if _, ok := b.created[name]; ok {
-		if s.Action == syntax.AlterAddLink {
-			b.createdAlters[name] = append(b.createdAlters[name], s)
-			return nil
-		}
-		return sqlmodel.NotRunForm("ALTER TABLE of a table that the batch creates")
-	}
-	a := b.altered[t.ID]
-	if a == nil {
-		shape, err := shapeOf(t)
-		if err != nil {
-			return err
-		}
-		a = &alteredTable{before: t, shape: shape}
-		b.altered[t.ID] = a
-	}
-	next := a.shape.Clone()
-	if err := next.Alter(&s.SchemaAlteration, alterOrigin, b.resolveType, b.table); err != nil {
-		return err
-	}
-	a.shape = next
-	if s.Action == syntax.AlterRenameTable {
-		to := s.NewName.Name
-		if _, err := b.table(to); err == nil {
-			return fmt.Errorf("a table has the name %s", to)
-		}
-		b.names[name], b.names[to] = nil, t
-		b.changed()
-		delete(b.renamed, name)
-		b.renamed[to] = t.ID
-		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, name))] = true
-		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, to)))
+	if renamed {
+		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, oldName))] = true
+		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, newName)))
 	}
 	return nil
-}
-
-// alterOrigin returns the text of the value that the rows from before the
-// column d of the type typ, which ADD COLUMN adds, hold: its DEFAULT, or
-// NULL without one. A DEFAULT of NOW() gives originNow. A column that does
-// not allow NULL needs a DEFAULT.
-func alterOrigin(d *syntax.ColumnDef, typ types.Type) (string, error) {
-	switch {
-	case d.Generated != nil || d.AutoIncrement:
-		return "", sqlmodel.NotRunForm("ADD COLUMN of a generated or AUTO_INCREMENT column")
-	case d.Default == nil && !typ.Nullable():
-		return "", fmt.Errorf("the column %s does not allow NULL, and has no DEFAULT", d.Name.Name)
-	case d.Default == nil:
-		return history.RowText([]history.Value{history.NullValue()}), nil
-	case strings.EqualFold(strings.TrimSpace(d.DefaultText), "NOW()"):
-		return sqlmodel.OriginNow, nil
-	}
-	v, err := defaultValue(d, typ)
-	if err != nil {
-		return "", err
-	}
-	return history.RowText([]history.Value{v}), nil
-}
-
-// defaultValue returns the value of the DEFAULT of the column d of the type
-// typ, which reads no row (sqlmodel.Eval).
-func defaultValue(d *syntax.ColumnDef, typ types.Type) (history.Value, error) {
-	v, fails, ok, err := sqlmodel.Eval(nil, nil, d.Default, typ)
-	if err != nil {
-		return history.Value{}, fmt.Errorf("the DEFAULT of the column %s: %w", d.Name.Name, err)
-	}
-	if !ok {
-		return history.Value{}, fmt.Errorf("the DEFAULT of the column %s fails with %s", d.Name.Name, fails)
-	}
-	return sqlmodel.StoreValue(v, typ)
 }
 
 // originValue returns the value that the rows from before the column c,
@@ -189,8 +111,9 @@ func shapeOf(t *catalog.Table) (*sqlmodel.TableShape, error) {
 // of the entry in the rows from before it, which the serial run gives the
 // column (nowOrigins). add adds a violation about the entry.
 func (c *TxChecker) checkAlters(lsn logentry.LSN, b *batchRun, ch *entryChanges, add func(invariant, format string, args ...any)) {
-	for _, id := range slices.Sorted(maps.Keys(b.altered)) {
-		a := b.altered[id]
+	altered := b.ddl.Altered()
+	for _, id := range slices.Sorted(maps.Keys(altered)) {
+		a := altered[id]
 		def := ch.tables[id]
 		if def == nil {
 			add("TX-2", "does not write the definition of the table %d of its ALTER TABLE statements", id)
@@ -201,9 +124,9 @@ func (c *TxChecker) checkAlters(lsn logentry.LSN, b *batchRun, ch *entryChanges,
 			add("TX-2", "writes the definition of the table %d, whose columns do not decode: %v", id, err)
 			continue
 		}
-		want := a.shape.Clone()
-		want.Unlink(b.unlinked(id, ch))
-		want.Link(b.addedLinks(id, ch))
+		want := a.Shape.Clone()
+		want.Unlink(b.ddl.UnlinkedIncoming(id, ch.tables))
+		want.Link(b.ddl.AddedIncoming(id, ch.tables, ch.names))
 		for _, w := range want.NowColumns() {
 			pos, ok := def.ColumnIndex(w.ID)
 			if !ok {
@@ -226,7 +149,7 @@ func (c *TxChecker) checkAlters(lsn logentry.LSN, b *batchRun, ch *entryChanges,
 			add("TX-2", "writes a definition of the table %d that its ALTER TABLE statements do not give: %s", id, d)
 			continue
 		}
-		spans, err := catalog.DroppedSpans(a.before, def)
+		spans, err := catalog.DroppedSpans(a.Before, def)
 		if err != nil {
 			add("TX-2", "writes a definition of the table %d whose dropped keys have no ranges: %v", id, err)
 			continue
@@ -235,87 +158,6 @@ func (c *TxChecker) checkAlters(lsn logentry.LSN, b *batchRun, ch *entryChanges,
 			b.ranges = append(b.ranges, logentry.TableDeleteRange{Lower: s.Start, Upper: s.End})
 		}
 	}
-}
-
-// unlinked returns the links to the table id that the ALTER TABLE
-// statements of b take away: each link of a table that they change, which
-// the definition of that table in the entry with the changes ch no longer
-// has, because a statement dropped the link.
-func (b *batchRun) unlinked(id catalog.ObjectID, ch *entryChanges) []catalog.IncomingTableLink {
-	var out []catalog.IncomingTableLink
-	for _, aid := range slices.Sorted(maps.Keys(b.altered)) {
-		after := ch.tables[aid]
-		for _, l := range b.altered[aid].before.Links {
-			if l.TargetTable != id {
-				continue
-			}
-			if after != nil {
-				if _, ok := after.LinkByID(l.ID); ok {
-					continue
-				}
-			}
-			out = append(out, catalog.IncomingTableLink{Table: aid, Link: l.ID})
-		}
-	}
-	return out
-}
-
-// addedLinks returns the links to the table id that the ALTER TABLE ADD LINK
-// or CREATE TABLE statements of b added.
-func (b *batchRun) addedLinks(id catalog.ObjectID, ch *entryChanges) []catalog.IncomingTableLink {
-	var out []catalog.IncomingTableLink
-	for _, aid := range slices.Sorted(maps.Keys(b.altered)) {
-		after := ch.tables[aid]
-		if after == nil {
-			continue
-		}
-		before := b.altered[aid].before
-		for _, l := range after.Links {
-			if l.TargetTable != id {
-				continue
-			}
-			if _, existed := before.LinkByID(l.ID); existed {
-				continue
-			}
-			out = append(out, catalog.IncomingTableLink{Table: aid, Link: l.ID})
-		}
-	}
-	for _, name := range slices.Sorted(maps.Keys(b.created)) {
-		cid, ok := ch.names[name]
-		if !ok {
-			continue
-		}
-		after := ch.tables[cid]
-		if after == nil {
-			continue
-		}
-		for _, l := range after.Links {
-			if l.TargetTable == id {
-				out = append(out, catalog.IncomingTableLink{Table: cid, Link: l.ID})
-			}
-		}
-	}
-	return out
-}
-
-// renamedPeer reports whether a RENAME TO of the batch b gives a new name
-// to a table that the table before links to, or that links to it. The
-// definitions keep the names of the tables of their links, so the entry
-// writes the definition of the table with the new name, in the same shape.
-func (b *batchRun) renamedPeer(before *catalog.Table) bool {
-	if before == nil {
-		return false
-	}
-	for _, rid := range b.renamed {
-		if rid == before.ID {
-			continue
-		}
-		if slices.ContainsFunc(before.Links, func(l catalog.Link) bool { return l.TargetTable == rid }) ||
-			slices.ContainsFunc(before.IncomingTableLinks, func(in catalog.IncomingTableLink) bool { return in.Table == rid }) {
-			return true
-		}
-	}
-	return false
 }
 
 // checkUnlinked checks the definition after of a table that the entry writes
@@ -352,105 +194,38 @@ func checkUnlinked(before, after *catalog.Table, unlinked, added []catalog.Incom
 }
 
 // projectRows returns the rows of the definition before, as the definition
-// after gives them, which keeps the IDs of the columns of before: a column of
-// after that before has holds the value of the column of the same ID, with
-// the fields of each Struct moved by their IDs (projectValue), and a column
-// that before does not have holds the value of the rows from before it.
+// after gives them (sqlmodel.NewRowProjector).
 func projectRows(before, after *catalog.Table, rows map[string]storedRow) (map[string]storedRow, error) {
-	from := map[catalog.ColumnID]int{}
-	for i, c := range before.Columns {
-		from[c.ID] = i
-	}
-	added := map[int]history.Value{}
-	for i, c := range after.Columns {
-		if _, ok := from[c.ID]; ok {
-			continue
-		}
-		v := history.NullValue()
-		if c.HasOriginDefault {
-			var err error
-			if v, err = originValue(c); err != nil {
-				return nil, fmt.Errorf("the column %s of the table %d: %w", c.Name, after.ID, err)
-			}
-		}
-		added[i] = v
+	proj, err := sqlmodel.NewRowProjector(before, after, originValue)
+	if err != nil {
+		return nil, err
 	}
 	out := make(map[string]storedRow, len(rows))
 	for key, r := range rows {
-		values := make([]history.Value, len(after.Columns))
-		for i, c := range after.Columns {
-			j, ok := from[c.ID]
-			if !ok {
-				values[i] = added[i]
-				continue
-			}
-			values[i] = sqlmodel.ProjectValue(r.values[j], before.Columns[j].Type, c.Type)
-		}
-		r.values = values
+		r.values = proj.Project(r.values)
 		out[key] = r
 	}
 	return out, nil
 }
 
 // projectKeyed returns the rows rows of the definition before, as the
-// definition after gives them, as projectRows does.
+// definition after gives them (sqlmodel.NewRowProjector).
 func projectKeyed(before, after *catalog.Table, rows []sqlmodel.Row) ([]sqlmodel.Row, error) {
-	in := make(map[string]storedRow, len(rows))
-	for i, r := range rows {
-		in[fmt.Sprint(i)] = storedRow{key: r.Key, values: r.Values}
-	}
-	projected, err := projectRows(before, after, in)
+	proj, err := sqlmodel.NewRowProjector(before, after, originValue)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]sqlmodel.Row, len(rows))
-	for i := range rows {
-		r := projected[fmt.Sprint(i)]
-		out[i] = sqlmodel.Row{Key: r.key, Values: r.values}
+	for i, r := range rows {
+		out[i] = sqlmodel.Row{Key: r.Key, Values: proj.Project(r.Values)}
 	}
 	return out, nil
 }
 
-// rename is a change of a name of a table, of a Stream or a Queue of the
-// changes, or of a column of one, that a committed entry made.
-type rename struct {
-	lsn      logentry.LSN
-	from, to string
-}
-
 // renamesOf returns the renames that the entry with the changes ch makes on
-// the tables of m: of the tables whose names it moves, and of the columns
-// whose names the definitions that it writes change.
-func (m *txModel) renamesOf(lsn logentry.LSN, ch *entryChanges) []rename {
-	var out []rename
-	for _, key := range ch.deletes {
-		ns, name, err := catalog.DecodeNameKey(key)
-		if err != nil || ns != catalog.PublicID {
-			continue
-		}
-		id, ok := m.names[name]
-		if !ok {
-			continue
-		}
-		for to, toID := range ch.names {
-			if toID == id && to != name {
-				out = append(out, rename{lsn: lsn, from: name, to: to})
-			}
-		}
-	}
-	for id, def := range ch.tables {
-		old := m.tables[id]
-		if old == nil {
-			continue
-		}
-		for _, c := range def.Columns {
-			if i, ok := old.ColumnIndex(c.ID); ok && old.Columns[i].Name != c.Name {
-				out = append(out, rename{lsn: lsn, from: old.Columns[i].Name, to: c.Name})
-			}
-		}
-	}
-	slices.SortFunc(out, func(a, b rename) int { return strings.Compare(a.from, b.from) })
-	return out
+// the tables of m (sqlmodel.TableRenames).
+func (m *txModel) renamesOf(lsn logentry.LSN, ch *entryChanges) []sqlmodel.Rename {
+	return sqlmodel.TableRenames(lsn, m.tables, m.names, ch.deletes, ch.names, ch.tables)
 }
 
 // lowerOf returns the LSN of the latest commit so far of an operation that
@@ -476,8 +251,8 @@ func (c *TxChecker) renameSnapshots(i int, lsn logentry.LSN) []logentry.LSN {
 	var out []logentry.LSN
 	for k := len(c.model.renames) - 1; k >= 0; k-- {
 		r := c.model.renames[k]
-		if r.lsn > lower && r.lsn < lsn && !slices.Contains(out, r.lsn-1) {
-			out = append(out, r.lsn-1)
+		if r.LSN > lower && r.LSN < lsn && !slices.Contains(out, r.LSN-1) {
+			out = append(out, r.LSN-1)
 		}
 	}
 	return out
@@ -587,13 +362,13 @@ func (c *TxChecker) eventsCatalog(tables *sqlmodel.Catalog, at logentry.LSN) (*s
 			return nil, err
 		}
 	}
-	m := c.model.events
-	for _, n := range m.named {
-		if n.from > at || n.to != 0 && n.to <= at {
+	m := c.model.events.hist
+	for _, n := range m.Named() {
+		if n.From > at || n.To != 0 && n.To <= at {
 			continue
 		}
-		if v, ok := m.versionAt(n.id, at); ok {
-			if err := cat.PutEvents(n.name, v.table); err != nil {
+		if v, ok := m.VersionAt(n.ID, at); ok {
+			if err := cat.PutEvents(n.Name, v.Table); err != nil {
 				return nil, err
 			}
 		}
@@ -699,88 +474,6 @@ const altEventsPrefix = "alt_ev_"
 // of the changes.
 func IsAlterEventsName(name string) bool { return strings.HasPrefix(name, altEventsPrefix) }
 
-// eventDef is a definition of a Stream or of a Queue: one of the two is set.
-type eventDef struct {
-	stream *catalog.Stream
-	queue  *catalog.Queue
-}
-
-// id returns the object ID of d.
-func (d eventDef) id() catalog.ObjectID {
-	if d.stream != nil {
-		return d.stream.ID
-	}
-	return d.queue.ID
-}
-
-// kind returns KindStream or KindQueue.
-func (d eventDef) kind() catalog.ObjectKind {
-	if d.stream != nil {
-		return catalog.KindStream
-	}
-	return catalog.KindQueue
-}
-
-// schema returns the definition of the events of d.
-func (d eventDef) schema() catalog.EventSchema {
-	if d.stream != nil {
-		return d.stream.Schema
-	}
-	return d.queue.Schema
-}
-
-// clone returns a copy of d that a change can edit.
-func (d eventDef) clone() eventDef {
-	if d.stream != nil {
-		return eventDef{stream: d.stream.Clone()}
-	}
-	return eventDef{queue: d.queue.Clone()}
-}
-
-// settings returns the text of the settings of d: its definition without
-// its events and its Consumers.
-func (d eventDef) settings() string {
-	if d.stream != nil {
-		s := *d.stream
-		s.Schema, s.Consumers = catalog.EventSchema{}, nil
-		return fmt.Sprintf("%+v", s)
-	}
-	q := *d.queue
-	q.Schema = catalog.EventSchema{}
-	return fmt.Sprintf("%+v", q)
-}
-
-// limits returns the max_size and the max_size_per_tenant of d in bytes, or
-// 0 for no limit.
-func (d eventDef) limits() (size, perTenant uint64) {
-	if d.stream != nil {
-		return d.stream.MaxSizeBytes, d.stream.MaxSizePerTenantBytes
-	}
-	return d.queue.MaxSizeBytes, d.queue.MaxSizePerTenantBytes
-}
-
-// dropsOldest reports whether d deletes its oldest visible events to make
-// room for an event.
-func (d eventDef) dropsOldest() bool {
-	return d.stream != nil && d.stream.OnFull == catalog.OnFullDropOldest
-}
-
-// eventVersion is a definition of an object of the changes from the entry
-// at lsn on, with the table of its events (eventTable).
-type eventVersion struct {
-	lsn   logentry.LSN
-	def   eventDef
-	table *catalog.Table
-}
-
-// eventName is a name of an object of the changes from the entry at from
-// up to the entry at to, or 0 while the object has it.
-type eventName struct {
-	name     string
-	id       catalog.ObjectID
-	from, to logentry.LSN
-}
-
 // eventValues are the columns of the definition of an event at its commit,
 // and the values that the event has in them.
 type eventValues struct {
@@ -788,207 +481,35 @@ type eventValues struct {
 	values []history.Value
 }
 
-// eventModel holds the definitions of the Streams and the Queues of the
-// changes that the committed entries wrote so far, their names, and the
-// values of their events.
+// eventModel holds the logical definition/name history (hist), the values of
+// committed events, and the committed events of each object in commit order.
 type eventModel struct {
-	versions map[catalog.ObjectID][]eventVersion
-	names    map[string]catalog.ObjectID
-	named    []eventName
-	values   map[[16]byte]eventValues
+	hist   *sqlmodel.EventHistory
+	values map[[16]byte]eventValues
 	// byObject holds the committed events of each object, in the commit
 	// order.
 	byObject map[catalog.ObjectID][]*committedEvent
 }
 
 func newEventModel() *eventModel {
-	return &eventModel{versions: map[catalog.ObjectID][]eventVersion{}, names: map[string]catalog.ObjectID{}, values: map[[16]byte]eventValues{}, byObject: map[catalog.ObjectID][]*committedEvent{}}
-}
-
-// owns reports whether id is an object of the changes.
-func (m *eventModel) owns(id catalog.ObjectID) bool { return len(m.versions[id]) > 0 }
-
-// current returns the last definition of the object id.
-func (m *eventModel) current(id catalog.ObjectID) (eventVersion, bool) {
-	vs := m.versions[id]
-	if len(vs) == 0 {
-		return eventVersion{}, false
+	return &eventModel{
+		hist:     sqlmodel.NewEventHistory(),
+		values:   map[[16]byte]eventValues{},
+		byObject: map[catalog.ObjectID][]*committedEvent{},
 	}
-	return vs[len(vs)-1], true
-}
-
-// within returns the definitions of the object id that hold at some LSN
-// from lower to upper.
-func (m *eventModel) within(id catalog.ObjectID, lower, upper logentry.LSN) []eventVersion {
-	var out []eventVersion
-	vs := m.versions[id]
-	for k, v := range vs {
-		if v.lsn > upper {
-			break
-		}
-		if k+1 < len(vs) && vs[k+1].lsn <= lower {
-			continue
-		}
-		out = append(out, v)
-	}
-	return out
-}
-
-// idsOf returns the objects that had the name from lower to upper.
-func (m *eventModel) idsOf(name string, lower, upper logentry.LSN) []catalog.ObjectID {
-	var out []catalog.ObjectID
-	for _, n := range m.named {
-		if n.name == name && n.from <= upper && (n.to == 0 || n.to > lower) && !slices.Contains(out, n.id) {
-			out = append(out, n.id)
-		}
-	}
-	return out
 }
 
 // apply applies the changes ch of the committed entry at lsn to the
 // definitions and the names of the objects of the changes, and returns the
 // renames of the objects and of their columns that the entry makes.
-func (m *eventModel) apply(lsn logentry.LSN, ch *entryChanges) ([]rename, error) {
-	renames, err := m.renamesOf(lsn, ch)
-	if err != nil {
-		return nil, err
-	}
-	for _, key := range ch.deletes {
-		if !bytes.HasPrefix(key, keys.Name.Tag()) {
-			continue
-		}
-		ns, name, err := catalog.DecodeNameKey(key)
-		if err != nil {
-			return nil, err
-		}
-		if _, ok := m.names[name]; !ok || ns != catalog.PublicID {
-			continue
-		}
-		delete(m.names, name)
-		for k := range m.named {
-			if m.named[k].name == name && m.named[k].to == 0 {
-				m.named[k].to = lsn
-			}
-		}
-	}
-	for _, name := range slices.Sorted(maps.Keys(ch.streamNames)) {
-		if !IsAlterEventsName(name) {
-			continue
-		}
-		id := ch.streamNames[name]
-		m.names[name] = id
-		m.named = append(m.named, eventName{name: name, id: id, from: lsn})
-		if !m.owns(id) {
-			m.versions[id] = []eventVersion{}
-		}
-	}
-	defs := map[catalog.ObjectID]eventDef{}
-	for id, s := range ch.streams {
-		defs[id] = eventDef{stream: s}
-	}
-	for id, q := range ch.queues {
-		defs[id] = eventDef{queue: q}
-	}
-	for _, id := range slices.Sorted(maps.Keys(defs)) {
-		if _, ours := m.versions[id]; ours {
-			d := defs[id]
-			m.versions[id] = append(m.versions[id], eventVersion{lsn: lsn, def: d, table: sqlmodel.EventTable(id, d.schema())})
-		}
-	}
-	return renames, nil
-}
-
-// renamesOf returns the renames that the entry at lsn with the changes ch
-// makes on the objects of the changes: of the objects whose names it moves,
-// and of the columns whose names the definitions that it writes change.
-func (m *eventModel) renamesOf(lsn logentry.LSN, ch *entryChanges) ([]rename, error) {
-	var out []rename
-	for _, key := range ch.deletes {
-		if !bytes.HasPrefix(key, keys.Name.Tag()) {
-			continue
-		}
-		ns, name, err := catalog.DecodeNameKey(key)
-		if err != nil {
-			return nil, err
-		}
-		id, ok := m.names[name]
-		if !ok || ns != catalog.PublicID {
-			continue
-		}
-		for to, toID := range ch.streamNames {
-			if toID == id && to != name {
-				out = append(out, rename{lsn: lsn, from: name, to: to})
-			}
-		}
-	}
-	cols := func(id catalog.ObjectID) []catalog.Column {
-		switch {
-		case ch.streams[id] != nil:
-			return ch.streams[id].Schema.Columns
-		case ch.queues[id] != nil:
-			return ch.queues[id].Schema.Columns
-		}
-		return nil
-	}
-	for _, id := range slices.Sorted(maps.Keys(m.versions)) {
-		old, ok := m.current(id)
-		if !ok {
-			continue
-		}
-		for _, c := range cols(id) {
-			if i, ok := old.table.ColumnIndex(c.ID); ok && old.table.Columns[i].Name != c.Name {
-				out = append(out, rename{lsn: lsn, from: old.table.Columns[i].Name, to: c.Name})
-			}
-		}
-	}
-	slices.SortFunc(out, func(a, b rename) int { return strings.Compare(a.from, b.from) })
-	return out, nil
-}
-
-// eventBatch holds what the statements of a batch do to the objects of the
-// changes: the statements that create them, by their names, the changes of
-// their definitions, by their IDs, and the names that RENAME TO moves, with
-// 0 for a name that the batch takes away.
-type eventBatch struct {
-	created map[string]syntax.Statement
-	altered map[catalog.ObjectID]*alteredEvents
-	names   map[string]catalog.ObjectID
-}
-
-func newEventBatch() *eventBatch {
-	return &eventBatch{created: map[string]syntax.Statement{}, altered: map[catalog.ObjectID]*alteredEvents{}, names: map[string]catalog.ObjectID{}}
-}
-
-// alteredEvents is an object of the changes whose definition the ALTER
-// STREAM or ALTER QUEUE statements of a batch change: its definition before
-// the batch, its name after the statements so far, the shape of its events,
-// and its settings after them. added holds the columns that ADD COLUMN of
-// the batch added, with the values of the events from before them, which
-// ADD CHECK of the batch checks.
-type alteredEvents struct {
-	before   eventDef
-	from, to string
-	shape    *sqlmodel.TableShape
-	settings eventDef
-	added    []catalog.Column
-	origins  []history.Value
+func (m *eventModel) apply(lsn logentry.LSN, ch *entryChanges) ([]sqlmodel.Rename, error) {
+	return m.hist.Apply(lsn, ch.deletes, ch.streamNames, ch.streams, ch.queues, IsAlterEventsName)
 }
 
 // eventObject returns the ID of the object of the changes of the name on
 // the state of the batch b, and its definition before the batch.
-func (b *batchRun) eventObject(name string) (catalog.ObjectID, eventDef, bool) {
-	id, ok := b.events.names[name]
-	if !ok {
-		id, ok = b.m.events.names[name]
-	}
-	if !ok || id == 0 {
-		return 0, eventDef{}, false
-	}
-	if a := b.events.altered[id]; a != nil {
-		return id, a.before, true
-	}
-	v, ok := b.m.events.current(id)
-	return id, v.def, ok
+func (b *batchRun) eventObject(name string) (catalog.ObjectID, sqlmodel.EventDef, bool) {
+	return b.ddl.Events().Object(name, b.m.events.hist)
 }
 
 // createEvents runs the CREATE STREAM or the CREATE QUEUE s of the object of
@@ -1001,187 +522,34 @@ func (b *batchRun) createEvents(name string, s syntax.Statement) error {
 		b.wrong = append(b.wrong, fmt.Sprintf("does not create the object %s of its statement", name))
 		return nil
 	}
-	b.events.created[name] = s
+	b.ddl.Events().RecordCreate(name, s)
 	delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, name)))
 	return nil
 }
 
 // alterEvents runs the ALTER STREAM or the ALTER QUEUE s, of the kind kind.
 func (b *batchRun) alterEvents(kind catalog.ObjectKind, s *syntax.AlterEvents) error {
-	name := s.Name.Name.Name
-	if _, created := b.events.created[name]; created {
-		return sqlmodel.NotRunForm("ALTER of a Stream or a Queue that the batch creates")
-	}
-	id, def, ok := b.eventObject(name)
-	if !ok || def.kind() != kind {
-		return fmt.Errorf("%w %s of the kind %s", sqlmodel.ErrNoTable, name, kind)
-	}
-	a := b.events.altered[id]
-	if a == nil {
-		shape, err := shapeOf(sqlmodel.EventTable(id, def.schema()))
-		if err != nil {
-			return err
-		}
-		a = &alteredEvents{before: def, from: name, to: name, shape: shape, settings: def.clone()}
-		b.events.altered[id] = a
-	}
-	if s.Alter == nil {
-		return applyEventSettings(a.settings, s.Settings)
-	}
-	//exhaustive:ignore
-	switch s.Alter.Action {
-	case syntax.AlterRenameTable:
-		to := s.Alter.NewName.Name
-		if _, _, taken := b.eventObject(to); taken {
-			return fmt.Errorf("an object of the changes has the name %s", to)
-		}
-		b.events.names[name], b.events.names[to], a.to = 0, id, to
-		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, name))] = true
-		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, to)))
-		return nil
-	case syntax.AlterAddConstraint:
-		return a.addCheck(s.Alter.Constraint, name)
-	}
-	next := a.shape.Clone()
-	if err := next.Alter(s.Alter, alterOrigin, b.resolveType, b.table); err != nil {
+	oldName, newName, renamed, err := b.ddl.Events().Alter(kind, s, b.m.events.hist, originValue, b.resolveType, b.table)
+	if err != nil {
 		return err
 	}
-	if s.Alter.Action == syntax.AlterAddColumn {
-		d := s.Alter.ColumnDef
-		typ, err := sqlmodel.TypeOfWith(d.Type, b.resolveType)
-		if err != nil {
-			return err
-		}
-		v := history.NullValue()
-		if d.Default != nil && !strings.EqualFold(strings.TrimSpace(d.DefaultText), "NOW()") {
-			if v, err = defaultValue(d, typ); err != nil {
-				return err
-			}
-		}
-		a.added = append(a.added, catalog.Column{ID: next.MaxColumn(), Name: d.Name.Name, Type: typ})
-		a.origins = append(a.origins, v)
-	}
-	a.shape = next
-	return nil
-}
-
-// addCheck applies ADD CONSTRAINT ck of the object name to the shape of its
-// events. Its condition reads only columns that ADD COLUMN of the batch
-// added, and holds for the values of the events from before them, or the
-// statement fails with CHECK_VIOLATION.
-func (a *alteredEvents) addCheck(ck *syntax.Constraint, name string) error {
-	if ck.Kind != syntax.ConstraintCheck || ck.Name == nil {
-		return sqlmodel.NotRunForm("ADD CONSTRAINT of another kind than a named CHECK")
-	}
-	t := &catalog.Table{ColumnSchema: catalog.ColumnSchema{Columns: a.added}}
-	v, fails, ok, err := sqlmodel.Eval(t, slices.Clone(a.origins), ck.Check, types.Of(types.Bool))
-	if err != nil {
-		return fmt.Errorf("the condition of the CHECK constraint %s: %w", ck.Name.Name, err)
-	}
-	if !ok || v.Bool != nil && !*v.Bool {
-		return &sqlmodel.FailError{Fails: fails | sqlmodel.FailCheck, What: fmt.Sprintf("the CHECK constraint %s of %s on the values of the events from before its columns", ck.Name.Name, name)}
-	}
-	a.shape.AddCheck(ck.Name.Name, ck.CheckText)
-	return nil
-}
-
-// applyEventSettings applies the settings of SET (...) to d. A setting that
-// the load does not send fails with an error that sqlmodel.NotRun reports.
-func applyEventSettings(d eventDef, settings []*syntax.Setting) error {
-	for _, st := range settings {
-		lit, ok := st.Value.(*syntax.Literal)
-		if !ok {
-			return sqlmodel.NotRunForm("the setting %s of another value than a literal", st.Name.Name)
-		}
-		isNull := lit.Kind == syntax.LiteralNull
-		size := func() (bool, uint64, error) {
-			if isNull {
-				return false, 0, nil
-			}
-			n, err := settingBytes(lit.Text)
-			return true, n, err
-		}
-		var err error
-		switch q, name := d.queue, st.Name.Name; {
-		case name == "max_size" && q != nil:
-			q.HasMaxSize, q.MaxSizeBytes, err = size()
-		case name == "max_size" && q == nil:
-			d.stream.HasMaxSize, d.stream.MaxSizeBytes, err = size()
-		case name == "max_size_per_tenant" && q != nil:
-			q.HasMaxSizePerTenant, q.MaxSizePerTenantBytes, err = size()
-		case name == "max_size_per_tenant" && q == nil:
-			d.stream.HasMaxSizePerTenant, d.stream.MaxSizePerTenantBytes, err = size()
-		case name == "max_age" && q == nil && isNull:
-			d.stream.HasMaxAge, d.stream.MaxAgeMicros = false, 0
-		case name == "max_age" && q == nil:
-			d.stream.HasMaxAge = true
-			d.stream.MaxAgeMicros, err = settingMicros(lit.Text)
-		case name == "on_full" && q == nil && lit.Text == "REJECT":
-			d.stream.OnFull = catalog.OnFullReject
-		case name == "on_full" && q == nil && lit.Text == "DROP_OLDEST":
-			d.stream.OnFull = catalog.OnFullDropOldest
-		case name == "max_inflight" && q != nil:
-			q.MaxInflight, err = settingCount(lit.Text)
-		case name == "max_inflight_per_tenant" && q != nil:
-			q.MaxInflightPerTenant, err = settingCount(lit.Text)
-		case name == "max_deliver" && q != nil:
-			q.MaxDeliver, err = strconv.ParseUint(lit.Text, 10, 64)
-		case name == "ack_wait" && q != nil:
-			var wait int64
-			wait, err = settingMicros(lit.Text)
-			q.AckWait = ids.DurationMicros(wait)
-		default:
-			return sqlmodel.NotRunForm("the setting %s = %s of a %s", name, lit.Text, d.kind())
-		}
-		if err != nil {
-			return fmt.Errorf("the setting %s: %w", st.Name.Name, err)
-		}
+	if renamed {
+		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, oldName))] = true
+		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, newName)))
 	}
 	return nil
-}
-
-// settingCount returns the count of a setting of the load, such as 16.
-func settingCount(text string) (opt.Val[uint64], error) {
-	n, err := strconv.ParseUint(text, 10, 64)
-	if err != nil {
-		return opt.None[uint64](), err
-	}
-	return opt.Some(n), nil
-}
-
-// settingBytes returns the bytes of a size of the load, such as '4 MiB'.
-func settingBytes(text string) (uint64, error) {
-	n, unit, ok := strings.Cut(text, " ")
-	shift := map[string]uint{"B": 0, "KiB": 10, "MiB": 20, "GiB": 30}[unit]
-	v, err := strconv.ParseUint(n, 10, 64)
-	if !ok || err != nil || (shift == 0 && unit != "B") {
-		return 0, fmt.Errorf("the size %q is not one of the load", text)
-	}
-	return v << shift, nil
-}
-
-// settingMicros returns the microseconds of a period of the load, such as
-// '10 seconds' or '1 hour'.
-func settingMicros(text string) (int64, error) {
-	n, unit, ok := strings.Cut(text, " ")
-	per := map[string]time.Duration{"second": time.Second, "seconds": time.Second, "hour": time.Hour, "hours": time.Hour}[unit]
-	v, err := strconv.ParseInt(n, 10, 64)
-	if !ok || err != nil || per == 0 {
-		return 0, fmt.Errorf("the period %q is not one of the load", text)
-	}
-	return (time.Duration(v) * per).Microseconds(), nil
 }
 
 // eventDefIn returns the definition of the Stream or the Queue id that the
 // entry with the changes ch writes.
-func eventDefIn(ch *entryChanges, id catalog.ObjectID) (eventDef, bool) {
+func eventDefIn(ch *entryChanges, id catalog.ObjectID) (sqlmodel.EventDef, bool) {
 	if s := ch.streams[id]; s != nil {
-		return eventDef{stream: s}, true
+		return sqlmodel.EventDef{Stream: s}, true
 	}
 	if q := ch.queues[id]; q != nil {
-		return eventDef{queue: q}, true
+		return sqlmodel.EventDef{Queue: q}, true
 	}
-	return eventDef{}, false
+	return sqlmodel.EventDef{}, false
 }
 
 // checkEventAlters checks the definitions of the objects of the changes that
@@ -1189,9 +557,12 @@ func eventDefIn(ch *entryChanges, id catalog.ObjectID) (eventDef, bool) {
 // ALTER statements of the objects in the batch b. add adds a violation
 // about the entry.
 func (c *TxChecker) checkEventAlters(lsn logentry.LSN, b *batchRun, ch *entryChanges, add func(invariant, format string, args ...any)) {
-	e := b.events
+	e := b.ddl.Events()
+	created := e.Created()
+	altered := e.Altered()
+	names := e.Names()
 	explained := map[catalog.ObjectID]bool{}
-	for _, name := range slices.Sorted(maps.Keys(e.created)) {
+	for _, name := range slices.Sorted(maps.Keys(created)) {
 		id := ch.streamNames[name]
 		explained[id] = true
 		d, ok := eventDefIn(ch, id)
@@ -1199,29 +570,29 @@ func (c *TxChecker) checkEventAlters(lsn logentry.LSN, b *batchRun, ch *entryCha
 			add("TX-2", "does not write the definition of the object %s of its statement", name)
 			continue
 		}
-		if err := sameCreatedEvents(e.created[name], d); err != nil {
+		if err := sqlmodel.SameCreatedEvents(created[name], d); err != nil {
 			add("TX-2", "creates the object %s with another definition than its statement: %v", name, err)
 		}
 	}
-	for _, id := range slices.Sorted(maps.Keys(e.altered)) {
-		a := e.altered[id]
+	for _, id := range slices.Sorted(maps.Keys(altered)) {
+		a := altered[id]
 		explained[id] = true
 		got, ok := eventDefIn(ch, id)
 		if !ok {
-			add("TX-2", "does not write the definition of the %s %s of its ALTER statements", a.before.kind(), a.from)
+			add("TX-2", "does not write the definition of the %s %s of its ALTER statements", a.Before.Kind(), a.From)
 			continue
 		}
-		if got.kind() != a.before.kind() {
-			add("TX-2", "writes the %s %s as a %s", a.before.kind(), a.from, got.kind())
+		if got.Kind() != a.Before.Kind() {
+			add("TX-2", "writes the %s %s as a %s", a.Before.Kind(), a.From, got.Kind())
 			continue
 		}
-		gotShape, err := shapeOf(sqlmodel.EventTable(id, got.schema()))
+		gotShape, err := shapeOf(sqlmodel.EventTable(id, got.Schema()))
 		if err != nil {
-			add("TX-2", "writes the definition of the %s %s, whose columns do not decode: %v", got.kind(), a.from, err)
+			add("TX-2", "writes the definition of the %s %s, whose columns do not decode: %v", got.Kind(), a.From, err)
 			continue
 		}
-		want := a.shape.Clone()
-		cols := got.schema().Columns
+		want := a.Shape.Clone()
+		cols := got.Schema().Columns
 		for _, w := range want.NowColumns() {
 			pos := slices.IndexFunc(cols, func(c catalog.Column) bool { return c.ID == w.ID })
 			if pos < 0 {
@@ -1230,24 +601,24 @@ func (c *TxChecker) checkEventAlters(lsn logentry.LSN, b *batchRun, ch *entryCha
 			origin, _ := gotShape.Origin(w.ID)
 			v, err := originValue(cols[pos])
 			if err != nil || v.Timestamp == nil {
-				add("TX-3", "gives the column %s of the %s %s, which ADD COLUMN added with the DEFAULT NOW(), the value %s in the events from before it, which is no time", w.Name, got.kind(), a.from, origin)
+				add("TX-3", "gives the column %s of the %s %s, which ADD COLUMN added with the DEFAULT NOW(), the value %s in the events from before it, which is no time", w.Name, got.Kind(), a.From, origin)
 				continue
 			}
 			at, err := history.ParseTimestamp(*v.Timestamp)
 			if err != nil || at.After(c.leaderTime[lsn].Truncate(time.Microsecond).Add(time.Microsecond)) {
-				add("TX-7", "gives the column %s of the %s %s, which ADD COLUMN added with the DEFAULT NOW(), the time %s in the events from before it, after the leader time %s of the entry", w.Name, got.kind(), a.from, *v.Timestamp, c.leaderTime[lsn])
+				add("TX-7", "gives the column %s of the %s %s, which ADD COLUMN added with the DEFAULT NOW(), the time %s in the events from before it, after the leader time %s of the entry", w.Name, got.Kind(), a.From, *v.Timestamp, c.leaderTime[lsn])
 			}
 			want.SetOrigin(w.ID, origin)
 			c.nowOrigins[lsn] = append(c.nowOrigins[lsn], v)
 		}
 		if d := sqlmodel.DiffShapes(want, gotShape); d != "" {
-			add("TX-2", "writes a definition of the %s %s that its ALTER statements do not give: %s", got.kind(), a.from, d)
+			add("TX-2", "writes a definition of the %s %s that its ALTER statements do not give: %s", got.Kind(), a.From, d)
 		}
-		if w, g := a.settings.settings(), got.settings(); w != g {
-			add("TX-2", "writes the settings %s of the %s %s, and its ALTER statements give %s", g, got.kind(), a.from, w)
+		if w, g := a.Settings.Settings(), got.Settings(); w != g {
+			add("TX-2", "writes the settings %s of the %s %s, and its ALTER statements give %s", g, got.Kind(), a.From, w)
 		}
-		if a.to != a.from && ch.streamNames[a.to] != id {
-			add("TX-2", "does not give the %s %s the name %s of its RENAME TO", got.kind(), a.from, a.to)
+		if a.To != a.From && ch.streamNames[a.To] != id {
+			add("TX-2", "does not give the %s %s the name %s of its RENAME TO", got.Kind(), a.From, a.To)
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(ch.streamNames)) {
@@ -1255,14 +626,14 @@ func (c *TxChecker) checkEventAlters(lsn logentry.LSN, b *batchRun, ch *entryCha
 		if !IsAlterEventsName(name) {
 			continue
 		}
-		if _, created := e.created[name]; !created && e.names[name] != id {
+		if _, isCreated := created[name]; !isCreated && names[name] != id {
 			add("TX-2", "gives the object %d the name %s, which no statement of the batch gives it", id, name)
 		}
 	}
 	written := slices.Concat(slices.Collect(maps.Keys(ch.queues)), slices.Collect(maps.Keys(ch.streams)))
 	slices.Sort(written)
 	for _, id := range written {
-		if _, isQueue := ch.queues[id]; (isQueue || c.model.events.owns(id)) && !explained[id] && !createdLoadQueue(b, ch, id) {
+		if _, isQueue := ch.queues[id]; (isQueue || c.model.events.hist.Owns(id)) && !explained[id] && !createdLoadQueue(b, ch, id) {
 			add("TX-2", "writes the definition of the object %d, which no statement of the batch creates or changes", id)
 		}
 	}
@@ -1272,66 +643,12 @@ func (c *TxChecker) checkEventAlters(lsn logentry.LSN, b *batchRun, ch *entryCha
 // (streamSpecOf) of the batch b, whose entry has the changes ch, creates the
 // object id: the checks of the Streams compare its definition (sameQueue).
 func createdLoadQueue(b *batchRun, ch *entryChanges, id catalog.ObjectID) bool {
-	for name := range b.createdQueues {
+	for name := range b.ddl.CreatedQueues() {
 		if ch.streamNames[name] == id {
 			return true
 		}
 	}
 	return false
-}
-
-// sameCreatedEvents returns an error when d is not the definition that the
-// CREATE STREAM or the CREATE QUEUE s of the load gives: the kind, the names
-// of the columns in their order, TENANT KEY, and the settings that the
-// statement writes.
-func sameCreatedEvents(s syntax.Statement, d eventDef) error {
-	var def *syntax.EventDef
-	kind := catalog.KindStream
-	switch s := s.(type) {
-	case *syntax.CreateStream:
-		def = &s.EventDef
-	case *syntax.CreateQueue:
-		def, kind = &s.EventDef, catalog.KindQueue
-	}
-	if d.kind() != kind {
-		return fmt.Errorf("the definition is of a %s, and the statement creates a %s", d.kind(), kind)
-	}
-	var want, got []string
-	for _, c := range def.Columns {
-		want = append(want, c.Name.Name)
-	}
-	schema := d.schema()
-	for _, c := range schema.Columns {
-		got = append(got, c.Name)
-	}
-	if !slices.Equal(want, got) {
-		return fmt.Errorf("the events have the columns %v, and the statement gives %v", got, want)
-	}
-	tenant := ""
-	if pos, ok := sqlmodel.EventTable(d.id(), schema).ColumnIndex(schema.TenantColumn); ok && schema.HasTenant() {
-		tenant = schema.Columns[pos].Name
-	}
-	if def.TenantKey != nil && def.TenantKey.Name != tenant || def.TenantKey == nil && tenant != "" {
-		return fmt.Errorf("the events have the TENANT KEY %q, and the statement gives another", tenant)
-	}
-	set := d.clone()
-	if err := applyEventSettings(set, def.Settings); err != nil {
-		return err
-	}
-	if w, g := set.settings(), d.settings(); w != g {
-		return fmt.Errorf("the settings are %s, and the statement gives %s", g, w)
-	}
-	return nil
-}
-
-// versionAt returns the definition of the object id at lsn.
-func (m *eventModel) versionAt(id catalog.ObjectID, lsn logentry.LSN) (eventVersion, bool) {
-	vs := m.versions[id]
-	k, _ := slices.BinarySearchFunc(vs, lsn+1, func(v eventVersion, at logentry.LSN) int { return cmp.Compare(v.lsn, at) })
-	if k == 0 {
-		return eventVersion{}, false
-	}
-	return vs[k-1], true
 }
 
 // eventStreamName is the name that the checks of the Streams give the
@@ -1351,17 +668,17 @@ func (c *TxChecker) alterEmits(i, j int, w wantEvent, s *syntax.Emit, params []h
 	if lsns := c.committed[i]; len(lsns) > 0 {
 		at = lsns[len(lsns)-1] - 1
 	}
-	ids := c.model.events.idsOf(w.stream, 0, at)
-	v, ok := eventVersion{}, len(ids) > 0
+	ids := c.model.events.hist.IDsOf(w.stream, 0, at)
+	v, ok := sqlmodel.EventVersion{}, len(ids) > 0
 	if ok {
-		v, ok = c.model.events.versionAt(ids[len(ids)-1], at)
+		v, ok = c.model.events.hist.VersionAt(ids[len(ids)-1], at)
 	}
 	if !ok {
 		w.payload = fmt.Sprintf("<an EMIT to %s, which no definition at LSN %d names>", w.stream, at)
 		return []wantEvent{w}, nil
 	}
 	if s.OnRowErrorSkip {
-		rows, err := c.emitRowOutcomes(v.table, s, params, op.Request.Tenant)
+		rows, err := c.emitRowOutcomes(v.Table, s, params, op.Request.Tenant)
 		if err != nil {
 			return nil, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
 		}
@@ -1371,24 +688,24 @@ func (c *TxChecker) alterEmits(i, j int, w wantEvent, s *syntax.Emit, params []h
 				continue
 			}
 			e := w
-			e.stream, e.typ, e.payload = eventStreamName(v.def.id()), "", eventValuesText(v.table.Columns, r.Values)
+			e.stream, e.typ, e.payload = eventStreamName(v.Def.ID()), "", eventValuesText(v.Table.Columns, r.Values)
 			e.vis.row, e.vis.skips = k, true
 			out = append(out, e)
 		}
 		return out, nil
 	}
-	rows, err := c.emitRows(v.table, s, params, op.Request.Tenant)
+	rows, err := c.emitRows(v.Table, s, params, op.Request.Tenant)
 	if sqlmodel.NotRun(err) {
 		return nil, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
 	}
 	if err != nil {
-		w.stream, w.payload = eventStreamName(v.def.id()), fmt.Sprintf("<an EMIT that fails on the definition at LSN %d: %v>", v.lsn, err)
+		w.stream, w.payload = eventStreamName(v.Def.ID()), fmt.Sprintf("<an EMIT that fails on the definition at LSN %d: %v>", v.LSN, err)
 		return []wantEvent{w}, nil
 	}
 	out := make([]wantEvent, 0, len(rows))
 	for _, row := range rows {
 		e := w
-		e.stream, e.typ, e.payload = eventStreamName(v.def.id()), "", eventValuesText(v.table.Columns, row)
+		e.stream, e.typ, e.payload = eventStreamName(v.Def.ID()), "", eventValuesText(v.Table.Columns, row)
 		out = append(out, e)
 	}
 	return out, nil
@@ -1453,19 +770,19 @@ func eventValuesText(cols []catalog.Column, values []history.Value) string {
 func (c *TxChecker) alterEventContent(lsn logentry.LSN, ce *committedEvent, w wantEvent) wantEvent {
 	id := catalog.ObjectID(ce.stream)
 	w.stream, w.typ = eventStreamName(id), ""
-	v, ok := c.model.events.versionAt(id, lsn-1)
+	v, ok := c.model.events.hist.VersionAt(id, lsn-1)
 	if !ok {
 		w.payload = "<an event of an object with no definition>"
 		return w
 	}
-	values, err := decodeEventValues(v.table.Columns, ce.event.Payload)
+	values, err := decodeEventValues(v.Table.Columns, ce.event.Payload)
 	if err != nil {
 		w.payload = fmt.Sprintf("<columns that do not decode: %v>", err)
 		return w
 	}
-	c.model.events.values[ce.event.EventID] = eventValues{cols: v.table.Columns, values: values}
+	c.model.events.values[ce.event.EventID] = eventValues{cols: v.Table.Columns, values: values}
 	c.model.events.byObject[id] = append(c.model.events.byObject[id], ce)
-	w.payload = eventValuesText(v.table.Columns, values)
+	w.payload = eventValuesText(v.Table.Columns, values)
 	return w
 }
 
@@ -1496,11 +813,11 @@ func (c *TxChecker) checkEventLimits(lsn logentry.LSN, appended []*committedEven
 	seen := map[heldScope]bool{}
 	for _, ce := range appended {
 		id := catalog.ObjectID(ce.stream)
-		v, ok := c.model.events.versionAt(id, lsn-1)
+		v, ok := c.model.events.hist.VersionAt(id, lsn-1)
 		if !ok {
 			continue
 		}
-		size, perTenant := v.def.limits()
+		size, perTenant := v.Def.Limits()
 		for _, s := range scopesOf(ce) {
 			if seen[s] {
 				continue
@@ -1509,12 +826,12 @@ func (c *TxChecker) checkEventLimits(lsn logentry.LSN, appended []*committedEven
 			n := sc.bytes[s]
 			switch {
 			case !s.tenant && size > 0 && n > size:
-				c.add("EV-9", "after the committed entry at LSN %d, which appends the event %s, the %s %d holds %d bytes of events on the shard %q, more than its max_size of %d bytes", lsn, EventIDText(ce.event.EventID), v.def.kind(), id, n, s.shard, size)
+				c.add("EV-9", "after the committed entry at LSN %d, which appends the event %s, the %s %d holds %d bytes of events on the shard %q, more than its max_size of %d bytes", lsn, EventIDText(ce.event.EventID), v.Def.Kind(), id, n, s.shard, size)
 			case s.tenant && s.hasTenant && perTenant > 0 && n > perTenant:
-				c.add("EV-9", "after the committed entry at LSN %d, which appends the event %s, the %s %d holds %d bytes of events of the tenant %s, more than its max_size_per_tenant of %d bytes", lsn, EventIDText(ce.event.EventID), v.def.kind(), id, n, s.id, perTenant)
+				c.add("EV-9", "after the committed entry at LSN %d, which appends the event %s, the %s %d holds %d bytes of events of the tenant %s, more than its max_size_per_tenant of %d bytes", lsn, EventIDText(ce.event.EventID), v.Def.Kind(), id, n, s.id, perTenant)
 			}
 		}
-		if v.def.dropsOldest() && slices.ContainsFunc(c.model.events.byObject[id], func(o *committedEvent) bool { return o.removedAt == lsn && o.lsn < lsn }) {
+		if v.Def.DropsOldest() && slices.ContainsFunc(c.model.events.byObject[id], func(o *committedEvent) bool { return o.removedAt == lsn && o.lsn < lsn }) {
 			c.scenes[SceneEventsDropOldest]++
 		}
 	}
@@ -1567,8 +884,8 @@ func readColumnsOf(res history.StepResult) readColumns {
 // so, whose result is res, and which read a state from lower to upper.
 func (c *TxChecker) checkAlterEventRead(i, j int, name string, scheduled bool, q *syntax.Query, res history.StepResult, lower, upper logentry.LSN) {
 	op := c.ops[i]
-	m := c.model.events
-	ids := m.idsOf(name, lower, upper)
+	m := c.model.events.hist
+	ids := m.IDsOf(name, lower, upper)
 	if len(ids) != 1 {
 		c.add("TX-2", "statement %d of operation %d reads %s, which %d objects have from LSN %d to LSN %d", j, op.ID, name, len(ids), lower, upper)
 		return
@@ -1605,15 +922,15 @@ func (c *TxChecker) checkAlterEventRead(i, j int, name string, scheduled bool, q
 	// that it returned.
 	var why string
 	matched := false
-	versions := m.within(id, lower, upper)
+	versions := m.Within(id, lower, upper)
 	all := selectsAll(q)
 	for k := len(versions) - 1; k >= 0 && !matched; k-- {
-		d := c.readValuesDiff(versions[k].table, rc, res.Rows, read, all)
+		d := c.readValuesDiff(versions[k].Table, rc, res.Rows, read, all)
 		if matched = d == ""; !matched && why == "" {
 			why = d
 		}
 		if matched {
-			c.countReadScenes(op, versions[k].table, rc, all, read, scheduled)
+			c.countReadScenes(op, versions[k].Table, rc, all, read, scheduled)
 		}
 	}
 	if !matched {
@@ -1631,7 +948,7 @@ func (c *TxChecker) checkAlterEventRead(i, j int, name string, scheduled bool, q
 	if !bySeq && !wholeRead(q, op.Request.Steps[j]) {
 		return
 	}
-	for _, ce := range m.byObject[id] {
+	for _, ce := range c.model.events.byObject[id] {
 		if bySeq && ce.event.Seq != seq {
 			continue
 		}
@@ -1759,18 +1076,9 @@ func (c *TxChecker) readValuesDiff(t *catalog.Table, rc readColumns, rows [][]hi
 }
 
 // projectEventValue returns the value that the column col gives the event
-// whose columns at its commit had the values ev: the value of the column of
-// the same ID through the changes of its type, or the value that ADD COLUMN
-// gave the events from before the column.
+// whose columns at its commit had the values ev (sqlmodel.ProjectEventValue).
 func projectEventValue(ev eventValues, col catalog.Column) (history.Value, error) {
-	k := slices.IndexFunc(ev.cols, func(c catalog.Column) bool { return c.ID == col.ID })
-	if k >= 0 {
-		return sqlmodel.ProjectValue(ev.values[k], ev.cols[k].Type, col.Type), nil
-	}
-	if !col.HasOriginDefault {
-		return history.NullValue(), nil
-	}
-	return originValue(col)
+	return sqlmodel.ProjectEventValue(ev.cols, ev.values, col, originValue)
 }
 
 // countReadScenes counts the scenes of a read by op of the events read with
@@ -1891,13 +1199,14 @@ func (c *TxChecker) checkEventStraddles() {
 func (c *TxChecker) eventPeers(b *batchRun, id catalog.ObjectID, t *catalog.Table, ch *entryChanges, add func(invariant, format string, args ...any)) bool {
 	var unlinked, added []catalog.IncomingTableLink
 	names := false
-	for _, eid := range slices.Sorted(maps.Keys(b.events.altered)) {
-		a := b.events.altered[eid]
+	altered := b.ddl.Events().Altered()
+	for _, eid := range slices.Sorted(maps.Keys(altered)) {
+		a := altered[eid]
 		after, ok := eventDefIn(ch, eid)
 		if !ok {
 			continue
 		}
-		before, now := a.before.schema().Links, after.schema().Links
+		before, now := a.Before.Schema().Links, after.Schema().Links
 		for _, l := range before {
 			if l.TargetTable != id {
 				continue

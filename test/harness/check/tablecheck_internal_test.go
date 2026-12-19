@@ -175,10 +175,15 @@ func TestCheckRaisesChecksEachNumberAgainstTheRaisesBeforeIt(t *testing.T) {
 		}
 	}
 	check := func(first, second int64) []history.Violation {
-		b := newBatchRun(nil, nil, "")
-		b.cat = cat
+		b := &batchRun{
+			ddl:            sqlmodel.NewDDLBatch(cat),
+			numbers:        map[string][]history.Value{},
+			counters:       map[string]bool{},
+			raises:         map[string][]counterRaise{},
+			recorded:       map[string][]history.Value{},
+		}
 		recorded := []history.Value{history.Int64Value(first), history.Int64Value(second)}
-		b.recorded = map[string][]history.Value{key: recorded}
+		b.recorded[key] = recorded
 		b.numbers[key] = slices.Clone(recorded)
 		raise(b, 10)
 		insert(b)

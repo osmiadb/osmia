@@ -453,8 +453,9 @@ func SynthesizeProbes(cluster *Cluster, db *ShadowDB, sc *Scenario, txARes *TxSh
 		cov := target.MainScan.Cover
 		// Pick a live row on t that matches the scan (use a row whose PK/RowID is in the scan or matches WHERE).
 		var hitRows []ShadowRow
+		pred := stmt.Where.compile(t, nil)
 		for _, row := range db.Table(ten, t.Name).Rows {
-			if stmt.Where == nil || stmt.Where.Eval(row.Values, nil, nil) == TruthTrue {
+			if pred == nil || pred.eval(row.Values, nil, nil) == TruthTrue {
 				hitRows = append(hitRows, row)
 			}
 		}
@@ -728,8 +729,9 @@ func SynthesizeProbes(cluster *Cluster, db *ShadowDB, sc *Scenario, txARes *TxSh
 		// Update a row that the statement returns, or else the first row.
 		rows := db.Table(ten, t.Name).Rows
 		var row *ShadowRow
+		pred := stmt.Where.compile(t, nil)
 		for i := range rows {
-			if stmt.Where.Eval(rows[i].Values, nil, nil) == TruthTrue {
+			if pred.eval(rows[i].Values, nil, nil) == TruthTrue {
 				row = &rows[i]
 				break
 			}

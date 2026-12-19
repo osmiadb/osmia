@@ -174,7 +174,7 @@ func (c *TxChecker) eventsLinkTo(b *batchRun, ch *entryChanges, target catalog.O
 			return true
 		}
 	}
-	for name := range b.droppedStreams {
+	for name := range b.ddl.DroppedStreams() {
 		if t := c.streams.tables[name]; t != nil && slices.ContainsFunc(t.Links, func(l catalog.Link) bool { return l.TargetTable == target }) {
 			return true
 		}

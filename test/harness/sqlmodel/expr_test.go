@@ -154,6 +154,8 @@ func TestTheModelGivesWhatTheRulesOfTheExpressionsSay(t *testing.T) {
 		{"(k, i) IN (SELECT ex.k, ex.i FROM ex)", nil, `[{"bool":true}]`},
 		{"(k, 7) IN (SELECT ex.k, NULL FROM ex)", nil, `[{"null":true}]`},
 		{"i BETWEEN NULL AND 10", nil, `[{"null":true}]`},
+		{"i BETWEEN 10 AND NULL", nil, `[{"null":true}]`},
+		{"i NOT BETWEEN 10 AND NULL", nil, `[{"null":true}]`},
 		{"s || NULL", nil, `[{"null":true}]`},
 		{"y || X'00'", nil, `[{"bytes":"00ff00"}]`},
 		// LIKE.

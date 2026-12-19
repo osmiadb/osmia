@@ -61,4 +61,11 @@
 // NOW() and uuidv7() (Volatile), the keys and the entries of the Table /
 // State layer, and the value of the rows from before ADD COLUMN that a
 // definition encodes (ShapeOf) come from the caller.
+//
+// DDLBatch (ddl.go) and EventHistory / EventBatch (ddl_events.go) own the
+// logical DDL and schema evolution for tables, nominal types, Streams, and
+// Queues (CREATE, DROP, ALTER, RENAME, row projection across schema changes,
+// incoming link deltas, and type dependency checks). BindPred (pred.go)
+// binds a syntax.Expr predicate tree once against a table (and optional outer
+// table) for repeated 3-valued evaluation without re-parsing SQL text.
 package sqlmodel

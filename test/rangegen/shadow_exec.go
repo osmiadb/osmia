@@ -560,7 +560,6 @@ func pkEmptyOf(n *BMNode, outerRow []Value, dynSets map[*Expr]*DynInSet) (empty,
 	// does not.
 	nulls := n.Unique != nil
 	for _, term := range n.KeyTerms {
-		//exhaustive:ignore
 		switch term.Kind {
 		case ExprEq:
 			if term.Op.Eval(outerRow).Null {
@@ -606,6 +605,9 @@ func pkEmptyOf(n *BMNode, outerRow []Value, dynSets map[*Expr]*DynInSet) (empty,
 					unknown, empty = true, true
 				}
 			}
+		case ExprAnd, ExprOr, ExprNot, ExprIsNotNull, ExprNeq, ExprNotIn,
+			ExprNotBetween, ExprHas, ExprHasAny, ExprHasAll, ExprArrEq,
+			ExprOptional:
 		}
 	}
 	return empty, unknown, nullFalse
@@ -638,7 +640,7 @@ func execSelect(db *ShadowDB, ten string, ps *PlannedStmt, pageReq *ShadowPageRe
 	// evaluating fixed expressions in range/bitmap before scanning outer table).
 	var dynSets map[*Expr]*DynInSet
 	if ps.InQueryRef != nil && ps.SubScan != nil {
-		subRows, err := execNonPaginatedScan(db, ten, ps.SubScan, ps.InQueryRef.InQuery.SubWhere, nil, nil, 0, rec)
+		subRows, err := execNonPaginatedScan(db, ten, ps.SubScan, ps.InQueryRef.InQuery.SubWhere, nil, nil, nil, 0, rec)
 		if err != nil {
 			return StepResult{}, err
 		}
@@ -675,20 +677,23 @@ func execSelect(db *ShadowDB, ten string, ps *PlannedStmt, pageReq *ShadowPageRe
 	if stmt.Kind == StmtSelectCorrSub {
 		// Scan outer table WITHOUT residual filtering first so we can apply
 		// left-to-right allHold and run subquery on TruthTrue or TruthUnknown rows!
-		outerCands, err := execNonPaginatedScanRaw(db, ten, sp, stmt.Where, nil, dynSets, 0, rec)
+		outerCands, err := execNonPaginatedScanRaw(db, ten, sp, stmt.Where, nil, nil, dynSets, 0, rec)
 		if err != nil {
 			return StepResult{}, err
 		}
+		outerPred := stmt.Where.compile(sp.Table, nil)
+		outerInSets := outerPred.prepareInSets(dynSets)
+		subPred := stmt.SubWhere.compile(ps.SubScan.Table, sp.Table)
 		for _, orow := range outerCands {
 			outerTruth := TruthTrue
-			if stmt.Where != nil {
-				outerTruth = stmt.Where.Eval(orow.Values, nil, dynSets)
+			if outerPred != nil {
+				outerTruth = outerPred.eval(orow.Values, nil, outerInSets)
 			}
 			if outerTruth == TruthFalse {
 				continue
 			}
 			// Run correlated subquery (SELECT count(*) FROM b WHERE SubWhere) with orow as outerRow!
-			if _, err := execNonPaginatedScan(db, ten, ps.SubScan, stmt.SubWhere, orow.Values, nil, 0, rec); err != nil {
+			if _, err := execScanWithPred(db, ten, ps.SubScan, stmt.SubWhere, subPred, sp.Table, orow.Values, nil, 0, rec, true); err != nil {
 				return StepResult{}, err
 			}
 			// (SELECT count(*) ...) >= 0 is always TruthTrue!
@@ -698,7 +703,7 @@ func execSelect(db *ShadowDB, ten string, ps *PlannedStmt, pageReq *ShadowPageRe
 		}
 	} else {
 		var err error
-		matched, err = execNonPaginatedScan(db, ten, sp, stmt.Where, nil, dynSets, scanLimit, rec)
+		matched, err = execNonPaginatedScan(db, ten, sp, stmt.Where, nil, nil, dynSets, scanLimit, rec)
 		if err != nil {
 			return StepResult{}, err
 		}
@@ -846,7 +851,6 @@ func execSelect(db *ShadowDB, ten string, ps *PlannedStmt, pageReq *ShadowPageRe
 	out := make([][]Value, 0, len(matched))
 	for _, r := range matched {
 		var projRow []Value
-		//exhaustive:ignore
 		switch stmt.Proj {
 		case ProjAll:
 			projRow = slices.Clone(r.Values)
@@ -861,7 +865,7 @@ func execSelect(db *ShadowDB, ten string, ps *PlannedStmt, pageReq *ShadowPageRe
 				}
 				projRow = append(projRow, v)
 			}
-		default:
+		case ProjCount, ProjFixedAndTenant, ProjPKOnly, ProjCoveredReverseOrUnique, ProjGroupByBarrier:
 			for _, c := range stmt.ProjCols {
 				projRow = append(projRow, r.Values[c])
 			}
@@ -877,23 +881,31 @@ func execSelect(db *ShadowDB, ten string, ps *PlannedStmt, pageReq *ShadowPageRe
 
 // execNonPaginatedScan scans sp, applies residual WHERE, enforces limit (when
 // > 0), and records every physical ReadSpan in rec.
-func execNonPaginatedScan(db *ShadowDB, ten string, sp *ScanPlan, where *Expr, outerRow []Value, dynSets map[*Expr]*DynInSet, limit int, rec *readRecorder) ([]ShadowRow, error) {
-	raw, err := execNonPaginatedScanRaw(db, ten, sp, where, outerRow, dynSets, 0, nil)
-	_ = raw
-	if err != nil {
-		return nil, err
+func execNonPaginatedScan(db *ShadowDB, ten string, sp *ScanPlan, where *Expr, outerTable *TableDef, outerRow []Value, dynSets map[*Expr]*DynInSet, limit int, rec *readRecorder) ([]ShadowRow, error) {
+	return execScanWithFilter(db, ten, sp, where, outerTable, outerRow, dynSets, limit, rec, true)
+}
+
+func execNonPaginatedScanRaw(db *ShadowDB, ten string, sp *ScanPlan, where *Expr, outerTable *TableDef, outerRow []Value, dynSets map[*Expr]*DynInSet, limit int, rec *readRecorder) ([]ShadowRow, error) {
+	return execScanWithFilter(db, ten, sp, where, outerTable, outerRow, dynSets, limit, rec, false)
+}
+
+func execScanWithFilter(db *ShadowDB, ten string, sp *ScanPlan, where *Expr, outerTable *TableDef, outerRow []Value, dynSets map[*Expr]*DynInSet, limit int, rec *readRecorder, filterResidual bool) ([]ShadowRow, error) {
+	var pred *compiledPred
+	if filterResidual && where != nil {
+		pred = where.compile(sp.Table, outerTable)
 	}
-	// Run with actual recorder and early-stop limit aware of residual WHERE.
-	return execScanWithFilter(db, ten, sp, where, outerRow, dynSets, limit, rec, true)
+	return execScanWithPred(db, ten, sp, where, pred, outerTable, outerRow, dynSets, limit, rec, filterResidual)
 }
 
-func execNonPaginatedScanRaw(db *ShadowDB, ten string, sp *ScanPlan, where *Expr, outerRow []Value, dynSets map[*Expr]*DynInSet, limit int, rec *readRecorder) ([]ShadowRow, error) {
-	return execScanWithFilter(db, ten, sp, where, outerRow, dynSets, limit, rec, false)
-}
-
-func execScanWithFilter(db *ShadowDB, ten string, sp *ScanPlan, where *Expr, outerRow []Value, dynSets map[*Expr]*DynInSet, limit int, rec *readRecorder, filterResidual bool) ([]ShadowRow, error) {
+func execScanWithPred(db *ShadowDB, ten string, sp *ScanPlan, where *Expr, pred *compiledPred, outerTable *TableDef, outerRow []Value, dynSets map[*Expr]*DynInSet, limit int, rec *readRecorder, filterResidual bool) ([]ShadowRow, error) {
 	t := sp.Table
 	ts := db.Table(ten, t.Name)
+	var activePred *compiledPred
+	if filterResidual {
+		activePred = pred
+	}
+	inSets := activePred.prepareInSets(dynSets)
+	hOuter := rowToHistory(outerRow)
 
 	switch sp.Kind {
 	case PlanPK, PlanUnique:
@@ -916,7 +928,7 @@ func execScanWithFilter(db *ShadowDB, ten string, sp *ScanPlan, where *Expr, out
 					if !span.MatchesWriteKey(WriteKey{Tenant: ten, Table: t.Name, Kind: KSRow, PK: pk}) {
 						continue
 					}
-					if filterResidual && where != nil && where.Eval(r.Values, outerRow, dynSets) != TruthTrue {
+					if activePred != nil && activePred.evalPrepared(r.Values, hOuter, inSets) != TruthTrue {
 						continue
 					}
 					out = append(out, r.Clone())
@@ -951,7 +963,7 @@ func execScanWithFilter(db *ShadowDB, ten string, sp *ScanPlan, where *Expr, out
 						PointPK: pk,
 					})
 				}
-				if filterResidual && where != nil && where.Eval(r.Values, outerRow, dynSets) != TruthTrue {
+				if activePred != nil && activePred.evalPrepared(r.Values, hOuter, inSets) != TruthTrue {
 					continue
 				}
 				out = append(out, r.Clone())
@@ -967,13 +979,17 @@ func execScanWithFilter(db *ShadowDB, ten string, sp *ScanPlan, where *Expr, out
 		// PageScanNoLimit), which takes the rows that a LIMIT wants.
 		if len(sp.BMOrderCols) > 0 && !sp.OrderByKey {
 			res := shadowOrderScan(db, ten, sp, orderScanReq{
-				where:    where,
-				outerRow: outerRow,
-				dynSets:  dynSets,
-				filter:   filterResidual,
-				residual: limit > 0 && where != nil && !sp.BMExact,
-				want:     limit,
-				limit:    limit,
+				where:      where,
+				pred:       activePred,
+				inSets:     inSets,
+				hOuter:     hOuter,
+				outerTable: outerTable,
+				outerRow:   outerRow,
+				dynSets:    dynSets,
+				filter:     filterResidual,
+				residual:   limit > 0 && where != nil && !sp.BMExact,
+				want:       limit,
+				limit:      limit,
 			}, rec)
 			return res.rows, nil
 		}
@@ -1022,7 +1038,7 @@ func execScanWithFilter(db *ShadowDB, ten string, sp *ScanPlan, where *Expr, out
 					if whereSet != nil && !whereSet[r.RowID] {
 						continue
 					}
-					if filterResidual && where != nil && where.Eval(r.Values, outerRow, dynSets) != TruthTrue {
+					if activePred != nil && activePred.evalPrepared(r.Values, hOuter, inSets) != TruthTrue {
 						continue
 					}
 					out = append(out, r.Clone())
@@ -1080,7 +1096,7 @@ func execScanWithFilter(db *ShadowDB, ten string, sp *ScanPlan, where *Expr, out
 					rec.add(ReadSpan{Source: rowSrc, Tenant: ten, Table: t.Name, Kind: SpanTableRowPoint, PointPK: ExtractPK(t, r.Values)})
 				}
 			}
-			if filterResidual && where != nil && where.Eval(r.Values, outerRow, dynSets) != TruthTrue {
+			if activePred != nil && activePred.evalPrepared(r.Values, hOuter, inSets) != TruthTrue {
 				continue
 			}
 			out = append(out, r.Clone())
@@ -1360,7 +1376,6 @@ func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, oute
 			}
 			return tSet, fSet
 		}
-		//exhaustive:ignore
 		switch n.Kind {
 		case ExprNot:
 			ct, cf := eval(n.Children[0], needFalse, needTrue)
@@ -1438,6 +1453,9 @@ func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, oute
 				}
 			}
 			return ct, fs
+		case ExprEq, ExprIn, ExprInQuery, ExprRange, ExprBetween, ExprIsNull,
+			ExprIsNotNull, ExprNeq, ExprNotIn, ExprNotBetween, ExprHas,
+			ExprHasAny, ExprHasAll, ExprArrEq, ExprInArray, ExprOptional:
 		}
 
 		if n.IsPK {
@@ -1571,7 +1589,6 @@ func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, oute
 
 		ix := n.Index
 		src := bmIndexSource(sp, ix.Name)
-		//exhaustive:ignore
 		switch n.Kind {
 		case ExprEq:
 			v := n.Leaf.Op.Eval(outerRow)
@@ -1839,6 +1856,8 @@ func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, oute
 				fs = deriveFalse(ix, src, tsSet, covered)
 			}
 			return tsSet, fs
+		case ExprAnd, ExprOr, ExprNot, ExprIsNotNull, ExprNeq, ExprNotIn,
+			ExprNotBetween, ExprArrEq, ExprNotDistinct, ExprOptional:
 		}
 		return map[uint64]bool{}, map[uint64]bool{}
 	}
@@ -1876,7 +1895,6 @@ func buildKeyRangeSpans(sp *ScanPlan, where *Expr, outerRow []Value, dynSets map
 			if term.Col != col {
 				continue
 			}
-			//exhaustive:ignore
 			switch term.Kind {
 			case ExprEq:
 				v := term.Op.Eval(outerRow)
@@ -1926,6 +1944,9 @@ func buildKeyRangeSpans(sp *ScanPlan, where *Expr, outerRow []Value, dynSets map
 						upperBounds = append(upperBounds, b)
 					}
 				}
+			case ExprAnd, ExprOr, ExprNot, ExprIsNotNull, ExprNeq, ExprNotIn,
+				ExprNotBetween, ExprHas, ExprHasAny, ExprHasAll, ExprArrEq,
+				ExprOptional:
 			}
 		}
 
@@ -2133,7 +2154,7 @@ func execPaginatedSelect(db *ShadowDB, ten string, ps *PlannedStmt, dynSets map[
 
 	// Non-key-order heap pagination (PageNonKeyOrderHeap): scans entire range!
 	if sp.KeyOrder == KeyOrderNone {
-		allMatched, err := execNonPaginatedScan(db, ten, sp, stmt.Where, nil, dynSets, 0, rec)
+		allMatched, err := execNonPaginatedScan(db, ten, sp, stmt.Where, nil, nil, dynSets, 0, rec)
 		if err != nil {
 			return StepResult{}, err
 		}
@@ -2270,6 +2291,8 @@ func execPaginatedSelect(db *ShadowDB, ten string, ps *PlannedStmt, dynSets map[
 	scannedEntries := 0
 	inLookahead := false
 	stopped := false
+	pagePred := stmt.Where.compile(t, nil)
+	pageInSets := pagePred.prepareInSets(dynSets)
 
 	for _, s := range baseSpans {
 		if stopped {
@@ -2380,7 +2403,7 @@ func execPaginatedSelect(db *ShadowDB, ten string, ps *PlannedStmt, dynSets map[
 			if !isUnique && whereSet != nil && !whereSet[r.RowID] {
 				continue
 			}
-			if stmt.Where != nil && stmt.Where.Eval(r.Values, nil, dynSets) != TruthTrue {
+			if pagePred != nil && pagePred.eval(r.Values, nil, pageInSets) != TruthTrue {
 				continue
 			}
 			emitted = append(emitted, cp)
@@ -2482,8 +2505,12 @@ func execBitmapKeyOrderPage(db *ShadowDB, ten string, ps *PlannedStmt, dynSets m
 	sk := sp.BMOrderKeys[0]
 	order := sp.CompletedOrder
 
+	orderPred := stmt.Where.compile(t, nil)
+	orderInSets := orderPred.prepareInSets(dynSets)
 	res := shadowOrderScan(db, ten, sp, orderScanReq{
 		where:       stmt.Where,
+		pred:        orderPred,
+		inSets:      orderInSets,
 		dynSets:     dynSets,
 		filter:      true,
 		residual:    stmt.Where != nil && !sp.BMExact,
@@ -2592,7 +2619,7 @@ func compareByOrder(row, boundVals []Value, order []SortKey) int {
 
 func execUpdate(db *ShadowDB, ten string, ps *PlannedStmt, t *TableDef, rec *readRecorder) (StepResult, []ReadSpan, WriteFootprint, bool, error) {
 	stmt := ps.Spec
-	matched, err := execNonPaginatedScan(db, ten, ps.MainScan, stmt.Where, nil, nil, 0, rec)
+	matched, err := execNonPaginatedScan(db, ten, ps.MainScan, stmt.Where, nil, nil, nil, 0, rec)
 	if err != nil {
 		return StepResult{}, nil, WriteFootprint{}, false, err
 	}
@@ -2648,7 +2675,7 @@ func execUpdate(db *ShadowDB, ten string, ps *PlannedStmt, t *TableDef, rec *rea
 
 func execDelete(db *ShadowDB, ten string, ps *PlannedStmt, t *TableDef, rec *readRecorder) (StepResult, []ReadSpan, WriteFootprint, bool, error) {
 	stmt := ps.Spec
-	matched, err := execNonPaginatedScan(db, ten, ps.MainScan, stmt.Where, nil, nil, 0, rec)
+	matched, err := execNonPaginatedScan(db, ten, ps.MainScan, stmt.Where, nil, nil, nil, 0, rec)
 	if err != nil {
 		return StepResult{}, nil, WriteFootprint{}, false, err
 	}
@@ -2931,7 +2958,6 @@ func splitShadowOrderWhere(where *BMNode, oc IndexDef) orderSplit {
 			rem = append(rem, ch)
 			continue
 		}
-		//exhaustive:ignore
 		switch ch.Kind {
 		case ExprEq:
 			v := ch.Leaf.Op.Eval(nil)
@@ -2965,7 +2991,9 @@ func splitShadowOrderWhere(where *BMNode, oc IndexDef) orderSplit {
 			out.excludeNull = true
 		case ExprIsNull:
 			out.nullOnly = true
-		default:
+		case ExprAnd, ExprOr, ExprNot, ExprIn, ExprInQuery, ExprIsNotNull,
+			ExprNeq, ExprNotIn, ExprNotBetween, ExprHas, ExprHasAny,
+			ExprHasAll, ExprArrEq, ExprInArray, ExprOptional:
 			rem = append(rem, ch)
 		}
 	}

@@ -630,8 +630,8 @@ func (c *TxChecker) sharedCommitCandidates(sid ids.ShardID, lsn logentry.LSN) []
 func (c *TxChecker) renamedSharedCandidates(sid ids.ShardID, lsn, at logentry.LSN) []logentry.LSN {
 	floor := c.sharedFloor(sid, lsn, at+1)
 	for _, r := range c.model.renames {
-		if r.lsn <= at {
-			floor = max(floor, r.lsn)
+		if r.LSN <= at {
+			floor = max(floor, r.LSN)
 		}
 	}
 	return c.shard0States(floor, at+1)

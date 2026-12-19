@@ -15,7 +15,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
@@ -68,14 +67,12 @@ type batchRun struct {
 	ch *entryChanges
 	// tenant is the tenant ID of the batch, or "" for none.
 	tenant string
-	// names holds the tables that the batch creates, by their names, with
-	// the IDs and the definitions that the entry gives them, and nil for a
-	// name whose table the batch drops.
-	names map[string]*catalog.Table
-	// tx runs the statements of the model, and cat is the catalog of the
-	// state of the batch.
-	tx  *sqlmodel.Tx
-	cat *sqlmodel.Catalog
+	// ddl holds the logical catalog overlay of the DDL statements of the
+	// batch (created, dropped, altered, and renamed tables, nominal types,
+	// Streams, and Queues).
+	ddl *sqlmodel.DDLBatch
+	// tx runs the statements of the model.
+	tx *sqlmodel.Tx
 	// keyDeletes holds the keys of the catalog that the statements delete:
 	// the names and the descriptors of the tables that they drop.
 	keyDeletes map[string]bool
@@ -84,20 +81,6 @@ type batchRun struct {
 	// so stateAt (whose row map keys are JSON key texts) also sees removals.
 	ranges      []logentry.TableDeleteRange
 	rangeCovers []func(ref rowRef, row []history.Value) bool
-	// created holds the statements that create a table, createdAlters holds
-	// same-batch ALTER TABLE ADD LINK statements on newly created tables,
-	// createdTypes holds CREATE TYPE statements, droppedTypes holds dropped
-	// nominal type names, batchTypes holds nominal types created or dropped in
-	// this batch, and createdStreams holds CREATE STREAM statements.
-	created        map[string]*syntax.CreateTable
-	createdAlters  map[string][]*syntax.AlterTable
-	createdTypes   map[string]*syntax.CreateType
-	droppedTypes   map[string]bool
-	batchTypes     map[string]*catalog.NominalType
-	createdStreams map[string]*syntax.CreateStream
-	// createdQueues holds the CREATE QUEUE statements of the Queues of the
-	// load (streamSpecOf).
-	createdQueues map[string]*syntax.CreateQueue
 	// emitFails, when it is not nil, returns the FailError of an EMIT of a
 	// Stream or a Queue of the load on the state of the batch, or what it
 	// gives for its input rows (txChecker.emitFails).
@@ -110,12 +93,6 @@ type batchRun struct {
 	// alteredConsumers the ALTER CONSUMER statements, in their order.
 	createdConsumers map[string]*syntax.CreateConsumer
 	alteredConsumers []*syntax.AlterConsumer
-	// droppedStreams holds the names of the Streams that the statements
-	// drop.
-	droppedStreams map[string]bool
-	// events holds what the statements do to the Streams and the Queues of
-	// the changes (alterexec.go).
-	events *eventBatch
 	// wrong holds what the entry lacks for the statements to run.
 	wrong []string
 	// ids gives the values of NOW() and uuidv7() of the batch.
@@ -159,11 +136,6 @@ type batchRun struct {
 	// selfDeletes is the number of the statements of the batch that deleted
 	// a row and a row whose link names it.
 	selfDeletes int
-	// altered holds the tables that the ALTER TABLE statements of the batch
-	// change, by their IDs, and renamed the ID of the table of each name
-	// that RENAME TO gives (alterexec.go).
-	altered map[catalog.ObjectID]*alteredTable
-	renamed map[string]catalog.ObjectID
 	// outcomes holds what the last statement that ran gave for its input
 	// rows, or nil (takeOutcomes).
 	outcomes *sqlmodel.RowOutcomes
@@ -223,94 +195,25 @@ func (b *batchRun) editBitmap(key string, off uint16, set, transient bool) {
 
 func newBatchRun(m *txModel, ch *entryChanges, tn string) *batchRun {
 	return &batchRun{
-		m: m, ch: ch, tenant: tn, names: map[string]*catalog.Table{}, keyDeletes: map[string]bool{},
-		created: map[string]*syntax.CreateTable{}, createdAlters: map[string][]*syntax.AlterTable{}, createdTypes: map[string]*syntax.CreateType{}, droppedTypes: map[string]bool{}, batchTypes: map[string]*catalog.NominalType{},
-		createdStreams: map[string]*syntax.CreateStream{}, createdQueues: map[string]*syntax.CreateQueue{}, droppedStreams: map[string]bool{}, createdConsumers: map[string]*syntax.CreateConsumer{}, ids: sqlmodel.AnyVolatile{},
+		m: m, ch: ch, tenant: tn, ddl: sqlmodel.NewDDLBatch(m.catalog()), keyDeletes: map[string]bool{},
+		createdConsumers: map[string]*syntax.CreateConsumer{}, ids: sqlmodel.AnyVolatile{},
 		numbers: map[string][]history.Value{}, counters: map[string]bool{}, raises: map[string][]counterRaise{}, entries: map[string]bool{},
 		rowIDMapValues: map[string][]byte{}, revValues: map[string][]byte{}, rowIDCounters: map[string]bool{},
 		expectedRowIDs: map[string]uint64{},
 		bitmapDeltas:   map[string]*bitmapDeltaEdit{}, rowIDs: map[string]uint64{},
 		newRowIDs: map[transientKey][]uint64{}, newRowIDsInit: map[catalog.ObjectID]bool{},
-		altered: map[catalog.ObjectID]*alteredTable{}, renamed: map[string]catalog.ObjectID{},
-		events: newEventBatch(),
 	}
 }
 
 // resolveType resolves a nominal type name in the namespace public on the state
 // of the batch (including types created or dropped by earlier statements of b).
 func (b *batchRun) resolveType(name string) (*catalog.NominalType, bool) {
-	if nt, ok := b.batchTypes[name]; ok {
-		return nt, nt != nil
-	}
-	if b.droppedTypes[name] {
-		return nil, false
-	}
-	if id, ok := b.m.typeNames[name]; ok {
-		nt := b.m.types[id]
-		return nt, nt != nil
-	}
-	return nil, false
-}
-
-// hasTypeDependents reports whether any live table in b still references the
-// nominal type id in any column (directly or inside Nullable/Array/Struct/Map).
-func (b *batchRun) hasTypeDependents(id catalog.ObjectID) bool {
-	var uses func(t types.Type) bool
-	uses = func(t types.Type) bool {
-		//exhaustive:ignore
-		switch t.Kind() {
-		case types.Nominal:
-			return catalog.ObjectID(t.NominalTarget().ID) == id
-		case types.Array:
-			return uses(t.Elem())
-		case types.Map:
-			return uses(t.Key()) || uses(t.Value())
-		case types.Struct:
-			for _, f := range t.Fields() {
-				if uses(f.Type) {
-					return true
-				}
-			}
-		}
-		return false
-	}
-	checkTable := func(t *catalog.Table) bool {
-		for _, c := range t.Columns {
-			if uses(c.Type) {
-				return true
-			}
-		}
-		return false
-	}
-	for tid, t := range b.m.tables {
-		if b.dropped(t) {
-			continue
-		}
-		if a, altered := b.altered[tid]; altered {
-			if chTbl := b.ch.tables[tid]; chTbl != nil {
-				if checkTable(chTbl) {
-					return true
-				}
-				continue
-			}
-			// Fall back to shape if not in ch.tables.
-			_ = a
-		}
-		if checkTable(t) {
-			return true
-		}
-	}
-	for _, ct := range b.names {
-		if ct != nil && checkTable(ct) {
-			return true
-		}
-	}
-	return false
+	return b.ddl.ResolveType(name)
 }
 
 // stream returns the Stream of the name on the state of the batch.
 func (b *batchRun) stream(name string) (catalog.ObjectID, bool) {
-	if b.droppedStreams[name] {
+	if b.ddl.StreamDropped(name) {
 		return 0, false
 	}
 	id, ok := b.m.streams[name]
@@ -319,51 +222,19 @@ func (b *batchRun) stream(name string) (catalog.ObjectID, bool) {
 
 // table returns the table of the name on the state of the batch.
 func (b *batchRun) table(name string) (*catalog.Table, error) {
-	t, ok := b.catalog().Table(name)
-	if !ok {
-		return nil, fmt.Errorf("%w %s", sqlmodel.ErrNoTable, name)
-	}
-	return t, nil
+	return b.ddl.Table(name)
 }
 
 // catalog returns the catalog of the state of the batch: of the state
 // before the entry, with the tables and the types that the statements so far
 // create, drop, and rename.
 func (b *batchRun) catalog() *sqlmodel.Catalog {
-	if b.cat != nil {
-		return b.cat
+	cat, err := b.ddl.Catalog()
+	if err != nil {
+		b.wrong = append(b.wrong, err.Error())
 	}
-	cat := b.m.catalog().Clone()
-	for _, name := range slices.Sorted(maps.Keys(b.names)) {
-		if t := b.names[name]; t == nil {
-			if old, ok := cat.Table(name); ok {
-				cat.DropTable(old.ID)
-			}
-		}
-	}
-	for _, name := range slices.Sorted(maps.Keys(b.names)) {
-		if t := b.names[name]; t != nil {
-			if old, ok := cat.Table(name); ok && old.ID != t.ID {
-				cat.DropTable(old.ID)
-			}
-			if err := cat.PutTable(name, t); err != nil {
-				b.wrong = append(b.wrong, err.Error())
-			}
-		}
-	}
-	for _, name := range slices.Sorted(maps.Keys(b.batchTypes)) {
-		if nt := b.batchTypes[name]; nt != nil {
-			cat.PutType(name, nt)
-		} else if old, ok := cat.Type(name); ok {
-			cat.DropType(old.ID)
-		}
-	}
-	b.cat = cat
 	return cat
 }
-
-// changed notes that a statement changed the catalog of the batch.
-func (b *batchRun) changed() { b.cat = nil }
 
 // Def returns the definition of the table id on the state of the batch.
 func (b *batchRun) Def(id catalog.ObjectID) (*catalog.Table, bool) {
@@ -423,10 +294,10 @@ func (b *batchRun) Row(id catalog.ObjectID, ref string) ([]history.Value, bool, 
 // (missingName). An object that the batch creates has the names of its
 // statement.
 func (b *batchRun) eventNames(name string, s syntax.Statement, params []history.Value) error {
-	if b.missingName == nil || b.createdStreams[name] != nil || b.createdQueues[name] != nil {
+	if b.missingName == nil || b.ddl.CreatedStreams()[name] != nil || b.ddl.CreatedQueues()[name] != nil {
 		return nil
 	}
-	if _, created := b.events.created[name]; created {
+	if b.ddl.Events().HasCreated(name) {
 		return nil
 	}
 	return b.missingName(s, params)
@@ -647,70 +518,44 @@ func (b *batchRun) run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 			return nil, nil
 		}
 		res, err := b.runModel(s, params)
-		if err != nil || fromless(s) {
+		if err != nil || sqlmodel.Fromless(s) {
 			return nil, err
 		}
 		return res, nil
 	case *syntax.CreateType:
+		skip, err := b.ddl.CheckCreateType(s)
+		if err != nil || skip {
+			return nil, err
+		}
 		name := s.Name.Name.Name
-		if _, ok := b.resolveType(name); ok {
-			if s.IfNotExists {
-				return nil, nil
-			}
-			return nil, fmt.Errorf("a nominal type has the name %s", name)
-		}
-		if _, err := b.table(name); err == nil {
-			if s.IfNotExists {
-				return nil, nil
-			}
-			return nil, fmt.Errorf("a table has the name %s", name)
-		}
 		id, ok := b.ch.typeNames[name]
 		if !ok || b.ch.types[id] == nil {
 			b.wrong = append(b.wrong, fmt.Sprintf("does not create the nominal type %s of its statement", name))
 			return nil, nil
 		}
-		b.batchTypes[name], b.createdTypes[name] = b.ch.types[id], s
-		b.changed()
-		delete(b.droppedTypes, name)
+		b.ddl.RecordCreateType(s, b.ch.types[id])
 		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, name)))
 		return nil, nil
 	case *syntax.DropType:
-		name := s.Name.Name.Name
-		nt, ok := b.resolveType(name)
-		switch {
-		case !ok && s.IfExists:
-			return nil, nil
-		case !ok:
-			return nil, fmt.Errorf("no nominal type has the name %s", name)
+		nt, skip, err := b.ddl.DropType(s, b.ch.tables)
+		if err != nil || skip {
+			return nil, err
 		}
-		if _, created := b.createdTypes[name]; created {
-			return nil, sqlmodel.NotRunForm("a DROP TYPE of a type that the batch creates")
-		}
-		if b.hasTypeDependents(nt.ID) {
-			return nil, &sqlmodel.FailError{Fails: sqlmodel.FailDependents, What: "the DROP TYPE of " + name}
-		}
-		b.droppedTypes[name] = true
-		b.batchTypes[name] = nil
-		b.changed()
-		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, name))] = true
+		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, s.Name.Name.Name))] = true
 		b.keyDeletes[string(catalog.DescriptorKey(nt.ID))] = true
 		return nil, nil
 	case *syntax.CreateTable:
-		name := s.Name.Name.Name
-		if _, err := b.table(name); err == nil {
-			if s.IfNotExists {
-				return nil, nil
-			}
-			return nil, fmt.Errorf("a table has the name %s", name)
+		skip, err := b.ddl.CheckCreateTable(s)
+		if err != nil || skip {
+			return nil, err
 		}
+		name := s.Name.Name.Name
 		id, ok := b.ch.names[name]
 		if !ok || b.ch.tables[id] == nil {
 			b.wrong = append(b.wrong, fmt.Sprintf("does not create the table %s of its statement", name))
 			return nil, nil
 		}
-		b.names[name], b.created[name] = b.ch.tables[id], s
-		b.changed()
+		b.ddl.RecordCreateTable(s, b.ch.tables[id])
 		// A DROP TABLE before it in the batch deleted the name. The entry
 		// puts the name, which the check of the created tables compares.
 		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, name)))
@@ -720,33 +565,24 @@ func (b *batchRun) run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		if IsAlterEventsName(name) {
 			return nil, b.createEvents(name, s)
 		}
-		if _, ok := b.stream(name); ok {
-			if s.IfNotExists {
-				return nil, nil
-			}
-			return nil, fmt.Errorf("a Stream has the name %s", name)
+		_, exists := b.stream(name)
+		skip, err := b.ddl.CheckCreateStream(s, exists)
+		if err != nil || skip {
+			return nil, err
 		}
 		if _, ok := b.ch.streamNames[name]; !ok {
 			b.wrong = append(b.wrong, fmt.Sprintf("does not create the Stream %s of its statement", name))
 			return nil, nil
 		}
-		b.createdStreams[name] = s
+		b.ddl.RecordCreateStream(s)
 		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, name)))
 		return nil, nil
 	case *syntax.DropStream:
-		name := s.Name.Name.Name
-		id, ok := b.stream(name)
-		switch {
-		case !ok && s.IfExists:
-			return nil, nil
-		case !ok:
-			return nil, fmt.Errorf("no Stream has the name %s", name)
+		id, skip, err := b.ddl.DropStream(s, b.stream)
+		if err != nil || skip {
+			return nil, err
 		}
-		if _, ok := b.createdStreams[name]; ok {
-			return nil, sqlmodel.NotRunForm("a DROP STREAM of a Stream that the batch creates")
-		}
-		b.droppedStreams[name] = true
-		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, name))] = true
+		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, s.Name.Name.Name))] = true
 		b.keyDeletes[string(catalog.DescriptorKey(id))] = true
 		return nil, nil
 	case *syntax.AlterTable:
@@ -760,7 +596,7 @@ func (b *batchRun) run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 			b.wrong = append(b.wrong, fmt.Sprintf("does not create the Queue %s of its statement", name))
 			return nil, nil
 		}
-		b.createdQueues[name] = s
+		b.ddl.RecordCreateQueue(s)
 		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, name)))
 		return nil, nil
 	case *syntax.AlterStream:
@@ -808,20 +644,11 @@ func (b *batchRun) run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		b.alteredConsumers = append(b.alteredConsumers, s)
 		return nil, nil
 	case *syntax.DropTable:
-		name := s.Name.Name.Name
-		t, err := b.table(name)
-		if errors.Is(err, sqlmodel.ErrNoTable) && s.IfExists {
-			return nil, nil
-		}
-		if err != nil {
+		t, skip, err := b.ddl.DropTable(s)
+		if err != nil || skip {
 			return nil, err
 		}
-		if _, ok := b.created[name]; ok {
-			return nil, sqlmodel.NotRunForm("a DROP TABLE of a table that the batch creates")
-		}
-		b.names[name] = nil
-		b.changed()
-		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, name))] = true
+		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, s.Name.Name.Name))] = true
 		b.keyDeletes[string(catalog.DescriptorKey(t.ID))] = true
 		b.deleteRanges(catalog.TableSpans(t.ID), func(ref rowRef, _ []history.Value) bool { return ref.table == t.ID })
 		return nil, nil
@@ -877,14 +704,6 @@ func (b *batchRun) run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		return b.runWrite(s, params, s.Returning != nil)
 	}
 	return nil, sqlmodel.NotRunForm("the statement %T", s)
-}
-
-// fromless reports whether the query q reads no table: a SELECT of
-// expressions without FROM, whose values the checks of the values of
-// uuidv7() and NOW() compare (idcheck.go).
-func fromless(q *syntax.Query) bool {
-	names, err := sqlmodel.QueryNames(q)
-	return err == nil && len(names) == 0 && !slices.ContainsFunc(q.Selects, func(s *syntax.Select) bool { return s.From != nil })
 }
 
 // runModel binds the statement s with the parameters params against the
@@ -990,7 +809,7 @@ func (b *batchRun) runWrite(s syntax.Statement, params []history.Value, returnin
 		}
 		k = n
 	}
-	if _, ok := s.(*syntax.Delete); ok && len(res.Writes) > 0 && selfLinked(res.Writes[0].Def, deleted) {
+	if _, ok := s.(*syntax.Delete); ok && len(res.Writes) > 0 && sqlmodel.SelfLinked(res.Writes[0].Def, deleted) {
 		b.selfDeletes++
 	}
 	if ins, ok := s.(*syntax.Insert); ok && res.Outcomes != nil {

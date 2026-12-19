@@ -194,6 +194,9 @@ type evaluator struct {
 	// aggregate functions run, or is nil for an expression of no grouped
 	// query.
 	group *rowGroup
+	// inSets holds pre-evaluated dynamic value sets for *syntax.In nodes
+	// bound into a Pred, or is nil.
+	inSets map[*syntax.In]InSet
 	// inserted returns the last row that the transaction added to the
 	// table t before the statement, in the layout of t, or nil, or is nil
 	// for an expression of no statement of a batch.
@@ -679,6 +682,11 @@ func (ev *evaluator) binary(e *syntax.Binary) (outcome, error) {
 		}
 		return l.then(r.then(give(history.BoolValue(SameValue(l.v, r.v) == (e.Op == syntax.OpNotDistinct)), boolType))), nil
 	}
+	if (e.Op == syntax.OpEq || e.Op == syntax.OpNe) && (l.t.Kind() == types.Array || r.t.Kind() == types.Array) {
+		return strict(boolType, history.NullValue(), []outcome{l, r}, func(vs []Value) outcome {
+			return give(history.BoolValue(eqTrue(vs[0], vs[1]) == (e.Op == syntax.OpEq)), boolType)
+		}), nil
+	}
 	var cerr error
 	o := strict(boolType, history.NullValue(), []outcome{l, r}, func(vs []Value) outcome {
 		c, err := CompareValues(vs[0], vs[1])
@@ -728,6 +736,9 @@ func comparable(op syntax.BinaryOp, a, b types.Type) error {
 	}
 	k := max(a.Kind(), b.Kind())
 	if op != syntax.OpDistinct && op != syntax.OpNotDistinct && k != 0 && !k.Ordered() {
+		if (op == syntax.OpEq || op == syntax.OpNe) && k == types.Array {
+			return nil
+		}
 		return NotRunForm("the comparison %d of %s", op, k)
 	}
 	return nil
@@ -1000,7 +1011,8 @@ func (ev *evaluator) between(e *syntax.Between) (outcome, error) {
 		c, err := CompareValues(x.v, bound.v)
 		return err == nil && !inside(c)
 	}
-	if outside(low, func(c int) bool { return c >= 0 }) || outside(high, func(c int) bool { return c <= 0 }) {
+	if outside(low, func(c int) bool { return c >= 0 }) && !high.ok ||
+		outside(high, func(c int) bool { return c <= 0 }) && !low.ok {
 		return outcome{v: history.BoolValue(e.Not), t: boolType, ok: true, fails: x.fails | low.fails | high.fails}, nil
 	}
 	var cerr error
@@ -1021,6 +1033,9 @@ func (ev *evaluator) between(e *syntax.Between) (outcome, error) {
 // element that is equal, and a NULL value, decide the result, so the other
 // elements are not needed then.
 func (ev *evaluator) in(e *syntax.In) (outcome, error) {
+	if set, ok := ev.inSets[e]; ok {
+		return ev.evalInSet(e, set)
+	}
 	if e.Query != nil {
 		return ev.inQuery(e)
 	}
@@ -1066,6 +1081,37 @@ func (ev *evaluator) in(e *syntax.In) (outcome, error) {
 		out.v, out.ok = history.BoolValue(e.Not), true
 	}
 	return out, nil
+}
+
+// evalInSet evaluates [NOT] IN against a pre-evaluated InSet. An empty set
+// evaluates to FALSE (or TRUE for NOT IN) even when the left operand is NULL.
+func (ev *evaluator) evalInSet(e *syntax.In, set InSet) (outcome, error) {
+	if len(set.Vals) == 0 && !set.HasNull {
+		return give(history.BoolValue(e.Not), boolType), nil
+	}
+	x, err := ev.eval(e.X, types.Type{})
+	if err != nil {
+		return outcome{}, err
+	}
+	if !x.ok {
+		return outcome{t: boolType, fails: x.fails}, nil
+	}
+	if x.v.IsNull() {
+		return x.then(give(history.NullValue(), boolType)), nil
+	}
+	for _, v := range set.Vals {
+		c, err := CompareValues(x.v, v)
+		if err != nil {
+			return outcome{}, err
+		}
+		if c == 0 {
+			return x.then(give(history.BoolValue(!e.Not), boolType)), nil
+		}
+	}
+	if set.HasNull {
+		return x.then(give(history.NullValue(), boolType)), nil
+	}
+	return x.then(give(history.BoolValue(e.Not), boolType)), nil
 }
 
 // like returns the outcome of [NOT] LIKE: NULL when an operand is NULL, and

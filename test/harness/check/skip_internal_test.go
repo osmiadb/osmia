@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/test/harness/history"
-	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -29,8 +28,7 @@ func TestAlterEmitsLeaveOutTheRowsThatSkipFails(t *testing.T) {
 		{"EMIT INTO alt_ev_t (k, w) VALUES ($p1, $p2), (CAST(lower($p3) AS INT64), $p4)", 1, true},
 	} {
 		c := &TxChecker{model: newTxModel(), streams: newStreamChecker(), scenes: Scenes{}, committed: map[int][]logentry.LSN{0: {3}}}
-		c.model.events.versions[evTestID] = []eventVersion{{lsn: 1, def: d, table: sqlmodel.EventTable(evTestID, d.schema())}}
-		c.model.events.named = []eventName{{name: "alt_ev_t", id: evTestID, from: 1}}
+		c.model.events.hist.Seed("alt_ev_t", 1, d)
 		c.ops = []history.Op{{Request: &history.Request{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: tc.sql, Params: params}}}}}
 		p, perr := syntax.Parse(tc.sql)
 		if perr != nil {

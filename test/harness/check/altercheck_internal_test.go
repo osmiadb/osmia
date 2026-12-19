@@ -52,7 +52,7 @@ func TestRenameSnapshotsFollowTheRenamesAfterTheStart(t *testing.T) {
 	c := &TxChecker{
 		ops:       []history.Op{{ID: 0, Outcome: history.OK, Invoked: 0, Ended: 1}, {ID: 1, Invoked: 2, Ended: 9}},
 		committed: map[int][]logentry.LSN{0: {3}},
-		model:     &txModel{renames: []rename{{lsn: 2, from: "x", to: "y"}, {lsn: 5, from: "a", to: "b"}, {lsn: 5, from: "c", to: "e"}, {lsn: 6, from: "b", to: "a"}, {lsn: 7, from: "c", to: "d"}}},
+		model:     &txModel{renames: []sqlmodel.Rename{{LSN: 2, From: "x", To: "y"}, {LSN: 5, From: "a", To: "b"}, {LSN: 5, From: "c", To: "e"}, {LSN: 6, From: "b", To: "a"}, {LSN: 7, From: "c", To: "d"}}},
 	}
 	if got, want := c.renameSnapshots(1, 8), []logentry.LSN{6, 5, 4}; !slices.Equal(got, want) {
 		t.Fatalf("renameSnapshots = %v, want %v", got, want)
@@ -133,19 +133,19 @@ const altEvLinkID catalog.ObjectID = 100
 // take the IDs from 1 in their order, the fields of each Struct the IDs
 // from 1, the CHECK constraints the IDs from 1, the links the IDs from 1,
 // and each link names altEvLinkID.
-func eventsDefOf(t *testing.T, id catalog.ObjectID, sql string) eventDef {
+func eventsDefOf(t *testing.T, id catalog.ObjectID, sql string) sqlmodel.EventDef {
 	t.Helper()
 	p, err := syntax.Parse(sql)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var ed *syntax.EventDef
-	d := eventDef{}
+	d := sqlmodel.EventDef{}
 	switch s := p.Statement.(type) {
 	case *syntax.CreateStream:
-		ed, d.stream = &s.EventDef, catalog.NewStream(id)
+		ed, d.Stream = &s.EventDef, catalog.NewStream(id)
 	case *syntax.CreateQueue:
-		ed, d.queue = &s.EventDef, &catalog.Queue{ID: id}
+		ed, d.Queue = &s.EventDef, &catalog.Queue{ID: id}
 	default:
 		t.Fatalf("%q creates no Stream and no Queue", sql)
 	}
@@ -185,12 +185,12 @@ func eventsDefOf(t *testing.T, id catalog.ObjectID, sql string) eventDef {
 		}
 		e.Links = append(e.Links, l)
 	}
-	if d.stream != nil {
-		d.stream.Schema = e
+	if d.Stream != nil {
+		d.Stream.Schema = e
 	} else {
-		d.queue.Schema = e
+		d.Queue.Schema = e
 	}
-	if err := applyEventSettings(d, ed.Settings); err != nil {
+	if err := sqlmodel.ApplyEventSettings(d, ed.Settings); err != nil {
 		t.Fatal(err)
 	}
 	return d
@@ -208,7 +208,7 @@ const evTestID catalog.ObjectID = 50
 
 // eventsBatch returns a batch on a model whose state has the definition d of
 // the object of the changes name from the LSN 1 on, and the table alt_lnk.
-func eventsBatch(t *testing.T, name string, d eventDef) *batchRun {
+func eventsBatch(t *testing.T, name string, d sqlmodel.EventDef) *batchRun {
 	t.Helper()
 	m := newTxModel()
 	lnk := catalog.NewTable(altEvLinkID)
@@ -218,10 +218,7 @@ func eventsBatch(t *testing.T, name string, d eventDef) *batchRun {
 	if err := m.buildCatalog(); err != nil {
 		t.Fatal(err)
 	}
-	id := d.id()
-	m.events.versions[id] = []eventVersion{{lsn: 1, def: d, table: sqlmodel.EventTable(id, d.schema())}}
-	m.events.names[name] = id
-	m.events.named = append(m.events.named, eventName{name: name, id: id, from: 1})
+	m.events.hist.Seed(name, 1, d)
 	return newBatchRun(m, &entryChanges{streamNames: map[string]catalog.ObjectID{}}, "")
 }
 
@@ -242,12 +239,12 @@ func runEvents(b *batchRun, sqls ...string) error {
 // checkEventsEntry runs checkEventAlters on an entry at the LSN 2 whose
 // leader time is at, which writes the definition got with the names names,
 // after the statements of the batch b, and returns the violations.
-func checkEventsEntry(b *batchRun, got eventDef, names map[string]catalog.ObjectID, at time.Time) []string {
+func checkEventsEntry(b *batchRun, got sqlmodel.EventDef, names map[string]catalog.ObjectID, at time.Time) []string {
 	ch := &entryChanges{streams: map[catalog.ObjectID]*catalog.Stream{}, queues: map[catalog.ObjectID]*catalog.Queue{}, streamNames: names}
-	if got.stream != nil {
-		ch.streams[got.id()] = got.stream
+	if got.Stream != nil {
+		ch.streams[got.ID()] = got.Stream
 	} else {
-		ch.queues[got.id()] = got.queue
+		ch.queues[got.ID()] = got.Queue
 	}
 	c := &TxChecker{model: b.m, leaderTime: map[logentry.LSN]time.Time{2: at}, nowOrigins: map[logentry.LSN][]history.Value{}}
 	var vs []string
@@ -306,13 +303,13 @@ type eventsCase struct {
 	name   string
 	base   string
 	stmts  []string
-	edit   func(t *testing.T, d eventDef)
+	edit   func(t *testing.T, d sqlmodel.EventDef)
 	names  map[string]catalog.ObjectID
-	breaks map[string]func(t *testing.T, d eventDef)
+	breaks map[string]func(t *testing.T, d sqlmodel.EventDef)
 }
 
 // column returns the column name of d.
-func column(t *testing.T, d eventDef, name string) *catalog.Column {
+func column(t *testing.T, d sqlmodel.EventDef, name string) *catalog.Column {
 	t.Helper()
 	e := schemaOf(d)
 	pos := slices.IndexFunc(e.Columns, func(c catalog.Column) bool { return c.Name == name })
@@ -324,16 +321,16 @@ func column(t *testing.T, d eventDef, name string) *catalog.Column {
 
 // schemaOf returns the definition of the events of d, which the caller can
 // change.
-func schemaOf(d eventDef) *catalog.EventSchema {
-	if d.stream != nil {
-		return &d.stream.Schema
+func schemaOf(d sqlmodel.EventDef) *catalog.EventSchema {
+	if d.Stream != nil {
+		return &d.Stream.Schema
 	}
-	return &d.queue.Schema
+	return &d.Queue.Schema
 }
 
 // addColumn adds the column name of the type sql to d with the DEFAULT def,
 // or none for "", and the value v of the events from before it.
-func addColumn(t *testing.T, d eventDef, name, sql, def string, v types.Value) {
+func addColumn(t *testing.T, d sqlmodel.EventDef, name, sql, def string, v types.Value) {
 	t.Helper()
 	e := schemaOf(d)
 	e.MaxColumnID++
@@ -355,118 +352,118 @@ func eventsCases() []eventsCase {
 		n, _ := types.NullableOf(types.Of(types.String))
 		return types.Field{Name: name, ID: id, Type: n}
 	}
-	otherSize := func(_ *testing.T, d eventDef) {
-		if d.stream != nil {
-			d.stream.MaxSizeBytes++
+	otherSize := func(_ *testing.T, d sqlmodel.EventDef) {
+		if d.Stream != nil {
+			d.Stream.MaxSizeBytes++
 		} else {
-			d.queue.MaxSizeBytes++
+			d.Queue.MaxSizeBytes++
 		}
 	}
-	setOrigin := func(name string, v types.Value) func(t *testing.T, d eventDef) {
-		return func(t *testing.T, d eventDef) {
+	setOrigin := func(name string, v types.Value) func(t *testing.T, d sqlmodel.EventDef) {
+		return func(t *testing.T, d sqlmodel.EventDef) {
 			c := column(t, d, name)
 			*c = withOrigin(t, *c, v)
 		}
 	}
 	return []eventsCase{
 		{name: "lower max_size", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s SET (max_size = '1 MiB')"},
-			edit:   func(_ *testing.T, d eventDef) { d.stream.MaxSizeBytes = 1 << 20 },
-			breaks: map[string]func(*testing.T, eventDef){"settings": otherSize}},
+			edit:   func(_ *testing.T, d sqlmodel.EventDef) { d.Stream.MaxSizeBytes = 1 << 20 },
+			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"settings": otherSize}},
 		{name: "lower max_size_per_tenant and DROP_OLDEST", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s SET (max_size_per_tenant = '1 MiB', on_full = 'DROP_OLDEST')"},
-			edit: func(_ *testing.T, d eventDef) {
-				d.stream.MaxSizePerTenantBytes, d.stream.OnFull = 1<<20, catalog.OnFullDropOldest
+			edit: func(_ *testing.T, d sqlmodel.EventDef) {
+				d.Stream.MaxSizePerTenantBytes, d.Stream.OnFull = 1<<20, catalog.OnFullDropOldest
 			},
-			breaks: map[string]func(*testing.T, eventDef){"settings": func(_ *testing.T, d eventDef) { d.stream.OnFull = catalog.OnFullReject }}},
+			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"settings": func(_ *testing.T, d sqlmodel.EventDef) { d.Stream.OnFull = catalog.OnFullReject }}},
 		{name: "max_age and no max_size", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s SET (max_age = '720 hours', max_size = NULL)"},
-			edit: func(_ *testing.T, d eventDef) {
-				d.stream.HasMaxAge, d.stream.MaxAgeMicros = true, (720 * time.Hour).Microseconds()
-				d.stream.HasMaxSize, d.stream.MaxSizeBytes = false, 0
+			edit: func(_ *testing.T, d sqlmodel.EventDef) {
+				d.Stream.HasMaxAge, d.Stream.MaxAgeMicros = true, (720 * time.Hour).Microseconds()
+				d.Stream.HasMaxSize, d.Stream.MaxSizeBytes = false, 0
 			},
-			breaks: map[string]func(*testing.T, eventDef){"settings": func(_ *testing.T, d eventDef) { d.stream.HasMaxAge = false }}},
+			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"settings": func(_ *testing.T, d sqlmodel.EventDef) { d.Stream.HasMaxAge = false }}},
 		{name: "queue settings", base: evTestQueue, stmts: []string{"ALTER QUEUE alt_ev_q SET (max_inflight = 8, ack_wait = '10 seconds', max_deliver = 5, max_size = '1 MiB')"},
-			edit: func(_ *testing.T, d eventDef) {
-				d.queue.MaxInflight, d.queue.AckWait, d.queue.MaxDeliver, d.queue.MaxSizeBytes = opt.Some[uint64](8), micros(10*time.Second), 5, 1<<20
+			edit: func(_ *testing.T, d sqlmodel.EventDef) {
+				d.Queue.MaxInflight, d.Queue.AckWait, d.Queue.MaxDeliver, d.Queue.MaxSizeBytes = opt.Some[uint64](8), micros(10*time.Second), 5, 1<<20
 			},
-			breaks: map[string]func(*testing.T, eventDef){"settings": otherSize}},
+			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"settings": otherSize}},
 		{name: "ADD COLUMN Nullable", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s ADD COLUMN c1 Nullable(INT64)"},
-			edit:   func(t *testing.T, d eventDef) { addColumn(t, d, "c1", "Nullable(INT64)", "", types.Null()) },
-			breaks: map[string]func(*testing.T, eventDef){"value from before it": setOrigin("c1", types.Int64Value(1))}},
+			edit:   func(t *testing.T, d sqlmodel.EventDef) { addColumn(t, d, "c1", "Nullable(INT64)", "", types.Null()) },
+			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"value from before it": setOrigin("c1", types.Int64Value(1))}},
 		{name: "ADD COLUMN with a constant DEFAULT", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s ADD COLUMN c2 INT64 DEFAULT 7"},
-			edit: func(t *testing.T, d eventDef) { addColumn(t, d, "c2", "INT64", "7", types.Int64Value(7)) },
-			breaks: map[string]func(*testing.T, eventDef){
+			edit: func(t *testing.T, d sqlmodel.EventDef) { addColumn(t, d, "c2", "INT64", "7", types.Int64Value(7)) },
+			breaks: map[string]func(*testing.T, sqlmodel.EventDef){
 				"value from before it": setOrigin("c2", types.Int64Value(8)),
-				"highest column ID": func(t *testing.T, d eventDef) {
+				"highest column ID": func(t *testing.T, d sqlmodel.EventDef) {
 					schemaOf(d).MaxColumnID++
 					column(t, d, "c2").ID++
 				},
 			}},
 		{name: "ADD COLUMN with the DEFAULT NOW() and DROP DEFAULT", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s ADD COLUMN ct Nullable(TIMESTAMP) DEFAULT NOW()", "ALTER STREAM alt_ev_s ALTER COLUMN ct DROP DEFAULT"},
-			edit: func(t *testing.T, d eventDef) {
+			edit: func(t *testing.T, d sqlmodel.EventDef) {
 				addColumn(t, d, "ct", "Nullable(TIMESTAMP)", "", timestampAt(ClockStart))
 			},
-			breaks: map[string]func(*testing.T, eventDef){"after the leader time": setOrigin("ct", timestampAt(ClockStart.Add(time.Hour)))}},
+			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"after the leader time": setOrigin("ct", timestampAt(ClockStart.Add(time.Hour)))}},
 		{name: "DROP COLUMN", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s DROP COLUMN v"},
-			edit: func(t *testing.T, d eventDef) {
+			edit: func(t *testing.T, d sqlmodel.EventDef) {
 				e := schemaOf(d)
 				e.Columns = slices.DeleteFunc(e.Columns, func(c catalog.Column) bool { return c.Name == "v" })
 			},
-			breaks: map[string]func(*testing.T, eventDef){"in place of": func(t *testing.T, d eventDef) { column(t, d, "lk").Name = "v" }}},
+			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"in place of": func(t *testing.T, d sqlmodel.EventDef) { column(t, d, "lk").Name = "v" }}},
 		{name: "RENAME COLUMN", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s RENAME COLUMN w TO w2"},
-			edit:   func(t *testing.T, d eventDef) { column(t, d, "w").Name = "w2" },
-			breaks: map[string]func(*testing.T, eventDef){"in place of": func(t *testing.T, d eventDef) { column(t, d, "w2").Name = "w" }}},
+			edit:   func(t *testing.T, d sqlmodel.EventDef) { column(t, d, "w").Name = "w2" },
+			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"in place of": func(t *testing.T, d sqlmodel.EventDef) { column(t, d, "w2").Name = "w" }}},
 		{name: "RENAME TO", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s RENAME TO alt_ev_s2"},
-			edit:  func(*testing.T, eventDef) {},
+			edit:  func(*testing.T, sqlmodel.EventDef) {},
 			names: map[string]catalog.ObjectID{"alt_ev_s2": evTestID}},
 		{name: "SET DEFAULT and DROP DEFAULT", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s ALTER COLUMN v SET DEFAULT 'y'", "ALTER STREAM alt_ev_s ALTER COLUMN w SET DEFAULT 'z'", "ALTER STREAM alt_ev_s ALTER COLUMN w DROP DEFAULT"},
-			edit:   func(t *testing.T, d eventDef) { column(t, d, "v").Default = &catalog.Expression{SQL: "'y'"} },
-			breaks: map[string]func(*testing.T, eventDef){"DEFAULT": func(t *testing.T, d eventDef) { column(t, d, "v").Default = &catalog.Expression{SQL: "'x'"} }}},
+			edit:   func(t *testing.T, d sqlmodel.EventDef) { column(t, d, "v").Default = &catalog.Expression{SQL: "'y'"} },
+			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"DEFAULT": func(t *testing.T, d sqlmodel.EventDef) { column(t, d, "v").Default = &catalog.Expression{SQL: "'x'"} }}},
 		{name: "SET DATA TYPE", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s ALTER COLUMN p SET DATA TYPE Nullable(DECIMAL(12, 2))", "ALTER STREAM alt_ev_s ALTER COLUMN w SET DATA TYPE Nullable(STRING)"},
-			edit: func(t *testing.T, d eventDef) {
+			edit: func(t *testing.T, d sqlmodel.EventDef) {
 				column(t, d, "p").Type = mustType(t, "Nullable(DECIMAL(12, 2))")
 				column(t, d, "w").Type = mustType(t, "Nullable(STRING)")
 			},
-			breaks: map[string]func(*testing.T, eventDef){"DECIMAL(10, 2)": func(t *testing.T, d eventDef) { column(t, d, "p").Type = mustType(t, "Nullable(DECIMAL(10, 2))") }}},
+			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"DECIMAL(10, 2)": func(t *testing.T, d sqlmodel.EventDef) { column(t, d, "p").Type = mustType(t, "Nullable(DECIMAL(10, 2))") }}},
 		{name: "DROP EXPRESSION", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s ALTER COLUMN gx DROP EXPRESSION"},
-			edit:   func(t *testing.T, d eventDef) { column(t, d, "gx").Generated = nil },
-			breaks: map[string]func(*testing.T, eventDef){"k * 10": func(t *testing.T, d eventDef) { column(t, d, "gx").Generated = &catalog.Expression{SQL: "k * 10"} }}},
+			edit:   func(t *testing.T, d sqlmodel.EventDef) { column(t, d, "gx").Generated = nil },
+			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"k * 10": func(t *testing.T, d sqlmodel.EventDef) { column(t, d, "gx").Generated = &catalog.Expression{SQL: "k * 10"} }}},
 		{name: "ADD, RENAME, and DROP FIELD", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s ALTER COLUMN s ADD FIELD c Nullable(INT64)", "ALTER STREAM alt_ev_s ALTER COLUMN s RENAME FIELD b TO bb", "ALTER STREAM alt_ev_s ALTER COLUMN s DROP FIELD a", "ALTER STREAM alt_ev_s ALTER COLUMN s ADD FIELD a Nullable(INT64)"},
-			edit: func(t *testing.T, d eventDef) {
+			edit: func(t *testing.T, d sqlmodel.EventDef) {
 				c := column(t, d, "s")
 				c.Type, c.MaxFieldID = structOf(t, stringField("bb", 2), int64Field("c", 3), int64Field("a", 4)), 4
 			},
-			breaks: map[string]func(*testing.T, eventDef){"a#1": func(t *testing.T, d eventDef) {
+			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"a#1": func(t *testing.T, d sqlmodel.EventDef) {
 				c := column(t, d, "s")
 				c.Type = structOf(t, stringField("bb", 2), int64Field("c", 3), types.Field{Name: "a", ID: 1, Type: int64Field("a", 1).Type})
 			}}},
 		{name: "ADD LINK and DROP LINK", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s ADD LINK el2 (k) TO alt_lnk", "ALTER STREAM alt_ev_s DROP LINK el"},
-			edit: func(_ *testing.T, d eventDef) {
+			edit: func(_ *testing.T, d sqlmodel.EventDef) {
 				e := schemaOf(d)
 				e.MaxLinkID++
 				e.Links = []catalog.Link{{ID: e.MaxLinkID, Name: "el2", Columns: []catalog.ColumnID{1}, TargetTable: altEvLinkID, TargetSchema: "public", TargetName: "alt_lnk"}}
 			},
-			breaks: map[string]func(*testing.T, eventDef){"links": func(_ *testing.T, d eventDef) { schemaOf(d).Links = nil }}},
+			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"links": func(_ *testing.T, d sqlmodel.EventDef) { schemaOf(d).Links = nil }}},
 		{name: "DROP CONSTRAINT", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s DROP CONSTRAINT ck"},
-			edit: func(_ *testing.T, d eventDef) { schemaOf(d).Checks = nil },
-			breaks: map[string]func(*testing.T, eventDef){"CHECK constraints": func(_ *testing.T, d eventDef) {
+			edit: func(_ *testing.T, d sqlmodel.EventDef) { schemaOf(d).Checks = nil },
+			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"CHECK constraints": func(_ *testing.T, d sqlmodel.EventDef) {
 				schemaOf(d).Checks = []catalog.Check{{ID: 1, Name: "ck", Condition: catalog.Expression{SQL: "k >= 0"}}}
 			}}},
 		{name: "ADD COLUMN and ADD CHECK", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s ADD COLUMN st STRING DEFAULT 'V1'", "ALTER STREAM alt_ev_s ADD CONSTRAINT st_ck CHECK (st IN ('V1', 'V2'))"},
-			edit: func(t *testing.T, d eventDef) {
+			edit: func(t *testing.T, d sqlmodel.EventDef) {
 				addColumn(t, d, "st", "STRING", "'V1'", types.StringValue("V1"))
 				e := schemaOf(d)
 				e.MaxConstraintID++
 				e.Checks = append(e.Checks, catalog.Check{ID: e.MaxConstraintID, Name: "st_ck", Condition: catalog.Expression{SQL: "st IN ('V1', 'V2')"}})
 			},
-			breaks: map[string]func(*testing.T, eventDef){"CHECK constraints": func(_ *testing.T, d eventDef) { schemaOf(d).Checks = schemaOf(d).Checks[:1] }}},
+			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"CHECK constraints": func(_ *testing.T, d sqlmodel.EventDef) { schemaOf(d).Checks = schemaOf(d).Checks[:1] }}},
 		{name: "queue ADD COLUMN, RENAME COLUMN, and DROP COLUMN", base: evTestQueue, stmts: []string{"ALTER QUEUE alt_ev_q ADD COLUMN c Nullable(INT64) DEFAULT 6", "ALTER QUEUE alt_ev_q RENAME COLUMN c TO cr", "ALTER QUEUE alt_ev_q DROP COLUMN w"},
-			edit: func(t *testing.T, d eventDef) {
+			edit: func(t *testing.T, d sqlmodel.EventDef) {
 				addColumn(t, d, "cr", "Nullable(INT64)", "6", types.Int64Value(6))
 				e := schemaOf(d)
 				e.Columns = slices.DeleteFunc(e.Columns, func(c catalog.Column) bool { return c.Name == "w" })
 			},
-			breaks: map[string]func(*testing.T, eventDef){"value from before it": setOrigin("cr", types.Null())}},
+			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"value from before it": setOrigin("cr", types.Null())}},
 		{name: "queue RENAME TO", base: evTestQueue, stmts: []string{"ALTER QUEUE alt_ev_q RENAME TO alt_ev_q2"},
-			edit:  func(*testing.T, eventDef) {},
+			edit:  func(*testing.T, sqlmodel.EventDef) {},
 			names: map[string]catalog.ObjectID{"alt_ev_q2": evTestID}},
 	}
 }
@@ -485,12 +482,12 @@ func TestEventAltersReplayEachChange(t *testing.T) {
 				name = "alt_ev_q"
 			}
 			base := eventsDefOf(t, evTestID, tc.base)
-			run := func(edit func(*testing.T, eventDef), names map[string]catalog.ObjectID) []string {
+			run := func(edit func(*testing.T, sqlmodel.EventDef), names map[string]catalog.ObjectID) []string {
 				b := eventsBatch(t, name, base)
 				if err := runEvents(b, tc.stmts...); err != nil {
 					t.Fatalf("the batch %q fails on the model: %v", tc.stmts, err)
 				}
-				got := base.clone()
+				got := base.Clone()
 				tc.edit(t, got)
 				if edit != nil {
 					edit(t, got)
@@ -551,18 +548,18 @@ func TestEventCreateFollowsItsStatement(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := eventsDefOf(t, evTestID, evTestStream)
-	if err := sameCreatedEvents(p.Statement, d); err != nil {
-		t.Fatalf("sameCreatedEvents = %v on the definition of the statement, want nil", err)
+	if err := sqlmodel.SameCreatedEvents(p.Statement, d); err != nil {
+		t.Fatalf("SameCreatedEvents = %v on the definition of the statement, want nil", err)
 	}
-	other := d.clone()
-	other.stream.MaxSizePerTenantBytes = 1
-	if err := sameCreatedEvents(p.Statement, other); err == nil || !strings.Contains(err.Error(), "settings") {
-		t.Errorf("sameCreatedEvents = %v on other settings, want an error of the settings", err)
+	other := d.Clone()
+	other.Stream.MaxSizePerTenantBytes = 1
+	if err := sqlmodel.SameCreatedEvents(p.Statement, other); err == nil || !strings.Contains(err.Error(), "settings") {
+		t.Errorf("SameCreatedEvents = %v on other settings, want an error of the settings", err)
 	}
-	other = d.clone()
-	other.stream.Schema.Columns[1].Name = "w2"
-	if err := sameCreatedEvents(p.Statement, other); err == nil || !strings.Contains(err.Error(), "columns") {
-		t.Errorf("sameCreatedEvents = %v on other columns, want an error of the columns", err)
+	other = d.Clone()
+	other.Stream.Schema.Columns[1].Name = "w2"
+	if err := sqlmodel.SameCreatedEvents(p.Statement, other); err == nil || !strings.Contains(err.Error(), "columns") {
+		t.Errorf("SameCreatedEvents = %v on other columns, want an error of the columns", err)
 	}
 }
 
@@ -671,7 +668,7 @@ func TestCountAlterScenesCountsEventProbesAndLimits(t *testing.T) {
 // of the order of the definition are differences.
 func TestReadValuesFollowTheChangesOfTheEvents(t *testing.T) {
 	before := eventsDefOf(t, evTestID, "CREATE STREAM alt_ev_s (k INT64, w STRING, s Nullable(Struct(a INT64, b Nullable(STRING))), p DECIMAL(10, 2))")
-	after := before.clone()
+	after := before.Clone()
 	e := schemaOf(after)
 	e.Columns = slices.DeleteFunc(e.Columns, func(c catalog.Column) bool { return c.Name == "w" })
 	n, _ := types.NullableOf(types.Of(types.Int64))
@@ -681,9 +678,9 @@ func TestReadValuesFollowTheChangesOfTheEvents(t *testing.T) {
 	addColumn(t, after, "c", "Nullable(INT64)", "3", types.Int64Value(3))
 	ce := &committedEvent{event: logentry.StreamEvent{EventID: [16]byte{1}}, lsn: 5}
 	c := &TxChecker{model: newTxModel(), scenes: Scenes{}, commitOp: map[logentry.LSN]int{}}
-	before.stream.Schema.Columns[2].Type = structOf(t, types.Field{Name: "a", ID: 1, Type: types.Of(types.Int64)}, types.Field{Name: "b", ID: 2, Type: sn})
-	c.model.events.values[ce.event.EventID] = eventValues{cols: before.schema().Columns, values: []history.Value{history.Int64Value(1), history.StringValue("w1"), history.StructValue(history.Int64Value(2), history.StringValue("b1")), history.DecimalValue("1.50")}}
-	tbl := sqlmodel.EventTable(evTestID, after.schema())
+	before.Stream.Schema.Columns[2].Type = structOf(t, types.Field{Name: "a", ID: 1, Type: types.Of(types.Int64)}, types.Field{Name: "b", ID: 2, Type: sn})
+	c.model.events.values[ce.event.EventID] = eventValues{cols: before.Schema().Columns, values: []history.Value{history.Int64Value(1), history.StringValue("w1"), history.StructValue(history.Int64Value(2), history.StringValue("b1")), history.DecimalValue("1.50")}}
+	tbl := sqlmodel.EventTable(evTestID, after.Schema())
 	res := history.StepResult{Columns: []history.Column{{Name: "_event_id"}, {Name: "k"}, {Name: "s"}, {Name: "p"}, {Name: "c"}}}
 	rc := readColumnsOf(res)
 	row := []history.Value{history.UUIDValue("x"), history.Int64Value(1), history.StructValue(history.StringValue("b1"), history.NullValue()), history.DecimalValue("1.50"), history.Int64Value(3)}
@@ -742,7 +739,7 @@ func TestEventLimitsHoldAtTheAppends(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &TxChecker{model: newTxModel(), streams: newStreamChecker(), scenes: Scenes{}}
-			c.model.events.versions[evTestID] = []eventVersion{{lsn: 1, def: d, table: sqlmodel.EventTable(evTestID, d.schema())}}
+			c.model.events.hist.Seed("alt_ev_cap", 1, d)
 			scopes := scopesOf(ce)
 			c.streams.bytes[scopes[0]], c.streams.bytes[scopes[1]] = tc.all, tc.ofTenant
 			c.checkEventLimits(3, []*committedEvent{ce})
@@ -786,8 +783,7 @@ func TestAnEmitThatNamesAMissingNameDoesNotRunOnTheState(t *testing.T) {
 	}
 	schema := catalog.EventSchema{ColumnSchema: catalog.ColumnSchema{Columns: []catalog.Column{{ID: 1, Name: "k", Type: types.Of(types.Int64)}, {ID: 2, Name: "c", Type: nullable}}, MaxColumnID: 2}}
 	for id, name := range map[catalog.ObjectID]string{21: "alt_ev_a", 22: "alt_ev_b"} {
-		m.events.named = append(m.events.named, eventName{name: name, id: id, from: 1})
-		m.events.versions[id] = []eventVersion{{lsn: 1, table: sqlmodel.EventTable(id, schema)}}
+		m.events.hist.SeedTable(name, id, 1, sqlmodel.EventTable(id, schema))
 	}
 	c := &TxChecker{model: m, streams: newStreamChecker()}
 	c.streams.tables["ev_a"] = sqlmodel.EventTable(20, schema)

@@ -195,7 +195,7 @@ type BitmapRowEntries struct {
 // BitmapRowEntries returns the row ID entries of the row with values and
 // assigned rowID. When the table has no row IDs, it returns a zero
 // BitmapRowEntries.
-func (t Table) BitmapRowEntries(values []types.Value, rowID uint64) (BitmapRowEntries, error) {
+func (t Table) BitmapRowEntries(values []types.Value, rowID ids.RowID) (BitmapRowEntries, error) {
 	if !catalog.HasRowIDs(t.Def) {
 		return BitmapRowEntries{}, nil
 	}
@@ -212,7 +212,7 @@ func (t Table) BitmapRowEntries(values []types.Value, rowID uint64) (BitmapRowEn
 		return BitmapRowEntries{}, err
 	}
 	tableID := t.Def.ID
-	mapKey, err := tablekey.RowIdMapKey(tableID, kt, ids.RowID(rowID))
+	mapKey, err := tablekey.RowIdMapKey(tableID, kt, rowID)
 	if err != nil {
 		return BitmapRowEntries{}, err
 	}
@@ -220,7 +220,7 @@ func (t Table) BitmapRowEntries(values []types.Value, rowID uint64) (BitmapRowEn
 		RowIDMapKey: mapKey,
 		PKBytes:     pkBytes,
 	}
-	chunkID := tablekey.BitmapChunkID(ids.RowID(rowID))
+	chunkID := tablekey.BitmapChunkID(rowID)
 	for _, spec := range specs {
 		enc, err := spec.encode(values)
 		if err != nil {
@@ -233,7 +233,7 @@ func (t Table) BitmapRowEntries(values []types.Value, rowID uint64) (BitmapRowEn
 			}
 			out.ForwardKeys = append(out.ForwardKeys, fk)
 		}
-		rk, err := tablekey.BitmapReverseKey(tableID, spec.id, kt, ids.RowID(rowID))
+		rk, err := tablekey.BitmapReverseKey(tableID, spec.id, kt, rowID)
 		if err != nil {
 			return BitmapRowEntries{}, err
 		}

@@ -609,7 +609,7 @@ func (tbl Table) EncodeRowWithID(row []types.Value, rowID uint64) (key, value []
 	if err != nil || rowID == 0 {
 		return key, value, err
 	}
-	return key, prependRowID(value, rowID), nil
+	return key, prependRowID(value, ids.RowID(rowID)), nil
 }
 
 // encodeRow returns the key and the value of the row row of t, whose tenant
@@ -938,11 +938,12 @@ func decodeInt128(b []byte) (hi int64, lo uint64, err error) {
 
 // prependRowID encodes [0x00, uvarint(rowID)] before the user-column bytes of
 // a table_row value.
-func prependRowID(value []byte, rowID uint64) []byte {
-	prefixLen := 1 + uvarintLen(rowID)
+func prependRowID(value []byte, rowID ids.RowID) []byte {
+	raw := uint64(rowID)
+	prefixLen := 1 + uvarintLen(raw)
 	out := make([]byte, prefixLen+len(value))
 	out[0] = 0x00
-	binary.PutUvarint(out[1:], rowID)
+	binary.PutUvarint(out[1:], raw)
 	copy(out[prefixLen:], value)
 	return out
 }
@@ -950,7 +951,7 @@ func prependRowID(value []byte, rowID uint64) []byte {
 // decodeRowIDPrefix checks whether value begins with the internal row ID tag
 // [0x00, uvarint(rowID)] (with rowID >= 1 in shortest varint form) and returns
 // the decoded row ID and remaining user-column bytes.
-func decodeRowIDPrefix(tableID catalog.ObjectID, value []byte) (rowID uint64, rest []byte, err error) {
+func decodeRowIDPrefix(tableID catalog.ObjectID, value []byte) (rowID ids.RowID, rest []byte, err error) {
 	if len(value) == 0 || value[0] != 0x00 {
 		return 0, value, nil
 	}
@@ -958,7 +959,7 @@ func decodeRowIDPrefix(tableID catalog.ObjectID, value []byte) (rowID uint64, re
 	if n == 0 || id == 0 {
 		return 0, nil, fmt.Errorf("decode the value of a row of the table %d: the row ID prefix after tag 0 is not a positive varint in its shortest form", tableID)
 	}
-	return id, value[1+n:], nil
+	return ids.RowID(id), value[1+n:], nil
 }
 
 // DecodeRow returns the values of the row of t with the key and the value,
@@ -977,7 +978,7 @@ func (tbl Table) DecodeRow(key, value []byte) ([]types.Value, error) {
 // A column that ADD COLUMN added, whose field the value does not have, has
 // the value of the rows that were there when it was added: the row was
 // written before the column was added. An explicit NULL has a field.
-func (tbl Table) DecodeRowWithID(key, value []byte) ([]types.Value, uint64, error) {
+func (tbl Table) DecodeRowWithID(key, value []byte) ([]types.Value, ids.RowID, error) {
 	t, d := tbl.Def, tbl.rowDecoder()
 	row, err := d.decodeKey(t, key)
 	if err != nil {

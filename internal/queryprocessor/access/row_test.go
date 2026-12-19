@@ -273,7 +273,7 @@ func FuzzDecodeRow(f *testing.F) {
 		if err != nil {
 			return
 		}
-		gotKey, gotValue, err := tbl.EncodeRowWithID(row, rowID)
+		gotKey, gotValue, err := tbl.EncodeRowWithID(row, uint64(rowID))
 		if err != nil || !bytes.Equal(gotKey, key) || !bytes.Equal(gotValue, value) {
 			t.Errorf("the row %#v of the key %x and the value %x encodes to %x, %x, %v", row, key, value, gotKey, gotValue, err)
 		}

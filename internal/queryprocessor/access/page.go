@@ -319,7 +319,7 @@ func ScanPage(tx Reader, acct *account.Statement, t Table, r Range, src catalog.
 		if err != nil {
 			return false, err
 		}
-		return whereBM.Contains(rowID), nil
+		return whereBM.Contains(uint64(rowID)), nil
 	}
 	// entryRow returns the value of the row with the key rowKey of the entry
 	// with the key key.

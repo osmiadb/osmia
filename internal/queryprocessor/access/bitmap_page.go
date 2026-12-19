@@ -315,7 +315,8 @@ func (s *orderScan) anyMatch(g *bitmap.RoaringBitmap, encVal []byte) (bool, erro
 	needPK := s.isBoundary(encVal)
 	var found bool
 	var loopErr error
-	g.ForEach(func(rid uint64) bool {
+	g.ForEach(func(raw uint64) bool {
+		rid := ids.RowID(raw)
 		if needPK {
 			_, pk, err := s.lookupPK(rid)
 			if err != nil {

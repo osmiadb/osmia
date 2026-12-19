@@ -48,7 +48,7 @@ func (m *tenantEnumTxn) commitRow(t *testing.T, tbl Table, tn string, id int64) 
 		t.Fatal(err)
 	}
 	m.nextRowID++
-	val = prependRowID(val, m.nextRowID)
+	val = prependRowID(val, ids.RowID(m.nextRowID))
 	m.snap[string(key)] = val
 	kt := keyspace.ForTenant(typestest.TenantTypeID, tn)
 	ck, err := tablekey.RowIdCounterKey(tbl.Def.ID, kt)
@@ -70,7 +70,7 @@ func (m *tenantEnumTxn) stageRow(t *testing.T, tbl Table, tn string, id int64) {
 		t.Fatal(err)
 	}
 	m.nextRowID++
-	val = prependRowID(val, m.nextRowID)
+	val = prependRowID(val, ids.RowID(m.nextRowID))
 	m.writes[string(key)] = val
 }
 

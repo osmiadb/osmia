@@ -116,7 +116,7 @@ func putRow(t *testing.T, m history.Model, def *catalog.Table, values ...types.V
 		m.Tables[string(k)] = ""
 	}
 	if catalog.HasRowIDs(def) {
-		be, err := access.Table{TableRef: catalog.TableRef{Def: def}}.BitmapRowEntries(values, rowID)
+		be, err := access.Table{TableRef: catalog.TableRef{Def: def}}.BitmapRowEntries(values, ids.RowID(rowID))
 		if err != nil {
 			t.Fatal(err)
 		}

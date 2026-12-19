@@ -288,8 +288,9 @@ func extractPKsFromBitmap(tx Reader, acct, scope *account.Statement, t Table, pk
 
 	out := make([][]types.Value, 0, min(bm.Cardinality(), 1024))
 	var loopErr error
-	bm.ForEach(func(rowID uint64) bool {
-		mapKey, err := tablekey.RowIdMapKey(tableID, kt, ids.RowID(rowID))
+	bm.ForEach(func(raw uint64) bool {
+		rowID := ids.RowID(raw)
+		mapKey, err := tablekey.RowIdMapKey(tableID, kt, rowID)
 		if err != nil {
 			loopErr = err
 			return false
@@ -727,7 +728,7 @@ func pullBackHop(tx Reader, acct, scope *account.Statement, hop scanplan.LinkHop
 				if err != nil {
 					return err
 				}
-				out.bm.Add(rowID)
+				out.bm.Add(uint64(rowID))
 				return out.sync()
 			})
 			if err != nil {
@@ -829,7 +830,7 @@ func pullBackHop(tx Reader, acct, scope *account.Statement, hop scanplan.LinkHop
 				continue
 			}
 			if _, match := targetSet[encodeLinkTupleKey(enc)]; match {
-				out.bm.Add(rowID)
+				out.bm.Add(uint64(rowID))
 				if err := out.sync(); err != nil {
 					out.release()
 					return nil, err
@@ -947,13 +948,14 @@ func pullBackHop(tx Reader, acct, scope *account.Statement, hop scanplan.LinkHop
 		}
 		encVals := make([][]byte, len(hop.Cols))
 		var verifyErr error
-		acc.bm.ForEach(func(rowID uint64) bool {
+		acc.bm.ForEach(func(raw uint64) bool {
+			rowID := ids.RowID(raw)
 			for j, col := range hop.Cols {
 				idxCol, isIdx := linkColIndex(col)
 				if !isIdx {
 					continue
 				}
-				revKey, err := tablekey.BitmapReverseKey(tableID, ids.IndexID(idxCol.Key.ID), kt, ids.RowID(rowID))
+				revKey, err := tablekey.BitmapReverseKey(tableID, ids.IndexID(idxCol.Key.ID), kt, rowID)
 				if err != nil {
 					verifyErr = err
 					return false
@@ -981,7 +983,7 @@ func pullBackHop(tx Reader, acct, scope *account.Statement, hop scanplan.LinkHop
 				encVals[j] = val
 			}
 			if _, match := targetSet[encodeLinkTupleKey(encVals)]; match {
-				out.bm.Add(rowID)
+				out.bm.Add(raw)
 				if err := out.sync(); err != nil {
 					verifyErr = err
 					return false
@@ -1236,14 +1238,14 @@ func (p *lazyLinkProbe) release() {
 // probeRowID tests whether originRowID satisfies p, optionally reusing
 // knownFirstVal, the value of hop 0's first constituent column other than the
 // tenant column, when streaming that column's forward index.
-func (p *lazyLinkProbe) probeRowID(tx Reader, acct *account.Statement, originRowID uint64, knownFirstVal *types.Value, scannedBytes *int64) (bool, error) {
+func (p *lazyLinkProbe) probeRowID(tx Reader, acct *account.Statement, originRowID ids.RowID, knownFirstVal *types.Value, scannedBytes *int64) (bool, error) {
 	hop0 := p.hops[0]
 	origin := hop0.Origin
 	tableID := origin.Def.ID
 	vals := make([]types.Value, len(hop0.Cols))
 
 	if hop0.PKPrefix {
-		mapKey, err := tablekey.RowIdMapKey(tableID, p.originKT, ids.RowID(originRowID))
+		mapKey, err := tablekey.RowIdMapKey(tableID, p.originKT, originRowID)
 		if err != nil {
 			return false, err
 		}
@@ -1292,7 +1294,7 @@ func (p *lazyLinkProbe) probeRowID(tx Reader, acct *account.Statement, originRow
 			continue
 		}
 		if col.IsSolePK() {
-			mapKey, err := tablekey.RowIdMapKey(tableID, p.originKT, ids.RowID(originRowID))
+			mapKey, err := tablekey.RowIdMapKey(tableID, p.originKT, originRowID)
 			if err != nil {
 				return false, err
 			}
@@ -1328,7 +1330,7 @@ func (p *lazyLinkProbe) probeRowID(tx Reader, acct *account.Statement, originRow
 		if !isIdx {
 			return false, fmt.Errorf("lazy cross-link probe on table %d: constituent column %d has no bitmap index", origin.Def.ID, col.ColPos)
 		}
-		revKey, err := tablekey.BitmapReverseKey(tableID, ids.IndexID(idxCol.Key.ID), p.originKT, ids.RowID(originRowID))
+		revKey, err := tablekey.BitmapReverseKey(tableID, ids.IndexID(idxCol.Key.ID), p.originKT, originRowID)
 		if err != nil {
 			return false, err
 		}
@@ -1467,7 +1469,7 @@ func (p *lazyLinkProbe) probeFirstHopVals(tx Reader, acct *account.Statement, cu
 			if err != nil {
 				return false, err
 			}
-			hit = p.targetBM.bm.Contains(rowID)
+			hit = p.targetBM.bm.Contains(uint64(rowID))
 		}
 	}
 	if err := p.scope.Hold(account.HashEntryOverhead + len(memoKey) + 1); err != nil {

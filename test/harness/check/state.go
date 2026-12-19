@@ -580,11 +580,11 @@ func (s *tableState) row(r *stateRules, key string) []history.Violation {
 				}
 				if ctrKey, cerr := tablekey.RowIdCounterKey(t.ID, kt); cerr == nil {
 					ck := string(ctrKey)
-					if rowID > s.maxRowIDs[ck] {
-						s.maxRowIDs[ck] = rowID
+					if uint64(rowID) > s.maxRowIDs[ck] {
+						s.maxRowIDs[ck] = uint64(rowID)
 					}
 				}
-				off := tablekey.BitmapChunkOffset(ids.RowID(rowID))
+				off := tablekey.BitmapChunkOffset(rowID)
 				for _, fk := range be.ForwardKeys {
 					s.fwdChunks[string(fk)] = append(s.fwdChunks[string(fk)], off)
 				}
@@ -916,7 +916,7 @@ func decodeRow(t *catalog.Table, key, value []byte) (storedRow, error) {
 	if err != nil {
 		return storedRow{}, err
 	}
-	return storedRow{key: text, values: row, rowID: rowID}, nil
+	return storedRow{key: text, values: row, rowID: uint64(rowID)}, nil
 }
 
 // keyText returns the text of the key of the row of t whose key is key, as

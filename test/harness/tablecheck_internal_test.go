@@ -263,7 +263,7 @@ func TestCheckTransactionsReportsAGeneratedColumnOfAnotherValue(t *testing.T) {
 				t.Fatal(err)
 			}
 			row[d] = types.Int64Value(row[d].AsInt64() + 1)
-			_, value, err := access.Table{TableRef: catalog.TableRef{Def: ap}}.EncodeRowWithID(row, rowID)
+			_, value, err := access.Table{TableRef: catalog.TableRef{Def: ap}}.EncodeRowWithID(row, uint64(rowID))
 			if err != nil {
 				t.Fatal(err)
 			}

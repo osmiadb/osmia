@@ -80,7 +80,7 @@ func TestApplyStopsAtTheEndOfItsTransaction(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		row.rowID = uint64(i + 1)
+		row.rowID = ids.RowID(i + 1)
 		rows[i] = row
 	}
 	for _, c := range []struct {

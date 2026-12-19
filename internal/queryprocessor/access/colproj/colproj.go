@@ -115,7 +115,7 @@ func (p *Projection) Fill(r *colpart.Row, key, value []byte) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if rowID != uint64(r.RowID) {
+	if rowID != r.RowID {
 		return false, fmt.Errorf("the row of the key %x has the Row ID %d, and the row ID map names %d", key, rowID, r.RowID)
 	}
 	r.KVBytes = uint32(access.RowMemorySize(len(key)+len(value), row))
@@ -227,7 +227,7 @@ func Sealable(s State, def *catalog.Table, threshold int64) ([]SealTenant, error
 	id, typeID := def.ID, ids.TenantTypeID(def.TenantTypeID())
 	type unsealed struct {
 		tenant   keyspace.Tenant
-		from, to uint64
+		from, to ids.RowID
 	}
 	var tenants []unsealed
 	var upper uint64
@@ -248,7 +248,7 @@ func Sealable(s State, def *catalog.Table, threshold int64) ([]SealTenant, error
 		if wm.GetPurgedUpToRowId() > 0 || highest <= wm.GetSealedRowId() {
 			return nil
 		}
-		tenants = append(tenants, unsealed{tenant: tn, from: wm.GetSealedRowId(), to: highest})
+		tenants = append(tenants, unsealed{tenant: tn, from: ids.RowID(wm.GetSealedRowId()), to: ids.RowID(highest)})
 		upper += highest - wm.GetSealedRowId()
 		return nil
 	})
@@ -257,11 +257,11 @@ func Sealable(s State, def *catalog.Table, threshold int64) ([]SealTenant, error
 	}
 	var live int64
 	for _, tn := range tenants {
-		lower, err := tablekey.RowIdMapKey(id, tn.tenant, ids.RowID(tn.from+1))
+		lower, err := tablekey.RowIdMapKey(id, tn.tenant, tn.from+1)
 		if err != nil {
 			return nil, err
 		}
-		end, err := tablekey.RowIdMapKey(id, tn.tenant, ids.RowID(tn.to+1))
+		end, err := tablekey.RowIdMapKey(id, tn.tenant, tn.to+1)
 		if err != nil {
 			return nil, err
 		}
@@ -275,7 +275,7 @@ func Sealable(s State, def *catalog.Table, threshold int64) ([]SealTenant, error
 		if errors.Is(err, errEnough) {
 			out := make([]SealTenant, len(tenants))
 			for i, tn := range tenants {
-				out[i] = SealTenant{Tenant: tn.tenant, UpTo: ids.RowID(tn.to)}
+				out[i] = SealTenant{Tenant: tn.tenant, UpTo: tn.to}
 			}
 			return out, nil
 		}

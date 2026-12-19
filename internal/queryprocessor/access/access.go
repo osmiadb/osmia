@@ -271,13 +271,13 @@ type Row struct {
 	Values     []types.Value
 	cursor     []types.Value
 	key, value []byte
-	rowID      uint64
+	rowID      ids.RowID
 	lacksLate  bool
 }
 
 // RowID returns the internal row ID of r, or 0 when r belongs to a table
 // without row IDs.
-func (r Row) RowID() uint64 { return r.rowID }
+func (r Row) RowID() ids.RowID { return r.rowID }
 
 // LacksLate reports whether a columnar scan left out the value of a late
 // column of r, which its .cpart file does not hold: r holds NULL there, and

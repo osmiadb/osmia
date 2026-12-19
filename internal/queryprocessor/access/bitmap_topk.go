@@ -24,7 +24,7 @@ import (
 // of the ORDER BY columns that it orders by, and, for a candidate that it
 // passes, its row_id_map key and its primary key.
 type topEntry struct {
-	rid    uint64
+	rid    ids.RowID
 	vals   [][]byte
 	size   int
 	mapKey []byte
@@ -220,7 +220,7 @@ func (sel *selector) run(bm *bitmap.RoaringBitmap) ([]topEntry, error) {
 		e := &out[i]
 		if e.pk != nil {
 			// The heap holds the primary key, and charged it.
-			mapKey, err := tablekey.RowIdMapKey(ids.ObjectID(s.tableID), s.kt, ids.RowID(e.rid))
+			mapKey, err := tablekey.RowIdMapKey(ids.ObjectID(s.tableID), s.kt, e.rid)
 			if err != nil {
 				return nil, err
 			}
@@ -273,10 +273,11 @@ func (sel *selector) kvCandidates(kv *bitmap.RoaringBitmap) (err error) {
 		curs = append(curs, rc)
 	}
 	var loopErr error
-	kv.ForEach(func(rid uint64) bool {
+	kv.ForEach(func(raw uint64) bool {
 		if loopErr = s.acct.Pass(0); loopErr != nil {
 			return false
 		}
+		rid := ids.RowID(raw)
 		vals := make([][]byte, len(sel.cols))
 		for i, rc := range curs {
 			if vals[i], _, loopErr = rc.value(rid); loopErr != nil {
@@ -314,8 +315,8 @@ func (rc *reverseCursor) close() error { return rc.cur.Close() }
 // value returns the encoded value of the row rid from its 0x01 entry, and
 // the bytes of the key and the value of the entry. rid is larger than the
 // row ID of the call before.
-func (rc *reverseCursor) value(rid uint64) (enc []byte, n int, err error) {
-	key, err := tablekey.BitmapReverseKey(rc.tableID, rc.spec.id, rc.kt, ids.RowID(rid))
+func (rc *reverseCursor) value(rid ids.RowID) (enc []byte, n int, err error) {
+	key, err := tablekey.BitmapReverseKey(rc.tableID, rc.spec.id, rc.kt, rid)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -335,15 +336,15 @@ func (rc *reverseCursor) value(rid uint64) (enc []byte, n int, err error) {
 
 // missingReverse is the error of a candidate rid with no 0x01 entry in the
 // index spec of the table tableID.
-func missingReverse(tableID catalog.ObjectID, spec bitmapIndexSpec, rid uint64) error {
+func missingReverse(tableID catalog.ObjectID, spec bitmapIndexSpec, rid ids.RowID) error {
 	return fmt.Errorf("the row ID %d of the table %d has no 0x01 entry in the index %s", rid, tableID, spec.what)
 }
 
 // reverseValue returns the encoded value of the column c of the row rid from
 // its 0x01 entry, without a record of a read: the scan records the reverse
 // bitmap read of the candidates.
-func (s *orderScan) reverseValue(c orderCol, rid uint64) ([]byte, error) {
-	key, err := tablekey.BitmapReverseKey(ids.ObjectID(s.tableID), c.spec.id, s.kt, ids.RowID(rid))
+func (s *orderScan) reverseValue(c orderCol, rid ids.RowID) ([]byte, error) {
+	key, err := tablekey.BitmapReverseKey(ids.ObjectID(s.tableID), c.spec.id, s.kt, rid)
 	if err != nil {
 		return nil, err
 	}
@@ -459,7 +460,7 @@ func (sel *selector) size(e *topEntry) int {
 // of no ORDER BY column orders the candidates by their primary keys alone,
 // so the heap holds the primary key of each, rather than read it for each
 // comparison.
-func (sel *selector) consider(rid uint64, vals [][]byte) error {
+func (sel *selector) consider(rid ids.RowID, vals [][]byte) error {
 	e := topEntry{rid: rid, vals: vals}
 	if len(sel.cols) == 0 {
 		_, pk, err := sel.s.lookupPK(rid)
@@ -809,7 +810,7 @@ func (sel *selector) files(bm *bitmap.RoaringBitmap) (*bitmap.RoaringBitmap, err
 		return nil, err
 	}
 	inFiles := bitmap.NewRoaring()
-	inFiles.AddRange(ct.purgedUpTo+1, ct.sealed+1)
+	inFiles.AddRange(uint64(ct.purgedUpTo+1), uint64(ct.sealed+1))
 	inFiles.AndNot(ct.marks)
 	for _, pk := range ct.puts {
 		value, found, err := s.tx.Lookup(append(slices.Clip(s.rowPrefix), pk...))
@@ -823,7 +824,7 @@ func (sel *selector) files(bm *bitmap.RoaringBitmap) (*bitmap.RoaringBitmap, err
 		if err != nil {
 			return nil, err
 		}
-		inFiles.Remove(r)
+		inFiles.Remove(uint64(r))
 	}
 	fileBM := bm.Clone()
 	fileBM.And(inFiles)
@@ -838,7 +839,7 @@ func (sel *selector) files(bm *bitmap.RoaringBitmap) (*bitmap.RoaringBitmap, err
 	colID := s.t.Def.Columns[first.spec.colPos].ID
 	var groups []fileGroup
 	for _, g := range gs {
-		if !fileBM.HasAnyInRange(max(uint64(g.sp.MinRowID), ct.purgedUpTo+1), min(uint64(g.sp.MaxRowID), ct.sealed)) {
+		if !fileBM.HasAnyInRange(uint64(max(g.sp.MinRowID, ct.purgedUpTo+1)), uint64(min(g.sp.MaxRowID, ct.sealed))) {
 			testport.Scene(sceneGroupSkipped)
 			continue
 		}
@@ -934,10 +935,11 @@ func (sel *selector) readGroup(c *colScan, ct *colTenant, g colGroup, fileBM *bi
 		b := &c.batch
 		c.cb.bind(ct, b)
 		for i := range b.Len {
-			rid := b.RowIDs[i]
-			if !fileBM.Contains(rid) || sys&colpart.SysPKs != 0 && ct.dirty[string(b.PKs.At(i))] {
+			raw := b.RowIDs[i]
+			if !fileBM.Contains(raw) || sys&colpart.SysPKs != 0 && ct.dirty[string(b.PKs.At(i))] {
 				continue
 			}
+			rid := ids.RowID(raw)
 			if v, ok := c.cb.Vec(sel.cols[0].spec.colPos); ok && sel.rawSkips(v, i) {
 				continue
 			}

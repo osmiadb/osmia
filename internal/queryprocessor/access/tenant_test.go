@@ -298,7 +298,7 @@ func (m *memTxn) put(t *testing.T, tbl Table, row []types.Value) {
 	if err := m.Put(mapKey, pk); err != nil {
 		t.Fatal(err)
 	}
-	value = prependRowID(value, rowID)
+	value = prependRowID(value, ids.RowID(rowID))
 	}
 	if err := m.Put(key, value); err != nil {
 		t.Fatal(err)

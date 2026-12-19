@@ -761,7 +761,7 @@ func TestAWideBitmapScanGivesAChangedSealedRowOnce(t *testing.T) {
 		var old *access.Row
 		if err := access.Scan(tx, acct, tbl, access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}, nil, colSource("rows"), func(row access.Row, _ int) (bool, error) {
 			v := row.Values[colScore]
-			if row.RowID() <= sealed && !v.IsNull() && v.AsInt64() >= 100 && v.AsInt64() < 700 {
+			if uint64(row.RowID()) <= sealed && !v.IsNull() && v.AsInt64() >= 100 && v.AsInt64() < 700 {
 				old = &row
 				return false, nil
 			}

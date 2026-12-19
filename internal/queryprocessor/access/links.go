@@ -680,7 +680,7 @@ func checkNoTableLink(tx TableWriter, acct *account.Statement, r removedKey, in 
 		if i == 0 {
 			acc = cur
 			if skip != nil {
-				acc.bm.Remove(skip.rowID)
+				acc.bm.Remove(uint64(skip.rowID))
 			}
 		} else {
 			acc.bm.And(cur.bm)

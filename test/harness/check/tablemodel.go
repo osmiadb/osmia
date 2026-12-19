@@ -556,7 +556,7 @@ func uniqueKeySet(t *catalog.Table, typed []types.Value) (map[string]bool, error
 // entry alone, which the key gives.
 func rowIDEntries(tbl access.Table, typed []types.Value, rawKey []byte, rowID uint64) (access.BitmapRowEntries, error) {
 	if catalog.HasBitmapIndexes(tbl.Def) {
-		return tbl.BitmapRowEntries(typed, rowID)
+		return tbl.BitmapRowEntries(typed, ids.RowID(rowID))
 	}
 	_, kt, pk, err := tablekey.DecodeTableRowPrefix(rawKey, ids.TenantTypeID(tbl.Def.TenantTypeID()))
 	if err != nil {

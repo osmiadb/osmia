@@ -231,14 +231,14 @@ func (n *Node) bufferMetrics() ([]metrics.Buffer, error) {
 	if err != nil {
 		return nil, err
 	}
-	streams, err := catalog.ListObjects[*catalog.Stream](meta.Scan, meta.Get, catalog.KindStream)
+	streams, err := catalog.ListObjects[*catalog.Stream](meta.Scan, meta.Get)
 	var queues []catalog.Named[*catalog.Queue]
 	if err == nil {
-		queues, err = catalog.ListObjects[*catalog.Queue](meta.Scan, meta.Get, catalog.KindQueue)
+		queues, err = catalog.ListObjects[*catalog.Queue](meta.Scan, meta.Get)
 	}
 	var schedules []catalog.Named[*catalog.Schedule]
 	if err == nil {
-		schedules, err = catalog.ListObjects[*catalog.Schedule](meta.Scan, meta.Get, catalog.KindSchedule)
+		schedules, err = catalog.ListObjects[*catalog.Schedule](meta.Scan, meta.Get)
 	}
 	if cerr := meta.Close(); err == nil {
 		err = cerr
@@ -402,14 +402,14 @@ func (n *Node) deliveryTargets() ([]deliveryTarget, error) {
 	if err != nil {
 		return nil, err
 	}
-	consumers, err := catalog.ListObjects[*catalog.Consumer](meta.Scan, meta.Get, catalog.KindConsumer)
+	consumers, err := catalog.ListObjects[*catalog.Consumer](meta.Scan, meta.Get)
 	var queues []catalog.Named[*catalog.Queue]
 	if err == nil {
-		queues, err = catalog.ListObjects[*catalog.Queue](meta.Scan, meta.Get, catalog.KindQueue)
+		queues, err = catalog.ListObjects[*catalog.Queue](meta.Scan, meta.Get)
 	}
 	var schedules []catalog.Named[*catalog.Schedule]
 	if err == nil {
-		schedules, err = catalog.ListObjects[*catalog.Schedule](meta.Scan, meta.Get, catalog.KindSchedule)
+		schedules, err = catalog.ListObjects[*catalog.Schedule](meta.Scan, meta.Get)
 	}
 	if cerr := meta.Close(); err == nil {
 		err = cerr
@@ -566,7 +566,7 @@ func (n *Node) scheduleMetrics() ([]metrics.Schedule, error) {
 	if err != nil {
 		return nil, err
 	}
-	defs, err := catalog.ListObjects[*catalog.Schedule](meta.Scan, meta.Get, catalog.KindSchedule)
+	defs, err := catalog.ListObjects[*catalog.Schedule](meta.Scan, meta.Get)
 	if cerr := meta.Close(); err == nil {
 		err = cerr
 	}

@@ -9,7 +9,6 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // A shardCommitter runs its hook on each try, and starts the next try after
@@ -45,10 +44,10 @@ func TestAShardCommitterFollowsItsPolicy(t *testing.T) {
 				return nil
 			},
 			unknown: unknownErr,
-			beforeCommit: opt.Some(func(req *commitrequest.Request) {
+			beforeCommit: func(req *commitrequest.Request) {
 				hooks++
 				req.Snapshot, req.Reads = 0, []commitrequest.Range{{Lower: []byte{0}, Upper: []byte{0xff}}}
-			}),
+			},
 		}
 		if _, err := aborting.commit(t.Context()); !errors.Is(err, stop) {
 			t.Fatalf("the commit of a request that aborts = %v, want the error of aborted", err)
@@ -68,7 +67,8 @@ func TestAShardCommitterFollowsItsPolicy(t *testing.T) {
 				committed++
 				return failed
 			},
-			unknown: unknownErr,
+			unknown:      unknownErr,
+			beforeCommit: nil,
 		}
 		if _, err := c.commit(t.Context()); !errors.Is(err, failed) || committed != 1 {
 			t.Errorf("the commit = %v after %d runs of committed, want the error of committed after one", err, committed)

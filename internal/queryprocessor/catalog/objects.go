@@ -293,11 +293,38 @@ type Named[T Descriptor] struct {
 	Def             T
 }
 
-// ListObjects returns the objects of the kind kind of the catalog that scan
-// and get read, by namespace and then by name. T is the type of the
-// definitions of the kind: a name of the kind whose object has no such
-// definition fails.
-func ListObjects[T Descriptor](scan Scan, get Get, kind ObjectKind) ([]Named[T], error) {
+// Listable is the type of the definitions of an object kind that ListObjects
+// lists. The set is closed, and each type has one kind.
+type Listable interface {
+	*Table | *Stream | *Queue | *Consumer | *Schedule | *NominalType
+	Descriptor
+}
+
+// listableKind returns the kind of the objects that the definitions of type
+// T belong to.
+func listableKind[T Listable]() ObjectKind {
+	switch any(*new(T)).(type) {
+	case *Table:
+		return KindTable
+	case *Stream:
+		return KindStream
+	case *Queue:
+		return KindQueue
+	case *Consumer:
+		return KindConsumer
+	case *Schedule:
+		return KindSchedule
+	case *NominalType:
+		return KindType
+	}
+	panic("catalog: a Listable type has no kind")
+}
+
+// ListObjects returns the objects of the kind of T in the catalog that scan
+// and get read, by namespace and then by name. A name of the kind whose
+// object has no definition of type T fails.
+func ListObjects[T Listable](scan Scan, get Get) ([]Named[T], error) {
+	kind := listableKind[T]()
 	var out []Named[T]
 	err := scan.Names(NoNamespace, func(namespace string, ns NameTarget) error {
 		if ns.Kind != KindNamespace {

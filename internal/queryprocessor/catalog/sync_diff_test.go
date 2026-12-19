@@ -273,20 +273,20 @@ func TestScheduleLiquidationsCountTheTimesOfTheRuleThatEnds(t *testing.T) {
 	}
 	for _, c := range []struct {
 		name string
-		old  opt.Val[*Schedule]
+		old  opt.Val[Schedule]
 		next Descriptor
 		want []ScheduleLiquidation
 	}{
-		{"a new rule", opt.Some(base), moved, []ScheduleLiquidation{{Schedule: 4, OldCron: base.Cron, OldTimeZone: base.TimeZone, OldAnchorMicros: anchor, UpToMicros: anchor + 1000}}},
-		{"a pause", opt.Some(base), paused, []ScheduleLiquidation{{Schedule: 4, OldCron: base.Cron, OldTimeZone: base.TimeZone, OldAnchorMicros: anchor, UpToMicros: ids.EpochMicros(paused.PausedAtMicros)}}},
-		{"the same rule", opt.Some(base), base, nil},
-		{"a schedule that was paused", opt.Some(wasPaused), moved, nil},
-		{"a new schedule", opt.None[*Schedule](), base, nil},
-		{"a stream", opt.None[*Schedule](), NewStream(4), nil},
+		{"a new rule", opt.Some(*base), moved, []ScheduleLiquidation{{Schedule: 4, OldCron: base.Cron, OldTimeZone: base.TimeZone, OldAnchorMicros: anchor, UpToMicros: anchor + 1000}}},
+		{"a pause", opt.Some(*base), paused, []ScheduleLiquidation{{Schedule: 4, OldCron: base.Cron, OldTimeZone: base.TimeZone, OldAnchorMicros: anchor, UpToMicros: ids.EpochMicros(paused.PausedAtMicros)}}},
+		{"the same rule", opt.Some(*base), base, nil},
+		{"a schedule that was paused", opt.Some(*wasPaused), moved, nil},
+		{"a new schedule", opt.None[Schedule](), base, nil},
+		{"a stream", opt.None[Schedule](), NewStream(4), nil},
 	} {
 		old := memState{}
 		if s, ok := c.old.Get(); ok {
-			old.put(t, s, "s")
+			old.put(t, &s, "s")
 		}
 		got, err := ScheduleLiquidations(old.get, []logentry.Mutation{put(c.next), logentry.TablePut{Key: NameKey(PublicID, "s"), Value: []byte{1}}})
 		if err != nil {

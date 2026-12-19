@@ -19,6 +19,7 @@
 package colproj
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"slices"
@@ -69,7 +70,7 @@ func New(def *catalog.Table) *Projection {
 		}
 		cols = append(cols, col{c: colpart.Column{ID: uint64(c.ID), Kind: k, Scale: uint8(t.Scale())}, pos: pos})
 	}
-	slices.SortFunc(cols, func(a, b col) int { return int(a.c.ID) - int(b.c.ID) })
+	slices.SortFunc(cols, func(a, b col) int { return cmp.Compare(a.c.ID, b.c.ID) })
 	p := &Projection{cols: make([]colpart.Column, len(cols)), pos: make([]int, len(cols)), tbl: access.Prepare(catalog.TableRef{Def: def})}
 	for i, c := range cols {
 		p.cols[i], p.pos[i] = c.c, c.pos

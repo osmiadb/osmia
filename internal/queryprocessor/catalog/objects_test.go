@@ -176,7 +176,7 @@ func TestListObjectsListsOneKindByNamespaceAndName(t *testing.T) {
 		t.Fatal(err)
 	}
 	m[string(DescriptorKey(13))] = value
-	got, err := ListObjects[*Stream](m.scan, m.get, KindStream)
+	got, err := ListObjects[*Stream](m.scan, m.get)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,11 +190,12 @@ func TestListObjectsListsOneKindByNamespaceAndName(t *testing.T) {
 	if want := []string{"a.s", "public.b", "public.z"}; !slices.Equal(names, want) {
 		t.Errorf("ListObjects of the streams = %v, want %v", names, want)
 	}
-	if _, err := ListObjects[*Stream](m.scan, m.get, KindQueue); err == nil {
-		t.Error("ListObjects of the queues as streams succeeded, want an error")
+	queues, err := ListObjects[*Queue](m.scan, m.get)
+	if err != nil || len(queues) != 1 || queues[0].Name != "q" {
+		t.Errorf("ListObjects of the queues = %v, %v, want the queue q", queues, err)
 	}
 	delete(m, string(DescriptorKey(11)))
-	if _, err := ListObjects[*Stream](m.scan, m.get, KindStream); err == nil {
+	if _, err := ListObjects[*Stream](m.scan, m.get); err == nil {
 		t.Error("ListObjects over a name with no definition succeeded, want an error")
 	}
 }

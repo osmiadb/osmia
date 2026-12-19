@@ -5,7 +5,6 @@ import (
 	"sync/atomic"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
-	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // shardCommitter commits one request on the shard sh, and builds it again
@@ -18,6 +17,8 @@ import (
 // An Unknown answer ends it with the error of unknown. An Aborted answer
 // ends it with the error of aborted, or starts the next try when that is
 // nil. A BuildAgain answer starts the next try when buildAgain says so.
+//
+//exhaustruct:enforce
 type shardCommitter struct {
 	sh *shardUnit
 	// build returns the request of a try. ok false ends the commit with the
@@ -37,7 +38,7 @@ type shardCommitter struct {
 	unknown func(err error) error
 	// beforeCommit runs on the request of each try before its commit.
 	// Tests set it to change the request.
-	beforeCommit opt.Val[func(*commitrequest.Request)]
+	beforeCommit func(*commitrequest.Request)
 }
 
 // commit commits the request, and returns the Committed answer, or the
@@ -48,8 +49,8 @@ func (c shardCommitter) commit(ctx context.Context) (commitrequest.Answer, error
 		if err != nil || !ok {
 			return commitrequest.Answer{}, err
 		}
-		if hook, ok := c.beforeCommit.Get(); ok {
-			hook(&req)
+		if c.beforeCommit != nil {
+			c.beforeCommit(&req)
 		}
 		adj, err := c.sh.leading()
 		if err != nil {
@@ -66,7 +67,9 @@ func (c shardCommitter) commit(ctx context.Context) (commitrequest.Answer, error
 		}
 		s := ans.Match(commitrequest.AnswerCases[step]{
 			Committed: func(ans commitrequest.Answer) step {
-				defer adj.Release(ans.Ticket)
+				if !ans.Ticket.IsZero() {
+					defer adj.Release(ans.Ticket)
+				}
 				return step{out: ans, done: true, err: c.committed(ctx, ans)}
 			},
 			Aborted: func(ans commitrequest.Answer) step { return step{err: c.aborted(ans)} },
@@ -104,10 +107,10 @@ func unknownErr(err error) error { return err }
 
 // requestHook returns the beforeCommit of a shardCommitter on the shard sh
 // that runs the hook that a test stored in p, when there is one.
-func requestHook(p *atomic.Pointer[func(*shardUnit, *commitrequest.Request)], sh *shardUnit) opt.Val[func(*commitrequest.Request)] {
-	return opt.Some(func(req *commitrequest.Request) {
+func requestHook(p *atomic.Pointer[func(*shardUnit, *commitrequest.Request)], sh *shardUnit) func(*commitrequest.Request) {
+	return func(req *commitrequest.Request) {
 		if h := p.Load(); h != nil {
 			(*h)(sh, req)
 		}
-	})
+	}
 }

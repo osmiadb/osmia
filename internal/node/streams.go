@@ -138,11 +138,11 @@ func (c *streamCatalog) of(v *statemachine.View) ([]eventObject, error) {
 	if c.read && c.version == v.CatalogVersion() {
 		return c.defs, nil
 	}
-	streams, err := catalog.ListObjects[*catalog.Stream](v.Scan, v.Get, catalog.KindStream)
+	streams, err := catalog.ListObjects[*catalog.Stream](v.Scan, v.Get)
 	if err != nil {
 		return nil, err
 	}
-	queues, err := catalog.ListObjects[*catalog.Queue](v.Scan, v.Get, catalog.KindQueue)
+	queues, err := catalog.ListObjects[*catalog.Queue](v.Scan, v.Get)
 	if err != nil {
 		return nil, err
 	}

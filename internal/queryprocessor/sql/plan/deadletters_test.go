@@ -114,7 +114,7 @@ func TestAQueryOfDeadLettersWithoutATenantReadsTheEventsWithNoTenant(t *testing.
 	}
 	c := newOneConsumer()
 	for sql, every := range map[string]bool{
-		"SELECT * FROM dead_letters(gw) WHERE typ IS NULL":             false,
+		"SELECT * FROM dead_letters(gw) WHERE typ IS NULL":              false,
 		"CROSS TENANT SELECT * FROM dead_letters(w) WHERE typ = 'acme'": true,
 	} {
 		parsed, perr := syntax.Parse(sql)

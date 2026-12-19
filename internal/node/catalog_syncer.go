@@ -457,7 +457,8 @@ func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version l
 			s.node.transitions.wake()
 			return nil
 		},
-		unknown: unknownErr,
+		unknown:      unknownErr,
+		beforeCommit: nil,
 	}.commit(ctx)
 	return err
 }

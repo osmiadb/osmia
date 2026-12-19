@@ -199,5 +199,7 @@ func commitOutbox(ctx context.Context, sh *shardUnit, after time.Time, build fun
 		buildAgain: func(context.Context, commitrequest.Answer) (bool, error) { return true, nil },
 		committed:  committedOnly,
 		unknown:    unknownErr,
+
+		beforeCommit: nil,
 	}.commit(ctx)
 }

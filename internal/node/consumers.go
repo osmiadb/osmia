@@ -115,7 +115,7 @@ func (s *consumerSet) OutboxPaused() bool { return s.outboxPaused }
 // buildConsumerSet returns the Consumers of the catalog of the state v, and,
 // on the Global Shard (global), its Schedules.
 func buildConsumerSet(v *statemachine.View, global bool) (*consumerSet, error) {
-	defs, err := catalog.ListObjects[*catalog.Stream](v.Scan, v.Get, catalog.KindStream)
+	defs, err := catalog.ListObjects[*catalog.Stream](v.Scan, v.Get)
 	if err != nil {
 		return nil, err
 	}
@@ -147,7 +147,7 @@ func buildConsumerSet(v *statemachine.View, global bool) (*consumerSet, error) {
 		}
 		set.streams[logentry.StreamID(d.Def.ID)] = st
 	}
-	queues, err := catalog.ListObjects[*catalog.Queue](v.Scan, v.Get, catalog.KindQueue)
+	queues, err := catalog.ListObjects[*catalog.Queue](v.Scan, v.Get)
 	if err != nil {
 		return nil, err
 	}
@@ -165,7 +165,7 @@ func buildConsumerSet(v *statemachine.View, global bool) (*consumerSet, error) {
 	if !global {
 		return set, nil
 	}
-	schedules, err := catalog.ListObjects[*catalog.Schedule](v.Scan, v.Get, catalog.KindSchedule)
+	schedules, err := catalog.ListObjects[*catalog.Schedule](v.Scan, v.Get)
 	if err != nil {
 		return nil, err
 	}

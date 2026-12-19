@@ -639,7 +639,11 @@ func TestEventStraddlesEndAsTheChangesSay(t *testing.T) {
 // of the plan, count no scene.
 func TestCountAlterScenesCountsEventProbesAndLimits(t *testing.T) {
 	planned := func(reason, failsWith, sql string) history.Op {
-		return history.Op{Outcome: history.Fail, Reason: reason, Request: &history.Request{Planned: true, FailsWith: opt.Some(failsWith), Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: sql}}}}}
+		fail := opt.None[string]()
+		if failsWith != "" {
+			fail = opt.Some(failsWith)
+		}
+		return history.Op{Outcome: history.Fail, Reason: reason, Request: &history.Request{Planned: true, FailsWith: fail, Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: sql}}}}}
 	}
 	invalid, full, quota := reasons.InvalidRequest.Reason(), reasons.BufferFull.Reason(), reasons.TenantQuotaExceeded.Reason()
 	emit := "EMIT INTO alt_ev_cap (k, pad) VALUES ($p1, $p2)"
@@ -661,6 +665,41 @@ func TestCountAlterScenesCountsEventProbesAndLimits(t *testing.T) {
 		if _, ok := s[name]; !ok {
 			t.Errorf("countAlterScenes has no count of the scene %s", name)
 		}
+	}
+}
+
+func TestCountAlterScenesSkipsEntryOps(t *testing.T) {
+	p, err := syntax.Parse("ALTER TABLE " + workload.AltTypes + " ALTER COLUMN c DROP DEFAULT")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		ops   []history.Op
+		stmts [][]syntax.Statement
+	}{
+		{
+			name:  "only entry op",
+			ops:   []history.Op{{ID: 0, Request: nil}},
+			stmts: make([][]syntax.Statement, 1),
+		},
+		{
+			name: "entry op alongside part-changing alter",
+			ops: []history.Op{
+				{ID: 0, Request: nil},
+				{ID: 1, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
+			},
+			stmts: [][]syntax.Statement{nil, {p.Statement}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := CountAlterScenes(tc.ops, &TxChecker{statements: tc.stmts}, nil)
+			for _, name := range []string{SceneWritesAcrossPartChange, SceneEventsAlterProbe, SceneEventsLimitRejected} {
+				if s[name] != 0 {
+					t.Errorf("scene %s = %d, want 0", name, s[name])
+				}
+			}
+		})
 	}
 }
 

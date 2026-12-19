@@ -193,9 +193,13 @@ func TestCountTxScenesCountsTheScenesOfInteractiveTransactionsAndCuts(t *testing
 
 func TestCountTxScenesCountsPaginatedQueryOverlapsWrites(t *testing.T) {
 	pageQuery := func(w, life, chain, invoked, ended int, tn, sql string) history.Op {
+		tnOpt := opt.None[string]()
+		if tn != "" {
+			tnOpt = opt.Some(tn)
+		}
 		return history.Op{
 			Worker:  w,
-			Request: &history.Request{Life: life, Tenant: opt.Some(tn), Body: history.QueryRequest{PageChain: opt.Some(chain), Step: history.Step{SQL: sql, PageSize: 2, PageDir: history.PageForward}}},
+			Request: &history.Request{Life: life, Tenant: tnOpt, Body: history.QueryRequest{PageChain: opt.Some(chain), Step: history.Step{SQL: sql, PageSize: 2, PageDir: history.PageForward}}},
 			Outcome: history.OK,
 			Invoked: invoked,
 			Ended:   ended,
@@ -273,9 +277,13 @@ func TestCountTxScenesCountsPaginatedQueryOverlapsWrites(t *testing.T) {
 
 func TestCountTxScenesCountsBitmapScenes(t *testing.T) {
 	pageQuery := func(w, life, chain, invoked, ended int, tn, sql string) history.Op {
+		tnOpt := opt.None[string]()
+		if tn != "" {
+			tnOpt = opt.Some(tn)
+		}
 		return history.Op{
 			Worker:  w,
-			Request: &history.Request{Life: life, Tenant: opt.Some(tn), Body: history.QueryRequest{PageChain: opt.Some(chain), Step: history.Step{SQL: sql, PageSize: 2, PageDir: history.PageForward}}},
+			Request: &history.Request{Life: life, Tenant: tnOpt, Body: history.QueryRequest{PageChain: opt.Some(chain), Step: history.Step{SQL: sql, PageSize: 2, PageDir: history.PageForward}}},
 			Outcome: history.OK,
 			Invoked: invoked,
 			Ended:   ended,

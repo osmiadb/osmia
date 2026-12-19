@@ -339,6 +339,17 @@ func renameAfterCancel(steps []history.Step) []history.Step {
 	return out
 }
 
+// replaceSteps returns req with its statements replaced by steps. A failure
+// means a Query was given a number of statements other than 1, which is a
+// defect in the checker.
+func replaceSteps(req history.Request, steps []history.Step) history.Request {
+	out, err := req.WithSteps(steps)
+	if err != nil {
+		panic(err)
+	}
+	return out
+}
+
 // serialValues returns the request of the step s of a serial run with the
 // values of the run, before the serial run leaves out statements.
 func (c *TxChecker) serialValues(s SerialStep) history.Request {
@@ -346,14 +357,13 @@ func (c *TxChecker) serialValues(s SerialStep) history.Request {
 	if steps, ok := c.boundSteps[s.Commit]; s.Commit != 0 && ok {
 		// The transaction ran across a rename: it sends the names of the
 		// state before its entry.
-		req, _ = req.WithSteps(steps)
+		req = replaceSteps(req, steps)
 	}
 	if origins := c.nowOrigins[s.Commit]; s.Commit != 0 && len(origins) > 0 {
-		req, _ = req.WithSteps(pinNow(req.Steps(), origins))
-		return req
+		return replaceSteps(req, pinNow(req.Steps(), origins))
 	}
 	if numbers := c.numbers[s.Commit]; s.Commit != 0 && len(numbers) > 0 {
-		req, _ = req.WithSteps(c.serialNumbers(s.Op, s.Commit, req, numbers))
+		req = replaceSteps(req, c.serialNumbers(s.Op, s.Commit, req, numbers))
 	}
 	rows := c.genRows[s.Commit]
 	if s.Commit == 0 || len(rows) == 0 {
@@ -382,9 +392,9 @@ func (c *TxChecker) serialValues(s SerialStep) history.Request {
 			rest = rest[t+len("NOW()"):]
 		}
 		b.WriteString(rest)
-		req.Steps()[j].SQL = b.String()
+		outSteps[j].SQL = b.String()
 	}
-	return req
+	return replaceSteps(req, outSteps)
 }
 
 // pinNow returns the statements steps of a DDL with the values origins in

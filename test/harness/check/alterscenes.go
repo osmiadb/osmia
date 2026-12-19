@@ -197,9 +197,12 @@ func CountAlterScenes(ops []history.Op, c *TxChecker, killed []int) Scenes {
 		}
 		for _, name := range []string{workload.AltTypes, workload.AltChild, workload.AltGen} {
 			if op.Outcome == history.OK && changesPart(alters, name) && slices.ContainsFunc(ops, func(other history.Op) bool {
+				if other.Request == nil {
+					return false
+				}
 				otherTx, isTx := other.Request.Transaction()
 				straddling := isTx && otherTx.Straddle.IsSome()
-				return other.Request != nil && !other.Request.Planned && !straddling && other.Request.Life == op.Request.Life && other.Outcome == history.OK &&
+				return !other.Request.Planned && !straddling && other.Request.Life == op.Request.Life && other.Outcome == history.OK &&
 					writesRows(other, name) && other.Invoked < op.Ended && op.Invoked < other.Ended
 			}) {
 				s[SceneWritesAcrossPartChange]++
@@ -208,8 +211,11 @@ func CountAlterScenes(ops []history.Op, c *TxChecker, killed []int) Scenes {
 	}
 	s[SceneKillAfterAlter] += countKillsAfterAlter(c, killed)
 	for _, op := range ops {
+		if op.Request == nil || !op.Request.Planned || op.Outcome != history.Fail {
+			continue
+		}
 		failsWith, hasFail := op.Request.FailsWith.Get()
-		if op.Request == nil || !op.Request.Planned || op.Outcome != history.Fail || !hasFail || op.Reason != failsWith {
+		if !hasFail || op.Reason != failsWith {
 			continue
 		}
 		switch {

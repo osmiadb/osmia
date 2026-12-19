@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
 
@@ -143,4 +144,48 @@ func TestDiffSerialTakesAPageThatStoppedAtTheLimitOfItsScan(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSerialValuesClonesStepsAndUpdatesQuery(t *testing.T) {
+	const (
+		origSQL = "INSERT INTO gen (id, ts) VALUES (uuidv7(), NOW())"
+		uuidStr = "0194f000-0000-7000-8000-000000000001"
+	)
+	tsVal := history.TimestampValue(1767225600, 0)
+	wantSQL := "INSERT INTO gen (id, ts) VALUES (UUID '" + uuidStr + "', TIMESTAMP '" + *tsVal.Timestamp + "')"
+	rows := []genRow{{i: 0, u: history.UUIDValue(uuidStr), t: tsVal}}
+	for _, tc := range []struct {
+		name string
+		body history.RequestBody
+	}{
+		{"ExecuteTx", history.ExecuteTxRequest{Steps: []history.Step{{SQL: origSQL}}}},
+		{"Transaction", history.TransactionRequest{Steps: []history.Step{{SQL: origSQL}}}},
+		{"Query", history.QueryRequest{Step: history.Step{SQL: origSQL}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &TxChecker{
+				ops:     []history.Op{{ID: 0, Request: &history.Request{Body: tc.body}}},
+				genRows: map[logentry.LSN][]genRow{1: rows},
+			}
+			got := c.serialValues(SerialStep{Op: 0, Commit: 1})
+			if gotSQL := got.Steps()[0].SQL; gotSQL != wantSQL {
+				t.Errorf("serialValues SQL = %q, want %q", gotSQL, wantSQL)
+			}
+			if orig := c.ops[0].Request.Steps()[0].SQL; orig != origSQL {
+				t.Errorf("original Request SQL mutated to %q, want %q", orig, origSQL)
+			}
+		})
+	}
+	t.Run("QueryWithWrongBoundStepCountPanics", func(t *testing.T) {
+		c := &TxChecker{
+			ops:        []history.Op{{ID: 0, Request: &history.Request{Body: history.QueryRequest{Step: history.Step{SQL: origSQL}}}}},
+			boundSteps: map[logentry.LSN][]history.Step{1: {{SQL: "SELECT 1"}, {SQL: "SELECT 2"}}},
+		}
+		defer func() {
+			if r := recover(); r == nil {
+				t.Errorf("serialValues did not panic on a Query with 2 bound steps")
+			}
+		}()
+		_ = c.serialValues(SerialStep{Op: 0, Commit: 1})
+	})
 }

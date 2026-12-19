@@ -1,4 +1,4 @@
-package check
+package workload
 
 import (
 	"errors"
@@ -94,9 +94,9 @@ const (
 	ActionResume = "RESUME"
 )
 
-// pauseStatsTarget returns the Consumer or the Queue whose state the
+// PauseStatsTarget returns the Consumer or the Queue whose state the
 // statement sql of PauseStatsSQL reads.
-func pauseStatsTarget(sql string) (string, bool) {
+func PauseStatsTarget(sql string) (string, bool) {
 	for _, prefix := range []string{ConsumerStatsSQL, QueueStatsSQL} {
 		if rest, ok := strings.CutPrefix(sql, prefix); ok {
 			return strings.TrimSuffix(rest, "'"), true
@@ -105,8 +105,8 @@ func pauseStatsTarget(sql string) (string, bool) {
 	return "", false
 }
 
-// isQueueName reports whether name is the name of a Queue of the load.
-func isQueueName(name string) bool {
+// IsQueueName reports whether name is the name of a Queue of the load.
+func IsQueueName(name string) bool {
 	return slices.ContainsFunc(LoadQueues, func(s StreamSpec) bool { return s.Name == name && s.Queue })
 }
 
@@ -127,12 +127,12 @@ func ConsumerSpecOf(name string) (ConsumerSpec, bool) {
 	return ConsumerSpecs[i], true
 }
 
-// consumerAlterOf returns the ALTER CONSUMER of the load whose statement
+// ConsumerAlterOf returns the ALTER CONSUMER of the load whose statement
 // begins with prefix.
-func consumerAlterOf(prefix string) (consumerAlter, bool) {
-	i := slices.IndexFunc(ConsumerAlters, func(a consumerAlter) bool { return strings.HasPrefix(a.SQL, prefix+" ") })
+func ConsumerAlterOf(prefix string) (ConsumerAlter, bool) {
+	i := slices.IndexFunc(ConsumerAlters, func(a ConsumerAlter) bool { return strings.HasPrefix(a.SQL, prefix+" ") })
 	if i < 0 {
-		return consumerAlter{}, false
+		return ConsumerAlter{}, false
 	}
 	return ConsumerAlters[i], true
 }
@@ -141,9 +141,9 @@ const (
 	FloodEvents = 16
 )
 
-// parseEffectKey returns the Consumer and the event ID of the key of a row
+// ParseEffectKey returns the Consumer and the event ID of the key of a row
 // of a table of the effects.
-func parseEffectKey(key string) (consumer, id string, ok bool) {
+func ParseEffectKey(key string) (consumer, id string, ok bool) {
 	parts := strings.Split(key, "/")
 	if len(parts) != 3 {
 		return "", "", false
@@ -174,11 +174,11 @@ type ClockJump struct {
 	By time.Duration
 }
 
-// longTTL is the shortest TTL that outlasts every run: a run lasts seconds
+// LongTTL is the shortest TTL that outlasts every run: a run lasts seconds
 // of leader time, and a jump of the clock of a server goes forward by at
 // most maxForwardJump. The checks take the record of such a key for valid
 // in the whole run.
-const longTTL = time.Hour
+const LongTTL = time.Hour
 
 // FingerprintMarker begins each idempotency_fingerprint of the load, which
 // EL-1 checks: no error and no log line holds it.
@@ -246,15 +246,15 @@ type StreamSpec struct {
 	DropOldest                bool
 }
 
-// eventColumns returns the type and the payload of an event of the load,
+// EventColumns returns the type and the payload of an event of the load,
 // from the bytes of its columns. An event of a Stream without columns has
 // neither, and returns "" for each.
-func eventColumns(data []byte) (typ, payload string, err error) {
+func EventColumns(data []byte) (typ, payload string, err error) {
 	if len(data) == 0 {
 		return "", "", nil
 	}
-	vals := make([]types.Value, len(eventDecodeColumns))
-	if err := access.DecodeEventColumnsInto(eventDecodeColumns, nil, data, vals); err != nil {
+	vals := make([]types.Value, len(EventDecodeColumns))
+	if err := access.DecodeEventColumnsInto(EventDecodeColumns, nil, data, vals); err != nil {
 		return "", "", err
 	}
 	switch {
@@ -270,9 +270,9 @@ const (
 	GlobalKeepStream = "ev_gkeep"
 )
 
-// isStreamName reports whether name is the name of a Stream or a Queue of
+// IsStreamName reports whether name is the name of a Stream or a Queue of
 // the load.
-func isStreamName(name string) bool { return strings.HasPrefix(name, streamPrefix) }
+func IsStreamName(name string) bool { return strings.HasPrefix(name, streamPrefix) }
 
 // StreamSpecOf returns the Stream or the Queue of the load with the name
 // name.
@@ -389,9 +389,9 @@ func ParseDDLMarker(key string) (int64, bool) {
 	return m, true
 }
 
-// tenantMarkerTables returns the tables of the markers of the batches with a
-// tenant, of each tenant type of tenantTypes.
-func tenantMarkerTables() []string {
+// TenantMarkerTables returns the tables of the markers of the batches with a
+// tenant, of each tenant type of TenantTypes.
+func TenantMarkerTables() []string {
 	out := make([]string, 0, len(sqlmodel.TenantTypes))
 	for _, tt := range sqlmodel.TenantTypes {
 		out = append(out, TenantMarkerTableOf(tt.Name+sqlmodel.TenantRefSep))
@@ -399,10 +399,10 @@ func tenantMarkerTables() []string {
 	return out
 }
 
-// isMarkerTable reports whether name is markerTable or a table of
-// tenantMarkerTables.
-func isMarkerTable(name string) bool {
-	return name == MarkerTable || slices.Contains(tenantMarkerTables(), name)
+// IsMarkerTable reports whether name is MarkerTable or a table of
+// TenantMarkerTables.
+func IsMarkerTable(name string) bool {
+	return name == MarkerTable || slices.Contains(TenantMarkerTables(), name)
 }
 
 // IsMarkerInsert reports whether the statement sql inserts a marker.
@@ -412,7 +412,7 @@ func IsMarkerInsert(sql string) bool {
 		return false
 	}
 	name, _, _ := strings.Cut(rest, " ")
-	return isMarkerTable(name)
+	return IsMarkerTable(name)
 }
 
 // CodeInternal is the code of an error of a defect in the DB.
@@ -530,9 +530,9 @@ var RefusalSceneNames = []string{
 	RefusalExtendStale, RefusalExtendTenant, RefusalExtendTarget,
 }
 
-// refusalInvariant is the invariant that a request of the probes checks
+// RefusalInvariant is the invariant that a request of the probes checks
 // when the server does not answer as it says.
-var refusalInvariant = map[string]string{
+var RefusalInvariant = map[string]string{
 	RefusalUnsettledInBatch: "TX-3", RefusalUnsettledInTransaction: "TX-3", RefusalBareQueue: "TX-3", RefusalBareConsumer: "TX-3",
 	RefusalExtendSQL: "TX-2", RefusalDropStreamType: "TX-5", RefusalDropQueueType: "TX-5",
 	RefusalEmitNotNull: "TX-5", RefusalEmitCheck: "TX-5", RefusalEmitTenant: "TN-1", RefusalEmitVisible: "EV-5",
@@ -572,7 +572,7 @@ var LoadQueues = []StreamSpec{
 		MaxSize: 1536 << 10, MaxSizePerTenant: 1 << 20,
 		QDef: func() catalog.Queue {
 			q := queueDef(2, 0, 1536<<10)
-			q.HasMaxSizePerTenant, q.MaxSizePerTenantBytes, q.AckWait = true, 1<<20, micros(30*time.Second)
+			q.HasMaxSizePerTenant, q.MaxSizePerTenantBytes, q.AckWait = true, 1<<20, Micros(30*time.Second)
 			return q
 		}(),
 	},
@@ -603,9 +603,9 @@ var ConsumerSpecs = []ConsumerSpec{
 		Def: catalog.Consumer{
 			StartAt: catalog.StartEarliest,
 			DeliveryPolicy: catalog.DeliveryPolicy{
-				AckWait: micros(time.Second), MaxDeliver: 3, MaxDefer: catalog.ConsumerMaxDeferDefault,
-				RetryDelayMin: micros(5 * time.Millisecond), RetryDelayMax: micros(20 * time.Millisecond),
-				DeadLetterMaxAge: opt.Some(micros(time.Second)), DeadLetterMaxSize: opt.Some[uint64](1 << 20),
+				AckWait: Micros(time.Second), MaxDeliver: 3, MaxDefer: catalog.ConsumerMaxDeferDefault,
+				RetryDelayMin: Micros(5 * time.Millisecond), RetryDelayMax: Micros(20 * time.Millisecond),
+				DeadLetterMaxAge: opt.Some(Micros(time.Second)), DeadLetterMaxSize: opt.Some[uint64](1 << 20),
 			},
 			TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](2)},
 		},
@@ -616,8 +616,8 @@ var ConsumerSpecs = []ConsumerSpec{
 		Def: catalog.Consumer{
 			StartAt: catalog.StartLatest,
 			DeliveryPolicy: catalog.DeliveryPolicy{
-				AckWait: micros(time.Second), MaxDeliver: 2, MaxDefer: catalog.ConsumerMaxDeferDefault,
-				RetryDelayMin: micros(5 * time.Millisecond), RetryDelayMax: micros(20 * time.Millisecond),
+				AckWait: Micros(time.Second), MaxDeliver: 2, MaxDefer: catalog.ConsumerMaxDeferDefault,
+				RetryDelayMin: Micros(5 * time.Millisecond), RetryDelayMax: Micros(20 * time.Millisecond),
 				DeadLetterMaxSize: opt.Some[uint64](2 << 20),
 			},
 			TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](6), DeadLetterMaxSizePerTenant: opt.Some[uint64](1 << 20)},
@@ -628,29 +628,29 @@ var ConsumerSpecs = []ConsumerSpec{
 		Def: catalog.Consumer{
 			StartAt: catalog.StartLatest,
 			DeliveryPolicy: catalog.DeliveryPolicy{
-				AckWait: micros(30 * time.Second), MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault,
-				RetryDelayMin: micros(time.Second), RetryDelayMax: micros(5 * time.Minute),
+				AckWait: Micros(30 * time.Second), MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault,
+				RetryDelayMin: Micros(time.Second), RetryDelayMax: Micros(5 * time.Minute),
 			},
 			TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](16)},
 		},
 	},
 }
 
-// micros returns d in microseconds.
-func micros(d time.Duration) ids.DurationMicros { return ids.DurationMicrosOf(d) }
+// Micros returns d in microseconds.
+func Micros(d time.Duration) ids.DurationMicros { return ids.DurationMicrosOf(d) }
 
-// consumerAlter is an ALTER CONSUMER of the load: its statement, and the
+// ConsumerAlter is an ALTER CONSUMER of the load: its statement, and the
 // change that it makes to the definition of the Consumer.
-type consumerAlter struct {
+type ConsumerAlter struct {
 	Consumer, SQL string
 	Apply         func(*catalog.Consumer)
 }
 
 // ConsumerAlters are the ALTER CONSUMER statements of the load. A load has
 // one of them.
-var ConsumerAlters = []consumerAlter{
+var ConsumerAlters = []ConsumerAlter{
 	{Consumer: CwFanName, SQL: "ALTER CONSUMER " + CwFanName + " SET (max_inflight_per_tenant = 7, ack_wait = '2 seconds')", Apply: func(c *catalog.Consumer) {
-		c.MaxInflightPerTenant, c.AckWait = opt.Some[uint64](7), micros(2*time.Second)
+		c.MaxInflightPerTenant, c.AckWait = opt.Some[uint64](7), Micros(2*time.Second)
 	}},
 	{Consumer: CwWorkName, SQL: "ALTER CONSUMER " + CwWorkName + " SET (max_deliver = 4, max_inflight_per_tenant = 3)", Apply: func(c *catalog.Consumer) {
 		c.MaxDeliver, c.MaxInflightPerTenant = 4, opt.Some[uint64](3)
@@ -677,9 +677,9 @@ type EventShape struct {
 	TenantType string
 }
 
-// eventDecodeColumns are the columns type and payload of the event shapes,
+// EventDecodeColumns are the columns type and payload of the event shapes,
 // with the column IDs that CREATE STREAM gives them.
-var eventDecodeColumns = []catalog.Column{
+var EventDecodeColumns = []catalog.Column{
 	{ID: 2, Name: "type", Type: types.Of(types.String)},
 	{ID: 3, Name: "payload", Type: types.Of(types.Bytes)},
 }
@@ -824,8 +824,8 @@ func queueDef(perTenant, global, size uint64) catalog.Queue {
 	return catalog.Queue{
 		HasMaxSize: size > 0, MaxSizeBytes: size,
 		DeliveryPolicy: catalog.DeliveryPolicy{
-			MaxInflight: countOf(global), AckWait: micros(time.Second), MaxDeliver: 3, MaxDefer: 2,
-			RetryDelayMin: micros(5 * time.Millisecond), RetryDelayMax: micros(20 * time.Millisecond),
+			MaxInflight: countOf(global), AckWait: Micros(time.Second), MaxDeliver: 3, MaxDefer: 2,
+			RetryDelayMin: Micros(5 * time.Millisecond), RetryDelayMax: Micros(20 * time.Millisecond),
 			DeadLetterMaxSize: opt.Some[uint64](1 << 20),
 		},
 		TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: countOf(perTenant)},
@@ -974,9 +974,9 @@ func ParamMarks(from, n int) string {
 	return strings.Join(out, ", ")
 }
 
-// stepParamsMatch reports whether the parameters of the parsed statement p
+// StepParamsMatch reports whether the parameters of the parsed statement p
 // are $p1 up to $p<n> of a Step with n values, each once or more.
-func stepParamsMatch(p *syntax.Parsed, n int) bool {
+func StepParamsMatch(p *syntax.Parsed, n int) bool {
 	if len(p.ParamNames) != n {
 		return false
 	}
@@ -1084,9 +1084,40 @@ const (
 
 // StepProbeRecord returns the record of the step step of the probes of the
 // limits, which succeeds, whose batch ended with end.
-func StepProbeRecord(step string, end history.Event) *history.ProbeRecord {
-	return &history.ProbeRecord{Step: step, Outcome: ProbeOutcome(history.Outcome(end.Type), end.Reason, true), Reason: end.Reason}
+func StepProbeRecord(step string, end history.EndRequestEvent) *history.ProbeRecord {
+	return &history.ProbeRecord{Step: step, Outcome: ProbeOutcome(end.Outcome, reasonOrEmpty(end.Reason), true), Reason: reasonOrEmpty(end.Reason)}
 }
+
+func reasonOrEmpty(v opt.Val[string]) string {
+	s, _ := v.Get()
+	return s
+}
+
+// NoAnswer reports whether a request that failed with the reason has no
+// answer of a server that ran it: no reason, of an error of the connection
+// or of a server that a fault ended, or LEADER_UNAVAILABLE, of a server that
+// stops.
+func NoAnswer(reason string) bool {
+	return reason == "" || reason == reasons.LeaderUnavailable.Reason()
+}
+
+// RefTypeName returns the name of the tenant type of the tenant ref.
+func RefTypeName(ref string) string {
+	if name, _, found := strings.Cut(ref, sqlmodel.TenantRefSep); found {
+		return name
+	}
+	return sqlmodel.TenantTypeName
+}
+
+// AutoIncrementsSQL reads the counter of the key of ApTable of each tenant
+// of the scope of the request.
+const AutoIncrementsSQL = "SELECT table_name, column_name, tenant_type, tenant, last_value FROM system.auto_increments WHERE table_name = '" + ApTable + "'"
+
+// FoldPairTag begins each statement of a pair of reads that the load of
+// the analytic queries sends in one batch: the condition over the path of
+// the links into an_plan, and the same condition with the value from a
+// subquery.
+const FoldPairTag = "/* fold pair */ "
 
 // ExtendProbeRecord returns the record of the step step of the probes of
 // the limits, an Extend of a scheduled event, which settlementOutcome gives
@@ -1189,3 +1220,38 @@ func PauseStatsSQL(kind, name string) string {
 	}
 	return ConsumerStatsSQL + name + "'"
 }
+
+// CreatedTable returns the name of the table that the statement CREATE TABLE
+// sql creates, or "" when sql is not such a statement of the load.
+func CreatedTable(sql string) string {
+	f := strings.Fields(strings.TrimPrefix(sql, "CREATE TABLE "))
+	if len(f) >= 4 && f[0] == "IF" && f[1] == "NOT" && f[2] == "EXISTS" {
+		return f[3]
+	}
+	if len(f) >= 1 {
+		return f[0]
+	}
+	return ""
+}
+
+// The refusals of the requests of the outboxes, each a scene when the
+// server answered with its reason: an EMIT ASYNC INTO with VISIBLE AFTER,
+// with _receipt in its RETURNING, and without the column of TENANT KEY of
+// its target, and a PURGE TENANT of a tenant with events of each category
+// that it has not finished.
+const (
+	RefusalEmitAsyncVisible   = "refused_emit_async_visible"
+	RefusalEmitAsyncReceipt   = "refused_emit_async_returning_receipt"
+	RefusalEmitAsyncTenantKey = "refused_emit_async_without_tenant_key"
+	RefusalPurgePending       = "refused_purge_pending"
+	RefusalPurgeDLQ           = "refused_purge_dlq"
+	RefusalPurgeScheduled     = "refused_purge_scheduled"
+	RefusalPurgeOutbox        = "refused_purge_outbox"
+)
+
+// OutboxDropStream is the Stream of the runs of the outboxes that the drive
+// drops while events to it wait, and OutboxStreams the Streams of those
+// runs.
+const OutboxDropStream = "ev_obdrop"
+
+var OutboxStreams = []StreamSpec{{Name: OutboxDropStream, Shape: baseShape}}

@@ -1,9 +1,14 @@
 package history
 
 import (
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"slices"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // The methods of the requests that the load of a server sends: a batch, a
@@ -22,106 +27,489 @@ const (
 	EntryHTTPJSON = "http_json"
 )
 
-// Request is a request that an operation sent to a server: a batch of
-// ExecuteTx, a Query, or an interactive transaction of Transaction.
+// Request is a request that an operation sent to a server. Its Body is one
+// of ExecuteTxRequest, QueryRequest, or TransactionRequest.
 type Request struct {
-	Method     string `json:"method"`
-	EntryPoint string `json:"entry_point"`
+	EntryPoint string
 	// Life is the life of the server that got the request, from 0.
-	Life int `json:"life"`
+	Life int
 	// Tenant is the tenant of the transaction or of the Query, as a tenant
 	// ref: the tenant ID for the tenant type of the load, and <type>/<id>
-	// for another tenant type. It is "" for none.
-	Tenant string `json:"tenant,omitempty"`
-	// FenceToken is the fence_token of the request, or "" for none.
-	FenceToken string `json:"fence_token,omitempty"`
-	// FenceRace is the kind of a Transaction whose client sends a change
-	// of the fence of its tenant after its first statements, or "" for
-	// another request.
-	FenceRace string `json:"fence_race,omitempty"`
-	// Key is the idempotency key of a batch or of a Transaction, or "" for
-	// none, and TTLSeconds its idempotency_ttl in seconds, or 0 when the
-	// request leaves it out. KeyReuseProbe says that the request intentionally
-	// reuses an idempotency key with different content, TTL, or method
-	// expecting IDEMPOTENCY_KEY_REUSED.
-	Key        string `json:"key,omitempty"`
-	TTLSeconds int64  `json:"ttl_seconds,omitzero"`
-	// Fingerprint is the idempotency_fingerprint of the BeginTx of a
-	// Transaction with a key, or "" for none.
-	Fingerprint   string `json:"fingerprint,omitempty"`
-	KeyReuseProbe bool   `json:"key_reuse_probe,omitempty"`
-	// Forced is the kind of a Transaction of the load whose client sends a
-	// batch of the same worker after its first statements, so that the
-	// batch commits while the Transaction runs, or "" for another request.
-	Forced string `json:"forced,omitempty"`
-	// CommitSteps is the number of the last statements of a Transaction
-	// that its client sent in CommitTx.steps, or 0 for none. Ops takes it
-	// from the end of the operation.
-	CommitSteps int `json:"commit_steps,omitzero"`
-	// ReadOnly says that a batch or a Transaction is read_only: it reads one
-	// snapshot, records no read, and writes nothing.
-	ReadOnly bool `json:"read_only,omitempty"`
-	// DryRun says that a batch has dry_run: it runs its statements and
-	// commits nothing.
-	DryRun bool `json:"dry_run,omitempty"`
+	// for another tenant type. None means no tenant.
+	Tenant opt.Val[string]
+	// FenceToken is the fence_token of the request, or None.
+	FenceToken opt.Val[string]
 	// MinCatalogVersion is the value sent in the x-osmia-min-catalog-version
-	// header, or "" when the request omits it.
-	MinCatalogVersion string `json:"min_catalog_version,omitempty"`
-	// PageChain identifies a multi-request Query pagination walk, or 0 for none.
-	PageChain int `json:"page_chain,omitzero"`
-	// PageProbe says that the request intentionally sends an invalid or
-	// mismatched page_token expecting INVALID_VALUE.
-	PageProbe bool `json:"page_probe,omitempty"`
-	// BitmapMemProbe says that the request intentionally exercises bitmap
-	// combination over the 64 MiB statement_memory limit expecting
-	// SIZE_LIMIT_EXCEEDED with limit=statement_memory.
-	BitmapMemProbe bool `json:"bitmap_mem_probe,omitempty"`
-	// RedriveProbe says that the batch REDRIVEs the events of a DLQ after
-	// writes just under the limit of the writes of a transaction, expecting
-	// TX_TOO_LARGE with limit=writes.
-	RedriveProbe bool `json:"redrive_probe,omitempty"`
-	// Steps are the statements of a batch, the one statement of a Query, or
-	// the statements that a Transaction sent. A Transaction decides each
-	// statement after the results of the statements before it, so the start
-	// of a Transaction in the history has no statements, and Ops puts them in
-	// from their own events.
-	Steps []Step `json:"steps,omitempty"`
-	// Emits are the events of a batch that the harness emits with an EMIT
-	// statement of each, after the statements of Steps.
-	Emits []Emit `json:"emits,omitempty"`
-	// Settlements settle deliveries of the Consumers with the writes of a
-	// batch, with an ACK, NAK, or TERM statement of each after the EMIT
-	// statements of Emits.
-	Settlements []Settlement `json:"settlements,omitempty"`
-	// Straddle is the kind of a Transaction of the load that runs across a
-	// change of a definition, which its client sends after its first
-	// statements, or "" for another request.
-	Straddle string `json:"straddle,omitempty"`
+	// header, or None when the request omits it.
+	MinCatalogVersion opt.Val[string]
 	// Planned says that the request is one of the worker of the changes of
 	// the definitions, other than its Transactions across a change.
 	// FailsWith is the reason of the error with which such a request fails
-	// by its plan, or "" for a request that succeeds after the requests of
+	// by its plan, or None for a request that succeeds after the requests of
 	// that worker before it succeeded.
-	Planned   bool   `json:"planned,omitempty"`
-	FailsWith string `json:"fails_with,omitempty"`
+	Planned   bool
+	FailsWith opt.Val[string]
+	Body      RequestBody
 }
+
+// RequestBody is the sealed set of per-method payloads of a Request:
+// ExecuteTxRequest, QueryRequest, or TransactionRequest.
+type RequestBody interface {
+	accept(requestBodyVisitor)
+}
+
+// RequestBodyCases holds one function for each RequestBody variant.
+// exhaustruct fails on a literal that leaves out a variant, so every caller
+// of Match handles every method.
+//
+//exhaustruct:enforce
+type RequestBodyCases[R any] struct {
+	ExecuteTx   func(ExecuteTxRequest) R
+	Query       func(QueryRequest) R
+	Transaction func(TransactionRequest) R
+}
+
+type requestBodyVisitor interface {
+	executeTx(ExecuteTxRequest)
+	query(QueryRequest)
+	transaction(TransactionRequest)
+}
+
+type requestBodyMatcher[R any] struct {
+	cases RequestBodyCases[R]
+	out   R
+}
+
+func (m *requestBodyMatcher[R]) executeTx(b ExecuteTxRequest)     { m.out = m.cases.ExecuteTx(b) }
+func (m *requestBodyMatcher[R]) query(b QueryRequest)             { m.out = m.cases.Query(b) }
+func (m *requestBodyMatcher[R]) transaction(b TransactionRequest) { m.out = m.cases.Transaction(b) }
+
+// Match runs the case of c for the variant held in r.Body.
+func (r Request) Match[R any](c RequestBodyCases[R]) R {
+	m := &requestBodyMatcher[R]{cases: c}
+	r.Body.accept(m)
+	return m.out
+}
+
+// ExecuteTxRequest is the method-specific payload of an ExecuteTx batch.
+type ExecuteTxRequest struct {
+	// Key is the idempotency key of the batch, or None. TTLSeconds is its
+	// idempotency_ttl in seconds, or None when the request leaves it out.
+	// KeyReuseProbe says that the request intentionally reuses an
+	// idempotency key expecting IDEMPOTENCY_KEY_REUSED.
+	Key           opt.Val[string]
+	TTLSeconds    opt.Val[int64]
+	KeyReuseProbe bool
+	// ReadOnly says that the batch is read_only: it reads one snapshot,
+	// records no read, and writes nothing.
+	ReadOnly bool
+	// DryRun says that the batch has dry_run: it runs its statements and
+	// commits nothing.
+	DryRun bool
+	// RedriveProbe says that the batch REDRIVEs the events of a DLQ after
+	// writes just under the limit of the writes of a transaction, expecting
+	// TX_TOO_LARGE with limit=writes.
+	RedriveProbe bool
+	// Steps are the statements of the batch.
+	Steps []Step
+	// Emits are the events of the batch that the harness emits with an EMIT
+	// statement of each, after the statements of Steps.
+	Emits []Emit
+	// Settlements settle deliveries of the Consumers with the writes of the
+	// batch, after the EMIT statements of Emits.
+	Settlements []Settlement
+}
+
+func (b ExecuteTxRequest) accept(v requestBodyVisitor) { v.executeTx(b) }
+
+// QueryRequest is the method-specific payload of a Query request.
+type QueryRequest struct {
+	// Step is the single statement of the Query.
+	Step Step
+	// PageChain identifies a multi-request Query pagination walk, or None.
+	PageChain opt.Val[int]
+	// PageProbe says that the request intentionally sends an invalid or
+	// mismatched page_token expecting INVALID_VALUE.
+	PageProbe bool
+	// BitmapMemProbe says that the request intentionally exercises bitmap
+	// combination over the 64 MiB statement_memory limit expecting
+	// SIZE_LIMIT_EXCEEDED with limit=statement_memory.
+	BitmapMemProbe bool
+}
+
+func (b QueryRequest) accept(v requestBodyVisitor) { v.query(b) }
+
+// TransactionRequest is the method-specific payload of an interactive
+// Transaction request.
+type TransactionRequest struct {
+	// Key is the idempotency key of the Transaction, or None. TTLSeconds is
+	// its idempotency_ttl in seconds, or None when the request leaves it
+	// out. Fingerprint is the idempotency_fingerprint of BeginTx, or None.
+	// KeyReuseProbe says that the request intentionally reuses an
+	// idempotency key expecting IDEMPOTENCY_KEY_REUSED.
+	Key           opt.Val[string]
+	TTLSeconds    opt.Val[int64]
+	Fingerprint   opt.Val[string]
+	KeyReuseProbe bool
+	// ReadOnly says that the Transaction is read_only: it reads one
+	// snapshot, records no read, and writes nothing.
+	ReadOnly bool
+	// FenceRace is the kind of a Transaction whose client sends a change
+	// of the fence of its tenant after its first statements, or None.
+	FenceRace opt.Val[string]
+	// Forced is the kind of a Transaction whose client sends a batch of the
+	// same worker after its first statements, so that the batch commits
+	// while the Transaction runs, or None.
+	Forced opt.Val[string]
+	// Straddle is the kind of a Transaction that runs across a change of a
+	// definition, which its client sends after its first statements, or
+	// None.
+	Straddle opt.Val[string]
+	// CommitSteps is the number of the last statements of the Transaction
+	// that its client sent in CommitTx.steps, or 0 for none. Ops takes it
+	// from the end event of the operation.
+	CommitSteps int
+	// Steps are the statements that the Transaction sent. A Transaction
+	// decides each statement after the results of the statements before it,
+	// so the start event in the history has no statements, and Ops puts
+	// them in from their own StepEvent events.
+	Steps []Step
+}
+
+func (b TransactionRequest) accept(v requestBodyVisitor) { v.transaction(b) }
 
 // DefaultTTL is the TTL of the record of an idempotency key whose request
 // leaves out idempotency_ttl.
 const DefaultTTL = time.Hour
 
-// TTL returns the TTL of the record of the idempotency key of r.
-func (r *Request) TTL() time.Duration {
-	if r.TTLSeconds == 0 {
-		return DefaultTTL
+// Method returns the RPC method name of r.
+func (r Request) Method() string {
+	return r.Match(RequestBodyCases[string]{
+		ExecuteTx:   func(ExecuteTxRequest) string { return MethodExecuteTx },
+		Query:       func(QueryRequest) string { return MethodQuery },
+		Transaction: func(TransactionRequest) string { return MethodTransaction },
+	})
+}
+
+// Steps returns the statements carried by r. A Query returns a single-element
+// slice holding its Step.
+func (r Request) Steps() []Step {
+	return r.Match(RequestBodyCases[[]Step]{
+		ExecuteTx:   func(b ExecuteTxRequest) []Step { return b.Steps },
+		Query:       func(b QueryRequest) []Step { return []Step{b.Step} },
+		Transaction: func(b TransactionRequest) []Step { return b.Steps },
+	})
+}
+
+// WithSteps returns a copy of r with its statements replaced by steps. For a
+// Query, steps must have length 1.
+func (r Request) WithSteps(steps []Step) (Request, error) {
+	var err error
+	r.Body = r.Match(RequestBodyCases[RequestBody]{
+		ExecuteTx: func(b ExecuteTxRequest) RequestBody {
+			b.Steps = slices.Clone(steps)
+			return b
+		},
+		Query: func(b QueryRequest) RequestBody {
+			if len(steps) != 1 {
+				err = fmt.Errorf("a Query has %d statements, want 1", len(steps))
+				return b
+			}
+			b.Step = steps[0]
+			return b
+		},
+		Transaction: func(b TransactionRequest) RequestBody {
+			b.Steps = slices.Clone(steps)
+			return b
+		},
+	})
+	if err != nil {
+		return Request{}, err
 	}
-	return time.Duration(r.TTLSeconds) * time.Second
+	return r, nil
+}
+
+// TTL returns the TTL of the record of the idempotency key of r.
+func (r Request) TTL() time.Duration {
+	return r.Match(RequestBodyCases[time.Duration]{
+		ExecuteTx: func(b ExecuteTxRequest) time.Duration {
+			if sec, ok := b.TTLSeconds.Get(); ok && sec != 0 {
+				return time.Duration(sec) * time.Second
+			}
+			return DefaultTTL
+		},
+		Query: func(QueryRequest) time.Duration { return DefaultTTL },
+		Transaction: func(b TransactionRequest) time.Duration {
+			if sec, ok := b.TTLSeconds.Get(); ok && sec != 0 {
+				return time.Duration(sec) * time.Second
+			}
+			return DefaultTTL
+		},
+	})
 }
 
 // IsKeyReuseProbe reports whether r intentionally reuses an idempotency key
 // with different content, TTL, or method expecting IDEMPOTENCY_KEY_REUSED.
 func (r *Request) IsKeyReuseProbe() bool {
-	return r != nil && (r.KeyReuseProbe || (!r.Planned && r.FailsWith == reasons.IdempotencyKeyReused.Reason()))
+	if r == nil {
+		return false
+	}
+	failsWith, hasFail := r.FailsWith.Get()
+	plannedReuse := !r.Planned && hasFail && failsWith == reasons.IdempotencyKeyReused.Reason()
+	return r.Match(RequestBodyCases[bool]{
+		ExecuteTx:   func(b ExecuteTxRequest) bool { return b.KeyReuseProbe || plannedReuse },
+		Query:       func(QueryRequest) bool { return false },
+		Transaction: func(b TransactionRequest) bool { return b.KeyReuseProbe || plannedReuse },
+	})
+}
+
+// Key returns the idempotency key of r, or None for a Query or a request
+// without a key.
+func (r Request) Key() opt.Val[string] {
+	return r.Match(RequestBodyCases[opt.Val[string]]{
+		ExecuteTx:   func(b ExecuteTxRequest) opt.Val[string] { return b.Key },
+		Query:       func(QueryRequest) opt.Val[string] { return opt.None[string]() },
+		Transaction: func(b TransactionRequest) opt.Val[string] { return b.Key },
+	})
+}
+
+// ReadOnly reports whether r is a read_only batch or Transaction.
+func (r Request) ReadOnly() bool {
+	return r.Match(RequestBodyCases[bool]{
+		ExecuteTx:   func(b ExecuteTxRequest) bool { return b.ReadOnly },
+		Query:       func(QueryRequest) bool { return false },
+		Transaction: func(b TransactionRequest) bool { return b.ReadOnly },
+	})
+}
+
+// ExecuteTx returns the ExecuteTx payload of r and true when r is an ExecuteTx.
+func (r Request) ExecuteTx() (ExecuteTxRequest, bool) {
+	type res struct {
+		b  ExecuteTxRequest
+		ok bool
+	}
+	got := r.Match(RequestBodyCases[res]{
+		ExecuteTx:   func(b ExecuteTxRequest) res { return res{b: b, ok: true} },
+		Query:       func(QueryRequest) res { return res{} },
+		Transaction: func(TransactionRequest) res { return res{} },
+	})
+	return got.b, got.ok
+}
+
+// Query returns the Query payload of r and true when r is a Query.
+func (r Request) Query() (QueryRequest, bool) {
+	type res struct {
+		b  QueryRequest
+		ok bool
+	}
+	got := r.Match(RequestBodyCases[res]{
+		ExecuteTx:   func(ExecuteTxRequest) res { return res{} },
+		Query:       func(b QueryRequest) res { return res{b: b, ok: true} },
+		Transaction: func(TransactionRequest) res { return res{} },
+	})
+	return got.b, got.ok
+}
+
+// Transaction returns the Transaction payload of r and true when r is a
+// Transaction.
+func (r Request) Transaction() (TransactionRequest, bool) {
+	type res struct {
+		b  TransactionRequest
+		ok bool
+	}
+	got := r.Match(RequestBodyCases[res]{
+		ExecuteTx:   func(ExecuteTxRequest) res { return res{} },
+		Query:       func(QueryRequest) res { return res{} },
+		Transaction: func(b TransactionRequest) res { return res{b: b, ok: true} },
+	})
+	return got.b, got.ok
+}
+
+type requestCommonWire struct {
+	Method            string          `json:"method"`
+	EntryPoint        string          `json:"entry_point"`
+	Life              int             `json:"life"`
+	Tenant            opt.Val[string] `json:"tenant,omitzero"`
+	FenceToken        opt.Val[string] `json:"fence_token,omitzero"`
+	MinCatalogVersion opt.Val[string] `json:"min_catalog_version,omitzero"`
+	Planned           bool            `json:"planned,omitzero"`
+	FailsWith         opt.Val[string] `json:"fails_with,omitzero"`
+}
+
+type executeTxRequestWire struct {
+	requestCommonWire
+	Key           opt.Val[string] `json:"key,omitzero"`
+	TTLSeconds    opt.Val[int64]  `json:"ttl_seconds,omitzero"`
+	KeyReuseProbe bool            `json:"key_reuse_probe,omitzero"`
+	ReadOnly      bool            `json:"read_only,omitzero"`
+	DryRun        bool            `json:"dry_run,omitzero"`
+	RedriveProbe  bool            `json:"redrive_probe,omitzero"`
+	Steps         []Step          `json:"steps,omitempty"`
+	Emits         []Emit          `json:"emits,omitempty"`
+	Settlements   []Settlement    `json:"settlements,omitempty"`
+}
+
+type queryRequestWire struct {
+	requestCommonWire
+	Step           Step         `json:"step"`
+	PageChain      opt.Val[int] `json:"page_chain,omitzero"`
+	PageProbe      bool         `json:"page_probe,omitzero"`
+	BitmapMemProbe bool         `json:"bitmap_mem_probe,omitzero"`
+}
+
+type transactionRequestWire struct {
+	requestCommonWire
+	Key           opt.Val[string] `json:"key,omitzero"`
+	TTLSeconds    opt.Val[int64]  `json:"ttl_seconds,omitzero"`
+	Fingerprint   opt.Val[string] `json:"fingerprint,omitzero"`
+	KeyReuseProbe bool            `json:"key_reuse_probe,omitzero"`
+	ReadOnly      bool            `json:"read_only,omitzero"`
+	FenceRace     opt.Val[string] `json:"fence_race,omitzero"`
+	Forced        opt.Val[string] `json:"forced,omitzero"`
+	Straddle      opt.Val[string] `json:"straddle,omitzero"`
+	CommitSteps   int             `json:"commit_steps,omitzero"`
+	Steps         []Step          `json:"steps,omitempty"`
+}
+
+func (r Request) commonWire(method string) requestCommonWire {
+	return requestCommonWire{
+		Method:            method,
+		EntryPoint:        r.EntryPoint,
+		Life:              r.Life,
+		Tenant:            r.Tenant,
+		FenceToken:        r.FenceToken,
+		MinCatalogVersion: r.MinCatalogVersion,
+		Planned:           r.Planned,
+		FailsWith:         r.FailsWith,
+	}
+}
+
+func (w requestCommonWire) toRequest(body RequestBody) Request {
+	return Request{
+		EntryPoint:        w.EntryPoint,
+		Life:              w.Life,
+		Tenant:            w.Tenant,
+		FenceToken:        w.FenceToken,
+		MinCatalogVersion: w.MinCatalogVersion,
+		Planned:           w.Planned,
+		FailsWith:         w.FailsWith,
+		Body:              body,
+	}
+}
+
+// MarshalJSON encodes r as a flat JSON object tagged by "method".
+func (r Request) MarshalJSON() ([]byte, error) {
+	if r.Body == nil {
+		return nil, errors.New("request has no body")
+	}
+	return r.Match(RequestBodyCases[func() ([]byte, error)]{
+		ExecuteTx: func(b ExecuteTxRequest) func() ([]byte, error) {
+			return func() ([]byte, error) {
+				return json.Marshal(executeTxRequestWire{
+					requestCommonWire: r.commonWire(MethodExecuteTx),
+					Key:               b.Key,
+					TTLSeconds:        b.TTLSeconds,
+					KeyReuseProbe:     b.KeyReuseProbe,
+					ReadOnly:          b.ReadOnly,
+					DryRun:            b.DryRun,
+					RedriveProbe:      b.RedriveProbe,
+					Steps:             b.Steps,
+					Emits:             b.Emits,
+					Settlements:       b.Settlements,
+				})
+			}
+		},
+		Query: func(b QueryRequest) func() ([]byte, error) {
+			return func() ([]byte, error) {
+				return json.Marshal(queryRequestWire{
+					requestCommonWire: r.commonWire(MethodQuery),
+					Step:              b.Step,
+					PageChain:         b.PageChain,
+					PageProbe:         b.PageProbe,
+					BitmapMemProbe:    b.BitmapMemProbe,
+				})
+			}
+		},
+		Transaction: func(b TransactionRequest) func() ([]byte, error) {
+			return func() ([]byte, error) {
+				return json.Marshal(transactionRequestWire{
+					requestCommonWire: r.commonWire(MethodTransaction),
+					Key:               b.Key,
+					TTLSeconds:        b.TTLSeconds,
+					Fingerprint:       b.Fingerprint,
+					KeyReuseProbe:     b.KeyReuseProbe,
+					ReadOnly:          b.ReadOnly,
+					FenceRace:         b.FenceRace,
+					Forced:            b.Forced,
+					Straddle:          b.Straddle,
+					CommitSteps:       b.CommitSteps,
+					Steps:             b.Steps,
+				})
+			}
+		},
+	})()
+}
+
+// UnmarshalJSON decodes a JSON object written by MarshalJSON, rejecting
+// unknown members and members belonging to another request method.
+func (r *Request) UnmarshalJSON(data []byte) error {
+	var head struct {
+		Method string `json:"method"`
+	}
+	if err := json.Unmarshal(data, &head); err != nil {
+		return err
+	}
+	switch head.Method {
+	case MethodExecuteTx:
+		var w executeTxRequestWire
+		if err := json.Unmarshal(data, &w, json.RejectUnknownMembers(true)); err != nil {
+			return err
+		}
+		*r = w.toRequest(ExecuteTxRequest{
+			Key:           w.Key,
+			TTLSeconds:    w.TTLSeconds,
+			KeyReuseProbe: w.KeyReuseProbe,
+			ReadOnly:      w.ReadOnly,
+			DryRun:        w.DryRun,
+			RedriveProbe:  w.RedriveProbe,
+			Steps:         w.Steps,
+			Emits:         w.Emits,
+			Settlements:   w.Settlements,
+		})
+		return nil
+	case MethodQuery:
+		var w queryRequestWire
+		if err := json.Unmarshal(data, &w, json.RejectUnknownMembers(true)); err != nil {
+			return err
+		}
+		*r = w.toRequest(QueryRequest{
+			Step:           w.Step,
+			PageChain:      w.PageChain,
+			PageProbe:      w.PageProbe,
+			BitmapMemProbe: w.BitmapMemProbe,
+		})
+		return nil
+	case MethodTransaction:
+		var w transactionRequestWire
+		if err := json.Unmarshal(data, &w, json.RejectUnknownMembers(true)); err != nil {
+			return err
+		}
+		*r = w.toRequest(TransactionRequest{
+			Key:           w.Key,
+			TTLSeconds:    w.TTLSeconds,
+			Fingerprint:   w.Fingerprint,
+			KeyReuseProbe: w.KeyReuseProbe,
+			ReadOnly:      w.ReadOnly,
+			FenceRace:     w.FenceRace,
+			Forced:        w.Forced,
+			Straddle:      w.Straddle,
+			CommitSteps:   w.CommitSteps,
+			Steps:         w.Steps,
+		})
+		return nil
+	default:
+		return fmt.Errorf("request has unknown method %q; the methods are ExecuteTx, Query, and Transaction", head.Method)
+	}
 }
 
 // Emit is an event to the Stream Stream, which a batch emits with an EMIT
@@ -234,7 +622,7 @@ type Response struct {
 	// Replayed says that the server returned the first response of the
 	// idempotency key of the request, and ran nothing. A replayed
 	// Transaction has no results.
-	Replayed bool `json:"replayed,omitempty"`
+	Replayed bool `json:"replayed,omitzero"`
 	// CatalogVersion holds the x-osmia-catalog-version response header
 	// returned by a committed DDL request, or "".
 	CatalogVersion string `json:"catalog_version,omitempty"`

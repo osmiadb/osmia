@@ -12,6 +12,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -263,8 +264,8 @@ func defaultSchedule(id catalog.ObjectID) *catalog.Schedule {
 	return &catalog.Schedule{
 		ID: id, TimeZone: "UTC", MaxSizeBytes: 64 << 20,
 		DeliveryPolicy: catalog.DeliveryPolicy{
-			MaxInflight: opt.Some[uint64](1), AckWait: micros(5 * time.Minute), MaxDeliver: 5, MaxDefer: 100,
-			RetryDelayMin: micros(5 * time.Second), RetryDelayMax: micros(5 * time.Minute),
+			MaxInflight: opt.Some[uint64](1), AckWait: workload.Micros(5 * time.Minute), MaxDeliver: 5, MaxDefer: 100,
+			RetryDelayMin: workload.Micros(5 * time.Second), RetryDelayMax: workload.Micros(5 * time.Minute),
 		},
 	}
 }
@@ -957,9 +958,9 @@ func (c *TxChecker) checkManualTicks(lsn logentry.LSN, i int) {
 			p, isParam := tr.Time.(*syntax.Param)
 			v, given := history.Value{}, false
 			if isParam {
-				v, given = sqlmodel.ParamOf(op.Request.Steps[j].Params, p)
+				v, given = sqlmodel.ParamOf(op.Request.Steps()[j].Params, p)
 			}
-			at, isTime := ValueTime(v)
+			at, isTime := workload.ValueTime(v)
 			if !given || !isTime {
 				continue
 			}
@@ -990,11 +991,11 @@ func (c *TxChecker) checkScheduleEnds() {
 	c.checkTickReads()
 	spans := c.checkSchedulePauses()
 	for _, op := range c.ops {
-		if op.Request == nil || op.Outcome != history.OK || len(op.Request.Steps) != 1 || op.Request.Steps[0].SQL != ScheduleStatsSQL || op.Response == nil || len(op.Response.Results) != 1 {
+		if op.Request == nil || op.Outcome != history.OK || len(op.Request.Steps()) != 1 || op.Request.Steps()[0].SQL != workload.ScheduleStatsSQL || op.Response == nil || len(op.Response.Results) != 1 {
 			continue
 		}
 		for _, row := range op.Response.Results[0].Rows {
-			if len(row) == ScheduleStatsColumns && row[0].String != nil {
+			if len(row) == workload.ScheduleStatsColumns && row[0].String != nil {
 				c.checkStatsRow(op, row, spans[*row[0].String])
 			}
 		}
@@ -1009,7 +1010,7 @@ func (c *TxChecker) checkScheduleEnds() {
 func (c *TxChecker) checkSchedulePauses() map[string][]settledSpan {
 	controls := map[string][]history.ConsumeRecord{}
 	for _, rc := range c.consumes {
-		if rc.Kind == history.ConsumeControl && rc.Control != nil && rc.Control.Kind == KindSchedule {
+		if rc.Kind == history.ConsumeControl && rc.Control != nil && rc.Control.Kind == workload.KindSchedule {
 			controls[rc.Consumer] = append(controls[rc.Consumer], rc)
 		}
 	}
@@ -1078,7 +1079,7 @@ func (c *TxChecker) globalBounds() (after, before map[logentry.LSN]int) {
 // paused_at, next_at, and blocked_reason, as the comment of the checks of
 // the Schedules says.
 func (c *TxChecker) checkStatsRow(op history.Op, row []history.Value, spans []settledSpan) {
-	if len(row) != ScheduleStatsColumns || row[0].String == nil {
+	if len(row) != workload.ScheduleStatsColumns || row[0].String == nil {
 		return
 	}
 	tracks := c.schedules.byName[*row[0].String]
@@ -1090,7 +1091,7 @@ func (c *TxChecker) checkStatsRow(op history.Op, row []history.Value, spans []se
 	t := tracks[0]
 	state, pausedAt, next, blockedReason, lastAt, count := row[1], row[2], row[3], row[4], row[5], row[6]
 	c.checkStatsPause(op, t.name, state, pausedAt, next, blockedReason, spans)
-	last, hasLast := ValueTime(lastAt)
+	last, hasLast := workload.ValueTime(lastAt)
 	blocked := blockedReason.String != nil && *blockedReason.String == "BUFFER_FULL"
 	var n uint64
 	if count.Uint64 != nil {
@@ -1135,7 +1136,7 @@ func (c *TxChecker) checkStatsPause(op history.Op, name string, state, pausedAt,
 // CountLifeScheduleScenes counts SceneScheduleMissedWhileStopped: the first
 // firing of a Schedule in a life whose clock started after the life before
 // it, which counts several scheduled times.
-func CountLifeScheduleScenes(c *TxChecker, ends LifeEnds) Scenes {
+func CountLifeScheduleScenes(c *TxChecker, ends workload.LifeEnds) Scenes {
 	s := Scenes{SceneScheduleMissedWhileStopped: 0}
 	for k := 1; k < len(ends.Starts); k++ {
 		start := ends.Starts[k]
@@ -1157,12 +1158,12 @@ func CountLifeScheduleScenes(c *TxChecker, ends LifeEnds) Scenes {
 // _trigger.
 func (c *TxChecker) checkTickReads() {
 	for _, op := range c.ops {
-		if op.Request == nil || op.Outcome != history.OK || len(op.Request.Steps) != 1 || op.Response == nil || len(op.Response.Results) != 1 {
+		if op.Request == nil || op.Outcome != history.OK || len(op.Request.Steps()) != 1 || op.Response == nil || len(op.Response.Results) != 1 {
 			continue
 		}
 		var name string
 		for n := range c.schedules.byName {
-			if op.Request.Steps[0].SQL == UnsettledTicksSQL(n) {
+			if op.Request.Steps()[0].SQL == workload.UnsettledTicksSQL(n) {
 				name = n
 			}
 		}
@@ -1178,7 +1179,7 @@ func (c *TxChecker) checkTickReads() {
 			if id, err := uuidvalue.Parse(*row[0].UUID); err == nil {
 				ce = c.streams.byID[id]
 			}
-			at, _ := ValueTime(row[2])
+			at, _ := workload.ValueTime(row[2])
 			switch {
 			case ce == nil || !ce.event.HasTick || c.streams.names[ce.stream] != name:
 				c.add("CR-1", "operation %d reads the tick %s of the Schedule %s, which no committed entry appended to it", op.ID, *row[0].UUID, name)

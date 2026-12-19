@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -129,13 +130,13 @@ const (
 // EventStraddleScenes holds the scene of a Transaction of each kind across a
 // change of a Stream or a Queue that ended as the rules of the changes say.
 var EventStraddleScenes = map[string]string{
-	StraddleReadOnly:         SceneEventsDropColumnReadOnly,
-	StraddleDisjointWrite:    SceneEventsDropColumnDisjointEmit,
-	StraddleWriteDropped:     SceneEventsDropColumnEmitRejected,
-	StraddleReadDroppedWrite: SceneEventsDropColumnReadEmitConflict,
-	StraddleUsedPartWrite:    SceneEventsUsedPartEmitConflict,
-	StraddleUnusedPartWrite:  SceneEventsUnusedPartEmitCommit,
-	StraddleAddColumnWrite:   SceneEventsAddColumnEmitCommit,
+	workload.StraddleReadOnly:         SceneEventsDropColumnReadOnly,
+	workload.StraddleDisjointWrite:    SceneEventsDropColumnDisjointEmit,
+	workload.StraddleWriteDropped:     SceneEventsDropColumnEmitRejected,
+	workload.StraddleReadDroppedWrite: SceneEventsDropColumnReadEmitConflict,
+	workload.StraddleUsedPartWrite:    SceneEventsUsedPartEmitConflict,
+	workload.StraddleUnusedPartWrite:  SceneEventsUnusedPartEmitCommit,
+	workload.StraddleAddColumnWrite:   SceneEventsAddColumnEmitCommit,
 }
 
 // EventAlterSceneNames are the scenes of the online changes of the
@@ -159,12 +160,12 @@ var AlterSceneNames = slices.Concat(AlterPortScenes, []string{
 // straddleScenes holds the scene of a Transaction of each kind that ended as
 // the rules of the changes say.
 var straddleScenes = map[string]string{
-	StraddleReadOnly:         SceneDropColumnReadOnly,
-	StraddleDisjointWrite:    SceneDropColumnDisjointWrite,
-	StraddleWriteDropped:     SceneDropColumnWriteRejected,
-	StraddleReadDroppedWrite: SceneDropColumnReadWriteConflict,
-	StraddleUsedPartWrite:    SceneUsedPartWriteConflict,
-	StraddleUnusedPartWrite:  SceneUnusedPartWriteCommit,
+	workload.StraddleReadOnly:         SceneDropColumnReadOnly,
+	workload.StraddleDisjointWrite:    SceneDropColumnDisjointWrite,
+	workload.StraddleWriteDropped:     SceneDropColumnWriteRejected,
+	workload.StraddleReadDroppedWrite: SceneDropColumnReadWriteConflict,
+	workload.StraddleUsedPartWrite:    SceneUsedPartWriteConflict,
+	workload.StraddleUnusedPartWrite:  SceneUnusedPartWriteCommit,
 }
 
 // CountAlterScenes counts the scenes of the online changes of the
@@ -181,18 +182,24 @@ func CountAlterScenes(ops []history.Op, c *TxChecker, killed []int) Scenes {
 		if op.Request == nil {
 			continue
 		}
-		if scene, known := straddleScenes[op.Request.Straddle]; known {
-			if st, ok := straddleOf(ops, i); ok && st.expect() == st.got() {
-				s[scene]++
+		if txBody, ok := op.Request.Transaction(); ok {
+			if straddle, hasStraddle := txBody.Straddle.Get(); hasStraddle {
+				if scene, known := straddleScenes[straddle]; known {
+					if st, ok := straddleOf(ops, i); ok && st.expect() == st.got() {
+						s[scene]++
+					}
+				}
 			}
 		}
 		alters := alterStatements(c.statements[i])
 		if len(alters) > 1 && len(alters) == len(c.statements[i]) && op.Outcome == history.Fail && op.Reason == reasons.ObjectNotFound.Reason() {
 			s[SceneAlterAborted]++
 		}
-		for _, name := range []string{AltTypes, AltChild, AltGen} {
+		for _, name := range []string{workload.AltTypes, workload.AltChild, workload.AltGen} {
 			if op.Outcome == history.OK && changesPart(alters, name) && slices.ContainsFunc(ops, func(other history.Op) bool {
-				return other.Request != nil && !other.Request.Planned && other.Request.Straddle == "" && other.Request.Life == op.Request.Life && other.Outcome == history.OK &&
+				otherTx, isTx := other.Request.Transaction()
+				straddling := isTx && otherTx.Straddle.IsSome()
+				return other.Request != nil && !other.Request.Planned && !straddling && other.Request.Life == op.Request.Life && other.Outcome == history.OK &&
 					writesRows(other, name) && other.Invoked < op.Ended && op.Invoked < other.Ended
 			}) {
 				s[SceneWritesAcrossPartChange]++
@@ -201,11 +208,12 @@ func CountAlterScenes(ops []history.Op, c *TxChecker, killed []int) Scenes {
 	}
 	s[SceneKillAfterAlter] += countKillsAfterAlter(c, killed)
 	for _, op := range ops {
-		if op.Request == nil || !op.Request.Planned || op.Outcome != history.Fail || op.Reason != op.Request.FailsWith {
+		failsWith, hasFail := op.Request.FailsWith.Get()
+		if op.Request == nil || !op.Request.Planned || op.Outcome != history.Fail || !hasFail || op.Reason != failsWith {
 			continue
 		}
 		switch {
-		case EventAlters(op.Request.Steps):
+		case EventAlters(op.Request.Steps()):
 			s[SceneEventsAlterProbe]++
 		case op.Reason == reasons.BufferFull.Reason() || op.Reason == reasons.TenantQuotaExceeded.Reason():
 			s[SceneEventsLimitRejected]++
@@ -247,7 +255,7 @@ func changesPart(alters []*syntax.AlterTable, name string) bool {
 // writesRows reports whether op writes rows of the table name with INSERT
 // or UPDATE.
 func writesRows(op history.Op, name string) bool {
-	return slices.ContainsFunc(op.Request.Steps, func(st history.Step) bool {
+	return slices.ContainsFunc(op.Request.Steps(), func(st history.Step) bool {
 		p, err := syntax.Parse(st.SQL)
 		if err != nil {
 			return false

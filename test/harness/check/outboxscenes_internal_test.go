@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
@@ -55,7 +56,7 @@ func dropHistory(t *testing.T, count uint64) *TxChecker {
 		committed:  map[int][]logentry.LSN{0: {1000}, 1: {1001}},
 		leaderTime: map[logentry.LSN]time.Time{1000: time.UnixMicro(before), 1001: time.UnixMicro(after)},
 		consumes: []history.ConsumeRecord{{At: 3, Kind: history.ConsumeControl, Control: &history.ControlRecord{
-			Action: ActionDropOutbox, Kind: KindOutbox, SQL: "DROP OUTBOX FROM GLOBAL ON ev_t", Invoked: 2, Outcome: history.OK, Count: count, Changed: count > 0,
+			Action: ActionDropOutbox, Kind: workload.KindOutbox, SQL: "DROP OUTBOX FROM GLOBAL ON ev_t", Invoked: 2, Outcome: history.OK, Count: count, Changed: count > 0,
 		}}},
 		streams: newStreamChecker(), outbox: h.c, scenes: Scenes{},
 	}
@@ -105,10 +106,10 @@ func TestADropOutboxWithAnUnknownOutcomeHasNoEnd(t *testing.T) {
 func TestTheSkipsOfAnEmitAsyncAreTheirOwnScene(t *testing.T) {
 	skipped := history.StepResult{RowErrors: []history.RowError{{RowIndex: 1}}, ReturnedRowIndices: []uint32{0}}
 	op := func(sqls ...string) history.Op {
-		req := &history.Request{Method: history.MethodExecuteTx}
+		req := &history.Request{Body: history.ExecuteTxRequest{}}
 		res := &history.Response{}
 		for _, sql := range sqls {
-			req.Steps = append(req.Steps, history.Step{SQL: sql})
+			*req, _ = req.WithSteps(append(req.Steps(), history.Step{SQL: sql}))
 			res.Results = append(res.Results, skipped)
 		}
 		return history.Op{Request: req, Response: res, Outcome: history.OK}
@@ -135,13 +136,13 @@ func TestTheSkipsOfAnEmitAsyncAreTheirOwnScene(t *testing.T) {
 func TestARefusedPurgeNamesTheCategoryOfItsEvents(t *testing.T) {
 	for _, got := range []string{"outbox", "pending"} {
 		c := &TxChecker{consumers: newConsumerChecker()}
-		rec := history.ConsumeRecord{Kind: ConsumeRefusal, Probe: &history.ProbeRecord{
-			Step: RefusalPurgeOutbox, Want: reasons.TenantNotDrained.Reason(), WantCategory: "outbox",
+		rec := history.ConsumeRecord{Kind: workload.ConsumeRefusal, Probe: &history.ProbeRecord{
+			Step: workload.RefusalPurgeOutbox, Want: reasons.TenantNotDrained.Reason(), WantCategory: "outbox",
 			Outcome: history.Fail, Reason: reasons.TenantNotDrained.Reason(), Category: got,
 		}}
 		c.checkRefusal(rec)
 		switch {
-		case got == "outbox" && (len(c.violations) != 0 || c.consumers.scenes[RefusalPurgeOutbox] != 1):
+		case got == "outbox" && (len(c.violations) != 0 || c.consumers.scenes[workload.RefusalPurgeOutbox] != 1):
 			t.Errorf("a refusal with its category gave the violations %v and the scenes %v, want none and the scene", c.violations, c.consumers.scenes)
 		case got != "outbox" && (len(c.violations) != 1 || c.violations[0].Invariant != "TN-2"):
 			t.Errorf("a refusal with the category %q gave the violations %v, want one of TN-2", got, c.violations)
@@ -160,7 +161,8 @@ func TestARolledBackPurgeAloneIsNoRolledBackEmitAsync(t *testing.T) {
 			t.Fatal(err)
 		}
 		op := txOpOf(0, 0, 0, 1, history.Fail, "", sql)
-		op.Request.Method, op.Finish = history.MethodTransaction, history.FinishRollback
+		op.Request.Body = history.TransactionRequest{Steps: op.Request.Steps()}
+		op.Finish = history.FinishRollback
 		c.ops = append(c.ops, op)
 		c.statements = append(c.statements, []syntax.Statement{p.Statement})
 	}

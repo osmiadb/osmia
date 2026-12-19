@@ -12,8 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
 
 	"connectrpc.com/connect/v2"
@@ -74,8 +75,8 @@ func TestARebuildWithASeekMatchesTheProcessingFromScratch(t *testing.T) {
 	defer c.close()
 	ctx := Context(t)
 	for _, sql := range []string{
-		createTenantType,
-		"CREATE STREAM " + resetStream + " " + check.LoadEventColumns,
+		workload.CreateTenantType,
+		"CREATE STREAM " + resetStream + " " + workload.LoadEventColumns,
 		"CREATE CONSUMER " + resetConsumer + " ON " + resetStream + " START AT EARLIEST WITH (ack_wait = '1 minute', max_inflight_per_tenant = 100)",
 		"CREATE TABLE " + resetTable + " (g h_tenant, k STRING, PRIMARY KEY (k)) TENANT KEY (g)",
 	} {
@@ -121,7 +122,7 @@ func TestARebuildWithASeekMatchesTheProcessingFromScratch(t *testing.T) {
 		history.Step{SQL: "DELETE FROM " + resetTable},
 		history.Step{SQL: "SEEK CONSUMER " + resetConsumer + " TO EARLIEST"},
 	)
-	_, err = c.send(ctx, &history.Request{Method: history.MethodExecuteTx, Tenant: resetTenant, Steps: applySteps(held, "holder")})
+	_, err = c.send(ctx, &history.Request{Tenant: opt.Some(resetTenant), Body: history.ExecuteTxRequest{Steps: applySteps(held, "holder")}})
 	if reason := reasonOfErr(t, err); reason != reasons.ReceiptInvalid.Reason() {
 		t.Errorf("the transaction that applies the delivery from before the SEEK ended with %v, want RECEIPT_INVALID", err)
 	}
@@ -172,7 +173,7 @@ func runResetWorker(ctx context.Context, c *serverClient, w int, stop *atomic.Bo
 			continue
 		}
 		n++
-		_, err := c.send(ctx, &history.Request{Method: history.MethodExecuteTx, Tenant: msg.GetTenant().GetId(), Steps: applySteps(msg, fmt.Sprintf("w%d-%d", w, n))})
+		_, err := c.send(ctx, &history.Request{Tenant: opt.Some(msg.GetTenant().GetId()), Body: history.ExecuteTxRequest{Steps: applySteps(msg, fmt.Sprintf("w%d-%d", w, n))}})
 		if err != nil && !isRemoteReason(err, reasons.ReceiptInvalid.Reason()) {
 			return fmt.Errorf("worker %d: apply a delivery: %w", w, err)
 		}
@@ -198,7 +199,7 @@ func waitForRows(ctx context.Context, t *testing.T, c *serverClient, tn string, 
 	quiet := 0
 	var last int
 	for range resetMaxPolls {
-		res, err := c.send(ctx, &history.Request{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{{SQL: "SELECT k FROM " + resetTable}}})
+		res, err := c.send(ctx, &history.Request{Tenant: optString(tn), Body: history.QueryRequest{Step: history.Step{SQL: "SELECT k FROM " + resetTable}}})
 		if err != nil {
 			t.Fatalf("read the projection of the tenant %s: %v", tn, err)
 		}
@@ -227,7 +228,7 @@ func waitForRows(ctx context.Context, t *testing.T, c *serverClient, tn string, 
 // when it does not commit.
 func mustExec(ctx context.Context, t *testing.T, c *serverClient, tn string, steps ...history.Step) {
 	t.Helper()
-	if _, err := c.send(ctx, &history.Request{Method: history.MethodExecuteTx, Tenant: tn, Steps: steps}); err != nil {
+	if _, err := c.send(ctx, &history.Request{Tenant: opt.Some(tn), Body: history.ExecuteTxRequest{Steps: steps}}); err != nil {
 		t.Fatalf("the batch %v: %v", steps, err)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 )
@@ -101,7 +102,7 @@ func (c *TxChecker) checkPauses() {
 		// checks of the Schedules check it (checkSchedulePauses). The
 		// controls of the outbox hold no delivery of a Consumer or a Queue
 		// either: the checks of the outbox check them (outboxcheck.go).
-		if rc.Kind == history.ConsumeControl && rc.Control != nil && rc.Control.Kind != KindSchedule && rc.Control.Kind != KindOutbox {
+		if rc.Kind == history.ConsumeControl && rc.Control != nil && rc.Control.Kind != workload.KindSchedule && rc.Control.Kind != workload.KindOutbox {
 			controls[rc.Consumer] = append(controls[rc.Consumer], rc)
 		}
 	}
@@ -140,7 +141,7 @@ func (c *TxChecker) checkControls(inv, target string, recs []history.ConsumeReco
 		for j, o := range recs {
 			overlaps = overlaps || j != k && o.Control.Before < rc.Index && o.Index > r.Before
 		}
-		pause := r.Action == ActionPause
+		pause := r.Action == workload.ActionPause
 		switch r.Outcome {
 		case history.OK:
 			if r.Count != 0 {
@@ -162,7 +163,7 @@ func (c *TxChecker) checkControls(inv, target string, recs []history.ConsumeReco
 		case pause && r.Outcome == history.OK && open == nil:
 			w := &pauseWindow{target: target, life: rc.Life, from: rc.Index, fromAt: rc.At, to: math.MaxInt, toAt: math.MaxInt}
 			for _, o := range recs[k+1:] {
-				if o.Control.Action == ActionResume && o.Control.Outcome != history.Fail {
+				if o.Control.Action == workload.ActionResume && o.Control.Outcome != history.Fail {
 					w.to, w.toAt = min(w.to, o.Control.Before), min(w.toAt, o.Control.Invoked)
 				}
 			}
@@ -199,10 +200,10 @@ func describePause(paused bool) string {
 // against the spans in which the target has a known state.
 func (c *TxChecker) checkPauseStats(spans map[string][]settledSpan) {
 	for _, op := range c.ops {
-		if op.Request == nil || op.Outcome != history.OK || len(op.Request.Steps) != 1 || op.Response == nil || len(op.Response.Results) != 1 {
+		if op.Request == nil || op.Outcome != history.OK || len(op.Request.Steps()) != 1 || op.Response == nil || len(op.Response.Results) != 1 {
 			continue
 		}
-		target, ok := pauseStatsTarget(op.Request.Steps[0].SQL)
+		target, ok := workload.PauseStatsTarget(op.Request.Steps()[0].SQL)
 		if !ok {
 			continue
 		}
@@ -300,7 +301,7 @@ func (c *TxChecker) checkPausedDeliveries(windows []*pauseWindow) {
 			if g.life == w.life {
 				for s := range streams[g] {
 					if e, ok := ended[pauseStream{life: s.life, worker: s.worker, conn: s.conn - 1}]; s.conn == 0 || !ok || e < w.from {
-						credits += ConsumerWindow
+						credits += workload.ConsumerWindow
 					}
 				}
 				for _, d := range deliveries[g] {
@@ -395,7 +396,7 @@ func (c *TxChecker) countPauseScenes(windows []*pauseWindow) {
 		if op.Request == nil || op.Outcome != history.OK || op.Response == nil {
 			continue
 		}
-		for j, st := range op.Request.Steps {
+		for j, st := range op.Request.Steps() {
 			target, ok := strings.CutPrefix(st.SQL, "REDRIVE FROM dead_letters(")
 			if !ok || j >= len(op.Response.Results) || op.Response.Results[j].Count == 0 {
 				continue

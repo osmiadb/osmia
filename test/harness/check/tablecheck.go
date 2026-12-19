@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/test/harness/history"
 
@@ -637,7 +638,7 @@ func (c *TxChecker) entrySkips(lsn logentry.LSN, j int) (map[int]bool, bool) {
 // parameter. lsn is the LSN of the committed entry.
 func (c *TxChecker) serialNumbers(i int, lsn logentry.LSN, req history.Request, numbers map[string][]history.Value) []history.Step {
 	left := maps.Clone(numbers)
-	steps := slices.Clone(req.Steps)
+	steps := slices.Clone(req.Steps())
 	for j, st := range c.statements[i] {
 		ins, ok := st.(*syntax.Insert)
 		if !ok || ins.Values == nil || ins.Table == nil || ins.OnConflict != nil {
@@ -676,16 +677,16 @@ func (c *TxChecker) serialNumbers(i int, lsn logentry.LSN, req history.Request, 
 		if ins.OnRowErrorSkip {
 			var ok bool
 			if skipped, ok = c.entrySkips(lsn, j); !ok {
-				return req.Steps
+				return req.Steps()
 			}
 		}
 		var b strings.Builder
 		b.WriteString("INSERT INTO " + ins.Table.Name.Name + " (" + strings.Join(cols, ", ") + ") VALUES ")
 		for k, tuple := range ins.Values {
-			tn := req.Tenant
+			tn, _ := req.Tenant.Get()
 			if g >= 0 {
 				if p, ok := tuple[g].(*syntax.Param); ok {
-					if v, ok := sqlmodel.ParamOf(req.Steps[j].Params, p); ok && v.String != nil {
+					if v, ok := sqlmodel.ParamOf(req.Steps()[j].Params, p); ok && v.String != nil {
 						tn = *v.String
 					}
 				}
@@ -701,17 +702,17 @@ func (c *TxChecker) serialNumbers(i int, lsn logentry.LSN, req history.Request, 
 				}
 				key, err := CounterKey(t, pos, tn)
 				if err != nil || len(left[key]) == 0 {
-					return req.Steps
+					return req.Steps()
 				}
 				b.WriteString(numberText(left[key][0]) + ", ")
 				left[key] = left[key][1:]
 			}
-			b.WriteString(ParamMarks(k*len(tuple), len(tuple)) + ")")
+			b.WriteString(workload.ParamMarks(k*len(tuple), len(tuple)) + ")")
 		}
 		if ins.OnRowErrorSkip {
 			b.WriteString(" ON ROW ERROR SKIP")
 		}
-		if _, ret, ok := strings.Cut(req.Steps[j].SQL, " RETURNING "); ok {
+		if _, ret, ok := strings.Cut(req.Steps()[j].SQL, " RETURNING "); ok {
 			b.WriteString(" RETURNING " + ret)
 		}
 		steps[j].SQL = b.String()
@@ -728,13 +729,6 @@ func numberText(v history.Value) string {
 	return strconv.FormatInt(*v.Int64, 10)
 }
 
-// AutoIncrementsSQL reads the counter of the key of apTable of each tenant
-// from system.auto_increments. The load sends it in the three modes of a
-// request: with a tenant, in a Query and in a read_only batch; without a
-// tenant, which shows only the counters of the tables without TENANT KEY;
-// and after CROSS TENANT, which shows the counters of every tenant.
-const AutoIncrementsSQL = "SELECT table_name, column_name, tenant_type, tenant, last_value FROM system.auto_increments WHERE table_name = '" + ApTable + "'"
-
 // autoIncrementsColumns is the number of the columns of AutoIncrementsSQL.
 const autoIncrementsColumns = 5
 
@@ -747,7 +741,7 @@ const autoIncrementsColumns = 5
 // tenant and without CROSS TENANT returns no counter of apTable, which has
 // TENANT KEY.
 func (c *TxChecker) checkAutoIncrementReads() {
-	id, ok := c.model.names[ApTable]
+	id, ok := c.model.names[workload.ApTable]
 	if !ok {
 		return
 	}
@@ -765,18 +759,18 @@ func (c *TxChecker) checkAutoIncrementReads() {
 			continue
 		}
 		res := results(op)
-		for j, st := range op.Request.Steps {
+		for j, st := range op.Request.Steps() {
 			body, cross := strings.CutPrefix(st.SQL, "CROSS TENANT ")
-			if body != AutoIncrementsSQL || j >= len(res) {
+			if body != workload.AutoIncrementsSQL || j >= len(res) {
 				continue
 			}
 			if done == nil {
 				done = c.done()
 			}
-			tn := op.Request.Tenant
+			tn, _ := op.Request.Tenant.Get()
 			if tn == "" && !cross {
 				if len(res[j].Rows) > 0 {
-					c.add("TX-3", "operation %d reads system.auto_increments without a tenant, and gets %d rows of the table %s, which has TENANT KEY", op.ID, len(res[j].Rows), ApTable)
+					c.add("TX-3", "operation %d reads system.auto_increments without a tenant, and gets %d rows of the table %s, which has TENANT KEY", op.ID, len(res[j].Rows), workload.ApTable)
 				} else {
 					c.scenes[SceneAutoIncrementsGlobal]++
 				}
@@ -823,8 +817,8 @@ func (c *TxChecker) checkAutoIncrementRows(i int, op history.Op, done []int, t *
 			continue
 		}
 		ref := *row[3].String
-		if want := "public." + sqlmodel.TenantTypeName; row[2].String == nil || *row[2].String != want || row[0].String == nil || *row[0].String != ApTable || row[1].String == nil || *row[1].String != "id" {
-			c.add("TX-3", "operation %d reads a row of system.auto_increments that does not name the column id of %s of the tenant type %s: %v", op.ID, ApTable, want, row)
+		if want := "public." + sqlmodel.TenantTypeName; row[2].String == nil || *row[2].String != want || row[0].String == nil || *row[0].String != workload.ApTable || row[1].String == nil || *row[1].String != "id" {
+			c.add("TX-3", "operation %d reads a row of system.auto_increments that does not name the column id of %s of the tenant type %s: %v", op.ID, workload.ApTable, want, row)
 			continue
 		}
 		key, err := CounterKey(t, pos, ref)
@@ -836,13 +830,13 @@ func (c *TxChecker) checkAutoIncrementRows(i int, op history.Op, done []int, t *
 			continue
 		}
 		if seen[key] {
-			c.add("TX-3", "operation %d reads two rows of system.auto_increments for the counter of %s of the tenant %q", op.ID, ApTable, ref)
+			c.add("TX-3", "operation %d reads two rows of system.auto_increments for the counter of %s of the tenant %q", op.ID, workload.ApTable, ref)
 			continue
 		}
 		seen[key] = true
 		got := *row[4].Uint64
 		if values := window(ref); got == 0 || !slices.Contains(values, got) {
-			c.add("TX-3", "operation %d reads the last_value %d of the counter of %s of the tenant %q in system.auto_increments, and the counter has the values %v in the window of the read", op.ID, got, ApTable, ref, values)
+			c.add("TX-3", "operation %d reads the last_value %d of the counter of %s of the tenant %q in system.auto_increments, and the counter has the values %v in the window of the read", op.ID, got, workload.ApTable, ref, values)
 		}
 	}
 	for _, key := range slices.Sorted(maps.Keys(scope)) {
@@ -850,13 +844,13 @@ func (c *TxChecker) checkAutoIncrementRows(i int, op history.Op, done []int, t *
 			continue
 		}
 		if values := window(scope[key]); !slices.Contains(values, 0) {
-			c.add("TX-3", "operation %d reads no row of system.auto_increments for the counter of %s of the tenant %q, and the counter has the values %v in the window of the read", op.ID, ApTable, scope[key], values)
+			c.add("TX-3", "operation %d reads no row of system.auto_increments for the counter of %s of the tenant %q, and the counter has the values %v in the window of the read", op.ID, workload.ApTable, scope[key], values)
 		}
 	}
 	switch {
 	case cross && len(seen) > 0:
 		c.scenes[SceneAutoIncrementsCross]++
-	case op.Request.ReadOnly && len(seen) > 0:
+	case op.Request.ReadOnly() && len(seen) > 0:
 		c.scenes[SceneAutoIncrementsReadOnly]++
 	case len(seen) > 0:
 		c.scenes[SceneAutoIncrementsTenant]++

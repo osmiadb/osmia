@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
 // The defects of the Streams and of the scheduled events run on a server.
@@ -31,14 +32,14 @@ func TestRunFaultsReportsAStreamSeqThatDoesNotGrow(t *testing.T) {
 // of ev_reject, which then holds more bytes than its limit, and the history
 // check reports EV-9.
 func TestRunFaultsReportsAStreamOverItsLimits(t *testing.T) {
-	checkDefect(t, "stream_ignores_max_size", ofInvariant("EV-9"), serverScript(func(_ txLoad, p *planner) []txOp {
-		tn := p.tenants[0]
-		events := p.events(rand.New(rand.NewPCG(0, 0)), tn, burstEvents, true)
+	checkDefect(t, "stream_ignores_max_size", ofInvariant("EV-9"), serverScript(func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
+		tn := p.Tenants[0]
+		events := p.Events(rand.New(rand.NewPCG(0, 0)), tn, workload.BurstEvents, true)
 		for k := range events {
-			events[k].stream = "ev_reject"
+			events[k].Stream = "ev_reject"
 		}
-		steps, emits := p.emitSteps(tn, events)
-		return []txOp{{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), emits: emits}}
+		steps, emits := p.EmitSteps(tn, events)
+		return []workload.TxOp{{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, steps), Emits: emits}}
 	}))
 }
 
@@ -57,20 +58,20 @@ func TestRunFaultsReportsAStreamThatIgnoresItsTenant(t *testing.T) {
 // read of every Stream in the last life returns them, and the history
 // check reports TN-2.
 func TestRunFaultsReportsAPurgeThatKeepsTheEventsOfItsTenant(t *testing.T) {
-	checkDefect(t, "purge_keeps_stream_events", ofInvariant("TN-2"), serverScript(func(l txLoad, p *planner) []txOp {
-		tn := l.tenants[0]
-		return []txOp{{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []history.Step{{SQL: "PURGE TENANT FORCE"}})}}
+	checkDefect(t, "purge_keeps_stream_events", ofInvariant("TN-2"), serverScript(func(l workload.TxLoad, p *workload.Planner) []workload.TxOp {
+		tn := l.Tenants[0]
+		return []workload.TxOp{{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, []history.Step{{SQL: "PURGE TENANT FORCE"}})}}
 	}))
 }
 
-// schedSetup is the script of the requests of schedSetupOps, which meet
+// schedSetup is the script of the requests of SchedSetupOps, which meet
 // each defect of the scheduled events.
-func schedSetup(_ txLoad, p *planner) []txOp {
-	return p.schedSetupOps(rand.New(rand.NewPCG(0, 0)))
+func schedSetup(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
+	return p.SchedSetupOps(rand.New(rand.NewPCG(0, 0)))
 }
 
 // TestRunFaultsReportsAnEventVisibleBeforeItsTime runs the requests of
-// schedSetupOps on a server with a defect of the Adjudicator: it makes each
+// SchedSetupOps on a server with a defect of the Adjudicator: it makes each
 // scheduled event of a Stream visible when it decides a request that
 // references the Stream. The first request emits to the Stream of the
 // scheduled events, whose events of the setup become visible an hour
@@ -80,7 +81,7 @@ func TestRunFaultsReportsAnEventVisibleBeforeItsTime(t *testing.T) {
 }
 
 // TestRunFaultsReportsACanceledEventThatBecomesVisible runs the requests of
-// schedSetupOps on a server with a defect of the Adjudicator: a CANCEL
+// SchedSetupOps on a server with a defect of the Adjudicator: a CANCEL
 // makes its event visible. A Transaction emits an event that becomes
 // visible after an hour and cancels it, and the history check reports EV-5
 // for the entry that makes the canceled event visible.
@@ -89,7 +90,7 @@ func TestRunFaultsReportsACanceledEventThatBecomesVisible(t *testing.T) {
 }
 
 // TestRunFaultsReportsACancelAfterTheEventBecameVisible runs the requests
-// of schedSetupOps on a server with a defect of the Adjudicator: a CANCEL
+// of SchedSetupOps on a server with a defect of the Adjudicator: a CANCEL
 // whose receipt names no scheduled event succeeds. A Transaction emits an
 // event that is visible at its commit and cancels it, which commits then,
 // and the history check reports EV-5.
@@ -98,7 +99,7 @@ func TestRunFaultsReportsACancelAfterTheEventBecameVisible(t *testing.T) {
 }
 
 // TestRunFaultsReportsTwoScheduledEventsWithOneName runs the requests of
-// schedSetupOps on a server with a defect of the Adjudicator: a scheduled
+// SchedSetupOps on a server with a defect of the Adjudicator: a scheduled
 // event does not hold its name. The first request emits an event with the
 // name of the event of the setup, with ON CONFLICT IGNORE, which then
 // schedules a second event with the name, and the history check reports

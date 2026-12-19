@@ -15,6 +15,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -338,12 +339,12 @@ func (c *TxChecker) readRequests() error {
 		if op.Request == nil {
 			return fmt.Errorf("operation %d sent no request to a server", op.ID)
 		}
-		for j, s := range op.Request.Steps {
+		for j, s := range op.Request.Steps() {
 			p, perr := syntax.Parse(s.SQL)
 			if perr != nil {
 				return fmt.Errorf("statement %d of operation %d does not parse: %w", j, op.ID, perr)
 			}
-			if !stepParamsMatch(p, len(s.Params)) {
+			if !workload.StepParamsMatch(p, len(s.Params)) {
 				return fmt.Errorf("statement %d of operation %d has the parameters %v, and the request gives %d values", j, op.ID, p.ParamNames, len(s.Params))
 			}
 			stmt, err := sqlmodel.Resolve(p.Statement, s.Params)
@@ -365,7 +366,7 @@ func (c *TxChecker) readRequests() error {
 				return fmt.Errorf("operation %d inserts two markers", op.ID)
 			}
 			c.marker[i] = m
-			if op.Request.Key != "" {
+			if op.Request.Key().IsSome() {
 				// The sends of a key share the marker (groupKeys).
 				continue
 			}
@@ -374,15 +375,17 @@ func (c *TxChecker) readRequests() error {
 			}
 			c.byMarker[m] = i
 		}
-		if c.marker[i] == 0 && op.Request.Tenant == "" {
-			if m, ok := ParseDDLMarker(op.Request.Key); ok {
-				c.marker[i] = m
+		if c.marker[i] == 0 && !op.Request.Tenant.IsSome() {
+			if key, hasKey := op.Request.Key().Get(); hasKey {
+				if m, ok := workload.ParseDDLMarker(key); ok {
+					c.marker[i] = m
+				}
 			}
 		}
-		if op.Request.Method == history.MethodQuery && c.marker[i] != 0 {
+		if op.Request.Method() == history.MethodQuery && c.marker[i] != 0 {
 			return fmt.Errorf("operation %d is a Query with a marker", op.ID)
 		}
-		if op.Code == CodeInternal {
+		if op.Code == workload.CodeInternal {
 			c.add("", "operation %d got an error with the code INTERNAL: %s", op.ID, op.Error)
 		}
 	}
@@ -456,13 +459,19 @@ type refusal struct {
 func (c *TxChecker) checkForced() {
 	for i, op := range c.ops {
 		end, ok := forcedRunOf(c.ops, i)
+		txBody, isTx := op.Request.Transaction()
+		forced := ""
+		if isTx {
+			forced, _ = txBody.Forced.Get()
+		}
+		opTn, _ := op.Request.Tenant.Get()
 		switch {
 		case !ok:
-		case (op.Request.Forced == ForcedGlobalBeforeRead || op.Request.Forced == ForcedGlobalBetweenRead) && end == reasons.TxConflict.Reason() && !c.sharedConflictCause(i):
-			c.add("TX-3", "operation %d, a Transaction with the tenant %s whose client sent a batch without a tenant that wrote only a GLOBAL table (%s), failed with TX_CONFLICT, and no other request in its time changed a definition, wrote %s, or wrote its tenant", op.ID, op.Request.Tenant, op.Request.Forced, KtShx)
-		case op.Request.Forced == ForcedOptionalOmitted && end == reasons.TxConflict.Reason():
+		case (forced == workload.ForcedGlobalBeforeRead || forced == workload.ForcedGlobalBetweenRead) && end == reasons.TxConflict.Reason() && !c.sharedConflictCause(i):
+			c.add("TX-3", "operation %d, a Transaction with the tenant %s whose client sent a batch without a tenant that wrote only a GLOBAL table (%s), failed with TX_CONFLICT, and no other request in its time changed a definition, wrote %s, or wrote its tenant", op.ID, opTn, forced, workload.KtShx)
+		case forced == workload.ForcedOptionalOmitted && end == reasons.TxConflict.Reason():
 			c.add("TX-3", "operation %d, a Transaction whose OPTIONAL term on an indexed column the request left out, failed with TX_CONFLICT after a batch changed that column of a row outside its range: the term records no read", op.ID)
-		case op.Request.Forced == ForcedOptionalActive && end == committed:
+		case forced == workload.ForcedOptionalActive && end == committed:
 			c.add("TX-3", "operation %d, a Transaction that read the rows of an OPTIONAL term that the request gave, committed after a batch gave a row the value of the term", op.ID)
 		}
 	}
@@ -486,7 +495,7 @@ func (c *TxChecker) sharedConflictCause(i int) bool {
 		if j == i || op.Request == nil || op.Invoked >= tx.Ended || (op.Ended >= 0 && op.Ended <= tx.Invoked) {
 			continue
 		}
-		if op.Worker == tx.Worker && op.Request.Tenant == "" {
+		if op.Worker == tx.Worker && !op.Request.Tenant.IsSome() {
 			// The batch of the Transaction, which writes ktGlob.
 			continue
 		}
@@ -497,7 +506,7 @@ func (c *TxChecker) sharedConflictCause(i int) bool {
 			if s.Kind().Class().Sends(statements.RpcExecuteCatalogTx) {
 				return true
 			}
-			if name, _ := writtenTable(s); name == KtShx {
+			if name, _ := writtenTable(s); name == workload.KtShx {
 				return true
 			}
 		}
@@ -514,7 +523,7 @@ func (c *TxChecker) checkAsserts() {
 		if op.Outcome != history.OK || op.Response == nil || op.Response.Replayed {
 			continue
 		}
-		for j, st := range op.Request.Steps {
+		for j, st := range op.Request.Steps() {
 			if st.Assert == nil || j >= len(op.Response.Results) {
 				continue
 			}
@@ -531,7 +540,7 @@ func (c *TxChecker) checkAsserts() {
 // of the catalog, which the load makes, so the check leaves it out.
 func (c *TxChecker) checkReadOnly() {
 	for _, op := range c.ops {
-		if op.Request.ReadOnly && op.Request.Method == history.MethodExecuteTx && op.Reason == reasons.TxConflict.Reason() {
+		if op.Request.ReadOnly() && op.Request.Method() == history.MethodExecuteTx && op.Reason == reasons.TxConflict.Reason() {
 			c.add("TX-3", "operation %d, a read_only batch, failed with TX_CONFLICT: it records no read", op.ID)
 		}
 	}
@@ -549,11 +558,11 @@ func markerOf(s syntax.Statement, params []history.Value) (int64, bool, error) {
 		return 0, false, nil
 	}
 	name := ins.Table.Name.Name
-	if !isMarkerTable(name) {
+	if !workload.IsMarkerTable(name) {
 		return 0, false, nil
 	}
 	colIdx := 0
-	if name != MarkerTable && len(ins.Columns) == 2 {
+	if name != workload.MarkerTable && len(ins.Columns) == 2 {
 		colIdx = 1
 	}
 	if len(ins.Values) != 1 || len(ins.Values[0]) <= colIdx {
@@ -633,7 +642,8 @@ func (c *TxChecker) apply(d decodedCommit) error {
 				}
 			}
 		}
-		_, isDDL := ParseDDLMarker(c.ops[i].Request.Key)
+		key, _ := c.ops[i].Request.Key().Get()
+		_, isDDL := workload.ParseDDLMarker(key)
 		if r, refused := c.staticRefused[i]; refused {
 			c.add(r.inv, "the committed entry at LSN %d is of operation %d, which the server refuses with INVALID_REQUEST: %s", cm.LSN, c.ops[i].ID, r.why)
 		} else if isDDL && ch.noDataOrCatalogEffects() && canBeNoOpDDL(c.statements[i]) {
@@ -701,7 +711,9 @@ func (c *TxChecker) checkOutcomes() {
 		switch {
 		case len(at) > 1 && g >= 0:
 			if !reported[g] && c.committedWithoutReset(c.groups[g], at) {
-				c.add("TX-6", "the marker %d of the key %q of the tenant %q is committed %d times, at the LSNs %v", c.marker[i], op.Request.Key, op.Request.Tenant, len(at), at)
+				opKey, _ := op.Request.Key().Get()
+				opTn, _ := op.Request.Tenant.Get()
+				c.add("TX-6", "the marker %d of the key %q of the tenant %q is committed %d times, at the LSNs %v", c.marker[i], opKey, opTn, len(at), at)
 			}
 			reported[g] = true
 		case len(at) > 1:
@@ -709,7 +721,8 @@ func (c *TxChecker) checkOutcomes() {
 		case op.Outcome == history.Fail && len(at) > 0 && (g < 0 || !c.canCommit(g)):
 			c.add("TX-2", "operation %d failed with %s, and its marker %d is committed at LSN %d", op.ID, describeError(op), c.marker[i], at[0])
 		case op.Outcome == history.OK && len(at) == 0 && Replayed(op):
-			c.add("TX-6", "operation %d got the first response of its key %q replayed, and its marker %d is not committed", op.ID, op.Request.Key, c.marker[i])
+			opKey, _ := op.Request.Key().Get()
+			c.add("TX-6", "operation %d got the first response of its key %q replayed, and its marker %d is not committed", op.ID, opKey, c.marker[i])
 		case op.Outcome == history.OK && len(at) == 0:
 			c.add("TX-1", "operation %d succeeded, and its marker %d is not committed", op.ID, c.marker[i])
 		}
@@ -1047,7 +1060,7 @@ func describeError(op history.Op) string {
 // Transaction whatever its outcome. A replayed response holds the results
 // of another send of the key, which the checks of the keys compare.
 func results(op history.Op) []history.StepResult {
-	if op.Response == nil || Replayed(op) || op.Outcome != history.OK && op.Request.Method != history.MethodTransaction {
+	if op.Response == nil || Replayed(op) || op.Outcome != history.OK && op.Request.Method() != history.MethodTransaction {
 		return nil
 	}
 	return op.Response.Results
@@ -1080,7 +1093,7 @@ func (c *TxChecker) checkEntryReads() {
 		if !ok || rc.step >= len(got) {
 			continue
 		}
-		if why := entryReadDiff(c.ops[opIdx].Request.Method, rc, got[rc.step]); why != "" {
+		if why := entryReadDiff(c.ops[opIdx].Request.Method(), rc, got[rc.step]); why != "" {
 			c.add("TX-3", "the committed entry at LSN %d of the transaction of operation %d has its %s %d, %s", rc.lsn, c.ops[opIdx].ID, rc.what, rc.step, why)
 		}
 	}
@@ -1103,7 +1116,7 @@ func (c *TxChecker) checkEntryReads() {
 				b = &tb
 			}
 		}
-		mismatch, err := matchPageResult(pc.ps, pc.stepSpec, got[pc.step], c.ops[opIdx].Request.Method, b, sb)
+		mismatch, err := matchPageResult(pc.ps, pc.stepSpec, got[pc.step], c.ops[opIdx].Request.Method(), b, sb)
 		if err != nil {
 			c.add("TX-3", "the committed entry at LSN %d of the transaction of operation %d has paginated read %d that cannot be verified: %v", pc.lsn, c.ops[opIdx].ID, pc.step, err)
 			continue
@@ -1156,11 +1169,11 @@ func entryReadDiff(method string, rc entryReadCheck, got history.StepResult) str
 // comes before the Meta commits after the snapshot (linearizesBefore).
 func (c *TxChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error {
 	before := c.markChecks()
-	if err := c.checkEntryAs(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps, 0); err != nil {
+	if err := c.checkEntryAs(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps(), 0); err != nil {
 		return err
 	}
 	if c.clean(before) && c.entryReadsMatch(before, i) {
-		return c.recordSharedSeen(lsn, c.statements[i], 0, c.sameResultsAt(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps, before))
+		return c.recordSharedSeen(lsn, c.statements[i], 0, c.sameResultsAt(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps(), before))
 	}
 	sid := ""
 	if s := c.shardOf[lsn]; c.multiShard && s != "" && s != shardmap.MetaID && s != shardmap.GlobalID {
@@ -1169,7 +1182,7 @@ func (c *TxChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 	if sid != "" && c.readsShared(c.statements[i]) {
 		for _, s0 := range c.sharedCommitCandidates(ids.ShardID(sid), lsn) {
 			c.resetChecks(before, lsn)
-			if err := c.checkEntryAs(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps, s0); err != nil {
+			if err := c.checkEntryAs(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps(), s0); err != nil {
 				return err
 			}
 			if c.clean(before) && c.entryReadsMatch(before, i) {
@@ -1212,7 +1225,7 @@ func (c *TxChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 		}
 	}
 	c.resetChecks(before, lsn)
-	return c.checkEntryAs(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps, 0)
+	return c.checkEntryAs(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps(), 0)
 }
 
 // bindRenamed keeps the statements stmts, whose steps are steps, with which
@@ -1412,7 +1425,8 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 	add := func(invariant, format string, args ...any) {
 		c.add(invariant, "the committed entry at LSN %d of the transaction of operation %d %s", lsn, op.ID, fmt.Sprintf(format, args...))
 	}
-	b := newBatchRun(c.model, ch, op.Request.Tenant)
+	opTn, _ := op.Request.Tenant.Get()
+	b := newBatchRun(c.model, ch, opTn)
 	if sharedLSN != 0 {
 		b.sharedTables = c.model.sharedAt(sharedLSN)
 	}
@@ -1828,7 +1842,8 @@ func (c *TxChecker) observations(i int) ([]observation, error) {
 		if err != nil {
 			return nil, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
 		}
-		o := observation{spec: spec, tenant: op.Request.Tenant, params: op.Request.Steps[j].Params, step: op.Request.Steps[j], method: op.Request.Method}
+		opTn, _ := op.Request.Tenant.Get()
+		o := observation{spec: spec, tenant: opTn, params: op.Request.Steps()[j].Params, step: op.Request.Steps()[j], method: op.Request.Method()}
 		res := results(op)
 		switch {
 		case op.Outcome == history.OK && len(res) != len(c.statements[i]):
@@ -1839,7 +1854,7 @@ func (c *TxChecker) observations(i int) ([]observation, error) {
 		case j < len(res):
 			o.exists, o.rows, o.result = true, sqlmodel.ResultSet(res[j].Rows), res[j]
 			out = append(out, o)
-		case op.Request.Method == history.MethodQuery && op.Outcome == history.Fail && op.Reason == reasons.ObjectNotFound.Reason():
+		case op.Request.Method() == history.MethodQuery && op.Outcome == history.Fail && op.Reason == reasons.ObjectNotFound.Reason():
 			out = append(out, o)
 		}
 	}
@@ -1863,7 +1878,7 @@ func (c *TxChecker) checkReads() error {
 			return fmt.Errorf("operation %d: %w", op.ID, err)
 		}
 		singleMatch := found
-		if !found && c.multiShard && op.Request.Tenant == "" && op.Request.Method == history.MethodQuery {
+		if !found && c.multiShard && !op.Request.Tenant.IsSome() && op.Request.Method() == history.MethodQuery {
 			found, err = c.matchCrossTenantIn(i, obs, done)
 			if err != nil {
 				return fmt.Errorf("operation %d: %w", op.ID, err)
@@ -1871,7 +1886,7 @@ func (c *TxChecker) checkReads() error {
 		}
 		var matchedShared sharedSnap
 		var sharedMatch bool
-		if !found && c.multiShard && op.Request.Tenant != "" && c.obsReadsShared(obs) {
+		if !found && c.multiShard && op.Request.Tenant.IsSome() && c.obsReadsShared(obs) {
 			matchedShared, sharedMatch, err = c.matchTenantSharedIn(i, obs, done, nil)
 			if err != nil {
 				return fmt.Errorf("operation %d: %w", op.ID, err)
@@ -1927,7 +1942,7 @@ func (c *TxChecker) checkOrders() {
 			if err != nil || len(spec.order) == 0 {
 				continue
 			}
-			if op.Request.Steps[j].PageSize > 0 {
+			if op.Request.Steps()[j].PageSize > 0 {
 				// Paginated queries may omit ORDER BY columns from SELECT;
 				// their full order is verified against the reference model.
 				allPresent := true
@@ -2552,7 +2567,7 @@ func (ch *entryChanges) markers(m *txModel) []int64 {
 		id, ok := m.names[name]
 		return id, ok
 	}
-	if id, ok := tableID(MarkerTable); ok {
+	if id, ok := tableID(workload.MarkerTable); ok {
 		for key, t := range ch.rowTables {
 			r, ok := ch.stored[key]
 			if t.ID != id || !ok || len(r.values) != 1 || r.values[0].Int64 == nil {
@@ -2561,7 +2576,7 @@ func (ch *entryChanges) markers(m *txModel) []int64 {
 			add(*r.values[0].Int64)
 		}
 	}
-	for _, name := range tenantMarkerTables() {
+	for _, name := range workload.TenantMarkerTables() {
 		id, ok := tableID(name)
 		if !ok {
 			continue
@@ -2578,7 +2593,7 @@ func (ch *entryChanges) markers(m *txModel) []int64 {
 		p := string(prefix)
 		for key := range ch.records {
 			if rest, ok := strings.CutPrefix(key, p); ok {
-				if v, ok := ParseDDLMarker(rest); ok {
+				if v, ok := workload.ParseDDLMarker(rest); ok {
 					add(v)
 				}
 			}
@@ -3433,14 +3448,14 @@ var rowErrorReasons = func() map[string]reasons.Error {
 func (c *TxChecker) checkStepResults() {
 	for i, op := range c.ops {
 		res := results(op)
-		if Replayed(op) && op.Outcome == history.OK && op.Request.Method == history.MethodExecuteTx {
+		if Replayed(op) && op.Outcome == history.OK && op.Request.Method() == history.MethodExecuteTx {
 			res = op.Response.Results
 		}
 		for j, got := range res {
 			if j >= len(c.statements[i]) {
 				break
 			}
-			if why := stepResultRules(c.statements[i][j], op.Request.Steps[j].Params, got); why != "" {
+			if why := stepResultRules(c.statements[i][j], op.Request.Steps()[j].Params, got); why != "" {
 				c.add("TX-3", "the result of the statement %d of operation %d %s", j, op.ID, why)
 			}
 		}
@@ -3563,7 +3578,8 @@ func (c *TxChecker) outcomeHooks(b *batchRun, at time.Time) {
 func (c *TxChecker) checkDryRuns() error {
 	done := c.done()
 	for i, op := range c.ops {
-		if !op.Request.DryRun || op.Outcome != history.OK || op.Response == nil || Replayed(op) || c.refused[i] {
+		ex, isExec := op.Request.ExecuteTx()
+		if !isExec || !ex.DryRun || op.Outcome != history.OK || op.Response == nil || Replayed(op) || c.refused[i] {
 			continue
 		}
 		names := map[string]bool{}
@@ -3608,11 +3624,12 @@ func (c *TxChecker) dryRunAt(i int, tables []string, lsn logentry.LSN) (string, 
 	if err != nil {
 		return "", err
 	}
-	b := newBatchRun(st, &entryChanges{}, op.Request.Tenant)
+	opTn, _ := op.Request.Tenant.Get()
+	b := newBatchRun(st, &entryChanges{}, opTn)
 	c.outcomeHooks(b, c.leaderTime[lsn])
 	got := op.Response.Results
 	for j, s := range c.statements[i] {
-		res, err := b.run(s, op.Request.Steps[j].Params)
+		res, err := b.run(s, op.Request.Steps()[j].Params)
 		rows := b.takeOutcomes()
 		if sqlmodel.NotRun(err) {
 			return "", fmt.Errorf("statement %d: %w", j, err)
@@ -3623,7 +3640,7 @@ func (c *TxChecker) dryRunAt(i int, tables []string, lsn logentry.LSN) (string, 
 		if j >= len(got) {
 			return fmt.Sprintf("it has no result of its statement %d", j), nil
 		}
-		if why := entryReadDiff(op.Request.Method, entryReadCheck{step: j, what: "statement", res: res, rows: rows}, got[j]); why != "" {
+		if why := entryReadDiff(op.Request.Method(), entryReadCheck{step: j, what: "statement", res: res, rows: rows}, got[j]); why != "" {
 			return fmt.Sprintf("its statement %d, %s", j, why), nil
 		}
 	}

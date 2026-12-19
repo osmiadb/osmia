@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness"
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
 // restartFromTheCheckpoint is the life after a kill: it replays the data
@@ -161,7 +162,7 @@ func TestRunFaultsInjectsTheCutsOfConnections(t *testing.T) {
 	if rep.Injected[harness.FaultDisconnect] != size.Disconnects || rep.Scenes[check.SceneCutInRequest] == 0 || rep.Scenes[check.SceneCutAfterCommit] == 0 {
 		t.Errorf("the run injected %v, and counted the scenes %v, want %d cuts and the scenes %s and %s", rep.Injected, rep.Scenes, size.Disconnects, check.SceneCutInRequest, check.SceneCutAfterCommit)
 	}
-	want := append([]string{check.SceneUnsettledReconciled, check.SceneUnsettledReadOnlyBatch}, check.RefusalSceneNames...)
+	want := append([]string{check.SceneUnsettledReconciled, check.SceneUnsettledReadOnlyBatch}, workload.RefusalSceneNames...)
 	if missing := rep.Scenes.Missing(want); len(missing) > 0 {
 		t.Errorf("the scenes %v of the probes of the unsettled events did not happen in the lives with the cuts", missing)
 	}

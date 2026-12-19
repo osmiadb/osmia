@@ -44,6 +44,30 @@ func TestDefaultRulesSatisfyArchitecturalInvariants(t *testing.T) {
 			t.Errorf("storage/kv reaches %s; the KV Store must treat keys and values as opaque bytes", name)
 		}
 	}
+
+	// No component permitted in test/harness/workload may reach live server,
+	// node, delivery, outbox, adjudicator, storage, queryprocessor root,
+	// sql/{bind,plan,exec,sysview}, or ddl packages.
+	forbiddenWorkload := []string{
+		"server", "server/boot", "node", "delivery", "outbox", "adjudicator",
+		"queryprocessor", "queryprocessor/sql/bind", "queryprocessor/sql/plan",
+		"queryprocessor/sql/exec", "queryprocessor/sql/sysview", "queryprocessor/ddl",
+	}
+	for name := range defaultRules.Components {
+		if !workloadAllowedInternal(name) {
+			continue
+		}
+		for _, bad := range forbiddenWorkload {
+			if bad == name || reaches(defaultRules.Components, name, bad) {
+				t.Errorf("workload-allowed component %q reaches forbidden component %q", name, bad)
+			}
+		}
+		for target := range defaultRules.Components {
+			if strings.HasPrefix(target, "storage/") && reaches(defaultRules.Components, name, target) {
+				t.Errorf("workload-allowed component %q reaches forbidden storage component %q", name, target)
+			}
+		}
+	}
 }
 
 func reaches(components map[string]Component, start, goal string) bool {
@@ -483,6 +507,43 @@ func TestCheckKeepsTheHarnessHistoryAndModelIndependent(t *testing.T) {
 			},
 		},
 		{
+			ImportPath: module + "/test/harness/workload",
+			Imports: []string{
+				prefix + "opt",
+				prefix + "fencetoken",
+				prefix + "format/ids",
+				prefix + "format/shardmap",
+				prefix + "gen/defs/reasons",
+				prefix + "queryprocessor/catalog",
+				prefix + "queryprocessor/access",
+				prefix + "queryprocessor/sql/syntax",
+				prefix + "queryprocessor/types",
+				prefix + "queryprocessor/types/decimal",
+				prefix + "queryprocessor/types/timeval",
+				prefix + "testkit/leakcheck",
+				module + "/test/harness/history",
+				module + "/test/harness/sqlmodel",
+				prefix + "server",
+				prefix + "server/boot",
+				prefix + "node",
+				prefix + "delivery",
+				prefix + "outbox",
+				prefix + "adjudicator",
+				prefix + "storage/kv",
+				prefix + "storage/statemachine",
+				prefix + "queryprocessor",
+				prefix + "queryprocessor/sql/bind",
+				prefix + "queryprocessor/sql/plan",
+				prefix + "queryprocessor/sql/exec",
+				prefix + "queryprocessor/sql/sysview",
+				prefix + "queryprocessor/ddl",
+				prefix + "testkit/backgroundtest",
+				module + "/test/harness",
+				module + "/test/harness/check",
+				module + "/test/harness/check/sub",
+			},
+		},
+		{
 			ImportPath: module + "/test/harness/sqlmodel/deeper",
 			Imports:    []string{prefix + "queryprocessor"},
 		},
@@ -500,6 +561,24 @@ func TestCheckKeepsTheHarnessHistoryAndModelIndependent(t *testing.T) {
 		"test/harness/sqlmodel imports internal/node; " + sqlmodelPolicy,
 		"test/harness/sqlmodel imports internal/server; " + sqlmodelPolicy,
 		"test/harness/sqlmodel imports test/harness; " + sqlmodelModulePolicy,
+		"test/harness/workload imports internal/server; " + workloadPolicy,
+		"test/harness/workload imports internal/server/boot; " + workloadPolicy,
+		"test/harness/workload imports internal/node; " + workloadPolicy,
+		"test/harness/workload imports internal/delivery; " + workloadPolicy,
+		"test/harness/workload imports internal/outbox; " + workloadPolicy,
+		"test/harness/workload imports internal/adjudicator; " + workloadPolicy,
+		"test/harness/workload imports internal/storage/kv; " + workloadPolicy,
+		"test/harness/workload imports internal/storage/statemachine; " + workloadPolicy,
+		"test/harness/workload imports internal/queryprocessor; " + workloadPolicy,
+		"test/harness/workload imports internal/queryprocessor/sql/bind; " + workloadPolicy,
+		"test/harness/workload imports internal/queryprocessor/sql/plan; " + workloadPolicy,
+		"test/harness/workload imports internal/queryprocessor/sql/exec; " + workloadPolicy,
+		"test/harness/workload imports internal/queryprocessor/sql/sysview; " + workloadPolicy,
+		"test/harness/workload imports internal/queryprocessor/ddl; " + workloadPolicy,
+		"test/harness/workload imports internal/testkit/backgroundtest; " + workloadPolicy,
+		"test/harness/workload imports test/harness; " + workloadModulePolicy,
+		"test/harness/workload imports test/harness/check; " + workloadModulePolicy,
+		"test/harness/workload imports test/harness/check/sub; " + workloadModulePolicy,
 		"test/harness/sqlmodel/deeper imports internal/queryprocessor; " + sqlmodelPolicy,
 	}
 	if got := check(defaultRules, pkgs); !slices.Equal(got, want) {

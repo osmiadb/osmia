@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
 // updateCheckFixtures writes the fixtures of the tests of the checks
@@ -24,7 +25,7 @@ var updateCheckFixtures = flag.Bool("update-check-fixtures", false, "write the f
 // its commits, and the shards of the commits.
 type checkFixture struct {
 	name string
-	reqs []txOp
+	reqs []workload.TxOp
 	want []history.Outcome
 }
 
@@ -39,33 +40,33 @@ type scriptFixture struct {
 // sharedLinearizeRequests returns the requests of the script of the
 // linearization of SHARED reads across an unrelated change of Meta: the
 // setup, G0, G1, M2 on an unrelated table, and D1, which reads sh_cfg.
-func sharedLinearizeRequests() []txOp {
+func sharedLinearizeRequests() []workload.TxOp {
 	i, s := history.Int64Value, history.StringValue
 	step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
-	return []txOp{
-		{method: history.MethodExecuteTx, key: ddlMarkerKey(1), steps: []history.Step{
-			{SQL: createTenantType},
-			{SQL: createMarkerTable},
-			{SQL: createTenantMarkerTable},
+	return []workload.TxOp{
+		{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(1), Steps: []history.Step{
+			{SQL: workload.CreateTenantType},
+			{SQL: workload.CreateMarkerTable},
+			{SQL: workload.CreateTenantMarkerTable},
 			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, tag STRING, PRIMARY KEY (k)) SHARED"},
 			{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
 			{SQL: "CREATE TABLE alta (k INT64, w STRING, PRIMARY KEY (k))"},
 		}},
-		{method: history.MethodExecuteTx, minLatestCatalog: true, steps: []history.Step{
+		{Method: history.MethodExecuteTx, MinLatestCatalog: true, Steps: []history.Step{
 			step("INSERT INTO sh_cfg (k, v, tag) VALUES ($p1, $p2, $p3)", i(1), i(20), s("init")),
-			check.MarkerStep(2),
+			workload.MarkerStep(2),
 		}},
-		{method: history.MethodExecuteTx, minLatestCatalog: true, steps: []history.Step{
+		{Method: history.MethodExecuteTx, MinLatestCatalog: true, Steps: []history.Step{
 			step("UPDATE sh_cfg SET v = v + 1, tag = $p1 WHERE k = $p2", s("t4"), i(1)),
-			check.MarkerStep(3),
+			workload.MarkerStep(3),
 		}},
-		{method: history.MethodExecuteTx, key: ddlMarkerKey(4), steps: []history.Step{
+		{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(4), Steps: []history.Step{
 			{SQL: "ALTER TABLE alta ADD COLUMN dk3 Nullable(INT64)"},
 		}},
-		{method: history.MethodTransaction, tenant: "tenant-1", minLatestCatalog: true, steps: []history.Step{
+		{Method: history.MethodTransaction, Tenant: "tenant-1", MinLatestCatalog: true, Steps: []history.Step{
 			step("SELECT k, v, tag FROM sh_cfg WHERE k = $p1", i(1)),
 			step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(100), i(20)),
-			check.MarkerStepIn("tenant-1", 5),
+			workload.MarkerStepIn("tenant-1", 5),
 		}},
 	}
 }
@@ -77,28 +78,28 @@ func sharedLinearizeRequests() []txOp {
 // reads sh_cfg (sharedReader). The tests reorder the commits so that the
 // readers commit after M2 and G1, in their order, with the names of their
 // snapshot and the state of sh_cfg that G0 wrote.
-func sharedRenameRequests(rename string, tables []string, prelude []txOp, readers ...txOp) []txOp {
+func sharedRenameRequests(rename string, tables []string, prelude []workload.TxOp, readers ...workload.TxOp) []workload.TxOp {
 	i, s := history.Int64Value, history.StringValue
 	step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
 	setup := []history.Step{
-		{SQL: createTenantType},
-		{SQL: createMarkerTable},
-		{SQL: createTenantMarkerTable},
+		{SQL: workload.CreateTenantType},
+		{SQL: workload.CreateMarkerTable},
+		{SQL: workload.CreateTenantMarkerTable},
 		{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, tag STRING, PRIMARY KEY (k)) SHARED"},
 		{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
 	}
 	for _, sql := range tables {
 		setup = append(setup, history.Step{SQL: sql})
 	}
-	out := append([]txOp{{method: history.MethodExecuteTx, key: ddlMarkerKey(1), steps: setup}}, prelude...)
+	out := append([]workload.TxOp{{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(1), Steps: setup}}, prelude...)
 	out = append(out, sharedLinearizeRequests()[1])
 	out = append(out, readers...)
 	return append(out,
-		txOp{method: history.MethodExecuteTx, minLatestCatalog: true, steps: []history.Step{
+		workload.TxOp{Method: history.MethodExecuteTx, MinLatestCatalog: true, Steps: []history.Step{
 			step("UPDATE sh_cfg SET v = v + 1, tag = $p1 WHERE k = $p2", s("t4"), i(1)),
-			check.MarkerStep(3),
+			workload.MarkerStep(3),
 		}},
-		txOp{method: history.MethodExecuteTx, key: ddlMarkerKey(4), steps: []history.Step{
+		workload.TxOp{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(4), Steps: []history.Step{
 			{SQL: rename},
 		}},
 	)
@@ -106,15 +107,15 @@ func sharedRenameRequests(rename string, tables []string, prelude []txOp, reader
 
 // sharedReader returns a Transaction of tenant-1 that runs steps, and then
 // inserts the marker m.
-func sharedReader(m int64, steps ...history.Step) txOp {
-	return txOp{method: history.MethodTransaction, tenant: "tenant-1", minLatestCatalog: true, steps: append(steps, check.MarkerStepIn("tenant-1", m))}
+func sharedReader(m int64, steps ...history.Step) workload.TxOp {
+	return workload.TxOp{Method: history.MethodTransaction, Tenant: "tenant-1", MinLatestCatalog: true, Steps: append(steps, workload.MarkerStepIn("tenant-1", m))}
 }
 
 // sharedRenameFixture is a script of sharedRenameRequests, with the name of
 // its fixture and the number of its readers.
 type sharedRenameFixture struct {
 	fixture string
-	reqs    []txOp
+	reqs    []workload.TxOp
 	readers int
 }
 
@@ -135,9 +136,9 @@ func sharedRenames() []sharedRenameFixture {
 	item := []string{"CREATE TABLE tn_item (g h_tenant, k INT64, cfg Nullable(INT64), PRIMARY KEY (k), LINK c (cfg) TO sh_cfg) TENANT KEY (g)"}
 	renameTable := "ALTER TABLE sh_cfg RENAME TO sh_cfg2"
 	renameColumn := "ALTER TABLE sh_cfg RENAME COLUMN v TO v2"
-	itemRow := []txOp{{method: history.MethodExecuteTx, tenant: "tenant-1", minLatestCatalog: true, steps: []history.Step{
+	itemRow := []workload.TxOp{{Method: history.MethodExecuteTx, Tenant: "tenant-1", MinLatestCatalog: true, Steps: []history.Step{
 		step("INSERT INTO tn_item (k, cfg) VALUES ($p1, $p2)", i(1), i(1)),
-		check.MarkerStepIn("tenant-1", 7),
+		workload.MarkerStepIn("tenant-1", 7),
 	}}}
 	return []sharedRenameFixture{
 		{"shared_rename_column", sharedRenameRequests("ALTER TABLE tn_sh_out RENAME COLUMN seen_v TO seen_w", nil, nil, d1), 1},
@@ -159,7 +160,7 @@ func sharedRenames() []sharedRenameFixture {
 // TENANT_FENCED, a batch and a Query with it, UNFENCE TENANT FORCE without
 // it, a Query with it, which fails with TENANT_FENCED, a batch without it,
 // and a read of system.auto_increments of the tenant.
-func fenceRequests() []txOp {
+func fenceRequests() []workload.TxOp {
 	i, s := history.Int64Value, history.StringValue
 	step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
 	tok, err := newFenceToken(rand.New(rand.NewPCG(1, 2)))
@@ -167,27 +168,27 @@ func fenceRequests() []txOp {
 		panic(err)
 	}
 	tn := fenceTenant
-	insert := step("INSERT INTO "+check.ApTable+" (n, w) VALUES ($p1, $p2)", i(startAmount), s("w"))
-	read := step("SELECT id, n FROM " + check.ApTable + " ORDER BY id")
-	return []txOp{
-		{method: history.MethodExecuteTx, key: ddlMarkerKey(1), steps: []history.Step{
-			{SQL: createTenantType},
-			{SQL: createMarkerTable},
-			{SQL: createTenantMarkerTable},
-			{SQL: "CREATE TABLE " + check.ApTable + " (g h_tenant, id INT64 AUTO_INCREMENT, n INT64, w STRING, PRIMARY KEY (id)) TENANT KEY (g)"},
+	insert := step("INSERT INTO "+workload.ApTable+" (n, w) VALUES ($p1, $p2)", i(workload.StartAmount), s("w"))
+	read := step("SELECT id, n FROM " + workload.ApTable + " ORDER BY id")
+	return []workload.TxOp{
+		{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(1), Steps: []history.Step{
+			{SQL: workload.CreateTenantType},
+			{SQL: workload.CreateMarkerTable},
+			{SQL: workload.CreateTenantMarkerTable},
+			{SQL: "CREATE TABLE " + workload.ApTable + " (g h_tenant, id INT64 AUTO_INCREMENT, n INT64, w STRING, PRIMARY KEY (id)) TENANT KEY (g)"},
 		}},
-		{method: history.MethodExecuteTx, tenant: tn, minLatestCatalog: true, steps: []history.Step{insert, check.MarkerStepIn(tn, 2)}},
-		{method: history.MethodExecuteTx, tenant: tn, fenceToken: tok, steps: []history.Step{
-			{SQL: "FENCE TENANT"}, step("SET AUTO_INCREMENT ON "+check.ApTable+" (id) = $p1", i(100)), insert, check.MarkerStepIn(tn, 3),
+		{Method: history.MethodExecuteTx, Tenant: tn, MinLatestCatalog: true, Steps: []history.Step{insert, workload.MarkerStepIn(tn, 2)}},
+		{Method: history.MethodExecuteTx, Tenant: tn, FenceToken: tok, Steps: []history.Step{
+			{SQL: "FENCE TENANT"}, step("SET AUTO_INCREMENT ON "+workload.ApTable+" (id) = $p1", i(100)), insert, workload.MarkerStepIn(tn, 3),
 		}},
-		{method: history.MethodExecuteTx, tenant: tn, steps: []history.Step{insert, check.MarkerStepIn(tn, 4)}},
-		{method: history.MethodQuery, tenant: tn, steps: []history.Step{read}},
-		{method: history.MethodExecuteTx, tenant: tn, fenceToken: tok, steps: []history.Step{insert, check.MarkerStepIn(tn, 5)}},
-		{method: history.MethodQuery, tenant: tn, fenceToken: tok, steps: []history.Step{read}},
-		{method: history.MethodExecuteTx, tenant: tn, steps: []history.Step{{SQL: "UNFENCE TENANT FORCE"}}},
-		{method: history.MethodQuery, tenant: tn, fenceToken: tok, steps: []history.Step{read}},
-		{method: history.MethodExecuteTx, tenant: tn, steps: []history.Step{insert, check.MarkerStepIn(tn, 6)}},
-		{method: history.MethodQuery, tenant: tn, steps: []history.Step{step(check.AutoIncrementsSQL)}},
+		{Method: history.MethodExecuteTx, Tenant: tn, Steps: []history.Step{insert, workload.MarkerStepIn(tn, 4)}},
+		{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{read}},
+		{Method: history.MethodExecuteTx, Tenant: tn, FenceToken: tok, Steps: []history.Step{insert, workload.MarkerStepIn(tn, 5)}},
+		{Method: history.MethodQuery, Tenant: tn, FenceToken: tok, Steps: []history.Step{read}},
+		{Method: history.MethodExecuteTx, Tenant: tn, Steps: []history.Step{{SQL: "UNFENCE TENANT FORCE"}}},
+		{Method: history.MethodQuery, Tenant: tn, FenceToken: tok, Steps: []history.Step{read}},
+		{Method: history.MethodExecuteTx, Tenant: tn, Steps: []history.Step{insert, workload.MarkerStepIn(tn, 6)}},
+		{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{step(workload.AutoIncrementsSQL)}},
 	}
 }
 
@@ -201,53 +202,53 @@ func checkFixtures() []checkFixture {
 	five := []history.Outcome{history.OK, history.OK, history.OK, history.OK, history.OK}
 	fixtures := []checkFixture{
 		{name: "shared_linearize_meta_ddl", reqs: reqs, want: five},
-		{name: "shared_linearize_insert_select", reqs: []txOp{
+		{name: "shared_linearize_insert_select", reqs: []workload.TxOp{
 			reqs[0],
 			reqs[1],
-			{method: history.MethodExecuteTx, tenant: "tenant-1", minLatestCatalog: true, steps: []history.Step{
+			{Method: history.MethodExecuteTx, Tenant: "tenant-1", MinLatestCatalog: true, Steps: []history.Step{
 				step("INSERT INTO tn_sh_out (k, seen_v) SELECT $p1, v FROM sh_cfg WHERE k = $p2", i(100), i(1)),
-				check.MarkerStepIn("tenant-1", 5),
+				workload.MarkerStepIn("tenant-1", 5),
 			}},
 			reqs[2],
 			reqs[3],
 		}, want: five},
-		{name: "shared_linearize_touch", reqs: []txOp{
+		{name: "shared_linearize_touch", reqs: []workload.TxOp{
 			reqs[0],
 			reqs[1],
 			reqs[2],
-			{method: history.MethodExecuteTx, key: ddlMarkerKey(4), steps: []history.Step{
+			{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(4), Steps: []history.Step{
 				{SQL: "ALTER TABLE sh_cfg ADD COLUMN extra Nullable(INT64)"},
 			}},
 			reqs[4],
 		}, want: five},
-		{name: "shared_linearize_nominal_type", reqs: []txOp{
-			{method: history.MethodExecuteTx, key: ddlMarkerKey(1), steps: []history.Step{
-				{SQL: createTenantType},
-				{SQL: createMarkerTable},
-				{SQL: createTenantMarkerTable},
+		{name: "shared_linearize_nominal_type", reqs: []workload.TxOp{
+			{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(1), Steps: []history.Step{
+				{SQL: workload.CreateTenantType},
+				{SQL: workload.CreateMarkerTable},
+				{SQL: workload.CreateTenantMarkerTable},
 				{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, tag STRING, PRIMARY KEY (k)) SHARED"},
 				{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
 			}},
-			{method: history.MethodExecuteTx, minLatestCatalog: true, steps: []history.Step{
+			{Method: history.MethodExecuteTx, MinLatestCatalog: true, Steps: []history.Step{
 				step("INSERT INTO sh_cfg (k, v, tag) VALUES ($p1, $p2, $p3)", i(1), i(20), s("init")),
-				check.MarkerStep(2),
+				workload.MarkerStep(2),
 			}},
-			{method: history.MethodExecuteTx, minLatestCatalog: true, steps: []history.Step{
+			{Method: history.MethodExecuteTx, MinLatestCatalog: true, Steps: []history.Step{
 				step("UPDATE sh_cfg SET v = v + 1, tag = $p1 WHERE k = $p2", s("t4"), i(1)),
-				check.MarkerStep(3),
+				workload.MarkerStep(3),
 			}},
-			{method: history.MethodExecuteTx, key: ddlMarkerKey(4), steps: []history.Step{
+			{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(4), Steps: []history.Step{
 				{SQL: "CREATE TYPE nom_v AS INT64"},
 			}},
-			{method: history.MethodExecuteTx, key: ddlMarkerKey(5), steps: []history.Step{
+			{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(5), Steps: []history.Step{
 				{SQL: "DROP TYPE nom_v"},
 			}},
 		}, want: five},
 		{name: "fence_tenant", reqs: fenceRequests(), want: []history.Outcome{
 			history.OK, history.OK, history.OK, history.Fail, history.Fail, history.OK, history.OK, history.OK, history.Fail, history.OK, history.OK,
 		}},
-		{name: "cross_tenant_setup", reqs: []txOp{
-			{method: history.MethodExecuteTx, steps: []history.Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: check.CreateData("tn0", false)}}, key: ddlMarkerKey(1)},
+		{name: "cross_tenant_setup", reqs: []workload.TxOp{
+			{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: workload.CreateTenantType}, {SQL: workload.CreateMarkerTable}, {SQL: workload.CreateTenantMarkerTable}, {SQL: workload.CreateData("tn0", false)}}, Key: workload.DDLMarkerKey(1)},
 		}, want: []history.Outcome{history.OK}},
 	}
 	for _, r := range sharedRenames() {
@@ -282,7 +283,7 @@ func TestCheckScriptFixtures(t *testing.T) {
 					t.Fatalf("the fixture has %d operations, and the script %d requests", len(ops), len(f.reqs))
 				}
 				for k, op := range ops {
-					if !slices.EqualFunc(op.Request.Steps, f.reqs[k].steps, func(a, b history.Step) bool {
+					if !slices.EqualFunc(op.Request.Steps(), f.reqs[k].Steps, func(a, b history.Step) bool {
 						return a.SQL == b.SQL && history.RowText(a.Params) == history.RowText(b.Params)
 					}) || op.Outcome != f.want[k] {
 						t.Fatalf("operation %d of the fixture is not request %d of the script: run the test with -update-check-fixtures", k, k)
@@ -307,7 +308,7 @@ func TestCheckScriptFixtures(t *testing.T) {
 
 // runFixtureScript runs the requests reqs on a server, and returns the
 // history, the commits, and the shards of the commits.
-func runFixtureScript(t *testing.T, reqs []txOp, want []history.Outcome) ([]history.Event, []history.Commit, map[logentry.LSN]ids.ShardID) {
+func runFixtureScript(t *testing.T, reqs []workload.TxOp, want []history.Outcome) ([]history.Event, []history.Commit, map[logentry.LSN]ids.ShardID) {
 	t.Helper()
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
@@ -385,12 +386,12 @@ func TestSharedLinearizeSchedulesPassTheSerialRun(t *testing.T) {
 	})
 	t.Run("unrelated_meta_ddl_finished_before_tx_while_shard0_concurrent", func(t *testing.T) {
 		reqs := sharedLinearizeRequests()
-		isReqs := []txOp{
+		isReqs := []workload.TxOp{
 			reqs[0],
 			reqs[1],
-			{method: history.MethodExecuteTx, tenant: "tenant-1", minLatestCatalog: true, steps: []history.Step{
+			{Method: history.MethodExecuteTx, Tenant: "tenant-1", MinLatestCatalog: true, Steps: []history.Step{
 				step("INSERT INTO tn_sh_out (k, seen_v) SELECT $p1, v FROM sh_cfg WHERE k = $p2", i(100), i(1)),
-				check.MarkerStepIn("tenant-1", 5),
+				workload.MarkerStepIn("tenant-1", 5),
 			}},
 			reqs[2],
 			reqs[3],

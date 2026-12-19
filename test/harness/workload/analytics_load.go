@@ -1,4 +1,4 @@
-package harness
+package workload
 
 import (
 	"fmt"
@@ -7,7 +7,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
@@ -41,23 +40,23 @@ import (
 // The tables of the load of the analytic queries but those of each tenant
 // type (anOrg, anEv).
 const (
-	anPlan = "an_plan"
-	anGlob = "an_g"
+	AnPlan = "an_plan"
+	AnGlob = "an_g"
 )
 
 // anTypes are the tenant types of the tables of the analytic queries:
 // STRING, INT64, UINT64, and UUID.
-var anTypes = []string{"h_org", "h_acct", "h_member", "h_dev"}
+var AnTypes = []string{"h_org", "h_acct", "h_member", "h_dev"}
 
 // anOrg returns the table of the rows of the tenants of the tenant type tt,
 // and anEv the table of their events.
-func anOrg(tt string) string { return "an_org_" + strings.TrimPrefix(tt, "h_") }
-func anEv(tt string) string  { return "an_ev_" + strings.TrimPrefix(tt, "h_") }
+func AnOrg(tt string) string { return "an_org_" + strings.TrimPrefix(tt, "h_") }
+func AnEv(tt string) string  { return "an_ev_" + strings.TrimPrefix(tt, "h_") }
 
 // anTenants are the tenants of the load of the analytic queries: the
 // tenants of ktTenants of the types of anTypes. anDangling has no row in
 // the table of its tenant type.
-var anTenants = slices.DeleteFunc(slices.Clone(ktTenants), func(tn string) bool { return !slices.Contains(anTypes, check.RefTypeName(tn)) })
+var anTenants = slices.DeleteFunc(slices.Clone(ktTenants), func(tn string) bool { return !slices.Contains(AnTypes, RefTypeName(tn)) })
 
 const anDangling = "h_acct/-9"
 
@@ -81,93 +80,93 @@ var anPlanColumns = []struct{ off, col string }{
 }
 
 // anEventColumns are the columns of the events, in the order of anRow.
-const anEventColumns = "id, at, day, n, u, d, f, s, o, w"
+const AnEventColumns = "id, at, day, n, u, d, f, s, o, w"
 
 // analyticsCreateSteps returns the statements that create the tables of
 // the load of the analytic queries. The tenant types come before them.
-func analyticsCreateSteps() []history.Step {
+func AnalyticsCreateSteps() []history.Step {
 	steps := []history.Step{
-		{SQL: "CREATE TABLE " + anPlan + " (id INT64, active BOOL, off_i Nullable(INT64), off_u Nullable(UINT64), off_d Nullable(DECIMAL(38, 2)), off_f Nullable(FLOAT64), keep Nullable(INTERVAL), w STRING, PRIMARY KEY (id)) SHARED"},
-		{SQL: "CREATE TABLE " + anGlob + " (id INT64, at TIMESTAMP, day DATE, n INT64, u UINT64, d DECIMAL(38, 2), f FLOAT64, s STRING, o Nullable(INT64), w STRING, PRIMARY KEY (id), INDEX (at))"},
+		{SQL: "CREATE TABLE " + AnPlan + " (id INT64, active BOOL, off_i Nullable(INT64), off_u Nullable(UINT64), off_d Nullable(DECIMAL(38, 2)), off_f Nullable(FLOAT64), keep Nullable(INTERVAL), w STRING, PRIMARY KEY (id)) SHARED"},
+		{SQL: "CREATE TABLE " + AnGlob + " (id INT64, at TIMESTAMP, day DATE, n INT64, u UINT64, d DECIMAL(38, 2), f FLOAT64, s STRING, o Nullable(INT64), w STRING, PRIMARY KEY (id), INDEX (at))"},
 	}
-	for _, tt := range anTypes {
+	for _, tt := range AnTypes {
 		steps = append(steps,
-			history.Step{SQL: "CREATE TABLE " + anOrg(tt) + " (tn " + tt + ", plan_id Nullable(INT64), w STRING, PRIMARY KEY (tn), LINK plan (plan_id) TO " + anPlan + ") TENANT KEY (tn)"},
-			history.Step{SQL: "CREATE TABLE " + anEv(tt) + " (tn " + tt + ", id INT64, at TIMESTAMP, day DATE, n INT64, u UINT64, d DECIMAL(38, 2), f FLOAT64, s STRING, o Nullable(INT64), w STRING, PRIMARY KEY (id), INDEX (at), INDEX (day), INDEX (n), INDEX (u), INDEX (d), INDEX (f), LINK org (tn) TO " + anOrg(tt) + ") TENANT KEY (tn)"})
+			history.Step{SQL: "CREATE TABLE " + AnOrg(tt) + " (tn " + tt + ", plan_id Nullable(INT64), w STRING, PRIMARY KEY (tn), LINK plan (plan_id) TO " + AnPlan + ") TENANT KEY (tn)"},
+			history.Step{SQL: "CREATE TABLE " + AnEv(tt) + " (tn " + tt + ", id INT64, at TIMESTAMP, day DATE, n INT64, u UINT64, d DECIMAL(38, 2), f FLOAT64, s STRING, o Nullable(INT64), w STRING, PRIMARY KEY (id), INDEX (at), INDEX (day), INDEX (n), INDEX (u), INDEX (d), INDEX (f), LINK org (tn) TO " + AnOrg(tt) + ") TENANT KEY (tn)"})
 	}
 	return steps
 }
 
 // analyticsSharedSetup returns the statements of the setup batch without a
 // tenant that insert the plans and the first events of an_g.
-func (p *planner) analyticsSharedSetup(rng *rand.Rand) []history.Step {
+func (p *Planner) AnalyticsSharedSetup(rng *rand.Rand) []history.Step {
 	rows := make([]string, len(anPlans))
 	for i, pl := range anPlans {
 		rows[i] = "(" + strings.Join(pl, ", ") + ", $p1)"
 	}
-	w := p.writer()
+	w := p.Writer()
 	return []history.Step{
-		{SQL: "INSERT INTO " + anPlan + " (id, active, off_i, off_u, off_d, off_f, keep, w) VALUES " + strings.Join(rows, ", "), Params: []history.Value{w}},
-		p.anInsert(rng, anGlob, 0, 8),
+		{SQL: "INSERT INTO " + AnPlan + " (id, active, off_i, off_u, off_d, off_f, keep, w) VALUES " + strings.Join(rows, ", "), Params: []history.Value{w}},
+		p.anInsert(rng, AnGlob, 0, 8),
 	}
 }
 
 // analyticsTenantSetup returns the setup batches of the tenants of
 // anTenants: the row of each tenant but anDangling, with a plan, and its
 // first events.
-func (p *planner) analyticsTenantSetup(rng *rand.Rand) []txOp {
-	var ops []txOp
+func (p *Planner) AnalyticsTenantSetup(rng *rand.Rand) []TxOp {
+	var ops []TxOp
 	for i, tn := range anTenants {
-		tt := check.RefTypeName(tn)
+		tt := RefTypeName(tn)
 		var steps []history.Step
 		if tn != anDangling {
-			steps = append(steps, history.Step{SQL: "INSERT INTO " + anOrg(tt) + " (plan_id, w) VALUES ($p1, $p2)", Params: []history.Value{history.Int64Value(int64(1 + i%len(anPlans))), p.writer()}})
+			steps = append(steps, history.Step{SQL: "INSERT INTO " + AnOrg(tt) + " (plan_id, w) VALUES ($p1, $p2)", Params: []history.Value{history.Int64Value(int64(1 + i%len(anPlans))), p.Writer()}})
 		}
-		steps = append(steps, p.anInsert(rng, anEv(tt), 0, 8))
-		ops = append(ops, txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), minLatestCatalog: true})
+		steps = append(steps, p.anInsert(rng, AnEv(tt), 0, 8))
+		ops = append(ops, TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, steps), MinLatestCatalog: true})
 	}
 	return ops
 }
 
 // analyticsOp returns the requests of one step of a worker of the load of
 // the analytic queries.
-func (p *planner) analyticsOp(rng *rand.Rand) []txOp {
+func (p *Planner) AnalyticsOp(rng *rand.Rand) []TxOp {
 	tn := anTenants[rng.IntN(len(anTenants))]
-	tt := check.RefTypeName(tn)
+	tt := RefTypeName(tn)
 	switch k := rng.IntN(100); {
 	case k < 15:
-		return []txOp{{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, p.anWrites(rng, tn))}}
+		return []TxOp{{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, p.anWrites(rng, tn))}}
 	case k < 20:
-		return []txOp{{method: history.MethodExecuteTx, steps: p.marked(p.anSharedWrites(rng))}}
+		return []TxOp{{Method: history.MethodExecuteTx, Steps: p.Marked(p.anSharedWrites(rng))}}
 	case k < 40:
-		return []txOp{{method: history.MethodQuery, tenant: tn, steps: []history.Step{p.anFill(rng, anEv(tt), "")}}}
+		return []TxOp{{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{p.anFill(rng, AnEv(tt), "")}}}
 	case k < 50:
-		return []txOp{{method: history.MethodQuery, steps: []history.Step{p.anFill(rng, anGlob, "")}}}
+		return []TxOp{{Method: history.MethodQuery, Steps: []history.Step{p.anFill(rng, AnGlob, "")}}}
 	case k < 58:
-		return []txOp{{method: history.MethodQuery, steps: []history.Step{p.anFill(rng, anEv(tt), "CROSS TENANT ")}}}
+		return []TxOp{{Method: history.MethodQuery, Steps: []history.Step{p.anFill(rng, AnEv(tt), "CROSS TENANT ")}}}
 	case k < 68:
-		return []txOp{{method: history.MethodQuery, tenant: tn, steps: []history.Step{p.anSketches(rng, anEv(tt), "")}}}
+		return []TxOp{{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{p.anSketches(rng, AnEv(tt), "")}}}
 	case k < 76:
-		return []txOp{{method: history.MethodQuery, steps: []history.Step{p.anSketches(rng, anEv(tt), "CROSS TENANT ")}}}
+		return []TxOp{{Method: history.MethodQuery, Steps: []history.Step{p.anSketches(rng, AnEv(tt), "CROSS TENANT ")}}}
 	case k < 80:
-		return []txOp{{method: history.MethodQuery, steps: []history.Step{p.anSketches(rng, anGlob, "")}}}
+		return []TxOp{{Method: history.MethodQuery, Steps: []history.Step{p.anSketches(rng, AnGlob, "")}}}
 	case k < 92:
-		return []txOp{p.anFoldPair(rng, tn)}
+		return []TxOp{p.anFoldPair(rng, tn)}
 	}
-	return []txOp{p.anRefused(rng, tn)}
+	return []TxOp{p.anRefused(rng, tn)}
 }
 
 // anWrites returns the statements of a batch with the tenant tn: inserts
 // and deletes of its events, and a change of its plan.
-func (p *planner) anWrites(rng *rand.Rand, tn string) []history.Step {
-	tt := check.RefTypeName(tn)
-	steps := []history.Step{p.anInsert(rng, anEv(tt), p.markers+1, 1+rng.IntN(4))}
+func (p *Planner) anWrites(rng *rand.Rand, tn string) []history.Step {
+	tt := RefTypeName(tn)
+	steps := []history.Step{p.anInsert(rng, AnEv(tt), p.Markers+1, 1+rng.IntN(4))}
 	switch rng.IntN(4) {
 	case 0:
-		steps = append(steps, history.Step{SQL: "DELETE FROM " + anEv(tt) + " WHERE id = $p1", Params: []history.Value{history.Int64Value(int64(rng.IntN(8)))}})
+		steps = append(steps, history.Step{SQL: "DELETE FROM " + AnEv(tt) + " WHERE id = $p1", Params: []history.Value{history.Int64Value(int64(rng.IntN(8)))}})
 	case 1:
 		if tn != anDangling {
-			steps = append(steps, history.Step{SQL: "UPDATE " + anOrg(tt) + " SET plan_id = $p1, w = $p2", Params: []history.Value{anPlanID(rng), p.writer()}})
+			steps = append(steps, history.Step{SQL: "UPDATE " + AnOrg(tt) + " SET plan_id = $p1, w = $p2", Params: []history.Value{anPlanID(rng), p.Writer()}})
 		}
 	}
 	return steps
@@ -179,15 +178,15 @@ func (p *planner) anWrites(rng *rand.Rand, tn string) []history.Step {
 // 1 or plan 2, and the plans that overflow do not change, so that only a
 // change of an event or of the plan of a tenant, in the shard of the
 // tenant, makes a read of the events overflow or stop to overflow.
-func (p *planner) anSharedWrites(rng *rand.Rand) []history.Step {
+func (p *Planner) anSharedWrites(rng *rand.Rand) []history.Step {
 	if rng.IntN(2) == 0 {
-		return []history.Step{p.anInsert(rng, anGlob, p.markers+1, 1+rng.IntN(4))}
+		return []history.Step{p.anInsert(rng, AnGlob, p.Markers+1, 1+rng.IntN(4))}
 	}
 	off := history.Int64Value(int64(rng.IntN(41) - 20))
 	if rng.IntN(4) == 0 {
 		off = history.NullValue()
 	}
-	return []history.Step{{SQL: "UPDATE " + anPlan + " SET off_i = $p1, w = $p2 WHERE id = $p3", Params: []history.Value{off, p.writer(), history.Int64Value(int64(1 + rng.IntN(2)))}}}
+	return []history.Step{{SQL: "UPDATE " + AnPlan + " SET off_i = $p1, w = $p2 WHERE id = $p3", Params: []history.Value{off, p.Writer(), history.Int64Value(int64(1 + rng.IntN(2)))}}}
 }
 
 // anPlanID returns a plan of an_plan, or now and then NULL or a plan that
@@ -205,17 +204,17 @@ func anPlanID(rng *rand.Rand) history.Value {
 // anInsert returns an insert of n events into the table name, with the IDs
 // from 8 times m on, which no other insert of the load writes, as m is the
 // marker of its batch.
-func (p *planner) anInsert(rng *rand.Rand, name string, m int64, n int) history.Step {
+func (p *Planner) anInsert(rng *rand.Rand, name string, m int64, n int) history.Step {
 	var b strings.Builder
-	b.WriteString("INSERT INTO " + name + " (" + anEventColumns + ") VALUES ")
+	b.WriteString("INSERT INTO " + name + " (" + AnEventColumns + ") VALUES ")
 	var params []history.Value
-	w := p.writer()
+	w := p.Writer()
 	for i := range n {
 		if i > 0 {
 			b.WriteString(", ")
 		}
 		row := anRow(rng, 8*m+int64(i), w)
-		b.WriteString("(" + check.ParamMarks(len(params), len(row)) + ")")
+		b.WriteString("(" + ParamMarks(len(params), len(row)) + ")")
 		params = append(params, row...)
 	}
 	return history.Step{SQL: b.String(), Params: params}
@@ -248,7 +247,7 @@ func anRow(rng *rand.Rand, id int64, w history.Value) []history.Value {
 	win := anWindows[rng.IntN(len(anWindows))]
 	at := win[0] + rng.Int64N(win[1]-win[0])
 	ts := history.TimestampValue(at, int32(rng.IntN(4))*250_000_000)
-	day := anDay(at)
+	day := AnDay(at)
 	floats := []float64{0, 0.1, -2.5, 3, 1e-310, 123456.75, -0.001, 7e300, 1e308}
 	decs := []string{"0.00", "1.5", "1.50", "-2.25", "10", "0.01", "99.99"}
 	strs := []string{"a", "b", "c", "ab", "", "é"}
@@ -268,7 +267,7 @@ func anRow(rng *rand.Rand, id int64, w history.Value) []history.Value {
 }
 
 // anDay returns the DATE of the instant at, in Unix seconds, in UTC.
-func anDay(at int64) history.Value {
+func AnDay(at int64) history.Value {
 	d, ok := timeval.DateFromDays(sqlmodel.FloorDiv(at, 86400))
 	if !ok {
 		panic(fmt.Sprintf("harness: the load makes a DATE of the instant %d, outside the range of DATE", at))
@@ -281,7 +280,7 @@ const anMaxBuckets = 2000
 
 // anFill returns a query of the events of the table name with GROUP BY ...
 // FILL, CROSS TENANT when cross is "CROSS TENANT ".
-func (p *planner) anFill(rng *rand.Rand, name, cross string) history.Step {
+func (p *Planner) anFill(rng *rand.Rand, name, cross string) history.Step {
 	g := &queryGen{p: p, r: rng}
 	g.w(cross, "SELECT ")
 	var key string
@@ -297,7 +296,7 @@ func (p *planner) anFill(rng *rand.Rand, name, cross string) history.Step {
 		wd := widths[rng.IntN(len(widths))]
 		key = "time_bucket(INTERVAL '" + wd.text + "', e.at"
 		if rng.IntN(2) == 0 {
-			key += ", " + check.Mark(len(g.params))
+			key += ", " + Mark(len(g.params))
 			g.params = append(g.params, history.TimestampValue(win[0]+rng.Int64N(3600), int32(rng.IntN(1000))*1000))
 		}
 		key += ")"
@@ -311,7 +310,7 @@ func (p *planner) anFill(rng *rand.Rand, name, cross string) history.Step {
 		unit, spanMax = u.name, (anMaxBuckets-2)*u.size
 		zone = quote(anZones[rng.IntN(len(anZones))])
 		if rng.IntN(2) == 0 {
-			zone = check.Mark(len(g.params))
+			zone = Mark(len(g.params))
 			g.params = append(g.params, history.StringValue(anZones[rng.IntN(len(anZones))]))
 		}
 		key = "date_trunc('" + unit + "', e.at, " + zone + ")"
@@ -332,9 +331,9 @@ func (p *planner) anFill(rng *rand.Rand, name, cross string) history.Step {
 	at := len(g.params)
 	g.params = append(g.params, fromV, toV)
 	if rng.IntN(2) == 0 {
-		g.w(" WHERE e.at >= ", check.Mark(at), " AND e.at < ", check.Mark(at+1))
+		g.w(" WHERE e.at >= ", Mark(at), " AND e.at < ", Mark(at+1))
 	}
-	g.w(" GROUP BY b FILL FROM ", check.Mark(at), " TO ", check.Mark(at+1))
+	g.w(" GROUP BY b FILL FROM ", Mark(at), " TO ", Mark(at+1))
 	if timeBucket {
 		g.w(" STEP '", unit, "'")
 	} else {
@@ -360,7 +359,7 @@ func (p *planner) anFill(rng *rand.Rand, name, cross string) history.Step {
 // sketch aggregates and FILTER, grouped by a small key or not grouped,
 // CROSS TENANT when cross is "CROSS TENANT ", which then can narrow the
 // tenants by a condition on the TENANT KEY column.
-func (p *planner) anSketches(rng *rand.Rand, name, cross string) history.Step {
+func (p *Planner) anSketches(rng *rand.Rand, name, cross string) history.Step {
 	g := &queryGen{p: p, r: rng}
 	grouped := rng.IntN(2) == 0
 	g.w(cross, "SELECT ")
@@ -377,7 +376,7 @@ func (p *planner) anSketches(rng *rand.Rand, name, cross string) history.Step {
 		tt := strings.TrimPrefix(name, "an_ev_")
 		var ids []history.Value
 		for _, tn := range anTenants {
-			if strings.TrimPrefix(check.RefTypeName(tn), "h_") == tt {
+			if strings.TrimPrefix(RefTypeName(tn), "h_") == tt {
 				v, err := tenantKeyValue(tn)
 				if err == nil {
 					ids = append(ids, v)
@@ -386,12 +385,12 @@ func (p *planner) anSketches(rng *rand.Rand, name, cross string) history.Step {
 		}
 		if len(ids) > 0 {
 			ops := []string{" = ", " <> ", " < ", " >= "}
-			conds = append(conds, "e.tn"+ops[rng.IntN(len(ops))]+check.Mark(len(g.params)))
+			conds = append(conds, "e.tn"+ops[rng.IntN(len(ops))]+Mark(len(g.params)))
 			g.params = append(g.params, ids[rng.IntN(len(ids))])
 		}
 	}
 	if rng.IntN(3) == 0 {
-		conds = append(conds, "e.n >= "+check.Mark(len(g.params)))
+		conds = append(conds, "e.n >= "+Mark(len(g.params)))
 		g.params = append(g.params, history.Int64Value(int64(rng.IntN(21)-10)))
 	}
 	if len(conds) > 0 {
@@ -410,7 +409,7 @@ func (p *planner) anSketches(rng *rand.Rand, name, cross string) history.Step {
 // the tenant ref tn, of the base type of its tenant type.
 func tenantKeyValue(tn string) (history.Value, error) {
 	_, id, _ := strings.Cut(tn, sqlmodel.TenantRefSep)
-	switch check.RefTypeName(tn) {
+	switch RefTypeName(tn) {
 	case "h_acct":
 		n, err := strconv.ParseInt(id, 10, 64)
 		return history.Int64Value(n), err
@@ -433,10 +432,10 @@ func tenantKeyValue(tn string) (history.Value, error) {
 // TRUE for some events and FALSE for others, and plan 3 and plan 4
 // overflow. The others test a value of the plan alone, which is constant
 // for each tenant.
-func (p *planner) anFoldPair(rng *rand.Rand, tn string) txOp {
-	tt := check.RefTypeName(tn)
+func (p *Planner) anFoldPair(rng *rand.Rand, tn string) TxOp {
+	tt := RefTypeName(tn)
 	sub := func(off string) string {
-		return "(SELECT x." + off + " FROM " + anPlan + " AS x WHERE x.id = e.org.plan_id)"
+		return "(SELECT x." + off + " FROM " + AnPlan + " AS x WHERE x.id = e.org.plan_id)"
 	}
 	col, folded, other := "n", "e.org.plan.active = TRUE", sub("active")+" = TRUE"
 	var params []history.Value
@@ -454,7 +453,7 @@ func (p *planner) anFoldPair(rng *rand.Rand, tn string) txOp {
 			"d":   history.DecimalValue(fmt.Sprintf("%d.%02d", rng.IntN(21)-10, rng.IntN(100))),
 			"f":   history.Float64Value(float64(rng.IntN(21) - 10)),
 			"at":  history.TimestampValue(anWindows[rng.IntN(len(anWindows))][0]+rng.Int64N(7*86400), 0),
-			"day": anDay(anWindows[rng.IntN(len(anWindows))][0] + rng.Int64N(7*86400)),
+			"day": AnDay(anWindows[rng.IntN(len(anWindows))][0] + rng.Int64N(7*86400)),
 		}
 		sign := " + "
 		if pc.col == "at" || pc.col == "day" || rng.IntN(2) == 0 {
@@ -466,23 +465,23 @@ func (p *planner) anFoldPair(rng *rand.Rand, tn string) txOp {
 		params = []history.Value{bounds[pc.col]}
 	}
 	read := func(cond string) history.Step {
-		return history.Step{SQL: check.FoldPairTag + "SELECT e.id, e." + col + " FROM " + anEv(tt) + " AS e WHERE " + cond, Params: params}
+		return history.Step{SQL: FoldPairTag + "SELECT e.id, e." + col + " FROM " + AnEv(tt) + " AS e WHERE " + cond, Params: params}
 	}
 	q := read(folded)
-	q.SQL = strings.TrimPrefix(q.SQL, check.FoldPairTag)
+	q.SQL = strings.TrimPrefix(q.SQL, FoldPairTag)
 	switch rng.IntN(6) {
 	case 0, 1:
 		q.SQL = "CROSS TENANT " + q.SQL
-		return txOp{method: history.MethodQuery, steps: []history.Step{q}}
+		return TxOp{Method: history.MethodQuery, Steps: []history.Step{q}}
 	case 2:
-		return txOp{method: history.MethodQuery, tenant: tn, steps: []history.Step{q}}
+		return TxOp{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{q}}
 	}
-	return txOp{method: history.MethodExecuteTx, tenant: tn, readOnly: true, steps: []history.Step{read(folded), read(other)}}
+	return TxOp{Method: history.MethodExecuteTx, Tenant: tn, ReadOnly: true, Steps: []history.Step{read(folded), read(other)}}
 }
 
 // anRefused returns a Query of anRefusals with the tenant tn.
-func (p *planner) anRefused(rng *rand.Rand, tn string) txOp {
-	ops := anRefusals(tn, anWindows[rng.IntN(len(anWindows))][0])
+func (p *Planner) anRefused(rng *rand.Rand, tn string) TxOp {
+	ops := AnRefusals(tn, anWindows[rng.IntN(len(anWindows))][0])
 	return ops[rng.IntN(len(ops))]
 }
 
@@ -491,20 +490,20 @@ func (p *planner) anRefused(rng *rand.Rand, tn string) txOp {
 // broken, which INVALID_REQUEST or INVALID_VALUE refuses, or
 // approx_percentile with a p outside 0 to 1, which VALUE_OUT_OF_RANGE
 // refuses.
-func anRefusals(tn string, from int64) []txOp {
-	ev := anEv(check.RefTypeName(tn))
+func AnRefusals(tn string, from int64) []TxOp {
+	ev := AnEv(RefTypeName(tn))
 	f, to := history.TimestampValue(from, 0), history.TimestampValue(from+86400, 0)
 	sel := "SELECT date_trunc('hour', e.at, 'UTC') AS b, count(*) AS c FROM " + ev + " AS e GROUP BY b FILL FROM $p1 TO $p2 "
 	tb := "SELECT time_bucket(INTERVAL '1 hour', e.at) AS b, count(*) AS c FROM " + ev + " AS e GROUP BY b FILL FROM $p1 TO $p2 "
-	query := func(sql string, params ...history.Value) txOp {
-		return txOp{method: history.MethodQuery, tenant: tn, steps: []history.Step{{SQL: sql, Params: params}}}
+	query := func(sql string, params ...history.Value) TxOp {
+		return TxOp{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{{SQL: sql, Params: params}}}
 	}
-	request := func(sql string, params ...history.Value) txOp {
+	request := func(sql string, params ...history.Value) TxOp {
 		op := query(sql, params...)
-		op.refusal = true
+		op.Refusal = true
 		return op
 	}
-	return []txOp{
+	return []TxOp{
 		request(sel+"STEP '1 day' TIME ZONE 'UTC'", f, to),
 		request(sel+"STEP '1 hour'", f, to),
 		request(sel+"STEP '1 hour' TIME ZONE 'Europe/London'", f, to),

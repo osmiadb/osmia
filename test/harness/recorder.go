@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
 
@@ -74,7 +75,7 @@ func (r *recorder) start(worker int, e logentry.Entry) (int, error) {
 	defer r.mu.Unlock()
 	op := r.ops
 	r.ops++
-	r.add(history.Event{Op: op, Worker: worker, Type: history.TypeInvoke, Entry: rec})
+	r.add(history.Event{Op: op, Worker: worker, Kind: history.InvokeEntryEvent{Entry: *rec}})
 	if r.sinkErr != nil {
 		return 0, r.sinkErr
 	}
@@ -83,12 +84,12 @@ func (r *recorder) start(worker int, e logentry.Entry) (int, error) {
 
 // request records the start of an operation of worker that sends req to a
 // server, and returns the number of the operation.
-func (r *recorder) request(worker int, req *history.Request) (int, error) {
+func (r *recorder) request(worker int, req history.Request) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	op := r.ops
 	r.ops++
-	r.add(history.Event{Op: op, Worker: worker, Type: history.TypeInvoke, Request: req})
+	r.add(history.Event{Op: op, Worker: worker, Kind: history.InvokeRequestEvent{Request: req}})
 	if r.sinkErr != nil {
 		return 0, r.sinkErr
 	}
@@ -100,30 +101,64 @@ func (r *recorder) request(worker int, req *history.Request) (int, error) {
 func (r *recorder) step(op, worker int, s history.Step) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.add(history.Event{Op: op, Worker: worker, Type: history.TypeStep, Step: &s})
+	r.add(history.Event{Op: op, Worker: worker, Kind: history.StepEvent{Step: s}})
 	return r.sinkErr
 }
 
 // answer records the end ev of the operation op of worker, which sent a
-// request: its outcome in Type, the response, the error with its code and
-// its reason, and how a Transaction ended.
-func (r *recorder) answer(op, worker int, ev history.Event) {
-	ev.Op, ev.Worker = op, worker
+// request.
+func (r *recorder) answer(op, worker int, end history.EndRequestEvent) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.add(ev)
+	r.add(history.Event{Op: op, Worker: worker, Kind: end})
 }
 
 // end records the end of the operation op of worker. An error of the sink
 // stays in the recorder, and err returns it.
 func (r *recorder) end(op, worker int, o history.Outcome, lsn logentry.LSN, err error) {
-	ev := history.Event{Op: op, Worker: worker, Type: string(o), LSN: lsn}
+	end := history.EndEntryEvent{Outcome: o}
+	if lsn != 0 {
+		end.LSN = opt.Some(lsn)
+	}
 	if err != nil {
-		ev.Error = err.Error()
+		end.Error = opt.Some(err.Error())
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.add(ev)
+	r.add(history.Event{Op: op, Worker: worker, Kind: end})
+}
+
+func optString(s string) opt.Val[string] {
+	if s == "" {
+		return opt.None[string]()
+	}
+	return opt.Some(s)
+}
+
+func optInt64(n int64) opt.Val[int64] {
+	if n == 0 {
+		return opt.None[int64]()
+	}
+	return opt.Some(n)
+}
+
+func optInt(n int) opt.Val[int] {
+	if n == 0 {
+		return opt.None[int]()
+	}
+	return opt.Some(n)
+}
+
+func optResponse(res *history.Response) opt.Val[history.Response] {
+	if res == nil {
+		return opt.None[history.Response]()
+	}
+	return opt.Some(*res)
+}
+
+func valOrZero[T any](v opt.Val[T]) T {
+	x, _ := v.Get()
+	return x
 }
 
 // history returns the events so far.

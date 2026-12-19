@@ -14,6 +14,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
@@ -32,8 +33,8 @@ import (
 // consumerDrive is the worker of c_fan of a run of consumerRun, with the
 // load and its planner, which gives the next markers.
 type consumerDrive struct {
-	l  txLoad
-	p  *planner
+	l  workload.TxLoad
+	p  *workload.Planner
 	s  scriptServer
 	cw *consumerWorker
 }
@@ -53,7 +54,7 @@ func consumerRunIn(faults serverLife, drive func(ctx context.Context, d *consume
 		first.load, first.small, first.clockAt = true, true, clock.Real{}.Now()
 		lives := []serverLife{first, {small: true}}
 		return runServerFault(ctx, root, serverRun{seed: s, lives: lives, defects: defects,
-			script: func(l txLoad, p *planner) []txOp {
+			script: func(l workload.TxLoad, p *workload.Planner) []workload.TxOp {
 				d.l, d.p = l, p
 				return nil
 			},
@@ -65,7 +66,7 @@ func consumerRunIn(faults serverLife, drive func(ctx context.Context, d *consume
 				}
 				defer client.close()
 				d.cw = &consumerWorker{
-					w: srv.worker, consumer: check.CwFanName, rng: rand.New(rand.NewPCG(0, 0)), rec: srv.rec, client: client,
+					w: srv.worker, consumer: workload.CwFanName, rng: rand.New(rand.NewPCG(0, 0)), rec: srv.rec, client: client,
 					markers: consumerMarkers, acked: map[string]int{}, termed: map[string]int{},
 				}
 				return errors.Join(drive(ctx, d), d.cw.closeConn())
@@ -86,15 +87,15 @@ func (d *consumerDrive) open(ctx context.Context) error {
 }
 
 // send sends ops one after the other, as worker 0 of the history.
-func (d *consumerDrive) send(ctx context.Context, ops ...txOp) error {
+func (d *consumerDrive) send(ctx context.Context, ops ...workload.TxOp) error {
 	return sendAll(ctx, d.s.addr, history.EntryGRPC, 0, 0, ops, d.s.rec)
 }
 
 // events returns a batch of the tenant tn, or of no tenant when tn is "",
 // that emits n events of the type typ, of size bytes after their tags, with
 // the ordering key key, or none when key is "", to the Stream of c_fan.
-func (d *consumerDrive) events(tn, typ string, n, size int, key string) txOp {
-	return d.p.eventsOf(tn, check.CwFanStream, typ, n, size, key)
+func (d *consumerDrive) events(tn, typ string, n, size int, key string) workload.TxOp {
+	return d.p.EventsOf(tn, workload.CwFanStream, typ, n, size, key)
 }
 
 // takeTries is the most looks of take for a delivery, consumerPoll apart.
@@ -113,9 +114,9 @@ func (d *consumerDrive) take(n int) ([]*osmiav1.DeliveredMessage, error) {
 			got = append(got, msg)
 			continue
 		case ended:
-			return got, fmt.Errorf("the stream of Consume of %s ended after %d of %d deliveries", check.CwFanName, len(got), n)
+			return got, fmt.Errorf("the stream of Consume of %s ended after %d of %d deliveries", workload.CwFanName, len(got), n)
 		case i == takeTries:
-			return got, fmt.Errorf("the stream of Consume of %s got %d of %d deliveries after %d looks", check.CwFanName, len(got), n, takeTries)
+			return got, fmt.Errorf("the stream of Consume of %s got %d of %d deliveries after %d looks", workload.CwFanName, len(got), n, takeTries)
 		}
 		<-clock.NewTimer(clock.Real{}, consumerPoll).C()
 	}
@@ -135,7 +136,7 @@ func (d *consumerDrive) takeTag(tag string) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("the stream of Consume of %s did not deliver the event %s", check.CwFanName, tag)
+	return fmt.Errorf("the stream of Consume of %s did not deliver the event %s", workload.CwFanName, tag)
 }
 
 // settle settles the deliveries msgs with the action action, each on its
@@ -167,7 +168,7 @@ func (d *consumerDrive) holdExpiry(on bool) error {
 // pass over the times of its Consumers. The drive gives no credit for a
 // redelivery and stops the clock, so no other delivery starts.
 func (d *consumerDrive) expired(ctx context.Context) error {
-	q := txOp{method: history.MethodQuery, steps: []history.Step{{SQL: "SELECT consumer_name FROM system.consumer_stats WHERE consumer_name = '" + check.CwFanName + "' AND delivering_count > 0"}}}
+	q := workload.TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: "SELECT consumer_name FROM system.consumer_stats WHERE consumer_name = '" + workload.CwFanName + "' AND delivering_count > 0"}}}
 	for range takeTries {
 		o, _, res, err := d.cw.client.sendOp(ctx, 0, 0, q, d.s.rec)
 		if err != nil {
@@ -178,13 +179,13 @@ func (d *consumerDrive) expired(ctx context.Context) error {
 		}
 		<-clock.NewTimer(clock.Real{}, consumerPoll).C()
 	}
-	return fmt.Errorf("the deliveries of %s whose ack_wait passed stayed in process", check.CwFanName)
+	return fmt.Errorf("the deliveries of %s whose ack_wait passed stayed in process", workload.CwFanName)
 }
 
 // tagOf returns the tag of event k of the batch op, as payloadTag reads it.
-func tagOf(op txOp, k int) string {
-	m, _ := opMarker(op)
-	return check.PayloadTag([]byte(check.EventTag(m, k)))
+func tagOf(op workload.TxOp, k int) string {
+	m, _ := workload.OpMarker(op)
+	return check.PayloadTag([]byte(workload.EventTag(m, k)))
 }
 
 // TestRunFaultsReportsAnExpiredDeliveryThatTheConsumerDrops runs a delivery
@@ -195,7 +196,7 @@ func tagOf(op txOp, k int) string {
 // leaves its Consumer with no ACK.
 func TestRunFaultsReportsAnExpiredDeliveryThatTheConsumerDrops(t *testing.T) {
 	checkDefect(t, "consumer_drops_expired_delivery", ofInvariant("EV-2"), consumerRun(func(ctx context.Context, d *consumerDrive) error {
-		if err := d.send(ctx, d.events(d.l.tenants[0], check.CwJobType, 1, 8, "")); err != nil {
+		if err := d.send(ctx, d.events(d.l.Tenants[0], workload.CwJobType, 1, 8, "")); err != nil {
 			return err
 		}
 		if err := d.open(ctx); err != nil {
@@ -217,7 +218,7 @@ func TestRunFaultsReportsAnExpiredDeliveryThatTheConsumerDrops(t *testing.T) {
 // reports EV-3 for the ACK after which the Consumer keeps the event.
 func TestRunFaultsReportsAnAcknowledgedEventDeliveredAgain(t *testing.T) {
 	checkDefect(t, "consumer_redelivers_acked_event", ofInvariant("EV-3"), consumerRun(func(ctx context.Context, d *consumerDrive) error {
-		if err := d.send(ctx, d.events(d.l.tenants[0], check.CwJobType, 1, 8, "")); err != nil {
+		if err := d.send(ctx, d.events(d.l.Tenants[0], workload.CwJobType, 1, 8, "")); err != nil {
 			return err
 		}
 		if err := d.open(ctx); err != nil {
@@ -244,7 +245,7 @@ func TestRunFaultsReportsASettlementAfterItsAckWait(t *testing.T) {
 		if err := d.holdExpiry(true); err != nil {
 			return err
 		}
-		if err := d.send(ctx, d.events(d.l.tenants[0], check.CwJobType, 1, 8, "")); err != nil {
+		if err := d.send(ctx, d.events(d.l.Tenants[0], workload.CwJobType, 1, 8, "")); err != nil {
 			return err
 		}
 		if err := d.open(ctx); err != nil {
@@ -271,7 +272,7 @@ func TestRunFaultsReportsASettlementAfterItsAckWait(t *testing.T) {
 // first delivery, which leaves an older event waiting.
 func TestRunFaultsReportsDeliveriesOutOfOrder(t *testing.T) {
 	checkDefect(t, "consumer_delivers_out_of_order", ofInvariant("EV-5"), consumerRun(func(ctx context.Context, d *consumerDrive) error {
-		if err := d.send(ctx, d.events(d.l.tenants[0], check.CwJobType, 3, 8, "")); err != nil {
+		if err := d.send(ctx, d.events(d.l.Tenants[0], workload.CwJobType, 3, 8, "")); err != nil {
 			return err
 		}
 		if err := d.open(ctx); err != nil {
@@ -291,8 +292,8 @@ func TestRunFaultsReportsDeliveriesOutOfOrder(t *testing.T) {
 // key before it, and the check of the Consumers reports EV-6.
 func TestRunFaultsReportsTwoEventsOfAnOrderingKeyInProcess(t *testing.T) {
 	checkDefect(t, "consumer_ignores_ordering_key", ofInvariant("EV-6"), consumerRun(func(ctx context.Context, d *consumerDrive) error {
-		tn := d.l.tenants[0]
-		if err := d.send(ctx, d.events(tn, check.CwJobType, 3, 8, "ok:9")); err != nil {
+		tn := d.l.Tenants[0]
+		if err := d.send(ctx, d.events(tn, workload.CwJobType, 3, 8, "ok:9")); err != nil {
 			return err
 		}
 		if err := d.open(ctx); err != nil {
@@ -301,7 +302,7 @@ func TestRunFaultsReportsTwoEventsOfAnOrderingKeyInProcess(t *testing.T) {
 		if _, err := d.take(1); err != nil {
 			return err
 		}
-		last := d.events(tn, check.CwJobType, 1, 8, "")
+		last := d.events(tn, workload.CwJobType, 1, 8, "")
 		if err := d.send(ctx, last); err != nil {
 			return err
 		}
@@ -319,10 +320,10 @@ func TestRunFaultsReportsTwoEventsOfAnOrderingKeyInProcess(t *testing.T) {
 // EV-7.
 func TestRunFaultsReportsATenantOverMaxInflight(t *testing.T) {
 	checkDefect(t, "consumer_ignores_max_inflight", ofInvariant("EV-7"), consumerRun(func(ctx context.Context, d *consumerDrive) error {
-		spec, _ := check.ConsumerSpecOf(check.CwFanName)
+		spec, _ := workload.ConsumerSpecOf(workload.CwFanName)
 		perTenant, _ := spec.Def.MaxInflightPerTenant.Get()
 		limit := int(perTenant)
-		if err := d.send(ctx, d.events(d.l.tenants[0], check.CwJobType, limit+2, 8, "")); err != nil {
+		if err := d.send(ctx, d.events(d.l.Tenants[0], workload.CwJobType, limit+2, 8, "")); err != nil {
 			return err
 		}
 		if err := d.open(ctx); err != nil {
@@ -331,7 +332,7 @@ func TestRunFaultsReportsATenantOverMaxInflight(t *testing.T) {
 		if _, err := d.take(limit); err != nil {
 			return err
 		}
-		last := d.events(floodTenant(d.l.tenants), check.CwJobType, 1, 8, "")
+		last := d.events(workload.FloodTenant(d.l.Tenants), workload.CwJobType, 1, 8, "")
 		if err := d.send(ctx, last); err != nil {
 			return err
 		}
@@ -347,13 +348,13 @@ func TestRunFaultsReportsATenantOverMaxInflight(t *testing.T) {
 // for the deliveries of that entry.
 func TestRunFaultsReportsATenantThatStarvesTheOthers(t *testing.T) {
 	checkDefect(t, "consumer_starves_other_tenants", ofInvariant("EV-8"), consumerRun(func(ctx context.Context, d *consumerDrive) error {
-		if err := d.send(ctx, d.events(floodTenant(d.l.tenants), check.CwJobType, check.FloodEvents, 8, ""), d.events(d.l.tenants[0], check.CwJobType, 4, 8, "")); err != nil {
+		if err := d.send(ctx, d.events(workload.FloodTenant(d.l.Tenants), workload.CwJobType, workload.FloodEvents, 8, ""), d.events(d.l.Tenants[0], workload.CwJobType, 4, 8, "")); err != nil {
 			return err
 		}
 		if err := d.open(ctx); err != nil {
 			return err
 		}
-		_, err := d.take(check.ConsumerWindow)
+		_, err := d.take(workload.ConsumerWindow)
 		return err
 	}))
 }
@@ -365,13 +366,13 @@ func TestRunFaultsReportsATenantThatStarvesTheOthers(t *testing.T) {
 // Consumers reports EV-9.
 func TestRunFaultsReportsADLQOverItsMaxSize(t *testing.T) {
 	checkDefect(t, "consumer_ignores_dlq_max_size", ofInvariant("EV-9"), consumerRun(func(ctx context.Context, d *consumerDrive) error {
-		if err := d.send(ctx, d.events(d.l.tenants[0], cwBigType, bigEvents, bigPayload, "")); err != nil {
+		if err := d.send(ctx, d.events(d.l.Tenants[0], workload.CwBigType, workload.BigEvents, workload.BigPayload, "")); err != nil {
 			return err
 		}
 		if err := d.open(ctx); err != nil {
 			return err
 		}
-		got, err := d.take(bigEvents)
+		got, err := d.take(workload.BigEvents)
 		if err != nil {
 			return err
 		}
@@ -385,8 +386,8 @@ func TestRunFaultsReportsADLQOverItsMaxSize(t *testing.T) {
 // tenant. The check of the Consumers reports TN-2.
 func TestRunFaultsReportsAPurgeThatKeepsTheStateOfTheConsumers(t *testing.T) {
 	checkDefect(t, "purge_keeps_consumer_state", ofInvariant("TN-2"), consumerRun(func(ctx context.Context, d *consumerDrive) error {
-		tn := d.l.tenants[0]
-		if err := d.send(ctx, d.events(tn, check.CwJobType, 2, 8, "")); err != nil {
+		tn := d.l.Tenants[0]
+		if err := d.send(ctx, d.events(tn, workload.CwJobType, 2, 8, "")); err != nil {
 			return err
 		}
 		if err := d.open(ctx); err != nil {
@@ -411,8 +412,8 @@ func TestRunFaultsReportsAPurgeThatKeepsTheStateOfTheConsumers(t *testing.T) {
 // deadline of its delivery.
 func TestRunFaultsReportsASettlementOfAReceiptFromBeforeASeek(t *testing.T) {
 	checkDefect(t, "seek_accepts_stale_receipt", ofViolation("EV-4", "before the SEEK of its tenant at LSN"), consumerRun(func(ctx context.Context, d *consumerDrive) error {
-		tn := d.l.tenants[0]
-		if err := d.send(ctx, d.events(tn, check.CwJobType, 3, 8, "")); err != nil {
+		tn := d.l.Tenants[0]
+		if err := d.send(ctx, d.events(tn, workload.CwJobType, 3, 8, "")); err != nil {
 			return err
 		}
 		if err := d.open(ctx); err != nil {
@@ -422,7 +423,7 @@ func TestRunFaultsReportsASettlementOfAReceiptFromBeforeASeek(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if err := d.send(ctx, d.p.seekOpTo(tn, "EARLIEST")); err != nil {
+		if err := d.send(ctx, d.p.SeekOpTo(tn, "EARLIEST")); err != nil {
 			return err
 		}
 		return d.settle(ctx, history.SettleAck, got...)
@@ -436,8 +437,8 @@ func TestRunFaultsReportsASettlementOfAReceiptFromBeforeASeek(t *testing.T) {
 // reports EV-3 for an event in the DLQ that waits for a delivery too.
 func TestRunFaultsReportsASeekThatGivesTheEventsOfTheDLQ(t *testing.T) {
 	checkDefect(t, "seek_requeues_dlq_events", ofViolation("EV-3", "too, with no REDRIVE"), consumerRun(func(ctx context.Context, d *consumerDrive) error {
-		tn := d.l.tenants[0]
-		if err := d.send(ctx, d.events(tn, cwTermType, 1, 8, "")); err != nil {
+		tn := d.l.Tenants[0]
+		if err := d.send(ctx, d.events(tn, workload.CwTermType, 1, 8, "")); err != nil {
 			return err
 		}
 		if err := d.open(ctx); err != nil {
@@ -450,7 +451,7 @@ func TestRunFaultsReportsASeekThatGivesTheEventsOfTheDLQ(t *testing.T) {
 		if err := d.settle(ctx, history.SettleTerm, got...); err != nil {
 			return err
 		}
-		return d.send(ctx, d.p.seekOpTo(tn, "EARLIEST"))
+		return d.send(ctx, d.p.SeekOpTo(tn, "EARLIEST"))
 	}))
 }
 
@@ -462,8 +463,8 @@ func TestRunFaultsReportsASeekThatGivesTheEventsOfTheDLQ(t *testing.T) {
 // the REDRIVE moves.
 func TestRunFaultsReportsARedriveThatKeepsTheRedriveCount(t *testing.T) {
 	checkDefect(t, "redrive_keeps_redrive_count", ofViolation("EV-1", "of a REDRIVE moves the event"), consumerRun(func(ctx context.Context, d *consumerDrive) error {
-		tn := d.l.tenants[0]
-		if err := d.send(ctx, d.events(tn, cwTermType, 1, 8, "")); err != nil {
+		tn := d.l.Tenants[0]
+		if err := d.send(ctx, d.events(tn, workload.CwTermType, 1, 8, "")); err != nil {
 			return err
 		}
 		if err := d.open(ctx); err != nil {
@@ -476,7 +477,7 @@ func TestRunFaultsReportsARedriveThatKeepsTheRedriveCount(t *testing.T) {
 		if err := d.settle(ctx, history.SettleTerm, got...); err != nil {
 			return err
 		}
-		return d.send(ctx, txOp{method: history.MethodExecuteTx, tenant: tn, steps: d.p.markedIn(tn, []history.Step{{SQL: "REDRIVE FROM dead_letters(" + check.CwFanName + ")"}})})
+		return d.send(ctx, workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: d.p.MarkedIn(tn, []history.Step{{SQL: "REDRIVE FROM dead_letters(" + workload.CwFanName + ")"}})})
 	}))
 }
 
@@ -511,7 +512,7 @@ func TestRunFaultsReportsSyncFromDiffSkipsDroppedSpans(t *testing.T) {
 // control sends action of c_fan with Control, as the controller of the
 // pauses does, and records it.
 func (d *consumerDrive) control(ctx context.Context, action string) error {
-	_, err := sendControl(ctx, d.cw.client.db, d.s.rec, d.s.worker, 0, action, check.KindConsumer, check.CwFanName)
+	_, err := sendControl(ctx, d.cw.client.db, d.s.rec, d.s.worker, 0, action, workload.KindConsumer, workload.CwFanName)
 	return err
 }
 
@@ -552,14 +553,14 @@ func TestRunFaultsReportsADeliveryWhilePaused(t *testing.T) {
 		if err := d.open(ctx); err != nil {
 			return err
 		}
-		if err := d.control(ctx, check.ActionPause); err != nil {
+		if err := d.control(ctx, workload.ActionPause); err != nil {
 			return err
 		}
-		if err := d.send(ctx, d.events(d.l.tenants[0], check.CwJobType, n, 8, "")); err != nil {
+		if err := d.send(ctx, d.events(d.l.Tenants[0], workload.CwJobType, n, 8, "")); err != nil {
 			return err
 		}
 		got := d.poll(n)
-		if err := d.control(ctx, check.ActionResume); err != nil {
+		if err := d.control(ctx, workload.ActionResume); err != nil {
 			return err
 		}
 		rest, err := d.take(n - len(got))
@@ -580,21 +581,21 @@ func TestRunFaultsReportsADeliveryWhilePaused(t *testing.T) {
 // gets at most the deliveries of those credits.
 func TestRunFaultsReportsADeliveryWhilePausedPastTheCredits(t *testing.T) {
 	checkDefect(t, "consumer_delivers_while_paused", ofInvariant("EV-10"), consumerRun(func(ctx context.Context, d *consumerDrive) error {
-		const n = 4 * check.ConsumerWindow
-		if err := d.send(ctx, d.events(d.l.tenants[0], check.CwJobType, n, 8, "")); err != nil {
+		const n = 4 * workload.ConsumerWindow
+		if err := d.send(ctx, d.events(d.l.Tenants[0], workload.CwJobType, n, 8, "")); err != nil {
 			return err
 		}
 		if err := d.open(ctx); err != nil {
 			return err
 		}
-		got, err := d.take(check.ConsumerWindow)
+		got, err := d.take(workload.ConsumerWindow)
 		if err != nil {
 			return err
 		}
 		if err := d.settle(ctx, history.SettleAck, got...); err != nil {
 			return err
 		}
-		if err := d.control(ctx, check.ActionPause); err != nil {
+		if err := d.control(ctx, workload.ActionPause); err != nil {
 			return err
 		}
 		taken := len(got)
@@ -608,7 +609,7 @@ func TestRunFaultsReportsADeliveryWhilePausedPastTheCredits(t *testing.T) {
 			}
 			taken++
 		}
-		if err := d.control(ctx, check.ActionResume); err != nil {
+		if err := d.control(ctx, workload.ActionResume); err != nil {
 			return err
 		}
 		// c_fan has at most max_inflight_per_tenant events of the tenant in
@@ -642,8 +643,8 @@ func TestConsumerPauseHoldsTheDeliveriesThroughExpiryRedriveAndKill(t *testing.T
 	}
 	t.Logf("the seed is %s; run it again with: go test -tags osmiatest ./test/harness -run '^%s$' -processes -seed=%s", seed, t.Name(), seed)
 	run := consumerRunIn(serverLife{kill: &serverKill{Events: math.MaxInt32}}, func(ctx context.Context, d *consumerDrive) error {
-		tn := d.l.tenants[0]
-		if err := d.send(ctx, d.events(tn, check.CwJobType, 2, 8, "")); err != nil {
+		tn := d.l.Tenants[0]
+		if err := d.send(ctx, d.events(tn, workload.CwJobType, 2, 8, "")); err != nil {
 			return err
 		}
 		if err := d.open(ctx); err != nil {
@@ -653,7 +654,7 @@ func TestConsumerPauseHoldsTheDeliveriesThroughExpiryRedriveAndKill(t *testing.T
 		if err != nil {
 			return err
 		}
-		if err := d.control(ctx, check.ActionPause); err != nil {
+		if err := d.control(ctx, workload.ActionPause); err != nil {
 			return err
 		}
 		for _, action := range []string{history.SettleExtend, history.SettleAck} {
@@ -661,7 +662,7 @@ func TestConsumerPauseHoldsTheDeliveriesThroughExpiryRedriveAndKill(t *testing.T
 				return err
 			}
 			if !d.cw.settled {
-				return fmt.Errorf("%s of a delivery of the paused %s did not take effect", action, check.CwFanName)
+				return fmt.Errorf("%s of a delivery of the paused %s did not take effect", action, workload.CwFanName)
 			}
 		}
 		if err := d.advance(consumerJump); err != nil {
@@ -671,18 +672,18 @@ func TestConsumerPauseHoldsTheDeliveriesThroughExpiryRedriveAndKill(t *testing.T
 			return err
 		}
 		rng := rand.New(rand.NewPCG(1, 2))
-		insert := txOp{method: history.MethodExecuteTx, tenant: tn, steps: d.p.markedIn(tn, []history.Step{d.p.dlqInsertStep(rng, check.CwFanName, 1)})}
-		redrive := txOp{method: history.MethodExecuteTx, tenant: tn, steps: d.p.markedIn(tn, []history.Step{{SQL: "REDRIVE FROM dead_letters(" + check.CwFanName + ")"}})}
-		if err := d.send(ctx, d.events(tn, check.CwJobType, 1, 8, ""), insert, redrive, pauseStatsOp(check.KindConsumer, check.CwFanName)); err != nil {
+		insert := workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: d.p.MarkedIn(tn, []history.Step{d.p.DLQInsertStep(rng, workload.CwFanName, 1)})}
+		redrive := workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: d.p.MarkedIn(tn, []history.Step{{SQL: "REDRIVE FROM dead_letters(" + workload.CwFanName + ")"}})}
+		if err := d.send(ctx, d.events(tn, workload.CwJobType, 1, 8, ""), insert, redrive, workload.PauseStatsOp(workload.KindConsumer, workload.CwFanName)); err != nil {
 			return err
 		}
 		if got := d.poll(1); len(got) > 0 {
-			return fmt.Errorf("the paused %s delivered the event %s", check.CwFanName, check.PayloadTag(deliveredPayload(got[0])))
+			return fmt.Errorf("the paused %s delivered the event %s", workload.CwFanName, check.PayloadTag(deliveredPayload(got[0])))
 		}
-		if err := d.control(ctx, check.ActionPause); err != nil {
+		if err := d.control(ctx, workload.ActionPause); err != nil {
 			return err
 		}
-		if err := d.control(ctx, check.ActionResume); err != nil {
+		if err := d.control(ctx, workload.ActionResume); err != nil {
 			return err
 		}
 		// The redelivery waits for retry_delay_min after the end of the
@@ -697,13 +698,13 @@ func TestConsumerPauseHoldsTheDeliveriesThroughExpiryRedriveAndKill(t *testing.T
 		if err := d.settle(ctx, history.SettleAck, got...); err != nil {
 			return err
 		}
-		if err := d.control(ctx, check.ActionPause); err != nil {
+		if err := d.control(ctx, workload.ActionPause); err != nil {
 			return err
 		}
 		d.s.rec.mu.Lock()
 		d.s.rec.killAt = len(d.s.rec.events) + 1
 		d.s.rec.mu.Unlock()
-		return d.send(ctx, pauseStatsOp(check.KindConsumer, check.CwFanName))
+		return d.send(ctx, workload.PauseStatsOp(workload.KindConsumer, workload.CwFanName))
 	})
 	res, _, err := run(Context(t), t.TempDir(), seed, nil)
 	if err != nil {

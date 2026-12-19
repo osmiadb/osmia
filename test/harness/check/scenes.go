@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -325,11 +326,11 @@ func CountSkipScenes(ops []history.Op) Scenes {
 	rowScenes := map[int]string{SkipTable: SceneSkipTableRows, SkipEvent: SceneSkipEventRows, SkipDeadLetter: SceneSkipDeadLetterRows, SkipAsyncEvent: SceneSkipAsyncEventRows}
 	for _, op := range ops {
 		req := op.Request
-		if req == nil || req.Method == history.MethodQuery {
+		if req == nil || req.Method() == history.MethodQuery {
 			continue
 		}
 		skips := false
-		for _, st := range req.Steps {
+		for _, st := range req.Steps() {
 			skips = skips || SkipKindOf(st.SQL) != SkipNone
 		}
 		if !skips {
@@ -338,33 +339,37 @@ func CountSkipScenes(ops []history.Op) Scenes {
 		if op.Reason == reasons.AssertionFailed.Reason() {
 			s[SceneSkipAssertionFailed]++
 		}
-		if op.Outcome != history.OK || op.Response == nil || len(op.Response.Results) != len(req.Steps) || op.Finish == history.FinishRollback {
+		if op.Outcome != history.OK || op.Response == nil || len(op.Response.Results) != len(req.Steps()) || op.Finish == history.FinishRollback {
 			continue
 		}
 		skipped := map[int]bool{}
 		inCommit := false
-		for j, st := range req.Steps {
+		ex, isExec := req.ExecuteTx()
+		tx, _ := req.Transaction()
+		isDryRun := isExec && ex.DryRun
+		commitSteps := tx.CommitSteps
+		for j, st := range req.Steps() {
 			kind, res := SkipKindOf(st.SQL), op.Response.Results[j]
 			if kind == SkipNone || len(res.RowErrors) == 0 {
 				continue
 			}
 			skipped[kind] = true
-			inCommit = inCommit || j >= len(req.Steps)-req.CommitSteps
-			if !req.DryRun && strings.Contains(st.SQL, " RETURNING ") && len(res.ReturnedRowIndices) > 0 {
+			inCommit = inCommit || j >= len(req.Steps())-commitSteps
+			if !isDryRun && strings.Contains(st.SQL, " RETURNING ") && len(res.ReturnedRowIndices) > 0 {
 				s[rowScenes[kind]]++
 			}
 		}
 		switch {
 		case len(skipped) == 0:
-		case req.DryRun:
+		case isDryRun:
 			s[SceneSkipDryRun]++
 		case op.Response.Replayed:
 			s[SceneSkipReplayed]++
 		}
-		if !req.DryRun && skipped[SkipTable] && skipped[SkipEvent] && skipped[SkipDeadLetter] {
+		if !isDryRun && skipped[SkipTable] && skipped[SkipEvent] && skipped[SkipDeadLetter] {
 			s[SceneSkipCombined]++
 		}
-		if !req.DryRun && inCommit && req.CommitSteps > 0 {
+		if !isDryRun && inCommit && commitSteps > 0 {
 			s[SceneSkipCommitSteps]++
 		}
 	}
@@ -380,14 +385,18 @@ func CountSkipScenes(ops []history.Op) Scenes {
 // committed after the snapshot of the Transaction, which then conflicts.
 func forcedRunOf(ops []history.Op, i int) (end string, ok bool) {
 	tx := ops[i]
-	if tx.Request == nil || tx.Request.Forced == "" || tx.Outcome == history.Unknown || tx.Ended < 0 || tx.Cut {
+	if tx.Request == nil || tx.Outcome == history.Unknown || tx.Ended < 0 || tx.Cut {
 		return "", false
 	}
-	if (tx.Outcome != history.OK && NoAnswer(tx.Reason)) || tx.Response == nil || len(tx.Response.Results) == 0 || len(tx.Response.Results[0].Rows) == 0 {
+	txBody, ok := tx.Request.Transaction()
+	if !ok || !txBody.Forced.IsSome() {
+		return "", false
+	}
+	if (tx.Outcome != history.OK && workload.NoAnswer(tx.Reason)) || tx.Response == nil || len(tx.Response.Results) == 0 || len(tx.Response.Results[0].Rows) == 0 {
 		return "", false
 	}
 	for _, op := range ops {
-		if op.Worker != tx.Worker || op.Invoked <= tx.Invoked || op.Invoked >= tx.Ended || op.Request == nil || op.Request.Method != history.MethodExecuteTx {
+		if op.Worker != tx.Worker || op.Invoked <= tx.Invoked || op.Invoked >= tx.Ended || op.Request == nil || op.Request.Method() != history.MethodExecuteTx {
 			continue
 		}
 		if op.Outcome != history.OK || op.Response == nil || len(op.Response.Results) == 0 || op.Response.Results[0].Count != 1 {
@@ -553,7 +562,7 @@ var UnsettledSceneNames = slices.Concat([]string{
 	SceneUnsettledQueryPages, SceneUnsettledReadOnlyBatch, SceneUnsettledTransactionPages,
 	SceneUnsettledOrderingKey, SceneUnsettledDeliveryState, SceneUnsettledEventSeq, SceneUnsettledLink,
 	SceneUnsettledOverlapsSettle, SceneUnsettledOverlapsAlter, SceneUnsettledReconciled,
-}, RefusalSceneNames)
+}, workload.RefusalSceneNames)
 
 // SceneNames are the names of the scenes that CountScenes counts.
 var SceneNames = []string{SceneTableAndStream, SceneOverlap, SceneUnknown, SceneFail, SceneSameLeaderTime}
@@ -594,28 +603,33 @@ func CountScenes(h []history.Event, commits []history.Commit) Scenes {
 	// running holds the worker of each operation that has started and has
 	// not ended.
 	running := map[int]int{}
-	for _, ev := range h {
-		if ev.Type == history.TypeStep {
-			continue
-		}
-		if ev.Type != history.TypeInvoke {
-			delete(running, ev.Op)
-			switch history.Outcome(ev.Type) {
-			case history.Unknown:
-				s[SceneUnknown]++
-			case history.Fail:
-				s[SceneFail]++
-			case history.OK:
-			}
-			continue
-		}
+	countStart := func(op, worker int) {
 		for _, w := range running {
-			if w != ev.Worker {
+			if w != worker {
 				s[SceneOverlap]++
 				break
 			}
 		}
-		running[ev.Op] = ev.Worker
+		running[op] = worker
+	}
+	countEnd := func(op int, o history.Outcome) {
+		delete(running, op)
+		switch o {
+		case history.Unknown:
+			s[SceneUnknown]++
+		case history.Fail:
+			s[SceneFail]++
+		case history.OK:
+		}
+	}
+	for _, ev := range h {
+		ev.Match(history.EventKindCases[struct{}]{
+			InvokeEntry:   func(history.InvokeEntryEvent) struct{} { countStart(ev.Op, ev.Worker); return struct{}{} },
+			InvokeRequest: func(history.InvokeRequestEvent) struct{} { countStart(ev.Op, ev.Worker); return struct{}{} },
+			Step:          func(history.StepEvent) struct{} { return struct{}{} },
+			EndEntry:      func(k history.EndEntryEvent) struct{} { countEnd(ev.Op, k.Outcome); return struct{}{} },
+			EndRequest:    func(k history.EndRequestEvent) struct{} { countEnd(ev.Op, k.Outcome); return struct{}{} },
+		})
 	}
 	// An operation that has no end in the history has an unknown outcome.
 	s[SceneUnknown] += uint64(len(running))
@@ -700,7 +714,7 @@ func CountTxScenes(ops []history.Op, events int) Scenes {
 		case op.Cut:
 			s[SceneCutInRequest]++
 		}
-		if op.Request.Method == history.MethodTransaction && op.Reason == reasons.TxConflict.Reason() {
+		if op.Request.Method() == history.MethodTransaction && op.Reason == reasons.TxConflict.Reason() {
 			s[SceneInteractiveConflict]++
 		}
 		if tenantSharedRejected(op) {
@@ -713,38 +727,42 @@ func CountTxScenes(ops []history.Op, events int) Scenes {
 		if end < 0 {
 			end = events
 		}
-		if op.Request.Method == history.MethodQuery && op.Request.PageChain > 0 && len(op.Request.Steps) == 1 && op.Request.Steps[0].PageSize > 0 {
-			if tbl := queryTargetTable(op.Request.Steps[0].SQL); tbl != "" {
-				ck := chainIDKey{life: op.Request.Life, worker: op.Worker, chain: op.Request.PageChain}
-				sp := pageChains[ck]
-				mbf := hasMultiBitmapFilter(op.Request.Steps[0].SQL, tbl)
-				clo := hasCrossLinkOrder(op.Request.Steps[0].SQL)
-				if sp == nil {
-					sp = &pageChainSpan{worker: op.Worker, life: op.Request.Life, start: op.Invoked, end: end, tenant: op.Request.Tenant, table: tbl, multiBitmapFilter: mbf, crossLinkOrder: clo}
-					pageChains[ck] = sp
-				} else {
-					sp.start = min(sp.start, op.Invoked)
-					sp.end = max(sp.end, end)
-					sp.multiBitmapFilter = sp.multiBitmapFilter || mbf
-					sp.crossLinkOrder = sp.crossLinkOrder || clo
+		qBody, isQuery := op.Request.Query()
+		opTn, hasTn := op.Request.Tenant.Get()
+		if isQuery {
+			if chain, hasChain := qBody.PageChain.Get(); hasChain && chain > 0 && qBody.Step.PageSize > 0 {
+				if tbl := queryTargetTable(qBody.Step.SQL); tbl != "" {
+					ck := chainIDKey{life: op.Request.Life, worker: op.Worker, chain: chain}
+					sp := pageChains[ck]
+					mbf := hasMultiBitmapFilter(qBody.Step.SQL, tbl)
+					clo := hasCrossLinkOrder(qBody.Step.SQL)
+					if sp == nil {
+						sp = &pageChainSpan{worker: op.Worker, life: op.Request.Life, start: op.Invoked, end: end, tenant: opTn, table: tbl, multiBitmapFilter: mbf, crossLinkOrder: clo}
+						pageChains[ck] = sp
+					} else {
+						sp.start = min(sp.start, op.Invoked)
+						sp.end = max(sp.end, end)
+						sp.multiBitmapFilter = sp.multiBitmapFilter || mbf
+						sp.crossLinkOrder = sp.crossLinkOrder || clo
+					}
+					sp.pages++
 				}
-				sp.pages++
 			}
 		}
-		if op.Request.Method == history.MethodExecuteTx || op.Request.Method == history.MethodTransaction {
-			writes := writeKindsByTable(op.Request.Steps)
+		if op.Request.Method() == history.MethodExecuteTx || op.Request.Method() == history.MethodTransaction {
+			writes := writeKindsByTable(op.Request.Steps())
 			for tbl, kinds := range writes {
 				tableWrites = append(tableWrites, tableWrite{
 					worker: op.Worker, life: op.Request.Life, invoked: op.Invoked, end: end,
-					tenant: op.Request.Tenant, table: tbl,
+					tenant: opTn, table: tbl,
 					ins: kinds.ins, upd: kinds.upd, anyUpd: kinds.anyUpd, del: kinds.del, failed: op.Outcome == history.Fail,
 				})
 			}
-			if op.Request.Tenant != "" && op.Reason == reasons.TxConflict.Reason() && len(writes) > 0 && OpReadsTable(op, ShCfgTable) {
+			if hasTn && op.Reason == reasons.TxConflict.Reason() && len(writes) > 0 && OpReadsTable(op, workload.ShCfgTable) {
 				sharedConflicts = append(sharedConflicts, sharedConflictSpan{life: op.Request.Life, invoked: op.Invoked, end: end})
 			}
 		}
-		if op.Request.BitmapMemProbe && op.Outcome == history.Fail && op.Reason == reasons.SizeLimitExceeded.Reason() && op.ErrorLimit == "statement_memory" {
+		if isQuery && qBody.BitmapMemProbe && op.Outcome == history.Fail && op.Reason == reasons.SizeLimitExceeded.Reason() && op.ErrorLimit == "statement_memory" {
 			for _, other := range ops {
 				if other.Request == nil || other.Worker == op.Worker || other.Request.Life != op.Request.Life || other.Outcome != history.OK {
 					continue
@@ -755,7 +773,7 @@ func CountTxScenes(ops []history.Op, events int) Scenes {
 				}
 			}
 		}
-		if op.Request.Method != history.MethodExecuteTx {
+		if op.Request.Method() != history.MethodExecuteTx {
 			continue
 		}
 		switch {
@@ -771,11 +789,11 @@ func CountTxScenes(ops []history.Op, events int) Scenes {
 		if ddlDMLMixRejected(op) {
 			s[SceneDDLDMLMixRejected]++
 		}
-		for _, step := range op.Request.Steps {
+		for _, step := range op.Request.Steps() {
 			switch {
 			case strings.HasPrefix(step.SQL, "CREATE TABLE "):
 				b.ddl = true
-				if name := CreatedTable(step.SQL); name != "" {
+				if name := workload.CreatedTable(step.SQL); name != "" {
 					b.creates = append(b.creates, name)
 				}
 			case strings.HasPrefix(step.SQL, "DROP TABLE "):
@@ -784,27 +802,29 @@ func CountTxScenes(ops []history.Op, events int) Scenes {
 				if tn := purgedTenant(op.Request, step); tn != "" {
 					b.purged = append(b.purged, tn)
 				}
-			case IsMarkerInsert(step.SQL):
+			case workload.IsMarkerInsert(step.SQL):
 			case strings.HasPrefix(step.SQL, "INSERT INTO "), strings.HasPrefix(step.SQL, "UPDATE "), strings.HasPrefix(step.SQL, "DELETE FROM "):
 				b.rows = true
 			}
 		}
-		if b.ddl || b.rows || op.Request.Tenant != "" || len(b.purged) > 0 {
+		if b.ddl || b.rows || hasTn || len(b.purged) > 0 {
 			batches = append(batches, b)
 		}
 	}
 	for i, a := range batches {
 		var rows, create, tenants, purge bool
+		aTn, aHasTn := a.op.Request.Tenant.Get()
 		for j, b := range batches {
 			if i == j || a.op.Worker == b.op.Worker || a.op.Request.Life != b.op.Request.Life || a.op.Invoked > b.end || b.op.Invoked > a.end {
 				continue
 			}
+			bTn, bHasTn := b.op.Request.Tenant.Get()
 			rows = rows || b.rows
 			for _, name := range a.creates {
 				create = create || slices.Contains(b.creates, name)
 			}
-			tenants = tenants || a.op.Request.Tenant != "" && b.op.Request.Tenant != "" && a.op.Request.Tenant != b.op.Request.Tenant
-			purge = purge || b.rows && slices.Contains(a.purged, b.op.Request.Tenant)
+			tenants = tenants || aHasTn && bHasTn && aTn != bTn
+			purge = purge || b.rows && slices.Contains(a.purged, bTn)
 		}
 		if a.ddl && rows {
 			s[SceneDDLAndDML]++
@@ -820,12 +840,12 @@ func CountTxScenes(ops []history.Op, events int) Scenes {
 		}
 	}
 	for i, a := range tableWrites {
-		if a.del && a.table == CpTable {
+		if a.del && a.table == workload.CpTable {
 			for j, b := range tableWrites {
 				if i == j || a.worker == b.worker || a.life != b.life || a.invoked > b.end || b.invoked > a.end {
 					continue
 				}
-				if b.ins && (b.table == CcTable || b.table == CcPKTable) && (a.tenant == b.tenant || a.tenant == "" || b.tenant == "") {
+				if b.ins && (b.table == workload.CcTable || b.table == workload.CcPKTable) && (a.tenant == b.tenant || a.tenant == "" || b.tenant == "") {
 					s[SceneCompositeLinkParentDeleteChildInsert]++
 					break
 				}
@@ -851,7 +871,7 @@ func CountTxScenes(ops []history.Op, events int) Scenes {
 	}
 	for _, sc := range sharedConflicts {
 		for _, w := range tableWrites {
-			if w.life == sc.life && w.table == ShCfgTable && w.tenant == "" && !w.failed && w.anyUpd && sc.invoked <= w.end && w.invoked <= sc.end {
+			if w.life == sc.life && w.table == workload.ShCfgTable && w.tenant == "" && !w.failed && w.anyUpd && sc.invoked <= w.end && w.invoked <= sc.end {
 				s[SceneSharedUpdateVsTenantWriteConflict]++
 				break
 			}
@@ -906,11 +926,11 @@ func CountDynamicScenes(ops []history.Op) Scenes {
 			res = op.Response.Results
 		}
 		pages := 0
-		for j, st := range op.Request.Steps {
+		for j, st := range op.Request.Steps() {
 			switch {
 			case op.Reason == reasons.InvalidRequest.Reason() && strings.Contains(st.SQL, "OPTIONAL (") && partialOptional(st):
 				s[SceneOptionalPartialRejected]++
-			case op.Reason == reasons.InvalidValue.Reason() && strings.Contains(st.SQL, "ORDER BY SWITCH") && slices.ContainsFunc(st.Params, func(v history.Value) bool { return v.String != nil && *v.String == SwitchLabelMarker }):
+			case op.Reason == reasons.InvalidValue.Reason() && strings.Contains(st.SQL, "ORDER BY SWITCH") && slices.ContainsFunc(st.Params, func(v history.Value) bool { return v.String != nil && *v.String == workload.SwitchLabelMarker }):
 				s[SceneSwitchLabelRejected]++
 			case op.Outcome != history.OK || j >= len(res):
 			case strings.Contains(st.SQL, "ORDER BY SWITCH") && st.PageDir == history.PageBackward && st.PageToken != "":
@@ -926,18 +946,18 @@ func CountDynamicScenes(ops []history.Op) Scenes {
 				pages++
 			}
 		}
-		if op.Request.ReadOnly && op.Outcome == history.OK && pages >= 2 {
+		if op.Request.ReadOnly() && op.Outcome == history.OK && pages >= 2 {
 			s[SceneReadOnlyPages]++
 		}
-		if op.Request.CommitSteps > 0 && op.Outcome == history.OK && len(res) == len(op.Request.Steps) {
+		if txBody, ok := op.Request.Transaction(); ok && txBody.CommitSteps > 0 && op.Outcome == history.OK && len(res) == len(op.Request.Steps()) {
 			s[SceneCommitSteps]++
 			canceled := false
-			for j := len(res) - op.Request.CommitSteps; j < len(res); j++ {
-				sql := op.Request.Steps[j].SQL
+			for j := len(res) - txBody.CommitSteps; j < len(res); j++ {
+				sql := op.Request.Steps()[j].SQL
 				switch {
 				case strings.HasPrefix(sql, "CANCEL "):
 					canceled = true
-				case strings.HasPrefix(sql, "EMIT ") && strings.HasSuffix(sql, " RETURNING "+CommittedReturning) && len(res[j].Rows) == 1:
+				case strings.HasPrefix(sql, "EMIT ") && strings.HasSuffix(sql, " RETURNING "+workload.CommittedReturning) && len(res[j].Rows) == 1:
 					s[SceneCommitEmitReturning]++
 					if canceled && strings.Contains(sql, " NAMED ") {
 						s[SceneCommitCancelRename]++
@@ -951,11 +971,16 @@ func CountDynamicScenes(ops []history.Op) Scenes {
 	}
 	for i, op := range ops {
 		end, ok := forcedRunOf(ops, i)
+		txBody, isTx := op.Request.Transaction()
+		forced := ""
+		if isTx {
+			forced, _ = txBody.Forced.Get()
+		}
 		switch {
 		case !ok:
-		case op.Request.Forced == ForcedOptionalOmitted && end == committed:
+		case forced == workload.ForcedOptionalOmitted && end == committed:
 			s[SceneOptionalOmittedCommit]++
-		case op.Request.Forced == ForcedOptionalActive && end == reasons.TxConflict.Reason():
+		case forced == workload.ForcedOptionalActive && end == reasons.TxConflict.Reason():
 			s[SceneOptionalActiveConflict]++
 		}
 	}
@@ -997,8 +1022,8 @@ func hasCrossLinkOrder(sql string) bool {
 // crossLinkOrderTarget returns the LINK target table for a cross-link ORDER BY
 // source table, or "".
 func crossLinkOrderTarget(table string) string {
-	if table == CcTable || table == CcPKTable {
-		return CpTable
+	if table == workload.CcTable || table == workload.CcPKTable {
+		return workload.CpTable
 	}
 	return ""
 }
@@ -1009,7 +1034,7 @@ func OpReadsTable(op history.Op, table string) bool {
 		return false
 	}
 	found := false
-	for _, st := range op.Request.Steps {
+	for _, st := range op.Request.Steps() {
 		p, err := syntax.Parse(st.SQL)
 		if err != nil {
 			continue
@@ -1062,7 +1087,7 @@ func writeKindsByTable(steps []history.Step) map[string]writeKindFlags {
 				name, del = st.Table.Name.Name, true
 			}
 		}
-		if name == "" || isMarkerTable(name) || (!ins && !upd && !anyUpd && !del) {
+		if name == "" || workload.IsMarkerTable(name) || (!ins && !upd && !anyUpd && !del) {
 			continue
 		}
 		if out == nil {
@@ -1083,18 +1108,18 @@ func writeKindsByTable(steps []history.Step) map[string]writeKindFlags {
 // workload, or nil otherwise.
 func multiBitmapIndexedColumns(table string) []string {
 	switch table {
-	case BmTable, TbmTable:
+	case workload.BmTable, workload.TbmTable:
 		return []string{"cat", "flag", "tags", "p"}
-	case AltTenantBitmap:
+	case workload.AltTenantBitmap:
 		return []string{"b1", "b2", "b3", "b4"}
-	case AltTenantTypes:
+	case workload.AltTenantTypes:
 		return nil
 	}
-	if table == "" || table == "t0" || table == TenantTablePrefix+"0" || table == MarkerTable || table == TenantMarkerTable {
+	if table == "" || table == "t0" || table == workload.TenantTablePrefix+"0" || table == workload.MarkerTable || table == workload.TenantMarkerTable {
 		return nil
 	}
 	if strings.HasPrefix(table, "t") || strings.HasPrefix(table, "d") {
-		if !slices.Contains([]string{NpTable, NcTable, ApTable, AcTable, EmTable}, table) {
+		if !slices.Contains([]string{workload.NpTable, workload.NcTable, workload.ApTable, workload.AcTable, workload.EmTable}, table) {
 			return []string{"b", "n"}
 		}
 	}
@@ -1201,10 +1226,11 @@ func purgedTenant(req *history.Request, step history.Step) string {
 		return ""
 	}
 	_, ok := p.Statement.(*syntax.PurgeTenant)
-	if !ok || !stepParamsMatch(p, len(step.Params)) {
+	if !ok || !workload.StepParamsMatch(p, len(step.Params)) {
 		return ""
 	}
-	tn, err := batchPurgedTenant(req.Tenant)
+	reqTn, _ := req.Tenant.Get()
+	tn, err := batchPurgedTenant(reqTn)
 	if err != nil {
 		return ""
 	}
@@ -1236,11 +1262,11 @@ func CountKillsAfterPurge(c *TxChecker, killed []int) uint64 {
 // ddlDMLMixRejected reports whether op is an ExecuteTx batch that mixes
 // DDL with a non-DDL statement and failed with INVALID_REQUEST.
 func ddlDMLMixRejected(op history.Op) bool {
-	if op.Outcome != history.Fail || op.Reason != reasons.InvalidRequest.Reason() || op.Request.Method != history.MethodExecuteTx {
+	if op.Outcome != history.Fail || op.Reason != reasons.InvalidRequest.Reason() || op.Request.Method() != history.MethodExecuteTx {
 		return false
 	}
 	var ddl, other bool
-	for _, step := range op.Request.Steps {
+	for _, step := range op.Request.Steps() {
 		p, err := syntax.Parse(step.SQL)
 		if err != nil {
 			continue
@@ -1258,10 +1284,10 @@ func ddlDMLMixRejected(op history.Op) bool {
 // tenantSharedRejected reports whether op is a request with a tenant ID that
 // accesses a shared table and failed with INVALID_REQUEST.
 func tenantSharedRejected(op history.Op) bool {
-	if op.Outcome != history.Fail || op.Reason != reasons.InvalidRequest.Reason() || op.Request.Tenant == "" {
+	if op.Outcome != history.Fail || op.Reason != reasons.InvalidRequest.Reason() || !op.Request.Tenant.IsSome() {
 		return false
 	}
-	for _, step := range op.Request.Steps {
+	for _, step := range op.Request.Steps() {
 		p, err := syntax.Parse(step.SQL)
 		if err != nil {
 			continue
@@ -1275,7 +1301,7 @@ func tenantSharedRejected(op history.Op) bool {
 			continue
 		}
 		for _, name := range tables {
-			if !IsTenantTable(name) && name != AltTenantTypes {
+			if !workload.IsTenantTable(name) && name != workload.AltTenantTypes {
 				return true
 			}
 		}
@@ -1286,10 +1312,10 @@ func tenantSharedRejected(op history.Op) bool {
 // crossTenantMultiShardQuery reports whether op is a succeeded Query with
 // empty tenant reading any tenant-partitioned table.
 func crossTenantMultiShardQuery(op history.Op) bool {
-	if op.Outcome != history.OK || op.Request.Method != history.MethodQuery || op.Request.Tenant != "" {
+	if op.Outcome != history.OK || op.Request.Method() != history.MethodQuery || op.Request.Tenant.IsSome() {
 		return false
 	}
-	for _, step := range op.Request.Steps {
+	for _, step := range op.Request.Steps() {
 		p, err := syntax.Parse(step.SQL)
 		if err != nil {
 			continue
@@ -1303,25 +1329,12 @@ func crossTenantMultiShardQuery(op history.Op) bool {
 			continue
 		}
 		for _, name := range spec.tables {
-			if IsTenantTable(name) || name == AltTenantTypes {
+			if workload.IsTenantTable(name) || name == workload.AltTenantTypes {
 				return true
 			}
 		}
 	}
 	return false
-}
-
-// CreatedTable returns the name of the table that the statement CREATE TABLE
-// sql creates, or "" when sql is not such a statement of the load.
-func CreatedTable(sql string) string {
-	f := strings.Fields(strings.TrimPrefix(sql, "CREATE TABLE "))
-	if len(f) >= 4 && f[0] == "IF" && f[1] == "NOT" && f[2] == "EXISTS" {
-		return f[3]
-	}
-	if len(f) >= 1 {
-		return f[0]
-	}
-	return ""
 }
 
 // The scenes of the load of the tenant types (test/harness/typeload.go). The checks of
@@ -1380,10 +1393,10 @@ var forcedScenes = map[string]struct {
 	scene      string
 	commitOnly bool
 }{
-	ForcedGlobalBeforeRead:  {SceneGlobalBeforeSharedRead, true},
-	ForcedGlobalBetweenRead: {SceneGlobalBetweenSharedRead, true},
-	ForcedSharedBeforeRead:  {SceneSharedBeforeSharedRead, false},
-	ForcedSharedBetweenRead: {SceneSharedBetweenSharedRead, false},
+	workload.ForcedGlobalBeforeRead:  {SceneGlobalBeforeSharedRead, true},
+	workload.ForcedGlobalBetweenRead: {SceneGlobalBetweenSharedRead, true},
+	workload.ForcedSharedBeforeRead:  {SceneSharedBeforeSharedRead, false},
+	workload.ForcedSharedBetweenRead: {SceneSharedBetweenSharedRead, false},
 }
 
 // countTenantTypeScenes counts the scenes of TenantTypeSceneNames that the
@@ -1418,17 +1431,20 @@ func (c *TxChecker) countTenantTypeScenes() {
 			}
 			continue
 		}
-		if f, ok := forcedScenes[op.Request.Forced]; ok {
-			if end, ran := forcedRunOf(c.ops, i); ran && (end == committed || !f.commitOnly) {
-				c.scenes[f.scene]++
+		if txBody, isTx := op.Request.Transaction(); isTx {
+			if forced, hasForced := txBody.Forced.Get(); hasForced {
+				if f, ok := forcedScenes[forced]; ok {
+					if end, ran := forcedRunOf(c.ops, i); ran && (end == committed || !f.commitOnly) {
+						c.scenes[f.scene]++
+					}
+				}
 			}
 		}
-		tn := op.Request.Tenant
-		if tn != "" && len(c.committed[i]) > 0 {
+		if tn, hasTn := op.Request.Tenant.Get(); hasTn && len(c.committed[i]) > 0 {
 			if written[idOf(tn)] == nil {
 				written[idOf(tn)] = map[string]bool{}
 			}
-			written[idOf(tn)][RefTypeName(tn)] = true
+			written[idOf(tn)][workload.RefTypeName(tn)] = true
 		}
 		if op.Outcome == history.Fail && (op.Reason == reasons.ReferenceViolation.Reason() || op.Reason == reasons.DependentsExist.Reason()) && c.touchesTenantTypeTables(i) {
 			c.scenes[SceneEnforcedLinkRefused]++
@@ -1442,7 +1458,7 @@ func (c *TxChecker) countTenantTypeScenes() {
 			if !ok {
 				continue
 			}
-			if q.CrossTenant && op.Request.Method == history.MethodQuery && crossCorrelated(q, scopes) {
+			if q.CrossTenant && op.Request.Method() == history.MethodQuery && crossCorrelated(q, scopes) {
 				c.scenes[SceneCrossCorrelated]++
 			}
 			if unenforcedMissing(res[j]) {
@@ -1457,7 +1473,7 @@ func (c *TxChecker) countTenantTypeScenes() {
 	}
 	for _, p := range c.purges() {
 		types := written[idOf(p.tenant)]
-		if len(types) >= 2 || len(types) == 1 && !types[RefTypeName(p.tenant)] {
+		if len(types) >= 2 || len(types) == 1 && !types[workload.RefTypeName(p.tenant)] {
 			c.scenes[ScenePurgeSameIDTenant]++
 		}
 	}

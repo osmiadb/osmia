@@ -12,6 +12,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -527,7 +528,7 @@ func (c *TxChecker) dlqStatements(i int) entryDLQStmts {
 	}
 	cc := c.consumers
 	tenant := keyspace.NoTenant()
-	if tn := c.ops[i].Request.Tenant; tn != "" {
+	if tn, ok := c.ops[i].Request.Tenant.Get(); ok {
 		tenant = sqlmodel.TenantKeyspace(tn)
 	}
 	group := func(name string) (cgroup, bool) {
@@ -595,7 +596,8 @@ func (c *TxChecker) dlqInserts(i int) ([]dlqInsert, error) {
 		if !ok || s.DeadLetters == nil {
 			continue
 		}
-		rows, err := c.dlqRows(i, j, s, op.Request.Steps[j].Params, op.Request.Tenant)
+		tn, _ := op.Request.Tenant.Get()
+		rows, err := c.dlqRows(i, j, s, op.Request.Steps()[j].Params, tn)
 		if err != nil {
 			return nil, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
 		}
@@ -631,7 +633,7 @@ func (c *TxChecker) dlqRows(i, j int, s *syntax.Insert, params []history.Value, 
 	}
 	target := col.Parts[0].Name
 	stream := target
-	if spec, ok := ConsumerSpecOf(target); ok {
+	if spec, ok := workload.ConsumerSpecOf(target); ok {
 		stream = spec.Stream
 	}
 	tuples, params, err := dlqTuples(s, params)
@@ -1026,7 +1028,7 @@ func (c *TxChecker) readSettlements(consumes []history.ConsumeRecord) {
 			if !ok {
 				continue
 			}
-			receipt, ok := sqlmodel.ParamOf(op.Request.Steps[j].Params, p)
+			receipt, ok := sqlmodel.ParamOf(op.Request.Steps()[j].Params, p)
 			if !ok || receipt.String == nil {
 				continue
 			}
@@ -1034,9 +1036,11 @@ func (c *TxChecker) readSettlements(consumes []history.ConsumeRecord) {
 				acts = append(acts, settleAct{action: settleActionOf(st), ev: d.ev, token: d.token, rec: -1})
 			}
 		}
-		for _, s := range op.Request.Settlements {
-			if d, ok := deliveryOf(s.Receipt); ok {
-				acts = append(acts, settleAct{action: s.Action, ev: d.ev, token: d.token, rec: -1})
+		if ex, ok := op.Request.ExecuteTx(); ok {
+			for _, s := range ex.Settlements {
+				if d, ok := deliveryOf(s.Receipt); ok {
+					acts = append(acts, settleAct{action: s.Action, ev: d.ev, token: d.token, rec: -1})
+				}
 			}
 		}
 		if len(acts) > 0 {
@@ -1451,7 +1455,7 @@ func (c *TxChecker) leftLegally(lsn logentry.LSN, ev cevent, ranged bool) bool {
 	if ce == nil || ce.removedAt != lsn {
 		return false
 	}
-	spec, ok := StreamSpecOf(c.streams.names[ce.stream])
+	spec, ok := workload.StreamSpecOf(c.streams.names[ce.stream])
 	return !ok || spec.MaxAge > 0 || spec.DropOldest
 }
 
@@ -2691,7 +2695,8 @@ func (c *TxChecker) checkPurge(lsn logentry.LSN, i int, shard ids.ShardID, write
 		if _, ok := st.(*syntax.PurgeTenant); !ok {
 			continue
 		}
-		tn, err := batchPurgedTenant(op.Request.Tenant)
+		opTn, _ := op.Request.Tenant.Get()
+		tn, err := batchPurgedTenant(opTn)
 		if err != nil {
 			continue
 		}
@@ -2728,14 +2733,14 @@ func (c *TxChecker) checkConsumerEnds() {
 	c.checkSeeksGave()
 	c.checkPauses()
 	effects := map[[2]string]int{}
-	for _, name := range []string{CwTable, CwTenantTable} {
+	for _, name := range []string{workload.CwTable, workload.CwTenantTable} {
 		id, ok := c.model.names[name]
 		if !ok {
 			continue
 		}
 		for _, r := range c.model.rows[id] {
 			if v := r.values[len(r.values)-1]; v.String != nil {
-				if consumer, event, ok := parseEffectKey(*v.String); ok {
+				if consumer, event, ok := workload.ParseEffectKey(*v.String); ok {
 					effects[[2]string{consumer, event}]++
 				}
 			}
@@ -2769,7 +2774,7 @@ func (c *TxChecker) checkProbes() {
 			continue
 		}
 		invariant := "EV-9"
-		if p.Step == ProbeExtendScheduled || p.Step == ProbeExtendVisibleAt {
+		if p.Step == workload.ProbeExtendScheduled || p.Step == workload.ProbeExtendVisibleAt {
 			invariant = "EV-5"
 		}
 		switch {
@@ -2904,7 +2909,7 @@ func (c *TxChecker) checkConsumerReads() {
 		res := results(op)
 		for j, s := range c.statements[i] {
 			name, ok := ConsumerRead(s)
-			if !ok || name == "" || j >= len(res) || op.Outcome != history.OK || op.Request.Tenant != "" {
+			if !ok || name == "" || j >= len(res) || op.Outcome != history.OK || op.Request.Tenant.IsSome() {
 				continue
 			}
 			lo, hi, ok := quiet(i)
@@ -2994,7 +2999,7 @@ func (c *TxChecker) checkConsumerDefs(b *batchRun, ch *entryChanges, add func(in
 			add("TX-2", "changes the name of the Consumer %s, which no statement of the batch creates", name)
 			continue
 		}
-		spec, ok := ConsumerSpecOf(name)
+		spec, ok := workload.ConsumerSpecOf(name)
 		d := ch.consumers[id]
 		if !ok || d == nil {
 			add("TX-2", "creates the Consumer %s, which the load does not have, or with no definition", name)
@@ -3015,7 +3020,7 @@ func (c *TxChecker) checkConsumerDefs(b *batchRun, ch *entryChanges, add func(in
 		}
 		name := cc.consumerName(id)
 		i := slices.IndexFunc(b.alteredConsumers, func(a *syntax.AlterConsumer) bool { return a.Name.Name.Name == name })
-		alter, ok := consumerAlterOf("ALTER CONSUMER " + name)
+		alter, ok := workload.ConsumerAlterOf("ALTER CONSUMER " + name)
 		if i < 0 {
 			add("TX-2", "writes the definition of the Consumer %s, which no statement of the batch changes", name)
 			continue

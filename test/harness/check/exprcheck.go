@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -66,7 +67,7 @@ func (c *TxChecker) checkErrors() error {
 			switch {
 			case !ok:
 				runs = false
-			case len(tables) == 1 && isMarkerTable(tables[0]) && want&ruleFailures == 0:
+			case len(tables) == 1 && workload.IsMarkerTable(tables[0]) && want&ruleFailures == 0:
 				continue
 			}
 			for _, name := range tables {
@@ -181,10 +182,11 @@ func (c *TxChecker) errorsAt(i int, stmts []int, tables []string, lsn logentry.L
 	if err != nil {
 		return 0, err
 	}
-	b := newBatchRun(st, &entryChanges{}, op.Request.Tenant)
+	tn, _ := op.Request.Tenant.Get()
+	b := newBatchRun(st, &entryChanges{}, tn)
 	c.outcomeHooks(b, c.leaderTime[lsn])
 	for _, j := range stmts {
-		res, err := b.run(c.statements[i][j], op.Request.Steps[j].Params)
+		res, err := b.run(c.statements[i][j], op.Request.Steps()[j].Params)
 		rows := b.takeOutcomes()
 		if sqlmodel.NotRun(err) {
 			return 0, fmt.Errorf("statement %d: %w", j, err)
@@ -195,7 +197,7 @@ func (c *TxChecker) errorsAt(i int, stmts []int, tables []string, lsn logentry.L
 		if err != nil {
 			break
 		}
-		if a := op.Request.Steps[j].Assert; a != nil {
+		if a := op.Request.Steps()[j].Assert; a != nil {
 			if n, ok := modelCount(res, rows); !ok {
 				b.fails |= sqlmodel.FailAssert
 			} else if !a.Holds(n) {

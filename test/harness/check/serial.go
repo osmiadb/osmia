@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -115,7 +116,9 @@ func CheckSerial(ops []history.Op, steps []SerialStep) []history.Violation {
 			continue
 		}
 		if len(s.Sends) > 0 {
-			id := [2]string{op.Request.Tenant, op.Request.Key}
+			tn, _ := op.Request.Tenant.Get()
+			key, _ := op.Request.Key().Get()
+			id := [2]string{tn, key}
 			if _, ok := keyed[id]; !ok {
 				keyOrder = append(keyOrder, id)
 			}
@@ -128,7 +131,7 @@ func CheckSerial(ops []history.Op, steps []SerialStep) []history.Violation {
 		if op.Outcome != history.OK || len(s.Sends) > 0 {
 			continue
 		}
-		if d := diffSerial(op.Response, s.Response, op.Request.Steps); d != "" {
+		if d := diffSerial(op.Response, s.Response, op.Request.Steps()); d != "" {
 			vs = append(vs, SerialViolation("the transaction of operation %d, committed at LSN %d, %s", op.ID, s.Commit, d))
 		}
 	}
@@ -141,7 +144,7 @@ func CheckSerial(ops []history.Op, steps []SerialStep) []history.Violation {
 		for _, s := range rs {
 			d := "fails with " + describeSerialError(s)
 			if s.Response != nil {
-				if d = diffSerial(op.Response, s.Response, op.Request.Steps); d == "" {
+				if d = diffSerial(op.Response, s.Response, op.Request.Steps()); d == "" {
 					break
 				}
 			}
@@ -173,7 +176,7 @@ func checkSerialSends(ops []history.Op, steps []SerialStep) []history.Violation 
 		if steps[k].Response == nil {
 			return "fails in the serial run"
 		}
-		return diffSerial(ops[i].Response, steps[k].Response, ops[i].Request.Steps)
+		return diffSerial(ops[i].Response, steps[k].Response, ops[i].Request.Steps())
 	}
 	if _, ok := matchSends(ops, candidates, succeeded, func(k, i int) bool { return !succeeded[i] || diff(k, i) == "" }); ok {
 		return nil
@@ -192,7 +195,9 @@ func checkSerialSends(ops []history.Op, steps []SerialStep) []history.Violation 
 		}
 	}
 	req := ops[steps[0].Op].Request
-	return []history.Violation{SerialViolation("the sends of the key %q of the tenant %q, committed at the LSNs %v, give the results of the serial run in no match of the sends to the commits: %s", req.Key, req.Tenant, lsns, strings.Join(diffs, "; "))}
+	reqKey, _ := req.Key().Get()
+	reqTn, _ := req.Tenant.Get()
+	return []history.Violation{SerialViolation("the sends of the key %q of the tenant %q, committed at the LSNs %v, give the results of the serial run in no match of the sends to the commits: %s", reqKey, reqTn, lsns, strings.Join(diffs, "; "))}
 }
 
 // describeSerialError returns the error of the step s in a form for a
@@ -221,7 +226,7 @@ func serialLeftOut(sql string) bool {
 	case *syntax.Emit:
 		// The Queues of the serial run deliver nothing, so their events
 		// stay, and their limits do not hold as in the run.
-		return isQueueName(s.Stream.Name.Name)
+		return workload.IsQueueName(s.Stream.Name.Name)
 	}
 	_, _, read := StreamRead(p.Statement)
 	_, consumers := ConsumerRead(p.Statement)
@@ -539,7 +544,7 @@ func CheckSerialState(state, serial history.Model) []history.Violation {
 			vs = append(vs, SerialViolation("the state after the serial run has the Stream %s, and the state of the run does not", name))
 		case da != db:
 			vs = append(vs, SerialViolation("the Stream %s has another definition in the state of the run than in the state after the serial run", name))
-		case (name == KeepStream || name == GlobalKeepStream) && !slices.Equal(a.streamEvents[name], b.streamEvents[name]):
+		case (name == workload.KeepStream || name == workload.GlobalKeepStream) && !slices.Equal(a.streamEvents[name], b.streamEvents[name]):
 			vs = append(vs, SerialViolation("the Stream %s has other events in the state of the run than in the state after the serial run: %s", name, describeRowDiff("the run", a.streamEvents[name], "the serial run", b.streamEvents[name])))
 		}
 	}
@@ -605,14 +610,15 @@ func (c *TxChecker) SerialSteps() ([]SerialStep, error) {
 	reads := make([][]SerialStep, len(commits)+1)
 	done := c.done()
 	for i, op := range c.ops {
-		if op.Request.Method == history.MethodQuery || op.Request.DryRun || c.marker[i] != 0 || op.Outcome != history.OK || onlyStreamReads(c.statements[i]) {
+		ex, isExec := op.Request.ExecuteTx()
+		if op.Request.Method() == history.MethodQuery || (isExec && ex.DryRun) || c.marker[i] != 0 || op.Outcome != history.OK || onlyStreamReads(c.statements[i]) {
 			continue
 		}
 		obs, err := c.observations(i)
 		if err != nil {
 			return nil, err
 		}
-		if len(obs) != len(op.Request.Steps) {
+		if len(obs) != len(op.Request.Steps()) {
 			return nil, fmt.Errorf("operation %d is a transaction without a marker that does not only read", op.ID)
 		}
 		if len(c.sharedLinearize) > 0 {

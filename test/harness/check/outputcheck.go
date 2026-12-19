@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
 // CheckOutputLeaks checks EL-1 on the errors of ops, on the RowErrors of
@@ -26,7 +27,7 @@ import (
 // the record of the Consumers consumes, with the receipts of its
 // deliveries.
 func CheckOutputLeaks(ops []history.Op, consumes []history.ConsumeRecord, lines []LogLine) []history.Violation {
-	values := map[string]string{PageTokenMarker: "a page_token", MarkerReceipt: "a receipt", MarkerEventName: "a name of an event", SwitchLabelMarker: "a label of ORDER BY SWITCH", FingerprintMarker: "an idempotency_fingerprint"}
+	values := map[string]string{workload.PageTokenMarker: "a page_token", workload.MarkerReceipt: "a receipt", workload.MarkerEventName: "a name of an event", workload.SwitchLabelMarker: "a label of ORDER BY SWITCH", workload.FingerprintMarker: "an idempotency_fingerprint"}
 	keep := func(v, what string) {
 		if v != "" {
 			values[v] = what
@@ -43,7 +44,7 @@ func CheckOutputLeaks(ops []history.Op, consumes []history.ConsumeRecord, lines 
 		// prefix of the base64 of the whole.
 		keep(base64.StdEncoding.EncodeToString([]byte(v[:len(v)-len(v)%3])), "an idempotency_fingerprint in base64")
 	}
-	keepBytes(FingerprintMarker)
+	keepBytes(workload.FingerprintMarker)
 	for v, what := range fenceTokenTexts(ops) {
 		keep(v, what)
 	}
@@ -54,11 +55,22 @@ func CheckOutputLeaks(ops []history.Op, consumes []history.ConsumeRecord, lines 
 	}
 	for _, op := range ops {
 		if op.Request != nil {
-			keepBytes(op.Request.Fingerprint)
-			for _, s := range op.Request.Settlements {
-				keep(s.Receipt, "a receipt")
-			}
-			for _, st := range op.Request.Steps {
+			op.Request.Match(history.RequestBodyCases[struct{}]{
+				ExecuteTx: func(b history.ExecuteTxRequest) struct{} {
+					for _, s := range b.Settlements {
+						keep(s.Receipt, "a receipt")
+					}
+					return struct{}{}
+				},
+				Query: func(history.QueryRequest) struct{} { return struct{}{} },
+				Transaction: func(b history.TransactionRequest) struct{} {
+					if fp, ok := b.Fingerprint.Get(); ok {
+						keepBytes(fp)
+					}
+					return struct{}{}
+				},
+			})
+			for _, st := range op.Request.Steps() {
 				keep(st.PageToken, "a page_token")
 				if strings.HasPrefix(st.SQL, "CANCEL ") || strings.HasPrefix(st.SQL, "ACK ") || strings.HasPrefix(st.SQL, "NAK ") || strings.HasPrefix(st.SQL, "DEFER ") || strings.HasPrefix(st.SQL, "TERM ") {
 					for _, v := range st.Params {

@@ -14,9 +14,9 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
@@ -83,13 +83,13 @@ func (f *sqlFront) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest) (
 	}
 	f.markers++
 	tn := dlqTenantRef(req.GetTenant())
-	op := txOp{method: history.MethodExecuteTx, tenant: tn, steps: append(steps, check.MarkerStepIn(tn, f.markers))}
+	op := workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: append(steps, workload.MarkerStepIn(tn, f.markers))}
 	o, reason, res, err := f.client.sendOp(f.ctx, f.life, sqlSkipCLIWorker, op, f.rec)
 	if err != nil {
 		f.err = errors.Join(f.err, err)
 		return nil, connect.NewError(connect.CodeInternal, err.Error())
 	}
-	if o != history.OK || res == nil || len(res.Results) != len(op.steps) {
+	if o != history.OK || res == nil || len(res.Results) != len(op.Steps) {
 		return nil, connect.NewError(connect.CodeUnavailable, fmt.Sprintf("the statement ended with the outcome %s and the reason %q", o, reason))
 	}
 	out := &osmiav1.ExecuteTxResponse{}
@@ -111,15 +111,15 @@ func (f *sqlFront) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest) (
 // constraint of their Stream. Their values are literals, which the serial
 // run sends as they are: the table has no AUTO_INCREMENT column.
 func sqlSkipStatements(base int64, table string) []string {
-	w := func(k int64) string { return *writerValue(base + k).String }
-	key := func(k int64, row int) int64 { return uniqueKeys + (base+k)*rowsPerBatch + int64(row) }
+	w := func(k int64) string { return *workload.WriterValue(base + k).String }
+	key := func(k int64, row int) int64 { return workload.UniqueKeys + (base+k)*workload.RowsPerBatch + int64(row) }
 	payload := func(k int64, n int) string {
-		return fmt.Sprintf("X'%x'", check.EventTag(base+k, n)+"cli")
+		return fmt.Sprintf("X'%x'", workload.EventTag(base+k, n)+"cli")
 	}
 	return []string{
-		fmt.Sprintf("INSERT INTO %s %s VALUES (%d, '%s', NULL, %d), (%d, '%s', NULL, NULL) ON ROW ERROR SKIP", table, insertColumns, key(1, 0), w(1), startAmount, key(1, 1), w(1)),
-		fmt.Sprintf("EMIT INTO ev_keep (type, payload, n) VALUES ('%s', %s, 1), ('%s', %s, -1) ON ROW ERROR SKIP", eventTypes[0], payload(2, 0), eventTypes[0], payload(2, 1)),
-		fmt.Sprintf("INSERT INTO dead_letters(%s) (type, payload, n) VALUES ('%s', %s, 1), ('%s', %s, -1) ON ROW ERROR SKIP", check.CwFanName, check.CwJobType, payload(3, 0), check.CwJobType, payload(3, 1)),
+		fmt.Sprintf("INSERT INTO %s %s VALUES (%d, '%s', NULL, %d), (%d, '%s', NULL, NULL) ON ROW ERROR SKIP", table, workload.InsertColumns, key(1, 0), w(1), workload.StartAmount, key(1, 1), w(1)),
+		fmt.Sprintf("EMIT INTO ev_keep (type, payload, n) VALUES ('%s', %s, 1), ('%s', %s, -1) ON ROW ERROR SKIP", workload.EventTypes[0], payload(2, 0), workload.EventTypes[0], payload(2, 1)),
+		fmt.Sprintf("INSERT INTO dead_letters(%s) (type, payload, n) VALUES ('%s', %s, 1), ('%s', %s, -1) ON ROW ERROR SKIP", workload.CwFanName, workload.CwJobType, payload(3, 0), workload.CwJobType, payload(3, 1)),
 	}
 }
 
@@ -137,7 +137,7 @@ type cliRowError struct {
 // front server that records its statements in rec. It returns whether the
 // command wrote a RowError, the violations of its exit code and of the
 // lines of its standard error, and an error when the harness failed.
-func runSQLSkipCLI(ctx context.Context, addr string, plan txLoad, rec *recorder, life int) (wrote bool, vs []history.Violation, err error) {
+func runSQLSkipCLI(ctx context.Context, addr string, plan workload.TxLoad, rec *recorder, life int) (wrote bool, vs []history.Violation, err error) {
 	client, err := newServerClient(addr, history.EntryGRPC)
 	if err != nil {
 		return false, nil, err
@@ -155,7 +155,7 @@ func runSQLSkipCLI(ctx context.Context, addr string, plan txLoad, rec *recorder,
 	srv.Config.Protocols = &protocols
 	srv.Start()
 	defer srv.Close()
-	args := []string{"sql", "--addr", srv.Listener.Addr().String(), "--format", "json", "--tenant", sqlmodel.TenantTypeName + ":" + plan.tenants[0], "-c", strings.Join(sqlSkipStatements(base, plan.tenantTables[0]), "; ")}
+	args := []string{"sql", "--addr", srv.Listener.Addr().String(), "--format", "json", "--tenant", sqlmodel.TenantTypeName + ":" + plan.Tenants[0], "-c", strings.Join(sqlSkipStatements(base, plan.TenantTables[0]), "; ")}
 	var stdout, stderr bytes.Buffer
 	code := cli.Run(ctx, args, cli.IO{
 		Stdin: strings.NewReader(""), Stdout: &stdout, Stderr: &stderr,

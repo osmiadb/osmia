@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/test/harness/history"
 
@@ -37,10 +38,12 @@ var exprScriptOutcomes = []history.Outcome{history.OK, history.OK, history.OK, h
 // change of a row to expressions of its values, a read that divides by 0,
 // inserts of the values of uuidv7() and NOW(), the Query of them, and a
 // batch that only reads expressions.
-func exprScriptRequests() []txOp {
-	batch := func(steps ...history.Step) txOp { return txOp{method: history.MethodExecuteTx, steps: steps} }
-	query := func(sql string, params ...history.Value) txOp {
-		return txOp{method: history.MethodQuery, steps: []history.Step{{SQL: sql, Params: params}}}
+func exprScriptRequests() []workload.TxOp {
+	batch := func(steps ...history.Step) workload.TxOp {
+		return workload.TxOp{Method: history.MethodExecuteTx, Steps: steps}
+	}
+	query := func(sql string, params ...history.Value) workload.TxOp {
+		return workload.TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: sql, Params: params}}}
 	}
 	row := func(k, i int64, d string) []history.Value {
 		return []history.Value{
@@ -51,27 +54,27 @@ func exprScriptRequests() []txOp {
 		}
 	}
 	read := "SELECT k, i * 2, d / 3, x.st.z.v, m['a'], json_value(j, '$.a[1].b'), CASE WHEN i > 0 THEN d ELSE 0 END FROM ex AS x ORDER BY k"
-	return []txOp{
+	return []workload.TxOp{
 		exprOpDDL: {
-			method: history.MethodExecuteTx,
-			steps:  []history.Step{{SQL: createMarkerTable}, {SQL: createExTable}, {SQL: createGenTable}},
-			key:    ddlMarkerKey(10),
+			Method: history.MethodExecuteTx,
+			Steps:  []history.Step{{SQL: workload.CreateMarkerTable}, {SQL: workload.CreateExTable}, {SQL: workload.CreateGenTable}},
+			Key:    workload.DDLMarkerKey(10),
 		},
 		exprOpSetup: batch(
 			history.Step{SQL: "INSERT INTO ex (k, i, d, a, m, st, j) VALUES ($p1, $p2, $p3, $p4, $p5, $p6, $p7), ($p8, $p9, $p10, $p11, $p12, $p13, $p14)", Params: slices.Concat(row(0, 7, "2.5"), row(3, 0, "-1.0001"))},
-			check.MarkerStep(1),
+			workload.MarkerStep(1),
 		),
 		exprOpRead:     query(read),
-		exprOpUpdate:   batch(history.Step{SQL: "UPDATE ex SET i = i + 1, d = round(d * 1.5, 4), st = st WHERE k = $p1", Params: []history.Value{history.Int64Value(0)}}, check.MarkerStep(2)),
+		exprOpUpdate:   batch(history.Step{SQL: "UPDATE ex SET i = i + 1, d = round(d * 1.5, 4), st = st WHERE k = $p1", Params: []history.Value{history.Int64Value(0)}}, workload.MarkerStep(2)),
 		exprOpDivision: query("SELECT k, 10 / i FROM ex WHERE k = $p1", history.Int64Value(3)),
 		exprOpIDs: batch(
 			history.Step{SQL: "INSERT INTO gen (u, m, i, t) VALUES (uuidv7(), $p1, $p2, NOW()), (uuidv7(), $p3, $p4, NOW())", Params: []history.Value{history.Int64Value(3), history.Int64Value(0), history.Int64Value(3), history.Int64Value(1)}},
-			check.MarkerStep(3),
+			workload.MarkerStep(3),
 		),
-		exprOpIDQuery: query(idQuery),
+		exprOpIDQuery: query(workload.IDQuery),
 		exprOpMoreIDs: batch(
 			history.Step{SQL: "INSERT INTO gen (u, m, i, t) VALUES (uuidv7(), $p1, $p2, NOW())", Params: []history.Value{history.Int64Value(4), history.Int64Value(0)}},
-			check.MarkerStep(4),
+			workload.MarkerStep(4),
 		),
 		exprOpReadOnly: batch(history.Step{SQL: read}, history.Step{SQL: "SELECT k, has(a, k), length(a) FROM ex WHERE k BETWEEN $p1 AND $p2 ORDER BY k", Params: []history.Value{history.Int64Value(0), history.Int64Value(5)}}),
 	}
@@ -134,7 +137,7 @@ func TestCheckTransactionsReportsAReadOfAnotherComputedValue(t *testing.T) {
 func TestCheckTransactionsReportsAnEntryWithAnotherComputedValue(t *testing.T) {
 	ops, commits, _ := exprScriptRun(t)
 	commits = slices.Clone(commits)
-	ex := tableAfter(t, commits, exTable)
+	ex := tableAfter(t, commits, workload.ExTable)
 	u := commitOf(t, commits, 2)
 	commits[u] = editEntry(t, commits[u], func(mutations []logentry.Mutation) []logentry.Mutation {
 		for k, eff := range mutations {
@@ -222,7 +225,7 @@ func TestCheckTransactionsReportsANowThatGoesBack(t *testing.T) {
 func TestCheckTransactionsReportsAnotherNowInOneTransaction(t *testing.T) {
 	ops, commits, _ := exprScriptRun(t)
 	commits = slices.Clone(commits)
-	gen := tableAfter(t, commits, check.GenTable)
+	gen := tableAfter(t, commits, workload.GenTable)
 	c := commitOf(t, commits, 3)
 	commits[c] = editEntry(t, commits[c], func(mutations []logentry.Mutation) []logentry.Mutation {
 		for k, eff := range mutations {

@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
 
@@ -17,9 +18,9 @@ import (
 func TestCommitterStartTakesTheSendThatTheFirstPassGaveTheCommit(t *testing.T) {
 	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	ops := []history.Op{
-		{Invoked: 0, Ended: 5, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Key: "k"}},
-		{Invoked: 10, Ended: 15, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Key: "k"}},
-		{Invoked: 20, Ended: 25, Outcome: history.Unknown, Request: &history.Request{Method: history.MethodExecuteTx, Key: "k"}},
+		{Invoked: 0, Ended: 5, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("k")}}},
+		{Invoked: 10, Ended: 15, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("k")}}},
+		{Invoked: 20, Ended: 25, Outcome: history.Unknown, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("k")}}},
 	}
 	c := makeSyntheticChecker(ops,
 		map[int][]logentry.LSN{0: {3, 7, 9}, 1: {3, 7, 9}, 2: {3, 7, 9}},

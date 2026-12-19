@@ -14,6 +14,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -420,10 +421,10 @@ func MeasureConsumerMemory(ctx context.Context, dir string) (ConsumerMemory, err
 // that waits for its pace runs.
 func measureNodeMemory(ctx context.Context, dir string, idle, active int) (heap int64, err error) {
 	setup := []string{
-		createTenantType,
-		"CREATE STREAM idle_s " + check.LoadEventColumns,
+		workload.CreateTenantType,
+		"CREATE STREAM idle_s " + workload.LoadEventColumns,
 		"CREATE CONSUMER idle_c ON idle_s WITH (max_inflight_per_tenant = 1000)",
-		"CREATE STREAM active_s " + check.LoadEventColumns,
+		"CREATE STREAM active_s " + workload.LoadEventColumns,
 		"CREATE CONSUMER active_c ON active_s",
 	}
 	if err := scaleWork(ctx, dir, setup, idle, active); err != nil {
@@ -496,10 +497,10 @@ func MeasureConsumerDisk(ctx context.Context, dir string) (ConsumerDisk, error) 
 // does. A nil flushAt flushes in no round.
 func MeasureConsumerDiskWithFlushes(ctx context.Context, dir string, flushAt func(round int) bool) (_ ConsumerDisk, err error) {
 	s, closeNode, err := openScaleNode(ctx, dir, 1,
-		createTenantType,
-		"CREATE STREAM disk_w "+check.LoadEventColumns+" WITH (max_age = '1 second')",
+		workload.CreateTenantType,
+		"CREATE STREAM disk_w "+workload.LoadEventColumns+" WITH (max_age = '1 second')",
 		"CREATE CONSUMER disk_wc ON disk_w WITH (max_inflight_per_tenant = 1000, dead_letter_max_age = '1 second')",
-		"CREATE STREAM disk_l "+check.LoadEventColumns+" WITH (max_age = '1 second')",
+		"CREATE STREAM disk_l "+workload.LoadEventColumns+" WITH (max_age = '1 second')",
 		"CREATE CONSUMER disk_lc ON disk_l START AT EARLIEST WITH (max_inflight_per_tenant = 1000, dead_letter_max_age = '1 second')",
 	)
 	if err != nil {

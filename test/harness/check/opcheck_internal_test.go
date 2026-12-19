@@ -5,7 +5,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
@@ -23,7 +25,7 @@ const alterKey = "ddl-m-7"
 // alterOps returns the history of one batch of ALTER TABLE with the key
 // alterKey, which succeeded.
 func alterOps() []history.Op {
-	return []history.Op{{ID: 0, Request: &history.Request{Method: history.MethodExecuteTx, Key: alterKey, Steps: []history.Step{{SQL: "ALTER TABLE t ADD COLUMN c Nullable(INT64)"}}}, Outcome: history.OK, Invoked: 0, Ended: 1}}
+	return []history.Op{{ID: 0, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some(alterKey), Steps: []history.Step{{SQL: "ALTER TABLE t ADD COLUMN c Nullable(INT64)"}}}}, Outcome: history.OK, Invoked: 0, Ended: 1}}
 }
 
 // alterFrames returns the frames of the entry of the batch of alterOps on
@@ -92,8 +94,8 @@ func TestCheckOnlineChangesReportsARewriteOfRows(t *testing.T) {
 // reason, and of the change, which ends with drop.
 func straddleOps(kind string, outcome history.Outcome, reason string, drop history.Outcome) []history.Op {
 	return []history.Op{
-		{ID: 0, Worker: 3, Request: &history.Request{Method: history.MethodTransaction, Straddle: kind, Steps: []history.Step{{SQL: "SELECT k, d FROM t WHERE k = 1"}}}, Outcome: outcome, Reason: reason, Invoked: 0, Ended: 5},
-		{ID: 1, Worker: 3, Request: &history.Request{Method: history.MethodExecuteTx, Key: "ddl-m-1", Steps: []history.Step{{SQL: "ALTER TABLE t DROP COLUMN d"}}}, Outcome: drop, Invoked: 2, Ended: 3},
+		{ID: 0, Worker: 3, Request: &history.Request{Body: history.TransactionRequest{Straddle: opt.Some(kind), Steps: []history.Step{{SQL: "SELECT k, d FROM t WHERE k = 1"}}}}, Outcome: outcome, Reason: reason, Invoked: 0, Ended: 5},
+		{ID: 1, Worker: 3, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("ddl-m-1"), Steps: []history.Step{{SQL: "ALTER TABLE t DROP COLUMN d"}}}}, Outcome: drop, Invoked: 2, Ended: 3},
 	}
 }
 
@@ -106,9 +108,9 @@ func straddleOps(kind string, outcome history.Outcome, reason string, drop histo
 // reason unusedReason, and the change, which succeeds.
 func partStraddleOps(used history.Outcome, usedReason string, unused history.Outcome, unusedReason string) []history.Op {
 	return []history.Op{
-		{ID: 0, Worker: 3, Request: &history.Request{Method: history.MethodTransaction, Straddle: StraddleUsedPartWrite, Steps: []history.Step{{SQL: "INSERT INTO t (k) VALUES (1)"}}}, Outcome: used, Reason: usedReason, Invoked: 0, Ended: 7},
-		{ID: 1, Worker: 3, Request: &history.Request{Method: history.MethodTransaction, Straddle: StraddleUnusedPartWrite, Steps: []history.Step{{SQL: "UPDATE t SET u = 'a' WHERE k = 2"}}}, Outcome: unused, Reason: unusedReason, Invoked: 1, Ended: 5},
-		{ID: 2, Worker: 3, Request: &history.Request{Method: history.MethodExecuteTx, Key: "ddl-m-1", Steps: []history.Step{{SQL: "ALTER TABLE t ALTER COLUMN v SET DEFAULT 'y'"}, {SQL: "ALTER TABLE t ALTER COLUMN p SET DATA TYPE DECIMAL(12, 2)"}}}, Outcome: history.OK, Invoked: 2, Ended: 3},
+		{ID: 0, Worker: 3, Request: &history.Request{Body: history.TransactionRequest{Straddle: opt.Some(workload.StraddleUsedPartWrite), Steps: []history.Step{{SQL: "INSERT INTO t (k) VALUES (1)"}}}}, Outcome: used, Reason: usedReason, Invoked: 0, Ended: 7},
+		{ID: 1, Worker: 3, Request: &history.Request{Body: history.TransactionRequest{Straddle: opt.Some(workload.StraddleUnusedPartWrite), Steps: []history.Step{{SQL: "UPDATE t SET u = 'a' WHERE k = 2"}}}}, Outcome: unused, Reason: unusedReason, Invoked: 1, Ended: 5},
+		{ID: 2, Worker: 3, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("ddl-m-1"), Steps: []history.Step{{SQL: "ALTER TABLE t ALTER COLUMN v SET DEFAULT 'y'"}, {SQL: "ALTER TABLE t ALTER COLUMN p SET DATA TYPE DECIMAL(12, 2)"}}}}, Outcome: history.OK, Invoked: 2, Ended: 3},
 	}
 }
 
@@ -124,26 +126,26 @@ func TestCheckOnlineChangesReportsASpuriousConflict(t *testing.T) {
 		kind, reason string
 		outcome      history.Outcome
 	}{
-		{StraddleReadOnly, "", history.OK},
-		{StraddleDisjointWrite, "", history.OK},
-		{StraddleWriteDropped, notFound, history.Fail},
-		{StraddleReadDroppedWrite, conflict, history.Fail},
-		{StraddleDisjointWrite, reasons.LeaderUnavailable.Reason(), history.Fail},
-		{StraddleIndexDisjointWrite, "", history.OK},
+		{workload.StraddleReadOnly, "", history.OK},
+		{workload.StraddleDisjointWrite, "", history.OK},
+		{workload.StraddleWriteDropped, notFound, history.Fail},
+		{workload.StraddleReadDroppedWrite, conflict, history.Fail},
+		{workload.StraddleDisjointWrite, reasons.LeaderUnavailable.Reason(), history.Fail},
+		{workload.StraddleIndexDisjointWrite, "", history.OK},
 	} {
 		if vs := CheckOnlineChanges(nil, straddleOps(tc.kind, tc.outcome, tc.reason, history.OK)); len(vs) > 0 {
 			t.Errorf("a Transaction of the kind %s that ended with %s %s: got the violations %v, want none", tc.kind, tc.outcome, tc.reason, vs)
 		}
 	}
-	if vs := CheckOnlineChanges(nil, straddleOps(StraddleDisjointWrite, history.Fail, conflict, history.Fail)); len(vs) > 0 {
+	if vs := CheckOnlineChanges(nil, straddleOps(workload.StraddleDisjointWrite, history.Fail, conflict, history.Fail)); len(vs) > 0 {
 		t.Errorf("a Transaction whose change failed: got the violations %v, want none", vs)
 	}
-	onlineReports(t, CheckOnlineChanges(nil, straddleOps(StraddleDisjointWrite, history.Fail, conflict, history.OK)), "OP-1", "failed with TX_CONFLICT, and the change gives it a commit")
-	onlineReports(t, CheckOnlineChanges(nil, straddleOps(StraddleReadOnly, history.Fail, notFound, history.OK)), "OP-1", "failed with OBJECT_NOT_FOUND")
-	onlineReports(t, CheckOnlineChanges(nil, straddleOps(StraddleIndexDisjointWrite, history.Fail, conflict, history.OK)), "OP-1", "of the kind index_disjoint_write", "failed with TX_CONFLICT")
-	onlineReports(t, CheckOnlineChanges(nil, straddleOps(StraddleReadDroppedWrite, history.Fail, notFound, history.OK)), "OP-1", "the change gives it TX_CONFLICT")
-	onlineReports(t, CheckOnlineChanges(nil, straddleOps(StraddleReadDroppedWrite, history.OK, "", history.OK)), "TX-3", "committed")
-	onlineReports(t, CheckOnlineChanges(nil, straddleOps(StraddleWriteDropped, history.OK, "", history.OK)), "TX-3", "gives it OBJECT_NOT_FOUND")
+	onlineReports(t, CheckOnlineChanges(nil, straddleOps(workload.StraddleDisjointWrite, history.Fail, conflict, history.OK)), "OP-1", "failed with TX_CONFLICT, and the change gives it a commit")
+	onlineReports(t, CheckOnlineChanges(nil, straddleOps(workload.StraddleReadOnly, history.Fail, notFound, history.OK)), "OP-1", "failed with OBJECT_NOT_FOUND")
+	onlineReports(t, CheckOnlineChanges(nil, straddleOps(workload.StraddleIndexDisjointWrite, history.Fail, conflict, history.OK)), "OP-1", "of the kind index_disjoint_write", "failed with TX_CONFLICT")
+	onlineReports(t, CheckOnlineChanges(nil, straddleOps(workload.StraddleReadDroppedWrite, history.Fail, notFound, history.OK)), "OP-1", "the change gives it TX_CONFLICT")
+	onlineReports(t, CheckOnlineChanges(nil, straddleOps(workload.StraddleReadDroppedWrite, history.OK, "", history.OK)), "TX-3", "committed")
+	onlineReports(t, CheckOnlineChanges(nil, straddleOps(workload.StraddleWriteDropped, history.OK, "", history.OK)), "TX-3", "gives it OBJECT_NOT_FOUND")
 }
 
 // TestCheckOnlineChangesReportsAWriteAcrossAChangeOfAPartThatItUsed gives
@@ -173,7 +175,7 @@ func TestCheckOnlineChangesReportsAWriteAcrossAChangeOfAPartThatItUsed(t *testin
 // TYPE_MISMATCH of a request of another worker is for checkErrors.
 func TestCheckOnlineChangesReportsARequestOnAnOldDefinition(t *testing.T) {
 	planned := func(id int, outcome history.Outcome, reason string) history.Op {
-		return history.Op{ID: id, Request: &history.Request{Method: history.MethodExecuteTx, Planned: true, MinCatalogVersion: "9", Steps: []history.Step{{SQL: "INSERT INTO t (k, s) VALUES (1, $p1)"}}}, Outcome: outcome, Reason: reason, Invoked: 2 * id, Ended: 2*id + 1}
+		return history.Op{ID: id, Request: &history.Request{Planned: true, MinCatalogVersion: opt.Some("9"), Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "INSERT INTO t (k, s) VALUES (1, $p1)"}}}}, Outcome: outcome, Reason: reason, Invoked: 2 * id, Ended: 2*id + 1}
 	}
 	mismatch := reasons.TypeMismatch.Reason()
 	if vs := CheckOnlineChanges(nil, []history.Op{planned(0, history.OK, ""), planned(1, history.OK, "")}); len(vs) > 0 {
@@ -195,7 +197,7 @@ func TestCheckOnlineChangesReportsARequestOnAnOldDefinition(t *testing.T) {
 // that is neither the one that the change gives them nor one without an
 // answer of the server: each breaks OP-1.
 func TestCheckOnlineChangesReportsAnyOtherFailureOfAStraddle(t *testing.T) {
-	for _, kind := range []string{StraddleReadOnly, StraddleDisjointWrite, StraddleIndexDisjointWrite, StraddleWriteDropped, StraddleReadDroppedWrite} {
+	for _, kind := range []string{workload.StraddleReadOnly, workload.StraddleDisjointWrite, workload.StraddleIndexDisjointWrite, workload.StraddleWriteDropped, workload.StraddleReadDroppedWrite} {
 		for _, reason := range []string{reasons.NotNullViolation.Reason(), reasons.TypeMismatch.Reason(), reasons.ObjectAlreadyExists.Reason()} {
 			vs := CheckOnlineChanges(nil, straddleOps(kind, history.Fail, reason, history.OK))
 			if len(vs) != 1 || vs[0].Invariant != "OP-1" || !strings.Contains(vs[0].Message, "failed with "+reason) {
@@ -218,7 +220,7 @@ func TestCheckOnlineChangesReportsAnyOtherFailureOfAStraddle(t *testing.T) {
 // breaks nothing; with another reason, it is a violation.
 func TestCheckOnlineChangesReportsAnyOtherFailureOfAPlannedRequest(t *testing.T) {
 	planned := func(id int, outcome history.Outcome, reason string) history.Op {
-		return history.Op{ID: id, Request: &history.Request{Method: history.MethodExecuteTx, Planned: true, Steps: []history.Step{{SQL: "ALTER TABLE t ALTER COLUMN s DROP FIELD a"}}}, Outcome: outcome, Reason: reason, Invoked: 2 * id, Ended: 2*id + 1}
+		return history.Op{ID: id, Request: &history.Request{Planned: true, Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "ALTER TABLE t ALTER COLUMN s DROP FIELD a"}}}}, Outcome: outcome, Reason: reason, Invoked: 2 * id, Ended: 2*id + 1}
 	}
 	for _, reason := range []string{reasons.InvalidState.Reason(), reasons.SqlSyntax.Reason(), reasons.AssertionFailed.Reason()} {
 		vs := CheckOnlineChanges(nil, []history.Op{planned(0, history.OK, ""), planned(1, history.Fail, reason)})
@@ -232,7 +234,7 @@ func TestCheckOnlineChangesReportsAnyOtherFailureOfAPlannedRequest(t *testing.T)
 		}
 	}
 	fails := planned(0, history.Fail, reasons.ObjectNotFound.Reason())
-	fails.Request.FailsWith = reasons.ObjectNotFound.Reason()
+	fails.Request.FailsWith = opt.Some(reasons.ObjectNotFound.Reason())
 	onlineReports(t, CheckOnlineChanges(nil, []history.Op{fails, planned(1, history.Fail, reasons.InvalidState.Reason())}), "OP-1", "operation 1")
 	fails.Reason = reasons.InvalidState.Reason()
 	onlineReports(t, CheckOnlineChanges(nil, []history.Op{fails}), "OP-1", "operation 0", "failed with INVALID_STATE")
@@ -247,7 +249,11 @@ func TestCheckOnlineChangesReportsAnyOtherFailureOfAPlannedRequest(t *testing.T)
 // OP-1.
 func TestCheckOnlineChangesExcusesAPlannedBatchThatKeptConflicting(t *testing.T) {
 	planned := func(id int, method string, outcome history.Outcome, reason string) history.Op {
-		return history.Op{ID: id, Request: &history.Request{Method: method, Planned: true, MinCatalogVersion: "9", Steps: []history.Step{{SQL: "UPDATE t SET w = NULL WHERE k = 0"}}}, Outcome: outcome, Reason: reason, Invoked: 2 * id, Ended: 2*id + 1}
+		var body history.RequestBody = history.ExecuteTxRequest{Steps: []history.Step{{SQL: "UPDATE t SET w = NULL WHERE k = 0"}}}
+		if method == history.MethodTransaction {
+			body = history.TransactionRequest{Steps: []history.Step{{SQL: "UPDATE t SET w = NULL WHERE k = 0"}}}
+		}
+		return history.Op{ID: id, Request: &history.Request{Planned: true, MinCatalogVersion: opt.Some("9"), Body: body}, Outcome: outcome, Reason: reason, Invoked: 2 * id, Ended: 2*id + 1}
 	}
 	conflict := reasons.TxConflict.Reason()
 	if vs := CheckOnlineChanges(nil, []history.Op{planned(0, history.MethodExecuteTx, history.OK, ""), planned(1, history.MethodExecuteTx, history.Fail, conflict), planned(2, history.MethodExecuteTx, history.Fail, reasons.TypeMismatch.Reason())}); len(vs) > 0 {

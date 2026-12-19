@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -82,8 +83,10 @@ func onlineViolation(invariant, format string, args ...any) history.Violation {
 func CheckOnlineChanges(frames []commitlog.FrameEntry, ops []history.Op) []history.Violation {
 	alters := map[string]bool{}
 	for _, op := range ops {
-		if op.Request != nil && op.Request.Key != "" && immediateAlters(op.Request.Steps) {
-			alters[op.Request.Key] = true
+		if op.Request != nil && immediateAlters(op.Request.Steps()) {
+			if key, ok := op.Request.Key().Get(); ok && key != "" {
+				alters[key] = true
+			}
 		}
 	}
 	vs := append(checkStraddles(ops), checkPlanned(ops)...)
@@ -233,11 +236,15 @@ type straddleRun struct {
 // Transaction ran. ok is false otherwise.
 func straddleOf(ops []history.Op, i int) (st straddleRun, ok bool) {
 	tx := ops[i]
-	if tx.Request == nil || tx.Request.Straddle == "" || tx.Outcome == history.Unknown || tx.Ended < 0 || tx.Cut {
+	if tx.Request == nil || tx.Outcome == history.Unknown || tx.Ended < 0 || tx.Cut {
+		return straddleRun{}, false
+	}
+	txBody, ok := tx.Request.Transaction()
+	if !ok || !txBody.Straddle.IsSome() {
 		return straddleRun{}, false
 	}
 	for _, op := range ops {
-		if op.Worker != tx.Worker || op.Invoked <= tx.Invoked || op.Invoked >= tx.Ended || op.Request == nil || op.Request.Method == history.MethodTransaction || !immediateAlters(op.Request.Steps) {
+		if op.Worker != tx.Worker || op.Invoked <= tx.Invoked || op.Invoked >= tx.Ended || op.Request == nil || op.Request.Method() == history.MethodTransaction || !immediateAlters(op.Request.Steps()) {
 			continue
 		}
 		return straddleRun{tx: tx, change: op}, op.Outcome == history.OK
@@ -251,10 +258,12 @@ const committed = "a commit"
 // expect returns how the Transaction of st ends, as the rules of the
 // changes say: committed, or the reason of its error.
 func (st straddleRun) expect() string {
-	switch st.tx.Request.Straddle {
-	case StraddleWriteDropped:
+	txBody, _ := st.tx.Request.Transaction()
+	straddle, _ := txBody.Straddle.Get()
+	switch straddle {
+	case workload.StraddleWriteDropped:
 		return reasons.ObjectNotFound.Reason()
-	case StraddleReadDroppedWrite, StraddleUsedPartWrite, StraddleIndexScannedWrite:
+	case workload.StraddleReadDroppedWrite, workload.StraddleUsedPartWrite, workload.StraddleIndexScannedWrite:
 		return reasons.TxConflict.Reason()
 	}
 	return committed
@@ -280,24 +289,18 @@ func checkStraddles(ops []history.Op) []history.Violation {
 			continue
 		}
 		want, got := st.expect(), st.got()
+		txBody, _ := st.tx.Request.Transaction()
+		straddle, _ := txBody.Straddle.Get()
 		switch {
 		case got == want:
 		case got == committed:
-			vs = append(vs, onlineViolation("TX-3", "operation %d, a Transaction of the kind %s across the change of operation %d, committed, and the change gives it %s, as its run after the change in the commit order fails or gives another result", st.tx.ID, st.tx.Request.Straddle, st.change.ID, want))
-		case NoAnswer(got):
+			vs = append(vs, onlineViolation("TX-3", "operation %d, a Transaction of the kind %s across the change of operation %d, committed, and the change gives it %s, as its run after the change in the commit order fails or gives another result", st.tx.ID, straddle, st.change.ID, want))
+		case workload.NoAnswer(got):
 		default:
-			vs = append(vs, onlineViolation("OP-1", "operation %d, a Transaction of the kind %s across the change of operation %d, failed with %s, and the change gives it %s: %s", st.tx.ID, st.tx.Request.Straddle, st.change.ID, got, want, strings.TrimSpace(st.tx.Error)))
+			vs = append(vs, onlineViolation("OP-1", "operation %d, a Transaction of the kind %s across the change of operation %d, failed with %s, and the change gives it %s: %s", st.tx.ID, straddle, st.change.ID, got, want, strings.TrimSpace(st.tx.Error)))
 		}
 	}
 	return vs
-}
-
-// NoAnswer reports whether a request that failed with the reason has no
-// answer of a server that ran it: no reason, of an error of the connection
-// or of a server that a fault ended, or LEADER_UNAVAILABLE, of a server that
-// stops.
-func NoAnswer(reason string) bool {
-	return reason == "" || reason == reasons.LeaderUnavailable.Reason()
 }
 
 // oldDefinition holds the reasons of the errors of a statement that runs on a
@@ -326,7 +329,7 @@ var oldDefinition = map[string]bool{
 // in any life. The batch committed nothing, which the check of the
 // transactions checks.
 func keptConflicting(op history.Op) bool {
-	return op.Request.Method == history.MethodExecuteTx && op.Reason == reasons.TxConflict.Reason()
+	return op.Request.Method() == history.MethodExecuteTx && op.Reason == reasons.TxConflict.Reason()
 }
 
 // checkPlanned checks the requests of the worker of the changes of ops, in
@@ -345,13 +348,15 @@ func checkPlanned(ops []history.Op) []history.Violation {
 			continue
 		}
 		life := op.Request.Life
+		failsWith, hasFail := op.Request.FailsWith.Get()
+		minCat, _ := op.Request.MinCatalogVersion.Get()
 		switch {
 		case broken[life], op.Outcome == history.OK:
-		case op.Outcome == history.Fail && op.Request.FailsWith != "" && op.Reason == op.Request.FailsWith:
-		case op.Outcome == history.Fail && (NoAnswer(op.Reason) || keptConflicting(op)):
+		case op.Outcome == history.Fail && hasFail && op.Reason == failsWith:
+		case op.Outcome == history.Fail && (workload.NoAnswer(op.Reason) || keptConflicting(op)):
 			broken[life] = true
 		case op.Outcome == history.Fail && oldDefinition[op.Reason]:
-			vs = append(vs, onlineViolation("SH-3", "operation %d of the worker of the changes, with the catalog version %q of the changes before it, which succeeded, failed with %s, an error of a definition before them: %s", op.ID, op.Request.MinCatalogVersion, op.Reason, strings.TrimSpace(op.Error)))
+			vs = append(vs, onlineViolation("SH-3", "operation %d of the worker of the changes, with the catalog version %q of the changes before it, which succeeded, failed with %s, an error of a definition before them: %s", op.ID, minCat, op.Reason, strings.TrimSpace(op.Error)))
 			broken[life] = true
 		case op.Outcome == history.Fail:
 			vs = append(vs, onlineViolation("OP-1", "operation %d of the worker of the changes, after the requests before it succeeded, failed with %s, which its plan does not give it: %s", op.ID, op.Reason, strings.TrimSpace(op.Error)))

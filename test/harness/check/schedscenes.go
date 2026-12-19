@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -68,18 +69,20 @@ var ScheduledSceneNames = []string{
 func (c *TxChecker) countScheduledScenes() error {
 	s := Scenes{SceneTimeAtCommit: 0, SceneCancelAndVisibility: 0, SceneNamedEmitsOverlap: 0, SceneVisibleAtLimit: 0, SceneVisibleBeyondLimit: 0, SceneEventCheckRejected: 0, SceneCancelNamed: c.streams.namedCancels}
 	for _, ce := range c.streams.byID {
-		if ce.event.VisibleAt-ce.event.EmittedAt == VisibleLimit.Microseconds() {
+		if ce.event.VisibleAt-ce.event.EmittedAt == workload.VisibleLimit.Microseconds() {
 			s[SceneVisibleAtLimit]++
 		}
 	}
 	done := c.done()
 	for i, op := range c.ops {
-		if r := op.Request; r != nil && r.FailsWith != "" && !r.Planned && op.Outcome == history.Fail && op.Reason == r.FailsWith {
-			switch r.FailsWith {
-			case reasons.InvalidValue.Reason():
-				s[SceneVisibleBeyondLimit]++
-			case reasons.CheckViolation.Reason():
-				s[SceneEventCheckRejected]++
+		if r := op.Request; r != nil && !r.Planned && op.Outcome == history.Fail {
+			if failsWith, hasFail := r.FailsWith.Get(); hasFail && op.Reason == failsWith {
+				switch failsWith {
+				case reasons.InvalidValue.Reason():
+					s[SceneVisibleBeyondLimit]++
+				case reasons.CheckViolation.Reason():
+					s[SceneEventCheckRejected]++
+				}
 			}
 		}
 		at := c.committed[i]
@@ -137,7 +140,7 @@ func (c *TxChecker) cancelLost(i int, lower logentry.LSN) bool {
 		if !ok {
 			continue
 		}
-		text, ok := cancelOf(cs, op.Request.Steps[j].Params)
+		text, ok := cancelOf(cs, op.Request.Steps()[j].Params)
 		if !ok {
 			continue
 		}
@@ -167,13 +170,17 @@ func (c *TxChecker) emitNames(i int) []emitName {
 		if !ok || e.Visibility == nil || e.Visibility.Named == nil {
 			continue
 		}
-		if w, err := emitOf(e, op.Request.Steps[j].Params); err == nil && w.hasName {
-			out = append(out, emitName{stream: w.stream, tenant: op.Request.Tenant, name: w.name})
+		opTn, _ := op.Request.Tenant.Get()
+		if w, err := emitOf(e, op.Request.Steps()[j].Params); err == nil && w.hasName {
+			out = append(out, emitName{stream: w.stream, tenant: opTn, name: w.name})
 		}
 	}
-	for _, e := range op.Request.Emits {
-		if e.Name != "" {
-			out = append(out, emitName{stream: e.Stream, tenant: op.Request.Tenant, name: e.Name})
+	if ex, ok := op.Request.ExecuteTx(); ok {
+		opTn, _ := op.Request.Tenant.Get()
+		for _, e := range ex.Emits {
+			if e.Name != "" {
+				out = append(out, emitName{stream: e.Stream, tenant: opTn, name: e.Name})
+			}
 		}
 	}
 	return out
@@ -213,7 +220,7 @@ func (c *TxChecker) namedEmitsOverlap() uint64 {
 // CountLifeScheduledScenes counts the scenes of the scheduled events that
 // the kills and the jumps of the clock of the lives of a run on a server
 // ends show, with the history and the committed entries that c checked.
-func CountLifeScheduledScenes(c *TxChecker, ends LifeEnds) Scenes {
+func CountLifeScheduledScenes(c *TxChecker, ends workload.LifeEnds) Scenes {
 	s := Scenes{SceneVisibleAfterKill: 0, SceneClockBackWhileScheduled: 0}
 	for _, ce := range c.streams.byID {
 		i, ok := c.commitOp[ce.lsn]

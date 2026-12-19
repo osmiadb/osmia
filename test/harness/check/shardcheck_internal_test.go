@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
@@ -29,12 +30,8 @@ func TestCheckCatalogSyncAllowsUnknownDropCommittedAfterCreate(t *testing.T) {
 
 	makeDDLOp := func(id int, sql string, outcome history.Outcome, invoked, ended int) history.Op {
 		return history.Op{
-			ID: id,
-			Request: &history.Request{
-				Method: history.MethodExecuteTx,
-				Life:   0,
-				Steps:  []history.Step{{SQL: sql}},
-			},
+			ID:      id,
+			Request: &history.Request{Life: 0, Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: sql}}}},
 			Outcome: outcome,
 			Invoked: invoked,
 			Ended:   ended,
@@ -43,12 +40,8 @@ func TestCheckCatalogSyncAllowsUnknownDropCommittedAfterCreate(t *testing.T) {
 
 	makeNotFoundInsertOp := func(id, invoked, ended int) history.Op {
 		return history.Op{
-			ID: id,
-			Request: &history.Request{
-				Method: history.MethodExecuteTx,
-				Life:   0,
-				Steps:  []history.Step{{SQL: insertSQL}},
-			},
+			ID:      id,
+			Request: &history.Request{Life: 0, Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: insertSQL}}}},
 			Outcome: history.Fail,
 			Reason:  reasons.ObjectNotFound.Reason(),
 			Error:   "the table d0 does not exist",
@@ -108,13 +101,8 @@ func TestCheckCatalogSyncHandlesReplayedKeyedCreateTable(t *testing.T) {
 			res = &history.Response{Replayed: replayedResp}
 		}
 		return history.Op{
-			ID: id,
-			Request: &history.Request{
-				Method: history.MethodExecuteTx,
-				Life:   0,
-				Key:    k,
-				Steps:  []history.Step{{SQL: sql}},
-			},
+			ID:       id,
+			Request:  &history.Request{Life: 0, Body: history.ExecuteTxRequest{Key: opt.Some(k), Steps: []history.Step{{SQL: sql}}}},
 			Outcome:  outcome,
 			Response: res,
 			Invoked:  invoked,
@@ -124,12 +112,8 @@ func TestCheckCatalogSyncHandlesReplayedKeyedCreateTable(t *testing.T) {
 
 	makeNotFoundSelect := func(id, invoked, ended int) history.Op {
 		return history.Op{
-			ID: id,
-			Request: &history.Request{
-				Method: history.MethodQuery,
-				Life:   0,
-				Steps:  []history.Step{{SQL: selectSQL}},
-			},
+			ID:      id,
+			Request: &history.Request{Life: 0, Body: history.QueryRequest{Step: history.Step{SQL: selectSQL}}},
 			Outcome: history.Fail,
 			Reason:  reasons.ObjectNotFound.Reason(),
 			Error:   "the table d0 does not exist",

@@ -7,7 +7,9 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -27,30 +29,30 @@ import (
 // keeps its internal row ID until a write of it, and takes away the two
 // links to that table, so that a delete of the row that they named
 // succeeds. The reads at the end see the rows through the changes.
-func alterScriptRequests() []txOp {
-	ddl := func(m int64, sqls ...string) txOp {
-		op := txOp{method: history.MethodExecuteTx, key: ddlMarkerKey(m)}
+func alterScriptRequests() []workload.TxOp {
+	ddl := func(m int64, sqls ...string) workload.TxOp {
+		op := workload.TxOp{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(m)}
 		for _, sql := range sqls {
-			op.steps = append(op.steps, history.Step{SQL: sql})
+			op.Steps = append(op.Steps, history.Step{SQL: sql})
 		}
 		return op
 	}
 	renames := ddl(7, "ALTER TABLE t RENAME COLUMN n TO m", "ALTER TABLE t RENAME TO u")
-	return []txOp{
-		ddl(1, createMarkerTable, "CREATE TABLE t (k INT64, n INT64, s Struct(a INT64, b Nullable(STRING)), PRIMARY KEY (k))", "CREATE TABLE x (k INT64, n INT64, PRIMARY KEY (k), INDEX (n))",
+	return []workload.TxOp{
+		ddl(1, workload.CreateMarkerTable, "CREATE TABLE t (k INT64, n INT64, s Struct(a INT64, b Nullable(STRING)), PRIMARY KEY (k))", "CREATE TABLE x (k INT64, n INT64, PRIMARY KEY (k), INDEX (n))",
 			"CREATE TABLE y (k INT64, p Nullable(INT64), q Nullable(INT64), PRIMARY KEY (k), LINK pl (p) TO x ENFORCED, LINK ql (q) TO x ENFORCED, INDEX (p), INDEX (q))"),
-		{method: history.MethodExecuteTx, steps: []history.Step{{SQL: "INSERT INTO t (k, n, s) VALUES (1, 10, $p1)", Params: []history.Value{history.StructValue(history.Int64Value(1), history.StringValue("x"))}}, {SQL: "INSERT INTO x (k, n) VALUES (1, 10)"}, {SQL: "INSERT INTO y (k, p, q) VALUES (1, 1, 1)"}, check.MarkerStep(2)}},
+		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "INSERT INTO t (k, n, s) VALUES (1, 10, $p1)", Params: []history.Value{history.StructValue(history.Int64Value(1), history.StringValue("x"))}}, {SQL: "INSERT INTO x (k, n) VALUES (1, 10)"}, {SQL: "INSERT INTO y (k, p, q) VALUES (1, 1, 1)"}, workload.MarkerStep(2)}},
 		ddl(3, "ALTER TABLE t ADD COLUMN c INT64 DEFAULT 5"),
 		ddl(4, "ALTER TABLE t ALTER COLUMN s DROP FIELD a", "ALTER TABLE t ALTER COLUMN s ADD FIELD a Nullable(INT64)"),
-		{method: history.MethodExecuteTx, steps: []history.Step{{SQL: "INSERT INTO t (k, n, s) VALUES (2, 20, $p1)", Params: []history.Value{history.StructValue(history.StringValue("y"), history.Int64Value(7))}}, check.MarkerStep(5)}},
-		{method: history.MethodTransaction, steps: []history.Step{{SQL: "UPDATE t SET n = n + 1 WHERE k = 1"}}, between: &renames, decide: func([]history.StepResult) ([]history.Step, bool) {
-			return []history.Step{check.MarkerStep(6)}, false
+		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "INSERT INTO t (k, n, s) VALUES (2, 20, $p1)", Params: []history.Value{history.StructValue(history.StringValue("y"), history.Int64Value(7))}}, workload.MarkerStep(5)}},
+		{Method: history.MethodTransaction, Steps: []history.Step{{SQL: "UPDATE t SET n = n + 1 WHERE k = 1"}}, Between: &renames, Decide: func([]history.StepResult) ([]history.Step, bool) {
+			return []history.Step{workload.MarkerStep(6)}, false
 		}},
 		ddl(8, "ALTER TABLE x DROP INDEX (n)"),
-		{method: history.MethodExecuteTx, steps: []history.Step{{SQL: "UPDATE x SET n = 11 WHERE k = 1"}, check.MarkerStep(9)}},
+		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "UPDATE x SET n = 11 WHERE k = 1"}, workload.MarkerStep(9)}},
 		ddl(10, "ALTER TABLE y DROP LINK pl", "ALTER TABLE y DROP LINK ql", "ALTER TABLE y DROP COLUMN q"),
-		{method: history.MethodExecuteTx, steps: []history.Step{{SQL: "DELETE FROM x WHERE k = 1"}, check.MarkerStep(11)}},
-		{method: history.MethodQuery, steps: []history.Step{selectAll("u")}},
+		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "DELETE FROM x WHERE k = 1"}, workload.MarkerStep(11)}},
+		{Method: history.MethodQuery, Steps: []history.Step{workload.SelectAll("u")}},
 	}
 }
 
@@ -103,20 +105,20 @@ func TestCheckSerialRenamesTheSetColumnOfAnUpdateOfNoRow(t *testing.T) {
 		name, tenant string
 		setup        []history.Step
 	}{
-		{name: "without a tenant", setup: []history.Step{{SQL: createMarkerTable}, {SQL: "CREATE TABLE t (k INT64, n INT64, PRIMARY KEY (k))"}}},
-		{name: "with a tenant", tenant: "a", setup: []history.Step{{SQL: createTenantType}, {SQL: createTenantMarkerTable}, {SQL: "CREATE TABLE t (g h_tenant, k INT64, n INT64, PRIMARY KEY (k)) TENANT KEY (g)"}}},
+		{name: "without a tenant", setup: []history.Step{{SQL: workload.CreateMarkerTable}, {SQL: "CREATE TABLE t (k INT64, n INT64, PRIMARY KEY (k))"}}},
+		{name: "with a tenant", tenant: "a", setup: []history.Step{{SQL: workload.CreateTenantType}, {SQL: workload.CreateTenantMarkerTable}, {SQL: "CREATE TABLE t (g h_tenant, k INT64, n INT64, PRIMARY KEY (k)) TENANT KEY (g)"}}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			rename := txOp{method: history.MethodExecuteTx, key: ddlMarkerKey(4), steps: []history.Step{{SQL: "ALTER TABLE t RENAME COLUMN n TO m"}}}
-			reqs := []txOp{
-				{method: history.MethodExecuteTx, key: ddlMarkerKey(1), steps: c.setup},
-				{method: history.MethodTransaction, tenant: c.tenant, steps: []history.Step{{SQL: "UPDATE t SET n = 1 WHERE k = 1"}}, between: &rename, decide: func([]history.StepResult) ([]history.Step, bool) {
-					return []history.Step{check.MarkerStepIn(c.tenant, 3)}, false
+			rename := workload.TxOp{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(4), Steps: []history.Step{{SQL: "ALTER TABLE t RENAME COLUMN n TO m"}}}
+			reqs := []workload.TxOp{
+				{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(1), Steps: c.setup},
+				{Method: history.MethodTransaction, Tenant: c.tenant, Steps: []history.Step{{SQL: "UPDATE t SET n = 1 WHERE k = 1"}}, Between: &rename, Decide: func([]history.StepResult) ([]history.Step, bool) {
+					return []history.Step{workload.MarkerStepIn(c.tenant, 3)}, false
 				}},
 			}
 			outcomes := []history.Outcome{history.OK, history.OK, history.OK}
 			if c.tenant != "" {
-				other := txOp{method: history.MethodExecuteTx, tenant: "b", steps: []history.Step{{SQL: "INSERT INTO t (k, n) VALUES (1, 10)"}, check.MarkerStepIn("b", 2)}}
+				other := workload.TxOp{Method: history.MethodExecuteTx, Tenant: "b", Steps: []history.Step{{SQL: "INSERT INTO t (k, n) VALUES (1, 10)"}, workload.MarkerStepIn("b", 2)}}
 				reqs = slices.Insert(reqs, 1, other)
 				outcomes = append(outcomes, history.OK)
 			}
@@ -157,7 +159,7 @@ func TestCheckSerialRenamesTheSetColumnOfAnUpdateOfNoRow(t *testing.T) {
 // names.
 func TestCheckSerialRunsEachStatementAcrossARenameInTheNamesOfTheState(t *testing.T) {
 	setup := []string{
-		createMarkerTable,
+		workload.CreateMarkerTable,
 		"CREATE TABLE t (k INT64, n INT64, w Nullable(INT64), PRIMARY KEY (k))",
 		"CREATE TABLE s (k INT64, PRIMARY KEY (k))",
 		"CREATE STREAM alt_ev_rs (k INT64, c Nullable(INT64))",
@@ -193,11 +195,11 @@ func TestCheckSerialRunsEachStatementAcrossARenameInTheNamesOfTheState(t *testin
 			if c.only != nil {
 				rename = ddlOf(4, c.only...)
 			}
-			reqs := []txOp{
+			reqs := []workload.TxOp{
 				ddlOf(1, setup...),
-				{method: history.MethodExecuteTx, steps: []history.Step{{SQL: "INSERT INTO t (k, n) VALUES (2, 5)"}, {SQL: "EMIT INTO alt_ev_rs (k, c) VALUES (0, 1)"}, check.MarkerStep(2)}},
-				{method: history.MethodTransaction, steps: c.steps, between: &rename, decide: func([]history.StepResult) ([]history.Step, bool) {
-					return []history.Step{check.MarkerStep(3)}, false
+				{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "INSERT INTO t (k, n) VALUES (2, 5)"}, {SQL: "EMIT INTO alt_ev_rs (k, c) VALUES (0, 1)"}, workload.MarkerStep(2)}},
+				{Method: history.MethodTransaction, Steps: c.steps, Between: &rename, Decide: func([]history.StepResult) ([]history.Step, bool) {
+					return []history.Step{workload.MarkerStep(3)}, false
 				}},
 			}
 			ops, commits, state := runScript(t, reqs, []history.Outcome{history.OK, history.OK, history.OK, history.OK})
@@ -226,10 +228,10 @@ func TestCheckSerialRunsEachStatementAcrossARenameInTheNamesOfTheState(t *testin
 
 // ddlOf returns a batch of the DDL statements sqls with the marker m in its
 // key.
-func ddlOf(m int64, sqls ...string) txOp {
-	op := txOp{method: history.MethodExecuteTx, key: ddlMarkerKey(m)}
+func ddlOf(m int64, sqls ...string) workload.TxOp {
+	op := workload.TxOp{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(m)}
 	for _, sql := range sqls {
-		op.steps = append(op.steps, history.Step{SQL: sql})
+		op.Steps = append(op.Steps, history.Step{SQL: sql})
 	}
 	return op
 }
@@ -313,7 +315,7 @@ func TestCheckTransactionsReportsAnAlterThatDoesNotFollowItsStatement(t *testing
 	t.Run("row", func(t *testing.T) {
 		var put logentry.TablePut
 		for _, m := range effectsOf(t, commits[row]) {
-			if p, ok := m.(logentry.TablePut); ok && bytes.HasPrefix(p.Key, keys.TableRow.Tag()) && !bytes.HasPrefix(p.Key, mustRowPrefix(t, commits, check.MarkerTable)) {
+			if p, ok := m.(logentry.TablePut); ok && bytes.HasPrefix(p.Key, keys.TableRow.Tag()) && !bytes.HasPrefix(p.Key, mustRowPrefix(t, commits, workload.MarkerTable)) {
 				put = p
 			}
 		}
@@ -336,23 +338,23 @@ func mustRowPrefix(t *testing.T, commits []history.Commit, name string) []byte {
 // v in its insert runs across SET DEFAULT of v, and commits. Then an insert
 // of a Struct of the shape before ADD FIELD fails with TYPE_MISMATCH after
 // it, and an insert of the new shape succeeds.
-func partsScriptRequests() []txOp {
-	ddl := func(m int64, sqls ...string) txOp {
-		op := txOp{method: history.MethodExecuteTx, key: ddlMarkerKey(m)}
+func partsScriptRequests() []workload.TxOp {
+	ddl := func(m int64, sqls ...string) workload.TxOp {
+		op := workload.TxOp{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(m)}
 		for _, sql := range sqls {
-			op.steps = append(op.steps, history.Step{SQL: sql})
+			op.Steps = append(op.Steps, history.Step{SQL: sql})
 		}
 		return op
 	}
 	setDefault := ddl(3, "ALTER TABLE t ALTER COLUMN v SET DEFAULT 'y'")
-	return []txOp{
-		ddl(1, createMarkerTable, "CREATE TABLE t (k INT64, v Nullable(STRING) DEFAULT 'x', s Struct(a INT64, b Nullable(STRING)), PRIMARY KEY (k))"),
-		{method: history.MethodTransaction, steps: []history.Step{{SQL: "INSERT INTO t (k, v, s) VALUES (1, 'x', $p1)", Params: []history.Value{history.StructValue(history.Int64Value(1), history.StringValue("a"))}}}, between: &setDefault, decide: func([]history.StepResult) ([]history.Step, bool) {
-			return []history.Step{check.MarkerStep(2)}, false
+	return []workload.TxOp{
+		ddl(1, workload.CreateMarkerTable, "CREATE TABLE t (k INT64, v Nullable(STRING) DEFAULT 'x', s Struct(a INT64, b Nullable(STRING)), PRIMARY KEY (k))"),
+		{Method: history.MethodTransaction, Steps: []history.Step{{SQL: "INSERT INTO t (k, v, s) VALUES (1, 'x', $p1)", Params: []history.Value{history.StructValue(history.Int64Value(1), history.StringValue("a"))}}}, Between: &setDefault, Decide: func([]history.StepResult) ([]history.Step, bool) {
+			return []history.Step{workload.MarkerStep(2)}, false
 		}},
 		ddl(4, "ALTER TABLE t ALTER COLUMN s ADD FIELD c Nullable(INT64)"),
-		{method: history.MethodExecuteTx, steps: []history.Step{{SQL: "INSERT INTO t (k, s) VALUES (2, $p1)", Params: []history.Value{history.StructValue(history.Int64Value(2), history.StringValue("b"))}}, check.MarkerStep(5)}},
-		{method: history.MethodExecuteTx, steps: []history.Step{{SQL: "INSERT INTO t (k, s) VALUES (3, $p1)", Params: []history.Value{history.StructValue(history.Int64Value(3), history.StringValue("c"), history.NullValue())}}, check.MarkerStep(6)}},
+		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "INSERT INTO t (k, s) VALUES (2, $p1)", Params: []history.Value{history.StructValue(history.Int64Value(2), history.StringValue("b"))}}, workload.MarkerStep(5)}},
+		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "INSERT INTO t (k, s) VALUES (3, $p1)", Params: []history.Value{history.StructValue(history.Int64Value(3), history.StringValue("c"), history.NullValue())}}, workload.MarkerStep(6)}},
 	}
 }
 
@@ -372,8 +374,13 @@ var partsScriptOutcomes = []history.Outcome{history.OK, history.OK, history.OK, 
 func withStep(ops []history.Op, i, j int, st history.Step) []history.Op {
 	ops = slices.Clone(ops)
 	req := *ops[i].Request
-	req.Steps = slices.Clone(req.Steps)
-	req.Steps[j] = st
+	steps := slices.Clone(req.Steps())
+	steps[j] = st
+	var err error
+	req, err = req.WithSteps(steps)
+	if err != nil {
+		panic(err)
+	}
 	ops[i].Request = &req
 	return ops
 }
@@ -403,9 +410,14 @@ func TestCheckTransactionsFollowsTheChangesOfTheParts(t *testing.T) {
 // changes too.
 func TestCheckTransactionsReportsAWriteWithTheOldDefaultAcrossSetDefault(t *testing.T) {
 	ops, commits, _ := runScript(t, partsScriptRequests(), partsScriptOutcomes)
-	edited := withStep(ops, partsOpAcross, 0, history.Step{SQL: "INSERT INTO t (k, s) VALUES (1, $p1)", Params: ops[partsOpAcross].Request.Steps[0].Params})
+	edited := withStep(ops, partsOpAcross, 0, history.Step{SQL: "INSERT INTO t (k, s) VALUES (1, $p1)", Params: ops[partsOpAcross].Request.Steps()[0].Params})
 	checkReports(t, edited, commits, "TX-3", "operation 1", `{"string":"x"}`, `{"string":"y"}`, "and its statements write")
-	edited[partsOpAcross].Request.Straddle = check.StraddleUsedPartWrite
+	txAcross, ok := edited[partsOpAcross].Request.Transaction()
+	if !ok {
+		t.Fatalf("operation %d is not a Transaction", partsOpAcross)
+	}
+	txAcross.Straddle = opt.Some(workload.StraddleUsedPartWrite)
+	edited[partsOpAcross].Request.Body = txAcross
 	onlineReports(t, check.CheckOnlineChanges(nil, edited), "TX-3", "operation 1, a Transaction of the kind used_part_write across the change of operation 2, committed")
 }
 
@@ -421,26 +433,31 @@ func TestCheckTransactionsReportsATypeMismatchThatNoStateGives(t *testing.T) {
 	fits := history.Step{SQL: "INSERT INTO t (k, s) VALUES (2, $p1)", Params: []history.Value{history.StructValue(history.Int64Value(2), history.StringValue("b"), history.NullValue())}}
 	edited := withStep(ops, partsOpMismatch, 0, fits)
 	checkReports(t, edited, commits, "TX-4", "operation 4 failed with TYPE_MISMATCH", "on no committed state")
-	edited[partsOpMismatch].Request.Straddle = check.StraddleUnusedPartWrite
+	txMismatch, ok := edited[partsOpMismatch].Request.Transaction()
+	if !ok {
+		t.Fatalf("operation %d is not a Transaction", partsOpMismatch)
+	}
+	txMismatch.Straddle = opt.Some(workload.StraddleUnusedPartWrite)
+	edited[partsOpMismatch].Request.Body = txMismatch
 	checkReports(t, edited, commits, "TX-4", "operation 4 failed with TYPE_MISMATCH", "on no committed state")
 }
 
 // lateScriptRequests are the requests of a script whose insert of a Struct
 // of the shape after ADD FIELD fails with UNIQUE_VIOLATION, at a key that
 // is there. DROP FIELD starts after that insert ended.
-func lateScriptRequests() []txOp {
-	ddl := func(m int64, sqls ...string) txOp {
-		op := txOp{method: history.MethodExecuteTx, key: ddlMarkerKey(m)}
+func lateScriptRequests() []workload.TxOp {
+	ddl := func(m int64, sqls ...string) workload.TxOp {
+		op := workload.TxOp{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(m)}
 		for _, sql := range sqls {
-			op.steps = append(op.steps, history.Step{SQL: sql})
+			op.Steps = append(op.Steps, history.Step{SQL: sql})
 		}
 		return op
 	}
-	return []txOp{
-		ddl(1, createMarkerTable, "CREATE TABLE t (k INT64, s Struct(a INT64, b Nullable(STRING)), PRIMARY KEY (k))"),
-		{method: history.MethodExecuteTx, steps: []history.Step{{SQL: "INSERT INTO t (k, s) VALUES (1, $p1)", Params: []history.Value{history.StructValue(history.Int64Value(1), history.StringValue("a"))}}, check.MarkerStep(2)}},
+	return []workload.TxOp{
+		ddl(1, workload.CreateMarkerTable, "CREATE TABLE t (k INT64, s Struct(a INT64, b Nullable(STRING)), PRIMARY KEY (k))"),
+		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "INSERT INTO t (k, s) VALUES (1, $p1)", Params: []history.Value{history.StructValue(history.Int64Value(1), history.StringValue("a"))}}, workload.MarkerStep(2)}},
 		ddl(3, "ALTER TABLE t ALTER COLUMN s ADD FIELD c Nullable(INT64)"),
-		{method: history.MethodExecuteTx, steps: []history.Step{{SQL: "INSERT INTO t (k, s) VALUES (1, $p1)", Params: []history.Value{history.StructValue(history.Int64Value(1), history.StringValue("b"), history.NullValue())}}, check.MarkerStep(4)}},
+		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "INSERT INTO t (k, s) VALUES (1, $p1)", Params: []history.Value{history.StructValue(history.Int64Value(1), history.StringValue("b"), history.NullValue())}}, workload.MarkerStep(4)}},
 		ddl(5, "ALTER TABLE t ALTER COLUMN s DROP FIELD a"),
 	}
 }
@@ -484,17 +501,17 @@ func TestCheckTransactionsReportsATypeMismatchThatOnlyALaterChangeGives(t *testi
 // names, so the checks give the batch UNIQUE_VIOLATION on them and report
 // nothing.
 func TestCheckTransactionsFollowsALinkThatALaterChangeTakesAway(t *testing.T) {
-	ddl := func(m int64, sqls ...string) txOp {
-		op := txOp{method: history.MethodExecuteTx, key: ddlMarkerKey(m)}
+	ddl := func(m int64, sqls ...string) workload.TxOp {
+		op := workload.TxOp{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(m)}
 		for _, sql := range sqls {
-			op.steps = append(op.steps, history.Step{SQL: sql})
+			op.Steps = append(op.Steps, history.Step{SQL: sql})
 		}
 		return op
 	}
-	ops, commits, _ := runScript(t, []txOp{
-		ddl(1, createMarkerTable, "CREATE TABLE x (k INT64, PRIMARY KEY (k))", "CREATE TABLE y (k INT64, p Nullable(INT64), PRIMARY KEY (k), LINK pl (p) TO x ENFORCED, INDEX (p))", "CREATE TABLE z (k INT64, PRIMARY KEY (k))"),
-		{method: history.MethodExecuteTx, steps: []history.Step{{SQL: "INSERT INTO x (k) VALUES (0), (1)"}, {SQL: "INSERT INTO y (k, p) VALUES (0, 0)"}, {SQL: "INSERT INTO z (k) VALUES (0)"}, check.MarkerStep(2)}},
-		{method: history.MethodExecuteTx, steps: []history.Step{{SQL: "UPDATE y SET p = 1 WHERE k = 0"}, {SQL: "INSERT INTO z (k) VALUES (0)"}, check.MarkerStep(3)}},
+	ops, commits, _ := runScript(t, []workload.TxOp{
+		ddl(1, workload.CreateMarkerTable, "CREATE TABLE x (k INT64, PRIMARY KEY (k))", "CREATE TABLE y (k INT64, p Nullable(INT64), PRIMARY KEY (k), LINK pl (p) TO x ENFORCED, INDEX (p))", "CREATE TABLE z (k INT64, PRIMARY KEY (k))"),
+		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "INSERT INTO x (k) VALUES (0), (1)"}, {SQL: "INSERT INTO y (k, p) VALUES (0, 0)"}, {SQL: "INSERT INTO z (k) VALUES (0)"}, workload.MarkerStep(2)}},
+		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "UPDATE y SET p = 1 WHERE k = 0"}, {SQL: "INSERT INTO z (k) VALUES (0)"}, workload.MarkerStep(3)}},
 		ddl(4, "ALTER TABLE y DROP LINK pl"),
 	}, []history.Outcome{history.OK, history.OK, history.Fail, history.OK})
 	if got := ops[2].Reason; got != reasons.UniqueViolation.Reason() {
@@ -514,19 +531,19 @@ func TestCrashTxLoadCoversRowsAndEventsAndOnlineDDL(t *testing.T) {
 		hasDropStream   bool
 		hasRowsAndEvent bool
 	)
-	var visit func(op txOp)
-	visit = func(op txOp) {
-		if op.straddle != "" {
+	var visit func(op workload.TxOp)
+	visit = func(op workload.TxOp) {
+		if op.Straddle != "" {
 			hasStraddle = true
 		}
 		var kvStep, stStep bool
-		if len(op.emits) > 0 {
+		if len(op.Emits) > 0 {
 			stStep = true
 		}
-		for _, s := range op.steps {
+		for _, s := range op.Steps {
 			sql := s.SQL
 			switch {
-			case strings.HasPrefix(sql, "ALTER TABLE "+altTenantA+" "):
+			case strings.HasPrefix(sql, "ALTER TABLE "+workload.AltTenantA+" "):
 				hasAlterTenant = true
 			case sql == "PURGE TENANT":
 				hasPurge = true
@@ -535,7 +552,7 @@ func TestCrashTxLoadCoversRowsAndEventsAndOnlineDDL(t *testing.T) {
 			case strings.HasPrefix(sql, "EMIT INTO "):
 				stStep = true
 			case strings.HasPrefix(sql, "INSERT INTO "), strings.HasPrefix(sql, "UPDATE "), strings.HasPrefix(sql, "DELETE "):
-				if !strings.Contains(sql, check.MarkerTable) && !strings.Contains(sql, check.TenantMarkerTable) {
+				if !strings.Contains(sql, workload.MarkerTable) && !strings.Contains(sql, workload.TenantMarkerTable) {
 					kvStep = true
 				}
 			}
@@ -543,15 +560,15 @@ func TestCrashTxLoadCoversRowsAndEventsAndOnlineDDL(t *testing.T) {
 		if kvStep && stStep {
 			hasRowsAndEvent = true
 		}
-		if op.between != nil {
-			visit(*op.between)
+		if op.Between != nil {
+			visit(*op.Between)
 		}
-		if op.pageWalk != nil && op.pageWalk.between != nil {
-			visit(*op.pageWalk.between)
+		if op.PageWalk != nil && op.PageWalk.Between != nil {
+			visit(*op.PageWalk.Between)
 		}
 	}
-	for _, w := range l.workers {
-		for _, op := range w.ops {
+	for _, w := range l.Workers {
+		for _, op := range w.Ops {
 			visit(op)
 		}
 	}
@@ -569,7 +586,7 @@ func TestCrashTxLoadCoversRowsAndEventsAndOnlineDDL(t *testing.T) {
 }
 
 func TestAlterPlanCoversDataShardPartAndBitmapIndexStraddles(t *testing.T) {
-	l := newTxLoad(Seed(1))
+	l := workload.NewTxLoad(1)
 	var (
 		hasCreateDAlty        bool
 		hasBitmapPageStraddle bool
@@ -579,46 +596,46 @@ func TestAlterPlanCoversDataShardPartAndBitmapIndexStraddles(t *testing.T) {
 		hasTenantUnusedPartTx bool
 		hasStraddleKeyReplay  bool
 	)
-	for _, op := range l.setup {
-		for _, st := range op.steps {
-			if strings.Contains(st.SQL, "CREATE TABLE "+check.AltTenantTypes+" ") {
+	for _, op := range l.Setup {
+		for _, st := range op.Steps {
+			if strings.Contains(st.SQL, "CREATE TABLE "+workload.AltTenantTypes+" ") {
 				hasCreateDAlty = true
 			}
 		}
 	}
-	var visit func(op txOp)
-	visit = func(op txOp) {
-		if op.tenant == altOwnTenant && op.method == history.MethodQuery && op.pageWalk != nil && op.pageWalk.between != nil {
-			for _, st := range op.pageWalk.between.steps {
-				if st.SQL == "ALTER TABLE "+check.AltTenantBitmap+" DROP INDEX (b1)" {
+	var visit func(op workload.TxOp)
+	visit = func(op workload.TxOp) {
+		if op.Tenant == workload.AltOwnTenant && op.Method == history.MethodQuery && op.PageWalk != nil && op.PageWalk.Between != nil {
+			for _, st := range op.PageWalk.Between.Steps {
+				if st.SQL == "ALTER TABLE "+workload.AltTenantBitmap+" DROP INDEX (b1)" {
 					hasBitmapPageStraddle = true
 				}
 			}
 		}
-		if op.tenant == altOwnTenant && op.method == history.MethodTransaction {
-			switch op.straddle {
-			case check.StraddleIndexDisjointWrite:
+		if op.Tenant == workload.AltOwnTenant && op.Method == history.MethodTransaction {
+			switch op.Straddle {
+			case workload.StraddleIndexDisjointWrite:
 				hasDisjointIndexTx = true
-				if op.key != "" {
+				if op.Key != "" {
 					hasStraddleKeyReplay = true
 				}
-			case check.StraddleIndexScannedWrite:
+			case workload.StraddleIndexScannedWrite:
 				hasScannedIndexTx = true
-			case check.StraddleUsedPartWrite:
+			case workload.StraddleUsedPartWrite:
 				hasTenantUsedPartTx = true
-			case check.StraddleUnusedPartWrite:
+			case workload.StraddleUnusedPartWrite:
 				hasTenantUnusedPartTx = true
 			}
 		}
-		if op.between != nil {
-			visit(*op.between)
+		if op.Between != nil {
+			visit(*op.Between)
 		}
-		if op.pageWalk != nil && op.pageWalk.between != nil {
-			visit(*op.pageWalk.between)
+		if op.PageWalk != nil && op.PageWalk.Between != nil {
+			visit(*op.PageWalk.Between)
 		}
 	}
-	for _, w := range l.workers {
-		for _, op := range w.ops {
+	for _, w := range l.Workers {
+		for _, op := range w.Ops {
 			visit(op)
 		}
 	}
@@ -639,15 +656,15 @@ func TestAlterPlanCoversDataShardPartAndBitmapIndexStraddles(t *testing.T) {
 	// Verify CheckOnlineChanges enforces TX_CONFLICT on StraddleIndexScannedWrite.
 	dropOp := history.Op{
 		ID: 1, Worker: 0, Invoked: 1, Ended: 2, Outcome: history.OK,
-		Request: &history.Request{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "ALTER TABLE " + check.AltTenantTypes + " DROP INDEX (b2)"}}},
+		Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "ALTER TABLE " + workload.AltTenantTypes + " DROP INDEX (b2)"}}}},
 	}
 	badCommit := []history.Op{
-		{ID: 0, Worker: 0, Invoked: 0, Ended: 3, Outcome: history.OK, Request: &history.Request{Method: history.MethodTransaction, Tenant: altOwnTenant, Straddle: check.StraddleIndexScannedWrite}},
+		{ID: 0, Worker: 0, Invoked: 0, Ended: 3, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some(workload.AltOwnTenant), Body: history.TransactionRequest{Straddle: opt.Some(workload.StraddleIndexScannedWrite)}}},
 		dropOp,
 	}
 	onlineReports(t, check.CheckOnlineChanges(nil, badCommit), "TX-3", "index_scanned_write", "committed", "TX_CONFLICT")
 	goodConflict := []history.Op{
-		{ID: 0, Worker: 0, Invoked: 0, Ended: 3, Outcome: history.Fail, Reason: reasons.TxConflict.Reason(), Request: &history.Request{Method: history.MethodTransaction, Tenant: altOwnTenant, Straddle: check.StraddleIndexScannedWrite}},
+		{ID: 0, Worker: 0, Invoked: 0, Ended: 3, Outcome: history.Fail, Reason: reasons.TxConflict.Reason(), Request: &history.Request{Tenant: opt.Some(workload.AltOwnTenant), Body: history.TransactionRequest{Straddle: opt.Some(workload.StraddleIndexScannedWrite)}}},
 		dropOp,
 	}
 	if vs := check.CheckOnlineChanges(nil, goodConflict); len(vs) > 0 {
@@ -671,20 +688,20 @@ func withOrigin(t *testing.T, c catalog.Column, v types.Value) catalog.Column {
 // ALTER QUEUE: events, now and scheduled, before ADD COLUMN, ADD FIELD,
 // and DROP COLUMN, an event after them, a link, a rename, and the reads of
 // the events and of the scheduled events through the changes.
-func eventsScriptRequests() []txOp {
-	ddl := func(m int64, sqls ...string) txOp {
-		op := txOp{method: history.MethodExecuteTx, key: ddlMarkerKey(m)}
+func eventsScriptRequests() []workload.TxOp {
+	ddl := func(m int64, sqls ...string) workload.TxOp {
+		op := workload.TxOp{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(m)}
 		for _, sql := range sqls {
-			op.steps = append(op.steps, history.Step{SQL: sql})
+			op.Steps = append(op.Steps, history.Step{SQL: sql})
 		}
 		return op
 	}
-	later := periodValue(altEventsLater)
-	emit := func(m int64, sql string, params ...history.Value) txOp {
-		return txOp{method: history.MethodExecuteTx, steps: []history.Step{{SQL: sql, Params: params}, check.MarkerStep(m)}}
+	later := workload.PeriodValue(workload.AltEventsLater)
+	emit := func(m int64, sql string, params ...history.Value) workload.TxOp {
+		return workload.TxOp{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: sql, Params: params}, workload.MarkerStep(m)}}
 	}
-	return []txOp{
-		ddl(1, createTenantType, createMarkerTable, createAltEvLink,
+	return []workload.TxOp{
+		ddl(1, workload.CreateTenantType, workload.CreateMarkerTable, workload.CreateAltEvLink,
 			"CREATE STREAM alt_ev_s (k INT64, w STRING, v Nullable(STRING) DEFAULT 'x', s Nullable(Struct(a INT64, b Nullable(STRING))), LINK el (k) TO alt_lnk) WITH (max_size = '4 MiB')",
 			"CREATE QUEUE alt_ev_q (k INT64, w STRING) WITH (max_size = '4 MiB')"),
 		emit(2, "EMIT INTO alt_ev_s (k, w, s) VALUES (1, 'a', $p1)", history.StructValue(history.Int64Value(1), history.StringValue("b"))),
@@ -696,10 +713,10 @@ func eventsScriptRequests() []txOp {
 		ddl(8, "ALTER STREAM alt_ev_s DROP COLUMN v"),
 		emit(9, "EMIT INTO alt_ev_s (k, w, s) VALUES (3, 'c', $p1)", history.StructValue(history.Int64Value(3), history.NullValue(), history.Int64Value(4))),
 		ddl(10, "ALTER STREAM alt_ev_s ADD LINK el2 (k) TO alt_lnk", "ALTER STREAM alt_ev_s RENAME TO alt_ev_s2"),
-		{method: history.MethodQuery, steps: []history.Step{{SQL: "SELECT * FROM alt_ev_s2 ORDER BY _seq"}}},
-		{method: history.MethodQuery, steps: []history.Step{{SQL: "SELECT * FROM scheduled_events(alt_ev_s2)"}}},
-		{method: history.MethodQuery, steps: []history.Step{{SQL: "SELECT * FROM scheduled_events(alt_ev_q)"}}},
-		{method: history.MethodQuery, steps: []history.Step{{SQL: "SELECT * FROM alt_ev_s2" + altEvStraddleRead}}},
+		{Method: history.MethodQuery, Steps: []history.Step{{SQL: "SELECT * FROM alt_ev_s2 ORDER BY _seq"}}},
+		{Method: history.MethodQuery, Steps: []history.Step{{SQL: "SELECT * FROM scheduled_events(alt_ev_s2)"}}},
+		{Method: history.MethodQuery, Steps: []history.Step{{SQL: "SELECT * FROM scheduled_events(alt_ev_q)"}}},
+		{Method: history.MethodQuery, Steps: []history.Step{{SQL: "SELECT * FROM alt_ev_s2" + workload.AltEvStraddleRead}}},
 	}
 }
 
@@ -845,15 +862,15 @@ func TestCheckTransactionsFollowsTheEventsScript(t *testing.T) {
 // write the descriptor of the type, which lists its users, and the checks
 // find no violation.
 func TestEventCreateAndAlterWriteTheUsersOfATenantType(t *testing.T) {
-	ddl := func(m int64, sqls ...string) txOp {
-		op := txOp{method: history.MethodExecuteTx, key: ddlMarkerKey(m)}
+	ddl := func(m int64, sqls ...string) workload.TxOp {
+		op := workload.TxOp{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(m)}
 		for _, sql := range sqls {
-			op.steps = append(op.steps, history.Step{SQL: sql})
+			op.Steps = append(op.Steps, history.Step{SQL: sql})
 		}
 		return op
 	}
-	reqs := []txOp{
-		ddl(1, createTenantType, createMarkerTable),
+	reqs := []workload.TxOp{
+		ddl(1, workload.CreateTenantType, workload.CreateMarkerTable),
 		ddl(2, "CREATE STREAM alt_ev_t (g h_tenant, k INT64) TENANT KEY (g)"),
 		ddl(3, "CREATE QUEUE alt_ev_tq (g h_tenant, k INT64) TENANT KEY (g)"),
 		ddl(4, "ALTER STREAM alt_ev_t ADD COLUMN c Nullable(INT64)"),
@@ -873,27 +890,27 @@ func TestEventCreateAndAlterWriteTheUsersOfATenantType(t *testing.T) {
 // ALTER STREAM on a server, as the worker of the changes sends them: each
 // ends as the rules of the changes say, and the checks find no violation.
 func TestEventStraddlesOnAServer(t *testing.T) {
-	ddl := func(m int64, sqls ...string) txOp {
-		op := txOp{method: history.MethodExecuteTx, key: ddlMarkerKey(m)}
+	ddl := func(m int64, sqls ...string) workload.TxOp {
+		op := workload.TxOp{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(m)}
 		for _, sql := range sqls {
-			op.steps = append(op.steps, history.Step{SQL: sql})
+			op.Steps = append(op.Steps, history.Step{SQL: sql})
 		}
 		return op
 	}
-	straddle := func(kind string, first []history.Step, change txOp, rest []history.Step) txOp {
-		return txOp{method: history.MethodTransaction, straddle: kind, steps: first, between: &change, decide: func([]history.StepResult) ([]history.Step, bool) { return rest, false }}
+	straddle := func(kind string, first []history.Step, change workload.TxOp, rest []history.Step) workload.TxOp {
+		return workload.TxOp{Method: history.MethodTransaction, Straddle: kind, Steps: first, Between: &change, Decide: func([]history.StepResult) ([]history.Step, bool) { return rest, false }}
 	}
-	read := history.Step{SQL: "SELECT _event_id, _seq, k FROM alt_ev_s" + altEvStraddleRead}
-	reqs := []txOp{
-		ddl(1, createTenantType, createMarkerTable, "CREATE STREAM alt_ev_s (k INT64, v Nullable(STRING) DEFAULT 'x', d0 Nullable(INT64), d1 Nullable(INT64), d2 Nullable(INT64), d3 Nullable(INT64))"),
-		straddle(check.StraddleReadOnly, []history.Step{{SQL: "SELECT _event_id, d0 FROM alt_ev_s" + altEvStraddleRead}}, ddl(2, "ALTER STREAM alt_ev_s DROP COLUMN d0"), []history.Step{read}),
-		straddle(check.StraddleDisjointWrite, []history.Step{read}, ddl(3, "ALTER STREAM alt_ev_s DROP COLUMN d1"), []history.Step{{SQL: "EMIT INTO alt_ev_s (k) VALUES (1)"}, check.MarkerStep(4)}),
-		straddle(check.StraddleWriteDropped, []history.Step{read}, ddl(5, "ALTER STREAM alt_ev_s DROP COLUMN d2"), []history.Step{{SQL: "EMIT INTO alt_ev_s (k, d2) VALUES (2, 2)"}, check.MarkerStep(6)}),
-		straddle(check.StraddleReadDroppedWrite, []history.Step{{SQL: "SELECT * FROM alt_ev_s" + altEvStraddleRead}}, ddl(7, "ALTER STREAM alt_ev_s DROP COLUMN d3"), []history.Step{{SQL: "EMIT INTO alt_ev_s (k) VALUES (3)"}, check.MarkerStep(8)}),
-		straddle(check.StraddleAddColumnWrite, []history.Step{read}, ddl(9, "ALTER STREAM alt_ev_s ADD COLUMN c Nullable(INT64) DEFAULT 11"), []history.Step{{SQL: "EMIT INTO alt_ev_s (k) VALUES (4)"}, check.MarkerStep(10)}),
-		straddle(check.StraddleUsedPartWrite, []history.Step{{SQL: "EMIT INTO alt_ev_s (k) VALUES (5)"}}, ddl(11, "ALTER STREAM alt_ev_s ALTER COLUMN v SET DEFAULT 'y'"), []history.Step{check.MarkerStep(12)}),
-		straddle(check.StraddleUnusedPartWrite, []history.Step{{SQL: "EMIT INTO alt_ev_s (k, v) VALUES (6, 'v')"}}, ddl(13, "ALTER STREAM alt_ev_s ALTER COLUMN v SET DEFAULT 'z'"), []history.Step{check.MarkerStep(14)}),
-		{method: history.MethodQuery, steps: []history.Step{{SQL: "SELECT * FROM alt_ev_s"}}},
+	read := history.Step{SQL: "SELECT _event_id, _seq, k FROM alt_ev_s" + workload.AltEvStraddleRead}
+	reqs := []workload.TxOp{
+		ddl(1, workload.CreateTenantType, workload.CreateMarkerTable, "CREATE STREAM alt_ev_s (k INT64, v Nullable(STRING) DEFAULT 'x', d0 Nullable(INT64), d1 Nullable(INT64), d2 Nullable(INT64), d3 Nullable(INT64))"),
+		straddle(workload.StraddleReadOnly, []history.Step{{SQL: "SELECT _event_id, d0 FROM alt_ev_s" + workload.AltEvStraddleRead}}, ddl(2, "ALTER STREAM alt_ev_s DROP COLUMN d0"), []history.Step{read}),
+		straddle(workload.StraddleDisjointWrite, []history.Step{read}, ddl(3, "ALTER STREAM alt_ev_s DROP COLUMN d1"), []history.Step{{SQL: "EMIT INTO alt_ev_s (k) VALUES (1)"}, workload.MarkerStep(4)}),
+		straddle(workload.StraddleWriteDropped, []history.Step{read}, ddl(5, "ALTER STREAM alt_ev_s DROP COLUMN d2"), []history.Step{{SQL: "EMIT INTO alt_ev_s (k, d2) VALUES (2, 2)"}, workload.MarkerStep(6)}),
+		straddle(workload.StraddleReadDroppedWrite, []history.Step{{SQL: "SELECT * FROM alt_ev_s" + workload.AltEvStraddleRead}}, ddl(7, "ALTER STREAM alt_ev_s DROP COLUMN d3"), []history.Step{{SQL: "EMIT INTO alt_ev_s (k) VALUES (3)"}, workload.MarkerStep(8)}),
+		straddle(workload.StraddleAddColumnWrite, []history.Step{read}, ddl(9, "ALTER STREAM alt_ev_s ADD COLUMN c Nullable(INT64) DEFAULT 11"), []history.Step{{SQL: "EMIT INTO alt_ev_s (k) VALUES (4)"}, workload.MarkerStep(10)}),
+		straddle(workload.StraddleUsedPartWrite, []history.Step{{SQL: "EMIT INTO alt_ev_s (k) VALUES (5)"}}, ddl(11, "ALTER STREAM alt_ev_s ALTER COLUMN v SET DEFAULT 'y'"), []history.Step{workload.MarkerStep(12)}),
+		straddle(workload.StraddleUnusedPartWrite, []history.Step{{SQL: "EMIT INTO alt_ev_s (k, v) VALUES (6, 'v')"}}, ddl(13, "ALTER STREAM alt_ev_s ALTER COLUMN v SET DEFAULT 'z'"), []history.Step{workload.MarkerStep(14)}),
+		{Method: history.MethodQuery, Steps: []history.Step{{SQL: "SELECT * FROM alt_ev_s"}}},
 	}
 	// Each Transaction is an operation before the change that its client
 	// sends between its statements.
@@ -919,18 +936,18 @@ func TestEventStraddlesOnAServer(t *testing.T) {
 // alone, as altEvStraddleRead does, commits, and the one that reads every
 // event fails with TX_CONFLICT.
 func TestAReadOfOneEventCommitsAcrossAnEmit(t *testing.T) {
-	emit := func(m, k int64) txOp {
-		return txOp{method: history.MethodExecuteTx, steps: []history.Step{{SQL: "EMIT INTO alt_ev_s (k) VALUES ($p1)", Params: []history.Value{history.Int64Value(k)}}, check.MarkerStep(m)}}
+	emit := func(m, k int64) workload.TxOp {
+		return workload.TxOp{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "EMIT INTO alt_ev_s (k) VALUES ($p1)", Params: []history.Value{history.Int64Value(k)}}, workload.MarkerStep(m)}}
 	}
-	tx := func(read string, m, k int64) txOp {
+	tx := func(read string, m, k int64) workload.TxOp {
 		between := emit(m, k)
-		rest := []history.Step{{SQL: "EMIT INTO alt_ev_s (k) VALUES ($p1)", Params: []history.Value{history.Int64Value(k + 1)}}, check.MarkerStep(m + 1)}
-		return txOp{method: history.MethodTransaction, steps: []history.Step{{SQL: read}}, between: &between, decide: func([]history.StepResult) ([]history.Step, bool) { return rest, false }}
+		rest := []history.Step{{SQL: "EMIT INTO alt_ev_s (k) VALUES ($p1)", Params: []history.Value{history.Int64Value(k + 1)}}, workload.MarkerStep(m + 1)}
+		return workload.TxOp{Method: history.MethodTransaction, Steps: []history.Step{{SQL: read}}, Between: &between, Decide: func([]history.StepResult) ([]history.Step, bool) { return rest, false }}
 	}
-	reqs := []txOp{
-		{method: history.MethodExecuteTx, key: ddlMarkerKey(1), steps: []history.Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: "CREATE STREAM alt_ev_s (k INT64)"}}},
+	reqs := []workload.TxOp{
+		{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(1), Steps: []history.Step{{SQL: workload.CreateTenantType}, {SQL: workload.CreateMarkerTable}, {SQL: "CREATE STREAM alt_ev_s (k INT64)"}}},
 		emit(2, 0),
-		tx("SELECT _event_id, _seq, k FROM alt_ev_s"+altEvStraddleRead, 3, 1),
+		tx("SELECT _event_id, _seq, k FROM alt_ev_s"+workload.AltEvStraddleRead, 3, 1),
 		tx("SELECT _event_id, _seq, k FROM alt_ev_s", 5, 3),
 	}
 	// Each Transaction is an operation before the EMIT that its client
@@ -954,14 +971,14 @@ func TestAReadOfOneEventCommitsAcrossAnEmit(t *testing.T) {
 // Stream while the Transaction runs, and a read of every event would
 // conflict with their EMITs.
 func TestEventsPlanReadsOneEventInItsTransactions(t *testing.T) {
-	l := newTxLoad(Seed(1))
+	l := workload.NewTxLoad(1)
 	reads := 0
-	var visit func(op txOp, inTx bool)
-	visit = func(op txOp, inTx bool) {
-		inTx = inTx || op.method == history.MethodTransaction
-		steps := slices.Clone(op.steps)
-		if op.straddle != "" && op.decide != nil {
-			rest, _ := op.decide(nil)
+	var visit func(op workload.TxOp, inTx bool)
+	visit = func(op workload.TxOp, inTx bool) {
+		inTx = inTx || op.Method == history.MethodTransaction
+		steps := slices.Clone(op.Steps)
+		if op.Straddle != "" && op.Decide != nil {
+			rest, _ := op.Decide(nil)
 			steps = append(steps, rest...)
 		}
 		for _, st := range steps {
@@ -970,25 +987,25 @@ func TestEventsPlanReadsOneEventInItsTransactions(t *testing.T) {
 				continue
 			}
 			name, scheduled, ok := check.StreamRead(p.Statement)
-			if !inTx || !ok || scheduled || name != altEvStream {
+			if !inTx || !ok || scheduled || name != workload.AltEvStream {
 				continue
 			}
 			reads++
 			if seq, ok := check.SeqEqualRead(p.Statement.(*syntax.Query), st); !ok || seq != 1 {
-				t.Errorf("a Transaction of the kind %q reads the events of %s with %q, want the event of _seq 1 alone", op.straddle, altEvStream, st.SQL)
+				t.Errorf("a Transaction of the kind %q reads the events of %s with %q, want the event of _seq 1 alone", op.Straddle, workload.AltEvStream, st.SQL)
 			}
 		}
-		if op.between != nil {
-			visit(*op.between, inTx)
+		if op.Between != nil {
+			visit(*op.Between, inTx)
 		}
 	}
-	for _, w := range l.workers {
-		for _, op := range w.ops {
+	for _, w := range l.Workers {
+		for _, op := range w.Ops {
 			visit(op, false)
 		}
 	}
 	if reads == 0 {
-		t.Fatalf("no Transaction of the plan reads the events of %s", altEvStream)
+		t.Fatalf("no Transaction of the plan reads the events of %s", workload.AltEvStream)
 	}
 }
 
@@ -998,16 +1015,16 @@ func TestEventsPlanReadsOneEventInItsTransactions(t *testing.T) {
 // plan, an EMIT over each lowered limit, and a Transaction of each kind
 // across a change of the events.
 func TestEventsPlanCoversEachChange(t *testing.T) {
-	l := newTxLoad(Seed(1))
+	l := workload.NewTxLoad(1)
 	actions := map[string]bool{}
 	straddles := map[string]bool{}
 	failures := map[string]bool{}
-	var visit func(op txOp)
-	visit = func(op txOp) {
-		if op.straddle != "" && op.between != nil && (check.EventAlters(op.between.steps) || op.between.between != nil && check.EventAlters(op.between.between.steps)) {
-			straddles[op.straddle] = true
+	var visit func(op workload.TxOp)
+	visit = func(op workload.TxOp) {
+		if op.Straddle != "" && op.Between != nil && (check.EventAlters(op.Between.Steps) || op.Between.Between != nil && check.EventAlters(op.Between.Between.Steps)) {
+			straddles[op.Straddle] = true
 		}
-		for _, st := range op.steps {
+		for _, st := range op.Steps {
 			p, err := syntax.Parse(st.SQL)
 			if err != nil {
 				continue
@@ -1019,8 +1036,8 @@ func TestEventsPlanCoversEachChange(t *testing.T) {
 			case *syntax.AlterQueue:
 				e = &s.AlterEvents
 			case *syntax.Emit:
-				if op.failsWith != "" && check.IsAlterEventsName(s.Stream.Name.Name) {
-					failures[op.failsWith] = true
+				if op.FailsWith != "" && check.IsAlterEventsName(s.Stream.Name.Name) {
+					failures[op.FailsWith] = true
 				}
 			}
 			if e == nil || !check.IsAlterEventsName(e.Name.Name.Name) {
@@ -1030,8 +1047,8 @@ func TestEventsPlanCoversEachChange(t *testing.T) {
 			if e.Alter != nil {
 				what = e.Alter.Action.String()
 			}
-			if op.failsWith != "" {
-				failures[what+" "+op.failsWith] = true
+			if op.FailsWith != "" {
+				failures[what+" "+op.FailsWith] = true
 				continue
 			}
 			actions[what] = true
@@ -1039,12 +1056,12 @@ func TestEventsPlanCoversEachChange(t *testing.T) {
 				actions["SET "+s.Name.Name] = true
 			}
 		}
-		if op.between != nil {
-			visit(*op.between)
+		if op.Between != nil {
+			visit(*op.Between)
 		}
 	}
-	for _, w := range l.workers {
-		for _, op := range w.ops {
+	for _, w := range l.Workers {
+		for _, op := range w.Ops {
 			visit(op)
 		}
 	}

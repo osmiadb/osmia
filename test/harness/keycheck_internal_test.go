@@ -6,7 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/test/harness/history"
 
@@ -30,7 +32,7 @@ func TestTheScriptReplaysTheFirstResponseOfAKey(t *testing.T) {
 	if d := check.DiffResponses(ops[opKeyJ].Response, ops[opKeyJAgain].Response, nil); d != "" {
 		t.Errorf("the replayed response of J is not its first response: it %s", d)
 	}
-	if n := len(ops[opKeyKAgain].Request.Steps); n != 0 {
+	if n := len(ops[opKeyKAgain].Request.Steps()); n != 0 {
 		t.Errorf("the Transaction K sent %d statements again, want none after the replayed answer to BeginTx", n)
 	}
 }
@@ -54,7 +56,11 @@ func TestCheckTransactionsReportsASendOfAKeyThatRanAgain(t *testing.T) {
 	tx := slices.Clone(ops)
 	k := tx[opKeyKAgain]
 	req := *k.Request
-	req.Steps = slices.Clone(tx[opKeyK].Request.Steps)
+	var err error
+	req, err = req.WithSteps(slices.Clone(tx[opKeyK].Request.Steps()))
+	if err != nil {
+		t.Fatal(err)
+	}
 	k.Request, k.Outcome, k.Reason, k.Response = &req, history.Fail, "UNIQUE_VIOLATION", &history.Response{}
 	tx[opKeyKAgain] = k
 	keyReports(t, tx, commits, "operation 18 of the key \"key-k\"", "the server ran it again")
@@ -112,7 +118,12 @@ func TestCheckTransactionsReportsAReplayAfterTheTTL(t *testing.T) {
 	ops = slices.Clone(ops)
 	for _, i := range []int{opKeyJ, opKeyJAgain} {
 		req := *ops[i].Request
-		req.TTLSeconds = check.ShortTTLSeconds
+		ex, ok := req.ExecuteTx()
+		if !ok {
+			t.Fatalf("operation %d is not ExecuteTx", i)
+		}
+		ex.TTLSeconds = opt.Some[int64](workload.ShortTTLSeconds)
+		req.Body = ex
 		ops[i].Request = &req
 	}
 	// The probe commits 2 seconds of leader time after J, and the commits

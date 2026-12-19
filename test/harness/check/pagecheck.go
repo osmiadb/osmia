@@ -9,6 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -378,7 +379,7 @@ func (c *TxChecker) buildTokenBounds() {
 			continue
 		}
 		for j, s := range c.statements[i] {
-			if j >= len(res) || op.Request.Steps[j].PageSize == 0 {
+			if j >= len(res) || op.Request.Steps()[j].PageSize == 0 {
 				continue
 			}
 			q, ok := s.(*syntax.Query)
@@ -394,7 +395,7 @@ func (c *TxChecker) buildTokenBounds() {
 				continue
 			}
 			completed := completedOrder(t, spec.order)
-			step := op.Request.Steps[j]
+			step := op.Request.Steps()[j]
 			sr := res[j]
 			var b *pageBoundary
 			if step.PageToken != "" {
@@ -420,7 +421,7 @@ func (c *TxChecker) buildTokenBounds() {
 				}
 				return extractRowOrderKey(sr.Columns, sr.Rows[r], completed)
 			}) {
-				nb.tenant = op.Request.Tenant
+				nb.tenant, _ = op.Request.Tenant.Get()
 				c.tokenBounds[tok] = nb
 			}
 		}
@@ -457,13 +458,19 @@ func (c *TxChecker) checkPageChains() {
 		if op.Request == nil {
 			continue
 		}
-		if op.Outcome == history.Fail && op.Reason == reasons.InvalidRequest.Reason() && op.Request.Tenant != "" && HasPagedStep(op.Request.Steps) {
-			c.add("TN-1", "paginated operation %d for tenant %q was rejected with INVALID_REQUEST (%s)", op.ID, op.Request.Tenant, op.Error)
+		opTn, hasTn := op.Request.Tenant.Get()
+		if op.Outcome == history.Fail && op.Reason == reasons.InvalidRequest.Reason() && hasTn && workload.HasPagedStep(op.Request.Steps()) {
+			c.add("TN-1", "paginated operation %d for tenant %q was rejected with INVALID_REQUEST (%s)", op.ID, opTn, op.Error)
 		}
-		if op.Request.Method != history.MethodQuery || op.Request.PageChain == 0 {
+		qBody, isQuery := op.Request.Query()
+		if !isQuery {
 			continue
 		}
-		k := chainKey{life: op.Request.Life, worker: op.Worker, chain: op.Request.PageChain}
+		chain, hasChain := qBody.PageChain.Get()
+		if !hasChain || chain == 0 {
+			continue
+		}
+		k := chainKey{life: op.Request.Life, worker: op.Worker, chain: chain}
 		chains[k] = append(chains[k], i)
 	}
 	keys := slices.Collect(maps.Keys(chains))
@@ -491,10 +498,10 @@ func (c *TxChecker) checkPageChains() {
 		)
 		for idx, i := range list {
 			op := c.ops[i]
-			if op.Outcome != history.OK || op.Response == nil || len(op.Response.Results) != 1 || len(op.Request.Steps) != 1 || c.refused[i] {
+			if op.Outcome != history.OK || op.Response == nil || len(op.Response.Results) != 1 || len(op.Request.Steps()) != 1 || c.refused[i] {
 				continue
 			}
-			step := op.Request.Steps[0]
+			step := op.Request.Steps()[0]
 			sr := op.Response.Results[0]
 			q, ok := c.statements[i][0].(*syntax.Query)
 			if !ok {
@@ -592,7 +599,7 @@ func (c *TxChecker) checkPageChains() {
 func (c *TxChecker) checkSingleSnapshotPagination() error {
 	done := c.done()
 	for i, op := range c.ops {
-		if op.Request == nil || op.Request.Method == history.MethodQuery || Replayed(op) || c.refused[i] {
+		if op.Request == nil || op.Request.Method() == history.MethodQuery || Replayed(op) || c.refused[i] {
 			continue
 		}
 		res := results(op)
@@ -601,7 +608,7 @@ func (c *TxChecker) checkSingleSnapshotPagination() error {
 		}
 		var pageSteps []int
 		for j := range c.statements[i] {
-			if j < len(res) && op.Request.Steps[j].PageSize > 0 {
+			if j < len(res) && op.Request.Steps()[j].PageSize > 0 {
 				pageSteps = append(pageSteps, j)
 			}
 		}
@@ -635,7 +642,7 @@ func (c *TxChecker) checkSingleSnapshotPagination() error {
 			snapLSN = snapShared.tenant
 		}
 		firstIdx := pageSteps[0]
-		firstStep := op.Request.Steps[firstIdx]
+		firstStep := op.Request.Steps()[firstIdx]
 		if firstStep.PageToken != "" {
 			continue
 		}
@@ -667,7 +674,7 @@ func (c *TxChecker) checkSingleSnapshotPagination() error {
 		bwdChained := true
 		sameQuery := true
 		for idx, j := range pageSteps {
-			st := op.Request.Steps[j]
+			st := op.Request.Steps()[j]
 			if st.SQL != firstStep.SQL || history.RowText(st.Params) != history.RowText(firstStep.Params) {
 				sameQuery = false
 				break
@@ -736,7 +743,8 @@ func (c *TxChecker) checkSingleSnapshotPagination() error {
 			// backward walks give them. failed is true when the read fails
 			// on the state.
 			walk := func(srcOf func(tn string) source) (want []string, fwdOK, bwdOK, failed bool, err error) {
-				ps, err := spec.page(c.model, srcOf(op.Request.Tenant), op.Request.Tenant, firstStep.Params)
+				opTn, _ := op.Request.Tenant.Get()
+				ps, err := spec.page(c.model, srcOf(opTn), opTn, firstStep.Params)
 				if _, f := errors.AsType[*sqlmodel.FailError](err); f {
 					return nil, false, false, true, nil
 				}
@@ -788,7 +796,8 @@ func (c *TxChecker) checkSingleSnapshotPagination() error {
 		// Transaction performed >= 2 paginated steps on one consistent snapshot
 		// while another worker committed a mutation to the same table and tenant
 		// between pages.
-		if op.Request.Method == history.MethodTransaction && c.hasConcurrentCommitMutation(i, sceneLSN, spec.tables[0], op.Request.Tenant) {
+		opTn, _ := op.Request.Tenant.Get()
+		if op.Request.Method() == history.MethodTransaction && c.hasConcurrentCommitMutation(i, sceneLSN, spec.tables[0], opTn) {
 			c.scenes[SceneInteractiveSameSnapshotPagination]++
 		}
 	}
@@ -813,7 +822,7 @@ func (c *TxChecker) matchWalk(i int, hasSnap bool, done []int, accept acceptStat
 		if err != nil || found {
 			return sharedSnap{tenant: lsn}, found, err
 		}
-		if !c.multiShard || c.ops[i].Request.Tenant == "" || !c.obsReadsShared(obs) {
+		if !c.multiShard || !c.ops[i].Request.Tenant.IsSome() || !c.obsReadsShared(obs) {
 			return sharedSnap{}, false, nil
 		}
 	}
@@ -909,7 +918,8 @@ func (c *TxChecker) hasConcurrentCommitMutation(opIdx int, snapLSN logentry.LSN,
 			continue
 		}
 		other := c.ops[j]
-		if other.Worker == op.Worker || other.Request.Life != op.Request.Life || other.Request.Tenant != tn {
+		otherTn, _ := other.Request.Tenant.Get()
+		if other.Worker == op.Worker || other.Request.Life != op.Request.Life || otherTn != tn {
 			continue
 		}
 		if other.Ended < 0 || other.Ended > op.Ended || other.Ended < op.Invoked {
@@ -947,5 +957,9 @@ func opMutatesTable(stmts []syntax.Statement, table string) bool {
 // isInvalidPageProbe reports whether op is a request that intentionally sends
 // an invalid or mismatched page_token expecting INVALID_VALUE.
 func isInvalidPageProbe(op history.Op) bool {
-	return op.Request != nil && op.Request.PageProbe && op.Reason == reasons.InvalidValue.Reason()
+	if op.Request == nil {
+		return false
+	}
+	qBody, ok := op.Request.Query()
+	return ok && qBody.PageProbe && op.Reason == reasons.InvalidValue.Reason()
 }

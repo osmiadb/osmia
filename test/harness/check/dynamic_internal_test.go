@@ -8,8 +8,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
@@ -43,7 +45,7 @@ func resolved(t *testing.T, sql string, params ...history.Value) (syntax.Stateme
 	if err != nil {
 		t.Fatalf("parse %q: %v", sql, err)
 	}
-	if !stepParamsMatch(p, len(params)) {
+	if !workload.StepParamsMatch(p, len(params)) {
 		t.Fatalf("%q has the parameters %v, and the test gives %d values", sql, p.ParamNames, len(params))
 	}
 	return sqlmodel.Resolve(p.Statement, params)
@@ -105,7 +107,7 @@ func TestResolveDynamicRefusesWhatTheServerRefuses(t *testing.T) {
 		{"some control parameters", "SELECT k FROM t WHERE OPTIONAL (k >= $p1 AND k < $p2)", []history.Value{history.Int64Value(1), omit}, reasons.InvalidRequest},
 		{"no control parameter", "SELECT k FROM t WHERE k = $p1 AND OPTIONAL (k >= $p1)", []history.Value{history.Int64Value(1)}, reasons.InvalidRequest},
 		{"no parameter in the statement", "SELECT k FROM t WHERE OPTIONAL (k = 1)", nil, reasons.InvalidRequest},
-		{"an unknown label", sw, []history.Value{history.StringValue(SwitchLabelMarker)}, reasons.InvalidValue},
+		{"an unknown label", sw, []history.Value{history.StringValue(workload.SwitchLabelMarker)}, reasons.InvalidValue},
 		{"a NULL label", sw, []history.Value{history.NullValue()}, reasons.InvalidValue},
 		{"a left out label without DEFAULT", sw, []history.Value{omit}, reasons.InvalidRequest},
 	} {
@@ -198,8 +200,8 @@ func TestProtoParamsLeavesOutTheOmittedParameters(t *testing.T) {
 // while it ran, which ended with between.
 func forcedOps(kind string, o history.Outcome, reason string, between history.Outcome) []history.Op {
 	return []history.Op{
-		{ID: 0, Worker: 1, Invoked: 0, Ended: 3, Outcome: o, Reason: reason, Request: &history.Request{Method: history.MethodTransaction, Forced: kind}, Response: &history.Response{Results: []history.StepResult{{Count: 1, Rows: [][]history.Value{{history.Int64Value(1)}}}}}},
-		{ID: 1, Worker: 1, Invoked: 1, Ended: 2, Outcome: between, Request: &history.Request{Method: history.MethodExecuteTx}, Response: &history.Response{Results: []history.StepResult{{Count: 1}, {Count: 1}}}},
+		{ID: 0, Worker: 1, Invoked: 0, Ended: 3, Outcome: o, Reason: reason, Request: &history.Request{Body: history.TransactionRequest{Forced: opt.Some(kind)}}, Response: &history.Response{Results: []history.StepResult{{Count: 1, Rows: [][]history.Value{{history.Int64Value(1)}}}}}},
+		{ID: 1, Worker: 1, Invoked: 1, Ended: 2, Outcome: between, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Response: &history.Response{Results: []history.StepResult{{Count: 1}, {Count: 1}}}},
 	}
 }
 
@@ -227,14 +229,14 @@ func TestCheckForcedJudgesTheTransactionsOfOptionalTerms(t *testing.T) {
 		ops  []history.Op
 		want int
 	}{
-		{"left out, committed", forcedOps(ForcedOptionalOmitted, history.OK, "", history.OK), 0},
-		{"left out, conflicted", forcedOps(ForcedOptionalOmitted, history.Fail, conflict, history.OK), 1},
-		{"left out, conflicted, batch failed", forcedOps(ForcedOptionalOmitted, history.Fail, conflict, history.Fail), 0},
-		{"given, conflicted", forcedOps(ForcedOptionalActive, history.Fail, conflict, history.OK), 0},
-		{"given, committed", forcedOps(ForcedOptionalActive, history.OK, "", history.OK), 1},
-		{"given, no answer", forcedOps(ForcedOptionalActive, history.Fail, reasons.LeaderUnavailable.Reason(), history.OK), 0},
-		{"given, committed, batch updated no row", noRow(forcedOps(ForcedOptionalActive, history.OK, "", history.OK)), 0},
-		{"left out, conflicted, read no row", noRead(forcedOps(ForcedOptionalOmitted, history.Fail, conflict, history.OK)), 0},
+		{"left out, committed", forcedOps(workload.ForcedOptionalOmitted, history.OK, "", history.OK), 0},
+		{"left out, conflicted", forcedOps(workload.ForcedOptionalOmitted, history.Fail, conflict, history.OK), 1},
+		{"left out, conflicted, batch failed", forcedOps(workload.ForcedOptionalOmitted, history.Fail, conflict, history.Fail), 0},
+		{"given, conflicted", forcedOps(workload.ForcedOptionalActive, history.Fail, conflict, history.OK), 0},
+		{"given, committed", forcedOps(workload.ForcedOptionalActive, history.OK, "", history.OK), 1},
+		{"given, no answer", forcedOps(workload.ForcedOptionalActive, history.Fail, reasons.LeaderUnavailable.Reason(), history.OK), 0},
+		{"given, committed, batch updated no row", noRow(forcedOps(workload.ForcedOptionalActive, history.OK, "", history.OK)), 0},
+		{"left out, conflicted, read no row", noRead(forcedOps(workload.ForcedOptionalOmitted, history.Fail, conflict, history.OK)), 0},
 	} {
 		c := &TxChecker{ops: tc.ops}
 		c.checkForced()
@@ -245,7 +247,12 @@ func TestCheckForcedJudgesTheTransactionsOfOptionalTerms(t *testing.T) {
 		s := CountDynamicScenes(tc.ops)
 		got := s[SceneOptionalOmittedCommit] + s[SceneOptionalActiveConflict]
 		want := uint64(0)
-		if ok && ((tc.ops[0].Request.Forced == ForcedOptionalOmitted && end == committed) || (tc.ops[0].Request.Forced == ForcedOptionalActive && end == conflict)) {
+		tx0, isTx0 := tc.ops[0].Request.Transaction()
+		forced0 := ""
+		if isTx0 {
+			forced0, _ = tx0.Forced.Get()
+		}
+		if ok && ((forced0 == workload.ForcedOptionalOmitted && end == committed) || (forced0 == workload.ForcedOptionalActive && end == conflict)) {
 			want = 1
 		}
 		if got != want {
@@ -259,7 +266,7 @@ func TestCheckForcedJudgesTheTransactionsOfOptionalTerms(t *testing.T) {
 // is a violation of TX-3, and a request that failed is not checked.
 func TestCheckAssertsJudgesTheCountsOfCommittedStatements(t *testing.T) {
 	op := func(o history.Outcome, a *history.Assert, count uint64) history.Op {
-		return history.Op{Outcome: o, Request: &history.Request{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "UPDATE t SET n = 1", Assert: a}}}, Response: &history.Response{Results: []history.StepResult{{Count: count}}}}
+		return history.Op{Outcome: o, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "UPDATE t SET n = 1", Assert: a}}}}, Response: &history.Response{Results: []history.StepResult{{Count: count}}}}
 	}
 	for _, tc := range []struct {
 		op   history.Op
@@ -275,7 +282,7 @@ func TestCheckAssertsJudgesTheCountsOfCommittedStatements(t *testing.T) {
 		c := &TxChecker{ops: []history.Op{tc.op}}
 		c.checkAsserts()
 		if len(c.violations) != tc.want {
-			t.Errorf("%+v: %d violations, want %d", tc.op.Request.Steps[0].Assert, len(c.violations), tc.want)
+			t.Errorf("%+v: %d violations, want %d", tc.op.Request.Steps()[0].Assert, len(c.violations), tc.want)
 		}
 	}
 }
@@ -286,9 +293,9 @@ func TestCheckAssertsJudgesTheCountsOfCommittedStatements(t *testing.T) {
 func TestCheckReadOnlyRefusesAConflictOfABatch(t *testing.T) {
 	conflict := reasons.TxConflict.Reason()
 	c := &TxChecker{ops: []history.Op{
-		{ID: 0, Outcome: history.Fail, Reason: conflict, Request: &history.Request{Method: history.MethodExecuteTx, ReadOnly: true}},
-		{ID: 1, Outcome: history.Fail, Reason: conflict, Request: &history.Request{Method: history.MethodTransaction, ReadOnly: true}},
-		{ID: 2, Outcome: history.Fail, Reason: conflict, Request: &history.Request{Method: history.MethodExecuteTx}},
+		{ID: 0, Outcome: history.Fail, Reason: conflict, Request: &history.Request{Body: history.ExecuteTxRequest{ReadOnly: true}}},
+		{ID: 1, Outcome: history.Fail, Reason: conflict, Request: &history.Request{Body: history.TransactionRequest{ReadOnly: true}}},
+		{ID: 2, Outcome: history.Fail, Reason: conflict, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
 	}}
 	c.checkReadOnly()
 	if len(c.violations) != 1 || !strings.Contains(c.violations[0].Message, "operation 0") {
@@ -330,8 +337,8 @@ func TestCheckRefusedRefusesASuccess(t *testing.T) {
 // idempotency_fingerprint, which is bytes: a log line or an error that holds
 // it, or its hex or its base64, is a violation.
 func TestCheckOutputLeaksFindsAnEncodedFingerprint(t *testing.T) {
-	fp := FingerprintMarker + "abcdef"
-	ops := []history.Op{{ID: 0, Outcome: history.Fail, Request: &history.Request{Method: history.MethodTransaction, Key: "k", Fingerprint: fp}}}
+	fp := workload.FingerprintMarker + "abcdef"
+	ops := []history.Op{{ID: 0, Outcome: history.Fail, Request: &history.Request{Body: history.TransactionRequest{Key: opt.Some("k"), Fingerprint: opt.Some(fp)}}}}
 	if vs := CheckOutputLeaks(ops, nil, []LogLine{{Text: "a line"}}); len(vs) > 0 {
 		t.Fatalf("clean ops and logs reported %v, want none", vs)
 	}
@@ -340,8 +347,8 @@ func TestCheckOutputLeaksFindsAnEncodedFingerprint(t *testing.T) {
 		hex.EncodeToString([]byte(fp)),
 		strings.ToUpper(hex.EncodeToString([]byte(fp))),
 		base64.StdEncoding.EncodeToString([]byte(fp)),
-		hex.EncodeToString([]byte(FingerprintMarker + "other")),
-		base64.StdEncoding.EncodeToString([]byte(FingerprintMarker + "other")),
+		hex.EncodeToString([]byte(workload.FingerprintMarker + "other")),
+		base64.StdEncoding.EncodeToString([]byte(workload.FingerprintMarker + "other")),
 	} {
 		vs := CheckOutputLeaks(ops, nil, []LogLine{{Text: `{"fp":"` + text + `"}`}})
 		if len(vs) != 1 || vs[0].Invariant != "EL-1" || !strings.Contains(vs[0].Message, "idempotency_fingerprint") {
@@ -363,24 +370,24 @@ func TestCountDynamicScenesCountsTheRequests(t *testing.T) {
 	row := history.StepResult{Count: 1, Rows: [][]history.Value{{history.Int64Value(1)}}}
 	sw := "SELECT k FROM t ORDER BY SWITCH $p1 WHEN 'a' THEN k ASC END"
 	ops := []history.Op{
-		{Outcome: history.OK, Request: &history.Request{Steps: []history.Step{{SQL: "SELECT k FROM t WHERE OPTIONAL (k = $p1) AND OPTIONAL (n = $p2)", Params: []history.Value{omit, history.Int64Value(1)}}}}, Response: &history.Response{Results: []history.StepResult{row}}},
-		{Outcome: history.OK, Request: &history.Request{Steps: []history.Step{{SQL: "UPDATE t SET OPTIONAL n = $p1, OPTIONAL b = $p2, OPTIONAL w = $p3 WHERE k = $p4", Params: []history.Value{omit, omit, omit, history.Int64Value(1)}}}}, Response: &history.Response{Results: []history.StepResult{row}}},
-		{Outcome: history.Fail, Reason: reasons.InvalidRequest.Reason(), Request: &history.Request{Steps: []history.Step{{SQL: "SELECT k FROM t WHERE OPTIONAL (k >= $p1 AND k < $p2)", Params: []history.Value{history.Int64Value(1), omit}}}}},
-		{Outcome: history.Fail, Reason: reasons.InvalidValue.Reason(), Request: &history.Request{Steps: []history.Step{{SQL: sw, Params: []history.Value{history.StringValue(SwitchLabelMarker)}, PageSize: 1}}}},
-		{Outcome: history.OK, Request: &history.Request{ReadOnly: true, Steps: []history.Step{{SQL: sw, Params: []history.Value{history.StringValue("a")}, PageSize: 1}, {SQL: sw, Params: []history.Value{history.StringValue("a")}, PageSize: 1, PageToken: "x", PageDir: history.PageBackward}}}, Response: &history.Response{Results: []history.StepResult{row, row}}},
-		{Outcome: history.OK, Request: &history.Request{Method: history.MethodTransaction, CommitSteps: 1, Steps: []history.Step{{SQL: "INSERT INTO marker (id) VALUES ($p1)", Params: []history.Value{history.Int64Value(1)}}}}, Response: &history.Response{Results: []history.StepResult{{Count: 1}}}},
-		{Outcome: history.Fail, Reason: reasons.AssertionFailed.Reason(), Request: &history.Request{Steps: []history.Step{{SQL: "UPDATE t SET n = 1", Assert: &history.Assert{Kind: history.AssertEq, N: 1}}}}},
+		{Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "SELECT k FROM t WHERE OPTIONAL (k = $p1) AND OPTIONAL (n = $p2)", Params: []history.Value{omit, history.Int64Value(1)}}}}}, Response: &history.Response{Results: []history.StepResult{row}}},
+		{Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "UPDATE t SET OPTIONAL n = $p1, OPTIONAL b = $p2, OPTIONAL w = $p3 WHERE k = $p4", Params: []history.Value{omit, omit, omit, history.Int64Value(1)}}}}}, Response: &history.Response{Results: []history.StepResult{row}}},
+		{Outcome: history.Fail, Reason: reasons.InvalidRequest.Reason(), Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "SELECT k FROM t WHERE OPTIONAL (k >= $p1 AND k < $p2)", Params: []history.Value{history.Int64Value(1), omit}}}}}},
+		{Outcome: history.Fail, Reason: reasons.InvalidValue.Reason(), Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: sw, Params: []history.Value{history.StringValue(workload.SwitchLabelMarker)}, PageSize: 1}}}}},
+		{Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{ReadOnly: true, Steps: []history.Step{{SQL: sw, Params: []history.Value{history.StringValue("a")}, PageSize: 1}, {SQL: sw, Params: []history.Value{history.StringValue("a")}, PageSize: 1, PageToken: "x", PageDir: history.PageBackward}}}}, Response: &history.Response{Results: []history.StepResult{row, row}}},
+		{Outcome: history.OK, Request: &history.Request{Body: history.TransactionRequest{CommitSteps: 1, Steps: []history.Step{{SQL: "INSERT INTO marker (id) VALUES ($p1)", Params: []history.Value{history.Int64Value(1)}}}}}, Response: &history.Response{Results: []history.StepResult{{Count: 1}}}},
+		{Outcome: history.Fail, Reason: reasons.AssertionFailed.Reason(), Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "UPDATE t SET n = 1", Assert: &history.Assert{Kind: history.AssertEq, N: 1}}}}}},
 	}
 	emit := history.StepResult{Count: 1, Rows: [][]history.Value{{history.Uint64Value(1), history.StringValue("x"), history.StringValue("x"), history.NullValue()}}}
 	rename := []history.Step{
 		{SQL: "EMIT INTO s (type, payload) VALUES ($p1, $p2) VISIBLE AFTER $p3 NAMED $p4 ON CONFLICT IGNORE RETURNING _receipt"},
 		{SQL: "CANCEL ON s RECEIPT $p1"},
-		{SQL: "EMIT INTO s (type, payload) VALUES ($p1, $p2) VISIBLE AFTER $p3 NAMED $p4 ON CONFLICT IGNORE RETURNING " + CommittedReturning},
+		{SQL: "EMIT INTO s (type, payload) VALUES ($p1, $p2) VISIBLE AFTER $p3 NAMED $p4 ON CONFLICT IGNORE RETURNING " + workload.CommittedReturning},
 	}
 	ops = append(ops,
 		// An UPDATE of left out items whose count is 0 is not the scene.
-		history.Op{Outcome: history.OK, Request: &history.Request{Steps: []history.Step{{SQL: "UPDATE t SET OPTIONAL n = $p1, OPTIONAL b = $p2, OPTIONAL w = $p3 WHERE k = $p4", Params: []history.Value{omit, omit, omit, history.Int64Value(1)}}}}, Response: &history.Response{Results: []history.StepResult{{Rows: row.Rows}}}},
-		history.Op{Outcome: history.OK, Request: &history.Request{Method: history.MethodTransaction, CommitSteps: 2, Steps: rename}, Response: &history.Response{Results: []history.StepResult{row, {}, emit}}},
+		history.Op{Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "UPDATE t SET OPTIONAL n = $p1, OPTIONAL b = $p2, OPTIONAL w = $p3 WHERE k = $p4", Params: []history.Value{omit, omit, omit, history.Int64Value(1)}}}}}, Response: &history.Response{Results: []history.StepResult{{Rows: row.Rows}}}},
+		history.Op{Outcome: history.OK, Request: &history.Request{Body: history.TransactionRequest{CommitSteps: 2, Steps: rename}}, Response: &history.Response{Results: []history.StepResult{row, {}, emit}}},
 	)
 	s := CountDynamicScenes(ops)
 	for _, name := range []string{SceneOptionalMixed, SceneOptionalNoWrite, SceneOptionalPartialRejected, SceneSwitchLabelRejected, SceneSwitchBothWays, SceneReadOnlyPages, SceneAssertionFailed, SceneCommitEmitReturning, SceneCommitCancelRename} {

@@ -9,19 +9,13 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
 // The checks of the analytic queries compare the rows of GROUP BY ... FILL,
 // approx_count_distinct, and approx_percentile with the model of the
 // queries (sqlmodel), with the other reads. CheckAnalytics checks the
 // refusals of FILL and the pairs of reads that the server folds.
-
-// FoldPairTag begins each statement of a pair of reads that the load of
-// the analytic queries sends in one read-only batch: one whose condition
-// the server can fold for each tenant, and one that computes the same
-// condition in another form. The two read one snapshot, so they return the
-// same rows.
-const FoldPairTag = "/* fold pair */ "
 
 // CheckAnalytics checks the analytic queries of the history ops: a
 // statement that the rules of FILL refuse with INVALID_REQUEST, or whose
@@ -45,7 +39,7 @@ func CheckAnalytics(ops []history.Op) []history.Violation {
 			}
 			continue
 		}
-		for j, st := range op.Request.Steps {
+		for j, st := range op.Request.Steps() {
 			want, counted := fillRefusal(st)
 			switch {
 			case want != "" && op.Outcome == history.OK:
@@ -62,8 +56,8 @@ func CheckAnalytics(ops []history.Op) []history.Violation {
 
 // foldPair reports whether op is a pair of reads of foldPairTag.
 func foldPair(op history.Op) bool {
-	steps := op.Request.Steps
-	return len(steps) == 2 && strings.HasPrefix(steps[0].SQL, FoldPairTag) && strings.HasPrefix(steps[1].SQL, FoldPairTag)
+	steps := op.Request.Steps()
+	return len(steps) == 2 && strings.HasPrefix(steps[0].SQL, workload.FoldPairTag) && strings.HasPrefix(steps[1].SQL, workload.FoldPairTag)
 }
 
 // statementReason reports whether reason is the reason of an error of a

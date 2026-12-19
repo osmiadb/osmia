@@ -3,11 +3,13 @@ package history
 import (
 	"bufio"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // Outcome is how an operation ended, as its worker saw it.
@@ -40,6 +42,12 @@ const (
 	TypeStep   = "step"
 )
 
+// End target discriminators written in JSON for operation end events.
+const (
+	endKindEntry   = "entry"
+	endKindRequest = "request"
+)
+
 // How the client ended a Transaction: with CommitTx or with RollbackTx.
 const (
 	FinishCommit   = "commit"
@@ -52,50 +60,342 @@ const (
 // JSON in a kept history.
 type Event struct {
 	// Index is the position of the event in the history, from 0.
-	Index int `json:"index"`
+	Index int
 	// Op names the operation. The operations get the numbers 0, 1, 2, and so
 	// on, in the order of their starts.
-	Op int `json:"op"`
+	Op int
 	// Worker is the worker of the load that ran the operation.
-	Worker int `json:"worker"`
-	// Type is TypeInvoke for the start, TypeStep for a statement of a
-	// Transaction, and the Outcome for the end.
-	Type string `json:"type"`
-	// Entry is the entry that the operation sent to the Journal, and
-	// Request is the request that the operation sent to a server. Only the
-	// start has one of them. The request of a Transaction has no statements.
-	Entry   *EntryRecord `json:"entry,omitempty"`
-	Request *Request     `json:"request,omitempty"`
-	// Step is the statement that a Transaction sends. The client records it
-	// before it sends it, so the history has each statement that a commit
-	// can hold. Only an event of the type TypeStep has it.
-	Step *Step `json:"step,omitempty"`
-	// LSN is the LSN that Append gave the entry. It is 0 when Append gave
-	// none.
-	LSN logentry.LSN `json:"lsn,omitzero"`
+	Worker int
+	// Kind holds the variant-specific payload of the event.
+	Kind EventKind
+}
+
+// EventKind is the sealed set of event payloads: InvokeEntryEvent,
+// InvokeRequestEvent, StepEvent, EndEntryEvent, or EndRequestEvent.
+type EventKind interface {
+	accept(eventKindVisitor)
+}
+
+// EventKindCases holds one function for each EventKind variant. exhaustruct
+// fails on a literal that leaves out a variant, so every caller of Match
+// handles every event shape.
+//
+//exhaustruct:enforce
+type EventKindCases[R any] struct {
+	InvokeEntry   func(InvokeEntryEvent) R
+	InvokeRequest func(InvokeRequestEvent) R
+	Step          func(StepEvent) R
+	EndEntry      func(EndEntryEvent) R
+	EndRequest    func(EndRequestEvent) R
+}
+
+type eventKindVisitor interface {
+	invokeEntry(InvokeEntryEvent)
+	invokeRequest(InvokeRequestEvent)
+	step(StepEvent)
+	endEntry(EndEntryEvent)
+	endRequest(EndRequestEvent)
+}
+
+type eventKindMatcher[R any] struct {
+	cases EventKindCases[R]
+	out   R
+}
+
+func (m *eventKindMatcher[R]) invokeEntry(k InvokeEntryEvent)     { m.out = m.cases.InvokeEntry(k) }
+func (m *eventKindMatcher[R]) invokeRequest(k InvokeRequestEvent) { m.out = m.cases.InvokeRequest(k) }
+func (m *eventKindMatcher[R]) step(k StepEvent)                   { m.out = m.cases.Step(k) }
+func (m *eventKindMatcher[R]) endEntry(k EndEntryEvent)           { m.out = m.cases.EndEntry(k) }
+func (m *eventKindMatcher[R]) endRequest(k EndRequestEvent)       { m.out = m.cases.EndRequest(k) }
+
+// Match runs the case of c for the variant held in ev.Kind.
+func (ev Event) Match[R any](c EventKindCases[R]) R {
+	m := &eventKindMatcher[R]{cases: c}
+	ev.Kind.accept(m)
+	return m.out
+}
+
+// InvokeEntryEvent starts a Journal entry operation.
+type InvokeEntryEvent struct {
+	Entry EntryRecord
+}
+
+func (k InvokeEntryEvent) accept(v eventKindVisitor) { v.invokeEntry(k) }
+
+// InvokeRequestEvent starts a server request operation.
+type InvokeRequestEvent struct {
+	Request Request
+}
+
+func (k InvokeRequestEvent) accept(v eventKindVisitor) { v.invokeRequest(k) }
+
+// StepEvent records a statement that a Transaction sends before sending it.
+type StepEvent struct {
+	Step Step
+}
+
+func (k StepEvent) accept(v eventKindVisitor) { v.step(k) }
+
+// EndEntryEvent ends a Journal entry operation.
+type EndEntryEvent struct {
+	Outcome Outcome
+	LSN     opt.Val[logentry.LSN]
+	Error   opt.Val[string]
+}
+
+func (k EndEntryEvent) accept(v eventKindVisitor) { v.endEntry(k) }
+
+// EndRequestEvent ends a server request operation.
+type EndRequestEvent struct {
+	Outcome Outcome
 	// Response is the answer of the server to a request whose outcome is
 	// OK. For a Transaction, it holds the results that the client got,
-	// whatever the outcome. Only the end has it.
-	Response *Response `json:"response,omitempty"`
+	// whatever the outcome.
+	Response opt.Val[Response]
 	// Finish is how the client ended a Transaction: FinishCommit when it
-	// sent CommitTx, FinishRollback when it sent RollbackTx, and "" when it
-	// sent neither. Cut says that the client cut its connection while the
-	// request ran. Only the end has them.
-	Finish string `json:"finish,omitempty"`
-	Cut    bool   `json:"cut,omitempty"`
+	// sent CommitTx, FinishRollback when it sent RollbackTx, and None when
+	// it sent neither. Cut says that the client cut its connection while
+	// the request ran.
+	Finish opt.Val[string]
+	Cut    bool
 	// CommitSteps is the number of the last statements of a Transaction
-	// that its client sent in CommitTx.steps. Only the end has it.
-	CommitSteps int `json:"commit_steps,omitzero"`
+	// that its client sent in CommitTx.steps.
+	CommitSteps int
 	// Code, Reason, and ErrorLimit are the code, the reason, and the
-	// metadata "limit" field of the error that ended a request, such as
-	// "already_exists" and "UNIQUE_VIOLATION". Reason is "" when the error
-	// has no reason.
-	Code       string `json:"code,omitempty"`
-	Reason     string `json:"reason,omitempty"`
-	ErrorLimit string `json:"error_limit,omitempty"`
+	// metadata "limit" field of the error that ended a request.
+	Code       opt.Val[string]
+	Reason     opt.Val[string]
+	ErrorLimit opt.Val[string]
 	// Error is the error that ended the operation, or why its outcome is
 	// unknown.
-	Error string `json:"error,omitempty"`
+	Error opt.Val[string]
+}
+
+func (k EndRequestEvent) accept(v eventKindVisitor) { v.endRequest(k) }
+
+// Type returns the wire event type of ev ("invoke", "step", "ok", "fail", or
+// "unknown").
+func (ev Event) Type() string {
+	return ev.Match(EventKindCases[string]{
+		InvokeEntry:   func(InvokeEntryEvent) string { return TypeInvoke },
+		InvokeRequest: func(InvokeRequestEvent) string { return TypeInvoke },
+		Step:          func(StepEvent) string { return TypeStep },
+		EndEntry:      func(k EndEntryEvent) string { return string(k.Outcome) },
+		EndRequest:    func(k EndRequestEvent) string { return string(k.Outcome) },
+	})
+}
+
+func validOutcome(o Outcome) bool {
+	switch o {
+	case OK, Fail, Unknown:
+		return true
+	}
+	return false
+}
+
+type eventHeaderWire struct {
+	Index  int    `json:"index"`
+	Op     int    `json:"op"`
+	Worker int    `json:"worker"`
+	Type   string `json:"type"`
+}
+
+type invokeEntryEventWire struct {
+	eventHeaderWire
+	Entry EntryRecord `json:"entry"`
+}
+
+type invokeRequestEventWire struct {
+	eventHeaderWire
+	Request Request `json:"request"`
+}
+
+type stepEventWire struct {
+	eventHeaderWire
+	Step Step `json:"step"`
+}
+
+type endEntryEventWire struct {
+	eventHeaderWire
+	End   string                `json:"end"`
+	LSN   opt.Val[logentry.LSN] `json:"lsn,omitzero"`
+	Error opt.Val[string]       `json:"error,omitzero"`
+}
+
+type endRequestEventWire struct {
+	eventHeaderWire
+	End         string            `json:"end"`
+	Response    opt.Val[Response] `json:"response,omitzero"`
+	Finish      opt.Val[string]   `json:"finish,omitzero"`
+	Cut         bool              `json:"cut,omitzero"`
+	CommitSteps int               `json:"commit_steps,omitzero"`
+	Code        opt.Val[string]   `json:"code,omitzero"`
+	Reason      opt.Val[string]   `json:"reason,omitzero"`
+	ErrorLimit  opt.Val[string]   `json:"error_limit,omitzero"`
+	Error       opt.Val[string]   `json:"error,omitzero"`
+}
+
+func (ev Event) headerWire(typ string) eventHeaderWire {
+	return eventHeaderWire{Index: ev.Index, Op: ev.Op, Worker: ev.Worker, Type: typ}
+}
+
+func (h eventHeaderWire) toEvent(kind EventKind) Event {
+	return Event{Index: h.Index, Op: h.Op, Worker: h.Worker, Kind: kind}
+}
+
+// MarshalJSON encodes ev as a single JSON object tagged by "type" (and "end"
+// for end events).
+func (ev Event) MarshalJSON() ([]byte, error) {
+	if ev.Kind == nil {
+		return nil, errors.New("event has no kind")
+	}
+	return ev.Match(EventKindCases[func() ([]byte, error)]{
+		InvokeEntry: func(k InvokeEntryEvent) func() ([]byte, error) {
+			return func() ([]byte, error) {
+				return json.Marshal(invokeEntryEventWire{
+					eventHeaderWire: ev.headerWire(TypeInvoke),
+					Entry:           k.Entry,
+				})
+			}
+		},
+		InvokeRequest: func(k InvokeRequestEvent) func() ([]byte, error) {
+			return func() ([]byte, error) {
+				return json.Marshal(invokeRequestEventWire{
+					eventHeaderWire: ev.headerWire(TypeInvoke),
+					Request:         k.Request,
+				})
+			}
+		},
+		Step: func(k StepEvent) func() ([]byte, error) {
+			return func() ([]byte, error) {
+				return json.Marshal(stepEventWire{
+					eventHeaderWire: ev.headerWire(TypeStep),
+					Step:            k.Step,
+				})
+			}
+		},
+		EndEntry: func(k EndEntryEvent) func() ([]byte, error) {
+			return func() ([]byte, error) {
+				if !validOutcome(k.Outcome) {
+					return nil, fmt.Errorf("end entry event has outcome %q; the outcomes are ok, fail, and unknown", k.Outcome)
+				}
+				return json.Marshal(endEntryEventWire{
+					eventHeaderWire: ev.headerWire(string(k.Outcome)),
+					End:             endKindEntry,
+					LSN:             k.LSN,
+					Error:           k.Error,
+				})
+			}
+		},
+		EndRequest: func(k EndRequestEvent) func() ([]byte, error) {
+			return func() ([]byte, error) {
+				if !validOutcome(k.Outcome) {
+					return nil, fmt.Errorf("end request event has outcome %q; the outcomes are ok, fail, and unknown", k.Outcome)
+				}
+				return json.Marshal(endRequestEventWire{
+					eventHeaderWire: ev.headerWire(string(k.Outcome)),
+					End:             endKindRequest,
+					Response:        k.Response,
+					Finish:          k.Finish,
+					Cut:             k.Cut,
+					CommitSteps:     k.CommitSteps,
+					Code:            k.Code,
+					Reason:          k.Reason,
+					ErrorLimit:      k.ErrorLimit,
+					Error:           k.Error,
+				})
+			}
+		},
+	})()
+}
+
+// UnmarshalJSON decodes a JSON object written by MarshalJSON, rejecting
+// unknown members and members belonging to another event variant.
+func (ev *Event) UnmarshalJSON(data []byte) error {
+	var head struct {
+		Type string `json:"type"`
+		End  string `json:"end"`
+	}
+	if err := json.Unmarshal(data, &head); err != nil {
+		return err
+	}
+	switch head.Type {
+	case TypeInvoke:
+		var probe struct {
+			Entry   opt.Val[EntryRecord] `json:"entry"`
+			Request opt.Val[Request]     `json:"request"`
+		}
+		if err := json.Unmarshal(data, &probe); err != nil {
+			return err
+		}
+		hasEntry, hasReq := probe.Entry.IsSome(), probe.Request.IsSome()
+		switch {
+		case hasEntry == hasReq:
+			return errors.New("invoke event must have exactly one of entry and request")
+		case hasEntry:
+			var w invokeEntryEventWire
+			if err := json.Unmarshal(data, &w, json.RejectUnknownMembers(true)); err != nil {
+				return err
+			}
+			*ev = w.toEvent(InvokeEntryEvent{Entry: w.Entry})
+			return nil
+		default:
+			var w invokeRequestEventWire
+			if err := json.Unmarshal(data, &w, json.RejectUnknownMembers(true)); err != nil {
+				return err
+			}
+			*ev = w.toEvent(InvokeRequestEvent{Request: w.Request})
+			return nil
+		}
+	case TypeStep:
+		var probe struct {
+			Step opt.Val[Step] `json:"step"`
+		}
+		if err := json.Unmarshal(data, &probe); err != nil {
+			return err
+		}
+		if !probe.Step.IsSome() {
+			return errors.New("step event has no step")
+		}
+		var w stepEventWire
+		if err := json.Unmarshal(data, &w, json.RejectUnknownMembers(true)); err != nil {
+			return err
+		}
+		*ev = w.toEvent(StepEvent{Step: w.Step})
+		return nil
+	case string(OK), string(Fail), string(Unknown):
+		outcome := Outcome(head.Type)
+		switch head.End {
+		case endKindEntry:
+			var w endEntryEventWire
+			if err := json.Unmarshal(data, &w, json.RejectUnknownMembers(true)); err != nil {
+				return err
+			}
+			*ev = w.toEvent(EndEntryEvent{Outcome: outcome, LSN: w.LSN, Error: w.Error})
+			return nil
+		case endKindRequest:
+			var w endRequestEventWire
+			if err := json.Unmarshal(data, &w, json.RejectUnknownMembers(true)); err != nil {
+				return err
+			}
+			*ev = w.toEvent(EndRequestEvent{
+				Outcome:     outcome,
+				Response:    w.Response,
+				Finish:      w.Finish,
+				Cut:         w.Cut,
+				CommitSteps: w.CommitSteps,
+				Code:        w.Code,
+				Reason:      w.Reason,
+				ErrorLimit:  w.ErrorLimit,
+				Error:       w.Error,
+			})
+			return nil
+		default:
+			return fmt.Errorf("end event has end %q; the end kinds are entry and request", head.End)
+		}
+	default:
+		return fmt.Errorf("event has the type %q; the types are invoke, step, ok, fail, and unknown", head.Type)
+	}
 }
 
 // EntryRecord is an entry in the history. The keys, the values, and the
@@ -230,11 +530,11 @@ const ErrNoEnd = "the history has no end of the operation"
 
 // Ops returns the operations of the history h, in the order of their starts.
 // An operation that has no end has the outcome Unknown. The request of a
-// Transaction gets the statements of its events of the type TypeStep, in
-// their order. Ops fails when h is not a history that the harness records:
-// when an event is out of order, when an operation starts twice or ends
-// twice, when an end has no start, or when a statement is not of a
-// Transaction that has started and has not ended.
+// Transaction gets the statements of its StepEvent events, in their order.
+// Ops fails when h is not a history that the harness records: when an event
+// is out of order, when an operation starts twice or ends twice, when an end
+// has no start, when an end kind does not match its start, or when a
+// statement is not of a Transaction that has started and has not ended.
 func Ops(h []Event) ([]Op, error) {
 	var ops []Op
 	ended := map[int]bool{}
@@ -242,64 +542,133 @@ func Ops(h []Event) ([]Op, error) {
 		if ev.Index != i {
 			return nil, fmt.Errorf("event %d of the history has the index %d", i, ev.Index)
 		}
-		if ev.Type == TypeInvoke {
-			if ev.Op != len(ops) {
-				return nil, fmt.Errorf("event %d starts operation %d, and the next operation to start is %d", i, ev.Op, len(ops))
-			}
-			op := Op{ID: ev.Op, Worker: ev.Worker, Request: ev.Request, Outcome: Unknown, Error: ErrNoEnd, Invoked: i, Ended: -1}
-			switch {
-			case (ev.Entry == nil) == (ev.Request == nil):
-				return nil, fmt.Errorf("event %d starts operation %d, and has not exactly one of an entry and a request", i, ev.Op)
-			case ev.Entry != nil:
-				e, err := ev.Entry.Entry()
-				if err != nil {
-					return nil, fmt.Errorf("event %d starts operation %d: %w", i, ev.Op, err)
+		if ev.Kind == nil {
+			return nil, fmt.Errorf("event %d has no kind", i)
+		}
+		err := ev.Match(EventKindCases[error]{
+			InvokeEntry: func(k InvokeEntryEvent) error {
+				if ev.Op != len(ops) {
+					return fmt.Errorf("event %d starts operation %d, and the next operation to start is %d", i, ev.Op, len(ops))
 				}
-				op.Entry = e
-			case ev.Request.Method == MethodTransaction:
-				req := *ev.Request
-				req.Steps = nil
-				op.Request = &req
-			}
-			ops = append(ops, op)
-			continue
-		}
-		if ev.Type == TypeStep {
-			switch {
-			case ev.Op < 0 || ev.Op >= len(ops) || ended[ev.Op]:
-				return nil, fmt.Errorf("event %d is a statement of operation %d, which has not started or has ended", i, ev.Op)
-			case ops[ev.Op].Request == nil || ops[ev.Op].Request.Method != MethodTransaction:
-				return nil, fmt.Errorf("event %d is a statement of operation %d, which is not a Transaction", i, ev.Op)
-			case ev.Step == nil:
-				return nil, fmt.Errorf("event %d is a statement of operation %d, and has no statement", i, ev.Op)
-			case ev.Worker != ops[ev.Op].Worker:
-				return nil, fmt.Errorf("event %d is a statement of operation %d of worker %d, and operation %d is of worker %d", i, ev.Op, ev.Worker, ev.Op, ops[ev.Op].Worker)
-			}
-			req := ops[ev.Op].Request
-			req.Steps = append(req.Steps, *ev.Step)
-			continue
-		}
-		switch o := Outcome(ev.Type); o {
-		case OK, Fail, Unknown:
-			if ev.Op < 0 || ev.Op >= len(ops) {
-				return nil, fmt.Errorf("event %d ends operation %d, which has not started", i, ev.Op)
-			}
-			if ended[ev.Op] {
-				return nil, fmt.Errorf("event %d ends operation %d, which has ended", i, ev.Op)
-			}
-			if ev.Worker != ops[ev.Op].Worker {
-				return nil, fmt.Errorf("event %d ends operation %d of worker %d, and operation %d is of worker %d", i, ev.Op, ev.Worker, ev.Op, ops[ev.Op].Worker)
-			}
-			ended[ev.Op] = true
-			op := &ops[ev.Op]
-			op.Outcome, op.LSN, op.Error = o, ev.LSN, ev.Error
-			op.Response, op.Code, op.Reason, op.ErrorLimit, op.Ended = ev.Response, ev.Code, ev.Reason, ev.ErrorLimit, i
-			op.Finish, op.Cut = ev.Finish, ev.Cut
-			if op.Request != nil && op.Request.Method == MethodTransaction {
-				op.Request.CommitSteps = ev.CommitSteps
-			}
-		default:
-			return nil, fmt.Errorf("event %d has the type %q; the types are invoke, step, ok, fail, and unknown", i, ev.Type)
+				e, err := k.Entry.Entry()
+				if err != nil {
+					return fmt.Errorf("event %d starts operation %d: %w", i, ev.Op, err)
+				}
+				ops = append(ops, Op{ID: ev.Op, Worker: ev.Worker, Entry: e, Outcome: Unknown, Error: ErrNoEnd, Invoked: i, Ended: -1})
+				return nil
+			},
+			InvokeRequest: func(k InvokeRequestEvent) error {
+				if ev.Op != len(ops) {
+					return fmt.Errorf("event %d starts operation %d, and the next operation to start is %d", i, ev.Op, len(ops))
+				}
+				if k.Request.Body == nil {
+					return fmt.Errorf("event %d starts operation %d with a request that has no body", i, ev.Op)
+				}
+				req := k.Request
+				if tx, ok := req.Transaction(); ok {
+					tx.Steps = nil
+					req.Body = tx
+				}
+				ops = append(ops, Op{ID: ev.Op, Worker: ev.Worker, Request: &req, Outcome: Unknown, Error: ErrNoEnd, Invoked: i, Ended: -1})
+				return nil
+			},
+			Step: func(k StepEvent) error {
+				if ev.Op < 0 || ev.Op >= len(ops) || ended[ev.Op] {
+					return fmt.Errorf("event %d is a statement of operation %d, which has not started or has ended", i, ev.Op)
+				}
+				op := &ops[ev.Op]
+				if op.Request == nil {
+					return fmt.Errorf("event %d is a statement of operation %d, which is not a Transaction", i, ev.Op)
+				}
+				tx, ok := op.Request.Transaction()
+				if !ok {
+					return fmt.Errorf("event %d is a statement of operation %d, which is not a Transaction", i, ev.Op)
+				}
+				if ev.Worker != op.Worker {
+					return fmt.Errorf("event %d is a statement of operation %d of worker %d, and operation %d is of worker %d", i, ev.Op, ev.Worker, ev.Op, op.Worker)
+				}
+				tx.Steps = append(tx.Steps, k.Step)
+				op.Request.Body = tx
+				return nil
+			},
+			EndEntry: func(k EndEntryEvent) error {
+				if !validOutcome(k.Outcome) {
+					return fmt.Errorf("event %d has outcome %q; the outcomes are ok, fail, and unknown", i, k.Outcome)
+				}
+				if ev.Op < 0 || ev.Op >= len(ops) {
+					return fmt.Errorf("event %d ends operation %d, which has not started", i, ev.Op)
+				}
+				if ended[ev.Op] {
+					return fmt.Errorf("event %d ends operation %d, which has ended", i, ev.Op)
+				}
+				op := &ops[ev.Op]
+				if op.Request != nil {
+					return fmt.Errorf("event %d ends operation %d as an entry, and operation %d sent a request", i, ev.Op, ev.Op)
+				}
+				if ev.Worker != op.Worker {
+					return fmt.Errorf("event %d ends operation %d of worker %d, and operation %d is of worker %d", i, ev.Op, ev.Worker, ev.Op, op.Worker)
+				}
+				ended[ev.Op] = true
+				op.Outcome, op.Ended = k.Outcome, i
+				if lsn, ok := k.LSN.Get(); ok {
+					op.LSN = lsn
+				}
+				if msg, ok := k.Error.Get(); ok {
+					op.Error = msg
+				} else {
+					op.Error = ""
+				}
+				return nil
+			},
+			EndRequest: func(k EndRequestEvent) error {
+				if !validOutcome(k.Outcome) {
+					return fmt.Errorf("event %d has outcome %q; the outcomes are ok, fail, and unknown", i, k.Outcome)
+				}
+				if ev.Op < 0 || ev.Op >= len(ops) {
+					return fmt.Errorf("event %d ends operation %d, which has not started", i, ev.Op)
+				}
+				if ended[ev.Op] {
+					return fmt.Errorf("event %d ends operation %d, which has ended", i, ev.Op)
+				}
+				op := &ops[ev.Op]
+				if op.Request == nil {
+					return fmt.Errorf("event %d ends operation %d as a request, and operation %d sent an entry", i, ev.Op, ev.Op)
+				}
+				if ev.Worker != op.Worker {
+					return fmt.Errorf("event %d ends operation %d of worker %d, and operation %d is of worker %d", i, ev.Op, ev.Worker, ev.Op, op.Worker)
+				}
+				ended[ev.Op] = true
+				op.Outcome, op.Ended = k.Outcome, i
+				if resp, ok := k.Response.Get(); ok {
+					op.Response = new(resp)
+				}
+				if finish, ok := k.Finish.Get(); ok {
+					op.Finish = finish
+				}
+				op.Cut = k.Cut
+				if code, ok := k.Code.Get(); ok {
+					op.Code = code
+				}
+				if reason, ok := k.Reason.Get(); ok {
+					op.Reason = reason
+				}
+				if lim, ok := k.ErrorLimit.Get(); ok {
+					op.ErrorLimit = lim
+				}
+				if msg, ok := k.Error.Get(); ok {
+					op.Error = msg
+				} else {
+					op.Error = ""
+				}
+				if tx, ok := op.Request.Transaction(); ok {
+					tx.CommitSteps = k.CommitSteps
+					op.Request.Body = tx
+				}
+				return nil
+			},
+		})
+		if err != nil {
+			return nil, err
 		}
 	}
 	return ops, nil

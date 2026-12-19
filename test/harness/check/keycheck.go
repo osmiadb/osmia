@@ -11,6 +11,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -93,9 +94,18 @@ func (c *TxChecker) groupKeys() error {
 	for i := range c.ops {
 		c.group[i] = -1
 	}
-	keyed := func(req *history.Request) bool { return req.Key != "" && !req.IsKeyReuseProbe() }
+	fpOf := func(req *history.Request) string {
+		if tx, ok := req.Transaction(); ok {
+			fp, _ := tx.Fingerprint.Get()
+			return fp
+		}
+		return ""
+	}
+	keyed := func(req *history.Request) bool { return req.Key().IsSome() && !req.IsKeyReuseProbe() }
 	requestOf := func(req *history.Request) keyRequest {
-		return keyRequest{tenant: req.Tenant, key: req.Key, method: req.Method, fingerprint: req.Fingerprint, ttl: req.TTL()}
+		tn, _ := req.Tenant.Get()
+		k, _ := req.Key().Get()
+		return keyRequest{tenant: tn, key: k, method: req.Method(), fingerprint: fpOf(req), ttl: req.TTL()}
 	}
 	// markers holds the markers that the sends of each keyRequest sent.
 	markers := map[keyRequest][]int64{}
@@ -119,7 +129,9 @@ func (c *TxChecker) groupKeys() error {
 			continue
 		}
 		r := requestOf(req)
-		id := groupID{keyRequest: keyRequest{tenant: req.Tenant, key: req.Key}, marker: c.marker[i]}
+		tn, _ := req.Tenant.Get()
+		k, _ := req.Key().Get()
+		id := groupID{keyRequest: keyRequest{tenant: tn, key: k}, marker: c.marker[i]}
 		if id.marker == 0 {
 			switch ms := markers[r]; len(ms) {
 			case 0:
@@ -127,18 +139,20 @@ func (c *TxChecker) groupKeys() error {
 			case 1:
 				id.marker = ms[0]
 			default:
-				return fmt.Errorf("operation %d sends the key %q of the tenant %q without a marker, and the sends of the key with its TTL and method sent the markers %d and %d", op.ID, req.Key, req.Tenant, ms[0], ms[1])
+				reqKey, _ := req.Key().Get()
+				reqTn, _ := req.Tenant.Get()
+				return fmt.Errorf("operation %d sends the key %q of the tenant %q without a marker, and the sends of the key with its TTL and method sent the markers %d and %d", op.ID, reqKey, reqTn, ms[0], ms[1])
 			}
 		}
 		g, ok := index[id]
 		if !ok {
 			g = len(c.groups)
 			index[id] = g
-			c.groups = append(c.groups, keyGroup{tenant: req.Tenant, key: req.Key, ttl: req.TTL(), method: req.Method, fingerprint: req.Fingerprint, marker: id.marker})
+			c.groups = append(c.groups, keyGroup{tenant: tn, key: k, ttl: req.TTL(), method: req.Method(), fingerprint: fpOf(req), marker: id.marker})
 		}
 		kg := &c.groups[g]
-		if req.TTL() != kg.ttl || req.Method != kg.method || req.Fingerprint != kg.fingerprint {
-			return fmt.Errorf("operation %d sends the key %q of the tenant %q with another TTL, method, or idempotency_fingerprint than operation %d", op.ID, req.Key, req.Tenant, c.ops[kg.ops[0]].ID)
+		if req.TTL() != kg.ttl || req.Method() != kg.method || fpOf(req) != kg.fingerprint {
+			return fmt.Errorf("operation %d sends the key %q of the tenant %q with another TTL, method, or idempotency_fingerprint than operation %d", op.ID, k, tn, c.ops[kg.ops[0]].ID)
 		}
 		kg.ops = append(kg.ops, i)
 		c.group[i] = g
@@ -161,7 +175,7 @@ func (c *TxChecker) groupKeys() error {
 	// representative in byMarker). A send of a probe without a marker, such
 	// as a Transaction that got the first response of its own earlier send
 	// replayed, takes the one marker that the sends of its request sent.
-	probe := func(req *history.Request) bool { return req.Key != "" && req.IsKeyReuseProbe() }
+	probe := func(req *history.Request) bool { return req.Key().IsSome() && req.IsKeyReuseProbe() }
 	probeMarkers := map[keyRequest][]int64{}
 	for i, op := range c.ops {
 		if m := c.marker[i]; m != 0 && probe(op.Request) {
@@ -237,7 +251,7 @@ func (c *TxChecker) sends(i int) []int {
 	if op := c.ops[i]; op.Request != nil && op.Request.IsKeyReuseProbe() && c.marker[i] != 0 {
 		var out []int
 		for j, o := range c.ops {
-			if o.Request != nil && o.Request.IsKeyReuseProbe() && o.Request.Tenant == op.Request.Tenant && o.Request.Key == op.Request.Key && c.marker[j] == c.marker[i] {
+			if o.Request != nil && o.Request.IsKeyReuseProbe() && o.Request.Tenant == op.Request.Tenant && o.Request.Key() == op.Request.Key() && c.marker[j] == c.marker[i] {
 				out = append(out, j)
 			}
 		}
@@ -252,15 +266,17 @@ func (c *TxChecker) sends(i int) []int {
 // marker or carried its DDL marker key. A Transaction that got the first
 // response replayed sent none.
 func (c *TxChecker) sentMarker(i int) bool {
-	if op := c.ops[i]; op.Request.Tenant == "" {
-		if m, ok := ParseDDLMarker(op.Request.Key); ok && m == c.marker[i] {
-			return true
+	if op := c.ops[i]; !op.Request.Tenant.IsSome() {
+		if key, ok := op.Request.Key().Get(); ok {
+			if m, ok := workload.ParseDDLMarker(key); ok && m == c.marker[i] {
+				return true
+			}
 		}
 	}
 	if i >= len(c.statements) {
 		return false
 	}
-	for j, s := range c.ops[i].Request.Steps {
+	for j, s := range c.ops[i].Request.Steps() {
 		if m, ok, err := markerOf(c.statements[i][j], s.Params); err == nil && ok && m == c.marker[i] {
 			return true
 		}
@@ -331,7 +347,7 @@ func (c *TxChecker) entryResults(i int) []history.StepResult {
 		return results(c.ops[e])
 	}
 	for _, j := range c.groups[g].ops {
-		if op := c.ops[j]; Replayed(op) && op.Request.Method == history.MethodExecuteTx {
+		if op := c.ops[j]; Replayed(op) && op.Request.Method() == history.MethodExecuteTx {
 			return op.Response.Results
 		}
 	}
@@ -355,18 +371,19 @@ func Replayed(op history.Op) bool { return op.Response != nil && op.Response.Rep
 // operation i, or nil for an operation without a key.
 func (c *TxChecker) recordKey(i int) ([]byte, error) {
 	req := c.ops[i].Request
-	if req.Key == "" {
+	key, hasKey := req.Key().Get()
+	if !hasKey {
 		return nil, nil
 	}
 	kt := keyspace.NoTenant()
-	if req.Tenant != "" {
-		kt = sqlmodel.TenantKeyspace(req.Tenant)
+	if tn, ok := req.Tenant.Get(); ok {
+		kt = sqlmodel.TenantKeyspace(tn)
 	}
 	prefix, err := keyspace.IdempotencyKeyPrefix(kt)
 	if err != nil {
 		return nil, err
 	}
-	return append(prefix, req.Key...), nil
+	return append(prefix, key...), nil
 }
 
 // checkRecords checks the records of the idempotency keys that the
@@ -386,7 +403,8 @@ func (c *TxChecker) checkRecords(lsn logentry.LSN, i int, ch *entryChanges) erro
 	}
 	if want != nil {
 		if _, ok := ch.records[string(want)]; !ok {
-			c.add("TX-2", "the committed entry at LSN %d of the transaction of operation %d does not write the record of its idempotency key %q", lsn, op.ID, op.Request.Key)
+			opKey, _ := op.Request.Key().Get()
+			c.add("TX-2", "the committed entry at LSN %d of the transaction of operation %d does not write the record of its idempotency key %q", lsn, op.ID, opKey)
 		}
 	}
 	for _, key := range slices.Sorted(maps.Keys(ch.records)) {
@@ -413,7 +431,7 @@ func ranAgain(op history.Op) bool {
 	case op.Reason != "" && op.Reason != reasons.LeaderUnavailable.Reason():
 		return true
 	}
-	return op.Request.Method == history.MethodTransaction && len(op.Request.Steps) > 0
+	return op.Request.Method() == history.MethodTransaction && len(op.Request.Steps()) > 0
 }
 
 // onShard reports whether lsn belongs to shard (or all commits in single-shard
@@ -461,7 +479,7 @@ func (c *TxChecker) targetShardOfKey(tenant, key string, ops []int, epochs []key
 	if tenant != "" {
 		return ids.ShardID(sqlmodel.ShardOfTenant(shardmap.Default(), tenant))
 	}
-	if _, ok := ParseDDLMarker(key); ok {
+	if _, ok := workload.ParseDDLMarker(key); ok {
 		return shardmap.MetaID
 	}
 	for _, i := range ops {
@@ -599,7 +617,7 @@ func (c *TxChecker) buildKeyEpochs(tenant, key string, groupIdxs, probeOps []int
 				execOp = co
 			}
 			op := c.ops[execOp]
-			ttl, method = op.Request.TTL(), op.Request.Method
+			ttl, method = op.Request.TTL(), op.Request.Method()
 			commitOp, assigned = execOp, true
 			if op.Outcome == history.OK && !Replayed(op) {
 				first = replayOf(op)
@@ -697,11 +715,12 @@ func diffReplay(want, got *history.Response) string {
 // of a Transaction, the results of the statements of its CommitTx.steps,
 // which the server keeps with the key, or no result when it sent none.
 func replayOf(op history.Op) *history.Response {
-	if op.Request.Method != history.MethodTransaction {
+	if op.Request.Method() != history.MethodTransaction {
 		return op.Response
 	}
 	res := *op.Response
-	n := min(op.Request.CommitSteps, len(res.Results))
+	txBody, _ := op.Request.Transaction()
+	n := min(txBody.CommitSteps, len(res.Results))
 	res.Results = res.Results[len(res.Results)-n:]
 	return &res
 }
@@ -738,10 +757,15 @@ func (c *TxChecker) checkKeys(done []int) {
 		b.groups = append(b.groups, g)
 	}
 	for i, op := range c.ops {
-		if op.Request == nil || op.Request.Key == "" || !op.Request.IsKeyReuseProbe() {
+		if op.Request == nil || !op.Request.IsKeyReuseProbe() {
 			continue
 		}
-		b := getBundle(op.Request.Tenant, op.Request.Key)
+		key, hasKey := op.Request.Key().Get()
+		if !hasKey {
+			continue
+		}
+		tn, _ := op.Request.Tenant.Get()
+		b := getBundle(tn, key)
 		b.probes = append(b.probes, i)
 	}
 
@@ -815,12 +839,12 @@ func (c *TxChecker) checkKeys(done []int) {
 					c.reportDeadZoneReplay(op, b.tenant, b.key, epochs, lower, upper)
 					continue
 				}
-				if op.Request.Method == history.MethodTransaction && len(op.Request.Steps) > 0 {
-					c.add("TX-6", "operation %d got a replayed Transaction response of the key %q of the tenant %q after sending %d statements", op.ID, b.key, b.tenant, len(op.Request.Steps))
+				if op.Request.Method() == history.MethodTransaction && len(op.Request.Steps()) > 0 {
+					c.add("TX-6", "operation %d got a replayed Transaction response of the key %q of the tenant %q after sending %d statements", op.ID, b.key, b.tenant, len(op.Request.Steps()))
 					continue
 				}
 				// An ExecuteTx send can only replay an ExecuteTx epoch of its own group.
-				if op.Request.Method == history.MethodExecuteTx {
+				if op.Request.Method() == history.MethodExecuteTx {
 					cands = slices.DeleteFunc(cands, func(k int) bool {
 						return epochs[k].method != history.MethodExecuteTx || epochs[k].groupIdx != g
 					})
@@ -979,7 +1003,7 @@ func (c *TxChecker) emitCommitCandidates(i int, done []int) []logentry.LSN {
 	if len(at) == 1 {
 		return at
 	}
-	if op.Request == nil || op.Request.Key == "" {
+	if op.Request == nil || !op.Request.Key().IsSome() {
 		return nil
 	}
 	if !Replayed(op) && len(at) > 1 {
@@ -998,25 +1022,27 @@ func (c *TxChecker) emitCommitCandidates(i int, done []int) []logentry.LSN {
 	}
 	if Replayed(op) {
 		var groupIdxs, probeOps []int
+		opTn, _ := op.Request.Tenant.Get()
+		opKey, _ := op.Request.Key().Get()
 		for g, kg := range c.groups {
-			if kg.tenant == op.Request.Tenant && kg.key == op.Request.Key {
+			if kg.tenant == opTn && kg.key == opKey {
 				groupIdxs = append(groupIdxs, g)
 			}
 		}
 		for j, o := range c.ops {
-			if o.Request != nil && o.Request.Tenant == op.Request.Tenant && o.Request.Key == op.Request.Key && o.Request.IsKeyReuseProbe() {
+			if o.Request != nil && o.Request.Tenant == op.Request.Tenant && o.Request.Key() == op.Request.Key() && o.Request.IsKeyReuseProbe() {
 				probeOps = append(probeOps, j)
 			}
 		}
-		epochs := c.buildKeyEpochs(op.Request.Tenant, op.Request.Key, groupIdxs, probeOps)
-		shard := c.targetShardOfKey(op.Request.Tenant, op.Request.Key, []int{i}, epochs)
+		epochs := c.buildKeyEpochs(opTn, opKey, groupIdxs, probeOps)
+		shard := c.targetShardOfKey(opTn, opKey, []int{i}, epochs)
 		lower, upper := c.keyShardWindow(i, shard, done)
 		var out []logentry.LSN
 		for _, e := range epochs {
 			if !c.canReadRecord(i, e, lower, upper) {
 				continue
 			}
-			if op.Request.Method == history.MethodExecuteTx && (e.method != history.MethodExecuteTx || e.groupIdx != c.group[i]) {
+			if op.Request.Method() == history.MethodExecuteTx && (e.method != history.MethodExecuteTx || e.groupIdx != c.group[i]) {
 				continue
 			}
 			out = append(out, e.commitLSN)
@@ -1047,7 +1073,7 @@ func (c *TxChecker) purgeAfter(tn string, lsn logentry.LSN) logentry.LSN {
 // transaction on shard that started after operation i ended committed before
 // expiry.
 func (c *TxChecker) beforeExpiryOnShard(i int, shard ids.ShardID, expiry time.Time, ttl time.Duration) bool {
-	if ttl >= longTTL {
+	if ttl >= workload.LongTTL {
 		return true
 	}
 	end := c.ops[i].Ended
@@ -1073,7 +1099,7 @@ func describeRun(op history.Op) string {
 	case op.Reason != "":
 		return op.Reason
 	}
-	return fmt.Sprintf("begun, and %d statements", len(op.Request.Steps))
+	return fmt.Sprintf("begun, and %d statements", len(op.Request.Steps()))
 }
 
 // countKeyScenes counts the scenes of the sends of the key group kg.

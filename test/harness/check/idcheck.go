@@ -9,6 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -55,7 +56,7 @@ type genRow struct {
 // genRows returns the rows of genTable that the entry with the changes ch
 // writes on the state of m, in the order of their numbers.
 func genRows(m *txModel, ch *entryChanges) []genRow {
-	id, ok := m.names[GenTable]
+	id, ok := m.names[workload.GenTable]
 	if !ok {
 		return nil
 	}
@@ -135,7 +136,7 @@ func (c *TxChecker) idOrder() []idValues {
 	}
 	for i, op := range c.ops {
 		res := results(op)
-		if op.Request.Method != history.MethodQuery || len(res) != 1 || len(res[0].Rows) != 1 || len(res[0].Rows[0]) != 2 || !isIDQuery(c.statements[i][0]) {
+		if op.Request.Method() != history.MethodQuery || len(res) != 1 || len(res[0].Rows) != 1 || len(res[0].Rows[0]) != 2 || !isIDQuery(c.statements[i][0]) {
 			continue
 		}
 		row := res[0].Rows[0]
@@ -268,14 +269,29 @@ func extreme(vs []history.Value, sign int) history.Value {
 // typed literal, so that the serial run writes the same rows.
 func (c *TxChecker) SerialRequest(s SerialStep) history.Request {
 	req := c.serialValues(s)
-	req.Steps = renameAfterCancel(req.Steps)
+	steps := renameAfterCancel(req.Steps())
 	// The statements of CommitTx.steps that the serial run keeps go there
 	// too: some can go nowhere else.
-	tail := len(req.Steps) - min(req.CommitSteps, len(req.Steps))
-	kept := slices.DeleteFunc(slices.Clone(req.Steps[tail:]), func(st history.Step) bool { return serialLeftOut(st.SQL) })
-	req.CommitSteps = len(kept)
-	req.Steps = append(slices.DeleteFunc(slices.Clone(req.Steps[:tail]), func(st history.Step) bool { return serialLeftOut(st.SQL) }), kept...)
-	req.Settlements = nil
+	req.Body = req.Match(history.RequestBodyCases[history.RequestBody]{
+		ExecuteTx: func(b history.ExecuteTxRequest) history.RequestBody {
+			b.Steps = slices.DeleteFunc(slices.Clone(steps), func(st history.Step) bool { return serialLeftOut(st.SQL) })
+			b.Settlements = nil
+			return b
+		},
+		Query: func(b history.QueryRequest) history.RequestBody {
+			if len(steps) == 1 {
+				b.Step = steps[0]
+			}
+			return b
+		},
+		Transaction: func(b history.TransactionRequest) history.RequestBody {
+			tail := len(steps) - min(b.CommitSteps, len(steps))
+			kept := slices.DeleteFunc(slices.Clone(steps[tail:]), func(st history.Step) bool { return serialLeftOut(st.SQL) })
+			b.CommitSteps = len(kept)
+			b.Steps = append(slices.DeleteFunc(slices.Clone(steps[:tail]), func(st history.Step) bool { return serialLeftOut(st.SQL) }), kept...)
+			return b
+		},
+	})
 	return req
 }
 
@@ -330,22 +346,22 @@ func (c *TxChecker) serialValues(s SerialStep) history.Request {
 	if steps, ok := c.boundSteps[s.Commit]; s.Commit != 0 && ok {
 		// The transaction ran across a rename: it sends the names of the
 		// state before its entry.
-		req.Steps = steps
+		req, _ = req.WithSteps(steps)
 	}
 	if origins := c.nowOrigins[s.Commit]; s.Commit != 0 && len(origins) > 0 {
-		req.Steps = pinNow(req.Steps, origins)
+		req, _ = req.WithSteps(pinNow(req.Steps(), origins))
 		return req
 	}
 	if numbers := c.numbers[s.Commit]; s.Commit != 0 && len(numbers) > 0 {
-		req.Steps = c.serialNumbers(s.Op, s.Commit, req, numbers)
+		req, _ = req.WithSteps(c.serialNumbers(s.Op, s.Commit, req, numbers))
 	}
 	rows := c.genRows[s.Commit]
 	if s.Commit == 0 || len(rows) == 0 {
 		return req
 	}
 	rec := &recorded{rows: rows, calls: map[types.Kind]int{}}
-	req.Steps = slices.Clone(req.Steps)
-	for j, st := range req.Steps {
+	outSteps := slices.Clone(req.Steps())
+	for j, st := range outSteps {
 		var b strings.Builder
 		rest := st.SQL
 		for {
@@ -366,7 +382,7 @@ func (c *TxChecker) serialValues(s SerialStep) history.Request {
 			rest = rest[t+len("NOW()"):]
 		}
 		b.WriteString(rest)
-		req.Steps[j].SQL = b.String()
+		req.Steps()[j].SQL = b.String()
 	}
 	return req
 }

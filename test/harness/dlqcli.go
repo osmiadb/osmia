@@ -15,9 +15,9 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
@@ -160,20 +160,20 @@ func (f *dlqFront) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest) (
 				f.err = errors.Join(f.err, err)
 				return nil, connect.NewError(connect.CodeInternal, err.Error())
 			}
-			sql = regexp.MustCompile(`\$`+regexp.QuoteMeta(name)+`\b`).ReplaceAllLiteralString(sql, check.Mark(len(params)))
+			sql = regexp.MustCompile(`\$`+regexp.QuoteMeta(name)+`\b`).ReplaceAllLiteralString(sql, workload.Mark(len(params)))
 			params = append(params, v)
 		}
 		steps = append(steps, history.Step{SQL: sql, Params: params})
 	}
 	f.markers++
 	tn := dlqTenantRef(req.GetTenant())
-	op := txOp{method: history.MethodExecuteTx, tenant: tn, steps: append(steps, check.MarkerStepIn(tn, f.markers))}
+	op := workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: append(steps, workload.MarkerStepIn(tn, f.markers))}
 	o, _, res, err := f.client.sendOp(f.ctx, f.life, dlqCLIWorker, op, f.rec)
 	if err != nil {
 		f.err = errors.Join(f.err, err)
 		return nil, connect.NewError(connect.CodeInternal, err.Error())
 	}
-	if o != history.OK || res == nil || len(res.Results) != len(op.steps) {
+	if o != history.OK || res == nil || len(res.Results) != len(op.Steps) {
 		return nil, connect.NewError(connect.CodeUnavailable, fmt.Sprintf("the chunk ended with the outcome %s", o))
 	}
 	if f.chunks == 1 {
@@ -214,7 +214,7 @@ func runDLQCLI(ctx context.Context, addr string, rec *recorder, life int) (inter
 	srv.Config.Protocols = &protocols
 	srv.Start()
 	defer srv.Close()
-	args := []string{"dlq", "redrive", check.CwFanName, "--addr", srv.Listener.Addr().String(), "--yes", "--format", "json"}
+	args := []string{"dlq", "redrive", workload.CwFanName, "--addr", srv.Listener.Addr().String(), "--yes", "--format", "json"}
 	run := func(notify func(context.Context) (context.Context, context.CancelFunc)) (clidefs.ExitCode, string) {
 		var stdout, stderr bytes.Buffer
 		code := cli.Run(ctx, args, cli.IO{

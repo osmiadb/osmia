@@ -6,6 +6,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
@@ -28,58 +29,37 @@ func TestCountLinkSharedScenes(t *testing.T) {
 		// Worker 0 deletes composite LINK parent cp while Worker 1 inserts into cc.
 		{
 			ID: 1, Worker: 0, Invoked: 1, Ended: 5, Outcome: history.OK,
-			Request: &history.Request{
-				Method: history.MethodExecuteTx, Tenant: "ta", Life: 0,
-				Steps: []history.Step{{SQL: "DELETE FROM cp WHERE a = 0 AND b = 1"}},
-			},
+			Request: &history.Request{Tenant: opt.Some("ta"), Life: 0, Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "DELETE FROM cp WHERE a = 0 AND b = 1"}}}},
 		},
 		{
 			ID: 2, Worker: 1, Invoked: 2, Ended: 6, Outcome: history.OK,
-			Request: &history.Request{
-				Method: history.MethodExecuteTx, Tenant: "ta", Life: 0,
-				Steps: []history.Step{{SQL: "INSERT INTO cc (id, a, b, c, w) VALUES (1, 0, 1, 1, 'w')"}},
-			},
+			Request: &history.Request{Tenant: opt.Some("ta"), Life: 0, Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "INSERT INTO cc (id, a, b, c, w) VALUES (1, 0, 1, 1, 'w')"}}}},
 		},
 		// Tenanted Transaction reading sh_cfg and writing tn_sh_out hits TX_CONFLICT
 		// overlapping a Shard 0 UPDATE on sh_cfg.
 		{
 			ID: 3, Worker: 2, Invoked: 10, Ended: 20, Outcome: history.Fail, Reason: reasons.TxConflict.Reason(),
-			Request: &history.Request{
-				Method: history.MethodTransaction, Tenant: "ta", Life: 0,
-				Steps: []history.Step{
-					{SQL: "SELECT k, v FROM sh_cfg WHERE k = 0"},
-					{SQL: "INSERT INTO tn_sh_out (k, cfg_k, seen_v, w) VALUES (1, 0, 10, 'w')"},
-				},
-			},
+			Request: &history.Request{Tenant: opt.Some("ta"), Life: 0, Body: history.TransactionRequest{Steps: []history.Step{
+				{SQL: "SELECT k, v FROM sh_cfg WHERE k = 0"},
+				{SQL: "INSERT INTO tn_sh_out (k, cfg_k, seen_v, w) VALUES (1, 0, 10, 'w')"},
+			}}},
 		},
 		{
 			ID: 4, Worker: 2, Invoked: 12, Ended: 16, Outcome: history.OK,
-			Request: &history.Request{
-				Method: history.MethodExecuteTx, Tenant: "", Life: 0,
-				Steps: []history.Step{{SQL: "UPDATE sh_cfg SET v = v + 1, tag = 'x', w = 'w' WHERE k = 0"}},
-			},
+			Request: &history.Request{Life: 0, Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "UPDATE sh_cfg SET v = v + 1, tag = 'x', w = 'w' WHERE k = 0"}}}},
 		},
 		// Multi-page cross-link ORDER BY pagination on cc overlapping an UPDATE on cp.
 		{
 			ID: 5, Worker: 0, Invoked: 30, Ended: 32, Outcome: history.OK,
-			Request: &history.Request{
-				Method: history.MethodQuery, Tenant: "ta", Life: 0, PageChain: 1,
-				Steps: []history.Step{{SQL: "SELECT s.id, s.l1.rank, s.w FROM cc AS s ORDER BY s.l1.rank ASC NULLS LAST", PageSize: 2}},
-			},
+			Request: &history.Request{Tenant: opt.Some("ta"), Life: 0, Body: history.QueryRequest{PageChain: opt.Some(1), Step: history.Step{SQL: "SELECT s.id, s.l1.rank, s.w FROM cc AS s ORDER BY s.l1.rank ASC NULLS LAST", PageSize: 2}}},
 		},
 		{
 			ID: 6, Worker: 1, Invoked: 31, Ended: 35, Outcome: history.OK,
-			Request: &history.Request{
-				Method: history.MethodExecuteTx, Tenant: "ta", Life: 0,
-				Steps: []history.Step{{SQL: "UPDATE cp SET rank = 99, w = 'w' WHERE a = 0 AND b = 0"}},
-			},
+			Request: &history.Request{Tenant: opt.Some("ta"), Life: 0, Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "UPDATE cp SET rank = 99, w = 'w' WHERE a = 0 AND b = 0"}}}},
 		},
 		{
 			ID: 7, Worker: 0, Invoked: 34, Ended: 38, Outcome: history.OK,
-			Request: &history.Request{
-				Method: history.MethodQuery, Tenant: "ta", Life: 0, PageChain: 1,
-				Steps: []history.Step{{SQL: "SELECT s.id, s.l1.rank, s.w FROM cc AS s ORDER BY s.l1.rank ASC NULLS LAST", PageSize: 2, PageToken: "tok"}},
-			},
+			Request: &history.Request{Tenant: opt.Some("ta"), Life: 0, Body: history.QueryRequest{PageChain: opt.Some(1), Step: history.Step{SQL: "SELECT s.id, s.l1.rank, s.w FROM cc AS s ORDER BY s.l1.rank ASC NULLS LAST", PageSize: 2, PageToken: "tok"}}},
 		},
 	}
 
@@ -125,15 +105,12 @@ func TestSerialStepsPreservesPreCommitSlotOnSharedReorder(t *testing.T) {
 	m.versions["tn_sh_out"] = []*tableVersion{{lsn: lsnM}, {lsn: lsnD1}}
 
 	ops := []history.Op{
-		{ID: 1, Invoked: 1, Ended: 2, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx}},
-		{ID: 2, Invoked: 3, Ended: 5, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx}},
-		{ID: 3, Invoked: 4, Ended: 10, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "ta"}},
+		{ID: 1, Invoked: 1, Ended: 2, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
+		{ID: 2, Invoked: 3, Ended: 5, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
+		{ID: 3, Invoked: 4, Ended: 10, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("ta"), Body: history.ExecuteTxRequest{}}},
 		{
 			ID: 4, Invoked: 6, Ended: 8, Outcome: history.OK,
-			Request: &history.Request{
-				Method: history.MethodExecuteTx, Tenant: "ta",
-				Steps: []history.Step{{SQL: "SELECT k FROM tn_sh_out"}},
-			},
+			Request:  &history.Request{Tenant: opt.Some("ta"), Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "SELECT k FROM tn_sh_out"}}}},
 			Response: &history.Response{Results: []history.StepResult{{Rows: nil}}},
 		},
 	}
@@ -232,17 +209,14 @@ func TestReorderedReadSlotsDoesNotBreakOnOtherShardCommit(t *testing.T) {
 	// Op 4 (G1 on Shard 0) ran at 3..5.
 	// Op 5 (R, read-only on tenant ta) ran at 6..8.
 	ops := []history.Op{
-		{ID: 1, Invoked: 1, Ended: -1, Outcome: history.Unknown, Request: &history.Request{Method: history.MethodExecuteTx, Key: "k-meta"}},
-		{ID: 2, Invoked: 1, Ended: 2, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Key: "k-meta"}},
-		{ID: 3, Invoked: 20, Ended: 22, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: otherTn}},
-		{ID: 4, Invoked: 4, Ended: 10, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "ta"}},
-		{ID: 5, Invoked: 3, Ended: 5, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx}},
+		{ID: 1, Invoked: 1, Ended: -1, Outcome: history.Unknown, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("k-meta")}}},
+		{ID: 2, Invoked: 1, Ended: 2, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("k-meta")}}},
+		{ID: 3, Invoked: 20, Ended: 22, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some(otherTn), Body: history.ExecuteTxRequest{}}},
+		{ID: 4, Invoked: 4, Ended: 10, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("ta"), Body: history.ExecuteTxRequest{}}},
+		{ID: 5, Invoked: 3, Ended: 5, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
 		{
 			ID: 6, Invoked: 6, Ended: 8, Outcome: history.OK,
-			Request: &history.Request{
-				Method: history.MethodExecuteTx, Tenant: "ta",
-				Steps: []history.Step{{SQL: "SELECT k FROM tn_sh_out"}},
-			},
+			Request:  &history.Request{Tenant: opt.Some("ta"), Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "SELECT k FROM tn_sh_out"}}}},
 			Response: &history.Response{Results: []history.StepResult{{Rows: nil}}},
 		},
 	}
@@ -338,13 +312,13 @@ func TestReorderSharedCommitsEnforcesShardCausalFloorCycle(t *testing.T) {
 	// D1 linearizes at G0 (before G1) -> D1 -> G1, closing cycle
 	// G1 -> D_s2 -> M1 -> D0 -> D1 -> G1.
 	ops := []history.Op{
-		{ID: 1, Invoked: 0, Ended: 2, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx}},
-		{ID: 2, Invoked: 4, Ended: 6, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx}},
-		{ID: 3, Invoked: 10, Ended: 20, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx}},
-		{ID: 4, Invoked: 21, Ended: 40, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx}},
-		{ID: 5, Invoked: 15, Ended: 45, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx}},
-		{ID: 6, Invoked: 16, Ended: 46, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx}},
-		{ID: 7, Invoked: 12, Ended: 48, Outcome: history.OK, Request: &history.Request{Method: history.MethodTransaction}},
+		{ID: 1, Invoked: 0, Ended: 2, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
+		{ID: 2, Invoked: 4, Ended: 6, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
+		{ID: 3, Invoked: 10, Ended: 20, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
+		{ID: 4, Invoked: 21, Ended: 40, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
+		{ID: 5, Invoked: 15, Ended: 45, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
+		{ID: 6, Invoked: 16, Ended: 46, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
+		{ID: 7, Invoked: 12, Ended: 48, Outcome: history.OK, Request: &history.Request{Body: history.TransactionRequest{}}},
 	}
 	c := &TxChecker{
 		ops:        ops,
@@ -399,12 +373,12 @@ func TestScopeExtractionFailClosed(t *testing.T) {
 
 	c := &TxChecker{model: newTxModel()}
 	c.ops = []history.Op{
-		{ID: 1, Request: &history.Request{Method: history.MethodExecuteTx}},
-		{ID: 2, Request: &history.Request{Method: history.MethodExecuteTx}},
-		{ID: 3, Request: &history.Request{Method: history.MethodExecuteTx}},
-		{ID: 4, Request: &history.Request{Method: history.MethodExecuteTx}},
-		{ID: 5, Request: &history.Request{Method: history.MethodExecuteTx}},
-		{ID: 6, Request: &history.Request{Method: history.MethodExecuteTx, Settlements: []history.Settlement{{Receipt: "r1"}}}},
+		{ID: 1, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
+		{ID: 2, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
+		{ID: 3, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
+		{ID: 4, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
+		{ID: 5, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
+		{ID: 6, Request: &history.Request{Body: history.ExecuteTxRequest{Settlements: []history.Settlement{{Receipt: "r1"}}}}},
 	}
 	c.statements = [][]syntax.Statement{
 		{parseStmt("INSERT INTO tn_sh_out (k, seen_v) VALUES (1, 10) ON CONFLICT (k) DO UPDATE SET seen_v = (SELECT v FROM sh_cfg WHERE k = 1) WHERE EXISTS (SELECT 1 FROM extra_t)")},
@@ -518,7 +492,7 @@ func TestReorderSharedCommitsDetectsCycle(t *testing.T) {
 	// so D2 precedes G2), G2 -> D1 (sharedSeen[D1] = G2).
 	ops := make([]history.Op, 5)
 	for idx := range ops {
-		ops[idx] = history.Op{ID: idx + 1, Invoked: idx*2 + 1, Ended: idx*2 + 2, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx}}
+		ops[idx] = history.Op{ID: idx + 1, Invoked: idx*2 + 1, Ended: idx*2 + 2, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}}
 	}
 	c := &TxChecker{
 		ops:             ops,

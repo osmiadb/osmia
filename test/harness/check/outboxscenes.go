@@ -6,6 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -116,28 +117,6 @@ var OutboxSceneNames = []string{
 	SceneOutboxRetiredSwept, SceneOutboxPayloadSwept, SceneOutboxSettled, SceneSkipAsyncEventRows,
 }
 
-// The refusals of the requests of the outboxes, each a scene when the
-// server answered with its reason: an EMIT ASYNC INTO with VISIBLE AFTER,
-// with _receipt in its RETURNING, and without the column of TENANT KEY of
-// its target, and a PURGE TENANT of a tenant with events of each category
-// that it has not finished.
-const (
-	RefusalEmitAsyncVisible   = "refused_emit_async_visible"
-	RefusalEmitAsyncReceipt   = "refused_emit_async_returning_receipt"
-	RefusalEmitAsyncTenantKey = "refused_emit_async_without_tenant_key"
-	RefusalPurgePending       = "refused_purge_pending"
-	RefusalPurgeDLQ           = "refused_purge_dlq"
-	RefusalPurgeScheduled     = "refused_purge_scheduled"
-	RefusalPurgeOutbox        = "refused_purge_outbox"
-)
-
-// OutboxDropStream is the Stream of the runs of the outboxes that the drive
-// drops while events to it wait, and OutboxStreams the Streams of those
-// runs.
-const OutboxDropStream = "ev_obdrop"
-
-var OutboxStreams = []StreamSpec{{Name: OutboxDropStream, Shape: baseShape}}
-
 // ConsumeOutboxSettled is the kind of a record of the Consumers that says
 // that the background work of the node had ended when the client recorded
 // it: a pass of the upkeep of the outboxes whose end read the clock after
@@ -166,7 +145,7 @@ func (c *TxChecker) usesOutbox() bool {
 		}
 	}
 	return slices.ContainsFunc(c.consumes, func(rc history.ConsumeRecord) bool {
-		return rc.Control != nil && rc.Control.Kind == KindOutbox
+		return rc.Control != nil && rc.Control.Kind == workload.KindOutbox
 	})
 }
 
@@ -183,7 +162,8 @@ func (c *TxChecker) applyOutbox(lsn logentry.LSN, batch int, ch *entryChanges) e
 	if batch >= 0 {
 		for _, s := range c.statements[batch] {
 			if p, ok := s.(*syntax.PurgeTenant); ok {
-				purges = append(purges, outboxPurge{tenant: sqlmodel.TenantKeyspace(c.ops[batch].Request.Tenant), force: p.Force})
+				tn, _ := c.ops[batch].Request.Tenant.Get()
+				purges = append(purges, outboxPurge{tenant: sqlmodel.TenantKeyspace(tn), force: p.Force})
 			}
 		}
 	}
@@ -268,7 +248,7 @@ func (c *TxChecker) outboxDrops() []outboxDrop {
 	var out []outboxDrop
 	for _, rc := range c.consumes {
 		r := rc.Control
-		if r == nil || r.Kind != KindOutbox || r.Action != ActionDropOutbox || r.Outcome == history.Fail {
+		if r == nil || r.Kind != workload.KindOutbox || r.Action != ActionDropOutbox || r.Outcome == history.Fail {
 			continue
 		}
 		scope, ok := parseDropOutbox(r.SQL)
@@ -316,7 +296,7 @@ func (c *TxChecker) outboxSettled() int64 {
 func (c *TxChecker) checkDropCounts() {
 	for _, rc := range c.consumes {
 		r := rc.Control
-		if r == nil || r.Kind != KindOutbox || r.Action != ActionDropOutbox || r.Outcome != history.OK {
+		if r == nil || r.Kind != workload.KindOutbox || r.Action != ActionDropOutbox || r.Outcome != history.OK {
 			continue
 		}
 		scope, ok := parseDropOutbox(r.SQL)
@@ -444,14 +424,15 @@ func (c *TxChecker) countOutboxRequests(s Scenes) {
 		if len(c.committed[i]) == 0 {
 			continue
 		}
-		if slices.ContainsFunc(stmts, func(st syntax.Statement) bool { p, ok := st.(*syntax.PurgeTenant); return ok && !p.Force }) && senders[op.Request.Tenant] {
+		tn, _ := op.Request.Tenant.Get()
+		if slices.ContainsFunc(stmts, func(st syntax.Statement) bool { p, ok := st.(*syntax.PurgeTenant); return ok && !p.Force }) && senders[tn] {
 			s[SceneOutboxPurgeDrained]++
 		}
 		if slices.ContainsFunc(stmts, isAsyncEmit) {
-			senders[op.Request.Tenant] = true
+			senders[tn] = true
 		}
-		if n := op.Request.CommitSteps; n > 0 && n <= len(stmts) {
-			last := stmts[len(stmts)-n:]
+		if txBody, ok := op.Request.Transaction(); ok && txBody.CommitSteps > 0 && txBody.CommitSteps <= len(stmts) {
+			last := stmts[len(stmts)-txBody.CommitSteps:]
 			if slices.ContainsFunc(last, isAsyncEmit) && slices.ContainsFunc(last, func(st syntax.Statement) bool { _, ok := st.(*syntax.Settle); return ok }) {
 				s[SceneOutboxCommitSteps]++
 			}
@@ -462,7 +443,7 @@ func (c *TxChecker) countOutboxRequests(s Scenes) {
 	}
 	for _, rc := range c.consumes {
 		r := rc.Control
-		if r == nil || r.Kind != KindOutbox || r.Outcome != history.OK {
+		if r == nil || r.Kind != workload.KindOutbox || r.Outcome != history.OK {
 			continue
 		}
 		switch {
@@ -517,7 +498,7 @@ func (c *TxChecker) fannedOut(i int) bool {
 // that c checked, whose lives ended as ends says: an event that a receiver
 // stored before the start of a life after a kill, and that its sender
 // removed as stored after that start.
-func CountOutboxKillScenes(c *TxChecker, ends LifeEnds) Scenes {
+func CountOutboxKillScenes(c *TxChecker, ends workload.LifeEnds) Scenes {
 	s := Scenes{SceneOutboxRedeliveredAfterKill: 0}
 	if c.outbox == nil {
 		return s

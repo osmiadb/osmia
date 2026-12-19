@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/test/harness/history"
 
@@ -138,24 +139,24 @@ func TestCheckTransactionsReportsAnEntryThatWritesANullInAColumnThatDoesNotAllow
 }
 
 func TestCheckStateStreamFalsification(t *testing.T) {
-	reqs := []txOp{
-		{method: history.MethodExecuteTx, steps: []history.Step{
-			{SQL: createTenantType},
-			{SQL: createMarkerTable},
-			{SQL: createTenantMarkerTable},
-			{SQL: "CREATE TYPE " + check.NomCodeType + " AS STRING"}, {SQL: createRuleTables[0]},
-			{SQL: check.GlobalKeepSpec.Create()},
-		}, key: ddlMarkerKey(1)},
-		{method: history.MethodExecuteTx, steps: []history.Step{
-			{SQL: "EMIT INTO " + check.GlobalKeepStream + " (type, payload) VALUES ($p1, $p2)", Params: []history.Value{history.StringValue("order.created"), history.BytesValue([]byte("e1.0;ok"))}},
-			{SQL: "INSERT INTO " + check.MarkerTable + " (id) VALUES ($p1)", Params: []history.Value{history.Int64Value(1)}},
+	reqs := []workload.TxOp{
+		{Method: history.MethodExecuteTx, Steps: []history.Step{
+			{SQL: workload.CreateTenantType},
+			{SQL: workload.CreateMarkerTable},
+			{SQL: workload.CreateTenantMarkerTable},
+			{SQL: "CREATE TYPE " + workload.NomCodeType + " AS STRING"}, {SQL: workload.CreateRuleTables[0]},
+			{SQL: workload.GlobalKeepSpec.Create()},
+		}, Key: workload.DDLMarkerKey(1)},
+		{Method: history.MethodExecuteTx, Steps: []history.Step{
+			{SQL: "EMIT INTO " + workload.GlobalKeepStream + " (type, payload) VALUES ($p1, $p2)", Params: []history.Value{history.StringValue("order.created"), history.BytesValue([]byte("e1.0;ok"))}},
+			{SQL: "INSERT INTO " + workload.MarkerTable + " (id) VALUES ($p1)", Params: []history.Value{history.Int64Value(1)}},
 		}},
 	}
 	_, _, base := runScript(t, reqs, []history.Outcome{history.OK, history.OK})
 	if vs := check.CheckState(base); len(vs) > 0 {
 		t.Fatalf("CheckState on a clean state reported %v, want none", vs)
 	}
-	keepTarget, err := catalog.DecodeNameTarget([]byte(base.Tables[string(catalog.NameKey(catalog.PublicID, check.GlobalKeepStream))]))
+	keepTarget, err := catalog.DecodeNameTarget([]byte(base.Tables[string(catalog.NameKey(catalog.PublicID, workload.GlobalKeepStream))]))
 	if err != nil {
 		t.Fatal(err)
 	}

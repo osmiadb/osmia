@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connectproto"
@@ -113,12 +114,12 @@ type consumerWorkerSpec struct {
 // of the load alone, one takes ev_gq, one takes the events of the first
 // tenant of h_org of ev_qo alone, one sends the probes of the limits, and
 // one the probes of the unsettled events. The first tenant of the load is
-// check.FirstTenant.
+// workload.FirstTenant.
 var consumerWorkerOf = []consumerWorkerSpec{
-	{target: check.CwWorkName}, {target: check.CwFanName}, {target: check.CwFanName},
-	{target: check.QueueName}, {target: check.QueueName, oneTenant: check.FirstTenant},
-	{target: check.GqueueName}, {target: check.OrgQueueName, oneTenant: "h_org" + sqlmodel.TenantRefSep + check.FirstTenant},
-	{target: check.CapQueue, limits: true}, {unsettled: true},
+	{target: workload.CwWorkName}, {target: workload.CwFanName}, {target: workload.CwFanName},
+	{target: workload.QueueName}, {target: workload.QueueName, oneTenant: workload.FirstTenant},
+	{target: workload.GqueueName}, {target: workload.OrgQueueName, oneTenant: "h_org" + sqlmodel.TenantRefSep + workload.FirstTenant},
+	{target: workload.CapQueue, limits: true}, {unsettled: true},
 }
 
 // consume records rc in the record of the Consumers, at its place in the
@@ -197,7 +198,7 @@ type consumeConn struct {
 // every tenant for "", with consumerWindow credits, and starts its reader.
 // The stream ends at once when the server does not answer.
 func openConsume(ctx context.Context, db osmiav1connect.DatabaseServiceClient, consumer, oneTenant string, n int) (*consumeConn, error) {
-	return openConsumeWith(ctx, db, consumer, oneTenant, n, check.ConsumerWindow)
+	return openConsumeWith(ctx, db, consumer, oneTenant, n, workload.ConsumerWindow)
 }
 
 // openConsumeWith opens a stream of Consume as openConsume does, with
@@ -311,7 +312,7 @@ type consumerWorker struct {
 //
 // forward, when it is not nil, moves the clock of the server forward by
 // consumerJump, once whatever the number of its calls.
-func runLoadWorkers(ctx context.Context, addr string, life int, workers []txWorker, seed Seed, rec *recorder, forward func()) error {
+func runLoadWorkers(ctx context.Context, addr string, life int, workers []workload.TxWorker, seed Seed, rec *recorder, forward func()) error {
 	errs := make([]error, len(workers)+len(consumerWorkerOf)+1)
 	begin := make(chan struct{})
 	var left atomic.Int64
@@ -321,7 +322,7 @@ func runLoadWorkers(ctx context.Context, addr string, life int, workers []txWork
 		<-begin
 		switch k := i - len(workers); {
 		case k < 0:
-			errs[i] = sendAll(ctx, addr, workers[i].entry, life, i, workers[i].ops, rec)
+			errs[i] = sendAll(ctx, addr, workers[i].Entry, life, i, workers[i].Ops, rec)
 			if left.Add(-1) == 0 {
 				loadDone.Store(true)
 			}
@@ -349,9 +350,9 @@ func runConsumerWorker(ctx context.Context, addr string, life, w, k int, seed Se
 	}
 	defer client.close()
 	cw := &consumerWorker{
-		w: w, k: k, consumer: consumerWorkerOf[k].target, oneTenant: consumerWorkerOf[k].oneTenant, rng: seed.Rand(streamConsumerWorkers + uint64(k)), life: life, rec: rec, client: client,
+		w: w, k: k, consumer: consumerWorkerOf[k].target, oneTenant: consumerWorkerOf[k].oneTenant, rng: seed.Rand(workload.StreamConsumerWorkers + uint64(k)), life: life, rec: rec, client: client,
 		markers: consumerMarkers + int64(k)*consumerMarkerSpan, acked: map[string]int{}, termed: map[string]int{},
-		probe: k == consumerProbeWorker && life == 0 && seed.Rand(streamRedriveProbe).IntN(redriveProbeOneIn) == 0,
+		probe: k == consumerProbeWorker && life == 0 && seed.Rand(workload.StreamRedriveProbe).IntN(redriveProbeOneIn) == 0,
 	}
 	if consumerWorkerOf[k].limits {
 		if life > 0 {
@@ -443,7 +444,7 @@ func (cw *consumerWorker) end(ctx context.Context) error {
 // wake sends a Query, whose snapshot makes the server run the changes of its
 // Consumers that the time made due.
 func (cw *consumerWorker) wake(ctx context.Context) error {
-	op := txOp{method: history.MethodQuery, steps: []history.Step{{SQL: "CROSS TENANT SELECT _seq FROM " + cwOutStream + " WHERE _seq < 1"}}}
+	op := workload.TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: "CROSS TENANT SELECT _seq FROM " + workload.CwOutStream + " WHERE _seq < 1"}}}
 	_, _, _, err := cw.client.sendOp(ctx, cw.life, cw.w, op, cw.rec)
 	return err
 }
@@ -547,10 +548,10 @@ func (cw *consumerWorker) handle(ctx context.Context, msg *osmiav1.DeliveredMess
 	receipt := msg.GetReceipt()
 	typ := deliveredType(msg)
 	if msg.GetRedriveCount() > 0 {
-		typ = check.CwJobType
+		typ = workload.CwJobType
 	}
 	switch typ {
-	case cwDeferType:
+	case workload.CwDeferType:
 		// A DEFER at each delivery, until the DEFER at max_defer moves the
 		// event to the DLQ.
 		switch cw.rng.IntN(3) {
@@ -560,9 +561,9 @@ func (cw *consumerWorker) handle(ctx context.Context, msg *osmiav1.DeliveredMess
 			return cw.settleCommit(ctx, msg, history.SettleDefer)
 		}
 		return cw.settle(ctx, msg, cw.deferOf(receipt))
-	case cwBigType:
+	case workload.CwBigType:
 		return cw.settle(ctx, msg, history.Settlement{Receipt: receipt, Action: history.SettleTerm})
-	case cwTermType:
+	case workload.CwTermType:
 		switch cw.rng.IntN(3) {
 		case 0:
 			return cw.settleBatch(ctx, msg, history.SettleTerm, history.MethodExecuteTx, false)
@@ -570,7 +571,7 @@ func (cw *consumerWorker) handle(ctx context.Context, msg *osmiav1.DeliveredMess
 			return cw.settleCommit(ctx, msg, history.SettleTerm)
 		}
 		return cw.settle(ctx, msg, history.Settlement{Receipt: receipt, Action: history.SettleTerm})
-	case cwNakType:
+	case workload.CwNakType:
 		switch cw.rng.IntN(3) {
 		case 0:
 			return cw.settleBatch(ctx, msg, history.SettleNak, history.MethodExecuteTx, false)
@@ -781,23 +782,23 @@ func (cw *consumerWorker) settleBatch(ctx context.Context, msg *osmiav1.Delivere
 // after the effect of an ACK.
 func (cw *consumerWorker) settleCommit(ctx context.Context, msg *osmiav1.DeliveredMessage, action string) error {
 	op := cw.settleOp(msg, action, history.MethodTransaction, false)
-	op.commitSteps = 2
+	op.CommitSteps = 2
 	return cw.sendSettleOp(ctx, msg, action, op)
 }
 
 // sendSettleOp sends op, which settles the delivery msg with the action
 // action, and counts its ACK or its TERM when it commits.
-func (cw *consumerWorker) sendSettleOp(ctx context.Context, msg *osmiav1.DeliveredMessage, action string, op txOp) error {
+func (cw *consumerWorker) sendSettleOp(ctx context.Context, msg *osmiav1.DeliveredMessage, action string, op workload.TxOp) error {
 	o, _, _, err := cw.client.sendOp(ctx, cw.life, cw.w, op, cw.rec)
 	if err != nil {
 		return err
 	}
 	switch {
-	case o != history.OK || op.rollback:
+	case o != history.OK || op.Rollback:
 	case action == history.SettleAck:
 		cw.acked[ackKey(msg.GetReceipt())]++
 	case action == history.SettleTerm:
-		cw.termed[op.tenant]++
+		cw.termed[op.Tenant]++
 	}
 	return nil
 }
@@ -808,29 +809,29 @@ func (cw *consumerWorker) sendSettleOp(ctx context.Context, msg *osmiav1.Deliver
 // tenant type, and an EMIT to a Stream of that tenant type. An event of
 // h_org has no table of the effects.
 func (cw *consumerWorker) effectSteps(msg *osmiav1.DeliveredMessage, tn string, m int64) []history.Step {
-	key := []history.Value{history.StringValue(check.EffectKey(cw.consumer, msg.GetEventId(), msg.GetDeliverCount()))}
-	done := []history.Value{history.StringValue("cw.done"), history.BytesValue([]byte(check.EventTag(m, 0)))}
-	switch check.RefTypeName(tn) {
+	key := []history.Value{history.StringValue(workload.EffectKey(cw.consumer, msg.GetEventId(), msg.GetDeliverCount()))}
+	done := []history.Value{history.StringValue("cw.done"), history.BytesValue([]byte(workload.EventTag(m, 0)))}
+	switch workload.RefTypeName(tn) {
 	case sqlmodel.TenantTypeName:
 		if tn == "" {
 			return []history.Step{
-				{SQL: "INSERT INTO " + check.CwTable + " (k) VALUES ($p1)", Params: key},
-				{SQL: "EMIT INTO " + check.GlobalKeepStream + " (type, payload) VALUES ($p1, $p2)", Params: done},
+				{SQL: "INSERT INTO " + workload.CwTable + " (k) VALUES ($p1)", Params: key},
+				{SQL: "EMIT INTO " + workload.GlobalKeepStream + " (type, payload) VALUES ($p1, $p2)", Params: done},
 			}
 		}
 		return []history.Step{
-			{SQL: "INSERT INTO " + check.CwTenantTable + " (k) VALUES ($p1)", Params: key},
-			{SQL: "EMIT INTO " + cwOutStream + " (type, payload) VALUES ($p1, $p2)", Params: done},
+			{SQL: "INSERT INTO " + workload.CwTenantTable + " (k) VALUES ($p1)", Params: key},
+			{SQL: "EMIT INTO " + workload.CwOutStream + " (type, payload) VALUES ($p1, $p2)", Params: done},
 		}
 	}
-	return []history.Step{{SQL: "EMIT INTO " + check.OrgStream + " (type, payload) VALUES ($p1, $p2)", Params: done}}
+	return []history.Step{{SQL: "EMIT INTO " + workload.OrgStream + " (type, payload) VALUES ($p1, $p2)", Params: done}}
 }
 
 // settleOp returns the transaction of the method method that settles the
 // delivery msg with the action action, with the marker of the next batch of
 // the worker. An ACK also writes the effect (effectSteps). A Transaction
 // with rollback ends with RollbackTx.
-func (cw *consumerWorker) settleOp(msg *osmiav1.DeliveredMessage, action, method string, rollback bool) txOp {
+func (cw *consumerWorker) settleOp(msg *osmiav1.DeliveredMessage, action, method string, rollback bool) workload.TxOp {
 	cw.markers++
 	m := cw.markers
 	tn := deliveryTenant(msg)
@@ -872,8 +873,8 @@ func (cw *consumerWorker) settleOp(msg *osmiav1.DeliveredMessage, action, method
 			steps = append(steps, history.Step{SQL: "TERM ON " + cw.consumer + " $p1 REASON $p2", Params: []history.Value{receipt, history.StringValue("poison")}})
 		}
 	}
-	steps = append(steps, check.MarkerStepIn(tn, m))
-	return txOp{method: method, tenant: tn, steps: steps, settlements: settlements, rollback: rollback}
+	steps = append(steps, workload.MarkerStepIn(tn, m))
+	return workload.TxOp{Method: method, Tenant: tn, Steps: steps, Settlements: settlements, Rollback: rollback}
 }
 
 // The probe of the REDRIVE near the limit of the writes of a transaction.
@@ -927,7 +928,7 @@ func (cw *consumerWorker) probeRedrive(ctx context.Context) error {
 		return nil
 	}
 	cw.probeLooks++
-	look := txOp{method: history.MethodQuery, tenant: tn, steps: []history.Step{{SQL: "SELECT count(*) AS n FROM dead_letters(" + check.CwFanName + ")"}}}
+	look := workload.TxOp{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{{SQL: "SELECT count(*) AS n FROM dead_letters(" + workload.CwFanName + ")"}}}
 	o, _, res, err := cw.client.sendOp(ctx, cw.life, cw.w, look, cw.rec)
 	if err != nil || o != history.OK || len(res.Results) != 1 || len(res.Results[0].Rows) != 1 || res.Results[0].Rows[0][0].Int64 == nil {
 		return err
@@ -942,8 +943,8 @@ func (cw *consumerWorker) probeRedrive(ctx context.Context) error {
 	}
 	for range redriveProbeDrains {
 		cw.markers++
-		drain := txOp{method: history.MethodExecuteTx, tenant: tn, steps: []history.Step{
-			{SQL: fmt.Sprintf("REDRIVE FROM dead_letters(%s) LIMIT %d", check.CwFanName, redriveProbeLimit)}, check.MarkerStepIn(tn, cw.markers),
+		drain := workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: []history.Step{
+			{SQL: fmt.Sprintf("REDRIVE FROM dead_letters(%s) LIMIT %d", workload.CwFanName, redriveProbeLimit)}, workload.MarkerStepIn(tn, cw.markers),
 		}}
 		o, _, res, err := cw.client.sendOp(ctx, cw.life, cw.w, drain, cw.rec)
 		if err != nil {
@@ -964,7 +965,7 @@ func (cw *consumerWorker) probeRedrive(ctx context.Context) error {
 // value padRepeat times, so that the request stays under the limit of a
 // request, whose statements and parameters take more bytes than the rows
 // add to the values.
-func (cw *consumerWorker) redriveProbeOp(tn string) txOp {
+func (cw *consumerWorker) redriveProbeOp(tn string) workload.TxOp {
 	perRow := padRowBytes + len(tn)
 	total := txWritesMax - redriveProbeRoom
 	rows := (total + padRowMax - 1) / padRowMax
@@ -986,18 +987,18 @@ func (cw *consumerWorker) redriveProbeOp(tn string) txOp {
 			n := values[j]
 			if j < padBuiltRows {
 				n /= padRepeat
-				built = append(built, history.Step{SQL: "UPDATE " + cwPadTable + " SET v = v" + strings.Repeat(" || v", padRepeat-1) + " WHERE id = $p1", Params: []history.Value{history.Int64Value(int64(j))}})
+				built = append(built, history.Step{SQL: "UPDATE " + workload.CwPadTable + " SET v = v" + strings.Repeat(" || v", padRepeat-1) + " WHERE id = $p1", Params: []history.Value{history.Int64Value(int64(j))}})
 			}
-			tuples = append(tuples, "("+check.ParamMarks(len(params), 2)+")")
+			tuples = append(tuples, "("+workload.ParamMarks(len(params), 2)+")")
 			params = append(params, history.Int64Value(int64(j)), history.BytesValue(make([]byte, n)))
 		}
-		steps = append(steps, history.Step{SQL: "INSERT INTO " + cwPadTable + " (id, v) VALUES " + strings.Join(tuples, ", "), Params: params})
-		deletes = append(deletes, history.Step{SQL: "DELETE FROM " + cwPadTable + " WHERE id >= $p1 AND id < $p2", Params: []history.Value{history.Int64Value(int64(i)), history.Int64Value(int64(i + padRowsPerInsert))}})
+		steps = append(steps, history.Step{SQL: "INSERT INTO " + workload.CwPadTable + " (id, v) VALUES " + strings.Join(tuples, ", "), Params: params})
+		deletes = append(deletes, history.Step{SQL: "DELETE FROM " + workload.CwPadTable + " WHERE id >= $p1 AND id < $p2", Params: []history.Value{history.Int64Value(int64(i)), history.Int64Value(int64(i + padRowsPerInsert))}})
 	}
 	cw.markers++
-	steps = append(append(steps, built...), history.Step{SQL: "REDRIVE FROM dead_letters(" + check.CwFanName + ")"})
-	steps = append(append(steps, deletes...), check.MarkerStepIn(tn, cw.markers))
-	return txOp{method: history.MethodExecuteTx, tenant: tn, steps: steps, redriveProbe: true}
+	steps = append(append(steps, built...), history.Step{SQL: "REDRIVE FROM dead_letters(" + workload.CwFanName + ")"})
+	steps = append(append(steps, deletes...), workload.MarkerStepIn(tn, cw.markers))
+	return workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: steps, RedriveProbe: true}
 }
 
 // The steps of the probes of the limits, which name their scenes.
@@ -1013,8 +1014,8 @@ const (
 // scene when the server answered as the step says. Each run on a server
 // without a fault reaches each of them.
 var LimitProbeSceneNames = []string{
-	check.ProbeQueueTenantQuota, check.ProbeQueueFull, check.ProbeQueueReclaimAck, ProbeQueueReclaimDLQ, ProbeRedriveTenantQuota, ProbeRedriveFull,
-	ProbeStreamTenantQuota, ProbeStreamFull, check.ProbeExtendScheduled, check.ProbeExtendVisibleAt,
+	workload.ProbeQueueTenantQuota, workload.ProbeQueueFull, workload.ProbeQueueReclaimAck, ProbeQueueReclaimDLQ, ProbeRedriveTenantQuota, ProbeRedriveFull,
+	ProbeStreamTenantQuota, ProbeStreamFull, workload.ProbeExtendScheduled, workload.ProbeExtendVisibleAt,
 }
 
 // The probes of the limits. probePad is the length of the payload of an
@@ -1061,7 +1062,7 @@ func probeTenants() [3]string {
 // the objectType STREAM. Extend of a scheduled event of ev_scap with VISIBLE
 // AFTER succeeds, twice, and of one with VISIBLE AT fails with
 // RECEIPT_INVALID. A step whose failure says nothing of the limits
-// (check.ProbeOutcome), as when a fault cuts the connection, ends the probes.
+// (workload.ProbeOutcome), as when a fault cuts the connection, ends the probes.
 // The worker then deletes the events of the probes.
 func (cw *consumerWorker) limitProbe(ctx context.Context) error {
 	ts := probeTenants()
@@ -1069,50 +1070,52 @@ func (cw *consumerWorker) limitProbe(ctx context.Context) error {
 	pad := strings.Repeat("p", probePad)
 	emit := func(target string) history.Step {
 		cw.markers++
-		return history.Step{SQL: "EMIT INTO " + target + " (type, payload) VALUES ($p1, $p2)", Params: []history.Value{history.StringValue("cw.cap"), history.BytesValue([]byte(check.EventTag(cw.markers, 0) + pad))}}
+		return history.Step{SQL: "EMIT INTO " + target + " (type, payload) VALUES ($p1, $p2)", Params: []history.Value{history.StringValue("cw.cap"), history.BytesValue([]byte(workload.EventTag(cw.markers, 0) + pad))}}
 	}
 	quotaFail, fullFail := reasons.TenantQuotaExceeded.Reason(), reasons.BufferFull.Reason()
 	steps := []func() (bool, error){
-		func() (bool, error) { return cw.probeStep(ctx, "", a, emit(check.CapQueue)) },
+		func() (bool, error) { return cw.probeStep(ctx, "", a, emit(workload.CapQueue)) },
 		func() (bool, error) {
-			return cw.probeFail(ctx, check.ProbeQueueTenantQuota, a, emit(check.CapQueue), quotaFail, "QUEUE", publicName(check.CapQueue))
+			return cw.probeFail(ctx, workload.ProbeQueueTenantQuota, a, emit(workload.CapQueue), quotaFail, "QUEUE", publicName(workload.CapQueue))
 		},
-		func() (bool, error) { return cw.probeStep(ctx, "", b, emit(check.CapQueue)) },
+		func() (bool, error) { return cw.probeStep(ctx, "", b, emit(workload.CapQueue)) },
 		func() (bool, error) {
-			return cw.probeFail(ctx, check.ProbeQueueFull, c, emit(check.CapQueue), fullFail, "QUEUE", publicName(check.CapQueue))
+			return cw.probeFail(ctx, workload.ProbeQueueFull, c, emit(workload.CapQueue), fullFail, "QUEUE", publicName(workload.CapQueue))
 		},
 		func() (bool, error) { return cw.probeTake(ctx, a, history.SettleAck) },
-		func() (bool, error) { return cw.probeStep(ctx, check.ProbeQueueReclaimAck, a, emit(check.CapQueue)) },
+		func() (bool, error) {
+			return cw.probeStep(ctx, workload.ProbeQueueReclaimAck, a, emit(workload.CapQueue))
+		},
 		func() (bool, error) { return cw.probeTake(ctx, a, history.SettleTerm) },
-		func() (bool, error) { return cw.probeStep(ctx, ProbeQueueReclaimDLQ, a, emit(check.CapQueue)) },
+		func() (bool, error) { return cw.probeStep(ctx, ProbeQueueReclaimDLQ, a, emit(workload.CapQueue)) },
 		func() (bool, error) { return cw.probeTake(ctx, b, history.SettleAck) },
 		func() (bool, error) {
-			return cw.probeFail(ctx, ProbeRedriveTenantQuota, a, history.Step{SQL: "REDRIVE FROM dead_letters(" + check.CapQueue + ")"}, quotaFail, "QUEUE", publicName(check.CapQueue))
+			return cw.probeFail(ctx, ProbeRedriveTenantQuota, a, history.Step{SQL: "REDRIVE FROM dead_letters(" + workload.CapQueue + ")"}, quotaFail, "QUEUE", publicName(workload.CapQueue))
 		},
 		func() (bool, error) { return cw.probeTake(ctx, a, history.SettleAck) },
-		func() (bool, error) { return cw.probeStep(ctx, "", b, emit(check.CapQueue)) },
-		func() (bool, error) { return cw.probeStep(ctx, "", c, emit(check.CapQueue)) },
+		func() (bool, error) { return cw.probeStep(ctx, "", b, emit(workload.CapQueue)) },
+		func() (bool, error) { return cw.probeStep(ctx, "", c, emit(workload.CapQueue)) },
 		func() (bool, error) {
-			return cw.probeFail(ctx, ProbeRedriveFull, a, history.Step{SQL: "REDRIVE FROM dead_letters(" + check.CapQueue + ")"}, fullFail, "QUEUE", publicName(check.CapQueue))
+			return cw.probeFail(ctx, ProbeRedriveFull, a, history.Step{SQL: "REDRIVE FROM dead_letters(" + workload.CapQueue + ")"}, fullFail, "QUEUE", publicName(workload.CapQueue))
 		},
 		func() (bool, error) { return cw.probeTake(ctx, b, history.SettleAck) },
 		func() (bool, error) { return cw.probeTake(ctx, c, history.SettleAck) },
 		func() (bool, error) {
-			return cw.probeStep(ctx, "", a, history.Step{SQL: "DELETE FROM dead_letters(" + check.CapQueue + ")"})
+			return cw.probeStep(ctx, "", a, history.Step{SQL: "DELETE FROM dead_letters(" + workload.CapQueue + ")"})
 		},
-		func() (bool, error) { return cw.probeStep(ctx, "", a, emit(check.CapStream)) },
+		func() (bool, error) { return cw.probeStep(ctx, "", a, emit(workload.CapStream)) },
 		func() (bool, error) {
-			return cw.probeFail(ctx, ProbeStreamTenantQuota, a, emit(check.CapStream), quotaFail, "STREAM", publicName(check.CapStream))
+			return cw.probeFail(ctx, ProbeStreamTenantQuota, a, emit(workload.CapStream), quotaFail, "STREAM", publicName(workload.CapStream))
 		},
-		func() (bool, error) { return cw.probeStep(ctx, "", b, emit(check.CapStream)) },
+		func() (bool, error) { return cw.probeStep(ctx, "", b, emit(workload.CapStream)) },
 		func() (bool, error) {
-			return cw.probeFail(ctx, ProbeStreamFull, c, emit(check.CapStream), fullFail, "STREAM", publicName(check.CapStream))
-		},
-		func() (bool, error) {
-			return cw.probeStep(ctx, "", a, history.Step{SQL: "TRUNCATE STREAM " + check.CapStream})
+			return cw.probeFail(ctx, ProbeStreamFull, c, emit(workload.CapStream), fullFail, "STREAM", publicName(workload.CapStream))
 		},
 		func() (bool, error) {
-			return cw.probeStep(ctx, "", b, history.Step{SQL: "TRUNCATE STREAM " + check.CapStream})
+			return cw.probeStep(ctx, "", a, history.Step{SQL: "TRUNCATE STREAM " + workload.CapStream})
+		},
+		func() (bool, error) {
+			return cw.probeStep(ctx, "", b, history.Step{SQL: "TRUNCATE STREAM " + workload.CapStream})
 		},
 		func() (bool, error) { return cw.probeExtend(ctx, a) },
 	}
@@ -1130,12 +1133,12 @@ func (cw *consumerWorker) limitProbe(ctx context.Context) error {
 // batch did not succeed.
 func (cw *consumerWorker) probeStep(ctx context.Context, step, tn string, st history.Step) (bool, error) {
 	cw.markers++
-	op := txOp{method: history.MethodExecuteTx, tenant: tn, steps: []history.Step{st, check.MarkerStepIn(tn, cw.markers)}}
+	op := workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: []history.Step{st, workload.MarkerStepIn(tn, cw.markers)}}
 	end, _, err := cw.client.sendOpEnd(ctx, cw.life, cw.w, op, cw.rec)
 	if err != nil {
 		return false, err
 	}
-	pr := check.StepProbeRecord(step, end)
+	pr := workload.StepProbeRecord(step, end)
 	if step != "" {
 		cw.rec.consume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeProbe, Consumer: cw.consumer, Probe: pr})
 	}
@@ -1152,7 +1155,7 @@ func (cw *consumerWorker) probeStep(ctx context.Context, step, tn string, st his
 func (cw *consumerWorker) probeFail(ctx context.Context, step, tn string, st history.Step, want, typ, name string) (bool, error) {
 	cw.markers++
 	var steps []*osmiav1.SqlStep
-	for _, s := range []history.Step{st, check.MarkerStepIn(tn, cw.markers)} {
+	for _, s := range []history.Step{st, workload.MarkerStepIn(tn, cw.markers)} {
 		p, err := protoStep(s)
 		if err != nil {
 			return false, err
@@ -1174,7 +1177,7 @@ func (cw *consumerWorker) probeFail(ctx context.Context, step, tn string, st his
 		}
 	}
 	if err != nil {
-		rec.Outcome = check.ProbeOutcome(history.Fail, rec.Reason, true)
+		rec.Outcome = workload.ProbeOutcome(history.Fail, rec.Reason, true)
 	}
 	cw.rec.consume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeProbe, Consumer: cw.consumer, Probe: rec})
 	return rec.Outcome != history.Unknown, nil
@@ -1221,31 +1224,31 @@ func (cw *consumerWorker) probeExtend(ctx context.Context, tn string) (bool, err
 		step   string
 		times  int
 	}{
-		{" VISIBLE AFTER $p3", periodValue(time.Hour), check.ProbeExtendScheduled, 2},
-		{" VISIBLE AT $p3", history.TimestampValue(at.Unix(), int32(at.Nanosecond())), check.ProbeExtendVisibleAt, 1},
+		{" VISIBLE AFTER $p3", workload.PeriodValue(time.Hour), workload.ProbeExtendScheduled, 2},
+		{" VISIBLE AT $p3", history.TimestampValue(at.Unix(), int32(at.Nanosecond())), workload.ProbeExtendVisibleAt, 1},
 	} {
 		cw.markers++
-		st := history.Step{SQL: "EMIT INTO " + check.CapStream + " (type, payload) VALUES ($p1, $p2)" + vis.clause + " RETURNING _receipt", Params: []history.Value{history.StringValue("cw.cap"), history.BytesValue([]byte(check.EventTag(cw.markers, 0))), vis.param}}
-		op := txOp{method: history.MethodExecuteTx, tenant: tn, steps: []history.Step{st, check.MarkerStepIn(tn, cw.markers)}}
+		st := history.Step{SQL: "EMIT INTO " + workload.CapStream + " (type, payload) VALUES ($p1, $p2)" + vis.clause + " RETURNING _receipt", Params: []history.Value{history.StringValue("cw.cap"), history.BytesValue([]byte(workload.EventTag(cw.markers, 0))), vis.param}}
+		op := workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: []history.Step{st, workload.MarkerStepIn(tn, cw.markers)}}
 		o, _, res, err := cw.client.sendOp(ctx, cw.life, cw.w, op, cw.rec)
 		if err != nil || o != history.OK {
 			return false, err
 		}
-		receipt, ok := firstReceipt(res.Results[:1])
+		receipt, ok := workload.FirstReceipt(res.Results[:1])
 		if !ok {
 			return false, fmt.Errorf("worker %d: the EMIT of a scheduled event of the probes returned no receipt", cw.w)
 		}
 		for range vis.times {
-			s := history.Settlement{Receipt: receipt, Action: history.SettleExtendScheduled, Target: check.CapStream, Tenant: tn}
+			s := history.Settlement{Receipt: receipt, Action: history.SettleExtendScheduled, Target: workload.CapStream, Tenant: tn}
 			sendErr := sendSettlement(ctx, cw.client.db, s)
 			o, reason, err := settlementOutcome(sendErr)
 			if err != nil {
 				return false, err
 			}
 			rec := &history.SettleRecord{Invoked: cw.rec.position(), Actions: []history.Settlement{s}, Outcome: o, Reasons: []string{reason}}
-			cw.rec.consume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeSettle, Consumer: check.CapStream, Settle: rec})
-			pr := check.ExtendProbeRecord(vis.step, o, reason)
-			cw.rec.consume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeProbe, Consumer: check.CapStream, Probe: pr})
+			cw.rec.consume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeSettle, Consumer: workload.CapStream, Settle: rec})
+			pr := workload.ExtendProbeRecord(vis.step, o, reason)
+			cw.rec.consume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeProbe, Consumer: workload.CapStream, Probe: pr})
 			if pr.Outcome == history.Unknown {
 				return false, nil
 			}

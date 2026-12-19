@@ -8,8 +8,10 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
 // The harness changes a bit of a data file of the storage engine before a
@@ -60,11 +62,11 @@ func TestTheChangeOfABitOfADataFileThatTheEngineRemovedHasNothingToUndo(t *testi
 func queryHistory(sql string, values ...history.Value) []history.Event {
 	var h []history.Event
 	for i, v := range values {
-		req := &history.Request{Method: history.MethodQuery, Life: i + 1, Steps: []history.Step{{SQL: sql}}}
-		res := &history.Response{Results: []history.StepResult{{Rows: [][]history.Value{{v}}}}}
+		req := history.Request{Life: i + 1, Body: history.QueryRequest{Step: history.Step{SQL: sql}}}
+		res := history.Response{Results: []history.StepResult{{Rows: [][]history.Value{{v}}}}}
 		h = append(h,
-			history.Event{Index: len(h), Op: i, Type: history.TypeInvoke, Request: req},
-			history.Event{Index: len(h) + 1, Op: i, Type: string(history.OK), Response: res},
+			history.Event{Index: len(h), Op: i, Kind: history.InvokeRequestEvent{Request: req}},
+			history.Event{Index: len(h) + 1, Op: i, Kind: history.EndRequestEvent{Outcome: history.OK, Response: opt.Some(res)}},
 		)
 	}
 	return h
@@ -105,11 +107,11 @@ func TestTheCheckOfAChangedFileComparesOnlyTheRowsThatDoNotChangeByThemselves(t 
 func rowsHistory(sql string, lives ...[][]history.Value) []history.Event {
 	var h []history.Event
 	for i, rows := range lives {
-		req := &history.Request{Method: history.MethodQuery, Life: i + 1, Steps: []history.Step{{SQL: sql}}}
-		res := &history.Response{Results: []history.StepResult{{Rows: rows}}}
+		req := history.Request{Life: i + 1, Body: history.QueryRequest{Step: history.Step{SQL: sql}}}
+		res := history.Response{Results: []history.StepResult{{Rows: rows}}}
 		h = append(h,
-			history.Event{Index: len(h), Op: i, Type: history.TypeInvoke, Request: req},
-			history.Event{Index: len(h) + 1, Op: i, Type: string(history.OK), Response: res},
+			history.Event{Index: len(h), Op: i, Kind: history.InvokeRequestEvent{Request: req}},
+			history.Event{Index: len(h) + 1, Op: i, Kind: history.EndRequestEvent{Outcome: history.OK, Response: opt.Some(res)}},
 		)
 	}
 	return h
@@ -155,7 +157,7 @@ func TestTheCheckOfAChangedFileComparesTheRowsOfAQueryWithoutOrderByInAnyOrder(t
 			if len(vs) != tc.want || (len(vs) == 1 && vs[0].Invariant != "SE-6") {
 				t.Errorf("the check reported %v, want %d violations of SE-6", vs, tc.want)
 			}
-			if got := h[3].Response.Results[0].Rows; !reflect.DeepEqual(got, kept) {
+			if got := h[3].Kind.(history.EndRequestEvent).Response; !got.IsSome() || !reflect.DeepEqual(valOrZero(got).Results[0].Rows, kept) {
 				t.Errorf("the rows of the response of life 2 are %v after the check, want %v", got, kept)
 			}
 		})
@@ -174,11 +176,11 @@ func TestTheCheckOfAChangedFileComparesTheQueriesOfOneTenant(t *testing.T) {
 	for life := 1; life <= 2; life++ {
 		for _, tn := range []string{"", tenantA} {
 			op := len(h) / 2
-			req := &history.Request{Method: history.MethodQuery, Life: life, Tenant: tn, Steps: []history.Step{{SQL: sql}}}
-			res := &history.Response{Results: []history.StepResult{{Rows: [][]history.Value{{history.StringValue("rows of " + tn)}}}}}
+			req := history.Request{Life: life, Tenant: optString(tn), Body: history.QueryRequest{Step: history.Step{SQL: sql}}}
+			res := history.Response{Results: []history.StepResult{{Rows: [][]history.Value{{history.StringValue("rows of " + tn)}}}}}
 			h = append(h,
-				history.Event{Index: len(h), Op: op, Type: history.TypeInvoke, Request: req},
-				history.Event{Index: len(h) + 1, Op: op, Type: string(history.OK), Response: res},
+				history.Event{Index: len(h), Op: op, Kind: history.InvokeRequestEvent{Request: req}},
+				history.Event{Index: len(h) + 1, Op: op, Kind: history.EndRequestEvent{Outcome: history.OK, Response: opt.Some(res)}},
 			)
 		}
 	}
@@ -189,7 +191,7 @@ func TestTheCheckOfAChangedFileComparesTheQueriesOfOneTenant(t *testing.T) {
 	if len(vs) != 0 {
 		t.Errorf("the check of the reads of each tenant reported %v, want no violation", vs)
 	}
-	spec, _ := check.StreamSpecOf("ev_drop")
+	spec, _ := workload.StreamSpecOf("ev_drop")
 	if spec.MaxAge == 0 {
 		t.Fatal("the Stream ev_drop of the load has no max_age")
 	}
@@ -248,7 +250,7 @@ func TestTheChangeOfABitOfTheValueLandsInTheValue(t *testing.T) {
 		t.Fatal(err)
 	}
 	prefix := bytes.Repeat([]byte{0x5a}, 40)
-	original := append(append(slices.Clone(prefix), flipValue...), prefix...)
+	original := append(append(slices.Clone(prefix), workload.FlipValue...), prefix...)
 	path := filepath.Join(kv, "2.data")
 	if err := os.WriteFile(filepath.Join(kv, "1.data"), prefix, 0o600); err != nil {
 		t.Fatal(err)
@@ -261,7 +263,7 @@ func TestTheChangeOfABitOfTheValueLandsInTheValue(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if c.change.path != path || c.change.off < int64(len(prefix)) || c.change.off >= int64(len(prefix)+len(flipValue)) {
+		if c.change.path != path || c.change.off < int64(len(prefix)) || c.change.off >= int64(len(prefix)+len(workload.FlipValue)) {
 			t.Fatalf("the change of the seed %d is at the offset %d of %s, want an offset in the value in %s", seed, c.change.off, c.change.path, path)
 		}
 		if b := original[c.change.off] ^ c.change.bit; b >= 0x80 {
@@ -272,7 +274,7 @@ func TestTheChangeOfABitOfTheValueLandsInTheValue(t *testing.T) {
 		}
 	}
 
-	if err := os.WriteFile(filepath.Join(kv, "1.data"), []byte(flipValue), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(kv, "1.data"), []byte(workload.FlipValue), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := flipEngineValue(dir, Flip{}); err == nil {

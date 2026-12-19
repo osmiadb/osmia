@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 )
@@ -29,10 +29,10 @@ import (
 // and then the insert of its marker, and commits. The batch commits after
 // the read and before the commit of the Transaction, and changes what read
 // returns, so that the Transaction conflicts with it.
-func straddle(p *planner, read history.Step, between []history.Step) []txOp {
-	batch := txOp{method: history.MethodExecuteTx, steps: p.marked(between)}
-	mark := p.marked(nil)
-	return []txOp{{method: history.MethodTransaction, steps: []history.Step{read}, between: &batch, decide: func([]history.StepResult) ([]history.Step, bool) { return mark, false }}}
+func straddle(p *workload.Planner, read history.Step, between []history.Step) []workload.TxOp {
+	batch := workload.TxOp{Method: history.MethodExecuteTx, Steps: p.Marked(between)}
+	mark := p.Marked(nil)
+	return []workload.TxOp{{Method: history.MethodTransaction, Steps: []history.Step{read}, Between: &batch, Decide: func([]history.StepResult) ([]history.Step, bool) { return mark, false }}}
 }
 
 // TestRunFaultsReportsACommitWithoutAConflictCheck runs a Transaction on a
@@ -42,9 +42,9 @@ func straddle(p *planner, read history.Step, between []history.Step) []txOp {
 // what its statement gives on the state before its entry, and the history
 // check reports TX-3.
 func TestRunFaultsReportsACommitWithoutAConflictCheck(t *testing.T) {
-	checkDefect(t, "commit_without_conflict_check", ofInvariant("TX-3"), serverScript(func(l txLoad, p *planner) []txOp {
-		name := l.tables[0]
-		return straddle(p, pointRead(name, 0), []history.Step{{SQL: "UPDATE " + name + " SET n = n + 1, w = $p1 WHERE k = 0", Params: []history.Value{p.writer()}}})
+	checkDefect(t, "commit_without_conflict_check", ofInvariant("TX-3"), serverScript(func(l workload.TxLoad, p *workload.Planner) []workload.TxOp {
+		name := l.Tables[0]
+		return straddle(p, workload.PointRead(name, 0), []history.Step{{SQL: "UPDATE " + name + " SET n = n + 1, w = $p1 WHERE k = 0", Params: []history.Value{p.Writer()}}})
 	}))
 }
 
@@ -57,9 +57,9 @@ func TestRunFaultsReportsACommitWithoutAConflictCheck(t *testing.T) {
 // commits. Its read differs from what its statement gives on the state
 // before its entry, and the history check reports TX-3.
 func TestRunFaultsReportsAStatementThatRecordsItsFirstTableOnly(t *testing.T) {
-	checkDefect(t, "statement_records_first_table_only", ofInvariant("TX-3"), serverScript(func(_ txLoad, p *planner) []txOp {
-		read := history.Step{SQL: "SELECT c.id, c.w FROM " + check.NcTable + " AS c WHERE c.p IN (SELECT x.id FROM " + check.NpTable + " AS x WHERE x.c = 0)"}
-		return straddle(p, read, []history.Step{{SQL: "UPDATE " + check.NcTable + " SET w = $p1 WHERE id = 0", Params: []history.Value{p.writer()}}})
+	checkDefect(t, "statement_records_first_table_only", ofInvariant("TX-3"), serverScript(func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
+		read := history.Step{SQL: "SELECT c.id, c.w FROM " + workload.NcTable + " AS c WHERE c.p IN (SELECT x.id FROM " + workload.NpTable + " AS x WHERE x.c = 0)"}
+		return straddle(p, read, []history.Step{{SQL: "UPDATE " + workload.NcTable + " SET w = $p1 WHERE id = 0", Params: []history.Value{p.Writer()}}})
 	}))
 }
 
@@ -71,11 +71,11 @@ func TestRunFaultsReportsAStatementThatRecordsItsFirstTableOnly(t *testing.T) {
 // batch committed, reads the view of the snapshot of the batch on the Data
 // Shard of the tenant, without its change. The history check reports TX-4.
 func TestRunFaultsReportsASnapshotThatMissesTheLastCommit(t *testing.T) {
-	checkDefect(t, "snapshot_misses_last_commit", ofInvariant("TX-4"), serverScript(func(l txLoad, p *planner) []txOp {
-		tn, name := l.tenants[0], l.tenantTables[0]
-		return []txOp{
-			{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []history.Step{{SQL: "UPDATE " + name + " SET n = n + 1, w = $p1 WHERE k = 0", Params: []history.Value{p.writer()}}})},
-			{method: history.MethodQuery, tenant: tn, steps: []history.Step{pointRead(name, 0)}},
+	checkDefect(t, "snapshot_misses_last_commit", ofInvariant("TX-4"), serverScript(func(l workload.TxLoad, p *workload.Planner) []workload.TxOp {
+		tn, name := l.Tenants[0], l.TenantTables[0]
+		return []workload.TxOp{
+			{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, []history.Step{{SQL: "UPDATE " + name + " SET n = n + 1, w = $p1 WHERE k = 0", Params: []history.Value{p.Writer()}}})},
+			{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{workload.PointRead(name, 0)}},
 		}
 	}))
 }
@@ -86,9 +86,9 @@ func TestRunFaultsReportsASnapshotThatMissesTheLastCommit(t *testing.T) {
 // to NULL, and the server commits it. The state check reports TX-5 for the
 // entry and for the row in the state.
 func TestRunFaultsReportsANullInAColumnThatDoesNotAllowNull(t *testing.T) {
-	checkDefect(t, "null_in_not_null_column", ofInvariant("TX-5"), serverScript(func(l txLoad, p *planner) []txOp {
-		name := l.tables[0]
-		return []txOp{{method: history.MethodExecuteTx, steps: p.marked([]history.Step{{SQL: "UPDATE " + name + " SET n = $p1, w = $p2 WHERE k = 0", Params: []history.Value{history.NullValue(), p.writer()}}})}}
+	checkDefect(t, "null_in_not_null_column", ofInvariant("TX-5"), serverScript(func(l workload.TxLoad, p *workload.Planner) []workload.TxOp {
+		name := l.Tables[0]
+		return []workload.TxOp{{Method: history.MethodExecuteTx, Steps: p.Marked([]history.Step{{SQL: "UPDATE " + name + " SET n = $p1, w = $p2 WHERE k = 0", Params: []history.Value{history.NullValue(), p.Writer()}}})}}
 	}))
 }
 
@@ -98,8 +98,8 @@ func TestRunFaultsReportsANullInAColumnThatDoesNotAllowNull(t *testing.T) {
 // batch changes the indexed column c of a row of npTable, so the state
 // check reports TX-5 for an entry that no row gives.
 func TestRunFaultsReportsAnEntryThatAnUpdateKeeps(t *testing.T) {
-	checkDefect(t, "entry_kept_on_update", ofInvariant("TX-5"), serverScript(func(_ txLoad, p *planner) []txOp {
-		return []txOp{{method: history.MethodExecuteTx, steps: p.marked([]history.Step{{SQL: "UPDATE " + check.NpTable + " SET c = 1, w = $p1 WHERE id = 0", Params: []history.Value{p.writer()}}})}}
+	checkDefect(t, "entry_kept_on_update", ofInvariant("TX-5"), serverScript(func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
+		return []workload.TxOp{{Method: history.MethodExecuteTx, Steps: p.Marked([]history.Step{{SQL: "UPDATE " + workload.NpTable + " SET c = 1, w = $p1 WHERE id = 0", Params: []history.Value{p.Writer()}}})}}
 	}))
 }
 
@@ -111,12 +111,12 @@ func TestRunFaultsReportsAnEntryThatAnUpdateKeeps(t *testing.T) {
 // column. The Query of the first tenant then reads that row too, and the
 // history check reports TN-1.
 func TestRunFaultsReportsAStatementThatIgnoresItsTenant(t *testing.T) {
-	checkDefect(t, "statement_ignores_tenant", ofInvariant("TN-1"), serverScript(func(l txLoad, p *planner) []txOp {
-		name, other := l.tenantTables[0], tenantOnShardOf(l.tenants[0], "other-tenant")
-		insert := history.Step{SQL: "INSERT INTO " + name + " " + insertColumns + " VALUES ($p1, $p2, NULL, $p3)", Params: []history.Value{history.Int64Value(uniqueKeys), p.writer(), history.Int64Value(startAmount)}}
-		return []txOp{
-			{method: history.MethodExecuteTx, tenant: other, steps: p.markedIn(other, []history.Step{insert})},
-			{method: history.MethodQuery, tenant: l.tenants[0], steps: []history.Step{selectAll(name)}},
+	checkDefect(t, "statement_ignores_tenant", ofInvariant("TN-1"), serverScript(func(l workload.TxLoad, p *workload.Planner) []workload.TxOp {
+		name, other := l.TenantTables[0], workload.TenantOnShardOf(l.Tenants[0], "other-tenant")
+		insert := history.Step{SQL: "INSERT INTO " + name + " " + workload.InsertColumns + " VALUES ($p1, $p2, NULL, $p3)", Params: []history.Value{history.Int64Value(workload.UniqueKeys), p.Writer(), history.Int64Value(workload.StartAmount)}}
+		return []workload.TxOp{
+			{Method: history.MethodExecuteTx, Tenant: other, Steps: p.MarkedIn(other, []history.Step{insert})},
+			{Method: history.MethodQuery, Tenant: l.Tenants[0], Steps: []history.Step{workload.SelectAll(name)}},
 		}
 	}))
 }
@@ -131,22 +131,22 @@ func TestRunFaultsReportsAStatementThatIgnoresItsTenant(t *testing.T) {
 // text then takes the plan from the cache, reads the rows of the other
 // tenant, and the history check reports TN-1.
 func TestRunFaultsReportsAPlanCacheThatCrossesTenants(t *testing.T) {
-	checkDefect(t, "plan_cache_crosses_tenants", ofInvariant("TN-1"), serverScript(func(l txLoad, p *planner) []txOp {
-		name, other := l.tenantTables[0], tenantOnShardOf(l.tenants[0], "other-tenant")
-		insert := history.Step{SQL: "INSERT INTO " + name + " " + insertColumns + " VALUES ($p1, $p2, NULL, $p3)", Params: []history.Value{history.Int64Value(uniqueKeys), p.writer(), history.Int64Value(startAmount)}}
-		return []txOp{
-			{method: history.MethodExecuteTx, tenant: other, steps: p.markedIn(other, []history.Step{insert})},
-			{method: history.MethodQuery, tenant: other, steps: []history.Step{selectAll(name)}},
-			{method: history.MethodQuery, tenant: l.tenants[0], steps: []history.Step{selectAll(name)}},
+	checkDefect(t, "plan_cache_crosses_tenants", ofInvariant("TN-1"), serverScript(func(l workload.TxLoad, p *workload.Planner) []workload.TxOp {
+		name, other := l.TenantTables[0], workload.TenantOnShardOf(l.Tenants[0], "other-tenant")
+		insert := history.Step{SQL: "INSERT INTO " + name + " " + workload.InsertColumns + " VALUES ($p1, $p2, NULL, $p3)", Params: []history.Value{history.Int64Value(workload.UniqueKeys), p.Writer(), history.Int64Value(workload.StartAmount)}}
+		return []workload.TxOp{
+			{Method: history.MethodExecuteTx, Tenant: other, Steps: p.MarkedIn(other, []history.Step{insert})},
+			{Method: history.MethodQuery, Tenant: other, Steps: []history.Step{workload.SelectAll(name)}},
+			{Method: history.MethodQuery, Tenant: l.Tenants[0], Steps: []history.Step{workload.SelectAll(name)}},
 		}
 	}))
 }
 
 // purgeFirstTenant is the script of a PURGE TENANT of the first tenant of
 // the load, with its tenant ID, whose rows and events the setup wrote.
-func purgeFirstTenant(l txLoad, p *planner) []txOp {
-	tn := l.tenants[0]
-	return []txOp{{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []history.Step{{SQL: "PURGE TENANT FORCE"}})}}
+func purgeFirstTenant(l workload.TxLoad, p *workload.Planner) []workload.TxOp {
+	tn := l.Tenants[0]
+	return []workload.TxOp{{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, []history.Step{{SQL: "PURGE TENANT FORCE"}})}}
 }
 
 // TestRunFaultsReportsAPurgeThatKeepsRowsOfLaterTables runs a PURGE TENANT
@@ -165,11 +165,11 @@ func TestRunFaultsReportsAPurgeThatKeepsRowsOfLaterTables(t *testing.T) {
 // second send, after the answer of the first, runs the batch again, which
 // fails on its marker, and the history check reports TX-6.
 func TestRunFaultsReportsARecordOfAKeyThatTheLeaderIgnores(t *testing.T) {
-	checkDefect(t, "idempotency_record_ignored", ofInvariant("TX-6"), serverScript(func(l txLoad, p *planner) []txOp {
-		name := l.tables[0]
-		steps := p.marked([]history.Step{{SQL: "UPDATE " + name + " SET n = n + 1, w = $p1 WHERE k = 0", Params: []history.Value{p.writer()}}})
-		op := txOp{method: history.MethodExecuteTx, steps: steps, key: "key-defect", ttlSeconds: check.LongTTLSeconds}
-		return []txOp{op, op}
+	checkDefect(t, "idempotency_record_ignored", ofInvariant("TX-6"), serverScript(func(l workload.TxLoad, p *workload.Planner) []workload.TxOp {
+		name := l.Tables[0]
+		steps := p.Marked([]history.Step{{SQL: "UPDATE " + name + " SET n = n + 1, w = $p1 WHERE k = 0", Params: []history.Value{p.Writer()}}})
+		op := workload.TxOp{Method: history.MethodExecuteTx, Steps: steps, Key: "key-defect", TTLSeconds: workload.LongTTLSeconds}
+		return []workload.TxOp{op, op}
 	}))
 }
 
@@ -200,9 +200,9 @@ func TestRunFaultsReportsIgnoredMinCatalogVersion(t *testing.T) {
 func clockBack(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
 	at := clock.Real{}.Now().Add(-time.Hour)
 	lives := []serverLife{{load: true, small: true}, {small: true, clockAt: at}}
-	return runServerFault(ctx, root, serverRun{seed: s, lives: lives, defects: defects, script: func(_ txLoad, p *planner) []txOp {
-		insert := p.idInsert(rand.New(rand.NewPCG(0, 0)), 0)
-		return []txOp{{method: history.MethodExecuteTx, steps: p.marked([]history.Step{insert})}}
+	return runServerFault(ctx, root, serverRun{seed: s, lives: lives, defects: defects, script: func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
+		insert := p.IDInsert(rand.New(rand.NewPCG(0, 0)), 0)
+		return []workload.TxOp{{Method: history.MethodExecuteTx, Steps: p.Marked([]history.Step{insert})}}
 	}})
 }
 

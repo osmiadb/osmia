@@ -357,7 +357,11 @@ func loadLife(ctx context.Context, spec childSpec, l journal.Log, machines state
 	}
 	var last logentry.LSN
 	for _, ev := range rec.history() {
-		last = max(last, ev.LSN)
+		if end, ok := ev.Kind.(history.EndEntryEvent); ok {
+			if lsn, hasLSN := end.LSN.Get(); hasLSN {
+				last = max(last, lsn)
+			}
+		}
 	}
 	if ticket := ld.lastTicket(); !ticket.IsZero() {
 		if err := l.WaitCommitted(ctx, ticket); err != nil {

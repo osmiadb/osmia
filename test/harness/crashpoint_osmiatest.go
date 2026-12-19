@@ -101,7 +101,11 @@ func recordScenario(ctx context.Context, s Seed, run crashRun) (_ *scenario, err
 	werr := runWorkers(ctx, ld, run.load)
 	var last logentry.LSN
 	for _, ev := range sc.rec.history() {
-		last = max(last, ev.LSN)
+		if end, ok := ev.Kind.(history.EndEntryEvent); ok {
+			if lsn, hasLSN := end.LSN.Get(); hasLSN {
+				last = max(last, lsn)
+			}
+		}
 	}
 	if ticket := ld.lastTicket(); werr == nil && !ticket.IsZero() {
 		werr = l.WaitCommitted(ctx, ticket)

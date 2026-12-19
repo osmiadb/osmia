@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/test/harness/history"
 
@@ -30,7 +30,7 @@ func keptReconcile() *history.ReconcileRecord {
 	all := a
 	all.Add(b)
 	return &history.ReconcileRecord{
-		Target: check.QueueName, Queue: true, Quiet: true,
+		Target: workload.QueueName, Queue: true, Quiet: true,
 		Unsettled: map[string]history.DeliveryCounts{"tenant-0": a, "tenant-2": b},
 		Tenants:   map[string]history.DeliveryCounts{"tenant-0": a, "tenant-2": b, "tenant-3": {}},
 		Stats:     all, Metrics: all, Scheduled: 3, Buffer: all.Total() + 3,
@@ -58,7 +58,7 @@ func TestTheMetricsOfTheDeliveriesSumTheirSamples(t *testing.T) {
 		}
 		m = append(m, s)
 	}
-	c, workers, buffer := m.delivery(check.QueueName, true)
+	c, workers, buffer := m.delivery(workload.QueueName, true)
 	if want := (history.DeliveryCounts{Pending: 5, Deferred: 1}); c != want || workers != 0 || buffer != 9 {
 		t.Errorf("the metrics give %+v, %d workers, and %d events kept, want %+v, 0, and 9", c, workers, buffer, want)
 	}
@@ -72,7 +72,7 @@ func TestTheMetricsOfTheDeliveriesSumTheirSamples(t *testing.T) {
 	}
 	worker := append(serverMetrics{}, m...)
 	worker[5].value = 1
-	if _, workers, _ := worker.delivery(check.QueueName, true); workers != 1 || m.deliveryEqual(worker) {
+	if _, workers, _ := worker.delivery(workload.QueueName, true); workers != 1 || m.deliveryEqual(worker) {
 		t.Errorf("the metrics give %d workers, and two reads agree when a worker came", workers)
 	}
 }
@@ -110,14 +110,14 @@ func TestARowOfUnsettledEventsGivesItsColumns(t *testing.T) {
 	str := func(s string) *osmiav1.Value { return &osmiav1.Value{Kind: &osmiav1.Value_StringValue{StringValue: s}} }
 	ts := &osmiav1.Value{Kind: &osmiav1.Value_TimestampValue{TimestampValue: &timestamppb.Timestamp{Seconds: 2, Nanos: 3000}}}
 	row := &osmiav1.Row{Values: []*osmiav1.Value{
-		u64(7), str(check.StateDeferred), str("k"), ts, ts, u64(2), u64(1), u64(0),
+		u64(7), str(workload.StateDeferred), str("k"), ts, ts, u64(2), u64(1), u64(0),
 		{Kind: &osmiav1.Value_BoolValue{BoolValue: true}}, {Kind: &osmiav1.Value_Int64Value{Int64Value: 4}}, null,
 	}}
 	got, err := unsettledRows(cols, []*osmiav1.Row{row})
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := history.UnsettledRow{Seq: 7, State: check.StateDeferred, Key: strPtr("k"), Delivered: true, Due: intPtr(2_000_003), DeliverCount: 2, DeferCount: 1, Visible: true, HasLink: true, LK: intPtr(4)}
+	want := history.UnsettledRow{Seq: 7, State: workload.StateDeferred, Key: strPtr("k"), Delivered: true, Due: intPtr(2_000_003), DeliverCount: 2, DeferCount: 1, Visible: true, HasLink: true, LK: intPtr(4)}
 	if len(got) != 1 || !reflect.DeepEqual(got[0], want) {
 		t.Errorf("the row gives %+v, want %+v", got, want)
 	}

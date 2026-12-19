@@ -3,16 +3,18 @@ package check
 import (
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
 // txOpOf returns a batch of worker w in the life life with the statements
 // sqls, which starts at the event invoked and ends at the event ended, -1
 // for none, with the outcome o and the reason reason.
 func txOpOf(w, life, invoked, ended int, o history.Outcome, reason string, sqls ...string) history.Op {
-	req := &history.Request{Method: history.MethodExecuteTx, Life: life}
+	req := &history.Request{Life: life, Body: history.ExecuteTxRequest{}}
 	for _, sql := range sqls {
-		req.Steps = append(req.Steps, history.Step{SQL: sql})
+		*req, _ = req.WithSteps(append(req.Steps(), history.Step{SQL: sql}))
 	}
 	return history.Op{Worker: w, Request: req, Outcome: o, Reason: reason, Invoked: invoked, Ended: ended}
 }
@@ -29,9 +31,9 @@ func TestCountTxScenesCountsTheScenesOfTheHistory(t *testing.T) {
 		other    = "CREATE TABLE d1 (k INT64, PRIMARY KEY (k))"
 		drop     = "DROP TABLE d0"
 		update   = "UPDATE t0 SET n = n + 1 WHERE k = 1"
-		marker   = "INSERT INTO " + MarkerTable + " (id) VALUES (1)"
+		marker   = "INSERT INTO " + workload.MarkerTable + " (id) VALUES (1)"
 	)
-	query := history.Op{Worker: 2, Request: &history.Request{Method: history.MethodQuery, Steps: []history.Step{{SQL: "SELECT * FROM t0"}}}, Outcome: history.Unknown, Invoked: 0, Ended: -1}
+	query := history.Op{Worker: 2, Request: &history.Request{Body: history.QueryRequest{Step: history.Step{SQL: "SELECT * FROM t0"}}}, Outcome: history.Unknown, Invoked: 0, Ended: -1}
 	for _, tc := range []struct {
 		name string
 		ops  []history.Op
@@ -83,7 +85,7 @@ func TestCountTxScenesCountsTheScenesOfTenants(t *testing.T) {
 	const (
 		tenantUpdate = "UPDATE tn0 SET n = n + 1 WHERE k = 1"
 		plainInsert  = "INSERT INTO t0 (k, w, b, n) VALUES (1, 'w', NULL, 100)"
-		marker       = "INSERT INTO " + MarkerTable + " (id) VALUES (1)"
+		marker       = "INSERT INTO " + workload.MarkerTable + " (id) VALUES (1)"
 	)
 	// purge returns a batch that purges the tenant of its request, which in
 	// gives it.
@@ -97,7 +99,9 @@ func TestCountTxScenesCountsTheScenesOfTenants(t *testing.T) {
 	// counts of its statements when it succeeded.
 	in := func(tn string, counts []uint64, op history.Op) history.Op {
 		req := *op.Request
-		req.Tenant = tn
+		if tn != "" {
+			req.Tenant = opt.Some(tn)
+		}
 		op.Request = &req
 		if op.Outcome == history.OK {
 			op.Response = &history.Response{}
@@ -165,7 +169,8 @@ func TestCountTxScenesCountsTheScenesOfTenants(t *testing.T) {
 func TestCountTxScenesCountsTheScenesOfInteractiveTransactionsAndCuts(t *testing.T) {
 	interactive := func(o history.Outcome, reason, finish string, cut bool) history.Op {
 		op := txOpOf(0, 0, 0, 1, o, reason, "UPDATE t0 SET n = 1 WHERE k = 1")
-		op.Request.Method, op.Finish, op.Cut = history.MethodTransaction, finish, cut
+		op.Request.Body = history.TransactionRequest{Steps: op.Request.Steps()}
+		op.Finish, op.Cut = finish, cut
 		return op
 	}
 	cutBatch := txOpOf(1, 0, 2, 3, history.Unknown, "", "UPDATE t0 SET n = 1 WHERE k = 1")
@@ -189,27 +194,28 @@ func TestCountTxScenesCountsTheScenesOfInteractiveTransactionsAndCuts(t *testing
 func TestCountTxScenesCountsPaginatedQueryOverlapsWrites(t *testing.T) {
 	pageQuery := func(w, life, chain, invoked, ended int, tn, sql string) history.Op {
 		return history.Op{
-			Worker: w,
-			Request: &history.Request{
-				Method:    history.MethodQuery,
-				Life:      life,
-				Tenant:    tn,
-				PageChain: chain,
-				Steps:     []history.Step{{SQL: sql, PageSize: 2, PageDir: history.PageForward}},
-			},
+			Worker:  w,
+			Request: &history.Request{Life: life, Tenant: opt.Some(tn), Body: history.QueryRequest{PageChain: opt.Some(chain), Step: history.Step{SQL: sql, PageSize: 2, PageDir: history.PageForward}}},
 			Outcome: history.OK,
 			Invoked: invoked,
 			Ended:   ended,
 		}
 	}
 	writeOp := func(w, life, invoked, ended int, method, tn, sql string) history.Op {
+		var body history.RequestBody = history.ExecuteTxRequest{Steps: []history.Step{{SQL: sql}}}
+		if method == history.MethodTransaction {
+			body = history.TransactionRequest{Steps: []history.Step{{SQL: sql}}}
+		}
+		var tnOpt opt.Val[string]
+		if tn != "" {
+			tnOpt = opt.Some(tn)
+		}
 		return history.Op{
 			Worker: w,
 			Request: &history.Request{
-				Method: method,
 				Life:   life,
-				Tenant: tn,
-				Steps:  []history.Step{{SQL: sql}},
+				Tenant: tnOpt,
+				Body:   body,
 			},
 			Outcome: history.OK,
 			Invoked: invoked,
@@ -268,27 +274,28 @@ func TestCountTxScenesCountsPaginatedQueryOverlapsWrites(t *testing.T) {
 func TestCountTxScenesCountsBitmapScenes(t *testing.T) {
 	pageQuery := func(w, life, chain, invoked, ended int, tn, sql string) history.Op {
 		return history.Op{
-			Worker: w,
-			Request: &history.Request{
-				Method:    history.MethodQuery,
-				Life:      life,
-				Tenant:    tn,
-				PageChain: chain,
-				Steps:     []history.Step{{SQL: sql, PageSize: 2, PageDir: history.PageForward}},
-			},
+			Worker:  w,
+			Request: &history.Request{Life: life, Tenant: opt.Some(tn), Body: history.QueryRequest{PageChain: opt.Some(chain), Step: history.Step{SQL: sql, PageSize: 2, PageDir: history.PageForward}}},
 			Outcome: history.OK,
 			Invoked: invoked,
 			Ended:   ended,
 		}
 	}
 	writeOp := func(w, life, invoked, ended int, method, tn, sql string) history.Op {
+		var body history.RequestBody = history.ExecuteTxRequest{Steps: []history.Step{{SQL: sql}}}
+		if method == history.MethodTransaction {
+			body = history.TransactionRequest{Steps: []history.Step{{SQL: sql}}}
+		}
+		var tnOpt opt.Val[string]
+		if tn != "" {
+			tnOpt = opt.Some(tn)
+		}
 		return history.Op{
 			Worker: w,
 			Request: &history.Request{
-				Method: method,
 				Life:   life,
-				Tenant: tn,
-				Steps:  []history.Step{{SQL: sql}},
+				Tenant: tnOpt,
+				Body:   body,
 			},
 			Outcome: history.OK,
 			Invoked: invoked,
@@ -297,13 +304,8 @@ func TestCountTxScenesCountsBitmapScenes(t *testing.T) {
 	}
 	memProbe := func(w, life, invoked, ended int, outcome history.Outcome, reason, limit string) history.Op {
 		return history.Op{
-			Worker: w,
-			Request: &history.Request{
-				Method:         history.MethodQuery,
-				Life:           life,
-				BitmapMemProbe: true,
-				Steps:          []history.Step{{SQL: "SELECT w FROM bm WHERE cat = 0"}},
-			},
+			Worker:     w,
+			Request:    &history.Request{Life: life, Body: history.QueryRequest{BitmapMemProbe: true, Step: history.Step{SQL: "SELECT w FROM bm WHERE cat = 0"}}},
 			Outcome:    outcome,
 			Reason:     reason,
 			ErrorLimit: limit,

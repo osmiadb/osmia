@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/leakcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
@@ -43,12 +44,12 @@ func TestOpsJoinsTheEventsOfEachOperation(t *testing.T) {
 		t.Fatalf("RecordOf: %v", err)
 	}
 	h := []history.Event{
-		{Index: 0, Op: 0, Worker: 1, Type: history.TypeInvoke, Entry: entry},
-		{Index: 1, Op: 1, Worker: 2, Type: history.TypeInvoke, Request: &history.Request{Method: history.MethodTransaction, Steps: []history.Step{{SQL: "dropped"}}}},
-		{Index: 2, Op: 1, Worker: 2, Type: history.TypeStep, Step: &history.Step{SQL: "SELECT 1"}},
-		{Index: 3, Op: 0, Worker: 1, Type: string(history.OK), LSN: 7},
-		{Index: 4, Op: 1, Worker: 2, Type: string(history.Fail), Reason: "TX_CONFLICT", CommitSteps: 1, Finish: history.FinishCommit},
-		{Index: 5, Op: 2, Worker: 3, Type: history.TypeInvoke, Request: &history.Request{Method: history.MethodQuery}},
+		{Index: 0, Op: 0, Worker: 1, Kind: history.InvokeEntryEvent{Entry: *entry}},
+		{Index: 1, Op: 1, Worker: 2, Kind: history.InvokeRequestEvent{Request: history.Request{Body: history.TransactionRequest{Steps: []history.Step{{SQL: "dropped"}}}}}},
+		{Index: 2, Op: 1, Worker: 2, Kind: history.StepEvent{Step: history.Step{SQL: "SELECT 1"}}},
+		{Index: 3, Op: 0, Worker: 1, Kind: history.EndEntryEvent{Outcome: history.OK, LSN: opt.Some(logentry.LSN(7))}},
+		{Index: 4, Op: 1, Worker: 2, Kind: history.EndRequestEvent{Outcome: history.Fail, Reason: opt.Some("TX_CONFLICT"), CommitSteps: 1, Finish: opt.Some(history.FinishCommit)}},
+		{Index: 5, Op: 2, Worker: 3, Kind: history.InvokeRequestEvent{Request: history.Request{Body: history.QueryRequest{Step: history.Step{SQL: "SELECT 2"}}}}},
 	}
 	ops, err := history.Ops(h)
 	if err != nil {
@@ -60,8 +61,9 @@ func TestOpsJoinsTheEventsOfEachOperation(t *testing.T) {
 	if ops[0].Outcome != history.OK || ops[0].LSN != 7 || ops[0].Ended != 3 || len(ops[0].Entry.Mutations) != 1 {
 		t.Errorf("operation 0 = %+v, want an OK entry at LSN 7 that ended at event 3", ops[0])
 	}
-	if got := ops[1].Request; len(got.Steps) != 1 || got.Steps[0].SQL != "SELECT 1" || got.CommitSteps != 1 || ops[1].Finish != history.FinishCommit {
-		t.Errorf("the request of the Transaction = %+v, want only the statement of its step event and CommitSteps 1", got)
+	tx, ok := ops[1].Request.Transaction()
+	if !ok || len(tx.Steps) != 1 || tx.Steps[0].SQL != "SELECT 1" || tx.CommitSteps != 1 || ops[1].Finish != history.FinishCommit {
+		t.Errorf("the request of the Transaction = %+v, want only the statement of its step event and CommitSteps 1", ops[1].Request)
 	}
 	if ops[2].Outcome != history.Unknown || ops[2].Error != history.ErrNoEnd || ops[2].Ended != -1 {
 		t.Errorf("operation 2 = %+v, want the outcome Unknown of an operation without an end", ops[2])
@@ -69,20 +71,269 @@ func TestOpsJoinsTheEventsOfEachOperation(t *testing.T) {
 }
 
 func TestOpsRefusesAHistoryThatTheHarnessDoesNotRecord(t *testing.T) {
-	req := &history.Request{Method: history.MethodExecuteTx}
+	req := history.Request{Body: history.ExecuteTxRequest{}}
+	entry := history.EntryRecord{}
 	cases := map[string][]history.Event{
-		"out of order":       {{Index: 1, Type: history.TypeInvoke, Request: req}},
-		"second start":       {{Index: 0, Op: 1, Type: history.TypeInvoke, Request: req}},
-		"end without start":  {{Index: 0, Op: 0, Type: string(history.OK)}},
-		"two ends":           {{Index: 0, Type: history.TypeInvoke, Request: req}, {Index: 1, Type: string(history.OK)}, {Index: 2, Type: string(history.Fail)}},
-		"step of a batch":    {{Index: 0, Type: history.TypeInvoke, Request: req}, {Index: 1, Type: history.TypeStep, Step: &history.Step{}}},
-		"unknown type":       {{Index: 0, Type: history.TypeInvoke, Request: req}, {Index: 1, Type: "done"}},
-		"entry and request":  {{Index: 0, Type: history.TypeInvoke, Request: req, Entry: &history.EntryRecord{}}},
-		"two effect members": {{Index: 0, Type: history.TypeInvoke, Entry: &history.EntryRecord{Effects: []history.EffectRecord{{Put: &history.PutRecord{}, Delete: &history.DeleteRecord{}}}}}},
+		"out of order":         {{Index: 1, Kind: history.InvokeRequestEvent{Request: req}}},
+		"second start":         {{Index: 0, Op: 1, Kind: history.InvokeRequestEvent{Request: req}}},
+		"end without start":    {{Index: 0, Op: 0, Kind: history.EndRequestEvent{Outcome: history.OK}}},
+		"two ends":             {{Index: 0, Kind: history.InvokeRequestEvent{Request: req}}, {Index: 1, Kind: history.EndRequestEvent{Outcome: history.OK}}, {Index: 2, Kind: history.EndRequestEvent{Outcome: history.Fail}}},
+		"step of a batch":      {{Index: 0, Kind: history.InvokeRequestEvent{Request: req}}, {Index: 1, Kind: history.StepEvent{}}},
+		"end kind mismatch":    {{Index: 0, Kind: history.InvokeRequestEvent{Request: req}}, {Index: 1, Kind: history.EndEntryEvent{Outcome: history.OK}}},
+		"entry end on request": {{Index: 0, Kind: history.InvokeEntryEvent{Entry: entry}}, {Index: 1, Kind: history.EndRequestEvent{Outcome: history.OK}}},
+		"nil kind":             {{Index: 0}},
+		"nil request body":     {{Index: 0, Kind: history.InvokeRequestEvent{}}},
+		"invalid outcome":      {{Index: 0, Kind: history.InvokeRequestEvent{Request: req}}, {Index: 1, Kind: history.EndRequestEvent{Outcome: "done"}}},
+		"two effect members":   {{Index: 0, Kind: history.InvokeEntryEvent{Entry: history.EntryRecord{Effects: []history.EffectRecord{{Put: &history.PutRecord{}, Delete: &history.DeleteRecord{}}}}}}},
 	}
 	for name, h := range cases {
 		if _, err := history.Ops(h); err == nil {
 			t.Errorf("%s: Ops accepted the history", name)
+		}
+	}
+}
+
+func TestRequestJSONRoundTripAllVariants(t *testing.T) {
+	visAt := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
+	after := int64(500)
+	delay := int64(250)
+	cases := map[string]history.Request{
+		"execute_tx_minimal": {
+			EntryPoint: history.EntryGRPC,
+			Life:       0,
+			Body:       history.ExecuteTxRequest{},
+		},
+		"execute_tx_full": {
+			EntryPoint:        history.EntryHTTPJSON,
+			Life:              2,
+			Tenant:            opt.Some("h_org/acme"),
+			FenceToken:        opt.Some("tok-1"),
+			MinCatalogVersion: opt.Some("42"),
+			Planned:           true,
+			FailsWith:         opt.Some("TX_TOO_LARGE"),
+			Body: history.ExecuteTxRequest{
+				Key:           opt.Some("k-1"),
+				TTLSeconds:    opt.Some(int64(3600)),
+				KeyReuseProbe: true,
+				ReadOnly:      true,
+				DryRun:        true,
+				RedriveProbe:  true,
+				Steps:         []history.Step{{SQL: "INSERT INTO t VALUES ($p1)", Params: []history.Value{history.Int64Value(1)}}},
+				Emits:         []history.Emit{{Stream: "ev", Type: "t", OrderingKey: "o", Headers: map[string]string{"h": "v"}, Payload: []byte("p"), VisibleAt: &visAt, VisibleAfter: &after, Name: "n", IgnoreConflict: true}},
+				Settlements:   []history.Settlement{{Receipt: "r", Action: history.SettleNak, Target: "c", DelayMicros: &delay, Tenant: "acme"}},
+			},
+		},
+		"execute_tx_some_zero_optionals": {
+			EntryPoint:        history.EntryGRPC,
+			Tenant:            opt.Some(""),
+			FenceToken:        opt.Some(""),
+			MinCatalogVersion: opt.Some(""),
+			FailsWith:         opt.Some(""),
+			Body: history.ExecuteTxRequest{
+				Key:        opt.Some(""),
+				TTLSeconds: opt.Some(int64(0)),
+			},
+		},
+		"query_minimal": {
+			EntryPoint: history.EntryGRPC,
+			Life:       1,
+			Body: history.QueryRequest{
+				Step: history.Step{SQL: "SELECT 1"},
+			},
+		},
+		"query_full": {
+			EntryPoint:        history.EntryHTTPJSON,
+			Life:              3,
+			Tenant:            opt.Some("tenant-0"),
+			FenceToken:        opt.Some("tok-q"),
+			MinCatalogVersion: opt.Some("9"),
+			Planned:           true,
+			FailsWith:         opt.Some("INVALID_VALUE"),
+			Body: history.QueryRequest{
+				Step:           history.Step{SQL: "SELECT * FROM t", PageSize: 2, PageToken: "pt", PageDir: history.PageForward},
+				PageChain:      opt.Some(0),
+				PageProbe:      true,
+				BitmapMemProbe: true,
+			},
+		},
+		"transaction_minimal": {
+			EntryPoint: history.EntryGRPC,
+			Life:       0,
+			Body:       history.TransactionRequest{},
+		},
+		"transaction_full": {
+			EntryPoint:        history.EntryGRPC,
+			Life:              4,
+			Tenant:            opt.Some("tenant-1"),
+			FenceToken:        opt.Some("tok-tx"),
+			MinCatalogVersion: opt.Some("7"),
+			Planned:           true,
+			FailsWith:         opt.Some("TX_CONFLICT"),
+			Body: history.TransactionRequest{
+				Key:           opt.Some("k-tx"),
+				TTLSeconds:    opt.Some(int64(60)),
+				Fingerprint:   opt.Some("fp-1"),
+				KeyReuseProbe: true,
+				ReadOnly:      true,
+				FenceRace:     opt.Some("replace"),
+				Forced:        opt.Some("optional_active"),
+				Straddle:      opt.Some("disjoint_write"),
+				CommitSteps:   1,
+				Steps:         []history.Step{{SQL: "SELECT 1"}, {SQL: "INSERT INTO marker VALUES (1)"}},
+			},
+		},
+	}
+	for name, want := range cases {
+		t.Run(name, func(t *testing.T) {
+			b, err := json.Marshal(want)
+			if err != nil {
+				t.Fatalf("Marshal: %v", err)
+			}
+			var got history.Request
+			if err := json.Unmarshal(b, &got); err != nil {
+				t.Fatalf("Unmarshal(%s): %v", b, err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("round-trip mismatch\ngot:  %+v\nwant: %+v\njson: %s", got, want, b)
+			}
+		})
+	}
+}
+
+func TestRequestJSONRejectsInvalidPayloads(t *testing.T) {
+	if _, err := json.Marshal(history.Request{EntryPoint: history.EntryGRPC}); err == nil {
+		t.Error("Marshal accepted Request with nil Body")
+	}
+	cases := map[string]string{
+		"missing method":         `{"entry_point":"grpc","life":0}`,
+		"unknown method":         `{"method":"Nope","entry_point":"grpc","life":0}`,
+		"unknown field":          `{"method":"Query","entry_point":"grpc","life":0,"step":{"sql":"SELECT 1"},"surprise":1}`,
+		"query with dry_run":     `{"method":"Query","entry_point":"grpc","life":0,"step":{"sql":"SELECT 1"},"dry_run":true}`,
+		"query with steps array": `{"method":"Query","entry_point":"grpc","life":0,"steps":[{"sql":"SELECT 1"}]}`,
+		"exec with page_chain":   `{"method":"ExecuteTx","entry_point":"grpc","life":0,"page_chain":1}`,
+		"tx with dry_run":        `{"method":"Transaction","entry_point":"grpc","life":0,"dry_run":true}`,
+		"tx with emits":          `{"method":"Transaction","entry_point":"grpc","life":0,"emits":[]}`,
+	}
+	for name, raw := range cases {
+		var r history.Request
+		if err := json.Unmarshal([]byte(raw), &r); err == nil {
+			t.Errorf("%s: Unmarshal accepted %s", name, raw)
+		}
+	}
+}
+
+func TestEventJSONRoundTripAllVariants(t *testing.T) {
+	entry, err := history.RecordOf(logentry.Entry{LeaderTime: at(10), Mutations: []logentry.Mutation{put("k", "v")}})
+	if err != nil {
+		t.Fatalf("RecordOf: %v", err)
+	}
+	cases := map[string]history.Event{
+		"invoke_entry": {
+			Index: 0, Op: 0, Worker: 1,
+			Kind: history.InvokeEntryEvent{Entry: *entry},
+		},
+		"invoke_request_execute": {
+			Index: 1, Op: 1, Worker: 2,
+			Kind: history.InvokeRequestEvent{Request: history.Request{EntryPoint: history.EntryGRPC, Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "SELECT 1"}}}}},
+		},
+		"invoke_request_query": {
+			Index: 2, Op: 2, Worker: 2,
+			Kind: history.InvokeRequestEvent{Request: history.Request{EntryPoint: history.EntryHTTPJSON, Body: history.QueryRequest{Step: history.Step{SQL: "SELECT 2"}}}},
+		},
+		"invoke_request_tx": {
+			Index: 3, Op: 3, Worker: 3,
+			Kind: history.InvokeRequestEvent{Request: history.Request{EntryPoint: history.EntryGRPC, Body: history.TransactionRequest{Straddle: opt.Some("read_only")}}},
+		},
+		"step": {
+			Index: 4, Op: 3, Worker: 3,
+			Kind: history.StepEvent{Step: history.Step{SQL: "SELECT 3", Params: []history.Value{history.Int64Value(3)}}},
+		},
+		"end_entry_ok": {
+			Index: 5, Op: 0, Worker: 1,
+			Kind: history.EndEntryEvent{Outcome: history.OK, LSN: opt.Some(logentry.LSN(9))},
+		},
+		"end_entry_fail_minimal": {
+			Index: 6, Op: 0, Worker: 1,
+			Kind: history.EndEntryEvent{Outcome: history.Fail},
+		},
+		"end_entry_unknown_with_zero_lsn": {
+			Index: 7, Op: 0, Worker: 1,
+			Kind: history.EndEntryEvent{Outcome: history.Unknown, LSN: opt.Some(logentry.LSN(0)), Error: opt.Some("timeout")},
+		},
+		"end_request_ok": {
+			Index: 8, Op: 1, Worker: 2,
+			Kind: history.EndRequestEvent{
+				Outcome: history.OK,
+				Response: opt.Some(history.Response{
+					Results:        []history.StepResult{{Count: 1, Rows: [][]history.Value{{history.Int64Value(1)}}}},
+					Replayed:       true,
+					CatalogVersion: "5",
+					Emits:          []history.EmitResult{{EventID: "id-1", Seq: 2, Receipt: "rcpt"}},
+				}),
+				Finish:      opt.Some(history.FinishCommit),
+				Cut:         true,
+				CommitSteps: 1,
+			},
+		},
+		"end_request_fail": {
+			Index: 9, Op: 2, Worker: 2,
+			Kind: history.EndRequestEvent{
+				Outcome:    history.Fail,
+				Code:       opt.Some("resource_exhausted"),
+				Reason:     opt.Some("TX_TOO_LARGE"),
+				ErrorLimit: opt.Some("writes"),
+				Error:      opt.Some("too many writes"),
+			},
+		},
+		"end_request_unknown": {
+			Index: 10, Op: 3, Worker: 3,
+			Kind: history.EndRequestEvent{Outcome: history.Unknown, Cut: true, Error: opt.Some("cut")},
+		},
+	}
+	for name, want := range cases {
+		t.Run(name, func(t *testing.T) {
+			b, err := json.Marshal(want)
+			if err != nil {
+				t.Fatalf("Marshal: %v", err)
+			}
+			var got history.Event
+			if err := json.Unmarshal(b, &got); err != nil {
+				t.Fatalf("Unmarshal(%s): %v", b, err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("round-trip mismatch\ngot:  %+v\nwant: %+v\njson: %s", got, want, b)
+			}
+		})
+	}
+}
+
+func TestEventJSONRejectsInvalidPayloads(t *testing.T) {
+	if _, err := json.Marshal(history.Event{Index: 0}); err == nil {
+		t.Error("Marshal accepted Event with nil Kind")
+	}
+	if _, err := json.Marshal(history.Event{Index: 0, Kind: history.EndEntryEvent{Outcome: "bad"}}); err == nil {
+		t.Error("Marshal accepted EndEntryEvent with invalid outcome")
+	}
+	if _, err := json.Marshal(history.Event{Index: 0, Kind: history.EndRequestEvent{Outcome: "bad"}}); err == nil {
+		t.Error("Marshal accepted EndRequestEvent with invalid outcome")
+	}
+	cases := map[string]string{
+		"unknown type":          `{"index":0,"type":"done"}`,
+		"invoke empty":          `{"index":0,"type":"invoke"}`,
+		"invoke both":           `{"index":0,"type":"invoke","entry":{"leader_time":"2026-01-01T00:00:00Z","effects":[]},"request":{"method":"Query","entry_point":"grpc","life":0,"step":{"sql":"SELECT 1"}}}`,
+		"invoke extra field":    `{"index":0,"type":"invoke","request":{"method":"Query","entry_point":"grpc","life":0,"step":{"sql":"SELECT 1"}},"lsn":1}`,
+		"step missing step":     `{"index":0,"type":"step"}`,
+		"step extra field":      `{"index":0,"type":"step","step":{"sql":"SELECT 1"},"cut":true}`,
+		"end missing kind":      `{"index":0,"type":"ok"}`,
+		"end unknown kind":      `{"index":0,"type":"ok","end":"other"}`,
+		"end entry with cut":    `{"index":0,"type":"ok","end":"entry","cut":true}`,
+		"end request with lsn":  `{"index":0,"type":"ok","end":"request","lsn":3}`,
+		"end unknown extra key": `{"index":0,"type":"fail","end":"entry","surprise":1}`,
+	}
+	for name, raw := range cases {
+		var ev history.Event
+		if err := json.Unmarshal([]byte(raw), &ev); err == nil {
+			t.Errorf("%s: Unmarshal accepted %s", name, raw)
 		}
 	}
 }
@@ -112,13 +363,13 @@ func TestEntryRecordKeepsEachMutation(t *testing.T) {
 
 func TestHistoryKeepsEveryEventInItsFile(t *testing.T) {
 	h := []history.Event{
-		{Index: 0, Type: history.TypeInvoke, Request: &history.Request{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "INSERT", Params: []history.Value{history.Int64Value(1), history.OmittedValue()}}}}},
-		{Index: 1, Type: string(history.OK), Response: &history.Response{Results: []history.StepResult{{
+		{Index: 0, Kind: history.InvokeRequestEvent{Request: history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "INSERT", Params: []history.Value{history.Int64Value(1), history.OmittedValue()}}}}}}},
+		{Index: 1, Kind: history.EndRequestEvent{Outcome: history.OK, Response: opt.Some(history.Response{Results: []history.StepResult{{
 			Count:              1,
 			Rows:               [][]history.Value{{history.StructValue(history.StringValue("x"), history.NullValue())}},
 			RowErrors:          []history.RowError{{RowIndex: 1, Reason: "UNIQUE_VIOLATION"}},
 			ReturnedRowIndices: []uint32{0},
-		}}}},
+		}}})}},
 	}
 	var b bytes.Buffer
 	if err := history.WriteHistory(&b, h); err != nil {

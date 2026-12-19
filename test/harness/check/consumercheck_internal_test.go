@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -401,7 +402,7 @@ func TestTheChecksOfTheConsumersReportADLQOverItsMaxSize(t *testing.T) {
 }
 
 func TestTheChecksOfTheConsumersReportAPurgeThatKeepsTheStateOfItsTenant(t *testing.T) {
-	purge := history.Op{ID: 0, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "a", Steps: []history.Step{{SQL: "PURGE TENANT"}}}, Outcome: history.OK}
+	purge := history.Op{ID: 0, Request: &history.Request{Tenant: opt.Some("a"), Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "PURGE TENANT"}}}}, Outcome: history.OK}
 	h := newConsumerHistory(t, purge)
 	h.entry(-1, h.pending("a", 1, ""))
 	h.entry(0)
@@ -450,7 +451,7 @@ func purgeWrites(t *testing.T, id uint64, tn keyspace.Tenant, waits int) []logen
 // key of the tenant in the range of the tenant.
 func purgeOfConsumers(t *testing.T, idList []uint64, waits []int) *consumerHistory {
 	t.Helper()
-	purge := history.Op{ID: 0, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "a", Steps: []history.Step{{SQL: "PURGE TENANT"}}}, Outcome: history.OK}
+	purge := history.Op{ID: 0, Request: &history.Request{Tenant: opt.Some("a"), Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "PURGE TENANT"}}}}, Outcome: history.OK}
 	h := newConsumerHistory(t, purge)
 	tn := tenantOfTest("a")
 	var before, muts []logentry.Mutation
@@ -519,11 +520,11 @@ func TestTheScenesOfTheConsumersCountTheRecordOfTheConsumers(t *testing.T) {
 func TestTheChecksOfTheConsumersReportAnEffectThatAppearsTwice(t *testing.T) {
 	h := newConsumerHistory(t)
 	const table catalog.ObjectID = 90
-	h.c.model.names[CwTable] = table
+	h.c.model.names[workload.CwTable] = table
 	h.c.model.rows[table] = map[string]storedRow{
-		"r1": {values: []history.Value{history.StringValue(EffectKey("c_test", "e1", 1))}},
-		"r2": {values: []history.Value{history.StringValue(EffectKey("c_test", "e1", 2))}},
-		"r3": {values: []history.Value{history.StringValue(EffectKey("c_test", "e2", 1))}},
+		"r1": {values: []history.Value{history.StringValue(workload.EffectKey("c_test", "e1", 1))}},
+		"r2": {values: []history.Value{history.StringValue(workload.EffectKey("c_test", "e1", 2))}},
+		"r3": {values: []history.Value{history.StringValue(workload.EffectKey("c_test", "e2", 1))}},
 	}
 	expectOnly(t, h.violations(), "EV-3", "hold 2 rows of the event with the event ID e1")
 }
@@ -717,7 +718,7 @@ func TestTheChecksOfTheConsumersReportADeliveryAfterTheDLQDeletedTheEvent(t *tes
 
 // After a PURGE TENANT, no event of the tenant from before it comes back.
 func TestTheChecksOfTheConsumersReportAnEventOfAPurgedTenantDeliveredAfterThePurge(t *testing.T) {
-	purge := history.Op{ID: 0, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "a", Steps: []history.Step{{SQL: "PURGE TENANT"}}}, Outcome: history.OK}
+	purge := history.Op{ID: 0, Request: &history.Request{Tenant: opt.Some("a"), Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "PURGE TENANT"}}}}, Outcome: history.OK}
 	h := newConsumerHistory(t, purge)
 	h.entry(-1, h.pending("a", 1, ""))
 	span, err := consumerkey.ConsumerTenantStateSpan(testConsumer, tenantOfTest("a"))
@@ -838,7 +839,7 @@ func TestFairOrders(t *testing.T) {
 func TestTheChecksOfTheConsumersReportAnEventThatAReadOfTheDLQReturnsTwice(t *testing.T) {
 	id := EventIDText(consumerEventID(1))
 	read := history.Op{
-		ID: 0, Request: &history.Request{Method: history.MethodQuery, Life: 1, Steps: []history.Step{{SQL: "SELECT * FROM dead_letters(c_test)"}}}, Outcome: history.OK, Ended: 2,
+		ID: 0, Request: &history.Request{Life: 1, Body: history.QueryRequest{Step: history.Step{SQL: "SELECT * FROM dead_letters(c_test)"}}}, Outcome: history.OK, Ended: 2,
 		Response: &history.Response{Results: []history.StepResult{{Columns: []history.Column{{Name: "_event_id"}}, Rows: [][]history.Value{{{UUID: &id}}, {{UUID: &id}}}}}},
 	}
 	h := newConsumerHistory(t, read)
@@ -852,7 +853,7 @@ func TestTheChecksOfTheConsumersReportAnEventThatAReadOfTheDLQReturnsTwice(t *te
 // batch of its life, before its deadline: not for one whose ack_wait passed,
 // nor for one that ended.
 func TestTheScenesOfTheConsumersCountAKillWhileADeliveryIsInProcess(t *testing.T) {
-	batch := history.Op{ID: 0, Request: &history.Request{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "SELECT 1"}}}, Outcome: history.OK}
+	batch := history.Op{ID: 0, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "SELECT 1"}}}}, Outcome: history.OK}
 	h := newConsumerHistory(t, batch)
 	h.c.consumers.defs[testConsumer].MaxInflightPerTenant = opt.Some[uint64](3)
 	h.entry(-1, h.pending("a", 1, ""), h.pending("a", 2, ""), h.pending("a", 3, ""))
@@ -868,7 +869,7 @@ func TestTheScenesOfTheConsumersCountAKillWhileADeliveryIsInProcess(t *testing.T
 	h.delivered("a", 1, "", 1, 11)
 	h.delivered("a", 2, "", 1, 12)
 	h.delivered("a", 3, "", 1, 13)
-	if n := CountLifeConsumerScenes(h.c, LifeEnds{Killed: []int{0}})[SceneKillAfterDelivery]; n != 1 {
+	if n := CountLifeConsumerScenes(h.c, workload.LifeEnds{Killed: []int{0}})[SceneKillAfterDelivery]; n != 1 {
 		t.Errorf("the kill has %d scenes of %s, want 1", n, SceneKillAfterDelivery)
 	}
 }
@@ -880,8 +881,12 @@ func TestTheScenesOfTheConsumersCountAKillWhileADeliveryIsInProcess(t *testing.T
 // dlqOp returns operation id: a committed batch of the tenant tn with the
 // statement sql, whose result counts count.
 func dlqOp(id int, tn, sql string, count uint64) history.Op {
+	var tnOpt opt.Val[string]
+	if tn != "" {
+		tnOpt = opt.Some(tn)
+	}
 	return history.Op{
-		ID: id, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: tn, Steps: []history.Step{{SQL: sql}}}, Outcome: history.OK,
+		ID: id, Request: &history.Request{Tenant: tnOpt, Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: sql}}}}, Outcome: history.OK,
 		Response: &history.Response{Results: []history.StepResult{{Count: count}}},
 	}
 }
@@ -1006,12 +1011,12 @@ func keyRedriveRules(t *testing.T, count uint64) *consumerHistory {
 	t.Helper()
 	redrive := func(id int, count uint64) history.Op {
 		return history.Op{
-			ID: id, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "a", Key: "k", Steps: []history.Step{{SQL: "REDRIVE FROM dead_letters(c_test)"}, MarkerStepIn("a", 1)}},
+			ID: id, Request: &history.Request{Tenant: opt.Some("a"), Body: history.ExecuteTxRequest{Key: opt.Some("k"), Steps: []history.Step{{SQL: "REDRIVE FROM dead_letters(c_test)"}, workload.MarkerStepIn("a", 1)}}},
 			Outcome: history.OK, Invoked: 2 * id, Ended: 2*id + 1, Response: &history.Response{Results: []history.StepResult{{Count: count}, {Count: 1}}},
 		}
 	}
 	purge := history.Op{
-		ID: 1, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "a", Steps: []history.Step{{SQL: "PURGE TENANT"}, MarkerStepIn("a", 2)}},
+		ID: 1, Request: &history.Request{Tenant: opt.Some("a"), Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "PURGE TENANT"}, workload.MarkerStepIn("a", 2)}}},
 		Outcome: history.OK, Invoked: 2, Ended: 3, Response: &history.Response{Results: []history.StepResult{{Count: 0}, {Count: 1}}},
 	}
 	h := newConsumerHistory(t, redrive(0, 0), purge, redrive(2, count))
@@ -1355,7 +1360,10 @@ func TestTheScenesOfTheConsumersCountARedriveWhileDelivering(t *testing.T) {
 // moved events, and then none.
 func TestTheScenesOfTheConsumersCountTheRedrivesWithALimitAfterAProbe(t *testing.T) {
 	probe := dlqOp(0, "a", "REDRIVE FROM dead_letters(c_test)", 0)
-	probe.Request.RedriveProbe, probe.Outcome, probe.Reason, probe.ErrorLimit, probe.Response = true, history.Fail, "TX_TOO_LARGE", "writes", nil
+	ex, _ := probe.Request.ExecuteTx()
+	ex.RedriveProbe = true
+	probe.Request.Body = ex
+	probe.Outcome, probe.Reason, probe.ErrorLimit, probe.Response = history.Fail, "TX_TOO_LARGE", "writes", nil
 	for _, tc := range []struct {
 		counts []uint64
 		want   uint64
@@ -1647,9 +1655,9 @@ func TestTheChecksOfTheConsumersReportAnEventOfTheDLQOfAnotherConsumer(t *testin
 // that its statement gives.
 func TestTheChecksOfTheConsumersFollowAnInsertIntoTheDLQ(t *testing.T) {
 	for _, reason := range []consumerkey.DeadLetterReason{consumerkey.DeadLetterTerm, consumerkey.DeadLetterMaxDeliver} {
-		op := history.Op{ID: 0, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "a", Steps: []history.Step{
+		op := history.Op{ID: 0, Request: &history.Request{Tenant: opt.Some("a"), Body: history.ExecuteTxRequest{Steps: []history.Step{
 			{SQL: "INSERT INTO dead_letters(c_test) (type, payload) VALUES ($p1, $p2)", Params: []history.Value{history.StringValue("t"), history.BytesValue([]byte("e1.0;"))}},
-		}}, Outcome: history.OK}
+		}}}, Outcome: history.OK}
 		h := newConsumerHistory(t, op)
 		g, err := types.NullableOf(types.Of(types.String))
 		if err != nil {
@@ -1662,8 +1670,8 @@ func TestTheChecksOfTheConsumersFollowAnInsertIntoTheDLQ(t *testing.T) {
 				},
 			},
 		})
-		ConsumerSpecs = append(ConsumerSpecs, ConsumerSpec{Name: "c_test", Stream: "ev_test"})
-		t.Cleanup(func() { ConsumerSpecs = ConsumerSpecs[:len(ConsumerSpecs)-1] })
+		workload.ConsumerSpecs = append(workload.ConsumerSpecs, workload.ConsumerSpec{Name: "c_test", Stream: "ev_test"})
+		t.Cleanup(func() { workload.ConsumerSpecs = workload.ConsumerSpecs[:len(workload.ConsumerSpecs)-1] })
 		h.streamEvent("a", 1, "")
 		h.c.streams.byID[consumerEventID(1)].lsn = 1
 		h.entry(0, h.dlq("a", 1, 100, reason))
@@ -1762,14 +1770,14 @@ func TestTheChecksOfTheConsumersReportAProbeOfTheLimitsThatDiffers(t *testing.T)
 		t.Run(tc.name, func(t *testing.T) {
 			h := newConsumerHistory(t)
 			p := tc.got
-			p.Step, p.Want, p.WantType, p.WantName = ProbeQueueFull, "BUFFER_FULL", "QUEUE", "public.ev_qcap"
+			p.Step, p.Want, p.WantType, p.WantName = workload.ProbeQueueFull, "BUFFER_FULL", "QUEUE", "public.ev_qcap"
 			h.c.consumes = append(h.c.consumes, history.ConsumeRecord{Kind: history.ConsumeProbe, Probe: &p})
 			vs := h.violations()
 			if tc.want == "" {
 				if len(vs) > 0 {
 					t.Errorf("the checks report %v for a probe that the server answered as it says", vs)
 				}
-				if n := h.c.consumers.scenes[ProbeQueueFull]; n != 1 {
+				if n := h.c.consumers.scenes[workload.ProbeQueueFull]; n != 1 {
 					t.Errorf("the probe counts %d scenes, want 1", n)
 				}
 				return
@@ -1821,11 +1829,11 @@ func TestTheChecksOfTheConsumersReportAnExtendOfAScheduledEventThatFails(t *test
 		record *history.ProbeRecord
 		want   string
 	}{
-		{"scheduled", ExtendProbeRecord(ProbeExtendScheduled, history.OK, ""), ""},
-		{"scheduled invalid", ExtendProbeRecord(ProbeExtendScheduled, history.OK, invalid), "fails with RECEIPT_INVALID, and the step succeeds"},
-		{"scheduled invalid record", &history.ProbeRecord{Step: ProbeExtendScheduled, Outcome: history.OK, Reason: invalid}, "fails with RECEIPT_INVALID, and the step succeeds"},
-		{"visible at", ExtendProbeRecord(ProbeExtendVisibleAt, history.OK, invalid), ""},
-		{"visible at extended", ExtendProbeRecord(ProbeExtendVisibleAt, history.OK, ""), "and the step fails with RECEIPT_INVALID"},
+		{"scheduled", workload.ExtendProbeRecord(workload.ProbeExtendScheduled, history.OK, ""), ""},
+		{"scheduled invalid", workload.ExtendProbeRecord(workload.ProbeExtendScheduled, history.OK, invalid), "fails with RECEIPT_INVALID, and the step succeeds"},
+		{"scheduled invalid record", &history.ProbeRecord{Step: workload.ProbeExtendScheduled, Outcome: history.OK, Reason: invalid}, "fails with RECEIPT_INVALID, and the step succeeds"},
+		{"visible at", workload.ExtendProbeRecord(workload.ProbeExtendVisibleAt, history.OK, invalid), ""},
+		{"visible at extended", workload.ExtendProbeRecord(workload.ProbeExtendVisibleAt, history.OK, ""), "and the step fails with RECEIPT_INVALID"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newConsumerHistory(t)
@@ -1856,17 +1864,17 @@ func TestTheChecksOfTheConsumersTakeAProbeOfTheLimitsThatAFaultEnds(t *testing.T
 	var cases []probeCase
 	for _, r := range append(transient, reasons.TxConflict.Reason()) {
 		cases = append(cases,
-			probeCase{"step " + r, StepProbeRecord(ProbeQueueReclaimAck, history.Event{Type: string(history.Fail), Reason: r}), ""},
-			probeCase{"fail " + r, &history.ProbeRecord{Step: ProbeQueueTenantQuota, Want: quota, WantType: "QUEUE", WantName: "public.ev_qcap", Outcome: ProbeOutcome(history.Fail, r, true), Reason: r}, ""},
+			probeCase{"step " + r, workload.StepProbeRecord(workload.ProbeQueueReclaimAck, history.EndRequestEvent{Outcome: history.Fail, Reason: opt.Some(r)}), ""},
+			probeCase{"fail " + r, &history.ProbeRecord{Step: workload.ProbeQueueTenantQuota, Want: quota, WantType: "QUEUE", WantName: "public.ev_qcap", Outcome: workload.ProbeOutcome(history.Fail, r, true), Reason: r}, ""},
 		)
 	}
 	for _, r := range transient {
-		cases = append(cases, probeCase{"extend " + r, ExtendProbeRecord(ProbeExtendScheduled, history.Fail, r), ""})
+		cases = append(cases, probeCase{"extend " + r, workload.ExtendProbeRecord(workload.ProbeExtendScheduled, history.Fail, r), ""})
 	}
 	cases = append(cases,
-		probeCase{"step other", StepProbeRecord(ProbeQueueReclaimAck, history.Event{Type: string(history.Fail), Reason: quota}), "fails with TENANT_QUOTA_EXCEEDED, and the step succeeds"},
-		probeCase{"fail other", &history.ProbeRecord{Step: ProbeQueueTenantQuota, Want: quota, WantType: "QUEUE", WantName: "public.ev_qcap", Outcome: ProbeOutcome(history.Fail, reasons.BufferFull.Reason(), true), Reason: reasons.BufferFull.Reason()}, "fails with BUFFER_FULL"},
-		probeCase{"extend conflict", ExtendProbeRecord(ProbeExtendScheduled, history.Fail, reasons.TxConflict.Reason()), "fails with TX_CONFLICT, and the step succeeds"},
+		probeCase{"step other", workload.StepProbeRecord(workload.ProbeQueueReclaimAck, history.EndRequestEvent{Outcome: history.Fail, Reason: opt.Some(quota)}), "fails with TENANT_QUOTA_EXCEEDED, and the step succeeds"},
+		probeCase{"fail other", &history.ProbeRecord{Step: workload.ProbeQueueTenantQuota, Want: quota, WantType: "QUEUE", WantName: "public.ev_qcap", Outcome: workload.ProbeOutcome(history.Fail, reasons.BufferFull.Reason(), true), Reason: reasons.BufferFull.Reason()}, "fails with BUFFER_FULL"},
+		probeCase{"extend conflict", workload.ExtendProbeRecord(workload.ProbeExtendScheduled, history.Fail, reasons.TxConflict.Reason()), "fails with TX_CONFLICT, and the step succeeds"},
 	)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1880,7 +1888,7 @@ func TestTheChecksOfTheConsumersTakeAProbeOfTheLimitsThatAFaultEnds(t *testing.T
 				return
 			}
 			invariant := "EV-9"
-			if tc.record.Step == ProbeExtendScheduled {
+			if tc.record.Step == workload.ProbeExtendScheduled {
 				invariant = "EV-5"
 			}
 			expectOnly(t, vs, invariant, tc.want)
@@ -1929,11 +1937,11 @@ func TestTheChecksOfTheQueuesReportAScheduledEventOverTheLimits(t *testing.T) {
 // Stream ev_test.
 func insertOp(t *testing.T, id, n int) history.Op {
 	t.Helper()
-	ConsumerSpecs = append(ConsumerSpecs, ConsumerSpec{Name: "c_test", Stream: "ev_test"})
-	t.Cleanup(func() { ConsumerSpecs = ConsumerSpecs[:len(ConsumerSpecs)-1] })
-	return history.Op{ID: id, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "a", Steps: []history.Step{
+	workload.ConsumerSpecs = append(workload.ConsumerSpecs, workload.ConsumerSpec{Name: "c_test", Stream: "ev_test"})
+	t.Cleanup(func() { workload.ConsumerSpecs = workload.ConsumerSpecs[:len(workload.ConsumerSpecs)-1] })
+	return history.Op{ID: id, Request: &history.Request{Tenant: opt.Some("a"), Body: history.ExecuteTxRequest{Steps: []history.Step{
 		{SQL: "INSERT INTO dead_letters(c_test) (type, payload) VALUES ($p1, $p2)", Params: []history.Value{history.StringValue("t"), history.BytesValue(fmt.Appendf(nil, "e%d.0;", n))}},
-	}}, Outcome: history.OK}
+	}}}, Outcome: history.OK}
 }
 
 // withTestStream gives the checks the Stream ev_test of c_test, with the
@@ -2210,7 +2218,7 @@ func TestTheChecksOfTheConsumersReportASiblingOfAnInsertIntoTheDLQInItsEntry(t *
 // redrive_count keeps it, and a REDRIVE counts one more.
 func TestTheChecksOfTheConsumersFollowTheRedriveCountOfAnInsertIntoTheDLQ(t *testing.T) {
 	op := insertOp(t, 0, 1)
-	op.Request.Steps[0] = history.Step{SQL: "INSERT INTO dead_letters(c_test) (type, payload, _redrive_count) VALUES ($p1, $p2, $p3)", Params: append(op.Request.Steps[0].Params, history.Uint64Value(2))}
+	op.Request.Steps()[0] = history.Step{SQL: "INSERT INTO dead_letters(c_test) (type, payload, _redrive_count) VALUES ($p1, $p2, $p3)", Params: append(op.Request.Steps()[0].Params, history.Uint64Value(2))}
 	h := newConsumerHistory(t, op, dlqOp(1, "a", "REDRIVE FROM dead_letters(c_test)", 1))
 	h.withTestStream()
 	dlq := h.dlq("a", 1, 100, consumerkey.DeadLetterTerm)
@@ -2257,7 +2265,7 @@ func (h *pauseHistory) record(rc history.ConsumeRecord) {
 func (h *pauseHistory) control(action string, o history.Outcome, changed bool) {
 	h.events++
 	h.record(history.ConsumeRecord{Kind: history.ConsumeControl, Consumer: "c_test", Control: &history.ControlRecord{
-		Action: action, Kind: KindConsumer, Invoked: h.events, Before: len(h.c.consumes), Outcome: o, Changed: changed,
+		Action: action, Kind: workload.KindConsumer, Invoked: h.events, Before: len(h.c.consumes), Outcome: o, Changed: changed,
 	}})
 }
 
@@ -2280,7 +2288,7 @@ func (h *pauseHistory) ended(worker, conn int, oneTenant string) {
 func (h *pauseHistory) op(life int, steps []history.Step, results ...history.StepResult) int {
 	h.t.Helper()
 	i := len(h.c.ops)
-	h.addOp(history.Op{ID: i, Request: &history.Request{Method: history.MethodExecuteTx, Life: life, Tenant: "a", Steps: steps}, Outcome: history.OK, Response: &history.Response{Results: results}, Invoked: h.events + 1, Ended: h.events + 2})
+	h.addOp(history.Op{ID: i, Request: &history.Request{Life: life, Tenant: opt.Some("a"), Body: history.ExecuteTxRequest{Steps: steps}}, Outcome: history.OK, Response: &history.Response{Results: results}, Invoked: h.events + 1, Ended: h.events + 2})
 	h.events += 2
 	return i
 }
@@ -2299,7 +2307,7 @@ func (h *pauseHistory) emitted(n byte) {
 // returned state and pausedAt.
 func (h *pauseHistory) read(life int, state string, pausedAt history.Value) {
 	h.t.Helper()
-	h.op(life, []history.Step{{SQL: PauseStatsSQL(KindConsumer, "c_test")}}, history.StepResult{Rows: [][]history.Value{{history.StringValue(state), pausedAt}}})
+	h.op(life, []history.Step{{SQL: workload.PauseStatsSQL(workload.KindConsumer, "c_test")}}, history.StepResult{Rows: [][]history.Value{{history.StringValue(state), pausedAt}}})
 }
 
 // pauseViolations returns the violations of the checks of the pauses.
@@ -2319,18 +2327,18 @@ func keepPauseRules(t *testing.T) *pauseHistory {
 	paused := history.TimestampValue(1_800_000_000, 0)
 	h.read(0, stateActive, history.NullValue())
 	h.delivered(1, 0, "", 1, 11, 1)
-	h.control(ActionPause, history.OK, true)
+	h.control(workload.ActionPause, history.OK, true)
 	h.read(0, StatePaused, paused)
 	h.emitted(20)
-	for n := range byte(ConsumerWindow + 1) {
+	for n := range byte(workload.ConsumerWindow + 1) {
 		h.delivered(1, 0, "", 2+n, 12, 1)
 	}
-	for n := range byte(ConsumerWindow - 1) {
+	for n := range byte(workload.ConsumerWindow - 1) {
 		h.delivered(2, 0, "", 7+n, 13, 1)
 	}
-	h.control(ActionPause, history.OK, false)
+	h.control(workload.ActionPause, history.OK, false)
 	h.read(0, StatePaused, paused)
-	h.control(ActionResume, history.OK, true)
+	h.control(workload.ActionResume, history.OK, true)
 	h.read(0, stateActive, history.NullValue())
 	h.delivered(2, 0, "", 20, 14, 1)
 	h.delivered(1, 0, "", 1, 15, 2)
@@ -2359,10 +2367,10 @@ func TestTheChecksOfThePausesLeaveTheControlsOfTheOutboxOut(t *testing.T) {
 		action  string
 		count   uint64
 		changed bool
-	}{{ActionPause, 0, true}, {ActionPause, 0, true}, {"DROP", 2, true}, {ActionResume, 0, false}} {
+	}{{workload.ActionPause, 0, true}, {workload.ActionPause, 0, true}, {"DROP", 2, true}, {workload.ActionResume, 0, false}} {
 		h.events++
 		h.record(history.ConsumeRecord{Kind: history.ConsumeControl, Control: &history.ControlRecord{
-			Action: c.action, Kind: KindOutbox, Invoked: h.events, Before: len(h.c.consumes), Outcome: history.OK, Count: c.count, Changed: c.changed,
+			Action: c.action, Kind: workload.KindOutbox, Invoked: h.events, Before: len(h.c.consumes), Outcome: history.OK, Count: c.count, Changed: c.changed,
 		}})
 	}
 	if vs := h.pauseViolations(); len(vs) > 0 {
@@ -2373,8 +2381,8 @@ func TestTheChecksOfThePausesLeaveTheControlsOfTheOutboxOut(t *testing.T) {
 func TestTheChecksOfTheConsumersReportMoreDeliveriesInAPauseThanTheCredits(t *testing.T) {
 	h := newPauseHistory(t)
 	h.delivered(1, 0, "", 1, 11, 1)
-	h.control(ActionPause, history.OK, true)
-	for n := range byte(ConsumerWindow + 2) {
+	h.control(workload.ActionPause, history.OK, true)
+	for n := range byte(workload.ConsumerWindow + 2) {
 		h.delivered(1, 0, "", 2+n, 12, 1)
 	}
 	expectOnly(t, h.pauseViolations(), "EV-10", "sent at most 5 credits before the PAUSE answered")
@@ -2388,11 +2396,11 @@ func TestTheChecksOfTheConsumersReportADeliveryInAPauseOnAStreamOpenedAfterIt(t 
 		if endFirst {
 			h.ended(1, 0, "")
 		}
-		h.control(ActionPause, history.OK, true)
+		h.control(workload.ActionPause, history.OK, true)
 		if !endFirst {
 			h.ended(1, 0, "")
 		}
-		for n := range byte(ConsumerWindow + 1) {
+		for n := range byte(workload.ConsumerWindow + 1) {
 			h.delivered(1, 1, "", 1+n, 11, 1)
 		}
 		vs := h.pauseViolations()
@@ -2411,8 +2419,8 @@ func TestTheChecksOfTheConsumersReportADeliveryInAPauseOnAStreamOpenedAfterIt(t 
 func TestTheChecksOfTheConsumersReportADeliveryInAPauseOfAStreamOfOneTenant(t *testing.T) {
 	h := newPauseHistory(t)
 	h.ended(1, 0, "")
-	h.control(ActionPause, history.OK, true)
-	for n := range byte(ConsumerWindow + 1) {
+	h.control(workload.ActionPause, history.OK, true)
+	for n := range byte(workload.ConsumerWindow + 1) {
 		h.delivered(2, 0, "a", 1+n, 11, 1)
 	}
 	expectOnly(t, h.pauseViolations(), "EV-10", "of the tenant a")
@@ -2420,7 +2428,7 @@ func TestTheChecksOfTheConsumersReportADeliveryInAPauseOfAStreamOfOneTenant(t *t
 
 func TestTheChecksOfTheConsumersReportADeliveryInAPauseOfAnEventEmittedAfterIt(t *testing.T) {
 	h := newPauseHistory(t)
-	h.control(ActionPause, history.OK, true)
+	h.control(workload.ActionPause, history.OK, true)
 	h.emitted(1)
 	h.delivered(1, 0, "", 1, 11, 1)
 	expectOnly(t, h.pauseViolations(), "EV-10", "every send of the batch of the event started after the PAUSE answered")
@@ -2428,13 +2436,13 @@ func TestTheChecksOfTheConsumersReportADeliveryInAPauseOfAnEventEmittedAfterIt(t
 
 func TestTheChecksOfTheConsumersReportAPauseWithTheWrongChanged(t *testing.T) {
 	h := newPauseHistory(t)
-	h.control(ActionPause, history.OK, false)
+	h.control(workload.ActionPause, history.OK, false)
 	expectOnly(t, h.pauseViolations(), "EV-10", "succeeded with changed false, and the target was ACTIVE before it")
 }
 
 func TestTheChecksOfTheConsumersReportAPauseWithACount(t *testing.T) {
 	h := newPauseHistory(t)
-	h.control(ActionPause, history.OK, true)
+	h.control(workload.ActionPause, history.OK, true)
 	h.c.consumes[0].Control.Count = 1
 	expectOnly(t, h.pauseViolations(), "EV-10", "with the count 1")
 }
@@ -2444,10 +2452,10 @@ func TestTheChecksOfTheConsumersReportAPauseWithACount(t *testing.T) {
 func TestTheChecksOfTheConsumersTakeNoStateAfterAnUnknownResume(t *testing.T) {
 	for _, changed := range []bool{false, true} {
 		h := newPauseHistory(t)
-		h.control(ActionPause, history.OK, true)
-		h.control(ActionResume, history.Unknown, false)
+		h.control(workload.ActionPause, history.OK, true)
+		h.control(workload.ActionResume, history.Unknown, false)
 		h.read(0, StatePaused, history.TimestampValue(1, 0))
-		h.control(ActionPause, history.OK, changed)
+		h.control(workload.ActionPause, history.OK, changed)
 		if vs := h.pauseViolations(); len(vs) > 0 {
 			t.Errorf("with changed %t, the checks of the pauses found %v", changed, vs)
 		}
@@ -2458,9 +2466,9 @@ func TestTheChecksOfTheConsumersTakeNoStateAfterAnUnknownResume(t *testing.T) {
 // a read in a later life of the server finds the target paused.
 func TestTheChecksOfTheConsumersKeepAPauseThroughAResumeThatDidNotRun(t *testing.T) {
 	h := newPauseHistory(t)
-	h.control(ActionPause, history.OK, true)
+	h.control(workload.ActionPause, history.OK, true)
 	h.read(0, StatePaused, history.TimestampValue(1, 0))
-	h.control(ActionResume, history.Fail, false)
+	h.control(workload.ActionResume, history.Fail, false)
 	h.emitted(1)
 	h.delivered(1, 0, "", 1, 11, 1)
 	h.read(1, StatePaused, history.TimestampValue(2, 0))
@@ -2474,16 +2482,16 @@ func TestTheChecksOfTheConsumersKeepAPauseThroughAResumeThatDidNotRun(t *testing
 
 func TestTheChecksOfTheConsumersReportAReadOfAPausedTargetAsActive(t *testing.T) {
 	h := newPauseHistory(t)
-	h.control(ActionPause, history.OK, true)
+	h.control(workload.ActionPause, history.OK, true)
 	h.read(0, stateActive, history.NullValue())
 	expectOnly(t, h.pauseViolations(), "EV-10", "which was PAUSED")
 }
 
 func TestTheChecksOfTheConsumersReportAPauseThatMovesPausedAt(t *testing.T) {
 	h := newPauseHistory(t)
-	h.control(ActionPause, history.OK, true)
+	h.control(workload.ActionPause, history.OK, true)
 	h.read(0, StatePaused, history.TimestampValue(1, 0))
-	h.control(ActionPause, history.OK, false)
+	h.control(workload.ActionPause, history.OK, false)
 	h.read(0, StatePaused, history.TimestampValue(2, 0))
 	expectOnly(t, h.pauseViolations(), "EV-10", "in the same paused window")
 }
@@ -2491,7 +2499,7 @@ func TestTheChecksOfTheConsumersReportAPauseThatMovesPausedAt(t *testing.T) {
 func TestTheScenesOfTheConsumersCountTheRequestsOfAPausedTarget(t *testing.T) {
 	h := newPauseHistory(t)
 	h.delivered(1, 0, "", 1, 11, 1)
-	h.control(ActionPause, history.OK, true)
+	h.control(workload.ActionPause, history.OK, true)
 	h.record(history.ConsumeRecord{Kind: history.ConsumeSettle, Consumer: "c_test", Settle: &history.SettleRecord{
 		Invoked: h.events + 1, Actions: []history.Settlement{{Receipt: h.receiptOf("a", 1, 11), Action: history.SettleExtend}}, Outcome: history.OK, Reasons: []string{""},
 	}})
@@ -2513,19 +2521,19 @@ func TestTheScenesOfTheConsumersCountTheRequestsOfAPausedTarget(t *testing.T) {
 // answer that skips that row, and report an answer that writes it.
 func TestDLQInsertsWithOnRowErrorSkipSkipTheRowsThatFail(t *testing.T) {
 	c := &TxChecker{model: newTxModel(), streams: newStreamChecker()}
-	spec, ok := ConsumerSpecOf(CwFanName)
+	spec, ok := workload.ConsumerSpecOf(workload.CwFanName)
 	if !ok {
-		t.Fatalf("the load has no Consumer %s", CwFanName)
+		t.Fatalf("the load has no Consumer %s", workload.CwFanName)
 	}
 	c.streams.tables[spec.Stream] = testEventTable(keepID)
-	job, b := history.StringValue(CwJobType), func(s string) history.Value { return history.BytesValue([]byte(s)) }
-	head := "INSERT INTO dead_letters(" + CwFanName + ") (type, payload, _deliver_count) "
+	job, b := history.StringValue(workload.CwJobType), func(s string) history.Value { return history.BytesValue([]byte(s)) }
+	head := "INSERT INTO dead_letters(" + workload.CwFanName + ") (type, payload, _deliver_count) "
 	for _, st := range []history.Step{
 		{SQL: head + "VALUES ($p1, $p2, $p3), ($p4, $p5, $p6), ($p7, $p8, $p9) ON ROW ERROR SKIP RETURNING type", Params: []history.Value{
-			job, b(EventTag(1, 0)), history.Uint64Value(1), job, b(EventTag(1, 1)), history.Uint64Value(0), job, b(EventTag(1, 2)), history.Uint64Value(2),
+			job, b(workload.EventTag(1, 0)), history.Uint64Value(1), job, b(workload.EventTag(1, 1)), history.Uint64Value(0), job, b(workload.EventTag(1, 2)), history.Uint64Value(2),
 		}},
 		{SQL: head + "SELECT u.t, u.p, u.c FROM unnest($p1) AS u(t STRING, p BYTES, c UINT64) ON ROW ERROR SKIP RETURNING type", Params: []history.Value{history.ArrayValue(
-			history.StructValue(job, b(EventTag(1, 0)), history.Uint64Value(1)), history.StructValue(job, b(EventTag(1, 1)), history.Uint64Value(0)), history.StructValue(job, b(EventTag(1, 2)), history.Uint64Value(2)),
+			history.StructValue(job, b(workload.EventTag(1, 0)), history.Uint64Value(1)), history.StructValue(job, b(workload.EventTag(1, 1)), history.Uint64Value(0)), history.StructValue(job, b(workload.EventTag(1, 2)), history.Uint64Value(2)),
 		)}},
 	} {
 		p, perr := syntax.Parse(st.SQL)

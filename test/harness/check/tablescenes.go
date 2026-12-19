@@ -6,6 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
@@ -120,20 +121,21 @@ func CountRuleScenes(ops []history.Op, events int) Scenes {
 		if op.Request == nil {
 			continue
 		}
-		if op.Request.Method == history.MethodQuery && op.Request.Tenant == "" && op.Outcome == history.OK && len(op.Request.Steps) == 1 &&
-			strings.HasPrefix(op.Request.Steps[0].SQL, "CROSS TENANT "+PathsAndChildren) && op.Response != nil && len(op.Response.Results) == 1 &&
+		if op.Request.Method() == history.MethodQuery && !op.Request.Tenant.IsSome() && op.Outcome == history.OK && len(op.Request.Steps()) == 1 &&
+			strings.HasPrefix(op.Request.Steps()[0].SQL, "CROSS TENANT "+workload.PathsAndChildren) && op.Response != nil && len(op.Response.Results) == 1 &&
 			len(op.Response.Results[0].Rows) > 0 {
 			s[ScenePathsWithoutTenant]++
 		}
-		if op.Request.Method == history.MethodQuery {
+		if op.Request.Method() == history.MethodQuery {
 			continue
 		}
 		b := ruleBatch{op: op, end: op.Ended}
 		if b.end < 0 {
 			b.end = events
 		}
-		for _, step := range op.Request.Steps {
-			b.read(op.Request.Tenant, step)
+		tn, _ := op.Request.Tenant.Get()
+		for _, step := range op.Request.Steps() {
+			b.read(tn, step)
 		}
 		if op.Outcome != history.OK {
 			b.numbered = nil
@@ -156,7 +158,7 @@ func CountRuleScenes(ops []history.Op, events int) Scenes {
 			}
 			for _, d := range a.deletes {
 				for _, c := range b.children {
-					if d.same(c) && d.table == NpTable {
+					if d.same(c) && d.table == workload.NpTable {
 						plainChild = true
 					} else if d.same(c) {
 						child = true
@@ -212,23 +214,23 @@ func (b *ruleBatch) read(tn string, step history.Step) {
 				rowTenant = *g.String
 			}
 			switch name {
-			case NpTable:
+			case workload.NpTable:
 				if u, ok := col(tuple, "u"); ok {
 					b.uniques = append(b.uniques, history.RowText([]history.Value{u}))
 				}
-			case ApTable:
+			case workload.ApTable:
 				b.numbered = append(b.numbered, rowTenant)
-			case NcTable, AcTable:
+			case workload.NcTable, workload.AcTable:
 				if p, ok := col(tuple, "p"); ok {
-					parent := map[string]string{NcTable: NpTable, AcTable: ApTable}[name]
+					parent := map[string]string{workload.NcTable: workload.NpTable, workload.AcTable: workload.ApTable}[name]
 					b.children = append(b.children, ruleTarget{table: parent, tenant: rowTenant, key: history.RowText([]history.Value{p})})
 				}
 			}
 		}
 	case *syntax.Update:
 		for _, a := range s.Set {
-			b.indexed = b.indexed || s.Table.Name.Name == NpTable && a.Column.Name == "c"
-			b.generated = b.generated || s.Table.Name.Name == ApTable && a.Column.Name == "n"
+			b.indexed = b.indexed || s.Table.Name.Name == workload.NpTable && a.Column.Name == "c"
+			b.generated = b.generated || s.Table.Name.Name == workload.ApTable && a.Column.Name == "n"
 		}
 	case *syntax.Delete:
 		if s.Table == nil {
@@ -236,11 +238,11 @@ func (b *ruleBatch) read(tn string, step history.Step) {
 		}
 		name := s.Table.Name.Name
 		w, ok := s.Where.(*syntax.Binary)
-		if (name != NpTable && name != ApTable) || !ok || w.Op != syntax.OpEq {
+		if (name != workload.NpTable && name != workload.ApTable) || !ok || w.Op != syntax.OpEq {
 			return
 		}
 		if key, ok := param(w.R); ok {
-			b.deletes = append(b.deletes, ruleTarget{table: name, tenant: tn, key: history.RowText([]history.Value{key}), every: tn == "" && name == ApTable})
+			b.deletes = append(b.deletes, ruleTarget{table: name, tenant: tn, key: history.RowText([]history.Value{key}), every: tn == "" && name == workload.ApTable})
 		}
 	}
 }

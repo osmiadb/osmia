@@ -3,6 +3,7 @@
 package harness
 
 import (
+	"github.com/osmiadb/osmia/test/harness/workload"
 	"math/rand/v2"
 	"testing"
 )
@@ -10,8 +11,8 @@ import (
 // alterWorker is the script of the requests of the worker of the changes of
 // the definitions (alterPlan), without the other workers. It plans them with
 // random numbers of its own, so the script is the same for each seed.
-func alterWorker(_ txLoad, p *planner) []txOp {
-	return p.alterPlan(rand.New(rand.NewPCG(0, 0)))
+func alterWorker(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
+	return p.AlterPlan(rand.New(rand.NewPCG(0, 0)))
 }
 
 // TestRunFaultsReportsAnAlterThatRewritesRows runs the changes of the

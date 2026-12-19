@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -102,7 +103,7 @@ func checkDefect(t *testing.T, defect string, kind violationKind, run defectRun)
 // the setup of the load of the seed, and then the requests that script
 // gives, one after the other, with the small thresholds. A second life
 // reads every table of the load, and SIGTERM stops it.
-func serverScript(script func(l txLoad, p *planner) []txOp) defectRun {
+func serverScript(script func(l workload.TxLoad, p *workload.Planner) []workload.TxOp) defectRun {
 	return func(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
 		lives := []serverLife{{load: true, small: true}, {small: true}}
 		return runServerFault(ctx, root, serverRun{seed: s, lives: lives, defects: defects, script: script})
@@ -111,4 +112,4 @@ func serverScript(script func(l txLoad, p *planner) []txOp) defectRun {
 
 // setupOnly is the script of a run whose setup meets the defect: it sends
 // no request after the setup.
-func setupOnly(txLoad, *planner) []txOp { return nil }
+func setupOnly(workload.TxLoad, *workload.Planner) []workload.TxOp { return nil }

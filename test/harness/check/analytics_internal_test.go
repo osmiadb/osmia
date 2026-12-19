@@ -6,11 +6,12 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
 func TestAnalyticsCheckReportsTheWrongAnswersOfRefusedAndPairedReads(t *testing.T) {
 	refusedOp := func(o history.Outcome, reason string) history.Op {
-		return history.Op{ID: 1, Outcome: o, Reason: reason, Request: &history.Request{Method: history.MethodQuery, Steps: []history.Step{{
+		return history.Op{ID: 1, Outcome: o, Reason: reason, Request: &history.Request{Body: history.QueryRequest{Step: history.Step{
 			SQL:    "SELECT date_trunc('hour', e.at, 'UTC') AS b, count(*) AS c FROM an_g AS e GROUP BY b FILL FROM $p1 TO $p2 STEP '1 day' TIME ZONE 'UTC'",
 			Params: []history.Value{history.TimestampValue(1.7e9, 0), history.TimestampValue(1.7e9+86400, 0)},
 		}}}}
@@ -32,12 +33,14 @@ func TestAnalyticsCheckReportsTheWrongAnswersOfRefusedAndPairedReads(t *testing.
 		}
 	}
 	size := refusedOp(history.OK, "")
-	size.Request.Steps[0].SQL = "SELECT time_bucket(INTERVAL '1 second', e.at) AS b, count(*) AS c FROM an_g AS e GROUP BY b FILL FROM $p1 TO $p2 STEP '1 second'"
-	size.Request.Steps[0].Params[1] = history.TimestampValue(1.7e9+sqlmodel.MaxFillBuckets+1, 0)
+	steps := size.Request.Steps()
+	steps[0].SQL = "SELECT time_bucket(INTERVAL '1 second', e.at) AS b, count(*) AS c FROM an_g AS e GROUP BY b FILL FROM $p1 TO $p2 STEP '1 second'"
+	steps[0].Params[1] = history.TimestampValue(1.7e9+sqlmodel.MaxFillBuckets+1, 0)
+	*size.Request, _ = size.Request.WithSteps(steps)
 	if vs := CheckAnalytics([]history.Op{size}); len(vs) != 1 || !strings.Contains(vs[0].Message, "SIZE_LIMIT_EXCEEDED") {
 		t.Errorf("CheckAnalytics reported %v on a FILL of %d buckets that succeeded, want SIZE_LIMIT_EXCEEDED", vs, sqlmodel.MaxFillBuckets+1)
 	}
-	pair := history.Op{ID: 2, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: FoldPairTag + "SELECT 1"}, {SQL: FoldPairTag + "SELECT 1"}}},
+	pair := history.Op{ID: 2, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: workload.FoldPairTag + "SELECT 1"}, {SQL: workload.FoldPairTag + "SELECT 1"}}}},
 		Response: &history.Response{Results: []history.StepResult{{Rows: [][]history.Value{{history.Int64Value(1)}}}, {Rows: [][]history.Value{{history.Int64Value(1)}}}}}}
 	if vs := CheckAnalytics([]history.Op{pair}); len(vs) > 0 {
 		t.Errorf("CheckAnalytics reported %v on a pair of the same rows", vs)

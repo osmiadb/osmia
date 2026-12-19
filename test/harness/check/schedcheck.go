@@ -253,8 +253,8 @@ func (c *TxChecker) checkNames(lsn logentry.LSN, names map[nameScope]bool) {
 // Stream has the name then.
 func (c *TxChecker) nameScopeOf(i int, w wantEvent) (nameScope, bool) {
 	id, ok := c.streams.ids[w.stream]
-	tn := c.ops[i].Request.Tenant
-	return nameScope{stream: id, hasTenant: tn != "", tenant: tn, name: w.name}, ok
+	tn, hasTn := c.ops[i].Request.Tenant.Get()
+	return nameScope{stream: id, hasTenant: hasTn, tenant: tn, name: w.name}, ok
 }
 
 // heldBy returns the scheduled event of the name n at the LSN at, or nil.
@@ -374,7 +374,7 @@ func (c *TxChecker) checkCancels(lsn logentry.LSN, i int) {
 			c.checkNamedCancel(lsn, i, j, cs, add)
 			continue
 		}
-		text, ok := cancelOf(cs, op.Request.Steps[j].Params)
+		text, ok := cancelOf(cs, op.Request.Steps()[j].Params)
 		if !ok {
 			add("has the CANCEL %d, whose receipt is no string that the checks know", j)
 			continue
@@ -432,14 +432,14 @@ func (c *TxChecker) checkNamedCancel(lsn logentry.LSN, i, j int, cs *syntax.Canc
 	p, ok := cs.Name.(*syntax.Param)
 	var v history.Value
 	if ok {
-		v, ok = sqlmodel.ParamOf(op.Request.Steps[j].Params, p)
+		v, ok = sqlmodel.ParamOf(op.Request.Steps()[j].Params, p)
 	}
 	if !ok || v.String == nil {
 		add("has the CANCEL %d, whose name is no string that the checks know", j)
 		return
 	}
-	tn := op.Request.Tenant
-	n := nameScope{stream: sc.ids[cs.Target.Name.Name], hasTenant: tn != "", tenant: tn, name: *v.String}
+	tn, hasTn := op.Request.Tenant.Get()
+	n := nameScope{stream: sc.ids[cs.Target.Name.Name], hasTenant: hasTn, tenant: tn, name: *v.String}
 	ce := sc.heldBy(n, lsn-1)
 	if ce == nil {
 		// The first event of the name that the batch emitted.
@@ -540,7 +540,7 @@ func (c *TxChecker) checkReadReceipts(i, j int, name string, res history.StepRes
 			c.add("TX-2", "statement %d of operation %d reads a receipt of the Stream %s that names no committed event", j, op.ID, name)
 			continue
 		}
-		if tn := op.Request.Tenant; tn != "" && (!ce.event.HasTenant || ce.event.Tenant != tn) {
+		if tn, hasTn := op.Request.Tenant.Get(); hasTn && (!ce.event.HasTenant || ce.event.Tenant != tn) {
 			c.add("TN-1", "statement %d of operation %d with the tenant %s reads the receipt of the event %s %s", j, op.ID, tn, ce.tag(), describeTenant(ce.event.HasTenant, ce.event.Tenant))
 		}
 		c.checkScheduledRead(i, j, readEvent{receipt: *v}, ce, lower)

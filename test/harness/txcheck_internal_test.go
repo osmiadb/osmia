@@ -9,7 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
@@ -62,16 +64,18 @@ const (
 
 // scriptRequests are requests that one worker sends one after the other, so
 // that the history and the commits are the same in each run.
-func scriptRequests() []txOp {
+func scriptRequests() []workload.TxOp {
 	row := func(k int64, w string, b history.Value) []history.Value {
-		return []history.Value{history.Int64Value(k), history.StringValue(w), b, history.Int64Value(startAmount)}
+		return []history.Value{history.Int64Value(k), history.StringValue(w), b, history.Int64Value(workload.StartAmount)}
 	}
-	batch := func(steps ...history.Step) txOp { return txOp{method: history.MethodExecuteTx, steps: steps} }
+	batch := func(steps ...history.Step) workload.TxOp {
+		return workload.TxOp{Method: history.MethodExecuteTx, Steps: steps}
+	}
 	marker := func(m int64) history.Step {
-		return history.Step{SQL: "INSERT INTO " + check.MarkerTable + " (id) VALUES ($p1)", Params: []history.Value{history.Int64Value(m)}}
+		return history.Step{SQL: "INSERT INTO " + workload.MarkerTable + " (id) VALUES ($p1)", Params: []history.Value{history.Int64Value(m)}}
 	}
 	insert := func(table string, rows ...[]history.Value) history.Step {
-		s := history.Step{SQL: "INSERT INTO " + table + " " + insertColumns + " VALUES " + check.ParamTuples(len(rows), 4)}
+		s := history.Step{SQL: "INSERT INTO " + table + " " + workload.InsertColumns + " VALUES " + workload.ParamTuples(len(rows), 4)}
 		for _, r := range rows {
 			s.Params = append(s.Params, r...)
 		}
@@ -83,30 +87,32 @@ func scriptRequests() []txOp {
 	move := func(sign string, amount, k int64) history.Step {
 		return history.Step{SQL: "UPDATE t0 SET n = n " + sign + " $p1, w = $p2 WHERE k = $p3", Params: []history.Value{history.Int64Value(amount), history.StringValue("e"), history.Int64Value(k)}}
 	}
-	query := func(s history.Step) txOp { return txOp{method: history.MethodQuery, steps: []history.Step{s}} }
+	query := func(s history.Step) workload.TxOp {
+		return workload.TxOp{Method: history.MethodQuery, Steps: []history.Step{s}}
+	}
 	// G reads the row of key 1, and sets its amount to 5 less than it read.
 	decideG := func(results []history.StepResult) ([]history.Step, bool) {
-		n, state := amountOf(results[0])
-		if state != rowAmount {
+		n, state := workload.AmountOf(results[0])
+		if state != workload.RowAmount {
 			return nil, true
 		}
 		return []history.Step{{SQL: "UPDATE t0 SET n = $p1, w = $p2 WHERE k = $p3", Params: []history.Value{history.Int64Value(n - 5), history.StringValue("g"), history.Int64Value(1)}}, marker(12)}, false
 	}
-	return []txOp{
-		opSetup:           {method: history.MethodExecuteTx, steps: []history.Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: check.CreateData("t0", false)}, {SQL: check.CreateData("tn0", false)}}, key: ddlMarkerKey(1)},
+	return []workload.TxOp{
+		opSetup:           {Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: workload.CreateTenantType}, {SQL: workload.CreateMarkerTable}, {SQL: workload.CreateTenantMarkerTable}, {SQL: workload.CreateData("t0", false)}, {SQL: workload.CreateData("tn0", false)}}, Key: workload.DDLMarkerKey(1)},
 		opInsertA:         batch(insert("t0", row(1, "a", history.NullValue()), row(2, "a", history.BoolValue(true))), marker(2)),
-		opQueryAfterA:     query(selectAll("t0")),
+		opQueryAfterA:     query(workload.SelectAll("t0")),
 		opReadThenInsertB: batch(keys(2, 10), insert("t0", row(3, "b", history.BoolValue(false))), marker(3)),
-		opCreateC:         {method: history.MethodExecuteTx, steps: []history.Step{{SQL: check.CreateData("t1", true)}}, key: ddlMarkerKey(4)},
-		opQueryC:          query(selectAll("t1")),
+		opCreateC:         {Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: workload.CreateData("t1", true)}}, Key: workload.DDLMarkerKey(4)},
+		opQueryC:          query(workload.SelectAll("t1")),
 		opDuplicateD:      batch(insert("t0", row(1, "d", history.NullValue())), marker(5)),
-		opQueryMissing:    query(selectAll("t2")),
+		opQueryMissing:    query(workload.SelectAll("t2")),
 		opTransferE:       batch(move("-", 7, 1), move("+", 7, 2), marker(6)),
 		opDeleteF:         batch(history.Step{SQL: "DELETE FROM t0 WHERE k = $p1", Params: []history.Value{history.Int64Value(3)}}, marker(7)),
 		opRangeQuery:      query(keys(2, 10)),
-		opDecideG:         {method: history.MethodTransaction, steps: []history.Step{keys(1, 2)}, decide: decideG},
-		opRollbackH:       {method: history.MethodTransaction, steps: []history.Step{selectAll("t0"), insert("t0", row(4, "h", history.NullValue())), marker(13)}, rollback: true},
-		opCutI:            {method: history.MethodTransaction, steps: []history.Step{insert("t0", row(5, "i", history.NullValue())), marker(14)}, cut: &txCut{step: 2}},
+		opDecideG:         {Method: history.MethodTransaction, Steps: []history.Step{keys(1, 2)}, Decide: decideG},
+		opRollbackH:       {Method: history.MethodTransaction, Steps: []history.Step{workload.SelectAll("t0"), insert("t0", row(4, "h", history.NullValue())), marker(13)}, Rollback: true},
+		opCutI:            {Method: history.MethodTransaction, Steps: []history.Step{insert("t0", row(5, "i", history.NullValue())), marker(14)}, Cut: &workload.TxCut{Step: 2}},
 		// J and K go again with their keys, and get their first responses
 		// replayed. L goes again after PURGE TENANT of its tenant removed
 		// the record of its key, so it runs again. The key of J in another
@@ -117,28 +123,28 @@ func scriptRequests() []txOp {
 		opKeyK:         keyK,
 		opKeyKAgain:    keyK,
 		opKeyL:         keyL,
-		opKeyJOfTenant: {method: history.MethodExecuteTx, tenant: "a", steps: []history.Step{insert("tn0", row(9, "j", history.NullValue())), check.MarkerStepIn("a", 19)}, key: "key-j"},
-		opPurgeTenant:  {method: history.MethodExecuteTx, tenant: "a", steps: []history.Step{{SQL: "PURGE TENANT"}, check.MarkerStepIn("a", 20)}},
-		opReinsertL:    {method: history.MethodExecuteTx, tenant: "a", steps: []history.Step{insert("tn0", row(8, "p", history.NullValue())), check.MarkerStepIn("a", 21)}},
+		opKeyJOfTenant: {Method: history.MethodExecuteTx, Tenant: "a", Steps: []history.Step{insert("tn0", row(9, "j", history.NullValue())), workload.MarkerStepIn("a", 19)}, Key: "key-j"},
+		opPurgeTenant:  {Method: history.MethodExecuteTx, Tenant: "a", Steps: []history.Step{{SQL: "PURGE TENANT"}, workload.MarkerStepIn("a", 20)}},
+		opReinsertL:    {Method: history.MethodExecuteTx, Tenant: "a", Steps: []history.Step{insert("tn0", row(8, "p", history.NullValue())), workload.MarkerStepIn("a", 21)}},
 		opKeyLAgain:    keyL,
 	}
 }
 
 // The keyed requests of scriptRequests.
 var (
-	keyJ = txOp{method: history.MethodExecuteTx, steps: []history.Step{
+	keyJ = workload.TxOp{Method: history.MethodExecuteTx, Steps: []history.Step{
 		{SQL: "SELECT * FROM t0 WHERE k >= $p1 AND k < $p2", Params: []history.Value{history.Int64Value(1), history.Int64Value(3)}},
-		{SQL: "INSERT INTO t0 " + insertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{history.Int64Value(6), history.StringValue("j"), history.NullValue(), history.Int64Value(startAmount)}},
-		check.MarkerStep(15),
-	}, key: "key-j", ttlSeconds: check.LongTTLSeconds}
-	keyK = txOp{method: history.MethodTransaction, steps: []history.Step{
-		{SQL: "INSERT INTO t0 " + insertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{history.Int64Value(7), history.StringValue("k"), history.NullValue(), history.Int64Value(startAmount)}},
-		check.MarkerStep(17),
-	}, key: "key-k"}
-	keyL = txOp{method: history.MethodExecuteTx, tenant: "a", steps: []history.Step{
-		{SQL: "INSERT INTO tn0 " + insertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{history.Int64Value(8), history.StringValue("l"), history.NullValue(), history.Int64Value(startAmount)}},
-		check.MarkerStepIn("a", 18),
-	}, key: "key-l"}
+		{SQL: "INSERT INTO t0 " + workload.InsertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{history.Int64Value(6), history.StringValue("j"), history.NullValue(), history.Int64Value(workload.StartAmount)}},
+		workload.MarkerStep(15),
+	}, Key: "key-j", TTLSeconds: workload.LongTTLSeconds}
+	keyK = workload.TxOp{Method: history.MethodTransaction, Steps: []history.Step{
+		{SQL: "INSERT INTO t0 " + workload.InsertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{history.Int64Value(7), history.StringValue("k"), history.NullValue(), history.Int64Value(workload.StartAmount)}},
+		workload.MarkerStep(17),
+	}, Key: "key-k"}
+	keyL = workload.TxOp{Method: history.MethodExecuteTx, Tenant: "a", Steps: []history.Step{
+		{SQL: "INSERT INTO tn0 " + workload.InsertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{history.Int64Value(8), history.StringValue("l"), history.NullValue(), history.Int64Value(workload.StartAmount)}},
+		workload.MarkerStepIn("a", 18),
+	}, Key: "key-l"}
 )
 
 // scriptOutcomes are the outcomes of the operations of scriptRequests.
@@ -156,7 +162,7 @@ func scriptRun(t *testing.T) ([]history.Op, []history.Commit) {
 // returns the history, the commits, and the content of the Table / State
 // layer that the server kept at its stop. It fails the test unless each
 // operation ends with its outcome in want.
-func runScript(t *testing.T, reqs []txOp, want []history.Outcome) ([]history.Op, []history.Commit, history.Model) {
+func runScript(t *testing.T, reqs []workload.TxOp, want []history.Outcome) ([]history.Op, []history.Commit, history.Model) {
 	t.Helper()
 	NeedProcesses(t)
 	dir := t.TempDir()
@@ -352,7 +358,7 @@ func TestCheckTransactionsReportsAnEntryWithTheMarkersOfTwoBatches(t *testing.T)
 func TestCheckTransactionsReportsAnEntryWithoutAMarkerThatWritesATable(t *testing.T) {
 	ops, commits := scriptRun(t)
 	commits = slices.Clone(commits)
-	markers := rowSpanOf(t, commits, check.MarkerTable)
+	markers := rowSpanOf(t, commits, workload.MarkerTable)
 	a := commitOf(t, commits, 2)
 	commits[a] = editEntry(t, commits[a], func(mutations []logentry.Mutation) []logentry.Mutation {
 		return slices.DeleteFunc(mutations, func(eff logentry.Mutation) bool {
@@ -405,7 +411,7 @@ func TestCheckTransactionsReportsAReadAfterARestartThatMissesASuccess(t *testing
 func TestCheckTransactionsReportsAnInternalError(t *testing.T) {
 	ops, commits := scriptRun(t)
 	ops = slices.Clone(ops)
-	ops[opDuplicateD].Outcome, ops[opDuplicateD].Code, ops[opDuplicateD].Reason = history.Unknown, check.CodeInternal, ""
+	ops[opDuplicateD].Outcome, ops[opDuplicateD].Code, ops[opDuplicateD].Reason = history.Unknown, workload.CodeInternal, ""
 	checkReports(t, ops, commits, "", "operation 6 got an error with the code INTERNAL")
 }
 
@@ -437,8 +443,13 @@ func TestCheckTransactionsReportsAStatementThatFailsBeforeItsEntry(t *testing.T)
 	ops = slices.Clone(ops)
 	e := ops[opTransferE]
 	req := *e.Request
-	req.Steps = slices.Clone(req.Steps)
-	req.Steps[0].SQL = strings.Replace(req.Steps[0].SQL, "t0", "t9", 1)
+	steps := slices.Clone(req.Steps())
+	steps[0].SQL = strings.Replace(steps[0].SQL, "t0", "t9", 1)
+	var err error
+	req, err = req.WithSteps(steps)
+	if err != nil {
+		t.Fatal(err)
+	}
 	e.Request = &req
 	ops[opTransferE] = e
 	checkReports(t, ops, commits, "TX-3", "operation 8", "statement 0, which fails on the state before the entry")
@@ -467,7 +478,7 @@ func TestCheckTransactionsReportsARangeReadOfAnOldState(t *testing.T) {
 	}
 	// The row of key 2 before the transfer E.
 	old := slices.Clone(res.Rows[0])
-	old[1], old[3] = history.StringValue("a"), history.Int64Value(startAmount)
+	old[1], old[3] = history.StringValue("a"), history.Int64Value(workload.StartAmount)
 	res.Rows = [][]history.Value{old}
 	q.Response = &history.Response{Results: []history.StepResult{res}}
 	ops[opRangeQuery] = q
@@ -525,7 +536,7 @@ func TestCheckTransactionsReportsAnInteractiveReadOfAnOlderStateThanItsEntry(t *
 	}
 	// The row of key 1 before the transfer E.
 	old := slices.Clone(res.Rows[0])
-	old[3] = history.Int64Value(startAmount)
+	old[3] = history.Int64Value(workload.StartAmount)
 	res.Rows = [][]history.Value{old}
 	g.Response = &history.Response{Results: append([]history.StepResult{res}, g.Response.Results[1:]...)}
 	ops[opDecideG] = g
@@ -539,7 +550,7 @@ func TestCheckTransactionsReportsAReadOfNoCommittedStateInARollback(t *testing.T
 	ops = slices.Clone(ops)
 	h := ops[opRollbackH]
 	res := h.Response.Results[0]
-	res.Rows = append(slices.Clone(res.Rows), []history.Value{history.Int64Value(99), history.StringValue("x"), history.NullValue(), history.Int64Value(startAmount)})
+	res.Rows = append(slices.Clone(res.Rows), []history.Value{history.Int64Value(99), history.StringValue("x"), history.NullValue(), history.Int64Value(workload.StartAmount)})
 	h.Response = &history.Response{Results: append([]history.StepResult{res}, h.Response.Results[1:]...)}
 	ops[opRollbackH] = h
 	checkReports(t, ops, commits, "TX-4", "operation 12 see no committed state")
@@ -569,8 +580,13 @@ func TestCheckTransactionsAllowsExpiredShortTTLResend(t *testing.T) {
 
 	pOp := ops[opPurgeTenant]
 	pReq := *pOp.Request
-	pReq.Key = "key-purge-ttl"
-	pReq.TTLSeconds = check.ShortTTLSeconds
+	ex, ok := pReq.ExecuteTx()
+	if !ok {
+		t.Fatalf("operation %d is not ExecuteTx", opPurgeTenant)
+	}
+	ex.Key = opt.Some("key-purge-ttl")
+	ex.TTLSeconds = opt.Some[int64](workload.ShortTTLSeconds)
+	pReq.Body = ex
 	pOp.Request = &pReq
 	ops[opPurgeTenant] = pOp
 
@@ -625,23 +641,23 @@ func TestCheckTransactionsAllowsExpiredShortTTLResend(t *testing.T) {
 
 func TestCheckTransactionsMultiCommitMatchesUnknownReplayPurgeAndFreshResend(t *testing.T) {
 	markerIn := func(m int64) history.Step {
-		return history.Step{SQL: "INSERT INTO " + check.TenantMarkerTable + " (id) VALUES ($p1)", Params: []history.Value{history.Int64Value(m)}}
+		return history.Step{SQL: "INSERT INTO " + workload.TenantMarkerTable + " (id) VALUES ($p1)", Params: []history.Value{history.Int64Value(m)}}
 	}
-	readKeyOp := txOp{
-		method: history.MethodExecuteTx,
-		tenant: "a",
-		steps: []history.Step{
+	readKeyOp := workload.TxOp{
+		Method: history.MethodExecuteTx,
+		Tenant: "a",
+		Steps: []history.Step{
 			{SQL: "SELECT * FROM tn0 WHERE k >= $p1 AND k < $p2", Params: []history.Value{history.Int64Value(8), history.Int64Value(9)}},
 			markerIn(3),
 		},
-		key:        "key-r3",
-		ttlSeconds: check.LongTTLSeconds,
+		Key:        "key-r3",
+		TTLSeconds: workload.LongTTLSeconds,
 	}
-	reqs := []txOp{
-		{method: history.MethodExecuteTx, steps: []history.Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: check.CreateData("tn0", false)}}, key: ddlMarkerKey(1)},
-		{method: history.MethodExecuteTx, tenant: "a", steps: []history.Step{{SQL: "INSERT INTO tn0 " + insertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{history.Int64Value(8), history.StringValue("p"), history.NullValue(), history.Int64Value(startAmount)}}, markerIn(2)}},
+	reqs := []workload.TxOp{
+		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: workload.CreateTenantType}, {SQL: workload.CreateMarkerTable}, {SQL: workload.CreateTenantMarkerTable}, {SQL: workload.CreateData("tn0", false)}}, Key: workload.DDLMarkerKey(1)},
+		{Method: history.MethodExecuteTx, Tenant: "a", Steps: []history.Step{{SQL: "INSERT INTO tn0 " + workload.InsertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{history.Int64Value(8), history.StringValue("p"), history.NullValue(), history.Int64Value(workload.StartAmount)}}, markerIn(2)}},
 		readKeyOp,
-		{method: history.MethodExecuteTx, tenant: "a", steps: []history.Step{{SQL: "PURGE TENANT"}, markerIn(4)}, key: "key-p4"},
+		{Method: history.MethodExecuteTx, Tenant: "a", Steps: []history.Step{{SQL: "PURGE TENANT"}, markerIn(4)}, Key: "key-p4"},
 		readKeyOp,
 	}
 	baseOps, commits, _ := runScript(t, reqs, []history.Outcome{history.OK, history.OK, history.OK, history.OK, history.OK})
@@ -702,23 +718,23 @@ func TestCheckTransactionsMultiCommitMatchesUnknownReplayPurgeAndFreshResend(t *
 
 func TestCheckTransactionsMultiCommitPrefersCommittedOKOverUncommittedUnknown(t *testing.T) {
 	markerIn := func(m int64) history.Step {
-		return history.Step{SQL: "INSERT INTO " + check.TenantMarkerTable + " (id) VALUES ($p1)", Params: []history.Value{history.Int64Value(m)}}
+		return history.Step{SQL: "INSERT INTO " + workload.TenantMarkerTable + " (id) VALUES ($p1)", Params: []history.Value{history.Int64Value(m)}}
 	}
-	readKeyOp := txOp{
-		method: history.MethodExecuteTx,
-		tenant: "a",
-		steps: []history.Step{
+	readKeyOp := workload.TxOp{
+		Method: history.MethodExecuteTx,
+		Tenant: "a",
+		Steps: []history.Step{
 			{SQL: "SELECT * FROM tn0 WHERE k >= $p1 AND k < $p2", Params: []history.Value{history.Int64Value(8), history.Int64Value(9)}},
 			markerIn(3),
 		},
-		key:        "key-r3",
-		ttlSeconds: check.LongTTLSeconds,
+		Key:        "key-r3",
+		TTLSeconds: workload.LongTTLSeconds,
 	}
-	reqs := []txOp{
-		{method: history.MethodExecuteTx, steps: []history.Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: check.CreateData("tn0", false)}}, key: ddlMarkerKey(1)},
-		{method: history.MethodExecuteTx, tenant: "a", steps: []history.Step{{SQL: "INSERT INTO tn0 " + insertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{history.Int64Value(8), history.StringValue("p"), history.NullValue(), history.Int64Value(startAmount)}}, markerIn(2)}},
+	reqs := []workload.TxOp{
+		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: workload.CreateTenantType}, {SQL: workload.CreateMarkerTable}, {SQL: workload.CreateTenantMarkerTable}, {SQL: workload.CreateData("tn0", false)}}, Key: workload.DDLMarkerKey(1)},
+		{Method: history.MethodExecuteTx, Tenant: "a", Steps: []history.Step{{SQL: "INSERT INTO tn0 " + workload.InsertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{history.Int64Value(8), history.StringValue("p"), history.NullValue(), history.Int64Value(workload.StartAmount)}}, markerIn(2)}},
 		readKeyOp,
-		{method: history.MethodExecuteTx, tenant: "a", steps: []history.Step{{SQL: "PURGE TENANT"}, markerIn(4)}, key: "key-p4"},
+		{Method: history.MethodExecuteTx, Tenant: "a", Steps: []history.Step{{SQL: "PURGE TENANT"}, markerIn(4)}, Key: "key-p4"},
 		readKeyOp,
 	}
 	baseOps, commits, _ := runScript(t, reqs, []history.Outcome{history.OK, history.OK, history.OK, history.OK, history.OK})
@@ -774,21 +790,21 @@ func TestCheckTransactionsMultiCommitPrefersCommittedOKOverUncommittedUnknown(t 
 }
 
 func TestCheckTransactionsMultiCommitUnknownPurgeUnknownReplay(t *testing.T) {
-	apKeyOp := txOp{
-		method: history.MethodExecuteTx,
-		tenant: "a",
-		steps: []history.Step{
-			{SQL: "INSERT INTO " + check.ApTable + " (n, w) VALUES ($p1, $p2), ($p3, $p4) RETURNING id, n, d", Params: []history.Value{history.Int64Value(100), history.StringValue("a1"), history.Int64Value(100), history.StringValue("a2")}},
-			check.MarkerStepIn("a", 3),
+	apKeyOp := workload.TxOp{
+		Method: history.MethodExecuteTx,
+		Tenant: "a",
+		Steps: []history.Step{
+			{SQL: "INSERT INTO " + workload.ApTable + " (n, w) VALUES ($p1, $p2), ($p3, $p4) RETURNING id, n, d", Params: []history.Value{history.Int64Value(100), history.StringValue("a1"), history.Int64Value(100), history.StringValue("a2")}},
+			workload.MarkerStepIn("a", 3),
 		},
-		key:        "key-ap",
-		ttlSeconds: check.LongTTLSeconds,
+		Key:        "key-ap",
+		TTLSeconds: workload.LongTTLSeconds,
 	}
-	reqs := []txOp{
-		{method: history.MethodExecuteTx, steps: []history.Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createRuleTables[2]}}, key: ddlMarkerKey(1)},
-		{method: history.MethodExecuteTx, tenant: "a", steps: []history.Step{{SQL: "INSERT INTO " + check.ApTable + " (n, w) VALUES ($p1, $p2), ($p3, $p4)", Params: []history.Value{history.Int64Value(100), history.StringValue("s1"), history.Int64Value(100), history.StringValue("s2")}}, check.MarkerStepIn("a", 2)}},
+	reqs := []workload.TxOp{
+		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: workload.CreateTenantType}, {SQL: workload.CreateMarkerTable}, {SQL: workload.CreateTenantMarkerTable}, {SQL: workload.CreateRuleTables[2]}}, Key: workload.DDLMarkerKey(1)},
+		{Method: history.MethodExecuteTx, Tenant: "a", Steps: []history.Step{{SQL: "INSERT INTO " + workload.ApTable + " (n, w) VALUES ($p1, $p2), ($p3, $p4)", Params: []history.Value{history.Int64Value(100), history.StringValue("s1"), history.Int64Value(100), history.StringValue("s2")}}, workload.MarkerStepIn("a", 2)}},
 		apKeyOp,
-		{method: history.MethodExecuteTx, tenant: "a", steps: []history.Step{{SQL: "PURGE TENANT"}, check.MarkerStepIn("a", 4)}, key: "key-p4"},
+		{Method: history.MethodExecuteTx, Tenant: "a", Steps: []history.Step{{SQL: "PURGE TENANT"}, workload.MarkerStepIn("a", 4)}, Key: "key-p4"},
 		apKeyOp,
 		apKeyOp,
 	}
@@ -846,22 +862,22 @@ func TestCheckTransactionsMultiCommitUnknownPurgeUnknownReplay(t *testing.T) {
 }
 
 func TestCheckTransactionsMultiCommitIgnoresUnknownEndForOrdering(t *testing.T) {
-	apKeyOp := txOp{
-		method: history.MethodExecuteTx,
-		tenant: "a",
-		steps: []history.Step{
-			{SQL: "INSERT INTO " + check.ApTable + " (n, w) VALUES ($p1, $p2), ($p3, $p4) RETURNING id, n, d", Params: []history.Value{history.Int64Value(100), history.StringValue("a1"), history.Int64Value(100), history.StringValue("a2")}},
-			check.MarkerStepIn("a", 3),
+	apKeyOp := workload.TxOp{
+		Method: history.MethodExecuteTx,
+		Tenant: "a",
+		Steps: []history.Step{
+			{SQL: "INSERT INTO " + workload.ApTable + " (n, w) VALUES ($p1, $p2), ($p3, $p4) RETURNING id, n, d", Params: []history.Value{history.Int64Value(100), history.StringValue("a1"), history.Int64Value(100), history.StringValue("a2")}},
+			workload.MarkerStepIn("a", 3),
 		},
-		key:        "key-ap",
-		ttlSeconds: check.LongTTLSeconds,
+		Key:        "key-ap",
+		TTLSeconds: workload.LongTTLSeconds,
 	}
-	reqs := []txOp{
-		{method: history.MethodExecuteTx, steps: []history.Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createRuleTables[2]}}, key: ddlMarkerKey(1)},
-		{method: history.MethodExecuteTx, tenant: "a", steps: []history.Step{{SQL: "INSERT INTO " + check.ApTable + " (n, w) VALUES ($p1, $p2), ($p3, $p4)", Params: []history.Value{history.Int64Value(100), history.StringValue("s1"), history.Int64Value(100), history.StringValue("s2")}}, check.MarkerStepIn("a", 2)}},
+	reqs := []workload.TxOp{
+		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: workload.CreateTenantType}, {SQL: workload.CreateMarkerTable}, {SQL: workload.CreateTenantMarkerTable}, {SQL: workload.CreateRuleTables[2]}}, Key: workload.DDLMarkerKey(1)},
+		{Method: history.MethodExecuteTx, Tenant: "a", Steps: []history.Step{{SQL: "INSERT INTO " + workload.ApTable + " (n, w) VALUES ($p1, $p2), ($p3, $p4)", Params: []history.Value{history.Int64Value(100), history.StringValue("s1"), history.Int64Value(100), history.StringValue("s2")}}, workload.MarkerStepIn("a", 2)}},
 		apKeyOp,
-		{method: history.MethodExecuteTx, tenant: "a", steps: []history.Step{check.MarkerStepIn("a", 4)}, key: "key-side"},
-		{method: history.MethodExecuteTx, tenant: "a", steps: []history.Step{{SQL: "PURGE TENANT"}, check.MarkerStepIn("a", 5)}, key: "key-p5"},
+		{Method: history.MethodExecuteTx, Tenant: "a", Steps: []history.Step{workload.MarkerStepIn("a", 4)}, Key: "key-side"},
+		{Method: history.MethodExecuteTx, Tenant: "a", Steps: []history.Step{{SQL: "PURGE TENANT"}, workload.MarkerStepIn("a", 5)}, Key: "key-p5"},
 		apKeyOp,
 	}
 	baseOps, commits, _ := runScript(t, reqs, []history.Outcome{history.OK, history.OK, history.OK, history.OK, history.OK, history.OK})
@@ -984,64 +1000,64 @@ func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 		mPurge       = 10
 		mDrop        = 11
 	)
-	reqs := []txOp{
-		{method: history.MethodExecuteTx, steps: []history.Step{
-			{SQL: createTenantType},
-			{SQL: createMarkerTable},
-			{SQL: createTenantMarkerTable},
-			{SQL: createRuleTables[0]}, // np
-			{SQL: createRuleTables[2]}, // ap
-			{SQL: createRuleTables[5]}, // bm
-			{SQL: createRuleTables[6]}, // tn_bm
-		}, key: ddlMarkerKey(1)},
-		{method: history.MethodExecuteTx, steps: []history.Step{
-			{SQL: "INSERT INTO " + check.BmTable + " (id, cat, flag, tags, p, w) VALUES ($p1, $p2, $p3, $p4, $p5, $p6), ($p7, $p8, $p9, $p10, $p11, $p12)", Params: []history.Value{
+	reqs := []workload.TxOp{
+		{Method: history.MethodExecuteTx, Steps: []history.Step{
+			{SQL: workload.CreateTenantType},
+			{SQL: workload.CreateMarkerTable},
+			{SQL: workload.CreateTenantMarkerTable},
+			{SQL: workload.CreateRuleTables[0]}, // np
+			{SQL: workload.CreateRuleTables[2]}, // ap
+			{SQL: workload.CreateRuleTables[5]}, // bm
+			{SQL: workload.CreateRuleTables[6]}, // tn_bm
+		}, Key: workload.DDLMarkerKey(1)},
+		{Method: history.MethodExecuteTx, Steps: []history.Step{
+			{SQL: "INSERT INTO " + workload.BmTable + " (id, cat, flag, tags, p, w) VALUES ($p1, $p2, $p3, $p4, $p5, $p6), ($p7, $p8, $p9, $p10, $p11, $p12)", Params: []history.Value{
 				history.Int64Value(1), history.Int64Value(10), history.BoolValue(true), history.ArrayValue(history.StringValue("a"), history.StringValue("b")), history.NullValue(), history.StringValue("v1"),
 				history.Int64Value(2), history.Int64Value(20), history.BoolValue(false), history.ArrayValue(history.StringValue("b")), history.NullValue(), history.StringValue("v2"),
 			}},
-			check.MarkerStep(mInsert1),
+			workload.MarkerStep(mInsert1),
 		}},
-		{method: history.MethodExecuteTx, steps: []history.Step{
-			{SQL: "UPDATE " + check.BmTable + " SET cat = $p1, tags = $p2 WHERE id = $p3", Params: []history.Value{history.Int64Value(30), history.ArrayValue(history.StringValue("c")), history.Int64Value(1)}},
-			check.MarkerStep(mUpdate),
+		{Method: history.MethodExecuteTx, Steps: []history.Step{
+			{SQL: "UPDATE " + workload.BmTable + " SET cat = $p1, tags = $p2 WHERE id = $p3", Params: []history.Value{history.Int64Value(30), history.ArrayValue(history.StringValue("c")), history.Int64Value(1)}},
+			workload.MarkerStep(mUpdate),
 		}},
-		{method: history.MethodExecuteTx, steps: []history.Step{
-			{SQL: "UPDATE " + check.BmTable + " SET cat = $p1 WHERE id = $p2", Params: []history.Value{history.Int64Value(40), history.Int64Value(1)}},
-			check.MarkerStep(mUpdateAgain),
+		{Method: history.MethodExecuteTx, Steps: []history.Step{
+			{SQL: "UPDATE " + workload.BmTable + " SET cat = $p1 WHERE id = $p2", Params: []history.Value{history.Int64Value(40), history.Int64Value(1)}},
+			workload.MarkerStep(mUpdateAgain),
 		}},
-		{method: history.MethodExecuteTx, steps: []history.Step{
-			{SQL: "DELETE FROM " + check.BmTable + " WHERE id = $p1", Params: []history.Value{history.Int64Value(2)}},
-			check.MarkerStep(mDelete),
+		{Method: history.MethodExecuteTx, Steps: []history.Step{
+			{SQL: "DELETE FROM " + workload.BmTable + " WHERE id = $p1", Params: []history.Value{history.Int64Value(2)}},
+			workload.MarkerStep(mDelete),
 		}},
-		{method: history.MethodExecuteTx, steps: []history.Step{
-			{SQL: "INSERT INTO " + check.BmTable + " (id, cat, flag, tags, p, w) VALUES ($p1, $p2, $p3, $p4, $p5, $p6)", Params: []history.Value{
+		{Method: history.MethodExecuteTx, Steps: []history.Step{
+			{SQL: "INSERT INTO " + workload.BmTable + " (id, cat, flag, tags, p, w) VALUES ($p1, $p2, $p3, $p4, $p5, $p6)", Params: []history.Value{
 				history.Int64Value(3), history.Int64Value(50), history.NullValue(), history.ArrayValue(history.StringValue("a")), history.NullValue(), history.StringValue("v3"),
 			}},
-			check.MarkerStep(mInsert2),
+			workload.MarkerStep(mInsert2),
 		}},
-		{method: history.MethodExecuteTx, steps: []history.Step{
-			{SQL: "TRUNCATE TABLE " + check.BmTable},
-			check.MarkerStep(mTruncate),
+		{Method: history.MethodExecuteTx, Steps: []history.Step{
+			{SQL: "TRUNCATE TABLE " + workload.BmTable},
+			workload.MarkerStep(mTruncate),
 		}},
-		{method: history.MethodExecuteTx, steps: []history.Step{
-			{SQL: "INSERT INTO " + check.BmTable + " (id, cat, flag, tags, p, w) VALUES ($p1, $p2, $p3, $p4, $p5, $p6)", Params: []history.Value{
+		{Method: history.MethodExecuteTx, Steps: []history.Step{
+			{SQL: "INSERT INTO " + workload.BmTable + " (id, cat, flag, tags, p, w) VALUES ($p1, $p2, $p3, $p4, $p5, $p6)", Params: []history.Value{
 				history.Int64Value(4), history.Int64Value(60), history.BoolValue(true), history.ArrayValue(history.StringValue("d")), history.NullValue(), history.StringValue("v4"),
 			}},
-			check.MarkerStep(mInsert3),
+			workload.MarkerStep(mInsert3),
 		}},
-		{method: history.MethodExecuteTx, tenant: "a", steps: []history.Step{
-			{SQL: "INSERT INTO " + check.TbmTable + " (id, cat, flag, tags, p, w) VALUES ($p1, $p2, $p3, $p4, $p5, $p6)", Params: []history.Value{
+		{Method: history.MethodExecuteTx, Tenant: "a", Steps: []history.Step{
+			{SQL: "INSERT INTO " + workload.TbmTable + " (id, cat, flag, tags, p, w) VALUES ($p1, $p2, $p3, $p4, $p5, $p6)", Params: []history.Value{
 				history.Int64Value(1), history.Int64Value(10), history.BoolValue(true), history.ArrayValue(history.Int64Value(1), history.Int64Value(2)), history.NullValue(), history.StringValue("t1"),
 			}},
-			check.MarkerStepIn("a", mTnInsert),
+			workload.MarkerStepIn("a", mTnInsert),
 		}},
-		{method: history.MethodExecuteTx, tenant: "a", steps: []history.Step{
+		{Method: history.MethodExecuteTx, Tenant: "a", Steps: []history.Step{
 			{SQL: "PURGE TENANT"},
-			check.MarkerStepIn("a", mPurge),
+			workload.MarkerStepIn("a", mPurge),
 		}},
-		{method: history.MethodExecuteTx, steps: []history.Step{
-			{SQL: "DROP TABLE " + check.BmTable},
-		}, key: ddlMarkerKey(mDrop)},
+		{Method: history.MethodExecuteTx, Steps: []history.Step{
+			{SQL: "DROP TABLE " + workload.BmTable},
+		}, Key: workload.DDLMarkerKey(mDrop)},
 	}
 	want := make([]history.Outcome, len(reqs))
 	for i := range want {
@@ -1061,10 +1077,10 @@ func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 	}
 	var bmDef, tbmDef *catalog.Table
 	for _, v := range views {
-		if d, ok := v.Tables[check.BmTable]; ok && bmDef == nil {
+		if d, ok := v.Tables[workload.BmTable]; ok && bmDef == nil {
 			bmDef = d
 		}
-		if d, ok := v.Tables[check.TbmTable]; ok && tbmDef == nil {
+		if d, ok := v.Tables[workload.TbmTable]; ok && tbmDef == nil {
 			tbmDef = d
 		}
 	}
@@ -1371,26 +1387,26 @@ func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 }
 
 func TestBitmapMemProbeTripsStatementMemoryInEvalBitmap(t *testing.T) {
-	probe := bitmapMemProbeOp()
+	probe := workload.BitmapMemProbeOp()
 	// Strip the trailing UNION ALL bitmap branch to prove the two padding
 	// branches alone stay strictly under the 64 MiB statement memory budget.
-	cut := strings.Index(probe.steps[0].SQL, " UNION ALL SELECT w AS x FROM ")
-	end := strings.LastIndex(probe.steps[0].SQL, ") SELECT count(*) FROM u")
+	cut := strings.Index(probe.Steps[0].SQL, " UNION ALL SELECT w AS x FROM ")
+	end := strings.LastIndex(probe.Steps[0].SQL, ") SELECT count(*) FROM u")
 	if cut < 0 || end < cut {
-		t.Fatalf("unexpected bitmapMemProbeOp SQL: %s", probe.steps[0].SQL)
+		t.Fatalf("unexpected bitmapMemProbeOp SQL: %s", probe.Steps[0].SQL)
 	}
-	control := txOp{
-		method: history.MethodQuery,
-		steps:  []history.Step{{SQL: probe.steps[0].SQL[:cut] + probe.steps[0].SQL[end:], Params: probe.steps[0].Params}},
+	control := workload.TxOp{
+		Method: history.MethodQuery,
+		Steps:  []history.Step{{SQL: probe.Steps[0].SQL[:cut] + probe.Steps[0].SQL[end:], Params: probe.Steps[0].Params}},
 	}
-	reqs := []txOp{
-		{method: history.MethodExecuteTx, steps: []history.Step{
-			{SQL: createMarkerTable},
-			{SQL: createRuleTables[0]}, // np
-			{SQL: createRuleTables[5]}, // bm
-		}, key: ddlMarkerKey(1)},
-		{method: history.MethodExecuteTx, steps: []history.Step{
-			{SQL: "INSERT INTO " + check.BmTable + " (id, cat, flag, tags, p, w) VALUES ($p1, $p2, $p3, $p4, $p5, $p6)", Params: []history.Value{
+	reqs := []workload.TxOp{
+		{Method: history.MethodExecuteTx, Steps: []history.Step{
+			{SQL: workload.CreateMarkerTable},
+			{SQL: workload.CreateRuleTables[0]}, // np
+			{SQL: workload.CreateRuleTables[5]}, // bm
+		}, Key: workload.DDLMarkerKey(1)},
+		{Method: history.MethodExecuteTx, Steps: []history.Step{
+			{SQL: "INSERT INTO " + workload.BmTable + " (id, cat, flag, tags, p, w) VALUES ($p1, $p2, $p3, $p4, $p5, $p6)", Params: []history.Value{
 				history.Int64Value(-1), history.Int64Value(0), history.BoolValue(true), history.ArrayValue(history.StringValue("a"), history.StringValue("b")), history.NullValue(), history.StringValue("sentinel"),
 			}},
 		}},
@@ -1429,55 +1445,55 @@ const (
 // and RETURNING, on the tables of the rules, which one worker sends one
 // after the other, so that the history and the commits are the same in
 // each run.
-func skipRequests() []txOp {
+func skipRequests() []workload.TxOp {
 	i, s, null := history.Int64Value, history.StringValue, history.NullValue()
 	step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
-	batch := func(tn string, steps ...history.Step) txOp {
-		return txOp{method: history.MethodExecuteTx, tenant: tn, steps: steps}
+	batch := func(tn string, steps ...history.Step) workload.TxOp {
+		return workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: steps}
 	}
-	ddl := []history.Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}}
-	for _, sql := range createRuleTables {
+	ddl := []history.Step{{SQL: workload.CreateTenantType}, {SQL: workload.CreateMarkerTable}, {SQL: workload.CreateTenantMarkerTable}}
+	for _, sql := range workload.CreateRuleTables {
 		ddl = append(ddl, history.Step{SQL: sql})
 	}
-	keep, _ := check.StreamSpecOf(check.KeepStream)
+	keep, _ := workload.StreamSpecOf(workload.KeepStream)
 	ddl = append(ddl, history.Step{SQL: keep.Create()})
-	key := txOp{method: history.MethodExecuteTx, steps: []history.Step{
+	key := workload.TxOp{Method: history.MethodExecuteTx, Steps: []history.Step{
 		step("INSERT INTO np (id, u, c, w) VALUES ($p1, $p2, $p3, $p4), ($p5, $p6, $p7, $p8) ON ROW ERROR SKIP", i(7), null, i(1), s("k"), i(1), null, i(1), s("k")),
-		check.MarkerStep(7),
-	}, key: "key-skip", ttlSeconds: check.LongTTLSeconds}
-	return []txOp{
-		skDDL:     {method: history.MethodExecuteTx, steps: ddl, key: ddlMarkerKey(20)},
-		skParents: batch("", step("INSERT INTO np (id, u, c, w) VALUES ($p1, $p2, $p3, $p4), ($p5, $p6, $p7, $p8)", i(1), i(10), i(0), s("a"), i(2), i(20), i(0), s("a")), check.MarkerStep(1)),
+		workload.MarkerStep(7),
+	}, Key: "key-skip", TTLSeconds: workload.LongTTLSeconds}
+	return []workload.TxOp{
+		skDDL:     {Method: history.MethodExecuteTx, Steps: ddl, Key: workload.DDLMarkerKey(20)},
+		skParents: batch("", step("INSERT INTO np (id, u, c, w) VALUES ($p1, $p2, $p3, $p4), ($p5, $p6, $p7, $p8)", i(1), i(10), i(0), s("a"), i(2), i(20), i(0), s("a")), workload.MarkerStep(1)),
 		// The row 1 has the key of a row, the row 2 a value of u that a
 		// row has, and the value of c of the row 3 fails its CAST.
 		skSkipParents: batch("", step("INSERT INTO np (id, u, c, w) VALUES ($p1, $p2, $p3, $p4), ($p5, $p6, $p7, $p8), ($p9, $p10, $p11, $p12), ($p13, $p14, CAST(lower($p15) AS INT64), $p16) ON ROW ERROR SKIP RETURNING id",
-			i(3), null, i(1), s("b"), i(1), null, i(1), s("b"), i(4), i(10), i(1), s("b"), i(5), null, s(check.MarkerEventName+"-c"), s("b")), check.MarkerStep(2)),
+			i(3), null, i(1), s("b"), i(1), null, i(1), s("b"), i(4), i(10), i(1), s("b"), i(5), null, s(workload.MarkerEventName+"-c"), s("b")), workload.MarkerStep(2)),
 		// The link of the row 1 names no row, and the row 2 names the row
 		// that skSkipParents wrote.
 		skChildren: batch("", step("INSERT INTO nc (id, p, w) SELECT u.id, u.p, u.w FROM unnest($p1) AS u(id INT64, p INT64, w STRING) ON ROW ERROR SKIP RETURNING id",
-			history.ArrayValue(history.StructValue(i(10), i(1), s("c")), history.StructValue(i(11), i(99), s("c")), history.StructValue(i(12), i(3), s("c")))), check.MarkerStep(3)),
+			history.ArrayValue(history.StructValue(i(10), i(1), s("c")), history.StructValue(i(11), i(99), s("c")), history.StructValue(i(12), i(3), s("c")))), workload.MarkerStep(3)),
 		// The row 1 breaks the CHECK constraint after it took its number.
 		skNumbers: batch("ta",
 			step("INSERT INTO ap (n, w) VALUES ($p1, $p2), ($p3, $p4), ($p5, $p6) ON ROW ERROR SKIP RETURNING id, n", i(1), s("n"), i(-1), s("n"), i(2), s("n")),
 			step("INSERT INTO ac (p, k, w) VALUES (last_insert_value(ap.id), $p1, $p2)", i(1), s("n")),
-			check.MarkerStepIn("ta", 4)),
-		skUpsert: batch("", step("INSERT INTO np (id, u, c, w) VALUES ($p1, $p2, $p3, $p4), ($p5, $p6, $p7, $p8) ON CONFLICT (id) DO NOTHING RETURNING id", i(1), null, i(5), s("d"), i(6), null, i(5), s("d")), check.MarkerStep(5)),
+			workload.MarkerStepIn("ta", 4)),
+		skUpsert: batch("", step("INSERT INTO np (id, u, c, w) VALUES ($p1, $p2, $p3, $p4), ($p5, $p6, $p7, $p8) ON CONFLICT (id) DO NOTHING RETURNING id", i(1), null, i(5), s("d"), i(6), null, i(5), s("d")), workload.MarkerStep(5)),
 		skTwice: batch("", step("INSERT INTO np (id, u, c, w) VALUES ($p1, $p2, $p3, $p4), ($p5, $p6, $p7, $p8) ON CONFLICT (id) DO UPDATE SET c = excluded.c, w = excluded.w ON ROW ERROR SKIP RETURNING id, c",
-			i(2), null, i(7), s("e"), i(2), null, i(8), s("e")), check.MarkerStep(6)),
+			i(2), null, i(7), s("e"), i(2), null, i(8), s("e")), workload.MarkerStep(6)),
 		skKey:      key,
 		skKeyAgain: key,
-		skDryRun: {method: history.MethodExecuteTx, dryRun: true, steps: []history.Step{
+		skDryRun: {Method: history.MethodExecuteTx, DryRun: true, Steps: []history.Step{
 			step("INSERT INTO nc (id, p, w) VALUES ($p1, $p2, $p3), ($p4, $p5, $p6) ON ROW ERROR SKIP RETURNING id", i(13), i(2), s("f"), i(14), i(98), s("f")),
 		}},
-		skEmit: batch("ta", step("EMIT INTO "+check.KeepStream+" (type, payload, n) VALUES ($p1, $p2, CAST(lower($p3) AS INT64)), ($p4, $p5, CAST(lower($p6) AS INT64)), ($p7, $p8, CAST(lower($p9) AS INT64)) ON ROW ERROR SKIP RETURNING _receipt",
-			s("order.created"), history.BytesValue([]byte(check.EventTag(8, 0))), s("1"), s("order.created"), history.BytesValue([]byte(check.EventTag(8, 1))), s("-1"),
-			s("order.created"), history.BytesValue([]byte(check.EventTag(8, 2))), s(check.MarkerEventName+"-n")), check.MarkerStepIn("ta", 8)),
-		skInteractive: {method: history.MethodTransaction, steps: []history.Step{
+		skEmit: batch("ta", step("EMIT INTO "+workload.KeepStream+" (type, payload, n) VALUES ($p1, $p2, CAST(lower($p3) AS INT64)), ($p4, $p5, CAST(lower($p6) AS INT64)), ($p7, $p8, CAST(lower($p9) AS INT64)) ON ROW ERROR SKIP RETURNING _receipt",
+			s("order.created"), history.BytesValue([]byte(workload.EventTag(8, 0))), s("1"), s("order.created"), history.BytesValue([]byte(workload.EventTag(8, 1))), s("-1"),
+			s("order.created"), history.BytesValue([]byte(workload.EventTag(8, 2))), s(workload.MarkerEventName+"-n")), workload.MarkerStepIn("ta", 8)),
+		skInteractive: {Method: history.MethodTransaction, Steps: []history.Step{
 			step("INSERT INTO nc (id, p, w) VALUES ($p1, $p2, $p3), ($p4, $p5, $p6) ON ROW ERROR SKIP RETURNING id", i(15), i(97), s("g"), i(16), i(1), s("g")),
-			check.MarkerStep(9),
+			workload.MarkerStep(9),
 		}},
 		// Each input row has the key of a row.
-		skAllSkipped: batch("", step("INSERT INTO np (id, u, c, w) VALUES ($p1, $p2, $p3, $p4), ($p5, $p6, $p7, $p8) ON ROW ERROR SKIP", i(1), null, i(1), s("h"), i(2), null, i(1), s("h")), check.MarkerStep(10)),
+		skAllSkipped: batch("", step("INSERT INTO np (id, u, c, w) VALUES ($p1, $p2, $p3, $p4), ($p5, $p6, $p7, $p8) ON ROW ERROR SKIP", i(1), null, i(1), s("h"), i(2), null, i(1), s("h")), workload.MarkerStep(10)),
 	}
 }
 
@@ -1578,7 +1594,7 @@ func TestCheckTransactionsReportsASkipOnAReadOfAnOldState(t *testing.T) {
 	res.Results[0] = got
 	ops[skChildren].Response = &res
 	k := commitOf(t, commits, 3)
-	child := rowKeyIn(t, commits, check.NcTable, history.Int64Value(12), history.Int64Value(3), history.StringValue("c"))
+	child := rowKeyIn(t, commits, workload.NcTable, history.Int64Value(12), history.Int64Value(3), history.StringValue("c"))
 	commits[k] = editEntry(t, commits[k], func(mutations []logentry.Mutation) []logentry.Mutation {
 		return slices.DeleteFunc(mutations, func(m logentry.Mutation) bool {
 			p, ok := m.(logentry.TablePut)

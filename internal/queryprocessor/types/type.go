@@ -97,7 +97,7 @@ func DecimalOf(precision, scale int) (Type, error) {
 	if precision < 1 || precision > decimal.MaxDigits {
 		return Type{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("DECIMAL(p, s) has the precision p of %d; p is from 1 to %d", precision, decimal.MaxDigits))
 	}
-	if scale < 0 || scale > precision {
+	if scale < 0 || scale > decimal.MaxDigits || scale > precision {
 		return Type{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("DECIMAL(p, s) has the precision p of %d and the scale s of %d; s is from 0 to p", precision, scale))
 	}
 	return Type{kind: Decimal, precision: uint8(precision), scale: uint8(scale)}, nil

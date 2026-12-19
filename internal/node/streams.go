@@ -113,13 +113,6 @@ func (r viewRead) Close() error { return r.v.Close() }
 // errEnough stops a scan that read as many keys as it needs.
 var errEnough = errors.New("the scan read enough keys")
 
-// streamDef is a Stream of a catalog, with the name of its namespace and its
-// name.
-type streamDef struct {
-	schema, name string
-	def          *catalog.Stream
-}
-
 // eventObject is a Stream or a Queue, as the passes over the shards run its
 // changes over time: its object ID, and its max_age when it has one.
 type eventObject struct {
@@ -145,20 +138,20 @@ func (c *streamCatalog) of(v *statemachine.View) ([]eventObject, error) {
 	if c.read && c.version == v.CatalogVersion() {
 		return c.defs, nil
 	}
-	streams, err := listStreams(v)
+	streams, err := catalog.ListObjects[*catalog.Stream](v.Scan, v.Get)
 	if err != nil {
 		return nil, err
 	}
-	queues, err := listQueues(v)
+	queues, err := catalog.ListObjects[*catalog.Queue](v.Scan, v.Get)
 	if err != nil {
 		return nil, err
 	}
 	defs := make([]eventObject, 0, len(streams)+len(queues))
 	for _, d := range streams {
-		defs = append(defs, eventObject{id: d.def.ID, hasMaxAge: d.def.HasMaxAge, maxAgeMicros: ids.DurationMicros(d.def.MaxAgeMicros)})
+		defs = append(defs, eventObject{id: d.Def.ID, hasMaxAge: d.Def.HasMaxAge, maxAgeMicros: ids.DurationMicros(d.Def.MaxAgeMicros)})
 	}
 	for _, q := range queues {
-		defs = append(defs, eventObject{id: q.def.ID})
+		defs = append(defs, eventObject{id: q.Def.ID})
 	}
 	c.version, c.read, c.defs = v.CatalogVersion(), true, defs
 	return defs, nil
@@ -169,71 +162,6 @@ func (c *streamCatalog) reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.read, c.defs = false, nil
-}
-
-// queueDef is a Queue of a catalog, with the name of its namespace and its
-// name.
-type queueDef struct {
-	schema, name string
-	def          *catalog.Queue
-}
-
-// listQueues returns the Queues of the catalog of v, by namespace and then
-// by name.
-func listQueues(v *statemachine.View) ([]queueDef, error) {
-	names := catalog.Scan(v.Scan)
-	get := catalog.Get(v.Get)
-	var defs []queueDef
-	err := names.Names(catalog.NoNamespace, func(schema string, ns catalog.NameTarget) error {
-		if ns.Kind != catalog.KindNamespace {
-			return nil
-		}
-		return names.Names(ns.ID, func(name string, target catalog.NameTarget) error {
-			if target.Kind != catalog.KindQueue {
-				return nil
-			}
-			d, found, err := get.Descriptor(target.ID)
-			if err != nil {
-				return err
-			}
-			q, ok := d.(*catalog.Queue)
-			if !found || !ok {
-				return fmt.Errorf("the name of the queue %d names no definition of a queue", target.ID)
-			}
-			defs = append(defs, queueDef{schema: schema, name: name, def: q})
-			return nil
-		})
-	})
-	return defs, err
-}
-
-// listStreams returns the Streams of the catalog of v, by namespace and then
-// by name.
-func listStreams(v *statemachine.View) ([]streamDef, error) {
-	names := catalog.Scan(v.Scan)
-	get := catalog.Get(v.Get)
-	var defs []streamDef
-	err := names.Names(catalog.NoNamespace, func(schema string, ns catalog.NameTarget) error {
-		if ns.Kind != catalog.KindNamespace {
-			return nil
-		}
-		return names.Names(ns.ID, func(name string, target catalog.NameTarget) error {
-			if target.Kind != catalog.KindStream {
-				return nil
-			}
-			d, found, err := get.Descriptor(target.ID)
-			if err != nil {
-				return err
-			}
-			s, ok := d.(*catalog.Stream)
-			if !found || !ok {
-				return fmt.Errorf("the name of the stream %d names no definition of a stream", target.ID)
-			}
-			defs = append(defs, streamDef{schema: schema, name: name, def: s})
-			return nil
-		})
-	})
-	return defs, err
 }
 
 // firstKey returns the first key of span in the state v, and its value.
@@ -765,16 +693,4 @@ func shardStats(v *statemachine.View, id ids.ObjectID) (streamkey.StreamShardSta
 		return streamkey.StreamShardStats{}, err
 	}
 	return streamkey.DecodeStreamShardStats(raw)
-}
-
-// streamDropMutations returns the mutations that delete the stream id from a
-// Data Shard: the keys of its events and of its counts, and its positions in
-// the Stream layer.
-func streamDropMutations(id catalog.ObjectID) []logentry.Mutation {
-	events, meta := streamkey.StreamEventGroupSpan(id), streamkey.StreamMetaGroupSpan(id)
-	return []logentry.Mutation{
-		logentry.TableDeleteRange{Lower: events.Start, Upper: events.End},
-		logentry.TableDeleteRange{Lower: meta.Start, Upper: meta.End},
-		logentry.StreamDelete{Stream: logentry.StreamID(id), Drop: true},
-	}
 }

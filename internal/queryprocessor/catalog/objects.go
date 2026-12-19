@@ -286,6 +286,69 @@ func Bootstrap() ([]logentry.Mutation, error) {
 	}, nil
 }
 
+// Named is an object of the catalog with the name of its namespace and its
+// name.
+type Named[T Descriptor] struct {
+	Namespace, Name string
+	Def             T
+}
+
+// Listable is the type of the definitions of an object kind that ListObjects
+// lists. The set is closed, and each type has one kind.
+type Listable interface {
+	*Table | *Stream | *Queue | *Consumer | *Schedule | *NominalType
+	Descriptor
+}
+
+// listableKind returns the kind of the objects that the definitions of type
+// T belong to.
+func listableKind[T Listable]() ObjectKind {
+	switch any(*new(T)).(type) {
+	case *Table:
+		return KindTable
+	case *Stream:
+		return KindStream
+	case *Queue:
+		return KindQueue
+	case *Consumer:
+		return KindConsumer
+	case *Schedule:
+		return KindSchedule
+	case *NominalType:
+		return KindType
+	}
+	panic("catalog: a Listable type has no kind")
+}
+
+// ListObjects returns the objects of the kind of T in the catalog that scan
+// and get read, by namespace and then by name. A name of the kind whose
+// object has no definition of type T fails.
+func ListObjects[T Listable](scan Scan, get Get) ([]Named[T], error) {
+	kind := listableKind[T]()
+	var out []Named[T]
+	err := scan.Names(NoNamespace, func(namespace string, ns NameTarget) error {
+		if ns.Kind != KindNamespace {
+			return nil
+		}
+		return scan.Names(ns.ID, func(name string, target NameTarget) error {
+			if target.Kind != kind {
+				return nil
+			}
+			d, found, err := get.Descriptor(target.ID)
+			if err != nil {
+				return err
+			}
+			def, ok := d.(T)
+			if !found || !ok {
+				return fmt.Errorf("the name of the %s %d names no definition of a %s", kind, target.ID, kind)
+			}
+			out = append(out, Named[T]{Namespace: namespace, Name: name, Def: def})
+			return nil
+		})
+	})
+	return out, err
+}
+
 // marshal encodes msg. The encoding of a message is the same in every run.
 func marshal(msg proto.Message) ([]byte, error) {
 	return proto.MarshalOptions{Deterministic: true}.Marshal(msg)

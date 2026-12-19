@@ -139,8 +139,7 @@ func (n *Node) aggregateStorageStats() (metrics.Storage, error) {
 	var agg metrics.Storage
 	stepSums := make([]uint64, len(kv.StepKindNames))
 	for _, sh := range n.shards {
-		tables, _ := sh.machine.Layers()
-		st, err := tables.Stats()
+		st, err := sh.machine.TableStats()
 		if err != nil {
 			return metrics.Storage{}, err
 		}
@@ -232,14 +231,14 @@ func (n *Node) bufferMetrics() ([]metrics.Buffer, error) {
 	if err != nil {
 		return nil, err
 	}
-	streams, err := listStreams(meta)
-	var queues []queueDef
+	streams, err := catalog.ListObjects[*catalog.Stream](meta.Scan, meta.Get)
+	var queues []catalog.Named[*catalog.Queue]
 	if err == nil {
-		queues, err = listQueues(meta)
+		queues, err = catalog.ListObjects[*catalog.Queue](meta.Scan, meta.Get)
 	}
-	var schedules []scheduleDef
+	var schedules []catalog.Named[*catalog.Schedule]
 	if err == nil {
-		schedules, err = listSchedules(meta)
+		schedules, err = catalog.ListObjects[*catalog.Schedule](meta.Scan, meta.Get)
 	}
 	if cerr := meta.Close(); err == nil {
 		err = cerr
@@ -250,16 +249,16 @@ func (n *Node) bufferMetrics() ([]metrics.Buffer, error) {
 	out := make([]metrics.Buffer, 0, len(streams)+len(queues)+len(schedules))
 	objects := make([]ids.ObjectID, 0, len(streams)+len(queues)+len(schedules))
 	for _, d := range streams {
-		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectStream, SchemaName: d.schema, ObjectName: d.name, HasMaxSize: d.def.HasMaxSize, MaxSizeBytes: d.def.MaxSizeBytes})
-		objects = append(objects, d.def.ID)
+		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectStream, SchemaName: d.Namespace, ObjectName: d.Name, HasMaxSize: d.Def.HasMaxSize, MaxSizeBytes: d.Def.MaxSizeBytes})
+		objects = append(objects, d.Def.ID)
 	}
 	for _, q := range queues {
-		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectQueue, SchemaName: q.schema, ObjectName: q.name, HasMaxSize: q.def.HasMaxSize, MaxSizeBytes: q.def.MaxSizeBytes})
-		objects = append(objects, q.def.ID)
+		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectQueue, SchemaName: q.Namespace, ObjectName: q.Name, HasMaxSize: q.Def.HasMaxSize, MaxSizeBytes: q.Def.MaxSizeBytes})
+		objects = append(objects, q.Def.ID)
 	}
 	for _, d := range schedules {
-		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectSchedule, SchemaName: d.schema, ObjectName: d.name, HasMaxSize: true, MaxSizeBytes: d.def.MaxSizeBytes})
-		objects = append(objects, d.def.ID)
+		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectSchedule, SchemaName: d.Namespace, ObjectName: d.Name, HasMaxSize: true, MaxSizeBytes: d.Def.MaxSizeBytes})
+		objects = append(objects, d.Def.ID)
 	}
 	n.metricsAgg.forgetDroppedStreams(objects, highest)
 	for i, id := range objects {
@@ -403,14 +402,14 @@ func (n *Node) deliveryTargets() ([]deliveryTarget, error) {
 	if err != nil {
 		return nil, err
 	}
-	consumers, err := listConsumers(meta)
-	var queues []queueDef
+	consumers, err := catalog.ListObjects[*catalog.Consumer](meta.Scan, meta.Get)
+	var queues []catalog.Named[*catalog.Queue]
 	if err == nil {
-		queues, err = listQueues(meta)
+		queues, err = catalog.ListObjects[*catalog.Queue](meta.Scan, meta.Get)
 	}
-	var schedules []scheduleDef
+	var schedules []catalog.Named[*catalog.Schedule]
 	if err == nil {
-		schedules, err = listSchedules(meta)
+		schedules, err = catalog.ListObjects[*catalog.Schedule](meta.Scan, meta.Get)
 	}
 	if cerr := meta.Close(); err == nil {
 		err = cerr
@@ -420,13 +419,13 @@ func (n *Node) deliveryTargets() ([]deliveryTarget, error) {
 	}
 	defs := make([]deliveryTarget, 0, len(consumers)+len(queues)+len(schedules))
 	for _, d := range consumers {
-		defs = append(defs, deliveryTarget{objectType: metrics.ObjectConsumer, schema: d.schema, name: d.name, id: d.def.ID, stream: d.def.Stream, paused: d.def.Paused})
+		defs = append(defs, deliveryTarget{objectType: metrics.ObjectConsumer, schema: d.Namespace, name: d.Name, id: d.Def.ID, stream: d.Def.Stream, paused: d.Def.Paused})
 	}
 	for _, q := range queues {
-		defs = append(defs, deliveryTarget{objectType: metrics.ObjectQueue, schema: q.schema, name: q.name, id: q.def.ID, stream: q.def.ID, paused: q.def.Paused})
+		defs = append(defs, deliveryTarget{objectType: metrics.ObjectQueue, schema: q.Namespace, name: q.Name, id: q.Def.ID, stream: q.Def.ID, paused: q.Def.Paused})
 	}
 	for _, d := range schedules {
-		defs = append(defs, deliveryTarget{objectType: metrics.ObjectSchedule, schema: d.schema, name: d.name, id: d.def.ID, stream: d.def.ID})
+		defs = append(defs, deliveryTarget{objectType: metrics.ObjectSchedule, schema: d.Namespace, name: d.Name, id: d.Def.ID, stream: d.Def.ID})
 	}
 	return defs, nil
 }
@@ -567,7 +566,7 @@ func (n *Node) scheduleMetrics() ([]metrics.Schedule, error) {
 	if err != nil {
 		return nil, err
 	}
-	defs, err := listSchedules(meta)
+	defs, err := catalog.ListObjects[*catalog.Schedule](meta.Scan, meta.Get)
 	if cerr := meta.Close(); err == nil {
 		err = cerr
 	}
@@ -576,7 +575,7 @@ func (n *Node) scheduleMetrics() ([]metrics.Schedule, error) {
 	}
 	live := make(map[ids.ObjectID]bool, len(defs))
 	for _, d := range defs {
-		live[d.def.ID] = true
+		live[d.Def.ID] = true
 	}
 	n.metricsAgg.mu.Lock()
 	forgetDropped(n.metricsAgg.skipped, live, highest)
@@ -588,17 +587,17 @@ func (n *Node) scheduleMetrics() ([]metrics.Schedule, error) {
 	now := n.o.Clock.Now()
 	out := make([]metrics.Schedule, 0, len(defs))
 	for _, d := range defs {
-		c, err := adjudicatorSchedule(d.def, d.schema+"."+d.name)
+		c, err := adjudicatorSchedule(d.Def, d.Namespace+"."+d.Name)
 		if err != nil {
 			return nil, errors.Join(err, v.Close())
 		}
-		st, err := readScheduleState(v, d.def.ID)
+		st, err := readScheduleState(v, d.Def.ID)
 		if err != nil {
 			return nil, errors.Join(err, v.Close())
 		}
-		s := metrics.Schedule{SchemaName: d.schema, ScheduleName: d.name, Overdue: overdue(c, st, now)}
+		s := metrics.Schedule{SchemaName: d.Namespace, ScheduleName: d.Name, Overdue: overdue(c, st, now)}
 		n.metricsAgg.mu.Lock()
-		skips := n.metricsAgg.skipped[d.def.ID]
+		skips := n.metricsAgg.skipped[d.Def.ID]
 		n.metricsAgg.mu.Unlock()
 		s.SkippedMissed, s.SkippedStillRunning = skips.Missed, skips.StillRunning
 		out = append(out, s)
@@ -681,39 +680,4 @@ func (n *Node) deliveryMetrics() ([]metrics.Delivery, error) {
 		}
 	}
 	return out, nil
-}
-
-// namedConsumer is a Consumer of the catalog, with its names.
-type namedConsumer struct {
-	schema, name string
-	def          *catalog.Consumer
-}
-
-// listConsumers returns the Consumers of the catalog of v, by namespace and
-// then by name.
-func listConsumers(v *statemachine.View) ([]namedConsumer, error) {
-	names := catalog.Scan(v.Scan)
-	get := catalog.Get(v.Get)
-	var defs []namedConsumer
-	err := names.Names(catalog.NoNamespace, func(schema string, ns catalog.NameTarget) error {
-		if ns.Kind != catalog.KindNamespace {
-			return nil
-		}
-		return names.Names(ns.ID, func(name string, target catalog.NameTarget) error {
-			if target.Kind != catalog.KindConsumer {
-				return nil
-			}
-			d, found, err := get.Descriptor(target.ID)
-			if err != nil {
-				return err
-			}
-			c, ok := d.(*catalog.Consumer)
-			if !found || !ok {
-				return fmt.Errorf("the name of the consumer %d names no definition of a consumer", target.ID)
-			}
-			defs = append(defs, namedConsumer{schema: schema, name: name, def: c})
-			return nil
-		})
-	})
-	return defs, err
 }

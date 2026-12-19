@@ -27,7 +27,7 @@ import (
 const testDir = "shard/columnar"
 
 // allColumns has one column of each kind.
-var allColumns = []Column{
+var allColumns = []colpart.Column{
 	{ID: 1, Kind: colpart.KindBool},
 	{ID: 2, Kind: colpart.KindInt64},
 	{ID: 3, Kind: colpart.KindUint64},
@@ -37,7 +37,7 @@ var allColumns = []Column{
 	{ID: 7, Kind: colpart.KindString},
 }
 
-func columnIDs(cols []Column) []ids.ColumnID {
+func columnIDs(cols []colpart.Column) []ids.ColumnID {
 	idList := make([]ids.ColumnID, len(cols))
 	for i, c := range cols {
 		idList[i] = ids.ColumnID(c.ID)
@@ -164,8 +164,8 @@ type genOptions struct {
 
 // genRows returns rows of allColumns in increasing order of their tenant part
 // and Row ID, with random values, a NULL in about one value of ten.
-func genRows(r *rand.Rand, o genOptions) []Row {
-	var rows []Row
+func genRows(r *rand.Rand, o genOptions) []colpart.Row {
+	var rows []colpart.Row
 	for tn := range o.tenants {
 		tenant := []byte(fmt.Sprintf("tenant-%03d", tn))
 		if o.tenants == 1 {
@@ -174,12 +174,12 @@ func genRows(r *rand.Rand, o genOptions) []Row {
 		id := uint64(r.IntN(100) + 1)
 		for range o.perTenant {
 			id += uint64(1 + r.IntN(3))
-			row := Row{
+			row := colpart.Row{
 				EncTenant: tenant,
 				RowID:     ids.RowID(id),
 				PK:        []byte(fmt.Sprintf("pk-%d-%d", tn, id)),
 				KVBytes:   uint32(r.IntN(1 << 20)),
-				Values:    make([]Value, len(allColumns)),
+				Values:    make([]colpart.Value, len(allColumns)),
 			}
 			for j, c := range allColumns {
 				v := &row.Values[j]
@@ -222,9 +222,9 @@ func genRows(r *rand.Rand, o genOptions) []Row {
 }
 
 // rowsOf returns a function for BuildSeal that gives rows.
-func rowsOf(rows []Row) func(r *Row) (bool, error) {
+func rowsOf(rows []colpart.Row) func(r *colpart.Row) (bool, error) {
 	i := 0
-	return func(r *Row) (bool, error) {
+	return func(r *colpart.Row) (bool, error) {
 		if i == len(rows) {
 			return false, nil
 		}
@@ -235,7 +235,7 @@ func rowsOf(rows []Row) func(r *Row) (bool, error) {
 }
 
 // seal builds rows into the table and installs the files.
-func seal(t *testing.T, s *Store, table uint64, cols []Column, rows []Row) []PartInfo {
+func seal(t *testing.T, s *Store, table uint64, cols []colpart.Column, rows []colpart.Row) []PartInfo {
 	t.Helper()
 	infos, err := s.BuildSeal(table, cols, rowsOf(rows))
 	if err != nil {
@@ -258,7 +258,7 @@ func hashesOf(infos []PartInfo) [][sha256.Size]byte {
 // readRow is a row that a scan read: the values of the columns, and the
 // columns whose value is oversized.
 type readRow struct {
-	Row
+	colpart.Row
 	kinds     []colpart.Kind
 	oversized []bool
 }
@@ -285,7 +285,7 @@ func readTable(t *testing.T, snap colpart.Snapshot, table uint64, idList []ids.C
 				}
 				spans := pv.Tenants(rg)
 				for i := range n {
-					row := readRow{Row: Row{RowID: ids.RowID(b.RowIDs[i]), PK: bytes.Clone(b.PKs.At(i)), KVBytes: b.KVBytes[i]}}
+					row := readRow{Row: colpart.Row{RowID: ids.RowID(b.RowIDs[i]), PK: bytes.Clone(b.PKs.At(i)), KVBytes: b.KVBytes[i]}}
 					for _, s := range spans {
 						if uint32(start+i) >= s.StartRow && uint32(start+i) < s.StartRow+s.RowCount {
 							row.EncTenant = s.EncTenant
@@ -314,11 +314,11 @@ func vecOf(b *colpart.ColBatch, id ids.ColumnID) *colpart.Vec {
 	return nil
 }
 
-func valueAt(v *colpart.Vec, i int) Value {
+func valueAt(v *colpart.Vec, i int) colpart.Value {
 	if v.Nulls.Test(i) {
-		return Value{Null: true}
+		return colpart.Value{Null: true}
 	}
-	var out Value
+	var out colpart.Value
 	switch v.Kind {
 	case colpart.KindBool:
 		out.Bool = v.Bools[i]
@@ -341,7 +341,7 @@ func valueAt(v *colpart.Vec, i int) Value {
 
 // sameValue reports whether a read value is the value that was written: the
 // same bits, and an empty value for an oversized STRING.
-func sameValue(want, got Value, oversized bool) bool {
+func sameValue(want, got colpart.Value, oversized bool) bool {
 	if want.Null || got.Null {
 		return want.Null == got.Null
 	}
@@ -357,7 +357,7 @@ func sameValue(want, got Value, oversized bool) bool {
 }
 
 // checkRows fails when got is not the rows want, column by column.
-func checkRows(t *testing.T, want []Row, got []readRow) {
+func checkRows(t *testing.T, want []colpart.Row, got []readRow) {
 	t.Helper()
 	if len(got) != len(want) {
 		t.Fatalf("read %d rows, want %d", len(got), len(want))
@@ -399,7 +399,7 @@ func TestBuildAndReadGiveBackEachRow(t *testing.T) {
 
 // checkZoneMaps compares the tenants and the ZoneMap of each Row Group with
 // those of the rows that were written.
-func checkZoneMaps(t *testing.T, proj colpart.TableProjection, rows []Row) {
+func checkZoneMaps(t *testing.T, proj colpart.TableProjection, rows []colpart.Row) {
 	t.Helper()
 	at := 0
 	for _, pv := range proj.Parts() {
@@ -451,7 +451,7 @@ func checkZoneMaps(t *testing.T, proj colpart.TableProjection, rows []Row) {
 
 // boundOf returns the encoding of v in a ZoneMap; for a STRING, its upper
 // bound.
-func boundOf(v Value, k colpart.Kind) []byte {
+func boundOf(v colpart.Value, k colpart.Kind) []byte {
 	switch k {
 	case colpart.KindBool:
 		return colpart.BoolBound(v.Bool)
@@ -473,7 +473,7 @@ func boundOf(v Value, k colpart.Kind) []byte {
 
 // expectedZone returns the ZoneMap of the column j of rows, from the encoded
 // bounds of each value.
-func expectedZone(rows []Row, j int, k colpart.Kind) colpart.ZoneMap {
+func expectedZone(rows []colpart.Row, j int, k colpart.Kind) colpart.ZoneMap {
 	var z colpart.ZoneMap
 	for _, row := range rows {
 		v := row.Values[j]
@@ -581,10 +581,10 @@ func TestABuildStartsTheNextFileAtATenant(t *testing.T) {
 // The large tenant splits at a Row Group once a file has 16 MiB, and the
 // small tenant joins the second file, which is below 16 MiB.
 func TestALargeTenantSplitsAt16MiB(t *testing.T) {
-	cols := []Column{{ID: 1, Kind: colpart.KindUint64}, {ID: 2, Kind: colpart.KindBytes16}}
+	cols := []colpart.Column{{ID: 1, Kind: colpart.KindUint64}, {ID: 2, Kind: colpart.KindBytes16}}
 	r := rand.New(rand.NewPCG(6, 6))
 	const large = 70 * colpart.RowGroupRows
-	rows := make([]Row, 0, large+10)
+	rows := make([]colpart.Row, 0, large+10)
 	for i := range large + 10 {
 		tenant := []byte("a")
 		if i >= large {
@@ -594,7 +594,7 @@ func TestALargeTenantSplitsAt16MiB(t *testing.T) {
 		for j := range b16 {
 			b16[j] = byte(r.Uint32())
 		}
-		rows = append(rows, Row{EncTenant: tenant, RowID: ids.RowID(i + 1), PK: b16[:8], KVBytes: 100, Values: []Value{{Uint64: r.Uint64()}, {Bytes16: b16}}})
+		rows = append(rows, colpart.Row{EncTenant: tenant, RowID: ids.RowID(i + 1), PK: b16[:8], KVBytes: 100, Values: []colpart.Value{{Uint64: r.Uint64()}, {Bytes16: b16}}})
 	}
 	var h halts
 	s := openStore(t, vfs.NewMem(), nil, h.options())
@@ -627,7 +627,7 @@ func TestASnapshotKeepsARetiredFile(t *testing.T) {
 
 	pinned := s.Snapshot()
 	// The rewrite drops the rows of the first tenant.
-	infos, err := s.BuildRewrite(10, allColumns, hashesOf(old), func(r *Row, present []bool) (bool, error) {
+	infos, err := s.BuildRewrite(10, allColumns, hashesOf(old), func(r *colpart.Row, present []bool) (bool, error) {
 		for j := range r.Values {
 			if !present[j] {
 				r.Values[j] = rows[0].Values[j]
@@ -711,23 +711,23 @@ func TestRewriteFillsAndChangesRows(t *testing.T) {
 	s := openStore(t, vfs.NewMem(), nil, h.options())
 	old := seal(t, s, 10, allColumns, rows)
 	// The new columns drop the column 3 and add the column 9.
-	cols := []Column{allColumns[0], allColumns[1], allColumns[3], allColumns[4], allColumns[5], allColumns[6], {ID: 9, Kind: colpart.KindInt64}}
-	var want []Row
+	cols := []colpart.Column{allColumns[0], allColumns[1], allColumns[3], allColumns[4], allColumns[5], allColumns[6], {ID: 9, Kind: colpart.KindInt64}}
+	var want []colpart.Row
 	i := 0
-	infos, err := s.BuildRewrite(10, cols, hashesOf(old), func(r *Row, present []bool) (bool, error) {
+	infos, err := s.BuildRewrite(10, cols, hashesOf(old), func(r *colpart.Row, present []bool) (bool, error) {
 		src := rows[i]
 		i++
 		if r.RowID != src.RowID || !bytes.Equal(r.PK, src.PK) || !bytes.Equal(r.EncTenant, src.EncTenant) || r.KVBytes != src.KVBytes {
 			return false, fmt.Errorf("the rewrite gives the row %d of %q, want the row %d of %q", r.RowID, r.EncTenant, src.RowID, src.EncTenant)
 		}
 		for j, c := range cols {
-			srcIdx := slices.IndexFunc(allColumns, func(a Column) bool { return a.ID == c.ID })
+			srcIdx := slices.IndexFunc(allColumns, func(a colpart.Column) bool { return a.ID == c.ID })
 			switch {
 			case c.ID == 9:
 				if present[j] {
 					return false, errors.New("a column that the file does not hold is present")
 				}
-				r.Values[j] = Value{Int64: int64(r.RowID)}
+				r.Values[j] = colpart.Value{Int64: int64(r.RowID)}
 			case !present[j]:
 				if len(src.Values[srcIdx].String) <= MaxStringBytes {
 					return false, fmt.Errorf("the column %d of a row is not present", c.ID)
@@ -741,10 +741,10 @@ func TestRewriteFillsAndChangesRows(t *testing.T) {
 			return false, nil
 		}
 		if r.RowID%7 == 0 {
-			r.Values[1] = Value{Int64: -7}
+			r.Values[1] = colpart.Value{Int64: -7}
 			r.KVBytes = 7
 		}
-		want = append(want, Row{EncTenant: bytes.Clone(r.EncTenant), RowID: r.RowID, PK: bytes.Clone(r.PK), KVBytes: r.KVBytes, Values: cloneValues(r.Values)})
+		want = append(want, colpart.Row{EncTenant: bytes.Clone(r.EncTenant), RowID: r.RowID, PK: bytes.Clone(r.PK), KVBytes: r.KVBytes, Values: cloneValues(r.Values)})
 		return true, nil
 	}, nil)
 	if err != nil {
@@ -762,13 +762,13 @@ func TestRewriteFillsAndChangesRows(t *testing.T) {
 	}
 
 	// A rewrite that keeps no row writes no file.
-	none, err := s.BuildRewrite(10, cols, hashesOf(infos), func(*Row, []bool) (bool, error) { return false, nil }, nil)
+	none, err := s.BuildRewrite(10, cols, hashesOf(infos), func(*colpart.Row, []bool) (bool, error) { return false, nil }, nil)
 	if err != nil || len(none) != 0 {
 		t.Fatalf("a rewrite that keeps no row gives %d files and %v", len(none), err)
 	}
 }
 
-func cloneValues(vs []Value) []Value {
+func cloneValues(vs []colpart.Value) []colpart.Value {
 	out := slices.Clone(vs)
 	for i := range out {
 		out[i].String = bytes.Clone(out[i].String)
@@ -1070,7 +1070,7 @@ func TestABadBuildLeavesNoFile(t *testing.T) {
 	}
 	boom := errors.New("source failed")
 	n := 0
-	if _, err := s.BuildSeal(10, allColumns, func(r *Row) (bool, error) {
+	if _, err := s.BuildSeal(10, allColumns, func(r *colpart.Row) (bool, error) {
 		if n == 12000 {
 			return false, boom
 		}
@@ -1080,7 +1080,7 @@ func TestABadBuildLeavesNoFile(t *testing.T) {
 	}); !errors.Is(err, boom) {
 		t.Fatalf("a build whose source fails gives %v", err)
 	}
-	if _, err := s.BuildSeal(10, []Column{{ID: 2, Kind: colpart.KindInt64}, {ID: 1, Kind: colpart.KindBool}}, rowsOf(nil)); !errors.Is(err, errWriterUse) {
+	if _, err := s.BuildSeal(10, []colpart.Column{{ID: 2, Kind: colpart.KindInt64}, {ID: 1, Kind: colpart.KindBool}}, rowsOf(nil)); !errors.Is(err, errWriterUse) {
 		t.Fatalf("a build with columns out of order gives %v", err)
 	}
 	if names, _ := disk.List(testDir); len(names) != 0 {
@@ -1165,7 +1165,7 @@ func TestARewriteGivesBytesOfItsOwn(t *testing.T) {
 	checkRows(t, rows, readTable(t, pinned, 10, columnIDs(allColumns)))
 
 	i := 0
-	_, err := s.BuildRewrite(10, allColumns, hashesOf(old), func(r *Row, present []bool) (bool, error) {
+	_, err := s.BuildRewrite(10, allColumns, hashesOf(old), func(r *colpart.Row, present []bool) (bool, error) {
 		src := rows[i]
 		i++
 		if !bytes.Equal(r.EncTenant, src.EncTenant) || !bytes.Equal(r.PK, src.PK) {
@@ -1204,8 +1204,8 @@ func TestARewriteDropsADecimalOfAnotherScale(t *testing.T) {
 	var h halts
 	s := openStore(t, vfs.NewMem(), nil, h.options())
 	old := seal(t, s, 10, allColumns, rows)
-	cols := []Column{{ID: 5, Kind: colpart.KindDecimal, Scale: 4}}
-	_, err := s.BuildRewrite(10, cols, hashesOf(old), func(r *Row, present []bool) (bool, error) {
+	cols := []colpart.Column{{ID: 5, Kind: colpart.KindDecimal, Scale: 4}}
+	_, err := s.BuildRewrite(10, cols, hashesOf(old), func(r *colpart.Row, present []bool) (bool, error) {
 		if present[0] {
 			return false, fmt.Errorf("the DECIMAL value %+v of the scale 2 is present at the scale 4", r.Values[0])
 		}
@@ -1215,7 +1215,7 @@ func TestARewriteDropsADecimalOfAnotherScale(t *testing.T) {
 		t.Fatal(err)
 	}
 	cols[0].Scale = 2
-	_, err = s.BuildRewrite(10, cols, hashesOf(old), func(r *Row, present []bool) (bool, error) {
+	_, err = s.BuildRewrite(10, cols, hashesOf(old), func(r *colpart.Row, present []bool) (bool, error) {
 		if !present[0] {
 			return false, errors.New("a DECIMAL value of the same scale is not present")
 		}
@@ -1270,15 +1270,15 @@ func TestARewriteReadsOnlyItsColumns(t *testing.T) {
 	}
 	corruptChunk(t, disk, filepath.Join(testDir, fileName(old[0].Hash)), ref)
 	s = openStore(t, disk, []LivePart{{TableID: 10, Hash: old[0].Hash}}, h.options())
-	cols := []Column{allColumns[0], allColumns[1], allColumns[3]}
+	cols := []colpart.Column{allColumns[0], allColumns[1], allColumns[3]}
 	n := 0
-	if _, err := s.BuildRewrite(10, cols, hashesOf(old), func(*Row, []bool) (bool, error) { n++; return false, nil }, nil); err != nil {
+	if _, err := s.BuildRewrite(10, cols, hashesOf(old), func(*colpart.Row, []bool) (bool, error) { n++; return false, nil }, nil); err != nil {
 		t.Fatalf("a rewrite without the damaged column fails: %v", err)
 	}
 	if c, f := h.counts(); n != len(rows) || c != 0 || f != 0 {
 		t.Errorf("the rewrite gave %d rows of %d, and called OnCorrupt %d times and OnFatalIO %d times", n, len(rows), c, f)
 	}
-	if _, err := s.BuildRewrite(10, allColumns, hashesOf(old), func(*Row, []bool) (bool, error) { return false, nil }, nil); !errors.Is(err, diskerr.ErrDataCorrupted) {
+	if _, err := s.BuildRewrite(10, allColumns, hashesOf(old), func(*colpart.Row, []bool) (bool, error) { return false, nil }, nil); !errors.Is(err, diskerr.ErrDataCorrupted) {
 		t.Errorf("a rewrite with the damaged column gives %v, want ErrDataCorrupted", err)
 	}
 }
@@ -1325,11 +1325,11 @@ func TestDiscardEndsOnlyAPinOfABuild(t *testing.T) {
 // tenant, is most of a file. Each file must end near the target.
 func TestManySmallTenantsSplitNearTheTarget(t *testing.T) {
 	const target = 64 << 10
-	cols := []Column{{ID: 1, Kind: colpart.KindUint64}}
-	var rows []Row
+	cols := []colpart.Column{{ID: 1, Kind: colpart.KindUint64}}
+	var rows []colpart.Row
 	for i := range 2000 {
 		tenant := fmt.Appendf(bytes.Repeat([]byte{'t'}, 1000), "%05d", i)
-		rows = append(rows, Row{EncTenant: tenant, RowID: 1, PK: []byte{1}, KVBytes: 10, Values: []Value{{Uint64: uint64(i)}}})
+		rows = append(rows, colpart.Row{EncTenant: tenant, RowID: 1, PK: []byte{1}, KVBytes: 10, Values: []colpart.Value{{Uint64: uint64(i)}}})
 	}
 	var h halts
 	opts := h.options()
@@ -1384,8 +1384,8 @@ func TestAFailedCloseForAnotherStoreReachesOnCorrupt(t *testing.T) {
 	var corrupt []error
 	a := openStore(t, failing, nil, Options{Files: pool, Cache: NewChunkCache(0), OnCorrupt: func(err error) { corrupt = append(corrupt, err) }})
 	b := openStore(t, vfs.NewMem(), nil, Options{Files: pool, Cache: NewChunkCache(0)})
-	cols := []Column{{ID: 1, Kind: colpart.KindInt64}}
-	rows := []Row{{RowID: 1, PK: []byte("pk"), Values: []Value{{Int64: 7}}}}
+	cols := []colpart.Column{{ID: 1, Kind: colpart.KindInt64}}
+	rows := []colpart.Row{{RowID: 1, PK: []byte("pk"), Values: []colpart.Value{{Int64: 7}}}}
 	seal(t, a, 1, cols, rows)
 	seal(t, b, 1, cols, rows)
 	read := func(s *Store) error {

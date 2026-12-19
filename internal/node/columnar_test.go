@@ -23,6 +23,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/colproj"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -199,7 +200,7 @@ func (c *colNode) tableID(sh *shardUnit) uint64 {
 			c.t.Error(err)
 		}
 	}()
-	defs, err := tablesOf(v)
+	defs, err := colproj.Tables(v)
 	if err != nil || len(defs) != 1 {
 		c.t.Fatalf("the shard has the tables %v, %v, want facts", defs, err)
 	}
@@ -557,13 +558,13 @@ func TestASharedTableHasNoFile(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	defs, err := tablesOf(v)
+	defs, err := colproj.Tables(v)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, d := range defs {
 		if d.Shared {
-			t.Errorf("tablesOf gives the SHARED table %d", d.ID)
+			t.Errorf("colproj.Tables gives the SHARED table %d", d.ID)
 		}
 	}
 	if !slices.ContainsFunc(defs, func(d *catalog.Table) bool { return ids.ObjectID(uint64(d.ID)) == ps[0].TableID && !d.HasTenant() }) {

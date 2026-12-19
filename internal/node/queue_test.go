@@ -61,7 +61,7 @@ func emitQueue(t *testing.T, n *Node, q catalog.Queue, b byte, size int) error {
 		Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
 		StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
 			Stream: logentry.StreamID(q.ID),
-			Limits: commitrequest.StreamLimits{MaxSize: limitOf(q.HasMaxSize, q.MaxSizeBytes), IsQueue: true},
+			Limits: adjudicatorLimits(q.Limits()),
 			Event:  logentry.StreamEvent{EventID: [16]byte{0x07, 15: b}, Payload: eventPayload(t, q.Schema, "", bytes.Repeat([]byte{b}, size))},
 		}},
 	})

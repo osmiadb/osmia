@@ -1,0 +1,255 @@
+package catalog
+
+import (
+	"bytes"
+	"maps"
+	"slices"
+
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+)
+
+// DropMutations returns the mutations that delete the keys of the Stream,
+// the Consumer, the Queue, or the Schedule d from a Data Shard when its
+// definition is deleted, or none for another object. A Queue has the keys
+// of a Stream and of a Consumer, both with its object ID, and a Schedule
+// also the state of its automatic firing.
+func DropMutations(d Descriptor) []logentry.Mutation {
+	none := func() []logentry.Mutation { return nil }
+	return MatchDescriptor(d, DescriptorCases[[]logentry.Mutation]{
+		Namespace:   func(*Namespace) []logentry.Mutation { return none() },
+		NominalType: func(*NominalType) []logentry.Mutation { return none() },
+		Table:       func(*Table) []logentry.Mutation { return none() },
+		Stream:      func(s *Stream) []logentry.Mutation { return streamDrop(s.ID) },
+		Queue: func(q *Queue) []logentry.Mutation {
+			return slices.Concat(streamDrop(q.ID), consumerDrop(q.ID))
+		},
+		Consumer: func(c *Consumer) []logentry.Mutation { return consumerDrop(c.ID) },
+		Schedule: func(s *Schedule) []logentry.Mutation {
+			return slices.Concat(streamDrop(s.ID), consumerDrop(s.ID),
+				[]logentry.Mutation{logentry.TableDelete{Key: streamkey.ScheduleStateKey(s.ID)}})
+		},
+	})
+}
+
+// streamDrop returns the mutations that delete the Stream id from a Data
+// Shard: the keys of its events and of its counts, and its positions in the
+// Stream layer.
+func streamDrop(id ObjectID) []logentry.Mutation {
+	events, meta := streamkey.StreamEventGroupSpan(id), streamkey.StreamMetaGroupSpan(id)
+	return []logentry.Mutation{
+		logentry.TableDeleteRange{Lower: events.Start, Upper: events.End},
+		logentry.TableDeleteRange{Lower: meta.Start, Upper: meta.End},
+		logentry.StreamDelete{Stream: logentry.StreamID(id), Drop: true},
+	}
+}
+
+// consumerDrop returns the mutation that deletes the state of the Consumer
+// or the Queue id from a Data Shard.
+func consumerDrop(id ObjectID) []logentry.Mutation {
+	state := consumerkey.ConsumerStateGroupSpan(id)
+	return []logentry.Mutation{logentry.TableDeleteRange{Lower: state.Start, Upper: state.End}}
+}
+
+// DiffChange is the change of one key of the catalog of a Data Shard to the
+// catalog of Meta: Change puts or deletes the key, and Dropped deletes the
+// keys of the Data Shard that the change takes away.
+type DiffChange struct {
+	Change  logentry.Mutation
+	Dropped []logentry.Mutation
+}
+
+// Diff returns the changes that make the catalog that shard reads the
+// catalog that meta reads, in the order of the keys. A key that only shard
+// has is deleted, with the keys of its table, Stream, Consumer, Queue, or
+// Schedule when it is a definition. A key whose value differs is put, with
+// the deletes of the spans that the change of the definition of a table
+// takes away.
+func Diff(meta, shard Scan) ([]DiffChange, error) {
+	metaKeys, err := catalogKeys(meta)
+	if err != nil {
+		return nil, err
+	}
+	shardKeys, err := catalogKeys(shard)
+	if err != nil {
+		return nil, err
+	}
+	all := slices.Sorted(maps.Keys(metaKeys))
+	for k := range shardKeys {
+		if _, ok := metaKeys[k]; !ok {
+			all = append(all, k)
+		}
+	}
+	slices.Sort(all)
+	var out []DiffChange
+	for _, k := range all {
+		mv, inMeta := metaKeys[k]
+		sv, inShard := shardKeys[k]
+		key := []byte(k)
+		switch {
+		case inMeta && !inShard:
+			out = append(out, DiffChange{Change: logentry.TablePut{Key: key, Value: mv}})
+		case inMeta && !bytes.Equal(mv, sv):
+			dropped, err := changedTableSpans(key, sv, mv)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, DiffChange{Change: logentry.TablePut{Key: key, Value: mv}, Dropped: dropped})
+		case !inMeta:
+			dropped, err := deletedKeys(key, sv)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, DiffChange{Change: logentry.TableDelete{Key: key}, Dropped: dropped})
+		}
+	}
+	return out, nil
+}
+
+// catalogKeys returns a copy of each key of the catalog that scan reads,
+// with its value.
+func catalogKeys(scan Scan) (map[string][]byte, error) {
+	out := map[string][]byte{}
+	for _, k := range keys.Kinds() {
+		if !k.Catalog() {
+			continue
+		}
+		if err := scan(k.Tag(), k.End(), func(key, value []byte) error {
+			out[string(key)] = bytes.Clone(value)
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// deletedKeys returns the deletes of the keys of a Data Shard that the
+// delete of the catalog key key, whose value was value, takes away: the
+// spans of a table, and the keys of a Stream, a Consumer, a Queue, or a
+// Schedule.
+func deletedKeys(key, value []byte) ([]logentry.Mutation, error) {
+	if !bytes.HasPrefix(key, keys.Descriptor.Tag()) {
+		return nil, nil
+	}
+	id, err := DecodeDescriptorKey(key)
+	if err != nil {
+		return nil, err
+	}
+	d, err := DecodeDescriptor(id, value)
+	if err != nil {
+		return nil, err
+	}
+	var out []logentry.Mutation
+	if _, ok := d.(*Table); ok {
+		for _, span := range TableSpans(id) {
+			out = append(out, logentry.TableDeleteRange{Lower: span.Start, Upper: span.End})
+		}
+	}
+	return append(out, DropMutations(d)...), nil
+}
+
+// changedTableSpans returns the deletes of the ranges of the keys that the
+// change of the definition of a table at the descriptor key key, from the
+// value before to the value after, takes away, as DroppedSpans gives them,
+// or none when key is not the descriptor key of a table.
+func changedTableSpans(key, before, after []byte) ([]logentry.Mutation, error) {
+	if !bytes.HasPrefix(key, keys.Descriptor.Tag()) {
+		return nil, nil
+	}
+	id, err := DecodeDescriptorKey(key)
+	if err != nil {
+		return nil, err
+	}
+	old, err := DecodeDescriptor(id, before)
+	if err != nil {
+		return nil, err
+	}
+	def, err := DecodeDescriptor(id, after)
+	if err != nil {
+		return nil, err
+	}
+	oldTable, ok := old.(*Table)
+	newTable, isTable := def.(*Table)
+	if !ok || !isTable {
+		return nil, nil
+	}
+	spans, err := DroppedSpans(oldTable, newTable)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]logentry.Mutation, len(spans))
+	for i, span := range spans {
+		out[i] = logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}
+	}
+	return out, nil
+}
+
+// ScheduleLiquidation counts the scheduled times of a rule of the Schedule
+// that passed while the rule was in force, from the anchor OldAnchorMicros
+// up to UpToMicros, so that the entry that ends the rule holds them.
+type ScheduleLiquidation struct {
+	Schedule                    ObjectID
+	OldCron, OldTimeZone        string
+	OldAnchorMicros, UpToMicros ids.EpochMicros
+}
+
+// ScheduleLiquidations returns the liquidations of the change of the
+// catalog mutations, on a state whose catalog old reads before the change.
+// A Schedule that old has not paused gets one, with its rule in old, up to
+// its new anchor when the change gives it a new rule. One that the change
+// pauses gets one with the rule of the change, up to its paused time. So
+// the scheduled times of each rule that passed while it was in force, and
+// that no tick took, are counted in the entry that ends the rule, also when
+// a shard catches up by the difference of two catalogs.
+func ScheduleLiquidations(old Get, mutations []logentry.Mutation) ([]ScheduleLiquidation, error) {
+	var out []ScheduleLiquidation
+	for _, m := range mutations {
+		put, ok := m.(logentry.TablePut)
+		if !ok || !bytes.HasPrefix(put.Key, keys.Descriptor.Tag()) {
+			continue
+		}
+		id, err := DecodeDescriptorKey(put.Key)
+		if err != nil {
+			return nil, err
+		}
+		d, err := DecodeDescriptor(id, put.Value)
+		if err != nil {
+			return nil, err
+		}
+		next, ok := d.(*Schedule)
+		if !ok {
+			continue
+		}
+		d, found, err := old.Descriptor(id)
+		if err != nil {
+			return nil, err
+		}
+		prev, ok := d.(*Schedule)
+		if !found || !ok || prev.Paused {
+			continue
+		}
+		prevAnchor, err := prev.CommittedAnchor()
+		if err != nil {
+			return nil, err
+		}
+		nextAnchor, err := next.CommittedAnchor()
+		if err != nil {
+			return nil, err
+		}
+		if nextAnchor != prevAnchor {
+			out = append(out, ScheduleLiquidation{
+				Schedule: id, OldCron: prev.Cron, OldTimeZone: prev.TimeZone, OldAnchorMicros: prevAnchor, UpToMicros: nextAnchor,
+			})
+		}
+		if next.Paused {
+			out = append(out, ScheduleLiquidation{
+				Schedule: id, OldCron: next.Cron, OldTimeZone: next.TimeZone, OldAnchorMicros: nextAnchor, UpToMicros: ids.EpochMicros(next.PausedAtMicros),
+			})
+		}
+	}
+	return out, nil
+}

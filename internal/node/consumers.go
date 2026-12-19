@@ -24,7 +24,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -116,7 +115,7 @@ func (s *consumerSet) OutboxPaused() bool { return s.outboxPaused }
 // buildConsumerSet returns the Consumers of the catalog of the state v, and,
 // on the Global Shard (global), its Schedules.
 func buildConsumerSet(v *statemachine.View, global bool) (*consumerSet, error) {
-	defs, err := listStreams(v)
+	defs, err := catalog.ListObjects[*catalog.Stream](v.Scan, v.Get)
 	if err != nil {
 		return nil, err
 	}
@@ -131,31 +130,31 @@ func buildConsumerSet(v *statemachine.View, global bool) (*consumerSet, error) {
 	}
 	set := &consumerSet{catalog: v.CatalogVersion(), streams: map[logentry.StreamID]*setStream{}, consumers: map[ids.ObjectID]adjudicator.Consumer{}, tenantTypes: tenantTypes, outboxPaused: control.OutboxPaused}
 	for _, d := range defs {
-		st := &setStream{columns: d.def.Schema.Columns}
-		for _, a := range d.def.Consumers {
+		st := &setStream{columns: d.Def.Schema.Columns}
+		for _, a := range d.Def.Consumers {
 			desc, found, err := get.Descriptor(a.ID)
 			if err != nil {
 				return nil, err
 			}
 			c, ok := desc.(*catalog.Consumer)
 			if !found || !ok {
-				return nil, fmt.Errorf("the stream %d has the consumer %d, which has no definition of a consumer", d.def.ID, a.ID)
+				return nil, fmt.Errorf("the stream %d has the consumer %d, which has no definition of a consumer", d.Def.ID, a.ID)
 			}
 			ac := adjudicatorConsumer(c)
-			ac.TenantType = d.def.Schema.TenantType
+			ac.TenantType = d.Def.Schema.TenantType
 			set.consumers[a.ID] = ac
 			st.consumers = append(st.consumers, a.ID)
 		}
-		set.streams[logentry.StreamID(d.def.ID)] = st
+		set.streams[logentry.StreamID(d.Def.ID)] = st
 	}
-	queues, err := listQueues(v)
+	queues, err := catalog.ListObjects[*catalog.Queue](v.Scan, v.Get)
 	if err != nil {
 		return nil, err
 	}
 	for _, q := range queues {
-		id := q.def.ID
-		set.consumers[id] = adjudicatorQueue(q.def, q.schema+"."+q.name)
-		set.streams[id] = &setStream{consumers: []ids.ObjectID{id}, columns: q.def.Schema.Columns}
+		id := q.Def.ID
+		set.consumers[id] = adjudicatorQueue(q.Def, q.Namespace+"."+q.Name)
+		set.streams[id] = &setStream{consumers: []ids.ObjectID{id}, columns: q.Def.Schema.Columns}
 	}
 	set.ofTenantType = map[ids.TenantTypeID][]ids.ObjectID{}
 	for _, id := range slices.Sorted(maps.Keys(set.consumers)) {
@@ -166,13 +165,13 @@ func buildConsumerSet(v *statemachine.View, global bool) (*consumerSet, error) {
 	if !global {
 		return set, nil
 	}
-	schedules, err := listSchedules(v)
+	schedules, err := catalog.ListObjects[*catalog.Schedule](v.Scan, v.Get)
 	if err != nil {
 		return nil, err
 	}
 	for _, d := range schedules {
-		id := d.def.ID
-		c, err := adjudicatorSchedule(d.def, d.schema+"."+d.name)
+		id := d.Def.ID
+		c, err := adjudicatorSchedule(d.Def, d.Namespace+"."+d.Name)
 		if err != nil {
 			return nil, err
 		}
@@ -182,42 +181,6 @@ func buildConsumerSet(v *statemachine.View, global bool) (*consumerSet, error) {
 	}
 	slices.Sort(set.schedules)
 	return set, nil
-}
-
-// scheduleDef is a Schedule of a catalog, with the name of its namespace
-// and its name.
-type scheduleDef struct {
-	schema, name string
-	def          *catalog.Schedule
-}
-
-// listSchedules returns the Schedules of the catalog of v, by namespace and
-// then by name.
-func listSchedules(v *statemachine.View) ([]scheduleDef, error) {
-	names := catalog.Scan(v.Scan)
-	get := catalog.Get(v.Get)
-	var defs []scheduleDef
-	err := names.Names(catalog.NoNamespace, func(schema string, ns catalog.NameTarget) error {
-		if ns.Kind != catalog.KindNamespace {
-			return nil
-		}
-		return names.Names(ns.ID, func(name string, target catalog.NameTarget) error {
-			if target.Kind != catalog.KindSchedule {
-				return nil
-			}
-			d, found, err := get.Descriptor(target.ID)
-			if err != nil {
-				return err
-			}
-			sc, ok := d.(*catalog.Schedule)
-			if !found || !ok {
-				return fmt.Errorf("the name of the schedule %d names no definition of a schedule", target.ID)
-			}
-			defs = append(defs, scheduleDef{schema: schema, name: name, def: sc})
-			return nil
-		})
-	})
-	return defs, err
 }
 
 // adjudicatorSchedule returns the Schedule d, whose name with its namespace
@@ -236,7 +199,7 @@ func adjudicatorSchedule(d *catalog.Schedule, name string) (adjudicator.Consumer
 	}
 	return withDelivery(adjudicator.Consumer{
 		ID: d.ID, Stream: d.ID, Start: adjudicator.ConsumerStartLatest, IsQueue: true, Name: name,
-		Limits: commitrequest.StreamLimits{MaxSize: opt.Some(d.MaxSizeBytes), IsQueue: true, IsSchedule: true},
+		Limits: adjudicatorLimits(d.Limits()),
 		Firing: adjudicator.ScheduleFiring{Cron: rule, Paused: d.Paused, AnchorMicros: anchor},
 	}, d.DeliveryPolicy, catalog.TenantDeliveryLimits{}), nil
 }
@@ -254,13 +217,13 @@ func withDelivery(c adjudicator.Consumer, p catalog.DeliveryPolicy, l catalog.Te
 	return c
 }
 
-// limitOf returns the size limit bytes of the catalog when has is true, and
-// no limit otherwise.
-func limitOf(has bool, bytes uint64) opt.Val[uint64] {
-	if !has {
-		return opt.None[uint64]()
+// adjudicatorLimits returns the limits l of the catalog as the Adjudicator
+// takes them.
+func adjudicatorLimits(l catalog.Limits) commitrequest.StreamLimits {
+	return commitrequest.StreamLimits{
+		MaxAge: l.MaxAge, MaxSize: l.MaxSize, MaxSizePerTenant: l.MaxSizePerTenant,
+		DropOldest: l.DropOldest, IsQueue: l.IsQueue, IsSchedule: l.IsSchedule,
 	}
-	return opt.Some(bytes)
 }
 
 // adjudicatorQueue returns the Queue q, whose name with its namespace is
@@ -270,9 +233,7 @@ func limitOf(has bool, bytes uint64) opt.Val[uint64] {
 func adjudicatorQueue(q *catalog.Queue, name string) adjudicator.Consumer {
 	return withDelivery(adjudicator.Consumer{
 		ID: q.ID, Stream: q.ID, TenantType: q.Schema.TenantType, Start: adjudicator.ConsumerStartLatest, IsQueue: true, Name: name,
-		Limits: commitrequest.StreamLimits{
-			MaxSize: limitOf(q.HasMaxSize, q.MaxSizeBytes), MaxSizePerTenant: limitOf(q.HasMaxSizePerTenant, q.MaxSizePerTenantBytes), IsQueue: true,
-		},
+		Limits: adjudicatorLimits(q.Limits()),
 		Paused: q.Paused,
 	}, q.DeliveryPolicy, q.TenantDeliveryLimits)
 }
@@ -1204,44 +1165,29 @@ func (n *Node) consumerCommitOf(ctx context.Context, sh *shardUnit, op commitreq
 	if err := n.router.CatchUpCatalog(ctx, 0, sh.id); err != nil {
 		return commitrequest.Answer{}, err
 	}
-	adj, err := sh.leading()
-	if err != nil {
-		return commitrequest.Answer{}, err
-	}
-	req := commitrequest.Request{
-		Snapshot:  sh.log.CommittedLSN(),
-		StreamOps: []commitrequest.StreamOp{op},
-	}
-	if tn.HasTenant() {
-		req.Tenant, req.FencePrecondition = tn, &commitrequest.FencePrecondition{}
-	}
-	for {
-		req.Snapshot, req.BaseCatalogVersion = sh.log.CommittedLSN(), ids.CatalogVersion(sh.catalogVersion())
-		if h := n.beforeConsumerCommit.Load(); h != nil {
-			(*h)(sh, &req)
-		}
-		ans, err := adj.Commit(ctx, req)
-		if err != nil {
-			return commitrequest.Answer{}, err
-		}
-		switch ans.Kind {
-		case commitrequest.Committed:
-			if ans.LSN != 0 {
-				adj.Release(ans.Ticket)
+	return shardCommitter{
+		sh: sh,
+		build: func(context.Context) (commitrequest.Request, bool, error) {
+			req := commitrequest.Request{
+				Snapshot:           sh.log.CommittedLSN(),
+				StreamOps:          []commitrequest.StreamOp{op},
+				BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
 			}
-			return ans, nil
-		case commitrequest.BuildAgain:
-			if err := waitShardCatalogApplied(ctx, sh); err != nil {
-				return commitrequest.Answer{}, err
+			if tn.HasTenant() {
+				req.Tenant, req.FencePrecondition = tn, &commitrequest.FencePrecondition{}
 			}
-		case commitrequest.Unknown:
-			return commitrequest.Answer{}, ans.Err
-		case commitrequest.Aborted:
+			return req, true, nil
+		},
+		aborted: func(commitrequest.Answer) error {
 			// The request did not run, so it is safe to send again.
 			//msgcheck:allow the ID of a shard is the name of an object of the node
-			return commitrequest.Answer{}, dberr.New(reasons.LeaderUnavailable, fmt.Sprintf("the leader of shard %q aborted a request of a consumer; send the request again", sh.id))
-		}
-	}
+			return dberr.New(reasons.LeaderUnavailable, fmt.Sprintf("the leader of shard %q aborted a request of a consumer; send the request again", sh.id))
+		},
+		buildAgain:   waitCatalog(sh),
+		committed:    committedOnly,
+		unknown:      unknownErr,
+		beforeCommit: requestHook(&n.beforeConsumerCommit, sh),
+	}.commit(ctx)
 }
 
 // LeaseKind is the lease that Extend extends.

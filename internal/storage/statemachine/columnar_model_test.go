@@ -63,17 +63,17 @@ var (
 // row holds the values of the columns of its table when it was written.
 type smRow struct {
 	rowID uint64
-	vals  map[uint64]columnar.Value
+	vals  map[uint64]colpart.Value
 }
 
 // smTable is a table of the model.
 type smTable struct {
 	id     uint64
 	typeID uint64
-	schema []columnar.Column
+	schema []colpart.Column
 	// defaults holds the value of each column for a row that does not hold
 	// it.
-	defaults map[uint64]columnar.Value
+	defaults map[uint64]colpart.Value
 	// rows holds the rows of each tenant by primary key, counter the
 	// highest Row ID that each tenant gave, and reserved the Row IDs that
 	// a statement took and did not write yet.
@@ -135,7 +135,7 @@ type smStep struct {
 	// gives the table of the model a new ID.
 	table   smTable
 	seal    bool
-	cols    []columnar.Column
+	cols    []colpart.Column
 	enc     map[string]string
 	target  map[string]uint64
 	targets []statemachine.SealTarget
@@ -337,8 +337,8 @@ func (r *smRun) close() error {
 func (r *smRun) create(t *smTable) error {
 	t.id = r.nextID
 	r.nextID++
-	t.schema = []columnar.Column{{ID: 1, Kind: colpart.KindInt64}, {ID: 2, Kind: colpart.KindString}, {ID: 3, Kind: colpart.KindFloat64}}
-	t.defaults = map[uint64]columnar.Value{1: {Null: true}, 2: {Null: true}, 3: {Null: true}}
+	t.schema = []colpart.Column{{ID: 1, Kind: colpart.KindInt64}, {ID: 2, Kind: colpart.KindString}, {ID: 3, Kind: colpart.KindFloat64}}
+	t.defaults = map[uint64]colpart.Value{1: {Null: true}, 2: {Null: true}, 3: {Null: true}}
 	t.rows, t.counter, t.reserved, t.written = map[string]map[string]smRow{}, map[string]uint64{}, map[string][]uint64{}, map[string]map[string]uint64{}
 	return r.define(t)
 }
@@ -408,7 +408,7 @@ func (t *smTable) tenantOfEnc(enc []byte) (string, error) {
 // encodeRow returns the value of a row in the Table / State layer: a zero
 // byte and the Row ID, as the Machine reads them, and then each value with
 // its column ID.
-func encodeRow(rowID uint64, vals map[uint64]columnar.Value, kinds map[uint64]colpart.Kind) []byte {
+func encodeRow(rowID uint64, vals map[uint64]colpart.Value, kinds map[uint64]colpart.Kind) []byte {
 	b := binary.AppendUvarint([]byte{0}, rowID)
 	for _, id := range slices.Sorted(maps.Keys(vals)) {
 		v := vals[id]
@@ -429,7 +429,7 @@ func encodeRow(rowID uint64, vals map[uint64]columnar.Value, kinds map[uint64]co
 }
 
 // decodeRow decodes the value of a row of encodeRow.
-func decodeRow(b []byte) (uint64, map[uint64]columnar.Value, error) {
+func decodeRow(b []byte) (uint64, map[uint64]colpart.Value, error) {
 	bad := fmt.Errorf("the value %x of a row does not decode", b)
 	if len(b) == 0 || b[0] != 0 {
 		return 0, nil, bad
@@ -439,7 +439,7 @@ func decodeRow(b []byte) (uint64, map[uint64]columnar.Value, error) {
 		return 0, nil, bad
 	}
 	b = b[1+n:]
-	vals := map[uint64]columnar.Value{}
+	vals := map[uint64]colpart.Value{}
 	for len(b) > 0 {
 		id, n := binary.Uvarint(b)
 		if n <= 0 || len(b) < n+1 {
@@ -447,7 +447,7 @@ func decodeRow(b []byte) (uint64, map[uint64]columnar.Value, error) {
 		}
 		tag := b[n]
 		b = b[n+1:]
-		var v columnar.Value
+		var v colpart.Value
 		switch tag {
 		case 0:
 			v.Null = true
@@ -485,8 +485,8 @@ func (t *smTable) kinds() map[uint64]colpart.Kind {
 }
 
 // drawValues returns random values of the columns of t.
-func (r *smRun) drawValues(t *smTable) map[uint64]columnar.Value {
-	vals := map[uint64]columnar.Value{}
+func (r *smRun) drawValues(t *smTable) map[uint64]colpart.Value {
+	vals := map[uint64]colpart.Value{}
 	for _, c := range t.schema {
 		vals[c.ID] = drawValue(r.src, c.Kind)
 	}
@@ -495,8 +495,8 @@ func (r *smRun) drawValues(t *smTable) map[uint64]columnar.Value {
 
 // drawValue returns a random value of the kind k: often a small one, and a
 // NULL or an oversized STRING now and then.
-func drawValue(src *choice.Source, k colpart.Kind) columnar.Value {
-	var v columnar.Value
+func drawValue(src *choice.Source, k colpart.Kind) colpart.Value {
+	var v colpart.Value
 	switch n := src.IntN(16); {
 	case n == 0:
 		v.Null = true
@@ -611,7 +611,7 @@ func (r *smRun) runStep() error {
 	case smEvolve:
 		r.cov.evolves++
 		r.note("add a column to %d", t.id)
-		c := columnar.Column{ID: t.schema[len(t.schema)-1].ID + 1, Kind: choice.Pick(src, smKinds)}
+		c := colpart.Column{ID: t.schema[len(t.schema)-1].ID + 1, Kind: choice.Pick(src, smKinds)}
 		t.schema = append(t.schema, c)
 		t.defaults[c.ID] = drawValue(src, c.Kind)
 		return r.define(t)
@@ -725,7 +725,7 @@ func (r *smRun) insertMuts(t *smTable, tn, pk string, row smRow) ([]logentry.Mut
 	return []logentry.Mutation{logentry.TablePut{Key: idKey, Value: []byte(pk)}, logentry.TablePut{Key: key, Value: encodeRow(row.rowID, row.vals, t.kinds())}}, nil
 }
 
-func hasOversized(vals map[uint64]columnar.Value) bool {
+func hasOversized(vals map[uint64]colpart.Value) bool {
 	for _, v := range vals {
 		if len(v.String) > columnar.MaxStringBytes {
 			return true
@@ -1116,7 +1116,7 @@ func (r *smRun) build(ti int, s *smStep) error {
 // t from its value in the Table / State layer. wrong fills a wrong value
 // of each INT64 column that is not NULL, for the test of the test.
 func (r *smRun) fill(t *smTable, s *smStep, wrong bool) statemachine.RowFill {
-	return func(row *columnar.Row, key, value []byte) (bool, error) {
+	return func(row *colpart.Row, key, value []byte) (bool, error) {
 		rowID, vals, err := decodeRow(value)
 		if err != nil {
 			return false, err
@@ -1138,7 +1138,7 @@ func (r *smRun) fill(t *smTable, s *smStep, wrong bool) statemachine.RowFill {
 
 // readRow reads the row pk of tn from v, and returns its Row ID and its
 // values, or false when v has no such row.
-func readRow(v *statemachine.View, t *smTable, tn string, pk []byte) (uint64, map[uint64]columnar.Value, []byte, bool, error) {
+func readRow(v *statemachine.View, t *smTable, tn string, pk []byte) (uint64, map[uint64]colpart.Value, []byte, bool, error) {
 	key, err := t.rowKey(tn, string(pk))
 	if err != nil {
 		return 0, nil, nil, false, err
@@ -1152,7 +1152,7 @@ func readRow(v *statemachine.View, t *smTable, tn string, pk []byte) (uint64, ma
 }
 
 // valueOf returns the value of the column c in vals, or its default.
-func (t *smTable) valueOf(vals map[uint64]columnar.Value, c columnar.Column) columnar.Value {
+func (t *smTable) valueOf(vals map[uint64]colpart.Value, c colpart.Column) colpart.Value {
 	if v, ok := vals[c.ID]; ok {
 		return v
 	}
@@ -1529,7 +1529,7 @@ func (r *smRun) checkErasedTable(v *statemachine.View, t *smTable) error {
 			}
 		}
 	}
-	rows, err := readFileRows(v, t, []columnar.Column{})
+	rows, err := readFileRows(v, t, []colpart.Column{})
 	if err != nil {
 		return err
 	}
@@ -1585,7 +1585,7 @@ type smOut struct {
 	tenant string
 	rowID  uint64
 	pk     string
-	vals   []columnar.Value
+	vals   []colpart.Value
 	// oversized marks the values that a file does not hold.
 	oversized []bool
 	invalid   []bool
@@ -1623,7 +1623,7 @@ type smQuery struct {
 	// all holds the rows of the Table / State layer of the table, which
 	// the reads of a View share.
 	all     *[]smKV
-	cols    []columnar.Column
+	cols    []colpart.Column
 	tenant  *string
 	lo, hi  uint64
 	zone    bool
@@ -1632,7 +1632,7 @@ type smQuery struct {
 	skipped int
 }
 
-func (q *smQuery) keeps(row smOut, first columnar.Value) bool {
+func (q *smQuery) keeps(row smOut, first colpart.Value) bool {
 	if q.tenant != nil && (row.tenant != *q.tenant || row.rowID < q.lo || row.rowID > q.hi) {
 		return false
 	}
@@ -1641,7 +1641,7 @@ func (q *smQuery) keeps(row smOut, first columnar.Value) bool {
 
 // readFileRows returns the rows of the files of t in v, with the columns
 // cols as the files hold them.
-func readFileRows(v *statemachine.View, t *smTable, cols []columnar.Column) ([]smOut, error) {
+func readFileRows(v *statemachine.View, t *smTable, cols []colpart.Column) ([]smOut, error) {
 	q := &smQuery{all: new([]smKV), cols: cols}
 	return q.files(v, t)
 }
@@ -1712,20 +1712,20 @@ func vecByID(b *colpart.ColBatch, id ids.ColumnID) *colpart.Vec {
 }
 
 // vecValue returns the value of the row i of v.
-func vecValue(v *colpart.Vec, i int) columnar.Value {
+func vecValue(v *colpart.Vec, i int) colpart.Value {
 	if v.Kind == colpart.KindInvalid {
-		return columnar.Value{}
+		return colpart.Value{}
 	}
 	if v.Nulls.Test(i) {
-		return columnar.Value{Null: true}
+		return colpart.Value{Null: true}
 	}
 	if v.Kind == colpart.KindInt64 {
-		return columnar.Value{Int64: v.Int64s[i]}
+		return colpart.Value{Int64: v.Int64s[i]}
 	}
 	if v.Kind == colpart.KindString {
-		return columnar.Value{String: slices.Clone(v.Strings.At(i))}
+		return colpart.Value{String: slices.Clone(v.Strings.At(i))}
 	}
-	return columnar.Value{Float64: v.Float64s[i]}
+	return colpart.Value{Float64: v.Float64s[i]}
 }
 
 // read reads q from v as a reader of the projection does: the rows of the
@@ -1748,10 +1748,10 @@ func (q *smQuery) read(v *statemachine.View, t *smTable) ([]smOut, error) {
 		if row.rowID <= wm.GetPurgedUpToRowId() || marks.Contains(row.rowID) {
 			continue
 		}
-		var kvVals map[uint64]columnar.Value
+		var kvVals map[uint64]colpart.Value
 		got := smOut{tenant: row.tenant, rowID: row.rowID, pk: row.pk}
 		for j := range row.vals {
-			c := columnar.Column{ID: 1}
+			c := colpart.Column{ID: 1}
 			if j < len(q.cols) {
 				c = q.cols[j]
 			}
@@ -1773,7 +1773,7 @@ func (q *smQuery) read(v *statemachine.View, t *smTable) ([]smOut, error) {
 		}
 		out = append(out, got)
 	}
-	err = q.kvRows(v, t, func(tn, pk string, rowID uint64, vals map[uint64]columnar.Value) error {
+	err = q.kvRows(v, t, func(tn, pk string, rowID uint64, vals map[uint64]colpart.Value) error {
 		wm, marks, err := state.get(tn)
 		if err != nil {
 			return err
@@ -1786,7 +1786,7 @@ func (q *smQuery) read(v *statemachine.View, t *smTable) ([]smOut, error) {
 			row.vals = append(row.vals, t.valueOf(vals, c))
 		}
 		if q.zone {
-			row.vals = append(row.vals, t.valueOf(vals, columnar.Column{ID: 1}))
+			row.vals = append(row.vals, t.valueOf(vals, colpart.Column{ID: 1}))
 		}
 		out = append(out, row)
 		return nil
@@ -1801,12 +1801,12 @@ func (q *smQuery) read(v *statemachine.View, t *smTable) ([]smOut, error) {
 type smKV struct {
 	tn, pk string
 	rowID  uint64
-	vals   map[uint64]columnar.Value
+	vals   map[uint64]colpart.Value
 }
 
 // kvRows calls fn with each row of t in v that q can keep: the rows of the
 // range of Row IDs of a tenant by the Row ID map, or every row.
-func (q *smQuery) kvRows(v *statemachine.View, t *smTable, fn func(tn, pk string, rowID uint64, vals map[uint64]columnar.Value) error) error {
+func (q *smQuery) kvRows(v *statemachine.View, t *smTable, fn func(tn, pk string, rowID uint64, vals map[uint64]colpart.Value) error) error {
 	if q.tenant != nil {
 		tn := *q.tenant
 		lower, err := tablekey.RowIdMapKey(ids.ObjectID(t.id), t.tenant(tn), ids.RowID(q.lo))
@@ -1862,7 +1862,7 @@ func (q *smQuery) kvRows(v *statemachine.View, t *smTable, fn func(tn, pk string
 func (q *smQuery) filter(rows []smOut) []smOut {
 	out := rows[:0]
 	for _, row := range rows {
-		var first columnar.Value
+		var first colpart.Value
 		if q.zone {
 			first = row.vals[len(row.vals)-1]
 			row.vals = row.vals[:len(row.vals)-1]
@@ -1885,7 +1885,7 @@ func (q *smQuery) want(t *smTable) []smOut {
 				o.vals = append(o.vals, t.valueOf(row.vals, c))
 			}
 			if q.zone {
-				o.vals = append(o.vals, t.valueOf(row.vals, columnar.Column{ID: 1}))
+				o.vals = append(o.vals, t.valueOf(row.vals, colpart.Column{ID: 1}))
 			}
 			out = append(out, o)
 		}
@@ -1912,7 +1912,7 @@ func sameOut(a, b smOut) bool {
 func (r *smRun) checkView(what string, v *statemachine.View, tables []*smTable) error {
 	for _, t := range tables {
 		h := uint64(r.step)*0x9e3779b97f4a7c15 ^ t.id
-		var some []columnar.Column
+		var some []colpart.Column
 		for j := int(h % 2); j < len(t.schema); j += 2 {
 			some = append(some, t.schema[j])
 		}

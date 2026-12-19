@@ -235,12 +235,12 @@ func TestAStringOfMoreThan256BytesIsOversized(t *testing.T) {
 	at256 := bytes.Repeat([]byte("m"), MaxStringBytes)
 	low := append(bytes.Repeat([]byte("a"), 100), bytes.Repeat([]byte("z"), 157)...)
 	high := append(bytes.Repeat([]byte("y"), 100), bytes.Repeat([]byte("b"), 157)...)
-	cols := []Column{{ID: 7, Kind: colpart.KindString}}
-	rows := []Row{
-		{RowID: 1, PK: []byte("1"), Values: []Value{{String: at256}}},
-		{RowID: 2, PK: []byte("2"), Values: []Value{{String: low}}},
-		{RowID: 3, PK: []byte("3"), Values: []Value{{String: high}}},
-		{RowID: 4, PK: []byte("4"), Values: []Value{{Null: true}}},
+	cols := []colpart.Column{{ID: 7, Kind: colpart.KindString}}
+	rows := []colpart.Row{
+		{RowID: 1, PK: []byte("1"), Values: []colpart.Value{{String: at256}}},
+		{RowID: 2, PK: []byte("2"), Values: []colpart.Value{{String: low}}},
+		{RowID: 3, PK: []byte("3"), Values: []colpart.Value{{String: high}}},
+		{RowID: 4, PK: []byte("4"), Values: []colpart.Value{{Null: true}}},
 	}
 	var h halts
 	s := openStore(t, vfs.NewMem(), nil, h.options())
@@ -267,7 +267,7 @@ func TestAStringOfMoreThan256BytesIsOversized(t *testing.T) {
 
 	// A Row Group of only oversized values and NULL values still has a
 	// Min and a Max.
-	only := []Row{{RowID: 1, PK: []byte("1"), Values: []Value{{String: high}}}, {RowID: 2, PK: []byte("2"), Values: []Value{{Null: true}}}}
+	only := []colpart.Row{{RowID: 1, PK: []byte("1"), Values: []colpart.Value{{String: high}}}, {RowID: 2, PK: []byte("2"), Values: []colpart.Value{{Null: true}}}}
 	seal(t, s, 11, cols, only)
 	snap2 := s.Snapshot()
 	defer snap2.Close()
@@ -287,8 +287,8 @@ func TestAStringOfMoreThan256BytesIsOversized(t *testing.T) {
 // TestZoneMapsOrderFloatsAsSQL checks that -0 and +0 give one bound, so that
 // a filter on 0 does not skip a Row Group of -0.
 func TestZoneMapsOrderFloatsAsSQL(t *testing.T) {
-	cols := []Column{{ID: 4, Kind: colpart.KindFloat64}}
-	rows := []Row{{RowID: 1, PK: []byte("1"), Values: []Value{{Float64: math.Copysign(0, -1)}}}}
+	cols := []colpart.Column{{ID: 4, Kind: colpart.KindFloat64}}
+	rows := []colpart.Row{{RowID: 1, PK: []byte("1"), Values: []colpart.Value{{Float64: math.Copysign(0, -1)}}}}
 	var h halts
 	s := openStore(t, vfs.NewMem(), nil, h.options())
 	seal(t, s, 10, cols, rows)

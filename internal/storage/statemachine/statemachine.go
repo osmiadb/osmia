@@ -352,11 +352,14 @@ func (m *Machine) afterFlush(uint64) {
 }
 
 // Layers returns the Table / State layer and the Stream layer of m, so that
-// a check can read them without the Machine, and the server can read the
-// numbers of the metrics of the Table / State layer. The caller must not
-// write to them or close them. The Stream layer is nil for a Machine of
+// a check can read them without the Machine. The caller must not write to
+// them or close them. The Stream layer is nil for a Machine of
 // Options.CatalogOnly.
 func (m *Machine) Layers() (*kv.EngineStore, *stream.Store) { return m.tables, m.streams.Load() }
+
+// TableStats returns the numbers of the metrics of the Table / State layer
+// of m.
+func (m *Machine) TableStats() (kv.EngineStats, error) { return m.tables.Stats() }
 
 // Views returns the Views of m, through which other goroutines read the
 // state while m applies entries.

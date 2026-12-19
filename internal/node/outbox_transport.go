@@ -2,7 +2,6 @@ package node
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -13,7 +12,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
@@ -141,23 +139,11 @@ func (v *catalogView) targetLimits(id ids.ObjectID, kind outboxkey.OutboxTargetK
 	switch d := d.(type) {
 	case *catalog.Stream:
 		if kind == outboxkey.OutboxTargetStream {
-			lim := commitrequest.StreamLimits{
-				MaxSize:          limitOf(d.HasMaxSize, d.MaxSizeBytes),
-				MaxSizePerTenant: limitOf(d.HasMaxSizePerTenant, d.MaxSizePerTenantBytes),
-				DropOldest:       d.OnFull == catalog.OnFullDropOldest,
-			}
-			if d.HasMaxAge {
-				lim.MaxAge = opt.Some(ids.DurationMicros(d.MaxAgeMicros))
-			}
-			return lim, true, nil
+			return adjudicatorLimits(d.Limits()), true, nil
 		}
 	case *catalog.Queue:
 		if kind == outboxkey.OutboxTargetQueue {
-			return commitrequest.StreamLimits{
-				MaxSize:          limitOf(d.HasMaxSize, d.MaxSizeBytes),
-				MaxSizePerTenant: limitOf(d.HasMaxSizePerTenant, d.MaxSizePerTenantBytes),
-				IsQueue:          true,
-			}, true, nil
+			return adjudicatorLimits(d.Limits()), true, nil
 		}
 	}
 	return commitrequest.StreamLimits{}, false, nil
@@ -175,52 +161,45 @@ const maxOutboxBuilds = 8
 // the Adjudicator does not commit fails with LEADER_UNAVAILABLE, or with
 // the error of its unknown result.
 func commitOutbox(ctx context.Context, sh *shardUnit, after time.Time, build func(*catalogView) (commitrequest.StreamOp, bool, error)) (commitrequest.Answer, error) {
-	for range maxOutboxBuilds {
-		if err := waitShardCatalogApplied(ctx, sh); err != nil {
-			return commitrequest.Answer{}, err
-		}
-		v, err := sh.machine.Views().View()
-		if err != nil {
-			return commitrequest.Answer{}, dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server sends no event of EMIT ASYNC INTO")
-		}
-		cv := &catalogView{get: catalog.Get(v.Get), version: v.CatalogVersion()}
-		op, ok, err := build(cv)
-		if cerr := v.Close(); err == nil {
-			err = cerr
-		}
-		if err != nil || !ok {
-			return commitrequest.Answer{}, err
-		}
-		adj, err := sh.leading()
-		if err != nil {
-			return commitrequest.Answer{}, err
-		}
-		ans, err := adj.Commit(ctx, commitrequest.Request{
-			Snapshot:           sh.log.CommittedLSN(),
-			StreamOps:          []commitrequest.StreamOp{op},
-			BaseCatalogVersion: ids.CatalogVersion(cv.version),
-			MinCommitTime:      after,
-		})
-		if err != nil {
-			return commitrequest.Answer{}, err
-		}
-		switch ans.Kind {
-		case commitrequest.Committed:
-			if ans.LSN != 0 {
-				adj.Release(ans.Ticket)
+	builds := 0
+	return shardCommitter{
+		sh: sh,
+		build: func(ctx context.Context) (commitrequest.Request, bool, error) {
+			if builds == maxOutboxBuilds {
+				//msgcheck:allow the ID of a shard is the name of an object of the node
+				return commitrequest.Request{}, false, dberr.New(reasons.LeaderUnavailable, fmt.Sprintf("the catalog of shard %q changed while the server built a request of EMIT ASYNC INTO %d times; the server tries again later", sh.id, maxOutboxBuilds))
 			}
-			return ans, nil
-		case commitrequest.Unknown:
-			if ans.Err != nil {
-				return commitrequest.Answer{}, ans.Err
+			builds++
+			if err := waitShardCatalogApplied(ctx, sh); err != nil {
+				return commitrequest.Request{}, false, err
 			}
-			return commitrequest.Answer{}, errors.New("a request of EMIT ASYNC INTO has an unknown result without an error")
-		case commitrequest.Aborted, commitrequest.BuildAgain:
-			// The catalog changed, or the history did not tell what the
-			// entries after the snapshot wrote: the request is built again
-			// on the last state.
-		}
-	}
-	//msgcheck:allow the ID of a shard is the name of an object of the node
-	return commitrequest.Answer{}, dberr.New(reasons.LeaderUnavailable, fmt.Sprintf("the catalog of shard %q changed while the server built a request of EMIT ASYNC INTO %d times; the server tries again later", sh.id, maxOutboxBuilds))
+			v, err := sh.machine.Views().View()
+			if err != nil {
+				return commitrequest.Request{}, false, dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server sends no event of EMIT ASYNC INTO")
+			}
+			cv := &catalogView{get: catalog.Get(v.Get), version: v.CatalogVersion()}
+			op, ok, err := build(cv)
+			if cerr := v.Close(); err == nil {
+				err = cerr
+			}
+			if err != nil || !ok {
+				return commitrequest.Request{}, false, err
+			}
+			return commitrequest.Request{
+				Snapshot:           sh.log.CommittedLSN(),
+				StreamOps:          []commitrequest.StreamOp{op},
+				BaseCatalogVersion: ids.CatalogVersion(cv.version),
+				MinCommitTime:      after,
+			}, true, nil
+		},
+		// The catalog changed, or the history did not tell what the
+		// entries after the snapshot wrote: the request is built again on
+		// the last state.
+		aborted:    func(commitrequest.Answer) error { return nil },
+		buildAgain: func(context.Context, commitrequest.Answer) (bool, error) { return true, nil },
+		committed:  committedOnly,
+		unknown:    unknownErr,
+
+		beforeCommit: nil,
+	}.commit(ctx)
 }

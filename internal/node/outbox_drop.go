@@ -232,47 +232,41 @@ func (r *outboxDrop) add(id ids.ShardID, n uint64) {
 // invalidates the groups that the senders keep, because the entry can have
 // removed some of them, and wakes the upkeep, which retires their records.
 func (r *outboxDrop) commit(ctx context.Context, sh *shardUnit, op commitrequest.StreamOp) (commitrequest.Answer, error) {
-	for {
-		req := commitrequest.Request{
-			Snapshot:           sh.log.CommittedLSN(),
-			StreamOps:          []commitrequest.StreamOp{op},
-			BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
-		}
-		if h := r.n.beforeOutboxDrop.Load(); h != nil {
-			(*h)(sh, &req)
-		}
-		adj, err := sh.leading()
-		if err != nil {
-			return commitrequest.Answer{}, r.failed(err)
-		}
-		ans, err := adj.Commit(ctx, req)
-		if err != nil {
-			return commitrequest.Answer{}, r.failed(err)
-		}
-		switch ans.Kind {
-		case commitrequest.Committed:
+	ans, err := shardCommitter{
+		sh: sh,
+		build: func(context.Context) (commitrequest.Request, bool, error) {
+			return commitrequest.Request{
+				Snapshot:           sh.log.CommittedLSN(),
+				StreamOps:          []commitrequest.StreamOp{op},
+				BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
+			}, true, nil
+		},
+		aborted: func(commitrequest.Answer) error {
+			// The request did not run, so it is safe to send again.
+			//msgcheck:allow the ID of a shard is the name of an object of the node
+			return dberr.New(reasons.LeaderUnavailable, fmt.Sprintf("the leader of shard %q aborted a request of DROP OUTBOX; run the statement again", sh.id))
+		},
+		buildAgain: waitCatalog(sh),
+		committed: func(_ context.Context, ans commitrequest.Answer) error {
 			if ans.LSN != 0 {
-				adj.Release(ans.Ticket)
 				r.started = true
 			}
-			return ans, nil
-		case commitrequest.Unknown:
+			return nil
+		},
+		unknown: func(err error) error {
 			r.started = true
 			if _, ok := op.(commitrequest.OutboxDrop); ok {
 				r.n.outboxGate.invalidate()
 				r.n.outbox.wakeUpkeep()
 			}
-			return commitrequest.Answer{}, r.failed(ans.Err)
-		case commitrequest.BuildAgain:
-			if err := waitShardCatalogApplied(ctx, sh); err != nil {
-				return commitrequest.Answer{}, r.failed(err)
-			}
-		case commitrequest.Aborted:
-			// The request did not run, so it is safe to send again.
-			//msgcheck:allow the ID of a shard is the name of an object of the node
-			return commitrequest.Answer{}, r.failed(dberr.New(reasons.LeaderUnavailable, fmt.Sprintf("the leader of shard %q aborted a request of DROP OUTBOX; run the statement again", sh.id)))
-		}
+			return err
+		},
+		beforeCommit: requestHook(&r.n.beforeOutboxDrop, sh),
+	}.commit(ctx)
+	if err != nil {
+		return commitrequest.Answer{}, r.failed(err)
 	}
+	return ans, nil
 }
 
 // failed returns the error of the statement for err, the error of a

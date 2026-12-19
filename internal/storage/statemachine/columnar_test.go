@@ -44,7 +44,7 @@ const (
 )
 
 // colCols are the columns of the files of the tests.
-var colCols = []columnar.Column{{ID: 1, Kind: colpart.KindInt64}}
+var colCols = []colpart.Column{{ID: 1, Kind: colpart.KindInt64}}
 
 // colModel is the rows of the table of the tests, by tenant and by primary
 // key, and the highest Row ID that each tenant gave.
@@ -246,12 +246,12 @@ func (c *colModel) beginSeal(tenants ...string) *colStep {
 }
 
 // fill fills a row of a build of the tests from its value.
-func fill(r *columnar.Row, _, value []byte) (bool, error) {
+func fill(r *colpart.Row, _, value []byte) (bool, error) {
 	if id := rowIDOfValue(value); ids.RowID(id) != r.RowID {
 		return false, fmt.Errorf("the row has the Row ID %d, and the build names %d", id, r.RowID)
 	}
 	r.KVBytes = uint32(len(value))
-	r.Values = append(r.Values[:0], columnar.Value{Int64: valueOf(value)})
+	r.Values = append(r.Values[:0], colpart.Value{Int64: valueOf(value)})
 	return true, nil
 }
 

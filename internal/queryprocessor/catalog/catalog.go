@@ -44,6 +44,18 @@
 // the columns of the events of a Stream and of a DLQ, and how a statement
 // reads each system view (SystemViewSpecOf).
 //
+// # What a change of the catalog takes away
+//
+// A Data Shard holds a copy of the catalog of Meta, and the keys of the
+// objects that the catalog defines. A change of the catalog that takes an
+// object or a part of it away also deletes those keys on each Data Shard.
+// DropMutations, DroppedSpans, and Diff give the mutations that do so from
+// the definitions alone, so that the entries of the changes and a Data
+// Shard that catches up by the difference of two catalogs delete the same
+// keys. ScheduleLiquidations gives the counts of the scheduled times of the
+// rules of Schedules that a change ends, in the same way for both. The
+// package gives these as values, and the caller builds the commit request.
+//
 // # Catalog versions
 //
 // A snapshot gives its catalog version with its data and its LSN: the LSN of

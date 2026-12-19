@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math"
+	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 func TestEachKeyBeginsWithTheTagOfItsKind(t *testing.T) {
@@ -138,5 +141,87 @@ func TestTheIDCounterPrefixAndTheVarintOfAnIDAreItsValue(t *testing.T) {
 		if got, err := DecodeIDCounter(value); err != nil || got != highest {
 			t.Errorf("DecodeIDCounter of the value of %d from the prefix = %d, %v", highest, got, err)
 		}
+	}
+}
+
+// ListObjects lists the objects of one kind by namespace and then by name,
+// with their names, and fails on a name whose object has no definition of
+// the kind.
+func TestListObjectsListsOneKindByNamespaceAndName(t *testing.T) {
+	m := memState{}
+	m.apply(t, mustBootstrap(t))
+	other := &Namespace{ID: 2}
+	value, err := EncodeDescriptor(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := EncodeNameTarget(other.Object())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m[string(DescriptorKey(2))], m[string(NameKey(NoNamespace, "a"))] = value, target
+	m.put(t, NewStream(10), "z")
+	m.put(t, NewStream(11), "b")
+	m.put(t, newQueue(12), "q")
+	in := func(ns ObjectID, d Descriptor, name string) {
+		target, err := EncodeNameTarget(d.Object())
+		if err != nil {
+			t.Fatal(err)
+		}
+		m[string(NameKey(ns, name))] = target
+	}
+	in(2, NewStream(13), "s")
+	value, err = EncodeDescriptor(NewStream(13))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m[string(DescriptorKey(13))] = value
+	got, err := ListObjects[*Stream](m.scan, m.get)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, o := range got {
+		if o.Def.ID != o.Def.Object().ID {
+			t.Errorf("the stream %s.%s has the definition %d", o.Namespace, o.Name, o.Def.ID)
+		}
+		names = append(names, o.Namespace+"."+o.Name)
+	}
+	if want := []string{"a.s", "public.b", "public.z"}; !slices.Equal(names, want) {
+		t.Errorf("ListObjects of the streams = %v, want %v", names, want)
+	}
+	queues, err := ListObjects[*Queue](m.scan, m.get)
+	if err != nil || len(queues) != 1 || queues[0].Name != "q" {
+		t.Errorf("ListObjects of the queues = %v, %v, want the queue q", queues, err)
+	}
+	delete(m, string(DescriptorKey(11)))
+	if _, err := ListObjects[*Stream](m.scan, m.get); err == nil {
+		t.Error("ListObjects over a name with no definition succeeded, want an error")
+	}
+}
+
+// The limits of a Stream, a Queue, and a Schedule hold each limit that the
+// definition has, and no other.
+func TestTheLimitsOfAnObjectAreThoseOfItsDefinition(t *testing.T) {
+	s := NewStream(1)
+	if got := s.Limits(); got != (Limits{}) {
+		t.Errorf("the limits of a stream with none = %+v, want none", got)
+	}
+	s.HasMaxAge, s.MaxAgeMicros = true, StreamMaxAgeMinMicros
+	s.HasMaxSize, s.MaxSizeBytes = true, 2<<20
+	s.HasMaxSizePerTenant, s.MaxSizePerTenantBytes = true, 1<<20
+	s.OnFull = OnFullDropOldest
+	want := Limits{MaxAge: opt.Some[ids.DurationMicros](StreamMaxAgeMinMicros), MaxSize: opt.Some[uint64](2 << 20), MaxSizePerTenant: opt.Some[uint64](1 << 20), DropOldest: true}
+	if got := s.Limits(); got != want {
+		t.Errorf("the limits of a stream = %+v, want %+v", got, want)
+	}
+	q := newQueue(2)
+	q.HasMaxSize, q.MaxSizeBytes = true, 3<<20
+	if got, want := q.Limits(), (Limits{MaxSize: opt.Some[uint64](3 << 20), IsQueue: true}); got != want {
+		t.Errorf("the limits of a queue = %+v, want %+v", got, want)
+	}
+	sc := newSchedule(3)
+	if got, want := sc.Limits(), (Limits{MaxSize: opt.Some(sc.MaxSizeBytes), IsQueue: true, IsSchedule: true}); got != want {
+		t.Errorf("the limits of a schedule = %+v, want %+v", got, want)
 	}
 }

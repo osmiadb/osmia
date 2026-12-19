@@ -256,7 +256,7 @@ func TestAWorkerWithNoTenantGetsTheEventsOfEveryTenant(t *testing.T) {
 			emitEvents(t, n, def.ID, *def, tn, 1)
 			sh := shardOf(n, tn)
 			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
-				Stream: q.ID, Limits: commitrequest.StreamLimits{MaxSize: limitOf(q.HasMaxSize, q.MaxSizeBytes), IsQueue: true},
+				Stream: q.ID, Limits: adjudicatorLimits(q.Limits()),
 				Event: logentry.StreamEvent{EventID: [16]byte{0x0a, 15: byte(i)}, HasTenant: true, TenantTypeID: testTenantType, Tenant: tn, Payload: eventPayload(t, q.Schema, tn, nil)},
 			}}})
 		}
@@ -298,7 +298,7 @@ func TestTheLeasesOfAQueue(t *testing.T) {
 			t.Helper()
 			id := [16]byte{0x09, 14: byte(sch.Kind), 15: b}
 			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
-				Stream: q.ID, Limits: commitrequest.StreamLimits{MaxSize: limitOf(q.HasMaxSize, q.MaxSizeBytes), IsQueue: true},
+				Stream: q.ID, Limits: adjudicatorLimits(q.Limits()),
 				Event:    logentry.StreamEvent{EventID: id, HasTenant: true, TenantTypeID: testTenantType, Tenant: tn, HasName: name != "", Name: name, Payload: eventPayload(t, q.Schema, tn, []byte{b})},
 				Schedule: sch,
 			}}})

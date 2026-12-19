@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/cron"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // Schedule is the definition of a Schedule: a cron expression whose
@@ -50,6 +51,12 @@ func (*Schedule) Events() *EventSchema { return &noEvents }
 
 // Object returns the kind and the ID of the Schedule.
 func (s *Schedule) Object() NameTarget { return NameTarget{Kind: KindSchedule, ID: s.ID} }
+
+// Limits returns the limits of the ticks of s: a Schedule is a Queue of
+// ticks with a max_size.
+func (s *Schedule) Limits() Limits {
+	return Limits{MaxSize: opt.Some(s.MaxSizeBytes), IsQueue: true, IsSchedule: true}
+}
 
 // Clone returns a copy of s that a change can edit while s stays as it is.
 func (s *Schedule) Clone() *Schedule {

@@ -19,7 +19,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
-	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
@@ -124,9 +123,9 @@ func (it *itMachine) seal(upTo uint64) {
 	if err != nil {
 		it.t.Fatal(err)
 	}
-	b, err := v.BuildSeal(itTable, itType, []SealTarget{{Tenant: itTenant, RowID: upTo}}, []columnar.Column{{ID: 1, Kind: colpart.KindInt64}}, func(r *columnar.Row, _, value []byte) (bool, error) {
+	b, err := v.BuildSeal(itTable, itType, []SealTarget{{Tenant: itTenant, RowID: upTo}}, []colpart.Column{{ID: 1, Kind: colpart.KindInt64}}, func(r *colpart.Row, _, value []byte) (bool, error) {
 		r.KVBytes = uint32(len(value))
-		r.Values = append(r.Values[:0], columnar.Value{Int64: int64(binary.BigEndian.Uint64(value[len(value)-8:]))})
+		r.Values = append(r.Values[:0], colpart.Value{Int64: int64(binary.BigEndian.Uint64(value[len(value)-8:]))})
 		return true, nil
 	})
 	if err == nil {
@@ -300,9 +299,9 @@ func touchChunks(t *testing.T, tn keyspace.Tenant, first uint64, n int) []logent
 }
 
 // itFill fills a row of a build from the value of its row.
-func itFill(r *columnar.Row, _, value []byte) (bool, error) {
+func itFill(r *colpart.Row, _, value []byte) (bool, error) {
 	r.KVBytes = uint32(len(value))
-	r.Values = append(r.Values[:0], columnar.Value{Int64: int64(binary.BigEndian.Uint64(value[len(value)-8:]))})
+	r.Values = append(r.Values[:0], colpart.Value{Int64: int64(binary.BigEndian.Uint64(value[len(value)-8:]))})
 	return true, nil
 }
 
@@ -384,7 +383,7 @@ func TestAnInstallAfterAFullRecordReadsEachRow(t *testing.T) {
 		it.apply(muts...)
 		return it
 	}
-	cols := []columnar.Column{{ID: 1, Kind: colpart.KindInt64}}
+	cols := []colpart.Column{{ID: 1, Kind: colpart.KindInt64}}
 	install := func(t *testing.T, it *itMachine, v *View, b *ProjectionBuild, err error) {
 		t.Helper()
 		if err == nil {

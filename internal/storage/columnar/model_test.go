@@ -38,17 +38,17 @@ var (
 // the file, with the values of its columns.
 type cmFile struct {
 	info PartInfo
-	cols []Column
-	rows []Row
+	cols []colpart.Column
+	rows []colpart.Row
 }
 
 // cmTable is a table of the model.
 type cmTable struct {
 	id     uint64
-	schema []Column
+	schema []colpart.Column
 	// defaults holds the value of each column for a row of a file that does
 	// not hold the column.
-	defaults map[uint64]Value
+	defaults map[uint64]colpart.Value
 	nextCol  uint64
 	files    []*cmFile
 	// next is the next Row ID of each tenant: a seal gives each new row a
@@ -121,7 +121,7 @@ func runColumnarModel(src *choice.Source, maxSteps int, fault bool) (cov cmCover
 		r.stores[i] = s
 	}
 	for _, id := range cmTables {
-		t := &cmTable{id: id, defaults: map[uint64]Value{}, next: map[string]uint64{}}
+		t := &cmTable{id: id, defaults: map[uint64]colpart.Value{}, next: map[string]uint64{}}
 		t.addColumn(src)
 		src.Repeat("column", 2, func(int) { t.addColumn(src) })
 		r.tables = append(r.tables, t)
@@ -172,7 +172,7 @@ func (h *cmHeld) close() {
 // addColumn adds a column of a random kind with a random default value.
 func (t *cmTable) addColumn(src *choice.Source) {
 	t.nextCol++
-	c := Column{ID: t.nextCol, Kind: choice.Pick(src, cmKinds)}
+	c := colpart.Column{ID: t.nextCol, Kind: choice.Pick(src, cmKinds)}
 	if c.Kind == colpart.KindDecimal {
 		c.Scale = uint8(src.IntN(4))
 	}
@@ -311,7 +311,7 @@ func (r *cmRun) installOrDiscard(t *cmTable, add []PartInfo, retire [][sha256.Si
 func (r *cmRun) seal(t *cmTable) error {
 	src := r.src
 	r.cov.seals++
-	var rows []Row
+	var rows []colpart.Row
 	src.Scope("seal", func() {
 		patterns := make([]pattern, len(t.schema))
 		for j := range patterns {
@@ -333,7 +333,7 @@ func (r *cmRun) seal(t *cmTable) error {
 			for range n {
 				t.next[string(tn)] += 1 + mix(t.next[string(tn)]^salt)%3
 				id := t.next[string(tn)]
-				row := Row{EncTenant: tn, RowID: ids.RowID(id), PK: fmt.Appendf(nil, "pk-%s-%d", tn, id), KVBytes: uint32(mix(id) % 4096), Values: make([]Value, len(t.schema))}
+				row := colpart.Row{EncTenant: tn, RowID: ids.RowID(id), PK: fmt.Appendf(nil, "pk-%s-%d", tn, id), KVBytes: uint32(mix(id) % 4096), Values: make([]colpart.Value, len(t.schema))}
 				for j, c := range t.schema {
 					row.Values[j] = patterns[j].value(c.Kind, id)
 				}
@@ -359,7 +359,7 @@ func (r *cmRun) seal(t *cmTable) error {
 
 // splitRows checks the files infos that a build wrote from rows in order,
 // and returns the files of the model.
-func (r *cmRun) splitRows(cols []Column, rows []Row, infos []PartInfo) ([]*cmFile, error) {
+func (r *cmRun) splitRows(cols []colpart.Column, rows []colpart.Row, infos []PartInfo) ([]*cmFile, error) {
 	if len(rows) == 0 {
 		if len(infos) != 0 {
 			return nil, fmt.Errorf("a build of no row wrote %d files", len(infos))
@@ -445,7 +445,7 @@ func (r *cmRun) countShapes(f *cmFile) {
 
 // infoOfRows returns the PartInfo of a file of rows, with no hash and no
 // size.
-func infoOfRows(rows []Row) PartInfo {
+func infoOfRows(rows []colpart.Row) PartInfo {
 	in := PartInfo{RowCount: uint64(len(rows)), MinTenant: rows[0].EncTenant, MaxTenant: rows[len(rows)-1].EncTenant, SingleTenant: true, MinRowID: rows[0].RowID, MaxRowID: rows[0].RowID}
 	in.RowGroups = uint32((len(rows) + colpart.RowGroupRows - 1) / colpart.RowGroupRows)
 	for _, row := range rows {
@@ -494,20 +494,20 @@ func (r *cmRun) rewrite(t *cmTable) error {
 	}
 	// full holds the values of each old row by column, so that keep can
 	// fill the values that the file does not hold.
-	full := map[cmKey]map[uint64]Value{}
-	at := map[cmKey]*Row{}
-	var want []Row
+	full := map[cmKey]map[uint64]colpart.Value{}
+	at := map[cmKey]*colpart.Row{}
+	var want []colpart.Row
 	for _, f := range olds {
 		for i, row := range f.rows {
 			at[cmKey{string(row.EncTenant), uint64(row.RowID)}] = &f.rows[i]
-			vals := map[uint64]Value{}
+			vals := map[uint64]colpart.Value{}
 			for j, c := range f.cols {
 				vals[c.ID] = row.Values[j]
 			}
 			full[cmKey{string(row.EncTenant), uint64(row.RowID)}] = vals
 		}
 	}
-	keeps := func(row *Row) bool {
+	keeps := func(row *colpart.Row) bool {
 		switch filter {
 		case 1:
 			return mix(uint64(row.RowID)^salt)%uint64(every) != 0
@@ -518,7 +518,7 @@ func (r *cmRun) rewrite(t *cmTable) error {
 		}
 		return true
 	}
-	newValue := func(row *Row, j int, c Column) Value {
+	newValue := func(row *colpart.Row, j int, c colpart.Column) colpart.Value {
 		if j == changeCol && mix(uint64(row.RowID)^salt^0x5bd1)%uint64(changeEvery) == 0 {
 			return change.value(c.Kind, uint64(row.RowID))
 		}
@@ -528,19 +528,19 @@ func (r *cmRun) rewrite(t *cmTable) error {
 		return t.defaults[c.ID]
 	}
 	for _, key := range slices.SortedFunc(maps.Keys(full), compareKey) {
-		row := Row{EncTenant: []byte(key.tenant), RowID: ids.RowID(key.rowID)}
+		row := colpart.Row{EncTenant: []byte(key.tenant), RowID: ids.RowID(key.rowID)}
 		if !keeps(&row) {
 			continue
 		}
 		old := at[key]
-		row = Row{EncTenant: old.EncTenant, RowID: ids.RowID(key.rowID), PK: old.PK, KVBytes: old.KVBytes, Values: make([]Value, len(t.schema))}
+		row = colpart.Row{EncTenant: old.EncTenant, RowID: ids.RowID(key.rowID), PK: old.PK, KVBytes: old.KVBytes, Values: make([]colpart.Value, len(t.schema))}
 		for j, c := range t.schema {
 			row.Values[j] = newValue(&row, j, c)
 		}
 		want = append(want, row)
 	}
 	infos, err := r.both(func(s *Store) ([]PartInfo, error) {
-		return s.BuildRewrite(t.id, t.schema, hashesOf(fileInfos(olds)), func(row *Row, present []bool) (bool, error) {
+		return s.BuildRewrite(t.id, t.schema, hashesOf(fileInfos(olds)), func(row *colpart.Row, present []bool) (bool, error) {
 			if !keeps(row) && !r.fault {
 				return false, nil
 			}
@@ -644,13 +644,13 @@ func (r *cmRun) checkHeld(h *cmHeld) error {
 
 // expected returns the rows that a scan of the columns cols of t reads, in
 // the order of their tenants and Row IDs, and the full value of each.
-func (t *cmTable) expected(cols []Column) []cmRead {
+func (t *cmTable) expected(cols []colpart.Column) []cmRead {
 	var out []cmRead
 	for _, f := range t.files {
 		for _, row := range f.rows {
 			e := cmRead{tenant: string(row.EncTenant), rowID: uint64(row.RowID), pk: string(row.PK), kv: row.KVBytes}
 			for _, c := range cols {
-				j := slices.IndexFunc(f.cols, func(fc Column) bool { return fc.ID == c.ID })
+				j := slices.IndexFunc(f.cols, func(fc colpart.Column) bool { return fc.ID == c.ID })
 				var v cmValue
 				if j < 0 {
 					v = cmValue{kind: colpart.KindInvalid, full: t.defaults[c.ID]}
@@ -658,7 +658,7 @@ func (t *cmTable) expected(cols []Column) []cmRead {
 					fv := row.Values[j]
 					v = cmValue{kind: f.cols[j].Kind, full: fv, v: fv, oversized: f.cols[j].Kind == colpart.KindString && !fv.Null && len(fv.String) > MaxStringBytes}
 					if v.oversized {
-						v.v = Value{}
+						v.v = colpart.Value{}
 					}
 				}
 				e.vals = append(e.vals, v)
@@ -684,7 +684,7 @@ type cmRead struct {
 // file does not hold; full then holds its default value.
 type cmValue struct {
 	kind      colpart.Kind
-	v, full   Value
+	v, full   colpart.Value
 	oversized bool
 }
 
@@ -712,7 +712,7 @@ func sameRead(want, got cmRead) bool {
 // scan reads the rows of the table of proj with the columns cols, from the
 // Row Groups that skip does not skip, and the rows of each span that the
 // filter span keeps.
-func scan(proj colpart.TableProjection, cols []Column, skip func(pv colpart.PartView, rg int) bool, span func(s colpart.TenantSpan) bool) ([]cmRead, error) {
+func scan(proj colpart.TableProjection, cols []colpart.Column, skip func(pv colpart.PartView, rg int) bool, span func(s colpart.TenantSpan) bool) ([]cmRead, error) {
 	colIDs := columnIDs(cols)
 	var out []cmRead
 	var b colpart.ColBatch
@@ -795,7 +795,7 @@ func (r *cmRun) checkTable(snap colpart.Snapshot, t *cmTable, exact bool) error 
 	// A projection: every other column of the schema, from an offset, in
 	// reverse order. A column that a change of the table added after a file
 	// is a column that the file does not hold.
-	var cols []Column
+	var cols []colpart.Column
 	for j := int(h % 2); j < len(t.schema); j += 2 {
 		cols = append(cols, t.schema[j])
 	}
@@ -846,7 +846,7 @@ func (r *cmRun) checkPruned(proj colpart.TableProjection, t *cmTable, full []cmR
 	if bytes.Compare(lo, hi) > 0 {
 		lo, hi = hi, lo
 	}
-	match := func(v Value) bool {
+	match := func(v colpart.Value) bool {
 		k := sortKey(v, c.Kind)
 		return !v.Null && bytes.Compare(lo, k) <= 0 && bytes.Compare(k, hi) <= 0
 	}
@@ -865,7 +865,7 @@ func (r *cmRun) checkPruned(proj colpart.TableProjection, t *cmTable, full []cmR
 	if err != nil {
 		return err
 	}
-	byKey := map[cmKey]Value{}
+	byKey := map[cmKey]colpart.Value{}
 	for _, row := range full {
 		byKey[cmKey{row.tenant, row.rowID}] = row.vals[j].full
 	}
@@ -883,7 +883,7 @@ func (r *cmRun) checkPruned(proj colpart.TableProjection, t *cmTable, full []cmR
 // sortKey returns a key of v whose bytes sort as the values do, and that
 // the bounds of a ZoneMap of the kind k bound: the bound of a value of a
 // fixed size, and the bytes of a STRING.
-func sortKey(v Value, k colpart.Kind) []byte {
+func sortKey(v colpart.Value, k colpart.Kind) []byte {
 	if k == colpart.KindString {
 		return v.String
 	}
@@ -1043,12 +1043,12 @@ func mix(x uint64) uint64 {
 }
 
 // value returns the value of the column of the kind k at the row rowID.
-func (p pattern) value(k colpart.Kind, rowID uint64) Value {
+func (p pattern) value(k colpart.Kind, rowID uint64) colpart.Value {
 	h := mix(rowID ^ p.salt)
 	if p.nullEvery > 0 && (h>>40)%p.nullEvery == 0 {
-		return Value{Null: true}
+		return colpart.Value{Null: true}
 	}
-	var v Value
+	var v colpart.Value
 	switch k {
 	case colpart.KindBool:
 		v.Bool = []bool{h&1 == 1, true, rowID%2 == 0}[p.mode]

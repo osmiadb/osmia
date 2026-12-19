@@ -60,7 +60,7 @@ type SealTarget struct {
 // in the Table / State layer: its values for the columns of the build, and
 // KVBytes. r holds the tenant part, the Row ID, and the primary key of the
 // row. It returns false to leave the row out of the files.
-type RowFill func(r *columnar.Row, key, value []byte) (bool, error)
+type RowFill func(r *colpart.Row, key, value []byte) (bool, error)
 
 // ProjectionBuild is the .cpart files that a seal or a rewrite of one table
 // wrote from a View. InstallProjection installs them, or Discard drops
@@ -129,7 +129,7 @@ func hashesOf(parts []columnar.PartInfo) [][sha256.Size]byte {
 // It fails with ErrProjectionStale when a target is a tenant whose purged
 // rows a file holds: no seal copies its rows until the rewrites removed
 // them.
-func (v *View) BuildSeal(tableID ids.ObjectID, typeID ids.TenantTypeID, targets []SealTarget, cols []columnar.Column, fill RowFill) (*ProjectionBuild, error) {
+func (v *View) BuildSeal(tableID ids.ObjectID, typeID ids.TenantTypeID, targets []SealTarget, cols []colpart.Column, fill RowFill) (*ProjectionBuild, error) {
 	b := &ProjectionBuild{view: v, table: tableID, typeID: typeID, seal: true}
 	for _, tg := range targets {
 		bt, err := v.buildTenant(tableID, tg.Tenant)
@@ -153,7 +153,7 @@ func (v *View) BuildSeal(tableID ids.ObjectID, typeID ids.TenantTypeID, targets 
 	}
 	next, stop := iter.Pull2(v.liveRows(tableID, typeID, b.tenants, nil))
 	defer stop()
-	parts, err := v.store.BuildSeal(uint64(tableID), cols, func(r *columnar.Row) (bool, error) {
+	parts, err := v.store.BuildSeal(uint64(tableID), cols, func(r *colpart.Row) (bool, error) {
 		return pullRow(next, r, fill)
 	})
 	if err != nil {
@@ -172,7 +172,7 @@ func (v *View) BuildSeal(tableID ids.ObjectID, typeID ids.TenantTypeID, targets 
 // no row that a purge deleted. fill also fills the rows of old that old
 // does not hold each value of. It fails with ErrProjectionStale when the
 // state of v has no file old.
-func (v *View) BuildRewrite(tableID ids.ObjectID, typeID ids.TenantTypeID, old [sha256.Size]byte, cols []columnar.Column, fill RowFill) (*ProjectionBuild, error) {
+func (v *View) BuildRewrite(tableID ids.ObjectID, typeID ids.TenantTypeID, old [sha256.Size]byte, cols []colpart.Column, fill RowFill) (*ProjectionBuild, error) {
 	b := &ProjectionBuild{view: v, table: tableID, typeID: typeID, old: old}
 	if err := v.rewriteTenants(b); err != nil {
 		return nil, fmt.Errorf("rewrite the file %x of the table %d: %w", old, tableID, err)
@@ -186,7 +186,7 @@ func (v *View) BuildRewrite(tableID ids.ObjectID, typeID ids.TenantTypeID, old [
 	}
 	next, stop := iter.Pull2(v.liveRows(tableID, typeID, b.tenants, func(bt *buildTenant) iter.Seq[uint64] { return bt.marks.All() }))
 	defer stop()
-	parts, err := v.store.BuildRewrite(uint64(tableID), cols, [][sha256.Size]byte{old}, func(r *columnar.Row, present []bool) (bool, error) {
+	parts, err := v.store.BuildRewrite(uint64(tableID), cols, [][sha256.Size]byte{old}, func(r *colpart.Row, present []bool) (bool, error) {
 		bt := tenantOf(r.EncTenant)
 		if bt == nil {
 			return false, fmt.Errorf("the file holds a row of a tenant part %x that it does not list", r.EncTenant)
@@ -203,7 +203,7 @@ func (v *View) BuildRewrite(tableID ids.ObjectID, typeID ids.TenantTypeID, old [
 			return false, err
 		}
 		return fill(r, key, value)
-	}, func(r *columnar.Row) (bool, error) {
+	}, func(r *colpart.Row) (bool, error) {
 		return pullRow(next, r, fill)
 	})
 	if err != nil && defectOn(defectReadSkipsChecksums) && errors.Is(err, diskerr.ErrDataCorrupted) {
@@ -322,7 +322,7 @@ type liveRow struct {
 
 // pullRow fills r with the next row of next that fill keeps, and returns
 // false after the last row.
-func pullRow(next func() (liveRow, error, bool), r *columnar.Row, fill RowFill) (bool, error) {
+func pullRow(next func() (liveRow, error, bool), r *colpart.Row, fill RowFill) (bool, error) {
 	for {
 		lr, err, ok := next()
 		if !ok {
@@ -336,7 +336,7 @@ func pullRow(next func() (liveRow, error, bool), r *columnar.Row, fill RowFill) 
 		if err != nil || keep {
 			return keep, err
 		}
-		*r = columnar.Row{Values: r.Values[:0]}
+		*r = colpart.Row{Values: r.Values[:0]}
 	}
 }
 

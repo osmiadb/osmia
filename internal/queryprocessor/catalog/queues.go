@@ -43,6 +43,16 @@ type Queue struct {
 // Object returns the kind and the ID of the Queue.
 func (q *Queue) Object() NameTarget { return NameTarget{Kind: KindQueue, ID: q.ID} }
 
+// Limits returns the limits of the events of q: a Queue rejects an event
+// that a size limit has no room for.
+func (q *Queue) Limits() Limits {
+	return Limits{
+		MaxSize:          sizeLimit(q.HasMaxSize, q.MaxSizeBytes),
+		MaxSizePerTenant: sizeLimit(q.HasMaxSizePerTenant, q.MaxSizePerTenantBytes),
+		IsQueue:          true,
+	}
+}
+
 // Clone returns a copy of q that a change can edit while q stays as it is.
 func (q *Queue) Clone() *Queue {
 	c := *q

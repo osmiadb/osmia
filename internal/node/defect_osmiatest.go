@@ -7,11 +7,11 @@ import (
 	"slices"
 	"sync/atomic"
 
+	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
 
@@ -104,7 +104,7 @@ func sealDefects(fill statemachine.RowFill) statemachine.RowFill {
 	seq := sealCount.Add(1)
 	var last []byte
 	seen := false
-	return func(r *columnar.Row, key, value []byte) (bool, error) {
+	return func(r *colpart.Row, key, value []byte) (bool, error) {
 		first := !seen || !bytes.Equal(last, r.EncTenant)
 		seen = true
 		last = append(last[:0], r.EncTenant...)

@@ -77,7 +77,7 @@ func emitFor(t *testing.T, sh *shardUnit, id catalog.ObjectID, def catalog.Strea
 	for i, tenant := range tenants {
 		var eid [16]byte
 		eid[0], eid[15] = 0x04, byte(i)
-		ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: limitsOf(def), Event: logentry.StreamEvent{
+		ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: adjudicatorLimits(def.Limits()), Event: logentry.StreamEvent{
 			EventID: eid, HasTenant: true, TenantTypeID: testTenantType, Tenant: tenant, Payload: []byte("dead"),
 		}})
 	}

@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/colproj"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
@@ -173,20 +174,20 @@ type verifyTenant struct {
 // verifyFile is the rows of a tenant in one file.
 type verifyFile struct {
 	min, max ids.RowID
-	cols     []columnar.Column
+	cols     []colpart.Column
 }
 
 // verifyTable adds the tuples of the table id in the state of v to out.
 func verifyTable(v *statemachine.View, id ids.ObjectID, out *ProjectionCheck) error {
-	def, found, err := tableDef(v, id)
+	def, found, err := colproj.TableDef(v, id)
 	if err == nil && !found {
 		err = errors.New("the table has no descriptor")
 	}
 	if err != nil {
 		return diskerr.Corrupted(fmt.Errorf("the projection names a table that has no definition: %w", err))
 	}
-	cols, pos := projected(def)
-	fill := rowFill(def, cols, pos)
+	proj := colproj.New(def)
+	cols, fill := proj.Columns(), proj.Fill
 	// The size that a file holds for a row is the size of the row in the
 	// state of the table when the seal or the rewrite ran. After a change of
 	// the columns it is not the size that the row has now, and a reader
@@ -241,7 +242,7 @@ func verifyTable(v *statemachine.View, id ids.ObjectID, out *ProjectionCheck) er
 			}
 			t.files = append(t.files, f)
 		}
-		err = columnar.Scrub(p, cols, func(r *columnar.Row, present []bool) error {
+		err = columnar.Scrub(p, cols, func(r *colpart.Row, present []bool) error {
 			t, err := tenantOf(r.EncTenant)
 			if err != nil {
 				return err
@@ -287,7 +288,7 @@ func verifyTable(v *statemachine.View, id ids.ObjectID, out *ProjectionCheck) er
 		if err != nil {
 			return err
 		}
-		var r columnar.Row
+		var r colpart.Row
 		present := make([]bool, len(cols))
 		err = v.Scan(lower, upper, func(mapKey, pk []byte) error {
 			_, _, rowID, err := tablekey.DecodeRowIdMapKey(mapKey, ids.TenantTypeID(typeID))
@@ -305,7 +306,7 @@ func verifyTable(v *statemachine.View, id ids.ObjectID, out *ProjectionCheck) er
 			if !found {
 				return diskerr.Corrupted(fmt.Errorf("the row ID map names the row %d, whose key %x has no row", rowID, key))
 			}
-			r = columnar.Row{EncTenant: []byte(enc), RowID: rowID, PK: pk, Values: r.Values[:0]}
+			r = colpart.Row{EncTenant: []byte(enc), RowID: rowID, PK: pk, Values: r.Values[:0]}
 			if _, err := fill(&r, key, value); err != nil {
 				return err
 			}
@@ -326,8 +327,8 @@ func verifyTable(v *statemachine.View, id ids.ObjectID, out *ProjectionCheck) er
 // the tenant would hold for the row rowID: the columns that the file whose
 // rows span rowID has with the same kind, but an oversized STRING value. A
 // row that no file spans holds each column.
-func (t *verifyTenant) mask(rowID ids.RowID, cols []columnar.Column, values []columnar.Value, present []bool) {
-	var fileCols []columnar.Column
+func (t *verifyTenant) mask(rowID ids.RowID, cols []colpart.Column, values []colpart.Value, present []bool) {
+	var fileCols []colpart.Column
 	known := false
 	for _, f := range t.files {
 		if f.min <= rowID && rowID <= f.max {
@@ -336,7 +337,7 @@ func (t *verifyTenant) mask(rowID ids.RowID, cols []columnar.Column, values []co
 		}
 	}
 	for j, c := range cols {
-		has := !known || slices.ContainsFunc(fileCols, func(fc columnar.Column) bool { return fc.ID == c.ID && fc.Kind == c.Kind })
+		has := !known || slices.ContainsFunc(fileCols, func(fc colpart.Column) bool { return fc.ID == c.ID && fc.Kind == c.Kind })
 		if has && c.Kind == colpart.KindString && !values[j].Null && len(values[j].String) > columnar.MaxStringBytes {
 			has = false
 		}
@@ -354,7 +355,7 @@ const (
 // appendTuple appends to b the projected tuple of the row r of the table id
 // with the columns cols, of which present names those that the tuple holds.
 // The tuple holds the size of the row when sizes is true.
-func appendTuple(b []byte, id ids.ObjectID, r *columnar.Row, sizes bool, cols []columnar.Column, present []bool) []byte {
+func appendTuple(b []byte, id ids.ObjectID, r *colpart.Row, sizes bool, cols []colpart.Column, present []bool) []byte {
 	b = binary.AppendUvarint(b, uint64(id))
 	b = binary.AppendUvarint(b, uint64(len(r.EncTenant)))
 	b = append(b, r.EncTenant...)

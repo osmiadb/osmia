@@ -644,10 +644,10 @@ func eventLimits(c catalog.Reader, id catalog.ObjectID, kind catalog.ObjectKind,
 		Namespace:   func(*catalog.Namespace) limited { return none() },
 		NominalType: func(*catalog.NominalType) limited { return none() },
 		Table:       func(*catalog.Table) limited { return none() },
-		Stream:      func(s *catalog.Stream) limited { return limited{&s.Schema, streamLimits(s)} },
-		Queue:       func(q *catalog.Queue) limited { return limited{&q.Schema, queueLimits(q)} },
+		Stream:      func(s *catalog.Stream) limited { return limited{&s.Schema, adjudicatorLimits(s.Limits())} },
+		Queue:       func(q *catalog.Queue) limited { return limited{&q.Schema, adjudicatorLimits(q.Limits())} },
 		Consumer:    func(*catalog.Consumer) limited { return none() },
-		Schedule:    func(s *catalog.Schedule) limited { return limited{s.Events(), scheduleLimits(s)} },
+		Schedule:    func(s *catalog.Schedule) limited { return limited{s.Events(), adjudicatorLimits(s.Limits())} },
 	})
 	if l.events == nil {
 		return eventDef{}, catalog.NotFound(kind.ObjectType(), name)
@@ -749,43 +749,13 @@ func objectExists(c catalog.Reader, id catalog.ObjectID, kind catalog.ObjectKind
 	return nil
 }
 
-// streamLimits returns the limits of the events of s, as the Adjudicator
+// adjudicatorLimits returns the limits l of the catalog as the Adjudicator
 // takes them.
-func streamLimits(s *catalog.Stream) commitrequest.StreamLimits {
-	lim := commitrequest.StreamLimits{
-		MaxSize:          limitOf(s.HasMaxSize, s.MaxSizeBytes),
-		MaxSizePerTenant: limitOf(s.HasMaxSizePerTenant, s.MaxSizePerTenantBytes),
-		DropOldest:       s.OnFull == catalog.OnFullDropOldest,
-	}
-	if s.HasMaxAge {
-		lim.MaxAge = opt.Some(ids.DurationMicros(s.MaxAgeMicros))
-	}
-	return lim
-}
-
-// queueLimits returns the limits of the events of q, as the Adjudicator
-// takes them: a Queue rejects an event that a size limit has no room for.
-func queueLimits(q *catalog.Queue) commitrequest.StreamLimits {
+func adjudicatorLimits(l catalog.Limits) commitrequest.StreamLimits {
 	return commitrequest.StreamLimits{
-		MaxSize:          limitOf(q.HasMaxSize, q.MaxSizeBytes),
-		MaxSizePerTenant: limitOf(q.HasMaxSizePerTenant, q.MaxSizePerTenantBytes),
-		IsQueue:          true,
+		MaxAge: l.MaxAge, MaxSize: l.MaxSize, MaxSizePerTenant: l.MaxSizePerTenant,
+		DropOldest: l.DropOldest, IsQueue: l.IsQueue, IsSchedule: l.IsSchedule,
 	}
-}
-
-// scheduleLimits returns the limits of the ticks of s, as the Adjudicator
-// takes them: a Schedule is a Queue of ticks with a max_size.
-func scheduleLimits(s *catalog.Schedule) commitrequest.StreamLimits {
-	return commitrequest.StreamLimits{MaxSize: opt.Some(s.MaxSizeBytes), IsQueue: true, IsSchedule: true}
-}
-
-// limitOf returns the size limit bytes of the catalog when has is true, and
-// no limit otherwise.
-func limitOf(has bool, bytes uint64) opt.Val[uint64] {
-	if !has {
-		return opt.None[uint64]()
-	}
-	return opt.Some(bytes)
 }
 
 // hasEmit reports whether ops has an event: of an EMIT, of an EMIT ASYNC

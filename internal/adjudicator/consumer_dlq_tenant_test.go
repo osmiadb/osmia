@@ -17,7 +17,7 @@ import (
 // insertDLQ returns an INSERT INTO dead_letters() of one event of the
 // tenant with n bytes of payload into the DLQ of c, with the ID id.
 func insertDLQ(c Consumer, tenant string, n int, id uint32) commitrequest.ConsumerInsertDLQ {
-	ev := logentry.StreamEvent{HasTenant: true, TenantTypeID: testTenantType, Tenant: tenant, Payload: make([]byte, n)}
+	ev := logentry.StreamEvent{HasTenant: true, TenantTypeID: testTenantType, Tenant: tenant, Payload: logentry.NewEventBytes(make([]byte, n))}
 	ev.EventID = [16]byte{0x0d, 12: byte(id >> 24), 13: byte(id >> 16), 14: byte(id >> 8), 15: byte(id)}
 	return commitrequest.ConsumerInsertDLQ{Stream: c.Stream, Consumer: c.ID, Event: ev, Reason: consumerkey.DeadLetterTerm}
 }

@@ -112,7 +112,7 @@ func settleReceipt(tx Txn, s settlement) error {
 	}
 	op := commitrequest.ConsumerSettle{
 		Stream: s.Target.Stream, Consumer: rc.ObjectID, Tenant: rc.Tenant,
-		EventID: rc.EventID, SeekEpoch: rc.SeekEpoch, Token: rc.Token,
+		EventID: rc.EventID, SeekEpoch: rc.SeekEpoch, Token: rc.Token.Raw(),
 	}
 	if s.HasDelay {
 		op.Delay = opt.Some(ids.DurationMicros(s.Delay.Micros()))

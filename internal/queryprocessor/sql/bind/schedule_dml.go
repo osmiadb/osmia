@@ -107,12 +107,12 @@ func (b binder) useSchedule(name *syntax.ObjectName) (Stream, error) {
 // noScheduleEvents fails with INVALID_REQUEST when the name name of the
 // statement stmt, which adds events or cancels a scheduled event, names a
 // Schedule: only the automatic firing and TRIGGER SCHEDULE add ticks.
-func (b binder) noScheduleEvents(name *syntax.ObjectName, stmt string) error {
+func (b binder) noScheduleEvents(name *syntax.ObjectName, stmt dberr.ConstMsg) error {
 	target, _, found, err := lookupObject(name, b.catalog.Uses)
 	if err != nil || !found || target.Kind != catalog.KindSchedule {
 		return nil
 	}
 	fullID := dberr.Qualified(schemaIdent(name.Schema), dberr.IdentOf(name.Name))
-	return at(dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s does not take the schedule %s, whose ticks only its automatic firing and TRIGGER SCHEDULE add", dberr.Sprintf("%s", stmt), fullID),
+	return at(dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s does not take the schedule %s, whose ticks only its automatic firing and TRIGGER SCHEDULE add", dberr.Const(stmt), fullID),
 		dberr.Field(reasons.MetadataObjectType, catalog.ObjectSchedule), dberr.FieldIdent(reasons.MetadataObjectName, fullID)), name.Pos())
 }

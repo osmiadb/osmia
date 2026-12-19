@@ -44,16 +44,16 @@ func dumpTo(b *strings.Builder, n any) {
 	case *Literal:
 		switch n.Kind {
 		case LiteralString:
-			w("'%s'", n.Text)
+			w("'%s'", n.Text.Raw())
 		case LiteralBytes:
-			w("x'%s'", n.Text)
+			w("x'%s'", n.Text.Raw())
 		case LiteralNull:
 			w("NULL")
 		case LiteralInt, LiteralDecimal, LiteralFloat, LiteralBool:
-			w("%s", n.Text)
+			w("%s", n.Text.Raw())
 		}
 	case *TypedLiteral:
-		w("(%s '%s')", typeName(n.Type), n.Text)
+		w("(%s '%s')", typeName(n.Type), n.Text.Raw())
 	case *Param:
 		w("$%s", n.Name)
 	case *ColumnRef:

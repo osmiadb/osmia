@@ -564,11 +564,11 @@ func (tableFunctions) ScheduledEvents(functions.Signature) tableKernel {
 // objectArg returns the argument of the call c of a table function, the
 // name of an object, with or without its namespace. what names the kinds of
 // the object in an error. An expression fails with TYPE_MISMATCH.
-func objectArg(c *call, what string) (*syntax.ObjectName, error) {
+func objectArg(c *call, what dberr.ConstMsg) (*syntax.ObjectName, error) {
 	arg := c.written[0]
 	ref, ok := arg.(*syntax.ColumnRef)
 	if !ok || len(ref.Parts) > 2 {
-		return nil, mismatch(arg.Pos(), dberr.Sprintf("the function %s takes the name of %s as its argument 1, not an expression", dberr.IdentOf(c.fn), dberr.Sprintf("%s", what)))
+		return nil, mismatch(arg.Pos(), dberr.Sprintf("the function %s takes the name of %s as its argument 1, not an expression", dberr.IdentOf(c.fn), dberr.Const(what)))
 	}
 	if len(ref.Parts) == 2 {
 		return syntax.QualifiedObjectName(ref.Parts[0], ref.Parts[1]), nil

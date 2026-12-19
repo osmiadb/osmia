@@ -101,7 +101,7 @@ func TestANameIsTakenAsTheTransactionSeesIt(t *testing.T) {
 	held := [16]byte{0xff}
 	tx := New(newSnapshot(7, string(key), string(streamkey.EncodeStreamEventIDValue(held))), &counter{}, request(t))
 	emit := func(name string, id byte, ignore bool) (Emitted, error) {
-		e := logentry.StreamEvent{EventID: [16]byte{id}, HasName: true, Name: name}
+		e := logentry.StreamEvent{EventID: [16]byte{id}, HasName: true, Name: logentry.NewEventText(name)}
 		return tx.Emit(stream, catalog.KindStream, "public.s", qualifiedIdent("public.s"), e, scheduled(uint64(id), ignore), 10)
 	}
 	exists := func(what string, err error) {
@@ -116,13 +116,13 @@ func TestANameIsTakenAsTheTransactionSeesIt(t *testing.T) {
 			t.Fatalf("%s = %+v, %v, want the event %d", what, got, err, index)
 		}
 		r, err := streamkey.DecodeReceipt(got.Receipt)
-		if err != nil || r != (streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: stream, EventID: [16]byte{id}, Token: uint64(id)}) {
+		if err != nil || r != (streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: stream, EventID: [16]byte{id}, Token: streamkey.NewReceiptToken(uint64(id))}) {
 			t.Errorf("%s has the receipt %+v, %v, want the receipt of the event %d", what, r, err, id)
 		}
 	}
 	cancel := func(id [16]byte, token uint64) {
 		t.Helper()
-		if err := tx.Cancel(streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: stream, EventID: id, Token: token}); err != nil {
+		if err := tx.Cancel(streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: stream, EventID: id, Token: streamkey.NewReceiptToken(token)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -170,12 +170,12 @@ func TestANameIsTakenAsTheTransactionSeesIt(t *testing.T) {
 // operations of the CANCELs need no definition of their Stream.
 func TestTheCancelsOfATransaction(t *testing.T) {
 	tx := New(newSnapshot(7), &counter{}, request(t))
-	r := streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: 3, EventID: [16]byte{1}, Token: 5, Tenant: keyspace.ForTenant(typestest.TenantTypeID, "acme")}
+	r := streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: 3, EventID: [16]byte{1}, Token: streamkey.NewReceiptToken(5), Tenant: keyspace.ForTenant(typestest.TenantTypeID, "acme")}
 	if err := tx.Cancel(r); err != nil {
 		t.Fatal(err)
 	}
 	other := r
-	other.Token++
+	other.Token = streamkey.NewReceiptToken(other.Token.Raw() + 1)
 	if err := tx.Cancel(other); err != nil {
 		t.Fatal(err)
 	}
@@ -209,7 +209,7 @@ func TestTheCancelsOfATransaction(t *testing.T) {
 // results of the transaction.
 func TestTheCommitFailsWhenTheAdjudicatorIgnoresAnEvent(t *testing.T) {
 	tx := New(newSnapshot(7), &counter{}, request(t))
-	if _, err := tx.Emit(1, catalog.KindStream, "public.s", qualifiedIdent("public.s"), logentry.StreamEvent{HasName: true, Name: "n"}, scheduled(1, true), 10); err != nil {
+	if _, err := tx.Emit(1, catalog.KindStream, "public.s", qualifiedIdent("public.s"), logentry.StreamEvent{HasName: true, Name: logentry.NewEventText("n")}, scheduled(1, true), 10); err != nil {
 		t.Fatal(err)
 	}
 	finalize := tx.finalize()
@@ -241,10 +241,10 @@ func TestOnlyAnEventThatCanStayScheduledHoldsItsName(t *testing.T) {
 		{commitrequest.Schedule{Kind: commitrequest.ScheduleAfter, AfterMicros: 1}, true},
 	} {
 		name := fmt.Sprintf("n%d", i)
-		if _, err := tx.Emit(1, catalog.KindStream, "public.s", qualifiedIdent("public.s"), logentry.StreamEvent{EventID: [16]byte{byte(2 * i)}, HasName: true, Name: name}, c.sch, 10); err != nil {
+		if _, err := tx.Emit(1, catalog.KindStream, "public.s", qualifiedIdent("public.s"), logentry.StreamEvent{EventID: [16]byte{byte(2 * i)}, HasName: true, Name: logentry.NewEventText(name)}, c.sch, 10); err != nil {
 			t.Fatal(err)
 		}
-		got, err := tx.Emit(1, catalog.KindStream, "public.s", qualifiedIdent("public.s"), logentry.StreamEvent{EventID: [16]byte{byte(2*i + 1)}, HasName: true, Name: name}, scheduled(1, true), 10)
+		got, err := tx.Emit(1, catalog.KindStream, "public.s", qualifiedIdent("public.s"), logentry.StreamEvent{EventID: [16]byte{byte(2*i + 1)}, HasName: true, Name: logentry.NewEventText(name)}, scheduled(1, true), 10)
 		if err != nil || got.Ignored != c.holds {
 			t.Errorf("an EMIT of the name of an event with the schedule %+v = %+v, %v, want Ignored %t", c.sch, got, err, c.holds)
 		}

@@ -228,7 +228,7 @@ func parseDropOutbox(sql string) (dropScope, bool) {
 		if !ok || lit.Kind != syntax.LiteralString {
 			return dropScope{}, false
 		}
-		ref := lit.Text
+		ref := lit.Text.Raw()
 		if name := d.TenantType.Name.Name; name != sqlmodel.TenantTypeName {
 			ref = name + sqlmodel.TenantRefSep + ref
 		}

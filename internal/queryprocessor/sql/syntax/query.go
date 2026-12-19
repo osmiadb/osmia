@@ -93,7 +93,7 @@ func (p *parser) orderSwitch() *OrderSwitch {
 	sw.Param = p.param(p.expect(tParam))
 	if p.acceptKeyword("DEFAULT") {
 		dt := p.expect(tString)
-		sw.Default = &Literal{At: dt.pos, Kind: LiteralString, Text: dt.text}
+		sw.Default = &Literal{At: dt.pos, Kind: LiteralString, Text: NewLiteralText(dt.text)}
 	}
 	for first := true; ; first = false {
 		var whenAt int
@@ -109,7 +109,7 @@ func (p *parser) orderSwitch() *OrderSwitch {
 		p.expectKeyword("THEN")
 		sw.Branches = append(sw.Branches, &OrderWhen{
 			At:      whenAt,
-			Label:   &Literal{At: lt.pos, Kind: LiteralString, Text: lt.text},
+			Label:   &Literal{At: lt.pos, Kind: LiteralString, Text: NewLiteralText(lt.text)},
 			OrderBy: p.orderItems(),
 		})
 	}

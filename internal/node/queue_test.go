@@ -62,7 +62,7 @@ func emitQueue(t *testing.T, n *Node, q catalog.Queue, b byte, size int) error {
 		StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
 			Stream: logentry.StreamID(q.ID),
 			Limits: adjudicatorLimits(q.Limits()),
-			Event:  logentry.StreamEvent{EventID: [16]byte{0x07, 15: b}, Payload: eventPayload(t, q.Schema, "", bytes.Repeat([]byte{b}, size))},
+			Event:  logentry.StreamEvent{EventID: [16]byte{0x07, 15: b}, Payload: logentry.NewEventBytes(eventPayload(t, q.Schema, "", bytes.Repeat([]byte{b}, size)))},
 		}},
 	})
 	if err != nil {

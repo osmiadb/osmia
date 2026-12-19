@@ -137,8 +137,8 @@ func (e *streamEnv) emit(stream logentry.StreamID, tenant string, size int, lim 
 	e.ids++
 	return commitrequest.StreamEmit{Stream: stream, Limits: lim, Event: logentry.StreamEvent{
 		EventID: emitID(e.ids), HasTenant: tenant != "", TenantTypeID: testTenantType, Tenant: tenant,
-		Headers: []logentry.StreamHeader{{Name: "h", Value: "v"}},
-		Payload: bytes.Repeat([]byte{'p'}, size-2),
+		Headers: []logentry.StreamHeader{{Name: "h", Value: logentry.NewEventText("v")}},
+		Payload: logentry.NewEventBytes(bytes.Repeat([]byte{'p'}, size-2)),
 	}}
 }
 
@@ -170,7 +170,7 @@ func after(e commitrequest.StreamEmit, d time.Duration, token uint64) commitrequ
 // named returns e with the name name, which ignores a conflict when ignore
 // is true.
 func named(e commitrequest.StreamEmit, name string, ignore bool) commitrequest.StreamEmit {
-	e.Event.HasName, e.Event.Name, e.Schedule.IgnoreConflict = true, name, ignore
+	e.Event.HasName, e.Event.Name, e.Schedule.IgnoreConflict = true, logentry.NewEventText(name), ignore
 	return e
 }
 
@@ -366,7 +366,7 @@ func (m streamModel) apply(ops []commitrequest.StreamOp, now int64) modelEffect 
 			s, lim, tenant := out.stream(op.Stream), op.Limits, op.Event.Tenant
 			ofTenant := func(ev modelEvent) bool { return ev.tenant == tenant }
 			if op.Event.HasName && slices.ContainsFunc(s.events, func(ev modelEvent) bool {
-				return ev.scheduled && ev.tenant == tenant && ev.hasName && ev.name == op.Event.Name
+				return ev.scheduled && ev.tenant == tenant && ev.hasName && ev.name == op.Event.Name.Raw()
 			}) {
 				if !op.Schedule.IgnoreConflict {
 					return reject(reasons.NamedEventExists)
@@ -403,7 +403,7 @@ func (m streamModel) apply(ops []commitrequest.StreamOp, now int64) modelEffect 
 			}
 			ev := modelEvent{
 				tenant: tenant, seq: s.nextSeq, emitted: now, visible: visible, scheduled: visible > now, pos: s.end, size: size,
-				id: op.Event.EventID, token: sch.Token, hasName: op.Event.HasName, name: op.Event.Name,
+				id: op.Event.EventID, token: sch.Token, hasName: op.Event.HasName, name: op.Event.Name.Raw(),
 			}
 			if sch.Kind == commitrequest.ScheduleAfter {
 				ev.after = int64(sch.AfterMicros)
@@ -572,7 +572,7 @@ func (e *streamEnv) check(t *testing.T, m streamModel) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if rec.Seq != ev.seq || rec.EmittedAt != ev.emitted || rec.VisibleAt != ev.visible || rec.Tenant != ev.tenant || rec.Size() != ev.size || rec.HasName != ev.hasName || rec.Name != ev.name {
+			if rec.Seq != ev.seq || rec.EmittedAt != ev.emitted || rec.VisibleAt != ev.visible || rec.Tenant != ev.tenant || rec.Size() != ev.size || rec.HasName != ev.hasName || rec.Name.Raw() != ev.name {
 				t.Fatalf("stream %d has the event %+v at the position %d, want %+v", id, rec, ev.pos, ev)
 			}
 		}
@@ -605,7 +605,7 @@ func checkEmits(t *testing.T, ops []commitrequest.StreamOp, ans Answer, ignored 
 			continue
 		}
 		r, err := streamkey.DecodeReceipt(got.Receipt)
-		want := streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: e.Stream, EventID: e.Event.EventID, Token: e.Schedule.Token, Tenant: tenantKey(e.Event.Tenant)}
+		want := streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: e.Stream, EventID: e.Event.EventID, Token: streamkey.NewReceiptToken(e.Schedule.Token), Tenant: tenantKey(e.Event.Tenant)}
 		if err != nil || r != want {
 			t.Fatalf("emit %d has the receipt %+v, %v, want %+v", i, r, err, want)
 		}

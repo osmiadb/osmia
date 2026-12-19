@@ -95,7 +95,7 @@ func (r *Recording) MarshalJSON() ([]byte, error) {
 func (r *Recording) UnmarshalJSON(data []byte) error {
 	var saved savedRecording
 	if err := json.Unmarshal(data, &saved); err != nil {
-		return fmt.Errorf("read a recording: %w", err)
+		return fmt.Errorf("read a recording: invalid JSON of %d bytes", len(data))
 	}
 	nodes := map[uint64]*node{}
 	for _, sn := range saved.Nodes {
@@ -141,7 +141,7 @@ func (r *Recording) UnmarshalJSON(data []byte) error {
 	start := &Mem{root: root, locked: map[*node]bool{}}
 	now, err := crashed(start, ops, saved.NextID, KeepUnsynced)
 	if err != nil {
-		return fmt.Errorf("read a recording: %w", err)
+		return fmt.Errorf("read a recording: invalid JSON of %d bytes", len(data))
 	}
 	r.Mem, r.start, r.ops = now, start, ops
 	r.record = func(op Op) { r.ops = append(r.ops, op) }

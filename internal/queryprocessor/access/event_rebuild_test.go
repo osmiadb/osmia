@@ -60,7 +60,7 @@ func TestBuilderBuildsAnEventWithTheDefinitionOfTheCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := logentry.StreamEvent{EventID: [16]byte{9}, HasName: true, Name: "n", Headers: []logentry.StreamHeader{{Name: "h", Value: "v"}}, Payload: payload}
+	e := logentry.StreamEvent{EventID: [16]byte{9}, HasName: true, Name: logentry.NewEventText("n"), Headers: []logentry.StreamHeader{{Name: "h", Value: logentry.NewEventText("v")}}, Payload: logentry.NewEventBytes(payload)}
 	var defaults []string
 	b := Builder{Default: func(d *catalog.Table, c catalog.Column) (types.Value, error) {
 		if d.ID != 7 || len(d.Columns) != len(def.Columns) {
@@ -76,7 +76,7 @@ func TestBuilderBuildsAnEventWithTheDefinitionOfTheCommit(t *testing.T) {
 	if !slices.Equal(defaults, []string{"x"}) {
 		t.Errorf("Default gave the columns %v, want x alone", defaults)
 	}
-	values := decodeAll(t, def.Columns, got.Payload)
+	values := decodeAll(t, def.Columns, got.Payload.Bytes())
 	wantShape := types.StructValue([]types.Value{types.Int64Value(4)})
 	want := []types.Value{types.Int64Value(3), wantShape, types.StringValue("at the transaction time")}
 	for i, v := range values {
@@ -84,10 +84,10 @@ func TestBuilderBuildsAnEventWithTheDefinitionOfTheCommit(t *testing.T) {
 			t.Errorf("the column %s of the event built again = %v, want %v", def.Columns[i].Name, v, want[i])
 		}
 	}
-	if err := DecodeEventColumnsInto(old.Columns, nil, got.Payload, make([]types.Value, len(old.Columns))); err == nil {
+	if err := DecodeEventColumnsInto(old.Columns, nil, got.Payload.Bytes(), make([]types.Value, len(old.Columns))); err == nil {
 		t.Error("the event built again still has a field of the dropped column d")
 	}
-	got.Payload, e.Payload = nil, nil
+	got.Payload, e.Payload = logentry.EventBytes{}, logentry.EventBytes{}
 	if got.EventID != e.EventID || got.Name != e.Name || !slices.Equal(got.Headers, e.Headers) {
 		t.Errorf("the event built again is %+v, want the parts of %+v", got, e)
 	}
@@ -108,18 +108,18 @@ func TestBuilderRefusesAnEventThatANewRuleOrTheLimitWouldCheck(t *testing.T) {
 	b := Builder{Default: func(*catalog.Table, catalog.Column) (types.Value, error) { return types.StringValue("v"), nil }}
 	kept := catalog.Check{ID: 1, Name: "kept", Condition: catalog.Expression{SQL: "k > 0"}}
 	old.Checks, def.Checks = []catalog.Check{kept}, []catalog.Check{kept}
-	if _, err := b.Event(old, s, logentry.StreamEvent{Payload: payload}); err != nil {
+	if _, err := b.Event(old, s, logentry.StreamEvent{Payload: logentry.NewEventBytes(payload)}); err != nil {
 		t.Errorf("Event with the CHECK constraint that built it: %v", err)
 	}
 	def.Checks = append(def.Checks, catalog.Check{ID: 2, Name: "x_ok", Condition: catalog.Expression{SQL: "x <> ''"}})
-	if _, err := b.Event(old, s, logentry.StreamEvent{Payload: payload}); !errors.Is(err, txn.ErrNewRule) {
+	if _, err := b.Event(old, s, logentry.StreamEvent{Payload: logentry.NewEventBytes(payload)}); !errors.Is(err, txn.ErrNewRule) {
 		t.Errorf("Event with a new CHECK constraint = %v, want txn.ErrNewRule", err)
 	}
 	def.Checks = def.Checks[:1]
 	big := Builder{Default: func(*catalog.Table, catalog.Column) (types.Value, error) {
 		return types.StringValue(strings.Repeat("x", eventMaxBytes)), nil
 	}}
-	_, err = big.Event(old, s, logentry.StreamEvent{Payload: payload})
+	_, err = big.Event(old, s, logentry.StreamEvent{Payload: logentry.NewEventBytes(payload)})
 	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.SizeLimitExceeded {
 		t.Errorf("Event over the limit of an event = %v, want SIZE_LIMIT_EXCEEDED", err)
 	}
@@ -150,7 +150,7 @@ func TestBuilderChecksTheValuesOfAnEventBuiltAgain(t *testing.T) {
 				t.Fatal(err)
 			}
 			b := Builder{Default: func(*catalog.Table, catalog.Column) (types.Value, error) { return c.value, nil }}
-			_, err = b.Event(old, catalog.StreamRef{Kind: catalog.KindQueue, ID: 7, Events: def, Name: "public.ev", NameIdent: identOf("public", "ev")}, logentry.StreamEvent{Payload: payload})
+			_, err = b.Event(old, catalog.StreamRef{Kind: catalog.KindQueue, ID: 7, Events: def, Name: "public.ev", NameIdent: identOf("public", "ev")}, logentry.StreamEvent{Payload: logentry.NewEventBytes(payload)})
 			e, ok := errors.AsType[*dberr.Error](err)
 			if !ok || e.Reason() != c.reason {
 				t.Fatalf("Event = %v, want %s", err, c.reason.Reason())

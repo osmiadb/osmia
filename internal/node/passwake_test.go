@@ -162,7 +162,7 @@ func TestAWokenPassReadsTheEntryThatWokeIt(t *testing.T) {
 		var eid [16]byte
 		eid[0] = 0x03
 		ans, err := sh.adj.Load().Commit(t.Context(), commitrequest.Request{Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), StreamOps: []commitrequest.StreamOp{
-			commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: adjudicatorLimits(def.Limits()), Event: logentry.StreamEvent{EventID: eid, HasTenant: true, TenantTypeID: testTenantType, Tenant: b, Payload: []byte("held")}},
+			commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: adjudicatorLimits(def.Limits()), Event: logentry.StreamEvent{EventID: eid, HasTenant: true, TenantTypeID: testTenantType, Tenant: b, Payload: logentry.NewEventBytes([]byte("held"))}},
 		}})
 		if err != nil || ans.Kind != commitrequest.Committed || ans.LSN != held {
 			t.Fatalf("the commit of the held entry = %+v, %v, want committed at LSN %d", ans, err, held)
@@ -204,7 +204,7 @@ func TestAMoveToTheDLQThatStopsWakesThePass(t *testing.T) {
 		next := uint32(0)
 		insert := func(payload int) commitrequest.StreamOp {
 			next++
-			ev := logentry.StreamEvent{HasTenant: true, TenantTypeID: testTenantType, Tenant: "tenant-a", Payload: make([]byte, payload)}
+			ev := logentry.StreamEvent{HasTenant: true, TenantTypeID: testTenantType, Tenant: "tenant-a", Payload: logentry.NewEventBytes(make([]byte, payload))}
 			ev.EventID = [16]byte{0x0d, 12: byte(next >> 24), 13: byte(next >> 16), 14: byte(next >> 8), 15: byte(next)}
 			return commitrequest.ConsumerInsertDLQ{Stream: def.ID, Consumer: id, Event: ev, Reason: consumerkey.DeadLetterTerm}
 		}

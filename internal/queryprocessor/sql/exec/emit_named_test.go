@@ -43,7 +43,7 @@ func (n *namedEmits) Emit(_ catalog.ObjectID, _ catalog.ObjectKind, _ string, _ 
 		return txn.Emitted{}, errors.New("an event that ignores a conflict of names and has no name")
 	}
 	n.got = append(n.got, namedEmit{event: e, schedule: sch})
-	if e.HasName && n.taken[e.Name] {
+	if e.HasName && n.taken[e.Name.Raw()] {
 		if sch.IgnoreConflict {
 			return txn.Emitted{Ignored: true}, nil
 		}
@@ -57,7 +57,7 @@ func (n *namedEmits) Emit(_ catalog.ObjectID, _ catalog.ObjectKind, _ string, _ 
 func (e namedEmit) String() string {
 	name := "-"
 	if e.event.HasName {
-		name = e.event.Name
+		name = e.event.Name.Raw()
 	}
 	if e.schedule.IgnoreConflict {
 		return name + " ignore"

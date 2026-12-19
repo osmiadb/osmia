@@ -47,7 +47,7 @@ func deliveryReceipt(t *testing.T, consumer uint64, tn tenant.Key) string {
 // object and an event of the tenant tn, or of no tenant for the zero Key.
 func receiptOfKind(t *testing.T, kind streamkey.ReceiptKind, object uint64, tn tenant.Key) string {
 	t.Helper()
-	r := streamkey.Receipt{Kind: kind, ObjectID: ids.ObjectID(object), EventID: [16]byte{1}, SeekEpoch: 1, Token: 7}
+	r := streamkey.Receipt{Kind: kind, ObjectID: ids.ObjectID(object), EventID: [16]byte{1}, SeekEpoch: 1, Token: streamkey.NewReceiptToken(7)}
 	if id, ok := tn.Get(); ok {
 		r.Tenant = keyspace.ForTenant(ids.TenantTypeID(tn.TypeID()), id)
 	}

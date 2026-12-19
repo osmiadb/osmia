@@ -22,7 +22,7 @@ import (
 // of a conflict, or of a defect.
 func TestTheErrorsThatARowCatches(t *testing.T) {
 	limit := func(v string) error {
-		return dberr.New(reasons.SizeLimitExceeded, "too large", dberr.Field(reasons.MetadataLimit, v))
+		return dberr.New(reasons.SizeLimitExceeded, "too large", dberr.Field(reasons.MetadataLimit, dberr.ConstMsg(v)))
 	}
 	for _, c := range []struct {
 		err   error

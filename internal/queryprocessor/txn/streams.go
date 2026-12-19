@@ -506,7 +506,7 @@ func (t *Tx) Emit(id catalog.ObjectID, kind catalog.ObjectKind, name string, nam
 	var nameKey, idKey []byte
 	if e.HasName {
 		var err error
-		if nameKey, err = streamkey.StreamSchedByNameKey(id, tn, e.Name); err != nil {
+		if nameKey, err = streamkey.StreamSchedByNameKey(id, tn, e.Name.Raw()); err != nil {
 			return Emitted{}, err
 		}
 		if idKey, err = streamkey.StreamSchedByIDKey(id, tn, e.EventID); err != nil {
@@ -527,7 +527,7 @@ func (t *Tx) Emit(id catalog.ObjectID, kind catalog.ObjectKind, name string, nam
 		}
 	}
 	var receipt string
-	rc := streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: id, EventID: e.EventID, Token: sch.Token, Tenant: tn}
+	rc := streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: id, EventID: e.EventID, Token: streamkey.NewReceiptToken(sch.Token), Tenant: tn}
 	if sch.Kind != commitrequest.ScheduleNone {
 		var err error
 		if receipt, err = streamkey.EncodeReceipt(rc); err != nil {
@@ -635,7 +635,7 @@ func (t *Tx) Cancel(r streamkey.Receipt) error {
 	if err != nil {
 		return err
 	}
-	op := commitrequest.StreamCancel{Stream: r.ObjectID, Tenant: r.Tenant, EventID: r.EventID, Token: r.Token}
+	op := commitrequest.StreamCancel{Stream: r.ObjectID, Tenant: r.Tenant, EventID: r.EventID, Token: r.Token.Raw()}
 	size, err := op.MaxWrites()
 	if err != nil {
 		return err
@@ -685,7 +685,7 @@ func (t *Tx) CancelNamed(id catalog.ObjectID, kind catalog.ObjectKind, stream st
 		if err != nil {
 			return false, err
 		}
-		ev.receipt.Token = sched.Token
+		ev.receipt.Token = streamkey.NewReceiptToken(sched.Token)
 	}
 	if err := t.NameReceipt(ev.receipt); err != nil {
 		return false, err
@@ -1044,7 +1044,7 @@ func (t *Tx) eventAgain(stream catalog.ObjectID, name string, nameIdent dberr.Id
 	if err != nil {
 		return err
 	}
-	switch grown := len(e.Payload) - len(ev.Payload); {
+	switch grown := e.Payload.Len() - ev.Payload.Len(); {
 	case grown > 0:
 		if err := t.acct.WriteOfSize(nil, grown); err != nil {
 			return err
@@ -1052,7 +1052,7 @@ func (t *Tx) eventAgain(stream catalog.ObjectID, name string, nameIdent dberr.Id
 	case grown < 0:
 		t.acct.UnwriteOfSize(nil, -grown)
 	}
-	t.events.bytes += int64(len(e.Payload) - len(ev.Payload))
+	t.events.bytes += int64(e.Payload.Len() - ev.Payload.Len())
 	*ev, *def = e, d.def
 	return nil
 }

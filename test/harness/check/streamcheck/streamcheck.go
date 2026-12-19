@@ -247,7 +247,7 @@ func (e *committedEvent) payload() string {
 	}
 	for _, h := range e.event.Headers {
 		if h.Name == workload.TagHeader {
-			return h.Value
+			return h.Value.Raw()
 		}
 	}
 	return ""
@@ -380,9 +380,9 @@ func (sc *Checker) eventContent(name string, e logentry.StreamEvent) wantEvent {
 		return wantEvent{Stream: name, Tick: checkcore.TickTrigger(e.Trigger)}
 	}
 	typ, payload := checkcore.EventText(e)
-	w := wantEvent{Stream: name, Typ: typ, HasKey: e.HasOrderingKey, OrderingKey: e.OrderingKey, HasName: e.HasName, Name: e.Name, Payload: payload}
+	w := wantEvent{Stream: name, Typ: typ, HasKey: e.HasOrderingKey, OrderingKey: e.OrderingKey.Raw(), HasName: e.HasName, Name: e.Name.Raw(), Payload: payload}
 	if t := sc.tables[name]; t != nil {
-		values, err := checkcore.DecodeEventValues(t.Columns, e.Payload)
+		values, err := checkcore.DecodeEventValues(t.Columns, e.Payload.Bytes())
 		if err != nil {
 			w.Cols = fmt.Sprintf("<columns that do not decode: %v>", err)
 		} else {
@@ -391,7 +391,7 @@ func (sc *Checker) eventContent(name string, e logentry.StreamEvent) wantEvent {
 	}
 	m := map[string]string{}
 	for _, h := range e.Headers {
-		m[h.Name] = h.Value
+		m[h.Name] = h.Value.Raw()
 	}
 	w.Headers = checkcore.HeadersText(m)
 	return w
@@ -877,7 +877,7 @@ func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 		var altStored []*committedEvent
 		for _, ce := range appended {
 			if name := sc.names[ce.stream]; ce.delivered && checkcore.IsAlterEventsName(name) {
-				env.Hooks.AlterEventContent(lsn, streamEventView(ce), ce.event.Payload, sc.eventContent(name, ce.event))
+				env.Hooks.AlterEventContent(lsn, streamEventView(ce), ce.event.Payload.Bytes(), sc.eventContent(name, ce.event))
 				altStored = append(altStored, ce)
 			}
 		}
@@ -1087,7 +1087,7 @@ func (sc *Checker) checkBatchEvents(env Env, lsn logentry.LSN, i int, appended [
 	for _, ce := range appended {
 		w := sc.eventContent(sc.names[ce.stream], ce.event)
 		if checkcore.IsAlterEventsName(w.Stream) {
-			w = env.Hooks.AlterEventContent(lsn, streamEventView(ce), ce.event.Payload, w)
+			w = env.Hooks.AlterEventContent(lsn, streamEventView(ce), ce.event.Payload.Bytes(), w)
 		}
 		got[w] = append(got[w], ce)
 		opTn, hasTn := op.Request.Tenant.Get()
@@ -1531,14 +1531,14 @@ func sameEvent(e ReadEvent, ce *committedEvent, t *catalog.Table) string {
 	evType, evPayload := checkcore.EventText(ev)
 	headers := map[string]string{}
 	for _, h := range ev.Headers {
-		headers[h.Name] = h.Value
+		headers[h.Name] = h.Value.Raw()
 	}
 	switch {
 	case e.Seq != ev.Seq:
 		return fmt.Sprintf("the sequence number %d, and its entry gives it %d", e.Seq, ev.Seq)
 	case e.emitted != ev.EmittedAt || e.Visible != ev.VisibleAt && !slices.Contains(ce.extensions, e.Visible):
 		return fmt.Sprintf("the emitted_at %d and the visible_at %d, and its entry gives it %d and %d", e.emitted, e.Visible, ev.EmittedAt, ev.VisibleAt)
-	case e.typ != evType, e.hasKey != ev.HasOrderingKey, e.key != ev.OrderingKey, e.hasName != ev.HasName, e.name != ev.Name,
+	case e.typ != evType, e.hasKey != ev.HasOrderingKey, e.key != ev.OrderingKey.Raw(), e.hasName != ev.HasName, e.name != ev.Name.Raw(),
 		e.headers != checkcore.HeadersText(headers), e.payload != evPayload:
 		return "another type, ordering key, name, headers, or payload than its entry gives it"
 	case e.hasTenant != ev.HasTenant || e.tenant != rawTenant(ev.Tenant):
@@ -1547,7 +1547,7 @@ func sameEvent(e ReadEvent, ce *committedEvent, t *catalog.Table) string {
 	if t == nil {
 		return ""
 	}
-	values, err := checkcore.DecodeEventValues(t.Columns, ev.Payload)
+	values, err := checkcore.DecodeEventValues(t.Columns, ev.Payload.Bytes())
 	if err != nil {
 		return fmt.Sprintf("columns that do not decode on the definition of its Stream: %v", err)
 	}

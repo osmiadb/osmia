@@ -78,7 +78,7 @@ func scheduleSettings(d *catalog.Schedule, settings []*syntax.Setting) error {
 		if !ok {
 			return sqlmodel.NotRunForm("the value of the setting %s that is not a literal", st.Name.Name)
 		}
-		text := lit.Text
+		text := lit.Text.Raw()
 		var err error
 		switch name := st.Name.Name; name {
 		case "cron":

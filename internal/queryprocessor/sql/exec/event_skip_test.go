@@ -48,13 +48,13 @@ func newStagedEvents(t *testing.T, kind catalog.ObjectKind) *stagedEvents {
 func (s *stagedEvents) Emit(_ catalog.ObjectID, _ catalog.ObjectKind, _ string, _ dberr.Ident, e logentry.StreamEvent, sch commitrequest.Schedule, _ int) (txn.Emitted, error) {
 	if e.HasName {
 		s.nameReads++
-		if s.taken[e.Name] {
+		if s.taken[e.Name.Raw()] {
 			if sch.IgnoreConflict {
 				return txn.Emitted{Ignored: true}, nil
 			}
 			return txn.Emitted{}, dberr.New(reasons.NamedEventExists, "the name is taken")
 		}
-		s.taken[e.Name] = true
+		s.taken[e.Name.Raw()] = true
 	}
 	s.events = append(s.events, e)
 	return txn.Emitted{Index: len(s.events) - 1}, nil

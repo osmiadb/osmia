@@ -40,7 +40,7 @@ func TestMultiViewReadsAnEventOnTheShardOfTheKey(t *testing.T) {
 			t.Fatalf("StreamEventAt with %s: %v", tc.name, err)
 		}
 		ev, err := logentry.DecodeStreamEvent(raw)
-		if err != nil || string(ev.Payload) != tc.want {
+		if err != nil || string(ev.Payload.Bytes()) != tc.want {
 			t.Fatalf("StreamEventAt with %s = %q, %v, want %q", tc.name, ev.Payload, err, tc.want)
 		}
 	}
@@ -57,7 +57,7 @@ func (r *routing) emit(t *testing.T, sh *instrumentedShard, stream ids.ObjectID,
 	ans, err := sh.adj.Commit(t.Context(), commitrequest.Request{
 		Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(r.catalog),
 		StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{Stream: stream, Event: logentry.StreamEvent{
-			HasTenant: tenant != "", TenantTypeID: r.typeID, Tenant: tenant, Payload: []byte(payload),
+			HasTenant: tenant != "", TenantTypeID: r.typeID, Tenant: tenant, Payload: logentry.NewEventBytes([]byte(payload)),
 		}}},
 	})
 	if err != nil || ans.Kind != commitrequest.Committed {
@@ -137,7 +137,7 @@ func TestShardViewsReadTheEventsOfTheTenantsOfTheirShardAlone(t *testing.T) {
 					}
 					continue
 				}
-				if ev, err2 := logentry.DecodeStreamEvent(raw); err != nil || err2 != nil || string(ev.Payload) != tc.payload {
+				if ev, err2 := logentry.DecodeStreamEvent(raw); err != nil || err2 != nil || string(ev.Payload.Bytes()) != tc.payload {
 					t.Errorf("StreamEventAt with a key of %s on the view of %s = %q, %v, %v; want %q", tc.tenant, view.only.id, ev.Payload, err, err2, tc.payload)
 				}
 			}

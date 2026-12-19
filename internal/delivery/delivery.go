@@ -930,7 +930,7 @@ func (sub *subscription) deliver(ctx context.Context, shardID ids.ShardID, limit
 		}
 		cols, _ := v.StreamColumns(d.Stream)
 		values := make([]types.Value, len(cols))
-		if err := access.DecodeEventColumnsInto(cols, nil, ev.Payload, values); err != nil {
+		if err := access.DecodeEventColumnsInto(cols, nil, ev.Payload.Bytes(), values); err != nil {
 			return false, errors.Join(fmt.Errorf("the event %d of the stream %d: %w", d.Seq, d.Stream, err), v.Close())
 		}
 		tenantID, hasTenant := d.Tenant.ID()
@@ -1066,7 +1066,7 @@ func (s *Service) Extend(ctx context.Context, l Lease, minCatalog LSN) error {
 	var op commitrequest.StreamOp
 	switch l.Kind {
 	case LeaseScheduled:
-		op = commitrequest.StreamExtend{Stream: r.ObjectID, Tenant: r.Tenant, EventID: r.EventID, Token: r.Token, LatestMicros: latestTimestampMicros}
+		op = commitrequest.StreamExtend{Stream: r.ObjectID, Tenant: r.Tenant, EventID: r.EventID, Token: r.Token.Raw(), LatestMicros: latestTimestampMicros}
 	case LeaseDelivery:
 		streamOpt, err := s.shards.ConsumerStream(shID, r.ObjectID)
 		if err != nil {
@@ -1077,7 +1077,7 @@ func (s *Service) Extend(ctx context.Context, l Lease, minCatalog LSN) error {
 			return receiptInvalid()
 		}
 		op = commitrequest.ConsumerSettle{
-			Stream: stream, Consumer: r.ObjectID, Tenant: r.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+			Stream: stream, Consumer: r.ObjectID, Tenant: r.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token.Raw(),
 			Action: commitrequest.SettleExtend, LatestMicros: latestTimestampMicros,
 		}
 	default:

@@ -338,7 +338,7 @@ func (r *scheduledReader) values() ([]types.Value, error) {
 		return nil, err
 	}
 	e.Seq, e.EmittedAt, e.VisibleAt = r.sched.Seq, int64(r.sched.EmittedAt), int64(r.sched.VisibleAt)
-	receipt, err := streamkey.EncodeReceipt(streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: r.id, EventID: r.event, Token: r.sched.Token, Tenant: r.kt})
+	receipt, err := streamkey.EncodeReceipt(streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: r.id, EventID: r.event, Token: streamkey.NewReceiptToken(r.sched.Token), Tenant: r.kt})
 	if err != nil {
 		return nil, err
 	}

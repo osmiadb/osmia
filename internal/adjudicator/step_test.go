@@ -156,7 +156,7 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 			ops[i] = commitrequest.StreamEmit{
 				Stream: sid,
 				Name:   testTargetIdent(fmt.Sprintf("s%d", i)),
-				Event:  logentry.StreamEvent{EventID: stepEventID(byte(i + 1)), Payload: []byte("p")},
+				Event:  logentry.StreamEvent{EventID: stepEventID(byte(i + 1)), Payload: logentry.NewEventBytes([]byte("p"))},
 			}
 		}
 		c := newStepCache(newTestSet())
@@ -525,7 +525,7 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 				Pos:           outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: uint64(i + 1)},
 				Event: logentry.StreamEvent{
 					EventID: stepEventID(byte(i + 1)), EmittedAt: int64(emitAt),
-					HasTenant: true, TenantTypeID: 1, Tenant: "tenant-02", Payload: []byte("p"),
+					HasTenant: true, TenantTypeID: 1, Tenant: "tenant-02", Payload: logentry.NewEventBytes([]byte("p")),
 				},
 			}
 		}
@@ -697,7 +697,7 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 			Consumer: cid,
 			Stream:   sid,
 			Reason:   consumerkey.DeadLetterTerm,
-			Event:    logentry.StreamEvent{EventID: stepEventID(1), HasTenant: true, TenantTypeID: 1, Tenant: "tenant-01", Payload: []byte("p")},
+			Event:    logentry.StreamEvent{EventID: stepEventID(1), HasTenant: true, TenantTypeID: 1, Tenant: "tenant-01", Payload: logentry.NewEventBytes([]byte("p"))},
 		}
 		assertOneRound(t, store, c, loads, func(r *runCoord) kvstage.Step[struct{}] {
 			return r.con.insertDLQ(op)
@@ -924,7 +924,7 @@ func TestDecodeFaultNeverMasksAsPreloadMiss(t *testing.T) {
 			Consumer: cid,
 			Stream:   sid,
 			Reason:   consumerkey.DeadLetterTerm,
-			Event:    logentry.StreamEvent{EventID: stepEventID(1), HasTenant: true, TenantTypeID: 1, Tenant: "tenant-01", Payload: []byte("p")},
+			Event:    logentry.StreamEvent{EventID: stepEventID(1), HasTenant: true, TenantTypeID: 1, Tenant: "tenant-01", Payload: logentry.NewEventBytes([]byte("p"))},
 		}
 		if _, ab, ok := r.con.insertDLQ(op).Unwrap(); ok || !ab.IsFault() {
 			t.Fatalf("insertDLQ with corrupt StreamShardStatsKey = (ok=%v, abort=%v), want immediate Fault", ok, ab.Err())
@@ -949,7 +949,7 @@ func TestDecodeFaultNeverMasksAsPreloadMiss(t *testing.T) {
 			Consumer: cid,
 			Stream:   sid,
 			Reason:   consumerkey.DeadLetterTerm,
-			Event:    logentry.StreamEvent{EventID: stepEventID(1), HasTenant: true, TenantTypeID: 1, Tenant: "tenant-01", Payload: []byte("p")},
+			Event:    logentry.StreamEvent{EventID: stepEventID(1), HasTenant: true, TenantTypeID: 1, Tenant: "tenant-01", Payload: logentry.NewEventBytes([]byte("p"))},
 		}
 		if _, ab, ok := r.con.insertDLQ(op).Unwrap(); ok || !ab.IsFault() {
 			t.Fatalf("insertDLQ with corrupt StreamEndKey = (ok=%v, abort=%v), want immediate Fault", ok, ab.Err())
@@ -988,7 +988,7 @@ func TestPrepareDefersUserErrorBehindEarlierMiss(t *testing.T) {
 		commitrequest.StreamEmit{
 			Stream: s2, Name: testTargetIdent("s2"),
 			Limits: commitrequest.StreamLimits{MaxSize: opt.Some[uint64](100)},
-			Event:  logentry.StreamEvent{EventID: stepEventID(2), HasTenant: true, TenantTypeID: 1, Tenant: "tenant-01", Payload: []byte("too-big")},
+			Event:  logentry.StreamEvent{EventID: stepEventID(2), HasTenant: true, TenantTypeID: 1, Tenant: "tenant-01", Payload: logentry.NewEventBytes([]byte("too-big"))},
 		},
 	}
 	// First pass: s1 misses, so s2's BUFFER_FULL must be deferred behind s1.

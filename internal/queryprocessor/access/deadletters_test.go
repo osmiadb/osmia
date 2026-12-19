@@ -44,7 +44,7 @@ func dlqStream(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant, base uint64, 
 	tid, has := kt.ID()
 	for seq := uint64(1); seq <= 5; seq++ {
 		id := dlqEventID(seq)
-		e := logentry.StreamEvent{EventID: id, Seq: 99, EmittedAt: 1, VisibleAt: 1, HasTenant: has, TenantTypeID: typestest.TenantTypeID, Tenant: tid, Headers: []logentry.StreamHeader{{Name: "h", Value: "v"}}, Payload: testPayload(t, kt, payloadBytes)}
+		e := logentry.StreamEvent{EventID: id, Seq: 99, EmittedAt: 1, VisibleAt: 1, HasTenant: has, TenantTypeID: typestest.TenantTypeID, Tenant: tid, Headers: []logentry.StreamHeader{{Name: "h", Value: logentry.NewEventText("v")}}, Payload: logentry.NewEventBytes(testPayload(t, kt, payloadBytes))}
 		data, err := logentry.EncodeStreamEvent(e)
 		if err != nil {
 			t.Fatal(err)
@@ -298,7 +298,7 @@ func dlqIndexed(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ev.HasOrderingKey, ev.OrderingKey = true, k
+		ev.HasOrderingKey, ev.OrderingKey = true, logentry.NewEventText(k)
 		if tx.events[d.Event.Pos], err = logentry.EncodeStreamEvent(ev); err != nil {
 			t.Fatal(err)
 		}

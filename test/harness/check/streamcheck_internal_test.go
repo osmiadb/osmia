@@ -110,7 +110,7 @@ func (h *streamHistory) addOp(method, tenant string, o history.Outcome, res *his
 func eventOf(tn string, seq uint64, m int64, k int, size int) logentry.StreamEvent {
 	e := logentry.StreamEvent{Seq: seq, EmittedAt: int64(seq) * 1000, VisibleAt: int64(seq) * 1000, HasTenant: tn != "", TenantTypeID: sqlmodel.TenantType, Tenant: tn}
 	e.EventID[0], e.EventID[1], e.EventID[15] = byte(m), byte(k), byte(seq)
-	e.Payload = loadEventBytes("order.created", workload.EventTag(m, k)+strings.Repeat("x", size))
+	e.Payload = logentry.NewEventBytes(loadEventBytes("order.created", workload.EventTag(m, k)+strings.Repeat("x", size)))
 	return e
 }
 
@@ -127,7 +127,7 @@ func loadEventBytes(typ, payload string) []byte {
 // withEventType returns e with the type typ.
 func withEventType(e logentry.StreamEvent, typ string) logentry.StreamEvent {
 	_, payload := EventText(e)
-	e.Payload = loadEventBytes(typ, payload)
+	e.Payload = logentry.NewEventBytes(loadEventBytes(typ, payload))
 	return e
 }
 
@@ -305,7 +305,7 @@ func scheduledPut(t *testing.T, e streamEventOf, pos uint64) logentry.TablePut {
 	ev := e.event
 	value := streamkey.EncodeStreamScheduled(streamkey.StreamScheduled{
 		StreamEventRef: streamkey.StreamEventRef{Pos: pos, Size: uint32(checkcore.EventSize(ev))}, Seq: ev.Seq, EmittedAt: ids.EpochMicros(ev.EmittedAt), VisibleAt: ids.EpochMicros(ev.VisibleAt),
-		Token: tokenOf(ev), Name: optWhen(ev.HasName, ev.Name), OrderingKey: optWhen(ev.HasOrderingKey, ev.OrderingKey),
+		Token: tokenOf(ev), Name: optWhen(ev.HasName, ev.Name.Raw()), OrderingKey: optWhen(ev.HasOrderingKey, ev.OrderingKey.Raw()),
 	})
 	return logentry.TablePut{Key: scheduledKey(t, e), Value: value}
 }
@@ -402,7 +402,7 @@ func TestStreamChecksPassAHistoryThatKeepsTheirRules(t *testing.T) {
 func TestStreamChecksReportAnEntryThatAppendsOtherEvents(t *testing.T) {
 	h := goodStreamHistory(t)
 	other := eventA1
-	other.Payload = loadEventBytes("order.created", workload.EventTag(9, 0))
+	other.Payload = logentry.NewEventBytes(loadEventBytes("order.created", workload.EventTag(9, 0)))
 	h.commits[0].events[0].event = other
 	vs := h.check()
 	wantStreamViolation(t, vs, "TX-2", "does not append the event e1.0")
@@ -550,7 +550,7 @@ func TestStreamChecksReportAnEventWithOtherValuesOfItsColumns(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		e.Payload = data
+		e.Payload = logentry.NewEventBytes(data)
 		h.addOp(history.MethodExecuteTx, tenantA, history.OK, &history.Response{}, emitOfEvent("ev_keep", eventOf(tenantA, 1, 1, 0, 10)))
 		h.commits = []streamCommit{{op: 0, shard: shardA, events: []streamEventOf{{keepID, e}}}}
 		vs := h.check()

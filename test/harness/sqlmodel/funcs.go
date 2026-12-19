@@ -159,9 +159,9 @@ func roundFunc(halfEven bool) exprFunc {
 		if !ok || lit.Kind != syntax.LiteralInt {
 			return outcome{}, NotRunForm("a round to a scale that is not an integer literal")
 		}
-		s, err := strconv.Atoi(lit.Text)
+		s, err := strconv.Atoi(lit.Text.Raw())
 		if err != nil || s < 0 || s > MaxDecimalDigits {
-			return outcome{}, NotRunForm("a round to the scale %s", lit.Text)
+			return outcome{}, NotRunForm("a round to the scale %s", lit.Text.Raw())
 		}
 		scale := 0
 		for k := range MaxDecimalDigits + 1 {

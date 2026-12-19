@@ -324,7 +324,7 @@ func deliverOf(t *testing.T, s *outboxEnv, g outboxkey.OutboxGroup, n int, lim c
 		}
 		id, has := g.Dst.ID()
 		d.Events = append(d.Events, commitrequest.OutboxDeliverEvent{Pos: h.pos, OriginShardID: p.OriginShardID, Event: logentry.StreamEvent{
-			EventID: p.EventID, EmittedAt: int64(p.EmittedAtMicros), HasTenant: has, TenantTypeID: uint64(g.Dst.TypeID()), Tenant: id, Payload: p.Columns,
+			EventID: p.EventID, EmittedAt: int64(p.EmittedAtMicros), HasTenant: has, TenantTypeID: uint64(g.Dst.TypeID()), Tenant: id, Payload: logentry.NewEventBytes(p.Columns),
 		}})
 	}
 	return d
@@ -657,7 +657,7 @@ func TestOutboxDeliveryStoresTheFittingPrefixOnly(t *testing.T) {
 			id, _ := shopT.ID()
 			ev := func(n byte, size int) commitrequest.OutboxDeliverEvent {
 				return commitrequest.OutboxDeliverEvent{Pos: outboxkey.OutboxPos{SourceLSN: uint64(n)}, OriginShardID: "shard_1", Event: logentry.StreamEvent{
-					EventID: [16]byte{7, n}, EmittedAt: t0.UnixMicro() - 1, HasTenant: true, TenantTypeID: uint64(shopT.TypeID()), Tenant: id, Payload: bytes.Repeat([]byte{'x'}, size),
+					EventID: [16]byte{7, n}, EmittedAt: t0.UnixMicro() - 1, HasTenant: true, TenantTypeID: uint64(shopT.TypeID()), Tenant: id, Payload: logentry.NewEventBytes(bytes.Repeat([]byte{'x'}, size)),
 				}}
 			}
 			fit := []commitrequest.OutboxDeliverEvent{ev(1, 100), ev(2, 80)}
@@ -961,7 +961,7 @@ func TestOutboxDeliveryToAQueue(t *testing.T) {
 	id, _ := shopT.ID()
 	ev := func(n byte, size int) commitrequest.OutboxDeliverEvent {
 		return commitrequest.OutboxDeliverEvent{Pos: outboxkey.OutboxPos{SourceLSN: uint64(n)}, OriginShardID: "shard_1", Event: logentry.StreamEvent{
-			EventID: [16]byte{5, n}, EmittedAt: t0.UnixMicro() - 7, HasTenant: true, TenantTypeID: uint64(shopT.TypeID()), Tenant: id, Payload: bytes.Repeat([]byte{'q'}, size),
+			EventID: [16]byte{5, n}, EmittedAt: t0.UnixMicro() - 7, HasTenant: true, TenantTypeID: uint64(shopT.TypeID()), Tenant: id, Payload: logentry.NewEventBytes(bytes.Repeat([]byte{'q'}, size)),
 		}}
 	}
 	ans, err := e.a.Commit(t.Context(), Request{Snapshot: e.j.last, StreamOps: []commitrequest.StreamOp{commitrequest.OutboxDeliver{

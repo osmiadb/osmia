@@ -52,13 +52,26 @@ const (
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 
+// ReceiptToken holds the opaque token of a receipt. It has no String or
+// LogValue method so a receipt token cannot be formatted directly into an
+// error or log line.
+type ReceiptToken struct {
+	v uint64
+}
+
+// NewReceiptToken wraps v as a ReceiptToken.
+func NewReceiptToken(v uint64) ReceiptToken { return ReceiptToken{v: v} }
+
+// Raw returns the token value.
+func (t ReceiptToken) Raw() uint64 { return t.v }
+
 // Receipt is what a receipt holds.
 type Receipt struct {
 	Kind      ReceiptKind
 	ObjectID  ids.ObjectID
 	EventID   [16]byte
 	SeekEpoch uint64
-	Token     uint64
+	Token     ReceiptToken
 	// Tenant is the tenant of the event.
 	Tenant keyspace.Tenant
 }
@@ -90,7 +103,7 @@ func EncodeReceipt(r Receipt) (string, error) {
 	b = binary.BigEndian.AppendUint64(b, uint64(r.ObjectID))
 	b = append(b, r.EventID[:]...)
 	b = binary.BigEndian.AppendUint64(b, r.SeekEpoch)
-	b = binary.BigEndian.AppendUint64(b, r.Token)
+	b = binary.BigEndian.AppendUint64(b, r.Token.Raw())
 	var flags byte
 	if has {
 		flags |= receiptHasTenant
@@ -127,7 +140,7 @@ func DecodeReceipt(s string) (Receipt, error) {
 		ObjectID:  ids.ObjectID(binary.BigEndian.Uint64(body[10:])),
 		EventID:   [16]byte(body[18:34]),
 		SeekEpoch: binary.BigEndian.Uint64(body[34:]),
-		Token:     binary.BigEndian.Uint64(body[42:]),
+		Token:     NewReceiptToken(binary.BigEndian.Uint64(body[42:])),
 	}
 	if r.Kind != ReceiptScheduled && r.Kind != ReceiptDelivery {
 		return Receipt{}, fmt.Errorf("%w: its kind %d has no meaning", ErrReceipt, r.Kind)

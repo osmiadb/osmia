@@ -567,7 +567,7 @@ func (r *run) event(p *plan.Emit, row []types.Value, env *bind.Env) (logentry.St
 		return logentry.StreamEvent{}, Visibility{}, err
 	}
 	if p.Named && !name.IsNull() {
-		ev.HasName, ev.Name = true, name.AsString()
+		ev.HasName, ev.Name = true, logentry.NewEventText(name.AsString())
 		vis.IgnoreConflict = p.IgnoreConflict
 	}
 	return ev, vis, nil
@@ -643,7 +643,7 @@ func eventParts(p *plan.Emit, fill types.Value, row []types.Value, env *bind.Env
 		}
 		for i := range v.Entries() {
 			name, value := v.Entry(i)
-			e.Headers = append(e.Headers, logentry.StreamHeader{Name: name.AsString(), Value: value.AsString()})
+			e.Headers = append(e.Headers, logentry.StreamHeader{Name: name.AsString(), Value: logentry.NewEventText(value.AsString())})
 		}
 	}
 	return e, at, nil
@@ -716,7 +716,7 @@ func EmitEvent(tx Txn, lead Leader, s catalog.StreamRef, e logentry.StreamEvent,
 		sch.Token = binary.BigEndian.Uint64(u[:8]) ^ binary.BigEndian.Uint64(u[8:])
 	}
 	if e.HasName {
-		if err := checkEventName(e.Name); err != nil {
+		if err := checkEventName(e.Name.Raw()); err != nil {
 			return txn.Emitted{}, err
 		}
 	}

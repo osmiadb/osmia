@@ -2,6 +2,7 @@ package a
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -9,11 +10,13 @@ import (
 	"time"
 	"unicode/utf8"
 
-	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/process/config"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -26,20 +29,19 @@ const prefix = "table "
 
 type size int64
 
-func errorsOfTheServer(name string, n int, err error) { // want errorsOfTheServer:"p0:constMsg|safeArg|safeCause p1:safeArg|safeCause p2:safeCause"
+func errorsOfTheServer(name string, n int, err error) {
 	_ = dberr.New(1, "the table does not exist")
 	_ = dberr.New(1, prefix+"does not exist")
 	_ = dberr.New(1, fmt.Sprintf("the value has %d bytes, and the limit is %d", n, size(n)))
-	_ = dberr.New(1, name)                                               // want `the message of an error or a log line is a constant`
-	_ = dberr.New(1, err.Error())                                        // want `the message of an error or a log line is a constant`
-	_ = dberr.New(1, prefix+name)                                        // want `the message of an error or a log line is a constant`
-	_ = dberr.New(1, fmt.Sprintf("the table %s", name))                  // want `an argument of an error or a log line is a constant`
-	_ = dberr.New(1, fmt.Sprintf(name))                                  // want `the message of an error or a log line is a constant`
-	_ = dberr.New(1, fmt.Sprintf("%d %d", []any{n, n}...))               // want `an argument of an error or a log line is a constant`
-	_ = dberr.New(1, "x", dberr.Field(2, "table"), dberr.Field(3, name)) // want `an argument of an error or a log line is a constant`
-	//msgcheck:allow the name of a table is what errors may hold
-	_ = dberr.New(1, "x", dberr.Field(3, name))
-	_ = dberr.New(1, name) //msgcheck:allow the name of a table is what errors may hold
+	_ = dberr.New(1, name)                                                               // want `the message of an error or a log line is a constant`
+	_ = dberr.New(1, err.Error())                                                        // want `the message of an error or a log line is a constant`
+	_ = dberr.New(1, prefix+name)                                                        // want `the message of an error or a log line is a constant`
+	_ = dberr.New(1, fmt.Sprintf("the table %s", name))                                  // want `an argument of an error or a log line is a constant`
+	_ = dberr.New(1, fmt.Sprintf(name))                                                  // want `the message of an error or a log line is a constant`
+	_ = dberr.New(1, fmt.Sprintf("%d %d", []any{n, n}...))                               // want `an argument of an error or a log line is a constant`
+	_ = dberr.New(1, "x", dberr.Field(2, "table"), dberr.Field(3, dberr.ConstMsg(name))) // want `the message of an error or a log line is a constant`
+	//msgcheck:allow forbidden inside a business package // want `//msgcheck:allow is forbidden outside boundary files`
+	_ = dberr.New(1, name) // want `the message of an error or a log line is a constant`
 	_ = errors.New(name)
 	e := dberr.New(1, "x")
 	_ = e.Within(fmt.Sprintf("the step %d", n))
@@ -47,21 +49,19 @@ func errorsOfTheServer(name string, n int, err error) { // want errorsOfTheServe
 	_ = dberr.New((e.Reason()), "x")                // want `dberr.New with the reason of another \*dberr.Error drops the metadata`
 	_ = e.Within(name)                              // want `the message of an error or a log line is a constant`
 	_ = e.Within(fmt.Sprintf("the table %s", name)) // want `an argument of an error or a log line is a constant`
-	_ = e.Within(name)                              //msgcheck:allow the name of a table is what errors may hold
 }
 
-func dataValues(ctx context.Context, l *logging.Logger, v types.Value, p *osmiav1.Value) { // want dataValues:"p2:safeCause p3:safeCause"
+func dataValues(ctx context.Context, l *logging.Logger, v types.Value, p *osmiav1.Value) {
 	_ = dberr.New(1, fmt.Sprintf("the value is NULL: %t, of the kind %d, with %d bytes, len %d, entries %d", v.IsNull(), v.Kind(), len(v.AsString()), v.Len(), v.Entries()))
-	_ = dberr.New(1, fmt.Sprintf("the value %d", v.AsInt64()))             // want `is not the data of a value`
-	_ = dberr.New(1, fmt.Sprintf("the value %t", (v.AsBool())))            // want `is not the data of a value`
-	_ = dberr.New(1, fmt.Sprintf("the value %d", uint64(v.AsInt64())))     // want `is not the data of a value`
-	_ = dberr.New(1, fmt.Sprintf("the parameter %d", p.GetInt64Value()))   // want `is not the data of a value`
-	_ = dberr.New(1, fmt.Sprintf("the parameter %g", p.GetFloat64Value())) // want `is not the data of a value`
-	l.Debug(ctx, "x", slog.Bool("value", p.GetBoolValue()))                // want `is not the data of a value`
-	_ = events.DiskSpaceLow(uint64(v.AsInt64()), 1)                        // want `is not the data of a value`
-	_ = dberr.New(1, "x", dberr.Field(2, v.AsString()))                    // want `is not the data of a value`
-	//msgcheck:allow the test allows the data of a value
-	_ = dberr.New(1, fmt.Sprintf("the value %d", v.AsInt64()))
+	_ = dberr.New(1, fmt.Sprintf("the value %d", v.AsInt64()))                        // want `is not the data of a value`
+	_ = dberr.New(1, fmt.Sprintf("the value %t", (v.AsBool())))                       // want `is not the data of a value`
+	_ = dberr.New(1, fmt.Sprintf("the value %d", uint64(v.AsInt64())))                // want `is not the data of a value`
+	_ = dberr.New(1, fmt.Sprintf("the parameter %d", p.GetInt64Value()))              // want `is not the data of a value`
+	_ = dberr.New(1, fmt.Sprintf("the parameter %g", p.GetFloat64Value()))            // want `is not the data of a value`
+	l.Debug(ctx, "x", slog.Bool("value", p.GetBoolValue()))                           // want `is not the data of a value`
+	_ = events.DiskSpaceLow(uint64(v.AsInt64()), 1)                                   // want `is not the data of a value`
+	_ = dberr.New(1, fmt.Sprintf("fmt %s", strconv.FormatInt(v.AsInt64(), 10)))       // want `is not the data of a value`
+	_ = dberr.New(1, fmt.Sprintf("hex %s", hex.EncodeToString([]byte(v.AsString())))) // want `is not the data of a value`
 }
 
 type box struct {
@@ -69,7 +69,7 @@ type box struct {
 	bad  int64
 }
 
-func localTaintFlows(ctx context.Context, l *logging.Logger, v types.Value, p *osmiav1.Value) { // want localTaintFlows:"p2:safeCause p3:safeCause"
+func localTaintFlows(ctx context.Context, l *logging.Logger, v types.Value, p *osmiav1.Value) {
 	n := v.AsInt64()
 	_ = dberr.New(1, fmt.Sprintf("bound %d", n)) // want `is not the data of a value`
 
@@ -114,12 +114,10 @@ func localTaintFlows(ctx context.Context, l *logging.Logger, v types.Value, p *o
 	_ = dberr.New(1, fmt.Sprintf("assigned safe %d", b3.safe))
 	_ = dberr.New(1, fmt.Sprintf("assigned bad %d", b3.bad)) // want `is not the data of a value`
 
-	// Lookup table indexed by tainted value leaks data.
 	lut := map[bool]int{false: 0, true: 1}
 	code := lut[v.AsBool()]
 	_ = dberr.New(1, fmt.Sprintf("lut %d", code)) // want `is not the data of a value`
 
-	// Closures: capture, parameter pass, and return value.
 	fnCapture := func() {
 		_ = dberr.New(1, fmt.Sprintf("captured %d", n)) // want `is not the data of a value`
 	}
@@ -138,7 +136,6 @@ func localTaintFlows(ctx context.Context, l *logging.Logger, v types.Value, p *o
 	got := fnRet()
 	_ = dberr.New(1, fmt.Sprintf("closure ret %d", got)) // want `is not the data of a value`
 
-	// Protobuf oneof type switch via GetKind().
 	switch k := p.GetKind().(type) {
 	case *osmiav1.Value_Int64Value:
 		_ = dberr.New(1, fmt.Sprintf("oneof %d", k.Int64Value)) // want `is not the data of a value`
@@ -148,13 +145,12 @@ func localTaintFlows(ctx context.Context, l *logging.Logger, v types.Value, p *o
 		_ = dberr.New(1, fmt.Sprintf("ts %d", k.TimestampValue.GetSeconds())) // want `is not the data of a value`
 	}
 
-	// Internal cause logged in internal_error.
 	_ = dberr.Internal(fmt.Errorf("defect at %d: %w", len(s), errors.New("x")))
-	_ = dberr.Internal(fmt.Errorf("defect on %d", n)) // want `is not the data of a value`
+	_ = dberr.Internal(fmt.Errorf("defect on %d", n)) // want `is not the data of a value` `is not the data of a value`
 }
 
-func otherDataTypes(d decimal.Decimal, ts timeval.Timestamp, dt timeval.Date, iv timeval.Interval, lit *syntax.Literal, r streamkey.Receipt, sched commitrequest.Schedule, em *osmiav1.DeliveredMessage, st *osmiav1.ExtendRequest) { // want otherDataTypes:"p0:safeCause p1:safeCause p2:safeCause p3:safeCause"
-	_ = dberr.New(1, fmt.Sprintf("scale %d digits %d at %d obj %d", d.Scale(), d.IntegerDigits(), lit.At, r.ObjectID))
+func otherDataTypes(d decimal.Decimal, ts timeval.Timestamp, dt timeval.Date, iv timeval.Interval, lit *syntax.Literal, r streamkey.Receipt, sched commitrequest.Schedule, em *osmiav1.DeliveredMessage, st *osmiav1.ExtendRequest, sec config.Secret, fd fencetoken.Digest, ev logentry.StreamEvent) error {
+	_ = dberr.New(1, fmt.Sprintf("scale %d digits %d at %d obj %d lit %d tok %d ev %d", d.Scale(), d.IntegerDigits(), lit.At, r.ObjectID, lit.Text.Len(), ev.Payload.Len(), ev.Size()))
 	_ = dberr.New(1, fmt.Sprintf("sign %d", d.Sign())) // want `is not the data of a value`
 	hi, lo, _ := d.Unscaled(2)
 	_ = dberr.New(1, fmt.Sprintf("hi %d lo %d", hi, lo)) // want `is not the data of a value` `is not the data of a value`
@@ -162,13 +158,21 @@ func otherDataTypes(d decimal.Decimal, ts timeval.Timestamp, dt timeval.Date, iv
 	_ = dberr.New(1, fmt.Sprintf("dt %d", dt.Days()))    // want `is not the data of a value`
 	_ = dberr.New(1, fmt.Sprintf("iv %d", iv.Micros()))  // want `is not the data of a value`
 
-	parsed, _ := strconv.ParseInt(lit.Text, 10, 64)
+	parsed, perr := strconv.ParseInt(lit.Text.Raw(), 10, 64)
 	_ = dberr.New(1, fmt.Sprintf("lit %d", parsed))            // want `is not the data of a value`
-	_ = dberr.New(1, fmt.Sprintf("token %d", r.Token))         // want `is not the data of a value`
+	_ = dberr.New(1, fmt.Sprintf("token %d", r.Token.Raw()))   // want `is not the data of a value`
 	_ = dberr.New(1, fmt.Sprintf("sched %d", sched.Token))     // want `is not the data of a value`
 	_ = dberr.New(1, fmt.Sprintf("payload %d", em.Payload[0])) // want `is not the data of a value`
 	_ = dberr.New(1, fmt.Sprintf("payload len %d", len(em.Payload)))
 	_ = dberr.New(1, fmt.Sprintf("receipt %d", st.GetReceipt()[0])) // want `is not the data of a value`
+
+	_ = fmt.Errorf("lit %s", lit.Text.Raw()) // want `is not the data of a value`
+	_ = fmt.Errorf("secret %s", sec.Value()) // want `is not the data of a value`
+	_ = fmt.Errorf("digest %x", fd.Sum())    // want `is not the data of a value`
+	_ = fmt.Errorf("ev %s", ev.Name.Raw())   // want `is not the data of a value`
+	_ = fmt.Errorf("tok %d", r.Token.Raw())  // want `is not the data of a value`
+	_ = fmt.Errorf("parse: %w", perr)        // want `is not the data of a value`
+	return perr                              // want `raw error from a quoting stdlib parser`
 }
 
 func fenceTokens(q *osmiav1.QueryRequest, b *osmiav1.BeginTx, e *osmiav1.ExecuteTxRequest, sj *osmiav1.StartJobRequest, cj *osmiav1.ControlJobRequest) {
@@ -182,7 +186,7 @@ func fenceTokens(q *osmiav1.QueryRequest, b *osmiav1.BeginTx, e *osmiav1.Execute
 	_ = dberr.New(1, fmt.Sprintf("token %d", cj.FenceToken[0]))      // want `is not the data of a value`
 }
 
-func logLines(ctx context.Context, l *logging.Logger, name string, n uint64, d time.Duration, attrs []slog.Attr) { // want logLines:"p2:constMsg|safeArg p3:safeArg|safeCause p4:safeArg"
+func logLines(ctx context.Context, l *logging.Logger, name string, n uint64, d time.Duration, attrs []slog.Attr) {
 	l.Debug(ctx, "request ended", slog.Int("n", int(n)), slog.Duration("took", d), slog.Bool("ok", true), slog.String("kind", "read"))
 	l.Debug(ctx, name)                           // want `the message of an error or a log line is a constant`
 	l.Debug(ctx, "x", slog.String("name", name)) // want `an argument of an error or a log line is a constant`
@@ -197,35 +201,21 @@ func logLines(ctx context.Context, l *logging.Logger, name string, n uint64, d t
 	_ = events.DiskSpaceLow(n, 1).Event()
 }
 
-func marks(name string) { // want marks:"p0:constMsg"
-	// want +1 `needs the reason after it`
-	//msgcheck:allow
-	_ = dberr.New(1, name)
-
-	//msgcheck:allow the comment is two lines above the place // want `allows nothing here`
-
-	_ = dberr.New(1, name) // want `the message of an error or a log line is a constant`
-
-	x := 1 //msgcheck:allow the comment is at the end of another line // want `allows nothing here`
-	_ = x
-}
-
-func typedTexts(name string, n int64, u uint64, id dberr.Ident, m dberr.Msg, ms []dberr.Msg, f dberr.ConstMsg, v types.Value) { // want typedTexts:"p0:safeArg|safeCause p1:safeArg p2:safeArg p3:safeArg p4:safeArg p5:safeArg p6:constMsg p7:safeCause"
+func typedTexts(name string, n int64, u uint64, id dberr.Ident, m dberr.Msg, ms []dberr.Msg, f dberr.ConstMsg, v types.Value) {
 	_ = dberr.Sprintf("table %s has %d rows", id, n)
+	_ = dberr.Const(f)
+	_ = dberr.Sprintf(f)
 	_ = events.ServerStarted(m, dberr.Sprintf("%s", m), nil)
 	_ = events.Audit(m, ms, &m)
 	_ = dberr.New(1, "x", dberr.FieldIdent(2, id), dberr.FieldInt(3, n), dberr.FieldUint(4, u))
-	_ = dberr.Sprintf(f)                                  // want `the message of an error or a log line is a constant`
 	_ = dberr.Sprintf(dberr.ConstMsg(name))               // want `the message of an error or a log line is a constant`
 	_ = dberr.Sprintf("table %s", name)                   // want `an argument of an error or a log line is a constant`
 	_ = dberr.Sprintf("%d %d", []any{n, n}...)            // want `an argument of an error or a log line is a constant`
 	_ = dberr.Sprintf("the value %d", v.AsInt64())        // want `is not the data of a value`
 	_ = dberr.New(1, "x", dberr.FieldInt(3, v.AsInt64())) // want `is not the data of a value`
-	//msgcheck:allow the name of a table is what logs may hold
-	_ = events.ServerStarted(dberr.Sprintf("%s", name), m, nil)
 }
 
-func serverStartedAndFieldMsg(cfg config.Config, v types.Value, m dberr.Msg, name string) { // want serverStartedAndFieldMsg:"p1:safeCause p2:safeArg p3:safeArg|safeCause"
+func serverStartedAndFieldMsg(cfg config.Config, v types.Value, m dberr.Msg, name string) {
 	_ = events.ServerStarted(m, m, cfg.Settings())
 	badCfg := config.Config{Listen: v.AsString()}
 	_ = events.ServerStarted(m, m, badCfg.Settings()) // want `an argument of an error or a log line is a constant`

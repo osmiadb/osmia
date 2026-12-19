@@ -156,7 +156,7 @@ func TestADeferKeepsTheDeliveriesAndMaxDeferMovesToTheDLQ(t *testing.T) {
 			t.Fatal(err)
 		}
 		e.mustCommit(t, commitrequest.ConsumerSettle{
-			Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+			Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token.Raw(),
 			Action: commitrequest.SettleDefer, Delay: opt.Some[ids.DurationMicros](ids.DurationMicros(time.Second.Microseconds())), Reason: reasonWhen(reason),
 		})
 	}
@@ -233,7 +233,7 @@ func TestARedeliveryKeepsThePlaceOfItsEvent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.mustCommit(t, commitrequest.ConsumerSettle{Stream: 1, Consumer: c.ID, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a"), EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token, Action: commitrequest.SettleAck})
+	e.mustCommit(t, commitrequest.ConsumerSettle{Stream: 1, Consumer: c.ID, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a"), EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token.Raw(), Action: commitrequest.SettleAck})
 	got := e.deliver(t, c, 1)
 	got = append(got, e.deliver(t, c, 1)...)
 	e.settleAll(t, c, commitrequest.SettleAck, got...)
@@ -262,7 +262,7 @@ func (s *consumerState) receiptOf(t *testing.T, id [16]byte) string {
 		if err != nil {
 			t.Fatal(err)
 		}
-		r, err := streamkey.EncodeReceipt(streamkey.Receipt{Kind: streamkey.ReceiptDelivery, ObjectID: 10, EventID: id, SeekEpoch: f.ReceiptSeekEpoch, Token: f.Token, Tenant: tenant})
+		r, err := streamkey.EncodeReceipt(streamkey.Receipt{Kind: streamkey.ReceiptDelivery, ObjectID: 10, EventID: id, SeekEpoch: f.ReceiptSeekEpoch, Token: streamkey.NewReceiptToken(f.Token), Tenant: tenant})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -283,7 +283,7 @@ func TestAnEventPutInTheDLQReachesItsConsumerAlone(t *testing.T) {
 	e := newConsumerEnv(newTestSet().add(c1).add(c2))
 	e.mustCommit(t, e.event(1, "a", ""))
 	op := commitrequest.ConsumerInsertDLQ{
-		Stream: 1, Consumer: c1.ID, Event: logentry.StreamEvent{EventID: [16]byte{0x09, 15: 1}, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a", Payload: []byte("x")},
+		Stream: 1, Consumer: c1.ID, Event: logentry.StreamEvent{EventID: [16]byte{0x09, 15: 1}, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a", Payload: logentry.NewEventBytes([]byte("x"))},
 		Reason: consumerkey.DeadLetterMaxDeliver, LastError: opt.Some("502"), DeliverCount: 20, DeferCount: 3, RedriveCount: 1,
 	}
 	ans := e.mustCommit(t, op)

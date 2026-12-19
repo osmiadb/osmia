@@ -73,7 +73,7 @@ type nameScope struct {
 
 // nameOf returns the name of the event ce.
 func nameOf(ce *committedEvent) nameScope {
-	return nameScope{stream: ce.stream, hasTenant: ce.event.HasTenant, tenant: ce.event.Tenant, name: ce.event.Name}
+	return nameScope{stream: ce.stream, hasTenant: ce.event.HasTenant, tenant: ce.event.Tenant, name: ce.event.Name.Raw()}
 }
 
 // putSchedKey applies the write m of the entry at lsn of operation i on the
@@ -101,7 +101,7 @@ func (sc *Checker) putSchedKey(env Env, lsn logentry.LSN, i int, shard ids.Shard
 		env.Findings.AddViolation("TX-2", "the committed entry at LSN %d schedules the event %s, which the entry at LSN %d already scheduled", lsn, ce.tag(), ce.schedAt)
 		return
 	case v.Pos != ce.pos || v.Seq != ce.event.Seq || v.EmittedAt != ids.EpochMicros(ce.event.EmittedAt) || v.VisibleAt != ids.EpochMicros(ce.event.VisibleAt) ||
-		v.Name != optionalOf(ce.event.HasName, ce.event.Name):
+		v.Name != optionalOf(ce.event.HasName, ce.event.Name.Raw()):
 		env.Findings.AddViolation("TX-2", "the committed entry at LSN %d schedules the event %s with another position, sequence number, time, or name than the event has", lsn, ce.tag())
 	case ce.event.VisibleAt <= ce.event.EmittedAt:
 		env.Findings.AddViolation("TX-2", "the committed entry at LSN %d schedules the event %s, whose visible_at %d is not after its commit time %d", lsn, ce.tag(), ce.event.VisibleAt, ce.event.EmittedAt)
@@ -401,7 +401,7 @@ func (sc *Checker) checkCancels(env Env, lsn logentry.LSN, i int) {
 		case ce.event.VisibleAt <= ce.event.EmittedAt:
 			add("has the CANCEL %d of the event %s, which is visible at its commit", j, ce.tag())
 			continue
-		case ce.schedAt != 0 && r.Token != ce.sched.Token:
+		case ce.schedAt != 0 && r.Token.Raw() != ce.sched.Token:
 			add("has the CANCEL %d of the event %s, with a receipt of another token than the event has", j, ce.tag())
 			continue
 		}
@@ -474,7 +474,7 @@ func receiptNames(text string, ce *committedEvent) string {
 	if has != ce.event.HasTenant || has && sqlmodel.TenantRef(uint64(r.Tenant.TypeID()), id) != ce.event.Tenant {
 		return "names another tenant"
 	}
-	if ce.schedAt != 0 && r.Token != ce.sched.Token {
+	if ce.schedAt != 0 && r.Token.Raw() != ce.sched.Token {
 		return "has another token than the event"
 	}
 	return ""

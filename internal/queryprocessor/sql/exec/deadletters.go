@@ -291,7 +291,7 @@ func (r *run) deadLetterEvent(p *plan.InsertDeadLetters, row []types.Value, env 
 	}
 	for i := range headers.Entries() {
 		name, value := headers.Entry(i)
-		e.Headers = append(e.Headers, logentry.StreamHeader{Name: name.AsString(), Value: value.AsString()})
+		e.Headers = append(e.Headers, logentry.StreamHeader{Name: name.AsString(), Value: logentry.NewEventText(value.AsString())})
 	}
 	if err := deadLetterState(&op, system); err != nil {
 		return op, nil, err
@@ -312,7 +312,7 @@ func (r *run) deadLetterEvent(p *plan.InsertDeadLetters, row []types.Value, env 
 		if err := checkEventName(v.AsString()); err != nil {
 			return op, nil, err
 		}
-		ev.HasName, ev.Name = true, v.AsString()
+		ev.HasName, ev.Name = true, logentry.NewEventText(v.AsString())
 	}
 	op.Event = ev
 	out, err := access.EventValues(ev, cols, types.Null(),

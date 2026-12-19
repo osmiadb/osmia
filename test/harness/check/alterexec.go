@@ -735,7 +735,7 @@ func SeqEqualRead(q *syntax.Query, step history.Step) (seq uint64, ok bool) {
 	if !isRef || len(ref.Parts) != 1 || ref.Parts[0].Name != "_seq" || !isLit || lit.Kind != syntax.LiteralInt {
 		return 0, false
 	}
-	seq, err := strconv.ParseUint(lit.Text, 10, 64)
+	seq, err := strconv.ParseUint(lit.Text.Raw(), 10, 64)
 	return seq, err == nil
 }
 

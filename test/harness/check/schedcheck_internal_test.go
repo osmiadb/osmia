@@ -29,7 +29,7 @@ import (
 func schedEventOf(tn string, seq uint64, m int64, emitted, visible int64, name string) logentry.StreamEvent {
 	e := eventOf(tn, seq, m, 0, 10)
 	e.EmittedAt, e.VisibleAt = emitted, visible
-	e.HasName, e.Name = name != "", name
+	e.HasName, e.Name = name != "", logentry.NewEventText(name)
 	return e
 }
 
@@ -37,7 +37,7 @@ func schedEventOf(tn string, seq uint64, m int64, emitted, visible int64, name s
 // scheduled events.
 func receiptOf(t *testing.T, e logentry.StreamEvent) string {
 	t.Helper()
-	r, err := streamkey.EncodeReceipt(streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: ids.ObjectID(uint64(schedID)), EventID: e.EventID, Token: tokenOf(e), Tenant: tenantKey(e)})
+	r, err := streamkey.EncodeReceipt(streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: ids.ObjectID(uint64(schedID)), EventID: e.EventID, Token: streamkey.NewReceiptToken(tokenOf(e)), Tenant: tenantKey(e)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +65,7 @@ func scheduledResult(t *testing.T, events ...logentry.StreamEvent) history.StepR
 	res.Columns = append(res.Columns, history.Column{Name: "_receipt"})
 	for k, e := range events {
 		if e.HasName {
-			res.Rows[k][5] = history.StringValue(e.Name)
+			res.Rows[k][5] = history.StringValue(e.Name.Raw())
 		}
 		res.Rows[k] = append(res.Rows[k], history.StringValue(receiptOf(t, e)))
 	}
@@ -262,8 +262,8 @@ func TestScheduledScenesAreCounted(t *testing.T) {
 	// cancels, and an EMIT past the limit and one that breaks a CHECK
 	// constraint, which fail.
 	far := schedEventOf(tenantA, 10, 16, 90000, 90000+workload.VisibleLimit.Microseconds(), schedName+".far")
-	farOp := h.addOp(history.MethodExecuteTx, tenantA, history.OK, &history.Response{}, emitStep(far, " VISIBLE AFTER $p3 NAMED $p4", afterValue(workload.VisibleLimit), history.StringValue(far.Name)))
-	cancelOp := h.addOp(history.MethodExecuteTx, tenantA, history.OK, &history.Response{}, history.Step{SQL: "CANCEL ON " + workload.SchedStream + " NAMED $p1", Params: []history.Value{history.StringValue(far.Name)}})
+	farOp := h.addOp(history.MethodExecuteTx, tenantA, history.OK, &history.Response{}, emitStep(far, " VISIBLE AFTER $p3 NAMED $p4", afterValue(workload.VisibleLimit), history.StringValue(far.Name.Raw())))
+	cancelOp := h.addOp(history.MethodExecuteTx, tenantA, history.OK, &history.Response{}, history.Step{SQL: "CANCEL ON " + workload.SchedStream + " NAMED $p1", Params: []history.Value{history.StringValue(far.Name.Raw())}})
 	of := func(e logentry.StreamEvent) []streamEventOf { return []streamEventOf{{schedID, e}} }
 	h.commits = append(h.commits,
 		streamCommit{op: farOp, shard: shardA, sched: of(far), leader: far.EmittedAt},

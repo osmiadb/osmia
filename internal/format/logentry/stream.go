@@ -69,6 +69,44 @@ func streamDelete(msg *internalv1.StreamDelete) StreamDelete {
 	return d
 }
 
+// EventText holds user-supplied text of a stream event, such as its name,
+// ordering key, or header value. It has no String or LogValue method so event
+// data cannot be formatted directly into an error or log line.
+type EventText struct {
+	s string
+}
+
+// NewEventText wraps s as an EventText.
+func NewEventText(s string) EventText { return EventText{s: s} }
+
+// Raw returns the text.
+func (t EventText) Raw() string { return t.s }
+
+// Len returns the number of bytes in t.
+func (t EventText) Len() int { return len(t.s) }
+
+// IsEmpty reports whether t holds the empty text.
+func (t EventText) IsEmpty() bool { return t.s == "" }
+
+// EventBytes holds user-supplied payload bytes of a stream event. It has no
+// String or LogValue method so event data cannot be formatted directly into
+// an error or log line.
+type EventBytes struct {
+	b []byte
+}
+
+// NewEventBytes wraps b as an EventBytes.
+func NewEventBytes(b []byte) EventBytes { return EventBytes{b: b} }
+
+// Bytes returns the underlying byte slice.
+func (p EventBytes) Bytes() []byte { return p.b }
+
+// Len returns the number of bytes in p.
+func (p EventBytes) Len() int { return len(p.b) }
+
+// IsEmpty reports whether p holds no bytes.
+func (p EventBytes) IsEmpty() bool { return len(p.b) == 0 }
+
 // StreamEvent is one event as a segment of the Stream layer keeps it: the
 // bytes of one event of a StreamAppend are EncodeStreamEvent of it.
 type StreamEvent struct {
@@ -88,16 +126,16 @@ type StreamEvent struct {
 	TenantTypeID   uint64
 	Tenant         string
 	HasOrderingKey bool
-	OrderingKey    string
+	OrderingKey    EventText
 	HasName        bool
-	Name           string
+	Name           EventText
 	// Headers are the headers of the event. EncodeStreamEvent puts them in
 	// increasing order of the bytes of their names, and DecodeStreamEvent
 	// gives them in that order.
 	Headers []StreamHeader
 	// Payload is the bytes of the typed columns of the event, in the
 	// encoding of the value of a row of a table.
-	Payload []byte
+	Payload EventBytes
 	// CausedBy are the event IDs of the deliveries that the transaction of
 	// the event settled, without duplicates, in the order of their
 	// settlements.
@@ -134,16 +172,17 @@ const minEventSize = 64
 
 // StreamHeader is one header of an event.
 type StreamHeader struct {
-	Name, Value string
+	Name  string
+	Value EventText
 }
 
 // Size returns the size of e that the limits of a Stream count: the bytes of
 // its payload, and of the name and the value of each of its headers, and at
 // least minEventSize.
 func (e StreamEvent) Size() uint64 {
-	n := uint64(len(e.Payload))
+	n := uint64(e.Payload.Len())
 	for _, h := range e.Headers {
-		n += uint64(len(h.Name)) + uint64(len(h.Value))
+		n += uint64(len(h.Name)) + uint64(h.Value.Len())
 	}
 	return max(n, minEventSize)
 }
@@ -162,7 +201,7 @@ func EncodeStreamEvent(e StreamEvent) ([]byte, error) {
 		EmittedAtMicros: e.EmittedAt,
 		VisibleAtMicros: e.VisibleAt,
 		Headers:         make([]*internalv1.StreamEventHeader, len(headers)),
-		Payload:         e.Payload,
+		Payload:         e.Payload.Bytes(),
 	}
 	if e.HasTenant {
 		if e.TenantTypeID == 0 {
@@ -172,10 +211,12 @@ func EncodeStreamEvent(e StreamEvent) ([]byte, error) {
 		msg.TenantTypeId = &e.TenantTypeID
 	}
 	if e.HasOrderingKey {
-		msg.OrderingKey = &e.OrderingKey
+		ord := e.OrderingKey.Raw()
+		msg.OrderingKey = &ord
 	}
 	if e.HasName {
-		msg.Name = &e.Name
+		name := e.Name.Raw()
+		msg.Name = &name
 	}
 	if e.HasTick {
 		if e.Trigger != TickCron && e.Trigger != TickManual {
@@ -189,7 +230,7 @@ func EncodeStreamEvent(e StreamEvent) ([]byte, error) {
 		if j > 0 && h.Name == headers[j-1].Name {
 			return nil, fmt.Errorf("encode the event %d: two headers have the same name of %d bytes", e.Seq, len(h.Name))
 		}
-		msg.Headers[j] = &internalv1.StreamEventHeader{Name: h.Name, Value: h.Value}
+		msg.Headers[j] = &internalv1.StreamEventHeader{Name: h.Name, Value: h.Value.Raw()}
 	}
 	if len(e.CausedBy) > 0 {
 		seen := make(map[[16]byte]bool, len(e.CausedBy))
@@ -235,10 +276,10 @@ func DecodeStreamEvent(data []byte) (StreamEvent, error) {
 		TenantTypeID:   msg.GetTenantTypeId(),
 		Tenant:         msg.GetTenant(),
 		HasOrderingKey: msg.OrderingKey != nil,
-		OrderingKey:    msg.GetOrderingKey(),
+		OrderingKey:    NewEventText(msg.GetOrderingKey()),
 		HasName:        msg.Name != nil,
-		Name:           msg.GetName(),
-		Payload:        msg.GetPayload(),
+		Name:           NewEventText(msg.GetName()),
+		Payload:        NewEventBytes(msg.GetPayload()),
 	}
 	copy(e.EventID[:], msg.GetEventId())
 	if (msg.ScheduledAtMicros != nil) != (msg.TriggerKind != nil) {
@@ -263,7 +304,7 @@ func DecodeStreamEvent(data []byte) (StreamEvent, error) {
 			if j > 0 && hs[j-1].GetName() >= h.GetName() {
 				return StreamEvent{}, fmt.Errorf("decode the event %d: its header %d is not after the header before it in the order of their names", e.Seq, j)
 			}
-			e.Headers[j] = StreamHeader{Name: h.GetName(), Value: h.GetValue()}
+			e.Headers[j] = StreamHeader{Name: h.GetName(), Value: NewEventText(h.GetValue())}
 		}
 	}
 	if ids := msg.GetCausedBy(); len(ids) > 0 {

@@ -43,9 +43,9 @@ type FieldValue struct {
 	value string
 }
 
-// Field returns the field f of the metadata with the value v.
-func Field(f reasons.MetadataField, v string) FieldValue {
-	return FieldValue{field: f, value: v}
+// Field returns the field f of the metadata with the constant value v.
+func Field(f reasons.MetadataField, v ConstMsg) FieldValue {
+	return FieldValue{field: f, value: string(v)}
 }
 
 // FieldIdent returns the field f of the metadata with the identifier v.

@@ -76,10 +76,10 @@ func FuzzStreamEvent(f *testing.F) {
 	f.Fuzz(func(t *testing.T, payload []byte, hasOrderingKey bool, n1, v1, n2, v2 string, hasTenant bool, tenant string, at int64, seq uint64) {
 		e := logentry.StreamEvent{
 			EventID: [16]byte{0x01, 0x93, 15: byte(seq)}, Seq: seq, EmittedAt: at, VisibleAt: at + 1,
-			HasTenant: hasTenant, TenantTypeID: testTenantType, Tenant: tenant, HasOrderingKey: hasOrderingKey, OrderingKey: n1,
-			HasName: hasTenant && len(payload)%2 == 1, Name: v2,
-			Headers: []logentry.StreamHeader{{Name: n1, Value: v1}, {Name: n2, Value: v2}},
-			Payload: payload,
+			HasTenant: hasTenant, TenantTypeID: testTenantType, Tenant: tenant, HasOrderingKey: hasOrderingKey, OrderingKey: logentry.NewEventText(n1),
+			HasName: hasTenant && len(payload)%2 == 1, Name: logentry.NewEventText(v2),
+			Headers: []logentry.StreamHeader{{Name: n1, Value: logentry.NewEventText(v1)}, {Name: n2, Value: logentry.NewEventText(v2)}},
+			Payload: logentry.NewEventBytes(payload),
 		}
 		if seq%3 != 0 {
 			e.CausedBy = [][16]byte{{0x02, 15: byte(seq)}, {0x03}}
@@ -88,10 +88,10 @@ func FuzzStreamEvent(f *testing.F) {
 			e.TenantTypeID, e.Tenant = 0, ""
 		}
 		if !e.HasOrderingKey {
-			e.OrderingKey = ""
+			e.OrderingKey = logentry.EventText{}
 		}
 		if !e.HasName {
-			e.Name = ""
+			e.Name = logentry.EventText{}
 		}
 		data, err := logentry.EncodeStreamEvent(e)
 		if !streamEventStringsAreUTF8(e) {
@@ -123,9 +123,9 @@ func FuzzStreamEvent(f *testing.F) {
 		want := e
 		want.Headers = slices.Clone(e.Headers)
 		slices.SortFunc(want.Headers, func(a, b logentry.StreamHeader) int { return strings.Compare(a.Name, b.Name) })
-		if len(want.Payload) == 0 {
-			want.Payload = nil
-			got.Payload = nil
+		if want.Payload.IsEmpty() {
+			want.Payload = logentry.EventBytes{}
+			got.Payload = logentry.EventBytes{}
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("DecodeStreamEvent = %+v, want %+v", got, want)
@@ -139,13 +139,13 @@ func FuzzStreamEvent(f *testing.F) {
 // streamEventStringsAreUTF8 reports whether every string that
 // EncodeStreamEvent puts into the bytes of e is valid UTF-8.
 func streamEventStringsAreUTF8(e logentry.StreamEvent) bool {
-	for _, s := range []string{e.Tenant, e.OrderingKey, e.Name} {
+	for _, s := range []string{e.Tenant, e.OrderingKey.Raw(), e.Name.Raw()} {
 		if !utf8.ValidString(s) {
 			return false
 		}
 	}
 	for _, h := range e.Headers {
-		if !utf8.ValidString(h.Name) || !utf8.ValidString(h.Value) {
+		if !utf8.ValidString(h.Name) || !utf8.ValidString(h.Value.Raw()) {
 			return false
 		}
 	}
@@ -161,17 +161,17 @@ func TestTheEncodingRefusesAnEventWithAStringThatIsNotUTF8(t *testing.T) {
 		set  func(e *logentry.StreamEvent, s string)
 	}{
 		{"tenant", func(e *logentry.StreamEvent, s string) { e.Tenant = s }},
-		{"ordering key", func(e *logentry.StreamEvent, s string) { e.OrderingKey = s }},
-		{"name", func(e *logentry.StreamEvent, s string) { e.Name = s }},
+		{"ordering key", func(e *logentry.StreamEvent, s string) { e.OrderingKey = logentry.NewEventText(s) }},
+		{"name", func(e *logentry.StreamEvent, s string) { e.Name = logentry.NewEventText(s) }},
 		{"header name", func(e *logentry.StreamEvent, s string) { e.Headers[0].Name = s }},
-		{"header value", func(e *logentry.StreamEvent, s string) { e.Headers[0].Value = s }},
+		{"header value", func(e *logentry.StreamEvent, s string) { e.Headers[0].Value = logentry.NewEventText(s) }},
 	} {
 		for _, s := range []string{"ok", bad} {
 			e := logentry.StreamEvent{
 				EventID: [16]byte{0x01}, Seq: 1, EmittedAt: 5, VisibleAt: 6,
 				HasTenant: true, TenantTypeID: testTenantType, Tenant: "t",
-				HasOrderingKey: true, OrderingKey: "k", HasName: true, Name: "n",
-				Headers: []logentry.StreamHeader{{Name: "h", Value: "v"}},
+				HasOrderingKey: true, OrderingKey: logentry.NewEventText("k"), HasName: true, Name: logentry.NewEventText("n"),
+				Headers: []logentry.StreamHeader{{Name: "h", Value: logentry.NewEventText("v")}},
 			}
 			c.set(&e, s)
 			_, err := logentry.EncodeStreamEvent(e)
@@ -264,13 +264,13 @@ func TestTheSizeOfAnEventIsAtLeast64Bytes(t *testing.T) {
 		want uint64
 	}{
 		{logentry.StreamEvent{HasTick: true, ScheduledAt: 1, Trigger: logentry.TickCron}, 64},
-		{logentry.StreamEvent{Payload: make([]byte, 63)}, 64},
-		{logentry.StreamEvent{Payload: make([]byte, 60), Headers: []logentry.StreamHeader{{Name: "ab", Value: "cd"}}}, 64},
-		{logentry.StreamEvent{Payload: make([]byte, 61), Headers: []logentry.StreamHeader{{Name: "ab", Value: "cd"}}}, 65},
-		{logentry.StreamEvent{Payload: make([]byte, 1<<20)}, 1 << 20},
+		{logentry.StreamEvent{Payload: logentry.NewEventBytes(make([]byte, 63))}, 64},
+		{logentry.StreamEvent{Payload: logentry.NewEventBytes(make([]byte, 60)), Headers: []logentry.StreamHeader{{Name: "ab", Value: logentry.NewEventText("cd")}}}, 64},
+		{logentry.StreamEvent{Payload: logentry.NewEventBytes(make([]byte, 61)), Headers: []logentry.StreamHeader{{Name: "ab", Value: logentry.NewEventText("cd")}}}, 65},
+		{logentry.StreamEvent{Payload: logentry.NewEventBytes(make([]byte, 1<<20))}, 1 << 20},
 	} {
 		if got := c.e.Size(); got != c.want {
-			t.Errorf("Size of an event with %d bytes of columns and %d headers = %d, want %d", len(c.e.Payload), len(c.e.Headers), got, c.want)
+			t.Errorf("Size of an event with %d bytes of columns and %d headers = %d, want %d", c.e.Payload.Len(), len(c.e.Headers), got, c.want)
 		}
 	}
 }

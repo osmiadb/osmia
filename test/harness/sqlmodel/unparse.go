@@ -378,16 +378,16 @@ func (u *unparser) expr(e syntax.Expr, sc *uscope) {
 	case *syntax.Literal:
 		switch e.Kind {
 		case syntax.LiteralString:
-			u.w(quoteString(e.Text))
+			u.w(quoteString(e.Text.Raw()))
 		case syntax.LiteralBytes:
-			u.w("X", quoteString(e.Text))
+			u.w("X", quoteString(e.Text.Raw()))
 		case syntax.LiteralNull:
 			u.w("NULL")
 		case syntax.LiteralInt, syntax.LiteralDecimal, syntax.LiteralFloat, syntax.LiteralBool:
-			u.w(e.Text)
+			u.w(e.Text.Raw())
 		}
 	case *syntax.TypedLiteral:
-		u.w(typedNames[e.Type], " ", quoteString(e.Text))
+		u.w(typedNames[e.Type], " ", quoteString(e.Text.Raw()))
 	case *syntax.Param:
 		u.w("$", e.Name)
 	case *syntax.ColumnRef:
@@ -722,10 +722,10 @@ func (u *unparser) query(q *syntax.Query, outer *uscope) {
 	if sw := q.OrderSwitch; sw != nil {
 		u.w(" ORDER BY SWITCH $", sw.Param.Name)
 		if sw.Default != nil {
-			u.w(" DEFAULT ", quoteString(sw.Default.Text))
+			u.w(" DEFAULT ", quoteString(sw.Default.Text.Raw()))
 		}
 		for i, br := range sw.Branches {
-			u.w(" WHEN ", quoteString(br.Label.Text), " THEN ")
+			u.w(" WHEN ", quoteString(br.Label.Text.Raw()), " THEN ")
 			u.orderItems(qb.branches[i], qb.cols, items)
 		}
 		u.w(" END")
@@ -1186,10 +1186,10 @@ func (u *unparser) emit(s *syntax.Emit) {
 		if sw := q.OrderSwitch; sw != nil {
 			u.w(" ORDER BY SWITCH $", sw.Param.Name)
 			if sw.Default != nil {
-				u.w(" DEFAULT ", quoteString(sw.Default.Text))
+				u.w(" DEFAULT ", quoteString(sw.Default.Text.Raw()))
 			}
 			for i, br := range sw.Branches {
-				u.w(" WHEN ", quoteString(br.Label.Text), " THEN ")
+				u.w(" WHEN ", quoteString(br.Label.Text.Raw()), " THEN ")
 				u.emitOrder(qb.branches[i], row)
 			}
 			u.w(" END")

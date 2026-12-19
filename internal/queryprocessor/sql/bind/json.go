@@ -36,7 +36,7 @@ func jsonRule(op syntax.BinaryOp) (postfixRule, error) {
 			return foldStep{}, types.Type{}, mismatch(s.At, dberr.Sprintf("the operator %s takes a JSON, and its operand has the type %s", name, dberr.IdentOf(t)))
 		}
 		// The parser takes only a string literal after the operator.
-		path := jsonvalue.Path{{Key: s.Y.(*syntax.Literal).Text}}
+		path := jsonvalue.Path{{Key: s.Y.(*syntax.Literal).Text.Raw()}}
 		return foldStep{apply: func(v, _ types.Value, env *Env) (types.Value, error) {
 			if v.IsNull() {
 				return types.Null(), nil
@@ -147,7 +147,7 @@ func pathOf(c *call, i int) func(types.Value) (jsonvalue.Path, error) {
 		return p, nil
 	}
 	if l, ok := e.(*syntax.Literal); ok && l.Kind == syntax.LiteralString {
-		p, err := read(types.StringValue(l.Text))
+		p, err := read(types.StringValue(l.Text.Raw()))
 		return func(types.Value) (jsonvalue.Path, error) { return p, err }
 	}
 	return read

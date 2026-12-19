@@ -44,7 +44,7 @@ type zoneOf func(vs argValues) (timeval.Zone, error)
 // zoneArg returns the zone of the argument i of c.
 func zoneArg(c *call, i int) (zoneOf, error) {
 	if l, ok := c.written[i].(*syntax.Literal); ok && l.Kind == syntax.LiteralString {
-		z, err := timeval.LoadZone(l.Text)
+		z, err := timeval.LoadZone(l.Text.Raw())
 		if err != nil {
 			return nil, within(err, c, l.At)
 		}

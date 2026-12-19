@@ -453,11 +453,12 @@ func ApplyEventSettings(d EventDef, settings []*syntax.Setting) error {
 			return NotRunForm("the setting %s of another value than a literal", st.Name.Name)
 		}
 		isNull := lit.Kind == syntax.LiteralNull
+		raw := lit.Text.Raw()
 		size := func() (bool, uint64, error) {
 			if isNull {
 				return false, 0, nil
 			}
-			n, err := settingBytes(lit.Text)
+			n, err := settingBytes(raw)
 			return true, n, err
 		}
 		var err error
@@ -474,23 +475,23 @@ func ApplyEventSettings(d EventDef, settings []*syntax.Setting) error {
 			d.Stream.HasMaxAge, d.Stream.MaxAgeMicros = false, 0
 		case name == "max_age" && q == nil:
 			d.Stream.HasMaxAge = true
-			d.Stream.MaxAgeMicros, err = settingMicros(lit.Text)
-		case name == "on_full" && q == nil && lit.Text == "REJECT":
+			d.Stream.MaxAgeMicros, err = settingMicros(raw)
+		case name == "on_full" && q == nil && raw == "REJECT":
 			d.Stream.OnFull = catalog.OnFullReject
-		case name == "on_full" && q == nil && lit.Text == "DROP_OLDEST":
+		case name == "on_full" && q == nil && raw == "DROP_OLDEST":
 			d.Stream.OnFull = catalog.OnFullDropOldest
 		case name == "max_inflight" && q != nil:
-			q.MaxInflight, err = settingCount(lit.Text)
+			q.MaxInflight, err = settingCount(raw)
 		case name == "max_inflight_per_tenant" && q != nil:
-			q.MaxInflightPerTenant, err = settingCount(lit.Text)
+			q.MaxInflightPerTenant, err = settingCount(raw)
 		case name == "max_deliver" && q != nil:
-			q.MaxDeliver, err = strconv.ParseUint(lit.Text, 10, 64)
+			q.MaxDeliver, err = strconv.ParseUint(raw, 10, 64)
 		case name == "ack_wait" && q != nil:
 			var wait int64
-			wait, err = settingMicros(lit.Text)
+			wait, err = settingMicros(raw)
 			q.AckWait = ids.DurationMicros(wait)
 		default:
-			return NotRunForm("the setting %s = %s of a %s", name, lit.Text, d.Kind())
+			return NotRunForm("the setting %s = %s of a %s", name, raw, d.Kind())
 		}
 		if err != nil {
 			return fmt.Errorf("the setting %s: %w", st.Name.Name, err)

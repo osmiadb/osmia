@@ -988,10 +988,10 @@ func canonicalStreamEvent(ev logentry.StreamEvent) string {
 		if i > 0 {
 			b.WriteByte(',')
 		}
-		fmt.Fprintf(&b, "%q=%q", h.Name, h.Value)
+		fmt.Fprintf(&b, "%q=%q", h.Name, h.Value.Raw())
 	}
 	b.WriteString("|p=")
-	b.WriteString(hex.EncodeToString(ev.Payload))
+	b.WriteString(hex.EncodeToString(ev.Payload.Bytes()))
 	return b.String()
 }
 

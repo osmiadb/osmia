@@ -113,7 +113,7 @@ func (r *consumerDecider) deliverPending(c *runConsumer, t *runCTenant, b consum
 // the record f, for the answer.
 func (r *consumerDecider) delivered(c *runConsumer, t *runCTenant, id [16]byte, f consumerkey.ConsumerInflight) error {
 	receipt, err := streamkey.EncodeReceipt(streamkey.Receipt{
-		Kind: streamkey.ReceiptDelivery, ObjectID: c.id, EventID: id, SeekEpoch: f.ReceiptSeekEpoch, Token: f.Token, Tenant: t.tenant,
+		Kind: streamkey.ReceiptDelivery, ObjectID: c.id, EventID: id, SeekEpoch: f.ReceiptSeekEpoch, Token: streamkey.NewReceiptToken(f.Token), Tenant: t.tenant,
 	})
 	if err != nil {
 		return err

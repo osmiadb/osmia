@@ -183,7 +183,7 @@ func TestAFiringSkipsWhileItsTickIsNotSettled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ans := e.mustCommit(t, commitrequest.ConsumerSettle{Stream: s.Stream, Consumer: s.ID, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token, Action: commitrequest.SettleAck, LatestMicros: latestMicros})
+	ans := e.mustCommit(t, commitrequest.ConsumerSettle{Stream: s.Stream, Consumer: s.ID, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token.Raw(), Action: commitrequest.SettleAck, LatestMicros: latestMicros})
 	if !ans.TickLeft {
 		t.Fatalf("the ACK of a tick = %+v, want TickLeft", ans)
 	}

@@ -107,7 +107,7 @@ func pageStream(t *testing.T, kt keyspace.Tenant, n int, payloadBytes int) (*str
 		if seq == 4 {
 			at = 300
 		}
-		e := logentry.StreamEvent{Seq: seq, EmittedAt: at, VisibleAt: at, Headers: []logentry.StreamHeader{{Name: "h", Value: "v"}}, Payload: testPayload(t, kt, payloadBytes)}
+		e := logentry.StreamEvent{Seq: seq, EmittedAt: at, VisibleAt: at, Headers: []logentry.StreamHeader{{Name: "h", Value: logentry.NewEventText("v")}}, Payload: logentry.NewEventBytes(testPayload(t, kt, payloadBytes))}
 		data, err := logentry.EncodeStreamEvent(e)
 		if err != nil {
 			t.Fatal(err)
@@ -310,7 +310,7 @@ func scheduledStream(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant, base ui
 	for seq := uint64(1); seq <= 6; seq++ {
 		at, visible := seq*100, scheduledVisibleAt[seq]
 		id := scheduledEventID(seq)
-		e := logentry.StreamEvent{EventID: id, Seq: seq, EmittedAt: int64(at), VisibleAt: int64(at), HasTenant: has, TenantTypeID: typestest.TenantTypeID, Tenant: tid, Headers: []logentry.StreamHeader{{Name: "h", Value: "v"}}, Payload: testPayload(t, kt, payloadBytes)}
+		e := logentry.StreamEvent{EventID: id, Seq: seq, EmittedAt: int64(at), VisibleAt: int64(at), HasTenant: has, TenantTypeID: typestest.TenantTypeID, Tenant: tid, Headers: []logentry.StreamHeader{{Name: "h", Value: logentry.NewEventText("v")}}, Payload: logentry.NewEventBytes(testPayload(t, kt, payloadBytes))}
 		data, err := logentry.EncodeStreamEvent(e)
 		if err != nil {
 			t.Fatal(err)
@@ -448,7 +448,7 @@ func TestAScheduledEventHasTheTimesAndTheReceiptOfItsKey(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if want := (streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: pageStreamID, EventID: scheduledEventID(seq), Token: 7 * seq, Tenant: kt}); r != want {
+		if want := (streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: pageStreamID, EventID: scheduledEventID(seq), Token: streamkey.NewReceiptToken(7 * seq), Tenant: kt}); r != want {
 			t.Errorf("the receipt of the event %d = %+v, want %+v", seq, r, want)
 		}
 	}

@@ -569,7 +569,7 @@ func (r *consumerDecider) insertDLQ(op commitrequest.ConsumerInsertDLQ) kvstage.
 	d := consumerkey.ConsumerDeadLetter{
 		Event: consumerkey.ConsumerEvent{
 			StreamEventRef: alloc.ref, Seq: alloc.seq, EmittedAt: r.now, VisibleAt: r.now,
-			OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey),
+			OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey.Raw()),
 		},
 		Reason: op.Reason, LastError: op.LastError,
 		DeliverCount: op.DeliverCount, DeferCount: op.DeferCount, RedriveCount: op.RedriveCount,

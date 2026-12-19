@@ -374,7 +374,7 @@ func checkEmit(e commitrequest.StreamEmit) error {
 		return fmt.Errorf("an event that is a tick: %v, to a stream that is a schedule: %v", e.Event.HasTick, l.IsSchedule)
 	case e.TickAtCommit && !e.Event.HasTick:
 		return errors.New("an event that takes the commit time as its scheduled time, and is no tick")
-	case l.IsSchedule && (e.Event.HasTenant || e.Event.HasOrderingKey || e.Event.HasName || len(e.Event.Headers) > 0 || len(e.Event.Payload) > 0 || s.Kind != commitrequest.ScheduleNone):
+	case l.IsSchedule && (e.Event.HasTenant || e.Event.HasOrderingKey || e.Event.HasName || len(e.Event.Headers) > 0 || !e.Event.Payload.IsEmpty() || s.Kind != commitrequest.ScheduleNone):
 		return errors.New("a tick with a tenant, an ordering key, a name, headers, columns, or a schedule")
 	case e.Event.Size() > math.MaxUint32:
 		return fmt.Errorf("an event of %d bytes, more than %d", e.Event.Size(), uint64(math.MaxUint32))
@@ -382,7 +382,7 @@ func checkEmit(e commitrequest.StreamEmit) error {
 		return fmt.Errorf("an event with a schedule of the kind %d, which has no meaning", s.Kind)
 	case e.Event.HasName && s.Kind == commitrequest.ScheduleNone:
 		return errors.New("an event with a name and no schedule")
-	case e.Event.HasName && e.Event.Name == "":
+	case e.Event.HasName && e.Event.Name.IsEmpty():
 		return errors.New("an event with an empty name")
 	case s.IgnoreConflict && !e.Event.HasName:
 		return errors.New("an event that ignores a conflict of names and has no name")
@@ -449,7 +449,7 @@ func (w opWants) VisitStreamEmit(op commitrequest.StreamEmit) error {
 		}
 	}
 	if op.Event.HasName {
-		if key, err := streamkey.StreamSchedByNameKey(s, tenant, op.Event.Name); err == nil {
+		if key, err := streamkey.StreamSchedByNameKey(s, tenant, op.Event.Name.Raw()); err == nil {
 			l.WantPoint(key)
 		}
 	}
@@ -806,7 +806,7 @@ func (d *streamDecider) AppendDelivered(id logentry.StreamID, _ bool, tn keyspac
 	}
 	visible := streamkey.StreamByVisibleAtValue{
 		StreamEventRef: ref, EmittedAt: emittedAt, EventID: ev.EventID,
-		OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey),
+		OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey.Raw()),
 	}
 	if _, ab, ok := d.becomeVisible(s, t, ev.Seq, d.now, visible).Unwrap(); !ok {
 		return ab.Into[uint64]()

@@ -130,7 +130,7 @@ func colRef(parts ...string) *syntax.ColumnRef {
 }
 
 func intLit(text string) *syntax.Literal {
-	return &syntax.Literal{Kind: syntax.LiteralInt, Text: text}
+	return &syntax.Literal{Kind: syntax.LiteralInt, Text: syntax.NewLiteralText(text)}
 }
 
 // genPageShapeQuery builds a structurally valid *syntax.Query AST from raw
@@ -264,7 +264,7 @@ func genPageShapeQuery(data []byte) *syntax.Query {
 		// CASE wrapping a deep aggregate.
 		caseExpr := &syntax.Case{
 			Whens: []*syntax.When{{
-				Cond: &syntax.Literal{Kind: syntax.LiteralBool, Text: "TRUE"},
+				Cond: &syntax.Literal{Kind: syntax.LiteralBool, Text: syntax.NewLiteralText("TRUE")},
 				Then: &syntax.Call{Name: ident("count"), Star: true},
 			}},
 			Else: intLit("0"),

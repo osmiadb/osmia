@@ -200,7 +200,7 @@ func testConsumer(id uint64, stream logentry.StreamID) Consumer {
 // the stream.
 func (e *consumerEnv) event(stream logentry.StreamID, tenant, key string) commitrequest.StreamEmit {
 	op := e.emit(stream, tenant, 10, commitrequest.StreamLimits{})
-	op.Event.HasOrderingKey, op.Event.OrderingKey = key != "", key
+	op.Event.HasOrderingKey, op.Event.OrderingKey = key != "", logentry.NewEventText(key)
 	return op
 }
 
@@ -242,7 +242,7 @@ func (e *consumerEnv) settle(t *testing.T, c Consumer, d commitrequest.Delivery,
 		t.Fatal(err)
 	}
 	_, err = e.commitOps(t, commitrequest.ConsumerSettle{
-		Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+		Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token.Raw(),
 		Action: action, Delay: delayWhen(hasDelay, delay), LatestMicros: latestMicros,
 	})
 	return err
@@ -784,7 +784,7 @@ func TestTheDeliveriesKeepTheRulesOfTheStateOfAConsumer(t *testing.T) {
 					op := e.event(1, tenants[rnd.IntN(len(tenants))], okeys[rnd.IntN(len(okeys))])
 					ans := e.mustCommit(t, op)
 					id := op.Event.EventID
-					m.state[id], m.tenantOf[id], m.keyOf[id], m.seqOf[id] = "pending", op.Event.Tenant, op.Event.OrderingKey, ans.Emits[0].Seq
+					m.state[id], m.tenantOf[id], m.keyOf[id], m.seqOf[id] = "pending", op.Event.Tenant, op.Event.OrderingKey.Raw(), ans.Emits[0].Seq
 				case r < 6:
 					for _, d := range e.deliver(t, c, 1+rnd.IntN(4)) {
 						id := d.EventID
@@ -1616,7 +1616,7 @@ func (m *schedRefModel) addEmit(t *testing.T, consumerID uint64, now int64, op c
 		id:          op.Event.EventID,
 		tenant:      op.Event.Tenant,
 		hasTenant:   op.Event.HasTenant,
-		orderingKey: op.Event.OrderingKey,
+		orderingKey: op.Event.OrderingKey.Raw(),
 		hasKey:      op.Event.HasOrderingKey,
 		visibleAt:   visAt,
 		seq:         em.Seq,
@@ -2524,7 +2524,7 @@ func TestARedriveSkipsAnEventThatTheRequestRemovedFromTheDLQ(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	term := commitrequest.ConsumerSettle{Stream: 1, Consumer: c.ID, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a"), EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token, Action: commitrequest.SettleTerm}
+	term := commitrequest.ConsumerSettle{Stream: 1, Consumer: c.ID, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a"), EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token.Raw(), Action: commitrequest.SettleTerm}
 	e.mustCommit(t, term, e.redriveOf(t, c, ds[0]), e.deleteOf(t, c, ds[0]))
 	st := e.checkConsumer(t, c)
 	if st.meta.ShardDLQCount != 1 || st.meta.DLQDroppedCount != 1 || st.meta.RedrivenCount != 0 {
@@ -2572,7 +2572,7 @@ func TestARedriveKeepsTheLastError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.mustCommit(t, commitrequest.ConsumerSettle{Stream: 1, Consumer: c.ID, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a"), EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+	e.mustCommit(t, commitrequest.ConsumerSettle{Stream: 1, Consumer: c.ID, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a"), EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token.Raw(),
 		Action: commitrequest.SettleTerm, Reason: opt.Some("boom")})
 	lastError := func() (bool, string) {
 		part, _ := streamkey.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
@@ -2688,7 +2688,7 @@ func TestAnExtensionPastTheEndOfTimestampFails(t *testing.T) {
 	}
 	extend := func(latest int64) error {
 		_, err := e.commitOps(t, commitrequest.ConsumerSettle{
-			Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+			Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token.Raw(),
 			Action: commitrequest.SettleExtend, LatestMicros: ids.EpochMicros(latest),
 		})
 		return err

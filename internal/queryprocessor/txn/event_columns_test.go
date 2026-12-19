@@ -294,7 +294,7 @@ func TestBuildAgainBuildsTheEventsOfAChangedDefinition(t *testing.T) {
 		}
 		useEvents(tx, k.kind)
 		const payload = "built"
-		if _, err := tx.Emit(7, k.kind, "public.ev", qualifiedIdent("public.ev"), logentry.StreamEvent{Payload: []byte(payload)}, commitrequest.Schedule{}, 40+len(payload)); err != nil {
+		if _, err := tx.Emit(7, k.kind, "public.ev", qualifiedIdent("public.ev"), logentry.StreamEvent{Payload: logentry.NewEventBytes([]byte(payload))}, commitrequest.Schedule{}, 40+len(payload)); err != nil {
 			t.Fatal(err)
 		}
 		req, _, err := tx.Request()
@@ -306,7 +306,7 @@ func TestBuildAgainBuildsTheEventsOfAChangedDefinition(t *testing.T) {
 			if len(r.StreamOps) != 1 {
 				t.Fatalf("%s: the request has %d operations, want the event", k.objectType, len(r.StreamOps))
 			}
-			return string(r.StreamOps[0].(commitrequest.StreamEmit).Event.Payload)
+			return string(r.StreamOps[0].(commitrequest.StreamEmit).Event.Payload.Bytes())
 		}
 		same, err := tx.BuildAgain(req, newSnapshot(9, eventsDescriptor(t, withEventsCheck(t, k.kind, 2, false))...), catalog.NewVersions().Take(6), shapes{})
 		if err != nil || event(same) != payload {

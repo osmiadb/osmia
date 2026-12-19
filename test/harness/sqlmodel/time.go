@@ -35,7 +35,7 @@ func stringLiteral(e syntax.Expr) (string, error) {
 	if !ok || lit.Kind != syntax.LiteralString {
 		return "", NotRunForm("a unit or a time zone that is not a string literal")
 	}
-	return lit.Text, nil
+	return lit.Text.Raw(), nil
 }
 
 // zoneLiteral returns the location of the time zone that the string
@@ -669,9 +669,9 @@ func percentileArg(e syntax.Expr) (*big.Rat, error) {
 	if !ok || (lit.Kind != syntax.LiteralDecimal && lit.Kind != syntax.LiteralFloat && lit.Kind != syntax.LiteralInt) {
 		return nil, NotRunForm("percentile with a p that is not a numeric literal")
 	}
-	p, ok := new(big.Rat).SetString(lit.Text)
+	p, ok := new(big.Rat).SetString(lit.Text.Raw())
 	if !ok || p.Sign() < 0 || p.Cmp(big.NewRat(1, 1)) > 0 {
-		return nil, NotRunForm("percentile with p %s, which the load does not send", strconv.Quote(lit.Text))
+		return nil, NotRunForm("percentile with p %s, which the load does not send", strconv.Quote(lit.Text.Raw()))
 	}
 	return p, nil
 }

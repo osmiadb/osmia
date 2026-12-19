@@ -282,7 +282,7 @@ func encodeTestEvent(t *testing.T, cols []catalog.Column, payload []byte, tick b
 	}
 	ev := logentry.StreamEvent{
 		EventID:     [16]byte{1, 2, 3},
-		Payload:     buf,
+		Payload:     logentry.NewEventBytes(buf),
 		HasTick:     tick,
 		ScheduledAt: 1_000_000,
 		Trigger:     TickManual,
@@ -426,7 +426,7 @@ func TestExtendChecksOrderAndReceipts(t *testing.T) {
 		delete(fs.fenced, "a")
 
 		validDelivery, err := streamkey.EncodeReceipt(streamkey.Receipt{
-			Kind: streamkey.ReceiptDelivery, ObjectID: fakeTenCons, Tenant: keyspace.ForTenant(fakeTenantType, "a"), EventID: [16]byte{1}, Token: 1,
+			Kind: streamkey.ReceiptDelivery, ObjectID: fakeTenCons, Tenant: keyspace.ForTenant(fakeTenantType, "a"), EventID: [16]byte{1}, Token: streamkey.NewReceiptToken(1),
 		})
 		if err != nil {
 			t.Fatal(err)

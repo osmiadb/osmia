@@ -325,14 +325,14 @@ func (b binder) switchParam(sw *syntax.OrderSwitch) (*OrderSwitch, error) {
 	// would make the errors derive from the literals.
 	branchOf := func(label string, n int) int {
 		for j, w := range sw.Branches[:n] {
-			if w.Label.Text == label {
+			if w.Label.Text.Raw() == label {
 				return j
 			}
 		}
 		return -1
 	}
 	for i, w := range sw.Branches {
-		label := w.Label.Text
+		label := w.Label.Text.Raw()
 		if types.CheckName("ORDER BY SWITCH label", label) != nil {
 			return nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("the label of the WHEN branch at offset %d of ORDER BY SWITCH is not 1 to %d bytes of lowercase letters, digits, and _ that begin with a letter or _", w.Label.At, types.NameMaxBytes))
 		}
@@ -353,7 +353,7 @@ func (b binder) switchParam(sw *syntax.OrderSwitch) (*OrderSwitch, error) {
 	if sw.Default == nil {
 		return out, bindParam(b)
 	}
-	d := branchOf(sw.Default.Text, len(sw.Branches))
+	d := branchOf(sw.Default.Text.Raw(), len(sw.Branches))
 	if d < 0 {
 		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the DEFAULT label at offset %d of ORDER BY SWITCH is the label of no WHEN branch; name one of its labels", sw.Default.At))
 	}

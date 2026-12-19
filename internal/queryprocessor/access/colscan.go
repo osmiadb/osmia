@@ -1006,7 +1006,7 @@ func Materialize(tx KVReader, t Table, row []types.Value, late []int) error {
 		return err
 	}
 	if !found {
-		return fmt.Errorf("read the late columns of a row of the table %d: the key %x has no row", def.ID, key)
+		return fmt.Errorf("read the late columns of a row of the table %d: the key of %d bytes has no row", def.ID, len(key))
 	}
 	values, _, err := t.DecodeRowWithID(key, value)
 	if err != nil {

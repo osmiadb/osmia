@@ -218,3 +218,15 @@ linters:
         linters:
           - forbidigo
         text: time\.(Now|Since|Until|Sleep|NewTimer|AfterFunc)
+      # The walk visits each error of the tree itself, so it inspects each
+      # node's own Unwrap methods rather than calling errors.As.
+      - path: ^internal/process/halt/halt\.go$
+        linters:
+          - errorlint
+        text: type switch on error will fail on wrapped errors
+      # net/http ends a request quietly only for http.ErrAbortHandler itself,
+      # and not for an error that wraps it.
+      - path: ^internal/server/errors\.go$
+        linters:
+          - errorlint
+        text: comparing with == will fail on wrapped errors

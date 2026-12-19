@@ -243,7 +243,7 @@ func chainTypes(err error) string {
 			return
 		}
 		names = append(names, reflect.TypeOf(e).String())
-		switch u := e.(type) { //nolint:errorlint // the walk visits each error of the tree itself
+		switch u := e.(type) { // the walk visits each error of the tree itself
 		case interface{ Unwrap() error }:
 			visit(u.Unwrap())
 		case interface{ Unwrap() []error }:

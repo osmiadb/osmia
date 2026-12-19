@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -40,42 +41,113 @@ func TestDefaultRulesSatisfyArchitecturalInvariants(t *testing.T) {
 	// The KV Store treats keys and values as opaque bytes and cannot reach
 	// format, directly or transitively.
 	for name := range defaultRules.Components {
-		if root(name) == "format" && reaches(defaultRules.Components, "storage/kv", name) {
+		if root(name) == "format" && reaches(defaultRules, "storage/kv", name) {
 			t.Errorf("storage/kv reaches %s; the KV Store must treat keys and values as opaque bytes", name)
 		}
 	}
 
-	// No component permitted in test/harness/workload may reach live server,
-	// node, delivery, outbox, adjudicator, storage, queryprocessor root,
-	// sql/{bind,plan,exec,sysview}, or ddl packages.
-	forbiddenWorkload := []string{
-		"server", "server/boot", "node", "delivery", "outbox", "adjudicator",
-		"queryprocessor", "queryprocessor/sql/bind", "queryprocessor/sql/plan",
-		"queryprocessor/sql/exec", "queryprocessor/sql/sysview", "queryprocessor/ddl",
+	// No component permitted in test/harness/check, test/harness/sqlmodel, or
+	// test/harness/workload may equal or transitively reach a forbidden
+	// live-server component through MayUse.
+	for _, v := range harnessIsolationViolations(defaultRules, harnessAllowlists, forbiddenLiveServer) {
+		t.Error(v)
 	}
-	for name := range defaultRules.Components {
+
+	// No component permitted in test/harness/workload may reach any storage
+	// component directly or transitively.
+	for _, name := range slices.Sorted(maps.Keys(defaultRules.Components)) {
 		if !workloadAllowedInternal(name) {
 			continue
 		}
-		for _, bad := range forbiddenWorkload {
-			if bad == name || reaches(defaultRules.Components, name, bad) {
-				t.Errorf("workload-allowed component %q reaches forbidden component %q", name, bad)
-			}
-		}
-		for target := range defaultRules.Components {
-			if strings.HasPrefix(target, "storage/") && reaches(defaultRules.Components, name, target) {
+		for _, target := range slices.Sorted(maps.Keys(defaultRules.Components)) {
+			if strings.HasPrefix(target, "storage/") && reaches(defaultRules, name, target) {
 				t.Errorf("workload-allowed component %q reaches forbidden storage component %q", name, target)
 			}
 		}
 	}
+
+	// Neither internal/node nor any private package under
+	// internal/node/internal/... may widen the node's external MayUse
+	// envelope silently.
+	for _, v := range externalEnvelopeViolations(defaultRules, "node", nodeExternalEnvelope) {
+		t.Error(v)
+	}
 }
 
-func reaches(components map[string]Component, start, goal string) bool {
-	seen := map[string]bool{}
+type harnessAllowlist struct {
+	name    string
+	allowed func(string) bool
+}
+
+var harnessAllowlists = []harnessAllowlist{
+	{name: "check", allowed: checkAllowedInternal},
+	{name: "sqlmodel", allowed: sqlmodelAllowedInternal},
+	{name: "workload", allowed: workloadAllowedInternal},
+}
+
+var forbiddenLiveServer = []string{
+	"queryprocessor",
+	"queryprocessor/auth",
+	"queryprocessor/sql/bind",
+	"queryprocessor/sql/plan",
+	"queryprocessor/sql/exec",
+	"queryprocessor/sql/sysview",
+	"queryprocessor/ddl",
+	"adjudicator",
+	"node",
+	"outbox",
+	"delivery",
+	"server",
+	"server/boot",
+	"cli",
+}
+
+// nodeExternalEnvelope is the allowed set of external MayUse entries across
+// internal/node and internal/node/internal/.... Shrinking internal/node or
+// moving a subset of these edges into a private sub-package under
+// internal/node/internal/... passes; adding a new external edge fails.
+var nodeExternalEnvelope = []string{
+	"adjudicator",
+	"commitrequest",
+	"delivery",
+	"format/colpart",
+	"format/ids",
+	"format/keyspace",
+	"format/keyspace/bitmap",
+	"format/keyspace/consumerkey",
+	"format/keyspace/outboxkey",
+	"format/keyspace/streamkey",
+	"format/keyspace/tablekey",
+	"format/logentry",
+	"format/shardmap",
+	"journal",
+	"journal/commitlog",
+	"journal/mem",
+	"outbox",
+	"process/halt",
+	"queryprocessor",
+	"queryprocessor/access",
+	"queryprocessor/access/colproj",
+	"queryprocessor/catalog",
+	"queryprocessor/sql/sysview",
+	"queryprocessor/types/tenant",
+	"storage/columnar",
+	"storage/kv",
+	"storage/statemachine",
+	"storage/stream",
+}
+
+// reaches reports whether from equals target or reaches target through
+// MayUse edges in r.Components.
+func reaches(r Rules, from, target string) bool {
+	if from == target {
+		return true
+	}
+	seen := map[string]bool{from: true}
 	var dfs func(string) bool
 	dfs = func(cur string) bool {
-		for _, next := range components[cur].MayUse {
-			if next == goal {
+		for _, next := range r.Components[cur].MayUse {
+			if next == target {
 				return true
 			}
 			if !seen[next] {
@@ -87,7 +159,61 @@ func reaches(components map[string]Component, start, goal string) bool {
 		}
 		return false
 	}
-	return dfs(start)
+	return dfs(from)
+}
+
+// harnessIsolationViolations returns a finding for each component in
+// r.Components permitted by an allowlist in allowlists that equals or
+// transitively reaches a component in forbidden through MayUse edges.
+func harnessIsolationViolations(r Rules, allowlists []harnessAllowlist, forbidden []string) []string {
+	var violations []string
+	for _, al := range allowlists {
+		for _, comp := range slices.Sorted(maps.Keys(r.Components)) {
+			if !al.allowed(comp) {
+				continue
+			}
+			for _, bad := range forbidden {
+				if reaches(r, comp, bad) {
+					violations = append(violations, fmt.Sprintf("%s-allowed component %q reaches forbidden component %q", al.name, comp, bad))
+				}
+			}
+		}
+	}
+	return violations
+}
+
+func inPrivateScope(comp, root string) bool {
+	return comp == root || comp == root+"/internal" || strings.HasPrefix(comp, root+"/internal/")
+}
+
+// effectiveExternalMayUse returns the sorted, deduplicated union of MayUse
+// entries outside root and root/internal/... across r.Components[root] and
+// every r.Components entry under root/internal/....
+func effectiveExternalMayUse(r Rules, root string) []string {
+	seen := map[string]bool{}
+	for name, comp := range r.Components {
+		if !inPrivateScope(name, root) {
+			continue
+		}
+		for _, target := range comp.MayUse {
+			if !inPrivateScope(target, root) {
+				seen[target] = true
+			}
+		}
+	}
+	return slices.Sorted(maps.Keys(seen))
+}
+
+// externalEnvelopeViolations returns a finding for each entry in
+// effectiveExternalMayUse(r, root) that envelope does not contain.
+func externalEnvelopeViolations(r Rules, root string, envelope []string) []string {
+	var violations []string
+	for _, target := range effectiveExternalMayUse(r, root) {
+		if !slices.Contains(envelope, target) {
+			violations = append(violations, fmt.Sprintf("component %q effective external MayUse includes %q, which is outside the allowed envelope", root, target))
+		}
+	}
+	return violations
 }
 
 // withEdge returns a copy of defaultRules with the components of add and
@@ -979,5 +1105,188 @@ func TestCheckKeepsTheCommandAboveTheServer(t *testing.T) {
 	}
 	if got := check(defaultRules, pkgs); !slices.Equal(got, want) {
 		t.Errorf("check =\n%q\nwant\n%q", got, want)
+	}
+}
+
+func TestReaches(t *testing.T) {
+	r := Rules{
+		Components: map[string]Component{
+			"a": {MayUse: []string{"b"}, MayTestUse: []string{"t"}},
+			"b": {MayUse: []string{"c"}},
+			"c": {MayUse: []string{"a"}},
+			"d": {},
+			"t": {},
+		},
+	}
+	cases := []struct {
+		name         string
+		from, target string
+		want         bool
+	}{
+		{name: "direct equality", from: "d", target: "d", want: true},
+		{name: "direct equality absent component", from: "missing", target: "missing", want: true},
+		{name: "one hop", from: "a", target: "b", want: true},
+		{name: "transitive multi-hop", from: "a", target: "c", want: true},
+		{name: "cycle without target", from: "a", target: "d", want: false},
+		{name: "MayTestUse not followed", from: "a", target: "t", want: false},
+	}
+	for _, tc := range cases {
+		if got := reaches(r, tc.from, tc.target); got != tc.want {
+			t.Errorf("%s: reaches(%q, %q) = %v, want %v", tc.name, tc.from, tc.target, got, tc.want)
+		}
+	}
+}
+
+func TestHarnessIsolationDetectsDirectAndTransitiveReaches(t *testing.T) {
+	// Direct: an allowlist permits a forbidden live-server component itself.
+	directRules := Rules{
+		Components: map[string]Component{
+			"node":                {},
+			"queryprocessor/auth": {},
+		},
+	}
+	directAllow := []harnessAllowlist{
+		{name: "check", allowed: func(c string) bool { return c == "node" || c == "queryprocessor/auth" }},
+	}
+	wantDirect := []string{
+		`check-allowed component "node" reaches forbidden component "node"`,
+		`check-allowed component "queryprocessor/auth" reaches forbidden component "queryprocessor/auth"`,
+	}
+	if got := harnessIsolationViolations(directRules, directAllow, forbiddenLiveServer); !slices.Equal(got, wantDirect) {
+		t.Errorf("direct violations =\n%q\nwant\n%q", got, wantDirect)
+	}
+
+	// Transitive: an allowlist permits a component that reaches a forbidden
+	// component through a chain of MayUse edges.
+	transRules := Rules{
+		Components: map[string]Component{
+			"queryprocessor/helper": {MayUse: []string{"queryprocessor/mid"}},
+			"queryprocessor/mid":    {MayUse: []string{"node"}},
+			"node":                  {},
+			"format/ids":            {},
+		},
+	}
+	transAllow := []harnessAllowlist{
+		{name: "sqlmodel", allowed: func(c string) bool { return c == "queryprocessor/helper" }},
+		{name: "workload", allowed: func(c string) bool { return c == "format/ids" }},
+	}
+	wantTrans := []string{
+		`sqlmodel-allowed component "queryprocessor/helper" reaches forbidden component "node"`,
+	}
+	if got := harnessIsolationViolations(transRules, transAllow, forbiddenLiveServer); !slices.Equal(got, wantTrans) {
+		t.Errorf("transitive violations =\n%q\nwant\n%q", got, wantTrans)
+	}
+}
+
+func TestEffectiveExternalMayUseAndNodeEnvelope(t *testing.T) {
+	// Deduplicates, sorts, excludes root itself and root/internal/..., and
+	// ignores unrelated roots that share a prefix.
+	sample := Rules{
+		Components: map[string]Component{
+			"node": {
+				MayUse: []string{"format/ids", "node/internal/diskmon", "adjudicator"},
+			},
+			"node/internal/diskmon": {
+				MayUse: []string{"adjudicator", "node/internal/sub", "process/halt"},
+			},
+			"node/internal/sub": {
+				MayUse: []string{"node"},
+			},
+			"node/internalfoo": {
+				MayUse: []string{"process/config"},
+			},
+		},
+	}
+	want := []string{"adjudicator", "format/ids", "process/halt"}
+	if got := effectiveExternalMayUse(sample, "node"); !slices.Equal(got, want) {
+		t.Errorf("effectiveExternalMayUse = %q, want %q", got, want)
+	}
+
+	// Negative: widening node's MayUse with a new external component fails.
+	widened := withEdge("node", "queryprocessor/sql/bind", false)
+	wantWidened := []string{`component "node" effective external MayUse includes "queryprocessor/sql/bind", which is outside the allowed envelope`}
+	if got := externalEnvelopeViolations(widened, "node", nodeExternalEnvelope); !slices.Equal(got, wantWidened) {
+		t.Errorf("widened node violations = %q, want %q", got, wantWidened)
+	}
+
+	// Negative: smuggling a new external component through node/internal/sneaky fails.
+	smuggled := withEdge("node", "node/internal/sneaky", false, "node/internal/sneaky")
+	sneaky := smuggled.Components["node/internal/sneaky"]
+	sneaky.MayUse = []string{"process/config"}
+	smuggled.Components["node/internal/sneaky"] = sneaky
+	wantSmuggled := []string{`component "node" effective external MayUse includes "process/config", which is outside the allowed envelope`}
+	if got := externalEnvelopeViolations(smuggled, "node", nodeExternalEnvelope); !slices.Equal(got, wantSmuggled) {
+		t.Errorf("smuggled node/internal/sneaky violations = %q, want %q", got, wantSmuggled)
+	}
+
+	// Positive: carving a private node/internal/diskmon using a subset of the
+	// envelope passes.
+	carved := withEdge("node", "node/internal/diskmon", false, "node/internal/diskmon")
+	diskmon := carved.Components["node/internal/diskmon"]
+	diskmon.MayUse = []string{"process/halt", "storage/kv"}
+	carved.Components["node/internal/diskmon"] = diskmon
+	if got := externalEnvelopeViolations(carved, "node", nodeExternalEnvelope); len(got) > 0 {
+		t.Errorf("carved node/internal/diskmon violations = %q, want none", got)
+	}
+
+	// Positive: shrinking node's MayUse passes.
+	shrunk := defaultRules
+	shrunk.Components = maps.Clone(defaultRules.Components)
+	nodeComp := shrunk.Components["node"]
+	nodeComp.MayUse = slices.Clone(nodeComp.MayUse[:len(nodeComp.MayUse)-2])
+	shrunk.Components["node"] = nodeComp
+	if got := externalEnvelopeViolations(shrunk, "node", nodeExternalEnvelope); len(got) > 0 {
+		t.Errorf("shrunk node violations = %q, want none", got)
+	}
+}
+
+func TestCheckBannedDirectives(t *testing.T) {
+	write := func(t *testing.T, base, rel, content string) {
+		t.Helper()
+		full := filepath.Join(base, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Split the comment marker so this test file itself matches the zero-directive grep.
+	const line = "/" + "/"
+	rootDir := t.TempDir()
+	// Banned directives across line and block comments.
+	write(t, rootDir, "cmd/a/main.go", "package a\n"+line+"exhaustive:ignore\nfunc f() {}\n")
+	write(t, rootDir, "internal/b/b.go", "package b\nfunc f() { _ = 1 } "+line+"nolint:errcheck "+line+" reason\n")
+	write(t, rootDir, "tools/c/c.go", "package c\n"+line+"archcheck:allow\nfunc f() {}\n")
+	write(t, rootDir, "test/d/d.go", "package d\n/*exhaustive:ignore*/\n/*nolint:staticcheck*/\n/*archcheck:skip*/\nfunc f() {}\n")
+	// Allowed: prose comments, string literals, and files under testdata/.
+	write(t, rootDir, "internal/ok/ok.go", "package ok\n"+line+" archcheck inspects imports.\n"+line+" we forbid "+line+"nolint and "+line+"exhaustive:ignore.\n/* nolint prose */\nvar s = \""+line+"nolint\"\nvar raw = `"+line+"exhaustive:ignore "+line+"archcheck`\n")
+	write(t, rootDir, "internal/ok/testdata/skip.go", "package skip\n"+line+"nolint:errcheck\n"+line+"exhaustive:ignore\n"+line+"archcheck\n")
+
+	got, err := checkBannedDirectives(rootDir, directiveRoots)
+	if err != nil {
+		t.Fatalf("checkBannedDirectives: %v", err)
+	}
+	want := []string{
+		"cmd/a/main.go:2: forbidden directive " + line + "exhaustive:ignore",
+		"internal/b/b.go:2: forbidden directive " + line + "nolint",
+		"test/d/d.go:2: forbidden directive /*exhaustive:ignore",
+		"test/d/d.go:3: forbidden directive /*nolint",
+		"test/d/d.go:4: forbidden directive /*archcheck",
+		"tools/c/c.go:2: forbidden directive " + line + "archcheck",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("checkBannedDirectives =\n%q\nwant\n%q", got, want)
+	}
+}
+
+func TestLiveRepositoryHasNoBannedDirectives(t *testing.T) {
+	got, err := checkBannedDirectives("../..", directiveRoots)
+	if err != nil {
+		t.Fatalf("checkBannedDirectives: %v", err)
+	}
+	for _, f := range got {
+		t.Error(f)
 	}
 }

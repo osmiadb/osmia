@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -85,10 +84,7 @@ func (m *countMetrics) of(id uint64) ConsumerCounts {
 // dropStreamCache drops every item of the cache of the Streams, so that the
 // next decision reads what it needs, and decides again.
 func (e *consumerEnv) dropStreamCache() {
-	c := &e.a.streams
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.cache = kvcache.New(e.j.last, c.maxBytes)
+	e.a.streams.cache.Reset(e.j.last)
 }
 
 // The Adjudicator counts the deliveries, the settlements, the expiries, and

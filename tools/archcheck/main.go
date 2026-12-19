@@ -558,15 +558,19 @@ var defaultRules = Rules{
 			MayUse: []string{
 				"adjudicator/internal/ring",
 				"adjudicator/internal/kvcache",
+				"adjudicator/internal/kvstage",
+				"adjudicator/internal/outbox",
 				"commitrequest",
 				"format/ids",
 				"format/keyspace",
 				"format/keyspace/bitmap",
 				"format/keyspace/consumerkey",
-				"format/keyspace/outboxkey",
 				"format/keyspace/streamkey",
 				"format/keyspace/tablekey",
 				"format/logentry",
+			},
+			MayTestUse: []string{
+				"format/keyspace/outboxkey",
 			},
 		},
 		"adjudicator/internal/ring": {},
@@ -574,6 +578,25 @@ var defaultRules = Rules{
 			MayUse: []string{
 				"commitrequest",
 				"format/keyspace",
+				"format/logentry",
+			},
+		},
+		"adjudicator/internal/kvstage": {
+			MayUse: []string{
+				"adjudicator/internal/kvcache",
+				"commitrequest",
+				"format/keyspace",
+				"format/logentry",
+			},
+		},
+		"adjudicator/internal/outbox": {
+			MayUse: []string{
+				"adjudicator/internal/kvcache",
+				"adjudicator/internal/kvstage",
+				"commitrequest",
+				"format/ids",
+				"format/keyspace",
+				"format/keyspace/outboxkey",
 				"format/logentry",
 			},
 		},

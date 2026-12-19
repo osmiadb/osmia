@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvstage"
+	"github.com/osmiadb/osmia/internal/adjudicator/internal/outbox"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -17,138 +19,10 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 )
-
-func TestStepOutcomesAndAbortInto(t *testing.T) {
-	var zero Step[int]
-	if v, ab, ok := zero.Unwrap(); ok || ab.IsFault() || ab.Err() != nil || v != 0 {
-		t.Fatalf("zero Step[int].Unwrap() = (%v, %v, %v), want (0, miss, false)", v, ab, ok)
-	}
-	if v, ab, ok := Ready(42).Unwrap(); !ok || ab.IsFault() || v != 42 {
-		t.Fatalf("Ready(42).Unwrap() = (%v, %v, %v), want (42, zero, true)", v, ab, ok)
-	}
-	if v, ab, ok := Missing[string]().Unwrap(); ok || ab.IsFault() || v != "" {
-		t.Fatalf("Missing[string]().Unwrap() = (%q, %v, %v), want (\"\", miss, false)", v, ab, ok)
-	}
-	sentinel := errors.New("corrupt record")
-	if v, ab, ok := Fault[int](sentinel).Unwrap(); ok || !ab.IsFault() || !errors.Is(ab.Err(), sentinel) || v != 0 {
-		t.Fatalf("Fault(sentinel).Unwrap() = (%v, %v, %v), want (0, sentinel, false)", v, ab, ok)
-	}
-
-	_, missAbort, _ := Missing[int]().Unwrap()
-	if _, ab, ok := missAbort.Into[string]().Unwrap(); ok || ab.IsFault() {
-		t.Fatalf("missAbort.Into[string]() = (%v, %v), want miss", ab, ok)
-	}
-	_, faultAbort, _ := Fault[int](sentinel).Unwrap()
-	if _, ab, ok := faultAbort.Into[string]().Unwrap(); ok || !ab.IsFault() || !errors.Is(ab.Err(), sentinel) {
-		t.Fatalf("faultAbort.Into[string]() = (%v, %v), want sentinel", ab, ok)
-	}
-
-	defer func() {
-		if r := recover(); r == nil {
-			t.Fatal("Fault(nil) did not panic")
-		}
-	}()
-	_ = Fault[int](nil)
-}
-
-func TestPreloadGatherPreservesFirstFault(t *testing.T) {
-	errFirst := errors.New("first")
-	errSecond := errors.New("second")
-
-	var readyG PreloadGather
-	if v, ab, ok := Gather(&readyG, Ready(7)); !ok || ab.IsFault() || v != 7 {
-		t.Fatalf("Gather(Ready(7)) = (%v, %v, %v), want (7, zero, true)", v, ab, ok)
-	}
-	if _, ab, ok := readyG.Done().Unwrap(); !ok || ab.IsFault() {
-		t.Fatalf("readyG.Done() = (%v, %v), want ready", ab, ok)
-	}
-
-	var missG PreloadGather
-	if _, ab, ok := Gather(&missG, Missing[int]()); ok || ab.IsFault() {
-		t.Fatalf("Gather(Missing) = (%v, %v), want miss", ab, ok)
-	}
-	if _, ab, ok := Gather(&missG, Ready(3)); !ok || ab.IsFault() {
-		t.Fatalf("Gather(Ready) after Missing = (%v, %v), want ready", ab, ok)
-	}
-	if _, ab, ok := missG.Done().Unwrap(); ok || ab.IsFault() {
-		t.Fatalf("missG.Done() = (%v, %v), want miss", ab, ok)
-	}
-
-	var faultThenMiss PreloadGather
-	if _, ab, ok := Gather(&faultThenMiss, Fault[int](errFirst)); ok || !errors.Is(ab.Err(), errFirst) {
-		t.Fatalf("Gather(Fault(first)) = (%v, %v), want first", ab, ok)
-	}
-	Gather(&faultThenMiss, Missing[int]())
-	Gather(&faultThenMiss, Fault[int](errSecond))
-	if _, ab, ok := faultThenMiss.Done().Unwrap(); ok || !errors.Is(ab.Err(), errFirst) {
-		t.Fatalf("faultThenMiss.Done() = (%v, %v), want first", ab, ok)
-	}
-
-	var missThenFault PreloadGather
-	Gather(&missThenFault, Missing[int]())
-	if _, ab, ok := Gather(&missThenFault, Fault[int](errFirst)); ok || !errors.Is(ab.Err(), errFirst) {
-		t.Fatalf("Gather(Fault(first)) after Missing = (%v, %v), want first", ab, ok)
-	}
-	if _, ab, ok := missThenFault.Done().Unwrap(); ok || !errors.Is(ab.Err(), errFirst) {
-		t.Fatalf("missThenFault.Done() = (%v, %v), want first", ab, ok)
-	}
-}
-
-func TestStepAndPreloadGatherZeroAllocs(t *testing.T) {
-	sentinel := errors.New("decode failure")
-	var sinkInt int
-	var sinkErr error
-	var sinkOK bool
-
-	checkZero := func(name string, fn func()) {
-		t.Helper()
-		if n := testing.AllocsPerRun(100, fn); n != 0 {
-			t.Fatalf("%s allocated %v times per run, want 0", name, n)
-		}
-	}
-
-	checkZero("Ready+Unwrap", func() {
-		v, ab, ok := Ready(99).Unwrap()
-		sinkInt, sinkErr, sinkOK = v, ab.Err(), ok
-	})
-	checkZero("Missing+Into+Unwrap", func() {
-		_, ab, ok := Missing[int]().Unwrap()
-		_, ab2, ok2 := ab.Into[string]().Unwrap()
-		sinkErr, sinkOK = ab2.Err(), ok || ok2
-	})
-	checkZero("Fault+Into+Unwrap", func() {
-		_, ab, ok := Fault[int](sentinel).Unwrap()
-		_, ab2, ok2 := ab.Into[string]().Unwrap()
-		sinkErr, sinkOK = ab2.Err(), ok || ok2
-	})
-	checkZero("PreloadGather ready", func() {
-		var g PreloadGather
-		v1, _, ok1 := Gather(&g, Ready(11))
-		v2, _, ok2 := Gather(&g, Ready(22))
-		_, ab, ok3 := g.Done().Unwrap()
-		sinkInt, sinkErr, sinkOK = v1+v2, ab.Err(), ok1 && ok2 && ok3
-	})
-	checkZero("PreloadGather miss", func() {
-		var g PreloadGather
-		_, _, ok1 := Gather(&g, Missing[int]())
-		v2, _, ok2 := Gather(&g, Ready(5))
-		_, ab, ok3 := g.Done().Unwrap()
-		sinkInt, sinkErr, sinkOK = v2, ab.Err(), ok1 && ok2 && ok3
-	})
-	checkZero("PreloadGather fault", func() {
-		var g PreloadGather
-		_, _, ok1 := Gather(&g, Missing[int]())
-		_, _, ok2 := Gather(&g, Fault[int](sentinel))
-		_, ab, ok3 := g.Done().Unwrap()
-		sinkErr, sinkOK = ab.Err(), ok1 && ok2 && ok3
-	})
-	_ = sinkInt
-	_ = sinkErr
-	_ = sinkOK
-}
 
 type stepMapStore struct {
 	data   map[string][]byte
@@ -239,23 +113,19 @@ func newStepCache(set ConsumerSet) *streamCache {
 	c.cons.maxShardInflight = 100
 	c.cons.maxVisits = 100
 	c.cons.maxScan = 1000
-	c.outbox = outboxConfig{
-		shardID: "shard-a",
-		epoch:   func() ids.ShardMapEpoch { return 1 },
-		limits:  commitrequest.OutboxLimits{Group: 1 << 20, Sender: 1 << 20, Global: 1 << 20},
-	}
+	c.outbox = outbox.NewConfig("shard-a", func() ids.ShardMapEpoch { return 1 }, commitrequest.OutboxLimits{Group: 1 << 20, Sender: 1 << 20, Global: 1 << 20})
 	return &c
 }
 
-func newStepTestRun(c *streamCache, loads *streamLoads, now time.Time) *streamRun {
-	r, ok := c.newRun(loads, now)
+func newStepTestRun(c *streamCache, loads *streamLoads, now time.Time) *runCoord {
+	r, ok := c.newRun(loads, now, 1)
 	if !ok {
 		panic("unexpected missing ConsumerSet in step test")
 	}
 	return r
 }
 
-func assertOneRound(t *testing.T, store *stepMapStore, c *streamCache, loads *streamLoads, attempt func(r *streamRun) Step[struct{}]) {
+func assertOneRound(t *testing.T, store *stepMapStore, c *streamCache, loads *streamLoads, attempt func(r *runCoord) kvstage.Step[struct{}]) {
 	t.Helper()
 	r := newStepTestRun(c, loads, t0)
 	if _, ab, ok := attempt(r).Unwrap(); ok || ab.IsFault() {
@@ -269,7 +139,7 @@ func assertOneRound(t *testing.T, store *stepMapStore, c *streamCache, loads *st
 	}
 	r = newStepTestRun(c, loads, t0)
 	if _, ab, ok := attempt(r).Unwrap(); !ok {
-		t.Fatalf("second attempt after 1 preload round = (ok=%v, abort=%v), want ready (remaining wants=%d)", ok, ab.Err(), len(loads.wants))
+		t.Fatalf("second attempt after 1 preload round = (ok=%v, abort=%v), want ready (remaining wants=%d)", ok, ab.Err(), loads.kv.WantCount())
 	}
 }
 
@@ -319,20 +189,20 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		}
 		c := newStepCache(set)
 		loads := newStreamLoads()
-		loads.wantPoint(consumerkey.ConsumerShardMetaKey(cid))
+		loads.kv.WantPoint(consumerkey.ConsumerShardMetaKey(cid))
 		group := consumerkey.ConsumerStateGroupSpan(cid)
-		loads.wantLoose(group, walkWindow)
+		loads.kv.WantLoose(group, walkWindow)
 		if err := c.preload(t.Context(), loads, store.read); err != nil {
 			t.Fatal(err)
 		}
 		store.rounds = 0
-		assertOneRound(t, store, c, loads, func(r *streamRun) Step[struct{}] {
-			rc, step := r.consumerOf(cid, sid)
+		assertOneRound(t, store, c, loads, func(r *runCoord) kvstage.Step[struct{}] {
+			rc, step := r.con.consumerOf(cid, sid)
 			found, ab, ok := step.Unwrap()
 			if !ok || !found {
 				return ab.Into[struct{}]()
 			}
-			return r.walkConsumer(rc)
+			return r.con.walkConsumer(rc)
 		})
 	})
 
@@ -353,18 +223,18 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		}
 		c := newStepCache(set)
 		loads := newStreamLoads()
-		loads.wantPoint(consumerkey.ConsumerShardMetaKey(cid))
+		loads.kv.WantPoint(consumerkey.ConsumerShardMetaKey(cid))
 		if err := c.preload(t.Context(), loads, store.read); err != nil {
 			t.Fatal(err)
 		}
 		store.rounds = 0
-		assertOneRound(t, store, c, loads, func(r *streamRun) Step[struct{}] {
-			rc, step := r.consumerOf(cid, sid)
+		assertOneRound(t, store, c, loads, func(r *runCoord) kvstage.Step[struct{}] {
+			rc, step := r.con.consumerOf(cid, sid)
 			found, ab, ok := step.Unwrap()
 			if !ok || !found {
 				return ab.Into[struct{}]()
 			}
-			return r.prefetchTenants(rc, tenants)
+			return r.con.prefetchTenants(rc, tenants)
 		})
 	})
 
@@ -385,18 +255,18 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		}
 		c := newStepCache(set)
 		loads := newStreamLoads()
-		loads.wantPoint(consumerkey.ConsumerShardMetaKey(cid))
+		loads.kv.WantPoint(consumerkey.ConsumerShardMetaKey(cid))
 		if err := c.preload(t.Context(), loads, store.read); err != nil {
 			t.Fatal(err)
 		}
 		store.rounds = 0
-		assertOneRound(t, store, c, loads, func(r *streamRun) Step[struct{}] {
-			rc, step := r.consumerOf(cid, sid)
+		assertOneRound(t, store, c, loads, func(r *runCoord) kvstage.Step[struct{}] {
+			rc, step := r.con.consumerOf(cid, sid)
 			found, ab, ok := step.Unwrap()
 			if !ok || !found {
 				return ab.Into[struct{}]()
 			}
-			return r.prefetchVisits(rc, visits)
+			return r.con.prefetchVisits(rc, visits)
 		})
 	})
 
@@ -424,19 +294,19 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		}
 		c := newStepCache(set)
 		loads := newStreamLoads()
-		loads.wantPoint(consumerkey.ConsumerShardMetaKey(cid))
+		loads.kv.WantPoint(consumerkey.ConsumerShardMetaKey(cid))
 		if err := c.preload(t.Context(), loads, store.read); err != nil {
 			t.Fatal(err)
 		}
 		c.cons.sched(cid).expired = timers
 		store.rounds = 0
-		assertOneRound(t, store, c, loads, func(r *streamRun) Step[struct{}] {
-			rc, step := r.consumerOf(cid, sid)
+		assertOneRound(t, store, c, loads, func(r *runCoord) kvstage.Step[struct{}] {
+			rc, step := r.con.consumerOf(cid, sid)
 			found, ab, ok := step.Unwrap()
 			if !ok || !found {
 				return ab.Into[struct{}]()
 			}
-			return r.expireDeliveries(rc, batchN)
+			return r.con.expireDeliveries(rc, batchN)
 		})
 	})
 
@@ -461,42 +331,42 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		}
 		c := newStepCache(set)
 		loads := newStreamLoads()
-		loads.wantPoint(consumerkey.ConsumerShardMetaKey(cid))
-		loads.wantPoint(stepMust(consumerkey.ConsumerTenantStatsKey(cid, tn)))
+		loads.kv.WantPoint(consumerkey.ConsumerShardMetaKey(cid))
+		loads.kv.WantPoint(stepMust(consumerkey.ConsumerTenantStatsKey(cid, tn)))
 		if err := c.preload(t.Context(), loads, store.read); err != nil {
 			t.Fatal(err)
 		}
 		store.rounds = 0
 		var loadedKVs []commitrequest.KeyValue
-		assertOneRound(t, store, c, loads, func(r *streamRun) Step[struct{}] {
-			rc, step := r.consumerOf(cid, sid)
+		assertOneRound(t, store, c, loads, func(r *runCoord) kvstage.Step[struct{}] {
+			rc, step := r.con.consumerOf(cid, sid)
 			found, ab, ok := step.Unwrap()
 			if !ok || !found {
 				return ab.Into[struct{}]()
 			}
-			ct, ab, ok := r.ctenant(rc, tn).Unwrap()
+			ct, ab, ok := r.con.ctenant(rc, tn).Unwrap()
 			if !ok {
 				return ab.Into[struct{}]()
 			}
-			kvs, ab, ok := r.deadLetters(rc, ct, items).Unwrap()
+			kvs, ab, ok := r.con.deadLetters(rc, ct, items).Unwrap()
 			if !ok {
 				return ab.Into[struct{}]()
 			}
 			loadedKVs = kvs
-			return Ready(struct{}{})
+			return kvstage.Ready(struct{}{})
 		})
 		store.rounds = 0
-		assertOneRound(t, store, c, loads, func(r *streamRun) Step[struct{}] {
-			rc, step := r.consumerOf(cid, sid)
+		assertOneRound(t, store, c, loads, func(r *runCoord) kvstage.Step[struct{}] {
+			rc, step := r.con.consumerOf(cid, sid)
 			found, ab, ok := step.Unwrap()
 			if !ok || !found {
 				return ab.Into[struct{}]()
 			}
-			ct, ab, ok := r.ctenant(rc, tn).Unwrap()
+			ct, ab, ok := r.con.ctenant(rc, tn).Unwrap()
 			if !ok {
 				return ab.Into[struct{}]()
 			}
-			return r.prefetchHolds(rc, ct, loadedKVs, true)
+			return r.con.prefetchHolds(rc, ct, loadedKVs, true)
 		})
 	})
 
@@ -513,8 +383,8 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		}
 		c := newStepCache(set)
 		loads := newStreamLoads()
-		assertOneRound(t, store, c, loads, func(r *streamRun) Step[struct{}] {
-			return r.eachFenced(tn, func(*runConsumer, *runCTenant) Step[struct{}] { return Ready(struct{}{}) })
+		assertOneRound(t, store, c, loads, func(r *runCoord) kvstage.Step[struct{}] {
+			return r.con.eachFenced(tn, func(*runConsumer, *runCTenant) kvstage.Step[struct{}] { return kvstage.Ready(struct{}{}) })
 		})
 
 		store2 := newStepMapStore()
@@ -539,25 +409,25 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		}
 		c2 := newStepCache(set2)
 		loads2 := newStreamLoads()
-		loads2.wantPoint(consumerkey.ConsumerShardMetaKey(cid))
-		loads2.wantPoint(stepMust(consumerkey.ConsumerTenantStatsKey(cid, tn)))
+		loads2.kv.WantPoint(consumerkey.ConsumerShardMetaKey(cid))
+		loads2.kv.WantPoint(stepMust(consumerkey.ConsumerTenantStatsKey(cid, tn)))
 		stateSpan := stepMust(consumerkey.ConsumerStateDueStateSpan(cid, tn, consumerkey.BandInStream, consumerkey.StateDelivering))
-		loads2.wantWindow(stateSpan, batchN+1)
+		loads2.kv.WantWindow(stateSpan, batchN+1)
 		if err := c2.preload(t.Context(), loads2, store2.read); err != nil {
 			t.Fatal(err)
 		}
 		store2.rounds = 0
-		assertOneRound(t, store2, c2, loads2, func(r *streamRun) Step[struct{}] {
-			rc, step := r.consumerOf(cid, sid)
+		assertOneRound(t, store2, c2, loads2, func(r *runCoord) kvstage.Step[struct{}] {
+			rc, step := r.con.consumerOf(cid, sid)
 			found, ab, ok := step.Unwrap()
 			if !ok || !found {
 				return ab.Into[struct{}]()
 			}
-			ct, ab, ok := r.ctenant(rc, tn).Unwrap()
+			ct, ab, ok := r.con.ctenant(rc, tn).Unwrap()
 			if !ok {
 				return ab.Into[struct{}]()
 			}
-			return r.giveBack(rc, ct, consumerkey.BandInStream)
+			return r.con.giveBack(rc, ct, consumerkey.BandInStream)
 		})
 	})
 
@@ -582,29 +452,29 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		}
 		c := newStepCache(set)
 		loads := newStreamLoads()
-		loads.wantPoint(consumerkey.ConsumerShardMetaKey(cid))
-		loads.wantPoint(stepMust(consumerkey.ConsumerTenantStatsKey(cid, tn)))
-		loads.wantPoint(stepMust(streamkey.StreamTenantStatsKey(sid, tn)))
-		loads.wantWindow(stepMust(streamkey.StreamByVisibleAtSpan(sid, tn)), streamWindow)
+		loads.kv.WantPoint(consumerkey.ConsumerShardMetaKey(cid))
+		loads.kv.WantPoint(stepMust(consumerkey.ConsumerTenantStatsKey(cid, tn)))
+		loads.kv.WantPoint(stepMust(streamkey.StreamTenantStatsKey(sid, tn)))
+		loads.kv.WantWindow(stepMust(streamkey.StreamByVisibleAtSpan(sid, tn)), streamWindow)
 		if err := c.preload(t.Context(), loads, store.read); err != nil {
 			t.Fatal(err)
 		}
 		store.rounds = 0
-		assertOneRound(t, store, c, loads, func(r *streamRun) Step[struct{}] {
-			rc, step := r.consumerOf(cid, sid)
+		assertOneRound(t, store, c, loads, func(r *runCoord) kvstage.Step[struct{}] {
+			rc, step := r.con.consumerOf(cid, sid)
 			found, ab, ok := step.Unwrap()
 			if !ok || !found {
 				return ab.Into[struct{}]()
 			}
-			ct, ab, ok := r.ctenant(rc, tn).Unwrap()
+			ct, ab, ok := r.con.ctenant(rc, tn).Unwrap()
 			if !ok {
 				return ab.Into[struct{}]()
 			}
-			_, ab, ok = r.seekFill(rc, ct, batchN).Unwrap()
+			_, ab, ok = r.con.seekFill(rc, ct, batchN).Unwrap()
 			if !ok {
 				return ab.Into[struct{}]()
 			}
-			return Ready(struct{}{})
+			return kvstage.Ready(struct{}{})
 		})
 	})
 
@@ -625,19 +495,19 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		}
 		c := newStepCache(set)
 		loads := newStreamLoads()
-		loads.wantPoint(consumerkey.ConsumerShardMetaKey(cid))
-		loads.wantLoose(consumerkey.ConsumerDLQAgeSpan(cid), walkWindow)
+		loads.kv.WantPoint(consumerkey.ConsumerShardMetaKey(cid))
+		loads.kv.WantLoose(consumerkey.ConsumerDLQAgeSpan(cid), walkWindow)
 		if err := c.preload(t.Context(), loads, store.read); err != nil {
 			t.Fatal(err)
 		}
 		store.rounds = 0
-		assertOneRound(t, store, c, loads, func(r *streamRun) Step[struct{}] {
-			rc, step := r.consumerOf(cid, sid)
+		assertOneRound(t, store, c, loads, func(r *runCoord) kvstage.Step[struct{}] {
+			rc, step := r.con.consumerOf(cid, sid)
 			found, ab, ok := step.Unwrap()
 			if !ok || !found {
 				return ab.Into[struct{}]()
 			}
-			return r.convergeTenantDLQ(rc, batchN)
+			return r.con.convergeTenantDLQ(rc, batchN)
 		})
 	})
 
@@ -666,15 +536,15 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		}
 		c := newStepCache(newTestSet())
 		loads := newStreamLoads()
-		loads.wantPoint(streamkey.StreamShardStatsKey(sid))
-		loads.wantPoint(streamkey.StreamEndKey(sid))
-		loads.wantPoint(stepMust(streamkey.StreamTenantStatsKey(sid, dst)))
+		loads.kv.WantPoint(streamkey.StreamShardStatsKey(sid))
+		loads.kv.WantPoint(streamkey.StreamEndKey(sid))
+		loads.kv.WantPoint(stepMust(streamkey.StreamTenantStatsKey(sid, dst)))
 		if err := c.preload(t.Context(), loads, store.read); err != nil {
 			t.Fatal(err)
 		}
 		store.rounds = 0
-		assertOneRound(t, store, c, loads, func(r *streamRun) Step[struct{}] {
-			return r.outboxDeliver(op)
+		assertOneRound(t, store, c, loads, func(r *runCoord) kvstage.Step[struct{}] {
+			return r.ob.Deliver(op)
 		})
 	})
 
@@ -701,16 +571,16 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		}
 		c := newStepCache(newTestSet())
 		loads := newStreamLoads()
-		loads.wantPoint(stepMust(outboxkey.OutboxSenderStatsKey(src)))
-		loads.wantPoint(outboxkey.OutboxShardStatsKey())
-		loads.wantPoint(stepMust(outboxkey.OutboxSenderHourKey(src, hour)))
-		loads.wantPoint(outboxkey.OutboxHourRefKey(hour))
+		loads.kv.WantPoint(stepMust(outboxkey.OutboxSenderStatsKey(src)))
+		loads.kv.WantPoint(outboxkey.OutboxShardStatsKey())
+		loads.kv.WantPoint(stepMust(outboxkey.OutboxSenderHourKey(src, hour)))
+		loads.kv.WantPoint(outboxkey.OutboxHourRefKey(hour))
 		if err := c.preload(t.Context(), loads, store.read); err != nil {
 			t.Fatal(err)
 		}
 		store.rounds = 0
-		assertOneRound(t, store, c, loads, func(r *streamRun) Step[struct{}] {
-			return r.outboxAck(commitrequest.OutboxAck{Group: grp, Events: evs})
+		assertOneRound(t, store, c, loads, func(r *runCoord) kvstage.Step[struct{}] {
+			return r.ob.Ack(commitrequest.OutboxAck{Group: grp, Events: evs})
 		})
 	})
 
@@ -725,8 +595,8 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		}
 		c := newStepCache(newTestSet())
 		loads := newStreamLoads()
-		assertOneRound(t, store, c, loads, func(r *streamRun) Step[struct{}] {
-			return r.outboxRetireDedup(commitrequest.OutboxRetireDedup{Dst: dst, EventIDs: eventIDs})
+		assertOneRound(t, store, c, loads, func(r *runCoord) kvstage.Step[struct{}] {
+			return r.ob.RetireDedup(commitrequest.OutboxRetireDedup{Dst: dst, EventIDs: eventIDs})
 		})
 	})
 
@@ -748,19 +618,18 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		store.data[string(consumerkey.ConsumerShardMetaKey(cid))] = consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{})
 		c := newStepCache(set)
 		loads := newStreamLoads()
-		loads.wantPoint(consumerkey.ConsumerShardMetaKey(cid))
+		loads.kv.WantPoint(consumerkey.ConsumerShardMetaKey(cid))
 		if err := c.preload(t.Context(), loads, store.read); err != nil {
 			t.Fatal(err)
 		}
 		store.rounds = 0
-		assertOneRound(t, store, c, loads, func(r *streamRun) Step[struct{}] {
-			rc, step := r.consumerOf(cid, sid)
+		assertOneRound(t, store, c, loads, func(r *runCoord) kvstage.Step[struct{}] {
+			rc, step := r.con.consumerOf(cid, sid)
 			found, ab, ok := step.Unwrap()
 			if !ok || !found {
 				return ab.Into[struct{}]()
 			}
-			rt := &runTenant{tenant: tn}
-			_, _, st := r.backfillEntries(rc, r.stream(sid), rt, entries, batchN)
+			_, _, st := r.con.backfillEntries(rc, sid, tn, entries, batchN)
 			return st
 		})
 	})
@@ -769,6 +638,9 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		store := newStepMapStore()
 		hour := uint64(10)
 		oldest := ids.EpochMicros(int64(hour) * outboxkey.MicrosPerHour)
+		nowHour := hour + commitrequest.OutboxPartialSweepHours
+		nowTime := time.UnixMicro(int64(nowHour) * outboxkey.MicrosPerHour).UTC()
+		store.data[string(outboxkey.OutboxHourRefKey(hour))] = outboxkey.EncodeOutboxCount(batchN)
 		for i := range batchN {
 			grp := outboxkey.OutboxGroup{Src: testStepTenant(i), Dst: testStepTenant(100), Target: 80}
 			store.data[string(stepMust(outboxkey.OutboxGroupAgeKey(oldest, grp)))] = nil
@@ -779,18 +651,56 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		}
 		c := newStepCache(newTestSet())
 		loads := newStreamLoads()
+		retEnd := outboxkey.RetiredDedupGroupSpan(nowHour - commitrequest.OutboxRetiredHours + 1).Start
+		loads.kv.WantLoose(keyspace.Span{Start: keys.RetiredDedup.Tag(), End: retEnd}, 1)
+		loads.kv.WantLoose(outboxkey.OutboxHourRefSpan(), streamWindow)
 		end := ids.EpochMicros(int64(hour+1) * outboxkey.MicrosPerHour)
-		loads.wantLoose(keyspace.Span{Start: outboxkey.OutboxGroupAgeSpan().Start, End: outboxkey.OutboxGroupAgeFrom(end)}, streamWindow)
+		loads.kv.WantLoose(keyspace.Span{Start: outboxkey.OutboxGroupAgeSpan().Start, End: outboxkey.OutboxGroupAgeFrom(end)}, streamWindow)
 		if err := c.preload(t.Context(), loads, store.read); err != nil {
 			t.Fatal(err)
 		}
 		store.rounds = 0
-		assertOneRound(t, store, c, loads, func(r *streamRun) Step[struct{}] {
-			_, ab, ok := r.sweepPartial(hour, 10).Unwrap()
-			if !ok {
-				return ab.Into[struct{}]()
-			}
-			return Ready(struct{}{})
+		r := newStepTestRun(c, loads, nowTime)
+		if _, ab, ok := r.ob.Sweep().Unwrap(); ok || ab.IsFault() {
+			t.Fatalf("first cold Sweep = (ok=%v, abort=%v), want preload miss", ok, ab.Err())
+		}
+		if err := c.preload(t.Context(), loads, store.read); err != nil {
+			t.Fatalf("preload failed: %v", err)
+		}
+		if store.rounds != 1 {
+			t.Fatalf("preload opened %d StateRead snapshots, want 1", store.rounds)
+		}
+		r = newStepTestRun(c, loads, nowTime)
+		if _, ab, ok := r.ob.Sweep().Unwrap(); !ok {
+			t.Fatalf("second Sweep after 1 preload round = (ok=%v, abort=%v), want ready (remaining wants=%d)", ok, ab.Err(), loads.kv.WantCount())
+		}
+	})
+
+	t.Run("dlq/insertDLQ", func(t *testing.T) {
+		store := newStepMapStore()
+		const cid, sid = ids.ObjectID(110), logentry.StreamID(110)
+		set := newTestSet().add(stepConsumer(cid, sid))
+		tn := testStepTenant(1)
+		store.data[string(consumerkey.ConsumerShardMetaKey(cid))] = consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{BackfillDone: true})
+		store.data[string(stepMust(consumerkey.ConsumerTenantStatsKey(cid, tn)))] = consumerkey.EncodeConsumerTenantStats(consumerkey.ConsumerTenantStats{})
+		store.data[string(streamkey.StreamShardStatsKey(sid))] = streamkey.EncodeStreamShardStats(streamkey.StreamShardStats{NextSeq: 1})
+		store.data[string(streamkey.StreamEndKey(sid))] = streamEndValue(0)
+		c := newStepCache(set)
+		loads := newStreamLoads()
+		loads.kv.WantPoint(stepMust(consumerkey.ConsumerTenantStatsKey(cid, tn)))
+		loads.kv.WantPoint(stepMust(consumerkey.ConsumerHeldPosKey(cid, tn, consumerkey.HeldByDLQ, 0)))
+		if err := c.preload(t.Context(), loads, store.read); err != nil {
+			t.Fatal(err)
+		}
+		store.rounds = 0
+		op := commitrequest.ConsumerInsertDLQ{
+			Consumer: cid,
+			Stream:   sid,
+			Reason:   consumerkey.DeadLetterTerm,
+			Event:    logentry.StreamEvent{EventID: stepEventID(1), HasTenant: true, TenantTypeID: 1, Tenant: "tenant-01", Payload: []byte("p")},
+		}
+		assertOneRound(t, store, c, loads, func(r *runCoord) kvstage.Step[struct{}] {
+			return r.con.insertDLQ(op)
 		})
 	})
 }
@@ -809,16 +719,16 @@ func TestDecodeFaultNeverMasksAsPreloadMiss(t *testing.T) {
 		store.data[string(stepMust(outboxkey.InboxDedupEventKey(dst, badID)))] = corrupt
 		c := newStepCache(newTestSet())
 		loads := newStreamLoads()
-		loads.wantPoint(streamkey.StreamShardStatsKey(sid))
-		loads.wantPoint(streamkey.StreamEndKey(sid))
-		loads.wantPoint(stepMust(streamkey.StreamTenantStatsKey(sid, dst)))
-		loads.wantPoint(stepMust(outboxkey.InboxDedupEventKey(dst, badID)))
+		loads.kv.WantPoint(streamkey.StreamShardStatsKey(sid))
+		loads.kv.WantPoint(streamkey.StreamEndKey(sid))
+		loads.kv.WantPoint(stepMust(streamkey.StreamTenantStatsKey(sid, dst)))
+		loads.kv.WantPoint(stepMust(outboxkey.InboxDedupEventKey(dst, badID)))
 		if err := c.preload(t.Context(), loads, store.read); err != nil {
 			t.Fatal(err)
 		}
 		emitAt := ids.EpochMicrosOf(t0.Add(-time.Second))
 		r := newStepTestRun(c, loads, t0)
-		_, ab, ok := r.outboxDeliver(commitrequest.OutboxDeliver{
+		_, ab, ok := r.ob.Deliver(commitrequest.OutboxDeliver{
 			Group: outboxkey.OutboxGroup{Src: src, Dst: dst, Target: sid},
 			Name:  "s",
 			Events: []commitrequest.OutboxDeliverEvent{
@@ -840,13 +750,13 @@ func TestDecodeFaultNeverMasksAsPreloadMiss(t *testing.T) {
 		store.data[string(stepMust(outboxkey.OutboxEntryKey(grp, pos1)))] = corrupt
 		c := newStepCache(newTestSet())
 		loads := newStreamLoads()
-		loads.wantPoint(stepMust(outboxkey.OutboxGroupKey(grp)))
-		loads.wantPoint(stepMust(outboxkey.OutboxEntryKey(grp, pos1)))
+		loads.kv.WantPoint(stepMust(outboxkey.OutboxGroupKey(grp)))
+		loads.kv.WantPoint(stepMust(outboxkey.OutboxEntryKey(grp, pos1)))
 		if err := c.preload(t.Context(), loads, store.read); err != nil {
 			t.Fatal(err)
 		}
 		r := newStepTestRun(c, loads, t0)
-		_, ab, ok := r.outboxAck(commitrequest.OutboxAck{
+		_, ab, ok := r.ob.Ack(commitrequest.OutboxAck{
 			Group: grp,
 			Events: []commitrequest.OutboxAckEvent{
 				{Pos: pos1, EventID: stepEventID(1)},
@@ -876,23 +786,23 @@ func TestDecodeFaultNeverMasksAsPreloadMiss(t *testing.T) {
 		store.data[string(stepMust(consumerkey.ConsumerActiveKey(cid, tn, consumerkey.BandInStream, stepEventID(1))))] = corrupt
 		c := newStepCache(set)
 		loads := newStreamLoads()
-		loads.wantPoint(consumerkey.ConsumerShardMetaKey(cid))
-		loads.wantPoint(stepMust(consumerkey.ConsumerTenantStatsKey(cid, tn)))
-		loads.wantWindow(stepMust(consumerkey.ConsumerStateDueStateSpan(cid, tn, consumerkey.BandInStream, consumerkey.StateDelivering)), 3)
-		loads.wantPoint(stepMust(consumerkey.ConsumerActiveKey(cid, tn, consumerkey.BandInStream, stepEventID(1))))
+		loads.kv.WantPoint(consumerkey.ConsumerShardMetaKey(cid))
+		loads.kv.WantPoint(stepMust(consumerkey.ConsumerTenantStatsKey(cid, tn)))
+		loads.kv.WantWindow(stepMust(consumerkey.ConsumerStateDueStateSpan(cid, tn, consumerkey.BandInStream, consumerkey.StateDelivering)), 3)
+		loads.kv.WantPoint(stepMust(consumerkey.ConsumerActiveKey(cid, tn, consumerkey.BandInStream, stepEventID(1))))
 		if err := c.preload(t.Context(), loads, store.read); err != nil {
 			t.Fatal(err)
 		}
 		r := newStepTestRun(c, loads, t0)
-		rc, step := r.consumerOf(cid, sid)
+		rc, step := r.con.consumerOf(cid, sid)
 		if found, ab, ok := step.Unwrap(); !ok || !found {
 			t.Fatalf("consumerOf = (%v, %v, %v)", found, ab.Err(), ok)
 		}
-		ct, ab, ok := r.ctenant(rc, tn).Unwrap()
+		ct, ab, ok := r.con.ctenant(rc, tn).Unwrap()
 		if !ok {
 			t.Fatalf("ctenant = %v", ab.Err())
 		}
-		if _, ab, ok := r.giveBack(rc, ct, consumerkey.BandInStream).Unwrap(); ok || !ab.IsFault() {
+		if _, ab, ok := r.con.giveBack(rc, ct, consumerkey.BandInStream).Unwrap(); ok || !ab.IsFault() {
 			t.Fatalf("giveBack = (ok=%v, abort=%v), want immediate Fault", ok, ab.Err())
 		}
 	})
@@ -909,18 +819,18 @@ func TestDecodeFaultNeverMasksAsPreloadMiss(t *testing.T) {
 		store.data[string(stepMust(consumerkey.ConsumerTenantStatsKey(cid, t0tn)))] = corrupt
 		c := newStepCache(set)
 		loads := newStreamLoads()
-		loads.wantPoint(consumerkey.ConsumerShardMetaKey(cid))
-		loads.wantLoose(consumerkey.ConsumerDLQAgeSpan(cid), walkWindow)
-		loads.wantPoint(stepMust(consumerkey.ConsumerTenantStatsKey(cid, t0tn)))
+		loads.kv.WantPoint(consumerkey.ConsumerShardMetaKey(cid))
+		loads.kv.WantLoose(consumerkey.ConsumerDLQAgeSpan(cid), walkWindow)
+		loads.kv.WantPoint(stepMust(consumerkey.ConsumerTenantStatsKey(cid, t0tn)))
 		if err := c.preload(t.Context(), loads, store.read); err != nil {
 			t.Fatal(err)
 		}
 		r := newStepTestRun(c, loads, t0)
-		rc, step := r.consumerOf(cid, sid)
+		rc, step := r.con.consumerOf(cid, sid)
 		if found, ab, ok := step.Unwrap(); !ok || !found {
 			t.Fatalf("consumerOf = (%v, %v, %v)", found, ab.Err(), ok)
 		}
-		if _, ab, ok := r.convergeTenantDLQ(rc, 2).Unwrap(); ok || !ab.IsFault() {
+		if _, ab, ok := r.con.convergeTenantDLQ(rc, 2).Unwrap(); ok || !ab.IsFault() {
 			t.Fatalf("convergeTenantDLQ = (ok=%v, abort=%v), want immediate Fault", ok, ab.Err())
 		}
 	})
@@ -931,7 +841,7 @@ func TestDecodeFaultNeverMasksAsPreloadMiss(t *testing.T) {
 		store.data[string(streamkey.StreamShardStatsKey(s1))] = corrupt
 		c := newStepCache(newTestSet())
 		loads := newStreamLoads()
-		loads.wantPoint(streamkey.StreamShardStatsKey(s1))
+		loads.kv.WantPoint(streamkey.StreamShardStatsKey(s1))
 		if err := c.preload(t.Context(), loads, store.read); err != nil {
 			t.Fatal(err)
 		}
@@ -952,22 +862,22 @@ func TestDecodeFaultNeverMasksAsPreloadMiss(t *testing.T) {
 		store.data[string(consumerkey.ConsumerShardMetaKey(cid))] = consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{BackfillDone: true})
 		c := newStepCache(set)
 		loads := newStreamLoads()
-		loads.wantPoint(consumerkey.ConsumerShardMetaKey(cid))
-		loads.wantPoint(stepMust(consumerkey.ConsumerTenantStatsKey(cid, tn)))
+		loads.kv.WantPoint(consumerkey.ConsumerShardMetaKey(cid))
+		loads.kv.WantPoint(stepMust(consumerkey.ConsumerTenantStatsKey(cid, tn)))
 		if err := c.preload(t.Context(), loads, store.read); err != nil {
 			t.Fatal(err)
 		}
 		r := newStepTestRun(c, loads, t0)
-		rc, step := r.consumerOf(cid, sid)
+		rc, step := r.con.consumerOf(cid, sid)
 		if found, ab, ok := step.Unwrap(); !ok || !found {
 			t.Fatalf("consumerOf = (%v, %v, %v)", found, ab.Err(), ok)
 		}
-		ct, ab, ok := r.ctenant(rc, tn).Unwrap()
+		ct, ab, ok := r.con.ctenant(rc, tn).Unwrap()
 		if !ok {
 			t.Fatalf("ctenant = %v", ab.Err())
 		}
 		kvs := []commitrequest.KeyValue{{Key: []byte("k"), Value: corrupt}}
-		if _, ab, ok := r.prefetchHolds(rc, ct, kvs, true).Unwrap(); ok || !ab.IsFault() {
+		if _, ab, ok := r.con.prefetchHolds(rc, ct, kvs, true).Unwrap(); ok || !ab.IsFault() {
 			t.Fatalf("prefetchHolds = (ok=%v, abort=%v), want immediate Fault", ok, ab.Err())
 		}
 	})
@@ -980,25 +890,74 @@ func TestDecodeFaultNeverMasksAsPreloadMiss(t *testing.T) {
 		store.data[string(consumerkey.ConsumerShardMetaKey(cid))] = consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{})
 		c := newStepCache(set)
 		loads := newStreamLoads()
-		loads.wantPoint(consumerkey.ConsumerShardMetaKey(cid))
+		loads.kv.WantPoint(consumerkey.ConsumerShardMetaKey(cid))
 		if err := c.preload(t.Context(), loads, store.read); err != nil {
 			t.Fatal(err)
 		}
 		r := newStepTestRun(c, loads, t0)
-		rc, step := r.consumerOf(cid, sid)
+		rc, step := r.con.consumerOf(cid, sid)
 		if found, ab, ok := step.Unwrap(); !ok || !found {
 			t.Fatalf("consumerOf = (%v, %v, %v)", found, ab.Err(), ok)
 		}
 		vk := stepMust(streamkey.StreamByVisibleAtKey(sid, tn, ids.EpochMicrosOf(t0), 1))
 		entries := []commitrequest.KeyValue{{Key: vk, Value: corrupt}}
-		if _, _, st := r.backfillEntries(rc, r.stream(sid), &runTenant{tenant: tn}, entries, 1); !st.isFaultForTest() {
+		if _, _, st := r.con.backfillEntries(rc, sid, tn, entries, 1); !isFaultForTest(st) {
 			_, ab, ok := st.Unwrap()
 			t.Fatalf("backfillEntries = (ok=%v, abort=%v), want immediate Fault", ok, ab.Err())
 		}
 	})
+
+	t.Run("insertDLQ/corruptShardStats", func(t *testing.T) {
+		store := newStepMapStore()
+		const cid, sid = ids.ObjectID(111), logentry.StreamID(111)
+		set := newTestSet().add(stepConsumer(cid, sid))
+		store.data[string(streamkey.StreamShardStatsKey(sid))] = corrupt
+		c := newStepCache(set)
+		loads := newStreamLoads()
+		loads.kv.WantPoint(streamkey.StreamShardStatsKey(sid))
+		loads.kv.WantPoint(streamkey.StreamEndKey(sid))
+		if err := c.preload(t.Context(), loads, store.read); err != nil {
+			t.Fatal(err)
+		}
+		r := newStepTestRun(c, loads, t0)
+		op := commitrequest.ConsumerInsertDLQ{
+			Consumer: cid,
+			Stream:   sid,
+			Reason:   consumerkey.DeadLetterTerm,
+			Event:    logentry.StreamEvent{EventID: stepEventID(1), HasTenant: true, TenantTypeID: 1, Tenant: "tenant-01", Payload: []byte("p")},
+		}
+		if _, ab, ok := r.con.insertDLQ(op).Unwrap(); ok || !ab.IsFault() {
+			t.Fatalf("insertDLQ with corrupt StreamShardStatsKey = (ok=%v, abort=%v), want immediate Fault", ok, ab.Err())
+		}
+	})
+
+	t.Run("insertDLQ/corruptStreamEnd", func(t *testing.T) {
+		store := newStepMapStore()
+		const cid, sid = ids.ObjectID(112), logentry.StreamID(112)
+		set := newTestSet().add(stepConsumer(cid, sid))
+		store.data[string(streamkey.StreamShardStatsKey(sid))] = streamkey.EncodeStreamShardStats(streamkey.StreamShardStats{NextSeq: 1})
+		store.data[string(streamkey.StreamEndKey(sid))] = corrupt
+		c := newStepCache(set)
+		loads := newStreamLoads()
+		loads.kv.WantPoint(streamkey.StreamShardStatsKey(sid))
+		loads.kv.WantPoint(streamkey.StreamEndKey(sid))
+		if err := c.preload(t.Context(), loads, store.read); err != nil {
+			t.Fatal(err)
+		}
+		r := newStepTestRun(c, loads, t0)
+		op := commitrequest.ConsumerInsertDLQ{
+			Consumer: cid,
+			Stream:   sid,
+			Reason:   consumerkey.DeadLetterTerm,
+			Event:    logentry.StreamEvent{EventID: stepEventID(1), HasTenant: true, TenantTypeID: 1, Tenant: "tenant-01", Payload: []byte("p")},
+		}
+		if _, ab, ok := r.con.insertDLQ(op).Unwrap(); ok || !ab.IsFault() {
+			t.Fatalf("insertDLQ with corrupt StreamEndKey = (ok=%v, abort=%v), want immediate Fault", ok, ab.Err())
+		}
+	})
 }
 
-func (s Step[T]) isFaultForTest() bool {
+func isFaultForTest[T any](s kvstage.Step[T]) bool {
 	_, ab, ok := s.Unwrap()
 	return !ok && ab.IsFault()
 }
@@ -1017,10 +976,10 @@ func TestPrepareDefersUserErrorBehindEarlierMiss(t *testing.T) {
 	// s1 is cold on its shard/tenant stats (will miss); its scheduled-by-ID
 	// key is already preloaded (as initialWants does). s2 is warm and full
 	// (will return BUFFER_FULL).
-	loads.wantPoint(stepMust(streamkey.StreamSchedByIDKey(s1, tn, stepEventID(1))))
-	loads.wantPoint(streamkey.StreamShardStatsKey(s2))
-	loads.wantPoint(streamkey.StreamEndKey(s2))
-	loads.wantPoint(stepMust(streamkey.StreamTenantStatsKey(s2, tn)))
+	loads.kv.WantPoint(stepMust(streamkey.StreamSchedByIDKey(s1, tn, stepEventID(1))))
+	loads.kv.WantPoint(streamkey.StreamShardStatsKey(s2))
+	loads.kv.WantPoint(streamkey.StreamEndKey(s2))
+	loads.kv.WantPoint(stepMust(streamkey.StreamTenantStatsKey(s2, tn)))
 	if err := c.preload(t.Context(), loads, store.read); err != nil {
 		t.Fatal(err)
 	}

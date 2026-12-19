@@ -2,7 +2,9 @@ package adjudicator
 
 import (
 	"fmt"
+	"uuid"
 
+	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvstage"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/cron"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -97,13 +99,27 @@ type runFiring struct {
 	state streamkey.ScheduleState
 }
 
+// scheduleDecider holds per-run Schedule firing and liquidation state.
+type scheduleDecider struct {
+	kv    *kvstage.Stage
+	now   ids.EpochMicros
+	set   ConsumerSet
+	newID func() uuid.UUID
+	str   *streamDecider
+	leave func(DeadlineKind, ids.EpochMicros)
+
+	firings  map[ids.ObjectID]*runFiring
+	skipped  map[ids.ObjectID]ScheduleSkips
+	tickGone bool
+}
+
 // firing returns the state of the firing of the Schedule id in the run.
-func (r *streamRun) firing(id ids.ObjectID) Step[*runFiring] {
-	if f, in := r.firings[id]; in {
-		return Ready(f)
+func (d *scheduleDecider) firing(id ids.ObjectID) kvstage.Step[*runFiring] {
+	if f, in := d.firings[id]; in {
+		return kvstage.Ready(f)
 	}
 	key := streamkey.ScheduleStateKey(id)
-	val, ab, ok := r.kv.lookup(key).Unwrap()
+	val, ab, ok := d.kv.Lookup(key).Unwrap()
 	if !ok {
 		return ab.Into[*runFiring]()
 	}
@@ -111,26 +127,26 @@ func (r *streamRun) firing(id ids.ObjectID) Step[*runFiring] {
 	if v, found := val.Get(); found {
 		st, err := streamkey.DecodeScheduleState(v)
 		if err != nil {
-			return Fault[*runFiring](fmt.Errorf("schedule %d: %w", id, err))
+			return kvstage.Fault[*runFiring](fmt.Errorf("schedule %d: %w", id, err))
 		}
 		f.state = st
 	}
-	if r.firings == nil {
-		r.firings = map[ids.ObjectID]*runFiring{}
+	if d.firings == nil {
+		d.firings = map[ids.ObjectID]*runFiring{}
 	}
-	r.firings[id] = f
-	return Ready(f)
+	d.firings[id] = f
+	return kvstage.Ready(f)
 }
 
 // putFiring writes the state of the firing f.
-func (r *streamRun) putFiring(f *runFiring) {
-	r.cput(f.key, streamkey.EncodeScheduleState(f.state))
+func (d *scheduleDecider) putFiring(f *runFiring) {
+	d.kv.PutConflict(f.key, streamkey.EncodeScheduleState(f.state), false)
 }
 
 // skip counts missed and stillRunning skipped times of the Schedule id in f,
 // moves its last counted time to last, and sets the reason of the last
 // skipped time.
-func (r *streamRun) skip(id ids.ObjectID, f *runFiring, last ids.EpochMicros, missed, stillRunning uint64) {
+func (d *scheduleDecider) skip(id ids.ObjectID, f *runFiring, last ids.EpochMicros, missed, stillRunning uint64) {
 	st := &f.state
 	st.HasLastScheduled, st.LastScheduledMicros = true, last
 	st.SkippedMissedCount += missed
@@ -142,13 +158,13 @@ func (r *streamRun) skip(id ids.ObjectID, f *runFiring, last ids.EpochMicros, mi
 		st.LastSkipReason = streamkey.SkipMissed
 	}
 	if missed+stillRunning > 0 {
-		if r.skipped == nil {
-			r.skipped = map[ids.ObjectID]ScheduleSkips{}
+		if d.skipped == nil {
+			d.skipped = map[ids.ObjectID]ScheduleSkips{}
 		}
-		s := r.skipped[id]
+		s := d.skipped[id]
 		s.Missed += missed
 		s.StillRunning += stillRunning
-		r.skipped[id] = s
+		d.skipped[id] = s
 	}
 }
 
@@ -163,48 +179,48 @@ func baseline(anchor ids.EpochMicros, st streamkey.ScheduleState) ids.EpochMicro
 
 // stillRunning reports whether the last tick of the firing of the Schedule
 // id, which st holds, is not settled.
-func (r *streamRun) stillRunning(id ids.ObjectID, st streamkey.ScheduleState) Step[bool] {
+func (d *scheduleDecider) stillRunning(id ids.ObjectID, st streamkey.ScheduleState) kvstage.Step[bool] {
 	if !st.HasLastAutoTick {
-		return Ready(false)
+		return kvstage.Ready(false)
 	}
 	key, err := consumerkey.ConsumerUnsettledKey(id, keyspace.NoTenant(), consumerkey.BandInStream, st.LastAutoTickSeq)
 	if err != nil {
-		return Fault[bool](err)
+		return kvstage.Fault[bool](err)
 	}
-	val, ab, ok := r.kv.lookup(key).Unwrap()
+	val, ab, ok := d.kv.Lookup(key).Unwrap()
 	if !ok {
 		return ab.Into[bool]()
 	}
 	v, found := val.Get()
 	if !found {
-		return Ready(false)
+		return kvstage.Ready(false)
 	}
 	u, err := consumerkey.DecodeConsumerUnsettled(v)
 	if err != nil {
-		return Fault[bool](fmt.Errorf("schedule %d: %w", id, err))
+		return kvstage.Fault[bool](fmt.Errorf("schedule %d: %w", id, err))
 	}
-	return Ready(u.EventID == st.LastAutoTickID)
+	return kvstage.Ready(u.EventID == st.LastAutoTickID)
 }
 
 // fire runs the automatic firing of the Schedule of op at the leader time
 // of the run, as the package documentation says. It does nothing when the
 // catalog of the run has no such Schedule.
-func (r *streamRun) fire(op commitrequest.ScheduleFire) Step[struct{}] {
-	def, found := r.con.set.Consumer(op.Schedule)
+func (d *scheduleDecider) fire(op commitrequest.ScheduleFire) kvstage.Step[struct{}] {
+	def, found := d.set.Consumer(op.Schedule)
 	if !found || !def.Limits.IsSchedule || def.Stream != logentry.StreamID(op.Schedule) {
-		return Ready(struct{}{})
+		return kvstage.Ready(struct{}{})
 	}
 	fd := def.Firing
 	if fd.Paused && !defectOn(defectFiresWhilePaused) {
-		return Ready(struct{}{})
+		return kvstage.Ready(struct{}{})
 	}
-	s := r.stream(def.Stream)
-	f, ab, ok := r.firing(op.Schedule).Unwrap()
+	d.str.ensureStream(def.Stream)
+	f, ab, ok := d.firing(op.Schedule).Unwrap()
 	if !ok {
 		return ab.Into[struct{}]()
 	}
 	base := baseline(fd.AnchorMicros, f.state)
-	count, latest := cronAdvance(fd.Cron, base, r.now)
+	count, latest := cronAdvance(fd.Cron, base, d.now)
 	if count == 0 && defectOn(defectFiresBeforeScheduledAt) {
 		if next, ok := cronNext(fd.Cron, base); ok {
 			count, latest = 1, next
@@ -212,36 +228,37 @@ func (r *streamRun) fire(op commitrequest.ScheduleFire) Step[struct{}] {
 	}
 	if count == 0 {
 		if next, ok := cronNext(fd.Cron, base); ok {
-			r.leave(DeadlineScheduleFire, next)
+			d.leave(DeadlineScheduleFire, next)
 		}
-		return Ready(struct{}{})
+		return kvstage.Ready(struct{}{})
 	}
-	running, ab, ok := r.stillRunning(op.Schedule, f.state).Unwrap()
+	running, ab, ok := d.stillRunning(op.Schedule, f.state).Unwrap()
 	if !ok {
 		return ab.Into[struct{}]()
 	}
 	if running && !defectOn(defectFiresWhileStillRunning) {
-		r.skip(op.Schedule, f, latest, count-1, 1)
+		d.skip(op.Schedule, f, latest, count-1, 1)
 		f.state.BlockedReason = streamkey.BlockedNone
-		r.putFiring(f)
-		r.leaveAfter(fd, latest)
-		return Ready(struct{}{})
+		d.putFiring(f)
+		d.leaveAfter(fd, latest)
+		return kvstage.Ready(struct{}{})
 	}
-	if _, ab, ok := r.shardStats(s).Unwrap(); !ok {
+	used, ab, ok := d.str.shardEvents(def.Stream).Unwrap()
+	if !ok {
 		return ab.Into[struct{}]()
 	}
 	tick := logentry.StreamEvent{HasTick: true, Trigger: logentry.TickCron}
 	most, _ := def.Limits.MaxSize.Get()
-	if _, used := s.shard.Events(); !fits(used, tick.Size(), most) {
+	if !fits(used, tick.Size(), most) {
 		if defectOn(defectSkipsWhenBufferFull) {
-			r.skipWhenFull(op.Schedule, f, fd, latest, count)
-			return Ready(struct{}{})
+			d.skipWhenFull(op.Schedule, f, fd, latest, count)
+			return kvstage.Ready(struct{}{})
 		}
 		if f.state.BlockedReason != streamkey.BlockedBufferFull {
 			f.state.BlockedReason = streamkey.BlockedBufferFull
-			r.putFiring(f)
+			d.putFiring(f)
 		}
-		return Ready(struct{}{})
+		return kvstage.Ready(struct{}{})
 	}
 	times := []ids.EpochMicros{latest}
 	if defectOn(defectFiresOverdueBacklog) && count > 1 {
@@ -249,77 +266,77 @@ func (r *streamRun) fire(op commitrequest.ScheduleFire) Step[struct{}] {
 		count = uint64(len(times))
 	}
 	for _, at := range times {
-		tick.EventID, tick.ScheduledAt = [16]byte(r.c.newID()), int64(at)
-		if _, ab, ok := r.emit(commitrequest.StreamEmit{Stream: def.Stream, Name: def.Name, Limits: def.Limits, Event: tick}).Unwrap(); !ok {
+		tick.EventID, tick.ScheduledAt = [16]byte(d.newID()), int64(at)
+		if _, ab, ok := d.str.emit(commitrequest.StreamEmit{Stream: def.Stream, Name: def.Name, Limits: def.Limits, Event: tick}).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
 	}
-	emitted := r.str.emits[len(r.str.emits)-1]
+	emitted := d.str.lastEmit()
 	had, last := f.state.HasLastScheduled, f.state.LastScheduledMicros
-	r.skip(op.Schedule, f, latest, count-uint64(len(times)), 0)
+	d.skip(op.Schedule, f, latest, count-uint64(len(times)), 0)
 	if defectOn(defectReplaysLastScheduled) {
 		f.state.HasLastScheduled, f.state.LastScheduledMicros = had, last
 	}
 	f.state.BlockedReason = streamkey.BlockedNone
 	f.state.HasLastAutoTick, f.state.LastAutoTickID, f.state.LastAutoTickSeq = true, emitted.EventID, emitted.Seq
-	r.putFiring(f)
-	r.leaveAfter(fd, latest)
-	return Ready(struct{}{})
+	d.putFiring(f)
+	d.leaveAfter(fd, latest)
+	return kvstage.Ready(struct{}{})
 }
 
 // leaveAfter records the next scheduled time of the firing fd after the
 // time at, when one comes.
-func (r *streamRun) leaveAfter(fd ScheduleFiring, at ids.EpochMicros) {
+func (d *scheduleDecider) leaveAfter(fd ScheduleFiring, at ids.EpochMicros) {
 	if next, ok := cronNext(fd.Cron, at); ok {
-		r.leave(DeadlineScheduleFire, next)
+		d.leave(DeadlineScheduleFire, next)
 	}
 }
 
 // liquidate counts the scheduled times of the old rule of op that passed up
 // to op.UpToMicros and that no tick took, and ends the wait of the firing,
 // as the package documentation says.
-func (r *streamRun) liquidate(op commitrequest.ScheduleLiquidate) Step[struct{}] {
+func (d *scheduleDecider) liquidate(op commitrequest.ScheduleLiquidate) kvstage.Step[struct{}] {
 	old, err := cron.Parse(op.OldCron, op.OldTimeZone)
 	if err != nil {
-		return Fault[struct{}](fmt.Errorf("schedule %d has the old cron expression %q in the time zone %q: %w", op.Schedule, op.OldCron, op.OldTimeZone, err))
+		return kvstage.Fault[struct{}](fmt.Errorf("schedule %d has the old cron expression %q in the time zone %q: %w", op.Schedule, op.OldCron, op.OldTimeZone, err))
 	}
-	r.stream(logentry.StreamID(op.Schedule))
-	f, ab, ok := r.firing(op.Schedule).Unwrap()
+	d.str.ensureStream(logentry.StreamID(op.Schedule))
+	f, ab, ok := d.firing(op.Schedule).Unwrap()
 	if !ok {
 		return ab.Into[struct{}]()
 	}
 	changed := f.state.BlockedReason != streamkey.BlockedNone
 	f.state.BlockedReason = streamkey.BlockedNone
 	if count, latest := cronAdvance(old, baseline(op.OldAnchorMicros, f.state), op.UpToMicros); count > 0 {
-		running, ab, ok := r.stillRunning(op.Schedule, f.state).Unwrap()
+		running, ab, ok := d.stillRunning(op.Schedule, f.state).Unwrap()
 		if !ok {
 			return ab.Into[struct{}]()
 		}
 		if running {
-			r.skip(op.Schedule, f, latest, count-1, 1)
+			d.skip(op.Schedule, f, latest, count-1, 1)
 		} else {
-			r.skip(op.Schedule, f, latest, count, 0)
+			d.skip(op.Schedule, f, latest, count, 0)
 		}
 		changed = true
 	}
 	if changed {
-		r.putFiring(f)
+		d.putFiring(f)
 	}
-	return Ready(struct{}{})
+	return kvstage.Ready(struct{}{})
 }
 
 // tickLeft records that the tick of the Schedule id with the sequence number
 // seq left the ticks that are not settled: the state of the firing forgets
 // it when it is the last tick of the firing.
-func (r *streamRun) tickLeft(id ids.ObjectID, seq uint64) Step[struct{}] {
-	r.tickGone = true
-	f, ab, ok := r.firing(id).Unwrap()
+func (d *scheduleDecider) tickLeft(id ids.ObjectID, seq uint64) kvstage.Step[struct{}] {
+	d.tickGone = true
+	f, ab, ok := d.firing(id).Unwrap()
 	if !ok {
 		return ab.Into[struct{}]()
 	}
 	if f.state.HasLastAutoTick && f.state.LastAutoTickSeq == seq {
 		f.state.HasLastAutoTick, f.state.LastAutoTickID, f.state.LastAutoTickSeq = false, [16]byte{}, 0
-		r.putFiring(f)
+		d.putFiring(f)
 	}
-	return Ready(struct{}{})
+	return kvstage.Ready(struct{}{})
 }

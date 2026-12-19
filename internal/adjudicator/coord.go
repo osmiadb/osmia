@@ -1,0 +1,479 @@
+package adjudicator
+
+import (
+	"errors"
+	"math"
+	"slices"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvstage"
+	"github.com/osmiadb/osmia/internal/adjudicator/internal/outbox"
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
+)
+
+// runCoord coordinates the domain deciders of one request run over a shared
+// kvstage.Stage without modifying the cache until commit:
+//
+//   - str decides Stream/Queue state and implements outbox.DeliverTarget.
+//   - con decides Consumer/Queue delivery, DLQ, hold, and fence state.
+//   - sch decides automatic Schedule firing and liquidation state.
+//   - ob decides EMIT ASYNC INTO outbox and inbox/retired dedup state.
+type runCoord struct {
+	kv    *kvstage.Stage
+	now   ids.EpochMicros
+	at    time.Time
+	sched TransitionSchedule
+
+	str *streamDecider
+	con *consumerDecider
+	sch *scheduleDecider
+	ob  *outbox.Decider
+}
+
+// noStreamRun is the run of a request with no StreamOps. It writes nothing.
+var noStreamRun runCoord
+
+// leave records that the operation of the run left a deadline of kind at at.
+func (r *runCoord) leave(_ DeadlineKind, at ids.EpochMicros) {
+	if next, ok := r.sched.NextDue.Get(); !ok || at < next {
+		r.sched.NextDue = opt.Some(at)
+	}
+}
+
+// leaveExpiry records the expiry deadline of an event visible at visibleAt.
+func (r *runCoord) leaveExpiry(lim commitrequest.StreamLimits, visibleAt ids.EpochMicros) {
+	if maxAge, ok := lim.MaxAge.Get(); ok && visibleAt <= ids.EpochMicros(math.MaxInt64).Sub(maxAge) {
+		r.leave(DeadlineMaxAge, visibleAt.Add(maxAge))
+	}
+}
+
+func (r *runCoord) setMore(more bool) { r.sched.More = more }
+
+func (r *runCoord) finish() kvstage.Step[struct{}] {
+	if r.str == nil {
+		return kvstage.Ready(struct{}{})
+	}
+	return r.str.finish()
+}
+
+func (r *runCoord) mutations() []logentry.Mutation {
+	if r.kv == nil || r.str == nil || (len(r.str.streams) == 0 && !r.kv.WritesState()) {
+		return nil
+	}
+	out := r.kv.Mutations()
+	return append(out, r.str.mutations()...)
+}
+
+func (r *runCoord) emits() []commitrequest.AssignedEmit {
+	if r.str == nil {
+		return nil
+	}
+	return r.str.emits
+}
+
+func (r *runCoord) deliveries() []commitrequest.Delivery {
+	if r.con == nil {
+		return nil
+	}
+	return r.con.deliveries
+}
+
+func (r *runCoord) more() bool {
+	return r.sched.More || (r.ob != nil && r.ob.More())
+}
+
+func (r *runCoord) nextDue() opt.Val[ids.EpochMicros] { return r.sched.NextDue }
+
+func (r *runCoord) tickGone() bool { return r.sch != nil && r.sch.tickGone }
+
+func (r *runCoord) skipped() map[ids.ObjectID]ScheduleSkips {
+	if r.sch == nil {
+		return nil
+	}
+	return r.sch.skipped
+}
+
+func (r *runCoord) writes() []commitrequest.Range {
+	if r.kv == nil {
+		return nil
+	}
+	return r.kv.Writes()
+}
+
+func (r *runCoord) outboxUsedLSN() bool { return r.ob != nil && r.ob.UsedLSN() }
+
+func (r *runCoord) outboxNext() logentry.LSN {
+	if r.ob == nil {
+		return 0
+	}
+	return r.ob.Next()
+}
+
+func (r *runCoord) outboxDeliver() []commitrequest.OutboxDeliverOutcome {
+	if r.ob == nil {
+		return nil
+	}
+	return r.ob.DeliverOutcomes()
+}
+
+func (r *runCoord) outboxDelivered() uint64 {
+	if r.ob == nil {
+		return 0
+	}
+	return r.ob.Delivered()
+}
+
+func (r *runCoord) outboxDiscarded() uint64 {
+	if r.ob == nil {
+		return 0
+	}
+	return r.ob.Discarded()
+}
+
+func (r *runCoord) outboxDiscardCause() string {
+	if r.ob == nil {
+		return ""
+	}
+	return r.ob.DiscardCause()
+}
+
+// outboxStep carries the prospective entry LSN and sender tenant for
+// EMIT ASYNC INTO operations of a request.
+type outboxStep struct {
+	next   logentry.LSN
+	sender keyspace.Tenant
+}
+
+// newRun returns a runCoord on the state after the last entry at leader time
+// now, with the ConsumerSet of the catalog version that loads names. ok is
+// false when the cache does not hold that set; loads then asks preload for it.
+func (c *streamCache) newRun(loads *streamLoads, now time.Time, nextLSN logentry.LSN) (*runCoord, bool) {
+	set := c.cons.set
+	if loads != nil && (set == nil || set.Catalog() != loads.catalog) {
+		switch {
+		case c.cons.source == nil:
+			set = noConsumers{catalog: loads.catalog}
+			c.cons.set = set
+		case loads.set != nil && loads.set.Catalog() == loads.catalog:
+			c.cons.adopt(loads.set)
+			set = loads.set
+		default:
+			loads.set, loads.needSet = nil, true
+			return nil, false
+		}
+	}
+	if set == nil {
+		set = noConsumers{}
+	}
+	at := now.Truncate(time.Microsecond)
+	epochNow := ids.EpochMicrosOf(at)
+	var kvLoads *kvstage.Loads
+	if loads != nil {
+		kvLoads = loads.kv
+	}
+	stage := c.cache.NewStage(kvLoads)
+	r := &runCoord{
+		kv:  stage,
+		now: epochNow,
+		at:  at,
+	}
+	str := &streamDecider{
+		kv:          stage,
+		now:         epochNow,
+		at:          at,
+		set:         set,
+		leave:       r.leave,
+		leaveExpiry: r.leaveExpiry,
+		setMore:     r.setMore,
+		byID:        map[logentry.StreamID]*runStream{},
+	}
+	sch := &scheduleDecider{
+		kv:    stage,
+		now:   epochNow,
+		set:   set,
+		newID: c.newID,
+		str:   str,
+		leave: r.leave,
+	}
+	con := &consumerDecider{
+		kv:      stage,
+		cons:    &c.cons,
+		now:     epochNow,
+		set:     set,
+		str:     str,
+		sch:     sch,
+		leave:   r.leave,
+		setMore: r.setMore,
+		consMap: map[ids.ObjectID]*runConsumer{},
+	}
+	str.con = con
+	str.blockingTick = sch.blockingTick
+	r.str = str
+	r.con = con
+	r.sch = sch
+	r.ob = outbox.NewDecider(&c.outbox, stage, str, nextLSN, epochNow, at)
+	return r, true
+}
+
+// heldDelivery returns the outcomes of an OutboxDeliver held back by PAUSE
+// OUTBOX or a fence of its receiver before promoting or expiring anything.
+func (c *streamCache) heldDelivery(ops []commitrequest.StreamOp, loads *streamLoads, now time.Time) (outcomes []commitrequest.OutboxDeliverOutcome, held, retry bool, err error) {
+	if len(ops) != 1 {
+		return nil, false, false, nil
+	}
+	if _, ok := ops[0].(commitrequest.OutboxDeliver); !ok {
+		return nil, false, false, nil
+	}
+	r, ok := c.newRun(loads, now, 0)
+	if !ok {
+		return nil, false, true, nil
+	}
+	outcomes, held, err = outbox.HeldDelivery(ops, r.str)
+	return outcomes, held, false, err
+}
+
+// prepare decides ops at leader time now without modifying the cache. It
+// returns (nil, nil) when more state must be preloaded.
+func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, now time.Time, fence fenceStep, ob outboxStep) (*runCoord, error) {
+	if len(ops) == 0 && !fence.out.Writes() {
+		return &noStreamRun, nil
+	}
+	if loads == nil {
+		return nil, errors.New("a request that changes the fence of its tenant has no reads of the state of the Streams")
+	}
+	r, ok := c.newRun(loads, now, ob.next)
+	if !ok {
+		return nil, nil
+	}
+	if fence.out.Fenced {
+		if _, ab, ok := r.con.fenceTenant(fence.tenant).Unwrap(); !ok {
+			return nil, ab.Err()
+		}
+	}
+	var expiryG kvstage.PreloadGather
+	for _, op := range ops {
+		lim, ok := op.PreEmitExpiry()
+		id, named := op.StreamID()
+		if !ok || !named {
+			continue
+		}
+		s := r.str.stream(id)
+		if s.expiryDone {
+			continue
+		}
+		s.expiryDone = true
+		if maxAge, ok := lim.MaxAge.Get(); ok {
+			if _, ab, ok := kvstage.Gather(&expiryG, r.str.expire(s, maxAge, -1)); !ok && ab.IsFault() {
+				return nil, ab.Err()
+			}
+		}
+	}
+	if _, ab, ok := expiryG.Done().Unwrap(); !ok {
+		return nil, ab.Err()
+	}
+	var opG kvstage.PreloadGather
+	var tainted []logentry.StreamID
+	run := opRun{r: r, ops: ops, sender: ob.sender}
+	for _, op := range ops {
+		id, named := op.StreamID()
+		if named && slices.Contains(tainted, id) {
+			continue
+		}
+		if !named && len(tainted) > 0 {
+			continue
+		}
+		run.step = kvstage.Missing[struct{}]()
+		if err := op.AcceptStreamOp(&run); err != nil {
+			return nil, err
+		}
+		if _, ab, ok := run.step.Unwrap(); !ok {
+			if ab.IsFault() {
+				// Return corruption and internal faults immediately so a
+				// preload miss never masks them. Defer user errors behind
+				// an earlier miss so operations report errors in order.
+				if _, isUser := errors.AsType[*dberr.Error](ab.Err()); !isUser || len(tainted) == 0 {
+					return nil, ab.Err()
+				}
+				tainted = append(tainted, id)
+				continue
+			}
+			_, _, _ = kvstage.Gather(&opG, run.step)
+			if !named {
+				return nil, nil
+			}
+			tainted = append(tainted, id)
+		}
+	}
+	if _, ab, ok := opG.Done().Unwrap(); !ok {
+		return nil, ab.Err()
+	}
+	if fence.out.Unfenced {
+		if _, ab, ok := r.con.unfenceTenant(fence.tenant).Unwrap(); !ok {
+			return nil, ab.Err()
+		}
+	}
+	if _, ab, ok := r.finish().Unwrap(); !ok {
+		return nil, ab.Err()
+	}
+	return r, nil
+}
+
+// prepareDetach decides a step of dropping Consumer id at leader time now.
+func (c *streamCache) prepareDetach(id ids.ObjectID, loads *streamLoads, now time.Time, droppedStreams []ids.ObjectID) (run *runCoord, done bool, err error) {
+	r, ok := c.newRun(loads, now, 0)
+	if !ok {
+		return nil, false, nil
+	}
+	def, found := r.con.set.Consumer(id)
+	if !found || slices.Contains(droppedStreams, def.Stream) {
+		return r, true, nil
+	}
+	r.con.cons.sched(id).dropping = true
+	done, ab, ok := r.con.detach(id).Unwrap()
+	if !ok {
+		return nil, false, ab.Err()
+	}
+	if _, ab, ok := r.finish().Unwrap(); !ok {
+		return nil, false, ab.Err()
+	}
+	return r, done, nil
+}
+
+// opRun dispatches each StreamOp to the owning decider in r.
+type opRun struct {
+	r      *runCoord
+	ops    []commitrequest.StreamOp
+	sender keyspace.Tenant
+	step   kvstage.Step[struct{}]
+}
+
+func (o *opRun) set(s kvstage.Step[struct{}]) error {
+	o.step = s
+	return nil
+}
+
+func (o *opRun) VisitStreamEmit(op commitrequest.StreamEmit) error { return o.set(o.r.str.emit(op)) }
+
+func (o *opRun) VisitStreamTruncate(op commitrequest.StreamTruncate) error {
+	return o.set(o.r.str.truncate(op.Stream, op.Tenant, false))
+}
+
+func (o *opRun) VisitStreamPurgeTenant(op commitrequest.StreamPurgeTenant) error {
+	if !defectOn(defectPurgeKeepsEvents) {
+		return o.set(o.r.str.truncate(op.Stream, keyspace.ForTenant(op.TenantTypeID, op.Tenant), defectOn(defectPurgeKeepsConsumerState)))
+	}
+	return o.set(kvstage.Ready(struct{}{}))
+}
+
+func (o *opRun) VisitStreamExpire(op commitrequest.StreamExpire) error {
+	stay, ab, ok := o.r.str.expire(o.r.str.stream(op.Stream), op.MaxAgeMicros, commitrequest.MaxExpiredEvents).Unwrap()
+	if !ok {
+		return o.set(ab.Into[struct{}]())
+	}
+	if at, stays := stay.Get(); stays && at <= ids.EpochMicros(math.MaxInt64).Sub(op.MaxAgeMicros) {
+		o.r.leave(DeadlineMaxAge, at.Add(op.MaxAgeMicros))
+	}
+	return o.set(kvstage.Ready(struct{}{}))
+}
+
+func (o *opRun) VisitStreamPromote(op commitrequest.StreamPromote) error {
+	return o.set(o.r.str.promote(o.r.str.stream(op.Stream), commitrequest.MaxPromotedEvents))
+}
+
+func (o *opRun) VisitStreamCancel(op commitrequest.StreamCancel) error {
+	return o.set(o.r.str.cancel(op))
+}
+
+func (o *opRun) VisitStreamExtend(op commitrequest.StreamExtend) error {
+	return o.set(o.r.str.extend(op))
+}
+
+func (o *opRun) VisitConsumerDeliver(op commitrequest.ConsumerDeliver) error {
+	return o.set(o.r.con.deliver(op))
+}
+
+func (o *opRun) VisitConsumerSettle(op commitrequest.ConsumerSettle) error {
+	return o.set(o.r.con.settle(op))
+}
+
+func (o *opRun) VisitConsumerExpire(op commitrequest.ConsumerExpire) error {
+	return o.set(o.r.con.expireConsumer(op))
+}
+
+func (o *opRun) VisitConsumerBackfill(op commitrequest.ConsumerBackfill) error {
+	return o.set(o.r.con.backfill(op))
+}
+
+func (o *opRun) VisitConsumerRedrive(op commitrequest.ConsumerRedrive) error {
+	return o.set(o.r.con.redrive(op))
+}
+
+func (o *opRun) VisitConsumerDeleteDLQ(op commitrequest.ConsumerDeleteDLQ) error {
+	return o.set(o.r.con.deleteDLQ(op))
+}
+
+func (o *opRun) VisitConsumerSeek(op commitrequest.ConsumerSeek) error {
+	return o.set(o.r.con.seek(op))
+}
+
+func (o *opRun) VisitConsumerInsertDLQ(op commitrequest.ConsumerInsertDLQ) error {
+	return o.set(o.r.con.insertDLQ(op))
+}
+
+func (o *opRun) VisitScheduleFire(op commitrequest.ScheduleFire) error {
+	return o.set(o.r.sch.fire(op))
+}
+
+func (o *opRun) VisitScheduleLiquidate(op commitrequest.ScheduleLiquidate) error {
+	return o.set(o.r.sch.liquidate(op))
+}
+
+func (o *opRun) VisitOutboxEmit(op commitrequest.OutboxEmit) error {
+	emitted, ab, ok := o.r.ob.Emit(op, o.sender).Unwrap()
+	if !ok {
+		return o.set(ab.Into[struct{}]())
+	}
+	o.r.str.emits = append(o.r.str.emits, emitted)
+	return o.set(kvstage.Ready(struct{}{}))
+}
+
+func (o *opRun) VisitOutboxDeliver(op commitrequest.OutboxDeliver) error {
+	return o.set(o.r.ob.Deliver(op))
+}
+
+func (o *opRun) VisitOutboxAck(op commitrequest.OutboxAck) error {
+	return o.set(o.r.ob.Ack(op))
+}
+
+func (o *opRun) VisitOutboxRetireDedup(op commitrequest.OutboxRetireDedup) error {
+	return o.set(o.r.ob.RetireDedup(op))
+}
+
+func (o *opRun) VisitOutboxClearPendingRetire(op commitrequest.OutboxClearPendingRetire) error {
+	return o.set(o.r.ob.ClearPendingRetire(op))
+}
+
+func (o *opRun) VisitOutboxDiscard(op commitrequest.OutboxDiscard) error {
+	return o.set(o.r.ob.Discard(op))
+}
+
+func (o *opRun) VisitOutboxDrop(op commitrequest.OutboxDrop) error {
+	return o.set(o.r.ob.Drop(op))
+}
+
+func (o *opRun) VisitOutboxRecordCutoff(op commitrequest.OutboxRecordCutoff) error {
+	return o.set(o.r.ob.RecordCutoff(op))
+}
+
+func (o *opRun) VisitOutboxSweep(commitrequest.OutboxSweep) error {
+	return o.set(o.r.ob.Sweep())
+}
+
+func (o *opRun) VisitTenantPurge(op commitrequest.TenantPurge) error {
+	return o.set(o.r.tenantPurge(op, purgedStreams(o.ops, op)))
+}

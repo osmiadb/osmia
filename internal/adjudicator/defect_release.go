@@ -3,6 +3,7 @@
 package adjudicator
 
 import (
+	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvstage"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 )
@@ -11,24 +12,25 @@ import (
 // functions. Each stands for a function of the test-only build that breaks
 // a rule, and does nothing.
 
-func (*streamRun) forgetQueue(*runConsumer, *runCTenant) Step[struct{}] {
-	return Missing[struct{}]()
+func (*consumerDecider) forgetQueue(*runConsumer, *runCTenant) kvstage.Step[struct{}] {
+	return kvstage.Missing[struct{}]()
 }
 
-func (*streamRun) keptInProcess(*runConsumer, *runCTenant, [16]byte) Step[bool] {
-	return Missing[bool]()
+func (*consumerDecider) keptInProcess(*runConsumer, *runCTenant, [16]byte) kvstage.Step[bool] {
+	return kvstage.Missing[bool]()
 }
 
-func (*streamRun) redeliverAcked(*runConsumer, *runCTenant, consumerkey.ConsumerBand, [16]byte, consumerkey.ConsumerInflight, *consumerkey.ConsumerInflight) Step[struct{}] {
-	return Missing[struct{}]()
+func (*consumerDecider) redeliverAcked(*runConsumer, *runCTenant, consumerkey.ConsumerBand, [16]byte, consumerkey.ConsumerInflight, *consumerkey.ConsumerInflight) kvstage.Step[struct{}] {
+	return kvstage.Missing[struct{}]()
 }
 
-func (*streamRun) skipWhenFull(ids.ObjectID, *runFiring, ScheduleFiring, ids.EpochMicros, uint64) {}
+func (*scheduleDecider) skipWhenFull(ids.ObjectID, *runFiring, ScheduleFiring, ids.EpochMicros, uint64) {
+}
 
 func overdueTicks(ScheduleFiring, ids.EpochMicros, ids.EpochMicros) (times []ids.EpochMicros) {
 	return nil
 }
 
-func (*streamRun) blockingTick(ids.ObjectID, [16]byte, uint64) Step[struct{}] {
-	return Missing[struct{}]()
+func (*scheduleDecider) blockingTick(ids.ObjectID, [16]byte, uint64) kvstage.Step[struct{}] {
+	return kvstage.Missing[struct{}]()
 }

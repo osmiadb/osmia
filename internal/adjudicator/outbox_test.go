@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/adjudicator/internal/outbox"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -711,7 +712,7 @@ func floorOf(d commitrequest.OutboxDeliver) time.Time {
 // their room.
 func TestOutboxLimitsOfTheGroupAndTheSender(t *testing.T) {
 	release := commitrequest.OutboxLimits{Group: 64 << 20, Sender: 256 << 20, Global: 1 << 30}
-	if got := newOutboxEnv("shard_1", 0).a.streams.outbox.limits; got != release {
+	if got := newOutboxEnv("shard_1", 0).a.streams.outbox.Limits(); got != release {
 		t.Fatalf("the limits of the outbox are %+v, want %+v", got, release)
 	}
 	const group = 1 << 10
@@ -728,7 +729,7 @@ func TestOutboxLimitsOfTheGroupAndTheSender(t *testing.T) {
 	}
 
 	snd := newOutboxEnv("shard_1", 0)
-	snd.a.streams.outbox.limits = lim
+	snd.a.streams.outbox.SetLimitsForTest(lim)
 	snd.must(t, acme, time.Time{}, snd.emitTo(shopT, outboxTarget, group-64), snd.emitTo(shopT, outboxTarget, 64))
 	_, err := snd.do(t, acme, time.Time{}, snd.emitTo(shopT, outboxTarget, 64))
 	check(err, reasons.TenantQuotaExceeded)
@@ -744,7 +745,7 @@ func TestOutboxLimitsOfTheGroupAndTheSender(t *testing.T) {
 	checkOutbox(t, snd.state())
 
 	gs := newOutboxEnv("global", 0)
-	gs.a.streams.outbox.limits = lim
+	gs.a.streams.outbox.SetLimitsForTest(lim)
 	gs.must(t, global, time.Time{}, gs.emitTo(global, outboxTarget, group))
 	_, err = gs.do(t, global, time.Time{}, gs.emitTo(global, outboxTarget, 64))
 	check(err, reasons.TenantQuotaExceeded)
@@ -1079,7 +1080,7 @@ func TestOutboxAckOfOnePositionTwiceFails(t *testing.T) {
 // deletes: the older hour does not hold it back, and the sweep ends with
 // no More.
 func TestOutboxSweepRemovesTheEmptyHoursBeforeThePartialHours(t *testing.T) {
-	const groups = maxOutboxSweepRanges + 4
+	const groups = outbox.MaxSweepRanges + 4
 	snd, rcv := newOutboxEnv("shard_1", 0), newOutboxEnv("shard_2", 0)
 	var emits []commitrequest.StreamOp
 	for target := uint64(1); target <= groups; target++ {
@@ -1118,8 +1119,8 @@ func TestOutboxSweepRemovesTheEmptyHoursBeforeThePartialHours(t *testing.T) {
 				ranges++
 			}
 		}
-		if ranges != maxOutboxSweepRanges {
-			t.Fatalf("the sweep %d deleted %d ranges, want %d", i, ranges, maxOutboxSweepRanges)
+		if ranges != outbox.MaxSweepRanges {
+			t.Fatalf("the sweep %d deleted %d ranges, want %d", i, ranges, outbox.MaxSweepRanges)
 		}
 		if _, found := snd.state()[string(outboxkey.OutboxHourRefKey(h1+1))]; found {
 			t.Fatalf("the sweep %d kept the count of the hour with no live event", i)
@@ -1248,10 +1249,10 @@ func TestOutboxDropReadsTheGroupsInBoundedChunks(t *testing.T) {
 		if s.upper != string(span.End) {
 			continue
 		}
-		if s.limit > maxOutboxDropScanGroups {
-			t.Errorf("the drop read %d keys of groups at once, want at most %d", s.limit, maxOutboxDropScanGroups)
+		if s.limit > outbox.MaxDropScanGroups {
+			t.Errorf("the drop read %d keys of groups at once, want at most %d", s.limit, outbox.MaxDropScanGroups)
 		}
-		if s.lower > index[2*maxOutboxDropScanGroups-1] {
+		if s.lower > index[2*outbox.MaxDropScanGroups-1] {
 			t.Errorf("the drop read the keys of the groups from the key %d, after the chunk of its last event", slices.Index(index, s.lower))
 		}
 	}
@@ -1364,5 +1365,24 @@ func TestCommitThatFailsAfterTheAppendLeavesNoWait(t *testing.T) {
 	e.a.waits.mu.Unlock()
 	if left != 0 {
 		t.Fatalf("%d waits for entries stay after the failed commit, want 0", left)
+	}
+}
+
+func TestInterleavedEmitsKeepStreamOpsOrder(t *testing.T) {
+	e := newOutboxEnv("shard_1", 0)
+	a := e.emitTo(shopT, outboxTarget, 10)
+	a.Payload.EventID = [16]byte{1}
+	b := e.emit(outboxTarget, "acme", 10, commitrequest.StreamLimits{})
+	b.Event.EventID = [16]byte{2}
+	c := e.emitTo(shopT, outboxTarget, 10)
+	c.Payload.EventID = [16]byte{3}
+	ans := e.must(t, acme, time.Time{}, a, b, c)
+	got := make([][16]byte, len(ans.Emits))
+	for i, em := range ans.Emits {
+		got[i] = em.EventID
+	}
+	want := [][16]byte{a.Payload.EventID, b.Event.EventID, c.Payload.EventID}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ans.Emits IDs = %x, want %x", got, want)
 	}
 }

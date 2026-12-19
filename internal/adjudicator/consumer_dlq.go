@@ -5,20 +5,18 @@ import (
 	"math"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvstage"
 	"github.com/osmiadb/osmia/internal/commitrequest"
-	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
-	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
 
 // toDLQ moves the event id of t, a tenant of c, in process in the band b
 // with the record f, to the DLQ of c. The DLQ holds its position: an event
 // of the band out of the Stream holds it already. An event of a Queue
 // leaves the Queue.
-func (r *streamRun) toDLQ(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, f consumerkey.ConsumerInflight, reason consumerkey.DeadLetterReason) Step[struct{}] {
+func (r *consumerDecider) toDLQ(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, f consumerkey.ConsumerInflight, reason consumerkey.DeadLetterReason) kvstage.Step[struct{}] {
 	if _, ab, ok := r.removeActive(c, t, b, id, f).Unwrap(); !ok {
 		return ab.Into[struct{}]()
 	}
@@ -26,7 +24,7 @@ func (r *streamRun) toDLQ(c *runConsumer, t *runCTenant, b consumerkey.ConsumerB
 	case consumerkey.BandOutOfStream:
 		size := uint64(f.Event.Size)
 		if t.stats.OutOfStreamBytes < size || c.meta.ShardOutOfStreamBytes < size {
-			return Fault[struct{}](fmt.Errorf("consumer %d moves an event out of the Stream of %d bytes to its DLQ, and its counts do not hold it", c.id, size))
+			return kvstage.Fault[struct{}](fmt.Errorf("consumer %d moves an event out of the Stream of %d bytes to its DLQ, and its counts do not hold it", c.id, size))
 		}
 		t.stats.OutOfStreamBytes -= size
 		c.meta.ShardOutOfStreamBytes -= size
@@ -44,7 +42,7 @@ func (r *streamRun) toDLQ(c *runConsumer, t *runCTenant, b consumerkey.ConsumerB
 			}
 		case f.FromRedrive:
 			if err := r.dropRedriven(c, t, f.Event); err != nil {
-				return Fault[struct{}](err)
+				return kvstage.Fault[struct{}](err)
 			}
 		}
 	}
@@ -53,7 +51,7 @@ func (r *streamRun) toDLQ(c *runConsumer, t *runCTenant, b consumerkey.ConsumerB
 		DeliverCount: f.DeliverCount, DeferCount: f.DeferCount, RedriveCount: f.RedriveCount,
 	}
 	if err := r.putDeadLetter(c, t, id, d); err != nil {
-		return Fault[struct{}](err)
+		return kvstage.Fault[struct{}](err)
 	}
 	c.counts.deadLettered(reason)
 	return r.enforceDLQLimits(c, t)
@@ -77,7 +75,7 @@ func (n *ConsumerCounts) deadLettered(reason consumerkey.DeadLetterReason) {
 // t alone, and then the dead_letter_max_size of the shard, which deletes the
 // oldest events of every tenant. The two delete at most maxConsumerChanges
 // events together.
-func (r *streamRun) enforceDLQLimits(c *runConsumer, t *runCTenant) Step[struct{}] {
+func (r *consumerDecider) enforceDLQLimits(c *runConsumer, t *runCTenant) kvstage.Step[struct{}] {
 	n, ab, ok := r.enforceTenantDLQSize(c, t, maxConsumerChanges).Unwrap()
 	if !ok {
 		return ab.Into[struct{}]()
@@ -91,7 +89,7 @@ func (r *streamRun) enforceDLQLimits(c *runConsumer, t *runCTenant) Step[struct{
 // the DLQ of t when it is the first, and counts it. The caller then applies
 // the limits of the DLQ (enforceDLQLimits), which raise the bound of the
 // bytes of each tenant to the bytes of t.
-func (r *streamRun) putDeadLetter(c *runConsumer, t *runCTenant, id [16]byte, d consumerkey.ConsumerDeadLetter) error {
+func (r *consumerDecider) putDeadLetter(c *runConsumer, t *runCTenant, id [16]byte, d consumerkey.ConsumerDeadLetter) error {
 	at := r.now
 	key, err := consumerkey.ConsumerDLQKey(c.id, t.tenant, at, id)
 	if err != nil {
@@ -135,44 +133,44 @@ func (r *streamRun) putDeadLetter(c *runConsumer, t *runCTenant, id [16]byte, d 
 }
 
 // evictDLQ deletes the oldest event of the DLQ of c, of all its tenants on
-// the shard, for a limit of the DLQ. The returned Step[bool] is false when
+// the shard, for a limit of the DLQ. The returned kvstage.Step[bool] is false when
 // the DLQ is empty.
-func (r *streamRun) evictDLQ(c *runConsumer) Step[bool] {
-	fkv, ab, ok := r.kv.first(c.dlqAge).Unwrap()
+func (r *consumerDecider) evictDLQ(c *runConsumer) kvstage.Step[bool] {
+	fkv, ab, ok := r.kv.First(c.dlqAge).Unwrap()
 	if !ok {
 		return ab.Into[bool]()
 	}
 	kv, found := fkv.Get()
 	if !found {
-		return Ready(false)
+		return kvstage.Ready(false)
 	}
 	_, at, tenant, err := consumerkey.DecodeConsumerDLQAgeKey(kv.Key)
 	if err != nil {
-		return Fault[bool](err)
+		return kvstage.Fault[bool](err)
 	}
 	t, ab, ok := r.ctenant(c, tenant).Unwrap()
 	if !ok {
 		return ab.Into[bool]()
 	}
 	if t.stats.DLQCount == 0 || t.stats.OldestDLQAt != at {
-		return Fault[bool](fmt.Errorf("consumer %d has an oldest event in the DLQ of a tenant that the counts of the tenant do not name", c.id))
+		return kvstage.Fault[bool](fmt.Errorf("consumer %d has an oldest event in the DLQ of a tenant that the counts of the tenant do not name", c.id))
 	}
 	if _, ab, ok := r.evictTenantDLQ(c, t).Unwrap(); !ok {
 		return ab.Into[bool]()
 	}
-	return Ready(true)
+	return kvstage.Ready(true)
 }
 
 // evictTenantDLQ deletes the oldest event of the DLQ of t, a tenant of c
 // with events in the DLQ, for a limit of the DLQ, and writes the counts.
-func (r *streamRun) evictTenantDLQ(c *runConsumer, t *runCTenant) Step[struct{}] {
-	ffirst, ab, ok := r.kv.first(t.dlq()).Unwrap()
+func (r *consumerDecider) evictTenantDLQ(c *runConsumer, t *runCTenant) kvstage.Step[struct{}] {
+	ffirst, ab, ok := r.kv.First(t.dlq()).Unwrap()
 	if !ok {
 		return ab.Into[struct{}]()
 	}
 	first, found := ffirst.Get()
 	if !found {
-		return Fault[struct{}](fmt.Errorf("consumer %d has a tenant with %d events in its DLQ and no such key", c.id, t.stats.DLQCount))
+		return kvstage.Fault[struct{}](fmt.Errorf("consumer %d has a tenant with %d events in its DLQ and no such key", c.id, t.stats.DLQCount))
 	}
 	if _, ab, ok := r.dropDLQ(c, t, first).Unwrap(); !ok {
 		return ab.Into[struct{}]()
@@ -180,7 +178,7 @@ func (r *streamRun) evictTenantDLQ(c *runConsumer, t *runCTenant) Step[struct{}]
 	c.meta.DLQDroppedCount++
 	r.putMeta(c)
 	r.putCStats(c, t)
-	return Ready(struct{}{})
+	return kvstage.Ready(struct{}{})
 }
 
 // leaveDLQ deletes the event of the DLQ of t, a tenant of c, with the key and
@@ -189,22 +187,22 @@ func (r *streamRun) evictTenantDLQ(c *runConsumer, t *runCTenant) Step[struct{}]
 // left the event in the DLQ, so when that SEEK gives the event in a later
 // entry, it records that the event is not to be given. The caller writes
 // the counts of c and of t.
-func (r *streamRun) leaveDLQ(c *runConsumer, t *runCTenant, kv commitrequest.KeyValue) Step[consumerkey.ConsumerDeadLetter] {
+func (r *consumerDecider) leaveDLQ(c *runConsumer, t *runCTenant, kv commitrequest.KeyValue) kvstage.Step[consumerkey.ConsumerDeadLetter] {
 	_, _, at, id, err := consumerkey.DecodeConsumerDLQKey(kv.Key)
 	if err != nil {
-		return Fault[consumerkey.ConsumerDeadLetter](err)
+		return kvstage.Fault[consumerkey.ConsumerDeadLetter](err)
 	}
 	d, err := consumerkey.DecodeConsumerDeadLetter(kv.Value)
 	if err != nil {
-		return Fault[consumerkey.ConsumerDeadLetter](fmt.Errorf("consumer %d: %w", c.id, err))
+		return kvstage.Fault[consumerkey.ConsumerDeadLetter](fmt.Errorf("consumer %d: %w", c.id, err))
 	}
 	byID, err := consumerkey.ConsumerDLQByIDKey(c.id, t.tenant, id)
 	if err != nil {
-		return Fault[consumerkey.ConsumerDeadLetter](err)
+		return kvstage.Fault[consumerkey.ConsumerDeadLetter](err)
 	}
 	size := uint64(d.Event.Size)
 	if t.stats.DLQCount == 0 || t.stats.DLQBytes < size || c.meta.ShardDLQCount == 0 || c.meta.ShardDLQBytes < size {
-		return Fault[consumerkey.ConsumerDeadLetter](fmt.Errorf("consumer %d deletes an event of %d bytes from its DLQ, and its counts do not hold it", c.id, size))
+		return kvstage.Fault[consumerkey.ConsumerDeadLetter](fmt.Errorf("consumer %d deletes an event of %d bytes from its DLQ, and its counts do not hold it", c.id, size))
 	}
 	r.cdel(kv.Key)
 	t.dlq().Remove(kv.Key)
@@ -212,14 +210,14 @@ func (r *streamRun) leaveDLQ(c *runConsumer, t *runCTenant, kv commitrequest.Key
 	if orderingKey, ok := d.Event.OrderingKey.Get(); ok {
 		byOrd, err := consumerkey.ConsumerDLQByOrdKey(c.id, t.tenant, orderingKey, at, id)
 		if err != nil {
-			return Fault[consumerkey.ConsumerDeadLetter](err)
+			return kvstage.Fault[consumerkey.ConsumerDeadLetter](err)
 		}
 		r.cdel(byOrd)
 	}
 	if t.stats.SeekAhead(d.Event.VisibleAt, d.Event.Seq) {
 		skip, err := consumerkey.ConsumerSeekSkipKey(c.id, t.tenant, d.Event.VisibleAt, d.Event.Seq)
 		if err != nil {
-			return Fault[consumerkey.ConsumerDeadLetter](err)
+			return kvstage.Fault[consumerkey.ConsumerDeadLetter](err)
 		}
 		r.cput(skip, []byte{})
 	}
@@ -228,45 +226,45 @@ func (r *streamRun) leaveDLQ(c *runConsumer, t *runCTenant, kv commitrequest.Key
 	c.meta.ShardDLQCount--
 	c.meta.ShardDLQBytes -= size
 	if at != t.stats.OldestDLQAt {
-		return Ready(d)
+		return kvstage.Ready(d)
 	}
 	age, err := consumerkey.ConsumerDLQAgeKey(c.id, at, t.tenant)
 	if err != nil {
-		return Fault[consumerkey.ConsumerDeadLetter](err)
+		return kvstage.Fault[consumerkey.ConsumerDeadLetter](err)
 	}
 	r.cdel(age)
 	c.dlqAge.Remove(age)
 	t.stats.OldestDLQAt = 0
 	if t.stats.DLQCount == 0 {
-		return Ready(d)
+		return kvstage.Ready(d)
 	}
-	fnext, ab, ok := r.kv.first(t.dlq()).Unwrap()
+	fnext, ab, ok := r.kv.First(t.dlq()).Unwrap()
 	if !ok {
 		return ab.Into[consumerkey.ConsumerDeadLetter]()
 	}
 	next, found := fnext.Get()
 	if !found {
-		return Fault[consumerkey.ConsumerDeadLetter](fmt.Errorf("consumer %d has a tenant with %d events in its DLQ and no such key", c.id, t.stats.DLQCount))
+		return kvstage.Fault[consumerkey.ConsumerDeadLetter](fmt.Errorf("consumer %d has a tenant with %d events in its DLQ and no such key", c.id, t.stats.DLQCount))
 	}
 	_, _, nat, _, err := consumerkey.DecodeConsumerDLQKey(next.Key)
 	if err != nil {
-		return Fault[consumerkey.ConsumerDeadLetter](err)
+		return kvstage.Fault[consumerkey.ConsumerDeadLetter](err)
 	}
 	t.stats.OldestDLQAt = nat
 	nage, err := consumerkey.ConsumerDLQAgeKey(c.id, nat, t.tenant)
 	if err != nil {
-		return Fault[consumerkey.ConsumerDeadLetter](err)
+		return kvstage.Fault[consumerkey.ConsumerDeadLetter](err)
 	}
 	r.cput(nage, []byte{})
 	c.dlqAge.Insert(nage, []byte{})
-	return Ready(d)
+	return kvstage.Ready(d)
 }
 
 // dropDLQ deletes the event of the DLQ of t, a tenant of c, with the key and
 // the value of kv, as leaveDLQ does, and the position of the event in the
 // Stream layer when nothing holds it any longer. The caller writes the
 // counts of c and of t.
-func (r *streamRun) dropDLQ(c *runConsumer, t *runCTenant, kv commitrequest.KeyValue) Step[struct{}] {
+func (r *consumerDecider) dropDLQ(c *runConsumer, t *runCTenant, kv commitrequest.KeyValue) kvstage.Step[struct{}] {
 	d, ab, ok := r.leaveDLQ(c, t, kv).Unwrap()
 	if !ok {
 		return ab.Into[struct{}]()
@@ -276,7 +274,7 @@ func (r *streamRun) dropDLQ(c *runConsumer, t *runCTenant, kv commitrequest.KeyV
 		return ab.Into[struct{}]()
 	}
 	if !free {
-		return Ready(struct{}{})
+		return kvstage.Ready(struct{}{})
 	}
 	return r.freePos(c, t, d.Event)
 }
@@ -285,9 +283,9 @@ func (r *streamRun) dropDLQ(c *runConsumer, t *runCTenant, kv commitrequest.KeyV
 // that the limits of the DLQ count (keyspace.ConsumerShardMeta.HeldBytes)
 // fit its dead_letter_max_size, at most limit of them. The events that came
 // back from the DLQ are not settled, so the limit deletes none of them.
-func (r *streamRun) enforceDLQSize(c *runConsumer, limit int) Step[struct{}] {
+func (r *consumerDecider) enforceDLQSize(c *runConsumer, limit int) kvstage.Step[struct{}] {
 	if defectOn(defectIgnoresDLQMaxSize) {
-		return Ready(struct{}{})
+		return kvstage.Ready(struct{}{})
 	}
 	over := func() bool {
 		most, ok := c.def.DeadLetterMaxSize.Get()
@@ -295,18 +293,18 @@ func (r *streamRun) enforceDLQSize(c *runConsumer, limit int) Step[struct{}] {
 	}
 	for n := 0; over(); n++ {
 		if n == limit {
-			r.sched.More = true
-			return Ready(struct{}{})
+			r.setMore(true)
+			return kvstage.Ready(struct{}{})
 		}
 		found, ab, ok := r.evictDLQ(c).Unwrap()
 		if !ok {
 			return ab.Into[struct{}]()
 		}
 		if !found {
-			return Fault[struct{}](fmt.Errorf("consumer %d has %d events in its DLQ on the shard and no oldest event", c.id, c.meta.ShardDLQCount))
+			return kvstage.Fault[struct{}](fmt.Errorf("consumer %d has %d events in its DLQ on the shard and no oldest event", c.id, c.meta.ShardDLQCount))
 		}
 	}
-	return Ready(struct{}{})
+	return kvstage.Ready(struct{}{})
 }
 
 // enforceDLQAge deletes the events of the DLQ of c that are older than its
@@ -316,34 +314,34 @@ func (r *streamRun) enforceDLQSize(c *runConsumer, limit int) Step[struct{}] {
 // The DLQ keeps the age of the oldest event of each tenant only, so the age
 // of the next event of a tenant whose oldest event the run deletes enters
 // the state only with the run.
-func (r *streamRun) enforceDLQAge(c *runConsumer, limit int) Step[struct{}] {
+func (r *consumerDecider) enforceDLQAge(c *runConsumer, limit int) kvstage.Step[struct{}] {
 	maxAge, ok := c.def.DeadLetterMaxAge.Get()
 	if !ok || r.now < ids.EpochMicros(math.MinInt64).Add(maxAge) {
-		return Ready(struct{}{})
+		return kvstage.Ready(struct{}{})
 	}
 	cutoff := r.now.Sub(maxAge)
 	for n := 0; ; n++ {
-		fkv, ab, ok := r.kv.first(c.dlqAge).Unwrap()
+		fkv, ab, ok := r.kv.First(c.dlqAge).Unwrap()
 		if !ok {
 			return ab.Into[struct{}]()
 		}
 		kv, found := fkv.Get()
 		if !found {
-			return Ready(struct{}{})
+			return kvstage.Ready(struct{}{})
 		}
 		_, at, _, err := consumerkey.DecodeConsumerDLQAgeKey(kv.Key)
 		if err != nil {
-			return Fault[struct{}](err)
+			return kvstage.Fault[struct{}](err)
 		}
 		if at > cutoff {
 			if at <= ids.EpochMicros(math.MaxInt64).Sub(maxAge) {
 				r.leave(DeadlineDLQAge, at.Add(maxAge))
 			}
-			return Ready(struct{}{})
+			return kvstage.Ready(struct{}{})
 		}
 		if n == limit {
-			r.sched.More = true
-			return Ready(struct{}{})
+			r.setMore(true)
+			return kvstage.Ready(struct{}{})
 		}
 		if _, ab, ok := r.evictDLQ(c).Unwrap(); !ok {
 			return ab.Into[struct{}]()
@@ -355,15 +353,15 @@ func (r *streamRun) enforceDLQAge(c *runConsumer, limit int) Step[struct{}] {
 // the DLQ of t, a tenant of c, in the order of items, or an empty KeyValue
 // for an event that is not there. It reads every key before it returns, so
 // that a run that misses keys reads them all at once.
-func (r *streamRun) deadLetters(c *runConsumer, t *runCTenant, items []commitrequest.DeadLetter) Step[[]commitrequest.KeyValue] {
+func (r *consumerDecider) deadLetters(c *runConsumer, t *runCTenant, items []commitrequest.DeadLetter) kvstage.Step[[]commitrequest.KeyValue] {
 	kvs := make([]commitrequest.KeyValue, len(items))
-	var g PreloadGather
+	var g kvstage.PreloadGather
 	for i, it := range items {
 		key, err := consumerkey.ConsumerDLQKey(c.id, t.tenant, it.DeadLetteredAt, it.EventID)
 		if err != nil {
-			return Fault[[]commitrequest.KeyValue](err)
+			return kvstage.Fault[[]commitrequest.KeyValue](err)
 		}
-		val, ab, ok := Gather(&g, r.kv.lookup(key))
+		val, ab, ok := kvstage.Gather(&g, r.kv.Lookup(key))
 		if !ok {
 			if ab.IsFault() {
 				return ab.Into[[]commitrequest.KeyValue]()
@@ -377,7 +375,7 @@ func (r *streamRun) deadLetters(c *runConsumer, t *runCTenant, items []commitreq
 	if _, ab, ok := g.Done().Unwrap(); !ok {
 		return ab.Into[[]commitrequest.KeyValue]()
 	}
-	return Ready(kvs)
+	return kvstage.Ready(kvs)
 }
 
 // redrive moves the events of op from the DLQ back to the events that wait
@@ -396,7 +394,7 @@ func (r *streamRun) deadLetters(c *runConsumer, t *runCTenant, items []commitreq
 // not change those bytes. The events of a Queue count in its size limits
 // again: the REDRIVE fails with BUFFER_FULL or TENANT_QUOTA_EXCEEDED when
 // they have no room.
-func (r *streamRun) redrive(op commitrequest.ConsumerRedrive) Step[struct{}] {
+func (r *consumerDecider) redrive(op commitrequest.ConsumerRedrive) kvstage.Step[struct{}] {
 	c, t, ab, ok := r.opTenant(op.Consumer, op.Stream, op.Tenant)
 	if !ok {
 		return ab.Into[struct{}]()
@@ -421,7 +419,7 @@ func (r *streamRun) redrive(op commitrequest.ConsumerRedrive) Step[struct{}] {
 		}
 		d, err := consumerkey.DecodeConsumerDeadLetter(kv.Value)
 		if err != nil {
-			return Fault[struct{}](fmt.Errorf("consumer %d: %w", c.id, err))
+			return kvstage.Fault[struct{}](fmt.Errorf("consumer %d: %w", c.id, err))
 		}
 		items = append(items, item{kv: kv, id: op.Items[i].EventID, d: d})
 		size += uint64(d.Event.Size)
@@ -445,7 +443,7 @@ func (r *streamRun) redrive(op commitrequest.ConsumerRedrive) Step[struct{}] {
 		at, next = t.stats.LastQueuedAt, t.stats.NextEnqueueSeq
 	}
 	if uint64(len(items)) > math.MaxUint64-next {
-		return Fault[struct{}](fmt.Errorf("consumer %d has given every enqueue_seq at the time %d", c.id, at))
+		return kvstage.Fault[struct{}](fmt.Errorf("consumer %d has given every enqueue_seq at the time %d", c.id, at))
 	}
 	for _, it := range items {
 		d, ab, ok := r.leaveDLQ(c, t, it.kv).Unwrap()
@@ -462,7 +460,7 @@ func (r *streamRun) redrive(op commitrequest.ConsumerRedrive) Step[struct{}] {
 				return ab.Into[struct{}]()
 			}
 			if err := r.addBytes(c, uint64(d.Event.Size), &t.stats.OutOfStreamBytes, &c.meta.ShardOutOfStreamBytes); err != nil {
-				return Fault[struct{}](err)
+				return kvstage.Fault[struct{}](err)
 			}
 		case consumerkey.BandInStream:
 			if _, ab, ok := r.release(c, t, consumerkey.HeldByDLQ, d.Event.Pos).Unwrap(); !ok {
@@ -473,18 +471,18 @@ func (r *streamRun) redrive(op commitrequest.ConsumerRedrive) Step[struct{}] {
 					return ab.Into[struct{}]()
 				}
 				if c.def.Limits.IsSchedule && defectOn(defectRedriveOrManualBlocks) {
-					if _, ab, ok := r.blockingTick(c.id, it.id, d.Event.Seq).Unwrap(); !ok {
+					if _, ab, ok := r.sch.blockingTick(c.id, it.id, d.Event.Seq).Unwrap(); !ok {
 						return ab.Into[struct{}]()
 					}
 				}
 			} else {
 				marker, err := consumerkey.ConsumerRedrivePosKey(c.id, t.tenant, d.Event.Pos)
 				if err != nil {
-					return Fault[struct{}](err)
+					return kvstage.Fault[struct{}](err)
 				}
 				r.cput(marker, []byte{})
 				if err := r.addBytes(c, uint64(d.Event.Size), &t.stats.InStreamRedrivenBytes, &c.meta.ShardInStreamRedrivenBytes); err != nil {
-					return Fault[struct{}](err)
+					return kvstage.Fault[struct{}](err)
 				}
 			}
 		}
@@ -504,29 +502,29 @@ func (r *streamRun) redrive(op commitrequest.ConsumerRedrive) Step[struct{}] {
 	}
 	r.putMeta(c)
 	r.putCStats(c, t)
-	return Ready(struct{}{})
+	return kvstage.Ready(struct{}{})
 }
 
 // redriveBand returns the band of the event ev of t, a tenant of c, that
 // comes back from the DLQ: the band in the Stream for an event of a Queue,
 // and for an event that the Stream still has, and else the band out of the
 // Stream.
-func (r *streamRun) redriveBand(c *runConsumer, t *runCTenant, ev consumerkey.ConsumerEvent) Step[consumerkey.ConsumerBand] {
+func (r *consumerDecider) redriveBand(c *runConsumer, t *runCTenant, ev consumerkey.ConsumerEvent) kvstage.Step[consumerkey.ConsumerBand] {
 	if c.queue {
-		return Ready(consumerkey.BandInStream)
+		return kvstage.Ready(consumerkey.BandInStream)
 	}
-	bySeq, err := streamkey.StreamBySeqKey(c.s.id, t.tenant, ev.Seq)
+	bySeq, err := streamkey.StreamBySeqKey(c.stream, t.tenant, ev.Seq)
 	if err != nil {
-		return Fault[consumerkey.ConsumerBand](err)
+		return kvstage.Fault[consumerkey.ConsumerBand](err)
 	}
-	v, ab, ok := r.kv.lookup(bySeq).Unwrap()
+	v, ab, ok := r.kv.Lookup(bySeq).Unwrap()
 	if !ok {
 		return ab.Into[consumerkey.ConsumerBand]()
 	}
 	if v.IsSome() {
-		return Ready(consumerkey.BandInStream)
+		return kvstage.Ready(consumerkey.BandInStream)
 	}
-	return Ready(consumerkey.BandOutOfStream)
+	return kvstage.Ready(consumerkey.BandOutOfStream)
 }
 
 // insertDLQ puts the event of op in the DLQ of its Consumer, as one row of
@@ -536,17 +534,13 @@ func (r *streamRun) redriveBand(c *runConsumer, t *runCTenant, ev consumerkey.Co
 // Consumer delivers it, a SEEK does not give it, and a Queue does not count
 // it in its size limits. It fails with VALUE_OUT_OF_RANGE when the stream
 // has given every sequence number.
-func (r *streamRun) insertDLQ(op commitrequest.ConsumerInsertDLQ) Step[struct{}] {
-	s := r.stream(op.Stream)
-	var initG PreloadGather
-	if _, ab, ok := Gather(&initG, r.shardStats(s)); !ok && ab.IsFault() {
-		return ab.Into[struct{}]()
-	}
-	if _, ab, ok := Gather(&initG, r.streamEnd(s)); !ok && ab.IsFault() {
+func (r *consumerDecider) insertDLQ(op commitrequest.ConsumerInsertDLQ) kvstage.Step[struct{}] {
+	var initG kvstage.PreloadGather
+	if _, ab, ok := kvstage.Gather(&initG, r.str.PreloadAllocSeq(op.Stream)); !ok && ab.IsFault() {
 		return ab.Into[struct{}]()
 	}
 	c, step := r.consumerOf(op.Consumer, op.Stream)
-	hasC, ab, ok := Gather(&initG, step)
+	hasC, ab, ok := kvstage.Gather(&initG, step)
 	if !ok && ab.IsFault() {
 		return ab.Into[struct{}]()
 	}
@@ -557,56 +551,42 @@ func (r *streamRun) insertDLQ(op commitrequest.ConsumerInsertDLQ) Step[struct{}]
 		c = nil
 	}
 	if err := opConsumer(c, op.Consumer, op.Stream); err != nil {
-		return Fault[struct{}](err)
+		return kvstage.Fault[struct{}](err)
 	}
 	if c.def.Limits.IsSchedule || op.Event.HasTick {
-		return Fault[struct{}](fmt.Errorf("an INSERT INTO dead_letters() of the consumer %d puts an event that is a tick: %v, in a DLQ of a schedule: %v; only ticks come to a schedule, by its firings", op.Consumer, op.Event.HasTick, c.def.Limits.IsSchedule))
+		return kvstage.Fault[struct{}](fmt.Errorf("an INSERT INTO dead_letters() of the consumer %d puts an event that is a tick: %v, in a DLQ of a schedule: %v; only ticks come to a schedule, by its firings", op.Consumer, op.Event.HasTick, c.def.Limits.IsSchedule))
 	}
 	ev := op.Event
 	t, ab, ok := r.ctenant(c, tenantOf(ev.HasTenant, ev.TenantTypeID, ev.Tenant)).Unwrap()
 	if !ok {
 		return ab.Into[struct{}]()
 	}
-	seq := s.shard.NextSeq
-	if seq == math.MaxUint64 {
-		return Fault[struct{}](dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("the stream has given every sequence number up to the limit of %d on the shard, so it takes no more events", uint64(math.MaxUint64))))
-	}
-	if s.end == math.MaxUint64 {
-		return Fault[struct{}](fmt.Errorf("stream %d has given every position of the stream layer", s.id))
-	}
-	ev.Seq, ev.EmittedAt, ev.VisibleAt = seq, int64(r.now), int64(r.now)
-	record, err := logentry.EncodeStreamEvent(ev)
-	if err != nil {
-		return Fault[struct{}](err)
+	alloc, ab, ok := r.str.AllocSeq(op.Stream, &ev).Unwrap()
+	if !ok {
+		return ab.Into[struct{}]()
 	}
 	r.ensureMeta(c)
-	pos := s.end
-	s.end++
-	s.events = append(s.events, record)
-	s.shard.NextSeq = seq + 1
-	s.shardDirty = true
 	d := consumerkey.ConsumerDeadLetter{
 		Event: consumerkey.ConsumerEvent{
-			StreamEventRef: streamkey.StreamEventRef{Pos: pos, Size: uint32(ev.Size())}, Seq: seq, EmittedAt: r.now, VisibleAt: r.now,
+			StreamEventRef: alloc.ref, Seq: alloc.seq, EmittedAt: r.now, VisibleAt: r.now,
 			OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey),
 		},
 		Reason: op.Reason, LastError: op.LastError,
 		DeliverCount: op.DeliverCount, DeferCount: op.DeferCount, RedriveCount: op.RedriveCount,
 	}
-	if _, ab, ok := r.hold(c, t, consumerkey.HeldByDLQ, pos).Unwrap(); !ok {
+	if _, ab, ok := r.hold(c, t, consumerkey.HeldByDLQ, alloc.ref.Pos).Unwrap(); !ok {
 		return ab.Into[struct{}]()
 	}
 	if err := r.putDeadLetter(c, t, ev.EventID, d); err != nil {
-		return Fault[struct{}](err)
+		return kvstage.Fault[struct{}](err)
 	}
-	r.str.emits = append(r.str.emits, commitrequest.AssignedEmit{EventID: ev.EventID, Seq: seq, EmittedAt: r.at, VisibleAt: r.at})
 	return r.enforceDLQLimits(c, t)
 }
 
 // deleteDLQ deletes the events of op from the DLQ, as one DELETE FROM
 // dead_letters() does, with the position of each event in the Stream layer
 // that nothing holds any longer.
-func (r *streamRun) deleteDLQ(op commitrequest.ConsumerDeleteDLQ) Step[struct{}] {
+func (r *consumerDecider) deleteDLQ(op commitrequest.ConsumerDeleteDLQ) kvstage.Step[struct{}] {
 	c, t, ab, ok := r.opTenant(op.Consumer, op.Stream, op.Tenant)
 	if !ok {
 		return ab.Into[struct{}]()
@@ -628,7 +608,7 @@ func (r *streamRun) deleteDLQ(op commitrequest.ConsumerDeleteDLQ) Step[struct{}]
 	}
 	r.putMeta(c)
 	r.putCStats(c, t)
-	return Ready(struct{}{})
+	return kvstage.Ready(struct{}{})
 }
 
 // prefetchHolds reads the keys that moveHold or release read for the
@@ -636,16 +616,16 @@ func (r *streamRun) deleteDLQ(op commitrequest.ConsumerDeleteDLQ) Step[struct{}]
 // kvs: the counts of each position, whether the Stream has the event, and,
 // when free is true, whether another Consumer holds it. It reads every key
 // before it returns, as deadLetters does.
-func (r *streamRun) prefetchHolds(c *runConsumer, t *runCTenant, kvs []commitrequest.KeyValue, free bool) Step[struct{}] {
-	var g PreloadGather
-	look := func(key []byte, err error) Step[struct{}] {
+func (r *consumerDecider) prefetchHolds(c *runConsumer, t *runCTenant, kvs []commitrequest.KeyValue, free bool) kvstage.Step[struct{}] {
+	var g kvstage.PreloadGather
+	look := func(key []byte, err error) kvstage.Step[struct{}] {
 		if err != nil {
-			return Fault[struct{}](err)
+			return kvstage.Fault[struct{}](err)
 		}
-		if _, ab, ok := Gather(&g, r.kv.lookup(key)); !ok && ab.IsFault() {
+		if _, ab, ok := kvstage.Gather(&g, r.kv.Lookup(key)); !ok && ab.IsFault() {
 			return ab.Into[struct{}]()
 		}
-		return Ready(struct{}{})
+		return kvstage.Ready(struct{}{})
 	}
 	for _, kv := range kvs {
 		if kv.Key == nil {
@@ -653,7 +633,7 @@ func (r *streamRun) prefetchHolds(c *runConsumer, t *runCTenant, kvs []commitreq
 		}
 		d, err := consumerkey.DecodeConsumerDeadLetter(kv.Value)
 		if err != nil {
-			return Fault[struct{}](fmt.Errorf("consumer %d: %w", c.id, err))
+			return kvstage.Fault[struct{}](fmt.Errorf("consumer %d: %w", c.id, err))
 		}
 		key, err := consumerkey.ConsumerHeldPosKey(c.id, t.tenant, consumerkey.HeldByDLQ, d.Event.Pos)
 		if _, ab, ok := look(key, err).Unwrap(); !ok {
@@ -666,14 +646,14 @@ func (r *streamRun) prefetchHolds(c *runConsumer, t *runCTenant, kvs []commitreq
 		if c.queue {
 			continue
 		}
-		key, err = streamkey.StreamBySeqKey(c.s.id, t.tenant, d.Event.Seq)
+		key, err = streamkey.StreamBySeqKey(c.stream, t.tenant, d.Event.Seq)
 		if _, ab, ok := look(key, err).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
 		if !free {
 			continue
 		}
-		consumers, _ := r.con.set.Stream(c.s.id)
+		consumers, _ := r.set.Stream(c.stream)
 		for _, id := range consumers {
 			if id == c.id {
 				continue

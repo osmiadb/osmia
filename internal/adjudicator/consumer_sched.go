@@ -644,7 +644,10 @@ func (s *consumerSched) nextDue() (ids.EpochMicros, bool) {
 // the changes of the state of the tenants and of the deadlines, and the
 // changes of the rings and cursors. Then it tells the source which Consumers
 // can deliver more.
-func (c *streamCache) applyConsumers(r *streamRun) {
+func (c *streamCache) applyConsumers(r *runCoord) {
+	if r.con == nil {
+		return
+	}
 	cs := &c.cons
 	readySet := map[ids.ObjectID]bool{}
 	for _, id := range slices.Sorted(maps.Keys(cs.scheds)) {

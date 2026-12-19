@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -730,8 +729,8 @@ func TestStreamOperationsKeepTheModelOfTheStreams(t *testing.T) {
 				checkEmits(t, ops, ans, fx.ignored)
 				e.check(t, model)
 			}
-			if e.a.streams.cache.Bytes() > e.a.streams.maxBytes {
-				t.Fatalf("the cache holds %d bytes, more than its budget of %d", e.a.streams.cache.Bytes(), e.a.streams.maxBytes)
+			if e.a.streams.cache.Bytes() > e.a.streams.cache.MaxBytes() {
+				t.Fatalf("the cache holds %d bytes, more than its budget of %d", e.a.streams.cache.Bytes(), e.a.streams.cache.MaxBytes())
 			}
 			for _, what := range []string{"promotions", "cancel", "ignored", "RECEIPT_INVALID", "NAMED_EVENT_EXISTS", "BUFFER_FULL", "TENANT_QUOTA_EXCEEDED"} {
 				if seen[what] == 0 {
@@ -1049,9 +1048,7 @@ func TestAnExpiryReadsMoreThanOneWindowOfTheOldestEvents(t *testing.T) {
 		m = next
 		e.clk.add(time.Microsecond)
 	}
-	e.a.streams.mu.Lock()
-	e.a.streams.cache = kvcache.New(e.j.last, e.a.streams.maxBytes)
-	e.a.streams.mu.Unlock()
+	e.a.streams.cache.Reset(e.j.last)
 	e.clk.add(2 * time.Second)
 	ops := []commitrequest.StreamOp{e.emit(1, "a", 10, lim)}
 	next := m.apply(ops, e.clk.Now().UnixMicro()).next
@@ -1073,7 +1070,7 @@ func TestAnExpiryReadsMoreThanOneWindowOfTheOldestEvents(t *testing.T) {
 // scheduled events and their promotions, hold at most its budget of bytes,
 // and the state stays right when it drops items.
 func TestTheCacheOfTheStreamsKeepsItsBudget(t *testing.T) {
-	if got := newStreamEnv(0).a.streams.maxBytes; got != maxStreamCacheBytes {
+	if got := newStreamEnv(0).a.streams.cache.MaxBytes(); got != maxStreamCacheBytes {
 		t.Fatalf("the budget is %d bytes, want %d", got, maxStreamCacheBytes)
 	}
 	e := newStreamEnv(smallStreamCacheBytes)
@@ -1296,9 +1293,7 @@ func TestAPromotionReadsWhatItNeedsInFewRounds(t *testing.T) {
 		}
 		e.mustCommit(t, ops...)
 	}
-	e.a.streams.mu.Lock()
-	e.a.streams.cache = kvcache.New(e.j.last, e.a.streams.maxBytes)
-	e.a.streams.mu.Unlock()
+	e.a.streams.cache.Reset(e.j.last)
 	e.clk.add(2 * time.Second)
 	decisions := e.clk.readCount()
 	e.mustCommit(t, commitrequest.StreamPromote{Stream: 1})

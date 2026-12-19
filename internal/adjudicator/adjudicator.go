@@ -447,6 +447,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/osmiadb/osmia/internal/adjudicator/internal/outbox"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -776,7 +777,7 @@ func Start(c Config) *Adjudicator {
 	a.streams.cons = newConsumers(source, ready, c.CatalogVersion)
 	a.streams.cons.fences = a.fences
 	a.streams.newID = lc.NewV7
-	a.streams.outbox = outboxConfig{shardID: c.ShardID, epoch: c.ShardMapEpoch, limits: commitrequest.OutboxQuotas()}
+	a.streams.outbox = outbox.NewConfig(c.ShardID, c.ShardMapEpoch, commitrequest.OutboxQuotas())
 	if c.MaxConsumerSchedBytes > 0 {
 		a.streams.cons.maxBytes = c.MaxConsumerSchedBytes
 	}
@@ -1261,8 +1262,8 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	streams := run.mutations()
 	if len(streams) == 0 && !fenceWrites && transitionOnly(req) {
 		a.streams.applyConsumers(run)
-		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: pre.promoted.LSN(), Ticket: pre.promoted, More: run.sched.More, NextDue: run.sched.NextDue, TickLeft: run.tickGone,
-			OutboxDeliver: run.ob.deliver, OutboxDiscarded: run.ob.discarded}, false, nil
+		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: pre.promoted.LSN(), Ticket: pre.promoted, More: run.more(), NextDue: run.nextDue(), TickLeft: run.tickGone(),
+			OutboxDeliver: run.outboxDeliver(), OutboxDiscarded: run.outboxDiscarded()}, false, nil
 	}
 	if len(updates) > 0 || len(streams) > 0 {
 		out := make([]logentry.Mutation, 0, len(mutations)+len(updates)+len(streams))
@@ -1277,7 +1278,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		mutations = append(out, streams...)
 	}
 	if req.Finalize != nil {
-		more, err := req.Finalize(commitrequest.Finalized{CommitTime: now, Emits: run.str.emits})
+		more, err := req.Finalize(commitrequest.Finalized{CommitTime: now, Emits: run.emits()})
 		if err != nil {
 			return commitrequest.Answer{}, false, err
 		}
@@ -1289,11 +1290,11 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		return commitrequest.Answer{}, false, err
 	}
 	lsn := ticket.LSN()
-	if run.ob.usedLSN && lsn != run.ob.next {
+	if run.outboxUsedLSN() && lsn != run.outboxNext() {
 		// The Journal took the entry, and no caller of the commit waits
 		// for it.
 		a.waits.done(ticket)
-		return commitrequest.Answer{}, false, fmt.Errorf("the entry of a request of EMIT ASYNC INTO got the LSN %d, and its keys hold the LSN %d that the Adjudicator gave it", lsn, run.ob.next)
+		return commitrequest.Answer{}, false, fmt.Errorf("the entry of a request of EMIT ASYNC INTO got the LSN %d, and its keys hold the LSN %d that the Adjudicator gave it", lsn, run.outboxNext())
 	}
 	if req.RefTicket != 0 {
 		a.refTickets.appended(req.Tenant, req.RefTicket, lsn)
@@ -1306,8 +1307,9 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	}
 	a.streams.commit(lsn, req.Mutations, run)
 	writes := req.Writes
-	if len(updates) > 0 || len(run.kv.writes) > 0 || fenceWrites {
-		allWrites := make([]commitrequest.Range, 0, len(req.Writes)+len(updates)+len(run.kv.writes)+1)
+	runWrites := run.writes()
+	if len(updates) > 0 || len(runWrites) > 0 || fenceWrites {
+		allWrites := make([]commitrequest.Range, 0, len(req.Writes)+len(updates)+len(runWrites)+1)
 		allWrites = append(allWrites, req.Writes...)
 		for _, u := range updates {
 			allWrites = append(allWrites, commitrequest.Point(u.key))
@@ -1315,7 +1317,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		if fenceWrites {
 			allWrites = append(allWrites, commitrequest.Point(change.key))
 		}
-		writes = append(allWrites, run.kv.writes...)
+		writes = append(allWrites, runWrites...)
 	}
 	a.history.add(lsn, writes)
 	if fenceWrites {
@@ -1332,8 +1334,8 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		}
 	}
 	a.metrics.TxHistorySize(a.history.size)
-	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn, Ticket: ticket, CommitTime: now, Emits: run.str.emits, Deliveries: run.con.deliveries, More: run.sched.More, NextDue: run.sched.NextDue, TickLeft: run.tickGone,
-		OutboxDeliver: run.ob.deliver, OutboxDiscarded: run.ob.discarded}, false, nil
+	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn, Ticket: ticket, CommitTime: now, Emits: run.emits(), Deliveries: run.deliveries(), More: run.more(), NextDue: run.nextDue(), TickLeft: run.tickGone(),
+		OutboxDeliver: run.outboxDeliver(), OutboxDiscarded: run.outboxDiscarded()}, false, nil
 }
 
 // detachDropped takes each Consumer that the catalog change req drops off
@@ -1369,7 +1371,7 @@ func (a *Adjudicator) detachDropped(ctx context.Context, req commitrequest.Reque
 				}
 				a.waits.done(ticket)
 				a.streams.commit(ticket.LSN(), nil, run)
-				a.history.add(ticket.LSN(), run.kv.writes)
+				a.history.add(ticket.LSN(), run.writes())
 				a.metrics.TxHistorySize(a.history.size)
 				if yield && !done {
 					return true, nil
@@ -1436,9 +1438,9 @@ func (a *Adjudicator) promoteDue(ctx context.Context, pre *preloaded, now time.T
 			}
 			pre.promoted = ticket
 			a.streams.commit(ticket.LSN(), nil, run)
-			a.history.add(ticket.LSN(), run.kv.writes)
+			a.history.add(ticket.LSN(), run.writes())
 			a.metrics.TxHistorySize(a.history.size)
-			if yield && run.sched.More {
+			if yield && run.more() {
 				return true, nil
 			}
 		}

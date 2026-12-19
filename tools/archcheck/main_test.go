@@ -232,10 +232,14 @@ func TestCheckEnforcesBoundariesOnDefaultRules(t *testing.T) {
 		// the Query Processor and the node.
 		{ImportPath: prefix + "server", Imports: []string{prefix + "queryprocessor/sql/exec", prefix + "format/logentry"}},
 		// The Adjudicator uses its private packages, and they use neither the
-		// Adjudicator nor each other.
-		{ImportPath: prefix + "adjudicator", Imports: []string{prefix + "adjudicator/internal/ring", prefix + "adjudicator/internal/kvcache"}},
+		// Adjudicator nor each other (except kvstage and outbox, which are
+		// layered over kvcache).
+		{ImportPath: prefix + "adjudicator", Imports: []string{prefix + "adjudicator/internal/ring", prefix + "adjudicator/internal/kvcache", prefix + "adjudicator/internal/kvstage", prefix + "adjudicator/internal/outbox"}},
+		{ImportPath: prefix + "adjudicator", Imports: []string{prefix + "format/keyspace/outboxkey"}},
 		{ImportPath: prefix + "adjudicator/internal/ring", Imports: []string{prefix + "adjudicator"}},
 		{ImportPath: prefix + "adjudicator/internal/kvcache", Imports: []string{prefix + "adjudicator/internal/ring"}},
+		{ImportPath: prefix + "adjudicator/internal/kvstage", Imports: []string{prefix + "format/keyspace/outboxkey"}},
+		{ImportPath: prefix + "adjudicator/internal/outbox", Imports: []string{prefix + "format/keyspace/streamkey"}},
 		// The byte formats sit below everything.
 		{ImportPath: prefix + "format/logentry", Imports: []string{prefix + "commitrequest", prefix + "dberr"}},
 		{ImportPath: prefix + "queryprocessor/access", Imports: []string{prefix + "storage/columnar"}},
@@ -257,8 +261,11 @@ func TestCheckEnforcesBoundariesOnDefaultRules(t *testing.T) {
 		"internal/server (component server) imports internal/commitrequest; component server does not list commitrequest in MayUse",
 		"internal/server (component server) imports internal/queryprocessor/sql/exec; component server does not list queryprocessor/sql/exec in MayUse",
 		"internal/server (component server) imports internal/format/logentry; component server does not list format/logentry in MayUse",
+		"internal/adjudicator (component adjudicator) imports internal/format/keyspace/outboxkey; component adjudicator does not list format/keyspace/outboxkey in MayUse",
 		"internal/adjudicator/internal/ring (component adjudicator/internal/ring) imports internal/adjudicator; adjudicator/internal/ring may not use adjudicator, which holds it",
 		"internal/adjudicator/internal/kvcache (component adjudicator/internal/kvcache) imports internal/adjudicator/internal/ring; component adjudicator/internal/kvcache does not list adjudicator/internal/ring in MayUse",
+		"internal/adjudicator/internal/kvstage (component adjudicator/internal/kvstage) imports internal/format/keyspace/outboxkey; component adjudicator/internal/kvstage does not list format/keyspace/outboxkey in MayUse",
+		"internal/adjudicator/internal/outbox (component adjudicator/internal/outbox) imports internal/format/keyspace/streamkey; component adjudicator/internal/outbox does not list format/keyspace/streamkey in MayUse",
 		"internal/format/logentry (component format/logentry) imports internal/commitrequest; format/logentry (format) may not use commitrequest (boundary) of a higher kind",
 		"internal/queryprocessor/access (component queryprocessor/access) imports internal/storage/columnar; queryprocessor/access may not use storage/columnar; engines do not use each other",
 		"internal/gen/defs/keys (generated package) imports internal/dberr; generated packages under internal/gen use no other internal package, except the imports that tools/archcheck lists for them",

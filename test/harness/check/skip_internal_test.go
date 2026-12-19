@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/test/harness/check/streamcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/workload"
 
@@ -28,7 +29,7 @@ func TestAlterEmitsLeaveOutTheRowsThatSkipFails(t *testing.T) {
 		{"EMIT INTO alt_ev_t (k, w) VALUES ($p1, $p2), (CAST(lower($p3) AS INT64), $p4) ON ROW ERROR SKIP", 1, false},
 		{"EMIT INTO alt_ev_t (k, w) VALUES ($p1, $p2), (CAST(lower($p3) AS INT64), $p4)", 1, true},
 	} {
-		c := &TxChecker{model: newTxModel(), streams: newStreamChecker(), committed: map[int][]logentry.LSN{0: {3}}}
+		c := &TxChecker{model: newTxModel(), streams: streamcheck.NewChecker(), committed: map[int][]logentry.LSN{0: {3}}}
 		c.model.events.hist.Seed("alt_ev_t", 1, d)
 		c.ops = []history.Op{{Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: tc.sql, Params: params}}}}}}
 		p, perr := syntax.Parse(tc.sql)
@@ -36,7 +37,7 @@ func TestAlterEmitsLeaveOutTheRowsThatSkipFails(t *testing.T) {
 			t.Fatal(perr)
 		}
 		s := p.Statement.(*syntax.Emit)
-		w, err := emitOf(s, params)
+		w, err := streamcheck.EmitOf(s, params)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -47,8 +48,8 @@ func TestAlterEmitsLeaveOutTheRowsThatSkipFails(t *testing.T) {
 		if len(got) != tc.payloads {
 			t.Fatalf("%s: alterEmits gives %d events, want %d", tc.sql, len(got), tc.payloads)
 		}
-		failed := strings.HasPrefix(got[0].payload, "<an EMIT that fails")
-		if failed != tc.fails || !tc.fails && (!got[0].vis.skips || got[0].vis.row != 0 || !strings.Contains(got[0].payload, "m1")) {
+		failed := strings.HasPrefix(got[0].Payload, "<an EMIT that fails")
+		if failed != tc.fails || !tc.fails && (!got[0].Vis.Skips || got[0].Vis.Row != 0 || !strings.Contains(got[0].Payload, "m1")) {
 			t.Errorf("%s: alterEmits gives the event %+v, want one that fails: %t", tc.sql, got[0], tc.fails)
 		}
 	}

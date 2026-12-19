@@ -59,6 +59,21 @@ const (
 	// row and a token in its direction: it stopped at the limit of its scan
 	// before a row of WHERE.
 	ScenePageStoppedWithNoRow = "page_stopped_with_no_row"
+	// SceneFenceGaveBack is an event in delivery that the entry of a FENCE
+	// TENANT gave back to wait for a delivery, and SceneFenceRedelivered a
+	// delivery of such an event after the fence.
+	SceneFenceGaveBack    = "fence_gave_back_delivery"
+	SceneFenceRedelivered = "fence_given_back_delivered_again"
+	// SceneFenceKeptWaiting is an event that waited for a redelivery, after
+	// a NAK or a DEFER, when the entry of a FENCE TENANT of its tenant
+	// committed, and SceneFenceWaitingRedelivered the next delivery of such
+	// an event.
+	SceneFenceKeptWaiting        = "fence_kept_waiting_event"
+	SceneFenceWaitingRedelivered = "fence_waiting_event_delivered_again"
+	// SceneFenceFairSkipped is an entry that delivered events of a tenant of
+	// a Consumer on a shard while another tenant of it with events to
+	// deliver had a fence.
+	SceneFenceFairSkipped = "fence_fair_share_skipped_fenced"
 )
 
 // Findings is an append-only collector of violations and scene counts.

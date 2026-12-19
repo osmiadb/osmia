@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/outboxcheck"
+	"github.com/osmiadb/osmia/test/harness/check/schedulecheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -124,7 +126,7 @@ func checkOutboxPlacement(sm shardmap.Map, shardID ids.ShardID, key []byte, wher
 		want = sm.ShardForTenant(party.TypeID(), tenantID)
 	}
 	if shardID != want {
-		return []history.Violation{ShardViolation("SH-1", "the key %x of EMIT ASYNC INTO %s is on shard %q (%s), want %q", key, describeTenant(hasTenant, tenantID), shardID, where, want)}
+		return []history.Violation{ShardViolation("SH-1", "the key %x of EMIT ASYNC INTO %s is on shard %q (%s), want %q", key, checkcore.DescribeTenant(hasTenant, tenantID), shardID, where, want)}
 	}
 	return nil
 }
@@ -537,7 +539,7 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 				want = sm.ShardForTenant(tn.TypeID(), tenantID)
 			}
 			if shardID != want {
-				vs = append(vs, ShardViolation("SH-1", "the stream_event key %x %s is on shard %q (%s), want %q", key, describeTenant(hasTenant, tenantID), shardID, where, want))
+				vs = append(vs, ShardViolation("SH-1", "the stream_event key %x %s is on shard %q (%s), want %q", key, checkcore.DescribeTenant(hasTenant, tenantID), shardID, where, want))
 			}
 		case bytes.HasPrefix(key, keys.RowIdMap.Tag()):
 			id, _, _, derr := tablekey.DecodeRowIdMapPrefix(key, 0)
@@ -648,7 +650,7 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 					want = sm.ShardForTenant(tn.TypeID(), tenantID)
 				}
 				if shardID != want {
-					vs = append(vs, ShardViolation("SH-1", "consumer_state %s key %x %s is on shard %q (%s), want %q", what, key, describeTenant(hasTenant, tenantID), shardID, where, want))
+					vs = append(vs, ShardViolation("SH-1", "consumer_state %s key %x %s is on shard %q (%s), want %q", what, key, checkcore.DescribeTenant(hasTenant, tenantID), shardID, where, want))
 				}
 				return
 			}
@@ -663,7 +665,7 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 				want = sm.ShardForTenant(tn.TypeID(), tenantID)
 			}
 			if shardID != want {
-				vs = append(vs, ShardViolation("SH-1", "consumer_state key %x %s is on shard %q (%s), want %q", key, describeTenant(hasTenant, tenantID), shardID, where, want))
+				vs = append(vs, ShardViolation("SH-1", "consumer_state key %x %s is on shard %q (%s), want %q", key, checkcore.DescribeTenant(hasTenant, tenantID), shardID, where, want))
 			}
 		case bytes.HasPrefix(key, keys.StreamEnd.Tag()), bytes.HasPrefix(key, keys.StreamMeta.Tag()):
 			if shardID == shardmap.MetaID {
@@ -689,7 +691,7 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 			}
 		case bytes.HasPrefix(key, keys.ColumnarPart.Tag()), bytes.HasPrefix(key, keys.ColumnarWatermark.Tag()), bytes.HasPrefix(key, keys.ColumnarMark.Tag()):
 			vs = append(vs, checkColumnarPlacement(sm, tables, shardID, key, where)...)
-		case isOutboxKey(key):
+		case outboxcheck.IsOutboxKey(key):
 			vs = append(vs, checkOutboxPlacement(sm, shardID, key, where)...)
 		}
 	}
@@ -709,7 +711,7 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 			want = sm.ShardForTenant(ids.TenantTypeID(ev.TenantTypeID), ev.Tenant)
 		}
 		if shardID != want {
-			vs = append(vs, ShardViolation("SH-1", "stream %d event %s placed on shard %q (%s), want %q", streamID, describeTenant(ev.HasTenant, ev.Tenant), shardID, where, want))
+			vs = append(vs, ShardViolation("SH-1", "stream %d event %s placed on shard %q (%s), want %q", streamID, checkcore.DescribeTenant(ev.HasTenant, ev.Tenant), shardID, where, want))
 		}
 	}
 
@@ -1100,7 +1102,7 @@ func BuildEpochCommits(frames []commitlog.FrameEntry) (commits []history.Commit,
 		}
 		if e.CatalogVersion > 0 {
 			shardCatalog[ids.ShardID(fe.ShardID)] = e.CatalogVersion
-			if ids.ShardID(fe.ShardID) == shardmap.GlobalID && changesSchedules(e) {
+			if ids.ShardID(fe.ShardID) == shardmap.GlobalID && schedulecheck.ChangesSchedules(e) {
 				// The Global Shard fires the Schedules of its own copy of the
 				// catalog, and the entry that catches it up counts the
 				// scheduled times of a rule that the change ends: the checks

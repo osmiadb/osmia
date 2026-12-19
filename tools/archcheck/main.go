@@ -1401,8 +1401,13 @@ const (
 // import. Each package in this list may import checkcore and no sibling oracle
 // or root check package.
 var checkOracles = []string{
+	"test/harness/check/consumercheck",
+	"test/harness/check/fencecheck",
 	"test/harness/check/idempotency",
+	"test/harness/check/outboxcheck",
+	"test/harness/check/schedulecheck",
 	"test/harness/check/sharedcheck",
+	"test/harness/check/streamcheck",
 	"test/harness/check/tablecheck",
 }
 

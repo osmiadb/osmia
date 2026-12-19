@@ -138,11 +138,15 @@ func crossRead(ops []history.Op, k int, sql string, o history.Outcome, rows [][]
 func TestCheckFencesReportTheBreaksOfTheCrossTenantReads(t *testing.T) {
 	ops, commits, shardOf := loadScript(t, "fence_tenant")
 	tn, _ := ops[fenceOpFence].Request.Tenant.Get()
-	fenced := checkFenceFixture(t, ops, commits, shardOf).fences.log[tn]
-	if len(fenced) == 0 || fenced[0].fence == nil {
-		t.Fatalf("the fixture has the fences %v of the tenant %q", fenced, tn)
+	c := checkFenceFixture(t, ops, commits, shardOf)
+	if len(c.committed[fenceOpFence]) == 0 {
+		t.Fatalf("the fixture has no commit for FENCE TENANT operation %d", fenceOpFence)
 	}
-	id := fenced[0].fence.FenceID
+	fenced, ok := c.fences.FenceAt(tn, c.committed[fenceOpFence][0])
+	if !ok {
+		t.Fatalf("the fixture has no fence of the tenant %q at LSN %d", tn, c.committed[fenceOpFence][0])
+	}
+	id := fenced.FenceID
 	fenceID := fmt.Sprintf("%x-%x-%x-%x-%x", id[0:4], id[4:6], id[6:8], id[8:10], id[10:16])
 	// rows are the rows of the tenant after the UNFENCE TENANT FORCE: those
 	// of the read with the fence_token, as g and id.
@@ -261,51 +265,6 @@ func isFenceMutation(m logentry.Mutation) bool {
 		return ok && k == keys.TenantFence
 	}
 	return false
-}
-
-// TestFenceRefusesFollowsTheRulesOfTheFences checks fenceRefuses on each
-// kind of request against no fence, the fence of its fence_token, and
-// another fence.
-func TestFenceRefusesFollowsTheRulesOfTheFences(t *testing.T) {
-	mine, other := sha256.Sum256([]byte("mine")), sha256.Sum256([]byte("other"))
-	fence := &keyspace.TenantFence{FenceID: [16]byte{1}, TokenDigest: mine}
-	foreign := &keyspace.TenantFence{FenceID: [16]byte{2}, TokenDigest: other}
-	with := func(kind fenceKind) fenceRequest { return fenceRequest{kind: kind, digest: mine, token: true} }
-	without := func(kind fenceKind) fenceRequest { return fenceRequest{kind: kind} }
-	replace := with(fenceReplace)
-	replace.replaceID, replace.hasID = [16]byte{2}, true
-	cases := []struct {
-		name     string
-		r        fenceRequest
-		f        *keyspace.TenantFence
-		replayed bool
-		want     bool
-	}{
-		{"a request without a token of a tenant without a fence", without(fenceNone), nil, false, false},
-		{"a request with a token of a tenant without a fence", with(fenceNone), nil, false, true},
-		{"a request with the token of the fence", with(fenceNone), fence, false, false},
-		{"a request with another token", with(fenceNone), foreign, false, true},
-		{"a request without a token of a fenced tenant", without(fenceNone), fence, false, true},
-		{"a replay with the token of a tenant without a fence", with(fenceNone), nil, true, false},
-		{"a replay with another token than the fence", with(fenceNone), foreign, true, true},
-		{"FENCE TENANT of a tenant without a fence", with(fenceSet), nil, false, false},
-		{"FENCE TENANT with the token of the fence", with(fenceSet), fence, false, false},
-		{"FENCE TENANT with another token than the fence", with(fenceSet), foreign, false, true},
-		{"FENCE TENANT REPLACE of the fence ID of the fence", replace, foreign, false, false},
-		{"FENCE TENANT REPLACE of another fence ID", replace, fence, false, true},
-		{"FENCE TENANT REPLACE of a tenant without a fence", replace, nil, false, true},
-		{"FENCE TENANT FORCE", with(fenceForce), foreign, false, false},
-		{"UNFENCE TENANT with the token of the fence", with(fenceUnset), fence, false, false},
-		{"UNFENCE TENANT with another token", with(fenceUnset), foreign, false, true},
-		{"UNFENCE TENANT of a tenant without a fence", with(fenceUnset), nil, false, true},
-		{"UNFENCE TENANT FORCE without a token", without(fenceUnsetForce), foreign, false, false},
-		{"UNFENCE TENANT FORCE with another token", with(fenceUnsetForce), foreign, false, true},
-	}
-	for _, tc := range cases {
-		if got := fenceRefuses(tc.r, tc.f, tc.replayed); got != tc.want {
-			t.Errorf("fenceRefuses of %s returned %v, want %v", tc.name, got, tc.want)
-		}
-	}
 }
 
 // TestCheckFenceTokenLeaksFindsAToken checks EL-1 on the fence tokens of the

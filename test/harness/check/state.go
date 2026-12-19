@@ -9,6 +9,9 @@ import (
 	"strings"
 
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/consumercheck"
+	"github.com/osmiadb/osmia/test/harness/check/outboxcheck"
+	"github.com/osmiadb/osmia/test/harness/check/streamcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
@@ -771,7 +774,7 @@ func decodeState(m history.Model) (decodedState, []history.Violation) {
 				streamNames[target.ID] = name
 				continue
 			}
-		case isStreamKey(k), isConsumerKey(k), bytes.HasPrefix(k, keys.ScheduleState.Tag()):
+		case streamcheck.IsStreamKey(k), consumercheck.IsConsumerKey(k), bytes.HasPrefix(k, keys.ScheduleState.Tag()):
 			// The keys of the events hold the times and the positions that
 			// the server gives the events when it commits them, and the keys
 			// of the Consumers the deliveries, which only the run makes. The
@@ -784,7 +787,7 @@ func decodeState(m history.Model) (decodedState, []history.Violation) {
 			// The keys of the projection of the tables are local to each
 			// replica: each seals and rewrites on its own time.
 			continue
-		case isOutboxKey(k):
+		case outboxcheck.IsOutboxKey(k):
 			// The keys of the events of EMIT ASYNC INTO hold the times and
 			// the positions that the server gives the events when it commits
 			// and delivers them, and the state of the operational controls

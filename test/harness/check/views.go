@@ -7,21 +7,22 @@ import (
 	"sort"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/consumercheck"
+	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
 	"github.com/osmiadb/osmia/test/harness/check/sharedcheck"
+	"github.com/osmiadb/osmia/test/harness/check/streamcheck"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
 var (
 	_ checkcore.ModelView       = txModelView{}
 	_ checkcore.EventSchemaView = eventSchemaView{}
-	_ checkcore.StreamView      = (*streamChecker)(nil)
-	_ checkcore.FenceView       = (*fenceChecker)(nil)
-	_ checkcore.ConsumerView    = (*consumerChecker)(nil)
+	_ checkcore.StreamView      = (*streamcheck.Checker)(nil)
+	_ checkcore.FenceView       = (*fencecheck.Checker)(nil)
+	_ checkcore.ConsumerView    = (*consumercheck.Checker)(nil)
 )
 
 func makeTableVersionView(tv *tableVersion) checkcore.TableVersionView {
@@ -193,63 +194,31 @@ func (e eventSchemaView) EventsCatalog(tables *sqlmodel.Catalog, at logentry.LSN
 }
 
 func (e eventSchemaView) StreamTable(name string) (catalog.Table, bool) {
-	if e.c.streams == nil {
-		return catalog.Table{}, false
-	}
-	t := e.c.streams.tables[name]
-	if t == nil {
-		return catalog.Table{}, false
-	}
-	return *t.Clone(), true
+	return e.c.streams.StreamTable(name)
 }
 
 func (e eventSchemaView) StreamID(name string) (logentry.StreamID, bool) {
-	if e.c.streams == nil {
-		return 0, false
-	}
-	id, ok := e.c.streams.ids[name]
-	return id, ok
+	return e.c.streams.StreamID(name)
+}
+
+func (e eventSchemaView) StreamIDsOf(name string) iter.Seq[logentry.StreamID] {
+	return e.c.streams.StreamIDsOf(name)
 }
 
 func (e eventSchemaView) StreamName(id logentry.StreamID) (string, bool) {
-	if e.c.streams == nil {
-		return "", false
-	}
-	name, ok := e.c.streams.names[id]
-	return name, ok
+	return e.c.streams.StreamName(id)
 }
 
 func (e eventSchemaView) QueueDef(id catalog.ObjectID) (catalog.Queue, bool) {
-	if e.c.consumers == nil {
-		return catalog.Queue{}, false
-	}
-	q := e.c.consumers.queues[ids.ObjectID(id)]
-	if q == nil {
-		return catalog.Queue{}, false
-	}
-	return *q.Clone(), true
+	return e.c.consumers.QueueDef(id)
 }
 
 func (e eventSchemaView) ConsumerDef(id ids.ObjectID) (catalog.Consumer, bool) {
-	if e.c.consumers == nil {
-		return catalog.Consumer{}, false
-	}
-	d := e.c.consumers.defs[id]
-	if d == nil {
-		return catalog.Consumer{}, false
-	}
-	return *d.Clone(), true
+	return e.c.consumers.ConsumerDef(id)
 }
 
 func (e eventSchemaView) ScheduleDef(id catalog.ObjectID) (catalog.Schedule, bool) {
-	if e.c.schedules == nil {
-		return catalog.Schedule{}, false
-	}
-	d := e.c.schedules.defs[id]
-	if d == nil {
-		return catalog.Schedule{}, false
-	}
-	return *d.Clone(), true
+	return e.c.schedules.ScheduleDef(id)
 }
 
 func (e eventSchemaView) EventDefAt(id catalog.ObjectID, at logentry.LSN) (sqlmodel.EventDef, bool) {
@@ -261,183 +230,6 @@ func (e eventSchemaView) EventDefAt(id catalog.ObjectID, at logentry.LSN) (sqlmo
 		return sqlmodel.EventDef{}, false
 	}
 	return v.Def, true
-}
-
-func streamEventView(ce *committedEvent) checkcore.StreamEventView {
-	var tn opt.Val[string]
-	if ce.event.HasTenant {
-		tn = opt.Some(ce.event.Tenant)
-	}
-	var removed, held, sched opt.Val[logentry.LSN]
-	if ce.removedAt != 0 {
-		removed = opt.Some(ce.removedAt)
-	}
-	if ce.heldAt != 0 {
-		held = opt.Some(ce.heldAt)
-	}
-	if ce.schedAt != 0 {
-		sched = opt.Some(ce.schedAt)
-	}
-	var tick opt.Val[logentry.TickTrigger]
-	if ce.event.HasTick {
-		tick = opt.Some(ce.event.Trigger)
-	}
-	return checkcore.StreamEventView{
-		ID:        ce.event.EventID,
-		Stream:    ce.stream,
-		LSN:       ce.lsn,
-		Seq:       ce.event.Seq,
-		EmittedAt: ce.event.EmittedAt,
-		VisibleAt: ce.event.VisibleAt,
-		Tenant:    tn,
-		RemovedAt: removed,
-		HeldAt:    held,
-		SchedAt:   sched,
-		Tick:      tick,
-	}
-}
-
-func (s *streamChecker) EventByID(id [16]byte) (checkcore.StreamEventView, bool) {
-	if s == nil {
-		return checkcore.StreamEventView{}, false
-	}
-	ce := s.byID[id]
-	if ce == nil {
-		return checkcore.StreamEventView{}, false
-	}
-	return streamEventView(ce), true
-}
-
-func (s *streamChecker) EventIDs() [][16]byte {
-	if s == nil {
-		return nil
-	}
-	return slices.Collect(maps.Keys(s.byID))
-}
-
-func (s *streamChecker) AppendedAt(lsn logentry.LSN) []checkcore.StreamEventView {
-	if s == nil {
-		return nil
-	}
-	evs := s.appended[lsn]
-	if len(evs) == 0 {
-		return nil
-	}
-	out := make([]checkcore.StreamEventView, len(evs))
-	for i, ce := range evs {
-		out[i] = streamEventView(ce)
-	}
-	return out
-}
-
-func (s *streamChecker) ScheduledOn(shard ids.ShardID) []checkcore.StreamEventView {
-	if s == nil {
-		return nil
-	}
-	m := s.sched[shard]
-	if len(m) == 0 {
-		return nil
-	}
-	out := make([]checkcore.StreamEventView, 0, len(m))
-	for _, ce := range m {
-		out = append(out, streamEventView(ce))
-	}
-	return out
-}
-
-func (s *streamChecker) HeldBytes(stream logentry.StreamID, shard ids.ShardID, scope checkcore.HeldScope) (uint64, bool) {
-	if s == nil {
-		return 0, false
-	}
-	hs := heldScope{shard: shard, stream: stream}
-	switch sc := scope.(type) {
-	case checkcore.AllHeld:
-	case checkcore.NoTenantHeld:
-		hs.tenant = true
-	case checkcore.TenantHeld:
-		hs.tenant, hs.hasTenant, hs.id = true, true, sc.Tenant
-	default:
-		return 0, false
-	}
-	n, ok := s.bytes[hs]
-	return n, ok
-}
-
-func (f *fenceChecker) FenceAt(ref string, lsn logentry.LSN) (keyspace.TenantFence, bool) {
-	if f == nil {
-		return keyspace.TenantFence{}, false
-	}
-	tf := f.fenceOf(ref, lsn)
-	if tf == nil {
-		return keyspace.TenantFence{}, false
-	}
-	return *tf, true
-}
-
-func (f *fenceChecker) CurrentFence(ref string) (keyspace.TenantFence, bool) {
-	tf := f.current(ref)
-	if tf == nil {
-		return keyspace.TenantFence{}, false
-	}
-	return *tf, true
-}
-
-func (f *fenceChecker) IsSetting(ref string) bool {
-	return f != nil && f.setting[ref]
-}
-
-func (f *fenceChecker) HasAnySetting() bool {
-	return f != nil && len(f.setting) > 0
-}
-
-func (c *consumerChecker) ConsumerName(id ids.ObjectID) (string, bool) {
-	if c == nil {
-		return "", false
-	}
-	name, ok := c.names[id]
-	return name, ok
-}
-
-func (c *consumerChecker) ConsumerDef(id ids.ObjectID) (catalog.Consumer, bool) {
-	if c == nil {
-		return catalog.Consumer{}, false
-	}
-	d := c.defs[id]
-	if d == nil {
-		return catalog.Consumer{}, false
-	}
-	return *d.Clone(), true
-}
-
-func (c *consumerChecker) QueueDef(id catalog.ObjectID) (catalog.Queue, bool) {
-	if c == nil {
-		return catalog.Queue{}, false
-	}
-	q := c.queues[ids.ObjectID(id)]
-	if q == nil {
-		return catalog.Queue{}, false
-	}
-	return *q.Clone(), true
-}
-
-func (c *consumerChecker) HasOneTenant(name string) bool {
-	return c != nil && c.oneTenant[name]
-}
-
-func (c *consumerChecker) AckedAt(consumer ids.ObjectID, id [16]byte) (logentry.LSN, bool) {
-	if c == nil {
-		return 0, false
-	}
-	lsn, ok := c.acked[cevent{consumer: consumer, id: id}]
-	return lsn, ok
-}
-
-func (c *consumerChecker) DeadAt(consumer ids.ObjectID, id [16]byte) (logentry.LSN, bool) {
-	if c == nil {
-		return 0, false
-	}
-	lsn, ok := c.dead[cevent{consumer: consumer, id: id}]
-	return lsn, ok
 }
 
 func (c *TxChecker) historyIndex() *checkcore.HistoryIndex {

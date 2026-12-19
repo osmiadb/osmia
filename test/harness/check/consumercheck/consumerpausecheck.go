@@ -1,4 +1,4 @@
-package check
+package consumercheck
 
 import (
 	"cmp"
@@ -6,8 +6,8 @@ import (
 	"math"
 	"slices"
 	"strings"
-	"time"
 
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/workload"
 
@@ -50,39 +50,6 @@ import (
 //     with paused_at, or ACTIVE with no paused_at. The reads of one window
 //     return the same paused_at: a PAUSE of a paused target keeps it.
 
-// The states of a Consumer or a Queue in its view.
-const (
-	StatePaused = "PAUSED"
-	stateActive = "ACTIVE"
-)
-
-// pauseWindow is a paused window of the target target, which the PAUSE of
-// the record from opened in the life life. fromAt is the number of the
-// events of the history at that record. to and toAt are the number of the
-// records of the Consumers and of the events of the history when the
-// RESUME after it was sent, or math.MaxInt for a window that no RESUME
-// closed.
-type pauseWindow struct {
-	target           string
-	life             int
-	from, fromAt     int
-	to, toAt         int
-	pausedAt         *history.Value
-	pausedAtReadFrom int
-}
-
-// holds reports whether the record of the Consumers k is in the window.
-func (w *pauseWindow) holds(k int) bool { return k > w.from && k < w.to }
-
-// settledSpan is a span of the history in which a target has a known state:
-// a read of the state that starts at or after from and ends before to
-// returns paused, in the window window when it is paused.
-type settledSpan struct {
-	from, to int
-	paused   bool
-	window   *pauseWindow
-}
-
 // pauseGroup is the streams of Consume that share the decisions of their
 // deliveries: those of one life, one target, and one tenant of
 // SubscribeInit.tenant.
@@ -96,9 +63,9 @@ type pauseStream struct{ life, worker, conn int }
 
 // checkPauses runs the checks of the pauses on the record of the Consumers
 // and on the history.
-func (c *TxChecker) checkPauses() {
+func (cc *Checker) checkPauses(env Env) {
 	controls := map[string][]history.ConsumeRecord{}
-	for _, rc := range c.consumes {
+	for _, rc := range env.Consumes {
 		// PAUSE SCHEDULE stops the firing alone, and not the deliveries: the
 		// checks of the Schedules check it (checkSchedulePauses). The
 		// controls of the outbox hold no delivery of a Consumer or a Queue
@@ -107,104 +74,29 @@ func (c *TxChecker) checkPauses() {
 			controls[rc.Consumer] = append(controls[rc.Consumer], rc)
 		}
 	}
-	spans := map[string][]settledSpan{}
-	var windows []*pauseWindow
+	spans := map[string][]checkcore.SettledSpan{}
+	var windows []*checkcore.PauseWindow
 	for _, target := range slices.Sorted(maps.Keys(controls)) {
-		ws, ss, unchanged := c.checkControls("EV-10", target, controls[target])
+		ws, ss, unchanged := checkcore.CheckControls(env.Findings, "EV-10", target, controls[target])
 		windows, spans[target] = append(windows, ws...), ss
-		c.consumers.scenes[ScenePauseUnchanged] += unchanged
+		cc.scenes[ScenePauseUnchanged] += unchanged
 	}
-	c.checkPauseStats(spans)
+	cc.checkPauseStats(env, spans)
 	if len(windows) == 0 {
 		return
 	}
-	c.checkPausedDeliveries(windows)
-	c.countPauseScenes(windows)
-}
-
-// checkControls checks the answers of the PAUSEs and the RESUMEs recs of the
-// target target, in the order of their records, and reports each answer
-// that breaks the rules of the comment of the checks of the pauses as a
-// violation of inv. It returns the windows of the target, the spans in
-// which it has a known state, and the number of the answers with changed
-// false that the rules expect.
-func (c *TxChecker) checkControls(inv, target string, recs []history.ConsumeRecord) (windows []*pauseWindow, spans []settledSpan, unchanged uint64) {
-	known, paused := true, false
-	var open *pauseWindow
-	first := settledSpan{to: math.MaxInt}
-	for _, rc := range recs {
-		first.to = min(first.to, rc.Control.Invoked)
-	}
-	spans = []settledSpan{first}
-	for k, rc := range recs {
-		r := rc.Control
-		overlaps := false
-		for j, o := range recs {
-			overlaps = overlaps || j != k && o.Control.Before < rc.Index && o.Index > r.Before
-		}
-		pause := r.Action == workload.ActionPause
-		switch r.Outcome {
-		case history.OK:
-			if r.Count != 0 {
-				c.add(inv, "record %d of the Consumers is %s %s %s, which succeeded with the count %d, and a statement that changes a state has the count 0", rc.Index, r.Action, r.Kind, target, r.Count)
-			}
-			if known && !overlaps {
-				if want := paused != pause; r.Changed != want {
-					c.add(inv, "record %d of the Consumers is %s %s %s, which succeeded with changed %t, and the target was %s before it", rc.Index, r.Action, r.Kind, target, r.Changed, describePause(paused))
-				} else if !r.Changed {
-					unchanged++
-				}
-			}
-			known, paused = !overlaps, pause
-		case history.Fail:
-		case history.Unknown:
-			known = false
-		}
-		switch {
-		case pause && r.Outcome == history.OK && open == nil:
-			w := &pauseWindow{target: target, life: rc.Life, from: rc.Index, fromAt: rc.At, to: math.MaxInt, toAt: math.MaxInt}
-			for _, o := range recs[k+1:] {
-				if o.Control.Action == workload.ActionResume && o.Control.Outcome != history.Fail {
-					w.to, w.toAt = min(w.to, o.Control.Before), min(w.toAt, o.Control.Invoked)
-				}
-			}
-			if w.to > w.from {
-				open = w
-				windows = append(windows, w)
-			}
-		case !pause && r.Outcome != history.Fail:
-			open = nil
-		}
-		if known {
-			s := settledSpan{from: rc.At, to: math.MaxInt, paused: paused}
-			if k+1 < len(recs) {
-				s.to = recs[k+1].Control.Invoked
-			}
-			if paused {
-				s.window = open
-			}
-			spans = append(spans, s)
-		}
-	}
-	return windows, spans, unchanged
-}
-
-// describePause returns the state of a target that paused says.
-func describePause(paused bool) string {
-	if paused {
-		return StatePaused
-	}
-	return stateActive
+	cc.checkPausedDeliveries(env, windows)
+	cc.countPauseScenes(env, windows)
 }
 
 // checkPauseStats checks each read of the state of a target that succeeded
 // against the spans in which the target has a known state.
-func (c *TxChecker) checkPauseStats(spans map[string][]settledSpan) {
-	for i, op := range c.ops {
-		if op.Request == nil || op.Outcome != history.OK || len(c.statements[i]) != 1 || op.Response == nil || len(op.Response.Results) != 1 {
+func (cc *Checker) checkPauseStats(env Env, spans map[string][]checkcore.SettledSpan) {
+	for i, op := range env.History.Ops {
+		if op.Request == nil || op.Outcome != history.OK || len(env.History.Statements[i]) != 1 || op.Response == nil || len(op.Response.Results) != 1 {
 			continue
 		}
-		target, ok := pauseStatsTarget(c.statements[i][0])
+		target, ok := pauseStatsTarget(env.History.Statements[i][0])
 		if !ok {
 			continue
 		}
@@ -215,58 +107,31 @@ func (c *TxChecker) checkPauseStats(spans map[string][]settledSpan) {
 		}
 		ss := spans[target]
 		if ss == nil {
-			ss = []settledSpan{{from: 0, to: math.MaxInt}}
+			ss = []checkcore.SettledSpan{{From: 0, To: math.MaxInt}}
 		}
-		k := slices.IndexFunc(ss, func(s settledSpan) bool { return op.Invoked >= s.from && op.Ended >= 0 && op.Ended < s.to })
+		k := slices.IndexFunc(ss, func(s checkcore.SettledSpan) bool { return op.Invoked >= s.From && op.Ended >= 0 && op.Ended < s.To })
 		if k < 0 {
 			continue
 		}
 		s := ss[k]
 		state, at := rows[0][0], rows[0][1]
 		switch {
-		case state.String == nil || *state.String != describePause(s.paused) || s.paused == at.Null:
-			c.add("EV-10", "operation %d read the state %s with paused_at %s of %s, which was %s from event %d of the history up to the next PAUSE or RESUME", op.ID, describeValue(state), describeValue(at), target, describePause(s.paused), s.from)
-		case s.window != nil && s.window.pausedAt == nil:
-			s.window.pausedAt, s.window.pausedAtReadFrom = &at, op.ID
-		case s.window != nil && !sameTimestamp(*s.window.pausedAt, at):
-			c.add("EV-10", "operation %d read paused_at %s of %s, and operation %d read %s in the same paused window, which a PAUSE of a paused target keeps", op.ID, describeValue(at), target, s.window.pausedAtReadFrom, describeValue(*s.window.pausedAt))
+		case state.String == nil || *state.String != checkcore.DescribePause(s.Paused) || s.Paused == at.Null:
+			env.Findings.AddViolation("EV-10", "operation %d read the state %s with paused_at %s of %s, which was %s from event %d of the history up to the next PAUSE or RESUME", op.ID, checkcore.DescribeValue(state), checkcore.DescribeValue(at), target, checkcore.DescribePause(s.Paused), s.From)
+		case s.Window != nil && s.Window.PausedAt == nil:
+			s.Window.PausedAt, s.Window.PausedAtReadFrom = &at, op.ID
+		case s.Window != nil && !checkcore.SameTimestamp(*s.Window.PausedAt, at):
+			env.Findings.AddViolation("EV-10", "operation %d read paused_at %s of %s, and operation %d read %s in the same paused window, which a PAUSE of a paused target keeps", op.ID, checkcore.DescribeValue(at), target, s.Window.PausedAtReadFrom, checkcore.DescribeValue(*s.Window.PausedAt))
 		}
-		if s.paused && s.window != nil && op.Request.Life > s.window.life {
-			c.consumers.scenes[ScenePausedAcrossRestart]++
+		if s.Paused && s.Window != nil && op.Request.Life > s.Window.Life {
+			cc.scenes[ScenePausedAcrossRestart]++
 		}
 	}
-}
-
-// describeValue returns the text of a value of a read of a state.
-func describeValue(v history.Value) string {
-	switch {
-	case v.Null:
-		return "NULL"
-	case v.String != nil:
-		return *v.String
-	case v.Timestamp != nil:
-		return *v.Timestamp
-	}
-	return history.RowText([]history.Value{v})
-}
-
-// sameTimestamp reports whether a and b are the same time, which the
-// entry points of a server can write in other forms.
-func sameTimestamp(a, b history.Value) bool {
-	if a.Timestamp == nil || b.Timestamp == nil {
-		return a.Null == b.Null && a.Timestamp == nil && b.Timestamp == nil
-	}
-	ta, errA := time.Parse(time.RFC3339Nano, *a.Timestamp)
-	tb, errB := time.Parse(time.RFC3339Nano, *b.Timestamp)
-	if errA != nil || errB != nil {
-		return *a.Timestamp == *b.Timestamp
-	}
-	return ta.Equal(tb)
 }
 
 // checkPausedDeliveries checks the deliveries of the record of the
 // Consumers against the windows.
-func (c *TxChecker) checkPausedDeliveries(windows []*pauseWindow) {
+func (cc *Checker) checkPausedDeliveries(env Env, windows []*checkcore.PauseWindow) {
 	deliveries := map[pauseGroup][]history.ConsumeRecord{}
 	streams := map[pauseGroup]map[pauseStream]bool{}
 	ended := map[pauseStream]int{}
@@ -276,7 +141,7 @@ func (c *TxChecker) checkPausedDeliveries(windows []*pauseWindow) {
 		}
 		streams[g][s] = true
 	}
-	for _, rc := range c.consumes {
+	for _, rc := range env.Consumes {
 		g := pauseGroup{life: rc.Life, target: rc.Consumer, oneTenant: rc.OneTenant}
 		s := pauseStream{life: rc.Life, worker: rc.Worker, conn: rc.Conn}
 		switch {
@@ -295,39 +160,39 @@ func (c *TxChecker) checkPausedDeliveries(windows []*pauseWindow) {
 	})
 	for _, w := range windows {
 		for _, g := range groups {
-			if g.target != w.target || g.life < w.life {
+			if g.target != w.Target || g.life < w.Life {
 				continue
 			}
 			credits := 0
-			if g.life == w.life {
+			if g.life == w.Life {
 				for s := range streams[g] {
-					if e, ok := ended[pauseStream{life: s.life, worker: s.worker, conn: s.conn - 1}]; s.conn == 0 || !ok || e < w.from {
+					if e, ok := ended[pauseStream{life: s.life, worker: s.worker, conn: s.conn - 1}]; s.conn == 0 || !ok || e < w.From {
 						credits += workload.ConsumerWindow
 					}
 				}
 				for _, d := range deliveries[g] {
-					if d.Index < w.from {
+					if d.Index < w.From {
 						credits++
 					}
 				}
 			}
 			n := 0
 			for _, d := range deliveries[g] {
-				if d.Index >= w.to {
+				if d.Index >= w.To {
 					break
 				}
 				if n++; n > credits {
-					c.add("EV-10", "record %d of the Consumers is a delivery of the event %s to %s before the RESUME at record %d, which is delivery %d of the streams of Consume %s of the life %d, and these streams sent at most %d credits before the PAUSE answered at record %d", d.Index, d.Delivery.Tag, w.target, w.to, n, describeGroupStreams(g), g.life, credits, w.from)
+					env.Findings.AddViolation("EV-10", "record %d of the Consumers is a delivery of the event %s to %s before the RESUME at record %d, which is delivery %d of the streams of Consume %s of the life %d, and these streams sent at most %d credits before the PAUSE answered at record %d", d.Index, d.Delivery.Tag, w.Target, w.To, n, describeGroupStreams(g), g.life, credits, w.From)
 					break
 				}
 			}
 		}
-		for _, rc := range c.consumes {
-			if rc.Kind != history.ConsumeDelivery || rc.Delivery == nil || rc.Consumer != w.target || !w.holds(rc.Index) {
+		for _, rc := range env.Consumes {
+			if rc.Kind != history.ConsumeDelivery || rc.Delivery == nil || rc.Consumer != w.Target || !w.Holds(rc.Index) {
 				continue
 			}
-			if start, _, ok := c.emitterOf(rc.Delivery.Receipt); ok && start >= w.fromAt {
-				c.add("EV-10", "record %d of the Consumers is a delivery of the event %s to %s before the RESUME at record %d, and every send of the batch of the event started after the PAUSE answered at record %d", rc.Index, rc.Delivery.Tag, w.target, w.to, w.from)
+			if start, _, ok := cc.emitterOf(env, rc.Delivery.Receipt); ok && start >= w.FromAt {
+				env.Findings.AddViolation("EV-10", "record %d of the Consumers is a delivery of the event %s to %s before the RESUME at record %d, and every send of the batch of the event started after the PAUSE answered at record %d", rc.Index, rc.Delivery.Tag, w.Target, w.To, w.From)
 				break
 			}
 		}
@@ -345,59 +210,59 @@ func describeGroupStreams(g pauseGroup) string {
 // emitterOf returns the start of the earliest send and the end of the
 // batch whose committed entry appended the event of the delivery of
 // receipt, and false when the checks do not know that batch.
-func (c *TxChecker) emitterOf(receipt string) (start, end int, ok bool) {
+func (cc *Checker) emitterOf(env Env, receipt string) (start, end int, ok bool) {
 	r, err := streamkey.DecodeReceipt(receipt)
 	if err != nil {
 		return 0, 0, false
 	}
-	ce := c.streams.byID[r.EventID]
-	if ce == nil {
-		return 0, 0, false
-	}
-	i, ok := c.commitOp[ce.lsn]
+	ce, ok := env.Streams.EventByID(r.EventID)
 	if !ok {
 		return 0, 0, false
 	}
-	return c.started(i), c.ops[i].Ended, true
+	i, ok := env.History.CommitOp[ce.LSN]
+	if !ok {
+		return 0, 0, false
+	}
+	return env.Idem.Started(env.History.Ops, i), env.History.Ops[i].Ended, true
 }
 
 // countPauseScenes counts the scenes of the windows.
-func (c *TxChecker) countPauseScenes(windows []*pauseWindow) {
-	s := c.consumers.scenes
+func (cc *Checker) countPauseScenes(env Env, windows []*checkcore.PauseWindow) {
+	s := cc.scenes
 	for _, name := range []string{ScenePauseHeld, ScenePauseUnchanged, SceneSettleWhilePaused, SceneRedriveWhilePaused, SceneRedeliveredAfterPause, ScenePausedAcrossRestart} {
 		s[name] += 0
 	}
 	type eventOf struct{ target, id string }
 	last := map[eventOf]history.ConsumeRecord{}
-	for _, rc := range c.consumes {
+	for _, rc := range env.Consumes {
 		switch {
 		case rc.Kind == history.ConsumeDelivery && rc.Delivery != nil:
 			d, ev := rc.Delivery, eventOf{rc.Consumer, rc.Delivery.EventID}
 			for _, w := range windows {
-				if w.target != rc.Consumer || rc.Index < w.to {
+				if w.Target != rc.Consumer || rc.Index < w.To {
 					continue
 				}
-				if start, end, ok := c.emitterOf(d.Receipt); ok && d.DeliverCount == 1 && start >= w.fromAt && end >= 0 && end < w.toAt {
+				if start, end, ok := cc.emitterOf(env, d.Receipt); ok && d.DeliverCount == 1 && start >= w.FromAt && end >= 0 && end < w.ToAt {
 					s[ScenePauseHeld]++
 				}
-				if before, ok := last[ev]; ok && d.DeliverCount == before.Delivery.DeliverCount+1 && before.Index < w.from {
+				if before, ok := last[ev]; ok && d.DeliverCount == before.Delivery.DeliverCount+1 && before.Index < w.From {
 					s[SceneRedeliveredAfterPause]++
 				}
 			}
 			last[ev] = rc
 		case rc.Kind == history.ConsumeSettle && rc.Settle != nil && rc.Settle.Outcome == history.OK && !slices.ContainsFunc(rc.Settle.Reasons, func(r string) bool { return r != "" }):
-			if slices.ContainsFunc(windows, func(w *pauseWindow) bool {
-				return w.target == rc.Consumer && rc.Settle.Invoked >= w.fromAt && rc.Index < w.to
+			if slices.ContainsFunc(windows, func(w *checkcore.PauseWindow) bool {
+				return w.Target == rc.Consumer && rc.Settle.Invoked >= w.FromAt && rc.Index < w.To
 			}) {
 				s[SceneSettleWhilePaused]++
 			}
 		}
 	}
-	for i, op := range c.ops {
+	for i, op := range env.History.Ops {
 		if op.Request == nil || op.Outcome != history.OK || op.Response == nil {
 			continue
 		}
-		for j, stmt := range c.statements[i] {
+		for j, stmt := range env.History.Statements[i] {
 			rd, ok := stmt.(*syntax.Redrive)
 			if !ok || j >= len(op.Response.Results) || op.Response.Results[j].Count == 0 {
 				continue
@@ -407,8 +272,8 @@ func (c *TxChecker) countPauseScenes(windows []*pauseWindow) {
 				continue
 			}
 			target := col.Parts[0].Name
-			if slices.ContainsFunc(windows, func(w *pauseWindow) bool {
-				return w.target == target && op.Invoked >= w.fromAt && op.Ended < w.toAt
+			if slices.ContainsFunc(windows, func(w *checkcore.PauseWindow) bool {
+				return w.Target == target && op.Invoked >= w.FromAt && op.Ended < w.ToAt
 			}) {
 				s[SceneRedriveWhilePaused]++
 			}

@@ -9,6 +9,10 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/consumercheck"
+	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
+	"github.com/osmiadb/osmia/test/harness/check/schedulecheck"
+	"github.com/osmiadb/osmia/test/harness/check/streamcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -89,7 +93,7 @@ func TestRenamedStepsBindAtTheSnapshotAndUnparseInTheNamesOfTheState(t *testing.
 	c := &TxChecker{ops: []history.Op{{ID: 0, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{
 		{SQL: "UPDATE b SET c = 1 WHERE k = $p1", Params: []history.Value{history.Int64Value(2)}},
 		{SQL: "SELECT c FROM b WHERE k = 2"},
-	}}}}}, model: m, streams: newStreamChecker()}
+	}}}}}, model: m, streams: streamcheck.NewChecker()}
 	steps, stmts, ok, err := c.renamedSteps(0, 4)
 	if err != nil || !ok {
 		t.Fatalf("renamedSteps = %v, %v", ok, err)
@@ -723,25 +727,25 @@ func TestReadValuesFollowTheChangesOfTheEvents(t *testing.T) {
 	column(t, after, "s").Type = structOf(t, types.Field{Name: "bb", ID: 2, Type: sn}, types.Field{Name: "a", ID: 3, Type: n})
 	column(t, after, "p").Type = mustType(t, "DECIMAL(12, 2)")
 	addColumn(t, after, "c", "Nullable(INT64)", "3", types.Int64Value(3))
-	ce := &committedEvent{event: logentry.StreamEvent{EventID: [16]byte{1}}, lsn: 5}
+	ce := checkcore.StreamEventView{ID: [16]byte{1}, LSN: 5}
 	c := &TxChecker{model: newTxModel(), commitOp: map[logentry.LSN]int{}}
 	before.Stream.Schema.Columns[2].Type = structOf(t, types.Field{Name: "a", ID: 1, Type: types.Of(types.Int64)}, types.Field{Name: "b", ID: 2, Type: sn})
-	c.model.events.values[ce.event.EventID] = eventValues{cols: before.Schema().Columns, values: []history.Value{history.Int64Value(1), history.StringValue("w1"), history.StructValue(history.Int64Value(2), history.StringValue("b1")), history.DecimalValue("1.50")}}
+	c.model.events.values[ce.ID] = eventValues{cols: before.Schema().Columns, values: []history.Value{history.Int64Value(1), history.StringValue("w1"), history.StructValue(history.Int64Value(2), history.StringValue("b1")), history.DecimalValue("1.50")}}
 	tbl := sqlmodel.EventTable(evTestID, after.Schema())
 	res := history.StepResult{Columns: []history.Column{{Name: "_event_id"}, {Name: "k"}, {Name: "s"}, {Name: "p"}, {Name: "c"}}}
 	rc := readColumnsOf(res)
 	row := []history.Value{history.UUIDValue("x"), history.Int64Value(1), history.StructValue(history.StringValue("b1"), history.NullValue()), history.DecimalValue("1.50"), history.Int64Value(3)}
-	if d := c.readValuesDiff(tbl, rc, [][]history.Value{row}, []*committedEvent{ce}, true); d != "" {
+	if d := c.readValuesDiff(tbl, rc, [][]history.Value{row}, []checkcore.StreamEventView{ce}, true); d != "" {
 		t.Fatalf("readValuesDiff = %q on the projection of the event, want none", d)
 	}
-	c.countReadScenes(history.Op{Request: &history.Request{}}, tbl, rc, true, []*committedEvent{ce}, false)
+	c.countReadScenes(history.Op{Request: &history.Request{}}, tbl, rc, true, []checkcore.StreamEventView{ce}, false)
 	if c.Scenes()[SceneEventsOriginRead] != 1 || c.Scenes()[SceneEventsDroppedHidden] != 1 {
 		t.Fatalf("countReadScenes = %v, want a read of an event from before a column and of a dropped column", c.Scenes())
 	}
 	// A read of other columns than the added one, and not of every column,
 	// shows neither the value of ADD COLUMN nor the drop of a column.
 	c.findings = checkcore.Findings{}
-	c.countReadScenes(history.Op{Request: &history.Request{}}, tbl, readColumnsOf(history.StepResult{Columns: []history.Column{{Name: "_event_id"}, {Name: "k"}}}), false, []*committedEvent{ce}, false)
+	c.countReadScenes(history.Op{Request: &history.Request{}}, tbl, readColumnsOf(history.StepResult{Columns: []history.Column{{Name: "_event_id"}, {Name: "k"}}}), false, []checkcore.StreamEventView{ce}, false)
 	if len(c.Scenes()) != 0 {
 		t.Fatalf("countReadScenes = %v on a read of the column k, want no scene", c.Scenes())
 	}
@@ -762,9 +766,25 @@ func TestReadValuesFollowTheChangesOfTheEvents(t *testing.T) {
 		},
 	} {
 		r, cols := edit(slices.Clone(row))
-		if d := c.readValuesDiff(tbl, cols, [][]history.Value{r}, []*committedEvent{ce}, true); !strings.Contains(d, name) {
+		if d := c.readValuesDiff(tbl, cols, [][]history.Value{r}, []checkcore.StreamEventView{ce}, true); !strings.Contains(d, name) {
 			t.Errorf("readValuesDiff = %q with the edit of %s, want a difference that says it", d, name)
 		}
+	}
+}
+
+type heldBytesView struct {
+	checkcore.StreamView
+	all, tenant uint64
+}
+
+func (v heldBytesView) HeldBytes(_ logentry.StreamID, _ ids.ShardID, scope checkcore.HeldScope) (uint64, bool) {
+	switch scope.(type) {
+	case checkcore.AllHeld:
+		return v.all, true
+	case checkcore.TenantHeld:
+		return v.tenant, true
+	default:
+		return 0, false
 	}
 }
 
@@ -774,7 +794,7 @@ func TestReadValuesFollowTheChangesOfTheEvents(t *testing.T) {
 // definition before the entry.
 func TestEventLimitsHoldAtTheAppends(t *testing.T) {
 	d := eventsDefOf(t, evTestID, "CREATE STREAM alt_ev_cap (k INT64) WITH (max_size = '1 MiB', max_size_per_tenant = '1 MiB')")
-	ce := &committedEvent{event: logentry.StreamEvent{HasTenant: true, Tenant: "a"}, stream: logentry.StreamID(evTestID), shard: "s"}
+	ce := checkcore.StreamEventView{Tenant: opt.Some("a"), Stream: logentry.StreamID(evTestID), Shard: "s"}
 	for _, tc := range []struct {
 		name          string
 		all, ofTenant uint64
@@ -785,11 +805,9 @@ func TestEventLimitsHoldAtTheAppends(t *testing.T) {
 		{name: "over max_size_per_tenant", all: 1, ofTenant: 1<<20 + 1, want: "max_size_per_tenant"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := &TxChecker{model: newTxModel(), streams: newStreamChecker()}
+			c := &TxChecker{model: newTxModel(), streams: streamcheck.NewChecker(), consumers: consumercheck.NewChecker(), fences: fencecheck.NewChecker(), schedules: schedulecheck.NewChecker()}
 			c.model.events.hist.Seed("alt_ev_cap", 1, d)
-			scopes := scopesOf(ce)
-			c.streams.bytes[scopes[0]], c.streams.bytes[scopes[1]] = tc.all, tc.ofTenant
-			c.checkEventLimits(3, []*committedEvent{ce})
+			c.checkEventLimits(heldBytesView{StreamView: &c.streams, all: tc.all, tenant: tc.ofTenant}, 3, slices.Values([]checkcore.StreamEventView{ce}))
 			switch {
 			case tc.want == "" && len(c.Violations()) > 0:
 				t.Fatalf("checkEventLimits reported %v, want none", c.Violations())
@@ -832,8 +850,13 @@ func TestAnEmitThatNamesAMissingNameDoesNotRunOnTheState(t *testing.T) {
 	for id, name := range map[catalog.ObjectID]string{21: "alt_ev_a", 22: "alt_ev_b"} {
 		m.events.hist.Seed(name, 1, sqlmodel.EventDef{Stream: &catalog.Stream{ID: id, Schema: schema}})
 	}
-	c := &TxChecker{model: m, streams: newStreamChecker()}
-	c.streams.tables["ev_a"] = sqlmodel.EventTable(20, schema)
+	c := &TxChecker{model: m, streams: streamcheck.NewChecker(), consumers: consumercheck.NewChecker(), fences: fencecheck.NewChecker(), schedules: schedulecheck.NewChecker()}
+	if err := c.streams.Apply(c.streamEnv(), 0, -1, streamcheck.ApplyChanges{
+		StreamNames: map[string]catalog.ObjectID{"ev_a": 20},
+		Streams:     map[catalog.ObjectID]*catalog.Stream{20: {ID: 20, Schema: schema}},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	for _, f := range []struct {
 		sql     string
 		missing bool

@@ -14,7 +14,12 @@ import (
 	"unicode/utf8"
 
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/consumercheck"
+	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
+	"github.com/osmiadb/osmia/test/harness/check/outboxcheck"
+	"github.com/osmiadb/osmia/test/harness/check/schedulecheck"
 	"github.com/osmiadb/osmia/test/harness/check/sharedcheck"
+	"github.com/osmiadb/osmia/test/harness/check/streamcheck"
 	"github.com/osmiadb/osmia/test/harness/check/tablecheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
@@ -118,7 +123,7 @@ func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf ma
 		numberState: tablecheck.NewNumberState(),
 		rowIDs:      tablecheck.NewRowIDState(),
 		matchedLSN:  map[int]logentry.LSN{},
-		multiShard:  shardOf != nil, shardOf: shardOf, streams: newStreamChecker(), consumers: newConsumerChecker(), fences: newFenceChecker(), schedules: newScheduleChecker(), consumes: consumes,
+		multiShard:  shardOf != nil, shardOf: shardOf, streams: streamcheck.NewChecker(), consumers: consumercheck.NewChecker(), fences: fencecheck.NewChecker(), schedules: schedulecheck.NewChecker(), consumes: consumes,
 		boundSteps: map[logentry.LSN][]history.Step{}, nowOrigins: map[logentry.LSN][]history.Value{},
 		shared:            sharedcheck.NewTracker(),
 		matchedSharedSnap: map[int]sharedSnap{},
@@ -132,7 +137,7 @@ func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf ma
 	}
 	c.readSettlements(consumes)
 	if c.usesOutbox() {
-		c.outbox = newOutboxChecker(nil, 0)
+		c.outbox = outboxcheck.NewChecker(nil, 0)
 	}
 	// Pass 1: the markers of the commits, and the send of each key that made
 	// each commit, from the history and the commits alone.
@@ -264,21 +269,21 @@ type TxChecker struct {
 	findings   checkcore.Findings
 	multiShard bool
 	shardOf    map[logentry.LSN]ids.ShardID
-	// streams holds what the checks of the Streams read (streamcheck.go),
+	// streams holds what the checks of the Streams read (streamcheck),
 	// and consumers what the checks of the Consumers read, with the record
-	// of the Consumers consumes (consumercheck.go).
-	streams   *streamChecker
-	consumers *consumerChecker
+	// of the Consumers consumes (consumercheck).
+	streams   streamcheck.Checker
+	consumers consumercheck.Checker
 	consumes  []history.ConsumeRecord
 	// fences holds what the checks of the fences of the tenants read
-	// (fencecheck.go).
-	fences *fenceChecker
+	// (fencecheck).
+	fences fencecheck.Checker
 	// schedules holds what the checks of the Schedules read
-	// (schedulecheck.go).
-	schedules *scheduleChecker
+	// (schedulecheck).
+	schedules schedulecheck.Checker
 	// outbox holds the checks of the outbox, or nil for a run whose history
 	// holds no request of the outbox (usesOutbox).
-	outbox *outboxChecker
+	outbox *outboxcheck.Checker
 	// boundSteps holds the statements, with the names before the renames
 	// after its start put in place, of each commit of a transaction that
 	// ran across RENAME TO or RENAME COLUMN, and nowOrigins the values of
@@ -1348,7 +1353,7 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 			continue
 		}
 		if q, ok := createdQueues[name]; ok {
-			if err := sameQueue(q, ch.queues[id]); err != nil {
+			if err := streamcheck.SameQueue(q, ch.queues[id]); err != nil {
 				add("TX-2", "creates the Queue %s with another definition than its statement: %v", name, err)
 			}
 			continue
@@ -1358,7 +1363,7 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 			add("TX-2", "changes the name of the Stream %s, which no statement of the batch creates", name)
 			continue
 		}
-		if err := sameStream(s, ch.streams[id]); err != nil {
+		if err := streamcheck.SameStream(s, ch.streams[id]); err != nil {
 			add("TX-2", "creates the Stream %s with another definition than its statement: %v", name, err)
 		}
 	}
@@ -2074,7 +2079,7 @@ type entryChanges struct {
 	cstate        []logentry.Mutation
 	// fences are the writes and the deletes of the keys of the fences of
 	// the tenants, in the order of the entry (fencecheck.go).
-	fences []fenceWrite
+	fences []checkcore.FenceWrite
 	// schedules holds the definitions of the Schedules that the entry
 	// writes, scheduleNames the Schedule of each name of the namespace
 	// public that it writes, and schedState the writes and the deletes of
@@ -2087,30 +2092,6 @@ type entryChanges struct {
 	// EMIT ASYNC INTO and of the state of the operational controls, and the
 	// ranges of the keys of those events, in the order of the entry.
 	outbox []logentry.Mutation
-}
-
-// outboxKinds are the kinds of the keys of the events of EMIT ASYNC INTO:
-// the outbox of a sender, its payloads, and the records of the stored
-// events of a receiver.
-var outboxKinds = []keys.Kind{keys.OutboxMeta, keys.OutboxPayload, keys.InboxDedup, keys.RetiredDedup}
-
-// isOutboxKey reports whether key is a key of the events of EMIT ASYNC
-// INTO, or the key of the state of the operational controls, which PAUSE
-// OUTBOX and RESUME OUTBOX write.
-func isOutboxKey(key []byte) bool {
-	k, ok := keys.KindOf(key)
-	return ok && (slices.Contains(outboxKinds, k) || k == keys.ControlState)
-}
-
-// isOutboxRange reports whether the range r deletes keys of the events of
-// EMIT ASYNC INTO.
-func isOutboxRange(r logentry.TableDeleteRange) bool {
-	for _, k := range outboxKinds {
-		if bytes.Compare(r.Lower, k.End()) < 0 && bytes.Compare(k.Tag(), r.Upper) < 0 {
-			return true
-		}
-	}
-	return false
 }
 
 // decode returns the changes of the entry e on the state of m.
@@ -2198,25 +2179,25 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 				ch.counters[string(eff.Key)] = eff.Value
 			case bytes.HasPrefix(eff.Key, keys.RowIdCounter.Tag()):
 				ch.rowIDCounters[string(eff.Key)] = eff.Value
-			case isStreamKey(eff.Key):
+			case streamcheck.IsStreamKey(eff.Key):
 				ch.events = append(ch.events, eff)
-			case isConsumerKey(eff.Key):
+			case consumercheck.IsConsumerKey(eff.Key):
 				ch.cstate = append(ch.cstate, eff)
 			case bytes.HasPrefix(eff.Key, keys.ScheduleState.Tag()):
 				ch.schedState = append(ch.schedState, eff)
 			case bytes.HasPrefix(eff.Key, keys.TenantFence.Tag()):
-				ch.fences = append(ch.fences, fenceWrite{key: string(eff.Key), value: eff.Value})
-			case isOutboxKey(eff.Key):
+				ch.fences = append(ch.fences, checkcore.FenceWrite{Key: string(eff.Key), Value: eff.Value})
+			case outboxcheck.IsOutboxKey(eff.Key):
 				ch.outbox = append(ch.outbox, eff)
 			default:
 				ch.other = append(ch.other, eff.Key)
 			}
 		case logentry.TableDelete:
 			switch {
-			case isStreamKey(eff.Key):
+			case streamcheck.IsStreamKey(eff.Key):
 				ch.events = append(ch.events, eff)
 				continue
-			case isConsumerKey(eff.Key):
+			case consumercheck.IsConsumerKey(eff.Key):
 				ch.cstate = append(ch.cstate, eff)
 				continue
 			case bytes.HasPrefix(eff.Key, keys.ScheduleState.Tag()):
@@ -2226,9 +2207,9 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 				ch.recordDeletes = append(ch.recordDeletes, eff.Key)
 				continue
 			case bytes.HasPrefix(eff.Key, keys.TenantFence.Tag()):
-				ch.fences = append(ch.fences, fenceWrite{key: string(eff.Key), deleted: true})
+				ch.fences = append(ch.fences, checkcore.FenceWrite{Key: string(eff.Key), Deleted: true})
 				continue
-			case isOutboxKey(eff.Key):
+			case outboxcheck.IsOutboxKey(eff.Key):
 				ch.outbox = append(ch.outbox, eff)
 				continue
 			case isEntryKey(eff.Key), bytes.HasPrefix(eff.Key, keys.RowIdMap.Tag()):
@@ -2236,20 +2217,20 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 				delete(ch.entryValues, string(eff.Key))
 				continue
 			}
-			if id, ok := droppedObject(eff.Key); ok {
+			if id, ok := streamcheck.DroppedObject(eff.Key); ok {
 				ch.droppedObjects = append(ch.droppedObjects, id)
 			}
 			ch.deletes = append(ch.deletes, eff.Key)
 		case logentry.TableDeleteRange:
-			if isStreamRange(eff) {
+			if streamcheck.IsStreamRange(eff) {
 				ch.events = append(ch.events, eff)
 				continue
 			}
-			if isConsumerRange(eff) {
+			if consumercheck.IsConsumerRange(eff) {
 				ch.cstate = append(ch.cstate, eff)
 				continue
 			}
-			if isOutboxRange(eff) {
+			if outboxcheck.IsOutboxRange(eff) {
 				ch.outbox = append(ch.outbox, eff)
 				continue
 			}

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
@@ -64,6 +65,75 @@ func TickTag(id string) string { return "<the tick " + id + ">" }
 func IsCronTick(tick opt.Val[logentry.TickTrigger]) bool {
 	trigger, ok := tick.Get()
 	return ok && trigger == logentry.TickCron
+}
+
+// EventText returns the type and the payload of the event e of the load,
+// which the bytes of its columns hold, or a description of bytes that are
+// not such columns in place of each.
+func EventText(e logentry.StreamEvent) (typ, payload string) {
+	typ, payload, err := workload.EventColumns(e.Payload)
+	if err != nil {
+		bad := fmt.Sprintf("<columns of %d bytes that do not decode: %v>", len(e.Payload), err)
+		return bad, bad
+	}
+	return typ, payload
+}
+
+// PayloadTag returns the tag at the start of a payload of the load, or a
+// description of a payload without one.
+func PayloadTag(p []byte) string {
+	if i := bytes.IndexByte(p, ';'); i > 0 && i < 32 {
+		return string(p[:i])
+	}
+	return fmt.Sprintf("<a payload of %d bytes without a tag>", len(p))
+}
+
+// EventSize returns the size of the event e that the limits of a Stream
+// count: the bytes of its columns, and of the name and the value of each of
+// its headers, and at least 64 bytes.
+func EventSize(e logentry.StreamEvent) uint64 {
+	n := uint64(len(e.Payload))
+	for _, h := range e.Headers {
+		n += uint64(len(h.Name) + len(h.Value))
+	}
+	return max(n, 64)
+}
+
+// GroupRef returns the tenant ref of the tenant tn of the keys, or "" for
+// no tenant.
+func GroupRef(tn keyspace.Tenant) string {
+	id, has := tn.ID()
+	if !has {
+		return ""
+	}
+	return sqlmodel.TenantRef(uint64(tn.TypeID()), id)
+}
+
+// TickTrigger returns the value of _trigger of a tick with the trigger t.
+func TickTrigger(t logentry.TickTrigger) string {
+	switch t {
+	case logentry.TickCron:
+		return "cron"
+	case logentry.TickManual:
+		return "manual"
+	}
+	return fmt.Sprintf("<the trigger %d>", t)
+}
+
+// MicrosText returns the text of a time in microseconds since the Unix
+// epoch.
+func MicrosText(us int64) string { return time.UnixMicro(us).UTC().Format(time.RFC3339Nano) }
+
+// FormatCandidateLSNs renders candidate commit LSNs for diagnostic messages.
+func FormatCandidateLSNs(lsns []logentry.LSN) string {
+	var b strings.Builder
+	for k, lsn := range lsns {
+		if k > 0 {
+			b.WriteString(", ")
+		}
+		fmt.Fprintf(&b, "%d", lsn)
+	}
+	return b.String()
 }
 
 // StreamRead returns the name of the Stream that the statement s reads, and

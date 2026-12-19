@@ -102,6 +102,7 @@ type EventSchemaView interface {
 	EventsCatalog(tables *sqlmodel.Catalog, at logentry.LSN) (*sqlmodel.Catalog, error)
 	StreamTable(name string) (catalog.Table, bool)
 	StreamID(name string) (logentry.StreamID, bool)
+	StreamIDsOf(name string) iter.Seq[logentry.StreamID]
 	StreamName(id logentry.StreamID) (string, bool)
 	QueueDef(id catalog.ObjectID) (catalog.Queue, bool)
 	ConsumerDef(id ids.ObjectID) (catalog.Consumer, bool)
@@ -111,17 +112,64 @@ type EventSchemaView interface {
 
 // StreamEventView is a read-only snapshot of a committed event.
 type StreamEventView struct {
-	ID        [16]byte
-	Stream    logentry.StreamID
-	LSN       logentry.LSN
-	Seq       uint64
-	EmittedAt int64
-	VisibleAt int64
-	Tenant    opt.Val[string]
-	RemovedAt opt.Val[logentry.LSN]
-	HeldAt    opt.Val[logentry.LSN]
-	SchedAt   opt.Val[logentry.LSN]
-	Tick      opt.Val[logentry.TickTrigger]
+	ID          [16]byte
+	Stream      logentry.StreamID
+	Shard       ids.ShardID
+	LSN         logentry.LSN
+	Seq         uint64
+	EmittedAt   int64
+	VisibleAt   int64
+	ScheduledAt int64
+	Size        uint64
+	Tenant      opt.Val[string]
+	OrderingKey opt.Val[string]
+	RemovedAt   opt.Val[logentry.LSN]
+	HeldAt      opt.Val[logentry.LSN]
+	SchedAt     opt.Val[logentry.LSN]
+	UnschedAt   opt.Val[logentry.LSN]
+	CanceledAt  opt.Val[logentry.LSN]
+	DLQOf       opt.Val[string]
+	Tick        opt.Val[logentry.TickTrigger]
+}
+
+// HeldThrough reports whether the Stream index held e at every LSN in [lo, hi].
+func (e StreamEventView) HeldThrough(lo, hi logentry.LSN) bool {
+	held, ok := e.HeldAt.Get()
+	if !ok || held > lo {
+		return false
+	}
+	rem, hasRem := e.RemovedAt.Get()
+	return !hasRem || hi < rem
+}
+
+// HeldIn reports whether the Stream index held e at some LSN in [lo, hi].
+func (e StreamEventView) HeldIn(lo, hi logentry.LSN) bool {
+	held, ok := e.HeldAt.Get()
+	if !ok || held > hi {
+		return false
+	}
+	rem, hasRem := e.RemovedAt.Get()
+	return !hasRem || lo < rem
+}
+
+// ScheduledThrough reports whether the scheduled index held e at every LSN in [lo, hi].
+func (e StreamEventView) ScheduledThrough(lo, hi logentry.LSN) bool {
+	sched, ok := e.SchedAt.Get()
+	if !ok || sched > lo {
+		return false
+	}
+	unsched, hasUnsched := e.UnschedAt.Get()
+	return !hasUnsched || hi < unsched
+}
+
+// ScheduledIn reports whether the scheduled index held e at some LSN in [lo, hi].
+func (e StreamEventView) ScheduledIn(lo, hi logentry.LSN) bool {
+	sched, ok := e.SchedAt.Get()
+	if !ok || sched > hi {
+		return false
+	}
+	unsched, hasUnsched := e.UnschedAt.Get()
+	return !hasUnsched || lo < unsched
 }
 
 // HeldScope selects which held events on a Stream and shard HeldBytes counts:
@@ -149,10 +197,20 @@ func (TenantHeld) heldScope()   {}
 // state.
 type StreamView interface {
 	EventByID(id [16]byte) (StreamEventView, bool)
-	EventIDs() [][16]byte
-	AppendedAt(lsn logentry.LSN) []StreamEventView
-	ScheduledOn(shard ids.ShardID) []StreamEventView
+	Events() iter.Seq[StreamEventView]
+	AppendedAt(lsn logentry.LSN) iter.Seq[StreamEventView]
+	ScheduledOn(shard ids.ShardID) iter.Seq[StreamEventView]
 	HeldBytes(stream logentry.StreamID, shard ids.ShardID, scope HeldScope) (uint64, bool)
+	EventTag(id [16]byte) (string, bool)
+	EventType(id [16]byte) (string, bool)
+	EventPayloadText(id [16]byte) (string, bool)
+}
+
+// FenceWrite is a committed write or delete of a tenant_fence key.
+type FenceWrite struct {
+	Key     string
+	Value   []byte
+	Deleted bool
 }
 
 // FenceView is a read-only live view of tenant fence state.
@@ -171,6 +229,8 @@ type ConsumerView interface {
 	HasOneTenant(name string) bool
 	AckedAt(consumer ids.ObjectID, id [16]byte) (logentry.LSN, bool)
 	DeadAt(consumer ids.ObjectID, id [16]byte) (logentry.LSN, bool)
+	UnsettledTick(sched catalog.ObjectID, id [16]byte) bool
+	UnsettledTicks(sched catalog.ObjectID) int
 }
 
 // TenantSharedSource returns a table Source serving SHARED tables from s0LSN

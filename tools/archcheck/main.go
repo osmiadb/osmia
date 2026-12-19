@@ -86,8 +86,25 @@
 // executor, the Adjudicator, the node, or the server that run a live server,
 // and not the harness that runs one (test/harness).
 //
+// archcheck also scans Go comments under cmd/, internal/, tools/, and test/
+// (skipping testdata directories) and rejects any line or block comment that
+// starts immediately with exhaustive:ignore, nolint, or archcheck (with no
+// space after the comment opener), as well as any line comment whose text
+// after trimming leading '/', ' ', and '\t' starts with nolint followed by the
+// end of the comment, ':', ' ', or '\t'.
+//
 // The tests of archcheck also report each rule that the repository does not
-// use, such as an entry of MayUse that no import of the code needs.
+// use, such as an entry of MayUse that no import of the code needs. They also
+// prove statically that no component or test-only helper permitted for
+// test/harness/check, test/harness/sqlmodel, or test/harness/workload equals
+// or transitively reaches a forbidden live-server component (or a sub-package
+// under it, other than passive sub-packages of queryprocessor) through MayUse,
+// or through a helper parent's MayTestUse.
+// They also check that the sorted, deduplicated union of external MayUse
+// entries across internal/node and internal/node/internal/...
+// (effectiveExternalMayUse) stays inside an explicit envelope, so neither
+// internal/node nor a private sub-package under it widens its external
+// dependencies silently.
 //
 // archcheck inspects both the release build and the osmiatest build:
 //
@@ -102,11 +119,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/parser"
+	"go/token"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 )
@@ -848,6 +869,11 @@ func run(w io.Writer) (int, error) {
 			}
 		}
 	}
+	directiveFindings, err := checkBannedDirectives(".", directiveRoots)
+	if err != nil {
+		return 0, err
+	}
+	findings = append(findings, directiveFindings...)
 	for _, f := range findings {
 		if _, err := fmt.Fprintln(w, f); err != nil {
 			return 0, err
@@ -1561,4 +1587,99 @@ func under(rel string, paths []string) bool {
 		}
 	}
 	return false
+}
+
+var (
+	directiveRoots       = []string{"cmd", "internal", "tools", "test"}
+	bannedDirectiveNames = []string{
+		"exhaustive:ignore",
+		"nolint",
+		"archcheck",
+	}
+)
+
+// isNolintLineDirective reports whether rest (the text after "//") starts with
+// optional '/', ' ', or '\t' followed by "nolint" and then end-of-comment, ':',
+// ' ', or '\t', mirroring golangci-lint's directive matching.
+func isNolintLineDirective(rest string) bool {
+	after, ok := strings.CutPrefix(strings.TrimLeft(rest, "/ \t"), "nolint")
+	if !ok {
+		return false
+	}
+	return after == "" || after[0] == ':' || after[0] == ' ' || after[0] == '\t'
+}
+
+// matchedBannedDirective returns the banned directive prefix when text is a
+// banned directive comment. Line comments match nolint after trimming leading
+// '/', ' ', and '\t' when followed by end-of-comment, ':', ' ', or '\t'.
+// Other line and block comments match only when the comment opener is
+// immediately followed by a name in bannedDirectiveNames.
+func matchedBannedDirective(text string) (string, bool) {
+	if rest, ok := strings.CutPrefix(text, "//"); ok {
+		if isNolintLineDirective(rest) {
+			// Split the marker so this file stays clean under directive greps.
+			return "/" + "/nolint", true
+		}
+		for _, name := range bannedDirectiveNames {
+			if strings.HasPrefix(rest, name) {
+				return "//" + name, true
+			}
+		}
+		return "", false
+	}
+	if rest, ok := strings.CutPrefix(text, "/*"); ok {
+		for _, name := range bannedDirectiveNames {
+			if strings.HasPrefix(rest, name) {
+				return "/*" + name, true
+			}
+		}
+	}
+	return "", false
+}
+
+// checkBannedDirectives scans every Go file under each directory in dirs
+// relative to rootDir, skipping testdata directories, and returns a finding
+// for each comment that matches matchedBannedDirective.
+func checkBannedDirectives(rootDir string, dirs []string) ([]string, error) {
+	var findings []string
+	fset := token.NewFileSet()
+	for _, dir := range dirs {
+		start := filepath.Join(rootDir, dir)
+		err := filepath.WalkDir(start, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				if d.Name() == "testdata" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !strings.HasSuffix(d.Name(), ".go") {
+				return nil
+			}
+			file, err := parser.ParseFile(fset, p, nil, parser.ParseComments)
+			if err != nil {
+				return err
+			}
+			rel, err := filepath.Rel(rootDir, p)
+			if err != nil {
+				return err
+			}
+			for _, cg := range file.Comments {
+				for _, c := range cg.List {
+					if directive, ok := matchedBannedDirective(c.Text); ok {
+						pos := fset.PositionFor(c.Slash, false)
+						findings = append(findings, fmt.Sprintf("%s:%d: forbidden directive %s", filepath.ToSlash(rel), pos.Line, directive))
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	slices.Sort(findings)
+	return findings, nil
 }

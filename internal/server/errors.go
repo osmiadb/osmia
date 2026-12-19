@@ -134,7 +134,7 @@ func stopOnPanic(ctx context.Context, d Deps, spec connect.Spec) {
 	if r == nil {
 		return
 	}
-	if r == http.ErrAbortHandler { //nolint:errorlint // net/http ends a request quietly only for this value, and not for an error that wraps it
+	if r == http.ErrAbortHandler { // net/http ends a request quietly only for this value, and not for an error that wraps it
 		panic(r)
 	}
 	_ = d.Halt.Stop(context.WithoutCancel(ctx), panicError(spec, r))

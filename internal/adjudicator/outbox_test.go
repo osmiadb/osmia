@@ -953,7 +953,7 @@ func TestOutboxEmitWritesNoMoreThanItsBound(t *testing.T) {
 // sender, and its limits reject the events that do not fit.
 func TestOutboxDeliveryToAQueue(t *testing.T) {
 	q := Consumer{
-		ID: outboxTarget, Stream: outboxTarget, Start: ConsumerStartLatest, IsQueue: true, Name: "app.q",
+		ID: outboxTarget, Stream: outboxTarget, Start: ConsumerStartLatest, IsQueue: true, Name: testQualifiedIdent("app", "q"),
 		Limits:      commitrequest.StreamLimits{MaxSizePerTenant: opt.Some[uint64](200), IsQueue: true},
 		MaxInflight: 4, MaxInflightPerTenant: 4, AckWaitMicros: ids.DurationMicros(time.Hour.Microseconds()), MaxDeliver: 5, MaxDefer: 3, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 8_000_000,
 	}

@@ -130,8 +130,6 @@ type opEmitAsync struct {
 	event       logentry.StreamEvent
 	def         catalog.Descriptor
 	src, dst    keyspace.Tenant
-	schema      string
-	object      string
 	schemaIdent dberr.Ident
 	objectIdent dberr.Ident
 }

@@ -1,6 +1,8 @@
 package types
 
 import (
+	"unicode/utf8"
+
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
@@ -44,8 +46,7 @@ func ParseOutputName(name string, quoted bool) (ValidName, error) {
 // objects: at most NameMaxBytes bytes of lowercase letters, digits, and _,
 // with a lowercase letter or _ first. The rule holds for a name in quotes
 // too, and the server does not read an uppercase letter as its lowercase
-// letter. The name of a field of a Struct follows the same rule. Errors
-// report length and byte offsets without echoing untrusted name bytes.
+// letter. The name of a field of a Struct follows the same rule.
 func CheckName(objectType dberr.ConstMsg, name string) error {
 	return checkName(dberr.Const(objectType), name, false)
 }
@@ -65,9 +66,15 @@ func CheckOutputName(name string, quoted bool) error {
 	return checkName(dberr.Sprintf("output column"), name, quoted)
 }
 
+// namePrefix is a valid UTF-8 prefix of at most NameMaxBytes bytes of a
+// rejected name, constructed only by checkName.
+type namePrefix struct{ s string }
+
+// IdentName returns the prefix of the rejected name for errors and logs.
+func (p namePrefix) IdentName() string { return p.s }
+
 // checkName checks name as CheckName does, and allows uppercase letters
-// when upper is true. It reports only byte lengths and offsets so untrusted
-// keys (such as QueryRequest.Params) never leak into error messages.
+// when upper is true.
 func checkName(objectType dberr.Msg, name string, upper bool) error {
 	first := dberr.Sprintf("lowercase letter")
 	if upper {
@@ -76,20 +83,25 @@ func checkName(objectType dberr.Msg, name string, upper bool) error {
 	if name == "" {
 		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the name of the %s is empty", objectType))
 	}
+	start := name[:min(len(name), NameMaxBytes)]
+	for !utf8.ValidString(start) {
+		start = start[:len(start)-1]
+	}
+	p := dberr.IdentOf(namePrefix{s: start})
 	if len(name) > NameMaxBytes {
-		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the name of the %s has %d bytes, more than the limit of %d bytes of a name", objectType, len(name), NameMaxBytes))
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the name of the %s that begins with %q has %d bytes, more than the limit of %d bytes of a name", objectType, p, len(name), NameMaxBytes))
 	}
 	for i := range len(name) {
 		switch c := name[i]; {
 		case 'a' <= c && c <= 'z', c == '_', '0' <= c && c <= '9' && i > 0, upper && 'A' <= c && c <= 'Z':
 		case '0' <= c && c <= '9':
-			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the name of the %s begins with a digit; a name begins with a %s or _", objectType, first))
+			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the name of the %s %q begins with a digit; a name begins with a %s or _", objectType, p, first))
 		case 'A' <= c && c <= 'Z':
-			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the name of the %s has an uppercase letter at byte offset %d; write the name in lowercase", objectType, i))
+			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the name of the %s %q has an uppercase letter; write the name in lowercase", objectType, p))
 		case upper:
-			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the name of the %s has a character at byte offset %d that is not a letter, a digit, or _", objectType, i))
+			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the name of the %s %q has a character that is not a letter, a digit, or _", objectType, p))
 		default:
-			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the name of the %s has a character at byte offset %d that is not a lowercase letter, a digit, or _", objectType, i))
+			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the name of the %s %q has a character that is not a lowercase letter, a digit, or _", objectType, p))
 		}
 	}
 	return nil

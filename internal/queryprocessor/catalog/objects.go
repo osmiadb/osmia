@@ -1,14 +1,3 @@
-// Package catalog holds the object definitions, keys, and references of the
-// schema catalog.
-//
-// # Names for errors and logs
-//
-// ObjectKind implements dberr.Named; IdentName returns only constant lowercase
-// object kind words, and ObjectTypeField maps only the Object constants to
-// MetadataObjectType fields without fallback strings or panics. Check, Column,
-// Link, PrimaryKey, and Unique implement dberr.Named; their Name fields hold
-// only catalog names validated at definition time or decoded from committed
-// descriptors.
 package catalog
 
 import (

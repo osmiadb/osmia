@@ -23,7 +23,7 @@ import (
 func testQueue(id uint64, lim commitrequest.StreamLimits) Consumer {
 	c := testConsumer(id, logentry.StreamID(id))
 	lim.IsQueue = true
-	c.IsQueue, c.Name, c.Limits = true, "public.jobs", lim
+	c.IsQueue, c.Name, c.Limits = true, testQualifiedIdent("public", "jobs"), lim
 	return c
 }
 

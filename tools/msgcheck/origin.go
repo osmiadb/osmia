@@ -45,6 +45,9 @@ import (
 //     with CheckName.
 //   - types.ValidName: constructed only by ParseName and ParseOutputName,
 //     whose use is restricted below to name-validating packages and tests.
+//   - types.namePrefix: unexported struct constructed only by checkName,
+//     holding at most NameMaxBytes bytes of valid UTF-8 from the start of a
+//     rejected name.
 //   - tenant.Key: unexported fields holding only validated tenant IDs
 //     (1..128 bytes of [a-zA-Z0-9._:-]); has no String method.
 //   - version.Version: unexported string field populated only by Current
@@ -76,6 +79,7 @@ var namedTypes = map[pkgType]string{
 	{moduleInternal + "queryprocessor/types", "Kind"}:             "",
 	{moduleInternal + "queryprocessor/types", "Type"}:             "kind",
 	{moduleInternal + "queryprocessor/types", "ValidName"}:        "s",
+	{moduleInternal + "queryprocessor/types", "namePrefix"}:       "s",
 	{moduleInternal + "queryprocessor/types/tenant", "Key"}:       "id",
 	{moduleInternal + "version", "Version"}:                       "s",
 }

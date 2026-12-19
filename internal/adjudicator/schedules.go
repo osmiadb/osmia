@@ -267,7 +267,7 @@ func (d *scheduleDecider) fire(op commitrequest.ScheduleFire) kvstage.Step[struc
 	}
 	for _, at := range times {
 		tick.EventID, tick.ScheduledAt = [16]byte(d.newID()), int64(at)
-		if _, ab, ok := d.str.emit(commitrequest.StreamEmit{Stream: def.Stream, Name: def.NameIdent, Limits: def.Limits, Event: tick}).Unwrap(); !ok {
+		if _, ab, ok := d.str.emit(commitrequest.StreamEmit{Stream: def.Stream, Name: def.Name, Limits: def.Limits, Event: tick}).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
 	}

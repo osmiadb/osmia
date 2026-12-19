@@ -580,7 +580,7 @@ func (n *Node) scheduleMetrics() ([]metrics.Schedule, error) {
 	now := n.o.Clock.Now()
 	out := make([]metrics.Schedule, 0, len(defs))
 	for _, d := range defs {
-		c, err := adjudicatorSchedule(d.Def, d.Namespace+"."+d.Name, d.NameIdent)
+		c, err := adjudicatorSchedule(d.Def, d.NameIdent)
 		if err != nil {
 			return nil, errors.Join(err, v.Close())
 		}

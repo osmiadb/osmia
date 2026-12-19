@@ -129,7 +129,7 @@ func buildConsumerSet(v *statemachine.View, global bool) (*consumerSet, error) {
 	}
 	for _, q := range queues {
 		id := q.Def.ID
-		set.consumers[id] = adjudicatorQueue(q.Def, q.Namespace+"."+q.Name, q.NameIdent)
+		set.consumers[id] = adjudicatorQueue(q.Def, q.NameIdent)
 		set.streams[id] = &setStream{consumers: []ids.ObjectID{id}, columns: q.Def.Schema.Columns}
 	}
 	set.ofTenantType = map[ids.TenantTypeID][]ids.ObjectID{}
@@ -147,7 +147,7 @@ func buildConsumerSet(v *statemachine.View, global bool) (*consumerSet, error) {
 	}
 	for _, d := range schedules {
 		id := d.Def.ID
-		c, err := adjudicatorSchedule(d.Def, d.Namespace+"."+d.Name, d.NameIdent)
+		c, err := adjudicatorSchedule(d.Def, d.NameIdent)
 		if err != nil {
 			return nil, err
 		}
@@ -164,7 +164,7 @@ func buildConsumerSet(v *statemachine.View, global bool) (*consumerSet, error) {
 // automatic firing: a global Queue of ticks with the ID of the Schedule,
 // whose Stream has no column. PAUSE SCHEDULE stops only the automatic
 // firing, so the deliveries of the ticks are never paused.
-func adjudicatorSchedule(d *catalog.Schedule, name string, nameIdent dberr.Ident) (adjudicator.Consumer, error) {
+func adjudicatorSchedule(d *catalog.Schedule, name dberr.Ident) (adjudicator.Consumer, error) {
 	rule, err := cron.Parse(d.Cron, d.TimeZone)
 	if err != nil {
 		return adjudicator.Consumer{}, fmt.Errorf("the schedule %d has the cron expression %q in the time zone %q: %w", d.ID, d.Cron, d.TimeZone, err)
@@ -174,7 +174,7 @@ func adjudicatorSchedule(d *catalog.Schedule, name string, nameIdent dberr.Ident
 		return adjudicator.Consumer{}, err
 	}
 	return withDelivery(adjudicator.Consumer{
-		ID: d.ID, Stream: d.ID, Start: adjudicator.ConsumerStartLatest, IsQueue: true, Name: name, NameIdent: nameIdent,
+		ID: d.ID, Stream: d.ID, Start: adjudicator.ConsumerStartLatest, IsQueue: true, Name: name,
 		Limits: adjudicatorLimits(d.Limits()),
 		Firing: adjudicator.ScheduleFiring{Cron: rule, Paused: d.Paused, AnchorMicros: anchor},
 	}, d.DeliveryPolicy, catalog.TenantDeliveryLimits{}), nil
@@ -206,9 +206,9 @@ func adjudicatorLimits(l catalog.Limits) commitrequest.StreamLimits {
 // name, as the Adjudicator decides its deliveries: the one Consumer of its
 // Stream, with the ID of the Queue, which takes every event of the Stream
 // and holds the size limits of the Queue.
-func adjudicatorQueue(q *catalog.Queue, name string, nameIdent dberr.Ident) adjudicator.Consumer {
+func adjudicatorQueue(q *catalog.Queue, name dberr.Ident) adjudicator.Consumer {
 	return withDelivery(adjudicator.Consumer{
-		ID: q.ID, Stream: q.ID, TenantType: q.Schema.TenantType, Start: adjudicator.ConsumerStartLatest, IsQueue: true, Name: name, NameIdent: nameIdent,
+		ID: q.ID, Stream: q.ID, TenantType: q.Schema.TenantType, Start: adjudicator.ConsumerStartLatest, IsQueue: true, Name: name,
 		Limits: adjudicatorLimits(q.Limits()),
 		Paused: q.Paused,
 	}, q.DeliveryPolicy, q.TenantDeliveryLimits)

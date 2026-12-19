@@ -42,13 +42,16 @@
 //
 // # Names for errors and logs
 //
-// Type, Kind, and ValidName implement dberr.Named. Type is immutable after
-// construction: Fields returns a clone of the field slice, StructOf checks
-// every field name with CheckName, and NominalOf checks NominalTarget.Schema
-// (when non-empty) and NominalTarget.Name with CheckName. Kind is a uint8
-// enum whose IdentName returns only constant type names. ValidName is
-// constructed only by ParseName and ParseOutputName, whose callers
-// tools/msgcheck restricts to name-validating packages and tests.
+// Type, Kind, ValidName, and namePrefix implement dberr.Named. Type is
+// immutable after construction: Fields returns a clone of the field slice,
+// StructOf checks every field name with CheckName, and NominalOf checks
+// NominalTarget.Schema (when non-empty) and NominalTarget.Name with CheckName.
+// Kind is a uint8 enum whose IdentName returns only constant type names.
+// ValidName is constructed only by ParseName and ParseOutputName, whose
+// callers tools/msgcheck restricts to name-validating packages and tests.
+// namePrefix is an unexported struct constructed only inside checkName,
+// holding at most NameMaxBytes bytes of valid UTF-8 from the start of a
+// rejected name.
 package types
 
 import (

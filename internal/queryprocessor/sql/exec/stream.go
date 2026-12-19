@@ -381,7 +381,7 @@ func (r *writeRun) emitAsync(p *plan.Emit, env *bind.Env) (Result, error) {
 				return nil, false, err
 			}
 		}
-		if _, err := r.tx.EmitAsync(s.ID, s.Kind, s.Name, s.Schema, s.Object, s.NameIdent, s.SchemaIdent, s.ObjectIdent, dst, e); err != nil {
+		if _, err := r.tx.EmitAsync(s.ID, s.Kind, s.Name, s.NameIdent, s.SchemaIdent, s.ObjectIdent, dst, e); err != nil {
 			return nil, false, err
 		}
 		return values, true, nil

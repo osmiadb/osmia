@@ -56,10 +56,9 @@ type Consumer struct {
 	// wait for its deliveries when they become visible, and leave the Queue
 	// when they are settled or move to its DLQ. Name is the name of the
 	// Queue with its namespace, and Limits its size limits.
-	IsQueue   bool
-	Name      string
-	NameIdent dberr.Ident
-	Limits    commitrequest.StreamLimits
+	IsQueue bool
+	Name    dberr.Ident
+	Limits  commitrequest.StreamLimits
 	// MaxInflightPerTenant is the most events in process of one tenant, and
 	// MaxInflight the most of the events with no tenant: the
 	// max_inflight_per_tenant of a Consumer of a Stream with TENANT KEY, and
@@ -1017,7 +1016,7 @@ func (r *consumerDecider) queueEnter(c *runConsumer, t *runCTenant, ev consumerk
 // bytes of events of the tenant t of the Queue c pass a size limit of the
 // Queue.
 func (r *consumerDecider) queueFits(c *runConsumer, t *runCTenant, size uint64) kvstage.Step[struct{}] {
-	return r.str.QueueFits(c.stream, t.tenant, c.def.NameIdent, c.def.Limits, size)
+	return r.str.QueueFits(c.stream, t.tenant, c.def.Name, c.def.Limits, size)
 }
 
 // lowestQueuedPos returns the lowest position of the events of tn in Queue

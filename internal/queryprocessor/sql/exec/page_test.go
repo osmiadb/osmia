@@ -179,7 +179,7 @@ func (m *pageTestTxn) Emit(catalog.ObjectID, catalog.ObjectKind, string, dberr.I
 func (m *pageTestTxn) Trigger(catalog.ObjectID, string, dberr.Ident, logentry.StreamEvent, bool, int) (txn.Emitted, error) {
 	return txn.Emitted{}, nil
 }
-func (m *pageTestTxn) EmitAsync(catalog.ObjectID, catalog.ObjectKind, string, string, string, dberr.Ident, dberr.Ident, dberr.Ident, keyspace.Tenant, logentry.StreamEvent) (txn.Emitted, error) {
+func (m *pageTestTxn) EmitAsync(catalog.ObjectID, catalog.ObjectKind, string, dberr.Ident, dberr.Ident, dberr.Ident, keyspace.Tenant, logentry.StreamEvent) (txn.Emitted, error) {
 	return txn.Emitted{}, nil
 }
 func (m *pageTestTxn) NameReceipt(streamkey.Receipt) error { return nil }

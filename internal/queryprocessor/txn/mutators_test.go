@@ -114,7 +114,7 @@ func TestEveryTxMutatorReturnsTxTooLargeImmediately(t *testing.T) {
 			return err
 		}},
 		{"EmitAsync", func(_ *testing.T, tx *Tx) error {
-			_, err := tx.EmitAsync(3, catalog.KindStream, "public.s", "public", "s", qualifiedIdent("public.s"), nameIdent("schema", "public"), nameIdent("object", "s"), kt, logentry.StreamEvent{Payload: []byte("p")})
+			_, err := tx.EmitAsync(3, catalog.KindStream, "public.s", qualifiedIdent("public.s"), nameIdent("schema", "public"), nameIdent("object", "s"), kt, logentry.StreamEvent{Payload: []byte("p")})
 			return err
 		}},
 		{"Cancel", func(_ *testing.T, tx *Tx) error { return tx.Cancel(receipt) }},

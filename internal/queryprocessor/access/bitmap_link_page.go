@@ -208,27 +208,17 @@ func ScanCrossLinkPage(tx Reader, acct *account.Statement, t Table, opts CrossLi
 
 	for _, phase := range phases {
 		var (
-			stopped        bool
-			curGroup       *valueGroup
-			occUpper       []byte
-			occLower       []byte
-			lastTouchedKey []byte
+			stopped  bool
+			curGroup *valueGroup
 		)
+		cs := NewClippedScan(tx, opts.OrderSource, phase.span, phase.reverse)
 
 		markGroupOCC := func(encVal []byte) error {
 			gSpan, err := tablekey.BitmapForwardValueEncodedSpan(targetTableID, spec.id, targetKT, encVal)
 			if err != nil {
 				return err
 			}
-			if !phase.reverse {
-				if occUpper == nil || bytes.Compare(gSpan.End, occUpper) > 0 {
-					occUpper = gSpan.End
-				}
-			} else {
-				if occLower == nil || bytes.Compare(gSpan.Start, occLower) < 0 {
-					occLower = gSpan.Start
-				}
-			}
+			cs.Widen(gSpan)
 			return nil
 		}
 
@@ -722,17 +712,15 @@ func ScanCrossLinkPage(tx Reader, acct *account.Statement, t Table, opts CrossLi
 				data:    bytes.Clone(val),
 			})
 			curGroup.groupBytes += int64(len(key) + len(val))
-			lastTouchedKey = bytes.Clone(key)
+			cs.Touch(key)
 			return nil
 		}
 
-		var scanErr error
-		if phase.reverse {
-			scanErr = tx.LookupRangeReverse(phase.span.Start, phase.span.End, visit)
-		} else {
-			scanErr = tx.LookupRange(phase.span.Start, phase.span.End, visit)
+		walkStopped, scanErr := cs.Walk(visit)
+		if walkStopped {
+			stopped = true
 		}
-		if scanErr != nil && !errors.Is(scanErr, errPageStop) {
+		if scanErr != nil {
 			if curGroup != nil {
 				curGroup.scope.Release()
 				curGroup = nil
@@ -755,50 +743,12 @@ func ScanCrossLinkPage(tx Reader, acct *account.Statement, t Table, opts CrossLi
 			curGroup = nil
 		}
 
-		if !stopped {
-			if err := tx.RecordReadRange(opts.OrderSource, phase.span.Start, phase.span.End); err != nil {
-				return BitmapPageResult{}, err
-			}
-			continue
+		if err := cs.Record(stopped); err != nil {
+			return BitmapPageResult{}, err
 		}
-
-		if !phase.reverse {
-			end := occUpper
-			if lastTouchedKey != nil {
-				after := keyAfter(lastTouchedKey)
-				if end == nil || bytes.Compare(after, end) > 0 {
-					end = after
-				}
-			}
-			if end != nil {
-				if phase.span.End != nil && bytes.Compare(end, phase.span.End) > 0 {
-					end = phase.span.End
-				}
-				if bytes.Compare(phase.span.Start, end) < 0 {
-					if err := tx.RecordReadRange(opts.OrderSource, phase.span.Start, end); err != nil {
-						return BitmapPageResult{}, err
-					}
-				}
-			}
-		} else {
-			start := occLower
-			if lastTouchedKey != nil {
-				if start == nil || bytes.Compare(lastTouchedKey, start) < 0 {
-					start = lastTouchedKey
-				}
-			}
-			if start != nil {
-				if bytes.Compare(start, phase.span.Start) < 0 {
-					start = phase.span.Start
-				}
-				if bytes.Compare(start, phase.span.End) < 0 {
-					if err := tx.RecordReadRange(opts.OrderSource, start, phase.span.End); err != nil {
-						return BitmapPageResult{}, err
-					}
-				}
-			}
+		if stopped {
+			break
 		}
-		break
 	}
 	return res, nil
 }

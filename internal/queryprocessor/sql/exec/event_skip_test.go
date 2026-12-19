@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -36,6 +37,9 @@ type stagedEvents struct {
 }
 
 func (*stagedEvents) Columnar() (txn.Columnar, bool) { return nil, false }
+func (*stagedEvents) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
+	return false, nil
+}
 
 func newStagedEvents(t *testing.T, kind catalog.ObjectKind) *stagedEvents {
 	return &stagedEvents{pageTestTxn: newPageTestTxn(newEventsCatalog(t, kind)), taken: map[string]bool{}}

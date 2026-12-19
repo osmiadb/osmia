@@ -411,23 +411,9 @@ func evalUniqueTargetPKs(tx Reader, acct, scope *account.Statement, target Table
 			if pred.IsNull {
 				return scanSpanPKs(nonNull, falseSeen, &falsePKs)
 			}
-			cur := nonNull.Start
-			for _, cs := range covered {
-				if bytes.Compare(cur, cs.Start) < 0 {
-					if err := scanSpanPKs(keyspace.Span{Start: cur, End: cs.Start}, falseSeen, &falsePKs); err != nil {
-						return err
-					}
-				}
-				if bytes.Compare(cs.End, cur) > 0 {
-					cur = cs.End
-				}
-			}
-			if bytes.Compare(cur, nonNull.End) < 0 {
-				if err := scanSpanPKs(keyspace.Span{Start: cur, End: nonNull.End}, falseSeen, &falsePKs); err != nil {
-					return err
-				}
-			}
-			return nil
+			return WalkComplementarySpans(nonNull, covered, func(gap keyspace.Span) error {
+				return scanSpanPKs(gap, falseSeen, &falsePKs)
+			})
 		},
 		EmptyUnknown: func(KeyMatchEmptyUnknown) error {
 			return nil

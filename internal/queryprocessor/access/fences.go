@@ -97,7 +97,14 @@ func ReadFencedTenants(tx Reader, acct *account.Statement, typeID uint64, tenant
 	slices.SortFunc(keys, bytes.Compare)
 	keys = slices.CompactFunc(keys, bytes.Equal)
 	for _, key := range keys {
-		if err := tx.LookupRange(key, keyAfter(key), add); err != nil {
+		value, found, err := tx.Lookup(key)
+		if err != nil {
+			return FencedSet{}, err
+		}
+		if !found {
+			continue
+		}
+		if err := add(key, value); err != nil {
 			return FencedSet{}, err
 		}
 	}

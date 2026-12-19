@@ -66,6 +66,9 @@ type noReadTxn struct {
 }
 
 func (noReadTxn) Columnar() (txn.Columnar, bool) { return nil, false }
+func (noReadTxn) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
+	return false, nil
+}
 
 func (m noReadTxn) Get(catalog.ReadSource, []byte) ([]byte, bool, error) {
 	m.t.Error("the read of the unsettled events read a key through the transaction")
@@ -396,6 +399,14 @@ type lookupCountTxn struct {
 }
 
 func (lookupCountTxn) Columnar() (txn.Columnar, bool) { return nil, false }
+func (lookupCountTxn) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
+	return false, nil
+}
+
+func (m lookupCountTxn) Lookup(key []byte) ([]byte, bool, error) {
+	*m.lookups++
+	return m.noReadTxn.Lookup(key)
+}
 
 func (m lookupCountTxn) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
 	*m.lookups++

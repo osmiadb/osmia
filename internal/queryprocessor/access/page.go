@@ -410,10 +410,7 @@ func ScanPage(tx Reader, acct *account.Statement, t Table, r Range, src catalog.
 			}
 		}
 
-		var (
-			stopped        bool
-			lastTouchedKey []byte
-		)
+		cs := NewClippedScan(tx, src, s, opts.Reverse)
 		visit := func(key, value []byte) error {
 			if mode == PageLookahead {
 				if whereBM != nil || len(lazyProbes) > 0 || entries != nil && opts.NonNullKey {
@@ -423,8 +420,7 @@ func ScanPage(tx Reader, acct *account.Statement, t Table, r Range, src catalog.
 					}
 				}
 				res.HasMore = true
-				lastTouchedKey = bytes.Clone(key)
-				stopped = true
+				cs.Touch(key)
 				return errPageStop
 			}
 			if entries == nil {
@@ -432,12 +428,11 @@ func ScanPage(tx Reader, acct *account.Statement, t Table, r Range, src catalog.
 				if scanLimit > 0 && scannedEntries > 0 && res.ScannedBytes+entrySize > scanLimit {
 					res.HasMore = true
 					res.CutOff = true
-					stopped = true
 					return errPageStop
 				}
 				scannedEntries++
 				res.ScannedBytes += entrySize
-				lastTouchedKey = bytes.Clone(key)
+				cs.Touch(key)
 				if err := acct.Pass(int(entrySize)); err != nil {
 					return err
 				}
@@ -474,7 +469,6 @@ func ScanPage(tx Reader, acct *account.Statement, t Table, r Range, src catalog.
 					return err
 				}
 				if mode == PageStop {
-					stopped = true
 					return errPageStop
 				}
 				return nil
@@ -484,7 +478,6 @@ func ScanPage(tx Reader, acct *account.Statement, t Table, r Range, src catalog.
 			if scanLimit > 0 && scannedEntries > 0 && res.ScannedBytes+int64(len(key)) > scanLimit {
 				res.HasMore = true
 				res.CutOff = true
-				stopped = true
 				return errPageStop
 			}
 			rowKey, entryVals, err := entries.decodeEntry(key)
@@ -496,11 +489,11 @@ func ScanPage(tx Reader, acct *account.Statement, t Table, r Range, src catalog.
 				// the scan, and the read of the range holds the key.
 				scannedEntries++
 				res.ScannedBytes += int64(len(key))
-				lastTouchedKey = bytes.Clone(key)
+				cs.Touch(key)
 				if err := acct.Pass(len(key)); err != nil {
 					return err
 				}
-				passed = lastTouchedKey
+				passed = bytes.Clone(key)
 				return nil
 			}
 			rowVal, err := entryRow(key, rowKey)
@@ -511,12 +504,11 @@ func ScanPage(tx Reader, acct *account.Statement, t Table, r Range, src catalog.
 			if scanLimit > 0 && scannedEntries > 0 && res.ScannedBytes+entrySize > scanLimit {
 				res.HasMore = true
 				res.CutOff = true
-				stopped = true
 				return errPageStop
 			}
 			scannedEntries++
 			res.ScannedBytes += entrySize
-			lastTouchedKey = bytes.Clone(key)
+			cs.Touch(key)
 			if err := acct.Pass(int(entrySize)); err != nil {
 				return err
 			}
@@ -528,7 +520,7 @@ func ScanPage(tx Reader, acct *account.Statement, t Table, r Range, src catalog.
 				if !in {
 					// The read of the bitmaps of WHERE holds whether the
 					// row is in it: the row is not a read of its own.
-					passed = lastTouchedKey
+					passed = bytes.Clone(key)
 					return nil
 				}
 			}
@@ -563,39 +555,19 @@ func ScanPage(tx Reader, acct *account.Statement, t Table, r Range, src catalog.
 				return err
 			}
 			if mode == PageStop {
-				stopped = true
 				return errPageStop
 			}
 			return nil
 		}
 
-		var scanErr error
-		if opts.Reverse {
-			scanErr = tx.LookupRangeReverse(s.Start, s.End, visit)
-		} else {
-			scanErr = tx.LookupRange(s.Start, s.End, visit)
-		}
-		if scanErr != nil && !errors.Is(scanErr, errPageStop) {
+		stopped, scanErr := cs.Run(visit)
+		if scanErr != nil {
 			return scanErr
 		}
-		if !stopped {
-			if err := tx.RecordReadRange(src, s.Start, s.End); err != nil {
-				return err
-			}
-			return nil
+		if stopped {
+			return errPageStop
 		}
-		if lastTouchedKey != nil {
-			if !opts.Reverse {
-				if err := tx.RecordReadRange(src, s.Start, keyAfter(lastTouchedKey)); err != nil {
-					return err
-				}
-			} else {
-				if err := tx.RecordReadRange(src, lastTouchedKey, s.End); err != nil {
-					return err
-				}
-			}
-		}
-		return errPageStop
+		return nil
 	})
 	if err != nil && !errors.Is(err, errPageStop) {
 		return PageScanResult{}, err

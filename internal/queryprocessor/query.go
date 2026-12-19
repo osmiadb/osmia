@@ -1,8 +1,10 @@
 package queryprocessor
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 	"sync"
@@ -476,51 +478,117 @@ type reverseScanner interface {
 	ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error
 }
 
+type scanMode uint8
+
+const (
+	scanForward scanMode = iota
+	scanForwardDeferLarge
+	scanReverse
+)
+
+type scanChunk struct {
+	buf  []byte
+	ends []int
+	next opt.Val[[]byte]
+	lazy bool
+	err  error
+}
+
+func (c *scanChunk) emit(fn func(key, value []byte) error) error {
+	start := 0
+	for i := 0; i < len(c.ends); i += 2 {
+		key := c.buf[start:c.ends[i]:c.ends[i]]
+		val := c.buf[c.ends[i]:c.ends[i+1]:c.ends[i+1]]
+		start = c.ends[i+1]
+		if err := fn(key, val); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// chunkedScanner buffers up to queryChunkKeys entries and queryChunkBytes
+// bytes from one forward or reverse scan callback into a scanChunk.
+//
+// In scanForwardDeferLarge mode (multi-shard merge heaps), an entry whose
+// key+value exceeds queryChunkBytes on an empty chunk stores only its key and
+// sets lazy so callers materialize the value only at the merge head.
+type chunkedScanner struct {
+	mode  scanMode
+	chunk scanChunk
+}
+
+func (cs *chunkedScanner) visitor(ctx context.Context) func(key, value []byte) error {
+	return func(key, value []byte) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		c := &cs.chunk
+		if len(c.ends) > 0 && (len(c.ends) == 2*queryChunkKeys || c.lazy || len(c.buf)+len(key)+len(value) > queryChunkBytes) {
+			switch cs.mode {
+			case scanForward, scanForwardDeferLarge:
+				c.next = opt.Some(bytes.Clone(key))
+			case scanReverse:
+				keyStart := 0
+				if len(c.ends) > 2 {
+					keyStart = c.ends[len(c.ends)-3]
+				}
+				c.next = opt.Some(bytes.Clone(c.buf[keyStart:c.ends[len(c.ends)-2]]))
+			default:
+				panic(fmt.Sprintf("unknown scan mode %d", cs.mode))
+			}
+			return errChunkFull
+		}
+		switch cs.mode {
+		case scanForward, scanReverse:
+		case scanForwardDeferLarge:
+			if len(key)+len(value) > queryChunkBytes {
+				c.buf = append(c.buf, key...)
+				c.ends = append(c.ends, len(c.buf), len(c.buf))
+				c.lazy = true
+				return nil
+			}
+		default:
+			panic(fmt.Sprintf("unknown scan mode %d", cs.mode))
+		}
+		c.buf = append(c.buf, key...)
+		c.ends = append(c.ends, len(c.buf))
+		c.buf = append(c.buf, value...)
+		c.ends = append(c.ends, len(c.buf))
+		return nil
+	}
+}
+
+func (cs *chunkedScanner) finish(err error) (scanChunk, error) {
+	if errors.Is(err, errChunkFull) {
+		return cs.chunk, nil
+	}
+	return cs.chunk, err
+}
+
 // chunks calls fn with each key from lower up to upper and its value, as
 // Scan does, and reads each chunk through the scanner that by gives for
 // the view.
 func (q *queryRead) chunks(shared bool, lower, upper []byte, fn func(key, value []byte) error, by func(v View) (scanner, error)) error {
 	for {
-		var (
-			// buf holds the keys and the values of the chunk, and ends
-			// holds where each key and each value ends in buf.
-			buf  []byte
-			ends []int
-			next []byte
-		)
+		var chunk scanChunk
 		err := q.readView(shared, func(v View) error {
 			sc, err := by(v)
 			if err != nil {
 				return err
 			}
-			err = sc.Scan(lower, upper, func(key, value []byte) error {
-				if len(ends) > 0 && (len(ends) == 2*queryChunkKeys || len(buf) >= queryChunkBytes) {
-					next = append([]byte(nil), key...)
-					return errChunkFull
-				}
-				buf = append(buf, key...)
-				ends = append(ends, len(buf))
-				buf = append(buf, value...)
-				ends = append(ends, len(buf))
-				return nil
-			})
-			if errors.Is(err, errChunkFull) {
-				return nil
-			}
+			cs := chunkedScanner{mode: scanForward}
+			chunk, err = cs.finish(sc.Scan(lower, upper, cs.visitor(context.Background())))
 			return err
 		})
 		if err != nil {
 			return err
 		}
-		start := 0
-		for i := 0; i < len(ends); i += 2 {
-			key, value := buf[start:ends[i]:ends[i]], buf[ends[i]:ends[i+1]:ends[i+1]]
-			start = ends[i+1]
-			if err := fn(key, value); err != nil {
-				return err
-			}
+		if err := chunk.emit(fn); err != nil {
+			return err
 		}
-		if next == nil {
+		next, ok := chunk.next.Get()
+		if !ok {
 			return nil
 		}
 		lower = next
@@ -528,52 +596,30 @@ func (q *queryRead) chunks(shared bool, lower, upper []byte, fn func(key, value 
 }
 
 // chunksReverse calls fn with each key from lower up to upper and its value,
-// in reverse key order, updating upper = lastKey between chunks.
+// in reverse key order, updating upper to the last buffered key between chunks.
 func (q *queryRead) chunksReverse(shared bool, lower, upper []byte, fn func(key, value []byte) error, by func(v View) (reverseScanner, error)) error {
 	for {
-		var (
-			buf  []byte
-			ends []int
-			more bool
-		)
+		var chunk scanChunk
 		err := q.readView(shared, func(v View) error {
 			sc, err := by(v)
 			if err != nil {
 				return err
 			}
-			err = sc.ScanReverse(lower, upper, func(key, value []byte) error {
-				if len(ends) > 0 && (len(ends) == 2*queryChunkKeys || len(buf) >= queryChunkBytes) {
-					more = true
-					return errChunkFull
-				}
-				buf = append(buf, key...)
-				ends = append(ends, len(buf))
-				buf = append(buf, value...)
-				ends = append(ends, len(buf))
-				return nil
-			})
-			if errors.Is(err, errChunkFull) {
-				return nil
-			}
+			cs := chunkedScanner{mode: scanReverse}
+			chunk, err = cs.finish(sc.ScanReverse(lower, upper, cs.visitor(context.Background())))
 			return err
 		})
 		if err != nil {
 			return err
 		}
-		var lastKey []byte
-		start := 0
-		for i := 0; i < len(ends); i += 2 {
-			key, value := buf[start:ends[i]:ends[i]], buf[ends[i]:ends[i+1]:ends[i+1]]
-			start = ends[i+1]
-			lastKey = key
-			if err := fn(key, value); err != nil {
-				return err
-			}
+		if err := chunk.emit(fn); err != nil {
+			return err
 		}
-		if !more {
+		next, ok := chunk.next.Get()
+		if !ok {
 			return nil
 		}
-		upper = lastKey
+		upper = next
 	}
 }
 

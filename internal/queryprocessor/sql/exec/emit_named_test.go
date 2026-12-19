@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -27,6 +28,9 @@ type namedEmits struct {
 }
 
 func (*namedEmits) Columnar() (txn.Columnar, bool) { return nil, false }
+func (*namedEmits) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
+	return false, nil
+}
 
 // namedEmit is an event that namedEmits got, with its schedule.
 type namedEmit struct {

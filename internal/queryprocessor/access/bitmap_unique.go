@@ -128,21 +128,10 @@ func (ev *bitmapEvaluator) uniqueFalseRows(ent *entryKeys, src catalog.ReadSourc
 	if err != nil {
 		return nil, err
 	}
-	cur := all.Start
-	for _, cs := range covered {
-		if bytes.Compare(cur, cs.Start) < 0 {
-			if err := ev.tx.RecordReadRange(src, cur, cs.Start); err != nil {
-				return nil, err
-			}
-		}
-		if bytes.Compare(cs.End, cur) > 0 {
-			cur = cs.End
-		}
-	}
-	if bytes.Compare(cur, all.End) < 0 {
-		if err := ev.tx.RecordReadRange(src, cur, all.End); err != nil {
-			return nil, err
-		}
+	if err := WalkComplementarySpans(all, covered, func(gap keyspace.Span) error {
+		return ev.tx.RecordReadRange(src, gap.Start, gap.End)
+	}); err != nil {
+		return nil, err
 	}
 	nulls := newTrackedBitmap(ev.scope)
 	defer nulls.release()

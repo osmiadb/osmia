@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -711,121 +710,38 @@ func scanKeys(tx Reader, acct *account.Statement, t Table, r Range, src catalog.
 // up to and including the key at which fn stopped or failed, or from that key
 // up to the end of s in reverse.
 func scanSpan(tx Reader, src catalog.ReadSource, s keyspace.Span, reverse bool, fn func(key, value []byte) (bool, error)) (more bool, err error) {
-	var last []byte
+	cs := NewClippedScan(tx, src, s, reverse)
 	more = true
-	visit := func(key, value []byte) error {
-		var err error
-		if more, err = fn(key, value); err != nil || !more {
-			last = bytes.Clone(key)
-			if err == nil {
-				err = errRecorded
+	stopped, err := cs.Walk(func(key, value []byte) error {
+		var ferr error
+		if more, ferr = fn(key, value); ferr != nil || !more {
+			cs.Touch(key)
+			if ferr == nil {
+				return errPageStop
 			}
 		}
-		return err
+		return ferr
+	})
+	if !stopped && err == nil {
+		return true, cs.Record(false)
 	}
-	if reverse {
-		err = tx.LookupRangeReverse(s.Start, s.End, visit)
-	} else {
-		err = tx.LookupRange(s.Start, s.End, visit)
-	}
-	if errors.Is(err, errRecorded) {
-		err = nil
-	}
-	switch {
-	case last == nil && err != nil:
-		return false, err
-	case last == nil:
-	case reverse:
-		s.Start = last
-	default:
-		s.End = keyAfter(last)
-	}
-	if rerr := tx.RecordReadRange(src, s.Start, s.End); err == nil {
+	if rerr := cs.Record(true); err == nil {
 		err = rerr
 	}
 	return more && err == nil, err
 }
 
-// tenantBatch is the number of the tenants that scanKept takes from the
-// counters of row IDs at a time.
-const tenantBatch = 128
-
 // scanKept reads the keys of the rows of every tenant of t that keep keeps
 // through tx, and calls fn with each key and its value, as scanKeys does,
-// in the order of the keys. A table with a tenant column has a counter of
-// row IDs for each tenant that wrote a row in it, so the counters name the
-// tenants that can have rows: scanKept reads them, a batch at a time, and
-// calls keep with each tenant. It reads the rows of a tenant that keep
-// keeps, and nothing more of another, so that a tenant that it does not read
-// costs the key of its counter, whatever the number of its rows. Each read
-// adds the keys that it read to the reads of tx, as scanKeys does.
+// in the order of the keys. It delegates tenant enumeration, boundary-key
+// cloning, intra-transaction tenant merging, and TableRow gap OCC recording
+// to TenantEnumerator.
 func scanKept(tx Reader, acct *account.Statement, t Table, keep func(tenant.Key) (bool, error), src catalog.ReadSource, fn func(key, value []byte) (bool, error)) error {
-	return keptTenants(tx, acct, t, keep, src, func(rows keyspace.Span) (bool, error) {
-		return scanSpan(tx, src, rows, false, fn)
-	})
-}
-
-// keptTenants calls span with the range of the keys of the rows of each
-// tenant of t that keep keeps, in the order of the keys, as scanKept reads
-// them. span returns false to stop.
-func keptTenants(tx KVReader, acct *account.Statement, t Table, keep func(tenant.Key) (bool, error), src catalog.ReadSource, span func(rows keyspace.Span) (bool, error)) error {
-	if !catalog.HasRowIDs(t.Def) {
-		return fmt.Errorf("a read of the rows of some tenants of the table %d reads the counters of its row IDs, and the table has none", t.Def.ID)
-	}
-	counters, err := tablekey.RowIdCounterSpan(t.Def.ID, keyspace.AllTenants())
+	enum, err := NewTenantEnumerator(tx, acct, t, src)
 	if err != nil {
 		return err
 	}
-	typeID := t.Def.TenantTypeID()
-	pos, _ := t.Def.ColumnIndex(t.Def.TenantColumn)
-	base := t.Def.Columns[pos].Type.ValueType().Kind()
-	lower := counters.Start
-	batch := make([]keyspace.Tenant, 0, tenantBatch)
-	for {
-		batch = batch[:0]
-		var last []byte
-		err := tx.Scan(src, lower, counters.End, func(key, _ []byte) error {
-			_, kt, err := tablekey.DecodeRowIdCounterKey(key, ids.TenantTypeID(typeID))
-			if err != nil {
-				return err
-			}
-			batch, last = append(batch, kt), key
-			if len(batch) == tenantBatch {
-				return errRecorded
-			}
-			return nil
-		})
-		if err != nil && !errors.Is(err, errRecorded) {
-			return err
-		}
-		for _, kt := range batch {
-			raw, _ := kt.ID()
-			id, err := tenant.ParseOfKind(typeID, base, raw, "the tenant ID of a key of a row ID counter")
-			if err != nil {
-				return err
-			}
-			ok, err := keep(id)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				continue
-			}
-			rows, err := tablekey.TableRowSpan(t.Def.ID, kt.Scope())
-			if err != nil {
-				return err
-			}
-			if err := acct.Pass(len(rows.Start) + len(rows.End)); err != nil {
-				return err
-			}
-			more, err := span(rows)
-			if err != nil || !more {
-				return err
-			}
-		}
-		if len(batch) < tenantBatch {
-			return nil
-		}
-		lower = append(bytes.Clone(last), 0)
-	}
+	return enum.Each(keep, func(_ keyspace.Tenant, rows keyspace.Span) (bool, error) {
+		return scanSpan(tx, src, rows, false, fn)
+	})
 }

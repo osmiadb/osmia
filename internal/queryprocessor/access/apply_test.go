@@ -52,6 +52,9 @@ func (w *writeCounter) RecordReadReverseBitmap(catalog.ReadSource, ids.ObjectID,
 }
 func (w *writeCounter) RemainingReadRecord() int64                       { return account.ReadRecordMax }
 func (w *writeCounter) Columnar() (txn.Columnar, bool)                   { return nil, false }
+func (w *writeCounter) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
+	return false, nil
+}
 func (w *writeCounter) Put(_, _ []byte) error                            { w.puts++; return nil }
 func (w *writeCounter) Delete([]byte) error                              { w.deletes++; return nil }
 func (w *writeCounter) PutRow(_, _ []byte, _ txn.Rows) error             { w.puts++; return nil }

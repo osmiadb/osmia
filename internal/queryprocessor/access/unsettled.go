@@ -595,13 +595,11 @@ func (r *unsettledReader) decodeByOrd(b consumerkey.ConsumerBand, key, value []b
 // without a read of the transaction, and the bytes of the key and the value
 // that it read.
 func (r *unsettledReader) lookup(key []byte) (value []byte, read int, err error) {
-	err = r.tx.LookupRange(key, keyAfter(key), func(_, v []byte) error {
-		value = bytes.Clone(v)
-		return nil
-	})
-	if err != nil || value == nil {
+	v, found, err := r.tx.Lookup(key)
+	if err != nil || !found {
 		return nil, 0, err
 	}
+	value = bytes.Clone(v)
 	read = len(key) + len(value)
 	return value, read, r.acct.Pass(read)
 }

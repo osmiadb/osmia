@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
@@ -223,6 +224,9 @@ type quietTxn struct {
 }
 
 func (*quietTxn) Columnar() (txn.Columnar, bool) { return nil, false }
+func (*quietTxn) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
+	return false, nil
+}
 
 func newQuietTxn(m *bitmapMemTxn) *quietTxn {
 	return &quietTxn{bitmapMemTxn: m, sorted: slices.Sorted(maps.Keys(m.keys))}

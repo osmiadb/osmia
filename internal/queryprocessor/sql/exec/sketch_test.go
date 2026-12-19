@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -235,6 +236,9 @@ type shardedTxn struct {
 }
 
 func (shardedTxn) Columnar() (txn.Columnar, bool) { return nil, false }
+func (shardedTxn) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
+	return false, nil
+}
 
 func (s shardedTxn) ShardViews() []ShardView { return s.views }
 

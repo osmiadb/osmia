@@ -172,6 +172,9 @@ func TestEncodeChecksTheTenantIDOfTheRow(t *testing.T) {
 type memTxn struct{ keys map[string][]byte }
 
 func (*memTxn) Columnar() (txn.Columnar, bool) { return nil, false }
+func (*memTxn) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
+	return false, nil
+}
 
 func (m *memTxn) Get(_ catalog.ReadSource, key []byte) ([]byte, bool, error) { return m.get(key) }
 

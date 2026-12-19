@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -29,6 +30,9 @@ type streamMemTxn struct {
 }
 
 func (*streamMemTxn) Columnar() (txn.Columnar, bool) { return nil, false }
+func (*streamMemTxn) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
+	return false, nil
+}
 
 func (m *streamMemTxn) StreamEventAt(_ logentry.StreamID, key []byte, pos uint64) ([]byte, error) {
 	return m.StreamEvent(key, pos)
@@ -281,6 +285,9 @@ var scheduledOrder = []uint64{2, 4, 3, 6, 1, 5}
 type schedMemTxn struct{ *streamMemTxn }
 
 func (schedMemTxn) Columnar() (txn.Columnar, bool) { return nil, false }
+func (schedMemTxn) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
+	return false, nil
+}
 
 func (m schedMemTxn) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	if err := m.RecordReadRange(src, lower, upper); err != nil {

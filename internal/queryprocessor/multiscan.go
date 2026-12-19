@@ -88,31 +88,23 @@ func (mv *MultiView) scanSingleReverseWith(sn *shardSnap, lower, upper []byte, f
 		if err := mv.acct.Check(); err != nil {
 			return err
 		}
-		chunk, more, err := scanReverseChunkFromSnap(mv.ctx, sn, lower, upper, getScanner)
+		chunk, err := scanReverseChunkFromSnap(mv.ctx, sn, lower, upper, getScanner)
 		if err != nil {
 			return err
 		}
-		var lastKey []byte
-		start := 0
-		for i := 0; i < len(chunk.ends); i += 2 {
-			key := chunk.buf[start:chunk.ends[i]:chunk.ends[i]]
-			val := chunk.buf[chunk.ends[i]:chunk.ends[i+1]:chunk.ends[i+1]]
-			start = chunk.ends[i+1]
-			lastKey = key
-			if err := fn(key, val); err != nil {
-				return err
-			}
+		if err := chunk.emit(fn); err != nil {
+			return err
 		}
-		if !more {
+		next, ok := chunk.next.Get()
+		if !ok {
 			return nil
 		}
-		upper = lastKey
+		upper = next
 	}
 }
 
-func scanReverseChunkFromSnap(ctx context.Context, sn *shardSnap, lower, upper []byte, getScanner func(*shardSnap) (reverseScanner, error)) (scanChunk, bool, error) {
+func scanReverseChunkFromSnap(ctx context.Context, sn *shardSnap, lower, upper []byte, getScanner func(*shardSnap) (reverseScanner, error)) (scanChunk, error) {
 	var chunk scanChunk
-	var more bool
 	err := sn.read(func(View) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -121,26 +113,11 @@ func scanReverseChunkFromSnap(ctx context.Context, sn *shardSnap, lower, upper [
 		if err != nil {
 			return err
 		}
-		err = sc.ScanReverse(lower, upper, func(key, value []byte) error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if len(chunk.ends) > 0 && (len(chunk.ends) == 2*queryChunkKeys || len(chunk.buf)+len(key)+len(value) > queryChunkBytes) {
-				more = true
-				return errChunkFull
-			}
-			chunk.buf = append(chunk.buf, key...)
-			chunk.ends = append(chunk.ends, len(chunk.buf))
-			chunk.buf = append(chunk.buf, value...)
-			chunk.ends = append(chunk.ends, len(chunk.buf))
-			return nil
-		})
-		if errors.Is(err, errChunkFull) {
-			return nil
-		}
+		cs := chunkedScanner{mode: scanReverse}
+		chunk, err = cs.finish(sc.ScanReverse(lower, upper, cs.visitor(ctx)))
 		return err
 	})
-	return chunk, more, err
+	return chunk, err
 }
 
 func (mv *MultiView) scanSingleWith(sn *shardSnap, lower, upper []byte, fn func(key, value []byte) error, getScanner func(*shardSnap) (scanner, error)) error {
@@ -158,28 +135,15 @@ func emitChunks(ctx context.Context, check func() error, sn *shardSnap, lower, u
 		if err != nil {
 			return err
 		}
-		start := 0
-		for i := 0; i < len(chunk.ends); i += 2 {
-			key := chunk.buf[start:chunk.ends[i]:chunk.ends[i]]
-			val := chunk.buf[chunk.ends[i]:chunk.ends[i+1]:chunk.ends[i+1]]
-			start = chunk.ends[i+1]
-			if err := fn(key, val); err != nil {
-				return err
-			}
+		if err := chunk.emit(fn); err != nil {
+			return err
 		}
-		if chunk.next == nil {
+		next, ok := chunk.next.Get()
+		if !ok {
 			return nil
 		}
-		lower = chunk.next
+		lower = next
 	}
-}
-
-type scanChunk struct {
-	buf  []byte
-	ends []int
-	next []byte
-	lazy bool
-	err  error
 }
 
 // scanChunkFromSnap reads up to queryChunkKeys keys and queryChunkBytes bytes
@@ -189,6 +153,10 @@ type scanChunk struct {
 // the value is loaded on demand when that key reaches the head of the merge.
 func scanChunkFromSnap(ctx context.Context, sn *shardSnap, lower, upper []byte, deferLarge bool, getScanner func(*shardSnap) (scanner, error)) (scanChunk, error) {
 	var chunk scanChunk
+	mode := scanForward
+	if deferLarge {
+		mode = scanForwardDeferLarge
+	}
 	err := sn.read(func(View) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -197,29 +165,8 @@ func scanChunkFromSnap(ctx context.Context, sn *shardSnap, lower, upper []byte, 
 		if err != nil {
 			return err
 		}
-		err = sc.Scan(lower, upper, func(key, value []byte) error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if len(chunk.ends) > 0 && (len(chunk.ends) == 2*queryChunkKeys || chunk.lazy || len(chunk.buf)+len(key)+len(value) > queryChunkBytes) {
-				chunk.next = append([]byte(nil), key...)
-				return errChunkFull
-			}
-			if deferLarge && len(key)+len(value) > queryChunkBytes {
-				chunk.buf = append(chunk.buf, key...)
-				chunk.ends = append(chunk.ends, len(chunk.buf), len(chunk.buf))
-				chunk.lazy = true
-				return nil
-			}
-			chunk.buf = append(chunk.buf, key...)
-			chunk.ends = append(chunk.ends, len(chunk.buf))
-			chunk.buf = append(chunk.buf, value...)
-			chunk.ends = append(chunk.ends, len(chunk.buf))
-			return nil
-		})
-		if errors.Is(err, errChunkFull) {
-			return nil
-		}
+		cs := chunkedScanner{mode: mode}
+		chunk, err = cs.finish(sc.Scan(lower, upper, cs.visitor(ctx)))
 		return err
 	})
 	return chunk, err
@@ -247,12 +194,12 @@ func (s *shardStream) advance(ctx context.Context, upper []byte, getScanner func
 	if s.idx < len(s.chunk.ends) {
 		return true, nil
 	}
-	next := s.chunk.next
+	next, ok := s.chunk.next.Get()
 	s.chunk = scanChunk{}
-	if next == nil {
+	if !ok {
 		return false, nil
 	}
-	for next != nil {
+	for {
 		chunk, err := scanChunkFromSnap(ctx, s.sn, next, upper, true, getScanner)
 		if err != nil {
 			return false, err
@@ -261,9 +208,11 @@ func (s *shardStream) advance(ctx context.Context, upper []byte, getScanner func
 			s.chunk, s.idx, s.start = chunk, 0, 0
 			return true, nil
 		}
-		next = chunk.next
+		next, ok = chunk.next.Get()
+		if !ok {
+			return false, nil
+		}
 	}
-	return false, nil
 }
 
 func siftDown(h []*shardStream, i int) {

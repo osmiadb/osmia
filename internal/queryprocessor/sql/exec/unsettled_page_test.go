@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -29,6 +30,9 @@ type unsettledPageTxn struct {
 }
 
 func (*unsettledPageTxn) Columnar() (txn.Columnar, bool) { return nil, false }
+func (*unsettledPageTxn) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
+	return false, nil
+}
 
 func (m *unsettledPageTxn) StreamEventAt(_ logentry.StreamID, _ []byte, pos uint64) ([]byte, error) {
 	return m.events[pos], nil

@@ -624,10 +624,16 @@ func TestMultiViewEquivalence(t *testing.T) {
 	if len(gotPath.Rows) != 1 || gotPath.Rows[0][1].AsString() != "u_2_2" || gotPath.Rows[0][2].AsString() != "u_2_1" {
 		t.Fatalf("REF path result = %v, want [[33, 'u_2_2', 'u_2_1']]", gotPath.Rows)
 	}
-	if got := e.router.byID["shard_2"].scansCalled.Load(); got != 4 {
-		t.Errorf("shard_2 scansCalled = %d, want 4 (1 read of the fence of targetTn + 1 table scan + 2 O(1) REF hops)", got)
+	if got := e.router.byID["shard_2"].getsCalled.Load(); got != 1 {
+		t.Errorf("shard_2 getsCalled = %d, want 1 (1 point lookup of the fence of targetTn)", got)
+	}
+	if got := e.router.byID["shard_2"].scansCalled.Load(); got != 3 {
+		t.Errorf("shard_2 scansCalled = %d, want 3 (1 table scan + 2 O(1) REF hops)", got)
 	}
 	for _, sid := range []string{"shard_1", "shard_3", "shard_4", "shard_5", "shard_6", "shard_7", "shard_8"} {
+		if got := e.router.byID[ids.ShardID(sid)].getsCalled.Load(); got != 0 {
+			t.Errorf("%s getsCalled = %d, want 0: u.tn = $p2 reads the fence of targetTn alone", sid, got)
+		}
 		if got := e.router.byID[ids.ShardID(sid)].scansCalled.Load(); got != 0 {
 			t.Errorf("%s scansCalled = %d, want 0: u.tn = $p2 reads the rows of targetTn alone, and the REF hops read its shard", sid, got)
 		}

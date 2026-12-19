@@ -349,9 +349,18 @@ func ScanColumnar(tx Reader, acct *account.Statement, t Table, r Range, src cata
 		return nil
 	}
 	if t.EveryTenant() && !r.Tenants.Listed && r.Tenants.Keep != nil {
-		return keptTenants(tx, acct, t, r.Tenants.Keep, src, func(s keyspace.Span) (bool, error) {
-			err := span(s)
-			return more, err
+		enum, err := NewTenantEnumerator(tx, acct, t, src)
+		if err != nil {
+			return err
+		}
+		return enum.Each(r.Tenants.Keep, func(kt keyspace.Tenant, rows keyspace.Span) (bool, error) {
+			if err := tx.RecordReadRange(src, rows.Start, rows.End); err != nil || !more {
+				return false, err
+			}
+			if more, err = c.tenant(kt, fn); err != nil || !more {
+				return false, err
+			}
+			return true, nil
 		})
 	}
 	n := 0
@@ -367,11 +376,11 @@ func ScanColumnar(tx Reader, acct *account.Statement, t Table, r Range, src cata
 
 // tenantsOf returns the tenant parts of the keys of the rows of t in the
 // range s, which is every row of one tenant, or of every tenant, in the
-// order of the keys. A table with a tenant column has a counter of row IDs
-// for each tenant that wrote a row in it, and the transaction can have
-// inserted the first rows of a tenant. kv is true when the scan reads the
-// range s from the KV Store alone: a delete of a range of the transaction
-// overlaps it, so the keys that it wrote do not name its tenants.
+// order of the keys. For every tenant, it delegates to TenantEnumerator.ListAll
+// so persisted row ID counters and uncommitted table_row puts are merged in
+// TableRow prefix order. kv is true when the scan reads the range s from the
+// KV Store alone: a delete of a range of the transaction overlaps it, so the
+// keys that it wrote do not name its tenants.
 func (c *colScan) tenantsOf(s keyspace.Span) (tenants []keyspace.Tenant, kv bool, err error) {
 	def := c.t.Def
 	id, typeID := def.ID, def.TenantTypeID()
@@ -383,53 +392,11 @@ func (c *colScan) tenantsOf(s keyspace.Span) (tenants []keyspace.Tenant, kv bool
 		_, kt, _, err := tablekey.DecodeTableRowPrefix(s.Start, ids.TenantTypeID(typeID))
 		return []keyspace.Tenant{kt}, false, err
 	}
-	type keyed struct {
-		prefix []byte
-		kt     keyspace.Tenant
-	}
-	var list []keyed
-	add := func(kt keyspace.Tenant) error {
-		prefix, err := tablekey.TableRowPrefix(id, kt)
-		if err != nil {
-			return err
-		}
-		list = append(list, keyed{prefix, kt})
-		return nil
-	}
-	counters, err := tablekey.RowIdCounterSpan(id, keyspace.AllTenants())
+	enum, err := NewTenantEnumerator(c.tx, c.acct, c.t, c.src)
 	if err != nil {
 		return nil, false, err
 	}
-	err = c.tx.LookupRange(counters.Start, counters.End, func(key, _ []byte) error {
-		_, kt, err := tablekey.DecodeRowIdCounterKey(key, ids.TenantTypeID(typeID))
-		if err != nil {
-			return err
-		}
-		return add(kt)
-	})
-	if err != nil {
-		return nil, false, err
-	}
-	ranged, err := c.col.Written(all.Start, opt.Some(all.End), func(key []byte, deleted bool) error {
-		if deleted {
-			return nil
-		}
-		_, kt, _, err := tablekey.DecodeTableRowPrefix(key, ids.TenantTypeID(typeID))
-		if err != nil {
-			return err
-		}
-		return add(kt)
-	})
-	if err != nil || ranged {
-		return nil, ranged, err
-	}
-	slices.SortFunc(list, func(a, b keyed) int { return bytes.Compare(a.prefix, b.prefix) })
-	list = slices.CompactFunc(list, func(a, b keyed) bool { return bytes.Equal(a.prefix, b.prefix) })
-	out := make([]keyspace.Tenant, len(list))
-	for i, k := range list {
-		out[i] = k.kt
-	}
-	return out, false, nil
+	return enum.ListAll()
 }
 
 // colTenant is what a columnar scan reads of one tenant of its table: the

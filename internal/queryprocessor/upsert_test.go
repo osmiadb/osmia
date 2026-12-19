@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -173,5 +174,273 @@ func TestAnUpsertFollowsTheLinksOfBothRows(t *testing.T) {
 			t.Fatal(err)
 		}
 		wantRows(t, "RETURNING "+name, res[0], [][]types.Value{{str(name), str(name + "1>" + name + "2"), str(name + "2")}})
+	}
+}
+
+func execInTx(t *testing.T, l *Processor, tx *txn.Tx, seq int, sql string, params ParamMap) (exec.Result, int64, error) {
+	t.Helper()
+	parsed, err := parse(sql, statements.RpcExecuteTx, tx.Tenant(), nil, false)
+	if err != nil {
+		t.Fatalf("parse %q: %v", sql, err)
+	}
+	st, err := tx.BeginStatement(seq)
+	if err != nil {
+		t.Fatalf("BeginStatement %q: %v", sql, err)
+	}
+	pr, err := (&planCache{}).prepare(tx, parsed, params, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil)
+	if err != nil {
+		t.Fatalf("prepare %q: %v", sql, err)
+	}
+	res, err := exec.Execute(tx, st, pr.plan, pr.values, l.lead, new(exec.LastInserts))
+	return res, st.Memory(), err
+}
+
+func checkCounts(t *testing.T, what string, got exec.Result, hasMatched bool, matched uint64, hasChanged bool, changed, legacy uint64) {
+	t.Helper()
+	if got.HasMatched != hasMatched || got.MatchedCount != matched || got.HasChanged != hasChanged || got.ChangedCount != changed || got.Count != legacy {
+		t.Errorf("%s: counts = (hasMatched=%v matched=%d hasChanged=%v changed=%d count=%d), want (%v %d %v %d %d)",
+			what, got.HasMatched, got.MatchedCount, got.HasChanged, got.ChangedCount, got.Count,
+			hasMatched, matched, hasChanged, changed, legacy)
+	}
+}
+
+func TestNoOpUpdateAndUpsertElideWritesAndKeepTwoAxisCounts(t *testing.T) {
+	l := newEnv(t, true).start(t, &fixedClock{t0})
+	batch(t, l,
+		step("CREATE TABLE docs (id INT64, v INT64, j JSON, s Struct(a INT64), PRIMARY KEY (id))"),
+		step("CREATE TABLE seqs (k STRING, n INT64 AUTO_INCREMENT, PRIMARY KEY (k))"),
+	)
+	batch(t, l,
+		step(`INSERT INTO docs (id, v, j, s) VALUES (1, 10, JSON '{"b":2,"a":1}', STRUCT(1)), (2, 20, JSON '{"a":1}', STRUCT(2)), (3, 30, JSON '{"a":1}', STRUCT(3))`),
+		step("INSERT INTO seqs (k, n) VALUES ('a', 10)"),
+	)
+
+	// No-op UPDATE emits zero writes, charges 0 bytes of WritesMax, and skips statement memory without RETURNING.
+	tx := begin(t, l)
+	res, mem, err := execInTx(t, l, tx, 0, `UPDATE docs SET j = JSON '{"a": 1, "b": 2}' WHERE id = 1`, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkCounts(t, "no-op UPDATE JSON key reorder", res, true, 1, true, 0, 1)
+	if !tx.WroteNothing() || len(tx.Writes()) != 0 || tx.Account().Writes() != 0 || mem != 0 {
+		t.Errorf("no-op UPDATE wrote=%v muts=%d writeBytes=%d mem=%d, want nothing and 0", !tx.WroteNothing(), len(tx.Writes()), tx.Account().Writes(), mem)
+	}
+
+	// JSON number lexeme difference (1 vs 1.0) counts as a real stored change.
+	tx = begin(t, l)
+	res, _, err = execInTx(t, l, tx, 0, `UPDATE docs SET j = JSON '{"a": 1.0}' WHERE id = 2`, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkCounts(t, "UPDATE JSON 1 -> 1.0", res, true, 1, true, 1, 1)
+	if tx.WroteNothing() || len(tx.Writes()) != 1 || tx.Account().Writes() == 0 {
+		t.Errorf("JSON 1 -> 1.0 UPDATE wrote=%v muts=%d writeBytes=%d, want 1 TablePut", !tx.WroteNothing(), len(tx.Writes()), tx.Account().Writes())
+	}
+
+	// Mixed changed/unchanged UPDATE ... ORDER BY ... RETURNING preserves order and returns old/next rows.
+	tx = begin(t, l)
+	res, _, err = execInTx(t, l, tx, 0, `UPDATE docs SET v = CASE WHEN id = 2 THEN 25 ELSE v END ORDER BY id DESC RETURNING id, v`, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkCounts(t, "mixed UPDATE ORDER BY RETURNING", res, true, 3, true, 1, 3)
+	wantRows(t, "mixed UPDATE RETURNING", res, [][]types.Value{{i64(3), i64(30)}, {i64(2), i64(25)}, {i64(1), i64(10)}})
+	if len(tx.Writes()) != 1 {
+		t.Errorf("mixed UPDATE emitted %d mutations, want 1", len(tx.Writes()))
+	}
+
+	// All-OPTIONAL omitted UPDATE sets both axes with changed=0 and zero writes.
+	tx = begin(t, l)
+	omitted := ParamMap{"p1": {State: bind.ParamOmitted}}
+	resOpt, _, err := execInTx(t, l, tx, 0, "UPDATE docs SET OPTIONAL v = $p1 WHERE id = 1 RETURNING id, v", omitted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkCounts(t, "all-optional omitted UPDATE", resOpt, true, 1, true, 0, 1)
+	if !tx.WroteNothing() || len(tx.Writes()) != 0 {
+		t.Errorf("all-optional omitted UPDATE wrote=%v muts=%d, want none", !tx.WroteNothing(), len(tx.Writes()))
+	}
+	wantRows(t, "all-optional omitted RETURNING", resOpt, [][]types.Value{{i64(1), i64(10)}})
+
+	// Unchanged UPDATE and DO UPDATE on an AUTO_INCREMENT column skip RaiseCounter.
+	tx = begin(t, l)
+	res, _, err = execInTx(t, l, tx, 0, "UPDATE seqs SET n = 10 WHERE k = 'a'", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkCounts(t, "no-op AUTO_INCREMENT UPDATE", res, true, 1, true, 0, 1)
+	if !tx.WroteNothing() || len(tx.Unsaved()) != 0 {
+		t.Errorf("no-op AUTO_INCREMENT UPDATE wrote=%v unsaved=%v, want none", !tx.WroteNothing(), tx.Unsaved())
+	}
+
+	tx = begin(t, l)
+	res, _, err = execInTx(t, l, tx, 0, "INSERT INTO seqs (k, n) VALUES ('a', 0) ON CONFLICT (k) DO UPDATE SET n = 10", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkCounts(t, "no-op AUTO_INCREMENT DO UPDATE", res, true, 1, true, 0, 1)
+	if !tx.WroteNothing() || len(tx.Unsaved()) != 0 {
+		t.Errorf("no-op AUTO_INCREMENT DO UPDATE wrote=%v unsaved=%v, want none", !tx.WroteNothing(), tx.Unsaved())
+	}
+
+	// DO UPDATE mixes insert (changed=1), unchanged update (matched=1), WHERE-skip (0/0), and changed update (1/1).
+	tx = begin(t, l)
+	res, _, err = execInTx(t, l, tx, 0,
+		"INSERT INTO docs (id, v, j, s) VALUES "+
+			"(1, 99, JSON '{\"a\":1}', STRUCT(1)), "+
+			"(2, 20, JSON '{\"a\":1}', STRUCT(2)), "+
+			"(3, 35, JSON '{\"a\":1}', STRUCT(3)), "+
+			"(4, 40, JSON '{\"a\":1}', STRUCT(4)) "+
+			"ON CONFLICT (id) DO UPDATE SET v = excluded.v WHERE excluded.v <> 99 RETURNING id, v",
+		nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkCounts(t, "mixed DO UPDATE", res, true, 2, true, 2, 3)
+	wantRows(t, "mixed DO UPDATE RETURNING", res, [][]types.Value{{i64(2), i64(20)}, {i64(3), i64(35)}, {i64(4), i64(40)}})
+	if len(tx.Writes()) != 3 {
+		t.Errorf("mixed DO UPDATE emitted %d mutations, want 3 (table_row for id 3, table_row + row_id_map for id 4)", len(tx.Writes()))
+	}
+
+	// Duplicate target after an unchanged DO UPDATE row fails strict mode (INVALID_REQUEST) and skips with UNIQUE_VIOLATION before WHERE.
+	tx = begin(t, l)
+	_, _, err = execInTx(t, l, tx, 0,
+		"INSERT INTO docs (id, v, j, s) VALUES (1, 10, JSON '{\"a\":1}', STRUCT(1)), (1, 99, JSON '{\"a\":1}', STRUCT(1)) "+
+			"ON CONFLICT (id) DO UPDATE SET v = excluded.v WHERE excluded.v <> 99",
+		nil)
+	wantReason(t, "duplicate after unchanged DO UPDATE strict", err, reasons.InvalidRequest)
+
+	tx = begin(t, l)
+	res, _, err = execInTx(t, l, tx, 0,
+		"INSERT INTO docs (id, v, j, s) VALUES (1, 10, JSON '{\"a\":1}', STRUCT(1)), (1, 99, JSON '{\"a\":1}', STRUCT(1)) "+
+			"ON CONFLICT (id) DO UPDATE SET v = excluded.v WHERE excluded.v <> 99 ON ROW ERROR SKIP RETURNING id",
+		nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkCounts(t, "duplicate after unchanged DO UPDATE SKIP", res, true, 1, true, 0, 1)
+	if len(res.RowErrors) != 1 || res.RowErrors[0].RowIndex != 1 || res.RowErrors[0].Reason != reasons.UniqueViolation {
+		t.Errorf("RowErrors = %+v, want row 1 UNIQUE_VIOLATION", res.RowErrors)
+	}
+	if !tx.WroteNothing() || len(tx.Writes()) != 0 {
+		t.Errorf("unchanged DO UPDATE SKIP wrote=%v muts=%d, want none", !tx.WroteNothing(), len(tx.Writes()))
+	}
+
+	// All-OPTIONAL omitted DO UPDATE still records u.keys and increments matched only.
+	tx = begin(t, l)
+	_, _, err = execInTx(t, l, tx, 0, "INSERT INTO docs (id, v, j, s) VALUES (1, 10, JSON '{\"a\":1}', STRUCT(1)), (1, 20, JSON '{\"a\":1}', STRUCT(1)) ON CONFLICT (id) DO UPDATE SET OPTIONAL v = $p1", omitted)
+	wantReason(t, "duplicate after all-optional omitted DO UPDATE", err, reasons.InvalidRequest)
+
+	// Candidate row numbering still advances on conflict even when DO UPDATE is unchanged.
+	batch(t, l, step("CREATE TABLE ai_gap (id INT64 AUTO_INCREMENT, k STRING, v INT64, PRIMARY KEY (id), UNIQUE (k))"))
+	batch(t, l, step("INSERT INTO ai_gap (k, v) VALUES ('x', 1)"))
+	resAI := batch(t, l,
+		step("INSERT INTO ai_gap (k, v) VALUES ('x', 1) ON CONFLICT (k) DO UPDATE SET v = excluded.v"),
+		step("INSERT INTO ai_gap (k, v) VALUES ('y', 2) RETURNING id"),
+	)
+	checkCounts(t, "no-op DO UPDATE with AUTO_INCREMENT candidate", resAI[0], true, 1, true, 0, 1)
+	wantRows(t, "AUTO_INCREMENT gap preserved", resAI[1], [][]types.Value{{i64(3)}})
+}
+
+func TestNoOpUpdateIgnoresDroppedColumnAndStructFieldResidualBytes(t *testing.T) {
+	l := newEnv(t, true).start(t, &fixedClock{t0})
+	batch(t, l,
+		step("CREATE TABLE evolved (id INT64, keep INT64, old_col STRING, st Struct(a INT64, b STRING), PRIMARY KEY (id))"),
+	)
+	batch(t, l,
+		step("INSERT INTO evolved (id, keep, old_col, st) VALUES (1, 10, 'residual', STRUCT(7, 'dropme'))"),
+	)
+	batch(t, l,
+		step("ALTER TABLE evolved DROP COLUMN old_col"),
+		step("ALTER TABLE evolved ALTER COLUMN st DROP FIELD b"),
+	)
+	tx := begin(t, l)
+	res, _, err := execInTx(t, l, tx, 0, "UPDATE evolved SET keep = 10, st = STRUCT(7) WHERE id = 1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkCounts(t, "no-op UPDATE after DROP COLUMN and DROP FIELD", res, true, 1, true, 0, 1)
+	if !tx.WroteNothing() || len(tx.Writes()) != 0 || tx.Account().Writes() != 0 {
+		t.Errorf("UPDATE with residual dropped bytes wrote=%v muts=%d writeBytes=%d, want none", !tx.WroteNothing(), len(tx.Writes()), tx.Account().Writes())
+	}
+}
+
+func TestNoOpUpdateBidirectionalOCC(t *testing.T) {
+	e := newEnv(t, true)
+	l := startLeader(t, e)
+	batch(t, l,
+		step("CREATE TABLE occ_a (id INT64, v INT64, PRIMARY KEY (id))"),
+		step("CREATE TABLE occ_b (id INT64, PRIMARY KEY (id))"),
+	)
+	batch(t, l,
+		step("INSERT INTO occ_a (id, v) VALUES (1, 10)"),
+	)
+
+	// Direction 1: a concurrent reader survives a committed no-op UPDATE without retry.
+	runs := 0
+	if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("SELECT v FROM occ_a WHERE id = 1"), step("INSERT INTO occ_b (id) VALUES (1)")}, func([]exec.Result) error {
+		runs++
+		batch(t, l, step("UPDATE occ_a SET v = 10 WHERE id = 1"))
+		return nil
+	}, nil); err != nil || runs != 1 {
+		t.Fatalf("reader across no-op UPDATE = %v (runs=%d), want nil and 1 run", err, runs)
+	}
+
+	// Direction 2a: a no-op UPDATE transaction that also writes detects a concurrent writer on its read range.
+	runs = 0
+	if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("UPDATE occ_a SET v = 10 WHERE id = 1"), step("INSERT INTO occ_b (id) VALUES (2)")}, func([]exec.Result) error {
+		runs++
+		if runs == 1 {
+			batch(t, l, step("UPDATE occ_a SET v = 20 WHERE id = 1"))
+		}
+		return nil
+	}, nil); err != nil || runs != 2 {
+		t.Fatalf("no-op UPDATE tx across concurrent writer = %v (runs=%d), want retry after TX_CONFLICT (runs=2)", err, runs)
+	}
+
+	// Direction 2b: a no-op UPDATE transaction that also writes detects concurrent ALTER TABLE ... DROP COLUMN.
+	_, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("UPDATE occ_a SET v = 20 WHERE id = 1"), step("INSERT INTO occ_b (id) VALUES (3)")}, func([]exec.Result) error {
+		batch(t, l, step("ALTER TABLE occ_a DROP COLUMN v"))
+		return nil
+	}, nil)
+	wantReason(t, "no-op UPDATE tx detects concurrent DROP COLUMN", err, reasons.ObjectNotFound)
+}
+
+func TestTwoAxisCountsAcrossStatementKindsAndZeroRowEarlyReturns(t *testing.T) {
+	l := newEnv(t, true).start(t, &fixedClock{t0})
+	batch(t, l,
+		step("CREATE TABLE items (id INT64, v INT64, PRIMARY KEY (id))"),
+		step("CREATE STREAM events (id INT64)"),
+		step("CREATE CONSUMER cg ON events"),
+		step("CREATE SCHEDULE job WITH (cron = '0 * * * *')"),
+	)
+	tx := begin(t, l)
+	for i, c := range []struct {
+		name       string
+		sql        string
+		hasMatched bool
+		matched    uint64
+		hasChanged bool
+		changed    uint64
+		legacy     uint64
+	}{
+		{"plain INSERT", "INSERT INTO items (id, v) VALUES (1, 10)", false, 0, true, 1, 1},
+		{"SELECT", "SELECT id FROM items", true, 1, false, 0, 1},
+		{"EXPLAIN", "EXPLAIN SELECT id FROM items", true, 1, false, 0, 1},
+		{"DO NOTHING conflict", "INSERT INTO items (id, v) VALUES (1, 20) ON CONFLICT (id) DO NOTHING", false, 0, true, 0, 0},
+		{"DO NOTHING insert", "INSERT INTO items (id, v) VALUES (2, 20) ON CONFLICT (id) DO NOTHING", false, 0, true, 1, 1},
+		{"DELETE", "DELETE FROM items WHERE id = 2", true, 1, true, 1, 1},
+		{"EMIT", "EMIT INTO events (id) VALUES (1)", false, 0, true, 1, 1},
+		{"INSERT dead_letters", "INSERT INTO dead_letters(cg) (id) VALUES (2)", false, 0, true, 1, 1},
+		{"TRIGGER SCHEDULE", "TRIGGER SCHEDULE job", false, 0, true, 1, 1},
+		{"CANCEL NAMED zero-row", "CANCEL ON events NAMED 'missing'", true, 0, true, 0, 0},
+		{"REDRIVE zero-row", "REDRIVE FROM dead_letters(cg) LIMIT 0", true, 0, true, 0, 0},
+		{"DELETE dead_letters zero-row", "DELETE FROM dead_letters(cg) LIMIT 0", true, 0, true, 0, 0},
+	} {
+		res, _, err := execInTx(t, l, tx, i, c.sql, nil)
+		if err != nil {
+			t.Fatalf("%s (%q): %v", c.name, c.sql, err)
+		}
+		checkCounts(t, c.name, res, c.hasMatched, c.matched, c.hasChanged, c.changed, c.legacy)
 	}
 }

@@ -60,7 +60,7 @@ func (r *writeRun) triggerSchedule(p *plan.TriggerSchedule, env *bind.Env) (Resu
 		return Result{}, err
 	}
 	access.WroteStream(r.tx, s.StreamRef)
-	res := Result{Count: 1}
+	res := Result{Count: 1, ChangedCount: 1, HasChanged: true}
 	if ret != nil {
 		if err := ret.add(values, env); err != nil {
 			return Result{}, err

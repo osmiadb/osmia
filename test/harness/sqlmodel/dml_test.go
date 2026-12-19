@@ -319,3 +319,100 @@ func TestOrderByAndLimitChooseTheRowsOfAWrite(t *testing.T) {
 		t.Error("an UPDATE with AS that reads the row by the name of its table binds")
 	}
 }
+
+func TestSameStoredValueAndNoOpWriteElision(t *testing.T) {
+	str := history.StringValue
+	j := history.JSONValue
+	i64 := history.Int64Value
+	f64 := history.Float64Value
+
+	for _, c := range []struct {
+		name      string
+		a, b      sqlmodel.Value
+		want      bool
+		wantSameV bool
+	}{
+		{"null eq", history.NullValue(), history.NullValue(), true, true},
+		{"float64 -0 vs 0", f64(-0.0), f64(0.0), true, true},
+		{"json 1 vs 1.0", j(`{"a":1}`), j(`{"a":1.0}`), false, true},
+		{"json -0 vs 0", j(`-0`), j(`0`), false, true},
+		{"json key order", j(`{"a":1,"b":2}`), j(`{"a":1,"b":2}`), true, true},
+		{"struct json 1 vs 1.0", history.StructValue(j(`{"a":1}`)), history.StructValue(j(`{"a":1.0}`)), false, true},
+		{"map json 1 vs 1.0", history.MapValue(history.MapEntry{Key: str("k"), Value: j(`{"a":1}`)}), history.MapValue(history.MapEntry{Key: str("k"), Value: j(`{"a":1.0}`)}), false, true},
+		{"array struct json -0 vs 0", history.ArrayValue(history.StructValue(j(`-0`))), history.ArrayValue(history.StructValue(j(`0`))), false, true},
+	} {
+		if got := sqlmodel.SameStoredValue(c.a, c.b); got != c.want {
+			t.Errorf("%s: SameStoredValue = %v, want %v", c.name, got, c.want)
+		}
+		if got := sqlmodel.SameValue(c.a, c.b); got != c.wantSameV {
+			t.Errorf("%s: SameValue = %v, want %v", c.name, got, c.wantSameV)
+		}
+	}
+
+	const idDoc catalog.ObjectID = 350
+	doc := catalog.NewTable(idDoc)
+	dk := must(doc.AddColumn("k", types.Of(types.Int64)))
+	must(doc.AddColumn("j", types.Of(types.JSON)))
+	if err := doc.SetPrimaryKey("doc_pk", []catalog.ColumnID{dk}); err != nil {
+		t.Fatal(err)
+	}
+	c := sqlmodel.NewCatalog()
+	if err := c.PutTable("doc", doc); err != nil {
+		t.Fatal(err)
+	}
+	st := sqlmodel.NewState(c)
+	tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{})
+
+	ins, err := exec(t, tx, st, `INSERT INTO doc (k, j) VALUES (1, JSON '{"a":1}'), (2, JSON '{"a":1}')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ins.HasMatched || !ins.HasChanged || ins.ChangedCount != 2 || ins.Outcomes.Count != 2 || ins.Outcomes.ChangedCount != 2 || ins.Outcomes.HasMatched {
+		t.Fatalf("INSERT counts = %+v outcomes=%+v", ins, ins.Outcomes)
+	}
+
+	// Unchanged row 1 emits no Write; JSON 1 -> 1.0 on row 2 emits a Write.
+	upd, err := exec(t, tx, st, `UPDATE doc SET j = CASE WHEN k = 1 THEN JSON '{"a": 1}' ELSE JSON '{"a": 1.0}' END ORDER BY k RETURNING k`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !upd.HasMatched || upd.MatchedCount != 2 || !upd.HasChanged || upd.ChangedCount != 1 {
+		t.Errorf("UPDATE counts = (hasM=%v m=%d hasC=%v c=%d), want (true 2 true 1)", upd.HasMatched, upd.MatchedCount, upd.HasChanged, upd.ChangedCount)
+	}
+	if len(upd.Writes) != 1 || *upd.Writes[0].New[0].Int64 != 2 {
+		t.Errorf("UPDATE Writes = %+v, want only row k=2", upd.Writes)
+	}
+	if want := [][]sqlmodel.Value{{i64(1)}, {i64(2)}}; !reflect.DeepEqual(upd.Rows, want) {
+		t.Errorf("UPDATE RETURNING = %v, want %v", upd.Rows, want)
+	}
+
+	// DO UPDATE: row 1 unchanged (matched=1, changed=0), row 2 changed (matched=1, changed=1), row 3 inserted (changed=1).
+	up, err := exec(t, tx, st, `INSERT INTO doc (k, j) VALUES (1, JSON '{"a":1}'), (2, JSON '{"a":2}'), (3, JSON '{"a":3}') ON CONFLICT (k) DO UPDATE SET j = excluded.j RETURNING k`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !up.HasMatched || up.MatchedCount != 2 || !up.HasChanged || up.ChangedCount != 2 {
+		t.Errorf("DO UPDATE counts = (hasM=%v m=%d hasC=%v c=%d), want (true 2 true 2)", up.HasMatched, up.MatchedCount, up.HasChanged, up.ChangedCount)
+	}
+	if up.Outcomes.Count != 3 || up.Outcomes.MatchedCount != 2 || up.Outcomes.ChangedCount != 2 || !slices.Equal(up.Outcomes.Returned, []uint32{0, 1, 2}) {
+		t.Errorf("DO UPDATE outcomes = %+v, want count=3 matched=2 changed=2 returned=[0 1 2]", up.Outcomes)
+	}
+	if len(up.Writes) != 2 {
+		t.Errorf("DO UPDATE Writes = %d, want 2 (rows 2 and 3)", len(up.Writes))
+	}
+
+	// Duplicate target after unchanged DO UPDATE row still fails (strict) and skips (ON ROW ERROR SKIP).
+	if _, err := exec(t, tx, st, `INSERT INTO doc (k, j) VALUES (1, JSON '{"a":1}'), (1, JSON '{"a":9}') ON CONFLICT (k) DO UPDATE SET j = excluded.j`); failsOf(err)&sqlmodel.FailRequest == 0 {
+		t.Errorf("duplicate after unchanged DO UPDATE strict = %v, want INVALID_REQUEST", err)
+	}
+	skip, err := exec(t, tx, st, `INSERT INTO doc (k, j) VALUES (1, JSON '{"a":1}'), (1, JSON '{"a":9}') ON CONFLICT (k) DO UPDATE SET j = excluded.j ON ROW ERROR SKIP RETURNING k`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if skip.Outcomes.Count != 1 || skip.Outcomes.MatchedCount != 1 || skip.Outcomes.ChangedCount != 0 || skip.Outcomes.Failed[1] != sqlmodel.FailUnique {
+		t.Errorf("duplicate after unchanged DO UPDATE SKIP outcomes = %+v", skip.Outcomes)
+	}
+	if len(skip.Writes) != 0 {
+		t.Errorf("unchanged DO UPDATE SKIP Writes = %d, want 0", len(skip.Writes))
+	}
+}

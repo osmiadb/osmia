@@ -112,12 +112,16 @@ type Change struct {
 // a statement whose input rows have positions gave for each of them, or
 // nil; and Writes, the changes of the rows that the statement made.
 type Result struct {
-	Columns  []catalog.Column
-	Rows     [][]Value
-	Limit    int
-	Fails    Failures
-	Outcomes *RowOutcomes
-	Writes   []Write
+	Columns      []catalog.Column
+	Rows         [][]Value
+	Limit        int
+	MatchedCount uint64
+	ChangedCount uint64
+	HasMatched   bool
+	HasChanged   bool
+	Fails        Failures
+	Outcomes     *RowOutcomes
+	Writes       []Write
 }
 
 // Write is the change of one row by a statement, in the layout of Def, the
@@ -345,7 +349,9 @@ func (tx *Tx) run(b *Bound) (*Result, error) {
 			return nil, &FailError{Fails: res.fails, What: "the read"}
 		}
 		tx.fails |= res.fails
-		return &Result{Columns: res.cols, Rows: res.rows, Limit: res.limit, Fails: res.fails}, nil
+		r := &Result{Columns: res.cols, Rows: res.rows, Limit: res.limit, HasMatched: true, Fails: res.fails}
+		r.MatchedCount = uint64(r.Shown())
+		return r, nil
 	case *syntax.Insert:
 		if s.OnConflict != nil || s.OnRowErrorSkip {
 			n, indexed := RowInputs(s, b.params)
@@ -576,7 +582,13 @@ func (tx *Tx) delete(qr *queryRun, s *syntax.Delete) (*Result, error) {
 	if f != 0 {
 		return nil, &FailError{Fails: f | tx.fails, What: "the DELETE of the table " + w.name}
 	}
-	return tx.returning(qr, deleted)
+	res, err := tx.returning(qr, deleted)
+	if err != nil {
+		return nil, err
+	}
+	res.HasMatched, res.HasChanged = true, true
+	res.MatchedCount, res.ChangedCount = uint64(len(rows)), uint64(len(rows))
+	return res, nil
 }
 
 // update runs the UPDATE s. A column of SET that the table does not have
@@ -606,7 +618,13 @@ func (tx *Tx) update(qr *queryRun, s *syntax.Update) (*Result, error) {
 		for k, r := range rows {
 			matched[k] = r.Values
 		}
-		return tx.returning(qr, matched)
+		res, err := tx.returning(qr, matched)
+		if err != nil {
+			return nil, err
+		}
+		res.HasMatched, res.HasChanged = true, true
+		res.MatchedCount = uint64(len(rows))
+		return res, nil
 	}
 	var next [][]Value
 	for _, r := range rows {
@@ -661,9 +679,12 @@ func (tx *Tx) update(qr *queryRun, s *syntax.Update) (*Result, error) {
 			tx.put(rowRef{table: t.ID, key: rows[k].Key}, write{def: t, row: rows[k].Values, deleted: true})
 		}
 	}
-	changes := make([]rowChange, len(next))
+	var changes []rowChange
 	for k, row := range next {
 		key := newKeys[k]
+		if key == rows[k].Key && sameStoredValues(rows[k].Values, row) {
+			continue
+		}
 		if key != rows[k].Key {
 			taken, err := tx.exists(t, key)
 			if err != nil {
@@ -674,16 +695,24 @@ func (tx *Tx) update(qr *queryRun, s *syntax.Update) (*Result, error) {
 			}
 		}
 		tx.put(rowRef{table: t.ID, key: key}, write{def: t, row: row})
-		changes[k] = rowChange{old: rows[k].Values, new: row}
+		changes = append(changes, rowChange{old: rows[k].Values, new: row})
 	}
-	f, err := tx.applyRules(qr.b, w.rules, changes)
+	if len(changes) > 0 {
+		f, err := tx.applyRules(qr.b, w.rules, changes)
+		if err != nil {
+			return nil, err
+		}
+		if f != 0 {
+			return nil, &FailError{Fails: f | tx.fails, What: what}
+		}
+	}
+	res, err := tx.returning(qr, next)
 	if err != nil {
 		return nil, err
 	}
-	if f != 0 {
-		return nil, &FailError{Fails: f | tx.fails, What: what}
-	}
-	return tx.returning(qr, next)
+	res.HasMatched, res.HasChanged = true, true
+	res.MatchedCount, res.ChangedCount = uint64(len(rows)), uint64(len(changes))
+	return res, nil
 }
 
 // insertRow is a row that an INSERT writes: the text of its key, its
@@ -753,10 +782,13 @@ func (tx *Tx) insert(qr *queryRun, s *syntax.Insert) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	res.HasChanged, res.ChangedCount = true, uint64(len(written))
 	if n, indexed := RowInputs(s, qr.b.params); indexed {
 		res.Outcomes = NewRowOutcomes(n, s.Returning != nil)
+		res.Outcomes.HasChanged = true
 		for i := range n {
 			res.Outcomes.Wrote(i)
+			res.Outcomes.ChangedCount++
 		}
 	}
 	return res, nil
@@ -1266,6 +1298,10 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 		return nil, fmt.Errorf("the INSERT has %d input rows, and its tuples are %d", n, len(tuples))
 	}
 	out := NewRowOutcomes(len(tuples), s.Returning != nil)
+	out.HasChanged = true
+	if s.OnConflict != nil && !s.OnConflict.DoNothing {
+		out.HasMatched = true
+	}
 	what := "the INSERT into the table " + w.name
 	var stmtFails Failures
 	var written [][]Value
@@ -1385,39 +1421,43 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 				ch, key = rowChange{old: old, new: next}, ref
 			}
 		}
-		if s.OnRowErrorSkip {
-			f, link, err := tx.rowFails(qr.b, w, ch, key)
-			if err != nil {
-				return nil, err
-			}
-			if f != 0 {
-				if ch.old == nil {
-					unused()
+		rowChanged := ch.old == nil || !sameStoredValues(ch.old, ch.new)
+		if rowChanged {
+			if s.OnRowErrorSkip {
+				f, link, err := tx.rowFails(qr.b, w, ch, key)
+				if err != nil {
+					return nil, err
 				}
-				fail(f, link, "")
-				continue
+				if f != 0 {
+					if ch.old == nil {
+						unused()
+					}
+					fail(f, link, "")
+					continue
+				}
+			} else if ch.old == nil {
+				taken, err := tx.exists(t, key)
+				if err != nil {
+					return nil, err
+				}
+				if taken {
+					stmtFails |= FailUnique
+					break
+				}
 			}
-		} else if ch.old == nil {
-			taken, err := tx.exists(t, key)
-			if err != nil {
-				return nil, err
+			tx.put(rowRef{table: t.ID, key: key}, write{def: t, row: ch.new})
+			if s.OnRowErrorSkip {
+				f, err := tx.applyRules(qr.b, w.rules, []rowChange{ch})
+				if err != nil {
+					return nil, err
+				}
+				if f != 0 {
+					return nil, fmt.Errorf("the rules of the table %s fail a row that passed its checks: %s", w.name, f)
+				}
+			} else {
+				changes = append(changes, ch)
 			}
-			if taken {
-				stmtFails |= FailUnique
-				break
-			}
-		}
-		tx.put(rowRef{table: t.ID, key: key}, write{def: t, row: ch.new})
-		if s.OnRowErrorSkip {
-			f, err := tx.applyRules(qr.b, w.rules, []rowChange{ch})
-			if err != nil {
-				return nil, err
-			}
-			if f != 0 {
-				return nil, fmt.Errorf("the rules of the table %s fail a row that passed its checks: %s", w.name, f)
-			}
-		} else {
-			changes = append(changes, ch)
+			out.ChangedCount++
 		}
 		if ch.old == nil {
 			if r.numbered {
@@ -1427,6 +1467,8 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 			if s.Query == nil {
 				tx.inserted[t.ID] = write{def: t, row: ch.new}
 			}
+		} else {
+			out.MatchedCount++
 		}
 		touched[key] = true
 		written = append(written, ch.new)
@@ -1435,7 +1477,7 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 	if stmtFails != 0 {
 		return nil, &FailError{Fails: stmtFails | tx.fails, What: what}
 	}
-	if !s.OnRowErrorSkip {
+	if !s.OnRowErrorSkip && len(changes) > 0 {
 		f, err := tx.applyRules(qr.b, w.rules, changes)
 		if err != nil {
 			return nil, err
@@ -1455,6 +1497,8 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 		return nil, err
 	}
 	res.Outcomes = out
+	res.HasMatched, res.HasChanged = out.HasMatched, out.HasChanged
+	res.MatchedCount, res.ChangedCount = out.MatchedCount, out.ChangedCount
 	return res, nil
 }
 
@@ -1550,10 +1594,20 @@ func (tx *Tx) uniqueFails(r *tableRules) (Failures, error) {
 // each of them: the rows that it wrote, the rows that ON ROW ERROR SKIP
 // skipped, and the input row of each row of RETURNING.
 type RowOutcomes struct {
-	// N is the number of the input rows, and Count the number of the rows
-	// that the statement wrote.
+	// N is the number of the input rows, and Count is the legacy single
+	// count of the rows that the statement accepted.
 	N     int
 	Count uint64
+	// MatchedCount is the number of conflicted rows that passed DO UPDATE
+	// WHERE when HasMatched is true.
+	MatchedCount uint64
+	// ChangedCount is the number of rows inserted or changed when HasChanged
+	// is true.
+	ChangedCount uint64
+	// HasMatched reports whether MatchedCount applies to the statement.
+	HasMatched bool
+	// HasChanged reports whether ChangedCount applies to the statement.
+	HasChanged bool
 	// Failed holds the reasons of the errors with which each input row that
 	// the statement skips can fail, by its position. Link and Column hold
 	// the link of a REFERENCE_VIOLATION and the column of a

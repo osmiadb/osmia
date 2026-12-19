@@ -53,6 +53,37 @@ func equal(a, b Value, strict bool) bool {
 	return a.scale == b.scale && a.i == b.i && a.j == b.j && a.s == b.s
 }
 
+// SameStoredValue reports whether a and b hold the same canonical stored
+// value observable by a query: both NULL, or values of the same kind whose
+// stored forms match. Non-JSON scalars match Equal, JSON compares canonical
+// normalized text byte-for-byte (so 1 and 1.0, or -0 and 0, differ while
+// reordered object keys match), and Array, Struct, and Map compare their
+// elements, fields, and entries recursively.
+func SameStoredValue(a, b Value) bool {
+	if a.kind != b.kind {
+		return false
+	}
+	switch a.kind {
+	case JSON:
+		return a.s == b.s
+	case Array, Struct, Map:
+		if len(a.elems) != len(b.elems) {
+			return false
+		}
+		for i := range a.elems {
+			if !SameStoredValue(a.elems[i], b.elems[i]) {
+				return false
+			}
+		}
+		return true
+	case Bool, Int64, Uint64, Decimal, Float64, String, Bytes, UUID,
+		Timestamp, Date, Interval, Nominal:
+	}
+	// Each scalar value has one representation: a DECIMAL has no zeros at
+	// the end of its coefficient, and a FLOAT64 is not -0.0.
+	return a.scale == b.scale && a.i == b.i && a.j == b.j && a.s == b.s
+}
+
 // WriteHash writes v to h, so that two values that Equal finds equal write
 // the same bytes, and a lookup can compare a value only with the values of
 // its hash. A JSON value writes its content as jsonvalue.WriteHash does:

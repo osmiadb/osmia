@@ -32,17 +32,31 @@ import (
 // SKIP, the rows have positions, so such a row fails alone, and the first
 // change stays.
 
+// upsertOutcome classifies a row accepted by an INSERT ... ON CONFLICT.
+type upsertOutcome uint8
+
+const (
+	upsertInserted upsertOutcome = iota
+	upsertUpdated
+	upsertUnchanged
+)
+
 // upserted is what an INSERT ... ON CONFLICT keeps of the rows that it
-// wrote, up to its end.
+// accepted, up to its end.
 type upserted struct {
 	checks access.Checks
 	// keys holds the key of each row that the statement inserted or
-	// changed, when it has DO UPDATE.
+	// matched for DO UPDATE, when it has DO UPDATE.
 	keys map[string]bool
-	// rows holds the rows that the statement wrote, in their order, when it
-	// has RETURNING, and n counts them.
+	// rows holds the rows that the statement accepted, in their order, when
+	// it has RETURNING.
 	rows []access.Row
-	n    uint64
+	// inserted counts newly inserted rows, matched counts conflicted rows
+	// that passed DO UPDATE WHERE (including unchanged rows), and changed
+	// counts inserted rows plus DO UPDATE rows whose stored values changed.
+	inserted uint64
+	matched  uint64
+	changed  uint64
 	// wrote is true when the statement wrote a row.
 	wrote bool
 	// returned collects the position of the input row of each row of rows,
@@ -106,7 +120,17 @@ func (r *writeRun) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 	if u.wrote {
 		access.Wrote(r.tx, t)
 	}
-	res, err := r.returned(p.Returning, u.n, u.rows, env)
+	counts := Result{Count: u.inserted, ChangedCount: u.changed, HasChanged: true}
+	if p.OnConflict.Update != nil {
+		counts = Result{
+			Count:        u.inserted + u.matched,
+			MatchedCount: u.matched,
+			ChangedCount: u.changed,
+			HasMatched:   true,
+			HasChanged:   true,
+		}
+	}
+	res, err := r.returned(p.Returning, counts, u.rows, env)
 	if err != nil {
 		return Result{}, err
 	}
@@ -115,17 +139,21 @@ func (r *writeRun) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 }
 
 // upsertRow decides the row row of an INSERT ... ON CONFLICT into the table
-// t, the row n of of, and keeps what it wrote in u. It inserts the row when
+// t, the row n of of, and keeps what it accepted in u. It inserts the row when
 // the row conflicts with no row of t on a key of ON CONFLICT, and reports
 // whether it did. A key that holds a row for the row ends the search, in
 // the order of the keys. With such a row, DO NOTHING writes nothing, and DO
-// UPDATE changes that row when its WHERE holds for the row of t and the row
-// as excluded. A value that SET writes to an AUTO_INCREMENT column raises
-// its counter. An assignment whose OPTIONAL item the request omits keeps
-// the value of its column; when the request omits every assignment, DO
-// UPDATE writes nothing, and counts the row of t as it is. Each generated
-// column of the row after SET gets the value of its expression, and the row
-// then meets the CHECK constraints of t.
+// UPDATE evaluates the assignments when its WHERE holds for the row of t and
+// the row as excluded. Each generated column of the row after SET gets the
+// value of its expression, and the row then meets the column and CHECK rules
+// of t before change detection compares old and next with
+// types.SameStoredValue. When the stored column values are unchanged, or when
+// the request omits every assignment of SET, DO UPDATE emits no physical
+// write and raises no AUTO_INCREMENT counter, while still recording the key
+// in u.keys, counting the row as matched, and holding old for RETURNING.
+// When at least one column changes, a value that SET writes to an
+// AUTO_INCREMENT column raises its counter and the row is written and
+// counted as both matched and changed.
 //
 // A row that DO UPDATE would change a second time fails the statement with
 // INVALID_REQUEST, or, with ON ROW ERROR SKIP, fails with the
@@ -152,7 +180,7 @@ func (r *writeRun) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row a
 		if err := r.applyRow(p, t, u, of, access.Change{New: &row, N: n}); err != nil {
 			return false, err
 		}
-		return true, u.add(r.run, p, row, n)
+		return true, u.add(r.run, p, row, n, upsertInserted)
 	}
 	set := p.OnConflict.Update
 	if set == nil {
@@ -171,13 +199,10 @@ func (r *writeRun) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row a
 	}
 	used := usedAssignments(set.Optional, env)
 	if len(used) == 0 {
-		return false, u.add(r.run, p, old, n)
+		return false, u.add(r.run, p, old, n, upsertUnchanged)
 	}
 	values := slices.Clone(old.Values)
 	if err := assign(values, both, set.Targets, set.Values, used, env); err != nil {
-		return false, err
-	}
-	if err := r.number(*t, usedAutoColumns(set.AutoIncrement, set.Targets, used), values); err != nil {
 		return false, err
 	}
 	next, err := encodeRow(*t, values, p.Generated, env)
@@ -187,10 +212,16 @@ func (r *writeRun) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row a
 	if err := checkRow(p.Table, next.Values, env); err != nil {
 		return false, err
 	}
+	if sameStoredRow(old.Values, next.Values, len(t.Def.Columns)) {
+		return false, u.add(r.run, p, old, n, upsertUnchanged)
+	}
+	if err := r.number(*t, usedAutoColumns(set.AutoIncrement, set.Targets, used), next.Values); err != nil {
+		return false, err
+	}
 	if err := r.applyRow(p, t, u, of, access.Change{Old: &old, New: &next, N: n}); err != nil {
 		return false, err
 	}
-	return false, u.add(r.run, p, next, n)
+	return false, u.add(r.run, p, next, n, upsertUpdated)
 }
 
 // applyRow writes the change ch of the INSERT ... ON CONFLICT of the plan p
@@ -230,11 +261,20 @@ func changedTwice(t access.Table, k catalog.Key, which dberr.Msg) error {
 		dberr.FieldIdent(reasons.MetadataConstraint, name))
 }
 
-// add keeps the row row, which the statement of the plan p wrote for its
-// input row i, and counts it. It counts what it keeps in the working memory
-// of the statement.
-func (u *upserted) add(r *run, p *plan.Insert, row access.Row, i int) error {
-	u.n++
+// add keeps the row row, which the statement of the plan p accepted for its
+// input row i with outcome, and counts it. It counts what it keeps in the
+// working memory of the statement.
+func (u *upserted) add(r *run, p *plan.Insert, row access.Row, i int, outcome upsertOutcome) error {
+	switch outcome {
+	case upsertInserted:
+		u.inserted++
+		u.changed++
+	case upsertUpdated:
+		u.matched++
+		u.changed++
+	case upsertUnchanged:
+		u.matched++
+	}
 	if u.keys != nil {
 		if err := r.acct.Hold(len(row.Key())); err != nil {
 			return err

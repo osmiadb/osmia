@@ -61,7 +61,8 @@ func explain(tx SchemaUseRecorder, acct *account.Statement, p *plan.Explain) (Re
 			return Result{}, err
 		}
 	}
-	return Result{Count: uint64(len(res.rows)), Columns: explainColumns, Rows: res.rows}, nil
+	n := uint64(len(res.rows))
+	return Result{Count: n, MatchedCount: n, HasMatched: true, Columns: explainColumns, Rows: res.rows}, nil
 }
 
 // keyOrdered returns the value of the column key_ordered of a read with the

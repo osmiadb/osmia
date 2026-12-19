@@ -2622,7 +2622,7 @@ func execUpdate(db *ShadowDB, ten string, ps *PlannedStmt, t *TableDef, rec *rea
 		return StepResult{}, nil, WriteFootprint{}, false, err
 	}
 	var totalWrites WriteFootprint
-	var newRows []ShadowRow
+	var matchedCount, changedCount uint64
 	for _, old := range matched {
 		nextVals := slices.Clone(old.Values)
 		if stmt.IncV {
@@ -2633,6 +2633,7 @@ func execUpdate(db *ShadowDB, ten string, ps *PlannedStmt, t *TableDef, rec *rea
 				nextVals[col] = stmt.SetVals[i]
 			}
 		}
+		matchedCount++
 		oldPK := ExtractPK(t, old.Values)
 		fp, err := db.ApplyMutation(Mutation{
 			Kind:      MutUpdateIndexedCol,
@@ -2644,6 +2645,10 @@ func execUpdate(db *ShadowDB, ten string, ps *PlannedStmt, t *TableDef, rec *rea
 		if err != nil {
 			return StepResult{}, nil, WriteFootprint{}, false, err
 		}
+		if len(fp.Keys) == 0 && len(fp.Ranges) == 0 {
+			continue
+		}
+		changedCount++
 		totalWrites.Keys = append(totalWrites.Keys, fp.Keys...)
 		// Record non-NULL uniqueCheck reads for any changed UNIQUE entry.
 		recordUniqueChecks(t, ten, &old, nextVals, rec)
@@ -2666,9 +2671,8 @@ func execUpdate(db *ShadowDB, ten string, ps *PlannedStmt, t *TableDef, rec *rea
 				})
 			}
 		}
-		newRows = append(newRows, ShadowRow{RowID: old.RowID, Values: nextVals})
 	}
-	return StepResult{AffectedCount: uint64(len(newRows))}, rec.reads, totalWrites, len(newRows) > 0, nil
+	return StepResult{AffectedCount: matchedCount}, rec.reads, totalWrites, changedCount > 0, nil
 }
 
 func execDelete(db *ShadowDB, ten string, ps *PlannedStmt, t *TableDef, rec *readRecorder) (StepResult, []ReadSpan, WriteFootprint, bool, error) {
@@ -2829,6 +2833,9 @@ func execUpsert(db *ShadowDB, ten string, ps *PlannedStmt, t *TableDef, rec *rea
 	})
 	if err != nil {
 		return StepResult{}, nil, WriteFootprint{}, false, err
+	}
+	if len(fp.Keys) == 0 && len(fp.Ranges) == 0 {
+		return StepResult{AffectedCount: 1}, rec.reads, fp, false, nil
 	}
 	recordUniqueChecks(t, ten, matched, nextVals, rec)
 	return StepResult{AffectedCount: 1}, rec.reads, fp, true, nil

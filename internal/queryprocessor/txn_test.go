@@ -358,6 +358,7 @@ func query(t *testing.T, l *Processor, sql string) exec.Result {
 		t.Fatalf("Query %q: %v", sql, err)
 	}
 	res.Count = uint64(len(res.Rows))
+	res.MatchedCount, res.HasMatched = res.Count, true
 	return res.Result
 }
 

@@ -176,7 +176,7 @@ func dumpTo(b *strings.Builder, n any) {
 	case *Type:
 		switch n.Kind {
 		case TypeDecimal:
-			list(typeName(n.Kind), n.Precision, n.Scale)
+			list(typeName(n.Kind), strconv.Itoa(n.Precision), strconv.Itoa(n.Scale))
 		case TypeArray, TypeNullable:
 			list(typeName(n.Kind), n.Elem)
 		case TypeMap:

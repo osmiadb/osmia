@@ -1,6 +1,11 @@
 package syntax
 
-import "github.com/osmiadb/osmia/internal/gen/defs/operators"
+import (
+	"math"
+	"strconv"
+
+	"github.com/osmiadb/osmia/internal/gen/defs/operators"
+)
 
 // The levels of the operators: the precedence of each level of the list of
 // the operators, from 1 for the loosest. The precedences of two levels next
@@ -705,9 +710,9 @@ func (p *parser) typ() *Type {
 	case TypeDecimal:
 		p.expect(tLParen)
 		p.enter()
-		typ.Precision = p.intLit()
+		typ.Precision = p.intArg()
 		p.expect(tComma)
-		typ.Scale = p.intLit()
+		typ.Scale = p.intArg()
 		p.leave()
 		p.expect(tRParen)
 	case TypeArray, TypeNullable:
@@ -743,8 +748,13 @@ func (p *parser) typ() *Type {
 	return typ
 }
 
-// intLit parses an integer literal.
-func (p *parser) intLit() *Literal {
+// intArg parses a non-negative integer argument of a type such as
+// DECIMAL(p, s). A value that overflows int saturates to math.MaxInt.
+func (p *parser) intArg() int {
 	t := p.expect(tInt)
-	return &Literal{At: t.pos, Kind: LiteralInt, Text: t.text}
+	n, err := strconv.Atoi(t.text)
+	if err != nil {
+		return math.MaxInt
+	}
+	return n
 }

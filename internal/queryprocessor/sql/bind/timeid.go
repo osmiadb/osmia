@@ -276,16 +276,21 @@ func within(err error, c *call, at int) error {
 
 func formatTimestampMsg(t time.Time) dberr.Msg {
 	u := t.UTC()
+	y := u.Year()
+	year := dberr.Sprintf("%04d", y)
+	if y < 0 {
+		year = dberr.Sprintf("-%04d", -y)
+	}
 	ns := u.Nanosecond()
 	if ns == 0 {
-		return dberr.Sprintf("%04d-%02d-%02dT%02d:%02d:%02dZ", u.Year(), int(u.Month()), u.Day(), u.Hour(), u.Minute(), u.Second())
+		return dberr.Sprintf("%s-%02d-%02dT%02d:%02d:%02dZ", year, int(u.Month()), u.Day(), u.Hour(), u.Minute(), u.Second())
 	}
 	digits := 9
 	for digits > 0 && ns%10 == 0 {
 		ns /= 10
 		digits--
 	}
-	return dberr.Sprintf("%04d-%02d-%02dT%02d:%02d:%02d.%0*dZ", u.Year(), int(u.Month()), u.Day(), u.Hour(), u.Minute(), u.Second(), digits, ns)
+	return dberr.Sprintf("%s-%02d-%02dT%02d:%02d:%02d.%0*dZ", year, int(u.Month()), u.Day(), u.Hour(), u.Minute(), u.Second(), digits, ns)
 }
 
 func (scalars) Uuidv7(functions.Signature) scalarKernel {

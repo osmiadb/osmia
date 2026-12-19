@@ -72,7 +72,7 @@ func queue(name *syntax.ObjectName, c catalog.Reader) (*catalog.Queue, string, e
 // IF NOT EXISTS, a name that an object already has binds to Nothing, and the
 // statement does not check its definition.
 func (b binder) bindCreateQueue(s *syntax.CreateQueue) (Statement, error) {
-	n, err := b.newObject(s.Name, s.IfNotExists, catalog.ObjectQueue)
+	n, err := b.newObject(s.Name, s.IfNotExists, objQueue)
 	if err != nil || n == nil {
 		return nothingOr(n, err)
 	}

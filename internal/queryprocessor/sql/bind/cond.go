@@ -30,14 +30,14 @@ import (
 // conditional returns the check of the conditional expression that SQL
 // writes as a call of the function name: COALESCE or NULLIF. It returns nil
 // for another name.
-func conditional(name string) func(b binder, e *syntax.Call, sc *scope, want expect) (*Expr, error) {
+func conditional(name string) (func(b binder, e *syntax.Call, sc *scope, want expect) (*Expr, error), dberr.Msg) {
 	switch name {
 	case "coalesce":
-		return compileCoalesce
+		return compileCoalesce, dberr.Sprintf("coalesce")
 	case "nullif":
-		return compileNullif
+		return compileNullif, dberr.Sprintf("nullif")
 	}
-	return nil
+	return nil, dberr.Msg{}
 }
 
 // compileAlike checks the expressions es in the scope sc: a group of values

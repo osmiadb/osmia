@@ -57,7 +57,8 @@ func (b binder) readsAcross(across bool) {
 // tenant column, with its namespace.
 func tenantTypeIdent(t *catalog.Table) dberr.Ident {
 	pos, _ := t.ColumnIndex(t.TenantColumn)
-	return dberr.IdentOf(t.Columns[pos].Type)
+	target := t.Columns[pos].Type.NominalTarget()
+	return dberr.Qualified(nameIdent("schema", target.Schema), nameIdent("type", target.Name))
 }
 
 // checkTableWriteTarget rejects writes and TRUNCATE TABLE against a SHARED

@@ -166,7 +166,7 @@ func (g *grouping) written(e syntax.Expr) *Expr {
 	for i, k := range g.keys {
 		if _, isLocal := g.query.Keys[i].LocalSlot(); !isLocal && syntax.SameExpr(k, e) {
 			key := g.query.Keys[i]
-			return column(i, 0, key.name, key.typ)
+			return column(i, 0, key.name, key.nameID, key.typ)
 		}
 	}
 	return nil
@@ -177,7 +177,7 @@ func (g *grouping) written(e syntax.Expr) *Expr {
 func (g *grouping) aliased(id *syntax.Ident) *Expr {
 	for i, name := range g.aliases {
 		if name != "" && name == id.Name && readsName(id) {
-			return column(i, 0, name, g.query.Keys[i].typ)
+			return column(i, 0, name, dberr.IdentOf(id), g.query.Keys[i].typ)
 		}
 	}
 	return nil
@@ -227,16 +227,17 @@ func (s *scope) qualifies(parts []*syntax.Ident) bool {
 // offset at.
 func (g *grouping) column(c columnRef, level, at int) (*Expr, error) {
 	col := c.rel.columns[c.pos]
+	colID := c.rel.colIdent(c.pos)
 	for i, k := range g.query.Keys {
 		if slot, ok := k.LocalSlot(); ok && slot == c.rel.offset+c.pos {
-			x := column(i, 0, col.Name, k.typ)
+			x := column(i, 0, col.Name, colID, k.typ)
 			if level > 0 {
-				x = outerColumn(level, i, col.Name, k.typ)
+				x = outerColumn(level, i, col.Name, colID, k.typ)
 			}
 			return x, nil
 		}
 	}
-	return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s.%s at the offset %d is not in GROUP BY, and not in the argument of an aggregate function; a grouped query reads a column only there", c.rel.nameIdent(), nameIdent("column", col.Name), at))
+	return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s.%s at the offset %d is not in GROUP BY, and not in the argument of an aggregate function; a grouped query reads a column only there", c.rel.nameIdent(), colID, at))
 }
 
 // callsAggregate reports whether the expression e calls an aggregate

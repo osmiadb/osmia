@@ -23,15 +23,17 @@ import (
 // relation.
 type relation struct {
 	// name is the name of the relation in an error: the name that AS gives,
-	// or else the name of the table without its namespace.
-	name   string
-	nameID dberr.Ident
+	// or else the name of the object without its namespace. Absent means
+	// "the result" (in resultScope) or an unnamed definition relation.
+	name opt.Val[dberr.Ident]
 	// qualifiers are the names that refer to the relation in front of the
 	// name of a column or link: the name that AS gives, or else the name of
 	// the table, and the name with the namespace.
 	qualifiers []qualifier
-	// columns are the columns of the relation, in their order.
+	// columns are the columns of the relation, in their order. colIDs holds
+	// each column's dberr.Ident parallel to columns.
 	columns []Column
+	colIDs  []dberr.Ident
 	// reads holds the columns of the table or of the events of the
 	// relation that the statement reads, or is nil for another relation.
 	reads *ColumnSet
@@ -92,15 +94,23 @@ type memberRef struct {
 // expr returns the expression that reads the column c from the row of the
 // query level that is level levels out. 0 is the level of the expression.
 // The read belongs to item, or to no OPTIONAL item when item is absent.
+func (r *relation) colIdent(pos int) dberr.Ident {
+	if pos < len(r.colIDs) {
+		return r.colIDs[pos]
+	}
+	return dberr.Ident{}
+}
+
 func (c columnRef) expr(level int, item opt.Val[OptionalID]) *Expr {
 	col := c.rel.columns[c.pos]
+	colID := c.rel.colIdent(c.pos)
 	if pos := c.pos - c.rel.eventBase; pos >= 0 {
 		c.rel.reads.add(pos, item)
 	}
 	if level > 0 {
-		return outerColumn(level, c.rel.offset+c.pos, col.Name, col.Type)
+		return outerColumn(level, c.rel.offset+c.pos, col.Name, colID, col.Type)
 	}
-	return column(c.rel.offset+c.pos, c.rel.item, col.Name, col.Type)
+	return column(c.rel.offset+c.pos, c.rel.item, col.Name, colID, col.Type)
 }
 
 // level is what the scopes of one query level share. A query with several
@@ -198,7 +208,7 @@ func (s *scope) sibling() *scope {
 // has no name to read it by.
 func (s *scope) resultScope(cols []Column) *scope {
 	out := s.sibling()
-	out.put(&relation{name: "the result", columns: cols})
+	out.put(&relation{columns: cols})
 	return out
 }
 
@@ -206,13 +216,21 @@ func (s *scope) resultScope(cols []Column) *scope {
 // statement after the relations of s, as put does. A name alone that refers
 // to r, and to a relation of s too, fails with INVALID_REQUEST: the name in
 // front of a column would name both.
-func (r *relation) nameIdent() dberr.Ident { return r.nameID }
+func (r *relation) nameText() string {
+	id, _ := r.name.Get()
+	return id.String()
+}
+
+func (r *relation) nameIdent() dberr.Ident {
+	id, _ := r.name.Get()
+	return id
+}
 
 func (r *relation) nameMsg() dberr.Msg {
-	if r.name == "the result" {
-		return dberr.Sprintf("the result")
+	if id, ok := r.name.Get(); ok {
+		return dberr.Sprintf("%s", id)
 	}
-	return dberr.Sprintf("%s", r.nameID)
+	return dberr.Sprintf("the result")
 }
 
 func (s *scope) add(r *relation, at int) error {
@@ -416,7 +434,7 @@ func (b binder) resolveRef(ref *syntax.ColumnRef, sc *scope) (*Expr, *linkHandle
 		if err != nil {
 			return nil, nil, err
 		}
-		y.name = ref.Parts[len(ref.Parts)-1].Name
+		y.name, y.nameID = ref.Parts[len(ref.Parts)-1].Name, dberr.IdentOf(ref.Parts[len(ref.Parts)-1])
 		return y, nil, nil
 	}
 	defScope, lvl, m, fields, err := sc.resolveMember(ref)
@@ -442,14 +460,14 @@ func (b binder) resolveRef(ref *syntax.ColumnRef, sc *scope) (*Expr, *linkHandle
 				if err != nil {
 					return nil, nil, err
 				}
-				y.name = ref.Parts[len(ref.Parts)-1].Name
+				y.name, y.nameID = ref.Parts[len(ref.Parts)-1].Name, dberr.IdentOf(ref.Parts[len(ref.Parts)-1])
 				return y, nil, nil
 			}
 		}
 		if h != nil {
 			return nil, h, nil
 		}
-		x.name = ref.Parts[len(ref.Parts)-1].Name
+		x.name, x.nameID = ref.Parts[len(ref.Parts)-1].Name, dberr.IdentOf(ref.Parts[len(ref.Parts)-1])
 		return x, nil, nil
 	}
 	x, err := defScope.read(columnRef{rel: m.rel, pos: m.pos}, lvl, ref.Parts[0].At, b.optional)
@@ -467,7 +485,7 @@ func (b binder) resolveRef(ref *syntax.ColumnRef, sc *scope) (*Expr, *linkHandle
 	if err != nil {
 		return nil, nil, err
 	}
-	y.name = ref.Parts[len(ref.Parts)-1].Name
+	y.name, y.nameID = ref.Parts[len(ref.Parts)-1].Name, dberr.IdentOf(ref.Parts[len(ref.Parts)-1])
 	return y, nil, nil
 }
 

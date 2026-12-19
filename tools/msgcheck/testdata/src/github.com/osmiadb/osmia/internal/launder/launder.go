@@ -5,6 +5,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/named"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 type bad struct{ s string } // want `bad: the type implements dberr.Named`
@@ -167,4 +168,11 @@ func unsafeShapes(m map[int]named.Name, ch chan named.Name, fn func() named.Name
 	_ = (*chan named.Name)(unsafe.Pointer(&ch))   // want `is made only in its own package` `is made only in its own package`
 	_ = (*func() named.Name)(unsafe.Pointer(&fn)) // want `is made only in its own package` `is made only in its own package`
 	_ = unsafe.Pointer(&i)                        // want `is made only in its own package`
+}
+
+func forgeValidName(s string) {
+	_, _ = types.ParseName("column", s)     // want `types\.ParseName and types\.ParseOutputName may be used only`
+	_, _ = types.ParseOutputName(s, true)   // want `types\.ParseName and types\.ParseOutputName may be used only`
+	f := types.ParseName                    // want `types\.ParseName and types\.ParseOutputName may be used only`
+	_ = f
 }

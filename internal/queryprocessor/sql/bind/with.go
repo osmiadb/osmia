@@ -3,6 +3,7 @@ package bind
 import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -129,11 +130,17 @@ func (b binder) withQuery(name *syntax.TableName, sc *scope) (src Source, ok boo
 		}
 	}
 	columns := def.sq.Query.Columns
-	r := &relation{name: def.name.Name, nameID: dberr.IdentOf(def.name), columns: append([]Column(nil), columns...), at: name.Pos()}
+	nameID := dberr.IdentOf(def.name)
 	if name.Alias != nil {
-		r.name = name.Alias.Name
+		nameID = dberr.IdentOf(name.Alias)
 	}
-	r.qualifiers = []qualifier{{name: r.name}}
+	r := &relation{
+		name:       opt.Some(nameID),
+		columns:    append([]Column(nil), columns...),
+		colIDs:     append([]dberr.Ident(nil), def.sq.Query.colIDs...),
+		qualifiers: []qualifier{{name: nameID.String()}},
+		at:         name.Pos(),
+	}
 	if err := sc.add(r, name.Pos()); err != nil {
 		return nil, false, err
 	}

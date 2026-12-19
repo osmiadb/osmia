@@ -16,20 +16,21 @@ import (
 // An item that is a column alone, without AS, has the name of the column,
 // and another item without AS has no name. A name that AS gives follows
 // types.CheckOutputName, which keeps the case of a name in quotes.
-func (b binder) selectItems(list []*syntax.SelectItem, sc *scope) ([]Column, []*Expr, map[string]*Expr, error) {
+func (b binder) selectItems(list []*syntax.SelectItem, sc *scope) ([]Column, []dberr.Ident, []*Expr, map[string]*Expr, error) {
 	var cols []Column
+	var colIDs []dberr.Ident
 	var items []*Expr
 	aliases := map[string]*Expr{}
 	for _, item := range list {
 		if item.Star {
 			if len(sc.relations) == 0 {
-				return nil, nil, nil, dberr.New(reasons.InvalidRequest, "a SELECT with no FROM has no columns for '*'")
+				return nil, nil, nil, nil, dberr.New(reasons.InvalidRequest, "a SELECT with no FROM has no columns for '*'")
 			}
 			rels := sc.relations
 			if item.Table != nil {
 				r, err := sc.named(objectParts(item.Table))
 				if err != nil {
-					return nil, nil, nil, err
+					return nil, nil, nil, nil, err
 				}
 				rels = []*relation{r}
 			}
@@ -37,9 +38,10 @@ func (b binder) selectItems(list []*syntax.SelectItem, sc *scope) ([]Column, []*
 				for pos, c := range r.columns {
 					x, err := sc.read(columnRef{rel: r, pos: pos}, 0, item.At, b.optional)
 					if err != nil {
-						return nil, nil, nil, err
+						return nil, nil, nil, nil, err
 					}
 					cols = append(cols, c)
+					colIDs = append(colIDs, r.colIdent(pos))
 					items = append(items, x)
 				}
 			}
@@ -47,7 +49,7 @@ func (b binder) selectItems(list []*syntax.SelectItem, sc *scope) ([]Column, []*
 		}
 		x, target, deferred, err := b.selectItem(item.Expr, sc, len(cols))
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		if deferred != nil {
 			if b.deferred == nil {
@@ -59,25 +61,26 @@ func (b binder) selectItems(list []*syntax.SelectItem, sc *scope) ([]Column, []*
 			case target:
 				// The column gives the type, and the statement checks it.
 			case isNull(x.typ):
-				return nil, nil, nil, mismatch(item.Expr.Pos(), dberr.Sprintf("the item of the SELECT is NULL alone, which has no type; write CAST(NULL AS <type>)"))
+				return nil, nil, nil, nil, mismatch(item.Expr.Pos(), dberr.Sprintf("the item of the SELECT is NULL alone, which has no type; write CAST(NULL AS <type>)"))
 			case !x.typ.Complete():
-				return nil, nil, nil, mismatch(item.Expr.Pos(), dberr.Sprintf("the value of the parameter does not give its whole type: an empty Array or Map, or a Struct, whose fields have no names, takes its type from a column, and the item of the SELECT has none"))
+				return nil, nil, nil, nil, mismatch(item.Expr.Pos(), dberr.Sprintf("the value of the parameter does not give its whole type: an empty Array or Map, or a Struct, whose fields have no names, takes its type from a column, and the item of the SELECT has none"))
 			}
 		}
-		name := x.name
+		name, nameID := x.name, x.nameID
 		if item.Alias != nil {
 			if err := types.CheckOutputName(item.Alias.Name, item.Alias.Quoted); err != nil {
-				return nil, nil, nil, err
+				return nil, nil, nil, nil, err
 			}
-			name = item.Alias.Name
+			name, nameID = item.Alias.Name, dberr.IdentOf(item.Alias)
 			if aliases[name] == nil {
 				aliases[name] = x
 			}
 		}
 		cols = append(cols, Column{Name: name, Type: x.typ})
+		colIDs = append(colIDs, nameID)
 		items = append(items, x)
 	}
-	return cols, items, aliases, nil
+	return cols, colIDs, items, aliases, nil
 }
 
 // selectItem checks the expression e of the item of a SELECT that gives

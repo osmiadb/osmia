@@ -4,10 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/ddlsettings"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -293,15 +293,18 @@ func (b binder) useStream(name *syntax.ObjectName) (Stream, error) {
 
 // eventColumns returns the columns of a read of the events of e: the system
 // columns system, and then the columns of e.
-func eventColumns(system []catalog.StreamColumn, e *catalog.EventSchema) []Column {
+func eventColumns(system []catalog.StreamColumn, e *catalog.EventSchema) ([]Column, []dberr.Ident) {
 	out := make([]Column, 0, len(system)+len(e.Columns))
+	ids := make([]dberr.Ident, 0, len(system)+len(e.Columns))
 	for _, c := range system {
 		out = append(out, Column{Name: c.Name, Type: c.Type})
+		ids = append(ids, nameIdent("column", c.Name))
 	}
 	for _, c := range e.Columns {
 		out = append(out, Column{Name: c.Name, Type: c.Type})
+		ids = append(ids, dberr.IdentOf(c))
 	}
-	return out
+	return out, ids
 }
 
 // eventRelation returns the relation of the events of s, with the system
@@ -311,7 +314,12 @@ func eventColumns(system []catalog.StreamColumn, e *catalog.EventSchema) []Colum
 // alone, and with qualified also with its namespace.
 func eventRelation(s Stream, system []catalog.StreamColumn, qualified bool, alias *syntax.Ident) *relation {
 	e := s.Events
-	r := &relation{name: s.Object, nameID: nameIdent("object", s.Object), columns: eventColumns(system, e), reads: s.Reads, schema: s.Schema, object: s.Object, events: e, eventBase: len(system), eventsID: s.ID, eventsName: s.Schema + "." + s.Object}
+	nameID := nameIdent("object", s.Object)
+	if alias != nil {
+		nameID = dberr.IdentOf(alias)
+	}
+	cols, colIDs := eventColumns(system, e)
+	r := &relation{name: opt.Some(nameID), columns: cols, colIDs: colIDs, reads: s.Reads, schema: s.Schema, object: s.Object, events: e, eventBase: len(system), eventsID: s.ID, eventsName: s.Schema + "." + s.Object}
 	if len(e.Links) > 0 {
 		r.links = make(map[string]*catalog.Link, len(e.Links))
 		for i := range e.Links {
@@ -324,8 +332,6 @@ func eventRelation(s Stream, system []catalog.StreamColumn, qualified bool, alia
 	}
 	switch {
 	case alias != nil:
-		r.name = alias.Name
-		r.nameID = dberr.IdentOf(alias)
 		r.qualifiers = []qualifier{{name: alias.Name}}
 	case qualified:
 		r.qualifiers = []qualifier{{name: s.Object}, {schema: s.Schema, name: s.Object}}
@@ -362,18 +368,18 @@ func bareEvents(name *syntax.TableName, kind catalog.ObjectKind, c catalog.Reade
 		return err
 	}
 	full := nsName + "." + name.Name.Name.Name
-	objectType := catalog.ObjectQueue
+	objectType := objQueue
 	switch kind {
 	case catalog.KindConsumer:
-		objectType = catalog.ObjectConsumer
+		objectType = objConsumer
 	case catalog.KindSchedule:
-		objectType = catalog.ObjectSchedule
+		objectType = objSchedule
 	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindType, catalog.KindQueue:
 	}
 	fullID := qualifiedIdent(full)
 	shortID := dberr.IdentOf(name.Name.Name)
-	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("FROM %s names the %s %s, whose events FROM does not read; read them with unsettled_events(%s) or dead_letters(%s)", shortID, kindWordsMsg(objectType), fullID, shortID, shortID),
-		objectTypeField(objectType), dberr.FieldIdent(reasons.MetadataObjectName, fullID))
+	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("FROM %s names the %s %s, whose events FROM does not read; read them with unsettled_events(%s) or dead_letters(%s)", shortID, objectType.word(), fullID, shortID, shortID),
+		objectType.field(), dberr.FieldIdent(reasons.MetadataObjectName, fullID))
 }
 
 // bindCreateStream binds CREATE STREAM [IF NOT EXISTS] <stream> [(<column,
@@ -384,7 +390,7 @@ func bareEvents(name *syntax.TableName, kind catalog.ObjectKind, c catalog.Reade
 // not used. With IF NOT EXISTS, a name that an object already has binds to
 // Nothing, and the statement does not check its definition.
 func (b binder) bindCreateStream(s *syntax.CreateStream) (Statement, error) {
-	n, err := b.newObject(s.Name, s.IfNotExists, catalog.ObjectStream)
+	n, err := b.newObject(s.Name, s.IfNotExists, objStream)
 	if err != nil || n == nil {
 		return nothingOr(n, err)
 	}
@@ -412,7 +418,7 @@ type newName struct {
 // A name that an object already has fails with OBJECT_ALREADY_EXISTS
 // without IF NOT EXISTS, and a name that breaks the rules of names fails
 // with INVALID_VALUE.
-func (b binder) newObject(name *syntax.ObjectName, ifNotExists bool, objectType string) (*newName, error) {
+func (b binder) newObject(name *syntax.ObjectName, ifNotExists bool, objectType bindObjectType) (*newName, error) {
 	ns, nsName, err := namespace(name.Schema, b.catalog.Reads)
 	if err != nil {
 		return nil, err
@@ -422,18 +428,17 @@ func (b binder) newObject(name *syntax.ObjectName, ifNotExists bool, objectType 
 	if err != nil {
 		return nil, err
 	}
-	word := strings.ToLower(objectType)
 	if found {
 		if ifNotExists {
 			return nil, nil
 		}
 		nsID := schemaIdent(name.Schema)
 		fullID := dberr.Qualified(nsID, dberr.IdentOf(name.Name))
-		return nil, dberr.NewMsg(reasons.ObjectAlreadyExists, dberr.Sprintf("the namespace %s already has an object with the name of the %s %s", nsID, kindWordsMsg(objectType), fullID),
-			objectTypeField(objectType),
+		return nil, dberr.NewMsg(reasons.ObjectAlreadyExists, dberr.Sprintf("the namespace %s already has an object with the name of the %s %s", nsID, objectType.word(), fullID),
+			objectType.field(),
 			dberr.FieldIdent(reasons.MetadataObjectName, fullID))
 	}
-	if err := types.CheckName(word, n.name); err != nil {
+	if err := types.CheckName(objectType.name(), n.name); err != nil {
 		return nil, err
 	}
 	return n, nil
@@ -787,7 +792,7 @@ func (b binder) emitQuery(s *syntax.Emit, t writeRow, targets []int, parts []syn
 	}
 	for i := range n {
 		if col := t.cols[targets[i]]; !col.Type.Accepts(out.Columns[i].Type) {
-			return nil, false, mismatch(items[i].At, dberr.Sprintf("the expression has the type %s, and the column %s has the type %s", dberr.IdentOf(out.Columns[i].Type), nameIdent("column", col.Name), dberr.IdentOf(col.Type)))
+			return nil, false, mismatch(items[i].At, dberr.Sprintf("the expression has the type %s, and the column %s has the type %s", dberr.IdentOf(out.Columns[i].Type), dberr.IdentOf(col), dberr.IdentOf(col.Type)))
 		}
 	}
 	for i, e := range parts {
@@ -894,7 +899,7 @@ func (b binder) returningOf(items []*syntax.SelectItem, r *relation, committed, 
 	for _, item := range items {
 		sc.level.reads = map[int]bool{}
 		subqueries, paths := len(b.subqueries), len(b.paths)
-		c, xs, _, err := b.selectItems([]*syntax.SelectItem{item}, sc)
+		c, _, xs, _, err := b.selectItems([]*syntax.SelectItem{item}, sc)
 		if err != nil {
 			return Returning{}, nil, err
 		}

@@ -212,11 +212,10 @@ func deadLetterName(arg syntax.Expr) (*syntax.ObjectName, error) {
 	if !ok || len(ref.Parts) > 2 {
 		return nil, mismatch(arg.Pos(), dberr.Sprintf("dead_letters() takes the name of a consumer or a queue, not an expression"))
 	}
-	var schema *syntax.Ident
 	if len(ref.Parts) == 2 {
-		schema = ref.Parts[0]
+		return syntax.QualifiedObjectName(ref.Parts[0], ref.Parts[1]), nil
 	}
-	return syntax.NewObjectName(schema, ref.Parts[len(ref.Parts)-1]), nil
+	return syntax.UnqualifiedObjectName(ref.Parts[len(ref.Parts)-1]), nil
 }
 
 // deadLetterMatch binds the DLQ of the Consumer or the Queue that the
@@ -357,7 +356,7 @@ func (b binder) bindInsertDeadLetters(s *syntax.Insert) (Statement, error) {
 		return nil, err
 	}
 	for _, c := range s.Columns {
-		if err := checkDeadLetterColumn(c.Name); err != nil {
+		if err := checkDeadLetterColumn(c); err != nil {
 			return nil, err
 		}
 	}
@@ -427,10 +426,10 @@ func deadLetterRow(d *DeadLetters) writeRow {
 // dead_letters() names the column name, a system column of a DLQ that it
 // does not write: the commit gives the value, or it is the place of the
 // event in the DLQ.
-func checkDeadLetterColumn(name string) error {
+func checkDeadLetterColumn(name *syntax.Ident) error {
 	for slot, c := range catalog.DeadLetterSystemColumns() {
-		if c.Name == name && !slices.Contains(DeadLetterWritable, slot) {
-			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("INSERT INTO dead_letters() writes the column %s, which the DB gives the event; leave it out of the list of the columns", nameIdent("column", c.Name)))
+		if c.Name == name.Name && !slices.Contains(DeadLetterWritable, slot) {
+			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("INSERT INTO dead_letters() writes the column %s, which the DB gives the event; leave it out of the list of the columns", dberr.IdentOf(name)))
 		}
 	}
 	return nil

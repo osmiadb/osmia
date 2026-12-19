@@ -26,8 +26,9 @@ type Query struct {
 	// Grouping is what GROUP BY and HAVING add.
 	Grouping
 	// Columns are the columns of the result, and Items the expression of
-	// each column.
+	// each column. colIDs holds each column's dberr.Ident parallel to Columns.
 	Columns []Column
+	colIDs  []dberr.Ident
 	Items   []*Expr
 	// Distinct is true when the query gives each row of its result once:
 	// SELECT DISTINCT.
@@ -148,7 +149,7 @@ func checkCorrelated(sq *BoundSubquery) error {
 				}
 				pos, _ := t.Def.ColumnIndex(t.Def.TenantColumn)
 				if !pinsTenantColumn(part.Where, offset+pos, t.Def.TenantType) {
-					return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the correlated subquery of the CROSS TENANT query reads the TENANT KEY table %s.%s at offset %d, and the outermost AND of its WHERE has no term %s = <expression> whose expression reads no item of its FROM and has the tenant type %s; such a subquery would read every tenant for each row of the query", nameIdent("schema", t.Schema), nameIdent("table", t.Object), item.At, dberr.IdentOf(t.Def.Columns[pos]), dberr.IdentOf(t.Def.Columns[pos].Type)))
+					return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the correlated subquery of the CROSS TENANT query reads the TENANT KEY table %s.%s at offset %d, and the outermost AND of its WHERE has no term %s = <expression> whose expression reads no item of its FROM and has the tenant type %s; such a subquery would read every tenant for each row of the query", nameIdent("schema", t.Schema), nameIdent("table", t.Object), item.At, dberr.IdentOf(t.Def.Columns[pos]), tenantTypeIdent(t.Def)))
 				}
 			case *WithRef:
 				if t := readsEveryTenant(src.Query); t != nil {
@@ -632,7 +633,7 @@ func (b binder) bindSelectPart(s *syntax.Select, sc *scope) (selectPart, error) 
 		return selectPart{}, err
 	}
 	sel := selectPart{query: out, sc: sc}
-	if out.Columns, out.Items, sel.aliases, err = b.selectItems(s.Items, sc); err != nil {
+	if out.Columns, out.colIDs, out.Items, sel.aliases, err = b.selectItems(s.Items, sc); err != nil {
 		return selectPart{}, err
 	}
 	if err := b.bindDistinct(s, &sel); err != nil {

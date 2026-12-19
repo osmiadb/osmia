@@ -92,7 +92,7 @@ func consumer(name *syntax.ObjectName, c catalog.Reader) (*catalog.Consumer, cat
 // A Consumer of a Stream with TENANT KEY takes max_inflight_per_tenant, and
 // a Consumer of a Stream without it takes max_inflight.
 func (b binder) bindCreateConsumer(s *syntax.CreateConsumer) (Statement, error) {
-	n, err := b.newObject(s.Name, s.IfNotExists, catalog.ObjectConsumer)
+	n, err := b.newObject(s.Name, s.IfNotExists, objConsumer)
 	if err != nil || n == nil {
 		return nothingOr(n, err)
 	}

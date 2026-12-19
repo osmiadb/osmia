@@ -83,7 +83,7 @@ func schedule(name *syntax.ObjectName, c catalog.Reader) (*catalog.Schedule, cat
 // already has binds to Nothing, and the statement does not check the
 // settings.
 func (b binder) bindCreateSchedule(s *syntax.CreateSchedule) (Statement, error) {
-	n, err := b.newObject(s.Name, s.IfNotExists, catalog.ObjectSchedule)
+	n, err := b.newObject(s.Name, s.IfNotExists, objSchedule)
 	if err != nil || n == nil {
 		return nothingOr(n, err)
 	}

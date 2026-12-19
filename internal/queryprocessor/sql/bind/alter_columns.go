@@ -226,10 +226,10 @@ func columnOf(def *catalog.ColumnSchema, name, full string) (int, error) {
 // dependentsExist returns the DEPENDENTS_EXIST error of the drop of the
 // column column of the table full, whose name has its namespace, which the
 // member name of the table of the kind objectType reads.
-func dependentsExist(column dberr.Ident, full string, objectType string, name dberr.Ident) error {
+func dependentsExist(column dberr.Ident, full string, objectType bindObjectType, name dberr.Ident) error {
 	fullID := qualifiedIdent(full)
-	return dberr.NewMsg(reasons.DependentsExist, dberr.Sprintf("DROP COLUMN %s of the table %s: the %s %s reads the column; drop it first, in the same transaction or before", column, fullID, kindWordsMsg(objectType), name),
-		objectTypeField(objectType),
+	return dberr.NewMsg(reasons.DependentsExist, dberr.Sprintf("DROP COLUMN %s of the table %s: the %s %s reads the column; drop it first, in the same transaction or before", column, fullID, objectType.word(), name),
+		objectType.field(),
 		dberr.FieldIdent(reasons.MetadataObjectName, dberr.Qualified(fullID, name)))
 }
 
@@ -259,13 +259,13 @@ func (b binder) dropColumn(s *syntax.SchemaAlteration, a *alteration) error {
 	if isTable {
 		for _, u := range t.Uniques {
 			if slices.Contains(u.Columns, col.ID) {
-				return dependentsExist(dberr.IdentOf(col), full, catalog.ObjectConstraint, dberr.IdentOf(u))
+				return dependentsExist(dberr.IdentOf(col), full, objConstraint, dberr.IdentOf(u))
 			}
 		}
 	}
 	for _, l := range def.Links {
 		if slices.Contains(l.Columns, col.ID) {
-			return dependentsExist(dberr.IdentOf(col), full, catalog.ObjectLink, dberr.IdentOf(l))
+			return dependentsExist(dberr.IdentOf(col), full, objLink, dberr.IdentOf(l))
 		}
 	}
 	use := nameUse{table: a.def.objectID(), column: col.ID}
@@ -274,9 +274,9 @@ func (b binder) dropColumn(s *syntax.SchemaAlteration, a *alteration) error {
 			return nil
 		}
 		if k.check >= 0 {
-			return dependentsExist(dberr.IdentOf(col), full, catalog.ObjectConstraint, dberr.IdentOf(def.Checks[k.check]))
+			return dependentsExist(dberr.IdentOf(col), full, objConstraint, dberr.IdentOf(def.Checks[k.check]))
 		}
-		return dependentsExist(dberr.IdentOf(col), full, catalog.ObjectColumn, dberr.IdentOf(def.Columns[k.col]))
+		return dependentsExist(dberr.IdentOf(col), full, objColumn, dberr.IdentOf(def.Columns[k.col]))
 	})
 	if err != nil {
 		return err
@@ -296,7 +296,7 @@ func (b binder) dropColumn(s *syntax.SchemaAlteration, a *alteration) error {
 // the table in front of a column writes the new name.
 func (b binder) renameTable(s *syntax.SchemaAlteration, a *alteration) error {
 	to := s.NewName.Name
-	objectType, word := a.objectType()
+	_, word := a.objectType()
 	if err := types.CheckName(word, to); err != nil {
 		return err
 	}
@@ -312,7 +312,7 @@ func (b binder) renameTable(s *syntax.SchemaAlteration, a *alteration) error {
 	if found {
 		fullID := dberr.Qualified(schemaIdent(a.name.Schema), dberr.IdentOf(s.NewName))
 		return dberr.NewMsg(reasons.ObjectAlreadyExists, dberr.Sprintf("the namespace %s already has an object with the name of the %s %s", schemaIdent(a.name.Schema), objectKindWord(a.kind), fullID),
-			objectTypeField(objectType),
+			bindObjectTypeOfKind(a.kind).field(),
 			dberr.FieldIdent(reasons.MetadataObjectName, fullID))
 	}
 	a.rename = &Rename{Namespace: ns, From: a.name.Name.Name, To: to}

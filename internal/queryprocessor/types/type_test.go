@@ -96,3 +96,33 @@ func TestValidNameAndTypeIdentName(t *testing.T) {
 		t.Errorf("Type.IdentName = %q, want %q", typ.IdentName(), typ.String())
 	}
 }
+
+func TestTypeFieldsReturnsCloneAndNominalOfValidatesNames(t *testing.T) {
+	st, err := types.StructOf([]types.Field{{Name: "a", ID: 1, Type: types.Of(types.Int64)}})
+	if err != nil {
+		t.Fatalf("StructOf failed: %v", err)
+	}
+	fields := st.Fields()
+	fields[0].Name = "mutated_secret"
+	if got := st.Fields()[0].Name; got != "a" {
+		t.Errorf("after mutating Fields() result, Fields()[0].Name = %q, want %q", got, "a")
+	}
+	if got := st.IdentName(); got != "Struct(a INT64)" {
+		t.Errorf("after mutating Fields() result, IdentName() = %q, want %q", got, "Struct(a INT64)")
+	}
+	for _, target := range []types.NominalTarget{
+		{ID: 1, Schema: "BadSchema", Name: "ok"},
+		{ID: 1, Schema: "public", Name: "BadName"},
+		{ID: 1, Schema: "public", Name: "has space"},
+		{ID: 1, Schema: "public", Name: ""},
+	} {
+		panicked := false
+		func() {
+			defer func() { panicked = recover() != nil }()
+			types.NominalOf(target, types.Of(types.Int64))
+		}()
+		if !panicked {
+			t.Errorf("NominalOf(%+v) did not panic", target)
+		}
+	}
+}

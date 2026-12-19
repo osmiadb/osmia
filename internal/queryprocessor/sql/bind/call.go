@@ -3,6 +3,7 @@ package bind
 import (
 	"fmt"
 	"slices"
+	"sync"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
@@ -50,14 +51,14 @@ func (b binder) compileCall(e *syntax.Call, sc *scope, want expect) (*Expr, erro
 	}
 	f, ok := functions.Lookup(name)
 	if !ok {
-		compile := conditional(name)
+		compile, condMsg := conditional(name)
 		switch {
 		case compile == nil:
 			return nil, at(dberr.NewMsg(reasons.SqlSyntax, dberr.Sprintf("the DB has no function %s", dberr.IdentOf(e.Name))), e.Pos())
 		case e.Star || e.Distinct:
-			return nil, shapeError(dberr.Sprintf("%s", dberr.IdentOf(e.Name)), e)
+			return nil, shapeError(condMsg, e)
 		case e.Filter != nil:
-			return nil, filterError(dberr.Sprintf("%s", dberr.IdentOf(e.Name)), e)
+			return nil, filterError(condMsg, e)
 		}
 		return compile(b, e, sc, want)
 	}
@@ -592,7 +593,7 @@ func argTypeOf(a sqltypes.Arg, nominal bool) argType {
 			check: func(x *Expr, _ types.Type) bool {
 				return x.typ.Kind() == k || nominal && overKind(x.typ, k)
 			},
-			text: sqlTypeUpperMsg(t),
+			text: dberr.Sprintf("%s", dberr.IdentOf(t)),
 		}
 	}
 	rule, _ := a.Rule()
@@ -808,7 +809,19 @@ func resultType(r sqltypes.Result, ts []types.Type, c *call) (types.Type, error)
 // quotientScale is the least scale of a DECIMAL quotient, of / and of avg.
 const quotientScale = 9
 
+var maxDecimalTable = sync.OnceValue(func() [decimal.MaxDigits + 1]types.Type {
+	var tbl [decimal.MaxDigits + 1]types.Type
+	for s := range decimal.MaxDigits + 1 {
+		t, err := types.DecimalOf(decimal.MaxDigits, s)
+		if err != nil {
+			panic(fmt.Sprintf("bind: invalid decimal scale %d: %v", s, err))
+		}
+		tbl[s] = t
+	}
+	return tbl
+})
+
 // decimalType returns DECIMAL(38, s), for a scale s from 0 to 38.
 func decimalType(s int) types.Type {
-	return decimalTable()[decimal.MaxDigits][s]
+	return maxDecimalTable()[s]
 }

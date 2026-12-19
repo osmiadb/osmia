@@ -80,6 +80,14 @@
 //
 // A transaction that wrote a key of the catalog does not read this form. It
 // reads the catalog from its own writes over its snapshot.
+//
+// # Names for errors and logs
+//
+// Check, Column, Link, PrimaryKey, and Unique implement dberr.Named. Their
+// Name fields hold only catalog object member names checked at definition
+// time or decoded from committed catalog descriptors. Tools in
+// tools/msgcheck forbid constructing these types or writing their Name
+// fields outside package catalog.
 package catalog
 
 import (

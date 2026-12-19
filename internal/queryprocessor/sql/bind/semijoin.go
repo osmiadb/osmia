@@ -3,6 +3,7 @@ package bind
 import (
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -352,7 +353,7 @@ func (b binder) semiIn(xs []*Expr, q *BoundSubquery, sc *scope) opt.Val[SemiJoin
 		if cols[j], ok = innerColumn(y); !ok {
 			return opt.None[SemiJoin]()
 		}
-		terms = append(terms, equalOf(y, outerColumn(1, j, "", xs[j].typ)))
+		terms = append(terms, equalOf(y, outerColumn(1, j, "", dberr.Ident{}, xs[j].typ)))
 	}
 	for _, x := range andTerms(q.Query.Where) {
 		terms = append(terms, residual(x))
@@ -445,8 +446,10 @@ func (b binder) semiExists(q *BoundSubquery, sc *scope) opt.Val[SemiJoin] {
 	pull := *q.Query
 	pull.Where, pull.Items, pull.Order, pull.Distinct, pull.OrderByResult = andOf(rest), inner, nil, false, false
 	pull.Columns = make([]Column, len(inner))
+	pull.colIDs = make([]dberr.Ident, len(inner))
 	for i, x := range inner {
 		pull.Columns[i] = Column{Name: x.name, Type: x.typ}
+		pull.colIDs[i] = x.nameID
 	}
 	for _, x := range rest {
 		probe = append(probe, residual(x))
@@ -630,7 +633,7 @@ func outerOf(x *Expr, sc *scope) *Expr {
 	for _, rel := range sc.relations {
 		if pos := outerSlot - rel.offset; pos >= 0 && pos < len(rel.columns) {
 			col := rel.columns[pos]
-			return column(outerSlot, rel.item, col.Name, col.Type)
+			return column(outerSlot, rel.item, col.Name, rel.colIdent(pos), col.Type)
 		}
 	}
 	return nil

@@ -729,14 +729,7 @@ func TypeOfWith(st *syntax.Type, resolve TypeResolver) (types.Type, error) {
 		Int64:  simple,
 		Uint64: simple,
 		Decimal: func() (types.Type, error) {
-			var p, s int
-			if _, err := fmt.Sscan(st.Precision.Text, &p); err != nil {
-				return types.Type{}, fmt.Errorf("the precision of a DECIMAL: %w", err)
-			}
-			if _, err := fmt.Sscan(st.Scale.Text, &s); err != nil {
-				return types.Type{}, fmt.Errorf("the scale of a DECIMAL: %w", err)
-			}
-			return types.DecimalOf(p, s)
+			return types.DecimalOf(st.Precision, st.Scale)
 		},
 		Float64:   simple,
 		String:    simple,

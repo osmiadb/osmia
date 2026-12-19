@@ -35,7 +35,7 @@ func (b binder) returningIn(items []*syntax.SelectItem, sc *scope) (Returning, e
 		return Returning{}, nil
 	}
 	b.returning = true
-	cols, xs, _, err := b.selectItems(items, sc)
+	cols, _, xs, _, err := b.selectItems(items, sc)
 	if err != nil {
 		return Returning{}, err
 	}
@@ -64,7 +64,7 @@ func (b binder) bindInsertQuery(q *syntax.Query, w writeRow, targets []int) (*Qu
 	}
 	for i, pos := range targets {
 		if col := w.cols[pos]; !col.Type.Accepts(out.Columns[i].Type) {
-			return nil, false, false, mismatch(itemAt(q.Selects[0].Items, i), dberr.Sprintf("the column %d of the SELECT has the type %s, and the column %s has the type %s", i+1, dberr.IdentOf(out.Columns[i].Type), nameIdent("column", col.Name), dberr.IdentOf(col.Type)))
+			return nil, false, false, mismatch(itemAt(q.Selects[0].Items, i), dberr.Sprintf("the column %d of the SELECT has the type %s, and the column %s has the type %s", i+1, dberr.IdentOf(out.Columns[i].Type), dberr.IdentOf(col), dberr.IdentOf(col.Type)))
 		}
 	}
 	return out, indexed, direct, nil

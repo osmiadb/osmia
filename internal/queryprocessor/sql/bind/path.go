@@ -253,7 +253,7 @@ func (b binder) startLink(defScope *scope, lvl int, rel *relation, lnk *catalog.
 		targetDef:    targetDef,
 		targetSchema: targetSchema,
 		targetObject: targetObject,
-		pathName:     rel.name + "." + lnk.Name,
+		pathName:     rel.nameText() + "." + lnk.Name,
 		pathIdent:    dberr.Qualified(rel.nameIdent(), dberr.IdentOf(*lnk)),
 		hops:         0,
 		keys:         keys,
@@ -355,7 +355,7 @@ func (b binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr,
 		deps = append(deps, tenantExpr)
 	}
 	keys := h.keys
-	relName := h.rel.name
+	relName := h.rel.nameText()
 	enforced := h.link.Enforced
 	x := newExpr(typ, func(row []types.Value, env *Env) (types.Value, error) {
 		keyVals := make([]types.Value, len(keys))
@@ -752,7 +752,7 @@ func (b binder) compileLinkProject(h *linkHandle, items []*syntax.ProjectItem, a
 		}
 	}
 
-	relName := h.rel.name
+	relName := h.rel.nameText()
 	enforced := h.link.Enforced
 	var relPfs []relPrefetch
 	if p != nil {
@@ -1029,7 +1029,7 @@ func (b binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Lin
 			}
 		}
 	}
-	relName := child.rel.name
+	relName := child.rel.nameText()
 	childEnforced := child.link.Enforced
 	var outPfs []itemPrefetch
 	if childPath != nil {

@@ -262,12 +262,12 @@ func (b binder) checkDependents(a *alteration, column dberr.Ident) error {
 				err = dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the DEFAULT is NULL, and the column %s does not allow NULL", cID))
 			}
 			if err != nil {
-				return dependent(err, catalog.ObjectColumn, dberr.Qualified(fullID, cID), dberr.Sprintf("the DEFAULT of the column %s", cID), column, fullID)
+				return dependent(err, objColumn, dberr.Qualified(fullID, cID), dberr.Sprintf("the DEFAULT of the column %s", cID), column, fullID)
 			}
 		}
 		if c.Generated != nil {
 			if _, err := b.keptAgain(a.def, a.full, c, c.Generated, b.generatedValue); err != nil {
-				return dependent(err, catalog.ObjectColumn, dberr.Qualified(fullID, cID), dberr.Sprintf("the generated column %s", cID), column, fullID)
+				return dependent(err, objColumn, dberr.Qualified(fullID, cID), dberr.Sprintf("the generated column %s", cID), column, fullID)
 			}
 		}
 	}
@@ -278,7 +278,7 @@ func (b binder) checkDependents(a *alteration, column dberr.Ident) error {
 		}
 		if _, err := b.checkCondition(e, defRow(a.def, a.full), nil); err != nil {
 			ckID := dberr.IdentOf(ck)
-			return dependent(err, catalog.ObjectConstraint, dberr.Qualified(fullID, ckID), dberr.Sprintf("the CHECK constraint %s", ckID), column, fullID)
+			return dependent(err, objConstraint, dberr.Qualified(fullID, ckID), dberr.Sprintf("the CHECK constraint %s", ckID), column, fullID)
 		}
 	}
 	return nil
@@ -301,13 +301,13 @@ func (b binder) keptAgain(d schemaDef, full string, col catalog.Column, x *catal
 // objectType with the name name, fails with cause. An error that reports
 // no broken rule of the statement, such as a defect, is returned as it
 // is.
-func dependent(cause error, objectType string, name dberr.Ident, what dberr.Msg, column, full dberr.Ident) error {
+func dependent(cause error, objectType bindObjectType, name dberr.Ident, what dberr.Msg, column, full dberr.Ident) error {
 	e, ok := errors.AsType[*dberr.Error](cause)
 	if !ok || e.Reason() == reasons.Internal {
 		return cause
 	}
 	return dberr.NewMsg(reasons.DependentsExist, dberr.Sprintf("after the change of the column %s of the table %s, %s fails: %s; drop it first, and add it again after the change", column, full, what, e.Msg()),
-		objectTypeField(objectType),
+		objectType.field(),
 		dberr.FieldIdent(reasons.MetadataObjectName, name))
 }
 

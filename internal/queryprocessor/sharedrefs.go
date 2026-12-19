@@ -298,11 +298,11 @@ func (r *sharedRefs) objectArg(a syntax.Expr) {
 	if !ok || len(c.Parts) > 2 {
 		return
 	}
-	var schema *syntax.Ident
 	if len(c.Parts) == 2 {
-		schema = c.Parts[0]
+		r.name(syntax.QualifiedObjectName(c.Parts[0], c.Parts[1]))
+		return
 	}
-	r.name(syntax.NewObjectName(schema, c.Parts[len(c.Parts)-1]))
+	r.name(syntax.UnqualifiedObjectName(c.Parts[len(c.Parts)-1]))
 }
 
 // visit records the origins and name paths of node n during syntax.Walk. A

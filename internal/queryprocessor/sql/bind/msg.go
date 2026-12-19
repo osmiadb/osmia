@@ -59,9 +59,8 @@ func objectKindWord(k catalog.ObjectKind) dberr.Msg {
 		return dberr.Sprintf("queue")
 	case catalog.KindSchedule:
 		return dberr.Sprintf("schedule")
-	default:
-		panic(fmt.Sprintf("bind: unknown catalog.ObjectKind %d", k))
 	}
+	panic(fmt.Sprintf("bind: unknown catalog.ObjectKind %d", k))
 }
 
 func objectKindUpper(k catalog.ObjectKind) dberr.Msg {
@@ -80,67 +79,128 @@ func objectKindUpper(k catalog.ObjectKind) dberr.Msg {
 		return dberr.Sprintf("QUEUE")
 	case catalog.KindSchedule:
 		return dberr.Sprintf("SCHEDULE")
-	default:
-		panic(fmt.Sprintf("bind: unknown catalog.ObjectKind %d", k))
 	}
+	panic(fmt.Sprintf("bind: unknown catalog.ObjectKind %d", k))
 }
 
-func objectTypeField(objectType string) dberr.FieldValue {
-	switch objectType {
-	case catalog.ObjectSchema:
+type bindObjectType uint8
+
+const (
+	objSchema bindObjectType = iota + 1
+	objTable
+	objColumn
+	objIndex
+	objConstraint
+	objLink
+	objStream
+	objConsumer
+	objNominalType
+	objQueue
+	objSchedule
+)
+
+func bindObjectTypeOfKind(k catalog.ObjectKind) bindObjectType {
+	switch k {
+	case catalog.KindNamespace:
+		return objSchema
+	case catalog.KindTable:
+		return objTable
+	case catalog.KindStream:
+		return objStream
+	case catalog.KindConsumer:
+		return objConsumer
+	case catalog.KindType:
+		return objNominalType
+	case catalog.KindQueue:
+		return objQueue
+	case catalog.KindSchedule:
+		return objSchedule
+	}
+	panic(fmt.Sprintf("bind: unknown catalog.ObjectKind %d", k))
+}
+
+func (t bindObjectType) field() dberr.FieldValue {
+	switch t {
+	case objSchema:
 		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectSchema)
-	case catalog.ObjectTable:
+	case objTable:
 		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable)
-	case catalog.ObjectColumn:
+	case objColumn:
 		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectColumn)
-	case catalog.ObjectIndex:
+	case objIndex:
 		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectIndex)
-	case catalog.ObjectConstraint:
+	case objConstraint:
 		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectConstraint)
-	case catalog.ObjectLink:
+	case objLink:
 		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink)
-	case catalog.ObjectStream:
+	case objStream:
 		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectStream)
-	case catalog.ObjectConsumer:
+	case objConsumer:
 		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectConsumer)
-	case catalog.ObjectNominalType:
+	case objNominalType:
 		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectNominalType)
-	case catalog.ObjectQueue:
+	case objQueue:
 		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectQueue)
-	case catalog.ObjectSchedule:
+	case objSchedule:
 		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectSchedule)
-	default:
-		panic(fmt.Sprintf("bind: unknown object type %q", objectType))
 	}
+	panic(fmt.Sprintf("bind: unknown bindObjectType %d", t))
 }
 
-func kindWordsMsg(objectType string) dberr.Msg {
-	switch objectType {
-	case catalog.ObjectSchema:
+func (t bindObjectType) word() dberr.Msg {
+	switch t {
+	case objSchema:
 		return dberr.Sprintf("schema")
-	case catalog.ObjectTable:
+	case objTable:
 		return dberr.Sprintf("table")
-	case catalog.ObjectColumn:
+	case objColumn:
 		return dberr.Sprintf("column")
-	case catalog.ObjectIndex:
+	case objIndex:
 		return dberr.Sprintf("index")
-	case catalog.ObjectConstraint:
+	case objConstraint:
 		return dberr.Sprintf("constraint")
-	case catalog.ObjectLink:
+	case objLink:
 		return dberr.Sprintf("link")
-	case catalog.ObjectStream:
+	case objStream:
 		return dberr.Sprintf("stream")
-	case catalog.ObjectConsumer:
+	case objConsumer:
 		return dberr.Sprintf("consumer")
-	case catalog.ObjectNominalType:
+	case objNominalType:
 		return dberr.Sprintf("type")
-	case catalog.ObjectQueue:
+	case objQueue:
 		return dberr.Sprintf("queue")
-	case catalog.ObjectSchedule:
+	case objSchedule:
 		return dberr.Sprintf("schedule")
-	default:
-		panic(fmt.Sprintf("bind: unknown object type %q", objectType))
 	}
+	panic(fmt.Sprintf("bind: unknown bindObjectType %d", t))
+}
+
+func (t bindObjectType) name() string {
+	switch t {
+	case objSchema:
+		return "schema"
+	case objTable:
+		return "table"
+	case objColumn:
+		return "column"
+	case objIndex:
+		return "index"
+	case objConstraint:
+		return "constraint"
+	case objLink:
+		return "link"
+	case objStream:
+		return "stream"
+	case objConsumer:
+		return "consumer"
+	case objNominalType:
+		return "type"
+	case objQueue:
+		return "queue"
+	case objSchedule:
+		return "schedule"
+	}
+	panic(fmt.Sprintf("bind: unknown bindObjectType %d", t))
 }
 
 func alterActionMsg(a syntax.AlterAction) dberr.Msg {
@@ -191,9 +251,8 @@ func alterActionMsg(a syntax.AlterAction) dberr.Msg {
 		return dberr.Sprintf("ADD LINK")
 	case syntax.AlterDropLink:
 		return dberr.Sprintf("DROP LINK")
-	default:
-		panic(fmt.Sprintf("bind: unknown syntax.AlterAction %d", a))
 	}
+	panic(fmt.Sprintf("bind: unknown syntax.AlterAction %d", a))
 }
 
 func arithOpMsg(op syntax.BinaryOp) dberr.Msg {
@@ -212,38 +271,8 @@ func arithOpMsg(op syntax.BinaryOp) dberr.Msg {
 		syntax.OpDistinct, syntax.OpNotDistinct, syntax.OpJSON, syntax.OpJSONText,
 		syntax.OpIndex, syntax.OpField, syntax.OpProject:
 		panic(fmt.Sprintf("bind: non-arithmetic syntax.BinaryOp %d", op))
-	default:
-		panic(fmt.Sprintf("bind: unknown syntax.BinaryOp %d", op))
 	}
-}
-
-func statementClassTitle(title string) dberr.Msg {
-	switch title {
-	case "Query":
-		return dberr.Sprintf("Query")
-	case "Table DML":
-		return dberr.Sprintf("Table DML")
-	case "Stream and consumer operations (DML)":
-		return dberr.Sprintf("Stream and consumer operations (DML)")
-	case "Tenant operations":
-		return dberr.Sprintf("Tenant operations")
-	case "DDL":
-		return dberr.Sprintf("DDL")
-	case "Authentication and privileges":
-		return dberr.Sprintf("Authentication and privileges")
-	case "Job registration":
-		return dberr.Sprintf("Job registration")
-	case "Job control":
-		return dberr.Sprintf("Job control")
-	case "Operational control":
-		return dberr.Sprintf("Operational control")
-	case "Transaction control":
-		return dberr.Sprintf("Transaction control")
-	case "Lease extension":
-		return dberr.Sprintf("Lease extension")
-	default:
-		panic(fmt.Sprintf("bind: unknown statement class title %q", title))
-	}
+	panic(fmt.Sprintf("bind: unknown syntax.BinaryOp %d", op))
 }
 
 func joinIdents(parts []*syntax.Ident) dberr.Ident {

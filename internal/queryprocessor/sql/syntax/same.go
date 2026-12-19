@@ -227,7 +227,7 @@ func sameType(a, b *Type) bool {
 		return a == b
 	}
 	return a.Kind == b.Kind &&
-		sameLiteral(a.Precision, b.Precision) && sameLiteral(a.Scale, b.Scale) &&
+		a.Precision == b.Precision && a.Scale == b.Scale &&
 		sameType(a.Elem, b.Elem) && sameType(a.Key, b.Key) &&
 		sameSlice(a.Fields, b.Fields, sameTypeField) &&
 		sameObjectName(a.Name, b.Name)

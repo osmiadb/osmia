@@ -619,6 +619,14 @@ func (b binder) compileStruct(e *syntax.StructLit, sc *scope, want expect) (*Exp
 	if err != nil {
 		return nil, err
 	}
+	fieldIDs := make([]dberr.Ident, len(typ.Fields()))
+	for i, tf := range typ.Fields() {
+		if e.Fields[i].Name != nil {
+			fieldIDs[i] = dberr.IdentOf(e.Fields[i].Name)
+		} else {
+			fieldIDs[i] = nameIdent("field", tf.Name)
+		}
+	}
 	return newExpr(typ, func(row []types.Value, env *Env) (types.Value, error) {
 		vs := make([]types.Value, len(fields))
 		for i, x := range fields {
@@ -627,7 +635,7 @@ func (b binder) compileStruct(e *syntax.StructLit, sc *scope, want expect) (*Exp
 				return types.Value{}, err
 			}
 			if f := typ.Fields()[i]; v.IsNull() && !f.Type.Nullable() {
-				return types.Value{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field %s of the STRUCT(...) at the offset %d is NULL, and its type %s does not allow NULL", nameIdent("field", f.Name), e.At, dberr.IdentOf(f.Type)))
+				return types.Value{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field %s of the STRUCT(...) at the offset %d is NULL, and its type %s does not allow NULL", fieldIDs[i], e.At, dberr.IdentOf(f.Type)))
 			}
 			vs[i] = v
 		}

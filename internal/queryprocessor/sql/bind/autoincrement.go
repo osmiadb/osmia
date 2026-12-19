@@ -106,11 +106,12 @@ func (b binder) insertedColumn(e syntax.Expr) (*lastInsert, error) {
 		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the argument of last_insert_value at the offset %d is no column written as <table>.<column>; the function takes the name of a column of a table", e.Pos()))
 	}
 	parts := ref.Parts
-	var ns *syntax.Ident
+	var name *syntax.ObjectName
 	if len(parts) == 3 {
-		ns = parts[0]
+		name = syntax.QualifiedObjectName(parts[0], parts[1])
+	} else {
+		name = syntax.UnqualifiedObjectName(parts[len(parts)-2])
 	}
-	name := syntax.NewObjectName(ns, parts[len(parts)-2])
 	t, schema, err := table(name, b.catalog.Uses)
 	if err != nil {
 		return nil, err

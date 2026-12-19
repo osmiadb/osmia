@@ -740,6 +740,12 @@ func nominalColumnType(msg *internalv1.ColumnType) (types.Type, error) {
 	if target.ID == 0 || target.Schema == "" || target.Name == "" {
 		return types.Type{}, fmt.Errorf("the nominal type has no ID, schema, or name")
 	}
+	if err := types.CheckName("schema", target.Schema); err != nil {
+		return types.Type{}, fmt.Errorf("the nominal type has an invalid schema name: %w", err)
+	}
+	if err := types.CheckName("type", target.Name); err != nil {
+		return types.Type{}, fmt.Errorf("the nominal type has an invalid name: %w", err)
+	}
 	base, err := part(msg.GetElement(), "the base type of a nominal type")
 	if err != nil {
 		return types.Type{}, err

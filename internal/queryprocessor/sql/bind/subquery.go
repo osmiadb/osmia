@@ -329,7 +329,7 @@ func (b binder) compileExists(e *syntax.Exists, sc *scope) (*Expr, error) {
 // columnsStruct constructs Struct(<col> <T>, ...) from a multi-column query's
 // output columns, requiring non-empty unique column names (INVALID_REQUEST)
 // and enforcing MaxFields and MaxDepth via types.StructOf (INVALID_VALUE).
-func columnsStruct(cols []Column, what dberr.Msg, at int) (types.Type, error) {
+func columnsStruct(cols []Column, colIDs []dberr.Ident, what dberr.Msg, at int) (types.Type, error) {
 	fields := make([]types.Field, len(cols))
 	names := make(map[string]bool, len(cols))
 	for i, c := range cols {
@@ -337,11 +337,7 @@ func columnsStruct(cols []Column, what dberr.Msg, at int) (types.Type, error) {
 		case c.Name == "":
 			return types.Type{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %d of the query of %s at the offset %d has no name, and a query of two or more columns builds a Struct whose fields are its columns; give the column a name with AS", i+1, what, at))
 		case names[c.Name]:
-			cn, err := types.ParseOutputName(c.Name, true)
-			if err != nil {
-				return types.Type{}, err
-			}
-			return types.Type{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("two columns of the query of %s at the offset %d have the name %s, and they are fields of one Struct; give one of them another name with AS", what, at, dberr.IdentOf(cn)))
+			return types.Type{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("two columns of the query of %s at the offset %d have the name %s, and they are fields of one Struct; give one of them another name with AS", what, at, colIDs[i]))
 		}
 		names[c.Name] = true
 		fields[i] = types.Field{Name: c.Name, Type: c.Type}
@@ -366,7 +362,7 @@ func (b binder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, error)
 	if one {
 		typ = orNone(cols[0].Type)
 	} else {
-		st, err := columnsStruct(cols, dberr.Sprintf("a scalar subquery"), e.At)
+		st, err := columnsStruct(cols, q.Query.colIDs, dberr.Sprintf("a scalar subquery"), e.At)
 		if err != nil {
 			return nil, err
 		}
@@ -581,7 +577,7 @@ func (b binder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, error
 			return nil, mismatch(e.Query.At, dberr.Sprintf("ARRAY(<query>) of one column is an Array of the values of the column, and an Array has no element of the type %s", dberr.IdentOf(elem)))
 		}
 	} else {
-		if elem, err = columnsStruct(cols, dberr.Sprintf("ARRAY(<query>)"), e.At); err != nil {
+		if elem, err = columnsStruct(cols, q.Query.colIDs, dberr.Sprintf("ARRAY(<query>)"), e.At); err != nil {
 			return nil, err
 		}
 	}

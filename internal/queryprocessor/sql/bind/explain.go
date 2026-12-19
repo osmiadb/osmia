@@ -31,7 +31,7 @@ func (b binder) bindExplain(e *syntax.Explain) (Statement, error) {
 		return nil, dberr.New(reasons.InvalidRequest, "EXPLAIN takes no EXPLAIN")
 	}
 	if !kind.Class().Explain() {
-		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("EXPLAIN takes no %s, which is a statement of the class %s", dberr.IdentOf(kind), statementClassTitle(kind.Class().Title())))
+		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("EXPLAIN takes no %s, which is a statement of the class %s", dberr.IdentOf(kind), dberr.IdentOf(kind.Class())))
 	}
 	if j, ok := e.Statement.(*syntax.StartJob); ok && j.Statement.Kind() == statements.AlterTable {
 		return nil, dberr.New(reasons.InvalidRequest, "EXPLAIN takes no START JOB ALTER TABLE: the job of a DDL statement reads no rows that EXPLAIN shows")

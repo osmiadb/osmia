@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
@@ -72,8 +73,7 @@ func MatchSource[R any](src Source, h SourceHandlers[R]) R {
 func tableRelation(t Table, alias *syntax.Ident) *relation {
 	r := defRelation(tableDef{t.Def}, t.Schema, t.Object, t.Reads, t.EveryTenant())
 	if alias != nil {
-		r.name = alias.Name
-		r.nameID = dberr.IdentOf(alias)
+		r.name = opt.Some(dberr.IdentOf(alias))
 		r.qualifiers = []qualifier{{name: alias.Name}}
 		return r
 	}

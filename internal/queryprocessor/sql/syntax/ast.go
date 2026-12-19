@@ -31,8 +31,21 @@ type ObjectName struct {
 	Name   *Ident
 }
 
-// NewObjectName returns an ObjectName with optional namespace schema and name.
-func NewObjectName(schema, name *Ident) *ObjectName {
+// UnqualifiedObjectName returns an ObjectName with no namespace and the given
+// name. It panics when name is nil.
+func UnqualifiedObjectName(name *Ident) *ObjectName {
+	if name == nil {
+		panic("syntax: UnqualifiedObjectName called with nil name")
+	}
+	return &ObjectName{Name: name}
+}
+
+// QualifiedObjectName returns an ObjectName with the given namespace schema
+// and name. It panics when schema or name is nil.
+func QualifiedObjectName(schema, name *Ident) *ObjectName {
+	if schema == nil || name == nil {
+		panic("syntax: QualifiedObjectName called with nil schema or name")
+	}
 	return &ObjectName{Schema: schema, Name: name}
 }
 
@@ -513,9 +526,10 @@ var typeNames = map[string]TypeKind{
 type Type struct {
 	At   int
 	Kind TypeKind
-	// Precision and Scale are the integer literals of DECIMAL(p, s). The
-	// parser does not check their range.
-	Precision, Scale *Literal
+	// Precision and Scale are the integer arguments of DECIMAL(p, s). The
+	// parser does not check their range; a number that overflows int
+	// saturates to math.MaxInt.
+	Precision, Scale int
 	// Elem is the type in Array(T) and Nullable(T), and the type of the
 	// values V in Map(K, V). Key is the type of the keys K.
 	Elem, Key *Type

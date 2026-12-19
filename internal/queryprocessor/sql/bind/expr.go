@@ -62,7 +62,9 @@ type Expr struct {
 	form    ExprForm
 	// name is the default output column name of the expression (for a column,
 	// a simple '.' chain, or a multi-field projection a.b.(...)), or "".
-	name string
+	// nameID holds the same name as a dberr.Ident for error messages.
+	name   string
+	nameID dberr.Ident
 	eval evalFunc
 	// call is the call of a scalar function that the expression is.
 	call opt.Val[CallApply]
@@ -381,7 +383,7 @@ func constant(v types.Value) *Expr {
 // column returns the expression that reads the column name of the type t at
 // the slot slot of the row of its query level. item is the index of the item
 // of FROM that has the column.
-func column(slot, item int, name string, t types.Type) *Expr {
+func column(slot, item int, name string, nameID dberr.Ident, t types.Type) *Expr {
 	return &Expr{
 		typ:    t,
 		eval:   func(row []types.Value, _ *Env) (types.Value, error) { return row[slot], nil },
@@ -389,6 +391,7 @@ func column(slot, item int, name string, t types.Type) *Expr {
 		Deps:   Deps{Items: item + 1},
 		form:   OtherForm{},
 		name:   name,
+		nameID: nameID,
 	}
 }
 
@@ -396,13 +399,13 @@ func column(slot, item int, name string, t types.Type) *Expr {
 // at the slot slot of the row of its query level, from the item item of
 // FROM, as a reference to the column does.
 func ColumnAt(slot, item int, name string, t types.Type) *Expr {
-	return column(slot, item, name, t)
+	return column(slot, item, name, dberr.Ident{}, t)
 }
 
 // outerColumn returns the expression that reads the column name of the type
 // t at the slot slot of the row of the query level that is level levels out
 // from the level of the expression: 1 is the level that encloses it.
-func outerColumn(level, slot int, name string, t types.Type) *Expr {
+func outerColumn(level, slot int, name string, nameID dberr.Ident, t types.Type) *Expr {
 	var origin opt.Val[ColumnOrigin]
 	if level == 1 {
 		origin = opt.Some(OuterColumn(slot))
@@ -420,6 +423,7 @@ func outerColumn(level, slot int, name string, t types.Type) *Expr {
 		Deps:   Deps{Outer: true},
 		form:   OtherForm{},
 		name:   name,
+		nameID: nameID,
 	}
 }
 
@@ -640,6 +644,9 @@ func comparable(e *syntax.Binary, name dberr.Msg, a, b types.Type) error {
 		return nil
 	case syntax.OpAdd, syntax.OpSub, syntax.OpMul, syntax.OpDiv, syntax.OpMod, syntax.OpLt, syntax.OpLe, syntax.OpGt, syntax.OpGe,
 		syntax.OpJSON, syntax.OpJSONText, syntax.OpIndex, syntax.OpField, syntax.OpProject:
+	}
+	if k, ok := a.Kind().SQLType(); ok {
+		return mismatch(e.At, dberr.Sprintf("the operator %s takes values of a type with an order, and its operands have the type %s", name, dberr.IdentOf(k)))
 	}
 	return mismatch(e.At, dberr.Sprintf("the operator %s takes values of a type with an order, and its operands have the type %s", name, dberr.IdentOf(a)))
 }

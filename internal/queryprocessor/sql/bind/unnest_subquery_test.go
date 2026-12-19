@@ -226,3 +226,22 @@ func TestMultiColumnScalarSubqueryBinding(t *testing.T) {
 		t.Errorf("depth-16 scalar subquery: got %v, want nil", err)
 	}
 }
+
+func TestUnnestAliasErrorUsesIdentWithoutPanicking(t *testing.T) {
+	tbl := nominalTable(t)
+	var reads int
+	cat := oneTable{t: tbl, reads: &reads}
+
+	// Conflicting INSERT target types with an uppercase quoted unnest alias
+	// returns TYPE_MISMATCH and names the alias without panicking.
+	_, err := bindInBound(t, `INSERT INTO t (id, em) SELECT "BadAlias", "BadAlias" FROM unnest($xs) AS "BadAlias"`, cat, cat)
+	if reasonOf(err) != reasons.TypeMismatch || err == nil || !strings.Contains(err.Error(), "BadAlias") {
+		t.Errorf("uppercase unnest alias conflict = %v, want TYPE_MISMATCH mentioning BadAlias", err)
+	}
+
+	// Unaliased uppercase UNNEST reports lowercase unnest in errors.
+	_, err = bindInBound(t, `SELECT missing FROM UNNEST(ARRAY[1])`, cat, cat)
+	if reasonOf(err) != reasons.ObjectNotFound || err == nil || !strings.Contains(err.Error(), "unnest.missing") {
+		t.Errorf("unaliased uppercase UNNEST missing column = %v, want OBJECT_NOT_FOUND mentioning unnest.missing", err)
+	}
+}

@@ -40,35 +40,34 @@ type Fill struct {
 
 // fillError returns the INVALID_REQUEST error of FILL at the offset at,
 // which msg explains.
-func fillError(at int, msg string) error {
-	//msgcheck:allow the callers build the message from constants, the names of types, and offsets
-	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("FILL at the offset %d: %s", at, msg))
+func fillError(at int, msg dberr.Msg) error {
+	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("FILL at the offset %d: %s", at, msg))
 }
 
 // bindFill checks f, FILL of the GROUP BY of g, in the scope sc of the row
 // of FROM. The keys of g are bound.
 func (b binder) bindFill(f *syntax.Fill, g *grouping, sc *scope) (*Fill, error) {
 	if n := len(g.query.Keys); n != 1 {
-		return nil, fillError(f.At, fmt.Sprintf("GROUP BY has %d keys, and FILL takes a GROUP BY of one key", n))
+		return nil, fillError(f.At, dberr.Sprintf("GROUP BY has %d keys, and FILL takes a GROUP BY of one key", n))
 	}
 	kt := g.query.Keys[0].typ.NonNull()
 	if kt.Kind() != types.Timestamp && !overKind(kt, types.Timestamp) {
-		return nil, fillError(f.At, fmt.Sprintf("the key of GROUP BY has the type %s, and FILL takes a key of the type TIMESTAMP", kt))
+		return nil, fillError(f.At, dberr.Sprintf("the key of GROUP BY has the type %s, and FILL takes a key of the type TIMESTAMP", dberr.IdentOf(kt)))
 	}
 	out := &Fill{At: f.At}
-	from, err := b.fillBound(f.From, kt, sc, "FROM")
+	from, err := b.fillBound(f.From, kt, sc, dberr.Sprintf("FROM"))
 	if err != nil {
 		return nil, err
 	}
 	out.From = from.AsEval()
-	to, err := b.fillBound(f.To, kt, sc, "TO")
+	to, err := b.fillBound(f.To, kt, sc, dberr.Sprintf("TO"))
 	if err != nil {
 		return nil, err
 	}
 	out.To = to.AsEval()
 	step, ok := f.Step.(*syntax.Literal)
 	if !ok || step.Kind != syntax.LiteralString {
-		return nil, mismatch(f.Step.Pos(), "STEP of FILL takes a string literal")
+		return nil, mismatch(f.Step.Pos(), dberr.Sprintf("STEP of FILL takes a string literal"))
 	}
 	key, _ := g.keys[0].(*syntax.Call)
 	name := ""
@@ -81,7 +80,7 @@ func (b binder) bindFill(f *syntax.Fill, g *grouping, sc *scope) (*Fill, error) 
 	case "time_bucket":
 		err = b.fillTimeBucket(f, key, step, sc, out)
 	default:
-		err = fillError(f.At, "the key of GROUP BY is not a call of date_trunc or time_bucket")
+		err = fillError(f.At, dberr.Sprintf("the key of GROUP BY is not a call of date_trunc or time_bucket"))
 	}
 	if err != nil {
 		return nil, err
@@ -93,16 +92,16 @@ func (b binder) bindFill(f *syntax.Fill, g *grouping, sc *scope) (*Fill, error) 
 // of the type kt of the key, or of TIMESTAMP, that reads no column: of
 // FROM, or of a query that encloses it. A
 // parameter there has the type kt.
-func (b binder) fillBound(e syntax.Expr, kt types.Type, sc *scope, clause string) (*Expr, error) {
+func (b binder) fillBound(e syntax.Expr, kt types.Type, sc *scope, clause dberr.Msg) (*Expr, error) {
 	x, err := b.compileAs(e, sc, expect{t: kt})
 	if err != nil {
 		return nil, err
 	}
 	if t := x.typ.NonNull(); !isNull(x.typ) && !t.Equal(kt) && t.Kind() != types.Timestamp {
-		return nil, mismatch(e.Pos(), fmt.Sprintf("%s of FILL takes a value of the type %s of the key of GROUP BY, or of TIMESTAMP, and the expression has the type %s", clause, kt, x.typ))
+		return nil, mismatch(e.Pos(), dberr.Sprintf("%s of FILL takes a value of the type %s of the key of GROUP BY, or of TIMESTAMP, and the expression has the type %s", clause, dberr.IdentOf(kt), dberr.IdentOf(x.typ)))
 	}
 	if !x.Deps.None() {
-		return nil, fillError(e.Pos(), clause+" of FILL reads a column, and takes an expression that reads none")
+		return nil, fillError(e.Pos(), dberr.Sprintf("%s of FILL reads a column, and takes an expression that reads none", clause))
 	}
 	return x, nil
 }
@@ -112,7 +111,7 @@ func (b binder) fillBound(e syntax.Expr, kt types.Type, sc *scope, clause string
 // the type kind, or a nominal type over it, as an argument of a scalar
 // function does, and reads no column: of FROM, or of a query that encloses
 // it. what names e in an error.
-func (b binder) fillArg(e syntax.Expr, kind types.Kind, sc *scope, what string) (*Expr, error) {
+func (b binder) fillArg(e syntax.Expr, kind types.Kind, sc *scope, what dberr.Msg) (*Expr, error) {
 	want, err := b.argWant(e, expect{t: types.Of(kind), baseArg: true})
 	if err != nil {
 		return nil, err
@@ -122,10 +121,10 @@ func (b binder) fillArg(e syntax.Expr, kind types.Kind, sc *scope, what string) 
 		return nil, err
 	}
 	if t := x.typ.NonNull(); !isNull(x.typ) && t.Kind() != kind && !overKind(t, kind) {
-		return nil, mismatch(e.Pos(), fmt.Sprintf("%s takes a value of the type %s, and the expression has the type %s", what, types.Of(kind), x.typ))
+		return nil, mismatch(e.Pos(), dberr.Sprintf("%s takes a value of the type %s, and the expression has the type %s", what, dberr.IdentOf(types.Of(kind)), dberr.IdentOf(x.typ)))
 	}
 	if !x.Deps.None() {
-		return nil, fillError(e.Pos(), what+" reads a column, and FILL takes an expression that reads none")
+		return nil, fillError(e.Pos(), dberr.Sprintf("%s reads a column, and FILL takes an expression that reads none", what))
 	}
 	return x, nil
 }
@@ -141,18 +140,18 @@ func (b binder) fillDateTrunc(f *syntax.Fill, key *syntax.Call, step *syntax.Lit
 		return dberr.New(reasons.InvalidValue, fmt.Sprintf("STEP of FILL at the offset %d is not one unit of date_trunc, such as '1 day' or '1 days'", step.At))
 	}
 	if u != out.Unit {
-		return fillError(step.At, "STEP is another unit than the unit of date_trunc in the key of GROUP BY")
+		return fillError(step.At, dberr.Sprintf("STEP is another unit than the unit of date_trunc in the key of GROUP BY"))
 	}
 	if f.TimeZone == nil {
-		return fillError(f.At, "FILL of a key of date_trunc takes TIME ZONE, the time zone of the call")
+		return fillError(f.At, dberr.Sprintf("FILL of a key of date_trunc takes TIME ZONE, the time zone of the call"))
 	}
-	zone, err := b.fillArg(f.TimeZone, types.String, sc, "TIME ZONE of FILL")
+	zone, err := b.fillArg(f.TimeZone, types.String, sc, dberr.Sprintf("TIME ZONE of FILL"))
 	if err != nil {
 		return err
 	}
 	out.Zone = zone.AsOptEval()
 	if !syntax.SameExpr(key.Args[2], f.TimeZone) {
-		return fillError(f.TimeZone.Pos(), "TIME ZONE is not the expression of the time zone of date_trunc in the key of GROUP BY")
+		return fillError(f.TimeZone.Pos(), dberr.Sprintf("TIME ZONE is not the expression of the time zone of date_trunc in the key of GROUP BY"))
 	}
 	return nil
 }
@@ -173,7 +172,7 @@ func stepUnit(text string) (timeval.Unit, bool) {
 // f has no TIME ZONE.
 func (b binder) fillTimeBucket(f *syntax.Fill, key *syntax.Call, step *syntax.Literal, sc *scope, out *Fill) error {
 	if f.TimeZone != nil {
-		return fillError(f.TimeZone.Pos(), "FILL of a key of time_bucket takes no TIME ZONE")
+		return fillError(f.TimeZone.Pos(), dberr.Sprintf("FILL of a key of time_bucket takes no TIME ZONE"))
 	}
 	iv, err := timeval.ParseInterval(step.Text)
 	if err != nil {
@@ -186,13 +185,13 @@ func (b binder) fillTimeBucket(f *syntax.Fill, key *syntax.Call, step *syntax.Li
 		return dberr.New(reasons.InvalidValue, fmt.Sprintf("STEP of FILL at the offset %d is not a positive INTERVAL", step.At))
 	}
 	out.Step = iv
-	width, err := b.fillArg(key.Args[0], types.Interval, sc, "the width of time_bucket in the key of GROUP BY ... FILL")
+	width, err := b.fillArg(key.Args[0], types.Interval, sc, dberr.Sprintf("the width of time_bucket in the key of GROUP BY ... FILL"))
 	if err != nil {
 		return err
 	}
 	out.Width = width.AsOptEval()
 	if len(key.Args) == 3 {
-		origin, err := b.fillArg(key.Args[2], types.Timestamp, sc, "the origin of time_bucket in the key of GROUP BY ... FILL")
+		origin, err := b.fillArg(key.Args[2], types.Timestamp, sc, dberr.Sprintf("the origin of time_bucket in the key of GROUP BY ... FILL"))
 		if err != nil {
 			return err
 		}

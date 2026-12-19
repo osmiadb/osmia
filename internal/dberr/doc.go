@@ -11,7 +11,8 @@
 //     makes one from a name of the schema of the API. The zero value is the
 //     empty name.
 //   - Msg is a text built by Sprintf from a format of the type ConstMsg, which
-//     only a constant or an explicit conversion makes.
+//     only a constant or an explicit conversion makes. Error.Msg returns the
+//     message of an error as a Msg.
 //     NewMsg builds an error whose message is a Msg.
 //   - FieldIdent, FieldInt, and FieldUint build a field of the metadata from
 //     an Ident or an integer.

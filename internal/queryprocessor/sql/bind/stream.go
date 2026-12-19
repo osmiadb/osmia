@@ -265,26 +265,23 @@ func (b binder) useEvents(name *syntax.ObjectName, notFoundType string, kinds ..
 // with TENANT KEY. across reports whether s is a target of a CROSS TENANT
 // query.
 func (b binder) checkEventsAccess(s catalog.StreamRef) (across bool, err error) {
-	word := strings.ToLower(s.ObjectType())
+	word := objectKindWord(s.Kind)
+	sID := qualifiedIdent(s.Name)
 	tenantKey := s.Events.HasTenant()
 	has := b.scope.HasTenant
 	switch {
 	case has && !tenantKey:
-		//msgcheck:allow the message holds the kind and the name of an object, which the rule allows
-		return false, dberr.New(reasons.InvalidRequest, fmt.Sprintf("a request with a tenant ID cannot access the %s %s without TENANT KEY; send it without a tenant ID", word, s.Name))
+		return false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a request with a tenant ID cannot access the %s %s without TENANT KEY; send it without a tenant ID", word, sID))
 	case has && uint64(s.Events.TenantType) != b.scope.TenantTypeID:
-		//msgcheck:allow the message holds the kind and the name of an object, which the rule allows
-		return false, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the TENANT KEY %s %s has another tenant type than the tenant of the request; a request with a tenant accesses only the objects of its tenant type", word, s.Name))
+		return false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the TENANT KEY %s %s has another tenant type than the tenant of the request; a request with a tenant accesses only the objects of its tenant type", word, sID))
 	case has:
 		return false, nil
 	case b.cross && !tenantKey:
-		//msgcheck:allow the message holds the kind and the name of an object, which the rule allows
-		return false, dberr.New(reasons.InvalidRequest, fmt.Sprintf("a CROSS TENANT query cannot read the %s %s without TENANT KEY; read it with a query without CROSS TENANT", word, s.Name))
+		return false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a CROSS TENANT query cannot read the %s %s without TENANT KEY; read it with a query without CROSS TENANT", word, sID))
 	case b.cross:
 		return true, nil
 	case tenantKey:
-		//msgcheck:allow the message holds the kind and the name of an object, which the rule allows
-		return false, dberr.New(reasons.InvalidRequest, fmt.Sprintf("a request without a tenant cannot access the TENANT KEY %s %s; specify the tenant on the request, or read the events of every tenant with CROSS TENANT on Query", word, s.Name))
+		return false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a request without a tenant cannot access the TENANT KEY %s %s; specify the tenant on the request, or read the events of every tenant with CROSS TENANT on Query", word, sID))
 	}
 	return false, nil
 }
@@ -314,7 +311,7 @@ func eventColumns(system []catalog.StreamColumn, e *catalog.EventSchema) []Colum
 // alone, and with qualified also with its namespace.
 func eventRelation(s Stream, system []catalog.StreamColumn, qualified bool, alias *syntax.Ident) *relation {
 	e := s.Events
-	r := &relation{name: s.Object, columns: eventColumns(system, e), reads: s.Reads, schema: s.Schema, object: s.Object, events: e, eventBase: len(system), eventsID: s.ID, eventsName: s.Schema + "." + s.Object}
+	r := &relation{name: s.Object, nameID: nameIdent("object", s.Object), columns: eventColumns(system, e), reads: s.Reads, schema: s.Schema, object: s.Object, events: e, eventBase: len(system), eventsID: s.ID, eventsName: s.Schema + "." + s.Object}
 	if len(e.Links) > 0 {
 		r.links = make(map[string]*catalog.Link, len(e.Links))
 		for i := range e.Links {
@@ -328,6 +325,7 @@ func eventRelation(s Stream, system []catalog.StreamColumn, qualified bool, alia
 	switch {
 	case alias != nil:
 		r.name = alias.Name
+		r.nameID = dberr.IdentOf(alias)
 		r.qualifiers = []qualifier{{name: alias.Name}}
 	case qualified:
 		r.qualifiers = []qualifier{{name: s.Object}, {schema: s.Schema, name: s.Object}}
@@ -364,18 +362,18 @@ func bareEvents(name *syntax.TableName, kind catalog.ObjectKind, c catalog.Reade
 		return err
 	}
 	full := nsName + "." + name.Name.Name.Name
-	objectType, word := catalog.ObjectQueue, "queue"
+	objectType := catalog.ObjectQueue
 	switch kind {
 	case catalog.KindConsumer:
-		objectType, word = catalog.ObjectConsumer, "consumer"
+		objectType = catalog.ObjectConsumer
 	case catalog.KindSchedule:
-		objectType, word = catalog.ObjectSchedule, "schedule"
+		objectType = catalog.ObjectSchedule
 	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindType, catalog.KindQueue:
 	}
-	//msgcheck:allow the message and the metadata hold the kind and the name of an object, which the rule allows
-	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("FROM %s names the %s %s, whose events FROM does not read; read them with unsettled_events(%s) or dead_letters(%s)", name.Name.Name.Name, word, full, name.Name.Name.Name, name.Name.Name.Name),
-		//msgcheck:allow the type and the name of an object are allowed in an error
-		dberr.Field(reasons.MetadataObjectType, objectType), dberr.Field(reasons.MetadataObjectName, full))
+	fullID := qualifiedIdent(full)
+	shortID := dberr.IdentOf(name.Name.Name)
+	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("FROM %s names the %s %s, whose events FROM does not read; read them with unsettled_events(%s) or dead_letters(%s)", shortID, kindWordsMsg(objectType), fullID, shortID, shortID),
+		objectTypeField(objectType), dberr.FieldIdent(reasons.MetadataObjectName, fullID))
 }
 
 // bindCreateStream binds CREATE STREAM [IF NOT EXISTS] <stream> [(<column,
@@ -429,12 +427,11 @@ func (b binder) newObject(name *syntax.ObjectName, ifNotExists bool, objectType 
 		if ifNotExists {
 			return nil, nil
 		}
-		//msgcheck:allow the message and the metadata hold the type and the name of an object, which the rule allows
-		return nil, dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the namespace %s already has an object with the name of the %s %s", nsName, word, n.full),
-			//msgcheck:allow the type of an object is a constant of the callers
-			dberr.Field(reasons.MetadataObjectType, objectType),
-			//msgcheck:allow the name of an object is allowed in an error
-			dberr.Field(reasons.MetadataObjectName, n.full))
+		nsID := schemaIdent(name.Schema)
+		fullID := dberr.Qualified(nsID, dberr.IdentOf(name.Name))
+		return nil, dberr.NewMsg(reasons.ObjectAlreadyExists, dberr.Sprintf("the namespace %s already has an object with the name of the %s %s", nsID, kindWordsMsg(objectType), fullID),
+			objectTypeField(objectType),
+			dberr.FieldIdent(reasons.MetadataObjectName, fullID))
 	}
 	if err := types.CheckName(word, n.name); err != nil {
 		return nil, err
@@ -568,8 +565,7 @@ func (b binder) bindEmit(s *syntax.Emit) (Statement, error) {
 	}
 	if s.Async && st.Events.HasTenant() {
 		if pos, _ := st.Events.ColumnIndex(st.Events.TenantColumn); !slices.Contains(targets, pos) {
-			//msgcheck:allow the message holds the names of a column and an object, which the rule allows
-			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("EMIT ASYNC INTO the TENANT KEY %s %s does not write its column %s, which names the receiver tenant; write the column in (<column>, ...)", strings.ToLower(st.ObjectType()), st.Name, st.Events.Columns[pos].Name))
+			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("EMIT ASYNC INTO the TENANT KEY %s %s does not write its column %s, which names the receiver tenant; write the column in (<column>, ...)", objectKindWord(st.Kind), qualifiedIdent(st.Name), dberr.IdentOf(st.Events.Columns[pos])))
 		}
 	}
 	if s.Columns == nil {
@@ -659,8 +655,7 @@ func checkOmittable(s Stream) error {
 		if c.Generated != nil || c.Default != nil || c.Type.Nullable() || (s.Events.HasTenant() && c.ID == s.Events.TenantColumn) {
 			continue
 		}
-		//msgcheck:allow the message holds the names of a column and an object, which the rule allows
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the EMIT writes no column, and the column %s of the %s %s allows no NULL and has no DEFAULT; write (<column>, ...) VALUES (...)", c.Name, strings.ToLower(s.ObjectType()), s.Name))
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the EMIT writes no column, and the column %s of the %s %s allows no NULL and has no DEFAULT; write (<column>, ...) VALUES (...)", dberr.IdentOf(c), objectKindWord(s.Kind), qualifiedIdent(s.Name)))
 	}
 	return nil
 }
@@ -744,12 +739,12 @@ func checkPartType(e syntax.Expr, typ, target types.Type) error {
 	}
 	if target.Kind() == types.Map {
 		if !typ.NonNull().Equal(target) {
-			return mismatch(e.Pos(), fmt.Sprintf("HEADERS takes %s, and the expression has the type %s", target, typ))
+			return mismatch(e.Pos(), dberr.Sprintf("HEADERS takes %s, and the expression has the type %s", dberr.IdentOf(target), dberr.IdentOf(typ)))
 		}
 		return nil
 	}
 	if typ.Kind() != target.Kind() {
-		return mismatch(e.Pos(), fmt.Sprintf("the clause takes %s, and the expression has the type %s", target.Kind(), typ))
+		return mismatch(e.Pos(), dberr.Sprintf("the clause takes %s, and the expression has the type %s", dberr.IdentOf(target), dberr.IdentOf(typ)))
 	}
 	return nil
 }
@@ -792,7 +787,7 @@ func (b binder) emitQuery(s *syntax.Emit, t writeRow, targets []int, parts []syn
 	}
 	for i := range n {
 		if col := t.cols[targets[i]]; !col.Type.Accepts(out.Columns[i].Type) {
-			return nil, false, mismatch(items[i].At, fmt.Sprintf("the expression has the type %s, and the column %s has the type %s", out.Columns[i].Type, col.Name, col.Type))
+			return nil, false, mismatch(items[i].At, dberr.Sprintf("the expression has the type %s, and the column %s has the type %s", dberr.IdentOf(out.Columns[i].Type), nameIdent("column", col.Name), dberr.IdentOf(col.Type)))
 		}
 	}
 	for i, e := range parts {
@@ -813,20 +808,20 @@ func (b binder) bindCancel(s *syntax.Cancel) (Statement, error) {
 	if err := b.noScheduleEvents(s.Target, "CANCEL"); err != nil {
 		return nil, err
 	}
-	target, err := b.eventTarget(s.Target, "CANCEL", catalog.ObjectStream, catalog.KindStream, catalog.KindQueue)
+	target, err := b.eventTarget(s.Target, dberr.Sprintf("CANCEL"), catalog.ObjectStream, catalog.KindStream, catalog.KindQueue)
 	if err != nil {
 		return nil, err
 	}
-	what, expr := "RECEIPT", s.Receipt
+	what, expr := dberr.Sprintf("RECEIPT"), s.Receipt
 	if expr == nil {
-		what, expr = "NAMED", s.Name
+		what, expr = dberr.Sprintf("NAMED"), s.Name
 	}
 	x, err := b.compileForParam(expr, &scope{}, types.Of(types.String))
 	if err != nil {
 		return nil, err
 	}
 	if !isNull(x.typ) && x.typ.Kind() != types.String {
-		return nil, mismatch(expr.Pos(), fmt.Sprintf("%s of CANCEL takes STRING, and the expression has the type %s", what, x.typ))
+		return nil, mismatch(expr.Pos(), dberr.Sprintf("%s of CANCEL takes STRING, and the expression has the type %s", what, dberr.IdentOf(x.typ)))
 	}
 	if s.Receipt != nil {
 		return &Cancel{Target: target, Receipt: x}, nil

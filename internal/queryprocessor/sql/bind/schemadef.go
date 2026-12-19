@@ -81,6 +81,9 @@ func defRelation(d schemaDef, schema, object string, reads *ColumnSet, everyTena
 		schema:  schema,
 		object:  object,
 	}
+	if object != "" {
+		r.nameID = nameIdent("table", object)
+	}
 	d.own(r, schema+"."+object)
 	for i, c := range cs.Columns {
 		r.columns[i] = Column{Name: c.Name, Type: c.Type}

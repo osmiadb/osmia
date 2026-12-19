@@ -1,7 +1,6 @@
 package bind
 
 import (
-	"fmt"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -80,7 +79,7 @@ func (b binder) bindGroup(s *syntax.Select, sc *scope, out *Query) (*scope, erro
 	g := &grouping{query: out, rows: sc, keys: slices.Clone(s.GroupBy), aliases: make([]string, len(s.GroupBy))}
 	for i, e := range s.GroupBy {
 		if l, ok := e.(*syntax.Literal); ok && l.Kind == syntax.LiteralInt {
-			return nil, notBuilt("this server does not group by the position of an item of the SELECT")
+			return nil, notBuilt(dberr.Sprintf("this server does not group by the position of an item of the SELECT"))
 		}
 		if ref, ok := e.(*syntax.ColumnRef); ok && len(ref.Parts) == 1 && !sc.names(ref.Parts[0].Name) {
 			item, err := aliasedItem(s.Items, ref.Parts[0])
@@ -135,8 +134,7 @@ func aliasedItem(items []*syntax.SelectItem, id *syntax.Ident) (*syntax.SelectIt
 			continue
 		}
 		if found != nil {
-			//msgcheck:allow the name is a name in the text of the statement, which the rule allows, and the offset is a number
-			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the key %s of GROUP BY at the offset %d is the name of two items of the SELECT; give them different names", id.Name, id.At))
+			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the key %s of GROUP BY at the offset %d is the name of two items of the SELECT; give them different names", dberr.IdentOf(id), id.At))
 		}
 		found = item
 	}
@@ -238,8 +236,7 @@ func (g *grouping) column(c columnRef, level, at int) (*Expr, error) {
 			return x, nil
 		}
 	}
-	//msgcheck:allow the names are names in the text of the statement, which the rule allows, and the offset is a number
-	return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s.%s at the offset %d is not in GROUP BY, and not in the argument of an aggregate function; a grouped query reads a column only there", c.rel.name, col.Name, at))
+	return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s.%s at the offset %d is not in GROUP BY, and not in the argument of an aggregate function; a grouped query reads a column only there", c.rel.nameIdent(), nameIdent("column", col.Name), at))
 }
 
 // callsAggregate reports whether the expression e calls an aggregate

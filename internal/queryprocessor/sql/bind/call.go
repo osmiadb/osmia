@@ -3,7 +3,6 @@ package bind
 import (
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
@@ -54,12 +53,11 @@ func (b binder) compileCall(e *syntax.Call, sc *scope, want expect) (*Expr, erro
 		compile := conditional(name)
 		switch {
 		case compile == nil:
-			//msgcheck:allow the name of a function is a name in the text of the statement, which the rule allows
-			return nil, at(dberr.New(reasons.SqlSyntax, fmt.Sprintf("the DB has no function %s", name)), e.Pos())
+			return nil, at(dberr.NewMsg(reasons.SqlSyntax, dberr.Sprintf("the DB has no function %s", dberr.IdentOf(e.Name))), e.Pos())
 		case e.Star || e.Distinct:
-			return nil, shapeError(name, e)
+			return nil, shapeError(dberr.Sprintf("%s", dberr.IdentOf(e.Name)), e)
 		case e.Filter != nil:
-			return nil, filterError(name, e)
+			return nil, filterError(dberr.Sprintf("%s", dberr.IdentOf(e.Name)), e)
 		}
 		return compile(b, e, sc, want)
 	}
@@ -67,10 +65,10 @@ func (b binder) compileCall(e *syntax.Call, sc *scope, want expect) (*Expr, erro
 		return nil, err
 	}
 	if e.Filter != nil && f.Kind() != functions.KindAggregate {
-		return nil, filterError(name, e)
+		return nil, filterError(dberr.Sprintf("%s", dberr.IdentOf(f)), e)
 	}
 	if f.Kind() == functions.KindTable {
-		return nil, notBuilt("this server runs the table function " + name + " only as an item of FROM")
+		return nil, notBuilt(dberr.Sprintf("this server runs the table function %s only as an item of FROM", dberr.IdentOf(f)))
 	}
 	form, err := callForm(f, e)
 	if err != nil {
@@ -132,7 +130,7 @@ var scalarKernels = functions.ScalarKernels[scalarKernel](scalars{})
 func (scalars) NonNull(functions.Signature) scalarKernel {
 	return func(c *call) (*Expr, error) {
 		if isNull(c.args[0].typ) {
-			return nil, mismatch(c.written[0].Pos(), "the function non_null takes a Nullable value with a known type; write CAST(NULL AS Nullable(<type>))")
+			return nil, mismatch(c.written[0].Pos(), dberr.Sprintf("the function non_null takes a Nullable value with a known type; write CAST(NULL AS Nullable(<type>))"))
 		}
 		at := c.at
 		return c.expr(func(vs argValues, _ *Env) (types.Value, error) {
@@ -151,47 +149,44 @@ func (scalars) NonNull(functions.Signature) scalarKernel {
 // DATE. It fails with SQL_SYNTAX at the call.
 func callForm(f functions.Function, e *syntax.Call) (functions.Form, error) {
 	n, shaped := len(e.Args), false
-	var takes []string
+	var takes []dberr.Msg
 	for _, form := range f.Forms() {
 		if form.Star() != e.Star || e.Distinct && !form.Distinct() {
 			continue
 		}
 		shaped = true
-		t := arityOf(form).takes(n)
-		if t == "" {
+		t, ok := arityOf(form).takesMsg(n)
+		if ok {
 			return form, nil
 		}
 		takes = append(takes, t)
 	}
 	if !shaped {
-		return functions.Form{}, shapeError(f.Name(), e)
+		return functions.Form{}, shapeError(dberr.Sprintf("%s", dberr.IdentOf(f)), e)
 	}
-	return functions.Form{}, countError(f.Name(), n, orList(takes), e.Pos())
+	return functions.Form{}, countError(dberr.Sprintf("%s", dberr.IdentOf(f)), n, orMsgList(takes), e.Pos())
 }
 
 // filterError returns the INVALID_REQUEST error of the call e of the
 // function name, which is no aggregate function, with FILTER.
-func filterError(name string, e *syntax.Call) error {
-	//msgcheck:allow the name is the name of a function in the text of the statement, which the rule allows, and the offset is a number
-	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the call of the function %s at the offset %d has FILTER, which follows only a call of an aggregate function", name, e.Pos()))
+func filterError(name dberr.Msg, e *syntax.Call) error {
+	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the call of the function %s at the offset %d has FILTER, which follows only a call of an aggregate function", name, e.Pos()))
 }
 
 // shapeError returns the SQL_SYNTAX error of the call e of the function
 // name, which has no form with the * or the DISTINCT of e.
-func shapeError(name string, e *syntax.Call) error {
-	what := "DISTINCT"
+func shapeError(name dberr.Msg, e *syntax.Call) error {
+	what := dberr.Sprintf("DISTINCT")
 	if e.Star {
-		what = "*"
+		what = dberr.Sprintf("*")
 	}
-	//msgcheck:allow the name is the name of a function of the DB, a constant of the list
-	return at(dberr.New(reasons.SqlSyntax, fmt.Sprintf("the function %s takes no %s", name, what)), e.Pos())
+	return at(dberr.NewMsg(reasons.SqlSyntax, dberr.Sprintf("the function %s takes no %s", name, what)), e.Pos())
 }
 
 // countError returns the SQL_SYNTAX error of a call, at the offset pos, of
 // the function name with n arguments, where the function takes takes.
-func countError(name string, n int, takes string, pos int) error {
-	//msgcheck:allow the name is the name of a function of the DB, and takes says a number of arguments
-	return at(dberr.New(reasons.SqlSyntax, fmt.Sprintf("the call of the function %s has %d arguments, and the function takes %s", name, n, takes)), pos)
+func countError(name dberr.Msg, n int, takes dberr.Msg, pos int) error {
+	return at(dberr.NewMsg(reasons.SqlSyntax, dberr.Sprintf("the call of the function %s has %d arguments, and the function takes %s", name, n, takes)), pos)
 }
 
 // arity is the numbers of the parameters of a form: fixed ones, and then one
@@ -213,20 +208,20 @@ func arityOf(form functions.Form) arity {
 	return a
 }
 
-// takes returns "" when a call with n arguments fits a, and otherwise the
-// numbers of arguments that a takes.
-func (a arity) takes(n int) string {
+// takesMsg reports whether a call with n arguments fits a; when it does not,
+// it returns the numbers of arguments that a takes.
+func (a arity) takesMsg(n int) (dberr.Msg, bool) {
 	switch {
 	case a.group == 1 && n < a.fixed:
-		return fmt.Sprintf("%d or more", a.fixed)
+		return dberr.Sprintf("%d or more", a.fixed), false
 	case a.group > 1 && (n < a.fixed || (n-a.fixed)%a.group != 0):
-		return fmt.Sprintf("groups of %d", a.group)
+		return dberr.Sprintf("groups of %d", a.group), false
 	case a.group == 0 && a.optional > 0 && (n < a.fixed || n > a.fixed+a.optional):
-		return fmt.Sprintf("%d to %d", a.fixed, a.fixed+a.optional)
+		return dberr.Sprintf("%d to %d", a.fixed, a.fixed+a.optional), false
 	case a.group == 0 && a.optional == 0 && n != a.fixed:
-		return fmt.Sprint(a.fixed)
+		return dberr.Sprintf("%d", a.fixed), false
 	}
-	return ""
+	return dberr.Msg{}, true
 }
 
 // param returns the index of the parameter of the argument i.
@@ -244,6 +239,7 @@ func (a arity) param(i int) int {
 // result has the type of a column. nominal is true when an argument of a
 // base type takes a nominal type over it (nominalArgs).
 type call struct {
+	fn       functions.Function
 	name     string
 	nominal  bool
 	at       int
@@ -259,7 +255,7 @@ type call struct {
 // scope sc, against the signatures that the arguments before it left. Then
 // the first signature left gives the type of the result.
 func (b binder) bindCall(form functions.Form, e *syntax.Call, sc *scope) (*call, error) {
-	c := &call{name: form.Function().Name(), nominal: nominalArgs[form.Function()], at: e.Pos(), arity: arityOf(form), args: make([]*Expr, len(e.Args)), written: e.Args}
+	c := &call{fn: form.Function(), name: form.Function().Name(), nominal: nominalArgs[form.Function()], at: e.Pos(), arity: arityOf(form), args: make([]*Expr, len(e.Args)), written: e.Args}
 	sigs := form.Signatures()
 	for i, arg := range e.Args {
 		t := c.param(sigs, i)
@@ -382,7 +378,7 @@ func (c *call) check(sigs []functions.Signature, i int) ([]functions.Signature, 
 		return sigs, nil
 	}
 	var kept []functions.Signature
-	var texts []string
+	var texts []dberr.Msg
 	for _, s := range sigs {
 		switch t := c.argType(s.Args()[c.arity.param(i)]); {
 		case t.check == nil || t.check(x, c.first()):
@@ -394,23 +390,27 @@ func (c *call) check(sigs []functions.Signature, i int) ([]functions.Signature, 
 	if len(kept) > 0 {
 		return kept, nil
 	}
-	msg := fmt.Sprintf("the function %s takes %s as its argument %d", c.name, orList(texts), i+1)
+	msg := dberr.Sprintf("the function %s takes %s as its argument %d", dberr.IdentOf(c.fn), orMsgList(texts), i+1)
 	if x != nil {
-		msg += fmt.Sprintf(", and the argument has the type %s", x.typ)
+		msg = dberr.Sprintf("%s, and the argument has the type %s", msg, dberr.IdentOf(x.typ))
 	}
 	return nil, mismatch(c.written[i].Pos(), msg)
 }
 
-// orList returns the words ws joined as alternatives: "a", "a or b", or
+// orMsgList returns the messages ws joined as alternatives: "a", "a or b", or
 // "a, b, or c".
-func orList(ws []string) string {
+func orMsgList(ws []dberr.Msg) dberr.Msg {
 	switch len(ws) {
 	case 1:
 		return ws[0]
 	case 2:
-		return ws[0] + " or " + ws[1]
+		return dberr.Sprintf("%s or %s", ws[0], ws[1])
 	}
-	return strings.Join(ws[:len(ws)-1], ", ") + ", or " + ws[len(ws)-1]
+	out := ws[0]
+	for _, w := range ws[1 : len(ws)-1] {
+		out = dberr.Sprintf("%s, %s", out, w)
+	}
+	return dberr.Sprintf("%s, or %s", out, ws[len(ws)-1])
 }
 
 // argValues holds the values of the arguments of a call, at most maxArgs:
@@ -495,7 +495,7 @@ type argType struct {
 	readWritten func(e syntax.Expr) (*Expr, error)
 	want, lead  func(t types.Type) expect
 	check       func(x *Expr, first types.Type) bool
-	text        string
+	text        dberr.Msg
 	lenient     bool
 }
 
@@ -592,7 +592,7 @@ func argTypeOf(a sqltypes.Arg, nominal bool) argType {
 			check: func(x *Expr, _ types.Type) bool {
 				return x.typ.Kind() == k || nominal && overKind(x.typ, k)
 			},
-			text: t.Name(),
+			text: sqlTypeUpperMsg(t),
 		}
 	}
 	rule, _ := a.Rule()
@@ -605,7 +605,7 @@ func argTypeOf(a sqltypes.Arg, nominal bool) argType {
 				t, ok := x.typ.Kind().SQLType()
 				return x.typ.Kind() == types.Nominal || ok && t.Equality()
 			},
-			text: "a value of a type that = compares",
+			text: dberr.Sprintf("a value of a type that = compares"),
 		}
 	case sqltypes.ArgRuleOrder:
 		return argType{
@@ -613,7 +613,7 @@ func argTypeOf(a sqltypes.Arg, nominal bool) argType {
 				t, ok := x.typ.Kind().SQLType()
 				return x.typ.Kind() == types.Nominal || ok && t.Order()
 			},
-			text: "a value of a type with an order",
+			text: dberr.Sprintf("a value of a type with an order"),
 		}
 	case sqltypes.ArgRuleIntegerLiteral:
 		// The INT64 constant of an integer literal with an optional sign -.
@@ -626,7 +626,7 @@ func argTypeOf(a sqltypes.Arg, nominal bool) argType {
 				return literal(l, negative, expect{t: types.Of(types.Int64)})
 			},
 			check: func(x *Expr, _ types.Type) bool { return x != nil },
-			text:  "an integer literal",
+			text:  dberr.Sprintf("an integer literal"),
 		}
 	case sqltypes.ArgRuleFloat64Literal:
 		// The FLOAT64 constant of a numeric literal with an optional sign -.
@@ -639,7 +639,7 @@ func argTypeOf(a sqltypes.Arg, nominal bool) argType {
 				return literal(l, negative, expect{t: types.Of(types.Float64)})
 			},
 			check: func(x *Expr, _ types.Type) bool { return x != nil },
-			text:  "a numeric literal",
+			text:  dberr.Sprintf("a numeric literal"),
 		}
 	case sqltypes.ArgRuleStringLiteral:
 		// The STRING constant of a string literal.
@@ -652,7 +652,7 @@ func argTypeOf(a sqltypes.Arg, nominal bool) argType {
 				return literal(l, false, expect{t: types.Of(types.String)})
 			},
 			check: func(x *Expr, _ types.Type) bool { return x != nil },
-			text:  "a string literal",
+			text:  dberr.Sprintf("a string literal"),
 		}
 	case sqltypes.ArgRuleElement:
 		// A number keeps its digits, as in a comparison with the elements.
@@ -674,7 +674,7 @@ func argTypeOf(a sqltypes.Arg, nominal bool) argType {
 			check: func(x *Expr, first types.Type) bool {
 				return first.Kind() != types.Array || alike(first.Elem(), x.typ)
 			},
-			text: "an element of its argument 1",
+			text: dberr.Sprintf("an element of its argument 1"),
 		}
 	case sqltypes.ArgRuleKey:
 		// A number keeps its digits, as in m[k].
@@ -688,7 +688,7 @@ func argTypeOf(a sqltypes.Arg, nominal bool) argType {
 			check: func(x *Expr, first types.Type) bool {
 				return first.Kind() != types.Map || alike(first.Key(), x.typ)
 			},
-			text: "a key of its argument 1",
+			text: dberr.Sprintf("a key of its argument 1"),
 		}
 	case sqltypes.ArgRuleSameArray:
 		return argType{
@@ -702,13 +702,13 @@ func argTypeOf(a sqltypes.Arg, nominal bool) argType {
 			check: func(x *Expr, first types.Type) bool {
 				return x.typ.Kind() == types.Array && alike(first, x.typ)
 			},
-			text: "an Array of the type of its argument 1",
+			text: dberr.Sprintf("an Array of the type of its argument 1"),
 		}
 	case sqltypes.ArgRuleJsonValue:
 		// cast.AppendJSON gives the value of JSON: NULL is the null of JSON.
 		return argType{
 			check:   func(x *Expr, _ types.Type) bool { return noJSON(x.typ) == "" },
-			text:    "a value of a type that JSON holds: no Map with keys other than STRING, and no Struct with fields without names",
+			text:    dberr.Sprintf("a value of a type that JSON holds: no Map with keys other than STRING, and no Struct with fields without names"),
 			lenient: true,
 		}
 	case sqltypes.ArgRuleColumn, sqltypes.ArgRuleConsumerOrQueue, sqltypes.ArgRuleConsumerOrQueueOrSchedule, sqltypes.ArgRuleStreamOrQueue:
@@ -718,7 +718,7 @@ func argTypeOf(a sqltypes.Arg, nominal bool) argType {
 	case sqltypes.ArgRuleNullable:
 		return argType{
 			check:   func(x *Expr, _ types.Type) bool { return x.typ.Nullable() },
-			text:    "a Nullable value",
+			text:    dberr.Sprintf("a Nullable value"),
 			lenient: true,
 		}
 	}
@@ -773,7 +773,6 @@ func resultType(r sqltypes.Result, ts []types.Type, c *call) (types.Type, error)
 		if err != nil {
 			return types.Type{}, err
 		}
-		//msgcheck:allow s is a validated ROUND scale in 0..38, not row data
 		typ = decimalType(s)
 	case sqltypes.ResultRuleKeys:
 		// NULL alone gives NULL alone, as for the rule of the argument.
@@ -811,6 +810,5 @@ const quotientScale = 9
 
 // decimalType returns DECIMAL(38, s), for a scale s from 0 to 38.
 func decimalType(s int) types.Type {
-	t, _ := types.DecimalOf(decimal.MaxDigits, s)
-	return t
+	return decimalTable()[decimal.MaxDigits][s]
 }

@@ -675,7 +675,11 @@ func (c *TxChecker) dlqRows(i, j int, s *syntax.Insert, params []history.Value, 
 				return nil, err
 			}
 		}
-		emit := &syntax.Emit{Stream: &syntax.ObjectName{Name: &syntax.Ident{Name: stream}}, Columns: cols, Values: [][]syntax.Expr{values}}
+		streamName, perr := syntax.ParseObjectName(stream)
+		if perr != nil {
+			return nil, fmt.Errorf("parse stream name %q: %w", stream, perr)
+		}
+		emit := &syntax.Emit{Stream: streamName, Columns: cols, Values: [][]syntax.Expr{values}}
 		t := c.streams.tables[stream]
 		if !s.OnRowErrorSkip || t == nil {
 			if i < 0 {
@@ -749,7 +753,11 @@ func dlqTuples(s *syntax.Insert, params []history.Value) ([][]syntax.Expr, []his
 		tuple := make([]syntax.Expr, len(fields))
 		for n, at := range fields {
 			out = append(out, (*elem.Struct)[at])
-			tuple[n] = &syntax.Param{Name: fmt.Sprintf("p%d", len(out))}
+			pe, perr := syntax.ParseExpression(fmt.Sprintf("$p%d", len(out)))
+			if perr != nil {
+				return nil, nil, fmt.Errorf("parse parameter name: %w", perr)
+			}
+			tuple[n] = pe
 		}
 		tuples = append(tuples, tuple)
 	}

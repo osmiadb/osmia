@@ -743,7 +743,11 @@ func eventsRead(t *catalog.Table, sys []catalog.StreamColumn) *catalog.Table {
 	r := *t
 	r.Columns = make([]catalog.Column, 0, len(sys)+len(t.Columns))
 	for _, c := range sys {
-		r.Columns = append(r.Columns, catalog.Column{Name: c.Name, Type: c.Type})
+		vn, err := types.ParseName("column", c.Name)
+		if err != nil {
+			panic(err)
+		}
+		r.Columns = append(r.Columns, catalog.NewColumn(0, vn, c.Type))
 	}
 	r.Columns = append(r.Columns, t.Columns...)
 	return &r
@@ -767,7 +771,11 @@ func (bd *binder) bindUnnest(tf *syntax.TableFunc) (*fromBind, error) {
 		} else if i < len(bd.unnestTypes) {
 			tp = bd.unnestTypes[i]
 		}
-		def.Columns[i] = catalog.Column{ID: catalog.ColumnID(i + 1), Name: c.Name.Name, Type: tp}
+		vn, err := types.ParseName("column", c.Name.Name)
+		if err != nil {
+			return nil, err
+		}
+		def.Columns[i] = catalog.NewColumn(catalog.ColumnID(i+1), vn, tp)
 	}
 	if err := bd.bindExpr(tf.Args[0], nil); err != nil {
 		return nil, err
@@ -839,7 +847,14 @@ func (bd *binder) selectColumns(s *syntax.Select, sb *selectBind, sc *scope) ([]
 			}
 			return nil, NotRunForm("a SELECT whose '*' names no FROM item")
 		}
-		c := catalog.Column{Name: itemName(it)}
+		var colName types.ValidName
+		if name := itemName(it); name != "" {
+			var err error
+			if colName, err = types.ParseOutputName(name, true); err != nil {
+				return nil, err
+			}
+		}
+		c := catalog.NewColumn(0, colName, types.Type{})
 		t, err := bd.typeOf(it.Expr, sc)
 		switch {
 		case errors.Is(err, errNotRun):

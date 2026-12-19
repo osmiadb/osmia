@@ -12,6 +12,36 @@ import (
 // bytes. The name of a field of a Struct has the same limit.
 const NameMaxBytes = 63
 
+// ValidName is a name that passed ParseName or ParseOutputName. Its zero
+// value is the empty name.
+type ValidName struct {
+	s string
+}
+
+// String returns the name.
+func (n ValidName) String() string { return n.s }
+
+// IdentName returns the name, as String returns it.
+// An error or a log line names the object or column with it.
+func (n ValidName) IdentName() string { return n.s }
+
+// ParseName checks name as CheckName does and returns it as a ValidName.
+func ParseName(objectType, name string) (ValidName, error) {
+	if err := checkName(objectType, name, false); err != nil {
+		return ValidName{}, err
+	}
+	return ValidName{s: name}, nil
+}
+
+// ParseOutputName checks name as CheckOutputName does and returns it as a
+// ValidName.
+func ParseOutputName(name string, quoted bool) (ValidName, error) {
+	if err := checkName("output column", name, quoted); err != nil {
+		return ValidName{}, err
+	}
+	return ValidName{s: name}, nil
+}
+
 // CheckName returns INVALID_VALUE when name, the name that a statement gives
 // to a new object of the type objectType, breaks the rule of the names of
 // objects: at most NameMaxBytes bytes of lowercase letters, digits, and _,

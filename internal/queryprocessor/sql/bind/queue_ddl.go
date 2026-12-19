@@ -144,16 +144,14 @@ func (b binder) bindTruncateQueue(s *syntax.TruncateQueue) (Statement, error) {
 	}
 	full := nsName + "." + s.Queue.Name.Name
 	has := b.scope.HasTenant
+	fullID := dberr.Qualified(schemaIdent(s.Queue.Schema), dberr.IdentOf(s.Queue.Name))
 	switch {
 	case q.Schema.HasTenant() && !has:
-		//msgcheck:allow the name of a queue is allowed in an error
-		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the queue %s has TENANT KEY, and TRUNCATE QUEUE truncates the events of one tenant; send it with the tenant", full))
+		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the queue %s has TENANT KEY, and TRUNCATE QUEUE truncates the events of one tenant; send it with the tenant", fullID))
 	case !q.Schema.HasTenant() && has:
-		//msgcheck:allow the name of a queue is allowed in an error
-		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the queue %s has no TENANT KEY, and its events have no tenant; send TRUNCATE QUEUE without a tenant", full))
+		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the queue %s has no TENANT KEY, and its events have no tenant; send TRUNCATE QUEUE without a tenant", fullID))
 	case has && uint64(q.Schema.TenantType) != b.scope.TenantTypeID:
-		//msgcheck:allow the name of a queue is allowed in an error
-		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the queue %s has TENANT KEY of another tenant type than the tenant of the transaction", full))
+		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the queue %s has TENANT KEY of another tenant type than the tenant of the transaction", fullID))
 	}
 	return &TruncateQueue{ID: q.ID, Schema: nsName, Object: s.Queue.Name.Name, Name: full}, nil
 }

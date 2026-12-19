@@ -1,8 +1,6 @@
 package bind
 
 import (
-	"fmt"
-
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -57,10 +55,10 @@ func checkConstant(e syntax.Expr) error {
 		if _, ok := negativeNumber(e); ok {
 			return nil
 		}
-		return notConstant(e.At, "an operator")
+		return notConstant(e.At, dberr.Sprintf("an operator"))
 	case *syntax.Cast:
 		if e.Type.Kind < syntax.TypeBool || e.Type.Kind > syntax.TypeJSON {
-			return notConstant(e.Type.At, "a CAST to a type that is not a scalar type of the DB")
+			return notConstant(e.Type.At, dberr.Sprintf("a CAST to a type that is not a scalar type of the DB"))
 		}
 		return checkConstant(e.X)
 	case *syntax.ArrayLit:
@@ -78,15 +76,15 @@ func checkConstant(e syntax.Expr) error {
 		}
 		return checkConstants(e.Values)
 	case *syntax.ColumnRef:
-		return notConstant(e.Pos(), "a column")
+		return notConstant(e.Pos(), dberr.Sprintf("a column"))
 	case *syntax.Param:
-		return notConstant(e.At, "a parameter")
+		return notConstant(e.At, dberr.Sprintf("a parameter"))
 	case *syntax.Call:
-		return notConstant(e.Pos(), "a function")
+		return notConstant(e.Pos(), dberr.Sprintf("a function"))
 	case *syntax.Subquery, *syntax.Exists, *syntax.ArrayQuery:
-		return notConstant(e.Pos(), "a query")
+		return notConstant(e.Pos(), dberr.Sprintf("a query"))
 	}
-	return notConstant(e.Pos(), "an operator")
+	return notConstant(e.Pos(), dberr.Sprintf("an operator"))
 }
 
 func checkConstants(es []syntax.Expr) error {
@@ -100,7 +98,6 @@ func checkConstants(es []syntax.Expr) error {
 
 // notConstant returns the INVALID_REQUEST error of a part of an expression
 // at the offset at that is not a constant. what says what the part is.
-func notConstant(at int, what string) error {
-	//msgcheck:allow what is a constant of the callers, and the offset is a number
-	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the expression at the offset %d is %s, which is not a constant; a constant is NULL, a boolean, a number, a string, a bytes literal, a typed literal, CAST of a constant to a scalar type, or ARRAY[...], STRUCT(...), or MAP[...] of constants", at, what))
+func notConstant(at int, what dberr.Msg) error {
+	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the expression at the offset %d is %s, which is not a constant; a constant is NULL, a boolean, a number, a string, a bytes literal, a typed literal, CAST of a constant to a scalar type, or ARRAY[...], STRUCT(...), or MAP[...] of constants", at, what))
 }

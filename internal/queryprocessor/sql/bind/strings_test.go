@@ -41,14 +41,14 @@ func TestACaseMappingThatGrowsOverTheLimitFails(t *testing.T) {
 		t.Fatalf("account.BytesMemorySize(%d) = %d, want %d", 3*k+pad, account.BytesMemorySize(3*k+pad), computedMax)
 	}
 	s := strings.Repeat("Ⱥ", k) + strings.Repeat("a", pad)
-	got, err := mapCase(s, unicode.ToLower, "the function lower", 7)
+	got, err := mapCase(s, unicode.ToLower, dberr.Sprintf("the function lower"), 7)
 	if err != nil {
 		t.Fatalf("a result of exactly %d bytes: %v, want no error", computedMax, err)
 	}
 	if want := strings.Repeat("ⱥ", k) + strings.Repeat("a", pad); got != want {
 		t.Errorf("the result of %d bytes is not the lower case of the argument", len(got))
 	}
-	_, err = mapCase(s+"a", unicode.ToLower, "the function lower", 7)
+	_, err = mapCase(s+"a", unicode.ToLower, dberr.Sprintf("the function lower"), 7)
 	var e *dberr.Error
 	if !errors.As(err, &e) || e.Reason() != reasons.SizeLimitExceeded {
 		t.Fatalf("a result of %d bytes: %v, want SIZE_LIMIT_EXCEEDED", computedMax+1, err)

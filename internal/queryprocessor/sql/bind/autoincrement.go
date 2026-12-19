@@ -37,14 +37,11 @@ func autoIncrementColumn(t *catalog.ColumnSchema, pos int, full string) error {
 	col := t.Columns[pos]
 	switch k := col.Type.ValueType().Kind(); {
 	case k != types.Int64 && k != types.Uint64:
-		//msgcheck:allow the message holds the names of a column, a table, and a type, which the rule allows
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the AUTO_INCREMENT column %s of the table %s has the type %s; an AUTO_INCREMENT column has the type INT64 or UINT64", col.Name, full, col.Type))
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the AUTO_INCREMENT column %s of the table %s has the type %s; an AUTO_INCREMENT column has the type INT64 or UINT64", dberr.IdentOf(col), qualifiedIdent(full), dberr.IdentOf(col.Type)))
 	case col.Type.Nullable():
-		//msgcheck:allow the names of a column and a table are allowed in an error
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the AUTO_INCREMENT column %s of the table %s allows NULL; an AUTO_INCREMENT column does not allow NULL", col.Name, full))
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the AUTO_INCREMENT column %s of the table %s allows NULL; an AUTO_INCREMENT column does not allow NULL", dberr.IdentOf(col), qualifiedIdent(full)))
 	case col.ID == t.TenantColumn:
-		//msgcheck:allow the names of a column and a table are allowed in an error
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of TENANT KEY of the table %s is an AUTO_INCREMENT column; the column of TENANT KEY holds the tenant ID of the row, and is not an AUTO_INCREMENT column", col.Name, full))
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of TENANT KEY of the table %s is an AUTO_INCREMENT column; the column of TENANT KEY holds the tenant ID of the row, and is not an AUTO_INCREMENT column", dberr.IdentOf(col), qualifiedIdent(full)))
 	}
 	t.Columns[pos].AutoIncrement = true
 	return nil
@@ -109,10 +106,11 @@ func (b binder) insertedColumn(e syntax.Expr) (*lastInsert, error) {
 		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the argument of last_insert_value at the offset %d is no column written as <table>.<column>; the function takes the name of a column of a table", e.Pos()))
 	}
 	parts := ref.Parts
-	name := &syntax.ObjectName{Name: parts[len(parts)-2]}
+	var ns *syntax.Ident
 	if len(parts) == 3 {
-		name.Schema = parts[0]
+		ns = parts[0]
 	}
+	name := syntax.NewObjectName(ns, parts[len(parts)-2])
 	t, schema, err := table(name, b.catalog.Uses)
 	if err != nil {
 		return nil, err
@@ -147,8 +145,7 @@ func (scalars) LastInsertValue(functions.Signature) scalarKernel {
 					}
 				}
 			}
-			//msgcheck:allow the message holds the name of a table and an offset, which the rule allows
-			return types.Value{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("last_insert_value at the offset %d has no row: the transaction added no row to the table %s before the call", at, target.name))
+			return types.Value{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("last_insert_value at the offset %d has no row: the transaction added no row to the table %s before the call", at, qualifiedIdent(target.name)))
 		}), nil
 	}
 }
@@ -188,8 +185,7 @@ func (b binder) bindSetAutoIncrement(s *syntax.SetAutoIncrement) (Statement, err
 	}
 	col := t.Def.Columns[pos]
 	if !col.AutoIncrement {
-		//msgcheck:allow the names of a column and a table are allowed in an error
-		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of the table %s is not an AUTO_INCREMENT column, so it has no counter that SET AUTO_INCREMENT raises", col.Name, t.Name))
+		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of the table %s is not an AUTO_INCREMENT column, so it has no counter that SET AUTO_INCREMENT raises", dberr.IdentOf(col), qualifiedIdent(t.Name)))
 	}
 	value, err := b.assigned(s.Value, col, &scope{})
 	if err != nil {

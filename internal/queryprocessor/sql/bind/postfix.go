@@ -1,8 +1,6 @@
 package bind
 
 import (
-	"fmt"
-
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -60,8 +58,7 @@ func (b binder) compilePostfix(e *syntax.Fold, sc *scope) (*Expr, error) {
 		if len(e.Steps) > 0 && e.Steps[0].Op == syntax.OpProject {
 			for s := sc; s != nil; s = s.parent {
 				if s.matchesQualifier(ref.Parts) {
-					//msgcheck:allow the name is a table or alias in SQL and the offset is a number
-					return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("a multi-field projection .(...) cannot be applied to the table or alias %s at the offset %d; write it after a LINK path or a Struct expression", joinParts(ref.Parts), e.Steps[0].At))
+					return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a multi-field projection .(...) cannot be applied to the table or alias %s at the offset %d; write it after a LINK path or a Struct expression", joinIdents(ref.Parts), e.Steps[0].At))
 				}
 				if _, _, found, ferr := s.find(ref.Parts); ferr != nil || found {
 					break

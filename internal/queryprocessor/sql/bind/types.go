@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"sync"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -101,8 +102,14 @@ func bindType(st *syntax.Type, named namedType) (types.Type, error) {
 		}
 		return types.StructOf(fields)
 	case syntax.TypeDecimal:
-		//msgcheck:allow precision and scale are SQL DECIMAL type parameters, not row data
-		return types.DecimalOf(typeArgument(st.Precision), typeArgument(st.Scale))
+		p, s := typeArgument(st.Precision), typeArgument(st.Scale)
+		if p < 1 || p > decimal.MaxDigits {
+			return types.Type{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("DECIMAL(p, s) has a precision p outside 1 to %d", decimal.MaxDigits))
+		}
+		if s < 0 || s > p {
+			return types.Type{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("DECIMAL(p, s) has a scale s outside 0 to p"))
+		}
+		return decimalTable()[p][s], nil
 	case syntax.TypeNamed:
 		return named(st)
 	case syntax.TypeBool, syntax.TypeInt64, syntax.TypeUint64, syntax.TypeFloat64,
@@ -133,8 +140,21 @@ func typeArgument(l *syntax.Literal) int {
 func at(err error, pos int) error {
 	var e *dberr.Error
 	if errors.As(err, &e) && (e.Reason() == reasons.SqlSyntax || e.Reason() == reasons.TypeMismatch) {
-		//msgcheck:allow the offset is a number
-		return e.With(dberr.Field(reasons.MetadataSqlOffset, strconv.Itoa(pos)))
+		return e.With(dberr.FieldInt(reasons.MetadataSqlOffset, int64(pos)))
 	}
 	return err
 }
+
+var decimalTable = sync.OnceValue(func() [decimal.MaxDigits + 1][decimal.MaxDigits + 1]types.Type {
+	var tbl [decimal.MaxDigits + 1][decimal.MaxDigits + 1]types.Type
+	for p := 1; p <= decimal.MaxDigits; p++ {
+		for s := 0; s <= p; s++ {
+			t, err := types.DecimalOf(p, s)
+			if err != nil {
+				panic(err)
+			}
+			tbl[p][s] = t
+		}
+	}
+	return tbl
+})

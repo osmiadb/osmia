@@ -76,6 +76,11 @@ func (s *ColumnSchema) ColumnIndexByName(name string) (i int, found bool) {
 	return i, i >= 0
 }
 
+// RenameColumn changes the name of the column at pos to to.
+func (s *ColumnSchema) RenameColumn(pos int, to types.ValidName) {
+	s.Columns[pos].Name = to.String()
+}
+
 // Clone returns a copy of s whose lists a change can edit while s stays as
 // it is.
 func (s ColumnSchema) Clone() ColumnSchema {

@@ -17,13 +17,23 @@ import (
 // The tokens of the generated lists hold only the unexported index i of
 // their entry, and IdentName returns the name of that entry of the list.
 var namedTypes = map[pkgType]string{
-	{moduleInternal + "gen/defs/functions", "Function"}: "i",
-	{moduleInternal + "gen/defs/keys", "Kind"}:          "i",
-	{moduleInternal + "gen/defs/operators", "Operator"}: "i",
-	{moduleInternal + "gen/defs/reasons", "Error"}:      "i",
-	{moduleInternal + "gen/defs/sqltypes", "Type"}:      "i",
-	{moduleInternal + "gen/defs/statements", "Kind"}:    "i",
-	{moduleInternal + "gen/defs/systemviews", "View"}:   "i",
+	{moduleInternal + "gen/defs/functions", "Function"}:          "i",
+	{moduleInternal + "gen/defs/keys", "Kind"}:                   "i",
+	{moduleInternal + "gen/defs/operators", "Operator"}:          "i",
+	{moduleInternal + "gen/defs/reasons", "Error"}:               "i",
+	{moduleInternal + "gen/defs/sqltypes", "Type"}:               "i",
+	{moduleInternal + "gen/defs/statements", "Kind"}:             "i",
+	{moduleInternal + "gen/defs/systemviews", "View"}:            "i",
+	{moduleInternal + "queryprocessor/catalog", "Check"}:         "Name",
+	{moduleInternal + "queryprocessor/catalog", "Column"}:        "Name",
+	{moduleInternal + "queryprocessor/catalog", "Link"}:          "Name",
+	{moduleInternal + "queryprocessor/catalog", "PrimaryKey"}:    "Name",
+	{moduleInternal + "queryprocessor/catalog", "Unique"}:        "Name",
+	{moduleInternal + "queryprocessor/sql/syntax", "Ident"}:      "Name",
+	{moduleInternal + "queryprocessor/sql/syntax", "ObjectName"}: "Name",
+	{moduleInternal + "queryprocessor/sql/syntax", "Param"}:      "Name",
+	{moduleInternal + "queryprocessor/types", "Type"}:            "kind",
+	{moduleInternal + "queryprocessor/types", "ValidName"}:       "s",
 }
 
 // The messages of the findings of the origins of names.

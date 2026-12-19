@@ -1,9 +1,6 @@
 package bind
 
 import (
-	"fmt"
-	"strconv"
-
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -366,7 +363,7 @@ func (b binder) compileForm(e syntax.Expr, sc *scope, want expect) (*Expr, error
 	case *syntax.ArrayQuery:
 		return b.compileArrayQuery(e, sc)
 	}
-	return nil, notBuilt(fmt.Sprintf("this server does not run the expression %T", e))
+	return nil, notBuilt(dberr.Sprintf("this server does not run this expression"))
 }
 
 // constant returns the expression whose value is v. v is the value of a
@@ -434,7 +431,7 @@ func (b binder) compileNot(e *syntax.Unary, sc *scope) (*Expr, error) {
 		return nil, err
 	}
 	if !isNull(x.typ) && x.typ.Kind() != types.Bool {
-		return nil, mismatch(e.At, fmt.Sprintf("the operator NOT takes %s, and its operand has the type %s", types.Bool, x.typ))
+		return nil, mismatch(e.At, dberr.Sprintf("the operator NOT takes %s, and its operand has the type %s", dberr.IdentOf(types.Of(types.Bool)), dberr.IdentOf(x.typ)))
 	}
 	res := newExpr(scalar(types.Bool, x.typ.Nullable() || isNull(x.typ)), func(row []types.Value, env *Env) (types.Value, error) {
 		v, err := x.eval(row, env)
@@ -447,19 +444,35 @@ func (b binder) compileNot(e *syntax.Unary, sc *scope) (*Expr, error) {
 	return res, nil
 }
 
-// binaryNames holds the name in SQL of each binary operator that this
-// server runs.
-var binaryNames = map[syntax.BinaryOp]string{
-	syntax.OpAdd:         "+",
-	syntax.OpSub:         "-",
-	syntax.OpEq:          "=",
-	syntax.OpNe:          "!=",
-	syntax.OpLt:          "<",
-	syntax.OpLe:          "<=",
-	syntax.OpGt:          ">",
-	syntax.OpGe:          ">=",
-	syntax.OpDistinct:    "IS DISTINCT FROM",
-	syntax.OpNotDistinct: "IS NOT DISTINCT FROM",
+// binaryNameMsg returns the name in SQL of each comparison binary operator
+// that this server runs.
+func binaryNameMsg(op syntax.BinaryOp) (dberr.Msg, bool) {
+	switch op {
+	case syntax.OpAdd:
+		return dberr.Sprintf("+"), true
+	case syntax.OpSub:
+		return dberr.Sprintf("-"), true
+	case syntax.OpEq:
+		return dberr.Sprintf("="), true
+	case syntax.OpNe:
+		return dberr.Sprintf("!="), true
+	case syntax.OpLt:
+		return dberr.Sprintf("<"), true
+	case syntax.OpLe:
+		return dberr.Sprintf("<="), true
+	case syntax.OpGt:
+		return dberr.Sprintf(">"), true
+	case syntax.OpGe:
+		return dberr.Sprintf(">="), true
+	case syntax.OpDistinct:
+		return dberr.Sprintf("IS DISTINCT FROM"), true
+	case syntax.OpNotDistinct:
+		return dberr.Sprintf("IS NOT DISTINCT FROM"), true
+	case syntax.OpMul, syntax.OpDiv, syntax.OpMod, syntax.OpJSON, syntax.OpJSONText,
+		syntax.OpIndex, syntax.OpField, syntax.OpProject:
+		return dberr.Msg{}, false
+	}
+	return dberr.Msg{}, false
 }
 
 // notBuiltBinary is the message of UNIMPLEMENTED for a binary operator that
@@ -468,10 +481,10 @@ const notBuiltBinary = "this server runs only the binary operators +, -, =, !=, 
 
 // compileBinary checks the comparison e.
 func (b binder) compileBinary(e *syntax.Binary, sc *scope) (*Expr, error) {
-	name, ok := binaryNames[e.Op]
+	name, ok := binaryNameMsg(e.Op)
 	test := comparisons[e.Op]
 	if !ok || test == nil {
-		return nil, notBuilt(notBuiltBinary)
+		return nil, notBuilt(dberr.Sprintf(notBuiltBinary))
 	}
 	l, rt, err := b.operands(e.L, e.R, sc)
 	if err != nil {
@@ -613,12 +626,12 @@ func holdsNull(t types.Type) bool {
 // alone. It fails with TYPE_MISMATCH for types that are not alike, and for
 // a type without an order and an operator other than =, !=, and IS [NOT]
 // DISTINCT FROM.
-func comparable(e *syntax.Binary, name string, a, b types.Type) error {
+func comparable(e *syntax.Binary, name dberr.Msg, a, b types.Type) error {
 	switch {
 	case isNull(a) || isNull(b):
 		return nil
 	case !alike(a, b):
-		return mismatch(e.At, fmt.Sprintf("the operator %s has the operands of the types %s and %s", name, a, b))
+		return mismatch(e.At, dberr.Sprintf("the operator %s has the operands of the types %s and %s", name, dberr.IdentOf(a), dberr.IdentOf(b)))
 	case a.Kind().Ordered():
 		return nil
 	}
@@ -628,7 +641,7 @@ func comparable(e *syntax.Binary, name string, a, b types.Type) error {
 	case syntax.OpAdd, syntax.OpSub, syntax.OpMul, syntax.OpDiv, syntax.OpMod, syntax.OpLt, syntax.OpLe, syntax.OpGt, syntax.OpGe,
 		syntax.OpJSON, syntax.OpJSONText, syntax.OpIndex, syntax.OpField, syntax.OpProject:
 	}
-	return mismatch(e.At, fmt.Sprintf("the operator %s takes values of a type with an order, and its operands have the type %s", name, a.Kind()))
+	return mismatch(e.At, dberr.Sprintf("the operator %s takes values of a type with an order, and its operands have the type %s", name, dberr.IdentOf(a)))
 }
 
 // alike reports whether a comparison takes values of the types a and b:
@@ -705,9 +718,9 @@ func (b binder) compileIsNull(e *syntax.IsNull, sc *scope) (*Expr, error) {
 // outermost chain of AND: parentheses do not change the range that a
 // statement reads.
 func (b binder) compileLogic(e *syntax.Chain, sc *scope) (*Expr, error) {
-	stop, name := e.Op == syntax.OpOr, "AND"
+	stop, name := e.Op == syntax.OpOr, dberr.Sprintf("AND")
 	if stop {
-		name = "OR"
+		name = dberr.Sprintf("OR")
 	}
 	terms := make([]*Expr, 0, len(e.Terms))
 	nullable := false
@@ -717,7 +730,7 @@ func (b binder) compileLogic(e *syntax.Chain, sc *scope) (*Expr, error) {
 			return nil, err
 		}
 		if !isNull(x.typ) && x.typ.Kind() != types.Bool {
-			return nil, mismatch(t.Pos(), fmt.Sprintf("the operator %s takes BOOL, and its operand %d has the type %s", name, i+1, x.typ))
+			return nil, mismatch(t.Pos(), dberr.Sprintf("the operator %s takes BOOL, and its operand %d has the type %s", name, i+1, dberr.IdentOf(x.typ)))
 		}
 		nullable = nullable || x.typ.Nullable() || isNull(x.typ)
 		terms = append(terms, MatchExprForm(x.Form(), ExprFormCases[[]*Expr]{
@@ -787,7 +800,7 @@ func (b binder) condition(e syntax.Expr, sc *scope, clause string) (*Expr, error
 		return nil, err
 	}
 	if !isNull(x.typ) && x.typ.Kind() != types.Bool {
-		return nil, mismatch(e.Pos(), fmt.Sprintf("%s takes a condition of the type BOOL, and the expression has the type %s", clause, x.typ))
+		return nil, mismatch(e.Pos(), dberr.Sprintf("%s takes a condition of the type BOOL, and the expression has the type %s", dberr.Sprintf("%s", clause), dberr.IdentOf(x.typ)))
 	}
 	return x, nil
 }
@@ -810,14 +823,13 @@ func (b binder) assigned(e syntax.Expr, col catalog.Column, sc *scope) (*Expr, e
 		return nil, err
 	}
 	if !col.Type.Accepts(x.typ) {
-		return nil, mismatch(e.Pos(), fmt.Sprintf("the expression has the type %s, and the column %s has the type %s", x.typ, col.Name, col.Type))
+		return nil, mismatch(e.Pos(), dberr.Sprintf("the expression has the type %s, and the column %s has the type %s", dberr.IdentOf(x.typ), dberr.IdentOf(col), dberr.IdentOf(col.Type)))
 	}
 	return x, nil
 }
 
 // mismatch returns the TYPE_MISMATCH error at the offset at of the
 // statement.
-func mismatch(at int, msg string) error {
-	//msgcheck:allow the callers build the message from positions and the names of types; the offset is a number
-	return dberr.New(reasons.TypeMismatch, msg, dberr.Field(reasons.MetadataSqlOffset, strconv.Itoa(at)))
+func mismatch(at int, msg dberr.Msg) error {
+	return dberr.NewMsg(reasons.TypeMismatch, msg, dberr.FieldInt(reasons.MetadataSqlOffset, int64(at)))
 }

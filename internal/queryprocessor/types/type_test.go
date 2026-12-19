@@ -75,3 +75,24 @@ func TestCheckEnforcesTheTenantIDRuleOnTenantTypesOverString(t *testing.T) {
 		t.Errorf("CheckTenantID of %d bytes = %v, want nil", types.TenantIDMaxBytes, err)
 	}
 }
+
+func TestValidNameAndTypeIdentName(t *testing.T) {
+	n, err := types.ParseName("column", "user_id")
+	if err != nil {
+		t.Fatalf("ParseName failed: %v", err)
+	}
+	if n.IdentName() != "user_id" || n.String() != "user_id" {
+		t.Errorf("ValidName = %q / %q, want user_id", n.IdentName(), n.String())
+	}
+	if _, err := types.ParseName("column", "Bad"); err == nil {
+		t.Errorf("ParseName(Bad) = nil, want error")
+	}
+	out, err := types.ParseOutputName("UserID", true)
+	if err != nil || out.IdentName() != "UserID" {
+		t.Errorf("ParseOutputName(UserID, true) = %q, %v, want UserID, nil", out.IdentName(), err)
+	}
+	typ := types.Of(types.Int64)
+	if typ.IdentName() != typ.String() {
+		t.Errorf("Type.IdentName = %q, want %q", typ.IdentName(), typ.String())
+	}
+}

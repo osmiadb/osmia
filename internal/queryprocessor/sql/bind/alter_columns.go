@@ -43,22 +43,20 @@ func (b binder) addColumn(s *syntax.SchemaAlteration, a *alteration) error {
 	if err := checkColumnName(name); err != nil {
 		return err
 	}
+	fullID := qualifiedIdent(full)
+	colID := dberr.IdentOf(c.Name)
 	if _, dup := def.ColumnIndexByName(name); dup {
-		//msgcheck:allow the message and the metadata hold the names of a column and a table, which the rule allows
-		return dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the table %s already has a column with the name %s", full, name),
+		return dberr.NewMsg(reasons.ObjectAlreadyExists, dberr.Sprintf("the table %s already has a column with the name %s", fullID, colID),
 			dberr.Field(reasons.MetadataObjectType, catalog.ObjectColumn),
-			//msgcheck:allow the name of an object is allowed in an error
-			dberr.Field(reasons.MetadataObjectName, full+"."+name))
+			dberr.FieldIdent(reasons.MetadataObjectName, dberr.Qualified(fullID, colID)))
 	}
 	if def.HasLink(name) {
-		//msgcheck:allow the message and the metadata hold the names of a column and a table, which the rule allows
-		return dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the table %s already has a link with the name %s", full, name),
+		return dberr.NewMsg(reasons.ObjectAlreadyExists, dberr.Sprintf("the table %s already has a link with the name %s", fullID, colID),
 			dberr.Field(reasons.MetadataObjectType, catalog.ObjectColumn),
-			//msgcheck:allow the name of an object is allowed in an error
-			dberr.Field(reasons.MetadataObjectName, full+"."+name))
+			dberr.FieldIdent(reasons.MetadataObjectName, dberr.Qualified(fullID, colID)))
 	}
 	if c.TTL != nil {
-		return notBuilt("this server does not build the TTL of a standard table and of its columns")
+		return notBuilt(dberr.Sprintf("this server does not build the TTL of a standard table and of its columns"))
 	}
 	typ, err := b.bindColumnType(c.Type)
 	if err != nil {
@@ -101,13 +99,11 @@ func (b binder) addColumn(s *syntax.SchemaAlteration, a *alteration) error {
 			return err
 		}
 		if existed {
-			_, word := a.objectType()
-			held := "rows"
+			held := dberr.Sprintf("rows")
 			if _, isTable := a.def.table(); !isTable {
-				held = "events"
+				held = dberr.Sprintf("events")
 			}
-			//msgcheck:allow the message holds the names of a column and an object, and the kind of the object, which the rule allows
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("ADD COLUMN %s of the %s %s gives no value to the %s that are there: the column does not allow NULL, and has no DEFAULT; add the column with a DEFAULT, and run DROP DEFAULT after it to keep no DEFAULT", name, word, full, held))
+			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("ADD COLUMN %s of the %s %s gives no value to the %s that are there: the column does not allow NULL, and has no DEFAULT; add the column with a DEFAULT, and run DROP DEFAULT after it to keep no DEFAULT", colID, objectKindWord(a.kind), fullID, held))
 		}
 	}
 	return b.checkAlterClass(s, a, class)
@@ -230,13 +226,11 @@ func columnOf(def *catalog.ColumnSchema, name, full string) (int, error) {
 // dependentsExist returns the DEPENDENTS_EXIST error of the drop of the
 // column column of the table full, whose name has its namespace, which the
 // member name of the table of the kind objectType reads.
-func dependentsExist(column, full, objectType, name string) error {
-	//msgcheck:allow the message and the metadata hold the names of a column, a table, and an object, and the kind of the object, which the rule allows
-	return dberr.New(reasons.DependentsExist, fmt.Sprintf("DROP COLUMN %s of the table %s: the %s %s reads the column; drop it first, in the same transaction or before", column, full, catalog.KindWords(objectType), name),
-		//msgcheck:allow the type of an object is a constant of the callers
-		dberr.Field(reasons.MetadataObjectType, objectType),
-		//msgcheck:allow the name of an object is allowed in an error
-		dberr.Field(reasons.MetadataObjectName, full+"."+name))
+func dependentsExist(column dberr.Ident, full string, objectType string, name dberr.Ident) error {
+	fullID := qualifiedIdent(full)
+	return dberr.NewMsg(reasons.DependentsExist, dberr.Sprintf("DROP COLUMN %s of the table %s: the %s %s reads the column; drop it first, in the same transaction or before", column, fullID, kindWordsMsg(objectType), name),
+		objectTypeField(objectType),
+		dberr.FieldIdent(reasons.MetadataObjectName, dberr.Qualified(fullID, name)))
 }
 
 // dropColumn binds DROP COLUMN <column> into a. A column of the primary key
@@ -258,22 +252,20 @@ func (b binder) dropColumn(s *syntax.SchemaAlteration, a *alteration) error {
 	t, isTable := a.def.table()
 	switch {
 	case isTable && slices.Contains(t.PrimaryKey.Columns, col.ID):
-		//msgcheck:allow the names of a column and a table are allowed in an error
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of the table %s is a column of its primary key, which decides the keys of the rows and cannot change", col.Name, full))
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of the table %s is a column of its primary key, which decides the keys of the rows and cannot change", dberr.IdentOf(col), qualifiedIdent(full)))
 	case col.ID == def.TenantColumn:
-		//msgcheck:allow the names of a column and a table are allowed in an error
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of the table %s is the column of its TENANT KEY, which decides the tenants of the rows and cannot change", col.Name, full))
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of the table %s is the column of its TENANT KEY, which decides the tenants of the rows and cannot change", dberr.IdentOf(col), qualifiedIdent(full)))
 	}
 	if isTable {
 		for _, u := range t.Uniques {
 			if slices.Contains(u.Columns, col.ID) {
-				return dependentsExist(col.Name, full, catalog.ObjectConstraint, u.Name)
+				return dependentsExist(dberr.IdentOf(col), full, catalog.ObjectConstraint, dberr.IdentOf(u))
 			}
 		}
 	}
 	for _, l := range def.Links {
 		if slices.Contains(l.Columns, col.ID) {
-			return dependentsExist(col.Name, full, catalog.ObjectLink, l.Name)
+			return dependentsExist(dberr.IdentOf(col), full, catalog.ObjectLink, dberr.IdentOf(l))
 		}
 	}
 	use := nameUse{table: a.def.objectID(), column: col.ID}
@@ -282,9 +274,9 @@ func (b binder) dropColumn(s *syntax.SchemaAlteration, a *alteration) error {
 			return nil
 		}
 		if k.check >= 0 {
-			return dependentsExist(col.Name, full, catalog.ObjectConstraint, def.Checks[k.check].Name)
+			return dependentsExist(dberr.IdentOf(col), full, catalog.ObjectConstraint, dberr.IdentOf(def.Checks[k.check]))
 		}
-		return dependentsExist(col.Name, full, catalog.ObjectColumn, def.Columns[k.col].Name)
+		return dependentsExist(dberr.IdentOf(col), full, catalog.ObjectColumn, dberr.IdentOf(def.Columns[k.col]))
 	})
 	if err != nil {
 		return err
@@ -318,12 +310,10 @@ func (b binder) renameTable(s *syntax.SchemaAlteration, a *alteration) error {
 		return err
 	}
 	if found {
-		//msgcheck:allow the message and the metadata hold the names of a namespace and an object, which the rule allows
-		return dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the namespace %s already has an object with the name of the %s %s", nsName, word, full),
-			//msgcheck:allow the type of an object is a constant
-			dberr.Field(reasons.MetadataObjectType, objectType),
-			//msgcheck:allow the name of an object is allowed in an error
-			dberr.Field(reasons.MetadataObjectName, full))
+		fullID := dberr.Qualified(schemaIdent(a.name.Schema), dberr.IdentOf(s.NewName))
+		return dberr.NewMsg(reasons.ObjectAlreadyExists, dberr.Sprintf("the namespace %s already has an object with the name of the %s %s", schemaIdent(a.name.Schema), objectKindWord(a.kind), fullID),
+			objectTypeField(objectType),
+			dberr.FieldIdent(reasons.MetadataObjectName, fullID))
 	}
 	a.rename = &Rename{Namespace: ns, From: a.name.Name.Name, To: to}
 	id := a.def.objectID()
@@ -392,25 +382,27 @@ func (b binder) renameColumn(s *syntax.SchemaAlteration, a *alteration) error {
 		return err
 	}
 	to := s.NewName.Name
+	toName, err := types.ParseName("column", to)
+	if err != nil {
+		return err
+	}
 	if err := checkColumnName(to); err != nil {
 		return err
 	}
+	fullID := qualifiedIdent(full)
+	toID := dberr.IdentOf(toName)
 	if _, dup := def.ColumnIndexByName(to); dup {
-		//msgcheck:allow the message and the metadata hold the names of a column and a table, which the rule allows
-		return dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the table %s already has a column with the name %s", full, to),
+		return dberr.NewMsg(reasons.ObjectAlreadyExists, dberr.Sprintf("the table %s already has a column with the name %s", fullID, toID),
 			dberr.Field(reasons.MetadataObjectType, catalog.ObjectColumn),
-			//msgcheck:allow the name of an object is allowed in an error
-			dberr.Field(reasons.MetadataObjectName, full+"."+to))
+			dberr.FieldIdent(reasons.MetadataObjectName, dberr.Qualified(fullID, toID)))
 	}
 	if def.HasLink(to) {
-		//msgcheck:allow the message and the metadata hold the names of a column and a table, which the rule allows
-		return dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the table %s already has a link with the name %s", full, to),
+		return dberr.NewMsg(reasons.ObjectAlreadyExists, dberr.Sprintf("the table %s already has a link with the name %s", fullID, toID),
 			dberr.Field(reasons.MetadataObjectType, catalog.ObjectColumn),
-			//msgcheck:allow the name of an object is allowed in an error
-			dberr.Field(reasons.MetadataObjectName, full+"."+to))
+			dberr.FieldIdent(reasons.MetadataObjectName, dberr.Qualified(fullID, toID)))
 	}
 	use := nameUse{table: a.def.objectID(), column: def.Columns[pos].ID}
-	def.Columns[pos].Name = to
+	def.RenameColumn(pos, toName)
 	err = b.keptNames(a.old, full, func(k keptText, names []namedAt) error {
 		sql := k.sql(a.old.columns())
 		if text := renameIn(sql, names, use, to); text != sql {
@@ -443,14 +435,11 @@ func (b binder) alterDefault(s *syntax.SchemaAlteration, a *alteration) error {
 	col := def.Columns[pos]
 	switch {
 	case col.Generated != nil:
-		//msgcheck:allow the names of a column and a table are allowed in an error
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of the table %s is a generated column, whose value its expression gives, and takes no DEFAULT", col.Name, full))
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of the table %s is a generated column, whose value its expression gives, and takes no DEFAULT", dberr.IdentOf(col), qualifiedIdent(full)))
 	case col.AutoIncrement:
-		//msgcheck:allow the names of a column and a table are allowed in an error
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of the table %s is an AUTO_INCREMENT column, whose value its counter gives, and takes no DEFAULT", col.Name, full))
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of the table %s is an AUTO_INCREMENT column, whose value its counter gives, and takes no DEFAULT", dberr.IdentOf(col), qualifiedIdent(full)))
 	case col.ID == def.TenantColumn && s.Action == syntax.AlterSetDefault:
-		//msgcheck:allow the names of a column and a table are allowed in an error
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of the table %s is the column of its TENANT KEY, which decides the tenant of each row and takes no DEFAULT", col.Name, full))
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of the table %s is the column of its TENANT KEY, which decides the tenant of each row and takes no DEFAULT", dberr.IdentOf(col), qualifiedIdent(full)))
 	}
 	if s.Action == syntax.AlterDropDefault {
 		def.Columns[pos].Default = nil
@@ -491,11 +480,11 @@ func dropIndex(s *syntax.SchemaAlteration, a *alteration) error {
 	}
 	for _, l := range def.Links {
 		if l.Enforced && slices.Contains(def.LinkIndexColumns(l), def.Indexes[i].Column) {
-			//msgcheck:allow the message and the metadata hold the names of a column, a table, and a link, which the rule allows
-			return dberr.New(reasons.DependentsExist, fmt.Sprintf("DROP INDEX (%s) of the table %s: the ENFORCED link %s reads the index; drop the link first, in the same transaction or before", s.Column.Name, a.full, l.Name),
+			fullID := qualifiedIdent(a.full)
+			linkID := dberr.IdentOf(l)
+			return dberr.NewMsg(reasons.DependentsExist, dberr.Sprintf("DROP INDEX (%s) of the table %s: the ENFORCED link %s reads the index; drop the link first, in the same transaction or before", dberr.IdentOf(s.Column), fullID, linkID),
 				dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
-				//msgcheck:allow the name of an object is allowed in an error
-				dberr.Field(reasons.MetadataObjectName, catalog.LinkName(a.full, l.Name)))
+				dberr.FieldIdent(reasons.MetadataObjectName, dberr.Qualified(fullID, linkID)))
 		}
 	}
 	def.Indexes = slices.Delete(def.Indexes, i, i+1)
@@ -530,18 +519,18 @@ func (b binder) dropLink(s *syntax.SchemaAlteration, a *alteration) error {
 func dropConstraint(s *syntax.SchemaAlteration, a *alteration) error {
 	def, name := a.def.columns(), s.ConstraintName.Name
 	if t, isTable := a.def.table(); isTable {
+		fullID := qualifiedIdent(a.full)
 		if name == t.PrimaryKey.Name {
-			//msgcheck:allow the names of a constraint and a table are allowed in an error
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the constraint %s of the table %s is its primary key, which a table keeps", name, a.full))
+			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the constraint %s of the table %s is its primary key, which a table keeps", dberr.IdentOf(s.ConstraintName), fullID))
 		}
 		if i := slices.IndexFunc(t.Uniques, func(u catalog.Unique) bool { return u.Name == name }); i >= 0 {
 			if in := t.LinksToUnique(t.Uniques[i].ID); len(in) > 0 {
 				l := in[0]
-				//msgcheck:allow the message and the metadata hold the names of objects, a constraint, and a link, and the kind of an object, which the rule allows
-				return dberr.New(reasons.DependentsExist, fmt.Sprintf("DROP CONSTRAINT of the unique constraint %s of the table %s, which the link %s of the %s %s points to; drop that link first", name, a.full, l.LinkName, l.ChildKind, l.TableName),
+				tblID := qualifiedIdent(l.TableName)
+				lnkID := nameIdent("link", l.LinkName)
+				return dberr.NewMsg(reasons.DependentsExist, dberr.Sprintf("DROP CONSTRAINT of the unique constraint %s of the table %s, which the link %s of the %s %s points to; drop that link first", dberr.IdentOf(s.ConstraintName), fullID, lnkID, objectKindWord(l.ChildKind), tblID),
 					dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
-					//msgcheck:allow the name of an object is allowed in an error
-					dberr.Field(reasons.MetadataObjectName, catalog.LinkName(l.TableName, l.LinkName)))
+					dberr.FieldIdent(reasons.MetadataObjectName, dberr.Qualified(tblID, lnkID)))
 			}
 			t.Uniques = slices.Delete(t.Uniques, i, i+1)
 			return nil

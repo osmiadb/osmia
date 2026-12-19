@@ -59,9 +59,9 @@ func (b binder) selectItems(list []*syntax.SelectItem, sc *scope) ([]Column, []*
 			case target:
 				// The column gives the type, and the statement checks it.
 			case isNull(x.typ):
-				return nil, nil, nil, mismatch(item.Expr.Pos(), "the item of the SELECT is NULL alone, which has no type; write CAST(NULL AS <type>)")
+				return nil, nil, nil, mismatch(item.Expr.Pos(), dberr.Sprintf("the item of the SELECT is NULL alone, which has no type; write CAST(NULL AS <type>)"))
 			case !x.typ.Complete():
-				return nil, nil, nil, mismatch(item.Expr.Pos(), "the value of the parameter does not give its whole type: an empty Array or Map, or a Struct, whose fields have no names, takes its type from a column, and the item of the SELECT has none")
+				return nil, nil, nil, mismatch(item.Expr.Pos(), dberr.Sprintf("the value of the parameter does not give its whole type: an empty Array or Map, or a Struct, whose fields have no names, takes its type from a column, and the item of the SELECT has none"))
 			}
 		}
 		name := x.name
@@ -134,7 +134,7 @@ func (b binder) orderBy(order []*syntax.OrderItem, sel selectPart) ([]SortKey, e
 	keys := make([]SortKey, len(order))
 	for i, o := range order {
 		if l, ok := o.Expr.(*syntax.Literal); ok && l.Kind == syntax.LiteralInt {
-			return nil, notBuilt("this server does not sort by the position of an item of the SELECT")
+			return nil, notBuilt(dberr.Sprintf("this server does not sort by the position of an item of the SELECT"))
 		}
 		var x *Expr
 		if ref, ok := o.Expr.(*syntax.ColumnRef); ok && len(ref.Parts) == 1 && readsName(ref.Parts[0]) {
@@ -147,7 +147,7 @@ func (b binder) orderBy(order []*syntax.OrderItem, sel selectPart) ([]SortKey, e
 			}
 		}
 		if !isNull(x.typ) && !x.typ.Kind().Ordered() {
-			return nil, mismatch(o.Expr.Pos(), fmt.Sprintf("ORDER BY takes values of a type with an order, and the expression has the type %s", x.typ))
+			return nil, mismatch(o.Expr.Pos(), dberr.Sprintf("ORDER BY takes values of a type with an order, and the expression has the type %s", dberr.IdentOf(x.typ)))
 		}
 		// NULL is after every value in an ascending order, and before every
 		// value in a descending one, unless NULLS says where it is.
@@ -175,7 +175,7 @@ func (b binder) count(e syntax.Expr) (*Expr, error) {
 		return nil, err
 	}
 	if !isNull(x.typ) && x.typ.Kind() != types.Int64 {
-		return nil, mismatch(e.Pos(), fmt.Sprintf("LIMIT takes INT64, and the expression has the type %s", x.typ))
+		return nil, mismatch(e.Pos(), dberr.Sprintf("LIMIT takes INT64, and the expression has the type %s", dberr.IdentOf(x.typ)))
 	}
 	return x, nil
 }

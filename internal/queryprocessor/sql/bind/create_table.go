@@ -2,7 +2,6 @@ package bind
 
 import (
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 
@@ -44,11 +43,10 @@ func (b binder) bindCreateTable(s *syntax.CreateTable) (Statement, error) {
 		if s.IfNotExists {
 			return &Nothing{}, nil
 		}
-		//msgcheck:allow the message and the metadata hold the type and the name of an object, which the rule allows
-		return nil, dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the namespace %s already has an object with the name of the table %s", nsName, full),
+		fullID := dberr.Qualified(schemaIdent(s.Name.Schema), dberr.IdentOf(s.Name.Name))
+		return nil, dberr.NewMsg(reasons.ObjectAlreadyExists, dberr.Sprintf("the namespace %s already has an object with the name of the table %s", schemaIdent(s.Name.Schema), fullID),
 			dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable),
-			//msgcheck:allow the name of an object is allowed in an error
-			dberr.Field(reasons.MetadataObjectName, full))
+			dberr.FieldIdent(reasons.MetadataObjectName, fullID))
 	}
 	t, err := b.tableDefinition(s, full)
 	if err != nil {
@@ -109,14 +107,12 @@ func (b binder) tableDefinition(s *syntax.CreateTable, full string) (*catalog.Ta
 			continue
 		}
 		if pk != nil {
-			//msgcheck:allow the name of a table is allowed in an error
-			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the table %s has two primary keys; a table has one", full))
+			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the table %s has two primary keys; a table has one", qualifiedIdent(full)))
 		}
 		pk = c
 	}
 	if pk == nil {
-		//msgcheck:allow the name of a table is allowed in an error
-		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the table %s has no primary key; a table has one", full))
+		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the table %s has no primary key; a table has one", qualifiedIdent(full)))
 	}
 	pkName, err := constraintName(tableDef{t}, pk.Name, defaultPrimaryKeyName, full)
 	if err != nil {
@@ -131,14 +127,11 @@ func (b binder) tableDefinition(s *syntax.CreateTable, full string) (*catalog.Ta
 		col := t.Columns[pos]
 		switch {
 		case col.Type.Nullable():
-			//msgcheck:allow the names of a column and a table are allowed in an error
-			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the primary key of the table %s has the column %s, which allows NULL; a column of a primary key does not allow NULL", full, col.Name))
+			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the primary key of the table %s has the column %s, which allows NULL; a column of a primary key does not allow NULL", qualifiedIdent(full), dberr.IdentOf(col)))
 		case !col.Type.Keyable():
-			//msgcheck:allow the message holds the names of a column, a table, and a type, which the rule allows
-			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the primary key of the table %s has the column %s of the type %s; a column of a primary key does not have the type JSON, Array, Struct, or Map", full, col.Name, col.Type))
+			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the primary key of the table %s has the column %s of the type %s; a column of a primary key does not have the type JSON, Array, Struct, or Map", qualifiedIdent(full), dberr.IdentOf(col), dberr.IdentOf(col.Type)))
 		case slices.Contains(ids[:i], col.ID):
-			//msgcheck:allow the names of a column and a table are allowed in an error
-			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the primary key of the table %s has the column %s twice", full, col.Name))
+			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the primary key of the table %s has the column %s twice", qualifiedIdent(full), dberr.IdentOf(col)))
 		}
 		ids[i] = col.ID
 	}
@@ -173,12 +166,11 @@ func (b binder) declaredColumns(t *catalog.ColumnSchema, cols []*syntax.ColumnDe
 			return err
 		}
 		if _, dup := t.ColumnIndexByName(c.Name.Name); dup {
-			column := full + "." + c.Name.Name
-			//msgcheck:allow the message and the metadata hold the names of a column and an object, which the rule allows
-			return dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("%s has two columns with the name %s", full, c.Name.Name),
+			fullID := qualifiedIdent(full)
+			colID := dberr.IdentOf(c.Name)
+			return dberr.NewMsg(reasons.ObjectAlreadyExists, dberr.Sprintf("%s has two columns with the name %s", fullID, colID),
 				dberr.Field(reasons.MetadataObjectType, catalog.ObjectColumn),
-				//msgcheck:allow the name of an object is allowed in an error
-				dberr.Field(reasons.MetadataObjectName, column))
+				dberr.FieldIdent(reasons.MetadataObjectName, dberr.Qualified(fullID, colID)))
 		}
 		if _, err := t.AddColumn(c.Name.Name, typ); err != nil {
 			return err
@@ -212,8 +204,7 @@ func checkTenantKeyColumnDef(cols []*syntax.ColumnDef, key *syntax.Ident, full s
 			continue
 		}
 		if c.Default != nil || c.AutoIncrement || c.Generated != nil || c.TTL != nil {
-			//msgcheck:allow the names of a column and a table are allowed in an error
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of TENANT KEY of the table %s has DEFAULT, AUTO_INCREMENT, a generated expression, or a TTL; the column of TENANT KEY has none of them", c.Name.Name, full))
+			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of TENANT KEY of the table %s has DEFAULT, AUTO_INCREMENT, a generated expression, or a TTL; the column of TENANT KEY has none of them", dberr.IdentOf(c.Name), qualifiedIdent(full)))
 		}
 	}
 	return nil
@@ -223,10 +214,10 @@ func checkTenantKeyColumnDef(cols []*syntax.ColumnDef, key *syntax.Ident, full s
 // this server does not build: the TTL of the table or of its columns.
 func checkUnbuilt(s *syntax.CreateTable) error {
 	if len(s.InTupleTTLs) > 0 {
-		return notBuilt("this server does not build in-tuple TTL clauses")
+		return notBuilt(dberr.Sprintf("this server does not build in-tuple TTL clauses"))
 	}
 	if slices.ContainsFunc(s.Columns, func(c *syntax.ColumnDef) bool { return c.TTL != nil }) {
-		return notBuilt("this server does not build the TTL of a standard table and of its columns")
+		return notBuilt(dberr.Sprintf("this server does not build the TTL of a standard table and of its columns"))
 	}
 	return nil
 }
@@ -263,8 +254,7 @@ const maxEntrySets = 64
 // maxEntrySets.
 func checkEntrySets(t *catalog.Table, full string) error {
 	if n := len(t.Indexes) + len(t.Uniques); n > maxEntrySets {
-		//msgcheck:allow the message holds the name of a table and counts, which the rule allows
-		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the table %s would have %d indexes and unique constraints, more than the limit of %d of a table", full, n, maxEntrySets))
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the table %s would have %d indexes and unique constraints, more than the limit of %d of a table", qualifiedIdent(full), n, maxEntrySets))
 	}
 	return nil
 }
@@ -274,12 +264,12 @@ func checkEntrySets(t *catalog.Table, full string) error {
 // with reservedPrefix, which the DB keeps for the columns of its own use.
 // Each statement that names a new column checks the name here.
 func checkColumnName(name string) error {
-	if err := types.CheckName("column", name); err != nil {
+	vn, err := types.ParseName("column", name)
+	if err != nil {
 		return err
 	}
 	if strings.HasPrefix(name, reservedPrefix) {
-		//msgcheck:allow the name of a column is allowed in an error
-		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the name of the column %s begins with %q, which the DB keeps for the columns of its own use", name, reservedPrefix))
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the name of the column %s begins with %q, which the DB keeps for the columns of its own use", dberr.IdentOf(vn), reservedPrefix))
 	}
 	return nil
 }
@@ -294,27 +284,26 @@ func checkColumnName(name string) error {
 // INVALID_VALUE: the DB does not shorten it, because a shortened name could
 // be the name of another constraint.
 func constraintName(d schemaDef, name *syntax.Ident, given, full string) (string, error) {
+	fullID := qualifiedIdent(full)
 	if name == nil {
 		if len(given) > types.NameMaxBytes {
-			//msgcheck:allow the message holds the name of a table and the start of the name of a constraint, which the rule allows; the names of columns, which are lowercase letters, digits, and _, make the name, so its start is whole characters
-			return "", dberr.New(reasons.InvalidValue, fmt.Sprintf("the name that the DB gives to a constraint of the table %s, which begins with %q, has %d bytes, more than the limit of %d bytes of a name; name the constraint with CONSTRAINT", full, given[:types.NameMaxBytes], len(given), types.NameMaxBytes))
+			return "", dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the name that the DB gives to a constraint of the table %s, which begins with %q, has %d bytes, more than the limit of %d bytes of a name; name the constraint with CONSTRAINT", fullID, nameIdent("constraint", given[:types.NameMaxBytes]), len(given), types.NameMaxBytes))
 		}
 		return given, nil
 	}
 	n := name.Name
-	if err := types.CheckName("constraint", n); err != nil {
+	vn, err := types.ParseName("constraint", n)
+	if err != nil {
 		return "", err
 	}
+	nID := dberr.IdentOf(vn)
 	if strings.HasPrefix(n, reservedPrefix) {
-		//msgcheck:allow the name of a constraint is allowed in an error
-		return "", dberr.New(reasons.InvalidValue, fmt.Sprintf("the name of the constraint %s begins with %q, which the DB keeps for the names that it gives", n, reservedPrefix))
+		return "", dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the name of the constraint %s begins with %q, which the DB keeps for the names that it gives", nID, reservedPrefix))
 	}
 	if d.hasConstraint(n) {
-		//msgcheck:allow the message and the metadata hold the names of a constraint and a table, which the rule allows
-		return "", dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the table %s has two constraints with the name %s", full, n),
+		return "", dberr.NewMsg(reasons.ObjectAlreadyExists, dberr.Sprintf("the table %s has two constraints with the name %s", fullID, nID),
 			dberr.Field(reasons.MetadataObjectType, catalog.ObjectConstraint),
-			//msgcheck:allow the name of an object is allowed in an error
-			dberr.Field(reasons.MetadataObjectName, full+"."+n))
+			dberr.FieldIdent(reasons.MetadataObjectName, dberr.Qualified(fullID, nID)))
 	}
 	return n, nil
 }
@@ -333,11 +322,9 @@ func setTenantColumn(t *catalog.ColumnSchema, name, full string) error {
 	nominal := col.Type.NonNull()
 	switch {
 	case nominal.Kind() != types.Nominal || !nominal.NominalTarget().IsTenant:
-		//msgcheck:allow the message holds the names of a column, a table, and a type, which the rule allows
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of TENANT KEY of the table %s has the type %s; the column of TENANT KEY has a tenant type, which CREATE TENANT TYPE defines", col.Name, full, col.Type))
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of TENANT KEY of the table %s has the type %s; the column of TENANT KEY has a tenant type, which CREATE TENANT TYPE defines", dberr.IdentOf(col), qualifiedIdent(full), dberr.IdentOf(col.Type)))
 	case col.Type.Nullable():
-		//msgcheck:allow the names of a column and a table are allowed in an error
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of TENANT KEY of the table %s allows NULL; the column of TENANT KEY does not allow NULL", col.Name, full))
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of TENANT KEY of the table %s allows NULL; the column of TENANT KEY does not allow NULL", dberr.IdentOf(col), qualifiedIdent(full)))
 	}
 	t.TenantColumn = col.ID
 	t.TenantType = ids.TenantTypeID(nominal.NominalTarget().ID)

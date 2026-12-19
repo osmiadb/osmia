@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
+
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // A table-level LINK declares a path from one or more constituent columns of
@@ -52,6 +54,23 @@ type Link struct {
 	// columns Columns match, or 0 for its primary key.
 	TargetUnique ConstraintID
 }
+
+// NewLink returns a Link with validated name and target table name.
+func NewLink(name types.ValidName, columns []ColumnID, targetTable ObjectID, targetSchema, targetName types.ValidName, enforced bool, targetUnique ConstraintID) Link {
+	return Link{
+		Name:         name.String(),
+		Columns:      columns,
+		TargetTable:  targetTable,
+		TargetSchema: targetSchema.String(),
+		TargetName:   targetName.String(),
+		Enforced:     enforced,
+		TargetUnique: targetUnique,
+	}
+}
+
+// IdentName returns the name of the link.
+// An error or a log line names the link with it.
+func (l Link) IdentName() string { return l.Name }
 
 // IncomingTableLink is a LINK of a child table, Stream, or Queue that points
 // to a table: the link Link of the object Table, whose kind is ChildKind:

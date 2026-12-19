@@ -1,6 +1,7 @@
 package bind
 
 import (
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
@@ -97,5 +98,5 @@ func typed[S syntax.Statement](f func(b binder, s S) (Statement, error)) bindFun
 // unbuilt fails with UNIMPLEMENTED. It binds the statements of the kinds
 // that this server does not run.
 func unbuilt(_ binder, s syntax.Statement) (Statement, error) {
-	return nil, notBuilt("this server does not run " + s.Kind().Name())
+	return nil, notBuilt(dberr.Sprintf("this server does not run %s", dberr.IdentOf(s.Kind())))
 }

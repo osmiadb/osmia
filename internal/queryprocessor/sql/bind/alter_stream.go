@@ -71,7 +71,7 @@ func (b binder) eventSchema(d *syntax.EventDef, full string, kind catalog.Object
 	}
 	counts := map[uint64]int{}
 	for _, ld := range d.Links {
-		if err := checkEventLinkName(ld.Name.Name, kind); err != nil {
+		if err := checkEventLinkName(ld.Name, kind); err != nil {
 			return catalog.EventSchema{}, err
 		}
 		if err := b.addTableLink(def, ld, nil, full, counts, nil); err != nil {
@@ -89,20 +89,20 @@ func (b binder) eventSchema(d *syntax.EventDef, full string, kind catalog.Object
 // events do not have: a primary key, a unique constraint, an index, an
 // AUTO_INCREMENT column, an ENFORCED link, or a TTL.
 func refuseEventElements(d *syntax.EventDef, full string, kind catalog.ObjectKind) error {
-	var what string
+	var what dberr.Msg
 	switch {
 	case slices.ContainsFunc(d.Constraints, func(c *syntax.Constraint) bool { return c.Kind == syntax.ConstraintPrimaryKey }):
-		what = "a PRIMARY KEY"
+		what = dberr.Sprintf("a PRIMARY KEY")
 	case slices.ContainsFunc(d.Constraints, func(c *syntax.Constraint) bool { return c.Kind == syntax.ConstraintUnique }):
-		what = "a UNIQUE constraint"
+		what = dberr.Sprintf("a UNIQUE constraint")
 	case len(d.Indexes) > 0:
-		what = "an INDEX"
+		what = dberr.Sprintf("an INDEX")
 	case slices.ContainsFunc(d.Columns, func(c *syntax.ColumnDef) bool { return c.AutoIncrement }):
-		what = "an AUTO_INCREMENT column"
+		what = dberr.Sprintf("an AUTO_INCREMENT column")
 	case slices.ContainsFunc(d.Links, func(l *syntax.LinkDef) bool { return l.Enforced }):
-		what = "an ENFORCED link"
+		what = dberr.Sprintf("an ENFORCED link")
 	case len(d.InTupleTTLs) > 0 || slices.ContainsFunc(d.Columns, func(c *syntax.ColumnDef) bool { return c.TTL != nil }):
-		what = "a TTL"
+		what = dberr.Sprintf("a TTL")
 	default:
 		return nil
 	}
@@ -113,19 +113,18 @@ func refuseEventElements(d *syntax.EventDef, full string, kind catalog.ObjectKin
 // statement gives to a new link of a Stream or a Queue of the kind kind,
 // begins with reservedPrefix: the system columns of the events have such
 // names, and a link and a column of one object do not share a name.
-func checkEventLinkName(name string, kind catalog.ObjectKind) error {
-	if strings.HasPrefix(name, reservedPrefix) {
-		//msgcheck:allow the message holds the name of a link and the kind of an object, which the rule allows
-		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the name of the link %s of a %s begins with %q, which the DB keeps for the system columns of the events", name, kind, reservedPrefix))
+func checkEventLinkName(name *syntax.Ident, kind catalog.ObjectKind) error {
+	if strings.HasPrefix(name.Name, reservedPrefix) {
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the name of the link %s of a %s begins with %q, which the DB keeps for the system columns of the events", dberr.IdentOf(name), objectKindWord(kind), reservedPrefix))
 	}
 	return nil
 }
 
 // noEventElement returns the INVALID_REQUEST error of what, an element of a
 // table that the events of the object full of the kind kind do not have.
-func noEventElement(what, full string, kind catalog.ObjectKind) error {
-	//msgcheck:allow the message holds the kind and the name of an object, which the rule allows; what is a constant of the callers
-	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the %s %s has %s, which the events of a %s do not have: an event is written once and has no key", kind, full, what, kind))
+func noEventElement(what dberr.Msg, full string, kind catalog.ObjectKind) error {
+	word := objectKindWord(kind)
+	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the %s %s has %s, which the events of a %s do not have: an event is written once and has no key", word, qualifiedIdent(full), what, word))
 }
 
 // AlterStream is an ALTER STREAM or an ALTER QUEUE of an object that
@@ -217,9 +216,9 @@ func (b binder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEvents) 
 	case syntax.AlterAddColumn:
 		switch {
 		case s.Alter.ColumnDef.AutoIncrement:
-			return nil, refuseEvent(s.Alter, full, kind, "an AUTO_INCREMENT column")
+			return nil, refuseEvent(s.Alter, full, kind, dberr.Sprintf("AUTO_INCREMENT column"))
 		case s.Alter.ColumnDef.TTL != nil:
-			return nil, refuseEvent(s.Alter, full, kind, "a TTL")
+			return nil, refuseEvent(s.Alter, full, kind, dberr.Sprintf("TTL"))
 		}
 		err = b.addColumn(s.Alter, a)
 	case syntax.AlterDropColumn:
@@ -236,14 +235,14 @@ func (b binder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEvents) 
 		err = b.dropLink(s.Alter, a)
 	case syntax.AlterAddConstraint:
 		if s.Alter.Constraint.Kind != syntax.ConstraintCheck {
-			return nil, refuseEvent(s.Alter, full, kind, "a UNIQUE constraint")
+			return nil, refuseEvent(s.Alter, full, kind, dberr.Sprintf("UNIQUE constraint"))
 		}
 		out.OriginCheck, err = b.addEventCheck(s.Alter, a)
 	case syntax.AlterAddLink:
 		if s.Alter.Link.Enforced {
-			return nil, refuseEvent(s.Alter, full, kind, "an ENFORCED link")
+			return nil, refuseEvent(s.Alter, full, kind, dberr.Sprintf("ENFORCED link"))
 		}
-		if err = checkEventLinkName(s.Alter.Link.Name.Name, kind); err == nil {
+		if err = checkEventLinkName(s.Alter.Link.Name, kind); err == nil {
 			err = b.addTableLink(a.def, s.Alter.Link, nil, full, map[uint64]int{}, a)
 		}
 	case syntax.AlterSetDataType:
@@ -257,11 +256,11 @@ func (b binder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEvents) 
 	case syntax.AlterDropField:
 		err = b.dropField(s.Alter, a)
 	case syntax.AlterAddIndex, syntax.AlterDropIndex, syntax.AlterRebuildIndex:
-		return nil, refuseEvent(s.Alter, full, kind, "an INDEX")
+		return nil, refuseEvent(s.Alter, full, kind, dberr.Sprintf("INDEX"))
 	case syntax.AlterRebuildConstraint:
-		return nil, refuseEvent(s.Alter, full, kind, "a unique constraint")
+		return nil, refuseEvent(s.Alter, full, kind, dberr.Sprintf("unique constraint"))
 	case syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL:
-		return nil, refuseEvent(s.Alter, full, kind, "a TTL")
+		return nil, refuseEvent(s.Alter, full, kind, dberr.Sprintf("TTL"))
 	}
 	if err != nil {
 		return nil, err
@@ -273,9 +272,9 @@ func (b binder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEvents) 
 // refuseEvent fails with INVALID_REQUEST when the action of s is one that
 // ALTER STREAM and ALTER QUEUE do not take on the object full of the kind
 // kind: what names the unsupported feature.
-func refuseEvent(s *syntax.SchemaAlteration, full string, kind catalog.ObjectKind, what string) error {
-	//msgcheck:allow the message holds the words of an action, and the kind and the name of an object, which the rule allows; what is a constant
-	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("ALTER %s ... %s of the %s %s: the events of a %s have no %s", strings.ToUpper(kind.String()), s.Action, kind, full, kind, strings.TrimPrefix(strings.TrimPrefix(what, "an "), "a ")))
+func refuseEvent(s *syntax.SchemaAlteration, full string, kind catalog.ObjectKind, what dberr.Msg) error {
+	word := objectKindWord(kind)
+	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("ALTER %s ... %s of the %s %s: the events of a %s have no %s", objectKindUpper(kind), alterActionMsg(s.Action), word, qualifiedIdent(full), word, what))
 }
 
 // addEventCheck binds ADD [CONSTRAINT <name>] CHECK (<condition>) into a,
@@ -312,9 +311,8 @@ func (b binder) addEventCheck(s *syntax.SchemaAlteration, a *alteration) (*Origi
 			continue
 		}
 		if _, had := before.ColumnIndex(col.ID); had {
-			_, word := a.objectType()
-			//msgcheck:allow the message holds the names of a column and an object, which the rule allows
-			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the CHECK constraint %s of the %s %s reads the column %s, which the events that are there have, and the events do not change to be checked; a CHECK constraint added to a %s that has events reads only columns that the same transaction added", out.Name, word, a.full, col.Name, word))
+			word := objectKindWord(a.kind)
+			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the CHECK constraint %s of the %s %s reads the column %s, which the events that are there have, and the events do not change to be checked; a CHECK constraint added to a %s that has events reads only columns that the same transaction added", dberr.IdentOf(def.Checks[len(def.Checks)-1]), word, qualifiedIdent(a.full), dberr.IdentOf(col), word))
 		}
 		out.Columns = append(out.Columns, pos)
 	}

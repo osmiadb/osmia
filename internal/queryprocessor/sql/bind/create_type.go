@@ -23,19 +23,19 @@ import (
 // a tenant type. The executor checks the limit of the number of the tenant
 // types, after IF NOT EXISTS finds no type.
 func (b binder) bindCreateType(s *syntax.CreateType) (Statement, error) {
-	statement := "CREATE TYPE"
-	if s.Tenant {
-		statement = "CREATE TENANT TYPE"
-	}
 	ns, nsName, err := namespace(s.Name.Schema, b.catalog.Reads)
 	if err != nil {
 		return nil, err
 	}
 	name := s.Name.Name.Name
 	full := nsName + "." + name
+	fullID := dberr.Qualified(schemaIdent(s.Name.Schema), dberr.IdentOf(s.Name.Name))
+	stmtMsg := dberr.Sprintf("CREATE TYPE")
+	if s.Tenant {
+		stmtMsg = dberr.Sprintf("CREATE TENANT TYPE")
+	}
 	if isBuiltInTypeName(name) {
-		//msgcheck:allow the name of a type is allowed in an error
-		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the type name %s is a built-in type name and cannot be used for %s", name, statement))
+		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the type name %s is a built-in type name and cannot be used for %s", dberr.IdentOf(s.Name.Name), stmtMsg))
 	}
 	_, found, err := b.catalog.Reads.Name(ns, name)
 	if err != nil {
@@ -45,11 +45,9 @@ func (b binder) bindCreateType(s *syntax.CreateType) (Statement, error) {
 		if s.IfNotExists {
 			return &Nothing{}, nil
 		}
-		//msgcheck:allow the message and the metadata hold the type and the name of an object, which the rule allows
-		return nil, dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the namespace %s already has an object with the name of the type %s", nsName, full),
+		return nil, dberr.NewMsg(reasons.ObjectAlreadyExists, dberr.Sprintf("the namespace %s already has an object with the name of the type %s", schemaIdent(s.Name.Schema), fullID),
 			dberr.Field(reasons.MetadataObjectType, catalog.ObjectNominalType),
-			//msgcheck:allow the name of an object is allowed in an error
-			dberr.Field(reasons.MetadataObjectName, full))
+			dberr.FieldIdent(reasons.MetadataObjectName, fullID))
 	}
 	if err := types.CheckName("type", name); err != nil {
 		return nil, err
@@ -59,12 +57,10 @@ func (b binder) bindCreateType(s *syntax.CreateType) (Statement, error) {
 		return nil, err
 	}
 	if base.Nullable() || base.Kind() == types.Nominal || !base.Kind().Ordered() {
-		//msgcheck:allow the message holds the name of a type and a type name, which the rule allows
-		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("%s %s cannot use %s as its base type; the base type must be one of the 11 built-in ordered scalar types", statement, full, base))
+		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s %s cannot use %s as its base type; the base type must be one of the 11 built-in ordered scalar types", stmtMsg, fullID, syntaxTypeMsg(s.Base)))
 	}
 	if s.Tenant && !tenant.ColumnKind(base.Kind()) {
-		//msgcheck:allow the message holds the name of a type and a type name, which the rule allows
-		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("CREATE TENANT TYPE %s cannot use %s as its base type; the base type of a tenant type is STRING, UUID, INT64, or UINT64", full, base))
+		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("CREATE TENANT TYPE %s cannot use %s as its base type; the base type of a tenant type is STRING, UUID, INT64, or UINT64", fullID, syntaxTypeMsg(s.Base)))
 	}
 	return &CreateType{
 		Namespace: ns,
@@ -97,15 +93,104 @@ func (b binder) bindDropType(s *syntax.DropType) (Statement, error) {
 // isBuiltInTypeName reports whether name matches a built-in SQL type name or
 // Nullable case-insensitively.
 func isBuiltInTypeName(name string) bool {
+	_, ok := builtInTypeUpperMsg(name)
+	return ok
+}
+
+func builtInTypeUpperMsg(name string) (dberr.Msg, bool) {
 	if strings.EqualFold(name, "Nullable") {
-		return true
+		return dberr.Sprintf("NULLABLE"), true
 	}
 	for _, t := range sqltypes.All() {
 		if strings.EqualFold(name, t.Name()) {
-			return true
+			return sqlTypeUpperMsg(t), true
 		}
 	}
-	return false
+	return dberr.Msg{}, false
+}
+
+// syntaxTypeMsg formats st as a SQL type name for an error message without
+// reading literal precision or scale text from DECIMAL(p, s).
+func syntaxTypeMsg(st *syntax.Type) dberr.Msg {
+	switch st.Kind {
+	case syntax.TypeBool:
+		return dberr.Sprintf("BOOL")
+	case syntax.TypeInt64:
+		return dberr.Sprintf("INT64")
+	case syntax.TypeUint64:
+		return dberr.Sprintf("UINT64")
+	case syntax.TypeDecimal:
+		return dberr.Sprintf("DECIMAL")
+	case syntax.TypeFloat64:
+		return dberr.Sprintf("FLOAT64")
+	case syntax.TypeString:
+		return dberr.Sprintf("STRING")
+	case syntax.TypeBytes:
+		return dberr.Sprintf("BYTES")
+	case syntax.TypeUUID:
+		return dberr.Sprintf("UUID")
+	case syntax.TypeTimestamp:
+		return dberr.Sprintf("TIMESTAMP")
+	case syntax.TypeDate:
+		return dberr.Sprintf("DATE")
+	case syntax.TypeInterval:
+		return dberr.Sprintf("INTERVAL")
+	case syntax.TypeJSON:
+		return dberr.Sprintf("JSON")
+	case syntax.TypeNullable:
+		return dberr.Sprintf("Nullable(%s)", syntaxTypeMsg(st.Elem))
+	case syntax.TypeArray:
+		return dberr.Sprintf("Array(%s)", syntaxTypeMsg(st.Elem))
+	case syntax.TypeMap:
+		return dberr.Sprintf("Map(%s, %s)", syntaxTypeMsg(st.Key), syntaxTypeMsg(st.Elem))
+	case syntax.TypeStruct:
+		fields := dberr.Sprintf("%s %s", dberr.IdentOf(st.Fields[0].Name), syntaxTypeMsg(st.Fields[0].Type))
+		for _, f := range st.Fields[1:] {
+			fields = dberr.Sprintf("%s, %s %s", fields, dberr.IdentOf(f.Name), syntaxTypeMsg(f.Type))
+		}
+		return dberr.Sprintf("Struct(%s)", fields)
+	case syntax.TypeNamed:
+		return dberr.Sprintf("%s", dberr.Qualified(schemaIdent(st.Name.Schema), dberr.IdentOf(st.Name.Name)))
+	default:
+		panic(fmt.Sprintf("bind: unknown syntax.TypeKind %d", st.Kind))
+	}
+}
+
+func sqlTypeUpperMsg(t sqltypes.Type) dberr.Msg {
+	switch t {
+	case sqltypes.Bool:
+		return dberr.Sprintf("BOOL")
+	case sqltypes.Int64:
+		return dberr.Sprintf("INT64")
+	case sqltypes.Uint64:
+		return dberr.Sprintf("UINT64")
+	case sqltypes.Decimal:
+		return dberr.Sprintf("DECIMAL")
+	case sqltypes.Float64:
+		return dberr.Sprintf("FLOAT64")
+	case sqltypes.String:
+		return dberr.Sprintf("STRING")
+	case sqltypes.Bytes:
+		return dberr.Sprintf("BYTES")
+	case sqltypes.Uuid:
+		return dberr.Sprintf("UUID")
+	case sqltypes.Timestamp:
+		return dberr.Sprintf("TIMESTAMP")
+	case sqltypes.Date:
+		return dberr.Sprintf("DATE")
+	case sqltypes.Interval:
+		return dberr.Sprintf("INTERVAL")
+	case sqltypes.Json:
+		return dberr.Sprintf("JSON")
+	case sqltypes.Array:
+		return dberr.Sprintf("ARRAY")
+	case sqltypes.Struct:
+		return dberr.Sprintf("STRUCT")
+	case sqltypes.Map:
+		return dberr.Sprintf("MAP")
+	default:
+		panic(fmt.Sprintf("bind: unknown sqltypes.Type %s", t.Name()))
+	}
 }
 
 // nominalTypeDesc looks up the nominal type name in c and returns its

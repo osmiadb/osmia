@@ -1,8 +1,6 @@
 package bind
 
 import (
-	"fmt"
-
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
@@ -33,8 +31,7 @@ func (b binder) bindExplain(e *syntax.Explain) (Statement, error) {
 		return nil, dberr.New(reasons.InvalidRequest, "EXPLAIN takes no EXPLAIN")
 	}
 	if !kind.Class().Explain() {
-		//msgcheck:allow the names of the kind and of its class are constants of the list of the statements, such as CREATE TABLE and DDL
-		return nil, dberr.New(reasons.InvalidRequest, "EXPLAIN takes no "+kind.Name()+", which is a statement of the class "+kind.Class().Title())
+		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("EXPLAIN takes no %s, which is a statement of the class %s", dberr.IdentOf(kind), statementClassTitle(kind.Class().Title())))
 	}
 	if j, ok := e.Statement.(*syntax.StartJob); ok && j.Statement.Kind() == statements.AlterTable {
 		return nil, dberr.New(reasons.InvalidRequest, "EXPLAIN takes no START JOB ALTER TABLE: the job of a DDL statement reads no rows that EXPLAIN shows")
@@ -62,7 +59,7 @@ func (b binder) bindStartJob(s *syntax.StartJob) (Statement, error) {
 		return nil, err
 	}
 	if s.CrossTenant {
-		return nil, notBuilt("this server does not build START JOB CROSS TENANT")
+		return nil, notBuilt(dberr.Sprintf("this server does not build START JOB CROSS TENANT"))
 	}
 	b.job = true
 	if _, err := b.statement(s.Statement); err != nil {
@@ -75,33 +72,32 @@ func (b binder) bindStartJob(s *syntax.StartJob) (Statement, error) {
 	if _, err := b.optionalItems(params); err != nil {
 		return nil, err
 	}
-	return nil, notBuilt("this server does not run the job of START JOB " + s.Statement.Kind().Name())
+	return nil, notBuilt(dberr.Sprintf("this server does not run the job of START JOB %s", dberr.IdentOf(s.Statement.Kind())))
 }
 
 // jobRows fails with INVALID_REQUEST when the statement s of START JOB is an
 // UPDATE or a DELETE with ORDER BY, LIMIT, or RETURNING.
 func jobRows(s syntax.Statement) error {
-	var kind string
+	var kind dberr.Msg
 	var order, limit, returning bool
 	switch s := s.(type) {
 	case *syntax.Update:
-		kind, order, limit, returning = "UPDATE", s.OrderBy != nil || s.OrderSwitch != nil, s.Limit != nil, s.Returning != nil
+		kind, order, limit, returning = dberr.Sprintf("UPDATE"), s.OrderBy != nil || s.OrderSwitch != nil, s.Limit != nil, s.Returning != nil
 	case *syntax.Delete:
-		kind, order, limit, returning = "DELETE", s.OrderBy != nil || s.OrderSwitch != nil, s.Limit != nil, s.Returning != nil
+		kind, order, limit, returning = dberr.Sprintf("DELETE"), s.OrderBy != nil || s.OrderSwitch != nil, s.Limit != nil, s.Returning != nil
 	default:
 		return nil
 	}
-	var clause string
+	var clause dberr.Msg
 	switch {
 	case order:
-		clause = "ORDER BY"
+		clause = dberr.Sprintf("ORDER BY")
 	case limit:
-		clause = "LIMIT"
+		clause = dberr.Sprintf("LIMIT")
 	case returning:
-		clause = "RETURNING"
+		clause = dberr.Sprintf("RETURNING")
 	default:
 		return nil
 	}
-	//msgcheck:allow the values are keywords of SQL, which the switches above choose
-	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("START JOB %s cannot use %s; the job writes the rows a chunk at a time, so send the statement with ExecuteTx", kind, clause))
+	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("START JOB %s cannot use %s; the job writes the rows a chunk at a time, so send the statement with ExecuteTx", kind, clause))
 }

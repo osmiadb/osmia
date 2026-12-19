@@ -66,8 +66,7 @@ func (b binder) checkConstraints(d schemaDef, constraints []*syntax.Constraint, 
 		}
 	}
 	if n := len(t.Checks); n > maxChecks {
-		//msgcheck:allow the message holds the name of a table and counts, which the rule allows
-		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the table %s would have %d CHECK constraints, more than the limit of %d of a table", full, n, maxChecks))
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the table %s would have %d CHECK constraints, more than the limit of %d of a table", qualifiedIdent(full), n, maxChecks))
 	}
 	return nil
 }
@@ -80,7 +79,7 @@ func (b binder) checkConstraints(d schemaDef, constraints []*syntax.Constraint, 
 // functions whose values depend on their arguments alone.
 func (b binder) checkCondition(e syntax.Expr, w writeRow, reads map[int]bool) (*Expr, error) {
 	cb := newBinder(bindConfig{catalog: b.catalog, scope: b.scope}, 0)
-	cb.rule = &exprRule{what: "the condition of a CHECK constraint", def: w.def, deterministic: true}
+	cb.rule = &exprRule{what: dberr.Sprintf("the condition of a CHECK constraint"), def: w.def, deterministic: true}
 	sc := checkScope(w.def, w.full(), w.reads)
 	sc.level.reads = reads
 	return cb.condition(e, sc, "CHECK")

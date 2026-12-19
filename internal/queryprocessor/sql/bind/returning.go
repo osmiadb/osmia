@@ -64,7 +64,7 @@ func (b binder) bindInsertQuery(q *syntax.Query, w writeRow, targets []int) (*Qu
 	}
 	for i, pos := range targets {
 		if col := w.cols[pos]; !col.Type.Accepts(out.Columns[i].Type) {
-			return nil, false, false, mismatch(itemAt(q.Selects[0].Items, i), fmt.Sprintf("the column %d of the SELECT has the type %s, and the column %s has the type %s", i+1, out.Columns[i].Type, col.Name, col.Type))
+			return nil, false, false, mismatch(itemAt(q.Selects[0].Items, i), dberr.Sprintf("the column %d of the SELECT has the type %s, and the column %s has the type %s", i+1, dberr.IdentOf(out.Columns[i].Type), nameIdent("column", col.Name), dberr.IdentOf(col.Type)))
 		}
 	}
 	return out, indexed, direct, nil

@@ -172,11 +172,10 @@ func (s *State) Result() (types.Value, error) {
 // the rows of the queries that enclose its query, and no row of its query.
 // FILTER takes a condition, as WHERE does, and calls no aggregate function.
 func (b binder) compileAggregate(form functions.Form, e *syntax.Call, sc *scope) (*Expr, error) {
-	name := form.Function().Name()
+	name := dberr.IdentOf(form.Function())
 	g := sc.group
 	if g == nil {
-		//msgcheck:allow the name is the name of a function of the DB, and the offset is a number
-		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the aggregate function %s at the offset %d is in a place that takes none; an aggregate function is in the items of a SELECT, in HAVING, or in ORDER BY, and not in the argument of another", name, e.Pos()))
+		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the aggregate function %s at the offset %d is in a place that takes none; an aggregate function is in the items of a SELECT, in HAVING, or in ORDER BY, and not in the argument of another", name, e.Pos()))
 	}
 	c, err := b.bindCall(form, e, g.rows)
 	if err != nil {
@@ -202,8 +201,7 @@ func (b binder) compileAggregate(form functions.Form, e *syntax.Call, sc *scope)
 		deps = deps.and(a.Filter.Deps)
 	}
 	if deps.Items == 0 && deps.Outer {
-		//msgcheck:allow the name is the name of a function of the DB, and the offset is a number
-		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the argument or FILTER of the aggregate function %s at the offset %d reads columns of a query that encloses its query, and no column of its query; the call aggregates the rows of its query, so write it in the query of the columns", name, e.Pos()))
+		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the argument or FILTER of the aggregate function %s at the offset %d reads columns of a query that encloses its query, and no column of its query; the call aggregates the rows of its query, so write it in the query of the columns", name, e.Pos()))
 	}
 	typ := c.typ
 	switch form.Empty() {
@@ -294,8 +292,7 @@ func quantileOf(c *call) (float64, error) {
 	v, _ := c.args[1].eval(nil, nil)
 	p := v.AsFloat64()
 	if !(0 <= p && p <= 1) {
-		//msgcheck:allow the name is the name of a function of the DB, and the offset is a number
-		return 0, dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("the quantile of the function %s at the offset %d is out of the range 0.0 to 1.0", c.name, c.written[1].Pos()))
+		return 0, dberr.NewMsg(reasons.ValueOutOfRange, dberr.Sprintf("the quantile of the function %s at the offset %d is out of the range 0.0 to 1.0", dberr.IdentOf(c.fn), c.written[1].Pos()))
 	}
 	return p, nil
 }
@@ -405,7 +402,7 @@ func (s *exactSum) merge(o accumulator) error {
 func (s *exactSum) result() (types.Value, error) {
 	v, ok := s.out(s.call, s)
 	if !ok {
-		return types.Value{}, site{what: "the function " + s.call.name, at: s.call.at, typ: s.call.typ}.err(outside)
+		return types.Value{}, site{what: dberr.Sprintf("the function %s", dberr.IdentOf(s.call.fn)), at: s.call.at, typ: s.call.typ}.err(outside)
 	}
 	return v, nil
 }
@@ -423,7 +420,7 @@ func mean(c *call, s *exactSum) (types.Value, bool) {
 // the range of FLOAT64 fails, for avg too.
 func floatKernel(avg bool) aggregateKernel {
 	return func(c *call) (func() accumulator, error) {
-		where := site{what: "the function " + c.name, at: c.at, typ: c.typ}
+		where := site{what: dberr.Sprintf("the function %s", dberr.IdentOf(c.fn)), at: c.at, typ: c.typ}
 		return func() accumulator { return &floatSum{avg: avg, where: where} }, nil
 	}
 }

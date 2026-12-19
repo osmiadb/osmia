@@ -286,9 +286,9 @@ func keep[R any](q *BoundSubquery, slot SubquerySlot[R], env *Env, build func(ho
 // oneColumn returns the column of the subquery q, which what names, and
 // which is at the offset at. A query with another number of columns fails
 // with TYPE_MISMATCH: its rows are not values of one type.
-func oneColumn(q *BoundSubquery, what string, at int) (Column, error) {
+func oneColumn(q *BoundSubquery, what dberr.Msg, at int) (Column, error) {
 	if n := len(q.Query.Columns); n != 1 {
-		return Column{}, mismatch(at, fmt.Sprintf("%s has one column, and this subquery has %d", what, n))
+		return Column{}, mismatch(at, dberr.Sprintf("%s has one column, and this subquery has %d", what, n))
 	}
 	return q.Query.Columns[0], nil
 }
@@ -329,17 +329,19 @@ func (b binder) compileExists(e *syntax.Exists, sc *scope) (*Expr, error) {
 // columnsStruct constructs Struct(<col> <T>, ...) from a multi-column query's
 // output columns, requiring non-empty unique column names (INVALID_REQUEST)
 // and enforcing MaxFields and MaxDepth via types.StructOf (INVALID_VALUE).
-func columnsStruct(cols []Column, what string, at int) (types.Type, error) {
+func columnsStruct(cols []Column, what dberr.Msg, at int) (types.Type, error) {
 	fields := make([]types.Field, len(cols))
 	names := make(map[string]bool, len(cols))
 	for i, c := range cols {
 		switch {
 		case c.Name == "":
-			//msgcheck:allow what is a constant phrase and column index/offset are numbers
-			return types.Type{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %d of the query of %s at the offset %d has no name, and a query of two or more columns builds a Struct whose fields are its columns; give the column a name with AS", i+1, what, at))
+			return types.Type{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %d of the query of %s at the offset %d has no name, and a query of two or more columns builds a Struct whose fields are its columns; give the column a name with AS", i+1, what, at))
 		case names[c.Name]:
-			//msgcheck:allow what is a constant phrase, c.Name is a column name, and at is an offset
-			return types.Type{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("two columns of the query of %s at the offset %d have the name %s, and they are fields of one Struct; give one of them another name with AS", what, at, c.Name))
+			cn, err := types.ParseOutputName(c.Name, true)
+			if err != nil {
+				return types.Type{}, err
+			}
+			return types.Type{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("two columns of the query of %s at the offset %d have the name %s, and they are fields of one Struct; give one of them another name with AS", what, at, dberr.IdentOf(cn)))
 		}
 		names[c.Name] = true
 		fields[i] = types.Field{Name: c.Name, Type: c.Type}
@@ -364,7 +366,7 @@ func (b binder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, error)
 	if one {
 		typ = orNone(cols[0].Type)
 	} else {
-		st, err := columnsStruct(cols, "a scalar subquery", e.At)
+		st, err := columnsStruct(cols, dberr.Sprintf("a scalar subquery"), e.At)
 		if err != nil {
 			return nil, err
 		}
@@ -388,7 +390,7 @@ func (b binder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, error)
 					return true, nil
 				}
 				v = types.StructValue(slices.Clone(r))
-				if err := checkComputed(account.ValueMemorySize(v), "a scalar subquery", e.Query.At); err != nil {
+				if err := checkComputed(account.ValueMemorySize(v), dberr.Sprintf("a scalar subquery"), e.Query.At); err != nil {
 					return false, err
 				}
 				return true, nil
@@ -416,9 +418,9 @@ func (b binder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, error)
 // stops at the first value that X equals. A semi-join of IN that the
 // statement probes lazily runs its Probe instead (semijoin.go).
 func (b binder) compileInQuery(e *syntax.In, sc *scope) (*Expr, error) {
-	name := "the operator IN"
+	name := dberr.Sprintf("the operator IN")
 	if e.Not {
-		name = "the operator NOT IN"
+		name = dberr.Sprintf("the operator NOT IN")
 	}
 	var x *Expr
 	var err error
@@ -435,7 +437,7 @@ func (b binder) compileInQuery(e *syntax.In, sc *scope) (*Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	col, err := oneColumn(q, "the subquery of "+name, e.Query.At)
+	col, err := oneColumn(q, dberr.Sprintf("the subquery of %s", name), e.Query.At)
 	if err != nil {
 		return nil, err
 	}
@@ -445,7 +447,7 @@ func (b binder) compileInQuery(e *syntax.In, sc *scope) (*Expr, error) {
 		}
 	}
 	if !alike(x.typ, col.Type) {
-		return nil, mismatch(e.Query.At, fmt.Sprintf("%s compares values of the types %s and %s", name, x.typ, col.Type))
+		return nil, mismatch(e.Query.At, dberr.Sprintf("%s compares values of the types %s and %s", name, dberr.IdentOf(x.typ), dberr.IdentOf(col.Type)))
 	}
 	var in *Expr
 	in = q.expr(scalar(types.Bool, holdsNull(x.typ) || holdsNull(col.Type)), func(row []types.Value, env *Env) (types.Value, error) {
@@ -576,10 +578,10 @@ func (b binder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, error
 	elem := cols[0].Type
 	if len(cols) == 1 {
 		if err := types.CheckElement(elem); err != nil {
-			return nil, mismatch(e.Query.At, fmt.Sprintf("ARRAY(<query>) of one column is an Array of the values of the column, and an Array has no element of the type %s", elem))
+			return nil, mismatch(e.Query.At, dberr.Sprintf("ARRAY(<query>) of one column is an Array of the values of the column, and an Array has no element of the type %s", dberr.IdentOf(elem)))
 		}
 	} else {
-		if elem, err = columnsStruct(cols, "ARRAY(<query>)", e.At); err != nil {
+		if elem, err = columnsStruct(cols, dberr.Sprintf("ARRAY(<query>)"), e.At); err != nil {
 			return nil, err
 		}
 	}
@@ -606,7 +608,7 @@ func (b binder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, error
 					v = types.StructValue(r)
 				}
 				size += account.ValueMemorySize(v)
-				if err := checkComputed(size, "ARRAY(<query>)", e.At); err != nil {
+				if err := checkComputed(size, dberr.Sprintf("ARRAY(<query>)"), e.At); err != nil {
 					return false, err
 				}
 				elems = append(elems, v)
@@ -616,7 +618,7 @@ func (b binder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, error
 				return types.Value{}, err
 			}
 			v := types.ArrayValue(elems)
-			return v, checkComputed(account.ValueMemorySize(v), "ARRAY(<query>)", e.At)
+			return v, checkComputed(account.ValueMemorySize(v), dberr.Sprintf("ARRAY(<query>)"), e.At)
 		})
 	})
 	x.form = SubqueryForm{Query: q}

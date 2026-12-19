@@ -2,7 +2,6 @@ package bind
 
 import (
 	"errors"
-	"fmt"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -50,11 +49,10 @@ func (b binder) bindCreateSchema(s *syntax.CreateSchema) (Statement, error) {
 		if s.IfNotExists {
 			return &Nothing{}, nil
 		}
-		//msgcheck:allow the message and the metadata hold the type and the name of an object, which the rule allows
-		return nil, dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the namespace %s already exists", name),
+		nameID := dberr.IdentOf(s.Name)
+		return nil, dberr.NewMsg(reasons.ObjectAlreadyExists, dberr.Sprintf("the namespace %s already exists", nameID),
 			dberr.Field(reasons.MetadataObjectType, catalog.ObjectSchema),
-			//msgcheck:allow the name of an object is allowed in an error
-			dberr.Field(reasons.MetadataObjectName, name))
+			dberr.FieldIdent(reasons.MetadataObjectName, nameID))
 	}
 	if err := types.CheckName("schema", name); err != nil {
 		return nil, err
@@ -70,8 +68,7 @@ func (b binder) bindCreateSchema(s *syntax.CreateSchema) (Statement, error) {
 func (b binder) bindDropSchema(s *syntax.DropSchema) (Statement, error) {
 	name := s.Name.Name
 	if catalog.BuiltIn(name) {
-		//msgcheck:allow the name of a namespace is allowed in an error
-		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the namespace %s is built in, and cannot be dropped", name))
+		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the namespace %s is built in, and cannot be dropped", dberr.IdentOf(s.Name)))
 	}
 	ns, _, err := namespace(s.Name, b.catalog.Reads)
 	if err != nil {

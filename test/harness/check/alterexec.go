@@ -73,7 +73,11 @@ func originValue(c catalog.Column) (history.Value, error) {
 	if !c.HasOriginDefault {
 		return history.Value{}, errors.New("the column has no value of the rows from before it")
 	}
-	key := catalog.Column{ID: c.ID + 1, Name: "_key", Type: types.Of(types.Int64)}
+	keyName, err := types.ParseName("column", "_key")
+	if err != nil {
+		return history.Value{}, err
+	}
+	key := catalog.NewColumn(c.ID+1, keyName, types.Of(types.Int64))
 	if c.ID == 1<<32-1 {
 		key.ID = c.ID - 1
 	}
@@ -83,7 +87,7 @@ func originValue(c catalog.Column) (history.Value, error) {
 			Columns:     []catalog.Column{key, c},
 			MaxColumnID: max(key.ID, c.ID),
 		},
-		PrimaryKey: catalog.PrimaryKey{Columns: []catalog.ColumnID{key.ID}},
+		PrimaryKey: catalog.NewPrimaryKey([]catalog.ColumnID{key.ID}),
 		KeyVersion: catalog.NewTableKeyVersion,
 	}
 	k, err := access.Table{Def: def}.RowKey([]types.Value{types.Int64Value(0)})

@@ -3,6 +3,7 @@ package bind
 import (
 	"fmt"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
@@ -72,6 +73,7 @@ func tableRelation(t Table, alias *syntax.Ident) *relation {
 	r := defRelation(tableDef{t.Def}, t.Schema, t.Object, t.Reads, t.EveryTenant())
 	if alias != nil {
 		r.name = alias.Name
+		r.nameID = dberr.IdentOf(alias)
 		r.qualifiers = []qualifier{{name: alias.Name}}
 		return r
 	}

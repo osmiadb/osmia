@@ -541,7 +541,11 @@ func (s *TableShape) NowColumns() []catalog.Column {
 	var out []catalog.Column
 	for _, c := range s.columns {
 		if c.origin == OriginNow {
-			out = append(out, catalog.Column{ID: c.id, Name: c.name})
+			vn, err := types.ParseName("column", c.name)
+			if err != nil {
+				panic(err)
+			}
+			out = append(out, catalog.NewColumn(c.id, vn, types.Type{}))
 		}
 	}
 	return out

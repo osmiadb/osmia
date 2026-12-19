@@ -83,25 +83,22 @@ func (b binder) compileTupleIn(e *syntax.In, sc *scope) (*Expr, error) {
 	if err := checkTupleSize(left); err != nil {
 		return nil, err
 	}
-	name := "the operator IN"
+	name := dberr.Sprintf("the operator IN")
 	if e.Not {
-		name = "the operator NOT IN"
+		name = dberr.Sprintf("the operator NOT IN")
 	}
 	k := len(left.Elems)
 	if e.Query != nil {
-		//msgcheck:allow name is the constant name of the operator
 		return b.compileTupleInQuery(e, left, name, sc)
 	}
 	rows := make([][]syntax.Expr, len(e.List))
 	for i, el := range e.List {
 		t, ok := el.(*syntax.Tuple)
 		if !ok {
-			//msgcheck:allow name is the constant name of the operator, and the offset and the sizes are numbers
-			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the element at the offset %d of the list of %s is not a tuple, and the list of IN with a tuple of %d expressions on its left holds tuples of %d expressions", el.Pos(), name, k, k))
+			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the element at the offset %d of the list of %s is not a tuple, and the list of IN with a tuple of %d expressions on its left holds tuples of %d expressions", el.Pos(), name, k, k))
 		}
 		if len(t.Elems) != k {
-			//msgcheck:allow name is the constant name of the operator, and the offset and the sizes are numbers
-			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the tuple at the offset %d of the list of %s has %d expressions, and the tuple on its left has %d", t.At, name, len(t.Elems), k))
+			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the tuple at the offset %d of the list of %s has %d expressions, and the tuple on its left has %d", t.At, name, len(t.Elems), k))
 		}
 		rows[i] = t.Elems
 	}
@@ -173,7 +170,7 @@ func (b binder) compileTupleIn(e *syntax.In, sc *scope) (*Expr, error) {
 // compileTupleInQuery checks (X1, ..., Xk) [NOT] IN (<query>), as
 // compileInQuery checks X [NOT] IN (<query>): the query has k columns, and
 // the column at each place compares with the expression at that place.
-func (b binder) compileTupleInQuery(e *syntax.In, left *syntax.Tuple, name string, sc *scope) (*Expr, error) {
+func (b binder) compileTupleInQuery(e *syntax.In, left *syntax.Tuple, name dberr.Msg, sc *scope) (*Expr, error) {
 	k := len(left.Elems)
 	xs := make([]*Expr, k)
 	for j, el := range left.Elems {
@@ -192,7 +189,7 @@ func (b binder) compileTupleInQuery(e *syntax.In, left *syntax.Tuple, name strin
 	}
 	cols := q.Query.Columns
 	if len(cols) != k {
-		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the subquery at the offset %d of %s has %d columns, and the tuple on its left has %d", e.Query.At, name, len(cols), k))
+		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the subquery at the offset %d of %s has %d columns, and the tuple on its left has %d", e.Query.At, name, len(cols), k))
 	}
 	nullable := false
 	for j, el := range left.Elems {
@@ -204,7 +201,7 @@ func (b binder) compileTupleInQuery(e *syntax.In, left *syntax.Tuple, name strin
 			xs[j] = x
 		}
 		if !alike(xs[j].typ, cols[j].Type) {
-			return nil, mismatch(el.Pos(), fmt.Sprintf("%s compares the values of the types %s and %s at the place %d of its tuples", name, xs[j].typ, cols[j].Type, j+1))
+			return nil, mismatch(el.Pos(), dberr.Sprintf("%s compares the values of the types %s and %s at the place %d of its tuples", name, dberr.IdentOf(xs[j].typ), dberr.IdentOf(cols[j].Type), j+1))
 		}
 		nullable = nullable || holdsNull(xs[j].typ) || holdsNull(cols[j].Type)
 	}

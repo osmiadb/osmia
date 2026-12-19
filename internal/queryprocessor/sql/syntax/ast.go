@@ -20,11 +20,20 @@ type Ident struct {
 // Pos returns the offset of the name.
 func (n *Ident) Pos() int { return n.At }
 
+// IdentName returns the name as the statement writes it.
+// An error or a log line names the identifier with it.
+func (n *Ident) IdentName() string { return n.Name }
+
 // ObjectName is the name of an object, with an optional namespace.
 type ObjectName struct {
 	// Schema is nil when the statement does not name the namespace.
 	Schema *Ident
 	Name   *Ident
+}
+
+// NewObjectName returns an ObjectName with optional namespace schema and name.
+func NewObjectName(schema, name *Ident) *ObjectName {
+	return &ObjectName{Schema: schema, Name: name}
 }
 
 // Pos returns the offset of the name.
@@ -33,6 +42,15 @@ func (n *ObjectName) Pos() int {
 		return n.Schema.At
 	}
 	return n.Name.At
+}
+
+// IdentName returns the name, qualified by Schema when present.
+// An error or a log line names the object with it.
+func (n *ObjectName) IdentName() string {
+	if n.Schema != nil {
+		return n.Schema.Name + "." + n.Name.Name
+	}
+	return n.Name.Name
 }
 
 // Expr is an expression.
@@ -90,6 +108,10 @@ type Param struct {
 	// Name is the name of the parameter after '$'.
 	Name string
 }
+
+// IdentName returns the name of the parameter after '$'.
+// An error or a log line names the parameter with it.
+func (p *Param) IdentName() string { return p.Name }
 
 // ColumnRef refers to a column, or to a field of a column: names joined by
 // '.', such as a, t.a, ns.t.a, or t.a.b. Parts has one or more names. The

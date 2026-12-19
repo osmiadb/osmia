@@ -43,11 +43,10 @@ func (b binder) systemView(name *syntax.TableName, sc *scope) (Source, error) {
 	}
 	spec := catalog.SystemViewSpecOf(v)
 	if !spec.Built {
-		return nil, notBuilt("this server does not build the view " + v.String())
+		return nil, notBuilt(dberr.Sprintf("this server does not build the view %s", dberr.IdentOf(v)))
 	}
 	if !b.query && (!b.readOnly || !spec.AllowReadOnlyTx) {
-		//msgcheck:allow the name of a view is a constant of the list of the views
-		return nil, dberr.New(reasons.InvalidRequest, "a transaction cannot read the view "+v.String()+", which has no history of conflicts; read it with Query")
+		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a transaction cannot read the view %s, which has no history of conflicts; read it with Query", dberr.IdentOf(v)))
 	}
 	if b.excludingFenced {
 		return nil, dberr.New(reasons.InvalidRequest, "CROSS TENANT EXCLUDING FENCED cannot read a view of the namespace system; send the query with CROSS TENANT alone")
@@ -63,9 +62,10 @@ func (b binder) systemView(name *syntax.TableName, sc *scope) (Source, error) {
 		return nil, viewMode(v, spec, mode)
 	}
 	b.readsAcross(mode == catalog.ModeCrossTenant)
-	r := &relation{name: object, columns: ListColumns(v.Columns())}
+	r := &relation{name: object, nameID: dberr.IdentOf(v), columns: ListColumns(v.Columns())}
 	if name.Alias != nil {
 		r.name = name.Alias.Name
+		r.nameID = dberr.IdentOf(name.Alias)
 		r.qualifiers = []qualifier{{name: name.Alias.Name}}
 	} else {
 		r.qualifiers = []qualifier{{name: object}, {schema: catalog.SystemName, name: object}}
@@ -79,19 +79,16 @@ func (b binder) systemView(name *syntax.TableName, sc *scope) (Source, error) {
 // viewMode returns the error of a Query of the mode m that names the view
 // v of the spec spec, which the mode does not read.
 func viewMode(v systemviews.View, spec catalog.SystemViewSpec, m catalog.QueryMode) error {
+	vID := dberr.IdentOf(v)
 	if m != catalog.ModeCrossTenant && !spec.AllowMode1 && !spec.AllowMode2 {
-		//msgcheck:allow the name of a view is a constant of the list of the views
-		return dberr.New(reasons.InvalidRequest, "only a CROSS TENANT query reads the view "+v.String()+", which reads every tenant; send it as CROSS TENANT <query> with Query, without a tenant")
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("only a CROSS TENANT query reads the view %s, which reads every tenant; send it as CROSS TENANT <query> with Query, without a tenant", vID))
 	}
 	switch m {
 	case catalog.ModeTenant:
-		//msgcheck:allow the name of a view is a constant of the list of the views
-		return dberr.New(reasons.InvalidRequest, "a query with a tenant cannot read the view "+v.String()+", which has no rows of one tenant; send the query without a tenant")
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a query with a tenant cannot read the view %s, which has no rows of one tenant; send the query without a tenant", vID))
 	case catalog.ModeCrossTenant:
-		//msgcheck:allow the name of a view is a constant of the list of the views
-		return dberr.New(reasons.InvalidRequest, "a CROSS TENANT query cannot read the view "+v.String()+", which has no row for each tenant; send the query without a tenant and without CROSS TENANT")
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a CROSS TENANT query cannot read the view %s, which has no row for each tenant; send the query without a tenant and without CROSS TENANT", vID))
 	case catalog.ModeNoTenant:
 	}
-	//msgcheck:allow the name of a view is a constant of the list of the views
-	return dberr.New(reasons.InvalidRequest, "a query without a tenant cannot read the view "+v.String()+" of the tenants; read the rows of every tenant with CROSS TENANT, or the rows of one tenant with the tenant on the request")
+	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a query without a tenant cannot read the view %s of the tenants; read the rows of every tenant with CROSS TENANT, or the rows of one tenant with the tenant on the request", vID))
 }

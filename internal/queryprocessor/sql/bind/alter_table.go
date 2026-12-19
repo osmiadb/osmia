@@ -3,6 +3,7 @@ package bind
 import (
 	"time"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -152,7 +153,7 @@ func (b binder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 // unbuiltAction returns the UNIMPLEMENTED error of the action of s, which
 // this server does not run: the TTL of the table and of its columns.
 func unbuiltAction(s *syntax.SchemaAlteration) error {
-	return notBuilt("this server does not run ALTER TABLE ... " + s.Action.String())
+	return notBuilt(dberr.Sprintf("this server does not run ALTER TABLE ... %s", alterActionMsg(s.Action)))
 }
 
 // ColumnDefault returns the value of the DEFAULT of the column col of the

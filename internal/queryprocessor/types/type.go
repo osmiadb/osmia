@@ -548,6 +548,10 @@ func (t Type) String() string {
 	return b.String()
 }
 
+// IdentName returns the name of t in SQL, as String returns it.
+// An error or a log line names the type with it.
+func (t Type) IdentName() string { return t.String() }
+
 // write writes the name of t to b.
 func (t Type) write(b *strings.Builder) {
 	if t.nullable {

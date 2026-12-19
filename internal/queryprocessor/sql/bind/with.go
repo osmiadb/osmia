@@ -48,14 +48,14 @@ type withDef struct {
 	view *scope
 	// sq is the query as a subquery of the statement. Its gates are the
 	// items of FROM that name it.
-	sq *Subquery
+	sq *BoundSubquery
 }
 
 // WithRef is the source of an item of FROM that names a query of WITH.
 type WithRef struct {
 	// Query is the query of WITH, as a subquery of the statement. The items
 	// that name one query of WITH share it.
-	Query *Subquery
+	Query *BoundSubquery
 	// Up is the number of the query levels between the level of the item
 	// and the level that has the WITH: 0 when the item is in the FROM of
 	// that level. The query reads the rows of the levels that enclose that

@@ -150,7 +150,7 @@ func (r *run) evalTenantRange(tr *plan.TenantRange, col tenantColumn, left []typ
 		}
 		return nil
 	}
-	eval := func(x *bind.Expr) (types.Value, bool, error) {
+	eval := func(x bind.EvalExpr) (types.Value, bool, error) {
 		v, err := x.Eval(left, env)
 		if err != nil {
 			return types.Value{}, false, r.acct.Pass(0)
@@ -194,7 +194,7 @@ func (r *run) evalTenantRange(tr *plan.TenantRange, col tenantColumn, left []typ
 			return tenantSet{}, err
 		}
 	}
-	bound := func(bs []scanplan.Bound[*bind.Expr]) ([]scanplan.Bound[types.Value], error) {
+	bound := func(bs []scanplan.Bound[bind.EvalExpr]) ([]scanplan.Bound[types.Value], error) {
 		var out []scanplan.Bound[types.Value]
 		for _, b := range bs {
 			v, ok, err := eval(b.Value)

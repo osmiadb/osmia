@@ -48,6 +48,9 @@ type Path struct {
 	AllColumns bool
 }
 
+// Ref returns the PathRef of p for QueryRunner.Follow.
+func (p *Path) Ref() PathRef { return PathRef{Index: p.Index} }
+
 // LinkHop describes one LINK traversal step from an origin table to a target
 // table.
 type LinkHop struct {
@@ -369,7 +372,7 @@ func (b binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr,
 		if err != nil {
 			return types.Value{}, err
 		}
-		targetRow, found, err := env.Queries.Follow(p, keyVals, tenantID)
+		targetRow, found, err := env.Queries.Follow(p.Ref(), keyVals, tenantID)
 		switch {
 		case err != nil:
 			return types.Value{}, err
@@ -774,7 +777,7 @@ func (b binder) compileLinkProject(h *linkHandle, items []*syntax.ProjectItem, a
 						return nil, "", false, err
 					}
 					var found bool
-					targetRow, found, err = env.Queries.Follow(p, keyVals, tid)
+					targetRow, found, err = env.Queries.Follow(p.Ref(), keyVals, tid)
 					switch {
 					case err != nil:
 						return nil, "", false, err
@@ -800,7 +803,7 @@ func (b binder) compileLinkProject(h *linkHandle, items []*syntax.ProjectItem, a
 					return types.Value{}, err
 				}
 				var found bool
-				targetRow, found, err = env.Queries.Follow(p, keyVals, tenantID)
+				targetRow, found, err = env.Queries.Follow(p.Ref(), keyVals, tenantID)
 				switch {
 				case err != nil:
 					return types.Value{}, err
@@ -1059,7 +1062,7 @@ func (b binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Lin
 						return nil, "", false, err
 					}
 					var found bool
-					childRow, found, err = env.Queries.Follow(childPath, nkv, tid)
+					childRow, found, err = env.Queries.Follow(childPath.Ref(), nkv, tid)
 					switch {
 					case err != nil:
 						return nil, "", false, err
@@ -1086,7 +1089,7 @@ func (b binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Lin
 				return types.Value{}, err
 			}
 			var found bool
-			childRow, found, err = env.Queries.Follow(childPath, nextKeyVals, tenantID)
+			childRow, found, err = env.Queries.Follow(childPath.Ref(), nextKeyVals, tenantID)
 			switch {
 			case err != nil:
 				return types.Value{}, err

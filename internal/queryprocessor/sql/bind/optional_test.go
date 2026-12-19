@@ -116,7 +116,7 @@ func TestASubqueryKnowsWhetherItIsInsideAnOptionalItem(t *testing.T) {
 	}
 	var got []bool
 	for _, q := range st.(*Select).Subqueries {
-		got = append(got, q.Optional)
+		got = append(got, q.Meta.Optional)
 	}
 	slices.SortFunc(got, func(a, b bool) int { return boolOrder(a) - boolOrder(b) })
 	if want := []bool{false, true, true}; !slices.Equal(got, want) {
@@ -238,7 +238,7 @@ func TestAQueryOfWithIsOptionalWhenOnlyOptionalItemsReadIt(t *testing.T) {
 		}
 		var got []bool
 		for _, q := range st.(*Select).Subqueries {
-			got = append(got, q.Optional)
+			got = append(got, q.Meta.Optional)
 		}
 		slices.SortFunc(got, func(a, b bool) int { return boolOrder(a) - boolOrder(b) })
 		if !slices.Equal(got, tc.want) {

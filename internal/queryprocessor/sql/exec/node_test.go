@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -27,8 +28,8 @@ type probe struct {
 	size  int
 	// hold is the number of the bytes that each run holds in the account.
 	hold int
-	// query is the subquery that each run runs before its rows, or nil.
-	query *bind.Subquery
+	// query is the subquery that each run runs before its rows, if set.
+	query opt.Val[bind.SubqueryRef]
 	// starts counts the runs, and passed the rows that the runs passed.
 	starts, passed int
 	// envs holds a copy of the Env of each run, frames a copy of its first
@@ -72,8 +73,8 @@ func init() {
 		if err := r.acct.Hold(n.hold); err != nil {
 			return err
 		}
-		if n.query != nil {
-			if err := env.Queries.Run(n.query, left, env, func([]types.Value, int) (bool, error) { return true, nil }); err != nil {
+		if q, ok := n.query.Get(); ok {
+			if err := env.Queries.Run(q, left, env, func([]types.Value, int) (bool, error) { return true, nil }); err != nil {
 				return err
 			}
 		}
@@ -88,7 +89,7 @@ func init() {
 }
 
 // slot returns the expression that reads the slot k of a row.
-func slot(k int) *bind.Expr { return new(bind.Expr).Stored(k) }
+func slot(k int) bind.EvalExpr { return new(bind.Expr).Stored(k).AsEval() }
 
 // newRunOf returns a statement with the nodes subqueries of its subqueries.
 func newRunOf(t *testing.T, subqueries ...plan.Node) *run {
@@ -206,7 +207,7 @@ func TestAJoinRunsEachItemForEachRowOfTheItemsBeforeIt(t *testing.T) {
 
 // failing returns a condition that fails with DIVISION_BY_ZERO at each
 // evaluation.
-func failing(t *testing.T) *bind.Expr {
+func failing(t *testing.T) bind.EvalExpr {
 	t.Helper()
 	parsed, perr := syntax.Parse("SELECT 1 AS one WHERE 1 / 0 = 1")
 	if perr != nil {
@@ -216,7 +217,7 @@ func failing(t *testing.T) *bind.Expr {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return s.Statement.(*bind.Select).Where
+	return s.Statement.(*bind.Select).Where.AsEval()
 }
 
 // pairs returns a probe of rows of two values: for each pair of vs, an
@@ -247,8 +248,8 @@ func TestAJoinRunsNoLaterItemForARowThatATermOfWhereRemoves(t *testing.T) {
 	}
 	a, b, c := pairs(1, true, 2, false, 3, nil, 4, true), second(), fixed(9)
 	join := &plan.Join{Items: []plan.JoinItem{
-		{Input: a, Where: []*bind.Expr{slot(1)}},
-		{Input: b, Where: []*bind.Expr{slot(1), slot(3)}},
+		{Input: a, Where: []bind.EvalExpr{slot(1)}},
+		{Input: b, Where: []bind.EvalExpr{slot(1), slot(3)}},
 		{Input: c},
 	}}
 	if got, want := collect(t, newRunOf(t), join), []string{"1,true,11,true,9/27", "4,true,41,true,9/27"}; !slices.Equal(got, want) || b.starts != 2 || c.starts != 2 {
@@ -288,26 +289,26 @@ func TestATermOfWhereFailsAJoinOnlyForARowOfTheWholeJoin(t *testing.T) {
 		read, runsB, runsC int
 	}{
 		{"a term of the first item, and a row of the join for the row 2", pairs(1, true, 2, true, 3, true), only(true, 2), func(a, b, c *probe) []plan.JoinItem {
-			return []plan.JoinItem{{Input: a, Where: []*bind.Expr{fails}}, {Input: b}, {Input: c}}
+			return []plan.JoinItem{{Input: a, Where: []bind.EvalExpr{fails}}, {Input: b}, {Input: c}}
 		}, true, 2, 2, 1},
 		{"a term of the first item, and no row of the join", pairs(1, true, 2, true, 3, true), only(true), func(a, b, c *probe) []plan.JoinItem {
-			return []plan.JoinItem{{Input: a, Where: []*bind.Expr{fails}}, {Input: b}, {Input: c}}
+			return []plan.JoinItem{{Input: a, Where: []bind.EvalExpr{fails}}, {Input: b}, {Input: c}}
 		}, false, 3, 3, 0},
 		// The term that fails is before the term of the second item, which
 		// is FALSE.
 		{"a term of the first item before a term of the second", pairs(1, true), only(false, 1), func(a, b, c *probe) []plan.JoinItem {
-			return []plan.JoinItem{{Input: a, Where: []*bind.Expr{fails}}, {Input: b, Where: []*bind.Expr{slot(3)}}, {Input: c}}
+			return []plan.JoinItem{{Input: a, Where: []bind.EvalExpr{fails}}, {Input: b, Where: []bind.EvalExpr{slot(3)}}, {Input: c}}
 		}, true, 1, 1, 1},
 		{"a term of the last item", pairs(1, true, 2, true), only(true, 2), func(a, b, c *probe) []plan.JoinItem {
-			return []plan.JoinItem{{Input: a}, {Input: b}, {Input: c, Where: []*bind.Expr{fails}}}
+			return []plan.JoinItem{{Input: a}, {Input: b}, {Input: c, Where: []bind.EvalExpr{fails}}}
 		}, true, 2, 2, 1},
 		// The term before the one that fails is FALSE for the row 2, and
 		// the items after the first join nothing to the row 1.
 		{"a term after a term that is FALSE", pairs(1, true, 2, false, 3, false), only(true, 2, 3), func(a, b, c *probe) []plan.JoinItem {
-			return []plan.JoinItem{{Input: a, Where: []*bind.Expr{slot(1), fails}}, {Input: b}, {Input: c}}
+			return []plan.JoinItem{{Input: a, Where: []bind.EvalExpr{slot(1), fails}}, {Input: b}, {Input: c}}
 		}, false, 3, 1, 0},
 		{"a row after a row that fails nothing", pairs(1, true, 2, false, 3, true), only(true, 2, 3), func(a, b, c *probe) []plan.JoinItem {
-			return []plan.JoinItem{{Input: a, Where: []*bind.Expr{slot(1), fails}}, {Input: b}, {Input: c}}
+			return []plan.JoinItem{{Input: a, Where: []bind.EvalExpr{slot(1), fails}}, {Input: b}, {Input: c}}
 		}, true, 3, 2, 1},
 	} {
 		c := fixed(7)
@@ -363,7 +364,7 @@ func TestTheMemoryOfAJoinGrowsWithTheNumberOfItsItems(t *testing.T) {
 // join stops each of its items. An error of a node, and of the receiver,
 // ends the run with that error.
 func TestANodeStopsItsInputsWhenItsReceiverTakesNoMoreRow(t *testing.T) {
-	count := func(n int64) *bind.Expr {
+	count := func(n int64) bind.EvalExpr {
 		t.Helper()
 		parsed, perr := syntax.Parse(fmt.Sprintf("SELECT 1 AS one LIMIT %d", n))
 		if perr != nil {
@@ -373,7 +374,7 @@ func TestANodeStopsItsInputsWhenItsReceiverTakesNoMoreRow(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return s.Statement.(*bind.Select).Limit
+		return s.Statement.(*bind.Select).Limit.AsEval()
 	}
 	for _, c := range []struct {
 		limit  int64
@@ -388,7 +389,7 @@ func TestANodeStopsItsInputsWhenItsReceiverTakesNoMoreRow(t *testing.T) {
 		in := fixed(1, 2, 3, 4)
 		n := &plan.Limit{Input: in}
 		if c.limit >= 0 {
-			n.Limit = count(c.limit)
+			n.Limit = opt.Some(count(c.limit))
 		}
 		if got := collect(t, newRunOf(t), n); !slices.Equal(got, c.want) || in.passed != c.passed {
 			t.Errorf("LIMIT %d passes %q after %d rows of its input, want %q after %d", c.limit, got, in.passed, c.want, c.passed)
@@ -404,14 +405,14 @@ func TestANodeStopsItsInputsWhenItsReceiverTakesNoMoreRow(t *testing.T) {
 			t.Fatal(err)
 		}
 		in := fixed(1, 2)
-		err = newRunOf(t).rows(&plan.Limit{Input: in, Limit: s.Statement.(*bind.Select).Limit}, &bind.Env{}, nil, func([]types.Value, int) (bool, error) { return true, nil })
+		err = newRunOf(t).rows(&plan.Limit{Input: in, Limit: s.Statement.(*bind.Select).Limit.AsOptEval()}, &bind.Env{}, nil, func([]types.Value, int) (bool, error) { return true, nil })
 		if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidValue || in.passed != 0 {
 			t.Errorf("%s = %v after %d rows, want INVALID_VALUE after 0 rows", sql, err, in.passed)
 		}
 	}
 	a, b := fixed(1, 2, 3), fixed(7, 8, 9)
 	join := &plan.Join{Items: []plan.JoinItem{{Input: a}, {Input: b}}}
-	if got, want := collect(t, newRunOf(t), &plan.Limit{Input: join, Limit: count(4)}), []string{"1,7/20", "1,8/20", "1,9/20", "2,7/20"}; !slices.Equal(got, want) || a.passed != 2 || b.passed != 4 {
+	if got, want := collect(t, newRunOf(t), &plan.Limit{Input: join, Limit: opt.Some(count(4))}), []string{"1,7/20", "1,8/20", "1,9/20", "2,7/20"}; !slices.Equal(got, want) || a.passed != 2 || b.passed != 4 {
 		t.Errorf("LIMIT 4 over a join passes %q after %d and %d rows of its items, want %q after 2 and 4", got, a.passed, b.passed, want)
 	}
 	failed := errors.New("the node failed")
@@ -440,7 +441,7 @@ func TestANodeStopsItsInputsWhenItsReceiverTakesNoMoreRow(t *testing.T) {
 // row that they read. The rows over the limit of the working memory fail
 // the statement.
 func TestASortHoldsItsRowsAndCountsThem(t *testing.T) {
-	keys := []bind.SortKey{{Value: slot(0), Desc: true}}
+	keys := []plan.OrderKey{{Expr: slot(0), Desc: true, DirectSlot: opt.Some(0)}}
 	wantHeld := int64(3 * (account.SortRowOverhead + account.ValueSlotBytes + account.ValueSlotBytes))
 	for _, c := range []struct {
 		store bool
@@ -456,7 +457,7 @@ func TestASortHoldsItsRowsAndCountsThem(t *testing.T) {
 		}
 	}
 	r := newRunOf(t)
-	n := &plan.Project{Input: &plan.Filter{Input: &plan.Sort{Input: fixed(3, 1, 4), Keys: keys, Store: true}, Cond: nil}, Items: []*bind.Expr{slot(1), slot(0), slot(1)}}
+	n := &plan.Project{Input: &plan.Filter{Input: &plan.Sort{Input: fixed(3, 1, 4), Keys: keys, Store: true}, Cond: opt.None[bind.EvalExpr]()}, Items: []bind.EvalExpr{slot(1), slot(0), slot(1)}}
 	if got, want := collect(t, r, n), []string{"4,4,4/192", "3,3,3/192", "1,1,1/192"}; !slices.Equal(got, want) {
 		t.Errorf("the items over the sort pass %q, want %q", got, want)
 	}
@@ -480,7 +481,7 @@ func TestTheExecutorRunsASubqueryForARowInARunOfItsOwn(t *testing.T) {
 	// The node of the subquery 0 runs the subquery 1 for its left row,
 	// which is nil: a subquery runs with no left row.
 	outer := fixed(1, 2, 3)
-	outer.hold, outer.query, outer.trace = 1000, &bind.Subquery{Index: 1}, true
+	outer.hold, outer.query, outer.trace = 1000, opt.Some(bind.SubqueryRef{Index: 1}), true
 	r := newRunOf(t, outer, inner)
 	if err := r.acct.Hold(7); err != nil {
 		t.Fatal(err)
@@ -491,7 +492,7 @@ func TestTheExecutorRunsASubqueryForARowInARunOfItsOwn(t *testing.T) {
 	for call := 1; call <= 3; call++ {
 		var got []string
 		var during int64
-		err := r.Run(&bind.Subquery{Index: 0}, row, env, func(row []types.Value, _ int) (bool, error) {
+		err := r.Run(bind.SubqueryRef{Index: 0}, row, env, func(row []types.Value, _ int) (bool, error) {
 			got = append(got, text(row))
 			during = r.acct.Memory()
 			return len(got) < 2, nil
@@ -518,13 +519,13 @@ func TestTheExecutorRunsASubqueryForARowInARunOfItsOwn(t *testing.T) {
 		t.Errorf("the Env of the run inside a run has the frame %+v, want the frames of the run around it after its own", in)
 	}
 	failed := errors.New("the receiver failed")
-	if err := r.Run(&bind.Subquery{Index: 0}, row, env, func([]types.Value, int) (bool, error) { return false, failed }); !errors.Is(err, failed) || r.acct.Memory() != 7 {
+	if err := r.Run(bind.SubqueryRef{Index: 0}, row, env, func([]types.Value, int) (bool, error) { return false, failed }); !errors.Is(err, failed) || r.acct.Memory() != 7 {
 		t.Errorf("the run with a receiver that fails = %v, and the statement holds %d bytes; want the error, and 7", err, r.acct.Memory())
 	}
 	// A run over the limit of the working memory fails, and the statement
 	// then holds what it held before the run.
 	outer.hold = account.MemoryMax
-	err := r.Run(&bind.Subquery{Index: 0}, row, env, func([]types.Value, int) (bool, error) { return true, nil })
+	err := r.Run(bind.SubqueryRef{Index: 0}, row, env, func([]types.Value, int) (bool, error) { return true, nil })
 	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.SizeLimitExceeded || r.acct.Memory() != 7 {
 		t.Errorf("the run over the limit = %v, and the statement holds %d bytes; want SIZE_LIMIT_EXCEEDED, and 7", err, r.acct.Memory())
 	}

@@ -98,6 +98,14 @@
 //   - Bind-only working maps in bindAccumulator (subqueryGates, pathGates,
 //     and semiMakers) are cleared before Bind returns. statement clears
 //     semiMakers, and resolveOptional clears subqueryGates and pathGates.
+//   - EvalExpr is a one-pointer runtime evaluation wrapper around *Expr with no
+//     exported fields and no method exposing the bound AST. Optional runtime
+//     expressions use opt.Val[EvalExpr].
+//   - SubqueryRef, PathRef, and SemiJoinRef are the handle types passed
+//     through QueryRunner (Run, Follow, SemiMode, ProbeSemi), so callers
+//     outside bind and plan do not receive *Query, *BoundSubquery, or *Path.
+//   - BoundSubquery pairs Query with SubqueryMeta. plan consumes Query and
+//     SubqueryMeta during Build and stores neither on finished plans.
 package bind
 
 import (
@@ -481,7 +489,7 @@ type bindAccumulator struct {
 	// subquery or a path that no place of the statement runs, as one of a
 	// query of WITH that no item of FROM names, leaves them when the
 	// statement ends.
-	subqueries []*Subquery
+	subqueries []*BoundSubquery
 	paths      []*Path
 	usedTypes  []UsedType
 	usedLinks  []UsedLink
@@ -504,7 +512,7 @@ type bindAccumulator struct {
 	optionalAt map[int]OptionalID
 	// subqueryGates and pathGates hold bind-only reachability gates until
 	// resolveOptional discards them.
-	subqueryGates map[*Subquery][]gate
+	subqueryGates map[*BoundSubquery][]gate
 	pathGates     map[*Path][]gate
 	// semiMakers holds bind-only semi-join constructors until statement
 	// binding completes and discards them.
@@ -544,7 +552,7 @@ type exprCtx struct {
 	optional opt.Val[OptionalID]
 	// in is the subquery whose query the binder checks, or nil outside
 	// every subquery.
-	in *Subquery
+	in *BoundSubquery
 	// valueRow is the row of a multi-row VALUES, counted from 1, while the
 	// binder checks it, and 0 otherwise.
 	valueRow int
@@ -630,7 +638,7 @@ func (b binder) statement(s syntax.Statement) (Statement, error) {
 		return nil, err
 	}
 	if n, ok := st.(interface {
-		nest([]*Subquery, []*Path, []UsedType, []UsedLink)
+		nest([]*BoundSubquery, []*Path, []UsedType, []UsedLink)
 	}); ok {
 		b.semiMakers = nil
 		b.prune()

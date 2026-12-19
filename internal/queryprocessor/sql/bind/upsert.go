@@ -32,14 +32,14 @@ type ConflictUpdate struct {
 	// Targets holds the position of each column of SET, and Values its
 	// expression.
 	Targets []int
-	Values  []*Expr
+	Values  []EvalExpr
 	// Optional holds the OPTIONAL item of each assignment of SET, or None for
 	// an assignment without OPTIONAL.
 	Optional []opt.Val[OptionalID]
 	// AutoIncrement holds the AUTO_INCREMENT columns that SET writes.
 	AutoIncrement []AutoColumn
-	// Where is the condition of WHERE, or nil.
-	Where *Expr
+	// Where is the condition of WHERE, or None.
+	Where opt.Val[EvalExpr]
 }
 
 // excluded is the name by which DO UPDATE reads the row that the statement
@@ -74,14 +74,18 @@ func (b binder) onConflict(c *syntax.OnConflict, t Table) (*OnConflict, error) {
 	sc := tableScope(t, nil)
 	sc.put(tableRelation(t, &syntax.Ident{Name: excluded}))
 	u := &ConflictUpdate{}
-	if u.Targets, u.Values, u.Optional, err = b.assignments(c.Set, t, sc); err != nil {
+	var values []*Expr
+	if u.Targets, values, u.Optional, err = b.assignments(c.Set, t, sc); err != nil {
 		return nil, err
 	}
+	u.Values = AsEvalSlice(values)
 	u.AutoIncrement = setAutoColumns(t, u.Targets)
 	if c.Where != nil {
-		if u.Where, err = b.condition(c.Where, sc, "WHERE"); err != nil {
+		w, err := b.condition(c.Where, sc, "WHERE")
+		if err != nil {
 			return nil, err
 		}
+		u.Where = w.AsOptEval()
 	}
 	out.Update = u
 	return out, nil

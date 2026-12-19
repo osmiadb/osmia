@@ -6,7 +6,7 @@ import (
 
 func init() {
 	registerSource(func(src *bind.WithRef, item bind.FromItem, _ Place, _ fromContext) Node {
-		return &WithScan{Query: src.Query.Index, Up: src.Up, Columns: len(item.Columns)}
+		return &WithScan{Query: src.Query.Meta.Index, Up: src.Up, Columns: len(item.Columns)}
 	})
 }
 

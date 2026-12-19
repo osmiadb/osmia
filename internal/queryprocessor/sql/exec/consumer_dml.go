@@ -43,8 +43,8 @@ type settlement struct {
 // are no DELAY and no REASON.
 func (r *writeRun) settle(p *plan.Settle, env *bind.Env) error {
 	s := settlement{Action: p.Action, Target: p.Target}
-	if p.Delay != nil {
-		v, err := p.Delay.Eval(nil, env)
+	if delayExpr, ok := p.Delay.Get(); ok {
+		v, err := delayExpr.Eval(nil, env)
 		if err != nil {
 			return err
 		}
@@ -55,8 +55,8 @@ func (r *writeRun) settle(p *plan.Settle, env *bind.Env) error {
 			return dberr.New(reasons.InvalidValue, "the DELAY of DEFER is NULL; DEFER takes the time until the next delivery")
 		}
 	}
-	if p.Reason != nil {
-		v, err := p.Reason.Eval(nil, env)
+	if reasonExpr, ok := p.Reason.Get(); ok {
+		v, err := reasonExpr.Eval(nil, env)
 		if err != nil {
 			return err
 		}
@@ -172,7 +172,7 @@ func (r *writeRun) takeDeadLetters(m *plan.DeadLetterMatch, redrive, keep bool, 
 			return true, err
 		}
 		var row []types.Value
-		if m.Where != nil || keep {
+		if m.Where.IsSome() || keep {
 			if row, err = values(); err != nil {
 				return false, err
 			}
@@ -207,11 +207,11 @@ func deadLetterOwner(d bind.DeadLetters) txn.DeadLetterOwner {
 // fails, or whose value has another type than its column, narrows nothing,
 // as a bound does: the statement then evaluates its term on each event.
 func deadLetterRange(k plan.DeadLetterKeys, left []types.Value, env *bind.Env) (rng access.DeadLetterRange, ok bool) {
-	key, kind := k.EventID, types.UUID
-	if key == nil {
-		key, kind = k.OrderingKey, types.String
+	keyOpt, kind := k.EventID, types.UUID
+	if !keyOpt.IsSome() {
+		keyOpt, kind = k.OrderingKey, types.String
 	}
-	if key != nil {
+	if key, ok := keyOpt.Get(); ok {
 		v, err := key.Eval(left, env)
 		switch {
 		case err != nil || !v.IsNull() && v.Kind() != kind:
@@ -257,7 +257,8 @@ func (r *writeRun) seek(p *plan.SeekConsumer, env *bind.Env) error {
 	case syntax.SeekLatest:
 		op.To = commitrequest.SeekLatest
 	case syntax.SeekTimestamp, syntax.SeekSeq:
-		v, err := p.Value.Eval(nil, env)
+		valExpr, _ := p.Value.Get()
+		v, err := valExpr.Eval(nil, env)
 		if err != nil {
 			return err
 		}

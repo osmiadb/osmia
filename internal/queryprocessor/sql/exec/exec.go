@@ -33,6 +33,11 @@
 // has its own Env, with the row of the expression as the first of its outer
 // frames.
 //
+// The executor sits behind the bind.EvalExpr firewall. It inspects no bound
+// expression, query, or nested AST struct from package bind, and consumes only
+// bind.EvalExpr, bind.SubqueryRef, bind.PathRef, bind.SemiJoinID,
+// bind.SemiJoinRef, and planned specs.
+//
 // The plan of a query is a tree of nodes, and one function runs the nodes
 // of each type. The file of a node registers its function. The functions
 // are in node.go (the function of a node, and the nodes that no area owns),
@@ -406,10 +411,13 @@ type statement struct {
 	tx   ReadContext
 	lead Leader
 	// subqueries holds the node of each subquery of the statement, at the
-	// Index of its bind.Subquery.
+	// Index of its bind.SubqueryRef.
 	subqueries []plan.Node
+	// paths holds the LINK paths of the statement, at the Index of their
+	// bind.PathRef.
+	paths []*bind.Path
 	// subs holds what the statement keeps of its subqueries, and followed
-	// the last row of each of its paths, by the Index of their bind.Path.
+	// the last row of each of its paths, by the Index of their bind.PathRef.
 	subs      *bind.SubqueryCache
 	followed  map[int]*followed
 	pathBatch map[int]map[string]batchFollowed
@@ -417,7 +425,7 @@ type statement struct {
 	// and of each path, by the pathCursor of its Index.
 	cursors map[CursorKey]*cursor
 	// runs holds the run of each subquery that ran, at the Index of its
-	// bind.Subquery, and sorts the buffers of each Sort that ran. A later
+	// bind.SubqueryRef, and sorts the buffers of each Sort that ran. A later
 	// run of the subquery or the Sort resets them.
 	runs  []*subRun
 	sorts map[*plan.Sort]*sortBuffer
@@ -537,6 +545,7 @@ type run struct {
 func newRun(tx ReadContext, uses SchemaUseRecorder, ins bind.Inserts, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader) (*run, *bind.Env) {
 	useTables(uses, p)
 	r := &run{statement: newStatement(tx, acct, lead, plan.Subqueries(p)), acct: acct}
+	r.paths = plan.Paths(p)
 	r.fences.setPlan(p, acct)
 	r.ownSemis(p)
 	env := &bind.Env{Now: transactionTime(tx), IDs: lead, Work: acct, Queries: r, Inserts: ins}

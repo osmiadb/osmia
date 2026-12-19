@@ -3,6 +3,7 @@ package plan
 import (
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
@@ -30,7 +31,7 @@ func extractTupleInList(left []*bind.Expr, tuples [][]*bind.Expr, t *bind.Table,
 		return nil
 	}
 	if !exact {
-		if leaf := keyTupleLeaf(t, cols, &TupleEq{List: tuples}); leaf != nil {
+		if leaf := keyTupleLeaf(t, cols, &TupleEq{List: evalMatrix(tuples)}); leaf != nil {
 			return leaf
 		}
 	}
@@ -64,15 +65,19 @@ func extractTupleInList(left []*bind.Expr, tuples [][]*bind.Expr, t *bind.Table,
 
 // extractTupleInQuery returns the bitmap predicate of a TupleInQueryForm, or
 // nil when it narrows nothing.
-func extractTupleInQuery(left []*bind.Expr, x *bind.Expr, query *bind.Subquery, t *bind.Table, at Place, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
+func extractTupleInQuery(left []*bind.Expr, x *bind.Expr, query *bind.BoundSubquery, t *bind.Table, at Place, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
 	cols, ok := tupleColumns(left, t, at)
 	if !ok || !hasBM || !query.Fixed() || exact {
 		return nil
 	}
-	if leaf := keyTupleLeaf(t, cols, &TupleEq{Query: x}); leaf != nil {
+	var semi opt.Val[bind.SemiJoinID]
+	if sj, has := x.Semi().Get(); has {
+		semi = opt.Some(sj.ID)
+	}
+	if leaf := keyTupleLeaf(t, cols, &TupleEq{Query: x.AsOptEval(), Semi: semi}); leaf != nil {
 		return leaf
 	}
-	leaf := &TupleInQueryPred{Query: x}
+	leaf := &TupleInQueryPred{Query: x.AsEval()}
 	for j, pos := range cols {
 		if bm, ok := bmCols[pos]; ok && !bm.isArray {
 			leaf.Cols = append(leaf.Cols, TupleInCol{Key: bm.key, Pos: pos, TupleAt: j})
@@ -107,7 +112,7 @@ func keyTupleLeaf(t *bind.Table, cols []int, te *TupleEq) BitmapPredicate {
 		if !ok {
 			continue
 		}
-		key := &TupleEq{Order: order, List: te.List, Query: te.Query}
+		key := &TupleEq{Order: order, List: te.List, Query: te.Query, Semi: te.Semi}
 		r := Range{Key: k.key, Columns: make([]Column, w)}
 		r.Columns[0].Tuple = key
 		if k.key.Kind == keys[0].key.Kind {

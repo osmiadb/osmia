@@ -53,9 +53,9 @@ type vecNode struct {
 // the values of the column at a slot of the row. The values of x that read
 // no row are evaluated once, here, and x is nil when one of them fails: the
 // evaluation of a row then fails as the evaluation of its row does.
-func CompileBatchValue(x *Expr, env *Env, projected func(slot int) bool) *BatchValue {
+func CompileBatchValue(x EvalExpr, env *Env, projected func(slot int) bool) *BatchValue {
 	v := &BatchValue{env: env}
-	root, ok := v.node(x, env, projected)
+	root, ok := v.node(x.expr, env, projected)
 	if !ok {
 		return nil
 	}

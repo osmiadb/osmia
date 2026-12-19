@@ -201,7 +201,7 @@ func existsForTest(t *testing.T) {
 		}
 		return q.expr(types.Of(types.Bool), func(row []types.Value, env *Env) (types.Value, error) {
 			found := false
-			err := env.Queries.Run(q, row, env, func([]types.Value, int) (bool, error) {
+			err := env.Queries.Run(q.Ref(), row, env, func([]types.Value, int) (bool, error) {
 				found = true
 				return false, nil
 			})
@@ -214,17 +214,19 @@ func existsForTest(t *testing.T) {
 // its FROM, with its WHERE. runs counts the runs of each subquery by its
 // Index.
 type oneScan struct {
-	rows [][]types.Value
-	runs map[int]int
+	rows       [][]types.Value
+	subqueries []*BoundSubquery
+	runs       map[int]int
 }
 
-func (r *oneScan) Run(q *Subquery, row []types.Value, env *Env, fn func(row []types.Value, size int) (bool, error)) error {
+func (r *oneScan) Run(q SubqueryRef, row []types.Value, env *Env, fn func(row []types.Value, size int) (bool, error)) error {
 	r.runs[q.Index]++
 	inner := *env
 	inner.Outer = &Frame{Row: row, Outer: env.Outer}
+	sq := r.subqueries[q.Index]
 	for _, in := range r.rows {
-		if q.Query.Where != nil {
-			v, err := q.Query.Where.Eval(in, &inner)
+		if sq.Query.Where != nil {
+			v, err := sq.Query.Where.Eval(in, &inner)
 			if err != nil {
 				return err
 			}
@@ -243,11 +245,11 @@ func (r *oneScan) Run(q *Subquery, row []types.Value, env *Env, fn func(row []ty
 func (r *oneScan) SubqueryCache() *SubqueryCache { return NewSubqueryCache(testStatement()) }
 
 // Follow finds no row: the tests of oneScan follow no path.
-func (*oneScan) SemiMode(SemiJoin, *Env) (SemiMode, error) { return SemiUnchosen, nil }
+func (*oneScan) SemiMode(SemiJoinID, *Env) (SemiMode, error) { return SemiUnchosen, nil }
 
 // ProbeSemi runs the Probe of s for the row of the key key, as the executor
 // does for a statement that chose for no semi-join.
-func (r *oneScan) ProbeSemi(s SemiJoin, key, row []types.Value, env *Env) (bool, error) {
+func (r *oneScan) ProbeSemi(s SemiJoinRef, key, row []types.Value, env *Env) (bool, error) {
 	found := false
 	err := r.Run(s.Probe, s.ProbeFrame(key, row), env, func([]types.Value, int) (bool, error) {
 		found = true
@@ -256,7 +258,7 @@ func (r *oneScan) ProbeSemi(s SemiJoin, key, row []types.Value, env *Env) (bool,
 	return found, err
 }
 
-func (r *oneScan) Follow(*Path, []types.Value, string) ([]types.Value, bool, error) {
+func (r *oneScan) Follow(PathRef, []types.Value, string) ([]types.Value, bool, error) {
 	return nil, false, nil
 }
 
@@ -300,10 +302,10 @@ func TestASubqueryReadsTheRowsOfTheLevelsThatEncloseIt(t *testing.T) {
 		sel := s.(*Select)
 		var got []Deps
 		for i, sq := range sel.Subqueries {
-			if sq.Index != i {
-				t.Errorf("%s: the subquery %d has the Index %d", q.sql, i, sq.Index)
+			if sq.Meta.Index != i {
+				t.Errorf("%s: the subquery %d has the Index %d", q.sql, i, sq.Meta.Index)
 			}
-			got = append(got, sq.Deps)
+			got = append(got, sq.Meta.Deps)
 		}
 		if !slices.Equal(got, q.deps) || sel.Where.Deps != q.where {
 			t.Errorf("%s: the subqueries read %+v and WHERE %+v, want %+v and %+v", q.sql, got, sel.Where.Deps, q.deps, q.where)
@@ -336,7 +338,7 @@ func TestAnExpressionRunsItsSubqueryForTheRowOfItsEvaluation(t *testing.T) {
 		{"SELECT id FROM t WHERE id = 10 AND test_exists((SELECT 1 AS one FROM u WHERE ref = t.id))", []bool{true, false, false}, map[int]int{0: 1}},
 	} {
 		sel := selectIn(t, q.sql, c)
-		runner := &oneScan{rows: u, runs: map[int]int{}}
+		runner := &oneScan{rows: u, subqueries: sel.Subqueries, runs: map[int]int{}}
 		env := &Env{Work: unlimited{}, Queries: runner}
 		var got []bool
 		for _, id := range []int64{10, 15, 20} {
@@ -380,7 +382,7 @@ func TestASubqueryWithAVolatileExpressionIsVolatile(t *testing.T) {
 		sel := selectIn(t, q.sql, c)
 		var got []bool
 		for _, sq := range sel.Subqueries {
-			got = append(got, sq.Volatile)
+			got = append(got, sq.Meta.Volatile)
 		}
 		if !slices.Equal(got, q.volatile) || sel.Where.Volatile != q.where {
 			t.Errorf("%s: the subqueries are Volatile %v and WHERE %t, want %v and %t", q.sql, got, sel.Where.Volatile, q.volatile, q.where)

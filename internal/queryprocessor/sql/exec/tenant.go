@@ -17,8 +17,9 @@ func (r *writeRun) fenceTenant(p *plan.FenceTenant, env *bind.Env) (Result, erro
 	switch {
 	case p.Force:
 		step = commitrequest.FenceForce
-	case p.Replace != nil:
-		v, err := p.Replace.Eval(nil, env)
+	case p.Replace.IsSome():
+		rep, _ := p.Replace.Get()
+		v, err := rep.Eval(nil, env)
 		if err != nil {
 			return Result{}, err
 		}

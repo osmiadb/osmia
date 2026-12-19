@@ -54,15 +54,15 @@ type semiState struct {
 	memo *access.SemiJoinMemo
 }
 
-// semi returns the state of the semi-join s in the statement of r.
-func (r *run) semi(s bind.SemiJoin) *semiState {
+// semi returns the state of the semi-join id in the statement of r.
+func (r *run) semi(id bind.SemiJoinID) *semiState {
 	if r.semis == nil {
 		r.semis = map[bind.SemiJoinID]*semiState{}
 	}
-	st := r.semis[s.ID]
+	st := r.semis[id]
 	if st == nil {
 		st = &semiState{}
-		r.semis[s.ID] = st
+		r.semis[id] = st
 	}
 	return st
 }
@@ -80,28 +80,43 @@ func (r *run) ownSemis(p plan.Plan) {
 	}
 }
 
-// SemiMode returns the choice of the statement for the semi-join s. A
+// setSemiLazy marks id as lazily probed with a memo unless the statement
+// already chose a mode for it.
+func (r *run) setSemiLazy(id bind.SemiJoinID) error {
+	st := r.semi(id)
+	if st.mode != bind.SemiUnchosen {
+		return nil
+	}
+	memo, err := access.NewSemiJoinMemo(r.acct)
+	if err != nil {
+		return err
+	}
+	st.mode, st.memo = bind.SemiLazy, memo
+	return nil
+}
+
+// SemiMode returns the choice of the statement for the semi-join id. A
 // semi-join of a scan of the statement that has not chosen probes lazily,
-// which reads no inner row of a key that no row probes: env is the Env of
-// the level of s. A semi-join of no scan of the statement has no choice.
-func (r *run) SemiMode(s bind.SemiJoin, env *bind.Env) (bind.SemiMode, error) {
-	st := r.semi(s)
-	if st.mode != bind.SemiUnchosen || !r.owned[s.ID] {
+// which reads no inner row of a key that no row probes. A semi-join of no
+// scan of the statement has no choice.
+func (r *run) SemiMode(id bind.SemiJoinID, _ *bind.Env) (bind.SemiMode, error) {
+	st := r.semi(id)
+	if st.mode != bind.SemiUnchosen || !r.owned[id] {
 		return st.mode, nil
 	}
-	err := (&semiDriver{r: r, s: s, env: env}).Lazy()
+	err := r.setSemiLazy(id)
 	return st.mode, err
 }
 
 // ProbeSemi reports whether the inner rows of the semi-join s have the key
 // key, through a run of its Probe for the row row in env. A statement that
 // probes s lazily keeps what each probe found in its memo.
-func (r *run) ProbeSemi(s bind.SemiJoin, key, row []types.Value, env *bind.Env) (bool, error) {
-	mode, err := r.SemiMode(s, env)
+func (r *run) ProbeSemi(s bind.SemiJoinRef, key, row []types.Value, env *bind.Env) (bool, error) {
+	mode, err := r.SemiMode(s.ID, env)
 	if err != nil {
 		return false, err
 	}
-	st := r.semi(s)
+	st := r.semi(s.ID)
 	if mode == bind.SemiLazy {
 		if found, ok := st.memo.Get(key); ok {
 			return found, r.acct.Pass(0)
@@ -129,7 +144,7 @@ func (r *run) ProbeSemi(s bind.SemiJoin, key, row []types.Value, env *bind.Env) 
 // whichever count or read of the scan asks for it.
 type semiDriver struct {
 	r         *run
-	s         bind.SemiJoin
+	s         bind.SemiJoinRef
 	env       *bind.Env
 	leaf      plan.BitmapPredicate
 	left      []types.Value
@@ -142,7 +157,7 @@ type semiDriver struct {
 // statement of its own whose reads record nothing. A statement that chose
 // before answers by its choice.
 func (d *semiDriver) PullUpTo(limit uint64) (bool, error) {
-	if mode := d.r.semi(d.s).mode; mode != bind.SemiUnchosen {
+	if mode := d.r.semi(d.s.ID).mode; mode != bind.SemiUnchosen {
 		return mode == bind.SemiPullback, nil
 	}
 	return d.r.pullUpTo(d.s, limit, d.env)
@@ -151,7 +166,7 @@ func (d *semiDriver) PullUpTo(limit uint64) (bool, error) {
 // Pullback makes the statement read the inner keys by Pull, which records
 // the read once, and returns the leaf of the scan for them.
 func (d *semiDriver) Pullback() (access.BitmapPredicate, error) {
-	st := d.r.semi(d.s)
+	st := d.r.semi(d.s.ID)
 	if st.mode == bind.SemiUnchosen {
 		st.mode = bind.SemiPullback
 	}
@@ -169,24 +184,15 @@ func (d *semiDriver) Pullback() (access.BitmapPredicate, error) {
 // Lazy makes the statement probe the semi-join lazily, with a memo, unless
 // it chose before.
 func (d *semiDriver) Lazy() error {
-	st := d.r.semi(d.s)
-	if st.mode != bind.SemiUnchosen {
-		return nil
-	}
-	memo, err := access.NewSemiJoinMemo(d.r.acct)
-	if err != nil {
-		return err
-	}
-	st.mode, st.memo = bind.SemiLazy, memo
-	return nil
+	return d.r.setSemiLazy(d.s.ID)
 }
 
 // pendingSemis returns the semi-joins of the scan s that the statement has
 // not chosen for.
-func (r *run) pendingSemis(s *plan.Scan) []bind.SemiJoin {
-	var pending []bind.SemiJoin
+func (r *run) pendingSemis(s *plan.Scan) []bind.SemiJoinRef {
+	var pending []bind.SemiJoinRef
 	for _, sj := range s.Semis {
-		if r.semi(sj).mode == bind.SemiUnchosen {
+		if r.semi(sj.ID).mode == bind.SemiUnchosen {
 			pending = append(pending, sj)
 		}
 	}
@@ -205,14 +211,14 @@ type semiCount func(limit uint64) (n uint64, known bool, err error)
 // semi-joins that it has not chosen for left out, which it probes lazily
 // while it counts. A Pullback can narrow the candidates of the next
 // semi-join, so it counts them again for each.
-func (r *run) chooseSemis(pending []bind.SemiJoin, env *bind.Env, count semiCount) error {
+func (r *run) chooseSemis(pending []bind.SemiJoinRef, env *bind.Env, count semiCount) error {
 	for i, sj := range pending {
 		for _, p := range pending[i:] {
-			r.semi(p).mode = bind.SemiLazy
+			r.semi(p.ID).mode = bind.SemiLazy
 		}
 		n, known, err := count(access.SemiNoLocalPullLimit)
 		for _, p := range pending[i:] {
-			r.semi(p).mode = bind.SemiUnchosen
+			r.semi(p.ID).mode = bind.SemiUnchosen
 		}
 		if err != nil {
 			return err
@@ -345,7 +351,7 @@ func (r *run) semiWhere(local access.BitmapPredicate, semis []*semiDriver) (acce
 		}
 	}
 	for _, d := range semis {
-		mode, err := r.SemiMode(d.s, d.env)
+		mode, err := r.SemiMode(d.s.ID, d.env)
 		if err != nil {
 			return nil, err
 		}
@@ -374,7 +380,7 @@ func (r *run) semiWhere(local access.BitmapPredicate, semis []*semiDriver) (acce
 // without NULL, which an outer key can equal, that hold at most
 // access.SemiPullMaxBytes. It holds the keys that it counts in a scope of
 // the account of r, which it releases.
-func (r *run) pullUpTo(s bind.SemiJoin, limit uint64, env *bind.Env) (bool, error) {
+func (r *run) pullUpTo(s bind.SemiJoinRef, limit uint64, env *bind.Env) (bool, error) {
 	st := *r.statement
 	st.tx = unrecordedTxn{r.tx}
 	pr := &run{statement: &st, acct: r.acct.Scope()}

@@ -25,7 +25,7 @@ func singleColumn(t *testing.T, typ types.Type) *catalog.Table {
 }
 
 // filterOf returns the condition of the Filter of the plan p of a SELECT.
-func filterOf(t *testing.T, p Plan) *bind.Expr {
+func filterOf(t *testing.T, p Plan) bind.EvalExpr {
 	t.Helper()
 	s, ok := p.(*Select)
 	if !ok {
@@ -33,7 +33,8 @@ func filterOf(t *testing.T, p Plan) *bind.Expr {
 	}
 	for n := s.Root; n != nil; {
 		if f, ok := n.(*Filter); ok {
-			return f.Cond
+			e, _ := f.Cond.Get()
+			return e
 		}
 		ins := n.Inputs()
 		if len(ins) == 0 {
@@ -42,7 +43,7 @@ func filterOf(t *testing.T, p Plan) *bind.Expr {
 		n = ins[0]
 	}
 	t.Fatal("the plan has no Filter")
-	return nil
+	return bind.EvalExpr{}
 }
 
 // The intervals of an ArithBound hold each value of the column for which

@@ -23,12 +23,12 @@ import (
 type TenantRange struct {
 	// Equal holds the values of each condition of equality: the value of
 	// '=' and of IS NOT DISTINCT FROM, and the values of the list of IN.
-	Equal [][]*bind.Expr
+	Equal [][]bind.EvalExpr
 	// Arrays holds the Array of each condition has(<array>, <column>).
-	Arrays []*bind.Expr
+	Arrays []bind.EvalExpr
 	// Lower and Upper hold the bounds of the conditions <, <=, >, >=, and
 	// BETWEEN.
-	Lower, Upper []scanplan.Bound[*bind.Expr]
+	Lower, Upper []scanplan.Bound[bind.EvalExpr]
 }
 
 // tenantRange returns the TenantRange of the terms conds of a read whose
@@ -44,11 +44,11 @@ func tenantRange(conds []*bind.Expr, place Place, slot int) *TenantRange {
 		inclusive, lower := lowerOps[op]
 		switch {
 		case op == syntax.OpEq || op == syntax.OpNotDistinct:
-			r.Equal = append(r.Equal, []*bind.Expr{v})
+			r.Equal = append(r.Equal, []bind.EvalExpr{v.AsEval()})
 		case lower:
-			r.Lower = append(r.Lower, scanplan.Bound[*bind.Expr]{Value: v, Inclusive: inclusive})
+			r.Lower = append(r.Lower, scanplan.Bound[bind.EvalExpr]{Value: v.AsEval(), Inclusive: inclusive})
 		default:
-			r.Upper = append(r.Upper, scanplan.Bound[*bind.Expr]{Value: v, Inclusive: op == syntax.OpLe})
+			r.Upper = append(r.Upper, scanplan.Bound[bind.EvalExpr]{Value: v.AsEval(), Inclusive: op == syntax.OpLe})
 		}
 	}
 	for _, x := range conds {
@@ -62,7 +62,7 @@ func tenantRange(conds []*bind.Expr, place Place, slot int) *TenantRange {
 			},
 			In: func(f bind.InForm) struct{} {
 				if column(f.X) && fixedExprs(place, f.List...) {
-					r.Equal = append(r.Equal, f.List)
+					r.Equal = append(r.Equal, bind.AsEvalSlice(f.List))
 				}
 				return struct{}{}
 			},
@@ -70,7 +70,7 @@ func tenantRange(conds []*bind.Expr, place Place, slot int) *TenantRange {
 				bind.MatchHasKind(f.Kind, bind.HasKindCases[struct{}]{
 					Elem: func() struct{} {
 						if column(f.Value) && fixedExprs(place, f.Array) {
-							r.Arrays = append(r.Arrays, f.Array)
+							r.Arrays = append(r.Arrays, f.Array.AsEval())
 						}
 						return struct{}{}
 					},

@@ -51,15 +51,9 @@ type aggregates struct{}
 // functions.
 var aggregateKernels = functions.AggregateKernels[aggregateKernel](aggregates{})
 
-// Aggregate is a call of an aggregate function in a grouped query.
-type Aggregate struct {
-	// Arg is the argument of the call, which reads the row of FROM, or nil
-	// for count(*).
-	Arg *Expr
-	// Filter is the condition of FILTER (WHERE ...), which reads the row of
-	// FROM, or nil for a call without FILTER. A row for which it is not TRUE
-	// neither evaluates Arg nor feeds the state.
-	Filter *Expr
+// AggregateOp holds the runtime accumulator factory and properties of an
+// aggregate function call without exposing its bound argument or filter *Expr.
+type AggregateOp struct {
 	// Distinct is true when the call takes each value of its argument once,
 	// as count(DISTINCT x) does.
 	Distinct bool
@@ -82,7 +76,7 @@ type Aggregate struct {
 
 // Keeps reports whether the state of a keeps values of its argument, as
 // min, max, and percentile do: State.KeptBytes returns their size.
-func (a *Aggregate) Keeps() bool { return a.keeps }
+func (a AggregateOp) Keeps() bool { return a.keeps }
 
 // Mergeable reports whether the states of a over parts of the rows of a
 // group combine with State.Merge into its state over all of them, and the
@@ -92,7 +86,22 @@ func (a *Aggregate) Keeps() bool { return a.keeps }
 // approx_count_distinct, and approx_percentile. A sum of FLOAT64 over a part
 // can overflow when the sum over all the rows does not, and the value that
 // min or max keeps over a part can be larger than the value over all of them.
-func (a *Aggregate) Mergeable() bool { return a.mergeable && !a.Distinct }
+func (a AggregateOp) Mergeable() bool { return a.mergeable && !a.Distinct }
+
+// Start returns the state of a over a group with no row.
+func (a AggregateOp) Start() State { return State{acc: a.start(), empty: a.empty} }
+
+// Aggregate is a call of an aggregate function in a grouped query.
+type Aggregate struct {
+	AggregateOp
+	// Arg is the argument of the call, which reads the row of FROM, or nil
+	// for count(*).
+	Arg *Expr
+	// Filter is the condition of FILTER (WHERE ...), which reads the row of
+	// FROM, or nil for a call without FILTER. A row for which it is not TRUE
+	// neither evaluates Arg nor feeds the state.
+	Filter *Expr
+}
 
 // valueKeeper is an accumulator that keeps values of its argument, which the
 // working memory of the statement counts.
@@ -107,9 +116,6 @@ type State struct {
 	empty types.Value
 	took  bool
 }
-
-// Start returns the state of a over a group with no row.
-func (a *Aggregate) Start() State { return State{acc: a.start(), empty: a.empty} }
 
 // Add takes the value v of the argument of the call for a row of the
 // group. The caller gives it each value that is not NULL, once only each
@@ -180,7 +186,7 @@ func (b binder) compileAggregate(form functions.Form, e *syntax.Call, sc *scope)
 	if err != nil {
 		return nil, err
 	}
-	a := &Aggregate{Distinct: e.Distinct, start: start, Optional: b.optional}
+	a := &Aggregate{AggregateOp: AggregateOp{Distinct: e.Distinct, start: start, Optional: b.optional}}
 	first := start()
 	_, a.keeps = first.(valueKeeper)
 	_, a.mergeable = first.(mergeable)

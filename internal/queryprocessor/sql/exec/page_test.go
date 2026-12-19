@@ -358,7 +358,7 @@ func compilePaginated(t *testing.T, tbl *catalog.Table, sql string, params []typ
 	return p, fp
 }
 
-func makeAllTypesOrder(t *testing.T, ts []types.Type) []bind.SortKey {
+func makeAllTypesOrder(t *testing.T, ts []types.Type) []plan.OrderKey {
 	t.Helper()
 	tbl := catalog.NewTable(9)
 	var names []string
@@ -382,7 +382,7 @@ func makeAllTypesOrder(t *testing.T, ts []types.Type) []bind.SortKey {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return bound.Statement.(*bind.Select).Order
+	return plan.Build(bound.Statement).(*plan.Select).Page.Order
 }
 
 func TestPageTokenRoundTripAllOrderedTypes(t *testing.T) {
@@ -506,7 +506,7 @@ func TestPageTokenRoundTripAllOrderedTypes(t *testing.T) {
 		name  string
 		tok   string
 		fp    [32]byte
-		order []bind.SortKey
+		order []plan.OrderKey
 	}{
 		{"invalid_base64", "!!!osmia-secret-tok!!!", fp, wantOrder},
 		{"padded_base64", validTok + "=", fp, wantOrder},

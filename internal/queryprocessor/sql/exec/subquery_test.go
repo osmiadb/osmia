@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -25,7 +26,7 @@ func TestAStatementKeepsWhatASubqueryBuildsForIt(t *testing.T) {
 	node.trace = true
 	r := newRunOf(t, node)
 	r.subs = bind.NewSubqueryCache(r.acct)
-	q := &bind.Subquery{Index: 1}
+	q := bind.SubqueryRef{Index: 1}
 	slot := bind.ValueSlot(q)
 	builds := 0
 	build := func(hold func(int) error) (types.Value, error) {
@@ -35,7 +36,7 @@ func TestAStatementKeepsWhatASubqueryBuildsForIt(t *testing.T) {
 	// The run of the subquery 0 builds the result of the subquery 1, through
 	// the QueryRunner of its own Env.
 	var inside types.Value
-	err := r.Run(&bind.Subquery{Index: 0}, nil, &bind.Env{Work: r.acct, Queries: r}, func(_ []types.Value, _ int) (bool, error) {
+	err := r.Run(bind.SubqueryRef{Index: 0}, nil, &bind.Env{Work: r.acct, Queries: r}, func(_ []types.Value, _ int) (bool, error) {
 		var err error
 		inside, err = bind.Keep(node.envs[0].Queries.SubqueryCache(), slot, build)
 		return true, err
@@ -50,7 +51,7 @@ func TestAStatementKeepsWhatASubqueryBuildsForIt(t *testing.T) {
 	}
 
 	failed := errors.New("the build failed")
-	other := bind.ValueSlot(&bind.Subquery{Index: 2})
+	other := bind.ValueSlot(bind.SubqueryRef{Index: 2})
 	calls := 0
 	_, err = bind.Keep(r.SubqueryCache(), other, func(hold func(int) error) (types.Value, error) {
 		calls++
@@ -76,7 +77,7 @@ func TestAStatementKeepsWhatASubqueryBuildsForIt(t *testing.T) {
 func TestSlotsOfOneSubqueryOfTwoShapesKeepTwoResults(t *testing.T) {
 	r := newRunOf(t, fixed(1))
 	r.subs = bind.NewSubqueryCache(r.acct)
-	q := &bind.Subquery{Index: 3}
+	q := bind.SubqueryRef{Index: 3}
 	ok, err := bind.Keep(r.SubqueryCache(), bind.BoolSlot(q), func(func(int) error) (bool, error) { return true, nil })
 	if err != nil || !ok {
 		t.Fatalf("Keep of a BoolSlot = %v, %v, want true", ok, err)
@@ -96,7 +97,7 @@ func TestSlotsOfOneSubqueryOfTwoShapesKeepTwoResults(t *testing.T) {
 func TestARunOfASubqueryPassesTheSizeOfEachRow(t *testing.T) {
 	r := newRunOf(t, fixed(4, 5))
 	var sizes []int
-	err := r.Run(&bind.Subquery{Index: 0}, nil, &bind.Env{Work: r.acct, Queries: r}, func(_ []types.Value, size int) (bool, error) {
+	err := r.Run(bind.SubqueryRef{Index: 0}, nil, &bind.Env{Work: r.acct, Queries: r}, func(_ []types.Value, size int) (bool, error) {
 		sizes = append(sizes, size)
 		return true, nil
 	})
@@ -115,7 +116,7 @@ func TestARunOfASubqueryPassesTheSizeOfEachRow(t *testing.T) {
 type again struct {
 	rows   [][]types.Value
 	hold   int
-	query  *bind.Subquery
+	query  bind.SubqueryRef
 	with   []types.Value
 	runs   int
 	log    []string
@@ -168,14 +169,14 @@ func init() {
 // and a sort in it keeps the rows that it took before. The rows of each run
 // count in the working memory of the statement until the run ends.
 func TestARunOfASubqueryInsideARunOfItselfIsARunOfItsOwn(t *testing.T) {
-	node := &again{rows: [][]types.Value{{types.Int64Value(3)}, {types.Int64Value(1)}}, hold: 100, query: &bind.Subquery{Index: 0}, with: []types.Value{types.Int64Value(9)}}
+	node := &again{rows: [][]types.Value{{types.Int64Value(3)}, {types.Int64Value(1)}}, hold: 100, query: bind.SubqueryRef{Index: 0}, with: []types.Value{types.Int64Value(9)}}
 	r := newRunOf(t, node)
 	if err := r.acct.Hold(7); err != nil {
 		t.Fatal(err)
 	}
 	env := &bind.Env{Work: r.acct, Queries: r}
 	var got []string
-	err := r.Run(&bind.Subquery{Index: 0}, []types.Value{types.Int64Value(5)}, env, func(row []types.Value, _ int) (bool, error) {
+	err := r.Run(bind.SubqueryRef{Index: 0}, []types.Value{types.Int64Value(5)}, env, func(row []types.Value, _ int) (bool, error) {
 		got = append(got, text(row))
 		return true, nil
 	})
@@ -184,10 +185,10 @@ func TestARunOfASubqueryInsideARunOfItselfIsARunOfItsOwn(t *testing.T) {
 		t.Errorf("the runs = %v with the rows %q and %q inside, the log %q, and %d bytes after them; want 3 and 1 in each, the log %q, and 7 bytes", err, got, node.inside, node.log, r.acct.Memory(), want)
 	}
 
-	node = &again{rows: [][]types.Value{{types.Int64Value(3)}, {types.Int64Value(1)}}, query: &bind.Subquery{Index: 0}}
-	r = newRunOf(t, &plan.Sort{Input: node, Keys: []bind.SortKey{{Value: slot(0)}}})
+	node = &again{rows: [][]types.Value{{types.Int64Value(3)}, {types.Int64Value(1)}}, query: bind.SubqueryRef{Index: 0}}
+	r = newRunOf(t, &plan.Sort{Input: node, Keys: []plan.OrderKey{{Expr: slot(0), DirectSlot: opt.Some(0)}}})
 	got = nil
-	err = r.Run(&bind.Subquery{Index: 0}, nil, &bind.Env{Work: r.acct, Queries: r}, func(row []types.Value, _ int) (bool, error) {
+	err = r.Run(bind.SubqueryRef{Index: 0}, nil, &bind.Env{Work: r.acct, Queries: r}, func(row []types.Value, _ int) (bool, error) {
 		got = append(got, text(row))
 		return true, nil
 	})

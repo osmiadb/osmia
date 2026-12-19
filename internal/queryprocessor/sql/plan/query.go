@@ -17,18 +17,18 @@ import (
 // whose ORDER BY reads the rows of its result evaluates the items first, in
 // part, then joins the parts of a UNION, and sorts the rows of the result,
 // in sortedResult.
-func query(q *bind.Query) Node {
+func (b *builder) query(q *bind.Query) Node {
 	if q.OrderByResult {
-		return sortedResult(union(part(q), q), q)
+		return sortedResult(b.union(b.part(q), q), q)
 	}
-	return sortedSource(grouped(from(q), q), q)
+	return b.sortedSource(grouped(from(q), q), q)
 }
 
 // part returns the node of the rows of the result of the SELECT part q,
 // before the clauses of its query after the parts: the values of the items
 // for each row that they read, after DISTINCT.
-func part(q *bind.Query) Node {
-	return distinct(&Project{Input: grouped(from(q), q), Items: q.Items}, q)
+func (b *builder) part(q *bind.Query) Node {
+	return distinct(b.newProject(grouped(from(q), q), q.Items), q)
 }
 
 // sortedResult returns the node of the rows of the result of q, from the
@@ -37,7 +37,7 @@ func part(q *bind.Query) Node {
 func sortedResult(rows Node, q *bind.Query) Node {
 	n := rows
 	if len(q.Order) > 0 {
-		n = &Sort{Input: n, Keys: q.Order}
+		n = &Sort{Input: n, Keys: orderKeysOf(q.Order)}
 	}
 	return limited(n, q)
 }
@@ -50,11 +50,11 @@ func sortedResult(rows Node, q *bind.Query) Node {
 // that is an item of ORDER BY too takes the value by which the sort placed
 // the row, so that it is evaluated once for the row: an item such as
 // uuidv7() gives another value at each evaluation.
-func sortedSource(rows Node, q *bind.Query) Node {
+func (b *builder) sortedSource(rows Node, q *bind.Query) Node {
 	items := q.Items
 	n := rows
 	if len(q.Order) > 0 && !inKeyOrder(q.Order, rows) {
-		sort := &Sort{Input: n, Keys: q.Order}
+		sort := &Sort{Input: n, Keys: orderKeysOf(q.Order)}
 		items = make([]*bind.Expr, len(q.Items))
 		width := rows.Width()
 		for j, x := range q.Items {
@@ -68,7 +68,7 @@ func sortedSource(rows Node, q *bind.Query) Node {
 		}
 		n = sort
 	}
-	return &Project{Input: limited(n, q), Items: items}
+	return b.newProject(limited(n, q), items)
 }
 
 // limited returns the node of the rows of n that LIMIT of q takes. It is n
@@ -77,7 +77,7 @@ func limited(n Node, q *bind.Query) Node {
 	if q.Limit == nil {
 		return n
 	}
-	return &Limit{Input: n, Limit: q.Limit}
+	return &Limit{Input: n, Limit: q.Limit.AsOptEval()}
 }
 
 // KeyOrder describes how a Scan's native KV key order relates to ORDER BY.
@@ -102,9 +102,10 @@ type PagePlan struct {
 	Stream      *StreamPage
 	DeadLetters *DeadLetterPage
 	Unsettled   *UnsettledPage
-	Where       *bind.Expr
-	Order       []bind.SortKey
-	Items       []*bind.Expr
+	Where       opt.Val[bind.EvalExpr]
+	Order       []OrderKey
+	Items       []bind.EvalExpr
+	Correlated  []opt.Val[CorrelatedBatchSpec]
 	StoredItem  []int
 	KeyOrder    KeyOrder
 	OneCol      []bool
@@ -125,11 +126,11 @@ func (p *PagePlan) order() PageOrder {
 // and the Sort of its ORDER BY, are below it, and no node above it drops a
 // row. So a batch reads the targets of links and runs subqueries for the
 // rows of the result alone.
-func selectRoot(q *bind.Query, paginated bool) (Node, *PagePlan) {
+func (b *builder) selectRoot(q *bind.Query, paginated bool) (Node, *PagePlan) {
 	if paginated {
-		return pagedRoot(q)
+		return b.pagedRoot(q)
 	}
-	root := columnar(query(q), q)
+	root := columnar(b.query(q), q, b)
 	if proj, ok := root.(*Project); ok {
 		proj.Batch = true
 	}
@@ -141,7 +142,7 @@ func selectRoot(q *bind.Query, paginated bool) (Node, *PagePlan) {
 // own order, so one branch can read in the order of a key while another
 // sorts every row.
 type SwitchPlan struct {
-	Of       *bind.OrderSwitch
+	Of       bind.SwitchSelector
 	Branches []SwitchBranchPlan
 }
 
@@ -156,25 +157,25 @@ type SwitchBranchPlan struct {
 
 // switchSelect builds the plan of a SELECT with ORDER BY SWITCH: the plan of
 // the query with the order of each branch.
-func switchSelect(s *bind.Select) *Select {
-	sw := &SwitchPlan{Of: s.Switch, Branches: make([]SwitchBranchPlan, len(s.Switch.Branches))}
+func (b *builder) switchSelect(s *bind.Select) *Select {
+	sw := &SwitchPlan{Of: s.Switch.SwitchSelector, Branches: make([]SwitchBranchPlan, len(s.Switch.Branches))}
 	for i, br := range s.Switch.Branches {
 		q := s.Query
 		q.Order, q.Switch = br.Order, nil
-		root, page := selectRoot(&q, s.Paginated)
+		root, page := b.selectRoot(&q, s.Paginated)
 		sw.Branches[i] = SwitchBranchPlan{Label: br.Label, Root: root, Page: page}
 	}
-	return &Select{Subplans: nested(s.Nested), Columns: s.Columns, Switch: sw, ExcludingFenced: s.ExcludingFenced}
+	return &Select{Subplans: b.nested(s.Nested), Columns: s.Columns, Switch: sw, ExcludingFenced: s.ExcludingFenced}
 }
 
 // pagedRoot returns the node of the rows of the paginated top-level query q
 // of a SELECT, and the plan of its page.
-func pagedRoot(q *bind.Query) (Node, *PagePlan) {
+func (b *builder) pagedRoot(q *bind.Query) (Node, *PagePlan) {
 	rows := fromOpts(q, true)
 	var where *bind.Expr
 	scanNode := rows
 	if f, ok := rows.(*Filter); ok {
-		where = f.Cond
+		where = q.Where
 		scanNode = f.Input
 	}
 	stored := make([]int, len(q.Items))
@@ -188,9 +189,9 @@ func pagedRoot(q *bind.Query) (Node, *PagePlan) {
 		}
 	}
 	page := &PagePlan{
-		Where:      where,
-		Order:      q.Order,
-		Items:      q.Items,
+		Where:      where.AsOptEval(),
+		Order:      orderKeysOf(q.Order),
+		Items:      bind.AsEvalSlice(q.Items),
 		StoredItem: stored,
 	}
 	switch n := scanNode.(type) {
@@ -208,7 +209,7 @@ func pagedRoot(q *bind.Query) (Node, *PagePlan) {
 		page.KeyOrder = keyOrderMatch(q.Order, rows, true)
 		_, page.OneCol = page.Scan.keyOrder()
 	}
-	return &Project{Input: rows, Items: q.Items}, page
+	return b.newProject(rows, q.Items), page
 }
 
 // inKeyOrder reports whether the scan under the node rows gives its rows in
@@ -345,8 +346,7 @@ func (n *Materialize) Width() int { return n.Input.Width() }
 // whose keys can tie takes the columns of the primary key as its last keys,
 // in ascending order, so that its order has no ties whatever order the scan
 // gives the rows in. They are not keys of ORDER BY: no item reads them.
-func columnar(root Node, q *bind.Query) Node {
-	groupUses(root)
+func columnar(root Node, q *bind.Query, b *builder) Node {
 	proj, ok := root.(*Project)
 	if !ok {
 		return root
@@ -366,41 +366,251 @@ func columnar(root Node, q *bind.Query) Node {
 	}
 	var where *bind.Expr
 	if f, ok := n.(*Filter); ok {
-		where, n = f.Cond, f.Input
+		where, n = q.Where, f.Input
 	}
 	s, ok := n.(*Scan)
 	if !ok {
 		return root
 	}
-	if lim != nil && !uniqueOrder(s, srt.Keys) {
-		srt.Keys = slices.Concat(srt.Keys, primaryKeyOrder(s, srt.Keys))
+	rawSort := q.Order
+	if lim != nil && !uniqueOrder(s, rawSort) {
+		pkKeys := primaryKeyOrder(s, rawSort)
+		rawSort = slices.Concat(rawSort, pkKeys)
+		srt.Keys = slices.Concat(srt.Keys, orderKeysOf(pkKeys))
 	}
 	s.Unordered = true
 	var keys []*bind.Expr
 	if srt != nil {
-		for _, k := range srt.Keys {
+		for _, k := range rawSort {
 			keys = append(keys, k.Value)
 		}
 	}
-	uses := slices.Concat(proj.Items, keys)
+	rawItems := b.rawItems[proj]
+	uses := slices.Concat(rawItems, keys)
 	if where != nil {
 		uses = append(uses, where)
 	}
-	if _, ok := readColumns(s, uses, nil); ok {
-		s.Uses = usesOf(uses)
+	if deps, ok := readDeps(s, usesOf(uses)); ok && len(deps.opaque) == 0 {
+		s.uses = opt.Some(deps)
 	}
 	if lim == nil && where == nil {
 		return root
 	}
 	early := append(keys, where)
-	late := lateColumns(s, proj.Items, early)
+	late, earlyDeps := lateColumns(s, rawItems, early)
 	if len(late) == 0 {
 		return root
 	}
-	s.Late, s.Early = late, early
+	s.Late, s.early = late, earlyDeps
 	m := &Materialize{Input: proj.Input, Scan: s, Late: late}
 	proj.Input = m
 	return root
+}
+
+// attachCorrelated computes CorrelatedBatchSpec for every batched Project node
+// in p using the Build-local builder state b.
+func attachCorrelated(p Plan, b *builder) {
+	var subqueries []Node
+	if sp, ok := p.(interface{ subplans() *Subplans }); ok {
+		subqueries = sp.subplans().Subqueries
+	}
+	subMeta := b.subMeta
+	var roots []Node
+	switch p := p.(type) {
+	case *Select:
+		for _, r := range p.Runs() {
+			if r.Page == nil {
+				roots = append(roots, r.Root)
+				continue
+			}
+			if proj, ok := r.Root.(*Project); ok {
+				r.Page.Correlated = buildCorrelated(b.rawItems[proj], subqueries, subMeta)
+			}
+		}
+	case *Insert:
+		if p.Source != nil {
+			roots = append(roots, p.Source)
+		}
+	case *Emit:
+		if p.Source != nil {
+			roots = append(roots, p.Source)
+		}
+	case *InsertDeadLetters:
+		if p.Source != nil {
+			roots = append(roots, p.Source)
+		}
+	}
+	roots = append(roots, subqueries...)
+	seen := map[Node]bool{}
+	var visit func(n Node)
+	visit = func(n Node) {
+		if n == nil || seen[n] {
+			return
+		}
+		seen[n] = true
+		if proj, ok := n.(*Project); ok {
+			if proj.Batch {
+				if rawItems := b.rawItems[proj]; len(rawItems) > 0 {
+					proj.Correlated = buildCorrelated(rawItems, subqueries, subMeta)
+				}
+			}
+		}
+		for _, in := range n.Inputs() {
+			visit(in)
+		}
+	}
+	for _, r := range roots {
+		visit(r)
+	}
+}
+
+func buildCorrelated(items []*bind.Expr, subqueries []Node, subMeta []bind.SubqueryMeta) []opt.Val[CorrelatedBatchSpec] {
+	var cor []opt.Val[CorrelatedBatchSpec]
+	for j, x := range items {
+		spec, ok := correlatedBatchSpec(x, subqueries, subMeta)
+		if !ok {
+			continue
+		}
+		if cor == nil {
+			cor = make([]opt.Val[CorrelatedBatchSpec], len(items))
+		}
+		cor[j] = opt.Some(spec)
+	}
+	return cor
+}
+
+func correlatedBatchSpec(x *bind.Expr, subqueries []Node, subMeta []bind.SubqueryMeta) (CorrelatedBatchSpec, bool) {
+	if x == nil || x.Volatile {
+		return CorrelatedBatchSpec{}, false
+	}
+	type res struct {
+		q          *bind.BoundSubquery
+		allowDedup bool
+		ok         bool
+	}
+	r := bind.MatchExprForm(x.Form(), bind.ExprFormCases[res]{
+		Subquery:     func(f bind.SubqueryForm) res { return res{q: f.Query, allowDedup: true, ok: true} },
+		InQuery:      func(f bind.InQueryForm) res { return res{q: f.Query, ok: true} },
+		TupleInQuery: func(f bind.TupleInQueryForm) res { return res{q: f.Query, ok: true} },
+		Exists:       func(bind.ExistsForm) res { return res{} },
+		Other:        func(bind.OtherForm) res { return res{} },
+		Compare:      func(bind.CompareForm) res { return res{} },
+		And:          func(bind.AndForm) res { return res{} },
+		Or:           func(bind.OrForm) res { return res{} },
+		Not:          func(bind.NotForm) res { return res{} },
+		Between:      func(bind.BetweenForm) res { return res{} },
+		In:           func(bind.InForm) res { return res{} },
+		IsNull:       func(bind.IsNullForm) res { return res{} },
+		Negated:      func(bind.NegatedForm) res { return res{} },
+		Has:          func(bind.HasForm) res { return res{} },
+		Optional:     func(bind.OptionalForm) res { return res{} },
+		TupleIn:      func(bind.TupleInForm) res { return res{} },
+		Const:        func(bind.ConstLeaf) res { return res{} },
+		Param:        func(bind.ParamLeaf) res { return res{} },
+	})
+	if !r.ok || r.q.Fixed() {
+		return CorrelatedBatchSpec{}, false
+	}
+	idx := r.q.Meta.Index
+	var seek []int
+	if idx < len(subqueries) {
+		seek = outerCorrelationSlots(firstPlanScan(subqueries[idx]))
+	}
+	meta := r.q.Meta
+	if idx < len(subMeta) {
+		meta = subMeta[idx]
+	}
+	return CorrelatedBatchSpec{
+		SubqueryIndex: idx,
+		SeekSlots:     seek,
+		DedupSlots:    meta.Slots,
+		CanDedup:      r.allowDedup && !meta.Volatile && !meta.Opaque,
+	}, true
+}
+
+func firstPlanScan(n Node) *Scan {
+	if n == nil {
+		return nil
+	}
+	if s, ok := n.(*Scan); ok {
+		return s
+	}
+	for _, in := range n.Inputs() {
+		if s := firstPlanScan(in); s != nil {
+			return s
+		}
+	}
+	return nil
+}
+
+func outerCorrelationSlots(s *Scan) []int {
+	if s == nil {
+		return nil
+	}
+	var slots []int
+	addSlot := func(o opt.Val[int]) {
+		if slot, ok := o.Get(); ok && !slices.Contains(slots, slot) {
+			slots = append(slots, slot)
+		}
+	}
+	addRange := func(r Range) {
+		for _, col := range r.Columns {
+			for _, eq := range col.Equal {
+				if !eq.IsNull && len(eq.Values) == 1 {
+					addSlot(eq.outerSlot)
+				}
+			}
+		}
+	}
+	addRange(s.Range)
+	if s.Bitmap != nil && s.Bitmap.Where != nil {
+		var walk func(e BitmapPredicate)
+		walk = func(e BitmapPredicate) {
+			if e == nil {
+				return
+			}
+			MatchBitmapPredicate(e, BitmapPredicateCases[struct{}]{
+				And: func(p *AndPred) struct{} {
+					for _, ch := range p.Children {
+						walk(ch)
+					}
+					return struct{}{}
+				},
+				Eq: func(p *EqPred) struct{} {
+					addSlot(p.outerSlot)
+					return struct{}{}
+				},
+				PK: func(p *PKPred) struct{} {
+					addRange(p.KeyRange)
+					return struct{}{}
+				},
+				Unique: func(p *UniquePred) struct{} {
+					addRange(p.KeyRange)
+					return struct{}{}
+				},
+				Or:  func(*OrPred) struct{} { return struct{}{} },
+				Not: func(*NotPred) struct{} { return struct{}{} },
+				Optional: func(p *OptionalPred) struct{} {
+					walk(p.Pred)
+					return struct{}{}
+				},
+				In:           func(*InPred) struct{} { return struct{}{} },
+				InQuery:      func(*InQueryPred) struct{} { return struct{}{} },
+				InArray:      func(*InArrayPred) struct{} { return struct{}{} },
+				Range:        func(*RangePred) struct{} { return struct{}{} },
+				IsNull:       func(*IsNullPred) struct{} { return struct{}{} },
+				Has:          func(*HasPred) struct{} { return struct{}{} },
+				HasAny:       func(*HasAnyPred) struct{} { return struct{}{} },
+				HasAll:       func(*HasAllPred) struct{} { return struct{}{} },
+				Link:         func(*LinkPred) struct{} { return struct{}{} },
+				NotDistinct:  func(*NotDistinctPred) struct{} { return struct{}{} },
+				TupleInQuery: func(*TupleInQueryPred) struct{} { return struct{}{} },
+				SemiJoin:     func(*SemiJoinPred) struct{} { return struct{}{} },
+			})
+		}
+		walk(s.Bitmap.Where)
+	}
+	return slots
 }
 
 // primaryKeyOrder returns the keys of the columns of the primary key of the
@@ -454,101 +664,77 @@ func uniqueOrder(s *Scan, keys []bind.SortKey) bool {
 	return covers(def.PrimaryKey.Columns) || slices.ContainsFunc(def.Uniques, func(u catalog.Unique) bool { return covers(u.Columns) })
 }
 
-// Use is an expression that a node above a scan evaluates on its rows: in
-// each run when Optional is absent, and otherwise in a run that does not omit
+// use is an expression that a node above a scan evaluates on its rows: in
+// each run when optional is absent, and otherwise in a run that does not omit
 // that OPTIONAL item, such as the argument of an aggregate of the item.
-type Use struct {
-	X        *bind.Expr
-	Optional opt.Val[bind.OptionalID]
+type use struct {
+	x        *bind.Expr
+	optional opt.Val[bind.OptionalID]
 }
 
-// usesOf returns the Uses of the expressions xs, which each run evaluates.
-func usesOf(xs []*bind.Expr) []Use {
-	uses := make([]Use, len(xs))
-	for i, x := range xs {
-		uses[i] = Use{X: x}
+// gatedColumn records a column position read only when none of the OPTIONAL
+// items in gates are omitted.
+type gatedColumn struct {
+	pos   int
+	gates []bind.OptionalID
+}
+
+// columnDeps holds the precomputed column-slot dependencies of expressions on
+// a scan: base marks columns read unconditionally, gated marks columns read
+// under enclosing OPTIONAL items, and opaque holds gate sets of OPTIONAL
+// subexpressions whose column reads cannot be determined statically.
+type columnDeps struct {
+	width  int
+	base   []bool
+	gated  []gatedColumn
+	opaque [][]bind.OptionalID
+}
+
+func (d *columnDeps) add(pos int, gates []bind.OptionalID) {
+	if len(gates) == 0 {
+		d.base[pos] = true
+		return
 	}
-	return uses
-}
-
-// groupUses sets the Uses of the scan of the input of each Group under n,
-// a scan or a Filter of a scan: the keys, the arguments and the FILTER of
-// the aggregates, and the condition of the Filter. A Group with Fill keeps
-// no Uses.
-func groupUses(n Node) {
-	if g, ok := n.(*Group); ok && g.Fill == nil {
-		in := g.Input
-		uses := []Use{}
-		if f, ok := in.(*Filter); ok {
-			uses, in = append(uses, Use{X: f.Cond}), f.Input
-		}
-		if s, ok := in.(*Scan); ok {
-			for _, k := range g.Keys {
-				uses = append(uses, Use{X: k})
-			}
-			for _, a := range g.Aggregates {
-				for _, x := range []*bind.Expr{a.Arg, a.Filter} {
-					if x != nil {
-						uses = append(uses, Use{X: x, Optional: a.Optional})
-					}
-				}
-			}
-			if _, ok := readColumns(s, exprsOf(uses, nil), nil); ok {
-				s.Uses = uses
-			}
+	if d.base[pos] {
+		return
+	}
+	for _, g := range d.gated {
+		if g.pos == pos && slices.Equal(g.gates, gates) {
+			return
 		}
 	}
-	for _, in := range n.Inputs() {
-		groupUses(in)
-	}
+	d.gated = append(d.gated, gatedColumn{pos: pos, gates: slices.Clone(gates)})
 }
 
-// exprsOf returns the expressions of uses that a run evaluates: not those
-// of the OPTIONAL items for which omitted holds. omitted can be nil.
-func exprsOf(uses []Use, omitted func(item bind.OptionalID) bool) []*bind.Expr {
-	xs := make([]*bind.Expr, 0, len(uses))
-	for _, u := range uses {
-		if id, ok := u.Optional.Get(); ok && omitted != nil && omitted(id) {
-			continue
-		}
-		xs = append(xs, u.X)
+func (d *columnDeps) addOpaque(gates []bind.OptionalID) bool {
+	if len(gates) == 0 {
+		return false
 	}
-	return xs
+	d.opaque = append(d.opaque, slices.Clone(gates))
+	return true
 }
 
-// Needed returns the positions of the columns of the table that the
-// expressions of Uses read in a run in env, in their order: not in the
-// OPTIONAL items that the run omits. ok is false when the scan has no Uses.
-func (s *Scan) Needed(env *bind.Env) (pos []int, ok bool) {
-	if s.Uses == nil {
-		return nil, false
-	}
-	omitted := func(item bind.OptionalID) bool { return env.Omitted.Omitted(item) }
-	return readColumns(s, exprsOf(s.Uses, omitted), omitted)
+func allActive(gates []bind.OptionalID, omitted func(bind.OptionalID) bool) bool {
+	return !slices.ContainsFunc(gates, omitted)
 }
 
-// LateIn returns the positions of Late whose values a run in env leaves to
-// the Materialize: not those that the expressions of Early read in the
-// run, as an OPTIONAL item that the run does not omit can.
-func (s *Scan) LateIn(env *bind.Env) []int {
-	early, ok := readColumns(s, s.Early, func(item bind.OptionalID) bool { return env.Omitted.Omitted(item) })
-	if !ok {
-		return nil
-	}
-	return slices.DeleteFunc(slices.Clone(s.Late), func(pos int) bool { return slices.Contains(early, pos) })
-}
-
-// readColumns returns the positions of the columns of the table of s that
-// the expressions xs read, in their order, and false when it cannot tell
-// the columns that one of them reads. An OPTIONAL item for which omitted
-// holds reads no column.
-func readColumns(s *Scan, xs []*bind.Expr, omitted func(item bind.OptionalID) bool) ([]int, bool) {
-	width := len(s.Table.Def.Columns)
-	read := make([]bool, width)
-	for _, x := range xs {
-		if x != nil && !readSlots(x, width, read, omitted) {
+func (d columnDeps) positions(omitted func(bind.OptionalID) bool) ([]int, bool) {
+	for _, gates := range d.opaque {
+		if allActive(gates, omitted) {
 			return nil, false
 		}
+	}
+	var read []bool
+	for _, g := range d.gated {
+		if allActive(g.gates, omitted) {
+			if read == nil {
+				read = slices.Clone(d.base)
+			}
+			read[g.pos] = true
+		}
+	}
+	if read == nil {
+		read = d.base
 	}
 	pos := []int{}
 	for i, r := range read {
@@ -559,64 +745,141 @@ func readColumns(s *Scan, xs []*bind.Expr, omitted func(item bind.OptionalID) bo
 	return pos, true
 }
 
+func (d columnDeps) all() []bool {
+	if len(d.gated) == 0 {
+		return d.base
+	}
+	read := slices.Clone(d.base)
+	for _, g := range d.gated {
+		read[g.pos] = true
+	}
+	return read
+}
+
+// usesOf returns the uses of the expressions xs, which each run evaluates.
+func usesOf(xs []*bind.Expr) []use {
+	uses := make([]use, len(xs))
+	for i, x := range xs {
+		uses[i] = use{x: x}
+	}
+	return uses
+}
+
+// Needed returns the positions of the columns of the table that the
+// expressions of uses read in a run in env, in their order: not in the
+// OPTIONAL items that the run omits. ok is false when the scan has no uses.
+func (s *Scan) Needed(env *bind.Env) (pos []int, ok bool) {
+	deps, has := s.uses.Get()
+	if !has {
+		return nil, false
+	}
+	return deps.positions(func(item bind.OptionalID) bool { return env.Omitted.Omitted(item) })
+}
+
+// LateIn returns the positions of Late whose values a run in env leaves to
+// the Materialize: not those that the expressions of early read in the
+// run, as an OPTIONAL item that the run does not omit can.
+func (s *Scan) LateIn(env *bind.Env) []int {
+	deps, has := s.early.Get()
+	if !has {
+		return nil
+	}
+	early, ok := deps.positions(func(item bind.OptionalID) bool { return env.Omitted.Omitted(item) })
+	if !ok {
+		return nil
+	}
+	return slices.DeleteFunc(slices.Clone(s.Late), func(pos int) bool { return slices.Contains(early, pos) })
+}
+
+// readDeps precomputes the column-slot dependencies of uses on the table of s,
+// and returns false when an unconditional expression reads the row in a way
+// that cannot be determined statically.
+func readDeps(s *Scan, uses []use) (columnDeps, bool) {
+	width := len(s.Table.Def.Columns)
+	deps := columnDeps{width: width, base: make([]bool, width)}
+	for _, u := range uses {
+		if u.x == nil {
+			continue
+		}
+		var gates []bind.OptionalID
+		if id, ok := u.optional.Get(); ok {
+			gates = []bind.OptionalID{id}
+		}
+		if !readSlotDeps(u.x, gates, &deps) {
+			return columnDeps{}, false
+		}
+	}
+	deps.gated = slices.DeleteFunc(deps.gated, func(g gatedColumn) bool { return deps.base[g.pos] })
+	return deps, true
+}
+
 // lateColumns returns the positions of the columns of the table of s that
 // the expressions items read, and the expressions eager do not, other than
 // in their OPTIONAL items, whose values a columnar scan can leave out: the
-// columns of a type of variable size. A run leaves out those that eager
-// does not read in the run (Scan.LateIn). It returns nil when it cannot
-// tell the columns that an expression reads.
-func lateColumns(s *Scan, items, eager []*bind.Expr) []int {
-	width := len(s.Table.Def.Columns)
-	read := make([]bool, width)
-	for _, x := range items {
-		if !readSlots(x, width, read, nil) {
-			return nil
-		}
+// columns of a type of variable size, together with the precomputed
+// dependencies of eager. It returns nil and None when it cannot tell the
+// columns that an expression reads, or when no column is late.
+func lateColumns(s *Scan, items, eager []*bind.Expr) ([]int, opt.Val[columnDeps]) {
+	itemDeps, ok := readDeps(s, usesOf(items))
+	if !ok || len(itemDeps.opaque) > 0 {
+		return nil, opt.None[columnDeps]()
 	}
-	early := make([]bool, width)
-	for _, x := range eager {
-		if x != nil && !readSlots(x, width, early, func(bind.OptionalID) bool { return true }) {
-			return nil
-		}
+	earlyDeps, ok := readDeps(s, usesOf(eager))
+	if !ok {
+		return nil, opt.None[columnDeps]()
 	}
+	read := itemDeps.all()
 	var late []int
 	for pos, c := range s.Table.Def.Columns {
-		if read[pos] && !early[pos] && variableSize(c.Type) {
+		if read[pos] && !earlyDeps.base[pos] && variableSize(c.Type) {
 			late = append(late, pos)
 		}
 	}
-	return late
+	if len(late) == 0 {
+		return nil, opt.None[columnDeps]()
+	}
+	return late, opt.Some(earlyDeps)
 }
 
-// readSlots sets in read the positions of the columns of the row of width
-// columns that x reads, and returns false when x reads the row other than
-// through its operands: a subquery or a path. An OPTIONAL item for which
-// omitted holds reads no column.
-func readSlots(x *bind.Expr, width int, read []bool, omitted func(item bind.OptionalID) bool) bool {
-	if omitted != nil {
-		isOmitted := bind.MatchExprForm(x.Form(), bind.ExprFormCases[bool]{
-			Optional:     func(f bind.OptionalForm) bool { return omitted(f.Item) },
-			Other:        func(bind.OtherForm) bool { return false },
-			Compare:      func(bind.CompareForm) bool { return false },
-			And:          func(bind.AndForm) bool { return false },
-			Or:           func(bind.OrForm) bool { return false },
-			Not:          func(bind.NotForm) bool { return false },
-			Between:      func(bind.BetweenForm) bool { return false },
-			In:           func(bind.InForm) bool { return false },
-			IsNull:       func(bind.IsNullForm) bool { return false },
-			Negated:      func(bind.NegatedForm) bool { return false },
-			Has:          func(bind.HasForm) bool { return false },
-			TupleIn:      func(bind.TupleInForm) bool { return false },
-			InQuery:      func(bind.InQueryForm) bool { return false },
-			TupleInQuery: func(bind.TupleInQueryForm) bool { return false },
-			Exists:       func(bind.ExistsForm) bool { return false },
-			Subquery:     func(bind.SubqueryForm) bool { return false },
-			Const:        func(bind.ConstLeaf) bool { return false },
-			Param:        func(bind.ParamLeaf) bool { return false },
-		})
-		if isOmitted {
+// readSlotDeps records in deps the column positions of the row of deps.width
+// columns that x reads under the enclosing OPTIONAL items gates, and returns
+// false when an unconditional subexpression reads the row other than through
+// its operands: a subquery or a path.
+func readSlotDeps(x *bind.Expr, gates []bind.OptionalID, deps *columnDeps) bool {
+	type optRes struct {
+		item bind.OptionalID
+		cond *bind.Expr
+		ok   bool
+	}
+	optMatch := bind.MatchExprForm(x.Form(), bind.ExprFormCases[optRes]{
+		Optional:     func(f bind.OptionalForm) optRes { return optRes{item: f.Item, cond: f.Cond, ok: true} },
+		Other:        func(bind.OtherForm) optRes { return optRes{} },
+		Compare:      func(bind.CompareForm) optRes { return optRes{} },
+		And:          func(bind.AndForm) optRes { return optRes{} },
+		Or:           func(bind.OrForm) optRes { return optRes{} },
+		Not:          func(bind.NotForm) optRes { return optRes{} },
+		Between:      func(bind.BetweenForm) optRes { return optRes{} },
+		In:           func(bind.InForm) optRes { return optRes{} },
+		IsNull:       func(bind.IsNullForm) optRes { return optRes{} },
+		Negated:      func(bind.NegatedForm) optRes { return optRes{} },
+		Has:          func(bind.HasForm) optRes { return optRes{} },
+		TupleIn:      func(bind.TupleInForm) optRes { return optRes{} },
+		InQuery:      func(bind.InQueryForm) optRes { return optRes{} },
+		TupleInQuery: func(bind.TupleInQueryForm) optRes { return optRes{} },
+		Exists:       func(bind.ExistsForm) optRes { return optRes{} },
+		Subquery:     func(bind.SubqueryForm) optRes { return optRes{} },
+		Const:        func(bind.ConstLeaf) optRes { return optRes{} },
+		Param:        func(bind.ParamLeaf) optRes { return optRes{} },
+	})
+	if optMatch.ok {
+		if optMatch.cond == nil {
 			return true
 		}
+		nextGates := gates
+		if !slices.Contains(gates, optMatch.item) {
+			nextGates = append(slices.Clip(gates), optMatch.item)
+		}
+		return readSlotDeps(optMatch.cond, nextGates, deps)
 	}
 	if o, ok := x.Origin.Get(); ok {
 		type res struct {
@@ -630,26 +893,26 @@ func readSlots(x *bind.Expr, width int, read []bool, omitted func(item bind.Opti
 			Link:  func(bind.LinkColumn) res { return res{isLink: true} },
 		})
 		if r.local {
-			if r.slot < width {
-				read[r.slot] = true
+			if r.slot < deps.width {
+				deps.add(r.slot, gates)
 			}
 			return true
 		}
 		if r.isLink {
-			return false
+			return deps.addOpaque(gates)
 		}
 	}
 	switch {
 	case x.Queries:
-		return false
+		return deps.addOpaque(gates)
 	case x.Deps.Items == 0:
 		return true
 	}
 	ops := x.Operands()
 	if len(ops) == 0 {
-		return false
+		return deps.addOpaque(gates)
 	}
-	return !slices.ContainsFunc(ops, func(op *bind.Expr) bool { return !readSlots(op, width, read, omitted) })
+	return !slices.ContainsFunc(ops, func(op *bind.Expr) bool { return !readSlotDeps(op, gates, deps) })
 }
 
 // variableSize reports whether the values of the type t can be too large

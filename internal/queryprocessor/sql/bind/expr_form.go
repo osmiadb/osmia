@@ -214,14 +214,14 @@ type TupleInForm struct {
 // InQueryForm is X IN (Query), without NOT.
 type InQueryForm struct {
 	X     *Expr
-	Query *Subquery
+	Query *BoundSubquery
 	Semi  opt.Val[SemiJoin]
 }
 
 // TupleInQueryForm is (Left...) IN (Query), without NOT.
 type TupleInQueryForm struct {
 	Left  []*Expr
-	Query *Subquery
+	Query *BoundSubquery
 	Semi  opt.Val[SemiJoin]
 }
 
@@ -232,7 +232,7 @@ type ExistsForm struct {
 
 // SubqueryForm is a scalar subquery or ARRAY(<query>).
 type SubqueryForm struct {
-	Query *Subquery
+	Query *BoundSubquery
 }
 
 // ConstLeaf is a constant expression whose value is fixed by the statement text.

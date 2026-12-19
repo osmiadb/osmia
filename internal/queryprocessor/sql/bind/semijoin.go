@@ -48,6 +48,35 @@ import (
 // the top-level AND, so IN and EXISTS record their semi-join constructor in
 // bindAccumulator.semiMakers, and b.semiTerms runs it for the top-level terms.
 
+// SemiJoinRef identifies a SemiJoin for QueryRunner and sql/exec without
+// exposing *Expr or *Query.
+type SemiJoinRef struct {
+	ID       SemiJoinID
+	In       EvalExpr
+	Pull     SubqueryRef
+	Probe    SubqueryRef
+	KeyFrame bool
+	OneCol   bool
+}
+
+// ProbeFrame returns the row of the level around Probe for the key key of the
+// row row of the level of s.
+func (s SemiJoinRef) ProbeFrame(key, row []types.Value) []types.Value {
+	if s.KeyFrame {
+		return key
+	}
+	return row
+}
+
+// RowKey returns the key of a row r of Pull as a value: the value of its
+// column, or the tuple of its values.
+func (s SemiJoinRef) RowKey(r []types.Value) types.Value {
+	if s.OneCol {
+		return r[0]
+	}
+	return tupleValue(slices.Clone(r))
+}
+
 // SemiJoin is a semi-join of an InQueryForm, TupleInQueryForm, or ExistsForm.
 type SemiJoin struct {
 	// ID uniquely identifies this SemiJoin within its bound statement.
@@ -63,14 +92,26 @@ type SemiJoin struct {
 	In *Expr
 	// Pull is a Fixed subquery that gives a row of the inner key of each
 	// inner row, its columns in the order of Outer.
-	Pull *Subquery
+	Pull *BoundSubquery
 	// Probe is the subquery that gives the inner rows of one key. It runs
 	// with ProbeFrame as the row of the level around it.
-	Probe *Subquery
+	Probe *BoundSubquery
 	// keyFrame is true when Probe reads the values of the key as the row of
 	// the level around it, and false when it reads the row of the level of
 	// the semi-join.
 	keyFrame bool
+}
+
+// Ref returns the runtime-safe SemiJoinRef of s.
+func (s SemiJoin) Ref() SemiJoinRef {
+	return SemiJoinRef{
+		ID:       s.ID,
+		In:       s.In.AsEval(),
+		Pull:     s.Pull.Ref(),
+		Probe:    s.Probe.Ref(),
+		KeyFrame: s.keyFrame,
+		OneCol:   len(s.Pull.Query.Columns) == 1,
+	}
 }
 
 func (b binder) nextSemiID() SemiJoinID {
@@ -280,12 +321,12 @@ func residual(x *Expr) *Expr { return newExpr(x.typ, x.eval, x) }
 // addSubquery adds a subquery of the query query to the subqueries of the
 // statement, at the places of q, which reads what deps says outside
 // itself.
-func (b binder) addSubquery(q *Subquery, query *Query, deps Deps) *Subquery {
-	sq := &Subquery{Index: len(b.subqueries), Query: query, Deps: deps}
+func (b binder) addSubquery(q *BoundSubquery, query *Query, deps Deps) *BoundSubquery {
+	sq := &BoundSubquery{Meta: SubqueryMeta{Index: len(b.subqueries), Deps: deps}, Query: query}
 	b.subqueries = append(b.subqueries, sq)
 	if gs := b.subqueryGates[q]; len(gs) > 0 {
 		if b.subqueryGates == nil {
-			b.subqueryGates = map[*Subquery][]gate{}
+			b.subqueryGates = map[*BoundSubquery][]gate{}
 		}
 		b.subqueryGates[sq] = slices.Clone(gs)
 	}
@@ -294,7 +335,7 @@ func (b binder) addSubquery(q *Subquery, query *Query, deps Deps) *Subquery {
 
 // semiIn returns the semi-join of the positive IN of the expressions xs and
 // the subquery q, or None when it is none.
-func (b binder) semiIn(xs []*Expr, q *Subquery, sc *scope) opt.Val[SemiJoin] {
+func (b binder) semiIn(xs []*Expr, q *BoundSubquery, sc *scope) opt.Val[SemiJoin] {
 	if b.cross || !q.Fixed() || !scanned(xs, sc) {
 		return opt.None[SemiJoin]()
 	}
@@ -332,8 +373,8 @@ func (b binder) semiIn(xs []*Expr, q *Subquery, sc *scope) opt.Val[SemiJoin] {
 
 // semiExists returns the semi-join of EXISTS with the subquery q in the
 // scope sc, or None when it is none.
-func (b binder) semiExists(q *Subquery, sc *scope) opt.Val[SemiJoin] {
-	if b.cross || q.Fixed() || q.Volatile || q.Opaque {
+func (b binder) semiExists(q *BoundSubquery, sc *scope) opt.Val[SemiJoin] {
+	if b.cross || q.Fixed() || q.Meta.Volatile || q.Meta.Opaque {
 		return opt.None[SemiJoin]()
 	}
 	t, ok := semiInner(q.Query)
@@ -527,7 +568,7 @@ func (x *Expr) lazySemi(env *Env) (bool, error) {
 	if !ok {
 		return false, nil
 	}
-	mode, err := env.Queries.SemiMode(sj, env)
+	mode, err := env.Queries.SemiMode(sj.ID, env)
 	return mode == SemiLazy, err
 }
 
@@ -605,7 +646,7 @@ func (s SemiJoin) eval(row []types.Value, env *Env) (types.Value, error) {
 	if err != nil || null {
 		return types.BoolValue(false), err
 	}
-	mode, err := env.Queries.SemiMode(s, env)
+	mode, err := env.Queries.SemiMode(s.ID, env)
 	if err != nil {
 		return types.Value{}, err
 	}
@@ -613,7 +654,7 @@ func (s SemiJoin) eval(row []types.Value, env *Env) (types.Value, error) {
 	if mode == SemiPullback {
 		found, err = s.pulled(key, env)
 	} else {
-		found, err = env.Queries.ProbeSemi(s, key, row, env)
+		found, err = env.Queries.ProbeSemi(s.Ref(), key, row, env)
 	}
 	return types.BoolValue(found), err
 }

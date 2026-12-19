@@ -19,7 +19,7 @@ const maxChecks = 64
 // the table, and no parameter.
 type Check struct {
 	Name      string
-	Condition *Expr
+	Condition EvalExpr
 }
 
 // Holds returns whether the row row of the table, with the values of its
@@ -118,7 +118,7 @@ func (b binder) rowChecks(w writeRow) ([]Check, error) {
 		if err != nil {
 			return nil, fmt.Errorf("bind the condition of the CHECK constraint %q of the object %d: %s", c.Name, w.def.objectID(), err.Error())
 		}
-		checks[i] = Check{Name: c.Name, Condition: x}
+		checks[i] = Check{Name: c.Name, Condition: x.AsEval()}
 	}
 	return checks, nil
 }

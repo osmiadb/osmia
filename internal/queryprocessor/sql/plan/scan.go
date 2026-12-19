@@ -3,6 +3,7 @@ package plan
 import (
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -97,16 +98,18 @@ type Scan struct {
 	Unordered bool
 	// Late holds the positions of the columns that a Materialize above the
 	// scan reads for the rows that it keeps, and that the scan can leave out
-	// when the projection does not hold their values, and Early the
-	// expressions below the Materialize that read the rows: a run leaves
-	// out a column of Late that they do not read in the run (LateIn).
+	// when the projection does not hold their values, and early the
+	// precomputed column dependencies of the expressions below the
+	// Materialize: a run leaves out a column of Late that they do not read
+	// in the run (LateIn).
 	Late  []int
-	Early []*bind.Expr
-	// Uses holds the expressions of the nodes above the scan that read its
-	// rows, or is nil when the plan does not know them all. A columnar scan
-	// reads the columns that they read, other than in the OPTIONAL items
-	// that a run omits, and leaves the other columns out (query.go).
-	Uses []Use
+	early opt.Val[columnDeps]
+	// uses holds the precomputed column dependencies of the expressions of
+	// the nodes above the scan that read its rows, or None when the plan
+	// does not know them all. A columnar scan reads the columns that they
+	// read, other than in the OPTIONAL items that a run omits, and leaves
+	// the other columns out (query.go).
+	uses opt.Val[columnDeps]
 	// SizedColumns is true when a node above the scan holds its rows by
 	// the size of the row in the table, which a .cpart file does not
 	// store: a Project that evaluates its items in batches, with no Group
@@ -120,27 +123,33 @@ type Scan struct {
 	// Semis holds the semi-joins of the terms of the top-level AND of the
 	// WHERE of the scan, outside OPTIONAL, whose keys read the row of the
 	// scan: a run chooses how it reads their inner rows (semi.go).
-	Semis []bind.SemiJoin
+	Semis []bind.SemiJoinRef
 	// at is the place of the table in the FROM of its query.
 	at Place
+	// folded holds the sub-expressions of the first top-level AND term of
+	// WHERE that are constant within a tenant and read the table only via
+	// its tenant column.
+	folded map[bind.EvalExpr]bool
 }
 
 // Folded reports whether x has one value for each row of the tenant of
 // the scan, which names its tenant, and reads the table: through its
 // tenant column alone. A run evaluates it on the row of the tenant, as it
 // evaluates the bounds of the ranges of the scan (tenant_fold.go).
-func (s *Scan) Folded(x *bind.Expr) bool {
-	return !s.Table.EveryTenant() && !fixedExprs(s.at, x) && tenantConstant(x, &s.Table, s.at)
+func (s *Scan) Folded(x bind.EvalExpr) bool {
+	return s.folded[x]
 }
 
 // termBounds returns the TermBounds of a scan of t at at with the WHERE
 // where.
 func termBounds(t *bind.Table, at Place, where *bind.Expr) []*ArithBound {
+	all := terms(where)
 	var out []*ArithBound
-	for i, x := range terms(where) {
+	for i, x := range all {
 		if _, ab, ok := arithBound(x, t, at); ok {
+			ab.HasMoreTerms = i+1 < len(all)
 			if out == nil {
-				out = make([]*ArithBound, len(terms(where)))
+				out = make([]*ArithBound, len(all))
 			}
 			out[i] = ab
 		}
@@ -260,8 +269,16 @@ type Range struct {
 // IsNull is false. An empty Values slice with IsNull false is SQL IN (), which
 // matches no row (including NULL).
 type EqConstraint struct {
-	IsNull bool
-	Values []*bind.Expr
+	IsNull    bool
+	Values    []bind.EvalExpr
+	outerSlot opt.Val[int]
+}
+
+// QueryConstraint holds an IN (<query>) condition together with its optional
+// SemiJoinID.
+type QueryConstraint struct {
+	Expr bind.EvalExpr
+	Semi opt.Val[bind.SemiJoinID]
 }
 
 // Column holds the conditions on one column of a primary key or UNIQUE key
@@ -278,10 +295,10 @@ type Column struct {
 	// <column> IS NOT DISTINCT FROM <expr>, which is its one value, NULL
 	// included.
 	Equal        []EqConstraint
-	Queries      []*bind.Expr
-	Arrays       []*bind.Expr
-	Same         []*bind.Expr
-	Lower, Upper []scanplan.Bound[*bind.Expr]
+	Queries      []QueryConstraint
+	Arrays       []bind.EvalExpr
+	Same         []bind.EvalExpr
+	Lower, Upper []scanplan.Bound[bind.EvalExpr]
 	// Arith holds the comparisons of arithmetic that bound the column.
 	Arith []*ArithBound
 	// SingleEq is true when at least one top-level '=' comparison narrows this
@@ -295,14 +312,49 @@ type Column struct {
 	Tuple *TupleEq
 }
 
+func eqConstraintOf(x *bind.Expr) EqConstraint {
+	var outer opt.Val[int]
+	if slot, ok := x.OuterSlot(); ok {
+		outer = opt.Some(slot)
+	}
+	return EqConstraint{Values: []bind.EvalExpr{x.AsEval()}, outerSlot: outer}
+}
+
+func inConstraintOf(xs []*bind.Expr) EqConstraint {
+	var outer opt.Val[int]
+	if len(xs) == 1 {
+		if slot, ok := xs[0].OuterSlot(); ok {
+			outer = opt.Some(slot)
+		}
+	}
+	return EqConstraint{Values: bind.AsEvalSlice(xs), outerSlot: outer}
+}
+
+func queryConstraintOf(x *bind.Expr) QueryConstraint {
+	var semi opt.Val[bind.SemiJoinID]
+	if sj, ok := x.Semi().Get(); ok {
+		semi = opt.Some(sj.ID)
+	}
+	return QueryConstraint{Expr: x.AsEval(), Semi: semi}
+}
+
+func eqPredOf(key catalog.Key, pos int, val *bind.Expr) *EqPred {
+	var outer opt.Val[int]
+	if slot, ok := val.OuterSlot(); ok {
+		outer = opt.Some(slot)
+	}
+	return &EqPred{Key: key, Pos: pos, Value: val.AsEval(), outerSlot: outer}
+}
+
 // TupleEq is a condition (<columns>) IN (...) on columns of a key: the
 // tuples of its list, or the expression of bind.TupleInQueryForm
 // whose query gives them. Order holds, for each of its columns in the
 // order of the key, the place of the value of the column in a tuple.
 type TupleEq struct {
 	Order []int
-	List  [][]*bind.Expr
-	Query *bind.Expr
+	List  [][]bind.EvalExpr
+	Query opt.Val[bind.EvalExpr]
+	Semi  opt.Val[bind.SemiJoinID]
 }
 
 // keyOrder returns the columns of the table in whose order a non-bitmap scan s
@@ -449,6 +501,7 @@ func buildScan(t bind.Table, tableAt int, where *bind.Expr, order []bind.SortKey
 		scan.Fold = f
 	}
 	scan.at, scan.TermBounds, scan.Semis = at, termBounds(&scan.Table, at, where), semisOf(terms(where), at)
+	scan.folded = collectFolded(&scan.Table, at, where)
 	return scan
 }
 
@@ -456,7 +509,7 @@ func buildScan(t bind.Table, tableAt int, where *bind.Expr, order []bind.SortKey
 // terms of the top-level AND of WHERE that the scan settles once for its
 // tenant. They choose no index: for the rows of the tenant, each of them
 // holds for each row or for none.
-func chooseScan(t bind.Table, tableAt int, where *bind.Expr, settled []*bind.Expr, order []bind.SortKey, paginated bool, at Place) Scan {
+func chooseScan(t bind.Table, tableAt int, where *bind.Expr, settled []bind.EvalExpr, order []bind.SortKey, paginated bool, at Place) Scan {
 	scan := Scan{Table: t, At: tableAt}
 	if t.EveryTenant() {
 		return scan
@@ -482,7 +535,7 @@ func chooseScan(t bind.Table, tableAt int, where *bind.Expr, settled []*bind.Exp
 	bmCols := bitmapColumns(t.Def)
 	hasBM := catalog.HasBitmapIndexes(t.Def)
 	var bmWhere BitmapPredicate
-	rest := slices.DeleteFunc(slices.Clone(conds), func(x *bind.Expr) bool { return slices.Contains(settled, x) })
+	rest := slices.DeleteFunc(slices.Clone(conds), func(x *bind.Expr) bool { return slices.Contains(settled, x.AsEval()) })
 	plain, semis := splitSemis(rest, &t, at, bmCols, hasBM, pkKey)
 	if len(plain) == 1 {
 		bmWhere = extractBitmapExpr(plain[0], &t, at, bmCols, hasBM, pkKey, false)

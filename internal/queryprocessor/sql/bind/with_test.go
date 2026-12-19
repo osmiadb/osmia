@@ -49,8 +49,8 @@ func checkOnce(t *testing.T, sql string, b binder) {
 		t.Errorf("%s: the occurrences of the parameters %v hold an occurrence twice", sql, b.occurrences)
 	}
 	for i, q := range b.subqueries {
-		if q.Index != i || slices.Index(b.subqueries, q) != i {
-			t.Errorf("%s: the subquery at %d has the Index %d", sql, i, q.Index)
+		if q.Meta.Index != i || slices.Index(b.subqueries, q) != i {
+			t.Errorf("%s: the subquery at %d has the Index %d", sql, i, q.Meta.Index)
 		}
 	}
 }
@@ -171,8 +171,8 @@ func TestAQueryOfWithThatNoItemNamesReadsNothingOutsideItself(t *testing.T) {
 		}
 		checkOnce(t, q.sql, b)
 		sq := got.Statement.(*Select).Subqueries[0]
-		if !slices.Equal(sq.Slots, q.slots) || sq.Deps.None() != (q.slots == nil) {
-			t.Errorf("%s: the subquery reads the slots %v with the Deps %+v, want %v", q.sql, sq.Slots, sq.Deps, q.slots)
+		if !slices.Equal(sq.Meta.Slots, q.slots) || sq.Meta.Deps.None() != (q.slots == nil) {
+			t.Errorf("%s: the subquery reads the slots %v with the Deps %+v, want %v", q.sql, sq.Meta.Slots, sq.Meta.Deps, q.slots)
 		}
 	}
 	cat := modeTables(t)
@@ -206,7 +206,7 @@ func TestAQueryOfWithIsVolatileOnlyWhereAnItemNamesIt(t *testing.T) {
 		{"SELECT id FROM t WHERE test_exists((WITH w AS (SELECT test_volatile() AS v) SELECT 1 AS one FROM w))", true},
 	} {
 		sel := selectIn(t, q.sql, c)
-		if got := sel.Subqueries[0].Volatile; got != q.volatile {
+		if got := sel.Subqueries[0].Meta.Volatile; got != q.volatile {
 			t.Errorf("%s: the subquery is Volatile %t, want %t", q.sql, got, q.volatile)
 		}
 	}

@@ -1081,7 +1081,7 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 		},
 		In: func(f bind.InForm) BitmapPredicate {
 			if pos, ok := directColPos(f.X, t, at); ok && boundExprs(t, at, f.List...) {
-				return orUnique(extractInLeaf(pos, f.List, bmCols, hasBM, pkKey), t, pos, hasBM, Column{Equal: []EqConstraint{{Values: f.List}}})
+				return orUnique(extractInLeaf(pos, f.List, bmCols, hasBM, pkKey), t, pos, hasBM, Column{Equal: []EqConstraint{inConstraintOf(f.List)}})
 			}
 			if !fixedExprs(at, f.List...) {
 				return nil
@@ -1096,7 +1096,7 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 				return nil
 			}
 			if pos, ok := directColPos(f.X, t, at); ok {
-				return orUnique(extractInQueryLeaf(pos, x, bmCols, hasBM, pkKey), t, pos, hasBM, Column{Queries: []*bind.Expr{x}})
+				return orUnique(extractInQueryLeaf(pos, x, bmCols, hasBM, pkKey), t, pos, hasBM, Column{Queries: []QueryConstraint{queryConstraintOf(x)}})
 			}
 			if lc, ok := f.X.LinkColumn(); ok && lc.RelOffset == at.Offset {
 				return extractLinkInQuery(lc, x, t, bmCols, hasBM, pkKey, exact)
@@ -1127,7 +1127,7 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 						return nil
 					}
 					if pos, ok := directColPos(f.Value, t, at); ok {
-						return orUnique(extractInArrayLeaf(pos, f.Array, bmCols, hasBM, pkKey), t, pos, hasBM, Column{Arrays: []*bind.Expr{f.Array}})
+						return orUnique(extractInArrayLeaf(pos, f.Array, bmCols, hasBM, pkKey), t, pos, hasBM, Column{Arrays: []bind.EvalExpr{f.Array.AsEval()}})
 					}
 					if lc, ok := f.Value.LinkColumn(); ok && lc.RelOffset == at.Offset {
 						return extractLinkInArray(lc, f.Array, t, bmCols, hasBM, pkKey, exact)
@@ -1273,12 +1273,12 @@ func extractAnd(args []*bind.Expr, t *bind.Table, at Place, bmCols map[int]bitma
 func extractCompareLeaf(pos int, colOp syntax.BinaryOp, val *bind.Expr, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
 	if bm, ok := bmCols[pos]; ok && !bm.isArray {
 		if colOp == syntax.OpEq {
-			return &EqPred{Key: bm.key, Pos: pos, Value: val}
+			return eqPredOf(bm.key, pos, val)
 		}
 		if inclusive, lower := lowerOps[colOp]; lower {
-			return &RangePred{Key: bm.key, Pos: pos, Lower: []scanplan.Bound[*bind.Expr]{{Value: val, Inclusive: inclusive}}}
+			return &RangePred{Key: bm.key, Pos: pos, Lower: []scanplan.Bound[bind.EvalExpr]{{Value: val.AsEval(), Inclusive: inclusive}}}
 		}
-		return &RangePred{Key: bm.key, Pos: pos, Upper: []scanplan.Bound[*bind.Expr]{{Value: val, Inclusive: colOp == syntax.OpLe}}}
+		return &RangePred{Key: bm.key, Pos: pos, Upper: []scanplan.Bound[bind.EvalExpr]{{Value: val.AsEval(), Inclusive: colOp == syntax.OpLe}}}
 	}
 	if hasBM && len(pkKey.columns) > 0 && pos == pkKey.columns[0].pos {
 		return &PKPred{
@@ -1293,12 +1293,12 @@ func extractCompareLeaf(pos int, colOp syntax.BinaryOp, val *bind.Expr, bmCols m
 func compareColumn(colOp syntax.BinaryOp, val *bind.Expr) Column {
 	var col Column
 	if colOp == syntax.OpEq {
-		col.Equal = []EqConstraint{{Values: []*bind.Expr{val}}}
+		col.Equal = []EqConstraint{eqConstraintOf(val)}
 		col.SingleEq = true
 	} else if inclusive, lower := lowerOps[colOp]; lower {
-		col.Lower = []scanplan.Bound[*bind.Expr]{{Value: val, Inclusive: inclusive}}
+		col.Lower = []scanplan.Bound[bind.EvalExpr]{{Value: val.AsEval(), Inclusive: inclusive}}
 	} else {
-		col.Upper = []scanplan.Bound[*bind.Expr]{{Value: val, Inclusive: colOp == syntax.OpLe}}
+		col.Upper = []scanplan.Bound[bind.EvalExpr]{{Value: val.AsEval(), Inclusive: colOp == syntax.OpLe}}
 	}
 	return col
 }
@@ -1340,8 +1340,8 @@ func uniqueLeaf(t *bind.Table, pos int, hasBM bool, col Column) BitmapPredicate 
 // of the leaves of the two bounds, so that a NULL bound keeps FALSE AND
 // UNKNOWN = FALSE.
 func uniqueBetween(t *bind.Table, pos int, hasBM bool, lo, hi *bind.Expr, exact bool) BitmapPredicate {
-	lower := []scanplan.Bound[*bind.Expr]{{Value: lo, Inclusive: true}}
-	upper := []scanplan.Bound[*bind.Expr]{{Value: hi, Inclusive: true}}
+	lower := []scanplan.Bound[bind.EvalExpr]{{Value: lo.AsEval(), Inclusive: true}}
+	upper := []scanplan.Bound[bind.EvalExpr]{{Value: hi.AsEval(), Inclusive: true}}
 	if !exact {
 		return uniqueLeaf(t, pos, hasBM, Column{Lower: lower, Upper: upper})
 	}
@@ -1370,8 +1370,8 @@ func extractArithLeaf(pos int, ab *ArithBound, bmCols map[int]bitmapCol, hasBM b
 
 func extractBetweenLeaf(pos int, loVal, hiVal *bind.Expr, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
 	if bm, ok := bmCols[pos]; ok && !bm.isArray {
-		lo := &RangePred{Key: bm.key, Pos: pos, Lower: []scanplan.Bound[*bind.Expr]{{Value: loVal, Inclusive: true}}}
-		hi := &RangePred{Key: bm.key, Pos: pos, Upper: []scanplan.Bound[*bind.Expr]{{Value: hiVal, Inclusive: true}}}
+		lo := &RangePred{Key: bm.key, Pos: pos, Lower: []scanplan.Bound[bind.EvalExpr]{{Value: loVal.AsEval(), Inclusive: true}}}
+		hi := &RangePred{Key: bm.key, Pos: pos, Upper: []scanplan.Bound[bind.EvalExpr]{{Value: hiVal.AsEval(), Inclusive: true}}}
 		if exact {
 			return &AndPred{Children: []BitmapPredicate{lo, hi}}
 		}
@@ -1379,11 +1379,11 @@ func extractBetweenLeaf(pos int, loVal, hiVal *bind.Expr, bmCols map[int]bitmapC
 	}
 	if hasBM && len(pkKey.columns) > 0 && pos == pkKey.columns[0].pos {
 		lo := &PKPred{
-			KeyRange:     Range{Key: pkKey.key, Columns: []Column{{Lower: []scanplan.Bound[*bind.Expr]{{Value: loVal, Inclusive: true}}}}},
+			KeyRange:     Range{Key: pkKey.key, Columns: []Column{{Lower: []scanplan.Bound[bind.EvalExpr]{{Value: loVal.AsEval(), Inclusive: true}}}}},
 			KeyRangeCols: 1,
 		}
 		hi := &PKPred{
-			KeyRange:     Range{Key: pkKey.key, Columns: []Column{{Upper: []scanplan.Bound[*bind.Expr]{{Value: hiVal, Inclusive: true}}}}},
+			KeyRange:     Range{Key: pkKey.key, Columns: []Column{{Upper: []scanplan.Bound[bind.EvalExpr]{{Value: hiVal.AsEval(), Inclusive: true}}}}},
 			KeyRangeCols: 1,
 		}
 		if exact {
@@ -1391,8 +1391,8 @@ func extractBetweenLeaf(pos int, loVal, hiVal *bind.Expr, bmCols map[int]bitmapC
 		}
 		return &PKPred{
 			KeyRange: Range{Key: pkKey.key, Columns: []Column{{
-				Lower: []scanplan.Bound[*bind.Expr]{{Value: loVal, Inclusive: true}},
-				Upper: []scanplan.Bound[*bind.Expr]{{Value: hiVal, Inclusive: true}},
+				Lower: []scanplan.Bound[bind.EvalExpr]{{Value: loVal.AsEval(), Inclusive: true}},
+				Upper: []scanplan.Bound[bind.EvalExpr]{{Value: hiVal.AsEval(), Inclusive: true}},
 			}}},
 			KeyRangeCols: 1,
 		}
@@ -1402,11 +1402,11 @@ func extractBetweenLeaf(pos int, loVal, hiVal *bind.Expr, bmCols map[int]bitmapC
 
 func extractInLeaf(pos int, vals []*bind.Expr, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
 	if bm, ok := bmCols[pos]; ok && !bm.isArray {
-		return &InPred{Key: bm.key, Pos: pos, Values: vals}
+		return &InPred{Key: bm.key, Pos: pos, Values: bind.AsEvalSlice(vals)}
 	}
 	if hasBM && len(pkKey.columns) > 0 && pos == pkKey.columns[0].pos {
 		return &PKPred{
-			KeyRange:     Range{Key: pkKey.key, Columns: []Column{{Equal: []EqConstraint{{Values: vals}}}}},
+			KeyRange:     Range{Key: pkKey.key, Columns: []Column{{Equal: []EqConstraint{inConstraintOf(vals)}}}},
 			KeyRangeCols: 1,
 		}
 	}
@@ -1415,11 +1415,11 @@ func extractInLeaf(pos int, vals []*bind.Expr, bmCols map[int]bitmapCol, hasBM b
 
 func extractInQueryLeaf(pos int, queryExpr *bind.Expr, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
 	if bm, ok := bmCols[pos]; ok && !bm.isArray {
-		return &InQueryPred{Key: bm.key, Pos: pos, Query: queryExpr}
+		return &InQueryPred{Key: bm.key, Pos: pos, Query: queryExpr.AsEval()}
 	}
 	if hasBM && len(pkKey.columns) > 0 && pos == pkKey.columns[0].pos {
 		return &PKPred{
-			KeyRange:     Range{Key: pkKey.key, Columns: []Column{{Queries: []*bind.Expr{queryExpr}}}},
+			KeyRange:     Range{Key: pkKey.key, Columns: []Column{{Queries: []QueryConstraint{queryConstraintOf(queryExpr)}}}},
 			KeyRangeCols: 1,
 		}
 	}
@@ -1446,11 +1446,11 @@ func extractHasLeaf(op hasOp, pos int, val *bind.Expr, bmCols map[int]bitmapCol)
 	}
 	switch op {
 	case hasElem:
-		return &HasPred{Key: bm.key, Pos: pos, Value: val}
+		return &HasPred{Key: bm.key, Pos: pos, Value: val.AsEval()}
 	case hasAny:
-		return &HasAnyPred{Key: bm.key, Pos: pos, Value: val}
+		return &HasAnyPred{Key: bm.key, Pos: pos, Value: val.AsEval()}
 	case hasAll:
-		return &HasAllPred{Key: bm.key, Pos: pos, Value: val}
+		return &HasAllPred{Key: bm.key, Pos: pos, Value: val.AsEval()}
 	}
 	return nil
 }
@@ -1460,11 +1460,11 @@ func extractHasLeaf(op hasOp, pos int, val *bind.Expr, bmCols map[int]bitmapCol)
 // are the elements of the Array.
 func extractInArrayLeaf(pos int, arr *bind.Expr, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
 	if bm, ok := bmCols[pos]; ok && !bm.isArray {
-		return &InArrayPred{Key: bm.key, Pos: pos, Array: arr}
+		return &InArrayPred{Key: bm.key, Pos: pos, Array: arr.AsEval()}
 	}
 	if hasBM && len(pkKey.columns) > 0 && pos == pkKey.columns[0].pos {
 		return &PKPred{
-			KeyRange:     Range{Key: pkKey.key, Columns: []Column{{Arrays: []*bind.Expr{arr}}}},
+			KeyRange:     Range{Key: pkKey.key, Columns: []Column{{Arrays: []bind.EvalExpr{arr.AsEval()}}}},
 			KeyRangeCols: 1,
 		}
 	}
@@ -1494,7 +1494,7 @@ func extractNotDistinct(left, right *bind.Expr, t *bind.Table, at Place, bmCols 
 		if eq == nil || null == nil {
 			return nil
 		}
-		return &NotDistinctPred{Value: val, UnderNot: exact, Eq: eq, Null: null}
+		return &NotDistinctPred{Value: val.AsEval(), UnderNot: exact, Eq: eq, Null: null}
 	}
 	return nil
 }

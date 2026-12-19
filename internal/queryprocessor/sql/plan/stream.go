@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -52,12 +53,12 @@ type StreamScan struct {
 	// value of the one key of a read by name or by event ID. Each is fixed
 	// for the scan.
 	Index        catalog.EventIndex
-	Lower, Upper []scanplan.Bound[*bind.Expr]
-	Key          *bind.Expr
+	Lower, Upper []scanplan.Bound[bind.EvalExpr]
+	Key          opt.Val[bind.EvalExpr]
 	// Tenant is the value of the column of TENANT KEY that narrows a read of
-	// every tenant to the events of one tenant, or nil. Tenants is the
+	// every tenant to the events of one tenant, or None. Tenants is the
 	// TenantRange of a read of every tenant, or nil.
-	Tenant  *bind.Expr
+	Tenant  opt.Val[bind.EvalExpr]
 	Tenants *TenantRange
 }
 
@@ -104,7 +105,9 @@ func buildStreamScan(s bind.Stream, scheduled bool, at int, where *bind.Expr, pl
 			return scan
 		}
 		scan.Tenants = tenantRange(conds, place, place.Offset+slot)
-		if scan.Tenant = streamKey(conds, place, slot); scan.Tenant == nil {
+		if t := streamKey(conds, place, slot); t != nil {
+			scan.Tenant = t.AsOptEval()
+		} else {
 			return scan
 		}
 	}
@@ -113,7 +116,8 @@ func buildStreamScan(s bind.Stream, scheduled bool, at int, where *bind.Expr, pl
 			pos   int
 			index catalog.EventIndex
 		}{{catalog.EventIDColumn, catalog.IndexEventID}, {catalog.NameColumn, catalog.IndexEventName}} {
-			if scan.Key = streamKey(conds, place, k.pos); scan.Key != nil {
+			if key := streamKey(conds, place, k.pos); key != nil {
+				scan.Key = key.AsOptEval()
 				scan.Index = k.index
 				return scan
 			}
@@ -192,17 +196,17 @@ func streamKey(conds []*bind.Expr, place Place, pos int) *bind.Expr {
 // streamBounds returns the bounds that the terms conds give the column pos
 // of the events at place: the terms that compare the column with a value
 // that is fixed for the scan, and BETWEEN.
-func streamBounds(conds []*bind.Expr, place Place, pos int) (lower, upper []scanplan.Bound[*bind.Expr]) {
+func streamBounds(conds []*bind.Expr, place Place, pos int) (lower, upper []scanplan.Bound[bind.EvalExpr]) {
 	add := func(op syntax.BinaryOp, v *bind.Expr) {
 		inclusive, isLower := lowerOps[op]
 		switch {
 		case op == syntax.OpEq:
-			lower = append(lower, scanplan.Bound[*bind.Expr]{Value: v, Inclusive: true})
-			upper = append(upper, scanplan.Bound[*bind.Expr]{Value: v, Inclusive: true})
+			lower = append(lower, scanplan.Bound[bind.EvalExpr]{Value: v.AsEval(), Inclusive: true})
+			upper = append(upper, scanplan.Bound[bind.EvalExpr]{Value: v.AsEval(), Inclusive: true})
 		case isLower:
-			lower = append(lower, scanplan.Bound[*bind.Expr]{Value: v, Inclusive: inclusive})
+			lower = append(lower, scanplan.Bound[bind.EvalExpr]{Value: v.AsEval(), Inclusive: inclusive})
 		default:
-			upper = append(upper, scanplan.Bound[*bind.Expr]{Value: v, Inclusive: op == syntax.OpLe})
+			upper = append(upper, scanplan.Bound[bind.EvalExpr]{Value: v.AsEval(), Inclusive: op == syntax.OpLe})
 		}
 	}
 	for _, x := range conds {
@@ -268,7 +272,7 @@ type StreamPage struct {
 	// events by sequence number, and visible_at, when Scan reads the
 	// scheduled events. When Scan reads the visible events by time, its own
 	// bounds bound emitted_at.
-	TimeLower, TimeUpper []scanplan.Bound[*bind.Expr]
+	TimeLower, TimeUpper []scanplan.Bound[bind.EvalExpr]
 	// SeqKey is the position of the item seq in the ORDER BY, and
 	// VisibleKey the position of the item visible_at in the ORDER BY of a
 	// read of the scheduled events, or -1.
@@ -336,7 +340,7 @@ func (s *StreamScan) ReadName() catalog.ReadName {
 	if s.Scheduled {
 		n.KeyType = catalog.KeyTypeVisibleAt
 	}
-	if s.Tenant != nil {
+	if s.Tenant.IsSome() {
 		e := s.Stream.Events
 		pos, _ := e.ColumnIndex(e.TenantColumn)
 		n.RangeColumns = append(n.RangeColumns, e.Columns[pos].Name)
@@ -382,8 +386,25 @@ type TruncateQueue struct{ bind.TruncateQueue }
 // statement without FROM, whose Rows give the parts.
 type Emit struct {
 	Subplans
-	bind.Emit
-	Source Node
+	Stream          bind.Stream
+	Checks          []bind.Check
+	Targets         []int
+	FillsTenant     bool
+	Defaults        []bind.ColumnExpr
+	Generated       []bind.ColumnExpr
+	Rows            [][]bind.EvalExpr
+	Source          Node
+	HasOrderingKey  bool
+	HasHeaders      bool
+	Visible         bind.Visible
+	Named           bool
+	IgnoreConflict  bool
+	Returning
+	Deferred        []bool
+	RowIndexed      bool
+	ErrorRowIndexed bool
+	OnRowErrorSkip  bool
+	Async           bool
 }
 
 // Cancel is the plan of a CANCEL. It reads the ranges of the scans of the
@@ -393,7 +414,9 @@ type Emit struct {
 // of the name: a read of a key that no scan shows.
 type Cancel struct {
 	Subplans
-	bind.Cancel
+	Target  bind.EventTarget
+	Receipt opt.Val[bind.EvalExpr]
+	Name    opt.Val[bind.EvalExpr]
 }
 
 func (*CreateStream) planned()   {}

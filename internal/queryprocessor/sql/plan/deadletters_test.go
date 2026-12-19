@@ -210,7 +210,7 @@ func TestAWriteOfTheDLQNarrowsByDeadLetteredAt(t *testing.T) {
 			m, returned = p.DeadLetterMatch, p.Items != nil
 		}
 		_, redrive := p.(*Redrive)
-		if redrive != c.redrive || len(m.Keys.Lower) != c.lower || len(m.Keys.Upper) != c.upper || (m.Limit != nil) != c.limit || returned != c.returned {
+		if redrive != c.redrive || len(m.Keys.Lower) != c.lower || len(m.Keys.Upper) != c.upper || m.Limit.IsSome() != c.limit || returned != c.returned {
 			t.Errorf("%s: the plan %T has %d lower and %d upper bounds, the LIMIT %v, and RETURNING %v", c.sql, p, len(m.Keys.Lower), len(m.Keys.Upper), m.Limit, returned)
 		}
 		if m.Source.Every || m.Source.ID != 42 {

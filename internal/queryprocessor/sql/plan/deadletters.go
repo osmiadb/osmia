@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -35,14 +36,14 @@ type DeadLetterKeys struct {
 	// EventID is the value of _event_id of a read by event ID, and
 	// OrderingKey the value of _ordering_key of a read by ordering key.
 	// At most one of them is set.
-	EventID, OrderingKey *bind.Expr
+	EventID, OrderingKey opt.Val[bind.EvalExpr]
 	// Lower and Upper bound _dead_lettered_at, in a read that is not by
 	// event ID.
-	Lower, Upper []scanplan.Bound[*bind.Expr]
+	Lower, Upper []scanplan.Bound[bind.EvalExpr]
 	// Tenant is the value of the column of TENANT KEY that narrows a read of
-	// every tenant to the DLQ of one tenant, or nil. Tenants is the
+	// every tenant to the DLQ of one tenant, or None. Tenants is the
 	// TenantRange of a read of every tenant, or nil.
-	Tenant  *bind.Expr
+	Tenant  opt.Val[bind.EvalExpr]
 	Tenants *TenantRange
 }
 
@@ -53,14 +54,15 @@ func deadLetterKeys(d bind.DeadLetters, conds []*bind.Expr, place Place) DeadLet
 	var k DeadLetterKeys
 	if d.Every {
 		if slot := tenantSlot(d.Events, len(d.DeadLetterColumns())); slot >= 0 {
-			k.Tenant = streamKey(conds, place, slot)
+			k.Tenant = streamKey(conds, place, slot).AsOptEval()
 			k.Tenants = tenantRange(conds, place, place.Offset+slot)
 		}
 	}
-	if k.EventID = streamKey(conds, place, catalog.EventIDColumn); k.EventID != nil {
+	if id := streamKey(conds, place, catalog.EventIDColumn); id != nil {
+		k.EventID = id.AsOptEval()
 		return k
 	}
-	k.OrderingKey = streamKey(conds, place, catalog.OrderingKeyColumn)
+	k.OrderingKey = streamKey(conds, place, catalog.OrderingKeyColumn).AsOptEval()
 	k.Lower, k.Upper = streamBounds(conds, place, catalog.DeadLetteredAtColumn+d.TickShift())
 	return k
 }
@@ -69,14 +71,14 @@ func deadLetterKeys(d bind.DeadLetters, conds []*bind.Expr, place Place) DeadLet
 // events are e, as EXPLAIN shows them.
 func (k DeadLetterKeys) rangeColumns(e *catalog.EventSchema) []string {
 	var out []string
-	if k.Tenant != nil {
+	if k.Tenant.IsSome() {
 		pos, _ := e.ColumnIndex(e.TenantColumn)
 		out = append(out, e.Columns[pos].Name)
 	}
 	switch {
-	case k.EventID != nil:
+	case k.EventID.IsSome():
 		return append(out, eventIDName)
-	case k.OrderingKey != nil:
+	case k.OrderingKey.IsSome():
 		out = append(out, orderingKeyName)
 	}
 	if len(k.Lower)+len(k.Upper) > 0 {
@@ -200,22 +202,24 @@ func (p *DeadLetterPage) keyOrder(order []bind.SortKey) KeyOrder {
 // narrow as they narrow a read of dead_letters(). EXPLAIN shows its row as
 // for a read of dead_letters(), without a path.
 type DeadLetterMatch struct {
-	bind.DeadLetterMatch
-	Keys DeadLetterKeys
+	Source bind.DeadLetters
+	Where  opt.Val[bind.EvalExpr]
+	Limit  opt.Val[bind.EvalExpr]
+	Keys   DeadLetterKeys
 }
 
 // Redrive is the plan of a REDRIVE FROM dead_letters().
 type Redrive struct {
 	Subplans
 	DeadLetterMatch
-	bind.Returning
+	Returning
 }
 
 // DeleteDeadLetters is the plan of a DELETE FROM dead_letters().
 type DeleteDeadLetters struct {
 	Subplans
 	DeadLetterMatch
-	bind.Returning
+	Returning
 }
 
 // InsertDeadLetters is the plan of an INSERT INTO dead_letters(). Source
@@ -223,8 +227,20 @@ type DeleteDeadLetters struct {
 // with VALUES.
 type InsertDeadLetters struct {
 	Subplans
-	bind.InsertDeadLetters
-	Source Node
+	Target          bind.DeadLetters
+	Checks          []bind.Check
+	Targets         []int
+	EventTargets    []int
+	FillsTenant     bool
+	Defaults        []bind.ColumnExpr
+	Generated       []bind.ColumnExpr
+	Rows            [][]bind.EvalExpr
+	Source          Node
+	RowIndexed      bool
+	ErrorRowIndexed bool
+	OnRowErrorSkip  bool
+	Returning
+	Deferred []bool
 }
 
 func (*Redrive) planned()           {}
@@ -241,7 +257,12 @@ func (m *DeadLetterMatch) ReadName() catalog.ReadName {
 
 // deadLetterMatch returns the read of the bound match m.
 func deadLetterMatch(m bind.DeadLetterMatch) DeadLetterMatch {
-	return DeadLetterMatch{DeadLetterMatch: m, Keys: deadLetterKeys(m.Source, terms(m.Where), Place{})}
+	return DeadLetterMatch{
+		Source: m.Source,
+		Where:  m.Where.AsOptEval(),
+		Limit:  m.Limit.AsOptEval(),
+		Keys:   deadLetterKeys(m.Source, terms(m.Where), Place{}),
+	}
 }
 
 // tenantSlot returns the slot of the column of TENANT KEY of the events e

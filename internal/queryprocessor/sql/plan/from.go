@@ -26,7 +26,7 @@ type JoinItem struct {
 	// the row of the items up to this one, in their order. They read that
 	// row. A row for which one of them is not TRUE joins no row of the
 	// items after this one.
-	Where []*bind.Expr
+	Where []bind.EvalExpr
 }
 
 // Inputs returns the inputs of the items, in their order.
@@ -95,7 +95,7 @@ func filtered(n Node, q *bind.Query) Node {
 	if q.Where == nil {
 		return n
 	}
-	return &Filter{Input: n, Cond: q.Where}
+	return &Filter{Input: n, Cond: q.Where.AsOptEval()}
 }
 
 // place gives each term of where, the terms of the WHERE of a query, to
@@ -117,7 +117,7 @@ func place(where []*bind.Expr, items []JoinItem) {
 		}
 		// The term reads the first Deps.Items items.
 		at = max(at, x.Deps.Items-1)
-		items[at].Where = append(items[at].Where, x)
+		items[at].Where = append(items[at].Where, x.AsEval())
 	}
 }
 

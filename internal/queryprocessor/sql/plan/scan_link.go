@@ -355,8 +355,8 @@ func extractLinkBetween(lc bind.LinkColumn, loVal, hiVal *bind.Expr, t *bind.Tab
 		return &LinkPred{Link: &PlannedLinkExpr{Hops: hops, TargetWhere: tw}}
 	}
 	col := Column{
-		Lower: []scanplan.Bound[*bind.Expr]{{Value: loVal, Inclusive: true}},
-		Upper: []scanplan.Bound[*bind.Expr]{{Value: hiVal, Inclusive: true}},
+		Lower: []scanplan.Bound[bind.EvalExpr]{{Value: loVal.AsEval(), Inclusive: true}},
+		Upper: []scanplan.Bound[bind.EvalExpr]{{Value: hiVal.AsEval(), Inclusive: true}},
 	}
 	tu := extractTargetUnique(&target, targetPos, col, false, exact)
 	if tu == nil {
@@ -366,7 +366,7 @@ func extractLinkBetween(lc bind.LinkColumn, loVal, hiVal *bind.Expr, t *bind.Tab
 }
 
 func extractLinkIn(lc bind.LinkColumn, vals []*bind.Expr, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
-	return extractLinkEqual(lc, t, bmCols, hasBM, pkKey, exact, Column{Equal: []EqConstraint{{Values: vals}}}, func(pos int, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
+	return extractLinkEqual(lc, t, bmCols, hasBM, pkKey, exact, Column{Equal: []EqConstraint{{Values: bind.AsEvalSlice(vals)}}}, func(pos int, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
 		return extractInLeaf(pos, vals, bmCols, hasBM, pkKey)
 	})
 }
@@ -374,7 +374,7 @@ func extractLinkIn(lc bind.LinkColumn, vals []*bind.Expr, t *bind.Table, bmCols 
 // extractLinkInArray returns the leaf of has(arr, <link>...<col>), as
 // extractLinkIn does for IN.
 func extractLinkInArray(lc bind.LinkColumn, arr *bind.Expr, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
-	return extractLinkEqual(lc, t, bmCols, hasBM, pkKey, exact, Column{Arrays: []*bind.Expr{arr}}, func(pos int, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
+	return extractLinkEqual(lc, t, bmCols, hasBM, pkKey, exact, Column{Arrays: []bind.EvalExpr{arr.AsEval()}}, func(pos int, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
 		return extractInArrayLeaf(pos, arr, bmCols, hasBM, pkKey)
 	})
 }
@@ -437,7 +437,7 @@ func extractLinkInQuery(lc bind.LinkColumn, queryExpr *bind.Expr, t *bind.Table,
 		}
 		return &LinkPred{Link: &PlannedLinkExpr{Hops: hops, TargetWhere: tw}}
 	}
-	col := Column{Queries: []*bind.Expr{queryExpr}}
+	col := Column{Queries: []QueryConstraint{queryConstraintOf(queryExpr)}}
 	tu := extractTargetUnique(&target, targetPos, col, false, exact)
 	if tu == nil {
 		return nil

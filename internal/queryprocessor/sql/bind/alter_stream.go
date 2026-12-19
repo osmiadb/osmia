@@ -302,7 +302,7 @@ func (b binder) addEventCheck(s *syntax.SchemaAlteration, a *alteration) (*Origi
 		return nil, err
 	}
 	def := a.def.columns()
-	out := &OriginCheck{Check: Check{Name: def.Checks[len(def.Checks)-1].Name, Condition: x}}
+	out := &OriginCheck{Check: Check{Name: def.Checks[len(def.Checks)-1].Name, Condition: x.AsEval()}}
 	for pos, col := range def.Columns {
 		if !reads[pos] {
 			continue

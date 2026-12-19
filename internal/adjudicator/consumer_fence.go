@@ -3,6 +3,7 @@ package adjudicator
 import (
 	"fmt"
 
+	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvstage"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
@@ -48,14 +49,14 @@ type runFence struct {
 // Consumer of the shard, and deletes the keys of the tenant among the
 // earliest waiting events, in the entry that sets a new fence of the
 // tenant.
-func (r *streamRun) fenceTenant(tenant keyspace.Tenant) Step[struct{}] {
+func (r *consumerDecider) fenceTenant(tenant keyspace.Tenant) kvstage.Step[struct{}] {
 	if err := r.noteFence(tenant, true); err != nil {
-		return Fault[struct{}](err)
+		return kvstage.Fault[struct{}](err)
 	}
-	return r.eachFenced(tenant, func(c *runConsumer, t *runCTenant) Step[struct{}] {
-		var g PreloadGather
+	return r.eachFenced(tenant, func(c *runConsumer, t *runCTenant) kvstage.Step[struct{}] {
+		var g kvstage.PreloadGather
 		for _, b := range bands {
-			if _, ab, ok := Gather(&g, r.giveBack(c, t, b)); !ok && ab.IsFault() {
+			if _, ab, ok := kvstage.Gather(&g, r.giveBack(c, t, b)); !ok && ab.IsFault() {
 				return ab.Into[struct{}]()
 			}
 		}
@@ -64,10 +65,10 @@ func (r *streamRun) fenceTenant(tenant keyspace.Tenant) Step[struct{}] {
 		}
 		if t.stats.Waiting() > 0 {
 			if err := r.dropWait(c, t); err != nil {
-				return Fault[struct{}](err)
+				return kvstage.Fault[struct{}](err)
 			}
 		}
-		return Ready(struct{}{})
+		return kvstage.Ready(struct{}{})
 	})
 }
 
@@ -76,26 +77,26 @@ func (r *streamRun) fenceTenant(tenant keyspace.Tenant) Step[struct{}] {
 // fence of the tenant, and leaves the time of each such key: the fence
 // deleted the key, so no deadline that the pass of the transitions knows
 // brings it.
-func (r *streamRun) unfenceTenant(tenant keyspace.Tenant) Step[struct{}] {
+func (r *consumerDecider) unfenceTenant(tenant keyspace.Tenant) kvstage.Step[struct{}] {
 	if err := r.noteFence(tenant, false); err != nil {
-		return Fault[struct{}](err)
+		return kvstage.Fault[struct{}](err)
 	}
-	return r.eachFenced(tenant, func(c *runConsumer, t *runCTenant) Step[struct{}] {
+	return r.eachFenced(tenant, func(c *runConsumer, t *runCTenant) kvstage.Step[struct{}] {
 		if t.stats.Waiting() > 0 {
 			r.leave(DeadlineRedelivery, t.stats.WaitDueAt)
 			if err := r.putWait(c, t); err != nil {
-				return Fault[struct{}](err)
+				return kvstage.Fault[struct{}](err)
 			}
 		}
-		return Ready(struct{}{})
+		return kvstage.Ready(struct{}{})
 	})
 }
 
 // fenced reports whether the tenant is fenced at this point of the run: the
 // run sets a new fence before its operations, and removes a fence after
 // them.
-func (r *streamRun) fenced(tenant keyspace.Tenant) bool {
-	if f := r.con.fence; f != nil && f.tenant == tenant {
+func (r *consumerDecider) fenced(tenant keyspace.Tenant) bool {
+	if f := r.fence; f != nil && f.tenant == tenant {
 		if f.unfenced {
 			return false
 		}
@@ -103,22 +104,22 @@ func (r *streamRun) fenced(tenant keyspace.Tenant) bool {
 			return true
 		}
 	}
-	return r.c.cons.fenced(tenant)
+	return r.cons.fenced(tenant)
 }
 
 // noteFence records the change of the fence of the tenant in the run.
-func (r *streamRun) noteFence(tenant keyspace.Tenant, fenced bool) error {
+func (r *consumerDecider) noteFence(tenant keyspace.Tenant, fenced bool) error {
 	part, err := streamkey.EncodeStreamTenantPart(tenant)
 	if err != nil {
 		return err
 	}
-	if r.con.fence == nil {
-		r.con.fence = &runFence{tenant: tenant, part: string(part)}
+	if r.fence == nil {
+		r.fence = &runFence{tenant: tenant, part: string(part)}
 	}
 	if fenced {
-		r.con.fence.fenced = true
+		r.fence.fenced = true
 	} else {
-		r.con.fence.unfenced = true
+		r.fence.unfenced = true
 	}
 	return nil
 }
@@ -127,15 +128,15 @@ func (r *streamRun) noteFence(tenant keyspace.Tenant, fenced bool) error {
 // that has state of the tenant on the shard. It reads the state of every
 // such Consumer before it stops at one that the run does not have, so that
 // the next try of the request reads them all at once.
-func (r *streamRun) eachFenced(tenant keyspace.Tenant, fn func(c *runConsumer, t *runCTenant) Step[struct{}]) Step[struct{}] {
-	var g PreloadGather
-	for _, id := range r.con.set.OfTenantType(tenant.TypeID()) {
-		def, found := r.con.set.Consumer(id)
+func (r *consumerDecider) eachFenced(tenant keyspace.Tenant, fn func(c *runConsumer, t *runCTenant) kvstage.Step[struct{}]) kvstage.Step[struct{}] {
+	var g kvstage.PreloadGather
+	for _, id := range r.set.OfTenantType(tenant.TypeID()) {
+		def, found := r.set.Consumer(id)
 		if !found {
 			continue
 		}
 		c, step := r.consumerOf(id, def.Stream)
-		hasC, ab, ok := Gather(&g, step)
+		hasC, ab, ok := kvstage.Gather(&g, step)
 		if !ok {
 			if ab.IsFault() {
 				return ab.Into[struct{}]()
@@ -144,9 +145,9 @@ func (r *streamRun) eachFenced(tenant keyspace.Tenant, fn func(c *runConsumer, t
 			// the consumer shard meta key is missing.
 			key, err := consumerkey.ConsumerTenantStatsKey(id, tenant)
 			if err != nil {
-				return Fault[struct{}](err)
+				return kvstage.Fault[struct{}](err)
 			}
-			if _, ab, ok := Gather(&g, r.kv.lookup(key)); !ok && ab.IsFault() {
+			if _, ab, ok := kvstage.Gather(&g, r.kv.Lookup(key)); !ok && ab.IsFault() {
 				return ab.Into[struct{}]()
 			}
 			continue
@@ -154,7 +155,7 @@ func (r *streamRun) eachFenced(tenant keyspace.Tenant, fn func(c *runConsumer, t
 		if !hasC || c.sched.dropping {
 			continue
 		}
-		t, ab, ok := Gather(&g, r.ctenant(c, tenant))
+		t, ab, ok := kvstage.Gather(&g, r.ctenant(c, tenant))
 		if !ok {
 			if ab.IsFault() {
 				return ab.Into[struct{}]()
@@ -164,7 +165,7 @@ func (r *streamRun) eachFenced(tenant keyspace.Tenant, fn func(c *runConsumer, t
 		if !t.has {
 			continue
 		}
-		if _, ab, ok := Gather(&g, fn(c, t)); !ok && ab.IsFault() {
+		if _, ab, ok := kvstage.Gather(&g, fn(c, t)); !ok && ab.IsFault() {
 			return ab.Into[struct{}]()
 		}
 	}
@@ -174,38 +175,38 @@ func (r *streamRun) eachFenced(tenant keyspace.Tenant, fn func(c *runConsumer, t
 // giveBack makes each event of t, a tenant of c, in delivery in the band b
 // wait for a delivery again. It reads the keys of all of them first, which
 // MaxShardInflight bounds.
-func (r *streamRun) giveBack(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand) Step[struct{}] {
+func (r *consumerDecider) giveBack(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand) kvstage.Step[struct{}] {
 	n := t.stats.Band(b).DeliveringCount
 	if n == 0 {
-		return Ready(struct{}{})
+		return kvstage.Ready(struct{}{})
 	}
 	if n > MaxShardInflight {
-		return Fault[struct{}](fmt.Errorf("consumer %d has a tenant with %d events in delivery, more than %d", c.id, n, MaxShardInflight))
+		return kvstage.Fault[struct{}](fmt.Errorf("consumer %d has a tenant with %d events in delivery, more than %d", c.id, n, MaxShardInflight))
 	}
 	w := t.state(b, consumerkey.StateDelivering)
-	r.kv.loads.wantWindow(w.Span(), int(n)+1)
-	if _, ab, ok := r.kv.load(w).Unwrap(); !ok {
+	r.kv.WantWindow(w.Span(), int(n)+1)
+	if _, ab, ok := r.kv.Load(w).Unwrap(); !ok {
 		return ab.Into[struct{}]()
 	}
 	entries := w.Peek(int(n) + 1)
 	if uint64(len(entries)) != n {
 		if uint64(len(entries)) < n && !w.Complete() {
-			return Missing[struct{}]()
+			return kvstage.Missing[struct{}]()
 		}
-		return Fault[struct{}](fmt.Errorf("consumer %d has a tenant with %d events in delivery and %d keys of them by state", c.id, n, len(entries)))
+		return kvstage.Fault[struct{}](fmt.Errorf("consumer %d has a tenant with %d events in delivery and %d keys of them by state", c.id, n, len(entries)))
 	}
 	ids := make([][16]byte, 0, len(entries))
 	for _, e := range entries {
 		u, err := consumerkey.DecodeConsumerUnsettled(e.Value)
 		if err != nil {
-			return Fault[struct{}](fmt.Errorf("consumer %d: %w", c.id, err))
+			return kvstage.Fault[struct{}](fmt.Errorf("consumer %d: %w", c.id, err))
 		}
 		ids = append(ids, u.EventID)
 	}
 	records := make([]consumerkey.ConsumerInflight, len(ids))
-	var g PreloadGather
+	var g kvstage.PreloadGather
 	for i, id := range ids {
-		fv, ab, ok := Gather(&g, r.activeIn(c, t, b, id))
+		fv, ab, ok := kvstage.Gather(&g, r.activeIn(c, t, b, id))
 		if !ok {
 			if ab.IsFault() {
 				return ab.Into[struct{}]()
@@ -214,15 +215,15 @@ func (r *streamRun) giveBack(c *runConsumer, t *runCTenant, b consumerkey.Consum
 		}
 		f, found := fv.Get()
 		if !found || !f.Delivering() {
-			return Fault[struct{}](fmt.Errorf("consumer %d has a key by state of an event in delivery with no such record", c.id))
+			return kvstage.Fault[struct{}](fmt.Errorf("consumer %d has a key by state of an event in delivery with no such record", c.id))
 		}
 		records[i] = f
 		if orderingKey, ok := f.Event.OrderingKey.Get(); ok {
 			lock, err := r.lockOf(c, t, b, orderingKey)
 			if err != nil {
-				return Fault[struct{}](err)
+				return kvstage.Fault[struct{}](err)
 			}
-			if _, ab, ok := Gather(&g, r.kv.lookup(lock)); !ok && ab.IsFault() {
+			if _, ab, ok := kvstage.Gather(&g, r.kv.Lookup(lock)); !ok && ab.IsFault() {
 				return ab.Into[struct{}]()
 			}
 		}
@@ -237,25 +238,25 @@ func (r *streamRun) giveBack(c *runConsumer, t *runCTenant, b consumerkey.Consum
 	}
 	r.putMeta(c)
 	r.putCStats(c, t)
-	return Ready(struct{}{})
+	return kvstage.Ready(struct{}{})
 }
 
 // undeliver makes the event id of t, a tenant of c, with the record f in
 // delivery in the band b wait for a delivery again at its place, with one
 // delivery less. Its place may be before the cursor of the scan of the
 // tenant, which noteInserted moves back. It does not write the counts.
-func (r *streamRun) undeliver(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, f consumerkey.ConsumerInflight) Step[struct{}] {
+func (r *consumerDecider) undeliver(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, f consumerkey.ConsumerInflight) kvstage.Step[struct{}] {
 	n := t.stats.Band(b)
 	if f.DeliverCount == 0 || n.DeliveringCount == 0 || c.meta.ShardInProcessCount == 0 || c.meta.ShardDeliveringCount == 0 {
-		return Fault[struct{}](fmt.Errorf("consumer %d gives back an event in delivery, and its counts hold none", c.id))
+		return kvstage.Fault[struct{}](fmt.Errorf("consumer %d gives back an event in delivery, and its counts hold none", c.id))
 	}
 	key, err := consumerkey.ConsumerActiveKey(c.id, t.tenant, b, id)
 	if err != nil {
-		return Fault[struct{}](err)
+		return kvstage.Fault[struct{}](err)
 	}
 	stateKey, err := r.stateKey(c, t, b, f)
 	if err != nil {
-		return Fault[struct{}](err)
+		return kvstage.Fault[struct{}](err)
 	}
 	if _, ab, ok := r.releaseKey(c, t, b, id, f.Event).Unwrap(); !ok {
 		return ab.Into[struct{}]()
@@ -270,7 +271,7 @@ func (r *streamRun) undeliver(c *runConsumer, t *runCTenant, b consumerkey.Consu
 	c.timers = append(c.timers, timerOp{id: id, band: b})
 	pkey, err := consumerkey.ConsumerPendingKey(c.id, t.tenant, b, f.Place, id)
 	if err != nil {
-		return Fault[struct{}](err)
+		return kvstage.Fault[struct{}](err)
 	}
 	value := consumerkey.EncodeConsumerPending(consumerkey.ConsumerPending{
 		Event: f.Event, DeliverCount: f.DeliverCount - 1, DeferCount: f.DeferCount,
@@ -283,5 +284,5 @@ func (r *streamRun) undeliver(c *runConsumer, t *runCTenant, b consumerkey.Consu
 		n.OldestPendingAt = f.Place.QueuedAt
 	}
 	n.PendingCount++
-	return Ready(struct{}{})
+	return kvstage.Ready(struct{}{})
 }

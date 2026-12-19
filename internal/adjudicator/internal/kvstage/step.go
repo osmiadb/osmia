@@ -1,4 +1,4 @@
-package adjudicator
+package kvstage
 
 // stepKind distinguishes the three outcomes of a Step.
 type stepKind uint8
@@ -54,7 +54,7 @@ func Missing[T any]() Step[T] {
 // can never masquerade as a preload miss.
 func Fault[T any](err error) Step[T] {
 	if err == nil {
-		panic("adjudicator: Fault called with nil error")
+		panic("kvstage: Fault called with nil error")
 	}
 	return Step[T]{err: err, kind: stepFault}
 }
@@ -73,7 +73,7 @@ func (s Step[T]) Unwrap() (T, Abort, bool) {
 }
 
 // PreloadGather accumulates preload misses across a batch of independent
-// reads so every missing key is queued into loads.wants in one round, while
+// reads so every missing key is queued into Loads in one round, while
 // preserving the first fault so a fault can never be masked as a miss. Its
 // zero value is ready.
 type PreloadGather struct {

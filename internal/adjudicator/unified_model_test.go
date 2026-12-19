@@ -352,8 +352,8 @@ func (m *unifiedAdjModel) verifyC1() {
 	if a.counters.deleteBytes < 0 || a.counters.deleteBytes > a.counters.deleteBudget {
 		m.t.Fatalf("C-1 violation: counters.deleteBytes=%d > deleteBudget=%d", a.counters.deleteBytes, a.counters.deleteBudget)
 	}
-	if a.streams.cache.Bytes() < 0 || a.streams.cache.Bytes() > a.streams.maxBytes {
-		m.t.Fatalf("C-1 violation: streams.bytes=%d > maxBytes=%d", a.streams.cache.Bytes(), a.streams.maxBytes)
+	if a.streams.cache.Bytes() < 0 || a.streams.cache.Bytes() > a.streams.cache.MaxBytes() {
+		m.t.Fatalf("C-1 violation: streams.bytes=%d > maxBytes=%d", a.streams.cache.Bytes(), a.streams.cache.MaxBytes())
 	}
 	checkSchedulerBudget(m.t, &a.streams.cons)
 }

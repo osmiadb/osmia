@@ -112,20 +112,6 @@ const (
 
 // The defects of the outboxes of EMIT ASYNC INTO:
 const (
-	// defectSkipsInboxDedup makes a delivery not read the records of the
-	// events that the receiver stored and has not retired, so it stores
-	// such an event again (EV-11).
-	defectSkipsInboxDedup = "outbox_skips_inbox_dedup"
-	// defectSkipsHLCAdvance makes a delivery store events whose commit time
-	// is not before its own commit time (EV-11). The node does not ask for
-	// a later commit time with the same switch.
-	defectSkipsHLCAdvance = "outbox_skips_hlc_advance"
-	// defectOutboxDeliversWhilePaused makes a delivery store its events
-	// while PAUSE OUTBOX pauses the delivery (EV-11).
-	defectOutboxDeliversWhilePaused = "outbox_delivers_while_paused"
-	// defectDeliversToFenced makes a delivery store its events for a
-	// receiver that is fenced (TN-4).
-	defectDeliversToFenced = "outbox_delivers_to_fenced_tenant"
 	// defectPurgeKeepsDedup makes PURGE TENANT keep the records of the
 	// events that the tenant stored as a receiver (TN-2).
 	defectPurgeKeepsDedup = "purge_keeps_outbox_or_dedup"

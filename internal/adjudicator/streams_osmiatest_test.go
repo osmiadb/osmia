@@ -13,11 +13,11 @@ import (
 func TestTheSmallThresholdsGiveTheCacheOfTheStreamsASmallBudget(t *testing.T) {
 	testport.SetSmallThresholds(true)
 	t.Cleanup(func() { testport.SetSmallThresholds(false) })
-	if got := newStreamEnv(0).a.streams.maxBytes; got != smallStreamCacheBytes {
+	if got := newStreamEnv(0).a.streams.cache.MaxBytes(); got != smallStreamCacheBytes {
 		t.Fatalf("the budget is %d bytes, want %d", got, smallStreamCacheBytes)
 	}
 	testport.SetSmallThresholds(false)
-	if got := newStreamEnv(0).a.streams.maxBytes; got != maxStreamCacheBytes {
+	if got := newStreamEnv(0).a.streams.cache.MaxBytes(); got != maxStreamCacheBytes {
 		t.Fatalf("the budget after the small thresholds went off is %d bytes, want %d", got, maxStreamCacheBytes)
 	}
 }

@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/ring"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -2197,8 +2196,8 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 			if err != nil {
 				t.Fatal(err)
 			}
-			if it := e.a.streams.cache.Get(kvcache.PointID(skey)); it != nil {
-				t.Fatalf("step %d: after truncate of %q, streamCache still holds statsKey (lsn=%d)", step, tn, it.LSN())
+			if e.a.streams.cache.HasPoint(skey) {
+				t.Fatalf("step %d: after truncate of %q, streamCache still holds statsKey", step, tn)
 			}
 		default:
 			limit := 1 + uint64(rnd.IntN(5))

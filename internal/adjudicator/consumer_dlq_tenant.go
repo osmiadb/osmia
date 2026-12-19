@@ -4,6 +4,7 @@ import (
 	"bytes"
 
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
+	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvstage"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 )
@@ -30,17 +31,17 @@ import (
 // to the bytes of t, when t keeps events in the DLQ. When it stops at limit
 // with t above the limit, the bound stays above the limit, and the walk of
 // the tenants goes back to t.
-func (r *streamRun) enforceTenantDLQSize(c *runConsumer, t *runCTenant, limit int) Step[int] {
+func (r *consumerDecider) enforceTenantDLQSize(c *runConsumer, t *runCTenant, limit int) kvstage.Step[int] {
 	if defectOn(defectIgnoresDLQMaxSize) {
-		return Ready(0)
+		return kvstage.Ready(0)
 	}
 	n := 0
 	most, has := c.def.DeadLetterMaxSizePerTenant.Get()
 	for has && t.stats.DLQCount > 0 && t.stats.HeldBytes() > most {
 		if n == limit {
-			r.sched.More = true
+			r.setMore(true)
 			if err := r.rewindDLQWalk(c, t); err != nil {
-				return Fault[int](err)
+				return kvstage.Fault[int](err)
 			}
 			break
 		}
@@ -53,13 +54,13 @@ func (r *streamRun) enforceTenantDLQSize(c *runConsumer, t *runCTenant, limit in
 		c.meta.ConvergedPerTenantBytes = held
 		r.putMeta(c)
 	}
-	return Ready(n)
+	return kvstage.Ready(n)
 }
 
 // rewindDLQWalk records that the walk of the tenants of c with events in the
 // DLQ goes back to the key of the oldest event of t, one of them, which stays
 // above its limit.
-func (r *streamRun) rewindDLQWalk(c *runConsumer, t *runCTenant) error {
+func (r *consumerDecider) rewindDLQWalk(c *runConsumer, t *runCTenant) error {
 	key, err := consumerkey.ConsumerDLQAgeKey(c.id, t.stats.OldestDLQAt, t.tenant)
 	if err != nil {
 		return err
@@ -80,14 +81,14 @@ func (r *streamRun) rewindDLQWalk(c *runConsumer, t *runCTenant) error {
 // again from the first tenant. When the walk reaches the end with no tenant
 // left above the limit in the run, the bound becomes the limit. A Consumer
 // with no walk to take lets go of the cursor that it holds.
-func (r *streamRun) convergeTenantDLQ(c *runConsumer, limit int) Step[struct{}] {
+func (r *consumerDecider) convergeTenantDLQ(c *runConsumer, limit int) kvstage.Step[struct{}] {
 	most, has := c.def.DeadLetterMaxSizePerTenant.Get()
 	s := c.sched
 	if !has || c.meta.ConvergedPerTenantBytes <= most || defectOn(defectIgnoresDLQMaxSize) {
 		if s.dlqWalk != nil {
 			c.dlqWalk, c.dlqWalked, c.dlqWalkLimit = nil, true, 0
 		}
-		return Ready(struct{}{})
+		return kvstage.Ready(struct{}{})
 	}
 	span := consumerkey.ConsumerDLQAgeSpan(c.id)
 	pos := s.dlqWalk
@@ -95,20 +96,20 @@ func (r *streamRun) convergeTenantDLQ(c *runConsumer, limit int) Step[struct{}] 
 		pos = span.Start
 	}
 	w := kvcache.NewWindow(keyspace.Span{Start: pos, End: span.End})
-	r.kv.loads.wantLoose(w.Span(), walkWindow)
-	if _, ab, ok := r.kv.load(w).Unwrap(); !ok {
+	r.kv.WantLoose(w.Span(), walkWindow)
+	if _, ab, ok := r.kv.Load(w).Unwrap(); !ok {
 		return ab.Into[struct{}]()
 	}
 	raw := w.Peek(walkWindow)
 	entries, more := r.walkEntries(w)
 	tenants := make([]*runCTenant, 0, len(entries))
-	var g PreloadGather
+	var g kvstage.PreloadGather
 	for _, e := range entries {
 		_, _, tenant, err := consumerkey.DecodeConsumerDLQAgeKey(e.Key)
 		if err != nil {
-			return Fault[struct{}](err)
+			return kvstage.Fault[struct{}](err)
 		}
-		t, ab, ok := Gather(&g, r.ctenant(c, tenant))
+		t, ab, ok := kvstage.Gather(&g, r.ctenant(c, tenant))
 		if !ok {
 			if ab.IsFault() {
 				return ab.Into[struct{}]()
@@ -144,8 +145,8 @@ func (r *streamRun) convergeTenantDLQ(c *runConsumer, limit int) Step[struct{}] 
 		r.putMeta(c)
 	}
 	if next != nil {
-		r.sched.More = true
+		r.setMore(true)
 	}
 	c.dlqWalk, c.dlqWalked, c.dlqWalkLimit = next, true, most
-	return Ready(struct{}{})
+	return kvstage.Ready(struct{}{})
 }

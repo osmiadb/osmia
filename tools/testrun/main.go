@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -106,19 +107,32 @@ func prepareArgs(rawArgs []string, raceLDFlags string) (testOptions, error) {
 		if a == "--" {
 			break
 		}
-		switch {
-		case a == "-json" || a == "--json" || a == "-json=true" || a == "--json=true":
+		if v, ok, err := parseBoolFlag(a, "json"); ok {
+			if err != nil {
+				return testOptions{}, fmt.Errorf("invalid boolean value for %s: %w", a, err)
+			}
+			if !v {
+				return testOptions{}, errors.New("cannot disable -json under testrun")
+			}
 			hasJSON = true
-		case a == "-json=false" || a == "--json=false":
-			return testOptions{}, errors.New("cannot disable -json under testrun")
-		case a == "-race" || a == "--race" || a == "-race=true" || a == "--race=true":
-			hasRace = true
-		case a == "-race=false" || a == "--race=false":
-			hasRace = false
-		case a == "-v" || a == "--v" || a == "-v=true" || a == "--v=true":
-			verbose = true
-		case a == "-v=false" || a == "--v=false":
-			verbose = false
+			continue
+		}
+		if v, ok, err := parseBoolFlag(a, "race"); ok {
+			if err != nil {
+				return testOptions{}, fmt.Errorf("invalid boolean value for %s: %w", a, err)
+			}
+			hasRace = v
+			continue
+		}
+		if v, ok, err := parseBoolFlag(a, "v"); ok {
+			if err != nil {
+				// Leave non-boolean values (for example -v=test2json) for go test to handle.
+				continue
+			}
+			verbose = v
+			continue
+		}
+		switch {
 		case a == "-ldflags" || a == "--ldflags":
 			ldFlagIdx = i
 			ldFlagEq = false
@@ -165,6 +179,28 @@ func prepareArgs(rawArgs []string, raceLDFlags string) (testOptions, error) {
 	out = append(out, goArgs...)
 	out = append(out, binArgs...)
 	return testOptions{args: out, verbose: verbose}, nil
+}
+
+func parseBoolFlag(arg, name string) (val bool, matched bool, err error) {
+	rest, ok := strings.CutPrefix(arg, "--")
+	if !ok {
+		rest, ok = strings.CutPrefix(arg, "-")
+		if !ok {
+			return false, false, nil
+		}
+	}
+	if rest == name {
+		return true, true, nil
+	}
+	raw, ok := strings.CutPrefix(rest, name+"=")
+	if !ok {
+		return false, false, nil
+	}
+	v, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, true, err
+	}
+	return v, true, nil
 }
 
 type eventSummary struct {

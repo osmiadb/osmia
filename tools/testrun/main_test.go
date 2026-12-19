@@ -11,12 +11,13 @@ import (
 
 func TestPrepareArgs(t *testing.T) {
 	cases := []struct {
-		name        string
-		raw         []string
-		raceLDFlags string
-		wantArgs    []string
-		wantVerbose bool
-		wantErr     bool
+		name          string
+		raw           []string
+		raceLDFlags   string
+		wantArgs      []string
+		wantVerbose   bool
+		wantErr       bool
+		wantErrSubstr string
 	}{
 		{
 			name:    "empty",
@@ -125,14 +126,95 @@ func TestPrepareArgs(t *testing.T) {
 			wantArgs:    []string{"-json", "-race", "-race=false", "-v", "-v=false", "./pkg"},
 		},
 		{
-			name:    "rejects -json=false",
-			raw:     []string{"-json=false", "./pkg"},
-			wantErr: true,
+			name:          "rejects -json=false",
+			raw:           []string{"-json=false", "./pkg"},
+			wantErr:       true,
+			wantErrSubstr: "cannot disable -json under testrun",
 		},
 		{
-			name:    "rejects --json=false",
-			raw:     []string{"-json", "--json=false", "./pkg"},
-			wantErr: true,
+			name:          "rejects --json=false",
+			raw:           []string{"-json", "--json=false", "./pkg"},
+			wantErr:       true,
+			wantErrSubstr: "cannot disable -json under testrun",
+		},
+		{
+			name:          "rejects -json=0",
+			raw:           []string{"-json=0", "./pkg"},
+			wantErr:       true,
+			wantErrSubstr: "cannot disable -json under testrun",
+		},
+		{
+			name:          "rejects -json=f",
+			raw:           []string{"-json=f", "./pkg"},
+			wantErr:       true,
+			wantErrSubstr: "cannot disable -json under testrun",
+		},
+		{
+			name:          "rejects -json=F",
+			raw:           []string{"-json=F", "./pkg"},
+			wantErr:       true,
+			wantErrSubstr: "cannot disable -json under testrun",
+		},
+		{
+			name:          "rejects -json=False",
+			raw:           []string{"-json=False", "./pkg"},
+			wantErr:       true,
+			wantErrSubstr: "cannot disable -json under testrun",
+		},
+		{
+			name:          "rejects --json=FALSE",
+			raw:           []string{"-json", "--json=FALSE", "./pkg"},
+			wantErr:       true,
+			wantErrSubstr: "cannot disable -json under testrun",
+		},
+		{
+			name:          "rejects malformed -json value",
+			raw:           []string{"-json=bogus", "./pkg"},
+			wantErr:       true,
+			wantErrSubstr: "invalid boolean value for -json=bogus",
+		},
+		{
+			name:          "rejects malformed -race value",
+			raw:           []string{"-race=bogus", "./pkg"},
+			wantErr:       true,
+			wantErrSubstr: "invalid boolean value for -race=bogus",
+		},
+		{
+			name:        "accepts alternate true bool spellings",
+			raw:         []string{"-json=1", "-race=T", "-v=1", "./pkg"},
+			raceLDFlags: "-linkmode=external",
+			wantArgs:    []string{"-ldflags=-linkmode=external", "-json=1", "-race=T", "-v=1", "./pkg"},
+			wantVerbose: true,
+		},
+		{
+			name:        "accepts alternate false bool spellings for race and v",
+			raw:         []string{"-race", "-race=0", "-v", "-v=F", "./pkg"},
+			raceLDFlags: "-linkmode=external",
+			wantArgs:    []string{"-json", "-race", "-race=0", "-v", "-v=F", "./pkg"},
+		},
+		{
+			name:        "accepts --race=FALSE and --v=TRUE",
+			raw:         []string{"-race=1", "--race=FALSE", "--v=TRUE", "./pkg"},
+			raceLDFlags: "-linkmode=external",
+			wantArgs:    []string{"-json", "-race=1", "--race=FALSE", "--v=TRUE", "./pkg"},
+			wantVerbose: true,
+		},
+		{
+			name:        "leaves non-boolean -v value for go test",
+			raw:         []string{"-v=test2json", "./pkg"},
+			wantArgs:    []string{"-json", "-v=test2json", "./pkg"},
+			wantVerbose: false,
+		},
+		{
+			name:          "rejects -json=0 even after -json=1",
+			raw:           []string{"-json=1", "-json=0", "./pkg"},
+			wantErr:       true,
+			wantErrSubstr: "cannot disable -json under testrun",
+		},
+		{
+			name:     "ignores triple-dash json spelling",
+			raw:      []string{"---json=0", "./pkg"},
+			wantArgs: []string{"-json", "---json=0", "./pkg"},
 		},
 	}
 	for _, tc := range cases {
@@ -141,6 +223,9 @@ func TestPrepareArgs(t *testing.T) {
 			if tc.wantErr {
 				if err == nil {
 					t.Fatal("expected error, got nil")
+				}
+				if tc.wantErrSubstr != "" && !strings.Contains(err.Error(), tc.wantErrSubstr) {
+					t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantErrSubstr)
 				}
 				return
 			}

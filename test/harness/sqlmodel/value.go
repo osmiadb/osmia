@@ -15,6 +15,7 @@ import (
 
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 
+	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -83,79 +84,96 @@ func ProtoValue(v Value) (*osmiav1.Value, error) {
 	if v.Members() != 1 || v.Omitted {
 		return nil, errValueForm
 	}
-	// A Value holds the value of a key for a REF.
-	//exhaustive:ignore
-	switch KindOf(v) {
-	case types.Bool:
-		return &osmiav1.Value{Kind: &osmiav1.Value_BoolValue{BoolValue: *v.Bool}}, nil
-	case types.Int64:
-		return &osmiav1.Value{Kind: &osmiav1.Value_Int64Value{Int64Value: *v.Int64}}, nil
-	case types.Uint64:
-		return &osmiav1.Value{Kind: &osmiav1.Value_Uint64Value{Uint64Value: *v.Uint64}}, nil
-	case types.Float64:
-		return &osmiav1.Value{Kind: &osmiav1.Value_Float64Value{Float64Value: *v.Float64}}, nil
-	case types.Decimal:
-		return &osmiav1.Value{Kind: &osmiav1.Value_DecimalValue{DecimalValue: *v.Decimal}}, nil
-	case types.String:
-		return &osmiav1.Value{Kind: &osmiav1.Value_StringValue{StringValue: *v.String}}, nil
-	case types.Bytes:
-		b, err := hex.DecodeString(*v.Bytes)
-		if err != nil {
-			return nil, fmt.Errorf("a BYTES is not in hexadecimal: %w", err)
-		}
-		return &osmiav1.Value{Kind: &osmiav1.Value_BytesValue{BytesValue: b}}, nil
-	case types.UUID:
-		return &osmiav1.Value{Kind: &osmiav1.Value_UuidValue{UuidValue: *v.UUID}}, nil
-	case types.Timestamp:
-		t, err := history.ParseTimestamp(*v.Timestamp)
-		if err != nil {
-			return nil, err
-		}
-		return &osmiav1.Value{Kind: &osmiav1.Value_TimestampValue{TimestampValue: &timestamppb.Timestamp{Seconds: t.Unix(), Nanos: int32(t.Nanosecond())}}}, nil
-	case types.Date:
-		d, err := timeval.ParseDate(*v.Date)
-		if err != nil {
-			return nil, fmt.Errorf("a DATE is not in its text form: %w", err)
-		}
-		y, m, day := d.Civil()
-		return &osmiav1.Value{Kind: &osmiav1.Value_DateValue{DateValue: &date.Date{Year: int32(y), Month: int32(m), Day: int32(day)}}}, nil
-	case types.Interval:
-		iv, err := timeval.ParseInterval(*v.Interval)
-		if err != nil {
-			return nil, fmt.Errorf("an INTERVAL is not in its text form: %w", err)
-		}
-		micros := iv.Micros()
-		return &osmiav1.Value{Kind: &osmiav1.Value_IntervalValue{IntervalValue: &durationpb.Duration{Seconds: micros / 1e6, Nanos: int32(micros%1e6) * 1000}}}, nil
-	case types.JSON:
-		return &osmiav1.Value{Kind: &osmiav1.Value_JsonValue{JsonValue: *v.JSON}}, nil
-	case types.Array:
-		out, err := protoValues(*v.Array)
-		if err != nil {
-			return nil, err
-		}
-		return &osmiav1.Value{Kind: &osmiav1.Value_ArrayValue{ArrayValue: &osmiav1.ArrayValue{Values: out}}}, nil
-	case types.Struct:
-		out, err := protoValues(*v.Struct)
-		if err != nil {
-			return nil, err
-		}
-		return &osmiav1.Value{Kind: &osmiav1.Value_StructValue{StructValue: &osmiav1.StructValue{Fields: out}}}, nil
-	case types.Map:
-		out := make([]*osmiav1.MapEntry, len(*v.Map))
-		for i, e := range *v.Map {
-			k, err := ProtoValue(e.Key)
-			if err != nil {
-				return nil, err
-			}
-			x, err := ProtoValue(e.Value)
-			if err != nil {
-				return nil, err
-			}
-			out[i] = &osmiav1.MapEntry{Key: k, Value: x}
-		}
-		return &osmiav1.Value{Kind: &osmiav1.Value_MapValue{MapValue: &osmiav1.MapValue{Entries: out}}}, nil
+	t, ok := KindOf(v).SQLType()
+	if !ok {
+		return &osmiav1.Value{Kind: &osmiav1.Value_Null{Null: structpb.NullValue_NULL_VALUE}}, nil
 	}
-	return &osmiav1.Value{Kind: &osmiav1.Value_Null{Null: structpb.NullValue_NULL_VALUE}}, nil
+	// A Value holds the value of a key for a REF.
+	return t.Match(sqltypes.Cases[func() (*osmiav1.Value, error)]{
+		Bool: func() (*osmiav1.Value, error) {
+			return &osmiav1.Value{Kind: &osmiav1.Value_BoolValue{BoolValue: *v.Bool}}, nil
+		},
+		Int64: func() (*osmiav1.Value, error) {
+			return &osmiav1.Value{Kind: &osmiav1.Value_Int64Value{Int64Value: *v.Int64}}, nil
+		},
+		Uint64: func() (*osmiav1.Value, error) {
+			return &osmiav1.Value{Kind: &osmiav1.Value_Uint64Value{Uint64Value: *v.Uint64}}, nil
+		},
+		Float64: func() (*osmiav1.Value, error) {
+			return &osmiav1.Value{Kind: &osmiav1.Value_Float64Value{Float64Value: *v.Float64}}, nil
+		},
+		Decimal: func() (*osmiav1.Value, error) {
+			return &osmiav1.Value{Kind: &osmiav1.Value_DecimalValue{DecimalValue: *v.Decimal}}, nil
+		},
+		String: func() (*osmiav1.Value, error) {
+			return &osmiav1.Value{Kind: &osmiav1.Value_StringValue{StringValue: *v.String}}, nil
+		},
+		Bytes: func() (*osmiav1.Value, error) {
+			b, err := hex.DecodeString(*v.Bytes)
+			if err != nil {
+				return nil, fmt.Errorf("a BYTES is not in hexadecimal: %w", err)
+			}
+			return &osmiav1.Value{Kind: &osmiav1.Value_BytesValue{BytesValue: b}}, nil
+		},
+		Uuid: func() (*osmiav1.Value, error) {
+			return &osmiav1.Value{Kind: &osmiav1.Value_UuidValue{UuidValue: *v.UUID}}, nil
+		},
+		Timestamp: func() (*osmiav1.Value, error) {
+			t, err := history.ParseTimestamp(*v.Timestamp)
+			if err != nil {
+				return nil, err
+			}
+			return &osmiav1.Value{Kind: &osmiav1.Value_TimestampValue{TimestampValue: &timestamppb.Timestamp{Seconds: t.Unix(), Nanos: int32(t.Nanosecond())}}}, nil
+		},
+		Date: func() (*osmiav1.Value, error) {
+			d, err := timeval.ParseDate(*v.Date)
+			if err != nil {
+				return nil, fmt.Errorf("a DATE is not in its text form: %w", err)
+			}
+			y, m, day := d.Civil()
+			return &osmiav1.Value{Kind: &osmiav1.Value_DateValue{DateValue: &date.Date{Year: int32(y), Month: int32(m), Day: int32(day)}}}, nil
+		},
+		Interval: func() (*osmiav1.Value, error) {
+			iv, err := timeval.ParseInterval(*v.Interval)
+			if err != nil {
+				return nil, fmt.Errorf("an INTERVAL is not in its text form: %w", err)
+			}
+			micros := iv.Micros()
+			return &osmiav1.Value{Kind: &osmiav1.Value_IntervalValue{IntervalValue: &durationpb.Duration{Seconds: micros / 1e6, Nanos: int32(micros%1e6) * 1000}}}, nil
+		},
+		Json: func() (*osmiav1.Value, error) {
+			return &osmiav1.Value{Kind: &osmiav1.Value_JsonValue{JsonValue: *v.JSON}}, nil
+		},
+		Array: func() (*osmiav1.Value, error) {
+			out, err := protoValues(*v.Array)
+			if err != nil {
+				return nil, err
+			}
+			return &osmiav1.Value{Kind: &osmiav1.Value_ArrayValue{ArrayValue: &osmiav1.ArrayValue{Values: out}}}, nil
+		},
+		Struct: func() (*osmiav1.Value, error) {
+			out, err := protoValues(*v.Struct)
+			if err != nil {
+				return nil, err
+			}
+			return &osmiav1.Value{Kind: &osmiav1.Value_StructValue{StructValue: &osmiav1.StructValue{Fields: out}}}, nil
+		},
+		Map: func() (*osmiav1.Value, error) {
+			out := make([]*osmiav1.MapEntry, len(*v.Map))
+			for i, e := range *v.Map {
+				k, err := ProtoValue(e.Key)
+				if err != nil {
+					return nil, err
+				}
+				x, err := ProtoValue(e.Value)
+				if err != nil {
+					return nil, err
+				}
+				out[i] = &osmiav1.MapEntry{Key: k, Value: x}
+			}
+			return &osmiav1.Value{Kind: &osmiav1.Value_MapValue{MapValue: &osmiav1.MapValue{Entries: out}}}, nil
+		},
+	})()
 }
 
 // protoValues returns the values vs as values of osmia.v1.

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 )
 
 // KeySpaceKind identifies the physical KV keyspace family of a read or write.
@@ -127,7 +129,7 @@ func (r ShadowRow) Clone() ShadowRow {
 	vals := make([]Value, len(r.Values))
 	for i, v := range r.Values {
 		vals[i] = v
-		if v.Kind == StringArray {
+		if v.Kind == sqltypes.Array {
 			vals[i].Elems = slices.Clone(v.Elems)
 		}
 	}
@@ -287,7 +289,7 @@ func (db *ShadowDB) InsertRow(ten, tableName string, values []Value) (WriteFootp
 	row := ShadowRow{RowID: ts.NextRowID, Values: slices.Clone(values)}
 	ts.NextRowID++
 	for i, v := range row.Values {
-		if v.Kind == StringArray {
+		if v.Kind == sqltypes.Array {
 			row.Values[i].Elems = slices.Clone(v.Elems)
 		}
 	}
@@ -348,7 +350,7 @@ func (db *ShadowDB) ApplyMutation(m Mutation) (WriteFootprint, error) {
 		old := existing.Clone()
 		next := ShadowRow{RowID: old.RowID, Values: slices.Clone(m.NewValues)}
 		for i, v := range next.Values {
-			if v.Kind == StringArray {
+			if v.Kind == sqltypes.Array {
 				next.Values[i].Elems = slices.Clone(v.Elems)
 			}
 		}

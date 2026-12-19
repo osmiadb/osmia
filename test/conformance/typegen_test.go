@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 )
 
@@ -29,62 +30,40 @@ var seedFlag = flag.Uint64("seed", 0, "the seed of the generated types and value
 // fixedSeed is the seed that the property tests run with by default.
 const fixedSeed = 549
 
-// kind is a kind of type of the DB.
-type kind int
+// The kinds of the types of the DB are the types of the list of the types
+// of SQL, without their arguments.
 
-const (
-	kindBool kind = iota
-	kindInt64
-	kindUint64
-	kindDecimal
-	kindFloat64
-	kindString
-	kindBytes
-	kindUUID
-	kindTimestamp
-	kindDate
-	kindInterval
-	kindJSON
-	kindArray
-	kindStruct
-	kindMap
-)
-
-// kinds holds, for each kind, the name of its types, whether it has an
-// order, and whether its values have a text form that CAST writes as
-// STRING and reads back. A composite kind has the text form of JSON when
-// its parts have one.
-var kinds = [...]struct {
-	name          string
-	ordered, text bool
-}{
-	kindBool:      {"BOOL", true, true},
-	kindInt64:     {"INT64", true, true},
-	kindUint64:    {"UINT64", true, true},
-	kindDecimal:   {"DECIMAL", true, true},
-	kindFloat64:   {"FLOAT64", true, true},
-	kindString:    {"STRING", true, true},
-	kindBytes:     {"BYTES", true, false},
-	kindUUID:      {"UUID", true, true},
-	kindTimestamp: {"TIMESTAMP", true, true},
-	kindDate:      {"DATE", true, true},
-	kindInterval:  {"INTERVAL", true, true},
-	kindJSON:      {"JSON", false, true},
-	kindArray:     {"Array", false, false},
-	kindStruct:    {"Struct", false, false},
-	kindMap:       {"Map", false, false},
-}
+// textForms holds, for each kind, whether its values have a text form that
+// CAST writes as STRING and reads back. A composite kind has the text form
+// of JSON when its parts have one.
+var textForms = sqltypes.NewTable(sqltypes.Cases[bool]{
+	Bool:      true,
+	Int64:     true,
+	Uint64:    true,
+	Decimal:   true,
+	Float64:   true,
+	String:    true,
+	Bytes:     false,
+	Uuid:      true,
+	Timestamp: true,
+	Date:      true,
+	Interval:  true,
+	Json:      true,
+	Array:     false,
+	Struct:    false,
+	Map:       false,
+})
 
 // orderedKinds are the kinds with an order: the kinds of a primary key and
 // of the keys of a Map.
-var orderedKinds = []kind{kindBool, kindInt64, kindUint64, kindDecimal, kindFloat64, kindString, kindBytes, kindUUID, kindTimestamp, kindDate, kindInterval}
+var orderedKinds = []sqltypes.Type{sqltypes.Bool, sqltypes.Int64, sqltypes.Uint64, sqltypes.Decimal, sqltypes.Float64, sqltypes.String, sqltypes.Bytes, sqltypes.Uuid, sqltypes.Timestamp, sqltypes.Date, sqltypes.Interval}
 
 // scalarKinds are the kinds whose values hold no other value.
-var scalarKinds = append(slices.Clone(orderedKinds), kindJSON)
+var scalarKinds = append(slices.Clone(orderedKinds), sqltypes.Json)
 
 // sqlType is a type of the DB.
 type sqlType struct {
-	kind     kind
+	kind     sqltypes.Type
 	nullable bool
 	// precision and scale are the arguments of a DECIMAL.
 	precision, scale int
@@ -104,22 +83,30 @@ func (t *sqlType) String() string {
 		return "Nullable(" + t.nonNull().String() + ")"
 	}
 	// The other kinds have no argument.
-	//exhaustive:ignore
-	switch t.kind {
-	case kindDecimal:
-		return fmt.Sprintf("DECIMAL(%d, %d)", t.precision, t.scale)
-	case kindArray:
-		return "Array(" + t.elem.String() + ")"
-	case kindMap:
-		return "Map(" + t.key.String() + ", " + t.value.String() + ")"
-	case kindStruct:
-		fields := make([]string, len(t.fields))
-		for i, f := range t.fields {
-			fields[i] = "f" + strconv.Itoa(i) + " " + f.String()
-		}
-		return "Struct(" + strings.Join(fields, ", ") + ")"
-	}
-	return kinds[t.kind].name
+	name := func() string { return t.kind.Name() }
+	return t.kind.Match(sqltypes.Cases[func() string]{
+		Bool:      name,
+		Int64:     name,
+		Uint64:    name,
+		Decimal:   func() string { return fmt.Sprintf("DECIMAL(%d, %d)", t.precision, t.scale) },
+		Float64:   name,
+		String:    name,
+		Bytes:     name,
+		Uuid:      name,
+		Timestamp: name,
+		Date:      name,
+		Interval:  name,
+		Json:      name,
+		Array:     func() string { return "Array(" + t.elem.String() + ")" },
+		Struct: func() string {
+			fields := make([]string, len(t.fields))
+			for i, f := range t.fields {
+				fields[i] = "f" + strconv.Itoa(i) + " " + f.String()
+			}
+			return "Struct(" + strings.Join(fields, ", ") + ")"
+		},
+		Map: func() string { return "Map(" + t.key.String() + ", " + t.value.String() + ")" },
+	})()
 }
 
 // nonNull returns t without NULL.
@@ -131,13 +118,13 @@ func (t *sqlType) nonNull() *sqlType {
 
 // composite reports whether t is an Array, a Map, or a Struct.
 func (t *sqlType) composite() bool {
-	return t.kind == kindArray || t.kind == kindMap || t.kind == kindStruct
+	return t.kind == sqltypes.Array || t.kind == sqltypes.Map || t.kind == sqltypes.Struct
 }
 
 // canBeNullable reports whether a column can be of Nullable(t): a column
 // of an Array or a Map holds no NULL.
 func (t *sqlType) canBeNullable() bool {
-	return !t.nullable && t.kind != kindArray && t.kind != kindMap
+	return !t.nullable && t.kind != sqltypes.Array && t.kind != sqltypes.Map
 }
 
 // hasText reports whether a value of t has a text form that CAST writes as
@@ -148,27 +135,38 @@ func (t *sqlType) hasText() bool {
 	if t.composite() {
 		return t.hasJSON()
 	}
-	return kinds[t.kind].text
+	return textForms.Get(t.kind)
 }
 
 // hasJSON reports whether a value of t has a value of JSON: whether every
 // Map in t has STRING keys.
 func (t *sqlType) hasJSON() bool {
 	// The other kinds have no part.
-	//exhaustive:ignore
-	switch t.kind {
-	case kindArray:
-		return t.elem.hasJSON()
-	case kindMap:
-		return t.key.kind == kindString && t.value.hasJSON()
-	case kindStruct:
-		for _, f := range t.fields {
-			if !f.hasJSON() {
-				return false
+	scalar := func() bool { return true }
+	return t.kind.Match(sqltypes.Cases[func() bool]{
+		Bool:      scalar,
+		Int64:     scalar,
+		Uint64:    scalar,
+		Decimal:   scalar,
+		Float64:   scalar,
+		String:    scalar,
+		Bytes:     scalar,
+		Uuid:      scalar,
+		Timestamp: scalar,
+		Date:      scalar,
+		Interval:  scalar,
+		Json:      scalar,
+		Array:     func() bool { return t.elem.hasJSON() },
+		Struct: func() bool {
+			for _, f := range t.fields {
+				if !f.hasJSON() {
+					return false
+				}
 			}
-		}
-	}
-	return true
+			return true
+		},
+		Map: func() bool { return t.key.kind == sqltypes.String && t.value.hasJSON() },
+	})()
 }
 
 // genValue is a value of a type: as a client sends it, and as the server
@@ -216,12 +214,10 @@ const (
 
 // keyType returns a type of the kind k: k itself, or for DECIMAL, with
 // arguments from g.
-func (g *generator) keyType(k kind) *sqlType {
+func (g *generator) keyType(k sqltypes.Type) *sqlType {
 	t := &sqlType{kind: k}
 	// The other kinds have no argument.
-	//exhaustive:ignore
-	switch k {
-	case kindDecimal:
+	if k == sqltypes.Decimal {
 		t.precision = 1 + g.r.IntN(38)
 		t.scale = g.r.IntN(t.precision + 1)
 	}
@@ -238,16 +234,14 @@ func (g *generator) scalarTypes() []*sqlType {
 	var out []*sqlType
 	for _, k := range scalarKinds {
 		// The other kinds have no argument.
-		//exhaustive:ignore
-		switch k {
-		case kindDecimal:
-			for _, ps := range edgeDecimals {
-				out = append(out, &sqlType{kind: k, precision: ps[0], scale: ps[1]})
-			}
-			out = append(out, g.keyType(k))
-		default:
+		if k != sqltypes.Decimal {
 			out = append(out, &sqlType{kind: k})
+			continue
 		}
+		for _, ps := range edgeDecimals {
+			out = append(out, &sqlType{kind: k, precision: ps[0], scale: ps[1]})
+		}
+		out = append(out, g.keyType(k))
 	}
 	return out
 }
@@ -259,18 +253,18 @@ func (g *generator) randomType(depth int) *sqlType {
 	switch n := g.r.IntN(10); {
 	case depth > 0 && n < 2:
 		elem := g.randomType(depth - 1).nonNull()
-		for elem.kind == kindArray || elem.kind == kindJSON {
+		for elem.kind == sqltypes.Array || elem.kind == sqltypes.Json {
 			elem = g.randomType(depth - 1).nonNull()
 		}
-		t = &sqlType{kind: kindArray, elem: elem}
+		t = &sqlType{kind: sqltypes.Array, elem: elem}
 	case depth > 0 && n < 4:
 		key := g.keyType(orderedKinds[g.r.IntN(len(orderedKinds))])
 		if g.r.IntN(2) == 0 {
-			key = &sqlType{kind: kindString}
+			key = &sqlType{kind: sqltypes.String}
 		}
-		t = &sqlType{kind: kindMap, key: key, value: g.randomType(depth - 1).nonNull()}
+		t = &sqlType{kind: sqltypes.Map, key: key, value: g.randomType(depth - 1).nonNull()}
 	case depth > 0 && n < 6:
-		t = &sqlType{kind: kindStruct}
+		t = &sqlType{kind: sqltypes.Struct}
 		for range 1 + g.r.IntN(3) {
 			t.fields = append(t.fields, g.randomType(depth-1))
 		}
@@ -305,113 +299,127 @@ func (g *generator) value(t *sqlType) genValue {
 		return same(nullValue())
 	}
 	edge := g.r.IntN(2) == 0
-	switch t.kind {
-	case kindBool:
-		return same(boolValue(g.r.IntN(2) == 0))
-	case kindInt64:
-		v := int64(g.r.Uint64() >> g.r.IntN(64))
-		if edge {
-			v = []int64{math.MinInt64, math.MaxInt64, 0, 1, -1, math.MinInt64 + 1}[g.r.IntN(6)]
-		}
-		return same(int64Value(v))
-	case kindUint64:
-		v := g.r.Uint64() >> g.r.IntN(64)
-		if edge {
-			v = []uint64{0, 1, math.MaxUint64, 1 << 63, 1<<63 - 1}[g.r.IntN(5)]
-		}
-		return same(uint64Value(v))
-	case kindDecimal:
-		return g.decimal(t, edge)
-	case kindFloat64:
-		f := math.Float64frombits(g.r.Uint64())
-		if edge || math.IsNaN(f) || math.IsInf(f, 0) {
-			f = []float64{math.Copysign(0, -1), 0, 1, -1, 0.1, 1e21, 1e-7, math.MaxFloat64, -math.MaxFloat64,
-				math.SmallestNonzeroFloat64, -math.SmallestNonzeroFloat64, 0x1p-1022, 4503599627370496.5}[g.r.IntN(13)]
-		}
-		// FLOAT64 keeps -0.0 as 0.0.
-		return genValue{float64Value(f), float64Value(f + 0)}
-	case kindString:
-		return same(stringValue(g.text()))
-	case kindBytes:
-		b := make([]byte, g.r.IntN(6))
-		for i := range b {
-			b[i] = []byte{0, 1, 0x7f, 0x80, 0xff, byte(g.r.Uint32())}[g.r.IntN(6)]
-		}
-		return same(bytesValue(b...))
-	case kindUUID:
-		var u [16]byte
-		for i := range u {
-			u[i] = byte(g.r.Uint32())
-		}
-		if edge {
-			fill := byte(0xff * g.r.IntN(2))
+	return t.kind.Match(sqltypes.Cases[func() genValue]{
+		Bool: func() genValue {
+			return same(boolValue(g.r.IntN(2) == 0))
+		},
+		Int64: func() genValue {
+			v := int64(g.r.Uint64() >> g.r.IntN(64))
+			if edge {
+				v = []int64{math.MinInt64, math.MaxInt64, 0, 1, -1, math.MinInt64 + 1}[g.r.IntN(6)]
+			}
+			return same(int64Value(v))
+		},
+		Uint64: func() genValue {
+			v := g.r.Uint64() >> g.r.IntN(64)
+			if edge {
+				v = []uint64{0, 1, math.MaxUint64, 1 << 63, 1<<63 - 1}[g.r.IntN(5)]
+			}
+			return same(uint64Value(v))
+		},
+		Decimal: func() genValue {
+			return g.decimal(t, edge)
+		},
+		Float64: func() genValue {
+			f := math.Float64frombits(g.r.Uint64())
+			if edge || math.IsNaN(f) || math.IsInf(f, 0) {
+				f = []float64{math.Copysign(0, -1), 0, 1, -1, 0.1, 1e21, 1e-7, math.MaxFloat64, -math.MaxFloat64,
+					math.SmallestNonzeroFloat64, -math.SmallestNonzeroFloat64, 0x1p-1022, 4503599627370496.5}[g.r.IntN(13)]
+			}
+			// FLOAT64 keeps -0.0 as 0.0.
+			return genValue{float64Value(f), float64Value(f + 0)}
+		},
+		String: func() genValue {
+			return same(stringValue(g.text()))
+		},
+		Bytes: func() genValue {
+			b := make([]byte, g.r.IntN(6))
+			for i := range b {
+				b[i] = []byte{0, 1, 0x7f, 0x80, 0xff, byte(g.r.Uint32())}[g.r.IntN(6)]
+			}
+			return same(bytesValue(b...))
+		},
+		Uuid: func() genValue {
+			var u [16]byte
 			for i := range u {
-				u[i] = fill
+				u[i] = byte(g.r.Uint32())
 			}
-		}
-		return same(uuidValue(fmt.Sprintf("%x-%x-%x-%x-%x", u[0:4], u[4:6], u[6:8], u[8:10], u[10:16])))
-	case kindTimestamp:
-		return g.timestamp(edge)
-	case kindDate:
-		days := minDate + g.r.Int64N(maxDate-minDate+1)
-		if edge {
-			// 11016 is 2000-02-29.
-			days = []int64{minDate, maxDate, 0, -1, 11016}[g.r.IntN(5)]
-		}
-		y, m, d := time.Unix(days*86400, 0).UTC().Date()
-		return same(dateValue(int32(y), int32(m), int32(d)))
-	case kindInterval:
-		us := g.r.Int64N(2*maxInterval+1) - maxInterval
-		if edge {
-			us = []int64{-maxInterval, maxInterval, 0, 1, -1, 999999, -999999, -500000}[g.r.IntN(8)]
-		}
-		return same(intervalValue(us/1e6, int32(us%1e6)*1000))
-	case kindJSON:
-		doc := g.json(3)
-		if edge && g.r.IntN(2) == 0 {
-			// The JSON null is a value, and not the NULL of a Nullable(JSON).
-			doc = jsonNode{kind: 'n', text: "null"}
-		}
-		return genValue{jsonValue(doc.written(g)), jsonValue(doc.form())}
-	case kindArray:
-		var sent, want []*osmiav1.Value
-		for range g.r.IntN(4) {
-			e := g.value(t.elem)
-			sent, want = append(sent, e.sent), append(want, e.want)
-		}
-		return genValue{arrayValue(sent...), arrayValue(want...)}
-	case kindMap:
-		var keys, vals []genValue
-		for range g.r.IntN(4) {
-			k := g.value(t.key)
-			if !slices.ContainsFunc(keys, func(e genValue) bool { return compareKeys(t.key.kind, e.want, k.want) == 0 }) {
-				keys, vals = append(keys, k), append(vals, g.value(t.value))
+			if edge {
+				fill := byte(0xff * g.r.IntN(2))
+				for i := range u {
+					u[i] = fill
+				}
 			}
-		}
-		var sent []*osmiav1.Value
-		for i := range keys {
-			sent = append(sent, keys[i].sent, vals[i].sent)
-		}
-		// The server returns the entries in the order of the keys.
-		order := make([]int, len(keys))
-		for i := range order {
-			order[i] = i
-		}
-		slices.SortFunc(order, func(i, j int) int { return compareKeys(t.key.kind, keys[i].want, keys[j].want) })
-		var want []*osmiav1.Value
-		for _, i := range order {
-			want = append(want, keys[i].want, vals[i].want)
-		}
-		return genValue{mapValue(sent...), mapValue(want...)}
-	case kindStruct:
-		sent, want := make([]*osmiav1.Value, len(t.fields)), make([]*osmiav1.Value, len(t.fields))
-		for i, f := range t.fields {
-			v := g.value(f)
-			sent[i], want[i] = v.sent, v.want
-		}
-		return genValue{structValue(sent...), structValue(want...)}
-	}
-	panic(fmt.Sprintf("no value of the kind %d", t.kind))
+			return same(uuidValue(fmt.Sprintf("%x-%x-%x-%x-%x", u[0:4], u[4:6], u[6:8], u[8:10], u[10:16])))
+		},
+		Timestamp: func() genValue {
+			return g.timestamp(edge)
+		},
+		Date: func() genValue {
+			days := minDate + g.r.Int64N(maxDate-minDate+1)
+			if edge {
+				// 11016 is 2000-02-29.
+				days = []int64{minDate, maxDate, 0, -1, 11016}[g.r.IntN(5)]
+			}
+			y, m, d := time.Unix(days*86400, 0).UTC().Date()
+			return same(dateValue(int32(y), int32(m), int32(d)))
+		},
+		Interval: func() genValue {
+			us := g.r.Int64N(2*maxInterval+1) - maxInterval
+			if edge {
+				us = []int64{-maxInterval, maxInterval, 0, 1, -1, 999999, -999999, -500000}[g.r.IntN(8)]
+			}
+			return same(intervalValue(us/1e6, int32(us%1e6)*1000))
+		},
+		Json: func() genValue {
+			doc := g.json(3)
+			if edge && g.r.IntN(2) == 0 {
+				// The JSON null is a value, and not the NULL of a Nullable(JSON).
+				doc = jsonNode{kind: 'n', text: "null"}
+			}
+			return genValue{jsonValue(doc.written(g)), jsonValue(doc.form())}
+		},
+		Array: func() genValue {
+			var sent, want []*osmiav1.Value
+			for range g.r.IntN(4) {
+				e := g.value(t.elem)
+				sent, want = append(sent, e.sent), append(want, e.want)
+			}
+			return genValue{arrayValue(sent...), arrayValue(want...)}
+		},
+		Struct: func() genValue {
+			sent, want := make([]*osmiav1.Value, len(t.fields)), make([]*osmiav1.Value, len(t.fields))
+			for i, f := range t.fields {
+				v := g.value(f)
+				sent[i], want[i] = v.sent, v.want
+			}
+			return genValue{structValue(sent...), structValue(want...)}
+		},
+		Map: func() genValue {
+			var keys, vals []genValue
+			for range g.r.IntN(4) {
+				k := g.value(t.key)
+				if !slices.ContainsFunc(keys, func(e genValue) bool { return compareKeys(t.key.kind, e.want, k.want) == 0 }) {
+					keys, vals = append(keys, k), append(vals, g.value(t.value))
+				}
+			}
+			var sent []*osmiav1.Value
+			for i := range keys {
+				sent = append(sent, keys[i].sent, vals[i].sent)
+			}
+			// The server returns the entries in the order of the keys.
+			order := make([]int, len(keys))
+			for i := range order {
+				order[i] = i
+			}
+			slices.SortFunc(order, func(i, j int) int { return compareKeys(t.key.kind, keys[i].want, keys[j].want) })
+			var want []*osmiav1.Value
+			for _, i := range order {
+				want = append(want, keys[i].want, vals[i].want)
+			}
+			return genValue{mapValue(sent...), mapValue(want...)}
+		},
+	})()
 }
 
 // decimal returns a value of the DECIMAL type t from g: all nines, the
@@ -532,46 +540,60 @@ func (g *generator) text() string {
 // compareKeys compares a and b, values of the kind k with an order, as the
 // server returns them, in the order of the specification. It returns a
 // negative number when a is before b, and 0 when they are equal.
-func compareKeys(k kind, a, b *osmiav1.Value) int {
+func compareKeys(k sqltypes.Type, a, b *osmiav1.Value) int {
 	// The other kinds have no order.
-	//exhaustive:ignore
-	switch k {
-	case kindBool:
-		return cmp.Compare(b2i(a.GetBoolValue()), b2i(b.GetBoolValue()))
-	case kindInt64:
-		return cmp.Compare(a.GetInt64Value(), b.GetInt64Value())
-	case kindUint64:
-		return cmp.Compare(a.GetUint64Value(), b.GetUint64Value())
-	case kindDecimal:
-		// math/big is the independent reference of the decimal numbers.
-		x, okx := new(big.Rat).SetString(a.GetDecimalValue())
-		y, oky := new(big.Rat).SetString(b.GetDecimalValue())
-		if !okx || !oky {
-			panic(fmt.Sprintf("the DECIMAL texts %q and %q", a.GetDecimalValue(), b.GetDecimalValue()))
-		}
-		return x.Cmp(y)
-	case kindFloat64:
-		return cmp.Compare(a.GetFloat64Value(), b.GetFloat64Value())
-	case kindString:
-		return strings.Compare(a.GetStringValue(), b.GetStringValue())
-	case kindBytes:
-		return bytes.Compare(a.GetBytesValue(), b.GetBytesValue())
-	case kindUUID:
-		// The lowercase standard form has the bytes in their order, each in
-		// two hexadecimal digits.
-		return strings.Compare(a.GetUuidValue(), b.GetUuidValue())
-	case kindTimestamp:
-		x, y := a.GetTimestampValue(), b.GetTimestampValue()
-		return cmp.Or(cmp.Compare(x.GetSeconds(), y.GetSeconds()), cmp.Compare(x.GetNanos(), y.GetNanos()))
-	case kindDate:
-		x, y := a.GetDateValue(), b.GetDateValue()
-		return cmp.Or(cmp.Compare(x.GetYear(), y.GetYear()), cmp.Compare(x.GetMonth(), y.GetMonth()), cmp.Compare(x.GetDay(), y.GetDay()))
-	case kindInterval:
-		// The seconds and the nanos of a Duration have the same sign.
-		x, y := a.GetIntervalValue(), b.GetIntervalValue()
-		return cmp.Or(cmp.Compare(x.GetSeconds(), y.GetSeconds()), cmp.Compare(x.GetNanos(), y.GetNanos()))
-	}
-	panic(fmt.Sprintf("the kind %s has no order", kinds[k].name))
+	noOrder := func() int { panic(fmt.Sprintf("the kind %s has no order", k.Name())) }
+	return k.Match(sqltypes.Cases[func() int]{
+		Bool: func() int {
+			return cmp.Compare(b2i(a.GetBoolValue()), b2i(b.GetBoolValue()))
+		},
+		Int64: func() int {
+			return cmp.Compare(a.GetInt64Value(), b.GetInt64Value())
+		},
+		Uint64: func() int {
+			return cmp.Compare(a.GetUint64Value(), b.GetUint64Value())
+		},
+		Decimal: func() int {
+			// math/big is the independent reference of the decimal numbers.
+			x, okx := new(big.Rat).SetString(a.GetDecimalValue())
+			y, oky := new(big.Rat).SetString(b.GetDecimalValue())
+			if !okx || !oky {
+				panic(fmt.Sprintf("the DECIMAL texts %q and %q", a.GetDecimalValue(), b.GetDecimalValue()))
+			}
+			return x.Cmp(y)
+		},
+		Float64: func() int {
+			return cmp.Compare(a.GetFloat64Value(), b.GetFloat64Value())
+		},
+		String: func() int {
+			return strings.Compare(a.GetStringValue(), b.GetStringValue())
+		},
+		Bytes: func() int {
+			return bytes.Compare(a.GetBytesValue(), b.GetBytesValue())
+		},
+		Uuid: func() int {
+			// The lowercase standard form has the bytes in their order, each in
+			// two hexadecimal digits.
+			return strings.Compare(a.GetUuidValue(), b.GetUuidValue())
+		},
+		Timestamp: func() int {
+			x, y := a.GetTimestampValue(), b.GetTimestampValue()
+			return cmp.Or(cmp.Compare(x.GetSeconds(), y.GetSeconds()), cmp.Compare(x.GetNanos(), y.GetNanos()))
+		},
+		Date: func() int {
+			x, y := a.GetDateValue(), b.GetDateValue()
+			return cmp.Or(cmp.Compare(x.GetYear(), y.GetYear()), cmp.Compare(x.GetMonth(), y.GetMonth()), cmp.Compare(x.GetDay(), y.GetDay()))
+		},
+		Interval: func() int {
+			// The seconds and the nanos of a Duration have the same sign.
+			x, y := a.GetIntervalValue(), b.GetIntervalValue()
+			return cmp.Or(cmp.Compare(x.GetSeconds(), y.GetSeconds()), cmp.Compare(x.GetNanos(), y.GetNanos()))
+		},
+		Json:   noOrder,
+		Array:  noOrder,
+		Struct: noOrder,
+		Map:    noOrder,
+	})()
 }
 
 func b2i(b bool) int {

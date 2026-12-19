@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -89,25 +90,44 @@ type sigField struct {
 // sigOf returns the type t with the IDs of its fields.
 func sigOf(t types.Type) sigType {
 	s := sigType{nullable: t.Nullable()}
-	//exhaustive:ignore
-	switch t.Kind() {
-	case types.Struct:
-		s.kind = "Struct"
-		for _, f := range t.Fields() {
-			s.fields = append(s.fields, sigField{name: f.Name, id: f.ID, typ: sigOf(f.Type)})
-		}
-	case types.Array:
-		s.kind = "Array"
-		e := sigOf(t.Elem())
-		s.elem = &e
-	case types.Map:
-		s.kind = "Map"
-		s.key = t.Key().String()
-		e := sigOf(t.Value())
-		s.elem = &e
-	default:
-		s.kind = t.NonNull().String()
+	// A type without a field takes its text as its kind.
+	scalar := func() { s.kind = t.NonNull().String() }
+	typ, ok := t.Kind().SQLType()
+	if !ok {
+		scalar()
+		return s
 	}
+	typ.Match(sqltypes.Cases[func()]{
+		Bool:      scalar,
+		Int64:     scalar,
+		Uint64:    scalar,
+		Decimal:   scalar,
+		Float64:   scalar,
+		String:    scalar,
+		Bytes:     scalar,
+		Uuid:      scalar,
+		Timestamp: scalar,
+		Date:      scalar,
+		Interval:  scalar,
+		Json:      scalar,
+		Array: func() {
+			s.kind = "Array"
+			e := sigOf(t.Elem())
+			s.elem = &e
+		},
+		Struct: func() {
+			s.kind = "Struct"
+			for _, f := range t.Fields() {
+				s.fields = append(s.fields, sigField{name: f.Name, id: f.ID, typ: sigOf(f.Type)})
+			}
+		},
+		Map: func() {
+			s.kind = "Map"
+			s.key = t.Key().String()
+			e := sigOf(t.Value())
+			s.elem = &e
+		},
+	})()
 	return s
 }
 
@@ -312,7 +332,6 @@ const OriginNow = "NOW()"
 // its definition and type, or OriginNow. An action that the load does not
 // send fails with errNotRun.
 func (sh *TableShape) Alter(s *syntax.SchemaAlteration, origin func(*syntax.ColumnDef, types.Type) (string, error), resolveType TypeResolver, resolveTable func(string) (*catalog.Table, error)) error {
-	//exhaustive:ignore
 	switch s.Action {
 	case syntax.AlterRenameTable:
 		return nil
@@ -448,6 +467,8 @@ func (sh *TableShape) Alter(s *syntax.SchemaAlteration, origin func(*syntax.Colu
 			return fmt.Errorf("the table has no constraint %s", name)
 		}
 		return nil
+	case syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL, syntax.AlterAddIndex, syntax.AlterRebuildIndex,
+		syntax.AlterAddConstraint, syntax.AlterRebuildConstraint, syntax.AlterSetTTL, syntax.AlterDropTTL:
 	}
 	return NotRunForm("ALTER TABLE ... %s", s.Action)
 }
@@ -474,7 +495,6 @@ func (sh *TableShape) alterField(s *syntax.SchemaAlteration, resolveType TypeRes
 	}
 	last := path[len(path)-1]
 	at := slices.IndexFunc(st.fields, func(f sigField) bool { return f.name == last })
-	//exhaustive:ignore
 	switch s.Action {
 	case syntax.AlterAddField:
 		if at >= 0 {
@@ -499,6 +519,12 @@ func (sh *TableShape) alterField(s *syntax.SchemaAlteration, resolveType TypeRes
 			return fmt.Errorf("the Struct has no field %s", last)
 		}
 		st.fields = slices.Delete(st.fields, at, at+1)
+	case syntax.AlterAddColumn, syntax.AlterDropColumn, syntax.AlterRenameTable, syntax.AlterRenameColumn,
+		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterSetDataType, syntax.AlterDropExpression,
+		syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL, syntax.AlterAddIndex, syntax.AlterDropIndex,
+		syntax.AlterRebuildIndex, syntax.AlterAddConstraint, syntax.AlterDropConstraint, syntax.AlterRebuildConstraint,
+		syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterAddLink, syntax.AlterDropLink:
+		return fmt.Errorf("the action %s changes no field", s.Action)
 	}
 	return nil
 }

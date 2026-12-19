@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -208,11 +209,11 @@ func elemType(t types.Type) types.Type {
 	if t.Kind() == 0 {
 		return t
 	}
-	//exhaustive:ignore
-	switch t = t.ValueType().NonNull(); t.Kind() {
-	case types.Array:
+	t = t.ValueType().NonNull()
+	if t.Kind() == types.Array {
 		return t.Elem().ValueType()
-	case types.Map:
+	}
+	if t.Kind() == types.Map {
 		return t.Value().ValueType()
 	}
 	return types.Type{}
@@ -553,8 +554,6 @@ func (u *unparser) fold(e *syntax.Fold, sc *uscope) types.Type {
 			u.fail(errors.New("a step .name or .(...) of a Fold has no binding"))
 			return types.Type{}
 		}
-		// The operators of arithmetic take the default.
-		//exhaustive:ignore
 		switch s.Op {
 		case syntax.OpIndex:
 			u.w("[")
@@ -575,10 +574,14 @@ func (u *unparser) fold(e *syntax.Fold, sc *uscope) types.Type {
 			}
 			u.expr(s.Y, sc)
 			cur = types.Type{}
-		default:
+		case syntax.OpAdd, syntax.OpSub, syntax.OpMul, syntax.OpDiv, syntax.OpMod:
 			u.w(" ", binaryOps[s.Op], " ")
 			u.operand(s.Y, sc)
 			cur = types.Type{}
+		case syntax.OpEq, syntax.OpNe, syntax.OpLt, syntax.OpLe, syntax.OpGt, syntax.OpGe,
+			syntax.OpDistinct, syntax.OpNotDistinct:
+			u.fail(fmt.Errorf("a step of a Fold has the operator %d of a Binary", s.Op))
+			return types.Type{}
 		}
 	}
 	return cur
@@ -629,37 +632,50 @@ func (u *unparser) call(e *syntax.Call, sc *uscope) {
 
 // typeText returns the text of the type t of a statement.
 func typeText(t *syntax.Type) string {
-	//exhaustive:ignore
-	switch t.Kind {
-	case syntax.TypeDecimal:
-		return "DECIMAL(" + t.Precision.Text + ", " + t.Scale.Text + ")"
-	case syntax.TypeArray:
-		return "Array(" + typeText(t.Elem) + ")"
-	case syntax.TypeNullable:
+	if t.Kind == syntax.TypeNullable {
 		return "Nullable(" + typeText(t.Elem) + ")"
-	case syntax.TypeMap:
-		return "Map(" + typeText(t.Key) + ", " + typeText(t.Elem) + ")"
-	case syntax.TypeStruct:
-		fields := make([]string, len(t.Fields))
-		for i, f := range t.Fields {
-			fields[i] = ident(f.Name) + " " + typeText(f.Type)
-		}
-		return "Struct(" + strings.Join(fields, ", ") + ")"
-	case syntax.TypeNamed:
+	}
+	if t.Kind == syntax.TypeNamed {
 		if t.Name.Schema != nil {
 			return ident(t.Name.Schema) + "." + ident(t.Name.Name)
 		}
 		return ident(t.Name.Name)
 	}
-	return simpleTypeNames[t.Kind]
-}
-
-// simpleTypeNames holds the name of each type of a statement that has no
-// argument and no part.
-var simpleTypeNames = map[syntax.TypeKind]string{
-	syntax.TypeBool: "BOOL", syntax.TypeInt64: "INT64", syntax.TypeUint64: "UINT64", syntax.TypeFloat64: "FLOAT64",
-	syntax.TypeString: "STRING", syntax.TypeBytes: "BYTES", syntax.TypeUUID: "UUID", syntax.TypeTimestamp: "TIMESTAMP",
-	syntax.TypeDate: "DATE", syntax.TypeInterval: "INTERVAL", syntax.TypeJSON: "JSON",
+	typ, ok := sqlTypeOf(t.Kind)
+	if !ok {
+		panic(fmt.Sprintf("harness: a type of the kind %d, which the check does not know", t.Kind))
+	}
+	// The other types have no argument and no part.
+	simple := func() string { return typ.Name() }
+	return typ.Match(sqltypes.Cases[func() string]{
+		Bool:   simple,
+		Int64:  simple,
+		Uint64: simple,
+		Decimal: func() string {
+			return "DECIMAL(" + t.Precision.Text + ", " + t.Scale.Text + ")"
+		},
+		Float64:   simple,
+		String:    simple,
+		Bytes:     simple,
+		Uuid:      simple,
+		Timestamp: simple,
+		Date:      simple,
+		Interval:  simple,
+		Json:      simple,
+		Array: func() string {
+			return "Array(" + typeText(t.Elem) + ")"
+		},
+		Struct: func() string {
+			fields := make([]string, len(t.Fields))
+			for i, f := range t.Fields {
+				fields[i] = ident(f.Name) + " " + typeText(f.Type)
+			}
+			return "Struct(" + strings.Join(fields, ", ") + ")"
+		},
+		Map: func() string {
+			return "Map(" + typeText(t.Key) + ", " + typeText(t.Elem) + ")"
+		},
+	})()
 }
 
 // query prints the query q in the level outer around it.

@@ -1167,7 +1167,7 @@ const (
 	cmdTestPolicy           = cmdPolicy + ", and in their tests the test-only helpers of internal/testkit/ and of those packages"
 	conformancePolicy       = "test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/testkit/procrunner, internal/environment/clock, internal/gen/osmia/v1/..., and internal/gen/defs/..."
 	conformanceModulePolicy = "test/conformance may import of the module only test/querygen and test/rangegen"
-	generatorPolicy         = "the code of test/querygen and test/rangegen, which test/conformance runs, may import only internal/format/keyspace/bitmap, internal/testkit/choice, and internal/testkit/testport"
+	generatorPolicy         = "the code of test/querygen and test/rangegen, which test/conformance runs, may import only internal/format/keyspace/bitmap, internal/gen/defs/sqltypes, internal/testkit/choice, and internal/testkit/testport"
 	generatorModulePolicy   = "the code of test/querygen and test/rangegen, which test/conformance runs, may import no package of the module outside internal/"
 	boundaryPolicy          = "test/boundary may import only internal/journal/..., internal/format/logentry, internal/environment/..., and internal/testkit/..."
 	checkPolicy             = "test/harness/check may import only the packages of internal/ that tools/archcheck lists for it, and no binder, planner, executor, Adjudicator, node, or server"
@@ -1319,11 +1319,12 @@ func conformanceAllowedModule(to string) bool {
 // generatorInternal are the packages of internal/ that the code of the
 // generators test/querygen and test/rangegen may import. Black-box
 // conformance tests run the generators, so the code of the generators
-// imports no package that runs the server: only a byte format, the choices
-// of a test, and the test ports. Their own test files run a node and may
-// import more.
+// imports no package that runs the server: only a byte format, the
+// generated list of the types of SQL, the choices of a test, and the test
+// ports. Their own test files run a node and may import more.
 var generatorInternal = []string{
 	"format/keyspace/bitmap",
+	"gen/defs/sqltypes",
 	"testkit/choice",
 	"testkit/testport",
 }

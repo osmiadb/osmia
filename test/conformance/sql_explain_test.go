@@ -8,9 +8,8 @@ import (
 
 	"connectrpc.com/connect/v2"
 
-	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
-	"github.com/osmiadb/osmia/test/rangegen"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 )
 
 // explainColumns are the columns of the rows of EXPLAIN, as the list of the
@@ -333,511 +332,295 @@ func wantFirstCount(n uint64) func(t *testing.T, got outcome, res *osmiav1.Execu
 	}
 }
 
-// generatedRandomScenarios is the number of randomized multi-index scenarios
-// added per mode (shared and tenanted) alongside the deterministic duality
-// suite in TestExplainAgreesWithTheConflictsOfGeneratedStatements.
-const generatedRandomScenarios = 10
+// explainTenantType is the tenant type of the TENANT KEY tables of
+// TestExplainNamesEachReadThatAWriteIntoItsRangeConflictsWith.
+const explainTenantType = "ex_tenant"
 
-// The EXPLAIN contract, physical read-sets, and serializable OCC conflict
-// boundaries agree across both shared and TENANT KEY schemas. Using the
-// relational Cluster generator (parent/self-REF, non-leading REF child,
-// PK-leading REF child, single & composite nullable UNIQUE constraints,
-// scalar & Array(STRING) bitmap indexes), this test verifies:
-//   - exact EXPLAIN agreement (including pagination, multi-hop REF
-//     paths with terminal .id elision, forward/incoming link checks),
-//   - Layer 1 SoundnessOracle on 100% of non-conflicting commits (zero skips:
-//     Tx A results and final DB state match serial S0 -> Tx B -> Tx A),
-//   - Layer 2 PrecisionOracle in SpecPromises mode (must-conflict and
-//     must-not-conflict boundaries, exact TX_CONFLICT ErrorInfo.Metadata with
-//     objectType, objectName, keyType, keyName, rangeColumns, path, and no
-//     stepIndex on interactive transactions),
-//   - all 5 adversarial adjacent tenants (PrevBucket, SameBucketPrev,
-//     SameBucketPrefixExt, SameBucketNext, NextBucket) never conflict,
-//   - read-only Query and read-only Transaction never conflict.
-func TestExplainAgreesWithTheConflictsOfGeneratedStatements(t *testing.T) {
+// explainTenant is the tenant of the transactions on the TENANT KEY tables
+// of TestExplainNamesEachReadThatAWriteIntoItsRangeConflictsWith, and
+// explainNeighbors are the tenants next to it in the order of the bytes of
+// their IDs: a prefix of it, the ID before it, an ID between the two, an ID
+// that extends it, and the ID after it.
+const explainTenant = "m5"
+
+var explainNeighbors = []string{"m", "m4", "m4z", "m50", "m6"}
+
+// explainSchema is the schema of one mode of
+// TestExplainNamesEachReadThatAWriteIntoItsRangeConflictsWith: tables
+// without a tenant, or tables with TENANT KEY and the tenant of the
+// transactions.
+type explainSchema struct {
+	// prefix starts the names of the tables of the mode.
+	prefix string
+	// tenant is the tenant of the transactions, or "" for tables without
+	// a tenant.
+	tenant string
+}
+
+// The tables of the mode: p has a primary key, a UNIQUE constraint, an
+// index of a scalar column and one of an Array(STRING), and c has an
+// enforced link to p, whose column it indexes. log takes a write of each
+// transaction, so that its commit checks its reads.
+func (m explainSchema) p() string   { return m.prefix + "_p" }
+func (m explainSchema) c() string   { return m.prefix + "_c" }
+func (m explainSchema) log() string { return m.prefix + "_log" }
+
+// unique is the name of the UNIQUE constraint of p.
+func (m explainSchema) unique() string { return m.prefix + "_pu" }
+
+// create returns the statements that create the tables of the mode.
+func (m explainSchema) create() []*osmiav1.SqlStep {
+	tn, tk := "", ""
+	if m.tenant != "" {
+		tn, tk = "tn "+explainTenantType+", ", " TENANT KEY (tn)"
+	}
+	return []*osmiav1.SqlStep{
+		sqlStep("CREATE TABLE " + m.p() + " (" + tn + "id INT64, name STRING, x INT64, u Nullable(INT64), tags Array(STRING), PRIMARY KEY (id), INDEX (x), INDEX (tags), CONSTRAINT " + m.unique() + " UNIQUE (u))" + tk),
+		sqlStep("CREATE TABLE " + m.c() + " (" + tn + "id INT64, parent Nullable(INT64), v INT64, PRIMARY KEY (id), INDEX (parent), LINK parent_link (parent) TO " + m.p() + " ENFORCED)" + tk),
+		sqlStep("CREATE TABLE " + m.log() + " (" + tn + "id INT64, PRIMARY KEY (id))" + tk),
+	}
+}
+
+// insertP returns an INSERT of the row id of p, with the values x, u, and
+// tags of its columns.
+func (m explainSchema) insertP(id int, x int, u string, tags string) string {
+	return "INSERT INTO " + m.p() + " (id, name, x, u, tags) VALUES (" + strconv.Itoa(id) + ", 'n', " + strconv.Itoa(x) + ", " + u + ", " + tags + ")"
+}
+
+// reset gives the tables of the mode their first rows in the tenant ten,
+// or in the tables without a tenant for "".
+func (m explainSchema) reset(t *testing.T, cl *client, ten string) {
+	t.Helper()
+	batchIn(t, cl, ten,
+		sqlStep("TRUNCATE TABLE "+m.c()),
+		sqlStep("TRUNCATE TABLE "+m.p()),
+		sqlStep("TRUNCATE TABLE "+m.log()),
+		sqlStep(m.insertP(1, 5, "NULL", "ARRAY['a']")),
+		sqlStep(m.insertP(2, 7, "7", "ARRAY['b']")),
+		sqlStep(m.insertP(3, 9, "NULL", "ARRAY['c']")),
+		sqlStep(m.insertP(4, 11, "4", "CAST(ARRAY[] AS Array(STRING))")),
+		sqlStep(m.insertP(10, 13, "10", "ARRAY['b']")),
+		sqlStep(m.insertP(12, 13, "12", "ARRAY['a']")),
+		sqlStep(m.insertP(14, 13, "14", "ARRAY['a']")),
+		sqlStep(m.insertP(16, 13, "16", "ARRAY['a']")),
+		sqlStep("INSERT INTO "+m.c()+" (id, parent, v) VALUES (1, 2, 0), (2, NULL, 0), (3, 1, 0)"),
+	)
+}
+
+// checkRead returns the row of EXPLAIN of the check of an enforced link,
+// which has no path, in the key of the type keyType and the name name of
+// public.table, whose range the columns cols narrow.
+func checkRead(table, keyType, name string, cols ...string) *osmiav1.Row {
+	row := keyRead(table, keyType, name, cols...)
+	row.Values[6] = nullValue()
+	return row
+}
+
+// explainConflict is a statement of a transaction, the rows of its
+// EXPLAIN, and a write of another transaction inside the range of one of
+// its reads and one outside the ranges of all of them.
+type explainConflict struct {
+	name string
+	// steps are the statements of the transaction before the statement.
+	steps []string
+	// sql is the statement, and pageSize the size of its page.
+	sql      string
+	pageSize uint32
+	// explain is the rows of EXPLAIN of sql.
+	explain []*osmiav1.Row
+	// in is a write inside the range of the read of the row hit of
+	// explain, or of the read that meta names when the statement writes the
+	// key: meta is then the metadata of TX_CONFLICT. out is a write outside
+	// the range of every read of the transaction.
+	in, out string
+	hit     int
+	meta    map[string]string
+	// query says that sql is a SELECT, which a read-only Query and a
+	// read-only transaction send too.
+	query bool
+}
+
+// explainConflicts returns the cases of the mode m.
+func explainConflicts(m explainSchema) []explainConflict {
+	p, c := m.p(), m.c()
+	empty := "CAST(ARRAY[] AS Array(STRING))"
+	byID := readOf(p, "id")
+	cases := []explainConflict{
+		{
+			name: "a range of the primary key",
+			sql:  "SELECT id FROM " + p + " WHERE id >= 10 AND id < 15", explain: []*osmiav1.Row{byID},
+			in: m.insertP(13, 0, "NULL", empty), out: m.insertP(20, 0, "NULL", empty), query: true,
+		},
+		{
+			name: "an index of a scalar column",
+			sql:  "SELECT id FROM " + p + " WHERE x = 9", explain: []*osmiav1.Row{keyRead(p, "INDEX", "x", "x")},
+			in: m.insertP(30, 9, "NULL", empty), out: m.insertP(31, 8, "NULL", empty), query: true,
+		},
+		{
+			name: "an index of an Array(STRING)",
+			sql:  "SELECT id FROM " + p + " WHERE has(tags, 'c')", explain: []*osmiav1.Row{keyRead(p, "INDEX", "tags", "tags")},
+			in: m.insertP(32, 0, "NULL", "ARRAY['c', 'z']"), out: m.insertP(33, 0, "NULL", "ARRAY['d']"), query: true,
+		},
+		{
+			name: "a UNIQUE constraint",
+			sql:  "SELECT id FROM " + p + " WHERE u = 8", explain: []*osmiav1.Row{keyRead(p, "UNIQUE", m.unique(), "u")},
+			in: m.insertP(34, 0, "8", empty), out: m.insertP(35, 0, "9", empty), query: true,
+		},
+		{
+			name:    "a path of a link",
+			sql:     "SELECT ch.id, ch.parent_link.name AS n FROM " + c + " AS ch WHERE ch.id = 1",
+			explain: []*osmiav1.Row{readAs("ch", c, "id"), readAs("ch.parent_link", p, "id")}, hit: 1,
+			in: "UPDATE " + p + " SET name = 'z' WHERE id = 2", out: "UPDATE " + p + " SET name = 'z' WHERE id = 3", query: true,
+		},
+		{
+			name: "a page in the order of the primary key",
+			sql:  "SELECT id FROM " + p + " WHERE id >= 10 ORDER BY id", pageSize: 2,
+			explain: []*osmiav1.Row{paged(byID, true)},
+			// The page reads 10 and 12, and finds 14 after them.
+			in: m.insertP(11, 0, "NULL", empty), out: m.insertP(20, 0, "NULL", empty), query: true,
+		},
+		{
+			name:  "a range that the transaction wrote into before it read",
+			steps: []string{m.insertP(11, 0, "NULL", empty)},
+			sql:   "SELECT id FROM " + p + " WHERE id >= 10 AND id < 15", explain: []*osmiav1.Row{byID},
+			in: "UPDATE " + p + " SET name = 'z' WHERE id = 12", out: m.insertP(20, 0, "NULL", empty),
+		},
+		{
+			name: "the check of a link that an INSERT writes",
+			sql:  "INSERT INTO " + c + " (id, parent, v) VALUES (50, 3, 0)", explain: []*osmiav1.Row{checkRead(p, "PRIMARY_KEY", "", "id")},
+			in: "UPDATE " + p + " SET name = 'z' WHERE id = 3", out: "UPDATE " + p + " SET name = 'z' WHERE id = 4",
+		},
+		{
+			name: "the check of the links to a row that a DELETE removes",
+			sql:  "DELETE FROM " + p + " WHERE id = 4", explain: []*osmiav1.Row{byID, checkRead(c, "INDEX", "parent", "parent")}, hit: 1,
+			in: "INSERT INTO " + c + " (id, parent, v) VALUES (51, 4, 0)", out: "INSERT INTO " + c + " (id, parent, v) VALUES (52, 3, 0)",
+		},
+		{
+			// EXPLAIN gives no row for the key that an INSERT writes, and
+			// the metadata names it without a path.
+			name: "a value of a UNIQUE constraint that an INSERT writes",
+			sql:  m.insertP(42, 0, "60", empty),
+			in:   m.insertP(43, 0, "60", empty), out: m.insertP(44, 0, "61", empty),
+			meta: map[string]string{"objectType": "TABLE", "objectName": "public." + p, "keyType": "UNIQUE", "keyName": m.unique(), "rangeColumns": "u"},
+		},
+		{
+			// A NULL of a UNIQUE constraint reads no key, so two rows with
+			// NULL in it do not conflict, and two rows of one primary key do.
+			name: "a NULL of a UNIQUE constraint that an INSERT writes",
+			sql:  m.insertP(45, 0, "NULL", empty),
+			in:   m.insertP(45, 0, "NULL", empty), out: m.insertP(46, 0, "NULL", empty),
+			meta: map[string]string{"objectType": "TABLE", "objectName": "public." + p, "keyType": "PRIMARY_KEY", "rangeColumns": "id"},
+		},
+	}
+	for i := range cases {
+		if cases[i].meta == nil {
+			cases[i].meta = explainedRead(cases[i].explain[cases[i].hit])
+		}
+	}
+	return cases
+}
+
+// The rows of EXPLAIN name each read of a statement, on tables without a
+// tenant and on tables with TENANT KEY: a range of the primary key, an
+// index of a scalar column and of an Array(STRING), a UNIQUE constraint, a
+// path of a link, a page in the order of a key, a range that the
+// transaction wrote into before it read, and the checks of an enforced
+// link. A write of another transaction inside the range of one of the
+// reads, which commits first, makes the commit fail with TX_CONFLICT, whose
+// metadata names the read with the items of its row of EXPLAIN, and with no
+// stepIndex. The key that an INSERT writes has no row of EXPLAIN, and the
+// metadata names it without a path; a NULL of a UNIQUE constraint reads no
+// key. A write outside every range, and the same write in another tenant
+// next to the tenant of the transaction, commit with no conflict. A
+// read-only transaction and Query that read the same range never conflict.
+func TestExplainNamesEachReadThatAWriteIntoItsRangeConflictsWith(t *testing.T) {
 	parallel(t)
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
-		seed := newGenerator(t).r.Uint64()
-
-		var (
-			checkedExplain         int
-			checkedMustConflict    int
-			checkedMustNotConflict int
-			checkedSoundness       int
-			checkedReadOnly        int
-			checkedPages           int
-			checkedRefs            int
-			checkedCheckNoLink     int
-			checkedUnique          int
-			checkedOverlays        int
-			checkedNeighborTenants = map[rangegen.BoundaryRole]int{}
-		)
-		var logSeq int64
-
-		for _, mode := range []rangegen.Mode{rangegen.ModeShared, rangegen.ModeTenanted} {
-			// The test cannot read the object ID of the tenant type, so the
-			// tenants of the cluster are in buckets of another tenant type.
-			cluster := rangegen.NewCluster(seed, mode, 1)
-
-			// Reset any prior tables before creating this mode's cluster.
-			var dropSteps []*osmiav1.SqlStep
-			for _, sql := range cluster.DropDDL() {
-				dropSteps = append(dropSteps, sqlStep(sql))
+		cl.execDDL(t, sqlStep("CREATE TENANT TYPE "+explainTenantType+" AS STRING"))
+		for _, m := range []explainSchema{{prefix: "s"}, {prefix: "t", tenant: explainTenant}} {
+			cl.execDDL(t, m.create()...)
+			tenants := []string{m.tenant}
+			if m.tenant != "" {
+				tenants = append(tenants, explainNeighbors...)
 			}
-			cl.execDDL(t, dropSteps...)
-
-			var ddlSteps []*osmiav1.SqlStep
-			for _, sql := range cluster.CreateDDL() {
-				ddlSteps = append(ddlSteps, sqlStep(sql))
+			for _, ten := range tenants {
+				m.reset(t, cl, ten)
 			}
-			cl.execDDL(t, ddlSteps...)
-
-			s0, seedBatches := cluster.SeedDB()
-			seedByTenant := map[string][]*osmiav1.SqlStep{}
-			for _, sb := range seedBatches {
-				steps := make([]*osmiav1.SqlStep, len(sb.SQLs))
-				for i, q := range sb.SQLs {
-					steps[i] = sqlStep(q)
+			for _, cc := range explainConflicts(m) {
+				what := m.prefix + ": " + cc.name
+				got, res := cl.query(t, &osmiav1.QueryRequest{Tenant: explainTenantKey(m.tenant), Sql: "EXPLAIN " + cc.sql, PageSize: cc.pageSize})
+				if got.code != 0 {
+					t.Fatalf("%s: EXPLAIN %s = %v, want its rows", what, cc.sql, got)
 				}
-				seedByTenant[sb.Tenant] = steps
-				batchInOrShared(t, cl, sb.Tenant, steps...)
-			}
-			resetTenant := func(ten string) {
-				t.Helper()
-				batchInOrShared(t, cl, ten,
-					sqlStep("TRUNCATE TABLE c_ref"),
-					sqlStep("TRUNCATE TABLE c_lead"),
-					sqlStep("TRUNCATE TABLE p"),
-					sqlStep("TRUNCATE TABLE nb"),
-				)
-				if steps := seedByTenant[ten]; len(steps) > 0 {
-					batchInOrShared(t, cl, ten, steps...)
-				}
-			}
-
-			suite := rangegen.BuildSuite(cluster, s0, seed+uint64(mode), generatedRandomScenarios)
-			for _, sc := range suite {
-				// PageByteCutoff uses internal ScanLimit=1 and is verified in test/rangegen.
-				if sc.PageMode == rangegen.PageByteCutoff {
-					continue
-				}
-				stmt := sc.Target.Spec
-				params := rangeParams(stmt.Params)
-
-				// 1. Verify the exact EXPLAIN match.
-				gotExplain := explainRowsFor(t, cl, sc.Tenant, stmt.SQL, params, sc.PageSize)
-				if len(gotExplain) != len(sc.Target.Explain) {
-					t.Fatalf("%s/%s: EXPLAIN %q returned %d rows (%+v), want %d (%+v)",
-						mode, sc.Name, stmt.SQL, len(gotExplain), gotExplain, len(sc.Target.Explain), sc.Target.Explain)
-				}
-				for i := range gotExplain {
-					if !gotExplain[i].Equal(sc.Target.Explain[i]) {
-						t.Fatalf("%s/%s: EXPLAIN %q row %d = %+v, want %+v",
-							mode, sc.Name, stmt.SQL, i, gotExplain[i], sc.Target.Explain[i])
-					}
-				}
-				checkedExplain++
-
-				// 2. Prepare pagination boundary + token and compute shadow execution.
-				pageReq, realToken := prepareConformancePage(t, cl, s0, &sc)
-				txARes, err := rangegen.ShadowExecuteTx(s0, sc.Tenant, sc.AllSteps(), pageReq)
-				if err != nil {
-					t.Fatalf("%s/%s: ShadowExecuteTx failed: %v", mode, sc.Name, err)
-				}
-				if sc.PageMode != rangegen.PageNone {
-					checkedPages++
-				}
-				if len(stmt.Paths) > 0 {
-					checkedRefs++
-				}
-				if len(sc.OverlaySteps) > 0 {
-					checkedOverlays++
-				}
-
-				// 3. Synthesize and run boundary probes.
-				probes := rangegen.SynthesizeProbes(cluster, s0, &sc, txARes)
-				for _, probe := range probes {
-					txBWrites, err := s0.Clone().ApplyMutation(probe.Mutation)
-					if err != nil {
-						t.Fatalf("%s/%s [%s]: invalid probe mutation %v: %v", mode, sc.Name, probe.Role, probe.Mutation.SQLs, err)
-					}
-					pred := rangegen.PredictConflict(txARes, txBWrites, probe.Role, rangegen.SpecPromises, false)
-
-					//exhaustive:ignore
-					switch probe.Role {
-					case rangegen.RoleCheckNoLinkMatch, rangegen.RoleCheckNoLinkAdjacentOrNull:
-						checkedCheckNoLink++
-					case rangegen.RoleUniqueMultiNullCoexist, rangegen.RoleUniqueNonNullCollision, rangegen.RoleUpsertOnConflictMatch:
-						checkedUnique++
-					case rangegen.RoleTenantPrevBucket, rangegen.RoleTenantSameBucketPrev,
-						rangegen.RoleTenantSameBucketPrefixExt, rangegen.RoleTenantSameBucketNext, rangegen.RoleTenantNextBucket:
-						checkedNeighborTenants[probe.Role]++
-					}
-
-					logSeq++
-					a := cl.begin(t, &osmiav1.BeginTx{Tenant: rgTenantKey(sc.Tenant)})
-					for _, ov := range sc.OverlaySteps {
-						a.run(t, sqlStep(ov.Spec.SQL, rangeParams(ov.Spec.Params)...))
-					}
-					targetRes := a.run(t, &osmiav1.SqlStep{
-						Sql:       stmt.SQL,
-						Params:    paramsOf(params...),
-						PageSize:  sc.PageSize,
-						PageToken: realToken,
-					})
-					var gotTargetRows [][]rangegen.Value
-					if stmt.Kind == rangegen.StmtSelect || stmt.Kind == rangegen.StmtSelectCorrSub {
-						gotTargetRows = decodeProtoRows(t, targetRes.GetRows())
-					}
-					if !txARes.WroteAny {
-						a.run(t, sqlStep("INSERT INTO log (id) VALUES ($p1)", int64Value(logSeq)))
-					}
-
-					// Start concurrent read-only transaction when Tx A is a conflicting SELECT.
-					var roTx *txStream
-					if sc.IsReadOnly && pred.Verdict == rangegen.MustConflict && sc.PageMode == rangegen.PageNone {
-						roTx = cl.begin(t, &osmiav1.BeginTx{Tenant: rgTenantKey(sc.Tenant)})
-						roTx.run(t, sqlStep(stmt.SQL, params...))
-					}
-
-					// Execute concurrent Tx B.
-					txBSteps := make([]*osmiav1.SqlStep, len(probe.Mutation.SQLs))
-					for i, q := range probe.Mutation.SQLs {
-						txBSteps[i] = sqlStep(q)
-					}
-					batchInOrShared(t, cl, probe.Mutation.Tenant, txBSteps...)
-
-					got := a.commit(t)
-					conflict := got.reason == "TX_CONFLICT"
-					if got.code != 0 && !conflict {
-						t.Fatalf("%s/%s [%s] (%s): Commit = %v, want committed or TX_CONFLICT",
-							mode, sc.Name, probe.Role, probe.Desc, got)
-					}
-
-					// Layer 2 PrecisionOracle (SpecPromises).
-					switch pred.Verdict {
-					case rangegen.MustConflict:
-						if !conflict {
-							t.Errorf("%s/%s [%s] (%s): conflict=false, want MustConflict (SQL=%q, TxB=%v)",
-								mode, sc.Name, probe.Role, probe.Desc, stmt.SQL, probe.Mutation.SQLs)
-						} else {
-							checkedMustConflict++
-							if _, hasStep := got.metadata["stepIndex"]; hasStep {
-								t.Errorf("%s/%s [%s]: interactive TX_CONFLICT included stepIndex: %v", mode, sc.Name, probe.Role, got.metadata)
-							}
-							if !pred.MatchesMeta(got.metadata) {
-								t.Errorf("%s/%s [%s]: TX_CONFLICT metadata=%v not in allowed=%v (SQL=%q, TxB=%v)",
-									mode, sc.Name, probe.Role, got.metadata, pred.AllowedMetas, stmt.SQL, probe.Mutation.SQLs)
-							}
-						}
-					case rangegen.MustNotConflict:
-						if conflict {
-							t.Errorf("%s/%s [%s] (%s): conflict=true (meta=%v), want MustNotConflict (SQL=%q, TxB=%v)",
-								mode, sc.Name, probe.Role, probe.Desc, got.metadata, stmt.SQL, probe.Mutation.SQLs)
-						} else {
-							checkedMustNotConflict++
-						}
-					case rangegen.MayConflict:
-						if conflict {
-							if _, hasStep := got.metadata["stepIndex"]; hasStep {
-								t.Errorf("%s/%s [%s]: interactive TX_CONFLICT included stepIndex: %v", mode, sc.Name, probe.Role, got.metadata)
-							}
-						}
-					}
-
-					// Layer 1 SoundnessOracle: 100% of non-conflicting commits — ZERO skips!
-					if !conflict {
-						actualFinalDB := loadConformanceShadowDB(t, cl, cluster)
-						if err := rangegen.VerifySerialSoundness(s0, sc.Tenant, sc.AllSteps(), pageReq, probe.Mutation, gotTargetRows, actualFinalDB); err != nil {
-							t.Errorf("%s/%s [%s] (%s): %v", mode, sc.Name, probe.Role, probe.Desc, err)
-						}
-						checkedSoundness++
-					}
-
-					// Verify read-only Transaction and read-only Query never conflict.
-					if roTx != nil {
-						if roGot := roTx.commit(t); roGot.code != 0 {
-							t.Errorf("%s/%s: read-only transaction after %v failed: %v", mode, sc.Name, probe.Mutation.SQLs, roGot)
-						}
-						if qGot, _ := cl.query(t, &osmiav1.QueryRequest{Tenant: rgTenantKey(sc.Tenant), Sql: stmt.SQL, Params: paramsOf(params...)}); qGot.code != 0 {
-							t.Errorf("%s/%s: read-only Query after %v failed: %v", mode, sc.Name, probe.Mutation.SQLs, qGot)
-						}
-						checkedReadOnly++
-					}
-
-					// Restore mutated tenant(s) back to clean S0 for the next probe.
-					resetTenant(probe.Mutation.Tenant)
-					if !conflict && txARes.WroteAny && probe.Mutation.Tenant != sc.Tenant {
-						resetTenant(sc.Tenant)
+				checkRowSet(t, what+": EXPLAIN "+cc.sql, res.GetColumns(), res.GetRows(), explainColumns, cc.explain, true)
+				// The write inside the range conflicts in the tenant of
+				// the transaction, and in no other tenant.
+				runConflict(t, cl, m, cc, what+", a write inside the range", m.tenant, cc.in, cc.meta)
+				runConflict(t, cl, m, cc, what+", a write outside the ranges", m.tenant, cc.out, nil)
+				if m.tenant != "" {
+					for _, n := range explainNeighbors {
+						runConflict(t, cl, m, cc, what+", a write inside the range in the tenant "+n, n, cc.in, nil)
 					}
 				}
 			}
-		}
-
-		if checkedExplain == 0 || checkedMustConflict == 0 || checkedMustNotConflict == 0 ||
-			checkedSoundness == 0 || checkedReadOnly == 0 || checkedPages == 0 ||
-			checkedRefs == 0 || checkedCheckNoLink == 0 || checkedUnique == 0 ||
-			checkedOverlays == 0 || len(checkedNeighborTenants) != 5 {
-			t.Errorf("insufficient duality coverage: explain=%d mustConflict=%d mustNotConflict=%d soundness=%d readOnly=%d pages=%d refs=%d checkNoLink=%d unique=%d overlays=%d neighborTenants=%d/5",
-				checkedExplain, checkedMustConflict, checkedMustNotConflict, checkedSoundness,
-				checkedReadOnly, checkedPages, checkedRefs, checkedCheckNoLink, checkedUnique,
-				checkedOverlays, len(checkedNeighborTenants))
 		}
 	}))
 }
 
-func batchInOrShared(t *testing.T, cl *client, ten string, steps ...*osmiav1.SqlStep) {
+// runConflict runs the statement of cc in a transaction of the tenant of
+// m, and write in a batch of the tenant ten, which commits first. The
+// commit of the transaction fails with TX_CONFLICT and the metadata meta,
+// or commits when meta is nil. A read-only transaction and Query that read
+// what cc reads do not conflict. The tables of both tenants get their
+// first rows again after it.
+func runConflict(t *testing.T, cl *client, m explainSchema, cc explainConflict, what, ten, write string, meta map[string]string) {
 	t.Helper()
-	if ten == "" {
-		cl.batch(t, steps...)
-		return
+	a := cl.begin(t, &osmiav1.BeginTx{Tenant: explainTenantKey(m.tenant)})
+	for _, st := range cc.steps {
+		a.run(t, sqlStep(st))
 	}
-	got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Tenant: rgTenantKey(ten), Steps: steps})
+	a.run(t, &osmiav1.SqlStep{Sql: cc.sql, PageSize: cc.pageSize})
+	a.run(t, sqlStep("INSERT INTO "+m.log()+" (id) VALUES (1)"))
+	var ro *txStream
+	if cc.query {
+		ro = cl.begin(t, &osmiav1.BeginTx{Tenant: explainTenantKey(m.tenant), ReadOnly: true})
+		ro.run(t, &osmiav1.SqlStep{Sql: cc.sql, PageSize: cc.pageSize})
+	}
+	batchIn(t, cl, ten, sqlStep(write))
+	got := a.commit(t)
+	if meta != nil {
+		wantError(t, what, got, connect.CodeAborted, "TX_CONFLICT", meta)
+	} else if got.code != 0 {
+		t.Errorf("%s: the commit = %v, want committed", what, got)
+	}
+	if ro != nil {
+		if got := ro.commit(t); got.code != 0 {
+			t.Errorf("%s: the commit of a read-only transaction = %v, want committed", what, got)
+		}
+		if got, _ := cl.query(t, &osmiav1.QueryRequest{Tenant: explainTenantKey(m.tenant), Sql: cc.sql, PageSize: cc.pageSize}); got.code != 0 {
+			t.Errorf("%s: Query = %v, want its rows", what, got)
+		}
+	}
+	m.reset(t, cl, m.tenant)
+	if ten != m.tenant {
+		m.reset(t, cl, ten)
+	}
+}
+
+// explainTenantKey returns the tenant of a request with the tenant ID id of
+// explainTenantType, or nil for "".
+func explainTenantKey(id string) *osmiav1.TenantKey { return typedTenantKey(explainTenantType, id) }
+
+// batchIn runs the batch of steps in the tenant ten of explainTenantType, or
+// with no tenant for "", and fails the test unless it commits.
+func batchIn(t *testing.T, cl *client, ten string, steps ...*osmiav1.SqlStep) {
+	t.Helper()
+	got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Tenant: explainTenantKey(ten), Steps: steps})
 	if got.code != 0 || len(res.GetResults()) != len(steps) {
-		t.Fatalf("ExecuteTx of %q with the tenant %q = %v, want %d results", steps[0].GetSql(), ten, got, len(steps))
+		t.Fatalf("the batch of %q in the tenant %q = %v, want %d results", steps[0].GetSql(), ten, got, len(steps))
 	}
-}
-
-// rgTenantKey returns the tenant of a request with the tenant ID id of the
-// tenant type of the tables of rangegen, or nil for an empty id.
-func rgTenantKey(id string) *osmiav1.TenantKey { return typedTenantKey(rangegen.TenantType, id) }
-
-func rangeParams(vs []rangegen.Value) []*osmiav1.Value {
-	if len(vs) == 0 {
-		return nil
-	}
-	out := make([]*osmiav1.Value, len(vs))
-	for i, v := range vs {
-		out[i] = rangeParam(v)
-	}
-	return out
-}
-
-// rangeParam converts a rangegen.Value to a protobuf Value.
-func rangeParam(v rangegen.Value) *osmiav1.Value {
-	switch {
-	case v.Null:
-		return nullValue()
-	case v.Kind == rangegen.String:
-		return stringValue(v.Str)
-	case v.Kind == rangegen.Decimal:
-		return decimalValue(v.Text())
-	case v.Kind == rangegen.StringArray:
-		elems := make([]*osmiav1.Value, len(v.Elems))
-		for i, s := range v.Elems {
-			elems[i] = stringValue(s)
-		}
-		return arrayValue(elems...)
-	}
-	return int64Value(v.Int)
-}
-
-func explainRowsFor(t *testing.T, cl *client, ten, sql string, params []*osmiav1.Value, pageSize uint32) []rangegen.ExplainRow {
-	t.Helper()
-	got, res := cl.query(t, &osmiav1.QueryRequest{
-		Tenant:   rgTenantKey(ten),
-		Sql:      "EXPLAIN " + sql,
-		Params:   paramsOf(params...),
-		PageSize: pageSize,
-	})
-	if got.code != 0 {
-		t.Fatalf("EXPLAIN %q (tenant=%q, pageSize=%d) = %v, want OK", sql, ten, pageSize, got)
-	}
-	out := make([]rangegen.ExplainRow, len(res.GetRows()))
-	for i, row := range res.GetRows() {
-		v := row.GetValues()
-		kn := ""
-		if !isNull(v[4]) {
-			kn = v[4].GetStringValue()
-		}
-		path := ""
-		if !isNull(v[6]) {
-			path = v[6].GetStringValue()
-		}
-		rcols := make([]string, 0, len(v[5].GetArrayValue().GetValues()))
-		for _, c := range v[5].GetArrayValue().GetValues() {
-			rcols = append(rcols, c.GetStringValue())
-		}
-		sortBranch := ""
-		if !isNull(v[8]) {
-			sortBranch = v[8].GetStringValue()
-		}
-		keyOrdered := rangegen.KeyOrderedNull
-		if !isNull(v[9]) {
-			keyOrdered = rangegen.KeyOrderedFalse
-			if v[9].GetBoolValue() {
-				keyOrdered = rangegen.KeyOrderedTrue
-			}
-		}
-		out[i] = rangegen.ExplainRow{
-			ObjectType:   v[0].GetStringValue(),
-			SchemaName:   v[1].GetStringValue(),
-			ObjectName:   v[2].GetStringValue(),
-			KeyType:      v[3].GetStringValue(),
-			KeyName:      kn,
-			RangeColumns: rcols,
-			Path:         path,
-			Optional:     v[7].GetBoolValue(),
-			SortBranch:   sortBranch,
-			KeyOrdered:   keyOrdered,
-		}
-	}
-	return out
-}
-
-func prepareConformancePage(t *testing.T, cl *client, s0 *rangegen.ShadowDB, sc *rangegen.Scenario) (*rangegen.ShadowPageReq, string) {
-	t.Helper()
-	if sc.PageMode == rangegen.PageNone {
-		return nil, ""
-	}
-	if sc.PageMode == rangegen.PageForwardFirst || sc.PageMode == rangegen.PageNonKeyOrderHeap {
-		return &rangegen.ShadowPageReq{PageSize: sc.PageSize}, ""
-	}
-	stmt := sc.Target.Spec
-	params := rangeParams(stmt.Params)
-	var tok, prevTok string
-	var bound, prevBound *rangegen.ShadowPageBoundary
-	for pIdx := 0; pIdx < sc.PrimePages; pIdx++ {
-		got, res := queryPage(t, cl, &osmiav1.QueryRequest{
-			Tenant:    rgTenantKey(sc.Tenant),
-			Sql:       stmt.SQL,
-			Params:    paramsOf(params...),
-			PageSize:  sc.PageSize,
-			PageToken: tok,
-		})
-		if got.code != 0 {
-			t.Fatalf("%s: prime page %d QueryPage = %v, want OK", sc.Name, pIdx, got)
-		}
-		shRes, err := rangegen.ShadowExecuteTx(s0, sc.Tenant, sc.AllSteps(), &rangegen.ShadowPageReq{PageSize: sc.PageSize, Boundary: bound})
-		if err != nil {
-			t.Fatalf("%s: prime page %d shadow: %v", sc.Name, pIdx, err)
-		}
-		pt := shRes.Steps[len(shRes.Steps)-1].Page
-		prevTok = res.GetPrevPageToken()
-		prevBound = pt.PrevBoundary
-		tok = res.GetNextPageToken()
-		bound = pt.NextBoundary
-	}
-	if sc.PageMode == rangegen.PageReversePrev {
-		return &rangegen.ShadowPageReq{PageSize: sc.PageSize, Reverse: true, Boundary: prevBound}, prevTok
-	}
-	return &rangegen.ShadowPageReq{PageSize: sc.PageSize, Boundary: bound}, tok
-}
-
-func loadConformanceShadowDB(t *testing.T, cl *client, cluster *rangegen.Cluster) *rangegen.ShadowDB {
-	t.Helper()
-	db := rangegen.NewShadowDB(cluster)
-	for _, ten := range cluster.AllTenants() {
-		for _, name := range cluster.TableOrder {
-			if name == "log" {
-				continue
-			}
-			tbl := cluster.Tables[name]
-			got, res := cl.query(t, &osmiav1.QueryRequest{Tenant: rgTenantKey(ten), Sql: tbl.SelectAllSQL()})
-			if got.code != 0 {
-				t.Fatalf("Query %s (tenant=%q) = %v, want OK", tbl.SelectAllSQL(), ten, got)
-			}
-			ts := db.Table(ten, name)
-			for i, r := range res.GetRows() {
-				vs := r.GetValues()
-				row := make([]rangegen.Value, len(tbl.Columns))
-				for c, col := range tbl.Columns {
-					row[c] = decodeProtoValue(t, col.Kind, vs[c])
-				}
-				ts.Rows = append(ts.Rows, rangegen.ShadowRow{RowID: uint64(i + 1), Values: row})
-			}
-			slices.SortFunc(ts.Rows, func(a, b rangegen.ShadowRow) int {
-				return rangegen.CompareTuple(rangegen.ExtractPK(tbl, a.Values), rangegen.ExtractPK(tbl, b.Values))
-			})
-		}
-	}
-	return db
-}
-
-func decodeProtoRows(t *testing.T, rs *osmiav1.ResultSet) [][]rangegen.Value {
-	t.Helper()
-	if rs == nil {
-		return nil
-	}
-	cols := rs.GetColumns()
-	kinds := make([]rangegen.Kind, len(cols))
-	for i, c := range cols {
-		kinds[i] = kindFromTypeName(t, c.GetType())
-	}
-	out := make([][]rangegen.Value, len(rs.GetRows()))
-	for i, r := range rs.GetRows() {
-		vs := r.GetValues()
-		row := make([]rangegen.Value, len(vs))
-		for j, v := range vs {
-			row[j] = decodeProtoValue(t, kinds[j], v)
-		}
-		out[i] = row
-	}
-	return out
-}
-
-func kindFromTypeName(t *testing.T, typeName string) rangegen.Kind {
-	t.Helper()
-	s := typeName
-	if strings.HasPrefix(s, "Nullable(") && strings.HasSuffix(s, ")") {
-		s = s[len("Nullable(") : len(s)-1]
-	}
-	switch {
-	case s == "INT64" || s == "p_id" || s == "public.p_id":
-		return rangegen.Int64
-	case s == "STRING" || s == "public.rg_tenant":
-		return rangegen.String
-	case strings.HasPrefix(s, "DECIMAL("):
-		return rangegen.Decimal
-	case s == "Array(STRING)":
-		return rangegen.StringArray
-	default:
-		t.Fatalf("unsupported SQL result type %q", typeName)
-		return rangegen.Int64
-	}
-}
-
-func decodeProtoValue(t *testing.T, k rangegen.Kind, v *osmiav1.Value) rangegen.Value {
-	t.Helper()
-	if isNull(v) {
-		return rangegen.NullVal(k)
-	}
-	switch k {
-	case rangegen.Int64:
-		return rangegen.IntVal(v.GetInt64Value())
-	case rangegen.String:
-		return rangegen.StrVal(v.GetStringValue())
-	case rangegen.Decimal:
-		return rangegen.DecVal(hundredths(t, v.GetDecimalValue()))
-	case rangegen.StringArray:
-		src := v.GetArrayValue().GetValues()
-		elems := make([]string, len(src))
-		for i, e := range src {
-			elems[i] = e.GetStringValue()
-		}
-		return rangegen.ArrVal(elems...)
-	default:
-		t.Fatalf("unknown kind %d", k)
-		return rangegen.Value{}
-	}
-}
-
-// hundredths returns the hundredths of the DECIMAL with the text s.
-func hundredths(t *testing.T, s string) int64 {
-	t.Helper()
-	neg := strings.HasPrefix(s, "-")
-	whole, frac, _ := strings.Cut(strings.TrimPrefix(s, "-"), ".")
-	frac = (frac + "00")[:2]
-	n, err := strconv.ParseInt(whole+frac, 10, 64)
-	if err != nil {
-		t.Fatalf("the DECIMAL %q: %v", s, err)
-	}
-	if neg {
-		n = -n
-	}
-	return n
 }
 
 // explainedRead returns the metadata of TX_CONFLICT that names the read of

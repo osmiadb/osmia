@@ -24,6 +24,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/node"
@@ -686,26 +687,39 @@ func toTypesValue(t *testing.T, v rangegen.Value) types.Value {
 	if v.Null {
 		return types.Null()
 	}
-	switch v.Kind {
-	case rangegen.Int64:
-		return types.Int64Value(v.Int)
-	case rangegen.String:
-		return types.StringValue(v.Str)
-	case rangegen.Decimal:
-		d, err := decimal.Parse(v.Text())
-		if err != nil {
-			t.Fatal(err)
-		}
-		return types.DecimalValue(d)
-	case rangegen.StringArray:
-		elems := make([]types.Value, len(v.Elems))
-		for i, s := range v.Elems {
-			elems[i] = types.StringValue(s)
-		}
-		return types.ArrayValue(elems)
+	none := func() types.Value {
+		t.Fatalf("no generated column has the type %s", v.Kind.Name())
+		return types.Null()
 	}
-	t.Fatalf("unknown kind %d", v.Kind)
-	return types.Null()
+	return v.Kind.Match(sqltypes.Cases[func() types.Value]{
+		Bool:   none,
+		Int64:  func() types.Value { return types.Int64Value(v.Int) },
+		Uint64: none,
+		Decimal: func() types.Value {
+			d, err := decimal.Parse(v.Text())
+			if err != nil {
+				t.Fatal(err)
+			}
+			return types.DecimalValue(d)
+		},
+		Float64:   none,
+		String:    func() types.Value { return types.StringValue(v.Str) },
+		Bytes:     none,
+		Uuid:      none,
+		Timestamp: none,
+		Date:      none,
+		Interval:  none,
+		Json:      none,
+		Array: func() types.Value {
+			elems := make([]types.Value, len(v.Elems))
+			for i, s := range v.Elems {
+				elems[i] = types.StringValue(s)
+			}
+			return types.ArrayValue(elems)
+		},
+		Struct: none,
+		Map:    none,
+	})()
 }
 
 func fromResultRows(t *testing.T, res exec.Result) [][]rangegen.Value {
@@ -721,60 +735,63 @@ func fromResultRows(t *testing.T, res exec.Result) [][]rangegen.Value {
 	return out
 }
 
-func kindOfType(t *testing.T, ty types.Type) rangegen.Kind {
+func kindOfType(t *testing.T, ty types.Type) sqltypes.Type {
 	t.Helper()
-	vt := ty.ValueType()
-	//exhaustive:ignore
-	switch vt.Kind() {
-	case types.Int64:
-		return rangegen.Int64
-	case types.String:
-		return rangegen.String
-	case types.Decimal:
-		return rangegen.Decimal
-	case types.Array:
-		return rangegen.StringArray
-	default:
+	k, ok := ty.ValueType().Kind().SQLType()
+	if !ok {
 		t.Fatalf("unsupported column type %s", ty)
-		return rangegen.Int64
 	}
+	return k
 }
 
-func fromTypesValue(t *testing.T, k rangegen.Kind, v types.Value) rangegen.Value {
+func fromTypesValue(t *testing.T, k sqltypes.Type, v types.Value) rangegen.Value {
 	t.Helper()
 	if v.IsNull() {
 		return rangegen.NullVal(k)
 	}
-	switch k {
-	case rangegen.Int64:
-		return rangegen.IntVal(v.AsInt64())
-	case rangegen.String:
-		return rangegen.StrVal(v.AsString())
-	case rangegen.Decimal:
-		d := v.AsDecimal()
-		s := d.Format(2)
-		neg := strings.HasPrefix(s, "-")
-		whole, frac, _ := strings.Cut(strings.TrimPrefix(s, "-"), ".")
-		frac = (frac + "00")[:2]
-		var n int64
-		for i := range len(whole) {
-			n = n*10 + int64(whole[i]-'0')
-		}
-		n = n*100 + int64(frac[0]-'0')*10 + int64(frac[1]-'0')
-		if neg {
-			n = -n
-		}
-		return rangegen.DecVal(n)
-	case rangegen.StringArray:
-		src := v.Elems()
-		elems := make([]string, len(src))
-		for i, e := range src {
-			elems[i] = e.AsString()
-		}
-		return rangegen.ArrVal(elems...)
+	none := func() rangegen.Value {
+		t.Fatalf("no generated column has the type %s", k.Name())
+		return rangegen.Value{}
 	}
-	t.Fatalf("unknown kind %d", k)
-	return rangegen.Value{}
+	return k.Match(sqltypes.Cases[func() rangegen.Value]{
+		Bool:   none,
+		Int64:  func() rangegen.Value { return rangegen.IntVal(v.AsInt64()) },
+		Uint64: none,
+		Decimal: func() rangegen.Value {
+			d := v.AsDecimal()
+			s := d.Format(2)
+			neg := strings.HasPrefix(s, "-")
+			whole, frac, _ := strings.Cut(strings.TrimPrefix(s, "-"), ".")
+			frac = (frac + "00")[:2]
+			var n int64
+			for i := range len(whole) {
+				n = n*10 + int64(whole[i]-'0')
+			}
+			n = n*100 + int64(frac[0]-'0')*10 + int64(frac[1]-'0')
+			if neg {
+				n = -n
+			}
+			return rangegen.DecVal(n)
+		},
+		Float64:   none,
+		String:    func() rangegen.Value { return rangegen.StrVal(v.AsString()) },
+		Bytes:     none,
+		Uuid:      none,
+		Timestamp: none,
+		Date:      none,
+		Interval:  none,
+		Json:      none,
+		Array: func() rangegen.Value {
+			src := v.Elems()
+			elems := make([]string, len(src))
+			for i, e := range src {
+				elems[i] = e.AsString()
+			}
+			return rangegen.ArrVal(elems...)
+		},
+		Struct: none,
+		Map:    none,
+	})()
 }
 
 func errorMetadata(t *testing.T, e *dberr.Error) map[string]string {

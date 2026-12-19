@@ -204,17 +204,18 @@ func (n *jnode) find(steps []jstep) (*jnode, bool) {
 // the text of a number, true or false, and false for null, an object, and
 // an array.
 func (n *jnode) scalarText() (string, bool) {
-	// null, an object, and an array give nothing.
-	//exhaustive:ignore
 	switch n.kind {
-	case '"':
+	case jsontext.KindString:
 		var s string
 		if err := json.Unmarshal([]byte(n.raw), &s); err != nil {
 			panic("harness: a JSON string that does not parse: " + err.Error())
 		}
 		return s, true
-	case '0', 't', 'f':
+	case jsontext.KindNumber, jsontext.KindTrue, jsontext.KindFalse:
 		return n.raw, true
+	case jsontext.KindNull, jsontext.KindBeginObject, jsontext.KindBeginArray,
+		jsontext.KindEndObject, jsontext.KindEndArray, jsontext.KindInvalid:
+		// null, an object, and an array give nothing.
 	}
 	return "", false
 }

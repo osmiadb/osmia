@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 )
 
 // maxLevel is the deepest level of a subquery. The outermost query is at
@@ -336,7 +338,7 @@ func (g *Gen) linkProjection(sc *scope) (string, *typ, bool) {
 	// Collect scalar target columns safe for JSON/Struct literals if reused in UNION.
 	var scalarCols []column
 	for _, c := range lb.target.cols {
-		if c.t.kind != kindMap && c.t.kind != kindArray && c.t.kind != kindStruct && c.t.kind != kindJSON {
+		if c.t.kind != sqltypes.Map && c.t.kind != sqltypes.Array && c.t.kind != sqltypes.Struct && c.t.kind != sqltypes.Json {
 			scalarCols = append(scalarCols, c)
 		}
 	}
@@ -382,7 +384,7 @@ func (g *Gen) linkProjection(sc *scope) (string, *typ, bool) {
 		subFields = append(subFields, field{name: sub.target.pk[0], t: int64Type})
 		var subScalars []column
 		for _, c := range sub.target.cols {
-			if c.t.kind != kindMap && c.t.kind != kindArray && c.t.kind != kindStruct && c.t.kind != kindJSON {
+			if c.t.kind != sqltypes.Map && c.t.kind != sqltypes.Array && c.t.kind != sqltypes.Struct && c.t.kind != sqltypes.Json {
 				subScalars = append(subScalars, c)
 			}
 		}
@@ -392,10 +394,10 @@ func (g *Gen) linkProjection(sc *scope) (string, *typ, bool) {
 			subFields = append(subFields, field{name: "s1", t: sc0.t})
 		}
 		parts = append(parts, sub.name+".("+strings.Join(subParts, ", ")+")")
-		subTyp := &typ{kind: kindStruct, fields: subFields, null: sub.nullable()}
+		subTyp := &typ{kind: sqltypes.Struct, fields: subFields, null: sub.nullable()}
 		fields = append(fields, field{name: sub.name, t: subTyp})
 	}
-	st := &typ{kind: kindStruct, fields: fields, null: lb.null}
+	st := &typ{kind: sqltypes.Struct, fields: fields, null: lb.null}
 	return lb.path + ".(" + strings.Join(parts, ", ") + ")", st, true
 }
 
@@ -404,7 +406,7 @@ func (g *Gen) linkProjection(sc *scope) (string, *typ, bool) {
 func (g *Gen) structProjection(sc *scope) (string, *typ, bool) {
 	var structs []ref
 	for _, r := range sc.cols {
-		if r.t.kind == kindStruct && len(r.t.fields) >= 2 && !r.isLink {
+		if r.t.kind == sqltypes.Struct && len(r.t.fields) >= 2 && !r.isLink {
 			structs = append(structs, r)
 		}
 	}
@@ -415,7 +417,7 @@ func (g *Gen) structProjection(sc *scope) (string, *typ, bool) {
 	g.mark("struct_proj")
 	f0, f1 := r.t.fields[0], r.t.fields[1]
 	st := &typ{
-		kind: kindStruct,
+		kind: sqltypes.Struct,
 		null: r.t.null,
 		fields: []field{
 			{name: f0.name, t: f0.t},

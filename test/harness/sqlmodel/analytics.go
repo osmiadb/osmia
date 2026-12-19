@@ -14,6 +14,7 @@ import (
 
 	"github.com/cespare/xxhash/v2"
 
+	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/jsonvalue"
@@ -331,7 +332,6 @@ func sameNodes(a, b reflect.Value) bool {
 	if a.Kind() != b.Kind() {
 		return false
 	}
-	//exhaustive:ignore
 	switch a.Kind() {
 	case reflect.Interface, reflect.Pointer:
 		if a.IsNil() || b.IsNil() {
@@ -354,7 +354,7 @@ func sameNodes(a, b reflect.Value) bool {
 			}
 		}
 		return true
-	case reflect.Slice:
+	case reflect.Slice, reflect.Array:
 		if a.Len() != b.Len() {
 			return false
 		}
@@ -364,6 +364,10 @@ func sameNodes(a, b reflect.Value) bool {
 			}
 		}
 		return true
+	case reflect.Invalid, reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128, reflect.String,
+		reflect.Chan, reflect.Func, reflect.Map, reflect.UnsafePointer:
 	}
 	return a.Equal(b)
 }
@@ -435,90 +439,109 @@ func registerEstimate(regs []uint8) int64 {
 func canonicalBytes(dst []byte, v Value) ([]byte, error) {
 	k := KindOf(v)
 	dst = append(dst, byte(k))
-	//exhaustive:ignore
-	switch k {
-	case 0:
-		return dst, nil
-	case types.Bool:
-		if *v.Bool {
-			return append(dst, 1), nil
-		}
-		return append(dst, 0), nil
-	case types.Int64:
-		return binary.BigEndian.AppendUint64(dst, uint64(*v.Int64)), nil
-	case types.Uint64:
-		return binary.BigEndian.AppendUint64(dst, *v.Uint64), nil
-	case types.Float64:
-		return binary.BigEndian.AppendUint64(dst, math.Float64bits(*v.Float64+0)), nil
-	case types.Decimal:
-		r := ratOf(*v.Decimal)
-		scale := 0
-		for !r.IsInt() {
-			r.Mul(r, big.NewRat(10, 1))
-			scale++
-		}
-		u := new(big.Int).Set(r.Num())
-		if u.Sign() < 0 {
-			u.Add(u, new(big.Int).Lsh(big.NewInt(1), 128))
-		}
-		dst = append(dst, byte(scale))
-		var b [16]byte
-		u.FillBytes(b[:])
-		return append(dst, b[:]...), nil
-	case types.String:
-		return appendSized(dst, *v.String), nil
-	case types.Bytes:
-		b, err := hex.DecodeString(*v.Bytes)
-		if err != nil {
-			return nil, err
-		}
-		return appendSized(dst, string(b)), nil
-	case types.UUID:
-		u, err := uuidvalue.Parse(*v.UUID)
-		if err != nil {
-			return nil, err
-		}
-		return append(dst, u[:]...), nil
-	case types.Timestamp:
-		return binary.BigEndian.AppendUint64(dst, uint64(timestampMicros(v))), nil
-	case types.Date:
-		return binary.BigEndian.AppendUint64(dst, uint64(dateDays(v))), nil
-	case types.Interval:
-		return binary.BigEndian.AppendUint64(dst, uint64(intervalMicros(v))), nil
-	case types.JSON:
-		doc, err := jsonvalue.Parse(*v.JSON)
-		if err != nil {
-			return nil, err
-		}
-		return jsonvalue.AppendCanonical(dst, doc.Text()), nil
-	case types.Array, types.Struct:
-		elems := v.Struct
-		if k == types.Array {
-			elems = v.Array
-		}
-		dst = binary.AppendUvarint(dst, uint64(len(*elems)))
-		for _, e := range *elems {
-			var err error
-			if dst, err = canonicalBytes(dst, e); err != nil {
-				return nil, err
-			}
-		}
-		return dst, nil
-	case types.Map:
-		entries := *v.Map
-		dst = binary.AppendUvarint(dst, uint64(len(entries)))
-		for _, e := range entries {
-			var err error
-			if dst, err = canonicalBytes(dst, e.Key); err != nil {
-				return nil, err
-			}
-			if dst, err = canonicalBytes(dst, e.Value); err != nil {
-				return nil, err
-			}
-		}
+	typ, ok := k.SQLType()
+	if !ok {
 		return dst, nil
 	}
-	return nil, NotRunForm("approx_count_distinct of a value of %s", k)
+	return typ.Match(sqltypes.Cases[func() ([]byte, error)]{
+		Bool: func() ([]byte, error) {
+			if *v.Bool {
+				return append(dst, 1), nil
+			}
+			return append(dst, 0), nil
+		},
+		Int64: func() ([]byte, error) {
+			return binary.BigEndian.AppendUint64(dst, uint64(*v.Int64)), nil
+		},
+		Uint64: func() ([]byte, error) {
+			return binary.BigEndian.AppendUint64(dst, *v.Uint64), nil
+		},
+		Decimal: func() ([]byte, error) {
+			r := ratOf(*v.Decimal)
+			scale := 0
+			for !r.IsInt() {
+				r.Mul(r, big.NewRat(10, 1))
+				scale++
+			}
+			u := new(big.Int).Set(r.Num())
+			if u.Sign() < 0 {
+				u.Add(u, new(big.Int).Lsh(big.NewInt(1), 128))
+			}
+			dst = append(dst, byte(scale))
+			var b [16]byte
+			u.FillBytes(b[:])
+			return append(dst, b[:]...), nil
+		},
+		Float64: func() ([]byte, error) {
+			return binary.BigEndian.AppendUint64(dst, math.Float64bits(*v.Float64+0)), nil
+		},
+		String: func() ([]byte, error) {
+			return appendSized(dst, *v.String), nil
+		},
+		Bytes: func() ([]byte, error) {
+			b, err := hex.DecodeString(*v.Bytes)
+			if err != nil {
+				return nil, err
+			}
+			return appendSized(dst, string(b)), nil
+		},
+		Uuid: func() ([]byte, error) {
+			u, err := uuidvalue.Parse(*v.UUID)
+			if err != nil {
+				return nil, err
+			}
+			return append(dst, u[:]...), nil
+		},
+		Timestamp: func() ([]byte, error) {
+			return binary.BigEndian.AppendUint64(dst, uint64(timestampMicros(v))), nil
+		},
+		Date: func() ([]byte, error) {
+			return binary.BigEndian.AppendUint64(dst, uint64(dateDays(v))), nil
+		},
+		Interval: func() ([]byte, error) {
+			return binary.BigEndian.AppendUint64(dst, uint64(intervalMicros(v))), nil
+		},
+		Json: func() ([]byte, error) {
+			doc, err := jsonvalue.Parse(*v.JSON)
+			if err != nil {
+				return nil, err
+			}
+			return jsonvalue.AppendCanonical(dst, doc.Text()), nil
+		},
+		Array: func() ([]byte, error) {
+			return canonicalElems(dst, *v.Array)
+		},
+		Struct: func() ([]byte, error) {
+			return canonicalElems(dst, *v.Struct)
+		},
+		Map: func() ([]byte, error) {
+			entries := *v.Map
+			dst = binary.AppendUvarint(dst, uint64(len(entries)))
+			for _, e := range entries {
+				var err error
+				if dst, err = canonicalBytes(dst, e.Key); err != nil {
+					return nil, err
+				}
+				if dst, err = canonicalBytes(dst, e.Value); err != nil {
+					return nil, err
+				}
+			}
+			return dst, nil
+		},
+	})()
+}
+
+// canonicalElems appends to dst the number of the elements or the fields
+// elems, and then the bytes of each.
+func canonicalElems(dst []byte, elems []Value) ([]byte, error) {
+	dst = binary.AppendUvarint(dst, uint64(len(elems)))
+	for _, e := range elems {
+		var err error
+		if dst, err = canonicalBytes(dst, e); err != nil {
+			return nil, err
+		}
+	}
+	return dst, nil
 }
 
 // appendSized appends the length of s, as an unsigned varint, and then s.
@@ -530,19 +553,37 @@ func appendSized(dst []byte, s string) []byte {
 // value v: the nearest FLOAT64, with ties to the even one, and 0.0 for
 // -0.0.
 func sketchFloat(v Value) (float64, error) {
-	//exhaustive:ignore
-	switch KindOf(v) {
-	case types.Int64:
-		return float64(*v.Int64), nil
-	case types.Uint64:
-		return float64(*v.Uint64), nil
-	case types.Decimal:
-		f, _ := ratOf(*v.Decimal).Float64()
-		return f + 0, nil
-	case types.Float64:
-		return *v.Float64 + 0, nil
+	notNumber := func() (float64, error) { return 0, NotRunForm("approx_percentile of a value of %s", KindOf(v)) }
+	typ, ok := KindOf(v).SQLType()
+	if !ok {
+		return notNumber()
 	}
-	return 0, NotRunForm("approx_percentile of a value of %s", KindOf(v))
+	return typ.Match(sqltypes.Cases[func() (float64, error)]{
+		Bool: notNumber,
+		Int64: func() (float64, error) {
+			return float64(*v.Int64), nil
+		},
+		Uint64: func() (float64, error) {
+			return float64(*v.Uint64), nil
+		},
+		Decimal: func() (float64, error) {
+			f, _ := ratOf(*v.Decimal).Float64()
+			return f + 0, nil
+		},
+		Float64: func() (float64, error) {
+			return *v.Float64 + 0, nil
+		},
+		String:    notNumber,
+		Bytes:     notNumber,
+		Uuid:      notNumber,
+		Timestamp: notNumber,
+		Date:      notNumber,
+		Interval:  notNumber,
+		Json:      notNumber,
+		Array:     notNumber,
+		Struct:    notNumber,
+		Map:       notNumber,
+	})()
 }
 
 // approxQuantile returns approx_percentile(x, p) of the values xs, which

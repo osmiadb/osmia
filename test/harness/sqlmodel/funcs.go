@@ -5,8 +5,11 @@ import (
 	"math/big"
 	"slices"
 	"strconv"
+	"strings"
 	"unicode"
 
+	"github.com/osmiadb/osmia/internal/gen/defs/functions"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -16,47 +19,84 @@ import (
 // args, in a place that expects the type want.
 type exprFunc func(ev *evaluator, args []syntax.Expr, want types.Type) (outcome, error)
 
-// exprFuncs holds the model of each function of the load, by its name in
-// lowercase. A function that the load starts to send gets its model here,
-// and its forms in exprForms.
-var exprFuncs map[string]exprFunc
+// listFuncs holds the model of each scalar function of the list of the
+// functions that the load sends, and None for the other functions. The
+// model evaluates the aggregate functions and last_insert_value apart. A
+// function that the load starts to send gets its model here, and its forms
+// in exprForms.
+var listFuncs functions.FunctionTable[opt.Val[exprFunc]]
+
+// formFuncs holds the model of COALESCE and NULLIF, which a statement writes
+// as calls, and which are not functions of the list, by their names in
+// lowercase.
+var formFuncs map[string]exprFunc
 
 func init() {
-	exprFuncs = map[string]exprFunc{
-		"abs":             absFunc,
-		"round":           roundFunc(false),
-		"round_half_even": roundFunc(true),
-		"coalesce":        coalesceFunc,
-		"nullif":          nullifFunc,
-		"non_null":        nonNullFunc,
-		"has":             hasFunc,
-		"has_any":         hasSetFunc(false),
-		"has_all":         hasSetFunc(true),
-		"length":          lengthFunc,
-		"now":             volatileFunc(types.Timestamp),
-		"uuidv7":          volatileFunc(types.UUID),
-		"lower":           mapFunc(unicode.ToLower),
-		"upper":           mapFunc(unicode.ToUpper),
-		"char_length":     lengthOf(types.String),
-		"byte_length":     lengthOf(0),
-		"trim":            trimFunc,
-		"substring":       substringFunc,
-		"json_value":      jsonRead(stringType, jsonValueOf),
-		"json_query":      jsonRead(jsonType, jsonQueryOf),
-		"json_exists":     jsonRead(boolType, jsonExistsOf),
-		"json_contains":   jsonContainsFunc,
-		"json_set":        jsonSetFunc,
-		"json_remove":     jsonRemoveFunc,
-		"json_object":     jsonBuildFunc(true),
-		"json_array":      jsonBuildFunc(false),
-		"date_trunc":      dateTruncFunc,
-		"date_part":       datePartFunc,
-		"time_bucket":     timeBucketFunc,
-		"to_date":         toDateFunc,
-		"to_timestamp":    toTimestampFunc,
-		"parse_timestamp": parseTimestampFunc,
-		"add_months":      addMonthsFunc,
+	none := opt.None[exprFunc]()
+	listFuncs = functions.NewFunctionTable(functions.Cases[opt.Val[exprFunc]]{
+		NonNull:             opt.Some[exprFunc](nonNullFunc),
+		Lower:               opt.Some[exprFunc](mapFunc(unicode.ToLower)),
+		Upper:               opt.Some[exprFunc](mapFunc(unicode.ToUpper)),
+		CharLength:          opt.Some[exprFunc](lengthOf(types.String)),
+		ByteLength:          opt.Some[exprFunc](lengthOf(0)),
+		Trim:                opt.Some[exprFunc](trimFunc),
+		Substring:           opt.Some[exprFunc](substringFunc),
+		Abs:                 opt.Some[exprFunc](absFunc),
+		Round:               opt.Some[exprFunc](roundFunc(false)),
+		RoundHalfEven:       opt.Some[exprFunc](roundFunc(true)),
+		Now:                 opt.Some[exprFunc](volatileFunc(types.Timestamp)),
+		ToDate:              opt.Some[exprFunc](toDateFunc),
+		ToTimestamp:         opt.Some[exprFunc](toTimestampFunc),
+		ParseTimestamp:      opt.Some[exprFunc](parseTimestampFunc),
+		DateTrunc:           opt.Some[exprFunc](dateTruncFunc),
+		TimeBucket:          opt.Some[exprFunc](timeBucketFunc),
+		DatePart:            opt.Some[exprFunc](datePartFunc),
+		AddMonths:           opt.Some[exprFunc](addMonthsFunc),
+		JsonValue:           opt.Some[exprFunc](jsonRead(stringType, jsonValueOf)),
+		JsonQuery:           opt.Some[exprFunc](jsonRead(jsonType, jsonQueryOf)),
+		JsonExists:          opt.Some[exprFunc](jsonRead(boolType, jsonExistsOf)),
+		JsonObject:          opt.Some[exprFunc](jsonBuildFunc(true)),
+		JsonArray:           opt.Some[exprFunc](jsonBuildFunc(false)),
+		JsonContains:        opt.Some[exprFunc](jsonContainsFunc),
+		JsonSet:             opt.Some[exprFunc](jsonSetFunc),
+		JsonRemove:          opt.Some[exprFunc](jsonRemoveFunc),
+		Has:                 opt.Some[exprFunc](hasFunc),
+		HasAny:              opt.Some[exprFunc](hasSetFunc(false)),
+		HasAll:              opt.Some[exprFunc](hasSetFunc(true)),
+		Length:              opt.Some[exprFunc](lengthFunc),
+		MapContainsKey:      none,
+		MapKeys:             none,
+		Uuidv7:              opt.Some[exprFunc](volatileFunc(types.UUID)),
+		Uuidv4:              none,
+		LastInsertValue:     none,
+		Count:               none,
+		Sum:                 none,
+		Avg:                 none,
+		Min:                 none,
+		Max:                 none,
+		Percentile:          none,
+		ApproxCountDistinct: none,
+		ApproxPercentile:    none,
+		Unnest:              none,
+		DeadLetters:         none,
+		ScheduledEvents:     none,
+		UnsettledEvents:     none,
+	})
+	formFuncs = map[string]exprFunc{
+		"coalesce": coalesceFunc,
+		"nullif":   nullifFunc,
 	}
+}
+
+// funcOf returns the model of the function with the name, in any case. The
+// second result is false when the model has none.
+func funcOf(name string) (exprFunc, bool) {
+	name = strings.ToLower(name)
+	if f, ok := functions.Lookup(name); ok {
+		return listFuncs.Get(f).Get()
+	}
+	f, ok := formFuncs[name]
+	return f, ok
 }
 
 // evalArgs returns the outcomes of the arguments args, of which there are
@@ -83,10 +123,7 @@ func absFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error) {
 		return outcome{}, err
 	}
 	x := xs[0]
-	//exhaustive:ignore
-	switch x.t.Kind() {
-	case 0, types.Int64, types.Uint64, types.Float64, types.Decimal:
-	default:
+	if k := x.t.Kind(); k != 0 && !k.IsNumeric() {
 		return outcome{}, NotRunForm("abs of %s", x.t)
 	}
 	return strict(x.t, history.NullValue(), xs, func(vs []Value) outcome {

@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -64,86 +65,104 @@ func ParamValue(v Value) (Value, error) {
 	if v.Members() != 1 {
 		return Value{}, errValueForm
 	}
+	typ, ok := KindOf(v).SQLType()
+	if !ok {
+		return v, nil
+	}
 	// The other kinds reach the statement as they are.
-	//exhaustive:ignore
-	switch KindOf(v) {
-	case types.Float64:
-		f := *v.Float64
-		if math.IsNaN(f) || math.IsInf(f, 0) {
-			return Value{}, errors.New("a FLOAT64 is NaN or an infinity")
-		}
-		if f == 0 {
-			// -0 is 0.
-			f = 0
-		}
-		return history.Float64Value(f), nil
-	case types.Decimal:
-		d, err := decimal.Parse(*v.Decimal)
-		if err != nil {
-			return Value{}, fmt.Errorf("a DECIMAL: %w", err)
-		}
-		return history.DecimalValue(d.Format(d.Scale())), nil
-	case types.Bytes:
-		b, err := hex.DecodeString(*v.Bytes)
-		if err != nil {
-			return Value{}, fmt.Errorf("a BYTES is not in hexadecimal: %w", err)
-		}
-		return history.BytesValue(b), nil
-	case types.UUID:
-		u, err := uuidvalue.Parse(*v.UUID)
-		if err != nil {
-			return Value{}, err
-		}
-		return history.UUIDValue(u.String()), nil
-	case types.Timestamp:
-		t, err := history.ParseTimestamp(*v.Timestamp)
-		if err != nil {
-			return Value{}, err
-		}
-		// Truncate rounds down from the zero time, which is a whole second
-		// of the Unix time, so it cuts toward the past.
-		t = t.Truncate(time.Microsecond)
-		if t.Before(minTimestamp) || t.After(maxTimestamp) {
-			return Value{}, errors.New("a TIMESTAMP is outside the range of TIMESTAMP")
-		}
-		return history.TimestampValue(t.Unix(), int32(t.Nanosecond())), nil
-	case types.Date:
-		d, err := timeval.ParseDate(*v.Date)
-		if err != nil {
-			return Value{}, err
-		}
-		return DateValue(d), nil
-	case types.Interval:
-		iv, err := timeval.ParseInterval(*v.Interval)
-		if err != nil {
-			return Value{}, err
-		}
-		return IntervalValue(iv), nil
-	case types.JSON:
-		doc, err := jsonvalue.Parse(*v.JSON)
-		if err != nil {
-			return Value{}, err
-		}
-		return history.JSONValue(doc.Text()), nil
-	case types.Array:
-		elems, err := ParamValues(*v.Array, "an element of an Array")
-		if err != nil {
-			return Value{}, err
-		}
-		return history.ArrayValue(elems...), nil
-	case types.Struct:
-		fields := make([]Value, len(*v.Struct))
-		for i, f := range *v.Struct {
-			var err error
-			if fields[i], err = ParamValue(f); err != nil {
+	same := func() (Value, error) { return v, nil }
+	return typ.Match(sqltypes.Cases[func() (Value, error)]{
+		Bool:   same,
+		Int64:  same,
+		Uint64: same,
+		Decimal: func() (Value, error) {
+			d, err := decimal.Parse(*v.Decimal)
+			if err != nil {
+				return Value{}, fmt.Errorf("a DECIMAL: %w", err)
+			}
+			return history.DecimalValue(d.Format(d.Scale())), nil
+		},
+		Float64: func() (Value, error) {
+			f := *v.Float64
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				return Value{}, errors.New("a FLOAT64 is NaN or an infinity")
+			}
+			if f == 0 {
+				// -0 is 0.
+				f = 0
+			}
+			return history.Float64Value(f), nil
+		},
+		String: same,
+		Bytes: func() (Value, error) {
+			b, err := hex.DecodeString(*v.Bytes)
+			if err != nil {
+				return Value{}, fmt.Errorf("a BYTES is not in hexadecimal: %w", err)
+			}
+			return history.BytesValue(b), nil
+		},
+		Uuid: func() (Value, error) {
+			u, err := uuidvalue.Parse(*v.UUID)
+			if err != nil {
 				return Value{}, err
 			}
-		}
-		return history.StructValue(fields...), nil
-	case types.Map:
-		return paramMap(*v.Map)
-	}
-	return v, nil
+			return history.UUIDValue(u.String()), nil
+		},
+		Timestamp: func() (Value, error) {
+			t, err := history.ParseTimestamp(*v.Timestamp)
+			if err != nil {
+				return Value{}, err
+			}
+			// Truncate rounds down from the zero time, which is a whole second
+			// of the Unix time, so it cuts toward the past.
+			t = t.Truncate(time.Microsecond)
+			if t.Before(minTimestamp) || t.After(maxTimestamp) {
+				return Value{}, errors.New("a TIMESTAMP is outside the range of TIMESTAMP")
+			}
+			return history.TimestampValue(t.Unix(), int32(t.Nanosecond())), nil
+		},
+		Date: func() (Value, error) {
+			d, err := timeval.ParseDate(*v.Date)
+			if err != nil {
+				return Value{}, err
+			}
+			return DateValue(d), nil
+		},
+		Interval: func() (Value, error) {
+			iv, err := timeval.ParseInterval(*v.Interval)
+			if err != nil {
+				return Value{}, err
+			}
+			return IntervalValue(iv), nil
+		},
+		Json: func() (Value, error) {
+			doc, err := jsonvalue.Parse(*v.JSON)
+			if err != nil {
+				return Value{}, err
+			}
+			return history.JSONValue(doc.Text()), nil
+		},
+		Array: func() (Value, error) {
+			elems, err := ParamValues(*v.Array, "an element of an Array")
+			if err != nil {
+				return Value{}, err
+			}
+			return history.ArrayValue(elems...), nil
+		},
+		Struct: func() (Value, error) {
+			fields := make([]Value, len(*v.Struct))
+			for i, f := range *v.Struct {
+				var err error
+				if fields[i], err = ParamValue(f); err != nil {
+					return Value{}, err
+				}
+			}
+			return history.StructValue(fields...), nil
+		},
+		Map: func() (Value, error) {
+			return paramMap(*v.Map)
+		},
+	})()
 }
 
 // ParamValues returns the values that a statement sees for vs, which are
@@ -213,56 +232,74 @@ func StoreValue(v Value, t types.Type) (Value, error) {
 	if KindOf(v) != t.Kind() {
 		return Value{}, &storeError{fail: FailType, msg: fmt.Sprintf("a value of the kind %s in a place of the type %s", KindOf(v), t)}
 	}
-	// The values of the other kinds stay as they are.
-	//exhaustive:ignore
-	switch t.Kind() {
-	case types.Decimal:
-		d, err := decimal.Parse(*v.Decimal)
-		if err != nil {
-			return Value{}, fmt.Errorf("a DECIMAL: %w", err)
-		}
-		if !d.FitsIn(t.Precision(), t.Scale()) {
-			return Value{}, &storeError{fail: FailRange, msg: fmt.Sprintf("a DECIMAL has more digits than the type %s holds", t)}
-		}
-		return history.DecimalValue(d.Format(t.Scale())), nil
-	case types.Array:
-		elems := make([]Value, len(*v.Array))
-		for i, e := range *v.Array {
-			var err error
-			if elems[i], err = StoreValue(e, t.Elem()); err != nil {
-				return Value{}, err
-			}
-		}
-		return history.ArrayValue(elems...), nil
-	case types.Struct:
-		fields := t.Fields()
-		if len(*v.Struct) != len(fields) {
-			return Value{}, &storeError{fail: FailType, msg: fmt.Sprintf("a Struct has %d fields in a place of the type %s", len(*v.Struct), t)}
-		}
-		out := make([]Value, len(fields))
-		for i, f := range *v.Struct {
-			var err error
-			if out[i], err = StoreValue(f, fields[i].Type); err != nil {
-				return Value{}, fmt.Errorf("the field %s: %w", fields[i].Name, err)
-			}
-		}
-		return history.StructValue(out...), nil
-	case types.Map:
-		out := make([]MapEntry, len(*v.Map))
-		for i, e := range *v.Map {
-			key, err := StoreValue(e.Key, t.Key())
-			if err != nil {
-				return Value{}, err
-			}
-			value, err := StoreValue(e.Value, t.Value())
-			if err != nil {
-				return Value{}, err
-			}
-			out[i] = MapEntry{Key: key, Value: value}
-		}
-		return history.MapValue(out...), nil
+	typ, ok := t.Kind().SQLType()
+	if !ok {
+		return v, nil
 	}
-	return v, nil
+	// The values of the other kinds stay as they are.
+	same := func() (Value, error) { return v, nil }
+	return typ.Match(sqltypes.Cases[func() (Value, error)]{
+		Bool:   same,
+		Int64:  same,
+		Uint64: same,
+		Decimal: func() (Value, error) {
+			d, err := decimal.Parse(*v.Decimal)
+			if err != nil {
+				return Value{}, fmt.Errorf("a DECIMAL: %w", err)
+			}
+			if !d.FitsIn(t.Precision(), t.Scale()) {
+				return Value{}, &storeError{fail: FailRange, msg: fmt.Sprintf("a DECIMAL has more digits than the type %s holds", t)}
+			}
+			return history.DecimalValue(d.Format(t.Scale())), nil
+		},
+		Float64:   same,
+		String:    same,
+		Bytes:     same,
+		Uuid:      same,
+		Timestamp: same,
+		Date:      same,
+		Interval:  same,
+		Json:      same,
+		Array: func() (Value, error) {
+			elems := make([]Value, len(*v.Array))
+			for i, e := range *v.Array {
+				var err error
+				if elems[i], err = StoreValue(e, t.Elem()); err != nil {
+					return Value{}, err
+				}
+			}
+			return history.ArrayValue(elems...), nil
+		},
+		Struct: func() (Value, error) {
+			fields := t.Fields()
+			if len(*v.Struct) != len(fields) {
+				return Value{}, &storeError{fail: FailType, msg: fmt.Sprintf("a Struct has %d fields in a place of the type %s", len(*v.Struct), t)}
+			}
+			out := make([]Value, len(fields))
+			for i, f := range *v.Struct {
+				var err error
+				if out[i], err = StoreValue(f, fields[i].Type); err != nil {
+					return Value{}, fmt.Errorf("the field %s: %w", fields[i].Name, err)
+				}
+			}
+			return history.StructValue(out...), nil
+		},
+		Map: func() (Value, error) {
+			out := make([]MapEntry, len(*v.Map))
+			for i, e := range *v.Map {
+				key, err := StoreValue(e.Key, t.Key())
+				if err != nil {
+					return Value{}, err
+				}
+				value, err := StoreValue(e.Value, t.Value())
+				if err != nil {
+					return Value{}, err
+				}
+				out[i] = MapEntry{Key: key, Value: value}
+			}
+			return history.MapValue(out...), nil
+		},
+	})()
 }
 
 // StoredParam returns the value that a place of the type t holds after a
@@ -282,18 +319,23 @@ func CompareValues(a, b Value) (int, error) {
 	if k == 0 || k != KindOf(b) {
 		return 0, fmt.Errorf("the values of the kinds %s and %s have no order", k, KindOf(b))
 	}
-	// The other kinds have no order: the error after the switch.
-	//exhaustive:ignore
-	switch k {
-	case types.Bool:
+	typ, _ := k.SQLType()
+	return compareKernels.Get(typ)(a, b)
+}
+
+// compareKernels holds the order of two values of each type. It fails for
+// a type without an order.
+var compareKernels = sqltypes.NewTable(sqltypes.Cases[func(a, b Value) (int, error)]{
+	Bool: func(a, b Value) (int, error) {
 		return cmp.Compare(boolInt(*a.Bool), boolInt(*b.Bool)), nil
-	case types.Int64:
+	},
+	Int64: func(a, b Value) (int, error) {
 		return cmp.Compare(*a.Int64, *b.Int64), nil
-	case types.Uint64:
+	},
+	Uint64: func(a, b Value) (int, error) {
 		return cmp.Compare(*a.Uint64, *b.Uint64), nil
-	case types.Float64:
-		return cmp.Compare(*a.Float64, *b.Float64), nil
-	case types.Decimal:
+	},
+	Decimal: func(a, b Value) (int, error) {
 		x, err := decimal.Parse(*a.Decimal)
 		if err != nil {
 			return 0, err
@@ -303,9 +345,14 @@ func CompareValues(a, b Value) (int, error) {
 			return 0, err
 		}
 		return x.Compare(y), nil
-	case types.String:
+	},
+	Float64: func(a, b Value) (int, error) {
+		return cmp.Compare(*a.Float64, *b.Float64), nil
+	},
+	String: func(a, b Value) (int, error) {
 		return strings.Compare(*a.String, *b.String), nil
-	case types.Bytes:
+	},
+	Bytes: func(a, b Value) (int, error) {
 		x, err := hex.DecodeString(*a.Bytes)
 		if err != nil {
 			return 0, err
@@ -315,7 +362,8 @@ func CompareValues(a, b Value) (int, error) {
 			return 0, err
 		}
 		return bytes.Compare(x, y), nil
-	case types.UUID:
+	},
+	Uuid: func(a, b Value) (int, error) {
 		x, err := uuidvalue.Parse(*a.UUID)
 		if err != nil {
 			return 0, err
@@ -325,7 +373,8 @@ func CompareValues(a, b Value) (int, error) {
 			return 0, err
 		}
 		return bytes.Compare(x[:], y[:]), nil
-	case types.Timestamp:
+	},
+	Timestamp: func(a, b Value) (int, error) {
 		x, err := history.ParseTimestamp(*a.Timestamp)
 		if err != nil {
 			return 0, err
@@ -335,7 +384,8 @@ func CompareValues(a, b Value) (int, error) {
 			return 0, err
 		}
 		return x.Compare(y), nil
-	case types.Date:
+	},
+	Date: func(a, b Value) (int, error) {
 		x, err := timeval.ParseDate(*a.Date)
 		if err != nil {
 			return 0, err
@@ -345,7 +395,8 @@ func CompareValues(a, b Value) (int, error) {
 			return 0, err
 		}
 		return cmp.Compare(x.Days(), y.Days()), nil
-	case types.Interval:
+	},
+	Interval: func(a, b Value) (int, error) {
 		x, err := timeval.ParseInterval(*a.Interval)
 		if err != nil {
 			return 0, err
@@ -355,8 +406,16 @@ func CompareValues(a, b Value) (int, error) {
 			return 0, err
 		}
 		return cmp.Compare(x.Micros(), y.Micros()), nil
-	}
-	return 0, fmt.Errorf("the values of the kind %s have no order", k)
+	},
+	Json:   noOrder,
+	Array:  noOrder,
+	Struct: noOrder,
+	Map:    noOrder,
+})
+
+// noOrder is the order of two values of a type without an order: an error.
+func noOrder(a, _ Value) (int, error) {
+	return 0, fmt.Errorf("the values of the kind %s have no order", KindOf(a))
 }
 
 func boolInt(b bool) int {
@@ -376,75 +435,92 @@ func ValueOf(v types.Value, t types.Type) (Value, error) {
 	if v.Kind() != t.Kind() {
 		return Value{}, fmt.Errorf("a value of the kind %s in a place of the type %s", v.Kind(), t)
 	}
+	typ, ok := v.Kind().SQLType()
+	if !ok {
+		return Value{}, fmt.Errorf("a value of the kind %s, which no type has", v.Kind())
+	}
 	// A value has the kind of the values of its type: a REF has the kind of
 	// its key.
-	//exhaustive:ignore
-	switch v.Kind() {
-	case types.Bool:
-		return history.BoolValue(v.AsBool()), nil
-	case types.Int64:
-		return history.Int64Value(v.AsInt64()), nil
-	case types.Uint64:
-		return history.Uint64Value(v.AsUint64()), nil
-	case types.Float64:
-		return history.Float64Value(v.AsFloat64()), nil
-	case types.Decimal:
-		d := v.AsDecimal()
-		return history.DecimalValue(d.Format(max(t.Scale(), d.Scale()))), nil
-	case types.String:
-		return history.StringValue(v.AsString()), nil
-	case types.Bytes:
-		return history.BytesValue([]byte(v.AsBytes())), nil
-	case types.UUID:
-		return history.UUIDValue(v.AsUUID().String()), nil
-	case types.Timestamp:
-		sec, nsec := v.AsTimestamp().Unix()
-		return history.TimestampValue(sec, nsec), nil
-	case types.Date:
-		return DateValue(v.AsDate()), nil
-	case types.Interval:
-		return IntervalValue(v.AsInterval()), nil
-	case types.JSON:
-		return history.JSONValue(v.AsJSON()), nil
-	case types.Array:
-		elems := make([]Value, len(v.Elems()))
-		for i, e := range v.Elems() {
-			var err error
-			if elems[i], err = ValueOf(e, t.Elem()); err != nil {
-				return Value{}, err
+	return typ.Match(sqltypes.Cases[func() (Value, error)]{
+		Bool: func() (Value, error) {
+			return history.BoolValue(v.AsBool()), nil
+		},
+		Int64: func() (Value, error) {
+			return history.Int64Value(v.AsInt64()), nil
+		},
+		Uint64: func() (Value, error) {
+			return history.Uint64Value(v.AsUint64()), nil
+		},
+		Decimal: func() (Value, error) {
+			d := v.AsDecimal()
+			return history.DecimalValue(d.Format(max(t.Scale(), d.Scale()))), nil
+		},
+		Float64: func() (Value, error) {
+			return history.Float64Value(v.AsFloat64()), nil
+		},
+		String: func() (Value, error) {
+			return history.StringValue(v.AsString()), nil
+		},
+		Bytes: func() (Value, error) {
+			return history.BytesValue([]byte(v.AsBytes())), nil
+		},
+		Uuid: func() (Value, error) {
+			return history.UUIDValue(v.AsUUID().String()), nil
+		},
+		Timestamp: func() (Value, error) {
+			sec, nsec := v.AsTimestamp().Unix()
+			return history.TimestampValue(sec, nsec), nil
+		},
+		Date: func() (Value, error) {
+			return DateValue(v.AsDate()), nil
+		},
+		Interval: func() (Value, error) {
+			return IntervalValue(v.AsInterval()), nil
+		},
+		Json: func() (Value, error) {
+			return history.JSONValue(v.AsJSON()), nil
+		},
+		Array: func() (Value, error) {
+			elems := make([]Value, len(v.Elems()))
+			for i, e := range v.Elems() {
+				var err error
+				if elems[i], err = ValueOf(e, t.Elem()); err != nil {
+					return Value{}, err
+				}
 			}
-		}
-		return history.ArrayValue(elems...), nil
-	case types.Struct:
-		fields := t.Fields()
-		if len(v.Fields()) != len(fields) {
-			return Value{}, fmt.Errorf("a Struct has %d fields in a place of the type %s", len(v.Fields()), t)
-		}
-		out := make([]Value, len(fields))
-		for i, f := range v.Fields() {
-			var err error
-			if out[i], err = ValueOf(f, fields[i].Type); err != nil {
-				return Value{}, err
+			return history.ArrayValue(elems...), nil
+		},
+		Struct: func() (Value, error) {
+			fields := t.Fields()
+			if len(v.Fields()) != len(fields) {
+				return Value{}, fmt.Errorf("a Struct has %d fields in a place of the type %s", len(v.Fields()), t)
 			}
-		}
-		return history.StructValue(out...), nil
-	case types.Map:
-		entries := make([]MapEntry, v.Entries())
-		for i := range entries {
-			k, x := v.Entry(i)
-			key, err := ValueOf(k, t.Key())
-			if err != nil {
-				return Value{}, err
+			out := make([]Value, len(fields))
+			for i, f := range v.Fields() {
+				var err error
+				if out[i], err = ValueOf(f, fields[i].Type); err != nil {
+					return Value{}, err
+				}
 			}
-			value, err := ValueOf(x, t.Value())
-			if err != nil {
-				return Value{}, err
+			return history.StructValue(out...), nil
+		},
+		Map: func() (Value, error) {
+			entries := make([]MapEntry, v.Entries())
+			for i := range entries {
+				k, x := v.Entry(i)
+				key, err := ValueOf(k, t.Key())
+				if err != nil {
+					return Value{}, err
+				}
+				value, err := ValueOf(x, t.Value())
+				if err != nil {
+					return Value{}, err
+				}
+				entries[i] = MapEntry{Key: key, Value: value}
 			}
-			entries[i] = MapEntry{Key: key, Value: value}
-		}
-		return history.MapValue(entries...), nil
-	}
-	return Value{}, fmt.Errorf("a value of the kind %s, which no type has", v.Kind())
+			return history.MapValue(entries...), nil
+		},
+	})()
 }
 
 // TenantTypeName is the name of the tenant type of every load that names one
@@ -556,23 +632,12 @@ func ShardOfTenant(sm shardmap.Map, ref string) string {
 // TenantOf returns the tenant ref of v, a value of a tenant column of the
 // tenant type typeID. ok is false when v holds no tenant ID.
 func TenantOf(typeID uint64, v Value) (ref string, ok bool) {
-	var tv types.Value
-	// A tenant column has one of these kinds.
-	//exhaustive:ignore
-	switch KindOf(v) {
-	case types.String:
-		tv = types.StringValue(*v.String)
-	case types.Int64:
-		tv = types.Int64Value(*v.Int64)
-	case types.Uint64:
-		tv = types.Uint64Value(*v.Uint64)
-	case types.UUID:
-		u, err := uuidvalue.Parse(*v.UUID)
-		if err != nil {
-			return "", false
-		}
-		tv = types.UUIDValue(u)
-	default:
+	typ, ok := KindOf(v).SQLType()
+	if !ok {
+		return "", false
+	}
+	tv, ok := tenantValues.Get(typ)(v)
+	if !ok {
 		return "", false
 	}
 	tid, err := tenant.Of(typeID, tv, "")
@@ -586,15 +651,36 @@ func TenantOf(typeID uint64, v Value) (ref string, ok bool) {
 	return TenantRef(typeID, id), true
 }
 
-// simpleKinds holds the kind of each type of a statement that has no
-// argument and no part.
-var simpleKinds = map[syntax.TypeKind]types.Kind{
-	syntax.TypeBool: types.Bool, syntax.TypeInt64: types.Int64, syntax.TypeUint64: types.Uint64,
-	syntax.TypeFloat64: types.Float64, syntax.TypeString: types.String, syntax.TypeBytes: types.Bytes,
-	syntax.TypeUUID: types.UUID, syntax.TypeTimestamp: types.Timestamp, syntax.TypeDate: types.Date,
-	syntax.TypeInterval: types.Interval,
-	syntax.TypeJSON:     types.JSON,
-}
+// tenantValues holds the tenant ID of a value of each type. The second
+// result of a function is false for a type that a tenant column cannot
+// have, and for a value that is not in its text form.
+var tenantValues = sqltypes.NewTable(sqltypes.Cases[func(v Value) (types.Value, bool)]{
+	Bool:    noTenantID,
+	Int64:   func(v Value) (types.Value, bool) { return types.Int64Value(*v.Int64), true },
+	Uint64:  func(v Value) (types.Value, bool) { return types.Uint64Value(*v.Uint64), true },
+	Decimal: noTenantID,
+	Float64: noTenantID,
+	String:  func(v Value) (types.Value, bool) { return types.StringValue(*v.String), true },
+	Bytes:   noTenantID,
+	Uuid: func(v Value) (types.Value, bool) {
+		u, err := uuidvalue.Parse(*v.UUID)
+		if err != nil {
+			return types.Value{}, false
+		}
+		return types.UUIDValue(u), true
+	},
+	Timestamp: noTenantID,
+	Date:      noTenantID,
+	Interval:  noTenantID,
+	Json:      noTenantID,
+	Array:     noTenantID,
+	Struct:    noTenantID,
+	Map:       noTenantID,
+})
+
+// noTenantID is the tenant ID of a value of a type that a tenant column
+// cannot have: none.
+func noTenantID(Value) (types.Value, bool) { return types.Value{}, false }
 
 // TypeResolver resolves a nominal type name in the namespace public to its
 // descriptor.
@@ -608,51 +694,14 @@ func TypeOf(st *syntax.Type) (types.Type, error) {
 // TypeOfWith returns the type that a statement writes as st, resolving nominal
 // types with resolve when non-nil.
 func TypeOfWith(st *syntax.Type, resolve TypeResolver) (types.Type, error) {
-	// The other kinds have no argument and no part: simpleKinds has them.
-	//exhaustive:ignore
-	switch st.Kind {
-	case syntax.TypeNullable:
+	if st.Kind == syntax.TypeNullable {
 		inner, err := TypeOfWith(st.Elem, resolve)
 		if err != nil {
 			return types.Type{}, err
 		}
 		return types.NullableOf(inner)
-	case syntax.TypeArray:
-		elem, err := TypeOfWith(st.Elem, resolve)
-		if err != nil {
-			return types.Type{}, err
-		}
-		return types.ArrayOf(elem)
-	case syntax.TypeMap:
-		key, err := TypeOfWith(st.Key, resolve)
-		if err != nil {
-			return types.Type{}, err
-		}
-		value, err := TypeOfWith(st.Elem, resolve)
-		if err != nil {
-			return types.Type{}, err
-		}
-		return types.MapOf(key, value)
-	case syntax.TypeStruct:
-		fields := make([]types.Field, len(st.Fields))
-		for i, f := range st.Fields {
-			t, err := TypeOfWith(f.Type, resolve)
-			if err != nil {
-				return types.Type{}, err
-			}
-			fields[i] = types.Field{Name: f.Name.Name, Type: t}
-		}
-		return types.StructOf(fields)
-	case syntax.TypeDecimal:
-		var p, s int
-		if _, err := fmt.Sscan(st.Precision.Text, &p); err != nil {
-			return types.Type{}, fmt.Errorf("the precision of a DECIMAL: %w", err)
-		}
-		if _, err := fmt.Sscan(st.Scale.Text, &s); err != nil {
-			return types.Type{}, fmt.Errorf("the scale of a DECIMAL: %w", err)
-		}
-		return types.DecimalOf(p, s)
-	case syntax.TypeNamed:
+	}
+	if st.Kind == syntax.TypeNamed {
 		if st.Name == nil || st.Name.Name == nil {
 			return types.Type{}, errors.New("a named type has no name")
 		}
@@ -669,11 +718,105 @@ func TypeOfWith(st *syntax.Type, resolve TypeResolver) (types.Type, error) {
 		}
 		return types.NominalOf(types.NominalTarget{ID: uint64(nt.ID), Schema: catalog.PublicName, Name: name, IsTenant: nt.IsTenant}, nt.Base), nil
 	}
-	k, ok := simpleKinds[st.Kind]
+	typ, ok := sqlTypeOf(st.Kind)
 	if !ok {
 		return types.Type{}, fmt.Errorf("the type of the kind %d, which the check does not know", st.Kind)
 	}
-	return types.Of(k), nil
+	// The other types have no argument and no part.
+	simple := func() (types.Type, error) { return types.Of(types.KindOf(typ)), nil }
+	return typ.Match(sqltypes.Cases[func() (types.Type, error)]{
+		Bool:   simple,
+		Int64:  simple,
+		Uint64: simple,
+		Decimal: func() (types.Type, error) {
+			var p, s int
+			if _, err := fmt.Sscan(st.Precision.Text, &p); err != nil {
+				return types.Type{}, fmt.Errorf("the precision of a DECIMAL: %w", err)
+			}
+			if _, err := fmt.Sscan(st.Scale.Text, &s); err != nil {
+				return types.Type{}, fmt.Errorf("the scale of a DECIMAL: %w", err)
+			}
+			return types.DecimalOf(p, s)
+		},
+		Float64:   simple,
+		String:    simple,
+		Bytes:     simple,
+		Uuid:      simple,
+		Timestamp: simple,
+		Date:      simple,
+		Interval:  simple,
+		Json:      simple,
+		Array: func() (types.Type, error) {
+			elem, err := TypeOfWith(st.Elem, resolve)
+			if err != nil {
+				return types.Type{}, err
+			}
+			return types.ArrayOf(elem)
+		},
+		Struct: func() (types.Type, error) {
+			fields := make([]types.Field, len(st.Fields))
+			for i, f := range st.Fields {
+				t, err := TypeOfWith(f.Type, resolve)
+				if err != nil {
+					return types.Type{}, err
+				}
+				fields[i] = types.Field{Name: f.Name.Name, Type: t}
+			}
+			return types.StructOf(fields)
+		},
+		Map: func() (types.Type, error) {
+			key, err := TypeOfWith(st.Key, resolve)
+			if err != nil {
+				return types.Type{}, err
+			}
+			value, err := TypeOfWith(st.Elem, resolve)
+			if err != nil {
+				return types.Type{}, err
+			}
+			return types.MapOf(key, value)
+		},
+	})()
+}
+
+// sqlTypeOf returns the type of the list of the types of SQL that a type of
+// a statement of the kind k has, without its arguments. The second result
+// is false for Nullable and for a named type, which are no type of the
+// list.
+func sqlTypeOf(k syntax.TypeKind) (sqltypes.Type, bool) {
+	switch k {
+	case syntax.TypeBool:
+		return sqltypes.Bool, true
+	case syntax.TypeInt64:
+		return sqltypes.Int64, true
+	case syntax.TypeUint64:
+		return sqltypes.Uint64, true
+	case syntax.TypeDecimal:
+		return sqltypes.Decimal, true
+	case syntax.TypeFloat64:
+		return sqltypes.Float64, true
+	case syntax.TypeString:
+		return sqltypes.String, true
+	case syntax.TypeBytes:
+		return sqltypes.Bytes, true
+	case syntax.TypeUUID:
+		return sqltypes.Uuid, true
+	case syntax.TypeTimestamp:
+		return sqltypes.Timestamp, true
+	case syntax.TypeDate:
+		return sqltypes.Date, true
+	case syntax.TypeInterval:
+		return sqltypes.Interval, true
+	case syntax.TypeJSON:
+		return sqltypes.Json, true
+	case syntax.TypeArray:
+		return sqltypes.Array, true
+	case syntax.TypeStruct:
+		return sqltypes.Struct, true
+	case syntax.TypeMap:
+		return sqltypes.Map, true
+	case syntax.TypeNullable, syntax.TypeNamed:
+	}
+	return sqltypes.Type{}, false
 }
 
 // SameType reports whether a and b are the same type, with the same nominal

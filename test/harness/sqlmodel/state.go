@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -255,43 +256,62 @@ func ProjectValue(v Value, from, to types.Type) Value {
 	if v.IsNull() {
 		return v
 	}
-	//exhaustive:ignore
-	switch to.Kind() {
-	case types.Struct:
-		if v.Struct == nil || from.Kind() != types.Struct {
-			return v
-		}
-		old := from.Fields()
-		var fields []Value
-		for _, f := range to.Fields() {
-			k := slices.IndexFunc(old, func(o types.Field) bool { return o.ID == f.ID })
-			if k < 0 || k >= len(*v.Struct) {
-				fields = append(fields, history.NullValue())
-				continue
-			}
-			fields = append(fields, ProjectValue((*v.Struct)[k], old[k].Type, f.Type))
-		}
-		return history.StructValue(fields...)
-	case types.Array:
-		if v.Array == nil || from.Kind() != types.Array {
-			return v
-		}
-		var elems []Value
-		for _, e := range *v.Array {
-			elems = append(elems, ProjectValue(e, from.Elem(), to.Elem()))
-		}
-		return history.ArrayValue(elems...)
-	case types.Map:
-		if v.Map == nil || from.Kind() != types.Map {
-			return v
-		}
-		var entries []MapEntry
-		for _, e := range *v.Map {
-			entries = append(entries, MapEntry{Key: e.Key, Value: ProjectValue(e.Value, from.Value(), to.Value())})
-		}
-		return history.MapValue(entries...)
+	typ, ok := to.Kind().SQLType()
+	if !ok {
+		return v
 	}
-	return v
+	// A value of a type without fields stays as it is.
+	keep := func() Value { return v }
+	return typ.Match(sqltypes.Cases[func() Value]{
+		Bool:      keep,
+		Int64:     keep,
+		Uint64:    keep,
+		Decimal:   keep,
+		Float64:   keep,
+		String:    keep,
+		Bytes:     keep,
+		Uuid:      keep,
+		Timestamp: keep,
+		Date:      keep,
+		Interval:  keep,
+		Json:      keep,
+		Array: func() Value {
+			if v.Array == nil || from.Kind() != types.Array {
+				return v
+			}
+			var elems []Value
+			for _, e := range *v.Array {
+				elems = append(elems, ProjectValue(e, from.Elem(), to.Elem()))
+			}
+			return history.ArrayValue(elems...)
+		},
+		Struct: func() Value {
+			if v.Struct == nil || from.Kind() != types.Struct {
+				return v
+			}
+			old := from.Fields()
+			var fields []Value
+			for _, f := range to.Fields() {
+				k := slices.IndexFunc(old, func(o types.Field) bool { return o.ID == f.ID })
+				if k < 0 || k >= len(*v.Struct) {
+					fields = append(fields, history.NullValue())
+					continue
+				}
+				fields = append(fields, ProjectValue((*v.Struct)[k], old[k].Type, f.Type))
+			}
+			return history.StructValue(fields...)
+		},
+		Map: func() Value {
+			if v.Map == nil || from.Kind() != types.Map {
+				return v
+			}
+			var entries []MapEntry
+			for _, e := range *v.Map {
+				entries = append(entries, MapEntry{Key: e.Key, Value: ProjectValue(e.Value, from.Value(), to.Value())})
+			}
+			return history.MapValue(entries...)
+		},
+	})()
 }
 
 // sortRows sorts rows by the texts of their keys.

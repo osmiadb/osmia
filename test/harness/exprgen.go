@@ -1,12 +1,13 @@
 package harness
 
 import (
-	"fmt"
 	"math/rand/v2"
 	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
 	"github.com/osmiadb/osmia/test/harness/check"
@@ -30,24 +31,20 @@ type exprGen struct {
 	qualify string
 }
 
-// gkind is a kind of the values of the expressions that exprGen makes.
-type gkind int
+// The kinds of the values of the expressions that exprGen makes are types
+// of the list of the types of SQL: their Array is Array(INT64), and their
+// DECIMAL has the digits after the point that its form returns.
 
-const (
-	gInt gkind = iota
-	gUint
-	gFloat
-	gDec
-	gBool
-	gStr
-	gBytes
-	gTs
-	gDate
-	gIv
-	gArr
-	gJSON
-	gkinds
-)
+// scalarKinds are the kinds of the values of the expressions, without
+// Array and JSON, in the order in which IS NULL draws them.
+var scalarKinds = []sqltypes.Type{
+	sqltypes.Int64, sqltypes.Uint64, sqltypes.Float64, sqltypes.Decimal, sqltypes.Bool,
+	sqltypes.String, sqltypes.Bytes, sqltypes.Timestamp, sqltypes.Date, sqltypes.Interval,
+}
+
+// exprKinds are the kinds of the values of the expressions, in the order in
+// which any draws them.
+var exprKinds = append(slices.Clone(scalarKinds), sqltypes.Array, sqltypes.Json)
 
 // exprForm makes an expression of a kind from the generator, at the depth
 // d. A form of DECIMAL also returns the number of the digits after the point
@@ -56,18 +53,24 @@ type exprForm func(g *exprGen, d int) (string, int)
 
 // exprForms holds the forms of each kind. A form that reads columns is in
 // colForms instead.
-var exprForms, colForms [gkinds][]exprForm
+var exprForms, colForms = map[sqltypes.Type][]exprForm{}, map[sqltypes.Type][]exprForm{}
 
 // leafColumns holds the names of the columns and fields of exprColumns of
 // each kind, sorted.
-var leafColumns [gkinds][]string
+var leafColumns = map[sqltypes.Type][]string{}
 
-// exprColumns holds the kind of each column of exTable that an expression
-// can read, and the number of digits after the point of a DECIMAL.
-var exprColumns = map[string][2]int{
-	"i": {int(gInt)}, "k": {int(gInt)}, "u": {int(gUint)}, "f": {int(gFloat)}, "d": {int(gDec), 4}, "e": {int(gDec), 2},
-	"s": {int(gStr)}, "y": {int(gBytes)}, "ts": {int(gTs)}, "dt": {int(gDate)}, "iv": {int(gIv)}, "a": {int(gArr)},
-	"st.x": {int(gInt)}, "st.w": {int(gStr)}, "st.z.v": {int(gDec), 4}, "st.z.a": {int(gArr)}, "j": {int(gJSON)},
+// exprColumn is the kind of a column of exTable that an expression can
+// read, and the number of digits after the point of a DECIMAL.
+type exprColumn struct {
+	kind  sqltypes.Type
+	scale int
+}
+
+// exprColumns holds each column of exTable that an expression can read.
+var exprColumns = map[string]exprColumn{
+	"i": {kind: sqltypes.Int64}, "k": {kind: sqltypes.Int64}, "u": {kind: sqltypes.Uint64}, "f": {kind: sqltypes.Float64}, "d": {kind: sqltypes.Decimal, scale: 4}, "e": {kind: sqltypes.Decimal, scale: 2},
+	"s": {kind: sqltypes.String}, "y": {kind: sqltypes.Bytes}, "ts": {kind: sqltypes.Timestamp}, "dt": {kind: sqltypes.Date}, "iv": {kind: sqltypes.Interval}, "a": {kind: sqltypes.Array},
+	"st.x": {kind: sqltypes.Int64}, "st.w": {kind: sqltypes.String}, "st.z.v": {kind: sqltypes.Decimal, scale: 4}, "st.z.a": {kind: sqltypes.Array}, "j": {kind: sqltypes.Json},
 }
 
 // plain returns a form without digits after the point.
@@ -76,18 +79,18 @@ func plain(f func(g *exprGen, d int) string) exprForm {
 }
 
 // binop returns a form of the operator op on two operands of the kind k.
-func binop(k gkind, op string) exprForm {
+func binop(k sqltypes.Type, op string) exprForm {
 	return plain(func(g *exprGen, d int) string { return "(" + g.expr(k, d-1) + " " + op + " " + g.expr(k, d-1) + ")" })
 }
 
 // litop returns a form of the operator op on an operand of the kind k and a
 // literal that lit makes.
-func litop(k gkind, op string, lit func(g *exprGen) string) exprForm {
+func litop(k sqltypes.Type, op string, lit func(g *exprGen) string) exprForm {
 	return plain(func(g *exprGen, d int) string { return "(" + g.expr(k, d-1) + " " + op + " " + lit(g) + ")" })
 }
 
 // call returns a form of the function name on operands of the kinds args.
-func call(name string, args ...gkind) exprForm {
+func call(name string, args ...sqltypes.Type) exprForm {
 	return plain(func(g *exprGen, d int) string {
 		parts := make([]string, len(args))
 		for i, k := range args {
@@ -99,7 +102,7 @@ func call(name string, args ...gkind) exprForm {
 
 // conditional returns the forms of CASE, COALESCE, and NULLIF of the kind k,
 // with the literals that lit makes.
-func conditional(k gkind, lit func(g *exprGen) string) []exprForm {
+func conditional(k sqltypes.Type, lit func(g *exprGen) string) []exprForm {
 	return []exprForm{
 		plain(func(g *exprGen, d int) string {
 			return "CASE WHEN " + g.boolean(d-1) + " THEN " + g.expr(k, d-1) + " ELSE " + lit(g) + " END"
@@ -119,7 +122,7 @@ func conditional(k gkind, lit func(g *exprGen) string) []exprForm {
 
 func init() {
 	for name, c := range exprColumns {
-		leafColumns[c[0]] = append(leafColumns[c[0]], name)
+		leafColumns[c.kind] = append(leafColumns[c.kind], name)
 	}
 	for k := range leafColumns {
 		slices.Sort(leafColumns[k])
@@ -132,29 +135,33 @@ func init() {
 	ivLit := func(g *exprGen) string {
 		return "INTERVAL '" + []string{"1 day", "-2 days", "3 hours", "1.5 seconds", "-1 day -1 microsecond"}[g.r.IntN(5)] + "'"
 	}
-	exprForms[gInt] = append([]exprForm{
-		binop(gInt, "+"), binop(gInt, "-"), binop(gInt, "*"), binop(gInt, "/"), binop(gInt, "%"),
-		litop(gInt, "+", intLit), litop(gInt, "/", intLit), litop(gInt, "%", smallLit),
-		plain(func(g *exprGen, d int) string { return "(" + smallLit(g) + " * " + g.expr(gInt, d-1) + ")" }),
-		plain(func(g *exprGen, d int) string { return "-(" + g.expr(gInt, d-1) + ")" }),
-		call("abs", gInt), call("length", gArr), call("char_length", gStr), call("byte_length", gStr), call("byte_length", gBytes),
-		plain(func(g *exprGen, d int) string { return "(" + g.expr(gDate, d-1) + " - " + g.expr(gDate, d-1) + ")" }),
-		plain(func(g *exprGen, d int) string { return g.expr(gArr, d-1) + "[" + g.expr(gInt, 0) + "]" }),
-	}, conditional(gInt, intLit)...)
+	exprForms[sqltypes.Int64] = append([]exprForm{
+		binop(sqltypes.Int64, "+"), binop(sqltypes.Int64, "-"), binop(sqltypes.Int64, "*"), binop(sqltypes.Int64, "/"), binop(sqltypes.Int64, "%"),
+		litop(sqltypes.Int64, "+", intLit), litop(sqltypes.Int64, "/", intLit), litop(sqltypes.Int64, "%", smallLit),
+		plain(func(g *exprGen, d int) string { return "(" + smallLit(g) + " * " + g.expr(sqltypes.Int64, d-1) + ")" }),
+		plain(func(g *exprGen, d int) string { return "-(" + g.expr(sqltypes.Int64, d-1) + ")" }),
+		call("abs", sqltypes.Int64), call("length", sqltypes.Array), call("char_length", sqltypes.String), call("byte_length", sqltypes.String), call("byte_length", sqltypes.Bytes),
+		plain(func(g *exprGen, d int) string {
+			return "(" + g.expr(sqltypes.Date, d-1) + " - " + g.expr(sqltypes.Date, d-1) + ")"
+		}),
+		plain(func(g *exprGen, d int) string {
+			return g.expr(sqltypes.Array, d-1) + "[" + g.expr(sqltypes.Int64, 0) + "]"
+		}),
+	}, conditional(sqltypes.Int64, intLit)...)
 	// CASE without ELSE, NULLIF, and the fields of the Nullable Struct st
 	// give a NULL Array. The model has no CASE <Array> WHEN, the form at 2.
 	arrLit := func(g *exprGen) string { return []string{"ARRAY[1, 2]", "ARRAY[-1]", "ARRAY[0, 0, 3]"}[g.r.IntN(3)] }
-	exprForms[gArr] = slices.Delete(conditional(gArr, arrLit), 2, 3)
-	exprForms[gUint] = append([]exprForm{
-		binop(gUint, "+"), binop(gUint, "*"), binop(gUint, "/"), binop(gUint, "%"),
-		litop(gUint, "-", uintLit), litop(gUint, "+", uintLit), call("abs", gUint),
-	}, conditional(gUint, uintLit)...)
-	exprForms[gFloat] = append([]exprForm{
-		binop(gFloat, "+"), binop(gFloat, "-"), binop(gFloat, "*"), binop(gFloat, "/"),
-		litop(gFloat, "*", floatLit), litop(gFloat, "+", floatLit),
-		plain(func(g *exprGen, d int) string { return "-(" + g.expr(gFloat, d-1) + ")" }), call("abs", gFloat),
-	}, conditional(gFloat, floatLit)...)
-	exprForms[gDec] = []exprForm{
+	exprForms[sqltypes.Array] = slices.Delete(conditional(sqltypes.Array, arrLit), 2, 3)
+	exprForms[sqltypes.Uint64] = append([]exprForm{
+		binop(sqltypes.Uint64, "+"), binop(sqltypes.Uint64, "*"), binop(sqltypes.Uint64, "/"), binop(sqltypes.Uint64, "%"),
+		litop(sqltypes.Uint64, "-", uintLit), litop(sqltypes.Uint64, "+", uintLit), call("abs", sqltypes.Uint64),
+	}, conditional(sqltypes.Uint64, uintLit)...)
+	exprForms[sqltypes.Float64] = append([]exprForm{
+		binop(sqltypes.Float64, "+"), binop(sqltypes.Float64, "-"), binop(sqltypes.Float64, "*"), binop(sqltypes.Float64, "/"),
+		litop(sqltypes.Float64, "*", floatLit), litop(sqltypes.Float64, "+", floatLit),
+		plain(func(g *exprGen, d int) string { return "-(" + g.expr(sqltypes.Float64, d-1) + ")" }), call("abs", sqltypes.Float64),
+	}, conditional(sqltypes.Float64, floatLit)...)
+	exprForms[sqltypes.Decimal] = []exprForm{
 		decOp("+"), decOp("-"), decOp("*"), decOp("/"),
 		func(g *exprGen, d int) (string, int) {
 			x, s := g.dec(d - 1)
@@ -184,16 +191,16 @@ func init() {
 			return "COALESCE(" + g.decOf(s, d-1) + ", " + g.decOf(s, d-1) + ", 0)", s
 		},
 	}
-	exprForms[gBool] = []exprForm{
+	exprForms[sqltypes.Bool] = []exprForm{
 		plain(func(g *exprGen, d int) string { return g.comparison(d) }),
 		plain(func(g *exprGen, d int) string { return g.comparison(d) }),
 		plain(func(g *exprGen, d int) string {
-			k := []gkind{gInt, gUint, gFloat, gStr, gTs, gDate, gIv}[g.r.IntN(7)]
+			k := []sqltypes.Type{sqltypes.Int64, sqltypes.Uint64, sqltypes.Float64, sqltypes.String, sqltypes.Timestamp, sqltypes.Date, sqltypes.Interval}[g.r.IntN(7)]
 			not := []string{"", "NOT "}[g.r.IntN(2)]
 			return "(" + g.leaf(k) + " " + not + "BETWEEN " + g.param(k) + " AND " + g.param(k) + ")"
 		}),
 		plain(func(g *exprGen, d int) string {
-			k := []gkind{gInt, gStr, gDate}[g.r.IntN(3)]
+			k := []sqltypes.Type{sqltypes.Int64, sqltypes.String, sqltypes.Date}[g.r.IntN(3)]
 			not := []string{"", "NOT "}[g.r.IntN(2)]
 			return "(" + g.leaf(k) + " " + not + "IN (" + g.param(k) + ", " + g.param(k) + ", " + g.param(k) + "))"
 		}),
@@ -204,35 +211,39 @@ func init() {
 				escape = ` ESCAPE '\'`
 			}
 			not := []string{"", "NOT "}[g.r.IntN(2)]
-			return "(" + g.expr(gStr, d-1) + " " + not + "LIKE " + quote(pattern) + escape + ")"
+			return "(" + g.expr(sqltypes.String, d-1) + " " + not + "LIKE " + quote(pattern) + escape + ")"
 		}),
 		plain(func(g *exprGen, d int) string {
-			return "(" + g.expr(gkind(g.r.IntN(int(gArr))), d-1) + " IS " + []string{"", "NOT "}[g.r.IntN(2)] + "NULL)"
+			return "(" + g.expr(scalarKinds[g.r.IntN(len(scalarKinds))], d-1) + " IS " + []string{"", "NOT "}[g.r.IntN(2)] + "NULL)"
 		}),
 		plain(func(g *exprGen, d int) string {
-			k := []gkind{gInt, gStr, gDec, gTs}[g.r.IntN(4)]
+			k := []sqltypes.Type{sqltypes.Int64, sqltypes.String, sqltypes.Decimal, sqltypes.Timestamp}[g.r.IntN(4)]
 			return "(" + g.expr(k, d-1) + " IS " + []string{"", "NOT "}[g.r.IntN(2)] + "DISTINCT FROM " + g.expr(k, d-1) + ")"
 		}),
-		plain(func(g *exprGen, d int) string { return "has(" + g.expr(gArr, d-1) + ", " + g.expr(gInt, d-1) + ")" }),
 		plain(func(g *exprGen, d int) string {
-			return []string{"has_any", "has_all"}[g.r.IntN(2)] + "(" + g.expr(gArr, d-1) + ", ARRAY[" + smallLit(g) + ", " + intLit(g) + "])"
+			return "has(" + g.expr(sqltypes.Array, d-1) + ", " + g.expr(sqltypes.Int64, d-1) + ")"
 		}),
-		plain(func(g *exprGen, d int) string { return "NOT " + g.expr(gBool, d-1) }),
+		plain(func(g *exprGen, d int) string {
+			return []string{"has_any", "has_all"}[g.r.IntN(2)] + "(" + g.expr(sqltypes.Array, d-1) + ", ARRAY[" + smallLit(g) + ", " + intLit(g) + "])"
+		}),
+		plain(func(g *exprGen, d int) string { return "NOT " + g.expr(sqltypes.Bool, d-1) }),
 		plain(func(g *exprGen, d int) string { return "(" + g.boolean(d-1) + " AND " + g.boolean(d-1) + ")" }),
 		plain(func(g *exprGen, d int) string { return "(" + g.boolean(d-1) + " OR " + g.boolean(d-1) + ")" }),
 	}
 	position := func(g *exprGen) string { return strconv.Itoa(g.r.IntN(6) - 1) }
-	exprForms[gStr] = append([]exprForm{
-		binop(gStr, "||"), litop(gStr, "||", strLit),
-		call("lower", gStr), call("upper", gStr), call("trim", gStr),
-		plain(func(g *exprGen, d int) string { return "trim(" + g.expr(gStr, d-1) + ", " + strLit(g) + ")" }),
-		plain(func(g *exprGen, d int) string { return "substring(" + g.expr(gStr, d-1) + ", " + position(g) + ")" }),
+	exprForms[sqltypes.String] = append([]exprForm{
+		binop(sqltypes.String, "||"), litop(sqltypes.String, "||", strLit),
+		call("lower", sqltypes.String), call("upper", sqltypes.String), call("trim", sqltypes.String),
+		plain(func(g *exprGen, d int) string { return "trim(" + g.expr(sqltypes.String, d-1) + ", " + strLit(g) + ")" }),
 		plain(func(g *exprGen, d int) string {
-			return "substring(" + g.expr(gStr, d-1) + ", " + g.expr(gInt, 0) + ", " + position(g) + ")"
+			return "substring(" + g.expr(sqltypes.String, d-1) + ", " + position(g) + ")"
 		}),
-	}, conditional(gStr, strLit)...)
-	exprForms[gBytes] = []exprForm{
-		binop(gBytes, "||"), litop(gBytes, "||", func(g *exprGen) string { return "X'00ff'" }),
+		plain(func(g *exprGen, d int) string {
+			return "substring(" + g.expr(sqltypes.String, d-1) + ", " + g.expr(sqltypes.Int64, 0) + ", " + position(g) + ")"
+		}),
+	}, conditional(sqltypes.String, strLit)...)
+	exprForms[sqltypes.Bytes] = []exprForm{
+		binop(sqltypes.Bytes, "||"), litop(sqltypes.Bytes, "||", func(g *exprGen) string { return "X'00ff'" }),
 	}
 	// The calendar functions take a time zone and a unit as literals.
 	zoneLit := func(g *exprGen) string { return quote(exZones[g.r.IntN(len(exZones))]) }
@@ -243,27 +254,33 @@ func init() {
 	dateTruncUnit := unitLit("year", "quarter", "month", "week")
 	partUnit := unitLit("year", "quarter", "month", "day", "hour", "minute", "second", "dow")
 	datePartUnit := unitLit("year", "quarter", "month", "day", "dow")
-	exprForms[gInt] = append(exprForms[gInt],
+	exprForms[sqltypes.Int64] = append(exprForms[sqltypes.Int64],
 		plain(func(g *exprGen, d int) string {
-			return "date_part(" + partUnit(g) + ", " + g.expr(gTs, d-1) + ", " + zoneLit(g) + ")"
+			return "date_part(" + partUnit(g) + ", " + g.expr(sqltypes.Timestamp, d-1) + ", " + zoneLit(g) + ")"
 		}),
 		plain(func(g *exprGen, d int) string {
-			return "date_part(" + datePartUnit(g) + ", " + g.expr(gDate, d-1) + ")"
+			return "date_part(" + datePartUnit(g) + ", " + g.expr(sqltypes.Date, d-1) + ")"
 		}),
 	)
-	exprForms[gTs] = []exprForm{
-		plain(func(g *exprGen, d int) string { return "(" + g.expr(gTs, d-1) + " + " + g.expr(gIv, d-1) + ")" }),
-		plain(func(g *exprGen, d int) string { return "(" + g.expr(gTs, d-1) + " - " + g.expr(gIv, d-1) + ")" }),
-		litop(gTs, "+", ivLit), litop(gTs, "-", ivLit),
+	exprForms[sqltypes.Timestamp] = []exprForm{
 		plain(func(g *exprGen, d int) string {
-			return "date_trunc(" + truncUnit(g) + ", " + g.expr(gTs, d-1) + ", " + zoneLit(g) + ")"
+			return "(" + g.expr(sqltypes.Timestamp, d-1) + " + " + g.expr(sqltypes.Interval, d-1) + ")"
 		}),
-		plain(func(g *exprGen, d int) string { return "to_timestamp(" + g.expr(gDate, d-1) + ", " + zoneLit(g) + ")" }),
-		call("time_bucket", gIv, gTs),
+		plain(func(g *exprGen, d int) string {
+			return "(" + g.expr(sqltypes.Timestamp, d-1) + " - " + g.expr(sqltypes.Interval, d-1) + ")"
+		}),
+		litop(sqltypes.Timestamp, "+", ivLit), litop(sqltypes.Timestamp, "-", ivLit),
+		plain(func(g *exprGen, d int) string {
+			return "date_trunc(" + truncUnit(g) + ", " + g.expr(sqltypes.Timestamp, d-1) + ", " + zoneLit(g) + ")"
+		}),
+		plain(func(g *exprGen, d int) string {
+			return "to_timestamp(" + g.expr(sqltypes.Date, d-1) + ", " + zoneLit(g) + ")"
+		}),
+		call("time_bucket", sqltypes.Interval, sqltypes.Timestamp),
 		plain(func(g *exprGen, d int) string {
 			text := quote(exLocalTimes[g.r.IntN(len(exLocalTimes))])
 			if g.r.IntN(4) == 0 {
-				text = g.expr(gStr, d-1)
+				text = g.expr(sqltypes.String, d-1)
 			}
 			return "parse_timestamp(" + text + ", " + zoneLit(g) + ")"
 		}),
@@ -275,19 +292,27 @@ func init() {
 		}
 		return "INTERVAL '" + strconv.Itoa(g.r.IntN(41)-20) + " days'"
 	}
-	exprForms[gDate] = []exprForm{
-		plain(func(g *exprGen, d int) string { return "(" + g.expr(gDate, d-1) + " + " + g.expr(gIv, d-1) + ")" }),
-		litop(gDate, "-", dayLit), litop(gDate, "+", dayLit), litop(gDate, "-", dayLit), litop(gDate, "+", dayLit),
-		plain(func(g *exprGen, d int) string { return "to_date(" + g.expr(gTs, d-1) + ", " + zoneLit(g) + ")" }),
+	exprForms[sqltypes.Date] = []exprForm{
 		plain(func(g *exprGen, d int) string {
-			return "date_trunc(" + dateTruncUnit(g) + ", " + g.expr(gDate, d-1) + ")"
+			return "(" + g.expr(sqltypes.Date, d-1) + " + " + g.expr(sqltypes.Interval, d-1) + ")"
 		}),
-		call("add_months", gDate, gInt),
+		litop(sqltypes.Date, "-", dayLit), litop(sqltypes.Date, "+", dayLit), litop(sqltypes.Date, "-", dayLit), litop(sqltypes.Date, "+", dayLit),
+		plain(func(g *exprGen, d int) string {
+			return "to_date(" + g.expr(sqltypes.Timestamp, d-1) + ", " + zoneLit(g) + ")"
+		}),
+		plain(func(g *exprGen, d int) string {
+			return "date_trunc(" + dateTruncUnit(g) + ", " + g.expr(sqltypes.Date, d-1) + ")"
+		}),
+		call("add_months", sqltypes.Date, sqltypes.Int64),
 	}
-	exprForms[gIv] = []exprForm{
-		binop(gIv, "+"), binop(gIv, "-"), litop(gIv, "*", intLit),
-		plain(func(g *exprGen, d int) string { return "(" + g.expr(gIv, d-1) + " / " + g.expr(gInt, d-1) + ")" }),
-		plain(func(g *exprGen, d int) string { return "(" + g.expr(gTs, d-1) + " - " + g.expr(gTs, d-1) + ")" }),
+	exprForms[sqltypes.Interval] = []exprForm{
+		binop(sqltypes.Interval, "+"), binop(sqltypes.Interval, "-"), litop(sqltypes.Interval, "*", intLit),
+		plain(func(g *exprGen, d int) string {
+			return "(" + g.expr(sqltypes.Interval, d-1) + " / " + g.expr(sqltypes.Int64, d-1) + ")"
+		}),
+		plain(func(g *exprGen, d int) string {
+			return "(" + g.expr(sqltypes.Timestamp, d-1) + " - " + g.expr(sqltypes.Timestamp, d-1) + ")"
+		}),
 	}
 	path := func(g *exprGen) string {
 		return quote([]string{"$", "$.a", "$.b.c[2].d", "$.b.c[0]", "$[0]", "$[4]", "$.a.b", `$."a.b"`, "$.n", "$.s", "$.a[1].sku", "$[*]", "$.", "a"}[g.r.IntN(14)])
@@ -296,34 +321,44 @@ func init() {
 		return quote([]string{"a", "b", "n", "s", "a.b", "日本", "zz"}[g.r.IntN(7)])
 	}
 	member := func(g *exprGen, d int) string {
-		return g.expr([]gkind{gInt, gStr, gBool, gJSON}[g.r.IntN(4)], d)
+		return g.expr([]sqltypes.Type{sqltypes.Int64, sqltypes.String, sqltypes.Bool, sqltypes.Json}[g.r.IntN(4)], d)
 	}
-	exprForms[gJSON] = []exprForm{
-		plain(func(g *exprGen, d int) string { return "(" + g.expr(gJSON, d-1) + " -> " + key(g) + ")" }),
-		plain(func(g *exprGen, d int) string { return "json_query(" + g.expr(gJSON, d-1) + ", " + path(g) + ")" }),
+	exprForms[sqltypes.Json] = []exprForm{
+		plain(func(g *exprGen, d int) string { return "(" + g.expr(sqltypes.Json, d-1) + " -> " + key(g) + ")" }),
 		plain(func(g *exprGen, d int) string {
-			return "json_set(" + g.expr(gJSON, d-1) + ", " + path(g) + ", " + member(g, d-1) + ")"
+			return "json_query(" + g.expr(sqltypes.Json, d-1) + ", " + path(g) + ")"
 		}),
-		plain(func(g *exprGen, d int) string { return "json_remove(" + g.expr(gJSON, d-1) + ", " + path(g) + ")" }),
+		plain(func(g *exprGen, d int) string {
+			return "json_set(" + g.expr(sqltypes.Json, d-1) + ", " + path(g) + ", " + member(g, d-1) + ")"
+		}),
+		plain(func(g *exprGen, d int) string {
+			return "json_remove(" + g.expr(sqltypes.Json, d-1) + ", " + path(g) + ")"
+		}),
 		plain(func(g *exprGen, d int) string {
 			return "json_object(" + key(g) + ", " + member(g, d-1) + ", " + key(g) + ", " + member(g, d-1) + ")"
 		}),
 		plain(func(g *exprGen, d int) string { return "json_array(" + member(g, d-1) + ", " + member(g, d-1) + ")" }),
 	}
-	exprForms[gStr] = append(exprForms[gStr],
-		plain(func(g *exprGen, d int) string { return "(" + g.expr(gJSON, d-1) + " ->> " + key(g) + ")" }),
-		plain(func(g *exprGen, d int) string { return "json_value(" + g.expr(gJSON, d-1) + ", " + path(g) + ")" }),
-	)
-	exprForms[gBool] = append(exprForms[gBool],
-		plain(func(g *exprGen, d int) string { return "json_exists(" + g.expr(gJSON, d-1) + ", " + path(g) + ")" }),
+	exprForms[sqltypes.String] = append(exprForms[sqltypes.String],
+		plain(func(g *exprGen, d int) string { return "(" + g.expr(sqltypes.Json, d-1) + " ->> " + key(g) + ")" }),
 		plain(func(g *exprGen, d int) string {
-			cand := quote([]string{`{"a":1}`, `[1]`, `{"a":[{"sku":"x"}]}`, `{}`, `[]`, `1.0`, `"x"`}[g.r.IntN(7)])
-			return "json_contains(" + g.expr(gJSON, d-1) + ", " + cand + ")"
+			return "json_value(" + g.expr(sqltypes.Json, d-1) + ", " + path(g) + ")"
 		}),
 	)
-	colForms[gInt] = []exprForm{
+	exprForms[sqltypes.Bool] = append(exprForms[sqltypes.Bool],
+		plain(func(g *exprGen, d int) string {
+			return "json_exists(" + g.expr(sqltypes.Json, d-1) + ", " + path(g) + ")"
+		}),
+		plain(func(g *exprGen, d int) string {
+			cand := quote([]string{`{"a":1}`, `[1]`, `{"a":[{"sku":"x"}]}`, `{}`, `[]`, `1.0`, `"x"`}[g.r.IntN(7)])
+			return "json_contains(" + g.expr(sqltypes.Json, d-1) + ", " + cand + ")"
+		}),
+	)
+	colForms[sqltypes.Int64] = []exprForm{
 		// The rows at the keys 0 and 3 divide by 0.
-		plain(func(g *exprGen, d int) string { return "(" + g.expr(gInt, d-1) + " / (" + g.col("k") + " % 3))" }),
+		plain(func(g *exprGen, d int) string {
+			return "(" + g.expr(sqltypes.Int64, d-1) + " / (" + g.col("k") + " % 3))"
+		}),
 		plain(func(g *exprGen, d int) string { return g.col("m") + "['" + exMapKeys[g.r.IntN(len(exMapKeys))] + "']" }),
 		plain(func(g *exprGen, d int) string { return "(" + g.col("st") + ").z.a[" + smallLit(g) + "]" }),
 	}
@@ -351,14 +386,14 @@ func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'
 
 // expr returns an expression of the kind k at the depth d: a leaf at the
 // depth 0, and otherwise a leaf or a form.
-func (g *exprGen) expr(k gkind, d int) string {
+func (g *exprGen) expr(k sqltypes.Type, d int) string {
 	text, _ := g.typed(k, d)
 	return text
 }
 
 // typed returns an expression of the kind k at the depth d, and the digits
 // after the point of a DECIMAL.
-func (g *exprGen) typed(k gkind, d int) (string, int) {
+func (g *exprGen) typed(k sqltypes.Type, d int) (string, int) {
 	forms := exprForms[k]
 	if g.cols {
 		forms = append(forms[:len(forms):len(forms)], colForms[k]...)
@@ -370,7 +405,7 @@ func (g *exprGen) typed(k gkind, d int) (string, int) {
 }
 
 // dec returns a DECIMAL at the depth d, and its digits after the point.
-func (g *exprGen) dec(d int) (string, int) { return g.typed(gDec, d) }
+func (g *exprGen) dec(d int) (string, int) { return g.typed(sqltypes.Decimal, d) }
 
 // decOf returns a DECIMAL with s digits after the point at the depth d.
 func (g *exprGen) decOf(s, d int) string {
@@ -382,48 +417,49 @@ func (g *exprGen) decOf(s, d int) string {
 }
 
 // boolean returns a condition at the depth d.
-func (g *exprGen) boolean(d int) string { return g.expr(gBool, max(d, 1)) }
+func (g *exprGen) boolean(d int) string { return g.expr(sqltypes.Bool, max(d, 1)) }
 
 // any returns an expression of any kind at the depth d.
 func (g *exprGen) any(d int) string {
 	if g.cols && g.r.IntN(8) == 0 {
 		return g.col([]string{"a", "m", "st", "st.z"}[g.r.IntN(4)])
 	}
-	return g.expr(gkind(g.r.IntN(int(gkinds))), d)
+	return g.expr(exprKinds[g.r.IntN(len(exprKinds))], d)
 }
 
 // comparison returns a comparison of two expressions of one kind with an
 // order, or of an expression and a literal that takes its type.
 func (g *exprGen) comparison(d int) string {
 	op := []string{"=", "!=", "<", "<=", ">", ">="}[g.r.IntN(6)]
-	k := []gkind{gInt, gUint, gFloat, gDec, gStr, gBytes, gTs, gDate, gIv}[g.r.IntN(9)]
-	left, right := g.expr(k, d-1), ""
-	if g.r.IntN(3) == 0 {
-		switch k {
-		case gInt:
-			right = "100"
-		case gUint:
-			right = "7"
-		case gFloat:
-			right = "0.5"
-		case gDec:
-			right = "1.234"
-		case gStr:
-			right = "'ab'"
-		case gTs:
-			right = "'2026-06-01T00:00:00Z'"
-		case gDate:
-			right = "'2026-06-01'"
-		case gIv:
-			right = "'1 day'"
-		case gBool, gBytes, gArr, gJSON, gkinds:
-		}
+	k := []sqltypes.Type{sqltypes.Int64, sqltypes.Uint64, sqltypes.Float64, sqltypes.Decimal, sqltypes.String, sqltypes.Bytes, sqltypes.Timestamp, sqltypes.Date, sqltypes.Interval}[g.r.IntN(9)]
+	left := g.expr(k, d-1)
+	takesLiteral := g.r.IntN(3) == 0
+	lit, ok := comparisonLiterals.Get(k).Get()
+	if !takesLiteral || !ok {
+		return "(" + left + " " + op + " " + g.expr(k, d-1) + ")"
 	}
-	if right == "" {
-		right = g.expr(k, d-1)
-	}
-	return "(" + left + " " + op + " " + right + ")"
+	return "(" + left + " " + op + " " + lit + ")"
 }
+
+// comparisonLiterals holds the literal that a comparison of each kind can
+// take as its right operand, which takes the type of the left operand.
+var comparisonLiterals = sqltypes.NewTable(sqltypes.Cases[opt.Val[string]]{
+	Bool:      opt.None[string](),
+	Int64:     opt.Some("100"),
+	Uint64:    opt.Some("7"),
+	Decimal:   opt.Some("1.234"),
+	Float64:   opt.Some("0.5"),
+	String:    opt.Some("'ab'"),
+	Bytes:     opt.None[string](),
+	Uuid:      opt.None[string](),
+	Timestamp: opt.Some("'2026-06-01T00:00:00Z'"),
+	Date:      opt.Some("'2026-06-01'"),
+	Interval:  opt.Some("'1 day'"),
+	Json:      opt.None[string](),
+	Array:     opt.None[string](),
+	Struct:    opt.None[string](),
+	Map:       opt.None[string](),
+})
 
 // col returns a reference to the column, or to the field, name of exTable,
 // which names the table now and then.
@@ -436,74 +472,71 @@ func (g *exprGen) col(name string) string {
 
 // leafTyped returns a leaf of the kind k: a column or a parameter, and its
 // digits after the point.
-func (g *exprGen) leafTyped(k gkind) (string, int) {
+func (g *exprGen) leafTyped(k sqltypes.Type) (string, int) {
 	if names := leafColumns[k]; g.cols && len(names) > 0 && g.r.IntN(3) > 0 {
 		name := names[g.r.IntN(len(names))]
-		return g.col(name), exprColumns[name][1]
+		return g.col(name), exprColumns[name].scale
 	}
-	switch k {
-	case gDec:
-		// A literal leaf would meet another literal, which keeps the type
-		// of its form, so a DECIMAL leaf rounds one.
-		lit := []string{"1.5", "0.0001", "100", "-12.25", "99999999.9999"}[g.r.IntN(5)]
-		s := []int{2, 4}[g.r.IntN(2)]
-		return "round(" + lit + ", " + strconv.Itoa(s) + ")", s
-	case gArr:
-		return "ARRAY[" + strconv.Itoa(g.r.IntN(5)-2) + ", " + strconv.Itoa(g.r.IntN(5)-2) + "]", 0
-	case gBool:
-		return g.param(gBool), 0
-	case gInt, gUint, gFloat, gStr, gBytes, gTs, gDate, gIv, gJSON, gkinds:
-	}
-	return g.param(k), 0
+	param := func() (string, int) { return g.param(k), 0 }
+	return k.Match(sqltypes.Cases[func() (string, int)]{
+		Bool:   param,
+		Int64:  param,
+		Uint64: param,
+		Decimal: func() (string, int) {
+			// A literal leaf would meet another literal, which keeps the
+			// type of its form, so a DECIMAL leaf rounds one.
+			lit := []string{"1.5", "0.0001", "100", "-12.25", "99999999.9999"}[g.r.IntN(5)]
+			s := []int{2, 4}[g.r.IntN(2)]
+			return "round(" + lit + ", " + strconv.Itoa(s) + ")", s
+		},
+		Float64:   param,
+		String:    param,
+		Bytes:     param,
+		Uuid:      param,
+		Timestamp: param,
+		Date:      param,
+		Interval:  param,
+		Json:      param,
+		Array: func() (string, int) {
+			return "ARRAY[" + strconv.Itoa(g.r.IntN(5)-2) + ", " + strconv.Itoa(g.r.IntN(5)-2) + "]", 0
+		},
+		Struct: param,
+		Map:    param,
+	})()
 }
 
 // leaf returns a leaf of the kind k.
-func (g *exprGen) leaf(k gkind) string {
+func (g *exprGen) leaf(k sqltypes.Type) string {
 	text, _ := g.leafTyped(k)
 	return text
 }
 
 // paramColumns holds the column of exTable whose values the parameters of
 // each kind take.
-var paramColumns = map[gkind]string{
-	gInt: "i", gUint: "u", gFloat: "f", gStr: "s", gBytes: "y", gTs: "ts", gDate: "dt", gIv: "iv", gJSON: "j",
-}
-
-// paramSQLTypes maps each generated parameter kind to its explicit SQL type
-// for CAST(? AS <type>), so random expressions remain statically typed.
-var paramSQLTypes = map[gkind]string{
-	gBool:  "BOOL",
-	gInt:   "INT64",
-	gUint:  "UINT64",
-	gFloat: "FLOAT64",
-	gStr:   "STRING",
-	gBytes: "BYTES",
-	gTs:    "TIMESTAMP",
-	gDate:  "DATE",
-	gIv:    "INTERVAL",
-	gJSON:  "JSON",
+var paramColumns = map[sqltypes.Type]string{
+	sqltypes.Int64: "i", sqltypes.Uint64: "u", sqltypes.Float64: "f", sqltypes.String: "s", sqltypes.Bytes: "y", sqltypes.Timestamp: "ts", sqltypes.Date: "dt", sqltypes.Interval: "iv", sqltypes.Json: "j",
 }
 
 // param returns a parameter of the kind k, which is not NULL, and adds its
 // value to the parameters.
-func (g *exprGen) param(k gkind) string {
+func (g *exprGen) param(k sqltypes.Type) string {
 	var v history.Value
 	switch {
-	case k == gBool:
+	case k == sqltypes.Bool:
 		v = history.BoolValue(g.r.IntN(2) == 0)
-	case k == gInt && g.r.IntN(2) == 0:
+	case k == sqltypes.Int64 && g.r.IntN(2) == 0:
 		v = history.Int64Value(int64(g.r.IntN(9) - 4))
 	default:
 		col, ok := paramColumns[k]
 		if !ok {
-			panic(fmt.Sprintf("harness: no parameter of the kind %d", k))
+			panic("harness: no parameter of the kind " + k.Name())
 		}
 		ev := exValues{r: g.r}
 		for v = ev.of(col); v.IsNull(); v = ev.of(col) {
 		}
 	}
 	g.params = append(g.params, v)
-	return "CAST(" + check.Mark(len(g.params)-1) + " AS " + paramSQLTypes[k] + ")"
+	return "CAST(" + check.Mark(len(g.params)-1) + " AS " + k.Name() + ")"
 }
 
 // column returns an expression for the column c of exTable in an INSERT or
@@ -521,13 +554,13 @@ func (g *exprGen) column(c string, d int) string {
 		return check.Mark(len(g.params) - 1)
 	case "d":
 		if g.r.IntN(4) == 0 {
-			return g.expr(gDec, d)
+			return g.expr(sqltypes.Decimal, d)
 		}
 		return g.decOf(4, d)
 	case "e":
 		return g.decOf(2, d)
 	}
-	return g.expr(gkind(exprColumns[c][0]), d)
+	return g.expr(exprColumns[c].kind, d)
 }
 
 // exZones are the time zones that the expression load sends to the

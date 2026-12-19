@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 	"github.com/osmiadb/osmia/internal/testkit/choice"
 )
 
@@ -118,16 +119,16 @@ func addParam(stmt *StmtSpec, v Value) string {
 
 // drawValue draws a value of the kind k: a value of the seed rows, or a
 // value between them.
-func drawValue(src *choice.Source, k Kind) Value {
+func drawValue(src *choice.Source, k sqltypes.Type) Value {
 	if src.IntN(4) == 3 {
-		return choice.Pick(src, ProbeConstants[k])
+		return choice.Pick(src, ProbeConstants.Get(k))
 	}
-	return choice.Pick(src, SeedDomains[k])
+	return choice.Pick(src, SeedDomains.Get(k))
 }
 
 // drawOperand draws an operand of the kind k: a literal or a parameter, of
 // NULL when null is true.
-func drawOperand(src *choice.Source, stmt *StmtSpec, k Kind, null bool) Operand {
+func drawOperand(src *choice.Source, stmt *StmtSpec, k sqltypes.Type, null bool) Operand {
 	v := NullVal(k)
 	if !null {
 		v = drawValue(src, k)
@@ -140,7 +141,7 @@ func drawOperand(src *choice.Source, stmt *StmtSpec, k Kind, null bool) Operand 
 
 // arrayType returns the SQL type of an Array of the values of column c.
 func arrayType(c ColumnDef) string {
-	base := c.Kind.TypeName()
+	base := TypeName(c.Kind)
 	if c.NominalType != "" {
 		base = c.NominalType
 	}
@@ -159,7 +160,7 @@ func genInArray(t *TableDef, cname string, col int, src *choice.Source) *Expr {
 	src.Repeat("elem", 3, func(int) {
 		v := drawValue(src, c.Kind)
 		if !KeyHolds(v) {
-			v = SeedDomains[c.Kind][0]
+			v = SeedDomains.Get(c.Kind)[0]
 		}
 		ops = append(ops, fixedOp(v.SQL(), v))
 		items = append(items, v.SQL())
@@ -569,7 +570,7 @@ func genRandomStmt(cluster *Cluster, src *choice.Source) *StmtSpec {
 		aCol, bCol := -1, -1
 		for _, ac := range aTbl.ExtraScalars {
 			for bc, col := range bTbl.Columns {
-				if col.IsTenant || col.Kind == StringArray || col.RefTarget != "" {
+				if col.IsTenant || col.Kind == sqltypes.Array || col.RefTarget != "" {
 					continue
 				}
 				if aTbl.Columns[ac].Kind == col.Kind && aTbl.Columns[ac].NominalType == col.NominalType {
@@ -722,7 +723,7 @@ func genScalarLeaf(t *TableDef, alias string, stmt *StmtSpec, src *choice.Source
 	// Candidate scalar columns (PK, indexed scalars, uniques, unindexed v; skip REF for range ops).
 	var cols []int
 	for i, c := range t.Columns {
-		if c.IsTenant || c.Kind == StringArray || i == t.PadCol || c.RefTarget != "" {
+		if c.IsTenant || c.Kind == sqltypes.Array || i == t.PadCol || c.RefTarget != "" {
 			continue
 		}
 		cols = append(cols, i)
@@ -752,13 +753,13 @@ func genScalarLeaf(t *TableDef, alias string, stmt *StmtSpec, src *choice.Source
 		}
 		switch n := src.IntN(16); {
 		case n < 10:
-			v := choice.Pick(src, SeedDomains[k])
+			v := choice.Pick(src, SeedDomains.Get(k))
 			return fixedOp(v.SQL(), v)
 		case n < 13:
-			v := choice.Pick(src, ProbeConstants[k])
+			v := choice.Pick(src, ProbeConstants.Get(k))
 			return fixedOp(v.SQL(), v)
 		case n < 15:
-			v := choice.Pick(src, SeedDomains[k])
+			v := choice.Pick(src, SeedDomains.Get(k))
 			return fixedOp(addParam(stmt, v), v)
 		default:
 			return fixedOp("NULL", NullVal(k))
@@ -824,7 +825,7 @@ func genArrayLeaf(t *TableDef, alias string, stmt *StmtSpec, src *choice.Source)
 	}
 	pickElem := func() Operand {
 		if src.IntN(8) == 7 {
-			return fixedOp("NULL", NullVal(String))
+			return fixedOp("NULL", NullVal(sqltypes.String))
 		}
 		v := StrVal(choice.Pick(src, TagConstants))
 		if src.IntN(4) == 3 {
@@ -862,7 +863,7 @@ func genArrayLeaf(t *TableDef, alias string, stmt *StmtSpec, src *choice.Source)
 func drawTagArray(src *choice.Source, alphabet []string) Value {
 	var elems []string
 	src.Repeat("elem", 3, func(int) { elems = append(elems, choice.Pick(src, alphabet)) })
-	return Value{Kind: StringArray, Elems: elems}
+	return Value{Kind: sqltypes.Array, Elems: elems}
 }
 
 // CoverageTags returns the forms of AllCoverageTags that the scenario sc

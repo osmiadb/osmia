@@ -52,12 +52,19 @@ func (v *fakeMetaView) CatalogVersion() logentry.LSN { return v.ver }
 func (v *fakeMetaView) Close() error                 { return nil }
 
 type fakeShardView struct {
-	events   map[logentry.StreamID]map[uint64][]byte
-	typeName map[catalog.ObjectID]string
-	columns  map[logentry.StreamID][]catalog.Column
+	events      map[logentry.StreamID]map[uint64][]byte
+	typeName    map[ids.TenantTypeID]string
+	columns     map[logentry.StreamID][]catalog.Column
+	streamErrFn func(stream logentry.StreamID, pos uint64) error
+	onClose     func()
 }
 
 func (v *fakeShardView) StreamEvent(stream logentry.StreamID, pos uint64) (opt.Val[[]byte], error) {
+	if v.streamErrFn != nil {
+		if err := v.streamErrFn(stream, pos); err != nil {
+			return opt.None[[]byte](), err
+		}
+	}
 	raw, ok := v.events[stream][pos]
 	if !ok {
 		return opt.None[[]byte](), nil
@@ -65,11 +72,22 @@ func (v *fakeShardView) StreamEvent(stream logentry.StreamID, pos uint64) (opt.V
 	return opt.Some(raw), nil
 }
 
-func (v *fakeShardView) TenantTypeName(id catalog.ObjectID) string { return v.typeName[id] }
-func (v *fakeShardView) StreamColumns(id logentry.StreamID) []catalog.Column {
-	return v.columns[id]
+func (v *fakeShardView) TenantTypeName(id ids.TenantTypeID) (string, bool) {
+	name, ok := v.typeName[id]
+	return name, ok
 }
-func (v *fakeShardView) Close() error { return nil }
+
+func (v *fakeShardView) StreamColumns(id logentry.StreamID) ([]catalog.Column, bool) {
+	cols, ok := v.columns[id]
+	return cols, ok
+}
+
+func (v *fakeShardView) Close() error {
+	if v.onClose != nil {
+		v.onClose()
+	}
+	return nil
+}
 
 type fakeShards struct {
 	mu          sync.Mutex
@@ -78,10 +96,12 @@ type fakeShards struct {
 	metaKV      map[string][]byte
 	events      map[logentry.StreamID]map[uint64][]byte
 	columns     map[logentry.StreamID][]catalog.Column
-	typeNames   map[catalog.ObjectID]string
+	typeNames   map[ids.TenantTypeID]string
 	consStreams map[ids.ObjectID]logentry.StreamID
 	leadingErr  map[ids.ShardID]error
 	fenced      map[string][16]byte
+	streamErrFn func(stream logentry.StreamID, pos uint64) error
+	viewsClosed int
 	commitFn    func(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp, tn keyspace.Tenant) (commitrequest.Answer, error)
 }
 
@@ -93,7 +113,7 @@ func newFakeShards(t *testing.T) *fakeShards {
 		metaKV:      map[string][]byte{},
 		events:      map[logentry.StreamID]map[uint64][]byte{},
 		columns:     map[logentry.StreamID][]catalog.Column{},
-		typeNames:   map[catalog.ObjectID]string{catalog.ObjectID(fakeTenantType): "public.tk"},
+		typeNames:   map[ids.TenantTypeID]string{fakeTenantType: "public.tk"},
 		consStreams: map[ids.ObjectID]logentry.StreamID{},
 		leadingErr:  map[ids.ShardID]error{},
 		fenced:      map[string][16]byte{},
@@ -161,7 +181,7 @@ func (f *fakeShards) DataShards() []ids.ShardID {
 	return []ids.ShardID{fakeGlobalShard, fakeTenantShard}
 }
 func (f *fakeShards) CatchUpCatalog(context.Context, logentry.LSN, ...ids.ShardID) error { return nil }
-func (f *fakeShards) ShardForTenant(uint64, string) (ids.ShardID, error) {
+func (f *fakeShards) ShardForTenant(ids.TenantTypeID, string) (ids.ShardID, error) {
 	return fakeTenantShard, nil
 }
 func (f *fakeShards) Leading(shardID ids.ShardID) error {
@@ -186,13 +206,26 @@ func (f *fakeShards) OpenMetaView() (MetaView, error) {
 func (f *fakeShards) OpenShardView(ids.ShardID) (ShardView, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return &fakeShardView{events: f.events, typeName: f.typeNames, columns: f.columns}, nil
+	return &fakeShardView{
+		events:      f.events,
+		typeName:    f.typeNames,
+		columns:     f.columns,
+		streamErrFn: f.streamErrFn,
+		onClose: func() {
+			f.mu.Lock()
+			f.viewsClosed++
+			f.mu.Unlock()
+		},
+	}, nil
 }
-func (f *fakeShards) ConsumerStream(_ ids.ShardID, id ids.ObjectID) (logentry.StreamID, bool, error) {
+func (f *fakeShards) ConsumerStream(_ ids.ShardID, id ids.ObjectID) (opt.Val[logentry.StreamID], error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	st, ok := f.consStreams[id]
-	return st, ok, nil
+	if !ok {
+		return opt.None[logentry.StreamID](), nil
+	}
+	return opt.Some(st), nil
 }
 func (f *fakeShards) WaitApplied(context.Context, ids.ShardID, logentry.LSN) error { return nil }
 func (f *fakeShards) Commit(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp, tn keyspace.Tenant) (commitrequest.Answer, error) {
@@ -204,11 +237,14 @@ func (f *fakeShards) Commit(ctx context.Context, shardID ids.ShardID, op commitr
 	}
 	return commitrequest.Answer{Kind: commitrequest.Committed}, nil
 }
-func (f *fakeShards) LookupTenantFence(_ ids.TenantTypeID, tenantID string) ([16]byte, bool, error) {
+func (f *fakeShards) LookupTenantFence(_ ids.TenantTypeID, tenantID string) (opt.Val[[16]byte], error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	fid, ok := f.fenced[tenantID]
-	return fid, ok, nil
+	if !ok {
+		return opt.None[[16]byte](), nil
+	}
+	return opt.Some(fid), nil
 }
 func (f *fakeShards) TenantFenced(tenant.Key, [16]byte) error {
 	return dberr.New(reasons.TenantFenced, "tenant is fenced")
@@ -459,6 +495,84 @@ func TestDetachDropStopAndCreditOverflow(t *testing.T) {
 		}
 		if !w2.Closed() {
 			t.Fatal("worker attached after Stop was not closed")
+		}
+	})
+}
+
+func TestDeliveryStreamEventErrorAbortsAndDetaches(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		streamErr := errors.New("stream event read failed")
+		fs := newFakeShards(t)
+		fs.events[fakeStreamID] = map[uint64][]byte{
+			2: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("after"), false),
+		}
+		fs.streamErrFn = func(stream logentry.StreamID, pos uint64) error {
+			if stream == fakeStreamID && pos == 1 {
+				return streamErr
+			}
+			return nil
+		}
+		var commitMu sync.Mutex
+		delivered := false
+		fs.commitFn = func(_ context.Context, shardID ids.ShardID, _ commitrequest.StreamOp, _ keyspace.Tenant) (commitrequest.Answer, error) {
+			commitMu.Lock()
+			defer commitMu.Unlock()
+			if shardID != fakeGlobalShard || delivered {
+				return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+			}
+			delivered = true
+			return commitrequest.Answer{
+				Kind: commitrequest.Committed,
+				LSN:  1,
+				Deliveries: []commitrequest.Delivery{
+					{Stream: fakeStreamID, Pos: 1, Seq: 1, Receipt: "fail", EventID: [16]byte{1}},
+					{Stream: fakeStreamID, Pos: 2, Seq: 2, Receipt: "live", EventID: [16]byte{2}},
+				},
+			}, nil
+		}
+		var stopMu sync.Mutex
+		var stopErr error
+		ex := backgroundtest.New(t, clock.Real{})
+		svc := New(Config{
+			Shards:   fs,
+			Executor: ex,
+			StopOnFailure: func(err error) {
+				stopMu.Lock()
+				stopErr = err
+				stopMu.Unlock()
+			},
+		})
+		defer func() {
+			if err := svc.Stop(); err != nil {
+				t.Errorf("Stop: %v", err)
+			}
+		}()
+		w, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		if err := w.AddCredits(2); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		if got := w.Queued(); got != 0 {
+			t.Fatalf("Queued = %d, want 0 (StreamEvent error must abort, not skip)", got)
+		}
+		if !w.Closed() {
+			t.Fatal("worker was not detached after StreamEvent error")
+		}
+		fs.mu.Lock()
+		closed := fs.viewsClosed
+		fs.mu.Unlock()
+		if closed != 1 {
+			t.Fatalf("viewsClosed = %d, want 1", closed)
+		}
+		stopMu.Lock()
+		gotStopErr := stopErr
+		stopMu.Unlock()
+		if !errors.Is(gotStopErr, streamErr) {
+			t.Fatalf("StopOnFailure err = %v, want %v", gotStopErr, streamErr)
 		}
 	})
 }

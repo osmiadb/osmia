@@ -54,12 +54,12 @@ type ShardView interface {
 	// StreamEvent returns the raw encoded event at pos of stream, or
 	// opt.None when the event no longer exists.
 	StreamEvent(stream logentry.StreamID, pos uint64) (opt.Val[[]byte], error)
-	// TenantTypeName returns the qualified name of the tenant type id, or
-	// empty when the catalog no longer has it.
-	TenantTypeName(id catalog.ObjectID) string
+	// TenantTypeName returns the qualified name of the tenant type id, and
+	// whether the catalog still has it.
+	TenantTypeName(id ids.TenantTypeID) (string, bool)
 	// StreamColumns returns the columns of stream at the view's catalog
-	// version, or nil when the stream is not present.
-	StreamColumns(id logentry.StreamID) []catalog.Column
+	// version, and whether the stream is present.
+	StreamColumns(id logentry.StreamID) ([]catalog.Column, bool)
 	Close() error
 }
 
@@ -78,7 +78,7 @@ type ShardAccess interface {
 	// minCatalog.
 	CatchUpCatalog(ctx context.Context, minCatalog logentry.LSN, shardIDs ...ids.ShardID) error
 	// ShardForTenant returns the Data Shard ID that owns the tenant.
-	ShardForTenant(typeID uint64, tenantID string) (ids.ShardID, error)
+	ShardForTenant(typeID ids.TenantTypeID, tenantID string) (ids.ShardID, error)
 	// Leading verifies that this node currently leads shardID.
 	Leading(shardID ids.ShardID) error
 	// MetaCatalogVersion returns the latest applied catalog version on Meta.
@@ -87,16 +87,17 @@ type ShardAccess interface {
 	OpenMetaView() (MetaView, error)
 	// OpenShardView opens a read-only view of shardID.
 	OpenShardView(shardID ids.ShardID) (ShardView, error)
-	// ConsumerStream returns the Stream ID of the Consumer id on shardID.
-	ConsumerStream(shardID ids.ShardID, id ids.ObjectID) (logentry.StreamID, bool, error)
+	// ConsumerStream returns the Stream ID of the Consumer id on shardID, or
+	// opt.None when the catalog has no such Consumer.
+	ConsumerStream(shardID ids.ShardID, id ids.ObjectID) (opt.Val[logentry.StreamID], error)
 	// WaitApplied waits until shardID has applied at least lsn.
 	WaitApplied(ctx context.Context, shardID ids.ShardID, lsn logentry.LSN) error
 	// Commit commits one Consumer stream operation on shardID. When tn has a
 	// tenant, the commit enforces the tenant's fence precondition.
 	Commit(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp, tn keyspace.Tenant) (commitrequest.Answer, error)
-	// LookupTenantFence reports whether the tenant is fenced and returns its
-	// fence ID when it is.
-	LookupTenantFence(typeID ids.TenantTypeID, tenantID string) (fenceID [16]byte, fenced bool, err error)
+	// LookupTenantFence returns the fence ID of the tenant when it is fenced,
+	// or opt.None when it is not.
+	LookupTenantFence(typeID ids.TenantTypeID, tenantID string) (opt.Val[[16]byte], error)
 	// TenantFenced returns the TENANT_FENCED error for tn and fenceID.
 	TenantFenced(tn tenant.Key, fenceID [16]byte) error
 }
@@ -186,15 +187,17 @@ func (s *Service) Stop() error {
 func (s *Service) DetachShard(shardID ids.ShardID, closeErr error) error {
 	metaID := s.shards.MetaShard()
 	s.mu.Lock()
-	var subs []*subscription
+	var candidates []*subscription
 	for _, id := range slices.Sorted(maps.Keys(s.subs)) {
-		for _, sub := range s.subsOf(id) {
-			if shardID == metaID || sub.reads(shardID) {
-				subs = append(subs, sub)
-			}
-		}
+		candidates = append(candidates, s.subsOf(id)...)
 	}
 	s.mu.Unlock()
+	var subs []*subscription
+	for _, sub := range candidates {
+		if shardID == metaID || sub.reads(shardID) {
+			subs = append(subs, sub)
+		}
+	}
 	var err error
 	for _, sub := range subs {
 		err = errors.Join(err, sub.end(closeErr))
@@ -337,6 +340,7 @@ func (s *Service) remove(sub *subscription) bool {
 // subscription can then have events to deliver. After the service stopped,
 // the worker is detached.
 func (s *Service) attach(id ids.ObjectID, stream logentry.StreamID, name string, tn tenant.Key, schedule bool) *Worker {
+	dataShards := s.shards.DataShards()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	sub, ok := s.subs[id][tn]
@@ -363,7 +367,7 @@ func (s *Service) attach(id ids.ObjectID, stream logentry.StreamID, name string,
 	}
 	w := &Worker{sub: sub, signal: make(chan struct{}, 1)}
 	sub.workers = append(sub.workers, w)
-	for _, shID := range s.shards.DataShards() {
+	for _, shID := range dataShards {
 		sub.ready[shID] = true
 		sub.signals[shID]++
 	}
@@ -577,7 +581,7 @@ func (s *Service) partitionShard(tn tenant.Key) (ids.ShardID, error) {
 	if !has {
 		return s.shards.GlobalShard(), nil
 	}
-	return s.shards.ShardForTenant(tn.TypeID(), id)
+	return s.shards.ShardForTenant(ids.TenantTypeID(tn.TypeID()), id)
 }
 
 // consumerExists reports whether the descriptor id of a Consumer, a Queue,
@@ -912,7 +916,7 @@ func (sub *subscription) deliver(ctx context.Context, shardID ids.ShardID, limit
 	}
 	out := make([]Delivered, 0, len(ans.Deliveries))
 	for _, d := range ans.Deliveries {
-		typeName := v.TenantTypeName(catalog.ObjectID(d.Tenant.TypeID()))
+		typeName, _ := v.TenantTypeName(d.Tenant.TypeID())
 		rawOpt, err := v.StreamEvent(d.Stream, d.Pos)
 		if err != nil {
 			return false, errors.Join(err, v.Close())
@@ -927,7 +931,7 @@ func (sub *subscription) deliver(ctx context.Context, shardID ids.ShardID, limit
 		if err != nil {
 			return false, errors.Join(err, v.Close())
 		}
-		cols := v.StreamColumns(d.Stream)
+		cols, _ := v.StreamColumns(d.Stream)
 		values := make([]types.Value, len(cols))
 		if err := access.DecodeEventColumnsInto(cols, nil, ev.Payload, values); err != nil {
 			return false, errors.Join(fmt.Errorf("the event %d of the stream %d: %w", d.Seq, d.Stream, err), v.Close())
@@ -1043,11 +1047,11 @@ func (s *Service) Extend(ctx context.Context, l Lease, minCatalog LSN) error {
 	tn := keyspace.NoTenant()
 	if has {
 		tn = keyspace.ForTenant(ids.TenantTypeID(l.Tenant.TypeID()), id)
-		fenceID, fenced, err := s.shards.LookupTenantFence(tn.TypeID(), id)
+		fenceOpt, err := s.shards.LookupTenantFence(tn.TypeID(), id)
 		if err != nil {
 			return err
 		}
-		if fenced {
+		if fenceID, fenced := fenceOpt.Get(); fenced {
 			return s.shards.TenantFenced(l.Tenant, fenceID)
 		}
 	}
@@ -1067,10 +1071,11 @@ func (s *Service) Extend(ctx context.Context, l Lease, minCatalog LSN) error {
 	case LeaseScheduled:
 		op = commitrequest.StreamExtend{Stream: r.ObjectID, Tenant: r.Tenant, EventID: r.EventID, Token: r.Token, LatestMicros: latestTimestampMicros}
 	case LeaseDelivery:
-		stream, ok, err := s.shards.ConsumerStream(shID, r.ObjectID)
+		streamOpt, err := s.shards.ConsumerStream(shID, r.ObjectID)
 		if err != nil {
 			return err
 		}
+		stream, ok := streamOpt.Get()
 		if !ok {
 			return receiptInvalid()
 		}

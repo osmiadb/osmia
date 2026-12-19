@@ -313,8 +313,8 @@ func (a deliveryAccess) CatchUpCatalog(ctx context.Context, minCatalog logentry.
 	return a.n.router.CatchUpCatalog(ctx, minCatalog, shardIDs...)
 }
 
-func (a deliveryAccess) ShardForTenant(typeID uint64, tenantID string) (ids.ShardID, error) {
-	sh, err := a.n.router.ShardForTenant(typeID, tenantID)
+func (a deliveryAccess) ShardForTenant(typeID ids.TenantTypeID, tenantID string) (ids.ShardID, error) {
+	sh, err := a.n.router.ShardForTenant(uint64(typeID), tenantID)
 	if err != nil {
 		return "", err
 	}
@@ -358,12 +358,19 @@ func (a deliveryAccess) OpenShardView(shardID ids.ShardID) (delivery.ShardView, 
 	return deliveryShardView{v: v, set: set}, nil
 }
 
-func (a deliveryAccess) ConsumerStream(shardID ids.ShardID, id ids.ObjectID) (logentry.StreamID, bool, error) {
+func (a deliveryAccess) ConsumerStream(shardID ids.ShardID, id ids.ObjectID) (opt.Val[logentry.StreamID], error) {
 	sh, err := a.shard(shardID)
 	if err != nil {
-		return 0, false, err
+		return opt.None[logentry.StreamID](), err
 	}
-	return a.n.consumerStream(sh, id)
+	stream, ok, err := a.n.consumerStream(sh, id)
+	if err != nil {
+		return opt.None[logentry.StreamID](), err
+	}
+	if !ok {
+		return opt.None[logentry.StreamID](), nil
+	}
+	return opt.Some(stream), nil
 }
 
 func (a deliveryAccess) WaitApplied(ctx context.Context, shardID ids.ShardID, lsn logentry.LSN) error {
@@ -386,9 +393,15 @@ func (a deliveryAccess) Commit(ctx context.Context, shardID ids.ShardID, op comm
 	return ans, err
 }
 
-func (a deliveryAccess) LookupTenantFence(typeID ids.TenantTypeID, tenantID string) ([16]byte, bool, error) {
+func (a deliveryAccess) LookupTenantFence(typeID ids.TenantTypeID, tenantID string) (opt.Val[[16]byte], error) {
 	fence, fenced, err := a.n.LookupTenantFence(typeID, tenantID)
-	return fence.FenceID, fenced, err
+	if err != nil {
+		return opt.None[[16]byte](), err
+	}
+	if !fenced {
+		return opt.None[[16]byte](), nil
+	}
+	return opt.Some(fence.FenceID), nil
 }
 
 func (a deliveryAccess) TenantFenced(tn tenant.Key, fenceID [16]byte) error {
@@ -413,15 +426,17 @@ func (v deliveryShardView) StreamEvent(stream logentry.StreamID, pos uint64) (op
 	return opt.Some(raw), nil
 }
 
-func (v deliveryShardView) TenantTypeName(id catalog.ObjectID) string {
-	return v.set.tenantTypes[id]
+func (v deliveryShardView) TenantTypeName(id ids.TenantTypeID) (string, bool) {
+	name, ok := v.set.tenantTypes[catalog.ObjectID(id)]
+	return name, ok
 }
 
-func (v deliveryShardView) StreamColumns(id logentry.StreamID) []catalog.Column {
-	if st, ok := v.set.streams[id]; ok {
-		return st.columns
+func (v deliveryShardView) StreamColumns(id logentry.StreamID) ([]catalog.Column, bool) {
+	st, ok := v.set.streams[id]
+	if !ok {
+		return nil, false
 	}
-	return nil
+	return st.columns, true
 }
 
 func (v deliveryShardView) Close() error { return v.v.Close() }

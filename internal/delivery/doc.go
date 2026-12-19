@@ -4,11 +4,10 @@
 //
 // The package isolates consumer delivery behind narrow interfaces
 // (ShardAccess, MetaView, and ShardView) and imports only format/ids,
-// format/keyspace, format/keyspace/consumerkey, format/keyspace/streamkey,
-// format/logentry, commitrequest, queryprocessor/access,
-// queryprocessor/catalog, queryprocessor/types, and
-// queryprocessor/types/tenant. It does not import tablekey, outboxkey,
-// storage, adjudicator, or node.
+// format/keyspace, format/keyspace/streamkey, format/logentry,
+// commitrequest, queryprocessor/access, queryprocessor/catalog,
+// queryprocessor/types, and queryprocessor/types/tenant. It does not import
+// consumerkey, tablekey, outboxkey, storage, adjudicator, or node.
 //
 // # Subscriptions and dispatching
 //

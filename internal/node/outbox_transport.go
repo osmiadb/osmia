@@ -220,8 +220,7 @@ func commitOutbox(ctx context.Context, n *Node, sh *shardUnit, after time.Time, 
 		sh: sh,
 		build: func(ctx context.Context) (commitrequest.Request, bool, error) {
 			if builds == maxOutboxBuilds {
-				//msgcheck:allow the ID of a shard is the name of an object of the node
-				return commitrequest.Request{}, false, dberr.New(reasons.LeaderUnavailable, fmt.Sprintf("the catalog of shard %q changed while the server built a request of EMIT ASYNC INTO %d times; the server tries again later", sh.id, maxOutboxBuilds))
+				return commitrequest.Request{}, false, dberr.NewMsg(reasons.LeaderUnavailable, dberr.Sprintf("the catalog of shard %s changed while the server built a request of EMIT ASYNC INTO %d times; the server tries again later", shardMsg(sh.id), maxOutboxBuilds))
 			}
 			builds++
 			if err := n.waitShardCatalogApplied(ctx, sh); err != nil {

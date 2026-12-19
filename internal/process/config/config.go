@@ -1,12 +1,41 @@
 // Package config holds the settings of the server, and reads them.
+//
+// # Names for errors and logs
+//
+// NodeAddr implements dberr.Named. Its string field is unexported and
+// ParseNodeAddr accepts only an IP:port accepted by netip.ParseAddrPort
+// with no IPv6 zone identifier, and stores the canonical ap.String() form,
+// so it cannot hold arbitrary text.
 package config
 
 import (
 	"log/slog"
+	"net/netip"
 	"reflect"
 	"strings"
 	"time"
 )
+
+// NodeAddr is a validated listen address of the server for errors and logs.
+type NodeAddr struct {
+	s string
+}
+
+// ParseNodeAddr parses s as an IP:port address with no IPv6 zone identifier
+// and stores its canonical form.
+func ParseNodeAddr(s string) (NodeAddr, bool) {
+	ap, err := netip.ParseAddrPort(s)
+	if err != nil || ap.Addr().Zone() != "" {
+		return NodeAddr{}, false
+	}
+	return NodeAddr{s: ap.String()}, true
+}
+
+// String returns the address text.
+func (a NodeAddr) String() string { return a.s }
+
+// IdentName returns the address text for errors and logs.
+func (a NodeAddr) IdentName() string { return a.s }
 
 // Config is the settings of the server. It has one field for each flag of
 // the server. The tag "flag" of a field is the name of its flag.

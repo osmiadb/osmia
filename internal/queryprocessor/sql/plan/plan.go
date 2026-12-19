@@ -532,7 +532,7 @@ func build(s bind.Statement, b *builder) Plan {
 	case *bind.DeleteDeadLetters:
 		return &DeleteDeadLetters{Subplans: b.nested(s.Nested), DeadLetterMatch: deadLetterMatch(s.DeadLetterMatch), Returning: returningOf(s.Returning)}
 	case *bind.SeekConsumer:
-		return &SeekConsumer{Subplans: b.nested(s.Nested), Consumer: s.Consumer, Schema: s.Schema, Object: s.Object, To: s.To, Value: s.Value.AsOptEval()}
+		return &SeekConsumer{Subplans: b.nested(s.Nested), Consumer: s.Consumer, Schema: s.Schema, Object: s.Object, NameIdent: s.NameIdent, To: s.To, Value: s.Value.AsOptEval()}
 	case *bind.CreateConsumer:
 		return &CreateConsumer{*s}
 	case *bind.AlterConsumer:
@@ -729,8 +729,9 @@ type pathSource bind.Path
 
 // ReadName returns the name of the read of the path, as EXPLAIN shows it.
 func (p *pathSource) ReadName() catalog.ReadName {
-	n := catalog.ReadName{ObjectType: catalog.ObjectTable, Schema: p.Target.Schema, Object: p.Target.Object, Path: p.Name}
+	n := catalog.ReadName{ObjectType: catalog.ObjectTable, FullIdent: p.Target.NameIdent, Schema: p.Target.Schema, Object: p.Target.Object, Path: p.Name, PathIdent: (*bind.Path)(p).PathIdent()}
 	n.KeyType, n.KeyName, n.RangeColumns = catalog.KeyName(p.Target.Def, p.Key, -1)
+	n.KeyNameIdent, n.RangeColumnIdents = catalog.KeyNameIdent(p.Target.Def, p.Key, -1)
 	return n
 }
 

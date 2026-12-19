@@ -3,7 +3,6 @@ package node
 import (
 	"context"
 	"errors"
-	"fmt"
 	"time"
 	"uuid"
 
@@ -13,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -54,8 +54,15 @@ import (
 
 // notLeading returns the LEADER_UNAVAILABLE error of a request to the shard
 // id while the node does not lead it.
+func shardMsg(id ids.ShardID) dberr.Msg {
+	if sn, ok := shardmap.ShardNameOf(id); ok {
+		return dberr.Sprintf("%q", dberr.IdentOf(sn))
+	}
+	return dberr.Sprintf("unknown")
+}
+
 func notLeading(id ids.ShardID) error {
-	return dberr.New(reasons.LeaderUnavailable, fmt.Sprintf("this node does not lead shard %q now; send the request to the leader", id))
+	return dberr.NewMsg(reasons.LeaderUnavailable, dberr.Sprintf("this node does not lead shard %s now; send the request to the leader", shardMsg(id)))
 }
 
 // readLSNError returns the error of a request whose ReadLSN on the Journal
@@ -65,8 +72,7 @@ func readLSNError(ctx context.Context, sh *shardUnit, err error) error {
 	if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 		return err
 	}
-	//msgcheck:allow the ID of a shard is the name of an object of the node
-	return dberr.New(reasons.LeaderUnavailable, fmt.Sprintf("the node could not confirm with a quorum that it leads shard %q, so it reads nothing that can miss a commit", sh.id))
+	return dberr.NewMsg(reasons.LeaderUnavailable, dberr.Sprintf("the node could not confirm with a quorum that it leads shard %s, so it reads nothing that can miss a commit", shardMsg(sh.id)))
 }
 
 // leading returns the Adjudicator of the term that the node leads on sh, or
@@ -75,7 +81,6 @@ func (sh *shardUnit) leading() (*adjudicator.Adjudicator, error) {
 	if adj := sh.adj.Load(); adj != nil {
 		return adj, nil
 	}
-	//msgcheck:allow the ID of a shard is the name of an object of the node
 	return nil, notLeading(sh.id)
 }
 
@@ -228,8 +233,7 @@ func (n *Node) endTerm(sh *shardUnit) {
 	if adj == nil {
 		return
 	}
-	//msgcheck:allow the ID of a shard is the name of an object of the node
-	err := dberr.New(reasons.LeaderUnavailable, fmt.Sprintf("this node stopped leading shard %q; send the request to the new leader", sh.id))
+	err := dberr.NewMsg(reasons.LeaderUnavailable, dberr.Sprintf("this node stopped leading shard %s; send the request to the new leader", shardMsg(sh.id)))
 	if sh.proc != nil {
 		sh.proc.EndInProgress(err)
 	}

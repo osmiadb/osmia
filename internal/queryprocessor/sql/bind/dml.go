@@ -134,7 +134,7 @@ func insertColumns(names []*syntax.Ident, w writeRow) ([]int, error) {
 	for i, n := range names {
 		pos := slices.IndexFunc(cols, func(c catalog.Column) bool { return c.Name == n.Name })
 		if pos < 0 {
-			return nil, notFound(catalog.ObjectColumn, w.full()+"."+n.Name)
+			return nil, notFoundIdent(catalog.ObjectColumn, dberr.Qualified(qualifiedIdent(w.full()), dberr.IdentOf(n)))
 		}
 		if cols[pos].Generated != nil {
 			return nil, writesGenerated(w.full(), n.Name)
@@ -160,6 +160,7 @@ func (b binder) bindUpdate(s *syntax.Update) (Statement, error) {
 	}
 	if s.Alias != nil {
 		t.As = s.Alias.Name
+		t.AsIdent = dberr.IdentOf(s.Alias)
 	}
 	sc := tableScope(t, s.Alias)
 	out := &Update{Table: t}
@@ -220,7 +221,7 @@ func (b binder) assignments(set []*syntax.Assignment, t Table, sc *scope) ([]int
 	for i, a := range set {
 		pos, ok := t.Def.ColumnIndexByName(a.Column.Name)
 		if !ok {
-			return nil, nil, nil, notFound(catalog.ObjectColumn, t.Schema+"."+t.Object+"."+a.Column.Name)
+			return nil, nil, nil, notFoundIdent(catalog.ObjectColumn, dberr.Qualified(t.NameIdent, dberr.IdentOf(a.Column)))
 		}
 		if slices.Contains(targets[:i], pos) {
 			return nil, nil, nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the statement sets the column %s twice", dberr.IdentOf(a.Column)))
@@ -261,6 +262,7 @@ func (b binder) bindDelete(s *syntax.Delete) (Statement, error) {
 	}
 	if s.Alias != nil {
 		t.As = s.Alias.Name
+		t.AsIdent = dberr.IdentOf(s.Alias)
 	}
 	sc := tableScope(t, s.Alias)
 	out := &Delete{Table: t}

@@ -71,7 +71,7 @@ func TestCheckEnforcesTheTenantIDRuleOnTenantTypesOverString(t *testing.T) {
 	if err := types.CheckTenantValue(tenantType, types.Null()); err != nil {
 		t.Errorf("CheckTenantValue of NULL = %v, want nil", err)
 	}
-	if err := types.CheckTenantID(strings.Repeat("x", types.TenantIDMaxBytes), "the ID"); err != nil {
+	if err := types.CheckTenantID(strings.Repeat("x", types.TenantIDMaxBytes), dberr.Sprintf("the ID")); err != nil {
 		t.Errorf("CheckTenantID of %d bytes = %v, want nil", types.TenantIDMaxBytes, err)
 	}
 }

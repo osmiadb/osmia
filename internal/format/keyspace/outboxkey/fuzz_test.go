@@ -244,3 +244,35 @@ func checkCanonicalPrefix(t *testing.T, what string, data, rest []byte, reencode
 	}
 	fuzzcheck.SameBytes(t, what, consumed, again)
 }
+
+// FuzzParseTargetIdent feeds arbitrary bytes to ParseTargetIdent, checking
+// zero allocation and exact validation of catalog identifier segments.
+func FuzzParseTargetIdent(f *testing.F) {
+	f.Add([]byte(""))
+	f.Add([]byte("a"))
+	f.Add([]byte("_foo_1"))
+	f.Add([]byte("1bad"))
+	f.Add([]byte("Upper"))
+	f.Add(bytes.Repeat([]byte("a"), 63))
+	f.Add(bytes.Repeat([]byte("a"), 64))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		s := string(data)
+		var id outboxkey.TargetIdent
+		var ok bool
+		fuzzcheck.Alloc(t, 0, func() { id, ok = outboxkey.ParseTargetIdent(s) })
+		wantOK := len(data) >= 1 && len(data) <= 63
+		for i, c := range data {
+			valid := ('a' <= c && c <= 'z') || c == '_' || (i > 0 && '0' <= c && c <= '9')
+			if !valid {
+				wantOK = false
+				break
+			}
+		}
+		if ok != wantOK {
+			t.Fatalf("ParseTargetIdent(%q) ok=%t, want %t", s, ok, wantOK)
+		}
+		if ok && (id.String() != s || id.IdentName() != s) {
+			t.Fatalf("ParseTargetIdent(%q) = (%q, %q), want %q", s, id.String(), id.IdentName(), s)
+		}
+	})
+}

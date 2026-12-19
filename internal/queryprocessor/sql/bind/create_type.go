@@ -136,13 +136,12 @@ func nominalTypeDesc(name *syntax.ObjectName, c catalog.Reader) (*catalog.Nomina
 	if err != nil {
 		return nil, 0, "", err
 	}
-	full := nsName + "." + name.Name.Name
 	target, found, err := c.Name(ns, name.Name.Name)
 	if err != nil {
 		return nil, 0, "", err
 	}
 	if !found || target.Kind != catalog.KindType {
-		return nil, 0, "", notFound(catalog.ObjectNominalType, full)
+		return nil, 0, "", catalog.NotFound(catalog.ObjectNominalType, dberr.Qualified(nameIdent("schema", nsName), dberr.IdentOf(name.Name)))
 	}
 	d, found, err := c.Descriptor(target.ID)
 	if err != nil {

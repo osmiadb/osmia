@@ -129,7 +129,7 @@ func typeTables() ([]typeTable, error) {
 // DECIMAL, with the edges of its precision and its scale.
 func scalarTypes() ([]types.Type, error) {
 	var out []types.Type
-	for k := types.Kind(1); k.Valid(); k++ {
+	for k := types.Int64; k.Valid(); k++ {
 		switch {
 		case k.IsComposite(), k == types.Nominal:
 		case k == types.Decimal:

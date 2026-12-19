@@ -59,7 +59,7 @@ func (b binder) eventSchema(d *syntax.EventDef, full string, kind catalog.Object
 		return catalog.EventSchema{}, err
 	}
 	if d.TenantKey != nil {
-		if err := setTenantColumn(&e.ColumnSchema, d.TenantKey.Name, full); err != nil {
+		if err := setTenantColumn(&e.ColumnSchema, d.TenantKey, full); err != nil {
 			return catalog.EventSchema{}, err
 		}
 	}
@@ -133,8 +133,10 @@ func noEventElement(what dberr.Msg, full string, kind catalog.ObjectKind) error 
 type AlterStream struct {
 	// Kind is KindStream or KindQueue.
 	Kind catalog.ObjectKind
-	// Full is the name of the object with its namespace.
-	Full string
+	// Full is the name of the object with its namespace. FullIdent carries
+	// the validated qualified name for errors and logs.
+	Full      string
+	FullIdent dberr.Ident
 	// Old is the definition of the object before the statement, and Def the
 	// definition after it: a *catalog.Stream or a *catalog.Queue.
 	Old, Def catalog.Descriptor
@@ -202,7 +204,7 @@ func (b binder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEvents) 
 	}
 	full := nsName + "." + s.Name.Name.Name
 	def, events, _ := cloneEvents(old)
-	out := &AlterStream{Kind: kind, Full: full, Old: old, Def: def}
+	out := &AlterStream{Kind: kind, Full: full, FullIdent: qualifiedIdent(full), Old: old, Def: def}
 	if s.Alter == nil {
 		if err := setEventSettings(out.Def, s.Settings, ddlsettings.Alter); err != nil {
 			return nil, err
@@ -305,7 +307,8 @@ func (b binder) addEventCheck(s *syntax.SchemaAlteration, a *alteration) (*Origi
 		return nil, err
 	}
 	def := a.def.columns()
-	out := &OriginCheck{Check: Check{Name: def.Checks[len(def.Checks)-1].Name, Condition: x.AsEval()}}
+	last := def.Checks[len(def.Checks)-1]
+	out := &OriginCheck{Check: Check{Name: last.Name, NameIdent: dberr.IdentOf(last), Condition: x.AsEval()}}
 	for pos, col := range def.Columns {
 		if !reads[pos] {
 			continue

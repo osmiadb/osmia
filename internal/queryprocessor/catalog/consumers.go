@@ -3,7 +3,9 @@ package catalog
 import (
 	"fmt"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // A Consumer receives every event of one Stream. The definition of a
@@ -90,14 +92,20 @@ type Consumer struct {
 type AttachedConsumer struct {
 	ID ObjectID
 	// Namespace is the namespace of the Consumer, Schema the name of the
-	// namespace, and Name the name of the Consumer in it.
-	Namespace ObjectID
-	Schema    string
-	Name      string
+	// namespace, and Name the name of the Consumer in it. SchemaIdent and
+	// NameIdent carry validated identifiers for errors and logs.
+	Namespace   ObjectID
+	Schema      string
+	Name        string
+	SchemaIdent dberr.Ident
+	NameIdent   dberr.Ident
 }
 
 // Full returns the name of the Consumer with its namespace.
 func (a AttachedConsumer) Full() string { return a.Schema + "." + a.Name }
+
+// Ident returns the qualified identifier of the Consumer for errors and logs.
+func (a AttachedConsumer) Ident() dberr.Ident { return dberr.Qualified(a.SchemaIdent, a.NameIdent) }
 
 // NewConsumer returns the definition of a new Consumer of the Stream stream,
 // which has the name name in the namespace schema, with the object ID 0 and
@@ -256,12 +264,19 @@ func attached(msgs []*internalv1.AttachedConsumer) []AttachedConsumer {
 	}
 	out := make([]AttachedConsumer, len(msgs))
 	for i, m := range msgs {
-		out[i] = AttachedConsumer{
+		a := AttachedConsumer{
 			ID:        ObjectID(m.GetConsumerId()),
 			Namespace: ObjectID(m.GetNamespaceId()),
 			Schema:    m.GetSchemaName(),
 			Name:      m.GetConsumerName(),
 		}
+		if sv, err := types.ParseName("schema", a.Schema); err == nil {
+			a.SchemaIdent = dberr.IdentOf(sv)
+		}
+		if nv, err := types.ParseName("consumer", a.Name); err == nil {
+			a.NameIdent = dberr.IdentOf(nv)
+		}
+		out[i] = a
 	}
 	return out
 }

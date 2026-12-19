@@ -2,7 +2,6 @@ package queryprocessor
 
 import (
 	"errors"
-	"strconv"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -32,6 +31,5 @@ func AtStep(step int, err error) error {
 	if !ok || e.Reason() == reasons.Internal {
 		return err
 	}
-	//msgcheck:allow the value is the decimal digits of the position of the statement in its batch
-	return errors.Join(e.With(dberr.Field(reasons.MetadataStepIndex, strconv.Itoa(step))), err)
+	return errors.Join(e.With(dberr.FieldInt(reasons.MetadataStepIndex, int64(step))), err)
 }

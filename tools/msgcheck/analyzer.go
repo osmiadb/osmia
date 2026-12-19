@@ -43,7 +43,10 @@ const (
 	haltPkg    = "github.com/osmiadb/osmia/internal/process/halt"
 	loggingPkg = "github.com/osmiadb/osmia/internal/logging"
 	eventsPkg  = "github.com/osmiadb/osmia/internal/gen/defs/events"
+	configPkg  = "github.com/osmiadb/osmia/internal/process/config"
 
+	fencetokenPkg    = "github.com/osmiadb/osmia/internal/fencetoken"
+	outboxkeyPkg     = "github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	typesPkg         = "github.com/osmiadb/osmia/internal/queryprocessor/types"
 	catalogPkg       = "github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	decimalPkg       = "github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
@@ -672,6 +675,9 @@ func checkCall(
 	case isFieldFunc(fn) && len(call.Args) == 2:
 		checkExprReq(pass, ts, allowed, curFn, call.Args[1], reqSafeArg, report)
 		return
+	case isFunc(fn, dberrPkg, "Const") && len(call.Args) == 1:
+		checkExprReq(pass, ts, allowed, curFn, call.Args[0], reqConstMsg, report)
+		return
 	case isFunc(fn, dberrPkg, "Sprintf") && len(call.Args) >= 1:
 		checkExprReq(pass, ts, allowed, curFn, call.Args[0], reqConstMsg, report)
 		if call.Ellipsis.IsValid() {
@@ -693,7 +699,10 @@ func checkCall(
 		}
 		return
 	case fn.Pkg().Path() == eventsPkg && fn.Signature().Recv() == nil && returnsRecord(fn):
-		for _, a := range call.Args {
+		for i, a := range call.Args {
+			if fn.Name() == "ServerStarted" && i == 2 && isConfigSettingsCall(pass, ts, curFn, a) {
+				continue
+			}
 			checkExprReq(pass, ts, allowed, curFn, a, reqSafeArg, report)
 		}
 		return
@@ -1361,6 +1370,10 @@ func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance)
 					}
 				case isFieldFunc(fn) && len(call.Args) == 2:
 					if recordParamReq(fi.fn, call.Args[1], reqSafeArg) {
+						changed = true
+					}
+				case isFunc(fn, dberrPkg, "Const") && len(call.Args) == 1:
+					if recordParamReq(fi.fn, call.Args[0], reqConstMsg) {
 						changed = true
 					}
 				case isFunc(fn, dberrPkg, "Sprintf") && len(call.Args) >= 1:
@@ -2380,10 +2393,25 @@ func isTypedText(t types.Type) bool {
 	return ok && (k == pkgType{dberrPkg, "Ident"} || k == pkgType{dberrPkg, "Msg"})
 }
 
+// isConfigSettingsCall reports whether e is a zero-argument call to
+// (config.Config).Settings on a non-tainted receiver.
+func isConfigSettingsCall(pass *analysis.Pass, ts *taintState, curFn *types.Func, e ast.Expr) bool {
+	call, ok := ast.Unparen(e).(*ast.CallExpr)
+	if !ok || len(call.Args) != 0 || call.Ellipsis.IsValid() {
+		return false
+	}
+	fn := callee(pass, call)
+	if fn == nil || !isMethod(fn, configPkg, "Config", "Settings") {
+		return false
+	}
+	sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
+	return ok && !exprDepsWithFields(pass, ts, sel.X).meets(depAlways.or(ts.dataParamMask(curFn)))
+}
+
 // isFieldFunc reports whether fn builds a field of the metadata of a
 // *dberr.Error from its second argument.
 func isFieldFunc(fn *types.Func) bool {
-	return slices.ContainsFunc([]string{"Field", "FieldIdent", "FieldInt", "FieldUint"}, func(name string) bool { return isFunc(fn, dberrPkg, name) })
+	return slices.ContainsFunc([]string{"Field", "FieldIdent", "FieldInt", "FieldUint", "FieldMsg"}, func(name string) bool { return isFunc(fn, dberrPkg, name) })
 }
 
 // checkAttr reports the attribute e of a log line when it is not a call of a

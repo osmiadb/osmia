@@ -65,6 +65,11 @@ func FieldUint(f reasons.MetadataField, v uint64) FieldValue {
 	return FieldValue{field: f, value: strconv.FormatUint(v, 10)}
 }
 
+// FieldMsg returns the field f of the metadata with the formatted message v.
+func FieldMsg(f reasons.MetadataField, v Msg) FieldValue {
+	return FieldValue{field: f, value: v.s}
+}
+
 // New returns the error e with the message and the fields of the metadata.
 func New(e reasons.Error, message string, fields ...FieldValue) *Error {
 	return &Error{err: e, message: message, metadata: fields}
@@ -227,6 +232,14 @@ func (e *Error) With(fields ...FieldValue) *Error {
 func (e *Error) Within(what string) *Error {
 	c := *e
 	c.message = what + ": " + e.message
+	return &c
+}
+
+// WithinMsg returns a copy of e with the typed text what in front of its
+// message, as Within does.
+func (e *Error) WithinMsg(what Msg) *Error {
+	c := *e
+	c.message = what.s + ": " + e.message
 	return &c
 }
 

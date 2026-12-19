@@ -84,7 +84,7 @@ func (c *Config) SetLimitsForTest(limits commitrequest.OutboxLimits) { c.limits 
 // when RejectWhenZero is true and none fit.
 type TargetCheck struct {
 	Limits         commitrequest.StreamLimits
-	Name           string
+	Name           opt.Val[dberr.Ident]
 	Sizes          []uint64
 	RejectWhenZero bool
 }
@@ -518,8 +518,8 @@ func (d *Decider) emitEpoch() (ids.ShardMapEpoch, error) {
 }
 
 // outboxQuotaError returns the error for an outbox quota violation.
-func outboxQuotaError(reason reasons.Error, msg string) error {
-	return dberr.New(reason, msg, dberr.Field(reasons.MetadataLimit, outboxLimitName))
+func outboxQuotaError(reason reasons.Error, msg dberr.Msg) error {
+	return dberr.NewMsg(reason, msg, dberr.Field(reasons.MetadataLimit, outboxLimitName))
 }
 
 // Emit stages e in the outbox of sender src at the commit time of the run and
@@ -554,16 +554,15 @@ func (d *Decider) Emit(e commitrequest.OutboxEmit, src keyspace.Tenant) kvstage.
 	lim := d.cfg.limits
 	switch {
 	case !fits(grp.meta.PendingBytes, size, lim.Group):
-		kind := "stream"
+		kind := dberr.Sprintf("stream")
 		if e.TargetKind == outboxkey.OutboxTargetQueue {
-			kind = "queue"
+			kind = dberr.Sprintf("queue")
 		}
-		//msgcheck:allow the kind, the namespace, and the name of the target name an object, which an error can hold
-		return kvstage.Fault[commitrequest.AssignedEmit](outboxQuotaError(reasons.TenantQuotaExceeded, fmt.Sprintf("the sender holds %d bytes of events of EMIT ASYNC INTO for the receiver of the %s %s.%s that are not delivered, and an event of %d bytes would pass the limit of %d bytes of one receiver and target", grp.meta.PendingBytes, kind, e.TargetSchema, e.TargetName, size, lim.Group)))
+		return kvstage.Fault[commitrequest.AssignedEmit](outboxQuotaError(reasons.TenantQuotaExceeded, dberr.Sprintf("the sender holds %d bytes of events of EMIT ASYNC INTO for the receiver of the %s %s.%s that are not delivered, and an event of %d bytes would pass the limit of %d bytes of one receiver and target", grp.meta.PendingBytes, kind, e.TargetSchema, e.TargetName, size, lim.Group)))
 	case src.HasTenant() && !fits(sender.Bytes, size, lim.Sender):
-		return kvstage.Fault[commitrequest.AssignedEmit](outboxQuotaError(reasons.TenantQuotaExceeded, fmt.Sprintf("the sender tenant holds %d bytes of events of EMIT ASYNC INTO that are not delivered, and an event of %d bytes would pass the limit of %d bytes", sender.Bytes, size, lim.Sender)))
+		return kvstage.Fault[commitrequest.AssignedEmit](outboxQuotaError(reasons.TenantQuotaExceeded, dberr.Sprintf("the sender tenant holds %d bytes of events of EMIT ASYNC INTO that are not delivered, and an event of %d bytes would pass the limit of %d bytes", sender.Bytes, size, lim.Sender)))
 	case !src.HasTenant() && !fits(sender.Bytes, size, lim.Global):
-		return kvstage.Fault[commitrequest.AssignedEmit](outboxQuotaError(reasons.BufferFull, fmt.Sprintf("the Global Shard holds %d bytes of events of EMIT ASYNC INTO that are not delivered, and an event of %d bytes would pass the limit of %d bytes", sender.Bytes, size, lim.Global)))
+		return kvstage.Fault[commitrequest.AssignedEmit](outboxQuotaError(reasons.BufferFull, dberr.Sprintf("the Global Shard holds %d bytes of events of EMIT ASYNC INTO that are not delivered, and an event of %d bytes would pass the limit of %d bytes", sender.Bytes, size, lim.Global)))
 	}
 	pos := outboxkey.OutboxPos{OriginShardMapEpoch: epoch, SourceLSN: uint64(d.next), EmitOrdinal: d.ordinal}
 	if d.ordinal == ^uint32(0) {
@@ -611,7 +610,7 @@ func (d *Decider) Emit(e commitrequest.OutboxEmit, src keyspace.Tenant) kvstage.
 		grp.meta.PendingCount++
 		grp.meta.PendingBytes += size
 	} else {
-		grp.meta = outboxkey.OutboxGroupMeta{PendingCount: 1, PendingBytes: size, OldestEmittedAtMicros: d.now, TargetKind: e.TargetKind, TargetSchema: e.TargetSchema, TargetName: e.TargetName}
+		grp.meta = outboxkey.OutboxGroupMeta{PendingCount: 1, PendingBytes: size, OldestEmittedAtMicros: d.now, TargetKind: e.TargetKind, TargetSchema: e.TargetSchema.String(), TargetName: e.TargetName.String()}
 		grp.has = true
 		if err := d.obIndexGroup(grp, false); err != nil {
 			return kvstage.Fault[commitrequest.AssignedEmit](err)

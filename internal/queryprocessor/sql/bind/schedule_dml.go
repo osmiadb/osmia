@@ -85,7 +85,7 @@ func (b binder) useSchedule(name *syntax.ObjectName) (Stream, error) {
 	}
 	full := nsName + "." + name.Name.Name
 	if !found || target.Kind != catalog.KindSchedule {
-		return Stream{}, at(notFound(catalog.ObjectSchedule, full), name.Pos())
+		return Stream{}, at(catalog.NotFound(catalog.ObjectSchedule, dberr.Qualified(nameIdent("schema", nsName), dberr.IdentOf(name.Name))), name.Pos())
 	}
 	d, found, err := b.catalog.Uses.Descriptor(target.ID)
 	if err != nil {
@@ -95,13 +95,13 @@ func (b binder) useSchedule(name *syntax.ObjectName) (Stream, error) {
 	if !found || !ok {
 		return Stream{}, fmt.Errorf("the name of the schedule %d names no definition of a schedule", target.ID)
 	}
-	ref := catalog.StreamRef{Kind: catalog.KindSchedule, ID: target.ID, Events: def.Events(), Name: full, Every: b.cross}
+	ref := catalog.StreamRef{Kind: catalog.KindSchedule, ID: target.ID, Events: def.Events(), Name: full, NameIdent: qualifiedIdent(full), Every: b.cross}
 	across, err := b.checkEventsAccess(ref)
 	if err != nil {
 		return Stream{}, err
 	}
 	b.readsAcross(across)
-	return Stream{StreamRef: ref, Schema: nsName, Object: name.Name.Name, As: name.Name.Name, Reads: newColumnSet(0)}, nil
+	return Stream{StreamRef: ref, Schema: nsName, Object: name.Name.Name, SchemaIdent: schemaIdent(name.Schema), ObjectIdent: dberr.IdentOf(name.Name), As: name.Name.Name, Reads: newColumnSet(0)}, nil
 }
 
 // noScheduleEvents fails with INVALID_REQUEST when the name name of the

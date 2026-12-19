@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // typedEvents returns the definition of events with the TENANT KEY column
@@ -210,7 +211,9 @@ func TestTheDefinitionOfEventsHasItsLimits(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s: EncodeDescriptor: %v", c.name, err)
 			}
-			err = CheckDefinition(d, "public.e", value)
+			pub, _ := types.ParseName("schema", "public")
+			ename, _ := types.ParseName("object", "e")
+			err = CheckDefinition(d, dberr.Qualified(dberr.IdentOf(pub), dberr.IdentOf(ename)), value)
 			if de, ok := errors.AsType[*dberr.Error](err); c.fits != (err == nil) || !c.fits && (!ok || de.Reason() != reasons.InvalidValue) {
 				t.Errorf("%s: CheckDefinition of the %s = %v, want fits = %t", c.name, d.Object().Kind, err, c.fits)
 			}

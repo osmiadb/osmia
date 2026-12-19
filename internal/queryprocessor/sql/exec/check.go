@@ -28,16 +28,12 @@ func checkRow(t bind.Table, row []types.Value, env *bind.Env) error {
 			}
 			// The offsets of the message are in the text of the condition,
 			// which the message names.
-			//msgcheck:allow the message holds the names of a constraint and a table, which the rule allows
-			return e.Within(fmt.Sprintf("the condition of the CHECK constraint %s of the table %s", c.Name, t.Name))
+			return e.WithinMsg(dberr.Sprintf("the condition of the CHECK constraint %s of the table %s", c.NameIdent, t.NameIdent))
 		}
 		if !ok {
-			//msgcheck:allow the message and the metadata hold the names of a table and of a constraint, which the rule allows
-			return dberr.New(reasons.CheckViolation, fmt.Sprintf("a row of the table %s breaks the CHECK constraint %s", t.Name, c.Name),
-				//msgcheck:allow the name of a table is allowed in an error
-				dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable), dberr.Field(reasons.MetadataObjectName, t.Name),
-				//msgcheck:allow the name of a constraint is allowed in an error
-				dberr.Field(reasons.MetadataConstraint, c.Name))
+			return dberr.NewMsg(reasons.CheckViolation, dberr.Sprintf("a row of the table %s breaks the CHECK constraint %s", t.NameIdent, c.NameIdent),
+				dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable), dberr.FieldIdent(reasons.MetadataObjectName, t.NameIdent),
+				dberr.FieldIdent(reasons.MetadataConstraint, c.NameIdent))
 		}
 	}
 	return nil

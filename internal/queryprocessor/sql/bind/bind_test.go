@@ -120,6 +120,18 @@ func TestBindInfersParameterTypesStatically(t *testing.T) {
 	}
 }
 
+func TestQuotedUppercaseColumnNotFoundDoesNotPanic(t *testing.T) {
+	var n int
+	c := oneTable{t: items(t), reads: &n}
+	_, err := bindIn(t, `INSERT INTO t ("BadUpper") VALUES (1)`, c, c)
+	if reasonOf(err) != reasons.ObjectNotFound {
+		t.Fatalf("got err %v, want OBJECT_NOT_FOUND", err)
+	}
+	if !strings.Contains(err.Error(), "public.t.BadUpper") {
+		t.Errorf("got message %q, want it to name public.t.BadUpper", err.Error())
+	}
+}
+
 // A statement that only uses a table reads its name from Uses, and DDL
 // reads the names that it changes or checks from Reads. Each table gets the
 // tenant ID of the request, which is none here.

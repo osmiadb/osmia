@@ -10,6 +10,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -713,11 +714,11 @@ func TestUncommittedTxIndexOverlayEquivalence(t *testing.T) {
 		creates = append(creates, tw.Indexed, tw.Plain)
 	}
 	execIn(tenant.Key{}, creates...)
-	t1, err := p.ResolveTenant(t.Context(), querygen.IndexTenantType, "t1", "the tenant of the test")
+	t1, err := p.ResolveTenant(t.Context(), querygen.IndexTenantType, "t1", dberr.Sprintf("the tenant of the test"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	t2, err := p.ResolveTenant(t.Context(), querygen.IndexTenantType, "t2", "the tenant of the test")
+	t2, err := p.ResolveTenant(t.Context(), querygen.IndexTenantType, "t2", dberr.Sprintf("the tenant of the test"))
 	if err != nil {
 		t.Fatal(err)
 	}

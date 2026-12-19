@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
@@ -227,7 +228,15 @@ func TestCheckEntryDiscardsFailedPrimaryProbeAndKeepsWinner(t *testing.T) {
 		Type:    types.Of(types.Timestamp),
 		Default: &catalog.Expression{SQL: "NOW()"},
 	}
-	originBytes, err := access.OriginDefault(catalog.ObjectTable, "public.al", addedCol, originTV)
+	nsID, err := types.ParseName("schema", "public")
+	if err != nil {
+		t.Fatal(err)
+	}
+	objID, err := types.ParseName("object", "al")
+	if err != nil {
+		t.Fatal(err)
+	}
+	originBytes, err := access.OriginDefaultIdent(catalog.KindTable, "public.al", dberr.Qualified(dberr.IdentOf(nsID), dberr.IdentOf(objID)), addedCol, originTV)
 	if err != nil {
 		t.Fatal(err)
 	}

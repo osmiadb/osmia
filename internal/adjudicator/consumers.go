@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvstage"
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
@@ -56,7 +57,7 @@ type Consumer struct {
 	// when they are settled or move to its DLQ. Name is the name of the
 	// Queue with its namespace, and Limits its size limits.
 	IsQueue bool
-	Name    string
+	Name    dberr.Ident
 	Limits  commitrequest.StreamLimits
 	// MaxInflightPerTenant is the most events in process of one tenant, and
 	// MaxInflight the most of the events with no tenant: the

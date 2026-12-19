@@ -55,9 +55,8 @@ func (e *PathError) Reason() reasons.Error { return reasons.InvalidValue }
 // DBError returns the error INVALID_VALUE, whose message begins with of:
 // the name of the place, such as "the path of the function json_value at
 // the offset 12". of never holds a value of the data.
-func (e *PathError) DBError(of string) *dberr.Error {
-	//msgcheck:allow of names a path by its place, and problem has only constants, offsets, and limits
-	return dberr.New(reasons.InvalidValue, of+" "+e.problem.String())
+func (e *PathError) DBError(of dberr.Msg) *dberr.Error {
+	return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("%s %s", of, e.problem))
 }
 
 // pathError returns the PathError whose problem is problem, which holds

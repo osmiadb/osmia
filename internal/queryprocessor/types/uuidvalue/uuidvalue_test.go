@@ -9,6 +9,7 @@ import (
 	"testing"
 	"uuid"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
 
@@ -101,7 +102,7 @@ func TestParseRefusesOtherForms(t *testing.T) {
 			t.Errorf("Parse(%q) = %v, want an error", c.in, u)
 			continue
 		}
-		e := err.DBError(of)
+		e := err.DBError(dberr.Sprintf(of))
 		if want := of + " is not a UUID in the standard form of 36 characters with hyphens, such as 0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091: it " + c.problem; e.Reason() != reasons.InvalidValue || e.Error() != want {
 			t.Errorf("Parse(%q) fails with %v %q, want INVALID_VALUE %q", c.in, e.Reason(), e.Error(), want)
 		}

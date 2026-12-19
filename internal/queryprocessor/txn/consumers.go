@@ -159,9 +159,11 @@ type DeadLetterOwner struct {
 	// itself.
 	ID, Stream catalog.ObjectID
 	// Kind is KindConsumer, KindQueue, or KindSchedule, and Name the name of
-	// the object with its namespace, as an error names it.
-	Kind catalog.ObjectKind
-	Name string
+	// the object with its namespace, as an error names it. NameIdent carries
+	// the validated qualified identifier for errors and logs.
+	Kind      catalog.ObjectKind
+	Name      string
+	NameIdent dberr.Ident
 }
 
 // TakeDeadLetters starts a statement of t that takes events from the DLQ of
@@ -175,11 +177,11 @@ func (t *Tx) TakeDeadLetters(o DeadLetterOwner, redrive bool) (*DeadLetterTake, 
 	bound := func(items []commitrequest.DeadLetter) (int, error) {
 		if redrive {
 			op := commitrequest.ConsumerRedrive{Stream: o.Stream, Consumer: o.ID, Tenant: d.tenant, Items: items}
-			d.op = &opRedrive{name: o.Name, objectKind: o.Kind, redrive: op}
+			d.op = &opRedrive{name: o.Name, nameIdent: o.NameIdent, objectKind: o.Kind, redrive: op}
 			return op.MaxWrites()
 		}
 		op := commitrequest.ConsumerDeleteDLQ{Stream: o.Stream, Consumer: o.ID, Tenant: d.tenant, Items: items}
-		d.op = &opDeleteDLQ{name: o.Name, objectKind: o.Kind, deleteDLQ: op}
+		d.op = &opDeleteDLQ{name: o.Name, nameIdent: o.NameIdent, objectKind: o.Kind, deleteDLQ: op}
 		return op.MaxWrites()
 	}
 	one, err := bound(make([]commitrequest.DeadLetter, 1))
@@ -213,7 +215,7 @@ func (t *Tx) InsertDeadLetter(o DeadLetterOwner, op commitrequest.ConsumerInsert
 	if err := t.writeStreamOp(size); err != nil {
 		return 0, err
 	}
-	t.events.ops = append(t.events.ops, &opInsertDLQ{stream: o.Stream, name: o.Name, objectKind: o.Kind, insertDLQ: op})
+	t.events.ops = append(t.events.ops, &opInsertDLQ{stream: o.Stream, name: o.Name, nameIdent: o.NameIdent, objectKind: o.Kind, insertDLQ: op})
 	t.events.emits++
 	return t.events.emits - 1, nil
 }
@@ -273,7 +275,7 @@ func (d *DeadLetterTake) Take(it commitrequest.DeadLetter) error {
 // commitrequest.ConsumerSeek.MaxWrites says, and fails with TX_TOO_LARGE
 // when the writes would grow over their limit. It fails at once when t
 // failed before.
-func (t *Tx) Seek(s commitrequest.ConsumerSeek, name string) error {
+func (t *Tx) Seek(s commitrequest.ConsumerSeek, name string, nameIdent dberr.Ident) error {
 	if err := t.CheckLive(); err != nil {
 		return err
 	}
@@ -285,6 +287,6 @@ func (t *Tx) Seek(s commitrequest.ConsumerSeek, name string) error {
 		return err
 	}
 	t.events.bytes += int64(size)
-	t.events.ops = append(t.events.ops, opSeek{name: name, seek: s})
+	t.events.ops = append(t.events.ops, opSeek{name: name, nameIdent: nameIdent, seek: s})
 	return nil
 }

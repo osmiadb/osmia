@@ -1,8 +1,6 @@
 package timeval
 
 import (
-	"fmt"
-
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/tzdata"
@@ -97,14 +95,13 @@ type localParser struct {
 
 // fail returns the INVALID_VALUE of the text at the offset of p, which
 // needs what.
-func (p *localParser) fail(what string) error {
-	//msgcheck:allow the position is a number, and what is a constant of the callers
-	return dberr.New(reasons.InvalidValue, fmt.Sprintf("the text of parse_timestamp needs %s at the position %d, in the form YYYY-M-D[(T| )H:MM[:SS[.fraction]][(Z|±hh:mm|±hhmm|±hh)]]", what, p.at))
+func (p *localParser) fail(what dberr.ConstMsg) error {
+	return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the text of parse_timestamp needs %s at the position %d, in the form YYYY-M-D[(T| )H:MM[:SS[.fraction]][(Z|±hh:mm|±hhmm|±hh)]]", dberr.Const(what), p.at))
 }
 
 // digits reads a run of minDigits to maxDigits digits, and returns its
 // value. what says what the run is.
-func (p *localParser) digits(minDigits, maxDigits int, what string) (int64, error) {
+func (p *localParser) digits(minDigits, maxDigits int, what dberr.ConstMsg) (int64, error) {
 	start := p.at
 	for p.at < len(p.s) && p.at-start < maxDigits && isDigit(p.s[p.at]) {
 		p.at++
@@ -116,7 +113,7 @@ func (p *localParser) digits(minDigits, maxDigits int, what string) (int64, erro
 }
 
 // byte reads the byte c.
-func (p *localParser) byte(c byte, what string) error {
+func (p *localParser) byte(c byte, what dberr.ConstMsg) error {
 	if p.at >= len(p.s) || p.s[p.at] != c {
 		return p.fail(what)
 	}

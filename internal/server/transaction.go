@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
@@ -88,8 +87,7 @@ func begin(ctx context.Context, stream osmiav1connect.DatabaseServiceTransaction
 	}
 	b := msg.GetBegin()
 	if b == nil {
-		//msgcheck:allow the message holds the name of a message of the schema of osmia.v1
-		return queryprocessor.Begin{}, nil, dberr.New(reasons.InvalidRequest, "the first message of the stream is "+action(msg)+"; a stream of Transaction begins with BeginTx")
+		return queryprocessor.Begin{}, nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the first message of the stream is %s; a stream of Transaction begins with BeginTx", action(msg)))
 	}
 	if b.GetTag() != "" {
 		return queryprocessor.Begin{}, nil, unbuilt("tag", "BeginTx")
@@ -143,7 +141,7 @@ func runSteps(stream osmiav1connect.DatabaseServiceTransactionServerStream, tx *
 
 // runStep runs the statement st in tx, and sends its result.
 func runStep(stream osmiav1connect.DatabaseServiceTransactionServerStream, tx *queryprocessor.Interactive, st *osmiav1.SqlStep) error {
-	step, err := toStep(st, "the statement")
+	step, err := toStep(st, dberr.Sprintf("the statement"))
 	if err != nil {
 		return err
 	}
@@ -167,7 +165,7 @@ func commitSteps(tx *queryprocessor.Interactive, sts []*osmiav1.SqlStep, committ
 	}
 	steps := make([]queryprocessor.Step, len(sts))
 	for i, st := range sts {
-		step, err := toStep(st, fmt.Sprintf("the step %d of CommitTx", i+1))
+		step, err := toStep(st, dberr.Sprintf("the step %d of CommitTx", i+1))
 		if err != nil {
 			return queryprocessor.AtStep(i, err)
 		}
@@ -182,16 +180,16 @@ func commitSteps(tx *queryprocessor.Interactive, sts []*osmiav1.SqlStep, committ
 
 // action returns the name of the message that msg holds, such as CommitTx,
 // or "a message with no action".
-func action(msg *osmiav1.TransactionRequest) string {
+func action(msg *osmiav1.TransactionRequest) dberr.Msg {
 	switch msg.GetAction().(type) {
 	case *osmiav1.TransactionRequest_Begin:
-		return "BeginTx"
+		return dberr.Sprintf("BeginTx")
 	case *osmiav1.TransactionRequest_Execute:
-		return "SqlStep"
+		return dberr.Sprintf("SqlStep")
 	case *osmiav1.TransactionRequest_Commit:
-		return "CommitTx"
+		return dberr.Sprintf("CommitTx")
 	case *osmiav1.TransactionRequest_Rollback:
-		return "RollbackTx"
+		return dberr.Sprintf("RollbackTx")
 	}
-	return "a message with no action"
+	return dberr.Sprintf("a message with no action")
 }

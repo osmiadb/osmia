@@ -125,7 +125,7 @@ func (b binder) insertedColumn(e syntax.Expr) (*lastInsert, error) {
 	column := parts[len(parts)-1].Name
 	pos, ok := t.ColumnIndexByName(column)
 	if !ok {
-		return nil, notFound(catalog.ObjectColumn, full+"."+column)
+		return nil, notFoundIdent(catalog.ObjectColumn, dberr.Qualified(qualifiedIdent(full), dberr.IdentOf(parts[len(parts)-1])))
 	}
 	col := t.Columns[pos]
 	return &lastInsert{table: t.ID, column: col.ID, name: full, typ: col.Type}, nil
@@ -182,7 +182,7 @@ func (b binder) bindSetAutoIncrement(s *syntax.SetAutoIncrement) (Statement, err
 	}
 	pos, ok := t.Def.ColumnIndexByName(s.Column.Name)
 	if !ok {
-		return nil, notFound(catalog.ObjectColumn, t.Name+"."+s.Column.Name)
+		return nil, notFoundIdent(catalog.ObjectColumn, dberr.Qualified(t.NameIdent, dberr.IdentOf(s.Column)))
 	}
 	col := t.Def.Columns[pos]
 	if !col.AutoIncrement {

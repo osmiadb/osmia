@@ -43,7 +43,7 @@ func TestDBErrorHasTheOffset(t *testing.T) {
 }
 
 func TestDBErrorWithoutOffset(t *testing.T) {
-	e := &Error{reason: reasons.InvalidValue, offset: -1, message: "m"}
+	e := &Error{reason: reasons.InvalidValue, offset: -1, message: dberr.Sprintf("m")}
 	if _, ok := e.Offset(); ok {
 		t.Error("Offset says that the error has a position")
 	}
@@ -74,6 +74,18 @@ func TestMessagesHoldNoText(t *testing.T) {
 			if strings.Contains(err.Error(), text) {
 				t.Errorf("Parse(%q) fails with %q, which holds text of the statement", sql, err.Error())
 			}
+		}
+	}
+}
+
+func TestParsePercentTokenMessage(t *testing.T) {
+	for _, sql := range []string{"%", "INSERT INTO t %"} {
+		_, err := Parse(sql)
+		if err == nil {
+			t.Fatalf("Parse(%q) succeeded, want SQL_SYNTAX", sql)
+		}
+		if !strings.Contains(err.Error(), "found '%'") {
+			t.Errorf("Parse(%q) = %q, want substring \"found '%%'\"", sql, err.Error())
 		}
 	}
 }

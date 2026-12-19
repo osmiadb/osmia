@@ -34,7 +34,7 @@ import (
 // that the action of s names. A column that the object does not have fails
 // with OBJECT_NOT_FOUND.
 func alteredColumn(s *syntax.SchemaAlteration, a *alteration) (int, error) {
-	return columnOf(a.def.columns(), s.Column.Name, a.full)
+	return columnOf(a.def.columns(), s.Column, a.full)
 }
 
 // typeChange is a change of the type of a column that SET DATA TYPE makes.

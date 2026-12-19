@@ -1,7 +1,6 @@
 package exec
 
 import (
-	"fmt"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -66,14 +65,18 @@ func (r *writeRun) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 	if p.OnConflict.Update != nil {
 		u.keys = map[string]bool{}
 	}
-	of := rowsOf(p)
 	var last []types.Value
 	decide := func(i int, values []types.Value) error {
 		row, err := r.insertRow(p, values, env)
 		if err != nil {
 			return err
 		}
-		inserted, err := r.upsertRow(p, &t, &u, row, i, of, env)
+		var inserted bool
+		if p.Source != nil {
+			inserted, err = r.upsertRow(p, &t, &u, row, i, "the rows of the SELECT", env)
+		} else {
+			inserted, err = r.upsertRow(p, &t, &u, row, i, "VALUES", env)
+		}
 		if err != nil {
 			return err
 		}
@@ -131,7 +134,7 @@ func (r *writeRun) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 // its first change. With ON ROW ERROR SKIP, a row writes through
 // access.ApplyRow, so a failure of the row after SET leaves the row of t as
 // it was.
-func (r *writeRun) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row access.Row, n int, of string, env *bind.Env) (bool, error) {
+func (r *writeRun) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row access.Row, n int, of dberr.ConstMsg, env *bind.Env) (bool, error) {
 	var old access.Row
 	var key catalog.Key
 	found := false
@@ -159,8 +162,7 @@ func (r *writeRun) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row a
 		if p.OnRowErrorSkip {
 			return false, changedTwice(*t, key, access.RowName(n, of))
 		}
-		//msgcheck:allow the message holds the name of a table; which is built from constants and numbers
-		return false, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the row %d of %s conflicts with a row of the table %s that the statement inserted or changed; DO UPDATE changes a row once in a statement, so give the rows of the statement distinct values in the columns of ON CONFLICT", n+1, of, t.Name))
+		return false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the row %d of %s conflicts with a row of the table %s that the statement inserted or changed; DO UPDATE changes a row once in a statement, so give the rows of the statement distinct values in the columns of ON CONFLICT", n+1, dberr.Const(of), t.NameIdent))
 	}
 	both := append(slices.Clone(old.Values), row.Values...)
 	ok, err := holds(set.Where, both, env)
@@ -195,7 +197,7 @@ func (r *writeRun) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row a
 // into the table t: through access.ApplyRow with ON ROW ERROR SKIP, and
 // otherwise through the checks of u, which keep the checks of the links
 // until the end of the statement.
-func (r *writeRun) applyRow(p *plan.Insert, t *access.Table, u *upserted, of string, ch access.Change) error {
+func (r *writeRun) applyRow(p *plan.Insert, t *access.Table, u *upserted, of dberr.ConstMsg, ch access.Change) error {
 	var err error
 	if p.OnRowErrorSkip {
 		err = access.ApplyRow(r.tx, r.acct, t, of, ch)
@@ -214,21 +216,18 @@ func (r *writeRun) applyRow(p *plan.Insert, t *access.Table, u *upserted, of str
 // INSERT ... ON CONFLICT DO UPDATE with ON ROW ERROR SKIP that conflicts on
 // the key k of the table t with a row that the statement inserted or
 // changed.
-func changedTwice(t access.Table, k catalog.Key, which string) error {
-	name := t.Def.PrimaryKey.Name
+func changedTwice(t access.Table, k catalog.Key, which dberr.Msg) error {
+	name := dberr.IdentOf(t.Def.PrimaryKey)
 	if k.Kind != catalog.PrimaryKeyKind {
 		for _, c := range t.Def.Uniques {
 			if uint32(c.ID) == k.ID {
-				name = c.Name
+				name = dberr.IdentOf(c)
 			}
 		}
 	}
-	//msgcheck:allow the message and the metadata hold the names of a table and a constraint, which the rule allows; which is built from constants and numbers
-	return dberr.New(reasons.UniqueViolation, fmt.Sprintf("%s conflicts on the constraint %s with a row of the table %s that the statement inserted or changed; DO UPDATE changes a row once in a statement", which, name, t.Name),
-		//msgcheck:allow the name of a table is allowed in an error
-		dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable), dberr.Field(reasons.MetadataObjectName, t.Name),
-		//msgcheck:allow the name of a constraint is allowed in an error
-		dberr.Field(reasons.MetadataConstraint, name))
+	return dberr.NewMsg(reasons.UniqueViolation, dberr.Sprintf("%s conflicts on the constraint %s with a row of the table %s that the statement inserted or changed; DO UPDATE changes a row once in a statement", which, name, t.NameIdent),
+		dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable), dberr.FieldIdent(reasons.MetadataObjectName, t.NameIdent),
+		dberr.FieldIdent(reasons.MetadataConstraint, name))
 }
 
 // add keeps the row row, which the statement of the plan p wrote for its

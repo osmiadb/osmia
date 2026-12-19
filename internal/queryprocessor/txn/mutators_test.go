@@ -106,15 +106,15 @@ func TestEveryTxMutatorReturnsTxTooLargeImmediately(t *testing.T) {
 			return err
 		}},
 		{"Emit", func(_ *testing.T, tx *Tx) error {
-			_, err := tx.Emit(3, catalog.KindStream, "public.s", logentry.StreamEvent{}, commitrequest.Schedule{}, 1)
+			_, err := tx.Emit(3, catalog.KindStream, "public.s", qualifiedIdent("public.s"), logentry.StreamEvent{}, commitrequest.Schedule{}, 1)
 			return err
 		}},
 		{"Trigger", func(_ *testing.T, tx *Tx) error {
-			_, err := tx.Trigger(3, "public.sch", logentry.StreamEvent{HasTick: true}, false, 1)
+			_, err := tx.Trigger(3, "public.sch", qualifiedIdent("public.sch"), logentry.StreamEvent{HasTick: true}, false, 1)
 			return err
 		}},
 		{"EmitAsync", func(_ *testing.T, tx *Tx) error {
-			_, err := tx.EmitAsync(3, catalog.KindStream, "public.s", "public", "s", kt, logentry.StreamEvent{Payload: []byte("p")})
+			_, err := tx.EmitAsync(3, catalog.KindStream, "public.s", qualifiedIdent("public.s"), nameIdent("schema", "public"), nameIdent("object", "s"), kt, logentry.StreamEvent{Payload: []byte("p")})
 			return err
 		}},
 		{"Cancel", func(_ *testing.T, tx *Tx) error { return tx.Cancel(receipt) }},
@@ -133,7 +133,7 @@ func TestEveryTxMutatorReturnsTxTooLargeImmediately(t *testing.T) {
 			return take.Take(commitrequest.DeadLetter{EventID: [16]byte{1}})
 		}},
 		{"Seek", func(_ *testing.T, tx *Tx) error {
-			return tx.Seek(commitrequest.ConsumerSeek{Stream: 3, Consumer: 9, Tenant: kt, To: commitrequest.SeekSeq, Seq: 1}, "public.c")
+			return tx.Seek(commitrequest.ConsumerSeek{Stream: 3, Consumer: 9, Tenant: kt, To: commitrequest.SeekSeq, Seq: 1}, "public.c", qualifiedIdent("public.c"))
 		}},
 	}
 

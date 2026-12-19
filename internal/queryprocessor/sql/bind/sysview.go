@@ -40,7 +40,7 @@ func (b binder) systemView(name *syntax.TableName, sc *scope) (Source, error) {
 	object := name.Name.Name.Name
 	v, ok := systemviews.Lookup(object)
 	if !ok {
-		return nil, notFound(catalog.ObjectTable, catalog.SystemName+"."+object)
+		return nil, catalog.NotFound(catalog.ObjectTable, dberr.Qualified(nameIdent("schema", catalog.SystemName), dberr.IdentOf(name.Name.Name)))
 	}
 	spec := catalog.SystemViewSpecOf(v)
 	fullViewID := dberr.Qualified(nameIdent("schema", catalog.SystemName), dberr.IdentOf(v))

@@ -1,6 +1,7 @@
 package syntax
 
 import (
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 )
 
@@ -17,7 +18,7 @@ const (
 // controlObjects holds the keyword of each kind of the object of PAUSE and
 // RESUME, and the kinds of the statements that pause and resume it.
 var controlObjects = []struct {
-	word          string
+	word          dberr.ConstMsg
 	object        ControlObject
 	pause, resume statements.Kind
 }{
@@ -58,7 +59,7 @@ func (n *ResumeTarget) Kind() statements.Kind { return controlObjects[n.Object-1
 // after PAUSE or RESUME is, or 0 for another token, such as JOB.
 func (p *parser) controlObject() ControlObject {
 	for _, o := range controlObjects {
-		if isWord(p.peekAt(1), o.word) {
+		if isWord(p.peekAt(1), string(o.word)) {
 			return o.object
 		}
 	}
@@ -69,13 +70,15 @@ func (p *parser) controlObject() ControlObject {
 // keyword of the kind of the object, and its name.
 func (p *parser) pauseOrResume(o ControlObject) (at int, name *ObjectName) {
 	at = p.advance().pos
-	p.expectKeyword(controlObjects[o-1].word)
 	switch o {
 	case ControlConsumer:
+		p.expectKeyword("CONSUMER")
 		name = p.objectName("the name of a consumer")
 	case ControlQueue:
+		p.expectKeyword("QUEUE")
 		name = p.objectName("the name of a queue")
 	case ControlSchedule:
+		p.expectKeyword("SCHEDULE")
 		name = p.objectName("the name of a schedule")
 	}
 	return at, name

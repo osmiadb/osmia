@@ -5,11 +5,11 @@
 package clock
 
 import (
-	"fmt"
 	"math"
 	"sync"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/heapx"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -120,6 +120,50 @@ const maxAdvance = time.Duration(math.MaxInt64)
 // maxTime is the last time of a timestamp.
 var maxTime = time.Date(9999, time.December, 31, 23, 59, 59, 999_999_999, time.UTC)
 
+// AdvanceError is the sealed error returned by Virtual.Advance when it refuses
+// to move the clock.
+type AdvanceError interface {
+	error
+	Msg() dberr.Msg
+	advanceError()
+}
+
+// AdvanceNonPositiveError reports that delta was zero or negative.
+type AdvanceNonPositiveError struct {
+	Delta time.Duration
+}
+
+func (*AdvanceNonPositiveError) advanceError() {}
+func (e *AdvanceNonPositiveError) Error() string { return e.Msg().String() }
+func (e *AdvanceNonPositiveError) Msg() dberr.Msg {
+	return dberr.Sprintf("the virtual clock moves only forward, and cannot advance by %s", dberr.DurationMsg(e.Delta))
+}
+
+// AdvanceOverLimitError reports that the total advance would exceed Limit.
+type AdvanceOverLimitError struct {
+	Delta time.Duration
+	Limit time.Duration
+	Total time.Duration
+}
+
+func (*AdvanceOverLimitError) advanceError() {}
+func (e *AdvanceOverLimitError) Error() string { return e.Msg().String() }
+func (e *AdvanceOverLimitError) Msg() dberr.Msg {
+	return dberr.Sprintf("the virtual clock cannot advance by %s; the total advance would pass the limit of %s, and the clock has advanced by %s", dberr.DurationMsg(e.Delta), dberr.DurationMsg(e.Limit), dberr.DurationMsg(e.Total))
+}
+
+// AdvancePastMaxTimeError reports that the resulting time would exceed MaxTime.
+type AdvancePastMaxTimeError struct {
+	Delta   time.Duration
+	MaxTime time.Time
+}
+
+func (*AdvancePastMaxTimeError) advanceError() {}
+func (e *AdvancePastMaxTimeError) Error() string { return e.Msg().String() }
+func (e *AdvancePastMaxTimeError) Msg() dberr.Msg {
+	return dberr.Sprintf("the virtual clock cannot advance by %s; the time after the advance would pass %s, the last time of a timestamp", dberr.DurationMsg(e.Delta), dberr.RFC3339NanoMsg(e.MaxTime))
+}
+
 // Advance moves the clock forward by d, fires each timer whose deadline it
 // passed, and returns the time after the move. A frozen clock stays frozen.
 // It fails, and does not move the clock, when d is not positive, when the
@@ -127,15 +171,15 @@ var maxTime = time.Date(9999, time.December, 31, 23, 59, 59, 999_999_999, time.U
 // move would be after the last time of a timestamp.
 func (v *Virtual) Advance(d time.Duration) (Reading, error) {
 	if d <= 0 {
-		return Reading{}, fmt.Errorf("the virtual clock moves only forward, and cannot advance by %s", d)
+		return Reading{}, &AdvanceNonPositiveError{Delta: d}
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if d > maxAdvance-v.advance {
-		return Reading{}, fmt.Errorf("the virtual clock cannot advance by %s; the total advance would pass the limit of %s, and the clock has advanced by %s", d, maxAdvance, v.advance)
+		return Reading{}, &AdvanceOverLimitError{Delta: d, Limit: maxAdvance, Total: v.advance}
 	}
 	if v.now().Add(d).After(maxTime) {
-		return Reading{}, fmt.Errorf("the virtual clock cannot advance by %s; the time after the advance would pass %s, the last time of a timestamp", d, maxTime.Format(time.RFC3339Nano))
+		return Reading{}, &AdvancePastMaxTimeError{Delta: d, MaxTime: maxTime}
 	}
 	v.advance += d
 	if v.run != following {

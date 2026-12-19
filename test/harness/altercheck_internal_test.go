@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -682,7 +683,15 @@ func TestAlterPlanCoversDataShardPartAndBitmapIndexStraddles(t *testing.T) {
 // before it, as ADD COLUMN gives it.
 func withOrigin(t *testing.T, c catalog.Column, v types.Value) catalog.Column {
 	t.Helper()
-	b, err := access.OriginDefault(catalog.ObjectStream, "public.alt_ev_s", c, v)
+	nsID, err := types.ParseName("schema", "public")
+	if err != nil {
+		t.Fatal(err)
+	}
+	objID, err := types.ParseName("object", "alt_ev_s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := access.OriginDefaultIdent(catalog.KindStream, "public.alt_ev_s", dberr.Qualified(dberr.IdentOf(nsID), dberr.IdentOf(objID)), c, v)
 	if err != nil {
 		t.Fatal(err)
 	}

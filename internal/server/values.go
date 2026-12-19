@@ -2,7 +2,6 @@ package server
 
 import (
 	"errors"
-	"fmt"
 	"maps"
 	"slices"
 
@@ -27,13 +26,14 @@ import (
 // bind, and the column that the parameter takes the place of gives the
 // rest. The checks that need the type, such as the digits of a DECIMAL and a
 // NULL in a field of a Struct, run when the statement writes the value.
-func params(vs map[string]*osmiav1.Value, where string) (queryprocessor.ParamMap, error) {
+func params(vs map[string]*osmiav1.Value, where dberr.Msg) (queryprocessor.ParamMap, error) {
 	if len(vs) == 0 {
 		return nil, nil
 	}
 	out := make(queryprocessor.ParamMap, len(vs))
 	for _, name := range slices.Sorted(maps.Keys(vs)) {
-		if err := types.CheckName("parameter", name); err != nil {
+		paramName, err := types.ParseName("parameter", name)
+		if err != nil {
 			return nil, err
 		}
 		v := vs[name]
@@ -43,8 +43,7 @@ func params(vs map[string]*osmiav1.Value, where string) (queryprocessor.ParamMap
 		}
 		x, err := wirevalue.DecodeUntyped(v)
 		if e, ok := errors.AsType[*dberr.Error](err); ok {
-			//msgcheck:allow the name of a parameter follows the rule of the names of objects, which the loop checked, and where names the statement by its position
-			return nil, e.Within(fmt.Sprintf("the parameter %s of %s", name, where))
+			return nil, e.WithinMsg(dberr.Sprintf("the parameter %s of %s", dberr.IdentOf(paramName), where))
 		}
 		if err != nil {
 			return nil, err

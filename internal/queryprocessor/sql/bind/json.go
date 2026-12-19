@@ -138,7 +138,7 @@ func noJSON(t types.Type) string {
 // evaluation, so that an expression that is not evaluated does not fail.
 func pathOf(c *call, i int) func(types.Value) (jsonvalue.Path, error) {
 	e := c.written[i]
-	of := fmt.Sprintf("the path of the function %s at the offset %d", c.name, e.Pos())
+	of := dberr.Sprintf("the path of the function %s at the offset %d", dberr.IdentOf(c.fn), e.Pos())
 	read := func(v types.Value) (jsonvalue.Path, error) {
 		p, perr := jsonvalue.ParsePath(v.AsString())
 		if perr != nil {
@@ -231,7 +231,7 @@ func (scalars) JsonSet(functions.Signature) scalarKernel {
 			}
 			out, perr := jsonvalue.Set(vs[0].AsJSON(), p, text)
 			if perr != nil {
-				return types.Value{}, perr.DBError(fmt.Sprintf("the function json_set at the offset %d cannot set the value: the path", at))
+				return types.Value{}, perr.DBError(dberr.Sprintf("the function json_set at the offset %d cannot set the value: the path", at))
 			}
 			if err := checkComputed(account.BytesMemorySize(len(out.Text())), dberr.Sprintf("the function json_set"), at); err != nil {
 				return types.Value{}, err
@@ -256,7 +256,7 @@ func (scalars) JsonRemove(functions.Signature) scalarKernel {
 			}
 			out, perr := jsonvalue.Remove(vs[0].AsJSON(), p)
 			if perr != nil {
-				return types.Value{}, perr.DBError(fmt.Sprintf("the function json_remove at the offset %d cannot remove the value: the path", at))
+				return types.Value{}, perr.DBError(dberr.Sprintf("the function json_remove at the offset %d cannot remove the value: the path", at))
 			}
 			return types.JSONValue(out), nil
 		})
@@ -292,7 +292,7 @@ func (bd *builder) done() (types.Value, error) {
 	}
 	doc, perr := jsonvalue.Parse(string(bd.buf))
 	if perr != nil {
-		return types.Value{}, perr.DBError(fmt.Sprintf("the result of the function %s at the offset %d", bd.name, bd.at))
+		return types.Value{}, perr.DBError(dberr.Sprintf("the result of the function %s at the offset %d", bd.name, bd.at))
 	}
 	return types.JSONValue(doc), nil
 }

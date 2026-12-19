@@ -25,7 +25,7 @@ func testSchedule(t *testing.T, id uint64, expr string, maxSize uint64) Consumer
 		t.Fatal(err)
 	}
 	return Consumer{
-		ID: ids.ObjectID(id), Stream: logentry.StreamID(id), Start: ConsumerStartLatest, IsQueue: true, Name: "public.tick",
+		ID: ids.ObjectID(id), Stream: logentry.StreamID(id), Start: ConsumerStartLatest, IsQueue: true, Name: testQualifiedIdent("public", "tick"),
 		Limits:      commitrequest.StreamLimits{MaxSize: opt.Some[uint64](maxSize), IsQueue: true, IsSchedule: true},
 		MaxInflight: 4, AckWaitMicros: ids.DurationMicros(time.Hour.Microseconds()), MaxDeliver: 5, MaxDefer: 3, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 8_000_000,
 		Firing: ScheduleFiring{Cron: rule, AnchorMicros: ids.EpochMicros(scheduleStart.UnixMicro())},

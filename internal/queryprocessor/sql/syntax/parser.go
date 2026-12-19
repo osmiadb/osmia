@@ -41,8 +41,6 @@
 package syntax
 
 import (
-	"fmt"
-	"strconv"
 	"unicode/utf8"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -81,6 +79,9 @@ type Parsed struct {
 	// the order of their first occurrences in the text. A statement that the
 	// parser does not parse further has the names of its parameters too.
 	ParamNames []string
+	// ParamTokens holds the first parsed *Param of each entry in ParamNames,
+	// in the same order.
+	ParamTokens []*Param
 	// Canonical is the canonical token stream of the query of a SELECT, or
 	// of the SELECT of an EXPLAIN, that ParseCanonical gives, and nil for
 	// another statement and from Parse. canonical.go says what it holds.
@@ -93,11 +94,11 @@ type Error struct {
 	// offset is the byte offset of the error in the statement, or -1 when
 	// the error has no position.
 	offset  int
-	message string
+	message dberr.Msg
 }
 
 // Error returns the message.
-func (e *Error) Error() string { return e.message }
+func (e *Error) Error() string { return e.message.String() }
 
 // Reason returns the error of the list: SQL_SYNTAX, INVALID_REQUEST, or
 // INVALID_VALUE.
@@ -112,11 +113,9 @@ func (e *Error) Offset() (int, bool) { return e.offset, e.offset >= 0 }
 // error with a position has the field sqlOffset.
 func (e *Error) DBError(fields ...dberr.FieldValue) *dberr.Error {
 	if e.offset >= 0 {
-		//msgcheck:allow the value is the decimal digits of an offset in the statement
-		fields = append(fields, dberr.Field(reasons.MetadataSqlOffset, strconv.Itoa(e.offset)))
+		fields = append(fields, dberr.FieldInt(reasons.MetadataSqlOffset, int64(e.offset)))
 	}
-	//msgcheck:allow the parser builds the message from constants, kinds of tokens, limits, and sizes, and never from the text of the statement
-	return dberr.New(e.reason, e.message, fields...)
+	return dberr.NewMsg(e.reason, e.message, fields...)
 }
 
 // Parse parses one statement. The statement can end with ';'. The error is
@@ -135,7 +134,7 @@ func parse(sql string, canonical bool) (parsed *Parsed, err *Error) {
 		return nil, &Error{
 			reason:  reasons.InvalidValue,
 			offset:  -1,
-			message: fmt.Sprintf("the statement is %d bytes, which exceeds the limit of %d bytes", len(sql), MaxStatementBytes),
+			message: dberr.Sprintf("the statement is %d bytes, which exceeds the limit of %d bytes", len(sql), MaxStatementBytes),
 		}
 	}
 	p := &parser{lex: lexer{src: sql}, record: canonical}
@@ -147,13 +146,13 @@ func parse(sql string, canonical bool) (parsed *Parsed, err *Error) {
 		if p.peek().kind == tSemicolon {
 			p.advance()
 			if p.peek().kind != tEOF {
-				panic(&Error{reason: reasons.InvalidRequest, offset: p.peek().pos, message: "the text has more than one statement; send each statement in its own step"})
+				panic(&Error{reason: reasons.InvalidRequest, offset: p.peek().pos, message: dberr.Sprintf("the text has more than one statement; send each statement in its own step")})
 			}
 		}
 		if p.peek().kind != tEOF {
 			p.unexpected("the end of the statement")
 		}
-		parsed = &Parsed{Text: sql, Statement: s, Params: p.params, ParamNames: p.paramNames}
+		parsed = &Parsed{Text: sql, Statement: s, Params: p.params, ParamNames: p.paramNames, ParamTokens: p.paramTokens}
 		if canonical {
 			parsed.Canonical = p.canonical(s)
 		}
@@ -191,7 +190,7 @@ func ParseType(text string) (typ *Type, err *Error) {
 		return nil, &Error{
 			reason:  reasons.InvalidValue,
 			offset:  -1,
-			message: fmt.Sprintf("the type is %d bytes, which exceeds the limit of %d bytes", len(text), MaxStatementBytes),
+			message: dberr.Sprintf("the type is %d bytes, which exceeds the limit of %d bytes", len(text), MaxStatementBytes),
 		}
 	}
 	p := &parser{lex: lexer{src: text}}
@@ -218,7 +217,7 @@ func ParseExpression(text string) (expr Expr, err *Error) {
 		return nil, &Error{
 			reason:  reasons.InvalidValue,
 			offset:  -1,
-			message: fmt.Sprintf("the expression is %d bytes, which exceeds the limit of %d bytes", len(text), MaxStatementBytes),
+			message: dberr.Sprintf("the expression is %d bytes, which exceeds the limit of %d bytes", len(text), MaxStatementBytes),
 		}
 	}
 	p := &parser{lex: lexer{src: text}}
@@ -253,7 +252,12 @@ func invalidUTF8(s string) (int, bool) {
 }
 
 // fail stops the parse with a syntax error at the offset at.
-func fail(at int, msg string) {
+func fail(at int, msg dberr.ConstMsg) {
+	failMsg(at, dberr.Const(msg))
+}
+
+// failMsg stops the parse with a syntax error message at the offset at.
+func failMsg(at int, msg dberr.Msg) {
 	panic(&Error{reason: reasons.SqlSyntax, offset: at, message: msg})
 }
 
@@ -266,7 +270,8 @@ type parser struct {
 	// the name of each parameter once, in the order of their first
 	// occurrences.
 	params     int
-	paramNames []string
+	paramNames  []string
+	paramTokens []*Param
 	paramSeen  map[string]struct{}
 	// depth is the level of nesting at the current place, without the items
 	// of the FROM of the queries around it.
@@ -338,15 +343,19 @@ func (p *parser) exprText() (Expr, string) {
 
 // unexpected stops the parse at the next token. want says what the grammar
 // expects at that place.
-func (p *parser) unexpected(want string) {
+func (p *parser) unexpected(want dberr.ConstMsg) {
+	p.unexpectedMsg(dberr.Const(want))
+}
+
+func (p *parser) unexpectedMsg(want dberr.Msg) {
 	t := p.peek()
-	fail(t.pos, fmt.Sprintf("expected %s, found %s", want, t.kind))
+	failMsg(t.pos, dberr.Sprintf("expected %s, found %s", want, t.kind.msg()))
 }
 
 // expect consumes a token of the kind k, or stops the parse.
 func (p *parser) expect(k tokenKind) token {
 	if p.peek().kind != k {
-		p.unexpected(k.String())
+		p.unexpectedMsg(k.msg())
 	}
 	return p.advance()
 }
@@ -381,9 +390,9 @@ func (p *parser) acceptKeyword(w string) bool {
 
 // expectKeyword consumes the keyword w and returns its offset, or stops the
 // parse.
-func (p *parser) expectKeyword(w string) int {
+func (p *parser) expectKeyword(w dberr.ConstMsg) int {
 	t := p.peek()
-	if !isWord(t, w) {
+	if !isWord(t, string(w)) {
 		p.unexpected(w)
 	}
 	if t.kind == tIdent {
@@ -407,7 +416,7 @@ func (p *parser) nests(levels int) {
 		panic(&Error{
 			reason:  reasons.InvalidValue,
 			offset:  -1,
-			message: fmt.Sprintf("the statement nests more than the limit of %d levels", MaxDepth),
+			message: dberr.Sprintf("the statement nests more than the limit of %d levels", MaxDepth),
 		})
 	}
 }
@@ -417,7 +426,7 @@ func (p *parser) leave() { p.depth-- }
 
 // ident consumes a name: an unquoted identifier that is not a reserved word,
 // or a quoted name.
-func (p *parser) ident(want string) *Ident {
+func (p *parser) ident(want dberr.ConstMsg) *Ident {
 	t := p.peek()
 	if !isName(t) {
 		p.unexpected(want)
@@ -427,7 +436,7 @@ func (p *parser) ident(want string) *Ident {
 }
 
 // identList consumes '(' <name>, ... ')'.
-func (p *parser) identList(want string) []*Ident {
+func (p *parser) identList(want dberr.ConstMsg) []*Ident {
 	p.expect(tLParen)
 	var list []*Ident
 	for {
@@ -442,7 +451,7 @@ func (p *parser) identList(want string) []*Ident {
 }
 
 // objectName consumes the name of an object, with an optional namespace.
-func (p *parser) objectName(want string) *ObjectName {
+func (p *parser) objectName(want dberr.ConstMsg) *ObjectName {
 	first := p.ident(want)
 	if p.peek().kind != tDot {
 		return &ObjectName{Name: first}
@@ -577,7 +586,7 @@ func (p *parser) statement() Statement {
 		// The first keyword alone names a statement, but the keyword after
 		// it does not.
 		t = p.peekAt(1)
-		fail(t.pos, fmt.Sprintf("expected the kind of the statement, found %s", t.kind))
+		failMsg(t.pos, dberr.Sprintf("expected the kind of the statement, found %s", t.kind.msg()))
 	}
 	p.unexpected("a statement")
 	return nil
@@ -620,13 +629,15 @@ func equalFold(s, w string) bool {
 // param returns the occurrence of the parameter of the token t, and records
 // it.
 func (p *parser) param(t token) *Param {
+	p.params++
+	node := &Param{At: t.pos, Index: p.params - 1, Name: t.text}
 	if _, ok := p.paramSeen[t.text]; !ok {
 		if p.paramSeen == nil {
 			p.paramSeen = map[string]struct{}{}
 		}
 		p.paramSeen[t.text] = struct{}{}
 		p.paramNames = append(p.paramNames, t.text)
+		p.paramTokens = append(p.paramTokens, node)
 	}
-	p.params++
-	return &Param{At: t.pos, Index: p.params - 1, Name: t.text}
+	return node
 }

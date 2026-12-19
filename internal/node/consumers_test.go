@@ -529,7 +529,7 @@ func TestAScheduleDeliversItsTicksWhilePausedAndItsDropDeletesThem(t *testing.T)
 		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
 		id := createSchedule(t, n, "billing", pausedScheduleDef())
 		c, ok := consumerSetOf(t, n.global).Consumer(id)
-		if !ok || !c.IsQueue || !c.Limits.IsSchedule || c.Paused || c.Name != "public.billing" {
+		if !ok || !c.IsQueue || !c.Limits.IsSchedule || c.Paused || c.Name.String() != "public.billing" {
 			t.Fatalf("the Global Shard has the Schedule as %+v, %v, want a Queue of ticks that is not paused", c, ok)
 		}
 		for _, sh := range n.dataShards {

@@ -13,6 +13,12 @@
 // entry of a SEEK and in a step of a backfill (MaxSeekEvents,
 // MaxBackfilledEvents), so that the SEEKs and the new Consumers of its
 // tests, which have tens of events, take several entries.
+//
+// # Names for errors and logs
+//
+// PendingCategory implements dberr.Named. It is a uint8 enum whose IdentName
+// returns only the four constant metadata values ("pending", "dlq",
+// "scheduled", "outbox") or "".
 package commitrequest
 
 import (
@@ -20,6 +26,7 @@ import (
 	"encoding/binary"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
@@ -209,9 +216,9 @@ type StreamOp interface {
 // Schedule.IgnoreConflict.
 type StreamEmit struct {
 	Stream logentry.StreamID
-	// Name is the name of the Stream or the Queue with its namespace, which
-	// an error of the event names.
-	Name string
+	// Name is the validated name of the Stream or the Queue with its
+	// namespace, which an error of the event names.
+	Name dberr.Ident
 	// Limits are the limits of the Stream, from the catalog that built the
 	// request. Each StreamEmit of one Stream in a request has the same.
 	Limits StreamLimits

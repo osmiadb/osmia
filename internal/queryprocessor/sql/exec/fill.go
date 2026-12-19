@@ -94,27 +94,25 @@ func (r *run) fillBuckets(f *bind.Fill, env *bind.Env, left []types.Value) (*buc
 
 // fillValue returns the value of x, an expression of FILL that what names,
 // and fails with INVALID_VALUE when it is NULL.
-func fillValue(x bind.EvalExpr, env *bind.Env, left []types.Value, what string, at int) (types.Value, error) {
+func fillValue(x bind.EvalExpr, env *bind.Env, left []types.Value, what dberr.ConstMsg, at int) (types.Value, error) {
 	v, err := x.Eval(left, env)
 	if err != nil {
 		return types.Value{}, err
 	}
 	if v.IsNull() {
-		//msgcheck:allow what is a constant of the callers, and the offset is a number
-		return types.Value{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("%s of FILL at the offset %d is NULL", what, at))
+		return types.Value{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("%s of FILL at the offset %d is NULL", dberr.Const(what), at))
 	}
 	return v, nil
 }
 
 // fillWithin returns err, an error of package timeval, with the part what
 // of FILL at the offset at first in its message.
-func fillWithin(err error, what string, at int) error {
+func fillWithin(err error, what dberr.ConstMsg, at int) error {
 	e, ok := errors.AsType[*dberr.Error](err)
 	if !ok {
 		return err
 	}
-	//msgcheck:allow what is a constant of the callers, and the offset is a number
-	return e.Within(fmt.Sprintf("%s of FILL at the offset %d", what, at))
+	return e.WithinMsg(dberr.Sprintf("%s of FILL at the offset %d", dberr.Const(what), at))
 }
 
 // next returns the start of the bucket after the bucket that starts at

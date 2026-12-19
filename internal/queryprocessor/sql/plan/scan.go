@@ -3,6 +3,7 @@ package plan
 import (
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
@@ -169,7 +170,8 @@ type ScanRead struct {
 	Table bind.Table
 	Key   catalog.Key
 	// Path overrides Table.As when non-empty (used for cross-link hop reads).
-	Path string
+	Path      string
+	PathIdent dberr.Ident
 	// RangeCols is the number of leading key columns narrowed by WHERE (0 for
 	// ORDER BY-only or unnarrowed scans, -1 for all columns of Key).
 	RangeCols int
@@ -180,12 +182,13 @@ type ScanRead struct {
 
 // ReadName returns the catalog.ReadName of r, as EXPLAIN and TX_CONFLICT show it.
 func (r *ScanRead) ReadName() catalog.ReadName {
-	path := r.Path
+	path, pathIdent := r.Path, r.PathIdent
 	if path == "" {
-		path = r.Table.As
+		path, pathIdent = r.Table.As, r.Table.AsIdent
 	}
-	n := catalog.ReadName{ObjectType: catalog.ObjectTable, Schema: r.Table.Schema, Object: r.Table.Object, Path: path}
+	n := catalog.ReadName{ObjectType: catalog.ObjectTable, FullIdent: r.Table.NameIdent, Schema: r.Table.Schema, Object: r.Table.Object, Path: path, PathIdent: pathIdent}
 	n.KeyType, n.KeyName, n.RangeColumns = catalog.KeyName(r.Table.Def, r.Key, r.RangeCols)
+	n.KeyNameIdent, n.RangeColumnIdents = catalog.KeyNameIdent(r.Table.Def, r.Key, r.RangeCols)
 	return n
 }
 
@@ -479,8 +482,9 @@ func (s *Scan) sortRead(i int) int {
 // ReadName returns the name of the read of a non-bitmap scan s, as EXPLAIN
 // shows it. A scan is the source of its reads.
 func (s *Scan) ReadName() catalog.ReadName {
-	n := catalog.ReadName{ObjectType: catalog.ObjectTable, Schema: s.Table.Schema, Object: s.Table.Object, Path: s.Table.As}
+	n := catalog.ReadName{ObjectType: catalog.ObjectTable, FullIdent: s.Table.NameIdent, Schema: s.Table.Schema, Object: s.Table.Object, Path: s.Table.As, PathIdent: s.Table.AsIdent}
 	n.KeyType, n.KeyName, n.RangeColumns = catalog.KeyName(s.Table.Def, s.Range.Key, len(s.Range.Columns))
+	n.KeyNameIdent, n.RangeColumnIdents = catalog.KeyNameIdent(s.Table.Def, s.Range.Key, len(s.Range.Columns))
 	return n
 }
 

@@ -3,7 +3,6 @@ package access
 import (
 	"bytes"
 	"fmt"
-	"strconv"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -37,7 +36,7 @@ import (
 // entrySet is the entries of one unique constraint of a table.
 type entrySet struct {
 	// what names the constraint in the errors, such as "the constraint _email_key".
-	what string
+	what dberr.Msg
 	// key returns the key of the entry with the values values of the
 	// columns, of a row of the tenant part kt whose primary key has the
 	// values pk.
@@ -69,7 +68,7 @@ type writtenEntry struct {
 // def.
 func uniqueEntries(def *catalog.Table, u catalog.Unique) (entrySet, error) {
 	s := entrySet{
-		what: "the constraint " + u.Name,
+		what: dberr.Sprintf("the constraint %s", dberr.IdentOf(u)),
 		key: func(kt keyspace.Tenant, values []tablekey.EntryValue, pk []tablekey.Value) ([]byte, error) {
 			return tablekey.UniqueEntryKey(def.ID, u.ID, kt, values, pk)
 		},
@@ -106,7 +105,7 @@ type entryRow struct {
 // entryRowOf returns the row of t with the values values as its entries
 // hold it.
 func entryRowOf(t Table, values []types.Value) (entryRow, error) {
-	id, err := rowTenant(t.Def, t.Name, values)
+	id, err := rowTenant(t.Def, t.NameIdent, values)
 	if err != nil {
 		return entryRow{}, err
 	}
@@ -300,12 +299,11 @@ func (h heldScope) release() {
 // checkSize fails with INVALID_VALUE when the key of the entry e of s, an
 // entry of a row of t, is larger than KeyMaxBytes. which says which row it
 // is, for the error.
-func (s entrySet) checkSize(t Table, e writtenEntry, which string) error {
+func (s entrySet) checkSize(t Table, e writtenEntry, which dberr.Msg) error {
 	if len(e.key) <= KeyMaxBytes {
 		return nil
 	}
-	//msgcheck:allow the message holds the names of an index or a constraint and of a table, and sizes, which the rule allows; which is built from constants and numbers
-	return dberr.New(reasons.InvalidValue, fmt.Sprintf("%s of the table %s has an entry of %d bytes for %s, more than the limit of %d bytes of a key", s.what, t.Name, len(e.key), which, KeyMaxBytes))
+	return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("%s of the table %s has an entry of %d bytes for %s, more than the limit of %d bytes of a key", s.what, t.NameIdent, len(e.key), which, KeyMaxBytes))
 }
 
 // verifyEntries checks the entries written, with the sets that they are of,
@@ -351,4 +349,6 @@ func (t Table) UniqueKeys(values []types.Value) ([][]byte, error) {
 
 // RowName returns the name of the row n of of, counted from 0, for the
 // errors, such as "the row 2 of VALUES".
-func RowName(n int, of string) string { return "the row " + strconv.Itoa(n+1) + " of " + of }
+func RowName(n int, of dberr.ConstMsg) dberr.Msg {
+	return dberr.Sprintf("the row %d of %s", n+1, dberr.Const(of))
+}

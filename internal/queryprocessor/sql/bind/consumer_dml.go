@@ -22,8 +22,10 @@ type EventTarget struct {
 	// Stream: the Stream of a Consumer, and the target itself otherwise.
 	ID, Stream catalog.ObjectID
 	// Schema and Object are the name of the target with its namespace, and
-	// Name the two joined by a dot.
+	// Name the two joined by a dot. NameIdent carries the validated
+	// qualified name for errors and logs.
 	Schema, Object, Name string
+	NameIdent            dberr.Ident
 }
 
 // Settle is an ACK, a NAK, a DEFER, or a TERM, which settles at the commit
@@ -97,9 +99,10 @@ func (b binder) eventTarget(name *syntax.ObjectName, stmt dberr.Msg, notFoundTyp
 	if err != nil {
 		return EventTarget{}, at(err, name.Pos())
 	}
-	out := EventTarget{Kind: target.Kind, ID: target.ID, Stream: target.ID, Schema: nsName, Object: name.Name.Name, Name: nsName + "." + name.Name.Name}
+	nameID := dberr.Qualified(nameIdent("schema", nsName), dberr.IdentOf(name.Name))
+	out := EventTarget{Kind: target.Kind, ID: target.ID, Stream: target.ID, Schema: nsName, Object: name.Name.Name, Name: nsName + "." + name.Name.Name, NameIdent: nameID}
 	if !found || !slices.Contains(kinds, target.Kind) {
-		return EventTarget{}, at(notFound(notFoundType, out.Name), name.Pos())
+		return EventTarget{}, at(notFoundIdent(notFoundType, nameID), name.Pos())
 	}
 	d, found, err := c.Descriptor(target.ID)
 	if err != nil {
@@ -348,7 +351,7 @@ func (b binder) bindInsertDeadLetters(s *syntax.Insert) (Statement, error) {
 		return nil, err
 	}
 	if src.Kind == catalog.KindSchedule {
-		return nil, at(notFound(catalog.ObjectConsumer, src.Name), s.DeadLetters.Pos())
+		return nil, at(catalog.NotFound(catalog.ObjectConsumer, src.NameIdent), s.DeadLetters.Pos())
 	}
 	t := deadLetterRow(src)
 	checks, err := b.rowChecks(t)
@@ -442,9 +445,10 @@ type SeekConsumer struct {
 	Nested
 	Consumer *catalog.Consumer
 	// Schema and Object are the name of the Consumer with its namespace.
-	Schema string
-	Object string
-	To     syntax.SeekTo
+	Schema    string
+	Object    string
+	NameIdent dberr.Ident
+	To        syntax.SeekTo
 	// Value is the expression of TIMESTAMP, of the type TIMESTAMP, or of
 	// SEQ, of the type UINT64 or INT64, and nil for EARLIEST and LATEST.
 	Value *Expr
@@ -468,7 +472,7 @@ func (b binder) bindSeek(s *syntax.SeekConsumer) (Statement, error) {
 	if _, ok := d.(*catalog.Stream); !found || !ok {
 		return nil, fmt.Errorf("the consumer %d names the stream %d, which has no definition of a stream", def.ID, def.Stream)
 	}
-	out := &SeekConsumer{Consumer: def, Schema: schema, Object: s.Consumer.Name.Name, To: s.To}
+	out := &SeekConsumer{Consumer: def, Schema: schema, Object: s.Consumer.Name.Name, NameIdent: dberr.Qualified(nameIdent("schema", schema), dberr.IdentOf(s.Consumer.Name)), To: s.To}
 	if s.Value == nil {
 		return out, nil
 	}

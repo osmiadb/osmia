@@ -3,8 +3,10 @@ package catalog
 import (
 	"errors"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // errStopScan terminates a catalog Scan early once the sought fact is found.
@@ -119,26 +121,34 @@ func (s Scan) TenantTypeIDs() ([]ObjectID, error) {
 // TenantTypeNames returns the name of each tenant type of the state with its
 // namespace, such as "public.org_id", by the object ID of the tenant type.
 // It reads every definition, and the names of every namespace.
-func (s Scan) TenantTypeNames() (map[ObjectID]string, error) {
+func (s Scan) TenantTypeNames() (map[ObjectID]dberr.Ident, error) {
 	ids, err := s.TenantTypeIDs()
 	if err != nil {
 		return nil, err
 	}
-	types := make(map[ObjectID]bool, len(ids))
+	typesMap := make(map[ObjectID]bool, len(ids))
 	for _, id := range ids {
-		types[id] = true
+		typesMap[id] = true
 	}
-	names := make(map[ObjectID]string, len(types))
-	if len(types) == 0 {
+	names := make(map[ObjectID]dberr.Ident, len(typesMap))
+	if len(typesMap) == 0 {
 		return names, nil
 	}
 	err = s.Names(NoNamespace, func(ns string, target NameTarget) error {
 		if target.Kind != KindNamespace {
 			return nil
 		}
+		nsName, err := types.ParseName("schema", ns)
+		if err != nil {
+			return err
+		}
 		return s.Names(target.ID, func(name string, t NameTarget) error {
-			if t.Kind == KindType && types[t.ID] {
-				names[t.ID] = ns + "." + name
+			if t.Kind == KindType && typesMap[t.ID] {
+				typeName, err := types.ParseName("type", name)
+				if err != nil {
+					return err
+				}
+				names[t.ID] = dberr.Qualified(dberr.IdentOf(nsName), dberr.IdentOf(typeName))
 			}
 			return nil
 		})

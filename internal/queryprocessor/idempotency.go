@@ -82,17 +82,6 @@ const (
 	recordFencedBit byte = 0x80
 )
 
-// recordRPC returns the name of the RPC of the record kind kind.
-func recordRPC(kind byte) string {
-	switch kind {
-	case recordOfTransaction:
-		return "Transaction"
-	case recordOfExecuteCatalogTx:
-		return "ExecuteCatalogTx"
-	}
-	return "ExecuteTx"
-}
-
 // recordHeader is the size of a record without recordFencedBit before its
 // response, and recordFenceBytes the size of the digest of the fence_token
 // of a record with it.
@@ -262,12 +251,22 @@ func (p *Processor) lookup(tx *txn.Tx, k *keyOfBatch) (bool, error) {
 // keyReused returns the IDEMPOTENCY_KEY_REUSED error of a request of the
 // record kind kind whose key has the valid record r of another request.
 func keyReused(r record, kind byte) error {
-	of := "a request of " + recordRPC(r.kind)
+	of := dberr.Sprintf("a request of %s", recordRPCMsg(r.kind))
 	if r.kind == kind {
-		of += " with other content"
+		of = dberr.Sprintf("a request of %s with other content", recordRPCMsg(r.kind))
 	}
-	//msgcheck:allow of names one of three RPCs with a constant text, and the time is the expiry of the record
-	return dberr.New(reasons.IdempotencyKeyReused, fmt.Sprintf("the idempotency key has the record of %s, which is valid until %s; a different request needs a new key", of, r.expires.UTC().Format(time.RFC3339Nano)))
+	return dberr.NewMsg(reasons.IdempotencyKeyReused, dberr.Sprintf("the idempotency key has the record of %s, which is valid until %s; a different request needs a new key", of, dberr.RFC3339NanoMsg(r.expires)))
+}
+
+func recordRPCMsg(kind byte) dberr.Msg {
+	switch kind {
+	case recordOfTransaction:
+		return dberr.Sprintf("Transaction")
+	case recordOfExecuteCatalogTx:
+		return dberr.Sprintf("ExecuteCatalogTx")
+	default:
+		return dberr.Sprintf("ExecuteTx")
+	}
 }
 
 // keysInProgress holds the keys of the records of the transactions with an

@@ -28,7 +28,7 @@ import (
 // calls.
 func (r *writeRun) triggerSchedule(p *plan.TriggerSchedule, env *bind.Env) (Result, error) {
 	s := p.Schedule
-	r.tx.UseSchedule(s.ID, s.Schema, s.Object)
+	r.tx.UseSchedule(s.ID, s.Schema, s.Object, s.NameIdent)
 	e := logentry.StreamEvent{EventID: r.lead.NewV7(), HasTick: true, Trigger: logentry.TickManual}
 	atExpr, hasAt := p.At.Get()
 	atCommit := !hasAt
@@ -56,7 +56,7 @@ func (r *writeRun) triggerSchedule(p *plan.TriggerSchedule, env *bind.Env) (Resu
 	if !atCommit {
 		e.ScheduledAt = scheduledAt.AsTimestamp().Micros()
 	}
-	if _, err := r.tx.Trigger(s.ID, s.Name, e, atCommit, access.EventWriteSize(e)); err != nil {
+	if _, err := r.tx.Trigger(s.ID, s.Name, s.NameIdent, e, atCommit, access.EventWriteSize(e)); err != nil {
 		return Result{}, err
 	}
 	access.WroteStream(r.tx, s.StreamRef)

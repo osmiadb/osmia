@@ -144,6 +144,7 @@ func (b binder) fromItem(ref syntax.TableRef, sc *scope) (Source, error) {
 	}
 	if name.Alias != nil {
 		t.As = name.Alias.Name
+		t.AsIdent = dberr.IdentOf(name.Alias)
 	}
 	return &t, nil
 }

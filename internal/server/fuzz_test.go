@@ -298,10 +298,10 @@ func FuzzDecodeParams(f *testing.F) {
 		var tx osmiav1.ExecuteTxRequest
 		if proto.Unmarshal(data, &tx) == nil {
 			for _, st := range tx.GetSteps() {
-				_, err := params(st.GetParams(), "the statement 1")
+				_, err := params(st.GetParams(), dberr.Sprintf("the statement 1"))
 				checkParamsErr(t, "params(ExecuteTxRequest)", st.GetParams(), err)
 				if hasSentinelKey(st.GetParams()) {
-					_, err := params(cleanNames(st.GetParams()), "the statement 1")
+					_, err := params(cleanNames(st.GetParams()), dberr.Sprintf("the statement 1"))
 					checkDecodedValueErr(t, "params(ExecuteTxRequest clean names)", err)
 				}
 			}
@@ -310,14 +310,14 @@ func FuzzDecodeParams(f *testing.F) {
 		var arr osmiav1.ArrayValue
 		if proto.Unmarshal(data, &arr) == nil {
 			vs := arr.GetValues()
-			_, err := params(paramsOf(vs...), "the statement 1")
+			_, err := params(paramsOf(vs...), dberr.Sprintf("the statement 1"))
 			checkDecodedValueErr(t, "params(ArrayValue)", err)
 
 			tainted := make([]*osmiav1.Value, len(vs))
 			for i, v := range vs {
 				tainted[i] = cloneWithSentinel(v, 0)
 			}
-			_, err = params(paramsOf(tainted...), "the statement 1")
+			_, err = params(paramsOf(tainted...), dberr.Sprintf("the statement 1"))
 			checkDecodedValueErr(t, "params(ArrayValue tainted)", err)
 		}
 
@@ -332,7 +332,7 @@ func FuzzDecodeParams(f *testing.F) {
 			mapPV(pv(rawBytes), pv(int64(1)), pv(rawBytes), pv(int64(2))),
 			mapPV(pv(raw), pv(int64(1)), pv(int64(1)), pv(int64(2))),
 		} {
-			_, err := params(paramsOf(v), "the statement 1")
+			_, err := params(paramsOf(v), dberr.Sprintf("the statement 1"))
 			checkDecodedValueErr(t, "params(sentinel leaf)", err)
 		}
 	})
@@ -367,7 +367,7 @@ func TestParamsLeakAllowsTheSentinelInAName(t *testing.T) {
 		{"00" + fuzzSentinel: pv(int64(1))},
 		{fuzzSentinel: decimalPV("not a decimal")},
 	} {
-		_, err := params(ps, "the statement 1")
+		_, err := params(ps, dberr.Sprintf("the statement 1"))
 		if err == nil || !strings.Contains(err.Error(), fuzzSentinel) {
 			t.Fatalf("params(%v) returned %v, want an error that holds the name", slices.Collect(maps.Keys(ps)), err)
 		}
@@ -398,6 +398,6 @@ func TestParamsLeakAllowsTheSentinelInAName(t *testing.T) {
 	if paramsLeak(t, clean, leaked) == "" {
 		t.Errorf("paramsLeak reported no leak of %q for the values of a under a clean name", leaked.Error())
 	}
-	_, err := params(clean, "the statement 1")
+	_, err := params(clean, dberr.Sprintf("the statement 1"))
 	checkDecodedValueErr(t, "params(clean names)", err)
 }

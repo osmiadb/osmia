@@ -3,7 +3,6 @@ package types
 import (
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -36,8 +35,7 @@ func (t Type) AddStructField(path []string, typ Type, last FieldID) (Type, Field
 		return Type{}, 0, fmt.Errorf("add a field to the type %s: the path of the field is empty", t)
 	}
 	if !typ.Nullable() {
-		//msgcheck:allow the message holds a path of names of fields and a type, which the rule allows
-		return Type{}, 0, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the field %s has the type %s, which does not allow NULL; a field that a Struct gets after its values were written allows NULL", strings.Join(path, "."), typ))
+		return Type{}, 0, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the field %s has the type %s, which does not allow NULL; a field that a Struct gets after its values were written allows NULL", pathMsg(path), dberr.IdentOf(typ)))
 	}
 	if err := CheckStoredColumnType(typ); err != nil {
 		return Type{}, 0, err
@@ -89,8 +87,7 @@ func (t Type) DropStructField(path []string) (Type, error) {
 		case i < 0:
 			return nil, noField(path)
 		case len(fields) == 1:
-			//msgcheck:allow the message holds a path of names of fields, which the rule allows
-			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the field %s is the only field of its Struct, and a Struct has at least one field", strings.Join(path, ".")))
+			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the field %s is the only field of its Struct, and a Struct has at least one field", pathMsg(path)))
 		}
 		return slices.Delete(slices.Clone(fields), i, i+1), nil
 	})
@@ -108,8 +105,7 @@ func (t Type) editStruct(at []string, edit func([]Field) ([]Field, error)) (Type
 	}
 	if !found {
 		if len(at) == 0 {
-			//msgcheck:allow the message holds a type, which the rule allows
-			return Type{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the type %s of the column holds no Struct", t))
+			return Type{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the type %s of the column holds no Struct", dberr.IdentOf(t)))
 		}
 		return Type{}, noField(at)
 	}
@@ -169,6 +165,23 @@ func (t Type) edit(at []string, edit func([]Field) ([]Field, error)) (out Type, 
 // noField returns the INVALID_REQUEST error of a path that names no field of
 // a Struct of the type of a column.
 func noField(path []string) error {
-	//msgcheck:allow the message holds a path of names of fields, which the rule allows
-	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the type of the column has no field %s", strings.Join(path, ".")))
+	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the type of the column has no field %s", pathMsg(path)))
+}
+
+// pathMsg formats a field path for an error message, validating each segment
+// with ParseName so untrusted text cannot enter the message.
+func pathMsg(path []string) dberr.Msg {
+	var out dberr.Msg
+	for i, seg := range path {
+		vn, err := ParseName("field", seg)
+		if err != nil {
+			return dberr.Sprintf("(path of %d segments)", len(path))
+		}
+		if i == 0 {
+			out = dberr.Sprintf("%s", dberr.IdentOf(vn))
+		} else {
+			out = dberr.Sprintf("%s.%s", out, dberr.IdentOf(vn))
+		}
+	}
+	return out
 }

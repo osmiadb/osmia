@@ -143,9 +143,8 @@ func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name st
 // dependentsExist returns the DEPENDENTS_EXIST error of DROP SCHEMA of the
 // namespace ns, which has the object target with the name name.
 func dependentsExist(ns string, target catalog.NameTarget, name string) error {
-	//msgcheck:allow the message holds the names and the kinds of objects, which the rule allows
-	return dberr.New(reasons.DependentsExist, fmt.Sprintf("the namespace %s is not empty: it has the %s %s.%s; drop the objects in it first, or add CASCADE", ns, target.Kind, ns, name),
+	nsIdent := nameIdent("schema", ns)
+	return dberr.NewMsg(reasons.DependentsExist, dberr.Sprintf("the namespace %s is not empty: it has the %s %s.%s; drop the objects in it first, or add CASCADE", nsIdent, dberr.IdentOf(target.Kind), nsIdent, nameIdent("object", name)),
 		dberr.Field(reasons.MetadataObjectType, catalog.ObjectSchema),
-		//msgcheck:allow the name of an object is allowed in an error
-		dberr.Field(reasons.MetadataObjectName, ns))
+		dberr.FieldIdent(reasons.MetadataObjectName, nsIdent))
 }

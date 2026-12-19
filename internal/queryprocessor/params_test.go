@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -221,10 +222,17 @@ func TestNamedParamsCheckTheMapOfARequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	paramIdent := func(name string) dberr.Ident {
+		vn, err := types.ParseName("parameter", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return dberr.IdentOf(vn)
+	}
 	table := bind.ParamTable{
-		{Name: "x", ParamSpec: bind.ParamSpec{Type: nullInt, Pos: 7}, Required: true},
-		{Name: "y", ParamSpec: bind.ParamSpec{Type: types.Of(types.String), Exact: true, Pos: 30}, Required: true},
-		{Name: "z", ParamSpec: bind.ParamSpec{Type: nullInt, Pos: 40}},
+		{Name: "x", Ident: paramIdent("x"), ParamSpec: bind.ParamSpec{Type: nullInt, Pos: 7}, Required: true},
+		{Name: "y", Ident: paramIdent("y"), ParamSpec: bind.ParamSpec{Type: types.Of(types.String), Exact: true, Pos: 30}, Required: true},
+		{Name: "z", Ident: paramIdent("z"), ParamSpec: bind.ParamSpec{Type: nullInt, Pos: 40}},
 	}
 	value := func(v types.Value) bind.ParamSlot { return bind.ParamSlot{State: bind.ParamValue, Value: v} }
 	null := bind.ParamSlot{State: bind.ParamNull}
@@ -277,5 +285,24 @@ func TestNamedParamsCheckTheMapOfARequest(t *testing.T) {
 	_, err = namedParams(ParamMap{"x": value(types.Int64Value(1)), "y": null}, inRow)
 	if !hasReason(err, reasons.TypeMismatch) || errMeta(t, err)["rowIndex"] != "" {
 		t.Errorf("the error of NULL for $y in no row of VALUES = %v (%v), want TYPE_MISMATCH and no rowIndex", err, errMeta(t, err))
+	}
+}
+
+func TestCheckParamNamesErrorMessages(t *testing.T) {
+	parsed, perr := syntax.Parse("PAUSE JOB $foo")
+	if perr != nil {
+		t.Fatalf("parse: %v", perr)
+	}
+	err := checkParamNames(ParamMap{"foo": {State: bind.ParamValue}}, parsed.ParamTokens)
+	if !hasReason(err, reasons.InvalidRequest) || !strings.Contains(err.Error(), "parameter foo with no value") {
+		t.Errorf("null-value error = %v, want message naming \"parameter foo with no value\"", err)
+	}
+	err = checkParamNames(ParamMap{}, parsed.ParamTokens)
+	if !hasReason(err, reasons.InvalidRequest) || !strings.Contains(err.Error(), "the request does not send the parameter foo, which the statement requires") {
+		t.Errorf("missing-param error = %v, want message naming \"the request does not send the parameter foo, which the statement requires\"", err)
+	}
+	err = checkParamKeys(ParamMap{"foo": {State: bind.ParamValue}}, map[string]dberr.Ident{"foo": {}})
+	if !hasReason(err, reasons.InvalidRequest) || strings.Contains(err.Error(), "parameter  with") || !strings.Contains(err.Error(), "sorted index 0 (3 bytes)") {
+		t.Errorf("empty-ident null-value error = %v, want fallback without empty ident double space", err)
 	}
 }

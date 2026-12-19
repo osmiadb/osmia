@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"time"
@@ -61,8 +62,10 @@ func (s *testService) AdvanceClock(ctx context.Context, req *osmiav1.AdvanceCloc
 	}
 	r, err := s.clock.Advance(d)
 	if err != nil {
-		//msgcheck:allow the error of the virtual clock names only durations and the last time of a timestamp
-		return nil, dberr.New(reasons.InvalidValue, err.Error())
+		if ae, ok := errors.AsType[clock.AdvanceError](err); ok {
+			return nil, dberr.NewMsg(reasons.InvalidValue, ae.Msg())
+		}
+		return nil, dberr.Internal(err)
 	}
 	if err := s.transition(ctx, r.Now); err != nil {
 		return nil, err

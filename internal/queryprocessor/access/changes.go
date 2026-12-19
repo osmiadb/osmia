@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
@@ -247,7 +248,7 @@ func (cw *changeWriter) remove(c Change, pc preparedChange) error {
 // encoding is shorter for a small row ID. The check counts the chunk of the
 // largest row ID, so a value fits in an index or does not whatever row ID
 // its row takes, and the check runs before the row takes one.
-func (cw *changeWriter) sized(c Change, pc preparedChange, which string, held heldScope) ([]entryChange, error) {
+func (cw *changeWriter) sized(c Change, pc preparedChange, which dberr.Msg, held heldScope) ([]entryChange, error) {
 	var ec []entryChange
 	if len(cw.sets) > 0 {
 		var err error
@@ -397,7 +398,7 @@ func (cw *changeWriter) editBits(spec bitmapIndexSpec, kt keyspace.Tenant, vals 
 // table with row IDs its row ID, and writes what the change gives its new
 // row. Last, it checks the entries that it wrote by the checks of their
 // sets.
-func apply(tx TableWriter, acct *account.Statement, t *Table, of string, sets []entrySet, changes []Change) error {
+func apply(tx TableWriter, acct *account.Statement, t *Table, of dberr.ConstMsg, sets []entrySet, changes []Change) error {
 	cw, err := newChangeWriter(tx, acct, t, sets)
 	if err != nil {
 		return err
@@ -425,7 +426,7 @@ func apply(tx TableWriter, acct *account.Statement, t *Table, of string, sets []
 
 // put checks the new row of the change c, gives it its row ID in a table
 // with row IDs, and writes what c gives it, as apply says.
-func (cw *changeWriter) put(tx TableWriter, c Change, pc preparedChange, which string, written [][]writtenEntry) error {
+func (cw *changeWriter) put(tx TableWriter, c Change, pc preparedChange, which dberr.Msg, written [][]writtenEntry) error {
 	held := cw.scope()
 	defer held.release()
 	ec, err := cw.sized(c, pc, which, held)
@@ -448,7 +449,7 @@ func (cw *changeWriter) put(tx TableWriter, c Change, pc preparedChange, which s
 // the key, so a transaction that commits a row at the key after the
 // snapshot conflicts with this one. which says which row it is, for the
 // error.
-func (cw *changeWriter) free(tx TableWriter, c Change, which string) error {
+func (cw *changeWriter) free(tx TableWriter, c Change, which dberr.Msg) error {
 	if _, _, free := writes(c); !free {
 		return nil
 	}
@@ -476,7 +477,7 @@ func (cw *changeWriter) free(tx TableWriter, c Change, which string) error {
 // changes: ApplyRow checks the rows that point to it at once too. of names
 // the rows of the statement in the errors. The reads of the checks are reads
 // of the transaction.
-func ApplyRow(tx TableWriter, acct *account.Statement, t *Table, of string, ch Change) error {
+func ApplyRow(tx TableWriter, acct *account.Statement, t *Table, of dberr.ConstMsg, ch Change) error {
 	if ch.moves() {
 		return fmt.Errorf("apply a change of a row of the table %d one row at a time: the change moves the row", t.Def.ID)
 	}

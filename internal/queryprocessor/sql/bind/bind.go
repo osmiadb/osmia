@@ -186,8 +186,10 @@ type Table struct {
 	// name of the table in it.
 	Schema, Object string
 	// As is the name by which the statement reads the table: the alias
-	// that AS gives it in FROM, or Object.
-	As string
+	// that AS gives it in FROM, or Object. AsIdent carries the same name
+	// as a validated dberr.Ident.
+	As      string
+	AsIdent dberr.Ident
 	// Checks are the CHECK constraints of the table when the statement
 	// writes its rows, and nil otherwise.
 	Checks []Check
@@ -659,7 +661,7 @@ func (b binder) recordUsedType(id catalog.ObjectID, schema, name string) {
 			return
 		}
 	}
-	b.usedTypes = append(b.usedTypes, UsedType{ID: id, Schema: schema, Name: name})
+	b.usedTypes = append(b.usedTypes, UsedType{ID: id, Schema: schema, Name: name, NameIdent: dberr.Qualified(nameIdent("schema", schema), nameIdent("type", name))})
 }
 
 // recordUsedLink records a LINK of a table, a Stream, or a Queue traversed by
@@ -674,7 +676,7 @@ func (b binder) recordUsedLink(tableID catalog.ObjectID, linkID catalog.LinkID, 
 			return
 		}
 	}
-	b.usedLinks = append(b.usedLinks, UsedLink{TableID: tableID, LinkID: linkID, Table: table, LinkName: linkName})
+	b.usedLinks = append(b.usedLinks, UsedLink{TableID: tableID, LinkID: linkID, Table: table, LinkName: linkName, NameIdent: dberr.Qualified(qualifiedIdent(table), nameIdent("link", linkName))})
 }
 
 // useTable returns the table name, which the statement only uses, in the
@@ -692,11 +694,12 @@ func (b binder) useTable(name *syntax.ObjectName) (Table, error) {
 	}
 	b.readsAcross(across)
 	return Table{
-		TableRef: catalog.TableRef{Def: t, Name: full},
+		TableRef: catalog.TableRef{Def: t, Name: full, NameIdent: qualifiedIdent(full)},
 		Scoped:   b.scope.HasTenant,
 		Schema:   schema,
 		Object:   name.Name.Name,
 		As:       name.Name.Name,
+		AsIdent:  dberr.IdentOf(name.Name),
 		Reads:    newColumnSet(len(t.Columns)),
 	}, nil
 }
@@ -707,6 +710,30 @@ func notBuilt(msg dberr.Msg) error {
 	return dberr.NewMsg(reasons.Unimplemented, msg)
 }
 
-// notFound returns the OBJECT_NOT_FOUND error of the object of the type
-// objectType with the name name.
-func notFound(objectType, name string) error { return catalog.NotFound(objectType, name) }
+func notFoundIdent(objectType string, id dberr.Ident) error {
+	switch objectType {
+	case catalog.ObjectSchema:
+		return catalog.NotFound(catalog.ObjectSchema, id)
+	case catalog.ObjectNominalType:
+		return catalog.NotFound(catalog.ObjectNominalType, id)
+	case catalog.ObjectTable:
+		return catalog.NotFound(catalog.ObjectTable, id)
+	case catalog.ObjectStream:
+		return catalog.NotFound(catalog.ObjectStream, id)
+	case catalog.ObjectQueue:
+		return catalog.NotFound(catalog.ObjectQueue, id)
+	case catalog.ObjectConsumer:
+		return catalog.NotFound(catalog.ObjectConsumer, id)
+	case catalog.ObjectSchedule:
+		return catalog.NotFound(catalog.ObjectSchedule, id)
+	case catalog.ObjectColumn:
+		return catalog.NotFound(catalog.ObjectColumn, id)
+	case catalog.ObjectLink:
+		return catalog.NotFound(catalog.ObjectLink, id)
+	case catalog.ObjectIndex:
+		return catalog.NotFound(catalog.ObjectIndex, id)
+	case catalog.ObjectConstraint:
+		return catalog.NotFound(catalog.ObjectConstraint, id)
+	}
+	return catalog.NotFound(catalog.ObjectTable, id)
+}

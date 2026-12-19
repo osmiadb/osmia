@@ -3,7 +3,6 @@ package queryprocessor
 import (
 	"context"
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -141,14 +140,13 @@ func (p *Processor) failLong(ctx context.Context, b *batchRun, limit time.Durati
 	if err := p.again(s, *b); err != nil {
 		return abort(tx, err)
 	}
-	message := fmt.Sprintf("the batch conflicted with other transactions in each of its %d runs, and its last run took %s, at or over the limit of %s for a batch that the server runs alone", b.runs, b.took, limit)
-	if read := conflictRead(b.read); read != "" && b.read.InStep {
-		message += fmt.Sprintf("; in the last run, a transaction that committed after its snapshot wrote into %s of the statement %d", read, b.read.Step+1)
-	} else if read != "" {
-		message += "; in the last run, a transaction that committed after its snapshot wrote into " + read
+	msg := dberr.Sprintf("the batch conflicted with other transactions in each of its %d runs, and its last run took %s, at or over the limit of %s for a batch that the server runs alone", b.runs, dberr.DurationMsg(b.took), dberr.DurationMsg(limit))
+	if read, ok := conflictRead(b.read); ok && b.read.InStep {
+		msg = dberr.Sprintf("%s; in the last run, a transaction that committed after its snapshot wrote into %s of the statement %d", msg, read, b.read.Step+1)
+	} else if ok {
+		msg = dberr.Sprintf("%s; in the last run, a transaction that committed after its snapshot wrote into %s", msg, read)
 	}
-	//msgcheck:allow the message holds numbers, durations, and the words that name a table, a key, and columns, which an error can hold
-	return abort(tx, dberr.New(reasons.TxConflict, message, conflictFields(b.read, b)...))
+	return abort(tx, dberr.NewMsg(reasons.TxConflict, msg, conflictFields(b.read, b)...))
 }
 
 // failAloneConflict fails the batch b with TX_CONFLICT. b conflicted in each
@@ -165,12 +163,11 @@ func (p *Processor) failAloneConflict(ctx context.Context, b *batchRun) error {
 	if err := p.again(s, *b); err != nil {
 		return abort(tx, err)
 	}
-	message := fmt.Sprintf("the batch conflicted with other transactions in each of its %d runs alone", aloneSharedRetries)
-	if read := conflictRead(b.read); read != "" && b.read.InStep {
-		message += fmt.Sprintf("; in the last run, a transaction that committed after its snapshot wrote into %s of the statement %d", read, b.read.Step+1)
-	} else if read != "" {
-		message += "; in the last run, a transaction that committed after its snapshot wrote into " + read
+	msg := dberr.Sprintf("the batch conflicted with other transactions in each of its %d runs alone", aloneSharedRetries)
+	if read, ok := conflictRead(b.read); ok && b.read.InStep {
+		msg = dberr.Sprintf("%s; in the last run, a transaction that committed after its snapshot wrote into %s of the statement %d", msg, read, b.read.Step+1)
+	} else if ok {
+		msg = dberr.Sprintf("%s; in the last run, a transaction that committed after its snapshot wrote into %s", msg, read)
 	}
-	//msgcheck:allow the message holds numbers and the words that name a table, a key, and columns, which an error can hold
-	return abort(tx, dberr.New(reasons.TxConflict, message, conflictFields(b.read, b)...))
+	return abort(tx, dberr.NewMsg(reasons.TxConflict, msg, conflictFields(b.read, b)...))
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -72,6 +73,22 @@ func NewLink(name types.ValidName, columns []ColumnID, targetTable ObjectID, tar
 // An error or a log line names the link with it.
 func (l Link) IdentName() string { return l.Name }
 
+// TargetSchemaIdent returns the validated schema identifier of the target.
+func (l Link) TargetSchemaIdent() dberr.Ident {
+	if sv, err := types.ParseName("schema", l.TargetSchema); err == nil {
+		return dberr.IdentOf(sv)
+	}
+	return dberr.Ident{}
+}
+
+// TargetNameIdent returns the validated table identifier of the target.
+func (l Link) TargetNameIdent() dberr.Ident {
+	if nv, err := types.ParseName("table", l.TargetName); err == nil {
+		return dberr.IdentOf(nv)
+	}
+	return dberr.Ident{}
+}
+
 // IncomingTableLink is a LINK of a child table, Stream, or Queue that points
 // to a table: the link Link of the object Table, whose kind is ChildKind:
 // KindTable, KindStream, or KindQueue. Table is the ID of the target itself
@@ -86,6 +103,20 @@ type IncomingTableLink struct {
 	LinkName     string
 	Enforced     bool
 	TargetUnique ConstraintID
+}
+
+// TableIdent returns the validated qualified identifier of the child object.
+func (in IncomingTableLink) TableIdent() dberr.Ident {
+	s, o := splitIdent(in.TableName)
+	return dberr.Qualified(s, o)
+}
+
+// LinkIdent returns the validated identifier of the link.
+func (in IncomingTableLink) LinkIdent() dberr.Ident {
+	if lv, err := types.ParseName("link", in.LinkName); err == nil {
+		return dberr.IdentOf(lv)
+	}
+	return dberr.Ident{}
 }
 
 // TargetKey returns the columns of the key of t that a link with the

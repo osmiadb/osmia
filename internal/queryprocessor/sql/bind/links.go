@@ -180,7 +180,7 @@ func (b binder) addTableLink(d schemaDef, ld *syntax.LinkDef, s *syntax.CreateTa
 	for i, ident := range ld.Columns {
 		pos, ok := cs.ColumnIndexByName(ident.Name)
 		if !ok {
-			return notFound(catalog.ObjectColumn, full+"."+ident.Name)
+			return notFoundIdent(catalog.ObjectColumn, dberr.Qualified(fullID, dberr.IdentOf(ident)))
 		}
 		col := cs.Columns[pos]
 		if slices.Contains(colIDs[:i], col.ID) {
@@ -275,7 +275,7 @@ func linkTargetKey(t *catalog.ColumnSchema, targetDef *catalog.Table, ld *syntax
 		for i, ident := range ld.TargetColumns {
 			pos, ok := targetDef.ColumnIndexByName(ident.Name)
 			if !ok {
-				return 0, nil, notFound(catalog.ObjectColumn, targetFull+"."+ident.Name)
+				return 0, nil, notFoundIdent(catalog.ObjectColumn, dberr.Qualified(targetFullID, dberr.IdentOf(ident)))
 			}
 			if slices.Contains(named[:i], targetDef.Columns[pos].ID) {
 				return 0, nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the link %s of the table %s names the column %s of %s twice", name, fullID, dberr.IdentOf(ident), targetFullID))
@@ -360,10 +360,11 @@ func (b binder) writtenTable(name *syntax.ObjectName) (Table, error) {
 			cols[i] = pos
 		}
 		links.TableTargets = append(links.TableTargets, catalog.TableTarget{
-			Link:    l,
-			Columns: cols,
-			Def:     tdef,
-			Name:    l.TargetSchema + "." + l.TargetName,
+			Link:      l,
+			Columns:   cols,
+			Def:       tdef,
+			Name:      l.TargetSchema + "." + l.TargetName,
+			NameIdent: dberr.Qualified(l.TargetSchemaIdent(), l.TargetNameIdent()),
 		})
 	}
 	for _, in := range def.IncomingTableLinks {
@@ -391,11 +392,12 @@ func (b binder) writtenTable(name *syntax.ObjectName) (Table, error) {
 			return Table{}, fmt.Errorf("the link %q of the table %d names the unique constraint %d, which the table %d does not have", l.Name, cdef.ID, l.TargetUnique, def.ID)
 		}
 		links.TableIncoming = append(links.TableIncoming, catalog.TableIncoming{
-			Def:     cdef,
-			Name:    in.TableName,
-			Link:    l,
-			Columns: cols,
-			Key:     key,
+			Def:       cdef,
+			Name:      in.TableName,
+			NameIdent: in.TableIdent(),
+			Link:      l,
+			Columns:   cols,
+			Key:       key,
 		})
 	}
 	if len(links.TableTargets)+len(links.TableIncoming) > 0 {

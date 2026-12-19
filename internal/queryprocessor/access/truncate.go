@@ -2,7 +2,6 @@ package access
 
 import (
 	"errors"
-	"fmt"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -147,11 +146,9 @@ func checkTruncate(tx TableWriter, t Table, ten tenant.Key) error {
 	if t.Links != nil {
 		for _, in := range t.Links.TableIncoming {
 			if in.Def.ID != t.Def.ID && !tx.HasTruncated(in.Def.ID, ten) {
-				//msgcheck:allow the message and the metadata hold the names of tables and of a link, which the rule allows
-				return dberr.New(reasons.DependentsExist, fmt.Sprintf("TRUNCATE TABLE of the table %s, which the ENFORCED link %s of the table %s points to; truncate that table first in the same transaction", t.Name, in.Link.Name, in.Name),
+				return dberr.NewMsg(reasons.DependentsExist, dberr.Sprintf("TRUNCATE TABLE of the table %s, which the ENFORCED link %s of the table %s points to; truncate that table first in the same transaction", t.NameIdent, dberr.IdentOf(in.Link), in.NameIdent),
 					dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
-					//msgcheck:allow the name of an object is allowed in an error
-					dberr.Field(reasons.MetadataObjectName, catalog.LinkName(in.Name, in.Link.Name)))
+					dberr.FieldIdent(reasons.MetadataObjectName, dberr.Qualified(in.NameIdent, dberr.IdentOf(in.Link))))
 			}
 		}
 	}

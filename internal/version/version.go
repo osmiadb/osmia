@@ -6,6 +6,12 @@
 // released module version (such as v0.1.0 or v1.2.0) from a module zip. Any
 // other build, including local VCS builds and pseudo-version builds, reports
 // "0.0.0".
+//
+// # Names for errors and logs
+//
+// Version implements dberr.Named. Its string field is unexported and Current
+// reads only link-time or module build metadata, so no external package can
+// construct a Version holding user data.
 package version
 
 import (
@@ -30,6 +36,20 @@ const unreleased = "0.0.0"
 func String() string {
 	return resolveVersion(version, debug.ReadBuildInfo)
 }
+
+// Version is the version of this build for errors and logs.
+type Version struct {
+	s string
+}
+
+// Current returns the Version of this build.
+func Current() Version { return Version{s: String()} }
+
+// String returns the version text.
+func (v Version) String() string { return v.s }
+
+// IdentName returns the version text for errors and logs.
+func (v Version) IdentName() string { return v.s }
 
 func resolveVersion(linked string, readInfo func() (*debug.BuildInfo, bool)) string {
 	if linked != "" {

@@ -1,9 +1,7 @@
 package adjudicator
 
 import (
-	"fmt"
 	"slices"
-	"strconv"
 
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvstage"
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -65,12 +63,9 @@ func notDrained(d commitrequest.TenantDrain) error {
 	if drained {
 		return nil
 	}
-	//msgcheck:allow the kind of the events is one of the four values of pendingCategory
-	return dberr.New(reasons.TenantNotDrained, fmt.Sprintf("the tenant has %d events of the kind %s that are not finished, so PURGE TENANT does not remove it; finish them first, or write PURGE TENANT FORCE to remove them too", n, category),
-		//msgcheck:allow the kind of the events is one of the four values of pendingCategory
-		dberr.Field(reasons.MetadataPendingCategory, category),
-		//msgcheck:allow the number of the events is no data value
-		dberr.Field(reasons.MetadataPendingCount, strconv.FormatUint(n, 10)))
+	return dberr.NewMsg(reasons.TenantNotDrained, dberr.Sprintf("the tenant has %d events of the kind %s that are not finished, so PURGE TENANT does not remove it; finish them first, or write PURGE TENANT FORCE to remove them too", n, dberr.IdentOf(category)),
+		dberr.FieldIdent(reasons.MetadataPendingCategory, dberr.IdentOf(category)),
+		dberr.FieldUint(reasons.MetadataPendingCount, n))
 }
 
 // tenantDrain counts the events of the tenant tn that are not finished: in

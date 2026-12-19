@@ -169,6 +169,7 @@ func source(item bind.FromItem, at Place, ctx fromContext) Node {
 		ScheduledEvents: func(s *bind.ScheduledEvents) Node {
 			scan := buildStreamScan(s.Stream, true, item.At, ctx.where, at)
 			scan.Stream.As = s.As
+			scan.Stream.AsIdent = s.AsIdent
 			return scan
 		},
 		DeadLetters: func(s *bind.DeadLetters) Node {

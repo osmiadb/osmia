@@ -847,13 +847,12 @@ func table(id ObjectID, msg *internalv1.TableDescriptor) (*Table, error) {
 	t.Links = linksOf(msg.GetLinks())
 	for _, m := range msg.GetIncomingTableLinks() {
 		t.IncomingTableLinks = append(t.IncomingTableLinks, IncomingTableLink{
-			ChildKind: childKind(m.GetChildKind()),
-			Table:     ObjectID(m.GetTableId()),
-			Link:      LinkID(m.GetLinkId()),
-			TableName: m.GetTableName(),
-			LinkName:  m.GetLinkName(),
-			Enforced:  m.GetEnforced(),
-
+			ChildKind:    childKind(m.GetChildKind()),
+			Table:        ObjectID(m.GetTableId()),
+			Link:         LinkID(m.GetLinkId()),
+			TableName:    m.GetTableName(),
+			LinkName:     m.GetLinkName(),
+			Enforced:     m.GetEnforced(),
 			TargetUnique: ConstraintID(m.GetTargetUniqueId()),
 		})
 	}

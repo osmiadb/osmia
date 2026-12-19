@@ -150,7 +150,7 @@ func TestBuilderChecksTheValuesOfAnEventBuiltAgain(t *testing.T) {
 				t.Fatal(err)
 			}
 			b := Builder{Default: func(*catalog.Table, catalog.Column) (types.Value, error) { return c.value, nil }}
-			_, err = b.Event(old, catalog.StreamRef{Kind: catalog.KindQueue, ID: 7, Events: def, Name: "public.ev"}, logentry.StreamEvent{Payload: payload})
+			_, err = b.Event(old, catalog.StreamRef{Kind: catalog.KindQueue, ID: 7, Events: def, Name: "public.ev", NameIdent: identOf("public", "ev")}, logentry.StreamEvent{Payload: payload})
 			e, ok := errors.AsType[*dberr.Error](err)
 			if !ok || e.Reason() != c.reason {
 				t.Fatalf("Event = %v, want %s", err, c.reason.Reason())

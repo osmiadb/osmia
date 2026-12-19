@@ -160,8 +160,15 @@ func roundFunc(halfEven bool) exprFunc {
 			return outcome{}, NotRunForm("a round to a scale that is not an integer literal")
 		}
 		s, err := strconv.Atoi(lit.Text)
-		if err != nil || s > MaxDecimalDigits {
+		if err != nil || s < 0 || s > MaxDecimalDigits {
 			return outcome{}, NotRunForm("a round to the scale %s", lit.Text)
+		}
+		scale := 0
+		for k := range MaxDecimalDigits + 1 {
+			if s == k {
+				scale = k
+				break
+			}
 		}
 		x, err := ev.eval(args[0], decimalType(0))
 		if err != nil {
@@ -170,10 +177,9 @@ func roundFunc(halfEven bool) exprFunc {
 		if k := x.t.Kind(); k != types.Decimal && k != 0 {
 			return outcome{}, NotRunForm("a round of %s", x.t)
 		}
-		//msgcheck:allow s is a validated ROUND scale in 0..38, not row data
-		t := decimalType(s)
+		t := decimalType(scale)
 		return strict(t, history.NullValue(), []outcome{x}, func(vs []Value) outcome {
-			v, ok := decimalValue(roundRat(ratOf(*vs[0].Decimal), s, halfEven), s)
+			v, ok := decimalValue(roundRat(ratOf(*vs[0].Decimal), scale, halfEven), scale)
 			if !ok {
 				return fail(t, FailRange)
 			}

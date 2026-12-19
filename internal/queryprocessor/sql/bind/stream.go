@@ -36,10 +36,13 @@ type Stream struct {
 	catalog.StreamRef
 	// Schema is the name of the namespace of the object, and Object the name
 	// of the object in it.
-	Schema, Object string
+	Schema, Object           string
+	SchemaIdent, ObjectIdent dberr.Ident
 	// As is the name by which the statement reads the events: the alias
-	// that AS gives in FROM, or Object.
-	As string
+	// that AS gives in FROM, or Object. AsIdent carries the same name as
+	// a validated dberr.Ident.
+	As      string
+	AsIdent dberr.Ident
 	// Reads holds the columns of the events that the statement reads, by
 	// their positions in Events.Columns: in a read of the events, in
 	// RETURNING, and in the expressions of the generated columns and the
@@ -204,9 +207,8 @@ func stream(name *syntax.ObjectName, c catalog.Reader) (*catalog.Stream, string,
 	if err != nil {
 		return nil, "", err
 	}
-	full := nsName + "." + name.Name.Name
 	if !found || target.Kind != catalog.KindStream {
-		return nil, "", notFound(catalog.ObjectStream, full)
+		return nil, "", catalog.NotFound(catalog.ObjectStream, dberr.Qualified(nameIdent("schema", nsName), dberr.IdentOf(name.Name)))
 	}
 	d, found, err := c.Descriptor(target.ID)
 	if err != nil {
@@ -235,7 +237,7 @@ func (b binder) useEvents(name *syntax.ObjectName, notFoundType string, kinds ..
 	}
 	full := nsName + "." + name.Name.Name
 	if !found || !slices.Contains(kinds, target.Kind) {
-		return Stream{}, notFound(notFoundType, full)
+		return Stream{}, notFoundIdent(notFoundType, dberr.Qualified(nameIdent("schema", nsName), dberr.IdentOf(name.Name)))
 	}
 	d, found, err := b.catalog.Uses.Descriptor(target.ID)
 	if err != nil {
@@ -248,13 +250,13 @@ func (b binder) useEvents(name *syntax.ObjectName, notFoundType string, kinds ..
 	if !ok {
 		return Stream{}, fmt.Errorf("the name of the object %d names no definition of a stream or a queue", target.ID)
 	}
-	ref := catalog.StreamRef{Kind: target.Kind, ID: target.ID, Events: events, Name: full, Every: b.cross}
+	ref := catalog.StreamRef{Kind: target.Kind, ID: target.ID, Events: events, Name: full, NameIdent: qualifiedIdent(full), Every: b.cross}
 	across, err := b.checkEventsAccess(ref)
 	if err != nil {
 		return Stream{}, err
 	}
 	b.readsAcross(across)
-	return Stream{StreamRef: ref, Schema: nsName, Object: name.Name.Name, As: name.Name.Name, Reads: newColumnSet(len(events.Columns))}, nil
+	return Stream{StreamRef: ref, Schema: nsName, Object: name.Name.Name, SchemaIdent: schemaIdent(name.Schema), ObjectIdent: dberr.IdentOf(name.Name), As: name.Name.Name, AsIdent: dberr.IdentOf(name.Name), Reads: newColumnSet(len(events.Columns))}, nil
 }
 
 // checkEventsAccess fails with INVALID_REQUEST when the request is out of
@@ -355,6 +357,7 @@ func (b binder) streamSource(name *syntax.TableName, sc *scope) (Source, error) 
 	}
 	if name.Alias != nil {
 		s.As = name.Alias.Name
+		s.AsIdent = dberr.IdentOf(name.Alias)
 	}
 	return &s, nil
 }
@@ -438,7 +441,7 @@ func (b binder) newObject(name *syntax.ObjectName, ifNotExists bool, objectType 
 			objectType.field(),
 			dberr.FieldIdent(reasons.MetadataObjectName, fullID))
 	}
-	if err := types.CheckName(objectType.name(), n.name); err != nil {
+	if err := types.CheckNameMsg(objectType.word(), n.name); err != nil {
 		return nil, err
 	}
 	return n, nil
@@ -634,7 +637,7 @@ func (b binder) asyncTarget(name *syntax.ObjectName, notFoundType string, kinds 
 	}
 	full := nsName + "." + name.Name.Name
 	if !found || !slices.Contains(kinds, target.Kind) {
-		return Stream{}, notFound(notFoundType, full)
+		return Stream{}, notFoundIdent(notFoundType, dberr.Qualified(nameIdent("schema", nsName), dberr.IdentOf(name.Name)))
 	}
 	d, found, err := b.catalog.Uses.Descriptor(target.ID)
 	if err != nil {
@@ -647,8 +650,8 @@ func (b binder) asyncTarget(name *syntax.ObjectName, notFoundType string, kinds 
 	if !ok {
 		return Stream{}, fmt.Errorf("the name of the object %d names no definition of a stream or a queue", target.ID)
 	}
-	ref := catalog.StreamRef{Kind: target.Kind, ID: target.ID, Events: events, Name: full}
-	return Stream{StreamRef: ref, Schema: nsName, Object: name.Name.Name, As: name.Name.Name, Reads: newColumnSet(len(events.Columns))}, nil
+	ref := catalog.StreamRef{Kind: target.Kind, ID: target.ID, Events: events, Name: full, NameIdent: qualifiedIdent(full)}
+	return Stream{StreamRef: ref, Schema: nsName, Object: name.Name.Name, SchemaIdent: schemaIdent(name.Schema), ObjectIdent: dberr.IdentOf(name.Name), As: name.Name.Name, AsIdent: dberr.IdentOf(name.Name), Reads: newColumnSet(len(events.Columns))}, nil
 }
 
 // checkOmittable fails with INVALID_REQUEST when the events of the target

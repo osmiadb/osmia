@@ -153,6 +153,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/sysview"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -923,7 +924,7 @@ func buildPageRequest(parsed *syntax.Parsed, params ParamMap, tn tenant.Key, pag
 // named type, or the only tenant type of the catalog when typ is empty. It
 // reads only the catalog, and not whether the tenant has data. of names the
 // field of the request in the messages.
-func (p *Processor) ResolveTenant(ctx context.Context, typ, id, of string) (tenant.Key, error) {
+func (p *Processor) ResolveTenant(ctx context.Context, typ, id string, of dberr.Msg) (tenant.Key, error) {
 	if typ == "" && id == "" {
 		return tenant.Key{}, nil
 	}
@@ -970,21 +971,20 @@ func (t catalogTypes) OnlyTenantType() (tenant.Type, int, error) {
 }
 
 // Type returns the type name in the namespace schema.
-func (t catalogTypes) Type(schema, name string) (tenant.Type, error) {
-	ns, found, err := t.c.Name(catalog.NoNamespace, schema)
+func (t catalogTypes) Type(schema, name types.ValidName) (tenant.Type, error) {
+	ns, found, err := t.c.Name(catalog.NoNamespace, schema.String())
 	if err != nil {
 		return tenant.Type{}, err
 	}
 	if !found || ns.Kind != catalog.KindNamespace {
-		return tenant.Type{}, catalog.NotFound(catalog.ObjectSchema, schema)
+		return tenant.Type{}, catalog.NotFound(catalog.ObjectSchema, dberr.IdentOf(schema))
 	}
-	full := schema + "." + name
-	target, found, err := t.c.Name(ns.ID, name)
+	target, found, err := t.c.Name(ns.ID, name.String())
 	if err != nil {
 		return tenant.Type{}, err
 	}
 	if !found || target.Kind != catalog.KindType {
-		return tenant.Type{}, catalog.NotFound(catalog.ObjectNominalType, full)
+		return tenant.Type{}, catalog.NotFound(catalog.ObjectNominalType, dberr.Qualified(dberr.IdentOf(schema), dberr.IdentOf(name)))
 	}
 	d, found, err := t.c.Descriptor(target.ID)
 	if err != nil {

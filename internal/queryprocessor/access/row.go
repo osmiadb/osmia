@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"unicode/utf8"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
@@ -164,7 +165,7 @@ func keyTenant(t *catalog.Table, id tenant.Key) (keyspace.Tenant, error) {
 // zero ID when t has no tenant column. It fails with INVALID_VALUE when the
 // value breaks the rule of tenant IDs, and fails when the value does not fit
 // the column. name is the name of the table, for the error.
-func rowTenant(t *catalog.Table, name string, row []types.Value) (tenant.Key, error) {
+func rowTenant(t *catalog.Table, name dberr.Ident, row []types.Value) (tenant.Key, error) {
 	if !t.HasTenant() {
 		return tenant.Key{}, nil
 	}
@@ -176,7 +177,7 @@ func rowTenant(t *catalog.Table, name string, row []types.Value) (tenant.Key, er
 	if err := checkValue(t, c, row[pos]); err != nil {
 		return tenant.Key{}, fmt.Errorf("encode a row: %w", err)
 	}
-	return tenant.Of(t.TenantTypeID(), row[pos], "the tenant column "+c.Name+" of a row of the table "+name)
+	return tenant.OfMsg(t.TenantTypeID(), row[pos], dberr.Sprintf("the tenant column %s of a row of the table %s", dberr.IdentOf(c), name))
 }
 
 // tenantSpans returns the spans of the keys of the rows of the tenant id in
@@ -594,7 +595,7 @@ func (tbl Table) EncodeRow(row []types.Value) (key, value []byte, err error) {
 	if len(row) != len(t.Columns) {
 		return nil, nil, fmt.Errorf("encode a row of the table %d: the row has %d values, and the table has %d columns", t.ID, len(row), len(t.Columns))
 	}
-	id, err := rowTenant(t, tbl.Name, row)
+	id, err := rowTenant(t, tbl.NameIdent, row)
 	if err != nil {
 		return nil, nil, err
 	}

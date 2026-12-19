@@ -1,5 +1,7 @@
 package syntax
 
+import "github.com/osmiadb/osmia/internal/dberr"
+
 import "github.com/osmiadb/osmia/internal/gen/defs/statements"
 
 // AlterAction is the action of an ALTER TABLE: what the statement changes.
@@ -151,7 +153,7 @@ func (p *parser) alterTable() *AlterTable {
 
 // alterAction parses <action> into a. renameWant describes
 // the object name expected after RENAME TO.
-func (p *parser) alterAction(a *SchemaAlteration, renameWant string) {
+func (p *parser) alterAction(a *SchemaAlteration, renameWant dberr.ConstMsg) {
 	a.ActionAt = p.peek().pos
 	switch {
 	case p.acceptKeyword("ADD"):

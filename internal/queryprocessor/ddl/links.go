@@ -115,7 +115,7 @@ type droppedTable struct {
 // not drop points to one of them. It writes the definition of each other
 // table that a link of the tables points to, without those links. what
 // names the statement in the error, such as "DROP TABLE".
-func dropTables(tx Txn, tables []droppedTable, what string) error {
+func dropTables(tx Txn, tables []droppedTable, what dberr.ConstMsg) error {
 	dropped := func(id catalog.ObjectID) bool {
 		return slices.ContainsFunc(tables, func(d droppedTable) bool { return d.def.ID == id })
 	}
@@ -153,12 +153,11 @@ func dropTables(tx Txn, tables []droppedTable, what string) error {
 // tableLinkedTable returns the DEPENDENTS_EXIST error of the statement what
 // when a table-level LINK l of another table, a Stream, or a Queue points to
 // name.
-func tableLinkedTable(name string, l catalog.IncomingTableLink, what string) error {
-	//msgcheck:allow the message and the metadata hold the names of objects and of a link, and the kind of an object, which the rule allows; what is a constant of the callers
-	return dberr.New(reasons.DependentsExist, fmt.Sprintf("%s of the table %s, which the link %s of the %s %s points to; drop that link or %s first, or in the same statement", what, name, l.LinkName, l.ChildKind, l.TableName, l.ChildKind),
+func tableLinkedTable(name string, l catalog.IncomingTableLink, what dberr.ConstMsg) error {
+	link := dberr.Qualified(l.TableIdent(), l.LinkIdent())
+	return dberr.NewMsg(reasons.DependentsExist, dberr.Sprintf("%s of the table %s, which the link %s of the %s %s points to; drop that link or %s first, or in the same statement", dberr.Const(what), qualifiedIdent(name), l.LinkIdent(), dberr.IdentOf(l.ChildKind), l.TableIdent(), dberr.IdentOf(l.ChildKind)),
 		dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
-		//msgcheck:allow the name of an object is allowed in an error
-		dberr.Field(reasons.MetadataObjectName, catalog.LinkName(l.TableName, l.LinkName)))
+		dberr.FieldIdent(reasons.MetadataObjectName, link))
 }
 
 // droppedType is a nominal type that a statement drops.
@@ -184,7 +183,7 @@ func typeDef(tx Txn, id catalog.ObjectID) (*catalog.NominalType, error) {
 // dropType removes dt when no column of a table, a Stream, or a Queue uses
 // it, or fails with DEPENDENTS_EXIST naming the first column that still uses
 // it.
-func dropType(tx Txn, dt droppedType, what string) error {
+func dropType(tx Txn, dt droppedType, what dberr.ConstMsg) error {
 	nt, err := typeDef(tx, dt.id)
 	if err != nil {
 		return err
@@ -199,12 +198,11 @@ func dropType(tx Txn, dt droppedType, what string) error {
 		if i < 0 {
 			return fmt.Errorf("the column %d of the %s %d, which uses the nominal type %s, is no column of the %s", u.Column, u.UserKind, u.Table, dt.full, u.UserKind)
 		}
-		column := cols[i].Name
-		//msgcheck:allow the message and the metadata hold the names of a type, an object, and a column, which the rule allows; what is a constant of the callers
-		return dberr.New(reasons.DependentsExist, fmt.Sprintf("%s of the type %s, which the column %s of the %s %s uses; drop or alter that column first", what, dt.full, column, u.UserKind, u.TableName),
+		col := cols[i]
+		tableIdent := qualifiedIdent(u.TableName)
+		return dberr.NewMsg(reasons.DependentsExist, dberr.Sprintf("%s of the type %s, which the column %s of the %s %s uses; drop or alter that column first", dberr.Const(what), qualifiedIdent(dt.full), dberr.IdentOf(col), dberr.IdentOf(u.UserKind), tableIdent),
 			dberr.Field(reasons.MetadataObjectType, catalog.ObjectColumn),
-			//msgcheck:allow the name of an object is allowed in an error
-			dberr.Field(reasons.MetadataObjectName, catalog.LinkName(u.TableName, column)))
+			dberr.FieldIdent(reasons.MetadataObjectName, dberr.Qualified(tableIdent, dberr.IdentOf(col))))
 	}
 	if err := tx.Delete(catalog.NameKey(dt.ns, dt.name)); err != nil {
 		return err
@@ -496,9 +494,8 @@ func checkLinkTypesAgree(kind catalog.ObjectKind, cols []catalog.Column, parent 
 }
 
 func linkTypeMismatch(kind catalog.ObjectKind, childFull string, l catalog.Link) error {
-	//msgcheck:allow the message and the metadata hold the names of an object and a link, which the rule allows
-	return dberr.New(reasons.DependentsExist, fmt.Sprintf("the link %s of the %s %s no longer matches the types of the key columns of %s.%s; update the linked columns and the target key together in the same DDL transaction", l.Name, kind, childFull, l.TargetSchema, l.TargetName),
+	childIdent := qualifiedIdent(childFull)
+	return dberr.NewMsg(reasons.DependentsExist, dberr.Sprintf("the link %s of the %s %s no longer matches the types of the key columns of %s.%s; update the linked columns and the target key together in the same DDL transaction", dberr.IdentOf(l), dberr.IdentOf(kind), childIdent, l.TargetSchemaIdent(), l.TargetNameIdent()),
 		dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
-		//msgcheck:allow the name of an object is allowed in an error
-		dberr.Field(reasons.MetadataObjectName, catalog.LinkName(childFull, l.Name)))
+		dberr.FieldIdent(reasons.MetadataObjectName, dberr.Qualified(childIdent, dberr.IdentOf(l))))
 }

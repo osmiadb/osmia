@@ -122,7 +122,7 @@ func (b binder) tableDefinition(s *syntax.CreateTable, full string) (*catalog.Ta
 	for i, c := range pk.Columns {
 		pos, ok := t.ColumnIndexByName(c.Name)
 		if !ok {
-			return nil, notFound(catalog.ObjectColumn, full+"."+c.Name)
+			return nil, notFoundIdent(catalog.ObjectColumn, dberr.Qualified(qualifiedIdent(full), dberr.IdentOf(c)))
 		}
 		col := t.Columns[pos]
 		switch {
@@ -186,7 +186,7 @@ func tenantKey(t *catalog.Table, s *syntax.CreateTable, full string) error {
 	if s.Scope != syntax.ScopeTenant {
 		return nil
 	}
-	return setTenantColumn(&t.ColumnSchema, s.TenantKey.Name, full)
+	return setTenantColumn(&t.ColumnSchema, s.TenantKey, full)
 }
 
 // checkTenantKeyColumnDef fails with INVALID_REQUEST when the column key of
@@ -313,10 +313,10 @@ func constraintName(d schemaDef, name *syntax.Ident, given, full string) (string
 // defines, and does not allow NULL. The column can also be a column of the
 // primary key of a table. full is the name of the object with its
 // namespace.
-func setTenantColumn(t *catalog.ColumnSchema, name, full string) error {
-	pos, ok := t.ColumnIndexByName(name)
+func setTenantColumn(t *catalog.ColumnSchema, name *syntax.Ident, full string) error {
+	pos, ok := t.ColumnIndexByName(name.Name)
 	if !ok {
-		return notFound(catalog.ObjectColumn, full+"."+name)
+		return notFoundIdent(catalog.ObjectColumn, dberr.Qualified(qualifiedIdent(full), dberr.IdentOf(name)))
 	}
 	col := t.Columns[pos]
 	nominal := col.Type.NonNull()

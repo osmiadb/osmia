@@ -154,3 +154,25 @@ func TestCheckAddressTakesLocalhost(t *testing.T) {
 		t.Errorf("Load(--listen localhost:0) = %+v, %v, want the address", c, err)
 	}
 }
+
+func TestParseNodeAddr(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+		ok   bool
+	}{
+		{"127.0.0.1:7600", "127.0.0.1:7600", true},
+		{"1.2.3.4:0080", "1.2.3.4:80", true},
+		{"[::1]:7600", "[::1]:7600", true},
+		{"pipe", "", false},
+		{"[fe80::1%eth0]:8080", "", false},
+		{"[fe80::1%eth0\nfoo]:8080", "", false},
+		{"localhost:7600", "", false},
+		{"not-an-addr", "", false},
+	} {
+		got, ok := ParseNodeAddr(tc.in)
+		if ok != tc.ok || got.String() != tc.want {
+			t.Errorf("ParseNodeAddr(%q) = (%q, %t), want (%q, %t)", tc.in, got.String(), ok, tc.want, tc.ok)
+		}
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect/v2/connectproto"
@@ -214,9 +215,9 @@ func TestAReadOfAStreamConflictsOnlyWithTheEventsOfItsRange(t *testing.T) {
 // The message of TX_CONFLICT names the use of the definition of a Queue as
 // the definition of the queue.
 func TestTheConflictOfTheDefinitionOfAQueueNamesTheQueue(t *testing.T) {
-	r := txn.Conflicted{Named: true, Name: catalog.ReadName{ObjectType: catalog.ObjectQueue, Definition: true, Schema: "public", Object: "q"}}
-	if got, want := conflictRead(r), "the definition of the queue public.q"; got != want {
-		t.Errorf("the definition of a queue is named %q, want %q", got, want)
+	r := txn.Conflicted{Named: true, Name: catalog.ReadName{ObjectType: catalog.ObjectQueue, Definition: true, Schema: "public", Object: "q", FullIdent: testQualified(t, "public.q")}}
+	if got, _ := conflictRead(r); got.String() != "the definition of the queue public.q" {
+		t.Errorf("the definition of a queue is named %q, want %q", got.String(), "the definition of the queue public.q")
 	}
 }
 
@@ -224,14 +225,31 @@ func TestTheConflictOfTheDefinitionOfAQueueNamesTheQueue(t *testing.T) {
 // of an event name of its Stream, apart from a read of its events, and its
 // metadata has the kind of the key and no range columns or path.
 func TestTheConflictOfAReadOfAnEventNameNamesTheEventName(t *testing.T) {
-	r := txn.Conflicted{Named: true, Name: catalog.ReadName{ObjectType: catalog.ObjectStream, Schema: "public", Object: "s", KeyType: txn.KeyTypeEventName}}
-	if got, want := conflictRead(r), "the read of an event name of the stream public.s"; got != want {
-		t.Errorf("the read of an event name is named %q, want %q", got, want)
+	r := txn.Conflicted{Named: true, Name: catalog.ReadName{ObjectType: catalog.ObjectStream, Schema: "public", Object: "s", FullIdent: testQualified(t, "public.s"), KeyType: txn.KeyTypeEventName}}
+	if got, _ := conflictRead(r); got.String() != "the read of an event name of the stream public.s" {
+		t.Errorf("the read of an event name is named %q, want %q", got.String(), "the read of an event name of the stream public.s")
 	}
 	want := map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "EVENT_NAME"}
 	if got := metadataOf(t, dberr.New(reasons.TxConflict, "", conflictFields(r, nil)...)); !maps.Equal(got, want) {
 		t.Errorf("the metadata of the conflict = %v, want %v", got, want)
 	}
+}
+
+func testQualified(t *testing.T, full string) dberr.Ident {
+	t.Helper()
+	s, n, ok := strings.Cut(full, ".")
+	if !ok {
+		t.Fatalf("invalid qualified name %q", full)
+	}
+	sid, err := types.ParseName("schema", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nid, err := types.ParseName("object", n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dberr.Qualified(dberr.IdentOf(sid), dberr.IdentOf(nid))
 }
 
 // PURGE TENANT deletes the events of its tenant in each Stream of the

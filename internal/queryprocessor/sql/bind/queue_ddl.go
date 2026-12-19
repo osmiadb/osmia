@@ -33,9 +33,11 @@ type CreateQueue struct {
 // partition of the transaction go at the commit.
 type TruncateQueue struct {
 	// ID is the object ID of the Queue, Schema the name of its namespace,
-	// Object its name in it, and Name the name with the namespace.
+	// Object its name in it, and Name the name with the namespace. NameIdent
+	// carries the validated qualified name for errors and logs.
 	ID                   catalog.ObjectID
 	Schema, Object, Name string
+	NameIdent            dberr.Ident
 }
 
 func (*CreateQueue) bound()   {}
@@ -50,9 +52,8 @@ func queue(name *syntax.ObjectName, c catalog.Reader) (*catalog.Queue, string, e
 	if err != nil {
 		return nil, "", err
 	}
-	full := nsName + "." + name.Name.Name
 	if !found || target.Kind != catalog.KindQueue {
-		return nil, "", notFound(catalog.ObjectQueue, full)
+		return nil, "", catalog.NotFound(catalog.ObjectQueue, dberr.Qualified(nameIdent("schema", nsName), dberr.IdentOf(name.Name)))
 	}
 	d, found, err := c.Descriptor(target.ID)
 	if err != nil {
@@ -153,5 +154,5 @@ func (b binder) bindTruncateQueue(s *syntax.TruncateQueue) (Statement, error) {
 	case has && uint64(q.Schema.TenantType) != b.scope.TenantTypeID:
 		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the queue %s has TENANT KEY of another tenant type than the tenant of the transaction", fullID))
 	}
-	return &TruncateQueue{ID: q.ID, Schema: nsName, Object: s.Queue.Name.Name, Name: full}, nil
+	return &TruncateQueue{ID: q.ID, Schema: nsName, Object: s.Queue.Name.Name, Name: full, NameIdent: qualifiedIdent(full)}, nil
 }

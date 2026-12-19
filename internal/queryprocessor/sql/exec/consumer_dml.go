@@ -69,8 +69,7 @@ func (r *writeRun) settle(p *plan.Settle, env *bind.Env) error {
 		return err
 	}
 	if receipt.IsNull() {
-		//msgcheck:allow the message holds the name of a statement
-		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the receipt is NULL; %s takes the receipt of a delivery", p.Action.Name()))
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the receipt is NULL; %s takes the receipt of a delivery", dberr.IdentOf(p.Action)))
 	}
 	s.Receipt = receipt.AsString()
 	return settleReceipt(r.tx, s)
@@ -94,15 +93,13 @@ func (r *writeRun) settle(p *plan.Settle, env *bind.Env) error {
 func settleReceipt(tx Txn, s settlement) error {
 	switch {
 	case s.HasDelay && (s.Delay.Micros() < 0 || s.Delay.Micros() > commitrequest.MaxNakDelayMicros):
-		//msgcheck:allow the message holds the name of a statement
-		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the DELAY of %s is outside the range from 0 to 24 hours", s.Action.Name()))
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the DELAY of %s is outside the range from 0 to 24 hours", dberr.IdentOf(s.Action)))
 	case s.HasReason && len(s.Reason) > commitrequest.MaxReasonBytes:
 		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the REASON has %d bytes, more than the limit of %d bytes", len(s.Reason), commitrequest.MaxReasonBytes))
 	}
 	rc, err := streamkey.DecodeReceipt(s.Receipt)
 	if err != nil {
-		//msgcheck:allow the message holds the name of a statement
-		return dberr.New(reasons.ReceiptInvalid, fmt.Sprintf("the receipt is not a receipt; %s takes the receipt of a delivery", s.Action.Name()))
+		return dberr.NewMsg(reasons.ReceiptInvalid, dberr.Sprintf("the receipt is not a receipt; %s takes the receipt of a delivery", dberr.IdentOf(s.Action)))
 	}
 	if err := receiptTenant(tx, rc.Tenant); err != nil {
 		return err
@@ -111,8 +108,7 @@ func settleReceipt(tx Txn, s settlement) error {
 		return err
 	}
 	if rc.Kind != streamkey.ReceiptDelivery || catalog.ObjectID(rc.ObjectID) != s.Target.ID {
-		//msgcheck:allow the message holds the name of a consumer or a queue, which the rule allows
-		return dberr.New(reasons.ReceiptInvalid, fmt.Sprintf("the receipt is not the receipt of a delivery of %s", s.Target.Name))
+		return dberr.NewMsg(reasons.ReceiptInvalid, dberr.Sprintf("the receipt is not the receipt of a delivery of %s", s.Target.NameIdent))
 	}
 	op := commitrequest.ConsumerSettle{
 		Stream: s.Target.Stream, Consumer: rc.ObjectID, Tenant: rc.Tenant,
@@ -198,7 +194,7 @@ func (r *writeRun) takeDeadLetters(m *plan.DeadLetterMatch, redrive, keep bool, 
 // deadLetterOwner returns the Consumer, the Queue, or the Schedule of the
 // DLQ d, as the transaction names it.
 func deadLetterOwner(d bind.DeadLetters) txn.DeadLetterOwner {
-	return txn.DeadLetterOwner{ID: d.ID, Stream: d.EventsObjectID, Kind: d.Kind, Name: d.Name}
+	return txn.DeadLetterOwner{ID: d.ID, Stream: d.EventsObjectID, Kind: d.Kind, Name: d.Name, NameIdent: d.NameIdent}
 }
 
 // deadLetterRange returns the range of the DLQ of a tenant that the keys k
@@ -283,5 +279,5 @@ func (r *writeRun) seek(p *plan.SeekConsumer, env *bind.Env) error {
 	default:
 		return fmt.Errorf("a SEEK CONSUMER has the place %d, which has no meaning", p.To)
 	}
-	return r.tx.Seek(op, p.Schema+"."+p.Object)
+	return r.tx.Seek(op, p.Schema+"."+p.Object, p.NameIdent)
 }

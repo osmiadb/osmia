@@ -40,34 +40,30 @@ const (
 // the key breaks the rule of idempotency keys, or the TTL is not a valid
 // duration in its range, and with INVALID_REQUEST when the request has a
 // TTL with no key.
-func idempotencyKey(key string, ttl *durationpb.Duration, message string) (_ string, _ time.Duration, ok bool, err error) {
+func idempotencyKey(key string, ttl *durationpb.Duration, message dberr.ConstMsg) (_ string, _ time.Duration, ok bool, err error) {
+	msg := dberr.Const(message)
 	if key == "" {
 		if ttl != nil {
-			//msgcheck:allow message is the name of a message of the schema of osmia.v1
-			return "", 0, false, dberr.New(reasons.InvalidRequest, "the field idempotency_ttl of "+message+" has a value, and the field idempotency_key is empty; a TTL needs a key")
+			return "", 0, false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the field idempotency_ttl of %s has a value, and the field idempotency_key is empty; a TTL needs a key", msg))
 		}
 		return "", 0, false, nil
 	}
 	if len(key) > keyMaxBytes {
-		//msgcheck:allow message is the name of a message of the schema of osmia.v1
-		return "", 0, false, dberr.New(reasons.InvalidValue, fmt.Sprintf("the field idempotency_key of %s has %d bytes, more than the limit of %d bytes of an idempotency key", message, len(key), keyMaxBytes))
+		return "", 0, false, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field idempotency_key of %s has %d bytes, more than the limit of %d bytes of an idempotency key", msg, len(key), keyMaxBytes))
 	}
 	for i := range len(key) {
 		if c := key[i]; c < ' ' || c > '~' {
-			//msgcheck:allow message is the name of a message of the schema of osmia.v1
-			return "", 0, false, dberr.New(reasons.InvalidValue, fmt.Sprintf("the field idempotency_key of %s has a byte at the position %d that is not a printable ASCII character; an idempotency key has only the characters from the space to the tilde", message, i))
+			return "", 0, false, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field idempotency_key of %s has a byte at the position %d that is not a printable ASCII character; an idempotency key has only the characters from the space to the tilde", msg, i))
 		}
 	}
 	d := ttlDefault
 	if ttl != nil {
 		if ttl.CheckValid() != nil {
-			//msgcheck:allow message is the name of a message of the schema of osmia.v1
-			return "", 0, false, dberr.New(reasons.InvalidValue, "the field idempotency_ttl of "+message+" is not a valid duration")
+			return "", 0, false, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field idempotency_ttl of %s is not a valid duration", msg))
 		}
 		d = ttl.AsDuration()
 		if d < ttlMin || d > ttlMax {
-			//msgcheck:allow message is the name of a message of the schema of osmia.v1
-			return "", 0, false, dberr.New(reasons.InvalidValue, fmt.Sprintf("the field idempotency_ttl of %s is %s, outside the range of %s to %s", message, d, ttlMin, ttlMax))
+			return "", 0, false, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field idempotency_ttl of %s is %s, outside the range of %s to %s", msg, dberr.DurationMsg(d), dberr.DurationMsg(ttlMin), dberr.DurationMsg(ttlMax)))
 		}
 	}
 	return key, d, true, nil

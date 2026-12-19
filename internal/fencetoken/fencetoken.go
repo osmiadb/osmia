@@ -9,6 +9,12 @@
 // The DB keeps a fence token only as its SHA-256 digest. Parse returns the
 // digest and drops the token, and a Digest has no method that gives text,
 // so the value of a token cannot reach an error or a log line through it.
+//
+// # Names for errors and logs
+//
+// FenceID implements dberr.Named. It wraps a fixed 16-byte public fence ID in
+// an unexported field and IdentName formats those bytes strictly as a canonical
+// lowercase UUID string, so it cannot carry arbitrary text or secret tokens.
 package fencetoken
 
 import (
@@ -42,6 +48,33 @@ var encoding = base64.RawURLEncoding.Strict()
 // digest of no token: the empty fence_token of a request.
 type Digest struct {
 	sum [sha256.Size]byte
+}
+
+// FenceID is the public 16-byte ID of a fence, which system.tenant_fences and
+// TENANT_FENCED metadata show.
+type FenceID struct {
+	b [16]byte
+}
+
+// NewFenceID wraps the 16-byte public fence ID b.
+func NewFenceID(b [16]byte) FenceID { return FenceID{b: b} }
+
+// Bytes returns the raw 16 bytes of the fence ID.
+func (id FenceID) Bytes() [16]byte { return id.b }
+
+// IdentName formats id as a canonical lowercase UUID string (36 ASCII bytes).
+func (id FenceID) IdentName() string {
+	var buf [36]byte
+	hex.Encode(buf[0:8], id.b[0:4])
+	buf[8] = '-'
+	hex.Encode(buf[9:13], id.b[4:6])
+	buf[13] = '-'
+	hex.Encode(buf[14:18], id.b[6:8])
+	buf[18] = '-'
+	hex.Encode(buf[19:23], id.b[8:10])
+	buf[23] = '-'
+	hex.Encode(buf[24:36], id.b[10:16])
+	return string(buf[:])
 }
 
 // Has reports whether d is the digest of a token.

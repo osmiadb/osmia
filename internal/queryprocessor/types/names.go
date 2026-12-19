@@ -1,7 +1,6 @@
 package types
 
 import (
-	"fmt"
 	"unicode/utf8"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -26,8 +25,8 @@ func (n ValidName) String() string { return n.s }
 func (n ValidName) IdentName() string { return n.s }
 
 // ParseName checks name as CheckName does and returns it as a ValidName.
-func ParseName(objectType, name string) (ValidName, error) {
-	if err := checkName(objectType, name, false); err != nil {
+func ParseName(objectType dberr.ConstMsg, name string) (ValidName, error) {
+	if err := checkName(dberr.Const(objectType), name, false); err != nil {
 		return ValidName{}, err
 	}
 	return ValidName{s: name}, nil
@@ -36,7 +35,7 @@ func ParseName(objectType, name string) (ValidName, error) {
 // ParseOutputName checks name as CheckOutputName does and returns it as a
 // ValidName.
 func ParseOutputName(name string, quoted bool) (ValidName, error) {
-	if err := checkName("output column", name, quoted); err != nil {
+	if err := checkName(dberr.Sprintf("output column"), name, quoted); err != nil {
 		return ValidName{}, err
 	}
 	return ValidName{s: name}, nil
@@ -48,7 +47,12 @@ func ParseOutputName(name string, quoted bool) (ValidName, error) {
 // with a lowercase letter or _ first. The rule holds for a name in quotes
 // too, and the server does not read an uppercase letter as its lowercase
 // letter. The name of a field of a Struct follows the same rule.
-func CheckName(objectType, name string) error {
+func CheckName(objectType dberr.ConstMsg, name string) error {
+	return checkName(dberr.Const(objectType), name, false)
+}
+
+// CheckNameMsg behaves like CheckName with a pre-built dberr.Msg object type.
+func CheckNameMsg(objectType dberr.Msg, name string) error {
 	return checkName(objectType, name, false)
 }
 
@@ -59,43 +63,45 @@ func CheckName(objectType, name string) error {
 // statement writes it, so that a client can name a column in the case that
 // its own language uses.
 func CheckOutputName(name string, quoted bool) error {
-	return checkName("output column", name, quoted)
+	return checkName(dberr.Sprintf("output column"), name, quoted)
 }
+
+// namePrefix is a valid UTF-8 prefix of at most NameMaxBytes bytes of a
+// rejected name, constructed only by checkName.
+type namePrefix struct{ s string }
+
+// IdentName returns the prefix of the rejected name for errors and logs.
+func (p namePrefix) IdentName() string { return p.s }
 
 // checkName checks name as CheckName does, and allows uppercase letters
 // when upper is true.
-func checkName(objectType, name string, upper bool) error {
-	first := "lowercase letter"
+func checkName(objectType dberr.Msg, name string, upper bool) error {
+	first := dberr.Sprintf("lowercase letter")
 	if upper {
-		first = "letter"
+		first = dberr.Sprintf("letter")
 	}
 	if name == "" {
-		//msgcheck:allow the type of an object is a constant of the callers
-		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the name of the %s is empty", objectType))
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the name of the %s is empty", objectType))
 	}
+	start := name[:min(len(name), NameMaxBytes)]
+	for !utf8.ValidString(start) {
+		start = start[:len(start)-1]
+	}
+	p := dberr.IdentOf(namePrefix{s: start})
 	if len(name) > NameMaxBytes {
-		start := name[:NameMaxBytes]
-		for !utf8.ValidString(start) {
-			start = start[:len(start)-1]
-		}
-		//msgcheck:allow the type of an object is a constant of the callers, and the message holds the start of the name of an object, which the rule allows
-		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the name of the %s that begins with %q has %d bytes, more than the limit of %d bytes of a name", objectType, start, len(name), NameMaxBytes))
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the name of the %s that begins with %q has %d bytes, more than the limit of %d bytes of a name", objectType, p, len(name), NameMaxBytes))
 	}
-	for i := 0; i < len(name); i++ {
+	for i := range len(name) {
 		switch c := name[i]; {
 		case 'a' <= c && c <= 'z', c == '_', '0' <= c && c <= '9' && i > 0, upper && 'A' <= c && c <= 'Z':
 		case '0' <= c && c <= '9':
-			//msgcheck:allow the type of an object is a constant of the callers, and the name of an object is allowed in an error
-			return dberr.New(reasons.InvalidValue, fmt.Sprintf("the name of the %s %q begins with a digit; a name begins with a %s or _", objectType, name, first))
+			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the name of the %s %q begins with a digit; a name begins with a %s or _", objectType, p, first))
 		case 'A' <= c && c <= 'Z':
-			//msgcheck:allow the type of an object is a constant of the callers, and the name of an object is allowed in an error
-			return dberr.New(reasons.InvalidValue, fmt.Sprintf("the name of the %s %q has an uppercase letter; write the name in lowercase", objectType, name))
+			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the name of the %s %q has an uppercase letter; write the name in lowercase", objectType, p))
 		case upper:
-			//msgcheck:allow the name of an object is allowed in an error
-			return dberr.New(reasons.InvalidValue, fmt.Sprintf("the name of the %s %q has a character that is not a letter, a digit, or _", objectType, name))
+			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the name of the %s %q has a character that is not a letter, a digit, or _", objectType, p))
 		default:
-			//msgcheck:allow the type of an object is a constant of the callers, and the name of an object is allowed in an error
-			return dberr.New(reasons.InvalidValue, fmt.Sprintf("the name of the %s %q has a character that is not a lowercase letter, a digit, or _", objectType, name))
+			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the name of the %s %q has a character that is not a lowercase letter, a digit, or _", objectType, p))
 		}
 	}
 	return nil
@@ -108,19 +114,16 @@ const TenantIDMaxBytes = 128
 // 1 to TenantIDMaxBytes bytes, each an ASCII letter, a digit, '.', '_', ':',
 // or '-'. of names s in the message, such as "the field tenant of the
 // request". The message holds no byte of s.
-func CheckTenantID(s, of string) error {
+func CheckTenantID(s string, of dberr.Msg) error {
 	if len(s) == 0 {
-		//msgcheck:allow the callers pass names built from constants and the names of objects
-		return dberr.New(reasons.InvalidValue, fmt.Sprintf("%s is empty, and a tenant ID has 1 to %d bytes", of, TenantIDMaxBytes))
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("%s is empty, and a tenant ID has 1 to %d bytes", of, TenantIDMaxBytes))
 	}
 	if len(s) > TenantIDMaxBytes {
-		//msgcheck:allow the callers pass names built from constants and the names of objects
-		return dberr.New(reasons.InvalidValue, fmt.Sprintf("%s has %d bytes, more than the limit of %d bytes of a tenant ID", of, len(s), TenantIDMaxBytes))
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("%s has %d bytes, more than the limit of %d bytes of a tenant ID", of, len(s), TenantIDMaxBytes))
 	}
 	for i := range len(s) {
 		if !tenantIDByte(s[i]) {
-			//msgcheck:allow the callers pass names built from constants and the names of objects
-			return dberr.New(reasons.InvalidValue, fmt.Sprintf("%s has a byte at the position %d that a tenant ID does not allow; a tenant ID has only ASCII letters, digits, '.', '_', ':', and '-'", of, i))
+			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("%s has a byte at the position %d that a tenant ID does not allow; a tenant ID has only ASCII letters, digits, '.', '_', ':', and '-'", of, i))
 		}
 	}
 	return nil
@@ -143,5 +146,5 @@ func CheckTenantValue(t Type, v Value) error {
 	if t.kind != Nominal || !t.nominal.IsTenant || v.kind != String {
 		return nil
 	}
-	return CheckTenantID(v.s, "a value of the tenant type "+t.nominal.FullName())
+	return CheckTenantID(v.s, dberr.Sprintf("a value of the tenant type %s", t.NominalIdent()))
 }

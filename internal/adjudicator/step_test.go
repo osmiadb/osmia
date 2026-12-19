@@ -155,7 +155,7 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 			store.data[string(streamkey.StreamEndKey(sid))] = streamEndValue(0)
 			ops[i] = commitrequest.StreamEmit{
 				Stream: sid,
-				Name:   fmt.Sprintf("s%d", i),
+				Name:   testTargetIdent(fmt.Sprintf("s%d", i)),
 				Event:  logentry.StreamEvent{EventID: stepEventID(byte(i + 1)), Payload: []byte("p")},
 			}
 		}
@@ -531,7 +531,7 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		}
 		op := commitrequest.OutboxDeliver{
 			Group:  outboxkey.OutboxGroup{Src: src, Dst: dst, Target: sid},
-			Name:   "s",
+			Name:   opt.Some(testTargetIdent("s")),
 			Events: events,
 		}
 		c := newStepCache(newTestSet())
@@ -730,7 +730,7 @@ func TestDecodeFaultNeverMasksAsPreloadMiss(t *testing.T) {
 		r := newStepTestRun(c, loads, t0)
 		_, ab, ok := r.ob.Deliver(commitrequest.OutboxDeliver{
 			Group: outboxkey.OutboxGroup{Src: src, Dst: dst, Target: sid},
-			Name:  "s",
+			Name:  opt.Some(testTargetIdent("s")),
 			Events: []commitrequest.OutboxDeliverEvent{
 				{OriginShardID: "s1", Pos: outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: 1}, Event: logentry.StreamEvent{EventID: badID, EmittedAt: int64(emitAt), HasTenant: true, TenantTypeID: 1, Tenant: "tenant-02"}},
 				{OriginShardID: "s1", Pos: outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: 2}, Event: logentry.StreamEvent{EventID: coldID, EmittedAt: int64(emitAt), HasTenant: true, TenantTypeID: 1, Tenant: "tenant-02"}},
@@ -846,8 +846,8 @@ func TestDecodeFaultNeverMasksAsPreloadMiss(t *testing.T) {
 			t.Fatal(err)
 		}
 		ops := []commitrequest.StreamOp{
-			commitrequest.StreamEmit{Stream: s1, Name: "s1", Event: logentry.StreamEvent{EventID: stepEventID(1)}},
-			commitrequest.StreamEmit{Stream: s2, Name: "s2", Event: logentry.StreamEvent{EventID: stepEventID(2)}},
+			commitrequest.StreamEmit{Stream: s1, Name: testTargetIdent("s1"), Event: logentry.StreamEvent{EventID: stepEventID(1)}},
+			commitrequest.StreamEmit{Stream: s2, Name: testTargetIdent("s2"), Event: logentry.StreamEvent{EventID: stepEventID(2)}},
 		}
 		if run, err := c.prepare(ops, loads, t0, fenceStep{}, outboxStep{next: 1}); run != nil || err == nil {
 			t.Fatalf("prepare = (%v, %v), want (nil, decode error)", run, err)
@@ -986,7 +986,7 @@ func TestPrepareDefersUserErrorBehindEarlierMiss(t *testing.T) {
 	ops := []commitrequest.StreamOp{
 		commitrequest.StreamCancel{Stream: s1, Tenant: tn, EventID: stepEventID(1), Token: 1},
 		commitrequest.StreamEmit{
-			Stream: s2, Name: "s2",
+			Stream: s2, Name: testTargetIdent("s2"),
 			Limits: commitrequest.StreamLimits{MaxSize: opt.Some[uint64](100)},
 			Event:  logentry.StreamEvent{EventID: stepEventID(2), HasTenant: true, TenantTypeID: 1, Tenant: "tenant-01", Payload: []byte("too-big")},
 		},

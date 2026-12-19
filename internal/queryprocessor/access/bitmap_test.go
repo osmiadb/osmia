@@ -470,7 +470,7 @@ func TestAnUnindexedTableGivesEachRowARowID(t *testing.T) {
 			t.Fatalf("%s: the table has bitmap indexes or no row IDs", c.name)
 		}
 		m := newBitmapMemTxn()
-		apply := func(what string, changes ...Change) {
+		apply := func(what dberr.ConstMsg, changes ...Change) {
 			t.Helper()
 			if err := Apply(m, statement(t), &tbl, what, changes...); err != nil {
 				t.Fatalf("%s: %s: %v", c.name, what, err)

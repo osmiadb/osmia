@@ -3,6 +3,7 @@ package catalog
 import (
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -195,6 +196,36 @@ func (d DeadLetters) UnsettledColumns() []StreamColumn {
 		return tickUnsettledColumns
 	}
 	return unsettledSystemColumns
+}
+
+// EventSystemColumnIdent returns the validated identifier of the system
+// column at index col in EventSystemColumns.
+func EventSystemColumnIdent(col int) dberr.Ident {
+	vn, err := types.ParseName("column", eventSystemColumns[col].Name)
+	if err != nil {
+		panic("catalog: invalid event system column name: " + err.Error())
+	}
+	return dberr.IdentOf(vn)
+}
+
+// DeadLetterSystemColumnIdent returns the validated identifier of the system
+// column at index col in DeadLetterSystemColumns.
+func DeadLetterSystemColumnIdent(col int) dberr.Ident {
+	vn, err := types.ParseName("column", deadLetterSystemColumns[col].Name)
+	if err != nil {
+		panic("catalog: invalid dead letter system column name: " + err.Error())
+	}
+	return dberr.IdentOf(vn)
+}
+
+// UnsettledSystemColumnIdent returns the validated identifier of the system
+// column at index col in UnsettledSystemColumns.
+func UnsettledSystemColumnIdent(col int) dberr.Ident {
+	vn, err := types.ParseName("column", unsettledSystemColumns[col].Name)
+	if err != nil {
+		panic("catalog: invalid unsettled system column name: " + err.Error())
+	}
+	return dberr.IdentOf(vn)
 }
 
 // DeadLetterColumns returns the system columns of a read of the DLQ of d:

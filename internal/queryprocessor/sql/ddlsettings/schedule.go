@@ -47,8 +47,7 @@ func CheckSchedule(op Op, list []*syntax.Setting) (map[string]Value, error) {
 	s := &Schedule
 	for _, w := range list {
 		if st := s.lookup(w.Name); st != nil && !st.Nullable && isNull(w.Value) {
-			//msgcheck:allow the name of a setting names no data
-			return nil, dberr.New(reasons.InvalidValue, "the setting "+st.Name+" of a schedule does not take NULL")
+			return nil, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the setting %s of a schedule does not take NULL", settingMsg(st.Name)))
 		}
 	}
 	values, err := s.Check(op, list)
@@ -57,8 +56,7 @@ func CheckSchedule(op Op, list []*syntax.Setting) (map[string]Value, error) {
 	}
 	for _, name := range []string{"completed_max_age", "completed_max_size"} {
 		if s.written(list, name) {
-			//msgcheck:allow the message holds the name of a setting, which names no data
-			return nil, dberr.New(reasons.Unimplemented, "this server does not keep the records of completed events, and takes no setting "+name)
+			return nil, dberr.NewMsg(reasons.Unimplemented, dberr.Sprintf("this server does not keep the records of completed events, and takes no setting %s", settingMsg(name)))
 		}
 		delete(values, name)
 	}

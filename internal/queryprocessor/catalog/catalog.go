@@ -83,11 +83,13 @@
 //
 // # Names for errors and logs
 //
-// Check, Column, Link, PrimaryKey, and Unique implement dberr.Named. Their
-// Name fields hold only catalog object member names checked at definition
-// time or decoded from committed catalog descriptors. Tools in
-// tools/msgcheck forbid constructing these types or writing their Name
-// fields outside package catalog.
+// ObjectKind implements dberr.Named; IdentName returns only constant lowercase
+// object kind words, and ObjectTypeField maps only the Object constants to
+// MetadataObjectType fields without fallback strings or panics. Check, Column,
+// Link, PrimaryKey, and Unique implement dberr.Named. Their Name fields hold
+// only catalog object member names checked at definition time or decoded from
+// committed catalog descriptors. Tools in tools/msgcheck forbid constructing
+// these types or writing their Name fields outside package catalog.
 package catalog
 
 import (

@@ -23,8 +23,10 @@
 package ddl
 
 import (
+	"strings"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -180,7 +182,7 @@ func putDefinition(tx Txn, d catalog.Descriptor, name string) error {
 	if err != nil {
 		return err
 	}
-	if err := catalog.CheckDefinition(d, name, descriptor); err != nil {
+	if err := catalog.CheckDefinition(d, qualifiedIdent(name), descriptor); err != nil {
 		return err
 	}
 	before, err := tx.CatalogBytes()
@@ -221,4 +223,30 @@ func DropTable(tx Txn, ns catalog.ObjectID, name, full string, id catalog.Object
 		return err
 	}
 	return dropTables(tx, []droppedTable{{ns: ns, name: name, full: full, def: def}}, "DROP TABLE")
+}
+
+// nameIdent returns a validated dberr.Ident for one catalog object name, or
+// the zero Ident when name does not pass types.ParseName.
+func nameIdent(kind dberr.ConstMsg, name string) dberr.Ident {
+	vn, err := types.ParseName(kind, name)
+	if err != nil {
+		return dberr.Ident{}
+	}
+	return dberr.IdentOf(vn)
+}
+
+// qualifiedIdent returns a dotted dberr.Ident for a qualified catalog object
+// name such as "public.t" or "public.t.col".
+func qualifiedIdent(name string) dberr.Ident {
+	var out dberr.Ident
+	first := true
+	for seg := range strings.SplitSeq(name, ".") {
+		if first {
+			out = nameIdent("schema", seg)
+			first = false
+			continue
+		}
+		out = dberr.Qualified(out, nameIdent("object", seg))
+	}
+	return out
 }

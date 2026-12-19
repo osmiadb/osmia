@@ -184,7 +184,8 @@ type onlyTypes struct {
 
 func (c onlyTypes) OnlyTenantType() (Type, int, error) { return c.only, c.n, nil }
 
-func (fakeTypes) Type(schema, name string) (Type, error) {
+func (fakeTypes) Type(schemaName, typeName types.ValidName) (Type, error) {
+	schema, name := schemaName.String(), typeName.String()
 	switch {
 	case schema != "public" && schema != "billing":
 		return Type{}, dberr.New(reasons.ObjectNotFound, "no namespace")
@@ -202,7 +203,7 @@ func (fakeTypes) Type(schema, name string) (Type, error) {
 // tenant type that the catalog has, with an id in the canonical form of its
 // base type. It refuses each other request with the reason of its fault.
 func TestResolveFindsTheTenantTypeInTheCatalog(t *testing.T) {
-	const of = "the field tenant of QueryRequest"
+	of := dberr.Sprintf("the field tenant of QueryRequest")
 	if k, err := Resolve(fakeTypes{}, "", "", of); err != nil || k != (Key{}) {
 		t.Errorf("Resolve of no tenant = %+v, %v, want the zero Key", k, err)
 	}
@@ -252,7 +253,7 @@ func TestResolveFindsTheTenantTypeInTheCatalog(t *testing.T) {
 // INVALID_REQUEST, and the id still follows the canonical form of the base
 // type of the one tenant type.
 func TestResolveInfersTheOnlyTenantType(t *testing.T) {
-	const of = "the field tenant of QueryRequest"
+	of := dberr.Sprintf("the field tenant of QueryRequest")
 	account := Type{ID: 8, Tenant: true, Base: types.UUID}
 	counter := Type{ID: 9, Tenant: true, Base: types.Int64}
 	for _, c := range []struct {

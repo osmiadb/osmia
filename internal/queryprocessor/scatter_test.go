@@ -465,7 +465,7 @@ func (e *multiEnv) execShared(steps ...Step) {
 
 func (e *multiEnv) execTenant(tnStr string, steps ...Step) {
 	e.t.Helper()
-	tn, err := e.query.ResolveTenant(context.Background(), e.tenantType, tnStr, "the tenant of the test")
+	tn, err := e.query.ResolveTenant(context.Background(), e.tenantType, tnStr, dberr.Sprintf("the tenant of the test"))
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -1945,7 +1945,7 @@ func (e *multiEnv) seedDLQEvents(streamName, consumerName string, tnStr string, 
 	targetShard := e.router.global
 	var typeID uint64
 	if tnStr != "" {
-		tn, err := e.query.ResolveTenant(context.Background(), e.tenantType, tnStr, "the tenant of the test")
+		tn, err := e.query.ResolveTenant(context.Background(), e.tenantType, tnStr, dberr.Sprintf("the tenant of the test"))
 		if err != nil {
 			e.t.Fatal(err)
 		}

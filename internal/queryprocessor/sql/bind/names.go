@@ -28,7 +28,7 @@ func namespace(schema *syntax.Ident, c catalog.Reader) (catalog.ObjectID, string
 		return 0, "", err
 	}
 	if !found {
-		return 0, "", notFound(catalog.ObjectSchema, name)
+		return 0, "", catalog.NotFound(catalog.ObjectSchema, dberr.IdentOf(schema))
 	}
 	if target.Kind != catalog.KindNamespace {
 		return 0, "", fmt.Errorf("the name key of the namespace %q names a %s", name, target.Kind)
@@ -44,16 +44,15 @@ func table(name *syntax.ObjectName, c catalog.Reader) (*catalog.Table, string, e
 	if err != nil {
 		return nil, "", err
 	}
-	full := nsName + "." + name.Name.Name
 	target, found, err := c.Name(ns, name.Name.Name)
 	if err != nil {
 		return nil, "", err
 	}
 	if !found {
-		return nil, "", notFound(catalog.ObjectTable, full)
+		return nil, "", catalog.NotFound(catalog.ObjectTable, dberr.Qualified(nameIdent("schema", nsName), dberr.IdentOf(name.Name)))
 	}
 	if target.Kind != catalog.KindTable {
-		return nil, "", notFound(catalog.ObjectTable, full)
+		return nil, "", catalog.NotFound(catalog.ObjectTable, dberr.Qualified(nameIdent("schema", nsName), dberr.IdentOf(name.Name)))
 	}
 	d, found, err := c.Descriptor(target.ID)
 	if err != nil {

@@ -1,6 +1,6 @@
 package syntax
 
-import "fmt"
+import "github.com/osmiadb/osmia/internal/dberr"
 
 // insert parses INSERT, into a table or into dead_letters(<target>).
 // The statement names the columns that it writes: a statement without the list
@@ -9,7 +9,7 @@ import "fmt"
 func (p *parser) insert() *Insert {
 	ins := &Insert{At: p.advance().pos}
 	p.expectKeyword("INTO")
-	target := "the name of the table"
+	target := dberr.Sprintf("the name of the table")
 	if p.startsDeadLettersInsert(0) {
 		p.markFold(p.peek().pos)
 		p.advance()
@@ -18,12 +18,12 @@ func (p *parser) insert() *Insert {
 		ins.DeadLetters = p.expr()
 		p.leave()
 		p.expect(tRParen)
-		target = "dead_letters()"
+		target = dberr.Sprintf("dead_letters()")
 	} else {
 		ins.Table = p.objectName("the name of a table")
 	}
 	if p.peek().kind != tLParen || p.startsQuery(1) {
-		fail(p.peek().pos, fmt.Sprintf("expected the list of the columns that the INSERT writes, found %s; an INSERT names its columns after %s", p.peek().kind, target))
+		failMsg(p.peek().pos, dberr.Sprintf("expected the list of the columns that the INSERT writes, found %s; an INSERT names its columns after %s", p.peek().kind.msg(), target))
 	}
 	ins.Columns = p.identList("the name of a column")
 	switch {

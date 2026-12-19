@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // newConsumer returns the definition of the Consumer id of the Stream 5
@@ -155,9 +156,17 @@ func TestACloneOfAConsumerChangesAlone(t *testing.T) {
 
 // attachedTo returns the Stream id with n Consumers in the namespace 2.
 func attachedTo(id ObjectID, n int) *Stream {
+	jobs, err := types.ParseName("schema", "jobs")
+	if err != nil {
+		panic(err)
+	}
+	cname, err := types.ParseName("consumer", "c")
+	if err != nil {
+		panic(err)
+	}
 	s := NewStream(id)
 	for i := range n {
-		s.Consumers = append(s.Consumers, AttachedConsumer{ID: ObjectID(100 + i), Namespace: 2, Schema: "jobs", Name: "c"})
+		s.Consumers = append(s.Consumers, AttachedConsumer{ID: ObjectID(100 + i), Namespace: 2, Schema: "jobs", Name: "c", SchemaIdent: dberr.IdentOf(jobs), NameIdent: dberr.IdentOf(cname)})
 	}
 	return s
 }
@@ -216,7 +225,9 @@ func TestTheConsumersOfAStreamCountInTheSizeOfItsDefinition(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		err = CheckDefinition(s, "public.s", value)
+		pub, _ := types.ParseName("schema", "public")
+		sname, _ := types.ParseName("stream", "s")
+		err = CheckDefinition(s, dberr.Qualified(dberr.IdentOf(pub), dberr.IdentOf(sname)), value)
 		if c.fits != (err == nil) {
 			t.Errorf("CheckDefinition of a stream with %d consumers in %d bytes = %v, want fits = %t", c.n, len(value), err, c.fits)
 		}

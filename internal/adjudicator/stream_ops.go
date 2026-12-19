@@ -54,14 +54,14 @@ func (d *streamDecider) visibleAt(sch commitrequest.Schedule) (ids.EpochMicros, 
 
 // limitsKind returns the kind of the object of the events whose limits are
 // l, as the message and the metadata of an error name it.
-func limitsKind(l commitrequest.StreamLimits) (kind, objectType string) {
+func limitsKind(l commitrequest.StreamLimits) (kind dberr.Msg, objectType dberr.FieldValue) {
 	switch {
 	case l.IsSchedule:
-		return "schedule", "SCHEDULE"
+		return dberr.Sprintf("schedule"), dberr.Field(reasons.MetadataObjectType, "SCHEDULE")
 	case l.IsQueue:
-		return "queue", "QUEUE"
+		return dberr.Sprintf("queue"), dberr.Field(reasons.MetadataObjectType, "QUEUE")
 	}
-	return "stream", "STREAM"
+	return dberr.Sprintf("stream"), dberr.Field(reasons.MetadataObjectType, "STREAM")
 }
 
 // emit adds the event of e, after it makes room for it within the limits of
@@ -92,8 +92,7 @@ func (d *streamDecider) emit(e commitrequest.StreamEmit) kvstage.Step[struct{}] 
 		return kvstage.Fault[struct{}](fmt.Errorf("an EMIT to the stream %d says that it is a queue: %v, and a schedule: %v, and the catalog of the request says %v and %v", s.id, e.Limits.IsQueue, e.Limits.IsSchedule, queue, c.Limits.IsSchedule))
 	}
 	kind, objectType := limitsKind(e.Limits)
-	//msgcheck:allow the type and the name of an object are allowed in an error
-	meta := []dberr.FieldValue{dberr.Field(reasons.MetadataObjectType, objectType), dberr.Field(reasons.MetadataObjectName, e.Name)}
+	meta := []dberr.FieldValue{objectType, dberr.FieldIdent(reasons.MetadataObjectName, e.Name)}
 	ev := e.Event
 	if ev.HasName {
 		key, err := streamkey.StreamSchedByNameKey(s.id, tenant, ev.Name)
@@ -109,8 +108,7 @@ func (d *streamDecider) emit(e commitrequest.StreamEmit) kvstage.Step[struct{}] 
 			d.emits = append(d.emits, commitrequest.AssignedEmit{EventID: ev.EventID, Ignored: true})
 			return kvstage.Ready(struct{}{})
 		case v.IsSome():
-			//msgcheck:allow the message holds the kind and the name of an object, which the rule allows
-			return kvstage.Fault[struct{}](dberr.New(reasons.NamedEventExists, fmt.Sprintf("the tenant has a scheduled event with the same name in the %s %s, so the event is not emitted; write ON CONFLICT IGNORE to emit no event then", kind, e.Name), meta...))
+			return kvstage.Fault[struct{}](dberr.NewMsg(reasons.NamedEventExists, dberr.Sprintf("the tenant has a scheduled event with the same name in the %s %s, so the event is not emitted; write ON CONFLICT IGNORE to emit no event then", kind, e.Name), meta...))
 		}
 	}
 	visibleAt, scheduled, err := d.visibleAt(e.Schedule)
@@ -129,8 +127,7 @@ func (d *streamDecider) emit(e commitrequest.StreamEmit) kvstage.Step[struct{}] 
 		}
 		if !fits(tenantBytes(), size, most) {
 			testport.Scene(sceneTenantQuotaRejected)
-			//msgcheck:allow the message holds the kind and the name of an object, which the rule allows
-			return kvstage.Fault[struct{}](dberr.New(reasons.TenantQuotaExceeded, fmt.Sprintf("the tenant has %d bytes of events in the %s %s, and an event of %d bytes would pass the max_size_per_tenant of %d bytes", tenantBytes(), kind, e.Name, size, most), meta...))
+			return kvstage.Fault[struct{}](dberr.NewMsg(reasons.TenantQuotaExceeded, dberr.Sprintf("the tenant has %d bytes of events in the %s %s, and an event of %d bytes would pass the max_size_per_tenant of %d bytes", tenantBytes(), kind, e.Name, size, most), meta...))
 		}
 	}
 	shardBytes := func() uint64 { _, b := s.shard.Events(); return b }
@@ -151,8 +148,7 @@ func (d *streamDecider) emit(e commitrequest.StreamEmit) kvstage.Step[struct{}] 
 		}
 		if !fits(shardBytes(), size, most) {
 			testport.Scene(sceneStreamFullRejected)
-			//msgcheck:allow the message holds the kind and the name of an object, which the rule allows
-			return kvstage.Fault[struct{}](dberr.New(reasons.BufferFull, fmt.Sprintf("the %s %s has %d bytes of events on the shard, and an event of %d bytes would pass its max_size of %d bytes", kind, e.Name, shardBytes(), size, most), meta...))
+			return kvstage.Fault[struct{}](dberr.NewMsg(reasons.BufferFull, dberr.Sprintf("the %s %s has %d bytes of events on the shard, and an event of %d bytes would pass its max_size of %d bytes", kind, e.Name, shardBytes(), size, most), meta...))
 		}
 	}
 	if e.TickAtCommit {

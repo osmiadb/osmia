@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
@@ -129,7 +130,7 @@ func (e OutboxEmit) MaxWrites(src keyspace.Tenant) (int, error) {
 	b.add(outboxkey.OutboxHourRefKey(0), nil)
 	b.n += 2 * outboxkey.OutboxCountSize
 	b.add(outboxkey.OutboxGroupKey(g))
-	meta, err := outboxkey.MaxOutboxGroupMetaSize(e.TargetKind, len(e.TargetSchema), len(e.TargetName))
+	meta, err := outboxkey.MaxOutboxGroupMetaSize(e.TargetKind, len(e.TargetSchema.String()), len(e.TargetName.String()))
 	if err != nil {
 		return 0, err
 	}
@@ -159,11 +160,11 @@ type OutboxEmit struct {
 	// TENANT KEY, and NoTenant for a global Stream or Queue.
 	Dst keyspace.Tenant
 	// Target is the object ID of the target, TargetKind its kind, and
-	// TargetSchema and TargetName its namespace and its name, which the
-	// system view and the logs of the outbox show.
+	// TargetSchema and TargetName its validated namespace and name, which the
+	// system view, errors, and logs of the outbox show.
 	Target                   ids.ObjectID
 	TargetKind               outboxkey.OutboxTargetKind
-	TargetSchema, TargetName string
+	TargetSchema, TargetName dberr.Ident
 	// Payload is the event, without its emitted_at and its shard ID, which
 	// the commit gives it.
 	Payload outboxkey.OutboxPayload
@@ -186,12 +187,12 @@ type OutboxDeliverEvent struct {
 // it are stored, and it and the events after it wait.
 type OutboxDeliver struct {
 	Group outboxkey.OutboxGroup
-	// Name is the name of the target with its namespace, which an error
-	// names, and Limits its limits, from the catalog that built the
-	// request.
-	Name   string
+	// Name is the validated name of the target with its namespace, when known,
+	// which an error names, and Limits its limits, from the catalog that built
+	// the request.
+	Name   opt.Val[dberr.Ident]
 	Limits StreamLimits
-	Events []OutboxDeliverEvent
+	Events    []OutboxDeliverEvent
 }
 
 // OutboxDeliverKind is what an OutboxDeliver did with one event.
@@ -348,17 +349,39 @@ type TenantDrain struct {
 	Pending, DLQ, Scheduled, Outbox uint64
 }
 
-// The values of the metadata pendingCategory of TENANT_NOT_DRAINED.
+// PendingCategory is the kind of undrained events that metadata
+// pendingCategory of TENANT_NOT_DRAINED names.
+type PendingCategory uint8
+
+// The values of PendingCategory.
 const (
-	DrainPending   = "pending"
-	DrainDLQ       = "dlq"
-	DrainScheduled = "scheduled"
-	DrainOutbox    = "outbox"
+	DrainPending PendingCategory = iota + 1
+	DrainDLQ
+	DrainScheduled
+	DrainOutbox
 )
+
+// IdentName returns the metadata value of c, or "" for an unknown category.
+func (c PendingCategory) IdentName() string {
+	switch c {
+	case DrainPending:
+		return "pending"
+	case DrainDLQ:
+		return "dlq"
+	case DrainScheduled:
+		return "scheduled"
+	case DrainOutbox:
+		return "outbox"
+	}
+	return ""
+}
+
+// String returns the metadata value of c, as IdentName returns it.
+func (c PendingCategory) String() string { return c.IdentName() }
 
 // Undrained returns the first kind of d that has events, and its count.
 // drained is true when no kind has an event.
-func (d TenantDrain) Undrained() (category string, count uint64, drained bool) {
+func (d TenantDrain) Undrained() (category PendingCategory, count uint64, drained bool) {
 	switch {
 	case d.Pending > 0:
 		return DrainPending, d.Pending, false
@@ -369,5 +392,5 @@ func (d TenantDrain) Undrained() (category string, count uint64, drained bool) {
 	case d.Outbox > 0:
 		return DrainOutbox, d.Outbox, false
 	}
-	return "", 0, true
+	return 0, 0, true
 }

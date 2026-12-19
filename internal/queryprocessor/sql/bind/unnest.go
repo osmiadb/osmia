@@ -36,8 +36,10 @@ func (*Unnest) source() {}
 type ScheduledEvents struct {
 	Stream Stream
 	// As is the name of the item: the name that AS gives, or else the name
-	// of the Stream or the Queue.
-	As string
+	// of the Stream or the Queue. AsIdent carries its validated identifier
+	// for errors and logs.
+	As      string
+	AsIdent dberr.Ident
 }
 
 func (*ScheduledEvents) source() {}
@@ -48,8 +50,10 @@ func (*ScheduledEvents) source() {}
 type EventOwner struct {
 	catalog.DeadLetters
 	// Schema is the name of the namespace of the Consumer or the Queue, and
-	// Object its name. Name is the two joined by a dot.
+	// Object its name. Name is the two joined by a dot. NameIdent carries
+	// the validated qualified name for errors and logs.
 	Schema, Object, Name string
+	NameIdent            dberr.Ident
 	// Every is true when the statement reads the events of every tenant: a
 	// CROSS TENANT query. Otherwise the statement reads the events of the
 	// tenant of its transaction, which its run gives, or the events with no
@@ -57,13 +61,16 @@ type EventOwner struct {
 	Every bool
 	// As is the name of the item of FROM: the name that AS gives, or else
 	// the name of the Consumer or the Queue. It is empty for the DLQ that a
-	// REDRIVE or a DELETE FROM dead_letters() takes from.
-	As string
+	// REDRIVE or a DELETE FROM dead_letters() takes from. AsIdent carries
+	// the same name as a validated dberr.Ident.
+	As      string
+	AsIdent dberr.Ident
 	// EventsSchema and EventsObject are the name of the object of the
 	// events, the Stream of the Consumer or the Queue, with its namespace
 	// and in it. Reads holds the columns of the events that the statement
 	// reads, by their positions in Events.Columns.
 	EventsSchema, EventsObject string
+	EventsIdent                dberr.Ident
 	Reads                      *ColumnSet
 }
 
@@ -550,7 +557,7 @@ func (tableFunctions) ScheduledEvents(functions.Signature) tableKernel {
 		if err := sc.add(r, f.Pos()); err != nil {
 			return nil, err
 		}
-		return &ScheduledEvents{Stream: s, As: r.nameText()}, nil
+		return &ScheduledEvents{Stream: s, As: r.nameText(), AsIdent: r.nameIdent()}, nil
 	}
 }
 
@@ -590,6 +597,7 @@ func (tableFunctions) DeadLetters(functions.Signature) tableKernel {
 			return nil, err
 		}
 		src.As = r.nameText()
+		src.AsIdent = r.nameIdent()
 		return src, nil
 	}
 }
@@ -618,7 +626,7 @@ func (b binder) eventOwner(name *syntax.ObjectName, pos int) (*EventOwner, error
 	}
 	full := nsName + "." + name.Name.Name
 	if !found || (target.Kind != catalog.KindConsumer && target.Kind != catalog.KindQueue && target.Kind != catalog.KindSchedule) {
-		return nil, at(notFound(catalog.ObjectConsumer, full), pos)
+		return nil, at(catalog.NotFound(catalog.ObjectConsumer, dberr.Qualified(nameIdent("schema", nsName), dberr.IdentOf(name.Name))), pos)
 	}
 	d, found, err := b.catalog.Uses.Descriptor(target.ID)
 	if err != nil {
@@ -650,19 +658,25 @@ func (b binder) eventOwner(name *syntax.ObjectName, pos int) (*EventOwner, error
 	if target.Kind == catalog.KindQueue || target.Kind == catalog.KindSchedule {
 		kind = target.Kind
 	}
-	across, err := b.checkEventsAccess(catalog.StreamRef{Kind: kind, ID: dl.EventsObjectID, Events: events, Name: full})
+	across, err := b.checkEventsAccess(catalog.StreamRef{Kind: kind, ID: dl.EventsObjectID, Events: events, Name: full, NameIdent: qualifiedIdent(full)})
 	if err != nil {
 		return nil, at(err, pos)
 	}
 	b.readsAcross(across)
+	var eventsIdent dberr.Ident
+	if eventsSchema != "" && eventsObject != "" {
+		eventsIdent = dberr.Qualified(nameIdent("schema", eventsSchema), nameIdent("object", eventsObject))
+	}
 	return &EventOwner{
 		DeadLetters:  dl,
 		Schema:       nsName,
 		Object:       name.Name.Name,
 		Name:         full,
+		NameIdent:    qualifiedIdent(full),
 		Every:        b.cross,
 		EventsSchema: eventsSchema,
 		EventsObject: eventsObject,
+		EventsIdent:  eventsIdent,
 		Reads:        newColumnSet(len(events.Columns)),
 	}, nil
 }
@@ -707,6 +721,7 @@ func (tableFunctions) UnsettledEvents(functions.Signature) tableKernel {
 			return nil, err
 		}
 		src.As = r.nameText()
+		src.AsIdent = r.nameIdent()
 		return src, nil
 	}
 }

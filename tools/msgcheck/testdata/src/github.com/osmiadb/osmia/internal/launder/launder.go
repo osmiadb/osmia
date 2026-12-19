@@ -4,6 +4,8 @@ import (
 	"unsafe"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/named"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -175,4 +177,9 @@ func forgeValidName(s string) {
 	_, _ = types.ParseOutputName(s, true)   // want `types\.ParseName and types\.ParseOutputName may be used only`
 	f := types.ParseName                    // want `types\.ParseName and types\.ParseOutputName may be used only`
 	_ = f
+}
+
+func forgeRestrictedConstructors(b [16]byte, s string) {
+	_ = fencetoken.NewFenceID(b)         // want `fencetoken\.NewFenceID may be used only`
+	_, _ = outboxkey.ParseTargetIdent(s) // want `outboxkey\.ParseTargetIdent may be used only`
 }

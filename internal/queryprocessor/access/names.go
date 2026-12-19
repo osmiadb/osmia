@@ -1,6 +1,7 @@
 package access
 
 import (
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
@@ -19,17 +20,21 @@ import (
 // namespace. Its name has every column of the key, and no path: EXPLAIN shows
 // no row for it.
 type keyRead struct {
-	def  *catalog.Table
-	name string
-	key  catalog.Key
+	def       *catalog.Table
+	name      string
+	nameIdent dberr.Ident
+	key       catalog.Key
 }
 
 // keyOf returns the source of a read of the key k of t.
-func keyOf(t Table, k catalog.Key) keyRead { return keyRead{def: t.Def, name: t.Name, key: k} }
+func keyOf(t Table, k catalog.Key) keyRead {
+	return keyRead{def: t.Def, name: t.Name, nameIdent: t.NameIdent, key: k}
+}
 
 func (r keyRead) ReadName() catalog.ReadName {
-	n := catalog.ReadName{ObjectType: catalog.ObjectTable}
+	n := catalog.ReadName{ObjectType: catalog.ObjectTable, FullIdent: r.nameIdent}
 	n.Schema, n.Object = catalog.SplitName(r.name)
 	n.KeyType, n.KeyName, n.RangeColumns = catalog.KeyName(r.def, r.key, -1)
+	n.KeyNameIdent, n.RangeColumnIdents = catalog.KeyNameIdent(r.def, r.key, -1)
 	return n
 }

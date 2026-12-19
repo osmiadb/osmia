@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -266,7 +267,15 @@ func checkEventsEntry(b *batchRun, got sqlmodel.EventDef, names map[string]catal
 // before it, as ADD COLUMN gives it.
 func withOrigin(t *testing.T, c catalog.Column, v types.Value) catalog.Column {
 	t.Helper()
-	b, err := access.OriginDefault(catalog.ObjectStream, "public.alt_ev_s", c, v)
+	nsID, err := types.ParseName("schema", "public")
+	if err != nil {
+		t.Fatal(err)
+	}
+	objID, err := types.ParseName("object", "alt_ev_s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := access.OriginDefaultIdent(catalog.KindStream, "public.alt_ev_s", dberr.Qualified(dberr.IdentOf(nsID), dberr.IdentOf(objID)), c, v)
 	if err != nil {
 		t.Fatal(err)
 	}

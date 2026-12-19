@@ -238,8 +238,11 @@ func (r *dropRun) commit(ctx context.Context, sh Shard, op commitrequest.StreamO
 	ans, err := r.e.committer.CommitDrop(ctx, sh.ID(), op, CommitPolicy{
 		Aborted: func(commitrequest.Answer) error {
 			// The request did not run, so it is safe to send again.
-			//msgcheck:allow the ID of a shard is the name of an object of the node
-			return dberr.New(reasons.LeaderUnavailable, fmt.Sprintf("the leader of shard %q aborted a request of DROP OUTBOX; run the statement again", sh.ID()))
+			shardMsg := dberr.Sprintf("unknown")
+			if sn, ok := shardmap.ShardNameOf(sh.ID()); ok {
+				shardMsg = dberr.Sprintf("%q", dberr.IdentOf(sn))
+			}
+			return dberr.NewMsg(reasons.LeaderUnavailable, dberr.Sprintf("the leader of shard %s aborted a request of DROP OUTBOX; run the statement again", shardMsg))
 		},
 		Committed: func(_ context.Context, ans commitrequest.Answer) error {
 			if ans.LSN != 0 {

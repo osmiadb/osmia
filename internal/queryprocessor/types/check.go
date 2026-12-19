@@ -164,17 +164,17 @@ func TypeOf(v Value) (Type, error) {
 	case Decimal:
 		return Type{kind: Decimal, precision: decimal.MaxDigits, scale: v.scale}, nil
 	case Array:
-		elem, err := joinAll(v.elems, 0, 1, "the elements of the Array")
+		elem, err := joinAll(v.elems, 0, 1, dberr.Sprintf("the elements of the Array"))
 		if err != nil {
 			return Type{}, err
 		}
 		return Type{kind: Array, elem: &elem}, nil
 	case Map:
-		key, err := joinAll(v.elems, 0, 2, "the keys of the Map")
+		key, err := joinAll(v.elems, 0, 2, dberr.Sprintf("the keys of the Map"))
 		if err != nil {
 			return Type{}, err
 		}
-		value, err := joinAll(v.elems, 1, 2, "the values of the Map")
+		value, err := joinAll(v.elems, 1, 2, dberr.Sprintf("the values of the Map"))
 		if err != nil {
 			return Type{}, err
 		}
@@ -197,7 +197,7 @@ func TypeOf(v Value) (Type, error) {
 
 // joinAll returns the type of the values values[first], values[first+step],
 // and so on together. what names them in the error.
-func joinAll(values []Value, first, step int, what string) (Type, error) {
+func joinAll(values []Value, first, step int, what dberr.Msg) (Type, error) {
 	var t Type
 	for i := first; i < len(values); i += step {
 		u, err := TypeOf(values[i])
@@ -206,8 +206,7 @@ func joinAll(values []Value, first, step int, what string) (Type, error) {
 		}
 		var ok bool
 		if t, ok = join(t, u); !ok {
-			//msgcheck:allow what is a constant of the callers, and the types have only the names of kinds
-			return Type{}, dberr.New(reasons.TypeMismatch, fmt.Sprintf("%s have different types, such as %s and %s; they have one type", what, t, u))
+			return Type{}, dberr.NewMsg(reasons.TypeMismatch, dberr.Sprintf("%s have different types, such as %s and %s; they have one type", what, dberr.IdentOf(t), dberr.IdentOf(u)))
 		}
 	}
 	return t, nil
@@ -302,8 +301,7 @@ func (t Type) Check(v Value) error {
 	switch t.kind {
 	case Decimal:
 		if !v.AsDecimal().FitsIn(int(t.precision), int(t.scale)) {
-			//msgcheck:allow the name of a type holds no value of the data
-			return dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("the value does not fit %s: it has more than %d digits after the point, or more than %d digits before it", t, t.scale, t.precision-t.scale))
+			return dberr.NewMsg(reasons.ValueOutOfRange, dberr.Sprintf("the value does not fit %s: it has more than %d digits after the point, or more than %d digits before it", dberr.IdentOf(t), t.scale, t.precision-t.scale))
 		}
 	case String:
 		if !utf8.ValidString(v.s) {
@@ -315,16 +313,16 @@ func (t Type) Check(v Value) error {
 				return dberr.New(reasons.InvalidValue, fmt.Sprintf("the element %d of the Array is NULL; an Array has no NULL element", i+1))
 			}
 			if err := t.elem.Check(e); err != nil {
-				return within(err, fmt.Sprintf("the element %d of the Array", i+1))
+				return within(err, dberr.Sprintf("the element %d of the Array", i+1))
 			}
 		}
 	case Map:
 		for i := 0; i < len(v.elems); i += 2 {
 			if err := t.key.Check(v.elems[i]); err != nil {
-				return within(err, fmt.Sprintf("the key of the entry %d of the Map", i/2+1))
+				return within(err, dberr.Sprintf("the key of the entry %d of the Map", i/2+1))
 			}
 			if err := t.elem.Check(v.elems[i+1]); err != nil {
-				return within(err, fmt.Sprintf("the value of the entry %d of the Map", i/2+1))
+				return within(err, dberr.Sprintf("the value of the entry %d of the Map", i/2+1))
 			}
 		}
 	case Struct:
@@ -333,7 +331,8 @@ func (t Type) Check(v Value) error {
 		}
 		for i, f := range t.fields {
 			if err := f.Type.Check(v.elems[i]); err != nil {
-				return within(err, "the field "+f.Name+" of the Struct")
+				fn, _ := t.FieldName(i)
+				return within(err, dberr.Sprintf("the field %s of the Struct", dberr.IdentOf(fn)))
 			}
 		}
 	case Bool, Int64, Uint64, Float64, Bytes, UUID, Timestamp, Date, Interval, JSON, Nominal:
@@ -344,11 +343,10 @@ func (t Type) Check(v Value) error {
 // within returns err, an error of a part of a value, with place, which
 // names the part, in front of its message. It keeps the reason and the
 // metadata of err.
-func within(err error, place string) error {
+func within(err error, place dberr.Msg) error {
 	var e *dberr.Error
 	if errors.As(err, &e) {
-		//msgcheck:allow place names a part of a value by its position or by the name of a field
-		return e.Within(place)
+		return e.WithinMsg(place)
 	}
 	return fmt.Errorf("%s: %w", place, err)
 }

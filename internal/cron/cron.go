@@ -79,16 +79,16 @@ type Schedule struct {
 
 // field is one field of a cron expression.
 type field struct {
-	name     string
+	name     dberr.Msg
 	min, max int
 }
 
 var fields = [5]field{
-	{"minute", 0, 59},
-	{"hour", 0, 23},
-	{"day-of-month", 1, 31},
-	{"month", 1, 12},
-	{"day-of-week", 0, 6},
+	{dberr.Sprintf("minute"), 0, 59},
+	{dberr.Sprintf("hour"), 0, 23},
+	{dberr.Sprintf("day-of-month"), 1, 31},
+	{dberr.Sprintf("month"), 1, 12},
+	{dberr.Sprintf("day-of-week"), 0, 6},
 }
 
 // Parse reads the 5-field cron expression expr in the zone of the IANA name
@@ -153,8 +153,7 @@ func parseField(text string, f field) (uint64, error) {
 	var mask uint64
 	for item := range strings.SplitSeq(text, ",") {
 		if item == "" {
-			//msgcheck:allow the name of the field comes from the constant list of the fields
-			return 0, dberr.New(reasons.InvalidValue, fmt.Sprintf("the %s field of the cron expression has an empty item in its list", f.name))
+			return 0, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the %s field of the cron expression has an empty item in its list", f.name))
 		}
 		rng, stepText, hasStep := strings.Cut(item, "/")
 		lo, hi := f.min, f.max
@@ -170,20 +169,17 @@ func parseField(text string, f field) (uint64, error) {
 					return 0, err
 				}
 				if hi < lo {
-					//msgcheck:allow the name of the field comes from the constant list of the fields
-					return 0, dberr.New(reasons.InvalidValue, fmt.Sprintf("the %s field of the cron expression has the range %d-%d, whose start is after its end", f.name, lo, hi))
+					return 0, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the %s field of the cron expression has the range %d-%d, whose start is after its end", f.name, lo, hi))
 				}
 			} else if hasStep {
-				//msgcheck:allow the name of the field comes from the constant list of the fields
-				return 0, dberr.New(reasons.InvalidValue, fmt.Sprintf("the %s field of the cron expression has a step after a single number; write a step after * or a range a-b", f.name))
+				return 0, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the %s field of the cron expression has a step after a single number; write a step after * or a range a-b", f.name))
 			}
 		}
 		step := 1
 		if hasStep {
 			n, err := strconv.Atoi(stepText)
 			if err != nil || !digitsOnly(stepText) || n < 1 || n > f.max-f.min+1 {
-				//msgcheck:allow the name of the field comes from the constant list of the fields
-				return 0, dberr.New(reasons.InvalidValue, fmt.Sprintf("the step of the %s field of the cron expression is not a number from 1 to %d", f.name, f.max-f.min+1))
+				return 0, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the step of the %s field of the cron expression is not a number from 1 to %d", f.name, f.max-f.min+1))
 			}
 			step = n
 		}
@@ -197,13 +193,11 @@ func parseField(text string, f field) (uint64, error) {
 // parseNumber reads one decimal number of the field f.
 func parseNumber(text string, f field) (int, error) {
 	if !digitsOnly(text) {
-		//msgcheck:allow the name of the field comes from the constant list of the fields
-		return 0, dberr.New(reasons.InvalidValue, fmt.Sprintf("the %s field of the cron expression has an item that is not *, a number, a range a-b, or a step */n or a-b/n; names, ?, L, W, #, and @ aliases are not allowed", f.name))
+		return 0, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the %s field of the cron expression has an item that is not *, a number, a range a-b, or a step */n or a-b/n; names, ?, L, W, #, and @ aliases are not allowed", f.name))
 	}
 	n, err := strconv.Atoi(text)
 	if err != nil || n < f.min || n > f.max {
-		//msgcheck:allow the name of the field comes from the constant list of the fields
-		return 0, dberr.New(reasons.InvalidValue, fmt.Sprintf("the %s field of the cron expression has a value outside %d to %d", f.name, f.min, f.max))
+		return 0, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the %s field of the cron expression has a value outside %d to %d", f.name, f.min, f.max))
 	}
 	return n, nil
 }

@@ -3,8 +3,6 @@ package access
 import (
 	"bytes"
 	"errors"
-	"fmt"
-	"strings"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
@@ -70,16 +68,21 @@ var errDuplicateEntry = errors.New("another row has the values of the entry")
 // uniqueViolation returns the UNIQUE_VIOLATION error of two rows of the
 // table t with the same values in the columns of the unique constraint u.
 func uniqueViolation(t Table, u catalog.Unique) error {
-	names := make([]string, len(u.Columns))
-	for i, id := range u.Columns {
+	var names dberr.Msg
+	first := true
+	for _, id := range u.Columns {
+		var col dberr.Ident
 		if pos, found := t.Def.ColumnIndex(id); found {
-			names[i] = t.Def.Columns[pos].Name
+			col = dberr.IdentOf(t.Def.Columns[pos])
+		}
+		if first {
+			names = dberr.Sprintf("%s", col)
+			first = false
+		} else {
+			names = dberr.Sprintf("%s, %s", names, col)
 		}
 	}
-	//msgcheck:allow the message and the metadata hold the names of a table, of columns, and of a constraint, which the rule allows
-	return dberr.New(reasons.UniqueViolation, fmt.Sprintf("two rows of the table %s have the same values in the columns %s; the constraint %s keeps them unique", t.Name, strings.Join(names, ", "), u.Name),
-		//msgcheck:allow the name of a table is allowed in an error
-		dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable), dberr.Field(reasons.MetadataObjectName, t.Name),
-		//msgcheck:allow the name of a constraint is allowed in an error
-		dberr.Field(reasons.MetadataConstraint, u.Name))
+	return dberr.NewMsg(reasons.UniqueViolation, dberr.Sprintf("two rows of the table %s have the same values in the columns %s; the constraint %s keeps them unique", t.NameIdent, names, dberr.IdentOf(u)),
+		dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable), dberr.FieldIdent(reasons.MetadataObjectName, t.NameIdent),
+		dberr.FieldIdent(reasons.MetadataConstraint, dberr.IdentOf(u)))
 }

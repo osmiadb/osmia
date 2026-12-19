@@ -14,6 +14,9 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
+// PathIdent returns the validated identifier for p.Name.
+func (p *Path) PathIdent() dberr.Ident { return p.pathIdent }
+
 // Path is a table-reading hop of a LINK path in a statement: the read of the
 // target row by primary key for one (origin relation, path name) pair.
 type Path struct {
@@ -302,7 +305,7 @@ func (b binder) followLinkStep(h *linkHandle, name *syntax.Ident, depth int, sc 
 		nextH, err := b.stepLink(h, &nextLnk, name.At, depth, sc)
 		return nil, nextH, err
 	}
-	return nil, nil, notFound(catalog.ObjectColumn, h.targetSchema+"."+h.targetObject+"."+name.Name)
+	return nil, nil, notFoundIdent(catalog.ObjectColumn, dberr.Qualified(qualifiedIdent(h.targetSchema+"."+h.targetObject), dberr.IdentOf(name)))
 }
 
 // linkColumn resolves column pos of h.targetDef from linkHandle h.
@@ -355,7 +358,7 @@ func (b binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr,
 		deps = append(deps, tenantExpr)
 	}
 	keys := h.keys
-	relName := h.rel.nameText()
+	relIdent := h.rel.nameIdent()
 	enforced := h.link.Enforced
 	x := newExpr(typ, func(row []types.Value, env *Env) (types.Value, error) {
 		keyVals := make([]types.Value, len(keys))
@@ -369,7 +372,7 @@ func (b binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr,
 			}
 			keyVals[i] = v
 		}
-		tenantID, err := evalTenantID(p, tenantExpr, relName, row, env)
+		tenantID, err := evalTenantID(p, tenantExpr, relIdent, row, env)
 		if err != nil {
 			return types.Value{}, err
 		}
@@ -398,7 +401,7 @@ func (b binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr,
 				}
 				keyVals[i] = v
 			}
-			tid, err := evalTenantID(p, tenantExpr, relName, row, env)
+			tid, err := evalTenantID(p, tenantExpr, relIdent, row, env)
 			if err != nil {
 				return nil, "", false, err
 			}
@@ -563,7 +566,7 @@ func (b binder) stepLink(h *linkHandle, nextLnk *catalog.Link, at, depth int, sc
 // evalTenantID evaluates tenantExpr (when non-nil), the tenant column of the
 // row that follows the path p, and validates it as a tenant ID of the tenant
 // type of the target of p, which is the tenant type of the row.
-func evalTenantID(p *Path, tenantExpr *Expr, relName string, row []types.Value, env *Env) (string, error) {
+func evalTenantID(p *Path, tenantExpr *Expr, relIdent dberr.Ident, row []types.Value, env *Env) (string, error) {
 	if tenantExpr == nil {
 		return "", nil
 	}
@@ -571,7 +574,7 @@ func evalTenantID(p *Path, tenantExpr *Expr, relName string, row []types.Value, 
 	if err != nil {
 		return "", err
 	}
-	id, err := tenant.Of(p.Target.Def.TenantTypeID(), tv, "the tenant column of a row of "+relName)
+	id, err := tenant.OfMsg(p.Target.Def.TenantTypeID(), tv, dberr.Sprintf("the tenant column of a row of %s", relIdent))
 	if err != nil {
 		return "", err
 	}
@@ -752,14 +755,14 @@ func (b binder) compileLinkProject(h *linkHandle, items []*syntax.ProjectItem, a
 		}
 	}
 
-	relName := h.rel.nameText()
+	relIdent := h.rel.nameIdent()
 	enforced := h.link.Enforced
 	var relPfs []relPrefetch
 	if p != nil {
 		relPfs = appendRelPrefetch(relPfs, relPrefetch{
 			path: p,
 			keyFn: func(keyVals, row []types.Value, env *Env) ([]types.Value, string, bool, error) {
-				tid, err := evalTenantID(p, tenantExpr, relName, row, env)
+				tid, err := evalTenantID(p, tenantExpr, relIdent, row, env)
 				if err != nil {
 					return nil, "", false, err
 				}
@@ -774,7 +777,7 @@ func (b binder) compileLinkProject(h *linkHandle, items []*syntax.ProjectItem, a
 			keyFn: func(keyVals, row []types.Value, env *Env) ([]types.Value, string, bool, error) {
 				var targetRow []types.Value
 				if p != nil {
-					tid, err := evalTenantID(p, tenantExpr, relName, row, env)
+					tid, err := evalTenantID(p, tenantExpr, relIdent, row, env)
 					if err != nil {
 						return nil, "", false, err
 					}
@@ -800,7 +803,7 @@ func (b binder) compileLinkProject(h *linkHandle, items []*syntax.ProjectItem, a
 		eval: func(keyVals, row []types.Value, env *Env) (types.Value, error) {
 			var targetRow []types.Value
 			if p != nil {
-				tenantID, err := evalTenantID(p, tenantExpr, relName, row, env)
+				tenantID, err := evalTenantID(p, tenantExpr, relIdent, row, env)
 				if err != nil {
 					return types.Value{}, err
 				}
@@ -863,7 +866,7 @@ func (b binder) compileLinkProjectItem(h *linkHandle, item *syntax.ProjectItem, 
 	}
 	nextLnk, ok := h.targetDef.LinkByName(first.Name)
 	if !ok {
-		return types.Type{}, nil, false, 0, false, nil, nil, notFound(catalog.ObjectColumn, h.targetSchema+"."+h.targetObject+"."+first.Name)
+		return types.Type{}, nil, false, 0, false, nil, nil, notFoundIdent(catalog.ObjectColumn, dberr.Qualified(qualifiedIdent(h.targetSchema+"."+h.targetObject), dberr.IdentOf(first)))
 	}
 	// Resolve a nested link step inside h.(...), where h is guaranteed non-NULL.
 	return b.compileNestedLinkProjectItem(h, &nextLnk, item, depth, sc)
@@ -1029,7 +1032,7 @@ func (b binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Lin
 			}
 		}
 	}
-	relName := child.rel.nameText()
+	relIdent := child.rel.nameIdent()
 	childEnforced := child.link.Enforced
 	var outPfs []itemPrefetch
 	if childPath != nil {
@@ -1040,7 +1043,7 @@ func (b binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Lin
 				if err != nil || !ok {
 					return nil, "", ok, err
 				}
-				tid, err := evalTenantID(childPath, childTenant, relName, row, env)
+				tid, err := evalTenantID(childPath, childTenant, relIdent, row, env)
 				if err != nil {
 					return nil, "", false, err
 				}
@@ -1059,7 +1062,7 @@ func (b binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Lin
 				}
 				var childRow []types.Value
 				if childPath != nil {
-					tid, err := evalTenantID(childPath, childTenant, relName, row, env)
+					tid, err := evalTenantID(childPath, childTenant, relIdent, row, env)
 					if err != nil {
 						return nil, "", false, err
 					}
@@ -1086,7 +1089,7 @@ func (b binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Lin
 		}
 		var childRow []types.Value
 		if childPath != nil {
-			tenantID, err := evalTenantID(childPath, childTenant, relName, row, env)
+			tenantID, err := evalTenantID(childPath, childTenant, relIdent, row, env)
 			if err != nil {
 				return types.Value{}, err
 			}
@@ -1325,7 +1328,7 @@ func (b binder) linkDefinition(id catalog.ObjectID) (*catalog.Table, error) {
 // TenantScope of the request, as useTable gives a table that a statement
 // names.
 func (b binder) pathTable(def *catalog.Table, schema, object string) Table {
-	return Table{TableRef: catalog.TableRef{Def: def, Name: schema + "." + object}, Scoped: b.scope.HasTenant, Schema: schema, Object: object, As: object}
+	return Table{TableRef: catalog.TableRef{Def: def, Name: schema + "." + object, NameIdent: dberr.Qualified(nameIdent("schema", schema), nameIdent("table", object))}, Scoped: b.scope.HasTenant, Schema: schema, Object: object, As: object}
 }
 
 // path returns the deduplicated Path of the statement for linkHandle h,

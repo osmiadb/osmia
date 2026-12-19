@@ -10,6 +10,8 @@ import (
 
 	"connectrpc.com/connect/v2"
 
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 	"github.com/osmiadb/osmia/internal/logging"
 )
 
@@ -32,8 +34,7 @@ func traceInterceptor(d Deps) connect.ServerInterceptor {
 			}
 			ctx = logging.WithTraceID(ctx, requestTraceID(header))
 			err := next(ctx, spec, stream)
-			//msgcheck:allow the name of the method of the service and the name of the gRPC code are names that the server defines
-			d.Logger.Debug(ctx, "request ended", slog.String("method", rpcName(spec.Procedure)), slog.String("grpc_code", grpcCode(err)))
+			d.Logger.Debug(ctx, "request ended", slog.Any("method", rpcName(spec.Procedure)), slog.Any("grpc_code", grpcCode(err)))
 			return err
 		}
 	}
@@ -109,18 +110,85 @@ func newTraceID() string {
 
 // rpcName returns the name of the RPC of the procedure, such as
 // GetServerInfo for "/osmia.v1.DatabaseService/GetServerInfo".
-func rpcName(procedure string) string {
-	return procedure[strings.LastIndex(procedure, "/")+1:]
+func rpcName(procedure string) dberr.Msg {
+	switch procedure {
+	case osmiav1connect.DatabaseServiceQueryProcedure:
+		return dberr.Sprintf("Query")
+	case osmiav1connect.DatabaseServiceExecuteTxProcedure:
+		return dberr.Sprintf("ExecuteTx")
+	case osmiav1connect.DatabaseServiceTransactionProcedure:
+		return dberr.Sprintf("Transaction")
+	case osmiav1connect.DatabaseServiceConsumeProcedure:
+		return dberr.Sprintf("Consume")
+	case osmiav1connect.DatabaseServiceExtendProcedure:
+		return dberr.Sprintf("Extend")
+	case osmiav1connect.DatabaseServiceControlProcedure:
+		return dberr.Sprintf("Control")
+	case osmiav1connect.DatabaseServiceExecuteCatalogTxProcedure:
+		return dberr.Sprintf("ExecuteCatalogTx")
+	case osmiav1connect.DatabaseServiceStartJobProcedure:
+		return dberr.Sprintf("StartJob")
+	case osmiav1connect.DatabaseServiceControlJobProcedure:
+		return dberr.Sprintf("ControlJob")
+	case osmiav1connect.DatabaseServiceGetServerInfoProcedure:
+		return dberr.Sprintf("GetServerInfo")
+	case osmiav1connect.TestServiceAdvanceClockProcedure:
+		return dberr.Sprintf("AdvanceClock")
+	case osmiav1connect.TestServiceFreezeClockProcedure:
+		return dberr.Sprintf("FreezeClock")
+	case osmiav1connect.TestServiceUnfreezeClockProcedure:
+		return dberr.Sprintf("UnfreezeClock")
+	case osmiav1connect.TestServiceGetClockProcedure:
+		return dberr.Sprintf("GetClock")
+	default:
+		return dberr.Sprintf("unknown")
+	}
 }
 
 // grpcCode returns the name of the gRPC code of the result err of a request,
 // such as "ok" or "unimplemented".
-func grpcCode(err error) string {
+func grpcCode(err error) dberr.Msg {
 	if err == nil {
-		return "ok"
+		return dberr.Sprintf("ok")
 	}
+	code := connect.CodeUnknown
 	if ce, ok := errors.AsType[*connect.Error](err); ok {
-		return ce.Code().String()
+		code = ce.Code()
 	}
-	return connect.CodeUnknown.String()
+	switch code {
+	case connect.CodeCanceled:
+		return dberr.Sprintf("canceled")
+	case connect.CodeUnknown:
+		return dberr.Sprintf("unknown")
+	case connect.CodeInvalidArgument:
+		return dberr.Sprintf("invalid_argument")
+	case connect.CodeDeadlineExceeded:
+		return dberr.Sprintf("deadline_exceeded")
+	case connect.CodeNotFound:
+		return dberr.Sprintf("not_found")
+	case connect.CodeAlreadyExists:
+		return dberr.Sprintf("already_exists")
+	case connect.CodePermissionDenied:
+		return dberr.Sprintf("permission_denied")
+	case connect.CodeResourceExhausted:
+		return dberr.Sprintf("resource_exhausted")
+	case connect.CodeFailedPrecondition:
+		return dberr.Sprintf("failed_precondition")
+	case connect.CodeAborted:
+		return dberr.Sprintf("aborted")
+	case connect.CodeOutOfRange:
+		return dberr.Sprintf("out_of_range")
+	case connect.CodeUnimplemented:
+		return dberr.Sprintf("unimplemented")
+	case connect.CodeInternal:
+		return dberr.Sprintf("internal")
+	case connect.CodeUnavailable:
+		return dberr.Sprintf("unavailable")
+	case connect.CodeDataLoss:
+		return dberr.Sprintf("data_loss")
+	case connect.CodeUnauthenticated:
+		return dberr.Sprintf("unauthenticated")
+	default:
+		return dberr.Sprintf("unknown")
+	}
 }

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
@@ -57,7 +58,7 @@ func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, b
 		return fmt.Errorf("build the rows of the table %d again: the rows are of the type %T, which package access does not build", def.ID, r)
 	}
 	old := rw.t.Def
-	t := Prepare(catalog.TableRef{Def: def, Name: rw.t.Name})
+	t := Prepare(catalog.TableRef{Def: def, Name: rw.t.Name, NameIdent: rw.t.NameIdent})
 	t.Tenant = rw.t.Tenant
 	removed := map[string]*Row{}
 	for _, ch := range changes {
@@ -107,7 +108,7 @@ func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, b
 			if c.Old == nil {
 				continue
 			}
-			_, sameTenant, err := changeTenant(def, rw.t.Name, c)
+			_, sameTenant, err := changeTenant(def, rw.t.NameIdent, c)
 			if err != nil {
 				return err
 			}
@@ -296,7 +297,7 @@ func (Builder) Counter(def *catalog.Table, key []byte) (bool, error) {
 func (cw *changeWriter) rebuilt(c Change, pc preparedChange, written [][]writtenEntry) error {
 	held := cw.scope()
 	defer held.release()
-	ec, err := cw.sized(c, pc, rebuiltRow, held)
+	ec, err := cw.sized(c, pc, dberr.Sprintf(rebuiltRow), held)
 	if err != nil {
 		return err
 	}

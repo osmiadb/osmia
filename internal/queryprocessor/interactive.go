@@ -484,9 +484,8 @@ func interactiveConflict(c conflictError) error {
 		return dberr.New(reasons.TxConflict, "the transaction committed nothing, because its snapshot is before the history of the committed writes of the leader, which begins at the start of its term, so its conflicts cannot be checked; run the transaction again from its begin")
 	case commitrequest.Conflict:
 	}
-	if read := conflictRead(c.read); read != "" {
-		//msgcheck:allow the words name a table, a key, and columns, which an error can hold
-		return dberr.New(reasons.TxConflict, fmt.Sprintf("the transaction committed nothing, because a transaction that committed after its snapshot wrote into a range that it read: %s; run the transaction again from its begin", read),
+	if read, ok := conflictRead(c.read); ok {
+		return dberr.NewMsg(reasons.TxConflict, dberr.Sprintf("the transaction committed nothing, because a transaction that committed after its snapshot wrote into a range that it read: %s; run the transaction again from its begin", read),
 			conflictFields(c.read, nil)...)
 	}
 	return dberr.New(reasons.TxConflict, "the transaction committed nothing, because a transaction that committed after its snapshot wrote into a range that it read; run the transaction again from its begin")

@@ -23,14 +23,17 @@
 //     in error causes,
 //   - (*halt.Halter).Stop and halt.Record: tainted data in error causes,
 //   - Error.Within of dberr: the text in front of the message,
-//   - dberr.Field, dberr.FieldIdent, dberr.FieldInt, and dberr.FieldUint: the
-//     value of the field of the metadata,
+//   - dberr.Field, dberr.FieldIdent, dberr.FieldInt, dberr.FieldUint, and
+//     dberr.FieldMsg: the value of the field of the metadata,
+//   - dberr.Const: the constant text,
 //   - dberr.Sprintf: the format, which is a constant, and each argument,
 //   - Logger.Debug of internal/logging: the message, and the key and the
 //     value of each attribute, which a call of a function of log/slog
 //     builds,
 //   - each function of internal/gen/defs/events that returns a Record:
-//     each argument.
+//     each argument, except that the third argument of events.ServerStarted
+//     may be a zero-argument call to (config.Config).Settings() on a
+//     non-tainted receiver because Settings omits Secret fields.
 //
 // It follows the parameters of a function at any number of parameters.
 //
@@ -45,8 +48,10 @@
 // reports a composite literal of the type with an element, a conversion that
 // can make one or a pointer that changes one, and a write of the field that
 // its IdentName returns, or an address of that field. So only the package of
-// the type puts a text into its name. No
-// //msgcheck:allow silences these reports.
+// the type puts a text into its name. It also restricts types.ParseName and
+// types.ParseOutputName, fencetoken.NewFenceID, and outboxkey.ParseTargetIdent
+// to their audited caller packages and tests. No //msgcheck:allow silences
+// these reports.
 //
 // It does not check test files.
 //

@@ -66,7 +66,7 @@ type selectPart struct {
 // with DISTINCT and UNION. The planner then evaluates the items before it
 // sorts.
 func (sel *selectPart) orderByResult() {
-	sel.sc = sel.sc.resultScope(sel.query.Columns)
+	sel.sc = sel.sc.resultScope(sel.query.Columns, sel.query.colIDs)
 	sel.aliases = nil
 	sel.query.OrderByResult = true
 }

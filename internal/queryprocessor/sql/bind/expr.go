@@ -266,7 +266,7 @@ func (x *Expr) Eval(row []types.Value, env *Env) (types.Value, error) { return x
 // in its rows gives it to the parts above it this way, so that they do not
 // evaluate x again.
 func (x *Expr) Stored(slot int) *Expr {
-	return &Expr{typ: x.typ, Origin: opt.Some(LocalColumn(slot)), Deps: x.Deps, Queries: x.Queries, form: OtherForm{}, name: x.name, eval: func(row []types.Value, _ *Env) (types.Value, error) { return row[slot], nil }}
+	return &Expr{typ: x.typ, Origin: opt.Some(LocalColumn(slot)), Deps: x.Deps, Queries: x.Queries, form: OtherForm{}, name: x.name, nameID: x.nameID, eval: func(row []types.Value, _ *Env) (types.Value, error) { return row[slot], nil }}
 }
 
 // newExpr returns the expression of the type typ that eval evaluates from

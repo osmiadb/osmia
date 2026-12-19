@@ -203,12 +203,12 @@ func (s *scope) sibling() *scope {
 }
 
 // resultScope returns a scope of the query level of s whose one relation
-// holds the columns cols of the rows of a result, in their order: the
-// expressions of the scope read a row of the result. A column with no name
-// has no name to read it by.
-func (s *scope) resultScope(cols []Column) *scope {
+// holds the columns cols of the rows of a result, in their order, with the
+// error identifiers colIDs: the expressions of the scope read a row of the
+// result. A column with no name has no name to read it by.
+func (s *scope) resultScope(cols []Column, colIDs []dberr.Ident) *scope {
 	out := s.sibling()
-	out.put(&relation{columns: cols})
+	out.put(&relation{columns: cols, colIDs: colIDs})
 	return out
 }
 

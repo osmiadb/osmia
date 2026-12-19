@@ -2,6 +2,7 @@ package bind
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -567,5 +568,34 @@ func TestCheckPageShapeRejectsStandaloneUnnest(t *testing.T) {
 		if err := CheckPageShape(p.Statement.(*syntax.Query)); err != nil {
 			t.Errorf("CheckPageShape(%q) = %v, want nil", sql, err)
 		}
+	}
+}
+
+func TestResultScopeKeepsColumnIdentsInOrderByErrors(t *testing.T) {
+	c := twoTables(t)
+	for _, tc := range []struct {
+		sql  string
+		want string
+	}{
+		{`SELECT 1 AS a UNION SELECT 2 AS a ORDER BY (SELECT a, a)`, "have the name a,"},
+		{`SELECT DISTINCT id AS "Foo" FROM t ORDER BY (SELECT "Foo", "Foo")`, "have the name Foo,"},
+	} {
+		_, err := bindInBound(t, tc.sql, c, c)
+		if reasonOf(err) != reasons.InvalidRequest || err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: got %v, want INVALID_REQUEST containing %q", tc.sql, err, tc.want)
+		}
+	}
+}
+
+func TestExprStoredKeepsNameID(t *testing.T) {
+	c := twoTables(t)
+	bound, err := bindInBound(t, `SELECT id FROM t`, c, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := bound.Statement.(*Select).Items[0]
+	stored := x.Stored(3)
+	if stored.name != x.name || stored.nameID != x.nameID || stored.nameID.String() == "" {
+		t.Errorf("Stored() kept (name=%q, nameID=%q), want (%q, %q)", stored.name, stored.nameID.String(), x.name, x.nameID.String())
 	}
 }

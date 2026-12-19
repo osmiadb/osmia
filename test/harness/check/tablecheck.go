@@ -139,8 +139,9 @@ func sameRules(s *syntax.CreateTable, t *catalog.Table) error {
 
 // checkEntryWrites checks the writes of the entry with the changes ch to
 // the entries and to the counters against the statements of its batch,
-// which b ran. add adds a violation about the entry.
-func (c *TxChecker) checkEntryWrites(lsn logentry.LSN, b *batchRun, ch *entryChanges, add func(invariant, format string, args ...any)) {
+// which b ran. add adds a violation about the entry, and addScene records
+// scenes observed during the check.
+func (c *TxChecker) checkEntryWrites(lsn logentry.LSN, b *batchRun, ch *entryChanges, add func(invariant, format string, args ...any), addScene func(string, uint64)) {
 	for _, key := range slices.Sorted(maps.Keys(b.entries)) {
 		got, written := ch.entries[key]
 		switch want := b.entries[key]; {
@@ -241,7 +242,7 @@ func (c *TxChecker) checkEntryWrites(lsn logentry.LSN, b *batchRun, ch *entryCha
 			add("TX-2", "writes the counter %x of an AUTO_INCREMENT column, which no statement of the batch takes numbers from", key)
 		}
 	}
-	c.checkRaises(lsn, b, ch, add)
+	c.checkRaises(lsn, b, ch, add, addScene)
 	for _, key := range slices.Sorted(maps.Keys(b.rowIDCounters)) {
 		if _, ok := ch.rowIDCounters[key]; !ok {
 			if _, persisted := c.rowIDCounters[key]; !persisted {
@@ -262,8 +263,9 @@ func (c *TxChecker) checkEntryWrites(lsn logentry.LSN, b *batchRun, ch *entryCha
 // statements give it (TX-2), and each number that the batch takes from it
 // after such a statement is above the largest value that the statements up
 // to then give it (TX-3). A SET AUTO_INCREMENT does not lower a counter,
-// which checkNumbers checks.
-func (c *TxChecker) checkRaises(lsn logentry.LSN, b *batchRun, ch *entryChanges, add func(invariant, format string, args ...any)) {
+// which checkNumbers checks. addScene records scenes observed during the
+// check.
+func (c *TxChecker) checkRaises(lsn logentry.LSN, b *batchRun, ch *entryChanges, add func(invariant, format string, args ...any), addScene func(string, uint64)) {
 	for _, key := range slices.Sorted(maps.Keys(b.raises)) {
 		rs := b.raises[key]
 		n := rs[len(rs)-1].floor
@@ -271,9 +273,9 @@ func (c *TxChecker) checkRaises(lsn logentry.LSN, b *batchRun, ch *entryChanges,
 		if after < n {
 			add("TX-2", "leaves the counter %x of an AUTO_INCREMENT column at %d, and its SET AUTO_INCREMENT raises it to %d", key, after, n)
 		} else {
-			c.scenes[SceneSetAutoIncrementRaised]++
+			addScene(SceneSetAutoIncrementRaised, 1)
 			if c.counterValue(key, lsn-1) >= n {
-				c.scenes[SceneSetAutoIncrementKept]++
+				addScene(SceneSetAutoIncrementKept, 1)
 			}
 		}
 		recorded := b.recorded[key]
@@ -286,7 +288,7 @@ func (c *TxChecker) checkRaises(lsn logentry.LSN, b *batchRun, ch *entryChanges,
 				if num, ok := counterUint64(v); ok && num <= r.floor {
 					add("TX-3", "gives the number %d of the counter %x of an AUTO_INCREMENT column to a row of a statement after its SET AUTO_INCREMENT to %d", num, key, r.floor)
 				} else if ok {
-					c.scenes[SceneNumberAfterRaise]++
+					addScene(SceneNumberAfterRaise, 1)
 				}
 			}
 		}
@@ -759,9 +761,9 @@ func (c *TxChecker) checkAutoIncrementReads() {
 			continue
 		}
 		res := results(op)
-		for j, st := range op.Request.Steps() {
-			body, cross := strings.CutPrefix(st.SQL, "CROSS TENANT ")
-			if body != workload.AutoIncrementsSQL || j >= len(res) {
+		for j, stmt := range c.statements[i] {
+			cross, ok := isAutoIncrementsRead(stmt)
+			if !ok || j >= len(res) {
 				continue
 			}
 			if done == nil {
@@ -779,6 +781,40 @@ func (c *TxChecker) checkAutoIncrementReads() {
 			c.checkAutoIncrementRows(i, op, done, t, pos, res[j], tn, cross)
 		}
 	}
+}
+
+// isAutoIncrementsRead reports whether stmt is workload.AutoIncrementsSQL,
+// with or without CROSS TENANT.
+func isAutoIncrementsRead(stmt syntax.Statement) (cross, ok bool) {
+	q, isQ := stmt.(*syntax.Query)
+	if !isQ || q.ExcludingFenced || len(q.Selects) != 1 || q.Selects[0].From == nil || len(q.OrderBy) != 0 || q.Limit != nil {
+		return false, false
+	}
+	sel := q.Selects[0]
+	tn, isTN := sel.From.First.(*syntax.TableName)
+	if !isTN || tn.Name.Schema == nil || tn.Name.Schema.Name != "system" || tn.Name.Name.Name != "auto_increments" {
+		return false, false
+	}
+	wantCols := []string{"table_name", "column_name", "tenant_type", "tenant", "last_value"}
+	if sel.Distinct || len(sel.Items) != len(wantCols) {
+		return false, false
+	}
+	for k, want := range wantCols {
+		col, isCol := sel.Items[k].Expr.(*syntax.ColumnRef)
+		if sel.Items[k].Star || sel.Items[k].Alias != nil || !isCol || len(col.Parts) != 1 || col.Parts[0].Name != want {
+			return false, false
+		}
+	}
+	w, isBin := sel.Where.(*syntax.Binary)
+	if !isBin || w.Op != syntax.OpEq {
+		return false, false
+	}
+	col, isCol := w.L.(*syntax.ColumnRef)
+	lit, isLit := w.R.(*syntax.Literal)
+	if !isCol || len(col.Parts) != 1 || col.Parts[0].Name != "table_name" || !isLit || lit.Kind != syntax.LiteralString || lit.Text != workload.ApTable {
+		return false, false
+	}
+	return q.CrossTenant, true
 }
 
 // checkAutoIncrementRows checks the result res of the read of

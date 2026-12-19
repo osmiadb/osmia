@@ -3,10 +3,11 @@ package workload
 import (
 	"math/rand/v2"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/osmiadb/osmia/test/harness/history"
+
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
 // The interactive transactions of the load. The client sends BeginTx with
@@ -41,13 +42,21 @@ const (
 	commitStepsOneIn      = 2
 )
 
-// isDDLOp reports whether op contains any DDL step.
+// IsDDLOp reports whether op contains any DDL step.
 func IsDDLOp(op TxOp) bool {
 	if _, ok := ParseDDLMarker(op.Key); ok {
 		return true
 	}
 	for _, s := range op.Steps {
-		if strings.HasPrefix(s.SQL, "CREATE ") || strings.HasPrefix(s.SQL, "DROP ") {
+		p, err := syntax.Parse(s.SQL)
+		if err != nil {
+			continue
+		}
+		switch p.Statement.(type) {
+		case *syntax.CreateTable, *syntax.DropTable, *syntax.CreateType, *syntax.DropType,
+			*syntax.CreateSchema, *syntax.DropSchema, *syntax.CreateStream, *syntax.DropStream,
+			*syntax.CreateQueue, *syntax.DropQueue, *syntax.CreateConsumer, *syntax.DropConsumer,
+			*syntax.CreateSchedule, *syntax.DropSchedule, *syntax.DropOutbox:
 			return true
 		}
 	}

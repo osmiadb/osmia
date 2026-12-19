@@ -23,6 +23,7 @@ import (
 	"connectrpc.com/connect/v2/connecthttp"
 
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 
 	"github.com/osmiadb/osmia/internal/cli"
@@ -98,7 +99,12 @@ func (f *dlqFront) Query(ctx context.Context, req *osmiav1.QueryRequest, out osm
 	if err != nil {
 		return err
 	}
-	summary := strings.HasPrefix(req.GetSql(), "CROSS TENANT ")
+	p, perr := syntax.Parse(req.GetSql())
+	q, isQ := (*syntax.Query)(nil), false
+	if perr == nil {
+		q, isQ = p.Statement.(*syntax.Query)
+	}
+	summary := isQ && q.CrossTenant
 	for {
 		res, err := in.Receive()
 		if errors.Is(err, io.EOF) {

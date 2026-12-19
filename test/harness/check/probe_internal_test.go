@@ -1,0 +1,355 @@
+package check
+
+import (
+	"maps"
+	"reflect"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
+
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+)
+
+func TestProbeOutcomeCommitOnlyOnWinner(t *testing.T) {
+	baseViolation := history.Violation{Check: history.CheckNameHistory, Invariant: "TX-2", Message: "existing"}
+	baseRead := entryReadCheck{lsn: 1, op: 0, step: 0, what: "read"}
+	basePage := entryPageCheck{lsn: 1, op: 0, step: 1}
+	baseOrigin := history.TimestampValue(10, 0)
+	c := &TxChecker{
+		violations: []history.Violation{baseViolation},
+		entryReads: []entryReadCheck{baseRead},
+		entryPages: []entryPageCheck{basePage},
+		scenes:     Scenes{SceneManagerAndReports: 2},
+		nowOrigins: map[logentry.LSN][]history.Value{1: {baseOrigin}},
+	}
+
+	var failed ProbeOutcome
+	failed.addViolation("TX-3", "mismatch on candidate")
+	failed.reads = append(failed.reads, entryReadCheck{lsn: 2, op: 1, step: 0, what: "read"})
+	failed.pages = append(failed.pages, entryPageCheck{lsn: 2, op: 1, step: 1})
+	failed.addScene(SceneManagerAndReports, 5)
+	failed.addNowOrigin(history.TimestampValue(99, 0))
+	if failed.clean() {
+		t.Fatalf("failed probe reported clean")
+	}
+
+	// Discarding the failed probe leaves TxChecker unchanged.
+	if len(c.violations) != 1 || c.violations[0] != baseViolation {
+		t.Fatalf("violations mutated by failed probe: %+v", c.violations)
+	}
+	if len(c.entryReads) != 1 || !reflect.DeepEqual(c.entryReads[0], baseRead) {
+		t.Fatalf("entryReads mutated by failed probe: %+v", c.entryReads)
+	}
+	if len(c.entryPages) != 1 || !reflect.DeepEqual(c.entryPages[0], basePage) {
+		t.Fatalf("entryPages mutated by failed probe: %+v", c.entryPages)
+	}
+	if got := c.scenes[SceneManagerAndReports]; got != 2 {
+		t.Fatalf("scenes mutated by failed probe: got %d, want 2", got)
+	}
+	if len(c.nowOrigins) != 1 || !reflect.DeepEqual(c.nowOrigins[1], []history.Value{baseOrigin}) {
+		t.Fatalf("nowOrigins mutated by failed probe: %+v", c.nowOrigins)
+	}
+
+	// Committing the winning probe applies its exact deltas.
+	var winner ProbeOutcome
+	winRead := entryReadCheck{lsn: 2, op: 1, step: 0, what: "read"}
+	winPage := entryPageCheck{lsn: 2, op: 1, step: 2}
+	winOrigin := history.TimestampValue(20, 0)
+	winner.reads = append(winner.reads, winRead)
+	winner.pages = append(winner.pages, winPage)
+	winner.addScene(SceneManagerAndReports, 3)
+	winner.addScene(SceneEqualNumbers, 1)
+	winner.addScene(SceneEqualNumbers, 0)
+	winner.addNowOrigin(winOrigin)
+	if !winner.clean() {
+		t.Fatalf("winning probe reported dirty: %+v", winner.violations)
+	}
+	c.commitProbe(2, winner)
+
+	if len(c.violations) != 1 || c.violations[0] != baseViolation {
+		t.Fatalf("violations after winner = %+v, want unchanged", c.violations)
+	}
+	if len(c.entryReads) != 2 || !reflect.DeepEqual(c.entryReads[1], winRead) {
+		t.Fatalf("entryReads after winner = %+v, want %+v appended", c.entryReads, winRead)
+	}
+	if len(c.entryPages) != 2 || !reflect.DeepEqual(c.entryPages[1], winPage) {
+		t.Fatalf("entryPages after winner = %+v, want %+v appended", c.entryPages, winPage)
+	}
+	if got := c.scenes[SceneManagerAndReports]; got != 5 {
+		t.Fatalf("SceneManagerAndReports = %d, want 5", got)
+	}
+	if got := c.scenes[SceneEqualNumbers]; got != 1 {
+		t.Fatalf("SceneEqualNumbers = %d, want 1", got)
+	}
+	if !reflect.DeepEqual(c.nowOrigins[2], []history.Value{winOrigin}) {
+		t.Fatalf("nowOrigins[2] = %+v, want %+v", c.nowOrigins[2], []history.Value{winOrigin})
+	}
+}
+
+func TestCheckEntryDiscardsFailedPrimaryProbeAndKeepsWinner(t *testing.T) {
+	nullInt64, err := types.NullableOf(types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh := catalog.NewTable(1)
+	sh.Shared = true
+	sh.KeyVersion = catalog.NewTableKeyVersion
+	sh.Columns = []catalog.Column{
+		{ID: 1, Name: "id", Type: types.Of(types.Int64)},
+		{ID: 2, Name: "v", Type: types.Of(types.Int64)},
+	}
+	sh.MaxColumnID = 2
+	sh.PrimaryKey = catalog.PrimaryKey{Columns: []catalog.ColumnID{1}}
+
+	ap := catalog.NewTable(2)
+	ap.KeyVersion = catalog.NewTableKeyVersion
+	ap.Columns = []catalog.Column{
+		{ID: 1, Name: "id", Type: types.Of(types.Int64), AutoIncrement: true},
+	}
+	ap.MaxColumnID = 1
+	ap.PrimaryKey = catalog.PrimaryKey{Columns: []catalog.ColumnID{1}}
+
+	em := catalog.NewTable(3)
+	em.KeyVersion = catalog.NewTableKeyVersion
+	em.Columns = []catalog.Column{
+		{ID: 1, Name: "id", Type: types.Of(types.Int64)},
+		{ID: 2, Name: "m", Type: nullInt64},
+	}
+	em.MaxColumnID = 2
+	em.PrimaryKey = catalog.PrimaryKey{Columns: []catalog.ColumnID{1}}
+	em.Links = []catalog.Link{{
+		ID:           1,
+		Name:         "em_m",
+		Columns:      []catalog.ColumnID{2},
+		TargetSchema: "public",
+		TargetTable:  em.ID,
+		TargetName:   "em",
+		Enforced:     true,
+	}}
+	em.IncomingTableLinks = []catalog.IncomingTableLink{{Table: em.ID, Link: 1}}
+
+	al := catalog.NewTable(4)
+	al.KeyVersion = catalog.NewTableKeyVersion
+	al.Columns = []catalog.Column{
+		{ID: 1, Name: "id", Type: types.Of(types.Int64)},
+	}
+	al.MaxColumnID = 1
+	al.PrimaryKey = catalog.PrimaryKey{Columns: []catalog.ColumnID{1}}
+
+	dst := catalog.NewTable(5)
+	dst.KeyVersion = catalog.NewTableKeyVersion
+	dst.Columns = []catalog.Column{
+		{ID: 1, Name: "id", Type: types.Of(types.Int64)},
+		{ID: 2, Name: "v", Type: types.Of(types.Int64)},
+	}
+	dst.MaxColumnID = 2
+	dst.PrimaryKey = catalog.PrimaryKey{Columns: []catalog.ColumnID{1}}
+
+	m := newTxModel()
+	for name, tbl := range map[string]*catalog.Table{"sh": sh, "ap": ap, "em": em, "al": al, "dst": dst} {
+		m.tables[tbl.ID] = tbl
+		m.names[name] = tbl.ID
+		m.named[tbl.ID] = map[string]bool{name: true}
+		m.ids[name] = map[catalog.ObjectID]bool{tbl.ID: true}
+		m.rows[tbl.ID] = map[string]storedRow{}
+		m.keys[tbl.ID] = map[string]string{}
+	}
+	const (
+		s0Old logentry.LSN = 1
+		s0New logentry.LSN = 2
+		lsn   logentry.LSN = 3
+	)
+	mustRowKey := func(tbl *catalog.Table, row []history.Value) string {
+		t.Helper()
+		rk, rerr := sqlmodel.RowKey(tbl, row)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		return rk
+	}
+	oldShRow := []history.Value{history.Int64Value(1), history.Int64Value(10)}
+	newShRow := []history.Value{history.Int64Value(1), history.Int64Value(99)}
+	m.versions["sh"] = []*tableVersion{
+		{lsn: s0Old, table: sh, rows: [][]history.Value{oldShRow}},
+		{lsn: s0New, table: sh, rows: [][]history.Value{newShRow}},
+	}
+	newShRK := mustRowKey(sh, newShRow)
+	m.rows[sh.ID]["sh1"] = storedRow{key: newShRK, values: newShRow}
+	m.keys[sh.ID][newShRK] = "sh1"
+
+	emRow1 := []history.Value{history.Int64Value(1), history.NullValue()}
+	emRow2 := []history.Value{history.Int64Value(2), history.Int64Value(1)}
+	emRK1 := mustRowKey(em, emRow1)
+	emRK2 := mustRowKey(em, emRow2)
+	for _, item := range []struct {
+		raw, rk string
+		row     []history.Value
+	}{
+		{"em1", emRK1, emRow1},
+		{"em2", emRK2, emRow2},
+	} {
+		m.rows[em.ID][item.raw] = storedRow{key: item.rk, values: item.row}
+		m.keys[em.ID][item.rk] = item.raw
+	}
+	if err := m.buildCatalog(); err != nil {
+		t.Fatal(err)
+	}
+
+	counterKey, err := CounterKey(ap, 0, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rowIDCounterKey, err := tablekey.RowIdCounterKey(dst.ID, keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := workload.ClockStart.Add(time.Minute)
+	originTV := timestampAt(workload.ClockStart)
+	wantOrigin := history.TimestampValue(workload.ClockStart.Unix(), int32(workload.ClockStart.Nanosecond()))
+	alAfter := al.Clone()
+	alAfter.MaxColumnID++
+	addedCol := catalog.Column{
+		ID:      alAfter.MaxColumnID,
+		Name:    "created",
+		Type:    types.Of(types.Timestamp),
+		Default: &catalog.Expression{SQL: "NOW()"},
+	}
+	originBytes, err := access.OriginDefault(catalog.ObjectTable, "public.al", addedCol, originTV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addedCol.HasOriginDefault, addedCol.OriginDefault = true, originBytes
+	alAfter.Columns = append(alAfter.Columns, addedCol)
+
+	dstRow := []history.Value{history.Int64Value(1), history.Int64Value(10)}
+	ch := &entryChanges{
+		names:       map[string]catalog.ObjectID{},
+		tables:      map[catalog.ObjectID]*catalog.Table{al.ID: alAfter},
+		stored:      map[string]storedRow{"dst1": {key: mustRowKey(dst, dstRow), values: dstRow}},
+		rowTables:   map[string]*catalog.Table{"dst1": dst},
+		deletes:     [][]byte{[]byte("em1"), []byte("em2")},
+		deletedRows: map[string]rowRef{"em1": {table: em.ID, key: emRK1}, "em2": {table: em.ID, key: emRK2}},
+		entries:     map[string]bool{},
+		counters:    map[string][]byte{},
+	}
+
+	steps := []history.Step{
+		{SQL: "SELECT v FROM sh WHERE id = 1"},
+		{SQL: "SELECT id FROM em ORDER BY id", PageSize: 1},
+		{SQL: "SET AUTO_INCREMENT ON ap (id) = 10"},
+		{SQL: "DELETE FROM em WHERE id IN (1, 2)"},
+		{SQL: "ALTER TABLE al ADD COLUMN created TIMESTAMP DEFAULT NOW()"},
+		{SQL: "INSERT INTO dst (id, v) SELECT id, v FROM sh WHERE id = 1"},
+	}
+	stmts := make([]syntax.Statement, len(steps))
+	for j, st := range steps {
+		p, perr := syntax.Parse(st.SQL)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		stmt, rerr := sqlmodel.Resolve(p.Statement, st.Params)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		stmts[j] = stmt
+	}
+	results := make([]history.StepResult, len(steps))
+	results[0] = history.StepResult{Rows: [][]history.Value{{history.Int64Value(10)}}, Count: 1}
+	op := history.Op{
+		ID:       1,
+		Outcome:  history.OK,
+		Request:  &history.Request{Body: history.ExecuteTxRequest{Steps: steps}},
+		Response: &history.Response{Results: results},
+	}
+
+	s1 := shardmap.Default().ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), "tenant-1")
+	c := &TxChecker{
+		ops:             []history.Op{op},
+		statements:      [][]syntax.Statement{stmts},
+		model:           m,
+		multiShard:      true,
+		shardOf:         map[logentry.LSN]ids.ShardID{lsn: s1},
+		shard0LSNs:      []logentry.LSN{s0Old, s0New},
+		maxSharedLSN:    map[ids.ShardID]logentry.LSN{s1: s0Old},
+		sharedLinearize: map[logentry.LSN]logentry.LSN{},
+		sharedSeen:      map[logentry.LSN]logentry.LSN{},
+		committed:       map[int][]logentry.LSN{0: {lsn}},
+		leaderTime:      map[logentry.LSN]time.Time{lsn: at},
+		numbers:         map[logentry.LSN]map[string][]history.Value{lsn: {counterKey: {history.Int64Value(11)}}},
+		autoCounters:    map[string]uint64{counterKey: 10},
+		rowIDCounters:   map[string]uint64{string(rowIDCounterKey): 1},
+		counterLog:      map[string][]counterAt{counterKey: {{lsn: s0New, value: 10}, {lsn: lsn, value: 10}}},
+		scenes:          Scenes{},
+		commitScope:     map[logentry.LSN]*objectScope{lsn: {tables: map[string]bool{"sh": true, "ap": true, "em": true, "al": true, "dst": true}}},
+		nowOrigins:      map[logentry.LSN][]history.Value{},
+	}
+
+	if err := c.checkEntry(lsn, 0, ch); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(c.violations) != 0 {
+		t.Fatalf("violations after winning candidate = %+v, want none", c.violations)
+	}
+	if len(c.entryReads) != 1 || !reflect.DeepEqual(c.entryReads[0].res.Rows, [][]history.Value{{history.Int64Value(10)}}) {
+		t.Fatalf("entryReads = %+v, want 1 read returning [[10]]", c.entryReads)
+	}
+	if len(c.entryPages) != 1 {
+		t.Fatalf("len(entryPages) = %d, want 1", len(c.entryPages))
+	}
+	wantScenes := Scenes{
+		SceneSetAutoIncrementRaised: 1,
+		SceneSetAutoIncrementKept:   1,
+		SceneNumberAfterRaise:       1,
+		SceneManagerAndReports:      1,
+	}
+	if !maps.Equal(c.scenes, wantScenes) {
+		t.Fatalf("scenes = %v, want %v", c.scenes, wantScenes)
+	}
+	if !reflect.DeepEqual(c.nowOrigins[lsn], []history.Value{wantOrigin}) {
+		t.Fatalf("nowOrigins[%d] = %+v, want [%+v]", lsn, c.nowOrigins[lsn], wantOrigin)
+	}
+
+	// Confirm the primary probe actually fails and exercises every outcome
+	// field while leaving TxChecker unchanged, and confirm sameResultsAt
+	// leaves TxChecker unchanged on both matching and non-matching states.
+	primary, err := c.checkEntryAs(lsn, 0, ch, stmts, steps, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if primary.clean() || len(primary.reads) != 1 || len(primary.pages) != 1 || len(primary.nowOrigins) != 1 || primary.scenes[SceneManagerAndReports] != 1 {
+		t.Fatalf("primary probe = %+v, want dirty with 1 read, 1 page, 1 nowOrigin, and SceneManagerAndReports=1", primary)
+	}
+	wantWin := ProbeOutcome{reads: slices.Clone(c.entryReads), pages: slices.Clone(c.entryPages)}
+	same := c.sameResultsAt(lsn, 0, ch, stmts, steps, wantWin)
+	if ok, err := same(s0Old); err != nil || !ok {
+		t.Fatalf("sameResultsAt(s0Old) = %v, %v, want true, nil", ok, err)
+	}
+	if ok, err := same(s0New); err != nil || ok {
+		t.Fatalf("sameResultsAt(s0New) = %v, %v, want false, nil", ok, err)
+	}
+	if len(c.violations) != 0 {
+		t.Fatalf("violations after probes = %+v, want none", c.violations)
+	}
+	if len(c.entryReads) != 1 || len(c.entryPages) != 1 {
+		t.Fatalf("entryReads/entryPages mutated by probes: %d/%d", len(c.entryReads), len(c.entryPages))
+	}
+	if !maps.Equal(c.scenes, wantScenes) {
+		t.Fatalf("scenes mutated by probes = %v, want %v", c.scenes, wantScenes)
+	}
+	if !reflect.DeepEqual(c.nowOrigins[lsn], []history.Value{wantOrigin}) {
+		t.Fatalf("nowOrigins[%d] mutated by probes = %+v, want [%+v]", lsn, c.nowOrigins[lsn], wantOrigin)
+	}
+}

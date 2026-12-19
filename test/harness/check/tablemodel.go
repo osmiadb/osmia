@@ -639,7 +639,6 @@ func typedValue(v history.Value, t types.Type) (types.Value, error) {
 	if v.IsNull() {
 		return types.Null(), nil
 	}
-	//exhaustive:ignore
 	switch sqlmodel.KindOf(v) {
 	case types.Bool:
 		return types.BoolValue(*v.Bool), nil
@@ -698,6 +697,7 @@ func typedValue(v history.Value, t types.Type) (types.Value, error) {
 			elems[i] = tv
 		}
 		return types.ArrayValue(elems), nil
+	case types.JSON, types.Struct, types.Map, types.Nominal:
 	}
 	return types.Value{}, sqlmodel.NotRunForm("a value of the kind %s in a table with entries", sqlmodel.KindOf(v))
 }

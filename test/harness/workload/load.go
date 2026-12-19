@@ -94,17 +94,6 @@ const (
 	ActionResume = "RESUME"
 )
 
-// PauseStatsTarget returns the Consumer or the Queue whose state the
-// statement sql of PauseStatsSQL reads.
-func PauseStatsTarget(sql string) (string, bool) {
-	for _, prefix := range []string{ConsumerStatsSQL, QueueStatsSQL} {
-		if rest, ok := strings.CutPrefix(sql, prefix); ok {
-			return strings.TrimSuffix(rest, "'"), true
-		}
-	}
-	return "", false
-}
-
 // IsQueueName reports whether name is the name of a Queue of the load.
 func IsQueueName(name string) bool {
 	return slices.ContainsFunc(LoadQueues, func(s StreamSpec) bool { return s.Name == name && s.Queue })
@@ -127,10 +116,9 @@ func ConsumerSpecOf(name string) (ConsumerSpec, bool) {
 	return ConsumerSpecs[i], true
 }
 
-// ConsumerAlterOf returns the ALTER CONSUMER of the load whose statement
-// begins with prefix.
-func ConsumerAlterOf(prefix string) (ConsumerAlter, bool) {
-	i := slices.IndexFunc(ConsumerAlters, func(a ConsumerAlter) bool { return strings.HasPrefix(a.SQL, prefix+" ") })
+// ConsumerAlterOf returns the ALTER CONSUMER of the load for consumer.
+func ConsumerAlterOf(consumer string) (ConsumerAlter, bool) {
+	i := slices.IndexFunc(ConsumerAlters, func(a ConsumerAlter) bool { return a.Consumer == consumer })
 	if i < 0 {
 		return ConsumerAlter{}, false
 	}
@@ -407,12 +395,12 @@ func IsMarkerTable(name string) bool {
 
 // IsMarkerInsert reports whether the statement sql inserts a marker.
 func IsMarkerInsert(sql string) bool {
-	rest, ok := strings.CutPrefix(sql, "INSERT INTO ")
-	if !ok {
+	p, err := syntax.Parse(sql)
+	if err != nil {
 		return false
 	}
-	name, _, _ := strings.Cut(rest, " ")
-	return IsMarkerTable(name)
+	ins, ok := p.Statement.(*syntax.Insert)
+	return ok && ins.Table != nil && IsMarkerTable(ins.Table.Name.Name)
 }
 
 // CodeInternal is the code of an error of a defect in the DB.
@@ -1224,14 +1212,15 @@ func PauseStatsSQL(kind, name string) string {
 // CreatedTable returns the name of the table that the statement CREATE TABLE
 // sql creates, or "" when sql is not such a statement of the load.
 func CreatedTable(sql string) string {
-	f := strings.Fields(strings.TrimPrefix(sql, "CREATE TABLE "))
-	if len(f) >= 4 && f[0] == "IF" && f[1] == "NOT" && f[2] == "EXISTS" {
-		return f[3]
+	p, err := syntax.Parse(sql)
+	if err != nil {
+		return ""
 	}
-	if len(f) >= 1 {
-		return f[0]
+	ct, ok := p.Statement.(*syntax.CreateTable)
+	if !ok || ct.Name == nil || ct.Name.Name == nil {
+		return ""
 	}
-	return ""
+	return ct.Name.Name.Name
 }
 
 // The refusals of the requests of the outboxes, each a scene when the

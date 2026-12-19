@@ -111,7 +111,7 @@ func shapeOf(t *catalog.Table) (*sqlmodel.TableShape, error) {
 // COLUMN added with the DEFAULT NOW() holds a time not after the leader time
 // of the entry in the rows from before it, which the serial run gives the
 // column (nowOrigins). add adds a violation about the entry.
-func (c *TxChecker) checkAlters(lsn logentry.LSN, b *batchRun, ch *entryChanges, add func(invariant, format string, args ...any)) {
+func (c *TxChecker) checkAlters(lsn logentry.LSN, b *batchRun, ch *entryChanges, add func(invariant, format string, args ...any), addOrigin func(history.Value)) {
 	altered := b.ddl.Altered()
 	for _, id := range slices.Sorted(maps.Keys(altered)) {
 		a := altered[id]
@@ -144,7 +144,7 @@ func (c *TxChecker) checkAlters(lsn logentry.LSN, b *batchRun, ch *entryChanges,
 				add("TX-7", "gives the column %s, which ADD COLUMN added with the DEFAULT NOW(), the time %s in the rows from before it, after the leader time %s of the entry", w.Name, *v.Timestamp, c.leaderTime[lsn])
 			}
 			want.SetOrigin(w.ID, origin)
-			c.nowOrigins[lsn] = append(c.nowOrigins[lsn], v)
+			addOrigin(v)
 		}
 		if d := sqlmodel.DiffShapes(want, got); d != "" {
 			add("TX-2", "writes a definition of the table %d that its ALTER TABLE statements do not give: %s", id, d)
@@ -557,7 +557,7 @@ func eventDefIn(ch *entryChanges, id catalog.ObjectID) (sqlmodel.EventDef, bool)
 // the entry at lsn with the changes ch writes against the CREATE and the
 // ALTER statements of the objects in the batch b. add adds a violation
 // about the entry.
-func (c *TxChecker) checkEventAlters(lsn logentry.LSN, b *batchRun, ch *entryChanges, add func(invariant, format string, args ...any)) {
+func (c *TxChecker) checkEventAlters(lsn logentry.LSN, b *batchRun, ch *entryChanges, add func(invariant, format string, args ...any), addOrigin func(history.Value)) {
 	e := b.ddl.Events()
 	created := e.Created()
 	altered := e.Altered()
@@ -610,7 +610,7 @@ func (c *TxChecker) checkEventAlters(lsn logentry.LSN, b *batchRun, ch *entryCha
 				add("TX-7", "gives the column %s of the %s %s, which ADD COLUMN added with the DEFAULT NOW(), the time %s in the events from before it, after the leader time %s of the entry", w.Name, got.Kind(), a.From, *v.Timestamp, c.leaderTime[lsn])
 			}
 			want.SetOrigin(w.ID, origin)
-			c.nowOrigins[lsn] = append(c.nowOrigins[lsn], v)
+			addOrigin(v)
 		}
 		if d := sqlmodel.DiffShapes(want, gotShape); d != "" {
 			add("TX-2", "writes a definition of the %s %s that its ALTER statements do not give: %s", got.Kind(), a.From, d)

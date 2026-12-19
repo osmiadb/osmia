@@ -548,11 +548,8 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 	res.Scenes.Add(l.scenes)
 	res.Violations = append(res.Violations, l.cliViolations...)
 	res.Violations = append(res.Violations, l.driveViolations...)
-	if err := checkServerRun(ctx, dir, l.dataDir, res, clean, run.serial, ends); err != nil {
+	if err := checkServerRun(ctx, dir, l.dataDir, res, clean, run.serial, ends, l.logLines); err != nil {
 		return jumps, err
-	}
-	if ops, oerr := history.Ops(res.History); oerr == nil {
-		res.Violations = append(res.Violations, check.CheckOutputLeaks(ops, res.Consumes, l.logLines)...)
 	}
 	return jumps, nil
 }

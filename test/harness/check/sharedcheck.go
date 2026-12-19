@@ -497,9 +497,9 @@ func (c *TxChecker) lowerShard0By(start int) logentry.LSN {
 	return lower
 }
 
-// entryReadsMatch reports whether the non-paginated entry reads recorded since
-// before agree with the client's response for operation i.
-func (c *TxChecker) entryReadsMatch(before checkMark, i int) bool {
+// entryReadsMatch reports whether the non-paginated entry reads in outcome
+// agree with the client's response for operation i.
+func (c *TxChecker) entryReadsMatch(outcome ProbeOutcome, i int) bool {
 	op := c.ops[i]
 	if op.Outcome != history.OK || Replayed(op) || len(c.committed[i]) != 1 {
 		return true
@@ -508,7 +508,7 @@ func (c *TxChecker) entryReadsMatch(before checkMark, i int) bool {
 	if len(got) == 0 {
 		return true
 	}
-	for _, rc := range c.entryReads[before.reads:] {
+	for _, rc := range outcome.reads {
 		if rc.step >= len(got) {
 			continue
 		}

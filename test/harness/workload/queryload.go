@@ -428,10 +428,13 @@ func (p *Planner) queryWrites(rng *rand.Rand, tn string) []history.Step {
 	for range 1 + rng.IntN(2) {
 		g := &queryGen{p: p, r: rng, tn: tn}
 		name := p.TableFor(rng, tn)
+		hasSubquery := false
 		switch k := rng.IntN(100); {
 		case k < 35 && row < RowsPerBatch:
 			row += g.insertSelect(row)
+			hasSubquery = true
 		case k < 55:
+			hasSubquery = true
 			g.w("UPDATE ", name, " SET n = n + ")
 			g.v(history.Int64Value(int64(rng.IntN(11) - 5)))
 			g.w(", w = ")
@@ -446,6 +449,7 @@ func (p *Planner) queryWrites(rng *rand.Rand, tn string) []history.Step {
 			g.v(history.Int64Value(StartAmount))
 			g.w(")")
 		case k < 70:
+			hasSubquery = true
 			g.w("UPDATE ", name, " SET n = coalesce((SELECT y.n FROM ", g.keyed(), " AS y WHERE y.k = ")
 			g.v(p.HotKey(rng))
 			g.w("), n), w = ")
@@ -453,6 +457,7 @@ func (p *Planner) queryWrites(rng *rand.Rand, tn string) []history.Step {
 			g.w(" WHERE k = ")
 			g.v(p.HotKey(rng))
 		case k < 72:
+			hasSubquery = true
 			lo, hi := g.hotRange()
 			g.w("UPDATE ", name, " SET n = (SELECT count(*) FROM ", g.any(), " AS y WHERE y.k >= ")
 			g.v(history.Int64Value(lo))
@@ -465,6 +470,7 @@ func (p *Planner) queryWrites(rng *rand.Rand, tn string) []history.Step {
 			g.w(" WHERE k = ")
 			g.v(p.HotKey(rng))
 		case k < 75:
+			hasSubquery = true
 			lo, hi := g.hotRange()
 			g.w("DELETE FROM ", name, " WHERE k IN (SELECT y.k FROM ", g.any(), " AS y WHERE y.k >= ")
 			g.v(history.Int64Value(lo))
@@ -487,7 +493,7 @@ func (p *Planner) queryWrites(rng *rand.Rand, tn string) []history.Step {
 			g.w(s.SQL)
 			g.params = s.Params
 		}
-		if !strings.Contains(g.sql.String(), "SELECT") || rng.IntN(2) == 0 {
+		if !hasSubquery || rng.IntN(2) == 0 {
 			g.returning()
 		}
 		steps = append(steps, g.step())

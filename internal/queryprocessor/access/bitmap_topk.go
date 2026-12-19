@@ -104,7 +104,7 @@ func (s *orderScan) topK(bm *bitmap.RoaringBitmap, g *orderGroup) error {
 		grown = next
 	}
 	if g != nil && !g.charged {
-		return s.emptyGroup(g)
+		return s.emptyGroup(g.groupHeader)
 	}
 	return nil
 }

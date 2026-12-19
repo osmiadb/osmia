@@ -88,8 +88,8 @@ func (r *writeRun) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 	var rowErrs []dberr.RowError
 	var err error
 	if p.OnRowErrorSkip {
-		rowErrs, err = r.skipRows(p, env, decide)
-	} else if err = r.strictRows(p, env, decide); err == nil {
+		rowErrs, err = insertRowPipeline(p).run(r.run, env, decide, nil)
+	} else if _, err = insertRowPipeline(p).run(r.run, env, decide, nil); err == nil {
 		err = u.checks.Finish(r.tx, r.acct)
 	}
 	if err != nil {

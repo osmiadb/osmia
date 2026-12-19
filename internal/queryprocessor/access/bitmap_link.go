@@ -1505,6 +1505,156 @@ func (s *adaptiveLinkState) release() {
 	s.probes = nil
 }
 
+// hopChainTarget is a sealed result of evaluating an adaptive cross-link
+// predicate's final target table: either a UNIQUE constraint PK list or a
+// bitmap of matching target row IDs.
+type hopChainTarget interface {
+	hopChainTarget()
+	predOf() AdaptiveLinkPred
+	targetCard() uint64
+	isUniqueTarget() bool
+	release()
+	targetPKs(tx Reader, acct, scope *account.Statement, hop scanplan.LinkHop[Table, catalog.ReadSource], scannedBytes *int64) ([][]types.Value, error)
+	pullBack(tx Reader, acct, scope *account.Statement, includeUnset bool, scannedBytes *int64) (*trackedBitmap, error)
+	newProbe(scope *account.Statement) (*lazyLinkProbe, error)
+}
+
+type uniqueHopTarget struct {
+	pred AdaptiveLinkPred
+	pks  [][]types.Value
+}
+
+func (uniqueHopTarget) hopChainTarget()           {}
+func (u *uniqueHopTarget) predOf() AdaptiveLinkPred { return u.pred }
+func (u *uniqueHopTarget) targetCard() uint64       { return uint64(len(u.pks)) }
+func (*uniqueHopTarget) isUniqueTarget() bool       { return true }
+func (*uniqueHopTarget) release()                   {}
+
+func (u *uniqueHopTarget) targetPKs(_ Reader, _, _ *account.Statement, _ scanplan.LinkHop[Table, catalog.ReadSource], _ *int64) ([][]types.Value, error) {
+	return u.pks, nil
+}
+
+func (u *uniqueHopTarget) pullBack(tx Reader, acct, scope *account.Statement, includeUnset bool, scannedBytes *int64) (*trackedBitmap, error) {
+	return pullBackChainFromTarget(tx, acct, scope, u.pred.Link.Hops, nil, u.pks, includeUnset, scannedBytes)
+}
+
+func (u *uniqueHopTarget) newProbe(scope *account.Statement) (*lazyLinkProbe, error) {
+	return newLazyLinkUniqueProbe(scope, u.pred.Link.Hops, u.pks, u.pred.unsetMatches(), u.pred.Not)
+}
+
+type bitmapHopTarget struct {
+	pred AdaptiveLinkPred
+	bm   *trackedBitmap
+}
+
+func (bitmapHopTarget) hopChainTarget()             {}
+func (b *bitmapHopTarget) predOf() AdaptiveLinkPred { return b.pred }
+func (*bitmapHopTarget) isUniqueTarget() bool       { return false }
+
+func (b *bitmapHopTarget) targetCard() uint64 {
+	if b.bm == nil {
+		return 0
+	}
+	return b.bm.bm.Cardinality()
+}
+
+func (b *bitmapHopTarget) release() {
+	b.bm.release()
+	b.bm = nil
+}
+
+func (b *bitmapHopTarget) targetPKs(tx Reader, acct, scope *account.Statement, hop scanplan.LinkHop[Table, catalog.ReadSource], scannedBytes *int64) ([][]types.Value, error) {
+	return extractPKsFromBitmap(tx, acct, scope, hop.Target, hop.TargetPKSource, b.bm.bm, scannedBytes)
+}
+
+func (b *bitmapHopTarget) pullBack(tx Reader, acct, scope *account.Statement, includeUnset bool, scannedBytes *int64) (*trackedBitmap, error) {
+	return pullBackChainFromTarget(tx, acct, scope, b.pred.Link.Hops, b.bm, nil, includeUnset, scannedBytes)
+}
+
+func (b *bitmapHopTarget) newProbe(scope *account.Statement) (*lazyLinkProbe, error) {
+	bm := b.bm
+	b.bm = nil
+	p, err := newLazyLinkProbe(scope, b.pred.Link.Hops, bm, b.pred.unsetMatches(), b.pred.Not)
+	if err != nil {
+		bm.release()
+		return nil, err
+	}
+	return p, nil
+}
+
+type hopTargetStatus uint8
+
+const (
+	hopTargetMatched hopTargetStatus = iota
+	hopTargetEmpty
+	hopTargetSkip
+)
+
+// evalHopChainTarget evaluates pred's final target predicate once across all
+// adaptive cross-link callers. When skipAllRows is true, an AllRows target
+// predicate returns hopTargetSkip without evaluating a bitmap.
+func evalHopChainTarget(
+	tx Reader,
+	acct, scope *account.Statement,
+	pred AdaptiveLinkPred,
+	skipAllRows bool,
+	scannedBytes *int64,
+) (hopChainTarget, hopTargetStatus, error) {
+	lastHop := pred.Link.Hops[len(pred.Link.Hops)-1]
+	target := lastHop.Target
+	var (
+		res    hopChainTarget
+		status hopTargetStatus
+	)
+	err := MatchLinkTarget(pred.Link.Target, LinkTargetCases[error]{
+		Unique: func(t UniqueTargetPred) error {
+			truePKs, falsePKs, err := evalUniqueTargetPKs(tx, acct, scope, target, t, !pred.Not, pred.Not, scannedBytes)
+			if err != nil {
+				return err
+			}
+			pks := truePKs
+			if pred.Not {
+				pks = falsePKs
+			}
+			if len(pks) == 0 && (!pred.unsetMatches() || !anyHopNullable(pred.Link.Hops)) {
+				status = hopTargetEmpty
+				return nil
+			}
+			res = &uniqueHopTarget{pred: pred, pks: pks}
+			return nil
+		},
+		Bitmap: func(t BitmapTargetPred) error {
+			if skipAllRows && isAllRows(t.Expr) {
+				status = hopTargetSkip
+				return nil
+			}
+			pair, err := evalBitmapPairOnTable(tx, acct, scope, target, t.Expr, !pred.Not, pred.Not, scannedBytes)
+			if err != nil {
+				return err
+			}
+			bm := pair.trueBM
+			if pred.Not {
+				bm = pair.falseBM
+			}
+			var card uint64
+			if bm != nil {
+				card = bm.bm.Cardinality()
+			}
+			if card == 0 && (!pred.unsetMatches() || !anyHopNullable(pred.Link.Hops)) {
+				bm.release()
+				status = hopTargetEmpty
+				return nil
+			}
+			res = &bitmapHopTarget{pred: pred, bm: bm}
+			return nil
+		},
+	})
+	if err != nil {
+		return nil, hopTargetMatched, err
+	}
+	return res, status, nil
+}
+
 // prepareAdaptiveLinks evaluates whereExpr (when non-nil) and lazyLinks on
 // table t (which has HasBitmapIndexes(t.Def) == true), comparing exact
 // RoaringBitmap cardinalities |B_local| vs |B_target| to decide per predicate
@@ -1527,105 +1677,57 @@ func prepareAdaptiveLinks(tx Reader, acct, scope *account.Statement, t Table, wh
 		return st, nil
 	}
 
-	type evaluatedLink struct {
-		pred      AdaptiveLinkPred
-		targetBM  *trackedBitmap
-		uniquePKs [][]types.Value
-		card      uint64
-		isUnique  bool
-	}
-	evals := make([]evaluatedLink, 0, len(lazyLinks))
+	evals := make([]hopChainTarget, 0, len(lazyLinks))
 	cleanupEvals := func() {
 		for _, el := range evals {
-			el.targetBM.release()
+			el.release()
 		}
 	}
 
 	for _, pred := range lazyLinks {
-		lastHop := pred.Link.Hops[len(pred.Link.Hops)-1]
-		target := lastHop.Target
-		var (
-			el    evaluatedLink
-			empty bool
-		)
-		err := MatchLinkTarget(pred.Link.Target, LinkTargetCases[error]{
-			Unique: func(t UniqueTargetPred) error {
-				truePKs, falsePKs, err := evalUniqueTargetPKs(tx, acct, scope, target, t, !pred.Not, pred.Not, &st.scannedBytes)
-				if err != nil {
-					return err
-				}
-				pks := truePKs
-				if pred.Not {
-					pks = falsePKs
-				}
-				if len(pks) == 0 && (!pred.unsetMatches() || !anyHopNullable(pred.Link.Hops)) {
-					empty = true
-					return nil
-				}
-				el = evaluatedLink{pred: pred, uniquePKs: pks, card: uint64(len(pks)), isUnique: true}
-				return nil
-			},
-			Bitmap: func(t BitmapTargetPred) error {
-				pair, err := evalBitmapPairOnTable(tx, acct, scope, target, t.Expr, !pred.Not, pred.Not, &st.scannedBytes)
-				if err != nil {
-					return err
-				}
-				bm := pair.trueBM
-				if pred.Not {
-					bm = pair.falseBM
-				}
-				card := uint64(0)
-				if bm != nil {
-					card = bm.bm.Cardinality()
-				}
-				if card == 0 && (!pred.unsetMatches() || !anyHopNullable(pred.Link.Hops)) {
-					bm.release()
-					empty = true
-					return nil
-				}
-				el = evaluatedLink{pred: pred, targetBM: bm, card: card}
-				return nil
-			},
-		})
+		el, status, err := evalHopChainTarget(tx, acct, scope, pred, false, &st.scannedBytes)
 		if err != nil {
 			cleanupEvals()
 			st.release()
 			return nil, err
 		}
-		if empty {
+		switch status {
+		case hopTargetEmpty:
 			cleanupEvals()
 			st.release()
 			st.empty = true
 			return st, nil
+		case hopTargetSkip:
+			continue
+		case hopTargetMatched:
+			evals = append(evals, el)
 		}
-		evals = append(evals, el)
 	}
 
 	// Process smallest |B_target| (and 0-bitmap-index unique targets) first so
 	// pulling back a selective target shrinks |B_local| before evaluating larger ones.
-	slices.SortStableFunc(evals, func(a, b evaluatedLink) int {
-		if a.isUnique != b.isUnique {
-			if a.isUnique {
+	slices.SortStableFunc(evals, func(a, b hopChainTarget) int {
+		if a.isUniqueTarget() != b.isUniqueTarget() {
+			if a.isUniqueTarget() {
 				return -1
 			}
 			return 1
 		}
-		return cmp.Compare(a.card, b.card)
+		return cmp.Compare(a.targetCard(), b.targetCard())
 	})
 
-	for idx, el := range evals {
-		pullBack := el.isUnique
+	for _, el := range evals {
+		pullBack := el.isUniqueTarget()
 		if !pullBack {
 			if st.localBM != nil {
-				pullBack = el.card <= st.localBM.bm.Cardinality()
+				pullBack = el.targetCard() <= st.localBM.bm.Cardinality()
 			} else {
-				pullBack = el.card <= crossLinkNoLocalPullLimit
+				pullBack = el.targetCard() <= crossLinkNoLocalPullLimit
 			}
 		}
 		if pullBack {
-			pulled, err := pullBackChainFromTarget(tx, acct, scope, el.pred.Link.Hops, el.targetBM, el.uniquePKs, el.pred.unsetMatches(), &st.scannedBytes)
-			el.targetBM.release()
-			evals[idx].targetBM = nil
+			pulled, err := el.pullBack(tx, acct, scope, el.predOf().unsetMatches(), &st.scannedBytes)
+			el.release()
 			if err != nil {
 				cleanupEvals()
 				st.release()
@@ -1653,10 +1755,8 @@ func prepareAdaptiveLinks(tx Reader, acct, scope *account.Statement, t Table, wh
 
 		// |B_local| < |B_target| (or no local filter and |B_target| > pull limit):
 		// keep targetBM as a lazy memoized probe.
-		probe, err := newLazyLinkProbe(scope, el.pred.Link.Hops, el.targetBM, el.pred.unsetMatches(), el.pred.Not)
-		evals[idx].targetBM = nil
+		probe, err := el.newProbe(scope)
 		if err != nil {
-			el.targetBM.release()
 			cleanupEvals()
 			st.release()
 			return nil, err
@@ -1737,77 +1837,25 @@ func prepareNoBitmapLazyProbes(tx Reader, acct, scope *account.Statement, lazyLi
 		}
 	}
 	for _, pred := range lazyLinks {
-		lastHop := pred.Link.Hops[len(pred.Link.Hops)-1]
-		target := lastHop.Target
-		var (
-			probe *lazyLinkProbe
-			skip  bool
-			empty bool
-		)
-		err := MatchLinkTarget(pred.Link.Target, LinkTargetCases[error]{
-			Unique: func(t UniqueTargetPred) error {
-				truePKs, falsePKs, err := evalUniqueTargetPKs(tx, acct, scope, target, t, !pred.Not, pred.Not, scannedBytes)
-				if err != nil {
-					return err
-				}
-				pks := truePKs
-				if pred.Not {
-					pks = falsePKs
-				}
-				if len(pks) == 0 && (!pred.unsetMatches() || !anyHopNullable(pred.Link.Hops)) {
-					empty = true
-					return nil
-				}
-				p, err := newLazyLinkUniqueProbe(scope, pred.Link.Hops, pks, pred.unsetMatches(), pred.Not)
-				if err != nil {
-					return err
-				}
-				probe = p
-				return nil
-			},
-			Bitmap: func(t BitmapTargetPred) error {
-				if isAllRows(t.Expr) {
-					skip = true
-					return nil
-				}
-				pair, err := evalBitmapPairOnTable(tx, acct, scope, target, t.Expr, !pred.Not, pred.Not, scannedBytes)
-				if err != nil {
-					return err
-				}
-				bm := pair.trueBM
-				if pred.Not {
-					bm = pair.falseBM
-				}
-				card := uint64(0)
-				if bm != nil {
-					card = bm.bm.Cardinality()
-				}
-				if card == 0 && (!pred.unsetMatches() || !anyHopNullable(pred.Link.Hops)) {
-					bm.release()
-					empty = true
-					return nil
-				}
-				p, err := newLazyLinkProbe(scope, pred.Link.Hops, bm, pred.unsetMatches(), pred.Not)
-				if err != nil {
-					bm.release()
-					return err
-				}
-				probe = p
-				return nil
-			},
-		})
+		el, status, err := evalHopChainTarget(tx, acct, scope, pred, true, scannedBytes)
 		if err != nil {
 			cleanup()
 			return nil, false, err
 		}
-		if empty {
+		switch status {
+		case hopTargetEmpty:
 			cleanup()
 			return nil, true, nil
-		}
-		if skip {
+		case hopTargetSkip:
 			continue
+		case hopTargetMatched:
+			probe, err := el.newProbe(scope)
+			if err != nil {
+				cleanup()
+				return nil, false, err
+			}
+			probes = append(probes, probe)
 		}
-		probes = append(probes, probe)
 	}
 	return probes, false, nil
 }

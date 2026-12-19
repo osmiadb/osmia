@@ -41,7 +41,9 @@
 // The plan of a query is a tree of nodes, and node.go dispatches each node
 // type at compile time via plan.NodeHandlers and plan.MatchNode. The functions
 // are in node.go (the dispatcher, and the nodes that no area owns),
-// scan.go, stream.go, join.go, and sort.go. stream.go also runs the
+// scan.go, stream.go, join.go, and sort.go. row_pipeline.go unifies DML input
+// evaluation and ON ROW ERROR SKIP across INSERT, UPSERT, EMIT, EMIT ASYNC,
+// and INSERT INTO dead_letters(). stream.go also runs the
 // statements on the Streams, consumer_dml.go the settlements of the
 // deliveries. fenced_tenants.go checks the fences of the tenants that a read
 // of every tenant reads.

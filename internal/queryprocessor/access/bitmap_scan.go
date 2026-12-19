@@ -448,82 +448,27 @@ func scanNoBitmapCrossLink(tx Reader, acct *account.Statement, t Table, opts Bit
 		fallbackSrc = opts.RowSource
 	}
 
-	type evaluated struct {
-		pred      AdaptiveLinkPred
-		targetBM  *trackedBitmap
-		uniquePKs [][]types.Value
-		card      uint64
-		isUnique  bool
-	}
-	evals := make([]evaluated, 0, len(opts.LazyLinks))
+	evals := make([]hopChainTarget, 0, len(opts.LazyLinks))
 	cleanup := func() {
 		for _, el := range evals {
-			el.targetBM.release()
+			el.release()
 		}
 	}
 	defer cleanup()
 
 	for _, pred := range opts.LazyLinks {
-		lastHop := pred.Link.Hops[len(pred.Link.Hops)-1]
-		target := lastHop.Target
-		var (
-			el    evaluated
-			skip  bool
-			empty bool
-		)
-		err := MatchLinkTarget(pred.Link.Target, LinkTargetCases[error]{
-			Unique: func(t UniqueTargetPred) error {
-				truePKs, falsePKs, err := evalUniqueTargetPKs(tx, acct, scope, target, t, !pred.Not, pred.Not, nil)
-				if err != nil {
-					return err
-				}
-				pks := truePKs
-				if pred.Not {
-					pks = falsePKs
-				}
-				if len(pks) == 0 && (!pred.unsetMatches() || !anyHopNullable(pred.Link.Hops)) {
-					empty = true
-					return nil
-				}
-				el = evaluated{pred: pred, uniquePKs: pks, card: uint64(len(pks)), isUnique: true}
-				return nil
-			},
-			Bitmap: func(t BitmapTargetPred) error {
-				if isAllRows(t.Expr) {
-					skip = true
-					return nil
-				}
-				pair, err := evalBitmapPairOnTable(tx, acct, scope, target, t.Expr, !pred.Not, pred.Not, nil)
-				if err != nil {
-					return err
-				}
-				bm := pair.trueBM
-				if pred.Not {
-					bm = pair.falseBM
-				}
-				card := uint64(0)
-				if bm != nil {
-					card = bm.bm.Cardinality()
-				}
-				if card == 0 && (!pred.unsetMatches() || !anyHopNullable(pred.Link.Hops)) {
-					bm.release()
-					empty = true
-					return nil
-				}
-				el = evaluated{pred: pred, targetBM: bm, card: card}
-				return nil
-			},
-		})
+		el, status, err := evalHopChainTarget(tx, acct, scope, pred, true, nil)
 		if err != nil {
 			return err
 		}
-		if empty {
+		switch status {
+		case hopTargetEmpty:
 			return nil
-		}
-		if skip {
+		case hopTargetSkip:
 			continue
+		case hopTargetMatched:
+			evals = append(evals, el)
 		}
-		evals = append(evals, el)
 	}
 
 	// If every cross-link predicate degraded to AllRows (or none present),
@@ -559,12 +504,13 @@ func scanNoBitmapCrossLink(tx Reader, acct *account.Statement, t Table, opts Bit
 	// Pick the most selective single-hop/multi-hop predicate as driver.
 	bestIdx := 0
 	for i := 1; i < len(evals); i++ {
-		if (evals[i].isUnique && !evals[bestIdx].isUnique) || (evals[i].isUnique == evals[bestIdx].isUnique && evals[i].card < evals[bestIdx].card) {
+		if (evals[i].isUniqueTarget() && !evals[bestIdx].isUniqueTarget()) || (evals[i].isUniqueTarget() == evals[bestIdx].isUniqueTarget() && evals[i].targetCard() < evals[bestIdx].targetCard()) {
 			bestIdx = i
 		}
 	}
 	driver := evals[bestIdx]
-	driverHop0 := driver.pred.Link.Hops[0]
+	driverPred := driver.predOf()
+	driverHop0 := driverPred.Link.Hops[0]
 
 	// Build lazy probes for all remaining predicates.
 	var probes []*lazyLinkProbe
@@ -574,17 +520,7 @@ func scanNoBitmapCrossLink(tx Reader, acct *account.Statement, t Table, opts Bit
 		}
 	}()
 	addProbe := func(i int) error {
-		el := evals[i]
-		if el.isUnique {
-			p, err := newLazyLinkUniqueProbe(scope, el.pred.Link.Hops, el.uniquePKs, el.pred.unsetMatches(), el.pred.Not)
-			if err != nil {
-				return err
-			}
-			probes = append(probes, p)
-			return nil
-		}
-		p, err := newLazyLinkProbe(scope, el.pred.Link.Hops, el.targetBM, el.pred.unsetMatches(), el.pred.Not)
-		evals[i].targetBM = nil
+		p, err := evals[i].newProbe(scope)
 		if err != nil {
 			return err
 		}
@@ -592,7 +528,7 @@ func scanNoBitmapCrossLink(tx Reader, acct *account.Statement, t Table, opts Bit
 		return nil
 	}
 
-	canPullDriver := driverHop0.PKPrefix && (driver.isUnique || driver.card <= crossLinkNoLocalPullLimit) && len(driver.pred.Link.Hops) == 1 && !driverHop0.Nullable
+	canPullDriver := driverHop0.PKPrefix && (driver.isUniqueTarget() || driver.targetCard() <= crossLinkNoLocalPullLimit) && len(driverPred.Link.Hops) == 1 && !driverHop0.Nullable
 	if canPullDriver {
 		for i := range evals {
 			if i == bestIdx {
@@ -602,15 +538,11 @@ func scanNoBitmapCrossLink(tx Reader, acct *account.Statement, t Table, opts Bit
 				return err
 			}
 		}
-		pks := driver.uniquePKs
-		if !driver.isUnique {
-			var err error
-			pks, err = extractPKsFromBitmap(tx, acct, scope, driverHop0.Target, driverHop0.TargetPKSource, driver.targetBM.bm, nil)
-			if err != nil {
-				return err
-			}
+		pks, err := driver.targetPKs(tx, acct, scope, driverHop0, nil)
+		if err != nil {
+			return err
 		}
-		pks, err := hopKeys(tx, acct, scope, driverHop0, pks, nil)
+		pks, err = hopKeys(tx, acct, scope, driverHop0, pks, nil)
 		if err != nil {
 			return err
 		}

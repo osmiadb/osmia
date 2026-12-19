@@ -48,7 +48,8 @@
 // scans the candidates in the order of their row IDs or of the primary key,
 // bitmap_page.go walks the values of the first index of a page,
 // bitmap_order.go orders the rows of each value, bitmap_topk.go is
-// CandidateTopK, and bitmap_link_page.go reads a page in the order of a
+// CandidateTopK, group_order.go holds the shared GroupOrderWalker and
+// phase builder, and bitmap_link_page.go reads a page in the order of a
 // column of the target of a LINK (ScanCrossLinkPage).
 // Every table that is not SHARED gives each row an internal row ID, with or
 // without bitmap indexes: the table_row row ID tag, the row_id_counter of

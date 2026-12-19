@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/osmiadb/osmia/internal/heapx"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -652,11 +651,7 @@ func (r *run) drivePage(pp *plan.PagePlan, read pageRead, hasTok bool, tok decod
 		slices.Reverse(sizes)
 	}
 	if batching && len(rows) > 0 {
-		if _, err := r.projectBatch(rows, nil, orderVals, pp.Items, pp.Correlated, pp.StoredItem, env, func(i int, vals []types.Value, _ int) (bool, error) {
-			scope.ReleaseBytes(sizes[i])
-			sizes[i] = 0
-			return true, out.Row(vals)
-		}); err != nil {
+		if err := r.emitPageBatch(pp, rows, orderVals, sizes, scope, env, out); err != nil {
 			return 0, PageTokens{}, err
 		}
 	} else {
@@ -672,6 +667,17 @@ func (r *run) drivePage(pp *plan.PagePlan, read pageRead, hasTok bool, tok decod
 		return 0, PageTokens{}, err
 	}
 	return count, tokens, nil
+}
+
+// emitPageBatch projects finalized returned page rows through projectBatch,
+// releasing each row's held bytes from scope before passing it to out.
+func (r *run) emitPageBatch(pp *plan.PagePlan, rows, orderVals [][]types.Value, sizes []int, scope *account.Statement, env *bind.Env, out Rows) error {
+	_, err := r.projectBatch(rows, nil, orderVals, pp.Items, pp.Correlated, pp.StoredItem, env, func(i int, vals []types.Value, _ int) (bool, error) {
+		scope.ReleaseBytes(sizes[i])
+		sizes[i] = 0
+		return true, out.Row(vals)
+	})
+	return err
 }
 
 // pageOrderKey returns the values of the ORDER BY items of pp on the row
@@ -1227,27 +1233,19 @@ func (r *run) splitOrderWhere(where plan.BitmapPredicate, orderKey catalog.Key, 
 	return lower, upper, nullOnly, excludeNull, remWhere, remSemis, false, nil
 }
 
-// runHeapPage executes non-key-ordered pagination using a bounded heap of at
+// runHeapPage executes non-key-ordered pagination using a bounded topHeap of at
 // most page_size + 1 rows, freeing evicted rows via ReleaseBytes so
 // statement_memory remains O(page_size). It passes the rows of the page to
-// out in the order of ORDER BY in either direction, and gives the tokens as
-// drivePage does.
+// out in the order of ORDER BY in either direction, sharing batched projection
+// with drivePage, and gives the tokens as drivePage does.
 func (r *run) runHeapPage(pp *plan.PagePlan, scan func(fn func(row access.Row, size int) (bool, error)) error, hasTok bool, tok decodedPageToken, page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
 	isPrev := hasTok && tok.isPrev
-	maxHeap := uint64(page.Size) + 1
+	maxHeap := int64(page.Size) + 1
 
 	heapScope := r.acct.Scope()
 	defer heapScope.Release()
 
-	better := func(a, b held) bool {
-		c := compareTuple(a.keys, b.keys, pp.Order)
-		if isPrev {
-			return c > 0
-		}
-		return c < 0
-	}
-	// bounded holds the best rows that came, with the worst of them first.
-	bounded := heapx.New(func(a, b held) bool { return better(b, a) })
+	bounded := newOrderedTopHeap[struct{}](r, pp.Order, maxHeap, isPrev, heapScope)
 
 	err := scan(func(row access.Row, size int) (bool, error) {
 		keys, err := r.heldPageOrderKey(pp, row.Values, env)
@@ -1277,40 +1275,36 @@ func (r *run) runHeapPage(pp *plan.PagePlan, scan func(fn func(row access.Row, s
 			}
 		}
 		heldSize := account.SortRowOverhead + account.RowMemorySize(size, row.Values) + orderKeysMemorySize(pp.Order, keys)
-		cand := held{row: row.Values, keys: keys, size: heldSize}
-		if uint64(bounded.Len()) < maxHeap {
-			if err := heapScope.Hold(heldSize); err != nil {
-				return false, err
+		err = bounded.offerWithBudget(struct{}{}, row.Values, keys, heldSize, func(sz int, replace bool, evicted int) error {
+			if !replace {
+				return heapScope.Hold(sz)
 			}
-			bounded.Push(cand)
-			return true, nil
-		}
-		worst, _ := bounded.Peek()
-		if !better(cand, worst) {
-			return true, nil
-		}
-		evicted := worst.size
-		heapScope.ReleaseBytes(evicted)
-		if err := heapScope.Hold(heldSize); err != nil {
-			//msgcheck:allow evicted is the count of bytes that account gave the row, not a value of the row
-			_ = heapScope.Hold(evicted)
+			heapScope.ReleaseBytes(evicted)
+			if err := heapScope.Hold(sz); err != nil {
+				_ = heapScope.Hold(evicted)
+				return err
+			}
+			return nil
+		})
+		if err != nil {
 			return false, err
 		}
-		bounded.Replace(0, cand)
 		return true, nil
 	})
 	if err != nil {
 		return 0, PageTokens{}, err
 	}
-	h := bounded.Take()
 
-	hasMore := uint64(len(h)) > uint64(page.Size)
+	hasMore := int64(bounded.len()) > int64(page.Size)
 	if hasMore {
-		heapScope.ReleaseBytes(h[0].size)
-		last := len(h) - 1
-		h[0] = h[last]
-		h[last] = held{}
-		h = h[:last]
+		if worst, ok := bounded.pop(); ok {
+			heapScope.ReleaseBytes(worst.size)
+		}
+	}
+	taken := bounded.take()
+	h := make([]held, len(taken))
+	for i, item := range taken {
+		h[i] = item.held
 	}
 
 	if len(h) > 1 {
@@ -1326,15 +1320,13 @@ func (r *run) runHeapPage(pp *plan.PagePlan, scan func(fn func(row access.Row, s
 	if batching {
 		rawRows := make([][]types.Value, len(h))
 		rawKeys := make([][]types.Value, len(h))
+		sizes := make([]int, len(h))
 		for i, item := range h {
 			rawRows[i] = item.row
 			rawKeys[i] = item.keys
+			sizes[i] = item.size
 		}
-		if _, err := r.projectBatch(rawRows, nil, rawKeys, pp.Items, pp.Correlated, pp.StoredItem, env, func(i int, vals []types.Value, _ int) (bool, error) {
-			heapScope.ReleaseBytes(h[i].size)
-			h[i].size = 0
-			return true, out.Row(vals)
-		}); err != nil {
+		if err := r.emitPageBatch(pp, rawRows, rawKeys, sizes, heapScope, env, out); err != nil {
 			return 0, PageTokens{}, err
 		}
 	} else {
@@ -1343,6 +1335,7 @@ func (r *run) runHeapPage(pp *plan.PagePlan, scan func(fn func(row access.Row, s
 			if err != nil {
 				return 0, PageTokens{}, err
 			}
+			heapScope.ReleaseBytes(item.size)
 			if err := out.Row(proj); err != nil {
 				return 0, PageTokens{}, err
 			}
@@ -1393,13 +1386,4 @@ func projectPageRow(pp *plan.PagePlan, row, orderVals []types.Value, env *bind.E
 		values[j] = v
 	}
 	return values, nil
-}
-
-func compareTuple(a, b []types.Value, order []plan.OrderKey) int {
-	for i, k := range order {
-		if c := compareSorted(a[i], b[i], k.Desc, k.NullsFirst); c != 0 {
-			return c
-		}
-	}
-	return 0
 }

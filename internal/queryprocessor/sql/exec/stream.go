@@ -457,34 +457,43 @@ type eventSink func(row []types.Value) (values []types.Value, ok bool, err error
 // fails the row of its element alone. An error of RETURNING fails the
 // statement: the transaction took the event before RETURNING reads it.
 func (r *run) writeEvents(in eventInput, ret *eventReturning, env *bind.Env, sink eventSink) (Result, error) {
-	var skipped *rowErrorCollector
-	if in.skip {
-		skipped = &rowErrorCollector{acct: r.acct}
-	}
 	var returned *returnedIndicesCollector
 	if in.indexed && ret != nil {
 		returned = &returnedIndicesCollector{acct: r.acct}
 	}
-	n, at := 0, 0
-	// one writes the input row at with the values row, or skips it with
-	// rowErr, the failure of its values.
-	one := func(row []types.Value, rowErr error) error {
-		var values []types.Value
-		ok, err := false, rowErr
-		if err == nil {
-			values, ok, err = sink(row)
-		}
-		switch {
-		case err != nil && skipped == nil:
-			return err
-		case err != nil:
-			if err := skipped.Add(uint32(at), err); err != nil {
+	var input rowInputSource
+	if in.source == nil {
+		input = valuesRowSource{rows: in.rows}
+	} else {
+		input = queryRowSource{node: in.source, buffer: false}
+	}
+	mode := rowErrorStrict
+	if in.skip {
+		mode = rowErrorSkipStream
+	}
+	var (
+		n         int
+		accepted  bool
+		retValues []types.Value
+	)
+	rowErrs, err := (rowPipeline{input: input, errors: mode}).run(r, env,
+		func(_ int, row []types.Value) error {
+			accepted = false
+			retValues = nil
+			values, ok, err := sink(row)
+			if err != nil {
 				return err
 			}
-		case ok:
+			accepted, retValues = ok, values
+			return nil
+		},
+		func(at int) error {
+			if !accepted {
+				return nil
+			}
 			n++
 			if ret != nil {
-				if err := ret.add(values, env); err != nil {
+				if err := ret.add(retValues, env); err != nil {
 					return err
 				}
 			}
@@ -493,64 +502,23 @@ func (r *run) writeEvents(in eventInput, ret *eventReturning, env *bind.Env, sin
 					return err
 				}
 			}
-		}
-		if err := r.acct.Pass(0); err != nil {
-			return err
-		}
-		at++
-		return nil
-	}
-	var err error
-	switch {
-	case in.source == nil:
-		for _, exprs := range in.rows {
-			row, rowErr := evalRow(exprs, nil, env)
-			if err = one(row, rowErr); err != nil {
-				break
-			}
-		}
-	case in.skip:
-		proj, ok := in.source.(*plan.Project)
-		if !ok {
-			return Result{}, fmt.Errorf("the query of a statement with ON ROW ERROR SKIP is the node %T, and not a Project of the elements of an unnest", in.source)
-		}
-		err = r.rows(proj.Input, env, nil, func(elem []types.Value, _ int) (bool, error) {
-			row, rowErr := evalRow(proj.Items, elem, env)
-			return true, one(row, rowErr)
-		})
-	default:
-		err = r.rows(in.source, env, nil, func(row []types.Value, _ int) (bool, error) {
-			return true, one(row, nil)
-		})
-	}
+			return nil
+		},
+	)
 	if err != nil {
 		if in.errorIndexed {
-			return Result{}, bind.AtRow(err, at)
+			return Result{}, atRow(err)
 		}
 		return Result{}, err
 	}
 	res := Result{Count: uint64(n)}
-	if skipped != nil {
-		res.RowErrors = skipped.recorded
+	if in.skip {
+		res.RowErrors = rowErrs
 	}
 	if returned != nil {
 		res.ReturnedRowIndices = returned.indices
 	}
 	return res, nil
-}
-
-// evalRow returns the values of the expressions exprs for the row row, or
-// the first error of them.
-func evalRow(exprs []bind.EvalExpr, row []types.Value, env *bind.Env) ([]types.Value, error) {
-	out := make([]types.Value, len(exprs))
-	for j, x := range exprs {
-		v, err := x.Eval(row, env)
-		if err != nil {
-			return nil, err
-		}
-		out[j] = v
-	}
-	return out, nil
 }
 
 // event returns the event of the EMIT p that the row row gives, with an ID

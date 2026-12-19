@@ -176,29 +176,20 @@ func keyPlaceOf(t Table, col catalog.ColumnID) (keyPlace, []types.Value, error) 
 
 // orderScan is one scan of ScanBitmapPage.
 type orderScan struct {
-	tx           Reader
-	acct         *account.Statement
-	t            Table
-	opts         BitmapPageOptions
-	kt           keyspace.Tenant
-	tableID      uint64
-	rowPrefix    []byte
-	fwdPrefix    []byte
-	fwdPrefixLen int
-	cols         []orderCol
-	pkDesc       bool
+	GroupOrderWalker
+	t         Table
+	opts      BitmapPageOptions
+	kt        keyspace.Tenant
+	tableID   uint64
+	rowPrefix []byte
+	fwdPrefix []byte
+	cols      []orderCol
 	// key is the place of <col> in the primary key, and keyLead the values
 	// of the columns of the primary key before it when it leads the key.
-	key       keyPlace
-	keyLead   []types.Value
-	scanLimit int64
-	phases    []bitmapPagePhase
-	// bEnc is the encoded boundary value of <col>, bThen those of ThenBy,
-	// and bPK the encoded primary key of the boundary. bEnc is nil when the
-	// boundary skips its value of <col>.
-	bEnc        []byte
+	key     keyPlace
+	keyLead []types.Value
+	// bThen holds the encoded boundary values of ThenBy.
 	bThen       [][]byte
-	bPK         []byte
 	whereBM     *bitmap.RoaringBitmap
 	probes      []*lazyLinkProbe
 	extraBM     *BitmapEvalResult
@@ -206,23 +197,14 @@ type orderScan struct {
 	cover       *bitmapCover
 	byRowID     bool
 	fn          func(row Row, size int) (PageAction, error)
-	res         BitmapPageResult
-	mode        PageAction
-	// units counts the units that counted their bytes, and rows the rows
-	// passed to fn.
-	units int
-	rows  uint64
+	// rows counts the rows passed to fn.
+	rows uint64
 	// then holds the rows of the values of <col> whose ORDER BY columns
 	// after <col> the scan read from their 0x01 entries, which finish
 	// records as one reverse bitmap read of each index, and thenScope holds
 	// its memory.
 	then      *bitmap.RoaringBitmap
 	thenScope *account.Statement
-	// lastKey and lastVal hold the last row of a walk of table_row that is
-	// not in its value of <col>, when it is the last unit, and lastOrder the
-	// value of <col>.
-	lastKey, lastVal []byte
-	lastOrder        types.Value
 	// used is the highest row ID that the tenant has used, once hasUsed is
 	// true.
 	used    uint64
@@ -235,6 +217,7 @@ type orderScan struct {
 	rest      *bitmap.RoaringBitmap
 	walkScope *account.Statement
 	probed    int
+	curGroup  *orderGroup
 }
 
 func newOrderScan(tx Reader, acct *account.Statement, t Table, opts BitmapPageOptions, whereBM *bitmap.RoaringBitmap, probes []*lazyLinkProbe, initial int64, fn func(row Row, size int) (PageAction, error)) (*orderScan, error) {
@@ -245,7 +228,18 @@ func newOrderScan(tx Reader, acct *account.Statement, t Table, opts BitmapPageOp
 	if err != nil {
 		return nil, err
 	}
-	s := &orderScan{tx: tx, acct: acct, t: t, opts: opts, kt: kt, tableID: uint64(t.Def.ID), whereBM: whereBM, probes: probes, fn: fn, mode: PageContinue}
+	s := &orderScan{
+		tx:      tx,
+		acct:    acct,
+		t:       t,
+		opts:    opts,
+		kt:      kt,
+		tableID: uint64(t.Def.ID),
+		whereBM: whereBM,
+		probes:  probes,
+		fn:      fn,
+		mode:    PageContinue,
+	}
 	s.res.ScannedBytes = initial
 	col := func(id uint32, desc, nullsFirst bool, src catalog.ReadSource) error {
 		spec, err := bitmapIndexByID(t.Def, id)
@@ -285,12 +279,21 @@ func newOrderScan(tx Reader, acct *account.Statement, t Table, opts BitmapPageOp
 		return nil, err
 	}
 	s.fwdPrefix = append(fwdPrefix, 0x00) // the mark of a forward entry
+	s.indexTableID = ids.ObjectID(s.tableID)
+	s.indexSpec = s.cols[0].spec
+	s.indexValKind = s.cols[0].valKind
+	s.indexKT = kt
+	s.orderSource = opts.OrderSource
 	s.fwdPrefixLen = len(s.fwdPrefix)
 	s.scanLimit = opts.ScanLimit
 	if s.scanLimit == 0 {
 		s.scanLimit = pageScanLimit()
 	}
-	if s.phases, s.bEnc, s.bPK, err = buildBitmapPagePhases(t, ids.ObjectID(s.tableID), s.cols[0].spec, kt, s.cols[0].desc, s.cols[0].nullsFirst, opts); err != nil {
+	if s.bPK, err = encodeBoundaryPK(t, kt, opts.Boundary); err != nil {
+		return nil, err
+	}
+	s.pkInclusive = opts.Boundary != nil && !opts.Boundary.SkipOrderValue && opts.Boundary.Inclusive
+	if s.phases, s.bEnc, err = buildOrderPagePhases(s.indexTableID, s.indexSpec, kt, s.cols[0].desc, s.cols[0].nullsFirst, orderPhaseOptsFromBitmap(opts)); err != nil {
 		return nil, err
 	}
 	if b := opts.Boundary; b != nil && !b.SkipOrderValue && len(opts.ThenBy) > 0 {
@@ -407,7 +410,7 @@ func (s *orderScan) pivot(w *phaseWalk) error {
 	enc.RunOptimize()
 	// The walk records the span up to the end of its last value.
 	marked := *w
-	if err := marked.mark(s, w.lastEnc); err != nil {
+	if err := marked.mark(&s.GroupOrderWalker, w.lastEnc); err != nil {
 		return err
 	}
 	var size int64
@@ -429,7 +432,7 @@ func (s *orderScan) pivot(w *phaseWalk) error {
 		return err
 	}
 	testport.Scene(sceneStreamPivot)
-	if err := w.mark(s, w.lastEnc); err != nil {
+	if err := w.mark(&s.GroupOrderWalker, w.lastEnc); err != nil {
 		return err
 	}
 	s.rest, s.walked = rest, nil
@@ -513,23 +516,13 @@ func (s *orderScan) usedRowIDs() (uint64, error) {
 // orderGroup is the rows of one value of <col> that a walk of the 0x00
 // entries passes.
 type orderGroup struct {
-	s        *orderScan
-	w        *phaseWalk
-	encVal   []byte
-	orderVal types.Value
-	isNull   bool
-	bm       *bitmap.RoaringBitmap
-	// bytes is the bytes of the 0x00 entries of the value, and skipped the
-	// bytes of the row_id_map entries of its rows before the boundary.
-	bytes, skipped int64
-	charged        bool
-	scope          *account.Statement
+	*groupHeader
+	bm *bitmap.RoaringBitmap
 }
 
 // addChunk adds the rows of the 0x00 chunk val to g, as WHERE and the extra
 // NULL rows keep them.
-func (g *orderGroup) addChunk(chunkID uint64, val []byte) error {
-	s := g.s
+func (s *orderScan) addChunkToGroup(g *orderGroup, chunkID uint64, val []byte) error {
 	ch, err := bitmap.DecodeChunk(val)
 	if err != nil {
 		return err
@@ -561,24 +554,14 @@ func (g *orderGroup) hold(before int64) error {
 	return nil
 }
 
-// mark extends the span that the walk records to the value of g.
-func (g *orderGroup) mark() error {
-	if g.w == nil {
-		return nil
-	}
-	return g.w.mark(g.s, g.encVal)
-}
-
 // process passes the rows of the value g of <col> in the order of the rest
 // of ORDER BY, as orderScan says.
 func (s *orderScan) process(g *orderGroup) error {
-	defer g.scope.Release()
 	if err := s.walk(g.bm); err != nil {
 		return err
 	}
-	if s.scanLimit > 0 && s.units > 0 && s.res.ScannedBytes+g.bytes > s.scanLimit {
-		s.res.HasMore, s.res.CutOff = true, true
-		return errPageStop
+	if err := s.checkGroupLimit(g.groupHeader); err != nil {
+		return err
 	}
 	if g.isNull && s.extraNullBM != nil {
 		before := g.bm.ByteSize()
@@ -593,7 +576,7 @@ func (s *orderScan) process(g *orderGroup) error {
 		}
 	}
 	if g.bm.IsEmpty() {
-		return s.emptyGroup(g)
+		return s.emptyGroup(g.groupHeader)
 	}
 	switch {
 	case len(s.cols) > 1:
@@ -617,64 +600,10 @@ func (s *orderScan) process(g *orderGroup) error {
 	return s.walkGroupPK(g)
 }
 
-// emptyGroup counts the value g of <col>, which has no row past the
-// boundary, as one unit.
-func (s *orderScan) emptyGroup(g *orderGroup) error {
-	if err := g.mark(); err != nil {
-		return err
-	}
-	total := g.bytes + g.skipped
-	s.res.ScannedBytes += total
-	s.units++
-	s.setLast(nil, g)
-	return s.acct.Pass(int(total))
-}
-
-// setLast makes values, with the value of <col> of g, the last row that the
-// scan processed.
-func (s *orderScan) setLast(values []types.Value, g *orderGroup) {
-	s.lastKey, s.lastVal = s.lastKey[:0], s.lastVal[:0]
-	s.res.LastScannedRow = values
-	if g != nil {
-		s.res.LastScannedOrderValue, s.res.HasLastOrderValue = g.orderVal, true
-	}
-}
-
-// isBoundary reports whether encVal is the boundary value of <col>.
-func (s *orderScan) isBoundary(encVal []byte) bool {
-	return s.bEnc != nil && bytes.Equal(encVal, s.bEnc)
-}
-
-// pkPasses reports whether the encoded primary key pk is past the boundary.
-func (s *orderScan) pkPasses(pk []byte) bool {
-	if s.opts.Boundary == nil || s.opts.Boundary.SkipOrderValue {
-		return true
-	}
-	c := bytes.Compare(pk, s.bPK)
-	if s.pkDesc {
-		c = -c
-	}
-	if s.opts.Boundary.Inclusive {
-		return c >= 0
-	}
-	return c > 0
-}
-
 // lookupPK returns the row_id_map key of the row ID rid and the primary key
 // that it holds, without a record of a read.
 func (s *orderScan) lookupPK(rid uint64) (mapKey, pk []byte, err error) {
-	mapKey, err = tablekey.RowIdMapKey(ids.ObjectID(s.tableID), s.kt, ids.RowID(rid))
-	if err != nil {
-		return nil, nil, err
-	}
-	pk, found, err := s.tx.Lookup(mapKey)
-	if err != nil {
-		return nil, nil, err
-	}
-	if !found {
-		return nil, nil, fmt.Errorf("bitmap page scan on table %d: row ID %d missing from row_id_map", s.t.Def.ID, rid)
-	}
-	return mapKey, pk, nil
+	return s.GroupOrderWalker.lookupPK(ids.ObjectID(s.tableID), s.kt, rid, "bitmap page scan")
 }
 
 // probesPass reports whether the row rid passes every lazy probe, and adds
@@ -695,19 +624,11 @@ func (s *orderScan) lookaheadAt(g *orderGroup, rid uint64) error {
 	if ok, err := s.probesPass(rid, nil); err != nil || !ok {
 		return err
 	}
-	return s.lookahead(g)
-}
-
-// lookahead tells the caller that the page has more rows: a row of g, or
-// a candidate, is past the last row of the page.
-func (s *orderScan) lookahead(g *orderGroup) error {
+	var h *groupHeader
 	if g != nil {
-		if err := g.mark(); err != nil {
-			return err
-		}
+		h = g.groupHeader
 	}
-	s.res.HasMore = true
-	return errPageStop
+	return s.lookahead(h)
 }
 
 // take counts one unit of the bytes n, and the bytes extra of the probes,
@@ -715,31 +636,21 @@ func (s *orderScan) lookahead(g *orderGroup) error {
 // scan through errPageStop when the unit would pass ScanLimit after another
 // unit.
 func (s *orderScan) take(g *orderGroup, n, extra int64) error {
-	pass := n
-	if g != nil && !g.charged {
-		pass += g.bytes + g.skipped
-	}
-	if s.scanLimit > 0 && s.units > 0 && s.res.ScannedBytes+pass+extra > s.scanLimit {
-		if g != nil && g.charged {
-			if err := g.mark(); err != nil {
-				return err
-			}
-		}
-		s.res.HasMore, s.res.CutOff = true, true
-		return errPageStop
-	}
+	var h *groupHeader
 	if g != nil {
-		if err := g.mark(); err != nil {
-			return err
-		}
-		g.charged = true
+		h = g.groupHeader
 	}
-	s.units++
-	s.res.ScannedBytes += pass + extra
-	if pass > 0 {
-		return s.acct.Pass(int(pass))
+	return s.GroupOrderWalker.take(h, n+extra, n)
+}
+
+// setLast makes values, with the value of <col> of g, the last row that the
+// scan processed.
+func (s *orderScan) setLast(values []types.Value, g *orderGroup) {
+	var h *groupHeader
+	if g != nil {
+		h = g.groupHeader
 	}
-	return nil
+	s.GroupOrderWalker.setLast(values, h)
 }
 
 // tableRow returns the key and the value of the row of the primary key pk.
@@ -916,7 +827,7 @@ func (s *orderScan) sortGroup(g *orderGroup) error {
 		return loopErr
 	}
 	if len(ties) == 0 {
-		return s.emptyGroup(g)
+		return s.emptyGroup(g.groupHeader)
 	}
 	slices.SortFunc(ties, func(a, b tie) int {
 		c := bytes.Compare(a.pk, b.pk)
@@ -1031,7 +942,7 @@ func (s *orderScan) walkGroupPK(g *orderGroup) error {
 		return err
 	}
 	if !g.charged {
-		return s.emptyGroup(g)
+		return s.emptyGroup(g.groupHeader)
 	}
 	return nil
 }

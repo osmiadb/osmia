@@ -202,8 +202,14 @@ const childFailed = 3
 // the runs on a disk: the longest life of the race jobs of the harness took
 // 49 seconds. On the runners of CI the longest took 99 seconds, and one life
 // took about 128 seconds, so a limit of 2 minutes ended it while it served.
-// The limit is more than twice that.
-const childLimit = 5 * time.Minute
+// The life with the load of a changed bit of a file of the storage
+// engine took 162 to 172 seconds in the short run with the race detector on
+// 4 CPUs of a developer machine, and more than 5 minutes on a runner of CI,
+// so a limit of 5 minutes ended it while it served. With the pool of the
+// memtables of a server under the small thresholds, the same life took 203
+// seconds on that machine, which is about 400 seconds on a runner, which
+// runs about twice as slowly. The limit is half again that time.
+const childLimit = 10 * time.Minute
 
 // childSpec is what a child process runs. The parent writes it to a file.
 type childSpec struct {

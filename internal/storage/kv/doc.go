@@ -215,7 +215,7 @@
 // its task plans the steps after it. Under a budget of 2 GiB, the memtables
 // take 512 MiB, while a node of 64 data shards has 67 stores whose two
 // memtables could hold 2 GiB. With the small thresholds of the test-only
-// build, the limit is 256 KiB, about twenty small memtables.
+// build, the limit is 128 KiB, about ten small memtables.
 //
 // The steps that are not urgent of all the stores on a Pool, and the steps
 // of the other owners of a Turn of the Pool, run one at a time, and get

@@ -84,10 +84,13 @@ func NewPool(o PoolOptions) *Pool {
 }
 
 // smallMemtablesMax is the limit of the memory of the memtables of a Pool
-// with the small thresholds of the test-only build: about twenty small
-// memtables, so that a run with many shards makes the Writes flush the
-// memtables of other stores.
-const smallMemtablesMax = 256 << 10
+// with the small thresholds of the test-only build: about ten small
+// memtables, so that the loads of the tests of the harness, whose memtables
+// of all the stores of a server hold at most about 200 KiB, make some
+// Writes flush the memtables of other stores. A smaller limit makes many
+// Writes flush, and slows the lives of the harness: with 64 KiB, the
+// longest life with the race detector took 1.7 times as long.
+const smallMemtablesMax = 128 << 10
 
 func newPool(f base.Fixed, memtables func() int64, files *filepool.Pool) *Pool {
 	return &Pool{

@@ -12,48 +12,57 @@ import (
 // routeVisible gives the event that became visible, of t, a tenant of s, to
 // each Consumer of s that takes it (takesVisible): it waits for a delivery
 // by each. The event has the key key by visible_at and the value v.
-func (r *streamRun) routeVisible(s *runStream, t *runTenant, key []byte, v streamkey.StreamByVisibleAtValue) bool {
+func (r *streamRun) routeVisible(s *runStream, t *runTenant, key []byte, v streamkey.StreamByVisibleAtValue) Step[struct{}] {
 	consumers, found := r.con.set.Stream(s.id)
 	if !found {
-		return true
+		return Ready(struct{}{})
 	}
 	ev, err := consumerEvent(key, v)
 	if err != nil {
-		r.err = err
-		return false
+		return Fault[struct{}](err)
 	}
+	var g PreloadGather
 	for _, id := range consumers {
-		c, ok := r.consumerOf(id, s.id)
+		c, step := r.consumerOf(id, s.id)
+		hasC, ab, ok := Gather(&g, step)
 		if !ok {
-			return false
+			if ab.IsFault() {
+				return ab.Into[struct{}]()
+			}
+			continue
 		}
-		if c == nil || c.sched.dropping {
+		if !hasC || c.sched.dropping {
 			continue
 		}
 		r.ensureMeta(c)
-		ct, ok := r.ctenant(c, t.tenant)
+		ct, ab, ok := Gather(&g, r.ctenant(c, t.tenant))
 		if !ok {
-			return false
+			if ab.IsFault() {
+				return ab.Into[struct{}]()
+			}
+			continue
 		}
-		if c.takesVisible(ct, ev) && !r.addPending(c, ct, v.EventID, ev) {
-			return false
+		if c.takesVisible(ct, ev) {
+			if _, ab, ok := Gather(&g, r.addPending(c, ct, v.EventID, ev)); !ok && ab.IsFault() {
+				return ab.Into[struct{}]()
+			}
 		}
 	}
-	return true
+	return g.Done()
 }
 
 // routeQueue makes the event ev of t, a tenant of the Queue s, with the
 // event ID id, that became visible wait for a delivery by the Queue, and
 // counts its bytes in the size limits of the Queue. The Stream of a Queue
 // has no key of a visible event.
-func (r *streamRun) routeQueue(s *runStream, t *runTenant, id [16]byte, ev consumerkey.ConsumerEvent) bool {
-	c, ok := r.consumerOf(s.id, s.id)
+func (r *streamRun) routeQueue(s *runStream, t *runTenant, id [16]byte, ev consumerkey.ConsumerEvent) Step[struct{}] {
+	c, step := r.consumerOf(s.id, s.id)
+	found, ab, ok := step.Unwrap()
 	if !ok {
-		return false
+		return ab.Into[struct{}]()
 	}
-	if c == nil || !c.queue {
-		r.err = fmt.Errorf("queue %d has no definition of a queue in the catalog of the request", s.id)
-		return false
+	if !found || !c.queue {
+		return Fault[struct{}](fmt.Errorf("queue %d has no definition of a queue in the catalog of the request", s.id))
 	}
 	size := uint64(ev.Size)
 	s.shard.VisibleCount++
@@ -62,9 +71,9 @@ func (r *streamRun) routeQueue(s *runStream, t *runTenant, id [16]byte, ev consu
 	t.stats.VisibleCount++
 	t.stats.VisibleBytes += size
 	r.ensureMeta(c)
-	ct, ok := r.ctenant(c, t.tenant)
+	ct, ab, ok := r.ctenant(c, t.tenant).Unwrap()
 	if !ok {
-		return false
+		return ab.Into[struct{}]()
 	}
 	return r.addPending(c, ct, id, ev)
 }
@@ -74,36 +83,38 @@ func (r *streamRun) routeQueue(s *runStream, t *runTenant, id [16]byte, ev consu
 // t with the key key by visible_at and the value v. Its receipt is no longer
 // valid, and its ordering key no longer stops the events after it. An event
 // that came back from the DLQ moves to the band out of the Stream instead,
-// with its state. held is true when a Consumer still holds the position of
-// the event: in its DLQ, or in its band out of the Stream.
-func (r *streamRun) purgeConsumers(s *runStream, t *runTenant, key []byte, v streamkey.StreamByVisibleAtValue) (held, ok bool) {
+// with its state. It returns true when a Consumer still holds the position
+// of the event: in its DLQ, or in its band out of the Stream.
+func (r *streamRun) purgeConsumers(s *runStream, t *runTenant, key []byte, v streamkey.StreamByVisibleAtValue) Step[bool] {
 	consumers, found := r.con.set.Stream(s.id)
 	if !found {
-		return false, true
+		return Ready(false)
 	}
 	ev, err := consumerEvent(key, v)
 	if err != nil {
-		r.err = err
-		return false, false
+		return Fault[bool](err)
 	}
+	held := false
 	for _, id := range consumers {
-		c, ok := r.consumerOf(id, s.id)
+		c, step := r.consumerOf(id, s.id)
+		hasC, ab, ok := step.Unwrap()
 		if !ok {
-			return false, false
+			return ab.Into[bool]()
 		}
-		if c == nil || !c.metaHas {
+		if !hasC || !c.metaHas {
 			continue
 		}
-		ct, ok := r.ctenant(c, t.tenant)
+		ct, ab, ok := r.ctenant(c, t.tenant).Unwrap()
 		if !ok {
-			return false, false
+			return ab.Into[bool]()
 		}
 		if !ct.has {
 			continue
 		}
-		dropped, h, ok := r.dropEventState(c, ct, v.EventID, ev)
+		dropped, step := r.dropEventState(c, ct, v.EventID, ev)
+		h, ab, ok := step.Unwrap()
 		if !ok {
-			return false, false
+			return ab.Into[bool]()
 		}
 		held = held || h
 		if dropped {
@@ -111,68 +122,71 @@ func (r *streamRun) purgeConsumers(s *runStream, t *runTenant, key []byte, v str
 			r.putMeta(c)
 		}
 	}
-	return held, true
+	return Ready(held)
 }
 
 // dropEventState deletes the state of the event ev with the ID id of t, a
 // tenant of c, in the band in the Stream, when the Stream deletes the event:
 // the event waits for a delivery, or is in process. dropped is true when it
 // had such state. An event that came back from the DLQ moves to the band
-// out of the Stream (migrate). held is true when an event of c holds the
-// position of the event: in the DLQ, or in the band out of the Stream.
+// out of the Stream (migrate). The returned Step[bool] is true when an event
+// of c holds the position of the event: in the DLQ, or in the band out of
+// the Stream.
 //
 // The key of an event that became visible and waits for a delivery is the
 // key of its place by visible_at and seq, so the event alone gives it. An
 // event that came back from the DLQ has the key of the position of the
 // event among the events that came back while the Stream has them.
-func (r *streamRun) dropEventState(c *runConsumer, t *runCTenant, id [16]byte, ev consumerkey.ConsumerEvent) (dropped, held, ok bool) {
+func (r *streamRun) dropEventState(c *runConsumer, t *runCTenant, id [16]byte, ev consumerkey.ConsumerEvent) (dropped bool, step Step[bool]) {
 	marker, err := consumerkey.ConsumerRedrivePosKey(c.id, t.tenant, ev.Pos)
 	if err != nil {
-		r.err = err
-		return false, false, false
+		return false, Fault[bool](err)
 	}
-	_, redriven, ok := r.kv.lookup(marker)
+	mv, ab, ok := r.kv.lookup(marker).Unwrap()
 	if !ok {
-		return false, false, false
+		return false, ab.Into[bool]()
 	}
-	if redriven {
-		return false, true, r.migrate(c, t, id, ev, marker)
+	if mv.IsSome() {
+		if _, ab, ok := r.migrate(c, t, id, ev, marker).Unwrap(); !ok {
+			return false, ab.Into[bool]()
+		}
+		return false, Ready(true)
 	}
 	in := consumerkey.BandInStream
 	pkey, err := consumerkey.ConsumerPendingKey(c.id, t.tenant, in, consumerkey.VisibleQueuePos(ev), id)
 	if err != nil {
-		r.err = err
-		return false, false, false
+		return false, Fault[bool](err)
 	}
-	_, found, ok := r.kv.lookup(pkey)
+	pv, ab, ok := r.kv.lookup(pkey).Unwrap()
 	if !ok {
-		return false, false, false
+		return false, ab.Into[bool]()
 	}
-	if found {
-		if !r.removePending(c, t, in, pkey, ev.VisibleAt, ev, false) {
-			return false, false, false
+	if pv.IsSome() {
+		if _, ab, ok := r.removePending(c, t, in, pkey, ev.VisibleAt, ev, false).Unwrap(); !ok {
+			return false, ab.Into[bool]()
 		}
 		dropped = true
 	} else {
-		f, found, ok := r.activeIn(c, t, in, id)
+		fv, ab, ok := r.activeIn(c, t, in, id).Unwrap()
 		if !ok {
-			return false, false, false
+			return false, ab.Into[bool]()
 		}
-		if found {
-			if !r.removeActive(c, t, in, id, f) {
-				return false, false, false
+		if f, found := fv.Get(); found {
+			if _, ab, ok := r.removeActive(c, t, in, id, f).Unwrap(); !ok {
+				return false, ab.Into[bool]()
 			}
 			dropped = true
 		}
 	}
+	held := false
 	if t.stats.HeldCount > 0 {
-		h, ok := r.holds(c.id, t.tenant, ev.Pos)
+		h, ab, ok := r.holds(c.id, t.tenant, ev.Pos).Unwrap()
 		if !ok {
-			return false, false, false
+			return false, ab.Into[bool]()
 		}
 		held = h
 	}
-	return dropped, held, true
+	return dropped, Ready(held)
 }
 
 // migrate moves the state of the event ev with the ID id of t, a tenant of
@@ -183,89 +197,98 @@ func (r *streamRun) dropEventState(c *runConsumer, t *runCTenant, id [16]byte, e
 // from the DLQ while the Stream had them to the band out of the Stream, so
 // the bytes that the limits of the DLQ of c count stay. marker is the key of its position among the events that
 // came back from the DLQ while the Stream has them.
-func (r *streamRun) migrate(c *runConsumer, t *runCTenant, id [16]byte, ev consumerkey.ConsumerEvent, marker []byte) bool {
+func (r *streamRun) migrate(c *runConsumer, t *runCTenant, id [16]byte, ev consumerkey.ConsumerEvent, marker []byte) Step[struct{}] {
 	in, out := consumerkey.BandInStream, consumerkey.BandOutOfStream
 	ukey, err := consumerkey.ConsumerUnsettledKey(c.id, t.tenant, in, ev.Seq)
 	if err != nil {
-		r.err = err
-		return false
+		return Fault[struct{}](err)
 	}
-	uv, found, ok := r.kv.lookup(ukey)
+	uval, ab, ok := r.kv.lookup(ukey).Unwrap()
 	if !ok {
-		return false
+		return ab.Into[struct{}]()
 	}
+	uv, found := uval.Get()
 	if !found {
-		r.err = fmt.Errorf("consumer %d has an event that came back from the DLQ and is not among its events that are not settled", c.id)
-		return false
+		return Fault[struct{}](fmt.Errorf("consumer %d has an event that came back from the DLQ and is not among its events that are not settled", c.id))
 	}
 	u, err := consumerkey.DecodeConsumerUnsettled(uv)
 	if err != nil {
-		r.err = fmt.Errorf("consumer %d: %w", c.id, err)
-		return false
+		return Fault[struct{}](fmt.Errorf("consumer %d: %w", c.id, err))
 	}
 	pkey, err := consumerkey.ConsumerPendingKey(c.id, t.tenant, in, u.Place, id)
 	if err != nil {
-		r.err = err
-		return false
+		return Fault[struct{}](err)
 	}
-	pv, found, ok := r.kv.lookup(pkey)
+	pval, ab, ok := r.kv.lookup(pkey).Unwrap()
 	if !ok {
-		return false
+		return ab.Into[struct{}]()
 	}
-	if found {
+	if pv, found := pval.Get(); found {
 		p, err := consumerkey.DecodeConsumerPending(pv)
 		if err != nil {
-			r.err = fmt.Errorf("consumer %d: %w", c.id, err)
-			return false
+			return Fault[struct{}](fmt.Errorf("consumer %d: %w", c.id, err))
 		}
-		if !r.queue(c, t, out, id, u.Place, p) || !r.removePending(c, t, in, pkey, u.Place.QueuedAt, ev, false) {
-			return false
+		if _, ab, ok := r.queue(c, t, out, id, u.Place, p).Unwrap(); !ok {
+			return ab.Into[struct{}]()
+		}
+		if _, ab, ok := r.removePending(c, t, in, pkey, u.Place.QueuedAt, ev, false).Unwrap(); !ok {
+			return ab.Into[struct{}]()
 		}
 	} else {
-		f, found, ok := r.activeIn(c, t, in, id)
+		fv, ab, ok := r.activeIn(c, t, in, id).Unwrap()
 		if !ok {
-			return false
+			return ab.Into[struct{}]()
 		}
+		f, found := fv.Get()
 		if !found {
-			r.err = fmt.Errorf("consumer %d has an event that came back from the DLQ with no state in the band in the Stream", c.id)
-			return false
+			return Fault[struct{}](fmt.Errorf("consumer %d has an event that came back from the DLQ with no state in the band in the Stream", c.id))
 		}
 		lockHeld := false
 		if orderingKey, ok := f.Event.OrderingKey.Get(); ok {
-			lock := r.lockOf(c, t, in, orderingKey)
-			if lock == nil {
-				return false
+			lock, err := r.lockOf(c, t, in, orderingKey)
+			if err != nil {
+				return Fault[struct{}](err)
 			}
-			v, found, ok := r.kv.lookup(lock)
+			lval, ab, ok := r.kv.lookup(lock).Unwrap()
 			if !ok {
-				return false
+				return ab.Into[struct{}]()
 			}
+			v, found := lval.Get()
 			lockHeld = found && bytes.Equal(v, id[:])
 		}
-		if !r.putActive(c, t, out, id, f, nil) || !r.putUnsettled(c, t, out, id, f.Event, f.Place) || !r.removeActive(c, t, in, id, f) {
-			return false
+		if _, ab, ok := r.putActive(c, t, out, id, f, nil).Unwrap(); !ok {
+			return ab.Into[struct{}]()
+		}
+		if err := r.putUnsettled(c, t, out, id, f.Event, f.Place); err != nil {
+			return Fault[struct{}](err)
+		}
+		if _, ab, ok := r.removeActive(c, t, in, id, f).Unwrap(); !ok {
+			return ab.Into[struct{}]()
 		}
 		if lockHeld {
 			orderingKey, _ := f.Event.OrderingKey.Get()
-			lock := r.lockOf(c, t, out, orderingKey)
-			if lock == nil {
-				return false
+			lock, err := r.lockOf(c, t, out, orderingKey)
+			if err != nil {
+				return Fault[struct{}](err)
 			}
 			r.cput(lock, streamkey.EncodeStreamEventIDValue(id))
 			t.stats.OutOfStream.BlockedKeyCount++
 		}
 	}
 	r.cdel(marker)
-	if !r.hold(c, t, consumerkey.HeldByOutOfStream, ev.Pos) {
-		return false
+	if _, ab, ok := r.hold(c, t, consumerkey.HeldByOutOfStream, ev.Pos).Unwrap(); !ok {
+		return ab.Into[struct{}]()
 	}
 	size := uint64(ev.Size)
-	if !r.subRedriven(c, t, size) || !r.addBytes(c, size, &t.stats.OutOfStreamBytes, &c.meta.ShardOutOfStreamBytes) {
-		return false
+	if err := r.subRedriven(c, t, size); err != nil {
+		return Fault[struct{}](err)
+	}
+	if err := r.addBytes(c, size, &t.stats.OutOfStreamBytes, &c.meta.ShardOutOfStreamBytes); err != nil {
+		return Fault[struct{}](err)
 	}
 	r.putMeta(c)
 	r.putCStats(c, t)
-	return true
+	return Ready(struct{}{})
 }
 
 // truncateConsumers deletes the state of each Consumer of s for the tenant
@@ -273,41 +296,48 @@ func (r *streamRun) migrate(c *runConsumer, t *runCTenant, id [16]byte, ev consu
 // the oldest event in its DLQ and of its earliest waiting event, and the key
 // of the lowest position that it holds. The receipts of its deliveries are
 // no longer valid.
-func (r *streamRun) truncateConsumers(s *runStream, t *runTenant) bool {
+func (r *streamRun) truncateConsumers(s *runStream, t *runTenant) Step[struct{}] {
 	ids, found := r.con.set.Stream(s.id)
 	if !found {
-		return true
+		return Ready(struct{}{})
 	}
+	var g PreloadGather
 	for _, id := range ids {
-		c, ok := r.consumerOf(id, s.id)
+		c, step := r.consumerOf(id, s.id)
+		hasC, ab, ok := Gather(&g, step)
 		if !ok {
-			return false
-		}
-		if c == nil || !c.metaHas {
+			if ab.IsFault() {
+				return ab.Into[struct{}]()
+			}
 			continue
 		}
-		ct, ok := r.ctenant(c, t.tenant)
-		if !ok {
-			return false
+		if !hasC || !c.metaHas {
+			continue
 		}
-		if !r.deleteCTenant(c, ct) {
-			return false
+		ct, ab, ok := Gather(&g, r.ctenant(c, t.tenant))
+		if !ok {
+			if ab.IsFault() {
+				return ab.Into[struct{}]()
+			}
+			continue
+		}
+		if _, ab, ok := Gather(&g, r.deleteCTenant(c, ct)); !ok && ab.IsFault() {
+			return ab.Into[struct{}]()
 		}
 	}
-	return true
+	return g.Done()
 }
 
 // deleteCTenant deletes the state of c for the tenant t with one range, and
 // the keys under the keys of the shard and of the Stream that name t. The
 // deadlines that the run gave the deliveries of t before end with them.
-func (r *streamRun) deleteCTenant(c *runConsumer, t *runCTenant) bool {
+func (r *streamRun) deleteCTenant(c *runConsumer, t *runCTenant) Step[struct{}] {
 	st := t.stats
 	if t.has {
 		delivering := st.Of(consumerkey.StateDelivering)
 		if c.meta.ShardDeliveringCount < delivering || c.meta.ShardInProcessCount < st.InProcess() || c.meta.ShardDLQCount < st.DLQCount ||
 			c.meta.ShardDLQBytes < st.DLQBytes || c.meta.ShardOutOfStreamBytes < st.OutOfStreamBytes || c.meta.ShardInStreamRedrivenBytes < st.InStreamRedrivenBytes {
-			r.err = fmt.Errorf("consumer %d has fewer events on the shard than a tenant has", c.id)
-			return false
+			return Fault[struct{}](fmt.Errorf("consumer %d has fewer events on the shard than a tenant has", c.id))
 		}
 		c.meta.ShardDeliveringCount -= delivering
 		c.meta.ShardInProcessCount -= st.InProcess()
@@ -319,20 +349,23 @@ func (r *streamRun) deleteCTenant(c *runConsumer, t *runCTenant) bool {
 		if st.DLQCount > 0 {
 			age, err := consumerkey.ConsumerDLQAgeKey(c.id, st.OldestDLQAt, t.tenant)
 			if err != nil {
-				r.err = err
-				return false
+				return Fault[struct{}](err)
 			}
 			r.cdel(age)
 			c.dlqAge.Remove(age)
 		}
-		if st.Waiting() > 0 && !r.moveWait(c, t, true, false, 0) {
-			return false
+		if st.Waiting() > 0 {
+			if err := r.moveWait(c, t, true, false, 0); err != nil {
+				return Fault[struct{}](err)
+			}
 		}
 		if st.HeldCount > 0 {
 			r.cdel(streamkey.StreamShardMinPosKey(c.s.id, st.MinHeldPos, streamkey.StreamOwnerConsumer(c.id)))
 		}
-		if st.SeekBackfill.IsSome() && !r.delSeekKey(c, t) {
-			return false
+		if st.SeekBackfill.IsSome() {
+			if err := r.delSeekKey(c, t); err != nil {
+				return Fault[struct{}](err)
+			}
 		}
 	}
 	span := t.keys.StateSpan()
@@ -345,5 +378,5 @@ func (r *streamRun) deleteCTenant(c *runConsumer, t *runCTenant) bool {
 	part := string(t.part)
 	c.truncated[part], c.skips[part], c.touched[part], c.notify = true, nil, true, true
 	c.timers = slices.DeleteFunc(c.timers, func(op timerOp) bool { return op.t != nil && op.t.part == part })
-	return true
+	return Ready(struct{}{})
 }

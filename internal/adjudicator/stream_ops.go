@@ -70,18 +70,25 @@ func limitsKind(l commitrequest.StreamLimits) (kind, objectType string) {
 // with TENANT_QUOTA_EXCEEDED or BUFFER_FULL when a limit has no room and the
 // stream rejects the event, and with VALUE_OUT_OF_RANGE when the stream has
 // given every sequence number.
-func (r *streamRun) emit(e commitrequest.StreamEmit) error {
+func (r *streamRun) emit(e commitrequest.StreamEmit) Step[struct{}] {
 	s := r.stream(e.Stream)
-	if !r.shardStats(s) || !r.streamEnd(s) {
-		return nil
+	tenant := tenantOf(e.Event.HasTenant, e.Event.TenantTypeID, e.Event.Tenant)
+	var initG PreloadGather
+	if _, ab, ok := Gather(&initG, r.shardStats(s)); !ok && ab.IsFault() {
+		return ab.Into[struct{}]()
+	}
+	if _, ab, ok := Gather(&initG, r.streamEnd(s)); !ok && ab.IsFault() {
+		return ab.Into[struct{}]()
+	}
+	t, ab, ok := Gather(&initG, r.tenant(s, tenant))
+	if !ok && ab.IsFault() {
+		return ab.Into[struct{}]()
+	}
+	if _, ab, ok := initG.Done().Unwrap(); !ok {
+		return ab.Into[struct{}]()
 	}
 	if c, queue := queueOf(r.con.set, s.id); queue != e.Limits.IsQueue || c.Limits.IsSchedule != e.Limits.IsSchedule {
-		return fmt.Errorf("an EMIT to the stream %d says that it is a queue: %v, and a schedule: %v, and the catalog of the request says %v and %v", s.id, e.Limits.IsQueue, e.Limits.IsSchedule, queue, c.Limits.IsSchedule)
-	}
-	tenant := tenantOf(e.Event.HasTenant, e.Event.TenantTypeID, e.Event.Tenant)
-	t, ok := r.tenant(s, tenant)
-	if !ok {
-		return nil
+		return Fault[struct{}](fmt.Errorf("an EMIT to the stream %d says that it is a queue: %v, and a schedule: %v, and the catalog of the request says %v and %v", s.id, e.Limits.IsQueue, e.Limits.IsSchedule, queue, c.Limits.IsSchedule))
 	}
 	kind, objectType := limitsKind(e.Limits)
 	//msgcheck:allow the type and the name of an object are allowed in an error
@@ -90,59 +97,61 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 	if ev.HasName {
 		key, err := streamkey.StreamSchedByNameKey(s.id, tenant, ev.Name)
 		if err != nil {
-			return err
+			return Fault[struct{}](err)
 		}
-		_, found, ok := r.kv.lookup(key)
+		v, ab, ok := r.kv.lookup(key).Unwrap()
+		if !ok {
+			return ab.Into[struct{}]()
+		}
 		switch {
-		case !ok:
-			return nil
-		case found && e.Schedule.IgnoreConflict:
+		case v.IsSome() && e.Schedule.IgnoreConflict:
 			r.str.emits = append(r.str.emits, commitrequest.AssignedEmit{EventID: ev.EventID, Ignored: true})
-			return nil
-		case found:
+			return Ready(struct{}{})
+		case v.IsSome():
 			//msgcheck:allow the message holds the kind and the name of an object, which the rule allows
-			return dberr.New(reasons.NamedEventExists, fmt.Sprintf("the tenant has a scheduled event with the same name in the %s %s, so the event is not emitted; write ON CONFLICT IGNORE to emit no event then", kind, e.Name), meta...)
+			return Fault[struct{}](dberr.New(reasons.NamedEventExists, fmt.Sprintf("the tenant has a scheduled event with the same name in the %s %s, so the event is not emitted; write ON CONFLICT IGNORE to emit no event then", kind, e.Name), meta...))
 		}
 	}
 	visibleAt, scheduled, err := r.visibleAt(e.Schedule)
 	if err != nil {
-		return err
+		return Fault[struct{}](err)
 	}
 	size, lim := ev.Size(), e.Limits
 	ignore := defectOn(defectIgnoresMaxSize)
 	tenantBytes := func() uint64 { _, b := t.stats.Events(); return b }
 	if most, ok := lim.MaxSizePerTenant.Get(); !ignore && ok && tenant.HasTenant() && !fits(tenantBytes(), size, most) {
 		for lim.DropOldest && t.stats.VisibleCount > 0 && !fits(tenantBytes(), size, most) {
-			if !r.removeOldest(s, t) {
-				return nil
+			if _, ab, ok := r.removeOldest(s, t).Unwrap(); !ok {
+				return ab.Into[struct{}]()
 			}
 			r.str.dropped = true
 		}
 		if !fits(tenantBytes(), size, most) {
 			testport.Scene(sceneTenantQuotaRejected)
 			//msgcheck:allow the message holds the kind and the name of an object, which the rule allows
-			return dberr.New(reasons.TenantQuotaExceeded, fmt.Sprintf("the tenant has %d bytes of events in the %s %s, and an event of %d bytes would pass the max_size_per_tenant of %d bytes", tenantBytes(), kind, e.Name, size, most), meta...)
+			return Fault[struct{}](dberr.New(reasons.TenantQuotaExceeded, fmt.Sprintf("the tenant has %d bytes of events in the %s %s, and an event of %d bytes would pass the max_size_per_tenant of %d bytes", tenantBytes(), kind, e.Name, size, most), meta...))
 		}
 	}
 	shardBytes := func() uint64 { _, b := s.shard.Events(); return b }
 	if most, ok := lim.MaxSize.Get(); !ignore && ok && !fits(shardBytes(), size, most) {
 		for lim.DropOldest && s.shard.VisibleCount > 0 && !fits(shardBytes(), size, most) {
-			u, _, found, ok := r.oldestTenant(s)
+			u, _, step := r.oldestTenant(s)
+			found, ab, ok := step.Unwrap()
 			if !ok {
-				return nil
+				return ab.Into[struct{}]()
 			}
 			if !found {
-				return fmt.Errorf("stream %d has %d visible events on the shard, and no oldest visible event of a tenant", s.id, s.shard.VisibleCount)
+				return Fault[struct{}](fmt.Errorf("stream %d has %d visible events on the shard, and no oldest visible event of a tenant", s.id, s.shard.VisibleCount))
 			}
-			if !r.removeOldest(s, u) {
-				return nil
+			if _, ab, ok := r.removeOldest(s, u).Unwrap(); !ok {
+				return ab.Into[struct{}]()
 			}
 			r.str.dropped = true
 		}
 		if !fits(shardBytes(), size, most) {
 			testport.Scene(sceneStreamFullRejected)
 			//msgcheck:allow the message holds the kind and the name of an object, which the rule allows
-			return dberr.New(reasons.BufferFull, fmt.Sprintf("the %s %s has %d bytes of events on the shard, and an event of %d bytes would pass its max_size of %d bytes", kind, e.Name, shardBytes(), size, most), meta...)
+			return Fault[struct{}](dberr.New(reasons.BufferFull, fmt.Sprintf("the %s %s has %d bytes of events on the shard, and an event of %d bytes would pass its max_size of %d bytes", kind, e.Name, shardBytes(), size, most), meta...))
 		}
 	}
 	if e.TickAtCommit {
@@ -151,7 +160,7 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 	wasLive := t.live()
 	ref, err := r.place(s, &ev, r.now, visibleAt)
 	if err != nil {
-		return err
+		return Fault[struct{}](err)
 	}
 	seq := ev.Seq
 	if scheduled {
@@ -163,16 +172,16 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 			StreamEventRef: ref, Seq: seq, EmittedAt: r.now, VisibleAt: visibleAt, AfterMicros: after, Token: e.Schedule.Token,
 			Name: optionalOf(ev.HasName, ev.Name), OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey),
 		}
-		if !r.addScheduled(s, t, ev.EventID, sched) {
-			return nil
+		if err := r.addScheduled(s, t, ev.EventID, sched); err != nil {
+			return Fault[struct{}](err)
 		}
 	} else {
 		visible := streamkey.StreamByVisibleAtValue{
 			StreamEventRef: ref, EmittedAt: r.now, EventID: ev.EventID,
 			OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey),
 		}
-		if !r.becomeVisible(s, t, seq, visibleAt, visible) {
-			return nil
+		if _, ab, ok := r.becomeVisible(s, t, seq, visibleAt, visible).Unwrap(); !ok {
+			return ab.Into[struct{}]()
 		}
 		r.leaveExpiry(lim, visibleAt)
 	}
@@ -185,14 +194,16 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 		if assigned.Receipt, err = streamkey.EncodeReceipt(streamkey.Receipt{
 			Kind: streamkey.ReceiptScheduled, ObjectID: s.id, EventID: ev.EventID, Token: e.Schedule.Token, Tenant: tenant,
 		}); err != nil {
-			return err
+			return Fault[struct{}](err)
 		}
 	}
 	r.str.emits = append(r.str.emits, assigned)
 	if ev.Trigger == logentry.TickManual && defectOn(defectRedriveOrManualBlocks) {
-		r.blockingTick(s.id, ev.EventID, seq)
+		if _, ab, ok := r.blockingTick(s.id, ev.EventID, seq).Unwrap(); !ok {
+			return ab.Into[struct{}]()
+		}
 	}
-	return nil
+	return Ready(struct{}{})
 }
 
 // place gives ev, an event of s, the next sequence number of s, the
@@ -239,40 +250,47 @@ func (r *streamRun) added(s *runStream, t *runTenant, wasLive bool, pos uint64) 
 // cancel deletes the scheduled event that c names. It fails with
 // RECEIPT_INVALID when the tenant of c has no such scheduled event, or the
 // token of c is not the token of its receipt.
-func (r *streamRun) cancel(c commitrequest.StreamCancel) error {
+func (r *streamRun) cancel(c commitrequest.StreamCancel) Step[struct{}] {
 	s := r.stream(c.Stream)
-	if !r.shardStats(s) {
-		return nil
+	var initG PreloadGather
+	if _, ab, ok := Gather(&initG, r.shardStats(s)); !ok && ab.IsFault() {
+		return ab.Into[struct{}]()
 	}
-	t, ok := r.tenant(s, c.Tenant)
+	t, ab, ok := Gather(&initG, r.tenant(s, c.Tenant))
+	if !ok && ab.IsFault() {
+		return ab.Into[struct{}]()
+	}
+	if _, ab, ok := initG.Done().Unwrap(); !ok {
+		return ab.Into[struct{}]()
+	}
+	sev, ab, ok := r.scheduledEvent(s, t, c.EventID).Unwrap()
 	if !ok {
-		return nil
+		return ab.Into[struct{}]()
 	}
-	ev, found, ok := r.scheduledEvent(s, t, c.EventID)
+	ev, found := sev.Get()
 	switch {
-	case !ok:
-		return nil
 	case !found && defectOn(defectCancelAfterVisible):
-		return nil
+		return Ready(struct{}{})
 	case !found || ev.Token != c.Token:
-		return dberr.New(reasons.ReceiptInvalid, "the receipt names no scheduled event of the stream: the event became visible, was canceled or deleted, or the receipt is not a receipt of a scheduled event")
+		return Fault[struct{}](dberr.New(reasons.ReceiptInvalid, "the receipt names no scheduled event of the stream: the event became visible, was canceled or deleted, or the receipt is not a receipt of a scheduled event"))
 	}
-	if !r.unschedule(s, t, c.EventID, ev) {
-		return nil
+	if _, ab, ok := r.unschedule(s, t, c.EventID, ev).Unwrap(); !ok {
+		return ab.Into[struct{}]()
 	}
 	if defectOn(defectCancelMakesVisible) {
 		byVisible := streamkey.StreamByVisibleAtValue{
 			StreamEventRef: ev.StreamEventRef, EmittedAt: ev.EmittedAt, EventID: c.EventID,
 			OrderingKey: ev.OrderingKey,
 		}
-		if r.addVisible(s, t, ev.Seq, ev.VisibleAt, byVisible) {
-			r.putStats(t)
+		if _, ab, ok := r.addVisible(s, t, ev.Seq, ev.VisibleAt, byVisible).Unwrap(); !ok {
+			return ab.Into[struct{}]()
 		}
-		return nil
+		r.putStats(t)
+		return Ready(struct{}{})
 	}
 	s.deleted = append(s.deleted, ev.Pos)
 	r.gone(s, t, ev.Pos)
-	return nil
+	return Ready(struct{}{})
 }
 
 // extend moves the visible_at of the scheduled event that e names to the
@@ -281,56 +299,67 @@ func (r *streamRun) cancel(c commitrequest.StreamCancel) error {
 // token of e is not the token of its receipt, or the event came from VISIBLE
 // AT, and with VALUE_OUT_OF_RANGE when the new visible_at is after the end
 // of the range of TIMESTAMP.
-func (r *streamRun) extend(e commitrequest.StreamExtend) error {
+func (r *streamRun) extend(e commitrequest.StreamExtend) Step[struct{}] {
 	s := r.stream(e.Stream)
-	if !r.shardStats(s) {
-		return nil
+	var initG PreloadGather
+	if _, ab, ok := Gather(&initG, r.shardStats(s)); !ok && ab.IsFault() {
+		return ab.Into[struct{}]()
 	}
-	t, ok := r.tenant(s, e.Tenant)
+	t, ab, ok := Gather(&initG, r.tenant(s, e.Tenant))
+	if !ok && ab.IsFault() {
+		return ab.Into[struct{}]()
+	}
+	if _, ab, ok := initG.Done().Unwrap(); !ok {
+		return ab.Into[struct{}]()
+	}
+	sev, ab, ok := r.scheduledEvent(s, t, e.EventID).Unwrap()
 	if !ok {
-		return nil
+		return ab.Into[struct{}]()
 	}
-	ev, found, ok := r.scheduledEvent(s, t, e.EventID)
-	switch {
-	case !ok:
-		return nil
-	case !found || ev.Token != e.Token || ev.AfterMicros <= 0:
-		return dberr.New(reasons.ReceiptInvalid, "the receipt names no scheduled event of VISIBLE AFTER of the stream: the event became visible, was canceled or deleted, came from VISIBLE AT, or the receipt is not a receipt of a scheduled event")
+	ev, found := sev.Get()
+	if !found || ev.Token != e.Token || ev.AfterMicros <= 0 {
+		return Fault[struct{}](dberr.New(reasons.ReceiptInvalid, "the receipt names no scheduled event of VISIBLE AFTER of the stream: the event became visible, was canceled or deleted, came from VISIBLE AT, or the receipt is not a receipt of a scheduled event"))
 	}
 	at, overflow := bits.Add64(uint64(r.now)^1<<63, uint64(ev.AfterMicros), 0)
 	if overflow != 0 || ids.EpochMicros(at^1<<63) > e.LatestMicros {
-		return dberr.New(reasons.ValueOutOfRange, "the time of the extension plus the period of VISIBLE AFTER is after the end of the range of TIMESTAMP, so the event has no visible_at")
+		return Fault[struct{}](dberr.New(reasons.ValueOutOfRange, "the time of the extension plus the period of VISIBLE AFTER is after the end of the range of TIMESTAMP, so the event has no visible_at"))
 	}
-	if !r.unschedule(s, t, e.EventID, ev) {
-		return nil
+	if _, ab, ok := r.unschedule(s, t, e.EventID, ev).Unwrap(); !ok {
+		return ab.Into[struct{}]()
 	}
 	ev.VisibleAt = ids.EpochMicros(at ^ 1<<63)
-	if r.addScheduled(s, t, e.EventID, ev) {
-		r.putStats(t)
+	if err := r.addScheduled(s, t, e.EventID, ev); err != nil {
+		return Fault[struct{}](err)
 	}
-	return nil
+	r.putStats(t)
+	return Ready(struct{}{})
 }
 
 // truncate deletes the events of the tenant of s, and every key of its
 // range. It keeps the next sequence number of s. With keepConsumers, it
 // keeps the state of the Consumers for the tenant.
-func (r *streamRun) truncate(id logentry.StreamID, tenant keyspace.Tenant, keepConsumers bool) {
+func (r *streamRun) truncate(id logentry.StreamID, tenant keyspace.Tenant, keepConsumers bool) Step[struct{}] {
 	s := r.stream(id)
-	if !r.shardStats(s) {
-		return
+	var initG PreloadGather
+	if _, ab, ok := Gather(&initG, r.shardStats(s)); !ok && ab.IsFault() {
+		return ab.Into[struct{}]()
 	}
-	t, ok := r.tenant(s, tenant)
-	if !ok {
-		return
+	t, ab, ok := Gather(&initG, r.tenant(s, tenant))
+	if !ok && ab.IsFault() {
+		return ab.Into[struct{}]()
 	}
-	if !keepConsumers && !r.truncateConsumers(s, t) {
-		return
+	if _, ab, ok := initG.Done().Unwrap(); !ok {
+		return ab.Into[struct{}]()
+	}
+	if !keepConsumers {
+		if _, ab, ok := r.truncateConsumers(s, t).Unwrap(); !ok {
+			return ab.Into[struct{}]()
+		}
 	}
 	if t.has {
 		st := t.stats
 		if s.shard.VisibleCount < st.VisibleCount || s.shard.VisibleBytes < st.VisibleBytes || s.shard.ScheduledCount < st.ScheduledCount || s.shard.ScheduledBytes < st.ScheduledBytes {
-			r.err = fmt.Errorf("stream %d has fewer events on the shard than a tenant has", s.id)
-			return
+			return Fault[struct{}](fmt.Errorf("stream %d has fewer events on the shard than a tenant has", s.id))
 		}
 		s.shard.VisibleCount -= st.VisibleCount
 		s.shard.VisibleBytes -= st.VisibleBytes
@@ -354,4 +383,5 @@ func (r *streamRun) truncate(id logentry.StreamID, tenant keyspace.Tenant, keepC
 	}
 	t.has, t.minPosDirty, t.stats, t.statsDirty = false, false, streamkey.StreamTenantStats{}, true
 	r.kv.truncateRange(t.eventKeys.Span())
+	return Ready(struct{}{})
 }

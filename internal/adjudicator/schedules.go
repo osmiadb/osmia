@@ -97,23 +97,21 @@ type runFiring struct {
 	state streamkey.ScheduleState
 }
 
-// firing returns the state of the firing of the Schedule id in the run. ok
-// is false when the run does not have it.
-func (r *streamRun) firing(id ids.ObjectID) (*runFiring, bool) {
+// firing returns the state of the firing of the Schedule id in the run.
+func (r *streamRun) firing(id ids.ObjectID) Step[*runFiring] {
 	if f, in := r.firings[id]; in {
-		return f, true
+		return Ready(f)
 	}
 	key := streamkey.ScheduleStateKey(id)
-	v, found, ok := r.kv.lookup(key)
+	val, ab, ok := r.kv.lookup(key).Unwrap()
 	if !ok {
-		return nil, false
+		return ab.Into[*runFiring]()
 	}
 	f := &runFiring{key: key}
-	if found {
+	if v, found := val.Get(); found {
 		st, err := streamkey.DecodeScheduleState(v)
 		if err != nil {
-			r.err = fmt.Errorf("schedule %d: %w", id, err)
-			return nil, false
+			return Fault[*runFiring](fmt.Errorf("schedule %d: %w", id, err))
 		}
 		f.state = st
 	}
@@ -121,7 +119,7 @@ func (r *streamRun) firing(id ids.ObjectID) (*runFiring, bool) {
 		r.firings = map[ids.ObjectID]*runFiring{}
 	}
 	r.firings[id] = f
-	return f, true
+	return Ready(f)
 }
 
 // putFiring writes the state of the firing f.
@@ -164,45 +162,46 @@ func baseline(anchor ids.EpochMicros, st streamkey.ScheduleState) ids.EpochMicro
 }
 
 // stillRunning reports whether the last tick of the firing of the Schedule
-// id, which st holds, is not settled. ok is false when the run does not have
-// what it needs.
-func (r *streamRun) stillRunning(id ids.ObjectID, st streamkey.ScheduleState) (running, ok bool) {
+// id, which st holds, is not settled.
+func (r *streamRun) stillRunning(id ids.ObjectID, st streamkey.ScheduleState) Step[bool] {
 	if !st.HasLastAutoTick {
-		return false, true
+		return Ready(false)
 	}
 	key, err := consumerkey.ConsumerUnsettledKey(id, keyspace.NoTenant(), consumerkey.BandInStream, st.LastAutoTickSeq)
 	if err != nil {
-		r.err = err
-		return false, false
+		return Fault[bool](err)
 	}
-	v, found, ok := r.kv.lookup(key)
-	if !ok || !found {
-		return false, ok
+	val, ab, ok := r.kv.lookup(key).Unwrap()
+	if !ok {
+		return ab.Into[bool]()
+	}
+	v, found := val.Get()
+	if !found {
+		return Ready(false)
 	}
 	u, err := consumerkey.DecodeConsumerUnsettled(v)
 	if err != nil {
-		r.err = fmt.Errorf("schedule %d: %w", id, err)
-		return false, false
+		return Fault[bool](fmt.Errorf("schedule %d: %w", id, err))
 	}
-	return u.EventID == st.LastAutoTickID, true
+	return Ready(u.EventID == st.LastAutoTickID)
 }
 
 // fire runs the automatic firing of the Schedule of op at the leader time
 // of the run, as the package documentation says. It does nothing when the
 // catalog of the run has no such Schedule.
-func (r *streamRun) fire(op commitrequest.ScheduleFire) error {
+func (r *streamRun) fire(op commitrequest.ScheduleFire) Step[struct{}] {
 	def, found := r.con.set.Consumer(op.Schedule)
 	if !found || !def.Limits.IsSchedule || def.Stream != logentry.StreamID(op.Schedule) {
-		return nil
+		return Ready(struct{}{})
 	}
 	fd := def.Firing
 	if fd.Paused && !defectOn(defectFiresWhilePaused) {
-		return nil
+		return Ready(struct{}{})
 	}
 	s := r.stream(def.Stream)
-	f, ok := r.firing(op.Schedule)
+	f, ab, ok := r.firing(op.Schedule).Unwrap()
 	if !ok {
-		return nil
+		return ab.Into[struct{}]()
 	}
 	base := baseline(fd.AnchorMicros, f.state)
 	count, latest := cronAdvance(fd.Cron, base, r.now)
@@ -215,34 +214,34 @@ func (r *streamRun) fire(op commitrequest.ScheduleFire) error {
 		if next, ok := cronNext(fd.Cron, base); ok {
 			r.leave(DeadlineScheduleFire, next)
 		}
-		return nil
+		return Ready(struct{}{})
 	}
-	running, ok := r.stillRunning(op.Schedule, f.state)
+	running, ab, ok := r.stillRunning(op.Schedule, f.state).Unwrap()
 	if !ok {
-		return nil
+		return ab.Into[struct{}]()
 	}
 	if running && !defectOn(defectFiresWhileStillRunning) {
 		r.skip(op.Schedule, f, latest, count-1, 1)
 		f.state.BlockedReason = streamkey.BlockedNone
 		r.putFiring(f)
 		r.leaveAfter(fd, latest)
-		return nil
+		return Ready(struct{}{})
 	}
-	if !r.shardStats(s) {
-		return nil
+	if _, ab, ok := r.shardStats(s).Unwrap(); !ok {
+		return ab.Into[struct{}]()
 	}
 	tick := logentry.StreamEvent{HasTick: true, Trigger: logentry.TickCron}
 	most, _ := def.Limits.MaxSize.Get()
 	if _, used := s.shard.Events(); !fits(used, tick.Size(), most) {
 		if defectOn(defectSkipsWhenBufferFull) {
 			r.skipWhenFull(op.Schedule, f, fd, latest, count)
-			return nil
+			return Ready(struct{}{})
 		}
 		if f.state.BlockedReason != streamkey.BlockedBufferFull {
 			f.state.BlockedReason = streamkey.BlockedBufferFull
 			r.putFiring(f)
 		}
-		return nil
+		return Ready(struct{}{})
 	}
 	times := []ids.EpochMicros{latest}
 	if defectOn(defectFiresOverdueBacklog) && count > 1 {
@@ -251,8 +250,8 @@ func (r *streamRun) fire(op commitrequest.ScheduleFire) error {
 	}
 	for _, at := range times {
 		tick.EventID, tick.ScheduledAt = [16]byte(r.c.newID()), int64(at)
-		if err := r.emit(commitrequest.StreamEmit{Stream: def.Stream, Name: def.Name, Limits: def.Limits, Event: tick}); err != nil || r.kv.missing || r.err != nil {
-			return err
+		if _, ab, ok := r.emit(commitrequest.StreamEmit{Stream: def.Stream, Name: def.Name, Limits: def.Limits, Event: tick}).Unwrap(); !ok {
+			return ab.Into[struct{}]()
 		}
 	}
 	emitted := r.str.emits[len(r.str.emits)-1]
@@ -265,7 +264,7 @@ func (r *streamRun) fire(op commitrequest.ScheduleFire) error {
 	f.state.HasLastAutoTick, f.state.LastAutoTickID, f.state.LastAutoTickSeq = true, emitted.EventID, emitted.Seq
 	r.putFiring(f)
 	r.leaveAfter(fd, latest)
-	return nil
+	return Ready(struct{}{})
 }
 
 // leaveAfter records the next scheduled time of the firing fd after the
@@ -279,22 +278,22 @@ func (r *streamRun) leaveAfter(fd ScheduleFiring, at ids.EpochMicros) {
 // liquidate counts the scheduled times of the old rule of op that passed up
 // to op.UpToMicros and that no tick took, and ends the wait of the firing,
 // as the package documentation says.
-func (r *streamRun) liquidate(op commitrequest.ScheduleLiquidate) error {
+func (r *streamRun) liquidate(op commitrequest.ScheduleLiquidate) Step[struct{}] {
 	old, err := cron.Parse(op.OldCron, op.OldTimeZone)
 	if err != nil {
-		return fmt.Errorf("schedule %d has the old cron expression %q in the time zone %q: %w", op.Schedule, op.OldCron, op.OldTimeZone, err)
+		return Fault[struct{}](fmt.Errorf("schedule %d has the old cron expression %q in the time zone %q: %w", op.Schedule, op.OldCron, op.OldTimeZone, err))
 	}
 	r.stream(logentry.StreamID(op.Schedule))
-	f, ok := r.firing(op.Schedule)
+	f, ab, ok := r.firing(op.Schedule).Unwrap()
 	if !ok {
-		return nil
+		return ab.Into[struct{}]()
 	}
 	changed := f.state.BlockedReason != streamkey.BlockedNone
 	f.state.BlockedReason = streamkey.BlockedNone
 	if count, latest := cronAdvance(old, baseline(op.OldAnchorMicros, f.state), op.UpToMicros); count > 0 {
-		running, ok := r.stillRunning(op.Schedule, f.state)
+		running, ab, ok := r.stillRunning(op.Schedule, f.state).Unwrap()
 		if !ok {
-			return nil
+			return ab.Into[struct{}]()
 		}
 		if running {
 			r.skip(op.Schedule, f, latest, count-1, 1)
@@ -306,22 +305,21 @@ func (r *streamRun) liquidate(op commitrequest.ScheduleLiquidate) error {
 	if changed {
 		r.putFiring(f)
 	}
-	return nil
+	return Ready(struct{}{})
 }
 
 // tickLeft records that the tick of the Schedule id with the sequence number
 // seq left the ticks that are not settled: the state of the firing forgets
-// it when it is the last tick of the firing. It returns false when the run
-// does not have what it needs.
-func (r *streamRun) tickLeft(id ids.ObjectID, seq uint64) bool {
+// it when it is the last tick of the firing.
+func (r *streamRun) tickLeft(id ids.ObjectID, seq uint64) Step[struct{}] {
 	r.tickGone = true
-	f, ok := r.firing(id)
+	f, ab, ok := r.firing(id).Unwrap()
 	if !ok {
-		return false
+		return ab.Into[struct{}]()
 	}
 	if f.state.HasLastAutoTick && f.state.LastAutoTickSeq == seq {
 		f.state.HasLastAutoTick, f.state.LastAutoTickID, f.state.LastAutoTickSeq = false, [16]byte{}, 0
 		r.putFiring(f)
 	}
-	return true
+	return Ready(struct{}{})
 }

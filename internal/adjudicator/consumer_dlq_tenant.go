@@ -30,21 +30,22 @@ import (
 // to the bytes of t, when t keeps events in the DLQ. When it stops at limit
 // with t above the limit, the bound stays above the limit, and the walk of
 // the tenants goes back to t.
-func (r *streamRun) enforceTenantDLQSize(c *runConsumer, t *runCTenant, limit int) (n int, ok bool) {
+func (r *streamRun) enforceTenantDLQSize(c *runConsumer, t *runCTenant, limit int) Step[int] {
 	if defectOn(defectIgnoresDLQMaxSize) {
-		return 0, true
+		return Ready(0)
 	}
+	n := 0
 	most, has := c.def.DeadLetterMaxSizePerTenant.Get()
 	for has && t.stats.DLQCount > 0 && t.stats.HeldBytes() > most {
 		if n == limit {
 			r.sched.More = true
-			if !r.rewindDLQWalk(c, t) {
-				return n, false
+			if err := r.rewindDLQWalk(c, t); err != nil {
+				return Fault[int](err)
 			}
 			break
 		}
-		if !r.evictTenantDLQ(c, t) {
-			return n, false
+		if _, ab, ok := r.evictTenantDLQ(c, t).Unwrap(); !ok {
+			return ab.Into[int]()
 		}
 		n++
 	}
@@ -52,22 +53,21 @@ func (r *streamRun) enforceTenantDLQSize(c *runConsumer, t *runCTenant, limit in
 		c.meta.ConvergedPerTenantBytes = held
 		r.putMeta(c)
 	}
-	return n, true
+	return Ready(n)
 }
 
 // rewindDLQWalk records that the walk of the tenants of c with events in the
 // DLQ goes back to the key of the oldest event of t, one of them, which stays
 // above its limit.
-func (r *streamRun) rewindDLQWalk(c *runConsumer, t *runCTenant) bool {
+func (r *streamRun) rewindDLQWalk(c *runConsumer, t *runCTenant) error {
 	key, err := consumerkey.ConsumerDLQAgeKey(c.id, t.stats.OldestDLQAt, t.tenant)
 	if err != nil {
-		r.err = err
-		return false
+		return err
 	}
 	if c.dlqRewind == nil || bytes.Compare(key, c.dlqRewind) < 0 {
 		c.dlqRewind = key
 	}
-	return true
+	return nil
 }
 
 // convergeTenantDLQ takes a step of the walk over the tenants of c with
@@ -80,14 +80,14 @@ func (r *streamRun) rewindDLQWalk(c *runConsumer, t *runCTenant) bool {
 // again from the first tenant. When the walk reaches the end with no tenant
 // left above the limit in the run, the bound becomes the limit. A Consumer
 // with no walk to take lets go of the cursor that it holds.
-func (r *streamRun) convergeTenantDLQ(c *runConsumer, limit int) bool {
+func (r *streamRun) convergeTenantDLQ(c *runConsumer, limit int) Step[struct{}] {
 	most, has := c.def.DeadLetterMaxSizePerTenant.Get()
 	s := c.sched
 	if !has || c.meta.ConvergedPerTenantBytes <= most || defectOn(defectIgnoresDLQMaxSize) {
 		if s.dlqWalk != nil {
 			c.dlqWalk, c.dlqWalked, c.dlqWalkLimit = nil, true, 0
 		}
-		return true
+		return Ready(struct{}{})
 	}
 	span := consumerkey.ConsumerDLQAgeSpan(c.id)
 	pos := s.dlqWalk
@@ -96,38 +96,36 @@ func (r *streamRun) convergeTenantDLQ(c *runConsumer, limit int) bool {
 	}
 	w := kvcache.NewWindow(keyspace.Span{Start: pos, End: span.End})
 	r.kv.loads.wantLoose(w.Span(), walkWindow)
-	if !r.kv.load(w) {
-		return false
+	if _, ab, ok := r.kv.load(w).Unwrap(); !ok {
+		return ab.Into[struct{}]()
 	}
 	raw := w.Peek(walkWindow)
 	entries, more := r.walkEntries(w)
 	tenants := make([]*runCTenant, 0, len(entries))
-	missing := false
+	var g PreloadGather
 	for _, e := range entries {
 		_, _, tenant, err := consumerkey.DecodeConsumerDLQAgeKey(e.Key)
 		if err != nil {
-			r.err = err
-			return false
+			return Fault[struct{}](err)
 		}
-		t, ok := r.ctenant(c, tenant)
-		switch {
-		case r.err != nil:
-			return false
-		case !ok:
-			missing = true
-		default:
-			tenants = append(tenants, t)
+		t, ab, ok := Gather(&g, r.ctenant(c, tenant))
+		if !ok {
+			if ab.IsFault() {
+				return ab.Into[struct{}]()
+			}
+			continue
 		}
+		tenants = append(tenants, t)
 	}
-	if missing {
-		return false
+	if _, ab, ok := g.Done().Unwrap(); !ok {
+		return ab.Into[struct{}]()
 	}
 	var next []byte
 	n := 0
 	for i, t := range tenants {
-		used, ok := r.enforceTenantDLQSize(c, t, limit-n)
+		used, ab, ok := r.enforceTenantDLQSize(c, t, limit-n).Unwrap()
 		if !ok {
-			return false
+			return ab.Into[struct{}]()
 		}
 		n += used
 		if t.stats.DLQCount > 0 && t.stats.HeldBytes() > most {
@@ -149,5 +147,5 @@ func (r *streamRun) convergeTenantDLQ(c *runConsumer, limit int) bool {
 		r.sched.More = true
 	}
 	c.dlqWalk, c.dlqWalked, c.dlqWalkLimit = next, true, most
-	return true
+	return Ready(struct{}{})
 }

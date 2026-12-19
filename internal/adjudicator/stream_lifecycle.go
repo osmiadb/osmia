@@ -6,108 +6,107 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // oldestTenant returns the tenant of the oldest visible event of s, with
-// the visible_at of the event. found is false when s has no visible event.
-func (r *streamRun) oldestTenant(s *runStream) (t *runTenant, visibleAt ids.EpochMicros, found, ok bool) {
-	kv, found, ok := r.kv.first(s.ages)
-	if !ok || !found {
-		return nil, 0, found, ok
+// the visible_at of the event. The returned Step[bool] is false when s has
+// no visible event.
+func (r *streamRun) oldestTenant(s *runStream) (*runTenant, ids.EpochMicros, Step[bool]) {
+	fkv, ab, ok := r.kv.first(s.ages).Unwrap()
+	if !ok {
+		return nil, 0, ab.Into[bool]()
+	}
+	kv, found := fkv.Get()
+	if !found {
+		return nil, 0, Ready(false)
 	}
 	_, visibleAt, seq, err := streamkey.DecodeStreamShardAgeKey(kv.Key)
 	if err != nil {
-		r.err = fmt.Errorf("stream %d: %w", s.id, err)
-		return nil, 0, false, false
+		return nil, 0, Fault[bool](fmt.Errorf("stream %d: %w", s.id, err))
 	}
-	if t, ok = r.partTenant(s, kv.Value); !ok {
-		return nil, 0, false, false
+	t, ab, ok := r.partTenant(s, kv.Value).Unwrap()
+	if !ok {
+		return nil, 0, ab.Into[bool]()
 	}
 	if t.stats.VisibleCount == 0 || t.stats.OldestVisibleAt != visibleAt || t.stats.OldestVisibleSeq != seq {
-		r.err = fmt.Errorf("stream %d has an oldest visible event of a tenant at the sequence number %d that the counts of the tenant do not name", s.id, seq)
-		return nil, 0, false, false
+		return nil, 0, Fault[bool](fmt.Errorf("stream %d has an oldest visible event of a tenant at the sequence number %d that the counts of the tenant do not name", s.id, seq))
 	}
-	return t, visibleAt, true, true
+	return t, visibleAt, Ready(true)
 }
 
 // partTenant returns the tenant of s whose tenant part is part.
-func (r *streamRun) partTenant(s *runStream, part []byte) (*runTenant, bool) {
+func (r *streamRun) partTenant(s *runStream, part []byte) Step[*runTenant] {
 	tenant, err := streamkey.DecodeStreamTenantPart(part)
 	if err != nil {
-		r.err = fmt.Errorf("stream %d: %w", s.id, err)
-		return nil, false
+		return Fault[*runTenant](fmt.Errorf("stream %d: %w", s.id, err))
 	}
 	return r.tenant(s, tenant)
 }
 
 // removeOldest deletes the oldest visible event of t, a tenant of s, and the
-// state of each Consumer of s that is not in its DLQ. It returns false when
-// the run does not have what it needs.
-func (r *streamRun) removeOldest(s *runStream, t *runTenant) bool {
-	kv, found, ok := r.kv.first(t.byVisible())
+// state of each Consumer of s that is not in its DLQ.
+func (r *streamRun) removeOldest(s *runStream, t *runTenant) Step[struct{}] {
+	fkv, ab, ok := r.kv.first(t.byVisible()).Unwrap()
 	if !ok {
-		return false
+		return ab.Into[struct{}]()
 	}
+	kv, found := fkv.Get()
 	if !found {
-		r.err = fmt.Errorf("stream %d has a tenant with %d visible events and no event in its index by visible_at", s.id, t.stats.VisibleCount)
-		return false
+		return Fault[struct{}](fmt.Errorf("stream %d has a tenant with %d visible events and no event in its index by visible_at", s.id, t.stats.VisibleCount))
 	}
 	_, _, visibleAt, seq, err := streamkey.DecodeStreamByVisibleAtKey(kv.Key)
 	if err != nil {
-		r.err = err
-		return false
+		return Fault[struct{}](err)
 	}
 	ev, err := streamkey.DecodeStreamByVisibleAtValue(kv.Value)
 	if err != nil {
-		r.err = err
-		return false
+		return Fault[struct{}](err)
 	}
 	if visibleAt != t.stats.OldestVisibleAt || seq != t.stats.OldestVisibleSeq {
-		r.err = fmt.Errorf("stream %d has a tenant whose oldest visible event is not the first of its index by visible_at", s.id)
-		return false
+		return Fault[struct{}](fmt.Errorf("stream %d has a tenant whose oldest visible event is not the first of its index by visible_at", s.id))
 	}
-	held, ok := r.purgeConsumers(s, t, kv.Key, ev)
+	held, ab, ok := r.purgeConsumers(s, t, kv.Key, ev).Unwrap()
 	if !ok {
-		return false
+		return ab.Into[struct{}]()
 	}
 	ce, err := consumerEvent(kv.Key, ev)
 	if err != nil {
-		r.err = err
-		return false
+		return Fault[struct{}](err)
 	}
 	return r.removeVisible(s, t, ce, !held)
 }
 
 // expire deletes the visible events of s that have been visible for maxAge
 // or longer, from the oldest, at most limit of them, or all of them when
-// limit is negative. When it stops at a visible event that stays, stays is
-// true, and stay is the visible_at of that event. ok is false when the run
-// does not have what it needs.
-func (r *streamRun) expire(s *runStream, maxAge ids.DurationMicros, limit int) (stay ids.EpochMicros, stays, ok bool) {
-	if !r.shardStats(s) {
-		return 0, false, false
+// limit is negative. When it stops at a visible event that stays, the
+// returned opt.Val holds the visible_at of that event.
+func (r *streamRun) expire(s *runStream, maxAge ids.DurationMicros, limit int) Step[opt.Val[ids.EpochMicros]] {
+	if _, ab, ok := r.shardStats(s).Unwrap(); !ok {
+		return ab.Into[opt.Val[ids.EpochMicros]]()
 	}
 	if r.now < ids.EpochMicros(math.MinInt64).Add(maxAge) {
-		return 0, false, true
+		return Ready(opt.None[ids.EpochMicros]())
 	}
 	cutoff := r.now.Sub(maxAge)
 	for removed := 0; removed != limit; removed++ {
-		t, visibleAt, found, ok := r.oldestTenant(s)
+		t, visibleAt, step := r.oldestTenant(s)
+		found, ab, ok := step.Unwrap()
 		if !ok {
-			return 0, false, false
+			return ab.Into[opt.Val[ids.EpochMicros]]()
 		}
 		if !found {
-			return 0, false, true
+			return Ready(opt.None[ids.EpochMicros]())
 		}
 		if visibleAt > cutoff {
-			return visibleAt, true, true
+			return Ready(opt.Some(visibleAt))
 		}
-		if !r.removeOldest(s, t) {
-			return 0, false, false
+		if _, ab, ok := r.removeOldest(s, t).Unwrap(); !ok {
+			return ab.Into[opt.Val[ids.EpochMicros]]()
 		}
 		r.str.expired = true
 	}
-	return 0, false, true
+	return Ready(opt.None[ids.EpochMicros]())
 }
 
 // due reports whether a scheduled event with the visible_at at becomes
@@ -120,57 +119,61 @@ func (r *streamRun) due(at ids.EpochMicros) bool {
 // the leader time visible, from the earliest, at most limit of them. Their
 // bytes stay at their positions. When it made limit of them visible, the
 // run has more work: more of them can be due.
-func (r *streamRun) promote(s *runStream, limit int) {
-	for n := 0; n < limit; n++ {
-		done, ok := r.promoteNext(s)
+func (r *streamRun) promote(s *runStream, limit int) Step[struct{}] {
+	for n := range limit {
+		done, ab, ok := r.promoteNext(s).Unwrap()
 		if !ok {
-			if r.kv.missing {
+			if !ab.IsFault() {
 				r.prefetchPromotion(s, limit-n)
 			}
-			return
+			return ab.Into[struct{}]()
 		}
 		if done {
-			return
+			return Ready(struct{}{})
 		}
 	}
 	r.sched.More = true
+	return Ready(struct{}{})
 }
 
 // promoteNext makes the next scheduled event of s visible when its
 // visible_at is at or before the leader time: the first in the order of
-// visible_at and then of seq, across the tenants. done is true when s has
-// no such event, and ok is false when the run does not have what it needs.
-// When the next scheduled event is not due, the run leaves its visible_at.
-func (r *streamRun) promoteNext(s *runStream) (done, ok bool) {
-	kv, found, ok := r.kv.first(s.scheds)
-	if !ok || !found {
-		return true, ok
+// visible_at and then of seq, across the tenants. The returned Step[bool] is
+// true when s has no such event. When the next scheduled event is not due,
+// the run leaves its visible_at.
+func (r *streamRun) promoteNext(s *runStream) Step[bool] {
+	fkv, ab, ok := r.kv.first(s.scheds).Unwrap()
+	if !ok {
+		return ab.Into[bool]()
+	}
+	kv, found := fkv.Get()
+	if !found {
+		return Ready(true)
 	}
 	_, at, seq, err := streamkey.DecodeStreamShardSchedKey(kv.Key)
 	if err != nil {
-		r.err = fmt.Errorf("stream %d: %w", s.id, err)
-		return false, false
+		return Fault[bool](fmt.Errorf("stream %d: %w", s.id, err))
 	}
 	if !r.due(at) {
 		r.leave(DeadlineScheduled, at)
-		return true, true
+		return Ready(true)
 	}
-	if !r.shardStats(s) {
-		return false, false
+	if _, ab, ok := r.shardStats(s).Unwrap(); !ok {
+		return ab.Into[bool]()
 	}
-	t, ok := r.partTenant(s, kv.Value)
+	t, ab, ok := r.partTenant(s, kv.Value).Unwrap()
 	if !ok {
-		return false, false
+		return ab.Into[bool]()
 	}
 	if t.stats.ScheduledCount == 0 || t.stats.NextScheduledAt != at || t.stats.NextScheduledSeq != seq {
-		r.err = fmt.Errorf("stream %d has a next scheduled event of a tenant that the counts of the tenant do not name", s.id)
-		return false, false
+		return Fault[bool](fmt.Errorf("stream %d has a next scheduled event of a tenant that the counts of the tenant do not name", s.id))
 	}
-	first, found, ok := r.kv.first(t.schedByTime())
+	ffirst, ab, ok := r.kv.first(t.schedByTime()).Unwrap()
 	if !ok {
-		return false, false
+		return ab.Into[bool]()
 	}
 	var id [16]byte
+	first, found := ffirst.Get()
 	if found {
 		var firstAt ids.EpochMicros
 		var firstSeq uint64
@@ -178,35 +181,33 @@ func (r *streamRun) promoteNext(s *runStream) (done, ok bool) {
 			id, err = streamkey.DecodeStreamEventIDValue(first.Value)
 		}
 		if err != nil {
-			r.err = fmt.Errorf("stream %d: %w", s.id, err)
-			return false, false
+			return Fault[bool](fmt.Errorf("stream %d: %w", s.id, err))
 		}
 		found = firstAt == at && firstSeq == seq
 	}
 	if !found {
-		r.err = fmt.Errorf("stream %d has a next scheduled event of a tenant that is not the first of its index by visible_at", s.id)
-		return false, false
+		return Fault[bool](fmt.Errorf("stream %d has a next scheduled event of a tenant that is not the first of its index by visible_at", s.id))
 	}
-	ev, found, ok := r.scheduledEvent(s, t, id)
+	sev, ab, ok := r.scheduledEvent(s, t, id).Unwrap()
 	if !ok {
-		return false, false
+		return ab.Into[bool]()
 	}
+	ev, found := sev.Get()
 	if !found {
-		r.err = fmt.Errorf("stream %d has a next scheduled event of a tenant with no key by event ID", s.id)
-		return false, false
+		return Fault[bool](fmt.Errorf("stream %d has a next scheduled event of a tenant with no key by event ID", s.id))
 	}
-	if !r.unschedule(s, t, id, ev) {
-		return false, false
+	if _, ab, ok := r.unschedule(s, t, id, ev).Unwrap(); !ok {
+		return ab.Into[bool]()
 	}
 	byVisible := streamkey.StreamByVisibleAtValue{
 		StreamEventRef: ev.StreamEventRef, EmittedAt: ev.EmittedAt, EventID: id,
 		OrderingKey: ev.OrderingKey,
 	}
-	if !r.becomeVisible(s, t, ev.Seq, ev.VisibleAt, byVisible) {
-		return false, false
+	if _, ab, ok := r.becomeVisible(s, t, ev.Seq, ev.VisibleAt, byVisible).Unwrap(); !ok {
+		return ab.Into[bool]()
 	}
 	r.putStats(t)
-	return false, true
+	return Ready(false)
 }
 
 // prefetchPromotion asks for what the next n promotions of s need, as far as

@@ -153,7 +153,7 @@ func TestSerialValuesClonesStepsAndUpdatesQuery(t *testing.T) {
 	)
 	tsVal := history.TimestampValue(1767225600, 0)
 	wantSQL := "INSERT INTO gen (id, ts) VALUES (UUID '" + uuidStr + "', TIMESTAMP '" + *tsVal.Timestamp + "')"
-	rows := []genRow{{i: 0, u: history.UUIDValue(uuidStr), t: tsVal}}
+	rows := []genRow{{I: 0, U: history.UUIDValue(uuidStr), T: tsVal}}
 	for _, tc := range []struct {
 		name string
 		body history.RequestBody

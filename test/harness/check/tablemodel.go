@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
@@ -52,12 +53,7 @@ type rowChange struct {
 // pos of t for the tenant ref tn, or for the table when t has no tenant
 // column.
 func CounterKey(t *catalog.Table, pos int, tn string) (string, error) {
-	kt := keyspace.NoTenant()
-	if t.HasTenant() {
-		kt = sqlmodel.TenantKeyspace(tn)
-	}
-	key, err := tablekey.AutoIncrementKey(t.ID, t.Columns[pos].ID, kt)
-	return string(key), err
+	return checkcore.CounterKey(t, pos, tn)
 }
 
 // number returns the number that the AUTO_INCREMENT column at pos of t takes
@@ -122,20 +118,10 @@ func (b *batchRun) setAutoIncrement(s *syntax.SetAutoIncrement, params []history
 	b.counters[key] = true
 	floor := n
 	if rs := b.raises[key]; len(rs) > 0 {
-		floor = max(floor, rs[len(rs)-1].floor)
+		floor = max(floor, rs[len(rs)-1].Floor)
 	}
-	b.raises[key] = append(b.raises[key], counterRaise{at: len(b.recorded[key]) - len(b.numbers[key]), floor: floor})
+	b.raises[key] = append(b.raises[key], counterRaise{At: len(b.recorded[key]) - len(b.numbers[key]), Floor: floor})
 	return nil
-}
-
-// counterRaise is a SET AUTO_INCREMENT of a batch that raises a counter:
-// at is the count of the numbers of the counter that the batch had taken
-// when it ran, and floor the largest value that it and the statements
-// before it in the batch give the counter. The numbers that the batch takes
-// after it are above floor.
-type counterRaise struct {
-	at    int
-	floor uint64
 }
 
 // unused takes back the number that number gave the AUTO_INCREMENT column at

@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -121,26 +122,26 @@ const (
 	SceneCutAfterCommit = "cut_after_commit"
 	// SceneResendUnknown is a send of an idempotency key after another send
 	// of the key ended with an unknown outcome.
-	SceneResendUnknown = "resend_after_unknown_outcome"
+	SceneResendUnknown = checkcore.SceneResendUnknown
 	// SceneSameKeyAtOnce is a send of an idempotency key that starts while a
 	// send of the key by another worker runs.
-	SceneSameKeyAtOnce = "same_key_at_once"
+	SceneSameKeyAtOnce = checkcore.SceneSameKeyAtOnce
 	// SceneResendAfterTTL is a send of an idempotency key that started after
 	// a commit whose leader time is past the expiry of the record of the
 	// key.
-	SceneResendAfterTTL = "resend_after_ttl"
+	SceneResendAfterTTL = checkcore.SceneResendAfterTTL
 	// SceneBeginWaitsForKey is a Transaction with an idempotency key that
 	// begins while another Transaction with the key runs, so that its begin
 	// waits for that one.
-	SceneBeginWaitsForKey = "begin_waits_for_key"
+	SceneBeginWaitsForKey = checkcore.SceneBeginWaitsForKey
 	// SceneSameKeyOtherTenant is an idempotency key that requests of two or
 	// more tenants, or of a tenant and of no tenant, sent, and that the
 	// server answered.
-	SceneSameKeyOtherTenant = "same_key_other_tenant"
+	SceneSameKeyOtherTenant = checkcore.SceneSameKeyOtherTenant
 	// SceneIdempotencyKeyReused is a reuse probe that reused an active
 	// idempotency key with different content, TTL, or method and received
 	// IDEMPOTENCY_KEY_REUSED with zero marker commit.
-	SceneIdempotencyKeyReused = "idempotency_key_reused"
+	SceneIdempotencyKeyReused = checkcore.SceneIdempotencyKeyReused
 	// SceneCrossTenantMultiShardQuery is a Query with empty tenant reading a
 	// tenant-partitioned table across Data Shards.
 	SceneCrossTenantMultiShardQuery = "cross_tenant_multi_shard_query"
@@ -150,7 +151,7 @@ const (
 	// SceneInteractiveSameSnapshotPagination is a multi-page forward/backward
 	// paginated read inside an interactive Transaction reading one consistent
 	// snapshot while another worker commits target-row mutations between pages.
-	SceneInteractiveSameSnapshotPagination = "interactive_same_snapshot_pagination"
+	SceneInteractiveSameSnapshotPagination = checkcore.SceneInteractiveSameSnapshotPagination
 	// SceneSQLCLIPaginationPastSnapshotLimit is a non-interactive
 	// osmia sql --page-size continuous extraction completing with exit code 0
 	// across server clock advances exceeding the 5-minute SNAPSHOT_EXPIRED
@@ -159,7 +160,7 @@ const (
 	// ScenePageStoppedWithNoRow is a page of a paginated read that gave no
 	// row and a token in its direction: it stopped at the limit of its scan
 	// before a row of WHERE.
-	ScenePageStoppedWithNoRow = "page_stopped_with_no_row"
+	ScenePageStoppedWithNoRow = checkcore.ScenePageStoppedWithNoRow
 	// SceneBitmapIndexConcurrentWrites is concurrent INSERT, UPDATE, and DELETE
 	// operations by multiple workers on the same multi-index bitmap table and
 	// tenant updating multiple single-column bitmap indexes while preserving
@@ -631,25 +632,7 @@ var FaultSceneNames = []string{
 }
 
 // Scenes holds the number of times that each scene happened in a run.
-type Scenes map[string]uint64
-
-// Add adds the counts of o to s.
-func (s Scenes) Add(o Scenes) {
-	for name, n := range o {
-		s[name] += n
-	}
-}
-
-// Missing returns the names in names of the scenes that did not happen.
-func (s Scenes) Missing(names []string) []string {
-	var out []string
-	for _, name := range names {
-		if s[name] == 0 {
-			out = append(out, name)
-		}
-	}
-	return out
-}
+type Scenes = checkcore.Scenes
 
 // CountScenes counts the scenes of a run from its history h and its commits.
 func CountScenes(h []history.Event, commits []history.Commit) Scenes {
@@ -1456,7 +1439,7 @@ func crossTenantMultiShardQuery(op history.Op, stmts []*syntax.Parsed) bool {
 		if serr != nil {
 			continue
 		}
-		for _, name := range spec.tables {
+		for _, name := range spec.Tables {
 			if workload.IsTenantTable(name) || name == workload.AltTenantTypes {
 				return true
 			}
@@ -1600,8 +1583,8 @@ func (c *TxChecker) countTenantTypeScenes() {
 		}
 	}
 	for _, p := range c.purges() {
-		types := written[idOf(p.tenant)]
-		if len(types) >= 2 || len(types) == 1 && !types[workload.RefTypeName(p.tenant)] {
+		types := written[idOf(p.Tenant)]
+		if len(types) >= 2 || len(types) == 1 && !types[workload.RefTypeName(p.Tenant)] {
 			c.scenes[ScenePurgeSameIDTenant]++
 		}
 	}
@@ -1642,7 +1625,7 @@ func crossCorrelated(q *syntax.Query, scopes map[string]tableScope) bool {
 						continue
 					}
 					name, _, err := fromName(ss.From.First)
-					if sc, known := scopes[name]; err != nil || !known || sc.tenantType == "" {
+					if sc, known := scopes[name]; err != nil || !known || sc.TenantType == "" {
 						continue
 					}
 					_ = sqlmodel.WalkExpr(ss.Where, func(x syntax.Expr) error {

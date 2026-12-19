@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/workload"
 
@@ -334,165 +335,12 @@ func diffSerial(want, got *history.Response, steps []history.Step) string {
 
 // DiffResponses says how got, the answer of the serial run, differs from
 // want, the answer of the run, as the end of a sentence about the request.
-// It returns "" when the two answers have the same results, append counts,
-// and emits. steps are the statements of the request, whose queries with
-// LIMIT and without ORDER BY have the same results with the same number of
-// rows, or nil to compare their rows too.
 func DiffResponses(want, got *history.Response, steps []history.Step) string {
-	if len(want.Results) != len(got.Results) {
-		return fmt.Sprintf("has %d results, and %d in the serial run", len(want.Results), len(got.Results))
-	}
-	for j, w := range want.Results {
-		g := got.Results[j]
-		if j < len(steps) && steps[j].PageSize > 0 {
-			if !slices.Equal(w.Columns, g.Columns) {
-				return fmt.Sprintf("gives the columns %v for statement %d, and %v in the serial run", w.Columns, j, g.Columns)
-			}
-			if d := diffPage(w, g, steps[j], j); d != "" {
-				return d
-			}
-			continue
-		}
-		if w.Count != g.Count {
-			return fmt.Sprintf("gives the count %d for statement %d, and %d in the serial run", w.Count, j, g.Count)
-		}
-		if !slices.Equal(w.Columns, g.Columns) {
-			return fmt.Sprintf("gives the columns %v for statement %d, and %v in the serial run", w.Columns, j, g.Columns)
-		}
-		if j < len(steps) && anyRows(steps[j].SQL) {
-			if len(w.Rows) != len(g.Rows) {
-				return fmt.Sprintf("gives %d rows for statement %d, with LIMIT and without ORDER BY, and %d in the serial run", len(w.Rows), j, len(g.Rows))
-			}
-			continue
-		}
-		if a, b := history.RowSet(w.Rows), history.RowSet(g.Rows); !slices.Equal(a, b) {
-			return fmt.Sprintf("gives other rows for statement %d than the serial run: %s", j, describeRowDiff("the run", a, "the serial run", b))
-		}
-	}
-	if len(want.Emits) != len(got.Emits) {
-		return fmt.Sprintf("gives %d emits, and %d in the serial run", len(want.Emits), len(got.Emits))
-	}
-	for k, w := range want.Emits {
-		g := got.Emits[k]
-		if w.Ignored != g.Ignored {
-			return fmt.Sprintf("gives ignored=%t for emit %d, and %t in the serial run", w.Ignored, k, g.Ignored)
-		}
-		if w.Seq != g.Seq {
-			return fmt.Sprintf("gives seq %d for emit %d, and %d in the serial run", w.Seq, k, g.Seq)
-		}
-		if w.EventID != g.EventID {
-			return fmt.Sprintf("gives event_id %q for emit %d, and %q in the serial run", w.EventID, k, g.EventID)
-		}
-		if w.Receipt != g.Receipt {
-			return fmt.Sprintf("gives receipt %q for emit %d, and %q in the serial run", w.Receipt, k, g.Receipt)
-		}
-	}
-	return ""
+	return checkcore.DiffResponses(want, got, steps)
 }
 
-// diffPage says how g, the page of the serial run, differs from w, the page
-// of the run, of the paginated statement j, which step sends, as the end of
-// a sentence about the request. It returns "" when the two pages are the
-// same.
-//
-// A read in the order of a key stops a page at the limit of its scan, with
-// fewer rows than page_size and the token ahead, the token of the rows
-// further in the direction of the read. The scan counts the bytes of the
-// entries of the indexes, whose encoding depends on the row IDs. The serial
-// run gives its rows other row IDs than the run: a transaction takes its row
-// IDs outside its snapshot, and one that does not commit leaves a gap. So
-// the pages of one state can stop at other rows. Each page holds the rows of
-// the read nearest its boundary: the first rows of the page from the
-// boundary on for a forward read, and its last rows, before the boundary,
-// for a backward read. So the two pages are the same when the shorter page
-// holds those rows of the longer one and stopped at the limit of its scan,
-// and the longer page has no more than page_size rows.
-// Two pages with the same number of rows hold the same rows. A page of
-// page_size rows did not stop at the limit, so the two such pages have the
-// same token ahead. The token back depends only on the request.
-func diffPage(w, g history.StepResult, step history.Step, j int) string {
-	aheadName, backName := "next_page_token", "prev_page_token"
-	ahead := func(r history.StepResult) bool { return r.NextPageToken != "" }
-	back := func(r history.StepResult) bool { return r.PrevPageToken != "" }
-	backward := step.PageDir == history.PageBackward
-	if backward {
-		aheadName, backName = backName, aheadName
-		ahead, back = back, ahead
-	}
-	if back(w) != back(g) {
-		return fmt.Sprintf("gives %s=%t for paginated statement %d, and %t in the serial run", backName, back(w), j, back(g))
-	}
-	if len(w.Rows) == len(g.Rows) && w.Count != g.Count || len(w.Rows) != len(g.Rows) && (w.Count != uint64(len(w.Rows)) || g.Count != uint64(len(g.Rows))) {
-		return fmt.Sprintf("gives the count %d for statement %d, and %d in the serial run", w.Count, j, g.Count)
-	}
-	short, long := w.Rows, g.Rows
-	cut := ahead(w) && len(w.Rows) < int(step.PageSize)
-	if len(g.Rows) < len(w.Rows) {
-		short, long = g.Rows, w.Rows
-		cut = ahead(g) && len(g.Rows) < int(step.PageSize)
-	}
-	if len(short) < len(long) && len(long) > int(step.PageSize) {
-		return fmt.Sprintf("gives %d rows for paginated statement %d, and %d in the serial run, and page_size is %d", len(w.Rows), j, len(g.Rows), step.PageSize)
-	}
-	if len(short) < len(long) && !cut {
-		return fmt.Sprintf("gives %d rows for paginated statement %d, and %d in the serial run, and the page with fewer rows did not stop at the limit of its scan", len(w.Rows), j, len(g.Rows))
-	}
-	// off is the place in long of the first row of short.
-	off := 0
-	if backward {
-		off = len(long) - len(short)
-	}
-	for r := range short {
-		if a, b := history.RowText(short[r]), history.RowText(long[off+r]); a != b {
-			wr, gr := r, off+r
-			if len(g.Rows) < len(w.Rows) {
-				wr, gr, a, b = off+r, r, b, a
-			}
-			return fmt.Sprintf("gives row %d %s for paginated statement %d, and row %d %s in the serial run", wr, a, j, gr, b)
-		}
-	}
-	if len(w.Rows) == len(g.Rows) && len(w.Rows) >= int(step.PageSize) && ahead(w) != ahead(g) {
-		return fmt.Sprintf("gives %s=%t for paginated statement %d, and %t in the serial run", aheadName, ahead(w), j, ahead(g))
-	}
-	return ""
-}
-
-// anyRows reports whether the statement sql is a query with LIMIT and
-// without ORDER BY, which returns any of the rows of the query, as many as
-// LIMIT says.
-func anyRows(sql string) bool {
-	p, err := syntax.Parse(sql)
-	if err != nil {
-		return false
-	}
-	q, ok := p.Statement.(*syntax.Query)
-	return ok && q.Limit != nil && len(q.OrderBy) == 0
-}
-
-// describeRowDiff says which rows of the sorted lists of rows a and b only
-// one of them has, in a form for a message. aName and bName name the lists.
 func describeRowDiff(aName string, a []string, bName string, b []string) string {
-	var onlyA, onlyB []string
-	for i, j := 0, 0; i < len(a) || j < len(b); {
-		switch {
-		case j == len(b) || i < len(a) && a[i] < b[j]:
-			onlyA = append(onlyA, a[i])
-			i++
-		case i == len(a) || b[j] < a[i]:
-			onlyB = append(onlyB, b[j])
-			j++
-		default:
-			i++
-			j++
-		}
-	}
-	describe := func(rows []string) string {
-		if len(rows) == 0 {
-			return "0"
-		}
-		return fmt.Sprintf("%d, such as %s", len(rows), rows[0])
-	}
-	return fmt.Sprintf("rows only in %s: %s; rows only in %s: %s", aName, describe(onlyA), bName, describe(onlyB))
+	return checkcore.DescribeRowDiff(aName, a, bName, b)
 }
 
 // CheckSerialState checks TX-3 on the state after a serial run. state is the

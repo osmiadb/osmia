@@ -213,7 +213,7 @@ func pagedRows(t *testing.T, sql string) *sqlmodel.Paged {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ps, err := spec.page(m, m.source(1, ""), "", nil)
+	ps, err := spec.Page(txModelView{m: m}, m.source(1, ""), "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,15 +243,15 @@ func TestAPageThatStopsAtTheLimitOfItsScanGivesTheFirstRowsOfItsRange(t *testing
 	ps := pagedRows(t, sql)
 	key := func(k int64) []history.Value { return []history.Value{history.Int64Value(k)} }
 	forward := func(k int64, place boundPlace) *pageBoundary {
-		return &pageBoundary{sql: sql, key: key(k), place: place}
+		return &pageBoundary{SQL: sql, Key: key(k), Place: place}
 	}
 	back := func(k int64, place boundPlace) *pageBoundary {
-		return &pageBoundary{sql: sql, key: key(k), isPrev: true, place: place}
+		return &pageBoundary{SQL: sql, Key: key(k), IsPrev: true, Place: place}
 	}
 	// backFrom is the token back of a page with no row that read from a
 	// place at or past k.
 	backFrom := func(k int64) *pageBoundary {
-		return &pageBoundary{sql: sql, key: key(k), isPrev: true, inclusive: true, place: placeAtOrBefore}
+		return &pageBoundary{SQL: sql, Key: key(k), IsPrev: true, Inclusive: true, Place: placeAtOrBefore}
 	}
 	for _, c := range []struct {
 		name       string
@@ -278,13 +278,13 @@ func TestAPageThatStopsAtTheLimitOfItsScanGivesTheFirstRowsOfItsRange(t *testing
 		{"a page back that leaves out the row next to its boundary", back(5, placeAt), 3, kRows(3), "n", "p", false},
 		{"a page back with fewer rows and no token", back(5, placeAt), 3, kRows(4), "n", "", false},
 		{"a page back from a place at or after its key", backFrom(2), 2, kRows(3, 4), "n", "p", true},
-		{"a page back with no row from an unknown place", &pageBoundary{sql: sql, isPrev: true, inclusive: true, place: placeUnknown}, 2, kRows(), "n", "", true},
+		{"a page back with no row from an unknown place", &pageBoundary{SQL: sql, IsPrev: true, Inclusive: true, Place: placeUnknown}, 2, kRows(), "n", "", true},
 		{"a page back from a place at or after its key that ends before it", backFrom(2), 2, kRows(1), "n", "", false},
 	} {
 		step := history.Step{SQL: sql, PageSize: c.size, PageDir: history.PageForward}
 		if c.b != nil {
 			step.PageToken = "t"
-			if c.b.isPrev {
+			if c.b.IsPrev {
 				step.PageDir = history.PageBackward
 			}
 		}
@@ -314,20 +314,20 @@ func TestTheTokensOfAPageThatStoppedHaveABoundaryPastItsLastRow(t *testing.T) {
 		rows       [][]history.Value
 		next, prev pageBoundary
 	}{
-		{"a full page", &pageBoundary{key: key(1)}, kRows(2, 3), pageBoundary{key: key(3)}, pageBoundary{key: key(2), isPrev: true}},
-		{"a page that stopped", &pageBoundary{key: key(1)}, kRows(2), pageBoundary{key: key(2), place: placeAtOrPast}, pageBoundary{key: key(2), isPrev: true}},
-		{"a page with no row", &pageBoundary{key: key(1)}, kRows(), pageBoundary{key: key(1), place: placeAtOrPast}, pageBoundary{key: key(1), isPrev: true, inclusive: true}},
-		{"a page with no row past a boundary", &pageBoundary{key: key(1), place: placeAtOrPast}, kRows(), pageBoundary{key: key(1), place: placeAtOrPast}, pageBoundary{key: key(1), isPrev: true, inclusive: true, place: placeAtOrBefore}},
-		{"a page with no row past the start", &pageBoundary{place: placeAtOrPast}, kRows(), pageBoundary{place: placeAtOrPast}, pageBoundary{isPrev: true, inclusive: true, place: placeUnknown}},
+		{"a full page", &pageBoundary{Key: key(1)}, kRows(2, 3), pageBoundary{Key: key(3)}, pageBoundary{Key: key(2), IsPrev: true}},
+		{"a page that stopped", &pageBoundary{Key: key(1)}, kRows(2), pageBoundary{Key: key(2), Place: placeAtOrPast}, pageBoundary{Key: key(2), IsPrev: true}},
+		{"a page with no row", &pageBoundary{Key: key(1)}, kRows(), pageBoundary{Key: key(1), Place: placeAtOrPast}, pageBoundary{Key: key(1), IsPrev: true, Inclusive: true}},
+		{"a page with no row past a boundary", &pageBoundary{Key: key(1), Place: placeAtOrPast}, kRows(), pageBoundary{Key: key(1), Place: placeAtOrPast}, pageBoundary{Key: key(1), IsPrev: true, Inclusive: true, Place: placeAtOrBefore}},
+		{"a page with no row past the start", &pageBoundary{Place: placeAtOrPast}, kRows(), pageBoundary{Place: placeAtOrPast}, pageBoundary{IsPrev: true, Inclusive: true, Place: placeUnknown}},
 	} {
 		step := history.Step{SQL: sql, PageSize: 2, PageToken: "t"}
 		bounds := map[string]pageBoundary{}
 		if mismatch, err := matchPageResult(ps, step, history.StepResult{Rows: c.rows, NextPageToken: "n", PrevPageToken: "p"}, history.MethodQuery, c.b, bounds); err != nil || mismatch != "" {
 			t.Fatalf("%s: matchPageResult = %q, %v", c.name, mismatch, err)
 		}
-		c.next.sql, c.prev.sql = sql, sql
+		c.next.SQL, c.prev.SQL = sql, sql
 		for tok, want := range map[string]pageBoundary{"n": c.next, "p": c.prev} {
-			if got := bounds[tok]; history.RowText(got.key) != history.RowText(want.key) || got.isPrev != want.isPrev || got.inclusive != want.inclusive || got.place != want.place {
+			if got := bounds[tok]; history.RowText(got.Key) != history.RowText(want.Key) || got.IsPrev != want.IsPrev || got.Inclusive != want.Inclusive || got.Place != want.Place {
 				t.Errorf("%s: the boundary of %s is %+v, want %+v", c.name, tok, got, want)
 			}
 		}
@@ -704,7 +704,7 @@ func TestAWalkOfASendOfAKeyThatFailedReadsAStateOfItsWindow(t *testing.T) {
 			ch := &TxChecker{
 				ops: ops, statements: stmts, model: m,
 				refused: map[int]bool{}, group: []int{-1, -1, 0, 0},
-				groups:            []keyGroup{{key: "key", ops: []int{2, 3}, marker: 7, recordCommits: 1}},
+				groups:            []keyGroup{{Key: "key", Ops: []int{2, 3}, Marker: 7, RecordCommits: 1}},
 				marker:            []int64{0, 0, 7, 7},
 				committed:         map[int][]logentry.LSN{0: {1}, 1: {2}, 2: {3}, 3: {3}},
 				commitOp:          map[logentry.LSN]int{1: 0, 2: 1, 3: 2},
@@ -931,7 +931,7 @@ func TestMadeCommitGivesASendOnlyTheCommitThatItMade(t *testing.T) {
 				sends = append(sends, i)
 			}
 			if c.keyed {
-				ch.groups = []keyGroup{{key: "key", ops: sends, marker: 7, recordCommits: len(c.at)}}
+				ch.groups = []keyGroup{{Key: "key", Ops: sends, Marker: 7, RecordCommits: len(c.at)}}
 			}
 			for lsn, i := range c.assigned {
 				ch.commitOp[lsn], ch.multiAssigned[lsn] = i, true

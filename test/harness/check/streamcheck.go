@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -1194,12 +1195,8 @@ func rawTenant(ref string) string {
 	return ref
 }
 
-// describeTenant returns the tenant of an event for a message.
 func describeTenant(has bool, tn string) string {
-	if !has {
-		return "of no tenant"
-	}
-	return "of the tenant " + tn
+	return checkcore.DescribeTenant(has, tn)
 }
 
 // checkLimits checks EV-9 on the scopes touched after the entry at lsn.
@@ -1526,33 +1523,14 @@ func describeCommitted(ev logentry.StreamEvent) string {
 
 // EventIDText returns the event ID id in the standard form of a UUID.
 func EventIDText(id [16]byte) string {
-	h := hex.EncodeToString(id[:])
-	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
+	return checkcore.EventIDText(id)
 }
 
 // StreamRead returns the name of the Stream that the statement s reads, and
 // whether it is a read of a Stream of the load: of its visible events, or of
 // its scheduled events with scheduled_events(), which scheduled says.
 func StreamRead(s syntax.Statement) (name string, scheduled, ok bool) {
-	q, ok := s.(*syntax.Query)
-	if !ok || len(q.Selects) != 1 || q.Selects[0].From == nil {
-		return "", false, false
-	}
-	if f, isFunc := q.Selects[0].From.First.(*syntax.TableFunc); isFunc {
-		if f.Name.Name != "scheduled_events" || len(f.Args) != 1 {
-			return "", false, false
-		}
-		c, isCol := f.Args[0].(*syntax.ColumnRef)
-		if !isCol || len(c.Parts) != 1 || !workload.IsStreamName(c.Parts[0].Name) && !IsAlterEventsName(c.Parts[0].Name) {
-			return "", false, false
-		}
-		return c.Parts[0].Name, true, true
-	}
-	name, _, err := fromName(q.Selects[0].From.First)
-	if err != nil || !workload.IsStreamName(name) && !IsAlterEventsName(name) {
-		return "", false, false
-	}
-	return name, false, true
+	return checkcore.StreamRead(s)
 }
 
 // readEvent is an event that a read returned.
@@ -1804,9 +1782,9 @@ func (c *TxChecker) checkStreamReads() error {
 					c.add("TN-1", "statement %d of operation %d with the tenant %s reads the event %s %s", j, op.ID, tn, ce.tag(), describeTenant(ce.event.HasTenant, ce.event.Tenant))
 				}
 				for _, p := range purges {
-					follows := c.ops[p.op].Request.Life < op.Request.Life || p.lsn <= lower
-					if follows && ce.event.HasTenant && ce.event.Tenant == p.tenant && ce.lsn < p.lsn {
-						c.add("TN-2", "statement %d of operation %d reads the event %s of the tenant %s, which the committed entry at LSN %d appended before the PURGE TENANT of operation %d, committed at LSN %d", j, op.ID, ce.tag(), p.tenant, ce.lsn, c.ops[p.op].ID, p.lsn)
+					follows := c.ops[p.Op].Request.Life < op.Request.Life || p.LSN <= lower
+					if follows && ce.event.HasTenant && ce.event.Tenant == p.Tenant && ce.lsn < p.LSN {
+						c.add("TN-2", "statement %d of operation %d reads the event %s of the tenant %s, which the committed entry at LSN %d appended before the PURGE TENANT of operation %d, committed at LSN %d", j, op.ID, ce.tag(), p.Tenant, ce.lsn, c.ops[p.Op].ID, p.LSN)
 						break
 					}
 				}

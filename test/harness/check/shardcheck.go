@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -41,12 +42,7 @@ func ShardViolation(invariant, format string, args ...any) history.Violation {
 // IsCatalogKey reports whether key belongs to a catalog kind (or ClusterState)
 // that lives on Meta and is replicated to Data Shards.
 func IsCatalogKey(key []byte) bool {
-	for _, k := range keys.Kinds() {
-		if k.Catalog() && bytes.HasPrefix(key, k.Tag()) {
-			return true
-		}
-	}
-	return false
+	return checkcore.IsCatalogKey(key)
 }
 
 // isShardStreamKey reports whether key is a per-shard metadata key of a
@@ -994,7 +990,7 @@ func CheckCatalogSync(frames []commitlog.FrameEntry, ops []history.Op) []history
 					refTables = append(refTables, names...)
 				} else if q, ok := stmt.(*syntax.Query); ok {
 					if spec, serr := readOf(q); serr == nil {
-						refTables = append(refTables, spec.tables...)
+						refTables = append(refTables, spec.Tables...)
 					}
 				}
 			}

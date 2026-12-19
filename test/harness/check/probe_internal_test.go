@@ -3,7 +3,6 @@ package check
 import (
 	"maps"
 	"reflect"
-	"slices"
 	"testing"
 	"time"
 
@@ -24,8 +23,8 @@ import (
 
 func TestProbeOutcomeCommitOnlyOnWinner(t *testing.T) {
 	baseViolation := history.Violation{Check: history.CheckNameHistory, Invariant: "TX-2", Message: "existing"}
-	baseRead := entryReadCheck{lsn: 1, op: 0, step: 0, what: "read"}
-	basePage := entryPageCheck{lsn: 1, op: 0, step: 1}
+	baseRead := entryReadCheck{LSN: 1, Op: 0, Step: 0, What: "read"}
+	basePage := entryPageCheck{LSN: 1, Op: 0, Step: 1}
 	baseOrigin := history.TimestampValue(10, 0)
 	c := &TxChecker{
 		violations: []history.Violation{baseViolation},
@@ -36,12 +35,12 @@ func TestProbeOutcomeCommitOnlyOnWinner(t *testing.T) {
 	}
 
 	var failed ProbeOutcome
-	failed.addViolation("TX-3", "mismatch on candidate")
-	failed.reads = append(failed.reads, entryReadCheck{lsn: 2, op: 1, step: 0, what: "read"})
-	failed.pages = append(failed.pages, entryPageCheck{lsn: 2, op: 1, step: 1})
-	failed.addScene(SceneManagerAndReports, 5)
-	failed.addNowOrigin(history.TimestampValue(99, 0))
-	if failed.clean() {
+	failed.AddViolation("TX-3", "mismatch on candidate")
+	failed.AddRead(entryReadCheck{LSN: 2, Op: 1, Step: 0, What: "read"})
+	failed.AddPage(entryPageCheck{LSN: 2, Op: 1, Step: 1})
+	failed.AddScene(SceneManagerAndReports, 5)
+	failed.AddNowOrigin(history.TimestampValue(99, 0))
+	if failed.Clean() {
 		t.Fatalf("failed probe reported clean")
 	}
 
@@ -64,17 +63,17 @@ func TestProbeOutcomeCommitOnlyOnWinner(t *testing.T) {
 
 	// Committing the winning probe applies its exact deltas.
 	var winner ProbeOutcome
-	winRead := entryReadCheck{lsn: 2, op: 1, step: 0, what: "read"}
-	winPage := entryPageCheck{lsn: 2, op: 1, step: 2}
+	winRead := entryReadCheck{LSN: 2, Op: 1, Step: 0, What: "read"}
+	winPage := entryPageCheck{LSN: 2, Op: 1, Step: 2}
 	winOrigin := history.TimestampValue(20, 0)
-	winner.reads = append(winner.reads, winRead)
-	winner.pages = append(winner.pages, winPage)
-	winner.addScene(SceneManagerAndReports, 3)
-	winner.addScene(SceneEqualNumbers, 1)
-	winner.addScene(SceneEqualNumbers, 0)
-	winner.addNowOrigin(winOrigin)
-	if !winner.clean() {
-		t.Fatalf("winning probe reported dirty: %+v", winner.violations)
+	winner.AddRead(winRead)
+	winner.AddPage(winPage)
+	winner.AddScene(SceneManagerAndReports, 3)
+	winner.AddScene(SceneEqualNumbers, 1)
+	winner.AddScene(SceneEqualNumbers, 0)
+	winner.AddNowOrigin(winOrigin)
+	if !winner.Clean() {
+		t.Fatalf("winning probe reported dirty: %+v", winner.Violations())
 	}
 	c.commitProbe(2, winner)
 
@@ -290,9 +289,9 @@ func TestCheckEntryDiscardsFailedPrimaryProbeAndKeepsWinner(t *testing.T) {
 		numbers:         map[logentry.LSN]map[string][]history.Value{lsn: {counterKey: {history.Int64Value(11)}}},
 		autoCounters:    map[string]uint64{counterKey: 10},
 		rowIDCounters:   map[string]uint64{string(rowIDCounterKey): 1},
-		counterLog:      map[string][]counterAt{counterKey: {{lsn: s0New, value: 10}, {lsn: lsn, value: 10}}},
+		counterLog:      map[string][]counterAt{counterKey: {{LSN: s0New, Value: 10}, {LSN: lsn, Value: 10}}},
 		scenes:          Scenes{},
-		commitScope:     map[logentry.LSN]*objectScope{lsn: {tables: map[string]bool{"sh": true, "ap": true, "em": true, "al": true, "dst": true}}},
+		commitScope:     map[logentry.LSN]*objectScope{lsn: {Tables: map[string]bool{"sh": true, "ap": true, "em": true, "al": true, "dst": true}}},
 		nowOrigins:      map[logentry.LSN][]history.Value{},
 	}
 
@@ -303,7 +302,7 @@ func TestCheckEntryDiscardsFailedPrimaryProbeAndKeepsWinner(t *testing.T) {
 	if len(c.violations) != 0 {
 		t.Fatalf("violations after winning candidate = %+v, want none", c.violations)
 	}
-	if len(c.entryReads) != 1 || !reflect.DeepEqual(c.entryReads[0].res.Rows, [][]history.Value{{history.Int64Value(10)}}) {
+	if len(c.entryReads) != 1 || !reflect.DeepEqual(c.entryReads[0].Res.Rows, [][]history.Value{{history.Int64Value(10)}}) {
 		t.Fatalf("entryReads = %+v, want 1 read returning [[10]]", c.entryReads)
 	}
 	if len(c.entryPages) != 1 {
@@ -329,10 +328,16 @@ func TestCheckEntryDiscardsFailedPrimaryProbeAndKeepsWinner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if primary.clean() || len(primary.reads) != 1 || len(primary.pages) != 1 || len(primary.nowOrigins) != 1 || primary.scenes[SceneManagerAndReports] != 1 {
+	if primary.Clean() || len(primary.Reads()) != 1 || len(primary.Pages()) != 1 || len(primary.NowOrigins()) != 1 || primary.Scenes()[SceneManagerAndReports] != 1 {
 		t.Fatalf("primary probe = %+v, want dirty with 1 read, 1 page, 1 nowOrigin, and SceneManagerAndReports=1", primary)
 	}
-	wantWin := ProbeOutcome{reads: slices.Clone(c.entryReads), pages: slices.Clone(c.entryPages)}
+	var wantWin ProbeOutcome
+	for _, r := range c.entryReads {
+		wantWin.AddRead(r)
+	}
+	for _, p := range c.entryPages {
+		wantWin.AddPage(p)
+	}
 	same := c.sameResultsAt(lsn, 0, ch, stmts, steps, wantWin)
 	if ok, err := same(s0Old); err != nil || !ok {
 		t.Fatalf("sameResultsAt(s0Old) = %v, %v, want true, nil", ok, err)

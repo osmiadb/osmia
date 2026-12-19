@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -20,7 +21,6 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -546,37 +546,8 @@ func (c *TxChecker) checkReadOnly() {
 	}
 }
 
-// markerOf returns the marker that the statement s with the parameters
-// params inserts into markerTable or a table of tenantMarkerTables, and
-// false otherwise.
 func markerOf(s syntax.Statement, params []history.Value) (int64, bool, error) {
-	ins, ok := s.(*syntax.Insert)
-	if !ok {
-		return 0, false, nil
-	}
-	if ins.Table == nil {
-		return 0, false, nil
-	}
-	name := ins.Table.Name.Name
-	if !workload.IsMarkerTable(name) {
-		return 0, false, nil
-	}
-	colIdx := 0
-	if name != workload.MarkerTable && len(ins.Columns) == 2 {
-		colIdx = 1
-	}
-	if len(ins.Values) != 1 || len(ins.Values[0]) <= colIdx {
-		return 0, false, errors.New("the insert of a marker has not the marker value")
-	}
-	p, ok := ins.Values[0][colIdx].(*syntax.Param)
-	var v history.Value
-	if ok {
-		v, ok = sqlmodel.ParamOf(params, p)
-	}
-	if !ok || v.Int64 == nil || *v.Int64 <= 0 {
-		return 0, false, errors.New("the insert of a marker has no parameter with a positive INT64")
-	}
-	return *v.Int64, true, nil
+	return checkcore.MarkerOf(s, params)
 }
 
 // apply checks the commit cm against the batch of its marker, and applies it
@@ -729,73 +700,25 @@ func (c *TxChecker) checkOutcomes() {
 	}
 }
 
-// entryReadCheck holds a read or RETURNING result produced by re-executing
-// step of op at lsn against the model before lsn, checked against the client
-// response after all commits and multi-commit assignments are resolved.
-type entryReadCheck struct {
-	lsn  logentry.LSN
-	op   int
-	step int
-	what string
-	res  *sqlmodel.Result
-	// rows is what the model gives for the input rows of a statement whose
-	// input rows have positions, or nil.
-	rows *sqlmodel.RowOutcomes
-}
+type entryReadCheck = checkcore.EntryReadCheck
 
-// countMismatch reports whether got, the result of a statement of a request
-// of the method, has another count than the rows of res, the result of the
-// statement on the model, and returns that number of rows. The count of a
-// statement with rows is the number of the rows: the rows that a read
-// returns, and the rows that a write with RETURNING inserts, updates, or
-// removes. A Query has no count.
-func countMismatch(method string, got history.StepResult, res *sqlmodel.Result) (uint64, bool) {
-	if method == history.MethodQuery {
-		return 0, false
-	}
-	n := uint64(res.Shown())
-	return n, got.Count != n
-}
-
-// modelCount returns the count that the statement whose result on the
-// model is res, with the outcomes rows of its input rows, has, and false
-// when the model does not give it: a statement without rows and without
-// such outcomes.
 func modelCount(res *sqlmodel.Result, rows *sqlmodel.RowOutcomes) (uint64, bool) {
-	if rows != nil {
-		return rows.Count, true
-	}
-	if res == nil {
-		return 0, false
-	}
-	return uint64(res.Shown()), true
+	return checkcore.ModelCount(res, rows)
 }
 
-// entryPageCheck holds a paginated read produced by re-executing step of op at
-// lsn against the model before lsn, checked against the client response after
-// token boundaries and multi-commit assignments are resolved.
-type entryPageCheck struct {
-	lsn      logentry.LSN
-	op       int
-	step     int
-	stepSpec history.Step
-	ps       *sqlmodel.Paged
-}
+type entryPageCheck = checkcore.EntryPageCheck
 
-// committedWithoutReset reports whether at holds two commits that are not
-// separated by either a committed PURGE TENANT of kg.tenant or the expiry of
-// kg.ttl between commit leader times.
 func (c *TxChecker) committedWithoutReset(kg keyGroup, at []logentry.LSN) bool {
 	if len(at) <= 1 {
 		return false
 	}
 	for k := range len(at) - 1 {
-		if kg.tenant != "" {
-			if purged := c.purgeAfter(kg.tenant, at[k]); purged > 0 && purged < at[k+1] {
+		if kg.Tenant != "" {
+			if purged := c.purgeAfter(kg.Tenant, at[k]); purged > 0 && purged < at[k+1] {
 				continue
 			}
 		}
-		if kg.ttl > 0 && !c.leaderTime[at[k+1]].Before(c.leaderTime[at[k]].Add(kg.ttl)) {
+		if kg.TTL > 0 && !c.leaderTime[at[k+1]].Before(c.leaderTime[at[k]].Add(kg.TTL)) {
 			continue
 		}
 		return true
@@ -861,13 +784,13 @@ func (ch *entryChanges) noDataOrCatalogEffects() bool {
 // that the serial run finds the match from the results.
 func (c *TxChecker) assignMultiCommitOps() {
 	for _, kg := range c.groups {
-		at := c.committed[kg.ops[0]]
+		at := c.committed[kg.Ops[0]]
 		if len(at) <= 1 || c.committedWithoutReset(kg, at) {
 			continue
 		}
 		var eligible []int
 		reqOK := map[int]bool{}
-		for _, i := range kg.ops {
+		for _, i := range kg.Ops {
 			op := c.ops[i]
 			if Replayed(op) || !c.sentMarker(i) || (op.Outcome != history.OK && op.Outcome != history.Unknown) {
 				continue
@@ -931,7 +854,7 @@ func (c *TxChecker) assignMultiCommitOps() {
 }
 
 func (c *TxChecker) hasReplayBefore(kg keyGroup, invoked int) bool {
-	for _, r := range kg.ops {
+	for _, r := range kg.Ops {
 		rop := c.ops[r]
 		if Replayed(rop) && rop.Ended >= 0 && rop.Ended < invoked {
 			return true
@@ -1039,32 +962,9 @@ func (c *TxChecker) assignMultiCommitGreedy(at []logentry.LSN, candidates [][]in
 	}
 }
 
-// describeError returns the reason or the code of the error of op, or how
-// a Transaction without either ended.
-func describeError(op history.Op) string {
-	switch {
-	case op.Reason != "":
-		return op.Reason
-	case op.Code != "":
-		return "the code " + op.Code
-	case op.Finish == history.FinishRollback:
-		return "its RollbackTx"
-	case op.Cut:
-		return "a cut of its connection before CommitTx"
-	}
-	return op.Error
-}
+func describeError(op history.Op) string { return checkcore.DescribeError(op) }
 
-// results returns the results that the client of op got for its statements,
-// in their order: of a batch or a Query that succeeded, and of a
-// Transaction whatever its outcome. A replayed response holds the results
-// of another send of the key, which the checks of the keys compare.
-func results(op history.Op) []history.StepResult {
-	if op.Response == nil || Replayed(op) || op.Outcome != history.OK && op.Request.Method() != history.MethodTransaction {
-		return nil
-	}
-	return op.Response.Results
-}
+func results(op history.Op) []history.StepResult { return checkcore.Results(op) }
 
 // commitResults returns the send that made the commit at lsn of the marker
 // of operation op, and the results of its statements: those of op, or for a
@@ -1089,62 +989,46 @@ func (c *TxChecker) commitResults(lsn logentry.LSN, op int) (int, []history.Step
 // against the client response of the operation matched to that commit.
 func (c *TxChecker) checkEntryReads() {
 	for _, rc := range c.entryReads {
-		opIdx, got, ok := c.commitResults(rc.lsn, rc.op)
-		if !ok || rc.step >= len(got) {
+		opIdx, got, ok := c.commitResults(rc.LSN, rc.Op)
+		if !ok || rc.Step >= len(got) {
 			continue
 		}
-		if why := entryReadDiff(c.ops[opIdx].Request.Method(), rc, got[rc.step]); why != "" {
-			c.add("TX-3", "the committed entry at LSN %d of the transaction of operation %d has its %s %d, %s", rc.lsn, c.ops[opIdx].ID, rc.what, rc.step, why)
+		if why := entryReadDiff(c.ops[opIdx].Request.Method(), rc, got[rc.Step]); why != "" {
+			c.add("TX-3", "the committed entry at LSN %d of the transaction of operation %d has its %s %d, %s", rc.LSN, c.ops[opIdx].ID, rc.What, rc.Step, why)
 		}
 	}
 	stepBoundsByLSN := map[logentry.LSN]map[string]pageBoundary{}
 	for _, pc := range c.entryPages {
-		opIdx, got, ok := c.commitResults(pc.lsn, pc.op)
-		if !ok || pc.step >= len(got) {
+		opIdx, got, ok := c.commitResults(pc.LSN, pc.Op)
+		if !ok || pc.Step >= len(got) {
 			continue
 		}
-		sb := stepBoundsByLSN[pc.lsn]
+		sb := stepBoundsByLSN[pc.LSN]
 		if sb == nil {
 			sb = map[string]pageBoundary{}
-			stepBoundsByLSN[pc.lsn] = sb
+			stepBoundsByLSN[pc.LSN] = sb
 		}
 		var b *pageBoundary
-		if pc.stepSpec.PageToken != "" {
-			if tb, found := sb[pc.stepSpec.PageToken]; found {
+		if pc.StepSpec.PageToken != "" {
+			if tb, found := sb[pc.StepSpec.PageToken]; found {
 				b = &tb
-			} else if tb, found := c.tokenBounds[pc.stepSpec.PageToken]; found {
+			} else if tb, found := c.tokenBounds[pc.StepSpec.PageToken]; found {
 				b = &tb
 			}
 		}
-		mismatch, err := matchPageResult(pc.ps, pc.stepSpec, got[pc.step], c.ops[opIdx].Request.Method(), b, sb)
+		mismatch, err := matchPageResult(pc.PS, pc.StepSpec, got[pc.Step], c.ops[opIdx].Request.Method(), b, sb)
 		if err != nil {
-			c.add("TX-3", "the committed entry at LSN %d of the transaction of operation %d has paginated read %d that cannot be verified: %v", pc.lsn, c.ops[opIdx].ID, pc.step, err)
+			c.add("TX-3", "the committed entry at LSN %d of the transaction of operation %d has paginated read %d that cannot be verified: %v", pc.LSN, c.ops[opIdx].ID, pc.Step, err)
 			continue
 		}
 		if mismatch != "" {
-			c.add("TX-3", "the committed entry at LSN %d of the transaction of operation %d has paginated read %d, which disagrees with the state before the entry: %s", pc.lsn, c.ops[opIdx].ID, pc.step, mismatch)
+			c.add("TX-3", "the committed entry at LSN %d of the transaction of operation %d has paginated read %d, which disagrees with the state before the entry: %s", pc.LSN, c.ops[opIdx].ID, pc.Step, mismatch)
 		}
 	}
 }
 
-// entryReadDiff says how got, the result of the statement of rc in a
-// request of the method, differs from what the model gives for it on the
-// state before the entry, or "".
 func entryReadDiff(method string, rc entryReadCheck, got history.StepResult) string {
-	if rc.rows != nil {
-		if why := rc.rows.Diff(got); why != "" {
-			return "which " + why + " before the entry"
-		}
-	}
-	if rc.res != nil {
-		if seen := sqlmodel.ResultSet(got.Rows); !rc.res.Gives(seen) {
-			return "which returned other rows than the state before the entry has: " + describeRowDiff("the "+rc.what, seen, "the state", history.RowSet(rc.res.Rows))
-		}
-		if n, ok := countMismatch(method, got, rc.res); ok {
-			return fmt.Sprintf("which returned the count %d, and the state before the entry gives %d rows", got.Count, n)
-		}
-	}
-	return ""
+	return checkcore.EntryReadDiff(method, rc, got)
 }
 
 // checkEntry checks the entry at lsn with the changes ch against the
@@ -1172,7 +1056,7 @@ func (c *TxChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 	if err != nil {
 		return err
 	}
-	if primary.clean() && c.entryReadsMatch(primary, i) {
+	if primary.Clean() && c.entryReadsMatch(primary, i) {
 		c.commitProbe(lsn, primary)
 		return c.recordSharedSeen(lsn, c.statements[i], 0, c.sameResultsAt(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps(), primary))
 	}
@@ -1186,7 +1070,7 @@ func (c *TxChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 			if err != nil {
 				return err
 			}
-			if cand.clean() && c.entryReadsMatch(cand, i) {
+			if cand.Clean() && c.entryReadsMatch(cand, i) {
 				c.commitProbe(lsn, cand)
 				return c.recordSharedSeen(lsn, c.statements[i], s0, nil)
 			}
@@ -1204,7 +1088,7 @@ func (c *TxChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 		if err != nil {
 			return err
 		}
-		if cand.clean() && c.entryReadsMatch(cand, i) {
+		if cand.Clean() && c.entryReadsMatch(cand, i) {
 			c.commitProbe(lsn, cand)
 			c.bindRenamed(lsn, i, ch, steps, stmts)
 			return c.recordSharedSeen(lsn, stmts, 0, c.sameResultsAt(lsn, i, ch, stmts, steps, cand))
@@ -1217,7 +1101,7 @@ func (c *TxChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 			if err != nil {
 				return err
 			}
-			if cand.clean() && c.entryReadsMatch(cand, i) {
+			if cand.Clean() && c.entryReadsMatch(cand, i) {
 				c.commitProbe(lsn, cand)
 				if c.linearizesBefore(lsn, i, ids.ShardID(sid), at) {
 					c.beforeMeta[lsn] = at
@@ -1255,60 +1139,15 @@ func (c *TxChecker) sameResultsAt(lsn logentry.LSN, i int, ch *entryChanges, stm
 			return false, err
 		}
 		sameRead := func(a, b entryReadCheck) bool {
-			return a.step == b.step && reflect.DeepEqual(a.res, b.res) && reflect.DeepEqual(a.rows, b.rows)
+			return a.Step == b.Step && reflect.DeepEqual(a.Res, b.Res) && reflect.DeepEqual(a.Rows, b.Rows)
 		}
-		samePage := func(a, b entryPageCheck) bool { return a.step == b.step && reflect.DeepEqual(a.ps, b.ps) }
-		return probe.clean() &&
-			slices.EqualFunc(want.reads, probe.reads, sameRead) &&
-			slices.EqualFunc(want.pages, probe.pages, samePage), nil
+		samePage := func(a, b entryPageCheck) bool { return a.Step == b.Step && reflect.DeepEqual(a.PS, b.PS) }
+		return probe.Clean() &&
+			slices.EqualFunc(want.Reads(), probe.Reads(), sameRead) &&
+			slices.EqualFunc(want.Pages(), probe.Pages(), samePage), nil
 	}
 }
 
-// earliestSharedFit returns the earliest Shard 0 state, from seen back to
-// the lower bound of the commit at lsn on the Data Shard sid, on which fits
-// reports that the commit gives the same results as on seen, with each Shard
-// 0 state between them as well. The reads of the commit fix
-// only the rows that they read, so a change of another row of a SHARED table
-// does not order the commit after the change. The states differ only where a
-// version of one of the SHARED tables names starts, so earliestSharedFit
-// runs fits once on each such state, from the newest back, and on no state
-// for names nil. It stops at the first state that does not fit, and returns
-// the last state that fit. The states that it runs on are those of the
-// changes of the SHARED tables that the commit reads while the commit runs.
-// The lower bound is the one of sharedFloor.
-func (c *TxChecker) earliestSharedFit(sid ids.ShardID, lsn, seen logentry.LSN, names []string, fits func(logentry.LSN) (bool, error)) (logentry.LSN, error) {
-	floor := c.sharedFloor(sid, lsn, lsn)
-	var starts []logentry.LSN
-	for _, name := range names {
-		for _, v := range c.model.versions[name] {
-			if v.lsn > floor && v.lsn <= seen {
-				starts = append(starts, v.lsn)
-			}
-		}
-	}
-	slices.Sort(starts)
-	starts = slices.Compact(starts)
-	slices.Reverse(starts)
-	low := seen
-	for k := range starts {
-		s0 := floor
-		if k+1 < len(starts) {
-			s0 = starts[k+1]
-		}
-		if s0 == 0 || slices.ContainsFunc(names, func(name string) bool {
-			v := c.model.version(name, s0)
-			return v.table == nil || !v.table.Shared
-		}) {
-			break
-		}
-		ok, err := fits(s0)
-		if err != nil || !ok {
-			return low, err
-		}
-		low = s0
-	}
-	return low, nil
-}
 
 // committerStart returns the index in the history of the start of the send
 // that made the commit at lsn of operation i, as the first pass attributed
@@ -1330,7 +1169,7 @@ func (c *TxChecker) committerStart(lsn logentry.LSN, i int) int {
 		}
 		return first
 	}
-	if g := c.group[i]; g >= 0 && c.groups[g].recordCommits == 1 {
+	if g := c.group[i]; g >= 0 && c.groups[g].RecordCommits == 1 {
 		if e := c.executor(g); e >= 0 {
 			return c.ops[e].Invoked
 		}
@@ -1400,14 +1239,14 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 	var out ProbeOutcome
 	op := c.ops[i]
 	add := func(invariant, format string, args ...any) {
-		out.addViolation(invariant, "the committed entry at LSN %d of the transaction of operation %d %s", lsn, op.ID, fmt.Sprintf(format, args...))
+		out.AddViolation(invariant, "the committed entry at LSN %d of the transaction of operation %d %s", lsn, op.ID, fmt.Sprintf(format, args...))
 	}
 	opTn, _ := op.Request.Tenant.Get()
 	b := newBatchRun(c.model, ch, opTn)
 	if sharedLSN != 0 {
 		b.sharedTables = c.model.sharedAt(sharedLSN)
 	}
-	b.ids = &recorded{rows: c.genRows[lsn], calls: map[types.Kind]int{}}
+	b.ids = &recorded{Rows: c.genRows[lsn], Calls: map[types.Kind]int{}}
 	b.numbers, b.recorded = maps.Clone(c.numbers[lsn]), c.numbers[lsn]
 	c.outcomeHooks(b, c.leaderTime[lsn])
 	b.missingName = c.missingNameAt(b, lsn-1)
@@ -1422,8 +1261,8 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 					add("TX-3", "has its paginated statement %d, which fails on the state before the entry: %v", j, err)
 					return out, nil
 				}
-				out.pages = append(out.pages, entryPageCheck{
-					lsn: lsn, op: i, step: j, stepSpec: steps[j], ps: ps,
+				out.AddPage(entryPageCheck{
+					LSN: lsn, Op: i, Step: j, StepSpec: steps[j], PS: ps,
 				})
 				continue
 			}
@@ -1446,12 +1285,12 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 			if _, read := s.(*syntax.Query); !read {
 				what = "statement with RETURNING"
 			}
-			out.reads = append(out.reads, entryReadCheck{
-				lsn: lsn, op: i, step: j, what: what, res: res, rows: rows,
+			out.AddRead(entryReadCheck{
+				LSN: lsn, Op: i, Step: j, What: what, Res: res, Rows: rows,
 			})
 		}
 	}
-	out.addScene(SceneManagerAndReports, uint64(b.selfDeletes))
+	out.AddScene(SceneManagerAndReports, uint64(b.selfDeletes))
 	for _, w := range b.wrong {
 		add("TX-2", "%s", w)
 	}
@@ -1460,8 +1299,8 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 			add("TX-2", "%s", w)
 		}
 	}
-	c.checkAlters(lsn, b, ch, add, out.addNowOrigin)
-	c.checkEventAlters(lsn, b, ch, add, out.addNowOrigin)
+	c.checkAlters(lsn, b, ch, add, out.AddNowOrigin)
+	c.checkEventAlters(lsn, b, ch, add, out.AddNowOrigin)
 	created := b.ddl.CreatedTables()
 	createdTypes := b.ddl.CreatedTypes()
 	altered := b.ddl.Altered()
@@ -1507,7 +1346,7 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 			add("TX-2", "changes the base type of the nominal type %d from %s to %s", id, old.Base, nt.Base)
 		}
 	}
-	c.checkEntryWrites(lsn, b, ch, add, out.addScene)
+	c.checkEntryWrites(lsn, b, ch, add, out.AddScene)
 	for id, t := range ch.tables {
 		if _, isAltered := altered[id]; isAltered || slices.Contains(slices.Collect(maps.Values(ch.names)), id) {
 			continue
@@ -1773,22 +1612,7 @@ func sameDefinitionWith(s *syntax.CreateTable, alters []*syntax.AlterTable, t *c
 
 // observation is what one read saw: the rows of a query, or that a table
 // of the query does not exist.
-type observation struct {
-	// spec is the read.
-	spec readSpec
-	// tenant is the tenant ID of the read, or "" for none. A read with a
-	// tenant ID sees only the rows of the tenant of a table with a tenant
-	// column.
-	tenant string
-	// params are the parameters of its statement.
-	params []history.Value
-	exists bool
-	rows   []string
-	// step, method, and result are populated for paginated reads (step.PageSize > 0).
-	step   history.Step
-	method string
-	result history.StepResult
-}
+type observation = checkcore.Observation
 
 // observations returns what the reads of operation i saw. A replayed
 // response holds what the reads of another send of the key saw, which the
@@ -1820,16 +1644,16 @@ func (c *TxChecker) observations(i int) ([]observation, error) {
 			return nil, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
 		}
 		opTn, _ := op.Request.Tenant.Get()
-		o := observation{spec: spec, tenant: opTn, params: op.Request.Steps()[j].Params, step: op.Request.Steps()[j], method: op.Request.Method()}
+		o := observation{Spec: spec, Tenant: opTn, Params: op.Request.Steps()[j].Params, Step: op.Request.Steps()[j], Method: op.Request.Method()}
 		res := results(op)
 		switch {
 		case op.Outcome == history.OK && len(res) != len(c.statements[i]):
 			return nil, fmt.Errorf("operation %d succeeded with no result for each of its %d statements", op.ID, len(c.statements[i]))
-		case spec.fromless():
+		case spec.Fromless():
 			// A read without FROM reads no state. The values of NOW() and
 			// uuidv7() that it returns are checked by checkIDs.
 		case j < len(res):
-			o.exists, o.rows, o.result = true, sqlmodel.ResultSet(res[j].Rows), res[j]
+			o.Exists, o.Rows, o.Result = true, sqlmodel.ResultSet(res[j].Rows), res[j]
 			out = append(out, o)
 		case op.Request.Method() == history.MethodQuery && op.Outcome == history.Fail && op.Reason == reasons.ObjectNotFound.Reason():
 			out = append(out, o)
@@ -1916,15 +1740,15 @@ func (c *TxChecker) checkOrders() {
 			}
 			// observations reports a read of another form.
 			spec, err := readOf(q)
-			if err != nil || len(spec.order) == 0 {
+			if err != nil || len(spec.Order) == 0 {
 				continue
 			}
 			if op.Request.Steps()[j].PageSize > 0 {
 				// Paginated queries may omit ORDER BY columns from SELECT;
 				// their full order is verified against the reference model.
 				allPresent := true
-				for _, o := range spec.order {
-					if slices.IndexFunc(res[j].Columns, func(col history.Column) bool { return col.Name == o.name }) < 0 {
+				for _, o := range spec.Order {
+					if slices.IndexFunc(res[j].Columns, func(col history.Column) bool { return col.Name == o.Name }) < 0 {
 						allPresent = false
 						break
 					}
@@ -1933,7 +1757,7 @@ func (c *TxChecker) checkOrders() {
 					continue
 				}
 			}
-			if problem := orderProblem(res[j], spec.order); problem != "" {
+			if problem := orderProblem(res[j], spec.Order); problem != "" {
 				c.add("TX-3", "statement %d of operation %d returned its rows out of the order of its ORDER BY: %s", j, op.ID, problem)
 			}
 		}
@@ -1946,9 +1770,9 @@ func (c *TxChecker) checkOrders() {
 func orderProblem(res history.StepResult, order []SortColumn) string {
 	pos := make([]int, len(order))
 	for k, o := range order {
-		pos[k] = slices.IndexFunc(res.Columns, func(c history.Column) bool { return c.Name == o.name })
+		pos[k] = slices.IndexFunc(res.Columns, func(c history.Column) bool { return c.Name == o.Name })
 		if pos[k] < 0 {
-			return fmt.Sprintf("the result has no column %s", o.name)
+			return fmt.Sprintf("the result has no column %s", o.Name)
 		}
 	}
 	keyOf := func(row []history.Value) string {
@@ -1963,7 +1787,7 @@ func orderProblem(res history.StepResult, order []SortColumn) string {
 		c := 0
 		for k, p := range pos {
 			var err error
-			if c, err = sqlmodel.SortOrder(a[p], b[p], order[k].desc, order[k].nullsFirst); err != nil {
+			if c, err = sqlmodel.SortOrder(a[p], b[p], order[k].Desc, order[k].NullsFirst); err != nil {
 				return fmt.Sprintf("the rows %d and %d have values of ORDER BY without an order: %v", r-1, r, err)
 			}
 			if c != 0 {
@@ -2058,7 +1882,7 @@ func (c *TxChecker) matchIn(obs []observation, lower, upper logentry.LSN, accept
 // acceptState reports whether the state whose tables srcOf gives, as a read
 // with each tenant ID sees them, passes a check that the matches of the
 // observations do not make.
-type acceptState func(srcOf func(tn string) source) (bool, error)
+type acceptState = checkcore.AcceptState
 
 // matchBefore returns the last LSN before lower whose state the observations
 // are.
@@ -2082,14 +1906,14 @@ func describeObservations(obs []observation) string {
 		if k > 0 {
 			b.WriteString("; ")
 		}
-		names := strings.Join(o.spec.tables, ", ")
+		names := strings.Join(o.Spec.Tables, ", ")
 		switch {
-		case !o.exists:
+		case !o.Exists:
 			fmt.Fprintf(&b, "a missing table among %s", names)
-		case o.spec.whole != "":
-			fmt.Fprintf(&b, "%d rows of %s", len(o.rows), names)
+		case o.Spec.Whole != "":
+			fmt.Fprintf(&b, "%d rows of %s", len(o.Rows), names)
 		default:
-			fmt.Fprintf(&b, "%d rows of a query of %s", len(o.rows), names)
+			fmt.Fprintf(&b, "%d rows of a query of %s", len(o.Rows), names)
 		}
 	}
 	return b.String()
@@ -2521,11 +2345,7 @@ func isEntryKey(key []byte) bool {
 
 // RowTable returns the ID of the table of the row whose key is key.
 func RowTable(key []byte) (catalog.ObjectID, error) {
-	id, _, _, err := tablekey.DecodeTableRowPrefix(key, 0)
-	if err != nil {
-		return 0, fmt.Errorf("decode the key of a row: %w", err)
-	}
-	return catalog.ObjectID(id), nil
+	return checkcore.RowTable(key)
 }
 
 // markers returns the markers that the entry with the changes ch inserts or
@@ -2806,7 +2626,7 @@ func (m *txModel) version(name string, lsn logentry.LSN) *tableVersion {
 func (m *txModel) changes(obs []observation, lower, upper logentry.LSN) []logentry.LSN {
 	set := map[logentry.LSN]bool{lower: true}
 	for _, o := range obs {
-		for _, name := range m.linked(o.spec.tables) {
+		for _, name := range m.linked(o.Spec.Tables) {
 			for _, v := range m.versions[name] {
 				if v.lsn > lower && v.lsn <= upper {
 					set[v.lsn] = true
@@ -2865,10 +2685,10 @@ func (m *txModel) matches(obs []observation, lsn logentry.LSN, tokenBounds map[s
 func (m *txModel) matchesWithSource(obs []observation, srcOf func(tn string) source, wholeLSN logentry.LSN, tokenBounds map[string]pageBoundary) (bool, error) {
 	stepBounds := map[string]pageBoundary{}
 	for _, o := range obs {
-		if o.step.PageSize > 0 {
-			ps, err := o.spec.page(m, srcOf(o.tenant), o.tenant, o.params)
+		if o.Step.PageSize > 0 {
+			ps, err := o.Spec.Page(txModelView{m: m}, srcOf(o.Tenant), o.Tenant, o.Params)
 			if sqlmodel.MissingName(err) {
-				if o.exists {
+				if o.Exists {
 					return false, nil
 				}
 				continue
@@ -2879,20 +2699,20 @@ func (m *txModel) matchesWithSource(obs []observation, srcOf func(tn string) sou
 			if err != nil {
 				return false, err
 			}
-			if !o.exists {
+			if !o.Exists {
 				return false, nil
 			}
 			var b *pageBoundary
-			if o.step.PageToken != "" {
-				if tb, ok := stepBounds[o.step.PageToken]; ok {
+			if o.Step.PageToken != "" {
+				if tb, ok := stepBounds[o.Step.PageToken]; ok {
 					b = &tb
-				} else if tb, ok := tokenBounds[o.step.PageToken]; ok {
+				} else if tb, ok := tokenBounds[o.Step.PageToken]; ok {
 					b = &tb
 				} else {
 					return false, nil
 				}
 			}
-			mismatch, err := matchPageResult(ps, o.step, o.result, o.method, b, stepBounds)
+			mismatch, err := matchPageResult(ps, o.Step, o.Result, o.Method, b, stepBounds)
 			if err != nil {
 				return false, err
 			}
@@ -2901,19 +2721,19 @@ func (m *txModel) matchesWithSource(obs []observation, srcOf func(tn string) sou
 			}
 			continue
 		}
-		if wholeLSN != 0 && o.spec.whole != "" && o.exists {
+		if wholeLSN != 0 && o.Spec.Whole != "" && o.Exists {
 			// The rows of a read of a whole table without a tenant ID are
 			// all the rows of the table.
-			if v := m.version(o.spec.whole, wholeLSN); v.table != nil && (o.tenant == "" || !v.table.HasTenant()) {
-				if !slices.Equal(v.allRows(), o.rows) {
+			if v := m.version(o.Spec.Whole, wholeLSN); v.table != nil && (o.Tenant == "" || !v.table.HasTenant()) {
+				if !slices.Equal(v.allRows(), o.Rows) {
 					return false, nil
 				}
 				continue
 			}
 		}
-		res, err := o.spec.run(m, srcOf(o.tenant), o.tenant, o.params)
+		res, err := runRead(o.Spec, m, srcOf(o.Tenant), o.Tenant, o.Params)
 		if sqlmodel.MissingName(err) {
-			if o.exists {
+			if o.Exists {
 				return false, nil
 			}
 			continue
@@ -2924,7 +2744,7 @@ func (m *txModel) matchesWithSource(obs []observation, srcOf func(tn string) sou
 		if err != nil {
 			return false, err
 		}
-		if !o.exists || !res.Gives(o.rows) {
+		if !o.Exists || !res.Gives(o.Rows) {
 			return false, nil
 		}
 	}
@@ -3059,7 +2879,7 @@ func (c *TxChecker) matchCrossTenantIn(i int, obs []observation, done []int) (bo
 	allShards := shardIDs()
 	touchedTables := make(map[string]bool)
 	for _, o := range obs {
-		for _, name := range c.model.linked(o.spec.tables) {
+		for _, name := range c.model.linked(o.Spec.Tables) {
 			touchedTables[name] = true
 		}
 	}
@@ -3310,9 +3130,9 @@ func (c *TxChecker) matchCrossTenantIn(i int, obs []observation, done []int) (bo
 func (m *txModel) matchesComposite(obs []observation, snapByShard map[ids.ShardID]logentry.LSN, sm shardmap.Map) (bool, error) {
 	src := m.compositeSource(snapByShard, sm)
 	for _, o := range obs {
-		res, err := o.spec.run(m, src, "", o.params)
+		res, err := runRead(o.Spec, m, src, "", o.Params)
 		if sqlmodel.MissingName(err) {
-			if o.exists {
+			if o.Exists {
 				return false, nil
 			}
 			continue
@@ -3323,7 +3143,7 @@ func (m *txModel) matchesComposite(obs []observation, snapByShard map[ids.ShardI
 		if err != nil {
 			return false, err
 		}
-		if !o.exists || !res.Gives(o.rows) {
+		if !o.Exists || !res.Gives(o.Rows) {
 			return false, nil
 		}
 	}
@@ -3617,7 +3437,7 @@ func (c *TxChecker) dryRunAt(i int, tables []string, lsn logentry.LSN) (string, 
 		if j >= len(got) {
 			return fmt.Sprintf("it has no result of its statement %d", j), nil
 		}
-		if why := entryReadDiff(op.Request.Method(), entryReadCheck{step: j, what: "statement", res: res, rows: rows}, got[j]); why != "" {
+		if why := entryReadDiff(op.Request.Method(), entryReadCheck{Step: j, What: "statement", Res: res, Rows: rows}, got[j]); why != "" {
 			return fmt.Sprintf("its statement %d, %s", j, why), nil
 		}
 	}

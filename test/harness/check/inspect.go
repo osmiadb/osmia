@@ -5,6 +5,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/test/harness/check/tablecheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
 
@@ -46,14 +47,14 @@ func (c *TxChecker) MetaLSNs() []logentry.LSN { return slices.Clone(c.metaLSNs) 
 // Shard of the tenant that the reads of operation i matched.
 func (c *TxChecker) MatchedSharedSnap(i int) (shard0, tenant logentry.LSN, ok bool) {
 	s, ok := c.matchedSharedSnap[i]
-	return s.shard0, s.tenant, ok
+	return s.Shard0, s.Tenant, ok
 }
 
 // SerialNumbers returns the statements that the serial run sends for
 // operation i, whose commit is at lsn, with the numbers of the
-// AUTO_INCREMENT columns of the commit (serialNumbers).
+// AUTO_INCREMENT columns of the commit.
 func (c *TxChecker) SerialNumbers(i int, lsn logentry.LSN) []history.Step {
-	return c.serialNumbers(i, lsn, *c.ops[i].Request, c.numbers[lsn])
+	return tablecheck.SerialNumbers(c.modelView(), c.statements[i], c.entryReads, lsn, *c.ops[i].Request, c.numbers[lsn])
 }
 
 // CommitView is what the checks decode of a commit: the markers of its

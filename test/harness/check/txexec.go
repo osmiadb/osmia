@@ -15,6 +15,8 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/tablecheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
@@ -155,11 +157,7 @@ type transientKey struct {
 	tenant string
 }
 
-type bitmapDeltaEdit struct {
-	set       []uint16
-	clear     []uint16
-	transient bool
-}
+type bitmapDeltaEdit = tablecheck.BitmapDeltaEdit
 
 func (b *batchRun) editBitmap(key string, off uint16, set, transient bool) {
 	e := b.bitmapDeltas[key]
@@ -168,7 +166,7 @@ func (b *batchRun) editBitmap(key string, off uint16, set, transient bool) {
 		b.bitmapDeltas[key] = e
 	}
 	if transient {
-		e.transient = true
+		e.Transient = true
 	}
 	insertU16 := func(s []uint16, v uint16) []uint16 {
 		i, found := slices.BinarySearch(s, v)
@@ -185,11 +183,11 @@ func (b *batchRun) editBitmap(key string, off uint16, set, transient bool) {
 		return slices.Delete(s, i, i+1)
 	}
 	if set {
-		e.clear = removeU16(e.clear, off)
-		e.set = insertU16(e.set, off)
+		e.Clear = removeU16(e.Clear, off)
+		e.Set = insertU16(e.Set, off)
 	} else {
-		e.set = removeU16(e.set, off)
-		e.clear = insertU16(e.clear, off)
+		e.Set = removeU16(e.Set, off)
+		e.Clear = insertU16(e.Clear, off)
 	}
 }
 
@@ -247,7 +245,7 @@ func (b *batchRun) Def(id catalog.ObjectID) (*catalog.Table, bool) {
 // none when tn is "".
 func (b *batchRun) Rows(id catalog.ObjectID, tn string) ([]sqlmodel.Row, error) {
 	if r := b.sharedTables[id]; r != nil {
-		return r.keyed(tn)
+		return r.Keyed(tn)
 	}
 	t, ok := b.Def(id)
 	if !ok {
@@ -270,7 +268,7 @@ func (b *batchRun) Rows(id catalog.ObjectID, tn string) ([]sqlmodel.Row, error) 
 // state of the batch, before the writes of tx.
 func (b *batchRun) Row(id catalog.ObjectID, ref string) ([]history.Value, bool, error) {
 	if r := b.sharedTables[id]; r != nil {
-		rows, err := r.keyed("")
+		rows, err := r.Keyed("")
 		if err != nil {
 			return nil, false, err
 		}
@@ -491,14 +489,8 @@ func (b *batchRun) purgeSpans(tn string) ([]keyspace.Span, error) {
 	return spans, nil
 }
 
-// batchPurgedTenant returns the tenant ID that PURGE TENANT purges in a batch
-// with the tenant ID batch: the tenant of the batch. It fails for a batch
-// with no tenant, which cannot send PURGE TENANT.
 func batchPurgedTenant(batch string) (string, error) {
-	if batch == "" {
-		return "", errors.New("PURGE TENANT is in a batch without a tenant ID")
-	}
-	return batch, nil
+	return checkcore.BatchPurgedTenant(batch)
 }
 
 // run runs the statement s with the parameters params. It returns the

@@ -34,7 +34,7 @@ func TestCommitterStartTakesTheSendThatTheFirstPassGaveTheCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	for k := range c.groups {
-		c.groups[k].recordCommits = 3
+		c.groups[k].RecordCommits = 3
 	}
 	if got := c.committerStart(7, 0); got != 0 {
 		t.Fatalf("committerStart before the attribution = %d, want the earliest send 0", got)

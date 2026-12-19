@@ -1250,8 +1250,8 @@ func checkSuiteImports(p Package, allowed func(string) bool, policy string) []st
 
 // checkModuleImports returns a finding for each import of p of a package of
 // the module, outside internal/, that allowed does not take. allowed takes
-// the path of the package in the module.
-func checkModuleImports(p Package, allowed func(string) bool, policy string) []string {
+// the paths of the importing package and the imported package in the module.
+func checkModuleImports(p Package, allowed func(from, to string) bool, policy string) []string {
 	var findings []string
 	pkgName := strings.TrimPrefix(p.ImportPath, module+"/")
 	seen := map[string]bool{}
@@ -1262,7 +1262,7 @@ func checkModuleImports(p Package, allowed func(string) bool, policy string) []s
 				continue
 			}
 			seen[to] = true
-			if !allowed(to) {
+			if !allowed(pkgName, to) {
 				findings = append(findings, fmt.Sprintf("%s imports %s; %s", pkgName, to, policy))
 			}
 		}
@@ -1282,7 +1282,7 @@ const (
 	rangegenModulePolicy    = "the code of test/rangegen may import of the module only test/harness/history and test/harness/sqlmodel"
 	boundaryPolicy          = "test/boundary may import only internal/journal/..., internal/format/logentry, internal/environment/..., and internal/testkit/..."
 	checkPolicy             = "test/harness/check may import only the packages of internal/ that tools/archcheck lists for it, and no binder, planner, executor, Adjudicator, node, or server"
-	checkModulePolicy       = "test/harness/check may import of the module only test/harness/history, test/harness/sqlmodel, and test/harness/workload"
+	checkModulePolicy       = "test/harness/check/... may import of the module only test/harness/history, test/harness/sqlmodel, and test/harness/workload; test/harness/check may also import test/harness/check/checkcore and the registered oracle packages, each registered oracle may also import test/harness/check/checkcore, and test/harness/check/checkcore may import no other package under test/harness/check"
 	workloadPolicy          = "test/harness/workload may import only internal/opt, internal/fencetoken, internal/format/..., internal/gen/..., internal/queryprocessor/catalog, internal/queryprocessor/access, internal/queryprocessor/sql/syntax, internal/queryprocessor/types/..., and internal/testkit/... (except internal/testkit/backgroundtest)"
 	workloadModulePolicy    = "test/harness/workload may import of the module only test/harness/history and test/harness/sqlmodel"
 	historyPolicy           = "test/harness/history may import only internal/format/..., internal/gen/..., internal/opt, and internal/testkit/leakcheck"
@@ -1301,7 +1301,7 @@ func historyAllowedInternal(to string) bool {
 
 // historyAllowedModule reports whether test/harness/history may import the
 // package <to> of the module outside internal/: none.
-func historyAllowedModule(string) bool { return false }
+func historyAllowedModule(string, string) bool { return false }
 
 // sqlmodelAllowedInternal reports whether test/harness/sqlmodel may import
 // internal/<to>. The model computes what a statement gives from the rules
@@ -1314,7 +1314,7 @@ func sqlmodelAllowedInternal(to string) bool {
 
 // sqlmodelAllowedModule reports whether test/harness/sqlmodel may import the
 // package <to> of the module: test/harness/history.
-func sqlmodelAllowedModule(to string) bool {
+func sqlmodelAllowedModule(_, to string) bool {
 	return under(to, []string{"test/harness/history"})
 }
 
@@ -1336,7 +1336,7 @@ func workloadAllowedInternal(to string) bool {
 // workloadAllowedModule reports whether test/harness/workload may import the
 // package <to> of the module: test/harness/history and test/harness/sqlmodel,
 // and never test/harness or test/harness/check.
-func workloadAllowedModule(to string) bool {
+func workloadAllowedModule(_, to string) bool {
 	return under(to, []string{"test/harness/history", "test/harness/sqlmodel"})
 }
 
@@ -1392,11 +1392,40 @@ var checkInternal = []string{
 // internal/<to>: a package of checkInternal.
 func checkAllowedInternal(to string) bool { return slices.Contains(checkInternal, to) }
 
-// checkAllowedModule reports whether test/harness/check may import the
-// package <to> of the module: the history, the model of SQL, and the
-// workload definitions, and not the harness that runs a server.
-func checkAllowedModule(to string) bool {
-	return under(to, []string{"test/harness/history", "test/harness/sqlmodel", "test/harness/workload"})
+const (
+	checkRootPkg = "test/harness/check"
+	checkCorePkg = "test/harness/check/checkcore"
+)
+
+// checkOracles lists the oracle sub-packages that test/harness/check may
+// import. Each package in this list may import checkcore and no sibling oracle
+// or root check package.
+var checkOracles = []string{
+	"test/harness/check/idempotency",
+	"test/harness/check/sharedcheck",
+	"test/harness/check/tablecheck",
+}
+
+// checkAllowedModule reports whether the package <from> under
+// test/harness/check may import the package <to> of the module: every package
+// under test/harness/check may import the history, the model of SQL, and the
+// workload definitions; test/harness/check may import checkcore and the
+// registered oracle packages; each registered oracle may import checkcore; and
+// checkcore imports no package under test/harness/check.
+func checkAllowedModule(from, to string) bool {
+	if under(to, []string{"test/harness/history", "test/harness/sqlmodel", "test/harness/workload"}) {
+		return true
+	}
+	switch {
+	case from == checkRootPkg:
+		return to == checkCorePkg || slices.Contains(checkOracles, to)
+	case from == checkCorePkg:
+		return false
+	case slices.Contains(checkOracles, from):
+		return to == checkCorePkg
+	default:
+		return false
+	}
 }
 
 // genImports are the packages of internal/ outside internal/gen that a
@@ -1448,7 +1477,7 @@ func conformanceAllowedInternal(to string) bool {
 // conformanceAllowedModule reports whether test/conformance may import the
 // package <to> of the module: the generator test/querygen, and not the
 // harness or test/rangegen.
-func conformanceAllowedModule(to string) bool {
+func conformanceAllowedModule(_, to string) bool {
 	return under(to, []string{"test/querygen"})
 }
 
@@ -1472,7 +1501,7 @@ func generatorAllowedInternal(to string) bool { return slices.Contains(generator
 // generatorAllowedModule reports whether the code of test/querygen may import
 // the package <to> of the module outside internal/: none, so that no import
 // of test/conformance reaches the harness that runs a server.
-func generatorAllowedModule(string) bool { return false }
+func generatorAllowedModule(string, string) bool { return false }
 
 // rangegenAllowedInternal reports whether the code of test/rangegen may
 // import internal/<to>: generatorInternal plus the passive SQL definitions
@@ -1487,7 +1516,7 @@ func rangegenAllowedInternal(to string) bool {
 // rangegenAllowedModule reports whether the code of test/rangegen may import
 // the package <to> of the module outside internal/: test/harness/history and
 // test/harness/sqlmodel.
-func rangegenAllowedModule(to string) bool {
+func rangegenAllowedModule(_, to string) bool {
 	return under(to, []string{"test/harness/history", "test/harness/sqlmodel"})
 }
 

@@ -226,7 +226,7 @@ func TestReorderedReadSlotsDoesNotBreakOnOtherShardCommit(t *testing.T) {
 		commitOp:        map[logentry.LSN]int{lsnM: 0, lsnDs2: 2, lsnDs1: 3, lsnG1: 4},
 		committed:       map[int][]logentry.LSN{0: {lsnM}, 1: {lsnM}, 2: {lsnDs2}, 3: {lsnDs1}, 4: {lsnG1}},
 		group:           []int{0, 0, -1, -1, -1, -1},
-		groups:          []keyGroup{{ops: []int{0, 1}}},
+		groups:          []keyGroup{{Ops: []int{0, 1}}},
 		marker:          []int64{1, 1, 2, 3, 4, 0},
 		statements:      [][]syntax.Statement{nil, nil, nil, nil, nil, {parseStmt("SELECT k FROM tn_sh_out")}},
 		model:           m,
@@ -334,15 +334,15 @@ func TestReorderSharedCommitsEnforcesShardCausalFloorCycle(t *testing.T) {
 			lsnDs2: ids.ShardID(s2), lsnM1: ids.ShardID(string(shardmap.MetaID)), lsnD0: s1, lsnD1: s1,
 		},
 		metaChanged: map[logentry.LSN]*objectScope{
-			lsnM0: {tables: map[string]bool{"sh_cfg": true, "tn1": true, "tn2": true}},
-			lsnM1: {tables: map[string]bool{"tn1": true, "tn2": true}},
+			lsnM0: {Tables: map[string]bool{"sh_cfg": true, "tn1": true, "tn2": true}},
+			lsnM1: {Tables: map[string]bool{"tn1": true, "tn2": true}},
 		},
 		commitScope: map[logentry.LSN]*objectScope{
-			lsnG0:  {tables: map[string]bool{"sh_cfg": true}},
-			lsnG1:  {tables: map[string]bool{"sh_cfg": true}},
-			lsnDs2: {tables: map[string]bool{"tn2": true}},
-			lsnD0:  {tables: map[string]bool{"tn1": true}},
-			lsnD1:  {tables: map[string]bool{"sh_cfg": true, "tn1": true}},
+			lsnG0:  {Tables: map[string]bool{"sh_cfg": true}},
+			lsnG1:  {Tables: map[string]bool{"sh_cfg": true}},
+			lsnDs2: {Tables: map[string]bool{"tn2": true}},
+			lsnD0:  {Tables: map[string]bool{"tn1": true}},
+			lsnD1:  {Tables: map[string]bool{"sh_cfg": true, "tn1": true}},
 		},
 		shardCausalFloor: map[logentry.LSN]logentry.LSN{lsnDs2: lsnG1},
 		sharedLinearize:  map[logentry.LSN]logentry.LSN{lsnD1: lsnG0},
@@ -390,8 +390,8 @@ func TestScopeExtractionFailClosed(t *testing.T) {
 	}
 
 	sc0 := c.extractOpScope(0)
-	if sc0.all || !sc0.tables["tn_sh_out"] || !sc0.tables["sh_cfg"] || !sc0.tables["extra_t"] {
-		t.Fatalf("ON CONFLICT scope = %+v, want tables {tn_sh_out, sh_cfg, extra_t} and all=false", sc0)
+	if sc0.All || !sc0.Tables["tn_sh_out"] || !sc0.Tables["sh_cfg"] || !sc0.Tables["extra_t"] {
+		t.Fatalf("ON CONFLICT scope = %+v, want Tables {tn_sh_out, sh_cfg, extra_t} and All=false", sc0)
 	}
 	for _, tc := range []struct {
 		name string
@@ -401,15 +401,15 @@ func TestScopeExtractionFailClosed(t *testing.T) {
 		{"schema_qualified", 2},
 		{"from_dead_letters", 3},
 	} {
-		if sc := c.extractOpScope(tc.idx); !sc.all {
-			t.Errorf("%s: expected fail-closed all=true, got %+v", tc.name, sc)
+		if sc := c.extractOpScope(tc.idx); !sc.All {
+			t.Errorf("%s: expected fail-closed All=true, got %+v", tc.name, sc)
 		}
 	}
-	if sc := c.extractOpScope(4); sc.all || !sc.hasConsumer {
-		t.Errorf("DELETE FROM dead_letters scope = %+v, want hasConsumer=true and all=false", sc)
+	if sc := c.extractOpScope(4); sc.All || !sc.HasConsumer {
+		t.Errorf("DELETE FROM dead_letters scope = %+v, want HasConsumer=true and All=false", sc)
 	}
-	if sc := c.extractOpScope(5); sc.all || !sc.hasConsumer {
-		t.Errorf("Settlements scope = %+v, want hasConsumer=true and all=false", sc)
+	if sc := c.extractOpScope(5); sc.All || !sc.HasConsumer {
+		t.Errorf("Settlements scope = %+v, want HasConsumer=true and All=false", sc)
 	}
 
 	// Unhandled catalog keys in Meta ch.other, ch.ranges, or ch.deletes must
@@ -432,8 +432,8 @@ func TestScopeExtractionFailClosed(t *testing.T) {
 		{"catalog_delete_range", &entryChanges{names: map[string]catalog.ObjectID{"alta": 1}, ranges: []logentry.TableDeleteRange{{Lower: catOtherKey, Upper: append(bytes.Clone(catOtherKey), 0xff)}}}},
 		{"delete_other_catalog_key", &entryChanges{names: map[string]catalog.ObjectID{"alta": 1}, deletes: [][]byte{catOtherKey}}},
 	} {
-		if ms := c.extractMetaScope(tc.ch); !ms.all {
-			t.Errorf("extractMetaScope(%s) = %+v, want fail-closed all=true", tc.name, ms)
+		if ms := c.extractMetaScope(tc.ch); !ms.All {
+			t.Errorf("extractMetaScope(%s) = %+v, want fail-closed All=true", tc.name, ms)
 		}
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
@@ -75,15 +76,8 @@ func CheckState(m history.Model) []history.Violation {
 	return append(vs, RuleViolations(m)...)
 }
 
-// decodeRowIDCounterTableID extracts the table ID from a row_id_counter key,
-// of a table with a tenant column or without one. The key of a tenant does
-// not hold its tenant type, which the table gives.
 func decodeRowIDCounterTableID(key []byte) (catalog.ObjectID, error) {
-	kind, id, ok := keyspace.GroupID(key)
-	if !ok || kind != keys.RowIdCounter {
-		return 0, fmt.Errorf("the key %x is no row_id_counter key", key)
-	}
-	return catalog.ObjectID(id), nil
+	return checkcore.DecodeRowIDCounterTableID(key)
 }
 
 // RuleViolations returns the violations of TX-5 of the rules of the tables
@@ -944,14 +938,7 @@ func keyText(t *catalog.Table, key []byte) (string, error) {
 // allows NULL, so that a row with NULL in a column that does not allow NULL
 // decodes. An Array and a Map cannot allow NULL.
 func Nullable(t *catalog.Table) *catalog.Table {
-	c := *t
-	c.Columns = slices.Clone(t.Columns)
-	for i := range c.Columns {
-		if n, err := types.NullableOf(c.Columns[i].Type); err == nil {
-			c.Columns[i].Type = n
-		}
-	}
-	return &c
+	return checkcore.Nullable(t)
 }
 
 // entryRowViolations returns the violations of TX-5 of the rows that the

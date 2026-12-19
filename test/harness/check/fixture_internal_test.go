@@ -254,14 +254,14 @@ func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
 				lsnM2: ids.ShardID(string(shardmap.MetaID)), lsnD0: s1, lsnD1: s1,
 			},
 			metaChanged: map[logentry.LSN]*objectScope{
-				lsnM1: {tables: map[string]bool{"sh_cfg": true, "tn_sh_out": true, "alta": true}},
-				lsnM2: {tables: map[string]bool{"alta": true}},
+				lsnM1: {Tables: map[string]bool{"sh_cfg": true, "tn_sh_out": true, "alta": true}},
+				lsnM2: {Tables: map[string]bool{"alta": true}},
 			},
 			commitScope: map[logentry.LSN]*objectScope{
-				lsnG0: {tables: map[string]bool{"sh_cfg": true}},
-				lsnG1: {tables: map[string]bool{"sh_cfg": true, "alta": true}},
-				lsnD0: {tables: map[string]bool{"tn_sh_out": true}},
-				lsnD1: {tables: map[string]bool{"sh_cfg": true, "tn_sh_out": true}},
+				lsnG0: {Tables: map[string]bool{"sh_cfg": true}},
+				lsnG1: {Tables: map[string]bool{"sh_cfg": true, "alta": true}},
+				lsnD0: {Tables: map[string]bool{"tn_sh_out": true}},
+				lsnD1: {Tables: map[string]bool{"sh_cfg": true, "tn_sh_out": true}},
 			},
 			sharedLinearize: map[logentry.LSN]logentry.LSN{lsnD1: lsnG0},
 			sharedSeen:      map[logentry.LSN]logentry.LSN{lsnD1: lsnG0},
@@ -272,7 +272,7 @@ func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
 			t.Fatalf("reorderSharedCommits accepted cycle G1 -> M2 -> D0 -> D1 -> G1")
 		}
 		// Removing alta from G1's scope breaks the G1 -> M2 edge so M2 -> D0 -> D1 -> G1 is valid.
-		c.commitScope[lsnG1] = &objectScope{tables: map[string]bool{"sh_cfg": true}}
+		c.commitScope[lsnG1] = &objectScope{Tables: map[string]bool{"sh_cfg": true}}
 		order, ok := c.reorderSharedCommits(c.lsns)
 		if !ok {
 			t.Fatalf("reorderSharedCommits rejected valid acyclic order after removing alta from G1")
@@ -521,11 +521,11 @@ func TestSharedLinearizeNominalTypeScope(t *testing.T) {
 	g0LSN := cClean.committed[1][0]
 	createTypeLSN := cClean.committed[3][0]
 	dropTypeLSN := cClean.committed[4][0]
-	if !cClean.metaChanged[createTypeLSN].types["nom_v"] {
-		t.Fatalf("CREATE TYPE metaChanged[%d].types = %v, want nom_v", createTypeLSN, cClean.metaChanged[createTypeLSN].types)
+	if !cClean.metaChanged[createTypeLSN].Types["nom_v"] {
+		t.Fatalf("CREATE TYPE metaChanged[%d].Types = %v, want nom_v", createTypeLSN, cClean.metaChanged[createTypeLSN].Types)
 	}
-	if !cClean.metaChanged[dropTypeLSN].types["nom_v"] {
-		t.Fatalf("DROP TYPE metaChanged[%d].types = %v, want nom_v", dropTypeLSN, cClean.metaChanged[dropTypeLSN].types)
+	if !cClean.metaChanged[dropTypeLSN].Types["nom_v"] {
+		t.Fatalf("DROP TYPE metaChanged[%d].Types = %v, want nom_v", dropTypeLSN, cClean.metaChanged[dropTypeLSN].Types)
 	}
 
 	// Verify CAST and nested unnest column annotations record nom_v in
@@ -556,8 +556,8 @@ func TestSharedLinearizeNominalTypeScope(t *testing.T) {
 				commitScope:  map[logentry.LSN]*objectScope{},
 			}
 			sc := probe.extractOpScope(0)
-			if sc.all || !sc.types["nom_v"] {
-				t.Fatalf("extractOpScope(%s) = %+v, want types[nom_v]=true and all=false", tc.name, sc)
+			if sc.All || !sc.Types["nom_v"] {
+				t.Fatalf("extractOpScope(%s) = %+v, want Types[nom_v]=true and All=false", tc.name, sc)
 			}
 			probe.commitScope[d1LSN] = sc
 			cands := probe.sharedCommitCandidates(s1, d1LSN)
@@ -567,7 +567,7 @@ func TestSharedLinearizeNominalTypeScope(t *testing.T) {
 				}
 			}
 			// Without nom_v in the commit scope, G0 (< createTypeLSN) is allowed.
-			probe.commitScope[d1LSN] = &objectScope{tables: map[string]bool{"sh_cfg": true}}
+			probe.commitScope[d1LSN] = &objectScope{Tables: map[string]bool{"sh_cfg": true}}
 			if !slices.Contains(probe.sharedCommitCandidates(s1, d1LSN), g0LSN) {
 				t.Fatalf("expected G0=%d in candidates when commit does not reference nom_v", g0LSN)
 			}
@@ -609,12 +609,12 @@ func TestSharedLinearizeNominalTypeScope(t *testing.T) {
 				metaLSNs:   []logentry.LSN{lsnM1, lsnCreate, lsnDrop},
 				shardOf:    map[logentry.LSN]ids.ShardID{lsnM1: ids.ShardID(string(shardmap.MetaID)), lsnCreate: ids.ShardID(string(shardmap.MetaID)), lsnDrop: ids.ShardID(string(shardmap.MetaID))},
 				metaChanged: map[logentry.LSN]*objectScope{
-					lsnM1:     {tables: map[string]bool{"sh_cfg": true}},
-					lsnCreate: {types: map[string]bool{"nom_v": true}},
-					lsnDrop:   {types: map[string]bool{"nom_v": true}},
+					lsnM1:     {Tables: map[string]bool{"sh_cfg": true}},
+					lsnCreate: {Types: map[string]bool{"nom_v": true}},
+					lsnDrop:   {Types: map[string]bool{"nom_v": true}},
 				},
 			}
-			slots := rc.reorderedReadSlots(3, []observation{{spec: readSpec{tables: []string{"sh_cfg"}}}}, rc.lsns, []int{0, 1, 2})
+			slots := rc.reorderedReadSlots(3, []observation{{Spec: readSpec{Tables: []string{"sh_cfg"}}}}, rc.lsns, []int{0, 1, 2})
 			// Must require slot >= 2 (after lsnCreate, which ended at 6 <= 10) and
 			// cap before lsnDrop (started at 20 > 12), yielding only slot 2.
 			if !slices.Equal(slots, []int{2}) {
@@ -720,9 +720,9 @@ func TestMatchCrossTenantInFindsWideWindowPivotMatch(t *testing.T) {
 	if !ok {
 		t.Fatalf("statement type = %T, want *syntax.Query", c.statements[1][0])
 	}
-	spec := readSpec{q: q, tables: []string{"tn0"}}
+	spec := readSpec{Q: q, Tables: []string{"tn0"}}
 	done := []int{0}
-	matched, err := c.matchCrossTenantIn(1, []observation{{spec: spec, exists: true, rows: history.RowSet(wantRows)}}, done)
+	matched, err := c.matchCrossTenantIn(1, []observation{{Spec: spec, Exists: true, Rows: history.RowSet(wantRows)}}, done)
 	if err != nil {
 		t.Fatalf("matchCrossTenantIn: %v", err)
 	}
@@ -732,7 +732,7 @@ func TestMatchCrossTenantInFindsWideWindowPivotMatch(t *testing.T) {
 
 	// A bogus row that never existed on any shard must still return false.
 	bogusRows := append(slices.Clone(wantRows), []history.Value{history.StringValue(byShard[shards[0]]), history.Int64Value(99999), history.StringValue("bogus"), history.BoolValue(false), history.Int64Value(1)})
-	bogusMatched, err := c.matchCrossTenantIn(1, []observation{{spec: spec, exists: true, rows: history.RowSet(bogusRows)}}, done)
+	bogusMatched, err := c.matchCrossTenantIn(1, []observation{{Spec: spec, Exists: true, Rows: history.RowSet(bogusRows)}}, done)
 	if err != nil {
 		t.Fatalf("matchCrossTenantIn bogus: %v", err)
 	}

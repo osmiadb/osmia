@@ -188,10 +188,8 @@ func scanBitmapPageWithProbes(tx Reader, acct *account.Statement, t Table, opts 
 // phaseWalk is the walk of one phase of the 0x00 entries of <col>, with the
 // page-scoped bounds of the span that it records.
 type phaseWalk struct {
-	phase          bitmapPagePhase
-	occUpper       []byte // forward stop bound (exclusive)
-	occLower       []byte // reverse stop bound (inclusive)
-	lastTouchedKey []byte
+	phase bitmapPagePhase
+	cs    ClippedScan
 	// lastEnc is the encoded value of <col> of the last entry that the walk
 	// read.
 	lastEnc []byte
@@ -218,7 +216,7 @@ func (s *orderScan) forward() error {
 // walkPhase walks the entries of one phase, and records the span that it
 // read. stopped is true when the scan stopped in the phase.
 func (s *orderScan) walkPhase(phase bitmapPagePhase) (stopped bool, err error) {
-	w := &phaseWalk{phase: phase}
+	w := &phaseWalk{phase: phase, cs: NewClippedScan(s.tx, s.opts.OrderSource, phase.span, phase.reverse)}
 	var cur *orderGroup
 	release := func() {
 		if cur != nil {
@@ -261,14 +259,10 @@ func (s *orderScan) walkPhase(phase bitmapPagePhase) (stopped bool, err error) {
 		cur.bytes += int64(len(key) + len(val))
 		return nil
 	}
-	if phase.reverse {
-		err = s.tx.LookupRangeReverse(phase.span.Start, phase.span.End, visit)
-	} else {
-		err = s.tx.LookupRange(phase.span.Start, phase.span.End, visit)
-	}
+	stopped, err = w.cs.Walk(visit)
 	switch {
-	case errors.Is(err, errPageStop), errors.Is(err, errPivot):
-		stopped = true
+	case errors.Is(err, errPivot):
+		stopped, err = true, nil
 	case err != nil:
 		return false, err
 	}
@@ -303,53 +297,7 @@ func (s *orderScan) walkPhase(phase bitmapPagePhase) (stopped bool, err error) {
 // whole span, or, when the walk stopped, the part of it up to the last value
 // that the walk used.
 func (s *orderScan) recordPhase(w *phaseWalk, stopped bool) error {
-	if !stopped {
-		return s.tx.RecordReadRange(s.opts.OrderSource, w.phase.span.Start, w.phase.span.End)
-	}
-	if lower, upper, ok := w.stoppedSpan(); ok {
-		return s.tx.RecordReadRange(s.opts.OrderSource, lower, upper)
-	}
-	return nil
-}
-
-// stoppedSpan returns the part of the span of the phase of w that a walk
-// that stopped records: the part up to the last value that the walk used.
-// ok is false when the walk records no part.
-func (w *phaseWalk) stoppedSpan() (lower, upper []byte, ok bool) {
-	phase := w.phase
-	if !phase.reverse {
-		end := w.occUpper
-		if w.lastTouchedKey != nil {
-			after := keyAfter(w.lastTouchedKey)
-			if end == nil || bytes.Compare(after, end) > 0 {
-				end = after
-			}
-		}
-		if end == nil {
-			return nil, nil, false
-		}
-		if phase.span.End != nil && bytes.Compare(end, phase.span.End) > 0 {
-			end = phase.span.End
-		}
-		if bytes.Compare(phase.span.Start, end) < 0 {
-			return phase.span.Start, end, true
-		}
-		return nil, nil, false
-	}
-	start := w.occLower
-	if w.lastTouchedKey != nil && (start == nil || bytes.Compare(w.lastTouchedKey, start) < 0) {
-		start = w.lastTouchedKey
-	}
-	if start == nil {
-		return nil, nil, false
-	}
-	if bytes.Compare(start, phase.span.Start) < 0 {
-		start = phase.span.Start
-	}
-	if bytes.Compare(start, phase.span.End) < 0 {
-		return start, phase.span.End, true
-	}
-	return nil, nil, false
+	return w.cs.Record(stopped)
 }
 
 // mark extends the span of the phase of w that the walk records to the value
@@ -359,13 +307,7 @@ func (w *phaseWalk) mark(s *orderScan, encVal []byte) error {
 	if err != nil {
 		return err
 	}
-	if !w.phase.reverse {
-		if w.occUpper == nil || bytes.Compare(gSpan.End, w.occUpper) > 0 {
-			w.occUpper = gSpan.End
-		}
-	} else if w.occLower == nil || bytes.Compare(gSpan.Start, w.occLower) < 0 {
-		w.occLower = gSpan.Start
-	}
+	w.cs.Widen(gSpan)
 	return nil
 }
 
@@ -397,7 +339,7 @@ func (s *orderScan) lookaheadChunk(w *phaseWalk, key, val []byte, encVal []byte,
 		return err
 	}
 	s.res.HasMore = true
-	w.lastTouchedKey = bytes.Clone(key)
+	w.cs.Touch(key)
 	return errPageStop
 }
 

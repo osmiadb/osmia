@@ -271,23 +271,9 @@ func (ev *bitmapEvaluator) recordComplementaryNonNullSpans(spec bitmapIndexSpec,
 	if err != nil {
 		return err
 	}
-	cur := nonNull.Start
-	for _, cs := range covered {
-		if bytes.Compare(cur, cs.Start) < 0 {
-			if err := ev.tx.RecordReadRange(src, cur, cs.Start); err != nil {
-				return err
-			}
-		}
-		if bytes.Compare(cs.End, cur) > 0 {
-			cur = cs.End
-		}
-	}
-	if bytes.Compare(cur, nonNull.End) < 0 {
-		if err := ev.tx.RecordReadRange(src, cur, nonNull.End); err != nil {
-			return err
-		}
-	}
-	return nil
+	return WalkComplementarySpans(nonNull, covered, func(gap keyspace.Span) error {
+		return ev.tx.RecordReadRange(src, gap.Start, gap.End)
+	})
 }
 
 // nonNullRows returns (LiveRows \ NullRows) as a fresh trackedBitmap in scope.
@@ -1408,23 +1394,9 @@ func (ev *bitmapEvaluator) recordComplementaryTableRowSpans(src catalog.ReadSour
 	if err != nil {
 		return err
 	}
-	cur := full.Start
-	for _, cs := range covered {
-		if bytes.Compare(cur, cs.Start) < 0 {
-			if err := ev.tx.RecordReadRange(src, cur, cs.Start); err != nil {
-				return err
-			}
-		}
-		if bytes.Compare(cs.End, cur) > 0 {
-			cur = cs.End
-		}
-	}
-	if bytes.Compare(cur, full.End) < 0 {
-		if err := ev.tx.RecordReadRange(src, cur, full.End); err != nil {
-			return err
-		}
-	}
-	return nil
+	return WalkComplementarySpans(full, covered, func(gap keyspace.Span) error {
+		return ev.tx.RecordReadRange(src, gap.Start, gap.End)
+	})
 }
 
 // evalBitmapPairOnTable evaluates expr on target table t returning (trueBM, falseBM)

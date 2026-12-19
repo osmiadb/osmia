@@ -209,14 +209,12 @@ func scanEventPage(tx EventReader, src catalog.ReadSource, lower, upper []byte, 
 		limit   = opts.limit()
 		mode    = PageContinue
 		scanned int
-		stopped bool
-		touched []byte
 	)
-	visit := func(key, value []byte) error {
+	cs := NewClippedScan(tx, src, keyspace.Span{Start: lower, End: upper}, opts.Reverse)
+	_, err := cs.Run(func(key, value []byte) error {
 		if mode == PageLookahead {
 			res.HasMore = true
-			touched = bytes.Clone(key)
-			stopped = true
+			cs.Touch(key)
 			return errPageStop
 		}
 		size, err := er.size(key, value)
@@ -225,7 +223,6 @@ func scanEventPage(tx EventReader, src catalog.ReadSource, lower, upper []byte, 
 		}
 		if scanned > 0 && res.ScannedBytes+size > limit {
 			res.HasMore, res.CutOff = true, true
-			stopped = true
 			return errPageStop
 		}
 		values, err := er.values()
@@ -234,35 +231,16 @@ func scanEventPage(tx EventReader, src catalog.ReadSource, lower, upper []byte, 
 		}
 		scanned++
 		res.ScannedBytes += size
-		touched = bytes.Clone(key)
+		cs.Touch(key)
 		res.LastScannedRow = values
 		if mode, err = fn(values, int(size)); err != nil {
 			return err
 		}
 		if mode == PageStop {
-			stopped = true
 			return errPageStop
 		}
 		return nil
-	}
-	var err error
-	if opts.Reverse {
-		err = tx.LookupRangeReverse(lower, upper, visit)
-	} else {
-		err = tx.LookupRange(lower, upper, visit)
-	}
-	if err != nil && !errors.Is(err, errPageStop) {
-		return PageScanResult{}, err
-	}
-	switch {
-	case !stopped:
-		err = tx.RecordReadRange(src, lower, upper)
-	case touched == nil:
-	case opts.Reverse:
-		err = tx.RecordReadRange(src, touched, upper)
-	default:
-		err = tx.RecordReadRange(src, lower, keyAfter(touched))
-	}
+	})
 	if err != nil {
 		return PageScanResult{}, err
 	}

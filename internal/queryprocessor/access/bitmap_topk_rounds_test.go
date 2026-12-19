@@ -11,6 +11,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -27,6 +28,9 @@ type sortedTxn struct {
 }
 
 func (*sortedTxn) Columnar() (txn.Columnar, bool) { return nil, false }
+func (*sortedTxn) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
+	return false, nil
+}
 
 func newSortedTxn(m *bitmapMemTxn, counted []byte) *sortedTxn {
 	return &sortedTxn{bitmapMemTxn: m, sorted: slices.Sorted(maps.Keys(m.keys)), counted: string(counted)}

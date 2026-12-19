@@ -2,7 +2,6 @@ package access
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -181,9 +180,6 @@ func (rng DeadLetterRange) keys(id uint64, kt keyspace.Tenant) (lower, upper []b
 	return lower, upper, nil
 }
 
-// errMatchStop stops the read of MatchDeadLetters.
-var errMatchStop = errors.New("the read of the DLQ stops")
-
 // MatchDeadLetters calls fn with each event in the range rng of the DLQ of
 // the Consumer or the Queue d for the tenant kt, in the order of
 // dead_lettered_at and then of event_id: with the item that names the
@@ -205,30 +201,22 @@ func MatchDeadLetters(tx EventReader, src catalog.ReadSource, acct *account.Stat
 		return err
 	}
 	dr := newDeadLetterReader(tx, acct, d, kt, rng.Index)
-	var touched []byte
-	stopped := false
-	err = tx.LookupRange(lower, upper, func(key, value []byte) error {
+	cs := NewClippedScan(tx, src, keyspace.Span{Start: lower, End: upper}, false)
+	_, err = cs.Run(func(key, value []byte) error {
 		if _, err := dr.size(key, value); err != nil {
 			return err
 		}
-		touched = bytes.Clone(key)
+		cs.Touch(key)
 		more, err := fn(commitrequest.DeadLetter{DeadLetteredAt: ids.EpochMicros(dr.at), EventID: dr.id}, dr.values)
 		if err != nil {
 			return err
 		}
 		if !more {
-			stopped = true
-			return errMatchStop
+			return errPageStop
 		}
 		return nil
 	})
-	if err != nil && !errors.Is(err, errMatchStop) {
-		return err
-	}
-	if stopped {
-		return tx.RecordReadRange(src, lower, keyAfter(touched))
-	}
-	return tx.RecordReadRange(src, lower, upper)
+	return err
 }
 
 // DeadLetterPageOptions configures ScanDeadLetterPage.
@@ -337,12 +325,12 @@ func pageBoundary(tx EventReader, d catalog.DeadLetters, kt keyspace.Tenant, rng
 // ID of a DLQ moved there, and whether the DLQ has the event, without a
 // read of the transaction.
 func lookupDLQTime(tx EventReader, key []byte) (at ids.EpochMicros, found bool, err error) {
-	err = tx.LookupRange(key, keyAfter(key), func(_, value []byte) error {
-		at, err = consumerkey.DecodeConsumerTimeValue(value)
-		found = err == nil
-		return err
-	})
-	return at, found, err
+	value, ok, err := tx.Lookup(key)
+	if err != nil || !ok {
+		return 0, false, err
+	}
+	at, err = consumerkey.DecodeConsumerTimeValue(value)
+	return at, err == nil, err
 }
 
 // deadLetterReader reads the events of the keys of an index of the DLQ of a
@@ -426,14 +414,14 @@ func (r *deadLetterReader) lookup(at int64, id [16]byte) (key, value []byte, err
 	if err != nil {
 		return nil, nil, err
 	}
-	err = r.tx.LookupRange(key, keyAfter(key), func(_, v []byte) error {
-		value = bytes.Clone(v)
-		return nil
-	})
-	if err == nil && value == nil {
-		err = fmt.Errorf("an index of the DLQ of the consumer %d names the event %x, which the DLQ does not have", r.consumer, id)
+	v, found, err := r.tx.Lookup(key)
+	if err != nil {
+		return nil, nil, err
 	}
-	return key, value, err
+	if !found {
+		return nil, nil, fmt.Errorf("an index of the DLQ of the consumer %d names the event %x, which the DLQ does not have", r.consumer, id)
+	}
+	return key, bytes.Clone(v), nil
 }
 
 func (r *deadLetterReader) values() ([]types.Value, error) {

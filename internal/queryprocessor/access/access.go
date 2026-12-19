@@ -188,11 +188,14 @@ type OCCRecorder interface {
 }
 
 // Reader is a transaction as the reads of a statement use it: the keys of
-// its state, the record of its reads, and the columnar projection of its
-// state. A Reader has no method that writes.
+// its state, the record of its reads, the keys it wrote, and the columnar
+// projection of its state. A Reader has no method that writes.
 type Reader interface {
 	KVReader
 	OCCRecorder
+	// Written calls fn with each key from lower up to upper that the
+	// transaction wrote, as txn.Tx.Written does.
+	Written(lower []byte, upper opt.Val[[]byte], fn func(key []byte, deleted bool) error) (ranged bool, err error)
 	// Columnar returns the columnar projection of the state that the
 	// transaction reads, and false when the state has none.
 	Columnar() (txn.Columnar, bool)

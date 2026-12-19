@@ -57,6 +57,9 @@ type bitmapMemTxn struct {
 }
 
 func (*bitmapMemTxn) Columnar() (txn.Columnar, bool) { return nil, false }
+func (*bitmapMemTxn) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
+	return false, nil
+}
 
 func newBitmapMemTxn() *bitmapMemTxn {
 	return &bitmapMemTxn{

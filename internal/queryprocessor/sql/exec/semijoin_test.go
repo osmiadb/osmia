@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -79,6 +80,9 @@ type lookupCountTxn struct {
 }
 
 func (*lookupCountTxn) Columnar() (txn.Columnar, bool) { return nil, false }
+func (*lookupCountTxn) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
+	return false, nil
+}
 
 func (m *lookupCountTxn) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
 	return m.pageTestTxn.LookupRange(lower, upper, func(key, value []byte) error {

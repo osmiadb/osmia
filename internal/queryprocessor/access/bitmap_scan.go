@@ -2,7 +2,6 @@ package access
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"slices"
 
@@ -280,12 +279,9 @@ func streamLazyLinkOrigin(
 		if err != nil {
 			return err
 		}
-		var (
-			stopped        bool
-			lastTouchedKey []byte
-		)
-		scanErr := tx.LookupRange(fullSpan.Start, fullSpan.End, func(key, value []byte) error {
-			lastTouchedKey = bytes.Clone(key)
+		cs := NewClippedScan(tx, hop0.PKSource, fullSpan, false)
+		_, err = cs.Run(func(key, value []byte) error {
+			cs.Touch(key)
 			size := len(key) + len(value)
 			if err := acct.Pass(size); err != nil {
 				return err
@@ -308,21 +304,11 @@ func streamLazyLinkOrigin(
 				return err
 			}
 			if !more {
-				stopped = true
 				return errPageStop
 			}
 			return nil
 		})
-		if scanErr != nil && !errors.Is(scanErr, errPageStop) {
-			return scanErr
-		}
-		if !stopped {
-			return tx.RecordReadRange(hop0.PKSource, fullSpan.Start, fullSpan.End)
-		}
-		if lastTouchedKey != nil {
-			return tx.RecordReadRange(hop0.PKSource, fullSpan.Start, keyAfter(lastTouchedKey))
-		}
-		return nil
+		return err
 	}
 
 	// Stream hop0.Cols[keyIdx]'s 0x00 forward index. When it is the only
@@ -361,12 +347,9 @@ func streamLazyLinkOrigin(
 	spans = append(spans, nonNullSp)
 
 	for _, sp := range spans {
-		var (
-			stopped        bool
-			lastTouchedKey []byte
-		)
-		scanErr := tx.LookupRange(sp.Start, sp.End, func(key, value []byte) error {
-			lastTouchedKey = bytes.Clone(key)
+		cs := NewClippedScan(tx, idxCol0.Source, sp, false)
+		stopped, scanErr := cs.Run(func(key, value []byte) error {
+			cs.Touch(key)
 			if err := acct.Pass(len(key) + len(value)); err != nil {
 				return err
 			}
@@ -430,7 +413,6 @@ func streamLazyLinkOrigin(
 					return false
 				}
 				if !more {
-					stopped = true
 					loopErr = errPageStop
 					return false
 				}
@@ -438,21 +420,12 @@ func streamLazyLinkOrigin(
 			})
 			return loopErr
 		})
-		if scanErr != nil && !errors.Is(scanErr, errPageStop) {
+		if scanErr != nil {
 			return scanErr
 		}
-		if !stopped {
-			if err := tx.RecordReadRange(idxCol0.Source, sp.Start, sp.End); err != nil {
-				return err
-			}
-			continue
+		if stopped {
+			return nil
 		}
-		if lastTouchedKey != nil {
-			if err := tx.RecordReadRange(idxCol0.Source, sp.Start, keyAfter(lastTouchedKey)); err != nil {
-				return err
-			}
-		}
-		return nil
 	}
 	return nil
 }
@@ -560,10 +533,9 @@ func scanNoBitmapCrossLink(tx Reader, acct *account.Statement, t Table, opts Bit
 		if err != nil {
 			return err
 		}
-		var stopped bool
-		var lastTouchedKey []byte
-		visit := func(key, value []byte) error {
-			lastTouchedKey = bytes.Clone(key)
+		cs := NewClippedScan(tx, fallbackSrc, fullSpan, opts.OrderPKDesc)
+		_, err = cs.Run(func(key, value []byte) error {
+			cs.Touch(key)
 			size := len(key) + len(value)
 			if err := acct.Pass(size); err != nil {
 				return err
@@ -577,30 +549,11 @@ func scanNoBitmapCrossLink(tx Reader, acct *account.Statement, t Table, opts Bit
 				return err
 			}
 			if !more {
-				stopped = true
 				return errPageStop
 			}
 			return nil
-		}
-		var scanErr error
-		if opts.OrderPKDesc {
-			scanErr = tx.LookupRangeReverse(fullSpan.Start, fullSpan.End, visit)
-		} else {
-			scanErr = tx.LookupRange(fullSpan.Start, fullSpan.End, visit)
-		}
-		if scanErr != nil && !errors.Is(scanErr, errPageStop) {
-			return scanErr
-		}
-		if !stopped {
-			return tx.RecordReadRange(fallbackSrc, fullSpan.Start, fullSpan.End)
-		}
-		if lastTouchedKey != nil {
-			if opts.OrderPKDesc {
-				return tx.RecordReadRange(fallbackSrc, lastTouchedKey, fullSpan.End)
-			}
-			return tx.RecordReadRange(fallbackSrc, fullSpan.Start, keyAfter(lastTouchedKey))
-		}
-		return nil
+		})
+		return err
 	}
 
 	// Pick the most selective single-hop/multi-hop predicate as driver.
@@ -681,10 +634,9 @@ func scanNoBitmapCrossLink(tx Reader, acct *account.Statement, t Table, opts Bit
 			slices.Reverse(spans)
 		}
 		for _, sp := range spans {
-			var stopped bool
-			var lastTouchedKey []byte
-			visit := func(key, value []byte) error {
-				lastTouchedKey = bytes.Clone(key)
+			cs := NewClippedScan(tx, driverHop0.PKSource, sp, opts.OrderPKDesc)
+			stopped, scanErr := cs.Run(func(key, value []byte) error {
+				cs.Touch(key)
 				size := len(key) + len(value)
 				if err := acct.Pass(size); err != nil {
 					return err
@@ -707,33 +659,16 @@ func scanNoBitmapCrossLink(tx Reader, acct *account.Statement, t Table, opts Bit
 					return err
 				}
 				if !more {
-					stopped = true
 					return errPageStop
 				}
 				return nil
-			}
-			var scanErr error
-			if opts.OrderPKDesc {
-				scanErr = tx.LookupRangeReverse(sp.Start, sp.End, visit)
-			} else {
-				scanErr = tx.LookupRange(sp.Start, sp.End, visit)
-			}
-			if scanErr != nil && !errors.Is(scanErr, errPageStop) {
+			})
+			if scanErr != nil {
 				return scanErr
 			}
-			if !stopped {
-				if err := tx.RecordReadRange(driverHop0.PKSource, sp.Start, sp.End); err != nil {
-					return err
-				}
-				continue
+			if stopped {
+				return nil
 			}
-			if lastTouchedKey != nil {
-				if opts.OrderPKDesc {
-					return tx.RecordReadRange(driverHop0.PKSource, lastTouchedKey, sp.End)
-				}
-				return tx.RecordReadRange(driverHop0.PKSource, sp.Start, keyAfter(lastTouchedKey))
-			}
-			return nil
 		}
 		return nil
 	}
@@ -748,10 +683,9 @@ func scanNoBitmapCrossLink(tx Reader, acct *account.Statement, t Table, opts Bit
 	if err != nil {
 		return err
 	}
-	var stopped bool
-	var lastTouchedKey []byte
-	visit := func(key, value []byte) error {
-		lastTouchedKey = bytes.Clone(key)
+	cs := NewClippedScan(tx, driverHop0.PKSource, fullSpan, opts.OrderPKDesc)
+	_, err = cs.Run(func(key, value []byte) error {
+		cs.Touch(key)
 		size := len(key) + len(value)
 		if err := acct.Pass(size); err != nil {
 			return err
@@ -774,28 +708,9 @@ func scanNoBitmapCrossLink(tx Reader, acct *account.Statement, t Table, opts Bit
 			return err
 		}
 		if !more {
-			stopped = true
 			return errPageStop
 		}
 		return nil
-	}
-	var scanErr error
-	if opts.OrderPKDesc {
-		scanErr = tx.LookupRangeReverse(fullSpan.Start, fullSpan.End, visit)
-	} else {
-		scanErr = tx.LookupRange(fullSpan.Start, fullSpan.End, visit)
-	}
-	if scanErr != nil && !errors.Is(scanErr, errPageStop) {
-		return scanErr
-	}
-	if !stopped {
-		return tx.RecordReadRange(driverHop0.PKSource, fullSpan.Start, fullSpan.End)
-	}
-	if lastTouchedKey != nil {
-		if opts.OrderPKDesc {
-			return tx.RecordReadRange(driverHop0.PKSource, lastTouchedKey, fullSpan.End)
-		}
-		return tx.RecordReadRange(driverHop0.PKSource, fullSpan.Start, keyAfter(lastTouchedKey))
-	}
-	return nil
+	})
+	return err
 }

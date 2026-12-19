@@ -411,7 +411,7 @@ func (s *orderScan) pivot(w *phaseWalk) error {
 		return err
 	}
 	var size int64
-	if lower, upper, ok := marked.stoppedSpan(); ok {
+	if lower, upper, ok := marked.cs.StoppedBounds(); ok {
 		size += account.RangeReadSize(lower, upper)
 	}
 	for _, c := range s.cols {

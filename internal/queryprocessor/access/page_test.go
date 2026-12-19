@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -22,6 +23,9 @@ type pageMemTxn struct {
 }
 
 func (*pageMemTxn) Columnar() (txn.Columnar, bool) { return nil, false }
+func (*pageMemTxn) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
+	return false, nil
+}
 
 func newPageMemTxn() *pageMemTxn {
 	return &pageMemTxn{memTxn: memTxn{keys: map[string][]byte{}}}

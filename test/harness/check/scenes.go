@@ -293,23 +293,69 @@ const (
 	SkipAsyncEvent
 )
 
+// parseOpSteps parses each step of steps once. Unparseable entries are nil.
+func parseOpSteps(steps []history.Step) []*syntax.Parsed {
+	out := make([]*syntax.Parsed, len(steps))
+	for j, st := range steps {
+		if p, err := syntax.Parse(st.SQL); err == nil {
+			out[j] = p
+		}
+	}
+	return out
+}
+
+// parseAllOps parses every step of every operation in ops once.
+func parseAllOps(ops []history.Op) [][]*syntax.Parsed {
+	out := make([][]*syntax.Parsed, len(ops))
+	for i, op := range ops {
+		if op.Request != nil {
+			out[i] = parseOpSteps(op.Request.Steps())
+		}
+	}
+	return out
+}
+
 // SkipKindOf returns the kind of the statement sql: an INSERT into a table,
 // an EMIT, an INSERT INTO dead_letters(), or an EMIT ASYNC INTO with ON ROW
 // ERROR SKIP, or SkipNone.
 func SkipKindOf(sql string) int {
-	switch {
-	case !strings.Contains(sql, " ON ROW ERROR SKIP"):
+	p, err := syntax.Parse(sql)
+	if err != nil {
 		return SkipNone
-	case strings.HasPrefix(sql, "EMIT INTO "):
+	}
+	return skipKindOfStmt(p.Statement)
+}
+
+func skipKindOfStmt(s syntax.Statement) int {
+	switch s := s.(type) {
+	case *syntax.Emit:
+		if !s.OnRowErrorSkip {
+			return SkipNone
+		}
+		if s.Async {
+			return SkipAsyncEvent
+		}
 		return SkipEvent
-	case strings.HasPrefix(sql, "EMIT ASYNC INTO "):
-		return SkipAsyncEvent
-	case strings.HasPrefix(sql, "INSERT INTO dead_letters("):
-		return SkipDeadLetter
-	case strings.HasPrefix(sql, "INSERT INTO "):
+	case *syntax.Insert:
+		if !s.OnRowErrorSkip {
+			return SkipNone
+		}
+		if s.DeadLetters != nil {
+			return SkipDeadLetter
+		}
 		return SkipTable
 	}
 	return SkipNone
+}
+
+func skipHasReturning(s syntax.Statement) bool {
+	switch s := s.(type) {
+	case *syntax.Emit:
+		return len(s.Returning) > 0
+	case *syntax.Insert:
+		return len(s.Returning) > 0
+	}
+	return false
 }
 
 // CountSkipScenes counts the scenes of ON ROW ERROR SKIP of ops
@@ -317,6 +363,10 @@ func SkipKindOf(sql string) int {
 // SceneSkipCombined is a transaction that skips rows of an INSERT into a
 // table, of an EMIT, and of an INSERT INTO dead_letters().
 func CountSkipScenes(ops []history.Op) Scenes {
+	return countSkipScenes(ops, parseAllOps(ops))
+}
+
+func countSkipScenes(ops []history.Op, parsed [][]*syntax.Parsed) Scenes {
 	s := Scenes{}
 	for _, name := range SkipSceneNames {
 		if name != SceneSkipSQLCLI {
@@ -324,14 +374,18 @@ func CountSkipScenes(ops []history.Op) Scenes {
 		}
 	}
 	rowScenes := map[int]string{SkipTable: SceneSkipTableRows, SkipEvent: SceneSkipEventRows, SkipDeadLetter: SceneSkipDeadLetterRows, SkipAsyncEvent: SceneSkipAsyncEventRows}
-	for _, op := range ops {
+	for i, op := range ops {
 		req := op.Request
 		if req == nil || req.Method() == history.MethodQuery {
 			continue
 		}
+		stmts := parsed[i]
 		skips := false
-		for _, st := range req.Steps() {
-			skips = skips || SkipKindOf(st.SQL) != SkipNone
+		for _, p := range stmts {
+			if p != nil && skipKindOfStmt(p.Statement) != SkipNone {
+				skips = true
+				break
+			}
 		}
 		if !skips {
 			continue
@@ -348,14 +402,17 @@ func CountSkipScenes(ops []history.Op) Scenes {
 		tx, _ := req.Transaction()
 		isDryRun := isExec && ex.DryRun
 		commitSteps := tx.CommitSteps
-		for j, st := range req.Steps() {
-			kind, res := SkipKindOf(st.SQL), op.Response.Results[j]
+		for j, p := range stmts {
+			if p == nil {
+				continue
+			}
+			kind, res := skipKindOfStmt(p.Statement), op.Response.Results[j]
 			if kind == SkipNone || len(res.RowErrors) == 0 {
 				continue
 			}
 			skipped[kind] = true
 			inCommit = inCommit || j >= len(req.Steps())-commitSteps
-			if !isDryRun && strings.Contains(st.SQL, " RETURNING ") && len(res.ReturnedRowIndices) > 0 {
+			if !isDryRun && skipHasReturning(p.Statement) && len(res.ReturnedRowIndices) > 0 {
 				s[rowScenes[kind]]++
 			}
 		}
@@ -703,11 +760,13 @@ func CountTxScenes(ops []history.Op, events int) Scenes {
 	var batches []batch
 	var tableWrites []tableWrite
 	var sharedConflicts []sharedConflictSpan
+	parsed := parseAllOps(ops)
 	pageChains := map[chainIDKey]*pageChainSpan{}
-	for _, op := range ops {
+	for i, op := range ops {
 		if op.Request == nil {
 			continue
 		}
+		stmts := parsed[i]
 		switch {
 		case op.Cut && op.Finish == history.FinishCommit:
 			s[SceneCutAfterCommit]++
@@ -717,10 +776,10 @@ func CountTxScenes(ops []history.Op, events int) Scenes {
 		if op.Request.Method() == history.MethodTransaction && op.Reason == reasons.TxConflict.Reason() {
 			s[SceneInteractiveConflict]++
 		}
-		if tenantSharedRejected(op) {
+		if tenantSharedRejected(op, stmts) {
 			s[SceneTenantSharedRejected]++
 		}
-		if crossTenantMultiShardQuery(op) {
+		if crossTenantMultiShardQuery(op, stmts) {
 			s[SceneCrossTenantMultiShardQuery]++
 		}
 		end := op.Ended
@@ -729,13 +788,13 @@ func CountTxScenes(ops []history.Op, events int) Scenes {
 		}
 		qBody, isQuery := op.Request.Query()
 		opTn, hasTn := op.Request.Tenant.Get()
-		if isQuery {
+		if isQuery && len(stmts) > 0 && stmts[0] != nil {
 			if chain, hasChain := qBody.PageChain.Get(); hasChain && chain > 0 && qBody.Step.PageSize > 0 {
-				if tbl := queryTargetTable(qBody.Step.SQL); tbl != "" {
+				if tbl := queryTargetTable(stmts[0].Statement); tbl != "" {
 					ck := chainIDKey{life: op.Request.Life, worker: op.Worker, chain: chain}
 					sp := pageChains[ck]
-					mbf := hasMultiBitmapFilter(qBody.Step.SQL, tbl)
-					clo := hasCrossLinkOrder(qBody.Step.SQL)
+					mbf := hasMultiBitmapFilter(stmts[0].Statement, tbl)
+					clo := hasCrossLinkOrder(stmts[0].Statement)
 					if sp == nil {
 						sp = &pageChainSpan{worker: op.Worker, life: op.Request.Life, start: op.Invoked, end: end, tenant: opTn, table: tbl, multiBitmapFilter: mbf, crossLinkOrder: clo}
 						pageChains[ck] = sp
@@ -750,7 +809,7 @@ func CountTxScenes(ops []history.Op, events int) Scenes {
 			}
 		}
 		if op.Request.Method() == history.MethodExecuteTx || op.Request.Method() == history.MethodTransaction {
-			writes := writeKindsByTable(op.Request.Steps())
+			writes := writeKindsByTable(stmts)
 			for tbl, kinds := range writes {
 				tableWrites = append(tableWrites, tableWrite{
 					worker: op.Worker, life: op.Request.Life, invoked: op.Invoked, end: end,
@@ -758,7 +817,7 @@ func CountTxScenes(ops []history.Op, events int) Scenes {
 					ins: kinds.ins, upd: kinds.upd, anyUpd: kinds.anyUpd, del: kinds.del, failed: op.Outcome == history.Fail,
 				})
 			}
-			if hasTn && op.Reason == reasons.TxConflict.Reason() && len(writes) > 0 && OpReadsTable(op, workload.ShCfgTable) {
+			if hasTn && op.Reason == reasons.TxConflict.Reason() && len(writes) > 0 && stmtsReadTable(stmts, workload.ShCfgTable) {
 				sharedConflicts = append(sharedConflicts, sharedConflictSpan{life: op.Request.Life, invoked: op.Invoked, end: end})
 			}
 		}
@@ -786,24 +845,31 @@ func CountTxScenes(ops []history.Op, events int) Scenes {
 		if b.end < 0 {
 			b.end = events
 		}
-		if ddlDMLMixRejected(op) {
+		if ddlDMLMixRejected(op, stmts) {
 			s[SceneDDLDMLMixRejected]++
 		}
-		for _, step := range op.Request.Steps() {
-			switch {
-			case strings.HasPrefix(step.SQL, "CREATE TABLE "):
+		for j, step := range op.Request.Steps() {
+			p := stmts[j]
+			if p == nil {
+				continue
+			}
+			switch st := p.Statement.(type) {
+			case *syntax.CreateTable:
 				b.ddl = true
-				if name := workload.CreatedTable(step.SQL); name != "" {
-					b.creates = append(b.creates, name)
+				if st.Name != nil && st.Name.Name != nil {
+					b.creates = append(b.creates, st.Name.Name.Name)
 				}
-			case strings.HasPrefix(step.SQL, "DROP TABLE "):
+			case *syntax.DropTable:
 				b.ddl = true
-			case strings.HasPrefix(step.SQL, "PURGE TENANT"):
-				if tn := purgedTenant(op.Request, step); tn != "" {
+			case *syntax.PurgeTenant:
+				if tn := purgedTenant(op.Request, step, p); tn != "" {
 					b.purged = append(b.purged, tn)
 				}
-			case workload.IsMarkerInsert(step.SQL):
-			case strings.HasPrefix(step.SQL, "INSERT INTO "), strings.HasPrefix(step.SQL, "UPDATE "), strings.HasPrefix(step.SQL, "DELETE FROM "):
+			case *syntax.Insert:
+				if st.Table == nil || !workload.IsMarkerTable(st.Table.Name.Name) {
+					b.rows = true
+				}
+			case *syntax.Update, *syntax.Delete:
 				b.rows = true
 			}
 		}
@@ -905,42 +971,50 @@ func CountTxScenes(ops []history.Op, events int) Scenes {
 			s[SceneCrossLinkOrderPagination]++
 		}
 	}
-	s.Add(CountDynamicScenes(ops))
-	s.Add(CountSkipScenes(ops))
+	s.Add(countDynamicScenes(ops, parsed))
+	s.Add(countSkipScenes(ops, parsed))
 	return s
 }
 
 // CountDynamicScenes counts the scenes of the dynamic SQL of ops
 // (DynamicSceneNames).
 func CountDynamicScenes(ops []history.Op) Scenes {
+	return countDynamicScenes(ops, parseAllOps(ops))
+}
+
+func countDynamicScenes(ops []history.Op, parsed [][]*syntax.Parsed) Scenes {
 	s := Scenes{}
 	for _, name := range DynamicSceneNames {
 		s[name] = 0
 	}
-	for _, op := range ops {
+	for i, op := range ops {
 		if op.Request == nil {
 			continue
 		}
+		stmts := parsed[i]
 		var res []history.StepResult
 		if op.Response != nil {
 			res = op.Response.Results
 		}
 		pages := 0
 		for j, st := range op.Request.Steps() {
-			switch {
-			case op.Reason == reasons.InvalidRequest.Reason() && strings.Contains(st.SQL, "OPTIONAL (") && partialOptional(st):
-				s[SceneOptionalPartialRejected]++
-			case op.Reason == reasons.InvalidValue.Reason() && strings.Contains(st.SQL, "ORDER BY SWITCH") && slices.ContainsFunc(st.Params, func(v history.Value) bool { return v.String != nil && *v.String == workload.SwitchLabelMarker }):
-				s[SceneSwitchLabelRejected]++
-			case op.Outcome != history.OK || j >= len(res):
-			case strings.Contains(st.SQL, "ORDER BY SWITCH") && st.PageDir == history.PageBackward && st.PageToken != "":
-				s[SceneSwitchBothWays]++
-			case strings.HasPrefix(st.SQL, "UPDATE ") && strings.Contains(st.SQL, "SET OPTIONAL") && len(st.Params) >= 3 &&
-				st.Params[0].IsOmitted() && st.Params[1].IsOmitted() && st.Params[2].IsOmitted() && len(res[j].Rows) > 0 && res[j].Count > 0:
-				s[SceneOptionalNoWrite]++
-			case strings.HasPrefix(st.SQL, "SELECT ") && strings.Contains(st.SQL, "OPTIONAL (") &&
-				slices.ContainsFunc(st.Params, history.Value.IsOmitted) && slices.ContainsFunc(st.Params, func(v history.Value) bool { return !v.IsOmitted() }):
-				s[SceneOptionalMixed]++
+			p := stmts[j]
+			if p != nil {
+				switch {
+				case op.Reason == reasons.InvalidRequest.Reason() && stmtHasOptional(p.Statement) && partialOptional(p.Statement, st.Params):
+					s[SceneOptionalPartialRejected]++
+				case op.Reason == reasons.InvalidValue.Reason() && stmtOrderSwitch(p.Statement) && slices.ContainsFunc(st.Params, func(v history.Value) bool { return v.String != nil && *v.String == workload.SwitchLabelMarker }):
+					s[SceneSwitchLabelRejected]++
+				case op.Outcome != history.OK || j >= len(res):
+				case stmtOrderSwitch(p.Statement) && st.PageDir == history.PageBackward && st.PageToken != "":
+					s[SceneSwitchBothWays]++
+				case isUpdateSetOptional(p.Statement) && len(st.Params) >= 3 &&
+					st.Params[0].IsOmitted() && st.Params[1].IsOmitted() && st.Params[2].IsOmitted() && len(res[j].Rows) > 0 && res[j].Count > 0:
+					s[SceneOptionalNoWrite]++
+				case isSelectWithOptional(p.Statement) &&
+					slices.ContainsFunc(st.Params, history.Value.IsOmitted) && slices.ContainsFunc(st.Params, func(v history.Value) bool { return !v.IsOmitted() }):
+					s[SceneOptionalMixed]++
+				}
 			}
 			if st.PageSize > 0 && op.Outcome == history.OK && j < len(res) {
 				pages++
@@ -953,14 +1027,19 @@ func CountDynamicScenes(ops []history.Op) Scenes {
 			s[SceneCommitSteps]++
 			canceled := false
 			for j := len(res) - txBody.CommitSteps; j < len(res); j++ {
-				sql := op.Request.Steps()[j].SQL
-				switch {
-				case strings.HasPrefix(sql, "CANCEL "):
+				p := stmts[j]
+				if p == nil {
+					continue
+				}
+				switch stmt := p.Statement.(type) {
+				case *syntax.Cancel:
 					canceled = true
-				case strings.HasPrefix(sql, "EMIT ") && strings.HasSuffix(sql, " RETURNING "+workload.CommittedReturning) && len(res[j].Rows) == 1:
-					s[SceneCommitEmitReturning]++
-					if canceled && strings.Contains(sql, " NAMED ") {
-						s[SceneCommitCancelRename]++
+				case *syntax.Emit:
+					if isCommittedReturning(stmt.Returning) && len(res[j].Rows) == 1 {
+						s[SceneCommitEmitReturning]++
+						if canceled && stmt.Visibility != nil && stmt.Visibility.Named != nil {
+							s[SceneCommitCancelRename]++
+						}
 					}
 				}
 			}
@@ -987,27 +1066,89 @@ func CountDynamicScenes(ops []history.Op) Scenes {
 	return s
 }
 
-// partialOptional reports whether the statement st has an OPTIONAL part
-// with only some of its control parameters, which the server refuses
-// (sqlmodel.Resolve).
-func partialOptional(st history.Step) bool {
-	p, perr := syntax.Parse(st.SQL)
-	if perr != nil {
+var committedReturningCols = strings.Split(workload.CommittedReturning, ", ")
+
+func isCommittedReturning(items []*syntax.SelectItem) bool {
+	if len(items) != len(committedReturningCols) {
 		return false
 	}
-	_, err := sqlmodel.Resolve(p.Statement, st.Params)
+	for i, item := range items {
+		ref, ok := item.Expr.(*syntax.ColumnRef)
+		if item.Star || item.Alias != nil || !ok || len(ref.Parts) != 1 || ref.Parts[0].Name != committedReturningCols[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func exprHasOptional(e syntax.Expr) bool {
+	switch x := e.(type) {
+	case *syntax.Optional:
+		return true
+	case *syntax.Chain:
+		return x.Op == syntax.OpAnd && slices.ContainsFunc(x.Terms, exprHasOptional)
+	}
+	return false
+}
+
+func queryHasOptional(q *syntax.Query) bool {
+	for _, sel := range q.Selects {
+		if exprHasOptional(sel.Where) || exprHasOptional(sel.Having) {
+			return true
+		}
+	}
+	return false
+}
+
+func stmtHasOptional(s syntax.Statement) bool {
+	switch s := s.(type) {
+	case *syntax.Query:
+		return queryHasOptional(s)
+	case *syntax.Update:
+		return exprHasOptional(s.Where) || slices.ContainsFunc(s.Set, func(a *syntax.Assignment) bool { return a.Optional })
+	case *syntax.Delete:
+		return exprHasOptional(s.Where)
+	}
+	return false
+}
+
+func isUpdateSetOptional(s syntax.Statement) bool {
+	u, ok := s.(*syntax.Update)
+	return ok && slices.ContainsFunc(u.Set, func(a *syntax.Assignment) bool { return a.Optional })
+}
+
+func isSelectWithOptional(s syntax.Statement) bool {
+	q, ok := s.(*syntax.Query)
+	return ok && !q.CrossTenant && queryHasOptional(q)
+}
+
+func stmtOrderSwitch(s syntax.Statement) bool {
+	switch s := s.(type) {
+	case *syntax.Query:
+		return s.OrderSwitch != nil
+	case *syntax.Update:
+		return s.OrderSwitch != nil
+	case *syntax.Delete:
+		return s.OrderSwitch != nil
+	case *syntax.Emit:
+		return s.OrderSwitch != nil
+	}
+	return false
+}
+
+// partialOptional reports whether the statement stmt has an OPTIONAL part
+// with only some of its control parameters, which the server refuses
+// (sqlmodel.Resolve).
+func partialOptional(stmt syntax.Statement, params []history.Value) bool {
+	_, err := sqlmodel.Resolve(stmt, params)
 	_, refused := errors.AsType[*sqlmodel.Refusal](err)
 	return refused
 }
 
-// hasCrossLinkOrder reports whether sql is a SELECT with an ORDER BY item
+// hasCrossLinkOrder reports whether stmt is a SELECT with an ORDER BY item
 // traversing a LINK path (such as s.l1.rank).
-func hasCrossLinkOrder(sql string) bool {
-	p, err := syntax.Parse(sql)
-	if err != nil {
-		return false
-	}
-	q, ok := p.Statement.(*syntax.Query)
+func hasCrossLinkOrder(stmt syntax.Statement) bool {
+	q, ok := stmt.(*syntax.Query)
 	if !ok {
 		return false
 	}
@@ -1033,10 +1174,13 @@ func OpReadsTable(op history.Op, table string) bool {
 	if op.Request == nil {
 		return false
 	}
+	return stmtsReadTable(parseOpSteps(op.Request.Steps()), table)
+}
+
+func stmtsReadTable(stmts []*syntax.Parsed, table string) bool {
 	found := false
-	for _, st := range op.Request.Steps() {
-		p, err := syntax.Parse(st.SQL)
-		if err != nil {
+	for _, p := range stmts {
+		if p == nil {
 			continue
 		}
 		stmtReadTables(p.Statement, func(name string) {
@@ -1057,12 +1201,11 @@ type writeKindFlags struct {
 
 // writeKindsByTable returns the non-marker target tables written by INSERT,
 // UPDATE (with upd marking multi-bitmap indexed-column updates and anyUpd
-// marking any UPDATE), or DELETE statements in steps.
-func writeKindsByTable(steps []history.Step) map[string]writeKindFlags {
+// marking any UPDATE), or DELETE statements in stmts.
+func writeKindsByTable(stmts []*syntax.Parsed) map[string]writeKindFlags {
 	var out map[string]writeKindFlags
-	for _, step := range steps {
-		p, err := syntax.Parse(step.SQL)
-		if err != nil {
+	for _, p := range stmts {
+		if p == nil {
 			continue
 		}
 		var name string
@@ -1132,19 +1275,15 @@ func isMultiBitmapTable(table string) bool {
 	return len(multiBitmapIndexedColumns(table)) >= 2
 }
 
-// hasMultiBitmapFilter reports whether sql is a single-table SELECT with
+// hasMultiBitmapFilter reports whether stmt is a single-table SELECT with
 // ORDER BY whose WHERE clause references two or more distinct single-column
 // bitmap-indexed columns of table.
-func hasMultiBitmapFilter(sql, table string) bool {
+func hasMultiBitmapFilter(stmt syntax.Statement, table string) bool {
 	idxCols := multiBitmapIndexedColumns(table)
 	if len(idxCols) < 2 {
 		return false
 	}
-	p, err := syntax.Parse(sql)
-	if err != nil {
-		return false
-	}
-	q, ok := p.Statement.(*syntax.Query)
+	q, ok := stmt.(*syntax.Query)
 	if !ok || len(q.Selects) != 1 || len(q.OrderBy) == 0 || q.Selects[0].Where == nil {
 		return false
 	}
@@ -1201,13 +1340,9 @@ func hasMultiBitmapFilter(sql, table string) bool {
 }
 
 // queryTargetTable returns the single FROM table name of a paginated SELECT,
-// or "" if sql does not parse as one.
-func queryTargetTable(sql string) string {
-	p, err := syntax.Parse(sql)
-	if err != nil {
-		return ""
-	}
-	q, ok := p.Statement.(*syntax.Query)
+// or "" if stmt is not one.
+func queryTargetTable(stmt syntax.Statement) string {
+	q, ok := stmt.(*syntax.Query)
 	if !ok || len(q.Selects) != 1 || q.Selects[0].From == nil {
 		return ""
 	}
@@ -1220,11 +1355,7 @@ func queryTargetTable(sql string) string {
 
 // purgedTenant returns the tenant ID of the statement PURGE TENANT step of
 // the request req, or "" when the check of the history cannot read it.
-func purgedTenant(req *history.Request, step history.Step) string {
-	p, perr := syntax.Parse(step.SQL)
-	if perr != nil {
-		return ""
-	}
+func purgedTenant(req *history.Request, step history.Step, p *syntax.Parsed) string {
 	_, ok := p.Statement.(*syntax.PurgeTenant)
 	if !ok || !workload.StepParamsMatch(p, len(step.Params)) {
 		return ""
@@ -1261,14 +1392,13 @@ func CountKillsAfterPurge(c *TxChecker, killed []int) uint64 {
 
 // ddlDMLMixRejected reports whether op is an ExecuteTx batch that mixes
 // DDL with a non-DDL statement and failed with INVALID_REQUEST.
-func ddlDMLMixRejected(op history.Op) bool {
+func ddlDMLMixRejected(op history.Op, stmts []*syntax.Parsed) bool {
 	if op.Outcome != history.Fail || op.Reason != reasons.InvalidRequest.Reason() || op.Request.Method() != history.MethodExecuteTx {
 		return false
 	}
 	var ddl, other bool
-	for _, step := range op.Request.Steps() {
-		p, err := syntax.Parse(step.SQL)
-		if err != nil {
+	for _, p := range stmts {
+		if p == nil {
 			continue
 		}
 		switch p.Statement.(type) {
@@ -1283,13 +1413,12 @@ func ddlDMLMixRejected(op history.Op) bool {
 
 // tenantSharedRejected reports whether op is a request with a tenant ID that
 // accesses a shared table and failed with INVALID_REQUEST.
-func tenantSharedRejected(op history.Op) bool {
+func tenantSharedRejected(op history.Op, stmts []*syntax.Parsed) bool {
 	if op.Outcome != history.Fail || op.Reason != reasons.InvalidRequest.Reason() || !op.Request.Tenant.IsSome() {
 		return false
 	}
-	for _, step := range op.Request.Steps() {
-		p, err := syntax.Parse(step.SQL)
-		if err != nil {
+	for _, p := range stmts {
+		if p == nil {
 			continue
 		}
 		s := p.Statement
@@ -1311,13 +1440,12 @@ func tenantSharedRejected(op history.Op) bool {
 
 // crossTenantMultiShardQuery reports whether op is a succeeded Query with
 // empty tenant reading any tenant-partitioned table.
-func crossTenantMultiShardQuery(op history.Op) bool {
+func crossTenantMultiShardQuery(op history.Op, stmts []*syntax.Parsed) bool {
 	if op.Outcome != history.OK || op.Request.Method() != history.MethodQuery || op.Request.Tenant.IsSome() {
 		return false
 	}
-	for _, step := range op.Request.Steps() {
-		p, err := syntax.Parse(step.SQL)
-		if err != nil {
+	for _, p := range stmts {
+		if p == nil {
 			continue
 		}
 		q, ok := p.Statement.(*syntax.Query)

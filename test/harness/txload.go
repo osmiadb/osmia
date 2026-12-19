@@ -23,6 +23,8 @@ import (
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
 	"connectrpc.com/connect/v2/connectproto"
+
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/protobuf/types/known/durationpb"
 
@@ -63,7 +65,7 @@ func newCrashTxLoadWithTail(seed Seed) (workload.TxLoad, []workload.TxOp) {
 			}
 			touches := false
 			for _, st := range op.Steps {
-				if strings.Contains(st.SQL, workload.CwWorkStream) {
+				if stepTouchesStream(st.SQL, workload.CwWorkStream) {
 					touches = true
 					break
 				}
@@ -1106,4 +1108,36 @@ func expectedFailureEnd(sendErr error, cut bool, req *history.Request) (end hist
 		return history.EndRequestEvent{}, false, err
 	}
 	return history.EndRequestEvent{Outcome: history.Fail, Code: optString(ce.Code().String()), Reason: optString(reason), ErrorLimit: optString(limit), Cut: cut, Error: optString(sendErr.Error())}, true, nil
+}
+
+func stepTouchesStream(sql, name string) bool {
+	p, err := syntax.Parse(sql)
+	if err != nil {
+		return false
+	}
+	switch s := p.Statement.(type) {
+	case *syntax.Emit:
+		return s.Stream != nil && s.Stream.Name.Name == name
+	case *syntax.CreateStream:
+		return s.Name != nil && s.Name.Name.Name == name
+	case *syntax.AlterStream:
+		return s.Name != nil && s.Name.Name.Name == name
+	case *syntax.DropStream:
+		return s.Name != nil && s.Name.Name.Name == name
+	case *syntax.TruncateStream:
+		return s.Stream != nil && s.Stream.Name.Name == name
+	case *syntax.CreateConsumer:
+		return s.Stream != nil && s.Stream.Name.Name == name
+	case *syntax.Cancel:
+		return s.Target != nil && s.Target.Name.Name == name
+	case *syntax.Query:
+		for _, sel := range s.Selects {
+			if sel.From != nil {
+				if tn, ok := sel.From.First.(*syntax.TableName); ok && tn.Name.Name.Name == name {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }

@@ -251,6 +251,8 @@ func checkEventsEntry(b *batchRun, got sqlmodel.EventDef, names map[string]catal
 	var vs []string
 	c.checkEventAlters(2, b, ch, func(invariant, format string, args ...any) {
 		vs = append(vs, invariant+": "+fmt.Sprintf(format, args...))
+	}, func(v history.Value) {
+		c.nowOrigins[2] = append(c.nowOrigins[2], v)
 	})
 	return vs
 }

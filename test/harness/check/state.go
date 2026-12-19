@@ -25,6 +25,25 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
+// visitNominalTypes calls fn for every nominal type reachable from tp.
+func visitNominalTypes(tp types.Type, fn func(catalog.ObjectID, types.Type)) {
+	switch tp.Kind() {
+	case types.Nominal:
+		fn(catalog.ObjectID(tp.NominalTarget().ID), tp)
+	case types.Array:
+		visitNominalTypes(tp.Elem(), fn)
+	case types.Map:
+		visitNominalTypes(tp.Key(), fn)
+		visitNominalTypes(tp.Value(), fn)
+	case types.Struct:
+		for _, f := range tp.Fields() {
+			visitNominalTypes(f.Type, fn)
+		}
+	case types.Int64, types.String, types.Bool, types.Uint64, types.Float64, types.Decimal,
+		types.Bytes, types.UUID, types.Timestamp, types.Date, types.Interval, types.JSON:
+	}
+}
+
 // CheckState checks TX-5 on the committed state m: the rules of the primary
 // key, of NULL, of the unique constraints, of the CHECK constraints, of the
 // links, and of the indexes. The harness reads m from the data directory of
@@ -219,29 +238,13 @@ func RuleViolations(m history.Model) []history.Violation {
 	// The columns of the events of a Stream are users of their nominal
 	// types too.
 	for _, id := range slices.Sorted(maps.Keys(streams)) {
-		var users func(colID catalog.ColumnID, tp types.Type)
-		users = func(colID catalog.ColumnID, tp types.Type) {
-			//exhaustive:ignore
-			switch tp.Kind() {
-			case types.Nominal:
-				ntID := catalog.ObjectID(tp.NominalTarget().ID)
+		for _, c := range streams[id].Schema.Columns {
+			visitNominalTypes(c.Type, func(ntID catalog.ObjectID, _ types.Type) {
 				if expectedNomUsers[ntID] == nil {
 					expectedNomUsers[ntID] = map[[2]uint64]bool{}
 				}
-				expectedNomUsers[ntID][[2]uint64{uint64(id), uint64(colID)}] = true
-			case types.Array:
-				users(colID, tp.Elem())
-			case types.Map:
-				users(colID, tp.Key())
-				users(colID, tp.Value())
-			case types.Struct:
-				for _, f := range tp.Fields() {
-					users(colID, f.Type)
-				}
-			}
-		}
-		for _, c := range streams[id].Schema.Columns {
-			users(c.ID, c.Type)
+				expectedNomUsers[ntID][[2]uint64{uint64(id), uint64(c.ID)}] = true
+			})
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(tables)) {
@@ -249,35 +252,19 @@ func RuleViolations(m history.Model) []history.Violation {
 		if t.Shared && t.HasTenant() {
 			vs = append(vs, stateViolation("the table %d declares both SHARED and TENANT KEY", id))
 		}
-		var checkNominal func(colID catalog.ColumnID, col string, tp types.Type)
-		checkNominal = func(colID catalog.ColumnID, col string, tp types.Type) {
-			//exhaustive:ignore
-			switch tp.Kind() {
-			case types.Nominal:
-				ntID := catalog.ObjectID(tp.NominalTarget().ID)
+		for _, c := range t.Columns {
+			visitNominalTypes(c.Type, func(ntID catalog.ObjectID, tp types.Type) {
 				if expectedNomUsers[ntID] == nil {
 					expectedNomUsers[ntID] = map[[2]uint64]bool{}
 				}
-				expectedNomUsers[ntID][[2]uint64{uint64(id), uint64(colID)}] = true
+				expectedNomUsers[ntID][[2]uint64{uint64(id), uint64(c.ID)}] = true
 				nt := nomTypes[ntID]
 				if nt == nil {
-					vs = append(vs, stateViolation("the column %s of the table %d references nominal type %d, which has no descriptor", col, id, ntID))
+					vs = append(vs, stateViolation("the column %s of the table %d references nominal type %d, which has no descriptor", c.Name, id, ntID))
 				} else if !sqlmodel.SameType(tp.ValueType().NonNull(), nt.Base) {
-					vs = append(vs, stateViolation("the column %s of the table %d has base type %s for nominal type %d, want %s", col, id, tp.ValueType().NonNull(), ntID, nt.Base))
+					vs = append(vs, stateViolation("the column %s of the table %d has base type %s for nominal type %d, want %s", c.Name, id, tp.ValueType().NonNull(), ntID, nt.Base))
 				}
-			case types.Array:
-				checkNominal(colID, col, tp.Elem())
-			case types.Map:
-				checkNominal(colID, col, tp.Key())
-				checkNominal(colID, col, tp.Value())
-			case types.Struct:
-				for _, f := range tp.Fields() {
-					checkNominal(colID, col, f.Type)
-				}
-			}
-		}
-		for _, c := range t.Columns {
-			checkNominal(c.ID, c.Name, c.Type)
+			})
 		}
 		rules, err := rulesOf(t)
 		if err != nil {

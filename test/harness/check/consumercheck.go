@@ -3020,7 +3020,7 @@ func (c *TxChecker) checkConsumerDefs(b *batchRun, ch *entryChanges, add func(in
 		}
 		name := cc.consumerName(id)
 		i := slices.IndexFunc(b.alteredConsumers, func(a *syntax.AlterConsumer) bool { return a.Name.Name.Name == name })
-		alter, ok := workload.ConsumerAlterOf("ALTER CONSUMER " + name)
+		alter, ok := workload.ConsumerAlterOf(name)
 		if i < 0 {
 			add("TX-2", "writes the definition of the Consumer %s, which no statement of the batch changes", name)
 			continue

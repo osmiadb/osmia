@@ -10,6 +10,8 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/workload"
+
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
 // CheckOutputLeaks checks EL-1 on the errors of ops, on the RowErrors of
@@ -27,6 +29,16 @@ import (
 // the record of the Consumers consumes, with the receipts of its
 // deliveries.
 func CheckOutputLeaks(ops []history.Op, consumes []history.ConsumeRecord, lines []LogLine) []history.Violation {
+	return checkOutputLeaks(ops, nil, consumes, lines)
+}
+
+// CheckOutputLeaks checks EL-1 on the history that c checked, reusing its
+// parsed statements.
+func (c *TxChecker) CheckOutputLeaks(consumes []history.ConsumeRecord, lines []LogLine) []history.Violation {
+	return checkOutputLeaks(c.ops, c.statements, consumes, lines)
+}
+
+func checkOutputLeaks(ops []history.Op, parsed [][]syntax.Statement, consumes []history.ConsumeRecord, lines []LogLine) []history.Violation {
 	values := map[string]string{workload.PageTokenMarker: "a page_token", workload.MarkerReceipt: "a receipt", workload.MarkerEventName: "a name of an event", workload.SwitchLabelMarker: "a label of ORDER BY SWITCH", workload.FingerprintMarker: "an idempotency_fingerprint"}
 	keep := func(v, what string) {
 		if v != "" {
@@ -53,7 +65,7 @@ func CheckOutputLeaks(ops []history.Op, consumes []history.ConsumeRecord, lines 
 			keep(rc.Delivery.Receipt, "a receipt")
 		}
 	}
-	for _, op := range ops {
+	for i, op := range ops {
 		if op.Request != nil {
 			op.Request.Match(history.RequestBodyCases[struct{}]{
 				ExecuteTx: func(b history.ExecuteTxRequest) struct{} {
@@ -70,9 +82,18 @@ func CheckOutputLeaks(ops []history.Op, consumes []history.ConsumeRecord, lines 
 					return struct{}{}
 				},
 			})
-			for _, st := range op.Request.Steps() {
+			for j, st := range op.Request.Steps() {
 				keep(st.PageToken, "a page_token")
-				if strings.HasPrefix(st.SQL, "CANCEL ") || strings.HasPrefix(st.SQL, "ACK ") || strings.HasPrefix(st.SQL, "NAK ") || strings.HasPrefix(st.SQL, "DEFER ") || strings.HasPrefix(st.SQL, "TERM ") {
+				if len(st.Params) == 0 {
+					continue
+				}
+				var stmt syntax.Statement
+				if i < len(parsed) && j < len(parsed[i]) {
+					stmt = parsed[i][j]
+				} else if p, err := syntax.Parse(st.SQL); err == nil {
+					stmt = p.Statement
+				}
+				if isReceiptStatement(stmt) {
 					for _, v := range st.Params {
 						if v.String != nil {
 							keep(*v.String, "a receipt")
@@ -149,4 +170,12 @@ func CheckOutputLeaks(ops []history.Op, consumes []history.ConsumeRecord, lines 
 		}
 	}
 	return vs
+}
+
+func isReceiptStatement(stmt syntax.Statement) bool {
+	switch stmt.(type) {
+	case *syntax.Cancel, *syntax.Settle:
+		return true
+	}
+	return false
 }

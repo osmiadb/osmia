@@ -759,9 +759,9 @@ func (c *TxChecker) checkAutoIncrementReads() {
 			continue
 		}
 		res := results(op)
-		for j, st := range op.Request.Steps() {
-			body, cross := strings.CutPrefix(st.SQL, "CROSS TENANT ")
-			if body != workload.AutoIncrementsSQL || j >= len(res) {
+		for j, stmt := range c.statements[i] {
+			cross, ok := isAutoIncrementsRead(stmt)
+			if !ok || j >= len(res) {
 				continue
 			}
 			if done == nil {
@@ -779,6 +779,40 @@ func (c *TxChecker) checkAutoIncrementReads() {
 			c.checkAutoIncrementRows(i, op, done, t, pos, res[j], tn, cross)
 		}
 	}
+}
+
+// isAutoIncrementsRead reports whether stmt is workload.AutoIncrementsSQL,
+// with or without CROSS TENANT.
+func isAutoIncrementsRead(stmt syntax.Statement) (cross, ok bool) {
+	q, isQ := stmt.(*syntax.Query)
+	if !isQ || q.ExcludingFenced || len(q.Selects) != 1 || q.Selects[0].From == nil || len(q.OrderBy) != 0 || q.Limit != nil {
+		return false, false
+	}
+	sel := q.Selects[0]
+	tn, isTN := sel.From.First.(*syntax.TableName)
+	if !isTN || tn.Name.Schema == nil || tn.Name.Schema.Name != "system" || tn.Name.Name.Name != "auto_increments" {
+		return false, false
+	}
+	wantCols := []string{"table_name", "column_name", "tenant_type", "tenant", "last_value"}
+	if sel.Distinct || len(sel.Items) != len(wantCols) {
+		return false, false
+	}
+	for k, want := range wantCols {
+		col, isCol := sel.Items[k].Expr.(*syntax.ColumnRef)
+		if sel.Items[k].Star || sel.Items[k].Alias != nil || !isCol || len(col.Parts) != 1 || col.Parts[0].Name != want {
+			return false, false
+		}
+	}
+	w, isBin := sel.Where.(*syntax.Binary)
+	if !isBin || w.Op != syntax.OpEq {
+		return false, false
+	}
+	col, isCol := w.L.(*syntax.ColumnRef)
+	lit, isLit := w.R.(*syntax.Literal)
+	if !isCol || len(col.Parts) != 1 || col.Parts[0].Name != "table_name" || !isLit || lit.Kind != syntax.LiteralString || lit.Text != workload.ApTable {
+		return false, false
+	}
+	return q.CrossTenant, true
 }
 
 // checkAutoIncrementRows checks the result res of the read of

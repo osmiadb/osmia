@@ -23,6 +23,8 @@ import (
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
 
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+
 	"github.com/osmiadb/osmia/internal/cli"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	clidefs "github.com/osmiadb/osmia/internal/gen/defs/cli"
@@ -58,8 +60,8 @@ func pickSQLCLIPageTarget(seed Seed, plan workload.TxLoad, h []history.Event, li
 		if !ok {
 			continue
 		}
-		tbl, ok := strings.CutPrefix(q.Step.SQL, "SELECT * FROM ")
-		if !ok || strings.ContainsAny(tbl, " ") {
+		tbl, ok := plainSelectAllTable(q.Step.SQL)
+		if !ok {
 			continue
 		}
 		byTable[tbl] = op.Response.Results[0]
@@ -329,4 +331,24 @@ func jsonValueMatches(want history.Value, raw jsontext.Value) bool {
 	default:
 		return false
 	}
+}
+
+func plainSelectAllTable(sql string) (string, bool) {
+	p, err := syntax.Parse(sql)
+	if err != nil {
+		return "", false
+	}
+	q, ok := p.Statement.(*syntax.Query)
+	if !ok || q.CrossTenant || q.ExcludingFenced || len(q.Selects) != 1 || q.Selects[0].Where != nil || len(q.OrderBy) != 0 || q.Limit != nil {
+		return "", false
+	}
+	sel := q.Selects[0]
+	if sel.Distinct || len(sel.Items) != 1 || !sel.Items[0].Star || sel.Items[0].Table != nil || sel.From == nil || sel.From.Unnest != nil {
+		return "", false
+	}
+	tn, ok := sel.From.First.(*syntax.TableName)
+	if !ok || tn.Name.Schema != nil {
+		return "", false
+	}
+	return tn.Name.Name.Name, true
 }

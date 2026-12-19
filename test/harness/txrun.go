@@ -129,7 +129,7 @@ func runServerLives(ctx context.Context, seed Seed, dir string, res *Result) err
 // committed entry. Then checkServerRun also checks the state of that
 // checkpoint, and with serial, it runs the serial run. ends is what the
 // lives did.
-func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean, serial bool, ends workload.LifeEnds) error {
+func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean, serial bool, ends workload.LifeEnds, logLines []check.LogLine) (err error) {
 	mr, err := readMultiCommits(ctx, filepath.Join(dataDir, serverWALDir), filepath.Join(dir, removedWALDir), filepath.Join(dir, "readback"))
 	if v, ok := check.EngineFailure(err); ok {
 		res.Violations = append(res.Violations, v)
@@ -162,7 +162,12 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 		return fmt.Errorf("check the history: %w", err)
 	}
 	res.Violations = append(res.Violations, tc.Violations()...)
-	res.Violations = append(res.Violations, check.CheckAnalytics(ops)...)
+	res.Violations = append(res.Violations, tc.CheckAnalytics()...)
+	defer func() {
+		if err == nil {
+			res.Violations = append(res.Violations, tc.CheckOutputLeaks(res.Consumes, logLines)...)
+		}
+	}()
 	res.Violations = append(res.Violations, check.CheckCatalogSync(mr.frames, ops)...)
 	res.Violations = append(res.Violations, check.CheckOnlineChanges(mr.frames, ops)...)
 

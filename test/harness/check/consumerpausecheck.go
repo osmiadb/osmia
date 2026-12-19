@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
 // The checks of the pauses of the Consumers and the Queues run on the record
@@ -199,11 +200,11 @@ func describePause(paused bool) string {
 // checkPauseStats checks each read of the state of a target that succeeded
 // against the spans in which the target has a known state.
 func (c *TxChecker) checkPauseStats(spans map[string][]settledSpan) {
-	for _, op := range c.ops {
-		if op.Request == nil || op.Outcome != history.OK || len(op.Request.Steps()) != 1 || op.Response == nil || len(op.Response.Results) != 1 {
+	for i, op := range c.ops {
+		if op.Request == nil || op.Outcome != history.OK || len(c.statements[i]) != 1 || op.Response == nil || len(op.Response.Results) != 1 {
 			continue
 		}
-		target, ok := workload.PauseStatsTarget(op.Request.Steps()[0].SQL)
+		target, ok := pauseStatsTarget(c.statements[i][0])
 		if !ok {
 			continue
 		}
@@ -392,16 +393,20 @@ func (c *TxChecker) countPauseScenes(windows []*pauseWindow) {
 			}
 		}
 	}
-	for _, op := range c.ops {
+	for i, op := range c.ops {
 		if op.Request == nil || op.Outcome != history.OK || op.Response == nil {
 			continue
 		}
-		for j, st := range op.Request.Steps() {
-			target, ok := strings.CutPrefix(st.SQL, "REDRIVE FROM dead_letters(")
+		for j, stmt := range c.statements[i] {
+			rd, ok := stmt.(*syntax.Redrive)
 			if !ok || j >= len(op.Response.Results) || op.Response.Results[j].Count == 0 {
 				continue
 			}
-			target, _, _ = strings.Cut(target, ")")
+			col, ok := rd.DeadLetters.(*syntax.ColumnRef)
+			if !ok || len(col.Parts) != 1 {
+				continue
+			}
+			target := col.Parts[0].Name
 			if slices.ContainsFunc(windows, func(w *pauseWindow) bool {
 				return w.target == target && op.Invoked >= w.fromAt && op.Ended < w.toAt
 			}) {
@@ -409,4 +414,38 @@ func (c *TxChecker) countPauseScenes(windows []*pauseWindow) {
 			}
 		}
 	}
+}
+
+func pauseStatsTarget(stmt syntax.Statement) (string, bool) {
+	q, ok := stmt.(*syntax.Query)
+	if !ok || q.CrossTenant || q.ExcludingFenced || len(q.Selects) != 1 || q.Selects[0].From == nil {
+		return "", false
+	}
+	sel := q.Selects[0]
+	tn, ok := sel.From.First.(*syntax.TableName)
+	if !ok || tn.Name.Schema == nil || tn.Name.Schema.Name != "system" {
+		return "", false
+	}
+	var wantCol string
+	switch tn.Name.Name.Name {
+	case "consumer_stats":
+		wantCol = "consumer_name"
+	case "queue_stats":
+		wantCol = "queue_name"
+	default:
+		return "", false
+	}
+	w, ok := sel.Where.(*syntax.Binary)
+	if !ok || w.Op != syntax.OpEq {
+		return "", false
+	}
+	col, ok := w.L.(*syntax.ColumnRef)
+	if !ok || len(col.Parts) != 1 || col.Parts[0].Name != wantCol {
+		return "", false
+	}
+	lit, ok := w.R.(*syntax.Literal)
+	if !ok || lit.Kind != syntax.LiteralString {
+		return "", false
+	}
+	return lit.Text, true
 }

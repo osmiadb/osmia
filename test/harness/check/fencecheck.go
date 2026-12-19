@@ -496,7 +496,7 @@ func (c *TxChecker) checkFences() {
 		case op.Outcome == history.Unknown || len(c.committed[i]) > 0 && !Replayed(op):
 		case hasTn:
 			c.checkTenantFence(i, done)
-		case len(req.Steps()) == 1 && strings.HasPrefix(req.Steps()[0].SQL, "CROSS TENANT "):
+		case len(c.statements[i]) == 1 && isCrossTenantQuery(c.statements[i][0]):
 			c.checkCrossFence(i, done)
 		}
 	}
@@ -605,9 +605,10 @@ func (c *TxChecker) checkCrossFence(i int, done []int) {
 			fencedIn = append(fencedIn, ref)
 		}
 	}
+	stmt := c.statements[i][0]
 	switch {
 	case op.Outcome == history.Fail && op.Reason == reasons.TenantFenced.Reason():
-		if readsSystemViews(sql) {
+		if readsSystemViews(stmt) {
 			c.add("TX-4", "the CROSS TENANT Query %q of operation %d, which reads only system views, failed with TENANT_FENCED", sql, op.ID)
 			return
 		}
@@ -621,7 +622,7 @@ func (c *TxChecker) checkCrossFence(i int, done []int) {
 		if t := slices.IndexFunc(fencedThrough, isLoadTenant); t >= 0 {
 			c.add("TN-4", "the CROSS TENANT read %q of operation %d succeeded, and the tenant %q has a fence through its window", sql, op.ID, fencedThrough[t])
 		}
-	case strings.HasPrefix(sql, FenceCrossSQL+" WHERE "):
+	case isFenceCrossFiltered(stmt):
 		if slices.ContainsFunc(fencedThrough, isLoadTenant) {
 			c.scenes[SceneFenceCrossDisjoint]++
 		}
@@ -632,23 +633,84 @@ func (c *TxChecker) checkCrossFence(i int, done []int) {
 	}
 }
 
-// readsSystemViews reports whether each FROM and JOIN of the statement sql
-// names a system view: a fence of a tenant does not refuse such a read.
-func readsSystemViews(sql string) bool {
-	read := false
-	for _, word := range []string{" FROM ", " JOIN "} {
-		for rest := sql; ; {
-			_, after, ok := strings.Cut(rest, word)
-			if !ok {
-				break
-			}
-			if !strings.HasPrefix(after, "system.") {
-				return false
-			}
-			read, rest = true, after
+func isCrossTenantQuery(stmt syntax.Statement) bool {
+	q, ok := stmt.(*syntax.Query)
+	return ok && q.CrossTenant
+}
+
+func isFenceCrossFiltered(stmt syntax.Statement) bool {
+	q, ok := stmt.(*syntax.Query)
+	if !ok || !q.CrossTenant || q.ExcludingFenced || len(q.Selects) != 1 || q.Selects[0].Where == nil || len(q.OrderBy) != 0 || q.Limit != nil {
+		return false
+	}
+	sel := q.Selects[0]
+	if sel.Distinct || sel.From == nil || sel.From.Unnest != nil || len(sel.Items) != 2 {
+		return false
+	}
+	tn, ok := sel.From.First.(*syntax.TableName)
+	if !ok || tn.Name.Schema != nil || tn.Name.Name.Name != workload.ApTable {
+		return false
+	}
+	for k, want := range []string{"g", "id"} {
+		col, ok := sel.Items[k].Expr.(*syntax.ColumnRef)
+		if sel.Items[k].Star || sel.Items[k].Alias != nil || !ok || len(col.Parts) != 1 || col.Parts[0].Name != want {
+			return false
 		}
 	}
-	return read
+	return true
+}
+
+// readsSystemViews reports whether every FROM table of stmt names a system
+// view: a fence of a tenant does not refuse such a read.
+func readsSystemViews(stmt syntax.Statement) bool {
+	q, ok := stmt.(*syntax.Query)
+	if !ok {
+		return false
+	}
+	read := false
+	allSystem := true
+	var walkQuery func(*syntax.Query)
+	walkQuery = func(q *syntax.Query) {
+		for _, cte := range q.With {
+			walkQuery(cte.Query)
+		}
+		for _, sel := range q.Selects {
+			if sel.From != nil {
+				tn, ok := sel.From.First.(*syntax.TableName)
+				if !ok || tn.Name.Schema == nil || tn.Name.Schema.Name != "system" {
+					allSystem = false
+					return
+				}
+				read = true
+			}
+			for _, e := range []syntax.Expr{sel.Where, sel.Having} {
+				if e == nil {
+					continue
+				}
+				if err := exprQueries(e, func(sub *syntax.Query) error {
+					walkQuery(sub)
+					return nil
+				}); err != nil {
+					allSystem = false
+					return
+				}
+			}
+			for _, it := range sel.Items {
+				if it.Expr == nil {
+					continue
+				}
+				if err := exprQueries(it.Expr, func(sub *syntax.Query) error {
+					walkQuery(sub)
+					return nil
+				}); err != nil {
+					allSystem = false
+					return
+				}
+			}
+		}
+	}
+	walkQuery(q)
+	return read && allSystem
 }
 
 // isLoadTenant reports whether the tenant ref is a tenant of h_tenant, the

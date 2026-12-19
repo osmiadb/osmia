@@ -692,12 +692,11 @@ func (p *Planner) Next(rng *rand.Rand, created int) TxOp {
 		if tn == "" && rng.IntN(2) == 0 {
 			readScope = p.All()
 		}
-		step := p.Read(rng, readScope)
+		name := readScope[rng.IntN(len(readScope))]
+		step := p.readTable(rng, name)
 		// A Query without a tenant reads a table with a tenant column
 		// across the tenants.
-		if tn == "" && slices.ContainsFunc(p.TenantTables, func(name string) bool {
-			return strings.HasPrefix(step.SQL, "SELECT * FROM "+name+" ") || step.SQL == "SELECT * FROM "+name
-		}) {
+		if tn == "" && slices.Contains(p.TenantTables, name) {
 			step.SQL = "CROSS TENANT " + step.SQL
 		}
 		return TxOp{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{step}}
@@ -727,7 +726,7 @@ func (p *Planner) Next(rng *rand.Rand, created int) TxOp {
 // newly created permanent table so post-DDL reads and writes are exercised both
 // with and without x-osmia-min-catalog-version.
 func (p *Planner) postDDLFollowUp(rng *rand.Rand, op TxOp) (TxOp, bool) {
-	if op.Method != history.MethodExecuteTx || len(op.Steps) != 1 || !strings.HasPrefix(op.Steps[0].SQL, "CREATE TABLE ") {
+	if _, isDDL := ParseDDLMarker(op.Key); !isDDL || op.Method != history.MethodExecuteTx || len(op.Steps) != 1 {
 		return TxOp{}, false
 	}
 	name := CreatedTable(op.Steps[0].SQL)
@@ -860,7 +859,10 @@ func (p *Planner) Reads(rng *rand.Rand, names []string) []history.Step {
 // the keys of such a table: of the hot keys, or of the keys of the batches
 // alone.
 func (p *Planner) Read(rng *rand.Rand, names []string) history.Step {
-	name := names[rng.IntN(len(names))]
+	return p.readTable(rng, names[rng.IntN(len(names))])
+}
+
+func (p *Planner) readTable(rng *rand.Rand, name string) history.Step {
 	if rng.IntN(2) == 0 {
 		return SelectAll(name)
 	}

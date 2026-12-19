@@ -151,10 +151,7 @@ func scalarTypes() ([]types.Type, error) {
 // the tables of the load, such as decimal_12_4.
 func typeName(t types.Type) string {
 	name := strings.ToLower(t.Kind().String())
-	// The other kinds have no argument.
-	//exhaustive:ignore
-	switch t.Kind() {
-	case types.Decimal:
+	if t.Kind() == types.Decimal {
 		name += fmt.Sprintf("_%d_%d", t.Precision(), t.Scale())
 	}
 	return name
@@ -556,8 +553,6 @@ func (g valueGen) sameValue(v history.Value, t types.Type) history.Value {
 	if g.r.IntN(2) == 0 {
 		return v
 	}
-	// The values of the other kinds have one form.
-	//exhaustive:ignore
 	switch sqlmodel.KindOf(v) {
 	case types.Float64:
 		if *v.Float64 == 0 {
@@ -594,6 +589,8 @@ func (g valueGen) sameValue(v history.Value, t types.Type) history.Value {
 			return v
 		}
 		return history.TimestampValue(ts.Unix(), int32(ts.Nanosecond()+g.r.IntN(1000)))
+	case types.Int64, types.String, types.Bool, types.Uint64, types.Bytes, types.UUID,
+		types.Date, types.Interval, types.JSON, types.Array, types.Struct, types.Map, types.Nominal:
 	}
 	return v
 }
@@ -1188,13 +1185,16 @@ func (p *Planner) ktTenantRefused(rng *rand.Rand, tn string) TxOp {
 		other = ktTenants[rng.IntN(len(ktTenants))]
 	}
 	var step history.Step
+	isSelect := false
 	switch rng.IntN(5) {
 	case 0:
 		step = history.Step{SQL: "UPDATE " + KTSh + " SET v = v + 1, w = $p1 WHERE k = 0", Params: []history.Value{p.Writer()}}
 	case 1:
 		step = history.Step{SQL: "SELECT k, v, w FROM " + KTGlob + " ORDER BY k"}
+		isSelect = true
 	case 2:
 		step = p.ktRead(rng, other)
+		isSelect = true
 	case 3:
 		read := p.ktRead(rng, tn)
 		return TxOp{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{{SQL: "CROSS TENANT " + read.SQL, Params: read.Params}}, Refusal: true}
@@ -1202,7 +1202,7 @@ func (p *Planner) ktTenantRefused(rng *rand.Rand, tn string) TxOp {
 		step = history.Step{SQL: "UPDATE " + KTAcctP + " SET y = $p1 WHERE x = 0 AND y = 0", Params: []history.Value{history.Int64Value(5)}}
 		tn = ktTenants[2]
 	}
-	if rng.IntN(2) == 0 && strings.HasPrefix(step.SQL, "SELECT ") {
+	if rng.IntN(2) == 0 && isSelect {
 		return TxOp{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{step}, Refusal: true}
 	}
 	return TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, []history.Step{step}), Refusal: true}

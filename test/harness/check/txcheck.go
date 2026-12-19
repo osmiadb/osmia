@@ -1168,12 +1168,13 @@ func entryReadDiff(method string, rc entryReadCheck, got history.StepResult) str
 // commit that runs so on a candidate keeps its own statements when it
 // comes before the Meta commits after the snapshot (linearizesBefore).
 func (c *TxChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error {
-	before := c.markChecks()
-	if err := c.checkEntryAs(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps(), 0); err != nil {
+	primary, err := c.checkEntryAs(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps(), 0)
+	if err != nil {
 		return err
 	}
-	if c.clean(before) && c.entryReadsMatch(before, i) {
-		return c.recordSharedSeen(lsn, c.statements[i], 0, c.sameResultsAt(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps(), before))
+	if primary.clean() && c.entryReadsMatch(primary, i) {
+		c.commitProbe(lsn, primary)
+		return c.recordSharedSeen(lsn, c.statements[i], 0, c.sameResultsAt(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps(), primary))
 	}
 	sid := ""
 	if s := c.shardOf[lsn]; c.multiShard && s != "" && s != shardmap.MetaID && s != shardmap.GlobalID {
@@ -1181,11 +1182,12 @@ func (c *TxChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 	}
 	if sid != "" && c.readsShared(c.statements[i]) {
 		for _, s0 := range c.sharedCommitCandidates(ids.ShardID(sid), lsn) {
-			c.resetChecks(before, lsn)
-			if err := c.checkEntryAs(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps(), s0); err != nil {
+			cand, err := c.checkEntryAs(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps(), s0)
+			if err != nil {
 				return err
 			}
-			if c.clean(before) && c.entryReadsMatch(before, i) {
+			if cand.clean() && c.entryReadsMatch(cand, i) {
+				c.commitProbe(lsn, cand)
 				return c.recordSharedSeen(lsn, c.statements[i], s0, nil)
 			}
 		}
@@ -1198,23 +1200,25 @@ func (c *TxChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 		if !ok {
 			continue
 		}
-		c.resetChecks(before, lsn)
-		if err := c.checkEntryAs(lsn, i, ch, stmts, steps, 0); err != nil {
+		cand, err := c.checkEntryAs(lsn, i, ch, stmts, steps, 0)
+		if err != nil {
 			return err
 		}
-		if c.clean(before) && c.entryReadsMatch(before, i) {
+		if cand.clean() && c.entryReadsMatch(cand, i) {
+			c.commitProbe(lsn, cand)
 			c.bindRenamed(lsn, i, ch, steps, stmts)
-			return c.recordSharedSeen(lsn, stmts, 0, c.sameResultsAt(lsn, i, ch, stmts, steps, before))
+			return c.recordSharedSeen(lsn, stmts, 0, c.sameResultsAt(lsn, i, ch, stmts, steps, cand))
 		}
 		if sid == "" || !c.readsShared(stmts) {
 			continue
 		}
 		for _, s0 := range c.renamedSharedCandidates(ids.ShardID(sid), lsn, at) {
-			c.resetChecks(before, lsn)
-			if err := c.checkEntryAs(lsn, i, ch, stmts, steps, s0); err != nil {
+			cand, err := c.checkEntryAs(lsn, i, ch, stmts, steps, s0)
+			if err != nil {
 				return err
 			}
-			if c.clean(before) && c.entryReadsMatch(before, i) {
+			if cand.clean() && c.entryReadsMatch(cand, i) {
+				c.commitProbe(lsn, cand)
 				if c.linearizesBefore(lsn, i, ids.ShardID(sid), at) {
 					c.beforeMeta[lsn] = at
 				} else {
@@ -1224,8 +1228,8 @@ func (c *TxChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 			}
 		}
 	}
-	c.resetChecks(before, lsn)
-	return c.checkEntryAs(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps(), 0)
+	c.commitProbe(lsn, primary)
+	return nil
 }
 
 // bindRenamed keeps the statements stmts, whose steps are steps, with which
@@ -1242,29 +1246,21 @@ func (c *TxChecker) bindRenamed(lsn logentry.LSN, i int, ch *entryChanges, steps
 // sameResultsAt returns a function that reports whether the statements stmts
 // of operation i, whose steps are steps, run on the state before the entry at
 // lsn with the reads of SHARED tables on the Shard 0 state at a given LSN,
-// give the changes ch of the entry, and the results that the checks after
-// before found for them on the state before the entry. The function takes
-// back what its run of the checks finds.
-func (c *TxChecker) sameResultsAt(lsn logentry.LSN, i int, ch *entryChanges, stmts []syntax.Statement, steps []history.Step, before checkMark) func(logentry.LSN) (bool, error) {
+// give the changes ch of the entry and the read/page results in want. Probing
+// leaves TxChecker unchanged.
+func (c *TxChecker) sameResultsAt(lsn logentry.LSN, i int, ch *entryChanges, stmts []syntax.Statement, steps []history.Step, want ProbeOutcome) func(logentry.LSN) (bool, error) {
 	return func(sharedLSN logentry.LSN) (bool, error) {
-		found := c.markChecks()
-		origins, hadOrigins := c.nowOrigins[lsn]
-		defer func() {
-			c.resetChecks(found, lsn)
-			if hadOrigins {
-				c.nowOrigins[lsn] = origins
-			}
-		}()
-		if err := c.checkEntryAs(lsn, i, ch, stmts, steps, sharedLSN); err != nil {
+		probe, err := c.checkEntryAs(lsn, i, ch, stmts, steps, sharedLSN)
+		if err != nil {
 			return false, err
 		}
 		sameRead := func(a, b entryReadCheck) bool {
 			return a.step == b.step && reflect.DeepEqual(a.res, b.res) && reflect.DeepEqual(a.rows, b.rows)
 		}
 		samePage := func(a, b entryPageCheck) bool { return a.step == b.step && reflect.DeepEqual(a.ps, b.ps) }
-		return c.clean(found) &&
-			slices.EqualFunc(c.entryReads[before.reads:found.reads], c.entryReads[found.reads:], sameRead) &&
-			slices.EqualFunc(c.entryPages[before.pages:found.pages], c.entryPages[found.pages:], samePage), nil
+		return probe.clean() &&
+			slices.EqualFunc(want.reads, probe.reads, sameRead) &&
+			slices.EqualFunc(want.pages, probe.pages, samePage), nil
 	}
 }
 
@@ -1396,34 +1392,15 @@ func (c *TxChecker) attribute(commits []history.Commit) ([]decodedCommit, error)
 	return out, nil
 }
 
-// checkMark is how far the checks went: the numbers of the violations and
-// of the reads that they found, and the counts of the scenes.
-type checkMark struct {
-	violations, reads, pages int
-	scenes                   Scenes
-}
-
-// markChecks returns how far the checks went.
-func (c *TxChecker) markChecks() checkMark {
-	return checkMark{violations: len(c.violations), reads: len(c.entryReads), pages: len(c.entryPages), scenes: maps.Clone(c.scenes)}
-}
-
-// clean reports whether the checks found no violation after m.
-func (c *TxChecker) clean(m checkMark) bool { return len(c.violations) == m.violations }
-
-// resetChecks takes back what the checks of the entry at lsn found after m.
-func (c *TxChecker) resetChecks(m checkMark, lsn logentry.LSN) {
-	c.violations, c.entryReads, c.entryPages, c.scenes = c.violations[:m.violations], c.entryReads[:m.reads], c.entryPages[:m.pages], maps.Clone(m.scenes)
-	delete(c.nowOrigins, lsn)
-}
-
 // checkEntryAs is checkEntry with the statements stmts, whose steps are
 // steps, in place of the statements of operation i. When sharedLSN is non-zero,
-// reads of SHARED tables use their Shard 0 state at sharedLSN.
-func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmts []syntax.Statement, steps []history.Step, sharedLSN logentry.LSN) error {
+// reads of SHARED tables use their Shard 0 state at sharedLSN. It collects its
+// findings in the returned ProbeOutcome without mutating TxChecker.
+func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmts []syntax.Statement, steps []history.Step, sharedLSN logentry.LSN) (ProbeOutcome, error) {
+	var out ProbeOutcome
 	op := c.ops[i]
 	add := func(invariant, format string, args ...any) {
-		c.add(invariant, "the committed entry at LSN %d of the transaction of operation %d %s", lsn, op.ID, fmt.Sprintf(format, args...))
+		out.addViolation(invariant, "the committed entry at LSN %d of the transaction of operation %d %s", lsn, op.ID, fmt.Sprintf(format, args...))
 	}
 	opTn, _ := op.Request.Tenant.Get()
 	b := newBatchRun(c.model, ch, opTn)
@@ -1439,13 +1416,13 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 			if q, ok := s.(*syntax.Query); ok {
 				ps, err := b.readPaged(q, steps[j].Params)
 				if sqlmodel.NotRun(err) {
-					return fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
+					return out, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
 				}
 				if err != nil {
 					add("TX-3", "has its paginated statement %d, which fails on the state before the entry: %v", j, err)
-					return nil
+					return out, nil
 				}
-				c.entryPages = append(c.entryPages, entryPageCheck{
+				out.pages = append(out.pages, entryPageCheck{
 					lsn: lsn, op: i, step: j, stepSpec: steps[j], ps: ps,
 				})
 				continue
@@ -1454,27 +1431,27 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 		res, err := b.run(s, steps[j].Params)
 		rows := b.takeOutcomes()
 		if sqlmodel.NotRun(err) {
-			return fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
+			return out, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
 		}
 		if err != nil {
 			add("TX-3", "has its statement %d, which fails on the state before the entry: %v", j, err)
-			return nil
+			return out, nil
 		}
 		if n, ok := modelCount(res, rows); ok && steps[j].Assert != nil && !steps[j].Assert.Holds(n) {
 			add("TX-3", "has its statement %d, whose count on the state before the entry is %d, which does not pass its assert %s %d: the statement fails with ASSERTION_FAILED", j, n, steps[j].Assert.Kind, steps[j].Assert.N)
-			return nil
+			return out, nil
 		}
 		if res != nil || rows != nil {
 			what := "read"
 			if _, read := s.(*syntax.Query); !read {
 				what = "statement with RETURNING"
 			}
-			c.entryReads = append(c.entryReads, entryReadCheck{
+			out.reads = append(out.reads, entryReadCheck{
 				lsn: lsn, op: i, step: j, what: what, res: res, rows: rows,
 			})
 		}
 	}
-	c.scenes[SceneManagerAndReports] += uint64(b.selfDeletes)
+	out.addScene(SceneManagerAndReports, uint64(b.selfDeletes))
 	for _, w := range b.wrong {
 		add("TX-2", "%s", w)
 	}
@@ -1483,8 +1460,8 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 			add("TX-2", "%s", w)
 		}
 	}
-	c.checkAlters(lsn, b, ch, add)
-	c.checkEventAlters(lsn, b, ch, add)
+	c.checkAlters(lsn, b, ch, add, out.addNowOrigin)
+	c.checkEventAlters(lsn, b, ch, add, out.addNowOrigin)
 	created := b.ddl.CreatedTables()
 	createdTypes := b.ddl.CreatedTypes()
 	altered := b.ddl.Altered()
@@ -1583,7 +1560,7 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 	c.checkConsumerDefs(b, ch, add)
 	createdSchedule, err := c.checkScheduleDefs(lsn, b, ch, stmts, add)
 	if err != nil {
-		return fmt.Errorf("operation %d: %w", op.ID, err)
+		return out, fmt.Errorf("operation %d: %w", op.ID, err)
 	}
 	for id, d := range ch.streams {
 		if !slices.Contains(slices.Collect(maps.Values(ch.streamNames)), id) && !attachesConsumer(b, d) && !c.model.events.hist.Owns(id) {
@@ -1617,7 +1594,7 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 			add("TX-2", "deletes the range [%x, %x), which no statement of the batch deletes", r.Lower, r.Upper)
 		}
 	}
-	return nil
+	return out, nil
 }
 
 // rangeKey is a range of keys as a key of a map.

@@ -2,7 +2,6 @@ package check
 
 import (
 	"slices"
-	"strings"
 
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
@@ -122,8 +121,8 @@ func CountRuleScenes(ops []history.Op, events int) Scenes {
 			continue
 		}
 		if op.Request.Method() == history.MethodQuery && !op.Request.Tenant.IsSome() && op.Outcome == history.OK && len(op.Request.Steps()) == 1 &&
-			strings.HasPrefix(op.Request.Steps()[0].SQL, "CROSS TENANT "+workload.PathsAndChildren) && op.Response != nil && len(op.Response.Results) == 1 &&
-			len(op.Response.Results[0].Rows) > 0 {
+			op.Response != nil && len(op.Response.Results) == 1 && len(op.Response.Results[0].Rows) > 0 &&
+			isCrossTenantPathsAndChildren(op.Request.Steps()[0].SQL) {
 			s[ScenePathsWithoutTenant]++
 		}
 		if op.Request.Method() == history.MethodQuery {
@@ -176,6 +175,26 @@ func CountRuleScenes(ops []history.Op, events int) Scenes {
 		}
 	}
 	return s
+}
+
+// isCrossTenantPathsAndChildren reports whether sql is a CROSS TENANT query
+// with the projection and FROM target of workload.PathsAndChildren.
+func isCrossTenantPathsAndChildren(sql string) bool {
+	p, err := syntax.Parse(sql)
+	if err != nil {
+		return false
+	}
+	q, ok := p.Statement.(*syntax.Query)
+	if !ok || !q.CrossTenant || len(q.Selects) != 1 || q.Selects[0].From == nil {
+		return false
+	}
+	sel := q.Selects[0]
+	tbl, ok := sel.From.First.(*syntax.TableName)
+	if !ok || tbl.Name.Schema != nil || tbl.Name.Name.Name != workload.EmTable || len(sel.Items) != 5 {
+		return false
+	}
+	_, isArray := sel.Items[4].Expr.(*syntax.ArrayQuery)
+	return isArray && sel.Items[4].Alias != nil && sel.Items[4].Alias.Name == "rs"
 }
 
 // read notes what the statement step of a batch with the tenant ID tn does

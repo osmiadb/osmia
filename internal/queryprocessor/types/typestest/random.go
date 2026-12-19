@@ -21,11 +21,13 @@ var scalarKinds = append(append([]types.Kind{}, KeyKinds...), types.JSON)
 // for DECIMAL, one with arguments from r.
 func KeyType(r *rand.Rand, k types.Kind) types.Type {
 	// The other kinds have no argument.
-	//exhaustive:ignore
 	switch k {
 	case types.Decimal:
 		p := 1 + r.IntN(decimal.MaxDigits)
 		return Must(types.DecimalOf(p, r.IntN(p+1)))
+	case types.Bool, types.Int64, types.Uint64, types.Float64, types.String,
+		types.Bytes, types.UUID, types.Timestamp, types.Date, types.Interval,
+		types.JSON, types.Array, types.Struct, types.Map, types.Nominal:
 	}
 	return types.Of(k)
 }

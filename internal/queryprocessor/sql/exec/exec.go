@@ -802,7 +802,6 @@ func columnPos(cols []catalog.Column, id catalog.ColumnID) int {
 
 func useTypeNominal(tx SchemaUseRecorder, t types.Type) {
 	t = t.NonNull()
-	//exhaustive:ignore
 	switch t.Kind() {
 	case types.Nominal:
 		target := t.NominalTarget()
@@ -818,6 +817,9 @@ func useTypeNominal(tx SchemaUseRecorder, t types.Type) {
 		for _, f := range t.Fields() {
 			useTypeNominal(tx, f.Type)
 		}
+	case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
+		types.String, types.Bytes, types.UUID, types.Timestamp, types.Date,
+		types.Interval, types.JSON:
 	}
 }
 

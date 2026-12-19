@@ -275,7 +275,6 @@ func keyValues(t *catalog.Table, pk []types.Value) ([]tablekey.Value, error) {
 func keyValue(t types.Type, v types.Value) (tablekey.Value, error) {
 	t = t.ValueType()
 	// A key holds the kinds with an order. The others fail after the switch.
-	//exhaustive:ignore
 	switch t.Kind() {
 	case types.Bool:
 		return tablekey.Bool(v.AsBool()), nil
@@ -303,6 +302,7 @@ func keyValue(t types.Type, v types.Value) (tablekey.Value, error) {
 		return tablekey.Int64(int64(v.AsDate().Days())), nil
 	case types.Interval:
 		return tablekey.Int64(v.AsInterval().Micros()), nil
+	case types.JSON, types.Array, types.Struct, types.Map, types.Nominal:
 	}
 	return tablekey.Value{}, fmt.Errorf("a key has no value of the type %s", t)
 }
@@ -508,7 +508,6 @@ func (d *rowDecoder) tenantValue(t *catalog.Table, kt keyspace.Tenant) (types.Va
 func keyValueOf(t types.Type, v tablekey.Value) (types.Value, error) {
 	t = t.ValueType()
 	// The kinds with an order are in a key. TIMESTAMP, DATE, and INTERVAL take the path after the switch.
-	//exhaustive:ignore
 	switch t.Kind() {
 	case types.Bool:
 		return types.BoolValue(v.AsBool()), nil
@@ -530,6 +529,7 @@ func keyValueOf(t types.Type, v tablekey.Value) (types.Value, error) {
 		return types.BytesValue(v.AsString()), nil
 	case types.UUID:
 		return types.UUIDValue(v.AsBytes16()), nil
+	case types.Timestamp, types.Date, types.Interval, types.JSON, types.Array, types.Struct, types.Map, types.Nominal:
 	}
 	return timeValue(t, v.AsInt64())
 }
@@ -559,7 +559,6 @@ func decimalValue(t types.Type, hi int64, lo uint64) (types.Value, error) {
 // of t.
 func timeValue(t types.Type, n int64) (types.Value, error) {
 	// The other kinds have no value of an integer, and fail after the switch.
-	//exhaustive:ignore
 	switch t.Kind() {
 	case types.Timestamp:
 		if ts, ok := timeval.TimestampFromMicros(n); ok {
@@ -576,6 +575,9 @@ func timeValue(t types.Type, n int64) (types.Value, error) {
 			return types.IntervalValue(iv), nil
 		}
 		return types.Value{}, fmt.Errorf("the INTERVAL value is outside the range of INTERVAL")
+	case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
+		types.String, types.Bytes, types.UUID, types.JSON, types.Array,
+		types.Struct, types.Map, types.Nominal:
 	}
 	return types.Value{}, fmt.Errorf("the type %s has no value of an integer", t)
 }
@@ -724,7 +726,6 @@ func BytesSize(n int) int { return uvarintLen(uint64(n)+1) + n }
 func valueSize(v types.Value) int {
 	// A value has the kind of the values of its type: a REF has the kind of
 	// its key.
-	//exhaustive:ignore
 	switch v.Kind() {
 	case types.Bool:
 		return 1
@@ -776,6 +777,7 @@ func valueSize(v types.Value) int {
 			}
 		}
 		return n
+	case types.Nominal:
 	}
 	return 0
 }
@@ -796,7 +798,6 @@ func appendField(dst []byte, c catalog.Column, v types.Value) []byte {
 func payloadSize(t types.Type, v types.Value) int {
 	t = t.ValueType()
 	// The size of the other kinds does not depend on the type: valueSize gives it.
-	//exhaustive:ignore
 	switch t.Kind() {
 	case types.Decimal:
 		hi, lo, _ := v.AsDecimal().Unscaled(t.Scale())
@@ -823,6 +824,9 @@ func payloadSize(t types.Type, v types.Value) int {
 			}
 		}
 		return n
+	case types.Bool, types.Int64, types.Uint64, types.Float64, types.String,
+		types.Bytes, types.UUID, types.Timestamp, types.Date, types.Interval,
+		types.JSON, types.Nominal:
 	}
 	return valueSize(v)
 }

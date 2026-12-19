@@ -56,8 +56,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"maps"
-	"reflect"
 	"slices"
+	"unsafe"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -67,8 +67,8 @@ import (
 )
 
 var (
-	sizeOfItem  = int64(reflect.TypeFor[Item]().Size())
-	sizeOfEntry = int64(reflect.TypeFor[commitrequest.KeyValue]().Size())
+	sizeOfItem  = int64(uintptr(unsafe.Sizeof(*new(Item))))
+	sizeOfEntry = int64(uintptr(unsafe.Sizeof(*new(commitrequest.KeyValue))))
 )
 
 // PointID returns the ID of the item of key.

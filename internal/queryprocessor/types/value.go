@@ -309,7 +309,6 @@ func Compare(a, b Value) int {
 		panic(fmt.Sprintf("types: compare a value of the kind %s with a value of the kind %s", a.kindName(), b.kindName()))
 	}
 	// The check above refuses the kinds without an order.
-	//exhaustive:ignore
 	switch a.kind {
 	case Bool, Uint64:
 		return cmp.Compare(a.i, b.i)
@@ -326,6 +325,7 @@ func Compare(a, b Value) int {
 			return c
 		}
 		return cmp.Compare(a.j, b.j)
+	case JSON, Array, Struct, Map, Nominal:
 	}
 	panic(fmt.Sprintf("types: compare values of the kind %s", a.kind))
 }

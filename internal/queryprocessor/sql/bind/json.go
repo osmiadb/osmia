@@ -109,8 +109,6 @@ func (b binder) compileJSONParamPostfix(e *syntax.Fold, sc *scope) (*Expr, error
 // "" when it has one. A part without a type, such as the elements of
 // ARRAY[], has no value, so it needs none.
 func noJSON(t types.Type) string {
-	// The other kinds have no part, and have a value of JSON.
-	//exhaustive:ignore
 	switch t.Kind() {
 	case types.Array:
 		return noJSON(t.Elem())
@@ -128,6 +126,9 @@ func noJSON(t types.Type) string {
 				return why
 			}
 		}
+	case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
+		types.String, types.Bytes, types.UUID, types.Timestamp, types.Date,
+		types.Interval, types.JSON, types.Nominal:
 	}
 	return ""
 }

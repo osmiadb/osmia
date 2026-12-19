@@ -525,7 +525,6 @@ func rawCmp(c orderCol, v *colpart.Vec, i int, k rawKey) (r int, ok bool) {
 		}
 		return 1, true
 	}
-	//exhaustive:ignore
 	switch v.Kind {
 	case colpart.KindBool:
 		r = cmpBool(v.Bools[i], k.v.AsBool())
@@ -549,7 +548,7 @@ func rawCmp(c orderCol, v *colpart.Vec, i int, k rawKey) (r int, ok bool) {
 			return 0, false
 		}
 		r = bytes.Compare(v.Strings.At(i), []byte(k.v.AsString()))
-	default:
+	case colpart.KindInvalid:
 		return 0, false
 	}
 	if c.desc {
@@ -670,7 +669,6 @@ func (sel *selector) down(i int) {
 // width.
 func fixedWidth(t types.Type) (int, bool) {
 	var v types.Value
-	//exhaustive:ignore
 	switch t.ValueType().Kind() {
 	case types.Bool:
 		v = types.BoolValue(false)
@@ -692,7 +690,7 @@ func fixedWidth(t types.Type) (int, bool) {
 		// Each DECIMAL value of the column is a 128-bit integer at the scale
 		// of the column.
 		return encodedWidth(tablekey.Int128(0, 0))
-	default:
+	case types.String, types.Bytes, types.JSON, types.Array, types.Struct, types.Map, types.Nominal:
 		return 0, false
 	}
 	kv, err := keyValue(t, v)

@@ -204,7 +204,6 @@ func validateValue(v types.Value, t types.Type, anyDecimal bool) error {
 		return err
 	}
 	// The other scalar kinds require no structural or range check beyond kind.
-	//exhaustive:ignore
 	switch vt.Kind() {
 	case types.Decimal:
 		if !anyDecimal && !v.AsDecimal().FitsIn(vt.Precision(), vt.Scale()) {
@@ -253,6 +252,8 @@ func validateValue(v types.Value, t types.Type, anyDecimal bool) error {
 				return withinPart(err, "the field "+f.Name+" of the Struct")
 			}
 		}
+	case types.Bool, types.Int64, types.Uint64, types.Float64, types.Bytes,
+		types.UUID, types.Timestamp, types.Date, types.Interval, types.JSON, types.Nominal:
 	}
 	return nil
 }

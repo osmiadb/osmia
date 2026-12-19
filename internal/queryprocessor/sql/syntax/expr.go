@@ -150,8 +150,6 @@ var cmpOps = map[tokenKind]BinaryOp{
 // or 0 when the next token begins no operator after an operand.
 func (p *parser) infixPrec() int {
 	t := p.peek()
-	// The other kinds take the path after the switch.
-	//exhaustive:ignore
 	switch t.kind {
 	case tKeyword:
 		switch t.text {
@@ -188,6 +186,8 @@ func (p *parser) infixPrec() int {
 		return precMul
 	case tLBracket, tDot, tArrow, tArrowText:
 		return precPostfix
+	case tEOF, tQuotedIdent, tInt, tDecimal, tFloat, tString, tBytes, tParam,
+		tComma, tSemicolon, tLParen, tRParen, tRBracket, tFatArrow:
 	}
 	return 0
 }
@@ -319,8 +319,6 @@ func (p *parser) rangeOp(x Expr) Expr {
 // postfix parses [i], .name, .(...), ->'k', or ->>'k' after an operand.
 func (p *parser) postfix() Step {
 	t := p.advance()
-	// The other kinds take the path after the switch.
-	//exhaustive:ignore
 	switch t.kind {
 	case tLBracket:
 		p.enter()
@@ -340,6 +338,9 @@ func (p *parser) postfix() Step {
 			op = OpJSONText
 		}
 		return Step{At: t.pos, Op: op, Y: &Literal{At: k.pos, Kind: LiteralString, Text: k.text}}
+	case tEOF, tIdent, tQuotedIdent, tKeyword, tInt, tDecimal, tFloat, tString, tBytes, tParam,
+		tComma, tSemicolon, tLParen, tRParen, tRBracket, tPlus, tMinus, tStar, tSlash, tPercent,
+		tEq, tNe, tLt, tLe, tGt, tGe, tConcat, tFatArrow:
 	}
 	panic("postfix: not a postfix operator")
 }
@@ -413,8 +414,6 @@ var literalKinds = map[tokenKind]LiteralKind{
 // primary parses an operand without operators.
 func (p *parser) primary() Expr {
 	t := p.peek()
-	// The other kinds take the path after the switch.
-	//exhaustive:ignore
 	switch t.kind {
 	case tInt, tDecimal, tFloat, tString, tBytes:
 		p.advance()
@@ -483,6 +482,9 @@ func (p *parser) primary() Expr {
 		return p.columnRef()
 	case tQuotedIdent:
 		return p.columnRef()
+	case tEOF, tComma, tSemicolon, tDot, tRParen, tLBracket, tRBracket,
+		tPlus, tMinus, tStar, tSlash, tPercent, tEq, tNe, tLt, tLe, tGt, tGe,
+		tConcat, tArrow, tArrowText, tFatArrow:
 	}
 	p.unexpected("an expression")
 	return nil
@@ -699,8 +701,6 @@ func (p *parser) typ() *Type {
 	}
 	p.advance()
 	typ := &Type{At: t.pos, Kind: kind}
-	// The other kinds take the path after the switch.
-	//exhaustive:ignore
 	switch kind {
 	case TypeDecimal:
 		p.expect(tLParen)
@@ -737,6 +737,8 @@ func (p *parser) typ() *Type {
 		}
 		p.leave()
 		p.expect(tRParen)
+	case TypeBool, TypeInt64, TypeUint64, TypeFloat64, TypeString, TypeBytes,
+		TypeUUID, TypeTimestamp, TypeDate, TypeInterval, TypeJSON, TypeNamed:
 	}
 	return typ
 }

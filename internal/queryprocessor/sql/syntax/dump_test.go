@@ -76,14 +76,13 @@ func dumpTo(b *strings.Builder, n any) {
 		dumpTo(b, n.First)
 		for _, s := range n.Steps {
 			b.WriteByte(' ')
-			// The other operators keep their right operand in Y.
-			//exhaustive:ignore
 			switch s.Op {
 			case OpField:
 				dumpTo(b, s.Name)
 			case OpProject:
 				w("(%s)", dumpProjectItems(s.Project))
-			default:
+			case OpAdd, OpSub, OpMul, OpDiv, OpMod, OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
+				OpDistinct, OpNotDistinct, OpJSON, OpJSONText, OpIndex:
 				dumpTo(b, s.Y)
 			}
 			b.WriteByte(')')

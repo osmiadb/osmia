@@ -2,7 +2,6 @@ package exec
 
 import (
 	"fmt"
-	"reflect"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -13,11 +12,11 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-// The executor runs each kind of node of a plan with one function, which
-// the file of the node registers at init, with register. A node pushes its
-// rows: its function calls the receiver with each row, and the receiver
-// says whether it takes more. So a node above stops the nodes under it
-// after the rows that it needs.
+// The executor runs each kind of node of a plan via nodeHandlers, a
+// plan.NodeHandlers struct checked at compile time for every production
+// plan.Node type. A node pushes its rows: its function calls the receiver
+// with each row, and the receiver says whether it takes more. So a node
+// above stops the nodes under it after the rows that it needs.
 //
 // A row that a node passes never changes after the call, so the receiver
 // can keep it. A node that keeps rows counts them in the account of the
@@ -30,45 +29,57 @@ import (
 // receiver takes no more row, and the node then stops, without an error.
 type emit func(row []types.Value, size int) (bool, error)
 
-// runner runs a node of one type: it calls out with each row of the node n,
-// until out returns false. env is the Env of the run of the query of n.
-// left is the row of the items of FROM before n, when n is an item of a
-// join, and nil otherwise: the expressions that a node evaluates when it
-// starts, such as the ends of the range of a scan, read it. left does not
-// change while the node runs, and the node does not keep it after that.
-type runner[N plan.Node] func(r *run, n N, env *bind.Env, left []types.Value, out emit) error
-
-// runners holds the function that runs the nodes of each type.
-var runners = map[reflect.Type]runner[plan.Node]{}
-
-// register makes f the function that runs the nodes of the type N. It
-// panics when the type has a function: such a mistake stops each program
-// and each test of the package at its start.
-func register[N plan.Node](f runner[N]) {
-	t := reflect.TypeFor[N]()
-	if _, dup := runners[t]; dup {
-		panic("exec: two functions run the node " + t.String())
-	}
-	runners[t] = func(r *run, n plan.Node, env *bind.Env, left []types.Value, out emit) error {
-		return f(r, n.(N), env, left, out)
-	}
+type rowCall struct {
+	r    *run
+	env  *bind.Env
+	left []types.Value
+	out  emit
 }
 
-// rows runs the node n: it calls out with each row of n, until out returns
-// false. env and left are those of runner.
-func (r *run) rows(n plan.Node, env *bind.Env, left []types.Value, out emit) error {
-	f, ok := runners[reflect.TypeOf(n)]
-	if !ok {
-		return fmt.Errorf("the executor has no function for the node %T", n)
-	}
-	return f(r, n, env, left, out)
-}
+var nodeHandlers plan.NodeHandlers[rowCall, error]
 
 func init() {
-	register((*run).oneRow)
-	register((*run).filter)
-	register((*run).limit)
-	register((*run).project)
+	nodeHandlers = plan.NodeHandlers[rowCall, error]{
+		OneRow:         func(c rowCall, n *plan.OneRow) error { return c.r.oneRow(n, c.env, c.left, c.out) },
+		Filter:         func(c rowCall, n *plan.Filter) error { return c.r.filter(n, c.env, c.left, c.out) },
+		Sort:           func(c rowCall, n *plan.Sort) error { return c.r.sort(n, c.env, c.left, c.out) },
+		Limit:          func(c rowCall, n *plan.Limit) error { return c.r.limit(n, c.env, c.left, c.out) },
+		Project:        func(c rowCall, n *plan.Project) error { return c.r.project(n, c.env, c.left, c.out) },
+		Materialize:    func(c rowCall, n *plan.Materialize) error { return c.r.materialize(n, c.env, c.left, c.out) },
+		Scan:           func(c rowCall, n *plan.Scan) error { return c.r.scanRows(n, c.env, c.left, c.out) },
+		StreamScan:     func(c rowCall, n *plan.StreamScan) error { return c.r.streamScan(n, c.env, c.left, c.out) },
+		DeadLetterScan: func(c rowCall, n *plan.DeadLetterScan) error { return c.r.deadLetterScan(n, c.env, c.left, c.out) },
+		UnsettledScan:  func(c rowCall, n *plan.UnsettledScan) error { return c.r.unsettledScan(n, c.env, c.left, c.out) },
+		SystemView:     func(c rowCall, n *plan.SystemView) error { return c.r.systemView(n, c.env, c.left, c.out) },
+		Join:           func(c rowCall, n *plan.Join) error { return c.r.join(n, c.env, c.left, c.out) },
+		Group:          func(c rowCall, n *plan.Group) error { return c.r.group(n, c.env, c.left, c.out) },
+		Distinct:       func(c rowCall, n *plan.Distinct) error { return c.r.distinct(n, c.env, c.left, c.out) },
+		Union:          func(c rowCall, n *plan.Union) error { return c.r.union(n, c.env, c.left, c.out) },
+		Unnest:         func(c rowCall, n *plan.Unnest) error { return c.r.unnest(n, c.env, c.left, c.out) },
+		WithScan:       func(c rowCall, n *plan.WithScan) error { return c.r.withScan(n, c.env, c.left, c.out) },
+	}
+}
+
+// testNodeRunners holds handlers registered by white-box tests for fake
+// plan.Node types outside the production set.
+var testNodeRunners []func(r *run, n plan.Node, env *bind.Env, left []types.Value, out emit) (bool, error)
+
+// rows runs the node n: it calls out with each row of n, until out returns
+// false. env is the Env of the run of the query of n. left is the row of the
+// items of FROM before n, when n is an item of a join, and nil otherwise:
+// the expressions that a node evaluates when it starts, such as the ends of
+// the range of a scan, read it. left does not change while the node runs,
+// and the node does not keep it after that.
+func (r *run) rows(n plan.Node, env *bind.Env, left []types.Value, out emit) error {
+	if err, ok := plan.MatchNode(n, rowCall{r: r, env: env, left: left, out: out}, &nodeHandlers); ok {
+		return err
+	}
+	for _, fn := range testNodeRunners {
+		if handled, err := fn(r, n, env, left, out); handled {
+			return err
+		}
+	}
+	return fmt.Errorf("the executor has no function for the node %T", n)
 }
 
 // oneRow runs a OneRow: it passes one row with no column.

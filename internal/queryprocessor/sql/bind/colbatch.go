@@ -477,7 +477,6 @@ func (c compareTerm) eval(b BatchColumns, sel colpart.Selection, out *batchTruth
 // holdsOp reports whether the comparison op holds for the result c of a
 // comparison of its operands.
 func holdsOp(op syntax.BinaryOp, c int) bool {
-	//exhaustive:ignore
 	switch op {
 	case syntax.OpEq, syntax.OpNotDistinct:
 		return c == 0
@@ -491,6 +490,8 @@ func holdsOp(op syntax.BinaryOp, c int) bool {
 		return c > 0
 	case syntax.OpGe:
 		return c >= 0
+	case syntax.OpAdd, syntax.OpSub, syntax.OpMul, syntax.OpDiv, syntax.OpMod,
+		syntax.OpJSON, syntax.OpJSONText, syntax.OpIndex, syntax.OpField, syntax.OpProject:
 	}
 	return false
 }
@@ -502,8 +503,9 @@ func vecCompare(v *colpart.Vec, w types.Value) (func(i int) int, bool) {
 	if w.IsNull() {
 		return nil, false
 	}
-	//exhaustive:ignore
 	switch v.Kind {
+	case colpart.KindInvalid:
+		return nil, false
 	case colpart.KindBool:
 		if w.Kind() != types.Bool {
 			return nil, false
@@ -512,7 +514,6 @@ func vecCompare(v *colpart.Vec, w types.Value) (func(i int) int, bool) {
 		return func(i int) int { return boolCompare(v.Bools[i], x) }, true
 	case colpart.KindInt64:
 		var x int64
-		//exhaustive:ignore
 		switch w.Kind() {
 		case types.Int64:
 			x = w.AsInt64()
@@ -522,7 +523,9 @@ func vecCompare(v *colpart.Vec, w types.Value) (func(i int) int, bool) {
 			x = int64(w.AsDate().Days())
 		case types.Interval:
 			x = w.AsInterval().Micros()
-		default:
+		case types.Bool, types.Uint64, types.Decimal, types.Float64, types.String,
+			types.Bytes, types.UUID, types.JSON, types.Array, types.Struct,
+			types.Map, types.Nominal:
 			return nil, false
 		}
 		return func(i int) int { return cmp.Compare(v.Int64s[i], x) }, true
@@ -604,7 +607,6 @@ func (f *BatchFilter) Bounds() []BatchBound {
 		}
 		v := c.v
 		b := BatchBound{Slot: c.slot}
-		//exhaustive:ignore
 		switch c.op {
 		case syntax.OpEq, syntax.OpNotDistinct:
 			b.Lo, b.Hi, b.LoIncl, b.HiIncl = &v, &v, true, true
@@ -612,7 +614,8 @@ func (f *BatchFilter) Bounds() []BatchBound {
 			b.Hi, b.HiIncl = &v, c.op == syntax.OpLe
 		case syntax.OpGt, syntax.OpGe:
 			b.Lo, b.LoIncl = &v, c.op == syntax.OpGe
-		default:
+		case syntax.OpNe, syntax.OpDistinct, syntax.OpAdd, syntax.OpSub, syntax.OpMul, syntax.OpDiv, syntax.OpMod,
+			syntax.OpJSON, syntax.OpJSONText, syntax.OpIndex, syntax.OpField, syntax.OpProject:
 			return
 		}
 		out = append(out, b)

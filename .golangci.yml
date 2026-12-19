@@ -72,11 +72,27 @@ linters:
             - "!**/internal/gen/**"
             - "!**/internal/format/keyspace/bitmap/roaring.go"
             - "!**/internal/adjudicator/bitmaps.go"
+            - "!**/internal/adjudicator/consumer_sched.go"
             - "!**/internal/adjudicator/history.go"
+            - "!**/internal/adjudicator/internal/kvcache/kvcache.go"
+            - "!**/internal/adjudicator/internal/ring/ring.go"
             - "!**/internal/adjudicator/streams.go"
           deny:
             - pkg: unsafe
               desc: unsafe is restricted to generated protobuf packages and explicit layout-accounting files
+        reflect_imports:
+          files:
+            - "$all"
+            - "!**/*_test.go"
+            - "!**/tools/**"
+            - "!**/test/**"
+            - "!**/internal/gen/**"
+            - "!**/internal/process/config/**"
+            - "!**/internal/process/halt/halt.go"
+            - "!**/internal/server/errors.go"
+          deny:
+            - pkg: reflect
+              desc: production code does not use reflect outside config loading, generated protobuf packages, and error/halt type-name boundaries
         internal_os:
           files:
             - "**/internal/**"

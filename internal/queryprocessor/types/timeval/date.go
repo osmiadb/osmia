@@ -75,8 +75,6 @@ func ParseDate(s string) (Date, error) {
 
 // dateError returns the error of the fault in the text of a DATE.
 func (f fault) dateError() error {
-	// The form of a DATE has only these faults.
-	//exhaustive:ignore
 	switch f.kind {
 	case short:
 		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the DATE text ends at the position %d, before the end of the form YYYY-MM-DD", f.at))
@@ -88,9 +86,12 @@ func (f fault) dateError() error {
 		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the DATE text goes on at the position %d, after the end of the form YYYY-MM-DD", f.at))
 	case badMonth:
 		return dberr.New(reasons.InvalidValue, "the month of the DATE text is not 01 to 12")
-	default:
+	case badDay:
 		return dberr.New(reasons.InvalidValue, "the day of the DATE text does not exist in its month")
+	case needT, needColon, needOffset, badHour, badMinute, badSecond, longFraction, badOffset:
+		panic(fmt.Sprintf("timeval: unexpected DATE fault kind %d", f.kind))
 	}
+	panic(fmt.Sprintf("timeval: unknown DATE fault kind %d", f.kind))
 }
 
 func outOfRangeDate() error {

@@ -23,9 +23,9 @@
 package ring
 
 import (
-	"reflect"
 	"slices"
 	"strings"
+	"unsafe"
 )
 
 const (
@@ -62,7 +62,7 @@ func cmpItem[T Item](it T, key string) int { return strings.Compare(it.Key(), ke
 func (t *Tree[T]) Len() int { return t.count }
 
 // Bytes returns the memory of the nodes of t.
-func (t *Tree[T]) Bytes() int64 { return int64(t.nodes) * int64(reflect.TypeFor[node[T]]().Size()) }
+func (t *Tree[T]) Bytes() int64 { return int64(t.nodes) * int64(uintptr(unsafe.Sizeof(*new(node[T])))) }
 
 // Insert adds it to t. It returns false, and changes no item, when t holds an
 // item with the key of it.

@@ -79,17 +79,6 @@ func (s *StreamScan) base() int {
 	return len(catalog.EventSystemColumns())
 }
 
-func init() {
-	registerSource(func(s *bind.Stream, item bind.FromItem, at Place, ctx fromContext) Node {
-		return buildStreamScan(*s, false, item.At, ctx.where, at)
-	})
-	registerSource(func(s *bind.ScheduledEvents, item bind.FromItem, at Place, ctx fromContext) Node {
-		scan := buildStreamScan(s.Stream, true, item.At, ctx.where, at)
-		scan.Stream.As = s.As
-		return scan
-	})
-}
-
 // buildStreamScan returns the scan of the Stream or the Queue s at the
 // offset at of the text, of its scheduled events when scheduled is true,
 // which the terms of where narrow, for the item of FROM at the place place.

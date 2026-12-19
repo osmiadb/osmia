@@ -14,8 +14,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-func init() { register((*run).scanRows) }
-
 // values returns the ranges of the key that pr gives for the row left of
 // the items of FROM before the scan, in the environment env. It evaluates
 // the values of the columns of the key in its order. ok is false when no

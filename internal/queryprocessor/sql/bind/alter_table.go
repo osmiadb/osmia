@@ -103,14 +103,16 @@ func (b binder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 			return nil, err
 		}
 	}
-	//exhaustive:ignore
 	switch s.Action {
 	case syntax.AlterAddColumn, syntax.AlterDropColumn, syntax.AlterRenameTable, syntax.AlterRenameColumn,
 		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterDropIndex, syntax.AlterDropConstraint, syntax.AlterDropLink:
 		err = b.alterColumns(act, a)
 	case syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL:
 		err = unbuiltAction(act)
-	default:
+	case syntax.AlterSetDataType, syntax.AlterDropExpression,
+		syntax.AlterAddField, syntax.AlterRenameField, syntax.AlterDropField,
+		syntax.AlterAddIndex, syntax.AlterRebuildIndex,
+		syntax.AlterAddConstraint, syntax.AlterRebuildConstraint, syntax.AlterAddLink:
 		err = b.alterTypes(act, a)
 	}
 	if err != nil {

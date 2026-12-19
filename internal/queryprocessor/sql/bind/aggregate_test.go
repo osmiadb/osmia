@@ -48,14 +48,17 @@ func over(t *testing.T, a *Aggregate, vs []types.Value) (types.Value, error) {
 func ratOf(t *testing.T, v types.Value) *big.Rat {
 	t.Helper()
 	var text string
-	//exhaustive:ignore
 	switch v.Kind() {
 	case types.Int64:
 		text = strconv.FormatInt(v.AsInt64(), 10)
 	case types.Uint64:
 		text = strconv.FormatUint(v.AsUint64(), 10)
-	default:
+	case types.Decimal:
 		text = v.AsDecimal().Format(v.AsDecimal().Scale())
+	case types.Bool, types.Float64, types.String, types.Bytes, types.UUID,
+		types.Timestamp, types.Date, types.Interval, types.JSON,
+		types.Array, types.Struct, types.Map, types.Nominal:
+		panic("bind: unexpected aggregate test value kind " + v.Kind().String())
 	}
 	r, ok := new(big.Rat).SetString(text)
 	if !ok {

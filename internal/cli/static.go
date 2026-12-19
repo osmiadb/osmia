@@ -3,7 +3,6 @@ package cli
 import (
 	"errors"
 	"fmt"
-	"reflect"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -30,9 +29,15 @@ func checkStatic(sql string, parsed *syntax.Parsed) error {
 		}
 	}
 	var err error
-	eachType(reflect.ValueOf(parsed.Statement), func(st *syntax.Type) bool {
-		err = checkType(sql, st)
-		return err == nil
+	syntax.Walk(parsed.Statement, func(n syntax.Node) syntax.WalkAction {
+		st, ok := n.(*syntax.Type)
+		if !ok {
+			return syntax.WalkContinue
+		}
+		if err = checkType(sql, st); err != nil {
+			return syntax.WalkStop
+		}
+		return syntax.WalkSkip
 	})
 	return err
 }
@@ -112,39 +117,6 @@ func typeText(sql string, at int) string {
 
 func isNameByte(c byte) bool {
 	return c == '_' || '0' <= c && c <= '9' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z'
-}
-
-// eachType calls fn with each type that the node v of a statement writes,
-// and not with the types inside a type, until fn returns false. It reports
-// whether fn returned true for each.
-func eachType(v reflect.Value, fn func(*syntax.Type) bool) bool {
-	// The other kinds hold no node of a statement.
-	//exhaustive:ignore
-	switch v.Kind() {
-	case reflect.Pointer, reflect.Interface:
-		if v.IsNil() {
-			return true
-		}
-		if v.CanInterface() {
-			if st, ok := v.Interface().(*syntax.Type); ok {
-				return fn(st)
-			}
-		}
-		return eachType(v.Elem(), fn)
-	case reflect.Struct:
-		for i := range v.NumField() {
-			if !eachType(v.Field(i), fn) {
-				return false
-			}
-		}
-	case reflect.Slice, reflect.Array:
-		for i := range v.Len() {
-			if !eachType(v.Index(i), fn) {
-				return false
-			}
-		}
-	}
-	return true
 }
 
 // staticError returns err of a check of checkStatic with its reason, as

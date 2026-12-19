@@ -253,7 +253,6 @@ func read(t *testing.T, v systemviews.View, c *Context) []string {
 // their microseconds, and a UUID its text.
 func literal(t *testing.T, x types.Value) string {
 	t.Helper()
-	//exhaustive:ignore
 	switch x.Kind() {
 	case 0:
 		return "NULL"
@@ -280,6 +279,7 @@ func literal(t *testing.T, x types.Value) string {
 			elems[i] = literal(t, e)
 		}
 		return "[" + strings.Join(elems, ", ") + "]"
+	case types.Int64, types.Decimal, types.Bytes, types.Date, types.JSON, types.Struct, types.Map, types.Nominal:
 	}
 	t.Fatalf("a view has a value of the kind %s", x.Kind())
 	return ""

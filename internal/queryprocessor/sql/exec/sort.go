@@ -11,8 +11,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-func init() { register((*run).sort) }
-
 // held is a row that a statement holds to sort it: the row, the value of
 // each item of ORDER BY for the row, and the size of the row.
 type held struct {

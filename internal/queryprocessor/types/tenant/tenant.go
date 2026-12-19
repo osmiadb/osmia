@@ -69,7 +69,6 @@ func ParseOfKind(typeID uint64, base types.Kind, s, of string) (Key, error) {
 		return Key{}, err
 	}
 	// A tenant type is over STRING, UUID, INT64, or UINT64. The other kinds fail after the switch.
-	//exhaustive:ignore
 	switch base {
 	case types.String:
 		return Key{typeID: typeID, id: s}, nil
@@ -91,6 +90,9 @@ func ParseOfKind(typeID uint64, base types.Kind, s, of string) (Key, error) {
 			return Key{}, dberr.New(reasons.InvalidValue, of+" is not the canonical decimal of a UINT64, which a tenant ID of a tenant type over UINT64 is: digits in the range of UINT64, with no sign and no zero before another digit")
 		}
 		return Key{typeID: typeID, id: s}, nil
+	case types.Bool, types.Decimal, types.Float64, types.Bytes, types.Timestamp,
+		types.Date, types.Interval, types.JSON, types.Array, types.Struct,
+		types.Map, types.Nominal:
 	}
 	return Key{}, fmt.Errorf("the tenant type %d has a base type of the kind %s, and a tenant type is over STRING, UUID, INT64, or UINT64", typeID, base)
 }
@@ -108,7 +110,6 @@ func (k Key) TypeID() uint64 { return k.typeID }
 // fails when v is NULL, or of a kind that a tenant column does not have.
 func Of(typeID uint64, v types.Value, of string) (Key, error) {
 	// A tenant column is STRING, UUID, INT64, or UINT64. The other kinds fail after the switch.
-	//exhaustive:ignore
 	switch v.Kind() {
 	case types.String:
 		return Parse(typeID, v.AsString(), of)
@@ -118,6 +119,9 @@ func Of(typeID uint64, v types.Value, of string) (Key, error) {
 		return Key{typeID: typeID, id: strconv.FormatInt(v.AsInt64(), 10)}, nil
 	case types.Uint64:
 		return Key{typeID: typeID, id: strconv.FormatUint(v.AsUint64(), 10)}, nil
+	case types.Bool, types.Decimal, types.Float64, types.Bytes, types.Timestamp,
+		types.Date, types.Interval, types.JSON, types.Array, types.Struct,
+		types.Map, types.Nominal:
 	}
 	if v.IsNull() {
 		return Key{}, fmt.Errorf("%s is NULL, and a tenant column does not allow NULL", of)
@@ -136,7 +140,6 @@ func (k Key) Value(kind types.Kind) (v types.Value, ok bool) {
 		return types.Value{}, false
 	}
 	// A tenant column is STRING, UUID, INT64, or UINT64. No value of the other kinds has a tenant ID.
-	//exhaustive:ignore
 	switch kind {
 	case types.String:
 		return types.StringValue(k.id), true
@@ -158,6 +161,9 @@ func (k Key) Value(kind types.Kind) (v types.Value, ok bool) {
 			return types.Value{}, false
 		}
 		return types.Uint64Value(n), true
+	case types.Bool, types.Decimal, types.Float64, types.Bytes, types.Timestamp,
+		types.Date, types.Interval, types.JSON, types.Array, types.Struct,
+		types.Map, types.Nominal:
 	}
 	return types.Value{}, false
 }

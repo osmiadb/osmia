@@ -1,9 +1,6 @@
 package plan
 
 import (
-	"fmt"
-	"reflect"
-
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 )
 
@@ -158,32 +155,40 @@ type Place struct {
 	Offset int
 }
 
-// sources holds the function that returns the node of the items of FROM
-// with a source of each type.
-var sources = map[reflect.Type]func(item bind.FromItem, at Place, ctx fromContext) Node{}
-
-// registerSource makes f the function that returns the node of the rows of
-// the items of FROM whose source has the type S. The file of each kind of
-// source registers its function at init. f takes the source src of the
-// item item, the place at of the item, and the query context ctx.
-// registerSource panics when the type has a function: such a mistake stops
-// each program and each test of the package at its start.
-func registerSource[S bind.Source](f func(src S, item bind.FromItem, at Place, ctx fromContext) Node) {
-	t := reflect.TypeFor[S]()
-	if _, dup := sources[t]; dup {
-		panic("plan: two functions give the node of the source " + t.String())
-	}
-	sources[t] = func(item bind.FromItem, at Place, ctx fromContext) Node {
-		return f(item.Source.(S), item, at, ctx)
-	}
-}
-
 // source returns the node of the rows of item, the item of a FROM at the
 // place at.
 func source(item bind.FromItem, at Place, ctx fromContext) Node {
-	f, ok := sources[reflect.TypeOf(item.Source)]
-	if !ok {
-		panic(fmt.Sprintf("plan: no function gives the node of the source %T", item.Source))
-	}
-	return f(item, at, ctx)
+	return bind.MatchSource(item.Source, bind.SourceHandlers[Node]{
+		Table: func(t *bind.Table) Node {
+			scan := buildScan(*t, item.At, ctx.where, ctx.order, ctx.paginated, at)
+			return &scan
+		},
+		Stream: func(s *bind.Stream) Node {
+			return buildStreamScan(*s, false, item.At, ctx.where, at)
+		},
+		ScheduledEvents: func(s *bind.ScheduledEvents) Node {
+			scan := buildStreamScan(s.Stream, true, item.At, ctx.where, at)
+			scan.Stream.As = s.As
+			return scan
+		},
+		DeadLetters: func(s *bind.DeadLetters) Node {
+			return &DeadLetterScan{Source: *s, At: item.At, Keys: deadLetterKeys(*s, terms(ctx.where), at)}
+		},
+		UnsettledEvents: func(s *bind.UnsettledEvents) Node {
+			return &UnsettledScan{Source: *s, At: item.At, Keys: unsettledKeys(*s, terms(ctx.where), at)}
+		},
+		SystemView: func(src *bind.SystemView) Node {
+			return &SystemView{View: src.View, Mode: src.Mode, width: len(item.Columns)}
+		},
+		Unnest: func(src *bind.Unnest) Node {
+			cols := src.Cols
+			if cols <= 0 {
+				cols = 1
+			}
+			return &Unnest{Array: src.Array.AsEval(), Unpack: src.Unpack, Cols: cols}
+		},
+		WithRef: func(src *bind.WithRef) Node {
+			return &WithScan{Query: src.Query.Meta.Index, Up: src.Up, Columns: len(item.Columns)}
+		},
+	})
 }

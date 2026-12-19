@@ -10,8 +10,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-func init() { register((*run).systemView) }
-
 // errEnough stops the read of a view when the receiver of its rows takes no
 // more.
 var errEnough = errors.New("the receiver of the rows of the view takes no more")

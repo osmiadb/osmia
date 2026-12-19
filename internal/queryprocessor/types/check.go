@@ -32,8 +32,6 @@ func equal(a, b Value, strict bool) bool {
 	if a.kind != b.kind {
 		return false
 	}
-	// The other kinds have one representation of each value: the path after the switch compares it.
-	//exhaustive:ignore
 	switch a.kind {
 	case JSON:
 		return jsonvalue.Equal(a.s, b.s)
@@ -47,6 +45,8 @@ func equal(a, b Value, strict bool) bool {
 			}
 		}
 		return true
+	case Bool, Int64, Uint64, Decimal, Float64, String, Bytes, UUID,
+		Timestamp, Date, Interval, Nominal:
 	}
 	// Each scalar value has one representation: a DECIMAL has no zeros at
 	// the end of its coefficient, and a FLOAT64 is not -0.0.
@@ -59,8 +59,6 @@ func equal(a, b Value, strict bool) bool {
 // two equal JSON values can have different texts, such as 1 and 1.0.
 func WriteHash(h *maphash.Hash, v Value) {
 	_ = h.WriteByte(byte(v.kind))
-	// The other kinds have one representation of each value: the path after the switch writes it.
-	//exhaustive:ignore
 	switch v.kind {
 	case JSON:
 		jsonvalue.WriteHash(h, v.s)
@@ -71,6 +69,8 @@ func WriteHash(h *maphash.Hash, v Value) {
 			WriteHash(h, e)
 		}
 		return
+	case Bool, Int64, Uint64, Decimal, Float64, String, Bytes, UUID,
+		Timestamp, Date, Interval, Nominal:
 	}
 	maphash.WriteComparable(h, [2]uint64{v.i, v.j})
 	_ = h.WriteByte(v.scale)
@@ -103,8 +103,6 @@ func Eq(a, b Value) Truth {
 	if a.kind != b.kind {
 		panic(fmt.Sprintf("types: Eq of a value of the kind %s and a value of the kind %s", a.kind, b.kind))
 	}
-	// The other kinds have one representation of each value: Equal compares it.
-	//exhaustive:ignore
 	switch a.kind {
 	case Array, Struct:
 		if len(a.elems) != len(b.elems) {
@@ -123,6 +121,8 @@ func Eq(a, b Value) Truth {
 			}
 		}
 		return all(len(a.elems)/2, func(i int) Truth { return Eq(a.elems[2*i+1], b.elems[2*i+1]) })
+	case Bool, Int64, Uint64, Decimal, Float64, String, Bytes, UUID,
+		Timestamp, Date, Interval, JSON, Nominal:
 	}
 	if Equal(a, b) {
 		return True
@@ -158,8 +158,6 @@ func all(n int, part func(int) Truth) Truth {
 // TypeOf fails with TYPE_MISMATCH when two elements of an Array, two keys or
 // two values of a Map, have different types.
 func TypeOf(v Value) (Type, error) {
-	// The other kinds give their type without arguments: the path after the switch.
-	//exhaustive:ignore
 	switch v.kind {
 	case 0:
 		return Type{}, nil
@@ -191,6 +189,8 @@ func TypeOf(v Value) (Type, error) {
 			fields[i] = Field{Type: t}
 		}
 		return Type{kind: Struct, fields: fields}, nil
+	case Bool, Int64, Uint64, Float64, String, Bytes, UUID, Timestamp,
+		Date, Interval, JSON, Nominal:
 	}
 	return Type{kind: v.kind}, nil
 }
@@ -225,8 +225,6 @@ func join(a, b Type) (Type, bool) {
 	case a.kind != b.kind:
 		return Type{}, false
 	}
-	// The other kinds have no argument and no part to join.
-	//exhaustive:ignore
 	switch a.kind {
 	case Decimal:
 		a.scale = max(a.scale, b.scale)
@@ -259,6 +257,8 @@ func join(a, b Type) (Type, bool) {
 			fields[i] = Field{Type: t}
 		}
 		a.fields = fields
+	case Bool, Int64, Uint64, Float64, String, Bytes, UUID, Timestamp,
+		Date, Interval, JSON, Nominal:
 	}
 	return a, true
 }
@@ -299,8 +299,6 @@ func (t Type) Check(v Value) error {
 	if v.kind != t.kind {
 		return fmt.Errorf("the value is of the kind %s, and its type is %s", v.kind, t)
 	}
-	// Each value of the other kinds is a value of its type.
-	//exhaustive:ignore
 	switch t.kind {
 	case Decimal:
 		if !v.AsDecimal().FitsIn(int(t.precision), int(t.scale)) {
@@ -338,6 +336,7 @@ func (t Type) Check(v Value) error {
 				return within(err, "the field "+f.Name+" of the Struct")
 			}
 		}
+	case Bool, Int64, Uint64, Float64, Bytes, UUID, Timestamp, Date, Interval, JSON, Nominal:
 	}
 	return nil
 }

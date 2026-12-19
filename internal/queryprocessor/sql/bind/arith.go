@@ -442,7 +442,6 @@ func modUint64(x, y uint64) (uint64, fault) {
 func arithExpect(op syntax.BinaryOp, known types.Type, knownFirst bool) expect {
 	t := known.NonNull()
 	// The other kinds take no literal of another form.
-	//exhaustive:ignore
 	switch t.Kind() {
 	case types.Int64, types.Uint64, types.Float64:
 		return expect{t: t}
@@ -452,6 +451,8 @@ func arithExpect(op syntax.BinaryOp, known types.Type, knownFirst bool) expect {
 		if op == syntax.OpMul || knownFirst && op == syntax.OpDiv {
 			return expect{t: types.Of(types.Int64)}
 		}
+	case types.Bool, types.String, types.Bytes, types.UUID, types.Timestamp,
+		types.Date, types.JSON, types.Array, types.Struct, types.Map, types.Nominal:
 	}
 	return expect{}
 }

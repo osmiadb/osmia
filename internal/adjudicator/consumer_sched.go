@@ -3,8 +3,8 @@ package adjudicator
 import (
 	"bytes"
 	"maps"
-	"reflect"
 	"slices"
+	"unsafe"
 
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/ring"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -154,7 +154,7 @@ func timerBefore(a, b *timer) bool {
 }
 
 var (
-	sizeOfSchedTenant = int64(reflect.TypeFor[schedTenant]().Size() + 2*reflect.TypeFor[string]().Size())
+	sizeOfSchedTenant = int64(uintptr(unsafe.Sizeof(*new(schedTenant))) + 2*uintptr(unsafe.Sizeof(*new(string))))
 )
 
 const noTenantPart = "\xff\xfe"

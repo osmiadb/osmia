@@ -20,7 +20,6 @@ import (
 // columns, which no action changes, and the commit removes the entries of
 // an index or a constraint that the action drops as ranges.
 func (b binder) alterColumns(s *syntax.SchemaAlteration, a *alteration) error {
-	//exhaustive:ignore
 	switch s.Action {
 	case syntax.AlterAddColumn:
 		return b.addColumn(s, a)
@@ -36,8 +35,17 @@ func (b binder) alterColumns(s *syntax.SchemaAlteration, a *alteration) error {
 		return dropIndex(s, a)
 	case syntax.AlterDropLink:
 		return b.dropLink(s, a)
+	case syntax.AlterDropConstraint:
+		return dropConstraint(s, a)
+	case syntax.AlterSetDataType, syntax.AlterDropExpression,
+		syntax.AlterAddField, syntax.AlterRenameField, syntax.AlterDropField,
+		syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL,
+		syntax.AlterAddIndex, syntax.AlterRebuildIndex,
+		syntax.AlterAddConstraint, syntax.AlterRebuildConstraint,
+		syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterAddLink:
+		panic(fmt.Sprintf("bind: unexpected alter action %s in alterColumns", s.Action))
 	}
-	return dropConstraint(s, a)
+	panic(fmt.Sprintf("bind: unknown alter action %d", s.Action))
 }
 
 // addColumn binds ADD COLUMN <column definition> into a: the column comes

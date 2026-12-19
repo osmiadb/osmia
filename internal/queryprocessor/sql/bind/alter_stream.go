@@ -216,7 +216,6 @@ func (b binder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEvents) 
 	id := old.Object().ID
 	oldEvents, _ := catalog.EventsOf(old)
 	a := &alteration{name: s.Name, full: full, kind: kind, old: eventsDef{id: id, e: oldEvents}, def: eventsDef{id: id, e: events}, object: def}
-	//exhaustive:ignore
 	switch s.Alter.Action {
 	case syntax.AlterAddColumn, syntax.AlterDropColumn, syntax.AlterRenameTable, syntax.AlterRenameColumn,
 		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterDropConstraint, syntax.AlterDropLink:
@@ -227,8 +226,12 @@ func (b binder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEvents) 
 		if err = checkEventLinkName(s.Alter.Link.Name.Name, kind); err == nil {
 			err = b.addTableLink(a.def, s.Alter.Link, nil, full, map[uint64]int{}, a)
 		}
-	default:
+	case syntax.AlterSetDataType, syntax.AlterDropExpression,
+		syntax.AlterAddField, syntax.AlterRenameField, syntax.AlterDropField:
 		err = b.alterTypes(s.Alter, a)
+	case syntax.AlterAddIndex, syntax.AlterDropIndex, syntax.AlterRebuildIndex, syntax.AlterRebuildConstraint,
+		syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL:
+		panic(fmt.Sprintf("bind: unexpected event alter action %s", s.Alter.Action))
 	}
 	if err != nil {
 		return nil, err
@@ -243,7 +246,6 @@ func (b binder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEvents) 
 // the events do not have, an AUTO_INCREMENT column, and an ENFORCED link.
 func refuseEventAction(s *syntax.SchemaAlteration, full string, kind catalog.ObjectKind) error {
 	what := ""
-	//exhaustive:ignore
 	switch s.Action {
 	case syntax.AlterAddIndex, syntax.AlterDropIndex, syntax.AlterRebuildIndex:
 		what = "an INDEX"
@@ -266,6 +268,10 @@ func refuseEventAction(s *syntax.SchemaAlteration, full string, kind catalog.Obj
 		if s.Link.Enforced {
 			what = "an ENFORCED link"
 		}
+	case syntax.AlterDropColumn, syntax.AlterRenameTable, syntax.AlterRenameColumn,
+		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterSetDataType,
+		syntax.AlterDropExpression, syntax.AlterAddField, syntax.AlterRenameField,
+		syntax.AlterDropField, syntax.AlterDropConstraint, syntax.AlterDropLink:
 	}
 	if what == "" {
 		return nil

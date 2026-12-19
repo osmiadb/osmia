@@ -1,6 +1,8 @@
 package bind
 
 import (
+	"fmt"
+
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
@@ -26,6 +28,43 @@ type Source interface {
 }
 
 func (*Table) source() {}
+
+// SourceHandlers holds one handler for each Source implementation.
+//
+//exhaustruct:enforce
+type SourceHandlers[R any] struct {
+	Table           func(*Table) R
+	Stream          func(*Stream) R
+	ScheduledEvents func(*ScheduledEvents) R
+	DeadLetters     func(*DeadLetters) R
+	UnsettledEvents func(*UnsettledEvents) R
+	SystemView      func(*SystemView) R
+	Unnest          func(*Unnest) R
+	WithRef         func(*WithRef) R
+}
+
+// MatchSource runs the handler in h matching src.
+func MatchSource[R any](src Source, h SourceHandlers[R]) R {
+	switch s := src.(type) {
+	case *Table:
+		return h.Table(s)
+	case *Stream:
+		return h.Stream(s)
+	case *ScheduledEvents:
+		return h.ScheduledEvents(s)
+	case *DeadLetters:
+		return h.DeadLetters(s)
+	case *UnsettledEvents:
+		return h.UnsettledEvents(s)
+	case *SystemView:
+		return h.SystemView(s)
+	case *Unnest:
+		return h.Unnest(s)
+	case *WithRef:
+		return h.WithRef(s)
+	}
+	panic(fmt.Sprintf("bind: unknown Source %T", src))
+}
 
 // tableRelation returns the relation of the table t. alias is the name that
 // AS gives, or nil.

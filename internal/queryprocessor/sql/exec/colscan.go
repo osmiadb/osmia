@@ -12,8 +12,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-func init() { register((*run).materialize) }
-
 // A scan of a table that is not SHARED reads the sealed rows of the
 // columnar projection of the table, when the transaction has one
 // (access/colscan.go). A scan through the candidates of a bitmap without an

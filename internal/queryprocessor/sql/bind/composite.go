@@ -40,7 +40,6 @@ func indexRule() (postfixRule, error) { return index, nil }
 // index checks the step s, [i] or [k], after a value of the type t.
 func index(b binder, t types.Type, s syntax.Step, sc *scope) (foldStep, types.Type, error) {
 	// The other kinds have no [].
-	//exhaustive:ignore
 	switch t.Kind() {
 	case types.Array:
 		return b.element(t, s, sc)
@@ -52,6 +51,9 @@ func index(b binder, t types.Type, s syntax.Step, sc *scope) (foldStep, types.Ty
 			return foldStep{}, types.Type{}, err
 		}
 		return foldStep{y: y, apply: func(types.Value, types.Value, *Env) (types.Value, error) { return types.Null(), nil }}, types.Type{}, nil
+	case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
+		types.String, types.Bytes, types.UUID, types.Timestamp, types.Date,
+		types.Interval, types.JSON, types.Struct, types.Nominal:
 	}
 	return foldStep{}, types.Type{}, mismatch(s.At, fmt.Sprintf("the operator [] takes an Array or a Map, and its operand has the type %s", t))
 }
@@ -142,12 +144,13 @@ func fieldRule(_ binder, t types.Type, s syntax.Step, _ *scope) (foldStep, types
 // not an object of the catalog.
 func field(t types.Type, name *syntax.Ident) (func(types.Value) types.Value, types.Type, error) {
 	// The other kinds have no field.
-	//exhaustive:ignore
 	switch t.Kind() {
 	case 0:
 		return func(types.Value) types.Value { return types.Null() }, types.Type{}, nil
 	case types.Struct:
-	default:
+	case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
+		types.String, types.Bytes, types.UUID, types.Timestamp, types.Date,
+		types.Interval, types.JSON, types.Array, types.Map, types.Nominal:
 		return nil, types.Type{}, mismatch(name.At, fmt.Sprintf("the operator . takes a Struct, and its operand has the type %s", t))
 	}
 	for i, f := range t.Fields() {

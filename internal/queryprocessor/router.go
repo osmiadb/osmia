@@ -245,13 +245,14 @@ func planNeeds(p plan.Plan) shardNeeds {
 		needs.dataShards = true
 	}
 	views, shardViews := 0, 0
-	seen := map[plan.Node]bool{}
-	var walk func(n plan.Node)
-	walk = func(n plan.Node) {
-		if n == nil || seen[n] {
-			return
+	var roots []plan.Node
+	if sel, ok := p.(*plan.Select); ok {
+		for _, r := range sel.Runs() {
+			roots = append(roots, r.Root)
 		}
-		seen[n] = true
+	}
+	roots = append(roots, plan.Subqueries(p)...)
+	plan.Walk(func(n plan.Node) {
 		switch n := n.(type) {
 		case *plan.SystemView:
 			views++
@@ -261,18 +262,7 @@ func planNeeds(p plan.Plan) shardNeeds {
 		case *plan.DeadLetterScan, *plan.UnsettledScan:
 			needs.dataShards = true
 		}
-		for _, in := range n.Inputs() {
-			walk(in)
-		}
-	}
-	if sel, ok := p.(*plan.Select); ok {
-		for _, r := range sel.Runs() {
-			walk(r.Root)
-		}
-	}
-	for _, sub := range plan.Subqueries(p) {
-		walk(sub)
-	}
+	}, roots...)
 	needs.catalogOnly = views > 0 && shardViews == 0 && !needs.global && !needs.dataShards
 	return needs
 }

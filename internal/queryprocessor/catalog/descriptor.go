@@ -393,7 +393,6 @@ func (t *Table) validatePrimaryKey() error {
 // the check has met.
 func checkFieldIDs(typ types.Type, maxID types.FieldID, seen map[types.FieldID]bool) error {
 	// The other kinds hold no Struct.
-	//exhaustive:ignore
 	switch typ.Kind() {
 	case types.Array:
 		return checkFieldIDs(typ.Elem(), maxID, seen)
@@ -416,6 +415,9 @@ func checkFieldIDs(typ types.Type, maxID types.FieldID, seen map[types.FieldID]b
 				return err
 			}
 		}
+	case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
+		types.String, types.Bytes, types.UUID, types.Timestamp, types.Date,
+		types.Interval, types.JSON, types.Nominal:
 	}
 	return nil
 }
@@ -629,7 +631,6 @@ var kindsOfMessages = func() map[internalv1.TypeKind]types.Kind {
 func typeMessage(t types.Type) *internalv1.ColumnType {
 	msg := &internalv1.ColumnType{Kind: typeKinds[t.Kind()], Nullable: t.Nullable()}
 	// The other kinds have no argument and no part.
-	//exhaustive:ignore
 	switch t.Kind() {
 	case types.Decimal:
 		msg.Precision, msg.Scale = uint32(t.Precision()), uint32(t.Scale())
@@ -652,6 +653,8 @@ func typeMessage(t types.Type) *internalv1.ColumnType {
 		msg.NominalTypeName = target.Name
 		msg.NominalIsTenant = target.IsTenant
 		msg.Element = typeMessage(base)
+	case types.Bool, types.Int64, types.Uint64, types.Float64, types.String,
+		types.Bytes, types.UUID, types.Timestamp, types.Date, types.Interval, types.JSON:
 	}
 	return msg
 }
@@ -667,7 +670,6 @@ func columnType(msg *internalv1.ColumnType) (types.Type, error) {
 	var t types.Type
 	var err error
 	// The other kinds have no argument and no part: Of builds them.
-	//exhaustive:ignore
 	switch kind {
 	case types.Decimal:
 		t, err = types.DecimalOf(int(msg.GetPrecision()), int(msg.GetScale()))
@@ -695,7 +697,8 @@ func columnType(msg *internalv1.ColumnType) (types.Type, error) {
 		t, err = types.StructOf(fields)
 	case types.Nominal:
 		t, err = nominalColumnType(msg)
-	default:
+	case types.Bool, types.Int64, types.Uint64, types.Float64, types.String,
+		types.Bytes, types.UUID, types.Timestamp, types.Date, types.Interval, types.JSON:
 		t = types.Of(kind)
 	}
 	if err != nil {

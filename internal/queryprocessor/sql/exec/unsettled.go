@@ -11,8 +11,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-func init() { register((*run).unsettledScan) }
-
 // unsettledScan runs the UnsettledScan n: it reads the unsettled events of
 // its Consumer or Queue, of the tenant of the read, in the range that its
 // keys give for the row left, and passes each event as a row. A read of

@@ -602,8 +602,6 @@ func TestEqAgreesWithEqualAndCompare(t *testing.T) {
 // themselves.
 func reference(a, b types.Value) int {
 	sign := func(c int) int { return max(-1, min(1, c)) }
-	// The test calls it for the kinds with an order.
-	//exhaustive:ignore
 	switch a.Kind() {
 	case types.Bool:
 		return sign(boolInt(a.AsBool()) - boolInt(b.AsBool()))
@@ -637,6 +635,7 @@ func reference(a, b types.Value) int {
 		return sign(int(((ya-yb)*13+(ma-mb))*32 + (da - db)))
 	case types.Interval:
 		return big.NewInt(a.AsInterval().Micros()).Cmp(big.NewInt(b.AsInterval().Micros()))
+	case types.JSON, types.Array, types.Struct, types.Map, types.Nominal:
 	}
 	panic("no reference order of the kind " + a.Kind().String())
 }
@@ -687,7 +686,6 @@ func TestGiveFieldIDsNumbersTheFieldsInTheOrderOfTheText(t *testing.T) {
 	var walk func(types.Type)
 	walk = func(t types.Type) {
 		// The other kinds hold no Struct.
-		//exhaustive:ignore
 		switch t.Kind() {
 		case types.Array:
 			walk(t.Elem())
@@ -698,6 +696,9 @@ func TestGiveFieldIDsNumbersTheFieldsInTheOrderOfTheText(t *testing.T) {
 				ids = append(ids, f.ID)
 				walk(f.Type)
 			}
+		case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
+			types.String, types.Bytes, types.UUID, types.Timestamp, types.Date,
+			types.Interval, types.JSON, types.Nominal:
 		}
 	}
 	walk(got)
@@ -900,7 +901,6 @@ func TestAStoredColumnHasNoNullableCollection(t *testing.T) {
 		if t.Nullable() && (t.Kind() == types.Array || t.Kind() == types.Map) {
 			return true
 		}
-		//exhaustive:ignore
 		switch t.Kind() {
 		case types.Array:
 			return hasNullableCollection(t.Elem())
@@ -912,6 +912,9 @@ func TestAStoredColumnHasNoNullableCollection(t *testing.T) {
 					return true
 				}
 			}
+		case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
+			types.String, types.Bytes, types.UUID, types.Timestamp, types.Date,
+			types.Interval, types.JSON, types.Nominal:
 		}
 		return false
 	}

@@ -588,8 +588,6 @@ func holdsNull(t types.Type) bool {
 	if t.Nullable() {
 		return true
 	}
-	// The other kinds have no part.
-	//exhaustive:ignore
 	switch t.Kind() {
 	case 0:
 		return true
@@ -603,6 +601,9 @@ func holdsNull(t types.Type) bool {
 				return true
 			}
 		}
+	case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
+		types.String, types.Bytes, types.UUID, types.Timestamp, types.Date,
+		types.Interval, types.JSON, types.Nominal:
 	}
 	return false
 }
@@ -644,8 +645,6 @@ func alike(a, b types.Type) bool {
 	case a.Kind() != b.Kind():
 		return false
 	}
-	// The other kinds have no part.
-	//exhaustive:ignore
 	switch a.Kind() {
 	case types.Nominal:
 		return a.NonNull().Equal(b.NonNull())
@@ -663,6 +662,9 @@ func alike(a, b types.Type) bool {
 				return false
 			}
 		}
+	case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
+		types.String, types.Bytes, types.UUID, types.Timestamp, types.Date,
+		types.Interval, types.JSON:
 	}
 	return true
 }

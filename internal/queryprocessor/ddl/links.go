@@ -235,7 +235,6 @@ func objectColumns(tx Txn, id catalog.ObjectID) ([]catalog.Column, error) {
 // object ID to its qualified name.
 func collectNominalTypes(t types.Type, out map[catalog.ObjectID]string) {
 	t = t.NonNull()
-	//exhaustive:ignore
 	switch t.Kind() {
 	case types.Nominal:
 		target := t.NominalTarget()
@@ -251,6 +250,9 @@ func collectNominalTypes(t types.Type, out map[catalog.ObjectID]string) {
 		for _, f := range t.Fields() {
 			collectNominalTypes(f.Type, out)
 		}
+	case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
+		types.String, types.Bytes, types.UUID, types.Timestamp, types.Date,
+		types.Interval, types.JSON:
 	}
 }
 

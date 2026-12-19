@@ -35,7 +35,6 @@ func (b binder) addOrRebuild(s *syntax.SchemaAlteration, a *alteration) error {
 		return err
 	}
 	decl := &syntax.CreateTable{Name: a.name}
-	//exhaustive:ignore
 	switch s.Action {
 	case syntax.AlterAddIndex:
 		decl.Indexes = []*syntax.IndexDef{{At: s.ActionAt, Column: s.Column}}
@@ -45,8 +44,17 @@ func (b binder) addOrRebuild(s *syntax.SchemaAlteration, a *alteration) error {
 		return b.uniqueConstraints(t, decl, a.full)
 	case syntax.AlterRebuildIndex:
 		return rebuildIndex(s, t, a.full)
+	case syntax.AlterRebuildConstraint:
+		return rebuildConstraint(s, t, a.full)
+	case syntax.AlterAddColumn, syntax.AlterDropColumn, syntax.AlterRenameTable, syntax.AlterRenameColumn,
+		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterSetDataType, syntax.AlterDropExpression,
+		syntax.AlterAddField, syntax.AlterRenameField, syntax.AlterDropField,
+		syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL,
+		syntax.AlterDropIndex, syntax.AlterDropConstraint,
+		syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterAddLink, syntax.AlterDropLink:
+		panic(fmt.Sprintf("bind: unexpected alter action %s in addOrRebuild", s.Action))
 	}
-	return rebuildConstraint(s, t, a.full)
+	panic(fmt.Sprintf("bind: unknown alter action %d", s.Action))
 }
 
 // rebuildIndex binds REBUILD INDEX (<column>) into t, the table full: the

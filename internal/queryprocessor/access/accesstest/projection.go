@@ -272,7 +272,6 @@ func projected(t access.Table) []column {
 	for pos, c := range t.Def.Columns {
 		vt := c.Type.ValueType()
 		var k colpart.Kind
-		//exhaustive:ignore
 		switch vt.Kind() {
 		case types.Bool:
 			k = colpart.KindBool
@@ -288,7 +287,7 @@ func projected(t access.Table) []column {
 			k = colpart.KindBytes16
 		case types.String:
 			k = colpart.KindString
-		default:
+		case types.Bytes, types.JSON, types.Array, types.Struct, types.Map, types.Nominal:
 			continue
 		}
 		out = append(out, column{id: c.ID, kind: k, scale: uint8(vt.Scale()), pos: pos, typ: c.Type})
@@ -443,14 +442,13 @@ func fill(v *colpart.Vec, c column, i int, x types.Value) {
 	if null {
 		v.Nulls.Set(i)
 	}
-	//exhaustive:ignore
 	switch c.kind {
+	case colpart.KindInvalid:
 	case colpart.KindBool:
 		v.Bools = append(v.Bools, !null && x.AsBool())
 	case colpart.KindInt64:
 		var n int64
 		if !null {
-			//exhaustive:ignore
 			switch x.Kind() {
 			case types.Int64:
 				n = x.AsInt64()
@@ -460,6 +458,9 @@ func fill(v *colpart.Vec, c column, i int, x types.Value) {
 				n = int64(x.AsDate().Days())
 			case types.Interval:
 				n = x.AsInterval().Micros()
+			case types.Bool, types.Uint64, types.Decimal, types.Float64, types.String,
+				types.Bytes, types.UUID, types.JSON, types.Array, types.Struct,
+				types.Map, types.Nominal:
 			}
 		}
 		v.Int64s = append(v.Int64s, n)

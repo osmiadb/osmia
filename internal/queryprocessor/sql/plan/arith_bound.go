@@ -261,7 +261,6 @@ func (b *ArithBound) trueRun(first, last u128, r types.Value, sum func(u128) (ty
 	end := last.inc()
 	// Op is an operator of flipped, and the default is '='.
 	if b.Rising {
-		//exhaustive:ignore
 		switch b.Op {
 		case syntax.OpLt:
 			from, to = first, search(first, last, not(below))
@@ -271,11 +270,12 @@ func (b *ArithBound) trueRun(first, last u128, r types.Value, sum func(u128) (ty
 			from, to = search(first, last, not(atMost)), end
 		case syntax.OpGe:
 			from, to = search(first, last, not(below)), end
-		default:
+		case syntax.OpEq, syntax.OpNe, syntax.OpAdd, syntax.OpSub, syntax.OpMul, syntax.OpDiv, syntax.OpMod,
+			syntax.OpDistinct, syntax.OpNotDistinct, syntax.OpJSON, syntax.OpJSONText, syntax.OpIndex,
+			syntax.OpField, syntax.OpProject:
 			from, to = search(first, last, not(below)), search(first, last, not(atMost))
 		}
 	} else {
-		//exhaustive:ignore
 		switch b.Op {
 		case syntax.OpLt:
 			from, to = search(first, last, below), end
@@ -285,7 +285,9 @@ func (b *ArithBound) trueRun(first, last u128, r types.Value, sum func(u128) (ty
 			from, to = first, search(first, last, atMost)
 		case syntax.OpGe:
 			from, to = first, search(first, last, below)
-		default:
+		case syntax.OpEq, syntax.OpNe, syntax.OpAdd, syntax.OpSub, syntax.OpMul, syntax.OpDiv, syntax.OpMod,
+			syntax.OpDistinct, syntax.OpNotDistinct, syntax.OpJSON, syntax.OpJSONText, syntax.OpIndex,
+			syntax.OpField, syntax.OpProject:
 			from, to = search(first, last, atMost), search(first, last, below)
 		}
 	}
@@ -326,7 +328,6 @@ type domain struct {
 func domainOf(t types.Type) (domain, bool) {
 	vt := t.ValueType()
 	// The other kinds have no arithmetic of + and - that an ArithBound bounds.
-	//exhaustive:ignore
 	switch vt.Kind() {
 	case types.Int64:
 		return domain{last: u128{lo: math.MaxUint64}, value: func(p u128) types.Value {
@@ -365,6 +366,8 @@ func domainOf(t types.Type) (domain, bool) {
 			d, _ := decimal.FromUnscaled(int64(v.hi), v.lo, scale)
 			return types.DecimalValue(d)
 		}}, true
+	case types.Bool, types.String, types.Bytes, types.UUID, types.JSON,
+		types.Array, types.Struct, types.Map, types.Nominal:
 	}
 	return domain{}, false
 }

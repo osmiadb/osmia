@@ -9,8 +9,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-func init() { register((*run).join) }
-
 // join runs the Join n with nested loops, in the order of its items: for
 // each row of the items before an item, it runs the item again, with that
 // row as its left row, and joins each row of the item. A row of the items

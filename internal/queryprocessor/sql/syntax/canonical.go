@@ -36,7 +36,6 @@ func (p *parser) canonical(s Statement) []byte {
 			break
 		}
 		text := t.text
-		//exhaustive:ignore
 		switch t.kind {
 		case tIdent:
 			if _, folded := slices.BinarySearch(p.folds, t.pos); folded {
@@ -44,6 +43,10 @@ func (p *parser) canonical(s Statement) []byte {
 			}
 		case tBytes:
 			text = upperASCII(text)
+		case tEOF, tQuotedIdent, tKeyword, tInt, tDecimal, tFloat, tString, tParam,
+			tComma, tSemicolon, tDot, tLParen, tRParen, tLBracket, tRBracket,
+			tPlus, tMinus, tStar, tSlash, tPercent, tEq, tNe, tLt, tLe, tGt, tGe,
+			tConcat, tArrow, tArrowText, tFatArrow:
 		}
 		out = append(out, byte(t.kind))
 		out = binary.AppendUvarint(out, uint64(len(text)))

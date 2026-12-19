@@ -276,13 +276,15 @@ func text(v types.Value, t types.Type) string {
 		return "NULL"
 	}
 	t = valueType(v, t)
-	// The other kinds have a text form.
-	//exhaustive:ignore
 	switch v.Kind() {
 	case types.Bytes:
 		return "x'" + hex.EncodeToString([]byte(v.AsBytes())) + "'"
 	case types.Array, types.Struct, types.Map:
 		return string(cast.AppendJSON(nil, v, t))
+	case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
+		types.String, types.UUID, types.Timestamp, types.Date, types.Interval,
+		types.JSON, types.Nominal:
+		return cast.Format(v, t)
 	}
 	return cast.Format(v, t)
 }

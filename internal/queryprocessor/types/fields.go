@@ -128,7 +128,6 @@ func (t Type) edit(at []string, edit func([]Field) ([]Field, error)) (out Type, 
 	}
 	var inner Type
 	// The other kinds hold no Struct.
-	//exhaustive:ignore
 	switch t.kind {
 	case Array:
 		if inner, found, err = t.elem.edit(at, edit); err != nil || !found {
@@ -161,6 +160,8 @@ func (t Type) edit(at []string, edit func([]Field) ([]Field, error)) (out Type, 
 		}
 		out, err = StructOf(fields)
 		return out, true, err
+	case Bool, Int64, Uint64, Decimal, Float64, String, Bytes, UUID,
+		Timestamp, Date, Interval, JSON, Nominal:
 	}
 	return Type{}, false, nil
 }

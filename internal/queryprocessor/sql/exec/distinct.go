@@ -8,8 +8,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-func init() { register((*run).distinct) }
-
 // distinct runs the Distinct n: it passes a row of its input only when no
 // row before it is equal to it, by types.Identical on each value. It holds the
 // rows that it passed in a set, which counts each row in the working memory

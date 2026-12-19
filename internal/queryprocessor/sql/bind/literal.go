@@ -336,7 +336,6 @@ func numberLiteral(l *syntax.Literal, negative bool, want expect) (*Expr, error)
 		return x, err
 	}
 	// The other kinds take no number: the literal keeps the type of its form.
-	//exhaustive:ignore
 	switch w.Kind() {
 	case types.Int64:
 		return wrapNominal(int64Literal(n, l.At))
@@ -357,6 +356,9 @@ func numberLiteral(l *syntax.Literal, negative bool, want expect) (*Expr, error)
 			return wrapNominal(decimalOf(n, max(integer+scale, 1), scale, l.At))
 		}
 		return wrapNominal(decimalOf(n, int64(w.Precision()), int64(w.Scale()), l.At))
+	case types.Bool, types.String, types.Bytes, types.UUID, types.Timestamp,
+		types.Date, types.Interval, types.JSON, types.Array, types.Struct,
+		types.Map, types.Nominal:
 	}
 	// The place expects no type, so the literal has the type of its form.
 	// A call can read it again with the type of another signature, so its
@@ -765,7 +767,6 @@ func unify(a, b types.Type) (types.Type, bool) {
 // them Nullable.
 func unifyNonNull(a, b types.Type) (types.Type, bool) {
 	// The other kinds have no argument and no part.
-	//exhaustive:ignore
 	switch a.Kind() {
 	case types.Nominal:
 		if !a.Equal(b) {
@@ -812,6 +813,8 @@ func unifyNonNull(a, b types.Type) (types.Type, bool) {
 		}
 		t, err := types.StructOf(fields)
 		return t, err == nil
+	case types.Bool, types.Int64, types.Uint64, types.Float64, types.String,
+		types.Bytes, types.UUID, types.Timestamp, types.Date, types.Interval, types.JSON:
 	}
 	return a, true
 }

@@ -376,7 +376,6 @@ type exactSum struct {
 func (s *exactSum) add(v types.Value, _ *Env) error {
 	var d decimal.Decimal
 	// The other kinds are not arguments of sum and avg.
-	//exhaustive:ignore
 	switch v.Kind() {
 	case types.Int64:
 		// An INT64 has fewer than 38 digits, which a Decimal holds.
@@ -384,8 +383,12 @@ func (s *exactSum) add(v types.Value, _ *Env) error {
 		d, _ = decimal.FromUnscaled(x>>63, uint64(x), 0)
 	case types.Uint64:
 		d, _ = decimal.FromUnscaled(0, v.AsUint64(), 0)
-	default:
+	case types.Decimal:
 		d = v.AsDecimal()
+	case types.Bool, types.Float64, types.String, types.Bytes, types.UUID,
+		types.Timestamp, types.Date, types.Interval, types.JSON,
+		types.Array, types.Struct, types.Map, types.Nominal:
+		panic(fmt.Sprintf("bind: non-decimal sum value kind %s", v.Kind()))
 	}
 	s.sum.Add(d)
 	s.n++

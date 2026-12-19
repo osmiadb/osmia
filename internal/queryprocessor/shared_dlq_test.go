@@ -151,6 +151,9 @@ func TestAStatementReferencesASharedTableOnlyThroughTheLinksThatItFollows(t *tes
 		{"TRIGGER SCHEDULE s RETURNING (SELECT max(lim) FROM plans)", true},
 		{"DROP OUTBOX TO TENANT tk_string 'acme'", false},
 		{"DROP OUTBOX TO TENANT tk_string (SELECT max(tn) FROM plans)", true},
+		{"SELECT id FROM tasks AS t WHERE (t.id, t.plan.lim) IN ((1, 2))", true},
+		{"SELECT id FROM tasks AS t WHERE (1, 2) IN ((t.id, t.plan.lim))", true},
+		{"SELECT id FROM tasks AS t WHERE (t.id, 2) IN ((1, 2))", false},
 		{"EXPLAIN SELECT * FROM plans", false},
 		{"TRUNCATE TABLE tasks", false},
 	} {

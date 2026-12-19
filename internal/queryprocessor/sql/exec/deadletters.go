@@ -21,8 +21,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-func init() { register((*run).deadLetterScan) }
-
 // deadLetterScan runs the DeadLetterScan n: it reads the events of the DLQ
 // of its Consumer or Queue, of the tenant of the read, in the range that its
 // keys give for the row left, and passes each event as a row. The read has

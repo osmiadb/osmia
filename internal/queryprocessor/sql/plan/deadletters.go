@@ -106,12 +106,6 @@ func (s *DeadLetterScan) Width() int {
 	return len(s.Source.DeadLetterColumns()) + len(s.Source.Events.Columns)
 }
 
-func init() {
-	registerSource(func(s *bind.DeadLetters, item bind.FromItem, at Place, ctx fromContext) Node {
-		return &DeadLetterScan{Source: *s, At: item.At, Keys: deadLetterKeys(*s, terms(ctx.where), at)}
-	})
-}
-
 // ReadName returns the name of the read of the scan s, as EXPLAIN shows it.
 // A scan is the source of its reads.
 func (s *DeadLetterScan) ReadName() catalog.ReadName {

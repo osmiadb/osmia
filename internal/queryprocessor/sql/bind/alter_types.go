@@ -33,7 +33,6 @@ import (
 // FIELD, and DROP FIELD here, and ADD INDEX, REBUILD INDEX, ADD CONSTRAINT,
 // and REBUILD CONSTRAINT in alter_same_tx.go.
 func (b binder) alterTypes(s *syntax.SchemaAlteration, a *alteration) error {
-	//exhaustive:ignore
 	switch s.Action {
 	case syntax.AlterSetDataType:
 		return b.setDataType(s, a)
@@ -41,8 +40,15 @@ func (b binder) alterTypes(s *syntax.SchemaAlteration, a *alteration) error {
 		return b.dropExpression(s, a)
 	case syntax.AlterAddField, syntax.AlterRenameField, syntax.AlterDropField:
 		return b.alterField(s, a)
+	case syntax.AlterAddIndex, syntax.AlterRebuildIndex,
+		syntax.AlterAddConstraint, syntax.AlterRebuildConstraint, syntax.AlterAddLink:
+		return b.addOrRebuild(s, a)
+	case syntax.AlterAddColumn, syntax.AlterDropColumn, syntax.AlterRenameTable, syntax.AlterRenameColumn,
+		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL,
+		syntax.AlterDropIndex, syntax.AlterDropConstraint, syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterDropLink:
+		panic(fmt.Sprintf("bind: unexpected alter action %s in alterTypes", s.Action))
 	}
-	return b.addOrRebuild(s, a)
+	panic(fmt.Sprintf("bind: unknown alter action %d", s.Action))
 }
 
 // alteredColumn returns the position in the definition of a of the column
@@ -368,7 +374,6 @@ func (b binder) alterField(s *syntax.SchemaAlteration, a *alteration) error {
 		path[i] = f.Name
 	}
 	short := a.name.Name.Name
-	//exhaustive:ignore
 	switch s.Action {
 	case syntax.AlterAddField:
 		typ, err := b.bindColumnType(s.Type)
@@ -398,6 +403,13 @@ func (b binder) alterField(s *syntax.SchemaAlteration, a *alteration) error {
 			return err
 		}
 		col.Type = to
+	case syntax.AlterAddColumn, syntax.AlterDropColumn, syntax.AlterRenameTable, syntax.AlterRenameColumn,
+		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterSetDataType, syntax.AlterDropExpression,
+		syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL,
+		syntax.AlterAddIndex, syntax.AlterDropIndex, syntax.AlterRebuildIndex,
+		syntax.AlterAddConstraint, syntax.AlterDropConstraint, syntax.AlterRebuildConstraint,
+		syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterAddLink, syntax.AlterDropLink:
+		panic(fmt.Sprintf("bind: unexpected alter action %s in alterField", s.Action))
 	}
 	return b.checkDependents(a, col.Name)
 }
@@ -486,40 +498,44 @@ func fieldNames(e syntax.Expr, short string, col catalog.Column, path []string) 
 		}
 		return typ, at, ok
 	}
-	eachExpr(e, func(n syntax.Expr) {
+	syntax.Walk(e, func(n syntax.Node) syntax.WalkAction {
 		switch n := n.(type) {
+		case *syntax.Query:
+			return syntax.WalkSkip
 		case *syntax.ColumnRef:
 			column(n)
 		case *syntax.Fold:
 			ref, isRef := n.First.(*syntax.ColumnRef)
 			if !isRef {
-				return
+				return syntax.WalkContinue
 			}
 			typ, at, ok := column(ref)
 			for _, st := range n.Steps {
 				if !ok {
-					return
+					return syntax.WalkContinue
 				}
-				//exhaustive:ignore
 				switch st.Op {
 				case syntax.OpField:
 					typ, at, ok = follow(typ, at, st.Name)
 				case syntax.OpIndex:
-					// The other kinds have no element and no value.
-					//exhaustive:ignore
 					switch t := typ.NonNull(); t.Kind() {
 					case types.Array:
 						typ = t.Elem()
 					case types.Map:
 						typ = t.Value()
-					default:
+					case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
+						types.String, types.Bytes, types.UUID, types.Timestamp, types.Date,
+						types.Interval, types.JSON, types.Struct, types.Nominal:
 						ok = false
 					}
-				default:
+				case syntax.OpAdd, syntax.OpSub, syntax.OpMul, syntax.OpDiv, syntax.OpMod,
+					syntax.OpEq, syntax.OpNe, syntax.OpLt, syntax.OpLe, syntax.OpGt, syntax.OpGe,
+					syntax.OpDistinct, syntax.OpNotDistinct, syntax.OpJSON, syntax.OpJSONText, syntax.OpProject:
 					ok = false
 				}
 			}
 		}
+		return syntax.WalkContinue
 	})
 	return out
 }
@@ -532,60 +548,4 @@ func replaceNames(sql string, names []*syntax.Ident, name string) string {
 		sql = sql[:n.At] + quoteName(name) + sql[identEnd(sql, n):]
 	}
 	return sql
-}
-
-// eachExpr calls fn with e and with each expression inside it, parents
-// before their parts. It does not enter the queries of subqueries, which
-// an expression that a table keeps does not have.
-func eachExpr(e syntax.Expr, fn func(syntax.Expr)) {
-	if e == nil {
-		return
-	}
-	fn(e)
-	var parts []syntax.Expr
-	switch e := e.(type) {
-	case *syntax.Unary:
-		parts = []syntax.Expr{e.X}
-	case *syntax.Binary:
-		parts = []syntax.Expr{e.L, e.R}
-	case *syntax.Chain:
-		parts = e.Terms
-	case *syntax.Fold:
-		parts = []syntax.Expr{e.First}
-		for _, st := range e.Steps {
-			parts = append(parts, st.Y)
-		}
-	case *syntax.IsNull:
-		parts = []syntax.Expr{e.X}
-	case *syntax.Between:
-		parts = []syntax.Expr{e.X, e.Low, e.High}
-	case *syntax.In:
-		parts = append([]syntax.Expr{e.X}, e.List...)
-	case *syntax.Tuple:
-		parts = e.Elems
-	case *syntax.Like:
-		parts = []syntax.Expr{e.X, e.Pattern, e.Escape}
-	case *syntax.Case:
-		parts = []syntax.Expr{e.Operand, e.Else}
-		for _, w := range e.Whens {
-			parts = append(parts, w.Cond, w.Then)
-		}
-	case *syntax.Optional:
-		parts = []syntax.Expr{e.Cond}
-	case *syntax.Cast:
-		parts = []syntax.Expr{e.X}
-	case *syntax.Call:
-		parts = append(slices.Clone(e.Args), e.Filter)
-	case *syntax.ArrayLit:
-		parts = e.Elems
-	case *syntax.StructLit:
-		for _, f := range e.Fields {
-			parts = append(parts, f.X)
-		}
-	case *syntax.MapLit:
-		parts = append(slices.Clone(e.Keys), e.Values...)
-	}
-	for _, p := range parts {
-		eachExpr(p, fn)
-	}
 }

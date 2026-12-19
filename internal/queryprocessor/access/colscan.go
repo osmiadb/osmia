@@ -118,8 +118,9 @@ func ZoneValue(t types.Type, v types.Value) ([]byte, bool) {
 	if !ok || v.IsNull() || v.Kind() != t.ValueType().Kind() {
 		return nil, false
 	}
-	//exhaustive:ignore
 	switch k {
+	case colpart.KindInvalid:
+		return nil, false
 	case colpart.KindBool:
 		return colpart.BoolBound(v.AsBool()), true
 	case colpart.KindInt64:
@@ -147,7 +148,6 @@ func ZoneValue(t types.Type, v types.Value) ([]byte, bool) {
 // int64Of returns the integer that a .cpart file holds for v, a value of a
 // kind that the files hold as KindInt64.
 func int64Of(v types.Value) (int64, bool) {
-	//exhaustive:ignore
 	switch v.Kind() {
 	case types.Int64:
 		return v.AsInt64(), true
@@ -157,6 +157,9 @@ func int64Of(v types.Value) (int64, bool) {
 		return int64(v.AsDate().Days()), true
 	case types.Interval:
 		return v.AsInterval().Micros(), true
+	case types.Bool, types.Uint64, types.Decimal, types.Float64, types.String,
+		types.Bytes, types.UUID, types.JSON, types.Array, types.Struct,
+		types.Map, types.Nominal:
 	}
 	return 0, false
 }
@@ -164,7 +167,6 @@ func int64Of(v types.Value) (int64, bool) {
 // projectedKind returns the layout of the values of a column of the type t
 // in the files, and false when the projection does not hold the column.
 func projectedKind(t types.Type) (colpart.Kind, bool) {
-	//exhaustive:ignore
 	switch t.ValueType().Kind() {
 	case types.Bool:
 		return colpart.KindBool, true
@@ -180,6 +182,7 @@ func projectedKind(t types.Type) (colpart.Kind, bool) {
 		return colpart.KindBytes16, true
 	case types.String:
 		return colpart.KindString, true
+	case types.Bytes, types.JSON, types.Array, types.Struct, types.Map, types.Nominal:
 	}
 	return colpart.KindInvalid, false
 }
@@ -946,8 +949,9 @@ func (cb *ColBatch) value(pos, i int) (opt.Val[types.Value], error) {
 // t.
 func VecValue(t types.Type, v *colpart.Vec, i int) (types.Value, error) {
 	t = t.ValueType()
-	//exhaustive:ignore
 	switch v.Kind {
+	case colpart.KindInvalid:
+		return types.Value{}, fmt.Errorf("a column batch has invalid kind")
 	case colpart.KindBool:
 		return types.BoolValue(v.Bools[i]), nil
 	case colpart.KindInt64:

@@ -533,7 +533,6 @@ func sameScale(t types.Type, v types.Value) bool {
 		return true
 	}
 	// The other kinds hold no DECIMAL.
-	//exhaustive:ignore
 	switch t.Kind() {
 	case types.Decimal:
 		return v.AsDecimal().Scale() == t.Scale()
@@ -552,6 +551,9 @@ func sameScale(t types.Type, v types.Value) bool {
 				return false
 			}
 		}
+	case types.Bool, types.Int64, types.Uint64, types.Float64, types.String,
+		types.Bytes, types.UUID, types.Timestamp, types.Date, types.Interval,
+		types.JSON, types.Nominal:
 	}
 	return true
 }

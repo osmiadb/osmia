@@ -299,12 +299,6 @@ func (s *UnsettledScan) Width() int {
 	return len(s.Source.UnsettledColumns()) + len(s.Source.Events.Columns)
 }
 
-func init() {
-	registerSource(func(s *bind.UnsettledEvents, item bind.FromItem, at Place, ctx fromContext) Node {
-		return &UnsettledScan{Source: *s, At: item.At, Keys: unsettledKeys(*s, terms(ctx.where), at)}
-	})
-}
-
 // ReadName returns the name of the read of the scan s, as EXPLAIN shows it.
 // A scan is the source of its reads.
 func (s *UnsettledScan) ReadName() catalog.ReadName {

@@ -55,7 +55,6 @@ type namedType func(st *syntax.Type) (types.Type, error)
 // Nullable(INT64) in Array(Nullable(INT64)).
 func bindType(st *syntax.Type, named namedType) (types.Type, error) {
 	// The other kinds have no argument and no part: simpleKinds has them.
-	//exhaustive:ignore
 	switch st.Kind {
 	case syntax.TypeNullable:
 		inner, err := bindType(st.Elem, named)
@@ -106,6 +105,9 @@ func bindType(st *syntax.Type, named namedType) (types.Type, error) {
 		return types.DecimalOf(typeArgument(st.Precision), typeArgument(st.Scale))
 	case syntax.TypeNamed:
 		return named(st)
+	case syntax.TypeBool, syntax.TypeInt64, syntax.TypeUint64, syntax.TypeFloat64,
+		syntax.TypeString, syntax.TypeBytes, syntax.TypeUUID, syntax.TypeTimestamp,
+		syntax.TypeDate, syntax.TypeInterval, syntax.TypeJSON:
 	}
 	kind, ok := simpleKinds[st.Kind]
 	if !ok {

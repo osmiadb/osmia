@@ -30,11 +30,11 @@ type NotPred struct {
 	Child BitmapPredicate
 }
 
-// OptionalPred wraps the subtree of an OPTIONAL term of WHERE. Item is
-// 1 + the index of the OPTIONAL item (matching bind.Expr.Optional). A run
-// that omits the item skips Pred as TRUE under the top-level AND.
+// OptionalPred wraps the subtree of an OPTIONAL term of WHERE. Item is the
+// 0-based bind.OptionalID (matching bind.OptionalForm.Item). A run that omits
+// the item skips Pred as TRUE under the top-level AND.
 type OptionalPred struct {
-	Item int
+	Item bind.OptionalID
 	Pred BitmapPredicate
 }
 
@@ -178,7 +178,7 @@ type TupleInQueryPred struct {
 // SemiJoinPred is a top-level AND semi-join term. Leaf narrows the scan when
 // the run pulls back inner keys, and is omitted when the run probes lazily.
 type SemiJoinPred struct {
-	Semi *bind.SemiJoin
+	Semi bind.SemiJoin
 	Leaf BitmapPredicate
 }
 

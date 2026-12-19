@@ -920,7 +920,8 @@ func newEventReturning(items []*bind.Expr, late []bool, slots []int, committed f
 			continue
 		}
 		ret.deferred = true
-		if !slices.Contains(slots, items[i].Slot) {
+		slot, isLocal := items[i].LocalSlot()
+		if !isLocal || !slices.Contains(slots, slot) {
 			ret.events = [][]types.Value{}
 		}
 	}
@@ -990,9 +991,11 @@ func (ret *eventReturning) complete(first int, env *bind.Env) func([]commitreque
 				if !ret.late[j] {
 					continue
 				}
-				if v, ok := committed[x.Slot]; ok {
-					row[j] = v
-					continue
+				if slot, isLocal := x.LocalSlot(); isLocal {
+					if v, ok := committed[slot]; ok {
+						row[j] = v
+						continue
+					}
 				}
 				v, err := x.Eval(event, env)
 				if err != nil {

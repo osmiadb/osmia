@@ -1,6 +1,7 @@
 package bind
 
 import (
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -70,10 +71,10 @@ func folded(typ types.Type, first *Expr, steps []foldStep) *Expr {
 		arith = arith && s.op != 0 && s.y != nil
 	}
 	if arith {
-		x.arith = &arithChain{first: first, steps: steps}
+		x.arith = opt.Some(arithChain{first: first, steps: steps})
 	}
 	if len(steps) == 1 && steps[0].y != nil && (steps[0].op == syntax.OpAdd || steps[0].op == syntax.OpSub) {
-		x.additive = &additive{op: steps[0].op, x: first, y: steps[0].y}
+		x.additive = opt.Some(AdditiveExpr{Op: steps[0].op, X: first, Y: steps[0].y})
 	}
 	return x
 }

@@ -103,7 +103,7 @@ func (b binder) selectItem(e syntax.Expr, sc *scope, col int) (x *Expr, target b
 			// Defer resolution until the binder sees every SELECT part of the
 			// query and its LIMIT; a parameter that neither gives a type fails
 			// then with TYPE_MISMATCH.
-			return &Expr{Slot: -1}, false, p, nil
+			return &Expr{form: OtherForm{}}, false, p, nil
 		}
 	}
 	x, err = b.compile(e, sc)

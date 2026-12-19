@@ -22,18 +22,20 @@ func TestTheOperandsOfAnExpressionLeadToItsColumns(t *testing.T) {
 		t.Fatalf("u.id + 1 < u.ref has %d operands, want 2", len(ops))
 	}
 	sum := cmp.Operands()[0]
-	op, a, b, ok := sum.Additive()
-	if !ok || op != syntax.OpAdd || a.Slot != 0 || b.Slot >= 0 {
-		t.Errorf("u.id + 1 is Additive (%v, %v, %+v, %+v), want + of the slot 0 and a constant", ok, op, a, b)
+	add, ok := sum.Additive().Get()
+	aSlot, aLocal := add.X.LocalSlot()
+	_, bLocal := add.Y.LocalSlot()
+	if !ok || add.Op != syntax.OpAdd || !aLocal || aSlot != 0 || bLocal {
+		t.Errorf("u.id + 1 is Additive (%v, %+v), want + of the slot 0 and a constant", ok, add)
 	}
-	if len(a.Operands()) != 0 {
-		t.Errorf("the column u.id has the operands %v, want none", a.Operands())
+	if len(add.X.Operands()) != 0 {
+		t.Errorf("the column u.id has the operands %v, want none", add.X.Operands())
 	}
-	if _, _, _, ok := where("u.id - u.ref < 1").Operands()[0].Additive(); !ok {
+	if !where("u.id - u.ref < 1").Operands()[0].Additive().IsSome() {
 		t.Error("u.id - u.ref is not Additive")
 	}
 	for _, cond := range []string{"u.id + u.ref + 1 < 3", "u.id * 2 < 3"} {
-		if _, _, _, ok := where(cond).Operands()[0].Additive(); ok {
+		if where(cond).Operands()[0].Additive().IsSome() {
 			t.Errorf("the left operand of %s is Additive, want not", cond)
 		}
 	}

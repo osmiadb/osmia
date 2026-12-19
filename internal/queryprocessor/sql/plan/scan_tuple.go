@@ -21,46 +21,21 @@ import (
 // <value>, and a query is a TupleInQueryPred, which the executor lowers to
 // that OR for the tuples of the query.
 
-// extractTupleIn returns the bitmap predicate of the condition x of the
-// form bind.FormTupleIn or bind.FormTupleInQuery, or nil when it narrows
-// nothing. Under NOT (exact), only a list gives a predicate, and only when
-// each column of the tuples has a leaf: the OR of the ANDs holds the
-// three-valued logic of the condition.
-func extractTupleIn(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
-	cols, ok := tupleColumns(x.Args, t, at)
-	if !ok || !hasBM {
-		return nil
-	}
-	query := x.Form == bind.FormTupleInQuery
-	switch {
-	case query && (!x.Query.Fixed() || exact):
-		return nil
-	case !query && slices.ContainsFunc(x.Tuples, func(xs []*bind.Expr) bool { return !boundExprs(t, at, xs...) }):
+// extractTupleInList returns the bitmap predicate of a TupleInForm, or nil
+// when it narrows nothing. Under NOT (exact), every column of the tuples must
+// have a leaf so the OR of the ANDs holds the three-valued logic.
+func extractTupleInList(left []*bind.Expr, tuples [][]*bind.Expr, t *bind.Table, at Place, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
+	cols, ok := tupleColumns(left, t, at)
+	if !ok || !hasBM || slices.ContainsFunc(tuples, func(xs []*bind.Expr) bool { return !boundExprs(t, at, xs...) }) {
 		return nil
 	}
 	if !exact {
-		te := &TupleEq{List: x.Tuples}
-		if query {
-			te.List, te.Query = nil, x
-		}
-		if leaf := keyTupleLeaf(t, cols, te); leaf != nil {
+		if leaf := keyTupleLeaf(t, cols, &TupleEq{List: tuples}); leaf != nil {
 			return leaf
 		}
 	}
-	if query {
-		leaf := &TupleInQueryPred{Query: x}
-		for j, pos := range cols {
-			if bm, ok := bmCols[pos]; ok && !bm.isArray {
-				leaf.Cols = append(leaf.Cols, TupleInCol{Key: bm.key, Pos: pos, TupleAt: j})
-			}
-		}
-		if len(leaf.Cols) == 0 {
-			return nil
-		}
-		return leaf
-	}
-	ors := make([]BitmapPredicate, 0, len(x.Tuples))
-	for _, row := range x.Tuples {
+	ors := make([]BitmapPredicate, 0, len(tuples))
+	for _, row := range tuples {
 		var ands []BitmapPredicate
 		for j, pos := range cols {
 			leaf := orUnique(extractCompareLeaf(pos, syntax.OpEq, row[j], bmCols, hasBM, pkKey), t, pos, hasBM, compareColumn(syntax.OpEq, row[j]))
@@ -85,6 +60,28 @@ func extractTupleIn(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bitmap
 		return ors[0]
 	}
 	return &OrPred{Children: ors}
+}
+
+// extractTupleInQuery returns the bitmap predicate of a TupleInQueryForm, or
+// nil when it narrows nothing.
+func extractTupleInQuery(left []*bind.Expr, x *bind.Expr, query *bind.Subquery, t *bind.Table, at Place, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
+	cols, ok := tupleColumns(left, t, at)
+	if !ok || !hasBM || !query.Fixed() || exact {
+		return nil
+	}
+	if leaf := keyTupleLeaf(t, cols, &TupleEq{Query: x}); leaf != nil {
+		return leaf
+	}
+	leaf := &TupleInQueryPred{Query: x}
+	for j, pos := range cols {
+		if bm, ok := bmCols[pos]; ok && !bm.isArray {
+			leaf.Cols = append(leaf.Cols, TupleInCol{Key: bm.key, Pos: pos, TupleAt: j})
+		}
+	}
+	if len(leaf.Cols) == 0 {
+		return nil
+	}
+	return leaf
 }
 
 // keyTupleLeaf returns the PKPred or the UniquePred of the condition te

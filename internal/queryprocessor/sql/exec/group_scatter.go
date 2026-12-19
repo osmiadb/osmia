@@ -170,7 +170,10 @@ func (r *run) topShardViews(n *plan.Sort, env *bind.Env, left []types.Value) []S
 	}
 	for _, id := range def.PrimaryKey.Columns {
 		pos, _ := def.ColumnIndex(id)
-		if !slices.ContainsFunc(n.Keys, func(k bind.SortKey) bool { return k.Value.Slot == pos }) {
+		if !slices.ContainsFunc(n.Keys, func(k bind.SortKey) bool {
+			slot, ok := k.Value.LocalSlot()
+			return ok && slot == pos
+		}) {
 			return nil
 		}
 	}

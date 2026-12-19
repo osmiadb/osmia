@@ -6,6 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -45,8 +46,6 @@ type Path struct {
 	// a UNIQUE constraint whose entries hold each of them reads no row.
 	Columns    []int
 	AllColumns bool
-	// gates holds the places that read the path.
-	gates []gate
 }
 
 // LinkHop describes one LINK traversal step from an origin table to a target
@@ -77,29 +76,30 @@ type LinkColumn struct {
 	Hops []LinkHop
 	// ColPos is the column position in the final hop's Target.Def.
 	ColPos int
-	// KeyShortcut is true when ColPos is a column of the key of the final
-	// hop's Target.Def that its link names (so the final hop does not read
-	// Target.Def).
-	KeyShortcut bool
-	// KeyIdx is the index of ColPos in that key when KeyShortcut is true, or
-	// -1 otherwise.
-	KeyIdx int
+	// Key is the index of ColPos in the key of the final hop's Target.Def
+	// that its link names when the final hop takes the key shortcut without
+	// reading Target.Def.
+	Key opt.Val[int]
 }
 
 // DirectLocalPos returns the local column position in the origin table when lc
 // is a 1-hop key-shortcut link column whose nullability cannot diverge from
 // that local column (no other constituent column of the link is Nullable).
-func (lc *LinkColumn) DirectLocalPos(relOffset int) (int, bool) {
-	if lc == nil || lc.RelOffset != relOffset || len(lc.Hops) != 1 || !lc.KeyShortcut {
+func (lc LinkColumn) DirectLocalPos(relOffset int) (int, bool) {
+	if lc.RelOffset != relOffset || len(lc.Hops) != 1 {
+		return 0, false
+	}
+	keyIdx, ok := lc.Key.Get()
+	if !ok {
 		return 0, false
 	}
 	hop := lc.Hops[0]
 	for i, cp := range hop.ColPos {
-		if i != lc.KeyIdx && hop.OriginDef.Columns[cp].Type.Nullable() {
+		if i != keyIdx && hop.OriginDef.Columns[cp].Type.Nullable() {
 			return 0, false
 		}
 	}
-	return hop.ColPos[lc.KeyIdx], true
+	return hop.ColPos[keyIdx], true
 }
 
 // PathPrefetch describes an unconditional LINK path read made when evaluating
@@ -141,17 +141,20 @@ type linkHandle struct {
 
 // shortcut returns the position of the column col in the key of the target
 // of h that its link names when a read of col takes its value from the keys
-// of h without the read of the target row, and -1 otherwise. Only an ENFORCED
-// link takes the shortcut: its target row exists, with the values of the
-// keys of h in the columns of that key. The target row of a default LINK can
-// be missing, and then each column of it is NULL, so a read of any column of
-// it reads the row.
-func (h *linkHandle) shortcut(col catalog.ColumnID) int {
+// of h without the read of the target row, and opt.None[int]() otherwise.
+// Only an ENFORCED link takes the shortcut: its target row exists, with the
+// values of the keys of h in the columns of that key. The target row of a
+// default LINK can be missing, and then each column of it is NULL, so a read
+// of any column of it reads the row.
+func (h *linkHandle) shortcut(col catalog.ColumnID) opt.Val[int] {
 	if !h.link.Enforced {
-		return -1
+		return opt.None[int]()
 	}
 	key, _ := h.targetDef.TargetKey(h.link.TargetUnique)
-	return slices.Index(key, col)
+	if idx := slices.Index(key, col); idx >= 0 {
+		return opt.Some(idx)
+	}
+	return opt.None[int]()
 }
 
 // orNull reports whether a value that h reaches can be NULL for h alone: a
@@ -311,27 +314,26 @@ func (b binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr,
 	if h.orNull() {
 		typ = orNone(typ)
 	}
-	makeLinkCol := func(p *Path, pkIdx int) *LinkColumn {
+	makeLinkCol := func(p *Path, key opt.Val[int]) opt.Val[ColumnOrigin] {
 		if h.relLevel != 0 || h.rel.table == nil {
-			return nil
+			return opt.None[ColumnOrigin]()
 		}
 		hops := slices.Clip(h.chain)
 		if p != nil && len(hops) > 0 {
 			hops = slices.Clone(hops)
 			hops[len(hops)-1].Path = p
 		}
-		return &LinkColumn{
-			RelOffset:   h.rel.offset,
-			RelAt:       h.rel.at,
-			Hops:        hops,
-			ColPos:      pos,
-			KeyShortcut: pkIdx >= 0,
-			KeyIdx:      pkIdx,
-		}
+		return opt.Some(LinkColumnRef(LinkColumn{
+			RelOffset: h.rel.offset,
+			RelAt:     h.rel.at,
+			Hops:      hops,
+			ColPos:    pos,
+			Key:       key,
+		}))
 	}
-	if pkIdx := h.shortcut(col.ID); pkIdx >= 0 {
+	if pkIdx, ok := h.shortcut(col.ID).Get(); ok {
 		x := shortcutKey(typ, h.keys, pkIdx, h.nullable)
-		x.LinkCol = makeLinkCol(nil, pkIdx)
+		x.Origin = makeLinkCol(nil, opt.Some(pkIdx))
 		x.Prefetches = slices.Clone(h.prefetches)
 		return x, nil
 	}
@@ -377,7 +379,7 @@ func (b binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr,
 		return targetRow[pos], nil
 	}, deps...)
 	x.Queries = true
-	x.LinkCol = makeLinkCol(p, -1)
+	x.Origin = makeLinkCol(p, opt.None[int]())
 	x.Prefetches = appendPrefetch(slices.Clone(h.prefetches), PathPrefetch{
 		Path: p,
 		KeyFn: func(row []types.Value, env *Env) ([]types.Value, string, bool, error) {
@@ -422,23 +424,23 @@ type keyShortcut struct {
 // use a bounded stack and time, however long the run is.
 func shortcutKey(typ types.Type, keys []*Expr, pkIdx int, nullable bool) *Expr {
 	key := keys[pkIdx]
-	if key.shortcut != nil {
-		key = key.shortcut.key
+	if sk, ok := key.shortcut.Get(); ok {
+		key = sk.key
 	}
 	if !nullable {
 		x := newExpr(typ, key.eval, key)
-		x.shortcut = &keyShortcut{key: key}
+		x.shortcut = opt.Some(keyShortcut{key: key})
 		return x
 	}
 	var checks []*Expr
 	for _, k := range keys {
 		ks := []*Expr{k}
-		switch {
-		case k.shortcut == nil:
-		case k.shortcut.checks != nil:
-			ks = k.shortcut.checks
-		default:
-			ks = []*Expr{k.shortcut.key}
+		if sk, ok := k.shortcut.Get(); ok {
+			if sk.checks != nil {
+				ks = sk.checks
+			} else {
+				ks = []*Expr{sk.key}
+			}
 		}
 		for _, c := range ks {
 			if !slices.Contains(checks, c) {
@@ -462,7 +464,7 @@ func shortcutKey(typ types.Type, keys []*Expr, pkIdx int, nullable bool) *Expr {
 		}
 		return out, nil
 	}, checks...)
-	x.shortcut = &keyShortcut{key: key, checks: checks}
+	x.shortcut = opt.Some(keyShortcut{key: key, checks: checks})
 	return x
 }
 
@@ -498,7 +500,7 @@ func (b binder) stepLink(h *linkHandle, nextLnk *catalog.Link, at, depth int, sc
 		if !ok {
 			return nil, dberr.Internal(fmt.Errorf("the link %s of table %d references missing column %d", nextLnk.Name, h.targetDef.ID, colID))
 		}
-		if h.shortcut(colID) < 0 {
+		if !h.shortcut(colID).IsSome() {
 			readH = true
 		}
 		x, err := b.linkColumn(h, pos, at, depth, sc)
@@ -510,8 +512,8 @@ func (b binder) stepLink(h *linkHandle, nextLnk *catalog.Link, at, depth int, sc
 		for _, pf := range x.Prefetches {
 			nextPrefetches = appendPrefetch(nextPrefetches, pf)
 		}
-		if x.LinkCol != nil && len(x.LinkCol.Hops) > 0 && x.LinkCol.Hops[len(x.LinkCol.Hops)-1].Path != nil {
-			prevPath = x.LinkCol.Hops[len(x.LinkCol.Hops)-1].Path
+		if lc, ok := x.LinkColumn(); ok && len(lc.Hops) > 0 && lc.Hops[len(lc.Hops)-1].Path != nil {
+			prevPath = lc.Hops[len(lc.Hops)-1].Path
 		}
 		if h.targetDef.Columns[pos].Type.Nullable() {
 			nextNullable = true
@@ -841,7 +843,7 @@ func (b binder) compileLinkProjectItem(h *linkHandle, item *syntax.ProjectItem, 
 		col := h.targetDef.Columns[pos]
 		colType := col.Type
 		var baseEval linkItemEval
-		if pkIdx := h.shortcut(col.ID); pkIdx >= 0 {
+		if pkIdx, ok := h.shortcut(col.ID).Get(); ok {
 			baseEval = func(keyVals, _, _ []types.Value, _ *Env) (types.Value, error) {
 				return keyVals[pkIdx], nil
 			}
@@ -880,7 +882,7 @@ func (b binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Lin
 		if !ok {
 			return types.Type{}, nil, false, 0, false, nil, nil, dberr.Internal(fmt.Errorf("the link %s of table %d references missing column %d", nextLnk.Name, h.targetDef.ID, colID))
 		}
-		if pkIdx := h.shortcut(colID); pkIdx >= 0 {
+		if pkIdx, ok := h.shortcut(colID).Get(); ok {
 			keyGetters[i] = func(keyVals, _, _ []types.Value, _ *Env) (types.Value, error) {
 				return keyVals[pkIdx], nil
 			}
@@ -921,12 +923,13 @@ func (b binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Lin
 			break
 		}
 		lnk, ok := child.targetDef.LinkByName(restParts[0].Name)
-		if !ok || slices.ContainsFunc(lnk.Columns, func(c catalog.ColumnID) bool { return child.shortcut(c) < 0 }) {
+		if !ok || slices.ContainsFunc(lnk.Columns, func(c catalog.ColumnID) bool { return !child.shortcut(c).IsSome() }) {
 			break
 		}
 		next := make([]int, len(lnk.Columns))
 		for i, c := range lnk.Columns {
-			next[i] = perm[child.shortcut(c)]
+			idx, _ := child.shortcut(c).Get()
+			next[i] = perm[idx]
 		}
 		orNull = orNull || child.nullable
 		child, err = b.projectStep(child, &lnk, restParts[0].At, child.hops, false)
@@ -1326,7 +1329,7 @@ func (b binder) path(h *linkHandle, at int) *Path {
 	for _, p := range b.paths {
 		if p.At == h.rel.at && p.Name == h.pathName {
 			p.First = min(p.First, at)
-			p.gates = append(p.gates, b.gate())
+			b.addPathGate(p)
 			return p
 		}
 	}
@@ -1340,10 +1343,17 @@ func (b binder) path(h *linkHandle, at int) *Path {
 		OriginTable: h.originTable,
 		LinkName:    h.link.Name,
 		Key:         h.link.TargetKeyOf(),
-		gates:       []gate{b.gate()},
 	}
+	b.addPathGate(p)
 	b.paths = append(b.paths, p)
 	return p
+}
+
+func (b binder) addPathGate(p *Path) {
+	if b.pathGates == nil {
+		b.pathGates = map[*Path][]gate{}
+	}
+	b.pathGates[p] = append(b.pathGates[p], b.gate())
 }
 
 // reads records that the statement reads the column at the position pos of

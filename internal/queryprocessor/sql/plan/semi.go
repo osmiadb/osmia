@@ -24,29 +24,30 @@ import (
 
 // semisOf returns the semi-joins of the terms conds of the top-level AND of
 // the WHERE of the scan at place at.
-func semisOf(conds []*bind.Expr, at Place) []*bind.SemiJoin {
-	var out []*bind.SemiJoin
+func semisOf(conds []*bind.Expr, at Place) []bind.SemiJoin {
+	var out []bind.SemiJoin
 	for _, x := range conds {
-		if semiOf(x, at) {
-			out = append(out, x.Semi)
+		if sj, ok := semiOf(x, at); ok {
+			out = append(out, sj)
 		}
 	}
 	return out
 }
 
-// semiOf reports whether the term x of the top-level AND of the WHERE of
-// the scan at place at is a semi-join of the scan: its key reads the row of
-// the scan, and no item after it.
-func semiOf(x *bind.Expr, at Place) bool {
-	if x.Semi == nil {
-		return false
+// semiOf returns the semi-join of the term x of the top-level AND of the
+// WHERE of the scan at place at when its key reads the row of the scan, and
+// no item after it.
+func semiOf(x *bind.Expr, at Place) (bind.SemiJoin, bool) {
+	sj, ok := x.Semi().Get()
+	if !ok {
+		return bind.SemiJoin{}, false
 	}
-	for _, o := range x.Semi.Outer {
+	for _, o := range sj.Outer {
 		if o.Deps.Outer || o.Deps.Items != at.Item+1 {
-			return false
+			return bind.SemiJoin{}, false
 		}
 	}
-	return true
+	return sj, true
 }
 
 // splitSemis splits the terms conds of the top-level AND of the WHERE of
@@ -54,9 +55,9 @@ func semiOf(x *bind.Expr, at Place) bool {
 // scan whose condition In narrows it, and the other terms.
 func splitSemis(conds []*bind.Expr, t *bind.Table, at Place, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) (plain []*bind.Expr, semis []BitmapPredicate) {
 	for _, x := range conds {
-		if semiOf(x, at) {
-			if leaf := extractBitmapExpr(x.Semi.In, t, at, bmCols, hasBM, pkKey, false); leaf != nil {
-				semis = append(semis, &SemiJoinPred{Semi: x.Semi, Leaf: leaf})
+		if sj, ok := semiOf(x, at); ok {
+			if leaf := extractBitmapExpr(sj.In, t, at, bmCols, hasBM, pkKey, false); leaf != nil {
+				semis = append(semis, &SemiJoinPred{Semi: sj, Leaf: leaf})
 				continue
 			}
 		}

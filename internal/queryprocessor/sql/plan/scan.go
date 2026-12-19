@@ -120,7 +120,7 @@ type Scan struct {
 	// Semis holds the semi-joins of the terms of the top-level AND of the
 	// WHERE of the scan, outside OPTIONAL, whose keys read the row of the
 	// scan: a run chooses how it reads their inner rows (semi.go).
-	Semis []*bind.SemiJoin
+	Semis []bind.SemiJoin
 	// at is the place of the table in the FROM of its query.
 	at Place
 }
@@ -271,7 +271,7 @@ type EqConstraint struct {
 type Column struct {
 	// Equal holds each condition of equality on the column ('=', IN, or
 	// IS NULL). Queries holds each condition of IN (<query>), of the form
-	// bind.FormInQuery: the values of its query are the values of the
+	// bind.InQueryForm: the values of its query are the values of the
 	// condition. Arrays holds each condition has(<array>, <column>): the
 	// elements of the Array are the values of the condition, and a NULL
 	// Array makes it UNKNOWN. Same holds the value of each condition
@@ -296,7 +296,7 @@ type Column struct {
 }
 
 // TupleEq is a condition (<columns>) IN (...) on columns of a key: the
-// tuples of its list, or the expression of the form bind.FormTupleInQuery
+// tuples of its list, or the expression of bind.TupleInQueryForm
 // whose query gives them. Order holds, for each of its columns in the
 // order of the key, the place of the value of the column in a tuple.
 type TupleEq struct {
@@ -493,7 +493,7 @@ func chooseScan(t bind.Table, tableAt int, where *bind.Expr, settled []*bind.Exp
 	// Each term that extracts as under NOT holds exactly on the rows of its
 	// bitmap. A semi-join that the run probes lazily narrows nothing.
 	exact := !slices.ContainsFunc(rest, func(x *bind.Expr) bool {
-		return x.Semi != nil || extractBitmapExpr(x, &t, at, bmCols, hasBM, pkKey, true) == nil
+		return x.Semi().IsSome() || extractBitmapExpr(x, &t, at, bmCols, hasBM, pkKey, true) == nil
 	})
 	hasOrderBM := orderUsesBitmap(&t, order, at, bmCols, paginated)
 	nonNull := nonNullColumns(conds, &t, at)
@@ -557,18 +557,38 @@ func chooseScan(t bind.Table, tableAt int, where *bind.Expr, settled []*bind.Exp
 // colPos returns the column position in t when x is a direct reference to a
 // column of t at place at.
 func colPos(x *bind.Expr, t *bind.Table, at Place) (int, bool) {
-	pos := x.Slot - at.Offset
-	return pos, x.Slot >= 0 && pos >= 0 && pos < len(t.Def.Columns)
+	slot, ok := x.LocalSlot()
+	if !ok {
+		return 0, false
+	}
+	pos := slot - at.Offset
+	return pos, pos >= 0 && pos < len(t.Def.Columns)
 }
 
 // directColPos returns the local column position in t when x is either a
 // direct column reference of t or a 1-hop PK-shortcut link column whose
 // nullability cannot diverge from that local column.
 func directColPos(x *bind.Expr, t *bind.Table, at Place) (int, bool) {
-	if pos, ok := colPos(x, t, at); ok {
-		return pos, true
+	o, ok := x.Origin.Get()
+	if !ok {
+		return 0, false
 	}
-	return x.LinkCol.DirectLocalPos(at.Offset)
+	type res struct {
+		pos int
+		ok  bool
+	}
+	r := bind.MatchColumnOrigin(o, bind.ColumnOriginCases[res]{
+		Local: func(slot int) res {
+			pos := slot - at.Offset
+			return res{pos: pos, ok: pos >= 0 && pos < len(t.Def.Columns)}
+		},
+		Outer: func(int) res { return res{} },
+		Link: func(lc bind.LinkColumn) res {
+			pos, ok := lc.DirectLocalPos(at.Offset)
+			return res{pos: pos, ok: ok}
+		},
+	})
+	return r.pos, r.ok
 }
 
 // fixedExprs reports whether every expression in xs is fixed for a scan of the

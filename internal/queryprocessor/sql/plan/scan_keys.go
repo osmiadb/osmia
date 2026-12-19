@@ -227,69 +227,106 @@ func conditionsOf(conds []*bind.Expr, t *bind.Table, at Place) conditions {
 			col.Upper = append(col.Upper, scanplan.Bound[*bind.Expr]{Value: value, Inclusive: op == syntax.OpLe})
 		}
 	}
-	for _, x := range conds {
-		if x.Form == bind.FormExists && x.Semi != nil {
-			x = x.Semi.In
-		}
-		switch x.Form {
-		case bind.FormBetween:
-			if pos, ok := directColPos(x.Args[0], t, at); ok && boundExprs(t, at, x.Args[1:]...) {
-				compare(pos, syntax.OpGe, x.Args[1])
-				compare(pos, syntax.OpLe, x.Args[2])
-			}
-		case bind.FormIn:
-			if pos, ok := directColPos(x.Args[0], t, at); ok && boundExprs(t, at, x.Args[1:]...) {
-				col := on(pos)
-				col.Equal = append(col.Equal, EqConstraint{Values: x.Args[1:]})
-			}
-		case bind.FormInQuery:
-			if pos, ok := directColPos(x.Args[0], t, at); ok && x.Query.Fixed() {
-				col := on(pos)
-				col.Queries = append(col.Queries, x)
-			}
-		case bind.FormIsNull:
-			if pos, ok := directColPos(x.Args[0], t, at); ok {
-				col := on(pos)
-				col.Equal = append(col.Equal, EqConstraint{IsNull: true})
-			}
-		case bind.FormHas:
-			if pos, ok := directColPos(x.Args[1], t, at); ok && fixedExprs(at, x.Args[0]) {
-				col := on(pos)
-				col.Arrays = append(col.Arrays, x.Args[0])
-			}
-		case bind.FormCompare:
-			l, rt := x.Args[0], x.Args[1]
-			if x.Op == syntax.OpNotDistinct {
-				if pos, ok := directColPos(l, t, at); ok && boundExprs(t, at, rt) {
-					on(pos).Same = append(on(pos).Same, rt)
-				} else if pos, ok := directColPos(rt, t, at); ok && boundExprs(t, at, l) {
-					on(pos).Same = append(on(pos).Same, l)
+	var addCond func(x *bind.Expr)
+	addCond = func(x *bind.Expr) {
+		bind.MatchExprForm(x.Form(), bind.ExprFormCases[struct{}]{
+			Exists: func(f bind.ExistsForm) struct{} {
+				if sj, ok := f.Semi.Get(); ok {
+					addCond(sj.In)
 				}
-				continue
-			}
-			op, ok := flipped[x.Op]
-			if !ok {
-				continue
-			}
-			if pos, ok := directColPos(l, t, at); ok && boundExprs(t, at, rt) {
-				compare(pos, x.Op, rt)
-			} else if pos, ok := directColPos(rt, t, at); ok && boundExprs(t, at, l) {
-				compare(pos, op, l)
-			} else if pos, ab, ok := arithBound(x, t, at); ok {
-				col := on(pos)
-				col.Arith = append(col.Arith, ab)
-			}
-		case bind.FormTupleIn:
-			if cols, ok := tupleColumns(x.Args, t, at); ok && !slices.ContainsFunc(x.Tuples, func(xs []*bind.Expr) bool { return !boundExprs(t, at, xs...) }) {
-				c.tuples = append(c.tuples, tupleCond{cols: cols, list: x.Tuples})
-			}
-		case bind.FormTupleInQuery:
-			if cols, ok := tupleColumns(x.Args, t, at); ok && x.Query.Fixed() {
-				c.tuples = append(c.tuples, tupleCond{cols: cols, query: x})
-			}
-		case bind.FormOther, bind.FormAnd, bind.FormOr, bind.FormNot,
-			bind.FormHasAny, bind.FormHasAll, bind.FormOptional, bind.FormExists:
-		}
+				return struct{}{}
+			},
+			Between: func(f bind.BetweenForm) struct{} {
+				if pos, ok := directColPos(f.X, t, at); ok && boundExprs(t, at, f.Low, f.High) {
+					compare(pos, syntax.OpGe, f.Low)
+					compare(pos, syntax.OpLe, f.High)
+				}
+				return struct{}{}
+			},
+			In: func(f bind.InForm) struct{} {
+				if pos, ok := directColPos(f.X, t, at); ok && boundExprs(t, at, f.List...) {
+					col := on(pos)
+					col.Equal = append(col.Equal, EqConstraint{Values: f.List})
+				}
+				return struct{}{}
+			},
+			InQuery: func(f bind.InQueryForm) struct{} {
+				if pos, ok := directColPos(f.X, t, at); ok && f.Query.Fixed() {
+					col := on(pos)
+					col.Queries = append(col.Queries, x)
+				}
+				return struct{}{}
+			},
+			IsNull: func(f bind.IsNullForm) struct{} {
+				if pos, ok := directColPos(f.X, t, at); ok {
+					col := on(pos)
+					col.Equal = append(col.Equal, EqConstraint{IsNull: true})
+				}
+				return struct{}{}
+			},
+			Has: func(f bind.HasForm) struct{} {
+				bind.MatchHasKind(f.Kind, bind.HasKindCases[struct{}]{
+					Elem: func() struct{} {
+						if pos, ok := directColPos(f.Value, t, at); ok && fixedExprs(at, f.Array) {
+							col := on(pos)
+							col.Arrays = append(col.Arrays, f.Array)
+						}
+						return struct{}{}
+					},
+					Any: func() struct{} { return struct{}{} },
+					All: func() struct{} { return struct{}{} },
+				})
+				return struct{}{}
+			},
+			Compare: func(f bind.CompareForm) struct{} {
+				l, rt := f.Left, f.Right
+				if f.Op == syntax.OpNotDistinct {
+					if pos, ok := directColPos(l, t, at); ok && boundExprs(t, at, rt) {
+						on(pos).Same = append(on(pos).Same, rt)
+					} else if pos, ok := directColPos(rt, t, at); ok && boundExprs(t, at, l) {
+						on(pos).Same = append(on(pos).Same, l)
+					}
+					return struct{}{}
+				}
+				op, ok := flipped[f.Op]
+				if !ok {
+					return struct{}{}
+				}
+				if pos, ok := directColPos(l, t, at); ok && boundExprs(t, at, rt) {
+					compare(pos, f.Op, rt)
+				} else if pos, ok := directColPos(rt, t, at); ok && boundExprs(t, at, l) {
+					compare(pos, op, l)
+				} else if pos, ab, ok := arithBound(x, t, at); ok {
+					col := on(pos)
+					col.Arith = append(col.Arith, ab)
+				}
+				return struct{}{}
+			},
+			TupleIn: func(f bind.TupleInForm) struct{} {
+				if cols, ok := tupleColumns(f.Left, t, at); ok && !slices.ContainsFunc(f.Tuples, func(xs []*bind.Expr) bool { return !boundExprs(t, at, xs...) }) {
+					c.tuples = append(c.tuples, tupleCond{cols: cols, list: f.Tuples})
+				}
+				return struct{}{}
+			},
+			TupleInQuery: func(f bind.TupleInQueryForm) struct{} {
+				if cols, ok := tupleColumns(f.Left, t, at); ok && f.Query.Fixed() {
+					c.tuples = append(c.tuples, tupleCond{cols: cols, query: x})
+				}
+				return struct{}{}
+			},
+			Other:    func(bind.OtherForm) struct{} { return struct{}{} },
+			And:      func(bind.AndForm) struct{} { return struct{}{} },
+			Or:       func(bind.OrForm) struct{} { return struct{}{} },
+			Not:      func(bind.NotForm) struct{} { return struct{}{} },
+			Negated:  func(bind.NegatedForm) struct{} { return struct{}{} },
+			Optional: func(bind.OptionalForm) struct{} { return struct{}{} },
+			Subquery: func(bind.SubqueryForm) struct{} { return struct{}{} },
+			Const:    func(bind.ConstLeaf) struct{} { return struct{}{} },
+			Param:    func(bind.ParamLeaf) struct{} { return struct{}{} },
+		})
+	}
+	for _, x := range conds {
+		addCond(x)
 	}
 	return c
 }

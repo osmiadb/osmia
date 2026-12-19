@@ -39,6 +39,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 )
@@ -187,9 +188,9 @@ type Update struct {
 	// expression.
 	Targets []int
 	Values  []*bind.Expr
-	// Optional holds the OPTIONAL item of each assignment of SET: 1 + the
-	// index of the item, or 0 for an assignment without OPTIONAL.
-	Optional []int
+	// Optional holds the 0-based OptionalID of each assignment of SET, or
+	// None for an assignment without OPTIONAL.
+	Optional []opt.Val[bind.OptionalID]
 	// Generated holds the expression of each generated column, which reads
 	// the row after SET.
 	Generated []bind.ColumnExpr

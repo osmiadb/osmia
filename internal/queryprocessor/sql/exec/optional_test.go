@@ -4,6 +4,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 )
@@ -15,8 +16,8 @@ func TestUsedWhereLeavesOutTheOmittedOptionalSubtrees(t *testing.T) {
 	req := &plan.EqPred{}
 	inner1 := &plan.EqPred{}
 	inner2 := &plan.RangePred{}
-	opt1 := &plan.OptionalPred{Item: 1, Pred: inner1}
-	opt2 := &plan.OptionalPred{Item: 2, Pred: inner2}
+	opt1 := &plan.OptionalPred{Item: 0, Pred: inner1}
+	opt2 := &plan.OptionalPred{Item: 1, Pred: inner2}
 	and := func(chs ...plan.BitmapPredicate) plan.BitmapPredicate {
 		return &plan.AndPred{Children: chs}
 	}
@@ -94,17 +95,17 @@ func TestOuterCorrelationSlotsCollectsSlotsInsideOptionalPred(t *testing.T) {
 			Where: &plan.AndPred{
 				Children: []plan.BitmapPredicate{
 					&plan.OptionalPred{
-						Item: 1,
+						Item: 0,
 						Pred: &plan.EqPred{
-							Value: &bind.Expr{OuterSlot: 2},
+							Value: &bind.Expr{Origin: opt.Some(bind.OuterColumn(2))},
 						},
 					},
 					&plan.OptionalPred{
-						Item: 2,
+						Item: 1,
 						Pred: &plan.AndPred{
 							Children: []plan.BitmapPredicate{
-								&plan.EqPred{Value: &bind.Expr{OuterSlot: 5}},
-								&plan.EqPred{Value: &bind.Expr{OuterSlot: 2}},
+								&plan.EqPred{Value: &bind.Expr{Origin: opt.Some(bind.OuterColumn(5))}},
+								&plan.EqPred{Value: &bind.Expr{Origin: opt.Some(bind.OuterColumn(2))}},
 							},
 						},
 					},

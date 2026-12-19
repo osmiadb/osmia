@@ -74,8 +74,8 @@ func readsTenantOnly(x *bind.Expr, at Place, slot int) bool {
 	if x.Deps.Items <= at.Item {
 		return true
 	}
-	if x.Slot >= 0 {
-		return x.Slot == slot
+	if localSlot, ok := x.LocalSlot(); ok {
+		return localSlot == slot
 	}
 	ops := x.Operands()
 	if len(ops) == 0 {
@@ -105,7 +105,27 @@ func tenantFold(t *bind.Table, at Place, conds []*bind.Expr) *TenantFold {
 	}
 	f.TenantPos, _ = t.Def.ColumnIndex(t.Def.TenantColumn)
 	for _, x := range conds {
-		if x.Form != bind.FormOptional && x.Deps.Items == at.Item+1 && tenantConstant(x, t, at) {
+		isOpt := bind.MatchExprForm(x.Form(), bind.ExprFormCases[bool]{
+			Optional:     func(bind.OptionalForm) bool { return true },
+			Other:        func(bind.OtherForm) bool { return false },
+			Compare:      func(bind.CompareForm) bool { return false },
+			And:          func(bind.AndForm) bool { return false },
+			Or:           func(bind.OrForm) bool { return false },
+			Not:          func(bind.NotForm) bool { return false },
+			Between:      func(bind.BetweenForm) bool { return false },
+			In:           func(bind.InForm) bool { return false },
+			IsNull:       func(bind.IsNullForm) bool { return false },
+			Negated:      func(bind.NegatedForm) bool { return false },
+			Has:          func(bind.HasForm) bool { return false },
+			TupleIn:      func(bind.TupleInForm) bool { return false },
+			InQuery:      func(bind.InQueryForm) bool { return false },
+			TupleInQuery: func(bind.TupleInQueryForm) bool { return false },
+			Exists:       func(bind.ExistsForm) bool { return false },
+			Subquery:     func(bind.SubqueryForm) bool { return false },
+			Const:        func(bind.ConstLeaf) bool { return false },
+			Param:        func(bind.ParamLeaf) bool { return false },
+		})
+		if !isOpt && x.Deps.Items == at.Item+1 && tenantConstant(x, t, at) {
 			f.Filter = append(f.Filter, x)
 		}
 	}

@@ -156,7 +156,11 @@ func deadLetterPage(s *DeadLetterScan, order []bind.SortKey) *DeadLetterPage {
 	p := &DeadLetterPage{Scan: s, AtKey: -1, IDKey: -1}
 	at := catalog.DeadLetteredAtColumn + s.Source.TickShift()
 	for k, key := range order {
-		switch slot := key.Value.Slot; {
+		slot, ok := key.Value.LocalSlot()
+		if !ok {
+			continue
+		}
+		switch {
 		case slot == at && p.AtKey < 0:
 			p.AtKey = k
 		case slot == catalog.EventIDColumn && p.IDKey < 0:
@@ -179,7 +183,8 @@ func (p *DeadLetterPage) keyOrder(order []bind.SortKey) KeyOrder {
 		return NoKeyOrder
 	}
 	for i, k := range keys {
-		if k.Value.Slot != index[i] || k.Desc != keys[0].Desc {
+		slot, ok := k.Value.LocalSlot()
+		if !ok || slot != index[i] || k.Desc != keys[0].Desc {
 			return NoKeyOrder
 		}
 	}
@@ -258,7 +263,8 @@ func orderBesideTenant(order []bind.SortKey, e *catalog.EventSchema, base int) [
 	tenant := tenantSlot(e, base)
 	var keys []bind.SortKey
 	for _, k := range order {
-		if tenant < 0 || k.Value.Slot != tenant {
+		slot, ok := k.Value.LocalSlot()
+		if tenant < 0 || !ok || slot != tenant {
 			keys = append(keys, k)
 		}
 	}

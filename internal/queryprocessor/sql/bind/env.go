@@ -94,12 +94,12 @@ type QueryRunner interface {
 	// the semi-join s, which it chooses when s is a semi-join of a scan of
 	// the statement that has not chosen: env is the Env of the level of s.
 	// It is SemiUnchosen for another semi-join.
-	SemiMode(s *SemiJoin, env *Env) (SemiMode, error)
+	SemiMode(s SemiJoin, env *Env) (SemiMode, error)
 	// ProbeSemi reports whether the inner rows of the semi-join s have a
 	// row of the key key, which the row row of the level of s in env gives,
 	// through a run of the Probe of s. The reads of the run are reads of the
 	// transaction.
-	ProbeSemi(s *SemiJoin, key, row []types.Value, env *Env) (bool, error)
+	ProbeSemi(s SemiJoin, key, row []types.Value, env *Env) (bool, error)
 }
 
 // SubqueryCache is what a statement keeps of the results of its fixed

@@ -440,8 +440,8 @@ type statement struct {
 	// semis holds the choice of the statement for each semi-join that it
 	// met, and owned the semi-joins of its scans, which it chooses for
 	// (semijoin.go).
-	semis map[*bind.SemiJoin]*semiState
-	owned map[*bind.SemiJoin]bool
+	semis map[bind.SemiJoinID]*semiState
+	owned map[bind.SemiJoinID]bool
 	// tenantFill is the value of the tenant column that an INSERT, an EMIT,
 	// or an INSERT INTO dead_letters() fills with the tenant ID of the
 	// transaction, which fillTenant sets before the statement writes.

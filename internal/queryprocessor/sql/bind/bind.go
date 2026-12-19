@@ -65,6 +65,8 @@
 // The checks of the expressions are in files by area:
 //
 //   - expr.go: the leaves, the comparisons, IS NULL, AND, OR, and NOT.
+//   - expr_form.go: the sealed ExprForm variants, MatchExprForm,
+//     ColumnOrigin, OptionalID, and SemiJoinID.
 //   - literal.go: the literals, their types, and CAST.
 //   - scope.go: the names of the columns.
 //   - arith.go: the unary '-', the arithmetic operators, and the numeric
@@ -78,6 +80,24 @@
 //   - call.go: the check of a call, and the rules of the types of the
 //     arguments and of the results. kinds.go: the types of the lists.
 //   - aggregate.go: the kernels of the aggregate functions.
+//
+// Invariants of the bound representation:
+//
+//   - ExprForm is a sealed interface of mutually exclusive expression shapes,
+//     and callers dispatch on it through MatchExprForm and ExprFormCases.
+//     Orthogonal facets (CallApply, AdditiveExpr, arithChain, keyShortcut, and
+//     SemiJoin on InQueryForm, TupleInQueryForm, and ExistsForm) live outside
+//     the variant set.
+//   - Expr.Origin is opt.Val[ColumnOrigin], a concrete value struct holding
+//     one of a local slot, a level-1 outer slot, or a LinkColumn (with
+//     LinkColumn.Key as opt.Val[int]). Callers inspect it through
+//     MatchColumnOrigin or the Expr slot/link accessors.
+//   - OptionalID is a 0-based index into Bound.Optionals. An absent optional
+//     item is opt.None[OptionalID]().
+//   - SemiJoinID uniquely identifies a SemiJoin within one bound statement.
+//   - Bind-only working maps in bindAccumulator (subqueryGates, pathGates,
+//     and semiMakers) are cleared before Bind returns. statement clears
+//     semiMakers, and resolveOptional clears subqueryGates and pathGates.
 package bind
 
 import (
@@ -85,6 +105,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -181,28 +202,32 @@ func (t Table) EveryTenant() bool { return t.Def.HasTenant() && !t.Scoped }
 // each of these items does not read the column.
 type ColumnSet struct {
 	// required holds the columns that the statement reads outside every
-	// OPTIONAL item, and items holds 1 + the index of each OPTIONAL item
-	// that reads a column.
+	// OPTIONAL item, and items holds the 0-based OptionalID of each OPTIONAL
+	// item that reads a column.
 	required []bool
-	items    [][]int
+	items    [][]OptionalID
 }
 
 // newColumnSet returns the empty set of the columns of a table of n
 // columns.
 func newColumnSet(n int) *ColumnSet {
-	return &ColumnSet{required: make([]bool, n), items: make([][]int, n)}
+	return &ColumnSet{required: make([]bool, n), items: make([][]OptionalID, n)}
 }
 
-// add adds the position pos to s, when s is not nil, as a column that the
-// OPTIONAL item item - 1 reads, or that the statement reads outside every
-// item when item is 0.
-func (s *ColumnSet) add(pos, item int) {
-	switch {
-	case s == nil:
-	case item == 0:
+// add adds the position pos to s, when s is not nil, as a column that item
+// reads, or that the statement reads outside every OPTIONAL item when item is
+// absent.
+func (s *ColumnSet) add(pos int, item opt.Val[OptionalID]) {
+	if s == nil {
+		return
+	}
+	id, ok := item.Get()
+	if !ok {
 		s.required[pos] = true
-	case !slices.Contains(s.items[pos], item):
-		s.items[pos] = append(s.items[pos], item)
+		return
+	}
+	if !slices.Contains(s.items[pos], id) {
+		s.items[pos] = append(s.items[pos], id)
 	}
 }
 
@@ -223,12 +248,12 @@ func (s *ColumnSet) Positions() []int {
 
 // Omits reports whether a run reads the column at pos of s only in OPTIONAL
 // items that it omits: omitted reports whether the run omits the item of an
-// index. A nil s holds every column, outside every item.
-func (s *ColumnSet) Omits(pos int, omitted func(item int) bool) bool {
+// OptionalID. A nil s holds every column, outside every item.
+func (s *ColumnSet) Omits(pos int, omitted func(item OptionalID) bool) bool {
 	if s == nil || s.required[pos] || len(s.items[pos]) == 0 {
 		return false
 	}
-	return !slices.ContainsFunc(s.items[pos], func(item int) bool { return !omitted(item - 1) })
+	return !slices.ContainsFunc(s.items[pos], func(item OptionalID) bool { return !omitted(item) })
 }
 
 // Column is a column of the rows of a result.
@@ -310,9 +335,9 @@ type Update struct {
 	// expression, which reads the row before the statement.
 	Targets []int
 	Values  []*Expr
-	// Optional holds the OPTIONAL item of each assignment of SET: 1 + the
-	// index of the item, or 0 for an assignment without OPTIONAL.
-	Optional []int
+	// Optional holds the OPTIONAL item of each assignment of SET, or None for
+	// an assignment without OPTIONAL.
+	Optional []opt.Val[OptionalID]
 	// Generated holds the expression of each generated column, which reads
 	// the row after SET.
 	Generated []ColumnExpr
@@ -461,22 +486,31 @@ type bindAccumulator struct {
 	usedTypes  []UsedType
 	usedLinks  []UsedLink
 	// params holds the spec of each occurrence of a parameter, by its
-	// index, itemOf the OPTIONAL item of the occurrence: 1 + the index of
-	// the item, or 0 outside every item, and met whether the binder met the
-	// occurrence. occurrences holds the indexes of the occurrences of each
-	// name that the binder met, once each, by its ParamID. The binder can
-	// check an occurrence again, as the key of a GROUP BY: the occurrence
-	// then takes the spec and the item of the last check.
+	// index, itemOf the OPTIONAL item of the occurrence (or None outside every
+	// item), and met whether the binder met the occurrence. occurrences holds
+	// the indexes of the occurrences of each name that the binder met, once
+	// each, by its ParamID. The binder can check an occurrence again, as the
+	// key of a GROUP BY: the occurrence then takes the spec and the item of
+	// the last check.
 	params      []ParamSpec
-	itemOf      []int
+	itemOf      []opt.Val[OptionalID]
 	met         []bool
 	occurrences [][]int
 	// optionals holds the offset of each OPTIONAL item of the statement, in
-	// the order in which the binder meets them. optionalAt holds 1 + the
-	// index of each item by its offset: an item that the binder checks
+	// the order in which the binder meets them. optionalAt holds the 0-based
+	// OptionalID of each item by its offset: an item that the binder checks
 	// again stays one item.
 	optionals  []int
-	optionalAt map[int]int
+	optionalAt map[int]OptionalID
+	// subqueryGates and pathGates hold bind-only reachability gates until
+	// resolveOptional discards them.
+	subqueryGates map[*Subquery][]gate
+	pathGates     map[*Path][]gate
+	// semiMakers holds bind-only semi-join constructors until statement
+	// binding completes and discards them.
+	semiMakers map[*Expr]func() opt.Val[SemiJoin]
+	// nextSemi counts SemiJoinIDs assigned within this statement.
+	nextSemi SemiJoinID
 }
 
 // exprCtx is the context of the part of the statement that the binder
@@ -505,9 +539,9 @@ type exprCtx struct {
 	// an input row of a statement with ON ROW ERROR SKIP: the failure of the
 	// value of a literal there fails the row, and not the statement.
 	deferRowLiteralErr bool
-	// optional is 1 + the index of the OPTIONAL item that the binder
-	// checks, or 0 outside every item.
-	optional int
+	// optional is the 0-based OptionalID of the OPTIONAL item that the binder
+	// checks, or None outside every item.
+	optional opt.Val[OptionalID]
 	// in is the subquery whose query the binder checks, or nil outside
 	// every subquery.
 	in *Subquery
@@ -531,7 +565,7 @@ type inTarget struct {
 func newBinder(cfg bindConfig, params int) binder {
 	return binder{bindConfig: cfg, bindAccumulator: &bindAccumulator{
 		params:      make([]ParamSpec, params),
-		itemOf:      make([]int, params),
+		itemOf:      make([]opt.Val[OptionalID], params),
 		met:         make([]bool, params),
 		occurrences: make([][]int, len(cfg.paramNames)),
 	}}
@@ -595,11 +629,12 @@ func (b binder) statement(s syntax.Statement) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	b.prune()
-	b.resolveOptional()
 	if n, ok := st.(interface {
 		nest([]*Subquery, []*Path, []UsedType, []UsedLink)
 	}); ok {
+		b.semiMakers = nil
+		b.prune()
+		b.resolveOptional()
 		n.nest(b.subqueries, b.paths, b.usedTypes, b.usedLinks)
 	}
 	return st, nil

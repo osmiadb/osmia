@@ -6,6 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -39,68 +40,13 @@ func scalar(k types.Kind, nullable bool) types.Type {
 	return t
 }
 
-// Form is the form of an expression that the planner looks into.
-type Form uint8
-
-// The forms of the expressions.
-const (
-	// FormOther is every form that the planner does not look into.
-	FormOther Form = iota
-	// FormCompare is a comparison: Args[0] Op Args[1].
-	FormCompare
-	// FormAnd is AND of the terms Args.
-	FormAnd
-	// FormOr is OR of the terms Args.
-	FormOr
-	// FormNot is NOT of Args[0].
-	FormNot
-	// FormBetween is Args[0] BETWEEN Args[1] AND Args[2], without NOT.
-	FormBetween
-	// FormIn is Args[0] IN (Args[1], ...), with a list and without NOT.
-	FormIn
-	// FormIsNull is Args[0] IS NULL, without NOT.
-	FormIsNull
-	// FormHas is has(Args[0], Args[1]): whether the Array Args[0] has the
-	// value Args[1].
-	FormHas
-	// FormHasAny is has_any(Args[0], Args[1]): whether the Array Args[0]
-	// has one of the elements of the Array Args[1].
-	FormHasAny
-	// FormHasAll is has_all(Args[0], Args[1]): whether the Array Args[0]
-	// has every element of the Array Args[1].
-	FormHasAll
-	// FormInQuery is Args[0] IN (Query), with a subquery and without NOT.
-	FormInQuery
-	// FormOptional is OPTIONAL (Args[0]): the condition of the OPTIONAL
-	// item Optional - 1, which a run that omits the item does not evaluate.
-	FormOptional
-	// FormTupleIn is (Args[0], ...) IN (Tuples[0], ...), with a tuple on the
-	// left, a list of tuples, and without NOT. Each element of Tuples holds
-	// as many expressions as Args.
-	FormTupleIn
-	// FormTupleInQuery is (Args[0], ...) IN (Query), with a tuple on the
-	// left, a subquery of as many columns, and without NOT.
-	FormTupleInQuery
-	// FormExists is EXISTS (<query>), without NOT. Semi is its semi-join,
-	// or nil.
-	FormExists
-)
-
 // Expr is an expression after bind. It holds no value of a parameter: Eval
 // takes them in its Env.
 type Expr struct {
 	typ types.Type
-	// Slot is the slot of the row of its query level that the expression
-	// reads, when the expression is a column of that level alone. It is -1
-	// otherwise: also for a column of a level that encloses its own.
-	Slot int
-	// OuterSlot is the slot of the row of the immediately enclosing query
-	// level (level == 1) when the expression is a direct reference to a column
-	// of that level, or -1 otherwise.
-	OuterSlot int
-	// LinkCol describes a target column reached via one or more LINK hops from
-	// a base table in the current query level, or nil otherwise.
-	LinkCol *LinkColumn
+	// Origin identifies the column that the expression reads directly, when
+	// it is a local column, an outer column at level 1, or a LINK column.
+	Origin opt.Val[ColumnOrigin]
 	// Prefetches lists unconditional LINK path reads made when evaluating this
 	// expression, ordered from shallowest hop to deepest hop for finalized-page
 	// ascending multi-seek batching.
@@ -116,51 +62,22 @@ type Expr struct {
 	// Queries is true when the evaluation of the expression runs a
 	// subquery or follows a path: it reads rows through Env.Queries.
 	Queries bool
-	// Form is the form of the expression. Op is the operator of a
-	// comparison, and Args are the operands of a comparison and the terms of
-	// AND.
-	Form Form
-	Op   syntax.BinaryOp
-	Args []*Expr
-	// Optional is 1 + the index of the OPTIONAL item of the form
-	// FormOptional, and 0 for another form.
-	Optional int
-	// Tuples holds the tuples of the list of the form FormTupleIn.
-	Tuples [][]*Expr
-	// Semi is the semi-join of an expression of the form FormInQuery,
-	// FormTupleInQuery, or FormExists that is one, and nil otherwise.
-	// semiMake makes it, or returns nil, for a term of the top-level AND of
-	// WHERE.
-	Semi     *SemiJoin
-	semiMake func() *SemiJoin
-	// Query is the subquery of the forms FormInQuery and FormTupleInQuery,
-	// of a subquery that gives one value, and of ARRAY(<query>), and nil
-	// otherwise. Of these, only the forms FormInQuery and FormTupleInQuery
-	// evaluate operands, Args, besides the subquery.
-	Query *Subquery
+	form    ExprForm
 	// name is the default output column name of the expression (for a column,
 	// a simple '.' chain, or a multi-field projection a.b.(...)), or "".
 	name string
 	eval evalFunc
-	// call is the call of a scalar function that the expression is, and
-	// negates the condition whose negation it is, or nil.
-	call    *callApply
-	negates *negation
+	// call is the call of a scalar function that the expression is.
+	call opt.Val[CallApply]
 	// operands holds the operands that newExpr took, and additive the
 	// operator and the operands of a one-step chain of + or -.
 	operands []*Expr
-	additive *additive
-	// arith is the chain of arithmetic operators that the expression is,
-	// and nil for another expression.
-	arith *arithChain
-	// constant is the value of a constant, and nil for another expression.
-	// param is true for a parameter.
-	constant *types.Value
-	param    bool
+	additive opt.Val[AdditiveExpr]
+	// arith is the chain of arithmetic operators that the expression is.
+	arith opt.Val[arithChain]
 	// shortcut is the key that the expression takes from the keys of an
-	// ENFORCED link without the read of the target row, and nil for another
-	// expression.
-	shortcut *keyShortcut
+	// ENFORCED link without the read of the target row.
+	shortcut opt.Val[keyShortcut]
 }
 
 // arithChain is a chain of arithmetic operators: first, and then each step
@@ -170,10 +87,10 @@ type arithChain struct {
 	steps []foldStep
 }
 
-// additive is a chain of one + or one -: x op y.
-type additive struct {
-	op   syntax.BinaryOp
-	x, y *Expr
+// AdditiveExpr is a chain of one + or one -: X Op Y.
+type AdditiveExpr struct {
+	Op   syntax.BinaryOp
+	X, Y *Expr
 }
 
 // Operands returns the operands of x: the expressions whose values the
@@ -185,54 +102,54 @@ func (x *Expr) Operands() []*Expr { return x.operands }
 
 // Batched reports whether a Project that evaluates its items in batches
 // evaluates x for a batch of rows at once: x reads the targets of links,
-// which the batch reads for all its rows, or is a subquery that reads the
-// row and is not Volatile.
+// which the batch reads for all its rows, or is a subquery expression (other
+// than EXISTS) that reads the row and is not Volatile.
 func (x *Expr) Batched() bool {
-	return x != nil && (len(x.Prefetches) > 0 || x.Query != nil && !x.Query.Fixed() && !x.Volatile)
-}
-
-// Additive returns the operator and the operands of x when x is a chain of
-// one arithmetic step, a + b or a - b. ok is false for another expression.
-func (x *Expr) Additive() (op syntax.BinaryOp, a, b *Expr, ok bool) {
-	if x.additive == nil {
-		return 0, nil, nil, false
+	if x == nil {
+		return false
 	}
-	return x.additive.op, x.additive.x, x.additive.y, true
+	if len(x.Prefetches) > 0 {
+		return true
+	}
+	if x.Volatile {
+		return false
+	}
+	return MatchExprForm(x.Form(), ExprFormCases[bool]{
+		Subquery:     func(f SubqueryForm) bool { return !f.Query.Fixed() },
+		InQuery:      func(f InQueryForm) bool { return !f.Query.Fixed() },
+		TupleInQuery: func(f TupleInQueryForm) bool { return !f.Query.Fixed() },
+		Exists:       func(ExistsForm) bool { return false },
+		Other:        func(OtherForm) bool { return false },
+		Compare:      func(CompareForm) bool { return false },
+		And:          func(AndForm) bool { return false },
+		Or:           func(OrForm) bool { return false },
+		Not:          func(NotForm) bool { return false },
+		Between:      func(BetweenForm) bool { return false },
+		In:           func(InForm) bool { return false },
+		IsNull:       func(IsNullForm) bool { return false },
+		Negated:      func(NegatedForm) bool { return false },
+		Has:          func(HasForm) bool { return false },
+		Optional:     func(OptionalForm) bool { return false },
+		TupleIn:      func(TupleInForm) bool { return false },
+		Const:        func(ConstLeaf) bool { return false },
+		Param:        func(ParamLeaf) bool { return false },
+	})
 }
 
-// callApply is the call of a scalar function: its arguments, and the
+// Additive returns the operator and operands of x when x is a chain of one
+// arithmetic step, a + b or a - b.
+func (x *Expr) Additive() opt.Val[AdditiveExpr] { return x.additive }
+
+// CallApply is the call of a scalar function: its arguments, and the
 // function that gives its value from the values of the arguments.
-type callApply struct {
-	args  []*Expr
-	apply func(vs []types.Value, env *Env) (types.Value, error)
+type CallApply struct {
+	Args  []*Expr
+	Apply func(vs []types.Value, env *Env) (types.Value, error)
 }
 
-// negation is a condition of the form form with the operands args.
-type negation struct {
-	form Form
-	args []*Expr
-}
-
-// Call returns the arguments of x, a call of a scalar function, and the
-// function that gives the value of x from the values of its arguments, as
-// Eval gives it from a row. ok is false for another expression.
-func (x *Expr) Call() (args []*Expr, apply func(vs []types.Value, env *Env) (types.Value, error), ok bool) {
-	if x.call == nil {
-		return nil, nil, false
-	}
-	return x.call.args, x.call.apply, true
-}
-
-// Negates returns the form and the operands of the condition whose negation
-// x is: FormIsNull for IS NOT NULL, FormIn for NOT IN with a list of
-// values, and FormBetween for NOT BETWEEN. ok is false for another
-// expression.
-func (x *Expr) Negates() (form Form, args []*Expr, ok bool) {
-	if x.negates == nil {
-		return FormOther, nil, false
-	}
-	return x.negates.form, x.negates.args, true
-}
+// Call returns the scalar function call details of x when x is a call of a
+// scalar function.
+func (x *Expr) Call() opt.Val[CallApply] { return x.call }
 
 // Type returns the static type of x, or the zero Type for NULL written alone.
 func (x *Expr) Type() types.Type { return x.typ }
@@ -278,7 +195,7 @@ func (x *Expr) Eval(row []types.Value, env *Env) (types.Value, error) { return x
 // in its rows gives it to the parts above it this way, so that they do not
 // evaluate x again.
 func (x *Expr) Stored(slot int) *Expr {
-	return &Expr{typ: x.typ, Slot: slot, OuterSlot: -1, Deps: x.Deps, Queries: x.Queries, name: x.name, eval: func(row []types.Value, _ *Env) (types.Value, error) { return row[slot], nil }}
+	return &Expr{typ: x.typ, Origin: opt.Some(LocalColumn(slot)), Deps: x.Deps, Queries: x.Queries, form: OtherForm{}, name: x.name, eval: func(row []types.Value, _ *Env) (types.Value, error) { return row[slot], nil }}
 }
 
 // newExpr returns the expression of the type typ that eval evaluates from
@@ -286,7 +203,7 @@ func (x *Expr) Stored(slot int) *Expr {
 // Volatile when an operand is. Every expression that is not a column alone
 // comes from newExpr, so that it has the properties of its operands.
 func newExpr(typ types.Type, eval evalFunc, xs ...*Expr) *Expr {
-	x := &Expr{typ: typ, eval: eval, Slot: -1, OuterSlot: -1, operands: xs}
+	x := &Expr{typ: typ, eval: eval, form: OtherForm{}, operands: xs}
 	for _, y := range xs {
 		x.Deps = x.Deps.and(y.Deps)
 		x.Volatile = x.Volatile || y.Volatile
@@ -397,12 +314,12 @@ func constant(v types.Value) *Expr {
 // of FROM that has the column.
 func column(slot, item int, name string, t types.Type) *Expr {
 	return &Expr{
-		typ:       t,
-		eval:      func(row []types.Value, _ *Env) (types.Value, error) { return row[slot], nil },
-		Slot:      slot,
-		OuterSlot: -1,
-		Deps:      Deps{Items: item + 1},
-		name:      name,
+		typ:    t,
+		eval:   func(row []types.Value, _ *Env) (types.Value, error) { return row[slot], nil },
+		Origin: opt.Some(LocalColumn(slot)),
+		Deps:   Deps{Items: item + 1},
+		form:   OtherForm{},
+		name:   name,
 	}
 }
 
@@ -417,9 +334,9 @@ func ColumnAt(slot, item int, name string, t types.Type) *Expr {
 // t at the slot slot of the row of the query level that is level levels out
 // from the level of the expression: 1 is the level that encloses it.
 func outerColumn(level, slot int, name string, t types.Type) *Expr {
-	outerSlot := -1
+	var origin opt.Val[ColumnOrigin]
 	if level == 1 {
-		outerSlot = slot
+		origin = opt.Some(OuterColumn(slot))
 	}
 	return &Expr{
 		typ: t,
@@ -430,10 +347,10 @@ func outerColumn(level, slot int, name string, t types.Type) *Expr {
 			}
 			return f.Row[slot], nil
 		},
-		Slot:      -1,
-		OuterSlot: outerSlot,
-		Deps:      Deps{Outer: true},
-		name:      name,
+		Origin: origin,
+		Deps:   Deps{Outer: true},
+		form:   OtherForm{},
+		name:   name,
 	}
 }
 
@@ -454,7 +371,7 @@ func (b binder) compileNot(e *syntax.Unary, sc *scope) (*Expr, error) {
 		}
 		return types.BoolValue(!v.AsBool()), nil
 	}, x)
-	res.Form, res.Args = FormNot, []*Expr{x}
+	res.form = NotForm{X: x}
 	return res, nil
 }
 
@@ -506,7 +423,7 @@ func (b binder) compileBinary(e *syntax.Binary, sc *scope) (*Expr, error) {
 		}
 		return truthValue(test(a, b)), nil
 	}, l, rt)
-	x.Form, x.Op, x.Args = FormCompare, e.Op, []*Expr{l, rt}
+	x.form = CompareForm{Op: e.Op, Left: l, Right: rt}
 	return x, nil
 }
 
@@ -680,8 +597,8 @@ func alike(a, b types.Type) bool {
 
 // compileIsNull checks X IS [NOT] NULL. It takes a value of any type, and
 // looks only at the value as a whole: a Struct whose fields are NULL is not
-// NULL. Its result is never NULL. IS NULL without NOT has the form
-// FormIsNull, with the operand X.
+// NULL. Its result is never NULL. IS NULL has IsNullForm, and IS NOT NULL
+// has NegatedForm with NegatedIsNull.
 func (b binder) compileIsNull(e *syntax.IsNull, sc *scope) (*Expr, error) {
 	x, err := b.compile(e.X, sc)
 	if err != nil {
@@ -695,9 +612,9 @@ func (b binder) compileIsNull(e *syntax.IsNull, sc *scope) (*Expr, error) {
 		return types.BoolValue(v.IsNull() != e.Not), nil
 	}, x)
 	if e.Not {
-		n.negates = &negation{form: FormIsNull, args: []*Expr{x}}
+		n.form = NegatedForm{Of: NegatedIsNull, Args: []*Expr{x}}
 	} else {
-		n.Form, n.Args = FormIsNull, []*Expr{x}
+		n.form = IsNullForm{X: x}
 	}
 	return n, nil
 }
@@ -714,9 +631,9 @@ func (b binder) compileIsNull(e *syntax.IsNull, sc *scope) (*Expr, error) {
 // outermost chain of AND: parentheses do not change the range that a
 // statement reads.
 func (b binder) compileLogic(e *syntax.Chain, sc *scope) (*Expr, error) {
-	stop, name, form := e.Op == syntax.OpOr, "AND", FormAnd
+	stop, name := e.Op == syntax.OpOr, "AND"
 	if stop {
-		name, form = "OR", FormOr
+		name = "OR"
 	}
 	terms := make([]*Expr, 0, len(e.Terms))
 	nullable := false
@@ -729,11 +646,36 @@ func (b binder) compileLogic(e *syntax.Chain, sc *scope) (*Expr, error) {
 			return nil, mismatch(t.Pos(), fmt.Sprintf("the operator %s takes BOOL, and its operand %d has the type %s", name, i+1, x.typ))
 		}
 		nullable = nullable || x.typ.Nullable() || isNull(x.typ)
-		if x.Form == form {
-			terms = append(terms, x.Args...)
-		} else {
-			terms = append(terms, x)
-		}
+		terms = append(terms, MatchExprForm(x.Form(), ExprFormCases[[]*Expr]{
+			And: func(f AndForm) []*Expr {
+				if !stop {
+					return f.Terms
+				}
+				return []*Expr{x}
+			},
+			Or: func(f OrForm) []*Expr {
+				if stop {
+					return f.Terms
+				}
+				return []*Expr{x}
+			},
+			Other:        func(OtherForm) []*Expr { return []*Expr{x} },
+			Compare:      func(CompareForm) []*Expr { return []*Expr{x} },
+			Not:          func(NotForm) []*Expr { return []*Expr{x} },
+			Between:      func(BetweenForm) []*Expr { return []*Expr{x} },
+			In:           func(InForm) []*Expr { return []*Expr{x} },
+			IsNull:       func(IsNullForm) []*Expr { return []*Expr{x} },
+			Negated:      func(NegatedForm) []*Expr { return []*Expr{x} },
+			Has:          func(HasForm) []*Expr { return []*Expr{x} },
+			Optional:     func(OptionalForm) []*Expr { return []*Expr{x} },
+			TupleIn:      func(TupleInForm) []*Expr { return []*Expr{x} },
+			InQuery:      func(InQueryForm) []*Expr { return []*Expr{x} },
+			TupleInQuery: func(TupleInQueryForm) []*Expr { return []*Expr{x} },
+			Exists:       func(ExistsForm) []*Expr { return []*Expr{x} },
+			Subquery:     func(SubqueryForm) []*Expr { return []*Expr{x} },
+			Const:        func(ConstLeaf) []*Expr { return []*Expr{x} },
+			Param:        func(ParamLeaf) []*Expr { return []*Expr{x} },
+		})...)
 	}
 	x := newExpr(scalar(types.Bool, nullable), func(row []types.Value, env *Env) (types.Value, error) {
 		unknown := false
@@ -755,7 +697,11 @@ func (b binder) compileLogic(e *syntax.Chain, sc *scope) (*Expr, error) {
 		}
 		return types.BoolValue(!stop), nil
 	}, terms...)
-	x.Form, x.Args = form, terms
+	if stop {
+		x.form = OrForm{Terms: terms}
+	} else {
+		x.form = AndForm{Terms: terms}
+	}
 	return x, nil
 }
 
@@ -777,7 +723,7 @@ func (b binder) condition(e syntax.Expr, sc *scope, clause string) (*Expr, error
 func (b binder) where(e syntax.Expr, sc *scope) (*Expr, error) {
 	x, err := b.condition(e, sc, "WHERE")
 	if err == nil {
-		semiTerms(x)
+		b.semiTerms(x)
 	}
 	return x, err
 }

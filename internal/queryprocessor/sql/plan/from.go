@@ -124,13 +124,29 @@ func place(where []*bind.Expr, items []JoinItem) {
 // terms returns the terms of the outermost chain of AND of the condition x,
 // or x itself. It returns no term for a nil x.
 func terms(x *bind.Expr) []*bind.Expr {
-	switch {
-	case x == nil:
+	if x == nil {
 		return nil
-	case x.Form == bind.FormAnd:
-		return x.Args
 	}
-	return []*bind.Expr{x}
+	return bind.MatchExprForm(x.Form(), bind.ExprFormCases[[]*bind.Expr]{
+		And:          func(f bind.AndForm) []*bind.Expr { return f.Terms },
+		Other:        func(bind.OtherForm) []*bind.Expr { return []*bind.Expr{x} },
+		Compare:      func(bind.CompareForm) []*bind.Expr { return []*bind.Expr{x} },
+		Or:           func(bind.OrForm) []*bind.Expr { return []*bind.Expr{x} },
+		Not:          func(bind.NotForm) []*bind.Expr { return []*bind.Expr{x} },
+		Between:      func(bind.BetweenForm) []*bind.Expr { return []*bind.Expr{x} },
+		In:           func(bind.InForm) []*bind.Expr { return []*bind.Expr{x} },
+		IsNull:       func(bind.IsNullForm) []*bind.Expr { return []*bind.Expr{x} },
+		Negated:      func(bind.NegatedForm) []*bind.Expr { return []*bind.Expr{x} },
+		Has:          func(bind.HasForm) []*bind.Expr { return []*bind.Expr{x} },
+		Optional:     func(bind.OptionalForm) []*bind.Expr { return []*bind.Expr{x} },
+		TupleIn:      func(bind.TupleInForm) []*bind.Expr { return []*bind.Expr{x} },
+		InQuery:      func(bind.InQueryForm) []*bind.Expr { return []*bind.Expr{x} },
+		TupleInQuery: func(bind.TupleInQueryForm) []*bind.Expr { return []*bind.Expr{x} },
+		Exists:       func(bind.ExistsForm) []*bind.Expr { return []*bind.Expr{x} },
+		Subquery:     func(bind.SubqueryForm) []*bind.Expr { return []*bind.Expr{x} },
+		Const:        func(bind.ConstLeaf) []*bind.Expr { return []*bind.Expr{x} },
+		Param:        func(bind.ParamLeaf) []*bind.Expr { return []*bind.Expr{x} },
+	})
 }
 
 // Place is the place of an item in the FROM of its query.

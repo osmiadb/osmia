@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -73,10 +74,10 @@ type Aggregate struct {
 	// mergeable is true when the states of the call over parts of the rows
 	// of a group combine with State.Merge.
 	mergeable bool
-	// Optional is 1 + the index of the OPTIONAL item that has the call, or
-	// 0 for a call outside every item. A run that omits the item neither
-	// evaluates the argument nor feeds the state.
-	Optional int
+	// Optional is the 0-based OPTIONAL item that has the call, or None for a
+	// call outside every item. A run that omits the item neither evaluates
+	// the argument nor feeds the state.
+	Optional opt.Val[OptionalID]
 }
 
 // Keeps reports whether the state of a keeps values of its argument, as

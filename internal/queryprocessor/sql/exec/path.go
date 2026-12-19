@@ -147,8 +147,41 @@ func (r *run) forget() {
 	r.pathBatch = nil
 }
 
+func batchSubquery(x *bind.Expr) (q *bind.Subquery, allowDedup bool, ok bool) {
+	if x == nil || x.Volatile {
+		return nil, false, false
+	}
+	type res struct {
+		q          *bind.Subquery
+		allowDedup bool
+		ok         bool
+	}
+	r := bind.MatchExprForm(x.Form(), bind.ExprFormCases[res]{
+		Subquery:     func(f bind.SubqueryForm) res { return res{q: f.Query, allowDedup: true, ok: true} },
+		InQuery:      func(f bind.InQueryForm) res { return res{q: f.Query, ok: true} },
+		TupleInQuery: func(f bind.TupleInQueryForm) res { return res{q: f.Query, ok: true} },
+		Exists:       func(bind.ExistsForm) res { return res{} },
+		Other:        func(bind.OtherForm) res { return res{} },
+		Compare:      func(bind.CompareForm) res { return res{} },
+		And:          func(bind.AndForm) res { return res{} },
+		Or:           func(bind.OrForm) res { return res{} },
+		Not:          func(bind.NotForm) res { return res{} },
+		Between:      func(bind.BetweenForm) res { return res{} },
+		In:           func(bind.InForm) res { return res{} },
+		IsNull:       func(bind.IsNullForm) res { return res{} },
+		Negated:      func(bind.NegatedForm) res { return res{} },
+		Has:          func(bind.HasForm) res { return res{} },
+		Optional:     func(bind.OptionalForm) res { return res{} },
+		TupleIn:      func(bind.TupleInForm) res { return res{} },
+		Const:        func(bind.ConstLeaf) res { return res{} },
+		Param:        func(bind.ParamLeaf) res { return res{} },
+	})
+	return r.q, r.allowDedup, r.ok
+}
+
 func isBatchableCorrelatedSubquery(x *bind.Expr) bool {
-	return x != nil && x.Query != nil && !x.Query.Fixed() && !x.Volatile
+	q, _, ok := batchSubquery(x)
+	return ok && !q.Fixed()
 }
 
 func needsItemsBatch(items []*bind.Expr, storedItem []int) bool {
@@ -311,8 +344,10 @@ func outerCorrelationSlots(s *plan.Scan) []int {
 	}
 	var slots []int
 	addSlot := func(x *bind.Expr) {
-		if x != nil && x.OuterSlot >= 0 && !slices.Contains(slots, x.OuterSlot) {
-			slots = append(slots, x.OuterSlot)
+		if x != nil {
+			if slot, ok := x.OuterSlot(); ok && !slices.Contains(slots, slot) {
+				slots = append(slots, slot)
+			}
 		}
 	}
 	for _, col := range s.Range.Columns {
@@ -405,14 +440,17 @@ func (r *run) evalCorrelatedSubqueryBatch(item *bind.Expr, rows [][]types.Value,
 	for i := range order {
 		order[i] = i
 	}
-	var slots []int
-	if item.Query.Index < len(r.subqueries) {
-		slots = outerCorrelationSlots(firstPlanScan(r.subqueries[item.Query.Index]))
+	q, allowDedup, ok := batchSubquery(item)
+	if !ok {
+		return results, nil
 	}
-	dedup := item.Form != bind.FormInQuery && len(item.Args) == 0 &&
-		!item.Volatile && !item.Query.Volatile && !item.Query.Opaque && exactSlots(rows, item.Query.Slots)
+	var slots []int
+	if q.Index < len(r.subqueries) {
+		slots = outerCorrelationSlots(firstPlanScan(r.subqueries[q.Index]))
+	}
+	dedup := allowDedup && !q.Volatile && !q.Opaque && exactSlots(rows, q.Slots)
 	if dedup {
-		for _, sl := range item.Query.Slots {
+		for _, sl := range q.Slots {
 			if !slices.Contains(slots, sl) {
 				slots = append(slots, sl)
 			}
@@ -444,7 +482,7 @@ func (r *run) evalCorrelatedSubqueryBatch(item *bind.Expr, rows [][]types.Value,
 	prev := -1
 	for _, idx := range order {
 		var res batchSubResult
-		if dedup && prev >= 0 && sameSlots(rows[prev], rows[idx], item.Query.Slots) {
+		if dedup && prev >= 0 && sameSlots(rows[prev], rows[idx], q.Slots) {
 			res = results[prev]
 		} else {
 			v, err := item.Eval(rows[idx], env)

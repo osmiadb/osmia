@@ -911,7 +911,8 @@ func (b binder) returningOf(items []*syntax.SelectItem, r *relation, committed, 
 		for _, x := range xs {
 			d := false
 			for _, slot := range committed {
-				if item.Star && x.Slot == slot || !item.Star && sc.level.reads[slot] {
+				localSlot, isLocal := x.LocalSlot()
+				if item.Star && isLocal && localSlot == slot || !item.Star && sc.level.reads[slot] {
 					d = true
 				}
 			}

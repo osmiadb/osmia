@@ -73,10 +73,7 @@ type batchTerm interface {
 // no row, and are not Volatile, or, in the first term, fold gives them, and
 // false for an expression that it does not give. fold can be nil.
 func CompileBatchFilter(cond *Expr, env *Env, projected func(slot int) bool, fold func(x *Expr) (types.Value, bool)) *BatchFilter {
-	terms := []*Expr{cond}
-	if cond.Form == FormAnd {
-		terms = cond.Args
-	}
+	terms := andTerms(cond)
 	f := &BatchFilter{}
 	for i, x := range terms {
 		c := batchCompiler{env: env, projected: projected}
@@ -183,22 +180,14 @@ type batchCompiler struct {
 
 // term returns the batch term of x, and false when x is no batch term.
 func (c batchCompiler) term(x *Expr) (batchTerm, bool) {
-	env, projected := c.env, c.projected
-	if form, args, ok := x.Negates(); ok {
-		inner := &Expr{Form: form, Args: args}
-		bt, ok := c.term(inner)
-		return notTerm{bt}, ok
+	env := c.env
+	type res struct {
+		t  batchTerm
+		ok bool
 	}
-	//exhaustive:ignore
-	switch x.Form {
-	case FormOptional:
-		if env.Omitted.Omitted(x.Optional - 1) {
-			return constTerm{true}, true
-		}
-		return c.term(x.Args[0])
-	case FormAnd, FormOr:
-		terms := make([]batchTerm, len(x.Args))
-		for i, a := range x.Args {
+	logic := func(or bool, args []*Expr) res {
+		terms := make([]batchTerm, len(args))
+		for i, a := range args {
 			if i == 1 {
 				// The evaluation of a row stops at an operand that settles
 				// the AND or the OR, so it may evaluate no operand after
@@ -207,74 +196,139 @@ func (c batchCompiler) term(x *Expr) (batchTerm, bool) {
 			}
 			bt, ok := c.term(a)
 			if !ok {
-				return nil, false
+				return res{}
 			}
 			terms[i] = bt
 		}
-		return logicTerm{or: x.Form == FormOr, terms: terms}, true
-	case FormNot:
-		bt, ok := c.term(x.Args[0])
-		return notTerm{bt}, ok
-	case FormIsNull:
-		slot, ok := batchColumn(x.Args[0], projected)
-		return nullTerm{slot: slot}, ok
-	case FormCompare:
-		op, ok := batchOps[x.Op]
-		if !ok {
-			return nil, false
-		}
-		col, val := x.Args[0], x.Args[1]
-		if _, ok := batchColumn(col, projected); !ok {
-			col, val, op = val, col, flippedOps[op]
-		}
-		slot, ok := batchColumn(col, projected)
-		if !ok {
-			return nil, false
-		}
-		v, ok := c.value(val, col)
-		if !ok {
-			return nil, false
-		}
-		return compareTerm{slot: slot, op: op, v: v}, true
-	case FormBetween:
-		slot, ok := batchColumn(x.Args[0], projected)
-		if !ok {
-			return nil, false
-		}
-		lo, ok1 := c.value(x.Args[1], x.Args[0])
-		hi, ok2 := c.value(x.Args[2], x.Args[0])
-		if !ok1 || !ok2 {
-			return nil, false
-		}
-		if lo.IsNull() || hi.IsNull() {
-			return compareTerm{slot: slot, op: syntax.OpGe, v: types.Null()}, true
-		}
-		return logicTerm{terms: []batchTerm{compareTerm{slot: slot, op: syntax.OpGe, v: lo}, compareTerm{slot: slot, op: syntax.OpLe, v: hi}}}, true
-	case FormIn:
-		slot, ok := batchColumn(x.Args[0], projected)
-		if !ok {
-			return nil, false
-		}
-		terms := make([]batchTerm, 0, len(x.Args)-1)
-		for _, a := range x.Args[1:] {
-			v, ok := c.value(a, x.Args[0])
-			if !ok {
-				return nil, false
-			}
-			terms = append(terms, compareTerm{slot: slot, op: syntax.OpEq, v: v})
-		}
-		return logicTerm{or: true, terms: terms}, true
+		return res{logicTerm{or: or, terms: terms}, true}
 	}
-	return nil, false
+	r := MatchExprForm(x.Form(), ExprFormCases[res]{
+		Negated: func(f NegatedForm) res {
+			inner := MatchNegatableKind(f.Of, NegatableKindCases[res]{
+				IsNull: func() res {
+					t, ok := c.isNull(f.Args[0])
+					return res{t, ok}
+				},
+				Between: func() res {
+					t, ok := c.between(f.Args[0], f.Args[1], f.Args[2])
+					return res{t, ok}
+				},
+				In: func() res {
+					t, ok := c.inList(f.Args[0], f.Args[1:])
+					return res{t, ok}
+				},
+			})
+			return res{notTerm{inner.t}, inner.ok}
+		},
+		Optional: func(f OptionalForm) res {
+			if env.Omitted.Omitted(f.Item) {
+				return res{constTerm{true}, true}
+			}
+			t, ok := c.term(f.Cond)
+			return res{t, ok}
+		},
+		And: func(f AndForm) res { return logic(false, f.Terms) },
+		Or:  func(f OrForm) res { return logic(true, f.Terms) },
+		Not: func(f NotForm) res {
+			bt, ok := c.term(f.X)
+			return res{notTerm{bt}, ok}
+		},
+		IsNull: func(f IsNullForm) res {
+			t, ok := c.isNull(f.X)
+			return res{t, ok}
+		},
+		Compare: func(f CompareForm) res {
+			t, ok := c.compare(f.Op, f.Left, f.Right)
+			return res{t, ok}
+		},
+		Between: func(f BetweenForm) res {
+			t, ok := c.between(f.X, f.Low, f.High)
+			return res{t, ok}
+		},
+		In: func(f InForm) res {
+			t, ok := c.inList(f.X, f.List)
+			return res{t, ok}
+		},
+		Other:        func(OtherForm) res { return res{} },
+		Has:          func(HasForm) res { return res{} },
+		TupleIn:      func(TupleInForm) res { return res{} },
+		InQuery:      func(InQueryForm) res { return res{} },
+		TupleInQuery: func(TupleInQueryForm) res { return res{} },
+		Exists:       func(ExistsForm) res { return res{} },
+		Subquery:     func(SubqueryForm) res { return res{} },
+		Const:        func(ConstLeaf) res { return res{} },
+		Param:        func(ParamLeaf) res { return res{} },
+	})
+	return r.t, r.ok
+}
+
+func (c batchCompiler) isNull(x *Expr) (nullTerm, bool) {
+	slot, ok := batchColumn(x, c.projected)
+	if !ok {
+		return nullTerm{}, false
+	}
+	return nullTerm{slot: slot}, true
+}
+
+func (c batchCompiler) compare(op syntax.BinaryOp, col, val *Expr) (compareTerm, bool) {
+	op, ok := batchOps[op]
+	if !ok {
+		return compareTerm{}, false
+	}
+	if _, ok := batchColumn(col, c.projected); !ok {
+		col, val, op = val, col, flippedOps[op]
+	}
+	slot, ok := batchColumn(col, c.projected)
+	if !ok {
+		return compareTerm{}, false
+	}
+	v, ok := c.value(val, col)
+	if !ok {
+		return compareTerm{}, false
+	}
+	return compareTerm{slot: slot, op: op, v: v}, true
+}
+
+func (c batchCompiler) between(x, loExpr, hiExpr *Expr) (logicTerm, bool) {
+	slot, ok := batchColumn(x, c.projected)
+	if !ok {
+		return logicTerm{}, false
+	}
+	lo, ok1 := c.value(loExpr, x)
+	hi, ok2 := c.value(hiExpr, x)
+	if !ok1 || !ok2 {
+		return logicTerm{}, false
+	}
+	if lo.IsNull() || hi.IsNull() {
+		return logicTerm{terms: []batchTerm{compareTerm{slot: slot, op: syntax.OpGe, v: types.Null()}}}, true
+	}
+	return logicTerm{terms: []batchTerm{compareTerm{slot: slot, op: syntax.OpGe, v: lo}, compareTerm{slot: slot, op: syntax.OpLe, v: hi}}}, true
+}
+
+func (c batchCompiler) inList(x *Expr, list []*Expr) (logicTerm, bool) {
+	slot, ok := batchColumn(x, c.projected)
+	if !ok {
+		return logicTerm{}, false
+	}
+	terms := make([]batchTerm, 0, len(list))
+	for _, a := range list {
+		v, ok := c.value(a, x)
+		if !ok {
+			return logicTerm{}, false
+		}
+		terms = append(terms, compareTerm{slot: slot, op: syntax.OpEq, v: v})
+	}
+	return logicTerm{or: true, terms: terms}, true
 }
 
 // batchColumn returns the slot of x when x is a column of the row whose
 // values a file can hold.
 func batchColumn(x *Expr, projected func(slot int) bool) (int, bool) {
-	if x.Slot < 0 || x.LinkCol != nil || x.Queries || x.Volatile || !projected(x.Slot) {
+	slot, ok := x.LocalSlot()
+	if !ok || x.Queries || x.Volatile || !projected(slot) {
 		return 0, false
 	}
-	return x.Slot, true
+	return slot, true
 }
 
 // value returns the value of x for a comparison with the column col: NULL,

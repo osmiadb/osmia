@@ -179,10 +179,26 @@ func (r *run) batchFilter(s *plan.Scan, cond *bind.Expr, env *bind.Env) (*bind.B
 // intervals, or when it reads the row of the tenant and is not the first
 // term.
 func (r *run) arithZone(s *plan.Scan, cond *bind.Expr, n int, fold *tenantFoldRow, env *bind.Env) (access.ZoneBound, bool, error) {
-	terms := []*bind.Expr{cond}
-	if cond.Form == bind.FormAnd {
-		terms = cond.Args
-	}
+	terms := bind.MatchExprForm(cond.Form(), bind.ExprFormCases[[]*bind.Expr]{
+		And:          func(f bind.AndForm) []*bind.Expr { return f.Terms },
+		Other:        func(bind.OtherForm) []*bind.Expr { return []*bind.Expr{cond} },
+		Compare:      func(bind.CompareForm) []*bind.Expr { return []*bind.Expr{cond} },
+		Or:           func(bind.OrForm) []*bind.Expr { return []*bind.Expr{cond} },
+		Not:          func(bind.NotForm) []*bind.Expr { return []*bind.Expr{cond} },
+		Between:      func(bind.BetweenForm) []*bind.Expr { return []*bind.Expr{cond} },
+		In:           func(bind.InForm) []*bind.Expr { return []*bind.Expr{cond} },
+		IsNull:       func(bind.IsNullForm) []*bind.Expr { return []*bind.Expr{cond} },
+		Negated:      func(bind.NegatedForm) []*bind.Expr { return []*bind.Expr{cond} },
+		Has:          func(bind.HasForm) []*bind.Expr { return []*bind.Expr{cond} },
+		Optional:     func(bind.OptionalForm) []*bind.Expr { return []*bind.Expr{cond} },
+		TupleIn:      func(bind.TupleInForm) []*bind.Expr { return []*bind.Expr{cond} },
+		InQuery:      func(bind.InQueryForm) []*bind.Expr { return []*bind.Expr{cond} },
+		TupleInQuery: func(bind.TupleInQueryForm) []*bind.Expr { return []*bind.Expr{cond} },
+		Exists:       func(bind.ExistsForm) []*bind.Expr { return []*bind.Expr{cond} },
+		Subquery:     func(bind.SubqueryForm) []*bind.Expr { return []*bind.Expr{cond} },
+		Const:        func(bind.ConstLeaf) []*bind.Expr { return []*bind.Expr{cond} },
+		Param:        func(bind.ParamLeaf) []*bind.Expr { return []*bind.Expr{cond} },
+	})
 	if n >= len(terms) || n >= len(s.TermBounds) || s.TermBounds[n] == nil {
 		return access.ZoneBound{}, false, nil
 	}
@@ -231,7 +247,7 @@ func (r *run) arithZone(s *plan.Scan, cond *bind.Expr, n int, fold *tenantFoldRo
 func plainOperands(ab *plan.ArithBound) bool {
 	var reads func(x *bind.Expr) bool
 	reads = func(x *bind.Expr) bool {
-		if x.Slot == ab.Slot {
+		if slot, ok := x.LocalSlot(); ok && slot == ab.Slot {
 			return false
 		}
 		if x.Deps.None() && !x.Volatile && !x.Queries {

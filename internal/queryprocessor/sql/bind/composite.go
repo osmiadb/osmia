@@ -230,11 +230,11 @@ func (scalars) MapKeys(functions.Signature) scalarKernel {
 // comparison: the argument of the lower rank first.
 
 // Has is the kernel of has(arr, x): whether the Array arr has the value x.
-// The call has the form FormHas, which narrows the read of a multi-valued
+// The call has HasForm with HasElem, which narrows the read of a multi-valued
 // index.
 func (scalars) Has(functions.Signature) scalarKernel {
 	return func(c *call) (*Expr, error) {
-		return c.formed(FormHas, func(vs argValues, env *Env) (types.Value, error) {
+		return c.formed(HasElem, func(vs argValues, env *Env) (types.Value, error) {
 			a, y := vs[0], vs[1]
 			if err := env.Step(a.Len() + y.Len()); err != nil {
 				return types.Value{}, err
@@ -253,14 +253,14 @@ func (scalars) HasAny(functions.Signature) scalarKernel { return hasSomeOf(false
 func (scalars) HasAll(functions.Signature) scalarKernel { return hasSomeOf(true) }
 
 // hasSomeOf returns the kernel of has_all when all is true, and of has_any
-// otherwise. The call has the form FormHasAll or FormHasAny.
+// otherwise. The call has HasForm with HasAll or HasAny.
 func hasSomeOf(all bool) scalarKernel {
-	form := FormHasAny
+	kind := HasAny
 	if all {
-		form = FormHasAll
+		kind = HasAll
 	}
 	return func(c *call) (*Expr, error) {
-		return c.formed(form, func(vs argValues, env *Env) (types.Value, error) {
+		return c.formed(kind, func(vs argValues, env *Env) (types.Value, error) {
 			a, ys := vs[0], vs[1]
 			if err := env.Step(a.Len() + ys.Len()); err != nil {
 				return types.Value{}, err

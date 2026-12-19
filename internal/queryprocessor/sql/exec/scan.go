@@ -229,10 +229,11 @@ func tupleValues(te *plan.TupleEq, left []types.Value, env *bind.Env, acct func(
 // semi-join that the statement probes lazily, which narrows no read: the
 // statement chooses for it, when it has not, in env.
 func lazySemi(x *bind.Expr, env *bind.Env) (bool, error) {
-	if x.Semi == nil {
+	sj, ok := x.Semi().Get()
+	if !ok {
 		return false, nil
 	}
-	mode, err := env.Queries.SemiMode(x.Semi, env)
+	mode, err := env.Queries.SemiMode(sj, env)
 	return mode == bind.SemiLazy, err
 }
 
@@ -1194,7 +1195,7 @@ func usedWhere(where plan.BitmapPredicate, env *bind.Env) plan.BitmapPredicate {
 		return nil
 	}
 	if o, ok := asPlanOptional(where); ok {
-		if env.Omitted.Omitted(o.Item - 1) {
+		if env.Omitted.Omitted(o.Item) {
 			return nil
 		}
 		return o.Pred
@@ -1209,7 +1210,7 @@ func usedWhere(where plan.BitmapPredicate, env *bind.Env) plan.BitmapPredicate {
 	children := make([]plan.BitmapPredicate, 0, len(and.Children))
 	for _, ch := range and.Children {
 		if o, ok := asPlanOptional(ch); ok {
-			if env.Omitted.Omitted(o.Item - 1) {
+			if env.Omitted.Omitted(o.Item) {
 				continue
 			}
 			children = append(children, o.Pred)

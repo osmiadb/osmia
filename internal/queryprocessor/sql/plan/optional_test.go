@@ -4,7 +4,9 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -29,14 +31,14 @@ func TestTheBitmapOfAnOptionalTermStaysApart(t *testing.T) {
 		sql      string
 		reads    string
 		optional []bool
-		items    []int
+		items    []opt.Val[bind.OptionalID]
 	}{
-		{"SELECT * FROM t WHERE d >= $x AND OPTIONAL (d <= $y)", "TABLE public.t INDEX d (d)", []bool{false}, []int{0, 1}},
-		{"SELECT * FROM t WHERE f = 1 AND OPTIONAL (d = $x)", "TABLE public.t INDEX d (d); TABLE public.t INDEX f (f)", []bool{true, false}, []int{0, 1}},
-		{"SELECT * FROM t WHERE OPTIONAL (d = $x) AND OPTIONAL (f = $y)", "TABLE public.t PRIMARY_KEY (); TABLE public.t INDEX d (d); TABLE public.t INDEX f (f)", []bool{false, true, true}, []int{1, 2}},
+		{"SELECT * FROM t WHERE d >= $x AND OPTIONAL (d <= $y)", "TABLE public.t INDEX d (d)", []bool{false}, []opt.Val[bind.OptionalID]{opt.None[bind.OptionalID](), opt.Some(bind.OptionalID(0))}},
+		{"SELECT * FROM t WHERE f = 1 AND OPTIONAL (d = $x)", "TABLE public.t INDEX d (d); TABLE public.t INDEX f (f)", []bool{true, false}, []opt.Val[bind.OptionalID]{opt.None[bind.OptionalID](), opt.Some(bind.OptionalID(0))}},
+		{"SELECT * FROM t WHERE OPTIONAL (d = $x) AND OPTIONAL (f = $y)", "TABLE public.t PRIMARY_KEY (); TABLE public.t INDEX d (d); TABLE public.t INDEX f (f)", []bool{false, true, true}, []opt.Val[bind.OptionalID]{opt.Some(bind.OptionalID(0)), opt.Some(bind.OptionalID(1))}},
 		{"SELECT * FROM t WHERE OPTIONAL (d = $x AND f = $y)", "TABLE public.t PRIMARY_KEY (); TABLE public.t INDEX d (d); TABLE public.t INDEX f (f)", []bool{false, true, true}, nil},
 		{"SELECT * FROM t WHERE a = 1 AND b = 'x' AND OPTIONAL (d = $x)", "TABLE public.t PRIMARY_KEY (a, b)", []bool{false}, nil},
-		{"SELECT * FROM t WHERE a > 1 AND OPTIONAL (d = $x)", "TABLE public.t PRIMARY_KEY (a); TABLE public.t INDEX d (d)", []bool{false, true}, []int{0, 1}},
+		{"SELECT * FROM t WHERE a > 1 AND OPTIONAL (d = $x)", "TABLE public.t PRIMARY_KEY (a); TABLE public.t INDEX d (d)", []bool{false, true}, []opt.Val[bind.OptionalID]{opt.None[bind.OptionalID](), opt.Some(bind.OptionalID(0))}},
 	} {
 		p := planOf(t, tbl, tc.sql, nil)
 		if got := formatReads(Reads(p)); got != tc.reads {
@@ -53,12 +55,12 @@ func TestTheBitmapOfAnOptionalTermStaysApart(t *testing.T) {
 		if !ok {
 			t.Fatalf("the bitmap of %s = %+v, want an AND", tc.sql, bm)
 		}
-		var items []int
+		var items []opt.Val[bind.OptionalID]
 		for _, ch := range and.Children {
 			if o, ok := ch.(*OptionalPred); ok {
-				items = append(items, o.Item)
+				items = append(items, opt.Some(o.Item))
 			} else {
-				items = append(items, 0)
+				items = append(items, opt.None[bind.OptionalID]())
 			}
 		}
 		if !slices.Equal(items, tc.items) {

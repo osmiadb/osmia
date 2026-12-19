@@ -167,7 +167,8 @@ func (g *grouping) key(e syntax.Expr) *Expr {
 // statement writes as the expression e, or nil.
 func (g *grouping) written(e syntax.Expr) *Expr {
 	for i, k := range g.keys {
-		if key := g.query.Keys[i]; key.Slot < 0 && sameSyntax(reflect.ValueOf(k), reflect.ValueOf(e)) {
+		if _, isLocal := g.query.Keys[i].LocalSlot(); !isLocal && sameSyntax(reflect.ValueOf(k), reflect.ValueOf(e)) {
+			key := g.query.Keys[i]
 			return column(i, 0, key.name, key.typ)
 		}
 	}
@@ -230,7 +231,7 @@ func (s *scope) qualifies(parts []*syntax.Ident) bool {
 func (g *grouping) column(c columnRef, level, at int) (*Expr, error) {
 	col := c.rel.columns[c.pos]
 	for i, k := range g.query.Keys {
-		if k.Slot == c.rel.offset+c.pos {
+		if slot, ok := k.LocalSlot(); ok && slot == c.rel.offset+c.pos {
 			x := column(i, 0, col.Name, k.typ)
 			if level > 0 {
 				x = outerColumn(level, i, col.Name, k.typ)

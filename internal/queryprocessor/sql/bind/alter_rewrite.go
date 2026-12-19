@@ -41,7 +41,9 @@ func (r *exprRule) columnNames(parts []*syntax.Ident, x *Expr) {
 		return
 	}
 	last := len(parts) - 1
-	r.names(parts[last], nameUse{table: r.def.objectID(), column: r.def.columns().Columns[x.Slot].ID})
+	if slot, ok := x.LocalSlot(); ok {
+		r.names(parts[last], nameUse{table: r.def.objectID(), column: r.def.columns().Columns[slot].ID})
+	}
 	if last > 0 {
 		r.names(parts[last-1], nameUse{table: r.def.objectID()})
 	}

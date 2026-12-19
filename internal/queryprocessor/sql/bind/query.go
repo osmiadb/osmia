@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -201,17 +202,36 @@ func pinsTenantColumn(where *Expr, slot int, typ ids.TenantTypeID) bool {
 	if where == nil {
 		return false
 	}
-	terms := []*Expr{where}
-	if where.Form == FormAnd {
-		terms = where.Args
-	}
 	pinned := func(col, other *Expr) bool {
+		cs, ok := col.LocalSlot()
 		t := other.typ.NonNull()
-		return col.Slot == slot && other.Deps.Items == 0 && !other.Volatile &&
+		return ok && cs == slot && other.Deps.Items == 0 && !other.Volatile &&
 			t.Kind() == types.Nominal && ids.TenantTypeID(t.NominalTarget().ID) == typ
 	}
-	for _, x := range terms {
-		if x.Form == FormCompare && x.Op == syntax.OpEq && (pinned(x.Args[0], x.Args[1]) || pinned(x.Args[1], x.Args[0])) {
+	for _, x := range andTerms(where) {
+		isPinned := MatchExprForm(x.Form(), ExprFormCases[bool]{
+			Compare: func(f CompareForm) bool {
+				return f.Op == syntax.OpEq && (pinned(f.Left, f.Right) || pinned(f.Right, f.Left))
+			},
+			Other:        func(OtherForm) bool { return false },
+			And:          func(AndForm) bool { return false },
+			Or:           func(OrForm) bool { return false },
+			Not:          func(NotForm) bool { return false },
+			Between:      func(BetweenForm) bool { return false },
+			In:           func(InForm) bool { return false },
+			IsNull:       func(IsNullForm) bool { return false },
+			Negated:      func(NegatedForm) bool { return false },
+			Has:          func(HasForm) bool { return false },
+			Optional:     func(OptionalForm) bool { return false },
+			TupleIn:      func(TupleInForm) bool { return false },
+			InQuery:      func(InQueryForm) bool { return false },
+			TupleInQuery: func(TupleInQueryForm) bool { return false },
+			Exists:       func(ExistsForm) bool { return false },
+			Subquery:     func(SubqueryForm) bool { return false },
+			Const:        func(ConstLeaf) bool { return false },
+			Param:        func(ParamLeaf) bool { return false },
+		})
+		if isPinned {
 			return true
 		}
 	}
@@ -228,10 +248,10 @@ type OrderSwitch struct {
 	// Name is the name of the parameter, and Param reads its value.
 	Name  string
 	Param *Expr
-	// Item is 1 + the index of the item of the omission mask that the
-	// parameter controls when the switch has DEFAULT, and 0 otherwise. A
-	// run that omits the parameter takes the branch Default.
-	Item    int
+	// Item is the 0-based OPTIONAL item that the parameter controls when the
+	// switch has DEFAULT, and None otherwise. A run that omits the parameter
+	// takes the branch Default.
+	Item    opt.Val[OptionalID]
 	Default int
 	// Branches holds the branches in the order of the text.
 	Branches []SwitchBranch
@@ -252,7 +272,7 @@ type SwitchBranch struct {
 // switch has at most MaxSwitchBranches branches, and an index that a map of
 // the value gave would make the plan of the run derive from a data value.
 func (s *OrderSwitch) Branch(env *Env) (int, error) {
-	if s.Item > 0 && env.Omitted.Omitted(s.Item-1) {
+	if item, ok := s.Item.Get(); ok && env.Omitted.Omitted(item) {
 		return s.Default, nil
 	}
 	v, err := s.Param.Eval(nil, env)
@@ -325,8 +345,10 @@ func (b binder) switchParam(sw *syntax.OrderSwitch) (*OrderSwitch, error) {
 		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the DEFAULT label at offset %d of ORDER BY SWITCH is the label of no WHEN branch; name one of its labels", sw.Default.At))
 	}
 	out.Default = d
-	var err error
-	out.Item, err = b.inOptional(sw.At, bindParam)
+	item, err := b.inOptional(sw.At, bindParam)
+	if err == nil {
+		out.Item = opt.Some(item)
+	}
 	return out, err
 }
 
@@ -425,16 +447,23 @@ func completeOrder(order []SortKey, unique []int, rel *relation) []SortKey {
 	lastDesc := order[len(order)-1].Desc
 	for _, pos := range unique {
 		if slices.ContainsFunc(order, func(k SortKey) bool {
-			if k.Value.Slot == pos {
-				return true
+			o, ok := k.Value.Origin.Get()
+			if !ok {
+				return false
 			}
-			lp, ok := k.Value.LinkCol.DirectLocalPos(0)
-			return ok && lp == pos
+			return MatchColumnOrigin(o, ColumnOriginCases[bool]{
+				Local: func(slot int) bool { return slot == pos },
+				Outer: func(int) bool { return false },
+				Link: func(lc LinkColumn) bool {
+					lp, ok := lc.DirectLocalPos(0)
+					return ok && lp == pos
+				},
+			})
 		}) {
 			continue
 		}
 		order = append(order, SortKey{
-			Value:      columnRef{rel: rel, pos: pos}.expr(0, 0),
+			Value:      columnRef{rel: rel, pos: pos}.expr(0, opt.None[OptionalID]()),
 			Desc:       lastDesc,
 			NullsFirst: lastDesc,
 		})

@@ -117,17 +117,38 @@ func negativeNumber(e *syntax.Unary) (*syntax.Literal, bool) {
 // constantOf returns the expression whose value is v, of the type t.
 func constantOf(v types.Value, t types.Type) *Expr {
 	x := newExpr(t, func([]types.Value, *Env) (types.Value, error) { return v, nil })
-	x.constant = &v
+	x.form = ConstLeaf{Value: v}
 	return x
 }
 
 // Constant returns the value of x when x is a constant, such as a literal,
 // whose value the text of the statement gives: no parameter and no column.
 func (x *Expr) Constant() (types.Value, bool) {
-	if x.constant == nil {
-		return types.Value{}, false
+	type res struct {
+		v  types.Value
+		ok bool
 	}
-	return *x.constant, true
+	r := MatchExprForm(x.Form(), ExprFormCases[res]{
+		Const:        func(f ConstLeaf) res { return res{v: f.Value, ok: true} },
+		Other:        func(OtherForm) res { return res{} },
+		Compare:      func(CompareForm) res { return res{} },
+		And:          func(AndForm) res { return res{} },
+		Or:           func(OrForm) res { return res{} },
+		Not:          func(NotForm) res { return res{} },
+		Between:      func(BetweenForm) res { return res{} },
+		In:           func(InForm) res { return res{} },
+		IsNull:       func(IsNullForm) res { return res{} },
+		Negated:      func(NegatedForm) res { return res{} },
+		Has:          func(HasForm) res { return res{} },
+		Optional:     func(OptionalForm) res { return res{} },
+		TupleIn:      func(TupleInForm) res { return res{} },
+		InQuery:      func(InQueryForm) res { return res{} },
+		TupleInQuery: func(TupleInQueryForm) res { return res{} },
+		Exists:       func(ExistsForm) res { return res{} },
+		Subquery:     func(SubqueryForm) res { return res{} },
+		Param:        func(ParamLeaf) res { return res{} },
+	})
+	return r.v, r.ok
 }
 
 // literal returns the expression of the literal l, where its place expects

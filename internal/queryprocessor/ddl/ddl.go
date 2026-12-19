@@ -68,8 +68,8 @@ type Txn interface {
 	// snapshot, and the keys that the transaction wrote before the call. An
 	// upper holding none deletes every key from lower on. The transaction
 	// keeps lower and upper, so the caller does not change them after the
-	// call. It fails with TX_TOO_LARGE when the writes of the transaction
-	// would grow over their limit.
+	// call. Deletes of ranges do not count toward the limit of the writes. It
+	// fails when the transaction failed before or when upper holds nil.
 	DeleteRange(lower []byte, upper opt.Val[[]byte]) error
 	// CatalogBytes returns the size of the catalog as the transaction reads
 	// it: the sum of the sizes of the encoded definitions of its objects. It

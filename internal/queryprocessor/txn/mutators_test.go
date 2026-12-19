@@ -81,12 +81,6 @@ func TestEveryTxMutatorReturnsTxTooLargeImmediately(t *testing.T) {
 		{"DeleteRow", func(_ *testing.T, tx *Tx) error {
 			return tx.DeleteRow([]byte("\x7fr"), fromRows{def: def})
 		}},
-		{"DeleteRange", func(_ *testing.T, tx *Tx) error {
-			return tx.DeleteRange([]byte("\x7fa"), opt.Some([]byte("\x7fb")))
-		}},
-		{"DeleteRanges", func(_ *testing.T, tx *Tx) error {
-			return tx.DeleteRanges(fixedRanges{{Start: []byte("\x7fa"), End: []byte("\x7fb")}})
-		}},
 		{"PutOnCommit", func(_ *testing.T, tx *Tx) error {
 			return tx.PutOnCommit([]byte("\x7fk"), []byte("1234"), func(time.Time) ([]byte, error) { return []byte("5678"), nil })
 		}},
@@ -157,6 +151,47 @@ func TestEveryTxMutatorReturnsTxTooLargeImmediately(t *testing.T) {
 			}
 			if _, ok := tx.idem.mark.Get(); ok {
 				t.Errorf("%s buffered idempotency mark", tc.name)
+			}
+			recount(t, tc.name, tx)
+		})
+	}
+}
+
+func TestDeleteRangeAndDeleteRangesAtWritesMaxAndAfterFailure(t *testing.T) {
+	cases := []struct {
+		name string
+		run  func(*Tx) error
+	}{
+		{"DeleteRange", func(tx *Tx) error {
+			return tx.DeleteRange([]byte("\x7fa"), opt.Some([]byte("\x7fb")))
+		}},
+		{"DeleteRanges", func(tx *Tx) error {
+			return tx.DeleteRanges(fixedRanges{{Start: []byte("\x7fa"), End: []byte("\x7fb")}})
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name+"/at-limit", func(t *testing.T) {
+			tx := fullTx(t)
+			if err := tc.run(tx); err != nil {
+				t.Fatalf("%s at WritesMax = %v, want nil", tc.name, err)
+			}
+			if tx.acct.Writes() != account.WritesMax {
+				t.Errorf("%s changed Writes from %d to %d", tc.name, account.WritesMax, tx.acct.Writes())
+			}
+			if len(tx.writes.deletes) != 1 {
+				t.Errorf("%s recorded %d deletes, want 1", tc.name, len(tx.writes.deletes))
+			}
+			recount(t, tc.name, tx)
+		})
+		t.Run(tc.name+"/after-failure", func(t *testing.T) {
+			tx := fullTx(t)
+			wantTxTooLarge(t, "overflow put", tx.Put([]byte("x"), []byte("1")), "writes")
+			wantTxTooLarge(t, tc.name, tc.run(tx), "writes")
+			if tx.acct.Writes() != account.WritesMax {
+				t.Errorf("%s changed Writes from %d to %d", tc.name, account.WritesMax, tx.acct.Writes())
+			}
+			if len(tx.writes.deletes) != 0 {
+				t.Errorf("%s recorded %d deletes after failure, want 0", tc.name, len(tx.writes.deletes))
 			}
 			recount(t, tc.name, tx)
 		})

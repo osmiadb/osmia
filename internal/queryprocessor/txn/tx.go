@@ -1304,9 +1304,6 @@ func (t *Tx) Recount() error {
 		writes += int64(len(rec.Key) + rec.EncodedLen())
 	}
 	writes += t.events.bytes
-	for _, d := range t.writes.deletes {
-		writes += rangesSize(d.ranges)
-	}
 	for _, u := range t.alloc.counterOrder {
 		writes += int64(len(u.mark.Key) + counterSize(u.mark))
 	}

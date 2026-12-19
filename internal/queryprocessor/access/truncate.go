@@ -125,6 +125,12 @@ func (p purge) Build(tables []*catalog.Table) ([]keyspace.Span, error) {
 	return PurgeTenantSpans(tables, p.id)
 }
 
+// Equal reports whether other is a purge of the same tenant.
+func (p purge) Equal(other txn.Ranges) bool {
+	o, ok := other.(purge)
+	return ok && p.id == o.id
+}
+
 // deleteSpans removes the keys of each span of spans.
 func deleteSpans(tx TableWriter, spans []keyspace.Span) error {
 	for _, span := range spans {

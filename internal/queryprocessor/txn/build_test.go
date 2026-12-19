@@ -276,6 +276,11 @@ func (tableRanges) Build(tables []*catalog.Table) ([]keyspace.Span, error) {
 	return spans, nil
 }
 
+func (tableRanges) Equal(other Ranges) bool {
+	_, ok := other.(tableRanges)
+	return ok
+}
+
 // tableRange returns the mutation that deletes the range of tableRanges of
 // the table id.
 func tableRange(id catalog.ObjectID) logentry.Mutation {
@@ -368,6 +373,8 @@ func TestBuildAgainBuildsTheRangesThatDependOnTheCatalog(t *testing.T) {
 type fixedRanges []keyspace.Span
 
 func (r fixedRanges) Build([]*catalog.Table) ([]keyspace.Span, error) { return r, nil }
+
+func (fixedRanges) Equal(Ranges) bool { return false }
 
 // DeleteRanges fails, and deletes nothing, when the delete builds no range,
 // or an empty range: a request with no mutation commits without the check

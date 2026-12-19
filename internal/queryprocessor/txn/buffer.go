@@ -39,7 +39,7 @@ func newKVWriteOverlay(acct *account.Transaction) kvWriteOverlay {
 // that the transaction deleted. A write of a row keeps the table of the row
 // too, and a delete of ranges that depend on the catalog keeps what builds
 // them. The account of the transaction counts the last write at each key,
-// and the bounds of each range that the transaction deleted.
+// and not the deletes of ranges.
 type buffer struct {
 	acct   *account.Transaction
 	writes map[string]write

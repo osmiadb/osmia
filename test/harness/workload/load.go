@@ -667,9 +667,17 @@ type EventShape struct {
 
 // EventDecodeColumns are the columns type and payload of the event shapes,
 // with the column IDs that CREATE STREAM gives them.
+func mustColumn(id catalog.ColumnID, name string, typ types.Type) catalog.Column {
+	vn, err := types.ParseName("column", name)
+	if err != nil {
+		panic(err)
+	}
+	return catalog.NewColumn(id, vn, typ)
+}
+
 var EventDecodeColumns = []catalog.Column{
-	{ID: 2, Name: "type", Type: types.Of(types.String)},
-	{ID: 3, Name: "payload", Type: types.Of(types.Bytes)},
+	mustColumn(2, "type", types.Of(types.String)),
+	mustColumn(3, "payload", types.Of(types.Bytes)),
 }
 
 // LoadStreams are the Streams of the load of h_tenant. A name of a Stream or

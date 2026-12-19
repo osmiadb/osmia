@@ -39,6 +39,15 @@
 // The error types of the packages of values (decimal, numeric, jsonvalue,
 // and uuidvalue) are each a ReasonError, whose message they build with
 // dberr.Sprintf, and ValueError turns one into an error of the DB.
+//
+// # Names for errors and logs
+//
+// Type and ValidName implement dberr.Named. Type is immutable after
+// construction: Fields returns a clone of the field slice, StructOf checks
+// every field name with CheckName, and NominalOf checks NominalTarget.Schema
+// (when non-empty) and NominalTarget.Name with CheckName. ValidName is
+// constructed only by ParseName and ParseOutputName, whose callers
+// tools/msgcheck restricts to name-validating packages and tests.
 package types
 
 import (

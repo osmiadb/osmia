@@ -16,20 +16,55 @@ import (
 //
 // The tokens of the generated lists hold only the unexported index i of
 // their entry, and IdentName returns the name of that entry of the list.
+//
+// The 10 non-generated types are audited as follows:
+//   - catalog.{Check,Column,Link,PrimaryKey,Unique}: Name holds only catalog
+//     member names checked at definition time or decoded from committed
+//     descriptors.
+//   - syntax.{Ident,ObjectName,Param}: Name holds only text parsed from a
+//     name position of SQL (never a literal data value), and no code parses
+//     SQL built from a data value.
+//   - types.Type: immutable after construction; Fields returns a clone,
+//     StructOf validates field names, and NominalOf validates target names
+//     with CheckName.
+//   - types.ValidName: constructed only by ParseName and ParseOutputName,
+//     whose use is restricted below to name-validating packages and tests.
 var namedTypes = map[pkgType]string{
-	{moduleInternal + "gen/defs/functions", "Function"}: "i",
-	{moduleInternal + "gen/defs/keys", "Kind"}:          "i",
-	{moduleInternal + "gen/defs/operators", "Operator"}: "i",
-	{moduleInternal + "gen/defs/reasons", "Error"}:      "i",
-	{moduleInternal + "gen/defs/sqltypes", "Type"}:      "i",
-	{moduleInternal + "gen/defs/statements", "Kind"}:    "i",
-	{moduleInternal + "gen/defs/systemviews", "View"}:   "i",
+	{moduleInternal + "gen/defs/functions", "Function"}:          "i",
+	{moduleInternal + "gen/defs/keys", "Kind"}:                   "i",
+	{moduleInternal + "gen/defs/operators", "Operator"}:          "i",
+	{moduleInternal + "gen/defs/reasons", "Error"}:               "i",
+	{moduleInternal + "gen/defs/sqltypes", "Type"}:               "i",
+	{moduleInternal + "gen/defs/statements", "Class"}:            "i",
+	{moduleInternal + "gen/defs/statements", "Kind"}:             "i",
+	{moduleInternal + "gen/defs/systemviews", "View"}:            "i",
+	{moduleInternal + "queryprocessor/catalog", "Check"}:         "Name",
+	{moduleInternal + "queryprocessor/catalog", "Column"}:        "Name",
+	{moduleInternal + "queryprocessor/catalog", "Link"}:          "Name",
+	{moduleInternal + "queryprocessor/catalog", "PrimaryKey"}:    "Name",
+	{moduleInternal + "queryprocessor/catalog", "Unique"}:        "Name",
+	{moduleInternal + "queryprocessor/sql/syntax", "Ident"}:      "Name",
+	{moduleInternal + "queryprocessor/sql/syntax", "ObjectName"}: "Name",
+	{moduleInternal + "queryprocessor/sql/syntax", "Param"}:      "Name",
+	{moduleInternal + "queryprocessor/types", "Type"}:            "kind",
+	{moduleInternal + "queryprocessor/types", "ValidName"}:       "s",
+}
+
+// validNameCallers are the non-test packages allowed to reference
+// types.ParseName or types.ParseOutputName. Packages under test/ are also
+// allowed.
+var validNameCallers = map[string]bool{
+	typesPkg:                                    true,
+	catalogPkg:                                  true,
+	moduleInternal + "queryprocessor/sql/bind":  true,
+	moduleInternal + "queryprocessor/ddl":       true,
 }
 
 // The messages of the findings of the origins of names.
 const (
-	notNamed  = "the type implements dberr.Named, which only the types of the audited list of tools/msgcheck do, because the name that its IdentName returns goes into errors and log lines"
-	notOrigin = "a value of a type that implements dberr.Named is made only in its own package, because a composite literal, a conversion, or a write of its name field outside that package can put any string into the name"
+	notNamed          = "the type implements dberr.Named, which only the types of the audited list of tools/msgcheck do, because the name that its IdentName returns goes into errors and log lines"
+	notOrigin         = "a value of a type that implements dberr.Named is made only in its own package, because a composite literal, a conversion, or a write of its name field outside that package can put any string into the name"
+	notValidNameScope = "types.ParseName and types.ParseOutputName may be used only in name-validating packages (types, catalog, sql/bind, ddl) and tests, because forging a ValidName from a data value would bypass msgcheck"
 )
 
 // checkOrigins reports each type of the package outside named whose method
@@ -81,6 +116,7 @@ func checkOrigins(pass *analysis.Pass, named map[pkgType]string) {
 		}
 		return false
 	}
+	allowValidName := validNameCallers[pass.Pkg.Path()] || strings.HasPrefix(pass.Pkg.Path(), "github.com/osmiadb/osmia/test/")
 	for _, f := range pass.Files {
 		if isTestFile(pass, f.Pos()) {
 			continue
@@ -89,6 +125,13 @@ func checkOrigins(pass *analysis.Pass, named map[pkgType]string) {
 			if ts, ok := n.(*ast.TypeSpec); ok {
 				checkNamed(pass, named, ts)
 				return true
+			}
+			if !allowValidName {
+				if id, ok := n.(*ast.Ident); ok {
+					if fn, ok := pass.TypesInfo.Uses[id].(*types.Func); ok && fn.Pkg() != nil && fn.Pkg().Path() == typesPkg && (fn.Name() == "ParseName" || fn.Name() == "ParseOutputName") {
+						pass.Reportf(id.Pos(), "%s", notValidNameScope)
+					}
+				}
 			}
 			if gen {
 				return true

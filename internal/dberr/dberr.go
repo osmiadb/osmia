@@ -88,6 +88,10 @@ func (e *Error) Reason() reasons.Error { return e.err }
 // Error returns the message.
 func (e *Error) Error() string { return e.message }
 
+// Msg returns the message as a Msg, which another error or a log line may
+// hold.
+func (e *Error) Msg() Msg { return Msg{s: e.message} }
+
 // Value returns the value of the field f of the metadata of e, the last
 // one when e has the field twice, as Wire sends it. ok is false when e does
 // not have the field.

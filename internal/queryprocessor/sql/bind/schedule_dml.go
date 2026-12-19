@@ -57,7 +57,7 @@ func (b binder) bindTriggerSchedule(s *syntax.TriggerSchedule) (Statement, error
 			return nil, err
 		}
 		if !isNull(x.typ) && x.typ.Kind() != types.Timestamp {
-			return nil, mismatch(s.Time.Pos(), fmt.Sprintf("AT of TRIGGER SCHEDULE takes TIMESTAMP, and the expression has the type %s", x.typ))
+			return nil, mismatch(s.Time.Pos(), dberr.Sprintf("AT of TRIGGER SCHEDULE takes TIMESTAMP, and the expression has the type %s", dberr.IdentOf(x.typ)))
 		}
 		out.At = x
 	}
@@ -108,13 +108,11 @@ func (b binder) useSchedule(name *syntax.ObjectName) (Stream, error) {
 // statement stmt, which adds events or cancels a scheduled event, names a
 // Schedule: only the automatic firing and TRIGGER SCHEDULE add ticks.
 func (b binder) noScheduleEvents(name *syntax.ObjectName, stmt string) error {
-	target, nsName, found, err := lookupObject(name, b.catalog.Uses)
+	target, _, found, err := lookupObject(name, b.catalog.Uses)
 	if err != nil || !found || target.Kind != catalog.KindSchedule {
 		return nil
 	}
-	full := nsName + "." + name.Name.Name
-	//msgcheck:allow the message and the metadata hold the name of a statement and of a schedule, which the rule allows
-	return at(dberr.New(reasons.InvalidRequest, fmt.Sprintf("%s does not take the schedule %s, whose ticks only its automatic firing and TRIGGER SCHEDULE add", stmt, full),
-		//msgcheck:allow the type and the name of an object are allowed in an error
-		dberr.Field(reasons.MetadataObjectType, catalog.ObjectSchedule), dberr.Field(reasons.MetadataObjectName, full)), name.Pos())
+	fullID := dberr.Qualified(schemaIdent(name.Schema), dberr.IdentOf(name.Name))
+	return at(dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s does not take the schedule %s, whose ticks only its automatic firing and TRIGGER SCHEDULE add", dberr.Sprintf("%s", stmt), fullID),
+		dberr.Field(reasons.MetadataObjectType, catalog.ObjectSchedule), dberr.FieldIdent(reasons.MetadataObjectName, fullID)), name.Pos())
 }

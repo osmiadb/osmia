@@ -141,3 +141,18 @@ func TestTheCalendarFunctionsReadTheirZoneArgument(t *testing.T) {
 		}
 	}
 }
+
+func TestFormatTimestampMsgNegativeYear(t *testing.T) {
+	for _, c := range []struct {
+		at   time.Time
+		want string
+	}{
+		{time.Date(-1, time.January, 1, 0, 0, 0, 0, time.UTC), "-0001-01-01T00:00:00Z"},
+		{time.Date(-1, time.January, 1, 0, 0, 0, 500000000, time.UTC), "-0001-01-01T00:00:00.5Z"},
+		{time.Date(0, time.January, 1, 0, 0, 0, 0, time.UTC), "0000-01-01T00:00:00Z"},
+	} {
+		if got := formatTimestampMsg(c.at).String(); got != c.want {
+			t.Errorf("formatTimestampMsg(%v) = %q, want %q", c.at, got, c.want)
+		}
+	}
+}

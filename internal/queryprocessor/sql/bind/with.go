@@ -1,10 +1,9 @@
 package bind
 
 import (
-	"fmt"
-
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -73,8 +72,7 @@ func (b binder) bindWith(q *syntax.Query, sc *scope) error {
 	for i, cte := range q.With {
 		for _, before := range sc.level.with {
 			if before.name.Name == cte.Name.Name {
-				//msgcheck:allow the name is a name in the text of the statement, which the rule allows, and the offset is a number
-				return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the name %s at the offset %d names two queries of WITH; give one of them another name", cte.Name.Name, cte.Name.At))
+				return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the name %s at the offset %d names two queries of WITH; give one of them another name", dberr.IdentOf(cte.Name), cte.Name.At))
 			}
 		}
 		def := &withDef{
@@ -132,11 +130,17 @@ func (b binder) withQuery(name *syntax.TableName, sc *scope) (src Source, ok boo
 		}
 	}
 	columns := def.sq.Query.Columns
-	r := &relation{name: def.name.Name, columns: append([]Column(nil), columns...), at: name.Pos()}
+	nameID := dberr.IdentOf(def.name)
 	if name.Alias != nil {
-		r.name = name.Alias.Name
+		nameID = dberr.IdentOf(name.Alias)
 	}
-	r.qualifiers = []qualifier{{name: r.name}}
+	r := &relation{
+		name:       opt.Some(nameID),
+		columns:    append([]Column(nil), columns...),
+		colIDs:     append([]dberr.Ident(nil), def.sq.Query.colIDs...),
+		qualifiers: []qualifier{{name: nameID.String()}},
+		at:         name.Pos(),
+	}
 	if err := sc.add(r, name.Pos()); err != nil {
 		return nil, false, err
 	}

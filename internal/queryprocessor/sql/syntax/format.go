@@ -1,6 +1,9 @@
 package syntax
 
-import "strings"
+import (
+	"strconv"
+	"strings"
+)
 
 // FormatIdent returns the text of the name n in a statement: the name in
 // double quotes when n is quoted, and the name itself otherwise.
@@ -533,9 +536,9 @@ func (f *formatter) typ(t *Type) {
 	switch t.Kind {
 	case TypeDecimal:
 		f.b.WriteByte('(')
-		f.literal(t.Precision)
+		f.b.WriteString(strconv.Itoa(t.Precision))
 		f.b.WriteString(", ")
-		f.literal(t.Scale)
+		f.b.WriteString(strconv.Itoa(t.Scale))
 		f.b.WriteByte(')')
 	case TypeArray, TypeNullable:
 		f.b.WriteByte('(')

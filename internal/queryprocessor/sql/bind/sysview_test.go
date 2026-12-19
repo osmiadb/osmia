@@ -1,6 +1,7 @@
 package bind
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -108,6 +109,27 @@ func TestATransactionReadsNoSystemView(t *testing.T) {
 					t.Errorf("bind %q in a transaction with %+v: reason %v, want INVALID_REQUEST", sql, req, got)
 				}
 			}
+		}
+	}
+}
+
+func TestSystemViewErrorsKeepSystemPrefix(t *testing.T) {
+	cat := modeTables(t)
+	for _, c := range []struct {
+		sql  string
+		req  Request
+		want string
+	}{
+		{"SELECT * FROM system.tables", Request{}, "system.tables"},
+		{"SELECT * FROM system.tenant_fences", Request{Query: true}, "system.tenant_fences"},
+	} {
+		p, perr := syntax.Parse(c.sql)
+		if perr != nil {
+			t.Fatalf("parse %q: %v", c.sql, perr)
+		}
+		_, err := Bind(p, Catalog{Uses: cat, Reads: cat}, c.req)
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("bind %q: err = %v, want message containing %q", c.sql, err, c.want)
 		}
 	}
 }

@@ -464,10 +464,10 @@ func (b binder) compileArray(e *syntax.ArrayLit, sc *scope, want expect) (*Expr,
 			return types.Type{}, err
 		}
 		if !elemType.Complete() {
-			return types.Type{}, mismatch(e.At, "ARRAY[...] has no type of its elements at this place; write CAST(ARRAY[] AS Array(<type>))")
+			return types.Type{}, mismatch(e.At, dberr.Sprintf("ARRAY[...] has no type of its elements at this place; write CAST(ARRAY[] AS Array(<type>))"))
 		}
 		if err := types.CheckElement(elemType); err != nil {
-			return types.Type{}, mismatch(e.At, fmt.Sprintf("ARRAY[...] has elements of the type %s, and an Array does not hold Nullable, Array, or JSON elements", elemType))
+			return types.Type{}, mismatch(e.At, dberr.Sprintf("ARRAY[...] has elements of the type %s, and an Array does not hold Nullable, Array, or JSON elements", dberr.IdentOf(elemType)))
 		}
 		return types.ArrayOf(elemType)
 	})
@@ -538,9 +538,9 @@ func (b binder) compileMap(e *syntax.MapLit, sc *scope, want expect) (*Expr, err
 		}
 		switch {
 		case !keyType.Complete() || !valueType.Complete():
-			return types.Type{}, mismatch(e.At, "MAP[...] has no type of its keys or its values at this place; write CAST(MAP[] AS Map(<type>, <type>))")
+			return types.Type{}, mismatch(e.At, dberr.Sprintf("MAP[...] has no type of its keys or its values at this place; write CAST(MAP[] AS Map(<type>, <type>))"))
 		case !keyType.Kind().Ordered():
-			return types.Type{}, mismatch(e.At, fmt.Sprintf("MAP[...] has keys of the type %s; the keys of a Map have a type with an order", keyType))
+			return types.Type{}, mismatch(e.At, dberr.Sprintf("MAP[...] has keys of the type %s; the keys of a Map have a type with an order", dberr.IdentOf(keyType)))
 		}
 		return types.MapOf(keyType, valueType)
 	})
@@ -579,7 +579,7 @@ func (b binder) compileStruct(e *syntax.StructLit, sc *scope, want expect) (*Exp
 		}
 	}
 	if !named && !usable {
-		return nil, mismatch(e.At, "STRUCT(...) without the names of its fields needs the type of a Struct with as many fields from its place, such as a column; write <expression> AS <name>")
+		return nil, mismatch(e.At, dberr.Sprintf("STRUCT(...) without the names of its fields needs the type of a Struct with as many fields from its place, such as a column; write <expression> AS <name>"))
 	}
 	fields := make([]*Expr, len(e.Fields))
 	for i, f := range e.Fields {
@@ -605,12 +605,12 @@ func (b binder) compileStruct(e *syntax.StructLit, sc *scope, want expect) (*Exp
 		return true
 	}, func() (types.Type, error) {
 		if !named {
-			return types.Type{}, mismatch(e.At, fmt.Sprintf("STRUCT(...) has fields whose types are not the types of the fields of %s", w))
+			return types.Type{}, mismatch(e.At, dberr.Sprintf("STRUCT(...) has fields whose types are not the types of the fields of %s", dberr.IdentOf(w)))
 		}
 		fs := make([]types.Field, len(fields))
 		for i, x := range fields {
 			if !x.typ.Complete() {
-				return types.Type{}, mismatch(e.Fields[i].X.Pos(), fmt.Sprintf("the field %s of STRUCT(...) has no type at this place; write CAST(NULL AS <type>)", e.Fields[i].Name.Name))
+				return types.Type{}, mismatch(e.Fields[i].X.Pos(), dberr.Sprintf("the field %s of STRUCT(...) has no type at this place; write CAST(NULL AS <type>)", dberr.IdentOf(e.Fields[i].Name)))
 			}
 			fs[i] = types.Field{Name: e.Fields[i].Name.Name, Type: x.typ}
 		}
@@ -618,6 +618,14 @@ func (b binder) compileStruct(e *syntax.StructLit, sc *scope, want expect) (*Exp
 	})
 	if err != nil {
 		return nil, err
+	}
+	fieldIDs := make([]dberr.Ident, len(typ.Fields()))
+	for i, tf := range typ.Fields() {
+		if e.Fields[i].Name != nil {
+			fieldIDs[i] = dberr.IdentOf(e.Fields[i].Name)
+		} else {
+			fieldIDs[i] = nameIdent("field", tf.Name)
+		}
 	}
 	return newExpr(typ, func(row []types.Value, env *Env) (types.Value, error) {
 		vs := make([]types.Value, len(fields))
@@ -627,8 +635,7 @@ func (b binder) compileStruct(e *syntax.StructLit, sc *scope, want expect) (*Exp
 				return types.Value{}, err
 			}
 			if f := typ.Fields()[i]; v.IsNull() && !f.Type.Nullable() {
-				//msgcheck:allow the name of a field is the name of an object, which the rule allows
-				return types.Value{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("the field %s of the STRUCT(...) at the offset %d is NULL, and its type %s does not allow NULL", f.Name, e.At, f.Type))
+				return types.Value{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field %s of the STRUCT(...) at the offset %d is NULL, and its type %s does not allow NULL", fieldIDs[i], e.At, dberr.IdentOf(f.Type)))
 			}
 			vs[i] = v
 		}
@@ -664,7 +671,7 @@ func checked(v types.Value, typ types.Type, check bool, what string, at int) (ty
 			return types.Value{}, inLiteral(err, what, at)
 		}
 	}
-	if err := checkComputed(account.ValueMemorySize(v), what, at); err != nil {
+	if err := checkComputed(account.ValueMemorySize(v), dberr.Sprintf("%s", what), at); err != nil {
 		return types.Value{}, err
 	}
 	return v, nil
@@ -719,12 +726,12 @@ func (b binder) compileRanked(es []syntax.Expr, sc *scope, paramCompare bool) ([
 // without Nullable: the parts of an ARRAY[...] or a MAP[...], which es
 // write. It fails with TYPE_MISMATCH, whose message is the format msg with
 // two types, when no type holds the values of all.
-func unifyAll(xs []*Expr, es []syntax.Expr, msg string) (types.Type, error) {
+func unifyAll(xs []*Expr, es []syntax.Expr, msg dberr.ConstMsg) (types.Type, error) {
 	var t types.Type
 	for i, x := range xs {
 		u, ok := unify(t, x.typ.NonNull())
 		if !ok {
-			return types.Type{}, mismatch(es[i].Pos(), fmt.Sprintf(msg, t, x.typ))
+			return types.Type{}, mismatch(es[i].Pos(), dberr.Sprintf(msg, dberr.IdentOf(t), dberr.IdentOf(x.typ)))
 		}
 		t = u
 	}
@@ -858,7 +865,7 @@ func (b binder) compileCast(e *syntax.Cast, sc *scope) (*Expr, error) {
 			return types.Value{}, inLiteral(err, "CAST", e.At)
 		}
 		if !v.IsNull() {
-			if err := checkComputed(account.ValueMemorySize(v), "CAST", e.At); err != nil {
+			if err := checkComputed(account.ValueMemorySize(v), dberr.Sprintf("CAST"), e.At); err != nil {
 				return types.Value{}, err
 			}
 		}

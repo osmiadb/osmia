@@ -118,6 +118,10 @@ type Class struct {
 // Title returns the name of the class in a message, such as "Table DML".
 func (c Class) Title() string { return classTable[c.i].title }
 
+// IdentName returns the name of the class, as Title returns it.
+// An error or a log line names the class with it.
+func (c Class) IdentName() string { return classTable[c.i].title }
+
 // Rpcs returns the RPCs that can send the statements of the class.
 func (c Class) Rpcs() []Rpc { return slices.Clone(classTable[c.i].rpcs) }
 

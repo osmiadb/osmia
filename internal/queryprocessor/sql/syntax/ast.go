@@ -20,11 +20,33 @@ type Ident struct {
 // Pos returns the offset of the name.
 func (n *Ident) Pos() int { return n.At }
 
+// IdentName returns the name as the statement writes it.
+// An error or a log line names the identifier with it.
+func (n *Ident) IdentName() string { return n.Name }
+
 // ObjectName is the name of an object, with an optional namespace.
 type ObjectName struct {
 	// Schema is nil when the statement does not name the namespace.
 	Schema *Ident
 	Name   *Ident
+}
+
+// UnqualifiedObjectName returns an ObjectName with no namespace and the given
+// name. It panics when name is nil.
+func UnqualifiedObjectName(name *Ident) *ObjectName {
+	if name == nil {
+		panic("syntax: UnqualifiedObjectName called with nil name")
+	}
+	return &ObjectName{Name: name}
+}
+
+// QualifiedObjectName returns an ObjectName with the given namespace schema
+// and name. It panics when schema or name is nil.
+func QualifiedObjectName(schema, name *Ident) *ObjectName {
+	if schema == nil || name == nil {
+		panic("syntax: QualifiedObjectName called with nil schema or name")
+	}
+	return &ObjectName{Schema: schema, Name: name}
 }
 
 // Pos returns the offset of the name.
@@ -33,6 +55,15 @@ func (n *ObjectName) Pos() int {
 		return n.Schema.At
 	}
 	return n.Name.At
+}
+
+// IdentName returns the name, qualified by Schema when present.
+// An error or a log line names the object with it.
+func (n *ObjectName) IdentName() string {
+	if n.Schema != nil {
+		return n.Schema.Name + "." + n.Name.Name
+	}
+	return n.Name.Name
 }
 
 // Expr is an expression.
@@ -90,6 +121,10 @@ type Param struct {
 	// Name is the name of the parameter after '$'.
 	Name string
 }
+
+// IdentName returns the name of the parameter after '$'.
+// An error or a log line names the parameter with it.
+func (p *Param) IdentName() string { return p.Name }
 
 // ColumnRef refers to a column, or to a field of a column: names joined by
 // '.', such as a, t.a, ns.t.a, or t.a.b. Parts has one or more names. The
@@ -491,9 +526,10 @@ var typeNames = map[string]TypeKind{
 type Type struct {
 	At   int
 	Kind TypeKind
-	// Precision and Scale are the integer literals of DECIMAL(p, s). The
-	// parser does not check their range.
-	Precision, Scale *Literal
+	// Precision and Scale are the integer arguments of DECIMAL(p, s). The
+	// parser does not check their range; a number that overflows int
+	// saturates to math.MaxInt.
+	Precision, Scale int
 	// Elem is the type in Array(T) and Nullable(T), and the type of the
 	// values V in Map(K, V). Key is the type of the keys K.
 	Elem, Key *Type

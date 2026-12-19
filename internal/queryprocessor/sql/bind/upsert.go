@@ -1,9 +1,8 @@
 package bind
 
 import (
-	"fmt"
 	"slices"
-	"strings"
+	"sync"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -64,15 +63,13 @@ func (b binder) onConflict(c *syntax.OnConflict, t Table) (*OnConflict, error) {
 		return out, nil
 	}
 	if c.Columns == nil {
-		//msgcheck:allow the name of a table is allowed in an error
-		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("ON CONFLICT DO UPDATE of the table %s names no columns; name the columns of the primary key or of a unique constraint, as in ON CONFLICT (id)", t.Name))
+		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("ON CONFLICT DO UPDATE of the table %s names no columns; name the columns of the primary key or of a unique constraint, as in ON CONFLICT (id)", qualifiedIdent(t.Name)))
 	}
 	if t.Object == excluded {
-		//msgcheck:allow the name of a table is allowed in an error
-		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the table %s has the name excluded, which DO UPDATE gives to the row that the statement would insert, so its INSERT cannot have DO UPDATE", t.Name))
+		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the table %s has the name excluded, which DO UPDATE gives to the row that the statement would insert, so its INSERT cannot have DO UPDATE", qualifiedIdent(t.Name)))
 	}
 	sc := tableScope(t, nil)
-	sc.put(tableRelation(t, &syntax.Ident{Name: excluded}))
+	sc.put(tableRelation(t, excludedIdent()))
 	u := &ConflictUpdate{}
 	var values []*Expr
 	if u.Targets, values, u.Optional, err = b.assignments(c.Set, t, sc); err != nil {
@@ -115,8 +112,7 @@ func conflictKeys(names []*syntax.Ident, t Table) ([]catalog.Key, error) {
 		}
 		id := def.Columns[pos].ID
 		if slices.Contains(ids, id) {
-			//msgcheck:allow the name of a column is allowed in an error
-			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("ON CONFLICT names the column %s twice", n.Name))
+			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("ON CONFLICT names the column %s twice", dberr.IdentOf(n)))
 		}
 		ids = append(ids, id)
 	}
@@ -135,10 +131,17 @@ func conflictKeys(names []*syntax.Ident, t Table) ([]catalog.Key, error) {
 			return []catalog.Key{{Kind: catalog.UniqueKeyKind, ID: uint32(u.ID)}}, nil
 		}
 	}
-	list := make([]string, len(names))
-	for i, n := range names {
-		list[i] = n.Name
+	list := dberr.Sprintf("%s", dberr.IdentOf(names[0]))
+	for _, n := range names[1:] {
+		list = dberr.Sprintf("%s, %s", list, dberr.IdentOf(n))
 	}
-	//msgcheck:allow the message holds the names of a table and of columns, which the rule allows
-	return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("no primary key or unique constraint of the table %s has the columns %s; ON CONFLICT names the columns of one of them", t.Name, strings.Join(list, ", ")))
+	return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("no primary key or unique constraint of the table %s has the columns %s; ON CONFLICT names the columns of one of them", qualifiedIdent(t.Name), list))
 }
+
+var excludedIdent = sync.OnceValue(func() *syntax.Ident {
+	obj, err := syntax.ParseObjectName(excluded)
+	if err != nil {
+		panic(err)
+	}
+	return obj.Name
+})

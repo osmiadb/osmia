@@ -1,7 +1,6 @@
 package bind
 
 import (
-	"fmt"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -85,8 +84,7 @@ func rebuildConstraint(s *syntax.SchemaAlteration, a *alteration) error {
 		t.Uniques[i].KeyVersion = catalog.NewEntryKeyVersion
 		return nil
 	case t.HasConstraint(name):
-		//msgcheck:allow the names of a constraint and a table are allowed in an error
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the constraint %s of the table %s is the primary key or a CHECK constraint; REBUILD CONSTRAINT rebuilds the entries of a unique constraint", name, full))
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the constraint %s of the table %s is the primary key or a CHECK constraint; REBUILD CONSTRAINT rebuilds the entries of a unique constraint", dberr.IdentOf(s.ConstraintName), qualifiedIdent(full)))
 	}
 	return notFound(catalog.ObjectConstraint, full+"."+name)
 }

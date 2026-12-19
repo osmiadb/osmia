@@ -1,8 +1,7 @@
 package bind
 
 import (
-	"fmt"
-
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -39,7 +38,7 @@ func (b binder) bindFenceTenant(s *syntax.FenceTenant) (Statement, error) {
 		return nil, err
 	}
 	if t := x.typ.ValueType(); !isNull(x.typ) && t.Kind() != types.UUID {
-		return nil, mismatch(s.Replace.Pos(), fmt.Sprintf("FENCE TENANT REPLACE takes the fence ID, a UUID, and the expression has the type %s", x.typ))
+		return nil, mismatch(s.Replace.Pos(), dberr.Sprintf("FENCE TENANT REPLACE takes the fence ID, a UUID, and the expression has the type %s", dberr.IdentOf(x.typ)))
 	}
 	out.Replace = x
 	return out, nil

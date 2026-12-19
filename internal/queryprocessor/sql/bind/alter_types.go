@@ -2,7 +2,6 @@ package bind
 
 import (
 	"errors"
-	"fmt"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -74,30 +73,30 @@ func changeOf(col catalog.Column, to types.Type, full string) (typeChange, error
 	f, t := from.NonNull(), to.NonNull()
 	c := typeChange{allowsNull: !from.Nullable() && to.Nullable(), refusesNull: from.Nullable() && !to.Nullable()}
 	base := f
+	fullID := qualifiedIdent(full)
+	colID := dberr.IdentOf(col)
+	fromID := dberr.IdentOf(from)
+	toID := dberr.IdentOf(to)
 	switch {
 	case f.Equal(t):
 	case f.Kind() == types.Decimal && t.Kind() == types.Decimal:
 		if t.Scale() != f.Scale() || t.Precision() < f.Precision() {
-			//msgcheck:allow the message holds the names of a column and a table, and types, which the rule allows
-			return typeChange{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of the table %s has the type %s, and SET DATA TYPE %s gives it fewer digits or another scale; a DECIMAL gets more digits with the same scale", col.Name, full, from, to))
+			return typeChange{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of the table %s has the type %s, and SET DATA TYPE %s gives it fewer digits or another scale; a DECIMAL gets more digits with the same scale", colID, fullID, fromID, toID))
 		}
 		base = t
 	case f.Kind() == types.Nominal && t.Kind() != types.Nominal && f.ValueType().Equal(t):
 		if from.Nullable() != to.Nullable() {
-			//msgcheck:allow the message holds the names of a column and a table, and types, which the rule allows
-			return typeChange{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("SET DATA TYPE changes both nullability and nominal type of the column %s of the table %s from %s to %s; switch between a nominal type and its base type without changing Nullable", col.Name, full, from, to))
+			return typeChange{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("SET DATA TYPE changes both nullability and nominal type of the column %s of the table %s from %s to %s; switch between a nominal type and its base type without changing Nullable", colID, fullID, fromID, toID))
 		}
 		base, c.nominalSwitch = t, true
 	case t.Kind() == types.Nominal && f.Kind() != types.Nominal && f.Equal(t.ValueType()):
 		if from.Nullable() != to.Nullable() {
-			//msgcheck:allow the message holds the names of a column and a table, and types, which the rule allows
-			return typeChange{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("SET DATA TYPE changes both nullability and nominal type of the column %s of the table %s from %s to %s; switch between a nominal type and its base type without changing Nullable", col.Name, full, from, to))
+			return typeChange{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("SET DATA TYPE changes both nullability and nominal type of the column %s of the table %s from %s to %s; switch between a nominal type and its base type without changing Nullable", colID, fullID, fromID, toID))
 		}
 		base, c.nominalSwitch = t, true
 		c.addsTenantRule = t.NominalTarget().IsTenant && f.Kind() == types.String
 	default:
-		//msgcheck:allow the message holds the names of a column and a table, and types, which the rule allows
-		return typeChange{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("SET DATA TYPE changes the type %s of the column %s of the table %s to %s, which needs a conversion of the values; add a column AS (CAST(...)) STORED, and swap the columns after it is filled", from, col.Name, full, to))
+		return typeChange{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("SET DATA TYPE changes the type %s of the column %s of the table %s to %s, which needs a conversion of the values; add a column AS (CAST(...)) STORED, and swap the columns after it is filled", fromID, colID, fullID, toID))
 	}
 	c.to = base
 	if to.Nullable() {
@@ -126,8 +125,7 @@ func (b binder) setDataType(s *syntax.SchemaAlteration, a *alteration) error {
 	def := a.def.columns()
 	col := def.Columns[pos]
 	if col.ID == def.TenantColumn {
-		//msgcheck:allow the names of a column and a table are allowed in an error
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of the table %s is the column of its TENANT KEY, whose type cannot change", col.Name, a.full))
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of the table %s is the column of its TENANT KEY, whose type cannot change", dberr.IdentOf(col), qualifiedIdent(a.full)))
 	}
 	to, err := b.bindColumnType(s.Type)
 	if err != nil {
@@ -160,7 +158,7 @@ func (b binder) setDataType(s *syntax.SchemaAlteration, a *alteration) error {
 			return err
 		}
 	}
-	return b.checkDependents(a, col.Name)
+	return b.checkDependents(a, dberr.IdentOf(col))
 }
 
 // keepsNotNull fails with INVALID_REQUEST when col, a column of d, which
@@ -168,18 +166,17 @@ func (b binder) setDataType(s *syntax.SchemaAlteration, a *alteration) error {
 // primary key of a table, or an AUTO_INCREMENT column. The type of the
 // column of TENANT KEY never changes.
 func keepsNotNull(d schemaDef, col catalog.Column, full string) error {
-	var what string
+	var what dberr.Msg
 	t, isTable := d.table()
 	switch {
 	case isTable && slices.Contains(t.PrimaryKey.Columns, col.ID):
-		what = "a column of the primary key"
+		what = dberr.Sprintf("a column of the primary key")
 	case col.AutoIncrement:
-		what = "an AUTO_INCREMENT column"
+		what = dberr.Sprintf("an AUTO_INCREMENT column")
 	default:
 		return nil
 	}
-	//msgcheck:allow the message holds the names of a column and a table, which the rule allows; what is a constant
-	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("SET DATA TYPE makes the column %s of the table %s allow NULL, and it is %s, which does not allow NULL", col.Name, full, what))
+	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("SET DATA TYPE makes the column %s of the table %s allow NULL, and it is %s, which does not allow NULL", dberr.IdentOf(col), qualifiedIdent(full), what))
 }
 
 // checkLinkedKey fails with DEPENDENTS_EXIST when SET DATA TYPE changes the
@@ -196,11 +193,10 @@ func (b binder) checkLinkedKey(d schemaDef, col catalog.Column, to types.Type, n
 	}
 	for _, l := range d.columns().Links {
 		if slices.Contains(l.Columns, col.ID) {
-			//msgcheck:allow the message and the metadata hold the names of a column and a link, which the rule allows
-			return dberr.New(reasons.DependentsExist, fmt.Sprintf("SET DATA TYPE changes the type of the column %s, which the link %s uses; drop that link first", col.Name, l.Name),
+			linkID := dberr.IdentOf(l)
+			return dberr.NewMsg(reasons.DependentsExist, dberr.Sprintf("SET DATA TYPE changes the type of the column %s, which the link %s uses; drop that link first", dberr.IdentOf(col), linkID),
 				dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
-				//msgcheck:allow the name of an object is allowed in an error
-				dberr.Field(reasons.MetadataObjectName, full+"."+l.Name))
+				dberr.FieldIdent(reasons.MetadataObjectName, dberr.Qualified(qualifiedIdent(full), linkID)))
 		}
 	}
 	return nil
@@ -219,11 +215,11 @@ func checkLinkedTarget(d schemaDef, col catalog.Column) error {
 		return slices.Contains(key, col.ID)
 	}); i >= 0 {
 		l := t.IncomingTableLinks[i]
-		//msgcheck:allow the message and the metadata hold the names of objects, a column, and a link, and the kind of an object, which the rule allows
-		return dberr.New(reasons.DependentsExist, fmt.Sprintf("SET DATA TYPE changes the type of the key column %s, and the link %s of the %s %s points to its rows; drop that link first", col.Name, l.LinkName, l.ChildKind, l.TableName),
+		tblID := qualifiedIdent(l.TableName)
+		lnkID := nameIdent("link", l.LinkName)
+		return dberr.NewMsg(reasons.DependentsExist, dberr.Sprintf("SET DATA TYPE changes the type of the key column %s, and the link %s of the %s %s points to its rows; drop that link first", dberr.IdentOf(col), lnkID, objectKindWord(l.ChildKind), tblID),
 			dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
-			//msgcheck:allow the name of an object is allowed in an error
-			dberr.Field(reasons.MetadataObjectName, catalog.LinkName(l.TableName, l.LinkName)))
+			dberr.FieldIdent(reasons.MetadataObjectName, dberr.Qualified(tblID, lnkID)))
 	}
 	return nil
 }
@@ -237,17 +233,15 @@ func (b binder) checkNotNullTableLinks(a *alteration, colID catalog.ColumnID) er
 			continue
 		}
 		if l.TargetTable == id {
-			//msgcheck:allow the names of a link and a table are allowed in an error
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the link %s of the table %s points to its own table with no Nullable column, so no row could be inserted first; keep at least one constituent column Nullable", l.Name, full))
+			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the link %s of the table %s points to its own table with no Nullable column, so no row could be inserted first; keep at least one constituent column Nullable", dberr.IdentOf(l), qualifiedIdent(full)))
 		}
 		closes, err := b.reaches(l.TargetTable, id)
 		if err != nil {
 			return err
 		}
 		if closes {
-			targetFull := l.TargetSchema + "." + l.TargetName
-			//msgcheck:allow the names of a link and tables are allowed in an error
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the link %s of the table %s to %s closes a cycle of non-Nullable links, so no row could be inserted first; keep at least one constituent column Nullable", l.Name, full, targetFull))
+			targetFull := dberr.Qualified(nameIdent("schema", l.TargetSchema), nameIdent("table", l.TargetName))
+			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the link %s of the table %s to %s closes a cycle of non-Nullable links, so no row could be inserted first; keep at least one constituent column Nullable", dberr.IdentOf(l), qualifiedIdent(full), targetFull))
 		}
 	}
 	return nil
@@ -257,22 +251,23 @@ func (b binder) checkNotNullTableLinks(a *alteration, colID catalog.ColumnID) er
 // with the definition after the change: each DEFAULT, each generated
 // column, and each CHECK constraint. The first that does not bind fails the
 // statement, which changes the column column, with DEPENDENTS_EXIST.
-func (b binder) checkDependents(a *alteration, column string) error {
+func (b binder) checkDependents(a *alteration, column dberr.Ident) error {
 	t := a.def.columns()
+	fullID := qualifiedIdent(a.full)
 	for _, c := range t.Columns {
+		cID := dberr.IdentOf(c)
 		if c.Default != nil {
 			x, err := b.keptAgain(a.def, a.full, c, c.Default, b.columnDefault)
 			if err == nil && isNull(x.typ) && !c.Type.Nullable() {
-				//msgcheck:allow the name of a column is allowed in an error
-				err = dberr.New(reasons.InvalidRequest, fmt.Sprintf("the DEFAULT is NULL, and the column %s does not allow NULL", c.Name))
+				err = dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the DEFAULT is NULL, and the column %s does not allow NULL", cID))
 			}
 			if err != nil {
-				return dependent(err, catalog.ObjectColumn, a.full+"."+c.Name, "the DEFAULT of the column "+c.Name, column, a.full)
+				return dependent(err, objColumn, dberr.Qualified(fullID, cID), dberr.Sprintf("the DEFAULT of the column %s", cID), column, fullID)
 			}
 		}
 		if c.Generated != nil {
 			if _, err := b.keptAgain(a.def, a.full, c, c.Generated, b.generatedValue); err != nil {
-				return dependent(err, catalog.ObjectColumn, a.full+"."+c.Name, "the generated column "+c.Name, column, a.full)
+				return dependent(err, objColumn, dberr.Qualified(fullID, cID), dberr.Sprintf("the generated column %s", cID), column, fullID)
 			}
 		}
 	}
@@ -282,7 +277,8 @@ func (b binder) checkDependents(a *alteration, column string) error {
 			return err
 		}
 		if _, err := b.checkCondition(e, defRow(a.def, a.full), nil); err != nil {
-			return dependent(err, catalog.ObjectConstraint, a.full+"."+ck.Name, "the CHECK constraint "+ck.Name, column, a.full)
+			ckID := dberr.IdentOf(ck)
+			return dependent(err, objConstraint, dberr.Qualified(fullID, ckID), dberr.Sprintf("the CHECK constraint %s", ckID), column, fullID)
 		}
 	}
 	return nil
@@ -305,17 +301,14 @@ func (b binder) keptAgain(d schemaDef, full string, col catalog.Column, x *catal
 // objectType with the name name, fails with cause. An error that reports
 // no broken rule of the statement, such as a defect, is returned as it
 // is.
-func dependent(cause error, objectType, name, what, column, full string) error {
+func dependent(cause error, objectType bindObjectType, name dberr.Ident, what dberr.Msg, column, full dberr.Ident) error {
 	e, ok := errors.AsType[*dberr.Error](cause)
 	if !ok || e.Reason() == reasons.Internal {
 		return cause
 	}
-	//msgcheck:allow the message holds the names of objects and the message of the error of a bind, which the rule allows; what is built from constants and names
-	return dberr.New(reasons.DependentsExist, fmt.Sprintf("after the change of the column %s of the table %s, %s fails: %s; drop it first, and add it again after the change", column, full, what, e.Error()),
-		//msgcheck:allow the type of an object is a constant of the callers
-		dberr.Field(reasons.MetadataObjectType, objectType),
-		//msgcheck:allow the name of an object is allowed in an error
-		dberr.Field(reasons.MetadataObjectName, name))
+	return dberr.NewMsg(reasons.DependentsExist, dberr.Sprintf("after the change of the column %s of the table %s, %s fails: %s; drop it first, and add it again after the change", column, full, what, e.Msg()),
+		objectType.field(),
+		dberr.FieldIdent(reasons.MetadataObjectName, name))
 }
 
 // dropExpression binds ALTER COLUMN <column> DROP EXPRESSION: the generated
@@ -329,8 +322,7 @@ func (b binder) dropExpression(s *syntax.SchemaAlteration, a *alteration) error 
 	}
 	col := &a.def.columns().Columns[pos]
 	if col.Generated == nil {
-		//msgcheck:allow the names of a column and a table are allowed in an error
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of the table %s is not a generated column; DROP EXPRESSION turns a generated column into a column that a statement writes", col.Name, a.full))
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of the table %s is not a generated column; DROP EXPRESSION turns a generated column into a column that a statement writes", dberr.IdentOf(*col), qualifiedIdent(a.full)))
 	}
 	col.Generated = nil
 	return nil
@@ -400,7 +392,7 @@ func (b binder) alterField(s *syntax.SchemaAlteration, a *alteration, apply func
 	if err := apply(col, path, a.name.Name.Name); err != nil {
 		return err
 	}
-	return b.checkDependents(a, col.Name)
+	return b.checkDependents(a, dberr.IdentOf(*col))
 }
 
 // renameField renames the field at path of the column col to name in the

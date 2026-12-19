@@ -1,8 +1,6 @@
 package bind
 
 import (
-	"fmt"
-
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -60,8 +58,7 @@ func (b binder) compilePostfix(e *syntax.Fold, sc *scope) (*Expr, error) {
 		if len(e.Steps) > 0 && e.Steps[0].Op == syntax.OpProject {
 			for s := sc; s != nil; s = s.parent {
 				if s.matchesQualifier(ref.Parts) {
-					//msgcheck:allow the name is a table or alias in SQL and the offset is a number
-					return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("a multi-field projection .(...) cannot be applied to the table or alias %s at the offset %d; write it after a LINK path or a Struct expression", joinParts(ref.Parts), e.Steps[0].At))
+					return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a multi-field projection .(...) cannot be applied to the table or alias %s at the offset %d; write it after a LINK path or a Struct expression", joinIdents(ref.Parts), e.Steps[0].At))
 				}
 				if _, _, found, ferr := s.find(ref.Parts); ferr != nil || found {
 					break
@@ -128,36 +125,40 @@ func (b binder) compilePostfix(e *syntax.Fold, sc *scope) (*Expr, error) {
 	if len(steps) > 0 {
 		x = folded(typ, x, steps)
 	}
-	x.name = postfixDefaultName(e)
+	if id := postfixDefaultIdent(e); id != nil {
+		x.name, x.nameID = id.Name, dberr.IdentOf(id)
+	} else {
+		x.name, x.nameID = "", dberr.Ident{}
+	}
 	return x, nil
 }
 
-// postfixDefaultName returns the default output column name for a simple '.'
-// chain or a multi-field projection a.b.(...), or "" for any other postfix
-// expression.
-func postfixDefaultName(e *syntax.Fold) string {
+// postfixDefaultIdent returns the default output column identifier for a
+// simple '.' chain or a multi-field projection a.b.(...), or nil for any
+// other postfix expression.
+func postfixDefaultIdent(e *syntax.Fold) *syntax.Ident {
 	ref, ok := e.First.(*syntax.ColumnRef)
 	if !ok || len(e.Steps) == 0 {
-		return ""
+		return nil
 	}
 	last := len(e.Steps) - 1
 	for i := range last {
 		if e.Steps[i].Op != syntax.OpField {
-			return ""
+			return nil
 		}
 	}
 	switch e.Steps[last].Op {
 	case syntax.OpField:
-		return e.Steps[last].Name.Name
+		return e.Steps[last].Name
 	case syntax.OpProject:
 		if last == 0 {
-			return ref.Parts[len(ref.Parts)-1].Name
+			return ref.Parts[len(ref.Parts)-1]
 		}
-		return e.Steps[last-1].Name.Name
+		return e.Steps[last-1].Name
 	case syntax.OpAdd, syntax.OpSub, syntax.OpMul, syntax.OpDiv, syntax.OpMod,
 		syntax.OpEq, syntax.OpNe, syntax.OpLt, syntax.OpLe, syntax.OpGt, syntax.OpGe,
 		syntax.OpDistinct, syntax.OpNotDistinct, syntax.OpJSON, syntax.OpJSONText, syntax.OpIndex:
-		return ""
+		return nil
 	}
-	return ""
+	return nil
 }

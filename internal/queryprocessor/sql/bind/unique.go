@@ -1,7 +1,6 @@
 package bind
 
 import (
-	"fmt"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -30,18 +29,15 @@ func (b binder) uniqueConstraints(t *catalog.Table, s *syntax.CreateTable, full 
 			col := t.Columns[pos]
 			switch {
 			case slices.Contains(ids[:i], col.ID):
-				//msgcheck:allow the names of a column and a table are allowed in an error
-				return dberr.New(reasons.InvalidRequest, fmt.Sprintf("a unique constraint of the table %s has the column %s twice", full, col.Name))
+				return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a unique constraint of the table %s has the column %s twice", qualifiedIdent(full), dberr.IdentOf(col)))
 			case !col.Type.Keyable():
-				//msgcheck:allow the message holds the names of a column, a table, and a type, which the rule allows
-				return dberr.New(reasons.InvalidRequest, fmt.Sprintf("a unique constraint of the table %s has the column %s of the type %s; a column of a unique constraint does not have the type JSON, Array, Struct, or Map", full, col.Name, col.Type))
+				return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a unique constraint of the table %s has the column %s of the type %s; a column of a unique constraint does not have the type JSON, Array, Struct, or Map", qualifiedIdent(full), dberr.IdentOf(col), dberr.IdentOf(col.Type)))
 			}
 			ids[i] = col.ID
 			names[i] = col.Name
 		}
 		if u, found := t.UniqueOn(ids); found {
-			//msgcheck:allow the names of a table and a constraint are allowed in an error
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the table %s already has the unique constraint %s on these columns; a table has at most one unique constraint on a set of columns", full, u.Name))
+			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the table %s already has the unique constraint %s on these columns; a table has at most one unique constraint on a set of columns", qualifiedIdent(full), dberr.IdentOf(u)))
 		}
 		name, err := constraintName(tableDef{t}, c.Name, catalog.GiveConstraintName(names, "key", t.HasConstraint), full)
 		if err != nil {

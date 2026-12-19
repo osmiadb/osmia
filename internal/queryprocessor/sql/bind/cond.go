@@ -1,9 +1,9 @@
 package bind
 
 import (
-	"fmt"
 	"strings"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -30,14 +30,14 @@ import (
 // conditional returns the check of the conditional expression that SQL
 // writes as a call of the function name: COALESCE or NULLIF. It returns nil
 // for another name.
-func conditional(name string) func(b binder, e *syntax.Call, sc *scope, want expect) (*Expr, error) {
+func conditional(name string) (func(b binder, e *syntax.Call, sc *scope, want expect) (*Expr, error), dberr.Msg) {
 	switch name {
 	case "coalesce":
-		return compileCoalesce
+		return compileCoalesce, dberr.Sprintf("coalesce")
 	case "nullif":
-		return compileNullif
+		return compileNullif, dberr.Sprintf("nullif")
 	}
-	return nil
+	return nil, dberr.Msg{}
 }
 
 // compileAlike checks the expressions es in the scope sc: a group of values
@@ -89,18 +89,18 @@ func (b binder) compileAlikeWith(es []syntax.Expr, sc *scope, paramCompare bool,
 // is true, they have an order. NULL alone compares with any type. It fails
 // with TYPE_MISMATCH at the first expression that does not compare with
 // the expressions before it.
-func checkAlike(xs []*Expr, es []syntax.Expr, name string, ordered bool) error {
+func checkAlike(xs []*Expr, es []syntax.Expr, name dberr.Msg, ordered bool) error {
 	var first types.Type
 	for i, x := range xs {
 		switch {
 		case isNull(x.typ):
 		case isNull(first):
 			if ordered && !x.typ.Kind().Ordered() {
-				return mismatch(es[i].Pos(), fmt.Sprintf("%s takes values of a type with an order, and its operand has the type %s", name, x.typ))
+				return mismatch(es[i].Pos(), dberr.Sprintf("%s takes values of a type with an order, and its operand has the type %s", name, dberr.IdentOf(x.typ)))
 			}
 			first = x.typ
 		case !alike(first, x.typ):
-			return mismatch(es[i].Pos(), fmt.Sprintf("%s compares values of the types %s and %s", name, first, x.typ))
+			return mismatch(es[i].Pos(), dberr.Sprintf("%s compares values of the types %s and %s", name, dberr.IdentOf(first), dberr.IdentOf(x.typ)))
 		}
 	}
 	return nil
@@ -116,7 +116,7 @@ func orNull(typ types.Type, nullable bool, what string, at int) (types.Type, err
 	}
 	t, err := types.NullableOf(typ)
 	if err != nil {
-		return types.Type{}, mismatch(at, fmt.Sprintf("%s can return NULL, and its type %s has no NULL", what, typ))
+		return types.Type{}, mismatch(at, dberr.Sprintf("%s can return NULL, and its type %s has no NULL", dberr.Sprintf("%s", what), dberr.IdentOf(typ)))
 	}
 	return t, nil
 }
@@ -141,7 +141,7 @@ func (b binder) compileCase(e *syntax.Case, sc *scope, want expect) (*Expr, erro
 				return nil, err
 			}
 			if !isNull(x.typ) && x.typ.Kind() != types.Bool {
-				return nil, mismatch(w.Cond.Pos(), fmt.Sprintf("WHEN of CASE takes a condition of the type BOOL, and the expression has the type %s", x.typ))
+				return nil, mismatch(w.Cond.Pos(), dberr.Sprintf("WHEN of CASE takes a condition of the type BOOL, and the expression has the type %s", dberr.IdentOf(x.typ)))
 			}
 			whens[i] = x
 		}
@@ -154,7 +154,7 @@ func (b binder) compileCase(e *syntax.Case, sc *scope, want expect) (*Expr, erro
 		if err != nil {
 			return nil, err
 		}
-		if err := checkAlike(xs, es, "CASE", false); err != nil {
+		if err := checkAlike(xs, es, dberr.Sprintf("CASE"), false); err != nil {
 			return nil, err
 		}
 		operand, whens = xs[0], xs[1:]
@@ -223,7 +223,7 @@ func (b binder) compileCase(e *syntax.Case, sc *scope, want expect) (*Expr, erro
 // can be.
 func compileCoalesce(b binder, e *syntax.Call, sc *scope, want expect) (*Expr, error) {
 	if len(e.Args) == 0 {
-		return nil, countError("coalesce", 0, "1 or more", e.Pos())
+		return nil, countError(dberr.Sprintf("coalesce"), 0, dberr.Sprintf("1 or more"), e.Pos())
 	}
 	xs, err := b.compileAlikeWith(e.Args, sc, want.compare, want)
 	if err != nil {
@@ -255,7 +255,7 @@ func compileCoalesce(b binder, e *syntax.Call, sc *scope, want expect) (*Expr, e
 // when a = b is TRUE, and a otherwise. a and b compare as the operands of =.
 func compileNullif(b binder, e *syntax.Call, sc *scope, want expect) (*Expr, error) {
 	if len(e.Args) != 2 {
-		return nil, countError("nullif", len(e.Args), "2", e.Pos())
+		return nil, countError(dberr.Sprintf("nullif"), len(e.Args), dberr.Sprintf("2"), e.Pos())
 	}
 	var x, y *Expr
 	var err error
@@ -272,7 +272,7 @@ func compileNullif(b binder, e *syntax.Call, sc *scope, want expect) (*Expr, err
 			return nil, err
 		}
 	}
-	if err := checkAlike([]*Expr{x, y}, e.Args, "nullif", false); err != nil {
+	if err := checkAlike([]*Expr{x, y}, e.Args, dberr.Sprintf("nullif"), false); err != nil {
 		return nil, err
 	}
 	typ, err := orNull(x.typ, true, "nullif", e.Pos())
@@ -309,9 +309,9 @@ func (b binder) compileBetween(e *syntax.Between, sc *scope) (*Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	name := "the operator BETWEEN"
+	name := dberr.Sprintf("the operator BETWEEN")
 	if e.Not {
-		name = "the operator NOT BETWEEN"
+		name = dberr.Sprintf("the operator NOT BETWEEN")
 	}
 	if err := checkAlike(xs, es, name, true); err != nil {
 		return nil, err
@@ -367,9 +367,9 @@ func (b binder) compileIn(e *syntax.In, sc *scope) (*Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	name := "the operator IN"
+	name := dberr.Sprintf("the operator IN")
 	if e.Not {
-		name = "the operator NOT IN"
+		name = dberr.Sprintf("the operator NOT IN")
 	}
 	if err := checkAlike(xs, es, name, false); err != nil {
 		return nil, err
@@ -422,9 +422,9 @@ func (b binder) compileIn(e *syntax.In, sc *scope) (*Expr, error) {
 // or an escape that is not valid fails when the expression is evaluated,
 // with INVALID_VALUE.
 func (b binder) compileLike(e *syntax.Like, sc *scope) (*Expr, error) {
-	name := "the operator LIKE"
+	name := dberr.Sprintf("the operator LIKE")
 	if e.Not {
-		name = "the operator NOT LIKE"
+		name = dberr.Sprintf("the operator NOT LIKE")
 	}
 	es := []syntax.Expr{e.X, e.Pattern}
 	if e.Escape != nil {
@@ -438,7 +438,7 @@ func (b binder) compileLike(e *syntax.Like, sc *scope) (*Expr, error) {
 			return nil, err
 		}
 		if !isNull(x.typ) && x.typ.Kind() != types.String {
-			return nil, mismatch(s.Pos(), fmt.Sprintf("%s takes STRING, and its operand has the type %s", name, x.typ))
+			return nil, mismatch(s.Pos(), dberr.Sprintf("%s takes STRING, and its operand has the type %s", name, dberr.IdentOf(x.typ)))
 		}
 		nullable = nullable || isNullable(x.typ)
 		xs[i] = x
@@ -509,11 +509,11 @@ func (b binder) compileConcat(e *syntax.Chain, sc *scope, want expect) (*Expr, e
 			switch k := x.typ.Kind(); {
 			case isNull(x.typ):
 			case k != types.String && k != types.Bytes:
-				return nil, mismatch(t.Pos(), fmt.Sprintf("the operator || takes STRING or BYTES, and its operand %d has the type %s", i+1, x.typ))
+				return nil, mismatch(t.Pos(), dberr.Sprintf("the operator || takes STRING or BYTES, and its operand %d has the type %s", i+1, dberr.IdentOf(x.typ)))
 			case isNull(typ):
 				typ = types.Of(k)
 			case k != typ.Kind():
-				return nil, mismatch(t.Pos(), fmt.Sprintf("the operator || takes operands of one type, and its operands have the types %s and %s", typ, x.typ))
+				return nil, mismatch(t.Pos(), dberr.Sprintf("the operator || takes operands of one type, and its operands have the types %s and %s", dberr.IdentOf(typ), dberr.IdentOf(x.typ)))
 			}
 			terms[i] = x
 		}
@@ -549,7 +549,7 @@ func (b binder) compileConcat(e *syntax.Chain, sc *scope, want expect) (*Expr, e
 				}
 				size += len(parts[i])
 				if i > 0 {
-					if err := checkComputed(account.BytesMemorySize(size), "the operator || before the operand", e.Terms[i].Pos()); err != nil {
+					if err := checkComputed(account.BytesMemorySize(size), dberr.Sprintf("the operator || before the operand"), e.Terms[i].Pos()); err != nil {
 						return types.Value{}, err
 					}
 				}

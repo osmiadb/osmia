@@ -1,8 +1,6 @@
 package bind
 
 import (
-	"fmt"
-
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
@@ -21,11 +19,10 @@ const computedMax = 32 << 20
 // operator or the function, such as "the operator ||". size comes from
 // account.ValueMemorySize, or from account.BytesMemorySize for a value of STRING
 // or BYTES, which a caller can check before it builds the value.
-func checkComputed(size int, what string, at int) error {
+func checkComputed(size int, what dberr.Msg, at int) error {
 	if size <= computedMax {
 		return nil
 	}
-	//msgcheck:allow what is a constant of the callers, and the offset and the sizes are numbers
-	return dberr.New(reasons.SizeLimitExceeded, fmt.Sprintf("%s at the offset %d computes a value of %d bytes, over the limit of %d bytes of a value that an expression computes", what, at, size, computedMax),
+	return dberr.NewMsg(reasons.SizeLimitExceeded, dberr.Sprintf("%s at the offset %d computes a value of %d bytes, over the limit of %d bytes of a value that an expression computes", what, at, size, computedMax),
 		dberr.Field(reasons.MetadataLimit, "computed_value"))
 }

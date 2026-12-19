@@ -605,8 +605,6 @@ func (w *walker) typ(t *Type) {
 	if t == nil || w.stopped || !w.visit(t) {
 		return
 	}
-	w.expr(t.Precision)
-	w.expr(t.Scale)
 	w.typ(t.Elem)
 	w.typ(t.Key)
 	for _, f := range t.Fields {

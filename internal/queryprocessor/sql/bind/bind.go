@@ -703,9 +703,8 @@ func (b binder) useTable(name *syntax.ObjectName) (Table, error) {
 
 // notBuilt returns the UNIMPLEMENTED error for a request that uses a feature
 // that this server does not build. msg says what the feature is.
-func notBuilt(msg string) error {
-	//msgcheck:allow the callers pass messages built from constants and the names of the kinds of statements
-	return dberr.New(reasons.Unimplemented, msg)
+func notBuilt(msg dberr.Msg) error {
+	return dberr.NewMsg(reasons.Unimplemented, msg)
 }
 
 // notFound returns the OBJECT_NOT_FOUND error of the object of the type

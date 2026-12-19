@@ -652,7 +652,7 @@ func typeText(t *syntax.Type) string {
 		Int64:  simple,
 		Uint64: simple,
 		Decimal: func() string {
-			return "DECIMAL(" + t.Precision.Text + ", " + t.Scale.Text + ")"
+			return fmt.Sprintf("DECIMAL(%d, %d)", t.Precision, t.Scale)
 		},
 		Float64:   simple,
 		String:    simple,

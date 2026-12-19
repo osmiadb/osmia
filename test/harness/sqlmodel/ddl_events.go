@@ -433,7 +433,11 @@ func (e *EventBatch) Alter(
 				return "", "", false, err
 			}
 		}
-		a.Added = append(a.Added, catalog.Column{ID: next.MaxColumn(), Name: d.Name.Name, Type: typ})
+		colName, perr := types.ParseName("column", d.Name.Name)
+		if perr != nil {
+			return "", "", false, perr
+		}
+		a.Added = append(a.Added, catalog.NewColumn(next.MaxColumn(), colName, typ))
 		a.Origins = append(a.Origins, v)
 	}
 	a.Shape = next

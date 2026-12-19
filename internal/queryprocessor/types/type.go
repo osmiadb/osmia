@@ -2,6 +2,7 @@ package types
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -96,7 +97,7 @@ func DecimalOf(precision, scale int) (Type, error) {
 	if precision < 1 || precision > decimal.MaxDigits {
 		return Type{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("DECIMAL(p, s) has the precision p of %d; p is from 1 to %d", precision, decimal.MaxDigits))
 	}
-	if scale < 0 || scale > precision {
+	if scale < 0 || scale > decimal.MaxDigits || scale > precision {
 		return Type{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("DECIMAL(p, s) has the precision p of %d and the scale s of %d; s is from 0 to p", precision, scale))
 	}
 	return Type{kind: Decimal, precision: uint8(precision), scale: uint8(scale)}, nil
@@ -253,9 +254,18 @@ func StructOf(fields []Field) (Type, error) {
 
 // NominalOf returns a nominal scalar type for target wrapping base. base must
 // be one of the 11 built-in ordered scalar types (neither Nullable nor
-// Nominal), or the zero Type when parsed without a catalog. NominalOf panics
+// Nominal), or the zero Type when parsed without a catalog. target.Schema,
+// when non-empty, and target.Name must satisfy CheckName. NominalOf panics
 // otherwise. A Nominal type adds no composite nesting depth.
 func NominalOf(target NominalTarget, base Type) Type {
+	if target.Schema != "" {
+		if err := CheckName("schema", target.Schema); err != nil {
+			panic(fmt.Sprintf("types: invalid nominal target schema: %v", err))
+		}
+	}
+	if err := CheckName("type", target.Name); err != nil {
+		panic(fmt.Sprintf("types: invalid nominal target name: %v", err))
+	}
 	if base.kind != 0 {
 		if base.nullable || base.kind == Nominal || !base.kind.Ordered() {
 			panic(fmt.Sprintf("types: a nominal type has the base type %s, which is not an ordered built-in scalar type", base))
@@ -321,11 +331,11 @@ func (t Type) Value() Type {
 	return *t.elem
 }
 
-// Fields returns the fields of a Struct, in their order. The caller does not
-// change them. It panics when t is not a Struct.
+// Fields returns a copy of the fields of a Struct, in their order.
+// It panics when t is not a Struct.
 func (t Type) Fields() []Field {
 	t.must(Struct)
-	return t.fields
+	return slices.Clone(t.fields)
 }
 
 // NominalTarget returns the identity of a Nominal type. It panics when t is
@@ -547,6 +557,10 @@ func (t Type) String() string {
 	t.write(&b)
 	return b.String()
 }
+
+// IdentName returns the name of t in SQL, as String returns it.
+// An error or a log line names the type with it.
+func (t Type) IdentName() string { return t.String() }
 
 // write writes the name of t to b.
 func (t Type) write(b *strings.Builder) {

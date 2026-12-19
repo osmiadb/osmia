@@ -23,8 +23,7 @@ func (scalars) Now(functions.Signature) scalarKernel {
 		return c.expr(func(_ argValues, env *Env) (types.Value, error) {
 			ts, err := timeval.TimestampFromUnix(env.Now.Unix(), int32(env.Now.Nanosecond()))
 			if err != nil {
-				//msgcheck:allow the transaction time is the leader time, not a value of the data
-				return types.Value{}, dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("NOW() has no value: the transaction time %s is outside the range of TIMESTAMP, 0001-01-01T00:00:00Z to 9999-12-31T23:59:59.999999Z", env.Now.UTC().Format(time.RFC3339Nano)))
+				return types.Value{}, dberr.NewMsg(reasons.ValueOutOfRange, dberr.Sprintf("NOW() has no value: the transaction time %s is outside the range of TIMESTAMP, 0001-01-01T00:00:00Z to 9999-12-31T23:59:59.999999Z", formatTimestampMsg(env.Now)))
 			}
 			return types.TimestampValue(ts), nil
 		})
@@ -222,7 +221,7 @@ func (scalars) TimeBucket(functions.Signature) scalarKernel {
 		if hasOrigin {
 			o, ts := c.args[2].typ.NonNull(), c.args[1].typ.NonNull()
 			if o.Kind() == types.Nominal && !o.Equal(ts) {
-				return nil, mismatch(c.written[2].Pos(), fmt.Sprintf("the function time_bucket takes an origin of the type of its argument 2 or TIMESTAMP, and the origin has the type %s and the argument 2 the type %s", o, ts))
+				return nil, mismatch(c.written[2].Pos(), dberr.Sprintf("the function time_bucket takes an origin of the type of its argument 2 or TIMESTAMP, and the origin has the type %s and the argument 2 the type %s", dberr.IdentOf(o), dberr.IdentOf(ts)))
 			}
 		}
 		return c.expr(func(vs argValues, _ *Env) (types.Value, error) {
@@ -272,8 +271,26 @@ func within(err error, c *call, at int) error {
 	if !ok {
 		return err
 	}
-	//msgcheck:allow the name is the name of a function of the DB, and the offset is a number
-	return e.Within(fmt.Sprintf("the function %s at the offset %d", c.name, at))
+	return e.Within(fmt.Sprintf("the function %s at the offset %d", dberr.IdentOf(c.fn), at))
+}
+
+func formatTimestampMsg(t time.Time) dberr.Msg {
+	u := t.UTC()
+	y := u.Year()
+	year := dberr.Sprintf("%04d", y)
+	if y < 0 {
+		year = dberr.Sprintf("-%04d", -y)
+	}
+	ns := u.Nanosecond()
+	if ns == 0 {
+		return dberr.Sprintf("%s-%02d-%02dT%02d:%02d:%02dZ", year, int(u.Month()), u.Day(), u.Hour(), u.Minute(), u.Second())
+	}
+	digits := 9
+	for digits > 0 && ns%10 == 0 {
+		ns /= 10
+		digits--
+	}
+	return dberr.Sprintf("%s-%02d-%02dT%02d:%02d:%02d.%0*dZ", year, int(u.Month()), u.Day(), u.Hour(), u.Minute(), u.Second(), digits, ns)
 }
 
 func (scalars) Uuidv7(functions.Signature) scalarKernel {

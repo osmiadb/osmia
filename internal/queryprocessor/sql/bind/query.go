@@ -26,8 +26,9 @@ type Query struct {
 	// Grouping is what GROUP BY and HAVING add.
 	Grouping
 	// Columns are the columns of the result, and Items the expression of
-	// each column.
+	// each column. colIDs holds each column's dberr.Ident parallel to Columns.
 	Columns []Column
+	colIDs  []dberr.Ident
 	Items   []*Expr
 	// Distinct is true when the query gives each row of its result once:
 	// SELECT DISTINCT.
@@ -65,7 +66,7 @@ type selectPart struct {
 // with DISTINCT and UNION. The planner then evaluates the items before it
 // sorts.
 func (sel *selectPart) orderByResult() {
-	sel.sc = sel.sc.resultScope(sel.query.Columns)
+	sel.sc = sel.sc.resultScope(sel.query.Columns, sel.query.colIDs)
 	sel.aliases = nil
 	sel.query.OrderByResult = true
 }
@@ -148,13 +149,11 @@ func checkCorrelated(sq *BoundSubquery) error {
 				}
 				pos, _ := t.Def.ColumnIndex(t.Def.TenantColumn)
 				if !pinsTenantColumn(part.Where, offset+pos, t.Def.TenantType) {
-					//msgcheck:allow the message holds the names of a table, of its column, and of its tenant type, which the rule allows
-					return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the correlated subquery of the CROSS TENANT query reads the TENANT KEY table %s.%s at offset %d, and the outermost AND of its WHERE has no term %s = <expression> whose expression reads no item of its FROM and has the tenant type %s; such a subquery would read every tenant for each row of the query", t.Schema, t.Object, item.At, t.Def.Columns[pos].Name, tenantTypeName(t.Def)))
+					return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the correlated subquery of the CROSS TENANT query reads the TENANT KEY table %s.%s at offset %d, and the outermost AND of its WHERE has no term %s = <expression> whose expression reads no item of its FROM and has the tenant type %s; such a subquery would read every tenant for each row of the query", nameIdent("schema", t.Schema), nameIdent("table", t.Object), item.At, dberr.IdentOf(t.Def.Columns[pos]), tenantTypeIdent(t.Def)))
 				}
 			case *WithRef:
 				if t := readsEveryTenant(src.Query); t != nil {
-					//msgcheck:allow the message holds the name of a table, which the rule allows
-					return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the correlated subquery of the CROSS TENANT query reads at offset %d a query of WITH that reads every tenant of the TENANT KEY table %s.%s, and runs it again for each row of the query; write the query of WITH inside the subquery, and pin the tenant column of the table in its WHERE", item.At, t.Schema, t.Object))
+					return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the correlated subquery of the CROSS TENANT query reads at offset %d a query of WITH that reads every tenant of the TENANT KEY table %s.%s, and runs it again for each row of the query; write the query of WITH inside the subquery, and pin the tenant column of the table in its WHERE", item.At, nameIdent("schema", t.Schema), nameIdent("table", t.Object)))
 				}
 			}
 			offset += len(item.Columns)
@@ -272,8 +271,7 @@ func (s SwitchSelector) Branch(env *Env) (int, error) {
 		return 0, err
 	}
 	if v.IsNull() {
-		//msgcheck:allow the name of a parameter follows the rule of the names of objects, which an error can hold
-		return 0, dberr.New(reasons.InvalidValue, "the parameter $"+s.Name+" of ORDER BY SWITCH is NULL; send the label of one of its WHEN branches")
+		return 0, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the parameter $%s of ORDER BY SWITCH is NULL; send the label of one of its WHEN branches", nameIdent("parameter", s.Name)))
 	}
 	label := v.AsString()
 	for i, br := range s.Labels {
@@ -281,8 +279,7 @@ func (s SwitchSelector) Branch(env *Env) (int, error) {
 			return i, nil
 		}
 	}
-	//msgcheck:allow the name of a parameter follows the rule of the names of objects, which an error can hold
-	return 0, dberr.New(reasons.InvalidValue, "the value of the parameter $"+s.Name+" of ORDER BY SWITCH is not the label of any of its WHEN branches; send one of the labels")
+	return 0, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the value of the parameter $%s of ORDER BY SWITCH is not the label of any of its WHEN branches; send one of the labels", nameIdent("parameter", s.Name)))
 }
 
 // OrderSwitch is ORDER BY SWITCH $<param> [DEFAULT '<label>'] WHEN
@@ -543,8 +540,7 @@ func CheckPageShape(q *syntax.Query) error {
 			return nil
 		}
 		if !tableFuncPaginatable(fn) {
-			//msgcheck:allow fn.Name() is a constant function name from the definition file
-			return dberr.New(reasons.InvalidRequest, "a paginated SELECT cannot have "+fn.Name()+" in FROM")
+			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a paginated SELECT cannot have %s in FROM", dberr.IdentOf(fn)))
 		}
 		return nil
 	case *syntax.TableName:
@@ -637,7 +633,7 @@ func (b binder) bindSelectPart(s *syntax.Select, sc *scope) (selectPart, error) 
 		return selectPart{}, err
 	}
 	sel := selectPart{query: out, sc: sc}
-	if out.Columns, out.Items, sel.aliases, err = b.selectItems(s.Items, sc); err != nil {
+	if out.Columns, out.colIDs, out.Items, sel.aliases, err = b.selectItems(s.Items, sc); err != nil {
 		return selectPart{}, err
 	}
 	if err := b.bindDistinct(s, &sel); err != nil {

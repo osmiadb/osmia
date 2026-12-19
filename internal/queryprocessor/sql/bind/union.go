@@ -182,7 +182,7 @@ func (b binder) unionColumn(s *syntax.Select, part selectPart, j int, t types.Ty
 	if expr != nil {
 		at = expr.Pos()
 	}
-	return mismatch(at, fmt.Sprintf("UNION joins the column %d of the type %s to a column of the type %s; write CAST to give the columns one type", j+1, got, t))
+	return mismatch(at, dberr.Sprintf("UNION joins the column %d of the type %s to a column of the type %s; write CAST to give the columns one type", j+1, dberr.IdentOf(got), dberr.IdentOf(t)))
 }
 
 // isLiteral reports whether e is a literal or a zero-argument generator
@@ -220,7 +220,7 @@ func (b binder) resolveDeferred(q *Query, dp deferredParam, colType types.Type) 
 		case kerr != nil:
 			return kerr
 		case !ok:
-			return mismatch(dp.param.Pos(), "the parameter $"+dp.param.Name+" has no type from its static context; write CAST($"+dp.param.Name+" AS <type>)")
+			return mismatch(dp.param.Pos(), dberr.Sprintf("the parameter $%s has no type from its static context; write CAST($%s AS <type>)", dberr.IdentOf(dp.param), dberr.IdentOf(dp.param)))
 		}
 		x, err = b.bindParam(dp.param, spec)
 	}

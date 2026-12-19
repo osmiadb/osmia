@@ -6,6 +6,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -110,12 +111,11 @@ func (b binder) tableFunction(f *syntax.TableFunc, sc *scope) (Source, error) {
 		return nil, at(dberr.New(reasons.InvalidRequest, "a statement of a transaction that writes cannot read unsettled_events(), whose rows change with each delivery; read them with Query, or in a read-only transaction"), f.Pos())
 	}
 	if name == "completed_events" {
-		return nil, notBuilt("this server does not build completed_events")
+		return nil, notBuilt(dberr.Sprintf("this server does not build completed_events"))
 	}
 	fn, ok := functions.Lookup(name)
 	if !ok || fn.Kind() != functions.KindTable {
-		//msgcheck:allow the name of a function is a name in the text of the statement, which the rule allows
-		return nil, at(dberr.New(reasons.SqlSyntax, fmt.Sprintf("the DB has no function %s in FROM", name)), f.Pos())
+		return nil, at(dberr.NewMsg(reasons.SqlSyntax, dberr.Sprintf("the DB has no function %s in FROM", dberr.IdentOf(f.Name))), f.Pos())
 	}
 	e := &syntax.Call{Name: f.Name, Args: f.Args}
 	form, err := callForm(fn, e)
@@ -156,13 +156,15 @@ func (b binder) bindUnnest(fnName string, f *syntax.TableFunc, sc *scope) (Sourc
 // FROM <item>, unnest(<expr>) [AS <name>].
 func (b binder) bindUnnestNoCols(fnName string, f *syntax.TableFunc, arg syntax.Expr, sc *scope) (Source, error) {
 	colName := fnName
+	colID := dberr.IdentOf(functions.Unnest)
 	if f.Alias != nil {
 		colName = f.Alias.Name
+		colID = dberr.IdentOf(f.Alias)
 	}
 	var x *Expr
 	var err error
 	if len(sc.relations) == 0 {
-		colTypes, inferred, ierr := b.inferUnnestInsertTypes(f, sc, colName, []string{colName})
+		colTypes, inferred, ierr := b.inferUnnestInsertTypes(f, sc, colName, []string{colName}, []dberr.Ident{colID})
 		if ierr != nil {
 			return nil, ierr
 		}
@@ -170,7 +172,7 @@ func (b binder) bindUnnestNoCols(fnName string, f *syntax.TableFunc, arg syntax.
 			t0 := colTypes[0]
 			if types.CheckElement(t0) != nil {
 				if rank(arg) == paramOnly {
-					return nil, mismatch(arg.Pos(), fmt.Sprintf("unnest cannot expand a flat Array of %s; an Array does not hold Nullable, Array, or JSON elements", t0))
+					return nil, mismatch(arg.Pos(), dberr.Sprintf("unnest cannot expand a flat Array of %s; an Array does not hold Nullable, Array, or JSON elements", dberr.IdentOf(t0)))
 				}
 			} else {
 				arrType, aerr := types.ArrayOf(t0)
@@ -194,8 +196,9 @@ func (b binder) bindUnnestNoCols(fnName string, f *syntax.TableFunc, arg syntax.
 		return nil, err
 	}
 	r := &relation{
-		name:       colName,
+		name:       opt.Some(colID),
 		columns:    []Column{{Name: colName, Type: x.typ.Elem()}},
+		colIDs:     []dberr.Ident{colID},
 		qualifiers: []qualifier{{name: colName}},
 	}
 	if err := sc.add(r, f.Pos()); err != nil {
@@ -210,17 +213,18 @@ func (b binder) bindUnnestWithCols(f *syntax.TableFunc, arg syntax.Expr, sc *sco
 		return nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("unnest has %d columns, more than the limit of %d fields", len(f.Columns), types.MaxFields))
 	}
 	colNames := make([]string, len(f.Columns))
+	colIDs := make([]dberr.Ident, len(f.Columns))
 	seen := make(map[string]bool, len(f.Columns))
 	for i, c := range f.Columns {
 		if err := types.CheckName("field", c.Name.Name); err != nil {
 			return nil, err
 		}
 		if seen[c.Name.Name] {
-			//msgcheck:allow c.Name.Name is a column name in the statement
-			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("unnest has two columns with the name %s", c.Name.Name))
+			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("unnest has two columns with the name %s", dberr.IdentOf(c.Name)))
 		}
 		seen[c.Name.Name] = true
 		colNames[i] = c.Name.Name
+		colIDs[i] = dberr.IdentOf(c.Name)
 	}
 
 	var colTypes []types.Type
@@ -236,7 +240,7 @@ func (b binder) bindUnnestWithCols(f *syntax.TableFunc, arg syntax.Expr, sc *sco
 		}
 		hasTypes = true
 	} else {
-		inferred, ok, err := b.inferUnnestInsertTypes(f, sc, f.Alias.Name, colNames)
+		inferred, ok, err := b.inferUnnestInsertTypes(f, sc, f.Alias.Name, colNames, colIDs)
 		if err != nil {
 			return nil, err
 		}
@@ -250,9 +254,9 @@ func (b binder) bindUnnestWithCols(f *syntax.TableFunc, arg syntax.Expr, sc *sco
 	var unpack bool
 	var err error
 	if hasTypes {
-		x, unpack, err = b.compileUnnestTyped(f, arg, sc, colNames, colTypes)
+		x, unpack, err = b.compileUnnestTyped(f, arg, sc, colNames, colIDs, colTypes)
 	} else {
-		x, colTypes, unpack, err = b.compileUnnestUntyped(f, arg, sc, colNames)
+		x, colTypes, unpack, err = b.compileUnnestUntyped(f, arg, sc, colNames, colIDs)
 	}
 	if err != nil {
 		return nil, err
@@ -263,8 +267,9 @@ func (b binder) bindUnnestWithCols(f *syntax.TableFunc, arg syntax.Expr, sc *sco
 		cols[i] = Column{Name: name, Type: colTypes[i]}
 	}
 	r := &relation{
-		name:       f.Alias.Name,
+		name:       opt.Some(dberr.IdentOf(f.Alias)),
 		columns:    cols,
+		colIDs:     colIDs,
 		qualifiers: []qualifier{{name: f.Alias.Name}},
 	}
 	if err := sc.add(r, f.Pos()); err != nil {
@@ -275,7 +280,7 @@ func (b binder) bindUnnestWithCols(f *syntax.TableFunc, arg syntax.Expr, sc *sco
 
 // compileUnnestTyped compiles arg when column types colTypes are known (either
 // written explicitly or reverse-inferred from top-level INSERT ... SELECT).
-func (b binder) compileUnnestTyped(f *syntax.TableFunc, arg syntax.Expr, sc *scope, colNames []string, colTypes []types.Type) (*Expr, bool, error) {
+func (b binder) compileUnnestTyped(f *syntax.TableFunc, arg syntax.Expr, sc *scope, colNames []string, colIDs []dberr.Ident, colTypes []types.Type) (*Expr, bool, error) {
 	if len(colNames) >= 2 {
 		fields := make([]types.Field, len(colNames))
 		for i, name := range colNames {
@@ -297,7 +302,7 @@ func (b binder) compileUnnestTyped(f *syntax.TableFunc, arg syntax.Expr, sc *sco
 			return nil, false, err
 		}
 		if !arrType.Accepts(x.typ) {
-			return nil, false, mismatch(arg.Pos(), fmt.Sprintf("unnest expects %s, and the argument has the type %s", arrType, x.typ))
+			return nil, false, mismatch(arg.Pos(), dberr.Sprintf("unnest expects %s, and the argument has the type %s", dberr.IdentOf(arrType), dberr.IdentOf(x.typ)))
 		}
 		return x, true, nil
 	}
@@ -320,7 +325,7 @@ func (b binder) compileUnnestTyped(f *syntax.TableFunc, arg syntax.Expr, sc *sco
 		if elem.Kind() == types.Struct && len(elem.Fields()) == 1 && elem.Fields()[0].Name == c0 && elem.Fields()[0].Type.Equal(t0) {
 			return x, true, nil
 		}
-		return nil, false, mismatch(arg.Pos(), fmt.Sprintf("unnest expects Array(%s) or Array(Struct(%s %s)), and the argument has the type %s", t0, c0, t0, x.typ))
+		return nil, false, mismatch(arg.Pos(), dberr.Sprintf("unnest expects Array(%s) or Array(Struct(%s %s)), and the argument has the type %s", dberr.IdentOf(t0), colIDs[0], dberr.IdentOf(t0), dberr.IdentOf(x.typ)))
 	}
 
 	if arrLit, ok := arg.(*syntax.ArrayLit); ok && len(arrLit.Elems) > 0 && isNamedSingleStructLit(arrLit, c0) {
@@ -340,7 +345,7 @@ func (b binder) compileUnnestTyped(f *syntax.TableFunc, arg syntax.Expr, sc *sco
 			return nil, false, err
 		}
 		if !arrType.Accepts(x.typ) {
-			return nil, false, mismatch(arg.Pos(), fmt.Sprintf("unnest expects %s, and the argument has the type %s", arrType, x.typ))
+			return nil, false, mismatch(arg.Pos(), dberr.Sprintf("unnest expects %s, and the argument has the type %s", dberr.IdentOf(arrType), dberr.IdentOf(x.typ)))
 		}
 		return x, true, nil
 	}
@@ -350,7 +355,7 @@ func (b binder) compileUnnestTyped(f *syntax.TableFunc, arg syntax.Expr, sc *sco
 		if f.Columns[0].Type != nil {
 			pos = f.Columns[0].Type.Pos()
 		}
-		return nil, false, mismatch(pos, fmt.Sprintf("unnest of one column expands a flat Array(%s), and an Array does not hold Nullable, Array, or JSON elements", t0))
+		return nil, false, mismatch(pos, dberr.Sprintf("unnest of one column expands a flat Array(%s), and an Array does not hold Nullable, Array, or JSON elements", dberr.IdentOf(t0)))
 	}
 	arrType, err := types.ArrayOf(t0)
 	if err != nil {
@@ -364,7 +369,7 @@ func (b binder) compileUnnestTyped(f *syntax.TableFunc, arg syntax.Expr, sc *sco
 		return nil, false, err
 	}
 	if !arrType.Accepts(x.typ) {
-		return nil, false, mismatch(arg.Pos(), fmt.Sprintf("unnest expects %s, and the argument has the type %s", arrType, x.typ))
+		return nil, false, mismatch(arg.Pos(), dberr.Sprintf("unnest expects %s, and the argument has the type %s", dberr.IdentOf(arrType), dberr.IdentOf(x.typ)))
 	}
 	return x, false, nil
 }
@@ -372,7 +377,7 @@ func (b binder) compileUnnestTyped(f *syntax.TableFunc, arg syntax.Expr, sc *sco
 // compileUnnestUntyped compiles arg when column types were omitted and not
 // reverse-inferred from a top-level INSERT ... SELECT. The argument itself
 // must have a fixed complete static Array type.
-func (b binder) compileUnnestUntyped(f *syntax.TableFunc, arg syntax.Expr, sc *scope, colNames []string) (*Expr, []types.Type, bool, error) {
+func (b binder) compileUnnestUntyped(f *syntax.TableFunc, arg syntax.Expr, sc *scope, colNames []string, colIDs []dberr.Ident) (*Expr, []types.Type, bool, error) {
 	x, err := b.compile(arg, sc)
 	if err != nil {
 		return nil, nil, false, err
@@ -383,12 +388,12 @@ func (b binder) compileUnnestUntyped(f *syntax.TableFunc, arg syntax.Expr, sc *s
 	elem := x.typ.Elem()
 	if len(colNames) >= 2 {
 		if elem.Kind() != types.Struct || len(elem.Fields()) != len(colNames) {
-			return nil, nil, false, mismatch(arg.Pos(), fmt.Sprintf("unnest declares %d columns, and the argument has elements of the type %s; provide Array(Struct(...)) with matching fields", len(colNames), elem))
+			return nil, nil, false, mismatch(arg.Pos(), dberr.Sprintf("unnest declares %d columns, and the argument has elements of the type %s; provide Array(Struct(...)) with matching fields", len(colNames), dberr.IdentOf(elem)))
 		}
 		colTypes := make([]types.Type, len(colNames))
 		for i, field := range elem.Fields() {
 			if field.Name != colNames[i] {
-				return nil, nil, false, mismatch(f.Columns[i].Name.Pos(), fmt.Sprintf("unnest column %d is named %s, and field %d of %s is named %s", i+1, colNames[i], i+1, elem, field.Name))
+				return nil, nil, false, mismatch(f.Columns[i].Name.Pos(), dberr.Sprintf("unnest column %d is named %s, and field %d of %s is named %s", i+1, colIDs[i], i+1, dberr.IdentOf(elem), nameIdent("field", field.Name)))
 			}
 			colTypes[i] = field.Type
 		}
@@ -416,7 +421,7 @@ func isNamedSingleStructLit(arrLit *syntax.ArrayLit, colName string) bool {
 // FROM unnest(...) AS <alias>(<colNames...>) when it is the FROM item of a
 // top-level INSERT INTO <table> (<targets...>) SELECT ... and every column in
 // colNames is wired directly into a target column.
-func (b binder) inferUnnestInsertTypes(f *syntax.TableFunc, sc *scope, alias string, colNames []string) ([]types.Type, bool, error) {
+func (b binder) inferUnnestInsertTypes(f *syntax.TableFunc, sc *scope, alias string, colNames []string, colIDs []dberr.Ident) ([]types.Type, bool, error) {
 	if sc.level == nil || sc.level != b.insertLevel || len(sc.level.targets) == 0 {
 		return nil, false, nil
 	}
@@ -440,7 +445,7 @@ func (b binder) inferUnnestInsertTypes(f *syntax.TableFunc, sc *scope, alias str
 	record := func(ci int, t types.Type, pos int) error {
 		if has[ci] {
 			if !inferred[ci].Equal(t) {
-				return mismatch(pos, fmt.Sprintf("unnest column %s is wired to INSERT target columns of conflicting types %s and %s", colNames[ci], inferred[ci], t))
+				return mismatch(pos, dberr.Sprintf("unnest column %s is wired to INSERT target columns of conflicting types %s and %s", colIDs[ci], dberr.IdentOf(inferred[ci]), dberr.IdentOf(t)))
 			}
 			return nil
 		}
@@ -512,13 +517,13 @@ func (b binder) compileUnnestArray(arg syntax.Expr, sc *scope, arrType types.Typ
 func checkUnnestArray(arg syntax.Expr, typ types.Type) error {
 	switch {
 	case isNull(typ):
-		return mismatch(arg.Pos(), "unnest takes an Array, and the argument has the type NULL")
+		return mismatch(arg.Pos(), dberr.Sprintf("unnest takes an Array, and the argument has the type NULL"))
 	case typ.Nullable() && typ.Kind() == types.Array:
-		return mismatch(arg.Pos(), fmt.Sprintf("the function unnest takes an Array that is not Nullable, and the argument has the type %s; write COALESCE(<array>, ARRAY[]) to expand NULL to no rows", typ))
+		return mismatch(arg.Pos(), dberr.Sprintf("the function unnest takes an Array that is not Nullable, and the argument has the type %s; write COALESCE(<array>, ARRAY[]) to expand NULL to no rows", dberr.IdentOf(typ)))
 	case typ.Kind() != types.Array:
-		return mismatch(arg.Pos(), fmt.Sprintf("the function unnest takes Array as its argument 1, and the argument has the type %s", typ))
+		return mismatch(arg.Pos(), dberr.Sprintf("the function unnest takes Array as its argument 1, and the argument has the type %s", dberr.IdentOf(typ)))
 	case !typ.Complete():
-		return mismatch(arg.Pos(), "the Array of unnest does not give the type of its elements; write CAST(<array> AS Array(<type>))")
+		return mismatch(arg.Pos(), dberr.Sprintf("the Array of unnest does not give the type of its elements; write CAST(<array> AS Array(<type>))"))
 	}
 	return nil
 }
@@ -545,7 +550,7 @@ func (tableFunctions) ScheduledEvents(functions.Signature) tableKernel {
 		if err := sc.add(r, f.Pos()); err != nil {
 			return nil, err
 		}
-		return &ScheduledEvents{Stream: s, As: r.name}, nil
+		return &ScheduledEvents{Stream: s, As: r.nameText()}, nil
 	}
 }
 
@@ -556,13 +561,12 @@ func objectArg(c *call, what string) (*syntax.ObjectName, error) {
 	arg := c.written[0]
 	ref, ok := arg.(*syntax.ColumnRef)
 	if !ok || len(ref.Parts) > 2 {
-		return nil, mismatch(arg.Pos(), "the function "+c.name+" takes the name of "+what+" as its argument 1, not an expression")
+		return nil, mismatch(arg.Pos(), dberr.Sprintf("the function %s takes the name of %s as its argument 1, not an expression", dberr.IdentOf(c.fn), dberr.Sprintf("%s", what)))
 	}
-	name := &syntax.ObjectName{Name: ref.Parts[len(ref.Parts)-1]}
 	if len(ref.Parts) == 2 {
-		name.Schema = ref.Parts[0]
+		return syntax.QualifiedObjectName(ref.Parts[0], ref.Parts[1]), nil
 	}
-	return name, nil
+	return syntax.UnqualifiedObjectName(ref.Parts[len(ref.Parts)-1]), nil
 }
 
 // DeadLetters is the kernel of dead_letters(<consumer|queue>). The argument
@@ -585,7 +589,7 @@ func (tableFunctions) DeadLetters(functions.Signature) tableKernel {
 		if err := sc.add(r, f.Pos()); err != nil {
 			return nil, err
 		}
-		src.As = r.name
+		src.As = r.nameText()
 		return src, nil
 	}
 }
@@ -702,7 +706,7 @@ func (tableFunctions) UnsettledEvents(functions.Signature) tableKernel {
 		if err := sc.add(r, f.Pos()); err != nil {
 			return nil, err
 		}
-		src.As = r.name
+		src.As = r.nameText()
 		return src, nil
 	}
 }

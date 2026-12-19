@@ -3,6 +3,7 @@ package bind
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -208,6 +209,38 @@ func TestAQueryOfWithIsVolatileOnlyWhereAnItemNamesIt(t *testing.T) {
 		sel := selectIn(t, q.sql, c)
 		if got := sel.Subqueries[0].Meta.Volatile; got != q.volatile {
 			t.Errorf("%s: the subquery is Volatile %t, want %t", q.sql, got, q.volatile)
+		}
+	}
+}
+
+func TestUppercaseCTEColumnInGroupByAndAliasErrors(t *testing.T) {
+	c := twoTables(t)
+
+	// Uppercase quoted output column in a CTE referenced outside GROUP BY
+	// returns INVALID_REQUEST without panicking.
+	_, err := bindInBound(t, `WITH w AS (SELECT id AS "Foo", id AS b FROM t) SELECT "Foo" FROM w GROUP BY b`, c, c)
+	if reasonOf(err) != reasons.InvalidRequest || err == nil || !strings.Contains(err.Error(), "w.Foo") {
+		t.Errorf("uppercase CTE column in GROUP BY = %v, want INVALID_REQUEST mentioning w.Foo", err)
+	}
+
+	// Aliased CTE reports the alias (not the CTE definition name) in
+	// missingColumn, duplicate FROM, ambiguous column, and GROUP BY errors.
+	for _, tc := range []struct {
+		sql  string
+		want reasons.Error
+		has  string
+	}{
+		{`WITH w AS (SELECT id AS a FROM t) SELECT x.missing FROM w AS x`, reasons.ObjectNotFound, "x.missing"},
+		{`WITH w AS (SELECT id AS a FROM t) SELECT 1 FROM w AS x, unnest(ARRAY[1]) AS x`, reasons.InvalidRequest, "the name x"},
+		{`WITH w AS (SELECT id AS a FROM t) SELECT a FROM w AS x, unnest(ARRAY[1]) AS a`, reasons.InvalidRequest, "column of x"},
+		{`WITH w AS (SELECT id AS "Foo", id AS b FROM t) SELECT "Foo" FROM w AS x GROUP BY b`, reasons.InvalidRequest, "x.Foo"},
+	} {
+		_, err := bindInBound(t, tc.sql, c, c)
+		if reasonOf(err) != tc.want || err == nil || !strings.Contains(err.Error(), tc.has) {
+			t.Errorf("%s: got %v, want %v containing %q", tc.sql, err, tc.want, tc.has)
+		}
+		if err != nil && strings.Contains(err.Error(), "of w") {
+			t.Errorf("%s: error %q leaked CTE definition name w instead of alias x", tc.sql, err.Error())
 		}
 	}
 }

@@ -1,8 +1,6 @@
 package bind
 
 import (
-	"fmt"
-
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -82,8 +80,7 @@ type percentileSketch struct {
 
 func (s *percentileSketch) add(v types.Value, _ *Env) error {
 	if !s.h.Add(s.toFloat(v)) {
-		//msgcheck:allow the name is the name of a function of the DB, and the offset is a number
-		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the argument of the function %s at the offset %d is NaN or an infinity, which has no quantile", s.call.name, s.call.at))
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the argument of the function %s at the offset %d is NaN or an infinity, which has no quantile", dberr.IdentOf(s.call.fn), s.call.at))
 	}
 	return nil
 }

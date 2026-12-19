@@ -1,8 +1,6 @@
 package bind
 
 import (
-	"fmt"
-
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -25,27 +23,24 @@ import (
 // on the rows. across reports whether t is a target of a CROSS TENANT
 // query, which the caller records with readsAcross.
 func (b binder) checkTableAccess(t *catalog.Table, full string) (across bool, err error) {
+	fullID := qualifiedIdent(full)
 	if b.scope.HasTenant {
 		switch {
 		case t.HasTenant() && t.TenantTypeID() != b.scope.TenantTypeID:
-			//msgcheck:allow the message holds the names of a table and of its tenant type, which the rule allows
-			return false, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the TENANT KEY table %s has the tenant type %s, and the tenant of the request has another tenant type; a request with a tenant accesses only the TENANT KEY tables of its tenant type", full, tenantTypeName(t)))
+			return false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the TENANT KEY table %s has the tenant type %s, and the tenant of the request has another tenant type; a request with a tenant accesses only the TENANT KEY tables of its tenant type", fullID, tenantTypeIdent(t)))
 		case !t.HasTenant() && !t.Shared:
-			//msgcheck:allow full is the qualified name of the table
-			return false, dberr.New(reasons.InvalidRequest, fmt.Sprintf("a request with a tenant ID cannot access the non-tenant table %s; send it without a tenant ID", full))
+			return false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a request with a tenant ID cannot access the non-tenant table %s; send it without a tenant ID", fullID))
 		}
 		return false, nil
 	}
 	if b.cross {
 		if !t.HasTenant() && !t.Shared {
-			//msgcheck:allow full is the qualified name of the table
-			return false, dberr.New(reasons.InvalidRequest, fmt.Sprintf("a CROSS TENANT query cannot read the GLOBAL table %s; read it with a query without CROSS TENANT", full))
+			return false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a CROSS TENANT query cannot read the GLOBAL table %s; read it with a query without CROSS TENANT", fullID))
 		}
 		return t.HasTenant(), nil
 	}
 	if t.HasTenant() {
-		//msgcheck:allow full is the qualified name of the table
-		return false, dberr.New(reasons.InvalidRequest, fmt.Sprintf("a request without a tenant cannot access the TENANT KEY table %s; specify the tenant on the request, or read the rows of every tenant with CROSS TENANT on Query", full))
+		return false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a request without a tenant cannot access the TENANT KEY table %s; specify the tenant on the request, or read the rows of every tenant with CROSS TENANT on Query", fullID))
 	}
 	return false, nil
 }
@@ -58,12 +53,12 @@ func (b binder) readsAcross(across bool) {
 	}
 }
 
-// tenantTypeName returns the name of the tenant type of t, which has a
+// tenantTypeIdent returns the name of the tenant type of t, which has a
 // tenant column, with its namespace.
-func tenantTypeName(t *catalog.Table) string {
+func tenantTypeIdent(t *catalog.Table) dberr.Ident {
 	pos, _ := t.ColumnIndex(t.TenantColumn)
 	target := t.Columns[pos].Type.NominalTarget()
-	return target.Schema + "." + target.Name
+	return dberr.Qualified(nameIdent("schema", target.Schema), nameIdent("type", target.Name))
 }
 
 // checkTableWriteTarget rejects writes and TRUNCATE TABLE against a SHARED
@@ -78,9 +73,8 @@ func (b binder) checkTableWriteTarget(name *syntax.ObjectName) error {
 		return err
 	}
 	if t.Shared {
-		full := schema + "." + name.Name.Name
-		//msgcheck:allow full is the qualified name of the table
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("a request with a tenant ID cannot write to the SHARED table %s; send it without a tenant ID", full))
+		fullID := dberr.Qualified(nameIdent("schema", schema), dberr.IdentOf(name.Name))
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a request with a tenant ID cannot write to the SHARED table %s; send it without a tenant ID", fullID))
 	}
 	return nil
 }

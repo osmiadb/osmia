@@ -337,3 +337,63 @@ func TestTheTypeOfAnArrayOfAQuery(t *testing.T) {
 		}
 	}
 }
+
+func TestErrorMessageParity(t *testing.T) {
+	var n int
+	cat := oneTable{t: items(t), reads: &n}
+
+	// DECIMAL precision/scale messages include actual values and limit.
+	_, err := createType(t, "DECIMAL(39, 0)")
+	if err == nil || !strings.Contains(err.Error(), "39") || !strings.Contains(err.Error(), "38") {
+		t.Errorf("DECIMAL(39, 0) = %v, want actual precision 39 and limit 38", err)
+	}
+	_, err = createType(t, "DECIMAL(5, 6)")
+	if err == nil || !strings.Contains(err.Error(), "5") || !strings.Contains(err.Error(), "6") {
+		t.Errorf("DECIMAL(5, 6) = %v, want actual precision 5 and scale 6", err)
+	}
+
+	// CREATE [TENANT] TYPE preserves DECIMAL(p, s) and reserved-word quoting.
+	_, err = bindIn(t, "CREATE TENANT TYPE my_t AS DECIMAL(12, 2)", cat, cat)
+	if err == nil || !strings.Contains(err.Error(), "DECIMAL(12, 2)") {
+		t.Errorf("CREATE TENANT TYPE DECIMAL(12, 2) = %v, want DECIMAL(12, 2)", err)
+	}
+	_, err = bindIn(t, `CREATE TYPE my_t AS Struct("order" INT64)`, cat, cat)
+	if err == nil || !strings.Contains(err.Error(), `Struct("order" INT64)`) {
+		t.Errorf("CREATE TYPE Struct reserved = %v, want Struct(\"order\" INT64)", err)
+	}
+
+	// Function argument mismatch keeps Array casing; COALESCE/NULLIF stay lowercase.
+	_, err = bindIn(t, "SELECT has(1, 2)", cat, cat)
+	if err == nil || !strings.Contains(err.Error(), "Array") {
+		t.Errorf("has(1, 2) = %v, want Array casing", err)
+	}
+	_, err = bindIn(t, "SELECT COALESCE(DISTINCT 1)", cat, cat)
+	if err == nil || !strings.Contains(err.Error(), "coalesce") {
+		t.Errorf("COALESCE(DISTINCT 1) = %v, want lowercase coalesce", err)
+	}
+	_, err = bindIn(t, "SELECT NULLIF(DISTINCT 1, 2)", cat, cat)
+	if err == nil || !strings.Contains(err.Error(), "nullif") {
+		t.Errorf("NULLIF(DISTINCT 1, 2) = %v, want lowercase nullif", err)
+	}
+
+	// Non-ordered comparison mismatch reports the SQL type kind.
+	_, err = bindIn(t, "SELECT CAST('{}' AS JSON) < CAST('{}' AS JSON)", cat, cat)
+	if err == nil || !strings.Contains(err.Error(), "type JSON") {
+		t.Errorf("JSON < JSON = %v, want type JSON", err)
+	}
+	_, err = bindIn(t, "SELECT ARRAY[1] < ARRAY[2]", cat, cat)
+	if err == nil || !strings.Contains(err.Error(), "type Array") || strings.Contains(err.Error(), "Array(INT64)") {
+		t.Errorf("Array < Array = %v, want type Array", err)
+	}
+
+	// tenantTypeIdent keeps unquoted schema.name even for a reserved type name.
+	tbl := catalog.NewTable(99)
+	tid, err := tbl.AddColumn("tn", types.NominalOf(types.NominalTarget{ID: 55, Schema: catalog.PublicName, Name: "order", IsTenant: true}, types.Of(types.String)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl.TenantColumn = tid
+	if got := tenantTypeIdent(tbl).String(); got != "public.order" {
+		t.Errorf("tenantTypeIdent = %q, want %q", got, "public.order")
+	}
+}

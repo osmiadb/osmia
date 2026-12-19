@@ -242,11 +242,11 @@ func parseTargetName(name string) (*syntax.ObjectName, error) {
 func (r *dlqRun) where(cutoff bool) string {
 	var terms []syntax.Expr
 	if cutoff {
-		terms = append(terms, &syntax.Binary{
-			Op: syntax.OpLe,
-			L:  &syntax.ColumnRef{Parts: []*syntax.Ident{{Name: "_dead_lettered_at"}}},
-			R:  &syntax.Param{Name: "cutoff"},
-		})
+		e, err := syntax.ParseExpression("_dead_lettered_at <= $cutoff")
+		if err != nil {
+			panic(err)
+		}
+		terms = append(terms, e)
 	}
 	terms = append(terms, r.conds...)
 	switch len(terms) {
@@ -355,7 +355,11 @@ func (r *dlqRun) tenantKey(ctx context.Context, req *osmiav1.QueryRequest, what 
 		}
 		k, err := stringsOf(values[1:], 2, "the server returned a row of a scope TENANT without the tenant type and the TENANT KEY column")
 		if err == nil {
-			key = opt.Some(dlqTenantKey{typ: k[0], column: &syntax.Ident{Name: k[1], Quoted: true}})
+			obj, serr := syntax.ParseObjectName(`"` + strings.ReplaceAll(k[1], `"`, `""`) + `"`)
+			if serr != nil {
+				return bad
+			}
+			key = opt.Some(dlqTenantKey{typ: k[0], column: obj.Name})
 		}
 		return err
 	})

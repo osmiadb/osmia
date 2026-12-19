@@ -51,6 +51,9 @@ func TestSprintfFormatsTheArguments(t *testing.T) {
 	if v := m.LogValue(); v.Kind() != slog.KindString || v.String() != m.String() {
 		t.Errorf("LogValue gives %v, want the string %q", v, m.String())
 	}
+	if e := NewMsg(reasons.InvalidRequest, m); e.Msg().String() != m.String() {
+		t.Errorf("Error.Msg gives %q, want %q", e.Msg().String(), m.String())
+	}
 }
 
 func TestTypedFieldsGiveTheValueOfTheMetadata(t *testing.T) {

@@ -57,7 +57,7 @@ func (scalars) Upper(functions.Signature) scalarKernel { return caseMapping(unic
 // its STRING argument with to.
 func caseMapping(to func(rune) rune) scalarKernel {
 	return func(c *call) (*Expr, error) {
-		what, pos := "the function "+c.name, c.at
+		what, pos := dberr.Sprintf("the function %s", dberr.IdentOf(c.fn)), c.at
 		return stringCall(c, func(vs argValues) (types.Value, error) {
 			s, err := mapCase(vs[0].AsString(), to, what, pos)
 			if err != nil {
@@ -76,7 +76,7 @@ func caseGrowth(n int) int { return n + n/2 }
 // mapCase maps each character of s with to. The result can be longer than
 // s, so mapCase checks its size before it builds it, as the value that what
 // at the offset pos computes.
-func mapCase(s string, to func(rune) rune, what string, pos int) (string, error) {
+func mapCase(s string, to func(rune) rune, what dberr.Msg, pos int) (string, error) {
 	if account.BytesMemorySize(caseGrowth(len(s))) > computedMax {
 		n := 0
 		for _, r := range s {

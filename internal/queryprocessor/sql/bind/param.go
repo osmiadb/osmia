@@ -110,7 +110,7 @@ func (b binder) compileParam(e *syntax.Param, want expect) (*Expr, error) {
 	}
 	t := want.t.NonNull()
 	if !t.Complete() {
-		return nil, mismatch(e.Pos(), "the parameter $"+e.Name+" has no type from its static context; write CAST($"+e.Name+" AS <type>)")
+		return nil, mismatch(e.Pos(), dberr.Sprintf("the parameter $%s has no type from its static context; write CAST($%s AS <type>)", dberr.IdentOf(e), dberr.IdentOf(e)))
 	}
 	if t.Kind() == types.Timestamp {
 		t = types.Of(types.Timestamp)
@@ -298,11 +298,11 @@ func unifySpecs(name string, a, b ParamSpec) (ParamSpec, error) {
 	case b.baseArg && overBase(at, bt):
 		out.baseArg = false
 	default:
-		return ParamSpec{}, mismatch(b.Pos, fmt.Sprintf("the parameter $%s has the type %s here, and the type %s at an earlier place; one parameter has one type", name, b.Type, a.Type))
+		return ParamSpec{}, mismatch(b.Pos, dberr.Sprintf("the parameter $%s has the type %s here, and the type %s at an earlier place; one parameter has one type", nameIdent("parameter", name), dberr.IdentOf(b.Type), dberr.IdentOf(a.Type)))
 	}
 	switch {
 	case a.Exact && b.Exact && a.Type.Nullable() != b.Type.Nullable():
-		return ParamSpec{}, mismatch(b.Pos, fmt.Sprintf("the parameter $%s has the type %s here, and the type %s at an earlier place; one parameter has one type", name, b.Type, a.Type))
+		return ParamSpec{}, mismatch(b.Pos, dberr.Sprintf("the parameter $%s has the type %s here, and the type %s at an earlier place; one parameter has one type", nameIdent("parameter", name), dberr.IdentOf(b.Type), dberr.IdentOf(a.Type)))
 	case b.Exact:
 		out.Type, out.Exact = withNull(out.Type, b.Type.Nullable()), true
 	case a.Exact:
@@ -403,8 +403,7 @@ func MaskOf(items []OptionalItem, t ParamTable, omitted func(id int) bool) (Opti
 		}
 		switch {
 		case sent >= 0 && left >= 0:
-			//msgcheck:allow the names of parameters follow the rule of the names of objects, which an error can hold; the offset is a number
-			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the request sends the parameter %s and omits the parameter %s, which both control the OPTIONAL item at offset %d; send all of them or none", t[sent].Name, t[left].Name, it.Pos))
+			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the request sends the parameter %s and omits the parameter %s, which both control the OPTIONAL item at offset %d; send all of them or none", nameIdent("parameter", t[sent].Name), nameIdent("parameter", t[left].Name), it.Pos))
 		case left >= 0:
 			for len(m) <= i/64 {
 				m = append(m, 0)

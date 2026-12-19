@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -35,7 +34,7 @@ func (b binder) bindInsert(s *syntax.Insert) (Statement, error) {
 		if hasStandaloneUnnest(s.Query) {
 			return nil, dberr.New(reasons.InvalidRequest, "START JOB INSERT ... SELECT cannot read a standalone unnest in FROM; read a table in FROM, optionally with a second unnest after a comma")
 		}
-		return nil, notBuilt("this server does not run the job of START JOB INSERT")
+		return nil, notBuilt(dberr.Sprintf("this server does not run the job of START JOB INSERT"))
 	}
 	if t.Checks, err = b.rowChecks(t.row()); err != nil {
 		return nil, err
@@ -141,8 +140,7 @@ func insertColumns(names []*syntax.Ident, w writeRow) ([]int, error) {
 			return nil, writesGenerated(w.full(), n.Name)
 		}
 		if slices.Contains(targets[:i], pos) {
-			//msgcheck:allow the name of a column is allowed in an error
-			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the statement names the column %s twice", n.Name))
+			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the statement names the column %s twice", dberr.IdentOf(n)))
 		}
 		targets[i] = pos
 	}
@@ -225,19 +223,16 @@ func (b binder) assignments(set []*syntax.Assignment, t Table, sc *scope) ([]int
 			return nil, nil, nil, notFound(catalog.ObjectColumn, t.Schema+"."+t.Object+"."+a.Column.Name)
 		}
 		if slices.Contains(targets[:i], pos) {
-			//msgcheck:allow the name of a column is allowed in an error
-			return nil, nil, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the statement sets the column %s twice", a.Column.Name))
+			return nil, nil, nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the statement sets the column %s twice", dberr.IdentOf(a.Column)))
 		}
 		if t.Def.Columns[pos].Generated != nil {
 			return nil, nil, nil, writesGenerated(t.Name, a.Column.Name)
 		}
 		if t.Def.Columns[pos].ID == t.Def.TenantColumn {
-			//msgcheck:allow the names of a column and a table are allowed in an error
-			return nil, nil, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the statement sets the column %s, which is the column of TENANT KEY of the table %s; the tenant of a row does not change", a.Column.Name, t.Name))
+			return nil, nil, nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the statement sets the column %s, which is the column of TENANT KEY of the table %s; the tenant of a row does not change", dberr.IdentOf(a.Column), qualifiedIdent(t.Name)))
 		}
 		if slices.Contains(t.Def.PrimaryKey.Columns, t.Def.Columns[pos].ID) {
-			//msgcheck:allow the names of a column and a table are allowed in an error
-			return nil, nil, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the statement sets the column %s, which is a column of the primary key of the table %s; the primary key of a row does not change, so delete the row and insert a new one", a.Column.Name, t.Name))
+			return nil, nil, nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the statement sets the column %s, which is a column of the primary key of the table %s; the primary key of a row does not change, so delete the row and insert a new one", dberr.IdentOf(a.Column), qualifiedIdent(t.Name)))
 		}
 		targets[i] = pos
 		check := func(b binder) (err error) {
@@ -374,8 +369,7 @@ func AtRow(err error, row int) error {
 	if !ok || !slices.Contains(RowReasons, e.Reason()) {
 		return err
 	}
-	//msgcheck:allow the value is the decimal digits of the position of the row in the statement
-	return e.With(dberr.Field(reasons.MetadataRowIndex, strconv.Itoa(row)))
+	return e.With(dberr.FieldInt(reasons.MetadataRowIndex, int64(row)))
 }
 
 // rowIndexed marks the parameter of the standalone FROM unnest(<parameter>)

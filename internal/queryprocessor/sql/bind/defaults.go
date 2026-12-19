@@ -28,15 +28,15 @@ import (
 type exprRule struct {
 	// what names the expression in an error, such as "the DEFAULT of the
 	// column status".
-	what string
+	what dberr.Msg
 	// def is the definition of the expression. The expression reads a row
 	// of the table or an event of the Stream or the Queue, in the scope that
 	// rowScope gives.
 	def schemaDef
 	// refuse returns why the expression does not read the column c, such as
-	// "a DEFAULT reads no column", or "" when it reads c. A nil refuse
-	// refuses no column.
-	refuse func(c catalog.Column) string
+	// "a DEFAULT reads no column", and true when it refuses c, or false when
+	// it reads c. A nil refuse refuses no column.
+	refuse func(c catalog.Column) (dberr.Msg, bool)
 	// deterministic is true when the expression calls only the functions
 	// whose values depend on their arguments alone. Else it can also call
 	// the functions whose values depend on the transaction or change at
@@ -86,9 +86,8 @@ func (r *exprRule) column(x *Expr, at int) error {
 		return dberr.Internal(fmt.Errorf("bind: exprRule.column called on expression without a local slot"))
 	}
 	c := r.def.columns().Columns[slot]
-	if why := r.refuse(c); why != "" {
-		//msgcheck:allow the message holds the names of columns, an offset, and a constant rule, which the rule allows
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("%s reads the column %s at the offset %d; %s", r.what, c.Name, at, why))
+	if why, refused := r.refuse(c); refused {
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s reads the column %s at the offset %d; %s", r.what, dberr.IdentOf(c), at, why))
 	}
 	return nil
 }
@@ -100,8 +99,7 @@ func (r *exprRule) param(at int) error {
 	if r == nil {
 		return nil
 	}
-	//msgcheck:allow the message holds the name of a column and an offset, which the rule allows
-	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("%s has a parameter at the offset %d; the table keeps the expression, which has no parameter", r.what, at))
+	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s has a parameter at the offset %d; the table keeps the expression, which has no parameter", r.what, at))
 }
 
 // subquery fails with INVALID_REQUEST for a subquery of the expression of r
@@ -110,8 +108,7 @@ func (r *exprRule) subquery(at int) error {
 	if r == nil {
 		return nil
 	}
-	//msgcheck:allow the message holds the name of a column and an offset, which the rule allows
-	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("%s has a subquery at the offset %d; the table keeps the expression, which runs no subquery", r.what, at))
+	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s has a subquery at the offset %d; the table keeps the expression, which runs no subquery", r.what, at))
 }
 
 // path fails with INVALID_REQUEST for a step of a path of the expression of
@@ -120,8 +117,7 @@ func (r *exprRule) path(at int) error {
 	if r == nil {
 		return nil
 	}
-	//msgcheck:allow the message holds the name of a column and an offset, which the rule allows
-	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("%s follows a link at the offset %d; the table keeps the expression, which reads no row but the row that a statement writes", r.what, at))
+	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s follows a link at the offset %d; the table keeps the expression, which reads no row but the row that a statement writes", r.what, at))
 }
 
 // call fails with INVALID_REQUEST when the expression of r does not call the
@@ -132,21 +128,20 @@ func (r *exprRule) call(f functions.Function, at int) error {
 	if r == nil {
 		return nil
 	}
-	var why string
+	var why dberr.Msg
 	switch d := f.Dependence(); {
 	case d == functions.DependenceArguments:
 		return nil
 	case d == functions.DependenceData:
-		why = "depends on the data; the table keeps the expression, which reads no data but the row that a statement writes"
+		why = dberr.Sprintf("depends on the data; the table keeps the expression, which reads no data but the row that a statement writes")
 	case !r.deterministic:
 		return nil
 	case d == functions.DependenceCall:
-		why = "changes at each call; the expression calls only functions whose values depend on their arguments alone"
+		why = dberr.Sprintf("changes at each call; the expression calls only functions whose values depend on their arguments alone")
 	default:
-		why = "depends on the transaction; the expression calls only functions whose values depend on their arguments alone"
+		why = dberr.Sprintf("depends on the transaction; the expression calls only functions whose values depend on their arguments alone")
 	}
-	//msgcheck:allow the message holds the names of a column and a function, an offset, and a constant rule, which the rule allows
-	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("%s calls the function %s at the offset %d, whose value %s", r.what, f.Name(), at, why))
+	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s calls the function %s at the offset %d, whose value %s", r.what, dberr.IdentOf(f), at, why))
 }
 
 // defaultRule returns the rule of the DEFAULT of the column col of d: it
@@ -154,9 +149,9 @@ func (r *exprRule) call(f functions.Function, at int) error {
 // transaction or change at each call, such as now() and uuidv7().
 func defaultRule(d schemaDef, col catalog.Column) *exprRule {
 	return &exprRule{
-		what:   "the DEFAULT of the column " + col.Name,
+		what:   dberr.Sprintf("the DEFAULT of the column %s", dberr.IdentOf(col)),
 		def:    d,
-		refuse: func(catalog.Column) string { return "a DEFAULT reads no column" },
+		refuse: func(catalog.Column) (dberr.Msg, bool) { return dberr.Sprintf("a DEFAULT reads no column"), true },
 	}
 }
 
@@ -167,13 +162,13 @@ func defaultRule(d schemaDef, col catalog.Column) *exprRule {
 // row.
 func generatedRule(d schemaDef, col catalog.Column) *exprRule {
 	return &exprRule{
-		what: "the generated column " + col.Name,
+		what: dberr.Sprintf("the generated column %s", dberr.IdentOf(col)),
 		def:  d,
-		refuse: func(c catalog.Column) string {
+		refuse: func(c catalog.Column) (dberr.Msg, bool) {
 			if c.Generated != nil {
-				return "a generated column reads no generated column"
+				return dberr.Sprintf("a generated column reads no generated column"), true
 			}
-			return ""
+			return dberr.Msg{}, false
 		},
 		deterministic: true,
 	}
@@ -232,11 +227,9 @@ func generatedKey(d schemaDef, col catalog.Column, full string) error {
 	t, isTable := d.table()
 	switch {
 	case isTable && slices.Contains(t.PrimaryKey.Columns, col.ID):
-		//msgcheck:allow the names of a column and a table are allowed in an error
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the primary key of the table %s has the generated column %s; a column of a primary key is not a generated column", full, col.Name))
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the primary key of the table %s has the generated column %s; a column of a primary key is not a generated column", qualifiedIdent(full), dberr.IdentOf(col)))
 	case col.ID == d.columns().TenantColumn:
-		//msgcheck:allow the names of a column and a table are allowed in an error
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of TENANT KEY of the table %s is a generated column; the column of TENANT KEY is not a generated column", col.Name, full))
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of TENANT KEY of the table %s is a generated column; the column of TENANT KEY is not a generated column", dberr.IdentOf(col), qualifiedIdent(full)))
 	}
 	return nil
 }
@@ -251,8 +244,7 @@ func (b binder) checkedDefault(d schemaDef, full string, col catalog.Column, e s
 		return nil, err
 	}
 	if isNull(x.typ) && !col.Type.Nullable() {
-		//msgcheck:allow the names of a column and a table are allowed in an error
-		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the DEFAULT of the column %s of the table %s is NULL, and the column does not allow NULL", col.Name, full))
+		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the DEFAULT of the column %s of the table %s is NULL, and the column does not allow NULL", dberr.IdentOf(col), qualifiedIdent(full)))
 	}
 	return x, nil
 }
@@ -334,6 +326,5 @@ func (b binder) keptExpr(w writeRow, col catalog.Column, x *catalog.Expression, 
 // writesGenerated returns the INVALID_REQUEST error of a statement that
 // writes the generated column column of the table table.
 func writesGenerated(full, column string) error {
-	//msgcheck:allow the names of a column and a table are allowed in an error
-	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the statement writes the generated column %s of the table %s; the DB computes the value of a generated column from the other columns of the row", column, full))
+	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the statement writes the generated column %s of the table %s; the DB computes the value of a generated column from the other columns of the row", nameIdent("column", column), qualifiedIdent(full)))
 }

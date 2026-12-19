@@ -26,14 +26,14 @@ import (
 // json_query of the key k, or ->>'k', which is json_value of the key k.
 // The key is the key itself, and not a path.
 func jsonRule(op syntax.BinaryOp) (postfixRule, error) {
-	name, read := "->", queryResult
+	name, read := dberr.Sprintf("->"), queryResult
 	if op == syntax.OpJSONText {
-		name, read = "->>", valueResult
+		name, read = dberr.Sprintf("->>"), valueResult
 	}
 	typ := read(jsonvalue.Doc{}, false).typ
 	return func(_ binder, t types.Type, s syntax.Step, _ *scope) (foldStep, types.Type, error) {
 		if !isNull(t) && t.Kind() != types.JSON {
-			return foldStep{}, types.Type{}, mismatch(s.At, fmt.Sprintf("the operator %s takes a JSON, and its operand has the type %s", name, t))
+			return foldStep{}, types.Type{}, mismatch(s.At, dberr.Sprintf("the operator %s takes a JSON, and its operand has the type %s", name, dberr.IdentOf(t)))
 		}
 		// The parser takes only a string literal after the operator.
 		path := jsonvalue.Path{{Key: s.Y.(*syntax.Literal).Text}}
@@ -233,7 +233,7 @@ func (scalars) JsonSet(functions.Signature) scalarKernel {
 			if perr != nil {
 				return types.Value{}, perr.DBError(fmt.Sprintf("the function json_set at the offset %d cannot set the value: the path", at))
 			}
-			if err := checkComputed(account.BytesMemorySize(len(out.Text())), "the function json_set", at); err != nil {
+			if err := checkComputed(account.BytesMemorySize(len(out.Text())), dberr.Sprintf("the function json_set"), at); err != nil {
 				return types.Value{}, err
 			}
 			return types.JSONValue(out), nil
@@ -267,7 +267,7 @@ func (scalars) JsonRemove(functions.Signature) scalarKernel {
 // returns, and checks its size after each part. It counts its work in the
 // account of env: the bytes of each part, and of the text that it checks.
 type builder struct {
-	name string
+	name dberr.Msg
 	at   int
 	buf  []byte
 	env  *Env
@@ -278,7 +278,7 @@ type builder struct {
 func (bd *builder) value(v types.Value, t types.Type) error {
 	n := len(bd.buf)
 	bd.buf = cast.AppendJSON(bd.buf, v, t)
-	if err := checkComputed(account.BytesMemorySize(len(bd.buf)), "the function "+bd.name, bd.at); err != nil {
+	if err := checkComputed(account.BytesMemorySize(len(bd.buf)), dberr.Sprintf("the function %s", bd.name), bd.at); err != nil {
 		return err
 	}
 	return bd.env.Step(len(bd.buf) - n)
@@ -303,7 +303,7 @@ func (scalars) JsonArray(functions.Signature) scalarKernel {
 	return func(c *call) (*Expr, error) {
 		xs, at := c.args, c.at
 		return newExpr(c.typ, func(row []types.Value, env *Env) (types.Value, error) {
-			bd := builder{name: "json_array", at: at, buf: []byte{'['}, env: env}
+			bd := builder{name: dberr.Sprintf("json_array"), at: at, buf: []byte{'['}, env: env}
 			for i, x := range xs {
 				v, err := x.eval(row, env)
 				if err != nil {
@@ -330,8 +330,9 @@ func (scalars) JsonObject(functions.Signature) scalarKernel {
 	return func(c *call) (*Expr, error) {
 		xs, pos := c.args, c.at
 		return newExpr(c.typ, func(row []types.Value, env *Env) (types.Value, error) {
-			bd := builder{name: "json_object", at: pos, buf: []byte{'{'}, env: env}
-			keys := make(map[string]int, len(xs)/2)
+			bd := builder{name: dberr.Sprintf("json_object"), at: pos, buf: []byte{'{'}, env: env}
+			keys := make(map[string]struct{}, len(xs)/2)
+			seen := make([]string, 0, len(xs)/2)
 			for i := 0; i < len(xs); i += 2 {
 				k, err := xs[i].eval(row, env)
 				if err != nil {
@@ -340,11 +341,19 @@ func (scalars) JsonObject(functions.Signature) scalarKernel {
 				if k.IsNull() {
 					return types.Value{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("the key of the argument %d of the function json_object at the offset %d is NULL; a key of an object is a string", i+1, pos))
 				}
-				if first, dup := keys[k.AsString()]; dup {
-					//msgcheck:allow first is the argument position of the earlier duplicate key, not a data value
-					return types.Value{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("the keys of the arguments %d and %d of the function json_object at the offset %d are the same; an object has each key once", first, i+1, pos))
+				ks := k.AsString()
+				if _, dup := keys[ks]; dup {
+					first := 0
+					for j, prev := range seen {
+						if prev == ks {
+							first = 2*j + 1
+							break
+						}
+					}
+					return types.Value{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the keys of the arguments %d and %d of the function json_object at the offset %d are the same; an object has each key once", first, i+1, pos))
 				}
-				keys[k.AsString()] = i + 1
+				keys[ks] = struct{}{}
+				seen = append(seen, ks)
 				v, err := xs[i+1].eval(row, env)
 				if err != nil {
 					return types.Value{}, err

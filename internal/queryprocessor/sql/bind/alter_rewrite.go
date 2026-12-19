@@ -116,7 +116,7 @@ func (b binder) keptNames(d schemaDef, full string, f func(k keptText, names []n
 		}
 		names = nil
 		cb := newBinder(bindConfig{catalog: b.catalog, scope: b.scope}, 0)
-		cb.rule = &exprRule{what: "the condition of a CHECK constraint", def: d, deterministic: true, names: record}
+		cb.rule = &exprRule{what: dberr.Sprintf("the condition of a CHECK constraint"), def: d, deterministic: true, names: record}
 		if _, err := cb.condition(e, checkScope(d, full, nil), "CHECK"); err != nil {
 			return err
 		}

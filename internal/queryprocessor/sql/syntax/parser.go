@@ -30,6 +30,14 @@
 // nil nodes and typed-nil node pointers, and panics on an unexpected concrete
 // Statement, Expr, or TableRef type. SameExpr ignores byte offsets (At),
 // nesting depths (Depth), and parameter occurrence indices (Param.Index).
+//
+// # Names for errors and logs
+//
+// Ident, ObjectName, and Param implement dberr.Named. Their Name fields hold
+// only text parsed from a name position of a SQL statement (never a literal
+// data value), and no code parses SQL built from a data value. Tools in
+// tools/msgcheck forbid constructing these types or writing their Name fields
+// outside package syntax.
 package syntax
 
 import (

@@ -1,7 +1,6 @@
 package bind
 
 import (
-	"fmt"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -29,16 +28,13 @@ func (binder) indexes(t *catalog.Table, s *syntax.CreateTable, full string) erro
 			indexable = col.Type.Elem().Kind().Ordered()
 		}
 		if !indexable {
-			//msgcheck:allow the message holds the names of a column, a table, and a type, which the rule allows
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the index on the column %s of the table %s has the type %s; an index does not take JSON, Struct, or Map, or an Array of them", col.Name, full, col.Type))
+			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the index on the column %s of the table %s has the type %s; an index does not take JSON, Struct, or Map, or an Array of them", dberr.IdentOf(col), qualifiedIdent(full), dberr.IdentOf(col.Type)))
 		}
 		if slices.ContainsFunc(t.Indexes, func(e catalog.Index) bool { return e.Column == col.ID }) {
-			//msgcheck:allow the names of a column and a table are allowed in an error
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the table %s already declares INDEX (%s)", full, col.Name))
+			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the table %s already declares INDEX (%s)", qualifiedIdent(full), dberr.IdentOf(col)))
 		}
 		if len(t.PrimaryKey.Columns) == 1 && t.PrimaryKey.Columns[0] == col.ID {
-			//msgcheck:allow the names of a column and a table are allowed in an error
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of the table %s is the sole column of the primary key and needs no INDEX", col.Name, full))
+			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of the table %s is the sole column of the primary key and needs no INDEX", dberr.IdentOf(col), qualifiedIdent(full)))
 		}
 		if _, err := t.AddIndex(col.ID); err != nil {
 			return err

@@ -55,7 +55,7 @@ func index(b binder, t types.Type, s syntax.Step, sc *scope) (foldStep, types.Ty
 		types.String, types.Bytes, types.UUID, types.Timestamp, types.Date,
 		types.Interval, types.JSON, types.Struct, types.Nominal:
 	}
-	return foldStep{}, types.Type{}, mismatch(s.At, fmt.Sprintf("the operator [] takes an Array or a Map, and its operand has the type %s", t))
+	return foldStep{}, types.Type{}, mismatch(s.At, dberr.Sprintf("the operator [] takes an Array or a Map, and its operand has the type %s", dberr.IdentOf(t)))
 }
 
 // element checks the subscript [i] of an Array of the type t. i is an
@@ -67,7 +67,7 @@ func (b binder) element(t types.Type, s syntax.Step, sc *scope) (foldStep, types
 		return foldStep{}, types.Type{}, err
 	}
 	if !isNull(i.typ) && i.typ.Kind() != types.Int64 {
-		return foldStep{}, types.Type{}, mismatch(s.Y.Pos(), fmt.Sprintf("the subscript of an Array has the type %s, and this subscript has the type %s", types.Int64, i.typ))
+		return foldStep{}, types.Type{}, mismatch(s.Y.Pos(), dberr.Sprintf("the subscript of an Array has the type %s, and this subscript has the type %s", dberr.IdentOf(types.Of(types.Int64)), dberr.IdentOf(i.typ)))
 	}
 	typ := t.Elem()
 	if t.Nullable() || i.typ.Nullable() || isNull(i.typ) {
@@ -96,7 +96,7 @@ func (b binder) entry(t types.Type, s syntax.Step, sc *scope) (foldStep, types.T
 		return foldStep{}, types.Type{}, err
 	}
 	if !isNull(k.typ) && !alike(t.Key(), k.typ) {
-		return foldStep{}, types.Type{}, mismatch(s.Y.Pos(), fmt.Sprintf("the key has the type %s, and the Map has keys of the type %s", k.typ, t.Key()))
+		return foldStep{}, types.Type{}, mismatch(s.Y.Pos(), dberr.Sprintf("the key has the type %s, and the Map has keys of the type %s", dberr.IdentOf(k.typ), dberr.IdentOf(t.Key())))
 	}
 	typ := orNone(t.Value())
 	return foldStep{y: k, apply: func(v, w types.Value, _ *Env) (types.Value, error) {
@@ -151,7 +151,7 @@ func field(t types.Type, name *syntax.Ident) (func(types.Value) types.Value, typ
 	case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
 		types.String, types.Bytes, types.UUID, types.Timestamp, types.Date,
 		types.Interval, types.JSON, types.Array, types.Map, types.Nominal:
-		return nil, types.Type{}, mismatch(name.At, fmt.Sprintf("the operator . takes a Struct, and its operand has the type %s", t))
+		return nil, types.Type{}, mismatch(name.At, dberr.Sprintf("the operator . takes a Struct, and its operand has the type %s", dberr.IdentOf(t)))
 	}
 	for i, f := range t.Fields() {
 		if f.Name != name.Name {
@@ -168,7 +168,7 @@ func field(t types.Type, name *syntax.Ident) (func(types.Value) types.Value, typ
 			return v.Fields()[i]
 		}, typ, nil
 	}
-	return nil, types.Type{}, mismatch(name.At, fmt.Sprintf("the type %s has no field %s", t, name.Name))
+	return nil, types.Type{}, mismatch(name.At, dberr.Sprintf("the type %s has no field %s", dberr.IdentOf(t), dberr.IdentOf(name)))
 }
 
 // LengthArray is the kernel of length(arr): the number of the elements of
@@ -216,7 +216,7 @@ func (scalars) MapKeys(functions.Signature) scalarKernel {
 				keys[i], _ = m.Entry(i)
 			}
 			out := types.ArrayValue(keys)
-			if err := checkComputed(account.ValueMemorySize(out), "the function map_keys", c.at); err != nil {
+			if err := checkComputed(account.ValueMemorySize(out), dberr.Sprintf("the function map_keys"), c.at); err != nil {
 				return types.Value{}, err
 			}
 			return out, nil

@@ -1,6 +1,8 @@
 package bind
 
 import (
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
@@ -75,15 +77,19 @@ func scopeOf(d schemaDef) catalog.TableScope {
 func defRelation(d schemaDef, schema, object string, reads *ColumnSet, everyTenant bool) *relation {
 	cs := d.columns()
 	r := &relation{
-		name:    object,
 		columns: make([]Column, len(cs.Columns)),
+		colIDs:  make([]dberr.Ident, len(cs.Columns)),
 		reads:   reads,
 		schema:  schema,
 		object:  object,
 	}
+	if object != "" {
+		r.name = opt.Some(nameIdent("table", object))
+	}
 	d.own(r, schema+"."+object)
 	for i, c := range cs.Columns {
 		r.columns[i] = Column{Name: c.Name, Type: c.Type}
+		r.colIDs[i] = dberr.IdentOf(c)
 	}
 	if len(cs.Links) > 0 {
 		r.links = make(map[string]*catalog.Link, len(cs.Links))

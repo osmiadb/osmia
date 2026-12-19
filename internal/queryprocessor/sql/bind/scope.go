@@ -1,8 +1,6 @@
 package bind
 
 import (
-	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -25,14 +23,17 @@ import (
 // relation.
 type relation struct {
 	// name is the name of the relation in an error: the name that AS gives,
-	// or else the name of the table without its namespace.
-	name string
+	// or else the name of the object without its namespace. Absent means
+	// "the result" (in resultScope) or an unnamed definition relation.
+	name opt.Val[dberr.Ident]
 	// qualifiers are the names that refer to the relation in front of the
 	// name of a column or link: the name that AS gives, or else the name of
 	// the table, and the name with the namespace.
 	qualifiers []qualifier
-	// columns are the columns of the relation, in their order.
+	// columns are the columns of the relation, in their order. colIDs holds
+	// each column's dberr.Ident parallel to columns.
 	columns []Column
+	colIDs  []dberr.Ident
 	// reads holds the columns of the table or of the events of the
 	// relation that the statement reads, or is nil for another relation.
 	reads *ColumnSet
@@ -93,15 +94,23 @@ type memberRef struct {
 // expr returns the expression that reads the column c from the row of the
 // query level that is level levels out. 0 is the level of the expression.
 // The read belongs to item, or to no OPTIONAL item when item is absent.
+func (r *relation) colIdent(pos int) dberr.Ident {
+	if pos < len(r.colIDs) {
+		return r.colIDs[pos]
+	}
+	return dberr.Ident{}
+}
+
 func (c columnRef) expr(level int, item opt.Val[OptionalID]) *Expr {
 	col := c.rel.columns[c.pos]
+	colID := c.rel.colIdent(c.pos)
 	if pos := c.pos - c.rel.eventBase; pos >= 0 {
 		c.rel.reads.add(pos, item)
 	}
 	if level > 0 {
-		return outerColumn(level, c.rel.offset+c.pos, col.Name, col.Type)
+		return outerColumn(level, c.rel.offset+c.pos, col.Name, colID, col.Type)
 	}
-	return column(c.rel.offset+c.pos, c.rel.item, col.Name, col.Type)
+	return column(c.rel.offset+c.pos, c.rel.item, col.Name, colID, col.Type)
 }
 
 // level is what the scopes of one query level share. A query with several
@@ -194,12 +203,12 @@ func (s *scope) sibling() *scope {
 }
 
 // resultScope returns a scope of the query level of s whose one relation
-// holds the columns cols of the rows of a result, in their order: the
-// expressions of the scope read a row of the result. A column with no name
-// has no name to read it by.
-func (s *scope) resultScope(cols []Column) *scope {
+// holds the columns cols of the rows of a result, in their order, with the
+// error identifiers colIDs: the expressions of the scope read a row of the
+// result. A column with no name has no name to read it by.
+func (s *scope) resultScope(cols []Column, colIDs []dberr.Ident) *scope {
 	out := s.sibling()
-	out.put(&relation{name: "the result", columns: cols})
+	out.put(&relation{columns: cols, colIDs: colIDs})
 	return out
 }
 
@@ -207,11 +216,27 @@ func (s *scope) resultScope(cols []Column) *scope {
 // statement after the relations of s, as put does. A name alone that refers
 // to r, and to a relation of s too, fails with INVALID_REQUEST: the name in
 // front of a column would name both.
+func (r *relation) nameText() string {
+	id, _ := r.name.Get()
+	return id.String()
+}
+
+func (r *relation) nameIdent() dberr.Ident {
+	id, _ := r.name.Get()
+	return id
+}
+
+func (r *relation) nameMsg() dberr.Msg {
+	if id, ok := r.name.Get(); ok {
+		return dberr.Sprintf("%s", id)
+	}
+	return dberr.Sprintf("the result")
+}
+
 func (s *scope) add(r *relation, at int) error {
 	for _, q := range r.qualifiers {
 		if q.schema == "" && s.qualified[q] != nil {
-			//msgcheck:allow the name is a name in the text of the statement, which the rule allows, and the offset is a number
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the name %s at the offset %d names two items of FROM; give one of them another name with AS", q.name, at))
+			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the name %s at the offset %d names two items of FROM; give one of them another name with AS", r.nameMsg(), at))
 		}
 	}
 	s.put(r)
@@ -270,9 +295,9 @@ func (s *scope) resolveMember(ref *syntax.ColumnRef) (*scope, int, memberRef, []
 	}
 	first := ref.Parts[0]
 	if len(s.relations) == 1 {
-		return nil, 0, memberRef{}, nil, s.relations[0].missingColumn(first.Name, first.At)
+		return nil, 0, memberRef{}, nil, s.relations[0].missingColumn(first, first.At)
 	}
-	return nil, 0, memberRef{}, nil, columnNotFound(first.Name, first.At)
+	return nil, 0, memberRef{}, nil, columnNotFound(dberr.Sprintf("%s", dberr.IdentOf(first)), first.At)
 }
 
 // missingColumn returns the OBJECT_NOT_FOUND error of the column name, which
@@ -280,21 +305,19 @@ func (s *scope) resolveMember(ref *syntax.ColumnRef) (*scope, int, memberRef, []
 // at. A table names the column by its canonical name. Another relation,
 // such as a query of WITH, is no object of the catalog, and the error names
 // no object.
-func (r *relation) missingColumn(name string, at int) error {
+func (r *relation) missingColumn(name *syntax.Ident, at int) error {
 	if r.table == nil && r.events == nil {
-		return columnNotFound(r.name+"."+name, at)
+		return columnNotFound(dberr.Sprintf("%s.%s", r.nameMsg(), dberr.IdentOf(name)), at)
 	}
-	return notFound(catalog.ObjectColumn, r.schema+"."+r.object+"."+name)
+	return notFound(catalog.ObjectColumn, r.schema+"."+r.object+"."+name.Name)
 }
 
 // columnNotFound returns the OBJECT_NOT_FOUND error of the column name, of
 // no object of the catalog, which the statement names at the offset at: it
 // has the kind of the object and the offset, and no name.
-func columnNotFound(name string, at int) error {
-	//msgcheck:allow the message holds the name of a column in the text of the statement, which the rule allows
-	return dberr.New(reasons.ObjectNotFound, fmt.Sprintf("the column %s does not exist", name), dberr.Field(reasons.MetadataObjectType, catalog.ObjectColumn),
-		//msgcheck:allow the value is the decimal digits of a byte offset in the statement
-		dberr.Field(reasons.MetadataSqlOffset, strconv.Itoa(at)))
+func columnNotFound(name dberr.Msg, at int) error {
+	return dberr.NewMsg(reasons.ObjectNotFound, dberr.Sprintf("the column %s does not exist", name), dberr.Field(reasons.MetadataObjectType, catalog.ObjectColumn),
+		dberr.FieldInt(reasons.MetadataSqlOffset, int64(at)))
 }
 
 // read returns the expression that reads the column c of the level of s
@@ -322,15 +345,6 @@ func (s *scope) matchesQualifier(parts []*syntax.Ident) bool {
 		return s.qualified[qualifier{schema: parts[0].Name, name: parts[1].Name}] != nil
 	}
 	return false
-}
-
-// joinParts joins identifier names with '.'.
-func joinParts(parts []*syntax.Ident) string {
-	names := make([]string, len(parts))
-	for i, p := range parts {
-		names[i] = p.Name
-	}
-	return strings.Join(names, ".")
 }
 
 // readsName reports whether the name id can read a column, a LINK, or an
@@ -378,20 +392,17 @@ func (s *scope) find(parts []*syntax.Ident) (m memberRef, fields []*syntax.Ident
 	}
 	switch {
 	case len(alone) > 0 && named != nil:
-		//msgcheck:allow the name is the name of an object, which the rule allows, and the offset is a number
-		return memberRef{}, nil, false, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the name %s at the offset %d names both the table and a column; give the table another name with AS, and write that name in front of the column", first.Name, first.At))
+		return memberRef{}, nil, false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the name %s at the offset %d names both the table and a column; give the table another name with AS, and write that name in front of the column", dberr.IdentOf(first), first.At))
 	case len(alone) > 1:
-		//msgcheck:allow the names are names in the text of the statement, which the rule allows, and the offset is a number
-		return memberRef{}, nil, false, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the name %s at the offset %d names a column of %s and a column of %s; write the name of one of them in front of the column", first.Name, first.At, alone[0].rel.name, alone[1].rel.name))
+		return memberRef{}, nil, false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the name %s at the offset %d names a column of %s and a column of %s; write the name of one of them in front of the column", dberr.IdentOf(first), first.At, alone[0].rel.nameMsg(), alone[1].rel.nameMsg()))
 	case len(alone) == 1:
 		return alone[0], parts[1:], true, nil
 	case len(qualified) > 1:
-		//msgcheck:allow the names are names in the text of the statement, which the rule allows, and the offset is a number
-		return memberRef{}, nil, false, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the names at the offset %d name a column of %s and a column of %s; give one of them another name with AS", first.At, qualified[0].rel.name, qualified[1].rel.name))
+		return memberRef{}, nil, false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the names at the offset %d name a column of %s and a column of %s; give one of them another name with AS", first.At, qualified[0].rel.nameMsg(), qualified[1].rel.nameMsg()))
 	case len(qualified) == 1:
 		return qualified[0], rest, true, nil
 	case named != nil:
-		return memberRef{}, nil, false, named.missingColumn(missing.Name, missing.At)
+		return memberRef{}, nil, false, named.missingColumn(missing, missing.At)
 	}
 	return memberRef{}, nil, false, nil
 }
@@ -423,7 +434,7 @@ func (b binder) resolveRef(ref *syntax.ColumnRef, sc *scope) (*Expr, *linkHandle
 		if err != nil {
 			return nil, nil, err
 		}
-		y.name = ref.Parts[len(ref.Parts)-1].Name
+		y.name, y.nameID = ref.Parts[len(ref.Parts)-1].Name, dberr.IdentOf(ref.Parts[len(ref.Parts)-1])
 		return y, nil, nil
 	}
 	defScope, lvl, m, fields, err := sc.resolveMember(ref)
@@ -449,14 +460,14 @@ func (b binder) resolveRef(ref *syntax.ColumnRef, sc *scope) (*Expr, *linkHandle
 				if err != nil {
 					return nil, nil, err
 				}
-				y.name = ref.Parts[len(ref.Parts)-1].Name
+				y.name, y.nameID = ref.Parts[len(ref.Parts)-1].Name, dberr.IdentOf(ref.Parts[len(ref.Parts)-1])
 				return y, nil, nil
 			}
 		}
 		if h != nil {
 			return nil, h, nil
 		}
-		x.name = ref.Parts[len(ref.Parts)-1].Name
+		x.name, x.nameID = ref.Parts[len(ref.Parts)-1].Name, dberr.IdentOf(ref.Parts[len(ref.Parts)-1])
 		return x, nil, nil
 	}
 	x, err := defScope.read(columnRef{rel: m.rel, pos: m.pos}, lvl, ref.Parts[0].At, b.optional)
@@ -474,7 +485,7 @@ func (b binder) resolveRef(ref *syntax.ColumnRef, sc *scope) (*Expr, *linkHandle
 	if err != nil {
 		return nil, nil, err
 	}
-	y.name = ref.Parts[len(ref.Parts)-1].Name
+	y.name, y.nameID = ref.Parts[len(ref.Parts)-1].Name, dberr.IdentOf(ref.Parts[len(ref.Parts)-1])
 	return y, nil, nil
 }
 

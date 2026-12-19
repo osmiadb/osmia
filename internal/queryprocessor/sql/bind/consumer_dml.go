@@ -53,20 +53,20 @@ func (*Settle) bound() {}
 // and REASON take STRING, and DELAY takes INTERVAL. Each also takes NULL,
 // which the statement checks when it runs.
 func (b binder) bindSettle(s *syntax.Settle) (Statement, error) {
-	target, err := b.eventTarget(s.Target, s.Action.Name(), catalog.ObjectConsumer, catalog.KindConsumer, catalog.KindQueue, catalog.KindSchedule)
+	target, err := b.eventTarget(s.Target, dberr.Sprintf("%s", dberr.IdentOf(s.Action)), catalog.ObjectConsumer, catalog.KindConsumer, catalog.KindQueue, catalog.KindSchedule)
 	if err != nil {
 		return nil, err
 	}
 	out := &Settle{Action: s.Action, Target: target}
 	parts := []struct {
-		name string
+		name dberr.Msg
 		expr syntax.Expr
 		kind types.Kind
 		into **Expr
 	}{
-		{"a receipt", s.Receipt, types.String, &out.Receipt},
-		{"a DELAY", s.Delay, types.Interval, &out.Delay},
-		{"a REASON", s.Reason, types.String, &out.Reason},
+		{dberr.Sprintf("a receipt"), s.Receipt, types.String, &out.Receipt},
+		{dberr.Sprintf("a DELAY"), s.Delay, types.Interval, &out.Delay},
+		{dberr.Sprintf("a REASON"), s.Reason, types.String, &out.Reason},
 	}
 	for _, p := range parts {
 		if p.expr == nil {
@@ -77,7 +77,7 @@ func (b binder) bindSettle(s *syntax.Settle) (Statement, error) {
 			return nil, err
 		}
 		if !isNull(x.typ) && x.typ.Kind() != p.kind {
-			return nil, mismatch(p.expr.Pos(), fmt.Sprintf("%s takes %s of the type %s, and the expression has the type %s", s.Action.Name(), p.name, types.Of(p.kind), x.typ))
+			return nil, mismatch(p.expr.Pos(), dberr.Sprintf("%s takes %s of the type %s, and the expression has the type %s", dberr.IdentOf(s.Action), p.name, dberr.IdentOf(types.Of(p.kind)), dberr.IdentOf(x.typ)))
 		}
 		*p.into = x
 	}
@@ -91,7 +91,7 @@ func (b binder) bindSettle(s *syntax.Settle) (Statement, error) {
 // target with TENANT KEY takes a transaction of a tenant of its tenant
 // type, and a target whose events have columns and no tenant a transaction
 // without a tenant.
-func (b binder) eventTarget(name *syntax.ObjectName, stmt, notFoundType string, kinds ...catalog.ObjectKind) (EventTarget, error) {
+func (b binder) eventTarget(name *syntax.ObjectName, stmt dberr.Msg, notFoundType string, kinds ...catalog.ObjectKind) (EventTarget, error) {
 	c := b.catalog.Uses
 	target, nsName, found, err := lookupObject(name, c)
 	if err != nil {
@@ -127,15 +127,14 @@ func (b binder) eventTarget(name *syntax.ObjectName, stmt, notFoundType string, 
 	}
 	has := b.scope.HasTenant
 	if !schema.TakesTenant(has, ids.TenantTypeID(b.scope.TenantTypeID)) {
-		what := "of a tenant type other than the one of the transaction"
+		what := dberr.Sprintf("of a tenant type other than the one of the transaction")
 		switch {
 		case schema.HasTenant() && !has:
-			what = "of a tenant; send the statement with a tenant of its tenant type"
+			what = dberr.Sprintf("of a tenant; send the statement with a tenant of its tenant type")
 		case !schema.HasTenant():
-			what = "with no tenant; send the statement without a tenant"
+			what = dberr.Sprintf("with no tenant; send the statement without a tenant")
 		}
-		//msgcheck:allow the message holds the name of a consumer, a queue, or a stream, which the rule allows
-		return EventTarget{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("%s ON %s names a target whose events are %s", stmt, out.Name, what))
+		return EventTarget{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s ON %s names a target whose events are %s", stmt, qualifiedIdent(out.Name), what))
 	}
 	return out, nil
 }
@@ -211,13 +210,12 @@ func (b binder) bindDeleteDeadLetters(s *syntax.Delete) (Statement, error) {
 func deadLetterName(arg syntax.Expr) (*syntax.ObjectName, error) {
 	ref, ok := arg.(*syntax.ColumnRef)
 	if !ok || len(ref.Parts) > 2 {
-		return nil, mismatch(arg.Pos(), "dead_letters() takes the name of a consumer or a queue, not an expression")
+		return nil, mismatch(arg.Pos(), dberr.Sprintf("dead_letters() takes the name of a consumer or a queue, not an expression"))
 	}
-	name := &syntax.ObjectName{Name: ref.Parts[len(ref.Parts)-1]}
 	if len(ref.Parts) == 2 {
-		name.Schema = ref.Parts[0]
+		return syntax.QualifiedObjectName(ref.Parts[0], ref.Parts[1]), nil
 	}
-	return name, nil
+	return syntax.UnqualifiedObjectName(ref.Parts[len(ref.Parts)-1]), nil
 }
 
 // deadLetterMatch binds the DLQ of the Consumer or the Queue that the
@@ -358,7 +356,7 @@ func (b binder) bindInsertDeadLetters(s *syntax.Insert) (Statement, error) {
 		return nil, err
 	}
 	for _, c := range s.Columns {
-		if err := checkDeadLetterColumn(c.Name); err != nil {
+		if err := checkDeadLetterColumn(c); err != nil {
 			return nil, err
 		}
 	}
@@ -414,7 +412,12 @@ func deadLetterRow(d *DeadLetters) writeRow {
 	cols := slices.Clip(d.Events.Columns)
 	system := catalog.DeadLetterSystemColumns()
 	for _, slot := range DeadLetterWritable {
-		cols = append(cols, catalog.Column{Name: system[slot].Name, Type: system[slot].Type})
+		s := system[slot]
+		vn, err := types.ParseName("column", s.Name)
+		if err != nil {
+			panic(err)
+		}
+		cols = append(cols, catalog.NewColumn(0, vn, s.Type))
 	}
 	return writeRow{def: eventsDef{id: d.EventsObjectID, e: d.Events}, cols: cols, schema: d.Schema, object: d.Object, reads: d.Reads}
 }
@@ -423,11 +426,10 @@ func deadLetterRow(d *DeadLetters) writeRow {
 // dead_letters() names the column name, a system column of a DLQ that it
 // does not write: the commit gives the value, or it is the place of the
 // event in the DLQ.
-func checkDeadLetterColumn(name string) error {
+func checkDeadLetterColumn(name *syntax.Ident) error {
 	for slot, c := range catalog.DeadLetterSystemColumns() {
-		if c.Name == name && !slices.Contains(DeadLetterWritable, slot) {
-			//msgcheck:allow the name of a system column is allowed in an error
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("INSERT INTO dead_letters() writes the column %s, which the DB gives the event; leave it out of the list of the columns", name))
+		if c.Name == name.Name && !slices.Contains(DeadLetterWritable, slot) {
+			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("INSERT INTO dead_letters() writes the column %s, which the DB gives the event; leave it out of the list of the columns", dberr.IdentOf(name)))
 		}
 	}
 	return nil
@@ -470,16 +472,16 @@ func (b binder) bindSeek(s *syntax.SeekConsumer) (Statement, error) {
 	if s.Value == nil {
 		return out, nil
 	}
-	want, what, takes := types.Timestamp, "TIMESTAMP", []types.Kind{types.Timestamp}
+	want, what, takes := types.Timestamp, dberr.Sprintf("TIMESTAMP"), []types.Kind{types.Timestamp}
 	if s.To == syntax.SeekSeq {
-		want, what, takes = types.Uint64, "SEQ", []types.Kind{types.Uint64, types.Int64}
+		want, what, takes = types.Uint64, dberr.Sprintf("SEQ"), []types.Kind{types.Uint64, types.Int64}
 	}
 	x, err := b.compileAs(s.Value, &scope{}, expect{t: types.Of(want)})
 	if err != nil {
 		return nil, err
 	}
 	if !isNull(x.typ) && !slices.Contains(takes, x.typ.Kind()) {
-		return nil, mismatch(s.Value.Pos(), fmt.Sprintf("SEEK CONSUMER TO %s takes %s, and the expression has the type %s", what, types.Of(want), x.typ))
+		return nil, mismatch(s.Value.Pos(), dberr.Sprintf("SEEK CONSUMER TO %s takes %s, and the expression has the type %s", what, dberr.IdentOf(types.Of(want)), dberr.IdentOf(x.typ)))
 	}
 	out.Value = x
 	return out, nil

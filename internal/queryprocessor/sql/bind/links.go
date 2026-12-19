@@ -67,22 +67,22 @@ func checkLinkIndexes(t *catalog.Table, l catalog.Link, full string) error {
 			continue
 		}
 		pos, _ := t.ColumnIndex(col)
-		//msgcheck:allow the names of a link, a table, and a column are allowed in an error
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the ENFORCED link %s of the table %s needs INDEX (%s): its columns are not a prefix of the primary key; declare INDEX (%s)", l.Name, full, t.Columns[pos].Name, t.Columns[pos].Name))
+		colID := dberr.IdentOf(t.Columns[pos])
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the ENFORCED link %s of the table %s needs INDEX (%s): its columns are not a prefix of the primary key; declare INDEX (%s)", dberr.IdentOf(l), qualifiedIdent(full), colID, colID))
 	}
 	return nil
 }
 
 // scopeWords returns the words that name the scope s in an error.
-func scopeWords(s catalog.TableScope) string {
+func scopeWordsMsg(s catalog.TableScope) dberr.Msg {
 	switch s {
 	case catalog.ScopeTenant:
-		return "a TENANT KEY table"
+		return dberr.Sprintf("a TENANT KEY table")
 	case catalog.ScopeShared:
-		return "a SHARED table"
+		return dberr.Sprintf("a SHARED table")
 	case catalog.ScopeGlobal:
 	}
-	return "a table with neither TENANT KEY nor SHARED"
+	return dberr.Sprintf("a table with neither TENANT KEY nor SHARED")
 }
 
 // linkScopeAllowed reports whether a LINK, ENFORCED or not, can point from
@@ -121,26 +121,24 @@ func (b binder) addTableLink(d schemaDef, ld *syntax.LinkDef, s *syntax.CreateTa
 	t, isTable := d.table()
 	cs := d.columns()
 	name := ld.Name.Name
-	if err := types.CheckName("link", name); err != nil {
+	linkName, err := types.ParseName("link", name)
+	if err != nil {
 		return err
 	}
+	fullID := qualifiedIdent(full)
+	linkID := dberr.IdentOf(linkName)
 	if _, dup := cs.ColumnIndexByName(name); dup {
-		//msgcheck:allow the message and the metadata hold the names of a table and a link, which the rule allows
-		return dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the table %s already has a column with the name %s", full, name),
+		return dberr.NewMsg(reasons.ObjectAlreadyExists, dberr.Sprintf("the table %s already has a column with the name %s", fullID, linkID),
 			dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
-			//msgcheck:allow the name of an object is allowed in an error
-			dberr.Field(reasons.MetadataObjectName, full+"."+name))
+			dberr.FieldIdent(reasons.MetadataObjectName, dberr.Qualified(fullID, linkID)))
 	}
 	if cs.HasLink(name) {
-		//msgcheck:allow the message and the metadata hold the names of a table and a link, which the rule allows
-		return dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the table %s already has a link with the name %s", full, name),
+		return dberr.NewMsg(reasons.ObjectAlreadyExists, dberr.Sprintf("the table %s already has a link with the name %s", fullID, linkID),
 			dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
-			//msgcheck:allow the name of an object is allowed in an error
-			dberr.Field(reasons.MetadataObjectName, full+"."+name))
+			dberr.FieldIdent(reasons.MetadataObjectName, dberr.Qualified(fullID, linkID)))
 	}
 	if len(cs.Links)+1 > maxLinksPerTable {
-		//msgcheck:allow the message holds the name of a table and counts, which the rule allows
-		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the table %s would have %d links, more than the limit of %d links of a table", full, len(cs.Links)+1, maxLinksPerTable))
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the table %s would have %d links, more than the limit of %d links of a table", fullID, len(cs.Links)+1, maxLinksPerTable))
 	}
 	var targetDef *catalog.Table
 	var targetSchema, targetName, targetFull string
@@ -162,21 +160,20 @@ func (b binder) addTableLink(d schemaDef, ld *syntax.LinkDef, s *syntax.CreateTa
 			targetDef = t
 		}
 	}
+	targetFullID := qualifiedIdent(targetFull)
 	if !self && !linkScopeAllowed(d, targetDef, ld.Enforced) {
-		kind := "a LINK"
+		kind := dberr.Sprintf("a LINK")
 		if ld.Enforced {
-			kind = "an ENFORCED link"
+			kind = dberr.Sprintf("an ENFORCED link")
 		}
-		what := scopeWords(targetDef.Scope())
+		what := scopeWordsMsg(targetDef.Scope())
 		if scopeOf(d) == catalog.ScopeTenant && targetDef.Scope() == catalog.ScopeTenant {
-			what = "a TENANT KEY table of another tenant type"
+			what = dberr.Sprintf("a TENANT KEY table of another tenant type")
 		}
-		//msgcheck:allow the message holds the names of a link and tables, which the rule allows
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the link %s of the table %s points to the table %s; %s cannot point from %s to %s", name, full, targetFull, kind, scopeWords(scopeOf(d)), what))
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the link %s of the table %s points to the table %s; %s cannot point from %s to %s", linkID, fullID, targetFullID, kind, scopeWordsMsg(scopeOf(d)), what))
 	}
 	if len(ld.Columns) == 0 {
-		//msgcheck:allow the names of a link and a table are allowed in an error
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the link %s of the table %s has no column", name, full))
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the link %s of the table %s has no column", linkID, fullID))
 	}
 	colIDs := make([]catalog.ColumnID, len(ld.Columns))
 	allNotNull := true
@@ -187,26 +184,23 @@ func (b binder) addTableLink(d schemaDef, ld *syntax.LinkDef, s *syntax.CreateTa
 		}
 		col := cs.Columns[pos]
 		if slices.Contains(colIDs[:i], col.ID) {
-			//msgcheck:allow the names of a link, a table, and a column are allowed in an error
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the link %s of the table %s names the column %s twice", name, full, col.Name))
+			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the link %s of the table %s names the column %s twice", linkID, fullID, dberr.IdentOf(col)))
 		}
 		if col.Generated != nil || (s != nil && pos < len(s.Columns) && s.Columns[pos].Generated != nil) {
-			//msgcheck:allow the names of a link, a table, and a column are allowed in an error
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the link %s of the table %s includes the generated column %s; a LINK uses only regular columns", name, full, col.Name))
+			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the link %s of the table %s includes the generated column %s; a LINK uses only regular columns", linkID, fullID, dberr.IdentOf(col)))
 		}
 		if col.Type.Nullable() {
 			allNotNull = false
 		}
 		colIDs[i] = col.ID
 	}
-	targetUnique, colIDs, err := linkTargetKey(cs, targetDef, ld, colIDs, name, full, targetFull)
+	targetUnique, colIDs, err := linkTargetKey(cs, targetDef, ld, colIDs, linkID, full, targetFull)
 	if err != nil {
 		return err
 	}
 	if ld.Enforced && allNotNull {
 		if self {
-			//msgcheck:allow the names of a link and a table are allowed in an error
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the link %s of the table %s points to its own table with no Nullable column, so no row could be inserted first; make at least one constituent column Nullable", name, full))
+			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the link %s of the table %s points to its own table with no Nullable column, so no row could be inserted first; make at least one constituent column Nullable", linkID, fullID))
 		}
 		if a != nil {
 			closes, err := b.reaches(targetDef.ID, d.objectID())
@@ -214,8 +208,7 @@ func (b binder) addTableLink(d schemaDef, ld *syntax.LinkDef, s *syntax.CreateTa
 				return err
 			}
 			if closes {
-				//msgcheck:allow the names of a link and tables are allowed in an error
-				return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the link %s of the table %s to %s closes a cycle of non-Nullable links, so no row could be inserted first; make at least one constituent column Nullable", name, full, targetFull))
+				return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the link %s of the table %s to %s closes a cycle of non-Nullable links, so no row could be inserted first; make at least one constituent column Nullable", linkID, fullID, targetFullID))
 			}
 		}
 	}
@@ -228,21 +221,28 @@ func (b binder) addTableLink(d schemaDef, ld *syntax.LinkDef, s *syntax.CreateTa
 		existingIncoming = len(t.IncomingTableLinks)
 	}
 	if total := existingIncoming + counts[targetKeyID]; total > maxLinksTo {
-		//msgcheck:allow the message holds the name of a table and counts, which the rule allows
-		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the table %s would have %d links that point to it, more than the limit of %d links that point to one table", targetFull, total, maxLinksTo))
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the table %s would have %d links that point to it, more than the limit of %d links that point to one table", targetFullID, total, maxLinksTo))
 	}
-	linkID, err := cs.AddLink(catalog.Link{Name: name, Columns: colIDs, TargetTable: targetDef.ID, TargetSchema: targetSchema, TargetName: targetName, Enforced: ld.Enforced, TargetUnique: targetUnique})
+	tsName, err := types.ParseName("schema", targetSchema)
+	if err != nil {
+		return err
+	}
+	toName, err := types.ParseName("table", targetName)
+	if err != nil {
+		return err
+	}
+	newLinkID, err := cs.AddLink(catalog.NewLink(linkName, colIDs, targetDef.ID, tsName, toName, ld.Enforced, targetUnique))
 	if err != nil {
 		return err
 	}
 	if self {
-		t.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: t.ID, Link: linkID, TableName: full, LinkName: name, Enforced: ld.Enforced, TargetUnique: targetUnique})
+		t.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: t.ID, Link: newLinkID, TableName: full, LinkName: name, Enforced: ld.Enforced, TargetUnique: targetUnique})
 	} else if a != nil {
 		peer, err := b.peer(a, targetDef.ID, targetFull)
 		if err != nil {
 			return err
 		}
-		peer.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: a.kind, Table: d.objectID(), Link: linkID, TableName: full, LinkName: name, Enforced: ld.Enforced, TargetUnique: targetUnique})
+		peer.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: a.kind, Table: d.objectID(), Link: newLinkID, TableName: full, LinkName: name, Enforced: ld.Enforced, TargetUnique: targetUnique})
 	}
 	if a != nil && isTable {
 		return checkLinkIndexes(t, t.Links[len(t.Links)-1], full)
@@ -261,7 +261,9 @@ func (b binder) addTableLink(d schemaDef, ld *syntax.LinkDef, s *syntax.CreateTa
 // its column of the key, without NULL, or the link fails with TYPE_MISMATCH.
 // name is the name of the link, and full and targetFull are the names of t
 // and of the target with their namespaces.
-func linkTargetKey(t *catalog.ColumnSchema, targetDef *catalog.Table, ld *syntax.LinkDef, colIDs []catalog.ColumnID, name, full, targetFull string) (catalog.ConstraintID, []catalog.ColumnID, error) {
+func linkTargetKey(t *catalog.ColumnSchema, targetDef *catalog.Table, ld *syntax.LinkDef, colIDs []catalog.ColumnID, name dberr.Ident, full, targetFull string) (catalog.ConstraintID, []catalog.ColumnID, error) {
+	fullID := qualifiedIdent(full)
+	targetFullID := qualifiedIdent(targetFull)
 	keyCols := targetDef.PrimaryKey.Columns
 	var targetUnique catalog.ConstraintID
 	order := make([]int, len(colIDs))
@@ -276,20 +278,17 @@ func linkTargetKey(t *catalog.ColumnSchema, targetDef *catalog.Table, ld *syntax
 				return 0, nil, notFound(catalog.ObjectColumn, targetFull+"."+ident.Name)
 			}
 			if slices.Contains(named[:i], targetDef.Columns[pos].ID) {
-				//msgcheck:allow the names of a link, tables, and a column are allowed in an error
-				return 0, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the link %s of the table %s names the column %s of %s twice", name, full, ident.Name, targetFull))
+				return 0, nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the link %s of the table %s names the column %s of %s twice", name, fullID, dberr.IdentOf(ident), targetFullID))
 			}
 			named[i] = targetDef.Columns[pos].ID
 		}
 		if len(named) != len(colIDs) {
-			//msgcheck:allow the message holds the names of a link and tables and counts, which the rule allows
-			return 0, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the link %s of the table %s has %d columns, and names %d columns of %s", name, full, len(colIDs), len(named), targetFull))
+			return 0, nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the link %s of the table %s has %d columns, and names %d columns of %s", name, fullID, len(colIDs), len(named), targetFullID))
 		}
 		if !sameColumns(named, keyCols) {
 			u, found := targetDef.UniqueOn(named)
 			if !found {
-				//msgcheck:allow the names of a link and tables are allowed in an error
-				return 0, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the link %s of the table %s names columns of %s that are neither its primary key nor the columns of one of its UNIQUE constraints", name, full, targetFull))
+				return 0, nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the link %s of the table %s names columns of %s that are neither its primary key nor the columns of one of its UNIQUE constraints", name, fullID, targetFullID))
 			}
 			keyCols, targetUnique = u.Columns, u.ID
 		}
@@ -298,8 +297,7 @@ func linkTargetKey(t *catalog.ColumnSchema, targetDef *catalog.Table, ld *syntax
 		}
 	}
 	if len(colIDs) != len(keyCols) {
-		//msgcheck:allow the message holds the names of a link and tables and counts, which the rule allows
-		return 0, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the link %s of the table %s has %d columns, and the primary key of %s has %d columns", name, full, len(colIDs), targetFull, len(keyCols)))
+		return 0, nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the link %s of the table %s has %d columns, and the primary key of %s has %d columns", name, fullID, len(colIDs), targetFullID, len(keyCols)))
 	}
 	out := make([]catalog.ColumnID, len(colIDs))
 	for i, keyCol := range keyCols {
@@ -313,7 +311,7 @@ func linkTargetKey(t *catalog.ColumnSchema, targetDef *catalog.Table, ld *syntax
 		srcType := t.Columns[srcPos].Type.NonNull()
 		keyType := targetDef.Columns[keyPos].Type.NonNull()
 		if !srcType.Equal(keyType) {
-			return 0, nil, mismatch(ld.Columns[j].At, fmt.Sprintf("the column %s of the link %s of the table %s has the type %s, and the column %s of the key of %s has the type %s", t.Columns[srcPos].Name, name, full, srcType, targetDef.Columns[keyPos].Name, targetFull, keyType))
+			return 0, nil, mismatch(ld.Columns[j].At, dberr.Sprintf("the column %s of the link %s of the table %s has the type %s, and the column %s of the key of %s has the type %s", dberr.IdentOf(t.Columns[srcPos]), name, fullID, dberr.IdentOf(srcType), dberr.IdentOf(targetDef.Columns[keyPos]), targetFullID, dberr.IdentOf(keyType)))
 		}
 	}
 	return targetUnique, out, nil

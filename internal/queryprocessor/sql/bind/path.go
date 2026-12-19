@@ -21,7 +21,8 @@ type Path struct {
 	Index int
 	// Name is the path as EXPLAIN and TX_CONFLICT show it: the name/alias of
 	// the origin read followed by the LINK names, such as e.manager.manager.
-	Name string
+	Name      string
+	pathIdent dberr.Ident
 	// At is the offset of the origin read in the text of the statement: of its
 	// item of FROM, or 0 for the table of an INSERT, an UPDATE, or a DELETE.
 	// First is the offset of the first name in the text whose step reads the
@@ -133,6 +134,7 @@ type linkHandle struct {
 	targetSchema string
 	targetObject string
 	pathName     string
+	pathIdent    dberr.Ident
 	hops         int
 	keys         []*Expr
 	nullable     bool
@@ -188,8 +190,7 @@ func (s *scope) nesting(depth int) int {
 // bareLinkError returns INVALID_REQUEST when a LINK is used directly as a value
 // without following a column, further LINK, or multi-field projection .(...).
 func bareLinkError(h *linkHandle) error {
-	//msgcheck:allow the path name is made of table/alias and link names and the offset is a number
-	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the link %s at the offset %d is not a value; follow it with .<column>, .<link>, or .(...)", h.pathName, h.at))
+	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the link %s at the offset %d is not a value; follow it with .<column>, .<link>, or .(...)", h.pathIdent, h.at))
 }
 
 // startLink resolves a table-level LINK lnk on relation rel (at scope defScope,
@@ -198,8 +199,7 @@ func bareLinkError(h *linkHandle) error {
 // records UseLink.
 func (b binder) startLink(defScope *scope, lvl int, rel *relation, lnk *catalog.Link, at int) (*linkHandle, error) {
 	if rel.asyncEvent {
-		//msgcheck:allow the name of a LINK is the name of an object, which the rule allows, and the offset is a number
-		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("RETURNING of EMIT ASYNC INTO at the offset %d follows the LINK %s of the event, whose rows are in the partition of the receiver; read them in a transaction of the receiver", at, lnk.Name))
+		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("RETURNING of EMIT ASYNC INTO at the offset %d follows the LINK %s of the event, whose rows are in the partition of the receiver; read them in a transaction of the receiver", at, dberr.IdentOf(*lnk)))
 	}
 	if err := b.rule.path(at); err != nil {
 		return nil, err
@@ -253,7 +253,8 @@ func (b binder) startLink(defScope *scope, lvl int, rel *relation, lnk *catalog.
 		targetDef:    targetDef,
 		targetSchema: targetSchema,
 		targetObject: targetObject,
-		pathName:     rel.name + "." + lnk.Name,
+		pathName:     rel.nameText() + "." + lnk.Name,
+		pathIdent:    dberr.Qualified(rel.nameIdent(), dberr.IdentOf(*lnk)),
 		hops:         0,
 		keys:         keys,
 		nullable:     nullable,
@@ -354,7 +355,7 @@ func (b binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr,
 		deps = append(deps, tenantExpr)
 	}
 	keys := h.keys
-	relName := h.rel.name
+	relName := h.rel.nameText()
 	enforced := h.link.Enforced
 	x := newExpr(typ, func(row []types.Value, env *Env) (types.Value, error) {
 		keyVals := make([]types.Value, len(keys))
@@ -548,6 +549,7 @@ func (b binder) stepLink(h *linkHandle, nextLnk *catalog.Link, at, depth int, sc
 		targetSchema: nextSchema,
 		targetObject: nextObject,
 		pathName:     h.pathName + "." + nextLnk.Name,
+		pathIdent:    dberr.Qualified(h.pathIdent, dberr.IdentOf(*nextLnk)),
 		hops:         nextHops,
 		keys:         nextKeys,
 		nullable:     nextNullable,
@@ -696,13 +698,13 @@ func (b binder) compileLinkProject(h *linkHandle, items []*syntax.ProjectItem, a
 	}
 
 	for i, item := range items {
-		fieldName := item.Parts[len(item.Parts)-1].Name
+		fieldSyntax := item.Parts[len(item.Parts)-1]
 		if item.Alias != nil {
-			fieldName = item.Alias.Name
+			fieldSyntax = item.Alias
 		}
+		fieldName := fieldSyntax.Name
 		if seen[fieldName] {
-			//msgcheck:allow the field name is a name in SQL and the offset is a number
-			return compiledLinkProject{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("two fields of the projection .(...) at the offset %d have the name %s; give one of them another name with AS", item.Parts[0].At, fieldName))
+			return compiledLinkProject{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("two fields of the projection .(...) at the offset %d have the name %s; give one of them another name with AS", item.Parts[0].At, dberr.IdentOf(fieldSyntax)))
 		}
 		seen[fieldName] = true
 
@@ -750,7 +752,7 @@ func (b binder) compileLinkProject(h *linkHandle, items []*syntax.ProjectItem, a
 		}
 	}
 
-	relName := h.rel.name
+	relName := h.rel.nameText()
 	enforced := h.link.Enforced
 	var relPfs []relPrefetch
 	if p != nil {
@@ -823,7 +825,7 @@ func (b binder) compileLinkProject(h *linkHandle, items []*syntax.ProjectItem, a
 				return types.Value{}, err
 			}
 			v := types.StructValue(vals)
-			if err := checkComputed(account.ValueMemorySize(v), "the projection .(...)", at); err != nil {
+			if err := checkComputed(account.ValueMemorySize(v), dberr.Sprintf("the projection .(...)"), at); err != nil {
 				return types.Value{}, err
 			}
 			return v, nil
@@ -1027,7 +1029,7 @@ func (b binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Lin
 			}
 		}
 	}
-	relName := child.rel.name
+	relName := child.rel.nameText()
 	childEnforced := child.link.Enforced
 	var outPfs []itemPrefetch
 	if childPath != nil {
@@ -1131,6 +1133,7 @@ func (b binder) projectStep(h *linkHandle, lnk *catalog.Link, at, hops int, null
 		targetSchema: schema,
 		targetObject: object,
 		pathName:     h.pathName + "." + lnk.Name,
+		pathIdent:    dberr.Qualified(h.pathIdent, dberr.IdentOf(*lnk)),
 		hops:         hops,
 		nullable:     nullable || !lnk.Enforced,
 		tenantExpr:   h.tenantExpr,
@@ -1182,7 +1185,7 @@ func (b binder) finishStructItem(baseType types.Type, baseEval linkItemEval, res
 // result type is Nullable(Struct(...)).
 func compileStructProject(t types.Type, items []*syntax.ProjectItem, at int) (types.Type, func(types.Value, *Env) (types.Value, error), error) {
 	if t.Kind() != types.Struct {
-		return types.Type{}, nil, mismatch(at, fmt.Sprintf("the projection .(...) takes a LINK path or a Struct, and its operand has the type %s", t))
+		return types.Type{}, nil, mismatch(at, dberr.Sprintf("the projection .(...) takes a LINK path or a Struct, and its operand has the type %s", dberr.IdentOf(t)))
 	}
 	if len(items) > types.MaxFields {
 		return types.Type{}, nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("a Struct has %d fields, more than the limit of %d", len(items), types.MaxFields))
@@ -1194,13 +1197,13 @@ func compileStructProject(t types.Type, items []*syntax.ProjectItem, at int) (ty
 	evals := make([]func(types.Value, *Env) (types.Value, error), len(items))
 	seen := make(map[string]bool, len(items))
 	for i, item := range items {
-		fieldName := item.Parts[len(item.Parts)-1].Name
+		fieldSyntax := item.Parts[len(item.Parts)-1]
 		if item.Alias != nil {
-			fieldName = item.Alias.Name
+			fieldSyntax = item.Alias
 		}
+		fieldName := fieldSyntax.Name
 		if seen[fieldName] {
-			//msgcheck:allow the field name is a name in SQL and the offset is a number
-			return types.Type{}, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("two fields of the projection .(...) at the offset %d have the name %s; give one of them another name with AS", item.Parts[0].At, fieldName))
+			return types.Type{}, nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("two fields of the projection .(...) at the offset %d have the name %s; give one of them another name with AS", item.Parts[0].At, dberr.IdentOf(fieldSyntax)))
 		}
 		seen[fieldName] = true
 
@@ -1238,7 +1241,7 @@ func compileStructProject(t types.Type, items []*syntax.ProjectItem, at int) (ty
 			return types.Value{}, err
 		}
 		out := types.StructValue(vals)
-		if err := checkComputed(account.ValueMemorySize(out), "the projection .(...)", at); err != nil {
+		if err := checkComputed(account.ValueMemorySize(out), dberr.Sprintf("the projection .(...)"), at); err != nil {
 			return types.Value{}, err
 		}
 		return out, nil
@@ -1279,12 +1282,11 @@ func compileStructProjectItem(base types.Type, item *syntax.ProjectItem) (types.
 // missingTarget returns the REFERENCE_VIOLATION error of the path p, whose
 // target has no row of the value of its last LINK.
 func missingTarget(p *Path) error {
-	//msgcheck:allow the message and the metadata hold the names of a path, of tables, and of a link, which the rule allows
-	return dberr.New(reasons.ReferenceViolation, fmt.Sprintf("the path %s reads the row of the table %s that the link %s of the table %s names, and the statement has no such row at this point: it removed the row, or did not write it yet", p.Name, p.Target.Name, p.LinkName, p.OriginTable),
-		//msgcheck:allow the name of a table is allowed in an error
-		dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable), dberr.Field(reasons.MetadataObjectName, p.OriginTable),
-		//msgcheck:allow the name of a link is allowed in an error
-		dberr.Field(reasons.MetadataLink, p.LinkName))
+	originID := qualifiedIdent(p.OriginTable)
+	linkID := nameIdent("link", p.LinkName)
+	return dberr.NewMsg(reasons.ReferenceViolation, dberr.Sprintf("the path %s reads the row of the table %s that the link %s of the table %s names, and the statement has no such row at this point: it removed the row, or did not write it yet", p.pathIdent, qualifiedIdent(p.Target.Name), linkID, originID),
+		dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable), dberr.FieldIdent(reasons.MetadataObjectName, originID),
+		dberr.FieldIdent(reasons.MetadataLink, linkID))
 }
 
 // linkTarget returns the definition of the target table of lnk, and the names
@@ -1339,6 +1341,7 @@ func (b binder) path(h *linkHandle, at int) *Path {
 	p := &Path{
 		Index:       len(b.paths),
 		Name:        h.pathName,
+		pathIdent:   h.pathIdent,
 		At:          h.rel.at,
 		First:       at,
 		Hops:        h.hops + 1,

@@ -219,6 +219,15 @@ type Column struct {
 	OriginDefault    []byte
 }
 
+// NewColumn returns a Column with ID id, validated name, and type typ.
+func NewColumn(id ColumnID, name types.ValidName, typ types.Type) Column {
+	return Column{ID: id, Name: name.String(), Type: typ}
+}
+
+// IdentName returns the name of the column.
+// An error or a log line names the column with it.
+func (c Column) IdentName() string { return c.Name }
+
 // PrimaryKey is the primary key of a table.
 type PrimaryKey struct {
 	// ID is the ID of the constraint.
@@ -227,6 +236,15 @@ type PrimaryKey struct {
 	// Columns are the IDs of the columns of the key, in the order of the key.
 	Columns []ColumnID
 }
+
+// NewPrimaryKey returns a PrimaryKey over columns with no constraint ID or name.
+func NewPrimaryKey(columns []ColumnID) PrimaryKey {
+	return PrimaryKey{Columns: columns}
+}
+
+// IdentName returns the name of the primary key constraint.
+// An error or a log line names the constraint with it.
+func (p PrimaryKey) IdentName() string { return p.Name }
 
 // NewTable returns the definition of a new table with the object ID id, with
 // no column and no primary key.
@@ -721,6 +739,12 @@ func nominalColumnType(msg *internalv1.ColumnType) (types.Type, error) {
 	}
 	if target.ID == 0 || target.Schema == "" || target.Name == "" {
 		return types.Type{}, fmt.Errorf("the nominal type has no ID, schema, or name")
+	}
+	if err := types.CheckName("schema", target.Schema); err != nil {
+		return types.Type{}, fmt.Errorf("the nominal type has an invalid schema name: %w", err)
+	}
+	if err := types.CheckName("type", target.Name); err != nil {
+		return types.Type{}, fmt.Errorf("the nominal type has an invalid name: %w", err)
 	}
 	base, err := part(msg.GetElement(), "the base type of a nominal type")
 	if err != nil {

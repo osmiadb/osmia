@@ -40,12 +40,20 @@ type Unique struct {
 	KeyVersion KeyVersion
 }
 
+// IdentName returns the name of the unique constraint.
+// An error or a log line names the constraint with it.
+func (u Unique) IdentName() string { return u.Name }
+
 // Check is a CHECK constraint of a table: a condition that each row meets.
 type Check struct {
 	ID        ConstraintID
 	Name      string
 	Condition Expression
 }
+
+// IdentName returns the name of the CHECK constraint.
+// An error or a log line names the constraint with it.
+func (c Check) IdentName() string { return c.Name }
 
 // Expression is an expression of the definition of a table: a DEFAULT, the
 // expression of a generated column, or the condition of a CHECK constraint.

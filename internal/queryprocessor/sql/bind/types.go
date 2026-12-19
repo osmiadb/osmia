@@ -3,13 +3,11 @@ package bind
 import (
 	"errors"
 	"fmt"
-	"strconv"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
 )
 
 // simpleKinds holds the kind of each type that has no argument.
@@ -40,6 +38,12 @@ func ParseType(text string) (types.Type, error) {
 	return bindType(st, func(st *syntax.Type) (types.Type, error) {
 		if st.Name.Schema == nil {
 			return types.Type{}, at(dberr.New(reasons.SqlSyntax, "expected a type, found a name that is not a type"), st.Pos())
+		}
+		if err := types.CheckName("schema", st.Name.Schema.Name); err != nil {
+			return types.Type{}, err
+		}
+		if err := types.CheckName("type", st.Name.Name.Name); err != nil {
+			return types.Type{}, err
 		}
 		return types.NominalOf(types.NominalTarget{Schema: st.Name.Schema.Name, Name: st.Name.Name.Name}, types.Type{}), nil
 	})
@@ -101,8 +105,7 @@ func bindType(st *syntax.Type, named namedType) (types.Type, error) {
 		}
 		return types.StructOf(fields)
 	case syntax.TypeDecimal:
-		//msgcheck:allow precision and scale are SQL DECIMAL type parameters, not row data
-		return types.DecimalOf(typeArgument(st.Precision), typeArgument(st.Scale))
+		return types.DecimalOf(st.Precision, st.Scale)
 	case syntax.TypeNamed:
 		return named(st)
 	case syntax.TypeBool, syntax.TypeInt64, syntax.TypeUint64, syntax.TypeFloat64,
@@ -116,25 +119,13 @@ func bindType(st *syntax.Type, named namedType) (types.Type, error) {
 	return types.Of(kind), nil
 }
 
-// typeArgument returns the integer that the literal l of an argument of
-// DECIMAL writes. A number that does not fit an int is any number above the
-// largest precision, which DecimalOf refuses in the same way.
-func typeArgument(l *syntax.Literal) int {
-	n, err := strconv.Atoi(l.Text)
-	if err != nil {
-		return decimal.MaxDigits + 1
-	}
-	return n
-}
-
 // at returns err with the offset pos of the statement in sqlOffset, when err
 // is SQL_SYNTAX or TYPE_MISMATCH: the errors whose position a client can
 // show.
 func at(err error, pos int) error {
 	var e *dberr.Error
 	if errors.As(err, &e) && (e.Reason() == reasons.SqlSyntax || e.Reason() == reasons.TypeMismatch) {
-		//msgcheck:allow the offset is a number
-		return e.With(dberr.Field(reasons.MetadataSqlOffset, strconv.Itoa(pos)))
+		return e.With(dberr.FieldInt(reasons.MetadataSqlOffset, int64(pos)))
 	}
 	return err
 }

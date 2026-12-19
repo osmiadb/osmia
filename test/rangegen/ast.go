@@ -218,11 +218,11 @@ func (t *TableDef) toCatalog() *catalog.Table {
 			}
 			base = nt
 		}
-		cat.Columns[i] = catalog.Column{
-			ID:   catalog.ColumnID(i + 1),
-			Name: c.Name,
-			Type: base,
+		vn, err := types.ParseName("column", c.Name)
+		if err != nil {
+			panic(err)
 		}
+		cat.Columns[i] = catalog.NewColumn(catalog.ColumnID(i+1), vn, base)
 	}
 	return cat
 }
@@ -269,11 +269,19 @@ func valueToSyntax(v Value) syntax.Expr {
 	})()
 }
 
+func ident(name string) *syntax.Ident {
+	obj, err := syntax.ParseObjectName(name)
+	if err != nil {
+		panic(fmt.Sprintf("rangegen: invalid identifier %q: %v", name, err))
+	}
+	return obj.Name
+}
+
 func (o Operand) toSyntax(outer *TableDef) syntax.Expr {
 	if o.CorrCol >= 0 {
 		return &syntax.ColumnRef{Parts: []*syntax.Ident{
-			{Name: sqlmodel.PredOuterAlias},
-			{Name: outer.Columns[o.CorrCol].Name},
+			ident(sqlmodel.PredOuterAlias),
+			ident(outer.Columns[o.CorrCol].Name),
 		}}
 	}
 	return valueToSyntax(o.FixedVal)
@@ -282,8 +290,8 @@ func (o Operand) toSyntax(outer *TableDef) syntax.Expr {
 func (e *Expr) toSyntax(t, outer *TableDef, inQuery map[*syntax.In]*Expr) syntax.Expr {
 	colRef := func() syntax.Expr {
 		return &syntax.ColumnRef{Parts: []*syntax.Ident{
-			{Name: sqlmodel.PredInnerAlias},
-			{Name: t.Columns[e.Col].Name},
+			ident(sqlmodel.PredInnerAlias),
+			ident(t.Columns[e.Col].Name),
 		}}
 	}
 	rangeOp := func(b RangeBound) syntax.BinaryOp {
@@ -355,18 +363,18 @@ func (e *Expr) toSyntax(t, outer *TableDef, inQuery map[*syntax.In]*Expr) syntax
 	case ExprIsNotNull:
 		return &syntax.IsNull{X: colRef(), Not: true}
 	case ExprHas:
-		return &syntax.Call{Name: &syntax.Ident{Name: "has"}, Args: []syntax.Expr{colRef(), e.Op.toSyntax(outer)}}
+		return &syntax.Call{Name: ident("has"), Args: []syntax.Expr{colRef(), e.Op.toSyntax(outer)}}
 	case ExprHasAny:
-		return &syntax.Call{Name: &syntax.Ident{Name: "has_any"}, Args: []syntax.Expr{colRef(), e.Op.toSyntax(outer)}}
+		return &syntax.Call{Name: ident("has_any"), Args: []syntax.Expr{colRef(), e.Op.toSyntax(outer)}}
 	case ExprHasAll:
-		return &syntax.Call{Name: &syntax.Ident{Name: "has_all"}, Args: []syntax.Expr{colRef(), e.Op.toSyntax(outer)}}
+		return &syntax.Call{Name: ident("has_all"), Args: []syntax.Expr{colRef(), e.Op.toSyntax(outer)}}
 	case ExprArrEq:
 		return &syntax.Binary{Op: syntax.OpEq, L: colRef(), R: e.Op.toSyntax(outer)}
 	case ExprNotDistinct:
 		return &syntax.Binary{Op: syntax.OpNotDistinct, L: colRef(), R: e.Op.toSyntax(outer)}
 	case ExprInArray:
 		if e.ArrNull {
-			return &syntax.Call{Name: &syntax.Ident{Name: "has"}, Args: []syntax.Expr{&syntax.Literal{Kind: syntax.LiteralNull}, colRef()}}
+			return &syntax.Call{Name: ident("has"), Args: []syntax.Expr{&syntax.Literal{Kind: syntax.LiteralNull}, colRef()}}
 		}
 		if len(e.Ops) == 0 {
 			return &syntax.Case{
@@ -378,7 +386,7 @@ func (e *Expr) toSyntax(t, outer *TableDef, inQuery map[*syntax.In]*Expr) syntax
 		for i, o := range e.Ops {
 			elems[i] = o.toSyntax(outer)
 		}
-		return &syntax.Call{Name: &syntax.Ident{Name: "has"}, Args: []syntax.Expr{&syntax.ArrayLit{Elems: elems}, colRef()}}
+		return &syntax.Call{Name: ident("has"), Args: []syntax.Expr{&syntax.ArrayLit{Elems: elems}, colRef()}}
 	case ExprOptional:
 		if e.Omitted {
 			return &syntax.Literal{Kind: syntax.LiteralBool, Text: "true"}

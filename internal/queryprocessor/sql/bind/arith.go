@@ -1,7 +1,6 @@
 package bind
 
 import (
-	"fmt"
 	"math"
 	"math/bits"
 	"slices"
@@ -84,7 +83,7 @@ const (
 // statement, for the errors of its values: what it is, its offset, and the
 // type of its result.
 type site struct {
-	what string
+	what dberr.Msg
 	at   int
 	typ  types.Type
 }
@@ -93,15 +92,12 @@ type site struct {
 func (s site) err(f fault) error {
 	switch f {
 	case byZero:
-		//msgcheck:allow what names an operator or a function of the DB, and the offset is a number
-		return dberr.New(reasons.DivisionByZero, fmt.Sprintf("%s at the offset %d divides by 0", s.what, s.at))
+		return dberr.NewMsg(reasons.DivisionByZero, dberr.Sprintf("%s at the offset %d divides by 0", s.what, s.at))
 	case partDay:
-		//msgcheck:allow what names an operator of the DB, and the offset is a number
-		return dberr.New(reasons.InvalidValue, fmt.Sprintf("%s at the offset %d takes an INTERVAL that is not a whole number of days; a DATE moves by whole days", s.what, s.at))
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("%s at the offset %d takes an INTERVAL that is not a whole number of days; a DATE moves by whole days", s.what, s.at))
 	case noFault, outside:
 	}
-	//msgcheck:allow what names an operator or a function of the DB, the offset is a number, and typ is the name of a type
-	return dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("the result of %s at the offset %d is out of the range of %s", s.what, s.at, s.typ))
+	return dberr.NewMsg(reasons.ValueOutOfRange, dberr.Sprintf("the result of %s at the offset %d is out of the range of %s", s.what, s.at, dberr.IdentOf(s.typ)))
 }
 
 // int64Op returns the kernel of a form of INT64 that f computes.
@@ -608,9 +604,9 @@ func arithStep(s syntax.Step, x types.Type, y *Expr) (foldStep, types.Type, erro
 	form, ok := formOf(op, xt, yt)
 	if !ok {
 		if _, other := formOf(op, yt, xt); other {
-			return foldStep{}, types.Type{}, mismatch(s.At, fmt.Sprintf("the operator %s does not take the types %s and %s in this order; write the operand of the type %s first", name, x, y.typ, y.typ))
+			return foldStep{}, types.Type{}, mismatch(s.At, dberr.Sprintf("the operator %s does not take the types %s and %s in this order; write the operand of the type %s first", arithOpMsg(s.Op), dberr.IdentOf(x), dberr.IdentOf(y.typ), dberr.IdentOf(y.typ)))
 		}
-		return foldStep{}, types.Type{}, mismatch(s.At, fmt.Sprintf("the operator %s does not take operands of the types %s and %s", name, x, y.typ))
+		return foldStep{}, types.Type{}, mismatch(s.At, dberr.Sprintf("the operator %s does not take operands of the types %s and %s", arithOpMsg(s.Op), dberr.IdentOf(x), dberr.IdentOf(y.typ)))
 	}
 	// The rule of the argument gives the nominal type of x.
 	if !isNull(x) {
@@ -620,7 +616,7 @@ func arithStep(s syntax.Step, x types.Type, y *Expr) (foldStep, types.Type, erro
 	if err != nil {
 		return foldStep{}, types.Type{}, err
 	}
-	where := site{what: "the operator " + name, at: s.At, typ: t}
+	where := site{what: dberr.Sprintf("the operator %s", arithOpMsg(s.Op)), at: s.At, typ: t}
 	if nullable {
 		// The result types of the forms can be Nullable.
 		t, _ = types.NullableOf(t)
@@ -661,7 +657,7 @@ func nominalOperands(s syntax.Step, name string, x, y types.Type) (types.Type, t
 	case additive && timeX && (isNull(y) || by.Kind() == types.Interval):
 		return bx, by, nil
 	}
-	return types.Type{}, types.Type{}, mismatch(s.At, fmt.Sprintf("the operator %s does not take operands of the types %s and %s", name, x, y))
+	return types.Type{}, types.Type{}, mismatch(s.At, dberr.Sprintf("the operator %s does not take operands of the types %s and %s", arithOpMsg(s.Op), dberr.IdentOf(x), dberr.IdentOf(y)))
 }
 
 // formOf returns the form of the operator op that takes operands of the
@@ -711,9 +707,9 @@ func operandTypes(s syntax.Step, op operators.Operator, name string, x, y types.
 	}
 	switch {
 	case !ok && knownFirst:
-		return types.Type{}, types.Type{}, mismatch(s.At, fmt.Sprintf("the operator %s does not take a %s as its first operand", name, x))
+		return types.Type{}, types.Type{}, mismatch(s.At, dberr.Sprintf("the operator %s does not take a %s as its first operand", arithOpMsg(s.Op), dberr.IdentOf(x)))
 	case !ok:
-		return types.Type{}, types.Type{}, mismatch(s.At, fmt.Sprintf("the operator %s does not take a %s as its second operand", name, y))
+		return types.Type{}, types.Type{}, mismatch(s.At, dberr.Sprintf("the operator %s does not take a %s as its second operand", arithOpMsg(s.Op), dberr.IdentOf(y)))
 	case knownFirst:
 		return x, t, nil
 	}
@@ -740,17 +736,17 @@ func (b binder) compileNeg(e *syntax.Unary, sc *scope, want expect) (*Expr, erro
 	if !isNull(x.typ) {
 		form, ok := formOf(operators.Negate, x.typ)
 		if !ok {
-			var takes []string
+			takes := make([]dberr.Msg, 0, len(operators.Negate.Forms()))
 			for _, f := range operators.Negate.Forms() {
-				takes = append(takes, f.Operands()[0].Name())
+				takes = append(takes, dberr.Sprintf("%s", dberr.IdentOf(f.Operands()[0])))
 			}
-			return nil, mismatch(e.At, fmt.Sprintf("the operator - takes %s, and its operand has the type %s", orList(takes), x.typ))
+			return nil, mismatch(e.At, dberr.Sprintf("the operator - takes %s, and its operand has the type %s", orMsgList(takes), dberr.IdentOf(x.typ)))
 		}
 		t, err := resultType(form.Result(), []types.Type{x.typ.NonNull()}, nil)
 		if err != nil {
 			return nil, err
 		}
-		typ, kernel, where = t, formKernels.Of(form), site{what: "the operator -", at: e.At, typ: t}
+		typ, kernel, where = t, formKernels.Of(form), site{what: dberr.Sprintf("the operator -"), at: e.At, typ: t}
 		if x.typ.Nullable() {
 			typ, _ = types.NullableOf(t)
 		}
@@ -772,7 +768,7 @@ func (b binder) compileNeg(e *syntax.Unary, sc *scope, want expect) (*Expr, erro
 // numeric argument whose value f computes, with the fault of the value.
 func numericKernel(f func(v types.Value, t types.Type) (types.Value, fault)) scalarKernel {
 	return func(c *call) (*Expr, error) {
-		where := site{what: "the function " + c.name, at: c.at, typ: c.typ}
+		where := site{what: dberr.Sprintf("the function %s", dberr.IdentOf(c.fn)), at: c.at, typ: c.typ}
 		return c.expr(func(vs argValues, _ *Env) (types.Value, error) {
 			r, ft := f(vs[0], where.typ)
 			if ft != noFault {
@@ -865,8 +861,7 @@ func floatRounding(halfEven bool) scalarKernel {
 func roundScale(c *call) (int, error) {
 	v, _ := c.args[1].eval(nil, nil)
 	if s := v.AsInt64(); s < 0 || s > decimal.MaxDigits {
-		//msgcheck:allow the name is the name of a function of the DB, and the offset and the limit are numbers
-		return 0, dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("the scale of the function %s at the offset %d is out of the range 0 to %d", c.name, c.written[1].Pos(), decimal.MaxDigits))
+		return 0, dberr.NewMsg(reasons.ValueOutOfRange, dberr.Sprintf("the scale of the function %s at the offset %d is out of the range 0 to %d", dberr.IdentOf(c.fn), c.written[1].Pos(), decimal.MaxDigits))
 	}
 	return int(v.AsInt64()), nil
 }

@@ -169,7 +169,7 @@ func newColFeeder(r *run, n *plan.Group, env *bind.Env, all *groups, s *plan.Sca
 	fd.keep = make([]colpart.Bitset, len(n.Aggregates))
 	fd.need = make([]colpart.Bitset, len(n.Aggregates))
 	for i, a := range n.Aggregates {
-		if a.Optional > 0 && env.Omitted.Omitted(a.Optional-1) {
+		if id, ok := a.Optional.Get(); ok && env.Omitted.Omitted(id) {
 			continue
 		}
 		if a.Arg != nil {
@@ -338,7 +338,7 @@ func (fd *colFeeder) take(i int) error {
 		return err
 	}
 	for j, a := range n.Aggregates {
-		if a.Optional > 0 && env.Omitted.Omitted(a.Optional-1) {
+		if id, ok := a.Optional.Get(); ok && env.Omitted.Omitted(id) {
 			continue
 		}
 		if fd.filters[j] != nil && !fd.keep[j].Test(i) {

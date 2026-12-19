@@ -140,7 +140,7 @@ func TestCreateTableInlineIndexes(t *testing.T) {
 	}
 }
 
-// TestFormOrAndFormNot verifies that bind exposes FormOr and FormNot on OR and
+// TestOrFormAndNotForm verifies that bind exposes OrForm and NotForm on OR and
 // NOT expressions so the planner can inspect the boolean WHERE tree.
 func TestFormOrAndFormNot(t *testing.T) {
 	tbl := items(t)
@@ -158,12 +158,13 @@ func TestFormOrAndFormNot(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := bound.Statement.(*Select).Where
-	if w.Form != FormNot || len(w.Args) != 1 {
-		t.Fatalf("WHERE Form = %v (args %d), want FormNot(1)", w.Form, len(w.Args))
+	notForm, ok := w.Form().(NotForm)
+	if !ok {
+		t.Fatalf("WHERE Form = %T, want NotForm", w.Form())
 	}
-	orExpr := w.Args[0]
-	if orExpr.Form != FormOr || len(orExpr.Args) != 2 {
-		t.Fatalf("NOT child Form = %v (args %d), want FormOr(2)", orExpr.Form, len(orExpr.Args))
+	orForm, ok := notForm.X.Form().(OrForm)
+	if !ok || len(orForm.Terms) != 2 {
+		t.Fatalf("NOT child Form = %T (%+v), want OrForm(2)", notForm.X.Form(), notForm.X.Form())
 	}
 }
 

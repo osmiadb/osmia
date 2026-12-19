@@ -3,6 +3,7 @@ package plan
 import (
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -414,7 +415,10 @@ func primaryKeyOrder(s *Scan, keys []bind.SortKey) []bind.SortKey {
 		}
 		pos, _ := def.ColumnIndex(id)
 		slot := s.at.Offset + pos
-		if slices.ContainsFunc(keys, func(k bind.SortKey) bool { return k.Value.Slot == slot }) {
+		if slices.ContainsFunc(keys, func(k bind.SortKey) bool {
+			ks, ok := k.Value.LocalSlot()
+			return ok && ks == slot
+		}) {
 			continue
 		}
 		col := def.Columns[pos]
@@ -431,7 +435,7 @@ func uniqueOrder(s *Scan, keys []bind.SortKey) bool {
 	def := s.Table.Def
 	sorted := make([]bool, len(def.Columns))
 	for _, k := range keys {
-		if slot := k.Value.Slot; slot >= 0 && slot < len(sorted) {
+		if slot, ok := k.Value.LocalSlot(); ok && slot < len(sorted) {
 			sorted[slot] = true
 		}
 	}
@@ -451,12 +455,11 @@ func uniqueOrder(s *Scan, keys []bind.SortKey) bool {
 }
 
 // Use is an expression that a node above a scan evaluates on its rows: in
-// each run when Optional is 0, and otherwise in a run that does not omit
-// the OPTIONAL item Optional - 1, such as the argument of an aggregate of
-// the item.
+// each run when Optional is absent, and otherwise in a run that does not omit
+// that OPTIONAL item, such as the argument of an aggregate of the item.
 type Use struct {
 	X        *bind.Expr
-	Optional int
+	Optional opt.Val[bind.OptionalID]
 }
 
 // usesOf returns the Uses of the expressions xs, which each run evaluates.
@@ -502,10 +505,10 @@ func groupUses(n Node) {
 
 // exprsOf returns the expressions of uses that a run evaluates: not those
 // of the OPTIONAL items for which omitted holds. omitted can be nil.
-func exprsOf(uses []Use, omitted func(item int) bool) []*bind.Expr {
+func exprsOf(uses []Use, omitted func(item bind.OptionalID) bool) []*bind.Expr {
 	xs := make([]*bind.Expr, 0, len(uses))
 	for _, u := range uses {
-		if u.Optional > 0 && omitted != nil && omitted(u.Optional-1) {
+		if id, ok := u.Optional.Get(); ok && omitted != nil && omitted(id) {
 			continue
 		}
 		xs = append(xs, u.X)
@@ -520,7 +523,7 @@ func (s *Scan) Needed(env *bind.Env) (pos []int, ok bool) {
 	if s.Uses == nil {
 		return nil, false
 	}
-	omitted := func(item int) bool { return env.Omitted.Omitted(item) }
+	omitted := func(item bind.OptionalID) bool { return env.Omitted.Omitted(item) }
 	return readColumns(s, exprsOf(s.Uses, omitted), omitted)
 }
 
@@ -528,7 +531,7 @@ func (s *Scan) Needed(env *bind.Env) (pos []int, ok bool) {
 // the Materialize: not those that the expressions of Early read in the
 // run, as an OPTIONAL item that the run does not omit can.
 func (s *Scan) LateIn(env *bind.Env) []int {
-	early, ok := readColumns(s, s.Early, func(item int) bool { return env.Omitted.Omitted(item) })
+	early, ok := readColumns(s, s.Early, func(item bind.OptionalID) bool { return env.Omitted.Omitted(item) })
 	if !ok {
 		return nil
 	}
@@ -539,7 +542,7 @@ func (s *Scan) LateIn(env *bind.Env) []int {
 // the expressions xs read, in their order, and false when it cannot tell
 // the columns that one of them reads. An OPTIONAL item for which omitted
 // holds reads no column.
-func readColumns(s *Scan, xs []*bind.Expr, omitted func(item int) bool) ([]int, bool) {
+func readColumns(s *Scan, xs []*bind.Expr, omitted func(item bind.OptionalID) bool) ([]int, bool) {
 	width := len(s.Table.Def.Columns)
 	read := make([]bool, width)
 	for _, x := range xs {
@@ -572,7 +575,7 @@ func lateColumns(s *Scan, items, eager []*bind.Expr) []int {
 	}
 	early := make([]bool, width)
 	for _, x := range eager {
-		if x != nil && !readSlots(x, width, early, func(int) bool { return true }) {
+		if x != nil && !readSlots(x, width, early, func(bind.OptionalID) bool { return true }) {
 			return nil
 		}
 	}
@@ -589,16 +592,55 @@ func lateColumns(s *Scan, items, eager []*bind.Expr) []int {
 // columns that x reads, and returns false when x reads the row other than
 // through its operands: a subquery or a path. An OPTIONAL item for which
 // omitted holds reads no column.
-func readSlots(x *bind.Expr, width int, read []bool, omitted func(item int) bool) bool {
-	switch {
-	case x.Form == bind.FormOptional && omitted != nil && omitted(x.Optional-1):
-		return true
-	case x.Slot >= 0:
-		if x.Slot < width {
-			read[x.Slot] = true
+func readSlots(x *bind.Expr, width int, read []bool, omitted func(item bind.OptionalID) bool) bool {
+	if omitted != nil {
+		isOmitted := bind.MatchExprForm(x.Form(), bind.ExprFormCases[bool]{
+			Optional:     func(f bind.OptionalForm) bool { return omitted(f.Item) },
+			Other:        func(bind.OtherForm) bool { return false },
+			Compare:      func(bind.CompareForm) bool { return false },
+			And:          func(bind.AndForm) bool { return false },
+			Or:           func(bind.OrForm) bool { return false },
+			Not:          func(bind.NotForm) bool { return false },
+			Between:      func(bind.BetweenForm) bool { return false },
+			In:           func(bind.InForm) bool { return false },
+			IsNull:       func(bind.IsNullForm) bool { return false },
+			Negated:      func(bind.NegatedForm) bool { return false },
+			Has:          func(bind.HasForm) bool { return false },
+			TupleIn:      func(bind.TupleInForm) bool { return false },
+			InQuery:      func(bind.InQueryForm) bool { return false },
+			TupleInQuery: func(bind.TupleInQueryForm) bool { return false },
+			Exists:       func(bind.ExistsForm) bool { return false },
+			Subquery:     func(bind.SubqueryForm) bool { return false },
+			Const:        func(bind.ConstLeaf) bool { return false },
+			Param:        func(bind.ParamLeaf) bool { return false },
+		})
+		if isOmitted {
+			return true
 		}
-		return true
-	case x.Queries || x.LinkCol != nil:
+	}
+	if o, ok := x.Origin.Get(); ok {
+		type res struct {
+			slot   int
+			isLink bool
+			local  bool
+		}
+		r := bind.MatchColumnOrigin(o, bind.ColumnOriginCases[res]{
+			Local: func(slot int) res { return res{slot: slot, local: true} },
+			Outer: func(int) res { return res{} },
+			Link:  func(*bind.LinkColumn) res { return res{isLink: true} },
+		})
+		if r.local {
+			if r.slot < width {
+				read[r.slot] = true
+			}
+			return true
+		}
+		if r.isLink {
+			return false
+		}
+	}
+	switch {
+	case x.Queries:
 		return false
 	case x.Deps.Items == 0:
 		return true

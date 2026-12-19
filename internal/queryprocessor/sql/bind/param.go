@@ -146,7 +146,7 @@ func (b binder) bindParam(p *syntax.Param, spec ParamSpec) (*Expr, error) {
 	x := newExpr(spec.Type, func(_ []types.Value, env *Env) (types.Value, error) {
 		return env.Params[id], nil
 	})
-	x.param = true
+	x.form = ParamLeaf{}
 	return x, nil
 }
 
@@ -186,7 +186,7 @@ func (b binder) paramTable() (ParamTable, error) {
 		if err != nil {
 			return nil, err
 		}
-		required := slices.ContainsFunc(occ, func(i int) bool { return b.itemOf[i] == 0 })
+		required := slices.ContainsFunc(occ, func(i int) bool { return !b.itemOf[i].IsSome() })
 		t[id] = ParamEntry{Name: name, ParamSpec: spec, Required: required}
 	}
 	return t, nil
@@ -216,11 +216,11 @@ func (b binder) optionalItems(t ParamTable) ([]OptionalItem, error) {
 	}
 	for id, occ := range b.occurrences {
 		for _, i := range occ {
-			item := b.itemOf[i]
-			if item == 0 {
+			item, ok := b.itemOf[i].Get()
+			if !ok {
 				continue
 			}
-			it := &items[item-1]
+			it := &items[item]
 			if b.params[i].sortSwitch {
 				it.Switch = true
 			}
@@ -363,8 +363,9 @@ type OptionalItem struct {
 // zero OptionalMask omits no item.
 type OptionalMask []uint64
 
-// Omitted reports whether the mask omits the OPTIONAL item i.
-func (m OptionalMask) Omitted(i int) bool {
+// Omitted reports whether the mask omits the OPTIONAL item id.
+func (m OptionalMask) Omitted(id OptionalID) bool {
+	i := int(id)
 	w := i / 64
 	return w < len(m) && m[w]&(1<<(i%64)) != 0
 }

@@ -81,7 +81,11 @@ func (r *exprRule) column(x *Expr, at int) error {
 	if r == nil || r.refuse == nil {
 		return nil
 	}
-	c := r.def.columns().Columns[x.Slot]
+	slot, ok := x.LocalSlot()
+	if !ok {
+		return dberr.Internal(fmt.Errorf("bind: exprRule.column called on expression without a local slot"))
+	}
+	c := r.def.columns().Columns[slot]
 	if why := r.refuse(c); why != "" {
 		//msgcheck:allow the message holds the names of columns, an offset, and a constant rule, which the rule allows
 		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("%s reads the column %s at the offset %d; %s", r.what, c.Name, at, why))

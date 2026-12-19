@@ -52,38 +52,62 @@ type Interval struct {
 // comparison x when x is a comparison of arithmetic that bounds a column of
 // t, in a scan at at.
 func arithBound(x *bind.Expr, t *bind.Table, at Place) (int, *ArithBound, bool) {
-	if x.Form != bind.FormCompare {
-		return 0, nil, false
+	type res struct {
+		pos int
+		ab  *ArithBound
+		ok  bool
 	}
-	other, ok := flipped[x.Op]
-	if !ok {
-		return 0, nil, false
-	}
-	sides := [2]struct {
-		sum, other *bind.Expr
-		op         syntax.BinaryOp
-	}{{x.Args[0], x.Args[1], x.Op}, {x.Args[1], x.Args[0], other}}
-	for _, s := range sides {
-		aop, a, b, ok := s.sum.Additive()
-		if !ok || !boundExprs(t, at, s.other) {
-			continue
-		}
-		pos, rising := 0, true
-		switch {
-		case colOf(a, t, at, &pos) && boundExprs(t, at, b):
-		case aop == syntax.OpAdd && colOf(b, t, at, &pos) && boundExprs(t, at, a):
-		case aop == syntax.OpSub && colOf(b, t, at, &pos) && boundExprs(t, at, a):
-			rising = false
-		default:
-			continue
-		}
-		typ := t.Def.Columns[pos].Type
-		if _, ok := domainOf(typ); !ok {
-			continue
-		}
-		return pos, &ArithBound{Sum: s.sum, Other: s.other, Op: s.op, Slot: at.Offset + pos, Type: typ, Rising: rising}, true
-	}
-	return 0, nil, false
+	r := bind.MatchExprForm(x.Form(), bind.ExprFormCases[res]{
+		Compare: func(f bind.CompareForm) res {
+			other, ok := flipped[f.Op]
+			if !ok {
+				return res{}
+			}
+			sides := [2]struct {
+				sum, other *bind.Expr
+				op         syntax.BinaryOp
+			}{{f.Left, f.Right, f.Op}, {f.Right, f.Left, other}}
+			for _, s := range sides {
+				add, ok := s.sum.Additive().Get()
+				if !ok || !boundExprs(t, at, s.other) {
+					continue
+				}
+				pos, rising := 0, true
+				switch {
+				case colOf(add.X, t, at, &pos) && boundExprs(t, at, add.Y):
+				case add.Op == syntax.OpAdd && colOf(add.Y, t, at, &pos) && boundExprs(t, at, add.X):
+				case add.Op == syntax.OpSub && colOf(add.Y, t, at, &pos) && boundExprs(t, at, add.X):
+					rising = false
+				default:
+					continue
+				}
+				typ := t.Def.Columns[pos].Type
+				if _, ok := domainOf(typ); !ok {
+					continue
+				}
+				return res{pos: pos, ab: &ArithBound{Sum: s.sum, Other: s.other, Op: s.op, Slot: at.Offset + pos, Type: typ, Rising: rising}, ok: true}
+			}
+			return res{}
+		},
+		Other:        func(bind.OtherForm) res { return res{} },
+		And:          func(bind.AndForm) res { return res{} },
+		Or:           func(bind.OrForm) res { return res{} },
+		Not:          func(bind.NotForm) res { return res{} },
+		Between:      func(bind.BetweenForm) res { return res{} },
+		In:           func(bind.InForm) res { return res{} },
+		IsNull:       func(bind.IsNullForm) res { return res{} },
+		Negated:      func(bind.NegatedForm) res { return res{} },
+		Has:          func(bind.HasForm) res { return res{} },
+		Optional:     func(bind.OptionalForm) res { return res{} },
+		TupleIn:      func(bind.TupleInForm) res { return res{} },
+		InQuery:      func(bind.InQueryForm) res { return res{} },
+		TupleInQuery: func(bind.TupleInQueryForm) res { return res{} },
+		Exists:       func(bind.ExistsForm) res { return res{} },
+		Subquery:     func(bind.SubqueryForm) res { return res{} },
+		Const:        func(bind.ConstLeaf) res { return res{} },
+		Param:        func(bind.ParamLeaf) res { return res{} },
+	})
+	return r.pos, r.ab, r.ok
 }
 
 // colOf reports whether x is a column of t alone, and puts its position in

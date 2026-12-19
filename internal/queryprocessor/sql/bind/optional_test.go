@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // controls returns the names of the parameters that control each OPTIONAL
@@ -74,15 +75,15 @@ func TestSetKeepsTheOptionalItemOfEachAssignment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := st.(*Update).Optional; !slices.Equal(got, []int{0, 1}) {
-		t.Errorf("Update.Optional = %v, want [0 1]", got)
+	if got := st.(*Update).Optional; !slices.Equal(got, []opt.Val[OptionalID]{opt.None[OptionalID](), opt.Some(OptionalID(0))}) {
+		t.Errorf("Update.Optional = %v, want [None Some(0)]", got)
 	}
 	st, err = bindIn(t, "INSERT INTO t (id, name) VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET OPTIONAL name = $a, note = 'y'", c, c)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := st.(*Insert).OnConflict.Update.Optional; !slices.Equal(got, []int{1, 0}) {
-		t.Errorf("ConflictUpdate.Optional = %v, want [1 0]", got)
+	if got := st.(*Insert).OnConflict.Update.Optional; !slices.Equal(got, []opt.Val[OptionalID]{opt.Some(OptionalID(0)), opt.None[OptionalID]()}) {
+		t.Errorf("ConflictUpdate.Optional = %v, want [Some(0) None]", got)
 	}
 }
 
@@ -159,8 +160,8 @@ func TestMaskOfOmitsTheItemsWhoseParametersTheRequestOmits(t *testing.T) {
 			t.Fatalf("MaskOf with the omitted parameters %v: %v", tc.omitted, err)
 		}
 		for i, want := range tc.want {
-			if m.Omitted(i) != want {
-				t.Errorf("MaskOf with the omitted parameters %v omits the item %d: %v, want %v", tc.omitted, i, m.Omitted(i), want)
+			if m.Omitted(OptionalID(i)) != want {
+				t.Errorf("MaskOf with the omitted parameters %v omits the item %d: %v, want %v", tc.omitted, i, m.Omitted(OptionalID(i)), want)
 			}
 		}
 	}
@@ -173,8 +174,8 @@ func TestMaskOfOmitsTheItemsWhoseParametersTheRequestOmits(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := range many {
-		if m.Omitted(i) != (i%2 == 1) {
-			t.Errorf("the item %d of 130 is omitted: %v, want %v", i, m.Omitted(i), i%2 == 1)
+		if m.Omitted(OptionalID(i)) != (i%2 == 1) {
+			t.Errorf("the item %d of 130 is omitted: %v, want %v", i, m.Omitted(OptionalID(i)), i%2 == 1)
 		}
 	}
 	if OptionalMask(nil).Omitted(3) {
@@ -257,10 +258,14 @@ func TestAnAggregateCarriesItsOptionalItem(t *testing.T) {
 	}
 	var got []int
 	for _, a := range st.(*Select).Aggregates {
-		got = append(got, a.Optional)
+		if id, ok := a.Optional.Get(); ok {
+			got = append(got, int(id))
+		} else {
+			got = append(got, -1)
+		}
 	}
 	slices.Sort(got)
-	if want := []int{0, 0, 1}; !slices.Equal(got, want) {
+	if want := []int{-1, -1, 0}; !slices.Equal(got, want) {
 		t.Errorf("the aggregates carry the items %v, want %v", got, want)
 	}
 }

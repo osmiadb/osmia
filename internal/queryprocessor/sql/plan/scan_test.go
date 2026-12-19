@@ -229,13 +229,13 @@ func TestAVolatileExpressionNarrowsNoRange(t *testing.T) {
 		operand func(where *bind.Expr) *bind.Expr
 		columns []string
 	}{
-		{"a = 1", func(w *bind.Expr) *bind.Expr { return w.Args[1] }, nil},
-		{"1 = a", func(w *bind.Expr) *bind.Expr { return w.Args[0] }, nil},
-		{"a = 1 AND b = 'x'", func(w *bind.Expr) *bind.Expr { return w.Args[1].Args[1] }, []string{"a"}},
-		{"a = 1 AND b = 'x'", func(w *bind.Expr) *bind.Expr { return w.Args[0].Args[1] }, nil},
-		{"a > 1 AND a < 5", func(w *bind.Expr) *bind.Expr { return w.Args[0].Args[1] }, []string{"a"}},
-		{"a IN (1, 2)", func(w *bind.Expr) *bind.Expr { return w.Args[2] }, nil},
-		{"a IN (1, 2) AND a = 3", func(w *bind.Expr) *bind.Expr { return w.Args[0].Args[1] }, []string{"a"}},
+		{"a = 1", func(w *bind.Expr) *bind.Expr { return w.Form().(bind.CompareForm).Right }, nil},
+		{"1 = a", func(w *bind.Expr) *bind.Expr { return w.Form().(bind.CompareForm).Left }, nil},
+		{"a = 1 AND b = 'x'", func(w *bind.Expr) *bind.Expr { return w.Form().(bind.AndForm).Terms[1].Form().(bind.CompareForm).Right }, []string{"a"}},
+		{"a = 1 AND b = 'x'", func(w *bind.Expr) *bind.Expr { return w.Form().(bind.AndForm).Terms[0].Form().(bind.CompareForm).Right }, nil},
+		{"a > 1 AND a < 5", func(w *bind.Expr) *bind.Expr { return w.Form().(bind.AndForm).Terms[0].Form().(bind.CompareForm).Right }, []string{"a"}},
+		{"a IN (1, 2)", func(w *bind.Expr) *bind.Expr { return w.Form().(bind.InForm).List[1] }, nil},
+		{"a IN (1, 2) AND a = 3", func(w *bind.Expr) *bind.Expr { return w.Form().(bind.AndForm).Terms[0].Form().(bind.InForm).List[0] }, []string{"a"}},
 	} {
 		sel := boundOf(t, tbl, "SELECT * FROM t WHERE "+c.where, nil).(*bind.Select)
 		c.operand(sel.Where).Volatile = true

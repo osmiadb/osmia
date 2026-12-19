@@ -107,7 +107,7 @@ func (r *run) feedRow(n *plan.Group, env *bind.Env, all *groups, row []types.Val
 		return err
 	}
 	for i, a := range n.Aggregates {
-		if a.Optional > 0 && env.Omitted.Omitted(a.Optional-1) {
+		if id, ok := a.Optional.Get(); ok && env.Omitted.Omitted(id) {
 			continue
 		}
 		if a.Filter != nil {

@@ -162,8 +162,9 @@ func TestTheNodesOfAQueryRunItsClausesInOneOrder(t *testing.T) {
 	}
 	p := Build(selectOf(t, c, "SELECT x + 1 AS y FROM u, unnest(ARRAY[u.a]) AS x ORDER BY y, u.id")).(*Select)
 	sort := p.Root.(*Project).Input.(*Sort)
-	if sort.Input.Width() != 3 || sort.Width() != 5 || p.Root.(*Project).Items[0].Slot != 3 {
-		t.Errorf("the sort has the widths %d and %d, and the item reads the slot %d; want 3, 5, and the slot 3 of the first key", sort.Input.Width(), sort.Width(), p.Root.(*Project).Items[0].Slot)
+	itemSlot, _ := p.Root.(*Project).Items[0].LocalSlot()
+	if sort.Input.Width() != 3 || sort.Width() != 5 || itemSlot != 3 {
+		t.Errorf("the sort has the widths %d and %d, and the item reads the slot %d; want 3, 5, and the slot 3 of the first key", sort.Input.Width(), sort.Width(), itemSlot)
 	}
 }
 

@@ -51,9 +51,9 @@ func (q *stubPathQueries) Run(*Subquery, []types.Value, *Env, func([]types.Value
 
 func (q *stubPathQueries) SubqueryCache() *SubqueryCache { return NewSubqueryCache(testStatement()) }
 
-func (*stubPathQueries) SemiMode(*SemiJoin, *Env) (SemiMode, error) { return SemiUnchosen, nil }
+func (*stubPathQueries) SemiMode(SemiJoin, *Env) (SemiMode, error) { return SemiUnchosen, nil }
 
-func (*stubPathQueries) ProbeSemi(*SemiJoin, []types.Value, []types.Value, *Env) (bool, error) {
+func (*stubPathQueries) ProbeSemi(SemiJoin, []types.Value, []types.Value, *Env) (bool, error) {
 	return false, nil
 }
 

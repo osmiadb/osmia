@@ -84,7 +84,7 @@ func (r *run) sort(n *plan.Sort, env *bind.Env, left []types.Value, out emit) er
 				b.keys = b.keys[:at]
 				return false, err
 			}
-			if k.Value.Slot < 0 {
+			if _, ok := k.Value.LocalSlot(); !ok {
 				s := account.ValueMemorySize(v)
 				keySize += s
 				computedKeySize += s
@@ -253,7 +253,7 @@ func (t *topHeap[T]) offer(item T, row []types.Value, size int, env *bind.Env) e
 		if err != nil {
 			return err
 		}
-		if key.Value.Slot < 0 {
+		if _, ok := key.Value.LocalSlot(); !ok {
 			s := account.ValueMemorySize(v)
 			keySize += s
 			computedKeySize += s

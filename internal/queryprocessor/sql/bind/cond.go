@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -300,8 +301,8 @@ func compileNullif(b binder, e *syntax.Call, sc *scope, want expect) (*Expr, err
 // compileBetween checks X [NOT] BETWEEN Low AND High. Its operands have a
 // type with an order. X BETWEEN Low AND High is TRUE when Low <= X and X <=
 // High, and NULL when an operand is NULL. NOT BETWEEN is its negation.
-// BETWEEN without NOT has the form FormBetween, with the operands X, Low,
-// and High in Args, for the planner.
+// BETWEEN without NOT has BetweenForm, and NOT BETWEEN has NegatedForm with
+// NegatedBetween.
 func (b binder) compileBetween(e *syntax.Between, sc *scope) (*Expr, error) {
 	es := []syntax.Expr{e.X, e.Low, e.High}
 	xs, err := b.compileAlike(es, sc)
@@ -340,9 +341,9 @@ func (b binder) compileBetween(e *syntax.Between, sc *scope) (*Expr, error) {
 		return types.BoolValue(in != e.Not), nil
 	}, v, low, high)
 	if e.Not {
-		x.negates = &negation{form: FormBetween, args: xs}
+		x.form = NegatedForm{Of: NegatedBetween, Args: xs}
 	} else {
-		x.Form, x.Args = FormBetween, xs
+		x.form = BetweenForm{X: v, Low: low, High: high}
 	}
 	return x, nil
 }
@@ -351,7 +352,7 @@ func (b binder) compileBetween(e *syntax.Between, sc *scope) (*Expr, error) {
 // compare with X as the operands of =. IN is TRUE when X = a value is TRUE,
 // else UNKNOWN when X = a value is UNKNOWN, and FALSE otherwise. NOT IN is
 // its negation. It evaluates X once, and each value of the list. IN
-// without NOT has the form FormIn, with the operands X and the values. The
+// IN without NOT has InForm, and NOT IN has NegatedForm with NegatedIn.
 // check of IN with a subquery is compileInQuery, and of IN with a tuple on
 // its left compileTupleIn.
 func (b binder) compileIn(e *syntax.In, sc *scope) (*Expr, error) {
@@ -408,9 +409,9 @@ func (b binder) compileIn(e *syntax.In, sc *scope) (*Expr, error) {
 		return truthValue(t), nil
 	}, xs...)
 	if e.Not {
-		x.negates = &negation{form: FormIn, args: xs}
+		x.form = NegatedForm{Of: NegatedIn, Args: xs}
 	} else {
-		x.Form, x.Args = FormIn, xs
+		x.form = InForm{X: v, List: list}
 	}
 	return x, nil
 }
@@ -573,20 +574,20 @@ func (b binder) compileConcat(e *syntax.Chain, sc *scope, want expect) (*Expr, e
 }
 
 // inOptional calls check with a binder inside the OPTIONAL item at the
-// offset at of the text, and returns 1 + the index of the item. A parameter
+// offset at of the text, and returns its 0-based OptionalID. A parameter
 // that check meets belongs to the item. The first call for an offset adds
 // the item, and a later call checks the same item again.
-func (b binder) inOptional(at int, check func(b binder) error) (int, error) {
+func (b binder) inOptional(at int, check func(b binder) error) (OptionalID, error) {
 	item, ok := b.optionalAt[at]
 	if !ok {
+		item = OptionalID(len(b.optionals))
 		b.optionals = append(b.optionals, at)
-		item = len(b.optionals)
 		if b.optionalAt == nil {
-			b.optionalAt = map[int]int{}
+			b.optionalAt = map[int]OptionalID{}
 		}
 		b.optionalAt[at] = item
 	}
-	b.optional = item
+	b.optional = opt.Some(item)
 	return item, check(b)
 }
 
@@ -605,11 +606,11 @@ func (b binder) compileOptional(e *syntax.Optional, sc *scope) (*Expr, error) {
 		return nil, err
 	}
 	x := newExpr(cond.typ, func(row []types.Value, env *Env) (types.Value, error) {
-		if env.Omitted.Omitted(item - 1) {
+		if env.Omitted.Omitted(item) {
 			return types.BoolValue(true), nil
 		}
 		return cond.eval(row, env)
 	}, cond)
-	x.Form, x.Args, x.Optional = FormOptional, []*Expr{cond}, item
+	x.form = OptionalForm{Item: item, Cond: cond}
 	return x, nil
 }

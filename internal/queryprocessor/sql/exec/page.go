@@ -487,13 +487,25 @@ func buildPageBoundary(pp *plan.PagePlan, rng access.Range, tok decodedPageToken
 		}
 	}
 	for i, k := range pp.Order {
-		if k.Value.Slot >= 0 {
-			b.ColValues[k.Value.Slot] = tok.values[i]
-			b.HasCol[k.Value.Slot] = true
-		} else if lp, ok := k.Value.LinkCol.DirectLocalPos(0); ok {
-			b.ColValues[lp] = tok.values[i]
-			b.HasCol[lp] = true
+		o, ok := k.Value.Origin.Get()
+		if !ok {
+			continue
 		}
+		bind.MatchColumnOrigin(o, bind.ColumnOriginCases[struct{}]{
+			Local: func(slot int) struct{} {
+				b.ColValues[slot] = tok.values[i]
+				b.HasCol[slot] = true
+				return struct{}{}
+			},
+			Outer: func(int) struct{} { return struct{}{} },
+			Link: func(lc *bind.LinkColumn) struct{} {
+				if lp, ok := lc.DirectLocalPos(0); ok {
+					b.ColValues[lp] = tok.values[i]
+					b.HasCol[lp] = true
+				}
+				return struct{}{}
+			},
+		})
 	}
 	for pos, isOne := range pp.OneCol {
 		if isOne && !b.HasCol[pos] {
@@ -756,11 +768,23 @@ func buildBitmapPageBoundary(pp *plan.PagePlan, tok decodedPageToken) *access.Bi
 	def := pp.Scan.Table.Def
 	valByPos := make([]types.Value, len(def.Columns))
 	for i, k := range pp.Order {
-		if k.Value.Slot >= 0 {
-			valByPos[k.Value.Slot] = tok.values[i]
-		} else if lp, ok := k.Value.LinkCol.DirectLocalPos(0); ok {
-			valByPos[lp] = tok.values[i]
+		o, ok := k.Value.Origin.Get()
+		if !ok {
+			continue
 		}
+		bind.MatchColumnOrigin(o, bind.ColumnOriginCases[struct{}]{
+			Local: func(slot int) struct{} {
+				valByPos[slot] = tok.values[i]
+				return struct{}{}
+			},
+			Outer: func(int) struct{} { return struct{}{} },
+			Link: func(lc *bind.LinkColumn) struct{} {
+				if lp, ok := lc.DirectLocalPos(0); ok {
+					valByPos[lp] = tok.values[i]
+				}
+				return struct{}{}
+			},
+		})
 	}
 	pkVals := make([]types.Value, len(def.PrimaryKey.Columns))
 	for i, id := range def.PrimaryKey.Columns {
@@ -1369,7 +1393,7 @@ func (r *run) runHeapPage(pp *plan.PagePlan, scan func(fn func(row access.Row, s
 func orderKeysMemorySize(order []bind.SortKey, keys []types.Value) int {
 	n := 0
 	for i, k := range order {
-		if k.Value.Slot < 0 {
+		if _, ok := k.Value.LocalSlot(); !ok {
 			n += account.ValueMemorySize(keys[i])
 		} else {
 			n += account.ValueSlotBytes

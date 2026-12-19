@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -56,9 +57,6 @@ type Subquery struct {
 	// Optional is true when each place that runs the subquery is inside an
 	// OPTIONAL item: a run that omits the items does not run it.
 	Optional bool
-	// gates holds the places that run the subquery: the place of its text,
-	// or each item of FROM that names it, for a query of WITH.
-	gates []gate
 }
 
 // gate is a place of a statement that runs a subquery or reads a path. in
@@ -71,7 +69,7 @@ type gate struct {
 }
 
 // gate returns the place that the binder checks.
-func (b binder) gate() gate { return gate{in: b.in, optional: b.optional > 0} }
+func (b binder) gate() gate { return gate{in: b.in, optional: b.optional.IsSome()} }
 
 // prune drops the subqueries and the paths of the statement that no place
 // of the statement runs, and gives the others their Index in the order in
@@ -85,7 +83,7 @@ func (b binder) prune() {
 	run := func(q *Subquery) bool {
 		v, ok := memo[q]
 		if !ok {
-			v = runs(q.gates)
+			v = runs(b.subqueryGates[q])
 			memo[q] = v
 		}
 		return v
@@ -97,7 +95,7 @@ func (b binder) prune() {
 	for i, q := range b.subqueries {
 		q.Index = i
 	}
-	b.paths = slices.DeleteFunc(b.paths, func(p *Path) bool { return !runs(p.gates) })
+	b.paths = slices.DeleteFunc(b.paths, func(p *Path) bool { return !runs(b.pathGates[p]) })
 	for i, p := range b.paths {
 		p.Index = i
 	}
@@ -106,7 +104,8 @@ func (b binder) prune() {
 // resolveOptional sets Optional of each subquery and of each path of the
 // statement, after prune: a place runs only under an OPTIONAL item when it
 // is inside one, or when its subquery runs only under such items. A place
-// in a subquery that prune dropped runs nothing.
+// in a subquery that prune dropped runs nothing. It discards the bind-only
+// gate maps before returning.
 func (b binder) resolveOptional() {
 	live := make(map[*Subquery]bool, len(b.subqueries))
 	for _, q := range b.subqueries {
@@ -117,7 +116,7 @@ func (b binder) resolveOptional() {
 	optional := func(q *Subquery) bool {
 		v, ok := memo[q]
 		if !ok {
-			v = gated(q.gates)
+			v = gated(b.subqueryGates[q])
 			memo[q] = v
 		}
 		return v
@@ -139,8 +138,10 @@ func (b binder) resolveOptional() {
 		q.Optional = optional(q)
 	}
 	for _, p := range b.paths {
-		p.Optional = gated(p.gates)
+		p.Optional = gated(b.pathGates[p])
 	}
+	b.subqueryGates = nil
+	b.pathGates = nil
 }
 
 // UsedType is a nominal type referenced directly by a statement (such as in
@@ -205,7 +206,10 @@ func (b binder) subqueryWithInTarget(q *syntax.Query, sc *scope, target types.Ty
 // the place is a gate of sq, and the subquery that holds the place is
 // Volatile when sq is.
 func (b binder) runs(sq *Subquery) {
-	sq.gates = append(sq.gates, b.gate())
+	if b.subqueryGates == nil {
+		b.subqueryGates = map[*Subquery][]gate{}
+	}
+	b.subqueryGates[sq] = append(b.subqueryGates[sq], b.gate())
 	if sq.Volatile && b.in != nil {
 		b.in.Volatile = true
 	}
@@ -276,8 +280,8 @@ func oneColumn(q *Subquery, what string, at int) (Column, error) {
 // compileExists checks EXISTS (subquery) in the scope sc. EXISTS is TRUE
 // when the subquery has a row, and FALSE otherwise: it is never NULL. The
 // subquery stops at its first row, and can have any number of columns. It
-// has the form FormExists, and a semi-join reads its rows when the check of
-// WHERE makes one (semijoin.go).
+// has ExistsForm, and a semi-join reads its rows when the check of WHERE
+// makes one (semijoin.go).
 func (b binder) compileExists(e *syntax.Exists, sc *scope) (*Expr, error) {
 	q, err := b.subquery(e.Query, sc)
 	if err != nil {
@@ -285,8 +289,8 @@ func (b binder) compileExists(e *syntax.Exists, sc *scope) (*Expr, error) {
 	}
 	var x *Expr
 	x = q.expr(types.Of(types.Bool), func(row []types.Value, env *Env) (types.Value, error) {
-		if x.Semi != nil {
-			return x.Semi.eval(row, env)
+		if sj, ok := x.Semi().Get(); ok {
+			return sj.eval(row, env)
 		}
 		found, err := keep(q, BoolSlot(q), env, func(func(int) error) (bool, error) {
 			found := false
@@ -301,8 +305,8 @@ func (b binder) compileExists(e *syntax.Exists, sc *scope) (*Expr, error) {
 		}
 		return types.BoolValue(found), nil
 	})
-	x.Form = FormExists
-	x.semiMake = func() *SemiJoin { return b.semiExists(q, sc) }
+	x.form = ExistsForm{}
+	b.recordSemiMaker(x, func() opt.Val[SemiJoin] { return b.semiExists(q, sc) })
 	return x, nil
 }
 
@@ -379,7 +383,7 @@ func (b binder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, error)
 			return v, err
 		})
 	})
-	x.Query = q
+	x.form = SubqueryForm{Query: q}
 	return x, nil
 }
 
@@ -433,7 +437,8 @@ func (b binder) compileInQuery(e *syntax.In, sc *scope) (*Expr, error) {
 			if err != nil {
 				return types.Value{}, err
 			}
-			return in.Semi.eval(row, env)
+			sj, _ := in.Semi().Get()
+			return sj.eval(row, env)
 		}
 		a, err := x.eval(row, env)
 		if err != nil {
@@ -449,8 +454,8 @@ func (b binder) compileInQuery(e *syntax.In, sc *scope) (*Expr, error) {
 		return truthValue(t), nil
 	}, x)
 	if !e.Not {
-		in.Form, in.Args, in.Query = FormInQuery, []*Expr{x}, q
-		in.semiMake = func() *SemiJoin { return b.semiIn([]*Expr{x}, q, sc).of(in) }
+		in.form = InQueryForm{X: x, Query: q}
+		b.recordSemiMaker(in, func() opt.Val[SemiJoin] { return b.semiIn([]*Expr{x}, q, sc) })
 	}
 	return in, nil
 }
@@ -495,7 +500,30 @@ func (x *Expr) Values(env *Env) ([]types.Value, error) {
 // ValuesWithNull returns the non-NULL values of the Fixed subquery of x (as
 // Values does) and whether the subquery produced a NULL value.
 func (x *Expr) ValuesWithNull(env *Env) ([]types.Value, bool, error) {
-	set, err := keep(x.Query, valueSetSlot(x.Query), env, func(hold func(int) error) (*valueSet, error) { return collectValues(x.Query, nil, env, hold) })
+	q := MatchExprForm(x.Form(), ExprFormCases[*Subquery]{
+		InQuery:      func(f InQueryForm) *Subquery { return f.Query },
+		TupleInQuery: func(f TupleInQueryForm) *Subquery { return f.Query },
+		Subquery:     func(f SubqueryForm) *Subquery { return f.Query },
+		Exists:       func(ExistsForm) *Subquery { return nil },
+		Other:        func(OtherForm) *Subquery { return nil },
+		Compare:      func(CompareForm) *Subquery { return nil },
+		And:          func(AndForm) *Subquery { return nil },
+		Or:           func(OrForm) *Subquery { return nil },
+		Not:          func(NotForm) *Subquery { return nil },
+		Between:      func(BetweenForm) *Subquery { return nil },
+		In:           func(InForm) *Subquery { return nil },
+		IsNull:       func(IsNullForm) *Subquery { return nil },
+		Negated:      func(NegatedForm) *Subquery { return nil },
+		Has:          func(HasForm) *Subquery { return nil },
+		Optional:     func(OptionalForm) *Subquery { return nil },
+		TupleIn:      func(TupleInForm) *Subquery { return nil },
+		Const:        func(ConstLeaf) *Subquery { return nil },
+		Param:        func(ParamLeaf) *Subquery { return nil },
+	})
+	if q == nil {
+		return nil, false, dberr.Internal(fmt.Errorf("bind: ValuesWithNull called on expression form %T without a subquery", x.Form()))
+	}
+	set, err := keep(q, valueSetSlot(q), env, func(hold func(int) error) (*valueSet, error) { return collectValues(q, nil, env, hold) })
 	if err != nil {
 		return nil, false, err
 	}
@@ -575,7 +603,7 @@ func (b binder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, error
 			return v, checkComputed(account.ValueMemorySize(v), "ARRAY(<query>)", e.At)
 		})
 	})
-	x.Query = q
+	x.form = SubqueryForm{Query: q}
 	return x, nil
 }
 

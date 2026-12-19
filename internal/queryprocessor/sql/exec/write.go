@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/drain"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -541,12 +542,12 @@ func (r *run) matched(p *plan.Update, env *bind.Env) (Result, error) {
 }
 
 // usedAssignments returns the indexes of the assignments of SET that a run
-// in env uses, in their order: each assignment without OPTIONAL, whose
-// item in optional is 0, and each whose OPTIONAL item the request sends.
-func usedAssignments(optional []int, env *bind.Env) []int {
+// in env uses, in their order: each assignment without OPTIONAL, and each
+// whose OPTIONAL item the request sends.
+func usedAssignments(optional []opt.Val[bind.OptionalID], env *bind.Env) []int {
 	set := make([]int, 0, len(optional))
 	for i, item := range optional {
-		if item == 0 || !env.Omitted.Omitted(item-1) {
+		if id, ok := item.Get(); !ok || !env.Omitted.Omitted(id) {
 			set = append(set, i)
 		}
 	}

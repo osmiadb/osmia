@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
@@ -32,9 +33,9 @@ type ConflictUpdate struct {
 	// expression.
 	Targets []int
 	Values  []*Expr
-	// Optional holds the OPTIONAL item of each assignment of SET: 1 + the
-	// index of the item, or 0 for an assignment without OPTIONAL.
-	Optional []int
+	// Optional holds the OPTIONAL item of each assignment of SET, or None for
+	// an assignment without OPTIONAL.
+	Optional []opt.Val[OptionalID]
 	// AutoIncrement holds the AUTO_INCREMENT columns that SET writes.
 	AutoIncrement []AutoColumn
 	// Where is the condition of WHERE, or nil.

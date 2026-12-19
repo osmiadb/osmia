@@ -35,7 +35,7 @@ func TestINIsASemiJoinWhenNoConditionOfItsSubqueryCanFail(t *testing.T) {
 	} {
 		sql := "SELECT id FROM t WHERE id IN (SELECT u.id FROM u WHERE " + q.where + ")"
 		sel := selectIn(t, sql, c)
-		if got := sel.Where.Semi != nil; got != q.semi {
+		if got := sel.Where.Semi().IsSome(); got != q.semi {
 			t.Errorf("%s is a semi-join: %v, want %v", sql, got, q.semi)
 		}
 	}

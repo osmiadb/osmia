@@ -161,7 +161,7 @@ func cover(p Plan) {
 // not conflict with the run.
 func (s *Scan) ColumnsIn(env *bind.Env) []int {
 	omits := func(pos int) bool {
-		return s.Table.Reads.Omits(pos, func(item int) bool { return env.Omitted.Omitted(item) })
+		return s.Table.Reads.Omits(pos, func(item bind.OptionalID) bool { return env.Omitted.Omitted(item) })
 	}
 	if !slices.ContainsFunc(s.Columns, omits) {
 		return s.Columns

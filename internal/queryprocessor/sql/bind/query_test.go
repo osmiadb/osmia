@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -98,16 +99,21 @@ func TestTheRowOfAQueryHoldsTheColumnsOfTheItemsOfFromInTheirOrder(t *testing.T)
 		t.Errorf("the items are at the offsets %d and %d, want the order of the statement", sel.From[0].At, sel.From[1].At)
 	}
 	for i, want := range []struct {
-		slot int
+		slot opt.Val[int]
 		deps Deps
 	}{
-		{3, Deps{Items: 2}},
-		{1, Deps{Items: 1}},
-		{-1, Deps{}},
-		{-1, Deps{Items: 1}},
+		{opt.Some(3), Deps{Items: 2}},
+		{opt.Some(1), Deps{Items: 1}},
+		{opt.None[int](), Deps{}},
+		{opt.None[int](), Deps{Items: 1}},
 	} {
-		if x := sel.Items[i]; x.Slot != want.slot || x.Deps != want.deps {
-			t.Errorf("the item %d reads the slot %d with %+v, want the slot %d with %+v", i, x.Slot, x.Deps, want.slot, want.deps)
+		slot, ok := sel.Items[i].LocalSlot()
+		var got opt.Val[int]
+		if ok {
+			got = opt.Some(slot)
+		}
+		if x := sel.Items[i]; got != want.slot || x.Deps != want.deps {
+			t.Errorf("the item %d reads the slot %v with %+v, want the slot %v with %+v", i, got, x.Deps, want.slot, want.deps)
 		}
 	}
 	if sel.Where.Deps != (Deps{Items: 1}) {
@@ -237,11 +243,11 @@ func (r *oneScan) Run(q *Subquery, row []types.Value, env *Env, fn func(row []ty
 func (r *oneScan) SubqueryCache() *SubqueryCache { return NewSubqueryCache(testStatement()) }
 
 // Follow finds no row: the tests of oneScan follow no path.
-func (*oneScan) SemiMode(*SemiJoin, *Env) (SemiMode, error) { return SemiUnchosen, nil }
+func (*oneScan) SemiMode(SemiJoin, *Env) (SemiMode, error) { return SemiUnchosen, nil }
 
 // ProbeSemi runs the Probe of s for the row of the key key, as the executor
 // does for a statement that chose for no semi-join.
-func (r *oneScan) ProbeSemi(s *SemiJoin, key, row []types.Value, env *Env) (bool, error) {
+func (r *oneScan) ProbeSemi(s SemiJoin, key, row []types.Value, env *Env) (bool, error) {
 	found := false
 	err := r.Run(s.Probe, s.ProbeFrame(key, row), env, func([]types.Value, int) (bool, error) {
 		found = true
@@ -419,8 +425,10 @@ func TestOrderByReadsTheRowsOfTheResultWhenAStepSaysSo(t *testing.T) {
 	if keys, err = b.orderBy(q.OrderBy, sel); err != nil {
 		t.Fatal(err)
 	}
-	if !sel.query.OrderByResult || keys[0].Value.Slot != 1 || !keys[0].Desc || keys[1].Value.Slot != 0 {
-		t.Errorf("ORDER BY of the rows of the result binds to the slots %d and %d, want 1 and 0", keys[0].Value.Slot, keys[1].Value.Slot)
+	s0, _ := keys[0].Value.LocalSlot()
+	s1, _ := keys[1].Value.LocalSlot()
+	if !sel.query.OrderByResult || s0 != 1 || !keys[0].Desc || s1 != 0 {
+		t.Errorf("ORDER BY of the rows of the result binds to the slots %d and %d, want 1 and 0", s0, s1)
 	}
 	row := []types.Value{types.StringValue("a"), types.Int64Value(8), types.Int64Value(7)}
 	if v, err := keys[2].Value.Eval(row, &Env{Work: unlimited{}}); err != nil || v.AsInt64() != 14 {
@@ -457,7 +465,7 @@ func TestOrderByReadsTheRowsOfTheResultWhenAStepSaysSo(t *testing.T) {
 	}
 	if defScope, lvl, m, _, err := second.resolveMember(ref("o", "name")); err != nil {
 		t.Errorf("the sibling scope resolves o.name: %v", err)
-	} else if x, err := defScope.read(columnRef{rel: m.rel, pos: m.pos}, lvl, 0, 0); err != nil || !x.Deps.Outer || first.level.outer != (Deps{Items: 1}) {
+	} else if x, err := defScope.read(columnRef{rel: m.rel, pos: m.pos}, lvl, 0, opt.None[OptionalID]()); err != nil || !x.Deps.Outer || first.level.outer != (Deps{Items: 1}) {
 		t.Errorf("the sibling scope resolves o.name to %+v, %v, and the level reads %+v; want a column of the level outside, and its first item", x, err, first.level.outer)
 	}
 }

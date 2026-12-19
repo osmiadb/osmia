@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -91,9 +92,8 @@ type memberRef struct {
 
 // expr returns the expression that reads the column c from the row of the
 // query level that is level levels out. 0 is the level of the expression.
-// The read belongs to the OPTIONAL item item - 1, or to no item when item
-// is 0.
-func (c columnRef) expr(level, item int) *Expr {
+// The read belongs to item, or to no OPTIONAL item when item is absent.
+func (c columnRef) expr(level int, item opt.Val[OptionalID]) *Expr {
 	col := c.rel.columns[c.pos]
 	if pos := c.pos - c.rel.eventBase; pos >= 0 {
 		c.rel.reads.add(pos, item)
@@ -299,10 +299,10 @@ func columnNotFound(name string, at int) error {
 
 // read returns the expression that reads the column c of the level of s
 // from the level that is level levels in from it, as columnRef.expr does,
-// for the OPTIONAL item item - 1, or for no item when item is 0. A scope of
-// a grouped query reads it from the row of a group, where it can fail at
-// the offset at.
-func (s *scope) read(c columnRef, level, at, item int) (*Expr, error) {
+// for item (or no OPTIONAL item when item is absent). A scope of a grouped
+// query reads it from the row of a group, where it can fail at the offset
+// at.
+func (s *scope) read(c columnRef, level, at int, item opt.Val[OptionalID]) (*Expr, error) {
 	if s.level.reads != nil {
 		s.level.reads[c.rel.offset+c.pos] = true
 	}

@@ -3,6 +3,7 @@ package bind
 import (
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -44,21 +45,21 @@ import (
 // rows, or not at all. A CROSS TENANT query has no semi-join.
 //
 // The binder checks a term of WHERE before it knows that the term is in
-// the top-level AND, so IN and EXISTS keep the way to make their semi-join
-// (Expr.semiMake), and the check of WHERE makes it for its top-level terms
-// (semiTerms).
+// the top-level AND, so IN and EXISTS record their semi-join constructor in
+// bindAccumulator.semiMakers, and b.semiTerms runs it for the top-level terms.
 
-// SemiJoin is a semi-join of an expression of the form FormInQuery,
-// FormTupleInQuery, or FormExists.
+// SemiJoin is a semi-join of an InQueryForm, TupleInQueryForm, or ExistsForm.
 type SemiJoin struct {
+	// ID uniquely identifies this SemiJoin within its bound statement.
+	ID SemiJoinID
 	// Outer holds the expressions of the key of a row of the level of the
 	// semi-join. They read no subquery and no path, and are not Volatile.
 	Outer []*Expr
-	// In is the condition Outer IN (Pull), of the form FormInQuery for one
-	// expression of Outer and FormTupleInQuery for more: the expression of
-	// IN itself, and for EXISTS a condition that the statement does not
-	// evaluate, by which the planner narrows the scan of the level as it
-	// narrows a scan by IN.
+	// In is the condition Outer IN (Pull), of InQueryForm for one expression
+	// of Outer and TupleInQueryForm for more: the expression of IN itself,
+	// and for EXISTS a condition that the statement does not evaluate, by
+	// which the planner narrows the scan of the level as it narrows a scan by
+	// IN.
 	In *Expr
 	// Pull is a Fixed subquery that gives a row of the inner key of each
 	// inner row, its columns in the order of Outer.
@@ -70,6 +71,18 @@ type SemiJoin struct {
 	// the level around it, and false when it reads the row of the level of
 	// the semi-join.
 	keyFrame bool
+}
+
+func (b binder) nextSemiID() SemiJoinID {
+	b.nextSemi++
+	return b.nextSemi
+}
+
+func (b binder) recordSemiMaker(x *Expr, makeSemi func() opt.Val[SemiJoin]) {
+	if b.semiMakers == nil {
+		b.semiMakers = map[*Expr]func() opt.Val[SemiJoin]{}
+	}
+	b.semiMakers[x] = makeSemi
 }
 
 // SemiMode is the way that the scan of the level of a semi-join reads its
@@ -88,7 +101,7 @@ const (
 
 // ProbeFrame returns the row of the level around Probe for the key key of
 // the row row of the level of s.
-func (s *SemiJoin) ProbeFrame(key, row []types.Value) []types.Value {
+func (s SemiJoin) ProbeFrame(key, row []types.Value) []types.Value {
 	if s.keyFrame {
 		return key
 	}
@@ -97,11 +110,11 @@ func (s *SemiJoin) ProbeFrame(key, row []types.Value) []types.Value {
 
 // RowKey returns the key of a row r of Pull as a value: the value of its
 // column, or the tuple of its values.
-func (s *SemiJoin) RowKey(r []types.Value) types.Value { return s.Pull.rowValue(r) }
+func (s SemiJoin) RowKey(r []types.Value) types.Value { return s.Pull.rowValue(r) }
 
 // key returns the values of Outer for the row row in env, and whether one of
 // them holds NULL: such a key equals no inner key.
-func (s *SemiJoin) key(row []types.Value, env *Env) (key []types.Value, null bool, err error) {
+func (s SemiJoin) key(row []types.Value, env *Env) (key []types.Value, null bool, err error) {
 	key = make([]types.Value, len(s.Outer))
 	for i, x := range s.Outer {
 		if key[i], err = x.eval(row, env); err != nil {
@@ -113,7 +126,7 @@ func (s *SemiJoin) key(row []types.Value, env *Env) (key []types.Value, null boo
 }
 
 // keyValue returns the key key as a value of the set of Pull.
-func (s *SemiJoin) keyValue(key []types.Value) types.Value {
+func (s SemiJoin) keyValue(key []types.Value) types.Value {
 	if len(key) == 1 {
 		return key[0]
 	}
@@ -121,7 +134,7 @@ func (s *SemiJoin) keyValue(key []types.Value) types.Value {
 }
 
 // pulled reports whether the kept keys of Pull have the key key.
-func (s *SemiJoin) pulled(key []types.Value, env *Env) (bool, error) {
+func (s SemiJoin) pulled(key []types.Value, env *Env) (bool, error) {
 	t, err := s.Pull.in(s.keyValue(key), nil, env)
 	return t == types.True, err
 }
@@ -171,19 +184,36 @@ func semiCovered(t *Table, cols []int) bool {
 // innerColumn returns the position in the table of the one item of FROM of
 // a query of the column that x reads, when x is a column of that table.
 func innerColumn(x *Expr) (int, bool) {
-	return x.Slot, x.Slot >= 0 && x.Deps == Deps{Items: 1}
+	slot, ok := x.LocalSlot()
+	return slot, ok && x.Deps == Deps{Items: 1}
 }
 
 // andTerms returns the terms of the top-level AND of the condition x, which
 // can be nil.
 func andTerms(x *Expr) []*Expr {
-	switch {
-	case x == nil:
+	if x == nil {
 		return nil
-	case x.Form == FormAnd:
-		return x.Args
 	}
-	return []*Expr{x}
+	return MatchExprForm(x.Form(), ExprFormCases[[]*Expr]{
+		And:          func(f AndForm) []*Expr { return f.Terms },
+		Other:        func(OtherForm) []*Expr { return []*Expr{x} },
+		Compare:      func(CompareForm) []*Expr { return []*Expr{x} },
+		Or:           func(OrForm) []*Expr { return []*Expr{x} },
+		Not:          func(NotForm) []*Expr { return []*Expr{x} },
+		Between:      func(BetweenForm) []*Expr { return []*Expr{x} },
+		In:           func(InForm) []*Expr { return []*Expr{x} },
+		IsNull:       func(IsNullForm) []*Expr { return []*Expr{x} },
+		Negated:      func(NegatedForm) []*Expr { return []*Expr{x} },
+		Has:          func(HasForm) []*Expr { return []*Expr{x} },
+		Optional:     func(OptionalForm) []*Expr { return []*Expr{x} },
+		TupleIn:      func(TupleInForm) []*Expr { return []*Expr{x} },
+		InQuery:      func(InQueryForm) []*Expr { return []*Expr{x} },
+		TupleInQuery: func(TupleInQueryForm) []*Expr { return []*Expr{x} },
+		Exists:       func(ExistsForm) []*Expr { return []*Expr{x} },
+		Subquery:     func(SubqueryForm) []*Expr { return []*Expr{x} },
+		Const:        func(ConstLeaf) []*Expr { return []*Expr{x} },
+		Param:        func(ParamLeaf) []*Expr { return []*Expr{x} },
+	})
 }
 
 // andOf returns the AND of the conditions terms, which it evaluates from the
@@ -216,11 +246,11 @@ func andOf(terms []*Expr) *Expr {
 		}
 		return types.BoolValue(true), nil
 	}, terms...)
-	x.Form, x.Args = FormAnd, terms
+	x.form = AndForm{Terms: terms}
 	return x
 }
 
-// equalOf returns the condition l = r, of the form FormCompare.
+// equalOf returns the condition l = r, of CompareForm.
 func equalOf(l, r *Expr) *Expr {
 	x := newExpr(scalar(types.Bool, holdsNull(l.typ) || holdsNull(r.typ)), func(row []types.Value, env *Env) (types.Value, error) {
 		a, err := l.eval(row, env)
@@ -236,7 +266,7 @@ func equalOf(l, r *Expr) *Expr {
 		}
 		return truthValue(types.Eq(a, b)), nil
 	}, l, r)
-	x.Form, x.Op, x.Args = FormCompare, syntax.OpEq, []*Expr{l, r}
+	x.form = CompareForm{Op: syntax.OpEq, Left: l, Right: r}
 	return x
 }
 
@@ -251,29 +281,35 @@ func residual(x *Expr) *Expr { return newExpr(x.typ, x.eval, x) }
 // statement, at the places of q, which reads what deps says outside
 // itself.
 func (b binder) addSubquery(q *Subquery, query *Query, deps Deps) *Subquery {
-	sq := &Subquery{Index: len(b.subqueries), Query: query, Deps: deps, gates: q.gates}
+	sq := &Subquery{Index: len(b.subqueries), Query: query, Deps: deps}
 	b.subqueries = append(b.subqueries, sq)
+	if gs := b.subqueryGates[q]; len(gs) > 0 {
+		if b.subqueryGates == nil {
+			b.subqueryGates = map[*Subquery][]gate{}
+		}
+		b.subqueryGates[sq] = slices.Clone(gs)
+	}
 	return sq
 }
 
 // semiIn returns the semi-join of the positive IN of the expressions xs and
-// the subquery q, or nil when it is none.
-func (b binder) semiIn(xs []*Expr, q *Subquery, sc *scope) *SemiJoin {
+// the subquery q, or None when it is none.
+func (b binder) semiIn(xs []*Expr, q *Subquery, sc *scope) opt.Val[SemiJoin] {
 	if b.cross || !q.Fixed() || !scanned(xs, sc) {
-		return nil
+		return opt.None[SemiJoin]()
 	}
 	// Pull evaluates the conditions of the query on every inner row, and
 	// Probe on the inner rows of the probed keys alone, so each is one
 	// whose evaluation cannot fail.
 	t, ok := semiInner(q.Query)
 	if !ok || slices.ContainsFunc(andTerms(q.Query.Where), func(x *Expr) bool { return !safeTerm(x) }) {
-		return nil
+		return opt.None[SemiJoin]()
 	}
 	cols := make([]int, len(q.Query.Items))
 	var terms []*Expr
 	for j, y := range q.Query.Items {
 		if cols[j], ok = innerColumn(y); !ok {
-			return nil
+			return opt.None[SemiJoin]()
 		}
 		terms = append(terms, equalOf(y, outerColumn(1, j, "", xs[j].typ)))
 	}
@@ -281,45 +317,81 @@ func (b binder) semiIn(xs []*Expr, q *Subquery, sc *scope) *SemiJoin {
 		terms = append(terms, residual(x))
 	}
 	if !semiCovered(t, cols) {
-		return nil
+		return opt.None[SemiJoin]()
 	}
 	probe := *q.Query
 	probe.Where = andOf(terms)
-	return &SemiJoin{
+	return opt.Some(SemiJoin{
+		ID:       b.nextSemiID(),
 		Outer:    xs,
 		Pull:     q,
 		Probe:    b.addSubquery(q, &probe, Deps{Outer: true}),
 		keyFrame: true,
-	}
+	})
 }
 
 // semiExists returns the semi-join of EXISTS with the subquery q in the
-// scope sc, or nil when it is none.
-func (b binder) semiExists(q *Subquery, sc *scope) *SemiJoin {
+// scope sc, or None when it is none.
+func (b binder) semiExists(q *Subquery, sc *scope) opt.Val[SemiJoin] {
 	if b.cross || q.Fixed() || q.Volatile || q.Opaque {
-		return nil
+		return opt.None[SemiJoin]()
 	}
 	t, ok := semiInner(q.Query)
 	if !ok {
-		return nil
+		return opt.None[SemiJoin]()
 	}
 	var outer, inner, rest, probe []*Expr
 	var cols []int
 	for _, x := range andTerms(q.Query.Where) {
-		if x.Form == FormCompare && x.Op == syntax.OpEq {
-			l, r := x.Args[0], x.Args[1]
-			if _, ok := innerColumn(l); !ok {
-				l, r = r, l
-			}
-			pos, isInner := innerColumn(l)
-			if o := outerOf(r, sc); isInner && o != nil {
-				outer, inner, cols = append(outer, o), append(inner, l), append(cols, pos)
-				probe = append(probe, x)
-				continue
-			}
+		type eqPair struct {
+			inner, outer *Expr
+			pos          int
+			ok           bool
+		}
+		ep := MatchExprForm(x.Form(), ExprFormCases[eqPair]{
+			Compare: func(f CompareForm) eqPair {
+				if f.Op != syntax.OpEq {
+					return eqPair{}
+				}
+				l, r := f.Left, f.Right
+				if _, ok := innerColumn(l); !ok {
+					l, r = r, l
+				}
+				pos, isInner := innerColumn(l)
+				if !isInner {
+					return eqPair{}
+				}
+				o := outerOf(r, sc)
+				if o == nil {
+					return eqPair{}
+				}
+				return eqPair{inner: l, outer: o, pos: pos, ok: true}
+			},
+			Other:        func(OtherForm) eqPair { return eqPair{} },
+			And:          func(AndForm) eqPair { return eqPair{} },
+			Or:           func(OrForm) eqPair { return eqPair{} },
+			Not:          func(NotForm) eqPair { return eqPair{} },
+			Between:      func(BetweenForm) eqPair { return eqPair{} },
+			In:           func(InForm) eqPair { return eqPair{} },
+			IsNull:       func(IsNullForm) eqPair { return eqPair{} },
+			Negated:      func(NegatedForm) eqPair { return eqPair{} },
+			Has:          func(HasForm) eqPair { return eqPair{} },
+			Optional:     func(OptionalForm) eqPair { return eqPair{} },
+			TupleIn:      func(TupleInForm) eqPair { return eqPair{} },
+			InQuery:      func(InQueryForm) eqPair { return eqPair{} },
+			TupleInQuery: func(TupleInQueryForm) eqPair { return eqPair{} },
+			Exists:       func(ExistsForm) eqPair { return eqPair{} },
+			Subquery:     func(SubqueryForm) eqPair { return eqPair{} },
+			Const:        func(ConstLeaf) eqPair { return eqPair{} },
+			Param:        func(ParamLeaf) eqPair { return eqPair{} },
+		})
+		if ep.ok {
+			outer, inner, cols = append(outer, ep.outer), append(inner, ep.inner), append(cols, ep.pos)
+			probe = append(probe, x)
+			continue
 		}
 		if !safeTerm(x) {
-			return nil
+			return opt.None[SemiJoin]()
 		}
 		rest = append(rest, x)
 	}
@@ -327,7 +399,7 @@ func (b binder) semiExists(q *Subquery, sc *scope) *SemiJoin {
 	// the items on the rows that it finds, so each item is one whose
 	// evaluation cannot fail.
 	if len(outer) == 0 || !scanned(outer, sc) || !semiCovered(t, cols) || slices.ContainsFunc(q.Query.Items, func(x *Expr) bool { return !safeOperand(x) }) {
-		return nil
+		return opt.None[SemiJoin]()
 	}
 	pull := *q.Query
 	pull.Where, pull.Items, pull.Order, pull.Distinct, pull.OrderByResult = andOf(rest), inner, nil, false, false
@@ -339,8 +411,8 @@ func (b binder) semiExists(q *Subquery, sc *scope) *SemiJoin {
 		probe = append(probe, residual(x))
 	}
 	q.Query.Where = andOf(probe)
-	s := &SemiJoin{Outer: outer, Pull: b.addSubquery(q, &pull, Deps{}), Probe: q}
-	s.In = s.Pull.expr(scalar(types.Bool, true), func(row []types.Value, env *Env) (types.Value, error) {
+	s := SemiJoin{ID: b.nextSemiID(), Outer: outer, Pull: b.addSubquery(q, &pull, Deps{}), Probe: q}
+	in := s.Pull.expr(scalar(types.Bool, true), func(row []types.Value, env *Env) (types.Value, error) {
 		key, null, err := s.key(row, env)
 		if err != nil || null {
 			return types.BoolValue(false), err
@@ -348,11 +420,13 @@ func (b binder) semiExists(q *Subquery, sc *scope) *SemiJoin {
 		found, err := s.pulled(key, env)
 		return types.BoolValue(found), err
 	}, outer...)
-	s.In.Form, s.In.Args, s.In.Query, s.In.Semi = FormInQuery, outer, s.Pull, s
+	s.In = in
 	if len(outer) > 1 {
-		s.In.Form = FormTupleInQuery
+		in.form = TupleInQueryForm{Left: outer, Query: s.Pull, Semi: opt.Some(s)}
+	} else {
+		in.form = InQueryForm{X: outer[0], Query: s.Pull, Semi: opt.Some(s)}
 	}
-	return s
+	return opt.Some(s)
 }
 
 // scanned reports whether the expressions xs of the level of the scope sc
@@ -381,20 +455,34 @@ func scanned(xs []*Expr, sc *scope) bool {
 // a list of tuples, of columns of the table, constants, and parameters, and
 // AND, OR, and NOT of such conditions.
 func safeTerm(x *Expr) bool {
-	form, args := x.Form, x.Args
-	if f, as, ok := x.Negates(); ok {
-		form, args = f, as
-	}
-	switch form {
-	case FormCompare, FormIn, FormBetween, FormIsNull, FormHas, FormHasAny, FormHasAll:
-		return allOf(args, safeOperand)
-	case FormTupleIn:
-		return allOf(args, safeOperand) && !slices.ContainsFunc(x.Tuples, func(t []*Expr) bool { return !allOf(t, safeOperand) })
-	case FormAnd, FormOr, FormNot:
-		return allOf(args, safeTerm)
-	case FormOther, FormInQuery, FormOptional, FormTupleInQuery, FormExists:
-	}
-	return false
+	return MatchExprForm(x.Form(), ExprFormCases[bool]{
+		Compare: func(f CompareForm) bool { return safeOperand(f.Left) && safeOperand(f.Right) },
+		In:      func(f InForm) bool { return safeOperand(f.X) && allOf(f.List, safeOperand) },
+		Between: func(f BetweenForm) bool { return safeOperand(f.X) && safeOperand(f.Low) && safeOperand(f.High) },
+		IsNull:  func(f IsNullForm) bool { return safeOperand(f.X) },
+		Has:     func(f HasForm) bool { return safeOperand(f.Array) && safeOperand(f.Value) },
+		Negated: func(f NegatedForm) bool {
+			return MatchNegatableKind(f.Of, NegatableKindCases[bool]{
+				Between: func() bool { return allOf(f.Args, safeOperand) },
+				In:      func() bool { return allOf(f.Args, safeOperand) },
+				IsNull:  func() bool { return allOf(f.Args, safeOperand) },
+			})
+		},
+		TupleIn: func(f TupleInForm) bool {
+			return allOf(f.Left, safeOperand) && !slices.ContainsFunc(f.Tuples, func(t []*Expr) bool { return !allOf(t, safeOperand) })
+		},
+		And:          func(f AndForm) bool { return allOf(f.Terms, safeTerm) },
+		Or:           func(f OrForm) bool { return allOf(f.Terms, safeTerm) },
+		Not:          func(f NotForm) bool { return safeTerm(f.X) },
+		Other:        func(OtherForm) bool { return false },
+		InQuery:      func(InQueryForm) bool { return false },
+		Optional:     func(OptionalForm) bool { return false },
+		TupleInQuery: func(TupleInQueryForm) bool { return false },
+		Exists:       func(ExistsForm) bool { return false },
+		Subquery:     func(SubqueryForm) bool { return false },
+		Const:        func(ConstLeaf) bool { return false },
+		Param:        func(ParamLeaf) bool { return false },
+	})
 }
 
 // allOf reports whether ok is true for each expression of xs.
@@ -407,36 +495,86 @@ func allOf(xs []*Expr, ok func(*Expr) bool) bool {
 // cannot fail. Another expression, also one that reads no operand, such
 // as last_insert_value(), can fail.
 func safeOperand(x *Expr) bool {
-	_, col := innerColumn(x)
-	return col || x.constant != nil || x.param
-}
-
-// of returns s with the condition In, the expression in of IN, or nil for
-// a nil s.
-func (s *SemiJoin) of(in *Expr) *SemiJoin {
-	if s != nil {
-		s.In = in
+	if _, col := innerColumn(x); col {
+		return true
 	}
-	return s
+	return MatchExprForm(x.Form(), ExprFormCases[bool]{
+		Const:        func(ConstLeaf) bool { return true },
+		Param:        func(ParamLeaf) bool { return true },
+		Other:        func(OtherForm) bool { return false },
+		Compare:      func(CompareForm) bool { return false },
+		And:          func(AndForm) bool { return false },
+		Or:           func(OrForm) bool { return false },
+		Not:          func(NotForm) bool { return false },
+		Between:      func(BetweenForm) bool { return false },
+		In:           func(InForm) bool { return false },
+		IsNull:       func(IsNullForm) bool { return false },
+		Negated:      func(NegatedForm) bool { return false },
+		Has:          func(HasForm) bool { return false },
+		Optional:     func(OptionalForm) bool { return false },
+		TupleIn:      func(TupleInForm) bool { return false },
+		InQuery:      func(InQueryForm) bool { return false },
+		TupleInQuery: func(TupleInQueryForm) bool { return false },
+		Exists:       func(ExistsForm) bool { return false },
+		Subquery:     func(SubqueryForm) bool { return false },
+	})
 }
 
 // lazySemi reports whether x is a semi-join that the statement probes
 // lazily in env.
 func (x *Expr) lazySemi(env *Env) (bool, error) {
-	if x.Semi == nil {
+	sj, ok := x.Semi().Get()
+	if !ok {
 		return false, nil
 	}
-	mode, err := env.Queries.SemiMode(x.Semi, env)
+	mode, err := env.Queries.SemiMode(sj, env)
 	return mode == SemiLazy, err
 }
 
 // semiTerms makes the semi-join of each term of the top-level AND of the
 // condition where of WHERE that can be one.
-func semiTerms(where *Expr) {
+func (b binder) semiTerms(where *Expr) {
 	for _, x := range andTerms(where) {
-		if x.semiMake != nil && x.Semi == nil {
-			x.Semi = x.semiMake()
+		makeSemi, ok := b.semiMakers[x]
+		if !ok || x.Semi().IsSome() {
+			continue
 		}
+		delete(b.semiMakers, x)
+		sj, ok := makeSemi().Get()
+		if !ok {
+			continue
+		}
+		x.form = MatchExprForm(x.Form(), ExprFormCases[ExprForm]{
+			Exists: func(f ExistsForm) ExprForm {
+				f.Semi = opt.Some(sj)
+				return f
+			},
+			InQuery: func(f InQueryForm) ExprForm {
+				sj.In = x
+				f.Semi = opt.Some(sj)
+				return f
+			},
+			TupleInQuery: func(f TupleInQueryForm) ExprForm {
+				sj.In = x
+				f.Semi = opt.Some(sj)
+				return f
+			},
+			Other:    func(f OtherForm) ExprForm { return f },
+			Compare:  func(f CompareForm) ExprForm { return f },
+			And:      func(f AndForm) ExprForm { return f },
+			Or:       func(f OrForm) ExprForm { return f },
+			Not:      func(f NotForm) ExprForm { return f },
+			Between:  func(f BetweenForm) ExprForm { return f },
+			In:       func(f InForm) ExprForm { return f },
+			IsNull:   func(f IsNullForm) ExprForm { return f },
+			Negated:  func(f NegatedForm) ExprForm { return f },
+			Has:      func(f HasForm) ExprForm { return f },
+			Optional: func(f OptionalForm) ExprForm { return f },
+			TupleIn:  func(f TupleInForm) ExprForm { return f },
+			Subquery: func(f SubqueryForm) ExprForm { return f },
+			Const:    func(f ConstLeaf) ExprForm { return f },
+			Param:    func(f ParamLeaf) ExprForm { return f },
+		})
 	}
 }
 
@@ -444,24 +582,25 @@ func semiTerms(where *Expr) {
 // the column of that level that x reads from the level around its own, or
 // nil when x is not a column of that level alone.
 func outerOf(x *Expr, sc *scope) *Expr {
-	if x.OuterSlot < 0 || x.Deps != (Deps{Outer: true}) || x.Volatile || sc.group != nil {
+	outerSlot, ok := x.OuterSlot()
+	if !ok || x.Deps != (Deps{Outer: true}) || x.Volatile || sc.group != nil {
 		return nil
 	}
 	for _, rel := range sc.relations {
-		if pos := x.OuterSlot - rel.offset; pos >= 0 && pos < len(rel.columns) {
+		if pos := outerSlot - rel.offset; pos >= 0 && pos < len(rel.columns) {
 			col := rel.columns[pos]
-			return column(x.OuterSlot, rel.item, col.Name, col.Type)
+			return column(outerSlot, rel.item, col.Name, col.Type)
 		}
 	}
 	return nil
 }
 
-// semiEval returns the value of the semi-join s for the row row in env, by
+// eval returns the value of the semi-join s for the row row in env, by
 // the mode that the scan of its level chose: TRUE when the inner rows have
 // the key of the row, and FALSE when they do not or the key holds NULL.
 // IN, which is never UNKNOWN in the top-level AND of WHERE, takes it only in
 // SemiLazy, and keeps the set of Pull in another mode.
-func (s *SemiJoin) eval(row []types.Value, env *Env) (types.Value, error) {
+func (s SemiJoin) eval(row []types.Value, env *Env) (types.Value, error) {
 	key, null, err := s.key(row, env)
 	if err != nil || null {
 		return types.BoolValue(false), err

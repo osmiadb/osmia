@@ -52,14 +52,14 @@ type CrossLinkOrderBy struct {
 // The link is ENFORCED: the order of the target index leaves out each row
 // whose target of a default LINK is missing, which sorts as NULL.
 func attachCrossLinkOrder(t *bind.Table, bp *BitmapPlan, order []bind.SortKey, paginated bool, at Place, bmCols map[int]bitmapCol) bool {
-	lc := order[0].Value.LinkCol
-	if lc == nil || lc.RelOffset != at.Offset || len(lc.Hops) != 1 || !lc.Hops[0].Link.Enforced {
+	lc, ok := order[0].Value.LinkColumn()
+	if !ok || lc.RelOffset != at.Offset || len(lc.Hops) != 1 || !lc.Hops[0].Link.Enforced {
 		return false
 	}
 	hop := lc.Hops[0]
 	// Case 1: <col> leads target PRIMARY KEY (PK shortcut, no target read).
-	if lc.KeyShortcut {
-		if lc.KeyIdx != 0 {
+	if keyIdx, ok := lc.Key.Get(); ok {
+		if keyIdx != 0 {
 			return false
 		}
 		if _, direct := lc.DirectLocalPos(at.Offset); direct {
@@ -233,13 +233,13 @@ func resolveLinkChain(lc *bind.LinkColumn, t *bind.Table, positive bool) (hops [
 	}
 	rawHops := lc.Hops
 	targetPos = lc.ColPos
-	if lc.KeyShortcut {
+	if keyIdx, ok := lc.Key.Get(); ok {
 		if len(lc.Hops) == 1 {
 			return nil, bind.Table{}, 0, true, lc.Hops[0], false, true
 		}
 		last := lc.Hops[len(lc.Hops)-1]
 		rawHops = lc.Hops[:len(lc.Hops)-1]
-		targetPos = last.ColPos[lc.KeyIdx]
+		targetPos = last.ColPos[keyIdx]
 		multiShortcutNullable = last.Nullable && len(last.ColPos) > 1
 		localHop = last
 	}
@@ -306,7 +306,8 @@ func extractLinkCompare(lc *bind.LinkColumn, colOp syntax.BinaryOp, val *bind.Ex
 		if exact {
 			return nil
 		}
-		return extractCompareLeaf(lc.Hops[0].ColPos[lc.KeyIdx], colOp, val, bmCols, hasBM, pkKey)
+		keyIdx, _ := lc.Key.Get()
+		return extractCompareLeaf(lc.Hops[0].ColPos[keyIdx], colOp, val, bmCols, hasBM, pkKey)
 	}
 	if multiShortcutNullable && exact {
 		return nil
@@ -337,7 +338,8 @@ func extractLinkBetween(lc *bind.LinkColumn, loVal, hiVal *bind.Expr, t *bind.Ta
 		if exact {
 			return nil
 		}
-		return extractBetweenLeaf(lc.Hops[0].ColPos[lc.KeyIdx], loVal, hiVal, bmCols, hasBM, pkKey, false)
+		keyIdx, _ := lc.Key.Get()
+		return extractBetweenLeaf(lc.Hops[0].ColPos[keyIdx], loVal, hiVal, bmCols, hasBM, pkKey, false)
 	}
 	if multiShortcutNullable && exact {
 		return nil
@@ -389,7 +391,8 @@ func extractLinkEqual(lc *bind.LinkColumn, t *bind.Table, bmCols map[int]bitmapC
 		if exact {
 			return nil
 		}
-		return leaf(lc.Hops[0].ColPos[lc.KeyIdx], bmCols, hasBM, pkKey)
+		keyIdx, _ := lc.Key.Get()
+		return leaf(lc.Hops[0].ColPos[keyIdx], bmCols, hasBM, pkKey)
 	}
 	if multiShortcutNullable && exact {
 		return nil
@@ -418,7 +421,8 @@ func extractLinkInQuery(lc *bind.LinkColumn, queryExpr *bind.Expr, t *bind.Table
 		if exact {
 			return nil
 		}
-		return extractInQueryLeaf(lc.Hops[0].ColPos[lc.KeyIdx], queryExpr, bmCols, hasBM, pkKey)
+		keyIdx, _ := lc.Key.Get()
+		return extractInQueryLeaf(lc.Hops[0].ColPos[keyIdx], queryExpr, bmCols, hasBM, pkKey)
 	}
 	if multiShortcutNullable && exact {
 		return nil

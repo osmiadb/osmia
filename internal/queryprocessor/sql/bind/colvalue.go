@@ -68,14 +68,14 @@ func (v *BatchValue) node(x *Expr, env *Env, projected func(slot int) bool) (*ve
 	if x.Queries || x.Volatile {
 		return nil, false
 	}
-	if x.Slot >= 0 {
-		if x.LinkCol != nil || !projected(x.Slot) {
+	if slot, ok := x.LocalSlot(); ok {
+		if !projected(slot) {
 			return nil, false
 		}
-		if !slices.Contains(v.slots, x.Slot) {
-			v.slots = append(v.slots, x.Slot)
+		if !slices.Contains(v.slots, slot) {
+			v.slots = append(v.slots, slot)
 		}
-		return &vecNode{slot: x.Slot}, true
+		return &vecNode{slot: slot}, true
 	}
 	if x.Deps.None() {
 		c, err := x.Eval(nil, env)
@@ -85,15 +85,14 @@ func (v *BatchValue) node(x *Expr, env *Env, projected func(slot int) bool) (*ve
 		return &vecNode{fixed: true, value: c}, true
 	}
 	var ops []*Expr
-	switch {
-	case x.arith != nil:
-		ops = append(ops, x.arith.first)
-		for _, s := range x.arith.steps {
+	if ac, ok := x.arith.Get(); ok {
+		ops = append(ops, ac.first)
+		for _, s := range ac.steps {
 			ops = append(ops, s.y)
 		}
-	case x.call != nil:
-		ops = x.call.args
-	default:
+	} else if ca, ok := x.call.Get(); ok {
+		ops = ca.Args
+	} else {
 		return nil, false
 	}
 	n := &vecNode{x: x, out: make([]types.Value, colpart.MaxBatchRows)}
@@ -154,11 +153,13 @@ func (v *BatchValue) eval(n *vecNode, sel colpart.Selection) {
 // apply returns the value of the node n from the values vals of its
 // operands, as the evaluation of a row does.
 func (v *BatchValue) apply(n *vecNode, vals []types.Value) (types.Value, error) {
-	if n.x.arith == nil {
-		return n.x.call.apply(vals, v.env)
+	ac, ok := n.x.arith.Get()
+	if !ok {
+		ca, _ := n.x.call.Get()
+		return ca.Apply(vals, v.env)
 	}
 	r := vals[0]
-	for k, s := range n.x.arith.steps {
+	for k, s := range ac.steps {
 		var err error
 		if r, err = s.apply(r, vals[k+1], v.env); err != nil {
 			return types.Value{}, err

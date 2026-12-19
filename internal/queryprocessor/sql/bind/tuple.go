@@ -6,6 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -76,9 +77,7 @@ func tupleLen(a types.Value) int {
 // list or a row of the query, else UNKNOWN when it is UNKNOWN for one, and
 // FALSE otherwise. NOT IN is its negation.
 //
-// IN without NOT has the form FormTupleIn, with the expressions of the left
-// in Args and the tuples of the list in Tuples, or FormTupleInQuery, with
-// the subquery in Query.
+// IN without NOT has TupleInForm, or TupleInQueryForm with the subquery.
 func (b binder) compileTupleIn(e *syntax.In, sc *scope) (*Expr, error) {
 	left := e.X.(*syntax.Tuple)
 	if err := checkTupleSize(left); err != nil {
@@ -166,7 +165,7 @@ func (b binder) compileTupleIn(e *syntax.In, sc *scope) (*Expr, error) {
 		return truthValue(t), nil
 	}, operands...)
 	if !e.Not {
-		x.Form, x.Args, x.Tuples = FormTupleIn, xs, cells
+		x.form = TupleInForm{Left: xs, Tuples: cells}
 	}
 	return x, nil
 }
@@ -215,7 +214,8 @@ func (b binder) compileTupleInQuery(e *syntax.In, left *syntax.Tuple, name strin
 			if err != nil {
 				return types.Value{}, err
 			}
-			return in.Semi.eval(row, env)
+			sj, _ := in.Semi().Get()
+			return sj.eval(row, env)
 		}
 		a, err := evalTuple(xs, row, env)
 		if err != nil {
@@ -231,8 +231,8 @@ func (b binder) compileTupleInQuery(e *syntax.In, left *syntax.Tuple, name strin
 		return truthValue(t), nil
 	}, xs...)
 	if !e.Not {
-		in.Form, in.Args, in.Query = FormTupleInQuery, xs, q
-		in.semiMake = func() *SemiJoin { return b.semiIn(xs, q, sc).of(in) }
+		in.form = TupleInQueryForm{Left: xs, Query: q}
+		b.recordSemiMaker(in, func() opt.Val[SemiJoin] { return b.semiIn(xs, q, sc) })
 	}
 	return in, nil
 }

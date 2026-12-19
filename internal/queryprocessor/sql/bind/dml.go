@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
@@ -210,14 +211,14 @@ func (b binder) writtenRows(order []*syntax.OrderItem, sw *syntax.OrderSwitch, l
 // assignments binds the assignments set of SET, which change a row of the
 // table t, with their expressions in the scope sc. It returns the position
 // of each column of set in the columns of t, its expression, and its
-// OPTIONAL item: 1 + the index of the item, or 0 for an assignment without
-// OPTIONAL. SET names each column once. It cannot name a column of the
-// primary key or the tenant column, whatever its value: the primary key and
-// the tenant of a row never change, so a link that points to a row keeps
-// pointing to it. It cannot name a generated column either: the statement
-// computes it from the row after SET.
-func (b binder) assignments(set []*syntax.Assignment, t Table, sc *scope) ([]int, []*Expr, []int, error) {
-	targets, values, items := make([]int, len(set)), make([]*Expr, len(set)), make([]int, len(set))
+// OPTIONAL item (or None for an assignment without OPTIONAL). SET names each
+// column once. It cannot name a column of the primary key or the tenant
+// column, whatever its value: the primary key and the tenant of a row never
+// change, so a link that points to a row keeps pointing to it. It cannot
+// name a generated column either: the statement computes it from the row
+// after SET.
+func (b binder) assignments(set []*syntax.Assignment, t Table, sc *scope) ([]int, []*Expr, []opt.Val[OptionalID], error) {
+	targets, values, items := make([]int, len(set)), make([]*Expr, len(set)), make([]opt.Val[OptionalID], len(set))
 	for i, a := range set {
 		pos, ok := t.Def.ColumnIndexByName(a.Column.Name)
 		if !ok {
@@ -243,13 +244,13 @@ func (b binder) assignments(set []*syntax.Assignment, t Table, sc *scope) ([]int
 			values[i], err = b.assigned(a.Value, t.Def.Columns[pos], sc)
 			return err
 		}
-		var err error
 		if a.Optional {
-			items[i], err = b.inOptional(a.At, check)
-		} else {
-			err = check(b)
-		}
-		if err != nil {
+			item, err := b.inOptional(a.At, check)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			items[i] = opt.Some(item)
+		} else if err := check(b); err != nil {
 			return nil, nil, nil, err
 		}
 	}

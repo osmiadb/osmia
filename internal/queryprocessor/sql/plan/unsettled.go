@@ -121,28 +121,53 @@ func unsettledKeys(u bind.UnsettledEvents, conds []*bind.Expr, place Place) Unse
 func keySets(conds []*bind.Expr, place Place, pos int) []KeySet {
 	var out []KeySet
 	for _, x := range conds {
-		switch x.Form {
-		case bind.FormCompare:
-			if x.Op != syntax.OpEq {
-				continue
-			}
-			if l, r := x.Args[0], x.Args[1]; streamColumn(l, place, pos) && fixedExprs(place, r) {
-				out = append(out, KeySet{Values: []*bind.Expr{r}})
-			} else if streamColumn(r, place, pos) && fixedExprs(place, l) {
-				out = append(out, KeySet{Values: []*bind.Expr{l}})
-			}
-		case bind.FormIn:
-			if streamColumn(x.Args[0], place, pos) && fixedExprs(place, x.Args[1:]...) {
-				out = append(out, KeySet{Values: x.Args[1:]})
-			}
-		case bind.FormHas:
-			if streamColumn(x.Args[1], place, pos) && fixedExprs(place, x.Args[0]) {
-				out = append(out, KeySet{Array: x.Args[0]})
-			}
-		case bind.FormOther, bind.FormAnd, bind.FormOr, bind.FormNot, bind.FormIsNull, bind.FormBetween,
-			bind.FormHasAny, bind.FormHasAll, bind.FormInQuery, bind.FormOptional,
-			bind.FormTupleIn, bind.FormTupleInQuery, bind.FormExists:
-		}
+		bind.MatchExprForm(x.Form(), bind.ExprFormCases[struct{}]{
+			Compare: func(f bind.CompareForm) struct{} {
+				if f.Op != syntax.OpEq {
+					return struct{}{}
+				}
+				if streamColumn(f.Left, place, pos) && fixedExprs(place, f.Right) {
+					out = append(out, KeySet{Values: []*bind.Expr{f.Right}})
+				} else if streamColumn(f.Right, place, pos) && fixedExprs(place, f.Left) {
+					out = append(out, KeySet{Values: []*bind.Expr{f.Left}})
+				}
+				return struct{}{}
+			},
+			In: func(f bind.InForm) struct{} {
+				if streamColumn(f.X, place, pos) && fixedExprs(place, f.List...) {
+					out = append(out, KeySet{Values: f.List})
+				}
+				return struct{}{}
+			},
+			Has: func(f bind.HasForm) struct{} {
+				bind.MatchHasKind(f.Kind, bind.HasKindCases[struct{}]{
+					Elem: func() struct{} {
+						if streamColumn(f.Value, place, pos) && fixedExprs(place, f.Array) {
+							out = append(out, KeySet{Array: f.Array})
+						}
+						return struct{}{}
+					},
+					Any: func() struct{} { return struct{}{} },
+					All: func() struct{} { return struct{}{} },
+				})
+				return struct{}{}
+			},
+			Other:        func(bind.OtherForm) struct{} { return struct{}{} },
+			And:          func(bind.AndForm) struct{} { return struct{}{} },
+			Or:           func(bind.OrForm) struct{} { return struct{}{} },
+			Not:          func(bind.NotForm) struct{} { return struct{}{} },
+			Between:      func(bind.BetweenForm) struct{} { return struct{}{} },
+			IsNull:       func(bind.IsNullForm) struct{} { return struct{}{} },
+			Negated:      func(bind.NegatedForm) struct{} { return struct{}{} },
+			Optional:     func(bind.OptionalForm) struct{} { return struct{}{} },
+			TupleIn:      func(bind.TupleInForm) struct{} { return struct{}{} },
+			InQuery:      func(bind.InQueryForm) struct{} { return struct{}{} },
+			TupleInQuery: func(bind.TupleInQueryForm) struct{} { return struct{}{} },
+			Exists:       func(bind.ExistsForm) struct{} { return struct{}{} },
+			Subquery:     func(bind.SubqueryForm) struct{} { return struct{}{} },
+			Const:        func(bind.ConstLeaf) struct{} { return struct{}{} },
+			Param:        func(bind.ParamLeaf) struct{} { return struct{}{} },
+		})
 	}
 	return out
 }
@@ -151,14 +176,36 @@ func keySets(conds []*bind.Expr, place Place, pos int) []KeySet {
 // item at place, whose _state is at the position state.
 func notPending(conds []*bind.Expr, place Place, state int) bool {
 	for _, x := range conds {
-		if x.Form != bind.FormCompare || x.Op != syntax.OpNe {
-			continue
-		}
-		l, r := x.Args[0], x.Args[1]
-		if streamColumn(r, place, state) {
-			l, r = r, l
-		}
-		if streamColumn(l, place, state) && isConstant(r, statePending) {
+		matched := bind.MatchExprForm(x.Form(), bind.ExprFormCases[bool]{
+			Compare: func(f bind.CompareForm) bool {
+				if f.Op != syntax.OpNe {
+					return false
+				}
+				l, r := f.Left, f.Right
+				if streamColumn(r, place, state) {
+					l, r = r, l
+				}
+				return streamColumn(l, place, state) && isConstant(r, statePending)
+			},
+			Other:        func(bind.OtherForm) bool { return false },
+			And:          func(bind.AndForm) bool { return false },
+			Or:           func(bind.OrForm) bool { return false },
+			Not:          func(bind.NotForm) bool { return false },
+			Between:      func(bind.BetweenForm) bool { return false },
+			In:           func(bind.InForm) bool { return false },
+			IsNull:       func(bind.IsNullForm) bool { return false },
+			Negated:      func(bind.NegatedForm) bool { return false },
+			Has:          func(bind.HasForm) bool { return false },
+			Optional:     func(bind.OptionalForm) bool { return false },
+			TupleIn:      func(bind.TupleInForm) bool { return false },
+			InQuery:      func(bind.InQueryForm) bool { return false },
+			TupleInQuery: func(bind.TupleInQueryForm) bool { return false },
+			Exists:       func(bind.ExistsForm) bool { return false },
+			Subquery:     func(bind.SubqueryForm) bool { return false },
+			Const:        func(bind.ConstLeaf) bool { return false },
+			Param:        func(bind.ParamLeaf) bool { return false },
+		})
+		if matched {
 			return true
 		}
 	}
@@ -267,7 +314,11 @@ func unsettledPage(s *UnsettledScan, order []bind.SortKey) *UnsettledPage {
 	p := &UnsettledPage{Scan: s, SeqKey: -1, DueKey: -1}
 	dueAt := catalog.UnsettledDueAtColumn + s.Source.TickShift()
 	for k, key := range order {
-		switch slot := key.Value.Slot; {
+		slot, ok := key.Value.LocalSlot()
+		if !ok {
+			continue
+		}
+		switch {
 		case slot == catalog.SeqColumn && p.SeqKey < 0:
 			p.SeqKey = k
 		case slot == dueAt && p.DueKey < 0:
@@ -300,7 +351,8 @@ func (p *UnsettledPage) keyOrder(order []bind.SortKey) KeyOrder {
 		return NoKeyOrder
 	}
 	for i, o := range keys {
-		if o.Value.Slot != index[i] || o.Desc != keys[0].Desc {
+		slot, ok := o.Value.LocalSlot()
+		if !ok || slot != index[i] || o.Desc != keys[0].Desc {
 			p.ByDue = false
 			return NoKeyOrder
 		}

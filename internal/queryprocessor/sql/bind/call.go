@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
@@ -455,7 +456,7 @@ func (c *call) expr(f valueFunc) (*Expr, error) {
 		}
 		return f(vs, env)
 	}, args...)
-	x.call = &callApply{args: args, apply: func(in []types.Value, env *Env) (types.Value, error) {
+	x.call = opt.Some(CallApply{Args: args, Apply: func(in []types.Value, env *Env) (types.Value, error) {
 		var vs argValues
 		for i, v := range in {
 			if v.IsNull() && !lenient[i] {
@@ -464,18 +465,18 @@ func (c *call) expr(f valueFunc) (*Expr, error) {
 			vs[i] = v
 		}
 		return f(vs, env)
-	}}
+	}})
 	return x, nil
 }
 
-// formed returns the expression of the call c, as expr does, with the form
-// form and the arguments of c as its operands.
-func (c *call) formed(form Form, f valueFunc) (*Expr, error) {
+// formed returns the expression of the call c, as expr does, with HasForm of
+// kind over c's two arguments.
+func (c *call) formed(kind HasKind, f valueFunc) (*Expr, error) {
 	x, err := c.expr(f)
 	if err != nil {
 		return nil, err
 	}
-	x.Form, x.Args = form, c.args
+	x.form = HasForm{Kind: kind, Array: c.args[0], Value: c.args[1]}
 	return x, nil
 }
 

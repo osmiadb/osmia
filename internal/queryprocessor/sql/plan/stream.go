@@ -142,7 +142,8 @@ func buildStreamScan(s bind.Stream, scheduled bool, at int, where *bind.Expr, pl
 // streamColumn reports whether x is the column pos of the events of the
 // item of FROM at place.
 func streamColumn(x *bind.Expr, place Place, pos int) bool {
-	return x.Slot >= 0 && x.Slot-place.Offset == pos
+	slot, ok := x.LocalSlot()
+	return ok && slot-place.Offset == pos
 }
 
 // streamKey returns the value of the first term of conds that compares the
@@ -150,13 +151,39 @@ func streamColumn(x *bind.Expr, place Place, pos int) bool {
 // scan, or nil.
 func streamKey(conds []*bind.Expr, place Place, pos int) *bind.Expr {
 	for _, x := range conds {
-		if x.Form != bind.FormCompare || x.Op != syntax.OpEq {
-			continue
-		}
-		if l, r := x.Args[0], x.Args[1]; streamColumn(l, place, pos) && fixedExprs(place, r) {
-			return r
-		} else if streamColumn(r, place, pos) && fixedExprs(place, l) {
-			return l
+		k := bind.MatchExprForm(x.Form(), bind.ExprFormCases[*bind.Expr]{
+			Compare: func(f bind.CompareForm) *bind.Expr {
+				if f.Op != syntax.OpEq {
+					return nil
+				}
+				if streamColumn(f.Left, place, pos) && fixedExprs(place, f.Right) {
+					return f.Right
+				}
+				if streamColumn(f.Right, place, pos) && fixedExprs(place, f.Left) {
+					return f.Left
+				}
+				return nil
+			},
+			Other:        func(bind.OtherForm) *bind.Expr { return nil },
+			And:          func(bind.AndForm) *bind.Expr { return nil },
+			Or:           func(bind.OrForm) *bind.Expr { return nil },
+			Not:          func(bind.NotForm) *bind.Expr { return nil },
+			Between:      func(bind.BetweenForm) *bind.Expr { return nil },
+			In:           func(bind.InForm) *bind.Expr { return nil },
+			IsNull:       func(bind.IsNullForm) *bind.Expr { return nil },
+			Negated:      func(bind.NegatedForm) *bind.Expr { return nil },
+			Has:          func(bind.HasForm) *bind.Expr { return nil },
+			Optional:     func(bind.OptionalForm) *bind.Expr { return nil },
+			TupleIn:      func(bind.TupleInForm) *bind.Expr { return nil },
+			InQuery:      func(bind.InQueryForm) *bind.Expr { return nil },
+			TupleInQuery: func(bind.TupleInQueryForm) *bind.Expr { return nil },
+			Exists:       func(bind.ExistsForm) *bind.Expr { return nil },
+			Subquery:     func(bind.SubqueryForm) *bind.Expr { return nil },
+			Const:        func(bind.ConstLeaf) *bind.Expr { return nil },
+			Param:        func(bind.ParamLeaf) *bind.Expr { return nil },
+		})
+		if k != nil {
+			return k
 		}
 	}
 	return nil
@@ -179,26 +206,43 @@ func streamBounds(conds []*bind.Expr, place Place, pos int) (lower, upper []scan
 		}
 	}
 	for _, x := range conds {
-		switch x.Form {
-		case bind.FormBetween:
-			if streamColumn(x.Args[0], place, pos) && fixedExprs(place, x.Args[1:]...) {
-				add(syntax.OpGe, x.Args[1])
-				add(syntax.OpLe, x.Args[2])
-			}
-		case bind.FormCompare:
-			op, ok := flipped[x.Op]
-			if !ok {
-				continue
-			}
-			if l, r := x.Args[0], x.Args[1]; streamColumn(l, place, pos) && fixedExprs(place, r) {
-				add(x.Op, r)
-			} else if streamColumn(r, place, pos) && fixedExprs(place, l) {
-				add(op, l)
-			}
-		case bind.FormOther, bind.FormAnd, bind.FormOr, bind.FormNot, bind.FormIn, bind.FormIsNull,
-			bind.FormHas, bind.FormHasAny, bind.FormHasAll, bind.FormInQuery, bind.FormOptional,
-			bind.FormTupleIn, bind.FormTupleInQuery, bind.FormExists:
-		}
+		bind.MatchExprForm(x.Form(), bind.ExprFormCases[struct{}]{
+			Between: func(f bind.BetweenForm) struct{} {
+				if streamColumn(f.X, place, pos) && fixedExprs(place, f.Low, f.High) {
+					add(syntax.OpGe, f.Low)
+					add(syntax.OpLe, f.High)
+				}
+				return struct{}{}
+			},
+			Compare: func(f bind.CompareForm) struct{} {
+				op, ok := flipped[f.Op]
+				if !ok {
+					return struct{}{}
+				}
+				if streamColumn(f.Left, place, pos) && fixedExprs(place, f.Right) {
+					add(f.Op, f.Right)
+				} else if streamColumn(f.Right, place, pos) && fixedExprs(place, f.Left) {
+					add(op, f.Left)
+				}
+				return struct{}{}
+			},
+			Other:        func(bind.OtherForm) struct{} { return struct{}{} },
+			And:          func(bind.AndForm) struct{} { return struct{}{} },
+			Or:           func(bind.OrForm) struct{} { return struct{}{} },
+			Not:          func(bind.NotForm) struct{} { return struct{}{} },
+			In:           func(bind.InForm) struct{} { return struct{}{} },
+			IsNull:       func(bind.IsNullForm) struct{} { return struct{}{} },
+			Negated:      func(bind.NegatedForm) struct{} { return struct{}{} },
+			Has:          func(bind.HasForm) struct{} { return struct{}{} },
+			Optional:     func(bind.OptionalForm) struct{} { return struct{}{} },
+			TupleIn:      func(bind.TupleInForm) struct{} { return struct{}{} },
+			InQuery:      func(bind.InQueryForm) struct{} { return struct{}{} },
+			TupleInQuery: func(bind.TupleInQueryForm) struct{} { return struct{}{} },
+			Exists:       func(bind.ExistsForm) struct{} { return struct{}{} },
+			Subquery:     func(bind.SubqueryForm) struct{} { return struct{}{} },
+			Const:        func(bind.ConstLeaf) struct{} { return struct{}{} },
+			Param:        func(bind.ParamLeaf) struct{} { return struct{}{} },
+		})
 	}
 	return lower, upper
 }
@@ -243,7 +287,11 @@ func streamPage(s *StreamScan, where *bind.Expr, order []bind.SortKey) *StreamPa
 		p.TimeLower, p.TimeUpper = streamBounds(terms(where), Place{}, catalog.EmittedAtColumn)
 	}
 	for k, key := range order {
-		switch slot := key.Value.Slot; {
+		slot, ok := key.Value.LocalSlot()
+		if !ok {
+			continue
+		}
+		switch {
 		case slot == catalog.SeqColumn && p.SeqKey < 0:
 			p.SeqKey = k
 		case slot == catalog.VisibleAtColumn && s.Scheduled && p.VisibleKey < 0:
@@ -270,7 +318,8 @@ func (p *StreamPage) keyOrder(order []bind.SortKey) KeyOrder {
 		return NoKeyOrder
 	}
 	for i, k := range keys {
-		if k.Value.Slot != index[i] || k.Desc != keys[0].Desc {
+		slot, ok := k.Value.LocalSlot()
+		if !ok || slot != index[i] || k.Desc != keys[0].Desc {
 			return NoKeyOrder
 		}
 	}

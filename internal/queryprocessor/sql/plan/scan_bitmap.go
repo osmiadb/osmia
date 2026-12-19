@@ -168,24 +168,70 @@ func nonNullColumns(conds []*bind.Expr, t *bind.Table, at Place) []bool {
 		}
 	}
 	for _, x := range conds {
-		//exhaustive:ignore
-		switch x.Form {
-		case bind.FormCompare:
-			if _, ok := flipped[x.Op]; ok {
-				mark(x.Args[0])
-				mark(x.Args[1])
-			}
-		case bind.FormBetween:
-			mark(x.Args[0])
-		case bind.FormNot:
-			if a := x.Args[0]; a.Form == bind.FormIsNull {
-				mark(a.Args[0])
-			}
-		case bind.FormOther:
-			if form, args, ok := x.Negates(); ok && form == bind.FormIsNull {
-				mark(args[0])
-			}
-		}
+		bind.MatchExprForm(x.Form(), bind.ExprFormCases[struct{}]{
+			Compare: func(f bind.CompareForm) struct{} {
+				if _, ok := flipped[f.Op]; ok {
+					mark(f.Left)
+					mark(f.Right)
+				}
+				return struct{}{}
+			},
+			Between: func(f bind.BetweenForm) struct{} {
+				mark(f.X)
+				return struct{}{}
+			},
+			Not: func(f bind.NotForm) struct{} {
+				bind.MatchExprForm(f.X.Form(), bind.ExprFormCases[struct{}]{
+					IsNull: func(g bind.IsNullForm) struct{} {
+						mark(g.X)
+						return struct{}{}
+					},
+					Other:        func(bind.OtherForm) struct{} { return struct{}{} },
+					Compare:      func(bind.CompareForm) struct{} { return struct{}{} },
+					And:          func(bind.AndForm) struct{} { return struct{}{} },
+					Or:           func(bind.OrForm) struct{} { return struct{}{} },
+					Not:          func(bind.NotForm) struct{} { return struct{}{} },
+					Between:      func(bind.BetweenForm) struct{} { return struct{}{} },
+					In:           func(bind.InForm) struct{} { return struct{}{} },
+					Negated:      func(bind.NegatedForm) struct{} { return struct{}{} },
+					Has:          func(bind.HasForm) struct{} { return struct{}{} },
+					Optional:     func(bind.OptionalForm) struct{} { return struct{}{} },
+					TupleIn:      func(bind.TupleInForm) struct{} { return struct{}{} },
+					InQuery:      func(bind.InQueryForm) struct{} { return struct{}{} },
+					TupleInQuery: func(bind.TupleInQueryForm) struct{} { return struct{}{} },
+					Exists:       func(bind.ExistsForm) struct{} { return struct{}{} },
+					Subquery:     func(bind.SubqueryForm) struct{} { return struct{}{} },
+					Const:        func(bind.ConstLeaf) struct{} { return struct{}{} },
+					Param:        func(bind.ParamLeaf) struct{} { return struct{}{} },
+				})
+				return struct{}{}
+			},
+			Negated: func(f bind.NegatedForm) struct{} {
+				bind.MatchNegatableKind(f.Of, bind.NegatableKindCases[struct{}]{
+					IsNull: func() struct{} {
+						mark(f.Args[0])
+						return struct{}{}
+					},
+					Between: func() struct{} { return struct{}{} },
+					In:      func() struct{} { return struct{}{} },
+				})
+				return struct{}{}
+			},
+			Other:        func(bind.OtherForm) struct{} { return struct{}{} },
+			And:          func(bind.AndForm) struct{} { return struct{}{} },
+			Or:           func(bind.OrForm) struct{} { return struct{}{} },
+			In:           func(bind.InForm) struct{} { return struct{}{} },
+			IsNull:       func(bind.IsNullForm) struct{} { return struct{}{} },
+			Has:          func(bind.HasForm) struct{} { return struct{}{} },
+			Optional:     func(bind.OptionalForm) struct{} { return struct{}{} },
+			TupleIn:      func(bind.TupleInForm) struct{} { return struct{}{} },
+			InQuery:      func(bind.InQueryForm) struct{} { return struct{}{} },
+			TupleInQuery: func(bind.TupleInQueryForm) struct{} { return struct{}{} },
+			Exists:       func(bind.ExistsForm) struct{} { return struct{}{} },
+			Subquery:     func(bind.SubqueryForm) struct{} { return struct{}{} },
+			Const:        func(bind.ConstLeaf) struct{} { return struct{}{} },
+			Param:        func(bind.ParamLeaf) struct{} { return struct{}{} },
+		})
 	}
 	return out
 }
@@ -942,190 +988,199 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 	if x == nil {
 		return nil
 	}
-	switch x.Form {
-	case bind.FormAnd:
-		return extractAnd(x.Args, t, at, bmCols, hasBM, pkKey, exact)
-
-	case bind.FormOptional:
-		// The terms of an OPTIONAL item stay apart from the required terms,
-		// so that a run that omits the item skips its subtree whole.
-		ch := extractBitmapExpr(x.Args[0], t, at, bmCols, hasBM, pkKey, exact)
-		if ch == nil {
-			return nil
-		}
-		return &OptionalPred{Item: x.Optional, Pred: ch}
-
-	case bind.FormOr:
-		if !hasBM {
-			// A table without bitmap indexes has no row_id bitmaps to union.
-			return nil
-		}
-		children := make([]BitmapPredicate, 0, len(x.Args))
-		for _, arg := range x.Args {
-			ch := extractBitmapExpr(arg, t, at, bmCols, hasBM, pkKey, exact)
+	return bind.MatchExprForm(x.Form(), bind.ExprFormCases[BitmapPredicate]{
+		And: func(f bind.AndForm) BitmapPredicate {
+			return extractAnd(f.Terms, t, at, bmCols, hasBM, pkKey, exact)
+		},
+		Optional: func(f bind.OptionalForm) BitmapPredicate {
+			// The terms of an OPTIONAL item stay apart from the required terms,
+			// so that a run that omits the item skips its subtree whole.
+			ch := extractBitmapExpr(f.Cond, t, at, bmCols, hasBM, pkKey, exact)
 			if ch == nil {
-				// An OR with any non-narrowable branch cannot be narrowed as a
-				// whole; leave the entire OR as a residual filter.
 				return nil
 			}
-			children = append(children, ch)
-		}
-		if len(children) == 1 {
-			return children[0]
-		}
-		return &OrPred{Children: children}
-
-	case bind.FormNot:
-		if !hasBM {
-			if exact {
+			return &OptionalPred{Item: f.Item, Pred: ch}
+		},
+		Or: func(f bind.OrForm) BitmapPredicate {
+			if !hasBM {
+				// A table without bitmap indexes has no row_id bitmaps to union.
 				return nil
 			}
-			ch := extractBitmapExpr(x.Args[0], t, at, bmCols, hasBM, pkKey, true)
-			if ch == nil || !isLinkPred(ch) {
+			children := make([]BitmapPredicate, 0, len(f.Terms))
+			for _, arg := range f.Terms {
+				ch := extractBitmapExpr(arg, t, at, bmCols, hasBM, pkKey, exact)
+				if ch == nil {
+					// An OR with any non-narrowable branch cannot be narrowed as a
+					// whole; leave the entire OR as a residual filter.
+					return nil
+				}
+				children = append(children, ch)
+			}
+			if len(children) == 1 {
+				return children[0]
+			}
+			return &OrPred{Children: children}
+		},
+		Not: func(f bind.NotForm) BitmapPredicate {
+			if !hasBM {
+				if exact {
+					return nil
+				}
+				ch := extractBitmapExpr(f.X, t, at, bmCols, hasBM, pkKey, true)
+				if ch == nil || !isLinkPred(ch) {
+					return nil
+				}
+				return &NotPred{Child: ch}
+			}
+			ch := extractBitmapExpr(f.X, t, at, bmCols, hasBM, pkKey, true)
+			if ch == nil {
 				return nil
 			}
 			return &NotPred{Child: ch}
-		}
-		ch := extractBitmapExpr(x.Args[0], t, at, bmCols, hasBM, pkKey, true)
-		if ch == nil {
-			return nil
-		}
-		return &NotPred{Child: ch}
-
-	case bind.FormCompare:
-		if x.Op == syntax.OpNotDistinct {
-			return extractNotDistinct(x, t, at, bmCols, hasBM, pkKey, exact)
-		}
-		op, ok := flipped[x.Op]
-		if !ok {
-			return nil
-		}
-		l, rt := x.Args[0], x.Args[1]
-		if pos, ok := directColPos(l, t, at); ok && boundExprs(t, at, rt) {
-			return orUnique(extractCompareLeaf(pos, x.Op, rt, bmCols, hasBM, pkKey), t, pos, hasBM, compareColumn(x.Op, rt))
-		}
-		if pos, ok := directColPos(rt, t, at); ok && boundExprs(t, at, l) {
-			return orUnique(extractCompareLeaf(pos, op, l, bmCols, hasBM, pkKey), t, pos, hasBM, compareColumn(op, l))
-		}
-		if pos, ab, ok := arithBound(x, t, at); ok && !exact {
-			return orUnique(extractArithLeaf(pos, ab, bmCols, hasBM, pkKey), t, pos, hasBM, Column{Arith: []*ArithBound{ab}})
-		}
-		if l.LinkCol != nil && l.LinkCol.RelOffset == at.Offset && fixedExprs(at, rt) {
-			return extractLinkCompare(l.LinkCol, x.Op, rt, t, bmCols, hasBM, pkKey, exact)
-		}
-		if rt.LinkCol != nil && rt.LinkCol.RelOffset == at.Offset && fixedExprs(at, l) {
-			return extractLinkCompare(rt.LinkCol, op, l, t, bmCols, hasBM, pkKey, exact)
-		}
-		return nil
-
-	case bind.FormBetween:
-		if pos, ok := directColPos(x.Args[0], t, at); ok && boundExprs(t, at, x.Args[1:]...) {
-			if leaf := extractBetweenLeaf(pos, x.Args[1], x.Args[2], bmCols, hasBM, pkKey, exact); leaf != nil {
-				return leaf
+		},
+		Compare: func(f bind.CompareForm) BitmapPredicate {
+			if f.Op == syntax.OpNotDistinct {
+				return extractNotDistinct(f.Left, f.Right, t, at, bmCols, hasBM, pkKey, exact)
 			}
-			return uniqueBetween(t, pos, hasBM, x.Args[1], x.Args[2], exact)
-		}
-		if !fixedExprs(at, x.Args[1:]...) {
-			return nil
-		}
-		if lc := x.Args[0].LinkCol; lc != nil && lc.RelOffset == at.Offset {
-			return extractLinkBetween(lc, x.Args[1], x.Args[2], t, bmCols, hasBM, pkKey, exact)
-		}
-		return nil
-
-	case bind.FormIn:
-		if pos, ok := directColPos(x.Args[0], t, at); ok && boundExprs(t, at, x.Args[1:]...) {
-			return orUnique(extractInLeaf(pos, x.Args[1:], bmCols, hasBM, pkKey), t, pos, hasBM, Column{Equal: []EqConstraint{{Values: x.Args[1:]}}})
-		}
-		if !fixedExprs(at, x.Args[1:]...) {
-			return nil
-		}
-		if lc := x.Args[0].LinkCol; lc != nil && lc.RelOffset == at.Offset {
-			return extractLinkIn(lc, x.Args[1:], t, bmCols, hasBM, pkKey, exact)
-		}
-		return nil
-
-	case bind.FormInQuery:
-		if !x.Query.Fixed() {
-			return nil
-		}
-		if pos, ok := directColPos(x.Args[0], t, at); ok {
-			return orUnique(extractInQueryLeaf(pos, x, bmCols, hasBM, pkKey), t, pos, hasBM, Column{Queries: []*bind.Expr{x}})
-		}
-		if lc := x.Args[0].LinkCol; lc != nil && lc.RelOffset == at.Offset {
-			return extractLinkInQuery(lc, x, t, bmCols, hasBM, pkKey, exact)
-		}
-		return nil
-
-	case bind.FormIsNull:
-		if pos, ok := directColPos(x.Args[0], t, at); ok {
-			return orUnique(extractIsNullLeaf(pos, bmCols, hasBM, pkKey), t, pos, hasBM, Column{Equal: []EqConstraint{{IsNull: true}}})
-		}
-		if lc := x.Args[0].LinkCol; lc != nil && lc.RelOffset == at.Offset {
-			return extractLinkIsNull(lc, t, bmCols, hasBM, pkKey, exact)
-		}
-		return nil
-
-	case bind.FormHas:
-		if fixedExprs(at, x.Args[1]) {
-			if pos, ok := directColPos(x.Args[0], t, at); ok {
-				return extractHasLeaf(hasElem, pos, x.Args[1], bmCols)
+			op, ok := flipped[f.Op]
+			if !ok {
+				return nil
 			}
-			if lc := x.Args[0].LinkCol; lc != nil && lc.RelOffset == at.Offset {
-				return extractLinkHas(hasElem, lc, x.Args[1], t, exact)
+			l, rt := f.Left, f.Right
+			if pos, ok := directColPos(l, t, at); ok && boundExprs(t, at, rt) {
+				return orUnique(extractCompareLeaf(pos, f.Op, rt, bmCols, hasBM, pkKey), t, pos, hasBM, compareColumn(f.Op, rt))
 			}
-		}
-		if !fixedExprs(at, x.Args[0]) {
+			if pos, ok := directColPos(rt, t, at); ok && boundExprs(t, at, l) {
+				return orUnique(extractCompareLeaf(pos, op, l, bmCols, hasBM, pkKey), t, pos, hasBM, compareColumn(op, l))
+			}
+			if pos, ab, ok := arithBound(x, t, at); ok && !exact {
+				return orUnique(extractArithLeaf(pos, ab, bmCols, hasBM, pkKey), t, pos, hasBM, Column{Arith: []*ArithBound{ab}})
+			}
+			if lc, ok := l.LinkColumn(); ok && lc.RelOffset == at.Offset && fixedExprs(at, rt) {
+				return extractLinkCompare(lc, f.Op, rt, t, bmCols, hasBM, pkKey, exact)
+			}
+			if lc, ok := rt.LinkColumn(); ok && lc.RelOffset == at.Offset && fixedExprs(at, l) {
+				return extractLinkCompare(lc, op, l, t, bmCols, hasBM, pkKey, exact)
+			}
 			return nil
-		}
-		if pos, ok := directColPos(x.Args[1], t, at); ok {
-			return orUnique(extractInArrayLeaf(pos, x.Args[0], bmCols, hasBM, pkKey), t, pos, hasBM, Column{Arrays: []*bind.Expr{x.Args[0]}})
-		}
-		if lc := x.Args[1].LinkCol; lc != nil && lc.RelOffset == at.Offset {
-			return extractLinkInArray(lc, x.Args[0], t, bmCols, hasBM, pkKey, exact)
-		}
-		return nil
-
-	case bind.FormHasAll:
-		if !fixedExprs(at, x.Args[1]) {
+		},
+		Between: func(f bind.BetweenForm) BitmapPredicate {
+			if pos, ok := directColPos(f.X, t, at); ok && boundExprs(t, at, f.Low, f.High) {
+				if leaf := extractBetweenLeaf(pos, f.Low, f.High, bmCols, hasBM, pkKey, exact); leaf != nil {
+					return leaf
+				}
+				return uniqueBetween(t, pos, hasBM, f.Low, f.High, exact)
+			}
+			if !fixedExprs(at, f.Low, f.High) {
+				return nil
+			}
+			if lc, ok := f.X.LinkColumn(); ok && lc.RelOffset == at.Offset {
+				return extractLinkBetween(lc, f.Low, f.High, t, bmCols, hasBM, pkKey, exact)
+			}
 			return nil
-		}
-		if pos, ok := directColPos(x.Args[0], t, at); ok {
-			return extractHasLeaf(hasAll, pos, x.Args[1], bmCols)
-		}
-		if lc := x.Args[0].LinkCol; lc != nil && lc.RelOffset == at.Offset {
-			return extractLinkHas(hasAll, lc, x.Args[1], t, exact)
-		}
-		return nil
-
-	case bind.FormHasAny:
-		l, rt := x.Args[0], x.Args[1]
-		if pos, ok := directColPos(l, t, at); ok && fixedExprs(at, rt) {
-			return extractHasLeaf(hasAny, pos, rt, bmCols)
-		}
-		if pos, ok := directColPos(rt, t, at); ok && fixedExprs(at, l) {
-			return extractHasLeaf(hasAny, pos, l, bmCols)
-		}
-		if l.LinkCol != nil && l.LinkCol.RelOffset == at.Offset && fixedExprs(at, rt) {
-			return extractLinkHas(hasAny, l.LinkCol, rt, t, exact)
-		}
-		if rt.LinkCol != nil && rt.LinkCol.RelOffset == at.Offset && fixedExprs(at, l) {
-			return extractLinkHas(hasAny, rt.LinkCol, l, t, exact)
-		}
-		return nil
-
-	case bind.FormTupleIn, bind.FormTupleInQuery:
-		return extractTupleIn(x, t, at, bmCols, hasBM, pkKey, exact)
-
-	case bind.FormExists:
-		// A semi-join narrows by its condition In alone, through the
-		// SemiJoinPred of the top-level AND (splitSemis).
-		return nil
-
-	case bind.FormOther:
-		return nil
-	}
-	return nil
+		},
+		In: func(f bind.InForm) BitmapPredicate {
+			if pos, ok := directColPos(f.X, t, at); ok && boundExprs(t, at, f.List...) {
+				return orUnique(extractInLeaf(pos, f.List, bmCols, hasBM, pkKey), t, pos, hasBM, Column{Equal: []EqConstraint{{Values: f.List}}})
+			}
+			if !fixedExprs(at, f.List...) {
+				return nil
+			}
+			if lc, ok := f.X.LinkColumn(); ok && lc.RelOffset == at.Offset {
+				return extractLinkIn(lc, f.List, t, bmCols, hasBM, pkKey, exact)
+			}
+			return nil
+		},
+		InQuery: func(f bind.InQueryForm) BitmapPredicate {
+			if !f.Query.Fixed() {
+				return nil
+			}
+			if pos, ok := directColPos(f.X, t, at); ok {
+				return orUnique(extractInQueryLeaf(pos, x, bmCols, hasBM, pkKey), t, pos, hasBM, Column{Queries: []*bind.Expr{x}})
+			}
+			if lc, ok := f.X.LinkColumn(); ok && lc.RelOffset == at.Offset {
+				return extractLinkInQuery(lc, x, t, bmCols, hasBM, pkKey, exact)
+			}
+			return nil
+		},
+		IsNull: func(f bind.IsNullForm) BitmapPredicate {
+			if pos, ok := directColPos(f.X, t, at); ok {
+				return orUnique(extractIsNullLeaf(pos, bmCols, hasBM, pkKey), t, pos, hasBM, Column{Equal: []EqConstraint{{IsNull: true}}})
+			}
+			if lc, ok := f.X.LinkColumn(); ok && lc.RelOffset == at.Offset {
+				return extractLinkIsNull(lc, t, bmCols, hasBM, pkKey, exact)
+			}
+			return nil
+		},
+		Has: func(f bind.HasForm) BitmapPredicate {
+			return bind.MatchHasKind(f.Kind, bind.HasKindCases[BitmapPredicate]{
+				Elem: func() BitmapPredicate {
+					if fixedExprs(at, f.Value) {
+						if pos, ok := directColPos(f.Array, t, at); ok {
+							return extractHasLeaf(hasElem, pos, f.Value, bmCols)
+						}
+						if lc, ok := f.Array.LinkColumn(); ok && lc.RelOffset == at.Offset {
+							return extractLinkHas(hasElem, lc, f.Value, t, exact)
+						}
+					}
+					if !fixedExprs(at, f.Array) {
+						return nil
+					}
+					if pos, ok := directColPos(f.Value, t, at); ok {
+						return orUnique(extractInArrayLeaf(pos, f.Array, bmCols, hasBM, pkKey), t, pos, hasBM, Column{Arrays: []*bind.Expr{f.Array}})
+					}
+					if lc, ok := f.Value.LinkColumn(); ok && lc.RelOffset == at.Offset {
+						return extractLinkInArray(lc, f.Array, t, bmCols, hasBM, pkKey, exact)
+					}
+					return nil
+				},
+				All: func() BitmapPredicate {
+					if !fixedExprs(at, f.Value) {
+						return nil
+					}
+					if pos, ok := directColPos(f.Array, t, at); ok {
+						return extractHasLeaf(hasAll, pos, f.Value, bmCols)
+					}
+					if lc, ok := f.Array.LinkColumn(); ok && lc.RelOffset == at.Offset {
+						return extractLinkHas(hasAll, lc, f.Value, t, exact)
+					}
+					return nil
+				},
+				Any: func() BitmapPredicate {
+					l, rt := f.Array, f.Value
+					if pos, ok := directColPos(l, t, at); ok && fixedExprs(at, rt) {
+						return extractHasLeaf(hasAny, pos, rt, bmCols)
+					}
+					if pos, ok := directColPos(rt, t, at); ok && fixedExprs(at, l) {
+						return extractHasLeaf(hasAny, pos, l, bmCols)
+					}
+					if lc, ok := l.LinkColumn(); ok && lc.RelOffset == at.Offset && fixedExprs(at, rt) {
+						return extractLinkHas(hasAny, lc, rt, t, exact)
+					}
+					if lc, ok := rt.LinkColumn(); ok && lc.RelOffset == at.Offset && fixedExprs(at, l) {
+						return extractLinkHas(hasAny, lc, l, t, exact)
+					}
+					return nil
+				},
+			})
+		},
+		TupleIn: func(f bind.TupleInForm) BitmapPredicate {
+			return extractTupleInList(f.Left, f.Tuples, t, at, bmCols, hasBM, pkKey, exact)
+		},
+		TupleInQuery: func(f bind.TupleInQueryForm) BitmapPredicate {
+			return extractTupleInQuery(f.Left, x, f.Query, t, at, bmCols, hasBM, pkKey, exact)
+		},
+		Exists: func(bind.ExistsForm) BitmapPredicate {
+			// A semi-join narrows by its condition In alone, through the
+			// SemiJoinPred of the top-level AND (splitSemis).
+			return nil
+		},
+		Negated:  func(bind.NegatedForm) BitmapPredicate { return nil },
+		Subquery: func(bind.SubqueryForm) BitmapPredicate { return nil },
+		Const:    func(bind.ConstLeaf) BitmapPredicate { return nil },
+		Param:    func(bind.ParamLeaf) BitmapPredicate { return nil },
+		Other:    func(bind.OtherForm) BitmapPredicate { return nil },
+	})
 }
 
 // hasOp identifies an Array bitmap predicate operator within the planner.
@@ -1173,7 +1228,26 @@ func extractAnd(args []*bind.Expr, t *bind.Table, at Place, bmCols map[int]bitma
 		case ch == nil && exact:
 			return nil
 		case ch == nil:
-		case arg.Form == bind.FormOptional:
+		case bind.MatchExprForm(arg.Form(), bind.ExprFormCases[bool]{
+			Optional:     func(bind.OptionalForm) bool { return true },
+			Other:        func(bind.OtherForm) bool { return false },
+			Compare:      func(bind.CompareForm) bool { return false },
+			And:          func(bind.AndForm) bool { return false },
+			Or:           func(bind.OrForm) bool { return false },
+			Not:          func(bind.NotForm) bool { return false },
+			Between:      func(bind.BetweenForm) bool { return false },
+			In:           func(bind.InForm) bool { return false },
+			IsNull:       func(bind.IsNullForm) bool { return false },
+			Negated:      func(bind.NegatedForm) bool { return false },
+			Has:          func(bind.HasForm) bool { return false },
+			TupleIn:      func(bind.TupleInForm) bool { return false },
+			InQuery:      func(bind.InQueryForm) bool { return false },
+			TupleInQuery: func(bind.TupleInQueryForm) bool { return false },
+			Exists:       func(bind.ExistsForm) bool { return false },
+			Subquery:     func(bind.SubqueryForm) bool { return false },
+			Const:        func(bind.ConstLeaf) bool { return false },
+			Param:        func(bind.ParamLeaf) bool { return false },
+		}):
 			optional = append(optional, ch)
 		default:
 			children = append(children, ch)
@@ -1405,14 +1479,14 @@ func extractInArrayLeaf(pos int, arr *bind.Expr, bmCols map[int]bitmapCol, hasBM
 // the link. NotDistinctPred.IndexKey returns the shared key when both leaves
 // target the same single-column bitmap index, so that a scan in the order of
 // the index reads the span of the value alone.
-func extractNotDistinct(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
-	for _, side := range [][2]*bind.Expr{{x.Args[0], x.Args[1]}, {x.Args[1], x.Args[0]}} {
+func extractNotDistinct(left, right *bind.Expr, t *bind.Table, at Place, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
+	for _, side := range [][2]*bind.Expr{{left, right}, {right, left}} {
 		col, val := side[0], side[1]
 		var eq, null BitmapPredicate
 		if pos, ok := directColPos(col, t, at); ok && boundExprs(t, at, val) {
 			eq = orUnique(extractCompareLeaf(pos, syntax.OpEq, val, bmCols, hasBM, pkKey), t, pos, hasBM, compareColumn(syntax.OpEq, val))
 			null = orUnique(extractIsNullLeaf(pos, bmCols, hasBM, pkKey), t, pos, hasBM, Column{Equal: []EqConstraint{{IsNull: true}}})
-		} else if lc := col.LinkCol; lc != nil && lc.RelOffset == at.Offset && fixedExprs(at, val) {
+		} else if lc, ok := col.LinkColumn(); ok && lc.RelOffset == at.Offset && fixedExprs(at, val) {
 			eq, null = extractLinkCompare(lc, syntax.OpEq, val, t, bmCols, hasBM, pkKey, exact), extractLinkIsNull(lc, t, bmCols, hasBM, pkKey, exact)
 		} else {
 			continue

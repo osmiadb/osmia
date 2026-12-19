@@ -111,8 +111,8 @@ func grouped(rows Node, q *bind.Query) Node {
 				}
 			}
 		}
-		if _, ok := readColumns(s, exprsOf(uses, nil), nil); ok {
-			s.uses = uses
+		if deps, ok := readDeps(s, uses); ok && len(deps.opaque) == 0 {
+			s.uses = opt.Some(deps)
 		}
 	}
 	var n Node = &Group{

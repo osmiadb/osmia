@@ -33,6 +33,11 @@
 // has its own Env, with the row of the expression as the first of its outer
 // frames.
 //
+// The executor sits behind the bind.EvalExpr firewall. It inspects no bound
+// expression, query, or nested AST struct from package bind, and consumes only
+// bind.EvalExpr, bind.SubqueryRef, bind.PathRef, bind.SemiJoinID,
+// bind.SemiJoinRef, and planned specs.
+//
 // The plan of a query is a tree of nodes, and one function runs the nodes
 // of each type. The file of a node registers its function. The functions
 // are in node.go (the function of a node, and the nodes that no area owns),

@@ -98,6 +98,14 @@
 //   - Bind-only working maps in bindAccumulator (subqueryGates, pathGates,
 //     and semiMakers) are cleared before Bind returns. statement clears
 //     semiMakers, and resolveOptional clears subqueryGates and pathGates.
+//   - EvalExpr is a one-pointer runtime evaluation wrapper around *Expr with no
+//     exported fields and no method exposing the bound AST. Optional runtime
+//     expressions use opt.Val[EvalExpr].
+//   - SubqueryRef, PathRef, and SemiJoinRef are the handle types passed
+//     through QueryRunner (Run, Follow, SemiMode, ProbeSemi), so callers
+//     outside bind and plan do not receive *Query, *BoundSubquery, or *Path.
+//   - BoundSubquery pairs Query with SubqueryMeta. plan consumes Query and
+//     SubqueryMeta during Build and stores neither on finished plans.
 package bind
 
 import (

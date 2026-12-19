@@ -108,9 +108,6 @@ type Project struct {
 	Items      []bind.EvalExpr
 	Batch      bool
 	Correlated []opt.Val[CorrelatedBatchSpec]
-	// rawItems holds the bound expressions transiently during Build for
-	// columnar and attachCorrelated, which clears it before Build returns.
-	rawItems []*bind.Expr
 }
 
 // Inputs returns no node.

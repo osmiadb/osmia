@@ -5,6 +5,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -147,43 +148,91 @@ func TestEvalExprValuesAndValuesWithNull(t *testing.T) {
 	}
 }
 
-func TestSubqueryAndPathRefsCarryNoQueryOrExpr(t *testing.T) {
-	forbidden := []reflect.Type{
-		reflect.TypeFor[*Query](),
-		reflect.TypeFor[*Expr](),
-		reflect.TypeFor[*BoundSubquery](),
-		reflect.TypeFor[Nested](),
-		reflect.TypeFor[SemiJoin](),
-	}
+func findForbiddenTypes(root reflect.Type, forbidden, stopAt []reflect.Type) []string {
+	var hits []string
 	var walk func(path string, rt reflect.Type, seen map[reflect.Type]bool)
 	walk = func(path string, rt reflect.Type, seen map[reflect.Type]bool) {
-		for rt.Kind() == reflect.Pointer || rt.Kind() == reflect.Slice || rt.Kind() == reflect.Array || rt.Kind() == reflect.Map {
-			rt = rt.Elem()
-		}
-		if rt.Kind() != reflect.Struct || seen[rt] {
+		if slices.Contains(stopAt, rt) {
 			return
 		}
-		if rt == reflect.TypeFor[EvalExpr]() {
+		if slices.Contains(forbidden, rt) {
+			hits = append(hits, path+" has forbidden type "+rt.String())
+			return
+		}
+		k := rt.Kind()
+		if k == reflect.Pointer || k == reflect.Slice || k == reflect.Array {
+			walk(path, rt.Elem(), seen)
+			return
+		}
+		if k == reflect.Map {
+			walk(path+"<key>", rt.Key(), seen)
+			walk(path+"<val>", rt.Elem(), seen)
+			return
+		}
+		if k != reflect.Struct {
+			return
+		}
+		if seen[rt] {
 			return
 		}
 		seen[rt] = true
 		for i := range rt.NumField() {
 			f := rt.Field(i)
-			for _, bad := range forbidden {
-				if f.Type == bad {
-					t.Errorf("%s.%s has forbidden type %s", path, f.Name, f.Type)
-				}
-			}
 			walk(path+"."+f.Name, f.Type, seen)
 		}
 	}
+	walk(root.String(), root, map[reflect.Type]bool{})
+	return hits
+}
+
+func TestSubqueryAndPathRefsCarryNoQueryOrExpr(t *testing.T) {
+	forbidden := []reflect.Type{
+		reflect.TypeFor[Query](),
+		reflect.TypeFor[Expr](),
+		reflect.TypeFor[BoundSubquery](),
+		reflect.TypeFor[Nested](),
+		reflect.TypeFor[SemiJoin](),
+		reflect.TypeFor[OrderSwitch](),
+	}
+	stopAt := []reflect.Type{
+		reflect.TypeFor[EvalExpr](),
+		reflect.TypeFor[Path](),
+	}
+
+	t.Run("negative", func(t *testing.T) {
+		type badSlice struct{ Xs []*Expr }
+		type badOpt struct{ V opt.Val[*Expr] }
+		type badMapKey struct{ M map[*Query]int }
+		type okWrapper struct {
+			E opt.Val[EvalExpr]
+			P *Path
+		}
+		for _, tc := range []struct {
+			name string
+			rt   reflect.Type
+			want bool
+		}{
+			{name: "slice_of_expr_ptr", rt: reflect.TypeFor[badSlice](), want: true},
+			{name: "opt_of_expr_ptr", rt: reflect.TypeFor[badOpt](), want: true},
+			{name: "map_key_query_ptr", rt: reflect.TypeFor[badMapKey](), want: true},
+			{name: "allowed_eval_and_path", rt: reflect.TypeFor[okWrapper](), want: false},
+		} {
+			hits := findForbiddenTypes(tc.rt, forbidden, stopAt)
+			if (len(hits) > 0) != tc.want {
+				t.Errorf("%s: hits=%v, wantHit=%t", tc.name, hits, tc.want)
+			}
+		}
+	})
+
 	for _, rt := range []reflect.Type{
 		reflect.TypeFor[SubqueryRef](),
 		reflect.TypeFor[PathRef](),
 		reflect.TypeFor[SubqueryMeta](),
 		reflect.TypeFor[SemiJoinRef](),
 	} {
-		walk(rt.Name(), rt, map[reflect.Type]bool{})
+		for _, hit := range findForbiddenTypes(rt, forbidden, stopAt) {
+			t.Error(hit)
+		}
 	}
 
 	qr := reflect.TypeFor[QueryRunner]()

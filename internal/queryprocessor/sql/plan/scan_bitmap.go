@@ -1081,7 +1081,7 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 		},
 		In: func(f bind.InForm) BitmapPredicate {
 			if pos, ok := directColPos(f.X, t, at); ok && boundExprs(t, at, f.List...) {
-				return orUnique(extractInLeaf(pos, f.List, bmCols, hasBM, pkKey), t, pos, hasBM, Column{Equal: []EqConstraint{{Values: bind.AsEvalSlice(f.List)}}})
+				return orUnique(extractInLeaf(pos, f.List, bmCols, hasBM, pkKey), t, pos, hasBM, Column{Equal: []EqConstraint{inConstraintOf(f.List)}})
 			}
 			if !fixedExprs(at, f.List...) {
 				return nil
@@ -1401,13 +1401,12 @@ func extractBetweenLeaf(pos int, loVal, hiVal *bind.Expr, bmCols map[int]bitmapC
 }
 
 func extractInLeaf(pos int, vals []*bind.Expr, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
-	evals := bind.AsEvalSlice(vals)
 	if bm, ok := bmCols[pos]; ok && !bm.isArray {
-		return &InPred{Key: bm.key, Pos: pos, Values: evals}
+		return &InPred{Key: bm.key, Pos: pos, Values: bind.AsEvalSlice(vals)}
 	}
 	if hasBM && len(pkKey.columns) > 0 && pos == pkKey.columns[0].pos {
 		return &PKPred{
-			KeyRange:     Range{Key: pkKey.key, Columns: []Column{{Equal: []EqConstraint{{Values: evals}}}}},
+			KeyRange:     Range{Key: pkKey.key, Columns: []Column{{Equal: []EqConstraint{inConstraintOf(vals)}}}},
 			KeyRangeCols: 1,
 		}
 	}

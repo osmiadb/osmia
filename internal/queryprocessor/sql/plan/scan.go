@@ -99,15 +99,17 @@ type Scan struct {
 	// Late holds the positions of the columns that a Materialize above the
 	// scan reads for the rows that it keeps, and that the scan can leave out
 	// when the projection does not hold their values, and early the
-	// expressions below the Materialize that read the rows: a run leaves
-	// out a column of Late that they do not read in the run (LateIn).
+	// precomputed column dependencies of the expressions below the
+	// Materialize: a run leaves out a column of Late that they do not read
+	// in the run (LateIn).
 	Late  []int
-	early []*bind.Expr
-	// uses holds the expressions of the nodes above the scan that read its
-	// rows, or is nil when the plan does not know them all. A columnar scan
-	// reads the columns that they read, other than in the OPTIONAL items
-	// that a run omits, and leaves the other columns out (query.go).
-	uses []use
+	early opt.Val[columnDeps]
+	// uses holds the precomputed column dependencies of the expressions of
+	// the nodes above the scan that read its rows, or None when the plan
+	// does not know them all. A columnar scan reads the columns that they
+	// read, other than in the OPTIONAL items that a run omits, and leaves
+	// the other columns out (query.go).
+	uses opt.Val[columnDeps]
 	// SizedColumns is true when a node above the scan holds its rows by
 	// the size of the row in the table, which a .cpart file does not
 	// store: a Project that evaluates its items in batches, with no Group
@@ -316,6 +318,16 @@ func eqConstraintOf(x *bind.Expr) EqConstraint {
 		outer = opt.Some(slot)
 	}
 	return EqConstraint{Values: []bind.EvalExpr{x.AsEval()}, outerSlot: outer}
+}
+
+func inConstraintOf(xs []*bind.Expr) EqConstraint {
+	var outer opt.Val[int]
+	if len(xs) == 1 {
+		if slot, ok := xs[0].OuterSlot(); ok {
+			outer = opt.Some(slot)
+		}
+	}
+	return EqConstraint{Values: bind.AsEvalSlice(xs), outerSlot: outer}
 }
 
 func queryConstraintOf(x *bind.Expr) QueryConstraint {

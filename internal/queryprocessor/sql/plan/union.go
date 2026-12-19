@@ -23,14 +23,14 @@ func (n *Union) Width() int { return n.Parts[0].Width() }
 // union returns the node of the rows of the result of q before ORDER BY,
 // from the node first of the rows of its first SELECT part: the rows of the
 // parts that UNION joins. It is first for a query with one part.
-func union(first Node, q *bind.Query) Node {
+func (b *builder) union(first Node, q *bind.Query) Node {
 	if len(q.Parts) == 0 {
 		return first
 	}
 	parts := make([]Node, 1, 1+len(q.Parts))
 	parts[0] = first
 	for _, p := range q.Parts {
-		parts = append(parts, part(p))
+		parts = append(parts, b.part(p))
 	}
 	return &Union{Parts: parts, Dedup: q.Dedup}
 }

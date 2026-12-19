@@ -32,6 +32,17 @@
 //   - group.go: GROUP BY and HAVING. distinct.go: DISTINCT.
 //   - union.go: UNION.
 //   - node.go: the nodes that no area owns.
+//
+// Invariants of the planned representation:
+//
+//   - plan is the final stage that inspects *bind.Expr, *bind.Query,
+//     bind.Nested, *bind.BoundSubquery, bind.SemiJoin, and bind.OrderSwitch.
+//   - Finished plans retain only bind.EvalExpr, opt.Val[bind.EvalExpr],
+//     bind.SubqueryRef, bind.PathRef, bind.SemiJoinID, bind.SemiJoinRef,
+//     *bind.Path, and precomputed planner metadata (including Scan
+//     column-dependency tables).
+//   - Build-only state (such as raw Project items and SubqueryMeta) lives in
+//     the builder local to Build and is never stored on finished Plan structs.
 package plan
 
 import (
@@ -110,9 +121,6 @@ type Subplans struct {
 	// optional holds, at the Index of each subquery, whether it is inside
 	// an OPTIONAL item.
 	optional []bool
-	// subMeta holds SubqueryMeta transiently during Build for
-	// attachCorrelated, which clears it before Build returns.
-	subMeta []bind.SubqueryMeta
 }
 
 // subplans returns the plans of the subqueries, and the paths.
@@ -189,12 +197,28 @@ func evalMatrix(rows [][]*bind.Expr) [][]bind.EvalExpr {
 	return out
 }
 
+// builder holds Build-local transient state that must not live on finished
+// Plan structs.
+type builder struct {
+	rawItems map[*Project][]*bind.Expr
+	subMeta  []bind.SubqueryMeta
+}
+
+func (b *builder) newProject(input Node, items []*bind.Expr) *Project {
+	proj := &Project{Input: input, Items: bind.AsEvalSlice(items)}
+	if b.rawItems == nil {
+		b.rawItems = map[*Project][]*bind.Expr{}
+	}
+	b.rawItems[proj] = items
+	return proj
+}
+
 // nested returns the plans of the subqueries of n, its paths, and its used
 // nominal types and links.
-func nested(n bind.Nested) Subplans {
+func (b *builder) nested(n bind.Nested) Subplans {
 	s := Subplans{Paths: n.Paths, Types: n.Types, Links: n.Links}
 	for _, q := range n.Subqueries {
-		root := query(q.Query)
+		root := b.query(q.Query)
 		if q.Meta.Holds {
 			if proj, ok := root.(*Project); ok {
 				proj.Batch = true
@@ -202,7 +226,7 @@ func nested(n bind.Nested) Subplans {
 		}
 		s.Subqueries = append(s.Subqueries, root)
 		s.optional = append(s.optional, q.Meta.Optional)
-		s.subMeta = append(s.subMeta, q.Meta)
+		b.subMeta = append(b.subMeta, q.Meta)
 	}
 	return s
 }
@@ -345,27 +369,28 @@ func (*Nothing) planned()       {}
 
 // Build returns the plan of the bound statement s.
 func Build(s bind.Statement) Plan {
-	p := build(s)
+	var b builder
+	p := build(s, &b)
 	cover(p)
-	attachCorrelated(p)
+	attachCorrelated(p, &b)
 	return p
 }
 
 // build returns the plan of the bound statement s, before cover.
-func build(s bind.Statement) Plan {
+func build(s bind.Statement, b *builder) Plan {
 	switch s := s.(type) {
 	case *bind.Select:
 		if s.Switch != nil {
-			return switchSelect(s)
+			return b.switchSelect(s)
 		}
-		out := &Select{Subplans: nested(s.Nested), Columns: s.Columns, ExcludingFenced: s.ExcludingFenced}
-		out.Root, out.Page = selectRoot(&s.Query, s.Paginated)
+		out := &Select{Subplans: b.nested(s.Nested), Columns: s.Columns, ExcludingFenced: s.ExcludingFenced}
+		out.Root, out.Page = b.selectRoot(&s.Query, s.Paginated)
 		return out
 	case *bind.Explain:
 		return &Explain{Of: Build(s.Statement)}
 	case *bind.Insert:
 		p := &Insert{
-			Subplans:        nested(s.Nested),
+			Subplans:        b.nested(s.Nested),
 			Table:           s.Table,
 			Targets:         s.Targets,
 			Rows:            evalMatrix(s.Rows),
@@ -381,7 +406,7 @@ func build(s bind.Statement) Plan {
 			Returning:       returningOf(s.Returning),
 		}
 		if s.Query != nil {
-			p.Source = query(s.Query)
+			p.Source = b.query(s.Query)
 			if proj, ok := p.Source.(*Project); ok {
 				proj.Batch = true
 			}
@@ -389,7 +414,7 @@ func build(s bind.Statement) Plan {
 		return p
 	case *bind.Update:
 		u := &Update{
-			Subplans:      nested(s.Nested),
+			Subplans:      b.nested(s.Nested),
 			Scan:          buildScan(s.Table, 0, s.Where, s.Order, false, Place{}),
 			Where:         s.Where.AsOptEval(),
 			Targets:       s.Targets,
@@ -403,7 +428,7 @@ func build(s bind.Statement) Plan {
 		return u
 	case *bind.Delete:
 		d := &Delete{
-			Subplans:  nested(s.Nested),
+			Subplans:  b.nested(s.Nested),
 			Scan:      buildScan(s.Table, 0, s.Where, s.Order, false, Place{}),
 			Where:     s.Where.AsOptEval(),
 			Returning: returningOf(s.Returning),
@@ -413,11 +438,11 @@ func build(s bind.Statement) Plan {
 	case *bind.TruncateTable:
 		return &TruncateTable{*s}
 	case *bind.SetAutoIncrement:
-		return &SetAutoIncrement{Subplans: nested(s.Nested), Table: s.Table, Pos: s.Pos, Value: s.Value.AsEval()}
+		return &SetAutoIncrement{Subplans: b.nested(s.Nested), Table: s.Table, Pos: s.Pos, Value: s.Value.AsEval()}
 	case *bind.PurgeTenant:
 		return &PurgeTenant{*s}
 	case *bind.FenceTenant:
-		return &FenceTenant{Subplans: nested(s.Nested), Replace: s.Replace.AsOptEval(), Force: s.Force}
+		return &FenceTenant{Subplans: b.nested(s.Nested), Replace: s.Replace.AsOptEval(), Force: s.Force}
 	case *bind.UnfenceTenant:
 		return &UnfenceTenant{*s}
 	case *bind.CreateSchema:
@@ -448,7 +473,7 @@ func build(s bind.Statement) Plan {
 		return &TruncateQueue{*s}
 	case *bind.Emit:
 		e := &Emit{
-			Subplans:        nested(s.Nested),
+			Subplans:        b.nested(s.Nested),
 			Stream:          s.Stream,
 			Checks:          s.Checks,
 			Targets:         s.Targets,
@@ -469,18 +494,18 @@ func build(s bind.Statement) Plan {
 			Async:           s.Async,
 		}
 		if s.Query != nil {
-			e.Source = query(s.Query)
+			e.Source = b.query(s.Query)
 		}
 		return e
 	case *bind.Cancel:
-		return &Cancel{Subplans: nested(s.Nested), Target: s.Target, Receipt: s.Receipt.AsOptEval(), Name: s.Name.AsOptEval()}
+		return &Cancel{Subplans: b.nested(s.Nested), Target: s.Target, Receipt: s.Receipt.AsOptEval(), Name: s.Name.AsOptEval()}
 	case *bind.TriggerSchedule:
-		return &TriggerSchedule{Subplans: nested(s.Nested), Schedule: s.Schedule, At: s.At.AsOptEval(), Returning: returningOf(s.Returning), Deferred: s.Deferred}
+		return &TriggerSchedule{Subplans: b.nested(s.Nested), Schedule: s.Schedule, At: s.At.AsOptEval(), Returning: returningOf(s.Returning), Deferred: s.Deferred}
 	case *bind.Settle:
-		return &Settle{Subplans: nested(s.Nested), Action: s.Action, Target: s.Target, Receipt: s.Receipt.AsEval(), Delay: s.Delay.AsOptEval(), Reason: s.Reason.AsOptEval()}
+		return &Settle{Subplans: b.nested(s.Nested), Action: s.Action, Target: s.Target, Receipt: s.Receipt.AsEval(), Delay: s.Delay.AsOptEval(), Reason: s.Reason.AsOptEval()}
 	case *bind.InsertDeadLetters:
 		p := &InsertDeadLetters{
-			Subplans:        nested(s.Nested),
+			Subplans:        b.nested(s.Nested),
 			Target:          s.Target,
 			Checks:          s.Checks,
 			Targets:         s.Targets,
@@ -496,15 +521,15 @@ func build(s bind.Statement) Plan {
 			Deferred:        s.Deferred,
 		}
 		if s.Query != nil {
-			p.Source = query(s.Query)
+			p.Source = b.query(s.Query)
 		}
 		return p
 	case *bind.Redrive:
-		return &Redrive{Subplans: nested(s.Nested), DeadLetterMatch: deadLetterMatch(s.DeadLetterMatch), Returning: returningOf(s.Returning)}
+		return &Redrive{Subplans: b.nested(s.Nested), DeadLetterMatch: deadLetterMatch(s.DeadLetterMatch), Returning: returningOf(s.Returning)}
 	case *bind.DeleteDeadLetters:
-		return &DeleteDeadLetters{Subplans: nested(s.Nested), DeadLetterMatch: deadLetterMatch(s.DeadLetterMatch), Returning: returningOf(s.Returning)}
+		return &DeleteDeadLetters{Subplans: b.nested(s.Nested), DeadLetterMatch: deadLetterMatch(s.DeadLetterMatch), Returning: returningOf(s.Returning)}
 	case *bind.SeekConsumer:
-		return &SeekConsumer{Subplans: nested(s.Nested), Consumer: s.Consumer, Schema: s.Schema, Object: s.Object, To: s.To, Value: s.Value.AsOptEval()}
+		return &SeekConsumer{Subplans: b.nested(s.Nested), Consumer: s.Consumer, Schema: s.Schema, Object: s.Object, To: s.To, Value: s.Value.AsOptEval()}
 	case *bind.CreateConsumer:
 		return &CreateConsumer{*s}
 	case *bind.AlterConsumer:

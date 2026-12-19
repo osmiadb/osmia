@@ -80,16 +80,31 @@ func (r *run) ownSemis(p plan.Plan) {
 	}
 }
 
+// setSemiLazy marks id as lazily probed with a memo unless the statement
+// already chose a mode for it.
+func (r *run) setSemiLazy(id bind.SemiJoinID) error {
+	st := r.semi(id)
+	if st.mode != bind.SemiUnchosen {
+		return nil
+	}
+	memo, err := access.NewSemiJoinMemo(r.acct)
+	if err != nil {
+		return err
+	}
+	st.mode, st.memo = bind.SemiLazy, memo
+	return nil
+}
+
 // SemiMode returns the choice of the statement for the semi-join id. A
 // semi-join of a scan of the statement that has not chosen probes lazily,
-// which reads no inner row of a key that no row probes: env is the Env of
-// the level of id. A semi-join of no scan of the statement has no choice.
-func (r *run) SemiMode(id bind.SemiJoinID, env *bind.Env) (bind.SemiMode, error) {
+// which reads no inner row of a key that no row probes. A semi-join of no
+// scan of the statement has no choice.
+func (r *run) SemiMode(id bind.SemiJoinID, _ *bind.Env) (bind.SemiMode, error) {
 	st := r.semi(id)
 	if st.mode != bind.SemiUnchosen || !r.owned[id] {
 		return st.mode, nil
 	}
-	err := (&semiDriver{r: r, s: bind.SemiJoinRef{ID: id}, env: env}).Lazy()
+	err := r.setSemiLazy(id)
 	return st.mode, err
 }
 
@@ -169,16 +184,7 @@ func (d *semiDriver) Pullback() (access.BitmapPredicate, error) {
 // Lazy makes the statement probe the semi-join lazily, with a memo, unless
 // it chose before.
 func (d *semiDriver) Lazy() error {
-	st := d.r.semi(d.s.ID)
-	if st.mode != bind.SemiUnchosen {
-		return nil
-	}
-	memo, err := access.NewSemiJoinMemo(d.r.acct)
-	if err != nil {
-		return err
-	}
-	st.mode, st.memo = bind.SemiLazy, memo
-	return nil
+	return d.r.setSemiLazy(d.s.ID)
 }
 
 // pendingSemis returns the semi-joins of the scan s that the statement has

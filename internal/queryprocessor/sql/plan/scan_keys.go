@@ -253,7 +253,7 @@ func conditionsOf(conds []*bind.Expr, t *bind.Table, at Place) conditions {
 			In: func(f bind.InForm) struct{} {
 				if pos, ok := directColPos(f.X, t, at); ok && boundExprs(t, at, f.List...) {
 					col := on(pos)
-					col.Equal = append(col.Equal, EqConstraint{Values: bind.AsEvalSlice(f.List)})
+					col.Equal = append(col.Equal, inConstraintOf(f.List))
 				}
 				return struct{}{}
 			},

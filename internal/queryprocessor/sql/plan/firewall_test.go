@@ -12,95 +12,226 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-func TestExportedPlanStructsCarryNoBoundASTOrNested(t *testing.T) {
-	forbidden := []reflect.Type{
-		reflect.TypeFor[*bind.Expr](),
-		reflect.TypeFor[*bind.Query](),
-		reflect.TypeFor[bind.Nested](),
-		reflect.TypeFor[*bind.BoundSubquery](),
-		reflect.TypeFor[bind.SemiJoin](),
-		reflect.TypeFor[bind.OrderSwitch](),
-	}
+func findForbiddenTypes(root reflect.Type, forbidden, stopAt []reflect.Type) []string {
+	var hits []string
 	var walk func(path string, rt reflect.Type, seen map[reflect.Type]bool)
 	walk = func(path string, rt reflect.Type, seen map[reflect.Type]bool) {
-		for rt.Kind() == reflect.Pointer || rt.Kind() == reflect.Slice || rt.Kind() == reflect.Array || rt.Kind() == reflect.Map {
-			rt = rt.Elem()
-		}
-		if rt.Kind() != reflect.Struct || seen[rt] {
+		if slices.Contains(stopAt, rt) {
 			return
 		}
-		if rt == reflect.TypeFor[bind.EvalExpr]() || rt == reflect.TypeFor[*bind.Path]() {
+		if slices.Contains(forbidden, rt) {
+			hits = append(hits, path+" has forbidden type "+rt.String())
+			return
+		}
+		k := rt.Kind()
+		if k == reflect.Pointer || k == reflect.Slice || k == reflect.Array {
+			walk(path, rt.Elem(), seen)
+			return
+		}
+		if k == reflect.Map {
+			walk(path+"<key>", rt.Key(), seen)
+			walk(path+"<val>", rt.Elem(), seen)
+			return
+		}
+		if k != reflect.Struct {
+			return
+		}
+		if seen[rt] {
 			return
 		}
 		seen[rt] = true
 		for i := range rt.NumField() {
 			f := rt.Field(i)
-			if !f.IsExported() {
-				continue
-			}
-			for _, bad := range forbidden {
-				if f.Type == bad {
-					t.Errorf("%s.%s has forbidden type %s", path, f.Name, f.Type)
-				}
-			}
 			walk(path+"."+f.Name, f.Type, seen)
 		}
 	}
+	walk(root.String(), root, map[reflect.Type]bool{})
+	return hits
+}
+
+func TestExportedPlanStructsCarryNoBoundASTOrNested(t *testing.T) {
+	forbidden := []reflect.Type{
+		reflect.TypeFor[bind.Expr](),
+		reflect.TypeFor[bind.Query](),
+		reflect.TypeFor[bind.Nested](),
+		reflect.TypeFor[bind.BoundSubquery](),
+		reflect.TypeFor[bind.SemiJoin](),
+		reflect.TypeFor[bind.OrderSwitch](),
+	}
+	stopAt := []reflect.Type{
+		reflect.TypeFor[bind.EvalExpr](),
+		reflect.TypeFor[bind.Path](),
+	}
+
+	t.Run("negative", func(t *testing.T) {
+		type badSlice struct{ Xs []*bind.Expr }
+		type badOpt struct{ V opt.Val[*bind.Expr] }
+		type badMapKey struct{ M map[*bind.Query]int }
+		type badMapVal struct{ M map[int]*bind.SemiJoin }
+		type okWrapper struct {
+			E opt.Val[bind.EvalExpr]
+			P *bind.Path
+		}
+		for _, tc := range []struct {
+			name string
+			rt   reflect.Type
+			want bool
+		}{
+			{name: "slice_of_expr_ptr", rt: reflect.TypeFor[badSlice](), want: true},
+			{name: "opt_of_expr_ptr", rt: reflect.TypeFor[badOpt](), want: true},
+			{name: "map_key_query_ptr", rt: reflect.TypeFor[badMapKey](), want: true},
+			{name: "map_val_semijoin_ptr", rt: reflect.TypeFor[badMapVal](), want: true},
+			{name: "allowed_eval_and_path", rt: reflect.TypeFor[okWrapper](), want: false},
+		} {
+			hits := findForbiddenTypes(tc.rt, forbidden, stopAt)
+			if (len(hits) > 0) != tc.want {
+				t.Errorf("%s: hits=%v, wantHit=%t", tc.name, hits, tc.want)
+			}
+		}
+	})
 
 	typesToCheck := []reflect.Type{
-		// All planned statements formerly embedding bind.Nested or bind.DeadLetterMatch/Returning.
-		reflect.TypeFor[Insert](),
+		// arith_bound.go
+		reflect.TypeFor[ArithBound](),
+		reflect.TypeFor[Interval](),
+		// autoincrement.go
 		reflect.TypeFor[SetAutoIncrement](),
-		reflect.TypeFor[FenceTenant](),
-		reflect.TypeFor[Emit](),
-		reflect.TypeFor[Cancel](),
-		reflect.TypeFor[TriggerSchedule](),
+		// bitmap_pred.go
+		reflect.TypeFor[AndPred](),
+		reflect.TypeFor[OrPred](),
+		reflect.TypeFor[NotPred](),
+		reflect.TypeFor[OptionalPred](),
+		reflect.TypeFor[EqPred](),
+		reflect.TypeFor[InPred](),
+		reflect.TypeFor[InQueryPred](),
+		reflect.TypeFor[InArrayPred](),
+		reflect.TypeFor[RangePred](),
+		reflect.TypeFor[IsNullPred](),
+		reflect.TypeFor[HasPred](),
+		reflect.TypeFor[HasAnyPred](),
+		reflect.TypeFor[HasAllPred](),
+		reflect.TypeFor[PKPred](),
+		reflect.TypeFor[UniquePred](),
+		reflect.TypeFor[LinkPred](),
+		reflect.TypeFor[NotDistinctPred](),
+		reflect.TypeFor[TupleInCol](),
+		reflect.TypeFor[TupleInQueryPred](),
+		reflect.TypeFor[SemiJoinPred](),
+		// consumer_ddl.go
+		reflect.TypeFor[CreateConsumer](),
+		reflect.TypeFor[AlterConsumer](),
+		reflect.TypeFor[DropConsumer](),
+		// consumer_dml.go
 		reflect.TypeFor[Settle](),
-		reflect.TypeFor[InsertDeadLetters](),
 		reflect.TypeFor[SeekConsumer](),
+		// deadletters.go
+		reflect.TypeFor[DeadLetterKeys](),
+		reflect.TypeFor[DeadLetterScan](),
+		reflect.TypeFor[DeadLetterPage](),
+		reflect.TypeFor[DeadLetterMatch](),
 		reflect.TypeFor[Redrive](),
 		reflect.TypeFor[DeleteDeadLetters](),
-		// Remaining DML/SELECT and expression-carrying structs.
-		reflect.TypeFor[Update](),
-		reflect.TypeFor[Delete](),
-		reflect.TypeFor[Select](),
-		reflect.TypeFor[Subplans](),
-		reflect.TypeFor[Returning](),
-		reflect.TypeFor[DeadLetterMatch](),
-		reflect.TypeFor[DeadLetterKeys](),
-		reflect.TypeFor[UnsettledKeys](),
-		reflect.TypeFor[Project](),
+		reflect.TypeFor[InsertDeadLetters](),
+		// distinct.go
+		reflect.TypeFor[Distinct](),
+		// explain.go
+		reflect.TypeFor[Explain](),
+		// from.go
+		reflect.TypeFor[Join](),
+		reflect.TypeFor[JoinItem](),
+		reflect.TypeFor[Place](),
+		// group.go
+		reflect.TypeFor[Aggregate](),
+		reflect.TypeFor[Group](),
+		// node.go
+		reflect.TypeFor[OrderKey](),
+		reflect.TypeFor[CorrelatedBatchSpec](),
+		reflect.TypeFor[OneRow](),
 		reflect.TypeFor[Filter](),
 		reflect.TypeFor[Sort](),
 		reflect.TypeFor[Limit](),
-		reflect.TypeFor[Group](),
-		reflect.TypeFor[Aggregate](),
-		reflect.TypeFor[Unnest](),
-		reflect.TypeFor[Join](),
-		reflect.TypeFor[JoinItem](),
-		reflect.TypeFor[Scan](),
-		reflect.TypeFor[StreamScan](),
-		reflect.TypeFor[StreamPage](),
-		reflect.TypeFor[TenantFold](),
-		reflect.TypeFor[TenantRange](),
-		reflect.TypeFor[ArithBound](),
-		reflect.TypeFor[OrderKey](),
+		reflect.TypeFor[Project](),
+		// plan.go
+		reflect.TypeFor[Select](),
+		reflect.TypeFor[Subplans](),
+		reflect.TypeFor[Returning](),
+		reflect.TypeFor[Insert](),
+		reflect.TypeFor[Update](),
+		reflect.TypeFor[Delete](),
+		reflect.TypeFor[Written](),
+		reflect.TypeFor[TruncateTable](),
+		reflect.TypeFor[PurgeTenant](),
+		reflect.TypeFor[CreateSchema](),
+		reflect.TypeFor[DropSchema](),
+		reflect.TypeFor[CreateType](),
+		reflect.TypeFor[DropType](),
+		reflect.TypeFor[CreateTable](),
+		reflect.TypeFor[DropTable](),
+		reflect.TypeFor[AlterTable](),
+		reflect.TypeFor[Nothing](),
+		reflect.TypeFor[Read](),
+		// query.go
 		reflect.TypeFor[PagePlan](),
 		reflect.TypeFor[SwitchPlan](),
-		reflect.TypeFor[CorrelatedBatchSpec](),
+		reflect.TypeFor[SwitchBranchPlan](),
+		reflect.TypeFor[Materialize](),
+		// scan.go
+		reflect.TypeFor[Scan](),
+		reflect.TypeFor[ScanRead](),
+		reflect.TypeFor[HopReadGroup](),
+		reflect.TypeFor[BitmapPlan](),
+		reflect.TypeFor[Range](),
 		reflect.TypeFor[EqConstraint](),
 		reflect.TypeFor[QueryConstraint](),
-		reflect.TypeFor[TupleEq](),
 		reflect.TypeFor[Column](),
-		reflect.TypeFor[Range](),
-		reflect.TypeFor[EqPred](),
-		reflect.TypeFor[RangePred](),
-		reflect.TypeFor[TupleInQueryPred](),
-		reflect.TypeFor[SemiJoinPred](),
-		reflect.TypeFor[NotDistinctPred](),
+		reflect.TypeFor[TupleEq](),
+		// scan_link.go
+		reflect.TypeFor[PlannedLinkHop](),
+		reflect.TypeFor[PlannedUniquePred](),
+		reflect.TypeFor[PlannedLinkExpr](),
+		reflect.TypeFor[CrossLinkOrderBy](),
+		// schedule_ddl.go
+		reflect.TypeFor[CreateSchedule](),
+		reflect.TypeFor[AlterSchedule](),
+		reflect.TypeFor[DropSchedule](),
+		// schedule_dml.go
+		reflect.TypeFor[TriggerSchedule](),
+		// stream.go
+		reflect.TypeFor[StreamScan](),
+		reflect.TypeFor[StreamPage](),
+		reflect.TypeFor[CreateStream](),
+		reflect.TypeFor[CreateQueue](),
+		reflect.TypeFor[AlterStream](),
+		reflect.TypeFor[DropStream](),
+		reflect.TypeFor[TruncateStream](),
+		reflect.TypeFor[TruncateQueue](),
+		reflect.TypeFor[Emit](),
+		reflect.TypeFor[Cancel](),
+		// sysview.go
+		reflect.TypeFor[SystemView](),
+		// tenant.go
+		reflect.TypeFor[FenceTenant](),
+		reflect.TypeFor[UnfenceTenant](),
+		// tenant_fold.go
+		reflect.TypeFor[TenantFold](),
+		// tenant_range.go
+		reflect.TypeFor[TenantRange](),
+		// union.go
+		reflect.TypeFor[Union](),
+		// unnest.go
+		reflect.TypeFor[Unnest](),
+		// unsettled.go
+		reflect.TypeFor[KeySet](),
+		reflect.TypeFor[UnsettledKeys](),
+		reflect.TypeFor[UnsettledScan](),
+		reflect.TypeFor[UnsettledPage](),
+		// with.go
+		reflect.TypeFor[WithScan](),
 	}
 	for _, rt := range typesToCheck {
-		walk(rt.Name(), rt, map[reflect.Type]bool{})
+		for _, hit := range findForbiddenTypes(rt, forbidden, stopAt) {
+			t.Error(hit)
+		}
 	}
 }
 
@@ -138,13 +269,7 @@ func TestCorrelatedSpecsAndTransientFieldsCleared(t *testing.T) {
 
 	// EXISTS is not batchable.
 	selExists := buildTestPlan(t, tbl, "SELECT EXISTS (SELECT 1 FROM t AS u WHERE u.id = t.id) FROM t", false).(*Select)
-	if selExists.subMeta != nil {
-		t.Errorf("Select.subMeta retained after Build: len=%d", len(selExists.subMeta))
-	}
 	projExists := selExists.Root.(*Project)
-	if projExists.rawItems != nil {
-		t.Errorf("Project.rawItems retained after Build: len=%d", len(projExists.rawItems))
-	}
 	for i, c := range projExists.Correlated {
 		if c.IsSome() {
 			t.Errorf("EXISTS item %d got Correlated spec %+v, want None", i, c)
@@ -154,9 +279,6 @@ func TestCorrelatedSpecsAndTransientFieldsCleared(t *testing.T) {
 	// Scalar correlated subquery is batchable with CanDedup=true.
 	selScalar := buildTestPlan(t, tbl, "SELECT (SELECT u.v FROM t AS u WHERE u.id = t.id) FROM t", false).(*Select)
 	projScalar := selScalar.Root.(*Project)
-	if projScalar.rawItems != nil {
-		t.Errorf("Project.rawItems retained after Build")
-	}
 	if len(projScalar.Correlated) != 1 {
 		t.Fatalf("len(Correlated) = %d, want 1", len(projScalar.Correlated))
 	}
@@ -184,6 +306,49 @@ func TestCorrelatedSpecsAndTransientFieldsCleared(t *testing.T) {
 	pSpec, ok := selPaged.Page.Correlated[0].Get()
 	if !ok || !pSpec.CanDedup {
 		t.Fatalf("Page.Correlated[0] = (%+v, %t), want ok=true CanDedup=true", pSpec, ok)
+	}
+}
+
+func TestCorrelatedInSingleOuterSlot(t *testing.T) {
+	// Range scan path (scan_keys.go).
+	tbl := makeFirewallTable(t)
+	selRange := buildTestPlan(t, tbl, "SELECT (SELECT u.v FROM t AS u WHERE u.id IN (t.id)) FROM t", false).(*Select)
+	rangeSpec, ok := selRange.Root.(*Project).Correlated[0].Get()
+	if !ok || !slices.Equal(rangeSpec.SeekSlots, []int{0}) {
+		t.Fatalf("range IN Correlated[0] = (%+v, %t), want SeekSlots=[0]", rangeSpec, ok)
+	}
+
+	// Bitmap PKPred path (extractInLeaf in scan_bitmap.go).
+	bmTbl := catalog.NewTable(1)
+	if _, err := bmTbl.AddColumn("id", types.Of(types.Int64)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bmTbl.AddColumn("v", types.Of(types.Int64)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bmTbl.AddColumn("k", types.Of(types.Int64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := bmTbl.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bmTbl.AddUnique("uq_k", []catalog.ColumnID{3}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bmTbl.AddIndex(2); err != nil {
+		t.Fatal(err)
+	}
+	selBM := buildTestPlan(t, bmTbl, "SELECT (SELECT u.v FROM t AS u WHERE u.id IN (t.id) AND u.v = 1) FROM t", false).(*Select)
+	bmSpec, ok := selBM.Root.(*Project).Correlated[0].Get()
+	if !ok || !slices.Equal(bmSpec.SeekSlots, []int{0}) {
+		t.Fatalf("bitmap PK IN Correlated[0] = (%+v, %t), want SeekSlots=[0]", bmSpec, ok)
+	}
+
+	// Bitmap UniquePred path (InForm -> orUnique in scan_bitmap.go).
+	selUQ := buildTestPlan(t, bmTbl, "SELECT (SELECT u.v FROM t AS u WHERE u.k IN (t.id) AND u.v = 1) FROM t", false).(*Select)
+	uqSpec, ok := selUQ.Root.(*Project).Correlated[0].Get()
+	if !ok || !slices.Equal(uqSpec.SeekSlots, []int{0}) {
+		t.Fatalf("bitmap Unique IN Correlated[0] = (%+v, %t), want SeekSlots=[0]", uqSpec, ok)
 	}
 }
 

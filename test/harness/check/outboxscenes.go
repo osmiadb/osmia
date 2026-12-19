@@ -175,7 +175,9 @@ func (c *TxChecker) applyOutbox(lsn logentry.LSN, batch int, ch *entryChanges) e
 func (c *TxChecker) finishOutbox() {
 	c.outbox.drops = c.outboxDrops()
 	c.outbox.settled = c.outboxSettled()
-	c.violations = append(c.violations, c.outbox.finish()...)
+	for _, v := range c.outbox.finish() {
+		c.findings.AddRawViolation(v)
+	}
 	c.checkDropCounts()
 	c.countOutboxScenes()
 }
@@ -403,7 +405,7 @@ func (c *TxChecker) countOutboxScenes() {
 	for _, name := range OutboxSceneNames {
 		s[name] += 0
 	}
-	c.scenes.Add(s)
+	c.findings.AddScenes(s)
 }
 
 // countOutboxRequests counts in s the scenes of the outbox of the requests

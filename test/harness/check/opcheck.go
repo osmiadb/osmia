@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/workload"
 
@@ -17,7 +18,6 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
 // onlineViolation returns a violation of invariant that the check of the
@@ -123,22 +123,8 @@ func CheckOnlineChanges(frames []commitlog.FrameEntry, ops []history.Op) []histo
 	return vs
 }
 
-// immediateAlters reports whether steps are ALTER TABLE statements, which
-// apply at once: an ALTER TABLE in a job begins with START JOB.
 func immediateAlters(steps []history.Step) bool {
-	if len(steps) == 0 {
-		return false
-	}
-	for _, st := range steps {
-		p, err := syntax.Parse(st.SQL)
-		if err != nil {
-			return false
-		}
-		if _, ok := p.Statement.(*syntax.AlterTable); !ok {
-			return false
-		}
-	}
-	return true
+	return checkcore.ImmediateAlters(steps)
 }
 
 // alterEntry reports whether the entry e writes the record of a key of
@@ -223,64 +209,14 @@ func checkAlterSync(fe commitlog.FrameEntry, e logentry.Entry, v logentry.LSN) [
 	return vs
 }
 
-// straddleRun is a Transaction of the load that ran across a change of a
-// definition, with the change that its client sent between its statements.
-type straddleRun struct {
-	tx, change history.Op
-}
+type straddleRun = checkcore.StraddleRun
 
-// straddleOf returns ops[i] with its change, when ops[i] is a Transaction
-// across a change whose change committed, whose outcome is known, and whose
-// client cut no connection. The change is the first batch of immediate
-// ALTER TABLE statements that the client of the Transaction sent while the
-// Transaction ran. ok is false otherwise.
 func straddleOf(ops []history.Op, i int) (st straddleRun, ok bool) {
-	tx := ops[i]
-	if tx.Request == nil || tx.Outcome == history.Unknown || tx.Ended < 0 || tx.Cut {
-		return straddleRun{}, false
-	}
-	txBody, ok := tx.Request.Transaction()
-	if !ok || !txBody.Straddle.IsSome() {
-		return straddleRun{}, false
-	}
-	for _, op := range ops {
-		if op.Worker != tx.Worker || op.Invoked <= tx.Invoked || op.Invoked >= tx.Ended || op.Request == nil || op.Request.Method() == history.MethodTransaction || !immediateAlters(op.Request.Steps()) {
-			continue
-		}
-		return straddleRun{tx: tx, change: op}, op.Outcome == history.OK
-	}
-	return straddleRun{}, false
+	return checkcore.StraddleOf(ops, i)
 }
 
-// committed is how a Transaction that committed ends, for expect and got.
-const committed = "a commit"
+const committed = checkcore.StraddleCommitted
 
-// expect returns how the Transaction of st ends, as the rules of the
-// changes say: committed, or the reason of its error.
-func (st straddleRun) expect() string {
-	txBody, _ := st.tx.Request.Transaction()
-	straddle, _ := txBody.Straddle.Get()
-	switch straddle {
-	case workload.StraddleWriteDropped:
-		return reasons.ObjectNotFound.Reason()
-	case workload.StraddleReadDroppedWrite, workload.StraddleUsedPartWrite, workload.StraddleIndexScannedWrite:
-		return reasons.TxConflict.Reason()
-	}
-	return committed
-}
-
-// got returns how the Transaction of st ended: committed, or the reason of
-// its error.
-func (st straddleRun) got() string {
-	if st.tx.Outcome == history.OK {
-		return committed
-	}
-	return st.tx.Reason
-}
-
-// checkStraddles checks the Transactions of ops that ran across a change
-// of a definition: each ends as the change gives it. Only a failure without
-// an answer of the server decides nothing (noAnswer).
 func checkStraddles(ops []history.Op) []history.Violation {
 	var vs []history.Violation
 	for i := range ops {
@@ -288,16 +224,16 @@ func checkStraddles(ops []history.Op) []history.Violation {
 		if !ok {
 			continue
 		}
-		want, got := st.expect(), st.got()
-		txBody, _ := st.tx.Request.Transaction()
+		want, got := st.Expect(), st.Got()
+		txBody, _ := st.Tx.Request.Transaction()
 		straddle, _ := txBody.Straddle.Get()
 		switch {
 		case got == want:
 		case got == committed:
-			vs = append(vs, onlineViolation("TX-3", "operation %d, a Transaction of the kind %s across the change of operation %d, committed, and the change gives it %s, as its run after the change in the commit order fails or gives another result", st.tx.ID, straddle, st.change.ID, want))
+			vs = append(vs, onlineViolation("TX-3", "operation %d, a Transaction of the kind %s across the change of operation %d, committed, and the change gives it %s, as its run after the change in the commit order fails or gives another result", st.Tx.ID, straddle, st.Change.ID, want))
 		case workload.NoAnswer(got):
 		default:
-			vs = append(vs, onlineViolation("OP-1", "operation %d, a Transaction of the kind %s across the change of operation %d, failed with %s, and the change gives it %s: %s", st.tx.ID, straddle, st.change.ID, got, want, strings.TrimSpace(st.tx.Error)))
+			vs = append(vs, onlineViolation("OP-1", "operation %d, a Transaction of the kind %s across the change of operation %d, failed with %s, and the change gives it %s: %s", st.Tx.ID, straddle, st.Change.ID, got, want, strings.TrimSpace(st.Tx.Error)))
 		}
 	}
 	return vs

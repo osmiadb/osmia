@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -43,7 +44,7 @@ func TestCountKeyScenes(t *testing.T) {
 		{"one key of two tenants", []history.Op{send(0, 0, 1, history.MethodExecuteTx, "a", history.OK), send(0, 2, 3, history.MethodExecuteTx, "", history.Fail)}, Scenes{SceneSameKeyOtherTenant: 1}},
 		{"no scene: one after the other, and a key of a tenant with no answer", []history.Op{send(0, 0, 1, history.MethodExecuteTx, "", history.OK), send(1, 2, 3, history.MethodExecuteTx, "", history.OK), send(0, 4, -1, history.MethodExecuteTx, "a", history.Unknown)}, Scenes{}},
 	} {
-		c := &TxChecker{ops: tc.ops, marker: make([]int64, len(tc.ops)), byMarker: map[int64]int{}, committed: map[int][]logentry.LSN{}}
+		c := &TxChecker{ops: tc.ops, idem: checkcore.IdempotencyIndex{Marker: make([]int64, len(tc.ops)), ByMarker: map[int64]int{}}, committed: map[int][]logentry.LSN{}}
 		for i := range c.ops {
 			c.ops[i].ID = i
 		}
@@ -52,8 +53,8 @@ func TestCountKeyScenes(t *testing.T) {
 		}
 		c.checkKeys(nil)
 		for _, name := range []string{SceneResendUnknown, SceneSameKeyAtOnce, SceneBeginWaitsForKey, SceneSameKeyOtherTenant} {
-			if c.scenes[name] != tc.want[name] {
-				t.Errorf("%s: the scene %s has the count %d, want %d", tc.name, name, c.scenes[name], tc.want[name])
+			if c.Scenes()[name] != tc.want[name] {
+				t.Errorf("%s: the scene %s has the count %d, want %d", tc.name, name, c.Scenes()[name], tc.want[name])
 			}
 		}
 	}
@@ -64,8 +65,7 @@ func makeSyntheticChecker(ops []history.Op, commits map[int][]logentry.LSN, comm
 		ops:           ops,
 		model:         newTxModel(),
 		statements:    make([][]syntax.Statement, len(ops)),
-		marker:        make([]int64, len(ops)),
-		byMarker:      map[int64]int{},
+		idem:          checkcore.IdempotencyIndex{Marker: make([]int64, len(ops)), ByMarker: map[int64]int{}},
 		committed:     commits,
 		commitOp:      commitOp,
 		multiAssigned: map[logentry.LSN]bool{},
@@ -74,7 +74,6 @@ func makeSyntheticChecker(ops []history.Op, commits map[int][]logentry.LSN, comm
 		leaderTime:    times,
 		multiShard:    shardOf != nil,
 		shardOf:       shardOf,
-		scenes:        Scenes{},
 	}
 	for i := range c.ops {
 		c.ops[i].ID = i
@@ -98,8 +97,8 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 			t.Fatal(err)
 		}
 		c.checkKeys(c.done())
-		if !slices.ContainsFunc(c.violations, func(v history.Violation) bool { return v.Invariant == "TX-6" }) {
-			t.Fatalf("violations = %v, want TX-6 for M=0 replay", c.violations)
+		if !slices.ContainsFunc(c.Violations(), func(v history.Violation) bool { return v.Invariant == "TX-6" }) {
+			t.Fatalf("violations = %v, want TX-6 for M=0 replay", c.Violations())
 		}
 	})
 
@@ -117,13 +116,13 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 			map[logentry.LSN]time.Time{10: base},
 			nil,
 		)
-		c.marker[0], c.marker[1] = 1, 1
+		c.idem.Marker[0], c.idem.Marker[1] = 1, 1
 		if err := c.groupKeys(); err != nil {
 			t.Fatal(err)
 		}
 		c.checkKeys(c.done())
-		if !slices.ContainsFunc(c.violations, func(v history.Violation) bool { return v.Invariant == "TX-6" && v.Message != "" }) {
-			t.Fatalf("violations = %v, want TX-6 for pre-commit dead-zone replay", c.violations)
+		if !slices.ContainsFunc(c.Violations(), func(v history.Violation) bool { return v.Invariant == "TX-6" && v.Message != "" }) {
+			t.Fatalf("violations = %v, want TX-6 for pre-commit dead-zone replay", c.Violations())
 		}
 	})
 
@@ -159,9 +158,9 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 			}
 			c.commitOp = map[logentry.LSN]int{10: 0}
 			c.checkKeys(c.done())
-			got := slices.ContainsFunc(c.violations, func(v history.Violation) bool { return v.Invariant == "TX-6" })
+			got := slices.ContainsFunc(c.Violations(), func(v history.Violation) bool { return v.Invariant == "TX-6" })
 			if got != tc.want {
-				t.Errorf("%s: violations = %v, want TX-6: %t", tc.name, c.violations, tc.want)
+				t.Errorf("%s: violations = %v, want TX-6: %t", tc.name, c.Violations(), tc.want)
 			}
 		}
 	})
@@ -183,8 +182,8 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		}
 		c.commitOp = map[logentry.LSN]int{10: 0}
 		c.checkKeys(c.done())
-		if !slices.ContainsFunc(c.violations, func(v history.Violation) bool { return v.Invariant == "TX-6" }) {
-			t.Fatalf("violations = %v, want TX-6 for tampered Transaction Emits on replay", c.violations)
+		if !slices.ContainsFunc(c.Violations(), func(v history.Violation) bool { return v.Invariant == "TX-6" }) {
+			t.Fatalf("violations = %v, want TX-6 for tampered Transaction Emits on replay", c.Violations())
 		}
 	})
 
@@ -222,23 +221,23 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 
 		// Clean M=2: op 3 replays Epoch 2 response.
 		clean := build(&history.Response{Replayed: true, Results: []history.StepResult{{Count: 2}}, Emits: []history.EmitResult{{EventID: id2, Seq: 2}}}, false)
-		if len(clean.violations) > 0 {
-			t.Fatalf("clean M=2 violations = %v, want none", clean.violations)
+		if len(clean.Violations()) > 0 {
+			t.Fatalf("clean M=2 violations = %v, want none", clean.Violations())
 		}
-		if clean.scenes[SceneResendAfterTTL] != 1 {
-			t.Errorf("clean M=2 SceneResendAfterTTL = %d, want 1", clean.scenes[SceneResendAfterTTL])
+		if clean.Scenes()[SceneResendAfterTTL] != 1 {
+			t.Errorf("clean M=2 SceneResendAfterTTL = %d, want 1", clean.Scenes()[SceneResendAfterTTL])
 		}
 
 		// Stale replay: op 3 returns Epoch 1 response instead of Epoch 2 response.
 		stale := build(&history.Response{Replayed: true, Results: []history.StepResult{{Count: 1}}, Emits: []history.EmitResult{{EventID: id1, Seq: 1}}}, false)
-		if !slices.ContainsFunc(stale.violations, func(v history.Violation) bool { return v.Invariant == "TX-6" }) {
-			t.Fatalf("stale M=2 replay violations = %v, want TX-6", stale.violations)
+		if !slices.ContainsFunc(stale.Violations(), func(v history.Violation) bool { return v.Invariant == "TX-6" }) {
+			t.Fatalf("stale M=2 replay violations = %v, want TX-6", stale.Violations())
 		}
 
 		// Dead-zone replay: op 3 replays between Epoch 1 expiry and Epoch 2 commit.
 		dz := build(&history.Response{Replayed: true, Results: []history.StepResult{{Count: 1}}}, true)
-		if !slices.ContainsFunc(dz.violations, func(v history.Violation) bool { return v.Invariant == "TX-6" }) {
-			t.Fatalf("dead-zone M=2 replay violations = %v, want TX-6", dz.violations)
+		if !slices.ContainsFunc(dz.Violations(), func(v history.Violation) bool { return v.Invariant == "TX-6" }) {
+			t.Fatalf("dead-zone M=2 replay violations = %v, want TX-6", dz.Violations())
 		}
 
 		// Early Epoch-2 commit before Epoch-1 TTL expiry is caught as TX-6.
@@ -258,8 +257,8 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		}
 		cEarly.commitOp = map[logentry.LSN]int{10: 0, 11: 1}
 		cEarly.checkKeys(cEarly.done())
-		if !slices.ContainsFunc(cEarly.violations, func(v history.Violation) bool { return v.Invariant == "TX-6" }) {
-			t.Fatalf("early Epoch-2 commit violations = %v, want TX-6", cEarly.violations)
+		if !slices.ContainsFunc(cEarly.Violations(), func(v history.Violation) bool { return v.Invariant == "TX-6" }) {
+			t.Fatalf("early Epoch-2 commit violations = %v, want TX-6", cEarly.Violations())
 		}
 	})
 
@@ -291,7 +290,7 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 			c.multiAssigned[10] = true
 			c.multiAssigned[12] = true
 			c.checkKeys(c.done())
-			return c.violations
+			return c.Violations()
 		}
 		if vs := runPurged(false, false); len(vs) > 0 {
 			t.Fatalf("clean PURGE M=2 violations = %v, want none", vs)
@@ -332,16 +331,16 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 			times,
 			shardOf,
 		)
-		c.marker[0], c.marker[1], c.marker[2], c.marker[3] = 1, 2, 1, 3
+		c.idem.Marker[0], c.idem.Marker[1], c.idem.Marker[2], c.idem.Marker[3] = 1, 2, 1, 3
 		if err := c.groupKeys(); err != nil {
 			t.Fatal(err)
 		}
 		c.checkKeys(c.done())
-		if len(c.violations) > 0 {
-			t.Fatalf("valid shardA replay with skewed shardB clock reported violations %v, want none", c.violations)
+		if len(c.Violations()) > 0 {
+			t.Fatalf("valid shardA replay with skewed shardB clock reported violations %v, want none", c.Violations())
 		}
-		if c.scenes[SceneResendAfterTTL] != 0 {
-			t.Errorf("skewed shardB clock falsely incremented SceneResendAfterTTL to %d", c.scenes[SceneResendAfterTTL])
+		if c.Scenes()[SceneResendAfterTTL] != 0 {
+			t.Errorf("skewed shardB clock falsely incremented SceneResendAfterTTL to %d", c.Scenes()[SceneResendAfterTTL])
 		}
 
 		// Conversely, if Op 2 ran again on shardA after shardA expired (t=2s),
@@ -356,13 +355,13 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 			map[logentry.LSN]time.Time{10: base, 11: base.Add(2 * time.Second), 12: base.Add(200 * time.Millisecond)},
 			map[logentry.LSN]ids.ShardID{10: shardA, 11: shardA, 12: shardB},
 		)
-		cLag.marker[0], cLag.marker[1], cLag.marker[2], cLag.marker[3] = 1, 2, 1, 3
+		cLag.idem.Marker[0], cLag.idem.Marker[1], cLag.idem.Marker[2], cLag.idem.Marker[3] = 1, 2, 1, 3
 		if err := cLag.groupKeys(); err != nil {
 			t.Fatal(err)
 		}
 		cLag.checkKeys(cLag.done())
-		if len(cLag.violations) > 0 {
-			t.Fatalf("post-TTL shardA re-execution with lagging shardB clock reported false violations %v, want none", cLag.violations)
+		if len(cLag.Violations()) > 0 {
+			t.Fatalf("post-TTL shardA re-execution with lagging shardB clock reported false violations %v, want none", cLag.Violations())
 		}
 	})
 
@@ -390,20 +389,20 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 				times[11] = base.Add(time.Millisecond)
 			}
 			c := makeSyntheticChecker(ops, commits, commitOp, lsns, times, nil)
-			c.marker[0], c.marker[1] = 1, 2
+			c.idem.Marker[0], c.idem.Marker[1] = 1, 2
 			if err := c.groupKeys(); err != nil {
 				t.Fatal(err)
 			}
 			c.checkKeys(c.done())
-			return c, c.violations
+			return c, c.Violations()
 		}
 
 		cOK, vsOK := runProbe(history.Fail, reasons.IdempotencyKeyReused.Reason(), false, false)
 		if len(vsOK) > 0 {
 			t.Fatalf("clean KeyReuseProbe reported violations %v, want none", vsOK)
 		}
-		if cOK.scenes[SceneIdempotencyKeyReused] != 1 {
-			t.Errorf("clean KeyReuseProbe SceneIdempotencyKeyReused = %d, want 1", cOK.scenes[SceneIdempotencyKeyReused])
+		if cOK.Scenes()[SceneIdempotencyKeyReused] != 1 {
+			t.Errorf("clean KeyReuseProbe SceneIdempotencyKeyReused = %d, want 1", cOK.Scenes()[SceneIdempotencyKeyReused])
 		}
 		if _, vs := runProbe(history.OK, "", false, true); !slices.ContainsFunc(vs, func(v history.Violation) bool { return v.Invariant == "TX-6" }) {
 			t.Fatalf("committed KeyReuseProbe violations = %v, want TX-6", vs)
@@ -426,7 +425,7 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		if err := cCut.readRequests(); err != nil {
 			t.Fatal(err)
 		}
-		if got := cCut.byMarker[2]; got != 2 {
+		if got := cCut.idem.ByMarker[2]; got != 2 {
 			t.Fatalf("byMarker[2] = %d, want 2 (OK resend)", got)
 		}
 		if got := cCut.sends(2); !slices.Equal(got, []int{1, 2}) {
@@ -451,12 +450,12 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		if got := cFp.sends(1); !slices.Equal(got, []int{1, 2}) {
 			t.Fatalf("sends(1) = %v, want [1 2]", got)
 		}
-		if got := cFp.byMarker[2]; got != 1 {
+		if got := cFp.idem.ByMarker[2]; got != 1 {
 			t.Fatalf("byMarker[2] = %d, want 1, the send that sent the marker", got)
 		}
 		cFp.checkKeys(cFp.done())
-		if len(cFp.violations) > 0 {
-			t.Fatalf("replay of the own commit of a probe reported violations %v, want none", cFp.violations)
+		if len(cFp.Violations()) > 0 {
+			t.Fatalf("replay of the own commit of a probe reported violations %v, want none", cFp.Violations())
 		}
 
 		// Fresh-marker Epoch-2 op arriving before Epoch-1 expires (e.g. backward
@@ -478,8 +477,8 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		}
 		cBack.commitOp = map[logentry.LSN]int{10: 0, 11: 2}
 		cBack.checkKeys(cBack.done())
-		if len(cBack.violations) > 0 {
-			t.Fatalf("fresh-marker Epoch-2 rejected before expiry reported violations %v, want none", cBack.violations)
+		if len(cBack.Violations()) > 0 {
+			t.Fatalf("fresh-marker Epoch-2 rejected before expiry reported violations %v, want none", cBack.Violations())
 		}
 	})
 
@@ -517,7 +516,7 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 			if err := c.checkEmitResults(); err != nil {
 				t.Fatal(err)
 			}
-			return c.violations
+			return c.Violations()
 		}
 		if vs := runEmitCheck(false); len(vs) > 0 {
 			t.Fatalf("clean M=2 checkEmitResults violations = %v, want none", vs)
@@ -561,13 +560,13 @@ func TestGroupKeysPutsASendWithoutAMarkerInTheGroupOfItsTTL(t *testing.T) {
 		if err := c.readRequests(); err != nil {
 			t.Fatal(err)
 		}
-		if c.group[2] != c.group[3] || c.group[2] == c.group[0] || c.marker[2] != 2 {
-			t.Fatalf("operation 2 is in the group %d with the marker %d, operation 0 in the group %d, and operation 3 in the group %d: want operation 2 in the group of operation 3, with the marker 2", c.group[2], c.marker[2], c.group[0], c.group[3])
+		if c.idem.Group[2] != c.idem.Group[3] || c.idem.Group[2] == c.idem.Group[0] || c.idem.Marker[2] != 2 {
+			t.Fatalf("operation 2 is in the group %d with the marker %d, operation 0 in the group %d, and operation 3 in the group %d: want operation 2 in the group of operation 3, with the marker 2", c.idem.Group[2], c.idem.Marker[2], c.idem.Group[0], c.idem.Group[3])
 		}
 		c.commitOp = map[logentry.LSN]int{10: 0, 11: 1, 12: 3}
 		c.checkKeys(c.done())
-		if len(c.violations) > 0 {
-			t.Fatalf("violations = %v, want none", c.violations)
+		if len(c.Violations()) > 0 {
+			t.Fatalf("violations = %v, want none", c.Violations())
 		}
 	})
 
@@ -577,8 +576,8 @@ func TestGroupKeysPutsASendWithoutAMarkerInTheGroupOfItsTTL(t *testing.T) {
 		if err := c.readRequests(); err != nil {
 			t.Fatal(err)
 		}
-		if want := []int{0, 1, 1}; !slices.Equal(c.group, want) {
-			t.Fatalf("groups = %v, want %v", c.group, want)
+		if want := []int{0, 1, 1}; !slices.Equal(c.idem.Group, want) {
+			t.Fatalf("groups = %v, want %v", c.idem.Group, want)
 		}
 	})
 
@@ -590,7 +589,7 @@ func TestGroupKeysPutsASendWithoutAMarkerInTheGroupOfItsTTL(t *testing.T) {
 		}
 		c := makeSyntheticChecker(ops, map[int][]logentry.LSN{}, nil, nil, map[logentry.LSN]time.Time{}, nil)
 		if err := c.readRequests(); err == nil {
-			t.Fatalf("readRequests grouped operation 2 into the group %d, want an error", c.group[2])
+			t.Fatalf("readRequests grouped operation 2 into the group %d, want an error", c.idem.Group[2])
 		}
 	})
 }

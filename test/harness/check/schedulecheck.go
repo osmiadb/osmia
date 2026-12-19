@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -130,7 +131,7 @@ func tickTrigger(t logentry.TickTrigger) string {
 
 // TickTag returns the tag of the tick with the event ID id, as the checks
 // name a tick, which has no payload.
-func TickTag(id string) string { return "<the tick " + id + ">" }
+func TickTag(id string) string { return checkcore.TickTag(id) }
 
 // scheduleQueue returns the definition of a Queue without TENANT KEY and
 // without columns that delivers the ticks of the Schedule d as d does.
@@ -138,10 +139,12 @@ func scheduleQueue(d *catalog.Schedule) *catalog.Queue {
 	return &catalog.Queue{ID: d.ID, HasMaxSize: true, MaxSizeBytes: d.MaxSizeBytes, DeliveryPolicy: d.DeliveryPolicy}
 }
 
-// isCronTick reports whether ce is a tick that the automatic firing of a
-// Schedule appended.
 func isCronTick(ce *committedEvent) bool {
-	return ce.event.HasTick && ce.event.Trigger == logentry.TickCron
+	var tick opt.Val[logentry.TickTrigger]
+	if ce.event.HasTick {
+		tick = opt.Some(ce.event.Trigger)
+	}
+	return checkcore.IsCronTick(tick)
 }
 
 // schedule runs the statement s of a Schedule in the batch: CREATE, ALTER,
@@ -1000,7 +1003,7 @@ func (c *TxChecker) checkScheduleEnds() {
 			}
 		}
 	}
-	c.scenes.Add(sc.scenes)
+	c.findings.AddScenes(sc.scenes)
 }
 
 // checkSchedulePauses checks CR-4 on the PAUSEs and the RESUMEs of the
@@ -1056,7 +1059,7 @@ func (c *TxChecker) globalBounds() (after, before map[logentry.LSN]int) {
 	after, before = map[logentry.LSN]int{}, map[logentry.LSN]int{}
 	last := -1
 	for _, lsn := range global {
-		if start, ok := c.commitStart(lsn); ok {
+		if start, ok := c.historyIndex().CommitStart(&c.idem, lsn); ok {
 			last = max(last, start)
 		}
 		after[lsn] = last

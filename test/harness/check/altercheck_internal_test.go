@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -110,7 +111,7 @@ func TestRenamedStepsBindAtTheSnapshotAndUnparseInTheNamesOfTheState(t *testing.
 func TestUpperStopsAtACommitThatAnOperationCannotRead(t *testing.T) {
 	c := &TxChecker{
 		ops:       []history.Op{{ID: 0, Outcome: history.Fail, Invoked: 0, Ended: 3}, {ID: 1, Outcome: history.OK, Invoked: 4, Ended: 5}, {ID: 2, Outcome: history.OK, Invoked: 6, Ended: 7}},
-		group:     []int{-1, -1, -1},
+		idem:      checkcore.IdempotencyIndex{Group: []int{-1, -1, -1}},
 		committed: map[int][]logentry.LSN{1: {12}, 2: {14}},
 		commitOp:  map[logentry.LSN]int{12: 1, 14: 2},
 		lsns:      []logentry.LSN{10, 11, 12, 13, 14, 15},
@@ -606,31 +607,31 @@ func TestEventStraddlesEndAsTheChangesSay(t *testing.T) {
 		{kind: workload.StraddleUsedPartWrite, outcome: history.Fail, reason: reasons.LeaderUnavailable.Reason()},
 	} {
 		t.Run(tc.kind+"/"+string(tc.outcome)+tc.reason, func(t *testing.T) {
-			c := &TxChecker{ops: []history.Op{tx(tc.kind, tc.outcome, tc.reason), change}, scenes: Scenes{}}
+			c := &TxChecker{ops: []history.Op{tx(tc.kind, tc.outcome, tc.reason), change}}
 			c.checkEventStraddles()
 			scene := EventStraddleScenes[tc.kind]
 			switch {
 			case tc.invariant != "":
-				if len(c.violations) != 1 || c.violations[0].Invariant != tc.invariant || c.scenes[scene] != 0 {
-					t.Fatalf("checkEventStraddles reported %v and the scenes %v, want one violation of %s and no scene", c.violations, c.scenes, tc.invariant)
+				if len(c.Violations()) != 1 || c.Violations()[0].Invariant != tc.invariant || c.Scenes()[scene] != 0 {
+					t.Fatalf("checkEventStraddles reported %v and the scenes %v, want one violation of %s and no scene", c.Violations(), c.Scenes(), tc.invariant)
 				}
 			case workload.NoAnswer(tc.reason) && tc.outcome == history.Fail:
-				if len(c.violations) > 0 || c.scenes[scene] != 0 {
-					t.Fatalf("checkEventStraddles reported %v and the scenes %v on a failure without an answer, want neither", c.violations, c.scenes)
+				if len(c.Violations()) > 0 || c.Scenes()[scene] != 0 {
+					t.Fatalf("checkEventStraddles reported %v and the scenes %v on a failure without an answer, want neither", c.Violations(), c.Scenes())
 				}
 			default:
-				if len(c.violations) > 0 || c.scenes[scene] != 1 {
-					t.Fatalf("checkEventStraddles reported %v and the scenes %v, want the scene %s alone", c.violations, c.scenes, scene)
+				if len(c.Violations()) > 0 || c.Scenes()[scene] != 1 {
+					t.Fatalf("checkEventStraddles reported %v and the scenes %v, want the scene %s alone", c.Violations(), c.Scenes(), scene)
 				}
 			}
 		})
 	}
 	table := change
 	table.Request = &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "ALTER TABLE alta DROP COLUMN dk0"}}}}
-	c := &TxChecker{ops: []history.Op{tx(workload.StraddleWriteDropped, history.OK, ""), table}, scenes: Scenes{}}
+	c := &TxChecker{ops: []history.Op{tx(workload.StraddleWriteDropped, history.OK, ""), table}}
 	c.checkEventStraddles()
-	if len(c.violations) > 0 {
-		t.Fatalf("checkEventStraddles reported %v on a Transaction across an ALTER TABLE, want none", c.violations)
+	if len(c.Violations()) > 0 {
+		t.Fatalf("checkEventStraddles reported %v on a Transaction across an ALTER TABLE, want none", c.Violations())
 	}
 }
 
@@ -723,7 +724,7 @@ func TestReadValuesFollowTheChangesOfTheEvents(t *testing.T) {
 	column(t, after, "p").Type = mustType(t, "DECIMAL(12, 2)")
 	addColumn(t, after, "c", "Nullable(INT64)", "3", types.Int64Value(3))
 	ce := &committedEvent{event: logentry.StreamEvent{EventID: [16]byte{1}}, lsn: 5}
-	c := &TxChecker{model: newTxModel(), scenes: Scenes{}, commitOp: map[logentry.LSN]int{}}
+	c := &TxChecker{model: newTxModel(), commitOp: map[logentry.LSN]int{}}
 	before.Stream.Schema.Columns[2].Type = structOf(t, types.Field{Name: "a", ID: 1, Type: types.Of(types.Int64)}, types.Field{Name: "b", ID: 2, Type: sn})
 	c.model.events.values[ce.event.EventID] = eventValues{cols: before.Schema().Columns, values: []history.Value{history.Int64Value(1), history.StringValue("w1"), history.StructValue(history.Int64Value(2), history.StringValue("b1")), history.DecimalValue("1.50")}}
 	tbl := sqlmodel.EventTable(evTestID, after.Schema())
@@ -734,15 +735,15 @@ func TestReadValuesFollowTheChangesOfTheEvents(t *testing.T) {
 		t.Fatalf("readValuesDiff = %q on the projection of the event, want none", d)
 	}
 	c.countReadScenes(history.Op{Request: &history.Request{}}, tbl, rc, true, []*committedEvent{ce}, false)
-	if c.scenes[SceneEventsOriginRead] != 1 || c.scenes[SceneEventsDroppedHidden] != 1 {
-		t.Fatalf("countReadScenes = %v, want a read of an event from before a column and of a dropped column", c.scenes)
+	if c.Scenes()[SceneEventsOriginRead] != 1 || c.Scenes()[SceneEventsDroppedHidden] != 1 {
+		t.Fatalf("countReadScenes = %v, want a read of an event from before a column and of a dropped column", c.Scenes())
 	}
 	// A read of other columns than the added one, and not of every column,
 	// shows neither the value of ADD COLUMN nor the drop of a column.
-	c.scenes = Scenes{}
+	c.findings = checkcore.Findings{}
 	c.countReadScenes(history.Op{Request: &history.Request{}}, tbl, readColumnsOf(history.StepResult{Columns: []history.Column{{Name: "_event_id"}, {Name: "k"}}}), false, []*committedEvent{ce}, false)
-	if len(c.scenes) != 0 {
-		t.Fatalf("countReadScenes = %v on a read of the column k, want no scene", c.scenes)
+	if len(c.Scenes()) != 0 {
+		t.Fatalf("countReadScenes = %v on a read of the column k, want no scene", c.Scenes())
 	}
 	for name, edit := range map[string]func(r []history.Value) ([]history.Value, readColumns){
 		"in the column c": func(r []history.Value) ([]history.Value, readColumns) {
@@ -784,16 +785,16 @@ func TestEventLimitsHoldAtTheAppends(t *testing.T) {
 		{name: "over max_size_per_tenant", all: 1, ofTenant: 1<<20 + 1, want: "max_size_per_tenant"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := &TxChecker{model: newTxModel(), streams: newStreamChecker(), scenes: Scenes{}}
+			c := &TxChecker{model: newTxModel(), streams: newStreamChecker()}
 			c.model.events.hist.Seed("alt_ev_cap", 1, d)
 			scopes := scopesOf(ce)
 			c.streams.bytes[scopes[0]], c.streams.bytes[scopes[1]] = tc.all, tc.ofTenant
 			c.checkEventLimits(3, []*committedEvent{ce})
 			switch {
-			case tc.want == "" && len(c.violations) > 0:
-				t.Fatalf("checkEventLimits reported %v, want none", c.violations)
-			case tc.want != "" && (len(c.violations) != 1 || c.violations[0].Invariant != "EV-9" || !strings.Contains(c.violations[0].Message, tc.want)):
-				t.Fatalf("checkEventLimits reported %v, want a violation of EV-9 of the %s", c.violations, tc.want)
+			case tc.want == "" && len(c.Violations()) > 0:
+				t.Fatalf("checkEventLimits reported %v, want none", c.Violations())
+			case tc.want != "" && (len(c.Violations()) != 1 || c.Violations()[0].Invariant != "EV-9" || !strings.Contains(c.Violations()[0].Message, tc.want)):
+				t.Fatalf("checkEventLimits reported %v, want a violation of EV-9 of the %s", c.Violations(), tc.want)
 			}
 		})
 	}

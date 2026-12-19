@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -2873,30 +2874,7 @@ func (c *TxChecker) checkDeliveries() {
 // dead_letters(), or "" with ok for a read of a view of the namespace
 // system, whose rows the check does not model.
 func ConsumerRead(s syntax.Statement) (consumer string, ok bool) {
-	q, isQuery := s.(*syntax.Query)
-	if !isQuery || len(q.Selects) != 1 || q.Selects[0].From == nil {
-		return "", false
-	}
-	if f, isFunc := q.Selects[0].From.First.(*syntax.TableFunc); isFunc {
-		if f.Name.Name == "unsettled_events" && len(f.Args) == 1 {
-			// The checks of the Schedules check the reads of the ticks
-			// (checkTickReads).
-			return "", true
-		}
-		if f.Name.Name != "dead_letters" || len(f.Args) != 1 {
-			return "", false
-		}
-		col, isCol := f.Args[0].(*syntax.ColumnRef)
-		if !isCol || len(col.Parts) != 1 {
-			return "", false
-		}
-		return col.Parts[0].Name, true
-	}
-	t, isTable := q.Selects[0].From.First.(*syntax.TableName)
-	if !isTable || t.Name.Schema == nil || t.Name.Schema.Name != "system" {
-		return "", false
-	}
-	return "", true
+	return checkcore.ConsumerRead(s)
 }
 
 // isReceiptInvalid reports whether reason is RECEIPT_INVALID.

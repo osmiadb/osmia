@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -166,7 +167,7 @@ func readResult(events ...logentry.StreamEvent) history.StepResult {
 // violations.
 func (h *streamHistory) check() []history.Violation {
 	h.t.Helper()
-	return h.checker().violations
+	return h.checker().Violations()
 }
 
 // checker runs the checks of the Streams on the history, and returns the
@@ -175,12 +176,13 @@ func (h *streamHistory) checker() *TxChecker {
 	h.t.Helper()
 	c := &TxChecker{
 		ops: h.ops, model: newTxModel(), committed: map[int][]logentry.LSN{}, commitOp: map[logentry.LSN]int{},
-		shardOf: map[logentry.LSN]ids.ShardID{}, streams: newStreamChecker(), group: make([]int, len(h.ops)),
-		leaderTime: map[logentry.LSN]time.Time{}, marker: make([]int64, len(h.ops)), scenes: Scenes{},
+		shardOf: map[logentry.LSN]ids.ShardID{}, streams: newStreamChecker(),
+		idem:       checkcore.IdempotencyIndex{Group: make([]int, len(h.ops)), Marker: make([]int64, len(h.ops))},
+		leaderTime: map[logentry.LSN]time.Time{},
 		boundSteps: map[logentry.LSN][]history.Step{},
 	}
 	for i, op := range h.ops {
-		c.group[i] = -1
+		c.idem.Group[i] = -1
 		var stmts []syntax.Statement
 		for _, s := range op.Request.Steps() {
 			p, err := syntax.Parse(s.SQL)

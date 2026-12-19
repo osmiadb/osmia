@@ -350,7 +350,7 @@ func (c *TxChecker) countConsumerScenes() {
 		}
 	}
 	s[SceneRedriveRepeatedWithLimit] += c.redriveDrains()
-	c.scenes.Add(s)
+	c.findings.AddScenes(s)
 }
 
 // redriveDrains returns the number of the probes of the REDRIVE near the

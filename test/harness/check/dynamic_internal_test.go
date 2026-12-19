@@ -240,8 +240,8 @@ func TestCheckForcedJudgesTheTransactionsOfOptionalTerms(t *testing.T) {
 	} {
 		c := &TxChecker{ops: tc.ops}
 		c.checkForced()
-		if len(c.violations) != tc.want {
-			t.Errorf("%s: %d violations %v, want %d", tc.name, len(c.violations), c.violations, tc.want)
+		if len(c.Violations()) != tc.want {
+			t.Errorf("%s: %d violations %v, want %d", tc.name, len(c.Violations()), c.Violations(), tc.want)
 		}
 		end, ok := forcedRunOf(tc.ops, 0)
 		s := CountDynamicScenes(tc.ops)
@@ -281,8 +281,8 @@ func TestCheckAssertsJudgesTheCountsOfCommittedStatements(t *testing.T) {
 	} {
 		c := &TxChecker{ops: []history.Op{tc.op}}
 		c.checkAsserts()
-		if len(c.violations) != tc.want {
-			t.Errorf("%+v: %d violations, want %d", tc.op.Request.Steps()[0].Assert, len(c.violations), tc.want)
+		if len(c.Violations()) != tc.want {
+			t.Errorf("%+v: %d violations, want %d", tc.op.Request.Steps()[0].Assert, len(c.Violations()), tc.want)
 		}
 	}
 }
@@ -298,8 +298,8 @@ func TestCheckReadOnlyRefusesAConflictOfABatch(t *testing.T) {
 		{ID: 2, Outcome: history.Fail, Reason: conflict, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
 	}}
 	c.checkReadOnly()
-	if len(c.violations) != 1 || !strings.Contains(c.violations[0].Message, "operation 0") {
-		t.Errorf("violations %v, want one of operation 0", c.violations)
+	if len(c.Violations()) != 1 || !strings.Contains(c.Violations()[0].Message, "operation 0") {
+		t.Errorf("violations %v, want one of operation 0", c.Violations())
 	}
 }
 
@@ -327,8 +327,8 @@ func TestCheckRefusedRefusesASuccess(t *testing.T) {
 	} {
 		c := &TxChecker{refused: map[int]bool{}}
 		c.checkRefused(0, history.Op{Outcome: tc.o, Reason: tc.reason, Request: &history.Request{}}, 0, &sqlmodel.Refusal{Reason: tc.r, Msg: "a test"})
-		if len(c.violations) != tc.want || !c.refused[0] {
-			t.Errorf("outcome %s with %q for a refusal with %s: %d violations, refused %t, want %d and true", tc.o, tc.reason, tc.r.Reason(), len(c.violations), c.refused[0], tc.want)
+		if len(c.Violations()) != tc.want || !c.refused[0] {
+			t.Errorf("outcome %s with %q for a refusal with %s: %d violations, refused %t, want %d and true", tc.o, tc.reason, tc.r.Reason(), len(c.Violations()), c.refused[0], tc.want)
 		}
 	}
 }

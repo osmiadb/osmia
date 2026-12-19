@@ -274,18 +274,18 @@ func TestScheduledScenesAreCounted(t *testing.T) {
 		h.ops[k].Reason, h.ops[k].Request.FailsWith = reason, opt.Some(reason)
 	}
 	c := h.checker()
-	if len(c.violations) > 0 {
-		t.Fatalf("the checks reported %v for a history that keeps their rules", c.violations)
+	if len(c.Violations()) > 0 {
+		t.Fatalf("the checks reported %v for a history that keeps their rules", c.Violations())
 	}
 	if err := c.countScheduledScenes(); err != nil {
 		t.Fatal(err)
 	}
 	// The clock jumped back after the first EMIT ended, and the event of the
 	// first EMIT is still scheduled at the commit of a later request.
-	c.scenes.Add(CountLifeScheduledScenes(c, workload.LifeEnds{Killed: []int{0}, Back: []workload.ClockJump{{At: 2}}}))
+	c.findings.AddScenes(CountLifeScheduledScenes(c, workload.LifeEnds{Killed: []int{0}, Back: []workload.ClockJump{{At: 2}}}))
 	for _, name := range ScheduledSceneNames {
-		if c.scenes[name] != 1 {
-			t.Errorf("the checks counted the scene %s %d times, want 1: %v", name, c.scenes[name], c.scenes)
+		if c.Scenes()[name] != 1 {
+			t.Errorf("the checks counted the scene %s %d times, want 1: %v", name, c.Scenes()[name], c.Scenes())
 		}
 	}
 }
@@ -312,14 +312,14 @@ func extended(t *testing.T, entry bool, at int64) *streamHistory {
 func TestScheduledChecksFollowAnExtension(t *testing.T) {
 	c := extended(t, true, 100000+time.Hour.Microseconds()).checker()
 	c.checkExtends()
-	if len(c.violations) > 0 {
-		t.Fatalf("the checks reported %v for an extension that keeps their rules", c.violations)
+	if len(c.Violations()) > 0 {
+		t.Fatalf("the checks reported %v for an extension that keeps their rules", c.Violations())
 	}
 	c = extended(t, true, 100001+time.Hour.Microseconds()).checker()
-	wantStreamViolation(t, c.violations, "EV-5", "extends the scheduled event e11.0 to the visible_at")
+	wantStreamViolation(t, c.Violations(), "EV-5", "extends the scheduled event e11.0 to the visible_at")
 	c = extended(t, false, 0).checker()
 	c.checkExtends()
-	wantStreamViolation(t, c.violations, "EV-5", "lone extensions with Extend of the scheduled event e11.0 succeeded, and 0 committed entries extended it")
+	wantStreamViolation(t, c.Violations(), "EV-5", "lone extensions with Extend of the scheduled event e11.0 succeeded, and 0 committed entries extended it")
 }
 
 // A CANCEL NAMED deletes the scheduled event of its name.

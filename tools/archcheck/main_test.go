@@ -733,6 +733,10 @@ func TestCheckKeepsTheHarnessChecksAwayFromTheLiveServer(t *testing.T) {
 				prefix + "adjudicator/leader",
 				prefix + "queryprocessor/sql/plan",
 				module + "/test/harness/check",
+				module + "/test/harness/check/checkcore",
+				module + "/test/harness/check/idempotency",
+				module + "/test/harness/check/sharedcheck",
+				module + "/test/harness/check/tablecheck",
 				module + "/test/harness/check/other",
 			},
 		},
@@ -751,6 +755,69 @@ func TestCheckKeepsTheHarnessChecksAwayFromTheLiveServer(t *testing.T) {
 		"test/harness/check imports internal/queryprocessor/sql/plan; " + checkPolicy,
 		"test/harness/check imports test/harness; " + checkModulePolicy,
 		"test/harness/check imports test/harness/check/other; " + checkModulePolicy,
+	}
+	if got := check(defaultRules, pkgs); !slices.Equal(got, want) {
+		t.Errorf("check =\n%q\nwant\n%q", got, want)
+	}
+}
+
+func TestCheckEnforcesTheHarnessCheckStarTopology(t *testing.T) {
+	pkgs := []Package{
+		{
+			ImportPath: module + "/test/harness/check",
+			Imports: []string{
+				module + "/test/harness/history",
+				module + "/test/harness/sqlmodel",
+				module + "/test/harness/workload",
+				module + "/test/harness/check/checkcore",
+				module + "/test/harness/check/idempotency",
+				module + "/test/harness/check/sharedcheck",
+				module + "/test/harness/check/tablecheck",
+				module + "/test/harness/check/other",
+			},
+		},
+		{
+			ImportPath: module + "/test/harness/check/tablecheck",
+			Imports: []string{
+				module + "/test/harness/history",
+				module + "/test/harness/sqlmodel",
+				module + "/test/harness/workload",
+				module + "/test/harness/check/checkcore",
+				module + "/test/harness/check/idempotency",
+				module + "/test/harness/check",
+			},
+		},
+		{
+			ImportPath: module + "/test/harness/check/checkcore",
+			Imports: []string{
+				module + "/test/harness/history",
+				module + "/test/harness/sqlmodel",
+				module + "/test/harness/workload",
+				module + "/test/harness/check/tablecheck",
+				module + "/test/harness/check",
+			},
+		},
+		{
+			ImportPath: module + "/test/harness/check/other",
+			Imports: []string{
+				module + "/test/harness/history",
+				module + "/test/harness/sqlmodel",
+				module + "/test/harness/workload",
+				module + "/test/harness/check/checkcore",
+				module + "/test/harness/check",
+				module + "/test/harness",
+			},
+		},
+	}
+	want := []string{
+		"test/harness/check imports test/harness/check/other; " + checkModulePolicy,
+		"test/harness/check/tablecheck imports test/harness/check/idempotency; " + checkModulePolicy,
+		"test/harness/check/tablecheck imports test/harness/check; " + checkModulePolicy,
+		"test/harness/check/checkcore imports test/harness/check/tablecheck; " + checkModulePolicy,
+		"test/harness/check/checkcore imports test/harness/check; " + checkModulePolicy,
+		"test/harness/check/other imports test/harness/check/checkcore; " + checkModulePolicy,
+		"test/harness/check/other imports test/harness/check; " + checkModulePolicy,
+		"test/harness/check/other imports test/harness; " + checkModulePolicy,
 	}
 	if got := check(defaultRules, pkgs); !slices.Equal(got, want) {
 		t.Errorf("check =\n%q\nwant\n%q", got, want)

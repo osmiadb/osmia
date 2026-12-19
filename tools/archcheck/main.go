@@ -168,6 +168,7 @@ var defaultRules = Rules{
 		"journal":        Engine,
 		"storage":        Engine,
 		"node":           Wiring,
+		"outbox":         Wiring,
 		"process":        Wiring,
 		"server":         Entry,
 		"cli":            Entry,
@@ -216,6 +217,7 @@ var defaultRules = Rules{
 		},
 		"node": {
 			MayUse: []string{
+				"outbox",
 				"queryprocessor",
 				"queryprocessor/access",
 				"queryprocessor/access/colproj",
@@ -248,6 +250,16 @@ var defaultRules = Rules{
 				"queryprocessor/sql/bind",
 				"queryprocessor/sql/exec",
 				"queryprocessor/sql/syntax",
+			},
+		},
+		"outbox": {
+			MayUse: []string{
+				"commitrequest",
+				"format/ids",
+				"format/keyspace",
+				"format/keyspace/outboxkey",
+				"format/logentry",
+				"format/shardmap",
 			},
 		},
 		"process/config": {},

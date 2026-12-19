@@ -1,4 +1,4 @@
-package node
+package outbox
 
 import (
 	"context"
@@ -19,7 +19,7 @@ var (
 // A stop of a sender or of a receiver holds the sends of its groups alone,
 // and the sends start again when its last stop is released.
 func TestAStopOfTheOutboxHoldsTheSendsOfItsPartyAlone(t *testing.T) {
-	gt := newOutboxSendGate(nil)
+	gt := NewSendGate(nil)
 	toCustomer := outboxkey.OutboxGroup{Src: gateShop, Dst: gateCustomer, Target: 1}
 	toOther := outboxkey.OutboxGroup{Src: gateShop, Dst: gateOther, Target: 1}
 	fromGlobal := outboxkey.OutboxGroup{Src: keyspace.NoTenant(), Dst: gateCustomer, Target: 2}
@@ -27,7 +27,7 @@ func TestAStopOfTheOutboxHoldsTheSendsOfItsPartyAlone(t *testing.T) {
 	sends := func() []bool {
 		var got []bool
 		for _, g := range []outboxkey.OutboxGroup{toCustomer, toOther, fromGlobal, toGlobal} {
-			end, ok := gt.begin(g)
+			end, ok := gt.Begin(g)
 			if ok {
 				end()
 			}
@@ -46,12 +46,12 @@ func TestAStopOfTheOutboxHoldsTheSendsOfItsPartyAlone(t *testing.T) {
 	}
 	check("with no stop", true, true, true, true)
 
-	releaseDst, err := gt.stopDest(t.Context(), gateCustomer)
+	releaseDst, err := gt.StopDest(t.Context(), gateCustomer)
 	if err != nil {
 		t.Fatal(err)
 	}
 	check("with customer-1 stopped as a receiver", false, true, false, true)
-	releaseAgain, err := gt.stopDest(t.Context(), gateCustomer)
+	releaseAgain, err := gt.StopDest(t.Context(), gateCustomer)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,13 +61,13 @@ func TestAStopOfTheOutboxHoldsTheSendsOfItsPartyAlone(t *testing.T) {
 	releaseAgain()
 	check("with the stops of customer-1 released", true, true, true, true)
 
-	releaseSrc, err := gt.stopSource(t.Context(), keyspace.NoTenant())
+	releaseSrc, err := gt.StopSource(t.Context(), keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
 	check("with the Global Shard stopped as a sender", true, true, false, true)
 	releaseSrc()
-	releaseSrc, err = gt.stopSource(t.Context(), gateShop)
+	releaseSrc, err = gt.StopSource(t.Context(), gateShop)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,13 +80,13 @@ func TestAStopOfTheOutboxHoldsTheSendsOfItsPartyAlone(t *testing.T) {
 // whose context ends first stops nothing.
 func TestAStopOfTheOutboxWaitsForTheSendsInFlight(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		gt := newOutboxSendGate(nil)
+		gt := NewSendGate(nil)
 		g := outboxkey.OutboxGroup{Src: gateShop, Dst: gateCustomer, Target: 1}
-		end, ok := gt.begin(g)
+		end, ok := gt.Begin(g)
 		if !ok {
 			t.Fatal("a send began with no stop, and the gate refused it")
 		}
-		other, ok := gt.begin(outboxkey.OutboxGroup{Src: gateShop, Dst: gateOther, Target: 1})
+		other, ok := gt.Begin(outboxkey.OutboxGroup{Src: gateShop, Dst: gateOther, Target: 1})
 		if !ok {
 			t.Fatal("a second send began with no stop, and the gate refused it")
 		}
@@ -94,17 +94,17 @@ func TestAStopOfTheOutboxWaitsForTheSendsInFlight(t *testing.T) {
 
 		stopped := make(chan func())
 		go func() {
-			release, err := gt.stopDest(context.Background(), gateCustomer)
+			release, err := gt.StopDest(t.Context(), gateCustomer)
 			if err != nil {
 				t.Error(err)
 			}
 			stopped <- release
 		}()
 		synctest.Wait()
-		if _, ok := gt.begin(g); ok {
+		if _, ok := gt.Begin(g); ok {
 			t.Fatal("a send to a receiver that a stop waits for began")
 		}
-		if release, err := gt.stopDest(context.Background(), gateOther); err != nil {
+		if release, err := gt.StopDest(t.Context(), gateOther); err != nil {
 			t.Fatal(err)
 		} else {
 			release()
@@ -114,16 +114,16 @@ func TestAStopOfTheOutboxWaitsForTheSendsInFlight(t *testing.T) {
 		release := <-stopped
 		release()
 
-		end, ok = gt.begin(g)
+		end, ok = gt.Begin(g)
 		if !ok {
 			t.Fatal("a send did not begin after the stop was released")
 		}
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		if release, err := gt.stopSource(ctx, gateShop); !errors.Is(err, context.Canceled) || release != nil {
+		if release, err := gt.StopSource(ctx, gateShop); !errors.Is(err, context.Canceled) || release != nil {
 			t.Fatalf("a stop whose context ended before the send = %v, want the error of the context and no release", err)
 		}
-		end2, ok := gt.begin(outboxkey.OutboxGroup{Src: gateShop, Dst: keyspace.NoTenant(), Target: 3})
+		end2, ok := gt.Begin(outboxkey.OutboxGroup{Src: gateShop, Dst: keyspace.NoTenant(), Target: 3})
 		if !ok {
 			t.Fatal("a stop whose context ended still holds the sends of its sender")
 		}
@@ -134,13 +134,13 @@ func TestAStopOfTheOutboxWaitsForTheSendsInFlight(t *testing.T) {
 
 // The generation of the groups moves at each invalidation.
 func TestAnInvalidationOfTheOutboxMovesTheGeneration(t *testing.T) {
-	gt := newOutboxSendGate(nil)
-	read := gt.generation()
-	if gt.generation() != read {
+	gt := NewSendGate(nil)
+	read := gt.Generation()
+	if gt.Generation() != read {
 		t.Fatal("the generation moved with no invalidation")
 	}
-	gt.invalidate()
-	if gt.generation() == read {
+	gt.Invalidate()
+	if gt.Generation() == read {
 		t.Fatal("the generation did not move at an invalidation")
 	}
 }
@@ -151,17 +151,17 @@ func TestAnInvalidationOfTheOutboxMovesTheGeneration(t *testing.T) {
 // sender and receiver starts.
 func TestTheGateRefusesASecondSendOfAGroup(t *testing.T) {
 	released := 0
-	gt := newOutboxSendGate(func() { released++ })
+	gt := NewSendGate(func() { released++ })
 	g := outboxkey.OutboxGroup{Src: gateShop, Dst: gateCustomer, Target: 1}
 	other := outboxkey.OutboxGroup{Src: gateShop, Dst: gateCustomer, Target: 2}
-	end, ok := gt.begin(g)
+	end, ok := gt.Begin(g)
 	if !ok {
 		t.Fatal("the gate refused the first send of the group")
 	}
-	if _, ok := gt.begin(g); ok {
+	if _, ok := gt.Begin(g); ok {
 		t.Fatal("the gate started a second send of a group whose send is in flight")
 	}
-	endOther, ok := gt.begin(other)
+	endOther, ok := gt.Begin(other)
 	if !ok {
 		t.Fatal("the gate refused the send of another group of the same sender and receiver")
 	}
@@ -174,7 +174,7 @@ func TestTheGateRefusesASecondSendOfAGroup(t *testing.T) {
 	if released != 1 {
 		t.Fatalf("the end of the send that refused another called released %d times, want 1", released)
 	}
-	end, ok = gt.begin(g)
+	end, ok = gt.Begin(g)
 	if !ok {
 		t.Fatal("the gate refused a send of the group after the send in flight ended")
 	}

@@ -18,16 +18,17 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/outbox"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
-// orderTransport is an outboxTransport that records each send of a group
+// orderTransport is an outbox.Transport that records each send of a group
 // that starts while a send of the same group is in flight. When met is not
 // nil, each store waits until the stores of two senders started, so that a
 // delivery that runs one shard at a time never ends.
 type orderTransport struct {
-	outboxTransport
+	outbox.Transport
 	mu       sync.Mutex
 	inFlight map[outboxkey.OutboxGroup]bool
 	senders  map[keyspace.Tenant]bool
@@ -36,13 +37,13 @@ type orderTransport struct {
 	overlaps []outboxkey.OutboxGroup
 }
 
-func (o *orderTransport) deliver(ctx context.Context, s outboxSend) (outboxReceipt, error) {
+func (o *orderTransport) Deliver(ctx context.Context, s outbox.Send) (outbox.Receipt, error) {
 	o.mu.Lock()
-	if o.inFlight[s.group] {
-		o.overlaps = append(o.overlaps, s.group)
+	if o.inFlight[s.Group] {
+		o.overlaps = append(o.overlaps, s.Group)
 	}
-	o.inFlight[s.group] = true
-	o.senders[s.group.Src] = true
+	o.inFlight[s.Group] = true
+	o.senders[s.Group.Src] = true
 	if o.met != nil && len(o.senders) >= 2 && !o.closed {
 		close(o.met)
 		o.closed = true
@@ -52,9 +53,9 @@ func (o *orderTransport) deliver(ctx context.Context, s outboxSend) (outboxRecei
 	if met != nil {
 		<-met
 	}
-	r, err := o.outboxTransport.deliver(ctx, s)
+	r, err := o.Transport.Deliver(ctx, s)
 	o.mu.Lock()
-	delete(o.inFlight, s.group)
+	delete(o.inFlight, s.Group)
 	o.mu.Unlock()
 	return r, err
 }
@@ -105,11 +106,11 @@ func TestTheDeliveriesOfTheShardsRunAtOnceInTheOrderOfEachGroup(t *testing.T) {
 				events, jobs := outboxTargets(t, n)
 				ts := distinctTenants(t, 4)
 				a, b, c, d := ts[0], ts[1], ts[2], ts[3]
-				ot := &orderTransport{outboxTransport: n.outbox.t, inFlight: map[outboxkey.OutboxGroup]bool{}, senders: map[keyspace.Tenant]bool{}}
+				ot := &orderTransport{Transport: n.outbox.Transport(), inFlight: map[outboxkey.OutboxGroup]bool{}, senders: map[keyspace.Tenant]bool{}}
 				if mode == "free" {
 					ot.met = make(chan struct{})
 				}
-				n.outbox.t = ot
+				n.outbox.SetTransport(ot)
 				type group struct {
 					src, dst string
 					to       asyncTarget
@@ -153,24 +154,24 @@ func TestTheDeliveriesOfTheShardsRunAtOnceInTheOrderOfEachGroup(t *testing.T) {
 	}
 }
 
-// stallTransport is an outboxTransport that fails each store to a receiver
+// stallTransport is an outbox.Transport that fails each store to a receiver
 // of stall with its error, and counts the stores of each group.
 type stallTransport struct {
-	outboxTransport
+	outbox.Transport
 	mu    sync.Mutex
 	stall map[keyspace.Tenant]reasons.Error
 	tries map[outboxkey.OutboxGroup]int
 }
 
-func (st *stallTransport) deliver(ctx context.Context, s outboxSend) (outboxReceipt, error) {
+func (st *stallTransport) Deliver(ctx context.Context, s outbox.Send) (outbox.Receipt, error) {
 	st.mu.Lock()
-	st.tries[s.group]++
-	r, stalled := st.stall[s.group.Dst]
+	st.tries[s.Group]++
+	r, stalled := st.stall[s.Group.Dst]
 	st.mu.Unlock()
 	if stalled {
-		return outboxReceipt{}, dberr.New(r, "the test holds the receiver")
+		return outbox.Receipt{}, dberr.New(r, "the test holds the receiver")
 	}
-	return st.outboxTransport.deliver(ctx, s)
+	return st.Transport.Deliver(ctx, s)
 }
 
 // takeTries returns the stores of each group since the last call.
@@ -194,13 +195,13 @@ func TestManyWaitingGroupsDoNotSpinAndKeepTheirOwnReasons(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
 		n := streamNode(t, v, nil)
-		n.outbox.activeMax = testOutboxActiveMax
+		n.outbox.SetActiveMax(testOutboxActiveMax)
 		events, jobs := outboxTargets(t, n)
 		a := distinctTenants(t, 1)[0]
 		sh := shardOf(n, a)
 		const stalled = testOutboxActiveMax + testOutboxActiveMax/4
-		st := &stallTransport{outboxTransport: n.outbox.t, stall: map[keyspace.Tenant]reasons.Error{}, tries: map[outboxkey.OutboxGroup]int{}}
-		n.outbox.t = st
+		st := &stallTransport{Transport: n.outbox.Transport(), stall: map[keyspace.Tenant]reasons.Error{}, tries: map[outboxkey.OutboxGroup]int{}}
+		n.outbox.SetTransport(st)
 		reasonOf := map[outboxkey.OutboxGroup]reasons.Error{}
 		var ops []commitrequest.StreamOp
 		for i := range stalled {
@@ -217,13 +218,13 @@ func TestManyWaitingGroupsDoNotSpinAndKeepTheirOwnReasons(t *testing.T) {
 			})
 		}
 		commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Tenant: tenantOf(a), StreamOps: ops, BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion())})
-		n.outbox.wakeEmit(sh)
+		n.outbox.WakeEmit(sh.id)
 		healthy := outboxkey.OutboxGroup{Src: tenantOf(a), Dst: keyspace.NoTenant(), Target: jobs.id}
 		checkReasons := func(when string) {
 			t.Helper()
 			own := 0
 			for g, want := range reasonOf {
-				r, ok := n.outbox.lastError(sh.id, g)
+				r, ok := n.outbox.LastError(sh.id, g)
 				switch {
 				case ok && r == want.Reason():
 					own++
@@ -234,7 +235,7 @@ func TestManyWaitingGroupsDoNotSpinAndKeepTheirOwnReasons(t *testing.T) {
 			if own != testOutboxActiveMax {
 				t.Errorf("%s, %d groups show the reason of their last try, want %d", when, own, testOutboxActiveMax)
 			}
-			if r, ok := n.outbox.lastError(sh.id, healthy); ok {
+			if r, ok := n.outbox.LastError(sh.id, healthy); ok {
 				t.Errorf("%s, system.outbox shows %q for the group that moves events", when, r)
 			}
 		}
@@ -250,10 +251,10 @@ func TestManyWaitingGroupsDoNotSpinAndKeepTheirOwnReasons(t *testing.T) {
 			ids = append(ids, emitAsync(t, n, a, jobs, "", byte('A'+k), 1)...)
 			backgroundtest.RunFor(t, n.o.Executor, v, 100*time.Millisecond)
 		}
-		backgroundtest.RunFor(t, n.o.Executor, v, outboxRetryMax)
+		backgroundtest.RunFor(t, n.o.Executor, v, outbox.RetryMax)
 		checkStored(t, n, jobs, "", ids)
-		elapsed := sends*100*time.Millisecond + outboxRetryMax
-		most := int(elapsed/outboxRetryMax) + 2
+		elapsed := sends*100*time.Millisecond + outbox.RetryMax
+		most := int(elapsed/outbox.RetryMax) + 2
 		tries := st.takeTries()
 		for g := range reasonOf {
 			if tries[g] > most {
@@ -262,16 +263,6 @@ func TestManyWaitingGroupsDoNotSpinAndKeepTheirOwnReasons(t *testing.T) {
 		}
 		checkReasons("after the sends of the other group")
 	})
-}
-
-// wakeCounts returns the wakes of the delivery of each shard, by its ID,
-// and the wakes of the upkeep.
-func wakeCounts(e *outboxEngine) (map[string]uint64, uint64) {
-	out := map[string]uint64{}
-	for _, s := range e.order {
-		out[string(s.sh.id)] = s.wakes.Load()
-	}
-	return out, e.upkeepWakes.Load()
 }
 
 // A commit that can leave room in a target wakes only the delivery of the
@@ -289,19 +280,19 @@ func TestARoomWakesOnlyTheGroupsThatWaitForIt(t *testing.T) {
 		events, jobs := outboxTargets(t, n)
 		ts := distinctTenants(t, 2)
 		a, b := ts[0], ts[1]
-		st := &stallTransport{outboxTransport: n.outbox.t, stall: map[keyspace.Tenant]reasons.Error{tenantOf(b): reasons.TenantQuotaExceeded, keyspace.NoTenant(): reasons.BufferFull}, tries: map[outboxkey.OutboxGroup]int{}}
-		n.outbox.t = st
+		st := &stallTransport{Transport: n.outbox.Transport(), stall: map[keyspace.Tenant]reasons.Error{tenantOf(b): reasons.TenantQuotaExceeded, keyspace.NoTenant(): reasons.BufferFull}, tries: map[outboxkey.OutboxGroup]int{}}
+		n.outbox.SetTransport(st)
 		toB := emitAsync(t, n, a, events, b, 'b', 2)
 		toJobs := emitAsync(t, n, a, jobs, "", 'q', 2)
 		n.o.Executor.RunUntilQuiet()
 		sender := shardOf(n, a)
 		committed := commitrequest.Answer{Kind: commitrequest.Committed}
-		wakes := func(sh *shardUnit, op commitrequest.StreamOp) (map[string]uint64, uint64) {
+		wakes := func(sh *shardUnit, op commitrequest.StreamOp) (map[ids.ShardID]uint64, uint64) {
 			t.Helper()
-			before, upkeep := wakeCounts(e)
+			before, upkeep := e.WakeCounts()
 			n.wakeForWork(sh, commitrequest.Request{StreamOps: []commitrequest.StreamOp{op}}, committed, nil)
-			after, upkeepAfter := wakeCounts(e)
-			woken := map[string]uint64{}
+			after, upkeepAfter := e.WakeCounts()
+			woken := map[ids.ShardID]uint64{}
 			for id, w := range after {
 				if w != before[id] {
 					woken[id] = w - before[id]
@@ -316,7 +307,7 @@ func TestARoomWakesOnlyTheGroupsThatWaitForIt(t *testing.T) {
 			t.Errorf("a settlement of a Consumer of a Stream woke the deliveries %v and the upkeep %d times, want none", woken, upkeep)
 		}
 		other := commitrequest.ConsumerSettle{Stream: jobs.id, Consumer: jobs.id, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), bID), Action: commitrequest.SettleAck}
-		if room, _ := outboxRoomOf(n.global, other); e.senders[sender.id].waits(room.bucket()) {
+		if room, _ := outbox.RoomOf(n.global.id, other); e.WaitsForRoom(sender.id, room) {
 			t.Fatal("the bucket of the room of the Queue for another receiver is the bucket of a group that waits; the test needs another one")
 		}
 		if woken, upkeep := wakes(n.global, other); len(woken) != 0 || upkeep != 0 {
@@ -328,7 +319,7 @@ func TestARoomWakesOnlyTheGroupsThatWaitForIt(t *testing.T) {
 		checkStored(t, n, jobs, "", nil)
 		queueSettle := commitrequest.ConsumerSettle{Stream: jobs.id, Consumer: jobs.id, Action: commitrequest.SettleAck}
 		woken, upkeep := wakes(n.global, queueSettle)
-		if len(woken) != 1 || woken[string(sender.id)] == 0 || upkeep != 0 {
+		if len(woken) != 1 || woken[sender.id] == 0 || upkeep != 0 {
 			t.Errorf("a settlement of the Queue woke the deliveries %v and the upkeep %d times, want the delivery of shard %q alone", woken, upkeep, sender.id)
 		}
 		n.o.Executor.RunUntilQuiet()
@@ -336,38 +327,12 @@ func TestARoomWakesOnlyTheGroupsThatWaitForIt(t *testing.T) {
 
 		delete(st.stall, tenantOf(b))
 		truncate := commitrequest.StreamTruncate{Stream: events.id, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), bID)}
-		if woken, _ := wakes(shardOf(n, b), truncate); len(woken) != 1 || woken[string(sender.id)] == 0 {
+		if woken, _ := wakes(shardOf(n, b), truncate); len(woken) != 1 || woken[sender.id] == 0 {
 			t.Errorf("a TRUNCATE of the Stream for the receiver woke the deliveries %v, want the delivery of shard %q alone", woken, sender.id)
 		}
 		n.o.Executor.RunUntilQuiet()
 		checkStored(t, n, events, b, toB)
 	})
-}
-
-// The operations of an entry that can leave room in a target name the
-// target, and the receiver or every receiver of the shard of the entry.
-func TestTheRoomOfAnOperation(t *testing.T) {
-	sh := &shardUnit{id: "shard_3"}
-	shop := keyspace.ForTenant(5, "shop")
-	for _, c := range []struct {
-		op   commitrequest.StreamOp
-		want outboxRoom
-		ok   bool
-	}{
-		{commitrequest.ConsumerSettle{Stream: 7, Consumer: 8, Tenant: keyspace.ForTenant(ids.TenantTypeID(5), "shop")}, outboxRoom{}, false},
-		{commitrequest.ConsumerSettle{Stream: 7, Consumer: 7, Tenant: keyspace.ForTenant(ids.TenantTypeID(5), "shop")}, outboxRoom{shard: "shard_3", target: 7, tenant: shop}, true},
-		{commitrequest.ConsumerSettle{Stream: 7, Consumer: 7}, outboxRoom{shard: "shard_3", target: 7, tenant: keyspace.NoTenant()}, true},
-		{commitrequest.StreamTruncate{Stream: 9}, outboxRoom{shard: "shard_3", target: 9, tenant: keyspace.NoTenant()}, true},
-		{commitrequest.StreamPurgeTenant{Stream: 9, TenantTypeID: 5, Tenant: "shop"}, outboxRoom{shard: "shard_3", target: 9, tenant: shop}, true},
-		{commitrequest.StreamExpire{Stream: 9, MaxAgeMicros: 1}, outboxRoom{shard: "shard_3", target: 9, anyTenant: true}, true},
-		{commitrequest.TenantPurge{TenantTypeID: 5, Tenant: "shop"}, outboxRoom{}, false},
-		{commitrequest.OutboxEmit{}, outboxRoom{}, false},
-	} {
-		got, ok := outboxRoomOf(sh, c.op)
-		if ok != c.ok || got != c.want {
-			t.Errorf("outboxRoomOf(%T %+v) = %+v, %v, want %+v, %v", c.op, c.op, got, ok, c.want, c.ok)
-		}
-	}
 }
 
 // A wake after the disk of a shard has room again ends the backoffs of the
@@ -380,8 +345,8 @@ func TestAWakeOfADiskThatHasRoomEndsTheBackoffsOfItsShard(t *testing.T) {
 		ts := distinctTenants(t, 3)
 		a, b, c := ts[0], ts[1], ts[2]
 		for _, all := range []bool{false, true} {
-			ft := &failingTransport{outboxTransport: n.outbox.t, failStore: true}
-			n.outbox.t = ft
+			ft := &failingTransport{Transport: n.outbox.Transport(), failStore: true}
+			n.outbox.SetTransport(ft)
 			tag := byte('d')
 			if all {
 				tag = 'e'
@@ -391,12 +356,12 @@ func TestAWakeOfADiskThatHasRoomEndsTheBackoffsOfItsShard(t *testing.T) {
 			ft.failStore = false
 			n.o.Executor.RunUntilQuiet()
 			if !all {
-				n.outbox.wakeDiskRecovered(shardOf(n, c).id)
+				n.outbox.WakeDiskRecovered(shardOf(n, c).id)
 				n.o.Executor.RunUntilQuiet()
 				checkStored(t, n, events, b, nil)
-				n.outbox.wakeDiskRecovered(shardOf(n, b).id)
+				n.outbox.WakeDiskRecovered(shardOf(n, b).id)
 			} else {
-				n.outbox.wakeAllDiskRecovered()
+				n.outbox.WakeAllDiskRecovered()
 			}
 			n.o.Executor.RunUntilQuiet()
 			want := ids
@@ -404,7 +369,7 @@ func TestAWakeOfADiskThatHasRoomEndsTheBackoffsOfItsShard(t *testing.T) {
 				want = append(emitAsyncIDsOf('d', 2), ids...)
 			}
 			checkStored(t, n, events, b, want)
-			n.outbox.t = ft.outboxTransport
+			n.outbox.SetTransport(ft.Transport)
 		}
 	})
 }
@@ -434,7 +399,7 @@ type overflowEnv struct {
 	n  *Node
 	v  *clock.Virtual
 	ex *background.Executor
-	s  *outboxSender
+	sh *shardUnit
 	st *stallTransport
 	x  outboxkey.OutboxGroup
 	// xKey is the key of the group x, which comes before the keys of the
@@ -453,12 +418,12 @@ func newOverflowEnv(t *testing.T, r reasons.Error) *overflowEnv {
 		}
 	})
 	n := leadNode(t, Options{InMemory: true, Clock: v, Executor: ex})
-	n.outbox.activeMax = testOutboxActiveMax
+	n.outbox.SetActiveMax(testOutboxActiveMax)
 	events, _ := outboxTargets(t, n)
 	a := distinctTenants(t, 1)[0]
 	sh := shardOf(n, a)
-	st := &stallTransport{outboxTransport: n.outbox.t, stall: map[keyspace.Tenant]reasons.Error{}, tries: map[outboxkey.OutboxGroup]int{}}
-	n.outbox.t = st
+	st := &stallTransport{Transport: n.outbox.Transport(), stall: map[keyspace.Tenant]reasons.Error{}, tries: map[outboxkey.OutboxGroup]int{}}
+	n.outbox.SetTransport(st)
 	var ops []commitrequest.StreamOp
 	for i := range testOutboxActiveMax {
 		dst := fmt.Sprintf("held-%04d", i)
@@ -469,11 +434,10 @@ func newOverflowEnv(t *testing.T, r reasons.Error) *overflowEnv {
 		})
 	}
 	commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Tenant: tenantOf(a), StreamOps: ops, BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion())})
-	s := n.outbox.senders[sh.id]
-	n.outbox.wakeEmit(sh)
+	n.outbox.WakeEmit(sh.id)
 	ex.RunUntilQuiet()
-	if len(s.groups) != testOutboxActiveMax {
-		t.Fatalf("the shard keeps the state of %d groups, want %d", len(s.groups), testOutboxActiveMax)
+	if sum := n.outbox.ShardSummary(sh.id); sum.Groups != testOutboxActiveMax {
+		t.Fatalf("the shard keeps the state of %d groups, want %d", sum.Groups, testOutboxActiveMax)
 	}
 	x := outboxkey.OutboxGroup{Src: tenantOf(a), Dst: tenantOf("a"), Target: events.id}
 	st.stall[x.Dst] = r
@@ -483,36 +447,34 @@ func newOverflowEnv(t *testing.T, r reasons.Error) *overflowEnv {
 	if tries := st.takeTries(); len(tries) != 1 || tries[x] != 1 {
 		t.Fatalf("the pass after the emit tried the groups %v, want the group x once", tries)
 	}
-	if _, ok := s.groups[x]; ok || !s.over.used {
+	if _, ok := n.outbox.LastError(sh.id, x); ok || !n.outbox.ShardSummary(sh.id).OverflowUsed {
 		t.Fatal("the group x has a state of its own, want its wait in the summary")
 	}
 	xKey, err := outboxkey.OutboxDestIndexKey(x)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &overflowEnv{n: n, v: v, ex: ex, s: s, st: st, x: x, xKey: xKey}
+	return &overflowEnv{n: n, v: v, ex: ex, sh: sh, st: st, x: x, xKey: xKey}
 }
 
 // passBeyondX wakes the delivery of the shard, and runs its steps until its
 // pass read the key of the group x and goes on.
 func (o *overflowEnv) passBeyondX(t *testing.T) {
 	t.Helper()
-	o.n.outbox.wakeEmit(o.s.sh)
-	pass := o.s.pass
+	o.n.outbox.WakeEmit(o.sh.id)
+	pass := o.n.outbox.ShardSummary(o.sh.id).Pass
 	for {
 		if _, ok := o.ex.Step(); !ok {
 			t.Fatal("the executor has no step to run before the pass reads the key of the group x")
 		}
-		if o.s.pass == pass {
+		sum := o.n.outbox.ShardSummary(o.sh.id)
+		if sum.Pass == pass {
 			continue
 		}
-		if !o.s.inPass {
+		if !sum.InPass {
 			t.Fatal("the pass ended in the step that read the key of the group x; the test needs a later step")
 		}
-		o.s.mu.Lock()
-		beyond := o.s.cursor != nil && bytes.Compare(o.s.cursor, o.xKey) >= 0
-		o.s.mu.Unlock()
-		if beyond {
+		if sum.Cursor != nil && bytes.Compare(sum.Cursor, o.xKey) >= 0 {
 			return
 		}
 	}
@@ -525,34 +487,20 @@ func (o *overflowEnv) passBeyondX(t *testing.T) {
 var overflowCases = []struct {
 	name   string
 	reason reasons.Error
-	room   func(o *overflowEnv) outboxRoom
+	room   func(o *overflowEnv) outbox.Room
 }{
-	{"by the shard of the receiver", reasons.LeaderUnavailable, func(o *overflowEnv) outboxRoom {
-		return outboxRoom{shard: shardOf(o.n, "a").id, target: o.x.Target, tenant: o.x.Dst}
+	{"by the shard of the receiver", reasons.LeaderUnavailable, func(o *overflowEnv) outbox.Room {
+		return outbox.Room{Shard: shardOf(o.n, "a").id, Target: o.x.Target, Tenant: o.x.Dst}
 	}},
-	{"by the bucket of the room", reasons.BufferFull, func(o *overflowEnv) outboxRoom {
-		return outboxRoom{shard: shardOf(o.n, "a").id, target: o.x.Target, anyTenant: true}
+	{"by the bucket of the room", reasons.BufferFull, func(o *overflowEnv) outbox.Room {
+		return outbox.Room{Shard: shardOf(o.n, "a").id, Target: o.x.Target, AnyTenant: true}
 	}},
 }
 
 // retryAt returns the end of the one backoff of the summary.
 func (o *overflowEnv) retryAt(t *testing.T) time.Time {
 	t.Helper()
-	o.s.mu.Lock()
-	defer o.s.mu.Unlock()
-	var at []time.Time
-	for _, b := range o.s.over.dests {
-		if b.set {
-			at = append(at, b.retryAt)
-		}
-	}
-	if o.s.over.buckets != nil {
-		for _, b := range o.s.over.buckets {
-			if b.set {
-				at = append(at, b.retryAt)
-			}
-		}
-	}
+	at := o.n.outbox.ShardSummary(o.sh.id).Backoffs
 	if len(at) != 1 {
 		t.Fatalf("the summary has %d backoffs, want 1", len(at))
 	}
@@ -573,18 +521,18 @@ func (o *overflowEnv) retryAt(t *testing.T) time.Time {
 //   - A backoff that ends during a pass, after the pass read the key of the
 //     group, stays, and a later pass tries the group.
 //   - After the group delivers its events, its backoff does not make the
-//     delivery run a pass each outboxRetryMin: the delivery rests.
+//     delivery run a pass each outbox.RetryMin: the delivery rests.
 func TestTheBackoffsOfTheSummaryEndOnceAndNeverStall(t *testing.T) {
 	for _, tc := range overflowCases {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				o := newOverflowEnv(t, tc.reason)
 				o.passBeyondX(t)
-				o.n.outbox.wakeRoom(tc.room(o))
+				o.n.outbox.WakeRoom(tc.room(o))
 				o.ex.RunUntilQuiet()
-				backgroundtest.RunFor(t, o.ex, o.v, 2*outboxRetryMax)
+				backgroundtest.RunFor(t, o.ex, o.v, 2*outbox.RetryMax)
 				if tries := o.st.takeTries(); tries[o.x] == 0 {
-					t.Fatalf("the group x was not tried again in %v after the room", 2*outboxRetryMax)
+					t.Fatalf("the group x was not tried again in %v after the room", 2*outbox.RetryMax)
 				}
 
 				delete(o.st.stall, o.x.Dst)
@@ -593,17 +541,17 @@ func TestTheBackoffsOfTheSummaryEndOnceAndNeverStall(t *testing.T) {
 				if tries := o.st.takeTries(); tries[o.x] != 0 || !o.v.Now().Before(at) {
 					t.Fatal("the pass tried the group x, or its backoff ended before the pass; the test needs a pass that does not")
 				}
-				if _, err := o.v.Advance(at.Sub(o.v.Now()) + outboxRetryMin); err != nil {
+				if _, err := o.v.Advance(at.Sub(o.v.Now()) + outbox.RetryMin); err != nil {
 					t.Fatal(err)
 				}
-				backgroundtest.RunFor(t, o.ex, o.v, outboxRetryMax)
+				backgroundtest.RunFor(t, o.ex, o.v, outbox.RetryMax)
 				if tries := o.st.takeTries(); tries[o.x] != 1 {
 					t.Fatalf("the group x was tried %d times after its backoff ended during a pass, want 1", tries[o.x])
 				}
 
-				ran := backgroundtest.RunFor(t, o.ex, o.v, outboxRetryMax)
-				if steps := ran[string("outbox delivery "+o.s.sh.id)]; steps != 0 {
-					t.Errorf("the delivery ran %d steps in %v after the group x delivered its events, want 0", steps, outboxRetryMax)
+				ran := backgroundtest.RunFor(t, o.ex, o.v, outbox.RetryMax)
+				if steps := ran[string("outbox delivery "+o.sh.id)]; steps != 0 {
+					t.Errorf("the delivery ran %d steps in %v after the group x delivered its events, want 0", steps, outbox.RetryMax)
 				}
 			})
 		})
@@ -623,31 +571,30 @@ func TestAPassThatForgetsTheSummaryTriesTheGroupsThatItHeldBack(t *testing.T) {
 				o := newOverflowEnv(t, tc.reason)
 				at := o.retryAt(t)
 				delete(o.st.stall, o.x.Dst)
-				sh := o.s.sh
+				sh := o.sh
 				commitOn(t, sh, commitrequest.Request{
 					Snapshot:           sh.log.CommittedLSN(),
 					StreamOps:          []commitrequest.StreamOp{commitrequest.OutboxDrop{To: true, Tenant: tenantOf("held-0000"), Max: commitrequest.MaxOutboxDiscardEvents}},
 					BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
 				})
-				o.n.outbox.wakeEmit(sh)
+				o.n.outbox.WakeEmit(sh.id)
 				o.ex.RunUntilQuiet()
-				o.s.mu.Lock()
-				kept, used := len(o.s.groups), o.s.over.used
-				o.s.mu.Unlock()
+				sum := o.n.outbox.ShardSummary(sh.id)
+				kept, used := sum.Groups, sum.OverflowUsed
 				if kept != testOutboxActiveMax-1 || used || !o.v.Now().Before(at) {
 					t.Fatalf("after the drop the shard keeps the state of %d groups and a summary %v at %v, want %d groups and no summary before %v", kept, used, o.v.Now(), testOutboxActiveMax-1, at)
 				}
 
-				if _, err := o.v.Advance(at.Sub(o.v.Now()) + outboxRetryMin); err != nil {
+				if _, err := o.v.Advance(at.Sub(o.v.Now()) + outbox.RetryMin); err != nil {
 					t.Fatal(err)
 				}
-				backgroundtest.RunFor(t, o.ex, o.v, outboxRetryMax)
+				backgroundtest.RunFor(t, o.ex, o.v, outbox.RetryMax)
 				if tries := o.st.takeTries(); tries[o.x] != 1 {
 					t.Fatalf("the group x was tried %d times after the pass forgot the summary, want 1", tries[o.x])
 				}
-				ran := backgroundtest.RunFor(t, o.ex, o.v, outboxRetryMax)
+				ran := backgroundtest.RunFor(t, o.ex, o.v, outbox.RetryMax)
 				if steps := ran[string("outbox delivery "+sh.id)]; steps != 0 {
-					t.Errorf("the delivery ran %d steps in %v after the group x delivered its events, want 0", steps, outboxRetryMax)
+					t.Errorf("the delivery ran %d steps in %v after the group x delivered its events, want 0", steps, outbox.RetryMax)
 				}
 			})
 		})

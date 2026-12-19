@@ -236,7 +236,7 @@ func (n *Node) endTerm(sh *shardUnit) {
 		sh.proc.EndInProgress(err)
 	}
 	adj.StopWaiting()
-	n.outbox.reset(sh)
+	n.outbox.Reset(sh.id)
 	if derr := n.consumers.detachShard(sh, err); derr != nil {
 		n.stopOnFailure(derr)
 	}
@@ -268,11 +268,11 @@ func (n *Node) watchLeadership(ctx context.Context, sh *shardUnit) error {
 				n.recordFailure(err)
 				return err
 			}
-			n.outbox.reset(sh)
+			n.outbox.Reset(sh.id)
 			n.transitions.wake()
 			n.retirement.wake()
 			n.removal.Wake()
-			n.outbox.wakeShard(sh.id)
+			n.outbox.WakeShard(sh.id)
 		}
 		select {
 		case <-changed:

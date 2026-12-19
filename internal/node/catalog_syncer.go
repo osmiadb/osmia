@@ -509,7 +509,7 @@ func (n *Node) wakeUnpaused(sh *shardUnit, lsn logentry.LSN, data []byte) error 
 		return err
 	}
 	if slices.ContainsFunc(e.Mutations, changesOutboxTargets) {
-		n.outbox.wakeRetry()
+		n.outbox.WakeRetry()
 	}
 	consumers, schedules, err := unpausedDeliveries(e.Mutations)
 	if err != nil {

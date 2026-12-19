@@ -27,6 +27,7 @@ import (
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/outbox"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -99,7 +100,7 @@ func emitAsyncIDs(t *testing.T, n *Node, src string, to asyncTarget, dst string,
 		})
 	}
 	commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Tenant: tenantOf(src), StreamOps: ops, BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion())})
-	n.outbox.wakeEmit(sh)
+	n.outbox.WakeEmit(sh.id)
 	return eventIDs
 }
 
@@ -254,7 +255,7 @@ func TestAFenceHoldsItsGroupsAlone(t *testing.T) {
 		checkStored(t, n, events, c, toC)
 		checkStored(t, n, jobs, "", fromC)
 		g := outboxkey.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(b), Target: events.id}
-		if r, ok := n.outbox.lastError(shardOf(n, a).id, g); !ok || r != reasons.TenantFenced.Reason() {
+		if r, ok := n.outbox.LastError(shardOf(n, a).id, g); !ok || r != reasons.TenantFenced.Reason() {
 			t.Errorf("the reason of the group of the fenced receiver = %q, %v, want TENANT_FENCED", r, ok)
 		}
 
@@ -267,7 +268,7 @@ func TestAFenceHoldsItsGroupsAlone(t *testing.T) {
 		n.o.Executor.RunUntilQuiet()
 		checkStored(t, n, events, b, toB)
 		checkStored(t, n, jobs, "", fromC)
-		if _, ok := n.outbox.lastError(shardOf(n, a).id, g); ok {
+		if _, ok := n.outbox.LastError(shardOf(n, a).id, g); ok {
 			t.Error("the group that the unfence sent keeps the reason of its last try")
 		}
 	})
@@ -300,7 +301,7 @@ func TestAFullTargetHoldsItsGroupAlone(t *testing.T) {
 				})
 			}
 			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Tenant: tenantOf(a), StreamOps: ops, BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion())})
-			n.outbox.wakeEmit(sh)
+			n.outbox.WakeEmit(sh.id)
 			return eventIDs
 		}
 		ids := big('x', 3)
@@ -315,7 +316,7 @@ func TestAFullTargetHoldsItsGroupAlone(t *testing.T) {
 		}
 		checkStored(t, n, jobs, "", toJobs)
 		g := outboxkey.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(b), Target: small.id}
-		if r, ok := n.outbox.lastError(shardOf(n, a).id, g); !ok || r != reasons.TenantQuotaExceeded.Reason() {
+		if r, ok := n.outbox.LastError(shardOf(n, a).id, g); !ok || r != reasons.TenantQuotaExceeded.Reason() {
 			t.Errorf("the reason of the group of the full target = %q, %v, want TENANT_QUOTA_EXCEEDED", r, ok)
 		}
 
@@ -359,7 +360,7 @@ func TestPauseOutboxHoldsTheEventsUntilResume(t *testing.T) {
 		ids = append(ids, emitAsync(t, n, ts[0], events, ts[1], 'r', 1)...)
 		n.o.Executor.RunUntilQuiet()
 		checkStored(t, n, events, ts[1], nil)
-		if _, ok := n.outbox.lastError(shardOf(n, ts[0]).id, outboxkey.OutboxGroup{Src: tenantOf(ts[0]), Dst: tenantOf(ts[1]), Target: events.id}); ok {
+		if _, ok := n.outbox.LastError(shardOf(n, ts[0]).id, outboxkey.OutboxGroup{Src: tenantOf(ts[0]), Dst: tenantOf(ts[1]), Target: events.id}); ok {
 			t.Error("a group that PAUSE OUTBOX holds has a reason")
 		}
 		setOutboxPaused(t, n, false)
@@ -367,31 +368,31 @@ func TestPauseOutboxHoldsTheEventsUntilResume(t *testing.T) {
 	})
 }
 
-// failingTransport is an outboxTransport that fails the stores or the
+// failingTransport is an outbox.Transport that fails the stores or the
 // retirements of the events for a time, as a receiver that a sender cannot
 // reach does. failAfterStore fails a store after the receiver committed it,
 // as a crash of the sender between T3 and T4 does.
 type failingTransport struct {
-	outboxTransport
+	outbox.Transport
 	failStore, failAfterStore, failRetire bool
 }
 
-func (f *failingTransport) deliver(ctx context.Context, s outboxSend) (outboxReceipt, error) {
+func (f *failingTransport) Deliver(ctx context.Context, s outbox.Send) (outbox.Receipt, error) {
 	if f.failStore {
-		return outboxReceipt{}, dberr.New(reasons.LeaderUnavailable, "the test reaches no receiver")
+		return outbox.Receipt{}, dberr.New(reasons.LeaderUnavailable, "the test reaches no receiver")
 	}
-	r, err := f.outboxTransport.deliver(ctx, s)
+	r, err := f.Transport.Deliver(ctx, s)
 	if err == nil && f.failAfterStore {
-		return outboxReceipt{}, dberr.New(reasons.LeaderUnavailable, "the test lost the answer of the store")
+		return outbox.Receipt{}, dberr.New(reasons.LeaderUnavailable, "the test lost the answer of the store")
 	}
 	return r, err
 }
 
-func (f *failingTransport) retire(ctx context.Context, dst keyspace.Tenant, ids [][16]byte, after time.Time) error {
+func (f *failingTransport) Retire(ctx context.Context, dst keyspace.Tenant, ids [][16]byte, after time.Time) error {
 	if f.failRetire {
 		return dberr.New(reasons.LeaderUnavailable, "the test fails the retirement")
 	}
-	return f.outboxTransport.retire(ctx, dst, ids, after)
+	return f.Transport.Retire(ctx, dst, ids, after)
 }
 
 // A sender that lost the answer of a store sends the events again, and the
@@ -406,8 +407,8 @@ func TestALostAnswerStoresEachEventOnce(t *testing.T) {
 		events, _ := outboxTargets(t, n)
 		ts := distinctTenants(t, 2)
 		a, b := ts[0], ts[1]
-		ft := &failingTransport{outboxTransport: n.outbox.t, failAfterStore: true}
-		n.outbox.t = ft
+		ft := &failingTransport{Transport: n.outbox.Transport(), failAfterStore: true}
+		n.outbox.SetTransport(ft)
 		ids := emitAsync(t, n, a, events, b, 'l', 3)
 		n.o.Executor.RunUntilQuiet()
 		checkStored(t, n, events, b, ids)
@@ -415,12 +416,12 @@ func TestALostAnswerStoresEachEventOnce(t *testing.T) {
 			t.Fatalf("the sender keeps %d keys of events to retire before its ack, want 0", got)
 		}
 		g := outboxkey.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(b), Target: events.id}
-		if r, ok := n.outbox.lastError(shardOf(n, a).id, g); !ok || r != reasons.LeaderUnavailable.Reason() {
+		if r, ok := n.outbox.LastError(shardOf(n, a).id, g); !ok || r != reasons.LeaderUnavailable.Reason() {
 			t.Errorf("the reason of the group whose answer was lost = %q, %v, want LEADER_UNAVAILABLE", r, ok)
 		}
 
 		ft.failAfterStore, ft.failRetire = false, true
-		backgroundtest.RunFor(t, n.o.Executor, v, outboxRetryMax)
+		backgroundtest.RunFor(t, n.o.Executor, v, outbox.RetryMax)
 		checkStored(t, n, events, b, ids)
 		if got := countKeys(t, shardOf(n, a), outboxkey.OutboxPendingRetireSpan()); got != 1 {
 			t.Fatalf("the sender keeps %d keys of events to retire while the retirement fails, want 1", got)
@@ -429,7 +430,7 @@ func TestALostAnswerStoresEachEventOnce(t *testing.T) {
 			t.Fatalf("the receiver keeps %d records that are not retired, want %d", got, len(ids))
 		}
 		ft.failRetire = false
-		backgroundtest.RunFor(t, n.o.Executor, v, outboxRetryMax)
+		backgroundtest.RunFor(t, n.o.Executor, v, outbox.RetryMax)
 		if got := countKeys(t, shardOf(n, a), outboxkey.OutboxPendingRetireSpan()); got != 0 {
 			t.Errorf("the sender keeps %d keys of events to retire, want 0", got)
 		}
@@ -454,7 +455,7 @@ func TestTheUpkeepRetiresWhatTheLastNodeLeft(t *testing.T) {
 	n.o.Executor.RunUntilQuiet()
 	events, _ := outboxTargets(t, n)
 	ts := distinctTenants(t, 2)
-	n.outbox.t = &failingTransport{outboxTransport: n.outbox.t, failRetire: true}
+	n.outbox.SetTransport(&failingTransport{Transport: n.outbox.Transport(), failRetire: true})
 	ids := emitAsync(t, n, ts[0], events, ts[1], 'k', 2)
 	n.o.Executor.RunUntilQuiet()
 	checkStored(t, n, events, ts[1], ids)
@@ -490,7 +491,7 @@ func TestAnInstallForgetsTheStateOfTheGroups(t *testing.T) {
 		n.o.Executor.RunUntilQuiet()
 		sh := shardOf(n, ts[0])
 		g := outboxkey.OutboxGroup{Src: tenantOf(ts[0]), Dst: tenantOf(ts[1]), Target: events.id}
-		if _, ok := n.outbox.lastError(sh.id, g); !ok {
+		if _, ok := n.outbox.LastError(sh.id, g); !ok {
 			t.Fatal("the group of the fenced receiver has no reason")
 		}
 		v, err := sh.machine.Views().View()
@@ -509,12 +510,12 @@ func TestAnInstallForgetsTheStateOfTheGroups(t *testing.T) {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		if _, ok := n.outbox.lastError(sh.id, g); ok {
+		if _, ok := n.outbox.LastError(sh.id, g); ok {
 			t.Fatal("the install kept the state of the group")
 		}
 		n.o.Executor.Resume(background.Autonomous)
 		n.o.Executor.RunUntilQuiet()
-		if r, ok := n.outbox.lastError(sh.id, g); !ok || r != reasons.TenantFenced.Reason() {
+		if r, ok := n.outbox.LastError(sh.id, g); !ok || r != reasons.TenantFenced.Reason() {
 			t.Errorf("after the install, the group has the reason %q, %v, want TENANT_FENCED again", r, ok)
 		}
 	})
@@ -551,7 +552,7 @@ func TestTheDropOfTheTargetDiscardsItsEvents(t *testing.T) {
 		if got := countKeys(t, sh, outboxkey.OutboxDestIndexAllSpan()); got != 0 {
 			t.Errorf("the sender holds %d groups after the drop of their target, want 0", got)
 		}
-		if _, discarded := n.metricsAgg.outboxOf(sh.id); discarded[targetDroppedCause] != 3 {
+		if _, discarded := n.metricsAgg.outboxOf(sh.id); discarded[metrics.OutboxTargetDropped] != 3 {
 			t.Errorf("the shard counts %v discarded events, want 3 of the cause target_dropped", discarded)
 		}
 		lines := strings.Count(buf.String(), `"event":"outbox_event_discarded"`)
@@ -577,8 +578,8 @@ func TestAGroupThatWaitsKeepsItsDroppedTargetLogged(t *testing.T) {
 		events, _ := outboxTargets(t, n)
 		ts := distinctTenants(t, 3)
 		a, b, c := ts[0], ts[1], ts[2]
-		st := &stallTransport{outboxTransport: n.outbox.t, stall: map[keyspace.Tenant]reasons.Error{tenantOf(b): reasons.TenantQuotaExceeded, tenantOf(c): reasons.TenantQuotaExceeded}, tries: map[outboxkey.OutboxGroup]int{}}
-		n.outbox.t = st
+		st := &stallTransport{Transport: n.outbox.Transport(), stall: map[keyspace.Tenant]reasons.Error{tenantOf(b): reasons.TenantQuotaExceeded, tenantOf(c): reasons.TenantQuotaExceeded}, tries: map[outboxkey.OutboxGroup]int{}}
+		n.outbox.SetTransport(st)
 		emitAsync(t, n, a, events, b, 'd', 1)
 		emitAsync(t, n, a, events, c, 'e', 1)
 		n.o.Executor.RunUntilQuiet()
@@ -592,11 +593,11 @@ func TestAGroupThatWaitsKeepsItsDroppedTargetLogged(t *testing.T) {
 		if got := countKeys(t, sh, outboxkey.OutboxDestIndexAllSpan()); got != 1 {
 			t.Fatalf("the sender holds %d groups after the drop of their target, want the group of the receiver that waits", got)
 		}
-		if r, ok := n.outbox.lastError(sh.id, gc); !ok || r != reasons.TenantQuotaExceeded.Reason() {
+		if r, ok := n.outbox.LastError(sh.id, gc); !ok || r != reasons.TenantQuotaExceeded.Reason() {
 			t.Fatalf("the group of the receiver that waits has the reason %q, %v, want TENANT_QUOTA_EXCEEDED", r, ok)
 		}
 		delete(st.stall, tenantOf(c))
-		backgroundtest.RunFor(t, n.o.Executor, v, outboxRetryMax)
+		backgroundtest.RunFor(t, n.o.Executor, v, outbox.RetryMax)
 		if got := countKeys(t, sh, outboxkey.OutboxDestIndexAllSpan()); got != 0 {
 			t.Errorf("the sender holds %d groups after the end of the backoff, want 0", got)
 		}
@@ -669,18 +670,18 @@ func TestTheUpkeepSweepsTheOldHours(t *testing.T) {
 	})
 }
 
-// hookTransport is an outboxTransport that calls afterDeliver once, after
+// hookTransport is an outbox.Transport that calls afterDeliver once, after
 // the first store whose receiver held the events back, and before the
 // sender records why the group waits.
 type hookTransport struct {
-	outboxTransport
+	outbox.Transport
 	afterDeliver func() error
 	err          error
 }
 
-func (h *hookTransport) deliver(ctx context.Context, s outboxSend) (outboxReceipt, error) {
-	r, err := h.outboxTransport.deliver(ctx, s)
-	heldBack := err != nil || (len(r.outcomes) > 0 && r.outcomes[0].Kind == commitrequest.OutboxDeferredAfterPrefix)
+func (h *hookTransport) Deliver(ctx context.Context, s outbox.Send) (outbox.Receipt, error) {
+	r, err := h.Transport.Deliver(ctx, s)
+	heldBack := err != nil || (len(r.Outcomes) > 0 && r.Outcomes[0].Kind == commitrequest.OutboxDeferredAfterPrefix)
 	if heldBack && h.afterDeliver != nil {
 		f := h.afterDeliver
 		h.afterDeliver = nil
@@ -775,8 +776,8 @@ func TestAWakeDuringAStoreEndsTheWaitOfTheGroup(t *testing.T) {
 				a, b := ts[0], ts[1]
 				tc.hold(t, n, b)
 				ctx := t.Context()
-				ht := &hookTransport{outboxTransport: n.outbox.t, afterDeliver: func() error { return tc.clear(ctx, n, b) }}
-				n.outbox.t = ht
+				ht := &hookTransport{Transport: n.outbox.Transport(), afterDeliver: func() error { return tc.clear(ctx, n, b) }}
+				n.outbox.SetTransport(ht)
 				ids := emitAsync(t, n, a, events, b, 'w', 2)
 				n.o.Executor.RunUntilQuiet()
 				if ht.afterDeliver != nil {
@@ -800,7 +801,7 @@ func TestTheReleaseOfAStopOfTheOutboxSendsTheHeldGroups(t *testing.T) {
 		events, jobs := outboxTargets(t, n)
 		ts := distinctTenants(t, 2)
 		a, b := ts[0], ts[1]
-		release, err := n.outboxGate.stopSource(t.Context(), tenantOf(a))
+		release, err := n.outboxGate.StopSource(t.Context(), tenantOf(a))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -813,7 +814,7 @@ func TestTheReleaseOfAStopOfTheOutboxSendsTheHeldGroups(t *testing.T) {
 			{Src: tenantOf(a), Dst: tenantOf(b), Target: events.id},
 			{Src: tenantOf(a), Dst: keyspace.NoTenant(), Target: jobs.id},
 		} {
-			if r, ok := n.outbox.lastError(shardOf(n, a).id, g); ok {
+			if r, ok := n.outbox.LastError(shardOf(n, a).id, g); ok {
 				t.Errorf("the group %+v that the stop holds has the reason %q", g, r)
 			}
 		}
@@ -840,8 +841,8 @@ func TestTheUpkeepSweepsWhatItRetiredOntoAnEarlierShard(t *testing.T) {
 			a, b = b, a
 		}
 		sender, receiver := shardOf(n, a), shardOf(n, b)
-		ft := &failingTransport{outboxTransport: n.outbox.t, failRetire: true}
-		n.outbox.t = ft
+		ft := &failingTransport{Transport: n.outbox.Transport(), failRetire: true}
+		n.outbox.SetTransport(ft)
 		ids := emitAsync(t, n, a, events, b, 'u', 2)
 		n.o.Executor.RunUntilQuiet()
 		checkStored(t, n, events, b, ids)
@@ -853,7 +854,7 @@ func TestTheUpkeepSweepsWhatItRetiredOntoAnEarlierShard(t *testing.T) {
 			t.Fatalf("the sender keeps %d keys of events to retire while the retirement fails, want 1", got)
 		}
 		ft.failRetire = false
-		backgroundtest.RunFor(t, n.o.Executor, v, outboxRetryMax)
+		backgroundtest.RunFor(t, n.o.Executor, v, outbox.RetryMax)
 		if got := countKeys(t, receiver, tagSpan(keys.RetiredDedup)); got != len(ids) {
 			t.Fatalf("the receiver holds %d retired records, want %d", got, len(ids))
 		}
@@ -874,19 +875,19 @@ func TestAFenceEndsTheBackoffOfAGroupOfTheSender(t *testing.T) {
 		events, _ := outboxTargets(t, n)
 		ts := distinctTenants(t, 2)
 		a, b := ts[0], ts[1]
-		ft := &failingTransport{outboxTransport: n.outbox.t, failStore: true}
-		n.outbox.t = ft
+		ft := &failingTransport{Transport: n.outbox.Transport(), failStore: true}
+		n.outbox.SetTransport(ft)
 		ids := emitAsync(t, n, a, events, b, 'f', 2)
 		n.o.Executor.RunUntilQuiet()
 		g := outboxkey.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(b), Target: events.id}
-		if r, ok := n.outbox.lastError(shardOf(n, a).id, g); !ok || r != reasons.LeaderUnavailable.Reason() {
+		if r, ok := n.outbox.LastError(shardOf(n, a).id, g); !ok || r != reasons.LeaderUnavailable.Reason() {
 			t.Fatalf("the reason of the group that cannot reach its receiver = %q, %v, want LEADER_UNAVAILABLE", r, ok)
 		}
 
 		fenceTenant(t, n, a, true)
 		ft.failStore = false
-		backgroundtest.RunFor(t, n.o.Executor, v, outboxRetryMax)
-		if r, ok := n.outbox.lastError(shardOf(n, a).id, g); ok {
+		backgroundtest.RunFor(t, n.o.Executor, v, outbox.RetryMax)
+		if r, ok := n.outbox.LastError(shardOf(n, a).id, g); ok {
 			t.Errorf("the group of the fenced sender has the reason %q", r)
 		}
 		checkStored(t, n, events, b, nil)
@@ -894,34 +895,6 @@ func TestAFenceEndsTheBackoffOfAGroupOfTheSender(t *testing.T) {
 		fenceTenant(t, n, a, false)
 		n.o.Executor.RunUntilQuiet()
 		checkStored(t, n, events, b, ids)
-	})
-}
-
-// The time of the next pass of the delivery is after now, also when the
-// backoff of a group ended and the pass did not try the group: after a shard
-// failed, the pass comes outboxRetryMax later.
-func TestTheNextPassOfTheDeliveryIsAfterNow(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		v := clock.NewVirtual(clock.Real{})
-		n := streamNode(t, v, nil)
-		e := n.outbox
-		s := e.senders[n.dataShards[0].id]
-		g := outboxkey.OutboxGroup{Src: keyspace.NoTenant(), Dst: keyspace.NoTenant(), Target: 1}
-		e.waited(s, g, e.gens(s, g, -1), waitBackoff, reasons.LeaderUnavailable.Reason())
-		defer e.forget(s, g)
-		if _, err := v.Advance(outboxRetryMin); err != nil {
-			t.Fatal(err)
-		}
-		for _, tc := range []struct {
-			retryAll bool
-			want     time.Duration
-		}{{false, outboxRetryMin}, {true, outboxRetryMax}} {
-			s.retryAll = tc.retryAll
-			if got := e.nextTry(s).Sub(v.Now()); got != tc.want {
-				t.Errorf("after a pass with a failed shard %t, the next pass comes in %v, want %v", tc.retryAll, got, tc.want)
-			}
-		}
-		s.retryAll = false
 	})
 }
 
@@ -984,15 +957,21 @@ func TestAPassOfTheUpkeepThatTheClockPassesIsNotQuiet(t *testing.T) {
 		}
 
 		before = quiet()
-		e.wakeUpkeep()
-		stepUntil(t, ex, func() bool { return e.upInPass && e.upShard > index(a) })
-		if !e.upInPass || e.upShard <= index(a) {
-			t.Fatalf("the pass of the upkeep is at shard %d, in a pass %t, want a pass after the shard %d of the sender", e.upShard, e.upInPass, index(a))
+		e.WakeUpkeep()
+		stepUntil(t, ex, func() bool {
+			inPass, shard := e.UpkeepProgress()
+			return inPass && shard > index(a)
+		})
+		if inPass, shard := e.UpkeepProgress(); !inPass || shard <= index(a) {
+			t.Fatalf("the pass of the upkeep is at shard %d, in a pass %t, want a pass after the shard %d of the sender", shard, inPass, index(a))
 		}
 		if _, err := v.Advance(3 * time.Hour); err != nil {
 			t.Fatal(err)
 		}
-		stepUntil(t, ex, func() bool { return !e.upInPass })
+		stepUntil(t, ex, func() bool {
+			inPass, _ := e.UpkeepProgress()
+			return !inPass
+		})
 		if got := quiet() - before; got != 0 {
 			t.Errorf("the pass of the upkeep that the clock passed the hour of the sweep of shard %d during recorded %d quiet passes, want 0", index(a), got)
 		}

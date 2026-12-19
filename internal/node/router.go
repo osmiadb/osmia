@@ -11,6 +11,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/outbox"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 )
 
@@ -146,4 +148,24 @@ func (r *nodeRouter) CatchUpCatalog(ctx context.Context, minVersion logentry.LSN
 	}
 	target := max(minVersion, metaVer)
 	return r.node.syncer.SyncShardsTo(ctx, target, shardIDs...)
+}
+
+// DropOutbox discards the undelivered events of EMIT ASYNC INTO that d names.
+func (r *nodeRouter) DropOutbox(ctx context.Context, d queryprocessor.OutboxDrop) ([]queryprocessor.ShardDiscardCount, error) {
+	target := outbox.DropTarget{To: d.To, Tenant: d.Tenant}
+	if d.HasTarget {
+		target.Target = opt.Some(ids.ObjectID(d.Target))
+	}
+	counts, err := r.node.outbox.Drop(ctx, target)
+	if err != nil {
+		return nil, err
+	}
+	if len(counts) == 0 {
+		return nil, nil
+	}
+	out := make([]queryprocessor.ShardDiscardCount, len(counts))
+	for i, c := range counts {
+		out[i] = queryprocessor.ShardDiscardCount{ShardID: c.ShardID, Count: c.Count}
+	}
+	return out, nil
 }

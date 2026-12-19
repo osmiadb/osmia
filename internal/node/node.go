@@ -212,6 +212,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/mem"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/outbox"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
@@ -387,9 +388,9 @@ type Node struct {
 	consumers *consumerEngine
 	// outboxGate orders the sends of the events of EMIT ASYNC INTO with the
 	// discards that must see no send in flight.
-	outboxGate *outboxSendGate
+	outboxGate *outbox.SendGate
 	// outbox sends the events of EMIT ASYNC INTO to their receivers.
-	outbox *outboxEngine
+	outbox *outbox.Engine
 
 	durable   bool
 	amount    int64
@@ -696,8 +697,21 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 	}
 	n.router = newNodeRouter(n)
 	n.consumers = newConsumerEngine(n)
-	n.outbox = newOutboxEngine(n)
-	n.outboxGate = newOutboxSendGate(n.outbox.wake)
+	obShards := make([]outbox.Shard, len(n.dataShards))
+	for i, sh := range n.dataShards {
+		obShards[i] = outboxShard{sh: sh}
+	}
+	n.outbox = outbox.New(outbox.Config{
+		Shards:        obShards,
+		Transport:     localOutboxTransport{n: n},
+		Committer:     outboxCommitter{n: n},
+		Placement:     outboxPlacement{n: n},
+		Executor:      o.Executor,
+		Clock:         o.Clock,
+		Logger:        o.Logger,
+		StopOnFailure: n.stopOnFailure,
+	})
+	n.outboxGate = n.outbox.Gate()
 	n.syncer = newCatalogSyncer(n, n.meta.catalogVersion())
 	n.metricsAgg = newNodeMetricsAgg(o.Metrics)
 	if o.Metrics != nil {
@@ -887,7 +901,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 	n.removal.Wake()
 	n.transitions.register(n, background.Autonomous, n.transitionStep)
 	n.retirement.register(n, background.Maintenance, n.retireStep)
-	n.outbox.register()
+	n.outbox.Register()
 	n.watchLeaderships()
 	return metaProc, nil
 }
@@ -1000,7 +1014,7 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 		}
 	}
 	if n.leader != nil {
-		err = errors.Join(err, closeTask("idempotency removal", n.removal), n.transitions.close(), n.retirement.close(), n.outbox.close(), n.consumers.stop())
+		err = errors.Join(err, closeTask("idempotency removal", n.removal), n.transitions.close(), n.retirement.close(), n.outbox.Close(), n.consumers.stop())
 		if derr := n.leader.Drain(ctx); derr != nil {
 			err = errors.Join(err, fmt.Errorf("wait for the transactions and the queries of the leader: %w", derr))
 		}
@@ -1404,7 +1418,7 @@ func makeDataDir(fsys vfs.FS, dir string) error {
 }
 
 func (n *Node) server() sysview.Server {
-	s := sysview.Server{InMemory: n.o.InMemory, MemoryLimit: n.o.MemoryLimit, ConsumerWorkers: n.consumerWorkers, OutboxLastError: n.outbox.lastError}
+	s := sysview.Server{InMemory: n.o.InMemory, MemoryLimit: n.o.MemoryLimit, ConsumerWorkers: n.consumerWorkers, OutboxLastError: n.outbox.LastError}
 	if !n.o.InMemory {
 		fsys, dir := n.o.FS, n.o.Dir
 		s.DiskFree = func() (uint64, error) {
@@ -1512,7 +1526,7 @@ func (n *Node) sharedConflict(ctx context.Context, adj *adjudicator.Adjudicator,
 }
 
 func (a shardAdjudicator) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
-	release, err := a.n.quiesceOutbox(ctx, req)
+	release, err := a.n.outboxGate.Quiesce(ctx, req)
 	if err != nil {
 		return commitrequest.Answer{}, err
 	}
@@ -1527,7 +1541,7 @@ func (a shardAdjudicator) Commit(ctx context.Context, req commitrequest.Request)
 		ans, err = a.termAdjudicator.Commit(ctx, req)
 	}
 	a.n.wakeForWork(a.sh, req, ans, err)
-	a.n.invalidateOutbox(req, ans, err)
+	a.n.outboxGate.InvalidateCommit(req, ans, err)
 	return ans, err
 }
 
@@ -1564,6 +1578,6 @@ func (r shardAlone) Commit(ctx context.Context, req commitrequest.Request) (comm
 		ans, err = r.Alone.Commit(ctx, req)
 	}
 	r.a.n.wakeForWork(r.a.sh, req, ans, err)
-	r.a.n.invalidateOutbox(req, ans, err)
+	r.a.n.outboxGate.InvalidateCommit(req, ans, err)
 	return ans, err
 }

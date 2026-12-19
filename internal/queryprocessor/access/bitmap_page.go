@@ -190,24 +190,27 @@ func (s *orderScan) forward() error {
 	return s.GroupOrderWalker.run(s)
 }
 
-func (s *orderScan) beginGroup(h *groupHeader) {
-	s.curGroup = &orderGroup{groupHeader: h, bm: bitmap.NewRoaring()}
+func (s *orderScan) beginGroup(h *groupHeader) *orderGroup {
+	return &orderGroup{groupHeader: h, bm: bitmap.NewRoaring()}
 }
 
-func (s *orderScan) addChunk(h *groupHeader, _ []byte, val []byte, chunkID uint64) error {
+func (s *orderScan) addChunk(g *orderGroup, h *groupHeader, _ []byte, val []byte, chunkID uint64) error {
 	s.probed++
 	if err := h.scope.Hold(len(val)); err != nil {
 		return err
 	}
-	return s.addChunkToGroup(s.curGroup, chunkID, val)
-}
-
-func (s *orderScan) discardGroup() {
-	s.curGroup = nil
+	return s.addChunkToGroup(g, chunkID, val)
 }
 
 func (s *orderScan) onGroupBoundary(pw *phaseWalk, _ []byte) error {
 	return s.pivot(pw)
+}
+
+func (s *orderScan) lookaheadPolicy() groupLookahead {
+	return chunkLookahead{
+		onChunk:         s.lookaheadChunk,
+		onSyntheticNull: s.lookaheadSyntheticNull,
+	}
 }
 
 func (s *orderScan) hasSyntheticNull() bool {
@@ -217,11 +220,11 @@ func (s *orderScan) hasSyntheticNull() bool {
 // lookaheadChunk reports through errPageStop whether a single 0x00 chunk
 // holds at least one matching row (respecting whereBM, extraNullBM,
 // lazyProbes, and the boundary) without fetching table_row.
-func (s *orderScan) lookaheadChunk(pw *phaseWalk, key, val []byte, encVal []byte, chunkID uint64) (bool, error) {
+func (s *orderScan) lookaheadChunk(pw *phaseWalk, key, val, encVal []byte, chunkID uint64) error {
 	s.probed++
 	ch, err := bitmap.DecodeChunk(val)
 	if err != nil {
-		return true, err
+		return err
 	}
 	g := bitmap.NewRoaring()
 	ch.ForEach(func(off uint16) bool {
@@ -236,20 +239,20 @@ func (s *orderScan) lookaheadChunk(pw *phaseWalk, key, val []byte, encVal []byte
 		return true
 	})
 	if err := s.walk(g); err != nil {
-		return true, err
+		return err
 	}
 	found, err := s.anyMatch(g, encVal)
 	if err != nil || !found {
-		return true, err
+		return err
 	}
 	s.res.HasMore = true
 	pw.cs.Touch(key)
-	return true, errPageStop
+	return errPageStop
 }
 
 // lookaheadSyntheticNull reports through errPageStop whether a row of
 // extraNullBM, which the NULL phase holds without a 0x00 entry, matches.
-func (s *orderScan) lookaheadSyntheticNull() (bool, error) {
+func (s *orderScan) lookaheadSyntheticNull() error {
 	g := bitmap.NewRoaring()
 	s.extraNullBM.ForEach(func(rid uint64) bool {
 		if s.whereBM == nil || s.whereBM.Contains(rid) {
@@ -259,18 +262,13 @@ func (s *orderScan) lookaheadSyntheticNull() (bool, error) {
 	})
 	found, err := s.anyMatch(g, bitmapNullEncoded)
 	if err != nil || !found {
-		return true, err
+		return err
 	}
 	s.res.HasMore = true
-	return true, errPageStop
+	return errPageStop
 }
 
-func (s *orderScan) processGroup(h *groupHeader) error {
-	g := s.curGroup
-	s.curGroup = nil
-	if g == nil {
-		g = &orderGroup{groupHeader: h, bm: bitmap.NewRoaring()}
-	}
+func (s *orderScan) processGroup(g *orderGroup, _ *groupHeader) error {
 	return s.process(g)
 }
 

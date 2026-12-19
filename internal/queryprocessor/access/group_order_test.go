@@ -1,9 +1,11 @@
 package access
 
 import (
+	"bytes"
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -203,6 +205,206 @@ func TestCrossLinkPageSkipOrderValue(t *testing.T) {
 			}
 			if !slices.Equal(got, tc.wantIDs) {
 				t.Fatalf("got IDs %v, want %v", got, tc.wantIDs)
+			}
+		})
+	}
+}
+
+func TestCrossLinkPageLookaheadMidTieGroup(t *testing.T) {
+	i64 := types.Of(types.Int64)
+
+	build := func(t *testing.T, includeThirdMatch bool) (tx *bitmapMemTxn, origins Table, originRowPrefix []byte, opts CrossLinkPageOptions, lazyOpts CrossLinkPageOptions) {
+		t.Helper()
+		targetsDef := catalog.NewTable(621)
+		for _, c := range []catalog.Column{{Name: "id", Type: i64}, {Name: "grp", Type: i64}} {
+			if _, err := targetsDef.AddColumn(c.Name, c.Type); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := targetsDef.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+			t.Fatal(err)
+		}
+		grpIdx, err := targetsDef.AddIndex(2)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		filtersDef := catalog.NewTable(622)
+		for _, c := range []catalog.Column{{Name: "id", Type: i64}, {Name: "flag", Type: i64}} {
+			if _, err := filtersDef.AddColumn(c.Name, c.Type); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := filtersDef.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+			t.Fatal(err)
+		}
+		flagIdx, err := filtersDef.AddIndex(2)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		originsDef := catalog.NewTable(623)
+		for _, c := range []catalog.Column{
+			{Name: "id", Type: i64},
+			{Name: "tid", Type: i64},
+			{Name: "fid", Type: i64},
+			{Name: "keep", Type: i64},
+		} {
+			if _, err := originsDef.AddColumn(c.Name, c.Type); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := originsDef.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+			t.Fatal(err)
+		}
+		tidIdx, err := originsDef.AddIndex(2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fidIdx, err := originsDef.AddIndex(3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keepIdx, err := originsDef.AddIndex(4)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		targets := Prepare(catalog.TableRef{Def: targetsDef, Name: "public.targets"})
+		filters := Prepare(catalog.TableRef{Def: filtersDef, Name: "public.filters"})
+		origins = Prepare(catalog.TableRef{Def: originsDef, Name: "public.origins"})
+		tx = newBitmapMemTxn()
+		acct := statement(t)
+
+		if err := Apply(tx, acct, &targets, "VALUES", Change{New: encoded(t, targets, []types.Value{types.Int64Value(1), types.Int64Value(10)})}); err != nil {
+			t.Fatal(err)
+		}
+		// 9 matching filters (flag=1) vs 2-3 local matching origins so prepareAdaptiveLinks keeps lazyProbes lazy.
+		for id := int64(1); id <= 9; id++ {
+			if err := Apply(tx, acct, &filters, "VALUES", Change{New: encoded(t, filters, []types.Value{types.Int64Value(id), types.Int64Value(1)})}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := Apply(tx, acct, &filters, "VALUES", Change{New: encoded(t, filters, []types.Value{types.Int64Value(10), types.Int64Value(0)})}); err != nil {
+			t.Fatal(err)
+		}
+
+		originRows := [][]types.Value{
+			{types.Int64Value(1), types.Int64Value(1), types.Int64Value(1), types.Int64Value(1)},
+			{types.Int64Value(2), types.Int64Value(1), types.Int64Value(10), types.Int64Value(1)},
+		}
+		if includeThirdMatch {
+			originRows = append(originRows, []types.Value{types.Int64Value(3), types.Int64Value(1), types.Int64Value(2), types.Int64Value(1)})
+		}
+		for _, r := range originRows {
+			if err := Apply(tx, acct, &origins, "VALUES", Change{New: encoded(t, origins, r)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		originKT, err := keyTenant(origins.Def, origins.Tenant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		originRowPrefix, err = tablekey.TableRowPrefix(origins.Def.ID, originKT)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		hop := scanplan.LinkHop[Table, catalog.ReadSource]{
+			Link:   catalog.Link{Columns: []catalog.ColumnID{2}},
+			Origin: origins,
+			Target: targets,
+			Cols:   []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 1, Access: scanplan.LinkColIndex[catalog.ReadSource]{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(tidIdx)}}}},
+		}
+		opts = CrossLinkPageOptions{
+			Hop:          hop,
+			OrderIndexID: uint32(grpIdx),
+			ScanLimit:    PageScanNoLimit,
+		}
+		lazyOpts = CrossLinkPageOptions{
+			Hop:          hop,
+			OrderIndexID: uint32(grpIdx),
+			Where:        EqPred{IndexID: uint32(keepIdx), Value: types.Int64Value(1)},
+			LazyLinks: []AdaptiveLinkPred{{
+				Link: BitmapLinkExpr{
+					Hops: []scanplan.LinkHop[Table, catalog.ReadSource]{{
+						Origin: origins,
+						Target: filters,
+						Cols:   []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 2, Access: scanplan.LinkColIndex[catalog.ReadSource]{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(fidIdx)}}}},
+					}},
+					Target: BitmapTargetPred{Expr: EqPred{IndexID: uint32(flagIdx), Value: types.Int64Value(1)}},
+				},
+			}},
+			ScanLimit: PageScanNoLimit,
+		}
+		return tx, origins, originRowPrefix, opts, lazyOpts
+	}
+
+	countOriginLookups := func(tx *bitmapMemTxn, prefix []byte) int {
+		total := 0
+		for k, cnt := range tx.lookupCounts {
+			if bytes.HasPrefix([]byte(k), prefix) {
+				total += cnt
+			}
+		}
+		return total
+	}
+
+	cases := []struct {
+		name              string
+		includeThirdMatch bool
+		withLazy          bool
+		wantHasMore       bool
+	}{
+		{name: "MatchedWithoutLazyProbes", includeThirdMatch: true, withLazy: false, wantHasMore: true},
+		{name: "MatchedWithLazyProbes", includeThirdMatch: true, withLazy: true, wantHasMore: true},
+		{name: "UnmatchedLazyProbeMidTieGroup", includeThirdMatch: false, withLazy: true, wantHasMore: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tx, origins, originRowPrefix, plainOpts, lazyOpts := build(t, tc.includeThirdMatch)
+			opts := plainOpts
+			if tc.withLazy {
+				opts = lazyOpts
+			}
+
+			// Measure baseline bytes for emitting only the first row via PageStop.
+			tx.resetCounters()
+			stopRes, err := ScanCrossLinkPage(tx, statement(t), origins, opts, func(_ Row, _ types.Value, _ int) (PageAction, error) {
+				return PageStop, nil
+			})
+			if err != nil {
+				t.Fatalf("baseline PageStop: %v", err)
+			}
+
+			tx.resetCounters()
+			var gotIDs []int64
+			res, err := ScanCrossLinkPage(tx, statement(t), origins, opts, func(row Row, _ types.Value, _ int) (PageAction, error) {
+				gotIDs = append(gotIDs, row.Values[0].AsInt64())
+				return PageLookahead, nil
+			})
+			if err != nil {
+				t.Fatalf("PageLookahead: %v", err)
+			}
+			if !slices.Equal(gotIDs, []int64{1}) {
+				t.Fatalf("fn called for IDs %v, want [1] (must not invoke fn during PageLookahead)", gotIDs)
+			}
+			if res.HasMore != tc.wantHasMore {
+				t.Fatalf("HasMore = %v, want %v", res.HasMore, tc.wantHasMore)
+			}
+			if res.CutOff {
+				t.Fatalf("CutOff = true, want false")
+			}
+			if len(res.LastScannedRow) == 0 || res.LastScannedRow[0].AsInt64() != 1 {
+				t.Fatalf("LastScannedRow = %v, want ID 1", res.LastScannedRow)
+			}
+			if lookups := countOriginLookups(tx, originRowPrefix); lookups != 1 {
+				t.Fatalf("origin table_row lookups = %d, want 1 (must not fetch table_row during PageLookahead)", lookups)
+			}
+			if res.ScannedBytes != stopRes.ScannedBytes {
+				t.Fatalf("ScannedBytes = %d, want %d (must not charge bytes during PageLookahead)", res.ScannedBytes, stopRes.ScannedBytes)
 			}
 		})
 	}

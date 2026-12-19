@@ -448,7 +448,7 @@ func scanNoBitmapCrossLink(tx Reader, acct *account.Statement, t Table, opts Bit
 		fallbackSrc = opts.RowSource
 	}
 
-	evals := make([]hopChainTarget, 0, len(opts.LazyLinks))
+	evals := make([]matchedHopTarget, 0, len(opts.LazyLinks))
 	cleanup := func() {
 		for _, el := range evals {
 			el.release()
@@ -457,17 +457,19 @@ func scanNoBitmapCrossLink(tx Reader, acct *account.Statement, t Table, opts Bit
 	defer cleanup()
 
 	for _, pred := range opts.LazyLinks {
-		el, status, err := evalHopChainTarget(tx, acct, scope, pred, true, nil)
+		res, err := evalHopChainTarget(tx, acct, scope, pred, true, nil)
 		if err != nil {
 			return err
 		}
-		switch status {
+		switch el := res.(type) {
 		case hopTargetEmpty:
 			return nil
 		case hopTargetSkip:
 			continue
-		case hopTargetMatched:
+		case matchedHopTarget:
 			evals = append(evals, el)
+		default:
+			return fmt.Errorf("unexpected hop chain target %T", res)
 		}
 	}
 
@@ -504,7 +506,7 @@ func scanNoBitmapCrossLink(tx Reader, acct *account.Statement, t Table, opts Bit
 	// Pick the most selective single-hop/multi-hop predicate as driver.
 	bestIdx := 0
 	for i := 1; i < len(evals); i++ {
-		if (evals[i].isUniqueTarget() && !evals[bestIdx].isUniqueTarget()) || (evals[i].isUniqueTarget() == evals[bestIdx].isUniqueTarget() && evals[i].targetCard() < evals[bestIdx].targetCard()) {
+		if compareHopSelectivity(evals[i], evals[bestIdx]) < 0 {
 			bestIdx = i
 		}
 	}
@@ -528,7 +530,14 @@ func scanNoBitmapCrossLink(tx Reader, acct *account.Statement, t Table, opts Bit
 		return nil
 	}
 
-	canPullDriver := driverHop0.PKPrefix && (driver.isUniqueTarget() || driver.targetCard() <= crossLinkNoLocalPullLimit) && len(driverPred.Link.Hops) == 1 && !driverHop0.Nullable
+	var driverPullable bool
+	switch driver.(type) {
+	case *uniqueHopTarget:
+		driverPullable = true
+	case *bitmapHopTarget:
+		driverPullable = driver.targetCard() <= crossLinkNoLocalPullLimit
+	}
+	canPullDriver := driverHop0.PKPrefix && driverPullable && len(driverPred.Link.Hops) == 1 && !driverHop0.Nullable
 	if canPullDriver {
 		for i := range evals {
 			if i == bestIdx {

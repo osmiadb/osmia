@@ -80,25 +80,42 @@ func (h *groupHeader) mark(w *GroupOrderWalker) error {
 	return h.walk.mark(w, h.encVal)
 }
 
-// GroupTieResolver supplies table-specific group buffering, lookahead, pivot,
-// and tie-emission logic driven by GroupOrderWalker.
-type GroupTieResolver interface {
-	beginGroup(h *groupHeader)
-	addChunk(h *groupHeader, key, val []byte, chunkID uint64) error
-	discardGroup()
+// groupLookahead is a sealed sum selecting how GroupOrderWalker executes
+// PageLookahead: either per 0x00 chunk as entries arrive, or by buffering each
+// full value group and dispatching it to processGroup.
+type groupLookahead interface {
+	groupLookahead()
+}
+
+type chunkLookahead struct {
+	onChunk         func(pw *phaseWalk, key, val, encVal []byte, chunkID uint64) error
+	onSyntheticNull func() error
+}
+
+type wholeGroupLookahead struct{}
+
+func (chunkLookahead) groupLookahead()      {}
+func (wholeGroupLookahead) groupLookahead() {}
+
+// GroupTieResolver supplies table-specific group state, lookahead policy,
+// pivot, and tie-emission logic driven by GroupOrderWalker.
+type GroupTieResolver[G any] interface {
+	beginGroup(h *groupHeader) G
+	addChunk(g G, h *groupHeader, key, val []byte, chunkID uint64) error
 	onGroupBoundary(pw *phaseWalk, encVal []byte) error
-	lookaheadChunk(pw *phaseWalk, key, val []byte, encVal []byte, chunkID uint64) (bool, error)
+	lookaheadPolicy() groupLookahead
 	hasSyntheticNull() bool
-	lookaheadSyntheticNull() (bool, error)
-	processGroup(h *groupHeader) error
+	processGroup(g G, h *groupHeader) error
 	handlePivot() error
 }
 
 // GroupOrderWalker executes the shared phase-and-value-group cursor walk over
 // a single-column scalar bitmap index's 0x00 forward entries, unifying
 // ScanBitmapPage and ScanCrossLinkPage. It owns the phase walk, chunk key
-// decoding, boundary checks, ScanLimit accounting, OCC span widening, and
-// LastScanned cursor tracking.
+// decoding, boundary checks, ScanLimit accounting, OCC span widening, mode,
+// and BitmapPageResult cursor fields. Resolver-specific cursor state (such as
+// orderScan's lastKey, lastVal, and lastOrder for table_row walks that visit
+// non-member rows) stays in each resolver.
 type GroupOrderWalker struct {
 	tx           Reader
 	acct         *account.Statement
@@ -121,14 +138,10 @@ type GroupOrderWalker struct {
 	mode        PageAction
 	units       int
 	res         BitmapPageResult
-	// lastKey, lastVal, and lastOrder hold the last row of a walk of
-	// table_row that is not in its value of <col>, when it is the last unit.
-	lastKey, lastVal []byte
-	lastOrder        types.Value
 }
 
 // run walks every phase in w.phases and dispatches value groups to r.
-func (w *GroupOrderWalker) run(r GroupTieResolver) error {
+func (w *GroupOrderWalker) run[G any](r GroupTieResolver[G]) error {
 	for _, phase := range w.phases {
 		stopped, pivoted, err := w.walkPhase(phase, r)
 		if err != nil {
@@ -144,28 +157,43 @@ func (w *GroupOrderWalker) run(r GroupTieResolver) error {
 	return nil
 }
 
-func (w *GroupOrderWalker) walkPhase(phase bitmapPagePhase, r GroupTieResolver) (stopped, pivoted bool, err error) {
+func (w *GroupOrderWalker) walkPhase[G any](phase bitmapPagePhase, r GroupTieResolver[G]) (stopped, pivoted bool, err error) {
 	pw := &phaseWalk{phase: phase, cs: NewClippedScan(w.tx, w.orderSource, phase.span, phase.reverse)}
-	var cur *groupHeader
+	lookahead := r.lookaheadPolicy()
+	type activeGroup struct {
+		header *groupHeader
+		state  G
+	}
+	var cur *activeGroup
 	release := func() {
 		if cur != nil {
-			r.discardGroup()
-			cur.scope.Release()
+			cur.header.scope.Release()
 			cur = nil
 		}
 	}
 	defer release()
+
+	startGroup := func(encVal []byte, orderVal types.Value) *activeGroup {
+		h := &groupHeader{
+			walk:     pw,
+			encVal:   encVal,
+			orderVal: orderVal,
+			isNull:   phase.isNull,
+			scope:    w.acct.Scope(),
+		}
+		return &activeGroup{header: h, state: r.beginGroup(h)}
+	}
 
 	visit := func(key, val []byte) error {
 		encVal, orderVal, chunkID, err := w.parseChunkKey(key)
 		if err != nil {
 			return err
 		}
-		if cur != nil && !bytes.Equal(cur.encVal, encVal) {
-			h := cur
+		if cur != nil && !bytes.Equal(cur.header.encVal, encVal) {
+			g := cur
 			cur = nil
-			err := r.processGroup(h)
-			h.scope.Release()
+			err := r.processGroup(g.state, g.header)
+			g.header.scope.Release()
 			if err != nil {
 				return err
 			}
@@ -177,25 +205,22 @@ func (w *GroupOrderWalker) walkPhase(phase bitmapPagePhase, r GroupTieResolver) 
 		}
 		pw.lastEnc = encVal
 		if w.mode == PageLookahead {
-			handled, err := r.lookaheadChunk(pw, key, val, encVal, chunkID)
-			if err != nil || handled {
-				return err
+			switch la := lookahead.(type) {
+			case chunkLookahead:
+				return la.onChunk(pw, key, val, encVal, chunkID)
+			case wholeGroupLookahead:
+				// Buffer the full group and inspect it in processGroup.
+			default:
+				return fmt.Errorf("unexpected group lookahead %T", lookahead)
 			}
 		}
 		if cur == nil {
-			cur = &groupHeader{
-				walk:     pw,
-				encVal:   encVal,
-				orderVal: orderVal,
-				isNull:   phase.isNull,
-				scope:    w.acct.Scope(),
-			}
-			r.beginGroup(cur)
+			cur = startGroup(encVal, orderVal)
 		}
-		if err := r.addChunk(cur, key, val, chunkID); err != nil {
+		if err := r.addChunk(cur.state, cur.header, key, val, chunkID); err != nil {
 			return err
 		}
-		cur.bytes += int64(len(key) + len(val))
+		cur.header.bytes += int64(len(key) + len(val))
 		return nil
 	}
 
@@ -211,26 +236,28 @@ func (w *GroupOrderWalker) walkPhase(phase bitmapPagePhase, r GroupTieResolver) 
 	}
 	if !stopped && phase.isNull && cur == nil && r.hasSyntheticNull() {
 		if w.mode == PageLookahead {
-			handled, err := r.lookaheadSyntheticNull()
-			switch {
-			case errors.Is(err, errPageStop):
-				stopped = true
-			case err != nil:
-				return false, false, err
-			case !handled:
-				cur = &groupHeader{walk: pw, encVal: bitmapNullEncoded, orderVal: types.Null(), isNull: true, scope: w.acct.Scope()}
-				r.beginGroup(cur)
+			switch la := lookahead.(type) {
+			case chunkLookahead:
+				if err := la.onSyntheticNull(); err != nil {
+					if !errors.Is(err, errPageStop) {
+						return false, false, err
+					}
+					stopped = true
+				}
+			case wholeGroupLookahead:
+				cur = startGroup(bitmapNullEncoded, types.Null())
+			default:
+				return false, false, fmt.Errorf("unexpected group lookahead %T", lookahead)
 			}
 		} else {
-			cur = &groupHeader{walk: pw, encVal: bitmapNullEncoded, orderVal: types.Null(), isNull: true, scope: w.acct.Scope()}
-			r.beginGroup(cur)
+			cur = startGroup(bitmapNullEncoded, types.Null())
 		}
 	}
 	if !stopped && cur != nil {
-		h := cur
+		g := cur
 		cur = nil
-		err := r.processGroup(h)
-		h.scope.Release()
+		err := r.processGroup(g.state, g.header)
+		g.header.scope.Release()
 		if err != nil {
 			if !errors.Is(err, errPageStop) {
 				return false, false, err
@@ -328,7 +355,6 @@ func (w *GroupOrderWalker) emptyGroup(h *groupHeader) error {
 
 // setLast updates the last processed row and value group cursor state.
 func (w *GroupOrderWalker) setLast(values []types.Value, h *groupHeader) {
-	w.lastKey, w.lastVal = w.lastKey[:0], w.lastVal[:0]
 	w.res.LastScannedRow = values
 	if h != nil {
 		w.res.LastScannedOrderValue, w.res.HasLastOrderValue = h.orderVal, true

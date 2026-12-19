@@ -209,10 +209,10 @@ type bitmapOriginTie struct {
 	pkBytes []byte
 }
 
-func (bitmapOriginTie) originTie()                {}
-func (t bitmapOriginTie) pk() []byte              { return t.pkBytes }
-func (t bitmapOriginTie) mapKeyToRecord() []byte  { return t.mapKey }
-func (t bitmapOriginTie) mapBytes() int64         { return int64(len(t.mapKey) + len(t.pkBytes)) }
+func (bitmapOriginTie) originTie()               {}
+func (t bitmapOriginTie) pk() []byte             { return t.pkBytes }
+func (t bitmapOriginTie) mapKeyToRecord() []byte { return t.mapKey }
+func (t bitmapOriginTie) mapBytes() int64        { return int64(len(t.mapKey) + len(t.pkBytes)) }
 
 type rowOriginTie struct {
 	pkBytes []byte
@@ -220,9 +220,13 @@ type rowOriginTie struct {
 	rowVal  []byte
 }
 
-func (rowOriginTie) originTie()               {}
-func (t rowOriginTie) pk() []byte             { return t.pkBytes }
-func (rowOriginTie) mapKeyToRecord() []byte   { return nil }
+func (rowOriginTie) originTie()             {}
+func (t rowOriginTie) pk() []byte           { return t.pkBytes }
+func (rowOriginTie) mapKeyToRecord() []byte { return nil }
+
+type crossLinkGroup struct {
+	chunks []crossLinkChunk
+}
 
 type crossLinkTieResolver struct {
 	w                *GroupOrderWalker
@@ -235,18 +239,17 @@ type crossLinkTieResolver struct {
 	whereBM          *bitmap.RoaringBitmap
 	lazyProbes       []*lazyLinkProbe
 	fn               func(row Row, orderVal types.Value, size int) (PageAction, error)
-	curChunks        []crossLinkChunk
 }
 
-func (r *crossLinkTieResolver) beginGroup(_ *groupHeader) {
-	r.curChunks = nil
+func (r *crossLinkTieResolver) beginGroup(_ *groupHeader) *crossLinkGroup {
+	return &crossLinkGroup{}
 }
 
-func (r *crossLinkTieResolver) addChunk(h *groupHeader, key, val []byte, chunkID uint64) error {
+func (r *crossLinkTieResolver) addChunk(g *crossLinkGroup, h *groupHeader, key, val []byte, chunkID uint64) error {
 	if err := h.scope.Hold(len(val)); err != nil {
 		return err
 	}
-	r.curChunks = append(r.curChunks, crossLinkChunk{
+	g.chunks = append(g.chunks, crossLinkChunk{
 		chunkID: chunkID,
 		data:    bytes.Clone(val),
 	})
@@ -254,33 +257,24 @@ func (r *crossLinkTieResolver) addChunk(h *groupHeader, key, val []byte, chunkID
 	return nil
 }
 
-func (r *crossLinkTieResolver) discardGroup() {
-	r.curChunks = nil
-}
-
 func (r *crossLinkTieResolver) onGroupBoundary(_ *phaseWalk, _ []byte) error {
 	return nil
 }
 
-func (r *crossLinkTieResolver) lookaheadChunk(_ *phaseWalk, _ []byte, _ []byte, _ []byte, _ uint64) (bool, error) {
-	return false, nil
+func (r *crossLinkTieResolver) lookaheadPolicy() groupLookahead {
+	return wholeGroupLookahead{}
 }
 
 func (r *crossLinkTieResolver) hasSyntheticNull() bool {
 	return r.opts.Hop.Nullable
 }
 
-func (r *crossLinkTieResolver) lookaheadSyntheticNull() (bool, error) {
-	return false, nil
-}
-
 func (r *crossLinkTieResolver) handlePivot() error {
 	return nil
 }
 
-func (r *crossLinkTieResolver) processGroup(h *groupHeader) error {
-	chunks := r.curChunks
-	r.curChunks = nil
+func (r *crossLinkTieResolver) processGroup(g *crossLinkGroup, h *groupHeader) error {
+	chunks := g.chunks
 	if r.w.mode == PageLookahead {
 		return r.lookaheadGroup(h, chunks)
 	}
@@ -315,24 +309,27 @@ func (r *crossLinkTieResolver) lookaheadGroup(h *groupHeader, chunks []crossLink
 		return err
 	}
 	for _, tie := range ties {
-		if len(r.lazyProbes) > 0 {
-			matched, _, _, err := r.probesMatchTie(tie, nil)
-			if err != nil {
-				return err
-			}
-			if !matched {
-				if err := r.recordTieLookaheadRead(h, tie); err != nil {
-					return err
-				}
-				continue
-			}
-		}
-		if err := r.recordTieLookaheadRead(h, tie); err != nil {
+		if err := r.lookaheadTie(h, tie); err != nil {
 			return err
 		}
-		return r.w.lookahead(h)
 	}
 	return h.mark(r.w)
+}
+
+func (r *crossLinkTieResolver) lookaheadTie(h *groupHeader, tie originTie) error {
+	if len(r.lazyProbes) > 0 {
+		matched, _, _, err := r.probesMatchTie(tie, nil)
+		if err != nil {
+			return err
+		}
+		if !matched {
+			return r.recordTieLookaheadRead(h, tie)
+		}
+	}
+	if err := r.recordTieLookaheadRead(h, tie); err != nil {
+		return err
+	}
+	return r.w.lookahead(h)
 }
 
 func (r *crossLinkTieResolver) recordTieLookaheadRead(h *groupHeader, tie originTie) error {
@@ -393,6 +390,9 @@ func (r *crossLinkTieResolver) lookupOriginRow(rowID uint64, pkBytes []byte) (ro
 }
 
 func (r *crossLinkTieResolver) processTie(h *groupHeader, tie originTie) error {
+	if r.w.mode == PageLookahead {
+		return r.lookaheadTie(h, tie)
+	}
 	var (
 		decodedValues []types.Value
 		decodedRID    uint64
@@ -471,9 +471,9 @@ func (r *crossLinkTieResolver) processTie(h *groupHeader, tie originTie) error {
 
 func (r *crossLinkTieResolver) skipUnmatchedTie(h *groupHeader, tie originTie, decodedValues []types.Value, probeBytes int64) error {
 	var (
-		rowKey, rowVal          []byte
-		mapBytes                int64
-		rowScanBytes, rowPass   int64
+		rowKey, rowVal        []byte
+		mapBytes              int64
+		rowScanBytes, rowPass int64
 	)
 	switch t := tie.(type) {
 	case bitmapOriginTie:

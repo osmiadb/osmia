@@ -217,7 +217,10 @@ type orderScan struct {
 	rest      *bitmap.RoaringBitmap
 	walkScope *account.Statement
 	probed    int
-	curGroup  *orderGroup
+	// lastKey, lastVal, and lastOrder hold the last row of a walk of
+	// table_row that is not in its value of <col>, when it is the last unit.
+	lastKey, lastVal []byte
+	lastOrder        types.Value
 }
 
 func newOrderScan(tx Reader, acct *account.Statement, t Table, opts BitmapPageOptions, whereBM *bitmap.RoaringBitmap, probes []*lazyLinkProbe, initial int64, fn func(row Row, size int) (PageAction, error)) (*orderScan, error) {
@@ -643,9 +646,17 @@ func (s *orderScan) take(g *orderGroup, n, extra int64) error {
 	return s.GroupOrderWalker.take(h, n+extra, n)
 }
 
+// emptyGroup accounts a value group with zero rows past the boundary as one
+// unit and clears any saved non-member table_row cursor bytes.
+func (s *orderScan) emptyGroup(h *groupHeader) error {
+	s.lastKey, s.lastVal = s.lastKey[:0], s.lastVal[:0]
+	return s.GroupOrderWalker.emptyGroup(h)
+}
+
 // setLast makes values, with the value of <col> of g, the last row that the
 // scan processed.
 func (s *orderScan) setLast(values []types.Value, g *orderGroup) {
+	s.lastKey, s.lastVal = s.lastKey[:0], s.lastVal[:0]
 	var h *groupHeader
 	if g != nil {
 		h = g.groupHeader

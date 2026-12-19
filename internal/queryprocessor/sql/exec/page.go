@@ -1233,8 +1233,8 @@ func (r *run) splitOrderWhere(where plan.BitmapPredicate, orderKey catalog.Key, 
 	return lower, upper, nullOnly, excludeNull, remWhere, remSemis, false, nil
 }
 
-// runHeapPage executes non-key-ordered pagination using a bounded topHeap of at
-// most page_size + 1 rows, freeing evicted rows via ReleaseBytes so
+// runHeapPage executes non-key-ordered pagination using a bounded pageHeap of
+// at most page_size + 1 rows, freeing evicted rows via ReleaseBytes so
 // statement_memory remains O(page_size). It passes the rows of the page to
 // out in the order of ORDER BY in either direction, sharing batched projection
 // with drivePage, and gives the tokens as drivePage does.
@@ -1245,7 +1245,7 @@ func (r *run) runHeapPage(pp *plan.PagePlan, scan func(fn func(row access.Row, s
 	heapScope := r.acct.Scope()
 	defer heapScope.Release()
 
-	bounded := newOrderedTopHeap[struct{}](r, pp.Order, maxHeap, isPrev, heapScope)
+	bounded := newPageHeap[struct{}](pp.Order, maxHeap, isPrev)
 
 	err := scan(func(row access.Row, size int) (bool, error) {
 		keys, err := r.heldPageOrderKey(pp, row.Values, env)
@@ -1275,13 +1275,14 @@ func (r *run) runHeapPage(pp *plan.PagePlan, scan func(fn func(row access.Row, s
 			}
 		}
 		heldSize := account.SortRowOverhead + account.RowMemorySize(size, row.Values) + orderKeysMemorySize(pp.Order, keys)
-		err = bounded.offerWithBudget(struct{}{}, row.Values, keys, heldSize, func(sz int, replace bool, evicted int) error {
+		err = bounded.offer(struct{}{}, row.Values, keys, heldSize, func(evicted opt.Val[int]) error {
+			oldSize, replace := evicted.Get()
 			if !replace {
-				return heapScope.Hold(sz)
+				return heapScope.Hold(heldSize)
 			}
-			heapScope.ReleaseBytes(evicted)
-			if err := heapScope.Hold(sz); err != nil {
-				_ = heapScope.Hold(evicted)
+			heapScope.ReleaseBytes(oldSize)
+			if err := heapScope.Hold(heldSize); err != nil {
+				_ = heapScope.Hold(oldSize)
 				return err
 			}
 			return nil

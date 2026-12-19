@@ -465,32 +465,22 @@ func (r *run) writeEvents(in eventInput, ret *eventReturning, env *bind.Env, sin
 	if in.source == nil {
 		input = valuesRowSource{rows: in.rows}
 	} else {
-		input = queryRowSource{node: in.source, buffer: false}
+		input = queryRowSource{node: in.source}
 	}
-	mode := rowErrorStrict
+	var mode rowErrorMode = rowErrorStrict{bufferQuery: false}
 	if in.skip {
-		mode = rowErrorSkipStream
+		mode = rowErrorSkipStream{}
 	}
-	var (
-		n         int
-		accepted  bool
-		retValues []types.Value
-	)
-	rowErrs, err := (rowPipeline{input: input, errors: mode}).run(r, env,
-		func(_ int, row []types.Value) error {
-			accepted = false
-			retValues = nil
+	n := 0
+	rowErrs, err := (rowPipeline{input: input, errors: mode}).runCommit(r, env,
+		func(_ int, row []types.Value) (opt.Val[[]types.Value], error) {
 			values, ok, err := sink(row)
-			if err != nil {
-				return err
+			if err != nil || !ok {
+				return opt.None[[]types.Value](), err
 			}
-			accepted, retValues = ok, values
-			return nil
+			return opt.Some(values), nil
 		},
-		func(at int) error {
-			if !accepted {
-				return nil
-			}
+		func(at int, retValues []types.Value) error {
 			n++
 			if ret != nil {
 				if err := ret.add(retValues, env); err != nil {
@@ -511,10 +501,7 @@ func (r *run) writeEvents(in eventInput, ret *eventReturning, env *bind.Env, sin
 		}
 		return Result{}, err
 	}
-	res := Result{Count: uint64(n)}
-	if in.skip {
-		res.RowErrors = rowErrs
-	}
+	res := Result{Count: uint64(n), RowErrors: rowErrs}
 	if returned != nil {
 		res.ReturnedRowIndices = returned.indices
 	}

@@ -4,7 +4,6 @@ import (
 	"errors"
 	"slices"
 
-	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/drain"
@@ -93,11 +92,10 @@ func (r *writeRun) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 		n++
 		return nil
 	}
-	var rowErrs []dberr.RowError
-	var err error
-	if p.OnRowErrorSkip {
-		rowErrs, err = insertRowPipeline(p).run(r.run, env, write, nil)
-	} else if _, err = insertRowPipeline(p).run(r.run, env, write, nil); err == nil {
+	rowErrs, err := insertRowPipeline(p).run(r.run, env, write)
+	if err == nil {
+		// Under ON ROW ERROR SKIP, ApplyRow checks each row immediately so
+		// checks remains empty and Finish is a no-op.
 		err = checks.Finish(r.tx, r.acct)
 	}
 	if err != nil {
@@ -129,19 +127,24 @@ func rowsOf(p *plan.Insert) string {
 }
 
 // insertRowPipeline builds the rowPipeline for an INSERT or UPSERT statement.
+// Under ON ROW ERROR SKIP, statements with no subqueries and no path
+// expressions stream each row in one pass; otherwise all input rows are
+// evaluated and buffered before any row is applied so evaluation never reads
+// rows written by the same statement. Buffered rows count toward working
+// memory.
 func insertRowPipeline(p *plan.Insert) rowPipeline {
 	var input rowInputSource
 	if p.Source == nil {
 		input = valuesRowSource{rows: p.Rows}
 	} else {
-		input = queryRowSource{node: p.Source, buffer: !p.StreamDirect}
+		input = queryRowSource{node: p.Source}
 	}
-	mode := rowErrorStrict
+	var mode rowErrorMode = rowErrorStrict{bufferQuery: p.Source != nil && !p.StreamDirect}
 	if p.OnRowErrorSkip {
 		if len(p.Subqueries) == 0 && len(p.Paths) == 0 {
-			mode = rowErrorSkipStream
+			mode = rowErrorSkipStream{}
 		} else {
-			mode = rowErrorSkipStaged
+			mode = rowErrorSkipStaged{}
 		}
 	}
 	return rowPipeline{input: input, errors: mode}

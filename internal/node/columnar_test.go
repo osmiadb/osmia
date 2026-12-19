@@ -241,7 +241,7 @@ func (c *colNode) readParts(sh *shardUnit) []cpartRow {
 					c.t.Fatal(err)
 				}
 				for i := range n {
-					out = append(out, cpartRow{rowID: b.RowIDs[i], v: b.Cols[0].Int64s[i], s: string(b.Cols[1].Strings.At(i))})
+					out = append(out, cpartRow{rowID: uint64(b.RowIDs[i]), v: b.Cols[0].Int64s[i], s: string(b.Cols[1].Strings.At(i))})
 				}
 			}
 		}

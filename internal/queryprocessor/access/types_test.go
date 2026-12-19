@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -452,7 +453,7 @@ func FuzzDecodeRowOfEveryType(f *testing.F) {
 	r := rand.New(rand.NewPCG(seed, 23))
 	for range 8 {
 		// Half of the seeds have the row ID prefix.
-		key, value, err := tbl.EncodeRowWithID(randomRow(r, tbl), r.Uint64N(2)*(r.Uint64()>>1+1))
+		key, value, err := tbl.EncodeRowWithID(randomRow(r, tbl), ids.RowID(r.Uint64N(2)*(r.Uint64()>>1+1)))
 		if err != nil {
 			f.Fatalf("EncodeRowWithID: %v", err)
 		}
@@ -463,7 +464,7 @@ func FuzzDecodeRowOfEveryType(f *testing.F) {
 		if err != nil {
 			return
 		}
-		gotKey, gotValue, err := tbl.EncodeRowWithID(row, uint64(rowID))
+		gotKey, gotValue, err := tbl.EncodeRowWithID(row, rowID)
 		if err != nil || !bytes.Equal(gotKey, key) || !bytes.Equal(gotValue, value) {
 			t.Errorf("the row of the key %x and the value %x encodes to %x, %x, %v", key, value, gotKey, gotValue, err)
 		}

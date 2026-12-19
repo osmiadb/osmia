@@ -50,19 +50,19 @@ func (w *writeCounter) RecordReadKey(catalog.ReadSource, []byte) error          
 func (w *writeCounter) RecordReadReverseBitmap(catalog.ReadSource, ids.ObjectID, ids.IndexID, keyspace.Tenant, *bitmap.RoaringBitmap) error {
 	return nil
 }
-func (w *writeCounter) RemainingReadRecord() int64                       { return account.ReadRecordMax }
-func (w *writeCounter) Columnar() (txn.Columnar, bool)                   { return nil, false }
+func (w *writeCounter) RemainingReadRecord() int64     { return account.ReadRecordMax }
+func (w *writeCounter) Columnar() (txn.Columnar, bool) { return nil, false }
 func (w *writeCounter) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
 	return false, nil
 }
-func (w *writeCounter) Put(_, _ []byte) error                            { w.puts++; return nil }
-func (w *writeCounter) Delete([]byte) error                              { w.deletes++; return nil }
-func (w *writeCounter) PutRow(_, _ []byte, _ txn.Rows) error             { w.puts++; return nil }
-func (w *writeCounter) DeleteRow(_ []byte, _ txn.Rows) error             { w.deletes++; return nil }
-func (w *writeCounter) DeleteRange([]byte, opt.Val[[]byte]) error        { return nil }
-func (w *writeCounter) SetBitmapBit([]byte, uint16) error                { return nil }
-func (w *writeCounter) ClearBitmapBit([]byte, uint16) error              { return nil }
-func (w *writeCounter) Wrote([]byte) bool                                { return false }
+func (w *writeCounter) Put(_, _ []byte) error                     { w.puts++; return nil }
+func (w *writeCounter) Delete([]byte) error                       { w.deletes++; return nil }
+func (w *writeCounter) PutRow(_, _ []byte, _ txn.Rows) error      { w.puts++; return nil }
+func (w *writeCounter) DeleteRow(_ []byte, _ txn.Rows) error      { w.deletes++; return nil }
+func (w *writeCounter) DeleteRange([]byte, opt.Val[[]byte]) error { return nil }
+func (w *writeCounter) SetBitmapBit([]byte, uint16) error         { return nil }
+func (w *writeCounter) ClearBitmapBit([]byte, uint16) error       { return nil }
+func (w *writeCounter) Wrote([]byte) bool                         { return false }
 
 func (w *writeCounter) Lookup(key []byte) ([]byte, bool, error)        { return w.Get(nil, key) }
 func (w *writeCounter) Require(_ txn.Precondition)                     {}

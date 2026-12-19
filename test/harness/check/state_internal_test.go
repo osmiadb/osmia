@@ -99,9 +99,9 @@ func linkedState(t *testing.T) (history.Model, *catalog.Table) {
 // is the first value.
 func putRow(t *testing.T, m history.Model, def *catalog.Table, values ...types.Value) {
 	t.Helper()
-	var rowID uint64
+	var rowID ids.RowID
 	if catalog.HasRowIDs(def) {
-		rowID = uint64(values[0].AsInt64())
+		rowID = ids.RowID(values[0].AsInt64())
 	}
 	key, value, err := access.Table{TableRef: catalog.TableRef{Def: def}}.EncodeRowWithID(values, rowID)
 	if err != nil {
@@ -116,12 +116,12 @@ func putRow(t *testing.T, m history.Model, def *catalog.Table, values ...types.V
 		m.Tables[string(k)] = ""
 	}
 	if catalog.HasRowIDs(def) {
-		be, err := access.Table{TableRef: catalog.TableRef{Def: def}}.BitmapRowEntries(values, ids.RowID(rowID))
+		be, err := access.Table{TableRef: catalog.TableRef{Def: def}}.BitmapRowEntries(values, rowID)
 		if err != nil {
 			t.Fatal(err)
 		}
 		m.Tables[string(be.RowIDMapKey)] = string(be.PKBytes)
-		off := tablekey.BitmapChunkOffset(ids.RowID(rowID))
+		off := tablekey.BitmapChunkOffset(rowID)
 		for _, fk := range be.ForwardKeys {
 			var existing []byte
 			if raw, ok := m.Tables[string(fk)]; ok {
@@ -144,7 +144,7 @@ func putRow(t *testing.T, m history.Model, def *catalog.Table, values ...types.V
 		if err != nil {
 			t.Fatal(err)
 		}
-		highest := rowID
+		highest := uint64(rowID)
 		if prevRaw, ok := m.Tables[string(ctrKey)]; ok {
 			prev, err := access.DecodeRowIDCounter([]byte(prevRaw))
 			if err != nil {

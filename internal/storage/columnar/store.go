@@ -825,7 +825,7 @@ func (r *rewriteSource) tenant() []byte {
 }
 
 // rowID returns the Row ID of the next row.
-func (r *rewriteSource) rowID() ids.RowID { return ids.RowID(r.sys[0].u64[r.i]) }
+func (r *rewriteSource) rowID() ids.RowID { return r.sys[0].rowIDs[r.i] }
 
 // compare compares the next rows of r and o.
 func (r *rewriteSource) compare(o *rewriteSource) int {

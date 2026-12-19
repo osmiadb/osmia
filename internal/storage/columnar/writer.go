@@ -129,7 +129,7 @@ func (w *writer) resetRowGroup() {
 }
 
 func resetBlock(b *block, c codec, scale uint8) {
-	*b = block{codec: c, scale: scale, bools: b.bools[:0], i64: b.i64[:0], u64: b.u64[:0], f64: b.f64[:0], dec: b.dec[:0], b16: b.b16[:0], strs: b.strs[:0], strData: b.strData[:0]}
+	*b = block{codec: c, scale: scale, bools: b.bools[:0], i64: b.i64[:0], u64: b.u64[:0], rowIDs: b.rowIDs[:0], f64: b.f64[:0], dec: b.dec[:0], b16: b.b16[:0], strs: b.strs[:0], strData: b.strData[:0]}
 }
 
 // appendStr adds the string v to b.
@@ -202,7 +202,7 @@ func (w *writer) addRow(r *colpart.Row, newTenant bool) error {
 	s := &w.spans[len(w.spans)-1]
 	s.RowCount++
 	s.MaxRowID = r.RowID
-	w.rowIDs.u64 = append(w.rowIDs.u64, uint64(r.RowID))
+	w.rowIDs.rowIDs = append(w.rowIDs.rowIDs, r.RowID)
 	appendStr(&w.pks, r.PK)
 	w.kv.u64 = append(w.kv.u64, uint64(r.KVBytes))
 	for i := range w.cols {

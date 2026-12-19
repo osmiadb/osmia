@@ -1686,7 +1686,7 @@ func (q *smQuery) files(v *statemachine.View, t *smTable) ([]smOut, error) {
 						return nil, err
 					}
 					for i := range n {
-						row := smOut{tenant: tn, rowID: b.RowIDs[i], pk: string(b.PKs.At(i))}
+						row := smOut{tenant: tn, rowID: uint64(b.RowIDs[i]), pk: string(b.PKs.At(i))}
 						for _, id := range colIDs {
 							vec := vecByID(&b, id)
 							row.vals = append(row.vals, vecValue(vec, i))

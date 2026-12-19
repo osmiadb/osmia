@@ -428,7 +428,7 @@ func readFiles(t *testing.T, v *statemachine.View) []projRow {
 				for i := range n {
 					row := uint32(start + i)
 					span := tenants[slices.IndexFunc(tenants, func(s colpart.TenantSpan) bool { return row >= s.StartRow && row < s.StartRow+s.RowCount })]
-					out = append(out, projRow{tenant: tenantByEnc(span.EncTenant), rowID: b.RowIDs[i], value: b.Cols[0].Int64s[i]})
+					out = append(out, projRow{tenant: tenantByEnc(span.EncTenant), rowID: uint64(b.RowIDs[i]), value: b.Cols[0].Int64s[i]})
 				}
 			}
 		}

@@ -739,7 +739,7 @@ func scan(proj colpart.TableProjection, cols []colpart.Column, skip func(pv colp
 						return nil, fmt.Errorf("Read gave %d rows, want %d", b.Len, n)
 					}
 					for i := range n {
-						row := cmRead{tenant: string(s.EncTenant), rowID: b.RowIDs[i], pk: string(b.PKs.At(i)), kv: b.KVBytes[i]}
+						row := cmRead{tenant: string(s.EncTenant), rowID: uint64(b.RowIDs[i]), pk: string(b.PKs.At(i)), kv: b.KVBytes[i]}
 						for _, id := range colIDs {
 							v := vecOf(&b, id)
 							if v == nil {

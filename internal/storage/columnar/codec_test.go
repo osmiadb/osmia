@@ -53,7 +53,7 @@ func TestPackedArraysGiveBackEachValue(t *testing.T) {
 func randomBlock(r *rand.Rand, c codec, rows, distinct int) *block {
 	b := &block{codec: c, rows: rows}
 	sys := c == codecRowID || c == codecPK || c == codecKVBytes
-	var prev uint64
+	var prev ids.RowID
 	for i := range rows {
 		null := !sys && r.IntN(8) == 0
 		if null {
@@ -70,11 +70,11 @@ func randomBlock(r *rand.Rand, c codec, rows, distinct int) *block {
 		case codecKVBytes:
 			b.u64 = append(b.u64, uint64(r.Uint32()>>uint(r.IntN(32))))
 		case codecRowID:
-			prev += 1 + uint64(r.IntN(5))
+			prev += 1 + ids.RowID(r.IntN(5))
 			if r.IntN(100) == 0 {
-				prev = 1 + uint64(r.IntN(10))
+				prev = 1 + ids.RowID(r.IntN(10))
 			}
-			b.u64 = append(b.u64, prev)
+			b.rowIDs = append(b.rowIDs, prev)
 		case codecFloat64:
 			b.f64 = append(b.f64, nonNull(float64(r.IntN(100000))/100, null))
 		case codecDecimal:
@@ -113,8 +113,12 @@ func sameBlock(a, b *block) bool {
 			if a.i64[i] != b.i64[i] {
 				return false
 			}
-		case codecUint64, codecKVBytes, codecRowID:
+		case codecUint64, codecKVBytes:
 			if a.u64[i] != b.u64[i] {
+				return false
+			}
+		case codecRowID:
+			if a.rowIDs[i] != b.rowIDs[i] {
 				return false
 			}
 		case codecFloat64:

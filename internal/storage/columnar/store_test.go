@@ -285,7 +285,7 @@ func readTable(t *testing.T, snap colpart.Snapshot, table uint64, idList []ids.C
 				}
 				spans := pv.Tenants(rg)
 				for i := range n {
-					row := readRow{Row: colpart.Row{RowID: ids.RowID(b.RowIDs[i]), PK: bytes.Clone(b.PKs.At(i)), KVBytes: b.KVBytes[i]}}
+					row := readRow{Row: colpart.Row{RowID: b.RowIDs[i], PK: bytes.Clone(b.PKs.At(i)), KVBytes: b.KVBytes[i]}}
 					for _, s := range spans {
 						if uint32(start+i) >= s.StartRow && uint32(start+i) < s.StartRow+s.RowCount {
 							row.EncTenant = s.EncTenant

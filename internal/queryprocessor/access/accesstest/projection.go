@@ -409,7 +409,7 @@ func (r *reader) Read(dst *colpart.ColBatch, start, n int, cols []ids.ColumnID, 
 	rows := r.rg.rows[start : start+n]
 	for _, row := range rows {
 		if sys&colpart.SysRowIDs != 0 {
-			dst.RowIDs = append(dst.RowIDs, uint64(row.rowID))
+			dst.RowIDs = append(dst.RowIDs, row.rowID)
 		}
 		if sys&colpart.SysPKs != 0 {
 			dst.PKs.Append(row.pk)

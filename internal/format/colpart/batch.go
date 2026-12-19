@@ -195,7 +195,7 @@ type ColBatch struct {
 	// Sel is the rows of the batch that the scan keeps.
 	Sel Selection
 	// RowIDs is the Row ID of each row.
-	RowIDs []uint64
+	RowIDs []ids.RowID
 	// PKs is the encoded primary key of each row: the bytes of the key of
 	// the row after its tenant part.
 	PKs Arena

@@ -535,7 +535,7 @@ func readTableParts(v *statemachine.View, def *catalog.Table) ([]filePart, error
 					if si < 0 {
 						return nil, fmt.Errorf("the row %d of the Row Group %d of the .cpart file %x is in no span of a tenant", at, rg, f.hash)
 					}
-					r := &fileRow{part: f.hash, enc: string(spans[si].EncTenant), rowID: b.RowIDs[i], pk: slices.Clone(b.PKs.At(i)), kvBytes: b.KVBytes[i], values: map[uint64]projValue{}}
+					r := &fileRow{part: f.hash, enc: string(spans[si].EncTenant), rowID: uint64(b.RowIDs[i]), pk: slices.Clone(b.PKs.At(i)), kvBytes: b.KVBytes[i], values: map[uint64]projValue{}}
 					for _, vec := range b.Cols {
 						if vec.Kind != colpart.KindInvalid {
 							r.values[uint64(vec.ID)] = vecValue(vec, i)

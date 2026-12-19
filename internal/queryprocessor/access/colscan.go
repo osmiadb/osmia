@@ -515,7 +515,7 @@ func (c *colScan) tenant(kt keyspace.Tenant, fn func(row Row, size int) (bool, e
 	err = c.parts(ct, func(b *colpart.ColBatch) (bool, error) {
 		b.Sel = b.Sel[:0]
 		for i := range b.Len {
-			if ct.clean(ids.RowID(b.RowIDs[i])) && !ct.dirty[string(b.PKs.At(i))] {
+			if ct.clean(b.RowIDs[i]) && !ct.dirty[string(b.PKs.At(i))] {
 				b.Sel = append(b.Sel, uint16(i))
 			}
 		}
@@ -896,7 +896,7 @@ func (cb *ColBatch) Row(i int) (Row, int, error) {
 		}
 		return cb.kv(key, i)
 	}
-	return Row{Values: values, key: key, rowID: ids.RowID(cb.RowIDs[i]), lacksLate: lacksLate}, size, nil
+	return Row{Values: values, key: key, rowID: cb.RowIDs[i], lacksLate: lacksLate}, size, nil
 }
 
 // kv returns the row i of the batch, whose key is key, from the KV Store.
@@ -913,7 +913,7 @@ func (cb *ColBatch) kv(key []byte, i int) (Row, int, error) {
 	if err != nil {
 		return Row{}, 0, err
 	}
-	if rowID != ids.RowID(cb.RowIDs[i]) {
+	if rowID != cb.RowIDs[i] {
 		return Row{}, 0, fmt.Errorf("a columnar scan of the table %d: the file holds the row %d of the key %x, which has the row ID %d", c.t.Def.ID, cb.RowIDs[i], key, rowID)
 	}
 	return Row{Values: values, key: key, rowID: rowID}, len(key) + len(value), nil
@@ -1221,8 +1221,8 @@ func (cur *colCursor) seek(r ids.RowID) (i int, ok bool, err error) {
 	}
 	b := &c.batch
 	for {
-		if cur.loaded && b.Len > 0 && ids.RowID(b.RowIDs[b.Len-1]) >= r {
-			i, ok := slices.BinarySearch(b.RowIDs[:b.Len], uint64(r))
+		if cur.loaded && b.Len > 0 && b.RowIDs[b.Len-1] >= r {
+			i, ok := slices.BinarySearch(b.RowIDs[:b.Len], r)
 			return i, ok, nil
 		}
 		if cur.reader != nil && cur.next < int(cur.sp.StartRow+cur.sp.RowCount) && cur.sp.MaxRowID >= r {

@@ -120,9 +120,9 @@ func TestReadSkipsTheSystemChunksItDoesNotFill(t *testing.T) {
 			t.Fatal(err)
 		}
 		infos := seal(t, s, 10, allColumns, rows)
-		var want []uint64
+		var want []ids.RowID
 		for _, r := range rows {
-			want = append(want, uint64(r.RowID))
+			want = append(want, r.RowID)
 		}
 		got := readSys(t, s, colpart.SysRowIDs)
 		if !slices.Equal(got.RowIDs, want) || got.PKs.Len() != 0 || len(got.KVBytes) != 0 {

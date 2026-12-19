@@ -935,11 +935,10 @@ func (sel *selector) readGroup(c *colScan, ct *colTenant, g colGroup, fileBM *bi
 		b := &c.batch
 		c.cb.bind(ct, b)
 		for i := range b.Len {
-			raw := b.RowIDs[i]
-			if !fileBM.Contains(raw) || sys&colpart.SysPKs != 0 && ct.dirty[string(b.PKs.At(i))] {
+			rid := b.RowIDs[i]
+			if !fileBM.Contains(uint64(rid)) || sys&colpart.SysPKs != 0 && ct.dirty[string(b.PKs.At(i))] {
 				continue
 			}
-			rid := ids.RowID(raw)
 			if v, ok := c.cb.Vec(sel.cols[0].spec.colPos); ok && sel.rawSkips(v, i) {
 				continue
 			}

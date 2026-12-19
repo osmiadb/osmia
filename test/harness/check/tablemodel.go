@@ -100,7 +100,7 @@ func (b *batchRun) setAutoIncrement(s *syntax.SetAutoIncrement, params []history
 		}
 		n = num
 	case *syntax.Literal:
-		num, perr := strconv.ParseUint(v.Text, 10, 64)
+		num, perr := strconv.ParseUint(v.Text.Raw(), 10, 64)
 		if v.Kind != syntax.LiteralInt || perr != nil {
 			return sqlmodel.NotRunForm("a SET AUTO_INCREMENT with a literal that is not digits")
 		}

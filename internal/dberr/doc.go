@@ -15,8 +15,8 @@
 //     message of an error as a Msg.
 //     NewMsg builds an error whose message is a Msg. WithinMsg puts a Msg in
 //     front of the message of an error.
-//   - FieldIdent, FieldInt, FieldUint, and FieldMsg build a field of the
-//     metadata from an Ident, an integer, or a Msg.
+//   - Field, FieldIdent, FieldInt, FieldUint, and FieldMsg build a field of
+//     the metadata from a ConstMsg, an Ident, an integer, or a Msg.
 //
 // The types alone do not stop a type outside the package from implementing
 // Named with a method that returns any string, nor the arguments of Sprintf

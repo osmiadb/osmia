@@ -7,9 +7,11 @@ type FieldValue struct{}
 
 func New(e int, message string, fields ...FieldValue) *Error { return nil }
 
+func NewMsg(e int, message Msg, fields ...FieldValue) *Error { return nil }
+
 func Internal(cause error) *Error { return nil }
 
-func Field(f int, v string) FieldValue { return FieldValue{} }
+func Field(f int, v ConstMsg) FieldValue { return FieldValue{} }
 
 func (e *Error) Error() string { return "" }
 
@@ -26,6 +28,8 @@ type ConstMsg string
 type Named interface{ IdentName() string }
 
 func IdentOf(n Named) Ident { return Ident{s: n.IdentName()} }
+
+func Const(text ConstMsg) Msg { return Msg{s: string(text)} }
 
 func Sprintf(format ConstMsg, args ...any) Msg { return Msg{} }
 

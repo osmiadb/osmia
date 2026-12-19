@@ -225,7 +225,7 @@ func newEvent(s catalog.StreamRef, e Event, id [16]byte, tenantOf func(out *loge
 		if err := checkOrderingKey(e.OrderingKey); err != nil {
 			return logentry.StreamEvent{}, err
 		}
-		out.HasOrderingKey, out.OrderingKey = true, e.OrderingKey
+		out.HasOrderingKey, out.OrderingKey = true, logentry.NewEventText(e.OrderingKey)
 	}
 	headers := slices.Clone(e.Headers)
 	slices.SortFunc(headers, func(a, b logentry.StreamHeader) int { return strings.Compare(a.Name, b.Name) })
@@ -240,7 +240,7 @@ func newEvent(s catalog.StreamRef, e Event, id [16]byte, tenantOf func(out *loge
 	if err := checkEventSize(s, len(payload)+headerBytes); err != nil {
 		return logentry.StreamEvent{}, err
 	}
-	out.Headers, out.Payload = headers, payload
+	out.Headers, out.Payload = headers, logentry.NewEventBytes(payload)
 	return out, nil
 }
 
@@ -315,9 +315,9 @@ func checkEventTenant(s catalog.StreamRef, values []types.Value) error {
 // transaction count: its ID, its sequence number and its two times, and the
 // bytes of its parts.
 func EventWriteSize(e logentry.StreamEvent) int {
-	n := 16 + 3*8 + len(e.Tenant) + len(e.OrderingKey) + len(e.Name) + len(e.Payload)
+	n := 16 + 3*8 + len(e.Tenant) + e.OrderingKey.Len() + e.Name.Len() + e.Payload.Len()
 	for _, h := range e.Headers {
-		n += len(h.Name) + len(h.Value)
+		n += len(h.Name) + h.Value.Len()
 	}
 	return n
 }
@@ -385,10 +385,10 @@ func checkHeaders(headers []logentry.StreamHeader) (int, error) {
 			return 0, dberr.New(reasons.InvalidValue, fmt.Sprintf("the event has a header whose name has %d bytes, more than the limit of %d bytes", len(h.Name), headerNameMaxBytes))
 		case !valid:
 			return 0, dberr.New(reasons.InvalidValue, "the event has a header whose name has a character that a name of a header does not take; a name has the lower case letters, the digits, _, and -")
-		case !utf8.ValidString(h.Value):
+		case !utf8.ValidString(h.Value.Raw()):
 			return 0, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the value of the header %s is not valid UTF-8", dberr.IdentOf(hn)))
 		}
-		n += len(h.Name) + len(h.Value)
+		n += len(h.Name) + h.Value.Len()
 	}
 	if n > headersMaxBytes {
 		return 0, dberr.New(reasons.InvalidValue, fmt.Sprintf("the headers of the event have %d bytes, more than the limit of %d bytes", n, headersMaxBytes))
@@ -606,12 +606,12 @@ func EventValues(e logentry.StreamEvent, cols []catalog.Column, extra ...types.V
 	values[catalog.SeqColumn] = types.Uint64Value(e.Seq)
 	values[catalog.EmittedAtColumn] = types.TimestampValue(emitted)
 	values[catalog.VisibleAtColumn] = types.TimestampValue(visible)
-	values[catalog.OrderingKeyColumn] = optionalString(e.HasOrderingKey, e.OrderingKey)
-	values[catalog.NameColumn] = optionalString(e.HasName, e.Name)
+	values[catalog.OrderingKeyColumn] = optionalString(e.HasOrderingKey, e.OrderingKey.Raw())
+	values[catalog.NameColumn] = optionalString(e.HasName, e.Name.Raw())
 	values[catalog.HeadersColumn] = headers
 	values[catalog.CausedByColumn] = causedBy
 	copy(values[catalog.EventSystemColumnCount:], extra)
-	if err := DecodeEventColumnsInto(cols, nil, e.Payload, values[base:]); err != nil {
+	if err := DecodeEventColumnsInto(cols, nil, e.Payload.Bytes(), values[base:]); err != nil {
 		return nil, fmt.Errorf("the event %d: %w", e.Seq, err)
 	}
 	return values, nil
@@ -680,7 +680,7 @@ func headersValue(headers []logentry.StreamHeader) (types.Value, error) {
 	keys := make([]types.Value, len(headers))
 	values := make([]types.Value, len(headers))
 	for i, h := range headers {
-		keys[i], values[i] = types.StringValue(h.Name), types.StringValue(h.Value)
+		keys[i], values[i] = types.StringValue(h.Name), types.StringValue(h.Value.Raw())
 	}
 	v, err := types.MapValue(keys, values)
 	if err != nil {

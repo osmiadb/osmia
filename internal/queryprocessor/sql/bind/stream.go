@@ -776,7 +776,7 @@ func (b binder) emitQuery(s *syntax.Emit, t writeRow, targets []int, parts []syn
 		want = append(want, partTargets[i])
 	}
 	if len(items) == 0 {
-		items = []*syntax.SelectItem{{At: s.At, Expr: &syntax.Literal{At: s.At, Kind: syntax.LiteralInt, Text: "1"}}}
+		items = []*syntax.SelectItem{{At: s.At, Expr: &syntax.Literal{At: s.At, Kind: syntax.LiteralInt, Text: syntax.NewLiteralText("1")}}}
 		want = []types.Type{types.Of(types.Int64)}
 	}
 	q := &syntax.Query{At: s.At, Selects: []*syntax.Select{{At: s.At, Items: items, From: s.From, Where: s.Where}}, OrderBy: s.OrderBy, OrderSwitch: s.OrderSwitch}

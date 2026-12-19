@@ -216,7 +216,7 @@ func TestConsumerAndModelViewAdapters(t *testing.T) {
 		t.Fatal(err)
 	}
 	infVal := consumerkey.EncodeConsumerInflight(consumerkey.ConsumerInflight{Event: ackEv, State: consumerkey.StateDelivering, DeliverCount: 1, Token: 9, DueAt: ids.EpochMicros(1000)})
-	receipt, err := streamkey.EncodeReceipt(streamkey.Receipt{Kind: streamkey.ReceiptDelivery, ObjectID: cid, EventID: ackID, Token: 9, Tenant: keyspace.NoTenant()})
+	receipt, err := streamkey.EncodeReceipt(streamkey.Receipt{Kind: streamkey.ReceiptDelivery, ObjectID: cid, EventID: ackID, Token: streamkey.NewReceiptToken(9), Tenant: keyspace.NoTenant()})
 	if err != nil {
 		t.Fatal(err)
 	}

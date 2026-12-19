@@ -93,6 +93,25 @@ const (
 	LiteralNull
 )
 
+// LiteralText holds the unvalidated text of a SQL literal or typed literal.
+// It has no String or LogValue method so literal data cannot be formatted
+// directly into an error or log line.
+type LiteralText struct {
+	s string
+}
+
+// NewLiteralText wraps s as a LiteralText.
+func NewLiteralText(s string) LiteralText { return LiteralText{s: s} }
+
+// Raw returns the literal text.
+func (t LiteralText) Raw() string { return t.s }
+
+// Len returns the number of bytes in t.
+func (t LiteralText) Len() int { return len(t.s) }
+
+// IsEmpty reports whether t holds the empty text.
+func (t LiteralText) IsEmpty() bool { return t.s == "" }
+
 // Literal is a constant that the statement writes.
 type Literal struct {
 	At   int
@@ -101,7 +120,7 @@ type Literal struct {
 	// a string, the hexadecimal digits of bytes, "TRUE" or "FALSE" for a
 	// boolean, and empty for NULL. The parser checks neither the range of a
 	// number nor the digits of bytes.
-	Text string
+	Text LiteralText
 }
 
 // TypedLiteral is a string literal after the name of a type, such as
@@ -109,7 +128,7 @@ type Literal struct {
 type TypedLiteral struct {
 	At   int
 	Type TypeKind
-	Text string
+	Text LiteralText
 }
 
 // Param is one occurrence of a parameter, written '$<name>'.

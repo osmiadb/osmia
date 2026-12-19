@@ -56,7 +56,7 @@ func StartTime(e syntax.Expr) (timeval.Timestamp, error) {
 	if !ok || lit.Type != syntax.TypeTimestamp {
 		return timeval.Timestamp{}, dberr.New(reasons.InvalidRequest, "START AT TIMESTAMP takes a string literal of a time, such as TIMESTAMP '2026-04-01T00:00:00Z'")
 	}
-	ts, err := timeval.ParseTimestamp(lit.Text)
+	ts, err := timeval.ParseTimestamp(lit.Text.Raw())
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok {
 			return timeval.Timestamp{}, e.Within("START AT TIMESTAMP")

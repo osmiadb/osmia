@@ -342,7 +342,7 @@ func (p *parser) postfix() Step {
 		if t.kind == tArrowText {
 			op = OpJSONText
 		}
-		return Step{At: t.pos, Op: op, Y: &Literal{At: k.pos, Kind: LiteralString, Text: k.text}}
+		return Step{At: t.pos, Op: op, Y: &Literal{At: k.pos, Kind: LiteralString, Text: NewLiteralText(k.text)}}
 	case tEOF, tIdent, tQuotedIdent, tKeyword, tInt, tDecimal, tFloat, tString, tBytes, tParam,
 		tComma, tSemicolon, tLParen, tRParen, tRBracket, tPlus, tMinus, tStar, tSlash, tPercent,
 		tEq, tNe, tLt, tLe, tGt, tGe, tConcat, tFatArrow:
@@ -422,7 +422,7 @@ func (p *parser) primary() Expr {
 	switch t.kind {
 	case tInt, tDecimal, tFloat, tString, tBytes:
 		p.advance()
-		return &Literal{At: t.pos, Kind: literalKinds[t.kind], Text: t.text}
+		return &Literal{At: t.pos, Kind: literalKinds[t.kind], Text: NewLiteralText(t.text)}
 	case tParam:
 		p.advance()
 		return p.param(t)
@@ -451,7 +451,7 @@ func (p *parser) primary() Expr {
 		switch t.text {
 		case "TRUE", "FALSE":
 			p.advance()
-			return &Literal{At: t.pos, Kind: LiteralBool, Text: t.text}
+			return &Literal{At: t.pos, Kind: LiteralBool, Text: NewLiteralText(t.text)}
 		case "NULL":
 			p.advance()
 			return &Literal{At: t.pos, Kind: LiteralNull}
@@ -473,7 +473,7 @@ func (p *parser) primary() Expr {
 			p.markFold(t.pos)
 			p.advance()
 			p.advance()
-			return &TypedLiteral{At: t.pos, Type: k, Text: next.text}
+			return &TypedLiteral{At: t.pos, Type: k, Text: NewLiteralText(next.text)}
 		}
 		if next.kind == tLParen {
 			if isWord(t, "OPTIONAL") {

@@ -47,14 +47,14 @@ func TestTheModelReadsAStructFieldInATermOfTheKey(t *testing.T) {
 // string in the place of a TIMESTAMP: the instant that its offset gives. A
 // string without an offset is a form that the load does not send.
 func TestAStringInThePlaceOfATimestampNeedsItsOffset(t *testing.T) {
-	v, _, ok, err := sqlmodel.Eval(nil, nil, &syntax.Literal{Kind: syntax.LiteralString, Text: "2026-01-15T09:00:00+09:00"}, types.Of(types.Timestamp))
+	v, _, ok, err := sqlmodel.Eval(nil, nil, &syntax.Literal{Kind: syntax.LiteralString, Text: syntax.NewLiteralText("2026-01-15T09:00:00+09:00")}, types.Of(types.Timestamp))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if want := "2026-01-15T00:00:00Z"; !ok || v.Timestamp == nil || *v.Timestamp != want {
 		t.Errorf("the string in a place of TIMESTAMP gives %v, want %s", v, want)
 	}
-	if _, _, _, err := sqlmodel.Eval(nil, nil, &syntax.Literal{Kind: syntax.LiteralString, Text: "2026-01-15T09:00:00"}, types.Of(types.Timestamp)); err == nil {
+	if _, _, _, err := sqlmodel.Eval(nil, nil, &syntax.Literal{Kind: syntax.LiteralString, Text: syntax.NewLiteralText("2026-01-15T09:00:00")}, types.Of(types.Timestamp)); err == nil {
 		t.Error("the model gives a value for a string without an offset in a place of TIMESTAMP")
 	}
 }

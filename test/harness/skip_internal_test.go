@@ -122,7 +122,7 @@ func TestSQLSkipStatementsAreATableAnEventAndADeadLetter(t *testing.T) {
 		if !ok {
 			t.Fatalf("the INSERT writes w = %v, want a literal", row[1])
 		}
-		if m, ok := workload.WriterMarker(lit.Text); !ok || m != sqlSkipCLIMarkers+1 {
+		if m, ok := workload.WriterMarker(lit.Text.Raw()); !ok || m != sqlSkipCLIMarkers+1 {
 			t.Errorf("the INSERT writes w = %q, want the writer of the marker %d", lit.Text, sqlSkipCLIMarkers+1)
 		}
 	}

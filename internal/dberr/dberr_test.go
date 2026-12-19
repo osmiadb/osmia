@@ -46,7 +46,10 @@ func TestNewMsgHasTheTextOfTheMsg(t *testing.T) {
 }
 
 func TestFieldMsgAndWithinMsg(t *testing.T) {
-	inner := NewMsg(reasons.InvalidValue, Sprintf("bad value"), FieldMsg(reasons.MetadataPath, Sprintf("a.%s", Ident{s: "b"})))
+	inner := NewMsg(reasons.InvalidValue, Sprintf("bad value"),
+		FieldMsg(reasons.MetadataPath, Sprintf("a.%s", Ident{s: "b"})),
+		Field(reasons.MetadataLimit, "row"))
+	inner.cause = errors.New("inner cause")
 	got, ok := inner.Value(reasons.MetadataPath)
 	if !ok || got != "a.b" {
 		t.Fatalf("FieldMsg value = (%q, %t), want (\"a.b\", true)", got, ok)
@@ -55,8 +58,11 @@ func TestFieldMsgAndWithinMsg(t *testing.T) {
 	if wrapped.Error() != "step 2: bad value" {
 		t.Errorf("WithinMsg message = %q, want \"step 2: bad value\"", wrapped.Error())
 	}
-	if got, ok := wrapped.Value(reasons.MetadataPath); !ok || got != "a.b" {
-		t.Errorf("WithinMsg dropped metadata path = (%q, %t)", got, ok)
+	if wrapped.Reason() != reasons.InvalidValue || !errors.Is(wrapped, inner.cause) {
+		t.Errorf("WithinMsg dropped reason %v or cause %v", wrapped.Reason(), wrapped.Unwrap())
+	}
+	if got := metadata(t, wrapped.Wire("t")); len(got) != 2 || got["path"] != "a.b" || got["limit"] != "row" {
+		t.Errorf("WithinMsg metadata = %v, want path=a.b and limit=row", got)
 	}
 	if inner.Error() != "bad value" {
 		t.Errorf("WithinMsg mutated receiver message to %q", inner.Error())
@@ -151,7 +157,7 @@ func TestWireCutsALongMessageToTheLimit(t *testing.T) {
 func TestWireCutsTheMetadataOnlyWhenItAloneExceedsTheLimit(t *testing.T) {
 	long := strings.Repeat("a", MaxBytes)
 	ce := New(reasons.ObjectNotFound, "the object does not exist",
-		Field(reasons.MetadataObjectType, "TABLE"), Field(reasons.MetadataObjectName, long)).Wire("t")
+		Field(reasons.MetadataObjectType, "TABLE"), Field(reasons.MetadataObjectName, ConstMsg(long))).Wire("t")
 	if got := size(t, ce); got > MaxBytes {
 		t.Errorf("the error has %d bytes, want at most %d", got, MaxBytes)
 	}
@@ -200,14 +206,16 @@ func TestWithAddsFieldsToACopy(t *testing.T) {
 
 func TestWithinPrefixesTheMessageAndKeepsTheRest(t *testing.T) {
 	cause := errors.New("cause")
-	e := New(reasons.SizeLimitExceeded, "a value is too large", Field(reasons.MetadataLimit, "computed_value"))
+	e := New(reasons.SizeLimitExceeded, "a value is too large",
+		Field(reasons.MetadataLimit, "computed_value"),
+		Field(reasons.MetadataColumn, "c"))
 	e.cause = cause
 	w := e.Within("the condition of c")
 	if w.Error() != "the condition of c: a value is too large" || w.Reason() != reasons.SizeLimitExceeded || !errors.Is(w, cause) {
 		t.Errorf("Within = %q with the reason %v, want the prefixed message, the reason of e, and its cause", w.Error(), w.Reason())
 	}
-	if got := metadata(t, w.Wire("t")); len(got) != 1 || got["limit"] != "computed_value" {
-		t.Errorf("Within has the metadata %v, want limit=computed_value", got)
+	if got := metadata(t, w.Wire("t")); len(got) != 2 || got["limit"] != "computed_value" || got["column"] != "c" {
+		t.Errorf("Within has the metadata %v, want limit=computed_value and column=c", got)
 	}
 	if e.Error() != "a value is too large" {
 		t.Errorf("e has the message %q after Within, want its own", e.Error())
@@ -217,13 +225,13 @@ func TestWithinPrefixesTheMessageAndKeepsTheRest(t *testing.T) {
 func TestWireTurnsAValueOutsideTheListOfAFieldIntoInternal(t *testing.T) {
 	for _, v := range []string{"table", "TABLES", ""} {
 		ce := New(reasons.ObjectNotFound, "the table app.users does not exist",
-			Field(reasons.MetadataObjectType, v), Field(reasons.MetadataObjectName, "app.users")).Wire("t")
+			Field(reasons.MetadataObjectType, ConstMsg(v)), Field(reasons.MetadataObjectName, "app.users")).Wire("t")
 		if ce.Code() != connect.CodeInternal || strings.Contains(ce.Message(), "app.users") {
 			t.Errorf("Wire with objectType %q = %v, want INTERNAL without the message", v, ce)
 		}
 	}
 	for _, v := range reasons.MetadataObjectType.Values() {
-		ce := New(reasons.ObjectNotFound, "m", Field(reasons.MetadataObjectType, v)).Wire("t")
+		ce := New(reasons.ObjectNotFound, "m", Field(reasons.MetadataObjectType, ConstMsg(v))).Wire("t")
 		if ce.Code() != connect.CodeNotFound {
 			t.Errorf("Wire with objectType %q = %v, want NOT_FOUND", v, ce)
 		}
@@ -255,12 +263,12 @@ func TestAsRowErrorDropsTheStepAndTheRow(t *testing.T) {
 // values of the field, as Wire does: such a value can be a data value.
 func TestAsRowErrorRefusesAValueOutsideTheListOfAField(t *testing.T) {
 	for _, v := range []string{"ROW", "a value of the data", ""} {
-		if _, err := AsRowError(New(reasons.SizeLimitExceeded, "the row is too large", Field(reasons.MetadataLimit, v)), 0); err == nil {
+		if _, err := AsRowError(New(reasons.SizeLimitExceeded, "the row is too large", Field(reasons.MetadataLimit, ConstMsg(v))), 0); err == nil {
 			t.Errorf("AsRowError with limit %q succeeded, want an error", v)
 		}
 	}
 	for _, v := range reasons.MetadataLimit.Values() {
-		if _, err := AsRowError(New(reasons.SizeLimitExceeded, "the row is too large", Field(reasons.MetadataLimit, v)), 0); err != nil {
+		if _, err := AsRowError(New(reasons.SizeLimitExceeded, "the row is too large", Field(reasons.MetadataLimit, ConstMsg(v))), 0); err != nil {
 			t.Errorf("AsRowError with limit %q: %v", v, err)
 		}
 	}
@@ -310,7 +318,7 @@ func TestAsRowErrorCutsTheMessageAtACharacter(t *testing.T) {
 // alone exceed MaxBytes.
 func TestAsRowErrorCutsTheMetadataWhenItAloneExceedsTheLimit(t *testing.T) {
 	re, err := AsRowError(New(reasons.NotNullViolation, "the column is NULL",
-		Field(reasons.MetadataObjectName, strings.Repeat("ü", MaxBytes)), Field(reasons.MetadataColumn, "c")), 0)
+		Field(reasons.MetadataObjectName, ConstMsg(strings.Repeat("ü", MaxBytes))), Field(reasons.MetadataColumn, "c")), 0)
 	if err != nil {
 		t.Fatal(err)
 	}

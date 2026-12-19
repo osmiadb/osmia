@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync/atomic"
 	"time"
 
@@ -108,8 +107,8 @@ func (s *testService) GetClock(_ context.Context, _ *osmiav1.GetClockRequest) (*
 
 // notInMemory is the error of a request of the virtual clock to a server
 // that did not start with --in-memory. what is the verb of the request.
-func notInMemory(what string) error {
-	return dberr.New(reasons.InvalidState, fmt.Sprintf("the virtual clock cannot %s, because the server did not start with --in-memory", what))
+func notInMemory(what dberr.ConstMsg) error {
+	return dberr.NewMsg(reasons.InvalidState, dberr.Sprintf("the virtual clock cannot %s, because the server did not start with --in-memory", dberr.Const(what)))
 }
 
 // transition runs the changes of the state that the time made up to now,

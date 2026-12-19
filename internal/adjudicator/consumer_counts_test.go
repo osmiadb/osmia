@@ -150,7 +150,7 @@ func TestTheEmittedCountIsTheEventsThatEntriesEmit(t *testing.T) {
 		t.Fatalf("after an entry that emits 3 events the count is %d, want 3", got)
 	}
 	op := commitrequest.ConsumerInsertDLQ{
-		Stream: 1, Consumer: c.ID, Event: logentry.StreamEvent{EventID: [16]byte{0x09, 15: 1}, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a", Payload: []byte("x")},
+		Stream: 1, Consumer: c.ID, Event: logentry.StreamEvent{EventID: [16]byte{0x09, 15: 1}, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a", Payload: logentry.NewEventBytes([]byte("x"))},
 		Reason: consumerkey.DeadLetterMaxDeliver,
 	}
 	e.mustCommit(t, op)

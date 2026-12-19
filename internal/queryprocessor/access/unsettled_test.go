@@ -115,7 +115,7 @@ func putUnsettled(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant, tn int, ba
 	tid, has := kt.ID()
 	for _, e := range es {
 		id := unsettledEventID(tn, e.seq)
-		data, err := logentry.EncodeStreamEvent(logentry.StreamEvent{EventID: id, Seq: 99, EmittedAt: 1, VisibleAt: 1, HasTenant: has, TenantTypeID: typestest.TenantTypeID, Tenant: tid, Payload: testPayload(t, kt, 10)})
+		data, err := logentry.EncodeStreamEvent(logentry.StreamEvent{EventID: id, Seq: 99, EmittedAt: 1, VisibleAt: 1, HasTenant: has, TenantTypeID: typestest.TenantTypeID, Tenant: tid, Payload: logentry.NewEventBytes(testPayload(t, kt, 10))})
 		if err != nil {
 			t.Fatal(err)
 		}

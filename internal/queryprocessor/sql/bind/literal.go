@@ -171,9 +171,9 @@ func literal(l *syntax.Literal, negative bool, want expect) (*Expr, error) {
 				t = w
 			}
 		}
-		return constantOf(types.BoolValue(l.Text == "TRUE"), t), nil
+		return constantOf(types.BoolValue(l.Text.Raw() == "TRUE"), t), nil
 	case syntax.LiteralString:
-		return textLiteral(l.At, l.Text, types.String, want)
+		return textLiteral(l.At, l.Text.Raw(), types.String, want)
 	case syntax.LiteralBytes:
 		t := types.Of(types.Bytes)
 		if w := want.t.NonNull(); w.Kind() == types.Nominal {
@@ -181,7 +181,7 @@ func literal(l *syntax.Literal, negative bool, want expect) (*Expr, error) {
 				t = w
 			}
 		}
-		b, err := hex.DecodeString(l.Text)
+		b, err := hex.DecodeString(l.Text.Raw())
 		if err != nil {
 			return failing(t, badBytes(l))
 		}
@@ -199,8 +199,9 @@ const hexDigits = "0123456789abcdefABCDEF"
 // digits hex.DecodeString refuses: a character that is not a hexadecimal
 // digit, or an odd number of digits.
 func badBytes(l *syntax.Literal) error {
-	for i := range len(l.Text) {
-		if !strings.ContainsRune(hexDigits, rune(l.Text[i])) {
+	raw := l.Text.Raw()
+	for i := range len(raw) {
+		if !strings.ContainsRune(hexDigits, rune(raw[i])) {
 			return dberr.New(reasons.InvalidValue, fmt.Sprintf("the bytes literal at the offset %d has a character at the position %d of its digits that is not a hexadecimal digit", l.At, i))
 		}
 	}
@@ -314,7 +315,7 @@ func rowValueError(err error) bool {
 // place expects want. negative is true when l follows a unary '-'. It fails
 // as literal says.
 func numberLiteral(l *syntax.Literal, negative bool, want expect) (*Expr, error) {
-	text := l.Text
+	text := l.Text.Raw()
 	if negative {
 		text = "-" + text
 	}
@@ -665,13 +666,13 @@ func literalType(w types.Type, kind types.Kind, want expect, fits func(types.Typ
 // checked returns v, the value of the literal what at the offset at, of the
 // type typ. When check is true, it checks v against typ first. It also enforces
 // the computed-value size limit on the constructed composite value.
-func checked(v types.Value, typ types.Type, check bool, what string, at int) (types.Value, error) {
+func checked(v types.Value, typ types.Type, check bool, what dberr.ConstMsg, at int) (types.Value, error) {
 	if check {
 		if err := typ.Check(v); err != nil {
 			return types.Value{}, inLiteral(err, what, at)
 		}
 	}
-	if err := checkComputed(account.ValueMemorySize(v), dberr.Sprintf("%s", what), at); err != nil {
+	if err := checkComputed(account.ValueMemorySize(v), dberr.Const(what), at); err != nil {
 		return types.Value{}, err
 	}
 	return v, nil
@@ -680,12 +681,12 @@ func checked(v types.Value, typ types.Type, check bool, what string, at int) (ty
 // inLiteral returns err, an error of the value of the literal what at the
 // offset at, with the literal in front of its message. It keeps the reason
 // and the metadata of err.
-func inLiteral(err error, what string, at int) error {
+func inLiteral(err error, what dberr.ConstMsg, at int) error {
 	var e *dberr.Error
 	if !errors.As(err, &e) {
 		return fmt.Errorf("the %s at the offset %d: %w", what, at, err)
 	}
-	return e.Within(fmt.Sprintf("the %s at the offset %d", what, at))
+	return e.WithinMsg(dberr.Sprintf("the %s at the offset %d", dberr.Const(what), at))
 }
 
 // compileRanked compiles es in rank order (ownType, zoneOnly, takesAll,

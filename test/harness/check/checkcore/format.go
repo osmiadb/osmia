@@ -71,9 +71,9 @@ func IsCronTick(tick opt.Val[logentry.TickTrigger]) bool {
 // which the bytes of its columns hold, or a description of bytes that are
 // not such columns in place of each.
 func EventText(e logentry.StreamEvent) (typ, payload string) {
-	typ, payload, err := workload.EventColumns(e.Payload)
+	typ, payload, err := workload.EventColumns(e.Payload.Bytes())
 	if err != nil {
-		bad := fmt.Sprintf("<columns of %d bytes that do not decode: %v>", len(e.Payload), err)
+		bad := fmt.Sprintf("<columns of %d bytes that do not decode: %v>", e.Payload.Len(), err)
 		return bad, bad
 	}
 	return typ, payload
@@ -92,9 +92,9 @@ func PayloadTag(p []byte) string {
 // count: the bytes of its columns, and of the name and the value of each of
 // its headers, and at least 64 bytes.
 func EventSize(e logentry.StreamEvent) uint64 {
-	n := uint64(len(e.Payload))
+	n := uint64(e.Payload.Len())
 	for _, h := range e.Headers {
-		n += uint64(len(h.Name) + len(h.Value))
+		n += uint64(len(h.Name) + h.Value.Len())
 	}
 	return max(n, 64)
 }

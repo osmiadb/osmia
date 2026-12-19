@@ -86,18 +86,18 @@ func ParseUint64(s string) (uint64, error) {
 // text form of the type typeName. It returns the sign and the absolute
 // value. It fails with rangeErr when the absolute value does not fit in 64
 // bits.
-func parseInteger(s, typeName string, rangeErr *Error) (neg bool, abs uint64, err error) {
+func parseInteger(s string, typeName dberr.ConstMsg, rangeErr *Error) (neg bool, abs uint64, err error) {
 	i := 0
 	if i < len(s) && (s[i] == '+' || s[i] == '-') {
 		neg = s[i] == '-'
 		i++
 	}
 	if i == len(s) {
-		return false, 0, invalid(dberr.Sprintf("the text has no digit, and the text form of %s has at least one digit", typeName))
+		return false, 0, invalid(dberr.Sprintf("the text has no digit, and the text form of %s has at least one digit", dberr.Const(typeName)))
 	}
 	for j := i; j < len(s); j++ {
 		if !isDigit(s[j]) {
-			return false, 0, invalid(dberr.Sprintf("the text has a byte at the position %d that the text form of %s does not have; it has digits and an optional sign at the start", j, typeName))
+			return false, 0, invalid(dberr.Sprintf("the text has a byte at the position %d that the text form of %s does not have; it has digits and an optional sign at the start", j, dberr.Const(typeName)))
 		}
 	}
 	// The text is digits, so ParseUint fails only for a value of more than

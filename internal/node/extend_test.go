@@ -255,7 +255,7 @@ func TestAWorkerWithNoTenantGetsTheEventsOfEveryTenant(t *testing.T) {
 			sh := shardOf(n, tn)
 			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
 				Stream: q.ID, Limits: adjudicatorLimits(q.Limits()),
-				Event: logentry.StreamEvent{EventID: [16]byte{0x0a, 15: byte(i)}, HasTenant: true, TenantTypeID: testTenantType, Tenant: tn, Payload: eventPayload(t, q.Schema, tn, nil)},
+				Event: logentry.StreamEvent{EventID: [16]byte{0x0a, 15: byte(i)}, HasTenant: true, TenantTypeID: testTenantType, Tenant: tn, Payload: logentry.NewEventBytes(eventPayload(t, q.Schema, tn, nil))},
 			}}})
 		}
 		other, err := tenant.Parse(testTenantType+1, first, "the tenant of the test")
@@ -297,13 +297,13 @@ func TestTheLeasesOfAQueue(t *testing.T) {
 			id := [16]byte{0x09, 14: byte(sch.Kind), 15: b}
 			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
 				Stream: q.ID, Limits: adjudicatorLimits(q.Limits()),
-				Event:    logentry.StreamEvent{EventID: id, HasTenant: true, TenantTypeID: testTenantType, Tenant: tn, HasName: name != "", Name: name, Payload: eventPayload(t, q.Schema, tn, []byte{b})},
+				Event:    logentry.StreamEvent{EventID: id, HasTenant: true, TenantTypeID: testTenantType, Tenant: tn, HasName: name != "", Name: logentry.NewEventText(name), Payload: logentry.NewEventBytes(eventPayload(t, q.Schema, tn, []byte{b}))},
 				Schedule: sch,
 			}}})
 			if sch.Kind == commitrequest.ScheduleNone {
 				return ""
 			}
-			r, err := streamkey.EncodeReceipt(streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: q.ID, EventID: id, Token: sch.Token, Tenant: keyspace.ForTenant(testTenantType, tn)})
+			r, err := streamkey.EncodeReceipt(streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: q.ID, EventID: id, Token: streamkey.NewReceiptToken(sch.Token), Tenant: keyspace.ForTenant(testTenantType, tn)})
 			if err != nil {
 				t.Fatal(err)
 			}

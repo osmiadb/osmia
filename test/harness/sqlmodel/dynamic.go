@@ -166,7 +166,7 @@ func resolveSwitch(q *syntax.Query, params []Value) error {
 	v, ok := ParamOf(params, sw.Param)
 	switch {
 	case !ok && sw.Default != nil:
-		label = sw.Default.Text
+		label = sw.Default.Text.Raw()
 	case !ok:
 		return refused(reasons.InvalidRequest, "the request leaves out the parameter $%s of ORDER BY SWITCH, which has no DEFAULT", sw.Param.Name)
 	case v.String == nil:
@@ -175,7 +175,7 @@ func resolveSwitch(q *syntax.Query, params []Value) error {
 		label = *v.String
 	}
 	for _, br := range sw.Branches {
-		if br.Label.Text == label {
+		if br.Label.Text.Raw() == label {
 			q.OrderBy, q.OrderSwitch = br.OrderBy, nil
 			return nil
 		}

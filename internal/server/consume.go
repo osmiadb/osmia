@@ -213,7 +213,7 @@ func deliveredMessage(d delivery.Delivered) *osmiav1.DeliveredMessage {
 	if len(d.Headers) > 0 {
 		m.Headers = make(map[string]string, len(d.Headers))
 		for _, h := range d.Headers {
-			m.Headers[h.Name] = h.Value
+			m.Headers[h.Name] = h.Value.Raw()
 		}
 	}
 	return m

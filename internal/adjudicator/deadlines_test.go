@@ -53,7 +53,7 @@ func TestADelayedSettlementWakesTheConsumerOnlyAtTheShardCap(t *testing.T) {
 					t.Fatal(err)
 				}
 				ans := e.mustCommit(t, commitrequest.ConsumerSettle{
-					Stream: c.Stream, Consumer: c.ID, Tenant: ds[0].Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+					Stream: c.Stream, Consumer: c.ID, Tenant: ds[0].Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token.Raw(),
 					Action: action, Delay: opt.Some[ids.DurationMicros](ids.DurationMicros(delay.Microseconds())), LatestMicros: latestMicros,
 				})
 				if want := e.clk.Now().Add(delay).UnixMicro(); !ans.NextDue.IsSome() || ans.NextDue != opt.Some(ids.EpochMicros(want)) {
@@ -246,7 +246,7 @@ func TestTheOperationsOfAConsumerBetweenTheEntriesOfItsDropAbort(t *testing.T) {
 		"DELETE FROM dead_letters()": commitrequest.ConsumerDeleteDLQ{Stream: drop.Stream, Consumer: drop.ID, Tenant: d.Tenant,
 			Items: []commitrequest.DeadLetter{{EventID: d.EventID}}},
 		"INSERT INTO dead_letters()": commitrequest.ConsumerInsertDLQ{Stream: drop.Stream, Consumer: drop.ID, Reason: consumerkey.DeadLetterMaxDeliver,
-			Event: logentry.StreamEvent{EventID: [16]byte{0x09, 15: 1}, HasTenant: d.Tenant.HasTenant(), TenantTypeID: uint64(d.Tenant.TypeID()), Tenant: tenantID(d.Tenant), Payload: []byte("x")}},
+			Event: logentry.StreamEvent{EventID: [16]byte{0x09, 15: 1}, HasTenant: d.Tenant.HasTenant(), TenantTypeID: uint64(d.Tenant.TypeID()), Tenant: tenantID(d.Tenant), Payload: logentry.NewEventBytes([]byte("x"))}},
 	}
 	checked, inner := map[string]bool{}, false
 	e.a.afterRetry = func(ctx context.Context) {

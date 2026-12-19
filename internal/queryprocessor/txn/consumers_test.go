@@ -23,11 +23,11 @@ import (
 // parts is another receipt.
 func TestATransactionNamesEachReceiptOnce(t *testing.T) {
 	tx := New(newSnapshot(7), &counter{}, request(t))
-	delivery := streamkey.Receipt{Kind: streamkey.ReceiptDelivery, ObjectID: 9, EventID: [16]byte{1}, SeekEpoch: 2, Token: 5, Tenant: keyspace.ForTenant(typestest.TenantTypeID, "acme")}
+	delivery := streamkey.Receipt{Kind: streamkey.ReceiptDelivery, ObjectID: 9, EventID: [16]byte{1}, SeekEpoch: 2, Token: streamkey.NewReceiptToken(5), Tenant: keyspace.ForTenant(typestest.TenantTypeID, "acme")}
 	scheduled := delivery
 	scheduled.Kind, scheduled.SeekEpoch = streamkey.ReceiptScheduled, 0
 	token, epoch := delivery, delivery
-	token.Token++
+	token.Token = streamkey.NewReceiptToken(token.Token.Raw() + 1)
 	epoch.SeekEpoch++
 	for _, r := range []streamkey.Receipt{delivery, scheduled, token, epoch} {
 		if err := tx.NameReceipt(r); err != nil {
@@ -47,7 +47,7 @@ func TestATransactionNamesEachReceiptOnce(t *testing.T) {
 func TestTheSettlementsOfATransaction(t *testing.T) {
 	tx := New(newSnapshot(7), &counter{}, request(t))
 	ack := commitrequest.ConsumerSettle{Stream: 3, Consumer: 9, Tenant: keyspace.ForTenant(ids.TenantTypeID(typestest.TenantTypeID), "acme"), EventID: [16]byte{1}, SeekEpoch: 2, Token: 5, Action: commitrequest.SettleAck}
-	cancel := streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: 3, EventID: [16]byte{1}, Token: 5, Tenant: keyspace.ForTenant(typestest.TenantTypeID, "acme")}
+	cancel := streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: 3, EventID: [16]byte{1}, Token: streamkey.NewReceiptToken(5), Tenant: keyspace.ForTenant(typestest.TenantTypeID, "acme")}
 	if _, err := tx.Emit(3, catalog.KindStream, "public.s", qualifiedIdent("public.s"), logentry.StreamEvent{}, commitrequest.Schedule{}, 10); err != nil {
 		t.Fatal(err)
 	}

@@ -86,7 +86,7 @@ func newUnsettledPageTxn(t *testing.T, c eventsCatalog, kt keyspace.Tenant, n ui
 			t.Fatal(err)
 		}
 		eventID := [16]byte{14: byte(seq >> 8), 15: byte(seq)}
-		data, err := logentry.EncodeStreamEvent(logentry.StreamEvent{EventID: eventID, Seq: seq, EmittedAt: 1, VisibleAt: 1, HasTenant: hasTenant, TenantTypeID: uint64(kt.TypeID()), Tenant: tid, Payload: payload})
+		data, err := logentry.EncodeStreamEvent(logentry.StreamEvent{EventID: eventID, Seq: seq, EmittedAt: 1, VisibleAt: 1, HasTenant: hasTenant, TenantTypeID: uint64(kt.TypeID()), Tenant: tid, Payload: logentry.NewEventBytes(payload)})
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -134,8 +134,8 @@ func (b binder) fillArg(e syntax.Expr, kind types.Kind, sc *scope, what dberr.Ms
 // '1 days', and TIME ZONE is the time zone of the call.
 func (b binder) fillDateTrunc(f *syntax.Fill, key *syntax.Call, step *syntax.Literal, sc *scope, out *Fill) error {
 	// The check of the key read its unit, a string literal.
-	out.Unit, _ = timeval.ParseTruncUnit(key.Args[0].(*syntax.Literal).Text)
-	u, ok := stepUnit(step.Text)
+	out.Unit, _ = timeval.ParseTruncUnit(key.Args[0].(*syntax.Literal).Text.Raw())
+	u, ok := stepUnit(step.Text.Raw())
 	if !ok {
 		return dberr.New(reasons.InvalidValue, fmt.Sprintf("STEP of FILL at the offset %d is not one unit of date_trunc, such as '1 day' or '1 days'", step.At))
 	}
@@ -174,7 +174,7 @@ func (b binder) fillTimeBucket(f *syntax.Fill, key *syntax.Call, step *syntax.Li
 	if f.TimeZone != nil {
 		return fillError(f.TimeZone.Pos(), dberr.Sprintf("FILL of a key of time_bucket takes no TIME ZONE"))
 	}
-	iv, err := timeval.ParseInterval(step.Text)
+	iv, err := timeval.ParseInterval(step.Text.Raw())
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok {
 			return e.Within(fmt.Sprintf("STEP of FILL at the offset %d", step.At))

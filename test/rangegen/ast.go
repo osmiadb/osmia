@@ -237,20 +237,20 @@ func valueToSyntax(v Value) syntax.Expr {
 		Int64: func() syntax.Expr {
 			text := strconv.FormatInt(v.Int, 10)
 			if neg, ok := strings.CutPrefix(text, "-"); ok {
-				return &syntax.Unary{Op: syntax.OpNeg, X: &syntax.Literal{Kind: syntax.LiteralInt, Text: neg}}
+				return &syntax.Unary{Op: syntax.OpNeg, X: &syntax.Literal{Kind: syntax.LiteralInt, Text: syntax.NewLiteralText(neg)}}
 			}
-			return &syntax.Literal{Kind: syntax.LiteralInt, Text: text}
+			return &syntax.Literal{Kind: syntax.LiteralInt, Text: syntax.NewLiteralText(text)}
 		},
 		Uint64: none,
 		Decimal: func() syntax.Expr {
 			text := v.Text()
 			if neg, ok := strings.CutPrefix(text, "-"); ok {
-				return &syntax.Unary{Op: syntax.OpNeg, X: &syntax.Literal{Kind: syntax.LiteralDecimal, Text: neg}}
+				return &syntax.Unary{Op: syntax.OpNeg, X: &syntax.Literal{Kind: syntax.LiteralDecimal, Text: syntax.NewLiteralText(neg)}}
 			}
-			return &syntax.Literal{Kind: syntax.LiteralDecimal, Text: text}
+			return &syntax.Literal{Kind: syntax.LiteralDecimal, Text: syntax.NewLiteralText(text)}
 		},
 		Float64:   none,
-		String:    func() syntax.Expr { return &syntax.Literal{Kind: syntax.LiteralString, Text: v.Str} },
+		String:    func() syntax.Expr { return &syntax.Literal{Kind: syntax.LiteralString, Text: syntax.NewLiteralText(v.Str)} },
 		Bytes:     none,
 		Uuid:      none,
 		Timestamp: none,
@@ -260,7 +260,7 @@ func valueToSyntax(v Value) syntax.Expr {
 		Array: func() syntax.Expr {
 			elems := make([]syntax.Expr, len(v.Elems))
 			for i, s := range v.Elems {
-				elems[i] = &syntax.Literal{Kind: syntax.LiteralString, Text: s}
+				elems[i] = &syntax.Literal{Kind: syntax.LiteralString, Text: syntax.NewLiteralText(s)}
 			}
 			return &syntax.ArrayLit{Elems: elems}
 		},
@@ -309,7 +309,7 @@ func (e *Expr) toSyntax(t, outer *TableDef, inQuery map[*syntax.In]*Expr) syntax
 	switch e.Kind {
 	case ExprAnd:
 		if len(e.Children) == 0 {
-			return &syntax.Literal{Kind: syntax.LiteralBool, Text: "true"}
+			return &syntax.Literal{Kind: syntax.LiteralBool, Text: syntax.NewLiteralText("true")}
 		}
 		terms := make([]syntax.Expr, len(e.Children))
 		for i, ch := range e.Children {
@@ -318,7 +318,7 @@ func (e *Expr) toSyntax(t, outer *TableDef, inQuery map[*syntax.In]*Expr) syntax
 		return &syntax.Chain{Op: syntax.OpAnd, Terms: terms}
 	case ExprOr:
 		if len(e.Children) == 0 {
-			return &syntax.Literal{Kind: syntax.LiteralBool, Text: "false"}
+			return &syntax.Literal{Kind: syntax.LiteralBool, Text: syntax.NewLiteralText("false")}
 		}
 		terms := make([]syntax.Expr, len(e.Children))
 		for i, ch := range e.Children {
@@ -337,7 +337,7 @@ func (e *Expr) toSyntax(t, outer *TableDef, inQuery map[*syntax.In]*Expr) syntax
 			if e.Kind == ExprNotIn {
 				text = "true"
 			}
-			return &syntax.Literal{Kind: syntax.LiteralBool, Text: text}
+			return &syntax.Literal{Kind: syntax.LiteralBool, Text: syntax.NewLiteralText(text)}
 		}
 		list := make([]syntax.Expr, len(e.Ops))
 		for i, o := range e.Ops {
@@ -379,7 +379,7 @@ func (e *Expr) toSyntax(t, outer *TableDef, inQuery map[*syntax.In]*Expr) syntax
 		if len(e.Ops) == 0 {
 			return &syntax.Case{
 				Whens: []*syntax.When{{Cond: &syntax.IsNull{X: colRef()}, Then: &syntax.Literal{Kind: syntax.LiteralNull}}},
-				Else:  &syntax.Literal{Kind: syntax.LiteralBool, Text: "false"},
+				Else:  &syntax.Literal{Kind: syntax.LiteralBool, Text: syntax.NewLiteralText("false")},
 			}
 		}
 		elems := make([]syntax.Expr, len(e.Ops))
@@ -389,7 +389,7 @@ func (e *Expr) toSyntax(t, outer *TableDef, inQuery map[*syntax.In]*Expr) syntax
 		return &syntax.Call{Name: ident("has"), Args: []syntax.Expr{&syntax.ArrayLit{Elems: elems}, colRef()}}
 	case ExprOptional:
 		if e.Omitted {
-			return &syntax.Literal{Kind: syntax.LiteralBool, Text: "true"}
+			return &syntax.Literal{Kind: syntax.LiteralBool, Text: syntax.NewLiteralText("true")}
 		}
 		return e.Children[0].toSyntax(t, outer, inQuery)
 	}
@@ -400,7 +400,7 @@ func (e *Expr) compile(t, outer *TableDef) *compiledPred {
 	var syn syntax.Expr
 	var inQuery map[*syntax.In]*Expr
 	if e == nil {
-		syn = &syntax.Literal{Kind: syntax.LiteralBool, Text: "true"}
+		syn = &syntax.Literal{Kind: syntax.LiteralBool, Text: syntax.NewLiteralText("true")}
 	} else {
 		inQuery = map[*syntax.In]*Expr{}
 		syn = e.toSyntax(t, outer, inQuery)

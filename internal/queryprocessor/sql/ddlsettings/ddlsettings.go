@@ -186,34 +186,35 @@ func (st *Setting) value(e syntax.Expr) (Value, error) {
 	if lit.Kind != want || negative && st.Kind != Integer {
 		return Value{}, st.mismatch(e)
 	}
+	raw := lit.Text.Raw()
 	switch st.Kind {
 	case Integer:
-		return st.integer(lit.Text, negative)
+		return st.integer(raw, negative)
 	case Interval:
-		return st.interval(lit.Text)
+		return st.interval(raw)
 	case Size:
-		return st.size(lit.Text)
+		return st.size(raw)
 	case Timestamp:
-		if slices.Contains(st.Choices, lit.Text) {
-			return Value{Enum: lit.Text}, nil
+		if slices.Contains(st.Choices, raw) {
+			return Value{Enum: raw}, nil
 		}
-		ts, err := timeval.ParseTimestamp(lit.Text)
+		ts, err := timeval.ParseTimestamp(raw)
 		if err != nil {
 			return Value{}, st.within(err)
 		}
 		return Value{Timestamp: ts}, nil
 	case Enum:
 		for _, c := range st.Choices {
-			if lit.Text == c {
+			if raw == c {
 				return Value{Enum: c}, nil
 			}
 		}
 		return Value{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the setting %s takes one of %s", settingMsg(st.Name), st.choices()))
 	case Text:
-		if err := st.Text(lit.Text); err != nil {
+		if err := st.Text(raw); err != nil {
 			return Value{}, st.within(err)
 		}
-		return Value{Text: lit.Text}, nil
+		return Value{Text: raw}, nil
 	}
 	panic(fmt.Sprintf("ddlsettings: the setting %s has no kind", st.Name))
 }

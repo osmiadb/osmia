@@ -119,11 +119,11 @@ func FuzzDecodeStreamEvent(f *testing.F) {
 		TenantTypeID:   testTenantType,
 		Tenant:         "tenant-a",
 		HasOrderingKey: true,
-		OrderingKey:    "order-1",
+		OrderingKey:    logentry.NewEventText("order-1"),
 		HasName:        true,
-		Name:           "ev-name",
-		Headers:        []logentry.StreamHeader{{Name: "a", Value: "1"}, {Name: "b", Value: "2"}},
-		Payload:        []byte("payload"),
+		Name:           logentry.NewEventText("ev-name"),
+		Headers:        []logentry.StreamHeader{{Name: "a", Value: logentry.NewEventText("1")}, {Name: "b", Value: logentry.NewEventText("2")}},
+		Payload:        logentry.NewEventBytes([]byte("payload")),
 	})
 	addValid(logentry.StreamEvent{EventID: [16]byte{0xff}})
 	addValid(logentry.StreamEvent{EventID: [16]byte{0xfe}, Seq: 3, HasTick: true, ScheduledAt: -1, Trigger: logentry.TickManual})

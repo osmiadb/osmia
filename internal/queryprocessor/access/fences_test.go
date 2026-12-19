@@ -90,7 +90,7 @@ func everyTenantStream(t *testing.T, kts ...keyspace.Tenant) (*streamMemTxn, cat
 	tx := &streamMemTxn{pageMemTxn: newPageMemTxn(), events: map[uint64][]byte{}}
 	for i, kt := range kts {
 		pos := uint64(i + 1)
-		e := logentry.StreamEvent{Seq: 1, EmittedAt: 100, VisibleAt: 100, Payload: testPayload(t, kt, 20)}
+		e := logentry.StreamEvent{Seq: 1, EmittedAt: 100, VisibleAt: 100, Payload: logentry.NewEventBytes(testPayload(t, kt, 20))}
 		data, err := logentry.EncodeStreamEvent(e)
 		if err != nil {
 			t.Fatal(err)

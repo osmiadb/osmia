@@ -169,7 +169,7 @@ func checkStored(t *testing.T, n *Node, to asyncTarget, dst string, eventIDs [][
 			continue
 		}
 		got = append(got, ev.EventID)
-		if ev.VisibleAt <= ev.EmittedAt || !ev.HasOrderingKey || ev.OrderingKey != "o" || len(ev.Headers) != 1 {
+		if ev.VisibleAt <= ev.EmittedAt || !ev.HasOrderingKey || ev.OrderingKey.Raw() != "o" || len(ev.Headers) != 1 {
 			t.Errorf("the event %x of %s has the times %d and %d, the ordering key %q, and the headers %v, want a later visible_at, \"o\", and one header", ev.EventID, to.name, ev.EmittedAt, ev.VisibleAt, ev.OrderingKey, ev.Headers)
 		}
 	}

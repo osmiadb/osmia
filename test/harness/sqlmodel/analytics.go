@@ -100,13 +100,13 @@ func fillStep(f *syntax.Fill, name string, args []syntax.Expr) (unit string, wid
 		if f.TimeZone != nil {
 			return "", 0, FailRequest, nil
 		}
-		iv, err := timeval.ParseInterval(step.Text)
+		iv, err := timeval.ParseInterval(step.Text.Raw())
 		if err != nil || iv.Micros() <= 0 {
 			return "", 0, FailInvalid, nil
 		}
 		return "", iv.Micros(), 0, nil
 	}
-	n, u, found := strings.Cut(step.Text, " ")
+	n, u, found := strings.Cut(step.Text.Raw(), " ")
 	u = strings.TrimSuffix(u, "s")
 	if !found || n != "1" || !slices.Contains(truncUnits, u) {
 		return "", 0, FailInvalid, nil
@@ -667,7 +667,7 @@ func quantileLiteral(e syntax.Expr) (float64, Failures, error) {
 	if !ok || !isNumber(lit.Kind) {
 		return 0, 0, NotRunForm("approx_percentile with a p that is not a numeric literal")
 	}
-	p, err := strconv.ParseFloat(lit.Text, 64)
+	p, err := strconv.ParseFloat(lit.Text.Raw(), 64)
 	if err != nil {
 		return 0, 0, err
 	}

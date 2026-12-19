@@ -165,7 +165,7 @@ func (h *dlqTestHarness) insertEntryBytes(op int, n byte, payload []byte, more [
 	h.t.Helper()
 	e := logentry.StreamEvent{
 		EventID: dlqTestEventID(n), Seq: uint64(n), EmittedAt: h.now, VisibleAt: h.now, HasTenant: true, TenantTypeID: sqlmodel.TenantType, Tenant: "a",
-		Payload: payload,
+		Payload: logentry.NewEventBytes(payload),
 	}
 	data, err := logentry.EncodeStreamEvent(e)
 	if err != nil {
@@ -238,7 +238,7 @@ func TestTheChecksOfTheConsumersReportAnInsertIntoTheDLQThatMakesTheEventVisible
 		h := newDLQTestHarness(t, dlqTestOp(t, 0, 1))
 		var more []logentry.Mutation
 		if visible {
-			e := logentry.StreamEvent{EventID: dlqTestEventID(1), Seq: 1, EmittedAt: h.now, VisibleAt: h.now, HasTenant: true, TenantTypeID: sqlmodel.TenantType, Tenant: "a", Payload: dlqTestEventBytes("t", "e1.0;")}
+			e := logentry.StreamEvent{EventID: dlqTestEventID(1), Seq: 1, EmittedAt: h.now, VisibleAt: h.now, HasTenant: true, TenantTypeID: sqlmodel.TenantType, Tenant: "a", Payload: logentry.NewEventBytes(dlqTestEventBytes("t", "e1.0;"))}
 			more = append(more, visiblePut(t, streamEventOf{1, e}, 0))
 		}
 		h.insertEntry(0, 1, more, h.dlq("a", 1, 100, consumerkey.DeadLetterTerm))
@@ -316,7 +316,7 @@ func TestTheChecksOfTheConsumersTakeAnInsertIntoTheDLQThatPassesItsMaxSize(t *te
 			{SQL: "EMIT INTO ev_test (type, payload) VALUES ($p1, $p2)", Params: []history.Value{history.StringValue("t"), history.BytesValue([]byte("e1.0;"))}},
 		}}}, Outcome: history.OK}
 		h := newDLQTestHarness(t, dlqTestOp(t, 0, 2), emitOp)
-		r, err := streamkey.EncodeReceipt(streamkey.Receipt{Kind: streamkey.ReceiptDelivery, ObjectID: dlqTestConsumer, EventID: dlqTestEventID(1), Token: 11, Tenant: dlqTestTenant("a")})
+		r, err := streamkey.EncodeReceipt(streamkey.Receipt{Kind: streamkey.ReceiptDelivery, ObjectID: dlqTestConsumer, EventID: dlqTestEventID(1), Token: streamkey.NewReceiptToken(11), Tenant: dlqTestTenant("a")})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -334,7 +334,7 @@ func TestTheChecksOfTheConsumersTakeAnInsertIntoTheDLQThatPassesItsMaxSize(t *te
 		if err != nil {
 			t.Fatal(err)
 		}
-		e1 := logentry.StreamEvent{EventID: dlqTestEventID(1), Seq: 1, EmittedAt: h.now, VisibleAt: h.now, HasTenant: true, TenantTypeID: sqlmodel.TenantType, Tenant: "a", Payload: dlqTestEventBytes("t", "e1.0;")}
+		e1 := logentry.StreamEvent{EventID: dlqTestEventID(1), Seq: 1, EmittedAt: h.now, VisibleAt: h.now, HasTenant: true, TenantTypeID: sqlmodel.TenantType, Tenant: "a", Payload: logentry.NewEventBytes(dlqTestEventBytes("t", "e1.0;"))}
 		e1Data, err := logentry.EncodeStreamEvent(e1)
 		if err != nil {
 			t.Fatal(err)

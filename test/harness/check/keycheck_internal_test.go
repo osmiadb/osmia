@@ -516,11 +516,11 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			e1, err := logentry.EncodeStreamEvent(logentry.StreamEvent{EventID: ev1ID, Seq: 1, EmittedAt: base.UnixMicro(), VisibleAt: base.UnixMicro(), HasTenant: true, TenantTypeID: sqlmodel.TenantType, Tenant: "t1", Payload: loadEventBytes("e", "m2p")})
+			e1, err := logentry.EncodeStreamEvent(logentry.StreamEvent{EventID: ev1ID, Seq: 1, EmittedAt: base.UnixMicro(), VisibleAt: base.UnixMicro(), HasTenant: true, TenantTypeID: sqlmodel.TenantType, Tenant: "t1", Payload: logentry.NewEventBytes(loadEventBytes("e", "m2p"))})
 			if err != nil {
 				t.Fatal(err)
 			}
-			e2, err := logentry.EncodeStreamEvent(logentry.StreamEvent{EventID: ev2ID, Seq: 2, EmittedAt: base.Add(2 * time.Millisecond).UnixMicro(), VisibleAt: base.Add(2 * time.Millisecond).UnixMicro(), HasTenant: true, TenantTypeID: sqlmodel.TenantType, Tenant: "t1", Payload: loadEventBytes("e", "m2p")})
+			e2, err := logentry.EncodeStreamEvent(logentry.StreamEvent{EventID: ev2ID, Seq: 2, EmittedAt: base.Add(2 * time.Millisecond).UnixMicro(), VisibleAt: base.Add(2 * time.Millisecond).UnixMicro(), HasTenant: true, TenantTypeID: sqlmodel.TenantType, Tenant: "t1", Payload: logentry.NewEventBytes(loadEventBytes("e", "m2p"))})
 			if err != nil {
 				t.Fatal(err)
 			}

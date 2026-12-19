@@ -22,7 +22,7 @@ func FuzzReceipt(f *testing.F) {
 	f.Add(byte(2), uint64(math.MaxUint64), []byte{}, uint64(math.MaxUint64), uint64(0), false, "", "AQ")
 	f.Add(byte(3), uint64(0), []byte{0xff}, uint64(1), uint64(1), true, "", "not a receipt")
 	f.Fuzz(func(t *testing.T, kind byte, object uint64, rawID []byte, epoch, token uint64, hasTenant bool, tid string, other string) {
-		r := streamkey.Receipt{Kind: streamkey.ReceiptKind(kind), ObjectID: ids.ObjectID(object), SeekEpoch: epoch, Token: token}
+		r := streamkey.Receipt{Kind: streamkey.ReceiptKind(kind), ObjectID: ids.ObjectID(object), SeekEpoch: epoch, Token: streamkey.NewReceiptToken(token)}
 		copy(r.EventID[:], rawID)
 		if hasTenant {
 			r.Tenant = keyspace.ForTenant(testTenantType, tid)
@@ -74,7 +74,7 @@ func FuzzReceipt(f *testing.F) {
 // receiptBytes returns the bytes of a receipt with a tenant.
 func receiptBytes(t *testing.T) []byte {
 	t.Helper()
-	s, err := streamkey.EncodeReceipt(streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: 9, EventID: [16]byte{1, 2, 3}, Token: 77, Tenant: keyspace.ForTenant(testTenantType, "tenant-a")})
+	s, err := streamkey.EncodeReceipt(streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: 9, EventID: [16]byte{1, 2, 3}, Token: streamkey.NewReceiptToken(77), Tenant: keyspace.ForTenant(testTenantType, "tenant-a")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +158,7 @@ func TestABrokenReceiptDoesNotDecode(t *testing.T) {
 // keeps its fields, and the string is base64url with no padding.
 func TestAReceiptKeepsItsFields(t *testing.T) {
 	for _, r := range []streamkey.Receipt{
-		{Kind: streamkey.ReceiptScheduled, ObjectID: 1, EventID: [16]byte{0xff}, Token: math.MaxUint64},
+		{Kind: streamkey.ReceiptScheduled, ObjectID: 1, EventID: [16]byte{0xff}, Token: streamkey.NewReceiptToken(math.MaxUint64)},
 		{Kind: streamkey.ReceiptDelivery, ObjectID: math.MaxUint64, SeekEpoch: 3, Tenant: keyspace.ForTenant(testTenantType, "t")},
 		{Kind: streamkey.ReceiptScheduled, Tenant: keyspace.ForTenant(testTenantType, strings.Repeat("x", 128))},
 		{Kind: streamkey.ReceiptDelivery, Tenant: keyspace.ForTenant(keyspace.MaxTenantTypeID-1, "t")},

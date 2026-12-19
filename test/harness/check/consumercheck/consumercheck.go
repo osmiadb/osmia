@@ -477,7 +477,7 @@ func dlqSelectionOf(where, limit syntax.Expr) dlqSel {
 		if !isCol || !isLit || len(col.Parts) != 1 || lit.Kind != syntax.LiteralString {
 			return dlqSel{}
 		}
-		sel.field, sel.value = col.Parts[0].Name, lit.Text
+		sel.field, sel.value = col.Parts[0].Name, lit.Text.Raw()
 		if sel.field != "type" && sel.field != "_dead_letter_reason" {
 			return dlqSel{}
 		}
@@ -487,7 +487,7 @@ func dlqSelectionOf(where, limit syntax.Expr) dlqSel {
 		if !ok || lit.Kind != syntax.LiteralInt {
 			return dlqSel{}
 		}
-		n, err := strconv.ParseUint(lit.Text, 10, 64)
+		n, err := strconv.ParseUint(lit.Text.Raw(), 10, 64)
 		if err != nil || n == 0 {
 			return dlqSel{}
 		}
@@ -1006,7 +1006,7 @@ func deliveryOf(receipt string) (deliveryKey, bool) {
 	if err != nil || r.Kind != streamkey.ReceiptDelivery {
 		return deliveryKey{}, false
 	}
-	return deliveryKey{ev: cevent{consumer: r.ObjectID, id: r.EventID}, token: r.Token}, true
+	return deliveryKey{ev: cevent{consumer: r.ObjectID, id: r.EventID}, token: r.Token.Raw()}, true
 }
 
 // settleActionOf returns the action of a settlement statement.
@@ -1818,7 +1818,7 @@ func (cc *Checker) addSeeks(env Env, lsn logentry.LSN, s *cshard, stmts entryDLQ
 				k.to = syntax.SeekEarliest
 				break
 			}
-			n, err := strconv.ParseUint(lit.Text, 10, 64)
+			n, err := strconv.ParseUint(lit.Text.Raw(), 10, 64)
 			if err != nil {
 				k.to = syntax.SeekEarliest
 				break
@@ -2815,7 +2815,7 @@ func (cc *Checker) checkDeliveries(env Env) {
 			}
 		}
 		ev := cevent{consumer: id, id: r.EventID}
-		start := cc.deliveries[deliveryKey{ev: ev, token: r.Token}]
+		start := cc.deliveries[deliveryKey{ev: ev, token: r.Token.Raw()}]
 		tag := eventTagOf(env.Streams, r.EventID)
 		switch {
 		case start == nil:

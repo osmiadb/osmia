@@ -190,7 +190,7 @@ func (f *formatter) expr(e Expr) {
 	case *TypedLiteral:
 		f.b.WriteString(typeKindName(e.Type))
 		f.b.WriteByte(' ')
-		f.quote(e.Text, '\'')
+		f.quote(e.Text.Raw(), '\'')
 	case *Param:
 		f.b.WriteByte('$')
 		f.b.WriteString(e.Name)
@@ -316,12 +316,12 @@ func (f *formatter) not(not bool) {
 func (f *formatter) literal(e *Literal) {
 	switch e.Kind {
 	case LiteralInt, LiteralDecimal, LiteralFloat, LiteralBool:
-		f.b.WriteString(e.Text)
+		f.b.WriteString(e.Text.Raw())
 	case LiteralString:
-		f.quote(e.Text, '\'')
+		f.quote(e.Text.Raw(), '\'')
 	case LiteralBytes:
 		f.b.WriteByte('X')
-		f.quote(e.Text, '\'')
+		f.quote(e.Text.Raw(), '\'')
 	case LiteralNull:
 		f.b.WriteString("NULL")
 	default:

@@ -104,7 +104,7 @@ func eventOrderingKey(ev logentry.StreamEvent) opt.Val[string] {
 	if !ev.HasOrderingKey {
 		return opt.None[string]()
 	}
-	return opt.Some(ev.OrderingKey)
+	return opt.Some(ev.OrderingKey.Raw())
 }
 
 // eventTenant returns the tenant of the event ev.

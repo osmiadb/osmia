@@ -307,7 +307,7 @@ func (b binder) compileForm(e syntax.Expr, sc *scope, want expect) (*Expr, error
 	case *syntax.Literal:
 		return b.rowLiteral(literal(e, false, want))
 	case *syntax.TypedLiteral:
-		return b.rowLiteral(textLiteral(e.At, e.Text, typedLiterals[e.Type], want))
+		return b.rowLiteral(textLiteral(e.At, e.Text.Raw(), typedLiterals[e.Type], want))
 	case *syntax.ArrayLit:
 		return b.compileArray(e, sc, want)
 	case *syntax.StructLit:
@@ -801,13 +801,13 @@ func (b binder) compileLogic(e *syntax.Chain, sc *scope) (*Expr, error) {
 
 // condition checks the expression e of the clause clause, WHERE or ON, in
 // the scope sc. Its type is BOOL.
-func (b binder) condition(e syntax.Expr, sc *scope, clause string) (*Expr, error) {
+func (b binder) condition(e syntax.Expr, sc *scope, clause dberr.ConstMsg) (*Expr, error) {
 	x, err := b.compileAs(e, sc, expect{t: types.Of(types.Bool)})
 	if err != nil {
 		return nil, err
 	}
 	if !isNull(x.typ) && x.typ.Kind() != types.Bool {
-		return nil, mismatch(e.Pos(), dberr.Sprintf("%s takes a condition of the type BOOL, and the expression has the type %s", dberr.Sprintf("%s", clause), dberr.IdentOf(x.typ)))
+		return nil, mismatch(e.Pos(), dberr.Sprintf("%s takes a condition of the type BOOL, and the expression has the type %s", dberr.Const(clause), dberr.IdentOf(x.typ)))
 	}
 	return x, nil
 }

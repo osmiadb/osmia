@@ -160,12 +160,12 @@ func (n Number) Uint64() (uint64, error) {
 // when n is not an integer, or its absolute value does not fit in 64 bits:
 // typeName names the type of the result, and rangeErr is the failure for
 // a value out of its range.
-func (n Number) integer(typeName string, rangeErr *Error) (uint64, error) {
+func (n Number) integer(typeName dberr.ConstMsg, rangeErr *Error) (uint64, error) {
 	if n.digits == "" {
 		return 0, nil
 	}
 	if n.exp < 0 {
-		return 0, outOfRange(dberr.Sprintf("the value has digits after the point, and %s holds only integers", typeName))
+		return 0, outOfRange(dberr.Sprintf("the value has digits after the point, and %s holds only integers", dberr.Const(typeName)))
 	}
 	// 2^64 has 20 digits.
 	if n.integerDigits() > 20 {

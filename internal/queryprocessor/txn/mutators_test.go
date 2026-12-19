@@ -66,7 +66,7 @@ func TestEveryTxMutatorReturnsTxTooLargeImmediately(t *testing.T) {
 		t.Fatal(err)
 	}
 	autoMark := commitrequest.Mark{Key: autoKey, Value: commitrequest.Counter}
-	receipt := streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: 3, EventID: [16]byte{1}, Token: 5, Tenant: kt}
+	receipt := streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: 3, EventID: [16]byte{1}, Token: streamkey.NewReceiptToken(5), Tenant: kt}
 	owner := DeadLetterOwner{ID: 9, Stream: 3, Kind: catalog.KindConsumer, Name: "public.c"}
 
 	cases := []struct {
@@ -114,7 +114,7 @@ func TestEveryTxMutatorReturnsTxTooLargeImmediately(t *testing.T) {
 			return err
 		}},
 		{"EmitAsync", func(_ *testing.T, tx *Tx) error {
-			_, err := tx.EmitAsync(3, catalog.KindStream, "public.s", qualifiedIdent("public.s"), nameIdent("schema", "public"), nameIdent("object", "s"), kt, logentry.StreamEvent{Payload: []byte("p")})
+			_, err := tx.EmitAsync(3, catalog.KindStream, "public.s", qualifiedIdent("public.s"), nameIdent("schema", "public"), nameIdent("object", "s"), kt, logentry.StreamEvent{Payload: logentry.NewEventBytes([]byte("p"))})
 			return err
 		}},
 		{"Cancel", func(_ *testing.T, tx *Tx) error { return tx.Cancel(receipt) }},

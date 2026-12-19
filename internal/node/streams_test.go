@@ -201,7 +201,7 @@ func emitEvents(t *testing.T, n *Node, id catalog.ObjectID, def catalog.Stream, 
 		var eid [16]byte
 		eid[0], eid[14], eid[15] = 0x01, byte(i>>8), byte(i)
 		ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: adjudicatorLimits(def.Limits()), Event: logentry.StreamEvent{
-			EventID: eid, HasTenant: tenant != "", TenantTypeID: testTenantType, Tenant: tenant, Payload: eventPayload(t, def.Schema, tenant, []byte(fmt.Sprintf("event %d", i))),
+			EventID: eid, HasTenant: tenant != "", TenantTypeID: testTenantType, Tenant: tenant, Payload: logentry.NewEventBytes(eventPayload(t, def.Schema, tenant, []byte(fmt.Sprintf("event %d", i)))),
 		}})
 	}
 	commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), StreamOps: ops, BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion())})
@@ -219,7 +219,7 @@ func emitScheduled(t *testing.T, n *Node, id catalog.ObjectID, def catalog.Strea
 		eid[0], eid[1], eid[14], eid[15] = 0x02, byte(at.Unix()), byte(i>>8), byte(i)
 		ops = append(ops, commitrequest.StreamEmit{
 			Stream: logentry.StreamID(id), Limits: adjudicatorLimits(def.Limits()),
-			Event:    logentry.StreamEvent{EventID: eid, HasTenant: tenant != "", TenantTypeID: testTenantType, Tenant: tenant, Payload: eventPayload(t, def.Schema, tenant, []byte(fmt.Sprintf("later %d", i)))},
+			Event:    logentry.StreamEvent{EventID: eid, HasTenant: tenant != "", TenantTypeID: testTenantType, Tenant: tenant, Payload: logentry.NewEventBytes(eventPayload(t, def.Schema, tenant, []byte(fmt.Sprintf("later %d", i))))},
 			Schedule: commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: ids.EpochMicros(at.UnixMicro()), LatestMicros: math.MaxInt64, Token: uint64(i)},
 		})
 	}

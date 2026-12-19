@@ -205,11 +205,11 @@ func TestCheckShardPlacementReportsMisplacedStreamAndScheduleState(t *testing.T)
 	streamMetaKey := streamkey.StreamShardStatsKey(keepID)
 	scheduleStateKey := streamkey.ScheduleStateKey(77)
 
-	sharedEvBytes, err := logentry.EncodeStreamEvent(logentry.StreamEvent{Seq: 1, Payload: []byte("a")})
+	sharedEvBytes, err := logentry.EncodeStreamEvent(logentry.StreamEvent{Seq: 1, Payload: logentry.NewEventBytes([]byte("a"))})
 	if err != nil {
 		t.Fatal(err)
 	}
-	tenantEvBytes, err := logentry.EncodeStreamEvent(logentry.StreamEvent{Seq: 1, HasTenant: true, TenantTypeID: sqlmodel.TenantType, Tenant: tn, Payload: []byte("b")})
+	tenantEvBytes, err := logentry.EncodeStreamEvent(logentry.StreamEvent{Seq: 1, HasTenant: true, TenantTypeID: sqlmodel.TenantType, Tenant: tn, Payload: logentry.NewEventBytes([]byte("b"))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -341,7 +341,7 @@ func TestCheckShardPlacementReportsMisplacedStreamAndScheduleState(t *testing.T)
 			}
 			tableKeys = append(tableKeys, k)
 		}
-		evBytes, err := logentry.EncodeStreamEvent(logentry.StreamEvent{Seq: 1, HasTenant: true, TenantTypeID: otherType, Tenant: otherTn, Payload: []byte("c")})
+		evBytes, err := logentry.EncodeStreamEvent(logentry.StreamEvent{Seq: 1, HasTenant: true, TenantTypeID: otherType, Tenant: otherTn, Payload: logentry.NewEventBytes([]byte("c"))})
 		if err != nil {
 			t.Fatal(err)
 		}

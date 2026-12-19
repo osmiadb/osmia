@@ -93,7 +93,7 @@ func (shapes) Event(old *catalog.EventSchema, s catalog.StreamRef, e logentry.St
 	if len(s.Events.Checks) > len(old.Checks) {
 		return logentry.StreamEvent{}, ErrNewRule
 	}
-	e.Payload = fmt.Appendf(nil, "columns=%d", len(s.Events.Columns))
+	e.Payload = logentry.NewEventBytes(fmt.Appendf(nil, "columns=%d", len(s.Events.Columns)))
 	return e, nil
 }
 

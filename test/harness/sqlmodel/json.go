@@ -597,5 +597,5 @@ func (ev *evaluator) jsonStep(x outcome, s syntax.Step) (outcome, error) {
 	if k := x.t.Kind(); k != types.JSON && k != 0 {
 		return outcome{}, NotRunForm("-> of %s", x.t)
 	}
-	return jsonKey(x, lit.Text, s.Op == syntax.OpJSONText), nil
+	return jsonKey(x, lit.Text.Raw(), s.Op == syntax.OpJSONText), nil
 }

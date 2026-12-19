@@ -95,7 +95,7 @@ func (d *streamDecider) emit(e commitrequest.StreamEmit) kvstage.Step[struct{}] 
 	meta := []dberr.FieldValue{objectType, dberr.FieldIdent(reasons.MetadataObjectName, e.Name)}
 	ev := e.Event
 	if ev.HasName {
-		key, err := streamkey.StreamSchedByNameKey(s.id, tenant, ev.Name)
+		key, err := streamkey.StreamSchedByNameKey(s.id, tenant, ev.Name.Raw())
 		if err != nil {
 			return kvstage.Fault[struct{}](err)
 		}
@@ -167,7 +167,7 @@ func (d *streamDecider) emit(e commitrequest.StreamEmit) kvstage.Step[struct{}] 
 		}
 		sched := streamkey.StreamScheduled{
 			StreamEventRef: ref, Seq: seq, EmittedAt: d.now, VisibleAt: visibleAt, AfterMicros: after, Token: e.Schedule.Token,
-			Name: optionalOf(ev.HasName, ev.Name), OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey),
+			Name: optionalOf(ev.HasName, ev.Name.Raw()), OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey.Raw()),
 		}
 		if err := d.addScheduled(s, t, ev.EventID, sched); err != nil {
 			return kvstage.Fault[struct{}](err)
@@ -175,7 +175,7 @@ func (d *streamDecider) emit(e commitrequest.StreamEmit) kvstage.Step[struct{}] 
 	} else {
 		visible := streamkey.StreamByVisibleAtValue{
 			StreamEventRef: ref, EmittedAt: d.now, EventID: ev.EventID,
-			OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey),
+			OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey.Raw()),
 		}
 		if _, ab, ok := d.becomeVisible(s, t, seq, visibleAt, visible).Unwrap(); !ok {
 			return ab.Into[struct{}]()
@@ -189,7 +189,7 @@ func (d *streamDecider) emit(e commitrequest.StreamEmit) kvstage.Step[struct{}] 
 	}
 	if e.Schedule.Kind != commitrequest.ScheduleNone {
 		if assigned.Receipt, err = streamkey.EncodeReceipt(streamkey.Receipt{
-			Kind: streamkey.ReceiptScheduled, ObjectID: s.id, EventID: ev.EventID, Token: e.Schedule.Token, Tenant: tenant,
+			Kind: streamkey.ReceiptScheduled, ObjectID: s.id, EventID: ev.EventID, Token: streamkey.NewReceiptToken(e.Schedule.Token), Tenant: tenant,
 		}); err != nil {
 			return kvstage.Fault[struct{}](err)
 		}

@@ -144,11 +144,14 @@ func readLimit(fsys fs.FS, p, unlimited string) (int64, error) {
 	}
 	// Version 1 gives a very large number for no limit, which is larger than
 	// any memory of the host, so min with the host removes it.
-	n, err := strconv.ParseUint(v, 10, 64)
-	if err != nil {
+	n, perr := strconv.ParseUint(v, 10, 64)
+	if perr != nil {
 		return 0, fmt.Errorf("read the memory limit of the cgroup: /%s has %q, which is not a size in bytes", p, v)
 	}
-	return int64(min(n, math.MaxInt64)), nil
+	if n > math.MaxInt64 {
+		return math.MaxInt64, nil
+	}
+	return int64(n), nil
 }
 
 // containsWord reports whether the comma-separated list s has w.

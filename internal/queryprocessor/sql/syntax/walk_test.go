@@ -42,18 +42,18 @@ func TestSameExpr(t *testing.T) {
 	}{
 		{
 			name: "tuple element value",
-			a:    &Tuple{Elems: []Expr{&Literal{Kind: LiteralInt, Text: "1"}, &Literal{Kind: LiteralInt, Text: "2"}}},
-			b:    &Tuple{Elems: []Expr{&Literal{Kind: LiteralInt, Text: "1"}, &Literal{Kind: LiteralInt, Text: "3"}}},
+			a:    &Tuple{Elems: []Expr{&Literal{Kind: LiteralInt, Text: NewLiteralText("1")}, &Literal{Kind: LiteralInt, Text: NewLiteralText("2")}}},
+			b:    &Tuple{Elems: []Expr{&Literal{Kind: LiteralInt, Text: NewLiteralText("1")}, &Literal{Kind: LiteralInt, Text: NewLiteralText("3")}}},
 		},
 		{
 			name: "tuple length",
-			a:    &Tuple{Elems: []Expr{&Literal{Kind: LiteralInt, Text: "1"}, &Literal{Kind: LiteralInt, Text: "2"}}},
-			b:    &Tuple{Elems: []Expr{&Literal{Kind: LiteralInt, Text: "1"}, &Literal{Kind: LiteralInt, Text: "2"}, &Literal{Kind: LiteralInt, Text: "3"}}},
+			a:    &Tuple{Elems: []Expr{&Literal{Kind: LiteralInt, Text: NewLiteralText("1")}, &Literal{Kind: LiteralInt, Text: NewLiteralText("2")}}},
+			b:    &Tuple{Elems: []Expr{&Literal{Kind: LiteralInt, Text: NewLiteralText("1")}, &Literal{Kind: LiteralInt, Text: NewLiteralText("2")}, &Literal{Kind: LiteralInt, Text: NewLiteralText("3")}}},
 		},
 		{
 			name: "tuple vs literal",
-			a:    &Tuple{Elems: []Expr{&Literal{Kind: LiteralInt, Text: "1"}, &Literal{Kind: LiteralInt, Text: "2"}}},
-			b:    &Literal{Kind: LiteralInt, Text: "1"},
+			a:    &Tuple{Elems: []Expr{&Literal{Kind: LiteralInt, Text: NewLiteralText("1")}, &Literal{Kind: LiteralInt, Text: NewLiteralText("2")}}},
+			b:    &Literal{Kind: LiteralInt, Text: NewLiteralText("1")},
 		},
 		{
 			name: "quoted vs unquoted uppercase ident",
@@ -313,7 +313,7 @@ func (p *walkPopulator) leafFor(typ reflect.Type, path string) (reflect.Value, b
 	var n Node
 	switch typ {
 	case exprIfaceType, nodeLiteralPtrType:
-		n = &Literal{At: p.nextAt(), Kind: LiteralInt, Text: path}
+		n = &Literal{At: p.nextAt(), Kind: LiteralInt, Text: NewLiteralText(path)}
 	case nodeParamPtrType:
 		n = &Param{At: p.nextAt(), Name: path}
 	case stmtIfaceType:
@@ -476,7 +476,7 @@ func (p *samePopulator) fill(typ reflect.Type) reflect.Value {
 	case reflect.Interface:
 		switch typ {
 		case exprIfaceType:
-			return reflect.ValueOf(&Literal{Kind: LiteralInt, Text: "1"})
+			return reflect.ValueOf(&Literal{Kind: LiteralInt, Text: NewLiteralText("1")})
 		case tableRefIfaceType:
 			return reflect.ValueOf(&TableName{Name: &ObjectName{Name: &Ident{Name: "A"}}})
 		default:
@@ -544,6 +544,11 @@ func cloneReflect(v reflect.Value) reflect.Value {
 		c.Set(cloneReflect(v.Elem()))
 		return c
 	case reflect.Struct:
+		if v.Type() == reflect.TypeFor[LiteralText]() {
+			c := reflect.New(v.Type()).Elem()
+			c.Set(v)
+			return c
+		}
 		c := reflect.New(v.Type()).Elem()
 		for i := range v.NumField() {
 			if c.Field(i).CanSet() {
@@ -610,7 +615,7 @@ func mutateLeafValue(v reflect.Value) bool {
 	case reflect.Interface:
 		switch v.Type() {
 		case exprIfaceType:
-			v.Set(reflect.ValueOf(&Literal{Kind: LiteralString, Text: "OTHER"}))
+			v.Set(reflect.ValueOf(&Literal{Kind: LiteralString, Text: NewLiteralText("OTHER")}))
 			return true
 		case tableRefIfaceType:
 			v.Set(reflect.ValueOf(&TableFunc{Name: &Ident{Name: "OTHER"}}))
@@ -698,6 +703,15 @@ func checkSameExprFields(t *testing.T, root Expr, orig, cur reflect.Value, path 
 				}
 				checkSameExprFields(t, root, orig, fv, fieldPath, fieldStep)
 			case reflect.Struct:
+				if fv.Type() == reflect.TypeFor[LiteralText]() {
+					cloned := cloneReflect(orig)
+					target := fieldStep(cloned)
+					target.Set(reflect.ValueOf(NewLiteralText(fv.Interface().(LiteralText).Raw() + "X")))
+					if SameExpr(root, cloned.Interface().(Expr)) {
+						t.Errorf("%s: SameExpr returned true after mutating LiteralText", fieldPath)
+					}
+					continue
+				}
 				checkSameExprFields(t, root, orig, fv, fieldPath, fieldStep)
 			case reflect.Invalid, reflect.Uintptr, reflect.Float32, reflect.Float64,
 				reflect.Complex64, reflect.Complex128, reflect.Array, reflect.Chan,

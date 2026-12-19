@@ -820,7 +820,7 @@ func IsAutoIncrementsRead(stmt syntax.Statement) (cross, ok bool) {
 	}
 	col, isCol := w.L.(*syntax.ColumnRef)
 	lit, isLit := w.R.(*syntax.Literal)
-	if !isCol || len(col.Parts) != 1 || col.Parts[0].Name != "table_name" || !isLit || lit.Kind != syntax.LiteralString || lit.Text != workload.ApTable {
+	if !isCol || len(col.Parts) != 1 || col.Parts[0].Name != "table_name" || !isLit || lit.Kind != syntax.LiteralString || lit.Text.Raw() != workload.ApTable {
 		return false, false
 	}
 	return q.CrossTenant, true

@@ -321,5 +321,5 @@ func pauseStatsTarget(stmt syntax.Statement) (string, bool) {
 	if !ok || lit.Kind != syntax.LiteralString {
 		return "", false
 	}
-	return lit.Text, true
+	return lit.Text.Raw(), true
 }

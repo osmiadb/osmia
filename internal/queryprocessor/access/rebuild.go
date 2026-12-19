@@ -212,7 +212,7 @@ func (b Builder) Event(old *catalog.EventSchema, s catalog.StreamRef, e logentry
 		}
 	}
 	values := make([]types.Value, len(def.Columns))
-	if err := DecodeEventColumnsInto(def.Columns, nil, e.Payload, values); err != nil {
+	if err := DecodeEventColumnsInto(def.Columns, nil, e.Payload.Bytes(), values); err != nil {
 		return logentry.StreamEvent{}, err
 	}
 	var t *catalog.Table
@@ -244,7 +244,7 @@ func (b Builder) Event(old *catalog.EventSchema, s catalog.StreamRef, e logentry
 	if err := checkEventSize(s, len(payload)+headerBytes); err != nil {
 		return logentry.StreamEvent{}, err
 	}
-	e.Payload = payload
+	e.Payload = logentry.NewEventBytes(payload)
 	return e, nil
 }
 

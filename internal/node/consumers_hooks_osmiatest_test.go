@@ -33,7 +33,7 @@ func TestASignalDuringARequestKeepsTheShardReady(t *testing.T) {
 				return
 			}
 			emitted = true
-			op := commitrequest.StreamEmit{Stream: logentry.StreamID(def.ID), Event: logentry.StreamEvent{EventID: [16]byte{9}, Payload: eventPayload(t, def.Schema, "", []byte("late"))}}
+			op := commitrequest.StreamEmit{Stream: logentry.StreamID(def.ID), Event: logentry.StreamEvent{EventID: [16]byte{9}, Payload: logentry.NewEventBytes(eventPayload(t, def.Schema, "", []byte("late")))}}
 			ans, err := sh.adj.Load().Commit(t.Context(), commitrequest.Request{Snapshot: sh.log.CommittedLSN(), StreamOps: []commitrequest.StreamOp{op}, BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion())})
 			if err == nil && ans.Kind == commitrequest.Committed {
 				sh.adj.Load().Release(ans.Ticket)

@@ -254,7 +254,7 @@ func (ev *evaluator) eval(e syntax.Expr, want types.Type) (outcome, error) {
 		if !ok {
 			return outcome{}, NotRunForm("a typed literal of the type %d", e.Type)
 		}
-		return typedLiteral(typ, e.Text)
+		return typedLiteral(typ, e.Text.Raw())
 	case *syntax.ColumnRef:
 		return ev.column(e)
 	case *syntax.Unary:
@@ -469,19 +469,21 @@ func literal(e *syntax.Literal, want types.Type, neg bool) (outcome, error) {
 	case syntax.LiteralNull:
 		return give(history.NullValue(), want), nil
 	case syntax.LiteralBool:
-		return give(history.BoolValue(strings.EqualFold(e.Text, "TRUE")), boolType), nil
+		return give(history.BoolValue(strings.EqualFold(e.Text.Raw(), "TRUE")), boolType), nil
 	case syntax.LiteralBytes:
-		v, err := ParamValue(Value{Bytes: &e.Text})
+		raw := e.Text.Raw()
+		v, err := ParamValue(Value{Bytes: &raw})
 		return give(v, types.Of(types.Bytes)), err
 	case syntax.LiteralString:
-		str := func() (outcome, error) { return give(history.StringValue(e.Text), types.Of(types.String)), nil }
+		raw := e.Text.Raw()
+		str := func() (outcome, error) { return give(history.StringValue(raw), types.Of(types.String)), nil }
 		typ, ok := want.Kind().SQLType()
 		if !ok {
 			return str()
 		}
 		// A string takes the type of its place when a typed literal of the
 		// type reads it. The other types of the place keep it a STRING.
-		typed := func() (outcome, error) { return typedLiteral(typ, e.Text) }
+		typed := func() (outcome, error) { return typedLiteral(typ, raw) }
 		return typ.Match(sqltypes.Cases[func() (outcome, error)]{
 			Bool:    str,
 			Int64:   str,
@@ -492,9 +494,9 @@ func literal(e *syntax.Literal, want types.Type, neg bool) (outcome, error) {
 			Bytes:   str,
 			Uuid:    typed,
 			Timestamp: func() (outcome, error) {
-				t, err := timeval.ParseTimestamp(e.Text)
+				t, err := timeval.ParseTimestamp(raw)
 				if err != nil {
-					return outcome{}, NotRunForm("the TIMESTAMP %q in the place of %s: %v", e.Text, want, err)
+					return outcome{}, NotRunForm("the TIMESTAMP %q in the place of %s: %v", raw, want, err)
 				}
 				return give(timestampOfMicros(t.Micros()), types.Of(types.Timestamp)), nil
 			},
@@ -507,7 +509,7 @@ func literal(e *syntax.Literal, want types.Type, neg bool) (outcome, error) {
 		})()
 	case syntax.LiteralInt, syntax.LiteralDecimal, syntax.LiteralFloat:
 	}
-	text := e.Text
+	text := e.Text.Raw()
 	if neg {
 		text = "-" + text
 	}

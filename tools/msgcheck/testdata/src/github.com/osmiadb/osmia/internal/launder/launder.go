@@ -62,7 +62,7 @@ func launder(s string, n named.Name, p *named.Name, e Embeds, ss []string) dberr
 	_ = forgePtr[named.Name](unsafe.Pointer(&same{Text: s})) // want `is made only in its own package`
 	_ = literal[named.Name](s)
 	_ = []*named.Name{{Text: s}} // want `is made only in its own package`
-	_ = named.Name{Text: s}      //msgcheck:allow // want `is made only in its own package` `allows nothing here`
+	_ = named.Name{Text: s}      //msgcheck:allow // want `is made only in its own package` `//msgcheck:allow is forbidden outside boundary files`
 	var ea embedsAnon
 	ea.v.Text = s // want `is made only in its own package`
 	n.At = 2
@@ -91,23 +91,23 @@ type shape interface {
 	}
 }
 
-func forge[T shape](x same) T { // want forge:"r0:p0"
+func forge[T shape](x same) T {
 	return T(x) // want `is made only in its own package`
 }
 
-func forgePtr[T shape](x unsafe.Pointer) *T { // want forgePtr:"r0:p0"
+func forgePtr[T shape](x unsafe.Pointer) *T {
 	return (*T)(x) // want `is made only in its own package`
 }
 
-func literal[T shape](s string) T { // want literal:"r0:p0"
+func literal[T shape](s string) T {
 	return T{Text: s} // want `is made only in its own package`
 }
 
-func reveal[P ~*named.Name](p P) *same { // want reveal:"r0:p0"
+func reveal[P ~*named.Name](p P) *same {
 	return (*same)(p) // want `is made only in its own package`
 }
 
-func forgeViaArray[T any](x *same) T { // want forgeViaArray:"r0:p0"
+func forgeViaArray[T any](x *same) T {
 	return (*[1]T)(unsafe.Pointer(x))[0] // want `is made only in its own package` `is made only in its own package`
 }
 
@@ -117,32 +117,32 @@ func forgeViaStruct[T any](x *same) T {
 	return (*box[T])(unsafe.Pointer(x)).v // want `is made only in its own package` `is made only in its own package`
 }
 
-func toUnsafe[T any](p *T) unsafe.Pointer { // want toUnsafe:"r0:p0"
+func toUnsafe[T any](p *T) unsafe.Pointer {
 	return unsafe.Pointer(p) // want `is made only in its own package`
 }
 
 type ptrT[T shape] *T
 
-func viaPtrT[T shape](x unsafe.Pointer) ptrT[T] { // want viaPtrT:"r0:p0"
+func viaPtrT[T shape](x unsafe.Pointer) ptrT[T] {
 	return ptrT[T](x) // want `is made only in its own package`
 }
 
 type myUnsafe unsafe.Pointer
 
-func viaMyUnsafe(n *named.Name) *same { // want viaMyUnsafe:"r0:p0"
+func viaMyUnsafe(n *named.Name) *same {
 	u := myUnsafe(n)  // want `is made only in its own package`
 	return (*same)(u) // want `is made only in its own package`
 }
 
-func toHolder(u myUnsafe) *holder { // want toHolder:"r0:p0"
+func toHolder(u myUnsafe) *holder {
 	return (*holder)(u) // want `is made only in its own package`
 }
 
-func fromU[U ~unsafe.Pointer](u U) *holder { // want fromU:"r0:p0"
+func fromU[U ~unsafe.Pointer](u U) *holder {
 	return (*holder)(u) // want `is made only in its own package`
 }
 
-func litPtrSlice[T shape](s string) []*T { // want litPtrSlice:"r0:p0"
+func litPtrSlice[T shape](s string) []*T {
 	return []*T{{Text: s}} // want `is made only in its own package`
 }
 
@@ -150,7 +150,7 @@ type namedPtrIface interface{ ~*named.Name }
 
 type unionIface interface{ namedPtrIface | ~*same }
 
-func revealUnionIface[P unionIface](p P) *same { // want revealUnionIface:"r0:p0"
+func revealUnionIface[P unionIface](p P) *same {
 	return (*same)(p) // want `is made only in its own package`
 }
 
@@ -173,9 +173,9 @@ func unsafeShapes(m map[int]named.Name, ch chan named.Name, fn func() named.Name
 }
 
 func forgeValidName(s string) {
-	_, _ = types.ParseName("column", s)     // want `types\.ParseName and types\.ParseOutputName may be used only`
-	_, _ = types.ParseOutputName(s, true)   // want `types\.ParseName and types\.ParseOutputName may be used only`
-	f := types.ParseName                    // want `types\.ParseName and types\.ParseOutputName may be used only`
+	_, _ = types.ParseName("column", s)   // want `types\.ParseName and types\.ParseOutputName may be used only`
+	_, _ = types.ParseOutputName(s, true) // want `types\.ParseName and types\.ParseOutputName may be used only`
+	f := types.ParseName                  // want `types\.ParseName and types\.ParseOutputName may be used only`
 	_ = f
 }
 

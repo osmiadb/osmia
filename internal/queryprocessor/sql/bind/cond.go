@@ -110,13 +110,13 @@ func checkAlike(xs []*Expr, es []syntax.Expr, name dberr.Msg, ordered bool) erro
 // be NULL when nullable is true: Nullable(typ) then. NULL alone stays NULL
 // alone. It fails with TYPE_MISMATCH at the offset at when typ has no NULL:
 // an Array or a Map.
-func orNull(typ types.Type, nullable bool, what string, at int) (types.Type, error) {
+func orNull(typ types.Type, nullable bool, what dberr.ConstMsg, at int) (types.Type, error) {
 	if !nullable || isNull(typ) || typ.Nullable() {
 		return typ, nil
 	}
 	t, err := types.NullableOf(typ)
 	if err != nil {
-		return types.Type{}, mismatch(at, dberr.Sprintf("%s can return NULL, and its type %s has no NULL", dberr.Sprintf("%s", what), dberr.IdentOf(typ)))
+		return types.Type{}, mismatch(at, dberr.Sprintf("%s can return NULL, and its type %s has no NULL", dberr.Const(what), dberr.IdentOf(typ)))
 	}
 	return t, nil
 }

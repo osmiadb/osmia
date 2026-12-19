@@ -63,7 +63,7 @@ func sizedError(n int) *dberr.Error {
 	//msgcheck:allow the message holds a run of the letter n that the test-only defect makes to reach a size, and no data value
 	return dberr.New(reasons.ObjectNotFound, message,
 		//msgcheck:allow the name is a run of the letter n that the test-only defect makes to reach a size, and no data value
-		dberr.Field(reasons.MetadataObjectType, objectType), dberr.Field(reasons.MetadataObjectName, name))
+		dberr.Field(reasons.MetadataObjectType, objectType), dberr.Field(reasons.MetadataObjectName, dberr.ConstMsg(name)))
 }
 
 // errorsInterceptor returns the interceptor that turns the error of each

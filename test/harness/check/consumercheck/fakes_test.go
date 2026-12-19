@@ -108,7 +108,7 @@ func (f *fakeStreamView) EventTag(id [16]byte) (string, bool) {
 	if payload == "" {
 		for _, h := range ev.Headers {
 			if h.Name == workload.TagHeader {
-				payload = h.Value
+				payload = h.Value.Raw()
 				break
 			}
 		}
@@ -132,7 +132,7 @@ func (f *fakeStreamView) EventPayloadText(id [16]byte) (string, bool) {
 	if payload == "" {
 		for _, h := range ev.Headers {
 			if h.Name == workload.TagHeader {
-				return h.Value, true
+				return h.Value.Raw(), true
 			}
 		}
 	}

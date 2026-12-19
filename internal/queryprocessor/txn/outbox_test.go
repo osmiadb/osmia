@@ -51,7 +51,7 @@ func outboxHeld(t *testing.T, g outboxkey.OutboxGroup, bytes, sender uint64) []s
 // zero Error.
 func emitAsyncOf(t *testing.T, tx *Tx, dst keyspace.Tenant, target catalog.ObjectID, size int) reasons.Error {
 	t.Helper()
-	_, err := tx.EmitAsync(target, catalog.KindStream, "public.s", qualifiedIdent("public.s"), nameIdent("schema", "public"), nameIdent("object", "s"), dst, logentry.StreamEvent{Payload: bytes.Repeat([]byte{'p'}, size)})
+	_, err := tx.EmitAsync(target, catalog.KindStream, "public.s", qualifiedIdent("public.s"), nameIdent("schema", "public"), nameIdent("object", "s"), dst, logentry.StreamEvent{Payload: logentry.NewEventBytes(bytes.Repeat([]byte{'p'}, size))})
 	if err == nil {
 		return reasons.Error{}
 	}

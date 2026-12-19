@@ -70,7 +70,7 @@ func settleOf(t *testing.T, c Consumer, d commitrequest.Delivery, action commitr
 		t.Fatal(err)
 	}
 	return commitrequest.ConsumerSettle{
-		Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+		Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token.Raw(),
 		Action: action, Delay: delayWhen(action == commitrequest.SettleNak, 0), Reason: reasonWhen(reason), LatestMicros: latestMicros,
 	}
 }
@@ -212,7 +212,7 @@ func TestTheEntryOfASettlementWritesAtMostItsBound(t *testing.T) {
 			t.Fatal(err)
 		}
 		op := commitrequest.ConsumerSettle{
-			Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+			Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token.Raw(),
 			Action: action, Delay: delayWhen(action == commitrequest.SettleNak, 0), Reason: reasonWhen(reason), LatestMicros: latestMicros,
 		}
 		bound, err := op.MaxWrites()
@@ -254,7 +254,7 @@ func TestTheEntryOfASettlementWritesAtMostItsBound(t *testing.T) {
 func TestTheEntryOfACancelWritesAtMostItsBound(t *testing.T) {
 	e := newStreamEnv(0)
 	first := named(after(e.emit(1, longTenant, 10, commitrequest.StreamLimits{}), time.Hour, 1), longName, false)
-	first.Event.HasOrderingKey, first.Event.OrderingKey = true, longKey('a')
+	first.Event.HasOrderingKey, first.Event.OrderingKey = true, logentry.NewEventText(longKey('a'))
 	second := after(e.emit(1, longTenant, 10, commitrequest.StreamLimits{}), 2*time.Hour, 2)
 	e.mustCommit(t, first, second)
 	c := cancelOf(first)
@@ -298,7 +298,7 @@ func TestTheEntryOfADLQOperationWritesAtMostItsBound(t *testing.T) {
 				t.Fatal(err)
 			}
 			e.mustCommit(t, commitrequest.ConsumerSettle{
-				Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+				Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token.Raw(),
 				Action: commitrequest.SettleTerm, Reason: opt.Some(longReason),
 			})
 		}
@@ -340,7 +340,7 @@ func TestTheEntryOfADeferAndOfASettlementOfAQueueWritesAtMostItsBound(t *testing
 	for i := range 2 {
 		ops = append(ops, e.event(1, longTenant, longKey(byte('a'+i))))
 		ev := e.queueEvent(q, longTenant)
-		ev.Event.HasOrderingKey, ev.Event.OrderingKey = true, longKey(byte('a'+i))
+		ev.Event.HasOrderingKey, ev.Event.OrderingKey = true, logentry.NewEventText(longKey(byte('a'+i)))
 		ops = append(ops, ev)
 	}
 	e.mustCommit(t, ops...)
@@ -385,8 +385,8 @@ func TestTheEntryOfAnInsertionInADLQWritesAtMostItsBound(t *testing.T) {
 			Stream: target.Stream, Consumer: target.ID,
 			Event: logentry.StreamEvent{
 				EventID: [16]byte{0x09, 15: byte(i)}, HasTenant: true, TenantTypeID: testTenantType, Tenant: longTenant,
-				HasOrderingKey: true, OrderingKey: longKey(byte('a' + i)), HasName: true, Name: longName,
-				Headers: []logentry.StreamHeader{{Name: "h", Value: "v"}}, Payload: []byte("payload"),
+				HasOrderingKey: true, OrderingKey: logentry.NewEventText(longKey(byte('a' + i))), HasName: true, Name: logentry.NewEventText(longName),
+				Headers: []logentry.StreamHeader{{Name: "h", Value: logentry.NewEventText("v")}}, Payload: logentry.NewEventBytes([]byte("payload")),
 			},
 			Reason: consumerkey.DeadLetterMaxDefer, LastError: opt.Some(longReason), DeliverCount: math.MaxUint64, DeferCount: math.MaxUint64, RedriveCount: math.MaxUint64,
 		}

@@ -54,7 +54,7 @@ func streamEventView(ce *committedEvent) checkcore.StreamEventView {
 		tn = opt.Some(ce.event.Tenant)
 	}
 	if ce.event.HasOrderingKey {
-		okKey = opt.Some(ce.event.OrderingKey)
+		okKey = opt.Some(ce.event.OrderingKey.Raw())
 	}
 	var removed, held, sched, unsched, canceled opt.Val[logentry.LSN]
 	if ce.removedAt != 0 {

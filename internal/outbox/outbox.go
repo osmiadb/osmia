@@ -1215,16 +1215,16 @@ func readBatch(v KVView, g outboxkey.OutboxGroup) (b batch, found bool, err erro
 		}
 		ev := logentry.StreamEvent{
 			EventID: p.EventID, EmittedAt: int64(p.EmittedAtMicros),
-			Payload: p.Columns, CausedBy: p.CausedBy,
+			Payload: logentry.NewEventBytes(p.Columns), CausedBy: p.CausedBy,
 		}
 		if key, ok := p.OrderingKey.Get(); ok {
-			ev.HasOrderingKey, ev.OrderingKey = true, key
+			ev.HasOrderingKey, ev.OrderingKey = true, logentry.NewEventText(key)
 		}
 		if id, ok := g.Dst.ID(); ok {
 			ev.HasTenant, ev.TenantTypeID, ev.Tenant = true, uint64(g.Dst.TypeID()), id
 		}
 		for _, h := range p.Headers {
-			ev.Headers = append(ev.Headers, logentry.StreamHeader{Name: h.Name, Value: h.Value})
+			ev.Headers = append(ev.Headers, logentry.StreamHeader{Name: h.Name, Value: logentry.NewEventText(h.Value)})
 		}
 		b.events = append(b.events, commitrequest.OutboxDeliverEvent{Pos: positions[i], OriginShardID: p.OriginShardID, Event: ev})
 		b.catalog = max(b.catalog, logentry.LSN(p.CatalogVersion))

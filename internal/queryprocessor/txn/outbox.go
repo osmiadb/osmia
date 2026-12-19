@@ -135,14 +135,14 @@ func outboxEmit(op *opEmitAsync, version logentry.LSN) commitrequest.OutboxEmit 
 	}
 	headers := make([]outboxkey.OutboxHeader, len(e.Headers))
 	for i, h := range e.Headers {
-		headers[i] = outboxkey.OutboxHeader{Name: h.Name, Value: h.Value}
+		headers[i] = outboxkey.OutboxHeader{Name: h.Name, Value: h.Value.Raw()}
 	}
 	return commitrequest.OutboxEmit{
 		Dst: op.dst, Target: op.stream, TargetKind: kind,
 		TargetSchema: op.schemaIdent, TargetName: op.objectIdent,
 		Payload: outboxkey.OutboxPayload{
 			EventID: e.EventID, CatalogVersion: ids.CatalogVersion(version), OrderingKey: orderingKeyOf(e),
-			Headers: headers, Columns: e.Payload, CausedBy: e.CausedBy,
+			Headers: headers, Columns: e.Payload.Bytes(), CausedBy: e.CausedBy,
 		},
 	}
 }
@@ -152,5 +152,5 @@ func orderingKeyOf(e logentry.StreamEvent) opt.Val[string] {
 	if !e.HasOrderingKey {
 		return opt.None[string]()
 	}
-	return opt.Some(e.OrderingKey)
+	return opt.Some(e.OrderingKey.Raw())
 }

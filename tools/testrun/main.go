@@ -15,6 +15,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 )
 
@@ -88,15 +89,6 @@ func prepareArgs(rawArgs []string, raceLDFlags string) (testOptions, error) {
 	}
 
 	split := len(args)
-	for i, a := range args {
-		if a == "-args" {
-			split = i
-			break
-		}
-	}
-	goArgs := append([]string(nil), args[:split]...)
-	binArgs := args[split:]
-
 	var (
 		hasJSON    bool
 		hasRace    bool
@@ -105,27 +97,44 @@ func prepareArgs(rawArgs []string, raceLDFlags string) (testOptions, error) {
 		ldFlagEq   bool
 		ldFlagNext bool
 	)
-	for i := 0; i < len(goArgs); i++ {
-		a := goArgs[i]
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "-args" {
+			split = i
+			break
+		}
+		if a == "--" {
+			break
+		}
 		switch {
 		case a == "-json" || a == "--json" || a == "-json=true" || a == "--json=true":
 			hasJSON = true
+		case a == "-json=false" || a == "--json=false":
+			hasJSON = false
 		case a == "-race" || a == "--race" || a == "-race=true" || a == "--race=true":
 			hasRace = true
+		case a == "-race=false" || a == "--race=false":
+			hasRace = false
 		case a == "-v" || a == "--v" || a == "-v=true" || a == "--v=true":
 			verbose = true
+		case a == "-v=false" || a == "--v=false":
+			verbose = false
 		case a == "-ldflags" || a == "--ldflags":
 			ldFlagIdx = i
 			ldFlagEq = false
-			if i+1 < len(goArgs) {
+			ldFlagNext = false
+			if i+1 < len(args) {
 				ldFlagNext = true
 				i++
 			}
 		case strings.HasPrefix(a, "-ldflags=") || strings.HasPrefix(a, "--ldflags="):
 			ldFlagIdx = i
 			ldFlagEq = true
+			ldFlagNext = false
 		}
 	}
+	goArgs := slices.Clone(args[:split])
+	binArgs := args[split:]
 
 	if hasRace && raceLDFlags != "" {
 		switch {
@@ -142,6 +151,8 @@ func prepareArgs(rawArgs []string, raceLDFlags string) (testOptions, error) {
 			} else {
 				goArgs[ldFlagIdx+1] = goArgs[ldFlagIdx+1] + " " + raceLDFlags
 			}
+		case ldFlagIdx >= 0:
+			// Trailing bare -ldflags has no value; leave it for go test to reject.
 		default:
 			goArgs = append([]string{"-ldflags=" + raceLDFlags}, goArgs...)
 		}

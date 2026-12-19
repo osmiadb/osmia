@@ -58,6 +58,65 @@ func TestPrepareArgs(t *testing.T) {
 			wantArgs:    []string{"-json", "-v", "./pkg", "-args", "-race"},
 			wantVerbose: true,
 		},
+		{
+			name:    "only double dash",
+			raw:     []string{"--"},
+			wantErr: true,
+		},
+		{
+			name:        "trailing bare ldflags after prior ldflags pair",
+			raw:         []string{"-race", "-ldflags", "-s", "-ldflags"},
+			raceLDFlags: "-linkmode=external",
+			wantArgs:    []string{"-json", "-race", "-ldflags", "-s", "-ldflags"},
+		},
+		{
+			name:        "trailing bare ldflags alone",
+			raw:         []string{"-race", "-ldflags"},
+			raceLDFlags: "-linkmode=external",
+			wantArgs:    []string{"-json", "-race", "-ldflags"},
+		},
+		{
+			name:        "empty ldflags equals form",
+			raw:         []string{"-race", "-ldflags=", "./pkg"},
+			raceLDFlags: "-linkmode=external",
+			wantArgs:    []string{"-json", "-race", "-ldflags=-linkmode=external", "./pkg"},
+		},
+		{
+			name:        "empty ldflags separate form",
+			raw:         []string{"-race", "-ldflags", "", "./pkg"},
+			raceLDFlags: "-linkmode=external",
+			wantArgs:    []string{"-json", "-race", "-ldflags", "-linkmode=external", "./pkg"},
+		},
+		{
+			name:        "ldflags equals after separate form resets ldFlagNext",
+			raw:         []string{"-race", "-ldflags", "-s", "-ldflags=-w", "./pkg"},
+			raceLDFlags: "-linkmode=external",
+			wantArgs:    []string{"-json", "-race", "-ldflags", "-s", "-ldflags=-w -linkmode=external", "./pkg"},
+		},
+		{
+			name:        "stops flag scan at inner double dash",
+			raw:         []string{"-race", "-ldflags", "-s", "--", "-ldflags", "-w"},
+			raceLDFlags: "-linkmode=external",
+			wantArgs:    []string{"-json", "-race", "-ldflags", "-s -linkmode=external", "--", "-ldflags", "-w"},
+		},
+		{
+			name:        "inner double dash hides following -args and -race",
+			raw:         []string{"./pkg", "--", "-args", "-race"},
+			raceLDFlags: "-linkmode=external",
+			wantArgs:    []string{"-json", "./pkg", "--", "-args", "-race"},
+		},
+		{
+			name:        "ldflags value equal to -args does not split",
+			raw:         []string{"-ldflags", "-args", "-race", "./pkg"},
+			raceLDFlags: "-linkmode=external",
+			wantArgs:    []string{"-json", "-ldflags", "-args -linkmode=external", "-race", "./pkg"},
+		},
+		{
+			name:        "explicit false flags override earlier true flags",
+			raw:         []string{"-race", "-race=false", "-v", "-v=false", "-json", "-json=false", "./pkg"},
+			raceLDFlags: "-linkmode=external",
+			wantArgs:    []string{"-json", "-race", "-race=false", "-v", "-v=false", "-json", "-json=false", "./pkg"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

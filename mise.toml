@@ -26,8 +26,12 @@ go run ./tools/doccheck -sql
 """
 
 [tasks.lint]
-description = "Run golangci-lint"
-run = "golangci-lint run"
+description = "Run golangci-lint on default and osmiatest builds"
+run = """
+set -euo pipefail
+golangci-lint run ./...
+golangci-lint run --build-tags osmiatest ./...
+"""
 
 [tasks.test]
 description = "Run go test via tools/testrun (fails if zero tests run)"
@@ -38,11 +42,27 @@ description = "Run go test -race via tools/testrun using optional mise.local.tom
 run = "go run ./tools/testrun -- -race"
 
 [tasks.test-bgfree]
-description = "Run background-free race tests on packages importing internal/testkit/backgroundtest"
+description = "Run background-free race tests on packages linking internal/testkit/backgroundtest"
 run = """
 set -euo pipefail
-pkgs=$(git grep -l '"github.com/osmiadb/osmia/internal/testkit/backgroundtest"' -- internal/ test/ | xargs -r -n1 dirname | sort -u | sed 's|^|./|')
-go run ./tools/testrun -- -tags osmiatest -race -count=1 $pkgs -args -background-free
+list=$(go list -tags osmiatest -test -f '{% raw %}{{.ImportPath}}{{range .Deps}} {{.}}{{end}}{% endraw %}' ./... | awk '
+  $1 ~ /[.]test$/ {
+    for (i = 2; i <= NF; i++) {
+      if ($i == "github.com/osmiadb/osmia/internal/testkit/backgroundtest") {
+        sub(/[.]test$/, "", $1)
+        print $1
+        next
+      }
+    }
+  }' | sort -u)
+if [ -z "$list" ]; then
+  echo "no test binary links internal/testkit/backgroundtest" >&2
+  exit 1
+fi
+set -f
+set -- $list
+set +f
+go run ./tools/testrun -- -tags osmiatest -race -count=1 "$@" -args -background-free
 """
 
 [tasks.test-harness]

@@ -51,6 +51,11 @@ type finding struct {
 }
 
 func run(pass *analysis.Pass) (any, error) {
+	pkgOpt := map[*types.Package]bool{}
+	if !pkgImportsOpt(pass.Pkg, pkgOpt) {
+		return nil, nil
+	}
+
 	var findings []finding
 	reported := map[token.Pos]bool{}
 	addFinding := func(pos token.Pos, msg string) {
@@ -70,8 +75,9 @@ func run(pass *analysis.Pass) (any, error) {
 	}
 
 	chk := &optChecker{
-		cache:   map[types.Type]string{},
-		onStack: map[types.Type]int{},
+		cache:  map[types.Type]string{},
+		index:  map[types.Type]int{},
+		pkgOpt: pkgOpt,
 	}
 
 	for ident, inst := range pass.TypesInfo.Instances {
@@ -147,16 +153,40 @@ func isInstantiatedCall(info *types.Info, call *ast.CallExpr) bool {
 	return ok
 }
 
+func pkgImportsOpt(pkg *types.Package, memo map[*types.Package]bool) bool {
+	if pkg == nil {
+		return false
+	}
+	if has, ok := memo[pkg]; ok {
+		return has
+	}
+	if pkg.Path() == optPkgPath {
+		memo[pkg] = true
+		return true
+	}
+	for _, imp := range pkg.Imports() {
+		if pkgImportsOpt(imp, memo) {
+			memo[pkg] = true
+			return true
+		}
+	}
+	memo[pkg] = false
+	return false
+}
+
 type optChecker struct {
-	cache   map[types.Type]string
-	onStack map[types.Type]int
-	depth   int
+	cache     map[types.Type]string
+	index     map[types.Type]int
+	stack     []types.Type
+	nextIndex int
+	pkgOpt    map[*types.Package]bool
 }
 
 // find returns a non-empty diagnostic message if any forbidden opt.Val
-// instantiation is reachable from t, together with the minimum active stack
-// depth of any cycle dependency (0 when none). A clean result is memoized only
-// once it does not depend on any ancestor strictly above the current frame.
+// instantiation is reachable from t, together with the lowest active Tarjan
+// stack index reachable from t (0 when finalized). Every node in a strongly
+// connected component is finalized together in cache once the component
+// completes, so each reachable type is explored at most once.
 func (c *optChecker) find(t types.Type) (string, int) {
 	if t == nil {
 		return "", 0
@@ -165,25 +195,23 @@ func (c *optChecker) find(t types.Type) (string, int) {
 	if msg, ok := c.cache[t]; ok {
 		return msg, 0
 	}
-	if d, active := c.onStack[t]; active {
-		return "", d
+	if idx, active := c.index[t]; active {
+		return "", idx
 	}
-	c.depth++
-	myDepth := c.depth
-	c.onStack[t] = myDepth
-	defer func() {
-		delete(c.onStack, t)
-		c.depth--
-	}()
+	c.nextIndex++
+	idx := c.nextIndex
+	low := idx
+	c.index[t] = idx
+	stackBase := len(c.stack)
+	c.stack = append(c.stack, t)
 
-	minDep := 0
 	check := func(sub types.Type) string {
 		msg, dep := c.find(sub)
 		if msg != "" {
 			return msg
 		}
-		if dep > 0 && (minDep == 0 || dep < minDep) {
-			minDep = dep
+		if dep > 0 {
+			low = min(low, dep)
 		}
 		return ""
 	}
@@ -205,13 +233,13 @@ func (c *optChecker) find(t types.Type) (string, int) {
 				break
 			}
 		}
-		if msg == "" {
+		if msg == "" && u.Obj() != nil && pkgImportsOpt(u.Obj().Pkg(), c.pkgOpt) {
 			msg = check(u.Underlying())
-		}
-		if msg == "" {
-			for m := range u.Methods() {
-				if msg = check(m.Type()); msg != "" {
-					break
+			if msg == "" {
+				for m := range u.Methods() {
+					if msg = check(m.Type()); msg != "" {
+						break
+					}
 				}
 			}
 		}
@@ -271,14 +299,22 @@ func (c *optChecker) find(t types.Type) (string, int) {
 	}
 
 	if msg != "" {
-		c.cache[t] = msg
+		for _, node := range c.stack[stackBase:] {
+			delete(c.index, node)
+			c.cache[node] = msg
+		}
+		c.stack = c.stack[:stackBase]
 		return msg, 0
 	}
-	if minDep == 0 || minDep >= myDepth {
-		c.cache[t] = ""
+	if low == idx {
+		for _, node := range c.stack[stackBase:] {
+			delete(c.index, node)
+			c.cache[node] = ""
+		}
+		c.stack = c.stack[:stackBase]
 		return "", 0
 	}
-	return "", minDep
+	return "", low
 }
 
 func forbiddenOptKind(t types.Type) (string, bool) {

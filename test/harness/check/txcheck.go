@@ -1353,7 +1353,7 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 			continue
 		}
 		if q, ok := createdQueues[name]; ok {
-			if err := sameQueue(q, ch.queues[id]); err != nil {
+			if err := streamcheck.SameQueue(q, ch.queues[id]); err != nil {
 				add("TX-2", "creates the Queue %s with another definition than its statement: %v", name, err)
 			}
 			continue
@@ -1363,7 +1363,7 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 			add("TX-2", "changes the name of the Stream %s, which no statement of the batch creates", name)
 			continue
 		}
-		if err := sameStream(s, ch.streams[id]); err != nil {
+		if err := streamcheck.SameStream(s, ch.streams[id]); err != nil {
 			add("TX-2", "creates the Stream %s with another definition than its statement: %v", name, err)
 		}
 	}
@@ -2079,7 +2079,7 @@ type entryChanges struct {
 	cstate        []logentry.Mutation
 	// fences are the writes and the deletes of the keys of the fences of
 	// the tenants, in the order of the entry (fencecheck.go).
-	fences []fenceWrite
+	fences []checkcore.FenceWrite
 	// schedules holds the definitions of the Schedules that the entry
 	// writes, scheduleNames the Schedule of each name of the namespace
 	// public that it writes, and schedState the writes and the deletes of
@@ -2093,12 +2093,6 @@ type entryChanges struct {
 	// ranges of the keys of those events, in the order of the entry.
 	outbox []logentry.Mutation
 }
-
-// outboxKinds are the kinds of the keys of the events of EMIT ASYNC INTO:
-// the outbox of a sender, its payloads, and the records of the stored
-// events of a receiver.
-func isOutboxKey(key []byte) bool                    { return outboxcheck.IsOutboxKey(key) }
-func isOutboxRange(r logentry.TableDeleteRange) bool { return outboxcheck.IsOutboxRange(r) }
 
 // decode returns the changes of the entry e on the state of m.
 func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
@@ -2185,25 +2179,25 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 				ch.counters[string(eff.Key)] = eff.Value
 			case bytes.HasPrefix(eff.Key, keys.RowIdCounter.Tag()):
 				ch.rowIDCounters[string(eff.Key)] = eff.Value
-			case isStreamKey(eff.Key):
+			case streamcheck.IsStreamKey(eff.Key):
 				ch.events = append(ch.events, eff)
-			case isConsumerKey(eff.Key):
+			case consumercheck.IsConsumerKey(eff.Key):
 				ch.cstate = append(ch.cstate, eff)
 			case bytes.HasPrefix(eff.Key, keys.ScheduleState.Tag()):
 				ch.schedState = append(ch.schedState, eff)
 			case bytes.HasPrefix(eff.Key, keys.TenantFence.Tag()):
-				ch.fences = append(ch.fences, fenceWrite{Key: string(eff.Key), Value: eff.Value})
-			case isOutboxKey(eff.Key):
+				ch.fences = append(ch.fences, checkcore.FenceWrite{Key: string(eff.Key), Value: eff.Value})
+			case outboxcheck.IsOutboxKey(eff.Key):
 				ch.outbox = append(ch.outbox, eff)
 			default:
 				ch.other = append(ch.other, eff.Key)
 			}
 		case logentry.TableDelete:
 			switch {
-			case isStreamKey(eff.Key):
+			case streamcheck.IsStreamKey(eff.Key):
 				ch.events = append(ch.events, eff)
 				continue
-			case isConsumerKey(eff.Key):
+			case consumercheck.IsConsumerKey(eff.Key):
 				ch.cstate = append(ch.cstate, eff)
 				continue
 			case bytes.HasPrefix(eff.Key, keys.ScheduleState.Tag()):
@@ -2213,9 +2207,9 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 				ch.recordDeletes = append(ch.recordDeletes, eff.Key)
 				continue
 			case bytes.HasPrefix(eff.Key, keys.TenantFence.Tag()):
-				ch.fences = append(ch.fences, fenceWrite{Key: string(eff.Key), Deleted: true})
+				ch.fences = append(ch.fences, checkcore.FenceWrite{Key: string(eff.Key), Deleted: true})
 				continue
-			case isOutboxKey(eff.Key):
+			case outboxcheck.IsOutboxKey(eff.Key):
 				ch.outbox = append(ch.outbox, eff)
 				continue
 			case isEntryKey(eff.Key), bytes.HasPrefix(eff.Key, keys.RowIdMap.Tag()):
@@ -2223,20 +2217,20 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 				delete(ch.entryValues, string(eff.Key))
 				continue
 			}
-			if id, ok := droppedObject(eff.Key); ok {
+			if id, ok := streamcheck.DroppedObject(eff.Key); ok {
 				ch.droppedObjects = append(ch.droppedObjects, id)
 			}
 			ch.deletes = append(ch.deletes, eff.Key)
 		case logentry.TableDeleteRange:
-			if isStreamRange(eff) {
+			if streamcheck.IsStreamRange(eff) {
 				ch.events = append(ch.events, eff)
 				continue
 			}
-			if isConsumerRange(eff) {
+			if consumercheck.IsConsumerRange(eff) {
 				ch.cstate = append(ch.cstate, eff)
 				continue
 			}
-			if isOutboxRange(eff) {
+			if outboxcheck.IsOutboxRange(eff) {
 				ch.outbox = append(ch.outbox, eff)
 				continue
 			}

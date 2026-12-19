@@ -266,7 +266,7 @@ func outboxDrops(h *checkcore.HistoryIndex, schema checkcore.EventSchemaView, co
 			out = append(out, d)
 			continue
 		}
-		if id, ok := schema.StreamID(scope.on); ok {
+		for _, id := range slices.Sorted(schema.StreamIDsOf(scope.on)) {
 			d.target = id
 			out = append(out, d)
 		}

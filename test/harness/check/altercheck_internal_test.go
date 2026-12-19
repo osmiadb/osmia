@@ -9,6 +9,9 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/consumercheck"
+	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
+	"github.com/osmiadb/osmia/test/harness/check/schedulecheck"
 	"github.com/osmiadb/osmia/test/harness/check/streamcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
@@ -802,9 +805,9 @@ func TestEventLimitsHoldAtTheAppends(t *testing.T) {
 		{name: "over max_size_per_tenant", all: 1, ofTenant: 1<<20 + 1, want: "max_size_per_tenant"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := &TxChecker{model: newTxModel(), streams: streamcheck.NewChecker()}
+			c := &TxChecker{model: newTxModel(), streams: streamcheck.NewChecker(), consumers: consumercheck.NewChecker(), fences: fencecheck.NewChecker(), schedules: schedulecheck.NewChecker()}
 			c.model.events.hist.Seed("alt_ev_cap", 1, d)
-			c.checkEventLimits(heldBytesView{StreamView: &c.streams, all: tc.all, tenant: tc.ofTenant}, 3, []checkcore.StreamEventView{ce})
+			c.checkEventLimits(heldBytesView{StreamView: &c.streams, all: tc.all, tenant: tc.ofTenant}, 3, slices.Values([]checkcore.StreamEventView{ce}))
 			switch {
 			case tc.want == "" && len(c.Violations()) > 0:
 				t.Fatalf("checkEventLimits reported %v, want none", c.Violations())
@@ -847,7 +850,7 @@ func TestAnEmitThatNamesAMissingNameDoesNotRunOnTheState(t *testing.T) {
 	for id, name := range map[catalog.ObjectID]string{21: "alt_ev_a", 22: "alt_ev_b"} {
 		m.events.hist.Seed(name, 1, sqlmodel.EventDef{Stream: &catalog.Stream{ID: id, Schema: schema}})
 	}
-	c := &TxChecker{model: m, streams: streamcheck.NewChecker()}
+	c := &TxChecker{model: m, streams: streamcheck.NewChecker(), consumers: consumercheck.NewChecker(), fences: fencecheck.NewChecker(), schedules: schedulecheck.NewChecker()}
 	if err := c.streams.Apply(c.streamEnv(), 0, -1, streamcheck.ApplyChanges{
 		StreamNames: map[string]catalog.ObjectID{"ev_a": 20},
 		Streams:     map[catalog.ObjectID]*catalog.Stream{20: {ID: 20, Schema: schema}},

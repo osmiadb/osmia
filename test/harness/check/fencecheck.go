@@ -2,7 +2,6 @@ package check
 
 import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
@@ -12,8 +11,6 @@ const (
 	FenceExcludingSQL = fencecheck.FenceExcludingSQL
 	FenceViewSQL      = fencecheck.FenceViewSQL
 )
-
-type fenceWrite = checkcore.FenceWrite
 
 func (c *TxChecker) beginFences(ch *entryChanges) {
 	c.fences.Begin(ch.fences)

@@ -412,7 +412,7 @@ func TestTheChecksOfTheConsumersFollowAnInsertIntoTheDLQ(t *testing.T) {
 // DLQ, with VALUES and from unnest of a parameter: the checks agree with an
 // answer that skips that row, and report an answer that writes it.
 func TestDLQInsertsWithOnRowErrorSkipSkipTheRowsThatFail(t *testing.T) {
-	c := &TxChecker{model: newTxModel(), streams: streamcheck.NewChecker(), consumers: consumercheck.NewChecker()}
+	c := &TxChecker{model: newTxModel(), streams: streamcheck.NewChecker(), consumers: consumercheck.NewChecker(), fences: fencecheck.NewChecker(), schedules: schedulecheck.NewChecker()}
 	spec, ok := workload.ConsumerSpecOf(workload.CwFanName)
 	if !ok {
 		t.Fatalf("the load has no Consumer %s", workload.CwFanName)

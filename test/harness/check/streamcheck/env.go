@@ -1,7 +1,6 @@
 package streamcheck
 
 import (
-	"bytes"
 	"iter"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -13,20 +12,26 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 )
 
-// Env supplies the read-only indexes, findings collector, and root callbacks
+// Hooks supplies root TxChecker callbacks that streamcheck calls while
+// applying commits and checking Stream invariants.
+type Hooks interface {
+	CommitStatements(i int) ([]history.Step, []syntax.Statement, error)
+	AlterEmits(i, j int, w checkcore.WantEvent, s *syntax.Emit, params []history.Value) ([]checkcore.WantEvent, error)
+	AlterEventContent(lsn logentry.LSN, ev checkcore.StreamEventView, payload []byte, w checkcore.WantEvent) checkcore.WantEvent
+	CheckEventLimits(lsn logentry.LSN, appended iter.Seq[checkcore.StreamEventView])
+	DLQInserts(i int) ([]checkcore.WantEvent, error)
+	EmitCommitCandidates(i int, done []int) []logentry.LSN
+}
+
+// Env supplies the read-only indexes, findings collector, and root hooks
 // that streamcheck uses while applying commits and checking Stream invariants.
 type Env struct {
-	History              *checkcore.HistoryIndex
-	Idem                 *checkcore.IdempotencyIndex
-	Purges               *checkcore.PurgeIndex
-	Model                checkcore.ModelView
-	Findings             *checkcore.Findings
-	CommitStatements     func(i int) ([]history.Step, []syntax.Statement, error)
-	AlterEmits           func(i, j int, w checkcore.WantEvent, s *syntax.Emit, params []history.Value) ([]checkcore.WantEvent, error)
-	AlterEventContent    func(lsn logentry.LSN, ev checkcore.StreamEventView, payload []byte, w checkcore.WantEvent) checkcore.WantEvent
-	CheckEventLimits     func(lsn logentry.LSN, appended []checkcore.StreamEventView)
-	DLQInserts           func(i int) ([]checkcore.WantEvent, error)
-	EmitCommitCandidates func(i int, done []int) []logentry.LSN
+	History  *checkcore.HistoryIndex
+	Idem     *checkcore.IdempotencyIndex
+	Purges   *checkcore.PurgeIndex
+	Model    checkcore.ModelView
+	Findings *checkcore.Findings
+	Hooks    Hooks
 }
 
 // ApplyChanges carries the borrowed slices and maps from one decoded entry
@@ -42,12 +47,6 @@ type ApplyChanges struct {
 }
 
 var _ checkcore.StreamView = (*Checker)(nil)
-
-func (sc *Checker) ensureInit() {
-	if sc.names == nil {
-		*sc = NewChecker()
-	}
-}
 
 func streamEventView(ce *committedEvent) checkcore.StreamEventView {
 	var tn, okKey opt.Val[string]
@@ -103,22 +102,8 @@ func streamEventView(ce *committedEvent) checkcore.StreamEventView {
 	}
 }
 
-func streamEventViews(evs []*committedEvent) []checkcore.StreamEventView {
-	if len(evs) == 0 {
-		return nil
-	}
-	out := make([]checkcore.StreamEventView, len(evs))
-	for i, ce := range evs {
-		out[i] = streamEventView(ce)
-	}
-	return out
-}
-
 // EventByID returns a read-only snapshot of the committed event id.
 func (sc *Checker) EventByID(id [16]byte) (checkcore.StreamEventView, bool) {
-	if sc == nil {
-		return checkcore.StreamEventView{}, false
-	}
 	ce := sc.byID[id]
 	if ce == nil {
 		return checkcore.StreamEventView{}, false
@@ -129,9 +114,6 @@ func (sc *Checker) EventByID(id [16]byte) (checkcore.StreamEventView, bool) {
 // Events yields a read-only snapshot of every committed event.
 func (sc *Checker) Events() iter.Seq[checkcore.StreamEventView] {
 	return func(yield func(checkcore.StreamEventView) bool) {
-		if sc == nil {
-			return
-		}
 		for _, ce := range sc.byID {
 			if !yield(streamEventView(ce)) {
 				return
@@ -143,9 +125,6 @@ func (sc *Checker) Events() iter.Seq[checkcore.StreamEventView] {
 // AppendedAt yields read-only snapshots of the events appended by lsn.
 func (sc *Checker) AppendedAt(lsn logentry.LSN) iter.Seq[checkcore.StreamEventView] {
 	return func(yield func(checkcore.StreamEventView) bool) {
-		if sc == nil {
-			return
-		}
 		for _, ce := range sc.appended[lsn] {
 			if !yield(streamEventView(ce)) {
 				return
@@ -157,9 +136,6 @@ func (sc *Checker) AppendedAt(lsn logentry.LSN) iter.Seq[checkcore.StreamEventVi
 // ScheduledOn yields read-only snapshots of the currently scheduled events on shard.
 func (sc *Checker) ScheduledOn(shard ids.ShardID) iter.Seq[checkcore.StreamEventView] {
 	return func(yield func(checkcore.StreamEventView) bool) {
-		if sc == nil {
-			return
-		}
 		for _, ce := range sc.sched[shard] {
 			if !yield(streamEventView(ce)) {
 				return
@@ -170,9 +146,6 @@ func (sc *Checker) ScheduledOn(shard ids.ShardID) iter.Seq[checkcore.StreamEvent
 
 // HeldBytes returns the accounted bytes for (stream, shard, scope).
 func (sc *Checker) HeldBytes(stream logentry.StreamID, shard ids.ShardID, scope checkcore.HeldScope) (uint64, bool) {
-	if sc == nil {
-		return 0, false
-	}
 	hs := heldScope{shard: shard, stream: stream}
 	switch s := scope.(type) {
 	case checkcore.AllHeld:
@@ -189,9 +162,6 @@ func (sc *Checker) HeldBytes(stream logentry.StreamID, shard ids.ShardID, scope 
 
 // EventTag returns the diagnostic tag of committed event id.
 func (sc *Checker) EventTag(id [16]byte) (string, bool) {
-	if sc == nil {
-		return "", false
-	}
 	ce := sc.byID[id]
 	if ce == nil {
 		return "", false
@@ -201,9 +171,6 @@ func (sc *Checker) EventTag(id [16]byte) (string, bool) {
 
 // EventType returns the decoded event type of committed event id.
 func (sc *Checker) EventType(id [16]byte) (string, bool) {
-	if sc == nil {
-		return "", false
-	}
 	ce := sc.byID[id]
 	if ce == nil {
 		return "", false
@@ -214,26 +181,11 @@ func (sc *Checker) EventType(id [16]byte) (string, bool) {
 
 // EventPayloadText returns the payload text of committed event id.
 func (sc *Checker) EventPayloadText(id [16]byte) (string, bool) {
-	if sc == nil {
-		return "", false
-	}
 	ce := sc.byID[id]
 	if ce == nil {
 		return "", false
 	}
 	return ce.payload(), true
-}
-
-// EventPayload returns a cloned copy of the encoded column payload of event id.
-func (sc *Checker) EventPayload(id [16]byte) ([]byte, bool) {
-	if sc == nil {
-		return nil, false
-	}
-	ce := sc.byID[id]
-	if ce == nil {
-		return nil, false
-	}
-	return bytes.Clone(ce.event.Payload), true
 }
 
 func (sc *Checker) eventTagOf(id [16]byte) string {
@@ -245,27 +197,29 @@ func (sc *Checker) eventTagOf(id [16]byte) string {
 
 // StreamID returns the Stream ID currently bound to name.
 func (sc *Checker) StreamID(name string) (logentry.StreamID, bool) {
-	if sc == nil {
-		return 0, false
-	}
 	id, ok := sc.ids[name]
 	return id, ok
 }
 
+// StreamIDsOf yields every historical and current Stream ID named name.
+func (sc *Checker) StreamIDsOf(name string) iter.Seq[logentry.StreamID] {
+	return func(yield func(logentry.StreamID) bool) {
+		for id, n := range sc.names {
+			if n == name && !yield(id) {
+				return
+			}
+		}
+	}
+}
+
 // StreamName returns the name of Stream id.
 func (sc *Checker) StreamName(id logentry.StreamID) (string, bool) {
-	if sc == nil {
-		return "", false
-	}
 	name, ok := sc.names[id]
 	return name, ok
 }
 
 // StreamTable returns a cloned event-table shape for name, if present.
 func (sc *Checker) StreamTable(name string) (catalog.Table, bool) {
-	if sc == nil {
-		return catalog.Table{}, false
-	}
 	t := sc.tables[name]
 	if t == nil {
 		return catalog.Table{}, false
@@ -276,9 +230,6 @@ func (sc *Checker) StreamTable(name string) (catalog.Table, bool) {
 // StreamTableNames yields all Stream and Queue names with known event-table shapes.
 func (sc *Checker) StreamTableNames() iter.Seq[string] {
 	return func(yield func(string) bool) {
-		if sc == nil {
-			return
-		}
 		for name := range sc.tables {
 			if !yield(name) {
 				return

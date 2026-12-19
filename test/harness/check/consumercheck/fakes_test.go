@@ -1,7 +1,6 @@
 package consumercheck
 
 import (
-	"bytes"
 	"iter"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -139,13 +138,6 @@ func (f *fakeStreamView) EventPayloadText(id [16]byte) (string, bool) {
 	}
 	return payload, true
 }
-func (f *fakeStreamView) EventPayload(id [16]byte) ([]byte, bool) {
-	ev, ok := f.raw[id]
-	if !ok {
-		return nil, false
-	}
-	return bytes.Clone(ev.Payload), true
-}
 
 func (f *fakeStreamView) EventsCatalog(*sqlmodel.Catalog, logentry.LSN) (*sqlmodel.Catalog, error) {
 	return nil, nil
@@ -160,6 +152,15 @@ func (f *fakeStreamView) StreamTable(name string) (catalog.Table, bool) {
 func (f *fakeStreamView) StreamID(name string) (logentry.StreamID, bool) {
 	id, ok := f.ids[name]
 	return id, ok
+}
+func (f *fakeStreamView) StreamIDsOf(name string) iter.Seq[logentry.StreamID] {
+	return func(yield func(logentry.StreamID) bool) {
+		for id, n := range f.names {
+			if n == name && !yield(id) {
+				return
+			}
+		}
+	}
 }
 func (f *fakeStreamView) StreamName(id logentry.StreamID) (string, bool) {
 	n, ok := f.names[id]

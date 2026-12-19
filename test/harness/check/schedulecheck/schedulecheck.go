@@ -110,11 +110,8 @@ import (
 //     with paused_at, no next_at, and no blocked_reason, or ACTIVE with no
 //     paused_at and a next_at. The reads of one window return one paused_at.
 
-// The values of _trigger of the ticks of a Schedule.
-const (
-	triggerCron   = "cron"
-	triggerManual = "manual"
-)
+// The value of _trigger of a manual tick of a Schedule.
+const triggerManual = "manual"
 
 // scheduleChecker is what the checks of the Schedules read.
 type Checker struct {
@@ -215,7 +212,6 @@ func skipped(st streamkey.ScheduleState) uint64 {
 // checks the firing of each Schedule that it changes, as the comment of the
 // checks of the Schedules says.
 func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) error {
-	sc.ensureInit()
 	at := ids.EpochMicrosOf(env.History.LeaderTime[lsn])
 	switch env.History.ShardOf[lsn] {
 	case shardmap.MetaID:
@@ -960,17 +956,8 @@ type ApplyChanges struct {
 	DroppedObjects []catalog.ObjectID
 }
 
-func (sc *Checker) ensureInit() {
-	if sc.defs == nil {
-		*sc = NewChecker()
-	}
-}
-
 // ScheduleDef returns a cloned definition of Schedule id.
 func (sc *Checker) ScheduleDef(id catalog.ObjectID) (catalog.Schedule, bool) {
-	if sc == nil {
-		return catalog.Schedule{}, false
-	}
 	d := sc.defs[id]
 	if d == nil {
 		return catalog.Schedule{}, false

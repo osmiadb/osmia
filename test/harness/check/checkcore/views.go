@@ -102,6 +102,7 @@ type EventSchemaView interface {
 	EventsCatalog(tables *sqlmodel.Catalog, at logentry.LSN) (*sqlmodel.Catalog, error)
 	StreamTable(name string) (catalog.Table, bool)
 	StreamID(name string) (logentry.StreamID, bool)
+	StreamIDsOf(name string) iter.Seq[logentry.StreamID]
 	StreamName(id logentry.StreamID) (string, bool)
 	QueueDef(id catalog.ObjectID) (catalog.Queue, bool)
 	ConsumerDef(id ids.ObjectID) (catalog.Consumer, bool)
@@ -203,7 +204,6 @@ type StreamView interface {
 	EventTag(id [16]byte) (string, bool)
 	EventType(id [16]byte) (string, bool)
 	EventPayloadText(id [16]byte) (string, bool)
-	EventPayload(id [16]byte) ([]byte, bool)
 }
 
 // FenceWrite is a committed write or delete of a tenant_fence key.

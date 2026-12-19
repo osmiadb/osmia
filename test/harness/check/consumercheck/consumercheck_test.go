@@ -58,6 +58,31 @@ type consumerHistory struct {
 	now int64
 }
 
+var _ Hooks = (*consumerHistory)(nil)
+
+func (h *consumerHistory) LoadEmits(int, int, checkcore.WantEvent, *syntax.Emit, []history.Value) ([]checkcore.WantEvent, error) {
+	return nil, nil
+}
+
+func (h *consumerHistory) QuietWindows() func(i int) (lo, hi logentry.LSN, ok bool) {
+	return func(i int) (logentry.LSN, logentry.LSN, bool) {
+		if h.streams.lastLSN > 0 && i >= 0 && i < len(h.hi.Ops) && h.hi.Ops[i].Request != nil && h.hi.Ops[i].Request.Life > 0 {
+			return h.streams.lastLSN, h.streams.lastLSN, true
+		}
+		return 0, 0, false
+	}
+}
+
+func (h *consumerHistory) CommitResults(lsn logentry.LSN, op int) (int, []history.StepResult, bool) {
+	if sends := h.hi.SendsOf[lsn]; len(sends) == 1 {
+		op = sends[0]
+	}
+	if op < 0 || op >= len(h.hi.Ops) || h.hi.Ops[op].Response == nil {
+		return op, nil, false
+	}
+	return op, h.hi.Ops[op].Response.Results, true
+}
+
 func (h *consumerHistory) env() Env {
 	return Env{
 		History:     h.hi,
@@ -68,23 +93,7 @@ func (h *consumerHistory) env() Env {
 		Fences:      h.fences,
 		Findings:    &h.f,
 		Consumes:    h.consumes,
-		QuietWindows: func() func(i int) (lo, hi logentry.LSN, ok bool) {
-			return func(i int) (logentry.LSN, logentry.LSN, bool) {
-				if h.streams.lastLSN > 0 && i >= 0 && i < len(h.hi.Ops) && h.hi.Ops[i].Request != nil && h.hi.Ops[i].Request.Life > 0 {
-					return h.streams.lastLSN, h.streams.lastLSN, true
-				}
-				return 0, 0, false
-			}
-		},
-		CommitResults: func(lsn logentry.LSN, op int) (int, []history.StepResult, bool) {
-			if sends := h.hi.SendsOf[lsn]; len(sends) == 1 {
-				op = sends[0]
-			}
-			if op < 0 || op >= len(h.hi.Ops) || h.hi.Ops[op].Response == nil {
-				return op, nil, false
-			}
-			return op, h.hi.Ops[op].Response.Results, true
-		},
+		Hooks:       h,
 	}
 }
 

@@ -56,17 +56,8 @@ func NewChecker() Checker {
 	}
 }
 
-func (c *Checker) ensureInit() {
-	if c.log == nil {
-		*c = NewChecker()
-	}
-}
-
 // FenceAt returns the fence of tenant ref after entries up to lsn, if any.
 func (c *Checker) FenceAt(ref string, lsn logentry.LSN) (keyspace.TenantFence, bool) {
-	if c == nil {
-		return keyspace.TenantFence{}, false
-	}
 	var out opt.Val[keyspace.TenantFence]
 	for _, at := range c.log[ref] {
 		if at.lsn > lsn {
@@ -79,9 +70,6 @@ func (c *Checker) FenceAt(ref string, lsn logentry.LSN) (keyspace.TenantFence, b
 
 // CurrentFence returns the fence of tenant ref after the entries applied so far.
 func (c *Checker) CurrentFence(ref string) (keyspace.TenantFence, bool) {
-	if c == nil {
-		return keyspace.TenantFence{}, false
-	}
 	entries := c.log[ref]
 	if len(entries) == 0 {
 		return keyspace.TenantFence{}, false
@@ -92,27 +80,13 @@ func (c *Checker) CurrentFence(ref string) (keyspace.TenantFence, bool) {
 // IsSetting reports whether the entry currently being applied sets ref's fence
 // to a different token digest.
 func (c *Checker) IsSetting(ref string) bool {
-	return c != nil && c.setting[ref]
+	return c.setting[ref]
 }
 
 // HasAnySetting reports whether the entry currently being applied changes any
 // tenant's fence token digest.
 func (c *Checker) HasAnySetting() bool {
-	return c != nil && len(c.setting) > 0
-}
-
-// Blocks reports whether tn rejects deliveries during the entry currently being
-// applied: it had a fence before the entry or the entry sets a new digest.
-func (c *Checker) Blocks(tn keyspace.Tenant) bool {
-	if c == nil {
-		return false
-	}
-	ref := checkcore.GroupRef(tn)
-	if ref == "" {
-		return false
-	}
-	_, has := c.CurrentFence(ref)
-	return has || c.setting[ref]
+	return len(c.setting) > 0
 }
 
 func fenceRef(key string) (string, error) {
@@ -227,7 +201,6 @@ func describeToken(r fenceRequest) string {
 // Begin records the tenants whose fence the entry being applied sets to a new
 // digest, before Consumer checks inspect FenceView.
 func (c *Checker) Begin(writes []checkcore.FenceWrite) {
-	c.ensureInit()
 	clear(c.setting)
 	for _, w := range writes {
 		if w.Deleted {
@@ -251,7 +224,6 @@ func (c *Checker) Begin(writes []checkcore.FenceWrite) {
 // lsn (for operation i, or -1 for an unmarked entry) and appends the new fence
 // transitions.
 func (c *Checker) Apply(h *checkcore.HistoryIndex, idem *checkcore.IdempotencyIndex, f *checkcore.Findings, lsn logentry.LSN, i int, writes []checkcore.FenceWrite, ranges []logentry.TableDeleteRange) {
-	c.ensureInit()
 	clear(c.setting)
 	for _, r := range ranges {
 		span := keyspace.Span{Start: r.Lower, End: r.Upper}
@@ -404,7 +376,6 @@ func tenantWindow(h *checkcore.HistoryIndex, idem *checkcore.IdempotencyIndex, i
 // Check validates requests without a committed entry and Consumer settlement
 // TENANT_FENCED refusals against the fence windows recorded in c.
 func (c *Checker) Check(h *checkcore.HistoryIndex, idem *checkcore.IdempotencyIndex, m checkcore.ModelView, f *checkcore.Findings, consumes []history.ConsumeRecord) {
-	c.ensureInit()
 	if len(c.log) == 0 && !slices.ContainsFunc(h.Ops, func(op history.Op) bool { return op.Reason == reasons.TenantFenced.Reason() }) &&
 		!slices.ContainsFunc(consumes, func(rc history.ConsumeRecord) bool {
 			return rc.Settle != nil && rc.Settle.Reason == reasons.TenantFenced.Reason()

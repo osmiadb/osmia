@@ -18,25 +18,37 @@ import (
 
 const StatePaused = checkcore.StatePaused
 
-func isConsumerKey(key []byte) bool                    { return consumercheck.IsConsumerKey(key) }
-func isConsumerRange(r logentry.TableDeleteRange) bool { return consumercheck.IsConsumerRange(r) }
 func ConsumerRead(s syntax.Statement) (consumer string, ok bool) {
 	return checkcore.ConsumerRead(s)
 }
 
+type consumerHooks struct{ c *TxChecker }
+
+var _ consumercheck.Hooks = consumerHooks{}
+
+func (h consumerHooks) LoadEmits(i, j int, w checkcore.WantEvent, s *syntax.Emit, params []history.Value) ([]checkcore.WantEvent, error) {
+	return h.c.loadEmits(i, j, w, s, params)
+}
+
+func (h consumerHooks) QuietWindows() func(i int) (lo, hi logentry.LSN, ok bool) {
+	return h.c.quietWindows()
+}
+
+func (h consumerHooks) CommitResults(lsn logentry.LSN, op int) (int, []history.StepResult, bool) {
+	return h.c.commitResults(lsn, op)
+}
+
 func (c *TxChecker) consumerEnv() consumercheck.Env {
 	return consumercheck.Env{
-		History:       c.historyIndex(),
-		Idem:          &c.idem,
-		Model:         c.modelView(),
-		EventSchema:   eventSchemaView{c: c},
-		Streams:       &c.streams,
-		Fences:        &c.fences,
-		Findings:      &c.findings,
-		Consumes:      c.consumes,
-		LoadEmits:     c.loadEmits,
-		QuietWindows:  c.quietWindows,
-		CommitResults: c.commitResults,
+		History:     c.historyIndex(),
+		Idem:        &c.idem,
+		Model:       c.modelView(),
+		EventSchema: eventSchemaView{c: c},
+		Streams:     &c.streams,
+		Fences:      &c.fences,
+		Findings:    &c.findings,
+		Consumes:    c.consumes,
+		Hooks:       consumerHooks{c: c},
 	}
 }
 
@@ -54,8 +66,6 @@ func (c *TxChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 		Queues:        ch.queues,
 		ScheduleNames: ch.scheduleNames,
 		Schedules:     ch.schedules,
-		Records:       ch.records,
-		Dropped:       ch.droppedObjects,
 	})
 }
 

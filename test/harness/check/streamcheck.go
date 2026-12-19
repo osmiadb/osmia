@@ -1,6 +1,7 @@
 package check
 
 import (
+	"iter"
 	"slices"
 	"time"
 
@@ -13,50 +14,20 @@ import (
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
-type wantEvent = checkcore.WantEvent
-
-func isStreamKey(key []byte) bool                    { return streamcheck.IsStreamKey(key) }
-func isStreamRange(r logentry.TableDeleteRange) bool { return streamcheck.IsStreamRange(r) }
-func droppedObject(key []byte) (catalog.ObjectID, bool) {
-	return streamcheck.DroppedObject(key)
-}
-func sameStream(s *syntax.CreateStream, d *catalog.Stream) error {
-	return streamcheck.SameStream(s, d)
-}
-func sameQueue(s *syntax.CreateQueue, d *catalog.Queue) error {
-	return streamcheck.SameQueue(s, d)
-}
 func EventText(e logentry.StreamEvent) (typ, payload string) {
 	return checkcore.EventText(e)
 }
 func PayloadTag(p []byte) string {
 	return checkcore.PayloadTag(p)
 }
-func eventSize(e logentry.StreamEvent) uint64 {
-	return checkcore.EventSize(e)
-}
 func EventIDText(id [16]byte) string {
 	return checkcore.EventIDText(id)
-}
-func describeTenant(has bool, tn string) string {
-	return checkcore.DescribeTenant(has, tn)
 }
 func StreamRead(s syntax.Statement) (name string, scheduled, ok bool) {
 	return checkcore.StreamRead(s)
 }
-func onlyStreamReads(stmts []syntax.Statement) bool {
-	return checkcore.OnlyStreamReads(stmts)
-}
-func selectsAll(q *syntax.Query) bool {
-	return checkcore.SelectsAll(q)
-}
-func wholeRead(q *syntax.Query, step history.Step) bool {
-	return checkcore.WholeRead(q, step)
-}
 
-type readEvent = streamcheck.ReadEvent
-
-func (c *TxChecker) checkReadOrder(i, j int, name string, read []readEvent) {
+func (c *TxChecker) checkReadOrder(i, j int, name string, read []streamcheck.ReadEvent) {
 	c.streams.CheckReadOrder(c.streamEnv(), i, j, name, read)
 }
 
@@ -68,35 +39,54 @@ func (c *TxChecker) checkExtends() {
 	c.streams.CheckExtends(c.streamEnv())
 }
 
-func (c *TxChecker) loadEmits(i, j int, w wantEvent, s *syntax.Emit, params []history.Value) ([]wantEvent, error) {
+func (c *TxChecker) loadEmits(i, j int, w checkcore.WantEvent, s *syntax.Emit, params []history.Value) ([]checkcore.WantEvent, error) {
 	return c.streams.LoadEmits(c.streamEnv(), i, j, w, s, params)
 }
 
-func eventHeldScope(ev checkcore.StreamEventView) []checkcore.HeldScope {
+func eventHeldScope(ev checkcore.StreamEventView) [2]checkcore.HeldScope {
 	var ts checkcore.HeldScope = checkcore.NoTenantHeld{}
 	if tn, ok := ev.Tenant.Get(); ok {
 		ts = checkcore.TenantHeld{Tenant: tn}
 	}
-	return []checkcore.HeldScope{checkcore.AllHeld{}, ts}
+	return [2]checkcore.HeldScope{checkcore.AllHeld{}, ts}
+}
+
+type streamHooks struct{ c *TxChecker }
+
+var _ streamcheck.Hooks = streamHooks{}
+
+func (h streamHooks) CommitStatements(i int) ([]history.Step, []syntax.Statement, error) {
+	return h.c.commitStatements(i)
+}
+
+func (h streamHooks) AlterEmits(i, j int, w checkcore.WantEvent, s *syntax.Emit, params []history.Value) ([]checkcore.WantEvent, error) {
+	return h.c.alterEmits(i, j, w, s, params)
+}
+
+func (h streamHooks) AlterEventContent(lsn logentry.LSN, ev checkcore.StreamEventView, payload []byte, w checkcore.WantEvent) checkcore.WantEvent {
+	return h.c.alterEventContent(lsn, ev, payload, w)
+}
+
+func (h streamHooks) CheckEventLimits(lsn logentry.LSN, appended iter.Seq[checkcore.StreamEventView]) {
+	h.c.checkEventLimits(&h.c.streams, lsn, appended)
+}
+
+func (h streamHooks) DLQInserts(i int) ([]checkcore.WantEvent, error) {
+	return h.c.consumers.DLQInserts(h.c.consumerEnv(), i)
+}
+
+func (h streamHooks) EmitCommitCandidates(i int, done []int) []logentry.LSN {
+	return h.c.emitCommitCandidates(i, done)
 }
 
 func (c *TxChecker) streamEnv() streamcheck.Env {
 	return streamcheck.Env{
-		History:           c.historyIndex(),
-		Idem:              &c.idem,
-		Purges:            c.purgeIndex(),
-		Model:             c.modelView(),
-		Findings:          &c.findings,
-		CommitStatements:  c.commitStatements,
-		AlterEmits:        c.alterEmits,
-		AlterEventContent: c.alterEventContent,
-		CheckEventLimits: func(lsn logentry.LSN, appended []checkcore.StreamEventView) {
-			c.checkEventLimits(&c.streams, lsn, appended)
-		},
-		DLQInserts: func(i int) ([]checkcore.WantEvent, error) {
-			return c.consumers.DLQInserts(c.consumerEnv(), i)
-		},
-		EmitCommitCandidates: c.emitCommitCandidates,
+		History:  c.historyIndex(),
+		Idem:     &c.idem,
+		Purges:   c.purgeIndex(),
+		Model:    c.modelView(),
+		Findings: &c.findings,
+		Hooks:    streamHooks{c: c},
 	}
 }
 

@@ -423,7 +423,7 @@ func (sc *Checker) batchEvents(env Env, i int) ([]wantEvent, []truncation, error
 	op := env.History.Ops[i]
 	var out []wantEvent
 	var cuts []truncation
-	steps, stmts, err := env.CommitStatements(i)
+	steps, stmts, err := env.Hooks.CommitStatements(i)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -441,13 +441,12 @@ func (sc *Checker) batchEvents(env Env, i int) ([]wantEvent, []truncation, error
 				return nil, nil, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
 			}
 			w.Step = j
-			emits := func(i, j int, w wantEvent, s *syntax.Emit, params []history.Value) ([]wantEvent, error) {
-				return sc.LoadEmits(env, i, j, w, s, params)
-			}
+			var ws []wantEvent
 			if checkcore.IsAlterEventsName(w.Stream) {
-				emits = env.AlterEmits
+				ws, err = env.Hooks.AlterEmits(i, j, w, s, params)
+			} else {
+				ws, err = sc.LoadEmits(env, i, j, w, s, params)
 			}
-			ws, err := emits(i, j, w, s, params)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -469,7 +468,7 @@ func (sc *Checker) batchEvents(env Env, i int) ([]wantEvent, []truncation, error
 			cuts = append(cuts, truncation{step: j, hasTenant: true, tenant: tn})
 		}
 	}
-	inserts, err := env.DLQInserts(i)
+	inserts, err := env.Hooks.DLQInserts(i)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -763,7 +762,6 @@ func EmitOf(s *syntax.Emit, params []history.Value) (wantEvent, error) {
 // operation of the batch of the entry, or -1 for an entry without a batch.
 // It returns an error for an entry that the checks cannot read.
 func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) error {
-	sc.ensureInit()
 	sc.lastLSN = lsn
 	for name, id := range ch.StreamNames {
 		sc.names[logentry.StreamID(id)] = name
@@ -879,12 +877,18 @@ func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 		var altStored []*committedEvent
 		for _, ce := range appended {
 			if name := sc.names[ce.stream]; ce.delivered && checkcore.IsAlterEventsName(name) {
-				env.AlterEventContent(lsn, streamEventView(ce), ce.event.Payload, sc.eventContent(name, ce.event))
+				env.Hooks.AlterEventContent(lsn, streamEventView(ce), ce.event.Payload, sc.eventContent(name, ce.event))
 				altStored = append(altStored, ce)
 			}
 		}
-		if env.CheckEventLimits != nil {
-			env.CheckEventLimits(lsn, streamEventViews(altStored))
+		if len(altStored) > 0 && env.Hooks != nil {
+			env.Hooks.CheckEventLimits(lsn, func(yield func(checkcore.StreamEventView) bool) {
+				for _, ce := range altStored {
+					if !yield(streamEventView(ce)) {
+						return
+					}
+				}
+			})
 		}
 		appended = slices.DeleteFunc(slices.Clone(appended), func(ce *committedEvent) bool { return checkcore.IsCronTick(streamEventView(ce).Tick) || ce.delivered })
 		if len(appended) > 0 {
@@ -893,8 +897,8 @@ func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 		return nil
 	}
 	err = sc.checkBatchEvents(env, lsn, i, appended)
-	if env.CheckEventLimits != nil {
-		env.CheckEventLimits(lsn, streamEventViews(appended))
+	if env.Hooks != nil {
+		env.Hooks.CheckEventLimits(lsn, sc.AppendedAt(lsn))
 	}
 	return err
 }
@@ -1083,7 +1087,7 @@ func (sc *Checker) checkBatchEvents(env Env, lsn logentry.LSN, i int, appended [
 	for _, ce := range appended {
 		w := sc.eventContent(sc.names[ce.stream], ce.event)
 		if checkcore.IsAlterEventsName(w.Stream) {
-			w = env.AlterEventContent(lsn, streamEventView(ce), ce.event.Payload, w)
+			w = env.Hooks.AlterEventContent(lsn, streamEventView(ce), ce.event.Payload, w)
 		}
 		got[w] = append(got[w], ce)
 		opTn, hasTn := op.Request.Tenant.Get()
@@ -1161,7 +1165,7 @@ func (sc *Checker) CheckEmitResults(env Env) error {
 		if op.Outcome != history.OK || op.Response == nil || len(op.Response.Emits) == 0 {
 			continue
 		}
-		cands := env.EmitCommitCandidates(i, done)
+		cands := env.Hooks.EmitCommitCandidates(i, done)
 		if len(cands) == 0 {
 			continue
 		}
@@ -1262,7 +1266,7 @@ func (sc *Checker) checkReturnedReceipts(env Env, done []int) {
 		if op.Outcome != history.OK || len(res) != len(env.History.Statements[i]) {
 			continue
 		}
-		cands := env.EmitCommitCandidates(i, done)
+		cands := env.Hooks.EmitCommitCandidates(i, done)
 		if len(cands) == 0 {
 			continue
 		}

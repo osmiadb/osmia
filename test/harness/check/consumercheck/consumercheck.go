@@ -579,7 +579,7 @@ type dlqInsert struct {
 // dead_letters() that the load writes, each with a parameter.
 var dlqSystemColumns = []string{"_ordering_key", "_name", "_headers", "_dead_letter_reason", "_last_error", "_deliver_count", "_redrive_count", "_defer_count"}
 
-// dlqInserts returns the events that the INSERT INTO dead_letters()
+// eachDLQInsert calls fn with each event that the INSERT INTO dead_letters()
 // statements of operation i put in DLQs, in their order: for each row of
 // VALUES, or of the elements of the array of a standalone unnest of its
 // query, the event of the Stream of the Consumer, or of the Queue, with the
@@ -588,9 +588,8 @@ var dlqSystemColumns = []string{"_ordering_key", "_name", "_headers", "_dead_let
 // the definition gives an event that says so, which no committed event has,
 // and a statement with ON ROW ERROR SKIP gives no event of such a row. It
 // returns an error that sqlmodel.NotRun reports for another form.
-func (cc *Checker) dlqInserts(env Env, i int) ([]dlqInsert, error) {
+func (cc *Checker) eachDLQInsert(env Env, i int, fn func(dlqInsert)) error {
 	op := env.History.Ops[i]
-	var out []dlqInsert
 	for j, st := range env.History.Statements[i] {
 		s, ok := st.(*syntax.Insert)
 		if !ok || s.DeadLetters == nil {
@@ -599,15 +598,15 @@ func (cc *Checker) dlqInserts(env Env, i int) ([]dlqInsert, error) {
 		tn, _ := op.Request.Tenant.Get()
 		rows, err := cc.dlqRows(env, i, j, s, op.Request.Steps()[j].Params, tn)
 		if err != nil {
-			return nil, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
+			return fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
 		}
 		for _, r := range rows {
 			if !r.failed {
-				out = append(out, r.d)
+				fn(r.d)
 			}
 		}
 	}
-	return out, nil
+	return nil
 }
 
 // dlqRow is an input row of an INSERT INTO dead_letters(): the event that it
@@ -622,7 +621,7 @@ type dlqRow struct {
 
 // dlqRows returns the input rows of the INSERT INTO dead_letters() s, the
 // statement j of operation i, or of no operation for i < 0, with the
-// parameters params in a batch of the tenant ref tn, as dlqInserts says. A
+// parameters params in a batch of the tenant ref tn, as eachDLQInsert says. A
 // _deliver_count of 0 fails its row with INVALID_VALUE. Without ON ROW ERROR
 // SKIP, a row that fails on the definition gives the event that says so,
 // which is not failed.
@@ -690,7 +689,7 @@ func (cc *Checker) dlqRows(env Env, i, j int, s *syntax.Insert, params []history
 				// The checks of the Streams judge the rows alone.
 				return nil, nil
 			}
-			ws, err := env.LoadEmits(i, j, w, emit, params)
+			ws, err := env.Hooks.LoadEmits(i, j, w, emit, params)
 			if err != nil {
 				return nil, err
 			}
@@ -1027,7 +1026,6 @@ func settleActionOf(s *syntax.Settle) string {
 // the lone settlements of the record of the Consumers that succeeded or
 // whose outcome is unknown.
 func (cc *Checker) ReadSettlements(h *checkcore.HistoryIndex, consumes []history.ConsumeRecord) {
-	cc.ensureInit()
 	for i, op := range h.Ops {
 		var acts []settleAct
 		for j, s := range h.Statements[i] {
@@ -1092,7 +1090,6 @@ func (cc *Checker) def(id ids.ObjectID) *catalog.Consumer { return cc.defs[id] }
 // i, or of no batch when i is -1, to the state of the Consumers, and checks
 // each move of an event that the entry makes.
 func (cc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) error {
-	cc.ensureInit()
 	shard := env.History.ShardOf[lsn]
 	for name, id := range ch.ConsumerNames {
 		cc.names[id] = name
@@ -1343,11 +1340,11 @@ func (cc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 // gives each such delivery back (checkGiveBack). It notes the events of
 // such a tenant that wait for a redelivery.
 func (cc *Checker) checkFencedDeliveries(env Env, lsn logentry.LSN, s *cshard) {
-	if env.Fences == nil || !env.Fences.HasAnySetting() {
+	if !env.Fences.HasAnySetting() {
 		return
 	}
 	for _, g := range slices.SortedFunc(maps.Keys(s.groups), compareCGroups) {
-		if ref := checkcore.GroupRef(g.tenant); ref == "" || env.Fences == nil || !env.Fences.IsSetting(ref) {
+		if ref := checkcore.GroupRef(g.tenant); ref == "" || !env.Fences.IsSetting(ref) {
 			continue
 		}
 		st := s.groups[g]
@@ -1565,7 +1562,7 @@ func (cc *Checker) consumerMove(env Env, lsn logentry.LSN, i int, shard ids.Shar
 		}
 		if settled {
 			cc.checkSettleValid(env, lsn, i, g, ev, f, b.val.band, now, fromSettle)
-			if ref := checkcore.GroupRef(g.tenant); fromSettle && ref != "" && env.Fences != nil {
+			if ref := checkcore.GroupRef(g.tenant); fromSettle && ref != "" {
 				if _, fenced := env.Fences.CurrentFence(ref); fenced {
 					env.Findings.AddViolation("TN-4", "the committed entry at LSN %d settles the delivery of the event %s of the Consumer %s %s with a lone %s, which has no fence_token, and the tenant has a fence", lsn, tag, name, describeGroupTenant(g), action)
 				}
@@ -1664,7 +1661,7 @@ func (cc *Checker) consumerMove(env Env, lsn logentry.LSN, i int, shard ids.Shar
 // to the DLQ (EV-1).
 func (cc *Checker) checkGiveBack(env Env, lsn logentry.LSN, g cgroup, ev cevent, f consumerkey.ConsumerInflight, p consumerkey.ConsumerPending) {
 	name, tag := cc.consumerName(ev.consumer), eventTagOf(env.Streams, ev.id)
-	if ref := checkcore.GroupRef(g.tenant); ref == "" || env.Fences == nil || !env.Fences.IsSetting(ref) {
+	if ref := checkcore.GroupRef(g.tenant); ref == "" || !env.Fences.IsSetting(ref) {
 		env.Findings.AddViolation("EV-2", "the committed entry at LSN %d ends the delivery of the event %s to the Consumer %s %s, and makes it wait for a delivery again, with no settlement and no new fence of its tenant", lsn, tag, name, describeGroupTenant(g))
 		return
 	}
@@ -1685,22 +1682,25 @@ func (cc *Checker) checkGiveBack(env Env, lsn logentry.LSN, g cgroup, ev cevent,
 func (cc *Checker) checkDLQInsert(env Env, lsn logentry.LSN, i int, ev cevent, a cstate) {
 	name, tag := cc.consumerName(ev.consumer), eventTagOf(env.Streams, ev.id)
 	ce, hasEv := env.Streams.EventByID(ev.id)
-	var inserts []dlqInsert
+	payloadText, _ := env.Streams.EventPayloadText(ev.id)
+	var matched dlqInsert
+	var found bool
 	if i >= 0 {
-		var err error
-		if inserts, err = cc.dlqInserts(env, i); err != nil {
+		if err := cc.eachDLQInsert(env, i, func(d dlqInsert) {
+			if !found && d.target == name && hasEv && d.w.Payload == payloadText {
+				matched, found = d, true
+			}
+		}); err != nil {
 			env.Findings.AddViolation("", "the committed entry at LSN %d of operation %d puts the event %s in the DLQ of the Consumer %s, and the checks do not read its INSERT INTO dead_letters(): %v", lsn, env.History.Ops[i].ID, tag, name, err)
 			return
 		}
 	}
-	payloadText, _ := env.Streams.EventPayloadText(ev.id)
-	k := slices.IndexFunc(inserts, func(d dlqInsert) bool { return d.target == name && hasEv && d.w.Payload == payloadText })
-	if !hasEv || ce.LSN != lsn || k < 0 {
+	if !hasEv || ce.LSN != lsn || !found {
 		env.Findings.AddViolation("TX-2", "the committed entry at LSN %d puts the event %s in the DLQ of the Consumer %s, and no INSERT INTO dead_letters() of its batch emits it in that entry", lsn, tag, name)
 		return
 	}
 	cc.scenes[SceneDLQInserted]++
-	got, want := a.val.dlq, inserts[k].dlq
+	got, want := a.val.dlq, matched.dlq
 	if want.RedriveCount > 0 {
 		cc.redriven[ev] = want.RedriveCount
 	}
@@ -2063,7 +2063,7 @@ func (cc *Checker) checkDLQStatements(env Env, lsn logentry.LSN, i int, s *cshar
 // without results of its own.
 func (cc *Checker) checkDLQCounts(env Env) {
 	for _, d := range cc.dlqCounts {
-		i, got, ok := env.CommitResults(d.lsn, d.op)
+		i, got, ok := env.Hooks.CommitResults(d.lsn, d.op)
 		if !ok || d.step >= len(got) {
 			continue
 		}
@@ -2865,7 +2865,7 @@ func (cc *Checker) CheckReads(env Env) {
 	for id, name := range cc.names {
 		consumerIDs[name] = id
 	}
-	quiet := env.QuietWindows()
+	quiet := env.Hooks.QuietWindows()
 	for i, op := range env.History.Ops {
 		res := checkcore.Results(op)
 		for j, s := range env.History.Statements[i] {

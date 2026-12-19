@@ -72,7 +72,6 @@ func (f *fakeStreamView) EventTag(id [16]byte) (string, bool) {
 }
 func (f *fakeStreamView) EventType([16]byte) (string, bool)        { return "", false }
 func (f *fakeStreamView) EventPayloadText([16]byte) (string, bool) { return "", false }
-func (f *fakeStreamView) EventPayload([16]byte) ([]byte, bool)     { return nil, false }
 
 type fakeConsumerView struct {
 	pending map[[16]byte]bool
@@ -104,6 +103,15 @@ func (f *fakeStreamView) StreamID(name string) (logentry.StreamID, bool) {
 		}
 	}
 	return 0, false
+}
+func (f *fakeStreamView) StreamIDsOf(name string) iter.Seq[logentry.StreamID] {
+	return func(yield func(logentry.StreamID) bool) {
+		for id, n := range f.names {
+			if n == name && !yield(id) {
+				return
+			}
+		}
+	}
 }
 func (f *fakeStreamView) StreamName(id logentry.StreamID) (string, bool) {
 	n, ok := f.names[id]
@@ -697,5 +705,53 @@ func TestScheduleOracleWalksTheMinutesOfTheWallClock(t *testing.T) {
 	}
 	if _, err := scheduleOracle("* * * * *", "Europe/Paris", 0, 1); err == nil {
 		t.Error("the oracle walked a time zone with daylight saving time")
+	}
+}
+
+func TestCheckTickReadsAcceptsLowercaseTriggers(t *testing.T) {
+	cronID := [16]byte{1}
+	manualID := [16]byte{2}
+	atCron := time.Date(2026, 3, 1, 9, 1, 0, 0, time.UTC)
+	atManual := time.Date(2026, 3, 1, 9, 2, 0, 0, time.UTC)
+	sql := workload.UnsettledTicksSQL("s")
+	streams := &fakeStreamView{
+		byID: map[[16]byte]checkcore.StreamEventView{
+			cronID: {
+				ID:          cronID,
+				Stream:      logentry.StreamID(cronSchedID),
+				ScheduledAt: atCron.UnixMicro(),
+				Tick:        opt.Some(logentry.TickCron),
+			},
+			manualID: {
+				ID:          manualID,
+				Stream:      logentry.StreamID(cronSchedID),
+				ScheduledAt: atManual.UnixMicro(),
+				Tick:        opt.Some(logentry.TickManual),
+			},
+		},
+		names: map[logentry.StreamID]string{logentry.StreamID(cronSchedID): "s"},
+	}
+	sc := NewChecker()
+	sc.byName["s"] = []*scheduleTrack{{id: cronSchedID, name: "s"}}
+	var f checkcore.Findings
+	env := Env{
+		History: &checkcore.HistoryIndex{
+			Ops: []history.Op{{
+				ID:      1,
+				Outcome: history.OK,
+				Request: &history.Request{Body: history.QueryRequest{Step: history.Step{SQL: sql}}},
+				Response: &history.Response{Results: []history.StepResult{{Rows: [][]history.Value{
+					{history.UUIDValue(checkcore.EventIDText(cronID)), history.Uint64Value(1), history.TimestampValue(atCron.Unix(), int32(atCron.Nanosecond())), history.StringValue("cron"), history.StringValue("pending")},
+					{history.UUIDValue(checkcore.EventIDText(manualID)), history.Uint64Value(2), history.TimestampValue(atManual.Unix(), int32(atManual.Nanosecond())), history.StringValue("manual"), history.StringValue("pending")},
+				}}}},
+			}},
+		},
+		EventSchema: streams,
+		Streams:     streams,
+		Findings:    &f,
+	}
+	sc.checkTickReads(env)
+	if vs := f.Violations(); len(vs) != 0 {
+		t.Fatalf("checkTickReads reported %v for lowercase cron/manual triggers, want none", vs)
 	}
 }

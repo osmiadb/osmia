@@ -1,6 +1,8 @@
 package outboxcheck
 
 import (
+	"iter"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +22,7 @@ import (
 
 type fakeEventSchema struct {
 	streams map[string]logentry.StreamID
+	names   map[logentry.StreamID]string
 }
 
 func (f fakeEventSchema) EventsCatalog(*sqlmodel.Catalog, logentry.LSN) (*sqlmodel.Catalog, error) {
@@ -30,7 +33,26 @@ func (f fakeEventSchema) StreamID(name string) (logentry.StreamID, bool) {
 	id, ok := f.streams[name]
 	return id, ok
 }
+func (f fakeEventSchema) StreamIDsOf(name string) iter.Seq[logentry.StreamID] {
+	return func(yield func(logentry.StreamID) bool) {
+		if f.names != nil {
+			for id, n := range f.names {
+				if n == name && !yield(id) {
+					return
+				}
+			}
+			return
+		}
+		if id, ok := f.streams[name]; ok {
+			yield(id)
+		}
+	}
+}
 func (f fakeEventSchema) StreamName(id logentry.StreamID) (string, bool) {
+	if f.names != nil {
+		name, ok := f.names[id]
+		return name, ok
+	}
 	for name, sid := range f.streams {
 		if sid == id {
 			return name, true
@@ -120,6 +142,22 @@ func TestADropOutboxWithAnUnknownOutcomeHasNoEnd(t *testing.T) {
 	consumes[0].Control.Outcome = history.Unknown
 	if drops := outboxDrops(hi, schema, consumes); len(drops) != 1 || drops[0].end != 0 {
 		t.Errorf("outboxDrops() = %+v, want one drop with no end", drops)
+	}
+}
+
+func TestOutboxDropsIncludesHistoricalStreamIDsAfterDropAndRecreate(t *testing.T) {
+	_, hi, _, consumes := dropHistory(t, 2)
+	schema := fakeEventSchema{
+		streams: map[string]logentry.StreamID{"ev_t": 88},
+		names:   map[logentry.StreamID]string{77: "ev_t", 88: "ev_t", 99: "ev_other"},
+	}
+	drops := outboxDrops(hi, schema, consumes)
+	var got []logentry.StreamID
+	for _, d := range drops {
+		got = append(got, d.target)
+	}
+	if !slices.Equal(got, []logentry.StreamID{77, 88}) {
+		t.Fatalf("outboxDrops() targets = %v, want [77 88]", got)
 	}
 }
 

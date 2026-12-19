@@ -22,26 +22,9 @@ import (
 )
 
 func TestStreamViewAdaptersAndHeldScopes(t *testing.T) {
-	var nilView checkcore.StreamView = (*streamcheck.Checker)(nil)
+	sc := streamcheck.NewChecker()
 	var id [16]byte
 	id[0] = 0xaa
-	if _, ok := nilView.EventByID(id); ok {
-		t.Fatal("nil streamcheck.Checker EventByID returned ok=true")
-	}
-	if evs := slices.Collect(nilView.Events()); len(evs) != 0 {
-		t.Fatalf("nil streamcheck.Checker Events = %v, want empty", evs)
-	}
-	if evs := slices.Collect(nilView.AppendedAt(1)); len(evs) != 0 {
-		t.Fatalf("nil streamcheck.Checker AppendedAt = %v, want empty", evs)
-	}
-	if evs := slices.Collect(nilView.ScheduledOn("s1")); len(evs) != 0 {
-		t.Fatalf("nil streamcheck.Checker ScheduledOn = %v, want empty", evs)
-	}
-	if _, ok := nilView.HeldBytes(1, "s1", checkcore.AllHeld{}); ok {
-		t.Fatal("nil streamcheck.Checker HeldBytes returned ok=true")
-	}
-
-	sc := streamcheck.NewChecker()
 	sid := logentry.StreamID(7)
 	shard := ids.ShardID("shard-1")
 	ev := logentry.StreamEvent{
@@ -66,11 +49,22 @@ func TestStreamViewAdaptersAndHeldScopes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	schedKey, err := streamkey.StreamSchedByIDKey(ids.ObjectID(sid), keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), "t1"), id)
+	t1Keyspace := keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), "t1")
+	schedKey, err := streamkey.StreamSchedByIDKey(ids.ObjectID(sid), t1Keyspace, id)
 	if err != nil {
 		t.Fatal(err)
 	}
 	schedVal := streamkey.EncodeStreamScheduled(streamkey.StreamScheduled{StreamEventRef: streamkey.StreamEventRef{Pos: 0}, Seq: 42, VisibleAt: ids.EpochMicros(200)})
+	bySeq1, err := streamkey.StreamBySeqKey(ids.ObjectID(sid), t1Keyspace, 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bySeqVal1 := streamkey.EncodeStreamBySeqValue(streamkey.StreamBySeqValue{StreamEventRef: streamkey.StreamEventRef{Pos: 0, Size: 64}, EmittedAt: ids.EpochMicros(100), VisibleAt: ids.EpochMicros(200)})
+	bySeq2, err := streamkey.StreamBySeqKey(ids.ObjectID(sid), keyspace.NoTenant(), 43)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bySeqVal2 := streamkey.EncodeStreamBySeqValue(streamkey.StreamBySeqValue{StreamEventRef: streamkey.StreamEventRef{Pos: 1, Size: 64}, EmittedAt: ids.EpochMicros(200), VisibleAt: ids.EpochMicros(200)})
 	h := &checkcore.HistoryIndex{
 		ShardOf:    map[logentry.LSN]ids.ShardID{10: shard, 11: shard, 12: shard},
 		LeaderTime: map[logentry.LSN]time.Time{10: time.UnixMicro(100), 11: time.UnixMicro(150), 12: time.UnixMicro(200)},
@@ -83,6 +77,14 @@ func TestStreamViewAdaptersAndHeldScopes(t *testing.T) {
 		Events: []logentry.Mutation{
 			logentry.StreamAppend{Stream: sid, Position: 0, Events: [][]byte{b1}},
 			logentry.TablePut{Key: schedKey, Value: schedVal},
+			logentry.TablePut{Key: bySeq1, Value: bySeqVal1},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sc.Apply(env, 11, -1, streamcheck.ApplyChanges{
+		Events: []logentry.Mutation{
+			logentry.TableDelete{Key: bySeq1},
 		},
 	}); err != nil {
 		t.Fatal(err)
@@ -90,6 +92,7 @@ func TestStreamViewAdaptersAndHeldScopes(t *testing.T) {
 	if err := sc.Apply(env, 12, -1, streamcheck.ApplyChanges{
 		Events: []logentry.Mutation{
 			logentry.StreamAppend{Stream: sid, Position: 1, Events: [][]byte{b2}},
+			logentry.TablePut{Key: bySeq2, Value: bySeqVal2},
 		},
 	}); err != nil {
 		t.Fatal(err)
@@ -105,6 +108,12 @@ func TestStreamViewAdaptersAndHeldScopes(t *testing.T) {
 	}
 	if tn, hasTn := got.Tenant.Get(); !hasTn || tn != "t1" {
 		t.Fatalf("EventByID Tenant = %v, want Some(t1)", got.Tenant)
+	}
+	if held, hasHeld := got.HeldAt.Get(); !hasHeld || held != 10 {
+		t.Fatalf("EventByID HeldAt = %v, want Some(10)", got.HeldAt)
+	}
+	if rem, hasRem := got.RemovedAt.Get(); !hasRem || rem != 11 {
+		t.Fatalf("EventByID RemovedAt = %v, want Some(11)", got.RemovedAt)
 	}
 	if sched, hasSched := got.SchedAt.Get(); !hasSched || sched != 10 {
 		t.Fatalf("EventByID SchedAt = %v, want Some(10)", got.SchedAt)
@@ -125,8 +134,11 @@ func TestStreamViewAdaptersAndHeldScopes(t *testing.T) {
 	if sch := slices.Collect(v.ScheduledOn(shard)); len(sch) != 1 || sch[0].ID != id {
 		t.Fatalf("ScheduledOn = %+v, want single event %x", sch, id)
 	}
-	if n, ok := v.HeldBytes(sid, shard, checkcore.AllHeld{}); !ok || n != 64 {
-		t.Fatalf("HeldBytes(AllHeld) = %d, %t; want 64, true", n, ok)
+	if n, ok := v.HeldBytes(sid, shard, checkcore.AllHeld{}); !ok || n != 128 {
+		t.Fatalf("HeldBytes(AllHeld) = %d, %t; want 128, true", n, ok)
+	}
+	if n, ok := v.HeldBytes(sid, shard, checkcore.NoTenantHeld{}); !ok || n != 64 {
+		t.Fatalf("HeldBytes(NoTenantHeld) = %d, %t; want 64, true", n, ok)
 	}
 	if n, ok := v.HeldBytes(sid, shard, checkcore.TenantHeld{Tenant: "t1"}); !ok || n != 64 {
 		t.Fatalf("HeldBytes(TenantHeld(t1)) = %d, %t; want 64, true", n, ok)
@@ -140,17 +152,6 @@ func TestStreamViewAdaptersAndHeldScopes(t *testing.T) {
 }
 
 func TestFenceViewAdapters(t *testing.T) {
-	var nilView checkcore.FenceView = (*fencecheck.Checker)(nil)
-	if _, ok := nilView.FenceAt("t1", 5); ok {
-		t.Fatal("nil fencecheck.Checker FenceAt returned ok=true")
-	}
-	if _, ok := nilView.CurrentFence("t1"); ok {
-		t.Fatal("nil fencecheck.Checker CurrentFence returned ok=true")
-	}
-	if nilView.IsSetting("t1") || nilView.HasAnySetting() {
-		t.Fatal("nil fencecheck.Checker reported setting=true")
-	}
-
 	fc := fencecheck.NewChecker()
 	f1 := keyspace.TenantFence{FenceID: [16]byte{1}, TokenDigest: [32]byte{1}}
 	f2 := keyspace.TenantFence{FenceID: [16]byte{2}, TokenDigest: [32]byte{2}}
@@ -187,35 +188,16 @@ func TestFenceViewAdapters(t *testing.T) {
 }
 
 func TestConsumerAndModelViewAdapters(t *testing.T) {
-	var nilView checkcore.ConsumerView = (*consumercheck.Checker)(nil)
 	cid := ids.ObjectID(11)
 	qid := catalog.ObjectID(22)
 	var eid [16]byte
 	eid[0] = 0x55
-	if _, ok := nilView.ConsumerName(cid); ok {
-		t.Fatal("nil consumercheck.Checker ConsumerName returned ok=true")
-	}
-	if _, ok := nilView.ConsumerDef(cid); ok {
-		t.Fatal("nil consumercheck.Checker ConsumerDef returned ok=true")
-	}
-	if _, ok := nilView.QueueDef(qid); ok {
-		t.Fatal("nil consumercheck.Checker QueueDef returned ok=true")
-	}
-	if nilView.HasOneTenant("c1") {
-		t.Fatal("nil consumercheck.Checker HasOneTenant returned true")
-	}
-	if _, ok := nilView.AckedAt(cid, eid); ok {
-		t.Fatal("nil consumercheck.Checker AckedAt returned ok=true")
-	}
-	if _, ok := nilView.DeadAt(cid, eid); ok {
-		t.Fatal("nil consumercheck.Checker DeadAt returned ok=true")
-	}
-	if nilView.UnsettledTick(qid, eid) || nilView.UnsettledTicks(qid) != 0 {
-		t.Fatal("nil consumercheck.Checker reported unsettled ticks")
-	}
+	var ackID [16]byte
+	ackID[0] = 0x66
 
 	cc := consumercheck.NewChecker()
 	sc := streamcheck.NewChecker()
+	fc := fencecheck.NewChecker()
 	sch := schedulecheck.NewChecker()
 	var f checkcore.Findings
 	dlqKey, err := consumerkey.ConsumerDLQKey(cid, keyspace.NoTenant(), ids.EpochMicros(40), eid)
@@ -223,24 +205,53 @@ func TestConsumerAndModelViewAdapters(t *testing.T) {
 		t.Fatal(err)
 	}
 	dlqVal := consumerkey.EncodeConsumerDeadLetter(consumerkey.ConsumerDeadLetter{Reason: consumerkey.DeadLetterTerm})
+	ackEv := consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Size: 64}, Seq: 1, VisibleAt: ids.EpochMicros(38)}
+	pendKey, err := consumerkey.ConsumerPendingKey(cid, keyspace.NoTenant(), consumerkey.BandInStream, consumerkey.VisibleQueuePos(ackEv), ackID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pendVal := consumerkey.EncodeConsumerPending(consumerkey.ConsumerPending{Event: ackEv})
+	infKey, err := consumerkey.ConsumerInflightKey(cid, keyspace.NoTenant(), ackID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	infVal := consumerkey.EncodeConsumerInflight(consumerkey.ConsumerInflight{Event: ackEv, State: consumerkey.StateDelivering, DeliverCount: 1, Token: 9, DueAt: ids.EpochMicros(1000)})
+	receipt, err := streamkey.EncodeReceipt(streamkey.Receipt{Kind: streamkey.ReceiptDelivery, ObjectID: cid, EventID: ackID, Token: 9, Tenant: keyspace.NoTenant()})
+	if err != nil {
+		t.Fatal(err)
+	}
 	h := &checkcore.HistoryIndex{
-		ShardOf:    map[logentry.LSN]ids.ShardID{40: shardmap.GlobalID},
-		LeaderTime: map[logentry.LSN]time.Time{40: time.UnixMicro(40)},
+		ShardOf:    map[logentry.LSN]ids.ShardID{38: shardmap.GlobalID, 39: shardmap.GlobalID, 40: shardmap.GlobalID},
+		LeaderTime: map[logentry.LSN]time.Time{38: time.UnixMicro(38), 39: time.UnixMicro(39), 40: time.UnixMicro(40)},
 	}
 	cenv := consumercheck.Env{
 		History:  h,
 		Idem:     &checkcore.IdempotencyIndex{},
 		Streams:  &sc,
+		Fences:   &fc,
 		Findings: &f,
-		Consumes: []history.ConsumeRecord{{Kind: history.ConsumeDelivery, Consumer: "c1", OneTenant: "t1"}},
+		Consumes: []history.ConsumeRecord{
+			{Kind: history.ConsumeDelivery, Consumer: "c1", OneTenant: "t1"},
+			{Kind: history.ConsumeSettle, Consumer: "c1", Settle: &history.SettleRecord{Outcome: history.OK, Actions: []history.Settlement{{Action: history.SettleAck, Receipt: receipt}}, Reasons: []string{""}}},
+		},
 	}
 	cc.ReadSettlements(h, cenv.Consumes)
-	if err := cc.Apply(cenv, 40, -1, consumercheck.ApplyChanges{
+	if err := cc.Apply(cenv, 38, -1, consumercheck.ApplyChanges{
 		ConsumerNames: map[string]catalog.ObjectID{"c1": catalog.ObjectID(cid)},
 		Consumers:     map[catalog.ObjectID]*catalog.Consumer{catalog.ObjectID(cid): {ID: catalog.ObjectID(cid), StreamName: "s1"}},
 		StreamNames:   map[string]catalog.ObjectID{"q1": qid},
 		Queues:        map[catalog.ObjectID]*catalog.Queue{qid: {ID: qid, MaxSizeBytes: 512}},
-		CState:        []logentry.Mutation{logentry.TablePut{Key: dlqKey, Value: dlqVal}},
+		CState:        []logentry.Mutation{logentry.TablePut{Key: pendKey, Value: pendVal}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cc.Apply(cenv, 39, -1, consumercheck.ApplyChanges{
+		CState: []logentry.Mutation{logentry.TableDelete{Key: pendKey}, logentry.TablePut{Key: infKey, Value: infVal}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cc.Apply(cenv, 40, -1, consumercheck.ApplyChanges{
+		CState: []logentry.Mutation{logentry.TableDelete{Key: infKey}, logentry.TablePut{Key: dlqKey, Value: dlqVal}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -269,6 +280,9 @@ func TestConsumerAndModelViewAdapters(t *testing.T) {
 	}
 	if !cv.HasOneTenant("c1") || cv.HasOneTenant("c2") {
 		t.Fatal("HasOneTenant returned unexpected value")
+	}
+	if lsn, ok := cv.AckedAt(cid, ackID); !ok || lsn != 40 {
+		t.Fatalf("AckedAt = %d, %t; want 40, true", lsn, ok)
 	}
 	if lsn, ok := cv.DeadAt(cid, eid); !ok || lsn != 40 {
 		t.Fatalf("DeadAt = %d, %t; want 40, true", lsn, ok)

@@ -113,11 +113,11 @@ func GroupRef(tn keyspace.Tenant) string {
 func TickTrigger(t logentry.TickTrigger) string {
 	switch t {
 	case logentry.TickCron:
-		return "CRON"
+		return "cron"
 	case logentry.TickManual:
-		return "MANUAL"
+		return "manual"
 	}
-	return fmt.Sprintf("<trigger %d>", t)
+	return fmt.Sprintf("<the trigger %d>", t)
 }
 
 // MicrosText returns the text of a time in microseconds since the Unix

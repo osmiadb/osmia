@@ -201,6 +201,10 @@ func (e eventSchemaView) StreamID(name string) (logentry.StreamID, bool) {
 	return e.c.streams.StreamID(name)
 }
 
+func (e eventSchemaView) StreamIDsOf(name string) iter.Seq[logentry.StreamID] {
+	return e.c.streams.StreamIDsOf(name)
+}
+
 func (e eventSchemaView) StreamName(id logentry.StreamID) (string, bool) {
 	return e.c.streams.StreamName(id)
 }

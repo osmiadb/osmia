@@ -20,8 +20,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
-func TickTag(id string) string               { return checkcore.TickTag(id) }
-func changesSchedules(e logentry.Entry) bool { return schedulecheck.ChangesSchedules(e) }
+func TickTag(id string) string { return checkcore.TickTag(id) }
 
 func (c *TxChecker) scheduleEnv() schedulecheck.Env {
 	return schedulecheck.Env{

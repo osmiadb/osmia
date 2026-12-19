@@ -864,20 +864,26 @@ func (d *streamDecider) deliveryFull(s *runStream, t *runTenant, lim commitreque
 	return dberr.New(reasons.BufferFull, fmt.Sprintf("the %s %s has %d bytes of events on the shard that it cannot delete, and an event of EMIT ASYNC INTO of %d bytes would pass its max_size of %d bytes", kind, name, used, size, most), meta...)
 }
 
-// AllocSeq allocates the next sequence number and stream-layer position for
-// ev without indexing it into visible or scheduled indexes (used by DLQ insert).
-func (d *streamDecider) AllocSeq(id logentry.StreamID, ev *logentry.StreamEvent) kvstage.Step[allocatedEvent] {
+// PreloadAllocSeq gathers the shard stats and stream end needed by AllocSeq.
+func (d *streamDecider) PreloadAllocSeq(id logentry.StreamID) kvstage.Step[struct{}] {
 	s := d.stream(id)
 	var initG kvstage.PreloadGather
 	if _, ab, ok := kvstage.Gather(&initG, d.shardStats(s)); !ok && ab.IsFault() {
-		return ab.Into[allocatedEvent]()
+		return ab.Into[struct{}]()
 	}
 	if _, ab, ok := kvstage.Gather(&initG, d.streamEnd(s)); !ok && ab.IsFault() {
+		return ab.Into[struct{}]()
+	}
+	return initG.Done()
+}
+
+// AllocSeq allocates the next sequence number and stream-layer position for
+// ev without indexing it into visible or scheduled indexes (used by DLQ insert).
+func (d *streamDecider) AllocSeq(id logentry.StreamID, ev *logentry.StreamEvent) kvstage.Step[allocatedEvent] {
+	if _, ab, ok := d.PreloadAllocSeq(id).Unwrap(); !ok {
 		return ab.Into[allocatedEvent]()
 	}
-	if _, ab, ok := initG.Done().Unwrap(); !ok {
-		return ab.Into[allocatedEvent]()
-	}
+	s := d.stream(id)
 	seq := s.shard.NextSeq
 	if seq == math.MaxUint64 {
 		return kvstage.Fault[allocatedEvent](dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("the stream has given every sequence number up to the limit of %d on the shard, so it takes no more events", uint64(math.MaxUint64))))

@@ -1367,3 +1367,22 @@ func TestCommitThatFailsAfterTheAppendLeavesNoWait(t *testing.T) {
 		t.Fatalf("%d waits for entries stay after the failed commit, want 0", left)
 	}
 }
+
+func TestInterleavedEmitsKeepStreamOpsOrder(t *testing.T) {
+	e := newOutboxEnv("shard_1", 0)
+	a := e.emitTo(shopT, outboxTarget, 10)
+	a.Payload.EventID = [16]byte{1}
+	b := e.emit(outboxTarget, "acme", 10, commitrequest.StreamLimits{})
+	b.Event.EventID = [16]byte{2}
+	c := e.emitTo(shopT, outboxTarget, 10)
+	c.Payload.EventID = [16]byte{3}
+	ans := e.must(t, acme, time.Time{}, a, b, c)
+	got := make([][16]byte, len(ans.Emits))
+	for i, em := range ans.Emits {
+		got[i] = em.EventID
+	}
+	want := [][16]byte{a.Payload.EventID, b.Event.EventID, c.Payload.EventID}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ans.Emits IDs = %x, want %x", got, want)
+	}
+}

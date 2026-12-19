@@ -675,6 +675,34 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 			t.Fatalf("second Sweep after 1 preload round = (ok=%v, abort=%v), want ready (remaining wants=%d)", ok, ab.Err(), loads.kv.WantCount())
 		}
 	})
+
+	t.Run("dlq/insertDLQ", func(t *testing.T) {
+		store := newStepMapStore()
+		const cid, sid = ids.ObjectID(110), logentry.StreamID(110)
+		set := newTestSet().add(stepConsumer(cid, sid))
+		tn := testStepTenant(1)
+		store.data[string(consumerkey.ConsumerShardMetaKey(cid))] = consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{BackfillDone: true})
+		store.data[string(stepMust(consumerkey.ConsumerTenantStatsKey(cid, tn)))] = consumerkey.EncodeConsumerTenantStats(consumerkey.ConsumerTenantStats{})
+		store.data[string(streamkey.StreamShardStatsKey(sid))] = streamkey.EncodeStreamShardStats(streamkey.StreamShardStats{NextSeq: 1})
+		store.data[string(streamkey.StreamEndKey(sid))] = streamEndValue(0)
+		c := newStepCache(set)
+		loads := newStreamLoads()
+		loads.kv.WantPoint(stepMust(consumerkey.ConsumerTenantStatsKey(cid, tn)))
+		loads.kv.WantPoint(stepMust(consumerkey.ConsumerHeldPosKey(cid, tn, consumerkey.HeldByDLQ, 0)))
+		if err := c.preload(t.Context(), loads, store.read); err != nil {
+			t.Fatal(err)
+		}
+		store.rounds = 0
+		op := commitrequest.ConsumerInsertDLQ{
+			Consumer: cid,
+			Stream:   sid,
+			Reason:   consumerkey.DeadLetterTerm,
+			Event:    logentry.StreamEvent{EventID: stepEventID(1), HasTenant: true, TenantTypeID: 1, Tenant: "tenant-01", Payload: []byte("p")},
+		}
+		assertOneRound(t, store, c, loads, func(r *runCoord) kvstage.Step[struct{}] {
+			return r.con.insertDLQ(op)
+		})
+	})
 }
 
 func TestDecodeFaultNeverMasksAsPreloadMiss(t *testing.T) {
@@ -876,6 +904,55 @@ func TestDecodeFaultNeverMasksAsPreloadMiss(t *testing.T) {
 		if _, _, st := r.con.backfillEntries(rc, sid, tn, entries, 1); !isFaultForTest(st) {
 			_, ab, ok := st.Unwrap()
 			t.Fatalf("backfillEntries = (ok=%v, abort=%v), want immediate Fault", ok, ab.Err())
+		}
+	})
+
+	t.Run("insertDLQ/corruptShardStats", func(t *testing.T) {
+		store := newStepMapStore()
+		const cid, sid = ids.ObjectID(111), logentry.StreamID(111)
+		set := newTestSet().add(stepConsumer(cid, sid))
+		store.data[string(streamkey.StreamShardStatsKey(sid))] = corrupt
+		c := newStepCache(set)
+		loads := newStreamLoads()
+		loads.kv.WantPoint(streamkey.StreamShardStatsKey(sid))
+		loads.kv.WantPoint(streamkey.StreamEndKey(sid))
+		if err := c.preload(t.Context(), loads, store.read); err != nil {
+			t.Fatal(err)
+		}
+		r := newStepTestRun(c, loads, t0)
+		op := commitrequest.ConsumerInsertDLQ{
+			Consumer: cid,
+			Stream:   sid,
+			Reason:   consumerkey.DeadLetterTerm,
+			Event:    logentry.StreamEvent{EventID: stepEventID(1), HasTenant: true, TenantTypeID: 1, Tenant: "tenant-01", Payload: []byte("p")},
+		}
+		if _, ab, ok := r.con.insertDLQ(op).Unwrap(); ok || !ab.IsFault() {
+			t.Fatalf("insertDLQ with corrupt StreamShardStatsKey = (ok=%v, abort=%v), want immediate Fault", ok, ab.Err())
+		}
+	})
+
+	t.Run("insertDLQ/corruptStreamEnd", func(t *testing.T) {
+		store := newStepMapStore()
+		const cid, sid = ids.ObjectID(112), logentry.StreamID(112)
+		set := newTestSet().add(stepConsumer(cid, sid))
+		store.data[string(streamkey.StreamShardStatsKey(sid))] = streamkey.EncodeStreamShardStats(streamkey.StreamShardStats{NextSeq: 1})
+		store.data[string(streamkey.StreamEndKey(sid))] = corrupt
+		c := newStepCache(set)
+		loads := newStreamLoads()
+		loads.kv.WantPoint(streamkey.StreamShardStatsKey(sid))
+		loads.kv.WantPoint(streamkey.StreamEndKey(sid))
+		if err := c.preload(t.Context(), loads, store.read); err != nil {
+			t.Fatal(err)
+		}
+		r := newStepTestRun(c, loads, t0)
+		op := commitrequest.ConsumerInsertDLQ{
+			Consumer: cid,
+			Stream:   sid,
+			Reason:   consumerkey.DeadLetterTerm,
+			Event:    logentry.StreamEvent{EventID: stepEventID(1), HasTenant: true, TenantTypeID: 1, Tenant: "tenant-01", Payload: []byte("p")},
+		}
+		if _, ab, ok := r.con.insertDLQ(op).Unwrap(); ok || !ab.IsFault() {
+			t.Fatalf("insertDLQ with corrupt StreamEndKey = (ok=%v, abort=%v), want immediate Fault", ok, ab.Err())
 		}
 	})
 }

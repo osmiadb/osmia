@@ -134,7 +134,6 @@ type Decider struct {
 	delivered, discarded uint64
 	cause                string
 	more                 bool
-	emits                []commitrequest.AssignedEmit
 	// retire holds, by the tenant part of each receiver, the IDs of the
 	// events of the run whose records the receiver retires, in the order
 	// of the receivers in retireOrder.
@@ -173,9 +172,6 @@ func (d *Decider) DiscardCause() string { return d.cause }
 
 // More reports whether the run left follow-up work for the same operation.
 func (d *Decider) More() bool { return d.more }
-
-// Emits returns the AssignedEmits produced by OutboxEmit in this run.
-func (d *Decider) Emits() []commitrequest.AssignedEmit { return d.emits }
 
 // UsesOutbox reports whether op reads or writes outbox state: an outbox
 // operation or a TenantPurge.
@@ -526,33 +522,34 @@ func outboxQuotaError(reason reasons.Error, msg string) error {
 	return dberr.New(reason, msg, dberr.Field(reasons.MetadataLimit, outboxLimitName))
 }
 
-// Emit stages e in the outbox of sender src at the commit time of the run.
-func (d *Decider) Emit(e commitrequest.OutboxEmit, src keyspace.Tenant) kvstage.Step[struct{}] {
+// Emit stages e in the outbox of sender src at the commit time of the run and
+// returns its AssignedEmit in submission order.
+func (d *Decider) Emit(e commitrequest.OutboxEmit, src keyspace.Tenant) kvstage.Step[commitrequest.AssignedEmit] {
 	hour, ok := outboxkey.OutboxHour(d.now)
 	if !ok {
-		return kvstage.Fault[struct{}](fmt.Errorf("the commit time %d is before the Unix epoch, and an event of EMIT ASYNC INTO takes a later one", d.now))
+		return kvstage.Fault[commitrequest.AssignedEmit](fmt.Errorf("the commit time %d is before the Unix epoch, and an event of EMIT ASYNC INTO takes a later one", d.now))
 	}
 	epoch, err := d.emitEpoch()
 	if err != nil {
-		return kvstage.Fault[struct{}](err)
+		return kvstage.Fault[commitrequest.AssignedEmit](err)
 	}
 	g := outboxkey.OutboxGroup{Src: src, Dst: e.Dst, Target: e.Target}
 	size := outboxEventSize(e.Payload)
 	senderKey, err := outboxkey.OutboxSenderStatsKey(src)
 	if err != nil {
-		return kvstage.Fault[struct{}](err)
+		return kvstage.Fault[commitrequest.AssignedEmit](err)
 	}
 	var initG kvstage.PreloadGather
 	sender, ab, ok := kvstage.Gather(&initG, d.obStats(senderKey))
 	if !ok && ab.IsFault() {
-		return ab.Into[struct{}]()
+		return ab.Into[commitrequest.AssignedEmit]()
 	}
 	grp, ab, ok := kvstage.Gather(&initG, d.obGroup(g))
 	if !ok && ab.IsFault() {
-		return ab.Into[struct{}]()
+		return ab.Into[commitrequest.AssignedEmit]()
 	}
 	if _, ab, ok := initG.Done().Unwrap(); !ok {
-		return ab.Into[struct{}]()
+		return ab.Into[commitrequest.AssignedEmit]()
 	}
 	lim := d.cfg.limits
 	switch {
@@ -562,15 +559,15 @@ func (d *Decider) Emit(e commitrequest.OutboxEmit, src keyspace.Tenant) kvstage.
 			kind = "queue"
 		}
 		//msgcheck:allow the kind, the namespace, and the name of the target name an object, which an error can hold
-		return kvstage.Fault[struct{}](outboxQuotaError(reasons.TenantQuotaExceeded, fmt.Sprintf("the sender holds %d bytes of events of EMIT ASYNC INTO for the receiver of the %s %s.%s that are not delivered, and an event of %d bytes would pass the limit of %d bytes of one receiver and target", grp.meta.PendingBytes, kind, e.TargetSchema, e.TargetName, size, lim.Group)))
+		return kvstage.Fault[commitrequest.AssignedEmit](outboxQuotaError(reasons.TenantQuotaExceeded, fmt.Sprintf("the sender holds %d bytes of events of EMIT ASYNC INTO for the receiver of the %s %s.%s that are not delivered, and an event of %d bytes would pass the limit of %d bytes of one receiver and target", grp.meta.PendingBytes, kind, e.TargetSchema, e.TargetName, size, lim.Group)))
 	case src.HasTenant() && !fits(sender.Bytes, size, lim.Sender):
-		return kvstage.Fault[struct{}](outboxQuotaError(reasons.TenantQuotaExceeded, fmt.Sprintf("the sender tenant holds %d bytes of events of EMIT ASYNC INTO that are not delivered, and an event of %d bytes would pass the limit of %d bytes", sender.Bytes, size, lim.Sender)))
+		return kvstage.Fault[commitrequest.AssignedEmit](outboxQuotaError(reasons.TenantQuotaExceeded, fmt.Sprintf("the sender tenant holds %d bytes of events of EMIT ASYNC INTO that are not delivered, and an event of %d bytes would pass the limit of %d bytes", sender.Bytes, size, lim.Sender)))
 	case !src.HasTenant() && !fits(sender.Bytes, size, lim.Global):
-		return kvstage.Fault[struct{}](outboxQuotaError(reasons.BufferFull, fmt.Sprintf("the Global Shard holds %d bytes of events of EMIT ASYNC INTO that are not delivered, and an event of %d bytes would pass the limit of %d bytes", sender.Bytes, size, lim.Global)))
+		return kvstage.Fault[commitrequest.AssignedEmit](outboxQuotaError(reasons.BufferFull, fmt.Sprintf("the Global Shard holds %d bytes of events of EMIT ASYNC INTO that are not delivered, and an event of %d bytes would pass the limit of %d bytes", sender.Bytes, size, lim.Global)))
 	}
 	pos := outboxkey.OutboxPos{OriginShardMapEpoch: epoch, SourceLSN: uint64(d.next), EmitOrdinal: d.ordinal}
 	if d.ordinal == ^uint32(0) {
-		return kvstage.Fault[struct{}](errors.New("the entry has more events of EMIT ASYNC INTO than an order of an emit holds"))
+		return kvstage.Fault[commitrequest.AssignedEmit](errors.New("the entry has more events of EMIT ASYNC INTO than an order of an emit holds"))
 	}
 	d.ordinal++
 	d.usedLSN = true
@@ -578,37 +575,37 @@ func (d *Decider) Emit(e commitrequest.OutboxEmit, src keyspace.Tenant) kvstage.
 	p.EmittedAtMicros, p.OriginShardID = d.now, d.cfg.shardID
 	payload, err := outboxkey.EncodeOutboxPayload(p)
 	if err != nil {
-		return kvstage.Fault[struct{}](err)
+		return kvstage.Fault[commitrequest.AssignedEmit](err)
 	}
 	payloadKey, err := outboxkey.OutboxPayloadKey(hour, g, pos)
 	if err != nil {
-		return kvstage.Fault[struct{}](err)
+		return kvstage.Fault[commitrequest.AssignedEmit](err)
 	}
 	entryKey, err := outboxkey.OutboxEntryKey(g, pos)
 	if err != nil {
-		return kvstage.Fault[struct{}](err)
+		return kvstage.Fault[commitrequest.AssignedEmit](err)
 	}
 	if size > uint64(^uint32(0)) {
-		return kvstage.Fault[struct{}](fmt.Errorf("an event of EMIT ASYNC INTO of %d bytes, more than its entry holds", size))
+		return kvstage.Fault[commitrequest.AssignedEmit](fmt.Errorf("an event of EMIT ASYNC INTO of %d bytes, more than its entry holds", size))
 	}
 	d.stage.Put(payloadKey, payload, true)
 	d.stage.Put(entryKey, outboxkey.EncodeOutboxEntry(outboxkey.OutboxEntry{EmitHour: hour, EmittedAtMicros: d.now, EventID: p.EventID, RetainedSize: uint32(size)}), true)
 	var statG kvstage.PreloadGather
 	if _, ab, ok := kvstage.Gather(&statG, d.obAddStats(senderKey, 1, size, false)); !ok && ab.IsFault() {
-		return ab.Into[struct{}]()
+		return ab.Into[commitrequest.AssignedEmit]()
 	}
 	if _, ab, ok := kvstage.Gather(&statG, d.obAddStats(outboxkey.OutboxShardStatsKey(), 1, size, false)); !ok && ab.IsFault() {
-		return ab.Into[struct{}]()
+		return ab.Into[commitrequest.AssignedEmit]()
 	}
 	hourKey, err := outboxkey.OutboxSenderHourKey(src, hour)
 	if _, ab, ok := kvstage.Gather(&statG, d.obAddCount(hourKey, err, false, false)); !ok && ab.IsFault() {
-		return ab.Into[struct{}]()
+		return ab.Into[commitrequest.AssignedEmit]()
 	}
 	if _, ab, ok := kvstage.Gather(&statG, d.obAddCount(outboxkey.OutboxHourRefKey(hour), nil, false, true)); !ok && ab.IsFault() {
-		return ab.Into[struct{}]()
+		return ab.Into[commitrequest.AssignedEmit]()
 	}
 	if _, ab, ok := statG.Done().Unwrap(); !ok {
-		return ab.Into[struct{}]()
+		return ab.Into[commitrequest.AssignedEmit]()
 	}
 	if grp.has {
 		grp.meta.PendingCount++
@@ -617,14 +614,13 @@ func (d *Decider) Emit(e commitrequest.OutboxEmit, src keyspace.Tenant) kvstage.
 		grp.meta = outboxkey.OutboxGroupMeta{PendingCount: 1, PendingBytes: size, OldestEmittedAtMicros: d.now, TargetKind: e.TargetKind, TargetSchema: e.TargetSchema, TargetName: e.TargetName}
 		grp.has = true
 		if err := d.obIndexGroup(grp, false); err != nil {
-			return kvstage.Fault[struct{}](err)
+			return kvstage.Fault[commitrequest.AssignedEmit](err)
 		}
 	}
 	if err := d.obPutGroup(grp); err != nil {
-		return kvstage.Fault[struct{}](err)
+		return kvstage.Fault[commitrequest.AssignedEmit](err)
 	}
-	d.emits = append(d.emits, commitrequest.AssignedEmit{EventID: p.EventID, EmittedAt: d.at})
-	return kvstage.Ready(struct{}{})
+	return kvstage.Ready(commitrequest.AssignedEmit{EventID: p.EventID, EmittedAt: d.at})
 }
 
 // obIndexGroup writes or deletes the age and destination index keys of grp.

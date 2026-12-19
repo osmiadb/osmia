@@ -70,20 +70,10 @@ func (r *runCoord) mutations() []logentry.Mutation {
 }
 
 func (r *runCoord) emits() []commitrequest.AssignedEmit {
-	var strEmits, obEmits []commitrequest.AssignedEmit
-	if r.str != nil {
-		strEmits = r.str.emits
+	if r.str == nil {
+		return nil
 	}
-	if r.ob != nil {
-		obEmits = r.ob.Emits()
-	}
-	if len(obEmits) == 0 {
-		return strEmits
-	}
-	if len(strEmits) == 0 {
-		return obEmits
-	}
-	return slices.Concat(strEmits, obEmits)
+	return r.str.emits
 }
 
 func (r *runCoord) deliveries() []commitrequest.Delivery {
@@ -444,7 +434,12 @@ func (o *opRun) VisitScheduleLiquidate(op commitrequest.ScheduleLiquidate) error
 }
 
 func (o *opRun) VisitOutboxEmit(op commitrequest.OutboxEmit) error {
-	return o.set(o.r.ob.Emit(op, o.sender))
+	emitted, ab, ok := o.r.ob.Emit(op, o.sender).Unwrap()
+	if !ok {
+		return o.set(ab.Into[struct{}]())
+	}
+	o.r.str.emits = append(o.r.str.emits, emitted)
+	return o.set(kvstage.Ready(struct{}{}))
 }
 
 func (o *opRun) VisitOutboxDeliver(op commitrequest.OutboxDeliver) error {

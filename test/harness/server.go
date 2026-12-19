@@ -13,7 +13,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"runtime/debug"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,6 +32,7 @@ import (
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/process/config"
 	"github.com/osmiadb/osmia/internal/process/halt"
+	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/server"
 	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -187,9 +189,12 @@ func runServer(path string) serverexitcodes.Item {
 	if spec.SelfStop != "" && !spec.SelfStopInTerm {
 		stopOnSignal(halter, spec.SelfStop)
 	}
-	// The process of the server passes its memory limit down, as the command
-	// osmia does.
-	limit := debug.SetMemoryLimit(-1)
+	// The process decides its memory limit once, and passes it down, as the
+	// command osmia does.
+	limit, err := memlimit.Set(os.LookupEnv, os.DirFS("/"))
+	if err != nil {
+		return startupFailed(ctx, logger, fmt.Errorf("derive the memory limit: %w", err))
+	}
 	err = server.Run(ctx, server.Deps{Config: cfg, Logger: logger, Clock: clock.Real{}, Halt: halter, Disk: disk, MemoryLimit: limit})
 	if _, ok := errors.AsType[*server.StartupError](err); ok {
 		return startupFailed(ctx, logger, err)
@@ -385,6 +390,39 @@ type serverProcess struct {
 	killing atomic.Bool
 }
 
+// serverMemoryLimit is the GOMEMLIMIT of each server process, in bytes,
+// unless the environment of the test binary gives a GOMEMLIMIT that is not
+// empty. Without a GOMEMLIMIT, a server takes its limit from the memory of
+// the machine, so its memory budget, and the pools that the budget splits,
+// differ from one machine to the next. With a limit, the memtables of all
+// the storage engines of the server share one pool, and a Write flushes the
+// memtables of other engines when the pool is full. The small thresholds
+// make that pool small, whatever the limit.
+//
+// The limit is far above the memory of a server of the harness, so that
+// the garbage collector does not run for the limit: in the short run
+// without the race detector, the largest resident memory of a server was
+// 418 MiB. With 1 GiB, the block cache keeps the size that it has without
+// a limit.
+const serverMemoryLimit = 1 << 30
+
+// serverMemoryEnv returns a copy of env, with GOMEMLIMIT=serverMemoryLimit
+// added unless the last GOMEMLIMIT of env is not empty. A process takes the
+// last of the entries of a variable, and an empty GOMEMLIMIT gives no limit,
+// as no GOMEMLIMIT does. The variable that serverMemoryEnv adds comes
+// later, so it wins.
+func serverMemoryEnv(env []string) []string {
+	for i := len(env) - 1; i >= 0; i-- {
+		if limit, ok := strings.CutPrefix(env[i], "GOMEMLIMIT="); ok {
+			if limit != "" {
+				return slices.Clone(env)
+			}
+			break
+		}
+	}
+	return append(slices.Clone(env), "GOMEMLIMIT="+strconv.Itoa(serverMemoryLimit))
+}
+
 // startServer starts a server process that runs spec, and returns when the
 // server wrote its line of server_started, or when the process exited
 // before the line. Then the address of the process is "". It keeps spec in
@@ -412,7 +450,7 @@ func startServer(ctx context.Context, dir, name string, spec serverSpec, ctl *co
 	if err != nil {
 		return nil, fmt.Errorf("find the test binary: %w", err)
 	}
-	env := append(os.Environ(), serverEnv+"="+specPath)
+	env := append(serverMemoryEnv(os.Environ()), serverEnv+"="+specPath)
 	if ctl != nil {
 		env = append(env, testport.ControlEnv+"="+ctl.path)
 	}

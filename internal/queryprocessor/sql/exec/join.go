@@ -3,6 +3,7 @@ package exec
 import (
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -93,7 +94,7 @@ func (j *joining) where(i, size int) (bool, error) {
 	}
 	row := j.row[:j.ends[i]:j.ends[i]]
 	for _, term := range j.join.Items[i].Where {
-		ok, err := holds(term, row, j.env)
+		ok, err := holds(opt.Some(term), row, j.env)
 		if err != nil {
 			j.failed = err
 			more, err := j.from(i+1, size)

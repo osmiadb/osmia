@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -61,7 +62,7 @@ func (r *run) shardViews(n *plan.Group, left []types.Value) []ShardView {
 		}
 	}
 	for _, a := range n.Aggregates {
-		if !a.Mergeable() || !plain(a.Arg) || !plain(a.Filter) {
+		if !a.Mergeable() || !plainOpt(a.Arg) || !plainOpt(a.Filter) {
 			return nil
 		}
 	}
@@ -79,7 +80,7 @@ func shardLocal(n plan.Node) bool {
 	case *plan.Scan:
 		return n.Table.Def.TenantTypeID() != 0
 	case *plan.Filter:
-		return plain(n.Cond) && shardLocal(n.Input)
+		return plainOpt(n.Cond) && shardLocal(n.Input)
 	}
 	return false
 }
@@ -93,9 +94,15 @@ func (r *run) onShard(v ShardView, env *bind.Env) (*run, *bind.Env) {
 	return sr, &bind.Env{Params: env.Params, Omitted: env.Omitted, Now: env.Now, IDs: env.IDs, Work: acct, Queries: sr, Inserts: queryOnly{}}
 }
 
-// plain reports whether x is nil, or reads the row alone: it runs no
-// subquery, follows no path, and is not Volatile.
-func plain(x *bind.Expr) bool { return x == nil || !x.Queries && !x.Volatile }
+// plain reports whether x reads the row alone: it runs no subquery, follows no
+// path, and is not Volatile.
+func plain(x bind.EvalExpr) bool { return !x.Queries() && !x.Volatile() }
+
+// plainOpt reports whether x is absent or plain.
+func plainOpt(x opt.Val[bind.EvalExpr]) bool {
+	e, ok := x.Get()
+	return !ok || plain(e)
+}
 
 // groupShards runs the Group n on each view of views at one time, each with
 // its own groups and its own account of the statement, as feed does. Then
@@ -164,14 +171,14 @@ func (r *run) topShardViews(n *plan.Sort, env *bind.Env, left []types.Value) []S
 		return nil
 	}
 	for _, k := range n.Keys {
-		if !plain(k.Value) {
+		if !plain(k.Expr) {
 			return nil
 		}
 	}
 	for _, id := range def.PrimaryKey.Columns {
 		pos, _ := def.ColumnIndex(id)
-		if !slices.ContainsFunc(n.Keys, func(k bind.SortKey) bool {
-			slot, ok := k.Value.LocalSlot()
+		if !slices.ContainsFunc(n.Keys, func(k plan.OrderKey) bool {
+			slot, ok := k.DirectSlot.Get()
 			return ok && slot == pos
 		}) {
 			return nil

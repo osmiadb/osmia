@@ -168,8 +168,8 @@ func keySetValues(s plan.KeySet, left []types.Value, env *bind.Env) (values []st
 		}
 		return true
 	}
-	if s.Array != nil {
-		arr, err := s.Array.Eval(left, env)
+	if arrExpr, ok := s.Array.Get(); ok {
+		arr, err := arrExpr.Eval(left, env)
 		if err != nil {
 			return nil, false
 		}

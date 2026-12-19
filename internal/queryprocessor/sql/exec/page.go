@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/heapx"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -396,7 +397,7 @@ func (r *run) streamSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPageTo
 		seqRng, timeRng = access.StreamRange{Tenant: rng.Tenant}, rng
 	} else if len(sp.TimeLower)+len(sp.TimeUpper) > 0 {
 		byTime := *sp.Scan
-		byTime.Index, byTime.Key, byTime.Lower, byTime.Upper = timeIndex, nil, sp.TimeLower, sp.TimeUpper
+		byTime.Index, byTime.Key, byTime.Lower, byTime.Upper = timeIndex, opt.None[bind.EvalExpr](), sp.TimeLower, sp.TimeUpper
 		if timeRng, ok, err = streamRange(&byTime, r.tx.Tenant(), nil, env); err != nil {
 			return 0, PageTokens{}, err
 		} else if !ok {
@@ -487,25 +488,13 @@ func buildPageBoundary(pp *plan.PagePlan, rng access.Range, tok decodedPageToken
 		}
 	}
 	for i, k := range pp.Order {
-		o, ok := k.Value.Origin.Get()
-		if !ok {
-			continue
+		if slot, ok := k.DirectSlot.Get(); ok {
+			b.ColValues[slot] = tok.values[i]
+			b.HasCol[slot] = true
+		} else if lp, ok := k.DirectLinkLocalPos.Get(); ok {
+			b.ColValues[lp] = tok.values[i]
+			b.HasCol[lp] = true
 		}
-		bind.MatchColumnOrigin(o, bind.ColumnOriginCases[struct{}]{
-			Local: func(slot int) struct{} {
-				b.ColValues[slot] = tok.values[i]
-				b.HasCol[slot] = true
-				return struct{}{}
-			},
-			Outer: func(int) struct{} { return struct{}{} },
-			Link: func(lc bind.LinkColumn) struct{} {
-				if lp, ok := lc.DirectLocalPos(0); ok {
-					b.ColValues[lp] = tok.values[i]
-					b.HasCol[lp] = true
-				}
-				return struct{}{}
-			},
-		})
 	}
 	for pos, isOne := range pp.OneCol {
 		if isOne && !b.HasCol[pos] {
@@ -663,7 +652,7 @@ func (r *run) drivePage(pp *plan.PagePlan, read pageRead, hasTok bool, tok decod
 		slices.Reverse(sizes)
 	}
 	if batching && len(rows) > 0 {
-		if _, err := r.projectBatch(rows, nil, orderVals, pp.Items, pp.StoredItem, env, func(i int, vals []types.Value, _ int) (bool, error) {
+		if _, err := r.projectBatch(rows, nil, orderVals, pp.Items, pp.Correlated, pp.StoredItem, env, func(i int, vals []types.Value, _ int) (bool, error) {
 			scope.ReleaseBytes(sizes[i])
 			sizes[i] = 0
 			return true, out.Row(vals)
@@ -691,7 +680,7 @@ func (r *run) drivePage(pp *plan.PagePlan, read pageRead, hasTok bool, tok decod
 func pageOrderKey(pp *plan.PagePlan, row []types.Value, env *bind.Env) ([]types.Value, error) {
 	vals := make([]types.Value, len(pp.Order))
 	for i, k := range pp.Order {
-		v, err := k.Value.Eval(row, env)
+		v, err := k.Expr.Eval(row, env)
 		if err != nil {
 			return nil, err
 		}
@@ -768,23 +757,11 @@ func buildBitmapPageBoundary(pp *plan.PagePlan, tok decodedPageToken) *access.Bi
 	def := pp.Scan.Table.Def
 	valByPos := make([]types.Value, len(def.Columns))
 	for i, k := range pp.Order {
-		o, ok := k.Value.Origin.Get()
-		if !ok {
-			continue
+		if slot, ok := k.DirectSlot.Get(); ok {
+			valByPos[slot] = tok.values[i]
+		} else if lp, ok := k.DirectLinkLocalPos.Get(); ok {
+			valByPos[lp] = tok.values[i]
 		}
-		bind.MatchColumnOrigin(o, bind.ColumnOriginCases[struct{}]{
-			Local: func(slot int) struct{} {
-				valByPos[slot] = tok.values[i]
-				return struct{}{}
-			},
-			Outer: func(int) struct{} { return struct{}{} },
-			Link: func(lc bind.LinkColumn) struct{} {
-				if lp, ok := lc.DirectLocalPos(0); ok {
-					valByPos[lp] = tok.values[i]
-				}
-				return struct{}{}
-			},
-		})
 	}
 	pkVals := make([]types.Value, len(def.PrimaryKey.Columns))
 	for i, id := range def.PrimaryKey.Columns {
@@ -822,7 +799,7 @@ func (r *run) runBitmapKeyOrderPage(pp *plan.PagePlan, left []types.Value, hasTo
 	opts.Boundary = boundary
 	opts.ScanLimit = page.ScanLimit
 	opts.Want = uint64(page.Size) + 1
-	opts.Residual = pp.Where != nil && !pp.Scan.Bitmap.Exact
+	opts.Residual = pp.Where.IsSome() && !pp.Scan.Bitmap.Exact
 	where := opts.Where
 	return r.drivePage(pp, func(fn pageRowFunc) (pageEnd, error) {
 		var err error
@@ -1353,7 +1330,7 @@ func (r *run) runHeapPage(pp *plan.PagePlan, scan func(fn func(row access.Row, s
 			rawRows[i] = item.row
 			rawKeys[i] = item.keys
 		}
-		if _, err := r.projectBatch(rawRows, nil, rawKeys, pp.Items, pp.StoredItem, env, func(i int, vals []types.Value, _ int) (bool, error) {
+		if _, err := r.projectBatch(rawRows, nil, rawKeys, pp.Items, pp.Correlated, pp.StoredItem, env, func(i int, vals []types.Value, _ int) (bool, error) {
 			heapScope.ReleaseBytes(h[i].size)
 			h[i].size = 0
 			return true, out.Row(vals)
@@ -1390,10 +1367,10 @@ func (r *run) runHeapPage(pp *plan.PagePlan, scan func(fn func(row access.Row, s
 // orderKeysMemorySize returns the in-memory size of the evaluated ORDER BY
 // keys held by a heap entry: ValueSlotBytes for column references and full
 // ValueMemorySize for computed expressions.
-func orderKeysMemorySize(order []bind.SortKey, keys []types.Value) int {
+func orderKeysMemorySize(order []plan.OrderKey, keys []types.Value) int {
 	n := 0
 	for i, k := range order {
-		if _, ok := k.Value.LocalSlot(); !ok {
+		if !k.DirectSlot.IsSome() {
 			n += account.ValueMemorySize(keys[i])
 		} else {
 			n += account.ValueSlotBytes
@@ -1418,7 +1395,7 @@ func projectPageRow(pp *plan.PagePlan, row, orderVals []types.Value, env *bind.E
 	return values, nil
 }
 
-func compareTuple(a, b []types.Value, order []bind.SortKey) int {
+func compareTuple(a, b []types.Value, order []plan.OrderKey) int {
 	for i, k := range order {
 		if c := compareSorted(a[i], b[i], k.Desc, k.NullsFirst); c != 0 {
 			return c

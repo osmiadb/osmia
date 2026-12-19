@@ -113,7 +113,7 @@ func (b binder) compileCall(e *syntax.Call, sc *scope, want expect) (*Expr, erro
 // volatile function: the subquery that holds the place is Volatile.
 func (b binder) volatileCall() {
 	if b.in != nil {
-		b.in.Volatile = true
+		b.in.Meta.Volatile = true
 	}
 }
 

@@ -39,11 +39,101 @@ type TenantFold struct {
 	// Filter holds the required terms of the top-level AND of WHERE that
 	// read the table and are constant within a tenant, in the order of
 	// WHERE.
-	Filter []*bind.Expr
+	Filter []bind.EvalExpr
 	// Tenant holds the conditions of WHERE on the tenant column, for a scan
 	// of the rows of every tenant, or is nil. The conditions read no column
 	// of the table.
 	Tenant *TenantRange
+}
+
+// collectFolded records every sub-expression of the first top-level AND term
+// of where that is constant within a tenant and reads the table of t at at,
+// matching the exact expressions CompileBatchFilter may pass to its fold hook.
+func collectFolded(t *bind.Table, at Place, where *bind.Expr) map[bind.EvalExpr]bool {
+	if where == nil || t.EveryTenant() || !t.Def.HasTenant() {
+		return nil
+	}
+	first := terms(where)
+	if len(first) == 0 {
+		return nil
+	}
+	var out map[bind.EvalExpr]bool
+	add := func(x *bind.Expr) {
+		if x == nil || fixedExprs(at, x) || !tenantConstant(x, t, at) {
+			return
+		}
+		if out == nil {
+			out = map[bind.EvalExpr]bool{}
+		}
+		out[x.AsEval()] = true
+	}
+	var walk func(x *bind.Expr)
+	walk = func(x *bind.Expr) {
+		if x == nil {
+			return
+		}
+		bind.MatchExprForm(x.Form(), bind.ExprFormCases[struct{}]{
+			Optional: func(f bind.OptionalForm) struct{} { walk(f.Cond); return struct{}{} },
+			And: func(f bind.AndForm) struct{} {
+				if len(f.Terms) > 0 {
+					walk(f.Terms[0])
+				}
+				return struct{}{}
+			},
+			Or: func(f bind.OrForm) struct{} {
+				if len(f.Terms) > 0 {
+					walk(f.Terms[0])
+				}
+				return struct{}{}
+			},
+			Not: func(f bind.NotForm) struct{} { walk(f.X); return struct{}{} },
+			Negated: func(f bind.NegatedForm) struct{} {
+				bind.MatchNegatableKind(f.Of, bind.NegatableKindCases[struct{}]{
+					IsNull: func() struct{} { return struct{}{} },
+					Between: func() struct{} {
+						add(f.Args[1])
+						add(f.Args[2])
+						return struct{}{}
+					},
+					In: func() struct{} {
+						for _, a := range f.Args[1:] {
+							add(a)
+						}
+						return struct{}{}
+					},
+				})
+				return struct{}{}
+			},
+			Compare: func(f bind.CompareForm) struct{} {
+				add(f.Left)
+				add(f.Right)
+				return struct{}{}
+			},
+			Between: func(f bind.BetweenForm) struct{} {
+				add(f.Low)
+				add(f.High)
+				return struct{}{}
+			},
+			In: func(f bind.InForm) struct{} {
+				for _, a := range f.List {
+					add(a)
+				}
+				return struct{}{}
+			},
+			IsNull:       func(bind.IsNullForm) struct{} { return struct{}{} },
+			Other:        func(bind.OtherForm) struct{} { return struct{}{} },
+			Has:          func(bind.HasForm) struct{} { return struct{}{} },
+			TupleIn:      func(bind.TupleInForm) struct{} { return struct{}{} },
+			InQuery:      func(bind.InQueryForm) struct{} { return struct{}{} },
+			TupleInQuery: func(bind.TupleInQueryForm) struct{} { return struct{}{} },
+			Exists:       func(bind.ExistsForm) struct{} { return struct{}{} },
+			Subquery:     func(bind.SubqueryForm) struct{} { return struct{}{} },
+			Const:        func(bind.ConstLeaf) struct{} { return struct{}{} },
+			Param:        func(bind.ParamLeaf) struct{} { return struct{}{} },
+		})
+	}
+	walk(first[0])
+	return out
 }
 
 // tenantConstant reports whether x has one value for each tenant in a scan
@@ -126,7 +216,7 @@ func tenantFold(t *bind.Table, at Place, conds []*bind.Expr) *TenantFold {
 			Param:        func(bind.ParamLeaf) bool { return false },
 		})
 		if !isOpt && x.Deps.Items == at.Item+1 && tenantConstant(x, t, at) {
-			f.Filter = append(f.Filter, x)
+			f.Filter = append(f.Filter, x.AsEval())
 		}
 	}
 	if t.EveryTenant() {
@@ -142,7 +232,7 @@ func (s *Scan) usesFold(f *TenantFold, at Place) bool {
 	if len(f.Filter) > 0 || f.Tenant != nil {
 		return true
 	}
-	rowBound := func(x *bind.Expr) bool { return x != nil && !fixedExprs(at, x) }
+	rowBound := func(x bind.EvalExpr) bool { return x.Deps().Items > at.Item || x.Volatile() }
 	if rangeReadsRow(s.Range, rowBound) {
 		return true
 	}
@@ -154,7 +244,7 @@ func (s *Scan) usesFold(f *TenantFold, at Place) bool {
 
 // rangeReadsRow reports whether a condition of r has a value for which
 // reads holds, or a bound of arithmetic.
-func rangeReadsRow(r Range, reads func(*bind.Expr) bool) bool {
+func rangeReadsRow(r Range, reads func(bind.EvalExpr) bool) bool {
 	for _, c := range r.Columns {
 		if len(c.Arith) > 0 {
 			return true
@@ -164,7 +254,7 @@ func rangeReadsRow(r Range, reads func(*bind.Expr) bool) bool {
 				return true
 			}
 		}
-		for _, xs := range [][]*bind.Expr{c.Arrays, c.Same} {
+		for _, xs := range [][]bind.EvalExpr{c.Arrays, c.Same} {
 			if slices.ContainsFunc(xs, reads) {
 				return true
 			}
@@ -174,6 +264,14 @@ func rangeReadsRow(r Range, reads func(*bind.Expr) bool) bool {
 				if slices.ContainsFunc(xs, reads) {
 					return true
 				}
+			}
+			if q, ok := c.Tuple.Query.Get(); ok && reads(q) {
+				return true
+			}
+		}
+		for _, q := range c.Queries {
+			if reads(q.Expr) {
+				return true
 			}
 		}
 		for _, b := range append(slices.Clip(c.Lower), c.Upper...) {
@@ -188,13 +286,13 @@ func rangeReadsRow(r Range, reads func(*bind.Expr) bool) bool {
 // bitmapReadsRow reports whether a leaf of e has a value for which reads
 // holds, or a bound of arithmetic. It does not look into the conditions on
 // the targets of links, whose values are fixed for the scan.
-func bitmapReadsRow(e BitmapPredicate, reads func(*bind.Expr) bool) bool {
+func bitmapReadsRow(e BitmapPredicate, reads func(bind.EvalExpr) bool) bool {
 	if e == nil {
 		return false
 	}
-	boundReads := func(lo, hi []scanplan.Bound[*bind.Expr]) bool {
-		return slices.ContainsFunc(lo, func(b scanplan.Bound[*bind.Expr]) bool { return reads(b.Value) }) ||
-			slices.ContainsFunc(hi, func(b scanplan.Bound[*bind.Expr]) bool { return reads(b.Value) })
+	boundReads := func(lo, hi []scanplan.Bound[bind.EvalExpr]) bool {
+		return slices.ContainsFunc(lo, func(b scanplan.Bound[bind.EvalExpr]) bool { return reads(b.Value) }) ||
+			slices.ContainsFunc(hi, func(b scanplan.Bound[bind.EvalExpr]) bool { return reads(b.Value) })
 	}
 	return MatchBitmapPredicate(e, BitmapPredicateCases[bool]{
 		And:          func(p *AndPred) bool { return slices.ContainsFunc(p.Children, func(ch BitmapPredicate) bool { return bitmapReadsRow(ch, reads) }) },

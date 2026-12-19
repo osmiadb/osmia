@@ -250,7 +250,7 @@ func (r *run) eachInput(p *plan.Insert, env *bind.Env, fn func(int, []types.Valu
 }
 
 // evalAll returns the value of each expression of exprs for the row row.
-func evalAll(exprs []*bind.Expr, row []types.Value, env *bind.Env) ([]types.Value, error) {
+func evalAll(exprs []bind.EvalExpr, row []types.Value, env *bind.Env) ([]types.Value, error) {
 	values := make([]types.Value, len(exprs))
 	for j, x := range exprs {
 		v, err := x.Eval(row, env)
@@ -335,7 +335,7 @@ func (r *run) streamedRows(q plan.Node, env *bind.Env, write func([]types.Value)
 // insertValues evaluates the expressions exprs of a row of VALUES, and
 // writes the row with write. An error of an expression is an
 // access.RowError of the row n.
-func (r *run) insertValues(exprs []*bind.Expr, n int, env *bind.Env, write func([]types.Value) error) error {
+func (r *run) insertValues(exprs []bind.EvalExpr, n int, env *bind.Env, write func([]types.Value) error) error {
 	values, err := evalAll(exprs, nil, env)
 	if err != nil {
 		return &access.RowError{Row: n, Err: err}
@@ -568,7 +568,7 @@ func usedAutoColumns(auto []bind.AutoColumn, targets, set []int) []bind.AutoColu
 // assign sets in row the value of each assignment of set, an index in
 // targets and values, for the row src that the expressions read. It does
 // not evaluate the expressions of the other assignments.
-func assign(row, src []types.Value, targets []int, values []*bind.Expr, set []int, env *bind.Env) error {
+func assign(row, src []types.Value, targets []int, values []bind.EvalExpr, set []int, env *bind.Env) error {
 	for _, i := range set {
 		v, err := values[i].Eval(src, env)
 		if err != nil {
@@ -626,7 +626,7 @@ func (r *writeRun) delete(p *plan.Delete, env *bind.Env) (Result, error) {
 // them only after the scan ends: fn runs for no row that LIMIT does not
 // take. The working memory counts the rows that the topHeap holds until the
 // last call of fn returns.
-func (r *run) writtenRows(s *plan.Scan, where *bind.Expr, w plan.Written, env *bind.Env, fn func(old access.Row, size int) error) error {
+func (r *run) writtenRows(s *plan.Scan, where opt.Val[bind.EvalExpr], w plan.Written, env *bind.Env, fn func(old access.Row, size int) error) error {
 	limit, err := count(w.Limit, env)
 	if err != nil || limit == 0 {
 		return err
@@ -657,7 +657,8 @@ func (r *run) writtenRows(s *plan.Scan, where *bind.Expr, w plan.Written, env *b
 		return nil
 	}
 	if limit > 0 && s.Bitmap != nil && len(s.Bitmap.OrderBy) > 0 {
-		r.wants[s] = scanWant{n: uint64(limit), residual: where != nil && !s.Bitmap.Exact}
+		_, hasWhere := where.Get()
+		r.wants[s] = scanWant{n: uint64(limit), residual: hasWhere && !s.Bitmap.Exact}
 		defer delete(r.wants, s)
 	}
 	return r.scanWhere(s, where, env, func(row access.Row, size int) (bool, error) {
@@ -676,7 +677,7 @@ func (r *run) writtenRows(s *plan.Scan, where *bind.Expr, w plan.Written, env *b
 // rows, in their order: the values of the items of ret for the row. The
 // statement evaluates them after it wrote every row, and holds each row of
 // the result in its working memory, as the rows of a SELECT.
-func (r *run) returned(ret bind.Returning, n uint64, rows []access.Row, env *bind.Env) (Result, error) {
+func (r *run) returned(ret plan.Returning, n uint64, rows []access.Row, env *bind.Env) (Result, error) {
 	if ret.Items == nil {
 		return Result{Count: n}, nil
 	}

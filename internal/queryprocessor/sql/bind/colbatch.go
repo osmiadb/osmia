@@ -72,8 +72,8 @@ type batchTerm interface {
 // batch term. The values of the terms are evaluated once, here: they read
 // no row, and are not Volatile, or, in the first term, fold gives them, and
 // false for an expression that it does not give. fold can be nil.
-func CompileBatchFilter(cond *Expr, env *Env, projected func(slot int) bool, fold func(x *Expr) (types.Value, bool)) *BatchFilter {
-	terms := andTerms(cond)
+func CompileBatchFilter(cond EvalExpr, env *Env, projected func(slot int) bool, fold func(x EvalExpr) (types.Value, bool)) *BatchFilter {
+	terms := andTerms(cond.expr)
 	f := &BatchFilter{}
 	for i, x := range terms {
 		c := batchCompiler{env: env, projected: projected}
@@ -175,7 +175,7 @@ func setTruth(a *batchTruth, i int, t, f, skip bool) {
 type batchCompiler struct {
 	env       *Env
 	projected func(slot int) bool
-	fold      func(x *Expr) (types.Value, bool)
+	fold      func(x EvalExpr) (types.Value, bool)
 }
 
 // term returns the batch term of x, and false when x is no batch term.
@@ -345,7 +345,7 @@ func (c batchCompiler) value(x, col *Expr) (types.Value, bool) {
 		}
 	case c.fold != nil:
 		var ok bool
-		if v, ok = c.fold(x); !ok {
+		if v, ok = c.fold(x.AsEval()); !ok {
 			return types.Value{}, false
 		}
 	default:

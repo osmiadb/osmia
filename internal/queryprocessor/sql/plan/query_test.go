@@ -162,9 +162,9 @@ func TestTheNodesOfAQueryRunItsClausesInOneOrder(t *testing.T) {
 	}
 	p := Build(selectOf(t, c, "SELECT x + 1 AS y FROM u, unnest(ARRAY[u.a]) AS x ORDER BY y, u.id")).(*Select)
 	sort := p.Root.(*Project).Input.(*Sort)
-	itemSlot, _ := p.Root.(*Project).Items[0].LocalSlot()
-	if sort.Input.Width() != 3 || sort.Width() != 5 || itemSlot != 3 {
-		t.Errorf("the sort has the widths %d and %d, and the item reads the slot %d; want 3, 5, and the slot 3 of the first key", sort.Input.Width(), sort.Width(), itemSlot)
+	v, err := p.Root.(*Project).Items[0].Eval([]types.Value{types.Int64Value(0), types.Int64Value(0), types.Int64Value(0), types.Int64Value(77)}, &bind.Env{})
+	if sort.Input.Width() != 3 || sort.Width() != 5 || err != nil || v.AsInt64() != 77 {
+		t.Errorf("the sort has the widths %d and %d, and the item evaluated to %v (%v); want 3, 5, and 77 from slot 3", sort.Input.Width(), sort.Width(), v, err)
 	}
 }
 
@@ -202,12 +202,12 @@ func TestAJoinEvaluatesEachTermOfWhereAfterTheFirstItemThatHasItsColumns(t *test
 		sel := selectOf(t, c, q.sql)
 		join := Build(sel).(*Select).Root.(*Project).Input.(*Join)
 		var got []int
-		var placed []*bind.Expr
+		var placed []bind.EvalExpr
 		for _, item := range join.Items {
 			got = append(got, len(item.Where))
 			placed = append(placed, item.Where...)
 		}
-		if !slices.Equal(got, q.want) || !slices.Equal(placed, terms(sel.Where)) {
+		if !slices.Equal(got, q.want) || !slices.Equal(placed, bind.AsEvalSlice(terms(sel.Where))) {
 			t.Errorf("the items of %q have %v terms of WHERE, want %v, with the terms in their order", q.sql, got, q.want)
 		}
 	}
@@ -251,7 +251,7 @@ func TestTheReadsOfAPlanAreInTheOrderOfTheText(t *testing.T) {
 	sel := selectOf(t, c, "SELECT * FROM t, unnest(ARRAY[t.a]) AS x")
 	first := selectOf(t, c, "SELECT a FROM            u WHERE id = 1")
 	second := selectOf(t, c, "SELECT c FROM                                     t WHERE a = 1 AND b = 'x'")
-	sel.Subqueries = []*bind.Subquery{{Index: 0, Query: &second.Query}, {Index: 1, Query: &first.Query}}
+	sel.Subqueries = []*bind.BoundSubquery{{Meta: bind.SubqueryMeta{Index: 0}, Query: &second.Query}, {Meta: bind.SubqueryMeta{Index: 1}, Query: &first.Query}}
 	p := Build(sel)
 	if subs := Subqueries(p); len(subs) != 2 || shape(subs[0]) != "Project(Filter(Scan))" || subs[0].(*Project).Input.(*Filter).Input.(*Scan).Table.Name != "public.t" {
 		t.Fatalf("the plan has the subqueries %v, want the plan of each at its Index", subs)

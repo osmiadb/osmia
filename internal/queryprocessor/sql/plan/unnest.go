@@ -10,7 +10,7 @@ func init() {
 		if cols <= 0 {
 			cols = 1
 		}
-		return &Unnest{Array: src.Array, Unpack: src.Unpack, Cols: cols}
+		return &Unnest{Array: src.Array.AsEval(), Unpack: src.Unpack, Cols: cols}
 	})
 }
 
@@ -21,7 +21,7 @@ func init() {
 // and is evaluated each time the node starts. It reads no table, so it is no
 // read of EXPLAIN.
 type Unnest struct {
-	Array  *bind.Expr
+	Array  bind.EvalExpr
 	Unpack bool
 	Cols   int
 }

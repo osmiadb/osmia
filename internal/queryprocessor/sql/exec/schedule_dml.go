@@ -30,11 +30,12 @@ func (r *writeRun) triggerSchedule(p *plan.TriggerSchedule, env *bind.Env) (Resu
 	s := p.Schedule
 	r.tx.UseSchedule(s.ID, s.Schema, s.Object)
 	e := logentry.StreamEvent{EventID: r.lead.NewV7(), HasTick: true, Trigger: logentry.TickManual}
-	atCommit := p.At == nil
+	atExpr, hasAt := p.At.Get()
+	atCommit := !hasAt
 	scheduledAt := types.Null()
 	if !atCommit {
 		var err error
-		if scheduledAt, err = p.At.Eval(nil, env); err != nil {
+		if scheduledAt, err = atExpr.Eval(nil, env); err != nil {
 			return Result{}, err
 		}
 		if scheduledAt.IsNull() {
@@ -49,7 +50,7 @@ func (r *writeRun) triggerSchedule(p *plan.TriggerSchedule, env *bind.Env) (Resu
 		if atCommit {
 			committed, slots = tickCommittedValues, tickCommitted
 		}
-		ret = new(newEventReturning(p.Items, p.Deferred, slots, committed, r.acct))
+		ret = new(newEventReturning(p.Items, p.CommittedSlot, p.Deferred, slots, committed, r.acct))
 		values = tickRow(e.EventID, scheduledAt)
 	}
 	if !atCommit {

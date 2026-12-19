@@ -224,7 +224,7 @@ func TestAReadOfScheduledEventsIsARowOfExplainWithItsOwnKey(t *testing.T) {
 				scheduled = scan
 			}
 		}
-		if scheduled == nil || scheduled.Index != c.index || len(scheduled.Lower)+len(scheduled.Upper) != c.bounds || (scheduled.Key != nil) != c.key || (scheduled.Tenant != nil) != c.tenant || scheduled.Width() != c.width {
+		if scheduled == nil || scheduled.Index != c.index || len(scheduled.Lower)+len(scheduled.Upper) != c.bounds || scheduled.Key.IsSome() != c.key || scheduled.Tenant.IsSome() != c.tenant || scheduled.Width() != c.width {
 			t.Errorf("%s: the scan of the scheduled events is %+v, want the index %d, %d bounds, a key %t, a tenant %t, and %d columns", c.sql, scheduled, c.index, c.bounds, c.key, c.tenant, c.width)
 		}
 		if got := formatReads(Reads(pl)); got != c.wantReads {
@@ -262,7 +262,7 @@ func TestAReadOfAStreamNarrowsByItsKeys(t *testing.T) {
 		}
 		pl := Build(s.Statement)
 		scans := StreamScans(pl)
-		if len(scans) != 1 || scans[0].Index != c.index || len(scans[0].Lower)+len(scans[0].Upper) != c.bounds || (scans[0].Tenant != nil) != c.tenant {
+		if len(scans) != 1 || scans[0].Index != c.index || len(scans[0].Lower)+len(scans[0].Upper) != c.bounds || scans[0].Tenant.IsSome() != c.tenant {
 			t.Errorf("%s: the scans are %+v, want the index %d, %d bounds, and a tenant %t", c.sql, scans, c.index, c.bounds, c.tenant)
 		}
 		if got := formatReads(Reads(pl)); got != c.wantReads {

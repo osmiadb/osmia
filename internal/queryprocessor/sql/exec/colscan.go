@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -122,12 +123,12 @@ func (c batchCols) Vec(slot int) (*colpart.Vec, bool) { return c.b.Vec(slot) }
 // batchFilter returns the batch terms of the condition cond of the rows of
 // the scan s, or nil when cond has none, and the bounds of the ZoneMaps
 // that they and the first term of arithmetic after them give.
-func (r *run) batchFilter(s *plan.Scan, cond *bind.Expr, env *bind.Env) (*bind.BatchFilter, []access.ZoneBound, error) {
+func (r *run) batchFilter(s *plan.Scan, cond bind.EvalExpr, env *bind.Env) (*bind.BatchFilter, []access.ZoneBound, error) {
 	def := s.Table.Def
 	fold := r.tenantFold(s, env)
 	f := bind.CompileBatchFilter(cond, env, func(slot int) bool {
 		return slot < len(def.Columns) && access.Projected(def.Columns[slot].Type)
-	}, func(x *bind.Expr) (types.Value, bool) {
+	}, func(x bind.EvalExpr) (types.Value, bool) {
 		row := fold.row()
 		if row == nil || !s.Folded(x) {
 			return types.Value{}, false
@@ -161,7 +162,7 @@ func (r *run) batchFilter(s *plan.Scan, cond *bind.Expr, env *bind.Env) (*bind.B
 			zones = append(zones, z)
 		}
 	}
-	z, ok, err := r.arithZone(s, cond, n, fold, env)
+	z, ok, err := r.arithZone(s, n, fold, env)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -172,34 +173,14 @@ func (r *run) batchFilter(s *plan.Scan, cond *bind.Expr, env *bind.Env) (*bind.B
 }
 
 // arithZone returns the bound of the ZoneMaps that the term n of the
-// top-level AND of cond gives, the first term after the batch terms, when it
-// is a comparison of arithmetic of a column of the files: the intervals of
-// the values of the column for which it is TRUE or fails. ok is false when it gives none: when the value of an
-// operand is NULL, for which the term is NULL and not FALSE outside the
-// intervals, or when it reads the row of the tenant and is not the first
-// term.
-func (r *run) arithZone(s *plan.Scan, cond *bind.Expr, n int, fold *tenantFoldRow, env *bind.Env) (access.ZoneBound, bool, error) {
-	terms := bind.MatchExprForm(cond.Form(), bind.ExprFormCases[[]*bind.Expr]{
-		And:          func(f bind.AndForm) []*bind.Expr { return f.Terms },
-		Other:        func(bind.OtherForm) []*bind.Expr { return []*bind.Expr{cond} },
-		Compare:      func(bind.CompareForm) []*bind.Expr { return []*bind.Expr{cond} },
-		Or:           func(bind.OrForm) []*bind.Expr { return []*bind.Expr{cond} },
-		Not:          func(bind.NotForm) []*bind.Expr { return []*bind.Expr{cond} },
-		Between:      func(bind.BetweenForm) []*bind.Expr { return []*bind.Expr{cond} },
-		In:           func(bind.InForm) []*bind.Expr { return []*bind.Expr{cond} },
-		IsNull:       func(bind.IsNullForm) []*bind.Expr { return []*bind.Expr{cond} },
-		Negated:      func(bind.NegatedForm) []*bind.Expr { return []*bind.Expr{cond} },
-		Has:          func(bind.HasForm) []*bind.Expr { return []*bind.Expr{cond} },
-		Optional:     func(bind.OptionalForm) []*bind.Expr { return []*bind.Expr{cond} },
-		TupleIn:      func(bind.TupleInForm) []*bind.Expr { return []*bind.Expr{cond} },
-		InQuery:      func(bind.InQueryForm) []*bind.Expr { return []*bind.Expr{cond} },
-		TupleInQuery: func(bind.TupleInQueryForm) []*bind.Expr { return []*bind.Expr{cond} },
-		Exists:       func(bind.ExistsForm) []*bind.Expr { return []*bind.Expr{cond} },
-		Subquery:     func(bind.SubqueryForm) []*bind.Expr { return []*bind.Expr{cond} },
-		Const:        func(bind.ConstLeaf) []*bind.Expr { return []*bind.Expr{cond} },
-		Param:        func(bind.ParamLeaf) []*bind.Expr { return []*bind.Expr{cond} },
-	})
-	if n >= len(terms) || n >= len(s.TermBounds) || s.TermBounds[n] == nil {
+// top-level AND of the scan's WHERE gives, the first term after the batch
+// terms, when it is a comparison of arithmetic of a column of the files: the
+// intervals of the values of the column for which it is TRUE or fails. ok is
+// false when it gives none: when the value of an operand is NULL, for which
+// the term is NULL and not FALSE outside the intervals, or when it reads the
+// row of the tenant and is not the first term.
+func (r *run) arithZone(s *plan.Scan, n int, fold *tenantFoldRow, env *bind.Env) (access.ZoneBound, bool, error) {
+	if n >= len(s.TermBounds) || s.TermBounds[n] == nil {
 		return access.ZoneBound{}, false, nil
 	}
 	ab := s.TermBounds[n]
@@ -212,7 +193,7 @@ func (r *run) arithZone(s *plan.Scan, cond *bind.Expr, n int, fold *tenantFoldRo
 	for i := range row {
 		row[i] = types.Null()
 	}
-	if !plainOperands(ab) {
+	if !ab.PlainOperands {
 		if n > 0 {
 			return access.ZoneBound{}, false, nil
 		}
@@ -238,28 +219,8 @@ func (r *run) arithZone(s *plan.Scan, cond *bind.Expr, n int, fold *tenantFoldRo
 		bounds = append(bounds, access.ZoneBound{Pos: pos, Lo: lo, Hi: hi, LoIncl: true, HiIncl: true})
 	}
 	z := bounds[0]
-	z.NoNulls, z.Also = n+1 < len(terms), bounds[1:]
+	z.NoNulls, z.Also = ab.HasMoreTerms, bounds[1:]
 	return z, true, nil
-}
-
-// plainOperands reports whether the operands of ab other than its column
-// read no row.
-func plainOperands(ab *plan.ArithBound) bool {
-	var reads func(x *bind.Expr) bool
-	reads = func(x *bind.Expr) bool {
-		if slot, ok := x.LocalSlot(); ok && slot == ab.Slot {
-			return false
-		}
-		if x.Deps.None() && !x.Volatile && !x.Queries {
-			return false
-		}
-		ops := x.Operands()
-		if len(ops) == 0 {
-			return true
-		}
-		return slices.ContainsFunc(ops, reads)
-	}
-	return !reads(ab.Sum) && !reads(ab.Other)
 }
 
 // tenantFoldRow is the row on which a scan of one tenant evaluates the
@@ -319,10 +280,11 @@ func (f *tenantFoldRow) row() []types.Value {
 // other row. done is false when the scan does not read the projection: the
 // caller runs the Filter then.
 func (r *run) colFilter(n *plan.Filter, s *plan.Scan, env *bind.Env, left []types.Value, out emit) (done bool, err error) {
-	if !s.Unordered || s.Bitmap != nil || len(left) > 0 || !r.columnarScan(s) {
+	cond, hasCond := n.Cond.Get()
+	if !hasCond || !s.Unordered || s.Bitmap != nil || len(left) > 0 || !r.columnarScan(s) {
 		return false, nil
 	}
-	f, zones, err := r.batchFilter(s, n.Cond, env)
+	f, zones, err := r.batchFilter(s, cond, env)
 	if err != nil {
 		return true, err
 	}
@@ -368,7 +330,7 @@ func (r *run) colFilter(n *plan.Filter, s *plan.Scan, env *bind.Env, left []type
 		return true, nil
 	}
 	return true, r.scanCols(s, env, left, hook, func(row access.Row, size int) (bool, error) {
-		ok, err := holds(n.Cond, row.Values, env)
+		ok, err := holds(opt.Some(cond), row.Values, env)
 		if err != nil || !ok {
 			return err == nil, err
 		}

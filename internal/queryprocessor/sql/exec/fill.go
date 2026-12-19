@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
@@ -47,8 +48,8 @@ func (r *run) fillBuckets(f *bind.Fill, env *bind.Env, left []types.Value) (*buc
 	if b.end.Micros() < start.Micros() {
 		return nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("TO of FILL at the offset %d is before FROM", f.At))
 	}
-	if f.Zone != nil {
-		tz, err := fillValue(f.Zone, env, left, "TIME ZONE", f.At)
+	if zoneExpr, ok := f.Zone.Get(); ok {
+		tz, err := fillValue(zoneExpr, env, left, "TIME ZONE", f.At)
 		if err != nil {
 			return nil, err
 		}
@@ -59,7 +60,8 @@ func (r *run) fillBuckets(f *bind.Fill, env *bind.Env, left []types.Value) (*buc
 			return nil, fillWithin(err, "FROM", f.At)
 		}
 	} else {
-		w, err := f.Width.Eval(left, env)
+		widthExpr, _ := f.Width.Get()
+		w, err := widthExpr.Eval(left, env)
 		if err != nil {
 			return nil, err
 		}
@@ -67,8 +69,8 @@ func (r *run) fillBuckets(f *bind.Fill, env *bind.Env, left []types.Value) (*buc
 			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("FILL at the offset %d: the width of time_bucket in the key of GROUP BY is not STEP", f.At))
 		}
 		var origin timeval.Timestamp
-		if f.Origin != nil {
-			o, err := fillValue(f.Origin, env, left, "the origin of time_bucket", f.At)
+		if originExpr, ok := f.Origin.Get(); ok {
+			o, err := fillValue(originExpr, env, left, "the origin of time_bucket", f.At)
 			if err != nil {
 				return nil, err
 			}
@@ -92,7 +94,7 @@ func (r *run) fillBuckets(f *bind.Fill, env *bind.Env, left []types.Value) (*buc
 
 // fillValue returns the value of x, an expression of FILL that what names,
 // and fails with INVALID_VALUE when it is NULL.
-func fillValue(x *bind.Expr, env *bind.Env, left []types.Value, what string, at int) (types.Value, error) {
+func fillValue(x bind.EvalExpr, env *bind.Env, left []types.Value, what string, at int) (types.Value, error) {
 	v, err := x.Eval(left, env)
 	if err != nil {
 		return types.Value{}, err
@@ -131,7 +133,7 @@ func (b *buckets) next(cur timeval.Timestamp) (timeval.Timestamp, bool) {
 // key, or the values of the aggregates over no row when no group has it,
 // and then each other group, in the order of their first rows, such as the
 // group of NULL. A bucket without a group takes no memory after its row.
-func (r *run) passFilled(aggs []*bind.Aggregate, bs *buckets, all *groups, out emit) error {
+func (r *run) passFilled(aggs []*plan.Aggregate, bs *buckets, all *groups, out emit) error {
 	empty := make([]types.Value, len(aggs))
 	for i, a := range aggs {
 		s := a.Start()

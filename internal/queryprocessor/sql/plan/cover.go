@@ -133,7 +133,7 @@ func cover(p Plan) {
 		case *Sort:
 			hold(n.Input, false, map[step]bool{})
 		case *Project:
-			if n.Batch && slices.ContainsFunc(n.Items, (*bind.Expr).Batched) {
+			if n.Batch && slices.ContainsFunc(n.Items, bind.EvalExpr.Batched) {
 				size(n.Input, map[Node]bool{})
 			}
 		}

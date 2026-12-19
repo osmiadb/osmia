@@ -18,7 +18,7 @@ import (
 // too, by the size of its values, account.ValuesMemorySize: the expression keeps
 // the values of the row until the run ends, and not the rows of the tables
 // that they come from.
-func (r *run) Run(q *bind.Subquery, row []types.Value, env *bind.Env, fn func(row []types.Value, size int) (bool, error)) error {
+func (r *run) Run(q bind.SubqueryRef, row []types.Value, env *bind.Env, fn func(row []types.Value, size int) (bool, error)) error {
 	s := r.enter(q.Index)
 	defer s.exit()
 	s.frame = bind.Frame{Row: row, Outer: env.Outer}

@@ -7,7 +7,9 @@ import "github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 // counter: the commit raises the counter on the state at the commit.
 type SetAutoIncrement struct {
 	Subplans
-	bind.SetAutoIncrement
+	Table bind.Table
+	Pos   int
+	Value bind.EvalExpr
 }
 
 func (*SetAutoIncrement) planned() {}

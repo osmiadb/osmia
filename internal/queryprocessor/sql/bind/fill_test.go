@@ -141,7 +141,7 @@ func TestFillBindsTheBucketsOfTheKey(t *testing.T) {
 		t.Fatalf("bind %s: %v", day, err)
 	}
 	f := b.Statement.(*Select).Fill
-	if f == nil || f.Unit != timeval.UnitDay || f.Zone == nil || f.Width != nil {
+	if f == nil || f.Unit != timeval.UnitDay || !f.Zone.IsSome() || f.Width.IsSome() {
 		t.Errorf("the Fill of %s = %+v, want the unit day with a time zone", day, f)
 	}
 	for _, p := range b.Params {
@@ -161,7 +161,7 @@ func TestFillBindsTheBucketsOfTheKey(t *testing.T) {
 	}
 	bucket := "SELECT time_bucket(INTERVAL '15 minutes', at, $o) AS b FROM e GROUP BY b FILL FROM TIMESTAMP '2026-01-01T00:00:00Z' TO $p2 STEP '15 minutes'"
 	s := selectIn(t, bucket, c)
-	if f := s.Fill; f == nil || f.Unit != 0 || f.Step.Micros() != 15*60_000_000 || f.Width == nil || f.Origin == nil || f.Zone != nil {
+	if f := s.Fill; f == nil || f.Unit != 0 || f.Step.Micros() != 15*60_000_000 || !f.Width.IsSome() || !f.Origin.IsSome() || f.Zone.IsSome() {
 		t.Errorf("the Fill of %s = %+v, want a STEP of 15 minutes with the width and the origin", bucket, f)
 	}
 	for _, sql := range []string{

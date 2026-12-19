@@ -189,7 +189,7 @@ type ColumnExpr struct {
 	// with the values of every column that is not generated, as the
 	// expression of a generated column does, or no column, as a DEFAULT
 	// does.
-	Value *Expr
+	Value EvalExpr
 }
 
 // columnExpressions checks the DEFAULT and the AS (...) STORED of the
@@ -289,7 +289,7 @@ func (b binder) insertDefaults(w writeRow, targets []int) ([]ColumnExpr, error) 
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, ColumnExpr{Pos: pos, Value: x})
+		out = append(out, ColumnExpr{Pos: pos, Value: x.AsEval()})
 	}
 	return out, nil
 }
@@ -310,7 +310,7 @@ func (b binder) generatedColumns(w writeRow) ([]ColumnExpr, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, ColumnExpr{Pos: pos, Value: x})
+		out = append(out, ColumnExpr{Pos: pos, Value: x.AsEval()})
 	}
 	return out, nil
 }

@@ -1,9 +1,8 @@
 package exec
 
 import (
-	"slices"
-
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -42,7 +41,7 @@ func (r *run) orderFree(n *plan.Group) bool {
 		}
 	}
 	for _, a := range n.Aggregates {
-		if !a.Mergeable() || !plain(a.Arg) || !plain(a.Filter) {
+		if !a.Mergeable() || !plainOpt(a.Arg) || !plainOpt(a.Filter) {
 			return false
 		}
 	}
@@ -59,7 +58,7 @@ func (r *run) colFeed(n *plan.Group, env *bind.Env, left []types.Value, all *gro
 		return false, nil
 	}
 	var s *plan.Scan
-	var cond *bind.Expr
+	var cond opt.Val[bind.EvalExpr]
 	switch in := n.Input.(type) {
 	case *plan.Scan:
 		s = in
@@ -67,13 +66,14 @@ func (r *run) colFeed(n *plan.Group, env *bind.Env, left []types.Value, all *gro
 		s, _ = in.Input.(*plan.Scan)
 		cond = in.Cond
 	}
-	if s == nil || !r.columnarScan(s) || !foldedPlain(s, cond) || !r.orderFree(n) {
+	if s == nil || !r.columnarScan(s) || !n.InputFoldedPlain || !r.orderFree(n) {
 		return false, nil
 	}
 	hook := &colHook{unordered: true}
 	var where *bind.BatchFilter
-	if cond != nil && s.Bitmap == nil {
-		if where, hook.zones, err = r.batchFilter(s, cond, env); err != nil {
+	condExpr, hasCond := cond.Get()
+	if hasCond && s.Bitmap == nil {
+		if where, hook.zones, err = r.batchFilter(s, condExpr, env); err != nil {
 			return true, err
 		}
 	}
@@ -86,7 +86,7 @@ func (r *run) colFeed(n *plan.Group, env *bind.Env, left []types.Value, all *gro
 		switch {
 		case where != nil:
 			where.Apply(batchCols{b}, &b.Sel, &eval)
-		case cond != nil:
+		case hasCond:
 			eval = colpart.Bitset{}
 			for _, i := range b.Sel {
 				eval.Set(int(i))
@@ -103,23 +103,6 @@ func (r *run) colFeed(n *plan.Group, env *bind.Env, left []types.Value, all *gro
 		}
 		return true, r.feedRow(n, env, all, row.Values)
 	})
-}
-
-// foldedPlain reports whether x runs no subquery and is not Volatile, and
-// reads the targets of links only through the tenant column of the table
-// of s, in a scan of one tenant.
-func foldedPlain(s *plan.Scan, x *bind.Expr) bool {
-	if x == nil || plain(x) {
-		return true
-	}
-	if x.Volatile {
-		return false
-	}
-	if s.Folded(x) {
-		return true
-	}
-	ops := x.Operands()
-	return len(ops) > 0 && !slices.ContainsFunc(ops, func(op *bind.Expr) bool { return !foldedPlain(s, op) })
 }
 
 // colFeeder adds the rows of the batches of a columnar scan to the groups
@@ -156,7 +139,7 @@ func newColFeeder(r *run, n *plan.Group, env *bind.Env, all *groups, s *plan.Sca
 		fd.def = append(fd.def, c.Type)
 	}
 	projected := func(slot int) bool { return slot < len(fd.def) && access.Projected(fd.def[slot]) }
-	value := func(x *bind.Expr) *bind.BatchValue {
+	value := func(x bind.EvalExpr) *bind.BatchValue {
 		v := bind.CompileBatchValue(x, env, projected)
 		fd.fast = fd.fast && v != nil
 		return v
@@ -172,13 +155,14 @@ func newColFeeder(r *run, n *plan.Group, env *bind.Env, all *groups, s *plan.Sca
 		if id, ok := a.Optional.Get(); ok && env.Omitted.Omitted(id) {
 			continue
 		}
-		if a.Arg != nil {
-			fd.args[i] = value(a.Arg)
+		if arg, ok := a.Arg.Get(); ok {
+			fd.args[i] = value(arg)
 		}
-		if a.Filter == nil {
+		filter, ok := a.Filter.Get()
+		if !ok {
 			continue
 		}
-		f := bind.CompileBatchFilter(a.Filter, env, projected, nil)
+		f := bind.CompileBatchFilter(filter, env, projected, nil)
 		if f == nil || f.Rest {
 			fd.fast = false
 			continue
@@ -194,7 +178,7 @@ func newColFeeder(r *run, n *plan.Group, env *bind.Env, all *groups, s *plan.Sca
 // row. The feeder computes the keys and the arguments of the rows that it
 // takes from the batch first, for all of them, and then adds each row of
 // Sel in order, so that a row that fails fails at its place.
-func (fd *colFeeder) batch(b *access.ColBatch, cond *bind.Expr, eval *colpart.Bitset) error {
+func (fd *colFeeder) batch(b *access.ColBatch, cond opt.Val[bind.EvalExpr], eval *colpart.Bitset) error {
 	r, n, env := fd.r, fd.n, fd.env
 	fast := fd.load(b)
 	var taken colpart.Selection
@@ -345,7 +329,7 @@ func (fd *colFeeder) take(i int) error {
 			continue
 		}
 		var v types.Value
-		if a.Arg != nil {
+		if a.Arg.IsSome() {
 			if v, err = fd.args[j].At(i); err != nil {
 				return err
 			}

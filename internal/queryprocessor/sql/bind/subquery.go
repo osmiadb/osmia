@@ -28,13 +28,12 @@ import (
 // each evaluation of its expression, for the row of the evaluation. No
 // expression turns a subquery into a join.
 
-// Subquery is a query inside an expression of a statement.
-type Subquery struct {
+// SubqueryMeta holds the planner- and executor-visible metadata of a subquery
+// without exposing its bound *Query.
+type SubqueryMeta struct {
 	// Index is the index of the subquery in the subqueries of its
 	// statement.
 	Index int
-	// Query is the query.
-	Query *Query
 	// Deps is what the query reads outside itself, as the Deps of an
 	// expression of the query level that holds the subquery: the columns of
 	// that level, and of the levels that enclose it. The expression of the
@@ -59,12 +58,26 @@ type Subquery struct {
 	Optional bool
 }
 
+// Fixed reports whether each run of the subquery in a statement gives the same
+// rows: it reads no row outside itself and is not Volatile.
+func (m SubqueryMeta) Fixed() bool { return m.Deps.None() && !m.Volatile }
+
+// Ref returns the SubqueryRef of m for QueryRunner.Run.
+func (m SubqueryMeta) Ref() SubqueryRef { return SubqueryRef{Index: m.Index, Holds: m.Holds} }
+
+// BoundSubquery pairs a subquery's metadata with its bound *Query. Only bind
+// and plan.nested consume Query; sql/exec receives SubqueryRef and planned nodes.
+type BoundSubquery struct {
+	Meta  SubqueryMeta
+	Query *Query
+}
+
 // gate is a place of a statement that runs a subquery or reads a path. in
 // is the subquery whose text has the place, or nil for a place outside
 // every subquery. optional is true when the place is inside an OPTIONAL
 // item of the text.
 type gate struct {
-	in       *Subquery
+	in       *BoundSubquery
 	optional bool
 }
 
@@ -78,9 +91,9 @@ func (b binder) gate() gate { return gate{in: b.in, optional: b.optional.IsSome(
 // WITH that no item of FROM names has no gate, so no place runs it, or the
 // subqueries and the paths inside it.
 func (b binder) prune() {
-	memo := map[*Subquery]bool{}
+	memo := map[*BoundSubquery]bool{}
 	var runs func(gs []gate) bool
-	run := func(q *Subquery) bool {
+	run := func(q *BoundSubquery) bool {
 		v, ok := memo[q]
 		if !ok {
 			v = runs(b.subqueryGates[q])
@@ -91,9 +104,9 @@ func (b binder) prune() {
 	runs = func(gs []gate) bool {
 		return slices.ContainsFunc(gs, func(g gate) bool { return g.in == nil || run(g.in) })
 	}
-	b.subqueries = slices.DeleteFunc(b.subqueries, func(q *Subquery) bool { return !run(q) })
+	b.subqueries = slices.DeleteFunc(b.subqueries, func(q *BoundSubquery) bool { return !run(q) })
 	for i, q := range b.subqueries {
-		q.Index = i
+		q.Meta.Index = i
 	}
 	b.paths = slices.DeleteFunc(b.paths, func(p *Path) bool { return !runs(b.pathGates[p]) })
 	for i, p := range b.paths {
@@ -107,13 +120,13 @@ func (b binder) prune() {
 // in a subquery that prune dropped runs nothing. It discards the bind-only
 // gate maps before returning.
 func (b binder) resolveOptional() {
-	live := make(map[*Subquery]bool, len(b.subqueries))
+	live := make(map[*BoundSubquery]bool, len(b.subqueries))
 	for _, q := range b.subqueries {
 		live[q] = true
 	}
-	memo := map[*Subquery]bool{}
+	memo := map[*BoundSubquery]bool{}
 	var gated func(gs []gate) bool
-	optional := func(q *Subquery) bool {
+	optional := func(q *BoundSubquery) bool {
 		v, ok := memo[q]
 		if !ok {
 			v = gated(b.subqueryGates[q])
@@ -135,7 +148,7 @@ func (b binder) resolveOptional() {
 		return seen
 	}
 	for _, q := range b.subqueries {
-		q.Optional = optional(q)
+		q.Meta.Optional = optional(q)
 	}
 	for _, p := range b.paths {
 		p.Optional = gated(b.pathGates[p])
@@ -167,7 +180,7 @@ type UsedLink struct {
 type Nested struct {
 	// Subqueries are the subqueries of the statement, at every depth. A
 	// subquery comes before the subqueries inside it.
-	Subqueries []*Subquery
+	Subqueries []*BoundSubquery
 	// Paths are the paths of the statement, at every depth, by their Index.
 	Paths []*Path
 	// Types are the nominal types referenced directly by expressions or unnest.
@@ -178,7 +191,7 @@ type Nested struct {
 
 // nest keeps the subqueries, paths, used nominal types, and used links of the
 // statement.
-func (n *Nested) nest(qs []*Subquery, ps []*Path, ts []UsedType, ls []UsedLink) {
+func (n *Nested) nest(qs []*BoundSubquery, ps []*Path, ts []UsedType, ls []UsedLink) {
 	n.Subqueries, n.Paths, n.Types, n.Links = qs, ps, ts, ls
 }
 
@@ -186,14 +199,14 @@ func (n *Nested) nest(qs []*Subquery, ps []*Path, ts []UsedType, ls []UsedLink) 
 // it to the subqueries of the statement. The query reads the columns of sc
 // and of the levels that enclose it by their names, after the columns of
 // its own FROM.
-func (b binder) subquery(q *syntax.Query, sc *scope) (*Subquery, error) {
+func (b binder) subquery(q *syntax.Query, sc *scope) (*BoundSubquery, error) {
 	return b.subqueryWithInTarget(q, sc, types.Type{})
 }
 
 // subqueryWithInTarget binds the query q of X IN (<query>) as subquery
 // does, where target is the static type of X when X was compiled before
 // the query, and the zero Type otherwise.
-func (b binder) subqueryWithInTarget(q *syntax.Query, sc *scope, target types.Type) (*Subquery, error) {
+func (b binder) subqueryWithInTarget(q *syntax.Query, sc *scope, target types.Type) (*BoundSubquery, error) {
 	sq, err := b.bindSubquery(q, sc, target)
 	if err != nil {
 		return nil, err
@@ -205,23 +218,23 @@ func (b binder) subqueryWithInTarget(q *syntax.Query, sc *scope, target types.Ty
 // runs records that the place that the binder checks runs the subquery sq:
 // the place is a gate of sq, and the subquery that holds the place is
 // Volatile when sq is.
-func (b binder) runs(sq *Subquery) {
+func (b binder) runs(sq *BoundSubquery) {
 	if b.subqueryGates == nil {
-		b.subqueryGates = map[*Subquery][]gate{}
+		b.subqueryGates = map[*BoundSubquery][]gate{}
 	}
 	b.subqueryGates[sq] = append(b.subqueryGates[sq], b.gate())
-	if sq.Volatile && b.in != nil {
-		b.in.Volatile = true
+	if sq.Meta.Volatile && b.in != nil {
+		b.in.Meta.Volatile = true
 	}
 }
 
 // bindSubquery binds the query q in the scope sc as a subquery of the
 // statement that no place runs yet, as subqueryWithInTarget does.
-func (b binder) bindSubquery(q *syntax.Query, sc *scope, target types.Type) (*Subquery, error) {
+func (b binder) bindSubquery(q *syntax.Query, sc *scope, target types.Type) (*BoundSubquery, error) {
 	if err := b.rule.subquery(q.At); err != nil {
 		return nil, err
 	}
-	sq := &Subquery{}
+	sq := &BoundSubquery{}
 	b.subqueries = append(b.subqueries, sq)
 	b.in = sq
 	inner := newScope(sc)
@@ -232,8 +245,8 @@ func (b binder) bindSubquery(q *syntax.Query, sc *scope, target types.Type) (*Su
 	if err != nil {
 		return nil, err
 	}
-	sq.Query, sq.Deps = bound, inner.level.outer
-	sq.Slots, sq.Opaque = slices.Sorted(maps.Keys(inner.level.slots)), inner.level.opaque
+	sq.Query, sq.Meta.Deps = bound, inner.level.outer
+	sq.Meta.Slots, sq.Meta.Opaque = slices.Sorted(maps.Keys(inner.level.slots)), inner.level.opaque
 	return sq, nil
 }
 
@@ -242,25 +255,28 @@ func (b binder) bindSubquery(q *syntax.Query, sc *scope, target types.Type) (*Su
 // reads outside itself too, and is Volatile when q is. Every expression
 // that runs a subquery comes from expr. It has no Operands: its evaluation
 // reads the row of its query level through q too, beyond its operands.
-func (q *Subquery) expr(typ types.Type, eval evalFunc, xs ...*Expr) *Expr {
+func (q *BoundSubquery) expr(typ types.Type, eval evalFunc, xs ...*Expr) *Expr {
 	x := newExpr(typ, eval, xs...)
 	x.operands = nil
-	x.Deps = x.Deps.and(q.Deps)
-	x.Volatile = x.Volatile || q.Volatile
+	x.Deps = x.Deps.and(q.Meta.Deps)
+	x.Volatile = x.Volatile || q.Meta.Volatile
 	x.Queries = true
 	return x
 }
 
 // Fixed reports whether each run of q in a statement gives the same rows:
 // q reads no row outside itself, and is not Volatile.
-func (q *Subquery) Fixed() bool { return q.Deps.None() && !q.Volatile }
+func (q *BoundSubquery) Fixed() bool { return q.Meta.Fixed() }
+
+// Ref returns the SubqueryRef of q for QueryRunner.Run.
+func (q *BoundSubquery) Ref() SubqueryRef { return q.Meta.Ref() }
 
 // keep returns what build gives for the subquery q in the environment env.
 // For a fixed q, it is what the statement keeps: build runs at the first
 // evaluation, and hold counts the rows that its result holds until the
 // statement ends. For another q, build runs at each evaluation, and its
 // result holds nothing after it, so hold counts nothing.
-func keep[R any](q *Subquery, slot SubquerySlot[R], env *Env, build func(hold func(size int) error) (R, error)) (R, error) {
+func keep[R any](q *BoundSubquery, slot SubquerySlot[R], env *Env, build func(hold func(size int) error) (R, error)) (R, error) {
 	if !q.Fixed() {
 		return build(func(int) error { return nil })
 	}
@@ -270,7 +286,7 @@ func keep[R any](q *Subquery, slot SubquerySlot[R], env *Env, build func(hold fu
 // oneColumn returns the column of the subquery q, which what names, and
 // which is at the offset at. A query with another number of columns fails
 // with TYPE_MISMATCH: its rows are not values of one type.
-func oneColumn(q *Subquery, what string, at int) (Column, error) {
+func oneColumn(q *BoundSubquery, what string, at int) (Column, error) {
 	if n := len(q.Query.Columns); n != 1 {
 		return Column{}, mismatch(at, fmt.Sprintf("%s has one column, and this subquery has %d", what, n))
 	}
@@ -292,9 +308,9 @@ func (b binder) compileExists(e *syntax.Exists, sc *scope) (*Expr, error) {
 		if sj, ok := x.Semi().Get(); ok {
 			return sj.eval(row, env)
 		}
-		found, err := keep(q, BoolSlot(q), env, func(func(int) error) (bool, error) {
+		found, err := keep(q, BoolSlot(q.Ref()), env, func(func(int) error) (bool, error) {
 			found := false
-			err := env.Queries.Run(q, row, env, func([]types.Value, int) (bool, error) {
+			err := env.Queries.Run(q.Ref(), row, env, func([]types.Value, int) (bool, error) {
 				found = true
 				return false, nil
 			})
@@ -358,12 +374,12 @@ func (b binder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, error)
 		}
 	}
 	if !one {
-		q.Holds = !q.Fixed()
+		q.Meta.Holds = !q.Fixed()
 	}
 	x := q.expr(typ, func(row []types.Value, env *Env) (types.Value, error) {
-		return keep(q, ValueSlot(q), env, func(hold func(int) error) (types.Value, error) {
+		return keep(q, ValueSlot(q.Ref()), env, func(hold func(int) error) (types.Value, error) {
 			v, rows := types.Null(), 0
-			err := env.Queries.Run(q, row, env, func(r []types.Value, _ int) (bool, error) {
+			err := env.Queries.Run(q.Ref(), row, env, func(r []types.Value, _ int) (bool, error) {
 				if rows++; rows > 1 {
 					return false, dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("the subquery at the offset %d returns more than one row, and a subquery that gives one value returns at most one", e.Query.At))
 				}
@@ -464,11 +480,11 @@ func (b binder) compileInQuery(e *syntax.In, sc *scope) (*Expr, error) {
 // the row row in env. A fixed q gives the set of its values, which the
 // statement keeps, and in looks a up in it. Another q runs at each call, and
 // stops at the first value that a equals.
-func (q *Subquery) in(a types.Value, row []types.Value, env *Env) (types.Truth, error) {
+func (q *BoundSubquery) in(a types.Value, row []types.Value, env *Env) (types.Truth, error) {
 	if !q.Fixed() {
 		return inRows(q, a, row, env)
 	}
-	set, err := keep(q, valueSetSlot(q), env, func(hold func(int) error) (*valueSet, error) { return collectValues(q, row, env, hold) })
+	set, err := keep(q, valueSetSlot(q.Ref()), env, func(hold func(int) error) (*valueSet, error) { return collectValues(q, row, env, hold) })
 	if err != nil {
 		return types.Unknown, err
 	}
@@ -478,7 +494,7 @@ func (q *Subquery) in(a types.Value, row []types.Value, env *Env) (types.Truth, 
 // rowValue returns the value of the row r of the subquery q for IN: the
 // value of its column, or the tuple of the values of its columns for a
 // query of more columns.
-func (q *Subquery) rowValue(r []types.Value) types.Value {
+func (q *BoundSubquery) rowValue(r []types.Value) types.Value {
 	if len(q.Query.Columns) == 1 {
 		return r[0]
 	}
@@ -500,30 +516,30 @@ func (x *Expr) Values(env *Env) ([]types.Value, error) {
 // ValuesWithNull returns the non-NULL values of the Fixed subquery of x (as
 // Values does) and whether the subquery produced a NULL value.
 func (x *Expr) ValuesWithNull(env *Env) ([]types.Value, bool, error) {
-	q := MatchExprForm(x.Form(), ExprFormCases[*Subquery]{
-		InQuery:      func(f InQueryForm) *Subquery { return f.Query },
-		TupleInQuery: func(f TupleInQueryForm) *Subquery { return f.Query },
-		Subquery:     func(f SubqueryForm) *Subquery { return f.Query },
-		Exists:       func(ExistsForm) *Subquery { return nil },
-		Other:        func(OtherForm) *Subquery { return nil },
-		Compare:      func(CompareForm) *Subquery { return nil },
-		And:          func(AndForm) *Subquery { return nil },
-		Or:           func(OrForm) *Subquery { return nil },
-		Not:          func(NotForm) *Subquery { return nil },
-		Between:      func(BetweenForm) *Subquery { return nil },
-		In:           func(InForm) *Subquery { return nil },
-		IsNull:       func(IsNullForm) *Subquery { return nil },
-		Negated:      func(NegatedForm) *Subquery { return nil },
-		Has:          func(HasForm) *Subquery { return nil },
-		Optional:     func(OptionalForm) *Subquery { return nil },
-		TupleIn:      func(TupleInForm) *Subquery { return nil },
-		Const:        func(ConstLeaf) *Subquery { return nil },
-		Param:        func(ParamLeaf) *Subquery { return nil },
+	q := MatchExprForm(x.Form(), ExprFormCases[*BoundSubquery]{
+		InQuery:      func(f InQueryForm) *BoundSubquery { return f.Query },
+		TupleInQuery: func(f TupleInQueryForm) *BoundSubquery { return f.Query },
+		Subquery:     func(f SubqueryForm) *BoundSubquery { return f.Query },
+		Exists:       func(ExistsForm) *BoundSubquery { return nil },
+		Other:        func(OtherForm) *BoundSubquery { return nil },
+		Compare:      func(CompareForm) *BoundSubquery { return nil },
+		And:          func(AndForm) *BoundSubquery { return nil },
+		Or:           func(OrForm) *BoundSubquery { return nil },
+		Not:          func(NotForm) *BoundSubquery { return nil },
+		Between:      func(BetweenForm) *BoundSubquery { return nil },
+		In:           func(InForm) *BoundSubquery { return nil },
+		IsNull:       func(IsNullForm) *BoundSubquery { return nil },
+		Negated:      func(NegatedForm) *BoundSubquery { return nil },
+		Has:          func(HasForm) *BoundSubquery { return nil },
+		Optional:     func(OptionalForm) *BoundSubquery { return nil },
+		TupleIn:      func(TupleInForm) *BoundSubquery { return nil },
+		Const:        func(ConstLeaf) *BoundSubquery { return nil },
+		Param:        func(ParamLeaf) *BoundSubquery { return nil },
 	})
 	if q == nil {
 		return nil, false, dberr.Internal(fmt.Errorf("bind: ValuesWithNull called on expression form %T without a subquery", x.Form()))
 	}
-	set, err := keep(q, valueSetSlot(q), env, func(hold func(int) error) (*valueSet, error) { return collectValues(q, nil, env, hold) })
+	set, err := keep(q, valueSetSlot(q.Ref()), env, func(hold func(int) error) (*valueSet, error) { return collectValues(q, nil, env, hold) })
 	if err != nil {
 		return nil, false, err
 	}
@@ -571,13 +587,13 @@ func (b binder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, error
 	if err != nil {
 		return nil, err
 	}
-	q.Holds = !q.Fixed()
+	q.Meta.Holds = !q.Fixed()
 	one := len(cols) == 1
 	x := q.expr(typ, func(row []types.Value, env *Env) (types.Value, error) {
-		return keep(q, ValueSlot(q), env, func(hold func(int) error) (types.Value, error) {
+		return keep(q, ValueSlot(q.Ref()), env, func(hold func(int) error) (types.Value, error) {
 			var elems []types.Value
 			size := account.ValueSlotBytes
-			err := env.Queries.Run(q, row, env, func(r []types.Value, _ int) (bool, error) {
+			err := env.Queries.Run(q.Ref(), row, env, func(r []types.Value, _ int) (bool, error) {
 				// The run of a subquery that is not fixed counts the row
 				// itself, and hold counts nothing.
 				if q.Fixed() {
@@ -611,9 +627,9 @@ func (b binder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, error
 // values of its rows, as valueSet.in does. It stops at the first value that
 // a equals, and at the first row when a is NULL, as the result is then
 // known.
-func inRows(q *Subquery, a types.Value, row []types.Value, env *Env) (types.Truth, error) {
+func inRows(q *BoundSubquery, a types.Value, row []types.Value, env *Env) (types.Truth, error) {
 	t := types.False
-	err := env.Queries.Run(q, row, env, func(r []types.Value, _ int) (bool, error) {
+	err := env.Queries.Run(q.Ref(), row, env, func(r []types.Value, _ int) (bool, error) {
 		v := q.rowValue(r)
 		if err := env.Step(a.Len() + v.Len()); err != nil {
 			return false, err
@@ -696,9 +712,9 @@ func hashOthers(v types.Value, null []bool) uint64 {
 // collectValues runs the subquery q for the row row in env, and returns the
 // set of the values of its rows. It counts each unique value that the set
 // holds with hold, using HashEntryOverhead + ValueMemorySize.
-func collectValues(q *Subquery, row []types.Value, env *Env, hold func(int) error) (*valueSet, error) {
+func collectValues(q *BoundSubquery, row []types.Value, env *Env, hold func(int) error) (*valueSet, error) {
 	s := &valueSet{byHash: map[uint64][]int{}}
-	err := env.Queries.Run(q, row, env, func(r []types.Value, _ int) (bool, error) {
+	err := env.Queries.Run(q.Ref(), row, env, func(r []types.Value, _ int) (bool, error) {
 		v := q.rowValue(r)
 		var h uint64
 		if v.IsNull() {

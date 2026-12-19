@@ -24,11 +24,11 @@ import (
 
 // semisOf returns the semi-joins of the terms conds of the top-level AND of
 // the WHERE of the scan at place at.
-func semisOf(conds []*bind.Expr, at Place) []bind.SemiJoin {
-	var out []bind.SemiJoin
+func semisOf(conds []*bind.Expr, at Place) []bind.SemiJoinRef {
+	var out []bind.SemiJoinRef
 	for _, x := range conds {
 		if sj, ok := semiOf(x, at); ok {
-			out = append(out, sj)
+			out = append(out, sj.Ref())
 		}
 	}
 	return out
@@ -57,7 +57,7 @@ func splitSemis(conds []*bind.Expr, t *bind.Table, at Place, bmCols map[int]bitm
 	for _, x := range conds {
 		if sj, ok := semiOf(x, at); ok {
 			if leaf := extractBitmapExpr(sj.In, t, at, bmCols, hasBM, pkKey, false); leaf != nil {
-				semis = append(semis, &SemiJoinPred{Semi: sj, Leaf: leaf})
+				semis = append(semis, &SemiJoinPred{Semi: sj.Ref(), Leaf: leaf})
 				continue
 			}
 		}

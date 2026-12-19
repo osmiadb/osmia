@@ -103,7 +103,7 @@ func (b binder) addColumn(s *syntax.SchemaAlteration, a *alteration) error {
 		if x.Volatile {
 			class = background
 		}
-		a.origin = &ColumnExpr{Pos: pos, Value: x}
+		a.origin = &ColumnExpr{Pos: pos, Value: x.AsEval()}
 	case c.Generated != nil:
 		def.Columns[pos].Generated = &catalog.Expression{SQL: c.GeneratedText}
 		if _, err := b.generatedValue(d, full, def.Columns[pos], c.Generated); err != nil {

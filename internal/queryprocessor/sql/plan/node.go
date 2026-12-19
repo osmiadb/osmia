@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 )
 
@@ -20,13 +21,62 @@ type Node interface {
 	Width() int
 }
 
+// OrderKey is a planned ORDER BY item with precomputed direct slot indices.
+type OrderKey struct {
+	Expr               bind.EvalExpr
+	Desc               bool
+	NullsFirst         bool
+	DirectSlot         opt.Val[int]
+	DirectLinkLocalPos opt.Val[int]
+}
+
+// orderKeyOf converts a bound SortKey to a planned OrderKey, precomputing
+// DirectSlot and DirectLinkLocalPos.
+func orderKeyOf(k bind.SortKey) OrderKey {
+	ok := OrderKey{
+		Expr:       k.Value.AsEval(),
+		Desc:       k.Desc,
+		NullsFirst: k.NullsFirst,
+	}
+	if slot, local := k.Value.LocalSlot(); local {
+		ok.DirectSlot = opt.Some(slot)
+	}
+	if lc, link := k.Value.LinkColumn(); link {
+		if lp, direct := lc.DirectLocalPos(0); direct {
+			ok.DirectLinkLocalPos = opt.Some(lp)
+		}
+	}
+	return ok
+}
+
+// orderKeysOf converts a slice of bound SortKeys to planned OrderKeys.
+func orderKeysOf(keys []bind.SortKey) []OrderKey {
+	if keys == nil {
+		return nil
+	}
+	out := make([]OrderKey, len(keys))
+	for i, k := range keys {
+		out[i] = orderKeyOf(k)
+	}
+	return out
+}
+
+// CorrelatedBatchSpec describes a batchable correlated subquery item of a
+// Project node with precomputed outer correlation slots and dedup eligibility.
+type CorrelatedBatchSpec struct {
+	SubqueryIndex int
+	SeekSlots     []int
+	DedupSlots    []int
+	CanDedup      bool
+}
+
 // OneRow gives one row with no column: the row of a query with no FROM.
 type OneRow struct{}
 
 // Filter gives the rows of Input for which Cond is TRUE.
 type Filter struct {
 	Input Node
-	Cond  *bind.Expr
+	Cond  opt.Val[bind.EvalExpr]
 }
 
 // Sort gives the rows of Input in the order of Keys, whose expressions
@@ -36,24 +86,31 @@ type Filter struct {
 // again. Otherwise a row of Sort is the row of Input.
 type Sort struct {
 	Input Node
-	Keys  []bind.SortKey
+	Keys  []OrderKey
 	Store bool
 }
 
-// Limit gives at most as many rows of Input as Limit counts.
+// Limit gives at most as many rows of Input as Limit counts, or every row
+// when Limit is absent.
 type Limit struct {
 	Input Node
-	Limit *bind.Expr
+	Limit opt.Val[bind.EvalExpr]
 }
 
 // Project gives, for each row of Input, the row of the values of Items for
 // it. Batch is true when every row emitted by Input is a finalized output row,
 // allowing ascending multi-seek batching of SELECT-list link paths and
-// correlated subqueries.
+// correlated subqueries. Correlated, when non-nil, holds the precomputed
+// CorrelatedBatchSpec for each item index that is a batchable correlated
+// subquery.
 type Project struct {
-	Input Node
-	Items []*bind.Expr
-	Batch bool
+	Input      Node
+	Items      []bind.EvalExpr
+	Batch      bool
+	Correlated []opt.Val[CorrelatedBatchSpec]
+	// rawItems holds the bound expressions transiently during Build for
+	// columnar and attachCorrelated, which clears it before Build returns.
+	rawItems []*bind.Expr
 }
 
 // Inputs returns no node.

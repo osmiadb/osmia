@@ -295,7 +295,7 @@ func TestEqConstraintIsNullVsEmptyValues(t *testing.T) {
 		t.Fatalf("evalRange3VL(IsNull).match() = %T (%+v), want KeyMatchRange with [NULL]", krNull.match(), krNull.match())
 	}
 
-	emptyPR := plan.Range{Columns: []plan.Column{{Equal: []plan.EqConstraint{{Values: []*bind.Expr{}}}}}}
+	emptyPR := plan.Range{Columns: []plan.Column{{Equal: []plan.EqConstraint{{Values: []bind.EvalExpr{}}}}}}
 	krEmpty, failed, err := r.evalRange3VL(emptyPR, nil, env, func() *account.Statement { return scope }, true)
 	if err != nil || failed {
 		t.Fatalf("evalRange3VL(empty) failed=%t err=%v", failed, err)

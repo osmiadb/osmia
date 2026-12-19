@@ -67,10 +67,11 @@ func deadLetterTenant(n *plan.DeadLetterScan, tn tenant.Key, left []types.Value,
 // read of every tenant, or nil. Such a value that is NULL, or that no
 // tenant has, leaves no event: ok is then false. One whose evaluation fails
 // narrows nothing: the statement then evaluates its term on each event.
-func ownerTenant(o bind.EventOwner, tn tenant.Key, tenantKey *bind.Expr, left []types.Value, env *bind.Env) (every bool, kt keyspace.Tenant, ok bool) {
+func ownerTenant(o bind.EventOwner, tn tenant.Key, tenantKey opt.Val[bind.EvalExpr], left []types.Value, env *bind.Env) (every bool, kt keyspace.Tenant, ok bool) {
+	keyExpr, hasKey := tenantKey.Get()
 	switch {
-	case o.Every && tenantKey != nil:
-		v, err := tenantKey.Eval(left, env)
+	case o.Every && hasKey:
+		v, err := keyExpr.Eval(left, env)
 		if err != nil {
 			return true, keyspace.Tenant{}, true
 		}
@@ -169,7 +170,7 @@ func (r *writeRun) insertDeadLetters(p *plan.InsertDeadLetters, env *bind.Env) (
 	first := r.tx.Emits()
 	var ret *eventReturning
 	if p.Items != nil {
-		ret = new(newEventReturning(p.Items, p.Deferred, deadLetterCommitted, deadLetterCommittedValues, r.acct))
+		ret = new(newEventReturning(p.Items, p.CommittedSlot, p.Deferred, deadLetterCommitted, deadLetterCommittedValues, r.acct))
 	}
 	in := eventInput{rows: p.Rows, source: p.Source, indexed: p.RowIndexed, errorIndexed: p.ErrorRowIndexed, skip: p.OnRowErrorSkip}
 	res, err := r.writeEvents(in, ret, env, func(row []types.Value) ([]types.Value, bool, error) {

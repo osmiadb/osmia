@@ -50,9 +50,9 @@ type groups struct {
 // Data Shard apart runs on the shards at one time, as groupShards does.
 func (r *run) group(n *plan.Group, env *bind.Env, left []types.Value, out emit) error {
 	var bs *buckets
-	if n.Fill != nil {
+	if fill, ok := n.Fill.Get(); ok {
 		var err error
-		if bs, err = r.fillBuckets(n.Fill, env, left); err != nil {
+		if bs, err = r.fillBuckets(&fill, env, left); err != nil {
 			return err
 		}
 	}
@@ -110,8 +110,8 @@ func (r *run) feedRow(n *plan.Group, env *bind.Env, all *groups, row []types.Val
 		if id, ok := a.Optional.Get(); ok && env.Omitted.Omitted(id) {
 			continue
 		}
-		if a.Filter != nil {
-			keep, err := a.Filter.Eval(row, env)
+		if filter, ok := a.Filter.Get(); ok {
+			keep, err := filter.Eval(row, env)
 			if err != nil {
 				return err
 			}
@@ -121,8 +121,8 @@ func (r *run) feedRow(n *plan.Group, env *bind.Env, all *groups, row []types.Val
 		}
 		// count(*) takes NULL for each row.
 		var v types.Value
-		if a.Arg != nil {
-			if v, err = a.Arg.Eval(row, env); err != nil {
+		if arg, ok := a.Arg.Get(); ok {
+			if v, err = arg.Eval(row, env); err != nil {
 				return err
 			}
 			if v.IsNull() {
@@ -138,7 +138,7 @@ func (r *run) feedRow(n *plan.Group, env *bind.Env, all *groups, row []types.Val
 
 // take adds the value v, which is not NULL unless a is count(*), to the
 // state of the aggregate a at i of g: once for each value with DISTINCT.
-func (g *group) take(r *run, acct *account.Statement, i int, a *bind.Aggregate, v types.Value, env *bind.Env) error {
+func (g *group) take(r *run, acct *account.Statement, i int, a *plan.Aggregate, v types.Value, env *bind.Env) error {
 	if a.Distinct {
 		added, err := g.seen[i].add(r, acct, []types.Value{v})
 		if err != nil || !added {
@@ -190,7 +190,7 @@ func (g *group) row() ([]types.Value, error) {
 
 // newGroup returns the group of the keys keys, with the state of each
 // aggregate of aggs over no row.
-func newGroup(keys []types.Value, aggs []*bind.Aggregate) *group {
+func newGroup(keys []types.Value, aggs []*plan.Aggregate) *group {
 	g := &group{keys: keys, states: make([]bind.State, len(aggs)), seen: make([]rowSet, len(aggs)), keptSize: make([]int, len(aggs))}
 	for i, a := range aggs {
 		g.states[i] = a.Start()
@@ -221,7 +221,7 @@ func (g *group) keep(acct *account.Statement, i int) error {
 // find returns the group of the values keys of a row, as lookup does. It
 // begins the group when s has none, and holds its keys in the working
 // memory of the statement.
-func (s *groups) find(r *run, keys []types.Value, aggs []*bind.Aggregate) (*group, error) {
+func (s *groups) find(r *run, keys []types.Value, aggs []*plan.Aggregate) (*group, error) {
 	hash := s.hash(keys)
 	if g, err := s.at(r, hash, keys); g != nil || err != nil {
 		return g, err

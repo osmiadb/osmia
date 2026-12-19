@@ -167,7 +167,7 @@ func TestAWriteWithAnOrderOfNoKeyAndNoLimitHoldsEveryRow(t *testing.T) {
 		case *plan.Delete:
 			w = p.Written
 		}
-		if w.Sort == nil || w.Limit != nil {
+		if _, hasLimit := w.Limit.Get(); w.Sort == nil || hasLimit {
 			t.Fatalf("%s plans %+v, want a sort without a limit", q.sql, w)
 		}
 		res, acct, _, err := runWrite(t, tx, q.sql)

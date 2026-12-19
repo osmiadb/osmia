@@ -3,6 +3,7 @@ package plan
 import (
 	"math"
 	"math/bits"
+	"slices"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -32,7 +33,7 @@ import (
 // one + or one - of a column of the table of a scan and an operand that
 // bounds a range of the scan, as Other does.
 type ArithBound struct {
-	Sum, Other *bind.Expr
+	Sum, Other bind.EvalExpr
 	Op         syntax.BinaryOp
 	// Slot is the slot of the column in the row of the query, and Type its
 	// type.
@@ -41,11 +42,37 @@ type ArithBound struct {
 	// Rising is true when Sum rises with the column, and false when it
 	// falls: K - <col>.
 	Rising bool
+	// PlainOperands is true when the operands of Sum and Other other than
+	// the column at Slot read no row and are neither Volatile nor Queries.
+	PlainOperands bool
+	// HasMoreTerms is true when the top-level AND of WHERE has terms after
+	// this bound's term.
+	HasMoreTerms bool
 }
 
 // Interval is the values of a column from Lo up to Hi, both in it.
 type Interval struct {
 	Lo, Hi types.Value
+}
+
+// arithPlainOperands reports whether the operands of sum and other other than
+// the column at slot read no row and are neither Volatile nor Queries.
+func arithPlainOperands(sum, other *bind.Expr, slot int) bool {
+	var reads func(x *bind.Expr) bool
+	reads = func(x *bind.Expr) bool {
+		if s, ok := x.LocalSlot(); ok && s == slot {
+			return false
+		}
+		if x.Deps.None() && !x.Volatile && !x.Queries {
+			return false
+		}
+		ops := x.Operands()
+		if len(ops) == 0 {
+			return true
+		}
+		return slices.ContainsFunc(ops, reads)
+	}
+	return !reads(sum) && !reads(other)
 }
 
 // arithBound returns the position of the column and the ArithBound of the
@@ -85,7 +112,16 @@ func arithBound(x *bind.Expr, t *bind.Table, at Place) (int, *ArithBound, bool) 
 				if _, ok := domainOf(typ); !ok {
 					continue
 				}
-				return res{pos: pos, ab: &ArithBound{Sum: s.sum, Other: s.other, Op: s.op, Slot: at.Offset + pos, Type: typ, Rising: rising}, ok: true}
+				slot := at.Offset + pos
+				return res{pos: pos, ab: &ArithBound{
+					Sum:           s.sum.AsEval(),
+					Other:         s.other.AsEval(),
+					Op:            s.op,
+					Slot:          slot,
+					Type:          typ,
+					Rising:        rising,
+					PlainOperands: arithPlainOperands(s.sum, s.other, slot),
+				}, ok: true}
 			}
 			return res{}
 		},

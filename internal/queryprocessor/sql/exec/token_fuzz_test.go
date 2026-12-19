@@ -28,12 +28,12 @@ import (
 
 type fuzzPagePlan struct {
 	plan  plan.Plan
-	order []bind.SortKey
+	order []plan.OrderKey
 	fp    [sha256.Size]byte
 	tx    *pageTestTxn
 }
 
-func buildFuzzOrder(tb testing.TB, ts []types.Type) []bind.SortKey {
+func buildFuzzOrder(tb testing.TB, ts []types.Type) []plan.OrderKey {
 	tb.Helper()
 	if len(ts) == 0 {
 		return nil
@@ -60,7 +60,7 @@ func buildFuzzOrder(tb testing.TB, ts []types.Type) []bind.SortKey {
 	if err != nil {
 		tb.Fatal(err)
 	}
-	return bound.Statement.(*bind.Select).Order
+	return plan.Build(bound.Statement).(*plan.Select).Page.Order
 }
 
 func buildFuzzPagedPlans(tb testing.TB) []fuzzPagePlan {
@@ -204,7 +204,7 @@ func FuzzDecodePageToken(f *testing.F) {
 		types.StringValue("non-null"),
 	}
 
-	orders := [][]bind.SortKey{
+	orders := [][]plan.OrderKey{
 		buildFuzzOrder(f, allTypes),
 		buildFuzzOrder(f, []types.Type{types.Of(types.Int64)}),
 		buildFuzzOrder(f, []types.Type{types.Of(types.Uint64)}),
@@ -325,7 +325,7 @@ func FuzzDecodePageToken(f *testing.F) {
 		slot := int(orderIdx) % total
 
 		var (
-			order  []bind.SortKey
+			order  []plan.OrderKey
 			wantFP [sha256.Size]byte
 			pPlan  *fuzzPagePlan
 		)

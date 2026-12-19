@@ -84,14 +84,14 @@ func values(pr plan.Range, left []types.Value, env *bind.Env, acct func() *accou
 			}
 			buf.equal = append(buf.equal, vs)
 		}
-		for _, x := range c.Queries {
-			if lazy, err := lazySemi(x, env); err != nil || lazy {
+		for _, qc := range c.Queries {
+			if lazy, err := lazySemi(qc.Semi, env); err != nil || lazy {
 				if err != nil {
 					return access.Range{}, false, err
 				}
 				continue
 			}
-			vs, err := x.Values(env)
+			vs, err := qc.Expr.Values(env)
 			switch {
 			case err != nil:
 				continue
@@ -128,7 +128,7 @@ func values(pr plan.Range, left []types.Value, env *bind.Env, acct func() *accou
 		if n := len(buf.equal); n > first {
 			col.Equal = buf.equal[first:n:n]
 		}
-		bounds := func(ends []scanplan.Bound[*bind.Expr]) ([]scanplan.Bound[types.Value], bool) {
+		bounds := func(ends []scanplan.Bound[bind.EvalExpr]) ([]scanplan.Bound[types.Value], bool) {
 			var out []scanplan.Bound[types.Value]
 			for _, b := range ends {
 				v, err := b.Value.Eval(left, env)
@@ -183,11 +183,11 @@ func tupleValues(te *plan.TupleEq, left []types.Value, env *bind.Env, acct func(
 		}
 		return out
 	}
-	if te.Query != nil {
-		if lazy, err := lazySemi(te.Query, env); err != nil || lazy {
+	if q, ok := te.Query.Get(); ok {
+		if lazy, err := lazySemi(te.Semi, env); err != nil || lazy {
 			return nil, false, err
 		}
-		vs, err := te.Query.Values(env)
+		vs, err := q.Values(env)
 		if err != nil {
 			return nil, false, nil
 		}
@@ -225,15 +225,15 @@ func tupleValues(te *plan.TupleEq, left []types.Value, env *bind.Env, acct func(
 	return rows, true, nil
 }
 
-// lazySemi reports whether the condition x is the condition In of a
-// semi-join that the statement probes lazily, which narrows no read: the
-// statement chooses for it, when it has not, in env.
-func lazySemi(x *bind.Expr, env *bind.Env) (bool, error) {
-	sj, ok := x.Semi().Get()
+// lazySemi reports whether the semi-join id is one that the statement probes
+// lazily, which narrows no read: the statement chooses for it, when it has
+// not, in env.
+func lazySemi(semi opt.Val[bind.SemiJoinID], env *bind.Env) (bool, error) {
+	id, ok := semi.Get()
 	if !ok {
 		return false, nil
 	}
-	mode, err := env.Queries.SemiMode(sj, env)
+	mode, err := env.Queries.SemiMode(id, env)
 	return mode == bind.SemiLazy, err
 }
 
@@ -271,7 +271,7 @@ func equalValues(eq plan.EqConstraint, left []types.Value, env *bind.Env, acct f
 // arrayValues returns the values of the condition has(x, <column>) for the
 // row left, in the environment env, as equalValues does for IN: the elements
 // of the Array that are not NULL, and no value for a NULL Array.
-func arrayValues(x *bind.Expr, left []types.Value, env *bind.Env, acct func() *account.Statement, buf *rangeBuffer) (vs []types.Value, ok bool, err error) {
+func arrayValues(x bind.EvalExpr, left []types.Value, env *bind.Env, acct func() *account.Statement, buf *rangeBuffer) (vs []types.Value, ok bool, err error) {
 	v, err := x.Eval(left, env)
 	if err != nil {
 		return nil, false, nil
@@ -800,14 +800,14 @@ func (r *run) evalRange3VL(pr plan.Range, left []types.Value, env *bind.Env, acc
 			}
 			col.Equal = append(col.Equal, []types.Value{v})
 		}
-		for _, qx := range c.Queries {
-			if lazy, err := lazySemi(qx, env); err != nil || lazy {
+		for _, qc := range c.Queries {
+			if lazy, err := lazySemi(qc.Semi, env); err != nil || lazy {
 				if err != nil {
 					return keyRange3VL{}, false, err
 				}
 				continue
 			}
-			vs, hasNull, qerr := qx.ValuesWithNull(env)
+			vs, hasNull, qerr := qc.Expr.ValuesWithNull(env)
 			if qerr != nil {
 				if perr := r.acct.Pass(0); perr != nil {
 					return keyRange3VL{}, false, perr
@@ -1496,7 +1496,7 @@ func (r *run) scanRows(n *plan.Scan, env *bind.Env, left []types.Value, out emit
 // scanWhere reads the rows of the ranges of s, the scan of a statement that
 // reads one table, and calls fn with each row for which where holds, and
 // its size. fn returns false to stop the scan.
-func (r *run) scanWhere(s *plan.Scan, where *bind.Expr, env *bind.Env, fn func(row access.Row, size int) (bool, error)) error {
+func (r *run) scanWhere(s *plan.Scan, where opt.Val[bind.EvalExpr], env *bind.Env, fn func(row access.Row, size int) (bool, error)) error {
 	return r.scan(s, env, nil, func(row access.Row, size int) (bool, error) {
 		ok, err := holds(where, row.Values, env)
 		if err != nil || !ok {

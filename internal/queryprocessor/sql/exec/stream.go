@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -99,8 +100,8 @@ func streamRange(n *plan.StreamScan, tn tenant.Key, left []types.Value, env *bin
 	}
 	rng.Index = n.Index
 	rng.Tenant = kt
-	if n.Key != nil {
-		v, err := n.Key.Eval(left, env)
+	if keyExpr, ok := n.Key.Get(); ok {
+		v, err := keyExpr.Eval(left, env)
 		switch {
 		case err != nil:
 			rng.Index = catalog.IndexVisibleAt
@@ -149,9 +150,10 @@ func streamRange(n *plan.StreamScan, tn tenant.Key, left []types.Value, env *bin
 // tenant.
 func streamTenant(n *plan.StreamScan, tn tenant.Key, left []types.Value, env *bind.Env) (every bool, kt keyspace.Tenant, ok bool) {
 	s := n.Stream
+	tenExpr, hasTen := n.Tenant.Get()
 	switch {
-	case s.Every && n.Tenant != nil:
-		v, err := n.Tenant.Eval(left, env)
+	case s.Every && hasTen:
+		v, err := tenExpr.Eval(left, env)
 		if err != nil {
 			return true, keyspace.Tenant{}, true
 		}
@@ -186,7 +188,7 @@ type indexValue struct {
 // range for a lower bound, and the first value after it for an upper one.
 // ok is false when b narrows nothing. empty is true when no value is in the
 // range: the value is NULL, or no value is after it, or before it.
-func streamBound(b scanplan.Bound[*bind.Expr], byTime, lower bool, left []types.Value, env *bind.Env) (v indexValue, ok, empty bool) {
+func streamBound(b scanplan.Bound[bind.EvalExpr], byTime, lower bool, left []types.Value, env *bind.Env) (v indexValue, ok, empty bool) {
 	x, err := b.Value.Eval(left, env)
 	switch {
 	case err != nil:
@@ -367,7 +369,7 @@ func (r *writeRun) emitAsync(p *plan.Emit, env *bind.Env) (Result, error) {
 	first := r.tx.Emits()
 	var ret *eventReturning
 	if p.Items != nil {
-		ret = new(newEventReturning(p.Items, p.Deferred, asyncCommitted, asyncCommittedValues, r.acct))
+		ret = new(newEventReturning(p.Items, p.CommittedSlot, p.Deferred, asyncCommitted, asyncCommittedValues, r.acct))
 	}
 	in := eventInput{rows: p.Rows, source: p.Source, indexed: p.RowIndexed, errorIndexed: p.ErrorRowIndexed, skip: p.OnRowErrorSkip}
 	res, err := r.writeEvents(in, ret, env, func(row []types.Value) ([]types.Value, bool, error) {
@@ -425,7 +427,7 @@ func asyncCommittedValues(a commitrequest.AssignedEmit) (map[int]types.Value, er
 type eventInput struct {
 	// rows holds the expressions of the input rows of a statement without a
 	// query, and source gives the input rows of a statement with one.
-	rows   [][]*bind.Expr
+	rows   [][]bind.EvalExpr
 	source plan.Node
 	// indexed, errorIndexed, and skip are RowIndexed, ErrorRowIndexed, and
 	// OnRowErrorSkip of the statement.
@@ -541,7 +543,7 @@ func (r *run) writeEvents(in eventInput, ret *eventReturning, env *bind.Env, sin
 
 // evalRow returns the values of the expressions exprs for the row row, or
 // the first error of them.
-func evalRow(exprs []*bind.Expr, row []types.Value, env *bind.Env) ([]types.Value, error) {
+func evalRow(exprs []bind.EvalExpr, row []types.Value, env *bind.Env) ([]types.Value, error) {
 	out := make([]types.Value, len(exprs))
 	for j, x := range exprs {
 		v, err := x.Eval(row, env)
@@ -790,10 +792,11 @@ func checkEventName(name string) error {
 // cancelReceipt does, and its count is 1.
 func (r *writeRun) cancel(p *plan.Cancel, env *bind.Env) (Result, error) {
 	useTarget(r.tx, p.Target)
-	if p.Receipt == nil {
+	receipt, ok := p.Receipt.Get()
+	if !ok {
 		return r.cancelNamed(p, env)
 	}
-	v, err := p.Receipt.Eval(nil, env)
+	v, err := receipt.Eval(nil, env)
 	if err != nil {
 		return Result{}, err
 	}
@@ -868,7 +871,8 @@ func receiptTenant(tx Txn, tn keyspace.Tenant) error {
 // is such an event, and 0 otherwise. A NULL name, and a name that no event
 // can have, fail with INVALID_VALUE, as in an EMIT.
 func (r *writeRun) cancelNamed(p *plan.Cancel, env *bind.Env) (Result, error) {
-	v, err := p.Name.Eval(nil, env)
+	nameExpr, _ := p.Name.Get()
+	v, err := nameExpr.Eval(nil, env)
 	if err != nil {
 		return Result{}, err
 	}
@@ -894,7 +898,8 @@ func (r *writeRun) cancelNamed(p *plan.Cancel, env *bind.Env) (Result, error) {
 // eventReturning collects the rows of RETURNING of a statement that adds
 // events: an EMIT, or an INSERT INTO dead_letters().
 type eventReturning struct {
-	items []*bind.Expr
+	items         []bind.EvalExpr
+	committedSlot []opt.Val[int]
 	// late says, for each item, that it reads a value that the commit
 	// gives, and committed returns those values of an event by their
 	// positions in the row of the event.
@@ -913,14 +918,14 @@ type eventReturning struct {
 // RETURNING, which holds them in acct. late and committed are as
 // eventReturning says, and slots holds the positions of the values that
 // committed gives.
-func newEventReturning(items []*bind.Expr, late []bool, slots []int, committed func(commitrequest.AssignedEmit) (map[int]types.Value, error), acct *account.Statement) eventReturning {
-	ret := eventReturning{items: items, late: late, committed: committed, acct: acct, rows: [][]types.Value{}}
+func newEventReturning(items []bind.EvalExpr, committedSlot []opt.Val[int], late []bool, slots []int, committed func(commitrequest.AssignedEmit) (map[int]types.Value, error), acct *account.Statement) eventReturning {
+	ret := eventReturning{items: items, committedSlot: committedSlot, late: late, committed: committed, acct: acct, rows: [][]types.Value{}}
 	for i, d := range late {
 		if !d {
 			continue
 		}
 		ret.deferred = true
-		slot, isLocal := items[i].LocalSlot()
+		slot, isLocal := committedSlot[i].Get()
 		if !isLocal || !slices.Contains(slots, slot) {
 			ret.events = [][]types.Value{}
 		}
@@ -931,7 +936,7 @@ func newEventReturning(items []*bind.Expr, late []bool, slots []int, committed f
 // newEmitReturning returns the collector of the rows of RETURNING of the
 // EMIT p, which holds them in acct.
 func newEmitReturning(p *plan.Emit, acct *account.Statement) eventReturning {
-	return newEventReturning(p.Items, p.Deferred, emitCommitted, committedValues, acct)
+	return newEventReturning(p.Items, p.CommittedSlot, p.Deferred, emitCommitted, committedValues, acct)
 }
 
 // emitCommitted holds the positions of the columns _seq, _emitted_at,
@@ -991,7 +996,7 @@ func (ret *eventReturning) complete(first int, env *bind.Env) func([]commitreque
 				if !ret.late[j] {
 					continue
 				}
-				if slot, isLocal := x.LocalSlot(); isLocal {
+				if slot, isLocal := ret.committedSlot[j].Get(); isLocal {
 					if v, ok := committed[slot]; ok {
 						row[j] = v
 						continue

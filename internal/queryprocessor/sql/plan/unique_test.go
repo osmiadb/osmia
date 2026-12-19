@@ -216,7 +216,7 @@ func TestASortUnderALimitSortsTiesByThePrimaryKey(t *testing.T) {
 		var got []string
 		for _, k := range srt.Keys {
 			name := ""
-			if slot, ok := k.Value.LocalSlot(); ok {
+			if slot, ok := k.DirectSlot.Get(); ok {
 				name = tbl.Columns[slot].Name
 			}
 			if k.Desc && name == "id" {

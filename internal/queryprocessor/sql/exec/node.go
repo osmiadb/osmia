@@ -6,6 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -94,12 +95,13 @@ func (r *run) filter(n *plan.Filter, env *bind.Env, left []types.Value, out emit
 }
 
 // holds reports whether the condition cond is TRUE for the row row. FALSE
-// and UNKNOWN do not hold. A nil cond holds for every row.
-func holds(cond *bind.Expr, row []types.Value, env *bind.Env) (bool, error) {
-	if cond == nil {
+// and UNKNOWN do not hold. An absent cond holds for every row.
+func holds(cond opt.Val[bind.EvalExpr], row []types.Value, env *bind.Env) (bool, error) {
+	c, ok := cond.Get()
+	if !ok {
 		return true, nil
 	}
-	v, err := cond.Eval(row, env)
+	v, err := c.Eval(row, env)
 	if err != nil || v.IsNull() {
 		return false, err
 	}
@@ -159,12 +161,13 @@ func orderedScanUnder(n plan.Node) (s *plan.Scan, residual bool) {
 }
 
 // count returns the value of the expression x of LIMIT, or -1 when x is
-// nil. The value is an INT64 that is not negative.
-func count(x *bind.Expr, env *bind.Env) (int64, error) {
-	if x == nil {
+// absent. The value is an INT64 that is not negative.
+func count(x opt.Val[bind.EvalExpr], env *bind.Env) (int64, error) {
+	e, ok := x.Get()
+	if !ok {
 		return -1, nil
 	}
-	v, err := x.Eval(nil, env)
+	v, err := e.Eval(nil, env)
 	if err != nil {
 		return 0, err
 	}
@@ -212,7 +215,7 @@ func (r *run) project(n *plan.Project, env *bind.Env, left []types.Value, out em
 		if len(bufRows) == 0 {
 			return true, nil
 		}
-		more, err := r.projectBatch(bufRows, bufSizes, nil, n.Items, nil, env, func(i int, vals []types.Value, sz int) (bool, error) {
+		more, err := r.projectBatch(bufRows, bufSizes, nil, n.Items, n.Correlated, nil, env, func(i int, vals []types.Value, sz int) (bool, error) {
 			bufScope.ReleaseBytes(bufHeld[i])
 			bufHeld[i] = 0
 			return out(vals, sz)

@@ -67,6 +67,18 @@ type Frame struct {
 	Outer *Frame
 }
 
+// SubqueryRef identifies a subquery for QueryRunner.Run without exposing its
+// bound *Query.
+type SubqueryRef struct {
+	Index int
+	Holds bool
+}
+
+// PathRef identifies a LINK path for QueryRunner.Follow.
+type PathRef struct {
+	Index int
+}
+
 // QueryRunner runs the subqueries of a statement. The executor is the
 // QueryRunner of the Env that it builds.
 type QueryRunner interface {
@@ -77,7 +89,7 @@ type QueryRunner interface {
 	// of the statement, until fn returns false. The query of q reads row
 	// and the rows of env.Outer as the rows of the levels that enclose it.
 	// Each call runs q again.
-	Run(q *Subquery, row []types.Value, env *Env, fn func(row []types.Value, size int) (bool, error)) error
+	Run(q SubqueryRef, row []types.Value, env *Env, fn func(row []types.Value, size int) (bool, error)) error
 	// SubqueryCache returns what the statement keeps of the results of its
 	// subqueries that give the same rows at each run, which Keep reads and
 	// fills.
@@ -89,17 +101,17 @@ type QueryRunner interface {
 	// otherwise. The read of the row is a read of the transaction. Follow keeps
 	// the last row of each path, and a call with the same key and tenant
 	// returns it without a read, until the statement writes.
-	Follow(p *Path, key []types.Value, tenantID string) (row []types.Value, found bool, err error)
+	Follow(p PathRef, key []types.Value, tenantID string) (row []types.Value, found bool, err error)
 	// SemiMode returns the way that the statement reads the inner rows of
-	// the semi-join s, which it chooses when s is a semi-join of a scan of
-	// the statement that has not chosen: env is the Env of the level of s.
+	// the semi-join id, which it chooses when id is a semi-join of a scan of
+	// the statement that has not chosen: env is the Env of the level of id.
 	// It is SemiUnchosen for another semi-join.
-	SemiMode(s SemiJoin, env *Env) (SemiMode, error)
+	SemiMode(id SemiJoinID, env *Env) (SemiMode, error)
 	// ProbeSemi reports whether the inner rows of the semi-join s have a
 	// row of the key key, which the row row of the level of s in env gives,
 	// through a run of the Probe of s. The reads of the run are reads of the
 	// transaction.
-	ProbeSemi(s SemiJoin, key, row []types.Value, env *Env) (bool, error)
+	ProbeSemi(s SemiJoinRef, key, row []types.Value, env *Env) (bool, error)
 }
 
 // SubqueryCache is what a statement keeps of the results of its fixed
@@ -130,19 +142,19 @@ type SubquerySlot[T any] struct {
 
 // BoolSlot returns the SubquerySlot of the result of the subquery q, which
 // is a bool.
-func BoolSlot(q *Subquery) SubquerySlot[bool] {
+func BoolSlot(q SubqueryRef) SubquerySlot[bool] {
 	return SubquerySlot[bool]{index: q.Index, table: func(c *SubqueryCache) map[int]bool { return c.bools }}
 }
 
 // ValueSlot returns the SubquerySlot of the result of the subquery q, which
 // is a Value.
-func ValueSlot(q *Subquery) SubquerySlot[types.Value] {
+func ValueSlot(q SubqueryRef) SubquerySlot[types.Value] {
 	return SubquerySlot[types.Value]{index: q.Index, table: func(c *SubqueryCache) map[int]types.Value { return c.values }}
 }
 
 // valueSetSlot returns the SubquerySlot of the result of the subquery q,
 // which is a set of values.
-func valueSetSlot(q *Subquery) SubquerySlot[*valueSet] {
+func valueSetSlot(q SubqueryRef) SubquerySlot[*valueSet] {
 	return SubquerySlot[*valueSet]{index: q.Index, table: func(c *SubqueryCache) map[int]*valueSet { return c.sets }}
 }
 

@@ -21,8 +21,8 @@ type keeper struct {
 	cache *SubqueryCache
 }
 
-func newKeeper(rows [][]types.Value) *keeper {
-	return &keeper{oneScan: &oneScan{rows: rows, runs: map[int]int{}}, cache: NewSubqueryCache(testStatement())}
+func newKeeper(rows [][]types.Value, subqueries []*BoundSubquery) *keeper {
+	return &keeper{oneScan: &oneScan{rows: rows, subqueries: subqueries, runs: map[int]int{}}, cache: NewSubqueryCache(testStatement())}
 }
 
 func (r *keeper) SubqueryCache() *SubqueryCache { return r.cache }
@@ -58,7 +58,7 @@ func TestAFixedSubqueryRunsOnceInARunOfItsStatement(t *testing.T) {
 		{"SELECT id FROM t WHERE EXISTS (SELECT id FROM u WHERE ref = t.id AND id IN (SELECT id FROM u AS w WHERE w.ref = 10))", []bool{true, false, false}, map[int]int{0: 3, 1: 1}},
 	} {
 		sel := selectIn(t, q.sql, c)
-		runner := newKeeper(u)
+		runner := newKeeper(u, sel.Subqueries)
 		env := &Env{Work: unlimited{}, Queries: runner}
 		var got []bool
 		for _, id := range []int64{10, 15, 20} {
@@ -83,7 +83,7 @@ type listed struct {
 	cache *SubqueryCache
 }
 
-func (r *listed) Run(_ *Subquery, _ []types.Value, _ *Env, fn func(row []types.Value, size int) (bool, error)) error {
+func (r *listed) Run(_ SubqueryRef, _ []types.Value, _ *Env, fn func(row []types.Value, size int) (bool, error)) error {
 	for _, row := range r.rows {
 		if more, err := fn(row, 10); err != nil || !more {
 			return err
@@ -93,13 +93,13 @@ func (r *listed) Run(_ *Subquery, _ []types.Value, _ *Env, fn func(row []types.V
 }
 
 // Follow finds no row: the tests of listed follow no path.
-func (*listed) SemiMode(SemiJoin, *Env) (SemiMode, error) { return SemiUnchosen, nil }
+func (*listed) SemiMode(SemiJoinID, *Env) (SemiMode, error) { return SemiUnchosen, nil }
 
-func (*listed) ProbeSemi(SemiJoin, []types.Value, []types.Value, *Env) (bool, error) {
+func (*listed) ProbeSemi(SemiJoinRef, []types.Value, []types.Value, *Env) (bool, error) {
 	return false, errors.New("listed runs no semi-join")
 }
 
-func (r *listed) Follow(*Path, []types.Value, string) ([]types.Value, bool, error) {
+func (r *listed) Follow(PathRef, []types.Value, string) ([]types.Value, bool, error) {
 	return nil, false, nil
 }
 
@@ -253,8 +253,8 @@ func TestASubqueryNamesTheSlotsThatItReadsOfTheRowAroundIt(t *testing.T) {
 	} {
 		sel := selectIn(t, q.sql, c)
 		sq := sel.Subqueries[0]
-		if !slices.Equal(sq.Slots, q.slots) && len(sq.Slots)+len(q.slots) > 0 || sq.Opaque != q.opaque {
-			t.Errorf("%s: the subquery reads the slots %v, opaque %v; want %v, %v", q.sql, sq.Slots, sq.Opaque, q.slots, q.opaque)
+		if !slices.Equal(sq.Meta.Slots, q.slots) && len(sq.Meta.Slots)+len(q.slots) > 0 || sq.Meta.Opaque != q.opaque {
+			t.Errorf("%s: the subquery reads the slots %v, opaque %v; want %v, %v", q.sql, sq.Meta.Slots, sq.Meta.Opaque, q.slots, q.opaque)
 		}
 	}
 }

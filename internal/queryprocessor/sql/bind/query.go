@@ -133,8 +133,8 @@ func (b binder) bindCrossTenant(q *syntax.Query) (Statement, error) {
 // narrow the query: such a query reads a TENANT KEY table only when it pins
 // the tenant in its own WHERE, as a correlated subquery that this check
 // takes on its own. Any other subquery fails with INVALID_REQUEST.
-func checkCorrelated(sq *Subquery) error {
-	if sq.Deps.None() {
+func checkCorrelated(sq *BoundSubquery) error {
+	if sq.Meta.Deps.None() {
 		return nil
 	}
 	for _, part := range sq.Query.selectParts() {
@@ -168,8 +168,8 @@ func checkCorrelated(sq *Subquery) error {
 // part of q, or of a query of WITH that q reads. A query of WITH that reads
 // rows outside itself is a correlated subquery, which checkCorrelated takes
 // on its own, so it gives no table here.
-func readsEveryTenant(q *Subquery) *Table {
-	if !q.Deps.None() {
+func readsEveryTenant(q *BoundSubquery) *Table {
+	if !q.Meta.Deps.None() {
 		return nil
 	}
 	for _, part := range q.Query.selectParts() {
@@ -241,27 +241,19 @@ func pinsTenantColumn(where *Expr, slot int, typ ids.TenantTypeID) bool {
 // MaxSwitchBranches is the most WHEN branches that one ORDER BY SWITCH has.
 const MaxSwitchBranches = 64
 
-// OrderSwitch is ORDER BY SWITCH $<param> [DEFAULT '<label>'] WHEN
-// '<label>' THEN <order_item>, ... END after bind. A run reads the
-// parameter and takes the order of one branch.
-type OrderSwitch struct {
+// SwitchSelector selects the active ORDER BY SWITCH branch at runtime without
+// carrying branch expressions.
+type SwitchSelector struct {
 	// Name is the name of the parameter, and Param reads its value.
 	Name  string
-	Param *Expr
+	Param EvalExpr
 	// Item is the 0-based OPTIONAL item that the parameter controls when the
 	// switch has DEFAULT, and None otherwise. A run that omits the parameter
 	// takes the branch Default.
 	Item    opt.Val[OptionalID]
 	Default int
-	// Branches holds the branches in the order of the text.
-	Branches []SwitchBranch
-}
-
-// SwitchBranch is one WHEN branch of ORDER BY SWITCH: its label, and the
-// items of its ORDER BY.
-type SwitchBranch struct {
-	Label string
-	Order []SortKey
+	// Labels holds the branch labels in the order of the text.
+	Labels []string
 }
 
 // Branch returns the index of the branch that the run in env takes: the
@@ -271,7 +263,7 @@ type SwitchBranch struct {
 // data of the request. It compares the value with each label in turn: a
 // switch has at most MaxSwitchBranches branches, and an index that a map of
 // the value gave would make the plan of the run derive from a data value.
-func (s *OrderSwitch) Branch(env *Env) (int, error) {
+func (s SwitchSelector) Branch(env *Env) (int, error) {
 	if item, ok := s.Item.Get(); ok && env.Omitted.Omitted(item) {
 		return s.Default, nil
 	}
@@ -284,13 +276,29 @@ func (s *OrderSwitch) Branch(env *Env) (int, error) {
 		return 0, dberr.New(reasons.InvalidValue, "the parameter $"+s.Name+" of ORDER BY SWITCH is NULL; send the label of one of its WHEN branches")
 	}
 	label := v.AsString()
-	for i, br := range s.Branches {
-		if br.Label == label {
+	for i, br := range s.Labels {
+		if br == label {
 			return i, nil
 		}
 	}
 	//msgcheck:allow the name of a parameter follows the rule of the names of objects, which an error can hold
 	return 0, dberr.New(reasons.InvalidValue, "the value of the parameter $"+s.Name+" of ORDER BY SWITCH is not the label of any of its WHEN branches; send one of the labels")
+}
+
+// OrderSwitch is ORDER BY SWITCH $<param> [DEFAULT '<label>'] WHEN
+// '<label>' THEN <order_item>, ... END after bind. A run reads the
+// parameter and takes the order of one branch.
+type OrderSwitch struct {
+	SwitchSelector
+	// Branches holds the branches in the order of the text.
+	Branches []SwitchBranch
+}
+
+// SwitchBranch is one WHEN branch of ORDER BY SWITCH: its label, and the
+// items of its ORDER BY.
+type SwitchBranch struct {
+	Label string
+	Order []SortKey
 }
 
 // switchParam checks the branches of ORDER BY SWITCH sw and binds its
@@ -308,7 +316,13 @@ func (b binder) switchParam(sw *syntax.OrderSwitch) (*OrderSwitch, error) {
 	if len(sw.Branches) > MaxSwitchBranches {
 		return nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("ORDER BY SWITCH has %d WHEN branches, more than the limit of %d", len(sw.Branches), MaxSwitchBranches))
 	}
-	out := &OrderSwitch{Name: sw.Param.Name, Branches: make([]SwitchBranch, len(sw.Branches))}
+	out := &OrderSwitch{
+		SwitchSelector: SwitchSelector{
+			Name:   sw.Param.Name,
+			Labels: make([]string, len(sw.Branches)),
+		},
+		Branches: make([]SwitchBranch, len(sw.Branches)),
+	}
 	// The checks compare the labels one by one: a switch has at most
 	// MaxSwitchBranches branches, and an index that a map of the labels gave
 	// would make the errors derive from the literals.
@@ -328,11 +342,13 @@ func (b binder) switchParam(sw *syntax.OrderSwitch) (*OrderSwitch, error) {
 		if branchOf(label, i) >= 0 {
 			return nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("the WHEN branch at offset %d of ORDER BY SWITCH has the label of an earlier branch; give each branch its own label", w.Label.At))
 		}
+		out.Labels[i] = label
 		out.Branches[i].Label = label
 	}
 	bindParam := func(b binder) (err error) {
-		out.Param, err = b.compileParam(sw.Param, expect{t: types.Of(types.String)})
+		p, err := b.compileParam(sw.Param, expect{t: types.Of(types.String)})
 		if err == nil {
+			out.Param = p.AsEval()
 			b.params[sw.Param.Index].sortSwitch = true
 		}
 		return err

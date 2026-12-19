@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -40,10 +41,11 @@ type OptionalPred struct {
 
 // EqPred matches <col> = Value on single-column bitmap index Key.
 type EqPred struct {
-	Key    catalog.Key
-	Pos    int
-	Source *ScanRead
-	Value  *bind.Expr
+	Key       catalog.Key
+	Pos       int
+	Source    *ScanRead
+	Value     bind.EvalExpr
+	outerSlot opt.Val[int]
 }
 
 // InPred matches <col> IN (Values) on single-column bitmap index Key.
@@ -51,7 +53,7 @@ type InPred struct {
 	Key    catalog.Key
 	Pos    int
 	Source *ScanRead
-	Values []*bind.Expr
+	Values []bind.EvalExpr
 }
 
 // InQueryPred matches <col> IN (<query>) on single-column bitmap index Key.
@@ -60,7 +62,7 @@ type InQueryPred struct {
 	Key    catalog.Key
 	Pos    int
 	Source *ScanRead
-	Query  *bind.Expr
+	Query  bind.EvalExpr
 }
 
 // InArrayPred matches has(Array, <col>) on single-column bitmap index Key.
@@ -69,7 +71,7 @@ type InArrayPred struct {
 	Key    catalog.Key
 	Pos    int
 	Source *ScanRead
-	Array  *bind.Expr
+	Array  bind.EvalExpr
 }
 
 // RangePred matches Lower, Upper, and Arith bounds on single-column bitmap
@@ -78,8 +80,8 @@ type RangePred struct {
 	Key    catalog.Key
 	Pos    int
 	Source *ScanRead
-	Lower  []scanplan.Bound[*bind.Expr]
-	Upper  []scanplan.Bound[*bind.Expr]
+	Lower  []scanplan.Bound[bind.EvalExpr]
+	Upper  []scanplan.Bound[bind.EvalExpr]
 	Arith  []*ArithBound
 }
 
@@ -95,7 +97,7 @@ type HasPred struct {
 	Key    catalog.Key
 	Pos    int
 	Source *ScanRead
-	Value  *bind.Expr
+	Value  bind.EvalExpr
 }
 
 // HasAnyPred matches has_any(<col>, Value) on Array bitmap index Key.
@@ -103,7 +105,7 @@ type HasAnyPred struct {
 	Key    catalog.Key
 	Pos    int
 	Source *ScanRead
-	Value  *bind.Expr
+	Value  bind.EvalExpr
 }
 
 // HasAllPred matches has_all(<col>, Value) on Array bitmap index Key.
@@ -111,7 +113,7 @@ type HasAllPred struct {
 	Key    catalog.Key
 	Pos    int
 	Source *ScanRead
-	Value  *bind.Expr
+	Value  bind.EvalExpr
 }
 
 // PKPred matches KeyRange on the first KeyRangeCols columns of the primary
@@ -145,7 +147,7 @@ type LinkPred struct {
 // equality leaf for a non-NULL value, and Null is the IS NULL leaf for NULL.
 // UnderNot is true when this predicate appears under NOT.
 type NotDistinctPred struct {
-	Value    *bind.Expr
+	Value    bind.EvalExpr
 	UnderNot bool
 	Eq       BitmapPredicate
 	Null     BitmapPredicate
@@ -171,14 +173,14 @@ type TupleInCol struct {
 // executor lowers it to an OR over the query tuples of the AND of equality
 // predicates on Cols.
 type TupleInQueryPred struct {
-	Query *bind.Expr
+	Query bind.EvalExpr
 	Cols  []TupleInCol
 }
 
 // SemiJoinPred is a top-level AND semi-join term. Leaf narrows the scan when
 // the run pulls back inner keys, and is omitted when the run probes lazily.
 type SemiJoinPred struct {
-	Semi bind.SemiJoin
+	Semi bind.SemiJoinRef
 	Leaf BitmapPredicate
 }
 

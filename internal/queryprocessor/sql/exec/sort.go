@@ -78,13 +78,13 @@ func (r *run) sort(n *plan.Sort, env *bind.Env, left []types.Value, out emit) er
 		keySize := 0
 		computedKeySize := 0
 		for _, k := range n.Keys {
-			v, err := k.Value.Eval(row, env)
+			v, err := k.Expr.Eval(row, env)
 			if err != nil {
 				clear(b.keys[at:])
 				b.keys = b.keys[:at]
 				return false, err
 			}
-			if _, ok := k.Value.LocalSlot(); !ok {
+			if !k.DirectSlot.IsSome() {
 				s := account.ValueMemorySize(v)
 				keySize += s
 				computedKeySize += s
@@ -158,7 +158,7 @@ type topRow[T any] struct {
 // for none.
 type topHeap[T any] struct {
 	r     *run
-	keys  []bind.SortKey
+	keys  []plan.OrderKey
 	k     int64
 	scope *account.Statement
 	// sizes is a min-heap of the k largest sizes of the rows that came.
@@ -170,7 +170,7 @@ type topHeap[T any] struct {
 
 // newTopHeap returns the topHeap of the first k rows of the order of keys,
 // or of every row when k is negative, which counts its rows in scope.
-func newTopHeap[T any](r *run, keys []bind.SortKey, k int64, scope *account.Statement) *topHeap[T] {
+func newTopHeap[T any](r *run, keys []plan.OrderKey, k int64, scope *account.Statement) *topHeap[T] {
 	return &topHeap[T]{r: r, keys: keys, k: k, scope: scope, sizes: heapx.New(cmp.Less[int]), vals: make([]types.Value, len(keys))}
 }
 
@@ -249,11 +249,11 @@ func (t *topHeap[T]) offer(item T, row []types.Value, size int, env *bind.Env) e
 	t.seq++
 	keySize, computedKeySize := 0, 0
 	for i, key := range t.keys {
-		v, err := key.Value.Eval(row, env)
+		v, err := key.Expr.Eval(row, env)
 		if err != nil {
 			return err
 		}
-		if _, ok := key.Value.LocalSlot(); !ok {
+		if !key.DirectSlot.IsSome() {
 			s := account.ValueMemorySize(v)
 			keySize += s
 			computedKeySize += s

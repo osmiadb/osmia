@@ -103,7 +103,7 @@ func sameColumn(a, b column) bool {
 // of the parameters.
 func rangeValues(t *testing.T, r Range, params []types.Value) []column {
 	t.Helper()
-	eval := func(x *bind.Expr) types.Value {
+	eval := func(x bind.EvalExpr) types.Value {
 		v, err := x.Eval(nil, &bind.Env{Params: params, Work: unlimited{}})
 		if err != nil {
 			t.Fatalf("evaluate an end of the range: %v", err)
@@ -241,12 +241,12 @@ func TestAVolatileExpressionNarrowsNoRange(t *testing.T) {
 		c.operand(sel.Where).Volatile = true
 		p := Build(sel).(*Select)
 		for _, col := range Scans(p)[0].Range.Columns {
-			var eqVals []*bind.Expr
+			var eqVals []bind.EvalExpr
 			for _, eq := range col.Equal {
 				eqVals = append(eqVals, eq.Values...)
 			}
 			for _, x := range slices.Concat(eqVals, boundValues(col.Lower), boundValues(col.Upper)) {
-				if x.Volatile {
+				if x.Volatile() {
 					t.Errorf("the range of %q has a Volatile value", c.where)
 				}
 			}
@@ -258,8 +258,8 @@ func TestAVolatileExpressionNarrowsNoRange(t *testing.T) {
 }
 
 // boundValues returns the values of the bounds bs.
-func boundValues(bs []scanplan.Bound[*bind.Expr]) []*bind.Expr {
-	out := make([]*bind.Expr, len(bs))
+func boundValues(bs []scanplan.Bound[bind.EvalExpr]) []bind.EvalExpr {
+	out := make([]bind.EvalExpr, len(bs))
 	for i, b := range bs {
 		out[i] = b.Value
 	}

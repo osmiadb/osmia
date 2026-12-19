@@ -42,22 +42,24 @@ func (c linkTestCatalog) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bo
 
 type stubPathQueries struct {
 	rows  map[string]map[string][]types.Value
+	paths []*Path
 	calls int
 }
 
-func (q *stubPathQueries) Run(*Subquery, []types.Value, *Env, func([]types.Value, int) (bool, error)) error {
+func (q *stubPathQueries) Run(SubqueryRef, []types.Value, *Env, func([]types.Value, int) (bool, error)) error {
 	return nil
 }
 
 func (q *stubPathQueries) SubqueryCache() *SubqueryCache { return NewSubqueryCache(testStatement()) }
 
-func (*stubPathQueries) SemiMode(SemiJoin, *Env) (SemiMode, error) { return SemiUnchosen, nil }
+func (*stubPathQueries) SemiMode(SemiJoinID, *Env) (SemiMode, error) { return SemiUnchosen, nil }
 
-func (*stubPathQueries) ProbeSemi(SemiJoin, []types.Value, []types.Value, *Env) (bool, error) {
+func (*stubPathQueries) ProbeSemi(SemiJoinRef, []types.Value, []types.Value, *Env) (bool, error) {
 	return false, nil
 }
 
-func (q *stubPathQueries) Follow(p *Path, key []types.Value, _ string) ([]types.Value, bool, error) {
+func (q *stubPathQueries) Follow(ref PathRef, key []types.Value, _ string) ([]types.Value, bool, error) {
+	p := q.paths[ref.Index]
 	q.calls++
 	byKey := q.rows[p.Target.Object]
 	if byKey == nil {
@@ -265,6 +267,7 @@ func TestCompositeLinkPKShortcutPartialNullAndProjections(t *testing.T) {
 	// 2. Partial-NULL composite LINK reading non-PK Array/Map/scalar columns:
 	//    short-circuits to NULL without reading the target table, also for Array and Map.
 	sel2 := bindSelect(t, cat, "SELECT t.milestone.title, t.milestone.tags, t.milestone.counts, t.milestone.(title AS lbl, project.(id, name)) FROM tasks AS t", Request{})
+	queries.paths = sel2.Paths
 	if len(sel2.Paths) != 2 || sel2.Paths[0].Name != "t.milestone" || sel2.Paths[1].Name != "t.milestone.project" {
 		t.Fatalf("deduplicated paths = %+v, want [t.milestone t.milestone.project]", sel2.Paths)
 	}

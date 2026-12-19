@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -198,7 +199,13 @@ func (c conditions) tupleAt(k keyDef, i int) *TupleEq {
 			}
 		}
 		if ok {
-			return &TupleEq{Order: order, List: tc.list, Query: tc.query}
+			var semi opt.Val[bind.SemiJoinID]
+			if tc.query != nil {
+				if sj, has := tc.query.Semi().Get(); has {
+					semi = opt.Some(sj.ID)
+				}
+			}
+			return &TupleEq{Order: order, List: evalMatrix(tc.list), Query: tc.query.AsOptEval(), Semi: semi}
 		}
 	}
 	return nil
@@ -219,12 +226,12 @@ func conditionsOf(conds []*bind.Expr, t *bind.Table, at Place) conditions {
 		inclusive, lower := lowerOps[op]
 		switch {
 		case op == syntax.OpEq:
-			col.Equal = append(col.Equal, EqConstraint{Values: []*bind.Expr{value}})
+			col.Equal = append(col.Equal, eqConstraintOf(value))
 			col.SingleEq = true
 		case lower:
-			col.Lower = append(col.Lower, scanplan.Bound[*bind.Expr]{Value: value, Inclusive: inclusive})
+			col.Lower = append(col.Lower, scanplan.Bound[bind.EvalExpr]{Value: value.AsEval(), Inclusive: inclusive})
 		default:
-			col.Upper = append(col.Upper, scanplan.Bound[*bind.Expr]{Value: value, Inclusive: op == syntax.OpLe})
+			col.Upper = append(col.Upper, scanplan.Bound[bind.EvalExpr]{Value: value.AsEval(), Inclusive: op == syntax.OpLe})
 		}
 	}
 	var addCond func(x *bind.Expr)
@@ -246,14 +253,14 @@ func conditionsOf(conds []*bind.Expr, t *bind.Table, at Place) conditions {
 			In: func(f bind.InForm) struct{} {
 				if pos, ok := directColPos(f.X, t, at); ok && boundExprs(t, at, f.List...) {
 					col := on(pos)
-					col.Equal = append(col.Equal, EqConstraint{Values: f.List})
+					col.Equal = append(col.Equal, EqConstraint{Values: bind.AsEvalSlice(f.List)})
 				}
 				return struct{}{}
 			},
 			InQuery: func(f bind.InQueryForm) struct{} {
 				if pos, ok := directColPos(f.X, t, at); ok && f.Query.Fixed() {
 					col := on(pos)
-					col.Queries = append(col.Queries, x)
+					col.Queries = append(col.Queries, queryConstraintOf(x))
 				}
 				return struct{}{}
 			},
@@ -269,7 +276,7 @@ func conditionsOf(conds []*bind.Expr, t *bind.Table, at Place) conditions {
 					Elem: func() struct{} {
 						if pos, ok := directColPos(f.Value, t, at); ok && fixedExprs(at, f.Array) {
 							col := on(pos)
-							col.Arrays = append(col.Arrays, f.Array)
+							col.Arrays = append(col.Arrays, f.Array.AsEval())
 						}
 						return struct{}{}
 					},
@@ -282,9 +289,9 @@ func conditionsOf(conds []*bind.Expr, t *bind.Table, at Place) conditions {
 				l, rt := f.Left, f.Right
 				if f.Op == syntax.OpNotDistinct {
 					if pos, ok := directColPos(l, t, at); ok && boundExprs(t, at, rt) {
-						on(pos).Same = append(on(pos).Same, rt)
+						on(pos).Same = append(on(pos).Same, rt.AsEval())
 					} else if pos, ok := directColPos(rt, t, at); ok && boundExprs(t, at, l) {
-						on(pos).Same = append(on(pos).Same, l)
+						on(pos).Same = append(on(pos).Same, l.AsEval())
 					}
 					return struct{}{}
 				}

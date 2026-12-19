@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -51,8 +52,28 @@ const statePending = "PENDING"
 // fixed values: Values for = and IN, each a value of the column, and Array
 // for has(<array>, <column>), whose elements are the values.
 type KeySet struct {
-	Values []*bind.Expr
-	Array  *bind.Expr
+	Values []bind.EvalExpr
+	Array  opt.Val[bind.EvalExpr]
+}
+
+type rawKeySet struct {
+	values []*bind.Expr
+	array  *bind.Expr
+}
+
+func (r rawKeySet) eval() KeySet {
+	return KeySet{Values: bind.AsEvalSlice(r.values), Array: r.array.AsOptEval()}
+}
+
+func evalKeySets(sets []rawKeySet) []KeySet {
+	if sets == nil {
+		return nil
+	}
+	out := make([]KeySet, len(sets))
+	for i, s := range sets {
+		out[i] = s.eval()
+	}
+	return out
 }
 
 // UnsettledKeys are the terms of WHERE that choose and narrow a read of the
@@ -70,15 +91,15 @@ type UnsettledKeys struct {
 	NotPending bool
 	// DueLower and DueUpper bound _due_at in a read by state, and SeqLower
 	// and SeqUpper bound _seq in every read.
-	DueLower, DueUpper []scanplan.Bound[*bind.Expr]
-	SeqLower, SeqUpper []scanplan.Bound[*bind.Expr]
+	DueLower, DueUpper []scanplan.Bound[bind.EvalExpr]
+	SeqLower, SeqUpper []scanplan.Bound[bind.EvalExpr]
 	// InProcess is true for a read by state whose terms leave no event that
 	// waits for a delivery, whatever the values of the parameters.
 	InProcess bool
 	// Tenant is the value of the column of TENANT KEY that narrows a read of
-	// every tenant to the events of one tenant, or nil. Tenants is the
+	// every tenant to the events of one tenant, or None. Tenants is the
 	// TenantRange of a read of every tenant, or nil.
-	Tenant  *bind.Expr
+	Tenant  opt.Val[bind.EvalExpr]
 	Tenants *TenantRange
 }
 
@@ -89,27 +110,28 @@ func unsettledKeys(u bind.UnsettledEvents, conds []*bind.Expr, place Place) Unse
 	var k UnsettledKeys
 	if u.Every {
 		if slot := tenantSlot(u.Events, len(u.UnsettledColumns())); slot >= 0 {
-			k.Tenant = streamKey(conds, place, slot)
+			k.Tenant = streamKey(conds, place, slot).AsOptEval()
 			k.Tenants = tenantRange(conds, place, place.Offset+slot)
 		}
 	}
 	shift := u.TickShift()
 	k.SeqLower, k.SeqUpper = streamBounds(conds, place, catalog.SeqColumn)
 	if sets := keySets(conds, place, catalog.OrderingKeyColumn); len(sets) > 0 {
-		k.KeyType, k.OrderingKeys = catalog.KeyTypeOrderingKey, sets[0]
+		k.KeyType, k.OrderingKeys = catalog.KeyTypeOrderingKey, sets[0].eval()
 		return k
 	}
-	k.States = keySets(conds, place, catalog.UnsettledStateColumn+shift)
+	states := keySets(conds, place, catalog.UnsettledStateColumn+shift)
+	k.States = evalKeySets(states)
 	k.NotPending = notPending(conds, place, catalog.UnsettledStateColumn+shift)
 	k.DueLower, k.DueUpper = streamBounds(conds, place, catalog.UnsettledDueAtColumn+shift)
 	byDue := len(k.DueLower)+len(k.DueUpper) > 0
-	if len(k.States) == 0 && !k.NotPending && !byDue {
+	if len(states) == 0 && !k.NotPending && !byDue {
 		k.KeyType = catalog.KeyTypeEventSeq
 		return k
 	}
 	k.KeyType = catalog.KeyTypeDeliveryState
 	k.InProcess = k.NotPending || byDue
-	for _, s := range k.States {
+	for _, s := range states {
 		k.InProcess = k.InProcess || inProcessLiterals(s)
 	}
 	return k
@@ -118,8 +140,8 @@ func unsettledKeys(u bind.UnsettledEvents, conds []*bind.Expr, place Place) Unse
 // keySets returns the sets of values of the terms of conds that compare the
 // column pos of the item at place with = to a value, with IN to a list of
 // values, or with has(<array>, <column>), each fixed for the read.
-func keySets(conds []*bind.Expr, place Place, pos int) []KeySet {
-	var out []KeySet
+func keySets(conds []*bind.Expr, place Place, pos int) []rawKeySet {
+	var out []rawKeySet
 	for _, x := range conds {
 		bind.MatchExprForm(x.Form(), bind.ExprFormCases[struct{}]{
 			Compare: func(f bind.CompareForm) struct{} {
@@ -127,15 +149,15 @@ func keySets(conds []*bind.Expr, place Place, pos int) []KeySet {
 					return struct{}{}
 				}
 				if streamColumn(f.Left, place, pos) && fixedExprs(place, f.Right) {
-					out = append(out, KeySet{Values: []*bind.Expr{f.Right}})
+					out = append(out, rawKeySet{values: []*bind.Expr{f.Right}})
 				} else if streamColumn(f.Right, place, pos) && fixedExprs(place, f.Left) {
-					out = append(out, KeySet{Values: []*bind.Expr{f.Left}})
+					out = append(out, rawKeySet{values: []*bind.Expr{f.Left}})
 				}
 				return struct{}{}
 			},
 			In: func(f bind.InForm) struct{} {
 				if streamColumn(f.X, place, pos) && fixedExprs(place, f.List...) {
-					out = append(out, KeySet{Values: f.List})
+					out = append(out, rawKeySet{values: f.List})
 				}
 				return struct{}{}
 			},
@@ -143,7 +165,7 @@ func keySets(conds []*bind.Expr, place Place, pos int) []KeySet {
 				bind.MatchHasKind(f.Kind, bind.HasKindCases[struct{}]{
 					Elem: func() struct{} {
 						if streamColumn(f.Value, place, pos) && fixedExprs(place, f.Array) {
-							out = append(out, KeySet{Array: f.Array})
+							out = append(out, rawKeySet{array: f.Array})
 						}
 						return struct{}{}
 					},
@@ -214,11 +236,11 @@ func notPending(conds []*bind.Expr, place Place, state int) bool {
 
 // inProcessLiterals reports whether the set s is a list of constants, none of
 // which is 'PENDING'.
-func inProcessLiterals(s KeySet) bool {
-	if s.Array != nil {
+func inProcessLiterals(s rawKeySet) bool {
+	if s.array != nil {
 		return false
 	}
-	for _, v := range s.Values {
+	for _, v := range s.values {
 		c, ok := v.Constant()
 		if !ok || !c.IsNull() && c.Kind() == types.String && c.AsString() == statePending {
 			return false
@@ -237,7 +259,7 @@ func isConstant(x *bind.Expr, s string) bool {
 // events whose events are e, as EXPLAIN shows them.
 func (k UnsettledKeys) rangeColumns(e *catalog.EventSchema) []string {
 	var out []string
-	if k.Tenant != nil {
+	if k.Tenant.IsSome() {
 		pos, _ := e.ColumnIndex(e.TenantColumn)
 		out = append(out, e.Columns[pos].Name)
 	}

@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
@@ -373,7 +374,7 @@ func mismatchedPageToken() error {
 // decodePageToken validates and decodes tok against wantFP and the completed
 // ORDER BY sort keys. Never includes raw token bytes or decoded values in any
 // error message or metadata.
-func decodePageToken(tok string, wantFP [sha256.Size]byte, order []bind.SortKey) (decodedPageToken, error) {
+func decodePageToken(tok string, wantFP [sha256.Size]byte, order []plan.OrderKey) (decodedPageToken, error) {
 	if len(tok) > maxEncodedPageTokenBytes {
 		return decodedPageToken{}, invalidPageToken()
 	}
@@ -417,7 +418,7 @@ func decodePageToken(tok string, wantFP [sha256.Size]byte, order []bind.SortKey)
 			return decodedPageToken{}, invalidPageToken()
 		}
 		rest = next
-		wantTyp := k.Value.Type()
+		wantTyp := k.Expr.Type()
 		if v.IsNull() {
 			if wantTyp.Kind() != 0 && !wantTyp.Nullable() {
 				return decodedPageToken{}, invalidPageToken()

@@ -182,6 +182,78 @@ func (d Deps) and(e Deps) Deps {
 // environment env.
 type evalFunc func(row []types.Value, env *Env) (types.Value, error)
 
+// EvalExpr is a runtime evaluation handle for a bound expression. It exposes
+// only evaluation and runtime metadata, hiding algebraic ExprForm,
+// ColumnOrigin, Call, Additive, and shortcut inspection. Represent an optional
+// expression as opt.Val[EvalExpr], never as a zero EvalExpr.
+type EvalExpr struct {
+	expr *Expr
+}
+
+// AsEval wraps x as a required EvalExpr. It panics when x is nil; use
+// AsOptEval for optional expressions.
+func (x *Expr) AsEval() EvalExpr {
+	if x == nil {
+		panic("bind: AsEval called on nil *Expr; use AsOptEval for optional expressions")
+	}
+	return EvalExpr{expr: x}
+}
+
+// AsOptEval wraps x as opt.Val[EvalExpr], returning opt.None[EvalExpr]() when
+// x is nil.
+func (x *Expr) AsOptEval() opt.Val[EvalExpr] {
+	if x == nil {
+		return opt.None[EvalExpr]()
+	}
+	return opt.Some(EvalExpr{expr: x})
+}
+
+// AsEvalSlice wraps each element of xs as EvalExpr.
+func AsEvalSlice(xs []*Expr) []EvalExpr {
+	if xs == nil {
+		return nil
+	}
+	out := make([]EvalExpr, len(xs))
+	for i, x := range xs {
+		out[i] = x.AsEval()
+	}
+	return out
+}
+
+// Eval evaluates the expression for row in env.
+func (e EvalExpr) Eval(row []types.Value, env *Env) (types.Value, error) {
+	return e.expr.Eval(row, env)
+}
+
+// Values returns the non-NULL values of the Fixed subquery of e.
+func (e EvalExpr) Values(env *Env) ([]types.Value, error) {
+	return e.expr.Values(env)
+}
+
+// ValuesWithNull returns the non-NULL values of the Fixed subquery of e and
+// whether the subquery produced a NULL value.
+func (e EvalExpr) ValuesWithNull(env *Env) ([]types.Value, bool, error) {
+	return e.expr.ValuesWithNull(env)
+}
+
+// Type returns the static type of e, or the zero Type for NULL written alone.
+func (e EvalExpr) Type() types.Type { return e.expr.Type() }
+
+// Deps reports which rows e reads besides its Env.
+func (e EvalExpr) Deps() Deps { return e.expr.Deps }
+
+// Volatile reports whether e can return another value at each evaluation.
+func (e EvalExpr) Volatile() bool { return e.expr.Volatile }
+
+// Queries reports whether evaluating e runs a subquery or follows a path.
+func (e EvalExpr) Queries() bool { return e.expr.Queries }
+
+// Prefetches returns the unconditional LINK path reads made when evaluating e.
+func (e EvalExpr) Prefetches() []PathPrefetch { return e.expr.Prefetches }
+
+// Batched reports whether a Project evaluating in batches batches e.
+func (e EvalExpr) Batched() bool { return e.expr.Batched() }
+
 // Eval returns the value of x for the row row of its query level, in the
 // environment env of the run of the query. The row holds the values of the
 // columns of the items of FROM, in the order of the items: an expression

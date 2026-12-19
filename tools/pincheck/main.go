@@ -20,7 +20,6 @@
 //     github.event.pull_request.title). Pass untrusted values through an env:
 //     variable instead.
 
-//
 // It reads .github/workflows/*.yml and *.yaml, and every action.yml and
 // action.yaml under .github/actions. Each problem is printed to standard
 // output as "file:line: message". The exit code is 0 when every check passes,
@@ -219,7 +218,6 @@ func checkFile(lines []string, isWorkflow bool) []problem {
 		jobIndent             = -1
 		pendingJobPermissions bool
 		jobs                  []jobInfo
-
 	)
 
 	flushRun := func() {
@@ -543,4 +541,3 @@ func checkUses(rest string) string {
 	}
 	return ""
 }
-

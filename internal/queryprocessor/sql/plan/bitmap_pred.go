@@ -284,22 +284,24 @@ type bitmapPredicateMatcher[R any] struct {
 	out   R
 }
 
-func (m *bitmapPredicateMatcher[R]) and(p *AndPred)                   { m.out = m.cases.And(p) }
-func (m *bitmapPredicateMatcher[R]) or(p *OrPred)                     { m.out = m.cases.Or(p) }
-func (m *bitmapPredicateMatcher[R]) not(p *NotPred)                   { m.out = m.cases.Not(p) }
-func (m *bitmapPredicateMatcher[R]) optional(p *OptionalPred)         { m.out = m.cases.Optional(p) }
-func (m *bitmapPredicateMatcher[R]) eq(p *EqPred)                     { m.out = m.cases.Eq(p) }
-func (m *bitmapPredicateMatcher[R]) in(p *InPred)                     { m.out = m.cases.In(p) }
-func (m *bitmapPredicateMatcher[R]) inQuery(p *InQueryPred)           { m.out = m.cases.InQuery(p) }
-func (m *bitmapPredicateMatcher[R]) inArray(p *InArrayPred)           { m.out = m.cases.InArray(p) }
-func (m *bitmapPredicateMatcher[R]) rangePred(p *RangePred)           { m.out = m.cases.Range(p) }
-func (m *bitmapPredicateMatcher[R]) isNull(p *IsNullPred)             { m.out = m.cases.IsNull(p) }
-func (m *bitmapPredicateMatcher[R]) has(p *HasPred)                   { m.out = m.cases.Has(p) }
-func (m *bitmapPredicateMatcher[R]) hasAny(p *HasAnyPred)             { m.out = m.cases.HasAny(p) }
-func (m *bitmapPredicateMatcher[R]) hasAll(p *HasAllPred)             { m.out = m.cases.HasAll(p) }
-func (m *bitmapPredicateMatcher[R]) pk(p *PKPred)                     { m.out = m.cases.PK(p) }
-func (m *bitmapPredicateMatcher[R]) unique(p *UniquePred)             { m.out = m.cases.Unique(p) }
-func (m *bitmapPredicateMatcher[R]) link(p *LinkPred)                 { m.out = m.cases.Link(p) }
-func (m *bitmapPredicateMatcher[R]) notDistinct(p *NotDistinctPred)   { m.out = m.cases.NotDistinct(p) }
-func (m *bitmapPredicateMatcher[R]) tupleInQuery(p *TupleInQueryPred) { m.out = m.cases.TupleInQuery(p) }
-func (m *bitmapPredicateMatcher[R]) semiJoin(p *SemiJoinPred)         { m.out = m.cases.SemiJoin(p) }
+func (m *bitmapPredicateMatcher[R]) and(p *AndPred)                 { m.out = m.cases.And(p) }
+func (m *bitmapPredicateMatcher[R]) or(p *OrPred)                   { m.out = m.cases.Or(p) }
+func (m *bitmapPredicateMatcher[R]) not(p *NotPred)                 { m.out = m.cases.Not(p) }
+func (m *bitmapPredicateMatcher[R]) optional(p *OptionalPred)       { m.out = m.cases.Optional(p) }
+func (m *bitmapPredicateMatcher[R]) eq(p *EqPred)                   { m.out = m.cases.Eq(p) }
+func (m *bitmapPredicateMatcher[R]) in(p *InPred)                   { m.out = m.cases.In(p) }
+func (m *bitmapPredicateMatcher[R]) inQuery(p *InQueryPred)         { m.out = m.cases.InQuery(p) }
+func (m *bitmapPredicateMatcher[R]) inArray(p *InArrayPred)         { m.out = m.cases.InArray(p) }
+func (m *bitmapPredicateMatcher[R]) rangePred(p *RangePred)         { m.out = m.cases.Range(p) }
+func (m *bitmapPredicateMatcher[R]) isNull(p *IsNullPred)           { m.out = m.cases.IsNull(p) }
+func (m *bitmapPredicateMatcher[R]) has(p *HasPred)                 { m.out = m.cases.Has(p) }
+func (m *bitmapPredicateMatcher[R]) hasAny(p *HasAnyPred)           { m.out = m.cases.HasAny(p) }
+func (m *bitmapPredicateMatcher[R]) hasAll(p *HasAllPred)           { m.out = m.cases.HasAll(p) }
+func (m *bitmapPredicateMatcher[R]) pk(p *PKPred)                   { m.out = m.cases.PK(p) }
+func (m *bitmapPredicateMatcher[R]) unique(p *UniquePred)           { m.out = m.cases.Unique(p) }
+func (m *bitmapPredicateMatcher[R]) link(p *LinkPred)               { m.out = m.cases.Link(p) }
+func (m *bitmapPredicateMatcher[R]) notDistinct(p *NotDistinctPred) { m.out = m.cases.NotDistinct(p) }
+func (m *bitmapPredicateMatcher[R]) tupleInQuery(p *TupleInQueryPred) {
+	m.out = m.cases.TupleInQuery(p)
+}
+func (m *bitmapPredicateMatcher[R]) semiJoin(p *SemiJoinPred) { m.out = m.cases.SemiJoin(p) }

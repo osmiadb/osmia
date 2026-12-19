@@ -1341,7 +1341,6 @@ func findInQueryExpr(e *Expr) *Expr {
 	return nil
 }
 
-
 // sameRead reports whether a and b name one read: the same key of the same
 // object, with the same columns of the range and the same optional, apart
 // from the branch and the order of a page.
@@ -1840,4 +1839,3 @@ func pkOneCols(n *BMNode) []int {
 	}
 	return out
 }
-

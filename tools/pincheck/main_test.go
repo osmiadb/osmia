@@ -349,4 +349,3 @@ func TestUnreadableFile(t *testing.T) {
 		t.Fatalf("code %d, stderr %q; want %d and the name of the file", code, stderr, exitError)
 	}
 }
-

@@ -184,6 +184,14 @@ jobs:
           kind: static
       - name: Build, check generated outputs, and check the documents
         run: |
+          set -euo pipefail
+          bad=$(gofmt -l . | grep -v '/testdata/' || true)
+          if [ -n "$bad" ]; then
+            echo "unformatted Go files:" >&2
+            printf '%s\n' "$bad" >&2
+            exit 1
+          fi
+          go vet -printf -printf.funcs=github.com/osmiadb/osmia/internal/dberr.Sprintf ./internal/...
           go build -trimpath -o bin/osmia ./cmd/osmia
           go tool buf lint
           go tool buf build
@@ -264,6 +272,12 @@ jobs:
         run: go run ./tools/msgcheck ./...
       - name: Check that errors and log lines of the test-only build are built from no data value
         run: go run ./tools/msgcheck ./...
+        env:
+          GOFLAGS: -tags=osmiatest
+      - name: Check that opt.Val uses no pointer, func, chan, map, or interface type
+        run: go run ./tools/optcheck ./...
+      - name: Check the same in the test-only build
+        run: go run ./tools/optcheck ./...
         env:
           GOFLAGS: -tags=osmiatest
       # The cache of the linter is a part of the cache of this kind of job, so

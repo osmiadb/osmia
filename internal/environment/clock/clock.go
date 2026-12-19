@@ -133,7 +133,7 @@ type AdvanceNonPositiveError struct {
 	Delta time.Duration
 }
 
-func (*AdvanceNonPositiveError) advanceError() {}
+func (*AdvanceNonPositiveError) advanceError()   {}
 func (e *AdvanceNonPositiveError) Error() string { return e.Msg().String() }
 func (e *AdvanceNonPositiveError) Msg() dberr.Msg {
 	return dberr.Sprintf("the virtual clock moves only forward, and cannot advance by %s", dberr.DurationMsg(e.Delta))
@@ -146,7 +146,7 @@ type AdvanceOverLimitError struct {
 	Total time.Duration
 }
 
-func (*AdvanceOverLimitError) advanceError() {}
+func (*AdvanceOverLimitError) advanceError()   {}
 func (e *AdvanceOverLimitError) Error() string { return e.Msg().String() }
 func (e *AdvanceOverLimitError) Msg() dberr.Msg {
 	return dberr.Sprintf("the virtual clock cannot advance by %s; the total advance would pass the limit of %s, and the clock has advanced by %s", dberr.DurationMsg(e.Delta), dberr.DurationMsg(e.Limit), dberr.DurationMsg(e.Total))
@@ -158,7 +158,7 @@ type AdvancePastMaxTimeError struct {
 	MaxTime time.Time
 }
 
-func (*AdvancePastMaxTimeError) advanceError() {}
+func (*AdvancePastMaxTimeError) advanceError()   {}
 func (e *AdvancePastMaxTimeError) Error() string { return e.Msg().String() }
 func (e *AdvancePastMaxTimeError) Msg() dberr.Msg {
 	return dberr.Sprintf("the virtual clock cannot advance by %s; the time after the advance would pass %s, the last time of a timestamp", dberr.DurationMsg(e.Delta), dberr.RFC3339NanoMsg(e.MaxTime))

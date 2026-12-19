@@ -12,41 +12,36 @@ argument-hint: "<PR number or branch>"
 
 # Review Code
 
-Judge what one diff adds to the code. Return one verdict with proven findings. Do not edit the code in this skill.
+Judge only what one diff adds. Return one verdict with proven findings. Do not edit code here.
 
 ## 1. Fence the scope to the diff
 
-* Read the diff against its base (`gh pr diff <n>`, or `git diff origin/main...<branch>`), and the task issue that the PR closes (`Design`, `Touched paths`, `Closing condition`).
-* **Fresh context:** Read the code before the PR body or the worker's summary. Form your own view first, then compare it with the claims of the PR.
-* **Only new debt:** Judge only what the diff adds or makes worse. Debt that `main` already has outside the diff is never a finding, as in [`run-milestone`](/.agents/skills/run-milestone/SKILL.md#5-audit-every-worker-pr-adversarially-before-merge). File a separate problem issue only when that debt is a defect ([/CONTRIBUTING.md](/CONTRIBUTING.md#problem-issues)).
+* Read `gh pr diff <n>` (or `git diff origin/main...<branch>`) and the linked task issue (`Design`, `Touched paths`, `Closing condition`) **before** reading the PR body or summary.
+* Report only debt added or worsened by the diff; file separate issues for pre-existing defects ([run-milestone](../run-milestone/SKILL.md#5-audit-every-worker-pr-adversarially-before-merge), [CONTRIBUTING.md](../../../CONTRIBUTING.md#problem-issues)).
 
-## 2. Read the whole context of each touched item
+## 2. Two-phase single-pass audit
 
-A hunk hides what it breaks. For each item that the diff touches:
+* **Phase A (mechanical probes):** Run `gofmt -l` on touched files, `go vet -printf -printf.funcs=github.com/osmiadb/osmia/internal/dberr.Sprintf` on touched packages, `-gcflags=-m` on hot paths, non-test reference counts for newly added symbols, and a diff grep for `panic(`. When changing `tools/` together with types or structure, also run a real-binary or `-overlay` probe proving the check triggers.
+* **Phase B (behavior and full context):** Walk `diff -u` line by line. Read touched declarations, package docs, and `archcheck` `MayUse`/`MayTestUse` diffs in full. Grep symmetric siblings (batch/interactive, gRPC/HTTP, encode/decode, open/close, apply/replay, success/failure) for missed updates. Flag any inverted or weakened assertion in existing tests as a red flag, and confirm every new guard has a falsifiable test.
 
-* **Whole declarations:** Read the whole struct or interface and all its methods, not only the changed lines. Count the fields that the diff adds and check who writes each one.
-* **Package invariants:** Read the package documentation (`doc.go` or the package comment) of each touched package. Check that the diff keeps each written invariant. Check that a new invariant of the diff is written there ([/AGENTS.md](/AGENTS.md#rules-for-the-specification)).
-* **Boundaries:** Compare the `MayUse` and `MayTestUse` entries of `tools/archcheck` for each touched component with `main`. Check each new edge against `Design`.
-* **Symmetric siblings:** For each changed path, find its siblings and check that they changed in the same way. Examples are batch and interactive transactions, gRPC and HTTP, encode and decode, open and close, apply and replay or checkpoint, and the success path and the failure path.
+## 3. Check the three principles
 
-## 3. Check the diff against the three principles
-
-The principles and their reasons are in [/AGENTS.md](/AGENTS.md#rules-for-code). Each row below is a trigger in the diff, not in old code.
+Triggers below apply only to lines the diff adds or changes ([AGENTS.md](../../../AGENTS.md#rules-for-code)):
 
 | Principle | Trigger in the diff |
 | --- | --- |
-| Make a wrong state fail to compile | A raw `uint64` or `string` for a new ID, position, or unit. A sentinel (`-1`, `0`, `""`, nil) that means "absent". A struct with a mode field, or booleans kept in sync, where a sealed set of types fits. A sticky error field (`r.err`, `tx.err`). A capability found with a type assertion (`x.(interface{ ... })`). |
-| One owning package per piece of state | New state, a mutex, a background loop, a lifecycle, or a key codec added to a hub package: `internal/node`, `internal/adjudicator`, `internal/server`, the root of `internal/queryprocessor`, or the root of `test/harness/check`. A new `MayUse` edge that `Design` does not allow. A new package, file, or type that only passes calls on and hides no state. A new invariant with no package documentation. |
-| Compiler and small local tools | A new analyzer that follows data across packages. A new comment that silences a check (`//detcheck:allow`, `//testcheck:allow`, `//nolint`) where a change of the code passes the check. Any new `//msgcheck:allow`: a name or a text for an error or a log line is a `dberr.Ident` or a `dberr.Msg`. A new `IdentName` method, or a new entry of the list of `dberr.Named` types in `tools/msgcheck`, without an audit of every place that makes a value of the type. A runtime check where a type or an exhaustive `switch` fits. |
+| Compile-time types | Raw `uint64`/`string` for an ID, position, or unit. Sentinel (`-1`, `0`, `""`, nil) for absent. Mode field or synced booleans instead of sealed types. Sticky error field. Type assertion `x.(interface{ ... })`. |
+| One owning package | New state, mutex, loop, lifecycle, or key codec in a hub package (`internal/node`, `internal/adjudicator`, `internal/server`, root of `internal/queryprocessor`, root of `test/harness/check`). Unauthorized `MayUse` edge. Pass-through wrapper. Undocumented new invariant. |
+| Compiler and local tools | Cross-package dataflow analyzer. Suppression comment (`//detcheck:allow`, `//testcheck:allow`, `//nolint`) avoidable in code. Any new `//msgcheck:allow`. Unaudited `IdentName` or `dberr.Named` entry. Runtime check replacing a type or exhaustive `switch`. |
 
-Also apply the audit rules of [`run-milestone`](/.agents/skills/run-milestone/SKILL.md#5-audit-every-worker-pr-adversarially-before-merge): a proven defect, a broken promise, a missing falsifiability check, and a breach of `Design` or [/AGENTS.md](/AGENTS.md).
+Also enforce [run-milestone](../run-milestone/SKILL.md#5-audit-every-worker-pr-adversarially-before-merge) rules: proven defects, broken promises, missing falsifiability, and breaches of `Design` or [AGENTS.md](../../../AGENTS.md).
 
 ## 4. Decide the verdict
 
-* **Prove each finding:** Tie it to a line that the diff adds or changes (`file:line`) and to the rule that it breaks. Drop a finding that you cannot tie to such a line. Drop style preferences.
-* **`APPROVE`:** No finding remains.
-* **`FIX_IN_PR`:** Every finding has a fix inside the package and type boundary of `Design`. Examples are a distinct type in place of a raw `uint64`, an `error` return in place of a sticky field, the missing change of a sibling path, the deletion of a pass-through, a missing test, or a missing package invariant.
-* **`REDESIGN_BOUNDARY`:** A finding needs a package or type boundary that `Design` does not give. The diff adds state to a hub package, widens `MayUse` beyond `Design`, or adds a primitive or sentinel whose fix crosses packages. It also applies when `Design` itself forces the finding. Name the state, its current owner, the proposed owner (a domain package or `<parent>/internal/<subpkg>`), and the `MayUse` edges that the proposed owner needs. Do not suggest a workaround inside the PR.
+* Tie every finding to `file:line` in the diff, its broken rule, and a 1–2 line `How found:` note. Drop speculative items and style preferences.
+* `APPROVE`: zero findings remain.
+* `FIX_IN_PR`: fixable inside `Design`'s package and type boundaries (missing sibling, weak/missing test, wrong type, pass-through, missing invariant doc).
+* `REDESIGN_BOUNDARY`: requires a new owner or `MayUse` edge outside `Design`, or `Design` forces the finding. Name the state, current owner, proposed owner, and required `MayUse` edges.
 
 ## Output
 
@@ -54,11 +49,11 @@ Also apply the audit rules of [`run-milestone`](/.agents/skills/run-milestone/SK
 VERDICT: APPROVE | FIX_IN_PR | REDESIGN_BOUNDARY
 FINDINGS:
 - <file:line> [<principle or rule>] <what the diff adds> -> <the fix>
+  How found: <1-2 lines: probe or diff trace that proved it>
 BOUNDARY: <state> in <current owner> -> <proposed owner>; MayUse: <edges>   (REDESIGN_BOUNDARY only)
 ```
 
 ## What done looks like
 
-* The verdict rests only on lines that the diff adds or changes, each finding names its line and its rule, and no finding is about old debt on `main`.
-* Each touched declaration, package invariant, `MayUse` set, and sibling path was read in full, not only in the hunk.
-* A `REDESIGN_BOUNDARY` verdict names the proposed owner and its `MayUse` edges, so that the coordinator can revise `Design`.
+* Every finding cites a diff line, rule, and `How found:`, with zero old-debt noise.
+* Phase A probes ran, Phase B checked full declarations, invariants, `MayUse`, siblings, existing test assertions, and falsifiability.

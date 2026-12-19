@@ -65,7 +65,7 @@ type Expr struct {
 	// nameID holds the same name as a dberr.Ident for error messages.
 	name   string
 	nameID dberr.Ident
-	eval evalFunc
+	eval   evalFunc
 	// call is the call of a scalar function that the expression is.
 	call opt.Val[CallApply]
 	// operands holds the operands that newExpr took, and additive the

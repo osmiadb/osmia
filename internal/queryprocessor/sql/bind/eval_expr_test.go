@@ -201,7 +201,7 @@ func TestSubqueryAndPathRefsCarryNoQueryOrExpr(t *testing.T) {
 
 	t.Run("negative", func(t *testing.T) {
 		type badSlice struct{ Xs []*Expr }
-		type badOpt struct{ V opt.Val[*Expr] }
+		type badOpt struct{ V opt.Val[Expr] }
 		type badMapKey struct{ M map[*Query]int }
 		type okWrapper struct {
 			E opt.Val[EvalExpr]
@@ -213,7 +213,7 @@ func TestSubqueryAndPathRefsCarryNoQueryOrExpr(t *testing.T) {
 			want bool
 		}{
 			{name: "slice_of_expr_ptr", rt: reflect.TypeFor[badSlice](), want: true},
-			{name: "opt_of_expr_ptr", rt: reflect.TypeFor[badOpt](), want: true},
+			{name: "opt_of_expr", rt: reflect.TypeFor[badOpt](), want: true},
 			{name: "map_key_query_ptr", rt: reflect.TypeFor[badMapKey](), want: true},
 			{name: "allowed_eval_and_path", rt: reflect.TypeFor[okWrapper](), want: false},
 		} {

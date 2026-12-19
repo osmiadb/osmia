@@ -47,7 +47,7 @@ func TestBitmapPKAndCompositeOrderByPK(t *testing.T) {
 				want []*osmiav1.Row
 			}{
 				{
-					sql:  "EXPLAIN SELECT k1, k2 FROM items WHERE k1 IN (SELECT k1 FROM allowed_k1 WHERE flag = 1) AND s = 'a'",
+					sql: "EXPLAIN SELECT k1, k2 FROM items WHERE k1 IN (SELECT k1 FROM allowed_k1 WHERE flag = 1) AND s = 'a'",
 					// The IN is a semi-join: the rows of its query, or the
 					// row of one key of allowed_k1.
 					want: rows(readOf("items", "k1"), keyRead("items", "INDEX", "s", "s"), readOf("allowed_k1"), readOf("allowed_k1", "k1")),

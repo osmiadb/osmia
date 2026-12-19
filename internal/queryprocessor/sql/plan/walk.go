@@ -1,6 +1,7 @@
 package plan
 
-// NodeHandlers holds one handler for each production Node implementation.
+// NodeHandlers holds one handler for each production Node implementation, and
+// Other handles any Node outside that set (such as test fakes).
 //
 //exhaustruct:enforce
 type NodeHandlers[Ctx, R any] struct {
@@ -21,55 +22,66 @@ type NodeHandlers[Ctx, R any] struct {
 	Union          func(Ctx, *Union) R
 	Unnest         func(Ctx, *Unnest) R
 	WithScan       func(Ctx, *WithScan) R
+	Other          func(Ctx, Node) R
 }
 
-// MatchNode runs the handler in h matching n and reports whether n is a
-// production Node handled by h.
-func MatchNode[Ctx, R any](n Node, ctx Ctx, h *NodeHandlers[Ctx, R]) (R, bool) {
+// MatchNode runs the handler in h matching n, or h.Other when n is not one of
+// the production Node types.
+func MatchNode[Ctx, R any](n Node, ctx Ctx, h *NodeHandlers[Ctx, R]) R {
 	switch x := n.(type) {
 	case *OneRow:
-		return h.OneRow(ctx, x), true
+		return h.OneRow(ctx, x)
 	case *Filter:
-		return h.Filter(ctx, x), true
+		return h.Filter(ctx, x)
 	case *Sort:
-		return h.Sort(ctx, x), true
+		return h.Sort(ctx, x)
 	case *Limit:
-		return h.Limit(ctx, x), true
+		return h.Limit(ctx, x)
 	case *Project:
-		return h.Project(ctx, x), true
+		return h.Project(ctx, x)
 	case *Materialize:
-		return h.Materialize(ctx, x), true
+		return h.Materialize(ctx, x)
 	case *Scan:
-		return h.Scan(ctx, x), true
+		return h.Scan(ctx, x)
 	case *StreamScan:
-		return h.StreamScan(ctx, x), true
+		return h.StreamScan(ctx, x)
 	case *DeadLetterScan:
-		return h.DeadLetterScan(ctx, x), true
+		return h.DeadLetterScan(ctx, x)
 	case *UnsettledScan:
-		return h.UnsettledScan(ctx, x), true
+		return h.UnsettledScan(ctx, x)
 	case *SystemView:
-		return h.SystemView(ctx, x), true
+		return h.SystemView(ctx, x)
 	case *Join:
-		return h.Join(ctx, x), true
+		return h.Join(ctx, x)
 	case *Group:
-		return h.Group(ctx, x), true
+		return h.Group(ctx, x)
 	case *Distinct:
-		return h.Distinct(ctx, x), true
+		return h.Distinct(ctx, x)
 	case *Union:
-		return h.Union(ctx, x), true
+		return h.Union(ctx, x)
 	case *Unnest:
-		return h.Unnest(ctx, x), true
+		return h.Unnest(ctx, x)
 	case *WithScan:
-		return h.WithScan(ctx, x), true
+		return h.WithScan(ctx, x)
 	}
-	var zero R
-	return zero, false
+	return h.Other(ctx, n)
 }
 
 // Walk visits each non-nil node reachable from roots once in pre-order,
-// calling fn on each node when fn is non-nil. It returns the set of visited
-// nodes.
-func Walk(fn func(Node), roots ...Node) map[Node]bool {
+// calling fn on each node. fn must be non-nil.
+func Walk(fn func(Node), roots ...Node) {
+	if fn == nil {
+		panic("plan: Walk called with nil fn")
+	}
+	walkNodes(fn, roots)
+}
+
+// Reachable returns the set of non-nil nodes reachable from roots.
+func Reachable(roots ...Node) map[Node]bool {
+	return walkNodes(nil, roots)
+}
+
+func walkNodes(fn func(Node), roots []Node) map[Node]bool {
 	seen := map[Node]bool{}
 	var visit func(Node)
 	visit = func(n Node) {

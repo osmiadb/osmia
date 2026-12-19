@@ -195,9 +195,7 @@ func (b *builder) pagedRoot(q *bind.Query) (Node, *PagePlan) {
 		Items:      bind.AsEvalSlice(q.Items),
 		StoredItem: stored,
 	}
-	if _, ok := MatchNode(scanNode, pagedRootArgs{page: page, where: where, order: q.Order, rows: rows}, &pagedRootHandlers); !ok {
-		panic(fmt.Sprintf("plan: unexpected paginated scan node %T", scanNode))
-	}
+	MatchNode(scanNode, pagedRootArgs{page: page, where: where, order: q.Order, rows: rows}, &pagedRootHandlers)
 	return b.newProject(rows, q.Items), page
 }
 
@@ -247,6 +245,7 @@ var pagedRootHandlers = NodeHandlers[pagedRootArgs, struct{}]{
 	Union:       func(a pagedRootArgs, n *Union) struct{} { return badPagedNode(a, n) },
 	Unnest:      func(a pagedRootArgs, n *Unnest) struct{} { return badPagedNode(a, n) },
 	WithScan:    func(a pagedRootArgs, n *WithScan) struct{} { return badPagedNode(a, n) },
+	Other:       badPagedNode,
 }
 
 // inKeyOrder reports whether the scan under the node rows gives its rows in

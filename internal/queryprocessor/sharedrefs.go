@@ -46,7 +46,19 @@ func walkStmtForShared(stmt syntax.Statement, cat catalog.Reader) (bool, error) 
 		return true, nil
 	}
 	r := &sharedRefs{cat: cat, objects: map[catalog.ObjectID]sharedObject{}, isOrigin: map[catalog.ObjectID]bool{}}
-	syntax.Walk(stmt, r.visit)
+	// Check stmt before calling syntax.Walk so an unlisted Statement type
+	// conservatively counts as referencing SHARED tables instead of panicking.
+	if r.visit(stmt) != syntax.WalkContinue {
+		return r.result()
+	}
+	first := true
+	syntax.Walk(stmt, func(n syntax.Node) syntax.WalkAction {
+		if first {
+			first = false
+			return syntax.WalkContinue
+		}
+		return r.visit(n)
+	})
 	return r.result()
 }
 

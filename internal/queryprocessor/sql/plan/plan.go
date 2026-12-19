@@ -19,8 +19,9 @@
 //
 //   - query.go: the order of the steps, ORDER BY, LIMIT, and the items of
 //     the SELECT.
-//   - from.go: the items of FROM, their joins, and WHERE. The file of each
-//     kind of source of an item registers the function that gives its node.
+//   - from.go: the items of FROM, their joins, and WHERE. source dispatches
+//     each kind of FROM source at compile time via bind.SourceHandlers and
+//     bind.MatchSource.
 //   - scan.go: the scan of a table, and the choice of its range.
 //     scan_keys.go derives the ranges of a primary key or a UNIQUE key,
 //     scan_bitmap.go the bitmap predicate of one table and its reads, and
@@ -43,6 +44,8 @@
 //     column-dependency tables).
 //   - Build-only state (such as raw Project items and SubqueryMeta) lives in
 //     the builder local to Build and is never stored on finished Plan structs.
+//   - Every production Node type has one field in NodeHandlers and one case in
+//     MatchNode (walk.go).
 package plan
 
 import (
@@ -828,7 +831,7 @@ func optionalScans(p Plan) map[Node]bool {
 			roots = append(roots, n)
 		}
 	}
-	return Walk(nil, roots...)
+	return Reachable(roots...)
 }
 
 // walk collects the scans of the nodes of a plan.

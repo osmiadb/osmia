@@ -25,6 +25,11 @@
 // nesting, and it has no comments. It has parentheses only where the tree
 // needs them, so it never nests deeper than the text that the tree was
 // parsed from: a tree that the parser returned stays within MaxDepth.
+//
+// Walk and SameExpr cover every semantic field of every AST node. Walk skips
+// nil nodes and typed-nil node pointers, and panics on an unexpected concrete
+// Statement, Expr, or TableRef type. SameExpr ignores byte offsets (At),
+// nesting depths (Depth), and parameter occurrence indices (Param.Index).
 package syntax
 
 import (

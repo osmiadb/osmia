@@ -27,29 +27,9 @@ import (
 // the first that does not. The changes keep the order of the values of a
 // type, so an index and a unique constraint keep taking their columns.
 
-// alterTypes binds the actions of ALTER TABLE on the types and the fields of
-// the columns, and the actions that add or rebuild an index or a
-// constraint, into a: SET DATA TYPE, DROP EXPRESSION, ADD FIELD, RENAME
-// FIELD, and DROP FIELD here, and ADD INDEX, REBUILD INDEX, ADD CONSTRAINT,
-// and REBUILD CONSTRAINT in alter_same_tx.go.
-func (b binder) alterTypes(s *syntax.SchemaAlteration, a *alteration) error {
-	switch s.Action {
-	case syntax.AlterSetDataType:
-		return b.setDataType(s, a)
-	case syntax.AlterDropExpression:
-		return b.dropExpression(s, a)
-	case syntax.AlterAddField, syntax.AlterRenameField, syntax.AlterDropField:
-		return b.alterField(s, a)
-	case syntax.AlterAddIndex, syntax.AlterRebuildIndex,
-		syntax.AlterAddConstraint, syntax.AlterRebuildConstraint, syntax.AlterAddLink:
-		return b.addOrRebuild(s, a)
-	case syntax.AlterAddColumn, syntax.AlterDropColumn, syntax.AlterRenameTable, syntax.AlterRenameColumn,
-		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL,
-		syntax.AlterDropIndex, syntax.AlterDropConstraint, syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterDropLink:
-		panic(fmt.Sprintf("bind: unexpected alter action %s in alterTypes", s.Action))
-	}
-	panic(fmt.Sprintf("bind: unknown alter action %d", s.Action))
-}
+// The functions in this file bind the actions of ALTER TABLE on the types and
+// the fields of the columns into a: SET DATA TYPE, DROP EXPRESSION, ADD FIELD,
+// RENAME FIELD, and DROP FIELD.
 
 // alteredColumn returns the position in the definition of a of the column
 // that the action of s names. A column that the object does not have fails
@@ -356,26 +336,9 @@ func (b binder) dropExpression(s *syntax.SchemaAlteration, a *alteration) error 
 	return nil
 }
 
-// alterField binds ALTER COLUMN <column> ADD FIELD, RENAME FIELD, and DROP
-// FIELD, with the functions of package types that change the fields of a
-// Struct in the type of a column. A new field gets an ID that the column
-// never gave, and a renamed field keeps its ID, so the stored values keep
-// their bytes. RENAME FIELD also renames the field in each expression of
-// the table that reads it. Then the expressions bind again, as after SET
-// DATA TYPE.
-func (b binder) alterField(s *syntax.SchemaAlteration, a *alteration) error {
-	pos, err := alteredColumn(s, a)
-	if err != nil {
-		return err
-	}
-	col := &a.def.columns().Columns[pos]
-	path := make([]string, len(s.Field))
-	for i, f := range s.Field {
-		path[i] = f.Name
-	}
-	short := a.name.Name.Name
-	switch s.Action {
-	case syntax.AlterAddField:
+// addField binds ALTER COLUMN <column> ADD FIELD <field> <type>.
+func (b binder) addField(s *syntax.SchemaAlteration, a *alteration) error {
+	return b.alterField(s, a, func(col *catalog.Column, path []string, _ string) error {
 		typ, err := b.bindColumnType(s.Type)
 		if err != nil {
 			return err
@@ -388,7 +351,13 @@ func (b binder) alterField(s *syntax.SchemaAlteration, a *alteration) error {
 			return err
 		}
 		col.Type, col.MaxFieldID = to, last
-	case syntax.AlterRenameField:
+		return nil
+	})
+}
+
+// renameFieldAction binds ALTER COLUMN <column> RENAME FIELD <field> TO <name>.
+func (b binder) renameFieldAction(s *syntax.SchemaAlteration, a *alteration) error {
+	return b.alterField(s, a, func(col *catalog.Column, path []string, short string) error {
 		to, err := col.Type.RenameStructField(path, s.NewName.Name)
 		if err != nil {
 			return err
@@ -397,19 +366,39 @@ func (b binder) alterField(s *syntax.SchemaAlteration, a *alteration) error {
 			return err
 		}
 		col.Type = to
-	case syntax.AlterDropField:
+		return nil
+	})
+}
+
+// dropField binds ALTER COLUMN <column> DROP FIELD <field>.
+func (b binder) dropField(s *syntax.SchemaAlteration, a *alteration) error {
+	return b.alterField(s, a, func(col *catalog.Column, path []string, _ string) error {
 		to, err := col.Type.DropStructField(path)
 		if err != nil {
 			return err
 		}
 		col.Type = to
-	case syntax.AlterAddColumn, syntax.AlterDropColumn, syntax.AlterRenameTable, syntax.AlterRenameColumn,
-		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterSetDataType, syntax.AlterDropExpression,
-		syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL,
-		syntax.AlterAddIndex, syntax.AlterDropIndex, syntax.AlterRebuildIndex,
-		syntax.AlterAddConstraint, syntax.AlterDropConstraint, syntax.AlterRebuildConstraint,
-		syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterAddLink, syntax.AlterDropLink:
-		panic(fmt.Sprintf("bind: unexpected alter action %s in alterField", s.Action))
+		return nil
+	})
+}
+
+// alterField runs apply on the target column and field path of s, then binds
+// dependent expressions again. A new field gets an ID that the column never
+// gave, and a renamed field keeps its ID, so the stored values keep their
+// bytes. RENAME FIELD also renames the field in each expression of the table
+// that reads it.
+func (b binder) alterField(s *syntax.SchemaAlteration, a *alteration, apply func(col *catalog.Column, path []string, short string) error) error {
+	pos, err := alteredColumn(s, a)
+	if err != nil {
+		return err
+	}
+	col := &a.def.columns().Columns[pos]
+	path := make([]string, len(s.Field))
+	for i, f := range s.Field {
+		path[i] = f.Name
+	}
+	if err := apply(col, path, a.name.Name.Name); err != nil {
+		return err
 	}
 	return b.checkDependents(a, col.Name)
 }

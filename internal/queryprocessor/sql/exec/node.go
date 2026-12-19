@@ -57,6 +57,14 @@ func init() {
 		Union:          func(c rowCall, n *plan.Union) error { return c.r.union(n, c.env, c.left, c.out) },
 		Unnest:         func(c rowCall, n *plan.Unnest) error { return c.r.unnest(n, c.env, c.left, c.out) },
 		WithScan:       func(c rowCall, n *plan.WithScan) error { return c.r.withScan(n, c.env, c.left, c.out) },
+		Other: func(c rowCall, n plan.Node) error {
+			for _, fn := range testNodeRunners {
+				if handled, err := fn(c.r, n, c.env, c.left, c.out); handled {
+					return err
+				}
+			}
+			return fmt.Errorf("the executor has no function for the node %T", n)
+		},
 	}
 }
 
@@ -71,15 +79,7 @@ var testNodeRunners []func(r *run, n plan.Node, env *bind.Env, left []types.Valu
 // the range of a scan, read it. left does not change while the node runs,
 // and the node does not keep it after that.
 func (r *run) rows(n plan.Node, env *bind.Env, left []types.Value, out emit) error {
-	if err, ok := plan.MatchNode(n, rowCall{r: r, env: env, left: left, out: out}, &nodeHandlers); ok {
-		return err
-	}
-	for _, fn := range testNodeRunners {
-		if handled, err := fn(r, n, env, left, out); handled {
-			return err
-		}
-	}
-	return fmt.Errorf("the executor has no function for the node %T", n)
+	return plan.MatchNode(n, rowCall{r: r, env: env, left: left, out: out}, &nodeHandlers)
 }
 
 // oneRow runs a OneRow: it passes one row with no column.

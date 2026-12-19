@@ -951,7 +951,6 @@ func VecValue(t types.Type, v *colpart.Vec, i int) (types.Value, error) {
 	t = t.ValueType()
 	switch v.Kind {
 	case colpart.KindInvalid:
-		return types.Value{}, fmt.Errorf("a column batch has invalid kind")
 	case colpart.KindBool:
 		return types.BoolValue(v.Bools[i]), nil
 	case colpart.KindInt64:

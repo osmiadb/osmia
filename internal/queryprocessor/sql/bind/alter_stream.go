@@ -210,28 +210,58 @@ func (b binder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEvents) 
 		}
 		return out, nil
 	}
-	if err := refuseEventAction(s.Alter, full, kind); err != nil {
-		return nil, err
-	}
 	id := old.Object().ID
 	oldEvents, _ := catalog.EventsOf(old)
 	a := &alteration{name: s.Name, full: full, kind: kind, old: eventsDef{id: id, e: oldEvents}, def: eventsDef{id: id, e: events}, object: def}
 	switch s.Alter.Action {
-	case syntax.AlterAddColumn, syntax.AlterDropColumn, syntax.AlterRenameTable, syntax.AlterRenameColumn,
-		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterDropConstraint, syntax.AlterDropLink:
-		err = b.alterColumns(s.Alter, a)
+	case syntax.AlterAddColumn:
+		switch {
+		case s.Alter.ColumnDef.AutoIncrement:
+			return nil, refuseEvent(s.Alter, full, kind, "an AUTO_INCREMENT column")
+		case s.Alter.ColumnDef.TTL != nil:
+			return nil, refuseEvent(s.Alter, full, kind, "a TTL")
+		}
+		err = b.addColumn(s.Alter, a)
+	case syntax.AlterDropColumn:
+		err = b.dropColumn(s.Alter, a)
+	case syntax.AlterRenameTable:
+		err = b.renameTable(s.Alter, a)
+	case syntax.AlterRenameColumn:
+		err = b.renameColumn(s.Alter, a)
+	case syntax.AlterSetDefault, syntax.AlterDropDefault:
+		err = b.alterDefault(s.Alter, a)
+	case syntax.AlterDropConstraint:
+		err = dropConstraint(s.Alter, a)
+	case syntax.AlterDropLink:
+		err = b.dropLink(s.Alter, a)
 	case syntax.AlterAddConstraint:
+		if s.Alter.Constraint.Kind != syntax.ConstraintCheck {
+			return nil, refuseEvent(s.Alter, full, kind, "a UNIQUE constraint")
+		}
 		out.OriginCheck, err = b.addEventCheck(s.Alter, a)
 	case syntax.AlterAddLink:
+		if s.Alter.Link.Enforced {
+			return nil, refuseEvent(s.Alter, full, kind, "an ENFORCED link")
+		}
 		if err = checkEventLinkName(s.Alter.Link.Name.Name, kind); err == nil {
 			err = b.addTableLink(a.def, s.Alter.Link, nil, full, map[uint64]int{}, a)
 		}
-	case syntax.AlterSetDataType, syntax.AlterDropExpression,
-		syntax.AlterAddField, syntax.AlterRenameField, syntax.AlterDropField:
-		err = b.alterTypes(s.Alter, a)
-	case syntax.AlterAddIndex, syntax.AlterDropIndex, syntax.AlterRebuildIndex, syntax.AlterRebuildConstraint,
-		syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL:
-		panic(fmt.Sprintf("bind: unexpected event alter action %s", s.Alter.Action))
+	case syntax.AlterSetDataType:
+		err = b.setDataType(s.Alter, a)
+	case syntax.AlterDropExpression:
+		err = b.dropExpression(s.Alter, a)
+	case syntax.AlterAddField:
+		err = b.addField(s.Alter, a)
+	case syntax.AlterRenameField:
+		err = b.renameFieldAction(s.Alter, a)
+	case syntax.AlterDropField:
+		err = b.dropField(s.Alter, a)
+	case syntax.AlterAddIndex, syntax.AlterDropIndex, syntax.AlterRebuildIndex:
+		return nil, refuseEvent(s.Alter, full, kind, "an INDEX")
+	case syntax.AlterRebuildConstraint:
+		return nil, refuseEvent(s.Alter, full, kind, "a unique constraint")
+	case syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL:
+		return nil, refuseEvent(s.Alter, full, kind, "a TTL")
 	}
 	if err != nil {
 		return nil, err
@@ -240,42 +270,10 @@ func (b binder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEvents) 
 	return out, nil
 }
 
-// refuseEventAction fails with INVALID_REQUEST when the action of s is one
-// that ALTER STREAM and ALTER QUEUE do not take on the object full of the
-// kind kind: an action on an index, a unique constraint, or a TTL, which
-// the events do not have, an AUTO_INCREMENT column, and an ENFORCED link.
-func refuseEventAction(s *syntax.SchemaAlteration, full string, kind catalog.ObjectKind) error {
-	what := ""
-	switch s.Action {
-	case syntax.AlterAddIndex, syntax.AlterDropIndex, syntax.AlterRebuildIndex:
-		what = "an INDEX"
-	case syntax.AlterRebuildConstraint:
-		what = "a unique constraint"
-	case syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL:
-		what = "a TTL"
-	case syntax.AlterAddColumn:
-		switch {
-		case s.ColumnDef.AutoIncrement:
-			what = "an AUTO_INCREMENT column"
-		case s.ColumnDef.TTL != nil:
-			what = "a TTL"
-		}
-	case syntax.AlterAddConstraint:
-		if s.Constraint.Kind != syntax.ConstraintCheck {
-			what = "a UNIQUE constraint"
-		}
-	case syntax.AlterAddLink:
-		if s.Link.Enforced {
-			what = "an ENFORCED link"
-		}
-	case syntax.AlterDropColumn, syntax.AlterRenameTable, syntax.AlterRenameColumn,
-		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterSetDataType,
-		syntax.AlterDropExpression, syntax.AlterAddField, syntax.AlterRenameField,
-		syntax.AlterDropField, syntax.AlterDropConstraint, syntax.AlterDropLink:
-	}
-	if what == "" {
-		return nil
-	}
+// refuseEvent fails with INVALID_REQUEST when the action of s is one that
+// ALTER STREAM and ALTER QUEUE do not take on the object full of the kind
+// kind: what names the unsupported feature.
+func refuseEvent(s *syntax.SchemaAlteration, full string, kind catalog.ObjectKind, what string) error {
 	//msgcheck:allow the message holds the words of an action, and the kind and the name of an object, which the rule allows; what is a constant
 	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("ALTER %s ... %s of the %s %s: the events of a %s have no %s", strings.ToUpper(kind.String()), s.Action, kind, full, kind, strings.TrimPrefix(strings.TrimPrefix(what, "an "), "a ")))
 }

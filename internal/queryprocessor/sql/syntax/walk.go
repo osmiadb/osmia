@@ -1,5 +1,7 @@
 package syntax
 
+import "fmt"
+
 // WalkAction tells Walk how to proceed after visiting a node.
 type WalkAction uint8
 
@@ -228,13 +230,80 @@ func (w *walker) stmt(s Statement) {
 			return
 		}
 		w.stmt(n.Statement)
-	case *DropTable, *DropType, *TruncateTable, *PurgeTenant, *UnfenceTenant,
-		*ExtendOn, *PauseTarget, *ResumeTarget, *PauseOutbox, *DropSchedule,
-		*CreateSchema, *DropSchema, *DropStream, *DropQueue, *TruncateStream,
-		*TruncateQueue, *DropConsumer, *Unparsed:
-		w.visit(n)
+	case *DropTable:
+		if n != nil {
+			w.visit(n)
+		}
+	case *DropType:
+		if n != nil {
+			w.visit(n)
+		}
+	case *TruncateTable:
+		if n != nil {
+			w.visit(n)
+		}
+	case *PurgeTenant:
+		if n != nil {
+			w.visit(n)
+		}
+	case *UnfenceTenant:
+		if n != nil {
+			w.visit(n)
+		}
+	case *ExtendOn:
+		if n != nil {
+			w.visit(n)
+		}
+	case *PauseTarget:
+		if n != nil {
+			w.visit(n)
+		}
+	case *ResumeTarget:
+		if n != nil {
+			w.visit(n)
+		}
+	case *PauseOutbox:
+		if n != nil {
+			w.visit(n)
+		}
+	case *DropSchedule:
+		if n != nil {
+			w.visit(n)
+		}
+	case *CreateSchema:
+		if n != nil {
+			w.visit(n)
+		}
+	case *DropSchema:
+		if n != nil {
+			w.visit(n)
+		}
+	case *DropStream:
+		if n != nil {
+			w.visit(n)
+		}
+	case *DropQueue:
+		if n != nil {
+			w.visit(n)
+		}
+	case *TruncateStream:
+		if n != nil {
+			w.visit(n)
+		}
+	case *TruncateQueue:
+		if n != nil {
+			w.visit(n)
+		}
+	case *DropConsumer:
+		if n != nil {
+			w.visit(n)
+		}
+	case *Unparsed:
+		if n != nil {
+			w.visit(n)
+		}
 	default:
-		w.visit(n)
+		panic(fmt.Sprintf("syntax: Walk: unexpected statement type %T", s))
 	}
 }
 
@@ -280,7 +349,12 @@ func (w *walker) order(items []*OrderItem, sw *OrderSwitch) {
 	}
 	if sw != nil && !w.stopped {
 		w.expr(sw.Param)
+		w.expr(sw.Default)
 		for _, br := range sw.Branches {
+			if w.stopped {
+				return
+			}
+			w.expr(br.Label)
 			for _, it := range br.OrderBy {
 				if w.stopped {
 					return
@@ -318,6 +392,8 @@ func (w *walker) tableRef(ref TableRef) {
 		for _, col := range n.Columns {
 			w.typ(col.Type)
 		}
+	default:
+		panic(fmt.Sprintf("syntax: Walk: unexpected table ref type %T", ref))
 	}
 }
 
@@ -520,6 +596,8 @@ func (w *walker) expr(e Expr) {
 		}
 		w.exprs(n.Keys)
 		w.exprs(n.Values)
+	default:
+		panic(fmt.Sprintf("syntax: Walk: unexpected expression type %T", e))
 	}
 }
 
@@ -527,6 +605,8 @@ func (w *walker) typ(t *Type) {
 	if t == nil || w.stopped || !w.visit(t) {
 		return
 	}
+	w.expr(t.Precision)
+	w.expr(t.Scale)
 	w.typ(t.Elem)
 	w.typ(t.Key)
 	for _, f := range t.Fields {

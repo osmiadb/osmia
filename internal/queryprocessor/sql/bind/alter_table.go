@@ -85,11 +85,11 @@ func (*AlterTable) bound() {}
 // the table, through Reads, so the transaction reads the definition that it
 // changes, and conflicts with another change of it. An action whose class the action alone decides passes the
 // rules of IN BACKGROUND in alter_class.go, and the binder of each other
-// action checks them with the class that it finds. Then the action binds by
-// its family into a copy of the definition: the columns, their names, their
-// defaults, and the drops of indexes and constraints in alter_columns.go,
-// and the types, the fields, and the indexes and
-// constraints that a statement adds or rebuilds in alter_types.go.
+// action checks them with the class that it finds. Then the action binds
+// directly into a copy of the definition: the columns, their names, their
+// defaults, and the drops of indexes, links, and constraints in
+// alter_columns.go; the types and fields in alter_types.go; and the indexes,
+// links, and constraints added or rebuilt in alter_same_tx.go.
 func (b binder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 	t, nsName, err := table(s.Name, b.catalog.Reads)
 	if err != nil {
@@ -104,16 +104,44 @@ func (b binder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 		}
 	}
 	switch s.Action {
-	case syntax.AlterAddColumn, syntax.AlterDropColumn, syntax.AlterRenameTable, syntax.AlterRenameColumn,
-		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterDropIndex, syntax.AlterDropConstraint, syntax.AlterDropLink:
-		err = b.alterColumns(act, a)
+	case syntax.AlterAddColumn:
+		err = b.addColumn(act, a)
+	case syntax.AlterDropColumn:
+		err = b.dropColumn(act, a)
+	case syntax.AlterRenameTable:
+		err = b.renameTable(act, a)
+	case syntax.AlterRenameColumn:
+		err = b.renameColumn(act, a)
+	case syntax.AlterSetDefault, syntax.AlterDropDefault:
+		err = b.alterDefault(act, a)
+	case syntax.AlterDropIndex:
+		err = dropIndex(act, a)
+	case syntax.AlterDropLink:
+		err = b.dropLink(act, a)
+	case syntax.AlterDropConstraint:
+		err = dropConstraint(act, a)
 	case syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL:
 		err = unbuiltAction(act)
-	case syntax.AlterSetDataType, syntax.AlterDropExpression,
-		syntax.AlterAddField, syntax.AlterRenameField, syntax.AlterDropField,
-		syntax.AlterAddIndex, syntax.AlterRebuildIndex,
-		syntax.AlterAddConstraint, syntax.AlterRebuildConstraint, syntax.AlterAddLink:
-		err = b.alterTypes(act, a)
+	case syntax.AlterSetDataType:
+		err = b.setDataType(act, a)
+	case syntax.AlterDropExpression:
+		err = b.dropExpression(act, a)
+	case syntax.AlterAddField:
+		err = b.addField(act, a)
+	case syntax.AlterRenameField:
+		err = b.renameFieldAction(act, a)
+	case syntax.AlterDropField:
+		err = b.dropField(act, a)
+	case syntax.AlterAddIndex:
+		err = b.addIndex(act, a)
+	case syntax.AlterRebuildIndex:
+		err = rebuildIndex(act, a)
+	case syntax.AlterAddConstraint:
+		err = b.addTableConstraint(act, a)
+	case syntax.AlterRebuildConstraint:
+		err = rebuildConstraint(act, a)
+	case syntax.AlterAddLink:
+		err = b.addTableLink(a.def, act.Link, nil, a.full, map[uint64]int{}, a)
 	}
 	if err != nil {
 		return nil, err

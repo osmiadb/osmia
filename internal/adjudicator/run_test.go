@@ -63,17 +63,18 @@ func TestAnEmptyValueIsAValue(t *testing.T) {
 	}
 	check := func(stage string, k *kvStage, key string, wantFound bool, want string) {
 		t.Helper()
-		v, found, ok := k.lookup([]byte(key))
+		val, ab, ok := k.lookup([]byte(key)).Unwrap()
+		v, found := val.Get()
 		if !ok || found != wantFound || string(v) != want {
-			t.Fatalf("%s: lookup(%q) = %q, found %v, ok %v, want %q, found %v, ok true", stage, key, v, found, ok, want, wantFound)
+			t.Fatalf("%s: lookup(%q) = %q, found %v, ok %v (abort %v), want %q, found %v, ok true", stage, key, v, found, ok, ab, want, wantFound)
 		}
 	}
 	k := &kvStage{c: &c, loads: l, diff: map[string]diffValue{}}
 	check("after the preload", k, "empty", true, "")
 	check("after the preload", k, "full", true, "v")
 	check("after the preload", k, "absent", false, "")
-	if _, _, ok := k.lookup([]byte("unread")); ok || !k.missing {
-		t.Fatal("the run has a key that it did not read")
+	if _, ab, ok := k.lookup([]byte("unread")).Unwrap(); ok || ab.IsFault() {
+		t.Fatalf("the run has a key that it did not read: ok=%v abort=%v", ok, ab)
 	}
 
 	// An entry writes a value of 0 bytes at a key that did not exist, and
@@ -101,8 +102,8 @@ func TestAnEmptyValueIsAValue(t *testing.T) {
 		t.Fatal("the cache holds the keys of 0 bytes after the large item")
 	}
 	k = &kvStage{c: &c, loads: newStreamLoads(), diff: map[string]diffValue{}}
-	if _, _, ok := k.lookup([]byte("empty")); ok {
-		t.Fatal("the run has a key that the cache let go of, and that it did not read again")
+	if _, ab, ok := k.lookup([]byte("empty")).Unwrap(); ok || ab.IsFault() {
+		t.Fatalf("the run has a key that the cache let go of, and that it did not read again: ok=%v abort=%v", ok, ab)
 	}
 	values = map[string][]byte{"absent": {}, "empty": nil}
 	l = newStreamLoads()

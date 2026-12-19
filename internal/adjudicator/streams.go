@@ -680,79 +680,73 @@ func (r *streamRun) stream(id logentry.StreamID) *runStream {
 }
 
 // shardStats gives s the counts of the stream on the shard, and streamEnd
-// its end. Each returns false when the run does not have it.
-func (r *streamRun) shardStats(s *runStream) bool {
+// its end.
+func (r *streamRun) shardStats(s *runStream) Step[struct{}] {
 	if s.shardLoaded {
-		return true
+		return Ready(struct{}{})
 	}
-	v, ok := r.kv.point(streamkey.StreamShardStatsKey(s.id))
+	val, ab, ok := r.kv.point(streamkey.StreamShardStatsKey(s.id)).Unwrap()
 	if !ok {
-		return false
+		return ab.Into[struct{}]()
 	}
 	s.shard = streamkey.StreamShardStats{NextSeq: 1}
-	if value, found := v.Get(); found {
+	if value, found := val.Get(); found {
 		st, err := streamkey.DecodeStreamShardStats(value)
 		if err != nil {
-			r.err = fmt.Errorf("stream %d: %w", s.id, err)
-			return false
+			return Fault[struct{}](fmt.Errorf("stream %d: %w", s.id, err))
 		}
 		s.shard = st
 	}
 	s.shardLoaded = true
-	return true
+	return Ready(struct{}{})
 }
 
-func (r *streamRun) streamEnd(s *runStream) bool {
+func (r *streamRun) streamEnd(s *runStream) Step[struct{}] {
 	if s.endLoaded {
-		return true
+		return Ready(struct{}{})
 	}
-	v, ok := r.kv.point(streamkey.StreamEndKey(s.id))
+	val, ab, ok := r.kv.point(streamkey.StreamEndKey(s.id)).Unwrap()
 	if !ok {
-		return false
+		return ab.Into[struct{}]()
 	}
-	end, err := decodeStreamEnd(v)
+	end, err := decodeStreamEnd(val)
 	if err != nil {
-		r.err = fmt.Errorf("stream %d: %w", s.id, err)
-		return false
+		return Fault[struct{}](fmt.Errorf("stream %d: %w", s.id, err))
 	}
 	s.end, s.firstPos, s.endLoaded = end, end, true
-	return true
+	return Ready(struct{}{})
 }
 
 // tenant returns the state of the tenant of s in the run, with its counts.
-// ok is false when the run does not have them.
-func (r *streamRun) tenant(s *runStream, tenant keyspace.Tenant) (*runTenant, bool) {
+func (r *streamRun) tenant(s *runStream, tenant keyspace.Tenant) Step[*runTenant] {
 	part, err := streamkey.EncodeStreamTenantPart(tenant)
 	if err != nil {
-		r.err = err
-		return nil, false
+		return Fault[*runTenant](err)
 	}
 	t, found := s.byPart[string(part)]
 	if !found {
 		if t, err = newRunTenant(s.id, tenant, part); err != nil {
-			r.err = err
-			return nil, false
+			return Fault[*runTenant](err)
 		}
 		s.byPart[string(part)] = t
 		s.tenants = append(s.tenants, t)
 	}
 	if t.loaded {
-		return t, true
+		return Ready(t)
 	}
-	v, ok := r.kv.point(t.statsKey)
+	val, ab, ok := r.kv.point(t.statsKey).Unwrap()
 	if !ok {
-		return nil, false
+		return ab.Into[*runTenant]()
 	}
-	if value, found := v.Get(); found {
+	if value, found := val.Get(); found {
 		st, err := streamkey.DecodeStreamTenantStats(value)
 		if err != nil {
-			r.err = fmt.Errorf("stream %d: %w", s.id, err)
-			return nil, false
+			return Fault[*runTenant](fmt.Errorf("stream %d: %w", s.id, err))
 		}
 		t.stats, t.has = st, true
 	}
 	t.loaded = true
-	return t, true
+	return Ready(t)
 }
 
 func newRunTenant(stream ids.ObjectID, tenant keyspace.Tenant, part []byte) (*runTenant, error) {
@@ -896,31 +890,26 @@ func (r *streamRun) gone(s *runStream, t *runTenant, pos uint64) {
 
 // removeVisible deletes the visible event ev of t, a tenant of s, and its
 // position in the Stream layer when deletePos is true. It moves the key of t
-// among the oldest visible events of s when ev was the oldest. It returns
-// false when the run does not have what it needs.
-func (r *streamRun) removeVisible(s *runStream, t *runTenant, ev consumerkey.ConsumerEvent, deletePos bool) bool {
-	if !r.shardStats(s) {
-		return false
+// among the oldest visible events of s when ev was the oldest.
+func (r *streamRun) removeVisible(s *runStream, t *runTenant, ev consumerkey.ConsumerEvent, deletePos bool) Step[struct{}] {
+	if _, ab, ok := r.shardStats(s).Unwrap(); !ok {
+		return ab.Into[struct{}]()
 	}
 	size := uint64(ev.Size)
 	if t.stats.VisibleCount == 0 || t.stats.VisibleBytes < size || s.shard.VisibleCount == 0 || s.shard.VisibleBytes < size {
-		r.err = fmt.Errorf("stream %d deletes a visible event of %d bytes, and its counts do not hold it", s.id, size)
-		return false
+		return Fault[struct{}](fmt.Errorf("stream %d deletes a visible event of %d bytes, and its counts do not hold it", s.id, size))
 	}
 	byVisible, err := streamkey.StreamByVisibleAtKey(s.id, t.tenant, ev.VisibleAt, ev.Seq)
 	if err != nil {
-		r.err = err
-		return false
+		return Fault[struct{}](err)
 	}
 	bySeq, err := streamkey.StreamBySeqKey(s.id, t.tenant, ev.Seq)
 	if err != nil {
-		r.err = err
-		return false
+		return Fault[struct{}](err)
 	}
 	byEmitted, err := streamkey.StreamByEmittedAtKey(s.id, t.tenant, ev.EmittedAt, ev.Seq)
 	if err != nil {
-		r.err = err
-		return false
+		return Fault[struct{}](err)
 	}
 	t.byVisible().Remove(byVisible)
 	t.bySeq().Remove(bySeq)
@@ -943,83 +932,77 @@ func (r *streamRun) removeVisible(s *runStream, t *runTenant, ev consumerkey.Con
 	if oldest {
 		t.stats.OldestVisibleAt, t.stats.OldestVisibleSeq = 0, 0
 		if t.stats.VisibleCount > 0 {
-			next, found, ok := r.kv.first(t.byVisible())
+			fnext, ab, ok := r.kv.first(t.byVisible()).Unwrap()
 			if !ok {
-				return false
+				return ab.Into[struct{}]()
 			}
+			next, found := fnext.Get()
 			if !found {
-				r.err = fmt.Errorf("stream %d has a tenant with %d visible events and no event in its index by visible_at", s.id, t.stats.VisibleCount)
-				return false
+				return Fault[struct{}](fmt.Errorf("stream %d has a tenant with %d visible events and no event in its index by visible_at", s.id, t.stats.VisibleCount))
 			}
 			_, _, at, nextSeq, err := streamkey.DecodeStreamByVisibleAtKey(next.Key)
 			if err != nil {
-				r.err = err
-				return false
+				return Fault[struct{}](err)
 			}
 			t.stats.OldestVisibleAt, t.stats.OldestVisibleSeq = at, nextSeq
 			r.putAge(s, t)
 		}
 	}
 	r.gone(s, t, ev.Pos)
-	return true
+	return Ready(struct{}{})
 }
 
 // scheduledEvent returns the scheduled event of t, a tenant of s, with the
-// event ID id, after the changes of the run. found is false when t has no
-// such event, and ok is false when the run does not have it.
-func (r *streamRun) scheduledEvent(s *runStream, t *runTenant, id [16]byte) (ev streamkey.StreamScheduled, found, ok bool) {
+// event ID id, after the changes of the run.
+func (r *streamRun) scheduledEvent(s *runStream, t *runTenant, id [16]byte) Step[opt.Val[streamkey.StreamScheduled]] {
 	key, err := streamkey.StreamSchedByIDKey(s.id, t.tenant, id)
 	if err != nil {
-		r.err = err
-		return ev, false, false
+		return Fault[opt.Val[streamkey.StreamScheduled]](err)
 	}
-	v, found, ok := r.kv.lookup(key)
-	if !ok || !found {
-		return ev, false, ok
+	val, ab, ok := r.kv.lookup(key).Unwrap()
+	if !ok {
+		return ab.Into[opt.Val[streamkey.StreamScheduled]]()
 	}
-	if ev, err = streamkey.DecodeStreamScheduled(v); err != nil {
-		r.err = fmt.Errorf("stream %d: %w", s.id, err)
-		return ev, false, false
+	v, found := val.Get()
+	if !found {
+		return Ready(opt.None[streamkey.StreamScheduled]())
 	}
-	return ev, true, true
+	ev, err := streamkey.DecodeStreamScheduled(v)
+	if err != nil {
+		return Fault[opt.Val[streamkey.StreamScheduled]](fmt.Errorf("stream %d: %w", s.id, err))
+	}
+	return Ready(opt.Some(ev))
 }
 
 // unschedule deletes the keys of the scheduled event ev of t, a tenant of s,
 // with the event ID id, and moves the key of t among the next scheduled
-// events of s when ev was the next one. It returns false when the run does
-// not have what it needs.
-func (r *streamRun) unschedule(s *runStream, t *runTenant, id [16]byte, ev streamkey.StreamScheduled) bool {
+// events of s when ev was the next one.
+func (r *streamRun) unschedule(s *runStream, t *runTenant, id [16]byte, ev streamkey.StreamScheduled) Step[struct{}] {
 	size := uint64(ev.Size)
 	if t.stats.ScheduledCount == 0 || t.stats.ScheduledBytes < size || s.shard.ScheduledCount == 0 || s.shard.ScheduledBytes < size {
-		r.err = fmt.Errorf("stream %d deletes a scheduled event of %d bytes, and its counts do not hold it", s.id, size)
-		return false
+		return Fault[struct{}](fmt.Errorf("stream %d deletes a scheduled event of %d bytes, and its counts do not hold it", s.id, size))
 	}
 	st, tenant := s.id, t.tenant
 	byID, err := streamkey.StreamSchedByIDKey(st, tenant, id)
 	if err != nil {
-		r.err = err
-		return false
+		return Fault[struct{}](err)
 	}
 	byTime, err := streamkey.StreamSchedByTimeKey(st, tenant, ev.VisibleAt, ev.Seq)
 	if err != nil {
-		r.err = err
-		return false
+		return Fault[struct{}](err)
 	}
 	bySeq, err := streamkey.StreamSchedBySeqKey(st, tenant, ev.Seq)
 	if err != nil {
-		r.err = err
-		return false
+		return Fault[struct{}](err)
 	}
 	byEmitted, err := streamkey.StreamSchedByEmittedAtKey(st, tenant, ev.EmittedAt, ev.Seq)
 	if err != nil {
-		r.err = err
-		return false
+		return Fault[struct{}](err)
 	}
 	if name, ok := ev.Name.Get(); ok {
 		byName, err := streamkey.StreamSchedByNameKey(st, tenant, name)
 		if err != nil {
-			r.err = err
-			return false
+			return Fault[struct{}](err)
 		}
 		r.delEvent(t, byName)
 	}
@@ -1041,45 +1024,40 @@ func (r *streamRun) unschedule(s *runStream, t *runTenant, id [16]byte, ev strea
 	t.stats.ScheduledCount--
 	t.stats.ScheduledBytes -= size
 	if !next || t.stats.ScheduledCount == 0 {
-		return true
+		return Ready(struct{}{})
 	}
-	kv, found, ok := r.kv.first(t.schedByTime())
+	fkv, ab, ok := r.kv.first(t.schedByTime()).Unwrap()
 	if !ok {
-		return false
+		return ab.Into[struct{}]()
 	}
+	kv, found := fkv.Get()
 	if !found {
-		r.err = fmt.Errorf("stream %d has a tenant with %d scheduled events and no event in its index by visible_at", s.id, t.stats.ScheduledCount)
-		return false
+		return Fault[struct{}](fmt.Errorf("stream %d has a tenant with %d scheduled events and no event in its index by visible_at", s.id, t.stats.ScheduledCount))
 	}
 	_, _, at, nextSeq, err := streamkey.DecodeStreamSchedByTimeKey(kv.Key)
 	if err != nil {
-		r.err = err
-		return false
+		return Fault[struct{}](err)
 	}
 	t.stats.NextScheduledAt, t.stats.NextScheduledSeq = at, nextSeq
 	r.putSched(s, t)
-	return true
+	return Ready(struct{}{})
 }
 
 // addVisible writes the keys of a visible event of t, a tenant of s, with
-// the sequence number seq and the visible_at visibleAt, and counts it. It
-// returns false when the run does not have what it needs.
-func (r *streamRun) addVisible(s *runStream, t *runTenant, seq uint64, visibleAt ids.EpochMicros, ev streamkey.StreamByVisibleAtValue) bool {
+// the sequence number seq and the visible_at visibleAt, and counts it.
+func (r *streamRun) addVisible(s *runStream, t *runTenant, seq uint64, visibleAt ids.EpochMicros, ev streamkey.StreamByVisibleAtValue) Step[struct{}] {
 	st, tenant := s.id, t.tenant
 	bySeq, err := streamkey.StreamBySeqKey(st, tenant, seq)
 	if err != nil {
-		r.err = err
-		return false
+		return Fault[struct{}](err)
 	}
 	byEmitted, err := streamkey.StreamByEmittedAtKey(st, tenant, ev.EmittedAt, seq)
 	if err != nil {
-		r.err = err
-		return false
+		return Fault[struct{}](err)
 	}
 	byVisible, err := streamkey.StreamByVisibleAtKey(st, tenant, visibleAt, seq)
 	if err != nil {
-		r.err = err
-		return false
+		return Fault[struct{}](err)
 	}
 	seqValue := streamkey.EncodeStreamBySeqValue(streamkey.StreamBySeqValue{StreamEventRef: ev.StreamEventRef, EmittedAt: ev.EmittedAt, VisibleAt: visibleAt})
 	visibleValue := streamkey.EncodeStreamByVisibleAtValue(ev)
@@ -1109,7 +1087,7 @@ func (r *streamRun) addVisible(s *runStream, t *runTenant, seq uint64, visibleAt
 // number seq, visible at visibleAt: in the indexes of the visible events of
 // a Stream, which give it to its Consumers, or straight in the events that
 // wait for a delivery by a Queue.
-func (r *streamRun) becomeVisible(s *runStream, t *runTenant, seq uint64, visibleAt ids.EpochMicros, ev streamkey.StreamByVisibleAtValue) bool {
+func (r *streamRun) becomeVisible(s *runStream, t *runTenant, seq uint64, visibleAt ids.EpochMicros, ev streamkey.StreamByVisibleAtValue) Step[struct{}] {
 	if _, ok := queueOf(r.con.set, s.id); !ok {
 		return r.addVisible(s, t, seq, visibleAt, ev)
 	}
@@ -1121,34 +1099,29 @@ func (r *streamRun) becomeVisible(s *runStream, t *runTenant, seq uint64, visibl
 
 // addScheduled writes the keys of the scheduled event ev of t, a tenant of
 // s, with the event ID id, and counts it.
-func (r *streamRun) addScheduled(s *runStream, t *runTenant, id [16]byte, ev streamkey.StreamScheduled) bool {
+func (r *streamRun) addScheduled(s *runStream, t *runTenant, id [16]byte, ev streamkey.StreamScheduled) error {
 	st, tenant := s.id, t.tenant
 	byID, err := streamkey.StreamSchedByIDKey(st, tenant, id)
 	if err != nil {
-		r.err = err
-		return false
+		return err
 	}
 	byTime, err := streamkey.StreamSchedByTimeKey(st, tenant, ev.VisibleAt, ev.Seq)
 	if err != nil {
-		r.err = err
-		return false
+		return err
 	}
 	bySeq, err := streamkey.StreamSchedBySeqKey(st, tenant, ev.Seq)
 	if err != nil {
-		r.err = err
-		return false
+		return err
 	}
 	byEmitted, err := streamkey.StreamSchedByEmittedAtKey(st, tenant, ev.EmittedAt, ev.Seq)
 	if err != nil {
-		r.err = err
-		return false
+		return err
 	}
 	idValue := streamkey.EncodeStreamEventIDValue(id)
 	if name, ok := ev.Name.Get(); ok && !defectOn(defectNameNotHeld) {
 		byName, err := streamkey.StreamSchedByNameKey(st, tenant, name)
 		if err != nil {
-			r.err = err
-			return false
+			return err
 		}
 		r.putEvent(t, byName, idValue)
 	}
@@ -1172,24 +1145,23 @@ func (r *streamRun) addScheduled(s *runStream, t *runTenant, id [16]byte, ev str
 	}
 	t.stats.ScheduledCount++
 	t.stats.ScheduledBytes += size
-	return true
+	return nil
 }
 
 // finish moves the key of each tenant whose event at its lowest position
 // the run deleted to the lowest position of its events that remain: the
 // lower of the first visible event and the first scheduled event by
 // sequence number, because the positions of the events of a tenant grow
-// with their sequence numbers. It returns false when the run does not have
-// what it needs.
-func (r *streamRun) finish() bool {
+// with their sequence numbers.
+func (r *streamRun) finish() Step[struct{}] {
 	for _, s := range r.str.streams {
 		for _, t := range s.tenants {
 			if !t.minPosDirty {
 				continue
 			}
-			pos, ok := r.lowestPos(s, t)
+			pos, ab, ok := r.lowestPos(s, t).Unwrap()
 			if !ok {
-				return false
+				return ab.Into[struct{}]()
 			}
 			if pos != t.stats.MinLivePos {
 				r.kv.del(minPosKey(s, t))
@@ -1200,90 +1172,87 @@ func (r *streamRun) finish() bool {
 			t.minPosDirty = false
 		}
 	}
-	return true
+	return Ready(struct{}{})
 }
 
 // lowestPos returns the lowest position of the events of t, a tenant of s
 // with events.
-func (r *streamRun) lowestPos(s *runStream, t *runTenant) (uint64, bool) {
+func (r *streamRun) lowestPos(s *runStream, t *runTenant) Step[uint64] {
 	pos := uint64(math.MaxUint64)
 	if _, queue := queueOf(r.con.set, s.id); queue && t.stats.VisibleCount > 0 {
-		low, ok := r.lowestQueued(s, t)
+		low, ab, ok := r.lowestQueued(s, t).Unwrap()
 		if !ok {
-			return 0, false
+			return ab.Into[uint64]()
 		}
 		pos = low
 	} else if t.stats.VisibleCount > 0 {
-		kv, found, ok := r.kv.first(t.bySeq())
+		fkv, ab, ok := r.kv.first(t.bySeq()).Unwrap()
 		if !ok {
-			return 0, false
+			return ab.Into[uint64]()
 		}
+		kv, found := fkv.Get()
 		if !found {
-			r.err = fmt.Errorf("stream %d has a tenant with %d visible events and no event by sequence number", s.id, t.stats.VisibleCount)
-			return 0, false
+			return Fault[uint64](fmt.Errorf("stream %d has a tenant with %d visible events and no event by sequence number", s.id, t.stats.VisibleCount))
 		}
 		v, err := streamkey.DecodeStreamBySeqValue(kv.Value)
 		if err != nil {
-			r.err = fmt.Errorf("stream %d: %w", s.id, err)
-			return 0, false
+			return Fault[uint64](fmt.Errorf("stream %d: %w", s.id, err))
 		}
 		pos = v.Pos
 	}
 	if t.stats.ScheduledCount > 0 {
-		kv, found, ok := r.kv.first(t.schedBySeq())
+		fkv, ab, ok := r.kv.first(t.schedBySeq()).Unwrap()
 		if !ok {
-			return 0, false
+			return ab.Into[uint64]()
 		}
+		kv, found := fkv.Get()
 		if !found {
-			r.err = fmt.Errorf("stream %d has a tenant with %d scheduled events and no event by sequence number", s.id, t.stats.ScheduledCount)
-			return 0, false
+			return Fault[uint64](fmt.Errorf("stream %d has a tenant with %d scheduled events and no event by sequence number", s.id, t.stats.ScheduledCount))
 		}
 		id, err := streamkey.DecodeStreamEventIDValue(kv.Value)
 		if err != nil {
-			r.err = fmt.Errorf("stream %d: %w", s.id, err)
-			return 0, false
+			return Fault[uint64](fmt.Errorf("stream %d: %w", s.id, err))
 		}
-		ev, found, ok := r.scheduledEvent(s, t, id)
+		sev, ab, ok := r.scheduledEvent(s, t, id).Unwrap()
 		if !ok {
-			return 0, false
+			return ab.Into[uint64]()
 		}
+		ev, found := sev.Get()
 		if !found {
-			r.err = fmt.Errorf("stream %d has a scheduled event by sequence number with no key by event ID", s.id)
-			return 0, false
+			return Fault[uint64](fmt.Errorf("stream %d has a scheduled event by sequence number with no key by event ID", s.id))
 		}
 		pos = min(pos, ev.Pos)
 	}
-	return pos, true
+	return Ready(pos)
 }
 
 // lowestQueued returns the lowest position of the events of t, a tenant of
 // the Queue s, that the Queue holds: the first of its events that are not
 // settled by sequence number.
-func (r *streamRun) lowestQueued(s *runStream, t *runTenant) (uint64, bool) {
-	c, ok := r.consumerOf(s.id, s.id)
+func (r *streamRun) lowestQueued(s *runStream, t *runTenant) Step[uint64] {
+	c, step := r.consumerOf(s.id, s.id)
+	found, ab, ok := step.Unwrap()
 	if !ok {
-		return 0, false
-	}
-	if c == nil {
-		r.err = fmt.Errorf("queue %d has no definition of a queue in the catalog of the request", s.id)
-		return 0, false
-	}
-	ct, ok := r.ctenant(c, t.tenant)
-	if !ok {
-		return 0, false
-	}
-	kv, found, ok := r.kv.first(ct.unsettled(consumerkey.BandInStream))
-	if !ok {
-		return 0, false
+		return ab.Into[uint64]()
 	}
 	if !found {
-		r.err = fmt.Errorf("queue %d has a tenant with %d events and no event that is not settled", s.id, t.stats.VisibleCount)
-		return 0, false
+		return Fault[uint64](fmt.Errorf("queue %d has no definition of a queue in the catalog of the request", s.id))
+	}
+	ct, ab, ok := r.ctenant(c, t.tenant).Unwrap()
+	if !ok {
+		return ab.Into[uint64]()
+	}
+	fkv, ab, ok := r.kv.first(ct.unsettled(consumerkey.BandInStream)).Unwrap()
+	if !ok {
+		return ab.Into[uint64]()
+	}
+	kv, found := fkv.Get()
+	if !found {
+		return Fault[uint64](fmt.Errorf("queue %d has a tenant with %d events and no event that is not settled", s.id, t.stats.VisibleCount))
 	}
 	u, err := consumerkey.DecodeConsumerUnsettled(kv.Value)
 	if err != nil {
-		r.err = fmt.Errorf("queue %d: %w", s.id, err)
-		return 0, false
+		return Fault[uint64](fmt.Errorf("queue %d: %w", s.id, err))
 	}
-	return u.Pos, true
+	return Ready(u.Pos)
 }

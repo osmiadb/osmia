@@ -56,31 +56,32 @@ func (c *runConsumer) unparkInPlan(part string) {
 // in the band b waits for a redelivery or is deferred, and is due. A
 // redelivery counts in the deliveries of the event, and the delivery after
 // a DEFER does not.
-func (r *streamRun) redeliver(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, f consumerkey.ConsumerInflight) bool {
+func (r *streamRun) redeliver(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, f consumerkey.ConsumerInflight) Step[struct{}] {
 	old := f
 	if f.State == consumerkey.StateRetryWaiting {
 		f.DeliverCount++
 	}
 	f.State, f.DueAt, f.AckWaitMicros, f.DeliveredAt = consumerkey.StateDelivering, r.now.Add(c.def.AckWaitMicros), c.def.AckWaitMicros, r.now
 	f.Token, f.ReceiptSeekEpoch = randomUint64(), t.stats.SeekEpoch
-	if !r.putActive(c, t, b, id, f, &old) {
-		return false
+	if _, ab, ok := r.putActive(c, t, b, id, f, &old).Unwrap(); !ok {
+		return ab.Into[struct{}]()
 	}
-	return r.delivered(c, t, id, f)
+	if err := r.delivered(c, t, id, f); err != nil {
+		return Fault[struct{}](err)
+	}
+	return Ready(struct{}{})
 }
 
 // deliverPending delivers the event of t, a tenant of c, that waits for a
 // delivery in the band b with the key and the value of kv.
-func (r *streamRun) deliverPending(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, kv commitrequest.KeyValue) bool {
+func (r *streamRun) deliverPending(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, kv commitrequest.KeyValue) Step[struct{}] {
 	_, _, _, pos, id, err := consumerkey.DecodeConsumerPendingKey(kv.Key)
 	if err != nil {
-		r.err = err
-		return false
+		return Fault[struct{}](err)
 	}
 	p, err := consumerkey.DecodeConsumerPending(kv.Value)
 	if err != nil {
-		r.err = fmt.Errorf("consumer %d: %w", c.id, err)
-		return false
+		return Fault[struct{}](fmt.Errorf("consumer %d: %w", c.id, err))
 	}
 	f := consumerkey.ConsumerInflight{
 		Event: p.Event, State: consumerkey.StateDelivering, DueAt: r.now.Add(c.def.AckWaitMicros), Place: pos,
@@ -88,28 +89,33 @@ func (r *streamRun) deliverPending(c *runConsumer, t *runCTenant, b consumerkey.
 		DeliverCount: p.DeliverCount + 1, DeferCount: p.DeferCount, RedriveCount: p.RedriveCount, FromRedrive: p.FromRedrive, LastError: p.LastError,
 	}
 	if orderingKey, ok := f.Event.OrderingKey.Get(); ok {
-		lock := r.lockOf(c, t, b, orderingKey)
-		if lock == nil {
-			return false
+		lock, err := r.lockOf(c, t, b, orderingKey)
+		if err != nil {
+			return Fault[struct{}](err)
 		}
 		r.cput(lock, streamkey.EncodeStreamEventIDValue(id))
 		t.stats.Band(b).BlockedKeyCount++
 	}
-	if !r.putActive(c, t, b, id, f, nil) || !r.removePending(c, t, b, kv.Key, pos.QueuedAt, p.Event, true) {
-		return false
+	if _, ab, ok := r.putActive(c, t, b, id, f, nil).Unwrap(); !ok {
+		return ab.Into[struct{}]()
 	}
-	return r.delivered(c, t, id, f)
+	if _, ab, ok := r.removePending(c, t, b, kv.Key, pos.QueuedAt, p.Event, true).Unwrap(); !ok {
+		return ab.Into[struct{}]()
+	}
+	if err := r.delivered(c, t, id, f); err != nil {
+		return Fault[struct{}](err)
+	}
+	return Ready(struct{}{})
 }
 
 // delivered records the delivery of the event id of t, a tenant of c, with
 // the record f, for the answer.
-func (r *streamRun) delivered(c *runConsumer, t *runCTenant, id [16]byte, f consumerkey.ConsumerInflight) bool {
+func (r *streamRun) delivered(c *runConsumer, t *runCTenant, id [16]byte, f consumerkey.ConsumerInflight) error {
 	receipt, err := streamkey.EncodeReceipt(streamkey.Receipt{
 		Kind: streamkey.ReceiptDelivery, ObjectID: c.id, EventID: id, SeekEpoch: f.ReceiptSeekEpoch, Token: f.Token, Tenant: t.tenant,
 	})
 	if err != nil {
-		r.err = err
-		return false
+		return err
 	}
 	ev := f.Event
 	r.con.deliveries = append(r.con.deliveries, commitrequest.Delivery{
@@ -118,7 +124,7 @@ func (r *streamRun) delivered(c *runConsumer, t *runCTenant, id [16]byte, f cons
 		DeliverCount: f.DeliverCount, DeferCount: f.DeferCount, RedriveCount: f.RedriveCount, AckWaitMicros: f.AckWaitMicros, Receipt: receipt,
 	})
 	c.counts.Delivered++
-	return true
+	return nil
 }
 
 // scanResult is what the scan of a tenant for the oldest event that a
@@ -168,26 +174,28 @@ func (s *bandScan) unread() bool {
 
 // scanHead returns the first key of s that the scan did not pass, which it
 // reads from the range of the band of t when it passed every key that it
-// read. has is false at the end of the range, or after the gate of s.
-func (r *streamRun) scanHead(t *runCTenant, s *bandScan) (kv commitrequest.KeyValue, has, ok bool) {
+// read. The returned Step[bool] is false at the end of the range, or after
+// the gate of s.
+func (r *streamRun) scanHead(t *runCTenant, s *bandScan) (commitrequest.KeyValue, Step[bool]) {
+	var kv commitrequest.KeyValue
 	for s.unread() {
 		pos := s.next
 		if !s.loaded {
 			pos = s.from
 		}
-		entries, next, ok := r.fromWindow(t, pendingWindow+int(s.band), pos)
-		if !ok {
-			return kv, false, false
+		entries, next, step := r.fromWindow(t, pendingWindow+int(s.band), pos)
+		if _, ab, ok := step.Unwrap(); !ok {
+			return kv, ab.Into[bool]()
 		}
 		s.entries, s.next, s.loaded = entries, next, true
 	}
 	if len(s.entries) == 0 {
-		return kv, false, true
+		return kv, Ready(false)
 	}
 	if e := s.entries[0]; s.gate == nil || bytes.Compare(e.Key, s.gate) <= 0 {
-		return e, true, true
+		return e, Ready(true)
 	}
-	return kv, false, true
+	return kv, Ready(false)
 }
 
 // atBand returns key, a key of the events of t that wait for a delivery in
@@ -216,11 +224,10 @@ func (t *runCTenant) atBand(b consumerkey.ConsumerBand, key []byte) []byte {
 // place is before it has an ordering key that an event in process holds. A
 // scan that reached the keys of the decision pauses once it read one key,
 // so that each decision moves the cursor.
-func (r *streamRun) unlockedHead(c *runConsumer, t *runCTenant, start []byte, bound *consumerkey.ConsumerQueuePos) (b consumerkey.ConsumerBand, kv commitrequest.KeyValue, nextSkip []byte, res scanResult, ok bool) {
+func (r *streamRun) unlockedHead(c *runConsumer, t *runCTenant, start []byte, bound *consumerkey.ConsumerQueuePos) (b consumerkey.ConsumerBand, kv commitrequest.KeyValue, nextSkip []byte, step Step[scanResult]) {
 	gate, err := seekGate(c, t)
 	if err != nil {
-		r.err = err
-		return 0, kv, nil, 0, false
+		return 0, kv, nil, Fault[scanResult](err)
 	}
 	var scans []*bandScan
 	for _, b := range bands {
@@ -244,11 +251,12 @@ func (r *streamRun) unlockedHead(c *runConsumer, t *runCTenant, start []byte, bo
 		var head commitrequest.KeyValue
 		for _, s := range scans {
 			if found != nil && s.unread() {
-				return foundBand, *found, t.atBand(consumerkey.BandInStream, found.Key), scanFound, true
+				return foundBand, *found, t.atBand(consumerkey.BandInStream, found.Key), Ready(scanFound)
 			}
-			e, has, ok := r.scanHead(t, s)
+			e, st := r.scanHead(t, s)
+			has, ab, ok := st.Unwrap()
 			if !ok {
-				return 0, kv, nil, 0, false
+				return 0, kv, nil, ab.Into[scanResult]()
 			}
 			if has && (cur == nil || bytes.Compare(e.Key[n:], head.Key[n:]) < 0) {
 				cur, head = s, e
@@ -259,30 +267,28 @@ func (r *streamRun) unlockedHead(c *runConsumer, t *runCTenant, start []byte, bo
 		}
 		_, _, _, place, _, err := consumerkey.DecodeConsumerPendingKey(head.Key)
 		if err != nil {
-			r.err = fmt.Errorf("consumer %d: %w", c.id, err)
-			return 0, kv, nil, 0, false
+			return 0, kv, nil, Fault[scanResult](fmt.Errorf("consumer %d: %w", c.id, err))
 		}
 		if bound != nil && place.Compare(*bound) > 0 {
 			break
 		}
 		if read && r.con.scanned >= r.c.cons.maxScan {
 			r.sched.More = true
-			return 0, kv, skip, scanPaused, true
+			return 0, kv, skip, Ready(scanPaused)
 		}
 		r.con.scanned++
 		read = true
 		cur.entries = cur.entries[1:]
 		p, err := consumerkey.DecodeConsumerPending(head.Value)
 		if err != nil {
-			r.err = fmt.Errorf("consumer %d: %w", c.id, err)
-			return 0, kv, nil, 0, false
+			return 0, kv, nil, Fault[scanResult](fmt.Errorf("consumer %d: %w", c.id, err))
 		}
 		orderingKey, hasKey := p.Event.OrderingKey.Get()
 		free := !hasKey || defectOn(defectIgnoresOrderingKey)
 		if !free {
-			held, ok := r.locked(c, t, orderingKey)
+			held, ab, ok := r.locked(c, t, orderingKey).Unwrap()
 			if !ok {
-				return 0, kv, nil, 0, false
+				return 0, kv, nil, ab.Into[scanResult]()
 			}
 			free = !held
 		}
@@ -290,15 +296,15 @@ func (r *streamRun) unlockedHead(c *runConsumer, t *runCTenant, start []byte, bo
 		case free && newest:
 			found, foundBand = &head, cur.band
 		case free:
-			return cur.band, head, t.atBand(consumerkey.BandInStream, head.Key), scanFound, true
+			return cur.band, head, t.atBand(consumerkey.BandInStream, head.Key), Ready(scanFound)
 		default:
 			skip = append(t.atBand(consumerkey.BandInStream, head.Key), 0)
 		}
 	}
 	if found != nil {
-		return foundBand, *found, t.atBand(consumerkey.BandInStream, found.Key), scanFound, true
+		return foundBand, *found, t.atBand(consumerkey.BandInStream, found.Key), Ready(scanFound)
 	}
-	return 0, kv, skip, scanNone, true
+	return 0, kv, skip, Ready(scanNone)
 }
 
 // seekGate returns, as a key of the band in the Stream, the last place of
@@ -321,21 +327,21 @@ func seekGate(c *runConsumer, t *runCTenant) ([]byte, error) {
 // fromWindow returns the keys of the range of the kind k of t from the key
 // pos, or from the first for nil, as the run changed them, and the key from
 // which the keys go on after them, or nil when they end there.
-func (r *streamRun) fromWindow(t *runCTenant, k int, pos []byte) (entries []commitrequest.KeyValue, next []byte, ok bool) {
+func (r *streamRun) fromWindow(t *runCTenant, k int, pos []byte) (entries []commitrequest.KeyValue, next []byte, step Step[struct{}]) {
 	base := t.window(k)
-	if !r.kv.load(base) {
-		return nil, nil, false
+	if _, ab, ok := r.kv.load(base).Unwrap(); !ok {
+		return nil, nil, ab.Into[struct{}]()
 	}
 	if from, next, holds := base.From(pos, len(base.Base())+len(base.Inserted())); holds {
-		return from, next, true
+		return from, next, Ready(struct{}{})
 	}
 	if w := t.scans[k]; w == nil || bytes.Compare(pos, w.Span().Start) < 0 {
 		t.scans[k] = kvcache.NewWindow(keyspace.Span{Start: pos, End: base.Span().End})
 		r.kv.loads.wantLoose(t.scans[k].Span(), walkWindow)
 	}
 	w := t.scans[k]
-	if !r.kv.load(w) {
-		return nil, nil, false
+	if _, ab, ok := r.kv.load(w).Unwrap(); !ok {
+		return nil, nil, ab.Into[struct{}]()
 	}
 	from, next, holds := w.From(pos, walkWindow)
 	if !holds {
@@ -357,7 +363,7 @@ func (r *streamRun) fromWindow(t *runCTenant, k int, pos []byte) (entries []comm
 			}
 		}
 	}
-	return entries, next, true
+	return entries, next, Ready(struct{}{})
 }
 
 // dueRef is an event in process that waits for its next delivery and is
@@ -374,10 +380,12 @@ type dueRef struct {
 // events of t that are due, which max_inflight_per_tenant or max_inflight
 // bounds, and counts them in the keys of the decision: a decision that
 // reaches its keys there visits no other tenant.
-func (r *streamRun) dueWaiting(c *runConsumer, t *runCTenant) (ref dueRef, found, ok bool) {
+func (r *streamRun) dueWaiting(c *runConsumer, t *runCTenant) (dueRef, Step[bool]) {
+	var ref dueRef
 	if t.stats.Waiting() == 0 || t.stats.WaitDueAt > r.now {
-		return ref, false, true
+		return ref, Ready(false)
 	}
+	found := false
 	for _, b := range bands {
 		for _, state := range waitingStates {
 			if t.stats.Band(b).Of(state) == 0 {
@@ -386,15 +394,14 @@ func (r *streamRun) dueWaiting(c *runConsumer, t *runCTenant) (ref dueRef, found
 			k := stateKind(b, state)
 			var pos []byte
 			for done := false; !done; {
-				entries, next, ok := r.fromWindow(t, k, pos)
-				if !ok {
-					return ref, false, false
+				entries, next, step := r.fromWindow(t, k, pos)
+				if _, ab, ok := step.Unwrap(); !ok {
+					return ref, ab.Into[bool]()
 				}
 				for _, e := range entries {
 					_, _, _, _, due, _, err := consumerkey.DecodeConsumerStateDueKey(e.Key)
 					if err != nil {
-						r.err = err
-						return ref, false, false
+						return ref, Fault[bool](err)
 					}
 					if due > r.now {
 						done = true
@@ -403,8 +410,7 @@ func (r *streamRun) dueWaiting(c *runConsumer, t *runCTenant) (ref dueRef, found
 					r.con.scanned++
 					u, err := consumerkey.DecodeConsumerUnsettled(e.Value)
 					if err != nil {
-						r.err = fmt.Errorf("consumer %d: %w", c.id, err)
-						return ref, false, false
+						return ref, Fault[bool](fmt.Errorf("consumer %d: %w", c.id, err))
 					}
 					if !found || u.Place.Compare(ref.place) < 0 {
 						ref, found = dueRef{band: b, id: u.EventID, place: u.Place}, true
@@ -417,7 +423,7 @@ func (r *streamRun) dueWaiting(c *runConsumer, t *runCTenant) (ref dueRef, found
 			}
 		}
 	}
-	return ref, found, true
+	return ref, Ready(found)
 }
 
 // pickResult is what a visit of a tenant in a decision of the deliveries did.
@@ -443,21 +449,22 @@ const (
 // startSkip and nextSkip are the cursors of the scan of those events
 // (unlockedHead). The caller checked that c has room for one more delivery
 // on the shard.
-func (r *streamRun) pick(c *runConsumer, tenant keyspace.Tenant, startSkip []byte) (res pickResult, nextSkip []byte, ok bool) {
+func (r *streamRun) pick(c *runConsumer, tenant keyspace.Tenant, startSkip []byte) (nextSkip []byte, step Step[pickResult]) {
 	if r.fenced(tenant) {
-		return blocked, startSkip, true
+		return startSkip, Ready(blocked)
 	}
-	t, ok := r.ctenant(c, tenant)
+	t, ab, ok := r.ctenant(c, tenant).Unwrap()
 	if !ok {
-		return 0, nil, false
+		return nil, ab.Into[pickResult]()
 	}
 	if !t.has {
-		return idle, nil, true
+		return nil, Ready(idle)
 	}
 	room := t.stats.InProcess() < c.def.inflightCap(t.tenant) || defectOn(defectIgnoresMaxInflight)
-	due, hasDue, ok := r.dueWaiting(c, t)
+	due, dst := r.dueWaiting(c, t)
+	hasDue, ab, ok := dst.Unwrap()
 	if !ok {
-		return 0, nil, false
+		return nil, ab.Into[pickResult]()
 	}
 	if hasDue && !room && defectOn(defectCapBlocksRedelivery) {
 		hasDue = false
@@ -468,127 +475,127 @@ func (r *streamRun) pick(c *runConsumer, tenant keyspace.Tenant, startSkip []byt
 		if hasDue {
 			bound = &due.place
 		}
-		b, head, skip, sres, ok := r.unlockedHead(c, t, startSkip, bound)
+		b, head, skip, sst := r.unlockedHead(c, t, startSkip, bound)
+		sres, ab, ok := sst.Unwrap()
 		if !ok {
-			return 0, nil, false
+			return nil, ab.Into[pickResult]()
 		}
 		nextSkip = skip
 		switch sres {
 		case scanPaused:
-			return paused, skip, true
+			return skip, Ready(paused)
 		case scanFound:
-			if !r.deliverPending(c, t, b, head) {
-				return 0, nil, false
+			if _, ab, ok := r.deliverPending(c, t, b, head).Unwrap(); !ok {
+				return nil, ab.Into[pickResult]()
 			}
 			nextSkip = append(skip, 0)
 			if t.stats.PendingCount() == 0 {
 				nextSkip = nil
 			}
-			return picked, nextSkip, true
+			return nextSkip, Ready(picked)
 		case scanNone:
 		}
 	}
 	switch {
 	case hasDue:
-		f, found, ok := r.activeIn(c, t, due.band, due.id)
+		fv, ab, ok := r.activeIn(c, t, due.band, due.id).Unwrap()
 		if !ok {
-			return 0, nil, false
+			return nil, ab.Into[pickResult]()
 		}
+		f, found := fv.Get()
 		if !found || !waiting(f) {
-			r.err = fmt.Errorf("consumer %d has a due waiting event with no waiting record", c.id)
-			return 0, nil, false
+			return nil, Fault[pickResult](fmt.Errorf("consumer %d has a due waiting event with no waiting record", c.id))
 		}
-		if !r.redeliver(c, t, due.band, due.id, f) {
-			return 0, nil, false
+		if _, ab, ok := r.redeliver(c, t, due.band, due.id, f).Unwrap(); !ok {
+			return nil, ab.Into[pickResult]()
 		}
-		return picked, nextSkip, true
+		return nextSkip, Ready(picked)
 	case t.stats.PendingCount() > 0:
-		return blocked, nextSkip, true
+		return nextSkip, Ready(blocked)
 	}
-	return idle, nil, true
+	return nil, Ready(idle)
 }
 
 // dueTenants returns the tenant parts of c whose waiting events are due at
 // the leader time, from the keys of the earliest waiting events, in the
 // order of those keys, at most limit of them. more is true when more such
 // tenants can be after them.
-func (r *streamRun) dueTenants(c *runConsumer, limit int) (parts []string, more, ok bool) {
+func (r *streamRun) dueTenants(c *runConsumer, limit int) (parts []string, more bool, step Step[struct{}]) {
 	r.kv.loads.wantLoose(c.waitDue.Span(), limit+1)
-	if !r.kv.load(c.waitDue) {
-		return nil, false, false
+	if _, ab, ok := r.kv.load(c.waitDue).Unwrap(); !ok {
+		return nil, false, ab.Into[struct{}]()
 	}
 	entries := c.waitDue.Peek(limit + 1)
 	for i, e := range entries {
 		_, at, tenant, err := consumerkey.DecodeConsumerWaitDueKey(e.Key)
 		if err != nil {
-			r.err = err
-			return nil, false, false
+			return nil, false, Fault[struct{}](err)
 		}
 		if at > r.now {
-			return parts, false, true
+			return parts, false, Ready(struct{}{})
 		}
 		if i == limit {
-			return parts, true, true
+			return parts, true, Ready(struct{}{})
 		}
 		part, err := streamkey.EncodeStreamTenantPart(tenant)
 		if err != nil {
-			r.err = err
-			return nil, false, false
+			return nil, false, Fault[struct{}](err)
 		}
 		parts = append(parts, string(part))
 	}
-	return parts, !c.waitDue.Complete() && len(entries) > 0, true
+	return parts, !c.waitDue.Complete() && len(entries) > 0, Ready(struct{}{})
 }
 
 // deliver makes the deliveries of op. For a paused Consumer, it only
 // expires the deliveries whose ack_wait passed, and makes no delivery.
-func (r *streamRun) deliver(op commitrequest.ConsumerDeliver) {
-	c, ok := r.consumerOf(op.Consumer, op.Stream)
-	if !ok || c == nil || c.sched.dropping || !c.metaHas || !c.meta.BackfillDone {
-		return
+func (r *streamRun) deliver(op commitrequest.ConsumerDeliver) Step[struct{}] {
+	c, step := r.consumerOf(op.Consumer, op.Stream)
+	found, ab, ok := step.Unwrap()
+	if !ok {
+		return ab.Into[struct{}]()
+	}
+	if !found || c.sched.dropping || !c.metaHas || !c.meta.BackfillDone {
+		return Ready(struct{}{})
 	}
 	s := c.sched
 	if !s.loaded {
-		r.walkConsumer(c)
-		return
+		return r.walkConsumer(c)
 	}
 	r.c.cons.classify(s, r.now)
 	if len(s.expired) > 0 {
 		if expiryHeld() {
-			return
+			return Ready(struct{}{})
 		}
 		r.sched.More = true
-		r.expireDeliveries(c, maxConsumerChanges)
-		return
+		return r.expireDeliveries(c, maxConsumerChanges)
 	}
 	if c.def.Paused && !defectOn(defectDeliversWhilePaused) {
-		return
+		return Ready(struct{}{})
 	}
 	if c.meta.ShardDeliveringCount >= r.c.cons.maxShardInflight {
-		return
+		return Ready(struct{}{})
 	}
 	limit := min(max(op.Max, 1), commitrequest.MaxDeliveredEvents)
 	switch {
 	case op.Tenant.HasTenant():
-		r.deliverTenant(c, op.Tenant, limit)
+		return r.deliverTenant(c, op.Tenant, limit)
 	case s.overflow:
-		r.deliverWalking(c, limit)
+		return r.deliverWalking(c, limit)
 	default:
-		r.deliverRing(c, limit)
+		return r.deliverRing(c, limit)
 	}
 }
 
 // deliverTenant makes the deliveries of c to tenant alone, at most limit:
 // the turn of the other tenants does not move.
-func (r *streamRun) deliverTenant(c *runConsumer, tenant keyspace.Tenant, limit int) {
+func (r *streamRun) deliverTenant(c *runConsumer, tenant keyspace.Tenant, limit int) Step[struct{}] {
 	part, err := streamkey.EncodeStreamTenantPart(tenant)
 	if err != nil {
-		r.err = err
-		return
+		return Fault[struct{}](err)
 	}
 	p := string(part)
-	if !r.prefetchTenantAt(c, p, tenant, c.skipOf(p)) {
-		return
+	if _, ab, ok := r.prefetchTenantAt(c, p, tenant, c.skipOf(p)).Unwrap(); !ok {
+		return ab.Into[struct{}]()
 	}
 	plan := &ringPlan{}
 	for len(r.con.deliveries) < limit && c.meta.ShardDeliveringCount < r.c.cons.maxShardInflight {
@@ -596,9 +603,10 @@ func (r *streamRun) deliverTenant(c *runConsumer, tenant keyspace.Tenant, limit 
 			r.sched.More = true
 			break
 		}
-		res, nextSkip, ok := r.pick(c, tenant, c.skipOf(p))
+		nextSkip, step := r.pick(c, tenant, c.skipOf(p))
+		res, ab, ok := step.Unwrap()
 		if !ok {
-			return
+			return ab.Into[struct{}]()
 		}
 		c.skips[p] = nextSkip
 		if res == paused {
@@ -613,6 +621,7 @@ func (r *streamRun) deliverTenant(c *runConsumer, tenant keyspace.Tenant, limit 
 		r.sched.More = true
 	}
 	c.plan = plan
+	return Ready(struct{}{})
 }
 
 // visit is a tenant that a decision of the deliveries visits: a member of
@@ -632,17 +641,16 @@ type visit struct {
 // times, not of the turn: when one read of them does not hold them all, the
 // decision walks the tenants in KV instead (deliverWalking), so that each
 // tenant comes in turn.
-func (r *streamRun) deliverRing(c *runConsumer, limit int) {
+func (r *streamRun) deliverRing(c *runConsumer, limit int) Step[struct{}] {
 	s := c.sched
 	shardCap := r.c.cons.maxShardInflight
 	visitCap := r.c.cons.maxVisits
-	dueParts, dueMore, ok := r.dueTenants(c, walkWindow)
-	if !ok {
-		return
+	dueParts, dueMore, step := r.dueTenants(c, walkWindow)
+	if _, ab, ok := step.Unwrap(); !ok {
+		return ab.Into[struct{}]()
 	}
 	if dueMore {
-		r.deliverWalking(c, limit)
-		return
+		return r.deliverWalking(c, limit)
 	}
 	turn := ringTurn(c.id, s.cursor)
 	members := s.ring.CollectFrom(turn, limit+visitCap)
@@ -674,10 +682,10 @@ func (r *streamRun) deliverRing(c *runConsumer, limit int) {
 	})
 	whole := len(members) == s.ring.Len()
 	if len(q) == 0 {
-		return
+		return Ready(struct{}{})
 	}
-	if !r.prefetchVisits(c, q[:min(len(q), limit)]) {
-		return
+	if _, ab, ok := r.prefetchVisits(c, q[:min(len(q), limit)]).Unwrap(); !ok {
+		return ab.Into[struct{}]()
 	}
 	plan := &ringPlan{}
 	nextCursor := s.cursor
@@ -695,12 +703,12 @@ func (r *streamRun) deliverRing(c *runConsumer, limit int) {
 		}
 		tenant, err := streamkey.DecodeStreamTenantPart([]byte(v.part))
 		if err != nil {
-			r.err = err
-			return
+			return Fault[struct{}](err)
 		}
-		res, nextSkip, ok := r.pick(c, tenant, c.skipOf(v.part))
+		nextSkip, step := r.pick(c, tenant, c.skipOf(v.part))
+		res, ab, ok := step.Unwrap()
 		if !ok {
-			return
+			return ab.Into[struct{}]()
 		}
 		c.skips[v.part] = nextSkip
 		if res == paused {
@@ -725,6 +733,7 @@ func (r *streamRun) deliverRing(c *runConsumer, limit int) {
 	}
 	plan.cursor, plan.hasCursor = nextCursor, hasCursor
 	c.plan = plan
+	return Ready(struct{}{})
 }
 
 // deliverWalking makes the deliveries of c, at most limit, when its scheduler
@@ -736,7 +745,7 @@ func (r *streamRun) deliverRing(c *runConsumer, limit int) {
 // More=false once an unbroken sweep with no state change and no newly due
 // timer covers the whole key range of c, unless a waiting event of a tenant
 // is due.
-func (r *streamRun) deliverWalking(c *runConsumer, limit int) {
+func (r *streamRun) deliverWalking(c *runConsumer, limit int) Step[struct{}] {
 	s := c.sched
 	group := consumerkey.ConsumerStateGroupSpan(c.id)
 	from := s.cursor
@@ -755,12 +764,13 @@ func (r *streamRun) deliverWalking(c *runConsumer, limit int) {
 	shardCap := r.c.cons.maxShardInflight
 	pos, wrapped, busy, round := from, false, false, false
 	if isMid {
-		if !r.prefetchTenantAt(c, midPart, midTenant, pos) {
-			return
+		if _, ab, ok := r.prefetchTenantAt(c, midPart, midTenant, pos).Unwrap(); !ok {
+			return ab.Into[struct{}]()
 		}
-		res, nextSkip, ok := r.pick(c, midTenant, pos)
+		nextSkip, step := r.pick(c, midTenant, pos)
+		res, ab, ok := step.Unwrap()
 		if !ok {
-			return
+			return ab.Into[struct{}]()
 		}
 		c.skips[midPart] = nextSkip
 		if res == paused {
@@ -803,17 +813,16 @@ func (r *streamRun) deliverWalking(c *runConsumer, limit int) {
 		}
 		w := kvcache.NewWindow(keyspace.Span{Start: pos, End: end})
 		r.kv.loads.wantLoose(w.Span(), walkWindow)
-		if !r.kv.load(w) {
-			return
+		if _, ab, ok := r.kv.load(w).Unwrap(); !ok {
+			return ab.Into[struct{}]()
 		}
 		entries, moreEntries := r.walkEntries(w)
 		next, tenants, err := walkStep(c.id, entries, pos, moreEntries)
 		if err != nil {
-			r.err = err
-			return
+			return Fault[struct{}](err)
 		}
-		if !r.prefetchTenants(c, tenants) {
-			return
+		if _, ab, ok := r.prefetchTenants(c, tenants).Unwrap(); !ok {
+			return ab.Into[struct{}]()
 		}
 		for _, wt := range tenants {
 			if c.meta.ShardDeliveringCount >= shardCap || len(r.con.deliveries) == limit || r.con.scanned >= r.c.cons.maxScan {
@@ -821,9 +830,10 @@ func (r *streamRun) deliverWalking(c *runConsumer, limit int) {
 				r.sched.More = len(r.con.deliveries) == limit || r.con.scanned >= r.c.cons.maxScan
 				break
 			}
-			res, nextSkip, ok := r.pick(c, wt.tenant, c.skipOf(wt.part))
+			nextSkip, step := r.pick(c, wt.tenant, c.skipOf(wt.part))
+			res, ab, ok := step.Unwrap()
 			if !ok {
-				return
+				return ab.Into[struct{}]()
 			}
 			r.con.scanned++
 			c.skips[wt.part] = nextSkip
@@ -858,9 +868,9 @@ func (r *streamRun) deliverWalking(c *runConsumer, limit int) {
 		}
 	}
 	plan := &ringPlan{cursor: pos, hasCursor: true}
-	dueParts, _, ok := r.dueTenants(c, 1)
-	if !ok {
-		return
+	dueParts, _, step := r.dueTenants(c, 1)
+	if _, ab, ok := step.Unwrap(); !ok {
+		return ab.Into[struct{}]()
 	}
 	switch {
 	case c.meta.ShardDeliveringCount >= shardCap:
@@ -874,6 +884,7 @@ func (r *streamRun) deliverWalking(c *runConsumer, limit int) {
 		plan.idle, plan.idleWrapped = idle, idleWrapped
 	}
 	c.plan = plan
+	return Ready(struct{}{})
 }
 
 // walkEntries returns up to walkWindow live entries of w after applying any
@@ -887,78 +898,85 @@ func (r *streamRun) walkEntries(w *kvcache.Window) (entries []commitrequest.KeyV
 
 // prefetchTenants asks for the counts and the first pending events of each
 // walked tenant of c all at once.
-func (r *streamRun) prefetchTenants(c *runConsumer, tenants []stepTenant) bool {
+func (r *streamRun) prefetchTenants(c *runConsumer, tenants []stepTenant) Step[struct{}] {
+	var g PreloadGather
 	for _, wt := range tenants {
 		if _, ok := c.byPart[wt.part]; ok {
 			continue
 		}
 		key, err := consumerkey.ConsumerTenantStatsKey(c.id, wt.tenant)
 		if err != nil {
-			r.err = err
-			return false
+			return Fault[struct{}](err)
 		}
-		r.kv.lookup(key)
-		if wt.stats.InStream.PendingCount > 0 && !r.prefetchPending(c, wt.tenant, nil) {
-			return false
+		if _, ab, ok := Gather(&g, r.kv.lookup(key)); !ok && ab.IsFault() {
+			return ab.Into[struct{}]()
+		}
+		if wt.stats.InStream.PendingCount > 0 {
+			if _, ab, ok := Gather(&g, r.prefetchPending(c, wt.tenant, nil)); !ok && ab.IsFault() {
+				return ab.Into[struct{}]()
+			}
 		}
 	}
-	return !r.kv.missing
+	return g.Done()
 }
 
-func (r *streamRun) prefetchTenantAt(c *runConsumer, part string, tenant keyspace.Tenant, skip []byte) bool {
+func (r *streamRun) prefetchTenantAt(c *runConsumer, part string, tenant keyspace.Tenant, skip []byte) Step[struct{}] {
+	var g PreloadGather
 	if _, ok := c.byPart[part]; !ok {
 		key, err := consumerkey.ConsumerTenantStatsKey(c.id, tenant)
 		if err != nil {
-			r.err = err
-			return false
+			return Fault[struct{}](err)
 		}
-		r.kv.lookup(key)
+		if _, ab, ok := Gather(&g, r.kv.lookup(key)); !ok && ab.IsFault() {
+			return ab.Into[struct{}]()
+		}
 	}
-	if !r.prefetchPending(c, tenant, skip) {
-		return false
+	if _, ab, ok := Gather(&g, r.prefetchPending(c, tenant, skip)); !ok && ab.IsFault() {
+		return ab.Into[struct{}]()
 	}
-	return !r.kv.missing
+	return g.Done()
 }
 
 // prefetchVisits asks for the counts and the first pending events of each
 // tenant of q all at once.
-func (r *streamRun) prefetchVisits(c *runConsumer, q []visit) bool {
+func (r *streamRun) prefetchVisits(c *runConsumer, q []visit) Step[struct{}] {
+	var g PreloadGather
 	for _, v := range q {
 		if _, ok := c.byPart[v.part]; ok {
 			continue
 		}
 		tenant, err := streamkey.DecodeStreamTenantPart([]byte(v.part))
 		if err != nil {
-			r.err = err
-			return false
+			return Fault[struct{}](err)
 		}
 		key, err := consumerkey.ConsumerTenantStatsKey(c.id, tenant)
 		if err != nil {
-			r.err = err
-			return false
+			return Fault[struct{}](err)
 		}
-		r.kv.lookup(key)
-		if v.st != nil && v.st.lag && !r.prefetchPending(c, tenant, c.skipOf(v.part)) {
-			return false
+		if _, ab, ok := Gather(&g, r.kv.lookup(key)); !ok && ab.IsFault() {
+			return ab.Into[struct{}]()
+		}
+		if v.st != nil && v.st.lag {
+			if _, ab, ok := Gather(&g, r.prefetchPending(c, tenant, c.skipOf(v.part))); !ok && ab.IsFault() {
+				return ab.Into[struct{}]()
+			}
 		}
 	}
-	return !r.kv.missing
+	return g.Done()
 }
 
 // prefetchPending asks for the first events that wait for a delivery in the
 // band in the Stream of tenant of c, starting from skip when non-nil.
-func (r *streamRun) prefetchPending(c *runConsumer, tenant keyspace.Tenant, skip []byte) bool {
+func (r *streamRun) prefetchPending(c *runConsumer, tenant keyspace.Tenant, skip []byte) Step[struct{}] {
 	span, err := consumerkey.ConsumerPendingSpan(c.id, tenant, consumerkey.BandInStream)
 	if err != nil {
-		r.err = err
-		return false
+		return Fault[struct{}](err)
 	}
 	if len(skip) > 0 {
 		span.Start = skip
 		r.kv.loads.wantLoose(span, walkWindow)
 	}
-	r.kv.load(kvcache.NewWindow(span))
-	return true
+	return r.kv.load(kvcache.NewWindow(span))
 }
 
 // stepTenant is a tenant that a step of a walk over the state of a Consumer
@@ -1025,7 +1043,7 @@ func walkStep(id ids.ObjectID, entries []commitrequest.KeyValue, pos []byte, mor
 // their deliveries, by state in each band. The run applies the step after
 // it ends, so More is true: the next run of the operation goes on with the
 // walk, or with the operation on the loaded scheduler.
-func (r *streamRun) walkConsumer(c *runConsumer) {
+func (r *streamRun) walkConsumer(c *runConsumer) Step[struct{}] {
 	r.sched.More = true
 	s := c.sched
 	group := consumerkey.ConsumerStateGroupSpan(c.id)
@@ -1042,16 +1060,15 @@ func (r *streamRun) walkConsumer(c *runConsumer) {
 		}
 		w := kvcache.NewWindow(keyspace.Span{Start: pos, End: group.End})
 		r.kv.loads.wantLoose(w.Span(), walkWindow)
-		if !r.kv.load(w) {
-			return
+		if _, ab, ok := r.kv.load(w).Unwrap(); !ok {
+			return ab.Into[struct{}]()
 		}
 		entries := w.Peek(walkWindow)
 		next, tenants, err := walkStep(c.id, entries, pos, !w.Complete() || len(entries) == walkWindow)
 		if err != nil {
-			r.err = err
-			return
+			return Fault[struct{}](err)
 		}
-		missing := false
+		var g PreloadGather
 		for _, wt := range tenants {
 			obs := walkTenant{part: wt.part, lag: wt.stats.PendingCount() > 0}
 			for _, b := range bands {
@@ -1061,35 +1078,33 @@ func (r *streamRun) walkConsumer(c *runConsumer) {
 				}
 				span, err := consumerkey.ConsumerStateDueStateSpan(c.id, wt.tenant, b, consumerkey.StateDelivering)
 				if err != nil {
-					r.err = err
-					return
+					return Fault[struct{}](err)
 				}
 				iw := kvcache.NewWindow(span)
 				n := int(min(delivering, MaxShardInflight)) + 1
 				r.kv.loads.wantWindow(span, n)
-				if !r.kv.load(iw) {
-					missing = true
+				if _, ab, ok := Gather(&g, r.kv.load(iw)); !ok {
+					if ab.IsFault() {
+						return ab.Into[struct{}]()
+					}
 					continue
 				}
 				for _, e := range iw.Peek(n) {
 					_, _, _, _, due, seq, err := consumerkey.DecodeConsumerStateDueKey(e.Key)
 					if err != nil {
-						r.err = err
-						return
+						return Fault[struct{}](err)
 					}
 					u, err := consumerkey.DecodeConsumerUnsettled(e.Value)
 					if err != nil {
-						r.err = fmt.Errorf("consumer %d: %w", c.id, err)
-						return
+						return Fault[struct{}](fmt.Errorf("consumer %d: %w", c.id, err))
 					}
 					obs.timers = append(obs.timers, &timer{id: u.EventID, part: wt.part, band: b, due: due, seq: seq, index: -1})
 				}
 			}
 			res.tenants = append(res.tenants, obs)
 		}
-		if missing {
-			r.kv.missing = true
-			return
+		if _, ab, ok := g.Done().Unwrap(); !ok {
+			return ab.Into[struct{}]()
 		}
 		if next == nil {
 			res.done = true
@@ -1098,4 +1113,5 @@ func (r *streamRun) walkConsumer(c *runConsumer) {
 		pos = next
 	}
 	c.walk = res
+	return Ready(struct{}{})
 }

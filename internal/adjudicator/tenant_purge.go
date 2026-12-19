@@ -67,21 +67,24 @@ func checkTenantPurge(p commitrequest.TenantPurge) error {
 // operations for the tenant of p name streams. With p.RequireDrained, it
 // fails with TENANT_NOT_DRAINED when the tenant has events that are not
 // finished.
-func (r *streamRun) tenantPurge(p commitrequest.TenantPurge, streams []logentry.StreamID) error {
+func (r *streamRun) tenantPurge(p commitrequest.TenantPurge, streams []logentry.StreamID) Step[struct{}] {
 	tn := keyspace.ForTenant(p.TenantTypeID, p.Tenant)
 	if p.RequireDrained {
-		d, ok := r.tenantDrain(tn, streams)
+		d, ab, ok := r.tenantDrain(tn, streams).Unwrap()
 		if !ok {
-			return nil
+			return ab.Into[struct{}]()
 		}
 		if err := notDrained(d); err != nil {
-			return err
+			return Fault[struct{}](err)
 		}
 	}
-	if r.purgeSender(tn) && !defectOn(defectPurgeKeepsDedup) {
-		r.purgeReceiver(tn)
+	if _, ab, ok := r.purgeSender(tn).Unwrap(); !ok {
+		return ab.Into[struct{}]()
 	}
-	return nil
+	if !defectOn(defectPurgeKeepsDedup) {
+		return r.purgeReceiver(tn)
+	}
+	return Ready(struct{}{})
 }
 
 // notDrained returns TENANT_NOT_DRAINED for the first kind of d that has
@@ -101,27 +104,32 @@ func notDrained(d commitrequest.TenantDrain) error {
 
 // tenantDrain counts the events of the tenant tn that are not finished: in
 // each Consumer and Queue of its tenant type, in the Streams and the Queues
-// streams, and in its outbox. ok is false when the run does not have them;
-// it reads all of them before it returns, so that the next try of the
-// request reads them at once.
-func (r *streamRun) tenantDrain(tn keyspace.Tenant, streams []logentry.StreamID) (d commitrequest.TenantDrain, ok bool) {
-	ok = true
+// streams, and in its outbox. It reads all of them before returning Missing
+// so that the next try of the request reads them at once.
+func (r *streamRun) tenantDrain(tn keyspace.Tenant, streams []logentry.StreamID) Step[commitrequest.TenantDrain] {
+	var d commitrequest.TenantDrain
+	var g PreloadGather
 	for _, id := range r.con.set.OfTenantType(tn.TypeID()) {
 		def, found := r.con.set.Consumer(id)
 		if !found {
 			continue
 		}
-		c, okc := r.consumerOf(id, def.Stream)
-		if !okc {
-			ok = false
+		c, step := r.consumerOf(id, def.Stream)
+		hasC, ab, ok := Gather(&g, step)
+		if !ok {
+			if ab.IsFault() {
+				return ab.Into[commitrequest.TenantDrain]()
+			}
 			continue
 		}
-		if c == nil || c.sched.dropping {
+		if !hasC || c.sched.dropping {
 			continue
 		}
-		t, okt := r.ctenant(c, tn)
-		if !okt {
-			ok = false
+		t, ab, ok := Gather(&g, r.ctenant(c, tn))
+		if !ok {
+			if ab.IsFault() {
+				return ab.Into[commitrequest.TenantDrain]()
+			}
 			continue
 		}
 		if t.has {
@@ -130,9 +138,11 @@ func (r *streamRun) tenantDrain(tn keyspace.Tenant, streams []logentry.StreamID)
 		}
 	}
 	for _, id := range streams {
-		t, okt := r.tenant(r.stream(id), tn)
-		if !okt {
-			ok = false
+		t, ab, ok := Gather(&g, r.tenant(r.stream(id), tn))
+		if !ok {
+			if ab.IsFault() {
+				return ab.Into[commitrequest.TenantDrain]()
+			}
 			continue
 		}
 		if t.has {
@@ -141,46 +151,53 @@ func (r *streamRun) tenantDrain(tn keyspace.Tenant, streams []logentry.StreamID)
 	}
 	key, err := outboxkey.OutboxSenderStatsKey(tn)
 	if err != nil {
-		r.err = err
-		return d, false
+		return Fault[commitrequest.TenantDrain](err)
 	}
-	sender, okSender := r.obStats(key)
+	sender, ab, ok := Gather(&g, r.obStats(key))
+	if !ok && ab.IsFault() {
+		return ab.Into[commitrequest.TenantDrain]()
+	}
+	if _, ab, ok := g.Done().Unwrap(); !ok {
+		return ab.Into[commitrequest.TenantDrain]()
+	}
 	d.Outbox = sender.Count
-	return d, ok && okSender && r.err == nil
+	return Ready(d)
 }
 
-// purgeSender removes the outbox of the sender src. It returns false when
-// the run does not have what it needs.
-func (r *streamRun) purgeSender(src keyspace.Tenant) bool {
+// purgeSender removes the outbox of the sender src.
+func (r *streamRun) purgeSender(src keyspace.Tenant) Step[struct{}] {
 	groupSpan, err := outboxkey.OutboxGroupSpan(src)
 	if err != nil {
-		r.err = err
-		return false
+		return Fault[struct{}](err)
 	}
 	hourSpan, err := outboxkey.OutboxSenderHourSpan(src)
 	if err != nil {
-		r.err = err
-		return false
+		return Fault[struct{}](err)
 	}
-	groups, okGroups := r.obScanAll(groupSpan)
-	hours, okHours := r.obScanAll(hourSpan)
-	if !okGroups || !okHours {
-		return false
+	var g PreloadGather
+	groups, ab, ok := Gather(&g, r.obScanAll(groupSpan))
+	if !ok && ab.IsFault() {
+		return ab.Into[struct{}]()
+	}
+	hours, ab, ok := Gather(&g, r.obScanAll(hourSpan))
+	if !ok && ab.IsFault() {
+		return ab.Into[struct{}]()
+	}
+	if _, ab, ok := g.Done().Unwrap(); !ok {
+		return ab.Into[struct{}]()
 	}
 	var count, size uint64
 	for _, kv := range groups {
 		k, err := outboxkey.DecodeOutboxMetaKey(kv.Key)
 		if err != nil {
-			r.err = err
-			return false
+			return Fault[struct{}](err)
 		}
 		meta, err := outboxkey.DecodeOutboxGroupMeta(kv.Value)
 		if err != nil {
-			r.err = err
-			return false
+			return Fault[struct{}](err)
 		}
-		if !r.purgeGroup(k.Group, meta) {
-			return false
+		if _, ab, ok := r.purgeGroup(k.Group, meta).Unwrap(); !ok {
+			return ab.Into[struct{}]()
 		}
 		count += meta.PendingCount
 		size += meta.PendingBytes
@@ -189,118 +206,119 @@ func (r *streamRun) purgeSender(src keyspace.Tenant) bool {
 	for _, kv := range hours {
 		k, err := outboxkey.DecodeOutboxMetaKey(kv.Key)
 		if err != nil {
-			r.err = err
-			return false
+			return Fault[struct{}](err)
 		}
 		n, err := outboxkey.DecodeOutboxCount(kv.Value)
 		if err != nil {
-			r.err = err
-			return false
+			return Fault[struct{}](err)
 		}
-		if !r.obTakeHourRef(k.Hour, n) {
-			return false
+		if _, ab, ok := r.obTakeHourRef(k.Hour, n).Unwrap(); !ok {
+			return ab.Into[struct{}]()
 		}
 		payloads, err := outboxkey.OutboxPayloadSpan(k.Hour, src.Scope())
 		if err != nil {
-			r.err = err
-			return false
+			return Fault[struct{}](err)
 		}
 		r.kv.clearRange(payloads)
 		live += n
 	}
 	if live != count {
-		r.err = fmt.Errorf("the outbox of a sender has %d events in its groups and %d live events in its hours", count, live)
-		return false
+		return Fault[struct{}](fmt.Errorf("the outbox of a sender has %d events in its groups and %d live events in its hours", count, live))
 	}
-	if count > 0 && !r.obAddStats(outboxkey.OutboxShardStatsKey(), count, size, true) {
-		return false
+	if count > 0 {
+		if _, ab, ok := r.obAddStats(outboxkey.OutboxShardStatsKey(), count, size, true).Unwrap(); !ok {
+			return ab.Into[struct{}]()
+		}
 	}
 	span, err := outboxkey.OutboxSenderMetaSpan(src.Scope())
 	if err != nil {
-		r.err = err
-		return false
+		return Fault[struct{}](err)
 	}
 	r.kv.clearRange(span)
-	r.obFlushRetire()
-	return r.err == nil
+	if err := r.obFlushRetire(); err != nil {
+		return Fault[struct{}](err)
+	}
+	return Ready(struct{}{})
 }
 
 // purgeGroup removes the keys of the group g, whose key holds meta, from
 // the state of the shard, and keeps the IDs of its first events as events
 // whose records the receiver retires.
-func (r *streamRun) purgeGroup(g outboxkey.OutboxGroup, meta outboxkey.OutboxGroupMeta) bool {
+func (r *streamRun) purgeGroup(g outboxkey.OutboxGroup, meta outboxkey.OutboxGroupMeta) Step[struct{}] {
 	span, err := outboxkey.OutboxEntrySpan(g)
 	if err != nil {
-		r.err = err
-		return false
+		return Fault[struct{}](err)
 	}
 	want := int(min(meta.PendingCount, commitrequest.MaxOutboxEvents))
-	head, _, ok := r.obScan(span, want)
-	if !ok {
-		return false
+	head, _, step := r.obScan(span, want)
+	if _, ab, ok := step.Unwrap(); !ok {
+		return ab.Into[struct{}]()
 	}
 	ids := make([][16]byte, 0, want)
 	for _, kv := range head[:min(len(head), want)] {
 		e, err := outboxkey.DecodeOutboxEntry(kv.Value)
 		if err != nil {
-			r.err = err
-			return false
+			return Fault[struct{}](err)
 		}
 		ids = append(ids, e.EventID)
 	}
 	grp := &obGroupState{g: g, meta: meta, oldest: meta.OldestEmittedAtMicros}
-	return r.obIndexGroup(grp, true) && r.obRetire(g.Dst, ids)
+	if err := r.obIndexGroup(grp, true); err != nil {
+		return Fault[struct{}](err)
+	}
+	if err := r.obRetire(g.Dst, ids); err != nil {
+		return Fault[struct{}](err)
+	}
+	return Ready(struct{}{})
 }
 
 // obTakeHourRef takes n events away from the count of the live events of
 // the shard in the hour hour. The count stays at 0, as for the removal of
 // one event.
-func (r *streamRun) obTakeHourRef(hour, n uint64) bool {
+func (r *streamRun) obTakeHourRef(hour, n uint64) Step[struct{}] {
 	key := outboxkey.OutboxHourRefKey(hour)
-	v, found, ok := r.kv.lookup(key)
+	val, ab, ok := r.kv.lookup(key).Unwrap()
 	if !ok {
-		return false
+		return ab.Into[struct{}]()
 	}
 	var have uint64
-	if found {
+	if v, found := val.Get(); found {
 		var err error
 		if have, err = outboxkey.DecodeOutboxCount(v); err != nil {
-			r.err = err
-			return false
+			return Fault[struct{}](err)
 		}
 	}
 	if have < n {
-		r.err = fmt.Errorf("the count of the live events of an hour of the outbox is %d, and %d events of a sender in the hour leave", have, n)
-		return false
+		return Fault[struct{}](fmt.Errorf("the count of the live events of an hour of the outbox is %d, and %d events of a sender in the hour leave", have, n))
 	}
 	r.kv.put(key, outboxkey.EncodeOutboxCount(have-n), false)
-	return true
+	return Ready(struct{}{})
 }
 
 // purgeReceiver removes the records of the events that the receiver dst
 // stored, its cutoffs, and the records of its retired events.
-func (r *streamRun) purgeReceiver(dst keyspace.Tenant) {
+func (r *streamRun) purgeReceiver(dst keyspace.Tenant) Step[struct{}] {
 	inbox, err := outboxkey.InboxDedupSpan(dst.Scope())
 	if err != nil {
-		r.err = err
-		return
+		return Fault[struct{}](err)
 	}
 	r.kv.clearRange(inbox)
 	from := keys.RetiredDedup.Tag()
 	for {
-		first, _, ok := r.obScan(keyspace.Span{Start: from, End: keys.RetiredDedup.End()}, 1)
-		if !ok || len(first) == 0 {
-			return
+		first, _, step := r.obScan(keyspace.Span{Start: from, End: keys.RetiredDedup.End()}, 1)
+		if _, ab, ok := step.Unwrap(); !ok {
+			return ab.Into[struct{}]()
+		}
+		if len(first) == 0 {
+			return Ready(struct{}{})
 		}
 		hour, _, _, err := outboxkey.DecodeRetiredDedupKey(first[0].Key)
 		if err != nil {
-			r.err = err
-			return
+			return Fault[struct{}](err)
 		}
 		span, err := outboxkey.RetiredDedupSpan(hour, dst.Scope())
 		if err != nil {
-			r.err = err
-			return
+			return Fault[struct{}](err)
 		}
 		r.kv.clearRange(span)
 		from = outboxkey.RetiredDedupGroupSpan(hour).End

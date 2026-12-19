@@ -13,6 +13,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
@@ -267,7 +268,6 @@ type streamRun struct {
 	kv  kvStage
 	now ids.EpochMicros
 	at  time.Time
-	err error
 
 	str runStreams
 	con runConsumers
@@ -287,12 +287,11 @@ type streamRun struct {
 
 // kvStage is the KV view of a run: it reads the state of the Streams from
 // the cache and from what preload read, and stages the writes of the entry.
-// It sets missing when the run needs a key or a range that it does not
-// have, and loads then says what to read.
+// When the run needs a key or a range that it does not have, its reads
+// return Missing and record what to read in loads.
 type kvStage struct {
-	c       *streamCache
-	loads   *streamLoads
-	missing bool
+	c     *streamCache
+	loads *streamLoads
 	// diff holds the value that the entry writes at each key, and
 	// truncated the ranges that it deletes first. writes are the ranges
 	// that the entry writes, for the conflicts of the requests.
@@ -363,49 +362,49 @@ type diffValue struct {
 }
 
 // point returns the value of key in the state, which holds no value when the
-// key does not exist. ok is false when the run does not have it.
-func (k *kvStage) point(key []byte) (value opt.Val[[]byte], ok bool) {
+// key does not exist, or Missing when the run does not have it.
+func (k *kvStage) point(key []byte) Step[opt.Val[[]byte]] {
 	id := kvcache.PointID(key)
 	k.c.mu.Lock()
 	if it := k.c.cache.Get(id); it != nil {
 		v := it.Value()
 		k.c.mu.Unlock()
-		return v, true
+		return Ready(v)
 	}
 	l, found := k.loads.loaded[id]
 	fresh := found && k.c.cache.Fresh(id, l.at, false)
 	k.c.mu.Unlock()
 	if fresh {
-		return l.value, true
+		return Ready(l.value)
 	}
 	k.loads.wantPoint(key)
-	k.missing = true
-	return opt.None[[]byte](), false
+	return Missing[opt.Val[[]byte]]()
 }
 
-// lookup returns the value of key after the changes of the run. found is
-// false when the key has no value, and ok is false when the run does not
+// lookup returns the value of key after the changes of the run, which holds
+// no value when the key does not exist, or Missing when the run does not
 // have it.
-func (k *kvStage) lookup(key []byte) (value []byte, found, ok bool) {
+func (k *kvStage) lookup(key []byte) Step[opt.Val[[]byte]] {
 	if d, in := k.diff[string(key)]; in {
-		return d.value, !d.del, true
+		if d.del {
+			return Ready(opt.None[[]byte]())
+		}
+		return Ready(opt.Some(d.value))
 	}
 	for _, span := range k.truncated {
 		if span.Contains(key) {
-			return nil, false, true
+			return Ready(opt.None[[]byte]())
 		}
 	}
-	v, ok := k.point(key)
-	value, found = v.Get()
-	return value, found, ok
+	return k.point(key)
 }
 
 // load gives w the first keys of its range in the state, as many as the
-// decisions of the request asked for. It returns false when the run does not
-// have them.
-func (k *kvStage) load(w *kvcache.Window) bool {
+// decisions of the request asked for. It returns Missing when the run does
+// not have them.
+func (k *kvStage) load(w *kvcache.Window) Step[struct{}] {
 	if w.Loaded() || w.Truncated() {
-		return true
+		return Ready(struct{}{})
 	}
 	n := k.loads.windowSize(w.ID())
 	k.c.mu.Lock()
@@ -414,34 +413,35 @@ func (k *kvStage) load(w *kvcache.Window) bool {
 		base, complete := it.Entries(), it.Complete()
 		k.c.mu.Unlock()
 		w.Load(base, complete)
-		return true
+		return Ready(struct{}{})
 	}
 	l, found := k.loads.loaded[w.ID()]
 	usable := found && (l.complete || len(l.entries) >= n) && k.c.cache.Fresh(w.ID(), l.at, k.loads.isLoose(w.ID()))
 	k.c.mu.Unlock()
 	if usable {
 		w.Load(l.entries, l.complete)
-		return true
+		return Ready(struct{}{})
 	}
 	k.loads.wantWindow(w.Span(), n)
-	k.missing = true
-	return false
+	return Missing[struct{}]()
 }
 
 // first returns the first key of the range of w after the changes of the
-// run. found is false when the range is empty, and ok is false when the run
+// run, which holds no value when the range is empty, or Missing when the run
 // does not have it.
-func (k *kvStage) first(w *kvcache.Window) (kv commitrequest.KeyValue, found, ok bool) {
-	if !k.load(w) {
-		return commitrequest.KeyValue{}, false, false
+func (k *kvStage) first(w *kvcache.Window) Step[opt.Val[commitrequest.KeyValue]] {
+	if _, ab, ok := k.load(w).Unwrap(); !ok {
+		return ab.Into[opt.Val[commitrequest.KeyValue]]()
 	}
 	kv, found, holds := w.First()
 	if !holds {
 		k.loads.wantWindow(w.Span(), max(streamWindow, 2*len(w.Base())))
-		k.missing = true
-		return commitrequest.KeyValue{}, false, false
+		return Missing[opt.Val[commitrequest.KeyValue]]()
 	}
-	return kv, found, true
+	if !found {
+		return Ready(opt.None[commitrequest.KeyValue]())
+	}
+	return Ready(opt.Some(kv))
 }
 
 func compareEntry(e commitrequest.KeyValue, key []byte) int { return bytes.Compare(e.Key, key) }
@@ -636,11 +636,11 @@ func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, 
 	}
 	r.ob.next = ob.next
 	if fence.out.Fenced {
-		r.fenceTenant(fence.tenant)
-		if r.kv.missing || r.err != nil {
-			return r.result()
+		if _, ab, ok := r.fenceTenant(fence.tenant).Unwrap(); !ok {
+			return nil, ab.Err()
 		}
 	}
+	var expiryG PreloadGather
 	for _, op := range ops {
 		lim, ok := op.PreEmitExpiry()
 		id, named := op.StreamID()
@@ -653,148 +653,186 @@ func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, 
 		}
 		s.expiryDone = true
 		if maxAge, ok := lim.MaxAge.Get(); ok {
-			if _, _, ok := r.expire(s, maxAge, -1); !ok {
-				return r.result()
+			if _, ab, ok := Gather(&expiryG, r.expire(s, maxAge, -1)); !ok && ab.IsFault() {
+				return nil, ab.Err()
 			}
 		}
 	}
+	if _, ab, ok := expiryG.Done().Unwrap(); !ok {
+		return nil, ab.Err()
+	}
+	var opG PreloadGather
+	var tainted []logentry.StreamID
 	run := opRun{r: r, ops: ops, sender: ob.sender}
 	for _, op := range ops {
-		if err := op.AcceptStreamOp(run); err != nil {
+		id, named := op.StreamID()
+		if named && slices.Contains(tainted, id) {
+			continue
+		}
+		if !named && len(tainted) > 0 {
+			continue
+		}
+		run.step = Missing[struct{}]()
+		if err := op.AcceptStreamOp(&run); err != nil {
 			return nil, err
 		}
-		if r.kv.missing || r.err != nil {
-			return r.result()
+		if _, ab, ok := run.step.Unwrap(); !ok {
+			if ab.IsFault() {
+				// Return corruption and internal faults immediately so a
+				// preload miss never masks them. Defer user errors behind
+				// an earlier miss so operations report errors in order.
+				if _, isUser := errors.AsType[*dberr.Error](ab.Err()); !isUser || len(tainted) == 0 {
+					return nil, ab.Err()
+				}
+				tainted = append(tainted, id)
+				continue
+			}
+			_, _, _ = Gather(&opG, run.step)
+			if !named {
+				return nil, nil
+			}
+			tainted = append(tainted, id)
 		}
 	}
+	if _, ab, ok := opG.Done().Unwrap(); !ok {
+		return nil, ab.Err()
+	}
 	if fence.out.Unfenced {
-		r.unfenceTenant(fence.tenant)
+		if _, ab, ok := r.unfenceTenant(fence.tenant).Unwrap(); !ok {
+			return nil, ab.Err()
+		}
 	}
-	if r.kv.missing || r.err != nil {
-		return r.result()
+	if _, ab, ok := r.finish().Unwrap(); !ok {
+		return nil, ab.Err()
 	}
-	r.finish()
-	return r.result()
+	return r, nil
 }
 
 // opRun decides each operation of the request ops in the run r. sender is
 // the tenant of the request, the sender of the events of its OutboxEmits.
+// step carries the Step outcome of the single visited operation back to
+// prepare.
 type opRun struct {
 	r      *streamRun
 	ops    []commitrequest.StreamOp
 	sender keyspace.Tenant
+	step   Step[struct{}]
 }
 
-func (o opRun) VisitStreamEmit(op commitrequest.StreamEmit) error { return o.r.emit(op) }
-
-func (o opRun) VisitStreamTruncate(op commitrequest.StreamTruncate) error {
-	o.r.truncate(op.Stream, op.Tenant, false)
+func (o *opRun) set(s Step[struct{}]) error {
+	o.step = s
 	return nil
 }
 
-func (o opRun) VisitStreamPurgeTenant(op commitrequest.StreamPurgeTenant) error {
+func (o *opRun) VisitStreamEmit(op commitrequest.StreamEmit) error { return o.set(o.r.emit(op)) }
+
+func (o *opRun) VisitStreamTruncate(op commitrequest.StreamTruncate) error {
+	return o.set(o.r.truncate(op.Stream, op.Tenant, false))
+}
+
+func (o *opRun) VisitStreamPurgeTenant(op commitrequest.StreamPurgeTenant) error {
 	if !defectOn(defectPurgeKeepsEvents) {
-		o.r.truncate(op.Stream, keyspace.ForTenant(op.TenantTypeID, op.Tenant), defectOn(defectPurgeKeepsConsumerState))
+		return o.set(o.r.truncate(op.Stream, keyspace.ForTenant(op.TenantTypeID, op.Tenant), defectOn(defectPurgeKeepsConsumerState)))
 	}
-	return nil
+	return o.set(Ready(struct{}{}))
 }
 
-func (o opRun) VisitStreamExpire(op commitrequest.StreamExpire) error {
-	if at, stays, _ := o.r.expire(o.r.stream(op.Stream), op.MaxAgeMicros, commitrequest.MaxExpiredEvents); stays && at <= ids.EpochMicros(math.MaxInt64).Sub(op.MaxAgeMicros) {
+func (o *opRun) VisitStreamExpire(op commitrequest.StreamExpire) error {
+	stay, ab, ok := o.r.expire(o.r.stream(op.Stream), op.MaxAgeMicros, commitrequest.MaxExpiredEvents).Unwrap()
+	if !ok {
+		return o.set(ab.Into[struct{}]())
+	}
+	if at, stays := stay.Get(); stays && at <= ids.EpochMicros(math.MaxInt64).Sub(op.MaxAgeMicros) {
 		o.r.leave(DeadlineMaxAge, at.Add(op.MaxAgeMicros))
 	}
-	return nil
+	return o.set(Ready(struct{}{}))
 }
 
-func (o opRun) VisitStreamPromote(op commitrequest.StreamPromote) error {
-	o.r.promote(o.r.stream(op.Stream), commitrequest.MaxPromotedEvents)
-	return nil
+func (o *opRun) VisitStreamPromote(op commitrequest.StreamPromote) error {
+	return o.set(o.r.promote(o.r.stream(op.Stream), commitrequest.MaxPromotedEvents))
 }
 
-func (o opRun) VisitStreamCancel(op commitrequest.StreamCancel) error { return o.r.cancel(op) }
-func (o opRun) VisitStreamExtend(op commitrequest.StreamExtend) error { return o.r.extend(op) }
-
-func (o opRun) VisitConsumerDeliver(op commitrequest.ConsumerDeliver) error {
-	o.r.deliver(op)
-	return nil
+func (o *opRun) VisitStreamCancel(op commitrequest.StreamCancel) error {
+	return o.set(o.r.cancel(op))
+}
+func (o *opRun) VisitStreamExtend(op commitrequest.StreamExtend) error {
+	return o.set(o.r.extend(op))
 }
 
-func (o opRun) VisitConsumerSettle(op commitrequest.ConsumerSettle) error { return o.r.settle(op) }
-
-func (o opRun) VisitConsumerExpire(op commitrequest.ConsumerExpire) error {
-	o.r.expireConsumer(op)
-	return nil
+func (o *opRun) VisitConsumerDeliver(op commitrequest.ConsumerDeliver) error {
+	return o.set(o.r.deliver(op))
 }
 
-func (o opRun) VisitConsumerBackfill(op commitrequest.ConsumerBackfill) error {
-	o.r.backfill(op)
-	return nil
+func (o *opRun) VisitConsumerSettle(op commitrequest.ConsumerSettle) error {
+	return o.set(o.r.settle(op))
 }
 
-func (o opRun) VisitConsumerRedrive(op commitrequest.ConsumerRedrive) error { return o.r.redrive(op) }
-
-func (o opRun) VisitConsumerDeleteDLQ(op commitrequest.ConsumerDeleteDLQ) error {
-	o.r.deleteDLQ(op)
-	return nil
+func (o *opRun) VisitConsumerExpire(op commitrequest.ConsumerExpire) error {
+	return o.set(o.r.expireConsumer(op))
 }
 
-func (o opRun) VisitConsumerSeek(op commitrequest.ConsumerSeek) error { return o.r.seek(op) }
-
-func (o opRun) VisitConsumerInsertDLQ(op commitrequest.ConsumerInsertDLQ) error {
-	return o.r.insertDLQ(op)
+func (o *opRun) VisitConsumerBackfill(op commitrequest.ConsumerBackfill) error {
+	return o.set(o.r.backfill(op))
 }
 
-func (o opRun) VisitScheduleFire(op commitrequest.ScheduleFire) error { return o.r.fire(op) }
-
-func (o opRun) VisitScheduleLiquidate(op commitrequest.ScheduleLiquidate) error {
-	return o.r.liquidate(op)
+func (o *opRun) VisitConsumerRedrive(op commitrequest.ConsumerRedrive) error {
+	return o.set(o.r.redrive(op))
 }
 
-func (o opRun) VisitOutboxEmit(op commitrequest.OutboxEmit) error {
-	return o.r.outboxEmit(op, o.sender)
+func (o *opRun) VisitConsumerDeleteDLQ(op commitrequest.ConsumerDeleteDLQ) error {
+	return o.set(o.r.deleteDLQ(op))
 }
 
-func (o opRun) VisitOutboxDeliver(op commitrequest.OutboxDeliver) error {
-	return o.r.outboxDeliver(op)
+func (o *opRun) VisitConsumerSeek(op commitrequest.ConsumerSeek) error { return o.set(o.r.seek(op)) }
+
+func (o *opRun) VisitConsumerInsertDLQ(op commitrequest.ConsumerInsertDLQ) error {
+	return o.set(o.r.insertDLQ(op))
 }
 
-func (o opRun) VisitOutboxAck(op commitrequest.OutboxAck) error {
-	o.r.outboxAck(op)
-	return nil
+func (o *opRun) VisitScheduleFire(op commitrequest.ScheduleFire) error { return o.set(o.r.fire(op)) }
+
+func (o *opRun) VisitScheduleLiquidate(op commitrequest.ScheduleLiquidate) error {
+	return o.set(o.r.liquidate(op))
 }
 
-func (o opRun) VisitOutboxRetireDedup(op commitrequest.OutboxRetireDedup) error {
-	o.r.outboxRetireDedup(op)
-	return nil
+func (o *opRun) VisitOutboxEmit(op commitrequest.OutboxEmit) error {
+	return o.set(o.r.outboxEmit(op, o.sender))
 }
 
-func (o opRun) VisitOutboxClearPendingRetire(op commitrequest.OutboxClearPendingRetire) error {
-	o.r.outboxClearPendingRetire(op)
-	return nil
+func (o *opRun) VisitOutboxDeliver(op commitrequest.OutboxDeliver) error {
+	return o.set(o.r.outboxDeliver(op))
 }
 
-func (o opRun) VisitOutboxDiscard(op commitrequest.OutboxDiscard) error {
-	o.r.outboxDiscard(op)
-	return nil
+func (o *opRun) VisitOutboxAck(op commitrequest.OutboxAck) error {
+	return o.set(o.r.outboxAck(op))
 }
 
-func (o opRun) VisitOutboxDrop(op commitrequest.OutboxDrop) error {
-	o.r.outboxDrop(op)
-	return nil
+func (o *opRun) VisitOutboxRetireDedup(op commitrequest.OutboxRetireDedup) error {
+	return o.set(o.r.outboxRetireDedup(op))
 }
 
-func (o opRun) VisitOutboxRecordCutoff(op commitrequest.OutboxRecordCutoff) error {
-	o.r.outboxRecordCutoff(op)
-	return nil
+func (o *opRun) VisitOutboxClearPendingRetire(op commitrequest.OutboxClearPendingRetire) error {
+	return o.set(o.r.outboxClearPendingRetire(op))
 }
 
-func (o opRun) VisitOutboxSweep(commitrequest.OutboxSweep) error {
-	o.r.outboxSweep()
-	return nil
+func (o *opRun) VisitOutboxDiscard(op commitrequest.OutboxDiscard) error {
+	return o.set(o.r.outboxDiscard(op))
 }
 
-func (o opRun) VisitTenantPurge(op commitrequest.TenantPurge) error {
-	return o.r.tenantPurge(op, purgedStreams(o.ops, op))
+func (o *opRun) VisitOutboxDrop(op commitrequest.OutboxDrop) error {
+	return o.set(o.r.outboxDrop(op))
+}
+
+func (o *opRun) VisitOutboxRecordCutoff(op commitrequest.OutboxRecordCutoff) error {
+	return o.set(o.r.outboxRecordCutoff(op))
+}
+
+func (o *opRun) VisitOutboxSweep(commitrequest.OutboxSweep) error {
+	return o.set(o.r.outboxSweep())
+}
+
+func (o *opRun) VisitTenantPurge(op commitrequest.TenantPurge) error {
+	return o.set(o.r.tenantPurge(op, purgedStreams(o.ops, op)))
 }
 
 // newRun returns a run on the state after the last entry at the leader time
@@ -840,26 +878,14 @@ func (c *streamCache) prepareDetach(id ids.ObjectID, loads *streamLoads, now tim
 		return r, true, nil
 	}
 	r.c.cons.sched(id).dropping = true
-	done = r.detach(id)
-	if r.kv.missing || r.err != nil {
-		run, err := r.result()
-		return run, false, err
+	done, ab, ok := r.detach(id).Unwrap()
+	if !ok {
+		return nil, false, ab.Err()
 	}
-	r.finish()
-	run, err = r.result()
-	return run, done, err
-}
-
-// result returns r when it decided every operation, nil when it does not
-// have what it needs, and the error of a state that breaks its rules.
-func (r *streamRun) result() (*streamRun, error) {
-	switch {
-	case r.err != nil:
-		return nil, r.err
-	case r.kv.missing:
-		return nil, nil
+	if _, ab, ok := r.finish().Unwrap(); !ok {
+		return nil, false, ab.Err()
 	}
-	return r, nil
+	return r, done, nil
 }
 
 // mutations returns the writes of the entry: the deletion of the range of

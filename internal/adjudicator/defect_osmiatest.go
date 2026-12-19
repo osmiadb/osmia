@@ -13,11 +13,10 @@ import (
 // forgetQueue deletes only the events of t, a tenant of c, that wait for a
 // delivery in the band in the Stream, as a SEEK with defectSeekKeepsReceipts
 // does: the events in process keep their state and their deadlines.
-func (r *streamRun) forgetQueue(c *runConsumer, t *runCTenant) bool {
+func (r *streamRun) forgetQueue(c *runConsumer, t *runCTenant) Step[struct{}] {
 	span, err := consumerkey.ConsumerPendingSpan(c.id, t.tenant, consumerkey.BandInStream)
 	if err != nil {
-		r.err = err
-		return false
+		return Fault[struct{}](err)
 	}
 	t.pending(consumerkey.BandInStream).Truncate()
 	t.scans[pendingWindow] = nil
@@ -25,30 +24,37 @@ func (r *streamRun) forgetQueue(c *runConsumer, t *runCTenant) bool {
 	t.stats.InStream.PendingCount, t.stats.InStream.OldestPendingAt = 0, 0
 	part := string(t.part)
 	c.skips[part], c.touched[part], c.notify = nil, true, true
-	return true
+	return Ready(struct{}{})
 }
 
 // keptInProcess reports whether the event id of t, a tenant of c, is in
 // process, for the backfill of a SEEK with defectSeekKeepsReceipts: the SEEK
 // kept the state of the events in process, so the backfill does not give
-// them again. ok is false when the run does not have the state of the event.
-func (r *streamRun) keptInProcess(c *runConsumer, t *runCTenant, id [16]byte) (held, ok bool, err error) {
+// them again. It returns Missing when the run does not have the state of
+// the event.
+func (r *streamRun) keptInProcess(c *runConsumer, t *runCTenant, id [16]byte) Step[bool] {
 	inflight, err := consumerkey.ConsumerInflightKey(c.id, t.tenant, id)
 	if err != nil {
-		return false, false, err
+		return Fault[bool](err)
 	}
-	_, held, ok = r.kv.lookup(inflight)
-	return held, ok, nil
+	v, ab, ok := r.kv.lookup(inflight).Unwrap()
+	if !ok {
+		return ab.Into[bool]()
+	}
+	return Ready(v.IsSome())
 }
 
 // redeliverAcked makes the event id of t, a tenant of c, in process in the
 // band b with the record f, wait for a redelivery that is due at once, in
 // place of the ACK that ends its delivery, with defectRedeliversAcked. old
 // is the record before the settlement.
-func (r *streamRun) redeliverAcked(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, f consumerkey.ConsumerInflight, old *consumerkey.ConsumerInflight) {
+func (r *streamRun) redeliverAcked(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, f consumerkey.ConsumerInflight, old *consumerkey.ConsumerInflight) Step[struct{}] {
 	f.State, f.DueAt = consumerkey.StateRetryWaiting, r.now
-	r.putActive(c, t, b, id, f, old)
+	if _, ab, ok := r.putActive(c, t, b, id, f, old).Unwrap(); !ok {
+		return ab.Into[struct{}]()
+	}
 	c.notify = true
+	return Ready(struct{}{})
 }
 
 // skipWhenFull counts the times of the firing f of the Schedule id up to
@@ -81,14 +87,14 @@ func overdueTicks(fd ScheduleFiring, base, latest ids.EpochMicros) (times []ids.
 
 // blockingTick makes the tick id with the sequence number seq, which TRIGGER
 // SCHEDULE or REDRIVE gave the Schedule sched, the last tick of its firing,
-// with defectRedriveOrManualBlocks. It returns false when the run does not
+// with defectRedriveOrManualBlocks. It returns Missing when the run does not
 // have what it needs.
-func (r *streamRun) blockingTick(sched ids.ObjectID, id [16]byte, seq uint64) bool {
-	f, ok := r.firing(sched)
+func (r *streamRun) blockingTick(sched ids.ObjectID, id [16]byte, seq uint64) Step[struct{}] {
+	f, ab, ok := r.firing(sched).Unwrap()
 	if !ok {
-		return false
+		return ab.Into[struct{}]()
 	}
 	f.state.HasLastAutoTick, f.state.LastAutoTickID, f.state.LastAutoTickSeq = true, id, seq
 	r.putFiring(f)
-	return true
+	return Ready(struct{}{})
 }

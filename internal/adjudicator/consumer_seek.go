@@ -36,18 +36,18 @@ func (c *runConsumer) takesVisible(t *runCTenant, ev consumerkey.ConsumerEvent) 
 // becomes visible before the cursor passes it waits for the backfill (see
 // takesVisible). The key of the tenant among the tenants whose SEEK goes on
 // stays while the backfill does.
-func (r *streamRun) seek(op commitrequest.ConsumerSeek) error {
-	c, t, ok := r.opTenant(op.Consumer, op.Stream, op.Tenant)
+func (r *streamRun) seek(op commitrequest.ConsumerSeek) Step[struct{}] {
+	c, t, ab, ok := r.opTenant(op.Consumer, op.Stream, op.Tenant)
 	if !ok {
-		return nil
+		return ab.Into[struct{}]()
 	}
 	if c.queue {
-		return fmt.Errorf("a SEEK of the queue %d, which has no SEEK", c.id)
+		return Fault[struct{}](fmt.Errorf("a SEEK of the queue %d, which has no SEEK", c.id))
 	}
 	r.ensureMeta(c)
 	was := t.stats.SeekBackfill.IsSome()
-	if !r.forget(c, t) {
-		return nil
+	if _, ab, ok := r.forget(c, t).Unwrap(); !ok {
+		return ab.Into[struct{}]()
 	}
 	st := &t.stats
 	if !defectOn(defectSeekKeepsReceipts) {
@@ -68,9 +68,9 @@ func (r *streamRun) seek(op commitrequest.ConsumerSeek) error {
 		st.SeekFloor, st.SeekFloorSeq = consumerkey.SeekFloorSeq, op.Seq
 	}
 	if st.SeekBackfill.IsSome() {
-		done, ok := r.seekFill(c, t, commitrequest.MaxSeekEvents())
+		done, ab, ok := r.seekFill(c, t, commitrequest.MaxSeekEvents()).Unwrap()
 		if !ok {
-			return nil
+			return ab.Into[struct{}]()
 		}
 		if done {
 			endSeekBackfill(st)
@@ -80,15 +80,17 @@ func (r *streamRun) seek(op commitrequest.ConsumerSeek) error {
 	case st.SeekBackfill.IsSome() && !was:
 		key, err := consumerkey.ConsumerSeekKey(c.id, t.tenant)
 		if err != nil {
-			return err
+			return Fault[struct{}](err)
 		}
 		r.cput(key, []byte{})
-	case !st.SeekBackfill.IsSome() && was && !r.delSeekKey(c, t):
-		return nil
+	case !st.SeekBackfill.IsSome() && was:
+		if err := r.delSeekKey(c, t); err != nil {
+			return Fault[struct{}](err)
+		}
 	}
 	r.putMeta(c)
 	r.putCStats(c, t)
-	return nil
+	return Ready(struct{}{})
 }
 
 // endSeekBackfill clears the cursor of the backfill of a SEEK in st.
@@ -106,14 +108,13 @@ func moveSeekCursor(st *consumerkey.ConsumerTenantStats, at ids.EpochMicros, seq
 
 // delSeekKey deletes the key of t, a tenant of c, among the tenants whose
 // SEEK goes on.
-func (r *streamRun) delSeekKey(c *runConsumer, t *runCTenant) bool {
+func (r *streamRun) delSeekKey(c *runConsumer, t *runCTenant) error {
 	key, err := consumerkey.ConsumerSeekKey(c.id, t.tenant)
 	if err != nil {
-		r.err = err
-		return false
+		return err
 	}
 	r.cdel(key)
-	return true
+	return nil
 }
 
 // forget deletes the state of c for t, one of its tenants, that a SEEK
@@ -128,22 +129,20 @@ func (r *streamRun) delSeekKey(c *runConsumer, t *runCTenant) bool {
 // band out of the Stream stay: their events keep their state, and their
 // receipts stay valid. The key of t among the earliest waiting events moves
 // to the earliest waiting event of the band out of the Stream.
-func (r *streamRun) forget(c *runConsumer, t *runCTenant) bool {
+func (r *streamRun) forget(c *runConsumer, t *runCTenant) Step[struct{}] {
 	if defectOn(defectSeekKeepsReceipts) {
 		return r.forgetQueue(c, t)
 	}
 	span, err := consumerkey.ConsumerTransientSpan(c.id, t.tenant)
 	if err != nil {
-		r.err = err
-		return false
+		return Fault[struct{}](err)
 	}
 	in := t.stats.InStream
 	if c.meta.ShardDeliveringCount < in.DeliveringCount || c.meta.ShardInProcessCount < in.InProcess() {
-		r.err = fmt.Errorf("consumer %d has counts of a tenant that the counts of the shard do not hold", c.id)
-		return false
+		return Fault[struct{}](fmt.Errorf("consumer %d has counts of a tenant that the counts of the shard do not hold", c.id))
 	}
-	if !r.subRedriven(c, t, t.stats.InStreamRedrivenBytes) {
-		return false
+	if err := r.subRedriven(c, t, t.stats.InStreamRedrivenBytes); err != nil {
+		return Fault[struct{}](err)
 	}
 	c.meta.ShardDeliveringCount -= in.DeliveringCount
 	c.meta.ShardInProcessCount -= in.InProcess()
@@ -155,13 +154,15 @@ func (r *streamRun) forget(c *runConsumer, t *runCTenant) bool {
 		has := t.stats.Waiting() > 0
 		at := ids.EpochMicros(0)
 		if has {
+			var ab Abort
 			var ok bool
-			if at, ok = r.earliestWait(c, t); !ok {
-				return false
+			at, ab, ok = r.earliestWait(c, t).Unwrap()
+			if !ok {
+				return ab.Into[struct{}]()
 			}
 		}
-		if !r.moveWait(c, t, true, has, at) {
-			return false
+		if err := r.moveWait(c, t, true, has, at); err != nil {
+			return Fault[struct{}](err)
 		}
 	}
 	part := string(t.part)
@@ -169,7 +170,7 @@ func (r *streamRun) forget(c *runConsumer, t *runCTenant) bool {
 	c.timers = slices.DeleteFunc(c.timers, func(op timerOp) bool {
 		return op.t != nil && op.t.part == part && op.t.band == consumerkey.BandInStream
 	})
-	return true
+	return Ready(struct{}{})
 }
 
 // seekFill gives t, a tenant of c, the next events of the backfill of its
@@ -178,28 +179,27 @@ func (r *streamRun) forget(c *runConsumer, t *runCTenant) bool {
 // commit time of the SEEK, that match the filter of c, are at the place of
 // the SEEK or after it, are not in its DLQ, and did not leave its DLQ after
 // the SEEK. It moves the cursor past the events that it read, and stops
-// when it read maxScan keys in the run. done is true when the backfill
-// reached its end. The caller writes the counts of t.
-func (r *streamRun) seekFill(c *runConsumer, t *runCTenant, limit int) (done, ok bool) {
+// when it read maxScan keys in the run. The returned Step[bool] is true when
+// the backfill reached its end. The caller writes the counts of t.
+func (r *streamRun) seekFill(c *runConsumer, t *runCTenant, limit int) Step[bool] {
 	s := c.s
-	st, ok := r.tenant(s, t.tenant)
+	st, ab, ok := r.tenant(s, t.tenant).Unwrap()
 	if !ok {
-		return false, false
+		return ab.Into[bool]()
 	}
 	if !st.has || st.stats.VisibleCount == 0 {
-		return true, true
+		return Ready(true)
 	}
 	added := 0
 	for {
 		backfill, _ := t.stats.SeekBackfill.Get()
 		cursor, err := streamkey.StreamByVisibleAtKey(s.id, t.tenant, backfill.At, backfill.Seq)
 		if err != nil {
-			r.err = err
-			return false, false
+			return Fault[bool](err)
 		}
-		entries, next, ok := r.visibleFrom(st, append(cursor, 0))
-		if !ok {
-			return false, false
+		entries, next, step := r.visibleFrom(st, append(cursor, 0))
+		if _, ab, ok := step.Unwrap(); !ok {
+			return ab.Into[bool]()
 		}
 		type candidate struct {
 			at   ids.EpochMicros
@@ -209,15 +209,15 @@ func (r *streamRun) seekFill(c *runConsumer, t *runCTenant, limit int) (done, ok
 			id   [16]byte
 		}
 		var cands []candidate
-		end, missing := next == nil, false
+		end := next == nil
+		var g PreloadGather
 		for _, e := range entries {
 			if next != nil && bytes.Compare(e.Key, next) >= 0 {
 				break
 			}
 			_, _, at, seq, err := streamkey.DecodeStreamByVisibleAtKey(e.Key)
 			if err != nil {
-				r.err = err
-				return false, false
+				return Fault[bool](err)
 			}
 			if at > backfill.Until {
 				end = true
@@ -226,67 +226,68 @@ func (r *streamRun) seekFill(c *runConsumer, t *runCTenant, limit int) (done, ok
 			x := candidate{at: at, seq: seq}
 			v, err := streamkey.DecodeStreamByVisibleAtValue(e.Value)
 			if err != nil {
-				r.err = fmt.Errorf("stream %d: %w", s.id, err)
-				return false, false
+				return Fault[bool](fmt.Errorf("stream %d: %w", s.id, err))
 			}
 			if t.stats.SeekTakes(at, seq) {
 				if x.ev, err = consumerEvent(e.Key, v); err != nil {
-					r.err = err
-					return false, false
+					return Fault[bool](err)
 				}
 				x.id = v.EventID
 				dlq, err := consumerkey.ConsumerDLQByIDKey(c.id, t.tenant, v.EventID)
 				if err != nil {
-					r.err = err
-					return false, false
+					return Fault[bool](err)
 				}
 				skip, err := consumerkey.ConsumerSeekSkipKey(c.id, t.tenant, at, seq)
 				if err != nil {
-					r.err = err
-					return false, false
+					return Fault[bool](err)
 				}
-				_, inDLQ, ok1 := r.kv.lookup(dlq)
-				_, skipped, ok2 := r.kv.lookup(skip)
-				missing = missing || !ok1 || !ok2
-				x.take = (!inDLQ || defectOn(defectSeekRequeuesDLQ)) && !skipped
+				inDLQ, ab, ok1 := Gather(&g, r.kv.lookup(dlq))
+				if !ok1 && ab.IsFault() {
+					return ab.Into[bool]()
+				}
+				skipped, ab, ok2 := Gather(&g, r.kv.lookup(skip))
+				if !ok2 && ab.IsFault() {
+					return ab.Into[bool]()
+				}
+				if ok1 && ok2 {
+					x.take = (!inDLQ.IsSome() || defectOn(defectSeekRequeuesDLQ)) && !skipped.IsSome()
+				}
 				if defectOn(defectSeekKeepsReceipts) {
-					held, ok3, err := r.keptInProcess(c, t, v.EventID)
-					if err != nil {
-						r.err = err
-						return false, false
+					held, ab, ok3 := Gather(&g, r.keptInProcess(c, t, v.EventID))
+					if !ok3 && ab.IsFault() {
+						return ab.Into[bool]()
 					}
-					missing = missing || !ok3
-					x.take = x.take && !held
+					if ok3 {
+						x.take = x.take && !held
+					}
 				}
 			}
 			cands = append(cands, x)
 		}
-		if missing {
-			r.kv.missing = true
-			return false, false
+		if _, ab, ok := g.Done().Unwrap(); !ok {
+			return ab.Into[bool]()
 		}
 		for _, x := range cands {
 			if r.con.scanned >= r.c.cons.maxScan || (x.take && added == limit) {
-				return false, true
+				return Ready(false)
 			}
 			r.con.scanned++
 			if x.take {
-				if !r.addPending(c, t, x.id, x.ev) {
-					return false, false
+				if _, ab, ok := r.addPending(c, t, x.id, x.ev).Unwrap(); !ok {
+					return ab.Into[bool]()
 				}
 				added++
 			}
 			moveSeekCursor(&t.stats, x.at, x.seq)
 		}
 		if end {
-			return true, true
+			return Ready(true)
 		}
 		// The keys up to the last key that the window read are done, also
 		// when the run deleted them.
 		_, _, at, seq, err := streamkey.DecodeStreamByVisibleAtKey(next[:len(next)-1])
 		if err != nil {
-			r.err = err
-			return false, false
+			return Fault[bool](err)
 		}
 		moveSeekCursor(&t.stats, at, seq)
 	}
@@ -295,22 +296,21 @@ func (r *streamRun) seekFill(c *runConsumer, t *runCTenant, limit int) (done, ok
 // visibleFrom returns the visible events of t, a tenant of a Stream, from
 // the key pos of the index by visible_at, as the run changed them, and the
 // key from which the events go on after them, or nil when they end there.
-func (r *streamRun) visibleFrom(t *runTenant, pos []byte) (entries []commitrequest.KeyValue, next []byte, ok bool) {
-	if !r.kv.load(t.byVisible()) {
-		return nil, nil, false
+func (r *streamRun) visibleFrom(t *runTenant, pos []byte) (entries []commitrequest.KeyValue, next []byte, step Step[struct{}]) {
+	if _, ab, ok := r.kv.load(t.byVisible()).Unwrap(); !ok {
+		return nil, nil, ab.Into[struct{}]()
 	}
 	if from, next, holds := t.byVisible().From(pos, len(t.byVisible().Base())+len(t.byVisible().Inserted())); holds {
-		return from, next, true
+		return from, next, Ready(struct{}{})
 	}
 	w := kvcache.NewWindow(keyspace.Span{Start: pos, End: t.byVisible().Span().End})
 	r.kv.loads.wantLoose(w.Span(), walkWindow)
-	if !r.kv.load(w) {
-		return nil, nil, false
+	if _, ab, ok := r.kv.load(w).Unwrap(); !ok {
+		return nil, nil, ab.Into[struct{}]()
 	}
 	from, next, holds := w.From(pos, walkWindow)
 	if !holds {
-		r.err = fmt.Errorf("a window of the visible events from a key holds no key from it")
-		return nil, nil, false
+		return nil, nil, Fault[struct{}](fmt.Errorf("a window of the visible events from a key holds no key from it"))
 	}
 	for _, e := range from {
 		if !r.kv.deletes(e.Key) {
@@ -327,7 +327,7 @@ func (r *streamRun) visibleFrom(t *runTenant, pos []byte) (entries []commitreque
 			}
 		}
 	}
-	return entries, next, true
+	return entries, next, Ready(struct{}{})
 }
 
 // seekBackfill takes a step of the backfills of the SEEKs of c: it gives the
@@ -336,30 +336,32 @@ func (r *streamRun) visibleFrom(t *runTenant, pos []byte) (entries []commitreque
 // the tenant when it reaches its end: it deletes the key of the tenant
 // among them, and the keys of the events that left the DLQ, which the
 // backfill no longer reads. The run has More while a tenant had a backfill.
-func (r *streamRun) seekBackfill(c *runConsumer) {
+func (r *streamRun) seekBackfill(c *runConsumer) Step[struct{}] {
 	w := kvcache.NewWindow(consumerkey.ConsumerSeekSpan(c.id))
 	r.kv.loads.wantLoose(w.Span(), 1)
-	kv, found, ok := r.kv.first(w)
-	if !ok || !found {
-		return
+	fkv, ab, ok := r.kv.first(w).Unwrap()
+	if !ok {
+		return ab.Into[struct{}]()
+	}
+	kv, found := fkv.Get()
+	if !found {
+		return Ready(struct{}{})
 	}
 	_, tenant, err := consumerkey.DecodeConsumerSeekKey(kv.Key)
 	if err != nil {
-		r.err = err
-		return
+		return Fault[struct{}](err)
 	}
-	t, ok := r.ctenant(c, tenant)
+	t, ab, ok := r.ctenant(c, tenant).Unwrap()
 	if !ok {
-		return
+		return ab.Into[struct{}]()
 	}
 	if !t.stats.SeekBackfill.IsSome() {
-		r.err = fmt.Errorf("consumer %d has a tenant among the tenants whose SEEK goes on, and its counts have no backfill", c.id)
-		return
+		return Fault[struct{}](fmt.Errorf("consumer %d has a tenant among the tenants whose SEEK goes on, and its counts have no backfill", c.id))
 	}
 	r.sched.More = true
-	done, ok := r.seekFill(c, t, commitrequest.MaxBackfilledEvents())
+	done, ab, ok := r.seekFill(c, t, commitrequest.MaxBackfilledEvents()).Unwrap()
 	if !ok {
-		return
+		return ab.Into[struct{}]()
 	}
 	// The cursor moved, or the backfill ended: events that waited after the
 	// cursor can be delivered now.
@@ -367,12 +369,12 @@ func (r *streamRun) seekBackfill(c *runConsumer) {
 	if done {
 		skip, err := consumerkey.ConsumerSeekSkipSpan(c.id, t.tenant)
 		if err != nil {
-			r.err = err
-			return
+			return Fault[struct{}](err)
 		}
 		r.kv.truncateRange(skip)
 		endSeekBackfill(&t.stats)
 		r.cdel(kv.Key)
 	}
 	r.putCStats(c, t)
+	return Ready(struct{}{})
 }

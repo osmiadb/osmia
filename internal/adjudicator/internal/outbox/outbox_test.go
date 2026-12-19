@@ -76,7 +76,7 @@ type fakeTarget struct {
 	wanted   int
 }
 
-func (f *fakeTarget) OutboxPaused() bool                     { return f.paused }
+func (f *fakeTarget) OutboxPaused() bool                      { return f.paused }
 func (f *fakeTarget) ReceiverFenced(dst keyspace.Tenant) bool { return f.fenced[dst] }
 func (f *fakeTarget) WantTarget(l *kvstage.Loads, _ logentry.StreamID, _ keyspace.Tenant) {
 	f.wanted++

@@ -201,7 +201,7 @@ func TestSubqueryAndPathRefsCarryNoQueryOrExpr(t *testing.T) {
 
 	t.Run("negative", func(t *testing.T) {
 		type badSlice struct{ Xs []*Expr }
-		type badOpt struct{ V opt.Val[*Expr] }
+		type badOpt struct{ V opt.Val[Expr] }
 		type badMapKey struct{ M map[*Query]int }
 		type okWrapper struct {
 			E opt.Val[EvalExpr]

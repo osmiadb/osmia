@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 )
 
 // The tests in this file create, change, and drop Schedules, and read their

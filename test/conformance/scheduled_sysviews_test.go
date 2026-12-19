@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 )
 
 // columnsOf returns the columns of the view v with the names names, as a SELECT of them

@@ -3,8 +3,8 @@ package conformance
 import (
 	"testing"
 
-	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 )
 
 // errorSizeLimit is the limit on the bytes of the message and the metadata

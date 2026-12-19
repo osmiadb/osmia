@@ -132,8 +132,8 @@ func (s *fakeShard) WaitApplied(context.Context) error { return nil }
 func (s *fakeShard) View() (KVView, error)             { return s.kv.snapshot(), nil }
 
 type fakePlacement struct {
-	mu  sync.Mutex
-	m   shardmap.Map
+	mu    sync.Mutex
+	m     shardmap.Map
 	mapFn func(shardmap.Map, keyspace.Tenant) (ids.ShardID, error)
 }
 

@@ -1,0 +1,156 @@
+package main
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestPrepareArgs(t *testing.T) {
+	cases := []struct {
+		name        string
+		raw         []string
+		raceLDFlags string
+		wantArgs    []string
+		wantVerbose bool
+		wantErr     bool
+	}{
+		{
+			name:    "empty",
+			wantErr: true,
+		},
+		{
+			name:     "strips leading double dash and adds json",
+			raw:      []string{"--", "-count=1", "./pkg"},
+			wantArgs: []string{"-json", "-count=1", "./pkg"},
+		},
+		{
+			name:        "injects race ldflags only when race is set",
+			raw:         []string{"-count=1", "./pkg"},
+			raceLDFlags: "-linkmode=external",
+			wantArgs:    []string{"-json", "-count=1", "./pkg"},
+		},
+		{
+			name:        "injects race ldflags with race",
+			raw:         []string{"-race", "-count=1", "./pkg"},
+			raceLDFlags: "-linkmode=external",
+			wantArgs:    []string{"-json", "-ldflags=-linkmode=external", "-race", "-count=1", "./pkg"},
+		},
+		{
+			name:        "merges existing ldflags equals form",
+			raw:         []string{"-race", "-ldflags=-s", "./pkg"},
+			raceLDFlags: "-linkmode=external",
+			wantArgs:    []string{"-json", "-race", "-ldflags=-s -linkmode=external", "./pkg"},
+		},
+		{
+			name:        "merges existing ldflags separate form",
+			raw:         []string{"-race", "-ldflags", "-s", "./pkg"},
+			raceLDFlags: "-linkmode=external",
+			wantArgs:    []string{"-json", "-race", "-ldflags", "-s -linkmode=external", "./pkg"},
+		},
+		{
+			name:        "stops flag scan at -args",
+			raw:         []string{"-v", "./pkg", "-args", "-race"},
+			raceLDFlags: "-linkmode=external",
+			wantArgs:    []string{"-json", "-v", "./pkg", "-args", "-race"},
+			wantVerbose: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := prepareArgs(tc.raw, tc.raceLDFlags)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("prepareArgs: %v", err)
+			}
+			if !slices.Equal(got.args, tc.wantArgs) {
+				t.Errorf("args = %q, want %q", got.args, tc.wantArgs)
+			}
+			if got.verbose != tc.wantVerbose {
+				t.Errorf("verbose = %t, want %t", got.verbose, tc.wantVerbose)
+			}
+		})
+	}
+}
+
+func TestConsumeEvents(t *testing.T) {
+	stream := strings.Join([]string{
+		`{"Action":"start","Package":"example.com/p"}`,
+		`{"Action":"run","Package":"example.com/p","Test":"TestPass"}`,
+		`{"Action":"output","Package":"example.com/p","Test":"TestPass","Output":"pass noise\n"}`,
+		`{"Action":"pass","Package":"example.com/p","Test":"TestPass"}`,
+		`{"Action":"run","Package":"example.com/p","Test":"TestFail"}`,
+		`{"Action":"output","Package":"example.com/p","Test":"TestFail","Output":"boom\n"}`,
+		`{"Action":"fail","Package":"example.com/p","Test":"TestFail"}`,
+		`{"Action":"output","Package":"example.com/p","Output":"FAIL\texample.com/p\t0.01s\n"}`,
+		`{"Action":"fail","Package":"example.com/p"}`,
+	}, "\n") + "\n"
+
+	var stdout, stderr bytes.Buffer
+	summary, err := consumeEvents(strings.NewReader(stream), false, &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("consumeEvents: %v", err)
+	}
+	if summary.runs != 2 {
+		t.Errorf("runs = %d, want 2", summary.runs)
+	}
+	if strings.Contains(stdout.String(), "pass noise") {
+		t.Errorf("unexpected passing test output in stdout: %q", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "boom\n") {
+		t.Errorf("missing failing test output in stdout: %q", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "FAIL\texample.com/p\t0.01s\n") {
+		t.Errorf("missing package summary in stdout: %q", stdout.String())
+	}
+}
+
+func writeSamplePackage(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod": "module example.com/sample\n\ngo 1.27\n",
+		"sample_test.go": `package sample
+
+import "testing"
+
+func TestOK(t *testing.T) {}
+`,
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func TestRunNormalSucceedsAndZeroRunFails(t *testing.T) {
+	dir := writeSamplePackage(t)
+	t.Chdir(dir)
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"-count=1", "-run", "^TestOK$", "."}, "", &stdout, &stderr); code != 0 {
+		t.Fatalf("normal run exited %d; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "ok  \texample.com/sample") {
+		t.Errorf("normal run missing package ok line: %q", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"-count=1", "-run", "^TestDoesNotExist$", "."}, "", &stdout, &stderr); code == 0 {
+		t.Fatalf("zero-run exited 0; stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "zero tests ran") {
+		t.Errorf("zero-run stderr = %q, want message containing %q", stderr.String(), "zero tests ran")
+	}
+}

@@ -269,10 +269,10 @@ type parser struct {
 	// params counts the occurrences of the parameters, and paramNames holds
 	// the name of each parameter once, in the order of their first
 	// occurrences.
-	params     int
+	params      int
 	paramNames  []string
 	paramTokens []*Param
-	paramSeen  map[string]struct{}
+	paramSeen   map[string]struct{}
 	// depth is the level of nesting at the current place, without the items
 	// of the FROM of the queries around it.
 	depth int

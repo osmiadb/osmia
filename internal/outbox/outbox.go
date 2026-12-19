@@ -120,8 +120,8 @@ type Send struct {
 	Kind    outboxkey.OutboxTargetKind
 	Name    opt.Val[dberr.Ident]
 	Catalog logentry.LSN
-	After     time.Time
-	Events    []commitrequest.OutboxDeliverEvent
+	After   time.Time
+	Events  []commitrequest.OutboxDeliverEvent
 }
 
 // Receipt is what the receiver did with the events of a Send: what it did

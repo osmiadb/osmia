@@ -249,8 +249,10 @@ func valueToSyntax(v Value) syntax.Expr {
 			}
 			return &syntax.Literal{Kind: syntax.LiteralDecimal, Text: syntax.NewLiteralText(text)}
 		},
-		Float64:   none,
-		String:    func() syntax.Expr { return &syntax.Literal{Kind: syntax.LiteralString, Text: syntax.NewLiteralText(v.Str)} },
+		Float64: none,
+		String: func() syntax.Expr {
+			return &syntax.Literal{Kind: syntax.LiteralString, Text: syntax.NewLiteralText(v.Str)}
+		},
 		Bytes:     none,
 		Uuid:      none,
 		Timestamp: none,

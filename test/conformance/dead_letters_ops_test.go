@@ -7,8 +7,8 @@ import (
 	"time"
 
 	"connectrpc.com/connect/v2"
-	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 )
 
 // The tests in this file move events to the DLQ of a Consumer with Consume

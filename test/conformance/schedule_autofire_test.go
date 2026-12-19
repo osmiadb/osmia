@@ -734,7 +734,7 @@ func TestScheduleAutofirePausesAndResumes(t *testing.T) {
 				t.Fatalf("with the cron tick of %v pending, the state is %v, want 4 skipped, STILL_RUNNING, up to %v", at(14*time.Minute), got, at(16*time.Minute))
 			}
 			cl.execDDL(t, sqlStep("ALTER SCHEDULE s SET (cron = '0 * * * *', time_zone = 'Asia/Kolkata')"))
-			if got := cl.scheduleStat(t, "s", "next_at"); !atOf(got[0]).Equal(at(30*time.Minute)) {
+			if got := cl.scheduleStat(t, "s", "next_at"); !atOf(got[0]).Equal(at(30 * time.Minute)) {
 				t.Fatalf("after the ALTER to the hours of Asia/Kolkata, next_at is %v, want %v", got[0], at(30*time.Minute))
 			}
 		},

@@ -9,7 +9,6 @@ import (
 	"unicode"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
-	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -20,11 +19,11 @@ import (
 type exprFunc func(ev *evaluator, args []syntax.Expr, want types.Type) (outcome, error)
 
 // listFuncs holds the model of each scalar function of the list of the
-// functions that the load sends, and None for the other functions. The
+// functions that the load sends, and nil for the other functions. The
 // model evaluates the aggregate functions and last_insert_value apart. A
 // function that the load starts to send gets its model here, and its forms
 // in exprForms.
-var listFuncs functions.FunctionTable[opt.Val[exprFunc]]
+var listFuncs functions.FunctionTable[exprFunc]
 
 // formFuncs holds the model of COALESCE and NULLIF, which a statement writes
 // as calls, and which are not functions of the list, by their names in
@@ -32,55 +31,54 @@ var listFuncs functions.FunctionTable[opt.Val[exprFunc]]
 var formFuncs map[string]exprFunc
 
 func init() {
-	none := opt.None[exprFunc]()
-	listFuncs = functions.NewFunctionTable(functions.Cases[opt.Val[exprFunc]]{
-		NonNull:             opt.Some[exprFunc](nonNullFunc),
-		Lower:               opt.Some[exprFunc](mapFunc(unicode.ToLower)),
-		Upper:               opt.Some[exprFunc](mapFunc(unicode.ToUpper)),
-		CharLength:          opt.Some[exprFunc](lengthOf(types.String)),
-		ByteLength:          opt.Some[exprFunc](lengthOf(0)),
-		Trim:                opt.Some[exprFunc](trimFunc),
-		Substring:           opt.Some[exprFunc](substringFunc),
-		Abs:                 opt.Some[exprFunc](absFunc),
-		Round:               opt.Some[exprFunc](roundFunc(false)),
-		RoundHalfEven:       opt.Some[exprFunc](roundFunc(true)),
-		Now:                 opt.Some[exprFunc](volatileFunc(types.Timestamp)),
-		ToDate:              opt.Some[exprFunc](toDateFunc),
-		ToTimestamp:         opt.Some[exprFunc](toTimestampFunc),
-		ParseTimestamp:      opt.Some[exprFunc](parseTimestampFunc),
-		DateTrunc:           opt.Some[exprFunc](dateTruncFunc),
-		TimeBucket:          opt.Some[exprFunc](timeBucketFunc),
-		DatePart:            opt.Some[exprFunc](datePartFunc),
-		AddMonths:           opt.Some[exprFunc](addMonthsFunc),
-		JsonValue:           opt.Some[exprFunc](jsonRead(stringType, jsonValueOf)),
-		JsonQuery:           opt.Some[exprFunc](jsonRead(jsonType, jsonQueryOf)),
-		JsonExists:          opt.Some[exprFunc](jsonRead(boolType, jsonExistsOf)),
-		JsonObject:          opt.Some[exprFunc](jsonBuildFunc(true)),
-		JsonArray:           opt.Some[exprFunc](jsonBuildFunc(false)),
-		JsonContains:        opt.Some[exprFunc](jsonContainsFunc),
-		JsonSet:             opt.Some[exprFunc](jsonSetFunc),
-		JsonRemove:          opt.Some[exprFunc](jsonRemoveFunc),
-		Has:                 opt.Some[exprFunc](hasFunc),
-		HasAny:              opt.Some[exprFunc](hasSetFunc(false)),
-		HasAll:              opt.Some[exprFunc](hasSetFunc(true)),
-		Length:              opt.Some[exprFunc](lengthFunc),
-		MapContainsKey:      none,
-		MapKeys:             none,
-		Uuidv7:              opt.Some[exprFunc](volatileFunc(types.UUID)),
-		Uuidv4:              none,
-		LastInsertValue:     none,
-		Count:               none,
-		Sum:                 none,
-		Avg:                 none,
-		Min:                 none,
-		Max:                 none,
-		Percentile:          none,
-		ApproxCountDistinct: none,
-		ApproxPercentile:    none,
-		Unnest:              none,
-		DeadLetters:         none,
-		ScheduledEvents:     none,
-		UnsettledEvents:     none,
+	listFuncs = functions.NewFunctionTable(functions.Cases[exprFunc]{
+		NonNull:             nonNullFunc,
+		Lower:               mapFunc(unicode.ToLower),
+		Upper:               mapFunc(unicode.ToUpper),
+		CharLength:          lengthOf(types.String),
+		ByteLength:          lengthOf(0),
+		Trim:                trimFunc,
+		Substring:           substringFunc,
+		Abs:                 absFunc,
+		Round:               roundFunc(false),
+		RoundHalfEven:       roundFunc(true),
+		Now:                 volatileFunc(types.Timestamp),
+		ToDate:              toDateFunc,
+		ToTimestamp:         toTimestampFunc,
+		ParseTimestamp:      parseTimestampFunc,
+		DateTrunc:           dateTruncFunc,
+		TimeBucket:          timeBucketFunc,
+		DatePart:            datePartFunc,
+		AddMonths:           addMonthsFunc,
+		JsonValue:           jsonRead(stringType, jsonValueOf),
+		JsonQuery:           jsonRead(jsonType, jsonQueryOf),
+		JsonExists:          jsonRead(boolType, jsonExistsOf),
+		JsonObject:          jsonBuildFunc(true),
+		JsonArray:           jsonBuildFunc(false),
+		JsonContains:        jsonContainsFunc,
+		JsonSet:             jsonSetFunc,
+		JsonRemove:          jsonRemoveFunc,
+		Has:                 hasFunc,
+		HasAny:              hasSetFunc(false),
+		HasAll:              hasSetFunc(true),
+		Length:              lengthFunc,
+		MapContainsKey:      nil,
+		MapKeys:             nil,
+		Uuidv7:              volatileFunc(types.UUID),
+		Uuidv4:              nil,
+		LastInsertValue:     nil,
+		Count:               nil,
+		Sum:                 nil,
+		Avg:                 nil,
+		Min:                 nil,
+		Max:                 nil,
+		Percentile:          nil,
+		ApproxCountDistinct: nil,
+		ApproxPercentile:    nil,
+		Unnest:              nil,
+		DeadLetters:         nil,
+		ScheduledEvents:     nil,
+		UnsettledEvents:     nil,
 	})
 	formFuncs = map[string]exprFunc{
 		"coalesce": coalesceFunc,
@@ -93,7 +91,8 @@ func init() {
 func funcOf(name string) (exprFunc, bool) {
 	name = strings.ToLower(name)
 	if f, ok := functions.Lookup(name); ok {
-		return listFuncs.Get(f).Get()
+		fn := listFuncs.Get(f)
+		return fn, fn != nil
 	}
 	f, ok := formFuncs[name]
 	return f, ok

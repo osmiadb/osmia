@@ -408,6 +408,7 @@ func walkReverse(it *Iter, bounds base.Range) ([]base.Item, error) {
 	}
 	return items, nil
 }
+
 // not empty, and that two pieces that touch have different numbers.
 func checkPieces(d *Deletions) error {
 	for i := range d.Len() {

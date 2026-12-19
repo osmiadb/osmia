@@ -163,7 +163,7 @@ func (b *bitvec) denseNext1(nodeID uint32, fromByte int) (int, bool) {
 
 // bitWriter appends bits into a byte slice in little-endian bit order.
 type bitWriter struct {
-	buf  []byte
+	buf   []byte
 	nbits uint32
 }
 

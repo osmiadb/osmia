@@ -70,22 +70,22 @@ func (s *state) scan(lower, upper []byte, fn func(key, value []byte) error) erro
 	return nil
 }
 
-func (s *state) Put(key, value []byte) error                        { s.keys[string(key)] = value; return nil }
-func (s *state) Delete(key []byte) error                            { delete(s.keys, string(key)); return nil }
-func (s *state) PutRow(key, value []byte, _ txn.Rows) error         { return s.Put(key, value) }
-func (s *state) DeleteRow(key []byte, _ txn.Rows) error             { return s.Delete(key) }
-func (s *state) DeleteRange([]byte, opt.Val[[]byte]) error          { return nil }
-func (s *state) Wrote([]byte) bool                                  { return false }
-func (s *state) Lookup(key []byte) ([]byte, bool, error)            { return s.get(key) }
-func (s *state) Require(txn.Precondition)                           {}
-func (s *state) Truncated(*catalog.Table, tenant.Key)               {}
-func (s *state) HasTruncated(catalog.ObjectID, tenant.Key) bool     { return false }
-func (s *state) Columnar() (txn.Columnar, bool)                     { return nil, false }
+func (s *state) Put(key, value []byte) error                    { s.keys[string(key)] = value; return nil }
+func (s *state) Delete(key []byte) error                        { delete(s.keys, string(key)); return nil }
+func (s *state) PutRow(key, value []byte, _ txn.Rows) error     { return s.Put(key, value) }
+func (s *state) DeleteRow(key []byte, _ txn.Rows) error         { return s.Delete(key) }
+func (s *state) DeleteRange([]byte, opt.Val[[]byte]) error      { return nil }
+func (s *state) Wrote([]byte) bool                              { return false }
+func (s *state) Lookup(key []byte) ([]byte, bool, error)        { return s.get(key) }
+func (s *state) Require(txn.Precondition)                       {}
+func (s *state) Truncated(*catalog.Table, tenant.Key)           {}
+func (s *state) HasTruncated(catalog.ObjectID, tenant.Key) bool { return false }
+func (s *state) Columnar() (txn.Columnar, bool)                 { return nil, false }
 func (s *state) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
 	return false, nil
 }
-func (s *state) Cursor() (txn.ReadCursor, error)                    { return nil, errors.New("state has no cursor") }
-func (s *state) RemainingReadRecord() int64                         { return account.ReadRecordMax }
+func (s *state) Cursor() (txn.ReadCursor, error) { return nil, errors.New("state has no cursor") }
+func (s *state) RemainingReadRecord() int64      { return account.ReadRecordMax }
 
 func (s *state) ScanReverse(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	var in []string

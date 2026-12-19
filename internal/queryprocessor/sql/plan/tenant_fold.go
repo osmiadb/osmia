@@ -295,23 +295,29 @@ func bitmapReadsRow(e BitmapPredicate, reads func(bind.EvalExpr) bool) bool {
 			slices.ContainsFunc(hi, func(b scanplan.Bound[bind.EvalExpr]) bool { return reads(b.Value) })
 	}
 	return MatchBitmapPredicate(e, BitmapPredicateCases[bool]{
-		And:          func(p *AndPred) bool { return slices.ContainsFunc(p.Children, func(ch BitmapPredicate) bool { return bitmapReadsRow(ch, reads) }) },
-		Or:           func(p *OrPred) bool { return slices.ContainsFunc(p.Children, func(ch BitmapPredicate) bool { return bitmapReadsRow(ch, reads) }) },
-		Not:          func(p *NotPred) bool { return bitmapReadsRow(p.Child, reads) },
-		Optional:     func(p *OptionalPred) bool { return bitmapReadsRow(p.Pred, reads) },
-		Eq:           func(p *EqPred) bool { return reads(p.Value) },
-		In:           func(p *InPred) bool { return slices.ContainsFunc(p.Values, reads) },
-		InQuery:      func(p *InQueryPred) bool { return reads(p.Query) },
-		InArray:      func(p *InArrayPred) bool { return reads(p.Array) },
-		Range:        func(p *RangePred) bool { return len(p.Arith) > 0 || boundReads(p.Lower, p.Upper) },
-		IsNull:       func(*IsNullPred) bool { return false },
-		Has:          func(p *HasPred) bool { return reads(p.Value) },
-		HasAny:       func(p *HasAnyPred) bool { return reads(p.Value) },
-		HasAll:       func(p *HasAllPred) bool { return reads(p.Value) },
-		PK:           func(p *PKPred) bool { return rangeReadsRow(p.KeyRange, reads) },
-		Unique:       func(p *UniquePred) bool { return rangeReadsRow(p.KeyRange, reads) },
-		Link:         func(*LinkPred) bool { return false },
-		NotDistinct:  func(p *NotDistinctPred) bool { return reads(p.Value) || bitmapReadsRow(p.Eq, reads) || bitmapReadsRow(p.Null, reads) },
+		And: func(p *AndPred) bool {
+			return slices.ContainsFunc(p.Children, func(ch BitmapPredicate) bool { return bitmapReadsRow(ch, reads) })
+		},
+		Or: func(p *OrPred) bool {
+			return slices.ContainsFunc(p.Children, func(ch BitmapPredicate) bool { return bitmapReadsRow(ch, reads) })
+		},
+		Not:      func(p *NotPred) bool { return bitmapReadsRow(p.Child, reads) },
+		Optional: func(p *OptionalPred) bool { return bitmapReadsRow(p.Pred, reads) },
+		Eq:       func(p *EqPred) bool { return reads(p.Value) },
+		In:       func(p *InPred) bool { return slices.ContainsFunc(p.Values, reads) },
+		InQuery:  func(p *InQueryPred) bool { return reads(p.Query) },
+		InArray:  func(p *InArrayPred) bool { return reads(p.Array) },
+		Range:    func(p *RangePred) bool { return len(p.Arith) > 0 || boundReads(p.Lower, p.Upper) },
+		IsNull:   func(*IsNullPred) bool { return false },
+		Has:      func(p *HasPred) bool { return reads(p.Value) },
+		HasAny:   func(p *HasAnyPred) bool { return reads(p.Value) },
+		HasAll:   func(p *HasAllPred) bool { return reads(p.Value) },
+		PK:       func(p *PKPred) bool { return rangeReadsRow(p.KeyRange, reads) },
+		Unique:   func(p *UniquePred) bool { return rangeReadsRow(p.KeyRange, reads) },
+		Link:     func(*LinkPred) bool { return false },
+		NotDistinct: func(p *NotDistinctPred) bool {
+			return reads(p.Value) || bitmapReadsRow(p.Eq, reads) || bitmapReadsRow(p.Null, reads)
+		},
 		TupleInQuery: func(p *TupleInQueryPred) bool { return reads(p.Query) },
 		SemiJoin:     func(p *SemiJoinPred) bool { return bitmapReadsRow(p.Leaf, reads) },
 	})

@@ -65,7 +65,7 @@ func TestExportedPlanStructsCarryNoBoundASTOrNested(t *testing.T) {
 
 	t.Run("negative", func(t *testing.T) {
 		type badSlice struct{ Xs []*bind.Expr }
-		type badOpt struct{ V opt.Val[*bind.Expr] }
+		type badOpt struct{ V opt.Val[bind.Expr] }
 		type badMapKey struct{ M map[*bind.Query]int }
 		type badMapVal struct{ M map[int]*bind.SemiJoin }
 		type okWrapper struct {

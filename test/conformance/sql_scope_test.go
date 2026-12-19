@@ -6,8 +6,8 @@ import (
 
 	"connectrpc.com/connect/v2"
 
-	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/defs/reservedwords"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 )
 
 // The tests in this file check the syntax that the DB does not have, and the

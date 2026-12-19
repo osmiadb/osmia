@@ -192,7 +192,7 @@ type OutboxDeliver struct {
 	// the request.
 	Name   opt.Val[dberr.Ident]
 	Limits StreamLimits
-	Events    []OutboxDeliverEvent
+	Events []OutboxDeliverEvent
 }
 
 // OutboxDeliverKind is what an OutboxDeliver did with one event.

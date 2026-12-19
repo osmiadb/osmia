@@ -419,26 +419,31 @@ func (n *Node) transition(ctx context.Context, sh *shardUnit, catalogVersion log
 	if err != nil {
 		return err
 	}
-	if due, ok := ans.NextDue.Get(); ans.Kind == commitrequest.Committed && ok {
-		n.transitions.pend(due)
-	}
-	switch ans.Kind {
-	case commitrequest.Committed:
-		if ans.LSN != 0 {
-			adj.Release(ans.Ticket)
-			if room, ok := outbox.RoomOf(sh.id, op); ok {
-				n.outbox.WakeRoom(room)
-			}
-			return nil
-		}
-	case commitrequest.Unknown:
-		return ans.Err
-	case commitrequest.BuildAgain, commitrequest.Aborted:
+	finish := func(commitrequest.Answer) error {
 		// The catalog changed, or the request lost to another: the next
 		// pass reads the state again.
+		n.transitions.finish(w)
+		return nil
 	}
-	n.transitions.finish(w)
-	return nil
+	return ans.Match(commitrequest.AnswerCases[error]{
+		Committed: func(ans commitrequest.Answer) error {
+			if due, ok := ans.NextDue.Get(); ok {
+				n.transitions.pend(due)
+			}
+			if ans.LSN != 0 {
+				adj.Release(ans.Ticket)
+				if room, ok := outbox.RoomOf(sh.id, op); ok {
+					n.outbox.WakeRoom(room)
+				}
+				return nil
+			}
+			n.transitions.finish(w)
+			return nil
+		},
+		Aborted:    finish,
+		BuildAgain: finish,
+		Unknown:    unknownErr,
+	})
 }
 
 // retireStep is the step of the pass of the retirement of the positions,
@@ -602,19 +607,24 @@ func (n *Node) retire(ctx context.Context, sh *shardUnit, v *statemachine.View, 
 	if err != nil {
 		return err
 	}
-	switch ans.Kind {
-	case commitrequest.Committed:
-		adj.Release(ans.Ticket)
-		if len(d.Ranges) == maxRetiredRanges {
-			return nil
-		}
-	case commitrequest.Unknown:
-		return ans.Err
-	case commitrequest.Aborted, commitrequest.BuildAgain:
+	retry := func(commitrequest.Answer) error {
 		n.retirement.retry = true
+		n.retirement.finish(w)
+		return nil
 	}
-	n.retirement.finish(w)
-	return nil
+	return ans.Match(commitrequest.AnswerCases[error]{
+		Committed: func(ans commitrequest.Answer) error {
+			adj.Release(ans.Ticket)
+			if len(d.Ranges) == maxRetiredRanges {
+				return nil
+			}
+			n.retirement.finish(w)
+			return nil
+		},
+		Aborted:    retry,
+		BuildAgain: retry,
+		Unknown:    unknownErr,
+	})
 }
 
 // setNextTransition sets the time of the next transition of sh, after the

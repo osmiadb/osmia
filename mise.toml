@@ -1,0 +1,50 @@
+[tools]
+golangci-lint = "2.15.0"
+
+[tasks.gate]
+description = "Run formatting, vet -printf, and all static checks on default and osmiatest builds"
+run = """
+set -euo pipefail
+bad=$(gofmt -l . | grep -v '/testdata/' || true)
+if [ -n "$bad" ]; then
+  echo "unformatted Go files:" >&2
+  printf '%s\n' "$bad" >&2
+  exit 1
+fi
+go vet -printf -printf.funcs=github.com/osmiadb/osmia/internal/dberr.Sprintf ./internal/...
+go run ./tools/archcheck
+go run ./tools/detcheck ./internal/... ./cmd/...
+GOFLAGS=-tags=osmiatest go run ./tools/detcheck ./internal/... ./cmd/...
+go run ./tools/testcheck ./...
+GOFLAGS=-tags=osmiatest go run ./tools/testcheck ./...
+go run ./tools/msgcheck ./...
+GOFLAGS=-tags=osmiatest go run ./tools/msgcheck ./...
+go run ./tools/optcheck ./...
+GOFLAGS=-tags=osmiatest go run ./tools/optcheck ./...
+go run ./tools/doccheck
+go run ./tools/doccheck -sql
+"""
+
+[tasks.lint]
+description = "Run golangci-lint"
+run = "golangci-lint run"
+
+[tasks.test]
+description = "Run go test via tools/testrun (fails if zero tests run)"
+run = "go run ./tools/testrun --"
+
+[tasks.test-race]
+description = "Run go test -race via tools/testrun using optional mise.local.toml env"
+run = "go run ./tools/testrun -- -race"
+
+[tasks.test-bgfree]
+description = "Run background-free race tests on packages importing internal/testkit/backgroundtest"
+run = """
+set -euo pipefail
+pkgs=$(git grep -l '"github.com/osmiadb/osmia/internal/testkit/backgroundtest"' -- internal/ test/ | xargs -r -n1 dirname | sort -u | sed 's|^|./|')
+go run ./tools/testrun -- -tags osmiatest -race -count=1 $pkgs -args -background-free
+"""
+
+[tasks.test-harness]
+description = "Run fixed TestShortRun harness suite with -processes"
+run = "go run ./tools/testrun -- -tags osmiatest -timeout 60m -count=1 -run '^TestShortRun$' ./test/harness -args -processes"

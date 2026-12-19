@@ -919,35 +919,43 @@ func (n *Node) initOrLoadShardMap(ctx context.Context) (shardmap.Map, error) {
 	if err := n.validateShardMapOwnership(sm); err != nil {
 		return shardmap.Map{}, err
 	}
-	adj, err := n.meta.leading()
-	if err != nil {
-		return shardmap.Map{}, err
-	}
-	ans, err := adj.Commit(ctx, commitrequest.Request{
-		Snapshot:           lsn,
-		Reads:              []commitrequest.Range{commitrequest.Point(key)},
-		Writes:             []commitrequest.Range{commitrequest.Point(key)},
-		Mutations:          []logentry.Mutation{logentry.TablePut{Key: key, Value: data}},
-		BaseCatalogVersion: ids.CatalogVersion(catVer),
-	})
-	if err != nil {
-		return shardmap.Map{}, err
-	}
-	if ans.Kind != commitrequest.Committed {
+	unexpected := func(ans commitrequest.Answer) error {
 		if ans.Err != nil {
-			return shardmap.Map{}, ans.Err
+			return ans.Err
 		}
-		return shardmap.Map{}, fmt.Errorf("persist initial shard map got answer %d", ans.Kind)
+		return fmt.Errorf("persist initial shard map got answer %d", ans.Kind)
 	}
-	defer adj.Release(ans.Ticket)
-	select {
-	case <-n.meta.machine.Views().Wait(ans.LSN):
-		return sm, nil
-	case <-n.stopCh:
-		return shardmap.Map{}, n.failureErr()
-	case <-ctx.Done():
-		return shardmap.Map{}, ctx.Err()
+	if _, err := (shardCommitter{
+		sh: n.meta,
+		build: func(context.Context) (commitrequest.Request, bool, error) {
+			return commitrequest.Request{
+				Snapshot:           lsn,
+				Reads:              []commitrequest.Range{commitrequest.Point(key)},
+				Writes:             []commitrequest.Range{commitrequest.Point(key)},
+				Mutations:          []logentry.Mutation{logentry.TablePut{Key: key, Value: data}},
+				BaseCatalogVersion: ids.CatalogVersion(catVer),
+			}, true, nil
+		},
+		aborted: unexpected,
+		buildAgain: func(_ context.Context, ans commitrequest.Answer) (bool, error) {
+			return false, unexpected(ans)
+		},
+		committed: func(ctx context.Context, ans commitrequest.Answer) error {
+			select {
+			case <-n.meta.machine.Views().Wait(ans.LSN):
+				return nil
+			case <-n.stopCh:
+				return n.failureErr()
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+		unknown:      unknownErr,
+		beforeCommit: nil,
+	}).commit(ctx); err != nil {
+		return shardmap.Map{}, err
 	}
+	return sm, nil
 }
 
 func (n *Node) validateShardMapOwnership(sm shardmap.Map) error {

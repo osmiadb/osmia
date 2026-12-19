@@ -49,6 +49,13 @@
 // so a string literal, a keyword, an alias, or the name of a query of WITH
 // that is equal to a renamed name stays as it is.
 //
+// The model chooses its rule for a type of SQL, a form of an operator, and
+// a function of the list with the tables of the generated definitions
+// (sqltypes.Cases, operators.FormKernels, and functions.NewFunctionTable),
+// and for a node of the syntax tree with a switch that names every value.
+// So a type, a form, or a function that the definitions add does not
+// compile until the model gives its rule, or says that it does not run it.
+//
 // The model holds no state of the server that the rules of SQL do not
 // decide: the numbers of AUTO_INCREMENT (TxOptions.Number), the values of
 // NOW() and uuidv7() (Volatile), the keys and the entries of the Table /

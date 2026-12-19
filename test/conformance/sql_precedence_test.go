@@ -7,6 +7,7 @@ import (
 	"unicode/utf8"
 
 	"connectrpc.com/connect/v2"
+	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 )
 
@@ -56,29 +57,33 @@ const (
 	assocNone
 )
 
-// mtype is a type of the model of the operators. An Array, a Map, and a
-// Struct have a type for each type of their elements, their values, or
-// their field.
-type mtype uint8
+// mtype is a type of the model of the operators: a type of the list of the
+// types of SQL, and for an Array, a Map, and a Struct, the type of their
+// elements, of their values, or of their field. A type without parts has
+// the zero part.
+type mtype struct {
+	kind, part sqltypes.Type
+}
 
-const (
-	mInt mtype = iota + 1
-	mBool
-	mStr
-	mArrInt
-	mArrStr
-	mArrBool
-	mMapInt
-	mMapStr
-	mMapBool
-	mRecInt
-	mRecStr
-	mRecBool
-	mJSON
+// The types of the model.
+var (
+	mInt     = mtype{kind: sqltypes.Int64}
+	mBool    = mtype{kind: sqltypes.Bool}
+	mStr     = mtype{kind: sqltypes.String}
+	mArrInt  = mtype{kind: sqltypes.Array, part: sqltypes.Int64}
+	mArrStr  = mtype{kind: sqltypes.Array, part: sqltypes.String}
+	mArrBool = mtype{kind: sqltypes.Array, part: sqltypes.Bool}
+	mMapInt  = mtype{kind: sqltypes.Map, part: sqltypes.Int64}
+	mMapStr  = mtype{kind: sqltypes.Map, part: sqltypes.String}
+	mMapBool = mtype{kind: sqltypes.Map, part: sqltypes.Bool}
+	mRecInt  = mtype{kind: sqltypes.Struct, part: sqltypes.Int64}
+	mRecStr  = mtype{kind: sqltypes.Struct, part: sqltypes.String}
+	mRecBool = mtype{kind: sqltypes.Struct, part: sqltypes.Bool}
+	mJSON    = mtype{kind: sqltypes.Json}
 )
 
 // ordered reports whether the values of t have an order.
-func (t mtype) ordered() bool { return t == mInt || t == mBool || t == mStr }
+func (t mtype) ordered() bool { return t.kind.Order() }
 
 // mval is a value of the model: NULL, or a value of its type. An Array, a
 // Map, and a Struct are the value of their column: the table has one
@@ -191,16 +196,29 @@ func precColumnOf(t mtype) precColumn {
 // the type t: the least value of the type, or the first column of the type
 // for a type without an order.
 func precLow(t mtype) precColumn {
-	switch t {
-	case mInt:
-		return precColumnNamed("imin")
-	case mStr:
-		return precColumnNamed("s0")
-	case mBool:
-		return precColumnNamed("bf")
-	case mArrInt, mArrStr, mArrBool, mMapInt, mMapStr, mMapBool, mRecInt, mRecStr, mRecBool, mJSON:
+	first := func() precColumn { return precColumnOf(t) }
+	if t == (mtype{}) {
+		// An operand whose operator does not take its operands has no type.
+		return first()
 	}
-	return precColumnOf(t)
+	named := func(name string) func() precColumn { return func() precColumn { return precColumnNamed(name) } }
+	return t.kind.Match(sqltypes.Cases[func() precColumn]{
+		Bool:      named("bf"),
+		Int64:     named("imin"),
+		Uint64:    first,
+		Decimal:   first,
+		Float64:   first,
+		String:    named("s0"),
+		Bytes:     first,
+		Uuid:      first,
+		Timestamp: first,
+		Date:      first,
+		Interval:  first,
+		Json:      first,
+		Array:     first,
+		Struct:    first,
+		Map:       first,
+	})()
 }
 
 // precOp is an operator of the table of the precedence, with its model.
@@ -240,7 +258,7 @@ func (n *mnode) typeOf() (mtype, bool) {
 	for i, k := range n.kids {
 		t, ok := k.typeOf()
 		if !ok {
-			return 0, false
+			return mtype{}, false
 		}
 		ts[i] = t
 	}
@@ -284,7 +302,7 @@ func sameTypes(ordered bool, res mtype) func(ts []mtype) (mtype, bool) {
 	return func(ts []mtype) (mtype, bool) {
 		for _, t := range ts {
 			if t != ts[0] || ordered && !t.ordered() {
-				return 0, false
+				return mtype{}, false
 			}
 		}
 		return res, true
@@ -297,7 +315,7 @@ func only(res mtype, want ...mtype) func(ts []mtype) (mtype, bool) {
 	return func(ts []mtype) (mtype, bool) {
 		for i, t := range ts {
 			if t != want[i] {
-				return 0, false
+				return mtype{}, false
 			}
 		}
 		return res, true
@@ -526,7 +544,7 @@ func precOps() []*precOp {
 			check: func(ts []mtype) (mtype, bool) {
 				t, ok := parts[ts[0]]
 				if sub != nil && ts[1] != sub.v.t {
-					return 0, false
+					return mtype{}, false
 				}
 				return t, ok
 			},

@@ -6,7 +6,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/gen/defs/operators"
+	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -121,175 +123,374 @@ func roundRat(r *big.Rat, s int, halfEven bool) *big.Rat {
 	return new(big.Rat).SetFrac(q, pow10(s))
 }
 
-// arith returns the outcome of the arithmetic operator op on x and y.
-func arith(op syntax.BinaryOp, x, y outcome) (outcome, error) {
-	t, err := arithType(op, x.t, y.t)
-	if err != nil {
-		return outcome{}, err
-	}
-	return strict(t, history.NullValue(), []outcome{x, y}, func(vs []Value) outcome {
-		return arithValue(op, vs[0], vs[1], t)
-	}), nil
-}
-
-// arithType returns the type of the result of op on operands of the types a
-// and b, as the rules of the types give it. NULL takes the type of the
-// other operand.
-func arithType(op syntax.BinaryOp, a, b types.Type) (types.Type, error) {
-	ka, kb := a.Kind(), b.Kind()
-	numeric := func(k types.Kind) bool {
-		return k == types.Int64 || k == types.Uint64 || k == types.Float64 || k == types.Decimal
-	}
-	switch {
+// arith returns the outcome of the operator op of arithmetic on x and y.
+// NULL takes the type of the other operand when that is a number.
+func arith(op operators.Operator, x, y outcome) (outcome, error) {
+	a, b := x.t, y.t
+	switch ka, kb := a.Kind(), b.Kind(); {
 	case ka == 0 && kb == 0:
-		return types.Type{}, nil
-	case ka == 0 && numeric(kb):
-		a, ka = b, kb
-	case kb == 0 && numeric(ka):
-		b, kb = a, ka
+		return strict(types.Type{}, history.NullValue(), []outcome{x, y}, nullOperands), nil
+	case ka == 0 && kb.IsNumeric():
+		a = b
+	case kb == 0 && ka.IsNumeric():
+		b = a
 	}
-	additive := op == syntax.OpAdd || op == syntax.OpSub
-	switch {
-	case ka == kb && (ka == types.Int64 || ka == types.Uint64):
-		return types.Of(ka), nil
-	case ka == kb && ka == types.Float64 && op != syntax.OpMod:
-		return types.Of(ka), nil
-	case ka == kb && ka == types.Decimal:
-		s1, s2 := a.Scale(), b.Scale()
-		//exhaustive:ignore
-		switch op {
-		case syntax.OpAdd, syntax.OpSub:
-			return decimalType(max(s1, s2)), nil
-		case syntax.OpMul:
-			return decimalType(min(s1+s2, MaxDecimalDigits)), nil
-		case syntax.OpDiv:
-			return decimalType(max(s1, s2, 9)), nil
-		}
-	case ka == types.Timestamp && kb == types.Interval && additive:
-		return a.NonNull(), nil
-	case ka == types.Timestamp && kb == types.Timestamp && op == syntax.OpSub:
-		return types.Of(types.Interval), nil
-	case ka == types.Date && kb == types.Interval && additive:
-		return types.Of(types.Date), nil
-	case ka == types.Date && kb == types.Date && op == syntax.OpSub:
-		return int64Type, nil
-	case ka == types.Interval && kb == types.Interval && additive:
-		return types.Of(types.Interval), nil
-	case ka == types.Interval && kb == types.Int64 && (op == syntax.OpMul || op == syntax.OpDiv):
-		return types.Of(types.Interval), nil
-	}
-	return types.Type{}, NotRunForm("the operator %d on %s and %s", op, a, b)
+	return applyForm(op, []outcome{x, y}, []types.Type{a, b})
 }
 
-// arithValue returns the outcome of op on a and b, which are not NULL, with
-// the result type t.
-func arithValue(op syntax.BinaryOp, a, b Value, t types.Type) outcome {
-	switch {
-	case a.Int64 != nil && b.Int64 != nil, a.Uint64 != nil && b.Uint64 != nil:
-		x, y := intOf(a), intOf(b)
-		if (op == syntax.OpDiv || op == syntax.OpMod) && y.Sign() == 0 {
+// negate returns the outcome of the unary '-' on x, which keeps the type of
+// x.
+func negate(x outcome) (outcome, error) {
+	if x.t.Kind() == 0 {
+		return strict(x.t, history.NullValue(), []outcome{x}, nullOperands), nil
+	}
+	return applyForm(operators.Negate, []outcome{x}, []types.Type{x.t})
+}
+
+// applyForm returns the outcome of the form of op on the operands args of
+// the types ts, with the kernel of the model of the form. It returns
+// errNotRun when op has no form for the types, and when the model has no
+// kernel of the form.
+func applyForm(op operators.Operator, args []outcome, ts []types.Type) (outcome, error) {
+	sts := make([]sqltypes.Type, len(ts))
+	for i, t := range ts {
+		st, ok := t.Kind().SQLType()
+		if !ok {
+			return outcome{}, NotRunForm("the operator %s on %v", op.Name(), ts)
+		}
+		sts[i] = st
+	}
+	f, ok := op.Form(sts...)
+	if !ok {
+		return outcome{}, NotRunForm("the operator %s on %v", op.Name(), ts)
+	}
+	k, ok := formKernels.Of(f).Get()
+	if !ok {
+		return outcome{}, NotRunForm("the operator %s on %v, which the model does not run", op.Name(), ts)
+	}
+	t := k.result(ts)
+	return strict(t, history.NullValue(), args, func(vs []Value) outcome { return k.value(vs, t) }), nil
+}
+
+// nullOperands is the value of an operator whose operands are all of no
+// type: strict calls it never, since such an operand is NULL.
+func nullOperands([]Value) outcome {
+	panic("harness: an operator on values of no type that are not NULL")
+}
+
+// formKernel is the model of one form of an operator: the type of its
+// result from the types of its operands, and its value of the type t from
+// the values of its operands, which are not NULL.
+type formKernel struct {
+	result func(ts []types.Type) types.Type
+	value  func(vs []Value, t types.Type) outcome
+}
+
+// formKernels holds the kernel of each form of the operators that the model
+// runs with applyForm. A form without one is not run.
+var formKernels = operators.FormKernels[opt.Val[formKernel]](modelForms{})
+
+// modelForms gives the kernels of formKernels. The model evaluates AND, OR,
+// NOT, '||', and LIKE apart from applyForm, so their forms have no kernel
+// here. The load does not write INT64 * INTERVAL, INTERVAL / INTERVAL, and
+// the unary - of an INTERVAL, so their forms have no kernel either.
+type modelForms struct{}
+
+func (modelForms) AddInt64Int64(operators.Form) opt.Val[formKernel] {
+	return intKernel((*big.Int).Add, false)
+}
+
+func (modelForms) AddUint64Uint64(operators.Form) opt.Val[formKernel] {
+	return intKernel((*big.Int).Add, false)
+}
+
+func (modelForms) AddDecimalDecimal(operators.Form) opt.Val[formKernel] {
+	return decimalKernel(func(s1, s2 int) int { return max(s1, s2) }, ratOp((*big.Rat).Add), false)
+}
+
+func (modelForms) AddFloat64Float64(operators.Form) opt.Val[formKernel] {
+	return floatKernel(func(x, y float64) float64 { return x + y }, false)
+}
+
+func (modelForms) SubtractInt64Int64(operators.Form) opt.Val[formKernel] {
+	return intKernel((*big.Int).Sub, false)
+}
+
+func (modelForms) SubtractUint64Uint64(operators.Form) opt.Val[formKernel] {
+	return intKernel((*big.Int).Sub, false)
+}
+
+func (modelForms) SubtractDecimalDecimal(operators.Form) opt.Val[formKernel] {
+	return decimalKernel(func(s1, s2 int) int { return max(s1, s2) }, ratOp((*big.Rat).Sub), false)
+}
+
+func (modelForms) SubtractFloat64Float64(operators.Form) opt.Val[formKernel] {
+	return floatKernel(func(x, y float64) float64 { return x - y }, false)
+}
+
+func (modelForms) MultiplyInt64Int64(operators.Form) opt.Val[formKernel] {
+	return intKernel((*big.Int).Mul, false)
+}
+
+func (modelForms) MultiplyUint64Uint64(operators.Form) opt.Val[formKernel] {
+	return intKernel((*big.Int).Mul, false)
+}
+
+func (modelForms) MultiplyDecimalDecimal(operators.Form) opt.Val[formKernel] {
+	return decimalKernel(func(s1, s2 int) int { return min(s1+s2, MaxDecimalDigits) }, ratOp((*big.Rat).Mul), false)
+}
+
+func (modelForms) MultiplyFloat64Float64(operators.Form) opt.Val[formKernel] {
+	return floatKernel(func(x, y float64) float64 { return x * y }, false)
+}
+
+func (modelForms) DivideInt64Int64(operators.Form) opt.Val[formKernel] {
+	return intKernel((*big.Int).Quo, true)
+}
+
+func (modelForms) DivideUint64Uint64(operators.Form) opt.Val[formKernel] {
+	return intKernel((*big.Int).Quo, true)
+}
+
+func (modelForms) DivideDecimalDecimal(operators.Form) opt.Val[formKernel] {
+	return decimalKernel(func(s1, s2 int) int { return max(s1, s2, 9) }, func(x, y *big.Rat, s int) *big.Rat {
+		return roundRat(new(big.Rat).Quo(x, y), s, false)
+	}, true)
+}
+
+func (modelForms) DivideFloat64Float64(operators.Form) opt.Val[formKernel] {
+	return floatKernel(func(x, y float64) float64 { return x / y }, true)
+}
+
+func (modelForms) NegateInt64(operators.Form) opt.Val[formKernel] {
+	return opt.Some(formKernel{result: firstType, value: func(vs []Value, t types.Type) outcome {
+		if *vs[0].Int64 == math.MinInt64 {
+			return fail(t, FailRange)
+		}
+		return give(history.Int64Value(-*vs[0].Int64), t)
+	}})
+}
+
+func (modelForms) NegateDecimal(operators.Form) opt.Val[formKernel] {
+	return opt.Some(formKernel{result: firstType, value: func(vs []Value, t types.Type) outcome {
+		r, ok := decimalValue(new(big.Rat).Neg(ratOf(*vs[0].Decimal)), t.Scale())
+		if !ok {
+			return fail(t, FailRange)
+		}
+		return give(r, t)
+	}})
+}
+
+func (modelForms) NegateFloat64(operators.Form) opt.Val[formKernel] {
+	return opt.Some(formKernel{result: firstType, value: func(vs []Value, t types.Type) outcome {
+		return floatOutcome(-*vs[0].Float64, t)
+	}})
+}
+
+func (modelForms) ModuloInt64Int64(operators.Form) opt.Val[formKernel] {
+	return intKernel((*big.Int).Rem, true)
+}
+
+func (modelForms) ModuloUint64Uint64(operators.Form) opt.Val[formKernel] {
+	return intKernel((*big.Int).Rem, true)
+}
+
+func (modelForms) AddTimestampInterval(operators.Form) opt.Val[formKernel] {
+	return timestampIntervalKernel(1)
+}
+
+func (modelForms) SubtractTimestampInterval(operators.Form) opt.Val[formKernel] {
+	return timestampIntervalKernel(-1)
+}
+
+func (modelForms) SubtractTimestampTimestamp(operators.Form) opt.Val[formKernel] {
+	return opt.Some(formKernel{result: ofKind(types.Interval), value: func(vs []Value, t types.Type) outcome {
+		return give(intervalOfMicros(timestampMicros(vs[0])-timestampMicros(vs[1])), t)
+	}})
+}
+
+func (modelForms) AddDateInterval(operators.Form) opt.Val[formKernel] {
+	return dateIntervalKernel(1)
+}
+
+func (modelForms) SubtractDateInterval(operators.Form) opt.Val[formKernel] {
+	return dateIntervalKernel(-1)
+}
+
+func (modelForms) SubtractDateDate(operators.Form) opt.Val[formKernel] {
+	return opt.Some(formKernel{result: ofKind(types.Int64), value: func(vs []Value, t types.Type) outcome {
+		return give(history.Int64Value(dateDays(vs[0])-dateDays(vs[1])), t)
+	}})
+}
+
+func (modelForms) AddIntervalInterval(operators.Form) opt.Val[formKernel] {
+	return intervalIntervalKernel(1)
+}
+
+func (modelForms) SubtractIntervalInterval(operators.Form) opt.Val[formKernel] {
+	return intervalIntervalKernel(-1)
+}
+
+func (modelForms) MultiplyIntervalInt64(operators.Form) opt.Val[formKernel] {
+	return opt.Some(formKernel{result: ofKind(types.Interval), value: func(vs []Value, t types.Type) outcome {
+		x, n := big.NewInt(intervalMicros(vs[0])), big.NewInt(*vs[1].Int64)
+		return intervalOutcome(new(big.Int).Mul(x, n), t)
+	}})
+}
+
+func (modelForms) MultiplyInt64Interval(operators.Form) opt.Val[formKernel] {
+	return opt.None[formKernel]()
+}
+
+func (modelForms) DivideIntervalInt64(operators.Form) opt.Val[formKernel] {
+	return opt.Some(formKernel{result: ofKind(types.Interval), value: func(vs []Value, t types.Type) outcome {
+		x, n := big.NewInt(intervalMicros(vs[0])), big.NewInt(*vs[1].Int64)
+		if n.Sign() == 0 {
 			return fail(t, FailZero)
 		}
-		r := new(big.Int)
-		//exhaustive:ignore
-		switch op {
-		case syntax.OpAdd:
-			r.Add(x, y)
-		case syntax.OpSub:
-			r.Sub(x, y)
-		case syntax.OpMul:
-			r.Mul(x, y)
-		case syntax.OpDiv:
-			r.Quo(x, y)
-		case syntax.OpMod:
-			r.Rem(x, y)
-		}
-		v, ok := intValue(new(big.Rat).SetInt(r), t.Kind())
-		if !ok {
-			return fail(t, FailRange)
-		}
-		return give(v, t)
-	case a.Float64 != nil:
-		x, y := *a.Float64, *b.Float64
-		var r float64
-		//exhaustive:ignore
-		switch op {
-		case syntax.OpAdd:
-			r = x + y
-		case syntax.OpSub:
-			r = x - y
-		case syntax.OpMul:
-			r = x * y
-		case syntax.OpDiv:
-			if y == 0 {
+		return intervalOutcome(new(big.Int).Quo(x, n), t)
+	}})
+}
+
+func (modelForms) DivideIntervalInterval(operators.Form) opt.Val[formKernel] {
+	return opt.None[formKernel]()
+}
+
+func (modelForms) NegateInterval(operators.Form) opt.Val[formKernel] {
+	return opt.None[formKernel]()
+}
+
+func (modelForms) AndBoolBool(operators.Form) opt.Val[formKernel] { return opt.None[formKernel]() }
+
+func (modelForms) OrBoolBool(operators.Form) opt.Val[formKernel] { return opt.None[formKernel]() }
+
+func (modelForms) NotBool(operators.Form) opt.Val[formKernel] { return opt.None[formKernel]() }
+
+func (modelForms) ConcatStringString(operators.Form) opt.Val[formKernel] {
+	return opt.None[formKernel]()
+}
+
+func (modelForms) ConcatBytesBytes(operators.Form) opt.Val[formKernel] {
+	return opt.None[formKernel]()
+}
+
+func (modelForms) LikeStringString(operators.Form) opt.Val[formKernel] {
+	return opt.None[formKernel]()
+}
+
+// firstType is the result type of a form that keeps the type of its first
+// operand.
+func firstType(ts []types.Type) types.Type { return ts[0] }
+
+// ofKind returns the result type of a form whose result has the kind k.
+func ofKind(k types.Kind) func([]types.Type) types.Type {
+	return func([]types.Type) types.Type { return types.Of(k) }
+}
+
+// intKernel returns the kernel of a form of two INT64 or two UINT64 values,
+// which computes op on them with math/big. When divides is true, a right
+// operand of 0 fails.
+func intKernel(op func(r, x, y *big.Int) *big.Int, divides bool) opt.Val[formKernel] {
+	return opt.Some(formKernel{
+		result: func(ts []types.Type) types.Type { return types.Of(ts[0].Kind()) },
+		value: func(vs []Value, t types.Type) outcome {
+			x, y := intOf(vs[0]), intOf(vs[1])
+			if divides && y.Sign() == 0 {
 				return fail(t, FailZero)
 			}
-			r = x / y
-		}
-		return floatOutcome(r, t)
-	case a.Decimal != nil:
-		x, y := ratOf(*a.Decimal), ratOf(*b.Decimal)
-		r := new(big.Rat)
-		//exhaustive:ignore
-		switch op {
-		case syntax.OpAdd:
-			r.Add(x, y)
-		case syntax.OpSub:
-			r.Sub(x, y)
-		case syntax.OpMul:
-			r.Mul(x, y)
-		case syntax.OpDiv:
-			if y.Sign() == 0 {
+			v, ok := intValue(new(big.Rat).SetInt(op(new(big.Int), x, y)), t.Kind())
+			if !ok {
+				return fail(t, FailRange)
+			}
+			return give(v, t)
+		},
+	})
+}
+
+// floatKernel returns the kernel of a form of two FLOAT64 values. When
+// divides is true, a right operand of 0 fails.
+func floatKernel(op func(x, y float64) float64, divides bool) opt.Val[formKernel] {
+	return opt.Some(formKernel{
+		result: ofKind(types.Float64),
+		value: func(vs []Value, t types.Type) outcome {
+			x, y := *vs[0].Float64, *vs[1].Float64
+			if divides && y == 0 {
 				return fail(t, FailZero)
 			}
-			r = roundRat(r.Quo(x, y), t.Scale(), false)
-		}
-		v, ok := decimalValue(r, t.Scale())
-		if !ok {
-			return fail(t, FailRange)
-		}
-		return give(v, t)
-	case a.Timestamp != nil && b.Interval != nil:
-		iv := intervalMicros(b)
-		if op == syntax.OpSub {
-			iv = -iv
-		}
-		return timestampOutcome(timestampMicros(a)+iv, t)
-	case a.Timestamp != nil:
-		return give(intervalOfMicros(timestampMicros(a)-timestampMicros(b)), t)
-	case a.Date != nil && b.Interval != nil:
-		iv := intervalMicros(b)
-		if iv%MicrosPerDay != 0 {
-			return fail(t, FailInvalid)
-		}
-		if op == syntax.OpSub {
-			iv = -iv
-		}
-		days := dateDays(a) + iv/MicrosPerDay
-		d, ok := timeval.DateFromDays(days)
-		if !ok || days < minDateDay || days > maxDateDay {
-			return fail(t, FailRange)
-		}
-		return give(DateValue(d), t)
-	case a.Date != nil:
-		return give(history.Int64Value(dateDays(a)-dateDays(b)), t)
-	case a.Interval != nil && b.Interval != nil:
-		x, y := intervalMicros(a), intervalMicros(b)
-		if op == syntax.OpSub {
-			y = -y
-		}
-		return intervalOutcome(new(big.Int).Add(big.NewInt(x), big.NewInt(y)), t)
-	case a.Interval != nil:
-		x, n := big.NewInt(intervalMicros(a)), big.NewInt(*b.Int64)
-		if op == syntax.OpDiv {
-			if n.Sign() == 0 {
+			return floatOutcome(op(x, y), t)
+		},
+	})
+}
+
+// ratOp returns op of big.Rat as an operator of decimalKernel, which does
+// not round.
+func ratOp(op func(r, x, y *big.Rat) *big.Rat) func(x, y *big.Rat, s int) *big.Rat {
+	return func(x, y *big.Rat, _ int) *big.Rat { return op(new(big.Rat), x, y) }
+}
+
+// decimalKernel returns the kernel of a form of two DECIMAL values: scale
+// gives the scale of the result from the scales of the operands, and op
+// computes the result to the scale s. When divides is true, a right
+// operand of 0 fails.
+func decimalKernel(scale func(s1, s2 int) int, op func(x, y *big.Rat, s int) *big.Rat, divides bool) opt.Val[formKernel] {
+	return opt.Some(formKernel{
+		result: func(ts []types.Type) types.Type { return decimalType(scale(ts[0].Scale(), ts[1].Scale())) },
+		value: func(vs []Value, t types.Type) outcome {
+			x, y := ratOf(*vs[0].Decimal), ratOf(*vs[1].Decimal)
+			if divides && y.Sign() == 0 {
 				return fail(t, FailZero)
 			}
-			return intervalOutcome(new(big.Int).Quo(x, n), t)
-		}
-		return intervalOutcome(new(big.Int).Mul(x, n), t)
-	}
-	panic("harness: an arithmetic of the operands of no rule, which arithType refuses")
+			v, ok := decimalValue(op(x, y, t.Scale()), t.Scale())
+			if !ok {
+				return fail(t, FailRange)
+			}
+			return give(v, t)
+		},
+	})
+}
+
+// timestampIntervalKernel returns the kernel of TIMESTAMP + INTERVAL for the
+// sign 1, and of TIMESTAMP - INTERVAL for the sign -1.
+func timestampIntervalKernel(sign int64) opt.Val[formKernel] {
+	return opt.Some(formKernel{
+		result: func(ts []types.Type) types.Type { return ts[0].NonNull() },
+		value: func(vs []Value, t types.Type) outcome {
+			return timestampOutcome(timestampMicros(vs[0])+sign*intervalMicros(vs[1]), t)
+		},
+	})
+}
+
+// dateIntervalKernel returns the kernel of DATE + INTERVAL for the sign 1,
+// and of DATE - INTERVAL for the sign -1. An INTERVAL that is not a whole
+// number of days fails.
+func dateIntervalKernel(sign int64) opt.Val[formKernel] {
+	return opt.Some(formKernel{
+		result: ofKind(types.Date),
+		value: func(vs []Value, t types.Type) outcome {
+			iv := intervalMicros(vs[1])
+			if iv%MicrosPerDay != 0 {
+				return fail(t, FailInvalid)
+			}
+			days := dateDays(vs[0]) + sign*iv/MicrosPerDay
+			d, ok := timeval.DateFromDays(days)
+			if !ok || days < minDateDay || days > maxDateDay {
+				return fail(t, FailRange)
+			}
+			return give(DateValue(d), t)
+		},
+	})
+}
+
+// intervalIntervalKernel returns the kernel of INTERVAL + INTERVAL for the
+// sign 1, and of INTERVAL - INTERVAL for the sign -1.
+func intervalIntervalKernel(sign int64) opt.Val[formKernel] {
+	return opt.Some(formKernel{
+		result: ofKind(types.Interval),
+		value: func(vs []Value, t types.Type) outcome {
+			x, y := intervalMicros(vs[0]), sign*intervalMicros(vs[1])
+			return intervalOutcome(new(big.Int).Add(big.NewInt(x), big.NewInt(y)), t)
+		},
+	})
 }
 
 // floatOutcome returns the FLOAT64 f, which fails when it is NaN or an
@@ -299,34 +500,6 @@ func floatOutcome(f float64, t types.Type) outcome {
 		return fail(t, FailRange)
 	}
 	return give(history.Float64Value(f+0), t)
-}
-
-// negate returns the outcome of the unary '-' on x, which keeps the type of
-// x.
-func negate(x outcome) (outcome, error) {
-	//exhaustive:ignore
-	switch x.t.Kind() {
-	case 0, types.Int64, types.Float64, types.Decimal:
-	default:
-		return outcome{}, NotRunForm("the unary - of %s", x.t)
-	}
-	return strict(x.t, history.NullValue(), []outcome{x}, func(vs []Value) outcome {
-		v := vs[0]
-		switch {
-		case v.Int64 != nil:
-			if *v.Int64 == math.MinInt64 {
-				return fail(x.t, FailRange)
-			}
-			return give(history.Int64Value(-*v.Int64), x.t)
-		case v.Float64 != nil:
-			return floatOutcome(-*v.Float64, x.t)
-		}
-		r, ok := decimalValue(new(big.Rat).Neg(ratOf(*v.Decimal)), x.t.Scale())
-		if !ok {
-			return fail(x.t, FailRange)
-		}
-		return give(r, x.t)
-	}), nil
 }
 
 // timestampMicros returns the microseconds of the Unix time of the

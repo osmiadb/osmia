@@ -1158,8 +1158,6 @@ func (bd *binder) bindFold(e *syntax.Fold, sc *scope) error {
 		tr = bd.track(e.First, sc)
 	}
 	for k, s := range steps {
-		// The operators of arithmetic take the default.
-		//exhaustive:ignore
 		switch s.Op {
 		case syntax.OpField, syntax.OpProject:
 			if !known {
@@ -1205,11 +1203,14 @@ func (bd *binder) bindFold(e *syntax.Fold, sc *scope) error {
 			cur, known, tr = orNull(types.Of(types.JSON)), true, nil
 		case syntax.OpJSONText:
 			cur, known, tr = orNull(types.Of(types.String)), true, nil
-		default:
+		case syntax.OpAdd, syntax.OpSub, syntax.OpMul, syntax.OpDiv, syntax.OpMod:
 			if err := bd.bindExpr(s.Y, sc); err != nil {
 				return err
 			}
 			known, tr = false, nil
+		case syntax.OpEq, syntax.OpNe, syntax.OpLt, syntax.OpLe, syntax.OpGt, syntax.OpGe,
+			syntax.OpDistinct, syntax.OpNotDistinct:
+			return fmt.Errorf("a step of a Fold has the operator %d of a Binary", s.Op)
 		}
 	}
 	bd.folds[e] = tr

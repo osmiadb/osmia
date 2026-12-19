@@ -191,7 +191,6 @@ var paramType = reflect.TypeFor[*syntax.Param]()
 func visitParams(n any, visit func(*syntax.Param)) {
 	var walk func(v reflect.Value)
 	walk = func(v reflect.Value) {
-		//exhaustive:ignore
 		switch v.Kind() {
 		case reflect.Interface:
 			if !v.IsNil() {
@@ -216,6 +215,11 @@ func visitParams(n any, visit func(*syntax.Param)) {
 			for i := range v.Len() {
 				walk(v.Index(i))
 			}
+		case reflect.Invalid, reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+			reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128, reflect.String,
+			reflect.Chan, reflect.Func, reflect.Map, reflect.UnsafePointer:
+			// A node of syntax has no parameter in a value of these kinds.
 		}
 	}
 	walk(reflect.ValueOf(n))
@@ -243,7 +247,6 @@ func cloneStatement(s syntax.Statement) syntax.Statement {
 // cloneValue returns a deep copy of v, a value of a node of syntax or of a
 // part of one.
 func cloneValue(v reflect.Value) reflect.Value {
-	//exhaustive:ignore
 	switch v.Kind() {
 	case reflect.Interface:
 		out := reflect.New(v.Type()).Elem()
@@ -276,6 +279,17 @@ func cloneValue(v reflect.Value) reflect.Value {
 			out.Index(i).Set(cloneValue(v.Index(i)))
 		}
 		return out
+	case reflect.Array:
+		out := reflect.New(v.Type()).Elem()
+		for i := range v.Len() {
+			out.Index(i).Set(cloneValue(v.Index(i)))
+		}
+		return out
+	case reflect.Invalid, reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128, reflect.String,
+		reflect.Chan, reflect.Func, reflect.Map, reflect.UnsafePointer:
+		// A value of these kinds holds no node of syntax: the copy shares it.
 	}
 	return v
 }

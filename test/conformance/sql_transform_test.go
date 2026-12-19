@@ -353,14 +353,14 @@ func jsonKey(t *testing.T, s string) string {
 		if err != nil {
 			t.Fatalf("the JSON %q: %v", s, err)
 		}
-		// The other kinds have one form each.
-		//exhaustive:ignore
 		switch tok.Kind() {
-		case '0':
+		case jsontext.KindNumber:
 			b.WriteString(ratText(t, tok.String()))
-		case '"':
+		case jsontext.KindString:
 			b.WriteString(strconv.Quote(tok.String()))
-		default:
+		case jsontext.KindNull, jsontext.KindFalse, jsontext.KindTrue, jsontext.KindBeginObject,
+			jsontext.KindEndObject, jsontext.KindBeginArray, jsontext.KindEndArray, jsontext.KindInvalid:
+			// These kinds have one form each.
 			b.WriteString(tok.String())
 		}
 		b.WriteString(" ")

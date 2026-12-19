@@ -8,7 +8,9 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/osmiadb/osmia/internal/gen/defs/operators"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -245,7 +247,11 @@ func (ev *evaluator) eval(e syntax.Expr, want types.Type) (outcome, error) {
 	case *syntax.Literal:
 		return literal(e, want, false)
 	case *syntax.TypedLiteral:
-		return typedLiteral(e.Type, e.Text)
+		typ, ok := sqlTypeOf(e.Type)
+		if !ok {
+			return outcome{}, NotRunForm("a typed literal of the type %d", e.Type)
+		}
+		return typedLiteral(typ, e.Text)
 	case *syntax.ColumnRef:
 		return ev.column(e)
 	case *syntax.Unary:
@@ -280,7 +286,7 @@ func (ev *evaluator) eval(e syntax.Expr, want types.Type) (outcome, error) {
 			}
 			return ev.aggregate(e)
 		}
-		f, ok := exprFuncs[strings.ToLower(e.Name.Name)]
+		f, ok := funcOf(e.Name.Name)
 		if !ok {
 			return outcome{}, NotRunForm("the function %s", e.Name.Name)
 		}
@@ -465,19 +471,37 @@ func literal(e *syntax.Literal, want types.Type, neg bool) (outcome, error) {
 		v, err := ParamValue(Value{Bytes: &e.Text})
 		return give(v, types.Of(types.Bytes)), err
 	case syntax.LiteralString:
-		// The other kinds of the place keep the string a STRING.
-		//exhaustive:ignore
-		switch k := want.Kind(); k {
-		case types.Timestamp:
-			t, err := timeval.ParseTimestamp(e.Text)
-			if err != nil {
-				return outcome{}, NotRunForm("the TIMESTAMP %q in the place of %s: %v", e.Text, want, err)
-			}
-			return give(timestampOfMicros(t.Micros()), types.Of(types.Timestamp)), nil
-		case types.UUID, types.Date, types.Interval, types.JSON:
-			return typedLiteral(typedKinds[k], e.Text)
+		str := func() (outcome, error) { return give(history.StringValue(e.Text), types.Of(types.String)), nil }
+		typ, ok := want.Kind().SQLType()
+		if !ok {
+			return str()
 		}
-		return give(history.StringValue(e.Text), types.Of(types.String)), nil
+		// A string takes the type of its place when a typed literal of the
+		// type reads it. The other types of the place keep it a STRING.
+		typed := func() (outcome, error) { return typedLiteral(typ, e.Text) }
+		return typ.Match(sqltypes.Cases[func() (outcome, error)]{
+			Bool:    str,
+			Int64:   str,
+			Uint64:  str,
+			Decimal: str,
+			Float64: str,
+			String:  str,
+			Bytes:   str,
+			Uuid:    typed,
+			Timestamp: func() (outcome, error) {
+				t, err := timeval.ParseTimestamp(e.Text)
+				if err != nil {
+					return outcome{}, NotRunForm("the TIMESTAMP %q in the place of %s: %v", e.Text, want, err)
+				}
+				return give(timestampOfMicros(t.Micros()), types.Of(types.Timestamp)), nil
+			},
+			Date:     typed,
+			Interval: typed,
+			Json:     typed,
+			Array:    str,
+			Struct:   str,
+			Map:      str,
+		})()
 	case syntax.LiteralInt, syntax.LiteralDecimal, syntax.LiteralFloat:
 	}
 	text := e.Text
@@ -491,15 +515,14 @@ func literal(e *syntax.Literal, want types.Type, neg bool) (outcome, error) {
 	// A number takes INT64, UINT64, and FLOAT64 from its place when the
 	// type holds it. Next to a DECIMAL, and in another place, it has the
 	// type of its form, and a DECIMAL keeps its own digits.
-	//exhaustive:ignore
-	switch want.Kind() {
-	case types.Int64, types.Uint64:
+	if want.Kind().IsInteger() {
 		v, ok := intValue(r, want.Kind())
 		if !ok {
 			return outcome{}, NotRunForm("the number %s in a place of %s", text, want)
 		}
 		return give(v, types.Of(want.Kind())), nil
-	case types.Float64:
+	}
+	if want.Kind() == types.Float64 {
 		f, err := strconv.ParseFloat(text, 64)
 		if err != nil {
 			return outcome{}, NotRunForm("the number %s in a place of FLOAT64: %v", text, err)
@@ -528,50 +551,57 @@ func literal(e *syntax.Literal, want types.Type, neg bool) (outcome, error) {
 	return give(history.Float64Value(f+0), types.Of(types.Float64)), nil
 }
 
-// typedKinds holds the type of a typed literal of each kind that a string
-// literal can take from its place.
-var typedKinds = map[types.Kind]syntax.TypeKind{
-	types.UUID: syntax.TypeUUID, types.Timestamp: syntax.TypeTimestamp, types.Date: syntax.TypeDate,
-	types.Interval: syntax.TypeInterval, types.JSON: syntax.TypeJSON,
-}
-
-// typedLiteral returns the value of the typed literal of the type kind with
+// typedLiteral returns the value of the typed literal of the type typ with
 // the text. The load writes only texts that the type reads.
-func typedLiteral(kind syntax.TypeKind, text string) (outcome, error) {
-	//exhaustive:ignore
-	switch kind {
-	case syntax.TypeUUID:
-		u, err := uuidvalue.Parse(text)
-		if err != nil {
-			return outcome{}, NotRunForm("the UUID literal %q: %v", text, err)
-		}
-		return give(history.UUIDValue(u.String()), types.Of(types.UUID)), nil
-	case syntax.TypeTimestamp:
-		t, err := timeval.ParseTimestamp(text)
-		if err != nil {
-			return outcome{}, NotRunForm("the TIMESTAMP literal %q: %v", text, err)
-		}
-		return give(timestampOfMicros(t.Micros()), types.Of(types.Timestamp)), nil
-	case syntax.TypeDate:
-		d, err := timeval.ParseDate(text)
-		if err != nil {
-			return outcome{}, NotRunForm("the DATE literal %q: %v", text, err)
-		}
-		return give(DateValue(d), types.Of(types.Date)), nil
-	case syntax.TypeInterval:
-		iv, err := timeval.ParseInterval(text)
-		if err != nil {
-			return outcome{}, NotRunForm("the INTERVAL literal %q: %v", text, err)
-		}
-		return give(IntervalValue(iv), types.Of(types.Interval)), nil
-	case syntax.TypeJSON:
-		doc, err := jsonvalue.Parse(text)
-		if err != nil {
-			return outcome{}, NotRunForm("the JSON literal %q: %v", text, err)
-		}
-		return give(history.JSONValue(doc.Text()), types.Of(types.JSON)), nil
-	}
-	return outcome{}, NotRunForm("a typed literal of the type %d", kind)
+func typedLiteral(typ sqltypes.Type, text string) (outcome, error) {
+	none := func() (outcome, error) { return outcome{}, NotRunForm("a typed literal of the type %s", typ.Name()) }
+	return typ.Match(sqltypes.Cases[func() (outcome, error)]{
+		Bool:    none,
+		Int64:   none,
+		Uint64:  none,
+		Decimal: none,
+		Float64: none,
+		String:  none,
+		Bytes:   none,
+		Uuid: func() (outcome, error) {
+			u, err := uuidvalue.Parse(text)
+			if err != nil {
+				return outcome{}, NotRunForm("the UUID literal %q: %v", text, err)
+			}
+			return give(history.UUIDValue(u.String()), types.Of(types.UUID)), nil
+		},
+		Timestamp: func() (outcome, error) {
+			t, err := timeval.ParseTimestamp(text)
+			if err != nil {
+				return outcome{}, NotRunForm("the TIMESTAMP literal %q: %v", text, err)
+			}
+			return give(timestampOfMicros(t.Micros()), types.Of(types.Timestamp)), nil
+		},
+		Date: func() (outcome, error) {
+			d, err := timeval.ParseDate(text)
+			if err != nil {
+				return outcome{}, NotRunForm("the DATE literal %q: %v", text, err)
+			}
+			return give(DateValue(d), types.Of(types.Date)), nil
+		},
+		Interval: func() (outcome, error) {
+			iv, err := timeval.ParseInterval(text)
+			if err != nil {
+				return outcome{}, NotRunForm("the INTERVAL literal %q: %v", text, err)
+			}
+			return give(IntervalValue(iv), types.Of(types.Interval)), nil
+		},
+		Json: func() (outcome, error) {
+			doc, err := jsonvalue.Parse(text)
+			if err != nil {
+				return outcome{}, NotRunForm("the JSON literal %q: %v", text, err)
+			}
+			return give(history.JSONValue(doc.Text()), types.Of(types.JSON)), nil
+		},
+		Array:  none,
+		Struct: none,
+		Map:    none,
+	})()
 }
 
 // column returns the outcome of the column reference e: the path of its
@@ -668,7 +698,6 @@ func distinctText(row []Value) string { return history.RowText(row) }
 // holdsOrder reports whether the comparison op holds for two values whose
 // order is c.
 func holdsOrder(op syntax.BinaryOp, c int) bool {
-	//exhaustive:ignore
 	switch op {
 	case syntax.OpEq:
 		return c == 0
@@ -680,8 +709,13 @@ func holdsOrder(op syntax.BinaryOp, c int) bool {
 		return c <= 0
 	case syntax.OpGt:
 		return c > 0
+	case syntax.OpGe:
+		return c >= 0
+	case syntax.OpAdd, syntax.OpSub, syntax.OpMul, syntax.OpDiv, syntax.OpMod,
+		syntax.OpDistinct, syntax.OpNotDistinct, syntax.OpJSON, syntax.OpJSONText,
+		syntax.OpIndex, syntax.OpField, syntax.OpProject:
 	}
-	return c >= 0
+	panic(fmt.Sprintf("harness: the operator %d is not a comparison of an order", op))
 }
 
 // comparable returns an error unless the comparison op takes values of the
@@ -812,12 +846,22 @@ func stepWant(op syntax.BinaryOp, t types.Type) types.Type {
 
 // step returns the outcome of the operator op of a Fold on x and y.
 func step(op syntax.BinaryOp, x, y outcome) (outcome, error) {
-	//exhaustive:ignore
 	switch op {
-	case syntax.OpAdd, syntax.OpSub, syntax.OpMul, syntax.OpDiv, syntax.OpMod:
-		return arith(op, x, y)
+	case syntax.OpAdd:
+		return arith(operators.Add, x, y)
+	case syntax.OpSub:
+		return arith(operators.Subtract, x, y)
+	case syntax.OpMul:
+		return arith(operators.Multiply, x, y)
+	case syntax.OpDiv:
+		return arith(operators.Divide, x, y)
+	case syntax.OpMod:
+		return arith(operators.Modulo, x, y)
 	case syntax.OpIndex:
 		return index(x, y)
+	case syntax.OpEq, syntax.OpNe, syntax.OpLt, syntax.OpLe, syntax.OpGt, syntax.OpGe,
+		syntax.OpDistinct, syntax.OpNotDistinct, syntax.OpJSON, syntax.OpJSONText,
+		syntax.OpField, syntax.OpProject:
 	}
 	return outcome{}, NotRunForm("the operator %d", op)
 }
@@ -927,11 +971,10 @@ func alikeTypes(a, b types.Type) bool {
 		return false
 	}
 	// The other kinds have one type each.
-	//exhaustive:ignore
-	switch a.Kind() {
-	case types.Decimal:
+	switch k := a.Kind(); {
+	case k == types.Decimal:
 		return a.Scale() == b.Scale()
-	case types.Array, types.Map, types.Struct:
+	case k.IsComposite():
 		return a.NonNull().Equal(b.NonNull())
 	}
 	return true
@@ -1262,9 +1305,7 @@ func orNull(t types.Type) types.Type {
 // number or key, and a key that the Map does not have give NULL. An element
 // number outside the Array is an error.
 func index(x, y outcome) (outcome, error) {
-	//exhaustive:ignore
-	switch x.t.Kind() {
-	case types.Array:
+	if x.t.Kind() == types.Array {
 		if y.t.Kind() != types.Int64 && y.t.Kind() != 0 {
 			return outcome{}, NotRunForm("an element %s of an Array", y.t)
 		}
@@ -1279,7 +1320,8 @@ func index(x, y outcome) (outcome, error) {
 			}
 			return give(elems[i-1], et)
 		}), nil
-	case types.Map:
+	}
+	if x.t.Kind() == types.Map {
 		vt := orNull(x.t.Value())
 		if x.ok && x.v.IsNull() {
 			return x.then(y.then(give(history.NullValue(), vt))), nil
@@ -1312,28 +1354,42 @@ func SameValue(a, b Value) bool {
 	case KindOf(a) != KindOf(b):
 		return false
 	}
-	//exhaustive:ignore
-	switch KindOf(a) {
-	case types.JSON:
-		return jsonvalue.Equal(*a.JSON, *b.JSON)
-	case types.Array:
-		return sameValues(*a.Array, *b.Array)
-	case types.Struct:
-		return sameValues(*a.Struct, *b.Struct)
-	case types.Map:
-		x, y := *a.Map, *b.Map
-		if len(x) != len(y) {
-			return false
-		}
-		for i := range x {
-			if !SameValue(x[i].Key, y[i].Key) || !SameValue(x[i].Value, y[i].Value) {
+	typ, ok := KindOf(a).SQLType()
+	if !ok {
+		return false
+	}
+	ordered := func() bool {
+		c, err := CompareValues(a, b)
+		return err == nil && c == 0
+	}
+	return typ.Match(sqltypes.Cases[func() bool]{
+		Bool:      ordered,
+		Int64:     ordered,
+		Uint64:    ordered,
+		Decimal:   ordered,
+		Float64:   ordered,
+		String:    ordered,
+		Bytes:     ordered,
+		Uuid:      ordered,
+		Timestamp: ordered,
+		Date:      ordered,
+		Interval:  ordered,
+		Json:      func() bool { return jsonvalue.Equal(*a.JSON, *b.JSON) },
+		Array:     func() bool { return sameValues(*a.Array, *b.Array) },
+		Struct:    func() bool { return sameValues(*a.Struct, *b.Struct) },
+		Map: func() bool {
+			x, y := *a.Map, *b.Map
+			if len(x) != len(y) {
 				return false
 			}
-		}
-		return true
-	}
-	c, err := CompareValues(a, b)
-	return err == nil && c == 0
+			for i := range x {
+				if !SameValue(x[i].Key, y[i].Key) || !SameValue(x[i].Value, y[i].Value) {
+					return false
+				}
+			}
+			return true
+		},
+	})()
 }
 
 func sameValues(a, b []Value) bool {

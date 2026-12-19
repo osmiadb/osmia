@@ -3,6 +3,8 @@ package querygen
 import (
 	"strconv"
 	"strings"
+
+	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 )
 
 // columns returns the columns of sc and of the scopes around it whose type
@@ -191,7 +193,7 @@ func paren(s string) string { return "(" + s + ")" }
 // multiColScalarSubquery returns a 2+-column scalar subquery returning
 // Nullable(Struct(f0, f1, ...)) with exact field nullability matching st.
 func (g *Gen) multiColScalarSubquery(sc *scope, st *typ) (string, bool) {
-	if sc.level >= maxLevel || g.noSub || st.kind != kindStruct || len(st.fields) < 2 {
+	if sc.level >= maxLevel || g.noSub || st.kind != sqltypes.Struct || len(st.fields) < 2 {
 		return "", false
 	}
 	prevWhere := g.inWhere
@@ -262,7 +264,7 @@ func (g *Gen) general(sc *scope, t *typ, depth int) (string, bool) {
 		return "", false
 	case 5:
 		// 2+-column scalar subquery returning Nullable(Struct(...)).
-		if t.kind == kindStruct && len(t.fields) >= 2 {
+		if t.kind == sqltypes.Struct && len(t.fields) >= 2 {
 			if sub, ok := g.multiColScalarSubquery(sc, t); ok {
 				return paren(sub), true
 			}
@@ -542,7 +544,7 @@ func (g *Gen) linkPred(sc *scope, depth int) (string, bool) {
 	linkRefs := byKind[pick(g, kinds)]
 	var nullArrays []ref
 	for _, c := range linkRefs {
-		if c.t.kind == kindArray && c.t.null {
+		if c.t.kind == sqltypes.Array && c.t.null {
 			nullArrays = append(nullArrays, c)
 		}
 	}
@@ -564,7 +566,7 @@ func (g *Gen) linkPred(sc *scope, depth int) (string, bool) {
 			g.mark("cross_link_where_multihop")
 		}
 	}
-	if r.t.kind == kindArray && r.t.null && g.r.IntN(2) == 0 {
+	if r.t.kind == sqltypes.Array && r.t.null && g.r.IntN(2) == 0 {
 		// A Nullable link gives a NULL Array, and has of it is NULL, so
 		// NOT has passes no row whose link has no target.
 		if g.inWhere {

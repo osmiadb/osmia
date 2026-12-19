@@ -5,6 +5,8 @@ import (
 	"math/rand/v2"
 	"slices"
 	"strings"
+
+	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 )
 
 // Mode selects whether a generated relational Cluster is shared (Shard 0, no
@@ -27,7 +29,7 @@ func (m Mode) String() string {
 // ColumnDef describes one column of a generated TableDef.
 type ColumnDef struct {
 	Name        string
-	Kind        Kind
+	Kind        sqltypes.Type
 	Nullable    bool
 	IsTenant    bool
 	NominalType string // non-empty for nominal types (e.g. "p_id")
@@ -37,7 +39,7 @@ type ColumnDef struct {
 
 // SQLType returns the DDL type declaration of c.
 func (c ColumnDef) SQLType() string {
-	base := c.Kind.TypeName()
+	base := TypeName(c.Kind)
 	if c.NominalType != "" {
 		base = c.NominalType
 	}
@@ -275,33 +277,33 @@ func NewCluster(seed uint64, mode Mode, typeID uint64) *Cluster {
 
 	// Rotate scalar kinds deterministically across seeds so Int64, String, and
 	// Decimal(4,1) are exercised across PKs, UNIQUEs, and bitmap INDEXes.
-	kX := Kind(seed % scalarKinds)
-	kY := Kind((seed + 1) % scalarKinds)
-	kZ := Kind((seed + 2) % scalarKinds)
-	kU1 := Kind((seed + 1) % scalarKinds)
-	kU2 := Kind((seed + 2) % scalarKinds)
-	cK0 := Kind((seed + 1) % scalarKinds)
-	cK1 := Kind((seed + 2) % scalarKinds)
+	kX := keyTypeOf(seed)
+	kY := keyTypeOf(seed + 1)
+	kZ := keyTypeOf(seed + 2)
+	kU1 := keyTypeOf(seed + 1)
+	kU2 := keyTypeOf(seed + 2)
+	cK0 := keyTypeOf(seed + 1)
+	cK1 := keyTypeOf(seed + 2)
 
 	addTenant := func(cols []ColumnDef) ([]ColumnDef, int) {
 		if !hasTenant {
 			return cols, -1
 		}
-		return append([]ColumnDef{{Name: "tn", Kind: String, IsTenant: true, NominalType: TenantType}}, cols...), 0
+		return append([]ColumnDef{{Name: "tn", Kind: sqltypes.String, IsTenant: true, NominalType: TenantType}}, cols...), 0
 	}
 
 	// 1. Parent + Self-LINK table p.
 	pCols, pTen := addTenant([]ColumnDef{
-		{Name: "id", Kind: Int64, NominalType: "p_id"},
-		{Name: "mgr", Kind: Int64, Nullable: true, NominalType: "p_id", RefTarget: "p", LinkName: "mgr_lnk"},
+		{Name: "id", Kind: sqltypes.Int64, NominalType: "p_id"},
+		{Name: "mgr", Kind: sqltypes.Int64, Nullable: true, NominalType: "p_id", RefTarget: "p", LinkName: "mgr_lnk"},
 		{Name: "x", Kind: kX, Nullable: true},
 		{Name: "y", Kind: kY, Nullable: true},
 		{Name: "z", Kind: kZ, Nullable: true},
 		{Name: "u1", Kind: kU1, Nullable: true},
 		{Name: "u2", Kind: kU2, Nullable: true},
-		{Name: "tags", Kind: StringArray},
-		{Name: "v", Kind: Int64},
-		{Name: "pad", Kind: String},
+		{Name: "tags", Kind: sqltypes.Array},
+		{Name: "v", Kind: sqltypes.Int64},
+		{Name: "pad", Kind: sqltypes.String},
 	})
 	off := 0
 	if hasTenant {
@@ -334,13 +336,13 @@ func NewCluster(seed uint64, mode Mode, typeID uint64) *Cluster {
 	cRefCols, cRefTen := addTenant([]ColumnDef{
 		{Name: "k0", Kind: cK0},
 		{Name: "k1", Kind: cK1},
-		{Name: "parent", Kind: Int64, Nullable: true, NominalType: "p_id", RefTarget: "p", LinkName: "parent_lnk"},
+		{Name: "parent", Kind: sqltypes.Int64, Nullable: true, NominalType: "p_id", RefTarget: "p", LinkName: "parent_lnk"},
 		{Name: "x", Kind: kY, Nullable: true},
 		{Name: "y", Kind: kZ, Nullable: true},
 		{Name: "u1", Kind: kX, Nullable: true},
-		{Name: "tags", Kind: StringArray},
-		{Name: "v", Kind: Int64},
-		{Name: "pad", Kind: String},
+		{Name: "tags", Kind: sqltypes.Array},
+		{Name: "v", Kind: sqltypes.Int64},
+		{Name: "pad", Kind: sqltypes.String},
 	})
 	cRefIndexes := []IndexDef{
 		{Name: "x", KeyType: "INDEX", Col: off + 3},
@@ -369,11 +371,11 @@ func NewCluster(seed uint64, mode Mode, typeID uint64) *Cluster {
 
 	// 3. PK-leading LINK child table c_lead (KeyLeads == true -> no index).
 	cLeadCols, cLeadTen := addTenant([]ColumnDef{
-		{Name: "parent", Kind: Int64, NominalType: "p_id", RefTarget: "p", LinkName: "parent_lnk"},
-		{Name: "seq", Kind: Int64},
+		{Name: "parent", Kind: sqltypes.Int64, NominalType: "p_id", RefTarget: "p", LinkName: "parent_lnk"},
+		{Name: "seq", Kind: sqltypes.Int64},
 		{Name: "x", Kind: kX, Nullable: true},
-		{Name: "v", Kind: Int64},
-		{Name: "pad", Kind: String},
+		{Name: "v", Kind: sqltypes.Int64},
+		{Name: "pad", Kind: sqltypes.String},
 	})
 	cLeadTbl := &TableDef{
 		Name:         "c_lead",
@@ -390,7 +392,7 @@ func NewCluster(seed uint64, mode Mode, typeID uint64) *Cluster {
 
 	// 4. Write-anchor table log.
 	logCols, logTen := addTenant([]ColumnDef{
-		{Name: "id", Kind: Int64},
+		{Name: "id", Kind: sqltypes.Int64},
 	})
 	logTbl := &TableDef{
 		Name:      "log",
@@ -406,11 +408,11 @@ func NewCluster(seed uint64, mode Mode, typeID uint64) *Cluster {
 	// 5. Table nb without a bitmap index: a PRIMARY KEY and a UNIQUE
 	// constraint alone narrow its reads.
 	nbCols, nbTen := addTenant([]ColumnDef{
-		{Name: "id", Kind: Int64},
+		{Name: "id", Kind: sqltypes.Int64},
 		{Name: "u", Kind: kU1, Nullable: true},
 		{Name: "w", Kind: kZ, Nullable: true},
-		{Name: "v", Kind: Int64},
-		{Name: "pad", Kind: String},
+		{Name: "v", Kind: sqltypes.Int64},
+		{Name: "pad", Kind: sqltypes.String},
 	})
 	nbTbl := &TableDef{
 		Name:      "nb",
@@ -518,13 +520,13 @@ func (c *Cluster) SeedDB() (*ShadowDB, []SeedSQL) {
 	// Self-REF chain: 0->NULL, 10->0, 20->10, 30->20, 40->NULL, -10->NULL, 50->NULL.
 	// Row 50 is intentionally left unreferenced by p/c_ref/c_lead for checkNoLink probes.
 	mgrOf := map[int64]Value{
-		-10: NullVal(Int64),
-		0:   NullVal(Int64),
+		-10: NullVal(sqltypes.Int64),
+		0:   NullVal(sqltypes.Int64),
 		10:  IntVal(0),
 		20:  IntVal(10),
 		30:  IntVal(20),
-		40:  NullVal(Int64),
-		50:  NullVal(Int64),
+		40:  NullVal(sqltypes.Int64),
+		50:  NullVal(sqltypes.Int64),
 	}
 
 	makePad := func(i int) Value {
@@ -539,11 +541,11 @@ func (c *Cluster) SeedDB() (*ShadowDB, []SeedSQL) {
 		tr := rand.New(rand.NewPCG(c.Seed+1001, 42))
 
 		// Seed p rows.
-		u1Domain := SeedDomains[pTbl.Columns[pTbl.ColPos("u1")].Kind]
-		u2Domain := SeedDomains[pTbl.Columns[pTbl.ColPos("u2")].Kind]
-		xDomain := SeedDomains[pTbl.Columns[pTbl.ColPos("x")].Kind]
-		yDomain := SeedDomains[pTbl.Columns[pTbl.ColPos("y")].Kind]
-		zDomain := SeedDomains[pTbl.Columns[pTbl.ColPos("z")].Kind]
+		u1Domain := SeedDomains.Get(pTbl.Columns[pTbl.ColPos("u1")].Kind)
+		u2Domain := SeedDomains.Get(pTbl.Columns[pTbl.ColPos("u2")].Kind)
+		xDomain := SeedDomains.Get(pTbl.Columns[pTbl.ColPos("x")].Kind)
+		yDomain := SeedDomains.Get(pTbl.Columns[pTbl.ColPos("y")].Kind)
+		zDomain := SeedDomains.Get(pTbl.Columns[pTbl.ColPos("z")].Kind)
 
 		for i, id := range pIDs {
 			row := make([]Value, len(pTbl.Columns))
@@ -593,12 +595,12 @@ func (c *Cluster) SeedDB() (*ShadowDB, []SeedSQL) {
 		// Seed c_ref rows (composite PK (k0, k1), non-leading parent REF(p)).
 		// Reference p rows 0, 10, 20, 30 and NULL (never 40 or 50, leaving 40/50
 		// unreferenced by c_ref for REF unvisited & checkNoLink probes).
-		k0Dom := SeedDomains[cRefTbl.Columns[cRefTbl.ColPos("k0")].Kind]
-		k1Dom := SeedDomains[cRefTbl.Columns[cRefTbl.ColPos("k1")].Kind]
-		cxDom := SeedDomains[cRefTbl.Columns[cRefTbl.ColPos("x")].Kind]
-		cyDom := SeedDomains[cRefTbl.Columns[cRefTbl.ColPos("y")].Kind]
-		cuDom := SeedDomains[cRefTbl.Columns[cRefTbl.ColPos("u1")].Kind]
-		parentChoices := []Value{NullVal(Int64), IntVal(0), IntVal(10), IntVal(20), IntVal(30), IntVal(10)}
+		k0Dom := SeedDomains.Get(cRefTbl.Columns[cRefTbl.ColPos("k0")].Kind)
+		k1Dom := SeedDomains.Get(cRefTbl.Columns[cRefTbl.ColPos("k1")].Kind)
+		cxDom := SeedDomains.Get(cRefTbl.Columns[cRefTbl.ColPos("x")].Kind)
+		cyDom := SeedDomains.Get(cRefTbl.Columns[cRefTbl.ColPos("y")].Kind)
+		cuDom := SeedDomains.Get(cRefTbl.Columns[cRefTbl.ColPos("u1")].Kind)
+		parentChoices := []Value{NullVal(sqltypes.Int64), IntVal(0), IntVal(10), IntVal(20), IntVal(30), IntVal(10)}
 		cIdx := 0
 		for i0 := range min(3, len(k0Dom)) {
 			for i1 := range min(2, len(k1Dom)) {
@@ -634,7 +636,7 @@ func (c *Cluster) SeedDB() (*ShadowDB, []SeedSQL) {
 
 		// Seed c_lead rows (PK-leading REF child: (parent, seq)).
 		// Reference p rows 0, 10, 20 (leaving 30, 40, 50 free of c_lead rows).
-		clXDom := SeedDomains[cLeadTbl.Columns[cLeadTbl.ColPos("x")].Kind]
+		clXDom := SeedDomains.Get(cLeadTbl.Columns[cLeadTbl.ColPos("x")].Kind)
 		leadSpecs := []struct {
 			parent int64
 			seq    int64
@@ -661,8 +663,8 @@ func (c *Cluster) SeedDB() (*ShadowDB, []SeedSQL) {
 		// Seed nb rows: gapped keys, NULL and distinct UNIQUE values, and
 		// NULL and repeated values of the unindexed w.
 		nbTbl := c.Tables["nb"]
-		nbUDom := SeedDomains[nbTbl.Columns[nbTbl.ColPos("u")].Kind]
-		nbWDom := SeedDomains[nbTbl.Columns[nbTbl.ColPos("w")].Kind]
+		nbUDom := SeedDomains.Get(nbTbl.Columns[nbTbl.ColPos("u")].Kind)
+		nbWDom := SeedDomains.Get(nbTbl.Columns[nbTbl.ColPos("w")].Kind)
 		for i, id := range []int64{-10, 0, 10, 20, 30} {
 			row := make([]Value, len(nbTbl.Columns))
 			if nbTbl.HasTenant {

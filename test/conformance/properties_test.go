@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"google.golang.org/protobuf/encoding/protojson"
 )
@@ -167,7 +168,7 @@ func TestAValueOfEachTypeReadsBackFromItsText(t *testing.T) {
 	// A CAST of JSON to an Array or a Map can give NULL, for the null of
 	// JSON, so its type is Nullable.
 	for i, typ := range types {
-		if typ.kind == kindArray || typ.kind == kindMap {
+		if typ.kind == sqltypes.Array || typ.kind == sqltypes.Map {
 			columns[i+1].Type = "Nullable(" + typ.nonNull().String() + ")"
 		}
 	}
@@ -194,32 +195,47 @@ func readBack(t *sqlType, v *osmiav1.Value) *osmiav1.Value {
 		return v
 	}
 	// The other kinds have no part.
-	//exhaustive:ignore
-	switch t.kind {
-	case kindJSON:
-		if t.nullable && v.GetJsonValue() == "null" {
-			return nullValue()
-		}
-	case kindArray:
-		var elems []*osmiav1.Value
-		for _, e := range v.GetArrayValue().GetValues() {
-			elems = append(elems, readBack(t.elem, e))
-		}
-		return arrayValue(elems...)
-	case kindMap:
-		var kv []*osmiav1.Value
-		for _, e := range v.GetMapValue().GetEntries() {
-			kv = append(kv, e.GetKey(), readBack(t.value, e.GetValue()))
-		}
-		return mapValue(kv...)
-	case kindStruct:
-		var fields []*osmiav1.Value
-		for i, f := range v.GetStructValue().GetFields() {
-			fields = append(fields, readBack(t.fields[i], f))
-		}
-		return structValue(fields...)
-	}
-	return v
+	keep := func() *osmiav1.Value { return v }
+	return t.kind.Match(sqltypes.Cases[func() *osmiav1.Value]{
+		Bool:      keep,
+		Int64:     keep,
+		Uint64:    keep,
+		Decimal:   keep,
+		Float64:   keep,
+		String:    keep,
+		Bytes:     keep,
+		Uuid:      keep,
+		Timestamp: keep,
+		Date:      keep,
+		Interval:  keep,
+		Json: func() *osmiav1.Value {
+			if t.nullable && v.GetJsonValue() == "null" {
+				return nullValue()
+			}
+			return v
+		},
+		Array: func() *osmiav1.Value {
+			var elems []*osmiav1.Value
+			for _, e := range v.GetArrayValue().GetValues() {
+				elems = append(elems, readBack(t.elem, e))
+			}
+			return arrayValue(elems...)
+		},
+		Struct: func() *osmiav1.Value {
+			var fields []*osmiav1.Value
+			for i, f := range v.GetStructValue().GetFields() {
+				fields = append(fields, readBack(t.fields[i], f))
+			}
+			return structValue(fields...)
+		},
+		Map: func() *osmiav1.Value {
+			var kv []*osmiav1.Value
+			for _, e := range v.GetMapValue().GetEntries() {
+				kv = append(kv, e.GetKey(), readBack(t.value, e.GetValue()))
+			}
+			return mapValue(kv...)
+		},
+	})()
 }
 
 // keyValues is the number of the values of each type that the test of the
@@ -248,9 +264,9 @@ func TestTheComparisonsOfEachTypeAgreeWithTheOrderOfAPrimaryKey(t *testing.T) {
 				types = append(types, g.keyType(k))
 			}
 			for _, ps := range edgeDecimals {
-				types = append(types, &sqlType{kind: kindDecimal, precision: ps[0], scale: ps[1]})
+				types = append(types, &sqlType{kind: sqltypes.Decimal, precision: ps[0], scale: ps[1]})
 			}
-			types = append(types, &sqlType{kind: kindTimestamp}, g.keyType(kindTimestamp))
+			types = append(types, &sqlType{kind: sqltypes.Timestamp}, g.keyType(sqltypes.Timestamp))
 			var ddlSteps, dmlSteps []*osmiav1.SqlStep
 			keys := make([][]genValue, len(types))
 			for i, typ := range types {

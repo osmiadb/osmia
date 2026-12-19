@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 	"github.com/osmiadb/osmia/internal/testkit/choice"
 )
 
@@ -221,7 +222,7 @@ func BuildSuite(cluster *Cluster, db *ShadowDB, seed uint64, randomCount int) []
 	}
 
 	// 2b. UNIQUE ForwardFirst / ForwardFollow / ReversePrev / ByteCutoff (including UNIQUE lookahead non-key update!).
-	u1NotNull := &Expr{Kind: ExprRange, Col: u1Col, Bounds: []RangeBound{{Op: fixedOp(SeedDomains[pTbl.Columns[u1Col].Kind][0].SQL(), SeedDomains[pTbl.Columns[u1Col].Kind][0]), Lower: true, Inclusive: true}}, SQL: "u1 >= " + SeedDomains[pTbl.Columns[u1Col].Kind][0].SQL()}
+	u1NotNull := &Expr{Kind: ExprRange, Col: u1Col, Bounds: []RangeBound{{Op: fixedOp(SeedDomains.Get(pTbl.Columns[u1Col].Kind)[0].SQL(), SeedDomains.Get(pTbl.Columns[u1Col].Kind)[0]), Lower: true, Inclusive: true}}, SQL: "u1 >= " + SeedDomains.Get(pTbl.Columns[u1Col].Kind)[0].SQL()}
 	for _, pm := range []struct {
 		name  string
 		mode  PageMode
@@ -390,7 +391,7 @@ func makeFreshPRow(pTbl *TableDef, ten string, id int64, u1, u2 Value) []Value {
 		row[pTbl.TenantCol] = StrVal(ten)
 	}
 	row[pTbl.ColPos("id")] = IntVal(id)
-	row[pTbl.ColPos("mgr")] = NullVal(Int64)
+	row[pTbl.ColPos("mgr")] = NullVal(sqltypes.Int64)
 	row[pTbl.ColPos("x")] = NullVal(pTbl.Columns[pTbl.ColPos("x")].Kind)
 	row[pTbl.ColPos("y")] = NullVal(pTbl.Columns[pTbl.ColPos("y")].Kind)
 	row[pTbl.ColPos("z")] = NullVal(pTbl.Columns[pTbl.ColPos("z")].Kind)
@@ -657,7 +658,7 @@ func SynthesizeProbes(cluster *Cluster, db *ShadowDB, sc *Scenario, txARes *TxSh
 		addProbe(RoleCheckNoLinkAdjacentOrNull, "insert c_lead pointing to adjacent p(40)", Mutation{
 			Kind: MutInsert, Tenant: ten, Table: "c_lead", SQLs: []string{cLeadTbl.InsertSQL(cLeadAdj)}, NewValues: cLeadAdj,
 		})
-		cRefNull := makeFreshCRefRow(cRefTbl, ten, OutOfDomainValue(cRefTbl.Columns[cRefTbl.ColPos("k0")].Kind, 6), OutOfDomainValue(cRefTbl.Columns[cRefTbl.ColPos("k1")].Kind, 6), NullVal(Int64))
+		cRefNull := makeFreshCRefRow(cRefTbl, ten, OutOfDomainValue(cRefTbl.Columns[cRefTbl.ColPos("k0")].Kind, 6), OutOfDomainValue(cRefTbl.Columns[cRefTbl.ColPos("k1")].Kind, 6), NullVal(sqltypes.Int64))
 		addProbe(RoleCheckNoLinkAdjacentOrNull, "insert c_ref with NULL parent", Mutation{
 			Kind: MutInsert, Tenant: ten, Table: "c_ref", SQLs: []string{cRefTbl.InsertSQL(cRefNull)}, NewValues: cRefNull,
 		})
@@ -753,7 +754,7 @@ func SynthesizeProbes(cluster *Cluster, db *ShadowDB, sc *Scenario, txARes *TxSh
 			case slices.ContainsFunc(t.Uniques, func(u UniqueDef) bool { return slices.Contains(u.Columns, col) }):
 				next[col] = OutOfDomainValue(t.Columns[col].Kind, 4)
 				kind = MutUpdateUniqueCol
-			case t.Columns[col].Kind == Int64:
+			case t.Columns[col].Kind == sqltypes.Int64:
 				next[col] = IntVal(row.Values[col].Int + 1)
 			default:
 				next[col] = OutOfDomainValue(t.Columns[col].Kind, 4)
@@ -801,7 +802,7 @@ func synthGeneralProbes(
 		if len(t.ExtraScalars) > 0 {
 			col := choice.Pick(src, t.ExtraScalars)
 			nextI := slices.Clone(row.Values)
-			nv := choice.Pick(src, SeedDomains[t.Columns[col].Kind])
+			nv := choice.Pick(src, SeedDomains.Get(t.Columns[col].Kind))
 			if nv.Equal(row.Values[col]) {
 				nv = OutOfDomainValue(t.Columns[col].Kind, 7)
 			}
@@ -823,7 +824,7 @@ func synthGeneralProbes(
 			})
 			if w := t.ColPos("w"); w >= 0 {
 				nextW := slices.Clone(row.Values)
-				nextW[w] = choice.Pick(src, SeedDomains[t.Columns[w].Kind])
+				nextW[w] = choice.Pick(src, SeedDomains.Get(t.Columns[w].Kind))
 				if !nextW[w].Equal(row.Values[w]) {
 					cands = append(cands, Mutation{
 						Kind: MutUpdateUnindexed, Tenant: ten, Table: t.Name,
@@ -855,7 +856,7 @@ func synthGeneralProbes(
 		case "p":
 			ins = makeFreshPRow(t, ten, 80+int64(attempt), NullVal(t.Columns[t.ColPos("u1")].Kind), NullVal(t.Columns[t.ColPos("u2")].Kind))
 		case "c_ref":
-			ins = makeFreshCRefRow(t, ten, OutOfDomainValue(t.Columns[t.ColPos("k0")].Kind, 8+attempt), OutOfDomainValue(t.Columns[t.ColPos("k1")].Kind, 8+attempt), NullVal(Int64))
+			ins = makeFreshCRefRow(t, ten, OutOfDomainValue(t.Columns[t.ColPos("k0")].Kind, 8+attempt), OutOfDomainValue(t.Columns[t.ColPos("k1")].Kind, 8+attempt), NullVal(sqltypes.Int64))
 		case "c_lead":
 			ins = makeFreshCLeadRow(t, ten, 50, 80+int64(attempt))
 		case "nb":
@@ -868,7 +869,7 @@ func synthGeneralProbes(
 		if ins != nil {
 			for _, col := range t.ExtraScalars {
 				if attempt == 0 {
-					ins[col] = choice.Pick(src, SeedDomains[t.Columns[col].Kind])
+					ins[col] = choice.Pick(src, SeedDomains.Get(t.Columns[col].Kind))
 				} else {
 					ins[col] = OutOfDomainValue(t.Columns[col].Kind, 9)
 				}

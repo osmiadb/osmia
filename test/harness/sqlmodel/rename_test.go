@@ -5,6 +5,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -41,26 +42,46 @@ func nestedSnapshot(t *testing.T) *sqlmodel.Catalog {
 // it, through Nullable, Array, and Map, from the inside out.
 func editFields(t *testing.T, tp types.Type, edit func([]types.Field) []types.Field) types.Type {
 	t.Helper()
-	var out types.Type
-	//exhaustive:ignore
-	switch n := tp.NonNull(); n.Kind() {
-	case types.Struct:
-		fields := slices.Clone(n.Fields())
-		for i := range fields {
-			fields[i].Type = editFields(t, fields[i].Type, edit)
-		}
-		out = must(types.StructOf(edit(fields)))
-	case types.Array:
-		out = must(types.ArrayOf(editFields(t, n.Elem(), edit)))
-	case types.Map:
-		out = must(types.MapOf(n.Key(), editFields(t, n.Value(), edit)))
-	default:
+	n := tp.NonNull()
+	typ, ok := n.Kind().SQLType()
+	if !ok {
 		return tp
 	}
-	if tp.Nullable() {
-		out = nullable(t, out)
+	wrap := func(out types.Type) types.Type {
+		if tp.Nullable() {
+			return nullable(t, out)
+		}
+		return out
 	}
-	return out
+	// A type without a field stays as it is.
+	keep := func() types.Type { return tp }
+	return typ.Match(sqltypes.Cases[func() types.Type]{
+		Bool:      keep,
+		Int64:     keep,
+		Uint64:    keep,
+		Decimal:   keep,
+		Float64:   keep,
+		String:    keep,
+		Bytes:     keep,
+		Uuid:      keep,
+		Timestamp: keep,
+		Date:      keep,
+		Interval:  keep,
+		Json:      keep,
+		Array: func() types.Type {
+			return wrap(must(types.ArrayOf(editFields(t, n.Elem(), edit))))
+		},
+		Struct: func() types.Type {
+			fields := slices.Clone(n.Fields())
+			for i := range fields {
+				fields[i].Type = editFields(t, fields[i].Type, edit)
+			}
+			return wrap(must(types.StructOf(edit(fields))))
+		},
+		Map: func() types.Type {
+			return wrap(must(types.MapOf(n.Key(), editFields(t, n.Value(), edit))))
+		},
+	})()
 }
 
 // withFields returns snap with edit applied to the fields of each column of

@@ -3,55 +3,15 @@ package querygen
 import (
 	"strconv"
 	"strings"
+
+	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 )
-
-// kind is a kind of type of the DB.
-type kind int
-
-const (
-	kindBool kind = iota
-	kindInt64
-	kindUint64
-	kindDecimal
-	kindFloat64
-	kindString
-	kindBytes
-	kindUUID
-	kindTimestamp
-	kindDate
-	kindInterval
-	kindJSON
-	kindArray
-	kindStruct
-	kindMap
-)
-
-// kinds holds, for each kind, the name of its types and whether it has an
-// order.
-var kinds = [...]struct {
-	name    string
-	ordered bool
-}{
-	kindBool:      {"BOOL", true},
-	kindInt64:     {"INT64", true},
-	kindUint64:    {"UINT64", true},
-	kindDecimal:   {"DECIMAL", true},
-	kindFloat64:   {"FLOAT64", true},
-	kindString:    {"STRING", true},
-	kindBytes:     {"BYTES", true},
-	kindUUID:      {"UUID", true},
-	kindTimestamp: {"TIMESTAMP", true},
-	kindDate:      {"DATE", true},
-	kindInterval:  {"INTERVAL", true},
-	kindJSON:      {"JSON", false},
-	kindArray:     {"Array", false},
-	kindStruct:    {"Struct", false},
-	kindMap:       {"Map", false},
-}
 
 // typ is a type of the DB.
 type typ struct {
-	kind kind
+	// kind is the type of the list of the types of SQL of t, without its
+	// arguments.
+	kind sqltypes.Type
 	// nominal is the name of a CREATE TYPE nominal scalar type, or "".
 	nominal string
 	// null is true for Nullable.
@@ -93,22 +53,30 @@ func (t *typ) base() string {
 // Nullable and without nominal wrapping.
 func (t *typ) scalarBase() string {
 	// The other kinds have no argument and no part.
-	//exhaustive:ignore
-	switch t.kind {
-	case kindDecimal:
-		return "DECIMAL(" + strconv.Itoa(t.prec) + ", " + strconv.Itoa(t.scale) + ")"
-	case kindArray:
-		return "Array(" + t.elem.String() + ")"
-	case kindMap:
-		return "Map(" + t.key.String() + ", " + t.value.String() + ")"
-	case kindStruct:
-		fs := make([]string, len(t.fields))
-		for i, f := range t.fields {
-			fs[i] = f.name + " " + f.t.String()
-		}
-		return "Struct(" + strings.Join(fs, ", ") + ")"
-	}
-	return kinds[t.kind].name
+	name := func() string { return t.kind.Name() }
+	return t.kind.Match(sqltypes.Cases[func() string]{
+		Bool:      name,
+		Int64:     name,
+		Uint64:    name,
+		Decimal:   func() string { return "DECIMAL(" + strconv.Itoa(t.prec) + ", " + strconv.Itoa(t.scale) + ")" },
+		Float64:   name,
+		String:    name,
+		Bytes:     name,
+		Uuid:      name,
+		Timestamp: name,
+		Date:      name,
+		Interval:  name,
+		Json:      name,
+		Array:     func() string { return "Array(" + t.elem.String() + ")" },
+		Struct: func() string {
+			fs := make([]string, len(t.fields))
+			for i, f := range t.fields {
+				fs[i] = f.name + " " + f.t.String()
+			}
+			return "Struct(" + strings.Join(fs, ", ") + ")"
+		},
+		Map: func() string { return "Map(" + t.key.String() + ", " + t.value.String() + ")" },
+	})()
 }
 
 // scalarType returns the underlying non-Nullable built-in scalar type of t.
@@ -120,7 +88,7 @@ func (t *typ) scalarType() *typ {
 }
 
 // ordered reports whether the values of t have an order.
-func (t *typ) ordered() bool { return kinds[t.kind].ordered }
+func (t *typ) ordered() bool { return t.kind.Order() }
 
 // nullable returns Nullable(t).
 func nullable(t *typ) *typ {
@@ -131,43 +99,43 @@ func nullable(t *typ) *typ {
 
 // The types that the generator makes expressions of.
 var (
-	boolType     = &typ{kind: kindBool}
-	int64Type    = &typ{kind: kindInt64}
-	uint64Type   = &typ{kind: kindUint64}
-	decimalType  = &typ{kind: kindDecimal, prec: 5, scale: 2}
-	sumType      = &typ{kind: kindDecimal, prec: 38, scale: 2}
-	float64Type  = &typ{kind: kindFloat64}
-	stringType   = &typ{kind: kindString}
-	bytesType    = &typ{kind: kindBytes}
-	uuidType     = &typ{kind: kindUUID}
-	timeType     = &typ{kind: kindTimestamp}
-	dateType     = &typ{kind: kindDate}
-	intervalType = &typ{kind: kindInterval}
-	jsonType     = &typ{kind: kindJSON}
-	int64sType   = &typ{kind: kindArray, elem: int64Type}
-	stringsType  = &typ{kind: kindArray, elem: stringType}
-	recordType   = &typ{kind: kindStruct, fields: []field{{"a", int64Type}, {"b", nullable(stringType)}}}
-	recordsType  = &typ{kind: kindArray, elem: recordType}
-	mapType      = &typ{kind: kindMap, key: stringType, value: int64Type}
+	boolType     = &typ{kind: sqltypes.Bool}
+	int64Type    = &typ{kind: sqltypes.Int64}
+	uint64Type   = &typ{kind: sqltypes.Uint64}
+	decimalType  = &typ{kind: sqltypes.Decimal, prec: 5, scale: 2}
+	sumType      = &typ{kind: sqltypes.Decimal, prec: 38, scale: 2}
+	float64Type  = &typ{kind: sqltypes.Float64}
+	stringType   = &typ{kind: sqltypes.String}
+	bytesType    = &typ{kind: sqltypes.Bytes}
+	uuidType     = &typ{kind: sqltypes.Uuid}
+	timeType     = &typ{kind: sqltypes.Timestamp}
+	dateType     = &typ{kind: sqltypes.Date}
+	intervalType = &typ{kind: sqltypes.Interval}
+	jsonType     = &typ{kind: sqltypes.Json}
+	int64sType   = &typ{kind: sqltypes.Array, elem: int64Type}
+	stringsType  = &typ{kind: sqltypes.Array, elem: stringType}
+	recordType   = &typ{kind: sqltypes.Struct, fields: []field{{"a", int64Type}, {"b", nullable(stringType)}}}
+	recordsType  = &typ{kind: sqltypes.Array, elem: recordType}
+	mapType      = &typ{kind: sqltypes.Map, key: stringType, value: int64Type}
 
 	// Nominal scalar types across all 11 ordered scalar base types.
-	nomBoolType     = &typ{kind: kindBool, nominal: "qg_bool"}
-	nomInt64Type    = &typ{kind: kindInt64, nominal: "qg_i64"}
-	nomUint64Type   = &typ{kind: kindUint64, nominal: "qg_u64"}
-	nomDecimalType  = &typ{kind: kindDecimal, prec: 5, scale: 2, nominal: "qg_dec"}
-	nomFloat64Type  = &typ{kind: kindFloat64, nominal: "qg_f64"}
-	nomStringType   = &typ{kind: kindString, nominal: "qg_str"}
-	nomBytesType    = &typ{kind: kindBytes, nominal: "qg_bytes"}
-	nomUUIDType     = &typ{kind: kindUUID, nominal: "qg_uuid"}
-	nomTimeType     = &typ{kind: kindTimestamp, nominal: "qg_ts"}
-	nomDateType     = &typ{kind: kindDate, nominal: "qg_date"}
-	nomIntervalType = &typ{kind: kindInterval, nominal: "qg_iv"}
+	nomBoolType     = &typ{kind: sqltypes.Bool, nominal: "qg_bool"}
+	nomInt64Type    = &typ{kind: sqltypes.Int64, nominal: "qg_i64"}
+	nomUint64Type   = &typ{kind: sqltypes.Uint64, nominal: "qg_u64"}
+	nomDecimalType  = &typ{kind: sqltypes.Decimal, prec: 5, scale: 2, nominal: "qg_dec"}
+	nomFloat64Type  = &typ{kind: sqltypes.Float64, nominal: "qg_f64"}
+	nomStringType   = &typ{kind: sqltypes.String, nominal: "qg_str"}
+	nomBytesType    = &typ{kind: sqltypes.Bytes, nominal: "qg_bytes"}
+	nomUUIDType     = &typ{kind: sqltypes.Uuid, nominal: "qg_uuid"}
+	nomTimeType     = &typ{kind: sqltypes.Timestamp, nominal: "qg_ts"}
+	nomDateType     = &typ{kind: sqltypes.Date, nominal: "qg_date"}
+	nomIntervalType = &typ{kind: sqltypes.Interval, nominal: "qg_iv"}
 
 	// Composite types over nominal scalar types.
-	nomInt64sType  = &typ{kind: kindArray, elem: nomInt64Type}
-	nomStringsType = &typ{kind: kindArray, elem: nomStringType}
-	nomRecordType  = &typ{kind: kindStruct, fields: []field{{"a", nomInt64Type}, {"b", nullable(nomStringType)}}}
-	nomMapType     = &typ{kind: kindMap, key: nomStringType, value: nomInt64Type}
+	nomInt64sType  = &typ{kind: sqltypes.Array, elem: nomInt64Type}
+	nomStringsType = &typ{kind: sqltypes.Array, elem: nomStringType}
+	nomRecordType  = &typ{kind: sqltypes.Struct, fields: []field{{"a", nomInt64Type}, {"b", nullable(nomStringType)}}}
+	nomMapType     = &typ{kind: sqltypes.Map, key: nomStringType, value: nomInt64Type}
 )
 
 // nominalTypes lists all CREATE TYPE nominal scalar types declared by Schema.
@@ -276,131 +244,159 @@ func (g *Gen) value(t *typ) string {
 
 // scalarValue returns a non-NULL expression of t's underlying built-in type.
 func (g *Gen) scalarValue(t *typ) string {
-	switch t.kind {
-	case kindBool:
-		return g.one("TRUE", "FALSE")
-	case kindInt64:
-		return g.of(int64Values)
-	case kindUint64:
-		return "CAST(" + g.of(uint64Values) + " AS UINT64)"
-	case kindDecimal:
-		var fit []string
-		for _, v := range decimalValues {
-			whole, frac, _ := strings.Cut(strings.TrimPrefix(v, "-"), ".")
-			if len(frac) <= t.scale && (whole == "0" || len(whole) <= t.prec-t.scale) {
-				fit = append(fit, v)
-			}
-		}
-		return "CAST(" + g.of(fit) + " AS " + t.scalarBase() + ")"
-	case kindFloat64:
-		return g.of(float64Values)
-	case kindString:
-		return g.of(stringValues)
-	case kindBytes:
-		return g.of(bytesValues)
-	case kindUUID:
-		return g.of(uuidValues)
-	case kindTimestamp:
-		return g.of(timeValues)
-	case kindDate:
-		return g.of(dateValues)
-	case kindInterval:
-		return g.of(intervalValues)
-	case kindJSON:
-		return "JSON '" + g.of(jsonValues) + "'"
-	case kindArray:
-		n := 1 + g.r.IntN(3)
-		if g.r.IntN(8) == 0 {
-			return "CAST(ARRAY[] AS " + t.base() + ")"
-		}
-		vs := make([]string, n)
-		for i := range vs {
-			vs[i] = g.value(t.elem)
-		}
-		return "ARRAY[" + strings.Join(vs, ", ") + "]"
-	case kindStruct:
-		return "CAST(JSON '" + g.jsonOf(t) + "' AS " + t.base() + ")"
-	case kindMap:
-		if t.key.nominal != "" || t.value.nominal != "" {
-			var es []string
-			for _, k := range jsonKeys {
-				if g.r.IntN(2) == 0 {
-					keyExpr := "'" + k + "'"
-					if t.key.nominal != "" {
-						keyExpr = "CAST(" + keyExpr + " AS " + t.key.nominal + ")"
-					}
-					es = append(es, keyExpr+" => "+g.value(t.value))
+	return t.kind.Match(sqltypes.Cases[func() string]{
+		Bool: func() string {
+			return g.one("TRUE", "FALSE")
+		},
+		Int64: func() string {
+			return g.of(int64Values)
+		},
+		Uint64: func() string {
+			return "CAST(" + g.of(uint64Values) + " AS UINT64)"
+		},
+		Decimal: func() string {
+			var fit []string
+			for _, v := range decimalValues {
+				whole, frac, _ := strings.Cut(strings.TrimPrefix(v, "-"), ".")
+				if len(frac) <= t.scale && (whole == "0" || len(whole) <= t.prec-t.scale) {
+					fit = append(fit, v)
 				}
 			}
-			if len(es) == 0 {
-				return "CAST(MAP[] AS " + t.base() + ")"
+			return "CAST(" + g.of(fit) + " AS " + t.scalarBase() + ")"
+		},
+		Float64: func() string {
+			return g.of(float64Values)
+		},
+		String: func() string {
+			return g.of(stringValues)
+		},
+		Bytes: func() string {
+			return g.of(bytesValues)
+		},
+		Uuid: func() string {
+			return g.of(uuidValues)
+		},
+		Timestamp: func() string {
+			return g.of(timeValues)
+		},
+		Date: func() string {
+			return g.of(dateValues)
+		},
+		Interval: func() string {
+			return g.of(intervalValues)
+		},
+		Json: func() string {
+			return "JSON '" + g.of(jsonValues) + "'"
+		},
+		Array: func() string {
+			n := 1 + g.r.IntN(3)
+			if g.r.IntN(8) == 0 {
+				return "CAST(ARRAY[] AS " + t.base() + ")"
 			}
-			return "MAP[" + strings.Join(es, ", ") + "]"
-		}
-		return "CAST(JSON '" + g.jsonOf(t) + "' AS " + t.base() + ")"
-	}
-	panic("querygen: a value of an unknown kind")
+			vs := make([]string, n)
+			for i := range vs {
+				vs[i] = g.value(t.elem)
+			}
+			return "ARRAY[" + strings.Join(vs, ", ") + "]"
+		},
+		Struct: func() string {
+			return "CAST(JSON '" + g.jsonOf(t) + "' AS " + t.base() + ")"
+		},
+		Map: func() string {
+			if t.key.nominal != "" || t.value.nominal != "" {
+				var es []string
+				for _, k := range jsonKeys {
+					if g.r.IntN(2) == 0 {
+						keyExpr := "'" + k + "'"
+						if t.key.nominal != "" {
+							keyExpr = "CAST(" + keyExpr + " AS " + t.key.nominal + ")"
+						}
+						es = append(es, keyExpr+" => "+g.value(t.value))
+					}
+				}
+				if len(es) == 0 {
+					return "CAST(MAP[] AS " + t.base() + ")"
+				}
+				return "MAP[" + strings.Join(es, ", ") + "]"
+			}
+			return "CAST(JSON '" + g.jsonOf(t) + "' AS " + t.base() + ")"
+		},
+	})()
 }
 
 // jsonOf returns the text of a JSON value that CAST makes a value of t of,
 // which is not NULL: an object for a Struct and a Map. A Nullable field is
 // null or left out at times.
 func (g *Gen) jsonOf(t *typ) string {
-	switch t.kind {
-	case kindBool:
-		return g.one("true", "false")
-	case kindInt64:
-		return g.of(int64Values)
-	case kindUint64:
-		return g.of(uint64Values)
-	case kindDecimal:
-		return g.of(decimalValues)
-	case kindFloat64:
-		return g.one("-1.5", "0", "0.5", "1", "2")
-	case kindString:
-		return `"` + g.of(jsonKeys) + `"`
-	case kindBytes:
-		return g.one(`""`, `"AA=="`, `"YQ=="`, `"YWI="`)
-	case kindUUID:
-		return g.one(`"0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"`, `"0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8092"`, `"00000000-0000-4000-8000-000000000000"`)
-	case kindTimestamp:
-		return g.one(`"2026-01-15T00:00:00Z"`, `"2026-01-15T09:00:00+09:00"`, `"2026-01-16T00:00:00Z"`)
-	case kindDate:
-		return g.one(`"2026-01-15"`, `"2026-01-16"`, `"1999-12-31"`)
-	case kindInterval:
-		return g.one(`"0 seconds"`, `"1 day"`, `"24 hours"`, `"-2 hours"`)
-	case kindJSON:
-		return g.of(jsonValues)
-	case kindArray:
-		n := g.r.IntN(3)
-		vs := make([]string, n)
-		for i := range vs {
-			vs[i] = g.jsonOf(t.elem)
-		}
-		return "[" + strings.Join(vs, ",") + "]"
-	case kindStruct:
-		var ms []string
-		for _, f := range t.fields {
-			switch n := g.r.IntN(6); {
-			case f.t.null && n == 0:
-				continue
-			case f.t.null && n == 1:
-				ms = append(ms, `"`+f.name+`":null`)
-			default:
-				ms = append(ms, `"`+f.name+`":`+g.jsonOf(f.t))
+	return t.kind.Match(sqltypes.Cases[func() string]{
+		Bool: func() string {
+			return g.one("true", "false")
+		},
+		Int64: func() string {
+			return g.of(int64Values)
+		},
+		Uint64: func() string {
+			return g.of(uint64Values)
+		},
+		Decimal: func() string {
+			return g.of(decimalValues)
+		},
+		Float64: func() string {
+			return g.one("-1.5", "0", "0.5", "1", "2")
+		},
+		String: func() string {
+			return `"` + g.of(jsonKeys) + `"`
+		},
+		Bytes: func() string {
+			return g.one(`""`, `"AA=="`, `"YQ=="`, `"YWI="`)
+		},
+		Uuid: func() string {
+			return g.one(`"0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"`, `"0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8092"`, `"00000000-0000-4000-8000-000000000000"`)
+		},
+		Timestamp: func() string {
+			return g.one(`"2026-01-15T00:00:00Z"`, `"2026-01-15T09:00:00+09:00"`, `"2026-01-16T00:00:00Z"`)
+		},
+		Date: func() string {
+			return g.one(`"2026-01-15"`, `"2026-01-16"`, `"1999-12-31"`)
+		},
+		Interval: func() string {
+			return g.one(`"0 seconds"`, `"1 day"`, `"24 hours"`, `"-2 hours"`)
+		},
+		Json: func() string {
+			return g.of(jsonValues)
+		},
+		Array: func() string {
+			n := g.r.IntN(3)
+			vs := make([]string, n)
+			for i := range vs {
+				vs[i] = g.jsonOf(t.elem)
 			}
-		}
-		return "{" + strings.Join(ms, ",") + "}"
-	case kindMap:
-		var ms []string
-		for _, k := range jsonKeys {
-			if g.r.IntN(2) == 0 {
-				ms = append(ms, `"`+k+`":`+g.jsonOf(t.value))
+			return "[" + strings.Join(vs, ",") + "]"
+		},
+		Struct: func() string {
+			var ms []string
+			for _, f := range t.fields {
+				switch n := g.r.IntN(6); {
+				case f.t.null && n == 0:
+					continue
+				case f.t.null && n == 1:
+					ms = append(ms, `"`+f.name+`":null`)
+				default:
+					ms = append(ms, `"`+f.name+`":`+g.jsonOf(f.t))
+				}
 			}
-		}
-		return "{" + strings.Join(ms, ",") + "}"
-	}
-	panic("querygen: a JSON value of an unknown kind")
+			return "{" + strings.Join(ms, ",") + "}"
+		},
+		Map: func() string {
+			var ms []string
+			for _, k := range jsonKeys {
+				if g.r.IntN(2) == 0 {
+					ms = append(ms, `"`+k+`":`+g.jsonOf(t.value))
+				}
+			}
+			return "{" + strings.Join(ms, ",") + "}"
+		},
+	})()
 }
 
 // literal returns a constant of the base type of t: NULL at times when t

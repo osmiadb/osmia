@@ -4,9 +4,11 @@
 // PrecisionOracle) verifying the duality between EXPLAIN contracts, physical
 // read-sets, and serializable minimal OCC conflict boundaries.
 //
-// It shares no implementation code with the server. It imports only the Go
-// standard library and internal/testkit/choice, which holds no code of the
-// server either, so black-box conformance tests can use it directly.
+// It shares no implementation code with the server. Besides the Go
+// standard library, it imports only the packages of internal/ that
+// tools/archcheck allows a generator, such as internal/testkit/choice and
+// the generated list of the types of SQL, which hold no code of the server
+// either, so black-box conformance tests can use it directly.
 //
 // Each generated scenario draws every random choice, of its statement and
 // then of its probes, from one choice.Source. A test that finds a scenario
@@ -26,40 +28,51 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 )
 
-// Kind is the scalar or array kind of a generated column.
-type Kind int
+// The types of the generated columns are four types of the list of the
+// types of SQL: INT64, STRING, sqltypes.Decimal for DECIMAL(4, 1), and
+// sqltypes.Array for Array(STRING), which is not Nullable. A Value of
+// DECIMAL holds hundredths, so that a constant can carry a second digit
+// after the point (an out-of-scale probe).
 
-const (
-	Int64 Kind = iota
-	String
-	// Decimal is DECIMAL(4, 1), represented internally in hundredths so
-	// constants can carry a second fractional digit (out-of-scale probes).
-	Decimal
-	// StringArray is Array(STRING) (non-null).
-	StringArray
-)
+// keyTypes are the types that a key and an index of a generated table can
+// have, in the order in which NewCluster rotates them.
+var keyTypes = [...]sqltypes.Type{sqltypes.Int64, sqltypes.String, sqltypes.Decimal}
 
-// scalarKinds is the number of scalar column kinds usable in keys and indexes.
-const scalarKinds = 3
+// keyTypeOf returns the type of keyTypes that the number n chooses.
+func keyTypeOf(n uint64) sqltypes.Type { return keyTypes[n%uint64(len(keyTypes))] }
 
-// typeNames holds the SQL type name for each Kind.
-var typeNames = [...]string{
-	Int64:       "INT64",
-	String:      "STRING",
-	Decimal:     "DECIMAL(4, 1)",
-	StringArray: "Array(STRING)",
+// TypeName returns the SQL type name of a generated column of the type k.
+func TypeName(k sqltypes.Type) string {
+	name := func(n string) func() string { return func() string { return n } }
+	none := func() string { panic("rangegen: no generated column has the type " + k.Name()) }
+	return k.Match(sqltypes.Cases[func() string]{
+		Bool:      none,
+		Int64:     name("INT64"),
+		Uint64:    none,
+		Decimal:   name("DECIMAL(4, 1)"),
+		Float64:   none,
+		String:    name("STRING"),
+		Bytes:     none,
+		Uuid:      none,
+		Timestamp: none,
+		Date:      none,
+		Interval:  none,
+		Json:      none,
+		Array:     name("Array(STRING)"),
+		Struct:    none,
+		Map:       none,
+	})()
 }
-
-// TypeName returns the SQL type name of k.
-func (k Kind) TypeName() string { return typeNames[k] }
 
 // Value is a column value or SQL NULL. For Decimal, Int holds hundredths
 // (scale 2) so out-of-scale constants like 0.55 (Int=55) can be represented
 // alongside column values of DECIMAL(4, 1) (multiples of 10).
 type Value struct {
-	Kind  Kind
+	Kind  sqltypes.Type
 	Null  bool
 	Int   int64
 	Str   string
@@ -67,20 +80,20 @@ type Value struct {
 }
 
 // IntVal constructs a non-null Int64 Value.
-func IntVal(n int64) Value { return Value{Kind: Int64, Int: n} }
+func IntVal(n int64) Value { return Value{Kind: sqltypes.Int64, Int: n} }
 
 // StrVal constructs a non-null String Value.
-func StrVal(s string) Value { return Value{Kind: String, Str: s} }
+func StrVal(s string) Value { return Value{Kind: sqltypes.String, Str: s} }
 
 // DecVal constructs a non-null Decimal Value from hundredths (e.g. 150 = 1.5).
-func DecVal(hundredths int64) Value { return Value{Kind: Decimal, Int: hundredths} }
+func DecVal(hundredths int64) Value { return Value{Kind: sqltypes.Decimal, Int: hundredths} }
 
 // NullVal constructs a typed SQL NULL Value.
-func NullVal(k Kind) Value { return Value{Kind: k, Null: true} }
+func NullVal(k sqltypes.Type) Value { return Value{Kind: k, Null: true} }
 
 // ArrVal constructs a non-null StringArray Value.
 func ArrVal(elems ...string) Value {
-	return Value{Kind: StringArray, Elems: slices.Clone(elems)}
+	return Value{Kind: sqltypes.Array, Elems: slices.Clone(elems)}
 }
 
 // SQL formats v as a SQL literal.
@@ -88,11 +101,11 @@ func (v Value) SQL() string {
 	switch {
 	case v.Null:
 		return "NULL"
-	case v.Kind == String:
+	case v.Kind == sqltypes.String:
 		return "'" + strings.ReplaceAll(v.Str, "'", "''") + "'"
-	case v.Kind == Decimal:
+	case v.Kind == sqltypes.Decimal:
 		return v.Text()
-	case v.Kind == StringArray:
+	case v.Kind == sqltypes.Array:
 		if len(v.Elems) == 0 {
 			return "CAST(ARRAY[] AS Array(STRING))"
 		}
@@ -121,7 +134,7 @@ func (v Value) Text() string {
 
 // Compare compares two non-null scalar values of the same Kind.
 func Compare(a, b Value) int {
-	if a.Kind == String {
+	if a.Kind == sqltypes.String {
 		return strings.Compare(a.Str, b.Str)
 	}
 	return cmp.Compare(a.Int, b.Int)
@@ -156,7 +169,7 @@ func CompareNullable(a, b Value, desc, nullsFirst bool) int {
 // Equal reports whether a and b represent the same value (treating two NULLs
 // as equal for state comparison and change detection).
 func (a Value) Equal(b Value) bool {
-	if a.Kind == StringArray || b.Kind == StringArray {
+	if a.Kind == sqltypes.Array || b.Kind == sqltypes.Array {
 		if a.Null || b.Null {
 			return a.Null == b.Null
 		}
@@ -175,7 +188,7 @@ func KeyHolds(v Value) bool {
 	if v.Null {
 		return true
 	}
-	if v.Kind != Decimal {
+	if v.Kind != sqltypes.Decimal {
 		return true
 	}
 	if v.Int%10 != 0 {
@@ -189,7 +202,7 @@ func KeyHolds(v Value) bool {
 // ok=false means the bound imposes no restriction; past=true means the bound
 // is unsatisfiable by any DECIMAL(4, 1) column value.
 func NormalizeDecimalBound(v Value, upper, inclusive bool) (out Value, outIncl, ok, past bool) {
-	if v.Kind != Decimal || KeyHolds(v) {
+	if v.Kind != sqltypes.Decimal || KeyHolds(v) {
 		return v, inclusive, true, false
 	}
 	// Nearest multiple of 10 in hundredths inside the bound.
@@ -261,17 +274,42 @@ func ChangedArrayElems(old, next Value) []string {
 // Gapped seed domains leave wide room between every consecutive pair of seed
 // values so boundary probes can always synthesize valid keys 1 step before
 // start, strictly inside a window, at lookahead/cutoff, and 1 step past stop.
+// A type that no key has has no values.
 var (
-	SeedDomains = [...][]Value{
-		Int64:   {IntVal(-10), IntVal(0), IntVal(10), IntVal(20), IntVal(30)},
-		String:  {StrVal("b0"), StrVal("d0"), StrVal("f0"), StrVal("h0")},
-		Decimal: {DecVal(-100), DecVal(0), DecVal(100), DecVal(200), DecVal(300)},
-	}
-	ProbeConstants = [...][]Value{
-		Int64:   {IntVal(-15), IntVal(-5), IntVal(5), IntVal(15), IntVal(25), IntVal(35)},
-		String:  {StrVal("a0"), StrVal("c0"), StrVal("e0"), StrVal("g0"), StrVal("i0")},
-		Decimal: {DecVal(-150), DecVal(-15), DecVal(5), DecVal(55), DecVal(105), DecVal(205), DecVal(350)},
-	}
+	SeedDomains = sqltypes.NewTable(sqltypes.Cases[[]Value]{
+		Bool:      nil,
+		Int64:     []Value{IntVal(-10), IntVal(0), IntVal(10), IntVal(20), IntVal(30)},
+		Uint64:    nil,
+		Decimal:   []Value{DecVal(-100), DecVal(0), DecVal(100), DecVal(200), DecVal(300)},
+		Float64:   nil,
+		String:    []Value{StrVal("b0"), StrVal("d0"), StrVal("f0"), StrVal("h0")},
+		Bytes:     nil,
+		Uuid:      nil,
+		Timestamp: nil,
+		Date:      nil,
+		Interval:  nil,
+		Json:      nil,
+		Array:     nil,
+		Struct:    nil,
+		Map:       nil,
+	})
+	ProbeConstants = sqltypes.NewTable(sqltypes.Cases[[]Value]{
+		Bool:      nil,
+		Int64:     []Value{IntVal(-15), IntVal(-5), IntVal(5), IntVal(15), IntVal(25), IntVal(35)},
+		Uint64:    nil,
+		Decimal:   []Value{DecVal(-150), DecVal(-15), DecVal(5), DecVal(55), DecVal(105), DecVal(205), DecVal(350)},
+		Float64:   nil,
+		String:    []Value{StrVal("a0"), StrVal("c0"), StrVal("e0"), StrVal("g0"), StrVal("i0")},
+		Bytes:     nil,
+		Uuid:      nil,
+		Timestamp: nil,
+		Date:      nil,
+		Interval:  nil,
+		Json:      nil,
+		Array:     nil,
+		Struct:    nil,
+		Map:       nil,
+	})
 	TagDomain    = []string{"p", "q", "r"}
 	TagConstants = []string{"p", "q", "r", "s"}
 )
@@ -279,63 +317,87 @@ var (
 // PrevValue returns a valid column value strictly smaller than v by one dense
 // step (Int64: -1, String: preceding 2-char ASCII token, Decimal(4,1): -0.1).
 func PrevValue(v Value) Value {
-	switch v.Kind {
-	case Int64:
-		return IntVal(v.Int - 1)
-	case Decimal:
-		return DecVal(v.Int - 10)
-	case String:
-		if len(v.Str) == 0 {
+	same := func() Value { return v }
+	return v.Kind.Match(sqltypes.Cases[func() Value]{
+		Bool: same,
+		Int64: func() Value {
+			return IntVal(v.Int - 1)
+		},
+		Uint64: same,
+		Decimal: func() Value {
+			return DecVal(v.Int - 10)
+		},
+		Float64: same,
+		String: func() Value {
+			if len(v.Str) == 0 {
+				return StrVal("a0")
+			}
+			bs := []byte(v.Str)
+			last := len(bs) - 1
+			if bs[last] > '0' {
+				bs[last]--
+				return StrVal(string(bs))
+			}
+			if last > 0 && bs[last-1] > 'a' {
+				bs[last-1]--
+				bs[last] = '9'
+				return StrVal(string(bs))
+			}
 			return StrVal("a0")
-		}
-		bs := []byte(v.Str)
-		last := len(bs) - 1
-		if bs[last] > '0' {
-			bs[last]--
-			return StrVal(string(bs))
-		}
-		if last > 0 && bs[last-1] > 'a' {
-			bs[last-1]--
-			bs[last] = '9'
-			return StrVal(string(bs))
-		}
-		return StrVal("a0")
-	case StringArray:
-		return v
-	default:
-		return v
-	}
+		},
+		Bytes:     same,
+		Uuid:      same,
+		Timestamp: same,
+		Date:      same,
+		Interval:  same,
+		Json:      same,
+		Array:     same,
+		Struct:    same,
+		Map:       same,
+	})()
 }
 
 // NextValue returns a valid column value strictly larger than v by one dense
 // step (Int64: +1, String: following 2-char ASCII token, Decimal(4,1): +0.1).
 func NextValue(v Value) Value {
-	switch v.Kind {
-	case Int64:
-		return IntVal(v.Int + 1)
-	case Decimal:
-		return DecVal(v.Int + 10)
-	case String:
-		if len(v.Str) == 0 {
-			return StrVal("a1")
-		}
-		bs := []byte(v.Str)
-		last := len(bs) - 1
-		if bs[last] < '9' {
-			bs[last]++
-			return StrVal(string(bs))
-		}
-		if last > 0 && bs[last-1] < 'z' {
-			bs[last-1]++
-			bs[last] = '0'
-			return StrVal(string(bs))
-		}
-		return StrVal(v.Str + "1")
-	case StringArray:
-		return v
-	default:
-		return v
-	}
+	same := func() Value { return v }
+	return v.Kind.Match(sqltypes.Cases[func() Value]{
+		Bool: same,
+		Int64: func() Value {
+			return IntVal(v.Int + 1)
+		},
+		Uint64: same,
+		Decimal: func() Value {
+			return DecVal(v.Int + 10)
+		},
+		Float64: same,
+		String: func() Value {
+			if len(v.Str) == 0 {
+				return StrVal("a1")
+			}
+			bs := []byte(v.Str)
+			last := len(bs) - 1
+			if bs[last] < '9' {
+				bs[last]++
+				return StrVal(string(bs))
+			}
+			if last > 0 && bs[last-1] < 'z' {
+				bs[last-1]++
+				bs[last] = '0'
+				return StrVal(string(bs))
+			}
+			return StrVal(v.Str + "1")
+		},
+		Bytes:     same,
+		Uuid:      same,
+		Timestamp: same,
+		Date:      same,
+		Interval:  same,
+		Json:      same,
+		Array:     same,
+		Struct:    same,
+		Map:       same,
+	})()
 }
 
 // MidValue returns a valid column value strictly between lo and hi when one
@@ -344,68 +406,92 @@ func MidValue(lo, hi Value) (Value, bool) {
 	if Compare(lo, hi) >= 0 {
 		return Value{}, false
 	}
-	switch lo.Kind {
-	case Int64:
-		if hi.Int-lo.Int >= 2 {
-			return IntVal(lo.Int + (hi.Int-lo.Int)/2), true
-		}
-		return Value{}, false
-	case Decimal:
-		if hi.Int-lo.Int >= 20 {
-			mid := ((lo.Int + hi.Int) / 20) * 10
-			if mid <= lo.Int {
-				mid = lo.Int + 10
+	none := func() (Value, bool) { return Value{}, false }
+	return lo.Kind.Match(sqltypes.Cases[func() (Value, bool)]{
+		Bool: none,
+		Int64: func() (Value, bool) {
+			if hi.Int-lo.Int >= 2 {
+				return IntVal(lo.Int + (hi.Int-lo.Int)/2), true
 			}
-			if mid < hi.Int {
-				return DecVal(mid), true
+			return Value{}, false
+		},
+		Uint64: none,
+		Decimal: func() (Value, bool) {
+			if hi.Int-lo.Int >= 20 {
+				mid := ((lo.Int + hi.Int) / 20) * 10
+				if mid <= lo.Int {
+					mid = lo.Int + 10
+				}
+				if mid < hi.Int {
+					return DecVal(mid), true
+				}
 			}
-		}
-		return Value{}, false
-	case String:
-		cand := NextValue(lo)
-		if Compare(cand, hi) < 0 {
-			return cand, true
-		}
-		cand2 := StrVal(lo.Str + "5")
-		if Compare(lo, cand2) < 0 && Compare(cand2, hi) < 0 {
-			return cand2, true
-		}
-		return Value{}, false
-	case StringArray:
-		return Value{}, false
-	default:
-		return Value{}, false
-	}
+			return Value{}, false
+		},
+		Float64: none,
+		String: func() (Value, bool) {
+			cand := NextValue(lo)
+			if Compare(cand, hi) < 0 {
+				return cand, true
+			}
+			cand2 := StrVal(lo.Str + "5")
+			if Compare(lo, cand2) < 0 && Compare(cand2, hi) < 0 {
+				return cand2, true
+			}
+			return Value{}, false
+		},
+		Bytes:     none,
+		Uuid:      none,
+		Timestamp: none,
+		Date:      none,
+		Interval:  none,
+		Json:      none,
+		Array:     none,
+		Struct:    none,
+		Map:       none,
+	})()
 }
 
 // OutOfDomainValue returns a valid column value strictly outside all values in
-// SeedDomains[k] (larger than the max seed value).
-func OutOfDomainValue(k Kind, offset int) Value {
-	switch k {
-	case Int64:
-		return IntVal(100 + int64(offset)*10)
-	case Decimal:
-		return DecVal(500 + int64(offset)*100)
-	case String:
-		return StrVal(fmt.Sprintf("w%d", offset))
-	case StringArray:
-		return ArrVal("s")
-	default:
-		return ArrVal("s")
-	}
+// SeedDomains.Get(k) (larger than the max seed value).
+func OutOfDomainValue(k sqltypes.Type, offset int) Value {
+	array := func() Value { return ArrVal("s") }
+	return k.Match(sqltypes.Cases[func() Value]{
+		Bool: array,
+		Int64: func() Value {
+			return IntVal(100 + int64(offset)*10)
+		},
+		Uint64: array,
+		Decimal: func() Value {
+			return DecVal(500 + int64(offset)*100)
+		},
+		Float64: array,
+		String: func() Value {
+			return StrVal(fmt.Sprintf("w%d", offset))
+		},
+		Bytes:     array,
+		Uuid:      array,
+		Timestamp: array,
+		Date:      array,
+		Interval:  array,
+		Json:      array,
+		Array:     array,
+		Struct:    array,
+		Map:       array,
+	})()
 }
 
 // randomTagArray picks an Array(STRING) value from alphabet.
 func randomTagArray(r *rand.Rand, alphabet []string) Value {
 	if r.IntN(4) == 0 {
-		return Value{Kind: StringArray}
+		return Value{Kind: sqltypes.Array}
 	}
 	n := 1 + r.IntN(3)
 	elems := make([]string, n)
 	for i := range n {
 		elems[i] = alphabet[r.IntN(len(alphabet))]
 	}
-	return Value{Kind: StringArray, Elems: elems}
+	return Value{Kind: sqltypes.Array, Elems: elems}
 }
 
 // TenantBucketCount is the number of virtual tenant buckets (10-bit SHA-256).

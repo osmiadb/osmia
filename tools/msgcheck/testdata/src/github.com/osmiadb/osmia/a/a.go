@@ -396,3 +396,82 @@ func extraQuotingParsers(u *url.URL, raw string, data []byte, pick int) error {
 func forgeSyntaxIdent(raw string) dberr.Ident {
 	return dberr.IdentOf(syntax.Ident{Name: raw}) // want `a value of a type that implements dberr.Named is made only in its own package`
 }
+
+func directMultiReturnQuoting(u *url.URL, raw string) (int, error) {
+	fn := func(s string) (int, error) {
+		return strconv.Atoi(s) // want `raw error from a quoting stdlib parser`
+	}
+	return fn(raw) // want `raw error from a quoting stdlib parser`
+}
+
+func directMultiReturnQuotingVariants(u *url.URL, raw string, pick int) {
+	_ = func() (int, error) { return strconv.Atoi(raw) }                   // want `raw error from a quoting stdlib parser`
+	_ = func() (*url.URL, error) { return u.Parse(raw) }                   // want `raw error from a quoting stdlib parser`
+	_ = func() (string, error) { return url.QueryUnescape(raw) }           // want `raw error from a quoting stdlib parser`
+	_ = func() (time.Time, error) { return time.Parse(time.RFC3339, raw) } // want `raw error from a quoting stdlib parser`
+	_ = func() (netip.Addr, error) { return netip.ParseAddr(raw) }         // want `raw error from a quoting stdlib parser`
+	_ = pick
+}
+
+func directMultiReturnAtoi(raw string) (int, error) {
+	return strconv.Atoi(raw) // want `raw error from a quoting stdlib parser`
+}
+
+func directMultiReturnURLParse(u *url.URL, raw string) (*url.URL, error) {
+	return u.Parse(raw) // want `raw error from a quoting stdlib parser`
+}
+
+func directMultiReturnQueryUnescape(raw string) (string, error) {
+	return url.QueryUnescape(raw) // want `raw error from a quoting stdlib parser`
+}
+
+func directMultiReturnTimeParse(raw string) (time.Time, error) {
+	return time.Parse(time.RFC3339, raw) // want `raw error from a quoting stdlib parser`
+}
+
+func directMultiReturnParseAddr(raw string) (netip.Addr, error) {
+	return netip.ParseAddr(raw) // want `raw error from a quoting stdlib parser`
+}
+
+func indexedFieldAndFuncLitTaint(v types.Value) {
+	bs := make([]box, 1)
+	bs[0] = box{safe: 7, bad: v.AsInt64()}
+	_ = dberr.New(1, fmt.Sprintf("bs safe %d", bs[0].safe))
+	_ = fmt.Errorf("bs %+v", bs[0])                         // want `is not the data of a value`
+	_ = dberr.New(1, fmt.Sprintf("bsm %d", bs[0].GetBad())) // want `is not the data of a value`
+
+	b := box{safe: 7, bad: v.AsInt64()}
+	fn := func(x box) {
+		_ = dberr.New(1, fmt.Sprintf("fn safe %d", x.safe))
+		_ = dberr.New(1, fmt.Sprintf("fn bad %d", x.bad)) // want `is not the data of a value`
+		_ = fmt.Errorf("fn %+v", x)                       // want `is not the data of a value`
+	}
+	fn(b)
+
+	fnRet := func() box { return b }
+	_ = fmt.Errorf("fnret %+v", fnRet()) // want `is not the data of a value`
+
+	fnRetNaked := func() (out box) {
+		out = b
+		return
+	}
+	_ = fmt.Errorf("fnretnaked %+v", fnRetNaked()) // want `is not the data of a value`
+}
+
+func bidirectionalPointerAlias(v types.Value, raw string) error {
+	var s string
+	ptr := &s
+	*ptr = v.AsString()
+	_ = fmt.Errorf("alias s %s", s) // want `is not the data of a value`
+
+	var b box
+	p := &b
+	p.bad = v.AsInt64()
+	_ = dberr.New(1, fmt.Sprintf("alias safe %d", b.safe))
+	_ = fmt.Errorf("alias bad %d", b.bad) // want `is not the data of a value`
+
+	var perr error
+	ep := &perr
+	_, *ep = strconv.Atoi(raw)
+	return perr // want `raw error from a quoting stdlib parser`
+}

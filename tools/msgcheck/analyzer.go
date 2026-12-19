@@ -108,7 +108,7 @@ func checkReturn(pass *analysis.Pass, lt *localTaint, ft *ast.FuncType, rs *ast.
 		return
 	}
 	for _, r := range rs.Results {
-		if isErrorType(pass.TypesInfo.TypeOf(r)) && isQuotingErr(pass, lt, r) {
+		if hasErrorType(pass.TypesInfo.TypeOf(r)) && isQuotingErr(pass, lt, r) {
 			report(r, notQuoteErr)
 		}
 	}
@@ -179,7 +179,11 @@ func computeLocalTaint(pass *analysis.Pass, roots ...ast.Node) *localTaint {
 		}
 		if isErrorType(v.Type()) {
 			c1, c2 := (tErr || hasWholeFieldTaint(pass, lt, rhs)) && markVar(lt.errVars, v), tQ && markVar(lt.quotingVars, v)
-			*changed = c1 || c2 || *changed
+			c3 := false
+			if u, ok := ast.Unparen(rhs).(*ast.UnaryExpr); ok && u.Op == token.AND {
+				c3 = syncAlias(lt, v, aliasVar(pass, u.X))
+			}
+			*changed = c1 || c2 || c3 || *changed
 			return
 		}
 		cl, isCL := unwrapCompositeLit(rhs)
@@ -196,6 +200,14 @@ func computeLocalTaint(pass *analysis.Pass, roots ...ast.Node) *localTaint {
 				}
 			}
 			return
+		}
+		if u, ok := ast.Unparen(rhs).(*ast.UnaryExpr); ok && u.Op == token.AND {
+			if rv := aliasVar(pass, u.X); rv != nil {
+				c0 := syncAlias(lt, v, rv)
+				c1, c2, c3 := tVal && markVar(lt.vars, v), tErr && markVar(lt.errVars, v), tQ && markVar(lt.quotingVars, v)
+				*changed = c0 || c1 || c2 || c3 || *changed
+				return
+			}
 		}
 		if rv := aliasVar(pass, rhs); rv != nil && !lt.vars[rv] && !tVal && !tErr && !tQ {
 			c1, c2 := copyFields(lt.fields, v, rv), copyFields(lt.quotingFields, v, rv)
@@ -241,8 +253,8 @@ func computeLocalTaint(pass *analysis.Pass, roots ...ast.Node) *localTaint {
 			case *ast.FuncLit:
 				inspectDirectReturns(s.Body, func(rs *ast.ReturnStmt) {
 					for _, r := range rs.Results {
-						errR := isErrorType(pass.TypesInfo.TypeOf(r))
-						if !lt.retTainted[s] && isTaintedExpr(pass, lt, r) {
+						errR := hasErrorType(pass.TypesInfo.TypeOf(r))
+						if !lt.retTainted[s] && isTaintedWithFields(pass, lt, r) {
 							lt.retTainted[s], changed = true, true
 						}
 						if !lt.retErrTainted[s] && errR && isTaintedErrArg(pass, lt, r) {
@@ -255,7 +267,7 @@ func computeLocalTaint(pass *analysis.Pass, roots ...ast.Node) *localTaint {
 					if len(rs.Results) == 0 {
 						for _, rv := range namedResultVars(pass, s.Type) {
 							errR := isErrorType(rv.Type())
-							if !lt.retTainted[s] && lt.vars[rv] {
+							if !lt.retTainted[s] && (lt.vars[rv] || hasTaintedField(lt, rv)) {
 								lt.retTainted[s], changed = true, true
 							}
 							if !lt.retErrTainted[s] && errR && lt.errVars[rv] {
@@ -282,7 +294,10 @@ func computeLocalTaint(pass *analysis.Pass, roots ...ast.Node) *localTaint {
 						if pi >= len(params) {
 							break
 						}
-						if isTaintedExpr(pass, lt, a) {
+						if rv := aliasVar(pass, a); rv != nil && !lt.vars[rv] && !isTaintedExpr(pass, lt, a) && !isTaintedErr(pass, lt, a) && !isQuotingErr(pass, lt, a) {
+							c1, c2 := copyFields(lt.fields, params[pi], rv), copyFields(lt.quotingFields, params[pi], rv)
+							changed = c1 || c2 || changed
+						} else if isTaintedWithFields(pass, lt, a) {
 							changed = markVar(lt.vars, params[pi]) || changed
 						}
 						if isErrorType(pass.TypesInfo.TypeOf(a)) || s.Ellipsis.IsValid() && i == len(s.Args)-1 && isErrorElemSlice(pass.TypesInfo.TypeOf(a)) {

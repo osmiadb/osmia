@@ -148,7 +148,10 @@ func readLimit(fsys fs.FS, p, unlimited string) (int64, error) {
 	if perr != nil {
 		return 0, fmt.Errorf("read the memory limit of the cgroup: /%s has %q, which is not a size in bytes", p, v)
 	}
-	return int64(min(n, math.MaxInt64)), nil
+	if n > math.MaxInt64 {
+		return math.MaxInt64, nil
+	}
+	return int64(n), nil
 }
 
 // containsWord reports whether the comma-separated list s has w.

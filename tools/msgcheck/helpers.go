@@ -93,6 +93,30 @@ func copyFields(m map[varField]bool, to, from *types.Var) bool {
 	return changed
 }
 
+func syncVar(m map[*types.Var]bool, a, b *types.Var) bool {
+	if m[a] {
+		return markVar(m, b)
+	}
+	if m[b] {
+		return markVar(m, a)
+	}
+	return false
+}
+
+func syncAlias(lt *localTaint, a, b *types.Var) bool {
+	if a == nil || b == nil || a == b {
+		return false
+	}
+	c1 := syncVar(lt.vars, a, b)
+	c2 := syncVar(lt.errVars, a, b)
+	c3 := syncVar(lt.quotingVars, a, b)
+	c4 := copyFields(lt.fields, a, b)
+	c5 := copyFields(lt.fields, b, a)
+	c6 := copyFields(lt.quotingFields, a, b)
+	c7 := copyFields(lt.quotingFields, b, a)
+	return c1 || c2 || c3 || c4 || c5 || c6 || c7
+}
+
 func isErrorElemSlice(t types.Type) bool {
 	if t == nil {
 		return false
@@ -240,6 +264,22 @@ func isConfigSettings(pass *analysis.Pass, lt *localTaint, e ast.Expr) bool {
 }
 
 func isErrorType(t types.Type) bool { return t != nil && types.Implements(t, errorInterface) }
+
+func hasErrorType(t types.Type) bool {
+	if isErrorType(t) {
+		return true
+	}
+	tup, ok := t.(*types.Tuple)
+	if !ok {
+		return false
+	}
+	for i := range tup.Len() {
+		if isErrorType(tup.At(i).Type()) {
+			return true
+		}
+	}
+	return false
+}
 
 func isConstant(pass *analysis.Pass, e ast.Expr) bool {
 	tv, ok := pass.TypesInfo.Types[e]
@@ -530,6 +570,8 @@ func hasWholeFieldTaint(pass *analysis.Pass, lt *localTaint, e ast.Expr) bool {
 	case *ast.UnaryExpr:
 		return x.Op == token.AND && hasWholeFieldTaint(pass, lt, x.X)
 	case *ast.StarExpr:
+		return hasWholeFieldTaint(pass, lt, x.X)
+	case *ast.IndexExpr:
 		return hasWholeFieldTaint(pass, lt, x.X)
 	case *ast.TypeAssertExpr:
 		return hasWholeFieldTaint(pass, lt, x.X)

@@ -85,8 +85,8 @@ type LinkColumn struct {
 // DirectLocalPos returns the local column position in the origin table when lc
 // is a 1-hop key-shortcut link column whose nullability cannot diverge from
 // that local column (no other constituent column of the link is Nullable).
-func (lc *LinkColumn) DirectLocalPos(relOffset int) (int, bool) {
-	if lc == nil || lc.RelOffset != relOffset || len(lc.Hops) != 1 {
+func (lc LinkColumn) DirectLocalPos(relOffset int) (int, bool) {
+	if lc.RelOffset != relOffset || len(lc.Hops) != 1 {
 		return 0, false
 	}
 	keyIdx, ok := lc.Key.Get()
@@ -323,7 +323,7 @@ func (b binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr,
 			hops = slices.Clone(hops)
 			hops[len(hops)-1].Path = p
 		}
-		return opt.Some(LinkColumnRef(&LinkColumn{
+		return opt.Some(LinkColumnRef(LinkColumn{
 			RelOffset: h.rel.offset,
 			RelAt:     h.rel.at,
 			Hops:      hops,

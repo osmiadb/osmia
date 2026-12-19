@@ -498,7 +498,7 @@ func buildPageBoundary(pp *plan.PagePlan, rng access.Range, tok decodedPageToken
 				return struct{}{}
 			},
 			Outer: func(int) struct{} { return struct{}{} },
-			Link: func(lc *bind.LinkColumn) struct{} {
+			Link: func(lc bind.LinkColumn) struct{} {
 				if lp, ok := lc.DirectLocalPos(0); ok {
 					b.ColValues[lp] = tok.values[i]
 					b.HasCol[lp] = true
@@ -778,7 +778,7 @@ func buildBitmapPageBoundary(pp *plan.PagePlan, tok decodedPageToken) *access.Bi
 				return struct{}{}
 			},
 			Outer: func(int) struct{} { return struct{}{} },
-			Link: func(lc *bind.LinkColumn) struct{} {
+			Link: func(lc bind.LinkColumn) struct{} {
 				if lp, ok := lc.DirectLocalPos(0); ok {
 					valByPos[lp] = tok.values[i]
 				}

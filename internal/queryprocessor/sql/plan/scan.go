@@ -583,7 +583,7 @@ func directColPos(x *bind.Expr, t *bind.Table, at Place) (int, bool) {
 			return res{pos: pos, ok: pos >= 0 && pos < len(t.Def.Columns)}
 		},
 		Outer: func(int) res { return res{} },
-		Link: func(lc *bind.LinkColumn) res {
+		Link: func(lc bind.LinkColumn) res {
 			pos, ok := lc.DirectLocalPos(at.Offset)
 			return res{pos: pos, ok: ok}
 		},

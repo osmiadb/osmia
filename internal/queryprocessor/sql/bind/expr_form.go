@@ -45,11 +45,8 @@ func OuterColumn(slot int) ColumnOrigin {
 }
 
 // LinkColumnRef returns the origin of a column reached via col.
-func LinkColumnRef(col *LinkColumn) ColumnOrigin {
-	if col == nil {
-		panic("bind: LinkColumnRef called with nil LinkColumn")
-	}
-	return ColumnOrigin{kind: columnOriginLink, link: col}
+func LinkColumnRef(col LinkColumn) ColumnOrigin {
+	return ColumnOrigin{kind: columnOriginLink, link: new(col)}
 }
 
 // ColumnOriginCases holds one handler for each ColumnOrigin variant.
@@ -58,7 +55,7 @@ func LinkColumnRef(col *LinkColumn) ColumnOrigin {
 type ColumnOriginCases[R any] struct {
 	Local func(slot int) R
 	Outer func(slot int) R
-	Link  func(col *LinkColumn) R
+	Link  func(col LinkColumn) R
 }
 
 // MatchColumnOrigin runs the handler in c matching the variant of o.
@@ -69,7 +66,7 @@ func MatchColumnOrigin[R any](o ColumnOrigin, c ColumnOriginCases[R]) R {
 	case columnOriginOuter:
 		return c.Outer(o.slot)
 	case columnOriginLink:
-		return c.Link(o.link)
+		return c.Link(*o.link)
 	}
 	panic(fmt.Sprintf("bind: invalid ColumnOrigin kind %d", o.kind))
 }
@@ -382,7 +379,7 @@ func (x *Expr) LocalSlot() (int, bool) {
 	r := MatchColumnOrigin(o, ColumnOriginCases[res]{
 		Local: func(slot int) res { return res{slot: slot, ok: true} },
 		Outer: func(int) res { return res{} },
-		Link:  func(*LinkColumn) res { return res{} },
+		Link:  func(LinkColumn) res { return res{} },
 	})
 	return r.slot, r.ok
 }
@@ -401,26 +398,26 @@ func (x *Expr) OuterSlot() (int, bool) {
 	r := MatchColumnOrigin(o, ColumnOriginCases[res]{
 		Local: func(int) res { return res{} },
 		Outer: func(slot int) res { return res{slot: slot, ok: true} },
-		Link:  func(*LinkColumn) res { return res{} },
+		Link:  func(LinkColumn) res { return res{} },
 	})
 	return r.slot, r.ok
 }
 
 // LinkColumn returns the LINK column metadata when x reads a target column via
 // LINK hops.
-func (x *Expr) LinkColumn() (*LinkColumn, bool) {
+func (x *Expr) LinkColumn() (LinkColumn, bool) {
 	o, ok := x.Origin.Get()
 	if !ok {
-		return nil, false
+		return LinkColumn{}, false
 	}
 	type res struct {
-		col *LinkColumn
+		col LinkColumn
 		ok  bool
 	}
 	r := MatchColumnOrigin(o, ColumnOriginCases[res]{
 		Local: func(int) res { return res{} },
 		Outer: func(int) res { return res{} },
-		Link:  func(col *LinkColumn) res { return res{col: col, ok: true} },
+		Link:  func(col LinkColumn) res { return res{col: col, ok: true} },
 	})
 	return r.col, r.ok
 }

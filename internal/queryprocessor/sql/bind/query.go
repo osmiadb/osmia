@@ -454,7 +454,7 @@ func completeOrder(order []SortKey, unique []int, rel *relation) []SortKey {
 			return MatchColumnOrigin(o, ColumnOriginCases[bool]{
 				Local: func(slot int) bool { return slot == pos },
 				Outer: func(int) bool { return false },
-				Link: func(lc *LinkColumn) bool {
+				Link: func(lc LinkColumn) bool {
 					lp, ok := lc.DirectLocalPos(0)
 					return ok && lp == pos
 				},

@@ -205,14 +205,6 @@ func TestColumnOriginExclusivityAndLinkColumnKey(t *testing.T) {
 	if !foundOuter || !foundDeep {
 		t.Errorf("expected both level-1 outer (%v) and level-2 outer (%v) references", foundOuter, foundDeep)
 	}
-
-	// LinkColumnRef(nil) must fail rather than creating Some(nil).
-	defer func() {
-		if r := recover(); r == nil {
-			t.Errorf("LinkColumnRef(nil) did not panic")
-		}
-	}()
-	_ = LinkColumnRef(nil)
 }
 
 func TestExplainPreservesPathsAndSubqueries(t *testing.T) {

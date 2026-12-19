@@ -227,7 +227,7 @@ func buildPlannedLinkHop(origin bind.Table, hop bind.LinkHop) (PlannedLinkHop, b
 // row, so it is right only for a positive condition, which NULL fails: not
 // for IS NULL, and not inside NOT. ok is false for a chain with a default
 // LINK when positive is false.
-func resolveLinkChain(lc *bind.LinkColumn, t *bind.Table, positive bool) (hops []PlannedLinkHop, target bind.Table, targetPos int, localShortcut bool, localHop bind.LinkHop, multiShortcutNullable bool, ok bool) {
+func resolveLinkChain(lc bind.LinkColumn, t *bind.Table, positive bool) (hops []PlannedLinkHop, target bind.Table, targetPos int, localShortcut bool, localHop bind.LinkHop, multiShortcutNullable bool, ok bool) {
 	if !positive && slices.ContainsFunc(lc.Hops, func(h bind.LinkHop) bool { return !h.Link.Enforced }) {
 		return nil, bind.Table{}, 0, false, bind.LinkHop{}, false, false
 	}
@@ -297,7 +297,7 @@ func extractTargetUnique(target *bind.Table, targetPos int, col Column, isNull b
 	return nil
 }
 
-func extractLinkCompare(lc *bind.LinkColumn, colOp syntax.BinaryOp, val *bind.Expr, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
+func extractLinkCompare(lc bind.LinkColumn, colOp syntax.BinaryOp, val *bind.Expr, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
 	hops, target, targetPos, localShortcut, _, multiShortcutNullable, ok := resolveLinkChain(lc, t, !exact)
 	if !ok {
 		return nil
@@ -329,7 +329,7 @@ func extractLinkCompare(lc *bind.LinkColumn, colOp syntax.BinaryOp, val *bind.Ex
 	return &LinkPred{Link: &PlannedLinkExpr{Hops: hops, TargetUnique: tu}}
 }
 
-func extractLinkBetween(lc *bind.LinkColumn, loVal, hiVal *bind.Expr, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
+func extractLinkBetween(lc bind.LinkColumn, loVal, hiVal *bind.Expr, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
 	hops, target, targetPos, localShortcut, _, multiShortcutNullable, ok := resolveLinkChain(lc, t, !exact)
 	if !ok {
 		return nil
@@ -365,7 +365,7 @@ func extractLinkBetween(lc *bind.LinkColumn, loVal, hiVal *bind.Expr, t *bind.Ta
 	return &LinkPred{Link: &PlannedLinkExpr{Hops: hops, TargetUnique: tu}}
 }
 
-func extractLinkIn(lc *bind.LinkColumn, vals []*bind.Expr, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
+func extractLinkIn(lc bind.LinkColumn, vals []*bind.Expr, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
 	return extractLinkEqual(lc, t, bmCols, hasBM, pkKey, exact, Column{Equal: []EqConstraint{{Values: vals}}}, func(pos int, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
 		return extractInLeaf(pos, vals, bmCols, hasBM, pkKey)
 	})
@@ -373,7 +373,7 @@ func extractLinkIn(lc *bind.LinkColumn, vals []*bind.Expr, t *bind.Table, bmCols
 
 // extractLinkInArray returns the leaf of has(arr, <link>...<col>), as
 // extractLinkIn does for IN.
-func extractLinkInArray(lc *bind.LinkColumn, arr *bind.Expr, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
+func extractLinkInArray(lc bind.LinkColumn, arr *bind.Expr, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
 	return extractLinkEqual(lc, t, bmCols, hasBM, pkKey, exact, Column{Arrays: []*bind.Expr{arr}}, func(pos int, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
 		return extractInArrayLeaf(pos, arr, bmCols, hasBM, pkKey)
 	})
@@ -382,7 +382,7 @@ func extractLinkInArray(lc *bind.LinkColumn, arr *bind.Expr, t *bind.Table, bmCo
 // extractLinkEqual returns the leaf of a condition of equality on the
 // column lc of a link: leaf gives the leaf of the condition on a column of
 // a table, and col its condition on a unique key of the target.
-func extractLinkEqual(lc *bind.LinkColumn, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool, col Column, leaf func(pos int, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate) BitmapPredicate {
+func extractLinkEqual(lc bind.LinkColumn, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool, col Column, leaf func(pos int, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate) BitmapPredicate {
 	hops, target, targetPos, localShortcut, _, multiShortcutNullable, ok := resolveLinkChain(lc, t, !exact)
 	if !ok {
 		return nil
@@ -412,7 +412,7 @@ func extractLinkEqual(lc *bind.LinkColumn, t *bind.Table, bmCols map[int]bitmapC
 	return &LinkPred{Link: &PlannedLinkExpr{Hops: hops, TargetUnique: tu}}
 }
 
-func extractLinkInQuery(lc *bind.LinkColumn, queryExpr *bind.Expr, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
+func extractLinkInQuery(lc bind.LinkColumn, queryExpr *bind.Expr, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
 	hops, target, targetPos, localShortcut, _, multiShortcutNullable, ok := resolveLinkChain(lc, t, !exact)
 	if !ok {
 		return nil
@@ -445,7 +445,7 @@ func extractLinkInQuery(lc *bind.LinkColumn, queryExpr *bind.Expr, t *bind.Table
 	return &LinkPred{Link: &PlannedLinkExpr{Hops: hops, TargetUnique: tu}}
 }
 
-func extractLinkIsNull(lc *bind.LinkColumn, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
+func extractLinkIsNull(lc bind.LinkColumn, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
 	hops, target, targetPos, localShortcut, localHop, multiShortcutNullable, ok := resolveLinkChain(lc, t, false)
 	if !ok {
 		return nil
@@ -479,7 +479,7 @@ func extractLinkIsNull(lc *bind.LinkColumn, t *bind.Table, bmCols map[int]bitmap
 	return &LinkPred{Link: &PlannedLinkExpr{Hops: hops, TargetUnique: tu, IsNull: true}}
 }
 
-func extractLinkHas(op hasOp, lc *bind.LinkColumn, val *bind.Expr, t *bind.Table, exact bool) BitmapPredicate {
+func extractLinkHas(op hasOp, lc bind.LinkColumn, val *bind.Expr, t *bind.Table, exact bool) BitmapPredicate {
 	hops, target, targetPos, localShortcut, _, _, ok := resolveLinkChain(lc, t, !exact)
 	if !ok || localShortcut {
 		return nil

@@ -486,8 +486,8 @@ func (q *Subquery) rowValue(r []types.Value) types.Value {
 }
 
 // Values returns the values of the rows of the subquery of x, an expression
-// of the form FormInQuery or FormTupleInQuery whose subquery is Fixed, that
-// can equal a value, a tuple for FormTupleInQuery:
+// of the form InQueryForm or TupleInQueryForm whose subquery is Fixed, that
+// can equal a value, a tuple for TupleInQueryForm:
 // the values that are not NULL and hold no NULL. The subquery runs once in
 // the statement, as the evaluation of x runs it: the statement keeps the
 // set of its values, and Values and x share it. Values fails with the error

@@ -262,56 +262,59 @@ func (c batchCompiler) term(x *Expr) (batchTerm, bool) {
 	return r.t, r.ok
 }
 
-func (c batchCompiler) isNull(x *Expr) (batchTerm, bool) {
+func (c batchCompiler) isNull(x *Expr) (nullTerm, bool) {
 	slot, ok := batchColumn(x, c.projected)
-	return nullTerm{slot: slot}, ok
+	if !ok {
+		return nullTerm{}, false
+	}
+	return nullTerm{slot: slot}, true
 }
 
-func (c batchCompiler) compare(op syntax.BinaryOp, col, val *Expr) (batchTerm, bool) {
+func (c batchCompiler) compare(op syntax.BinaryOp, col, val *Expr) (compareTerm, bool) {
 	op, ok := batchOps[op]
 	if !ok {
-		return nil, false
+		return compareTerm{}, false
 	}
 	if _, ok := batchColumn(col, c.projected); !ok {
 		col, val, op = val, col, flippedOps[op]
 	}
 	slot, ok := batchColumn(col, c.projected)
 	if !ok {
-		return nil, false
+		return compareTerm{}, false
 	}
 	v, ok := c.value(val, col)
 	if !ok {
-		return nil, false
+		return compareTerm{}, false
 	}
 	return compareTerm{slot: slot, op: op, v: v}, true
 }
 
-func (c batchCompiler) between(x, loExpr, hiExpr *Expr) (batchTerm, bool) {
+func (c batchCompiler) between(x, loExpr, hiExpr *Expr) (logicTerm, bool) {
 	slot, ok := batchColumn(x, c.projected)
 	if !ok {
-		return nil, false
+		return logicTerm{}, false
 	}
 	lo, ok1 := c.value(loExpr, x)
 	hi, ok2 := c.value(hiExpr, x)
 	if !ok1 || !ok2 {
-		return nil, false
+		return logicTerm{}, false
 	}
 	if lo.IsNull() || hi.IsNull() {
-		return compareTerm{slot: slot, op: syntax.OpGe, v: types.Null()}, true
+		return logicTerm{terms: []batchTerm{compareTerm{slot: slot, op: syntax.OpGe, v: types.Null()}}}, true
 	}
 	return logicTerm{terms: []batchTerm{compareTerm{slot: slot, op: syntax.OpGe, v: lo}, compareTerm{slot: slot, op: syntax.OpLe, v: hi}}}, true
 }
 
-func (c batchCompiler) inList(x *Expr, list []*Expr) (batchTerm, bool) {
+func (c batchCompiler) inList(x *Expr, list []*Expr) (logicTerm, bool) {
 	slot, ok := batchColumn(x, c.projected)
 	if !ok {
-		return nil, false
+		return logicTerm{}, false
 	}
 	terms := make([]batchTerm, 0, len(list))
 	for _, a := range list {
 		v, ok := c.value(a, x)
 		if !ok {
-			return nil, false
+			return logicTerm{}, false
 		}
 		terms = append(terms, compareTerm{slot: slot, op: syntax.OpEq, v: v})
 	}

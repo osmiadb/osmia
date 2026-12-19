@@ -425,10 +425,10 @@ func TestOrderByReadsTheRowsOfTheResultWhenAStepSaysSo(t *testing.T) {
 	if keys, err = b.orderBy(q.OrderBy, sel); err != nil {
 		t.Fatal(err)
 	}
-	s0, _ := keys[0].Value.LocalSlot()
-	s1, _ := keys[1].Value.LocalSlot()
-	if !sel.query.OrderByResult || s0 != 1 || !keys[0].Desc || s1 != 0 {
-		t.Errorf("ORDER BY of the rows of the result binds to the slots %d and %d, want 1 and 0", s0, s1)
+	s0, ok0 := keys[0].Value.LocalSlot()
+	s1, ok1 := keys[1].Value.LocalSlot()
+	if !sel.query.OrderByResult || !ok0 || !ok1 || s0 != 1 || !keys[0].Desc || s1 != 0 {
+		t.Errorf("ORDER BY of the rows of the result binds to the slots (%d, %v) and (%d, %v), want (1, true) and (0, true)", s0, ok0, s1, ok1)
 	}
 	row := []types.Value{types.StringValue("a"), types.Int64Value(8), types.Int64Value(7)}
 	if v, err := keys[2].Value.Eval(row, &Env{Work: unlimited{}}); err != nil || v.AsInt64() != 14 {

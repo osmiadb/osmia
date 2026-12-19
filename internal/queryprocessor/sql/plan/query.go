@@ -627,7 +627,7 @@ func readSlots(x *bind.Expr, width int, read []bool, omitted func(item bind.Opti
 		r := bind.MatchColumnOrigin(o, bind.ColumnOriginCases[res]{
 			Local: func(slot int) res { return res{slot: slot, local: true} },
 			Outer: func(int) res { return res{} },
-			Link:  func(*bind.LinkColumn) res { return res{isLink: true} },
+			Link:  func(bind.LinkColumn) res { return res{isLink: true} },
 		})
 		if r.local {
 			if r.slot < width {

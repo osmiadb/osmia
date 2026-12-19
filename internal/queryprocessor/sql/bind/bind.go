@@ -65,6 +65,8 @@
 // The checks of the expressions are in files by area:
 //
 //   - expr.go: the leaves, the comparisons, IS NULL, AND, OR, and NOT.
+//   - expr_form.go: the sealed ExprForm variants, MatchExprForm,
+//     ColumnOrigin, OptionalID, and SemiJoinID.
 //   - literal.go: the literals, their types, and CAST.
 //   - scope.go: the names of the columns.
 //   - arith.go: the unary '-', the arithmetic operators, and the numeric
@@ -78,6 +80,24 @@
 //   - call.go: the check of a call, and the rules of the types of the
 //     arguments and of the results. kinds.go: the types of the lists.
 //   - aggregate.go: the kernels of the aggregate functions.
+//
+// Invariants of the bound representation:
+//
+//   - ExprForm is a sealed interface of mutually exclusive expression shapes,
+//     and callers dispatch on it through MatchExprForm and ExprFormCases.
+//     Orthogonal facets (CallApply, AdditiveExpr, arithChain, keyShortcut, and
+//     SemiJoin on InQueryForm, TupleInQueryForm, and ExistsForm) live outside
+//     the variant set.
+//   - Expr.Origin is opt.Val[ColumnOrigin], a concrete value struct holding
+//     one of a local slot, a level-1 outer slot, or a LinkColumn (with
+//     LinkColumn.Key as opt.Val[int]). Callers inspect it through
+//     MatchColumnOrigin or the Expr slot/link accessors.
+//   - OptionalID is a 0-based index into Bound.Optionals. An absent optional
+//     item is opt.None[OptionalID]().
+//   - SemiJoinID uniquely identifies a SemiJoin within one bound statement.
+//   - Bind-only working maps in bindAccumulator (subqueryGates, pathGates,
+//     and semiMakers) are cleared before Bind returns. statement clears
+//     semiMakers, and resolveOptional clears subqueryGates and pathGates.
 package bind
 
 import (

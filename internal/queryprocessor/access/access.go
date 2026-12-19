@@ -135,8 +135,8 @@ type TableWriter interface {
 	// transaction writes after the call stays, and later reads of the
 	// transaction see only those keys in the range. The transaction keeps
 	// lower and upper, so the caller does not change them after the call.
-	// It fails with TX_TOO_LARGE when the writes of the transaction would
-	// grow over their limit.
+	// Deletes of ranges do not count toward the limit of the writes. It fails
+	// when the transaction failed before or when upper holds nil.
 	DeleteRange(lower []byte, upper opt.Val[[]byte]) error
 	// SetBitmapBit buffers setting bit offset (0..4095) in the 4,096-bit
 	// forward bitmap chunk at chunkKey.

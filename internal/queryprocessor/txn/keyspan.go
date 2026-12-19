@@ -8,7 +8,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 )
 
 // KeySpan is the keys from a lower bound up to an upper bound: the lower
@@ -81,6 +80,20 @@ func (s KeySpan) Overlaps(o KeySpan) bool {
 	return s.before(o.lower) && o.before(s.lower) && !s.empty() && !o.empty()
 }
 
+// Subsumes reports whether the bounds of s cover every key from o.lower up
+// to o.upper, treating no upper bound as after every key.
+func (s KeySpan) Subsumes(o KeySpan) bool {
+	if bytes.Compare(s.lower, o.lower) > 0 {
+		return false
+	}
+	su, sBounded := s.upper.Get()
+	if !sBounded {
+		return true
+	}
+	ou, oBounded := o.upper.Get()
+	return oBounded && bytes.Compare(su, ou) >= 0
+}
+
 // before reports whether key is before the upper bound of s.
 func (s KeySpan) before(key []byte) bool {
 	u, ok := s.upper.Get()
@@ -89,13 +102,6 @@ func (s KeySpan) before(key []byte) bool {
 
 // empty reports whether s holds no key.
 func (s KeySpan) empty() bool { return !s.before(s.lower) }
-
-// size returns the size of the delete of s among the writes of a
-// transaction.
-func (s KeySpan) size() int64 {
-	u, _ := s.upper.Get()
-	return account.RangeWriteSize(s.lower, u)
-}
 
 // deleteRange returns the mutation that deletes the keys of s. Its nil
 // Upper is the end of the keys.

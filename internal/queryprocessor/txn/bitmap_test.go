@@ -277,8 +277,8 @@ func TestBitmapDeleteRangeClearsEditsAndElidesEmptyChunks(t *testing.T) {
 	recount(t, "before DeleteRange", tx)
 	deleteRange(t, tx, sp.Start, sp.End)
 	recount(t, "after DeleteRange", tx)
-	if want := int64(len(sp.Start) + len(sp.End)); tx.acct.Writes() != want {
-		t.Fatalf("Writes() after DeleteRange covering all bitmap edits = %d, want %d, the bounds of the range", tx.acct.Writes(), want)
+	if tx.acct.Writes() != 0 {
+		t.Fatalf("Writes() after DeleteRange covering all bitmap edits = %d, want 0", tx.acct.Writes())
 	}
 	req, _, err := tx.Request()
 	if err != nil {

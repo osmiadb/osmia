@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
@@ -23,6 +24,9 @@ type Ranges interface {
 	// without the check of its catalog, so a delete that built no range at
 	// the snapshot would not be built again at the commit.
 	Build(tables []*catalog.Table) ([]keyspace.Span, error)
+	// Equal reports whether other represents the same catalog-dependent
+	// delete, so repeating it in one transaction keeps a single entry.
+	Equal(other Ranges) bool
 }
 
 // deletion is one delete of ranges by a transaction: one range, or the
@@ -36,14 +40,14 @@ type deletion struct {
 
 // delRanges records d, the delete of every key in each range of d: the keys
 // at the snapshot, and the writes of the transaction in the ranges before
-// the call, which it forgets. A key that the transaction writes after the
-// call stays. The buffer keeps d, and the account counts the bounds of its
-// ranges. It fails with TX_TOO_LARGE, and records nothing, when the writes
-// would grow over their limit.
-func (b *buffer) delRanges(d deletion) error {
-	if err := b.acct.ReplaceRanges(0, rangesSize(d.ranges)); err != nil {
-		return err
-	}
+// the call, which it forgets and removes from the account. A key that the
+// transaction writes after the call stays. Deletes of ranges do not count
+// toward the limit of the writes. A static span (d.of == nil) already
+// subsumed by an earlier static span is skipped, and any earlier static
+// spans subsumed by a new static span are removed. A catalog-dependent
+// delete (d.of != nil) whose Ranges equals an earlier entry replaces that
+// entry's ranges in place.
+func (b *buffer) delRanges(d deletion) {
 	for _, r := range d.ranges {
 		for _, k := range b.keys(r) {
 			b.acct.Unwrite([]byte(k), b.writes[k].value)
@@ -56,18 +60,56 @@ func (b *buffer) delRanges(d deletion) error {
 		}
 		b.bitmapOrder.remove(r)
 	}
-	b.deletes = append(b.deletes, d)
-	return nil
+	if d.of != nil {
+		b.addCatalogDeletion(d)
+		return
+	}
+	for _, r := range d.ranges {
+		b.addStaticRange(r)
+	}
 }
 
-// rangesSize returns the size of the deletes of ranges among the writes of
-// a transaction.
-func rangesSize(ranges []KeySpan) int64 {
-	var n int64
-	for _, r := range ranges {
-		n += r.size()
+// addStaticRange adds the static span r to b.deletes unless an existing
+// static span already subsumes it, removing any existing static spans that
+// r subsumes.
+func (b *buffer) addStaticRange(r KeySpan) {
+	for _, d := range b.deletes {
+		if d.of != nil {
+			continue
+		}
+		for _, existing := range d.ranges {
+			if existing.Subsumes(r) {
+				return
+			}
+		}
 	}
-	return n
+	w := 0
+	for _, d := range b.deletes {
+		if d.of != nil {
+			b.deletes[w] = d
+			w++
+			continue
+		}
+		d.ranges = slices.DeleteFunc(d.ranges, r.Subsumes)
+		if len(d.ranges) > 0 {
+			b.deletes[w] = d
+			w++
+		}
+	}
+	clear(b.deletes[w:])
+	b.deletes = append(b.deletes[:w], deletion{ranges: []KeySpan{r}})
+}
+
+// addCatalogDeletion records a catalog-dependent deletion d, replacing the
+// ranges of an earlier entry in place when its Ranges equals d.of.
+func (b *buffer) addCatalogDeletion(d deletion) {
+	for i := range b.deletes {
+		if b.deletes[i].of != nil && b.deletes[i].of.Equal(d.of) {
+			b.deletes[i].ranges = d.ranges
+			return
+		}
+	}
+	b.deletes = append(b.deletes, d)
 }
 
 // dropped reports whether key is in a range that the transaction deleted.
@@ -96,9 +138,8 @@ func (b *buffer) dependsOnCatalog() bool {
 // buildRanges builds the ranges of each delete that depends on the catalog
 // again, in the catalog whose tables are tables. The writes stay: a write
 // that the delete removed is gone, and a write after the delete stays, as
-// at the statement. The account counts the bounds of the new ranges in
-// place of the old. It fails when a delete does not build, or when the
-// writes would grow over their limit, and the transaction must not commit.
+// at the statement. It fails when a delete does not build, and the
+// transaction must not commit.
 func (b *buffer) buildRanges(tables []*catalog.Table) error {
 	for i, d := range b.deletes {
 		if d.of == nil {
@@ -106,9 +147,6 @@ func (b *buffer) buildRanges(tables []*catalog.Table) error {
 		}
 		ranges, err := build(d.of, tables)
 		if err != nil {
-			return err
-		}
-		if err := b.acct.ReplaceRanges(rangesSize(d.ranges), rangesSize(ranges)); err != nil {
 			return err
 		}
 		b.deletes[i].ranges = ranges
@@ -139,11 +177,11 @@ func build(r Ranges, tables []*catalog.Table) ([]KeySpan, error) {
 }
 
 // DeleteRange removes every key from lower up to upper: the keys at the
-// snapshot, and the keys that t wrote before the call. An upper holding none
-// deletes every key from lower on. A key that t writes after the call stays.
-// t keeps lower and upper. The writes of t count the bytes of lower and upper.
-// It fails, and removes nothing, when t failed before, when upper holds nil,
-// and with TX_TOO_LARGE when the writes would grow over their limit.
+// snapshot, and the keys that t wrote before the call, removing those
+// earlier writes from the account. An upper holding none deletes every key
+// from lower on. A key that t writes after the call stays. t keeps lower
+// and upper. Deletes of ranges do not count toward the limit of the writes.
+// It fails, and removes nothing, when t failed before or when upper holds nil.
 func (t *Tx) DeleteRange(lower []byte, upper opt.Val[[]byte]) error {
 	if err := t.acct.Err(); err != nil {
 		return err
@@ -152,9 +190,7 @@ func (t *Tx) DeleteRange(lower []byte, upper opt.Val[[]byte]) error {
 	if err != nil {
 		return err
 	}
-	if err := t.writes.delRanges(deletion{ranges: []KeySpan{r}}); err != nil {
-		return err
-	}
+	t.writes.delRanges(deletion{ranges: []KeySpan{r}})
 	t.alloc.dropFloors([]KeySpan{r})
 	t.schema.wrote(r.deleteRange())
 	return nil
@@ -168,8 +204,8 @@ func (t *Tx) DeleteRange(lower []byte, upper opt.Val[[]byte]) error {
 // snapshot. A key that t writes after the call stays, also in a range that
 // the commit builds. A counter that a range deletes, as PURGE TENANT
 // deletes the counters of its tenant, loses the raise of RaiseOnCommit
-// before the call. It fails when t failed before, when r does not build,
-// and with TX_TOO_LARGE when the writes would grow over their limit.
+// before the call. Deletes of ranges do not count toward the limit of the
+// writes. It fails when t failed before or when r does not build.
 func (t *Tx) DeleteRanges(r Ranges) error {
 	if err := t.CheckLive(); err != nil {
 		return err
@@ -182,9 +218,7 @@ func (t *Tx) DeleteRanges(r Ranges) error {
 	if err != nil {
 		return err
 	}
-	if err := t.writes.delRanges(deletion{ranges: ranges, of: r}); err != nil {
-		return err
-	}
+	t.writes.delRanges(deletion{ranges: ranges, of: r})
 	t.alloc.dropFloors(ranges)
 	for _, m := range ranges {
 		t.schema.wrote(m.deleteRange())

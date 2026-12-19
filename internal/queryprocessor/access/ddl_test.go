@@ -13,7 +13,9 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
@@ -153,6 +155,36 @@ func TestPurgeTenantBuildsTheSpansOfItsTenantInEachTableWithATenantColumn(t *tes
 	}
 	if _, err := PurgeTenant(tenantID(t, "7")).Build(nil); err != nil {
 		t.Errorf("PURGE TENANT in a catalog with no table: %v", err)
+	}
+}
+
+type otherRanges struct{}
+
+func (otherRanges) Build([]*catalog.Table) ([]keyspace.Span, error) { return nil, nil }
+func (otherRanges) Equal(txn.Ranges) bool                           { return false }
+
+func TestPurgeTenantEqual(t *testing.T) {
+	id := tenantID(t, "t1")
+	otherID := tenantID(t, "t2")
+	otherTypeID, err := tenant.Parse(typestest.TenantTypeID+1, "t1", "the tenant ID")
+	if err != nil {
+		t.Fatalf("parse the tenant ID %q for another tenant type: %v", "t1", err)
+	}
+	base := PurgeTenant(id)
+	for _, tc := range []struct {
+		name  string
+		other txn.Ranges
+		want  bool
+	}{
+		{"same tenant", PurgeTenant(id), true},
+		{"different tenant ID", PurgeTenant(otherID), false},
+		{"different tenant type with same ID", PurgeTenant(otherTypeID), false},
+		{"nil Ranges", nil, false},
+		{"another Ranges type", otherRanges{}, false},
+	} {
+		if got := base.Equal(tc.other); got != tc.want {
+			t.Errorf("%s: Equal = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
 

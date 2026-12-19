@@ -99,7 +99,7 @@ func prepareArgs(rawArgs []string, raceLDFlags string) (testOptions, error) {
 	)
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if a == "-args" {
+		if a == "-args" || a == "--args" {
 			split = i
 			break
 		}
@@ -110,7 +110,7 @@ func prepareArgs(rawArgs []string, raceLDFlags string) (testOptions, error) {
 		case a == "-json" || a == "--json" || a == "-json=true" || a == "--json=true":
 			hasJSON = true
 		case a == "-json=false" || a == "--json=false":
-			hasJSON = false
+			return testOptions{}, errors.New("cannot disable -json under testrun")
 		case a == "-race" || a == "--race" || a == "-race=true" || a == "--race=true":
 			hasRace = true
 		case a == "-race=false" || a == "--race=false":

@@ -59,6 +59,13 @@ func TestPrepareArgs(t *testing.T) {
 			wantVerbose: true,
 		},
 		{
+			name:        "stops flag scan at --args",
+			raw:         []string{"-v", "./pkg", "--args", "-race"},
+			raceLDFlags: "-linkmode=external",
+			wantArgs:    []string{"-json", "-v", "./pkg", "--args", "-race"},
+			wantVerbose: true,
+		},
+		{
 			name:    "only double dash",
 			raw:     []string{"--"},
 			wantErr: true,
@@ -113,9 +120,19 @@ func TestPrepareArgs(t *testing.T) {
 		},
 		{
 			name:        "explicit false flags override earlier true flags",
-			raw:         []string{"-race", "-race=false", "-v", "-v=false", "-json", "-json=false", "./pkg"},
+			raw:         []string{"-race", "-race=false", "-v", "-v=false", "./pkg"},
 			raceLDFlags: "-linkmode=external",
-			wantArgs:    []string{"-json", "-race", "-race=false", "-v", "-v=false", "-json", "-json=false", "./pkg"},
+			wantArgs:    []string{"-json", "-race", "-race=false", "-v", "-v=false", "./pkg"},
+		},
+		{
+			name:    "rejects -json=false",
+			raw:     []string{"-json=false", "./pkg"},
+			wantErr: true,
+		},
+		{
+			name:    "rejects --json=false",
+			raw:     []string{"-json", "--json=false", "./pkg"},
+			wantErr: true,
 		},
 	}
 	for _, tc := range cases {

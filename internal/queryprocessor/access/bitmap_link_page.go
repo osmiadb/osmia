@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
@@ -71,9 +72,11 @@ func ScanCrossLinkPage(tx Reader, acct *account.Statement, t Table, opts CrossLi
 	if err != nil {
 		return BitmapPageResult{}, err
 	}
-	originTableID := t.Def.ID
-	targetTableID := target.Def.ID
-	originRowPrefix, err := tablekey.TableRowPrefix(originTableID, originKT)
+	originRowPrefix, err := tablekey.TableRowPrefix(t.Def.ID, originKT)
+	if err != nil {
+		return BitmapPageResult{}, err
+	}
+	fwdPrefix, err := tablekey.IndexEntryPrefix(target.Def.ID, spec.id, targetKT)
 	if err != nil {
 		return BitmapPageResult{}, err
 	}
@@ -83,18 +86,30 @@ func ScanCrossLinkPage(tx Reader, acct *account.Statement, t Table, opts CrossLi
 		scanLimit = pageScanLimit()
 	}
 
-	effDesc := opts.Desc
-	effNullsFirst := opts.NullsFirst
-	effPKDesc := opts.PKDesc
+	effDesc, effNullsFirst, effPKDesc := opts.Desc, opts.NullsFirst, opts.PKDesc
 	if opts.Reverse {
-		effDesc = !effDesc
-		effNullsFirst = !effNullsFirst
-		effPKDesc = !effPKDesc
+		effDesc, effNullsFirst, effPKDesc = !effDesc, !effNullsFirst, !effPKDesc
 	}
 
-	// Build target 0x00 phases and boundary value using Target's index spec,
-	// while encoding boundaryPK from Origin table S's primary key.
-	phases, boundaryEncVal, boundaryPK, err := buildCrossLinkPagePhases(t, originKT, target, targetTableID, spec, targetKT, effDesc, effNullsFirst, opts)
+	boundaryPK, err := encodeBoundaryPK(t, originKT, opts.Boundary)
+	if err != nil {
+		return BitmapPageResult{}, err
+	}
+	var orderBnd opt.Val[orderBoundary]
+	if opts.Boundary != nil {
+		orderBnd = opt.Some(orderBoundary{
+			orderValue:     opts.Boundary.OrderValue,
+			inclusive:      opts.Boundary.Inclusive,
+			skipOrderValue: opts.Boundary.SkipOrderValue,
+		})
+	}
+	phases, boundaryEncVal, err := buildOrderPagePhases(target.Def.ID, spec, targetKT, effDesc, effNullsFirst, orderPhaseOptions{
+		orderLower:       opts.OrderLower,
+		orderUpper:       opts.OrderUpper,
+		orderNullOnly:    opts.OrderNullOnly,
+		orderExcludeNull: opts.OrderExcludeNull,
+		boundary:         orderBnd,
+	})
 	if err != nil {
 		return BitmapPageResult{}, err
 	}
@@ -102,9 +117,9 @@ func ScanCrossLinkPage(tx Reader, acct *account.Statement, t Table, opts CrossLi
 	adaptScope := acct.Scope()
 	defer adaptScope.Release()
 	var (
-		res        BitmapPageResult
-		whereBM    *bitmap.RoaringBitmap
-		lazyProbes []*lazyLinkProbe
+		initialBytes int64
+		whereBM      *bitmap.RoaringBitmap
+		lazyProbes   []*lazyLinkProbe
 	)
 	if opts.Where != nil || len(opts.LazyLinks) > 0 {
 		if catalog.HasBitmapIndexes(t.Def) {
@@ -113,16 +128,16 @@ func ScanCrossLinkPage(tx Reader, acct *account.Statement, t Table, opts CrossLi
 				return BitmapPageResult{}, err
 			}
 			defer st.release()
-			res.ScannedBytes += st.scannedBytes
+			initialBytes += st.scannedBytes
 			if st.empty {
-				return res, nil
+				return BitmapPageResult{ScannedBytes: initialBytes}, nil
 			}
 			if st.localBM != nil {
 				whereBM = st.localBM.bm
 			}
 			lazyProbes = st.probes
 		} else if len(opts.LazyLinks) > 0 {
-			probes, empty, err := prepareNoBitmapLazyProbes(tx, acct, adaptScope, opts.LazyLinks, &res.ScannedBytes)
+			probes, empty, err := prepareNoBitmapLazyProbes(tx, acct, adaptScope, opts.LazyLinks, &initialBytes)
 			if err != nil {
 				return BitmapPageResult{}, err
 			}
@@ -132,771 +147,530 @@ func ScanCrossLinkPage(tx Reader, acct *account.Statement, t Table, opts CrossLi
 				}
 			}()
 			if empty {
-				return res, nil
+				return BitmapPageResult{ScannedBytes: initialBytes}, nil
 			}
 			lazyProbes = probes
 		}
 	}
 
-	pkPassesBoundary := func(pkBytes []byte) bool {
-		if opts.Boundary == nil || opts.Boundary.SkipOrderValue {
-			return true
-		}
-		c := bytes.Compare(pkBytes, boundaryPK)
-		if effPKDesc {
-			c = -c
-		}
-		if opts.Boundary.Inclusive {
-			return c >= 0
-		}
-		return c > 0
+	w := GroupOrderWalker{
+		tx:           tx,
+		acct:         acct,
+		indexTableID: target.Def.ID,
+		indexSpec:    spec,
+		indexValKind: valKind,
+		indexKT:      targetKT,
+		fwdPrefixLen: len(fwdPrefix) + 1,
+		orderSource:  opts.OrderSource,
+		phases:       phases,
+		scanLimit:    scanLimit,
+		bEnc:         boundaryEncVal,
+		bPK:          boundaryPK,
+		pkInclusive:  opts.Boundary != nil && !opts.Boundary.SkipOrderValue && opts.Boundary.Inclusive,
+		pkDesc:       effPKDesc,
+		mode:         PageContinue,
+		res:          BitmapPageResult{ScannedBytes: initialBytes},
 	}
-	isBoundaryVal := func(encVal []byte) bool {
-		return boundaryEncVal != nil && bytes.Equal(encVal, boundaryEncVal)
+	r := &crossLinkTieResolver{
+		w:                &w,
+		origin:           t,
+		originKT:         originKT,
+		originRowPrefix:  originRowPrefix,
+		originHasBitmaps: catalog.HasBitmapIndexes(t.Def),
+		target:           target,
+		opts:             opts,
+		whereBM:          whereBM,
+		lazyProbes:       lazyProbes,
+		fn:               fn,
 	}
-
-	fwdPrefix, err := tablekey.IndexEntryPrefix(targetTableID, spec.id, targetKT)
-	if err != nil {
+	if err := w.run(r); err != nil && !errors.Is(err, errPageStop) {
 		return BitmapPageResult{}, err
 	}
-	fwdPrefixLen := len(fwdPrefix) + 1
-
-	parseTargetChunkKey := func(key []byte) (encVal []byte, orderVal types.Value, chunkID uint64, err error) {
-		_, _, _, bv, cid, err := tablekey.DecodeBitmapForwardKey(key, ids.TenantTypeID(target.Def.TenantTypeID()), valKind)
-		if err != nil {
-			return nil, types.Value{}, 0, err
-		}
-		if bv.IsNull() {
-			return bitmapNullEncoded, types.Null(), uint64(cid), nil
-		}
-		v, err := keyValueOf(spec.colType, bv.Value())
-		if err != nil {
-			return nil, types.Value{}, 0, err
-		}
-		rest := key[fwdPrefixLen:]
-		_, afterVal, err := tablekey.DecodeBitmapValue(rest, valKind)
-		if err != nil {
-			return nil, types.Value{}, 0, err
-		}
-		enc := rest[:len(rest)-len(afterVal)]
-		return bytes.Clone(enc), v, uint64(cid), nil
-	}
-
-	type groupChunk struct {
-		chunkID uint64
-		data    []byte
-	}
-	type valueGroup struct {
-		encVal     []byte
-		orderVal   types.Value
-		chunks     []groupChunk
-		groupBytes int64
-		scope      *account.Statement
-	}
-	type tieEntry struct {
-		rowID    uint64
-		mapKey   []byte
-		pkBytes  []byte
-		rowKey   []byte
-		rowVal   []byte
-		mapBytes int64
-	}
-
-	originHasBitmaps := catalog.HasBitmapIndexes(t.Def)
-	mode := PageContinue
-	processedUnits := 0
-
-	for _, phase := range phases {
-		var (
-			stopped  bool
-			curGroup *valueGroup
-		)
-		cs := NewClippedScan(tx, opts.OrderSource, phase.span, phase.reverse)
-
-		markGroupOCC := func(encVal []byte) error {
-			gSpan, err := tablekey.BitmapForwardValueEncodedSpan(targetTableID, spec.id, targetKT, encVal)
-			if err != nil {
-				return err
-			}
-			cs.Widen(gSpan)
-			return nil
-		}
-
-		// collectOriginTies converts target chunks in g (plus unset-link rows of S
-		// when phase.isNull) into PK-sorted tieEntry items on S.
-		// extraScanBytes is group-level scan bytes to charge to res.ScannedBytes;
-		// extraPassBytes is the subset of extraScanBytes not yet charged to acct.Pass.
-		collectOriginTies := func(g *valueGroup, groupScope *account.Statement) (ties []tieEntry, extraScanBytes, extraPassBytes int64, err error) {
-			targetBM := newTrackedBitmap(groupScope)
-			defer targetBM.release()
-			for _, gc := range g.chunks {
-				if err := targetBM.bm.AddChunk(gc.chunkID, gc.data); err != nil {
-					return nil, 0, 0, err
-				}
-			}
-			if err := targetBM.sync(); err != nil {
-				return nil, 0, 0, err
-			}
-			var pullBytes int64
-			targetPKs, err := extractPKsFromBitmap(tx, acct, groupScope, target, opts.Hop.TargetPKSource, targetBM.bm, &pullBytes)
-			if err != nil {
-				return nil, 0, 0, err
-			}
-			targetBM.release()
-
-			needPKFilter := isBoundaryVal(g.encVal)
-
-			if !originHasBitmaps {
-				// S has no bitmap indexes -> Hop.PKPrefix is true and !Hop.Nullable.
-				tenantVal, err := t.tenantValue()
-				if err != nil {
-					return nil, 0, 0, err
-				}
-				targetKeys, err := hopKeys(tx, acct, groupScope, opts.Hop, targetPKs, &pullBytes)
-				if err != nil {
-					return nil, 0, 0, err
-				}
-				spans := make([]keyspace.Span, 0, len(targetKeys))
-				for _, keyVals := range targetKeys {
-					sp, ok, err := linkKeySpan(opts.Hop, tenantVal, keyVals)
-					if err != nil {
-						return nil, 0, 0, err
-					}
-					if ok {
-						spans = append(spans, sp)
-					}
-				}
-				slices.SortFunc(spans, func(a, b keyspace.Span) int { return bytes.Compare(a.Start, b.Start) })
-				spans = slices.CompactFunc(spans, func(a, b keyspace.Span) bool { return bytes.Equal(a.Start, b.Start) })
-				for _, sp := range spans {
-					err := tx.Scan(opts.Hop.PKSource, sp.Start, sp.End, func(key, value []byte) error {
-						n := len(key) + len(value)
-						if err := acct.Pass(n); err != nil {
-							return err
-						}
-						_, _, pkBytes, err := tablekey.DecodeTableRowPrefix(key, ids.TenantTypeID(t.Def.TenantTypeID()))
-						if err != nil {
-							return err
-						}
-						if needPKFilter && !pkPassesBoundary(pkBytes) {
-							pullBytes += int64(n)
-							return nil
-						}
-						if err := groupScope.Hold(account.BitmapOrderEntryOverhead + len(key) + len(value)); err != nil {
-							return err
-						}
-						ties = append(ties, tieEntry{
-							pkBytes: bytes.Clone(pkBytes),
-							rowKey:  bytes.Clone(key),
-							rowVal:  bytes.Clone(value),
-						})
-						return nil
-					})
-					if err != nil {
-						return nil, 0, 0, err
-					}
-				}
-				slices.SortFunc(ties, func(a, b tieEntry) int {
-					c := bytes.Compare(a.pkBytes, b.pkBytes)
-					if effPKDesc {
-						return -c
-					}
-					return c
-				})
-				return ties, pullBytes, 0, nil
-			}
-
-			originBM, err := pullBackHop(tx, acct, groupScope, opts.Hop, targetPKs, &pullBytes)
-			if err != nil {
-				return nil, 0, 0, err
-			}
-			defer originBM.release()
-			if phase.isNull && opts.Hop.Nullable {
-				if err := unionUnsetLinkRows(tx, acct, opts.Hop, originBM, &pullBytes); err != nil {
-					return nil, 0, 0, err
-				}
-			}
-			if whereBM != nil {
-				originBM.bm.And(whereBM)
-				if err := originBM.sync(); err != nil {
-					return nil, 0, 0, err
-				}
-			}
-			if originBM.bm.IsEmpty() {
-				return nil, pullBytes, 0, nil
-			}
-
-			var skippedMapBytes int64
-			var gatherErr error
-			originBM.bm.ForEach(func(rid uint64) bool {
-				mapKey, err := tablekey.RowIdMapKey(originTableID, originKT, ids.RowID(rid))
-				if err != nil {
-					gatherErr = err
-					return false
-				}
-				pkBytes, found, err := tx.Lookup(mapKey)
-				if err != nil {
-					gatherErr = err
-					return false
-				}
-				if !found {
-					gatherErr = fmt.Errorf("cross-link page scan on table %d: row ID %d missing from row_id_map", t.Def.ID, rid)
-					return false
-				}
-				mb := int64(len(mapKey) + len(pkBytes))
-				if needPKFilter && !pkPassesBoundary(pkBytes) {
-					if err := tx.RecordReadKey(opts.RowSource, mapKey); err != nil {
-						gatherErr = err
-						return false
-					}
-					skippedMapBytes += mb
-					return true
-				}
-				if err := groupScope.Hold(account.BitmapOrderEntryOverhead + len(mapKey) + len(pkBytes)); err != nil {
-					gatherErr = err
-					return false
-				}
-				ties = append(ties, tieEntry{
-					rowID:    rid,
-					mapKey:   mapKey,
-					pkBytes:  bytes.Clone(pkBytes),
-					mapBytes: mb,
-				})
-				return true
-			})
-			if gatherErr != nil {
-				return nil, 0, 0, gatherErr
-			}
-			slices.SortFunc(ties, func(a, b tieEntry) int {
-				c := bytes.Compare(a.pkBytes, b.pkBytes)
-				if effPKDesc {
-					return -c
-				}
-				return c
-			})
-			return ties, pullBytes + skippedMapBytes, skippedMapBytes, nil
-		}
-
-		processGroup := func(g *valueGroup) error {
-			defer g.scope.Release()
-			if mode == PageLookahead {
-				groupScope := acct.Scope()
-				defer groupScope.Release()
-				ties, _, _, err := collectOriginTies(g, groupScope)
-				if err != nil {
-					return err
-				}
-				for _, tie := range ties {
-					if len(lazyProbes) > 0 {
-						matched := true
-						if originHasBitmaps {
-							for _, p := range lazyProbes {
-								ok, err := p.probeRowID(tx, acct, tie.rowID, nil, nil)
-								if err != nil {
-									return err
-								}
-								if !ok {
-									matched = false
-									break
-								}
-							}
-						} else {
-							vals, _, err := t.DecodeRowWithID(tie.rowKey, tie.rowVal)
-							if err != nil {
-								return err
-							}
-							for _, p := range lazyProbes {
-								ok, err := p.probeRowValues(tx, acct, vals, nil)
-								if err != nil {
-									return err
-								}
-								if !ok {
-									matched = false
-									break
-								}
-							}
-						}
-						if !matched {
-							if err := markGroupOCC(g.encVal); err != nil {
-								return err
-							}
-							if tie.mapKey != nil {
-								if err := tx.RecordReadKey(opts.RowSource, tie.mapKey); err != nil {
-									return err
-								}
-							}
-							continue
-						}
-					}
-					if err := markGroupOCC(g.encVal); err != nil {
-						return err
-					}
-					if tie.mapKey != nil {
-						if err := tx.RecordReadKey(opts.RowSource, tie.mapKey); err != nil {
-							return err
-						}
-					}
-					res.HasMore = true
-					stopped = true
-					return errPageStop
-				}
-				if err := markGroupOCC(g.encVal); err != nil {
-					return err
-				}
-				return nil
-			}
-
-			if scanLimit > 0 && processedUnits > 0 && res.ScannedBytes+g.groupBytes > scanLimit {
-				res.HasMore = true
-				res.CutOff = true
-				stopped = true
-				return errPageStop
-			}
-
-			groupScope := acct.Scope()
-			defer groupScope.Release()
-
-			ties, extraScanBytes, extraPassBytes, err := collectOriginTies(g, groupScope)
-			if err != nil {
-				return err
-			}
-			if len(ties) == 0 {
-				if err := markGroupOCC(g.encVal); err != nil {
-					return err
-				}
-				res.ScannedBytes += g.groupBytes + extraScanBytes
-				processedUnits++
-				res.LastScannedRow = nil
-				res.LastScannedOrderValue = g.orderVal
-				res.HasLastOrderValue = true
-				if pass := g.groupBytes + extraPassBytes; pass > 0 {
-					return acct.Pass(int(pass))
-				}
-				return nil
-			}
-
-			groupCharged := false
-			for _, tie := range ties {
-				var (
-					rowKey, rowVal []byte
-					decodedValues  []types.Value
-					decodedRID     uint64
-					probeBytes     int64
-				)
-				if len(lazyProbes) > 0 {
-					matched := true
-					if originHasBitmaps {
-						for _, p := range lazyProbes {
-							ok, err := p.probeRowID(tx, acct, tie.rowID, nil, &probeBytes)
-							if err != nil {
-								return err
-							}
-							if !ok {
-								matched = false
-								break
-							}
-						}
-					} else {
-						rowKey, rowVal = tie.rowKey, tie.rowVal
-						decodedValues, decodedRID, err = t.DecodeRowWithID(rowKey, rowVal)
-						if err != nil {
-							return err
-						}
-						for _, p := range lazyProbes {
-							ok, err := p.probeRowValues(tx, acct, decodedValues, &probeBytes)
-							if err != nil {
-								return err
-							}
-							if !ok {
-								matched = false
-								break
-							}
-						}
-					}
-					if !matched {
-						if mode == PageLookahead {
-							if err := markGroupOCC(g.encVal); err != nil {
-								return err
-							}
-							if tie.mapKey != nil {
-								if err := tx.RecordReadKey(opts.RowSource, tie.mapKey); err != nil {
-									return err
-								}
-							}
-							continue
-						}
-						var rowScanBytes, rowPassBytes int64
-						if originHasBitmaps {
-							if scanLimit > 0 {
-								rowKey = make([]byte, len(originRowPrefix)+len(tie.pkBytes))
-								copy(rowKey, originRowPrefix)
-								copy(rowKey[len(originRowPrefix):], tie.pkBytes)
-								var found bool
-								rowVal, found, err = tx.Lookup(rowKey)
-								if err != nil {
-									return err
-								}
-								if !found {
-									return fmt.Errorf("cross-link page scan on table %d: row ID %d points to missing table_row %x", t.Def.ID, tie.rowID, rowKey)
-								}
-								rowScanBytes = int64(len(rowKey) + len(rowVal))
-								rowPassBytes = rowScanBytes
-							}
-						} else {
-							rowScanBytes = int64(len(rowKey) + len(rowVal))
-						}
-						scanBytes := tie.mapBytes + rowScanBytes + probeBytes
-						passBytes := tie.mapBytes + rowPassBytes
-						if !groupCharged {
-							scanBytes += g.groupBytes + extraScanBytes
-							passBytes += g.groupBytes + extraPassBytes
-						}
-						if scanLimit > 0 && processedUnits > 0 && res.ScannedBytes+scanBytes > scanLimit {
-							if groupCharged {
-								if err := markGroupOCC(g.encVal); err != nil {
-									return err
-								}
-							}
-							res.HasMore = true
-							res.CutOff = true
-							stopped = true
-							return errPageStop
-						}
-						if err := markGroupOCC(g.encVal); err != nil {
-							return err
-						}
-						if tie.mapKey != nil {
-							if err := tx.RecordReadKey(opts.RowSource, tie.mapKey); err != nil {
-								return err
-							}
-						}
-						groupCharged = true
-						processedUnits++
-						res.ScannedBytes += scanBytes
-						if passBytes > 0 {
-							if err := acct.Pass(int(passBytes)); err != nil {
-								return err
-							}
-						}
-						if scanLimit > 0 {
-							if originHasBitmaps {
-								decodedValues, _, err = t.DecodeRowWithID(rowKey, rowVal)
-								if err != nil {
-									return err
-								}
-							}
-							res.LastScannedRow = decodedValues
-						} else {
-							res.LastScannedRow = nil
-						}
-						res.LastScannedOrderValue = g.orderVal
-						res.HasLastOrderValue = true
-						continue
-					}
-				}
-				if mode == PageLookahead {
-					if err := markGroupOCC(g.encVal); err != nil {
-						return err
-					}
-					if tie.mapKey != nil {
-						if err := tx.RecordReadKey(opts.RowSource, tie.mapKey); err != nil {
-							return err
-						}
-					}
-					res.HasMore = true
-					stopped = true
-					return errPageStop
-				}
-
-				if originHasBitmaps {
-					rowKey = make([]byte, len(originRowPrefix)+len(tie.pkBytes))
-					copy(rowKey, originRowPrefix)
-					copy(rowKey[len(originRowPrefix):], tie.pkBytes)
-					var found bool
-					rowVal, found, err = tx.Lookup(rowKey)
-					if err != nil {
-						return err
-					}
-					if !found {
-						return fmt.Errorf("cross-link page scan on table %d: row ID %d points to missing table_row %x", t.Def.ID, tie.rowID, rowKey)
-					}
-				} else if rowKey == nil {
-					rowKey, rowVal = tie.rowKey, tie.rowVal
-				}
-				rowSize := len(rowKey) + len(rowVal)
-				scanBytes := tie.mapBytes + int64(rowSize) + probeBytes
-				passBytes := tie.mapBytes
-				if originHasBitmaps {
-					passBytes += int64(rowSize)
-				}
-				if !groupCharged {
-					scanBytes += g.groupBytes + extraScanBytes
-					passBytes += g.groupBytes + extraPassBytes
-				}
-				if scanLimit > 0 && processedUnits > 0 && res.ScannedBytes+scanBytes > scanLimit {
-					if groupCharged {
-						if err := markGroupOCC(g.encVal); err != nil {
-							return err
-						}
-					}
-					res.HasMore = true
-					res.CutOff = true
-					stopped = true
-					return errPageStop
-				}
-
-				if err := markGroupOCC(g.encVal); err != nil {
-					return err
-				}
-				if tie.mapKey != nil {
-					if err := tx.RecordReadKey(opts.RowSource, tie.mapKey); err != nil {
-						return err
-					}
-				}
-				if originHasBitmaps {
-					if err := tx.RecordReadKey(opts.RowSource, rowKey); err != nil {
-						return err
-					}
-				}
-				groupCharged = true
-				processedUnits++
-				res.ScannedBytes += scanBytes
-				if passBytes > 0 {
-					if err := acct.Pass(int(passBytes)); err != nil {
-						return err
-					}
-				}
-				values, rid := decodedValues, decodedRID
-				if values == nil {
-					values, rid, err = t.DecodeRowWithID(rowKey, rowVal)
-					if err != nil {
-						return err
-					}
-				}
-				res.LastScannedRow = values
-				res.LastScannedOrderValue = g.orderVal
-				res.HasLastOrderValue = true
-
-				mode, err = fn(Row{Values: values, key: rowKey, rowID: rid}, g.orderVal, rowSize)
-				if err != nil {
-					return err
-				}
-				if mode == PageStop {
-					stopped = true
-					return errPageStop
-				}
-			}
-			return nil
-		}
-
-		visit := func(key, val []byte) error {
-			encVal, orderVal, chunkID, err := parseTargetChunkKey(key)
-			if err != nil {
-				return err
-			}
-			if curGroup != nil && !bytes.Equal(curGroup.encVal, encVal) {
-				g := curGroup
-				curGroup = nil
-				if err := processGroup(g); err != nil {
-					return err
-				}
-			}
-			if curGroup == nil {
-				curGroup = &valueGroup{encVal: encVal, orderVal: orderVal, scope: acct.Scope()}
-			}
-			if err := curGroup.scope.Hold(len(val)); err != nil {
-				return err
-			}
-			curGroup.chunks = append(curGroup.chunks, groupChunk{
-				chunkID: chunkID,
-				data:    bytes.Clone(val),
-			})
-			curGroup.groupBytes += int64(len(key) + len(val))
-			cs.Touch(key)
-			return nil
-		}
-
-		walkStopped, scanErr := cs.Walk(visit)
-		if walkStopped {
-			stopped = true
-		}
-		if scanErr != nil {
-			if curGroup != nil {
-				curGroup.scope.Release()
-				curGroup = nil
-			}
-			return BitmapPageResult{}, scanErr
-		}
-		// In the NULL phase, unset-link rows on S still form a NULL group even
-		// when Target has zero rows with <col> IS NULL.
-		if !stopped && phase.isNull && curGroup == nil && opts.Hop.Nullable {
-			curGroup = &valueGroup{encVal: bitmapNullEncoded, orderVal: types.Null(), scope: acct.Scope()}
-		}
-		if !stopped && curGroup != nil {
-			g := curGroup
-			curGroup = nil
-			if err := processGroup(g); err != nil && !errors.Is(err, errPageStop) {
-				return BitmapPageResult{}, err
-			}
-		} else if curGroup != nil {
-			curGroup.scope.Release()
-			curGroup = nil
-		}
-
-		if err := cs.Record(stopped); err != nil {
-			return BitmapPageResult{}, err
-		}
-		if stopped {
-			break
-		}
-	}
-	return res, nil
+	return w.res, nil
 }
 
-func buildCrossLinkPagePhases(
-	origin Table,
-	originKT keyspace.Tenant,
-	target Table,
-	targetTableID ids.ObjectID,
-	spec bitmapIndexSpec,
-	targetKT keyspace.Tenant,
-	effDesc, effNullsFirst bool,
-	opts CrossLinkPageOptions,
-) (phases []bitmapPagePhase, boundaryEncVal, boundaryPK []byte, err error) {
-	// Encode boundaryPK from Origin table S's primary key.
-	if opts.Boundary != nil && !opts.Boundary.SkipOrderValue {
-		if len(opts.Boundary.PKValues) != len(origin.Def.PrimaryKey.Columns) {
-			return nil, nil, nil, invalidPageBoundary()
-		}
-		for i, id := range origin.Def.PrimaryKey.Columns {
-			pos, found := origin.Def.ColumnIndex(id)
-			if !found || opts.Boundary.PKValues[i].IsNull() || !keyHolds(origin.Def.Columns[pos].Type, opts.Boundary.PKValues[i]) {
-				return nil, nil, nil, invalidPageBoundary()
-			}
-		}
-		rk, err := rowKey(origin.Def, originKT, opts.Boundary.PKValues)
-		if err != nil {
-			return nil, nil, nil, invalidPageBoundary()
-		}
-		_, _, pkBytes, err := tablekey.DecodeTableRowPrefix(rk, ids.TenantTypeID(origin.Def.TenantTypeID()))
-		if err != nil {
-			return nil, nil, nil, invalidPageBoundary()
-		}
-		boundaryPK = pkBytes
-	}
+type crossLinkChunk struct {
+	chunkID uint64
+	data    []byte
+}
 
-	// Delegate Target phase/span/boundaryEncVal computation to buildBitmapPagePhases
-	// with a dummy SkipOrderValue=false boundary carrying only OrderValue so Target's
-	// PK validation is skipped.
-	var targetBoundary *BitmapPageBoundary
-	if opts.Boundary != nil {
-		targetBoundary = &BitmapPageBoundary{
-			OrderValue:     opts.Boundary.OrderValue,
-			Inclusive:      opts.Boundary.Inclusive,
-			SkipOrderValue: true,
-		}
+// originTie is a sealed origin row candidate produced for one target value
+// group, either via row_id_map (when origin has bitmap indexes) or directly
+// from a PK-prefix table_row span (when origin has no bitmap indexes).
+type originTie interface {
+	originTie()
+	pk() []byte
+	mapKeyToRecord() []byte
+}
+
+type bitmapOriginTie struct {
+	rowID   uint64
+	mapKey  []byte
+	pkBytes []byte
+}
+
+func (bitmapOriginTie) originTie()               {}
+func (t bitmapOriginTie) pk() []byte             { return t.pkBytes }
+func (t bitmapOriginTie) mapKeyToRecord() []byte { return t.mapKey }
+func (t bitmapOriginTie) mapBytes() int64        { return int64(len(t.mapKey) + len(t.pkBytes)) }
+
+type rowOriginTie struct {
+	pkBytes []byte
+	rowKey  []byte
+	rowVal  []byte
+}
+
+func (rowOriginTie) originTie()             {}
+func (t rowOriginTie) pk() []byte           { return t.pkBytes }
+func (rowOriginTie) mapKeyToRecord() []byte { return nil }
+
+type crossLinkGroup struct {
+	chunks []crossLinkChunk
+}
+
+type crossLinkTieResolver struct {
+	w                *GroupOrderWalker
+	origin           Table
+	originKT         keyspace.Tenant
+	originRowPrefix  []byte
+	originHasBitmaps bool
+	target           Table
+	opts             CrossLinkPageOptions
+	whereBM          *bitmap.RoaringBitmap
+	lazyProbes       []*lazyLinkProbe
+	fn               func(row Row, orderVal types.Value, size int) (PageAction, error)
+}
+
+func (r *crossLinkTieResolver) beginGroup(_ *groupHeader) *crossLinkGroup {
+	return &crossLinkGroup{}
+}
+
+func (r *crossLinkTieResolver) addChunk(g *crossLinkGroup, h *groupHeader, key, val []byte, chunkID uint64) error {
+	if err := h.scope.Hold(len(val)); err != nil {
+		return err
 	}
-	bmOpts := BitmapPageOptions{
-		OrderIndexID:     opts.OrderIndexID,
-		Desc:             opts.Desc,
-		NullsFirst:       opts.NullsFirst,
-		Boundary:         targetBoundary,
-		OrderLower:       opts.OrderLower,
-		OrderUpper:       opts.OrderUpper,
-		OrderNullOnly:    opts.OrderNullOnly,
-		OrderExcludeNull: opts.OrderExcludeNull,
+	g.chunks = append(g.chunks, crossLinkChunk{
+		chunkID: chunkID,
+		data:    bytes.Clone(val),
+	})
+	h.walk.cs.Touch(key)
+	return nil
+}
+
+func (r *crossLinkTieResolver) onGroupBoundary(_ *phaseWalk, _ []byte) error {
+	return nil
+}
+
+func (r *crossLinkTieResolver) lookaheadPolicy() groupLookahead {
+	return wholeGroupLookahead{}
+}
+
+func (r *crossLinkTieResolver) hasSyntheticNull() bool {
+	return r.opts.Hop.Nullable
+}
+
+func (r *crossLinkTieResolver) handlePivot() error {
+	return nil
+}
+
+func (r *crossLinkTieResolver) processGroup(g *crossLinkGroup, h *groupHeader) error {
+	chunks := g.chunks
+	if r.w.mode == PageLookahead {
+		return r.lookaheadGroup(h, chunks)
 	}
-	if opts.Boundary != nil && !opts.Boundary.SkipOrderValue {
-		// Temporarily construct target phases without skipping the boundary value group itself.
-		bmOpts.Boundary = nil
+	if err := r.w.checkGroupLimit(h); err != nil {
+		return err
 	}
-	phases, _, _, err = buildBitmapPagePhases(target, targetTableID, spec, targetKT, effDesc, effNullsFirst, bmOpts)
+	groupScope := r.w.acct.Scope()
+	defer groupScope.Release()
+
+	ties, extraScan, extraPass, err := r.collectOriginTies(h, chunks, groupScope)
 	if err != nil {
-		return nil, nil, nil, err
+		return err
 	}
-	if opts.Boundary == nil {
-		return phases, nil, nil, nil
+	h.extraScan, h.extraPass = extraScan, extraPass
+	if len(ties) == 0 {
+		return r.w.emptyGroup(h)
 	}
-	if opts.Boundary.SkipOrderValue {
-		return phases, nil, nil, nil
+	for _, tie := range ties {
+		if err := r.processTie(h, tie); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *crossLinkTieResolver) lookaheadGroup(h *groupHeader, chunks []crossLinkChunk) error {
+	groupScope := r.w.acct.Scope()
+	defer groupScope.Release()
+
+	ties, _, _, err := r.collectOriginTies(h, chunks, groupScope)
+	if err != nil {
+		return err
+	}
+	for _, tie := range ties {
+		if err := r.lookaheadTie(h, tie); err != nil {
+			return err
+		}
+	}
+	return h.mark(r.w)
+}
+
+func (r *crossLinkTieResolver) lookaheadTie(h *groupHeader, tie originTie) error {
+	if len(r.lazyProbes) > 0 {
+		matched, _, _, err := r.probesMatchTie(tie, nil)
+		if err != nil {
+			return err
+		}
+		if !matched {
+			return r.recordTieLookaheadRead(h, tie)
+		}
+	}
+	if err := r.recordTieLookaheadRead(h, tie); err != nil {
+		return err
+	}
+	return r.w.lookahead(h)
+}
+
+func (r *crossLinkTieResolver) recordTieLookaheadRead(h *groupHeader, tie originTie) error {
+	if err := h.mark(r.w); err != nil {
+		return err
+	}
+	if mapKey := tie.mapKeyToRecord(); mapKey != nil {
+		return r.w.tx.RecordReadKey(r.opts.RowSource, mapKey)
+	}
+	return nil
+}
+
+func (r *crossLinkTieResolver) probesMatchTie(tie originTie, probeBytes *int64) (matched bool, decodedValues []types.Value, decodedRID uint64, err error) {
+	switch t := tie.(type) {
+	case bitmapOriginTie:
+		for _, p := range r.lazyProbes {
+			ok, err := p.probeRowID(r.w.tx, r.w.acct, t.rowID, nil, probeBytes)
+			if err != nil {
+				return false, nil, 0, err
+			}
+			if !ok {
+				return false, nil, 0, nil
+			}
+		}
+		return true, nil, 0, nil
+	case rowOriginTie:
+		vals, rid, err := r.origin.DecodeRowWithID(t.rowKey, t.rowVal)
+		if err != nil {
+			return false, nil, 0, err
+		}
+		for _, p := range r.lazyProbes {
+			ok, err := p.probeRowValues(r.w.tx, r.w.acct, vals, probeBytes)
+			if err != nil {
+				return false, nil, 0, err
+			}
+			if !ok {
+				return false, vals, rid, nil
+			}
+		}
+		return true, vals, rid, nil
+	default:
+		return false, nil, 0, fmt.Errorf("unexpected origin tie type %T", tie)
+	}
+}
+
+func (r *crossLinkTieResolver) lookupOriginRow(rowID uint64, pkBytes []byte) (rowKey, rowVal []byte, err error) {
+	rowKey = make([]byte, len(r.originRowPrefix)+len(pkBytes))
+	copy(rowKey, r.originRowPrefix)
+	copy(rowKey[len(r.originRowPrefix):], pkBytes)
+	rowVal, found, err := r.w.tx.Lookup(rowKey)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !found {
+		return nil, nil, fmt.Errorf("cross-link page scan on table %d: row ID %d points to missing table_row %x", r.origin.Def.ID, rowID, rowKey)
+	}
+	return rowKey, rowVal, nil
+}
+
+func (r *crossLinkTieResolver) processTie(h *groupHeader, tie originTie) error {
+	if r.w.mode == PageLookahead {
+		return r.lookaheadTie(h, tie)
+	}
+	var (
+		decodedValues []types.Value
+		decodedRID    uint64
+		probeBytes    int64
+	)
+	if len(r.lazyProbes) > 0 {
+		var (
+			matched bool
+			err     error
+		)
+		matched, decodedValues, decodedRID, err = r.probesMatchTie(tie, &probeBytes)
+		if err != nil {
+			return err
+		}
+		if !matched {
+			return r.skipUnmatchedTie(h, tie, decodedValues, probeBytes)
+		}
 	}
 
-	// Re-clip phases for an exact (OrderValue, OriginPK) boundary without
-	// skipping the boundary OrderValue group itself.
-	b := opts.Boundary
-	var clipped []bitmapPagePhase
-	if b.OrderValue.IsNull() {
-		boundaryEncVal = bitmapNullEncoded
-		for _, ph := range phases {
-			if !effNullsFirst && !ph.isNull {
-				continue
-			}
-			clipped = append(clipped, ph)
+	var (
+		rowKey, rowVal []byte
+		mapBytes       int64
+		passRow        bool
+	)
+	switch t := tie.(type) {
+	case bitmapOriginTie:
+		mapBytes = t.mapBytes()
+		passRow = true
+		var err error
+		rowKey, rowVal, err = r.lookupOriginRow(t.rowID, t.pkBytes)
+		if err != nil {
+			return err
 		}
-		return clipped, boundaryEncVal, boundaryPK, nil
+	case rowOriginTie:
+		rowKey, rowVal = t.rowKey, t.rowVal
 	}
 
-	var bSpan keyspace.Span
-	var hasBSpan bool
-	if keyHolds(spec.colType, b.OrderValue) {
-		kv, err := keyValue(spec.colType, b.OrderValue)
-		if err != nil {
-			return nil, nil, nil, invalidPageBoundary()
+	rowSize := len(rowKey) + len(rowVal)
+	scanBytes := mapBytes + int64(rowSize) + probeBytes
+	passBytes := mapBytes
+	if passRow {
+		passBytes += int64(rowSize)
+	}
+	if err := r.w.take(h, scanBytes, passBytes); err != nil {
+		return err
+	}
+	if mapKey := tie.mapKeyToRecord(); mapKey != nil {
+		if err := r.w.tx.RecordReadKey(r.opts.RowSource, mapKey); err != nil {
+			return err
 		}
-		encVal, err := tablekey.EncodeBitmapValue(tablekey.BitmapOf(kv))
-		if err != nil {
-			return nil, nil, nil, invalidPageBoundary()
+	}
+	if passRow {
+		if err := r.w.tx.RecordReadKey(r.opts.RowSource, rowKey); err != nil {
+			return err
 		}
-		bSpan, err = tablekey.BitmapForwardValueEncodedSpan(targetTableID, spec.id, targetKT, encVal)
+	}
+	values, rid := decodedValues, decodedRID
+	if values == nil {
+		var err error
+		values, rid, err = r.origin.DecodeRowWithID(rowKey, rowVal)
 		if err != nil {
-			return nil, nil, nil, invalidPageBoundary()
+			return err
 		}
-		boundaryEncVal = encVal
-		hasBSpan = true
-	} else {
-		kb, ok, past := keyBound(spec.colType, scanplan.Bound[types.Value]{Value: b.OrderValue, Inclusive: b.Inclusive}, effDesc)
-		if past {
-			for _, ph := range phases {
-				if ph.isNull && !effNullsFirst {
-					clipped = append(clipped, ph)
-				}
+	}
+	r.w.setLast(values, h)
+	mode, err := r.fn(Row{Values: values, key: rowKey, rowID: rid}, h.orderVal, rowSize)
+	if err != nil {
+		return err
+	}
+	r.w.mode = mode
+	if mode == PageStop {
+		return errPageStop
+	}
+	return nil
+}
+
+func (r *crossLinkTieResolver) skipUnmatchedTie(h *groupHeader, tie originTie, decodedValues []types.Value, probeBytes int64) error {
+	var (
+		rowKey, rowVal        []byte
+		mapBytes              int64
+		rowScanBytes, rowPass int64
+	)
+	switch t := tie.(type) {
+	case bitmapOriginTie:
+		mapBytes = t.mapBytes()
+		if r.w.scanLimit > 0 {
+			var err error
+			rowKey, rowVal, err = r.lookupOriginRow(t.rowID, t.pkBytes)
+			if err != nil {
+				return err
 			}
-			return clipped, nil, boundaryPK, nil
+			rowScanBytes = int64(len(rowKey) + len(rowVal))
+			rowPass = rowScanBytes
+		}
+	case rowOriginTie:
+		rowScanBytes = int64(len(t.rowKey) + len(t.rowVal))
+	}
+	if err := r.w.take(h, mapBytes+rowScanBytes+probeBytes, mapBytes+rowPass); err != nil {
+		return err
+	}
+	if mapKey := tie.mapKeyToRecord(); mapKey != nil {
+		if err := r.w.tx.RecordReadKey(r.opts.RowSource, mapKey); err != nil {
+			return err
+		}
+	}
+	var lastVals []types.Value
+	if r.w.scanLimit > 0 {
+		if decodedValues != nil {
+			lastVals = decodedValues
+		} else if rowKey != nil {
+			var err error
+			lastVals, _, err = r.origin.DecodeRowWithID(rowKey, rowVal)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	r.w.setLast(lastVals, h)
+	return nil
+}
+
+// collectOriginTies converts target chunks in h (plus unset-link rows of S when
+// h.isNull) into PK-sorted originTie items on S. extraScan is group-level scan
+// bytes to charge to ScannedBytes; extraPass is the subset not yet passed to
+// acct.Pass.
+func (r *crossLinkTieResolver) collectOriginTies(h *groupHeader, chunks []crossLinkChunk, groupScope *account.Statement) (ties []originTie, extraScan, extraPass int64, err error) {
+	targetBM := newTrackedBitmap(groupScope)
+	defer targetBM.release()
+	for _, gc := range chunks {
+		if err := targetBM.bm.AddChunk(gc.chunkID, gc.data); err != nil {
+			return nil, 0, 0, err
+		}
+	}
+	if err := targetBM.sync(); err != nil {
+		return nil, 0, 0, err
+	}
+	var pullBytes int64
+	targetPKs, err := extractPKsFromBitmap(r.w.tx, r.w.acct, groupScope, r.target, r.opts.Hop.TargetPKSource, targetBM.bm, &pullBytes)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	targetBM.release()
+
+	needPKFilter := r.w.isBoundary(h.encVal)
+	if !r.originHasBitmaps {
+		ties, err = r.collectPKPrefixTies(targetPKs, needPKFilter, groupScope, &pullBytes)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		return ties, pullBytes, 0, nil
+	}
+	ties, skippedMapBytes, err := r.collectBitmapTies(h, targetPKs, needPKFilter, groupScope, &pullBytes)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	return ties, pullBytes + skippedMapBytes, skippedMapBytes, nil
+}
+
+func (r *crossLinkTieResolver) collectPKPrefixTies(targetPKs [][]types.Value, needPKFilter bool, groupScope *account.Statement, pullBytes *int64) ([]originTie, error) {
+	tenantVal, err := r.origin.tenantValue()
+	if err != nil {
+		return nil, err
+	}
+	targetKeys, err := hopKeys(r.w.tx, r.w.acct, groupScope, r.opts.Hop, targetPKs, pullBytes)
+	if err != nil {
+		return nil, err
+	}
+	spans := make([]keyspace.Span, 0, len(targetKeys))
+	for _, keyVals := range targetKeys {
+		sp, ok, err := linkKeySpan(r.opts.Hop, tenantVal, keyVals)
+		if err != nil {
+			return nil, err
 		}
 		if ok {
-			kv, err := keyValue(spec.colType, kb.Value)
-			if err != nil {
-				return nil, nil, nil, invalidPageBoundary()
-			}
-			bSpan, err = tablekey.BitmapForwardValueSpan(targetTableID, spec.id, targetKT, tablekey.BitmapOf(kv))
-			if err != nil {
-				return nil, nil, nil, invalidPageBoundary()
-			}
-			hasBSpan = true
+			spans = append(spans, sp)
 		}
+	}
+	slices.SortFunc(spans, func(a, b keyspace.Span) int { return bytes.Compare(a.Start, b.Start) })
+	spans = slices.CompactFunc(spans, func(a, b keyspace.Span) bool { return bytes.Equal(a.Start, b.Start) })
+
+	var ties []originTie
+	for _, sp := range spans {
+		err := r.w.tx.Scan(r.opts.Hop.PKSource, sp.Start, sp.End, func(key, value []byte) error {
+			n := len(key) + len(value)
+			if err := r.w.acct.Pass(n); err != nil {
+				return err
+			}
+			_, _, pkBytes, err := tablekey.DecodeTableRowPrefix(key, ids.TenantTypeID(r.origin.Def.TenantTypeID()))
+			if err != nil {
+				return err
+			}
+			if needPKFilter && !r.w.pkPasses(pkBytes) {
+				*pullBytes += int64(n)
+				return nil
+			}
+			if err := groupScope.Hold(account.BitmapOrderEntryOverhead + len(key) + len(value)); err != nil {
+				return err
+			}
+			ties = append(ties, rowOriginTie{
+				pkBytes: bytes.Clone(pkBytes),
+				rowKey:  bytes.Clone(key),
+				rowVal:  bytes.Clone(value),
+			})
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	r.sortTies(ties)
+	return ties, nil
+}
+
+func (r *crossLinkTieResolver) collectBitmapTies(h *groupHeader, targetPKs [][]types.Value, needPKFilter bool, groupScope *account.Statement, pullBytes *int64) ([]originTie, int64, error) {
+	originBM, err := pullBackHop(r.w.tx, r.w.acct, groupScope, r.opts.Hop, targetPKs, pullBytes)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer originBM.release()
+	if h.isNull && r.opts.Hop.Nullable {
+		if err := unionUnsetLinkRows(r.w.tx, r.w.acct, r.opts.Hop, originBM, pullBytes); err != nil {
+			return nil, 0, err
+		}
+	}
+	if r.whereBM != nil {
+		originBM.bm.And(r.whereBM)
+		if err := originBM.sync(); err != nil {
+			return nil, 0, err
+		}
+	}
+	if originBM.bm.IsEmpty() {
+		return nil, 0, nil
 	}
 
-	for _, ph := range phases {
-		if ph.isNull {
-			if !effNullsFirst {
-				clipped = append(clipped, ph)
+	var (
+		ties            []originTie
+		skippedMapBytes int64
+		gatherErr       error
+	)
+	originBM.bm.ForEach(func(rid uint64) bool {
+		mapKey, pkBytes, err := r.w.lookupPK(r.origin.Def.ID, r.originKT, rid, "cross-link page scan")
+		if err != nil {
+			gatherErr = err
+			return false
+		}
+		mb := int64(len(mapKey) + len(pkBytes))
+		if needPKFilter && !r.w.pkPasses(pkBytes) {
+			if err := r.w.tx.RecordReadKey(r.opts.RowSource, mapKey); err != nil {
+				gatherErr = err
+				return false
 			}
-			continue
+			skippedMapBytes += mb
+			return true
 		}
-		if hasBSpan {
-			if !effDesc {
-				if bytes.Compare(bSpan.Start, ph.span.Start) > 0 {
-					ph.span.Start = bSpan.Start
-				}
-			} else {
-				if bytes.Compare(bSpan.End, ph.span.End) < 0 {
-					ph.span.End = bSpan.End
-				}
-			}
+		if err := groupScope.Hold(account.BitmapOrderEntryOverhead + len(mapKey) + len(pkBytes)); err != nil {
+			gatherErr = err
+			return false
 		}
-		if bytes.Compare(ph.span.Start, ph.span.End) < 0 {
-			clipped = append(clipped, ph)
-		}
+		ties = append(ties, bitmapOriginTie{
+			rowID:   rid,
+			mapKey:  mapKey,
+			pkBytes: bytes.Clone(pkBytes),
+		})
+		return true
+	})
+	if gatherErr != nil {
+		return nil, 0, gatherErr
 	}
-	return clipped, boundaryEncVal, boundaryPK, nil
+	r.sortTies(ties)
+	return ties, skippedMapBytes, nil
+}
+
+func (r *crossLinkTieResolver) sortTies(ties []originTie) {
+	slices.SortFunc(ties, func(a, b originTie) int {
+		c := bytes.Compare(a.pk(), b.pk())
+		if r.w.pkDesc {
+			return -c
+		}
+		return c
+	})
 }

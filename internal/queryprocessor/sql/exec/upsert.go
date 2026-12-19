@@ -85,11 +85,10 @@ func (r *writeRun) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 		}
 		return nil
 	}
-	var rowErrs []dberr.RowError
-	var err error
-	if p.OnRowErrorSkip {
-		rowErrs, err = r.skipRows(p, env, decide)
-	} else if err = r.strictRows(p, env, decide); err == nil {
+	rowErrs, err := insertRowPipeline(p).run(r.run, env, decide)
+	if err == nil {
+		// Under ON ROW ERROR SKIP, ApplyRow checks each row immediately so
+		// u.checks remains empty and Finish is a no-op.
 		err = u.checks.Finish(r.tx, r.acct)
 	}
 	if err != nil {

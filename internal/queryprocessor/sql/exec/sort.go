@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/heapx"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -106,12 +107,7 @@ func (r *run) sort(n *plan.Sort, env *bind.Env, left []types.Value, out emit) er
 	}
 	b.tmp = slices.Grow(b.tmp[:0], len(b.all))[:len(b.all)]
 	err = r.sortStable(b.all, b.tmp, func(a, b held) int {
-		for i, k := range n.Keys {
-			if c := compareSorted(a.keys[i], b.keys[i], k.Desc, k.NullsFirst); c != 0 {
-				return c
-			}
-		}
-		return 0
+		return compareTuple(a.keys, b.keys, n.Keys)
 	})
 	if err != nil {
 		return err
@@ -140,36 +136,72 @@ type topRow[T any] struct {
 	seq  int64
 }
 
-// topHeap holds the first k rows of the order of keys of the rows that a
-// run offers it, each with an item of the type T, or every row when k is
-// negative. Rows with equal keys keep the order in which they came. It is a
-// max-heap of the first k rows of the order of the rows that came: a row
-// after the last row of the heap leaves it at once, and a row before it
-// takes the place of that row.
-//
-// The working memory of the statement counts in scope the k largest rows
-// that came, by the size that sort counts for a row: at least the rows of
-// the heap. The rows of the heap at a time depend on the order of the
-// input, which a scan of a columnar projection changes, and the k largest
-// rows do not: the count only grows, and ends at the same bytes for each
-// order, so the statement fails at the limit for each order of its rows or
-// for none.
+// orderHeap is the shared max-heap core for bounded ORDER BY selection,
+// keeping the worst retained row on top. Rows with equal keys preserve input
+// order via seq.
+type orderHeap[T any] struct {
+	keys    []plan.OrderKey
+	k       int64
+	reverse bool
+	rows    heapx.Heap[topRow[T]]
+	seq     int64
+}
+
+func newOrderHeap[T any](keys []plan.OrderKey, k int64, reverse bool) orderHeap[T] {
+	return orderHeap[T]{
+		keys:    keys,
+		k:       k,
+		reverse: reverse,
+		rows: heapx.New(func(a, b topRow[T]) bool {
+			return orderAfter(a, b, keys, reverse)
+		}),
+	}
+}
+
+func orderAfter[T any](a, b topRow[T], keys []plan.OrderKey, reverse bool) bool {
+	c := compareTuple(a.keys, b.keys, keys)
+	if reverse {
+		c = -c
+	}
+	if c != 0 {
+		return c > 0
+	}
+	return a.seq > b.seq
+}
+
+// after reports whether the row a comes after the row b in the heap's order.
+func (h *orderHeap[T]) after(a, b topRow[T]) bool {
+	return orderAfter(a, b, h.keys, h.reverse)
+}
+
+func (h *orderHeap[T]) len() int               { return h.rows.Len() }
+func (h *orderHeap[T]) pop() (topRow[T], bool) { return h.rows.Pop() }
+func (h *orderHeap[T]) take() []topRow[T]      { return h.rows.Take() }
+
+// topHeap holds the first k rows of the order of keys that a run offers it,
+// each with an item of the type T, or every row when k is negative. The
+// working memory of the statement counts in scope the k largest rows that
+// came, by the size that sort counts for a row: at least the rows of the
+// heap, so the count ends at the same bytes for each input order.
 type topHeap[T any] struct {
+	orderHeap[T]
 	r     *run
-	keys  []plan.OrderKey
-	k     int64
 	scope *account.Statement
 	// sizes is a min-heap of the k largest sizes of the rows that came.
 	sizes heapx.Heap[int]
-	rows  []topRow[T]
 	vals  []types.Value
-	seq   int64
 }
 
 // newTopHeap returns the topHeap of the first k rows of the order of keys,
 // or of every row when k is negative, which counts its rows in scope.
 func newTopHeap[T any](r *run, keys []plan.OrderKey, k int64, scope *account.Statement) *topHeap[T] {
-	return &topHeap[T]{r: r, keys: keys, k: k, scope: scope, sizes: heapx.New(cmp.Less[int]), vals: make([]types.Value, len(keys))}
+	return &topHeap[T]{
+		orderHeap: newOrderHeap[T](keys, k, false),
+		r:         r,
+		scope:     scope,
+		sizes:     heapx.New(cmp.Less[int]),
+		vals:      make([]types.Value, len(keys)),
+	}
 }
 
 // count counts a row of the size size in the working memory.
@@ -189,61 +221,12 @@ func (t *topHeap[T]) count(size int) error {
 	return t.scope.Hold(size - smallest)
 }
 
-// after reports whether the row a comes after the row b in the order of
-// the keys.
-func (t *topHeap[T]) after(a, b *topRow[T]) (bool, error) {
-	if err := t.r.acct.Pass(0); err != nil {
-		return false, err
-	}
-	for i, key := range t.keys {
-		if c := compareSorted(a.keys[i], b.keys[i], key.Desc, key.NullsFirst); c != 0 {
-			return c > 0, nil
-		}
-	}
-	return a.seq > b.seq, nil
-}
-
-// down moves the row at the index i of the heap down to its place.
-func (t *topHeap[T]) down(i int) error {
-	for {
-		top, l := i, 2*i+1
-		for _, c := range []int{l, l + 1} {
-			if c >= len(t.rows) {
-				continue
-			}
-			later, err := t.after(&t.rows[c], &t.rows[top])
-			if err != nil {
-				return err
-			}
-			if later {
-				top = c
-			}
-		}
-		if top == i {
-			return nil
-		}
-		t.rows[i], t.rows[top] = t.rows[top], t.rows[i]
-		i = top
-	}
-}
-
-// up moves the row at the index i of the heap up to its place.
-func (t *topHeap[T]) up(i int) error {
-	for i > 0 {
-		p := (i - 1) / 2
-		later, err := t.after(&t.rows[i], &t.rows[p])
-		if err != nil || !later {
-			return err
-		}
-		t.rows[i], t.rows[p] = t.rows[p], t.rows[i]
-		i = p
-	}
-	return nil
-}
-
 // offer evaluates the keys for the row row, of the size size, and holds the
 // row with item when it is one of the first k rows of those that came.
 func (t *topHeap[T]) offer(item T, row []types.Value, size int, env *bind.Env) error {
+	if err := t.r.acct.Pass(0); err != nil {
+		return err
+	}
 	t.seq++
 	keySize, computedKeySize := 0, 0
 	for i, key := range t.keys {
@@ -265,34 +248,65 @@ func (t *topHeap[T]) offer(item T, row []types.Value, size int, env *bind.Env) e
 		return err
 	}
 	next := topRow[T]{held: held{row: row, keys: t.vals, size: rowSize + computedKeySize}, item: item, seq: t.seq}
-	if t.k >= 0 && int64(len(t.rows)) == t.k {
-		later, err := t.after(&next, &t.rows[0])
-		if err != nil || later {
-			return err
+	if t.k >= 0 && int64(t.rows.Len()) == t.k {
+		worst, ok := t.rows.Peek()
+		if !ok || t.after(next, worst) {
+			return nil
 		}
-		next.keys = append(t.rows[0].keys[:0], t.vals...)
-		t.rows[0] = next
-		return t.down(0)
+		next.keys = append(worst.keys[:0], t.vals...)
+		t.rows.Replace(0, next)
+		return nil
 	}
 	next.keys = slices.Clone(t.vals)
-	t.rows = append(t.rows, next)
-	return t.up(len(t.rows) - 1)
+	t.rows.Push(next)
+	return nil
 }
 
-// sorted returns the rows that t holds, in the order of the keys.
+// sorted returns the rows that t holds, in the heap's order.
 func (t *topHeap[T]) sorted() ([]topRow[T], error) {
-	// Taking the last row of the heap to the end, one row at a time, leaves
-	// the rows in the order of the keys.
-	all := t.rows
-	for end := len(all) - 1; end > 0; end-- {
-		all[0], all[end] = all[end], all[0]
-		t.rows = all[:end]
-		if err := t.down(0); err != nil {
+	all := make([]topRow[T], t.rows.Len())
+	for i := len(all) - 1; i >= 0; i-- {
+		if err := t.r.acct.Pass(0); err != nil {
 			return nil, err
 		}
+		all[i], _ = t.rows.Pop()
 	}
-	t.rows = all
 	return all, nil
+}
+
+// pageHeap holds at most k rows of the order of keys (or its reverse when
+// reverse is true), delegating working-memory admission and eviction of
+// displaced rows to the caller.
+type pageHeap[T any] struct {
+	orderHeap[T]
+}
+
+func newPageHeap[T any](keys []plan.OrderKey, k int64, reverse bool) *pageHeap[T] {
+	return &pageHeap[T]{orderHeap: newOrderHeap[T](keys, k, reverse)}
+}
+
+// offer inserts a row with pre-evaluated keys, invoking admit only when the
+// row enters the heap. evicted holds the displaced row's size when the heap
+// was full.
+func (p *pageHeap[T]) offer(item T, row, keys []types.Value, size int, admit func(evicted opt.Val[int]) error) error {
+	p.seq++
+	next := topRow[T]{held: held{row: row, keys: keys, size: size}, item: item, seq: p.seq}
+	if p.k < 0 || int64(p.rows.Len()) < p.k {
+		if err := admit(opt.None[int]()); err != nil {
+			return err
+		}
+		p.rows.Push(next)
+		return nil
+	}
+	worst, ok := p.rows.Peek()
+	if !ok || p.after(next, worst) {
+		return nil
+	}
+	if err := admit(opt.Some(worst.size)); err != nil {
+		return err
+	}
+	p.rows.Replace(0, next)
+	return nil
 }
 
 // sortTop runs the Sort n under a LIMIT of k rows, for k above 0: it passes
@@ -408,4 +422,14 @@ func compareSorted(a, b types.Value, desc, nullsFirst bool) int {
 		return -types.Compare(a, b)
 	}
 	return types.Compare(a, b)
+}
+
+// compareTuple compares two ORDER BY key tuples element by element.
+func compareTuple(a, b []types.Value, order []plan.OrderKey) int {
+	for i, k := range order {
+		if c := compareSorted(a[i], b[i], k.Desc, k.NullsFirst); c != 0 {
+			return c
+		}
+	}
+	return 0
 }

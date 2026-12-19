@@ -108,9 +108,7 @@ func emitAsyncIDs(t *testing.T, n *Node, src string, to asyncTarget, dst string,
 // the order of their positions.
 func storedEvents(t *testing.T, sh *shardUnit, id catalog.ObjectID) []logentry.StreamEvent {
 	t.Helper()
-	if err := waitShardApplied(t.Context(), sh); err != nil {
-		t.Fatal(err)
-	}
+	waitTestShardApplied(t, sh, sh.log.CommittedLSN())
 	s := readStream(t, sh, id)
 	v, err := sh.machine.Views().View()
 	if err != nil {
@@ -135,9 +133,7 @@ func storedEvents(t *testing.T, sh *shardUnit, id catalog.ObjectID) []logentry.S
 // countKeys returns the number of the keys of span in the last state of sh.
 func countKeys(t *testing.T, sh *shardUnit, span keyspace.Span) int {
 	t.Helper()
-	if err := waitShardApplied(t.Context(), sh); err != nil {
-		t.Fatal(err)
-	}
+	waitTestShardApplied(t, sh, sh.log.CommittedLSN())
 	v, err := sh.machine.Views().View()
 	if err != nil {
 		t.Fatal(err)
@@ -715,7 +711,7 @@ func commitOutboxPaused(ctx context.Context, n *Node, paused bool) error {
 		return fmt.Errorf("the change of the controls ended with %+v", ans)
 	}
 	n.metaAdj.Release(ans.Ticket)
-	if err := waitShardAppliedLSN(ctx, n.meta, ans.LSN); err != nil {
+	if err := n.waitShardAppliedLSN(ctx, n.meta, ans.LSN); err != nil {
 		return err
 	}
 	return n.syncer.SyncAllTo(ctx, ans.LSN)
@@ -744,7 +740,7 @@ func commitUnfence(ctx context.Context, n *Node, id string) error {
 		return fmt.Errorf("the unfence ended with %+v", ans)
 	}
 	adj.Release(ans.Ticket)
-	return waitShardAppliedLSN(ctx, sh, ans.LSN)
+	return n.waitShardAppliedLSN(ctx, sh, ans.LSN)
 }
 
 // A RESUME OUTBOX or an unfence of the receiver that commits while a store

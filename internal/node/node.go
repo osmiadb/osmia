@@ -198,6 +198,7 @@ import (
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -240,9 +241,6 @@ const (
 // LSN is the position of an entry in the log of a shard. A catalog version
 // and the version of a subscription are LSNs.
 type LSN = logentry.LSN
-
-// TickManual is the trigger of a tick that TRIGGER SCHEDULE emits.
-const TickManual = logentry.TickManual
 
 // AllShardIDs returns the canonical 10 shard IDs of a node in deterministic
 // order: "meta", "global", "shard_1".."shard_8".
@@ -309,7 +307,6 @@ type shardUnit struct {
 	// a snapshot waits for the Views to close with that lock, so the install
 	// takes the turn before the lock.
 	colTurn chan struct{}
-	node    *Node
 	// adj holds the Adjudicator of the term that the node leads on the
 	// shard, or nil while the node does not lead the shard or is not
 	// ready.
@@ -385,7 +382,7 @@ type Node struct {
 	clockMu sync.Mutex
 	clock   *adjudicator.LeaderClock
 	// consumers holds the workers of the Consumers.
-	consumers *consumerEngine
+	consumers *delivery.Service
 	// outboxGate orders the sends of the events of EMIT ASYNC INTO with the
 	// discards that must see no send in flight.
 	outboxGate *outbox.SendGate
@@ -422,30 +419,10 @@ type Node struct {
 	// mutex, so that a test in a bubble of testing/synctest sees a wait for
 	// it as durable.
 	checkpointTurn chan struct{}
-	dueMu          sync.Mutex
-	due            time.Time
-	afterApply     atomic.Pointer[func(logentry.LSN)]
-	// beforeApply, when it is not nil, runs before the State Machine of a
-	// shard applies the entry at an LSN. Only tests set it.
-	beforeApply atomic.Pointer[func(*shardUnit, logentry.LSN)]
-	// beforeTerm, when it is not nil, runs when a term of a shard starts,
-	// before its Adjudicator serves it. Only tests set it.
-	beforeTerm atomic.Pointer[func(*shardUnit)]
-	// afterBuild, when it is not nil, runs after a step of the Columnar
-	// Store built its files, before it installs them. Only tests set it.
-	afterBuild atomic.Pointer[func(*shardUnit)]
-	// beforeView, when it is not nil, runs after a step of the Columnar
-	// Store chose its work, before it tracks the table and opens the View
-	// of its build. Only tests set it.
-	beforeView atomic.Pointer[func(*shardUnit)]
-	// beforeOutboxDrop, when it is not nil, runs before DROP OUTBOX commits
-	// each of its requests on a shard, with the request, which it can
-	// change. Only tests set it.
-	beforeOutboxDrop atomic.Pointer[func(*shardUnit, *commitrequest.Request)]
-	// beforeConsumerCommit, when it is not nil, runs before the commit of
-	// each request of an operation of a Consumer, with the request, which
-	// it can change. Only tests set it.
-	beforeConsumerCommit atomic.Pointer[func(*shardUnit, *commitrequest.Request)]
+	// hooks holds test-only hooks (zero bytes in release builds).
+	hooks faultHooks
+	dueMu sync.Mutex
+	due   time.Time
 }
 
 // Open opens the CommitLog, shared KV Pool, and all 10 shard State Machines
@@ -691,15 +668,18 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		checkpointTurn: make(chan struct{}, 1),
 	}
 	for _, sh := range shards {
-		sh.node = n
 		sh.nextTransition.Store(noTransition)
 		sh.noted.Store(noTransition)
 	}
 	n.router = newNodeRouter(n)
-	n.consumers = newConsumerEngine(n)
+	n.consumers = delivery.New(delivery.Config{
+		Shards:        newDeliveryAccess(n),
+		Executor:      o.Executor,
+		StopOnFailure: n.stopOnFailure,
+	})
 	obShards := make([]outbox.Shard, len(n.dataShards))
 	for i, sh := range n.dataShards {
-		obShards[i] = outboxShard{sh: sh}
+		obShards[i] = outboxShard{n: n, sh: sh}
 	}
 	n.outbox = outbox.New(outbox.Config{
 		Shards:        obShards,
@@ -1014,7 +994,7 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 		}
 	}
 	if n.leader != nil {
-		err = errors.Join(err, closeTask("idempotency removal", n.removal), n.transitions.close(), n.retirement.close(), n.outbox.Close(), n.consumers.stop())
+		err = errors.Join(err, closeTask("idempotency removal", n.removal), n.transitions.close(), n.retirement.close(), n.outbox.Close(), n.consumers.Stop())
 		if derr := n.leader.Drain(ctx); derr != nil {
 			err = errors.Join(err, fmt.Errorf("wait for the transactions and the queries of the leader: %w", derr))
 		}
@@ -1110,9 +1090,7 @@ func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 			}
 		}
 	}
-	if fn := n.beforeApply.Load(); fn != nil {
-		(*fn)(sh, lsn)
-	}
+	n.hooks.onBeforeApply(sh, lsn)
 	pendingBefore := n.pending()
 	sh.applyMu.Lock()
 	catalogBefore := sh.machine.CatalogVersion()
@@ -1128,7 +1106,7 @@ func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 		return err
 	}
 	for _, id := range droppedConsumers {
-		if err := n.consumers.drop(id); err != nil {
+		if err := n.consumers.Drop(id); err != nil {
 			n.stopOnFailure(err)
 		}
 	}
@@ -1142,9 +1120,7 @@ func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 			return fmt.Errorf("find the Consumers and the Queues that the entry at LSN %d on shard %q puts not paused: %w", lsn, sh.id, err)
 		}
 	}
-	if fn := n.afterApply.Load(); fn != nil {
-		(*fn)(lsn)
-	}
+	n.hooks.onAfterApply(lsn)
 	if sh != n.meta {
 		n.columnarApplied()
 	}

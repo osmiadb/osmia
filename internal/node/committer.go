@@ -2,7 +2,6 @@ package node
 
 import (
 	"context"
-	"sync/atomic"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 )
@@ -91,9 +90,9 @@ func (c shardCommitter) commit(ctx context.Context) (commitrequest.Answer, error
 // waitCatalog is the buildAgain of a shardCommitter whose build reads the
 // catalog of sh: it waits until sh applied the change of the catalog that
 // its Adjudicator appended.
-func waitCatalog(sh *shardUnit) func(context.Context, commitrequest.Answer) (bool, error) {
+func waitCatalog(n *Node, sh *shardUnit) func(context.Context, commitrequest.Answer) (bool, error) {
 	return func(ctx context.Context, _ commitrequest.Answer) (bool, error) {
-		return true, waitShardCatalogApplied(ctx, sh)
+		return true, n.waitShardCatalogApplied(ctx, sh)
 	}
 }
 
@@ -104,13 +103,3 @@ func committedOnly(context.Context, commitrequest.Answer) error { return nil }
 // unknownErr is the unknown of a shardCommitter that fails with the error of
 // the answer.
 func unknownErr(err error) error { return err }
-
-// requestHook returns the beforeCommit of a shardCommitter on the shard sh
-// that runs the hook that a test stored in p, when there is one.
-func requestHook(p *atomic.Pointer[func(*shardUnit, *commitrequest.Request)], sh *shardUnit) func(*commitrequest.Request) {
-	return func(req *commitrequest.Request) {
-		if h := p.Load(); h != nil {
-			(*h)(sh, req)
-		}
-	}
-}

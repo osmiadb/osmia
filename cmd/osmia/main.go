@@ -25,6 +25,7 @@ import (
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/server"
+	"github.com/osmiadb/osmia/internal/server/boot"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -81,7 +82,7 @@ func run() serverexitcodes.Item {
 	// keeps running when it cannot write a log line, and the logger records
 	// the failure.
 	halter := halt.New(logger, os.Exit)
-	err = server.Run(ctx, server.Deps{Config: cfg, Logger: logger, Clock: clock.Real{}, Halt: halter, MemoryLimit: limit})
+	err = boot.Run(ctx, server.Deps{Config: cfg, Logger: logger, Clock: clock.Real{}, Halt: halter, MemoryLimit: limit})
 	if _, ok := errors.AsType[*server.StartupError](err); ok {
 		return startupFailed(ctx, logger, err)
 	} else if err != nil {

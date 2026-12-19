@@ -1,3 +1,5 @@
+//go:build osmiatest
+
 package node
 
 import (
@@ -111,10 +113,10 @@ func TestATermThatEndsBeforeItsApplyDoesNotStart(t *testing.T) {
 				queried = p.Query(t.Context(), ta, "SELECT id FROM kv", nil, &rows)
 			}
 		}
-		n.beforeTerm.Store(&hook)
+		n.hooks.beforeTerm.Store(&hook)
 		l.set(journal.LeaderState{Term: 4, Leading: true, Ready: true, ReadyLSN: ticket.LSN()})
 		synctest.Wait()
-		n.beforeTerm.Store(nil)
+		n.hooks.beforeTerm.Store(nil)
 		if sh.adj.Load() == nil || sh.term != 4 {
 			t.Fatalf("the shard leads term %d (Adjudicator %t), want term 4", sh.term, sh.adj.Load() != nil)
 		}

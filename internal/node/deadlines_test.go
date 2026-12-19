@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
@@ -43,14 +44,12 @@ func settleOn(t *testing.T, n *Node, sh *shardUnit, stream catalog.ObjectID, id 
 	}
 	op := commitrequest.ConsumerSettle{
 		Stream: stream, Consumer: ids.ObjectID(id), Tenant: r.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
-		Action: action, Delay: delayOf(delay), LatestMicros: latestTimestampMicros,
+		Action: action, Delay: delayOf(delay), LatestMicros: testLatestTimestampMicros,
 	}
 	if _, err := n.consumerCommit(t.Context(), sh, op); err != nil {
 		t.Fatal(err)
 	}
-	if err := waitShardApplied(t.Context(), sh); err != nil {
-		t.Fatal(err)
-	}
+	waitTestShardApplied(t, sh, sh.log.CommittedLSN())
 }
 
 // An idle node runs one pass of the transitions a minute, and its pass takes the token of serial of no Adjudicator for a Consumer with
@@ -118,7 +117,7 @@ var deadlineCases = map[adjudicator.DeadlineKind]deadlineCase{
 	},
 	adjudicator.DeadlineRedelivery: func(t *testing.T, n *Node, ex *background.Executor, clk *clock.Virtual) (time.Time, func() bool) {
 		stream, id := deliveryConsumer(t, n, ids.DurationMicrosOf(time.Hour), 5, 1)
-		w, err := n.Subscribe(t.Context(), "w", tenant.Key{}, 0)
+		w, err := n.Delivery().Subscribe(t.Context(), "w", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -168,13 +167,15 @@ var deadlineCases = map[adjudicator.DeadlineKind]deadlineCase{
 	},
 }
 
+// testLatestTimestampMicros is the last instant of TIMESTAMP in microseconds
+// since the Unix epoch: 9999-12-31 23:59:59.999999 UTC.
+const testLatestTimestampMicros ids.EpochMicros = 253402300799999999
+
 // visibleCount returns the number of the visible events of the stream id
 // on sh, after sh applied every committed entry.
 func visibleCount(t *testing.T, sh *shardUnit, id catalog.ObjectID) uint64 {
 	t.Helper()
-	if err := waitShardApplied(t.Context(), sh); err != nil {
-		t.Fatal(err)
-	}
+	waitTestShardApplied(t, sh, sh.log.CommittedLSN())
 	return readStream(t, sh, id).stats.VisibleCount
 }
 
@@ -228,9 +229,9 @@ func TestTheEndOfATermDetachesOnlyTheWorkersOfItsShard(t *testing.T) {
 		def.ID = createStream(t, n, "jobs", *def)
 		createConsumer(t, n, "w", def, "jobs", consumerDef())
 		a, b := otherShardTenants(t)
-		subscribe := func(tn tenant.Key) *Worker {
+		subscribe := func(tn tenant.Key) *delivery.Worker {
 			t.Helper()
-			w, err := n.Subscribe(t.Context(), "w", tn, 0)
+			w, err := n.Delivery().Subscribe(t.Context(), "w", tn, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -241,14 +242,14 @@ func TestTheEndOfATermDetachesOnlyTheWorkersOfItsShard(t *testing.T) {
 		n.endTerm(shardOf(n, a))
 		for _, c := range []struct {
 			name   string
-			w      *Worker
+			w      *delivery.Worker
 			closed bool
 		}{{"the tenant of the shard", onA, true}, {"the tenant of another shard", onB, false}, {"every tenant", all, true}} {
 			if _, closed := queued(n, c.w); closed != c.closed {
 				t.Errorf("after the end of the term of the shard of %s, the worker of %s is closed: %t, want %t", a, c.name, closed, c.closed)
 			}
 		}
-		if _, err := n.Subscribe(t.Context(), "w", testTenant(t, a), 0); !hasReasonOf(err, reasons.LeaderUnavailable) {
+		if _, err := n.Delivery().Subscribe(t.Context(), "w", testTenant(t, a), 0); !hasReasonOf(err, reasons.LeaderUnavailable) {
 			t.Errorf("a Subscribe of the tenant of the shard without a term = %v, want LEADER_UNAVAILABLE", err)
 		}
 		subscribe(testTenant(t, b))

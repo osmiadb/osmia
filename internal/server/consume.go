@@ -14,8 +14,8 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/wirevalue"
 )
 
@@ -82,7 +82,7 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 	if err != nil {
 		return err
 	}
-	w, err := n.Subscribe(ctx, init.GetTarget(), tn, node.LSN(minVer))
+	w, err := n.Subscribe(ctx, init.GetTarget(), tn, delivery.LSN(minVer))
 	if err != nil {
 		if cause := context.Cause(ctx); cause != nil {
 			return cause
@@ -153,7 +153,7 @@ func isClosed(c <-chan struct{}) bool {
 // the stream, or nil when the client ended its messages. A read that the
 // stop of the server ended, after stopped closed, ends the stream with
 // LEADER_UNAVAILABLE.
-func receiveCredits(stream osmiav1connect.DatabaseServiceConsumeServerStream, w *node.Worker, stopped <-chan struct{}) error {
+func receiveCredits(stream osmiav1connect.DatabaseServiceConsumeServerStream, w *delivery.Worker, stopped <-chan struct{}) error {
 	for {
 		msg, err := stream.Receive()
 		switch {
@@ -178,7 +178,7 @@ func receiveCredits(stream osmiav1connect.DatabaseServiceConsumeServerStream, w 
 }
 
 // deliveredMessage returns the delivery d as the stream sends it.
-func deliveredMessage(d node.Delivered) *osmiav1.DeliveredMessage {
+func deliveredMessage(d delivery.Delivered) *osmiav1.DeliveredMessage {
 	m := &osmiav1.DeliveredMessage{
 		Receipt:      d.Receipt,
 		EventId:      uuid.UUID(d.EventID).String(),
@@ -205,7 +205,7 @@ func deliveredMessage(d node.Delivered) *osmiav1.DeliveredMessage {
 	}
 	if d.HasTick {
 		trigger := "cron"
-		if d.Trigger == node.TickManual {
+		if d.Trigger == delivery.TickManual {
 			trigger = "manual"
 		}
 		m.ScheduledAt, m.Trigger = timestamppb.New(d.ScheduledAt), &trigger

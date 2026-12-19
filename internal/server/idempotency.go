@@ -19,7 +19,6 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 )
 
@@ -316,7 +315,7 @@ func interactiveIdempotency(ctx context.Context, b *osmiav1.BeginTx, fence fence
 		Response: func() ([]byte, error) {
 			return recordBytes(*committed)
 		},
-		Replay: func(response []byte, catalogVersion node.LSN) error {
+		Replay: func(response []byte, catalogVersion queryprocessor.LSN) error {
 			r := &osmiav1.CommitTxResult{}
 			if err := proto.Unmarshal(response, r); err != nil {
 				return fmt.Errorf("decode the first response of the record of an idempotency key: %w", err)

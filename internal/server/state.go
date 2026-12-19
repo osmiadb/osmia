@@ -50,9 +50,9 @@ const stopWaitLimit = 25 * time.Second
 // progress after SIGTERM pass its limit at once.
 const faultStopWait = "stop_wait"
 
-// stopWait returns how long the server waits for the requests in progress
+// StopWait returns how long the server waits for the requests in progress
 // after SIGTERM.
-func stopWait() time.Duration {
+func StopWait() time.Duration {
 	if testport.Enabled && testport.Fault(testport.Clock, faultStopWait) {
 		return 0
 	}

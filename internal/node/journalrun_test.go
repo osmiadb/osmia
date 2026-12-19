@@ -1,3 +1,5 @@
+//go:build osmiatest
+
 package node
 
 import (
@@ -10,16 +12,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
-
-// isClosed reports whether ch is closed, without a wait.
-func isClosed(ch <-chan struct{}) bool {
-	select {
-	case <-ch:
-		return true
-	default:
-		return false
-	}
-}
 
 // The run of the Journal of each shard is a stage of the executor of the
 // node. The executor is not quiet while a committed entry waits for its
@@ -46,7 +38,7 @@ func TestQuietWaitsForTheApplyOfTheCommittedEntries(t *testing.T) {
 			<-release[i]
 		}
 	}
-	n.afterApply.Store(&hook)
+	n.hooks.afterApply.Store(&hook)
 	t.Cleanup(func() {
 		for i := range release {
 			free(i)

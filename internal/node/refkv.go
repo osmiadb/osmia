@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
-	"sync/atomic"
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -56,6 +55,9 @@ type refKV struct {
 	// open use it.
 	shared map[ids.ObjectID]struct{}
 
+	// hooks holds test-only hooks (zero bytes in release builds).
+	hooks refFaultHooks
+
 	// mu guards the fields below, and the writes of store, so that a view
 	// reads the keys of store with the LSN that they have.
 	mu sync.Mutex
@@ -65,10 +67,6 @@ type refKV struct {
 	waits []refWait
 	// closed is true after close.
 	closed bool
-
-	// beforePublish, when it is not nil, runs in publish before the waits
-	// end, with the root that publish publishes. Tests set it.
-	beforePublish atomic.Pointer[func(refRoot)]
 }
 
 // refRoot is the root of the projection: lastRef is the LSN of the last
@@ -486,9 +484,7 @@ func (r *refKV) bytesDelta(mutations []logentry.Mutation) (int64, error) {
 // publish makes root the state that the views read, and ends the waits for
 // its LSN. The caller holds mu.
 func (r *refKV) publish(root refRoot) {
-	if fn := r.beforePublish.Load(); fn != nil {
-		(*fn)(root)
-	}
+	r.hooks.onBeforePublish(root)
 	r.root = root
 	kept := r.waits[:0]
 	for _, w := range r.waits {

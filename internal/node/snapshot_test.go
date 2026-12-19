@@ -6,6 +6,7 @@ import (
 	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -28,22 +29,27 @@ func TestAnInstallOnMetaResetsTheCatalogSyncAndTheConsumers(t *testing.T) {
 				t.Errorf("unexpected halt exit codes: %v", *codes)
 			}
 		}()
-		execSQLTenant(t, lead, "", "CREATE TABLE a (id INT64, PRIMARY KEY (id))")
+		execSQLTenant(t, lead, "", "CREATE TABLE a (id INT64, PRIMARY KEY (id))", "CREATE STREAM s (kind STRING, payload BYTES)")
 		before := n.meta.catalogVersion()
 		execSQLTenant(t, lead, "", "CREATE TABLE b (id INT64, PRIMARY KEY (id))")
 		after := n.meta.catalogVersion()
 		if _, ok := n.syncer.deltasFor(before, after); !ok {
 			t.Fatalf("before the install, the CatalogSyncer has no changes from %d to %d", before, after)
 		}
-		w := n.consumers.attach(1<<40, 1, "public.ghost", tenant.Key{}, false)
-		defer w.Close()
-
-		v, err := n.meta.machine.Views().View()
+		oldMeta, err := n.meta.machine.Views().View()
 		if err != nil {
 			t.Fatal(err)
 		}
-		gone, err := n.installed(n.meta, v)
-		if err = errors.Join(err, v.Close(), closeDispatchers(gone)); err != nil {
+		defer func() { _ = oldMeta.Close() }()
+		execSQLTenant(t, lead, "", "CREATE CONSUMER ghost ON s")
+		w, err := n.Delivery().Subscribe(t.Context(), "ghost", tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+
+		gone, err := n.installed(n.meta, oldMeta)
+		if err = errors.Join(err, delivery.CloseDispatchers(gone)); err != nil {
 			t.Fatal(err)
 		}
 		if _, ok := n.syncer.deltasFor(before, after); ok {

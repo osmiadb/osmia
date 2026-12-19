@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -87,7 +88,7 @@ func changeCatalog(t *testing.T, n *Node, mutations []logentry.Mutation, marks [
 		t.Fatalf("commit the change of the catalog = %+v, %v", ans, err)
 	}
 	n.metaAdj.Release(ans.Ticket)
-	if err := waitShardAppliedLSN(t.Context(), n.meta, ans.LSN); err != nil {
+	if err := n.waitShardAppliedLSN(t.Context(), n.meta, ans.LSN); err != nil {
 		t.Fatal(err)
 	}
 	if err := n.syncer.SyncAllTo(t.Context(), ans.LSN); err != nil {
@@ -181,7 +182,7 @@ func eventPayload(t *testing.T, e catalog.EventSchema, tenant string, p []byte) 
 
 // payloadOf returns the value of the column p of the delivered event d, or
 // nil when d has no such column or NULL in it.
-func payloadOf(d Delivered) []byte {
+func payloadOf(d delivery.Delivered) []byte {
 	for i, c := range d.Columns {
 		if c.Name == payloadColumn.Name && !d.Values[i].IsNull() {
 			return []byte(d.Values[i].AsBytes())
@@ -238,9 +239,7 @@ func commitOn(t *testing.T, sh *shardUnit, req commitrequest.Request) commitrequ
 		t.Fatalf("commit on shard %q = %+v, %v", sh.id, ans, err)
 	}
 	sh.adj.Load().Release(ans.Ticket)
-	if err := waitShardAppliedLSN(t.Context(), sh, ans.LSN); err != nil {
-		t.Fatal(err)
-	}
+	waitTestShardApplied(t, sh, ans.LSN)
 	return ans
 }
 
@@ -725,7 +724,7 @@ func TestTheMetricsOfTheDeliveriesOfAQueue(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		w, err := n.Subscribe(t.Context(), "jobs", tenant.Key{}, 0)
+		w, err := n.Delivery().Subscribe(t.Context(), "jobs", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}

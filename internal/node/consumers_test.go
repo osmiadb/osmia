@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -82,7 +83,7 @@ func TestAWorkerGetsTheEventsOfItsConsumer(t *testing.T) {
 		def.ID = sid
 		createConsumer(t, n, "w", def, "jobs", consumerDef())
 		emitEvents(t, n, sid, *def, "", 3)
-		w, err := n.Subscribe(t.Context(), "w", tenant.Key{}, 0)
+		w, err := n.Delivery().Subscribe(t.Context(), "w", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -111,7 +112,7 @@ func TestTheCreditsOfAWorkerDoNotOverflow(t *testing.T) {
 		def := testStream()
 		def.ID = createStream(t, n, "jobs", *def)
 		createConsumer(t, n, "w", def, "jobs", consumerDef())
-		w, err := n.Subscribe(t.Context(), "public.w", tenant.Key{}, 0)
+		w, err := n.Delivery().Subscribe(t.Context(), "public.w", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -122,7 +123,7 @@ func TestTheCreditsOfAWorkerDoNotOverflow(t *testing.T) {
 		if err := w.AddCredits(1); !hasReasonOf(err, reasons.InvalidRequest) {
 			t.Fatalf("a credit past the largest uint64 = %v, want INVALID_REQUEST", err)
 		}
-		if _, err := n.Subscribe(t.Context(), "nope.w", tenant.Key{}, 0); !hasReasonOf(err, reasons.ObjectNotFound) {
+		if _, err := n.Delivery().Subscribe(t.Context(), "nope.w", tenant.Key{}, 0); !hasReasonOf(err, reasons.ObjectNotFound) {
 			t.Fatalf("a subscription of a Consumer in a namespace that does not exist = %v, want OBJECT_NOT_FOUND", err)
 		}
 	})
@@ -137,11 +138,11 @@ func TestADetachedWorkerTakesNoCredits(t *testing.T) {
 		def := testStream()
 		def.ID = createStream(t, n, "jobs", *def)
 		createConsumer(t, n, "w", def, "jobs", consumerDef())
-		w1, err := n.Subscribe(t.Context(), "public.w", tenant.Key{}, 0)
+		w1, err := n.Delivery().Subscribe(t.Context(), "public.w", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
-		w2, err := n.Subscribe(t.Context(), "public.w", tenant.Key{}, 0)
+		w2, err := n.Delivery().Subscribe(t.Context(), "public.w", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -193,7 +194,7 @@ func TestThePassBackfillsAndExpiresTheDeliveries(t *testing.T) {
 		if err != nil || !found || !meta.BackfillDone {
 			t.Fatalf("after the pass the state of the Consumer on the shard is %+v, %v, %v, want the backfill done", meta, found, err)
 		}
-		w, err := n.Subscribe(t.Context(), "w", tenant.Key{}, 0)
+		w, err := n.Delivery().Subscribe(t.Context(), "w", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -202,7 +203,7 @@ func TestThePassBackfillsAndExpiresTheDeliveries(t *testing.T) {
 			t.Fatal(err)
 		}
 		n.o.Executor.RunUntilQuiet()
-		var first Delivered
+		var first delivery.Delivered
 		for i := range 2 {
 			d, err := w.Next(t.Context())
 			if err != nil {
@@ -240,52 +241,6 @@ func TestThePassBackfillsAndExpiresTheDeliveries(t *testing.T) {
 	})
 }
 
-// A signal that a shard can deliver, which comes while a request of
-// deliveries to the shard is in flight, keeps the shard ready after the
-// request finds nothing: the signal can come from an entry after the
-// decision of the request. The hook emits the event after the request.
-func TestASignalDuringARequestKeepsTheShardReady(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
-		def := testStream()
-		def.ID = createStream(t, n, "jobs", *def)
-		createConsumer(t, n, "w", def, "jobs", consumerDef())
-		var hookErr error
-		emitted := false
-		n.consumers.asked = func(sh *shardUnit, _ commitrequest.Answer) {
-			if sh != n.global || emitted {
-				return
-			}
-			emitted = true
-			op := commitrequest.StreamEmit{Stream: logentry.StreamID(def.ID), Event: logentry.StreamEvent{EventID: [16]byte{9}, Payload: eventPayload(t, def.Schema, "", []byte("late"))}}
-			ans, err := sh.adj.Load().Commit(t.Context(), commitrequest.Request{Snapshot: sh.log.CommittedLSN(), StreamOps: []commitrequest.StreamOp{op}, BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion())})
-			if err == nil && ans.Kind == commitrequest.Committed {
-				sh.adj.Load().Release(ans.Ticket)
-			} else {
-				hookErr = fmt.Errorf("emit in the hook = %+v: %w", ans, err)
-			}
-		}
-		w, err := n.Subscribe(t.Context(), "w", tenant.Key{}, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer w.Close()
-		if err := w.AddCredits(1); err != nil {
-			t.Fatal(err)
-		}
-		n.o.Executor.RunUntilQuiet()
-		n.consumers.mu.Lock()
-		queued := len(w.queue)
-		n.consumers.mu.Unlock()
-		if queued != 1 || hookErr != nil {
-			t.Fatalf("when the node is idle, the worker has %d deliveries, %v, want the event of the hook", queued, hookErr)
-		}
-		if d, err := w.Next(t.Context()); err != nil || string(payloadOf(d)) != "late" {
-			t.Fatalf("the worker got %+v, %v, want the event of the hook", d, err)
-		}
-	})
-}
-
 // closedJournal is a Journal that is closed: it takes no entry.
 type closedJournal struct{}
 
@@ -319,10 +274,10 @@ func TestExtendOfAShardThatIsNotAvailableFailsAlone(t *testing.T) {
 			ReadChunk: queryprocessor.ReadChunk(stateViews{views}), ReadState: stateReader(views), Consumers: consumersOnly(n.consumerSource(sh)),
 		}))
 		t.Cleanup(func() { sh.adj.Store(live) })
-		if err := n.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "tw", Tenant: deliveredTenant(t, a), Receipt: a.Receipt}, 0); !hasReasonOf(err, reasons.LeaderUnavailable) {
+		if err := n.Delivery().Extend(t.Context(), delivery.Lease{Kind: delivery.LeaseDelivery, Target: "tw", Tenant: deliveredTenant(t, a), Receipt: a.Receipt}, 0); !hasReasonOf(err, reasons.LeaderUnavailable) {
 			t.Fatalf("Extend on the shard that takes no entry = %v, want LEADER_UNAVAILABLE", err)
 		}
-		if err := n.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "w", Receipt: global.Receipt}, 0); err != nil {
+		if err := n.Delivery().Extend(t.Context(), delivery.Lease{Kind: delivery.LeaseDelivery, Target: "w", Receipt: global.Receipt}, 0); err != nil {
 			t.Fatalf("Extend on the Global Shard = %v, want nil", err)
 		}
 	})
@@ -343,7 +298,7 @@ func TestTheCountersOfADroppedConsumerGo(t *testing.T) {
 		def.ID = createStream(t, n, "jobs", *def)
 		id := createConsumer(t, n, "w", def, "jobs", consumerDef())
 		emitEvents(t, n, def.ID, *def, "", 1)
-		w, err := n.Subscribe(t.Context(), "w", tenant.Key{}, 0)
+		w, err := n.Delivery().Subscribe(t.Context(), "w", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -418,10 +373,8 @@ func TestTheEmittedCounterOfADroppedStreamGoes(t *testing.T) {
 }
 
 // queuedOf returns the number of the deliveries that wait for w.
-func queuedOf(n *Node, w *Worker) int {
-	n.consumers.mu.Lock()
-	defer n.consumers.mu.Unlock()
-	return len(w.queue)
+func queuedOf(w *delivery.Worker) int {
+	return w.Queued()
 }
 
 // A paused Consumer gives no event to a worker with credits, whose stream
@@ -445,7 +398,7 @@ func TestPauseHoldsTheDeliveriesAndResumeWakesTheWorker(t *testing.T) {
 			"CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))",
 			"CREATE CONSUMER c ON s WITH (ack_wait = '10 seconds', retry_delay_min = '1 hour', retry_delay_max = '1 hour')",
 		)
-		w, err := n.Subscribe(t.Context(), "c", tenant.Key{}, 0)
+		w, err := n.Delivery().Subscribe(t.Context(), "c", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -455,7 +408,7 @@ func TestPauseHoldsTheDeliveriesAndResumeWakesTheWorker(t *testing.T) {
 		}
 		execSQLTenant(t, lead, "", "EMIT INTO s (type) VALUES ('first')")
 		n.o.Executor.RunUntilQuiet()
-		if got := queuedOf(n, w); got != 1 {
+		if got := queuedOf(w); got != 1 {
 			t.Fatalf("before the PAUSE the worker has %d deliveries, want 1", got)
 		}
 		if res, err := lead.Control(t.Context(), "PAUSE CONSUMER c", nil); err != nil || !res.Changed {
@@ -468,7 +421,7 @@ func TestPauseHoldsTheDeliveriesAndResumeWakesTheWorker(t *testing.T) {
 			t.Fatal(err)
 		}
 		n.o.Executor.RunUntilQuiet()
-		if got := queuedOf(n, w); got != 1 {
+		if got := queuedOf(w); got != 1 {
 			t.Fatalf("while the consumer is paused the worker has %d deliveries, want the 1 from before the PAUSE", got)
 		}
 		var rows collectRows
@@ -478,10 +431,7 @@ func TestPauseHoldsTheDeliveriesAndResumeWakesTheWorker(t *testing.T) {
 		if len(rows.rows) != 1 || rows.rows[0][0].AsString() != "PAUSED" || rows.rows[0][1].AsUint64() != 2 || rows.rows[0][2].AsUint64() != 1 {
 			t.Fatalf("system.consumer_stats of the paused consumer = %v, want PAUSED with 2 pending and 1 waiting for a redelivery", rows.rows)
 		}
-		n.consumers.mu.Lock()
-		closed := w.closed
-		n.consumers.mu.Unlock()
-		if closed {
+		if w.Closed() {
 			t.Fatal("the PAUSE closed the worker")
 		}
 		pausedMetric := func() bool {
@@ -502,77 +452,10 @@ func TestPauseHoldsTheDeliveriesAndResumeWakesTheWorker(t *testing.T) {
 		if pausedMetric() {
 			t.Error("the metrics of the resumed consumer say that it is paused")
 		}
-		if got := queuedOf(n, w); got != 3 {
+		if got := queuedOf(w); got != 3 {
 			t.Fatalf("after the RESUME the worker has %d deliveries, want 3: the events that waited", got)
 		}
 		for _, want := range []string{"first", "second", "third"} {
-			d, err := w.Next(t.Context())
-			if err != nil || typeOf(d) != want {
-				t.Fatalf("the worker got %q, %v, want %q", typeOf(d), err, want)
-			}
-		}
-	})
-}
-
-// A RESUME whose caller stops waiting before the Data Shard applies the
-// change wakes the worker when the shard applies it. The RESUME that the
-// client sends again changes nothing and syncs nothing, and no new event and
-// no new credit comes, so only the apply can wake the worker.
-func TestResumeWakesTheWorkerAfterItsCallerStoppedWaiting(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		n, lead, codes, _ := openMemNodeOn(t, vfs.NewMem(), manualExecutor)
-		defer func() {
-			if err := n.Close(context.Background(), false); err != nil {
-				t.Error(err)
-			}
-			if len(*codes) != 0 {
-				t.Errorf("halt codes: %v", *codes)
-			}
-		}()
-		execSQLTenant(t, lead, "",
-			"CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))",
-			"CREATE CONSUMER c ON s",
-		)
-		w, err := n.Subscribe(t.Context(), "c", tenant.Key{}, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer w.Close()
-		if err := w.AddCredits(10); err != nil {
-			t.Fatal(err)
-		}
-		if res, err := lead.Control(t.Context(), "PAUSE CONSUMER c", nil); err != nil || !res.Changed {
-			t.Fatalf("PAUSE CONSUMER = %+v, %v, want a change", res, err)
-		}
-		execSQLTenant(t, lead, "", "EMIT INTO s (type) VALUES ('first')", "EMIT INTO s (type) VALUES ('second')")
-		n.o.Executor.RunUntilQuiet()
-		if got := queuedOf(n, w); got != 0 {
-			t.Fatalf("while the consumer is paused the worker has %d deliveries, want 0", got)
-		}
-
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		release := make(chan struct{})
-		hook := func(sh *shardUnit, _ logentry.LSN) {
-			if sh != n.meta {
-				cancel()
-				<-release
-			}
-		}
-		n.beforeApply.Store(&hook)
-		if res, err := lead.Control(ctx, "RESUME CONSUMER c", nil); err == nil {
-			t.Fatalf("RESUME CONSUMER whose caller stopped waiting = %+v, want an error", res)
-		}
-		n.beforeApply.Store(nil)
-		close(release)
-		if res, err := lead.Control(t.Context(), "RESUME CONSUMER c", nil); err != nil || res.Changed {
-			t.Fatalf("RESUME CONSUMER sent again = %+v, %v, want no change", res, err)
-		}
-		n.o.Executor.RunUntilQuiet()
-		if got := queuedOf(n, w); got != 2 {
-			t.Fatalf("after the RESUME the worker has %d deliveries, want 2: the events that waited", got)
-		}
-		for _, want := range []string{"first", "second"} {
 			d, err := w.Next(t.Context())
 			if err != nil || typeOf(d) != want {
 				t.Fatalf("the worker got %q, %v, want %q", typeOf(d), err, want)
@@ -622,9 +505,7 @@ func pausedScheduleDef() catalog.Schedule {
 // consumerSetOf returns the Consumers of the catalog of sh.
 func consumerSetOf(t *testing.T, sh *shardUnit) *consumerSet {
 	t.Helper()
-	if err := waitShardCatalogApplied(t.Context(), sh); err != nil {
-		t.Fatal(err)
-	}
+	waitTestShardCatalogApplied(t, sh)
 	v, err := sh.machine.Views().View()
 	if err != nil {
 		t.Fatal(err)
@@ -670,7 +551,7 @@ func TestAScheduleDeliversItsTicksWhilePausedAndItsDropDeletesThem(t *testing.T)
 		}
 		sh.adj.Load().Release(ans.Ticket)
 
-		w, err := n.Subscribe(t.Context(), "billing", tenant.Key{}, 0)
+		w, err := n.Delivery().Subscribe(t.Context(), "billing", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}

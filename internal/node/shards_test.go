@@ -792,7 +792,7 @@ func TestShardMetricsAndAggregationAcrossTenShards(t *testing.T) {
 		t.Fatalf("commit non-catalog meta entry kind = %d, want Committed", ans.Kind)
 	}
 	n.meta.adj.Load().Release(ans.Ticket)
-	if err := waitShardApplied(t.Context(), n.meta); err != nil {
+	if err := n.waitShardApplied(t.Context(), n.meta); err != nil {
 		t.Fatalf("wait meta apply: %v", err)
 	}
 	lagAfterNonCatalog := n.syncer.LagVersions(n.byID["global"].catalogVersion(), n.meta.catalogVersion())

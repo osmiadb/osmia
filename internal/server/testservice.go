@@ -29,12 +29,12 @@ type testService struct {
 	// transitions runs the changes of the state that the time makes, such as
 	// the deletion of the events whose max_age passed. It is nil until the
 	// node leads.
-	transitions atomic.Pointer[transitioner]
+	transitions atomic.Pointer[Transitioner]
 }
 
-// transitioner runs the changes of the state that the time makes, after the
+// Transitioner runs the changes of the state that the time makes, after the
 // clock moved to now, and returns after they committed.
-type transitioner interface {
+type Transitioner interface {
 	AdvanceTransitions(ctx context.Context, now time.Time) error
 }
 

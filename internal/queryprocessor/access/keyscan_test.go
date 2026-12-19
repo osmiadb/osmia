@@ -203,7 +203,9 @@ func TestAScanOfABrokenKeyFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.Delete(key)
+	if err := m.Delete(key); err != nil {
+		t.Fatal(err)
+	}
 	if err := Scan(m, statement(t), tbl, byUnique, nil, nil, pass); err == nil {
 		t.Errorf("the scan of an entry without its row = nil, want an error")
 	}

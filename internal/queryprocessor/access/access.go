@@ -18,7 +18,7 @@
 // it. So no caller gives the tenant ID of a key, and a key always has the
 // tenant ID of its row.
 //
-// The functions that write go through a Txn: the transaction of the
+// The functions that write go through a TableWriter: the transaction of the
 // statement, which records the reads that decide its conflicts. The
 // functions that only read go through a Reader, or an EventReader for the
 // events of the Streams, which has no method that writes, so a scan cannot
@@ -36,7 +36,7 @@
 // and the metrics show.
 //
 // Single-column bitmap indexes and internal monotonic row IDs are maintained
-// through BitmapTxn (Apply), and evaluated with 3-valued (True, False)
+// through TableWriter (Apply), and evaluated with 3-valued (True, False)
 // RoaringBitmap algebra (EvalBitmap). A scan in the order of one or more
 // indexes, with pages or without, reads through ScanBitmapPage, which stops
 // a page past a 64 MiB scanned-byte cutoff: it orders few or sparse
@@ -79,6 +79,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -86,43 +87,45 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-// Txn is the transaction through which a statement reads and writes the
-// keys of the tables.
-type Txn interface {
-	// Get returns the value at key, and adds key to the reads of the
-	// transaction, as a read through the source src, or with no source for
-	// nil.
-	Get(src catalog.ReadSource, key []byte) (value []byte, found bool, err error)
-	// Scan calls fn with each key from lower up to upper and its value, in
-	// the order of the keys, and adds the range to the reads of the
-	// transaction, as a read through the source src, or with no source for
-	// nil. lower is in the range, and upper is not. A nil upper is after
-	// every key. fn must not keep key or value after it returns. Scan stops
-	// at the first error of fn, and returns it.
-	Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error
+// TableWriter is the write-side transaction through which statements read and
+// write table rows, unique constraint entries, row IDs, and forward bitmap
+// chunks.
+type TableWriter interface {
+	Reader
 	// Put writes value at key. The transaction keeps key and value, so the
-	// caller does not change them after the call.
-	Put(key, value []byte)
-	// Delete removes key.
-	Delete(key []byte)
+	// caller does not change them after the call. It fails with TX_TOO_LARGE
+	// when the writes of the transaction would grow over their limit.
+	Put(key, value []byte) error
+	// Delete removes key. It fails with TX_TOO_LARGE when the writes of the
+	// transaction would grow over their limit.
+	Delete(key []byte) error
 	// PutRow writes value at key, as Put does. key and value encode a row of
 	// rows. The transaction keeps rows, and builds the row again through it
 	// when the catalog changed before its commit.
-	PutRow(key, value []byte, rows txn.Rows)
+	PutRow(key, value []byte, rows txn.Rows) error
 	// DeleteRow removes key, as Delete does. key is the key of a row of
 	// rows, which the transaction keeps as PutRow does.
-	DeleteRow(key []byte, rows txn.Rows)
+	DeleteRow(key []byte, rows txn.Rows) error
 	// DeleteRange removes every key from lower up to upper: the keys at the
-	// snapshot, and the keys that the transaction wrote before the call.
-	// lower is in the range, and upper is not. lower is before upper. A key
-	// that the transaction writes after the call stays, and later reads of
-	// the transaction see only those keys in the range. The transaction
-	// keeps lower and upper, so the caller does not change them after the
-	// call. It fails with TX_TOO_LARGE when the writes of the transaction
-	// would grow over their limit.
-	DeleteRange(lower, upper []byte) error
-	// Wrote reports whether the transaction wrote key: a Put or a Delete of
-	// key, which no later DeleteRange removed.
+	// snapshot, and the keys that the transaction wrote before the call. An
+	// upper holding none deletes every key from lower on. A key that the
+	// transaction writes after the call stays, and later reads of the
+	// transaction see only those keys in the range. The transaction keeps
+	// lower and upper, so the caller does not change them after the call.
+	// It fails with TX_TOO_LARGE when the writes of the transaction would
+	// grow over their limit.
+	DeleteRange(lower []byte, upper opt.Val[[]byte]) error
+	// SetBitmapBit buffers setting bit offset (0..4095) in the 4,096-bit
+	// forward bitmap chunk at chunkKey.
+	SetBitmapBit(chunkKey []byte, offset uint16) error
+	// ClearBitmapBit buffers clearing bit offset (0..4095) in the 4,096-bit
+	// forward bitmap chunk at chunkKey.
+	ClearBitmapBit(chunkKey []byte, offset uint16) error
+	// TakeRowID allocates the next monotonic uint64 row ID (1..math.MaxUint64)
+	// for tableID and ten, failing with VALUE_OUT_OF_RANGE past math.MaxUint64.
+	TakeRowID(tableID catalog.ObjectID, ten keyspace.Tenant) (uint64, error)
+	// Wrote reports whether the transaction wrote key: a Put, a Delete, or a
+	// bitmap edit of key that no later DeleteRange removed.
 	Wrote(key []byte) bool
 	// Require adds a condition that the state at the commit must meet.
 	Require(p txn.Precondition)
@@ -133,10 +136,9 @@ type Txn interface {
 	// the transaction wrote no row of the table since.
 	Truncated(def *catalog.Table, ten tenant.Key)
 	HasTruncated(id catalog.ObjectID, ten tenant.Key) bool
-	// Lookup returns the value at key, as Get does, and adds nothing to the
-	// reads of the transaction.
-	Lookup(key []byte) (value []byte, found bool, err error)
 }
+
+var _ TableWriter = (*txn.Tx)(nil)
 
 // KVReader reads the keys of the state that a transaction reads, with the
 // writes of the transaction over that state.
@@ -395,7 +397,7 @@ func writes(c Change) (removed, put *Row, free bool) {
 // statement, and stops at the first failure of the account. When Apply
 // fails, tx can hold a part of the writes, and the transaction must not
 // commit.
-func Apply(tx Txn, acct *account.Statement, t *Table, of string, changes ...Change) error {
+func Apply(tx TableWriter, acct *account.Statement, t *Table, of string, changes ...Change) error {
 	var c Checks
 	if err := c.Apply(tx, acct, t, of, changes...); err != nil {
 		return err
@@ -419,7 +421,7 @@ func duplicateKey(t Table, which string) error {
 // table that the transaction created needs no condition, because no other
 // transaction sees it before the commit. The transaction wrote the
 // definition of such a table.
-func Wrote(tx Txn, t Table) {
+func Wrote(tx TableWriter, t Table) {
 	if !tx.Wrote(catalog.DescriptorKey(t.Def.ID)) {
 		tx.Require(tableExists{id: t.Def.ID, name: t.Name})
 	}

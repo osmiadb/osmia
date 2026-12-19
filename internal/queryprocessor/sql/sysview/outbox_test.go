@@ -24,11 +24,15 @@ func (s *state) putGroup(t *testing.T, g outboxkey.OutboxGroup, meta outboxkey.O
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.Put(key, value)
+	if err := s.Put(key, value); err != nil {
+		t.Fatal(err)
+	}
 	if key, err = outboxkey.OutboxDestIndexKey(g); err != nil {
 		t.Fatal(err)
 	}
-	s.Put(key, []byte{})
+	if err := s.Put(key, []byte{}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // system.outbox has a row for each group of the events of EMIT ASYNC INTO of

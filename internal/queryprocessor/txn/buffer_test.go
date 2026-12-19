@@ -37,12 +37,16 @@ func TestAScanReadsTheWritesOfTheTransactionInItsRange(t *testing.T) {
 		switch op := rng.IntN(20); {
 		case op < 12:
 			k, v := key(), fmt.Appendf(nil, "v%d", i)
-			tx.Put(k, v)
+			if err := tx.Put(k, v); err != nil {
+				t.Fatal(err)
+			}
 			seen[string(k)], written[string(k)] = v, v
 			what = fmt.Sprintf("Put(%q)", k)
 		case op < 15:
 			k := key()
-			tx.Delete(k)
+			if err := tx.Delete(k); err != nil {
+				t.Fatal(err)
+			}
 			delete(seen, string(k))
 			written[string(k)] = nil
 			what = fmt.Sprintf("Delete(%q)", k)

@@ -47,7 +47,7 @@ type entrySet struct {
 	// verify checks an entry that a statement wrote, after the statement
 	// wrote the entries of every change that it passed to Apply. It is nil
 	// for a set with nothing to check.
-	verify func(tx Txn, acct *account.Statement, t Table, e writtenEntry) error
+	verify func(tx TableWriter, acct *account.Statement, t Table, e writtenEntry) error
 }
 
 // entryColumn is a column of the entries of an entrySet.
@@ -245,7 +245,9 @@ func (cw *changeWriter) removeEntries(c Change) error {
 	}
 	for _, ch := range changes {
 		for _, e := range ch.gone {
-			cw.w.Delete(e.key)
+			if err := cw.w.Delete(e.key); err != nil {
+				return err
+			}
 			if err := cw.pass(len(e.key)); err != nil {
 				return err
 			}
@@ -260,7 +262,9 @@ func (cw *changeWriter) removeEntries(c Change) error {
 func (cw *changeWriter) addEntries(ec []entryChange, written [][]writtenEntry) error {
 	for i, ch := range ec {
 		for _, e := range ch.added {
-			cw.w.Put(e.key, nil)
+			if err := cw.w.Put(e.key, nil); err != nil {
+				return err
+			}
 			if err := cw.pass(len(e.key)); err != nil {
 				return err
 			}
@@ -306,7 +310,7 @@ func (s entrySet) checkSize(t Table, e writtenEntry, which string) error {
 
 // verifyEntries checks the entries written, with the sets that they are of,
 // by the checks of their sets.
-func verifyEntries(tx Txn, acct *account.Statement, t Table, sets []entrySet, written [][]writtenEntry) error {
+func verifyEntries(tx TableWriter, acct *account.Statement, t Table, sets []entrySet, written [][]writtenEntry) error {
 	for i, entries := range written {
 		for _, e := range entries {
 			if err := sets[i].verify(tx, acct, t, e); err != nil {

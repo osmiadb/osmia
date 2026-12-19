@@ -158,6 +158,13 @@ type Columnar interface {
 	Projected(tableID ids.ObjectID) (bool, error)
 }
 
+// idempotencyRecord holds the mark and response callback of a transaction's
+// idempotency key record.
+type idempotencyRecord struct {
+	mark     opt.Val[commitrequest.Mark]
+	response func() ([]byte, error)
+}
+
 // Tx is one transaction: a snapshot, and the writes of its statements over
 // it. Each statement of the transaction reads and writes through it. A Tx is
 // not safe for concurrent use.
@@ -173,98 +180,14 @@ type Tx struct {
 	// of the transaction: a write or a read over its limit, the end of the
 	// snapshot, or the cancellation of the request. After it, each read
 	// returns it, so the statement that runs stops.
-	acct          *account.Transaction
-	writes        buffer
-	reads         readSet
-	preconditions []Required
-	// used holds the IDs of the tables whose definitions the statements of
-	// tx used, and definitions the read of each of those definitions, in
-	// the order of their first uses. The account does not count them: a
-	// statement that only uses a definition does not read it.
-	used        map[catalog.ObjectID]struct{}
-	definitions []Read
-	// checked holds the reads of the checks of the preconditions of tx at
-	// its last request, and onlyRecord is true when that request read the
-	// record of the idempotency key of tx alone.
-	checked    []Read
-	onlyRecord bool
-	// truncated holds the tables whose rows a statement of tx truncated,
-	// and of which tx wrote no row after that, with the tenants of the rows
-	// that it truncated. truncatedDefs holds each table whose rows a
-	// statement of tx truncated, with the definition whose links the
-	// statement checked, and the first such statement.
-	truncated     map[catalog.ObjectID]truncation
-	truncatedDefs []truncatedDef
-	// lead gives the object IDs of the new objects of tx, and the numbers
-	// of the counters.
-	lead Leader
-	// gaveIDs is true when tx took an object ID.
-	gaveIDs bool
-	// counters holds each counter that tx took a number from or raised, by
-	// its key, and counterOrder the same in the order of their first uses.
-	counters     map[string]*counterUse
-	counterOrder []*counterUse
-	// inserted holds the last row that tx added to each table, by the ID of
-	// the table.
-	inserted map[catalog.ObjectID]inserted
-	// wroteCatalog is true when tx wrote or deleted a key of a kind of the
-	// catalog. Its statements then read the catalog from its writes.
-	wroteCatalog bool
-	// columnUses holds the parts of the columns that the statements of tx
-	// used, each with the first statement that used it and the definition
-	// of the column that it used, in the order of their first uses, and
-	// usedParts the same as a set. written holds the columns that the
-	// statements of tx wrote of each table by their names.
-	columnUses []columnUse
-	usedParts  map[usedPart]struct{}
-	written    map[catalog.ObjectID]*columnsWritten
-	// linkUses holds the table-level LINKs that the statements of tx
-	// traversed or checked, in the order of their first uses, and usedLinks
-	// the same as a set.
-	linkUses  []linkUse
-	usedLinks map[usedLink]struct{}
-	// ddlChecks holds end-of-DDL-transaction checks registered by DDL
-	// statements, run before commit against the transaction's catalog.
-	ddlChecks []ddlCheck
-	// record is the mark of the record of the idempotency key of tx, or
-	// nil when tx has no key. response gives the response of the record
-	// when the commit completes the results of tx, or is nil.
-	record   *commitrequest.Mark
-	response func() ([]byte, error)
-	// streamOps are the operations of tx on the Streams, in their order.
-	// emits is the number of the events among them, and streamBytes the
-	// size of the events, the CANCELs, the settlements, and the events that
-	// REDRIVE and DELETE FROM dead_letters() take in the writes of tx.
-	// names is what they did to the names of the scheduled events, and
-	// receipts holds the string of each receipt that a CANCEL or a settlement
-	// of tx names (consumers.go). finish completes the results of tx at the
-	// commit, or is nil.
-	streamOps   []streamOp
-	emits       int
-	streamBytes int64
-	// outbox holds the bytes of the events of the EMIT ASYNC INTOs of tx by
-	// the key of the counts of the outbox that each counts in
-	// (outbox.go).
-	outbox map[string]uint64
-	// outboxLimits are the limits of the outbox that the EMIT ASYNC INTOs
-	// of tx check.
-	outboxLimits commitrequest.OutboxLimits
-	names        streamNames
-	receipts     map[string]struct{}
-	finish       func(commitrequest.Finalized) error
-	// dlq is what the statements of tx took from the DLQs of the Consumers
-	// (consumers.go).
-	dlq dlqTaken
-	// putsOnCommit is true when a statement of tx called PutOnCommit.
-	// stamps are the values of the puts of PutOnCommit in the mutations of
-	// the last request of tx, which its Finalize fills.
-	putsOnCommit bool
-	stamps       []stamp
-	// fence is what the commit of t needs of the fence of its tenant, or
-	// nil for a transaction that checks no fence, and fenceTr is what the
-	// statements of t did to the fence (fence.go).
-	fence   *commitrequest.FencePrecondition
-	fenceTr commitrequest.FenceTransition
+	acct   *account.Transaction
+	writes kvWriteOverlay
+	occ    occReadSet
+	schema schemaUseTracker
+	events eventTxBuffer
+	alloc  leaderAllocator
+	fence  fenceState
+	idem   idempotencyRecord
 	// step is the index of the statement that runs, in its batch, or -1
 	// before the first statement.
 	step int
@@ -294,7 +217,16 @@ func NewWithShared(s, shared Snapshot, lead Leader, req *account.Request) *Tx {
 		}
 	}
 	acct := req.Transaction(check)
-	return &Tx{snapshot: s, sharedSnapshot: shared, acct: acct, writes: newBuffer(acct), reads: readSet{acct: acct}, lead: lead, step: -1, outboxLimits: commitrequest.OutboxQuotas()}
+	return &Tx{
+		snapshot:       s,
+		sharedSnapshot: shared,
+		acct:           acct,
+		writes:         newKVWriteOverlay(acct),
+		occ:            occReadSet{reads: readSet{acct: acct}},
+		alloc:          leaderAllocator{lead: lead},
+		events:         eventTxBuffer{outboxLimits: commitrequest.OutboxQuotas()},
+		step:           -1,
+	}
 }
 
 var _ Columnar = (*Tx)(nil)
@@ -315,7 +247,7 @@ func (t *Tx) Columnar() (Columnar, bool) {
 // differ from the definitions of the projection.
 func (t *Tx) ColumnarView(tableID ids.ObjectID, kt keyspace.Tenant) (ColumnarReader, bool, error) {
 	cr, ok := t.snapshot.Columnar()
-	if !ok || t.wroteCatalog {
+	if !ok || t.schema.wroteCatalog {
 		return nil, false, nil
 	}
 	prefix, err := tablekey.TableRowPrefix(tableID, kt)
@@ -373,13 +305,13 @@ func (t *Tx) Written(lower []byte, upper opt.Val[[]byte], fn func(key []byte, de
 // on, t records no read, so its reads have no limit of the record, and its
 // commit conflicts with no commit. The caller lets t run only statements
 // that write nothing.
-func (t *Tx) ReadOnly() { t.reads.off = true }
+func (t *Tx) ReadOnly() { t.occ.reads.off = true }
 
 // RemainingReadRecord returns the bytes by which the record of the reads of
 // t can still grow before it reaches its limit, or math.MaxInt64 when t
 // records no read.
 func (t *Tx) RemainingReadRecord() int64 {
-	if t.reads.off {
+	if t.occ.reads.off {
 		return math.MaxInt64
 	}
 	return account.ReadRecordMax - t.acct.ReadRecord()
@@ -430,13 +362,16 @@ func (t *Tx) isSharedKey(key []byte) (bool, error) {
 // leader took the snapshot that t reads.
 func (t *Tx) Time() time.Time { return t.snapshot.Taken() }
 
-// Statement makes step the position of the part of the batch that runs, in
-// the order in which the batch runs its parts, such as the index of a
-// statement, and returns the account of the part. The reads and the
-// preconditions of the part keep step.
-func (t *Tx) Statement(step int) *account.Statement {
+// BeginStatement makes step the position of the part of the batch that runs,
+// in the order in which the batch runs its parts, such as the index of a
+// statement, and returns the account of the part. It fails when step is
+// negative. The reads and the preconditions of the part keep step.
+func (t *Tx) BeginStatement(step int) (*account.Statement, error) {
+	if step < 0 {
+		return nil, fmt.Errorf("begin statement: negative step %d", step)
+	}
 	t.step = step
-	return t.acct.Statement()
+	return t.acct.Statement(), nil
 }
 
 // Account returns the account of t. It changes nothing of t.
@@ -444,7 +379,7 @@ func (t *Tx) Account() *account.Transaction { return t.acct }
 
 // Reads returns the reads of t that decide its conflicts, in the order of
 // the reads. The caller does not change them.
-func (t *Tx) Reads() []Read { return t.reads.reads }
+func (t *Tx) Reads() []Read { return t.occ.reads.reads }
 
 // Writes returns the writes of t, as the mutations of its entry, in the
 // order of the keys.
@@ -457,7 +392,8 @@ func (t *Tx) Writes() []logentry.Mutation {
 // idempotency key, writes no counter, has no operation on a Stream, and ran
 // no FENCE TENANT and no UNFENCE TENANT.
 func (t *Tx) WroteNothing() bool {
-	return t.writes.empty() && t.record == nil && len(t.counterOrder) == 0 && len(t.streamOps) == 0 && t.fenceTr == (commitrequest.FenceTransition{})
+	_, hasRecord := t.idem.mark.Get()
+	return t.writes.empty() && !hasRecord && len(t.alloc.counterOrder) == 0 && len(t.events.ops) == 0 && t.fence.transition == (commitrequest.FenceTransition{})
 }
 
 // Record makes the commit of t write the record of an idempotency key: the
@@ -472,16 +408,17 @@ func (t *Tx) WroteNothing() bool {
 // of the Suffix of m. response can be nil when the Suffix of m is the
 // response in each case.
 func (t *Tx) Record(m commitrequest.Mark, response func() ([]byte, error)) error {
+	_, hasRecord := t.idem.mark.Get()
 	switch {
 	case m.Value != commitrequest.LeaderTime:
 		return fmt.Errorf("the record of an idempotency key has a mark of the value %d, and its commit time needs the mark of the leader time", m.Value)
-	case t.record != nil:
+	case hasRecord:
 		return errors.New("the transaction has the record of an idempotency key already, and a transaction has one")
 	}
 	if err := t.acct.WriteOfSize(m.Key, m.EncodedLen()); err != nil {
 		return err
 	}
-	t.record, t.response = &m, response
+	t.idem.mark, t.idem.response = opt.Some(m), response
 	return nil
 }
 
@@ -491,13 +428,13 @@ func (t *Tx) Record(m commitrequest.Mark, response func() ([]byte, error)) error
 // exists also requires the columns that t wrote of it, as UseColumns says. The request of the commit checks the conditions on
 // the snapshot, which has those columns, so it checks the existence alone.
 func (t *Tx) Preconditions() []Required {
-	if len(t.written) == 0 {
-		return t.preconditions
+	if len(t.schema.written) == 0 {
+		return t.occ.preconditions
 	}
-	out := slices.Clone(t.preconditions)
+	out := slices.Clone(t.occ.preconditions)
 	for i, r := range out {
 		if c, ok := r.Precondition.(WriteCondition); ok {
-			if w, ok := t.written[c.Object()]; ok {
+			if w, ok := t.schema.written[c.Object()]; ok {
 				out[i].Precondition = withColumns{WriteCondition: c, written: w}
 			}
 		}
@@ -505,10 +442,10 @@ func (t *Tx) Preconditions() []Required {
 	return out
 }
 
-// Failed returns the first failure of t, or nil. When t did not fail
-// before, Failed checks through the account that the request was not
+// CheckLive returns the first failure of t, or nil. When t did not fail
+// before, CheckLive checks through the account that the request was not
 // canceled, and that t has not held its snapshot past the limit.
-func (t *Tx) Failed() error { return t.acct.Check() }
+func (t *Tx) CheckLive() error { return t.acct.Check() }
 
 // Get returns the value at key, and records the read of key through the
 // source src, or with no source for nil.
@@ -518,7 +455,7 @@ func (t *Tx) Get(src catalog.ReadSource, key []byte) ([]byte, bool, error) {
 		return nil, false, err
 	}
 	if shared {
-		if err := t.reads.keyShared(t.step, src, key); err != nil {
+		if err := t.occ.reads.keyShared(t.step, src, key); err != nil {
 			return nil, false, err
 		}
 		if err := t.acct.Err(); err != nil {
@@ -526,7 +463,7 @@ func (t *Tx) Get(src catalog.ReadSource, key []byte) ([]byte, bool, error) {
 		}
 		return t.sharedSnapshot.Get(key)
 	}
-	if err := t.reads.key(t.step, src, key); err != nil {
+	if err := t.occ.reads.key(t.step, src, key); err != nil {
 		return nil, false, err
 	}
 	return t.Lookup(key)
@@ -682,7 +619,7 @@ func (o writesOver) Get(key []byte) ([]byte, bool, error) {
 // snapshot past the limit. The statement passes each key through its
 // account, which stops the scan when t fails.
 func (t *Tx) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
-	if err := t.Failed(); err != nil {
+	if err := t.CheckLive(); err != nil {
 		return err
 	}
 	shared, err := t.isSharedKey(lower)
@@ -690,12 +627,12 @@ func (t *Tx) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, valu
 		return err
 	}
 	if shared {
-		if err := t.reads.spanShared(t.step, src, lower, upper); err != nil {
+		if err := t.occ.reads.spanShared(t.step, src, lower, upper); err != nil {
 			return err
 		}
 		return t.sharedSnapshot.Scan(lower, upper, fn)
 	}
-	if err := t.reads.span(t.step, src, lower, upper); err != nil {
+	if err := t.occ.reads.span(t.step, src, lower, upper); err != nil {
 		return err
 	}
 	return writesOver{t: t, state: t.snapshot}.Scan(lower, upper, fn)
@@ -705,7 +642,7 @@ func (t *Tx) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, valu
 // in the reverse order of the keys, as t reads them, and records the read of
 // the range through the source src, or with no source for nil.
 func (t *Tx) ScanReverse(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
-	if err := t.Failed(); err != nil {
+	if err := t.CheckLive(); err != nil {
 		return err
 	}
 	shared, err := t.isSharedKey(lower)
@@ -713,12 +650,12 @@ func (t *Tx) ScanReverse(src catalog.ReadSource, lower, upper []byte, fn func(ke
 		return err
 	}
 	if shared {
-		if err := t.reads.spanShared(t.step, src, lower, upper); err != nil {
+		if err := t.occ.reads.spanShared(t.step, src, lower, upper); err != nil {
 			return err
 		}
 		return t.sharedSnapshot.ScanReverse(lower, upper, fn)
 	}
-	if err := t.reads.span(t.step, src, lower, upper); err != nil {
+	if err := t.occ.reads.span(t.step, src, lower, upper); err != nil {
 		return err
 	}
 	return writesOver{t: t, state: t.snapshot}.ScanReverse(t.snapshot, lower, upper, fn)
@@ -727,7 +664,7 @@ func (t *Tx) ScanReverse(src catalog.ReadSource, lower, upper []byte, fn func(ke
 // RecordReadRange records the read of the half-open range [lower, upper)
 // through the source src, or with no source for nil, without scanning.
 func (t *Tx) RecordReadRange(src catalog.ReadSource, lower, upper []byte) error {
-	if err := t.Failed(); err != nil {
+	if err := t.CheckLive(); err != nil {
 		return err
 	}
 	shared, err := t.isSharedKey(lower)
@@ -735,15 +672,15 @@ func (t *Tx) RecordReadRange(src catalog.ReadSource, lower, upper []byte) error 
 		return err
 	}
 	if shared {
-		return t.reads.spanShared(t.step, src, lower, upper)
+		return t.occ.reads.spanShared(t.step, src, lower, upper)
 	}
-	return t.reads.span(t.step, src, lower, upper)
+	return t.occ.reads.span(t.step, src, lower, upper)
 }
 
 // RecordReadKey records the point read of key through the source src, or
 // with no source for nil, without reading its value.
 func (t *Tx) RecordReadKey(src catalog.ReadSource, key []byte) error {
-	if err := t.Failed(); err != nil {
+	if err := t.CheckLive(); err != nil {
 		return err
 	}
 	shared, err := t.isSharedKey(key)
@@ -751,9 +688,9 @@ func (t *Tx) RecordReadKey(src catalog.ReadSource, key []byte) error {
 		return err
 	}
 	if shared {
-		return t.reads.keyShared(t.step, src, key)
+		return t.occ.reads.keyShared(t.step, src, key)
 	}
-	return t.reads.key(t.step, src, key)
+	return t.occ.reads.key(t.step, src, key)
 }
 
 // RecordReadReverseBitmap records the read of the reverse keys of the index
@@ -765,7 +702,7 @@ func (t *Tx) RecordReadKey(src catalog.ReadSource, key []byte) error {
 // empty rows, and for a transaction that only reads its snapshot. t keeps a
 // copy of rows.
 func (t *Tx) RecordReadReverseBitmap(src catalog.ReadSource, tableID ids.ObjectID, indexID ids.IndexID, kt keyspace.Tenant, rows *bitmap.RoaringBitmap) error {
-	if err := t.Failed(); err != nil {
+	if err := t.CheckLive(); err != nil {
 		return err
 	}
 	prefix, err := tablekey.BitmapReversePrefix(tableID, indexID, kt)
@@ -776,7 +713,7 @@ func (t *Tx) RecordReadReverseBitmap(src catalog.ReadSource, tableID ids.ObjectI
 	if err != nil {
 		return err
 	}
-	return t.reads.reverseRows(t.step, src, prefix, rows, shared)
+	return t.occ.reads.reverseRows(t.step, src, prefix, rows, shared)
 }
 
 // ReadCursor reads ranges one after another, each as the LookupRange or
@@ -821,7 +758,7 @@ func (c *txCursor) sharedCursor() (cursor.RangeCursor, error) {
 
 func (c *txCursor) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
 	t := c.t
-	if err := t.Failed(); err != nil {
+	if err := t.CheckLive(); err != nil {
 		return err
 	}
 	shared, err := t.isSharedKey(lower)
@@ -840,7 +777,7 @@ func (c *txCursor) LookupRange(lower, upper []byte, fn func(key, value []byte) e
 
 func (c *txCursor) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
 	t := c.t
-	if err := t.Failed(); err != nil {
+	if err := t.CheckLive(); err != nil {
 		return err
 	}
 	shared, err := t.isSharedKey(lower)
@@ -883,7 +820,7 @@ func (s cursorState) ScanReverse(lower, upper []byte, fn func(key, value []byte)
 // as Scan does, and records no read. It fails at once when t failed before,
 // or held its snapshot past the limit.
 func (t *Tx) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
-	if err := t.Failed(); err != nil {
+	if err := t.CheckLive(); err != nil {
 		return err
 	}
 	shared, err := t.isSharedKey(lower)
@@ -900,7 +837,7 @@ func (t *Tx) LookupRange(lower, upper []byte, fn func(key, value []byte) error) 
 // value, in the reverse order of the keys, as ScanReverse does, and records
 // no read.
 func (t *Tx) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
-	if err := t.Failed(); err != nil {
+	if err := t.CheckLive(); err != nil {
 		return err
 	}
 	shared, err := t.isSharedKey(lower)
@@ -1034,12 +971,13 @@ func (t *Tx) ClearBitmapBit(chunkKey []byte, offset uint16) error {
 }
 
 // Put writes value at key. When the writes of t would grow over their
-// limit, t fails with TX_TOO_LARGE, and does not write. The account keeps
-// the failure, and the next read returns it.
-func (t *Tx) Put(key, value []byte) {
-	if t.writes.put(key, value) == nil {
-		t.wrote(logentry.TablePut{Key: key})
+// limit, t fails with TX_TOO_LARGE, writes nothing, and Put returns the error.
+func (t *Tx) Put(key, value []byte) error {
+	if err := t.writes.put(key, value); err != nil {
+		return err
 	}
+	t.schema.wrote(logentry.TablePut{Key: key})
+	return nil
 }
 
 // PutOnCommit writes placeholder at key, as Put does, and makes the commit
@@ -1050,19 +988,22 @@ func (t *Tx) Put(key, value []byte) {
 // placeholder, so that the limits that the writes of t checked hold for the
 // value that the commit writes. When it does not, the commit fails. A later
 // Put, PutOnCommit, or Delete of key replaces the write.
-func (t *Tx) PutOnCommit(key, placeholder []byte, encode func(commitTime time.Time) ([]byte, error)) {
-	if t.writes.set(key, write{value: placeholder, onCommit: encode}) == nil {
-		t.putsOnCommit = true
-		t.wrote(logentry.TablePut{Key: key})
+func (t *Tx) PutOnCommit(key, placeholder []byte, encode func(commitTime time.Time) ([]byte, error)) error {
+	if err := t.writes.putOnCommit(key, placeholder, encode); err != nil {
+		return err
 	}
+	t.schema.wrote(logentry.TablePut{Key: key})
+	return nil
 }
 
 // Delete removes key. When the writes of t would grow over their limit, t
-// fails as for Put.
-func (t *Tx) Delete(key []byte) {
-	if t.writes.del(key) == nil {
-		t.wrote(logentry.TableDelete{Key: key})
+// fails with TX_TOO_LARGE, deletes nothing, and Delete returns the error.
+func (t *Tx) Delete(key []byte) error {
+	if err := t.writes.del(key); err != nil {
+		return err
 	}
+	t.schema.wrote(logentry.TableDelete{Key: key})
+	return nil
 }
 
 // Rows is the table of the rows that a statement writes. The package of the
@@ -1085,16 +1026,13 @@ type Rows interface {
 // snapshot of the row that the row comes from through the rows that the
 // statements replaced, from the From of rows, or none for a row that a
 // statement of t inserted.
-func (t *Tx) PutRow(key, value []byte, rows Rows) {
-	if t.writes.set(key, write{value: value, rows: rows, origin: t.writes.origin(rows.From())}) != nil {
-		return
+func (t *Tx) PutRow(key, value []byte, rows Rows) error {
+	if err := t.writes.set(key, write{value: value, rows: rows, origin: t.writes.origin(rows.From())}); err != nil {
+		return err
 	}
-	t.wrote(logentry.TablePut{Key: key})
-	for id := range t.truncated {
-		if span := tablekey.TableRowGroupSpan(id); bytes.Compare(key, span.Start) >= 0 && bytes.Compare(key, span.End) < 0 {
-			delete(t.truncated, id)
-		}
-	}
+	t.schema.wrote(logentry.TablePut{Key: key})
+	t.schema.clearTruncated(key)
+	return nil
 }
 
 // truncation is what the statements of a transaction truncated of one
@@ -1112,13 +1050,13 @@ type truncation struct {
 // BuildAgain says.
 func (t *Tx) Truncated(def *catalog.Table, ten tenant.Key) {
 	id := def.ID
-	if !slices.ContainsFunc(t.truncatedDefs, func(d truncatedDef) bool { return d.def.ID == id }) {
-		t.truncatedDefs = append(t.truncatedDefs, truncatedDef{def: def, step: t.step})
+	if !slices.ContainsFunc(t.schema.truncatedDefs, func(d truncatedDef) bool { return d.def.ID == id }) {
+		t.schema.truncatedDefs = append(t.schema.truncatedDefs, truncatedDef{def: def, step: t.step})
 	}
-	if t.truncated == nil {
-		t.truncated = map[catalog.ObjectID]truncation{}
+	if t.schema.truncated == nil {
+		t.schema.truncated = map[catalog.ObjectID]truncation{}
 	}
-	tr := t.truncated[id]
+	tr := t.schema.truncated[id]
 	if _, ok := ten.Get(); !ok {
 		tr.all = true
 	} else {
@@ -1127,7 +1065,7 @@ func (t *Tx) Truncated(def *catalog.Table, ten tenant.Key) {
 		}
 		tr.tenants[ten] = true
 	}
-	t.truncated[id] = tr
+	t.schema.truncated[id] = tr
 }
 
 // HasTruncated reports whether a statement of t truncated the rows of the
@@ -1135,7 +1073,7 @@ func (t *Tx) Truncated(def *catalog.Table, ten tenant.Key) {
 // wrote no row of the table after that. Rows of every tenant hold the rows
 // of each tenant.
 func (t *Tx) HasTruncated(id catalog.ObjectID, ten tenant.Key) bool {
-	tr, ok := t.truncated[id]
+	tr, ok := t.schema.truncated[id]
 	if !ok {
 		return false
 	}
@@ -1148,18 +1086,12 @@ func (t *Tx) HasTruncated(id catalog.ObjectID, ten tenant.Key) bool {
 // DeleteRow removes key, as Delete does. key is the key of a row of rows,
 // which t keeps with the origin of the row that it removes, as PutRow
 // does.
-func (t *Tx) DeleteRow(key []byte, rows Rows) {
-	if t.writes.set(key, write{deleted: true, rows: rows, origin: t.writes.origin(key)}) == nil {
-		t.wrote(logentry.TableDelete{Key: key})
+func (t *Tx) DeleteRow(key []byte, rows Rows) error {
+	if err := t.writes.set(key, write{deleted: true, rows: rows, origin: t.writes.origin(key)}); err != nil {
+		return err
 	}
-}
-
-// wrote records that t wrote m, so that the statements of t read the
-// catalog from the writes of t when m changes the catalog.
-func (t *Tx) wrote(m logentry.Mutation) {
-	if !t.wroteCatalog && logentry.ChangesCatalog(m) {
-		t.wroteCatalog = true
-	}
+	t.schema.wrote(logentry.TableDelete{Key: key})
+	return nil
 }
 
 // Catalog returns the catalog as the statements of t read it. Before t
@@ -1170,7 +1102,7 @@ func (t *Tx) wrote(m logentry.Mutation) {
 // use. Its reads are not reads of t. They fail with the failure of t, as
 // Lookup does.
 func (t *Tx) Catalog() catalog.Reader {
-	if t.wroteCatalog {
+	if t.schema.wroteCatalog {
 		return txCatalog{t: t, c: catalog.Get(t.Lookup)}
 	}
 	return t.SnapshotCatalog()
@@ -1181,7 +1113,7 @@ func (t *Tx) CatalogVersion() logentry.LSN { return t.snapshot.Catalog().Version
 
 // WroteCatalog reports whether t wrote a key of the catalog. Its statements
 // then read the catalog of the writes of t, which no catalog version names.
-func (t *Tx) WroteCatalog() bool { return t.wroteCatalog }
+func (t *Tx) WroteCatalog() bool { return t.schema.wroteCatalog }
 
 // SnapshotCatalog returns the catalog at the snapshot of t, without the
 // writes of t: the decoded catalog of the catalog version of the snapshot.
@@ -1240,7 +1172,7 @@ type Required struct {
 
 // Require adds the precondition p of the commit.
 func (t *Tx) Require(p Precondition) {
-	t.preconditions = append(t.preconditions, Required{Precondition: p, Step: t.step})
+	t.occ.preconditions = append(t.occ.preconditions, Required{Precondition: p, Step: t.step})
 }
 
 // UseTable records that a statement of t used the definition of the table
@@ -1268,14 +1200,14 @@ func (t *Tx) UseType(id catalog.ObjectID, schema, object string) {
 // objectName="<tableName>.<linkName>", with the namespace of the table).
 func (t *Tx) UseLink(table catalog.ObjectID, link catalog.LinkID, tableName, linkName string) {
 	k := usedLink{table: table, link: link}
-	if _, ok := t.usedLinks[k]; ok {
+	if _, ok := t.schema.usedLinks[k]; ok {
 		return
 	}
-	if t.usedLinks == nil {
-		t.usedLinks = map[usedLink]struct{}{}
+	if t.schema.usedLinks == nil {
+		t.schema.usedLinks = map[usedLink]struct{}{}
 	}
-	t.usedLinks[k] = struct{}{}
-	t.linkUses = append(t.linkUses, linkUse{
+	t.schema.usedLinks[k] = struct{}{}
+	t.schema.linkUses = append(t.schema.linkUses, linkUse{
 		step:      t.step,
 		table:     table,
 		link:      link,
@@ -1294,18 +1226,18 @@ type ddlCheck struct {
 // DeferDDLCheck registers fn to run at the end of a DDL transaction against
 // the transaction's final catalog view before committing.
 func (t *Tx) DeferDDLCheck(fn func(catalog.Reader) error) {
-	t.ddlChecks = append(t.ddlChecks, ddlCheck{step: t.step, fn: fn})
+	t.schema.ddlChecks = append(t.schema.ddlChecks, ddlCheck{step: t.step, fn: fn})
 }
 
 // RunDDLChecks runs all deferred DDL checks in registration order against
 // t.Catalog(). If a check fails, it returns the step that registered it and
 // its error.
 func (t *Tx) RunDDLChecks() (int, error) {
-	if len(t.ddlChecks) == 0 {
+	if len(t.schema.ddlChecks) == 0 {
 		return 0, nil
 	}
 	c := t.Catalog()
-	for _, chk := range t.ddlChecks {
+	for _, chk := range t.schema.ddlChecks {
 		if err := chk.fn(c); err != nil {
 			return chk.step, err
 		}
@@ -1316,27 +1248,27 @@ func (t *Tx) RunDDLChecks() (int, error) {
 // use records that a statement of t used the definition of the object id,
 // which has the name name.
 func (t *Tx) use(id catalog.ObjectID, name catalog.ReadName) {
-	if _, ok := t.used[id]; ok {
+	if _, ok := t.schema.used[id]; ok {
 		return
 	}
-	if t.used == nil {
-		t.used = map[catalog.ObjectID]struct{}{}
+	if t.schema.used == nil {
+		t.schema.used = map[catalog.ObjectID]struct{}{}
 	}
-	t.used[id] = struct{}{}
+	t.schema.used[id] = struct{}{}
 	name.Definition = true
-	t.reads.names = append(t.reads.names, name)
-	t.definitions = append(t.definitions, pointRead(t.step, int32(len(t.reads.names)), catalog.DescriptorKey(id)))
+	t.occ.reads.names = append(t.occ.reads.names, name)
+	t.schema.definitions = append(t.schema.definitions, pointRead(t.step, int32(len(t.occ.reads.names)), catalog.DescriptorKey(id)))
 }
 
 // NewObjectID returns an object ID that the instance never gave. It is not a
 // read of t. The commit of t writes the counter of the IDs with a mark, so
 // that the counter holds the highest ID at the commit.
 func (t *Tx) NewObjectID() (catalog.ObjectID, error) {
-	id, err := t.lead.NewObjectID()
+	id, err := t.alloc.lead.NewObjectID()
 	if err != nil {
 		return 0, err
 	}
-	t.gaveIDs = true
+	t.alloc.gaveIDs = true
 	return catalog.ObjectID(id), nil
 }
 
@@ -1366,17 +1298,17 @@ func (t *Tx) Recount() error {
 	for k := range t.writes.bitmaps {
 		writes += int64(len(k) + bitmap.ChunkBitmapEncodedBytes)
 	}
-	if t.record != nil {
-		writes += int64(len(t.record.Key) + t.record.EncodedLen())
+	if rec, ok := t.idem.mark.Get(); ok {
+		writes += int64(len(rec.Key) + rec.EncodedLen())
 	}
-	writes += t.streamBytes
+	writes += t.events.bytes
 	for _, d := range t.writes.deletes {
 		writes += rangesSize(d.ranges)
 	}
-	for _, u := range t.counterOrder {
+	for _, u := range t.alloc.counterOrder {
 		writes += int64(len(u.mark.Key) + counterSize(u.mark))
 	}
-	for _, r := range t.reads.reads {
+	for _, r := range t.occ.reads.reads {
 		reads += r.size()
 	}
 	if writes != t.acct.Writes() || reads != t.acct.ReadRecord() {

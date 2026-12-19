@@ -126,13 +126,16 @@ func TestAnUpsertCountsTheKeysOfItsRows(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		st := tx.Statement(i)
+		st, err := tx.BeginStatement(i)
+		if err != nil {
+			t.Fatal(err)
+		}
 		pr, err := (&planCache{}).prepare(tx, parsed, nil, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil)
 		p := pr.plan
 		if err != nil {
 			t.Fatalf("%s: %v", c.sql, err)
 		}
-		if _, err := exec.Execute(tx, st, p, nil, nil); err != nil {
+		if _, err := exec.Execute(tx, st, p, nil, nil, new(exec.LastInserts)); err != nil {
 			t.Fatalf("%s: %v", c.sql, err)
 		}
 		if st.Memory() != c.want {

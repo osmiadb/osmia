@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -32,7 +33,7 @@ import (
 func TestMain(m *testing.M) { os.Exit(leakcheck.Run(m)) }
 
 // state is a state in memory: the keys of the catalog and of the tables.
-// It is the access.Txn through which a test writes rows.
+// It is the access.TableWriter through which a test writes rows.
 type state struct {
 	keys   map[string][]byte
 	rowIDs map[string]uint64
@@ -69,16 +70,19 @@ func (s *state) scan(lower, upper []byte, fn func(key, value []byte) error) erro
 	return nil
 }
 
-func (s *state) Put(key, value []byte)                          { s.keys[string(key)] = value }
-func (s *state) Delete(key []byte)                              { delete(s.keys, string(key)) }
-func (s *state) PutRow(key, value []byte, _ txn.Rows)           { s.Put(key, value) }
-func (s *state) DeleteRow(key []byte, _ txn.Rows)               { s.Delete(key) }
-func (s *state) DeleteRange(_, _ []byte) error                  { return nil }
-func (s *state) Wrote([]byte) bool                              { return false }
-func (s *state) Lookup(key []byte) ([]byte, bool, error)        { return s.get(key) }
-func (s *state) Require(txn.Precondition)                       {}
-func (s *state) Truncated(*catalog.Table, tenant.Key)           {}
-func (s *state) HasTruncated(catalog.ObjectID, tenant.Key) bool { return false }
+func (s *state) Put(key, value []byte) error                        { s.keys[string(key)] = value; return nil }
+func (s *state) Delete(key []byte) error                            { delete(s.keys, string(key)); return nil }
+func (s *state) PutRow(key, value []byte, _ txn.Rows) error         { return s.Put(key, value) }
+func (s *state) DeleteRow(key []byte, _ txn.Rows) error             { return s.Delete(key) }
+func (s *state) DeleteRange([]byte, opt.Val[[]byte]) error          { return nil }
+func (s *state) Wrote([]byte) bool                                  { return false }
+func (s *state) Lookup(key []byte) ([]byte, bool, error)            { return s.get(key) }
+func (s *state) Require(txn.Precondition)                           {}
+func (s *state) Truncated(*catalog.Table, tenant.Key)               {}
+func (s *state) HasTruncated(catalog.ObjectID, tenant.Key) bool     { return false }
+func (s *state) Columnar() (txn.Columnar, bool)                     { return nil, false }
+func (s *state) Cursor() (txn.ReadCursor, error)                    { return nil, errors.New("state has no cursor") }
+func (s *state) RemainingReadRecord() int64                         { return account.ReadRecordMax }
 
 func (s *state) ScanReverse(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	var in []string
@@ -158,8 +162,12 @@ func (s *state) object(t *testing.T, ns catalog.ObjectID, name string, d catalog
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.Put(catalog.DescriptorKey(d.Object().ID), value)
-	s.Put(catalog.NameKey(ns, name), target)
+	if err := s.Put(catalog.DescriptorKey(d.Object().ID), value); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(catalog.NameKey(ns, name), target); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // rows writes the rows of the table def.
@@ -561,14 +569,18 @@ func TestSystemServerShowsTheBuildAndTheServer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		paused.Put(keyspace.ControlStateKey(), v)
+		if err := paused.Put(keyspace.ControlStateKey(), v); err != nil {
+			t.Fatal(err)
+		}
 		c := paused.context(t, "")
 		got := read(t, systemviews.Server, c)
 		if want := fmt.Sprintf(" | %s", strings.ToUpper(strconv.FormatBool(ps))); len(got) != 1 || !strings.HasSuffix(got[0], want) {
 			t.Errorf("system.server with the outbox paused %t has the rows %q, want outbox_paused %s", ps, got, want[3:])
 		}
 	}
-	paused.Put(keyspace.ControlStateKey(), []byte{0xff})
+	if err := paused.Put(keyspace.ControlStateKey(), []byte{0xff}); err != nil {
+		t.Fatal(err)
+	}
 	if err := Read(systemviews.Server, paused.context(t, ""), func([]types.Value) error { return nil }); err == nil {
 		t.Error("a read of system.server with a control_state that does not decode has no error")
 	}

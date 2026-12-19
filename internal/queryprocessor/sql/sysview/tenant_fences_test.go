@@ -28,7 +28,9 @@ func TestSystemTenantFencesShowsTheFenceOfEachTenant(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.Put(key, keyspace.EncodeTenantFence(f))
+		if err := s.Put(key, keyspace.EncodeTenantFence(f)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	got := map[string]systemviews.TenantFencesRow[types.Value]{}
 	err := readTenantFences(s.crossContext(t), func(row systemviews.TenantFencesRow[types.Value]) error {

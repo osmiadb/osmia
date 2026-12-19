@@ -60,7 +60,9 @@ func createEvents(tx Txn, ns catalog.ObjectID, name, full string, d catalog.Desc
 	if err := putDefinition(tx, d, full); err != nil {
 		return err
 	}
-	tx.Put(catalog.NameKey(ns, name), target)
+	if err := tx.Put(catalog.NameKey(ns, name), target); err != nil {
+		return err
+	}
 	if err := linkTargets(tx, d.Object().Kind, d.Object().ID, e.Links, full); err != nil {
 		return err
 	}
@@ -108,8 +110,12 @@ func RenameEvents(tx Txn, ns catalog.ObjectID, from, to, full string, def catalo
 	if err != nil {
 		return err
 	}
-	tx.Delete(catalog.NameKey(ns, from))
-	tx.Put(catalog.NameKey(ns, to), target)
+	if err := tx.Delete(catalog.NameKey(ns, from)); err != nil {
+		return err
+	}
+	if err := tx.Put(catalog.NameKey(ns, to), target); err != nil {
+		return err
+	}
 	u, err := eventsUser(def, full)
 	if err != nil {
 		return err
@@ -156,7 +162,9 @@ func DropStream(tx Txn, ns catalog.ObjectID, name, full string, id catalog.Objec
 		if !cascade {
 			return consumersExist(full, st.Consumers[0])
 		}
-		dropAttached(tx, st)
+		if err := dropAttached(tx, st); err != nil {
+			return err
+		}
 	}
 	return dropEvents(tx, ns, name, full, st)
 }
@@ -181,7 +189,8 @@ func dropEvents(tx Txn, ns catalog.ObjectID, name, full string, d catalog.Descri
 	if err := removeTypeUsers(tx, []columnsUser{u}); err != nil {
 		return err
 	}
-	tx.Delete(catalog.NameKey(ns, name))
-	tx.Delete(catalog.DescriptorKey(id))
-	return nil
+	if err := tx.Delete(catalog.NameKey(ns, name)); err != nil {
+		return err
+	}
+	return tx.Delete(catalog.DescriptorKey(id))
 }

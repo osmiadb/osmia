@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
@@ -24,8 +25,9 @@ type rangesTxn struct {
 	deleted []keyspace.Span
 }
 
-func (r *rangesTxn) DeleteRange(lower, upper []byte) error {
-	r.deleted = append(r.deleted, keyspace.Span{Start: lower, End: upper})
+func (r *rangesTxn) DeleteRange(lower []byte, upper opt.Val[[]byte]) error {
+	end, _ := upper.Get()
+	r.deleted = append(r.deleted, keyspace.Span{Start: lower, End: end})
 	return nil
 }
 
@@ -119,12 +121,23 @@ func TestAlterTableChecksTheLimitsOfEachDefinitionThatItWrites(t *testing.T) {
 	peer := oneColumnTable(t, 10)
 	full := func() *rangesTxn {
 		m := &memTxn{keys: map[string][]byte{}}
-		m.Put(catalog.DescriptorKey(catalog.PublicID), nil)
-		m.Put(catalog.DescriptorKey(old.ID), encodedDefinition(t, old))
-		m.Put(catalog.DescriptorKey(peer.ID), encodedDefinition(t, peer))
+		for _, kv := range []struct {
+			k []byte
+			v []byte
+		}{
+			{catalog.DescriptorKey(catalog.PublicID), nil},
+			{catalog.DescriptorKey(old.ID), encodedDefinition(t, old)},
+			{catalog.DescriptorKey(peer.ID), encodedDefinition(t, peer)},
+		} {
+			if err := m.Put(kv.k, kv.v); err != nil {
+				t.Fatal(err)
+			}
+		}
 		filler := oneColumnTable(t, 5)
 		used := len(m.keys[string(catalog.DescriptorKey(old.ID))]) + len(m.keys[string(catalog.DescriptorKey(peer.ID))])
-		m.Put(catalog.DescriptorKey(filler.ID), paddedDescriptor(t, filler, catalog.MaxBytes-used))
+		if err := m.Put(catalog.DescriptorKey(filler.ID), paddedDescriptor(t, filler, catalog.MaxBytes-used)); err != nil {
+			t.Fatal(err)
+		}
 		return &rangesTxn{memTxn: m}
 	}
 	grown := old.Clone()
@@ -175,7 +188,9 @@ func TestCreateAndAlterTableRefuseATypeThatNoColumnCanHave(t *testing.T) {
 			t.Fatal(err)
 		}
 		m := &memTxn{keys: map[string][]byte{}}
-		m.Put(catalog.DescriptorKey(catalog.PublicID), nil)
+		if err := m.Put(catalog.DescriptorKey(catalog.PublicID), nil); err != nil {
+			t.Fatal(err)
+		}
 		err := CreateTable(m, catalog.PublicID, "t", "public.t", tbl)
 		wantReason(t, "CreateTable with a column of the type "+typ.String(), err, reasons.InvalidRequest)
 		if len(m.keys) != 1 {
@@ -184,7 +199,9 @@ func TestCreateAndAlterTableRefuseATypeThatNoColumnCanHave(t *testing.T) {
 
 		old := oneColumnTable(t, 9)
 		r := &rangesTxn{memTxn: &memTxn{keys: map[string][]byte{}}}
-		r.Put(catalog.DescriptorKey(old.ID), encodedDefinition(t, old))
+		if err := r.Put(catalog.DescriptorKey(old.ID), encodedDefinition(t, old)); err != nil {
+			t.Fatal(err)
+		}
 		err = AlterTable(r, old, tbl, "public.t", nil, nil)
 		wantReason(t, "AlterTable to a column of the type "+typ.String(), err, reasons.InvalidRequest)
 		if v, _, _ := r.get(catalog.DescriptorKey(old.ID)); !bytes.Equal(v, encodedDefinition(t, old)) {
@@ -234,7 +251,9 @@ func TestRenameTableMovesTheNameKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tx.Put(catalog.NameKey(catalog.PublicID, "items"), target)
+	if err := tx.Put(catalog.NameKey(catalog.PublicID, "items"), target); err != nil {
+		t.Fatal(err)
+	}
 	if err := RenameTable(tx, catalog.PublicID, "items", "goods", 9); err != nil {
 		t.Fatal(err)
 	}

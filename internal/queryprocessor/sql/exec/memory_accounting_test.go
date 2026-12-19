@@ -47,7 +47,9 @@ func memTable(t *testing.T, cols []catalog.Column, rows [][]types.Value) (*catal
 		if err != nil {
 			t.Fatal(err)
 		}
-		tx.Put(k, v)
+		if err := tx.Put(k, v); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return tbl, tx
 }
@@ -477,7 +479,7 @@ func TestWorkingMemoryHeapAmplificationByOperator(t *testing.T) {
 
 			switch {
 			case tc.collected:
-				res, err := Execute(tc.tx, acct, p, nil, &pageTestLeader{})
+				res, err := Execute(tc.tx, acct, p, nil, &pageTestLeader{}, new(LastInserts))
 				if err != nil {
 					t.Fatalf("Execute failed: %v", err)
 				}

@@ -83,10 +83,10 @@ type RowChange struct {
 // DeleteRow keep the From of their Rows as the origin of the row: the key at
 // the snapshot of the row that the write comes from.
 type RowWriter interface {
-	Put(key, value []byte)
-	Delete(key []byte)
-	PutRow(key, value []byte, rows Rows)
-	DeleteRow(key []byte, rows Rows)
+	Put(key, value []byte) error
+	Delete(key []byte) error
+	PutRow(key, value []byte, rows Rows) error
+	DeleteRow(key []byte, rows Rows) error
 	SetBitmapBit(chunkKey []byte, offset uint16) error
 	ClearBitmapBit(chunkKey []byte, offset uint16) error
 }
@@ -266,6 +266,62 @@ func (t *Tx) UseEventColumns(id catalog.ObjectID, events *catalog.EventSchema, s
 	t.useColumns(id, events.Columns, schema+"."+object, use)
 }
 
+// schemaUseTracker tracks catalog definitions, truncations, column parts,
+// written columns, links, catalog writes, and deferred DDL checks of a
+// transaction.
+type schemaUseTracker struct {
+	// used holds the IDs of the tables whose definitions the statements used,
+	// and definitions the read of each of those definitions, in the order of
+	// their first uses. The account does not count them.
+	used        map[catalog.ObjectID]struct{}
+	definitions []Read
+	// truncated holds the tables whose rows a statement truncated, and of
+	// which the transaction wrote no row after that, with the tenants of the
+	// rows that it truncated. truncatedDefs holds each table whose rows a
+	// statement truncated, with the definition whose links the statement
+	// checked, and the first such statement.
+	truncated     map[catalog.ObjectID]truncation
+	truncatedDefs []truncatedDef
+	// wroteCatalog is true when the transaction wrote or deleted a key of a
+	// kind of the catalog. Its statements then read the catalog from its
+	// writes.
+	wroteCatalog bool
+	// columnUses holds the parts of the columns that the statements used,
+	// each with the first statement that used it and the definition of the
+	// column that it used, in the order of their first uses, and usedParts
+	// the same as a set. written holds the columns that the statements wrote
+	// of each table by their names.
+	columnUses []columnUse
+	usedParts  map[usedPart]struct{}
+	written    map[catalog.ObjectID]*columnsWritten
+	// linkUses holds the table-level LINKs that the statements traversed or
+	// checked, in the order of their first uses, and usedLinks the same as a
+	// set.
+	linkUses  []linkUse
+	usedLinks map[usedLink]struct{}
+	// ddlChecks holds end-of-DDL-transaction checks registered by DDL
+	// statements, run before commit against the transaction's catalog.
+	ddlChecks []ddlCheck
+}
+
+// wrote records that a mutation m was added, so that statements read the
+// catalog from the writes of the transaction when m changes the catalog.
+func (s *schemaUseTracker) wrote(m logentry.Mutation) {
+	if !s.wroteCatalog && logentry.ChangesCatalog(m) {
+		s.wroteCatalog = true
+	}
+}
+
+// clearTruncated forgets the truncation record of any table whose row span
+// holds key.
+func (s *schemaUseTracker) clearTruncated(key []byte) {
+	for id := range s.truncated {
+		if span := tablekey.TableRowGroupSpan(id); bytes.Compare(key, span.Start) >= 0 && bytes.Compare(key, span.End) < 0 {
+			delete(s.truncated, id)
+		}
+	}
+}
+
 // useColumns records the use of the columns cols of the object id, whose
 // name with its namespace is name, as UseColumns says.
 func (t *Tx) useColumns(id catalog.ObjectID, cols []catalog.Column, name string, use ColumnUse) {
@@ -275,13 +331,13 @@ func (t *Tx) useColumns(id catalog.ObjectID, cols []catalog.Column, name string,
 	if len(use.Written) == 0 {
 		return
 	}
-	if t.written == nil {
-		t.written = map[catalog.ObjectID]*columnsWritten{}
+	if t.schema.written == nil {
+		t.schema.written = map[catalog.ObjectID]*columnsWritten{}
 	}
-	w, ok := t.written[id]
+	w, ok := t.schema.written[id]
 	if !ok {
 		w = &columnsWritten{object: name}
-		t.written[id] = w
+		t.schema.written[id] = w
 	}
 	for _, c := range use.Written {
 		pos, found := columnIndex(cols, c)
@@ -300,18 +356,18 @@ func (t *Tx) useColumns(id catalog.ObjectID, cols []catalog.Column, name string,
 func (t *Tx) useParts(id catalog.ObjectID, cols []catalog.Column, p part, ids []catalog.ColumnID) {
 	for _, c := range ids {
 		k := usedPart{table: id, column: c, part: p}
-		if _, ok := t.usedParts[k]; ok {
+		if _, ok := t.schema.usedParts[k]; ok {
 			continue
 		}
 		pos, found := columnIndex(cols, c)
 		if !found {
 			continue
 		}
-		if t.usedParts == nil {
-			t.usedParts = map[usedPart]struct{}{}
+		if t.schema.usedParts == nil {
+			t.schema.usedParts = map[usedPart]struct{}{}
 		}
-		t.usedParts[k] = struct{}{}
-		t.columnUses = append(t.columnUses, columnUse{step: t.step, table: id, column: cols[pos], part: p})
+		t.schema.usedParts[k] = struct{}{}
+		t.schema.columnUses = append(t.schema.columnUses, columnUse{step: t.step, table: id, column: cols[pos], part: p})
 	}
 }
 
@@ -384,10 +440,10 @@ func (c withColumns) Check(state State) error {
 // for the table.
 func (t *Tx) definitionRead(id catalog.ObjectID, step int) Conflicted {
 	key := catalog.DescriptorKey(id)
-	for _, r := range t.definitions {
+	for _, r := range t.schema.definitions {
 		if bytes.Equal(r.Lower, key) {
 			c := Conflicted{Step: step, InStep: step >= 0}
-			c.Name, c.Named = t.reads.named(r)
+			c.Name, c.Named = t.occ.reads.named(r)
 			return c
 		}
 	}
@@ -403,7 +459,7 @@ func (t *Tx) definitionRead(id catalog.ObjectID, step int) Conflicted {
 // its definition.
 func (t *Tx) changedUse(c catalog.Reader) (Conflicted, bool, error) {
 	kept := defectOn(defectUsedPartKept)
-	for _, u := range t.columnUses {
+	for _, u := range t.schema.columnUses {
 		d, found, err := c.Descriptor(u.table)
 		if err != nil {
 			return Conflicted{}, false, err
@@ -455,7 +511,7 @@ func (lu linkUse) readName() catalog.ReadName {
 // or a Queue used by a statement of t that no longer exists in catalog c, and
 // false when every used link still exists.
 func (t *Tx) changedLinks(c catalog.Reader) (Conflicted, bool, error) {
-	for _, lu := range t.linkUses {
+	for _, lu := range t.schema.linkUses {
 		d, found, err := c.Descriptor(lu.table)
 		if err != nil {
 			return Conflicted{}, false, err
@@ -476,7 +532,7 @@ func (t *Tx) changedLinks(c catalog.Reader) (Conflicted, bool, error) {
 // table id, or -1 when none did.
 func (t *Tx) firstUse(id catalog.ObjectID) int {
 	key := catalog.DescriptorKey(id)
-	for _, r := range t.definitions {
+	for _, r := range t.schema.definitions {
 		if bytes.Equal(r.Lower, key) {
 			return r.Step
 		}
@@ -497,7 +553,7 @@ type truncatedDef struct {
 // as b tells. A table that c does not have is the drop of the table, which
 // conflicts on its definition.
 func (t *Tx) checkTruncations(c catalog.Reader, b Builder) error {
-	for _, d := range t.truncatedDefs {
+	for _, d := range t.schema.truncatedDefs {
 		desc, found, err := c.Descriptor(d.def.ID)
 		if err != nil {
 			return err
@@ -571,15 +627,12 @@ func (t *Tx) buildRows(c catalog.Reader, before func([]byte) ([]byte, bool, erro
 			continue
 		}
 		t.writes.forgetTable(id, g.changes)
-		w := &rebuilt{b: &t.writes}
+		w := &rebuilt{b: &t.writes.buffer}
 		if err := b.Rows(g.rows, def, g.changes, before, w); err != nil {
 			if errors.Is(err, ErrNewRule) {
 				return DefinitionChanged{Read: t.definitionRead(id, t.firstUse(id))}
 			}
 			return err
-		}
-		if w.err != nil {
-			return w.err
 		}
 		testport.Scene(sceneRowsBuiltAgain)
 	}
@@ -633,27 +686,20 @@ func (b *buffer) forgetTable(id catalog.ObjectID, changes []RowChange) {
 }
 
 // rebuilt is the RowWriter of the writes that a Builder builds again into the
-// buffer b. It keeps the first failure of a write.
+// buffer b.
 type rebuilt struct {
-	b   *buffer
-	err error
+	b *buffer
 }
 
-func (r *rebuilt) keep(err error) {
-	if r.err == nil {
-		r.err = err
-	}
+func (r *rebuilt) Put(key, value []byte) error { return r.b.put(key, value) }
+func (r *rebuilt) Delete(key []byte) error     { return r.b.del(key) }
+
+func (r *rebuilt) PutRow(key, value []byte, rows Rows) error {
+	return r.b.set(key, write{value: value, rows: rows, origin: rows.From()})
 }
 
-func (r *rebuilt) Put(key, value []byte) { r.keep(r.b.put(key, value)) }
-func (r *rebuilt) Delete(key []byte)     { r.keep(r.b.del(key)) }
-
-func (r *rebuilt) PutRow(key, value []byte, rows Rows) {
-	r.keep(r.b.set(key, write{value: value, rows: rows, origin: rows.From()}))
-}
-
-func (r *rebuilt) DeleteRow(key []byte, rows Rows) {
-	r.keep(r.b.set(key, write{deleted: true, rows: rows, origin: rows.From()}))
+func (r *rebuilt) DeleteRow(key []byte, rows Rows) error {
+	return r.b.set(key, write{deleted: true, rows: rows, origin: rows.From()})
 }
 
 func (r *rebuilt) SetBitmapBit(chunkKey []byte, offset uint16) error {

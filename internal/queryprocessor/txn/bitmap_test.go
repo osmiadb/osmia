@@ -138,10 +138,14 @@ func TestBitmapOverlayReadYourOwnWritesModel(t *testing.T) {
 			k := plainKey(rng.IntN(numPlain))
 			if rng.IntN(2) == 0 {
 				v := fmt.Appendf(nil, "v-%d", step)
-				tx.Put(k, v)
+				if err := tx.Put(k, v); err != nil {
+					t.Fatal(err)
+				}
 				plainModel[string(k)] = v
 			} else {
-				tx.Delete(k)
+				if err := tx.Delete(k); err != nil {
+					t.Fatal(err)
+				}
 				delete(plainModel, string(k))
 			}
 		case op == 8: // Get check on a chunk key
@@ -316,7 +320,9 @@ func TestBitmapWritesMaxEnforcement(t *testing.T) {
 		tx := New(newSnapshot(1), &counter{}, request(t))
 		padKey := []byte("pad")
 		padVal := make([]byte, account.WritesMax-len(padKey)-chunkCharge+over)
-		tx.Put(padKey, padVal)
+		if err := tx.Put(padKey, padVal); err != nil {
+			t.Fatal(err)
+		}
 		recount(t, "after pad", tx)
 
 		err := tx.SetBitmapBit(k, 10)

@@ -16,10 +16,19 @@ import (
 // so it runs, and then the new objects fit.
 func TestEveryDefinitionCountsInTheSizeOfTheCatalog(t *testing.T) {
 	m := &memTxn{keys: map[string][]byte{}}
-	m.Put(catalog.DescriptorKey(catalog.PublicID), nil)
 	filler := oneColumnTable(t, 5)
-	m.Put(catalog.DescriptorKey(filler.ID), paddedDescriptor(t, filler, catalog.MaxBytes))
-	m.Put(catalog.NameKey(catalog.PublicID, "filler"), nil)
+	for _, kv := range []struct {
+		k []byte
+		v []byte
+	}{
+		{catalog.DescriptorKey(catalog.PublicID), nil},
+		{catalog.DescriptorKey(filler.ID), paddedDescriptor(t, filler, catalog.MaxBytes)},
+		{catalog.NameKey(catalog.PublicID, "filler"), nil},
+	} {
+		if err := m.Put(kv.k, kv.v); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	tbl := catalog.NewTable(7)
 	id, err := tbl.AddColumn("id", types.Of(types.Int64))

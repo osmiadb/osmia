@@ -22,7 +22,7 @@ func BenchmarkACheckOfTheAccount(b *testing.B) {
 	l := newEnv(b, true).start(b, clock.Real{})
 	tx := begin(b, l)
 	for b.Loop() {
-		if err := tx.Failed(); err != nil {
+		if err := tx.CheckLive(); err != nil {
 			b.Fatal(err)
 		}
 	}

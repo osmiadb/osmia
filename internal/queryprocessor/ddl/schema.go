@@ -19,8 +19,7 @@ func CreateNamespace(tx Txn, name string, n *catalog.Namespace) error {
 	if err := putDefinition(tx, n, name); err != nil {
 		return err
 	}
-	tx.Put(catalog.NameKey(catalog.NoNamespace, name), target)
-	return nil
+	return tx.Put(catalog.NameKey(catalog.NoNamespace, name), target)
 }
 
 // DropNamespace removes the namespace id with the name name. It reads every
@@ -135,9 +134,10 @@ func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name st
 			return err
 		}
 	}
-	tx.Delete(catalog.NameKey(catalog.NoNamespace, name))
-	tx.Delete(catalog.DescriptorKey(id))
-	return nil
+	if err := tx.Delete(catalog.NameKey(catalog.NoNamespace, name)); err != nil {
+		return err
+	}
+	return tx.Delete(catalog.DescriptorKey(id))
 }
 
 // dependentsExist returns the DEPENDENTS_EXIST error of DROP SCHEMA of the

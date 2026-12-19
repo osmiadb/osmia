@@ -82,14 +82,18 @@ func fencedColWorld(t *testing.T) (*pageTestTxn, *colTestTxn) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		kv.Put(key, value)
+		if err := kv.Put(key, value); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for i, id := range []string{"b", "e"} {
 		key, err := keyspace.TenantFenceKey(keyspace.ForTenant(typestest.TenantTypeID, id))
 		if err != nil {
 			t.Fatal(err)
 		}
-		kv.Put(key, keyspace.EncodeTenantFence(keyspace.TenantFence{FenceID: [16]byte{15: byte(i + 1)}}))
+		if err := kv.Put(key, keyspace.EncodeTenantFence(keyspace.TenantFence{FenceID: [16]byte{15: byte(i + 1)}})); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return kv, &colTestTxn{pageTestTxn: kv, proj: proj}
 }

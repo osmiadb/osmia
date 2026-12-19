@@ -17,13 +17,13 @@ import (
 )
 
 // ExecutePage runs the plan p with optional pagination parameters page.
-// When page.Size == 0, behavior matches Execute.
-func ExecutePage(tx Txn, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader, page PageRequest) (Result, error) {
+// When page.Size == 0, behavior matches Execute. inserts must not be nil.
+func ExecutePage(tx Txn, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader, page PageRequest, inserts *LastInserts) (Result, error) {
 	if page.Size == 0 {
-		return Execute(tx, acct, p, params, lead)
+		return Execute(tx, acct, p, params, lead, inserts)
 	}
-	r, env := newRun(tx, tx, tx, acct, p, params, lead)
-	w := &writeRun{run: r, tx: tx}
+	r, env := newRun(tx, tx, inserts, acct, p, params, lead)
+	w := &writeRun{run: r, tx: tx, inserts: inserts}
 	res, err := w.executePage(p, env, page)
 	if cerr := r.closeCursors(); cerr != nil {
 		return Result{}, errors.Join(err, cerr)

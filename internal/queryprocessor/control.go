@@ -145,7 +145,9 @@ func (p *Processor) setOutboxPausedOnce(ctx context.Context, pause bool, seen lo
 	if err != nil {
 		return ControlResult{}, 0, abort(tx, err)
 	}
-	tx.Put(keyspace.ControlStateKey(), value)
+	if err := tx.Put(keyspace.ControlStateKey(), value); err != nil {
+		return ControlResult{}, 0, abort(tx, err)
+	}
 	ver, _, err := p.commitCatalog(ctx, tx, p.adj.Commit)
 	if err != nil {
 		return ControlResult{}, 0, err
@@ -403,13 +405,11 @@ func putPaused(tx *txn.Tx, next func(at int64) catalog.Descriptor, full string, 
 		return err
 	}
 	if !stamped {
-		tx.Put(key, value)
-		return nil
+		return tx.Put(key, value)
 	}
-	tx.PutOnCommit(key, value, func(commitTime time.Time) ([]byte, error) {
+	return tx.PutOnCommit(key, value, func(commitTime time.Time) ([]byte, error) {
 		return catalog.EncodeDescriptor(next(commitTime.UnixMicro()))
 	})
-	return nil
 }
 
 // controlTarget returns the definition of the object of t, a Consumer, a

@@ -53,7 +53,9 @@ func TestBuildAgainChecksTheNumberOfTheTenantTypes(t *testing.T) {
 	if n, err := tx.TenantTypes(); err != nil || n != catalog.TenantTypesMax-1 {
 		t.Fatalf("TenantTypes of the snapshot = %d, %v, want %d", n, err, catalog.TenantTypesMax-1)
 	}
-	tx.Put(catalog.DescriptorKey(2), tenantTypeDefinition(t, 2))
+	if err := tx.Put(catalog.DescriptorKey(2), tenantTypeDefinition(t, 2)); err != nil {
+		t.Fatal(err)
+	}
 	if n, err := tx.TenantTypes(); err != nil || n != catalog.TenantTypesMax {
 		t.Fatalf("TenantTypes after a new tenant type = %d, %v, want %d", n, err, catalog.TenantTypesMax)
 	}
@@ -72,8 +74,12 @@ func TestBuildAgainChecksTheNumberOfTheTenantTypes(t *testing.T) {
 	wantReason(t, "BuildAgain of a tenant type over the limit", err, reasons.InvalidValue)
 
 	drop := New(over, &counter{}, request(t))
-	drop.Delete(catalog.DescriptorKey(100))
-	drop.Put(catalog.DescriptorKey(2), definitionOf(10))
+	if err := drop.Delete(catalog.DescriptorKey(100)); err != nil {
+		t.Fatal(err)
+	}
+	if err := drop.Put(catalog.DescriptorKey(2), definitionOf(10)); err != nil {
+		t.Fatal(err)
+	}
 	req, _, err = drop.Request()
 	if err != nil {
 		t.Fatal(err)
@@ -92,10 +98,18 @@ func TestTheCatalogOfATransactionHasTheSizeOfItsDefinitions(t *testing.T) {
 	if n, err := tx.CatalogBytes(); err != nil || n != 150 {
 		t.Fatalf("CatalogBytes of the snapshot = %d, %v, want 150", n, err)
 	}
-	tx.Put(catalog.DescriptorKey(3), definitionOf(30))
-	tx.Put(catalog.DescriptorKey(1), definitionOf(10))
-	tx.Delete(catalog.DescriptorKey(2))
-	tx.Put([]byte("\x7frow"), make([]byte, 1000))
+	if err := tx.Put(catalog.DescriptorKey(3), definitionOf(30)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Put(catalog.DescriptorKey(1), definitionOf(10)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Delete(catalog.DescriptorKey(2)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Put([]byte("\x7frow"), make([]byte, 1000)); err != nil {
+		t.Fatal(err)
+	}
 	if n, err := tx.CatalogBytes(); err != nil || n != 40 {
 		t.Errorf("CatalogBytes after the writes = %d, %v, want 40", n, err)
 	}
@@ -109,7 +123,9 @@ func TestTheCatalogOfATransactionHasTheSizeOfItsDefinitions(t *testing.T) {
 func TestBuildAgainChecksTheSizeOfTheCatalog(t *testing.T) {
 	const half = catalog.MaxBytes / 2
 	grow := New(withDefinition(newSnapshot(3), 1, half), &counter{}, request(t))
-	grow.Put(catalog.DescriptorKey(2), definitionOf(1000))
+	if err := grow.Put(catalog.DescriptorKey(2), definitionOf(1000)); err != nil {
+		t.Fatal(err)
+	}
 	req, _, err := grow.Request()
 	if err != nil {
 		t.Fatal(err)
@@ -121,8 +137,12 @@ func TestBuildAgainChecksTheSizeOfTheCatalog(t *testing.T) {
 	wantReason(t, "BuildAgain of a new definition on a catalog at the limit", err, reasons.SizeLimitExceeded)
 
 	shrink := New(withDefinition(newSnapshot(3), 1, half), &counter{}, request(t))
-	shrink.Delete(catalog.DescriptorKey(1))
-	shrink.Put(catalog.DescriptorKey(2), definitionOf(1000))
+	if err := shrink.Delete(catalog.DescriptorKey(1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := shrink.Put(catalog.DescriptorKey(2), definitionOf(1000)); err != nil {
+		t.Fatal(err)
+	}
 	req, _, err = shrink.Request()
 	if err != nil {
 		t.Fatal(err)

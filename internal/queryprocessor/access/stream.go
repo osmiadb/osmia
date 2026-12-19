@@ -61,14 +61,14 @@ func EventTenant(s catalog.StreamRef) (hasTenant bool, typeID uint64, tenantID s
 // gave the transaction an operation on the events of s. A transaction that
 // emitted events to an object, which another transaction dropped after its
 // snapshot, fails with OBJECT_NOT_FOUND.
-func WroteStream(tx Txn, s catalog.StreamRef) {
+func WroteStream(tx TableWriter, s catalog.StreamRef) {
 	tx.Require(eventsExist{id: s.ID, kind: s.Kind, name: s.Name})
 }
 
 // WroteQueue adds to the transaction the condition that the Queue id, whose
 // name with its namespace is name, still exists at the commit, as
 // WroteStream does for a Stream.
-func WroteQueue(tx Txn, id catalog.ObjectID, name string) {
+func WroteQueue(tx TableWriter, id catalog.ObjectID, name string) {
 	tx.Require(eventsExist{id: id, kind: catalog.KindQueue, name: name})
 }
 
@@ -78,7 +78,7 @@ func WroteQueue(tx Txn, id catalog.ObjectID, name string) {
 // for the DLQ of o. The condition is on the events of the Stream or the
 // Queue of o, so it also requires the columns of the events that the
 // transaction wrote by their names.
-func WroteDeadLetters(tx Txn, o txn.DeadLetterOwner) {
+func WroteDeadLetters(tx TableWriter, o txn.DeadLetterOwner) {
 	tx.Require(dlqOwnerExists{o: o})
 }
 

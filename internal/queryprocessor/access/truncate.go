@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -20,7 +21,7 @@ import (
 // the rows of that tenant, and otherwise every row of t, of every tenant.
 // The counters of the AUTO_INCREMENT columns and of the row IDs stay, so no
 // number and no row ID is given twice.
-func TruncateTable(tx Txn, t Table) error {
+func TruncateTable(tx TableWriter, t Table) error {
 	if _, ok := t.Tenant.Get(); ok && t.Def.HasTenant() {
 		return TruncateTenant(tx, t, t.Tenant)
 	}
@@ -39,7 +40,7 @@ func TruncateTable(tx Txn, t Table) error {
 // ENFORCED link of another table points to the table, unless the transaction
 // truncated the rows of that table that the link can hold before, and wrote
 // no row of it since. t.Links holds those links.
-func TruncateTenant(tx Txn, t Table, id tenant.Key) error {
+func TruncateTenant(tx TableWriter, t Table, id tenant.Key) error {
 	if err := checkTruncate(tx, t, id); err != nil {
 		return err
 	}
@@ -126,9 +127,9 @@ func (p purge) Build(tables []*catalog.Table) ([]keyspace.Span, error) {
 }
 
 // deleteSpans removes the keys of each span of spans.
-func deleteSpans(tx Txn, spans []keyspace.Span) error {
+func deleteSpans(tx TableWriter, spans []keyspace.Span) error {
 	for _, span := range spans {
-		if err := tx.DeleteRange(span.Start, span.End); err != nil {
+		if err := tx.DeleteRange(span.Start, opt.Some(span.End)); err != nil {
 			return err
 		}
 	}
@@ -142,7 +143,7 @@ func deleteSpans(tx Txn, spans []keyspace.Span) error {
 // of it since. Then it records the truncation in the transaction. The answer
 // depends only on the schema, and on what the transaction truncated before,
 // not on the rows. A default LINK does not stop TRUNCATE TABLE.
-func checkTruncate(tx Txn, t Table, ten tenant.Key) error {
+func checkTruncate(tx TableWriter, t Table, ten tenant.Key) error {
 	if t.Links != nil {
 		for _, in := range t.Links.TableIncoming {
 			if in.Def.ID != t.Def.ID && !tx.HasTruncated(in.Def.ID, ten) {

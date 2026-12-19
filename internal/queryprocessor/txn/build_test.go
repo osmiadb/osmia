@@ -59,11 +59,17 @@ func (b shapes) Rows(_ Rows, def *catalog.Table, changes []RowChange, _ func([]b
 		key := shapeKey(ch.Key, n)
 		switch {
 		case ch.Deleted:
-			w.DeleteRow(key, shapeRows{def: def})
+			if err := w.DeleteRow(key, shapeRows{def: def}); err != nil {
+				return err
+			}
 		case b.grow:
-			w.PutRow(ch.Key, append(slices.Clone(ch.Value), 0), shapeRows{def: def})
+			if err := w.PutRow(ch.Key, append(slices.Clone(ch.Value), 0), shapeRows{def: def}); err != nil {
+				return err
+			}
 		default:
-			w.PutRow(key, fmt.Appendf(nil, "columns=%d", n), shapeRows{def: def})
+			if err := w.PutRow(key, fmt.Appendf(nil, "columns=%d", n), shapeRows{def: def}); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -144,16 +150,24 @@ func TestBuildAgainBuildsTheWritesOfTheRowsWithTheNewCatalog(t *testing.T) {
 			}
 			if c.created {
 				created := definition(t, 8, 3)
-				tx.Put([]byte(created[0]), []byte(created[1]))
+				if err := tx.Put([]byte(created[0]), []byte(created[1])); err != nil {
+					t.Fatal(err)
+				}
 				if _, err := tx.NewObjectID(); err != nil {
 					t.Fatal(err)
 				}
 			}
 			before := map[bool]int{false: 1, true: 3}[c.created]
 			rows := shapeRows{def: tableOf(t, c.table, before)}
-			tx.PutRow(fmt.Appendf(nil, "\x7fr1#%d", before), fmt.Appendf(nil, "columns=%d", before), rows)
-			tx.DeleteRow(fmt.Appendf(nil, "\x7fr2#%d", before), rows)
-			tx.Put([]byte("\x7fplain"), []byte("v"))
+			if err := tx.PutRow(fmt.Appendf(nil, "\x7fr1#%d", before), fmt.Appendf(nil, "columns=%d", before), rows); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.DeleteRow(fmt.Appendf(nil, "\x7fr2#%d", before), rows); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Put([]byte("\x7fplain"), []byte("v")); err != nil {
+				t.Fatal(err)
+			}
 			deleteRange(t, tx, []byte("\x7fq"), []byte("\x7fr"))
 			req, failure, err := tx.Request()
 			if err != nil || failure != nil {
@@ -198,7 +212,9 @@ func TestBuildAgainBuildsTheWritesOfTheRowsWithTheNewCatalog(t *testing.T) {
 // again are over the limit of the writes.
 func TestBuildAgainFailsWhenARowDoesNotBuild(t *testing.T) {
 	tx := New(newSnapshot(3, definition(t, 7, 1)...), &counter{}, request(t))
-	tx.PutRow([]byte("\x7fr1#1"), []byte("columns=1"), shapeRows{def: tableOf(t, 7, 1)})
+	if err := tx.PutRow([]byte("\x7fr1#1"), []byte("columns=1"), shapeRows{def: tableOf(t, 7, 1)}); err != nil {
+		t.Fatal(err)
+	}
 	req, _, err := tx.Request()
 	if err != nil {
 		t.Fatal(err)
@@ -208,7 +224,9 @@ func TestBuildAgainFailsWhenARowDoesNotBuild(t *testing.T) {
 	}
 
 	big := New(newSnapshot(3, definition(t, 7, 1)...), &counter{}, request(t))
-	big.PutRow([]byte("\x7fr1"), make([]byte, account.WritesMax-len("\x7fr1")), shapeRows{def: tableOf(t, 7, 1)})
+	if err := big.PutRow([]byte("\x7fr1"), make([]byte, account.WritesMax-len("\x7fr1")), shapeRows{def: tableOf(t, 7, 1)}); err != nil {
+		t.Fatal(err)
+	}
 	req, _, err = big.Request()
 	if err != nil {
 		t.Fatal(err)
@@ -287,14 +305,20 @@ func TestBuildAgainBuildsTheRangesThatDependOnTheCatalog(t *testing.T) {
 			tables := []catalog.ObjectID{7}
 			if c.created {
 				created := definition(t, 8, 1)
-				tx.Put([]byte(created[0]), []byte(created[1]))
+				if err := tx.Put([]byte(created[0]), []byte(created[1])); err != nil {
+					t.Fatal(err)
+				}
 				tables = append(tables, 8)
 			}
-			tx.Put([]byte("\x7ft7/before"), []byte("v"))
+			if err := tx.Put([]byte("\x7ft7/before"), []byte("v")); err != nil {
+				t.Fatal(err)
+			}
 			if err := tx.DeleteRanges(tableRanges{}); err != nil {
 				t.Fatal(err)
 			}
-			tx.Put([]byte("\x7ft7/after"), []byte("v"))
+			if err := tx.Put([]byte("\x7ft7/after"), []byte("v")); err != nil {
+				t.Fatal(err)
+			}
 			for key, want := range map[string]bool{"\x7ft7/before": false, "\x7ft7/after": true} {
 				if _, found, err := tx.Lookup([]byte(key)); err != nil || found != want {
 					t.Errorf("Lookup(%q) after DeleteRanges: found %v, error %v; want found %v", key, found, err, want)

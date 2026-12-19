@@ -104,7 +104,7 @@ func stored(r *Row, id uint64) []byte { return prependRowID(r.value, id) }
 
 // storedRow returns the row of tbl with the values values as tx stores it,
 // with its row ID, as a scan gives it.
-func storedRow(t *testing.T, tx Txn, tbl Table, values []types.Value) *Row {
+func storedRow(t *testing.T, tx TableWriter, tbl Table, values []types.Value) *Row {
 	t.Helper()
 	r := encoded(t, tbl, values)
 	v, found, err := tx.Lookup(r.key)
@@ -267,18 +267,18 @@ type writeRecorder struct {
 	wrote []string
 }
 
-func (w *writeRecorder) Put(key, value []byte) {
+func (w *writeRecorder) Put(key, value []byte) error {
 	w.wrote = append(w.wrote, string(key))
-	w.memTxn.Put(key, value)
+	return w.memTxn.Put(key, value)
 }
 
-func (w *writeRecorder) Delete(key []byte) {
+func (w *writeRecorder) Delete(key []byte) error {
 	w.wrote = append(w.wrote, string(key))
-	w.memTxn.Delete(key)
+	return w.memTxn.Delete(key)
 }
 
-func (w *writeRecorder) PutRow(key, value []byte, _ txn.Rows) { w.Put(key, value) }
-func (w *writeRecorder) DeleteRow(key []byte, _ txn.Rows)     { w.Delete(key) }
+func (w *writeRecorder) PutRow(key, value []byte, _ txn.Rows) error { return w.Put(key, value) }
+func (w *writeRecorder) DeleteRow(key []byte, _ txn.Rows) error     { return w.Delete(key) }
 
 // A change of a row writes the unique entries that it changes and no other: a
 // unique constraint whose columns keep their values gets no write, so the
@@ -364,7 +364,7 @@ func TestTheCheckOfASetGetsTheEntriesAfterEveryChange(t *testing.T) {
 	both := map[int64][]types.Value{1: rowsOf(1), 2: rowsOf(2)}
 	all := len(derivedKeys(t, tbl, both))
 	var checked []string
-	sets[unique].verify = func(tx Txn, _ *account.Statement, _ Table, e writtenEntry) error {
+	sets[unique].verify = func(tx TableWriter, _ *account.Statement, _ Table, e writtenEntry) error {
 		checked = append(checked, string(e.key))
 		if got := len(entryKeysIn(m, tbl)); got != all {
 			t.Errorf("the check of %x ran when the table had %d entries, want the %d entries of both rows", e.key, got, all)
@@ -392,7 +392,7 @@ func TestTheCheckOfASetGetsTheEntriesAfterEveryChange(t *testing.T) {
 	}
 
 	refused := errors.New("refused")
-	sets[unique].verify = func(Txn, *account.Statement, Table, writtenEntry) error { return refused }
+	sets[unique].verify = func(TableWriter, *account.Statement, Table, writtenEntry) error { return refused }
 	err = apply(m, statement(t), &tbl, "VALUES", sets, []Change{{New: encoded(t, tbl, rowsOf(3))}})
 	if !errors.Is(err, refused) {
 		t.Errorf("apply with a check that fails = %v, want the failure of the check", err)

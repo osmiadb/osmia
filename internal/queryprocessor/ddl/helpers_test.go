@@ -9,6 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -59,22 +60,25 @@ func (m *memTxn) scan(lower, upper []byte, fn func(key, value []byte) error) err
 	return nil
 }
 
-func (m *memTxn) Put(key, value []byte) {
+func (m *memTxn) Put(key, value []byte) error {
 	m.keys[string(key)] = value
 	delete(m.stamps, string(key))
+	return nil
 }
 
-func (m *memTxn) Delete(key []byte) {
+func (m *memTxn) Delete(key []byte) error {
 	delete(m.keys, string(key))
 	delete(m.stamps, string(key))
+	return nil
 }
 
-func (m *memTxn) PutOnCommit(key, placeholder []byte, encode func(time.Time) ([]byte, error)) {
+func (m *memTxn) PutOnCommit(key, placeholder []byte, encode func(time.Time) ([]byte, error)) error {
 	m.keys[string(key)] = placeholder
 	if m.stamps == nil {
 		m.stamps = map[string]func(time.Time) ([]byte, error){}
 	}
 	m.stamps[string(key)] = encode
+	return nil
 }
 
 // commit writes the value of each put of PutOnCommit at the commit time at,
@@ -94,7 +98,7 @@ func (m *memTxn) commit(t *testing.T, at time.Time) {
 	}
 	m.stamps = nil
 }
-func (m *memTxn) DeleteRange(_, _ []byte) error           { return nil }
+func (m *memTxn) DeleteRange([]byte, opt.Val[[]byte]) error { return nil }
 func (m *memTxn) CatalogBytes() (int64, error)            { return catalog.Scan(m.scan).Bytes() }
 func (m *memTxn) TenantTypes() (int, error)               { return catalog.Scan(m.scan).TenantTypes() }
 func (m *memTxn) Lookup(key []byte) ([]byte, bool, error) { return m.get(key) }

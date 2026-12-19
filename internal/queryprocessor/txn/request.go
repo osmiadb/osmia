@@ -1,11 +1,8 @@
 package txn
 
 import (
-	"bytes"
-	"fmt"
 	"iter"
 	"slices"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -58,26 +55,31 @@ import (
 // its statements, which the Adjudicator decides on the fence of the last
 // entry (fence.go).
 func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
-	if t.writes.empty() && len(t.counterOrder) == 0 && len(t.streamOps) == 0 && t.fenceTr == (commitrequest.FenceTransition{}) && t.record != nil {
-		req = commitrequest.Request{Snapshot: t.snapshot.LSN(), Reads: []commitrequest.Range{commitrequest.Point(t.record.Key)}, BaseCatalogVersion: ids.CatalogVersion(t.snapshot.Catalog().Version())}
-		req.FencePrecondition, req.FenceTransition = t.fence, t.fenceTr
+	rec, hasRecord := t.idem.mark.Get()
+	var fencePre *commitrequest.FencePrecondition
+	if pre, ok := t.fence.precondition.Get(); ok {
+		fencePre = &pre
+	}
+	if t.writes.empty() && len(t.alloc.counterOrder) == 0 && len(t.events.ops) == 0 && t.fence.transition == (commitrequest.FenceTransition{}) && hasRecord {
+		req = commitrequest.Request{Snapshot: t.snapshot.LSN(), Reads: []commitrequest.Range{commitrequest.Point(rec.Key)}, BaseCatalogVersion: ids.CatalogVersion(t.snapshot.Catalog().Version())}
+		req.FencePrecondition, req.FenceTransition = fencePre, t.fence.transition
 		t.addRecord(&req)
-		t.checked, t.onlyRecord = nil, true
+		t.occ.checked, t.occ.onlyRecord = nil, true
 		return req, nil, nil
 	}
 	checks, failure, err := t.checkPreconditions()
 	if err != nil {
 		return commitrequest.Request{}, nil, err
 	}
-	t.checked, t.onlyRecord = checks, false
+	t.occ.checked, t.occ.onlyRecord = checks, false
 	reads, sharedReads := t.conflictReads()
 	req = commitrequest.Request{
 		Snapshot:           t.snapshot.LSN(),
 		Reads:              reads,
 		SharedReads:        sharedReads,
 		BaseCatalogVersion: ids.CatalogVersion(t.snapshot.Catalog().Version()),
-		FencePrecondition:  t.fence,
-		FenceTransition:    t.fenceTr,
+		FencePrecondition:  fencePre,
+		FenceTransition:    t.fence.transition,
 	}
 	if len(sharedReads) > 0 && t.sharedSnapshot != nil {
 		req.SharedSnapshot = t.sharedSnapshot.LSN()
@@ -87,78 +89,21 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 	}
 	req.Mutations, req.Writes = t.writes.mutations(t.writes.keys(everyKey))
 	req.BitmapEdits = t.writes.bitmapEdits()
-	if t.gaveIDs {
+	if t.alloc.gaveIDs {
 		req.Marks = []commitrequest.Mark{{Key: catalog.IDCounterKey(), Prefix: catalog.IDCounterPrefix(), Value: commitrequest.HighestObjectID}}
 	}
-	req.Marks = append(req.Marks, t.counterMarks()...)
-	req.CounterRaises = t.counterRaises()
+	req.Marks = append(req.Marks, t.alloc.counterMarks()...)
+	req.CounterRaises = t.alloc.counterRaises()
 	if req.StreamOps, err = t.buildStreamOps(t.snapshot, t.Catalog(), logentry.LSN(req.BaseCatalogVersion), nil); err != nil {
 		return commitrequest.Request{}, nil, err
 	}
 	t.addRecord(&req)
-	if t.stampOnCommit(req.Mutations) {
-		req.Finalize = t.fillStamps(req.Finalize)
+	if t.writes.stampOnCommit(req.Mutations) {
+		req.Finalize = t.writes.fillStamps(req.Finalize)
 	}
 	req.ChangesCatalog = slices.ContainsFunc(req.Mutations, logentry.ChangesCatalog) ||
 		slices.ContainsFunc(req.Marks, func(m commitrequest.Mark) bool { return logentry.ChangesCatalog(logentry.TablePut{Key: m.Key}) })
 	return req, nil, nil
-}
-
-// stamp is the value of a put of PutOnCommit in the mutations of a request,
-// and what gives its value at the commit.
-type stamp struct {
-	value  []byte
-	encode func(commitTime time.Time) ([]byte, error)
-}
-
-// stampOnCommit gives each put of PutOnCommit in mutations a value of its
-// own, a copy of its placeholder, and keeps those values in the stamps of
-// t, so that the Finalize of the request fills them in place. The entry then
-// has each such key once, with the value of the commit time, and has the
-// size that the account of t counted. stampOnCommit reports whether
-// mutations have such a put.
-func (t *Tx) stampOnCommit(mutations []logentry.Mutation) bool {
-	t.stamps = t.stamps[:0]
-	if !t.putsOnCommit {
-		return false
-	}
-	for i, m := range mutations {
-		p, ok := m.(logentry.TablePut)
-		if !ok {
-			continue
-		}
-		encode := t.writes.writes[string(p.Key)].onCommit
-		if encode == nil {
-			continue
-		}
-		p.Value = bytes.Clone(p.Value)
-		mutations[i] = p
-		t.stamps = append(t.stamps, stamp{value: p.Value, encode: encode})
-	}
-	return len(t.stamps) > 0
-}
-
-// fillStamps returns the Finalize that writes the value of the commit time
-// into each stamp of t, and then runs next, when it is not nil. It reads
-// the stamps of t when it runs, so that it fills those of the mutations
-// that BuildAgain built again.
-func (t *Tx) fillStamps(next func(commitrequest.Finalized) ([]logentry.Mutation, error)) func(commitrequest.Finalized) ([]logentry.Mutation, error) {
-	return func(f commitrequest.Finalized) ([]logentry.Mutation, error) {
-		for i, s := range t.stamps {
-			v, err := s.encode(f.CommitTime)
-			if err != nil {
-				return nil, err
-			}
-			if len(v) != len(s.value) {
-				return nil, fmt.Errorf("the value of put %d at the commit has %d bytes, and its placeholder %d", i, len(v), len(s.value))
-			}
-			copy(s.value, v)
-		}
-		if next == nil {
-			return nil, nil
-		}
-		return next(f)
-	}
 }
 
 // BuildAgain returns req, the request that Request gave, with the writes of
@@ -203,17 +148,17 @@ func (t *Tx) fillStamps(next func(commitrequest.Finalized) ([]logentry.Mutation,
 // When a row or a delete does not build, or the writes grow over their
 // limit, BuildAgain fails, and t must not commit.
 func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, b Builder) (commitrequest.Request, error) {
-	if t.onlyRecord {
+	if t.occ.onlyRecord {
 		req.BaseCatalogVersion = ids.CatalogVersion(v.Version())
 		return req, nil
 	}
 	view := s
 	c := v.Reader(s.Get)
-	if t.wroteCatalog {
+	if t.schema.wroteCatalog {
 		view = writesOver{t: t, state: s}
 		c = catalog.Get(view.Get)
 	}
-	if t.wroteCatalog {
+	if t.schema.wroteCatalog {
 		before, after, err := t.catalogBytes(s, v)
 		if err != nil {
 			return commitrequest.Request{}, err
@@ -283,10 +228,10 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, 
 	req.Marks = marks
 	req.CounterRaises = survivingRaises(req.CounterRaises, marks)
 	req.Mutations, req.Writes = t.writes.mutations(t.writes.keys(everyKey))
-	t.stampOnCommit(req.Mutations)
+	t.writes.stampOnCommit(req.Mutations)
 	req.BitmapEdits = t.writes.bitmapEdits()
-	if t.record != nil {
-		req.Writes = append(req.Writes, commitrequest.Point(t.record.Key))
+	if rec, ok := t.idem.mark.Get(); ok {
+		req.Writes = append(req.Writes, commitrequest.Point(rec.Key))
 	}
 	ops, err := t.buildStreamOps(view, c, v.Version(), b)
 	if err != nil {
@@ -303,13 +248,14 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, 
 // t in place of the mark: it completes the results of t, and writes the
 // record with them.
 func (t *Tx) addRecord(req *commitrequest.Request) {
+	rec, ok := t.idem.mark.Get()
 	if hasEmit(req.StreamOps) {
 		req.Finalize = t.finalize()
-	} else if t.record != nil {
-		req.Marks = append(req.Marks, *t.record)
+	} else if ok {
+		req.Marks = append(req.Marks, rec)
 	}
-	if t.record != nil {
-		req.Writes = append(req.Writes, commitrequest.Point(t.record.Key))
+	if ok {
+		req.Writes = append(req.Writes, commitrequest.Point(rec.Key))
 	}
 }
 
@@ -324,9 +270,9 @@ var emptyRange = commitrequest.Range{Lower: []byte{}, Upper: []byte{}}
 // defect defectNoConflictCheck gives an empty range in place of a read of the
 // rows of a table, so that each read keeps its index in the reads of the request.
 func (t *Tx) conflictReads() (reads, sharedReads []commitrequest.Range) {
-	n := len(t.reads.reads) + len(t.definitions) + len(t.checked)
+	n := len(t.occ.reads.reads) + len(t.schema.definitions) + len(t.occ.checked)
 	reads = make([]commitrequest.Range, 0, n)
-	if t.reads.hasShared {
+	if t.occ.reads.hasShared {
 		sharedReads = make([]commitrequest.Range, 0, n)
 	}
 	noRows := defectOn(defectNoConflictCheck)
@@ -335,7 +281,7 @@ func (t *Tx) conflictReads() (reads, sharedReads []commitrequest.Range) {
 		if noRows && keyroute.Of(r.Kind).RowData() {
 			rng = commitrequest.Range{Lower: r.Lower, Upper: r.Lower}
 		}
-		if !t.reads.hasShared {
+		if !t.occ.reads.hasShared {
 			reads = append(reads, rng)
 			continue
 		}
@@ -359,7 +305,7 @@ func (t *Tx) conflictReads() (reads, sharedReads []commitrequest.Range) {
 // statement whose reads met such a commit.
 func (t *Tx) requested() iter.Seq[Read] {
 	return func(yield func(Read) bool) {
-		reads, defs := t.reads.reads, t.definitions
+		reads, defs := t.occ.reads.reads, t.schema.definitions
 		for len(reads) > 0 || len(defs) > 0 {
 			var r Read
 			if len(defs) > 0 && (len(reads) == 0 || defs[0].Step <= reads[0].Step) {
@@ -371,7 +317,7 @@ func (t *Tx) requested() iter.Seq[Read] {
 				return
 			}
 		}
-		for _, r := range t.checked {
+		for _, r := range t.occ.checked {
 			if !yield(r) {
 				return
 			}
@@ -397,14 +343,14 @@ type Conflicted struct {
 // request of t, which a commit after the snapshot of t wrote into, as the
 // answer of the Adjudicator gives i. t can be closed.
 func (t *Tx) Conflicted(i int) Conflicted {
-	if t.onlyRecord {
+	if t.occ.onlyRecord {
 		return Conflicted{}
 	}
 	n := 0
 	for r := range t.requested() {
 		if n == i {
 			c := Conflicted{Step: r.Step, InStep: r.Step >= 0}
-			c.Name, c.Named = t.reads.named(r)
+			c.Name, c.Named = t.occ.reads.named(r)
 			return c
 		}
 		n++
@@ -418,7 +364,7 @@ func (t *Tx) Conflicted(i int) Conflicted {
 // not read the state.
 func (t *Tx) checkPreconditions() (reads []Read, failure, err error) {
 	r := &recorder{state: t.snapshot}
-	for _, p := range t.preconditions {
+	for _, p := range t.occ.preconditions {
 		r.step = p.Step
 		if failure := p.Check(r); failure != nil {
 			if r.err != nil {

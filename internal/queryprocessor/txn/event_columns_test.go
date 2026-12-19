@@ -151,11 +151,15 @@ func TestACommitAfterAChangeOfAColumnOfTheEventsThatItUsedConflicts(t *testing.T
 				{Read: []catalog.ColumnID{4}},
 				{Written: []catalog.ColumnID{5}},
 			} {
-				tx.Statement(step)
+				if _, err := tx.BeginStatement(step); err != nil {
+					t.Fatal(err)
+				}
 				useEvents(tx, k.kind)
 				tx.UseEventColumns(7, eventsOfDef(t, def), "public", "ev", use)
 			}
-			tx.Put([]byte("\x7felsewhere"), []byte("v"))
+			if err := tx.Put([]byte("\x7felsewhere"), []byte("v")); err != nil {
+				t.Fatal(err)
+			}
 			req, _, err := tx.Request()
 			if err != nil {
 				t.Fatal(err)
@@ -184,10 +188,14 @@ func TestACommitAfterTheDropOfAColumnOfTheEventsThatItWroteFails(t *testing.T) {
 	for _, k := range eventsKinds {
 		def := eventsDef(k.kind, tableOf(t, 7, 3))
 		tx := New(newSnapshot(3, eventsDescriptor(t, def)...), &counter{}, request(t))
-		tx.Statement(0)
+		if _, err := tx.BeginStatement(0); err != nil {
+			t.Fatal(err)
+		}
 		useEvents(tx, k.kind)
 		tx.UseEventColumns(7, eventsOfDef(t, def), "public", "ev", ColumnUse{Written: []catalog.ColumnID{1, 2}})
-		tx.Put([]byte("\x7felsewhere"), []byte("v"))
+		if err := tx.Put([]byte("\x7felsewhere"), []byte("v")); err != nil {
+			t.Fatal(err)
+		}
 		tx.Require(wroteTable{id: 7})
 		req, failure, err := tx.Request()
 		if err != nil || failure != nil {
@@ -230,11 +238,17 @@ func withEventsLink(t *testing.T, kind catalog.ObjectKind, link bool) catalog.De
 func TestACommitAfterTheDropOfALinkOfTheEventsConflicts(t *testing.T) {
 	for _, k := range eventsKinds {
 		tx := New(newSnapshot(3, eventsDescriptor(t, withEventsLink(t, k.kind, true))...), &counter{}, request(t))
-		tx.Statement(0)
+		if _, err := tx.BeginStatement(0); err != nil {
+			t.Fatal(err)
+		}
 		useEvents(tx, k.kind)
 		tx.UseLink(7, 1, "public.ev", "pl")
-		tx.Statement(1)
-		tx.Put([]byte("\x7felsewhere"), []byte("v"))
+		if _, err := tx.BeginStatement(1); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Put([]byte("\x7felsewhere"), []byte("v")); err != nil {
+			t.Fatal(err)
+		}
 		req, _, err := tx.Request()
 		if err != nil {
 			t.Fatal(err)
@@ -275,7 +289,9 @@ func withEventsCheck(t *testing.T, kind catalog.ObjectKind, n int, check bool) c
 func TestBuildAgainBuildsTheEventsOfAChangedDefinition(t *testing.T) {
 	for _, k := range eventsKinds {
 		tx := New(newSnapshot(3, eventsDescriptor(t, withEventsCheck(t, k.kind, 2, false))...), &counter{}, request(t))
-		tx.Statement(0)
+		if _, err := tx.BeginStatement(0); err != nil {
+			t.Fatal(err)
+		}
 		useEvents(tx, k.kind)
 		const payload = "built"
 		if _, err := tx.Emit(7, k.kind, "public.ev", logentry.StreamEvent{Payload: []byte(payload)}, commitrequest.Schedule{}, 40+len(payload)); err != nil {

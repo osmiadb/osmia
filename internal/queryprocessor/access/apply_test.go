@@ -8,8 +8,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -30,12 +33,33 @@ func (w *writeCounter) Get(catalog.ReadSource, []byte) ([]byte, bool, error) { r
 func (w *writeCounter) Scan(_ catalog.ReadSource, _, _ []byte, _ func(key, value []byte) error) error {
 	return nil
 }
-func (w *writeCounter) Put(_, _ []byte)                { w.puts++ }
-func (w *writeCounter) Delete([]byte)                  { w.deletes++ }
-func (w *writeCounter) PutRow(_, _ []byte, _ txn.Rows) { w.puts++ }
-func (w *writeCounter) DeleteRow(_ []byte, _ txn.Rows) { w.deletes++ }
-func (w *writeCounter) DeleteRange(_, _ []byte) error  { return nil }
-func (w *writeCounter) Wrote([]byte) bool              { return false }
+func (w *writeCounter) ScanReverse(_ catalog.ReadSource, _, _ []byte, _ func(key, value []byte) error) error {
+	return nil
+}
+func (w *writeCounter) LookupRange(_, _ []byte, _ func(key, value []byte) error) error {
+	return nil
+}
+func (w *writeCounter) LookupRangeReverse(_, _ []byte, _ func(key, value []byte) error) error {
+	return nil
+}
+func (w *writeCounter) Cursor() (txn.ReadCursor, error) {
+	return nil, errors.New("writeCounter has no cursor")
+}
+func (w *writeCounter) RecordReadRange(catalog.ReadSource, []byte, []byte) error { return nil }
+func (w *writeCounter) RecordReadKey(catalog.ReadSource, []byte) error           { return nil }
+func (w *writeCounter) RecordReadReverseBitmap(catalog.ReadSource, ids.ObjectID, ids.IndexID, keyspace.Tenant, *bitmap.RoaringBitmap) error {
+	return nil
+}
+func (w *writeCounter) RemainingReadRecord() int64                       { return account.ReadRecordMax }
+func (w *writeCounter) Columnar() (txn.Columnar, bool)                   { return nil, false }
+func (w *writeCounter) Put(_, _ []byte) error                            { w.puts++; return nil }
+func (w *writeCounter) Delete([]byte) error                              { w.deletes++; return nil }
+func (w *writeCounter) PutRow(_, _ []byte, _ txn.Rows) error             { w.puts++; return nil }
+func (w *writeCounter) DeleteRow(_ []byte, _ txn.Rows) error             { w.deletes++; return nil }
+func (w *writeCounter) DeleteRange([]byte, opt.Val[[]byte]) error        { return nil }
+func (w *writeCounter) SetBitmapBit([]byte, uint16) error                { return nil }
+func (w *writeCounter) ClearBitmapBit([]byte, uint16) error              { return nil }
+func (w *writeCounter) Wrote([]byte) bool                                { return false }
 
 func (w *writeCounter) Lookup(key []byte) ([]byte, bool, error)        { return w.Get(nil, key) }
 func (w *writeCounter) Require(_ txn.Precondition)                     {}

@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/drain"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/ddl"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -77,7 +78,7 @@ func (r *writeRun) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 		}
 		r.forget()
 		if p.Source == nil {
-			r.tx.Inserted(t.Def, next.Values)
+			r.inserts.Record(t.Def, next.Values)
 		}
 		last = next.Values
 		if p.Items != nil {
@@ -107,7 +108,7 @@ func (r *writeRun) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 	}
 	if n > 0 {
 		if p.Source != nil {
-			r.tx.Inserted(t.Def, last)
+			r.inserts.Record(t.Def, last)
 		}
 		access.Wrote(r.tx, t)
 	}
@@ -757,7 +758,7 @@ func (r *writeRun) purgeTenant(p *plan.PurgeTenant) (Result, error) {
 		return Result{}, errors.New("PURGE TENANT runs in a transaction without a tenant")
 	}
 	if !p.Force {
-		if err := r.tx.CheckDrained(id); err != nil {
+		if err := drain.Check(r.tx, r.tx.Catalog(), r.tx.UncommittedDrainOps(), id); err != nil {
 			return Result{}, err
 		}
 	}

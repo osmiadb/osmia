@@ -30,13 +30,16 @@ func runCounted(t *testing.T, tx *txn.Tx, i int, sql string) (rows, reads int) {
 		t.Fatal(err)
 	}
 	before := len(tx.Reads())
-	st := tx.Statement(i)
+	st, err := tx.BeginStatement(i)
+	if err != nil {
+		t.Fatal(err)
+	}
 	pr, err := (&planCache{}).prepare(tx, parsed, nil, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil)
 	p := pr.plan
 	if err != nil {
 		t.Fatalf("%s: %v", sql, err)
 	}
-	res, err := exec.Execute(tx, st, p, nil, nil)
+	res, err := exec.Execute(tx, st, p, nil, nil, new(exec.LastInserts))
 	if err != nil {
 		t.Fatalf("%s: %v", sql, err)
 	}
@@ -234,13 +237,16 @@ func TestAQueryWithUnnestCountsTheRowsThatItHolds(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		st := tx.Statement(i)
+		st, err := tx.BeginStatement(i)
+		if err != nil {
+			t.Fatal(err)
+		}
 		pr, err := (&planCache{}).prepare(tx, parsed, nil, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil)
 		p := pr.plan
 		if err != nil {
 			t.Fatalf("%s: %v", c.sql, err)
 		}
-		if _, err := exec.Execute(tx, st, p, nil, nil); err != nil {
+		if _, err := exec.Execute(tx, st, p, nil, nil, new(exec.LastInserts)); err != nil {
 			t.Fatalf("%s: %v", c.sql, err)
 		}
 		if st.Memory() != c.want {
@@ -276,13 +282,16 @@ func TestAQueryWithUnnestCountsTheRowsThatItHolds(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		st := tx.Statement(i)
+		st, err := tx.BeginStatement(i)
+		if err != nil {
+			t.Fatal(err)
+		}
 		pr, err := (&planCache{}).prepare(tx, parsed, nil, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil)
 		p := pr.plan
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = exec.Execute(tx, st, p, nil, nil)
+		_, err = exec.Execute(tx, st, p, nil, nil, new(exec.LastInserts))
 		if c.over {
 			wantLimit(t, c.sql, err, reasons.SizeLimitExceeded, "statement_memory")
 		} else if err != nil {

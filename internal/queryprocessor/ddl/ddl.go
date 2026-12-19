@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -48,22 +49,26 @@ type Txn interface {
 	// reads of the transaction.
 	Lookup(key []byte) (value []byte, found bool, err error)
 	// Put writes value at key. The transaction keeps key and value, so the
-	// caller does not change them after the call.
-	Put(key, value []byte)
+	// caller does not change them after the call. It fails with TX_TOO_LARGE
+	// when the writes of the transaction would grow over their limit.
+	Put(key, value []byte) error
 	// PutOnCommit writes placeholder at key, as Put does, and makes the
 	// commit write the value that encode gives from the commit time in its
 	// place. encode gives a value of the length of placeholder. The
-	// statements of the transaction read placeholder.
-	PutOnCommit(key, placeholder []byte, encode func(commitTime time.Time) ([]byte, error))
-	// Delete removes key.
-	Delete(key []byte)
-	// DeleteRange removes every key from lower up to upper: the keys at the
-	// snapshot, and the keys that the transaction wrote before the call.
-	// lower is in the range, and upper is not. lower is before upper. The
-	// transaction keeps lower and upper, so the caller does not change them
-	// after the call. It fails with TX_TOO_LARGE when the writes of the
+	// statements of the transaction read placeholder. It fails with
+	// TX_TOO_LARGE when the writes of the transaction would grow over their
+	// limit.
+	PutOnCommit(key, placeholder []byte, encode func(commitTime time.Time) ([]byte, error)) error
+	// Delete removes key. It fails with TX_TOO_LARGE when the writes of the
 	// transaction would grow over their limit.
-	DeleteRange(lower, upper []byte) error
+	Delete(key []byte) error
+	// DeleteRange removes every key from lower up to upper: the keys at the
+	// snapshot, and the keys that the transaction wrote before the call. An
+	// upper holding none deletes every key from lower on. The transaction
+	// keeps lower and upper, so the caller does not change them after the
+	// call. It fails with TX_TOO_LARGE when the writes of the transaction
+	// would grow over their limit.
+	DeleteRange(lower []byte, upper opt.Val[[]byte]) error
 	// CatalogBytes returns the size of the catalog as the transaction reads
 	// it: the sum of the sizes of the encoded definitions of its objects. It
 	// adds nothing to the reads of the transaction.
@@ -83,7 +88,7 @@ func unnamed(tx Txn) catalog.Get {
 // deleteSpans removes the keys of each span of spans.
 func deleteSpans(tx Txn, spans []keyspace.Span) error {
 	for _, span := range spans {
-		if err := tx.DeleteRange(span.Start, span.End); err != nil {
+		if err := tx.DeleteRange(span.Start, opt.Some(span.End)); err != nil {
 			return err
 		}
 	}
@@ -111,8 +116,7 @@ func CreateType(tx Txn, ns catalog.ObjectID, name, full string, nt *catalog.Nomi
 	if err := putDefinition(tx, nt, full); err != nil {
 		return err
 	}
-	tx.Put(catalog.NameKey(ns, name), target)
-	return nil
+	return tx.Put(catalog.NameKey(ns, name), target)
 }
 
 // DropType removes the name name of the nominal type id in the namespace ns
@@ -137,7 +141,9 @@ func CreateTable(tx Txn, ns catalog.ObjectID, name, full string, t *catalog.Tabl
 	if err := putDefinition(tx, t, full); err != nil {
 		return err
 	}
-	tx.Put(catalog.NameKey(ns, name), target)
+	if err := tx.Put(catalog.NameKey(ns, name), target); err != nil {
+		return err
+	}
 	if err := linkTargets(tx, catalog.KindTable, t.ID, t.Links, full); err != nil {
 		return err
 	}
@@ -195,13 +201,11 @@ func putDefinition(tx Txn, d catalog.Descriptor, name string) error {
 	}
 	if s, ok := d.(*catalog.Schedule); ok && s.StampsAtCommit() {
 		s = s.Clone()
-		tx.PutOnCommit(key, descriptor, func(commitTime time.Time) ([]byte, error) {
+		return tx.PutOnCommit(key, descriptor, func(commitTime time.Time) ([]byte, error) {
 			return catalog.EncodeDescriptor(s.AtCommit(commitTime))
 		})
-		return nil
 	}
-	tx.Put(key, descriptor)
-	return nil
+	return tx.Put(key, descriptor)
 }
 
 // DropTable removes the name name of the table id in the namespace ns, its

@@ -24,6 +24,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
@@ -34,7 +35,7 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
-// bitmapMemTxn is an in-memory BitmapTxn that stores KV entries canonically,
+// bitmapMemTxn is an in-memory TableWriter that stores KV entries canonically,
 // allocates monotonic per-(table, tenant) row IDs, and records exact point
 // reads, range reads, and KV fetches for strict assertions.
 type bitmapMemTxn struct {
@@ -168,33 +169,36 @@ func (m *bitmapMemTxn) RecordReadKey(src catalog.ReadSource, key []byte) error {
 	return nil
 }
 
-func (m *bitmapMemTxn) Put(key, value []byte) {
+func (m *bitmapMemTxn) Put(key, value []byte) error {
 	if _, ok := m.keys[string(key)]; !ok {
 		m.keyAdded(string(key))
 	}
 	m.keys[string(key)] = bytes.Clone(value)
 	m.puts[string(key)]++
+	return nil
 }
 
-func (m *bitmapMemTxn) Delete(key []byte) {
+func (m *bitmapMemTxn) Delete(key []byte) error {
 	if _, ok := m.keys[string(key)]; ok {
 		m.keyRemoved(string(key))
 	}
 	delete(m.keys, string(key))
+	return nil
 }
 
-func (m *bitmapMemTxn) PutRow(key, value []byte, _ txn.Rows) { m.Put(key, value) }
-func (m *bitmapMemTxn) DeleteRow(key []byte, _ txn.Rows)     { m.Delete(key) }
+func (m *bitmapMemTxn) PutRow(key, value []byte, _ txn.Rows) error { return m.Put(key, value) }
+func (m *bitmapMemTxn) DeleteRow(key []byte, _ txn.Rows) error     { return m.Delete(key) }
 
-func (m *bitmapMemTxn) DeleteRange(lower, upper []byte) error {
+func (m *bitmapMemTxn) DeleteRange(lower []byte, upper opt.Val[[]byte]) error {
 	m.sorted = nil
+	hi, hasHi := upper.Get()
 	for k := range m.keys {
-		if k >= string(lower) && (upper == nil || k < string(upper)) {
+		if k >= string(lower) && (!hasHi || k < string(hi)) {
 			delete(m.keys, k)
 		}
 	}
 	for k := range m.counters {
-		if k >= string(lower) && (upper == nil || k < string(upper)) {
+		if k >= string(lower) && (!hasHi || k < string(hi)) {
 			delete(m.counters, k)
 		}
 	}
@@ -517,7 +521,7 @@ func TestAnUnindexedTableGivesEachRowARowID(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, s := range spans {
-			if err := m.DeleteRange(s.Start, s.End); err != nil {
+			if err := m.DeleteRange(s.Start, opt.Some(s.End)); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -545,10 +549,18 @@ func TestAnInsertAfterTheLastRowIDFails(t *testing.T) {
 	row := func(id int64) *Row {
 		return encoded(t, tbl, []types.Value{types.Int64Value(id), types.StringValue("o"), types.Int64Value(0), types.BoolValue(true), types.Null()})
 	}
-	if err := Apply(tx, tx.Statement(0), &tbl, "VALUES", Change{New: row(1)}); err != nil {
+	s0, err := tx.BeginStatement(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Apply(tx, s0, &tbl, "VALUES", Change{New: row(1)}); err != nil {
 		t.Fatalf("INSERT with the last row ID: %v", err)
 	}
-	err = Apply(tx, tx.Statement(1), &tbl, "VALUES", Change{New: row(2)})
+	s1, err := tx.BeginStatement(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = Apply(tx, s1, &tbl, "VALUES", Change{New: row(2)})
 	wantReason(t, "INSERT after the last row ID", err, reasons.ValueOutOfRange)
 }
 
@@ -1588,7 +1600,10 @@ func TestBitmapAccessWithRealTxnTx(t *testing.T) {
 	req := account.NewRequest(t.Context(), tenant.Key{}, account.User)
 	tx := txn.New(snap, lead, req)
 	defer func() { _ = tx.Close() }()
-	acct := tx.Statement(0)
+	acct, err := tx.BeginStatement(0)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	r1 := encoded(t, tbl, makeItemValues(false, "", 1, types.StringValue("a"), types.Int64Value(20), strArray("t1", "t2"), types.Null(), types.StringValue("one")))
 	r2 := encoded(t, tbl, makeItemValues(false, "", 2, types.StringValue("b"), types.Int64Value(10), strArray("t2"), types.Null(), types.StringValue("two")))
@@ -1604,7 +1619,7 @@ func TestBitmapAccessWithRealTxnTx(t *testing.T) {
 
 	// Read our own uncommitted bitmap writes via ScanBitmap with 0x01 ORDER BY!
 	var got []int64
-	err := scanOrdered(tx, acct, tbl, orderedScan{
+	err = scanOrdered(tx, acct, tbl, orderedScan{
 		Where:     &BitmapExpr{Kind: scanplan.BitmapHas, IndexID: 3, Source: namedSource("tags"), Value: types.StringValue("t2")},
 		OrderBy:   []scanplan.OrderCol[catalog.ReadSource]{{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: 2}, Desc: false, NullsFirst: false, Source: namedSource("score")}},
 		RowSource: namedSource("rows"),

@@ -663,12 +663,13 @@ func runSteps(tx *txn.Tx, b *batchRun, lead exec.Leader, deferred error, first *
 	if len(b.reuse) != len(b.steps) {
 		b.reuse = make([]reusedPlan, len(b.steps))
 	}
+	var inserts exec.LastInserts
 	for i, s := range b.steps {
 		if i == 0 && first != nil {
 			results[0] = *first
 			continue
 		}
-		res, err := execute(tx, b.plans, i, b.parsed[i], s, b.page(i), lead, b.readOnly, deferred, &b.reuse[i])
+		res, err := execute(tx, b.plans, i, b.parsed[i], s, b.page(i), lead, b.readOnly, deferred, &b.reuse[i], &inserts)
 		if err != nil {
 			return nil, AtStep(i, err)
 		}
@@ -677,7 +678,7 @@ func runSteps(tx *txn.Tx, b *batchRun, lead exec.Leader, deferred error, first *
 	if step, err := tx.RunDDLChecks(); err != nil {
 		return nil, AtStep(step, err)
 	}
-	if err := tx.Failed(); err != nil {
+	if err := tx.CheckLive(); err != nil {
 		return nil, err
 	}
 	if b.fit != nil {
@@ -716,13 +717,17 @@ func complete(out []exec.Result, f commitrequest.Finalized, fit func([]exec.Resu
 // deferred is nil when the commit completes the result. Otherwise the
 // result goes to the client without the values that the commit gives the
 // events of an EMIT, and a RETURNING that reads them fails with deferred.
-// readOnly is true for a read-only transaction.
-func execute(tx *txn.Tx, plans *planCache, i int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error, reuse *reusedPlan) (exec.Result, error) {
+// readOnly is true for a read-only transaction. inserts holds the last
+// inserted row per table and must not be nil.
+func execute(tx *txn.Tx, plans *planCache, i int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error, reuse *reusedPlan, inserts *exec.LastInserts) (exec.Result, error) {
 	if tx.Unfenced() {
 		//msgcheck:allow the name of the kind is a constant of the list of the statements, such as INSERT
 		return exec.Result{}, dberr.New(reasons.InvalidRequest, parsed.Statement.Kind().Name()+" runs after UNFENCE TENANT in the transaction; UNFENCE TENANT is the last statement of a transaction")
 	}
-	acct := tx.Statement(i)
+	acct, err := tx.BeginStatement(i)
+	if err != nil {
+		return exec.Result{}, err
+	}
 	pr, err := plans.prepare(tx, parsed, s.Params, bind.Request{Scope: bind.ScopeOf(tx.Tenant()), ReadOnly: readOnly, Paginated: page.Size > 0}, reuse)
 	if err != nil {
 		return exec.Result{}, err
@@ -734,9 +739,9 @@ func execute(tx *txn.Tx, plans *planCache, i int, parsed *syntax.Parsed, s Step,
 	if pr.crossed {
 		runTx = crossedTx{Tx: tx, tn: pr.filler}
 	}
-	res, err := exec.ExecutePage(runTx, acct, pr.plan, pr.values, lead, page)
+	res, err := exec.ExecutePage(runTx, acct, pr.plan, pr.values, lead, page, inserts)
 	if err == nil {
-		err = tx.Failed()
+		err = tx.CheckLive()
 	}
 	if err == nil {
 		err = s.Assert.check(parsed.Statement.Kind(), res)

@@ -131,7 +131,7 @@ func TestASwitchRunsTheBranchThatItsParameterNames(t *testing.T) {
 	for _, tc := range switchRuns {
 		p, params, _ := compileSwitch(t, tbl, tc.run, false)
 		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-		res, err := Execute(tx, acct, p, params, &pageTestLeader{})
+		res, err := Execute(tx, acct, p, params, &pageTestLeader{}, new(LastInserts))
 		if reasonOfErr(err) != tc.err {
 			t.Errorf("%s: Execute = %v, want %v", tc.run.name, err, tc.err)
 			continue
@@ -150,7 +150,7 @@ func TestAPaginatedSwitchPagesInTheOrderOfItsBranch(t *testing.T) {
 	tx, tbl := switchTxn(t)
 	page := func(p plan.Plan, params *bind.ParamValues, fp [32]byte, tok string) (Result, error) {
 		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-		return ExecutePage(tx, acct, p, params, &pageTestLeader{}, PageRequest{Size: 2, Token: tok, Fingerprint: fp})
+		return ExecutePage(tx, acct, p, params, &pageTestLeader{}, PageRequest{Size: 2, Token: tok, Fingerprint: fp}, new(LastInserts))
 	}
 	tokens := map[string]string{}
 	for _, tc := range switchRuns {

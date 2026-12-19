@@ -52,7 +52,7 @@ func TestADirectInsertFromUnnestHoldsNoRowOfTheArray(t *testing.T) {
 	peak := func(sql string, n int) int64 {
 		t.Helper()
 		acct := newMemAcct(t, nil)
-		res, err := Execute(tx, acct, planSQL(t, tx, sql, nil, false), bind.Values([]types.Value{items(first, n, 100)}...), &pageTestLeader{})
+		res, err := Execute(tx, acct, planSQL(t, tx, sql, nil, false), bind.Values([]types.Value{items(first, n, 100)}...), &pageTestLeader{}, new(LastInserts))
 		if err != nil || res.Count != uint64(n) {
 			t.Fatalf("%s with %d elements = %+v, %v", sql, n, res, err)
 		}
@@ -90,7 +90,7 @@ func TestAnErrorOfAnInputRowNamesTheRow(t *testing.T) {
 		{direct + " WHERE u.id > 0", []types.Value{types.ArrayValue([]types.Value{items(5, 1, 1).Elems()[0], items(5, 1, 1).Elems()[0]})}, reasons.UniqueViolation, -1},
 		{"INSERT INTO t (id, v) SELECT u.id, u.v FROM unnest($p1) AS u(id INT64, v STRING) LIMIT 1", []types.Value{items(7, 1, 1)}, reasons.Error{}, -1},
 	} {
-		_, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx, c.sql, nil, false), bind.Values(c.params...), &pageTestLeader{})
+		_, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx, c.sql, nil, false), bind.Values(c.params...), &pageTestLeader{}, new(LastInserts))
 		if c.reason == (reasons.Error{}) {
 			if err != nil {
 				t.Errorf("%s = %v, want no error", c.sql, err)
@@ -138,7 +138,7 @@ func TestOnRowErrorSkipHoldsTheRowsOnlyWhenTheyReadASubquery(t *testing.T) {
 	peak := func(sql string, n int) int64 {
 		t.Helper()
 		acct := newMemAcct(t, nil)
-		res, err := Execute(tx, acct, planSQL(t, tx, sql, nil, false), bind.Values(shared(first, n, 100)), &pageTestLeader{})
+		res, err := Execute(tx, acct, planSQL(t, tx, sql, nil, false), bind.Values(shared(first, n, 100)), &pageTestLeader{}, new(LastInserts))
 		if err != nil || res.Count != uint64(n) || len(res.RowErrors) != 0 {
 			t.Fatalf("%s with %d elements = %+v, %v", sql, n, res, err)
 		}
@@ -152,7 +152,7 @@ func TestOnRowErrorSkipHoldsTheRowsOnlyWhenTheyReadASubquery(t *testing.T) {
 		t.Errorf("the peak of the working memory with a subquery is %d bytes for 1000 elements and %d for 10, want it to hold each row", more, held)
 	}
 	keys := len(tx.keys)
-	_, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx, read, nil, false), bind.Values(shared(first, 70, 1<<20)), &pageTestLeader{})
+	_, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx, read, nil, false), bind.Values(shared(first, 70, 1<<20)), &pageTestLeader{}, new(LastInserts))
 	wantStatementMemoryLimit(t, "the rows of a statement with a subquery over the working memory", err)
 	if len(tx.keys) != keys {
 		t.Errorf("the statement that failed wrote %d keys", len(tx.keys)-keys)

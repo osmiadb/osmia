@@ -55,7 +55,7 @@ func TestABoundedSpanRefusesANilUpperBound(t *testing.T) {
 	}
 
 	tx := New(newSnapshot(1), &counter{}, request(t))
-	if err := tx.DeleteRange([]byte("a"), nil); err == nil {
+	if err := tx.DeleteRange([]byte("a"), opt.Some([]byte(nil))); err == nil {
 		t.Error("DeleteRange with a nil upper bound succeeded")
 	}
 	if _, err := tx.Written([]byte("a"), opt.Some([]byte(nil)), func([]byte, bool) error { return nil }); err == nil {
@@ -70,7 +70,9 @@ func TestABoundedSpanRefusesANilUpperBound(t *testing.T) {
 // snapshot from the reads of the transaction, and from Written.
 func TestADeleteWithNoUpperBoundHidesEveryLaterKey(t *testing.T) {
 	tx := New(newSnapshot(1, "\x7fa", "1", "\x7fz", "2", "\x7f\xff", "3"), &counter{}, request(t))
-	tx.Put([]byte("\x7fy"), []byte("w"))
+	if err := tx.Put([]byte("\x7fy"), []byte("w")); err != nil {
+		t.Fatal(err)
+	}
 	if err := tx.writes.delRanges(deletion{ranges: []KeySpan{NewUnboundedSpan([]byte("\x7fm"))}}); err != nil {
 		t.Fatal(err)
 	}
@@ -101,8 +103,12 @@ func TestADeleteWithNoUpperBoundHidesEveryLaterKey(t *testing.T) {
 // sees a bounded delete after it.
 func TestWrittenWithNoUpperBoundReachesTheLastKey(t *testing.T) {
 	tx := New(newSnapshot(1), &counter{}, request(t))
-	tx.Put([]byte("b"), []byte("1"))
-	tx.Delete([]byte("\xff\xff"))
+	if err := tx.Put([]byte("b"), []byte("1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Delete([]byte("\xff\xff")); err != nil {
+		t.Fatal(err)
+	}
 	var keys []string
 	ranged, err := tx.Written([]byte("a"), opt.None[[]byte](), func(key []byte, _ bool) error { keys = append(keys, string(key)); return nil })
 	if err != nil || ranged || !slices.Equal(keys, []string{"b", "\xff\xff"}) {
@@ -123,8 +129,10 @@ func TestADeleteOfARangeCountsItsBoundsUpToTheLimit(t *testing.T) {
 	for _, over := range []int{0, 1} {
 		tx := New(newSnapshot(1, "\x7fa1", "v"), &counter{}, request(t))
 		big := []byte("big")
-		tx.Put(big, make([]byte, account.WritesMax-len(big)-len(lower)-len(upper)+over))
-		err := tx.DeleteRange(lower, upper)
+		if err := tx.Put(big, make([]byte, account.WritesMax-len(big)-len(lower)-len(upper)+over)); err != nil {
+			t.Fatal(err)
+		}
+		err := tx.DeleteRange(lower, opt.Some(upper))
 		recount(t, "the delete of a range", tx)
 		_, found, gerr := tx.Get(nil, []byte("\x7fa1"))
 		if gerr != nil && over == 0 {
@@ -150,10 +158,13 @@ func TestARefusedPutRowKeepsTheTruncationOfItsTable(t *testing.T) {
 	tx := New(newSnapshot(3, definition(t, 7, 2)...), &counter{}, request(t))
 	tx.Truncated(def, tenant.Key{})
 	big := []byte("big")
-	tx.Put(big, make([]byte, account.WritesMax-len(big)))
+	if err := tx.Put(big, make([]byte, account.WritesMax-len(big))); err != nil {
+		t.Fatal(err)
+	}
 	rows := tablekey.TableRowGroupSpan(7)
-	tx.PutRow(append(slices.Clone(rows.Start), 1), []byte("v"), fromRows{def: def})
-	wantTxTooLarge(t, "the PutRow over the limit", tx.Failed(), "writes")
+	err := tx.PutRow(append(slices.Clone(rows.Start), 1), []byte("v"), fromRows{def: def})
+	wantTxTooLarge(t, "the PutRow over the limit", err, "writes")
+	wantTxTooLarge(t, "the transaction after PutRow over the limit", tx.CheckLive(), "writes")
 	if !tx.HasTruncated(7, tenant.Key{}) {
 		t.Error("HasTruncated after a refused PutRow: false")
 	}
@@ -163,7 +174,9 @@ func TestARefusedPutRowKeepsTheTruncationOfItsTable(t *testing.T) {
 // step of the statement that runs.
 func TestAccountKeepsTheStepOfTheStatement(t *testing.T) {
 	tx := New(newSnapshot(1, "\x7fk", "v"), &counter{}, request(t))
-	tx.Statement(3)
+	if _, err := tx.BeginStatement(3); err != nil {
+		t.Fatal(err)
+	}
 	if tx.Account() != tx.acct {
 		t.Fatal("Account returns another account")
 	}
@@ -179,7 +192,9 @@ func TestAccountKeepsTheStepOfTheStatement(t *testing.T) {
 // change of it changes no write of the transaction.
 func TestAReadOfAWriteReturnsACopy(t *testing.T) {
 	tx := New(newSnapshot(1), &counter{}, request(t))
-	tx.Put([]byte("\x7fk"), []byte("value"))
+	if err := tx.Put([]byte("\x7fk"), []byte("value")); err != nil {
+		t.Fatal(err)
+	}
 	v, found, err := writesOver{t: tx, state: tx.snapshot}.Get([]byte("\x7fk"))
 	if err != nil || !found {
 		t.Fatalf("Get: %q, %t, %v", v, found, err)

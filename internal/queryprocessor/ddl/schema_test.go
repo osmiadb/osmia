@@ -56,9 +56,15 @@ func TestDropNamespaceReportsADefectOfTheCatalog(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			m.Put(catalog.NameKey(2, "other"), target)
+			if err := m.Put(catalog.NameKey(2, "other"), target); err != nil {
+				t.Fatal(err)
+			}
 		}},
-		{"a table without a definition", func(m *memTxn) { m.Delete(catalog.DescriptorKey(3)) }},
+		{"a table without a definition", func(m *memTxn) {
+			if err := m.Delete(catalog.DescriptorKey(3)); err != nil {
+				t.Fatal(err)
+			}
+		}},
 	} {
 		m := namespaceWith(t)
 		c.corrupt(m)

@@ -47,24 +47,32 @@ func newSink() *sink {
 	return &sink{puts: map[string][]byte{}, deleted: map[string]bool{}, origins: map[string][]byte{}, edits: map[string][2][]uint16{}}
 }
 
-func (s *sink) Put(key, value []byte) {
+func (s *sink) Put(key, value []byte) error {
 	s.puts[string(key)] = value
 	delete(s.deleted, string(key))
+	return nil
 }
 
-func (s *sink) Delete(key []byte) {
+func (s *sink) Delete(key []byte) error {
 	delete(s.puts, string(key))
 	s.deleted[string(key)] = true
+	return nil
 }
 
-func (s *sink) PutRow(key, value []byte, r txn.Rows) {
-	s.Put(key, value)
+func (s *sink) PutRow(key, value []byte, r txn.Rows) error {
+	if err := s.Put(key, value); err != nil {
+		return err
+	}
 	s.origins[string(key)] = r.From()
+	return nil
 }
 
-func (s *sink) DeleteRow(key []byte, r txn.Rows) {
-	s.Delete(key)
+func (s *sink) DeleteRow(key []byte, r txn.Rows) error {
+	if err := s.Delete(key); err != nil {
+		return err
+	}
 	s.origins[string(key)] = r.From()
+	return nil
 }
 
 func (s *sink) SetBitmapBit(key []byte, offset uint16) error {
@@ -372,7 +380,11 @@ func (w *run) begin(t *testing.T) {
 // apply writes the change c as one statement.
 func (w *run) apply(t *testing.T, c Change) {
 	t.Helper()
-	if err := Apply(w.tx, w.tx.Statement(0), &w.tbl, "VALUES", c); err != nil {
+	stmt, err := w.tx.BeginStatement(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Apply(w.tx, stmt, &w.tbl, "VALUES", c); err != nil {
 		t.Fatalf("Apply: %v", err)
 	}
 	if c.Old != nil {
@@ -743,7 +755,9 @@ func TestANewLinkConflictsWithTheRemovalOfAKey(t *testing.T) {
 	r := rand.New(rand.NewPCG(5, 0x726562))
 	tbl := items(t)
 	w := newWrites(t, tbl, r, 1, 2)
-	w.tx.Statement(0)
+	if _, err := w.tx.BeginStatement(0); err != nil {
+		t.Fatal(err)
+	}
 	w.tx.UseTable(tbl.Def.ID, "public", "items")
 	w.apply(t, Change{Old: w.current(t, 1)})
 	_, _, err := w.commit(t, linked(tbl.Def, true))
@@ -753,7 +767,9 @@ func TestANewLinkConflictsWithTheRemovalOfAKey(t *testing.T) {
 	}
 
 	w = newWrites(t, tbl, r, 1, 2)
-	w.tx.Statement(0)
+	if _, err := w.tx.BeginStatement(0); err != nil {
+		t.Fatal(err)
+	}
 	w.tx.UseTable(tbl.Def.ID, "public", "items")
 	w.apply(t, Change{Old: w.current(t, 1)})
 	if _, _, err := w.commit(t, linked(tbl.Def, false)); err != nil {
@@ -798,7 +814,9 @@ func TestANewLinkToAUniqueConstraintConflictsWithAChangeOfItsTuple(t *testing.T)
 		{"a change of the tuple and a default link", func(old *Row) Change { return Change{Old: old, New: with(old, 3, types.StringValue("z"))} }, linkedTo(tbl.Def, false, uid), false},
 	} {
 		w := newWrites(t, tbl, r, 1, 2)
-		w.tx.Statement(0)
+		if _, err := w.tx.BeginStatement(0); err != nil {
+			t.Fatal(err)
+		}
 		w.tx.UseTable(tbl.Def.ID, "public", "items")
 		w.apply(t, c.change(w.current(t, 1)))
 		_, _, err := w.commit(t, c.def)

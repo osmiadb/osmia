@@ -137,11 +137,11 @@ func TestTheQueueViewsReadTheStateOfEachShard(t *testing.T) {
 	acme, beta, later := keyspace.ForTenant(typestest.TenantTypeID, "acme"), keyspace.ForTenant(typestest.TenantTypeID, "beta"), keyspace.ForTenant(typestest.TenantTypeID, "later")
 	acmeEvents := events{visible: 2, visibleBytes: 1<<19 - 1<<10, oldest: now.Add(-3 * time.Second).UnixMicro(), scheduled: 1, scheduledBytes: 1 << 10, next: now.Add(5 * time.Second).UnixMicro()}
 	laterEvents := events{scheduled: 2, scheduledBytes: 1 << 10, next: now.Add(2 * time.Second).UnixMicro()}
-	putShard(s, q.ID, acmeEvents)
+	putShard(t, s, q.ID, acmeEvents)
 	if err := putTenant(s, q.ID, acme, 0, acmeEvents); err != nil {
 		t.Fatal(err)
 	}
-	putShard(shard, q.ID, laterEvents)
+	putShard(t, shard, q.ID, laterEvents)
 	if err := putTenant(shard, q.ID, later, 10, laterEvents); err != nil {
 		t.Fatal(err)
 	}
@@ -149,13 +149,17 @@ func TestTheQueueViewsReadTheStateOfEachShard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	shard.Put(streamkey.StreamShardMinPosKey(q.ID, 5, streamkey.StreamOwnerConsumer(q.ID)), part)
+	if err := shard.Put(streamkey.StreamShardMinPosKey(q.ID, 5, streamkey.StreamOwnerConsumer(q.ID)), part); err != nil {
+		t.Fatal(err)
+	}
 	stats := func(on *state, kt keyspace.Tenant, st consumerkey.ConsumerTenantStats) {
 		key, err := consumerkey.ConsumerTenantStatsKey(q.ID, kt)
 		if err != nil {
 			t.Fatal(err)
 		}
-		on.Put(key, consumerkey.EncodeConsumerTenantStats(st))
+		if err := on.Put(key, consumerkey.EncodeConsumerTenantStats(st)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	stats(s, acme, consumerkey.ConsumerTenantStats{InStream: consumerkey.ConsumerBandCounts{
 		PendingCount: 1, DeliveringCount: 1, BlockedKeyCount: 1, OldestPendingAt: ids.EpochMicros(now.Add(-3 * time.Second).UnixMicro()),
@@ -163,9 +167,11 @@ func TestTheQueueViewsReadTheStateOfEachShard(t *testing.T) {
 	stats(shard, beta, consumerkey.ConsumerTenantStats{
 		OutOfStream: consumerkey.ConsumerBandCounts{RetryWaitingCount: 1, DeferredCount: 2}, OutOfStreamBytes: 9, DLQCount: 2, DLQBytes: 30,
 	})
-	shard.Put(consumerkey.ConsumerShardMetaKey(q.ID), consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{
+	if err := shard.Put(consumerkey.ConsumerShardMetaKey(q.ID), consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{
 		ShardInProcessCount: 3, ShardDLQCount: 2, ShardDLQBytes: 30, DLQDroppedCount: 4,
-	}))
+	})); err != nil {
+		t.Fatal(err)
+	}
 	ctx := func(tn string) *Context {
 		var c *Context
 		if tn == "*" {

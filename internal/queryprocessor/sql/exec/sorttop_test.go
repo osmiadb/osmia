@@ -126,7 +126,7 @@ func TestASortUnderALimitHoldsTheRowsOfTheLimit(t *testing.T) {
 		acct := newMemAcct(t, nil)
 		tx.points, tx.ranged = map[keys.Kind]int{}, map[keys.Kind]int{}
 		defer func() { tx.points, tx.ranged = nil, nil }()
-		res, err := Execute(tx, acct, planSQL(t, tx, sql, nil, false), nil, &pageTestLeader{})
+		res, err := Execute(tx, acct, planSQL(t, tx, sql, nil, false), nil, &pageTestLeader{}, new(LastInserts))
 		if err != nil {
 			t.Fatalf("%s: %v", sql, err)
 		}
@@ -165,7 +165,7 @@ func TestASortUnderALimitHoldsTheRowsOfTheLimit(t *testing.T) {
 	if res, _, points := run("SELECT id FROM t ORDER BY 1 / (n - n) LIMIT 0"); len(res.Rows) != 0 || points[keys.TableRow] != 0 {
 		t.Errorf("LIMIT 0 gives %d rows and reads %d rows, want 0 and 0", len(res.Rows), points[keys.TableRow])
 	}
-	_, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx, "SELECT id FROM t ORDER BY 1 / (n - n) LIMIT $p1", nil, false), bind.Values(types.Null()), &pageTestLeader{})
+	_, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx, "SELECT id FROM t ORDER BY 1 / (n - n) LIMIT $p1", nil, false), bind.Values(types.Null()), &pageTestLeader{}, new(LastInserts))
 	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidValue {
 		t.Errorf("LIMIT NULL fails with %v, want INVALID_VALUE", err)
 	}
@@ -185,10 +185,12 @@ func TestASortUnderALimitGivesTheFirstRowsOfTheSort(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		tx.Put(k, v)
+		if err := tx.Put(k, v); err != nil {
+			t.Fatal(err)
+		}
 	}
 	run := func(sql string) ([][]types.Value, error) {
-		res, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx, sql, nil, false), nil, &pageTestLeader{})
+		res, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx, sql, nil, false), nil, &pageTestLeader{}, new(LastInserts))
 		return res.Rows, err
 	}
 	for _, order := range []string{"s", "s DESC", "s, k DESC", "k * 2 DESC, s"} {

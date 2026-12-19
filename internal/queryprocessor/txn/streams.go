@@ -90,69 +90,365 @@ import (
 // response holds the completed results. Without events, the record is a
 // mark, as before.
 
-// streamOpKind is the kind of an operation of a transaction on a Stream.
-type streamOpKind uint8
+// eventTxBuffer holds the uncommitted Stream, Queue, Schedule, Consumer, DLQ,
+// and outbox operations of a transaction, along with their accounted size,
+// scheduled-event name state, named receipts, and commit finalizer.
+type eventTxBuffer struct {
+	ops          []eventOp
+	emits        int
+	bytes        int64
+	outbox       map[string]uint64
+	outboxLimits commitrequest.OutboxLimits
+	names        streamNames
+	receipts     map[string]struct{}
+	finish       func(commitrequest.Finalized) error
+	dlq          dlqTaken
+}
 
-const (
-	opEmit streamOpKind = iota + 1
-	opCancel
-	opSettle
-	opTruncate
-	opPurge
-	opRedrive
-	opDeleteDLQ
-	opInsertDLQ
-	opSeek
-	opEmitAsync
-)
+// eventOp is a sealed sum interface of uncommitted operations on Streams,
+// Queues, Schedules, Consumers, DLQs, and the outbox.
+type eventOp interface {
+	acceptEvent(v eventOpVisitor)
+}
 
-// streamOp is an operation of a transaction on a Stream.
-type streamOp struct {
-	kind streamOpKind
-	// stream is the Stream of an EMIT and of a TRUNCATE STREAM, and the
-	// Stream or the Queue of the event of an INSERT INTO dead_letters().
-	// name is the name of the Stream with its namespace, or the name of the
-	// Consumer or the Queue of a
-	// REDRIVE, of a DELETE FROM dead_letters(), of an INSERT INTO
-	// dead_letters(), and the name of the Consumer of a SEEK.
-	stream catalog.ObjectID
-	name   string
-	// event is the event of an EMIT, and schedule when it becomes visible.
-	// def is the definition of the Stream or the Queue whose events built
-	// the typed columns of event, or of the event of insertDLQ, which the
-	// request of the commit sets.
-	event    logentry.StreamEvent
-	schedule commitrequest.Schedule
-	def      catalog.Descriptor
-	// tickAtCommit says that the event of an EMIT is a tick of TRIGGER
-	// SCHEDULE whose scheduled time is the commit time.
+type opEmit struct {
+	stream       catalog.ObjectID
+	name         string
+	objectKind   catalog.ObjectKind
+	event        logentry.StreamEvent
+	schedule     commitrequest.Schedule
+	def          catalog.Descriptor
 	tickAtCommit bool
-	// cancel is the scheduled event that a CANCEL deletes, and settle the
-	// settlement of an ACK, a NAK, or a TERM.
-	cancel commitrequest.StreamCancel
-	settle commitrequest.ConsumerSettle
-	// redrive is the REDRIVE of a REDRIVE FROM dead_letters(), deleteDLQ
-	// the deletion of a DELETE FROM dead_letters(), insertDLQ one event of
-	// an INSERT INTO dead_letters(), and seek the SEEK of a SEEK CONSUMER.
-	redrive   commitrequest.ConsumerRedrive
-	deleteDLQ commitrequest.ConsumerDeleteDLQ
-	insertDLQ commitrequest.ConsumerInsertDLQ
-	seek      commitrequest.ConsumerSeek
-	// tenant is the tenant of a TRUNCATE STREAM or a TRUNCATE QUEUE, the
-	// zero Key for its events with no tenant, and the tenant of a PURGE
-	// TENANT. force is true for a PURGE TENANT FORCE.
-	tenant tenant.Key
-	force  bool
+}
+
+type opEmitAsync struct {
+	stream     catalog.ObjectID
+	name       string
+	objectKind catalog.ObjectKind
+	event      logentry.StreamEvent
+	def        catalog.Descriptor
 	// src and dst are the sender and the receiver of the event of an EMIT
 	// ASYNC INTO, and schema and object the namespace and the name of its
 	// target.
-	src, dst       keyspace.Tenant
-	schema, object string
-	// objectKind is the kind of the object of an EMIT: KindStream,
-	// KindQueue, or KindSchedule for a tick, of a TRUNCATE: KindStream or
-	// KindQueue, or of the owner of the DLQ of an operation on a DLQ:
-	// KindConsumer, KindQueue, or KindSchedule.
+	src, dst keyspace.Tenant
+	schema   string
+	object   string
+}
+
+type opCancel struct {
+	cancel commitrequest.StreamCancel
+}
+
+type opSettle struct {
+	settle commitrequest.ConsumerSettle
+}
+
+type opTruncate struct {
+	stream     catalog.ObjectID
+	name       string
 	objectKind catalog.ObjectKind
+	tenant     tenant.Key
+}
+
+type opPurge struct {
+	tenant tenant.Key
+	force  bool
+}
+
+type opRedrive struct {
+	name       string
+	objectKind catalog.ObjectKind
+	redrive    commitrequest.ConsumerRedrive
+}
+
+type opDeleteDLQ struct {
+	name       string
+	objectKind catalog.ObjectKind
+	deleteDLQ  commitrequest.ConsumerDeleteDLQ
+}
+
+type opInsertDLQ struct {
+	stream     catalog.ObjectID
+	name       string
+	objectKind catalog.ObjectKind
+	def        catalog.Descriptor
+	insertDLQ  commitrequest.ConsumerInsertDLQ
+}
+
+type opSeek struct {
+	name string
+	seek commitrequest.ConsumerSeek
+}
+
+// eventOpCases holds one handler for each eventOp variant.
+//
+//exhaustruct:enforce
+type eventOpCases[R any] struct {
+	emit      func(*opEmit) R
+	emitAsync func(*opEmitAsync) R
+	cancel    func(opCancel) R
+	settle    func(opSettle) R
+	truncate  func(opTruncate) R
+	purge     func(opPurge) R
+	redrive   func(*opRedrive) R
+	deleteDLQ func(*opDeleteDLQ) R
+	insertDLQ func(*opInsertDLQ) R
+	seek      func(opSeek) R
+}
+
+// matchEventOp runs the handler in c matching the concrete eventOp variant.
+func matchEventOp[R any](op eventOp, c eventOpCases[R]) R {
+	m := &eventOpMatcher[R]{cases: c}
+	op.acceptEvent(m)
+	return m.out
+}
+
+type eventOpVisitor interface {
+	emit(*opEmit)
+	emitAsync(*opEmitAsync)
+	cancel(opCancel)
+	settle(opSettle)
+	truncate(opTruncate)
+	purge(opPurge)
+	redrive(*opRedrive)
+	deleteDLQ(*opDeleteDLQ)
+	insertDLQ(*opInsertDLQ)
+	seek(opSeek)
+}
+
+type eventOpMatcher[R any] struct {
+	cases eventOpCases[R]
+	out   R
+}
+
+func (m *eventOpMatcher[R]) emit(op *opEmit)           { m.out = m.cases.emit(op) }
+func (m *eventOpMatcher[R]) emitAsync(op *opEmitAsync) { m.out = m.cases.emitAsync(op) }
+func (m *eventOpMatcher[R]) cancel(op opCancel)        { m.out = m.cases.cancel(op) }
+func (m *eventOpMatcher[R]) settle(op opSettle)        { m.out = m.cases.settle(op) }
+func (m *eventOpMatcher[R]) truncate(op opTruncate)    { m.out = m.cases.truncate(op) }
+func (m *eventOpMatcher[R]) purge(op opPurge)          { m.out = m.cases.purge(op) }
+func (m *eventOpMatcher[R]) redrive(op *opRedrive)     { m.out = m.cases.redrive(op) }
+func (m *eventOpMatcher[R]) deleteDLQ(op *opDeleteDLQ) { m.out = m.cases.deleteDLQ(op) }
+func (m *eventOpMatcher[R]) insertDLQ(op *opInsertDLQ) { m.out = m.cases.insertDLQ(op) }
+func (m *eventOpMatcher[R]) seek(op opSeek)            { m.out = m.cases.seek(op) }
+
+func (op *opEmit) acceptEvent(v eventOpVisitor)      { v.emit(op) }
+func (op *opEmitAsync) acceptEvent(v eventOpVisitor) { v.emitAsync(op) }
+func (op opCancel) acceptEvent(v eventOpVisitor)     { v.cancel(op) }
+func (op opSettle) acceptEvent(v eventOpVisitor)     { v.settle(op) }
+func (op opTruncate) acceptEvent(v eventOpVisitor)   { v.truncate(op) }
+func (op opPurge) acceptEvent(v eventOpVisitor)      { v.purge(op) }
+func (op *opRedrive) acceptEvent(v eventOpVisitor)   { v.redrive(op) }
+func (op *opDeleteDLQ) acceptEvent(v eventOpVisitor) { v.deleteDLQ(op) }
+func (op *opInsertDLQ) acceptEvent(v eventOpVisitor) { v.insertDLQ(op) }
+func (op opSeek) acceptEvent(v eventOpVisitor)       { v.seek(op) }
+
+// DrainOp is a read-only value projection of an uncommitted event operation
+// used to check whether a tenant is drained before PURGE TENANT.
+type DrainOp interface {
+	drainOp()
+	acceptDrain(v drainOpVisitor)
+}
+
+// DrainPurge projects a PURGE TENANT [FORCE] operation.
+type DrainPurge struct {
+	Tenant tenant.Key
+	Force  bool
+}
+
+// DrainTruncate projects a TRUNCATE STREAM or TRUNCATE QUEUE operation.
+type DrainTruncate struct {
+	Stream catalog.ObjectID
+	Tenant tenant.Key
+}
+
+// DrainEmitAsync projects an EMIT ASYNC INTO operation with its sender tenant.
+type DrainEmitAsync struct {
+	Src keyspace.Tenant
+}
+
+// DrainEmit projects an EMIT or TRIGGER SCHEDULE operation with whether the
+// event may still be scheduled at commit pre-evaluated against the transaction
+// time.
+type DrainEmit struct {
+	Stream         catalog.ObjectID
+	Tenant         keyspace.Tenant
+	MayBeScheduled bool
+}
+
+// DrainInsertDLQ projects an INSERT INTO dead_letters() operation.
+type DrainInsertDLQ struct {
+	Stream   catalog.ObjectID
+	Consumer catalog.ObjectID
+	Tenant   keyspace.Tenant
+}
+
+// DrainDeleteDLQ projects a DELETE FROM dead_letters() operation.
+type DrainDeleteDLQ struct {
+	Consumer catalog.ObjectID
+	Tenant   keyspace.Tenant
+	Count    uint64
+}
+
+// DrainRedrive projects a REDRIVE FROM dead_letters() operation.
+type DrainRedrive struct {
+	Consumer catalog.ObjectID
+	Tenant   keyspace.Tenant
+	Count    uint64
+}
+
+// DrainCancel projects a CANCEL operation.
+type DrainCancel struct {
+	Stream catalog.ObjectID
+	Tenant keyspace.Tenant
+}
+
+// DrainSettle projects an ACK, NAK, DEFER, or TERM operation.
+type DrainSettle struct {
+	Consumer catalog.ObjectID
+	Tenant   keyspace.Tenant
+	Action   commitrequest.SettleAction
+}
+
+// DrainSeek projects a SEEK CONSUMER operation.
+type DrainSeek struct {
+	Tenant keyspace.Tenant
+}
+
+func (DrainPurge) drainOp()     {}
+func (DrainTruncate) drainOp()  {}
+func (DrainEmitAsync) drainOp() {}
+func (DrainEmit) drainOp()      {}
+func (DrainInsertDLQ) drainOp() {}
+func (DrainDeleteDLQ) drainOp() {}
+func (DrainRedrive) drainOp()   {}
+func (DrainCancel) drainOp()    {}
+func (DrainSettle) drainOp()    {}
+func (DrainSeek) drainOp()      {}
+
+// DrainOpCases holds one handler for each DrainOp variant.
+//
+//exhaustruct:enforce
+type DrainOpCases[R any] struct {
+	Purge     func(DrainPurge) R
+	Truncate  func(DrainTruncate) R
+	EmitAsync func(DrainEmitAsync) R
+	Emit      func(DrainEmit) R
+	InsertDLQ func(DrainInsertDLQ) R
+	DeleteDLQ func(DrainDeleteDLQ) R
+	Redrive   func(DrainRedrive) R
+	Cancel    func(DrainCancel) R
+	Settle    func(DrainSettle) R
+	Seek      func(DrainSeek) R
+}
+
+// MatchDrainOp runs the handler in c matching the concrete DrainOp variant.
+func MatchDrainOp[R any](op DrainOp, c DrainOpCases[R]) R {
+	m := &drainMatcher[R]{cases: c}
+	op.acceptDrain(m)
+	return m.out
+}
+
+type drainOpVisitor interface {
+	purge(DrainPurge)
+	truncate(DrainTruncate)
+	emitAsync(DrainEmitAsync)
+	emit(DrainEmit)
+	insertDLQ(DrainInsertDLQ)
+	deleteDLQ(DrainDeleteDLQ)
+	redrive(DrainRedrive)
+	cancel(DrainCancel)
+	settle(DrainSettle)
+	seek(DrainSeek)
+}
+
+type drainMatcher[R any] struct {
+	cases DrainOpCases[R]
+	out   R
+}
+
+func (m *drainMatcher[R]) purge(op DrainPurge)         { m.out = m.cases.Purge(op) }
+func (m *drainMatcher[R]) truncate(op DrainTruncate)   { m.out = m.cases.Truncate(op) }
+func (m *drainMatcher[R]) emitAsync(op DrainEmitAsync) { m.out = m.cases.EmitAsync(op) }
+func (m *drainMatcher[R]) emit(op DrainEmit)           { m.out = m.cases.Emit(op) }
+func (m *drainMatcher[R]) insertDLQ(op DrainInsertDLQ) { m.out = m.cases.InsertDLQ(op) }
+func (m *drainMatcher[R]) deleteDLQ(op DrainDeleteDLQ) { m.out = m.cases.DeleteDLQ(op) }
+func (m *drainMatcher[R]) redrive(op DrainRedrive)     { m.out = m.cases.Redrive(op) }
+func (m *drainMatcher[R]) cancel(op DrainCancel)       { m.out = m.cases.Cancel(op) }
+func (m *drainMatcher[R]) settle(op DrainSettle)       { m.out = m.cases.Settle(op) }
+func (m *drainMatcher[R]) seek(op DrainSeek)           { m.out = m.cases.Seek(op) }
+
+func (op DrainPurge) acceptDrain(v drainOpVisitor)     { v.purge(op) }
+func (op DrainTruncate) acceptDrain(v drainOpVisitor)  { v.truncate(op) }
+func (op DrainEmitAsync) acceptDrain(v drainOpVisitor) { v.emitAsync(op) }
+func (op DrainEmit) acceptDrain(v drainOpVisitor)      { v.emit(op) }
+func (op DrainInsertDLQ) acceptDrain(v drainOpVisitor) { v.insertDLQ(op) }
+func (op DrainDeleteDLQ) acceptDrain(v drainOpVisitor) { v.deleteDLQ(op) }
+func (op DrainRedrive) acceptDrain(v drainOpVisitor)   { v.redrive(op) }
+func (op DrainCancel) acceptDrain(v drainOpVisitor)    { v.cancel(op) }
+func (op DrainSettle) acceptDrain(v drainOpVisitor)    { v.settle(op) }
+func (op DrainSeek) acceptDrain(v drainOpVisitor)      { v.seek(op) }
+
+// UncommittedDrainOps returns read-only DrainOp projections of the
+// uncommitted event operations of t in statement order.
+func (t *Tx) UncommittedDrainOps() []DrainOp {
+	if len(t.events.ops) == 0 {
+		return nil
+	}
+	cases := eventOpCases[DrainOp]{
+		emit: func(op *opEmit) DrainOp {
+			return DrainEmit{
+				Stream:         op.stream,
+				Tenant:         eventTenant(op.event.HasTenant, op.event.TenantTypeID, op.event.Tenant),
+				MayBeScheduled: t.mayBeScheduled(op.schedule),
+			}
+		},
+		emitAsync: func(op *opEmitAsync) DrainOp {
+			return DrainEmitAsync{Src: op.src}
+		},
+		cancel: func(op opCancel) DrainOp {
+			return DrainCancel{Stream: catalog.ObjectID(op.cancel.Stream), Tenant: op.cancel.Tenant}
+		},
+		settle: func(op opSettle) DrainOp {
+			return DrainSettle{Consumer: catalog.ObjectID(op.settle.Consumer), Tenant: op.settle.Tenant, Action: op.settle.Action}
+		},
+		truncate: func(op opTruncate) DrainOp {
+			return DrainTruncate{Stream: op.stream, Tenant: op.tenant}
+		},
+		purge: func(op opPurge) DrainOp {
+			return DrainPurge{Tenant: op.tenant, Force: op.force}
+		},
+		redrive: func(op *opRedrive) DrainOp {
+			return DrainRedrive{
+				Consumer: catalog.ObjectID(op.redrive.Consumer),
+				Tenant:   op.redrive.Tenant,
+				Count:    uint64(len(op.redrive.Items)),
+			}
+		},
+		deleteDLQ: func(op *opDeleteDLQ) DrainOp {
+			return DrainDeleteDLQ{
+				Consumer: catalog.ObjectID(op.deleteDLQ.Consumer),
+				Tenant:   op.deleteDLQ.Tenant,
+				Count:    uint64(len(op.deleteDLQ.Items)),
+			}
+		},
+		insertDLQ: func(op *opInsertDLQ) DrainOp {
+			e := op.insertDLQ.Event
+			return DrainInsertDLQ{
+				Stream:   op.stream,
+				Consumer: catalog.ObjectID(op.insertDLQ.Consumer),
+				Tenant:   eventTenant(e.HasTenant, e.TenantTypeID, e.Tenant),
+			}
+		},
+		seek: func(op opSeek) DrainOp {
+			return DrainSeek{Tenant: op.seek.Tenant}
+		},
+	}
+	out := make([]DrainOp, len(t.events.ops))
+	for i, op := range t.events.ops {
+		out[i] = matchEventOp(op, cases)
+	}
+	return out
 }
 
 // streamNames is what the EMITs and the CANCELs of a transaction did to the
@@ -236,16 +532,16 @@ func (t *Tx) Emit(id catalog.ObjectID, kind catalog.ObjectKind, name string, e l
 	if err := t.acct.WriteOfSize(nil, size); err != nil {
 		return Emitted{}, err
 	}
-	t.streamOps = append(t.streamOps, streamOp{kind: opEmit, stream: id, name: name, objectKind: kind, event: e, schedule: sch})
+	t.events.ops = append(t.events.ops, &opEmit{stream: id, name: name, objectKind: kind, event: e, schedule: sch})
 	if e.HasName && t.mayBeScheduled(sch) {
-		if t.names.named == nil {
-			t.names.named = map[string]namedEvent{}
+		if t.events.names.named == nil {
+			t.events.names.named = map[string]namedEvent{}
 		}
-		t.names.named[string(nameKey)] = namedEvent{idKey: string(idKey), receipt: rc}
+		t.events.names.named[string(nameKey)] = namedEvent{idKey: string(idKey), receipt: rc}
 	}
-	t.emits++
-	t.streamBytes += int64(size)
-	return Emitted{Index: t.emits - 1, Receipt: receipt}, nil
+	t.events.emits++
+	t.events.bytes += int64(size)
+	return Emitted{Index: t.events.emits - 1, Receipt: receipt}, nil
 }
 
 // Trigger adds the tick e to the Schedule id, whose name with its namespace
@@ -261,10 +557,10 @@ func (t *Tx) Trigger(id catalog.ObjectID, name string, e logentry.StreamEvent, a
 	if err := t.acct.WriteOfSize(nil, size); err != nil {
 		return Emitted{}, err
 	}
-	t.streamOps = append(t.streamOps, streamOp{kind: opEmit, stream: id, name: name, objectKind: catalog.KindSchedule, event: e, tickAtCommit: atCommit})
-	t.emits++
-	t.streamBytes += int64(size)
-	return Emitted{Index: t.emits - 1}, nil
+	t.events.ops = append(t.events.ops, &opEmit{stream: id, name: name, objectKind: catalog.KindSchedule, event: e, tickAtCommit: atCommit})
+	t.events.emits++
+	t.events.bytes += int64(size)
+	return Emitted{Index: t.events.emits - 1}, nil
 }
 
 // mayBeScheduled reports whether an event with the schedule sch can still be
@@ -296,8 +592,8 @@ func (t *Tx) nameTaken(id catalog.ObjectID, tn keyspace.Tenant, key []byte, src 
 // emitted the event; otherwise the receipt of ev has no token. found is
 // false when no such event is scheduled, as t sees it.
 func (t *Tx) namedEvent(id catalog.ObjectID, tn keyspace.Tenant, key []byte, src catalog.ReadSource) (ev namedEvent, own, found bool, err error) {
-	if ev, ok := t.names.named[string(key)]; ok {
-		if _, gone := t.names.canceled[ev.idKey]; !gone {
+	if ev, ok := t.events.names.named[string(key)]; ok {
+		if _, gone := t.events.names.canceled[ev.idKey]; !gone {
 			return ev, true, true, nil
 		}
 	}
@@ -313,7 +609,7 @@ func (t *Tx) namedEvent(id catalog.ObjectID, tn keyspace.Tenant, key []byte, src
 	if err != nil {
 		return namedEvent{}, false, false, err
 	}
-	if _, gone := t.names.canceled[string(idKey)]; gone {
+	if _, gone := t.events.names.canceled[string(idKey)]; gone {
 		return namedEvent{}, false, false, nil
 	}
 	ev = namedEvent{idKey: string(idKey), receipt: streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: id, EventID: eventID, Tenant: tn}}
@@ -321,7 +617,7 @@ func (t *Tx) namedEvent(id catalog.ObjectID, tn keyspace.Tenant, key []byte, src
 }
 
 // Emits returns the number of the events that t emitted.
-func (t *Tx) Emits() int { return t.emits }
+func (t *Tx) Emits() int { return t.events.emits }
 
 // Cancel deletes the scheduled event that the receipt r names at the commit
 // of t: the event of the Stream r.ObjectID with the ID and the tenant of r.
@@ -342,11 +638,11 @@ func (t *Tx) Cancel(r streamkey.Receipt) error {
 	if err := t.writeStreamOp(size); err != nil {
 		return err
 	}
-	if t.names.canceled == nil {
-		t.names.canceled = map[string]struct{}{}
+	if t.events.names.canceled == nil {
+		t.events.names.canceled = map[string]struct{}{}
 	}
-	t.names.canceled[string(idKey)] = struct{}{}
-	t.streamOps = append(t.streamOps, streamOp{kind: opCancel, cancel: op})
+	t.events.names.canceled[string(idKey)] = struct{}{}
+	t.events.ops = append(t.events.ops, opCancel{cancel: op})
 	return nil
 }
 
@@ -451,11 +747,11 @@ func (t *Tx) TruncateQueue(id catalog.ObjectID, name string, tn tenant.Key) {
 // truncate deletes the events of the tenant tn of the Stream or the Queue
 // id, of the kind kind, at the commit of t.
 func (t *Tx) truncate(id catalog.ObjectID, name string, tn tenant.Key, kind catalog.ObjectKind) {
-	t.streamOps = append(t.streamOps, streamOp{kind: opTruncate, stream: id, name: name, tenant: tn, objectKind: kind})
-	if t.dlq.truncated == nil {
-		t.dlq.truncated = map[streamTenant]struct{}{}
+	t.events.ops = append(t.events.ops, opTruncate{stream: id, name: name, tenant: tn, objectKind: kind})
+	if t.events.dlq.truncated == nil {
+		t.events.dlq.truncated = map[streamTenant]struct{}{}
 	}
-	t.dlq.truncated[streamTenant{stream: id, tenant: KeyTenant(tn)}] = struct{}{}
+	t.events.dlq.truncated[streamTenant{stream: id, tenant: KeyTenant(tn)}] = struct{}{}
 }
 
 // PurgeStreams deletes the events of the tenant tn, and every key of each
@@ -466,11 +762,11 @@ func (t *Tx) truncate(id catalog.ObjectID, name string, tn tenant.Key, kind cata
 // the tenant has events that are not finished in the state of the commit
 // after the operations of t before the PURGE TENANT.
 func (t *Tx) PurgeStreams(tn tenant.Key, force bool) {
-	t.streamOps = append(t.streamOps, streamOp{kind: opPurge, tenant: tn, force: force})
-	if t.dlq.purged == nil {
-		t.dlq.purged = map[keyspace.Tenant]struct{}{}
+	t.events.ops = append(t.events.ops, opPurge{tenant: tn, force: force})
+	if t.events.dlq.purged == nil {
+		t.events.dlq.purged = map[keyspace.Tenant]struct{}{}
 	}
-	t.dlq.purged[KeyTenant(tn)] = struct{}{}
+	t.events.dlq.purged[KeyTenant(tn)] = struct{}{}
 }
 
 // UseStream records that a statement of t used the definition of the Stream
@@ -498,7 +794,7 @@ func (t *Tx) UseSchedule(id catalog.ObjectID, schema, object string) {
 // writes of t hold no event, so the event is the one at the snapshot. It
 // fails at once when t failed before.
 func (t *Tx) StreamEvent(key []byte, pos uint64) ([]byte, error) {
-	if err := t.Failed(); err != nil {
+	if err := t.CheckLive(); err != nil {
 		return nil, err
 	}
 	id, _, _, err := streamkey.DecodeStreamEventPrefix(key)
@@ -513,7 +809,7 @@ func (t *Tx) StreamEvent(key []byte, pos uint64) ([]byte, error) {
 // key, a key of the shard that names the tenant of the event, does not
 // choose the shard. It fails at once when t failed before.
 func (t *Tx) StreamEventAt(streamID logentry.StreamID, _ []byte, pos uint64) ([]byte, error) {
-	if err := t.Failed(); err != nil {
+	if err := t.CheckLive(); err != nil {
 		return nil, err
 	}
 	return t.snapshot.StreamEvent(streamID, pos)
@@ -524,7 +820,7 @@ func (t *Tx) StreamEventAt(streamID logentry.StreamID, _ []byte, pos uint64) ([]
 // results of t with them. It runs while the Adjudicator decides no other
 // request, so it does a bounded amount of work, and reads no state. When it
 // fails, t does not commit, and the commit returns its error.
-func (t *Tx) Finish(fn func(commitrequest.Finalized) error) { t.finish = fn }
+func (t *Tx) Finish(fn func(commitrequest.Finalized) error) { t.events.finish = fn }
 
 // buildStreamOps returns the operations of t on the Streams, built in the
 // catalog c of the state view. b is nil for the request that Request
@@ -533,68 +829,49 @@ func (t *Tx) Finish(fn func(commitrequest.Finalized) error) { t.finish = fn }
 // dead_letters(). BuildAgain gives b, which builds each event again whose
 // Stream or Queue has another definition in c, as eventAgain says.
 func (t *Tx) buildStreamOps(view State, c catalog.Reader, version logentry.LSN, b Builder) ([]commitrequest.StreamOp, error) {
-	if len(t.streamOps) == 0 {
+	if len(t.events.ops) == 0 {
 		return nil, nil
 	}
-	ops := make([]commitrequest.StreamOp, 0, len(t.streamOps))
+	ops := make([]commitrequest.StreamOp, 0, len(t.events.ops))
 	limits := map[catalog.ObjectID]eventDef{}
 	var all catalogObjects
 	listed := false
-	for i := range t.streamOps {
-		op := &t.streamOps[i]
-		switch op.kind {
-		case opEmit:
-			l, err := t.eventDefAt(op, &op.event, limits, c, op.objectKind, b)
+	cases := eventOpCases[error]{
+		emit: func(op *opEmit) error {
+			l, err := t.eventDefAt(op.stream, op.name, op.objectKind, &op.def, &op.event, limits, c, op.objectKind, b)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(op.stream), Name: op.name, Limits: l.limits, Event: op.event, Schedule: op.schedule, TickAtCommit: op.tickAtCommit})
-		case opEmitAsync:
-			if _, err := t.eventDefAt(op, &op.event, limits, c, op.objectKind, b); err != nil {
-				return nil, err
+			return nil
+		},
+		emitAsync: func(op *opEmitAsync) error {
+			if _, err := t.eventDefAt(op.stream, op.name, op.objectKind, &op.def, &op.event, limits, c, op.objectKind, b); err != nil {
+				return err
 			}
 			ops = append(ops, outboxEmit(op, version))
-		case opCancel:
+			return nil
+		},
+		cancel: func(op opCancel) error {
 			ops = append(ops, op.cancel)
-		case opSettle:
+			return nil
+		},
+		settle: func(op opSettle) error {
 			ops = append(ops, op.settle)
-		case opRedrive:
-			if err := objectExists(c, catalog.ObjectID(op.redrive.Consumer), op.objectKind, op.name); err != nil {
-				return nil, err
-			}
-			ops = append(ops, op.redrive)
-		case opDeleteDLQ:
-			if err := objectExists(c, catalog.ObjectID(op.deleteDLQ.Consumer), op.objectKind, op.name); err != nil {
-				return nil, err
-			}
-			ops = append(ops, op.deleteDLQ)
-		case opInsertDLQ:
-			if err := objectExists(c, catalog.ObjectID(op.insertDLQ.Consumer), op.objectKind, op.name); err != nil {
-				return nil, err
-			}
-			eventsKind := catalog.KindStream
-			if op.objectKind == catalog.KindQueue {
-				eventsKind = catalog.KindQueue
-			}
-			if _, err := t.eventDefAt(op, &op.insertDLQ.Event, limits, c, eventsKind, b); err != nil {
-				return nil, err
-			}
-			ops = append(ops, op.insertDLQ)
-		case opSeek:
-			if err := objectExists(c, catalog.ObjectID(op.seek.Consumer), catalog.KindConsumer, op.name); err != nil {
-				return nil, err
-			}
-			ops = append(ops, op.seek)
-		case opTruncate:
+			return nil
+		},
+		truncate: func(op opTruncate) error {
 			if err := objectExists(c, op.stream, op.objectKind, op.name); err != nil {
-				return nil, err
+				return err
 			}
 			ops = append(ops, commitrequest.StreamTruncate{Stream: op.stream, Tenant: KeyTenant(op.tenant)})
-		case opPurge:
+			return nil
+		},
+		purge: func(op opPurge) error {
 			if !listed {
 				var err error
 				if all, err = objects(view, c); err != nil {
-					return nil, err
+					return err
 				}
 				listed = true
 			}
@@ -604,6 +881,47 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader, version logentry.LSN, 
 			for _, ev := range all.tenantEvents(typeID) {
 				ops = append(ops, commitrequest.StreamPurgeTenant{Stream: ev, TenantTypeID: ids.TenantTypeID(typeID), Tenant: id})
 			}
+			return nil
+		},
+		redrive: func(op *opRedrive) error {
+			if err := objectExists(c, catalog.ObjectID(op.redrive.Consumer), op.objectKind, op.name); err != nil {
+				return err
+			}
+			ops = append(ops, op.redrive)
+			return nil
+		},
+		deleteDLQ: func(op *opDeleteDLQ) error {
+			if err := objectExists(c, catalog.ObjectID(op.deleteDLQ.Consumer), op.objectKind, op.name); err != nil {
+				return err
+			}
+			ops = append(ops, op.deleteDLQ)
+			return nil
+		},
+		insertDLQ: func(op *opInsertDLQ) error {
+			if err := objectExists(c, catalog.ObjectID(op.insertDLQ.Consumer), op.objectKind, op.name); err != nil {
+				return err
+			}
+			eventsKind := catalog.KindStream
+			if op.objectKind == catalog.KindQueue {
+				eventsKind = catalog.KindQueue
+			}
+			if _, err := t.eventDefAt(op.stream, op.name, op.objectKind, &op.def, &op.insertDLQ.Event, limits, c, eventsKind, b); err != nil {
+				return err
+			}
+			ops = append(ops, op.insertDLQ)
+			return nil
+		},
+		seek: func(op opSeek) error {
+			if err := objectExists(c, catalog.ObjectID(op.seek.Consumer), catalog.KindConsumer, op.name); err != nil {
+				return err
+			}
+			ops = append(ops, op.seek)
+			return nil
+		},
+	}
+	for _, op := range t.events.ops {
+		if err := matchEventOp(op, cases); err != nil {
+			return nil, err
 		}
 	}
 	return ops, nil
@@ -656,67 +974,66 @@ func eventLimits(c catalog.Reader, id catalog.ObjectID, kind catalog.ObjectKind,
 }
 
 // eventDefAt returns the definition in the catalog c of the Stream or the
-// Queue of the events of op, an EMIT or an INSERT INTO dead_letters(),
-// of the kind kind, and keeps it in limits for the later operations
-// on the object. With b, it builds ev, the event of op, again with that
-// definition, as eventAgain says. Without b, the request that Request gives
-// built ev with c, and op keeps that definition when it has none.
-func (t *Tx) eventDefAt(op *streamOp, ev *logentry.StreamEvent, limits map[catalog.ObjectID]eventDef, c catalog.Reader, kind catalog.ObjectKind, b Builder) (eventDef, error) {
-	l, ok := limits[op.stream]
+// Queue of the events of an EMIT, EMIT ASYNC INTO, or INSERT INTO
+// dead_letters(), of the kind kind, and keeps it in limits for the later
+// operations on the object. With b, it builds ev again with that definition,
+// as eventAgain says. Without b, the request that Request gives built ev with
+// c, and def keeps that definition when it has none.
+func (t *Tx) eventDefAt(stream catalog.ObjectID, name string, objectKind catalog.ObjectKind, def *catalog.Descriptor, ev *logentry.StreamEvent, limits map[catalog.ObjectID]eventDef, c catalog.Reader, kind catalog.ObjectKind, b Builder) (eventDef, error) {
+	l, ok := limits[stream]
 	if !ok {
 		var err error
-		if l, err = eventLimits(c, op.stream, kind, op.name); err != nil {
+		if l, err = eventLimits(c, stream, kind, name); err != nil {
 			return eventDef{}, err
 		}
-		limits[op.stream] = l
+		limits[stream] = l
 	}
 	switch {
 	case b != nil:
-		if err := t.eventAgain(op, ev, l, b); err != nil {
+		if err := t.eventAgain(stream, name, objectKind, def, ev, l, b); err != nil {
 			return eventDef{}, err
 		}
-	case op.def == nil:
-		op.def = l.def
+	case *def == nil:
+		*def = l.def
 	}
 	return l, nil
 }
 
-// eventAgain builds ev, the event of op, an EMIT or an INSERT INTO
-// dead_letters(), again through b with the definition d of its Stream or
+// eventAgain builds ev again through b with the definition d of its Stream or
 // Queue in the catalog of the commit, when the definition that built the
-// event is another, and keeps the event in ev and d in op: a later commit
+// event is another, and keeps the event in ev and d in def: a later commit
 // builds the event again from them. The writes of t count the new size of
 // the event. It fails with DefinitionChanged when b finds a new rule on the
 // event, and fails when the event does not build, or the writes grow over
 // their limit: t then must not commit.
-func (t *Tx) eventAgain(op *streamOp, ev *logentry.StreamEvent, d eventDef, b Builder) error {
-	if op.def == nil {
-		return fmt.Errorf("build the event of the %s %s again: the request of the transaction gave no definition that built it", op.objectKind, op.name)
+func (t *Tx) eventAgain(stream catalog.ObjectID, name string, objectKind catalog.ObjectKind, def *catalog.Descriptor, ev *logentry.StreamEvent, d eventDef, b Builder) error {
+	if *def == nil {
+		return fmt.Errorf("build the event of the %s %s again: the request of the transaction gave no definition that built it", objectKind, name)
 	}
 	if _, ok := d.def.(*catalog.Schedule); ok {
 		// A tick has no column, so a change of the Schedule builds it the
 		// same.
-		op.def = d.def
+		*def = d.def
 		return nil
 	}
-	same, known := d.same[op.def]
+	same, known := d.same[*def]
 	if !known {
 		var err error
-		if same, err = sameDefinition(op.def, d.def); err != nil {
+		if same, err = sameDefinition(*def, d.def); err != nil {
 			return err
 		}
-		d.same[op.def] = same
+		d.same[*def] = same
 	}
 	if same {
 		return nil
 	}
-	old, ok := catalog.EventsOf(op.def)
+	old, ok := catalog.EventsOf(*def)
 	if !ok {
-		return fmt.Errorf("build the event of the %s %s again: the definition that built it has the type %T", op.objectKind, op.name, op.def)
+		return fmt.Errorf("build the event of the %s %s again: the definition that built it has the type %T", objectKind, name, *def)
 	}
-	e, err := b.Event(old, catalog.StreamRef{Kind: op.objectKind, ID: op.stream, Events: d.events, Name: op.name}, *ev)
+	e, err := b.Event(old, catalog.StreamRef{Kind: objectKind, ID: stream, Events: d.events, Name: name}, *ev)
 	if errors.Is(err, ErrNewRule) {
-		return DefinitionChanged{Read: t.definitionRead(op.stream, t.firstUse(op.stream))}
+		return DefinitionChanged{Read: t.definitionRead(stream, t.firstUse(stream))}
 	}
 	if err != nil {
 		return err
@@ -729,8 +1046,8 @@ func (t *Tx) eventAgain(op *streamOp, ev *logentry.StreamEvent, d eventDef, b Bu
 	case grown < 0:
 		t.acct.UnwriteOfSize(nil, -grown)
 	}
-	t.streamBytes += int64(len(e.Payload) - len(ev.Payload))
-	*ev, op.def = e, d.def
+	t.events.bytes += int64(len(e.Payload) - len(ev.Payload))
+	*ev, *def = e, d.def
 	return nil
 }
 
@@ -771,7 +1088,7 @@ func hasEmit(ops []commitrequest.StreamOp) bool {
 // whose names it found free, so the commit would not agree with the results
 // of t.
 func (t *Tx) finalize() func(commitrequest.Finalized) ([]logentry.Mutation, error) {
-	finish, record, response := t.finish, t.record, t.response
+	finish, record, response := t.events.finish, t.idem.mark, t.idem.response
 	return func(f commitrequest.Finalized) ([]logentry.Mutation, error) {
 		for i, a := range f.Emits {
 			if a.Ignored {
@@ -783,7 +1100,8 @@ func (t *Tx) finalize() func(commitrequest.Finalized) ([]logentry.Mutation, erro
 				return nil, err
 			}
 		}
-		if record == nil {
+		rec, hasRecord := record.Get()
+		if !hasRecord {
 			return nil, nil
 		}
 		suffix := opt.None[[]byte]()
@@ -794,7 +1112,7 @@ func (t *Tx) finalize() func(commitrequest.Finalized) ([]logentry.Mutation, erro
 			}
 			suffix = opt.Some(r)
 		}
-		return []logentry.Mutation{logentry.TablePut{Key: record.Key, Value: record.FillLeaderTime(f.CommitTime, suffix)}}, nil
+		return []logentry.Mutation{logentry.TablePut{Key: rec.Key, Value: rec.FillLeaderTime(f.CommitTime, suffix)}}, nil
 	}
 }
 

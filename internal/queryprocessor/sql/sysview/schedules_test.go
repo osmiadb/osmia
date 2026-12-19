@@ -88,7 +88,9 @@ func TestSystemScheduleStatsShowsTheFiringAndTheTicks(t *testing.T) {
 	schedule(52, "b_paused", true)
 	schedule(53, "c_new", false)
 	state := func(id catalog.ObjectID, st streamkey.ScheduleState) {
-		s.Put(streamkey.ScheduleStateKey(id), streamkey.EncodeScheduleState(st))
+		if err := s.Put(streamkey.ScheduleStateKey(id), streamkey.EncodeScheduleState(st)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	state(51, streamkey.ScheduleState{
 		HasLastScheduled: true, LastScheduledMicros: ids.EpochMicros(start.Add(150 * time.Second).UnixMicro()),
@@ -99,7 +101,7 @@ func TestSystemScheduleStatsShowsTheFiringAndTheTicks(t *testing.T) {
 		SkippedMissedCount: 1, LastSkipReason: streamkey.SkipMissed, BlockedReason: streamkey.BlockedBufferFull,
 	})
 	ticks := events{visible: 2, visibleBytes: 1 << 19, oldest: start.Add(time.Minute).UnixMicro()}
-	putShard(s, 51, ticks)
+	putShard(t, s, 51, ticks)
 	if err := putTenant(s, 51, keyspace.NoTenant(), 0, ticks); err != nil {
 		t.Fatal(err)
 	}
@@ -107,10 +109,14 @@ func TestSystemScheduleStatsShowsTheFiringAndTheTicks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.Put(key, consumerkey.EncodeConsumerTenantStats(consumerkey.ConsumerTenantStats{InStream: consumerkey.ConsumerBandCounts{
+	if err := s.Put(key, consumerkey.EncodeConsumerTenantStats(consumerkey.ConsumerTenantStats{InStream: consumerkey.ConsumerBandCounts{
 		PendingCount: 1, DeliveringCount: 1, OldestPendingAt: ids.EpochMicros(start.Add(time.Minute).UnixMicro()),
-	}}))
-	s.Put(consumerkey.ConsumerShardMetaKey(51), consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{ShardDLQCount: 2, ShardDLQBytes: 128, DLQDroppedCount: 3}))
+	}})); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(consumerkey.ConsumerShardMetaKey(51), consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{ShardDLQCount: 2, ShardDLQBytes: 128, DLQDroppedCount: 3})); err != nil {
+		t.Fatal(err)
+	}
 	c := s.context(t, "")
 	c.Now = start.Add(4 * time.Minute)
 	c.Server.ConsumerWorkers = func(id catalog.ObjectID) uint64 { return uint64(id) - 50 }

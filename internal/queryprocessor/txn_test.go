@@ -474,12 +474,28 @@ func TestAScanReadsTheWritesOfTheTransactionInTheOrderOfTheKeys(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	tx.Put([]byte("a"), []byte("a1"))
-	tx.Put([]byte("d"), []byte("d1"))
-	tx.Put([]byte("c"), []byte("c1"))
-	tx.Delete([]byte("f"))
-	tx.Put([]byte("g"), []byte("g1"))
-	tx.Delete([]byte("x"))
+	for _, op := range []struct {
+		key string
+		val []byte
+		del bool
+	}{
+		{"a", []byte("a1"), false},
+		{"d", []byte("d1"), false},
+		{"c", []byte("c1"), false},
+		{"f", nil, true},
+		{"g", []byte("g1"), false},
+		{"x", nil, true},
+	} {
+		var err error
+		if op.del {
+			err = tx.Delete([]byte(op.key))
+		} else {
+			err = tx.Put([]byte(op.key), op.val)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	scan := func(lower, upper string) string {
 		var got []string
 		var up []byte

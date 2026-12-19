@@ -224,6 +224,8 @@ type Interactive struct {
 	err error
 	// steps is the number of the statements that ran.
 	steps int
+	// inserts holds the last inserted row per table for last_insert_value().
+	inserts exec.LastInserts
 	// key is the idempotency key of the transaction, or nil.
 	key *keyOfInteractive
 	// readOnly is the ReadOnly of the Begin of the transaction.
@@ -295,7 +297,7 @@ func (it *Interactive) run(s Step, deferred error) (exec.Result, error) {
 			return exec.Result{}, err
 		}
 	}
-	res, err := execute(it.tx, it.p.plans, i, parsed, s, page, it.p.lead, it.readOnly, deferred, nil)
+	res, err := execute(it.tx, it.p.plans, i, parsed, s, page, it.p.lead, it.readOnly, deferred, nil, &it.inserts)
 	if err == nil && changes {
 		err = it.checkFence()
 	}
@@ -343,7 +345,7 @@ func (it *Interactive) CommitSteps(steps []Step, fit func([]exec.Result) error) 
 		}
 		results[j] = res
 	}
-	err := it.tx.Failed()
+	err := it.tx.CheckLive()
 	if err == nil && fit != nil {
 		err = fit(results)
 	}

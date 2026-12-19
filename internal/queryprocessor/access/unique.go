@@ -36,8 +36,8 @@ import (
 
 // uniqueCheck returns the verify of the entries of the unique constraint u
 // of the table def.
-func uniqueCheck(def *catalog.Table, u catalog.Unique) func(tx Txn, acct *account.Statement, t Table, e writtenEntry) error {
-	return func(tx Txn, acct *account.Statement, t Table, e writtenEntry) error {
+func uniqueCheck(def *catalog.Table, u catalog.Unique) func(tx TableWriter, acct *account.Statement, t Table, e writtenEntry) error {
+	return func(tx TableWriter, acct *account.Statement, t Table, e writtenEntry) error {
 		for _, v := range e.values {
 			if v.IsNull() {
 				return nil

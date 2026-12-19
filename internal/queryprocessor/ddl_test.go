@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	internalv1 "github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
@@ -296,11 +297,15 @@ func TestReadsAfterADeleteOfARangeSeeOnlyTheLaterWrites(t *testing.T) {
 		}
 	}()
 	rows := catalog.RowSpan(tbl.ID)
-	tx.Put(key(3), []byte("before"))
-	if err := tx.DeleteRange(rows.Start, rows.End); err != nil {
+	if err := tx.Put(key(3), []byte("before")); err != nil {
 		t.Fatal(err)
 	}
-	tx.Put(key(4), []byte("after"))
+	if err := tx.DeleteRange(rows.Start, opt.Some(rows.End)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Put(key(4), []byte("after")); err != nil {
+		t.Fatal(err)
+	}
 	for id, want := range map[int64]bool{1: false, 3: false, 4: true} {
 		if _, found, err := tx.Lookup(key(id)); err != nil || found != want {
 			t.Errorf("Lookup of the row %d after the delete of the range: found %v, error %v; want found %v", id, found, err, want)
@@ -353,13 +358,16 @@ func TestAWriteOfRowsRequiresThatTheTableStillExists(t *testing.T) {
 		if perr != nil {
 			t.Fatal(perr)
 		}
-		acct := tx.Statement(0)
+		acct, err := tx.BeginStatement(0)
+		if err != nil {
+			t.Fatal(err)
+		}
 		pr, err := (&planCache{}).prepare(tx, parsed, nil, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil)
 		p := pr.plan
 		if err != nil {
 			t.Fatalf("%s: %v", sql, err)
 		}
-		if _, err := exec.Execute(tx, acct, p, nil, nil); err != nil {
+		if _, err := exec.Execute(tx, acct, p, nil, nil, new(exec.LastInserts)); err != nil {
 			t.Fatalf("%s: %v", sql, err)
 		}
 	}

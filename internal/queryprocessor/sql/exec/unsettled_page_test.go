@@ -65,7 +65,9 @@ func newUnsettledPageTxn(t *testing.T, c eventsCatalog, kt keyspace.Tenant, n ui
 		if err != nil {
 			t.Fatal(err)
 		}
-		tx.Put(key, value)
+		if err := tx.Put(key, value); err != nil {
+			t.Fatal(err)
+		}
 	}
 	id, b := c.consumer.ID, consumerkey.BandInStream
 	e := c.events.(*catalog.Stream).Schema
@@ -205,7 +207,7 @@ func checkUnsettledPages(t *testing.T, tx *unsettledPageTxn, p plan.Plan, fp [32
 	page := func(tok string) Result {
 		t.Helper()
 		acct := account.NewRequest(t.Context(), tn, account.User).Transaction(func() error { return nil }).Statement()
-		res, err := ExecutePage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 2, Token: tok, Fingerprint: fp, ScanLimit: limit})
+		res, err := ExecutePage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 2, Token: tok, Fingerprint: fp, ScanLimit: limit}, new(LastInserts))
 		if err != nil {
 			t.Fatalf("a page of %s: %v", sql, err)
 		}

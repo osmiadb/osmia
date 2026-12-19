@@ -890,7 +890,10 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 			"CANCEL ON rc_s NAMED 'rc_n1'",
 		}
 		for i, sql := range dmlSteps {
-			acct := tx.Statement(i)
+			acct, err := tx.BeginStatement(i)
+			if err != nil {
+				t.Fatalf("BeginStatement %d: %v", i, err)
+			}
 			parsed, err := parse(sql, statements.RpcExecuteTx, tenant.Key{}, nil, false)
 			if err != nil {
 				t.Fatalf("parse %q: %v", sql, err)
@@ -900,7 +903,7 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 			if err != nil {
 				t.Fatalf("prepare %q: %v", sql, err)
 			}
-			if _, err := exec.Execute(tx, acct, pl, nil, p.lead); err != nil {
+			if _, err := exec.Execute(tx, acct, pl, nil, p.lead, new(exec.LastInserts)); err != nil {
 				t.Fatalf("execute %q: %v", sql, err)
 			}
 			if acct.ActiveScopes() != 0 {

@@ -23,7 +23,7 @@ func runWrite(t *testing.T, tx *pageTestTxn, sql string, params ...types.Value) 
 	acct := newMemAcct(t, nil)
 	tx.points, tx.ranged = map[keys.Kind]int{}, map[keys.Kind]int{}
 	defer func() { tx.points, tx.ranged = nil, nil }()
-	res, err := Execute(tx, acct, planSQL(t, tx, sql, nil, false), bind.Values(params...), &pageTestLeader{})
+	res, err := Execute(tx, acct, planSQL(t, tx, sql, nil, false), bind.Values(params...), &pageTestLeader{}, new(LastInserts))
 	read := tx.ranged
 	for k, n := range tx.points {
 		read[k] += n

@@ -309,12 +309,18 @@ func TestAPreconditionIsCheckedOnTheSnapshotAndItsReadsJoinTheConflicts(t *testi
 			l := newEnv(t, true).start(t, &fixedClock{t0})
 			a := begin(t, l)
 			a.Require(keyIs{key: key, want: c.want})
-			a.Put(catalog.NameKey(catalog.PublicID, "other"), []byte("a"))
+			if err := a.Put(catalog.NameKey(catalog.PublicID, "other"), []byte("a")); err != nil {
+				t.Fatal(err)
+			}
 			b := begin(t, l)
 			if c.bWrite {
-				b.Put(key, []byte("b"))
+				if err := b.Put(key, []byte("b")); err != nil {
+					t.Fatal(err)
+				}
 			} else {
-				b.Put(catalog.NameKey(catalog.PublicID, "elsewhere"), []byte("b"))
+				if err := b.Put(catalog.NameKey(catalog.PublicID, "elsewhere"), []byte("b")); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if err := l.commit(t.Context(), b, l.adj.Commit); err != nil {
 				t.Fatal(err)
@@ -334,7 +340,7 @@ func TestTheCommitOfAFailedTransactionAppendsNothing(t *testing.T) {
 	l := e.start(t, &fixedClock{t0})
 	before := e.log.CommittedLSN()
 	tx := begin(t, l)
-	tx.Put(catalog.NameKey(catalog.PublicID, "big"), make([]byte, 64<<20))
+	wantReason(t, "the put of writes over the limit", tx.Put(catalog.NameKey(catalog.PublicID, "big"), make([]byte, 64<<20)), reasons.TxTooLarge)
 	wantReason(t, "the commit of writes over the limit", l.commit(t.Context(), tx, l.adj.Commit), reasons.TxTooLarge)
 	if after := e.log.CommittedLSN(); after != before {
 		t.Errorf("the failed commit appended the entries up to LSN %d after LSN %d, want none", after, before)

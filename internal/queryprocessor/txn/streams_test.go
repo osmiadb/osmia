@@ -44,7 +44,7 @@ func TestTheEventsOfATransactionCountInItsWrites(t *testing.T) {
 	if tx.Emits() != 2 {
 		t.Errorf("the transaction has %d events, want the 2 under the limit", tx.Emits())
 	}
-	if err := tx.Failed(); err == nil {
+	if err := tx.CheckLive(); err == nil {
 		t.Error("the transaction did not fail")
 	}
 }
@@ -147,7 +147,7 @@ func TestANameIsTakenAsTheTransactionSeesIt(t *testing.T) {
 	reads := 0
 	want := catalog.ReadName{ObjectType: catalog.ObjectStream, Schema: "public", Object: "s", KeyType: KeyTypeEventName}
 	for _, r := range tx.Reads() {
-		if name, ok := tx.reads.named(r); r.Kind != keys.StreamEvent || r.Object != stream || !ok || !reflect.DeepEqual(name, want) {
+		if name, ok := tx.occ.reads.named(r); r.Kind != keys.StreamEvent || r.Object != stream || !ok || !reflect.DeepEqual(name, want) {
 			t.Errorf("the read of %x has the kind %s, the object %d, and the name %+v, want a read of an event name of the Stream", r.Lower, r.Kind.Name(), r.Object, name)
 		}
 		reads++
@@ -198,8 +198,8 @@ func TestTheCancelsOfATransaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = full.Cancel(r)
-	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.TxTooLarge || len(full.streamOps) != 1 {
-		t.Errorf("a CANCEL over the limit of the writes = %v with %d operations, want TX_TOO_LARGE and the one event", err, len(full.streamOps))
+	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.TxTooLarge || len(full.events.ops) != 1 {
+		t.Errorf("a CANCEL over the limit of the writes = %v with %d operations, want TX_TOO_LARGE and the one event", err, len(full.events.ops))
 	}
 }
 

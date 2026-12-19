@@ -481,7 +481,9 @@ func TestARecordThatDoesNotDecodeFails(t *testing.T) {
 			t.Fatal(err)
 		}
 		tx := begin(t, l)
-		tx.Put(key, []byte{recordOfExecuteTx})
+		if err := tx.Put(key, []byte{recordOfExecuteTx}); err != nil {
+			t.Fatal(err)
+		}
 		if err := l.commit(t.Context(), tx, l.adj.Commit); err != nil {
 			t.Fatal(err)
 		}

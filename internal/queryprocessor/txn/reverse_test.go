@@ -77,7 +77,9 @@ func TestTheReverseBitmapReadsOfAStatementAreOneReadOfTheirUnion(t *testing.T) {
 		return account.ReverseBitmapReadSize(prefix, len(rows.Encode()))
 	}
 
-	tx.Statement(0)
+	if _, err := tx.BeginStatement(0); err != nil {
+		t.Fatal(err)
+	}
 	first := rowsOf(1, 2, 3, 100)
 	recordReverse(t, tx, srcA, 2, first)
 	first.Add(5000)
@@ -101,7 +103,9 @@ func TestTheReverseBitmapReadsOfAStatementAreOneReadOfTheirUnion(t *testing.T) {
 
 	recordReverse(t, tx, srcB, 2, rowsOf(9))
 	recordReverse(t, tx, srcA, 3, rowsOf(9))
-	tx.Statement(1)
+	if _, err := tx.BeginStatement(1); err != nil {
+		t.Fatal(err)
+	}
 	recordReverse(t, tx, srcA, 2, rowsOf(9))
 	if got := tx.Reads(); len(got) != 4 {
 		t.Fatalf("reverse reads through another source, of another index, and by another statement are %d reads, want 4", len(got))
@@ -110,7 +114,9 @@ func TestTheReverseBitmapReadsOfAStatementAreOneReadOfTheirUnion(t *testing.T) {
 
 	// The even rows of two chunks are an array each, and with the odd rows
 	// they are one run: the union is smaller than the read that it replaces.
-	tx.Statement(2)
+	if _, err := tx.BeginStatement(2); err != nil {
+		t.Fatal(err)
+	}
 	before := tx.acct.ReadRecord()
 	recordReverse(t, tx, srcA, 2, rowsIn(0, 1<<17-2, 2))
 	grown := tx.acct.ReadRecord()
@@ -143,7 +149,9 @@ func TestTheReverseBitmapReadsOfAStatementAreOneReadOfTheirUnion(t *testing.T) {
 // transaction that only reads its snapshot, records nothing.
 func TestAReverseBitmapReadOfNoRowsOrOfAReadOnlyTransactionRecordsNothing(t *testing.T) {
 	tx := New(newSnapshot(1), &counter{}, request(t))
-	tx.Statement(0)
+	if _, err := tx.BeginStatement(0); err != nil {
+		t.Fatal(err)
+	}
 	recordReverse(t, tx, nil, 2, nil)
 	recordReverse(t, tx, nil, 2, bitmap.NewRoaring())
 	if len(tx.Reads()) != 0 || tx.acct.ReadRecord() != 0 {
@@ -186,7 +194,9 @@ func TestAReverseBitmapReadOverTheLimitOfTheRecordChangesNothing(t *testing.T) {
 	for _, over := range []int64{0, 1} {
 		t.Run(fmt.Sprintf("new read, over %d", over), func(t *testing.T) {
 			tx := New(newSnapshot(1), &counter{}, request(t))
-			tx.Statement(0)
+			if _, err := tx.BeginStatement(0); err != nil {
+				t.Fatal(err)
+			}
 			fillReads(t, tx, int(account.ReadRecordMax-smallSize+over))
 			n, record := len(tx.Reads()), tx.acct.ReadRecord()
 			err := tx.RecordReadReverseBitmap(nil, 7, 2, keyspace.NoTenant(), small)
@@ -203,7 +213,9 @@ func TestAReverseBitmapReadOverTheLimitOfTheRecordChangesNothing(t *testing.T) {
 		})
 		t.Run(fmt.Sprintf("union, over %d", over), func(t *testing.T) {
 			tx := New(newSnapshot(1), &counter{}, request(t))
-			tx.Statement(0)
+			if _, err := tx.BeginStatement(0); err != nil {
+				t.Fatal(err)
+			}
 			recordReverse(t, tx, nil, 2, small)
 			fillReads(t, tx, int(account.ReadRecordMax-unionSize+over))
 			record := tx.acct.ReadRecord()
@@ -243,7 +255,9 @@ func TestAReverseBitmapReadOfASharedTableIsASharedRead(t *testing.T) {
 	tx := NewWithShared(local, newSnapshot(77), nil, account.NewRequest(t.Context(), tn, account.User))
 	kt := keyspace.ForTenant(typestest.TenantTypeID, "acme")
 
-	tx.Statement(0)
+	if _, err := tx.BeginStatement(0); err != nil {
+		t.Fatal(err)
+	}
 	if err := tx.RecordReadReverseBitmap(nil, 30, 1, keyspace.NoTenant(), rowsOf(4)); err != nil {
 		t.Fatal(err)
 	}

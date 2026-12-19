@@ -37,28 +37,36 @@ func putTenant(s *state, id catalog.ObjectID, kt keyspace.Tenant, pos uint64, e 
 	}
 	if e.visible > 0 {
 		stats.OldestVisibleAt, stats.OldestVisibleSeq = ids.EpochMicros(e.oldest), pos+1
-		s.Put(streamkey.StreamShardAgeKey(id, ids.EpochMicros(e.oldest), pos+1), part)
+		if err := s.Put(streamkey.StreamShardAgeKey(id, ids.EpochMicros(e.oldest), pos+1), part); err != nil {
+			return err
+		}
 	}
 	if e.scheduled > 0 {
 		stats.NextScheduledAt, stats.NextScheduledSeq = ids.EpochMicros(e.next), pos+2
-		s.Put(streamkey.StreamShardSchedKey(id, ids.EpochMicros(e.next), pos+2), part)
+		if err := s.Put(streamkey.StreamShardSchedKey(id, ids.EpochMicros(e.next), pos+2), part); err != nil {
+			return err
+		}
 	}
-	s.Put(streamkey.StreamShardMinPosKey(id, pos, streamkey.StreamOwnerTenant), part)
+	if err := s.Put(streamkey.StreamShardMinPosKey(id, pos, streamkey.StreamOwnerTenant), part); err != nil {
+		return err
+	}
 	key, err := streamkey.StreamTenantStatsKey(id, kt)
 	if err != nil {
 		return err
 	}
-	s.Put(key, streamkey.EncodeStreamTenantStats(stats))
-	return nil
+	return s.Put(key, streamkey.EncodeStreamTenantStats(stats))
 }
 
 // putShard writes the counts of the events e of the Stream id on the shard
 // of s.
-func putShard(s *state, id catalog.ObjectID, e events) {
-	s.Put(streamkey.StreamShardStatsKey(id), streamkey.EncodeStreamShardStats(streamkey.StreamShardStats{
+func putShard(t *testing.T, s *state, id catalog.ObjectID, e events) {
+	t.Helper()
+	if err := s.Put(streamkey.StreamShardStatsKey(id), streamkey.EncodeStreamShardStats(streamkey.StreamShardStats{
 		NextSeq: e.visible + e.scheduled + 1, VisibleCount: e.visible, VisibleBytes: e.visibleBytes,
 		ScheduledCount: e.scheduled, ScheduledBytes: e.scheduledBytes,
-	}))
+	})); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // system.stream_stats sums the counts of the shards that SystemLookup reads, and
@@ -81,11 +89,11 @@ func TestSystemStreamStatsSumsTheShards(t *testing.T) {
 		visible: 3, visibleBytes: 1<<19 - 1<<11, oldest: now.Add(-time.Second).UnixMicro(),
 		scheduled: 2, scheduledBytes: 1 << 11, next: now.Add(2 * time.Second).UnixMicro(),
 	}
-	putShard(shard0, def.ID, none)
+	putShard(t, shard0, def.ID, none)
 	if err := putTenant(shard0, def.ID, keyspace.NoTenant(), 0, none); err != nil {
 		t.Fatal(err)
 	}
-	putShard(shard1, def.ID, acme)
+	putShard(t, shard1, def.ID, acme)
 	if err := putTenant(shard1, def.ID, keyspace.ForTenant(typestest.TenantTypeID, "acme"), 0, acme); err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +163,9 @@ func TestSystemStreamTenantsCountsTheScheduledEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.Put(streamkey.StreamShardMinPosKey(def.ID, 5, streamkey.StreamOwnerConsumer(77)), held)
+	if err := s.Put(streamkey.StreamShardMinPosKey(def.ID, 5, streamkey.StreamOwnerConsumer(77)), held); err != nil {
+		t.Fatal(err)
+	}
 	readAs := func(tn string) map[string]systemviews.StreamTenantsRow[types.Value] {
 		t.Helper()
 		c := s.context(t, tn)

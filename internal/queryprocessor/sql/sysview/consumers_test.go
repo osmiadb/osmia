@@ -50,29 +50,39 @@ func consumerViews(t *testing.T, s, shard *state, now time.Time) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.Put(streamkey.StreamShardMinPosKey(10, o.pos, o.owner), part)
+		if err := s.Put(streamkey.StreamShardMinPosKey(10, o.pos, o.owner), part); err != nil {
+			t.Fatal(err)
+		}
 	}
 	key, err := streamkey.StreamTenantStatsKey(10, none)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.Put(key, streamkey.EncodeStreamTenantStats(streamkey.StreamTenantStats{VisibleCount: 3, MinLivePos: 1}))
+	if err := s.Put(key, streamkey.EncodeStreamTenantStats(streamkey.StreamTenantStats{VisibleCount: 3, MinLivePos: 1})); err != nil {
+		t.Fatal(err)
+	}
 	stats := func(kt keyspace.Tenant, st consumerkey.ConsumerTenantStats) {
 		key, err := consumerkey.ConsumerTenantStatsKey(11, kt)
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.Put(key, consumerkey.EncodeConsumerTenantStats(st))
+		if err := s.Put(key, consumerkey.EncodeConsumerTenantStats(st)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	stats(none, consumerkey.ConsumerTenantStats{InStream: consumerkey.ConsumerBandCounts{PendingCount: 1, DeliveringCount: 1, RetryWaitingCount: 1, BlockedKeyCount: 1, OldestPendingAt: ids.EpochMicros(now.Add(-3 * time.Second).UnixMicro())}})
 	stats(acme, consumerkey.ConsumerTenantStats{
 		InStream: consumerkey.ConsumerBandCounts{DeliveringCount: 1}, OutOfStream: consumerkey.ConsumerBandCounts{DeferredCount: 1},
 		DLQCount: 1, DLQBytes: 7, OldestDLQAt: ids.EpochMicros(now.UnixMicro()), InStreamRedrivenBytes: 5, OutOfStreamBytes: 3,
 	})
-	s.Put(consumerkey.ConsumerShardMetaKey(11), consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{ShardInProcessCount: 2, DroppedUnconsumedCount: 1}))
-	shard.Put(consumerkey.ConsumerShardMetaKey(11), consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{ShardInProcessCount: 2, ShardDLQCount: 1, ShardDLQBytes: 7, DLQDroppedCount: 2,
+	if err := s.Put(consumerkey.ConsumerShardMetaKey(11), consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{ShardInProcessCount: 2, DroppedUnconsumedCount: 1})); err != nil {
+		t.Fatal(err)
+	}
+	if err := shard.Put(consumerkey.ConsumerShardMetaKey(11), consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{ShardInProcessCount: 2, ShardDLQCount: 1, ShardDLQBytes: 7, DLQDroppedCount: 2,
 		ShardInStreamRedrivenBytes: 5, ShardOutOfStreamBytes: 3,
-	}))
+	})); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // system.consumers has the settings of each Consumer, with NULL for the one

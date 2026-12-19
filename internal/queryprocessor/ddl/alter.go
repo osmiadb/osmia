@@ -48,7 +48,8 @@ func RenameTable(tx Txn, ns catalog.ObjectID, from, to string, id catalog.Object
 	if err != nil {
 		return err
 	}
-	tx.Delete(catalog.NameKey(ns, from))
-	tx.Put(catalog.NameKey(ns, to), target)
-	return nil
+	if err := tx.Delete(catalog.NameKey(ns, from)); err != nil {
+		return err
+	}
+	return tx.Put(catalog.NameKey(ns, to), target)
 }

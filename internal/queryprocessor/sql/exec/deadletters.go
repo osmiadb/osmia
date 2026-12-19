@@ -184,7 +184,7 @@ func (r *writeRun) insertDeadLetters(p *plan.InsertDeadLetters, env *bind.Env) (
 	if err != nil {
 		return Result{}, err
 	}
-	if res.ChangedCount > 0 {
+	if n, ok := res.ChangedCount.Get(); ok && n > 0 {
 		access.WroteDeadLetters(r.tx, owner)
 	}
 	if ret != nil {

@@ -343,7 +343,7 @@ func (r *writeRun) emit(p *plan.Emit, env *bind.Env) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	if res.ChangedCount > 0 {
+	if n, ok := res.ChangedCount.Get(); ok && n > 0 {
 		access.WroteStream(r.tx, s.StreamRef)
 	}
 	if ret != nil {
@@ -389,7 +389,7 @@ func (r *writeRun) emitAsync(p *plan.Emit, env *bind.Env) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	if res.ChangedCount > 0 {
+	if n, ok := res.ChangedCount.Get(); ok && n > 0 {
 		access.WroteStream(r.tx, s.StreamRef)
 	}
 	if ret != nil {
@@ -501,7 +501,7 @@ func (r *run) writeEvents(in eventInput, ret *eventReturning, env *bind.Env, sin
 		}
 		return Result{}, err
 	}
-	res := Result{Count: uint64(n), ChangedCount: uint64(n), HasChanged: true, RowErrors: rowErrs}
+	res := Result{Count: uint64(n), ChangedCount: opt.Some(uint64(n)), RowErrors: rowErrs}
 	if returned != nil {
 		res.ReturnedRowIndices = returned.indices
 	}
@@ -760,7 +760,7 @@ func (r *writeRun) cancel(p *plan.Cancel, env *bind.Env) (Result, error) {
 	if err := cancelReceipt(r.tx, p.Target, v.AsString()); err != nil {
 		return Result{}, err
 	}
-	return Result{Count: 1, MatchedCount: 1, ChangedCount: 1, HasMatched: true, HasChanged: true}, nil
+	return Result{Count: 1, MatchedCount: opt.Some[uint64](1), ChangedCount: opt.Some[uint64](1)}, nil
 }
 
 // useTarget records that a statement of tx used the definition of the
@@ -846,9 +846,9 @@ func (r *writeRun) cancelNamed(p *plan.Cancel, env *bind.Env) (Result, error) {
 		return Result{}, err
 	}
 	if !canceled {
-		return Result{HasMatched: true, HasChanged: true}, nil
+		return Result{MatchedCount: opt.Some[uint64](0), ChangedCount: opt.Some[uint64](0)}, nil
 	}
-	return Result{Count: 1, MatchedCount: 1, ChangedCount: 1, HasMatched: true, HasChanged: true}, nil
+	return Result{Count: 1, MatchedCount: opt.Some[uint64](1), ChangedCount: opt.Some[uint64](1)}, nil
 }
 
 // eventReturning collects the rows of RETURNING of a statement that adds

@@ -2,12 +2,14 @@ package sqlmodel_test
 
 import (
 	"errors"
+	"math"
 	"reflect"
 	"slices"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -325,6 +327,10 @@ func TestSameStoredValueAndNoOpWriteElision(t *testing.T) {
 	j := history.JSONValue
 	i64 := history.Int64Value
 	f64 := history.Float64Value
+	negZero := math.Copysign(0, -1)
+	if !math.Signbit(negZero) {
+		t.Fatal("negZero is not IEEE 754 -0.0")
+	}
 
 	for _, c := range []struct {
 		name      string
@@ -333,10 +339,10 @@ func TestSameStoredValueAndNoOpWriteElision(t *testing.T) {
 		wantSameV bool
 	}{
 		{"null eq", history.NullValue(), history.NullValue(), true, true},
-		{"float64 -0 vs 0", f64(-0.0), f64(0.0), true, true},
+		{"float64 -0 vs 0", f64(negZero), f64(0.0), true, true},
 		{"json 1 vs 1.0", j(`{"a":1}`), j(`{"a":1.0}`), false, true},
 		{"json -0 vs 0", j(`-0`), j(`0`), false, true},
-		{"json key order", j(`{"a":1,"b":2}`), j(`{"a":1,"b":2}`), true, true},
+		{"json key order and whitespace", j(`{"b": 2, "a": 1}`), j(`{"a":1,"b":2}`), true, true},
 		{"struct json 1 vs 1.0", history.StructValue(j(`{"a":1}`)), history.StructValue(j(`{"a":1.0}`)), false, true},
 		{"map json 1 vs 1.0", history.MapValue(history.MapEntry{Key: str("k"), Value: j(`{"a":1}`)}), history.MapValue(history.MapEntry{Key: str("k"), Value: j(`{"a":1.0}`)}), false, true},
 		{"array struct json -0 vs 0", history.ArrayValue(history.StructValue(j(`-0`))), history.ArrayValue(history.StructValue(j(`0`))), false, true},
@@ -363,21 +369,21 @@ func TestSameStoredValueAndNoOpWriteElision(t *testing.T) {
 	st := sqlmodel.NewState(c)
 	tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{})
 
-	ins, err := exec(t, tx, st, `INSERT INTO doc (k, j) VALUES (1, JSON '{"a":1}'), (2, JSON '{"a":1}')`)
+	ins, err := exec(t, tx, st, `INSERT INTO doc (k, j) VALUES (1, JSON '{"b":2,"a":1}'), (2, JSON '{"a":1}')`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ins.HasMatched || !ins.HasChanged || ins.ChangedCount != 2 || ins.Outcomes.Count != 2 || ins.Outcomes.ChangedCount != 2 || ins.Outcomes.HasMatched {
+	if ins.MatchedCount.IsSome() || ins.ChangedCount != opt.Some[uint64](2) || ins.Outcomes.Count != 2 || ins.Outcomes.ChangedCount != opt.Some[uint64](2) || ins.Outcomes.MatchedCount.IsSome() {
 		t.Fatalf("INSERT counts = %+v outcomes=%+v", ins, ins.Outcomes)
 	}
 
-	// Unchanged row 1 emits no Write; JSON 1 -> 1.0 on row 2 emits a Write.
-	upd, err := exec(t, tx, st, `UPDATE doc SET j = CASE WHEN k = 1 THEN JSON '{"a": 1}' ELSE JSON '{"a": 1.0}' END ORDER BY k RETURNING k`)
+	// Unchanged row 1 (reordered keys + whitespace) emits no Write; JSON 1 -> 1.0 on row 2 emits a Write.
+	upd, err := exec(t, tx, st, `UPDATE doc SET j = CASE WHEN k = 1 THEN JSON '{"a": 1, "b": 2}' ELSE JSON '{"a": 1.0}' END ORDER BY k RETURNING k`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !upd.HasMatched || upd.MatchedCount != 2 || !upd.HasChanged || upd.ChangedCount != 1 {
-		t.Errorf("UPDATE counts = (hasM=%v m=%d hasC=%v c=%d), want (true 2 true 1)", upd.HasMatched, upd.MatchedCount, upd.HasChanged, upd.ChangedCount)
+	if upd.MatchedCount != opt.Some[uint64](2) || upd.ChangedCount != opt.Some[uint64](1) {
+		t.Errorf("UPDATE counts = (m=%v c=%v), want (Some(2) Some(1))", upd.MatchedCount, upd.ChangedCount)
 	}
 	if len(upd.Writes) != 1 || *upd.Writes[0].New[0].Int64 != 2 {
 		t.Errorf("UPDATE Writes = %+v, want only row k=2", upd.Writes)
@@ -387,29 +393,29 @@ func TestSameStoredValueAndNoOpWriteElision(t *testing.T) {
 	}
 
 	// DO UPDATE: row 1 unchanged (matched=1, changed=0), row 2 changed (matched=1, changed=1), row 3 inserted (changed=1).
-	up, err := exec(t, tx, st, `INSERT INTO doc (k, j) VALUES (1, JSON '{"a":1}'), (2, JSON '{"a":2}'), (3, JSON '{"a":3}') ON CONFLICT (k) DO UPDATE SET j = excluded.j RETURNING k`)
+	up, err := exec(t, tx, st, `INSERT INTO doc (k, j) VALUES (1, JSON '{"a": 1, "b": 2}'), (2, JSON '{"a":2}'), (3, JSON '{"a":3}') ON CONFLICT (k) DO UPDATE SET j = excluded.j RETURNING k`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !up.HasMatched || up.MatchedCount != 2 || !up.HasChanged || up.ChangedCount != 2 {
-		t.Errorf("DO UPDATE counts = (hasM=%v m=%d hasC=%v c=%d), want (true 2 true 2)", up.HasMatched, up.MatchedCount, up.HasChanged, up.ChangedCount)
+	if up.MatchedCount != opt.Some[uint64](2) || up.ChangedCount != opt.Some[uint64](2) {
+		t.Errorf("DO UPDATE counts = (m=%v c=%v), want (Some(2) Some(2))", up.MatchedCount, up.ChangedCount)
 	}
-	if up.Outcomes.Count != 3 || up.Outcomes.MatchedCount != 2 || up.Outcomes.ChangedCount != 2 || !slices.Equal(up.Outcomes.Returned, []uint32{0, 1, 2}) {
-		t.Errorf("DO UPDATE outcomes = %+v, want count=3 matched=2 changed=2 returned=[0 1 2]", up.Outcomes)
+	if up.Outcomes.Count != 3 || up.Outcomes.MatchedCount != opt.Some[uint64](2) || up.Outcomes.ChangedCount != opt.Some[uint64](2) || !slices.Equal(up.Outcomes.Returned, []uint32{0, 1, 2}) {
+		t.Errorf("DO UPDATE outcomes = %+v, want count=3 matched=Some(2) changed=Some(2) returned=[0 1 2]", up.Outcomes)
 	}
 	if len(up.Writes) != 2 {
 		t.Errorf("DO UPDATE Writes = %d, want 2 (rows 2 and 3)", len(up.Writes))
 	}
 
 	// Duplicate target after unchanged DO UPDATE row still fails (strict) and skips (ON ROW ERROR SKIP).
-	if _, err := exec(t, tx, st, `INSERT INTO doc (k, j) VALUES (1, JSON '{"a":1}'), (1, JSON '{"a":9}') ON CONFLICT (k) DO UPDATE SET j = excluded.j`); failsOf(err)&sqlmodel.FailRequest == 0 {
+	if _, err := exec(t, tx, st, `INSERT INTO doc (k, j) VALUES (1, JSON '{"b":2,"a":1}'), (1, JSON '{"a":9}') ON CONFLICT (k) DO UPDATE SET j = excluded.j`); failsOf(err)&sqlmodel.FailRequest == 0 {
 		t.Errorf("duplicate after unchanged DO UPDATE strict = %v, want INVALID_REQUEST", err)
 	}
-	skip, err := exec(t, tx, st, `INSERT INTO doc (k, j) VALUES (1, JSON '{"a":1}'), (1, JSON '{"a":9}') ON CONFLICT (k) DO UPDATE SET j = excluded.j ON ROW ERROR SKIP RETURNING k`)
+	skip, err := exec(t, tx, st, `INSERT INTO doc (k, j) VALUES (1, JSON '{"b":2,"a":1}'), (1, JSON '{"a":9}') ON CONFLICT (k) DO UPDATE SET j = excluded.j ON ROW ERROR SKIP RETURNING k`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if skip.Outcomes.Count != 1 || skip.Outcomes.MatchedCount != 1 || skip.Outcomes.ChangedCount != 0 || skip.Outcomes.Failed[1] != sqlmodel.FailUnique {
+	if skip.Outcomes.Count != 1 || skip.Outcomes.MatchedCount != opt.Some[uint64](1) || skip.Outcomes.ChangedCount != opt.Some[uint64](0) || skip.Outcomes.Failed[1] != sqlmodel.FailUnique {
 		t.Errorf("duplicate after unchanged DO UPDATE SKIP outcomes = %+v", skip.Outcomes)
 	}
 	if len(skip.Writes) != 0 {

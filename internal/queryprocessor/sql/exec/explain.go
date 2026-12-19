@@ -2,6 +2,7 @@ package exec
 
 import (
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -62,7 +63,7 @@ func explain(tx SchemaUseRecorder, acct *account.Statement, p *plan.Explain) (Re
 		}
 	}
 	n := uint64(len(res.rows))
-	return Result{Count: n, MatchedCount: n, HasMatched: true, Columns: explainColumns, Rows: res.rows}, nil
+	return Result{Count: n, MatchedCount: opt.Some(n), Columns: explainColumns, Rows: res.rows}, nil
 }
 
 // keyOrdered returns the value of the column key_ordered of a read with the

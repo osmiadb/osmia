@@ -5,6 +5,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -120,14 +121,12 @@ func (r *writeRun) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 	if u.wrote {
 		access.Wrote(r.tx, t)
 	}
-	counts := Result{Count: u.inserted, ChangedCount: u.changed, HasChanged: true}
+	counts := Result{Count: u.inserted, ChangedCount: opt.Some(u.changed)}
 	if p.OnConflict.Update != nil {
 		counts = Result{
 			Count:        u.inserted + u.matched,
-			MatchedCount: u.matched,
-			ChangedCount: u.changed,
-			HasMatched:   true,
-			HasChanged:   true,
+			MatchedCount: opt.Some(u.matched),
+			ChangedCount: opt.Some(u.changed),
 		}
 	}
 	res, err := r.returned(p.Returning, counts, u.rows, env)

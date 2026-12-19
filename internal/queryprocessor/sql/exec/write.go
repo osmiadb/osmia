@@ -111,7 +111,7 @@ func (r *writeRun) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 		}
 		access.Wrote(r.tx, t)
 	}
-	res, err := r.returned(p.Returning, Result{Count: uint64(n), ChangedCount: uint64(n), HasChanged: true}, written, env)
+	res, err := r.returned(p.Returning, Result{Count: uint64(n), ChangedCount: opt.Some(uint64(n))}, written, env)
 	if err != nil {
 		return Result{}, err
 	}
@@ -366,10 +366,8 @@ func (r *writeRun) update(p *plan.Update, env *bind.Env) (Result, error) {
 	}
 	counts := Result{
 		Count:        matched,
-		MatchedCount: matched,
-		ChangedCount: uint64(len(changes)),
-		HasMatched:   true,
-		HasChanged:   true,
+		MatchedCount: opt.Some(matched),
+		ChangedCount: opt.Some(uint64(len(changes))),
 	}
 	return r.returned(p.Returning, counts, returned, env)
 }
@@ -407,7 +405,7 @@ func (r *run) matched(p *plan.Update, env *bind.Env) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	return r.returned(p.Returning, Result{Count: n, MatchedCount: n, HasMatched: true, HasChanged: true}, rows, env)
+	return r.returned(p.Returning, Result{Count: n, MatchedCount: opt.Some(n), ChangedCount: opt.Some[uint64](0)}, rows, env)
 }
 
 // usedAssignments returns the indexes of the assignments of SET that a run
@@ -478,7 +476,7 @@ func (r *writeRun) delete(p *plan.Delete, env *bind.Env) (Result, error) {
 		written[i] = *c.Old
 	}
 	n := uint64(len(removed))
-	return r.returned(p.Returning, Result{Count: n, MatchedCount: n, ChangedCount: n, HasMatched: true, HasChanged: true}, written, env)
+	return r.returned(p.Returning, Result{Count: n, MatchedCount: opt.Some(n), ChangedCount: opt.Some(n)}, written, env)
 }
 
 // writtenRows calls fn with each row of the scan s for which where holds and

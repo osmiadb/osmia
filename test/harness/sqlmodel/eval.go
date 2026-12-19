@@ -1430,7 +1430,7 @@ func SameValue(a, b Value) bool {
 		Timestamp: ordered,
 		Date:      ordered,
 		Interval:  ordered,
-		Json:      func() bool { return jsonvalue.Equal(*a.JSON, *b.JSON) },
+		Json:      func() bool { return jsonvalue.Equal(canonicalJSON(*a.JSON), canonicalJSON(*b.JSON)) },
 		Array:     func() bool { return sameValues(*a.Array, *b.Array) },
 		Struct:    func() bool { return sameValues(*a.Struct, *b.Struct) },
 		Map: func() bool {
@@ -1493,7 +1493,7 @@ func SameStoredValue(a, b Value) bool {
 		Timestamp: ordered,
 		Date:      ordered,
 		Interval:  ordered,
-		Json:      func() bool { return *a.JSON == *b.JSON },
+		Json:      func() bool { return canonicalJSON(*a.JSON) == canonicalJSON(*b.JSON) },
 		Array:     func() bool { return sameStoredValues(*a.Array, *b.Array) },
 		Struct:    func() bool { return sameStoredValues(*a.Struct, *b.Struct) },
 		Map: func() bool {
@@ -1509,6 +1509,14 @@ func SameStoredValue(a, b Value) bool {
 			return true
 		},
 	})()
+}
+
+func canonicalJSON(s string) string {
+	doc, err := jsonvalue.Parse(s)
+	if err != nil {
+		panic("sqlmodel: JSON value does not parse: " + err.Error())
+	}
+	return doc.Text()
 }
 
 func sameStoredValues(a, b []Value) bool {

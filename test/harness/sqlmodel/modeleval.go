@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -115,10 +116,8 @@ type Result struct {
 	Columns      []catalog.Column
 	Rows         [][]Value
 	Limit        int
-	MatchedCount uint64
-	ChangedCount uint64
-	HasMatched   bool
-	HasChanged   bool
+	MatchedCount opt.Val[uint64]
+	ChangedCount opt.Val[uint64]
 	Fails        Failures
 	Outcomes     *RowOutcomes
 	Writes       []Write
@@ -349,8 +348,8 @@ func (tx *Tx) run(b *Bound) (*Result, error) {
 			return nil, &FailError{Fails: res.fails, What: "the read"}
 		}
 		tx.fails |= res.fails
-		r := &Result{Columns: res.cols, Rows: res.rows, Limit: res.limit, HasMatched: true, Fails: res.fails}
-		r.MatchedCount = uint64(r.Shown())
+		r := &Result{Columns: res.cols, Rows: res.rows, Limit: res.limit, Fails: res.fails}
+		r.MatchedCount = opt.Some(uint64(r.Shown()))
 		return r, nil
 	case *syntax.Insert:
 		if s.OnConflict != nil || s.OnRowErrorSkip {
@@ -586,8 +585,8 @@ func (tx *Tx) delete(qr *queryRun, s *syntax.Delete) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	res.HasMatched, res.HasChanged = true, true
-	res.MatchedCount, res.ChangedCount = uint64(len(rows)), uint64(len(rows))
+	res.MatchedCount = opt.Some(uint64(len(rows)))
+	res.ChangedCount = opt.Some(uint64(len(rows)))
 	return res, nil
 }
 
@@ -622,8 +621,8 @@ func (tx *Tx) update(qr *queryRun, s *syntax.Update) (*Result, error) {
 		if err != nil {
 			return nil, err
 		}
-		res.HasMatched, res.HasChanged = true, true
-		res.MatchedCount = uint64(len(rows))
+		res.MatchedCount = opt.Some(uint64(len(rows)))
+		res.ChangedCount = opt.Some[uint64](0)
 		return res, nil
 	}
 	var next [][]Value
@@ -710,8 +709,8 @@ func (tx *Tx) update(qr *queryRun, s *syntax.Update) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	res.HasMatched, res.HasChanged = true, true
-	res.MatchedCount, res.ChangedCount = uint64(len(rows)), uint64(len(changes))
+	res.MatchedCount = opt.Some(uint64(len(rows)))
+	res.ChangedCount = opt.Some(uint64(len(changes)))
 	return res, nil
 }
 
@@ -782,13 +781,12 @@ func (tx *Tx) insert(qr *queryRun, s *syntax.Insert) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	res.HasChanged, res.ChangedCount = true, uint64(len(written))
+	res.ChangedCount = opt.Some(uint64(len(written)))
 	if n, indexed := RowInputs(s, qr.b.params); indexed {
 		res.Outcomes = NewRowOutcomes(n, s.Returning != nil)
-		res.Outcomes.HasChanged = true
+		res.Outcomes.ChangedCount = opt.Some(uint64(n))
 		for i := range n {
 			res.Outcomes.Wrote(i)
-			res.Outcomes.ChangedCount++
 		}
 	}
 	return res, nil
@@ -1298,10 +1296,7 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 		return nil, fmt.Errorf("the INSERT has %d input rows, and its tuples are %d", n, len(tuples))
 	}
 	out := NewRowOutcomes(len(tuples), s.Returning != nil)
-	out.HasChanged = true
-	if s.OnConflict != nil && !s.OnConflict.DoNothing {
-		out.HasMatched = true
-	}
+	var matched, changed uint64
 	what := "the INSERT into the table " + w.name
 	var stmtFails Failures
 	var written [][]Value
@@ -1457,7 +1452,7 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 			} else {
 				changes = append(changes, ch)
 			}
-			out.ChangedCount++
+			changed++
 		}
 		if ch.old == nil {
 			if r.numbered {
@@ -1468,7 +1463,7 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 				tx.inserted[t.ID] = write{def: t, row: ch.new}
 			}
 		} else {
-			out.MatchedCount++
+			matched++
 		}
 		touched[key] = true
 		written = append(written, ch.new)
@@ -1496,8 +1491,11 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 	if err != nil {
 		return nil, err
 	}
+	out.ChangedCount = opt.Some(changed)
+	if s.OnConflict != nil && !s.OnConflict.DoNothing {
+		out.MatchedCount = opt.Some(matched)
+	}
 	res.Outcomes = out
-	res.HasMatched, res.HasChanged = out.HasMatched, out.HasChanged
 	res.MatchedCount, res.ChangedCount = out.MatchedCount, out.ChangedCount
 	return res, nil
 }
@@ -1599,15 +1597,10 @@ type RowOutcomes struct {
 	N     int
 	Count uint64
 	// MatchedCount is the number of conflicted rows that passed DO UPDATE
-	// WHERE when HasMatched is true.
-	MatchedCount uint64
-	// ChangedCount is the number of rows inserted or changed when HasChanged
-	// is true.
-	ChangedCount uint64
-	// HasMatched reports whether MatchedCount applies to the statement.
-	HasMatched bool
-	// HasChanged reports whether ChangedCount applies to the statement.
-	HasChanged bool
+	// WHERE when present.
+	MatchedCount opt.Val[uint64]
+	// ChangedCount is the number of rows inserted or changed when present.
+	ChangedCount opt.Val[uint64]
 	// Failed holds the reasons of the errors with which each input row that
 	// the statement skips can fail, by its position. Link and Column hold
 	// the link of a REFERENCE_VIOLATION and the column of a

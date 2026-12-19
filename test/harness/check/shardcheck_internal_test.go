@@ -100,9 +100,13 @@ func TestCheckCatalogSyncHandlesReplayedKeyedCreateTable(t *testing.T) {
 		if outcome == history.OK {
 			res = &history.Response{Replayed: replayedResp}
 		}
+		key := opt.None[string]()
+		if k != "" {
+			key = opt.Some(k)
+		}
 		return history.Op{
 			ID:       id,
-			Request:  &history.Request{Life: 0, Body: history.ExecuteTxRequest{Key: opt.Some(k), Steps: []history.Step{{SQL: sql}}}},
+			Request:  &history.Request{Life: 0, Body: history.ExecuteTxRequest{Key: key, Steps: []history.Step{{SQL: sql}}}},
 			Outcome:  outcome,
 			Response: res,
 			Invoked:  invoked,

@@ -182,21 +182,14 @@ func TestScheduledChecksReportACancelOfAnInvalidReceipt(t *testing.T) {
 
 	h = goodScheduledHistory(t)
 	h.commits[4].more = []logentry.Mutation{purgeRange(t, schedID, tenantA)}
-	h.ops[opSchedCancel].Request, _ = func() (*history.Request, error) {
-		r, err := h.ops[opSchedCancel].Request.WithSteps([]history.Step{{SQL: "PURGE TENANT"}})
-		return &r, err
-	}()
-	h.ops[opSchedIgnored].Request, _ = func() (*history.Request, error) {
-		r, err := h.ops[opSchedIgnored].Request.WithSteps([]history.Step{{SQL: "CANCEL ON " + workload.SchedStream + " RECEIPT $p1", Params: []history.Value{history.StringValue(receiptOf(t, evNamed))}}})
-		return &r, err
-	}()
+	h.ops[opSchedCancel].Request = new(replaceSteps(*h.ops[opSchedCancel].Request, []history.Step{{SQL: "PURGE TENANT"}}))
+	h.ops[opSchedIgnored].Request = new(replaceSteps(*h.ops[opSchedIgnored].Request, []history.Step{{SQL: "CANCEL ON " + workload.SchedStream + " RECEIPT $p1", Params: []history.Value{history.StringValue(receiptOf(t, evNamed))}}}))
 	h.ops[opSchedReadScheduled].Response = &history.Response{Results: []history.StepResult{scheduledResult(t)}}
 	h.ops[opSchedReadVisible].Response = &history.Response{Results: []history.StepResult{readResult()}}
 	wantStreamViolation(t, h.check(), "EV-5", "has the CANCEL 0 of the event e11.0, which the committed entry at LSN 5 deleted")
 
 	h = goodScheduledHistory(t)
-	rPast, _ := h.ops[opSchedPast].Request.WithSteps(append(h.ops[opSchedPast].Request.Steps(), history.Step{SQL: "CANCEL ON " + workload.SchedStream + " RECEIPT $p1", Params: []history.Value{history.StringValue(receiptOf(t, evPast))}}))
-	h.ops[opSchedPast].Request = &rPast
+	h.ops[opSchedPast].Request = new(replaceSteps(*h.ops[opSchedPast].Request, append(h.ops[opSchedPast].Request.Steps(), history.Step{SQL: "CANCEL ON " + workload.SchedStream + " RECEIPT $p1", Params: []history.Value{history.StringValue(receiptOf(t, evPast))}})))
 	wantStreamViolation(t, h.check(), "EV-5", "has the CANCEL 1 of the event e18.0, which is visible at its commit")
 }
 

@@ -109,7 +109,7 @@ func TestTheSkipsOfAnEmitAsyncAreTheirOwnScene(t *testing.T) {
 		req := &history.Request{Body: history.ExecuteTxRequest{}}
 		res := &history.Response{}
 		for _, sql := range sqls {
-			*req, _ = req.WithSteps(append(req.Steps(), history.Step{SQL: sql}))
+			*req = replaceSteps(*req, append(req.Steps(), history.Step{SQL: sql}))
 			res.Results = append(res.Results, skipped)
 		}
 		return history.Op{Request: req, Response: res, Outcome: history.OK}

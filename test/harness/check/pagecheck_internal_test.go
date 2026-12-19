@@ -431,7 +431,7 @@ func TestAWalkWithAPageThatStoppedWithNoRowReadsAStateOfItsWindow(t *testing.T) 
 				Response: &history.Response{},
 			}
 			for _, p := range pages {
-				*walk.Request, _ = walk.Request.WithSteps(append(walk.Request.Steps(), history.Step{SQL: sql, PageSize: 2, PageToken: p.token, PageDir: p.dir}))
+				*walk.Request = replaceSteps(*walk.Request, append(walk.Request.Steps(), history.Step{SQL: sql, PageSize: 2, PageToken: p.token, PageDir: p.dir}))
 				walk.Response.Results = append(walk.Response.Results, history.StepResult{
 					Count: uint64(len(p.rows)), Columns: []history.Column{{Name: "k"}, {Name: "v"}}, Rows: p.rows, NextPageToken: p.next, PrevPageToken: p.prev,
 				})
@@ -543,12 +543,12 @@ func TestAWalkOfATransactionThatCommittedReadsTheStateBeforeItsCommit(t *testing
 				Response: &history.Response{},
 			}
 			for _, p := range pages {
-				*walk.Request, _ = walk.Request.WithSteps(append(walk.Request.Steps(), history.Step{SQL: sql, PageSize: 2, PageToken: p.token, PageDir: p.dir}))
+				*walk.Request = replaceSteps(*walk.Request, append(walk.Request.Steps(), history.Step{SQL: sql, PageSize: 2, PageToken: p.token, PageDir: p.dir}))
 				walk.Response.Results = append(walk.Response.Results, history.StepResult{
 					Count: uint64(len(p.rows)), Columns: []history.Column{{Name: "k"}, {Name: "v"}}, Rows: p.rows, NextPageToken: p.next, PrevPageToken: p.prev,
 				})
 			}
-			*walk.Request, _ = walk.Request.WithSteps(append(walk.Request.Steps(), history.Step{SQL: write}))
+			*walk.Request = replaceSteps(*walk.Request, append(walk.Request.Steps(), history.Step{SQL: write}))
 			walk.Response.Results = append(walk.Response.Results, history.StepResult{Count: 1})
 			writeOp := func(id, invoked, ended int, sql string) history.Op {
 				return history.Op{
@@ -656,12 +656,12 @@ func TestAWalkOfASendOfAKeyThatFailedReadsAStateOfItsWindow(t *testing.T) {
 			op.Reason = reasons.TxConflict.Reason()
 		}
 		for _, p := range pages {
-			*op.Request, _ = op.Request.WithSteps(append(op.Request.Steps(), history.Step{SQL: sql, PageSize: 2, PageToken: p.token, PageDir: p.dir}))
+			*op.Request = replaceSteps(*op.Request, append(op.Request.Steps(), history.Step{SQL: sql, PageSize: 2, PageToken: p.token, PageDir: p.dir}))
 			op.Response.Results = append(op.Response.Results, history.StepResult{
 				Count: uint64(len(p.rows)), Columns: []history.Column{{Name: "k"}, {Name: "v"}}, Rows: p.rows, NextPageToken: p.next, PrevPageToken: p.prev,
 			})
 		}
-		*op.Request, _ = op.Request.WithSteps(append(op.Request.Steps(), history.Step{SQL: marker, Params: []history.Value{history.Int64Value(7)}}))
+		*op.Request = replaceSteps(*op.Request, append(op.Request.Steps(), history.Step{SQL: marker, Params: []history.Value{history.Int64Value(7)}}))
 		op.Response.Results = append(op.Response.Results, history.StepResult{Count: 1})
 		return op
 	}

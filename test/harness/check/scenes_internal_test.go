@@ -14,7 +14,7 @@ import (
 func txOpOf(w, life, invoked, ended int, o history.Outcome, reason string, sqls ...string) history.Op {
 	req := &history.Request{Life: life, Body: history.ExecuteTxRequest{}}
 	for _, sql := range sqls {
-		*req, _ = req.WithSteps(append(req.Steps(), history.Step{SQL: sql}))
+		*req = replaceSteps(*req, append(req.Steps(), history.Step{SQL: sql}))
 	}
 	return history.Op{Worker: w, Request: req, Outcome: o, Reason: reason, Invoked: invoked, Ended: ended}
 }

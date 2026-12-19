@@ -144,7 +144,7 @@ func TestCheckAutoIncrementsReportsTheBreaks(t *testing.T) {
 	req := *raised[fenceOpFence].Request
 	steps := slices.Clone(req.Steps())
 	steps[1].Params = []history.Value{history.Int64Value(1 << 20)}
-	req, _ = req.WithSteps(steps)
+	req = replaceSteps(req, steps)
 	raised[fenceOpFence].Request = &req
 	vs := checkFenceFixture(t, raised, commits, shardOf).Violations()
 	wantViolation(t, "a SET AUTO_INCREMENT above the counter of its entry", vs, "TX-2", "raises it to 1048576")

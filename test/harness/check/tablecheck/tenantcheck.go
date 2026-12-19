@@ -65,15 +65,22 @@ func CheckTenantWrites(ops []history.Op, model checkcore.ModelView, f *checkcore
 	others = nil
 	for _, r := range ch.Ranges {
 		span := keyspace.Span{Start: r.Lower, End: r.Upper}
-		ids := model.TableIDs()
-		slices.Sort(ids)
+		ids := slices.Sorted(model.TableIDs())
 		for _, id := range ids {
-			t, _ := model.TableByID(id)
-			for _, key := range slices.Sorted(slices.Values(model.RowKeys(id))) {
+			t, ok := model.TableByID(id)
+			if !ok {
+				continue
+			}
+			var keys []string
+			for key := range model.Rows(id) {
+				keys = append(keys, key)
+			}
+			slices.Sort(keys)
+			for _, key := range keys {
 				if !span.Contains([]byte(key)) {
 					continue
 				}
-				if kt, ok := KeyTenant(t, key); ok && kt != tn {
+				if kt, ok := KeyTenant(&t, key); ok && kt != tn {
 					others = append(others, DescribeTenantRow(key, kt))
 				}
 			}
@@ -90,8 +97,11 @@ func rowTableOf(model checkcore.ModelView, chTables map[catalog.ObjectID]*catalo
 	if t, ok := chTables[id]; ok {
 		return t
 	}
-	t, _ := model.TableByID(id)
-	return t
+	t, ok := model.TableByID(id)
+	if !ok {
+		return nil
+	}
+	return &t
 }
 
 // KeyTenant returns the tenant ref encoded in row key of table t.

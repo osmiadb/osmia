@@ -23,32 +23,24 @@ func matchPageResult(ps *sqlmodel.Paged, step history.Step, got history.StepResu
 }
 
 func (c *TxChecker) buildTokenBounds() {
-	c.withFindings(func(f *checkcore.Findings) {
-		c.tokenBounds = tablecheck.BuildTokenBounds(c.historyIndex(), c.modelView(), f)
-	})
+	c.tokenBounds = tablecheck.BuildTokenBounds(c.historyIndex(), c.modelView(), &c.findings)
 }
 
 func (c *TxChecker) checkPageChains() {
-	c.withFindings(func(f *checkcore.Findings) {
-		tablecheck.CheckPageChains(c.historyIndex(), c.modelView(), f)
-	})
+	tablecheck.CheckPageChains(c.historyIndex(), c.modelView(), &c.findings)
 }
 
 func (c *TxChecker) checkSingleSnapshotPagination() error {
-	var err error
-	c.withFindings(func(f *checkcore.Findings) {
-		err = tablecheck.CheckSingleSnapshotPagination(tablecheck.SingleSnapshotInput{
-			History:           c.historyIndex(),
-			Idempotency:       c.idempotencyIndex(),
-			Model:             c.modelView(),
-			MatchedLSN:        c.matchedLSN,
-			MatchedSharedSnap: c.matchedSharedSnap,
-			SharedLinearize:   c.sharedLinearize,
-			BeforeMeta:        c.beforeMeta,
-			MatchWalk:         c.matchWalk,
-		}, f)
-	})
-	return err
+	return tablecheck.CheckSingleSnapshotPagination(tablecheck.SingleSnapshotInput{
+		History:           c.historyIndex(),
+		Idempotency:       &c.idem,
+		Model:             c.modelView(),
+		MatchedLSN:        c.matchedLSN,
+		MatchedSharedSnap: c.matchedSharedSnap,
+		SharedLinearizeAt: c.shared.SharedLinearizeAt,
+		BeforeMetaAt:      c.shared.BeforeMetaAt,
+		MatchWalk:         c.matchWalk,
+	}, &c.findings)
 }
 
 func (c *TxChecker) matchWalk(i int, hasSnap bool, done []int, accept acceptState) (sharedSnap, bool, error) {
@@ -70,5 +62,5 @@ func (c *TxChecker) matchWalk(i int, hasSnap bool, done []int, accept acceptStat
 }
 
 func (c *TxChecker) madeCommit(i int) (logentry.LSN, bool) {
-	return c.historyIndex().MadeCommit(c.idempotencyIndex(), i)
+	return c.historyIndex().MadeCommit(&c.idem, i)
 }

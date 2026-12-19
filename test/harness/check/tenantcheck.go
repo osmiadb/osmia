@@ -9,20 +9,16 @@ import (
 type purge = checkcore.Purge
 
 func (c *TxChecker) checkTenantWrites(lsn logentry.LSN, i int, ch *entryChanges) {
-	c.withFindings(func(f *checkcore.Findings) {
-		tablecheck.CheckTenantWrites(c.ops, c.modelView(), f, lsn, i, tablecheck.TenantWriteChanges{
-			PutTables: ch.rowTables,
-			Deletes:   ch.deletes,
-			Ranges:    ch.ranges,
-			Tables:    ch.tables,
-		})
+	tablecheck.CheckTenantWrites(c.ops, c.modelView(), &c.findings, lsn, i, tablecheck.TenantWriteChanges{
+		PutTables: ch.rowTables,
+		Deletes:   ch.deletes,
+		Ranges:    ch.ranges,
+		Tables:    ch.tables,
 	})
 }
 
 func (c *TxChecker) checkTenantReads() {
-	c.withFindings(func(f *checkcore.Findings) {
-		tablecheck.CheckTenantReads(c.historyIndex(), c.modelView(), f)
-	})
+	tablecheck.CheckTenantReads(c.historyIndex(), c.modelView(), &c.findings)
 }
 
 func (m *txModel) tenantColumn(name string) (col string, typeID uint64, ok bool) {
@@ -42,7 +38,5 @@ func (c *TxChecker) purges() []purge {
 }
 
 func (c *TxChecker) checkPurgedReads() {
-	c.withFindings(func(f *checkcore.Findings) {
-		tablecheck.CheckPurgedReads(c.historyIndex(), c.idempotencyIndex(), c.purgeIndex(), c.modelView(), f)
-	})
+	tablecheck.CheckPurgedReads(c.historyIndex(), &c.idem, c.purgeIndex(), c.modelView(), &c.findings)
 }

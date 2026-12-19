@@ -335,7 +335,7 @@ func (c *TxChecker) applyFences(lsn logentry.LSN, i int, ch *entryChanges) {
 			if fenceRefuses(fr, before, false) {
 				c.add("TN-4", "the committed entry at LSN %d is of operation %d of the tenant %q, whose fence_token %s, and the tenant has %s before the entry, which refuses it", lsn, c.ops[i].ID, tn, describeToken(fr), describeFence(before))
 			} else if before != nil && fr.kind == fenceNone {
-				c.scenes[SceneFencedWriteWithToken]++
+				c.findings.RecordScene(SceneFencedWriteWithToken, 1)
 			}
 		}
 	}
@@ -372,7 +372,7 @@ func (c *TxChecker) applyFences(lsn logentry.LSN, i int, ch *entryChanges) {
 	case fr.sets() && (old == nil || old.TokenDigest != fr.digest):
 		c.add("TX-2", "the committed entry at LSN %d of the FENCE TENANT of operation %d writes no fence of the tenant %q, which has %s with another digest", lsn, c.ops[i].ID, tn, describeFence(old))
 	case fr.sets():
-		c.scenes[SceneFenceKept]++
+		c.findings.RecordScene(SceneFenceKept, 1)
 	case fr.unsets() && old != nil:
 		c.add("TX-2", "the committed entry at LSN %d of the UNFENCE TENANT of operation %d keeps %s of the tenant %q", lsn, c.ops[i].ID, describeFence(old), tn)
 	}
@@ -405,19 +405,19 @@ func (c *TxChecker) checkFenceWrite(lsn logentry.LSN, i int, tn string, fr fence
 	case fr.sets():
 		switch {
 		case old == nil:
-			c.scenes[SceneFenceSet]++
+			c.findings.RecordScene(SceneFenceSet, 1)
 		case fr.kind == fenceReplace:
-			c.scenes[SceneFenceReplaced]++
+			c.findings.RecordScene(SceneFenceReplaced, 1)
 			if slices.ContainsFunc(c.statements[i], func(s syntax.Statement) bool { _, ok := s.(*syntax.PurgeTenant); return ok }) {
-				c.scenes[SceneFenceReplacedPurged]++
+				c.findings.RecordScene(SceneFenceReplacedPurged, 1)
 			}
 		case fr.kind == fenceForce:
-			c.scenes[SceneFenceForced]++
+			c.findings.RecordScene(SceneFenceForced, 1)
 		}
 	case fr.unsets() && next != nil:
 		c.add("TX-2", "the committed entry at LSN %d of the UNFENCE TENANT of operation %d writes a fence of the tenant %q", lsn, op.ID, ref)
 	case fr.unsets():
-		c.scenes[SceneUnfenced]++
+		c.findings.RecordScene(SceneUnfenced, 1)
 	default:
 		c.add("TX-2", "the committed entry at LSN %d of operation %d changes the fence of the tenant %q from %s to %s, and the request neither begins with FENCE TENANT nor ends with UNFENCE TENANT", lsn, op.ID, ref, describeFence(old), describeFence(next))
 	}
@@ -429,7 +429,7 @@ func (c *TxChecker) checkFenceWrite(lsn logentry.LSN, i int, tn string, fr fence
 func (c *TxChecker) claimFenceWrite(lsn logentry.LSN, ref string, old, next *keyspace.TenantFence) {
 	for j, op := range c.ops {
 		opTn, _ := op.Request.Tenant.Get()
-		if c.fences.claimed[j] || c.marker[j] != 0 || opTn != ref || op.Outcome == history.Fail {
+		if c.fences.claimed[j] || c.idem.Marker[j] != 0 || opTn != ref || op.Outcome == history.Fail {
 			continue
 		}
 		fr := c.fenceRequestOf(j)
@@ -439,7 +439,7 @@ func (c *TxChecker) claimFenceWrite(lsn logentry.LSN, ref string, old, next *key
 		if next == nil && fr.unsets() || next != nil && fr.sets() && next.TokenDigest == fr.digest {
 			c.fences.claimed[j], c.fences.claimedAt[lsn] = true, j
 			if next == nil && fr.kind == fenceUnsetForce {
-				c.scenes[SceneUnfenceForced]++
+				c.findings.RecordScene(SceneUnfenceForced, 1)
 			}
 			return
 		}
@@ -478,11 +478,11 @@ func (c *TxChecker) checkFences() {
 		case len(c.fences.log[s.Tenant]) == 0:
 			c.add("TX-4", "the lone %s of record %d of the Consumers failed with TENANT_FENCED, and the tenant %q of its delivery has no fence in the run", s.Action, rc.Index, s.Tenant)
 		case s.Action == history.SettleExtend:
-			c.scenes[SceneFenceRefusedExtend]++
+			c.findings.RecordScene(SceneFenceRefusedExtend, 1)
 		case s.Action == history.SettleExtendScheduled:
-			c.scenes[SceneFenceRefusedExtendScheduled]++
+			c.findings.RecordScene(SceneFenceRefusedExtendScheduled, 1)
 		default:
-			c.scenes[SceneFenceRefusedSettle]++
+			c.findings.RecordScene(SceneFenceRefusedSettle, 1)
 		}
 	}
 	done := c.done()
@@ -490,7 +490,7 @@ func (c *TxChecker) checkFences() {
 		req := op.Request
 		tn, hasTn := req.Tenant.Get()
 		if op.Cut && hasTn && !req.FenceToken.IsSome() && slices.ContainsFunc(c.fenceWindow(i, done, tn), func(f *keyspace.TenantFence) bool { return f != nil }) {
-			c.scenes[SceneFenceCutWhileFenced]++
+			c.findings.RecordScene(SceneFenceCutWhileFenced, 1)
 		}
 		switch {
 		case op.Outcome == history.Unknown || len(c.committed[i]) > 0 && !Replayed(op):
@@ -519,9 +519,9 @@ func (c *TxChecker) checkTenantFence(i int, done []int) {
 		}
 		switch {
 		case replayed && slices.ContainsFunc(fences, func(f *keyspace.TenantFence) bool { return f == nil }) && fr.token:
-			c.scenes[SceneFenceReplayAfterUnfence]++
+			c.findings.RecordScene(SceneFenceReplayAfterUnfence, 1)
 		case fr.token && slices.ContainsFunc(fences, func(f *keyspace.TenantFence) bool { return f != nil }):
-			c.scenes[SceneFencedReadWithToken]++
+			c.findings.RecordScene(SceneFencedReadWithToken, 1)
 		}
 	case op.Outcome == history.Fail && op.Reason == reasons.TenantFenced.Reason():
 		if !slices.ContainsFunc(fences, func(f *keyspace.TenantFence) bool { return fenceRefuses(fr, f, replayed) }) {
@@ -531,16 +531,16 @@ func (c *TxChecker) checkTenantFence(i int, done []int) {
 		txBody, isTx := op.Request.Transaction()
 		switch {
 		case isTx && txBody.FenceRace.IsSome():
-			c.scenes[SceneFenceRaceAborted]++
+			c.findings.RecordScene(SceneFenceRaceAborted, 1)
 		case fr.kind != fenceNone:
 		case fr.token:
-			c.scenes[SceneFenceRefusedStaleToken]++
+			c.findings.RecordScene(SceneFenceRefusedStaleToken, 1)
 		case op.Request.Method() == history.MethodQuery:
-			c.scenes[SceneFenceRefusedQuery]++
+			c.findings.RecordScene(SceneFenceRefusedQuery, 1)
 		case op.Request.Method() == history.MethodTransaction:
-			c.scenes[SceneFenceRefusedTransaction]++
+			c.findings.RecordScene(SceneFenceRefusedTransaction, 1)
 		default:
-			c.scenes[SceneFenceRefusedBatch]++
+			c.findings.RecordScene(SceneFenceRefusedBatch, 1)
 		}
 	}
 }
@@ -616,7 +616,7 @@ func (c *TxChecker) checkCrossFence(i int, done []int) {
 			c.add("TX-4", "the CROSS TENANT Query of operation %d failed with TENANT_FENCED, and no tenant has a fence in its window", op.ID)
 			return
 		}
-		c.scenes[SceneFenceRefusedCross]++
+		c.findings.RecordScene(SceneFenceRefusedCross, 1)
 	case op.Outcome != history.OK:
 	case sql == FenceCrossSQL:
 		if t := slices.IndexFunc(fencedThrough, isLoadTenant); t >= 0 {
@@ -624,7 +624,7 @@ func (c *TxChecker) checkCrossFence(i int, done []int) {
 		}
 	case isFenceCrossFiltered(stmt):
 		if slices.ContainsFunc(fencedThrough, isLoadTenant) {
-			c.scenes[SceneFenceCrossDisjoint]++
+			c.findings.RecordScene(SceneFenceCrossDisjoint, 1)
 		}
 	case sql == FenceExcludingSQL:
 		c.checkExcludingRead(i, done, fencedThrough)
@@ -755,7 +755,7 @@ func (c *TxChecker) checkExcludingRead(i int, done []int, fencedThrough []string
 			continue
 		}
 		if skipped {
-			c.scenes[SceneFenceExcludingSkipped]++
+			c.findings.RecordScene(SceneFenceExcludingSkipped, 1)
 			skipped = false
 		}
 	}
@@ -856,7 +856,7 @@ func (c *TxChecker) checkFenceView(i int, done []int, fencedThrough []string) {
 		}
 	}
 	if len(seen) > 0 {
-		c.scenes[SceneFenceViewRead]++
+		c.findings.RecordScene(SceneFenceViewRead, 1)
 	}
 }
 

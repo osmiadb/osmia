@@ -34,14 +34,16 @@ func (c *TxChecker) Committed(i int) []logentry.LSN { return slices.Clone(c.comm
 
 // ShardCausalFloor returns the lowest Shard 0 state that the commit at lsn
 // on a Data Shard follows.
-func (c *TxChecker) ShardCausalFloor(lsn logentry.LSN) logentry.LSN { return c.shardCausalFloor[lsn] }
+func (c *TxChecker) ShardCausalFloor(lsn logentry.LSN) logentry.LSN {
+	return c.shared.ShardCausalFloorAt(lsn)
+}
 
 // SharedSeen returns the Shard 0 state that the commit at lsn read its
 // SHARED tables at, or 0.
-func (c *TxChecker) SharedSeen(lsn logentry.LSN) logentry.LSN { return c.sharedSeen[lsn] }
+func (c *TxChecker) SharedSeen(lsn logentry.LSN) logentry.LSN { return c.shared.SharedSeenAt(lsn) }
 
 // MetaLSNs returns the LSNs of the commits on Meta that change the catalog.
-func (c *TxChecker) MetaLSNs() []logentry.LSN { return slices.Clone(c.metaLSNs) }
+func (c *TxChecker) MetaLSNs() []logentry.LSN { return c.shared.MetaLSNs() }
 
 // MatchedSharedSnap returns the Shard 0 state and the state of the Data
 // Shard of the tenant that the reads of operation i matched.

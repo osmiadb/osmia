@@ -108,6 +108,17 @@ func (f *Findings) RecordScene(name string, delta uint64) {
 	f.scenes[name] += delta
 }
 
+// AddScenes adds every count in o to f's scenes.
+func (f *Findings) AddScenes(o Scenes) {
+	if len(o) == 0 {
+		return
+	}
+	if f.scenes == nil {
+		f.scenes = make(Scenes, len(o))
+	}
+	f.scenes.Add(o)
+}
+
 // EnsureScenes ensures each named scene key exists in the scene map with at
 // least count 0.
 func (f *Findings) EnsureScenes(names ...string) {

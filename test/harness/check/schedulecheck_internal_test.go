@@ -44,7 +44,7 @@ const cronSchedID catalog.ObjectID = 900
 func newSchedHist(t *testing.T) *schedHist {
 	c := &TxChecker{
 		streams: newStreamChecker(), consumers: newConsumerChecker(), schedules: newScheduleChecker(),
-		leaderTime: map[logentry.LSN]time.Time{}, shardOf: map[logentry.LSN]ids.ShardID{}, scenes: Scenes{},
+		leaderTime: map[logentry.LSN]time.Time{}, shardOf: map[logentry.LSN]ids.ShardID{},
 		multiAssigned: map[logentry.LSN]bool{}, sendsOf: map[logentry.LSN][]int{},
 	}
 	h := &schedHist{t: t, c: c, base: time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC), commits: map[logentry.LSN]int{}}
@@ -225,7 +225,7 @@ func (h *schedHist) read(row []history.Value) {
 // ends runs the checks of the Schedules that need the whole run.
 func (h *schedHist) ends() {
 	h.t.Helper()
-	h.c.byMarker, h.c.marker, h.c.groups = map[int64]int{}, make([]int64, len(h.c.ops)), nil
+	h.c.idem.ByMarker, h.c.idem.Marker, h.c.idem.Groups = map[int64]int{}, make([]int64, len(h.c.ops)), nil
 	if err := h.c.readRequests(); err != nil {
 		h.t.Fatal(err)
 	}
@@ -243,7 +243,7 @@ func (h *schedHist) resume(at, anchor time.Time) {
 // violations returns the violations of the checks, of the invariant inv
 // when it is not "".
 func (h *schedHist) violations(inv string) []history.Violation {
-	return slices.DeleteFunc(slices.Clone(h.c.violations), func(v history.Violation) bool { return inv != "" && v.Invariant != inv })
+	return slices.DeleteFunc(slices.Clone(h.c.Violations()), func(v history.Violation) bool { return inv != "" && v.Invariant != inv })
 }
 
 // clean is a history of a Schedule by its rules: a firing, a time counted

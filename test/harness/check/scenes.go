@@ -1515,7 +1515,7 @@ var forcedScenes = map[string]struct {
 func (c *TxChecker) countTenantTypeScenes() {
 	for _, name := range TenantTypeSceneNames {
 		if name != SceneRefKVMatched {
-			c.scenes[name] += 0
+			c.findings.EnsureScenes(name)
 		}
 	}
 	scopes := tableScopes(c.statements)
@@ -1536,9 +1536,9 @@ func (c *TxChecker) countTenantTypeScenes() {
 		if r, ok := c.staticRefused[i]; ok && r.why != "" {
 			switch {
 			case op.Outcome == history.Fail && op.Reason == reasons.InvalidRequest.Reason():
-				c.scenes[SceneStaticRefused]++
+				c.findings.RecordScene(SceneStaticRefused, 1)
 			case op.Outcome == history.Unknown:
-				c.scenes[SceneStaticRefusedUnknown]++
+				c.findings.RecordScene(SceneStaticRefusedUnknown, 1)
 			}
 			continue
 		}
@@ -1546,7 +1546,7 @@ func (c *TxChecker) countTenantTypeScenes() {
 			if forced, hasForced := txBody.Forced.Get(); hasForced {
 				if f, ok := forcedScenes[forced]; ok {
 					if end, ran := forcedRunOf(c.ops, i); ran && (end == committed || !f.commitOnly) {
-						c.scenes[f.scene]++
+						c.findings.RecordScene(f.scene, 1)
 					}
 				}
 			}
@@ -1558,7 +1558,7 @@ func (c *TxChecker) countTenantTypeScenes() {
 			written[idOf(tn)][workload.RefTypeName(tn)] = true
 		}
 		if op.Outcome == history.Fail && (op.Reason == reasons.ReferenceViolation.Reason() || op.Reason == reasons.DependentsExist.Reason()) && c.touchesTenantTypeTables(i) {
-			c.scenes[SceneEnforcedLinkRefused]++
+			c.findings.RecordScene(SceneEnforcedLinkRefused, 1)
 		}
 		res := results(op)
 		for j, s := range c.statements[i] {
@@ -1570,22 +1570,22 @@ func (c *TxChecker) countTenantTypeScenes() {
 				continue
 			}
 			if q.CrossTenant && op.Request.Method() == history.MethodQuery && crossCorrelated(q, scopes) {
-				c.scenes[SceneCrossCorrelated]++
+				c.findings.RecordScene(SceneCrossCorrelated, 1)
 			}
 			if unenforcedMissing(res[j]) {
-				c.scenes[SceneUnenforcedLinkMissing]++
+				c.findings.RecordScene(SceneUnenforcedLinkMissing, 1)
 			}
 		}
 	}
 	for _, types := range written {
 		if len(types) >= 2 {
-			c.scenes[SceneSameIDTenantTypes]++
+			c.findings.RecordScene(SceneSameIDTenantTypes, 1)
 		}
 	}
 	for _, p := range c.purges() {
 		types := written[idOf(p.Tenant)]
 		if len(types) >= 2 || len(types) == 1 && !types[workload.RefTypeName(p.Tenant)] {
-			c.scenes[ScenePurgeSameIDTenant]++
+			c.findings.RecordScene(ScenePurgeSameIDTenant, 1)
 		}
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -60,12 +61,10 @@ func TickTag(id string) string { return "<the tick " + id + ">" }
 
 // IsCronTick reports whether an event is a tick that the automatic firing of
 // a Schedule appended.
-func IsCronTick(hasTick bool, trigger logentry.TickTrigger) bool {
-	return hasTick && trigger == logentry.TickCron
+func IsCronTick(tick opt.Val[logentry.TickTrigger]) bool {
+	trigger, ok := tick.Get()
+	return ok && trigger == logentry.TickCron
 }
-
-// RefTypeName returns the name of the tenant type of the tenant ref.
-func RefTypeName(ref string) string { return workload.RefTypeName(ref) }
 
 // StreamRead returns the name of the Stream that the statement s reads, and
 // whether it is a read of a Stream of the load: of its visible events, or of
@@ -476,10 +475,9 @@ type Observation struct {
 // StateOf builds the sqlmodel.Tables state for names (and linked tables) from src.
 func StateOf(m ModelView, src Source, names []string) (*SourceState, error) {
 	st := &SourceState{cat: sqlmodel.NewCatalog(), rows: map[catalog.ObjectID][]sqlmodel.Row{}}
-	base := m.Catalog()
-	for _, name := range m.TypeNames() {
-		if nt, ok := base.Type(name); ok {
-			st.cat.PutType(name, nt)
+	for name := range m.TypeNames() {
+		if nt, ok := m.TypeByName(name); ok {
+			st.cat.PutType(name, &nt)
 		}
 	}
 	for _, name := range m.Linked(names) {

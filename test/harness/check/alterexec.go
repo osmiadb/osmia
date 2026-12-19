@@ -564,7 +564,7 @@ func (c *TxChecker) checkEventLimits(lsn logentry.LSN, appended []*committedEven
 			}
 		}
 		if v.Def.DropsOldest() && slices.ContainsFunc(c.model.events.byObject[id], func(o *committedEvent) bool { return o.removedAt == lsn && o.lsn < lsn }) {
-			c.scenes[SceneEventsDropOldest]++
+			c.findings.RecordScene(SceneEventsDropOldest, 1)
 		}
 	}
 }
@@ -831,15 +831,15 @@ func (c *TxChecker) countReadScenes(op history.Op, t *catalog.Table, rc readColu
 		})
 		switch {
 		case added && scheduled:
-			c.scenes[SceneEventsScheduledOrigin]++
+			c.findings.RecordScene(SceneEventsScheduledOrigin, 1)
 		case added:
-			c.scenes[SceneEventsOriginRead]++
+			c.findings.RecordScene(SceneEventsOriginRead, 1)
 		}
 		if dropped {
-			c.scenes[SceneEventsDroppedHidden]++
+			c.findings.RecordScene(SceneEventsDroppedHidden, 1)
 		}
 		if life, ok := c.lifeOf(ce.lsn); added && ok && life < op.Request.Life {
-			c.scenes[SceneEventsOriginAfterRestart]++
+			c.findings.RecordScene(SceneEventsOriginAfterRestart, 1)
 		}
 	}
 }
@@ -895,7 +895,7 @@ func (c *TxChecker) checkEventStraddles() {
 		straddle, _ := txBody.Straddle.Get()
 		switch {
 		case got == want:
-			c.scenes[EventStraddleScenes[straddle]]++
+			c.findings.RecordScene(EventStraddleScenes[straddle], 1)
 		case got == committed:
 			c.add("TX-3", "operation %d, a Transaction of the kind %s across the change of operation %d of an object of the changes, committed, and the change gives it %s, as its run after the change in the commit order fails or gives another result", st.Tx.ID, straddle, st.Change.ID, want)
 		case workload.NoAnswer(got):

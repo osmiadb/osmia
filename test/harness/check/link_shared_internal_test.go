@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/sharedcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
@@ -115,21 +117,22 @@ func TestSerialStepsPreservesPreCommitSlotOnSharedReorder(t *testing.T) {
 		},
 	}
 	c := &TxChecker{
-		ops:             ops,
-		lsns:            []logentry.LSN{lsnM, lsnG1, lsnD1},
-		commitOp:        map[logentry.LSN]int{lsnM: 0, lsnG1: 1, lsnD1: 2},
-		committed:       map[int][]logentry.LSN{0: {lsnM}, 1: {lsnG1}, 2: {lsnD1}},
-		group:           []int{-1, -1, -1, -1},
-		marker:          []int64{1, 2, 3, 0},
-		statements:      [][]syntax.Statement{nil, nil, nil, {parseStmt("SELECT k FROM tn_sh_out")}},
-		model:           m,
-		multiShard:      true,
-		metaLSNs:        []logentry.LSN{lsnM},
-		shardOf:         map[logentry.LSN]ids.ShardID{lsnM: ids.ShardID(string(shardmap.MetaID)), lsnG1: ids.ShardID(string(shardmap.GlobalID)), lsnD1: s1},
-		sharedLinearize: map[logentry.LSN]logentry.LSN{lsnD1: lsnM},
-		sharedSeen:      map[logentry.LSN]logentry.LSN{lsnD1: lsnM},
-		skipSerial:      map[logentry.LSN]bool{},
-		sendsOf:         map[logentry.LSN][]int{},
+		ops:        ops,
+		lsns:       []logentry.LSN{lsnM, lsnG1, lsnD1},
+		commitOp:   map[logentry.LSN]int{lsnM: 0, lsnG1: 1, lsnD1: 2},
+		committed:  map[int][]logentry.LSN{0: {lsnM}, 1: {lsnG1}, 2: {lsnD1}},
+		idem:       checkcore.IdempotencyIndex{Group: []int{-1, -1, -1, -1}, Marker: []int64{1, 2, 3, 0}},
+		statements: [][]syntax.Statement{nil, nil, nil, {parseStmt("SELECT k FROM tn_sh_out")}},
+		model:      m,
+		multiShard: true,
+		shardOf:    map[logentry.LSN]ids.ShardID{lsnM: ids.ShardID(string(shardmap.MetaID)), lsnG1: ids.ShardID(string(shardmap.GlobalID)), lsnD1: s1},
+		shared: sharedcheck.NewTrackerFrom(sharedcheck.Seed{
+			MetaLSNs:        []logentry.LSN{lsnM},
+			SharedLinearize: map[logentry.LSN]logentry.LSN{lsnD1: lsnM},
+			SharedSeen:      map[logentry.LSN]logentry.LSN{lsnD1: lsnM},
+		}),
+		skipSerial: map[logentry.LSN]bool{},
+		sendsOf:    map[logentry.LSN][]int{},
 	}
 
 	steps, err := c.SerialSteps()
@@ -221,22 +224,22 @@ func TestReorderedReadSlotsDoesNotBreakOnOtherShardCommit(t *testing.T) {
 		},
 	}
 	c := &TxChecker{
-		ops:             ops,
-		lsns:            []logentry.LSN{lsnM, lsnDs2, lsnDs1, lsnG1},
-		commitOp:        map[logentry.LSN]int{lsnM: 0, lsnDs2: 2, lsnDs1: 3, lsnG1: 4},
-		committed:       map[int][]logentry.LSN{0: {lsnM}, 1: {lsnM}, 2: {lsnDs2}, 3: {lsnDs1}, 4: {lsnG1}},
-		group:           []int{0, 0, -1, -1, -1, -1},
-		groups:          []keyGroup{{Ops: []int{0, 1}}},
-		marker:          []int64{1, 1, 2, 3, 4, 0},
-		statements:      [][]syntax.Statement{nil, nil, nil, nil, nil, {parseStmt("SELECT k FROM tn_sh_out")}},
-		model:           m,
-		multiShard:      true,
-		metaLSNs:        []logentry.LSN{lsnM},
-		shardOf:         map[logentry.LSN]ids.ShardID{lsnM: ids.ShardID(string(shardmap.MetaID)), lsnDs2: ids.ShardID(s2), lsnDs1: s1, lsnG1: ids.ShardID(string(shardmap.GlobalID))},
-		sharedLinearize: map[logentry.LSN]logentry.LSN{lsnDs1: lsnM},
-		sharedSeen:      map[logentry.LSN]logentry.LSN{lsnDs1: lsnM},
-		skipSerial:      map[logentry.LSN]bool{},
-		sendsOf:         map[logentry.LSN][]int{},
+		ops:        ops,
+		lsns:       []logentry.LSN{lsnM, lsnDs2, lsnDs1, lsnG1},
+		commitOp:   map[logentry.LSN]int{lsnM: 0, lsnDs2: 2, lsnDs1: 3, lsnG1: 4},
+		committed:  map[int][]logentry.LSN{0: {lsnM}, 1: {lsnM}, 2: {lsnDs2}, 3: {lsnDs1}, 4: {lsnG1}},
+		idem:       checkcore.IdempotencyIndex{Group: []int{0, 0, -1, -1, -1, -1}, Groups: []keyGroup{{Ops: []int{0, 1}}}, Marker: []int64{1, 1, 2, 3, 4, 0}},
+		statements: [][]syntax.Statement{nil, nil, nil, nil, nil, {parseStmt("SELECT k FROM tn_sh_out")}},
+		model:      m,
+		multiShard: true,
+		shardOf:    map[logentry.LSN]ids.ShardID{lsnM: ids.ShardID(string(shardmap.MetaID)), lsnDs2: ids.ShardID(s2), lsnDs1: s1, lsnG1: ids.ShardID(string(shardmap.GlobalID))},
+		shared: sharedcheck.NewTrackerFrom(sharedcheck.Seed{
+			MetaLSNs:        []logentry.LSN{lsnM},
+			SharedLinearize: map[logentry.LSN]logentry.LSN{lsnDs1: lsnM},
+			SharedSeen:      map[logentry.LSN]logentry.LSN{lsnDs1: lsnM},
+		}),
+		skipSerial: map[logentry.LSN]bool{},
+		sendsOf:    map[logentry.LSN][]int{},
 	}
 
 	steps, err := c.SerialSteps()
@@ -325,35 +328,37 @@ func TestReorderSharedCommitsEnforcesShardCausalFloorCycle(t *testing.T) {
 		lsns:       []logentry.LSN{lsnM0, lsnG0, lsnG1, lsnDs2, lsnM1, lsnD0, lsnD1},
 		commitOp:   map[logentry.LSN]int{lsnM0: 0, lsnG0: 1, lsnG1: 2, lsnDs2: 3, lsnM1: 4, lsnD0: 5, lsnD1: 6},
 		committed:  map[int][]logentry.LSN{0: {lsnM0}, 1: {lsnG0}, 2: {lsnG1}, 3: {lsnDs2}, 4: {lsnM1}, 5: {lsnD0}, 6: {lsnD1}},
-		group:      []int{-1, -1, -1, -1, -1, -1, -1},
+		idem:       checkcore.IdempotencyIndex{Group: []int{-1, -1, -1, -1, -1, -1, -1}},
 		model:      newTxModel(),
 		multiShard: true,
-		metaLSNs:   []logentry.LSN{lsnM0, lsnM1},
 		shardOf: map[logentry.LSN]ids.ShardID{
 			lsnM0: ids.ShardID(string(shardmap.MetaID)), lsnG0: ids.ShardID(string(shardmap.GlobalID)), lsnG1: ids.ShardID(string(shardmap.GlobalID)),
 			lsnDs2: ids.ShardID(s2), lsnM1: ids.ShardID(string(shardmap.MetaID)), lsnD0: s1, lsnD1: s1,
 		},
-		metaChanged: map[logentry.LSN]*objectScope{
-			lsnM0: {Tables: map[string]bool{"sh_cfg": true, "tn1": true, "tn2": true}},
-			lsnM1: {Tables: map[string]bool{"tn1": true, "tn2": true}},
-		},
-		commitScope: map[logentry.LSN]*objectScope{
-			lsnG0:  {Tables: map[string]bool{"sh_cfg": true}},
-			lsnG1:  {Tables: map[string]bool{"sh_cfg": true}},
-			lsnDs2: {Tables: map[string]bool{"tn2": true}},
-			lsnD0:  {Tables: map[string]bool{"tn1": true}},
-			lsnD1:  {Tables: map[string]bool{"sh_cfg": true, "tn1": true}},
-		},
-		shardCausalFloor: map[logentry.LSN]logentry.LSN{lsnDs2: lsnG1},
-		sharedLinearize:  map[logentry.LSN]logentry.LSN{lsnD1: lsnG0},
-		sharedSeen:       map[logentry.LSN]logentry.LSN{lsnD1: lsnG0},
+		shared: sharedcheck.NewTrackerFrom(sharedcheck.Seed{
+			MetaLSNs: []logentry.LSN{lsnM0, lsnM1},
+			MetaChanged: map[logentry.LSN]*objectScope{
+				lsnM0: {Tables: map[string]bool{"sh_cfg": true, "tn1": true, "tn2": true}},
+				lsnM1: {Tables: map[string]bool{"tn1": true, "tn2": true}},
+			},
+			CommitScope: map[logentry.LSN]*objectScope{
+				lsnG0:  {Tables: map[string]bool{"sh_cfg": true}},
+				lsnG1:  {Tables: map[string]bool{"sh_cfg": true}},
+				lsnDs2: {Tables: map[string]bool{"tn2": true}},
+				lsnD0:  {Tables: map[string]bool{"tn1": true}},
+				lsnD1:  {Tables: map[string]bool{"sh_cfg": true, "tn1": true}},
+			},
+			ShardCausalFloor: map[logentry.LSN]logentry.LSN{lsnDs2: lsnG1},
+			SharedLinearize:  map[logentry.LSN]logentry.LSN{lsnD1: lsnG0},
+			SharedSeen:       map[logentry.LSN]logentry.LSN{lsnD1: lsnG0},
+		}),
 	}
 	if _, ok := c.reorderSharedCommits(c.lsns); ok {
 		t.Fatalf("reorderSharedCommits accepted cycle G1 -> D_s2 -> M1 -> D0 -> D1 -> G1")
 	}
 	// Dropping the shardCausalFloor edge breaks the cycle, confirming it is the
 	// causal floor check that detects it.
-	delete(c.shardCausalFloor, lsnDs2)
+	c.shared.DeleteShardCausalFloor(lsnDs2)
 	if _, ok := c.reorderSharedCommits(c.lsns); !ok {
 		t.Fatalf("reorderSharedCommits rejected acyclic order without shardCausalFloor edge")
 	}
@@ -495,21 +500,22 @@ func TestReorderSharedCommitsDetectsCycle(t *testing.T) {
 		ops[idx] = history.Op{ID: idx + 1, Invoked: idx*2 + 1, Ended: idx*2 + 2, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}}
 	}
 	c := &TxChecker{
-		ops:             ops,
-		lsns:            []logentry.LSN{lsnM, lsnG1, lsnG2, lsnD1, lsnD2},
-		commitOp:        map[logentry.LSN]int{lsnM: 0, lsnG1: 1, lsnG2: 2, lsnD1: 3, lsnD2: 4},
-		committed:       map[int][]logentry.LSN{0: {lsnM}, 1: {lsnG1}, 2: {lsnG2}, 3: {lsnD1}, 4: {lsnD2}},
-		group:           []int{-1, -1, -1, -1, -1},
-		marker:          []int64{1, 2, 3, 4, 5},
-		statements:      make([][]syntax.Statement, 5),
-		model:           newTxModel(),
-		multiShard:      true,
-		metaLSNs:        []logentry.LSN{lsnM},
-		shardOf:         map[logentry.LSN]ids.ShardID{lsnM: ids.ShardID(string(shardmap.MetaID)), lsnG1: ids.ShardID(string(shardmap.GlobalID)), lsnG2: ids.ShardID(string(shardmap.GlobalID)), lsnD1: s1, lsnD2: s1},
-		sharedSeen:      map[logentry.LSN]logentry.LSN{lsnD1: lsnG2},
-		sharedLinearize: map[logentry.LSN]logentry.LSN{lsnD2: lsnG1},
-		skipSerial:      map[logentry.LSN]bool{},
-		sendsOf:         map[logentry.LSN][]int{},
+		ops:        ops,
+		lsns:       []logentry.LSN{lsnM, lsnG1, lsnG2, lsnD1, lsnD2},
+		commitOp:   map[logentry.LSN]int{lsnM: 0, lsnG1: 1, lsnG2: 2, lsnD1: 3, lsnD2: 4},
+		committed:  map[int][]logentry.LSN{0: {lsnM}, 1: {lsnG1}, 2: {lsnG2}, 3: {lsnD1}, 4: {lsnD2}},
+		idem:       checkcore.IdempotencyIndex{Group: []int{-1, -1, -1, -1, -1}, Marker: []int64{1, 2, 3, 4, 5}},
+		statements: make([][]syntax.Statement, 5),
+		model:      newTxModel(),
+		multiShard: true,
+		shardOf:    map[logentry.LSN]ids.ShardID{lsnM: ids.ShardID(string(shardmap.MetaID)), lsnG1: ids.ShardID(string(shardmap.GlobalID)), lsnG2: ids.ShardID(string(shardmap.GlobalID)), lsnD1: s1, lsnD2: s1},
+		shared: sharedcheck.NewTrackerFrom(sharedcheck.Seed{
+			MetaLSNs:        []logentry.LSN{lsnM},
+			SharedSeen:      map[logentry.LSN]logentry.LSN{lsnD1: lsnG2},
+			SharedLinearize: map[logentry.LSN]logentry.LSN{lsnD2: lsnG1},
+		}),
+		skipSerial: map[logentry.LSN]bool{},
+		sendsOf:    map[logentry.LSN][]int{},
 	}
 	if _, ok := c.reorderSharedCommits(c.lsns); ok {
 		t.Fatalf("reorderSharedCommits accepted cyclic dependencies")

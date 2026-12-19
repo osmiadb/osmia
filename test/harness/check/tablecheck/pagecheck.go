@@ -307,7 +307,7 @@ func BuildTokenBounds(h *checkcore.HistoryIndex, model checkcore.ModelView, f *c
 			if !ok {
 				continue
 			}
-			completed := CompletedOrder(t, spec.Order)
+			completed := CompletedOrder(&t, spec.Order)
 			step := op.Request.Steps()[j]
 			sr := res[j]
 			var b *checkcore.PageBoundary
@@ -404,7 +404,7 @@ func CheckPageChains(h *checkcore.HistoryIndex, model checkcore.ModelView, f *ch
 			if !ok {
 				continue
 			}
-			completed := CompletedOrder(t, spec.Order)
+			completed := CompletedOrder(&t, spec.Order)
 			if len(sr.Rows) > int(step.PageSize) {
 				f.AddViolation("TX-3", "paginated Query operation %d (chain %d) returned %d rows, exceeding page_size %d", op.ID, k.chain, len(sr.Rows), step.PageSize)
 			}
@@ -475,8 +475,8 @@ type SingleSnapshotInput struct {
 	Model             checkcore.ModelView
 	MatchedLSN        map[int]logentry.LSN
 	MatchedSharedSnap map[int]checkcore.SharedSnap
-	SharedLinearize   map[logentry.LSN]logentry.LSN
-	BeforeMeta        map[logentry.LSN]logentry.LSN
+	SharedLinearizeAt func(logentry.LSN) (logentry.LSN, bool)
+	BeforeMetaAt      func(logentry.LSN) (logentry.LSN, bool)
 	MatchWalk         func(i int, hasSnap bool, done []int, accept checkcore.AcceptState) (checkcore.SharedSnap, bool, error)
 }
 
@@ -630,7 +630,7 @@ func CheckSingleSnapshotPagination(in SingleSnapshotInput, f *checkcore.Findings
 			srcOf := func(tn string) checkcore.Source { return in.Model.Source(snapLSN, tn) }
 			switch {
 			case fromCommit:
-				srcOf = CommitSource(h, in.Model, in.SharedLinearize, in.BeforeMeta, commitLSN)
+				srcOf = CommitSource(h, in.Model, in.SharedLinearizeAt, in.BeforeMetaAt, commitLSN)
 			case !hasSnap:
 				srcOf = func(tn string) checkcore.Source {
 					return checkcore.TenantSharedSource(in.Model, snapShared.Meta, snapShared.Tenant, snapShared.Shard0, tn)
@@ -671,15 +671,21 @@ func CheckSingleSnapshotPagination(in SingleSnapshotInput, f *checkcore.Findings
 }
 
 // CommitSource returns the tables of the state before commit at.
-func CommitSource(h *checkcore.HistoryIndex, model checkcore.ModelView, sharedLinearize, beforeMeta map[logentry.LSN]logentry.LSN, at logentry.LSN) func(tn string) checkcore.Source {
+func CommitSource(h *checkcore.HistoryIndex, model checkcore.ModelView, sharedLinearizeAt, beforeMetaAt func(logentry.LSN) (logentry.LSN, bool), at logentry.LSN) func(tn string) checkcore.Source {
 	prev := h.PrevLSN(at)
-	s0, linearized := sharedLinearize[at]
+	var s0 logentry.LSN
+	var linearized bool
+	if sharedLinearizeAt != nil {
+		s0, linearized = sharedLinearizeAt(at)
+	}
 	if !linearized {
 		return func(tn string) checkcore.Source { return model.Source(prev, tn) }
 	}
 	meta := prev
-	if m, ok := beforeMeta[at]; ok {
-		meta = m
+	if beforeMetaAt != nil {
+		if m, ok := beforeMetaAt(at); ok {
+			meta = m
+		}
 	}
 	return func(tn string) checkcore.Source { return checkcore.TenantSharedSource(model, meta, prev, s0, tn) }
 }

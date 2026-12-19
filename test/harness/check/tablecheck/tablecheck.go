@@ -84,10 +84,27 @@ type NumberState struct {
 	CounterLog   map[string][]checkcore.CounterAt
 }
 
+// NewNumberState returns an initialized NumberState.
+func NewNumberState() NumberState {
+	return NumberState{
+		Given:        map[string]map[string]logentry.LSN{},
+		AutoCounters: map[string]uint64{},
+		CounterLog:   map[string][]checkcore.CounterAt{},
+	}
+}
+
 // RowIDState tracks committed row_id_counter values and used row IDs.
 type RowIDState struct {
 	Counters map[string]uint64
 	Used     map[string]map[uint64]logentry.LSN
+}
+
+// NewRowIDState returns an initialized RowIDState.
+func NewRowIDState() RowIDState {
+	return RowIDState{
+		Counters: map[string]uint64{},
+		Used:     map[string]map[uint64]logentry.LSN{},
+	}
 }
 
 // SameRules returns an error when t does not have the rules of s.
@@ -367,8 +384,11 @@ func CheckRowIDs(model checkcore.ModelView, state *RowIDState, f *checkcore.Find
 		if t, ok := ch.Tables[id]; ok {
 			return t
 		}
-		t, _ := model.TableByID(id)
-		return t
+		t, ok := model.TableByID(id)
+		if !ok {
+			return nil
+		}
+		return &t
 	}
 	for _, ctrKey := range slices.Sorted(maps.Keys(ch.RowIDCounters)) {
 		rawVal := ch.RowIDCounters[ctrKey]
@@ -424,14 +444,13 @@ func CheckRowIDs(model checkcore.ModelView, state *RowIDState, f *checkcore.Find
 		})
 	}
 	preLive := map[preservedKey]bool{}
-	for _, tid := range model.TableIDs() {
+	for tid := range model.TableIDs() {
 		t := tableByID(tid)
 		if t == nil || !catalog.HasRowIDs(t) {
 			continue
 		}
-		for _, rawKey := range model.RowKeys(tid) {
-			rid, ok := model.RowIDOf(tid, rawKey)
-			if !ok || rid == 0 || wiped([]byte(rawKey)) {
+		for rawKey, rid := range model.Rows(tid) {
+			if rid == 0 || wiped([]byte(rawKey)) {
 				continue
 			}
 			if ck, ok := rowCtrKey(t, []byte(rawKey)); ok {
@@ -439,11 +458,15 @@ func CheckRowIDs(model checkcore.ModelView, state *RowIDState, f *checkcore.Find
 			}
 		}
 	}
+	type storedRowKV struct {
+		key   string
+		entry RowIDEntry
+	}
 	storedRowIDs := map[preservedKey]int{}
-	storedByKey := map[string]RowIDEntry{}
+	var storedEntries []storedRowKV
 	if ch.StoredRowIDs != nil {
 		for rawKey, r := range ch.StoredRowIDs {
-			storedByKey[rawKey] = r
+			storedEntries = append(storedEntries, storedRowKV{key: rawKey, entry: r})
 			if !catalog.HasRowIDs(r.Table) || r.RowID == 0 {
 				continue
 			}
@@ -452,11 +475,14 @@ func CheckRowIDs(model checkcore.ModelView, state *RowIDState, f *checkcore.Find
 			}
 		}
 	}
+	slices.SortFunc(storedEntries, func(a, b storedRowKV) int {
+		return cmp.Compare(a.key, b.key)
+	})
 
 	preservedUsed := map[preservedKey]bool{}
 	newInEntry := map[string]map[uint64]bool{}
-	for _, rawKey := range slices.Sorted(maps.Keys(storedByKey)) {
-		r := storedByKey[rawKey]
+	for _, kv := range storedEntries {
+		rawKey, r := kv.key, kv.entry
 		t := r.Table
 		if !catalog.HasRowIDs(t) {
 			if r.RowID != 0 {
@@ -561,6 +587,9 @@ func CheckRowIDs(model checkcore.ModelView, state *RowIDState, f *checkcore.Find
 // CheckNumbers checks that AUTO_INCREMENT numbers given by entry lsn were not
 // previously issued and updates state.
 func CheckNumbers(state *NumberState, f *checkcore.Findings, lsn logentry.LSN, numbers map[string][]history.Value, ranges []logentry.TableDeleteRange, counters map[string][]byte) {
+	if state.Given == nil {
+		state.Given = map[string]map[string]logentry.LSN{}
+	}
 	for _, r := range ranges {
 		span := keyspace.Span{Start: r.Lower, End: r.Upper}
 		for key := range state.Given {
@@ -698,7 +727,7 @@ func SerialNumbers(model checkcore.ModelView, stmts []syntax.Statement, entryRea
 					b.WriteString("0, ")
 					continue
 				}
-				key, err := checkcore.CounterKey(t, pos, tn)
+				key, err := checkcore.CounterKey(&t, pos, tn)
 				if err != nil || len(left[key]) == 0 {
 					return req.Steps()
 				}
@@ -758,7 +787,7 @@ func CheckAutoIncrementReads(h *checkcore.HistoryIndex, idx *checkcore.Idempoten
 				}
 				continue
 			}
-			CheckAutoIncrementRows(h, idx, counterLog, f, i, op, done, t, pos, res[j], tn, cross)
+			CheckAutoIncrementRows(h, idx, counterLog, f, i, op, done, &t, pos, res[j], tn, cross)
 		}
 	}
 }

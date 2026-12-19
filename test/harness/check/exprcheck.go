@@ -6,17 +6,12 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
-	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/check/tablecheck"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
 func (c *TxChecker) checkErrors() error {
-	var err error
-	c.withFindings(func(f *checkcore.Findings) {
-		err = tablecheck.CheckErrors(c.historyIndex(), c.idempotencyIndex(), c.modelView(), f, c.errorsAt)
-	})
-	return err
+	return tablecheck.CheckErrors(c.historyIndex(), &c.idem, c.modelView(), &c.findings, c.errorsAt)
 }
 
 func rowStatement(s syntax.Statement) (names []string, ok bool) {

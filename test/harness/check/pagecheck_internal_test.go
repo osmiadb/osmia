@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/sharedcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -153,13 +155,13 @@ func TestSingleSnapshotPaginationAcrossARenameReadsTheStatementOfItsSnapshot(t *
 					m.versions = r.versions
 					c := &TxChecker{
 						ops: []history.Op{op}, statements: [][]syntax.Statement{stmts}, model: m,
-						refused: map[int]bool{}, group: []int{-1},
+						refused:           map[int]bool{},
+						idem:              checkcore.IdempotencyIndex{Group: []int{-1}},
 						committed:         map[int][]logentry.LSN{},
 						lsns:              []logentry.LSN{1, 2, 3},
 						matchedLSN:        map[int]logentry.LSN{},
 						matchedSharedSnap: map[int]sharedSnap{},
 						boundSteps:        map[logentry.LSN][]history.Step{3: {{SQL: r.bound}, {SQL: r.bound}}},
-						scenes:            Scenes{},
 					}
 					if snap.committed {
 						c.committed[0] = []logentry.LSN{3}
@@ -174,8 +176,8 @@ func TestSingleSnapshotPaginationAcrossARenameReadsTheStatementOfItsSnapshot(t *
 					if second == "missing row" {
 						want = 1
 					}
-					if len(c.violations) != want || want == 1 && (c.violations[0].Invariant != "TX-3" || !strings.Contains(c.violations[0].Message, "forward pagination") || !strings.Contains(c.violations[0].Message, snap.at)) {
-						t.Fatalf("violations = %v, want %d of TX-3 on the forward pages %s", c.violations, want, snap.at)
+					if len(c.Violations()) != want || want == 1 && (c.Violations()[0].Invariant != "TX-3" || !strings.Contains(c.Violations()[0].Message, "forward pagination") || !strings.Contains(c.Violations()[0].Message, snap.at)) {
+						t.Fatalf("violations = %v, want %d of TX-3 on the forward pages %s", c.Violations(), want, snap.at)
 					}
 				})
 			}
@@ -363,7 +365,7 @@ func TestAChainOfPagesTakesARowBackPastAPageThatStopped(t *testing.T) {
 		{"n1", history.PageForward, kRows(), "", "p2"},
 		{"p2", history.PageBackward, kRows(2), "n3", ""},
 	}
-	c := &TxChecker{model: m, refused: map[int]bool{}, scenes: Scenes{}}
+	c := &TxChecker{model: m, refused: map[int]bool{}}
 	for i, p := range pages {
 		parsed, perr := syntax.Parse(sql)
 		if perr != nil {
@@ -379,8 +381,8 @@ func TestAChainOfPagesTakesARowBackPastAPageThatStopped(t *testing.T) {
 		c.statements = append(c.statements, []syntax.Statement{parsed.Statement})
 	}
 	c.checkPageChains()
-	if len(c.violations) != 0 {
-		t.Fatalf("violations = %v, want none", c.violations)
+	if len(c.Violations()) != 0 {
+		t.Fatalf("violations = %v, want none", c.Violations())
 	}
 }
 
@@ -464,13 +466,13 @@ func TestAWalkWithAPageThatStoppedWithNoRowReadsAStateOfItsWindow(t *testing.T) 
 			m.versions = map[string][]*tableVersion{"t": {{lsn: 1, table: tbl, rows: kRows(1, 2, 3)}, {lsn: 2, table: tbl, rows: excluded}}}
 			ch := &TxChecker{
 				ops: ops, statements: stmts, model: m,
-				refused: map[int]bool{}, group: []int{-1, -1, -1},
+				refused:           map[int]bool{},
+				idem:              checkcore.IdempotencyIndex{Group: []int{-1, -1, -1}},
 				committed:         map[int][]logentry.LSN{0: {1}, 1: {2}},
 				commitOp:          map[logentry.LSN]int{1: 0, 2: 1},
 				lsns:              []logentry.LSN{1, 2},
 				matchedLSN:        map[int]logentry.LSN{},
 				matchedSharedSnap: map[int]sharedSnap{},
-				scenes:            Scenes{},
 			}
 			ch.buildTokenBounds()
 			if err := ch.checkReads(); err != nil {
@@ -479,10 +481,10 @@ func TestAWalkWithAPageThatStoppedWithNoRowReadsAStateOfItsWindow(t *testing.T) 
 			if err := ch.checkSingleSnapshotPagination(); err != nil {
 				t.Fatalf("checkSingleSnapshotPagination = %v, want no error", err)
 			}
-			if len(ch.violations) != len(c.violations) {
-				t.Fatalf("violations = %v, want %d of TX-3", ch.violations, len(c.violations))
+			if len(ch.Violations()) != len(c.violations) {
+				t.Fatalf("violations = %v, want %d of TX-3", ch.Violations(), len(c.violations))
 			}
-			for n, v := range ch.violations {
+			for n, v := range ch.Violations() {
 				if v.Invariant != "TX-3" || !strings.Contains(v.Message, c.violations[n]) {
 					t.Errorf("violation %d = %v, want TX-3 on the %s", n, v, c.violations[n])
 				}
@@ -583,28 +585,28 @@ func TestAWalkOfATransactionThatCommittedReadsTheStateBeforeItsCommit(t *testing
 			}}
 			ch := &TxChecker{
 				ops: ops, statements: stmts, model: m,
-				refused: map[int]bool{}, group: []int{-1, -1, -1, -1},
+				refused:           map[int]bool{},
+				idem:              checkcore.IdempotencyIndex{Group: []int{-1, -1, -1, -1}},
 				committed:         map[int][]logentry.LSN{0: {1}, 1: {2}, 2: {3}, 3: {4}},
 				commitOp:          map[logentry.LSN]int{1: 0, 2: 1, 3: 2, 4: 3},
 				lsns:              []logentry.LSN{1, 2, 3, 4},
 				matchedLSN:        map[int]logentry.LSN{},
 				matchedSharedSnap: map[int]sharedSnap{},
-				scenes:            Scenes{},
 			}
 			ch.buildTokenBounds()
 			if err := ch.checkReads(); err != nil {
 				t.Fatalf("checkReads = %v, want no error", err)
 			}
-			if len(ch.violations) != 0 {
-				t.Fatalf("checkReads violations = %v, want none", ch.violations)
+			if len(ch.Violations()) != 0 {
+				t.Fatalf("checkReads violations = %v, want none", ch.Violations())
 			}
 			if err := ch.checkSingleSnapshotPagination(); err != nil {
 				t.Fatalf("checkSingleSnapshotPagination = %v, want no error", err)
 			}
-			if len(ch.violations) != len(c.violations) {
-				t.Fatalf("violations = %v, want %d of TX-3", ch.violations, len(c.violations))
+			if len(ch.Violations()) != len(c.violations) {
+				t.Fatalf("violations = %v, want %d of TX-3", ch.Violations(), len(c.violations))
 			}
-			for n, v := range ch.violations {
+			for n, v := range ch.Violations() {
 				if v.Invariant != "TX-3" || !strings.Contains(v.Message, c.violations[n]) || !strings.Contains(v.Message, "at LSN 3") {
 					t.Errorf("violation %d = %v, want TX-3 on the %s at LSN 3", n, v, c.violations[n])
 				}
@@ -703,22 +705,24 @@ func TestAWalkOfASendOfAKeyThatFailedReadsAStateOfItsWindow(t *testing.T) {
 			m.versions = map[string][]*tableVersion{"t": {{lsn: 1, table: tbl, rows: kRows(1, 2, 3)}, {lsn: 2, table: tbl, rows: excluded}}}
 			ch := &TxChecker{
 				ops: ops, statements: stmts, model: m,
-				refused: map[int]bool{}, group: []int{-1, -1, 0, 0},
-				groups:            []keyGroup{{Key: "key", Ops: []int{2, 3}, Marker: 7, RecordCommits: 1}},
-				marker:            []int64{0, 0, 7, 7},
+				refused: map[int]bool{},
+				idem: checkcore.IdempotencyIndex{
+					Group:  []int{-1, -1, 0, 0},
+					Groups: []keyGroup{{Key: "key", Ops: []int{2, 3}, Marker: 7, RecordCommits: 1}},
+					Marker: []int64{0, 0, 7, 7},
+				},
 				committed:         map[int][]logentry.LSN{0: {1}, 1: {2}, 2: {3}, 3: {3}},
 				commitOp:          map[logentry.LSN]int{1: 0, 2: 1, 3: 2},
 				lsns:              []logentry.LSN{1, 2, 3},
 				matchedLSN:        map[int]logentry.LSN{},
 				matchedSharedSnap: map[int]sharedSnap{},
-				scenes:            Scenes{},
 			}
 			ch.buildTokenBounds()
 			if err := ch.checkReads(); err != nil {
 				t.Fatalf("checkReads = %v, want no error", err)
 			}
-			if len(ch.violations) != 0 {
-				t.Fatalf("checkReads violations = %v, want none", ch.violations)
+			if len(ch.Violations()) != 0 {
+				t.Fatalf("checkReads violations = %v, want none", ch.Violations())
 			}
 			if got := ch.matchedLSN[2]; got != 1 {
 				t.Fatalf("checkReads matched the failed send at LSN %d, want 1", got)
@@ -726,10 +730,10 @@ func TestAWalkOfASendOfAKeyThatFailedReadsAStateOfItsWindow(t *testing.T) {
 			if err := ch.checkSingleSnapshotPagination(); err != nil {
 				t.Fatalf("checkSingleSnapshotPagination = %v, want no error", err)
 			}
-			if len(ch.violations) != len(c.violations) {
-				t.Fatalf("violations = %v, want %d of TX-3", ch.violations, len(c.violations))
+			if len(ch.Violations()) != len(c.violations) {
+				t.Fatalf("violations = %v, want %d of TX-3", ch.Violations(), len(c.violations))
 			}
-			for n, v := range ch.violations {
+			for n, v := range ch.Violations() {
 				if v.Invariant != "TX-3" || !strings.Contains(v.Message, c.violations[n]) || !strings.Contains(v.Message, "operation 2 ") {
 					t.Errorf("violation %d = %v, want TX-3 on the %s of operation 2", n, v, c.violations[n])
 				}
@@ -797,20 +801,22 @@ func TestAWalkAcrossARenameOfASharedTableReadsItsRowsByItsID(t *testing.T) {
 			const bound = `SELECT "k", "v" FROM "s2" ORDER BY "k"`
 			ch := &TxChecker{
 				ops: []history.Op{op}, statements: [][]syntax.Statement{stmts}, model: m,
-				refused: map[int]bool{}, group: []int{-1},
+				refused:           map[int]bool{},
+				idem:              checkcore.IdempotencyIndex{Group: []int{-1}},
 				committed:         map[int][]logentry.LSN{0: {3}},
 				lsns:              []logentry.LSN{1, 2, 3},
 				matchedLSN:        map[int]logentry.LSN{},
 				matchedSharedSnap: map[int]sharedSnap{},
 				boundSteps:        map[logentry.LSN][]history.Step{3: {{SQL: bound}, {SQL: bound}}},
-				sharedLinearize:   map[logentry.LSN]logentry.LSN{3: 1},
-				scenes:            Scenes{},
+				shared: sharedcheck.NewTrackerFrom(sharedcheck.Seed{
+					SharedLinearize: map[logentry.LSN]logentry.LSN{3: 1},
+				}),
 			}
 			if err := ch.checkSingleSnapshotPagination(); err != nil {
 				t.Fatalf("checkSingleSnapshotPagination = %v, want no error", err)
 			}
-			if len(ch.violations) != c.violations || c.violations == 1 && (ch.violations[0].Invariant != "TX-3" || !strings.Contains(ch.violations[0].Message, "forward pagination")) {
-				t.Fatalf("violations = %v, want %d of TX-3 on the forward pages", ch.violations, c.violations)
+			if len(ch.Violations()) != c.violations || c.violations == 1 && (ch.Violations()[0].Invariant != "TX-3" || !strings.Contains(ch.Violations()[0].Message, "forward pagination")) {
+				t.Fatalf("violations = %v, want %d of TX-3 on the forward pages", ch.Violations(), c.violations)
 			}
 		})
 	}
@@ -920,10 +926,10 @@ func TestMadeCommitGivesASendOnlyTheCommitThatItMade(t *testing.T) {
 			for i, o := range c.outcomes {
 				ch.ops = append(ch.ops, send(o))
 				ch.statements = append(ch.statements, []syntax.Statement{p.Statement})
-				ch.marker = append(ch.marker, 7)
-				ch.group = append(ch.group, -1)
+				ch.idem.Marker = append(ch.idem.Marker, 7)
+				ch.idem.Group = append(ch.idem.Group, -1)
 				if c.keyed {
-					ch.group[i] = 0
+					ch.idem.Group[i] = 0
 				}
 				if len(c.at) > 0 {
 					ch.committed[i] = c.at
@@ -931,7 +937,7 @@ func TestMadeCommitGivesASendOnlyTheCommitThatItMade(t *testing.T) {
 				sends = append(sends, i)
 			}
 			if c.keyed {
-				ch.groups = []keyGroup{{Key: "key", Ops: sends, Marker: 7, RecordCommits: len(c.at)}}
+				ch.idem.Groups = []keyGroup{{Key: "key", Ops: sends, Marker: 7, RecordCommits: len(c.at)}}
 			}
 			for lsn, i := range c.assigned {
 				ch.commitOp[lsn], ch.multiAssigned[lsn] = i, true

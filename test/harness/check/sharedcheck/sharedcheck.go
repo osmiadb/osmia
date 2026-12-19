@@ -20,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
 // ErrSharedOrderCycle reports that cross-shard SHARED linearization edges form
@@ -38,13 +39,32 @@ type ObjectScope struct {
 	HasConsumer bool
 }
 
-// State holds the cross-shard SHARED linearizability tracking state alongside
-// the read-only indexes and model view.
-type State struct {
-	History          *checkcore.HistoryIndex
-	Idempotency      *checkcore.IdempotencyIndex
-	Model            checkcore.ModelView
-	TokenBounds      map[string]checkcore.PageBoundary
+// Env holds the read-only indexes, model view, and token bounds passed into
+// Tracker queries and updates.
+type Env struct {
+	History     *checkcore.HistoryIndex
+	Idempotency *checkcore.IdempotencyIndex
+	Model       checkcore.ModelView
+	TokenBounds map[string]checkcore.PageBoundary
+}
+
+// Tracker owns the cross-shard SHARED linearizability state. Its fields are
+// unexported so only sharedcheck mutates them.
+type Tracker struct {
+	metaLSNs         []logentry.LSN
+	shard0LSNs       []logentry.LSN
+	maxSharedLSN     map[ids.ShardID]logentry.LSN
+	shardCausalFloor map[logentry.LSN]logentry.LSN
+	sharedLinearize  map[logentry.LSN]logentry.LSN
+	sharedSeen       map[logentry.LSN]logentry.LSN
+	metaChanged      map[logentry.LSN]*ObjectScope
+	commitScope      map[logentry.LSN]*ObjectScope
+	beforeMeta       map[logentry.LSN]logentry.LSN
+}
+
+// Seed supplies initial fixture data for NewTrackerFrom. NewTrackerFrom clones
+// every slice and map so callers cannot alias Tracker state.
+type Seed struct {
 	MetaLSNs         []logentry.LSN
 	Shard0LSNs       []logentry.LSN
 	MaxSharedLSN     map[ids.ShardID]logentry.LSN
@@ -54,6 +74,176 @@ type State struct {
 	MetaChanged      map[logentry.LSN]*ObjectScope
 	CommitScope      map[logentry.LSN]*ObjectScope
 	BeforeMeta       map[logentry.LSN]logentry.LSN
+}
+
+// NewTracker returns an initialized Tracker.
+func NewTracker() Tracker {
+	return Tracker{
+		maxSharedLSN:     map[ids.ShardID]logentry.LSN{},
+		shardCausalFloor: map[logentry.LSN]logentry.LSN{},
+		sharedLinearize:  map[logentry.LSN]logentry.LSN{},
+		sharedSeen:       map[logentry.LSN]logentry.LSN{},
+		metaChanged:      map[logentry.LSN]*ObjectScope{},
+		commitScope:      map[logentry.LSN]*ObjectScope{},
+		beforeMeta:       map[logentry.LSN]logentry.LSN{},
+	}
+}
+
+// NewTrackerFrom returns a Tracker populated with cloned copies of seed.
+func NewTrackerFrom(seed Seed) Tracker {
+	t := NewTracker()
+	t.metaLSNs = slices.Clone(seed.MetaLSNs)
+	t.shard0LSNs = slices.Clone(seed.Shard0LSNs)
+	maps.Copy(t.maxSharedLSN, seed.MaxSharedLSN)
+	maps.Copy(t.shardCausalFloor, seed.ShardCausalFloor)
+	maps.Copy(t.sharedLinearize, seed.SharedLinearize)
+	maps.Copy(t.sharedSeen, seed.SharedSeen)
+	maps.Copy(t.metaChanged, seed.MetaChanged)
+	maps.Copy(t.commitScope, seed.CommitScope)
+	maps.Copy(t.beforeMeta, seed.BeforeMeta)
+	return t
+}
+
+func (t *Tracker) ensureMaps() {
+	if t.maxSharedLSN == nil {
+		t.maxSharedLSN = map[ids.ShardID]logentry.LSN{}
+	}
+	if t.shardCausalFloor == nil {
+		t.shardCausalFloor = map[logentry.LSN]logentry.LSN{}
+	}
+	if t.sharedLinearize == nil {
+		t.sharedLinearize = map[logentry.LSN]logentry.LSN{}
+	}
+	if t.sharedSeen == nil {
+		t.sharedSeen = map[logentry.LSN]logentry.LSN{}
+	}
+	if t.metaChanged == nil {
+		t.metaChanged = map[logentry.LSN]*ObjectScope{}
+	}
+	if t.commitScope == nil {
+		t.commitScope = map[logentry.LSN]*ObjectScope{}
+	}
+	if t.beforeMeta == nil {
+		t.beforeMeta = map[logentry.LSN]logentry.LSN{}
+	}
+}
+
+// RecordMetaCommit records a catalog-changing Meta commit and its object scope.
+func (t *Tracker) RecordMetaCommit(lsn logentry.LSN, scope *ObjectScope) {
+	t.ensureMaps()
+	t.metaLSNs = append(t.metaLSNs, lsn)
+	t.metaChanged[lsn] = scope
+}
+
+// RecordShard0Commit records a Shard 0 commit and its object scope.
+func (t *Tracker) RecordShard0Commit(lsn logentry.LSN, scope *ObjectScope) {
+	t.ensureMaps()
+	t.shard0LSNs = append(t.shard0LSNs, lsn)
+	t.commitScope[lsn] = scope
+}
+
+// AdvanceShardMaxShared raises the Shard 0 causal floor known to sid.
+func (t *Tracker) AdvanceShardMaxShared(sid ids.ShardID, floor logentry.LSN) {
+	t.ensureMaps()
+	t.maxSharedLSN[sid] = max(t.maxSharedLSN[sid], floor)
+}
+
+// RecordCommitScope records the object scope for commit lsn.
+func (t *Tracker) RecordCommitScope(lsn logentry.LSN, scope *ObjectScope) {
+	t.ensureMaps()
+	t.commitScope[lsn] = scope
+}
+
+// HasCommitScope reports whether commit lsn has a recorded object scope.
+func (t *Tracker) HasCommitScope(lsn logentry.LSN) bool {
+	if t == nil {
+		return false
+	}
+	_, ok := t.commitScope[lsn]
+	return ok
+}
+
+// RecordShardCausalFloor saves sid's current Shard 0 floor for commit lsn.
+func (t *Tracker) RecordShardCausalFloor(lsn logentry.LSN, sid ids.ShardID) {
+	t.ensureMaps()
+	t.shardCausalFloor[lsn] = t.maxSharedLSN[sid]
+}
+
+// DeleteShardCausalFloor removes the causal floor recorded for commit lsn.
+func (t *Tracker) DeleteShardCausalFloor(lsn logentry.LSN) {
+	delete(t.shardCausalFloor, lsn)
+}
+
+// RecordBeforeMeta records the earlier snapshot at for commit lsn.
+func (t *Tracker) RecordBeforeMeta(lsn, at logentry.LSN) {
+	t.ensureMaps()
+	t.beforeMeta[lsn] = at
+}
+
+// HasLinearized reports whether any Data Shard commit linearized against an
+// earlier Shard 0 state.
+func (t *Tracker) HasLinearized() bool {
+	return t != nil && len(t.sharedLinearize) > 0
+}
+
+// SharedLinearizeAt returns the earlier Shard 0 LSN commit lsn linearized
+// against, if any.
+func (t *Tracker) SharedLinearizeAt(lsn logentry.LSN) (logentry.LSN, bool) {
+	if t == nil {
+		return 0, false
+	}
+	s0, ok := t.sharedLinearize[lsn]
+	return s0, ok
+}
+
+// BeforeMetaAt returns the snapshot LSN recorded before Meta commits for lsn,
+// if any.
+func (t *Tracker) BeforeMetaAt(lsn logentry.LSN) (logentry.LSN, bool) {
+	if t == nil {
+		return 0, false
+	}
+	at, ok := t.beforeMeta[lsn]
+	return at, ok
+}
+
+// SharedSeenAt returns the Shard 0 state observed by commit lsn, or 0.
+func (t *Tracker) SharedSeenAt(lsn logentry.LSN) logentry.LSN {
+	if t == nil {
+		return 0
+	}
+	return t.sharedSeen[lsn]
+}
+
+// ShardCausalFloorAt returns the Shard 0 causal floor recorded at commit lsn.
+func (t *Tracker) ShardCausalFloorAt(lsn logentry.LSN) logentry.LSN {
+	if t == nil {
+		return 0
+	}
+	return t.shardCausalFloor[lsn]
+}
+
+// MetaLSNs returns a copy of catalog-changing Meta commit LSNs in order.
+func (t *Tracker) MetaLSNs() []logentry.LSN {
+	if t == nil {
+		return nil
+	}
+	return slices.Clone(t.metaLSNs)
+}
+
+// Shard0LSNs returns a copy of Shard 0 commit LSNs in order.
+func (t *Tracker) Shard0LSNs() []logentry.LSN {
+	if t == nil {
+		return nil
+	}
+	return slices.Clone(t.shard0LSNs)
+}
+
+// CopyMetaChanged returns a shallow copy of the Meta commit scope map.
+func (t *Tracker) CopyMetaChanged() map[logentry.LSN]*ObjectScope {
+	if t == nil {
+		return nil
+	}
+	return maps.Clone(t.metaChanged)
 }
 
 // MetaScopeChanges carries the catalog mutation headers from one Meta commit
@@ -72,8 +262,8 @@ type MetaScopeChanges struct {
 	ConsumerNames  map[string]catalog.ObjectID
 	DroppedObjects []catalog.ObjectID
 	Deletes        [][]byte
-	StreamNameOf   func(id catalog.ObjectID) (string, bool)
-	TypeNameOf     func(id catalog.ObjectID) (string, bool)
+	StreamNamesOf  func(id catalog.ObjectID) iter.Seq[string]
+	TypeNamesOf    func(id catalog.ObjectID) iter.Seq[string]
 	HasStreamName  func(name string) bool
 	HasTypeName    func(name string) bool
 }
@@ -144,15 +334,15 @@ func ExtractMetaScope(model checkcore.ModelView, ch MetaScopeChanges) *ObjectSco
 		}
 	}
 	addStreamID := func(id catalog.ObjectID) {
-		if ch.StreamNameOf != nil {
-			if name, ok := ch.StreamNameOf(id); ok {
+		if ch.StreamNamesOf != nil {
+			for name := range ch.StreamNamesOf(id) {
 				s.Streams[name] = true
 			}
 		}
 	}
 	addTypeID := func(id catalog.ObjectID) {
-		if ch.TypeNameOf != nil {
-			if name, ok := ch.TypeNameOf(id); ok {
+		if ch.TypeNamesOf != nil {
+			for name := range ch.TypeNamesOf(id) {
 				s.Types[name] = true
 			}
 		}
@@ -161,8 +351,11 @@ func ExtractMetaScope(model checkcore.ModelView, ch MetaScopeChanges) *ObjectSco
 		s.Tables[name] = true
 	}
 	for id, t := range ch.Tables {
-		before, _ := model.TableByID(id)
-		if !RenamesLinksOnly(before, t) {
+		var beforePtr *catalog.Table
+		if before, ok := model.TableByID(id); ok {
+			beforePtr = &before
+		}
+		if !RenamesLinksOnly(beforePtr, t) {
 			addTableID(id)
 		}
 	}
@@ -367,12 +560,12 @@ func stmtReadTypes(st syntax.Statement, add func(string)) bool {
 
 // ExtractOpScope collects the catalog objects referenced by the statements and
 // structured request fields of operation i.
-func ExtractOpScope(s *State, i int) *ObjectScope {
-	return ExtractStmtsScope(s, i, s.History.Statements[i])
+func ExtractOpScope(env Env, i int) *ObjectScope {
+	return ExtractStmtsScope(env, i, env.History.Statements[i])
 }
 
 // ExtractStmtsScope is ExtractOpScope with stmts in place of operation i's statements.
-func ExtractStmtsScope(s *State, i int, stmts []syntax.Statement) *ObjectScope {
+func ExtractStmtsScope(env Env, i int, stmts []syntax.Statement) *ObjectScope {
 	sc := &ObjectScope{
 		Tables:  map[string]bool{},
 		Streams: map[string]bool{},
@@ -382,7 +575,7 @@ func ExtractStmtsScope(s *State, i int, stmts []syntax.Statement) *ObjectScope {
 		if name == "" {
 			return
 		}
-		for _, linked := range s.Model.Linked([]string{name}) {
+		for _, linked := range env.Model.Linked([]string{name}) {
 			sc.Tables[linked] = true
 		}
 	}
@@ -436,7 +629,7 @@ func ExtractStmtsScope(s *State, i int, stmts []syntax.Statement) *ObjectScope {
 			return sc
 		}
 	}
-	if req := s.History.Ops[i].Request; req != nil {
+	if req := env.History.Ops[i].Request; req != nil {
 		if ex, ok := req.ExecuteTx(); ok {
 			for _, em := range ex.Emits {
 				sc.Streams[em.Stream] = true
@@ -451,8 +644,8 @@ func ExtractStmtsScope(s *State, i int, stmts []syntax.Statement) *ObjectScope {
 
 // ExtractCommitScope collects the catalog objects read or written by non-Meta
 // commit operation i, with stmts and ch, before ch is applied to the model.
-func ExtractCommitScope(s *State, i int, stmts []syntax.Statement, ch CommitScopeChanges) *ObjectScope {
-	sc := ExtractStmtsScope(s, i, stmts)
+func ExtractCommitScope(env Env, i int, stmts []syntax.Statement, ch CommitScopeChanges) *ObjectScope {
+	sc := ExtractStmtsScope(env, i, stmts)
 	if sc.All {
 		return sc
 	}
@@ -466,7 +659,7 @@ func ExtractCommitScope(s *State, i int, stmts []syntax.Statement, ch CommitScop
 		if name == "" {
 			return
 		}
-		for _, linked := range s.Model.Linked([]string{name}) {
+		for _, linked := range env.Model.Linked([]string{name}) {
 			sc.Tables[linked] = true
 		}
 	}
@@ -476,7 +669,7 @@ func ExtractCommitScope(s *State, i int, stmts []syntax.Statement, ch CommitScop
 			return
 		}
 		seenID[id] = true
-		for _, name := range s.Model.NamedTables(id) {
+		for _, name := range env.Model.NamedTables(id) {
 			addTable(name)
 		}
 	}
@@ -495,10 +688,10 @@ func ExtractCommitScope(s *State, i int, stmts []syntax.Statement, ch CommitScop
 
 // LowerShard0By returns the highest Shard 0 commit LSN seen so far whose
 // operation succeeded at or before start.
-func LowerShard0By(s *State, start int) logentry.LSN {
+func LowerShard0By(t *Tracker, env Env, start int) logentry.LSN {
 	var lower logentry.LSN
-	for _, gLSN := range s.Shard0LSNs {
-		if s.History.CommitEndedBy(s.Idempotency, gLSN, start) {
+	for _, gLSN := range t.shard0LSNs {
+		if env.History.CommitEndedBy(env.Idempotency, gLSN, start) {
 			lower = max(lower, gLSN)
 		}
 	}
@@ -618,45 +811,45 @@ func ReadsShared(model checkcore.ModelView, stmts []syntax.Statement) bool {
 
 // SharedCommitCandidates returns candidate Shard 0 state LSNs strictly before
 // lsn, newest first.
-func SharedCommitCandidates(s *State, sid ids.ShardID, lsn logentry.LSN) []logentry.LSN {
-	return Shard0States(s, SharedFloorFor(s, sid, lsn, lsn), lsn)
+func SharedCommitCandidates(t *Tracker, sid ids.ShardID, lsn logentry.LSN) []logentry.LSN {
+	return Shard0States(t, SharedFloorFor(t, sid, lsn, lsn), lsn)
 }
 
 // RenamedSharedCandidates returns the Shard 0 states, newest first, for a
 // commit at lsn bound against snapshot at.
-func RenamedSharedCandidates(s *State, sid ids.ShardID, lsn, at logentry.LSN) []logentry.LSN {
-	floor := SharedFloorFor(s, sid, lsn, at+1)
-	for _, r := range s.Model.Renames() {
+func RenamedSharedCandidates(t *Tracker, env Env, sid ids.ShardID, lsn, at logentry.LSN) []logentry.LSN {
+	floor := SharedFloorFor(t, sid, lsn, at+1)
+	for _, r := range env.Model.Renames() {
 		if r.LSN <= at {
 			floor = max(floor, r.LSN)
 		}
 	}
-	return Shard0States(s, floor, at+1)
+	return Shard0States(t, floor, at+1)
 }
 
 // LinearizesBefore reports whether commit lsn on sid of operation i, bound at
 // snapshot at, comes before each overlapping Meta commit after at.
-func LinearizesBefore(s *State, lsn logentry.LSN, i int, sid ids.ShardID, at logentry.LSN) bool {
-	cs := s.CommitScope[lsn]
+func LinearizesBefore(t *Tracker, env Env, lsn logentry.LSN, i int, sid ids.ShardID, at logentry.LSN) bool {
+	cs := t.commitScope[lsn]
 	if cs == nil || cs.All {
 		return false
 	}
 	own := &ObjectScope{Tables: map[string]bool{}, Streams: cs.Streams, Types: cs.Types, HasStream: cs.HasStream, HasConsumer: cs.HasConsumer}
 	for name := range cs.Tables {
-		if !SharedName(s.Model, name, at) {
+		if !SharedName(env.Model, name, at) {
 			own.Tables[name] = true
 		}
 	}
 	crossed := false
-	for _, m := range s.MetaLSNs {
-		if m <= at || m >= lsn || !ScopesOverlap(cs, s.MetaChanged[m]) {
+	for _, m := range t.metaLSNs {
+		if m <= at || m >= lsn || !ScopesOverlap(cs, t.metaChanged[m]) {
 			continue
 		}
-		if ScopesOverlap(own, s.MetaChanged[m]) || s.History.CommitEndedBefore(s.Idempotency, m, i) {
+		if ScopesOverlap(own, t.metaChanged[m]) || env.History.CommitEndedBefore(env.Idempotency, m, i) {
 			return false
 		}
-		for _, x := range s.History.LSNs {
-			if x > m && x < lsn && s.History.ShardOf[x] == sid && FollowsMeta(s, m, x) {
+		for _, x := range env.History.LSNs {
+			if x > m && x < lsn && env.History.ShardOf[x] == sid && FollowsMeta(t, env, m, x) {
 				return false
 			}
 		}
@@ -666,21 +859,21 @@ func LinearizesBefore(s *State, lsn logentry.LSN, i int, sid ids.ShardID, at log
 }
 
 // FollowsMeta reports whether commit x must come after Meta commit m.
-func FollowsMeta(s *State, m, x logentry.LSN) bool {
-	if op, ok := s.History.CommitOp[x]; ok && s.History.CommitEndedBefore(s.Idempotency, m, op) {
+func FollowsMeta(t *Tracker, env Env, m, x logentry.LSN) bool {
+	if op, ok := env.History.CommitOp[x]; ok && env.History.CommitEndedBefore(env.Idempotency, m, op) {
 		return true
 	}
-	if s.ShardCausalFloor[x] > m || s.SharedSeen[x] > m {
+	if t.shardCausalFloor[x] > m || t.sharedSeen[x] > m {
 		return true
 	}
-	if at, ok := s.BeforeMeta[x]; ok && m > at {
+	if at, ok := t.beforeMeta[x]; ok && m > at {
 		return false
 	}
-	return ScopesOverlap(s.CommitScope[x], s.MetaChanged[m])
+	return ScopesOverlap(t.commitScope[x], t.metaChanged[m])
 }
 
 // Shard0States returns the Shard 0 states from floor to below, newest first.
-func Shard0States(s *State, floor, below logentry.LSN) []logentry.LSN {
+func Shard0States(t *Tracker, floor, below logentry.LSN) []logentry.LSN {
 	if floor >= below {
 		return nil
 	}
@@ -688,7 +881,7 @@ func Shard0States(s *State, floor, below logentry.LSN) []logentry.LSN {
 	if floor > 0 {
 		set[floor] = true
 	}
-	for _, gLSN := range s.Shard0LSNs {
+	for _, gLSN := range t.shard0LSNs {
 		if gLSN >= floor && gLSN < below {
 			set[gLSN] = true
 		}
@@ -701,14 +894,14 @@ func Shard0States(s *State, floor, below logentry.LSN) []logentry.LSN {
 
 // SharedFloorFor returns the lowest Shard 0 state that commit lsn on sid can
 // have read using Meta commits strictly below before.
-func SharedFloorFor(s *State, sid ids.ShardID, lsn, before logentry.LSN) logentry.LSN {
-	floor := s.MaxSharedLSN[sid]
-	cs := s.CommitScope[lsn]
-	for _, mLSN := range s.MetaLSNs {
+func SharedFloorFor(t *Tracker, sid ids.ShardID, lsn, before logentry.LSN) logentry.LSN {
+	floor := t.maxSharedLSN[sid]
+	cs := t.commitScope[lsn]
+	for _, mLSN := range t.metaLSNs {
 		if mLSN >= before {
 			break
 		}
-		if ScopesOverlap(cs, s.MetaChanged[mLSN]) {
+		if ScopesOverlap(cs, t.metaChanged[mLSN]) {
 			floor = max(floor, mLSN)
 		}
 	}
@@ -717,18 +910,19 @@ func SharedFloorFor(s *State, sid ids.ShardID, lsn, before logentry.LSN) logentr
 
 // RecordSharedSeen updates cross-shard Shard 0 lower bounds and linearization
 // metadata after commit lsn succeeded on a Data Shard.
-func RecordSharedSeen(s *State, lsn logentry.LSN, stmts []syntax.Statement, sharedLSN logentry.LSN, fits func(logentry.LSN) (bool, error)) error {
-	if !s.History.MultiShard {
+func RecordSharedSeen(t *Tracker, env Env, lsn logentry.LSN, stmts []syntax.Statement, sharedLSN logentry.LSN, fits func(logentry.LSN) (bool, error)) error {
+	if !env.History.MultiShard {
 		return nil
 	}
-	sid := s.History.ShardOf[lsn]
+	sid := env.History.ShardOf[lsn]
 	if sid == "" || sid == shardmap.MetaID || sid == shardmap.GlobalID {
 		return nil
 	}
+	t.ensureMaps()
 	if sharedLSN != 0 {
-		s.SharedLinearize[lsn] = sharedLSN
-		s.MaxSharedLSN[sid] = max(s.MaxSharedLSN[sid], sharedLSN)
-		s.SharedSeen[lsn] = sharedLSN
+		t.sharedLinearize[lsn] = sharedLSN
+		t.maxSharedLSN[sid] = max(t.maxSharedLSN[sid], sharedLSN)
+		t.sharedSeen[lsn] = sharedLSN
 		return nil
 	}
 	var seen logentry.LSN
@@ -736,13 +930,13 @@ func RecordSharedSeen(s *State, lsn logentry.LSN, stmts []syntax.Statement, shar
 	complete := true
 	for _, st := range stmts {
 		complete = StmtReadTables(st, func(name string) {
-			for _, linked := range s.Model.Linked([]string{name}) {
-				v, ok := s.Model.Version(linked, lsn)
+			for _, linked := range env.Model.Linked([]string{name}) {
+				v, ok := env.Model.Version(linked, lsn)
 				if !ok {
 					continue
 				}
-				if t, has := v.Table(); has && t.Shared && !slices.Contains(names, linked) {
-					seen = max(seen, v.LSN())
+				if v.Shared() && !slices.Contains(names, linked) {
+					seen = max(seen, v.LSN)
 					names = append(names, linked)
 				}
 			}
@@ -754,22 +948,22 @@ func RecordSharedSeen(s *State, lsn logentry.LSN, stmts []syntax.Statement, shar
 	if !complete {
 		names = nil
 	}
-	seen, err := EarliestSharedFit(s, sid, lsn, seen, names, fits)
+	seen, err := EarliestSharedFit(t, env, sid, lsn, seen, names, fits)
 	if err != nil {
 		return err
 	}
-	s.MaxSharedLSN[sid] = max(s.MaxSharedLSN[sid], seen)
-	s.SharedSeen[lsn] = seen
+	t.maxSharedLSN[sid] = max(t.maxSharedLSN[sid], seen)
+	t.sharedSeen[lsn] = seen
 	return nil
 }
 
 // EarliestSharedFit returns the earliest Shard 0 state from seen back to the
 // lower bound of commit lsn on sid where fits reports the same results.
-func EarliestSharedFit(s *State, sid ids.ShardID, lsn, seen logentry.LSN, names []string, fits func(logentry.LSN) (bool, error)) (logentry.LSN, error) {
-	floor := SharedFloorFor(s, sid, lsn, lsn)
+func EarliestSharedFit(t *Tracker, env Env, sid ids.ShardID, lsn, seen logentry.LSN, names []string, fits func(logentry.LSN) (bool, error)) (logentry.LSN, error) {
+	floor := SharedFloorFor(t, sid, lsn, lsn)
 	var starts []logentry.LSN
 	for _, name := range names {
-		for _, vlsn := range s.Model.VersionLSNs(name) {
+		for vlsn := range env.Model.VersionLSNs(name) {
 			if vlsn > floor && vlsn <= seen {
 				starts = append(starts, vlsn)
 			}
@@ -785,12 +979,8 @@ func EarliestSharedFit(s *State, sid ids.ShardID, lsn, seen logentry.LSN, names 
 			s0 = starts[k+1]
 		}
 		if s0 == 0 || slices.ContainsFunc(names, func(name string) bool {
-			v, ok := s.Model.Version(name, s0)
-			if !ok {
-				return true
-			}
-			t, has := v.Table()
-			return !has || !t.Shared
+			v, ok := env.Model.Version(name, s0)
+			return !ok || !v.Shared()
 		}) {
 			break
 		}
@@ -815,14 +1005,14 @@ func ObsReadsShared(model checkcore.ModelView, obs []checkcore.Observation) bool
 	return false
 }
 
-func isMetaEpoch(s *State, lsn logentry.LSN) bool {
-	_, found := slices.BinarySearch(s.MetaLSNs, lsn)
+func isMetaEpoch(t *Tracker, lsn logentry.LSN) bool {
+	_, found := slices.BinarySearch(t.metaLSNs, lsn)
 	return found
 }
 
-func metaEpochAt(s *State, lsn logentry.LSN) logentry.LSN {
+func metaEpochAt(t *Tracker, lsn logentry.LSN) logentry.LSN {
 	var epoch logentry.LSN
-	for _, ml := range s.MetaLSNs {
+	for _, ml := range t.metaLSNs {
 		if ml > lsn {
 			break
 		}
@@ -831,8 +1021,8 @@ func metaEpochAt(s *State, lsn logentry.LSN) logentry.LSN {
 	return epoch
 }
 
-func nextMetaLSN(s *State, mLSN logentry.LSN) logentry.LSN {
-	for _, ml := range s.MetaLSNs {
+func nextMetaLSN(t *Tracker, mLSN logentry.LSN) logentry.LSN {
+	for _, ml := range t.metaLSNs {
 		if ml > mLSN {
 			return ml
 		}
@@ -853,38 +1043,38 @@ func lastShardLSNBefore(h *checkcore.HistoryIndex, shardID ids.ShardID, limit lo
 	return best
 }
 
-func shardCausalFloorAt(s *State, sid ids.ShardID, tLSN logentry.LSN) logentry.LSN {
+func shardCausalFloorAt(t *Tracker, h *checkcore.HistoryIndex, sid ids.ShardID, tLSN logentry.LSN) logentry.LSN {
 	var floor logentry.LSN
-	for _, lsn := range s.History.LSNs {
+	for _, lsn := range h.LSNs {
 		if lsn > tLSN {
 			break
 		}
-		if s.History.ShardOf[lsn] == sid {
-			floor = max(floor, s.ShardCausalFloor[lsn])
+		if h.ShardOf[lsn] == sid {
+			floor = max(floor, t.shardCausalFloor[lsn])
 		}
 	}
 	return floor
 }
 
-func tenantCausalFloor(s *State, sid ids.ShardID, s0LSN logentry.LSN, done []int) logentry.LSN {
+func tenantCausalFloor(t *Tracker, env Env, sid ids.ShardID, s0LSN logentry.LSN, done []int) logentry.LSN {
 	if s0LSN == 0 {
 		return 0
 	}
 	var floor logentry.LSN
-	for _, gLSN := range s.Shard0LSNs {
+	for _, gLSN := range t.shard0LSNs {
 		if gLSN > s0LSN {
 			break
 		}
-		gOp, ok := s.History.CommitOp[gLSN]
+		gOp, ok := env.History.CommitOp[gLSN]
 		if !ok {
 			continue
 		}
-		gStart := s.Idempotency.Started(s.History.Ops, gOp)
+		gStart := env.Idempotency.Started(env.History.Ops, gOp)
 		for _, d := range done {
-			if s.History.Ops[d].Ended > gStart {
+			if env.History.Ops[d].Ended > gStart {
 				break
 			}
-			if at := s.History.Committed[d][0]; s.History.ShardOf[at] == sid {
+			if at := env.History.Committed[d][0]; env.History.ShardOf[at] == sid {
 				floor = max(floor, at)
 			}
 		}
@@ -906,36 +1096,36 @@ func (iv shardLSNInterval) leastAtOrAbove(target logentry.LSN) (logentry.LSN, bo
 
 // MatchTenantSharedIn checks whether a tenanted read touching a SHARED table
 // matches a same-epoch, causally consistent pair of snapshots.
-func MatchTenantSharedIn(s *State, i int, obs []checkcore.Observation, done []int, accept checkcore.AcceptState) (checkcore.SharedSnap, bool, error) {
+func MatchTenantSharedIn(t *Tracker, env Env, i int, obs []checkcore.Observation, done []int, accept checkcore.AcceptState) (checkcore.SharedSnap, bool, error) {
 	const maxPairs = 4096
 	sm := shardmap.Default()
-	tn, _ := s.History.Ops[i].Request.Tenant.Get()
+	tn, _ := env.History.Ops[i].Request.Tenant.Get()
 	sid := sqlmodel.ShardOfTenant(sm, tn)
-	opEnd := s.History.Ops[i].Ended
+	opEnd := env.History.Ops[i].Ended
 
 	touched := map[string]bool{}
 	for _, o := range obs {
-		for _, name := range s.Model.Linked(o.Spec.Tables) {
+		for _, name := range env.Model.Linked(o.Spec.Tables) {
 			touched[name] = true
 		}
 	}
 	touchedNames := slices.Sorted(maps.Keys(touched))
 
-	loM, hiM := s.History.ShardWindow(s.Idempotency, i, done, shardmap.MetaID)
-	metaSet := map[logentry.LSN]bool{metaEpochAt(s, loM): true}
-	for _, ml := range s.MetaLSNs {
+	loM, hiM := env.History.ShardWindow(env.Idempotency, i, done, shardmap.MetaID)
+	metaSet := map[logentry.LSN]bool{metaEpochAt(t, loM): true}
+	for _, ml := range t.metaLSNs {
 		if ml <= loM || ml > hiM {
 			continue
 		}
-		if j, ok := s.History.CommitOp[ml]; ok && opEnd >= 0 && s.Idempotency.Started(s.History.Ops, j) > opEnd {
+		if j, ok := env.History.CommitOp[ml]; ok && opEnd >= 0 && env.Idempotency.Started(env.History.Ops, j) > opEnd {
 			break
 		}
 		metaSet[ml] = true
 	}
 	metaCands := slices.Sorted(maps.Keys(metaSet))
 
-	lo0, hi0 := s.History.ShardWindow(s.Idempotency, i, done, shardmap.GlobalID)
-	loT, hiT := s.History.ShardWindow(s.Idempotency, i, done, ids.ShardID(sid))
+	lo0, hi0 := env.History.ShardWindow(env.Idempotency, i, done, shardmap.GlobalID)
+	loT, hiT := env.History.ShardWindow(env.Idempotency, i, done, ids.ShardID(sid))
 
 	shardIntervals := func(shardID ids.ShardID, mLSN, sLo, sHi logentry.LSN) []shardLSNInterval {
 		if sLo > sHi {
@@ -943,8 +1133,8 @@ func MatchTenantSharedIn(s *State, i int, obs []checkcore.Observation, done []in
 		}
 		changeSet := map[logentry.LSN]bool{}
 		for _, name := range touchedNames {
-			for _, vlsn := range s.Model.VersionLSNs(name) {
-				if vlsn > sLo && vlsn <= sHi && s.History.ShardOf[vlsn] == shardID {
+			for vlsn := range env.Model.VersionLSNs(name) {
+				if vlsn > sLo && vlsn <= sHi && env.History.ShardOf[vlsn] == shardID {
 					changeSet[vlsn] = true
 				}
 			}
@@ -952,33 +1142,26 @@ func MatchTenantSharedIn(s *State, i int, obs []checkcore.Observation, done []in
 		fingerprint := func(lsn logentry.LSN) string {
 			var b strings.Builder
 			for _, name := range touchedNames {
-				v, vok := s.Model.Version(name, lsn)
-				mv, mvok := s.Model.Version(name, mLSN)
+				v, vok := env.Model.Version(name, lsn)
+				mv, mvok := env.Model.Version(name, mLSN)
 				b.WriteString(name)
-				var vt, mt *catalog.Table
-				if vok {
-					vt, _ = v.Table()
-				}
-				if mvok {
-					mt, _ = mv.Table()
-				}
-				if vt == nil {
+				if !vok || !v.HasTable() {
 					b.WriteString("=nil;")
 					continue
 				}
-				if mt != nil && vt == mt {
+				if mvok && mv.HasTable() && v.SameDef(mv) {
 					b.WriteString("=s:")
 				} else {
 					b.WriteString("=p:")
 				}
 				if shardID == shardmap.GlobalID {
-					if vt.Shared {
+					if v.Shared() {
 						for _, kr := range v.Keyed("") {
 							b.WriteString(history.RowText(kr.Values))
 							b.WriteByte(',')
 						}
 					}
-				} else if vt.HasTenant() {
+				} else if v.HasTenant() {
 					for _, kr := range v.Keyed(tn) {
 						b.WriteString(history.RowText(kr.Values))
 						b.WriteByte(',')
@@ -991,17 +1174,17 @@ func MatchTenantSharedIn(s *State, i int, obs []checkcore.Observation, done []in
 
 		out := []shardLSNInterval{{lsns: []logentry.LSN{sLo}}}
 		curFP := fingerprint(sLo)
-		for _, lsn := range s.History.LSNs {
+		for _, lsn := range env.History.LSNs {
 			if lsn <= sLo {
 				continue
 			}
 			if lsn > sHi {
 				break
 			}
-			if s.History.ShardOf[lsn] != shardID {
+			if env.History.ShardOf[lsn] != shardID {
 				continue
 			}
-			if j, ok := s.History.CommitOp[lsn]; ok && opEnd >= 0 && s.Idempotency.Started(s.History.Ops, j) > opEnd {
+			if j, ok := env.History.CommitOp[lsn]; ok && opEnd >= 0 && env.Idempotency.Started(env.History.Ops, j) > opEnd {
 				break
 			}
 			if !changeSet[lsn] {
@@ -1020,31 +1203,31 @@ func MatchTenantSharedIn(s *State, i int, obs []checkcore.Observation, done []in
 	}
 
 	causalWitness := func(tInt, s0Int shardLSNInterval) (logentry.LSN, logentry.LSN, bool) {
-		t := tInt.lsns[0]
+		tLSN := tInt.lsns[0]
 		s0 := s0Int.lsns[0]
 		for {
-			needS0 := max(s0, shardCausalFloorAt(s, ids.ShardID(sid), t))
+			needS0 := max(s0, shardCausalFloorAt(t, env.History, ids.ShardID(sid), tLSN))
 			nextS0, ok := s0Int.leastAtOrAbove(needS0)
 			if !ok {
 				return 0, 0, false
 			}
-			needT := max(t, tenantCausalFloor(s, ids.ShardID(sid), nextS0, done))
+			needT := max(tLSN, tenantCausalFloor(t, env, ids.ShardID(sid), nextS0, done))
 			nextT, ok := tInt.leastAtOrAbove(needT)
 			if !ok {
 				return 0, 0, false
 			}
-			if nextS0 == s0 && nextT == t {
-				return t, s0, true
+			if nextS0 == s0 && nextT == tLSN {
+				return tLSN, s0, true
 			}
-			t, s0 = nextT, nextS0
+			tLSN, s0 = nextT, nextS0
 		}
 	}
 
 	evals := 0
 	for _, mLSN := range metaCands {
-		nextM := nextMetaLSN(s, mLSN)
-		floorT := lastShardLSNBefore(s.History, ids.ShardID(sid), mLSN)
-		floor0 := lastShardLSNBefore(s.History, shardmap.GlobalID, mLSN)
+		nextM := nextMetaLSN(t, mLSN)
+		floorT := lastShardLSNBefore(env.History, ids.ShardID(sid), mLSN)
+		floor0 := lastShardLSNBefore(env.History, shardmap.GlobalID, mLSN)
 		tInts := shardIntervals(ids.ShardID(sid), mLSN, max(loT, floorT), min(hiT, nextM-1))
 		if len(tInts) == 0 {
 			continue
@@ -1064,9 +1247,9 @@ func MatchTenantSharedIn(s *State, i int, obs []checkcore.Observation, done []in
 				}
 				evals++
 				srcOf := func(reqTn string) checkcore.Source {
-					return checkcore.TenantSharedSource(s.Model, mLSN, tLSN, s0LSN, reqTn)
+					return checkcore.TenantSharedSource(env.Model, mLSN, tLSN, s0LSN, reqTn)
 				}
-				matched, err := s.Model.MatchesWithSource(obs, srcOf, 0, s.TokenBounds)
+				matched, err := env.Model.MatchesWithSource(obs, srcOf, 0, env.TokenBounds)
 				if err == nil && matched && accept != nil {
 					matched, err = accept(srcOf)
 				}
@@ -1087,7 +1270,7 @@ func MatchTenantSharedIn(s *State, i int, obs []checkcore.Observation, done []in
 type SharedRows struct {
 	v    checkcore.TableVersionView
 	hasV bool
-	def  *catalog.Table
+	def  catalog.Table
 	seen map[string][]sqlmodel.Row
 }
 
@@ -1100,11 +1283,9 @@ func (r *SharedRows) Keyed(tn string) ([]sqlmodel.Row, error) {
 	if r.hasV {
 		if vt, ok := r.v.Table(); ok {
 			out = r.v.Keyed(tn)
-			if vt != r.def {
-				var err error
-				if out, err = checkcore.ProjectKeyed(vt, r.def, out); err != nil {
-					return nil, err
-				}
+			var err error
+			if out, err = checkcore.ProjectKeyed(&vt, &r.def, out); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -1115,19 +1296,21 @@ func (r *SharedRows) Keyed(tn string) ([]sqlmodel.Row, error) {
 	return out, nil
 }
 
-// SharedAt returns the rows at Shard 0 state s0 of each SHARED table in model.
+// SharedAt returns the rows at Shard 0 state s0 of each active named SHARED
+// table in model, including empty tables with no stored rows.
 func SharedAt(model checkcore.ModelView, s0 logentry.LSN) map[catalog.ObjectID]*SharedRows {
 	out := map[catalog.ObjectID]*SharedRows{}
-	for _, id := range model.TableIDs() {
+	for id := range model.NamedTableIDs() {
+		if _, seen := out[id]; seen {
+			continue
+		}
 		t, ok := model.TableByID(id)
 		if !ok || !t.Shared {
 			continue
 		}
 		v, hasV := model.VersionOf(id, s0)
-		if hasV {
-			if vt, hasT := v.Table(); hasT && !vt.Shared {
-				continue
-			}
+		if hasV && v.HasTable() && !v.Shared() {
+			continue
 		}
 		out[id] = &SharedRows{v: v, hasV: hasV, def: t}
 	}
@@ -1156,10 +1339,8 @@ func RenamesLinksOnly(before, after *catalog.Table) bool {
 
 // SharedName reports whether name refers to a SHARED table at LSN at.
 func SharedName(model checkcore.ModelView, name string, at logentry.LSN) bool {
-	if v, ok := model.Version(name, at); ok {
-		if t, has := v.Table(); has {
-			return t.Shared
-		}
+	if v, ok := model.Version(name, at); ok && v.HasTable() {
+		return v.Shared()
 	}
 	ids := model.IDsNamed(name)
 	if len(ids) == 0 {
@@ -1167,11 +1348,7 @@ func SharedName(model checkcore.ModelView, name string, at logentry.LSN) bool {
 	}
 	for _, id := range ids {
 		v, ok := model.VersionOf(id, at)
-		if !ok {
-			return false
-		}
-		t, has := v.Table()
-		if !has || !t.Shared {
+		if !ok || !v.Shared() {
 			return false
 		}
 	}
@@ -1227,8 +1404,8 @@ func CheckSharedIsolation(h *checkcore.HistoryIndex, model checkcore.ModelView, 
 
 // ReorderSharedCommits topologically reorders commits satisfying per-shard
 // order, Meta epoch boundaries, causal floors, and SHARED linearization bounds.
-func ReorderSharedCommits(s *State, commits []logentry.LSN) ([]logentry.LSN, bool) {
-	if len(s.SharedLinearize) == 0 || len(commits) <= 1 {
+func ReorderSharedCommits(t *Tracker, env Env, commits []logentry.LSN) ([]logentry.LSN, bool) {
+	if !t.HasLinearized() || len(commits) <= 1 {
 		return commits, true
 	}
 	n := len(commits)
@@ -1252,12 +1429,12 @@ func ReorderSharedCommits(s *State, commits []logentry.LSN) ([]logentry.LSN, boo
 	var metaIdx []int
 	var shard0Idx []int
 	for i, lsn := range commits {
-		sid := s.History.ShardOf[lsn]
+		sid := env.History.ShardOf[lsn]
 		if prev, ok := lastOnShard[sid]; ok {
 			addEdge(prev, i)
 		}
 		lastOnShard[sid] = i
-		if isMetaEpoch(s, lsn) {
+		if isMetaEpoch(t, lsn) {
 			metaIdx = append(metaIdx, i)
 		}
 		if sid == shardmap.GlobalID {
@@ -1267,21 +1444,21 @@ func ReorderSharedCommits(s *State, commits []logentry.LSN) ([]logentry.LSN, boo
 
 	for _, mPos := range metaIdx {
 		mLSN := commits[mPos]
-		mOp, hasMOp := s.History.CommitOp[mLSN]
-		ms := s.MetaChanged[mLSN]
+		mOp, hasMOp := env.History.CommitOp[mLSN]
+		ms := t.metaChanged[mLSN]
 		for j, jLSN := range commits {
-			if s.History.ShardOf[jLSN] == shardmap.MetaID {
+			if env.History.ShardOf[jLSN] == shardmap.MetaID {
 				continue
 			}
-			js := s.CommitScope[jLSN]
+			js := t.commitScope[jLSN]
 			if j < mPos {
-				if (hasMOp && s.History.CommitEndedBefore(s.Idempotency, jLSN, mOp)) || ScopesOverlap(js, ms) {
+				if (hasMOp && env.History.CommitEndedBefore(env.Idempotency, jLSN, mOp)) || ScopesOverlap(js, ms) {
 					addEdge(j, mPos)
 				}
 			} else {
-				jOp, hasJOp := s.History.CommitOp[jLSN]
-				ended, overlap := hasJOp && s.History.CommitEndedBefore(s.Idempotency, mLSN, jOp), ScopesOverlap(js, ms)
-				if at, ok := s.BeforeMeta[jLSN]; ok && mLSN > at && overlap && !ended {
+				jOp, hasJOp := env.History.CommitOp[jLSN]
+				ended, overlap := hasJOp && env.History.CommitEndedBefore(env.Idempotency, mLSN, jOp), ScopesOverlap(js, ms)
+				if at, ok := t.beforeMeta[jLSN]; ok && mLSN > at && overlap && !ended {
 					addEdge(j, mPos)
 				} else if ended || overlap {
 					addEdge(mPos, j)
@@ -1307,13 +1484,13 @@ func ReorderSharedCommits(s *State, commits []logentry.LSN) ([]logentry.LSN, boo
 		}
 	}
 	for i, lsn := range commits {
-		if floor, ok := s.ShardCausalFloor[lsn]; ok && floor > 0 {
+		if floor, ok := t.shardCausalFloor[lsn]; ok && floor > 0 {
 			addShard0Floor(floor, i)
 		}
-		if seen, ok := s.SharedSeen[lsn]; ok {
+		if seen, ok := t.sharedSeen[lsn]; ok {
 			addShard0Floor(seen, i)
 		}
-		if s0, ok := s.SharedLinearize[lsn]; ok {
+		if s0, ok := t.sharedLinearize[lsn]; ok {
 			addShard0Floor(s0, i)
 			for _, gIdx := range shard0Idx {
 				if commits[gIdx] > s0 {
@@ -1348,27 +1525,27 @@ func ReorderSharedCommits(s *State, commits []logentry.LSN) ([]logentry.LSN, boo
 
 // ReorderedReadSlots computes candidate replay slot indices on the reordered
 // commits timeline for read-only operation opIdx.
-func ReorderedReadSlots(s *State, opIdx int, obs []checkcore.Observation, commits []logentry.LSN, done []int) []int {
-	op := s.History.Ops[opIdx]
+func ReorderedReadSlots(t *Tracker, env Env, opIdx int, obs []checkcore.Observation, commits []logentry.LSN, done []int) []int {
+	op := env.History.Ops[opIdx]
 	changedLSNs := map[logentry.LSN]bool{}
 	for _, o := range obs {
-		for _, name := range s.Model.Linked(o.Spec.Tables) {
-			for _, vlsn := range s.Model.VersionLSNs(name) {
+		for _, name := range env.Model.Linked(o.Spec.Tables) {
+			for vlsn := range env.Model.VersionLSNs(name) {
 				changedLSNs[vlsn] = true
 			}
 		}
 	}
-	readScope := ExtractOpScope(s, opIdx)
+	readScope := ExtractOpScope(env, opIdx)
 	affectsRead := func(clsn logentry.LSN) bool {
 		if changedLSNs[clsn] {
 			return true
 		}
-		if isMetaEpoch(s, clsn) {
-			return ScopesOverlap(readScope, s.MetaChanged[clsn])
+		if isMetaEpoch(t, clsn) {
+			return ScopesOverlap(readScope, t.metaChanged[clsn])
 		}
 		return false
 	}
-	doneEnd := s.History.CommitDoneEnd(done)
+	doneEnd := env.History.CommitDoneEnd(done)
 	minPos := 0
 	maxPos := len(commits)
 	for k, clsn := range commits {
@@ -1377,7 +1554,7 @@ func ReorderedReadSlots(s *State, opIdx int, obs []checkcore.Observation, commit
 				minPos = max(minPos, k+1)
 			}
 		}
-		if j, ok := s.History.CommitOp[clsn]; ok && op.Ended >= 0 && s.Idempotency.Started(s.History.Ops, j) > op.Ended && isMetaEpoch(s, clsn) && affectsRead(clsn) {
+		if j, ok := env.History.CommitOp[clsn]; ok && op.Ended >= 0 && env.Idempotency.Started(env.History.Ops, j) > op.Ended && isMetaEpoch(t, clsn) && affectsRead(clsn) {
 			maxPos = min(maxPos, k)
 			break
 		}
@@ -1388,7 +1565,7 @@ func ReorderedReadSlots(s *State, opIdx int, obs []checkcore.Observation, commit
 	slots := []int{minPos}
 	for k := minPos; k < maxPos; k++ {
 		clsn := commits[k]
-		if j, ok := s.History.CommitOp[clsn]; ok && op.Ended >= 0 && s.Idempotency.Started(s.History.Ops, j) > op.Ended {
+		if j, ok := env.History.CommitOp[clsn]; ok && op.Ended >= 0 && env.Idempotency.Started(env.History.Ops, j) > op.Ended {
 			continue
 		}
 		if affectsRead(clsn) {
@@ -1488,7 +1665,7 @@ func StaticRefusal(req *history.Request, stmts []syntax.Statement, scopes map[st
 			case cross:
 			case hasTn && sc.global():
 				return fmt.Sprintf("statement %d of a request with the tenant %s reads or writes the GLOBAL table %s", j, tn, name), "TN-1"
-			case hasTn && sc.TenantType != "" && sc.TenantType != checkcore.RefTypeName(tn):
+			case hasTn && sc.TenantType != "" && sc.TenantType != workload.RefTypeName(tn):
 				return fmt.Sprintf("statement %d of a request with the tenant %s reads or writes the table %s of the tenant type %s", j, tn, name, sc.TenantType), "TN-1"
 			case hasTn && sc.Shared && name == write:
 				return fmt.Sprintf("statement %d of a request with the tenant %s writes the SHARED table %s", j, tn, name), "TX-3"

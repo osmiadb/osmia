@@ -14,6 +14,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/sharedcheck"
+	"github.com/osmiadb/osmia/test/harness/check/tablecheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -80,7 +82,7 @@ func CheckTransactions(ops []history.Op, commits []history.Commit) ([]history.Vi
 	if err != nil {
 		return nil, err
 	}
-	return c.violations, nil
+	return c.findings.Violations(), nil
 }
 
 // Transactions runs the checks of CheckTransactions, and returns the
@@ -96,10 +98,10 @@ func TransactionsOnShards(ops []history.Op, commits []history.Commit, shardOf ma
 }
 
 // Violations returns the violations that the checks of c found.
-func (c *TxChecker) Violations() []history.Violation { return c.violations }
+func (c *TxChecker) Violations() []history.Violation { return c.findings.Violations() }
 
 // Scenes returns the scenes that the checks of c counted.
-func (c *TxChecker) Scenes() Scenes { return c.scenes }
+func (c *TxChecker) Scenes() Scenes { return c.findings.Scenes() }
 
 // Ops returns the operations of the history that c checked.
 func (c *TxChecker) Ops() []history.Op { return c.ops }
@@ -109,20 +111,19 @@ func (c *TxChecker) Ops() []history.Op { return c.ops }
 // the Consumers consumes, and returns the checker.
 func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID, consumes []history.ConsumeRecord) (*TxChecker, error) {
 	c := &TxChecker{
-		ops: ops, model: newTxModel(), byMarker: map[int64]int{}, marker: make([]int64, len(ops)), committed: map[int][]logentry.LSN{},
+		ops: ops, model: newTxModel(), committed: map[int][]logentry.LSN{},
 		leaderTime: map[logentry.LSN]time.Time{}, genRows: map[logentry.LSN][]genRow{}, numbers: map[logentry.LSN]map[string][]history.Value{},
-		given: map[string]map[string]logentry.LSN{}, autoCounters: map[string]uint64{}, counterLog: map[string][]counterAt{}, rowIDCounters: map[string]uint64{}, usedRowIDs: map[string]map[uint64]logentry.LSN{},
 		skipSerial: map[logentry.LSN]bool{}, multiAssigned: map[logentry.LSN]bool{}, sendsOf: map[logentry.LSN][]int{},
-		matchedLSN: map[int]logentry.LSN{},
-		scenes:     Scenes{SceneManagerAndReports: 0, SceneEqualNumbers: 0, SceneInteractiveSameSnapshotPagination: 0, ScenePageStoppedWithNoRow: 0},
-		multiShard: shardOf != nil, shardOf: shardOf, streams: newStreamChecker(), consumers: newConsumerChecker(), fences: newFenceChecker(), schedules: newScheduleChecker(), consumes: consumes,
+		idem:        checkcore.IdempotencyIndex{Marker: make([]int64, len(ops)), ByMarker: map[int64]int{}},
+		numberState: tablecheck.NewNumberState(),
+		rowIDs:      tablecheck.NewRowIDState(),
+		matchedLSN:  map[int]logentry.LSN{},
+		multiShard:  shardOf != nil, shardOf: shardOf, streams: newStreamChecker(), consumers: newConsumerChecker(), fences: newFenceChecker(), schedules: newScheduleChecker(), consumes: consumes,
 		boundSteps: map[logentry.LSN][]history.Step{}, nowOrigins: map[logentry.LSN][]history.Value{},
-		maxSharedLSN: map[ids.ShardID]logentry.LSN{}, sharedLinearize: map[logentry.LSN]logentry.LSN{},
-		sharedSeen: map[logentry.LSN]logentry.LSN{}, shardCausalFloor: map[logentry.LSN]logentry.LSN{},
+		shared:            sharedcheck.NewTracker(),
 		matchedSharedSnap: map[int]sharedSnap{},
-		metaChanged:       map[logentry.LSN]*objectScope{}, commitScope: map[logentry.LSN]*objectScope{},
-		beforeMeta: map[logentry.LSN]logentry.LSN{},
 	}
+	c.findings.EnsureScenes(SceneManagerAndReports, SceneEqualNumbers, SceneInteractiveSameSnapshotPagination, ScenePageStoppedWithNoRow)
 	if err := c.readRequests(); err != nil {
 		return nil, err
 	}
@@ -146,7 +147,8 @@ func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf ma
 			return nil, err
 		}
 	}
-	if len(c.sharedLinearize) > 0 {
+	c.purgesIdx = checkcore.NewPurgeIndex(c.historyIndex())
+	if c.shared.HasLinearized() {
 		var committed []logentry.LSN
 		for _, lsn := range c.lsns {
 			if _, ok := c.commitOp[lsn]; ok && !c.skipSerial[lsn] {
@@ -223,10 +225,7 @@ type TxChecker struct {
 	// latter.
 	refused       map[int]bool
 	staticRefused map[int]refusal
-	// marker holds the marker of each operation, or 0 for an operation
-	// without one, and byMarker the operation of each marker.
-	marker   []int64
-	byMarker map[int64]int
+	// marker and byMarker live in idem (checkcore.IdempotencyIndex).
 	// committed holds the LSNs of the commits of the marker of each
 	// operation, and commitOp the operation of each commit with a marker.
 	committed     map[int][]logentry.LSN
@@ -248,32 +247,21 @@ type TxChecker struct {
 	// genRows holds the rows of genTable that each committed entry writes,
 	// in the order of their numbers.
 	genRows map[logentry.LSN][]genRow
-	// group holds the group of the idempotency key of each operation, or -1
-	// for an operation without a key, and groups the groups (keycheck.go).
-	group  []int
-	groups []keyGroup
+	// hist holds the cached HistoryIndex view populated by historyIndex.
+	hist checkcore.HistoryIndex
+	// idem holds the idempotency key grouping and marker maps.
+	idem checkcore.IdempotencyIndex
+	// purgesIdx caches the committed PURGE TENANT index built after Pass 2.
+	purgesIdx *checkcore.PurgeIndex
 	// numbers holds the numbers of the counters of the AUTO_INCREMENT
-	// columns that each committed entry of a batch gave (recordNumbers),
-	// given holds the LSN of the commit of each number that each counter
-	// gave, by the key of the counter and the text of the number, and
-	// autoCounters holds the latest committed value of each AUTO_INCREMENT
-	// counter key until a TableDeleteRange removes it.
-	numbers      map[logentry.LSN]map[string][]history.Value
-	given        map[string]map[string]logentry.LSN
-	autoCounters map[string]uint64
-	// counterLog holds the values of each counter of an AUTO_INCREMENT
-	// column that the committed entries wrote, in the commit order, by the
-	// key of the counter: 0 for an entry whose range deletes the counter.
-	counterLog map[string][]counterAt
-	// rowIDCounters tracks the latest committed highest_row_id per
-	// row_id_counter key, and usedRowIDs tracks every committed newly allocated
-	// row_id per row_id_counter key until a TableDeleteRange removes that
-	// counter (DROP TABLE or PURGE TENANT).
-	rowIDCounters map[string]uint64
-	usedRowIDs    map[string]map[uint64]logentry.LSN
-	// scenes holds the scenes of the keys and of the rules of the tables.
-	scenes     Scenes
-	violations []history.Violation
+	// columns that each committed entry of a batch gave (recordNumbers), and
+	// numberState tracks committed AUTO_INCREMENT counter values and numbers.
+	numbers     map[logentry.LSN]map[string][]history.Value
+	numberState tablecheck.NumberState
+	// rowIDs tracks committed highest_row_id values and allocated row IDs.
+	rowIDs tablecheck.RowIDState
+	// findings collects violations and scene counts across all checks.
+	findings   checkcore.Findings
 	multiShard bool
 	shardOf    map[logentry.LSN]ids.ShardID
 	// streams holds what the checks of the Streams read (streamcheck.go),
@@ -298,35 +286,13 @@ type TxChecker struct {
 	// commit added with the DEFAULT NOW(), in their order (alterexec.go).
 	boundSteps map[logentry.LSN][]history.Step
 	nowOrigins map[logentry.LSN][]history.Value
-	// Cross-shard SHARED linearizability tracking: metaLSNs and shard0LSNs list
-	// catalog-changing Meta and Shard 0 commits in order, maxSharedLSN tracks
-	// the lower bound of Shard 0 state seen per Data Shard, shardCausalFloor
-	// records the Shard 0 causal floor at each Data Shard commit LSN,
-	// sharedLinearize records Data Shard commits that linearized against an
-	// earlier Shard 0 state before a concurrent Shard 0 commit, sharedSeen
-	// records the Shard 0 state observed by each SHARED-reading Data Shard
-	// commit, matchedSharedSnap records the matched (meta, tenant, shard0)
-	// snapshot for tenanted reads that matched via matchTenantSharedIn, and
-	// metaChanged / commitScope record catalog objects modified by Meta commits
-	// and touched by non-Meta commits.
-	metaLSNs          []logentry.LSN
-	shard0LSNs        []logentry.LSN
-	maxSharedLSN      map[ids.ShardID]logentry.LSN
-	shardCausalFloor  map[logentry.LSN]logentry.LSN
-	sharedLinearize   map[logentry.LSN]logentry.LSN
-	sharedSeen        map[logentry.LSN]logentry.LSN
+	// shared owns cross-shard SHARED linearizability tracking state.
+	shared            sharedcheck.Tracker
 	matchedSharedSnap map[int]sharedSnap
-	metaChanged       map[logentry.LSN]*objectScope
-	commitScope       map[logentry.LSN]*objectScope
-	// beforeMeta holds the snapshot of each Data Shard commit that ran in
-	// the names of that snapshot on an earlier Shard 0 state, and comes
-	// before the Meta commits after it that change its SHARED tables
-	// (linearizesBefore).
-	beforeMeta map[logentry.LSN]logentry.LSN
 }
 
 func (c *TxChecker) add(invariant, format string, args ...any) {
-	c.violations = append(c.violations, history.Violation{Check: history.CheckNameHistory, Invariant: invariant, Message: fmt.Sprintf(format, args...)})
+	c.findings.AddViolation(invariant, format, args...)
 }
 
 // readRequests parses the statements of each request, and finds the marker
@@ -362,27 +328,27 @@ func (c *TxChecker) readRequests() error {
 			if !ok {
 				continue
 			}
-			if c.marker[i] != 0 {
+			if c.idem.Marker[i] != 0 {
 				return fmt.Errorf("operation %d inserts two markers", op.ID)
 			}
-			c.marker[i] = m
+			c.idem.Marker[i] = m
 			if op.Request.Key().IsSome() {
 				// The sends of a key share the marker (groupKeys).
 				continue
 			}
-			if prev, dup := c.byMarker[m]; dup {
+			if prev, dup := c.idem.ByMarker[m]; dup {
 				return fmt.Errorf("operations %d and %d have the same marker %d", c.ops[prev].ID, op.ID, m)
 			}
-			c.byMarker[m] = i
+			c.idem.ByMarker[m] = i
 		}
-		if c.marker[i] == 0 && !op.Request.Tenant.IsSome() {
+		if c.idem.Marker[i] == 0 && !op.Request.Tenant.IsSome() {
 			if key, hasKey := op.Request.Key().Get(); hasKey {
 				if m, ok := workload.ParseDDLMarker(key); ok {
-					c.marker[i] = m
+					c.idem.Marker[i] = m
 				}
 			}
 		}
-		if op.Request.Method() == history.MethodQuery && c.marker[i] != 0 {
+		if op.Request.Method() == history.MethodQuery && c.idem.Marker[i] != 0 {
 			return fmt.Errorf("operation %d is a Query with a marker", op.ID)
 		}
 		if op.Code == workload.CodeInternal {
@@ -563,13 +529,15 @@ func (c *TxChecker) apply(d decodedCommit) error {
 	if rows := genRows(c.model, ch); len(rows) > 0 {
 		c.genRows[cm.LSN] = rows
 	}
-	c.violations = append(c.violations, entryRowViolations(cm.LSN, ch)...)
+	for _, v := range entryRowViolations(cm.LSN, ch) {
+		c.findings.AddRawViolation(v)
+	}
 	for _, key := range ch.orphans {
 		id, err := RowTable(key)
 		if err != nil {
 			return fmt.Errorf("the committed entry at LSN %d: %w", cm.LSN, err)
 		}
-		c.violations = append(c.violations, stateViolation("the committed entry at LSN %d writes the row %x of the table %d, which has no descriptor", cm.LSN, key, id))
+		c.findings.AddRawViolation(stateViolation("the committed entry at LSN %d writes the row %x of the table %d, which has no descriptor", cm.LSN, key, id))
 	}
 	var numbers map[string][]history.Value
 	markers := d.markers
@@ -590,7 +558,7 @@ func (c *TxChecker) apply(d decodedCommit) error {
 	case len(markers) > 1:
 		c.add("TX-2", "the committed entry at LSN %d has the markers %v of %d batches, and the entry of a transaction has one", cm.LSN, markers, len(markers))
 	case len(markers) == 1:
-		i, ok := c.byMarker[markers[0]]
+		i, ok := c.idem.ByMarker[markers[0]]
 		if !ok {
 			c.add("TX-2", "the committed entry at LSN %d has the marker %d, which no request of the history inserts", cm.LSN, markers[0])
 			break
@@ -600,16 +568,14 @@ func (c *TxChecker) apply(d decodedCommit) error {
 			switch sid := c.shardOf[cm.LSN]; sid {
 			case shardmap.MetaID:
 				if slices.ContainsFunc(e.Mutations, logentry.ChangesCatalog) {
-					c.metaLSNs = append(c.metaLSNs, cm.LSN)
-					c.metaChanged[cm.LSN] = c.extractMetaScope(ch)
+					c.shared.RecordMetaCommit(cm.LSN, c.extractMetaScope(ch))
 				}
 			case shardmap.GlobalID:
-				c.shard0LSNs = append(c.shard0LSNs, cm.LSN)
-				c.commitScope[cm.LSN] = c.extractCommitScope(i, c.statements[i], ch)
+				c.shared.RecordShard0Commit(cm.LSN, c.extractCommitScope(i, c.statements[i], ch))
 			default:
 				if sid != "" {
-					c.maxSharedLSN[sid] = max(c.maxSharedLSN[sid], c.lowerShard0By(c.committerStart(cm.LSN, i)))
-					c.commitScope[cm.LSN] = c.extractCommitScope(i, c.statements[i], ch)
+					c.shared.AdvanceShardMaxShared(sid, c.lowerShard0By(c.committerStart(cm.LSN, i)))
+					c.shared.RecordCommitScope(cm.LSN, c.extractCommitScope(i, c.statements[i], ch))
 				}
 			}
 		}
@@ -629,7 +595,7 @@ func (c *TxChecker) apply(d decodedCommit) error {
 		}
 		if c.multiShard {
 			if sid := c.shardOf[cm.LSN]; sid != "" && sid != shardmap.MetaID && sid != shardmap.GlobalID {
-				c.shardCausalFloor[cm.LSN] = c.maxSharedLSN[sid]
+				c.shared.RecordShardCausalFloor(cm.LSN, sid)
 			}
 		}
 		c.checkTenantWrites(cm.LSN, i, ch)
@@ -664,7 +630,7 @@ func (c *TxChecker) apply(d decodedCommit) error {
 		return err
 	}
 	if len(numbers) > 0 && equalNumbers(c.model, numbers) {
-		c.scenes[SceneEqualNumbers]++
+		c.findings.RecordScene(SceneEqualNumbers, 1)
 	}
 	return nil
 }
@@ -675,27 +641,27 @@ func (c *TxChecker) apply(d decodedCommit) error {
 func (c *TxChecker) checkOutcomes() {
 	reported := map[int]bool{}
 	for i, op := range c.ops {
-		if c.marker[i] == 0 {
+		if c.idem.Marker[i] == 0 {
 			continue
 		}
-		at, g := c.committed[i], c.group[i]
+		at, g := c.committed[i], c.idem.Group[i]
 		switch {
 		case len(at) > 1 && g >= 0:
-			if !reported[g] && c.committedWithoutReset(c.groups[g], at) {
+			if !reported[g] && c.committedWithoutReset(c.idem.Groups[g], at) {
 				opKey, _ := op.Request.Key().Get()
 				opTn, _ := op.Request.Tenant.Get()
-				c.add("TX-6", "the marker %d of the key %q of the tenant %q is committed %d times, at the LSNs %v", c.marker[i], opKey, opTn, len(at), at)
+				c.add("TX-6", "the marker %d of the key %q of the tenant %q is committed %d times, at the LSNs %v", c.idem.Marker[i], opKey, opTn, len(at), at)
 			}
 			reported[g] = true
 		case len(at) > 1:
-			c.add("TX-2", "the marker %d of operation %d is committed %d times, at the LSNs %v", c.marker[i], op.ID, len(at), at)
+			c.add("TX-2", "the marker %d of operation %d is committed %d times, at the LSNs %v", c.idem.Marker[i], op.ID, len(at), at)
 		case op.Outcome == history.Fail && len(at) > 0 && (g < 0 || !c.canCommit(g)):
-			c.add("TX-2", "operation %d failed with %s, and its marker %d is committed at LSN %d", op.ID, describeError(op), c.marker[i], at[0])
+			c.add("TX-2", "operation %d failed with %s, and its marker %d is committed at LSN %d", op.ID, describeError(op), c.idem.Marker[i], at[0])
 		case op.Outcome == history.OK && len(at) == 0 && Replayed(op):
 			opKey, _ := op.Request.Key().Get()
-			c.add("TX-6", "operation %d got the first response of its key %q replayed, and its marker %d is not committed", op.ID, opKey, c.marker[i])
+			c.add("TX-6", "operation %d got the first response of its key %q replayed, and its marker %d is not committed", op.ID, opKey, c.idem.Marker[i])
 		case op.Outcome == history.OK && len(at) == 0:
-			c.add("TX-1", "operation %d succeeded, and its marker %d is not committed", op.ID, c.marker[i])
+			c.add("TX-1", "operation %d succeeded, and its marker %d is not committed", op.ID, c.idem.Marker[i])
 		}
 	}
 }
@@ -783,7 +749,7 @@ func (ch *entryChanges) noDataOrCatalogEffects() bool {
 // sendsOf keeps the sends that can have made each commit of the group, so
 // that the serial run finds the match from the results.
 func (c *TxChecker) assignMultiCommitOps() {
-	for _, kg := range c.groups {
+	for _, kg := range c.idem.Groups {
 		at := c.committed[kg.Ops[0]]
 		if len(at) <= 1 || c.committedWithoutReset(kg, at) {
 			continue
@@ -812,7 +778,7 @@ func (c *TxChecker) assignMultiCommitOps() {
 					if len(c.committed[d]) != 1 || Replayed(dop) {
 						continue
 					}
-					if g := c.group[d]; g >= 0 && c.executor(g) != d {
+					if g := c.idem.Group[d]; g >= 0 && c.executor(g) != d {
 						continue
 					} else if g < 0 && dop.Outcome != history.OK {
 						continue
@@ -974,7 +940,7 @@ func results(op history.Op) []history.StepResult { return checkcore.Results(op) 
 // commit. It runs after assignMultiCommitOps.
 func (c *TxChecker) commitResults(lsn logentry.LSN, op int) (int, []history.StepResult, bool) {
 	switch {
-	case c.group[op] < 0:
+	case c.idem.Group[op] < 0:
 		return op, results(c.ops[op]), true
 	case len(c.committed[op]) == 1:
 		return op, c.entryResults(op), true
@@ -1104,7 +1070,7 @@ func (c *TxChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 			if cand.Clean() && c.entryReadsMatch(cand, i) {
 				c.commitProbe(lsn, cand)
 				if c.linearizesBefore(lsn, i, ids.ShardID(sid), at) {
-					c.beforeMeta[lsn] = at
+					c.shared.RecordBeforeMeta(lsn, at)
 				} else {
 					c.bindRenamed(lsn, i, ch, steps, stmts)
 				}
@@ -1122,8 +1088,8 @@ func (c *TxChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 // names.
 func (c *TxChecker) bindRenamed(lsn logentry.LSN, i int, ch *entryChanges, steps []history.Step, stmts []syntax.Statement) {
 	c.boundSteps[lsn] = steps
-	if _, ok := c.commitScope[lsn]; ok {
-		c.commitScope[lsn] = c.extractCommitScope(i, stmts, ch)
+	if c.shared.HasCommitScope(lsn) {
+		c.shared.RecordCommitScope(lsn, c.extractCommitScope(i, stmts, ch))
 	}
 }
 
@@ -1148,7 +1114,6 @@ func (c *TxChecker) sameResultsAt(lsn logentry.LSN, i int, ch *entryChanges, stm
 	}
 }
 
-
 // committerStart returns the index in the history of the start of the send
 // that made the commit at lsn of operation i, as the first pass attributed
 // the sends to the commits (attribute): the send of the commit, when the
@@ -1169,7 +1134,7 @@ func (c *TxChecker) committerStart(lsn logentry.LSN, i int) int {
 		}
 		return first
 	}
-	if g := c.group[i]; g >= 0 && c.groups[g].RecordCommits == 1 {
+	if g := c.idem.Group[i]; g >= 0 && c.idem.Groups[g].RecordCommits == 1 {
 		if e := c.executor(g); e >= 0 {
 			return c.ops[e].Invoked
 		}
@@ -1214,7 +1179,7 @@ func (c *TxChecker) attribute(commits []history.Commit) ([]decodedCommit, error)
 		if !d.sync {
 			d.markers = ch.markers(m)
 			if len(d.markers) == 1 {
-				if i, ok := c.byMarker[d.markers[0]]; ok {
+				if i, ok := c.idem.ByMarker[d.markers[0]]; ok {
 					for _, j := range c.sends(i) {
 						c.committed[j] = append(c.committed[j], cm.LSN)
 					}
@@ -1227,6 +1192,7 @@ func (c *TxChecker) attribute(commits []history.Commit) ([]decodedCommit, error)
 		}
 		out = append(out, d)
 	}
+	c.purgesIdx = checkcore.NewPurgeIndex(c.historyIndex())
 	c.assignMultiCommitOps()
 	return out, nil
 }
@@ -1846,7 +1812,7 @@ func (c *TxChecker) window(i int, done []int) (lower, upper logentry.LSN, last i
 // shard that it came before. An entry of Meta has no such entry after it
 // that came before it, so only a commit on Meta stops upper there.
 func (c *TxChecker) upper(i int) logentry.LSN {
-	if at := c.committed[i]; len(at) == 1 && (c.group[i] < 0 || c.executor(c.group[i]) == i) {
+	if at := c.committed[i]; len(at) == 1 && (c.idem.Group[i] < 0 || c.executor(c.idem.Group[i]) == i) {
 		return at[0] - 1
 	}
 	end := c.ops[i].Ended

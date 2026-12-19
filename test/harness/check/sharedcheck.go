@@ -1,6 +1,8 @@
 package check
 
 import (
+	"iter"
+
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -19,24 +21,6 @@ type objectScope = sharedcheck.ObjectScope
 type sharedRows = sharedcheck.SharedRows
 type tableScope = sharedcheck.TableScope
 
-func (c *TxChecker) sharedState() *sharedcheck.State {
-	return &sharedcheck.State{
-		History:          c.historyIndex(),
-		Idempotency:      c.idempotencyIndex(),
-		Model:            c.modelView(),
-		TokenBounds:      c.tokenBounds,
-		MetaLSNs:         c.metaLSNs,
-		Shard0LSNs:       c.shard0LSNs,
-		MaxSharedLSN:     c.maxSharedLSN,
-		ShardCausalFloor: c.shardCausalFloor,
-		SharedLinearize:  c.sharedLinearize,
-		SharedSeen:       c.sharedSeen,
-		MetaChanged:      c.metaChanged,
-		CommitScope:      c.commitScope,
-		BeforeMeta:       c.beforeMeta,
-	}
-}
-
 func (c *TxChecker) extractMetaScope(ch *entryChanges) *objectScope {
 	return sharedcheck.ExtractMetaScope(c.modelView(), sharedcheck.MetaScopeChanges{
 		System:         ch.system,
@@ -52,21 +36,23 @@ func (c *TxChecker) extractMetaScope(ch *entryChanges) *objectScope {
 		ConsumerNames:  ch.consumerNames,
 		DroppedObjects: ch.droppedObjects,
 		Deletes:        ch.deletes,
-		StreamNameOf: func(id catalog.ObjectID) (string, bool) {
-			for name, sid := range c.model.streams {
-				if sid == id {
-					return name, true
+		StreamNamesOf: func(id catalog.ObjectID) iter.Seq[string] {
+			return func(yield func(string) bool) {
+				for name, sid := range c.model.streams {
+					if sid == id && !yield(name) {
+						return
+					}
 				}
 			}
-			return "", false
 		},
-		TypeNameOf: func(id catalog.ObjectID) (string, bool) {
-			for name, tid := range c.model.typeNames {
-				if tid == id {
-					return name, true
+		TypeNamesOf: func(id catalog.ObjectID) iter.Seq[string] {
+			return func(yield func(string) bool) {
+				for name, tid := range c.model.typeNames {
+					if tid == id && !yield(name) {
+						return
+					}
 				}
 			}
-			return "", false
 		},
 		HasStreamName: func(name string) bool { return c.model.streams[name] != 0 },
 		HasTypeName:   func(name string) bool { return c.model.typeNames[name] != 0 },
@@ -74,11 +60,11 @@ func (c *TxChecker) extractMetaScope(ch *entryChanges) *objectScope {
 }
 
 func (c *TxChecker) extractOpScope(i int) *objectScope {
-	return sharedcheck.ExtractOpScope(c.sharedState(), i)
+	return sharedcheck.ExtractOpScope(c.sharedEnv(), i)
 }
 
 func (c *TxChecker) extractCommitScope(i int, stmts []syntax.Statement, ch *entryChanges) *objectScope {
-	return sharedcheck.ExtractCommitScope(c.sharedState(), i, stmts, sharedcheck.CommitScopeChanges{
+	return sharedcheck.ExtractCommitScope(c.sharedEnv(), i, stmts, sharedcheck.CommitScopeChanges{
 		Events:      len(ch.events),
 		ConsumerOps: len(ch.cstate),
 		RowTables:   ch.rowTables,
@@ -93,7 +79,7 @@ func (c *TxChecker) extractCommitScope(i int, stmts []syntax.Statement, ch *entr
 }
 
 func (c *TxChecker) lowerShard0By(start int) logentry.LSN {
-	return sharedcheck.LowerShard0By(c.sharedState(), start)
+	return sharedcheck.LowerShard0By(&c.shared, c.sharedEnv(), start)
 }
 
 func (c *TxChecker) entryReadsMatch(outcome ProbeOutcome, i int) bool {
@@ -109,19 +95,19 @@ func (c *TxChecker) readsShared(stmts []syntax.Statement) bool {
 }
 
 func (c *TxChecker) sharedCommitCandidates(sid ids.ShardID, lsn logentry.LSN) []logentry.LSN {
-	return sharedcheck.SharedCommitCandidates(c.sharedState(), sid, lsn)
+	return sharedcheck.SharedCommitCandidates(&c.shared, sid, lsn)
 }
 
 func (c *TxChecker) renamedSharedCandidates(sid ids.ShardID, lsn, at logentry.LSN) []logentry.LSN {
-	return sharedcheck.RenamedSharedCandidates(c.sharedState(), sid, lsn, at)
+	return sharedcheck.RenamedSharedCandidates(&c.shared, c.sharedEnv(), sid, lsn, at)
 }
 
 func (c *TxChecker) linearizesBefore(lsn logentry.LSN, i int, sid ids.ShardID, at logentry.LSN) bool {
-	return sharedcheck.LinearizesBefore(c.sharedState(), lsn, i, sid, at)
+	return sharedcheck.LinearizesBefore(&c.shared, c.sharedEnv(), lsn, i, sid, at)
 }
 
 func (c *TxChecker) recordSharedSeen(lsn logentry.LSN, stmts []syntax.Statement, sharedLSN logentry.LSN, fits func(logentry.LSN) (bool, error)) error {
-	return sharedcheck.RecordSharedSeen(c.sharedState(), lsn, stmts, sharedLSN, fits)
+	return sharedcheck.RecordSharedSeen(&c.shared, c.sharedEnv(), lsn, stmts, sharedLSN, fits)
 }
 
 func (c *TxChecker) obsReadsShared(obs []observation) bool {
@@ -129,7 +115,7 @@ func (c *TxChecker) obsReadsShared(obs []observation) bool {
 }
 
 func (c *TxChecker) matchTenantSharedIn(i int, obs []observation, done []int, accept acceptState) (sharedSnap, bool, error) {
-	return sharedcheck.MatchTenantSharedIn(c.sharedState(), i, obs, done, accept)
+	return sharedcheck.MatchTenantSharedIn(&c.shared, c.sharedEnv(), i, obs, done, accept)
 }
 
 func (m *txModel) sharedAt(s0 logentry.LSN) map[catalog.ObjectID]*sharedRows {
@@ -141,17 +127,15 @@ func (m *txModel) tenantSharedSource(mLSN, tLSN, s0LSN logentry.LSN, tn string) 
 }
 
 func (c *TxChecker) checkSharedIsolation() {
-	c.withFindings(func(f *checkcore.Findings) {
-		sharedcheck.CheckSharedIsolation(c.historyIndex(), c.modelView(), f)
-	})
+	sharedcheck.CheckSharedIsolation(c.historyIndex(), c.modelView(), &c.findings)
 }
 
 func (c *TxChecker) reorderSharedCommits(commits []logentry.LSN) ([]logentry.LSN, bool) {
-	return sharedcheck.ReorderSharedCommits(c.sharedState(), commits)
+	return sharedcheck.ReorderSharedCommits(&c.shared, c.sharedEnv(), commits)
 }
 
 func (c *TxChecker) reorderedReadSlots(opIdx int, obs []observation, commits []logentry.LSN, done []int) []int {
-	return sharedcheck.ReorderedReadSlots(c.sharedState(), opIdx, obs, commits, done)
+	return sharedcheck.ReorderedReadSlots(&c.shared, c.sharedEnv(), opIdx, obs, commits, done)
 }
 
 func tableScopes(stmts [][]syntax.Statement) map[string]tableScope {

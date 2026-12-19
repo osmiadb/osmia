@@ -140,7 +140,11 @@ func scheduleQueue(d *catalog.Schedule) *catalog.Queue {
 }
 
 func isCronTick(ce *committedEvent) bool {
-	return checkcore.IsCronTick(ce.event.HasTick, ce.event.Trigger)
+	var tick opt.Val[logentry.TickTrigger]
+	if ce.event.HasTick {
+		tick = opt.Some(ce.event.Trigger)
+	}
+	return checkcore.IsCronTick(tick)
 }
 
 // schedule runs the statement s of a Schedule in the batch: CREATE, ALTER,
@@ -999,7 +1003,7 @@ func (c *TxChecker) checkScheduleEnds() {
 			}
 		}
 	}
-	c.scenes.Add(sc.scenes)
+	c.findings.AddScenes(sc.scenes)
 }
 
 // checkSchedulePauses checks CR-4 on the PAUSEs and the RESUMEs of the
@@ -1055,7 +1059,7 @@ func (c *TxChecker) globalBounds() (after, before map[logentry.LSN]int) {
 	after, before = map[logentry.LSN]int{}, map[logentry.LSN]int{}
 	last := -1
 	for _, lsn := range global {
-		if start, ok := c.historyIndex().CommitStart(c.idempotencyIndex(), lsn); ok {
+		if start, ok := c.historyIndex().CommitStart(&c.idem, lsn); ok {
 			last = max(last, start)
 		}
 		after[lsn] = last

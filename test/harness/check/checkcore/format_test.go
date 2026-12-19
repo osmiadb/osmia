@@ -25,11 +25,8 @@ func TestFormatHelpers(t *testing.T) {
 	if got := checkcore.TickTag("abc"); got != "<the tick abc>" {
 		t.Errorf("TickTag = %q", got)
 	}
-	if !checkcore.IsCronTick(true, logentry.TickCron) || checkcore.IsCronTick(false, logentry.TickCron) || checkcore.IsCronTick(true, logentry.TickManual) {
+	if !checkcore.IsCronTick(opt.Some(logentry.TickCron)) || checkcore.IsCronTick(opt.Val[logentry.TickTrigger]{}) || checkcore.IsCronTick(opt.Some(logentry.TickManual)) {
 		t.Error("IsCronTick returned unexpected value")
-	}
-	if got := checkcore.RefTypeName("h_org/42"); got != "h_org" {
-		t.Errorf("RefTypeName = %q, want h_org", got)
 	}
 	if !checkcore.IsAlterEventsName(checkcore.AltEventsPrefix+"s") || checkcore.IsAlterEventsName("ev_a") {
 		t.Error("IsAlterEventsName returned unexpected value")

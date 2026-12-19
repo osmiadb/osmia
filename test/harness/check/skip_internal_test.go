@@ -28,7 +28,7 @@ func TestAlterEmitsLeaveOutTheRowsThatSkipFails(t *testing.T) {
 		{"EMIT INTO alt_ev_t (k, w) VALUES ($p1, $p2), (CAST(lower($p3) AS INT64), $p4) ON ROW ERROR SKIP", 1, false},
 		{"EMIT INTO alt_ev_t (k, w) VALUES ($p1, $p2), (CAST(lower($p3) AS INT64), $p4)", 1, true},
 	} {
-		c := &TxChecker{model: newTxModel(), streams: newStreamChecker(), scenes: Scenes{}, committed: map[int][]logentry.LSN{0: {3}}}
+		c := &TxChecker{model: newTxModel(), streams: newStreamChecker(), committed: map[int][]logentry.LSN{0: {3}}}
 		c.model.events.hist.Seed("alt_ev_t", 1, d)
 		c.ops = []history.Op{{Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: tc.sql, Params: params}}}}}}
 		p, perr := syntax.Parse(tc.sql)

@@ -797,6 +797,17 @@ func TestCheckEnforcesTheHarnessCheckStarTopology(t *testing.T) {
 				module + "/test/harness/check",
 			},
 		},
+		{
+			ImportPath: module + "/test/harness/check/other",
+			Imports: []string{
+				module + "/test/harness/history",
+				module + "/test/harness/sqlmodel",
+				module + "/test/harness/workload",
+				module + "/test/harness/check/checkcore",
+				module + "/test/harness/check",
+				module + "/test/harness",
+			},
+		},
 	}
 	want := []string{
 		"test/harness/check imports test/harness/check/other; " + checkModulePolicy,
@@ -804,6 +815,9 @@ func TestCheckEnforcesTheHarnessCheckStarTopology(t *testing.T) {
 		"test/harness/check/tablecheck imports test/harness/check; " + checkModulePolicy,
 		"test/harness/check/checkcore imports test/harness/check/tablecheck; " + checkModulePolicy,
 		"test/harness/check/checkcore imports test/harness/check; " + checkModulePolicy,
+		"test/harness/check/other imports test/harness/check/checkcore; " + checkModulePolicy,
+		"test/harness/check/other imports test/harness/check; " + checkModulePolicy,
+		"test/harness/check/other imports test/harness; " + checkModulePolicy,
 	}
 	if got := check(defaultRules, pkgs); !slices.Equal(got, want) {
 		t.Errorf("check =\n%q\nwant\n%q", got, want)

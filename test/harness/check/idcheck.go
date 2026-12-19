@@ -2,7 +2,6 @@ package check
 
 import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/check/tablecheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
@@ -21,9 +20,7 @@ func genRows(m *txModel, ch *entryChanges) []genRow {
 }
 
 func (c *TxChecker) checkIDs() {
-	c.withFindings(func(f *checkcore.Findings) {
-		tablecheck.CheckIDs(c.historyIndex(), c.idempotencyIndex(), c.genRows, f)
-	})
+	tablecheck.CheckIDs(c.historyIndex(), &c.idem, c.genRows, &c.findings)
 }
 
 // SerialRequest returns the request that the serial run sends for the

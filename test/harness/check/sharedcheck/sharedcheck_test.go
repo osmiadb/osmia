@@ -1,6 +1,8 @@
 package sharedcheck_test
 
 import (
+	"iter"
+	"maps"
 	"slices"
 	"testing"
 
@@ -8,11 +10,67 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/check/sharedcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
+
+type fakeSharedModel struct {
+	checkcore.ModelView
+	named   map[string]catalog.ObjectID
+	rowIDs  map[catalog.ObjectID]bool
+	tables  map[catalog.ObjectID]*catalog.Table
+	version map[catalog.ObjectID]checkcore.TableVersionView
+}
+
+func (f fakeSharedModel) NamedTableIDs() iter.Seq[catalog.ObjectID] {
+	return maps.Values(f.named)
+}
+
+func (f fakeSharedModel) TableIDs() iter.Seq[catalog.ObjectID] {
+	return maps.Keys(f.rowIDs)
+}
+
+func (f fakeSharedModel) TableByID(id catalog.ObjectID) (catalog.Table, bool) {
+	t := f.tables[id]
+	if t == nil {
+		return catalog.Table{}, false
+	}
+	return *t.Clone(), true
+}
+
+func (f fakeSharedModel) VersionOf(id catalog.ObjectID, _ logentry.LSN) (checkcore.TableVersionView, bool) {
+	v, ok := f.version[id]
+	return v, ok
+}
+
+func TestSharedAtIncludesEmptyNamedSharedAndExcludesDroppedName(t *testing.T) {
+	emptyID := catalog.ObjectID(10)
+	droppedID := catalog.ObjectID(20)
+	emptyTbl := &catalog.Table{ID: emptyID, Shared: true}
+	droppedTbl := &catalog.Table{ID: droppedID, Shared: true}
+	model := fakeSharedModel{
+		named:  map[string]catalog.ObjectID{"empty_shared": emptyID},
+		rowIDs: map[catalog.ObjectID]bool{droppedID: true},
+		tables: map[catalog.ObjectID]*catalog.Table{
+			emptyID:   emptyTbl,
+			droppedID: droppedTbl,
+		},
+		version: map[catalog.ObjectID]checkcore.TableVersionView{
+			emptyID:   checkcore.NewTableVersionView(1, emptyTbl, nil, nil),
+			droppedID: checkcore.NewTableVersionView(1, droppedTbl, nil, nil),
+		},
+	}
+	got := sharedcheck.SharedAt(model, 1)
+	if _, ok := got[emptyID]; !ok {
+		t.Fatalf("SharedAt omitted active empty SHARED table %d: got %v", emptyID, got)
+	}
+	if _, ok := got[droppedID]; ok {
+		t.Fatalf("SharedAt included dropped-name SHARED table %d: got %v", droppedID, got)
+	}
+}
 
 func TestScopesOverlapAndStaticRefusal(t *testing.T) {
 	tA := &sharedcheck.ObjectScope{Tables: map[string]bool{"a": true}}
@@ -57,26 +115,24 @@ func TestScopesOverlapAndStaticRefusal(t *testing.T) {
 
 func TestReorderSharedCommitsRespectsLinearizationAndCycles(t *testing.T) {
 	ds := ids.ShardID("shard-1")
-	s := &sharedcheck.State{
+	env := sharedcheck.Env{
 		History: &checkcore.HistoryIndex{
 			LSNs:     []logentry.LSN{1, 2, 3},
 			ShardOf:  map[logentry.LSN]ids.ShardID{1: shardmap.GlobalID, 2: shardmap.GlobalID, 3: ds},
 			CommitOp: map[logentry.LSN]int{},
 		},
-		Idempotency:      &checkcore.IdempotencyIndex{},
-		SharedLinearize:  map[logentry.LSN]logentry.LSN{3: 1},
-		ShardCausalFloor: map[logentry.LSN]logentry.LSN{},
-		SharedSeen:       map[logentry.LSN]logentry.LSN{},
-		MetaChanged:      map[logentry.LSN]*sharedcheck.ObjectScope{},
-		CommitScope:      map[logentry.LSN]*sharedcheck.ObjectScope{},
-		BeforeMeta:       map[logentry.LSN]logentry.LSN{},
+		Idempotency: &checkcore.IdempotencyIndex{},
 	}
-	got, ok := sharedcheck.ReorderSharedCommits(s, []logentry.LSN{1, 2, 3})
+	tr := sharedcheck.NewTrackerFrom(sharedcheck.Seed{
+		SharedLinearize: map[logentry.LSN]logentry.LSN{3: 1},
+	})
+	got, ok := sharedcheck.ReorderSharedCommits(&tr, env, []logentry.LSN{1, 2, 3})
 	if !ok || !slices.Equal(got, []logentry.LSN{1, 3, 2}) {
 		t.Fatalf("ReorderSharedCommits = %v, %t; want [1 3 2], true", got, ok)
 	}
-	s.ShardCausalFloor[3] = 2
-	if _, ok := sharedcheck.ReorderSharedCommits(s, []logentry.LSN{1, 2, 3}); ok {
+	tr.AdvanceShardMaxShared(ds, 2)
+	tr.RecordShardCausalFloor(3, ds)
+	if _, ok := sharedcheck.ReorderSharedCommits(&tr, env, []logentry.LSN{1, 2, 3}); ok {
 		t.Fatal("expected cycle when causal floor conflicts with linearization upper bound")
 	}
 }

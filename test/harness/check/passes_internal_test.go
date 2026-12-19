@@ -6,6 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
 
@@ -29,12 +30,12 @@ func TestCommitterStartTakesTheSendThatTheFirstPassGaveTheCommit(t *testing.T) {
 		map[logentry.LSN]time.Time{3: base, 7: base, 9: base},
 		nil,
 	)
-	c.marker[0], c.marker[1], c.marker[2] = 1, 1, 1
+	c.idem.Marker[0], c.idem.Marker[1], c.idem.Marker[2] = 1, 1, 1
 	if err := c.groupKeys(); err != nil {
 		t.Fatal(err)
 	}
-	for k := range c.groups {
-		c.groups[k].RecordCommits = 3
+	for k := range c.idem.Groups {
+		c.idem.Groups[k].RecordCommits = 3
 	}
 	if got := c.committerStart(7, 0); got != 0 {
 		t.Fatalf("committerStart before the attribution = %d, want the earliest send 0", got)
@@ -62,7 +63,7 @@ func TestTheFirstPassAttributesEachCommitBeforeTheState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fresh := &TxChecker{ops: ops, model: newTxModel(), byMarker: map[int64]int{}, marker: make([]int64, len(ops)), committed: map[int][]logentry.LSN{},
+	fresh := &TxChecker{ops: ops, model: newTxModel(), idem: checkcore.IdempotencyIndex{ByMarker: map[int64]int{}, Marker: make([]int64, len(ops))}, committed: map[int][]logentry.LSN{},
 		leaderTime: map[logentry.LSN]time.Time{}, multiAssigned: map[logentry.LSN]bool{}, sendsOf: map[logentry.LSN][]int{}, shardOf: shardOf, multiShard: true}
 	if err := fresh.readRequests(); err != nil {
 		t.Fatal(err)

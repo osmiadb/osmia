@@ -58,7 +58,7 @@ func dropHistory(t *testing.T, count uint64) *TxChecker {
 		consumes: []history.ConsumeRecord{{At: 3, Kind: history.ConsumeControl, Control: &history.ControlRecord{
 			Action: ActionDropOutbox, Kind: workload.KindOutbox, SQL: "DROP OUTBOX FROM GLOBAL ON ev_t", Invoked: 2, Outcome: history.OK, Count: count, Changed: count > 0,
 		}}},
-		streams: newStreamChecker(), outbox: h.c, scenes: Scenes{},
+		streams: newStreamChecker(), outbox: h.c,
 	}
 	c.streams.names[77] = "ev_t"
 	return c
@@ -79,13 +79,13 @@ func TestTheChecksOfTheOutboxCountTheEventsOfADropOutbox(t *testing.T) {
 		t.Errorf("the drop holds the times from %d to %d, want from %d to %d", drops[0].start, drops[0].end, lsn, c.leaderTime[1001].UnixMicro())
 	}
 	c.checkDropCounts()
-	if len(c.violations) != 0 {
-		t.Fatalf("the checks reported %v for the count of the events that the drop discarded, want none", c.violations)
+	if len(c.Violations()) != 0 {
+		t.Fatalf("the checks reported %v for the count of the events that the drop discarded, want none", c.Violations())
 	}
 	c = dropHistory(t, 1)
 	c.checkDropCounts()
-	if len(c.violations) != 1 || c.violations[0].Invariant != "EV-11" || !strings.Contains(c.violations[0].Message, "discarded 1 events") {
-		t.Errorf("the checks reported %v for a count of 1 of a drop of 2 events, want one violation of EV-11", c.violations)
+	if len(c.Violations()) != 1 || c.Violations()[0].Invariant != "EV-11" || !strings.Contains(c.Violations()[0].Message, "discarded 1 events") {
+		t.Errorf("the checks reported %v for a count of 1 of a drop of 2 events, want one violation of EV-11", c.Violations())
 	}
 }
 
@@ -142,10 +142,10 @@ func TestARefusedPurgeNamesTheCategoryOfItsEvents(t *testing.T) {
 		}}
 		c.checkRefusal(rec)
 		switch {
-		case got == "outbox" && (len(c.violations) != 0 || c.consumers.scenes[workload.RefusalPurgeOutbox] != 1):
-			t.Errorf("a refusal with its category gave the violations %v and the scenes %v, want none and the scene", c.violations, c.consumers.scenes)
-		case got != "outbox" && (len(c.violations) != 1 || c.violations[0].Invariant != "TN-2"):
-			t.Errorf("a refusal with the category %q gave the violations %v, want one of TN-2", got, c.violations)
+		case got == "outbox" && (len(c.Violations()) != 0 || c.consumers.scenes[workload.RefusalPurgeOutbox] != 1):
+			t.Errorf("a refusal with its category gave the violations %v and the scenes %v, want none and the scene", c.Violations(), c.consumers.scenes)
+		case got != "outbox" && (len(c.Violations()) != 1 || c.Violations()[0].Invariant != "TN-2"):
+			t.Errorf("a refusal with the category %q gave the violations %v, want one of TN-2", got, c.Violations())
 		}
 	}
 }

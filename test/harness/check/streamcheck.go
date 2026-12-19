@@ -1874,7 +1874,7 @@ func (c *TxChecker) checkReadOrder(i, j int, name string, read []readEvent) {
 // load.
 func (c *TxChecker) quietWindows() func(i int) (lo, hi logentry.LSN, ok bool) {
 	writes := func(j int) bool {
-		return c.ops[j].Request.Method() != history.MethodQuery && (c.marker[j] != 0 || !onlyStreamReads(c.statements[j]))
+		return c.ops[j].Request.Method() != history.MethodQuery && (c.idem.Marker[j] != 0 || !onlyStreamReads(c.statements[j]))
 	}
 	return func(i int) (lo, hi logentry.LSN, ok bool) {
 		op := c.ops[i]

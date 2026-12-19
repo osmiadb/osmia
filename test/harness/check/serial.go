@@ -459,7 +459,7 @@ func (c *TxChecker) SerialSteps() ([]SerialStep, error) {
 	done := c.done()
 	for i, op := range c.ops {
 		ex, isExec := op.Request.ExecuteTx()
-		if op.Request.Method() == history.MethodQuery || (isExec && ex.DryRun) || c.marker[i] != 0 || op.Outcome != history.OK || onlyStreamReads(c.statements[i]) {
+		if op.Request.Method() == history.MethodQuery || (isExec && ex.DryRun) || c.idem.Marker[i] != 0 || op.Outcome != history.OK || onlyStreamReads(c.statements[i]) {
 			continue
 		}
 		obs, err := c.observations(i)
@@ -469,7 +469,7 @@ func (c *TxChecker) SerialSteps() ([]SerialStep, error) {
 		if len(obs) != len(op.Request.Steps()) {
 			return nil, fmt.Errorf("operation %d is a transaction without a marker that does not only read", op.ID)
 		}
-		if len(c.sharedLinearize) > 0 {
+		if c.shared.HasLinearized() {
 			for _, p := range c.reorderedReadSlots(i, obs, commits, done) {
 				var stateLSN logentry.LSN
 				if p > 0 {

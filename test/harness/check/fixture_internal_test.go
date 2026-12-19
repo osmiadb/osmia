@@ -14,6 +14,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/sharedcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
@@ -92,12 +94,12 @@ func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(c.violations) > 0 {
-			t.Fatalf("valid cross-unrelated-Meta-DDL SHARED race falsely rejected: %v", c.violations)
+		if len(c.Violations()) > 0 {
+			t.Fatalf("valid cross-unrelated-Meta-DDL SHARED race falsely rejected: %v", c.Violations())
 		}
 		g0LSN := c.committed[1][0]
 		d1LSN := c.committed[4][0]
-		if got := c.sharedLinearize[d1LSN]; got != g0LSN {
+		if got, _ := c.shared.SharedLinearizeAt(d1LSN); got != g0LSN {
 			t.Fatalf("sharedLinearize[D1=%d] = %d, want G0=%d", d1LSN, got, g0LSN)
 		}
 	})
@@ -153,8 +155,8 @@ func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(c.violations) > 0 {
-			t.Fatalf("valid M2 -> D1 -> G1 schedule falsely rejected: %v", c.violations)
+		if len(c.Violations()) > 0 {
+			t.Fatalf("valid M2 -> D1 -> G1 schedule falsely rejected: %v", c.Violations())
 		}
 		// Real-time chain G1 [10..12] -> M2 [13..14] -> D1 [15..35] must still fail TX-3.
 		badOps := setSched(10, 12, 13, 14, 15, 35)
@@ -162,8 +164,8 @@ func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !slices.ContainsFunc(cBad.violations, func(v history.Violation) bool { return v.Invariant == "TX-3" }) {
-			t.Fatalf("expected TX-3 for real-time chain G1 -> M2 -> D1, got %v", cBad.violations)
+		if !slices.ContainsFunc(cBad.Violations(), func(v history.Violation) bool { return v.Invariant == "TX-3" }) {
+			t.Fatalf("expected TX-3 for real-time chain G1 -> M2 -> D1, got %v", cBad.Violations())
 		}
 	})
 
@@ -174,8 +176,8 @@ func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !slices.ContainsFunc(c.violations, func(v history.Violation) bool { return v.Invariant == "TX-3" }) {
-			t.Fatalf("expected TX-3 for real-time chain G1 -> M2 -> D1, got %v", c.violations)
+		if !slices.ContainsFunc(c.Violations(), func(v history.Violation) bool { return v.Invariant == "TX-3" }) {
+			t.Fatalf("expected TX-3 for real-time chain G1 -> M2 -> D1, got %v", c.Violations())
 		}
 	})
 
@@ -186,8 +188,8 @@ func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !slices.ContainsFunc(c.violations, func(v history.Violation) bool { return v.Invariant == "TX-3" }) {
-			t.Fatalf("expected TX-3 when Shard 0 update finished before tx started, got %v", c.violations)
+		if !slices.ContainsFunc(c.Violations(), func(v history.Violation) bool { return v.Invariant == "TX-3" }) {
+			t.Fatalf("expected TX-3 when Shard 0 update finished before tx started, got %v", c.Violations())
 		}
 	})
 
@@ -212,8 +214,8 @@ func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !slices.ContainsFunc(c.violations, func(v history.Violation) bool { return v.Invariant == "TX-3" }) {
-			t.Fatalf("expected TX-3 when Meta DDL touches sh_cfg, got %v", c.violations)
+		if !slices.ContainsFunc(c.Violations(), func(v history.Violation) bool { return v.Invariant == "TX-3" }) {
+			t.Fatalf("expected TX-3 when Meta DDL touches sh_cfg, got %v", c.Violations())
 		}
 	})
 
@@ -244,35 +246,36 @@ func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
 			lsns:       []logentry.LSN{lsnM1, lsnG0, lsnG1, lsnM2, lsnD0, lsnD1},
 			commitOp:   map[logentry.LSN]int{lsnM1: 0, lsnG0: 1, lsnG1: 2, lsnM2: 3, lsnD0: 4, lsnD1: 5},
 			committed:  map[int][]logentry.LSN{0: {lsnM1}, 1: {lsnG0}, 2: {lsnG1}, 3: {lsnM2}, 4: {lsnD0}, 5: {lsnD1}},
-			group:      []int{-1, -1, -1, -1, -1, -1},
-			marker:     []int64{1, 2, 3, 4, 5, 6},
+			idem:       checkcore.IdempotencyIndex{Group: []int{-1, -1, -1, -1, -1, -1}, Marker: []int64{1, 2, 3, 4, 5, 6}},
 			model:      newTxModel(),
 			multiShard: true,
-			metaLSNs:   []logentry.LSN{lsnM1, lsnM2},
 			shardOf: map[logentry.LSN]ids.ShardID{
 				lsnM1: ids.ShardID(string(shardmap.MetaID)), lsnG0: ids.ShardID(string(shardmap.GlobalID)), lsnG1: ids.ShardID(string(shardmap.GlobalID)),
 				lsnM2: ids.ShardID(string(shardmap.MetaID)), lsnD0: s1, lsnD1: s1,
 			},
-			metaChanged: map[logentry.LSN]*objectScope{
-				lsnM1: {Tables: map[string]bool{"sh_cfg": true, "tn_sh_out": true, "alta": true}},
-				lsnM2: {Tables: map[string]bool{"alta": true}},
-			},
-			commitScope: map[logentry.LSN]*objectScope{
-				lsnG0: {Tables: map[string]bool{"sh_cfg": true}},
-				lsnG1: {Tables: map[string]bool{"sh_cfg": true, "alta": true}},
-				lsnD0: {Tables: map[string]bool{"tn_sh_out": true}},
-				lsnD1: {Tables: map[string]bool{"sh_cfg": true, "tn_sh_out": true}},
-			},
-			sharedLinearize: map[logentry.LSN]logentry.LSN{lsnD1: lsnG0},
-			sharedSeen:      map[logentry.LSN]logentry.LSN{lsnD1: lsnG0},
-			skipSerial:      map[logentry.LSN]bool{},
-			sendsOf:         map[logentry.LSN][]int{},
+			shared: sharedcheck.NewTrackerFrom(sharedcheck.Seed{
+				MetaLSNs: []logentry.LSN{lsnM1, lsnM2},
+				MetaChanged: map[logentry.LSN]*objectScope{
+					lsnM1: {Tables: map[string]bool{"sh_cfg": true, "tn_sh_out": true, "alta": true}},
+					lsnM2: {Tables: map[string]bool{"alta": true}},
+				},
+				CommitScope: map[logentry.LSN]*objectScope{
+					lsnG0: {Tables: map[string]bool{"sh_cfg": true}},
+					lsnG1: {Tables: map[string]bool{"sh_cfg": true, "alta": true}},
+					lsnD0: {Tables: map[string]bool{"tn_sh_out": true}},
+					lsnD1: {Tables: map[string]bool{"sh_cfg": true, "tn_sh_out": true}},
+				},
+				SharedLinearize: map[logentry.LSN]logentry.LSN{lsnD1: lsnG0},
+				SharedSeen:      map[logentry.LSN]logentry.LSN{lsnD1: lsnG0},
+			}),
+			skipSerial: map[logentry.LSN]bool{},
+			sendsOf:    map[logentry.LSN][]int{},
 		}
 		if _, ok := c.reorderSharedCommits(c.lsns); ok {
 			t.Fatalf("reorderSharedCommits accepted cycle G1 -> M2 -> D0 -> D1 -> G1")
 		}
 		// Removing alta from G1's scope breaks the G1 -> M2 edge so M2 -> D0 -> D1 -> G1 is valid.
-		c.commitScope[lsnG1] = &objectScope{Tables: map[string]bool{"sh_cfg": true}}
+		c.shared.RecordCommitScope(lsnG1, &objectScope{Tables: map[string]bool{"sh_cfg": true}})
 		order, ok := c.reorderSharedCommits(c.lsns)
 		if !ok {
 			t.Fatalf("reorderSharedCommits rejected valid acyclic order after removing alta from G1")
@@ -383,12 +386,12 @@ func TestSharedReadAcrossRenameLinearizesAtAnEarlierShard0State(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(c.violations) > 0 {
-				t.Fatalf("D1 across the rename, which read the state of G0, is reported: %v", c.violations)
+			if len(c.Violations()) > 0 {
+				t.Fatalf("D1 across the rename, which read the state of G0, is reported: %v", c.Violations())
 			}
 			n := len(ops)
 			g0, d1 := c.committed[n-4][0], c.committed[n-3][0]
-			if got := c.sharedSeen[d1]; got != g0 {
+			if got := c.shared.SharedSeenAt(d1); got != g0 {
 				t.Fatalf("D1 at LSN %d read sh_cfg at LSN %d, want G0 at LSN %d", d1, got, g0)
 			}
 			order, ok := c.reorderSharedCommits(c.lsns)
@@ -423,8 +426,8 @@ func TestSharedReadAcrossRenameLinearizesAtAnEarlierShard0State(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if !slices.ContainsFunc(c.violations, func(v history.Violation) bool { return v.Invariant == "TX-3" }) {
-						t.Fatalf("got %v, want TX-3", c.violations)
+					if !slices.ContainsFunc(c.Violations(), func(v history.Violation) bool { return v.Invariant == "TX-3" }) {
+						t.Fatalf("got %v, want TX-3", c.Violations())
 					}
 				})
 			}
@@ -450,8 +453,8 @@ func TestSharedReadsOfOneShardAcrossRenameLinearizeBeforeIt(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(c.violations) > 0 {
-				t.Fatalf("D0 and D1 across the rename, which read the state of G0, are reported: %v", c.violations)
+			if len(c.Violations()) > 0 {
+				t.Fatalf("D0 and D1 across the rename, which read the state of G0, are reported: %v", c.Violations())
 			}
 			g0, d0, d1, m2 := c.committed[1][0], c.committed[2][0], c.committed[3][0], c.committed[5][0]
 			if c.shardOf[d0] != c.shardOf[d1] {
@@ -462,7 +465,7 @@ func TestSharedReadsOfOneShardAcrossRenameLinearizeBeforeIt(t *testing.T) {
 				t.Fatal("the commits have no serial order")
 			}
 			for _, d := range []logentry.LSN{d0, d1} {
-				if got := c.sharedSeen[d]; got != g0 {
+				if got := c.shared.SharedSeenAt(d); got != g0 {
 					t.Fatalf("the commit at LSN %d read sh_cfg at LSN %d, want G0 at LSN %d", d, got, g0)
 				}
 				if steps, bound := c.boundSteps[d]; bound || slices.Index(order, d) > slices.Index(order, m2) {
@@ -486,8 +489,8 @@ func TestSharedReadsOfOneShardAcrossRenameLinearizeBeforeIt(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if !slices.ContainsFunc(c.violations, func(v history.Violation) bool { return v.Invariant == "TX-3" }) {
-						t.Fatalf("got %v, want TX-3", c.violations)
+					if !slices.ContainsFunc(c.Violations(), func(v history.Violation) bool { return v.Invariant == "TX-3" }) {
+						t.Fatalf("got %v, want TX-3", c.Violations())
 					}
 				})
 			}
@@ -515,17 +518,18 @@ func TestSharedLinearizeNominalTypeScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cClean.violations) > 0 {
-		t.Fatalf("clean nominal type script violations: %v", cClean.violations)
+	if len(cClean.Violations()) > 0 {
+		t.Fatalf("clean nominal type script violations: %v", cClean.Violations())
 	}
 	g0LSN := cClean.committed[1][0]
 	createTypeLSN := cClean.committed[3][0]
 	dropTypeLSN := cClean.committed[4][0]
-	if !cClean.metaChanged[createTypeLSN].Types["nom_v"] {
-		t.Fatalf("CREATE TYPE metaChanged[%d].Types = %v, want nom_v", createTypeLSN, cClean.metaChanged[createTypeLSN].Types)
+	metaChanged := cClean.shared.CopyMetaChanged()
+	if !metaChanged[createTypeLSN].Types["nom_v"] {
+		t.Fatalf("CREATE TYPE metaChanged[%d].Types = %v, want nom_v", createTypeLSN, metaChanged[createTypeLSN].Types)
 	}
-	if !cClean.metaChanged[dropTypeLSN].Types["nom_v"] {
-		t.Fatalf("DROP TYPE metaChanged[%d].Types = %v, want nom_v", dropTypeLSN, cClean.metaChanged[dropTypeLSN].Types)
+	if !metaChanged[dropTypeLSN].Types["nom_v"] {
+		t.Fatalf("DROP TYPE metaChanged[%d].Types = %v, want nom_v", dropTypeLSN, metaChanged[dropTypeLSN].Types)
 	}
 
 	// Verify CAST and nested unnest column annotations record nom_v in
@@ -545,21 +549,22 @@ func TestSharedLinearizeNominalTypeScope(t *testing.T) {
 	} {
 		t.Run("commit_scope_"+tc.name, func(t *testing.T) {
 			probe := &TxChecker{
-				ops:          []history.Op{{ID: 1, Request: &history.Request{Tenant: opt.Some("tenant-1"), Body: history.TransactionRequest{}}}},
-				statements:   [][]syntax.Statement{{tc.stmt}},
-				model:        cClean.model,
-				multiShard:   true,
-				metaLSNs:     []logentry.LSN{cClean.committed[0][0], createTypeLSN},
-				shard0LSNs:   cClean.shard0LSNs,
-				maxSharedLSN: map[ids.ShardID]logentry.LSN{s1: g0LSN},
-				metaChanged:  cClean.metaChanged,
-				commitScope:  map[logentry.LSN]*objectScope{},
+				ops:        []history.Op{{ID: 1, Request: &history.Request{Tenant: opt.Some("tenant-1"), Body: history.TransactionRequest{}}}},
+				statements: [][]syntax.Statement{{tc.stmt}},
+				model:      cClean.model,
+				multiShard: true,
+				shared: sharedcheck.NewTrackerFrom(sharedcheck.Seed{
+					MetaLSNs:     []logentry.LSN{cClean.committed[0][0], createTypeLSN},
+					Shard0LSNs:   cClean.shared.Shard0LSNs(),
+					MaxSharedLSN: map[ids.ShardID]logentry.LSN{s1: g0LSN},
+					MetaChanged:  metaChanged,
+				}),
 			}
 			sc := probe.extractOpScope(0)
 			if sc.All || !sc.Types["nom_v"] {
 				t.Fatalf("extractOpScope(%s) = %+v, want Types[nom_v]=true and All=false", tc.name, sc)
 			}
-			probe.commitScope[d1LSN] = sc
+			probe.shared.RecordCommitScope(d1LSN, sc)
 			cands := probe.sharedCommitCandidates(s1, d1LSN)
 			for _, cand := range cands {
 				if cand < createTypeLSN {
@@ -567,7 +572,7 @@ func TestSharedLinearizeNominalTypeScope(t *testing.T) {
 				}
 			}
 			// Without nom_v in the commit scope, G0 (< createTypeLSN) is allowed.
-			probe.commitScope[d1LSN] = &objectScope{Tables: map[string]bool{"sh_cfg": true}}
+			probe.shared.RecordCommitScope(d1LSN, &objectScope{Tables: map[string]bool{"sh_cfg": true}})
 			if !slices.Contains(probe.sharedCommitCandidates(s1, d1LSN), g0LSN) {
 				t.Fatalf("expected G0=%d in candidates when commit does not reference nom_v", g0LSN)
 			}
@@ -602,17 +607,19 @@ func TestSharedLinearizeNominalTypeScope(t *testing.T) {
 				lsns:       []logentry.LSN{lsnM1, lsnCreate, lsnDrop},
 				commitOp:   map[logentry.LSN]int{lsnM1: 0, lsnCreate: 1, lsnDrop: 2},
 				committed:  map[int][]logentry.LSN{0: {lsnM1}, 1: {lsnCreate}, 2: {lsnDrop}},
-				group:      []int{-1, -1, -1, -1},
+				idem:       checkcore.IdempotencyIndex{Group: []int{-1, -1, -1, -1}},
 				statements: [][]syntax.Statement{nil, nil, nil, {tc.stmt}},
 				model:      m,
 				multiShard: true,
-				metaLSNs:   []logentry.LSN{lsnM1, lsnCreate, lsnDrop},
 				shardOf:    map[logentry.LSN]ids.ShardID{lsnM1: ids.ShardID(string(shardmap.MetaID)), lsnCreate: ids.ShardID(string(shardmap.MetaID)), lsnDrop: ids.ShardID(string(shardmap.MetaID))},
-				metaChanged: map[logentry.LSN]*objectScope{
-					lsnM1:     {Tables: map[string]bool{"sh_cfg": true}},
-					lsnCreate: {Types: map[string]bool{"nom_v": true}},
-					lsnDrop:   {Types: map[string]bool{"nom_v": true}},
-				},
+				shared: sharedcheck.NewTrackerFrom(sharedcheck.Seed{
+					MetaLSNs: []logentry.LSN{lsnM1, lsnCreate, lsnDrop},
+					MetaChanged: map[logentry.LSN]*objectScope{
+						lsnM1:     {Tables: map[string]bool{"sh_cfg": true}},
+						lsnCreate: {Types: map[string]bool{"nom_v": true}},
+						lsnDrop:   {Types: map[string]bool{"nom_v": true}},
+					},
+				}),
 			}
 			slots := rc.reorderedReadSlots(3, []observation{{Spec: readSpec{Tables: []string{"sh_cfg"}}}}, rc.lsns, []int{0, 1, 2})
 			// Must require slot >= 2 (after lsnCreate, which ended at 6 <= 10) and
@@ -667,8 +674,8 @@ func TestMatchCrossTenantInFindsWideWindowPivotMatch(t *testing.T) {
 		Outcome: history.OK,
 		Request: &history.Request{Body: history.QueryRequest{Step: history.Step{SQL: "SELECT * FROM tn0 ORDER BY k"}}},
 	})
-	c.marker = make([]int64, len(c.ops))
-	c.byMarker = map[int64]int{}
+	c.idem.Marker = make([]int64, len(c.ops))
+	c.idem.ByMarker = map[int64]int{}
 	if err := c.readRequests(); err != nil {
 		t.Fatal(err)
 	}

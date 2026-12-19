@@ -1419,8 +1419,6 @@ func checkAllowedModule(from, to string) bool {
 	switch {
 	case from == checkRootPkg:
 		return to == checkCorePkg || slices.Contains(checkOracles, to)
-	case from == checkCorePkg:
-		return false
 	case slices.Contains(checkOracles, from):
 		return to == checkCorePkg
 	default:

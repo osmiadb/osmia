@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -54,8 +55,8 @@ type consumerHistory struct {
 func newConsumerHistory(t *testing.T, ops ...history.Op) *consumerHistory {
 	c := &TxChecker{
 		ops: ops, model: newTxModel(), committed: map[int][]logentry.LSN{}, commitOp: map[logentry.LSN]int{}, shardOf: map[logentry.LSN]ids.ShardID{},
-		leaderTime: map[logentry.LSN]time.Time{}, streams: newStreamChecker(), consumers: newConsumerChecker(), scenes: Scenes{},
-		byMarker: map[int64]int{}, marker: make([]int64, len(ops)), multiAssigned: map[logentry.LSN]bool{}, sendsOf: map[logentry.LSN][]int{},
+		leaderTime: map[logentry.LSN]time.Time{}, streams: newStreamChecker(), consumers: newConsumerChecker(),
+		idem: checkcore.IdempotencyIndex{ByMarker: map[int64]int{}, Marker: make([]int64, len(ops))}, multiAssigned: map[logentry.LSN]bool{}, sendsOf: map[logentry.LSN][]int{},
 	}
 	if err := c.readRequests(); err != nil {
 		t.Fatal(err)
@@ -70,7 +71,7 @@ func newConsumerHistory(t *testing.T, ops ...history.Op) *consumerHistory {
 func (h *consumerHistory) addOp(op history.Op) {
 	h.t.Helper()
 	h.c.ops = append(h.c.ops, op)
-	h.c.byMarker, h.c.marker, h.c.groups = map[int64]int{}, make([]int64, len(h.c.ops)), nil
+	h.c.idem.ByMarker, h.c.idem.Marker, h.c.idem.Groups = map[int64]int{}, make([]int64, len(h.c.ops)), nil
 	if err := h.c.readRequests(); err != nil {
 		h.t.Fatal(err)
 	}
@@ -240,7 +241,7 @@ func (h *consumerHistory) receiptOf(tn string, n byte, token uint64) string {
 // with those that need every commit.
 func (h *consumerHistory) violations() []history.Violation {
 	h.c.checkConsumerEnds()
-	return h.c.violations
+	return h.c.Violations()
 }
 
 // expectOnly fails the test unless each violation is of the invariant, and
@@ -296,7 +297,7 @@ func TestTheChecksOfTheConsumersFindNoViolationInAHistoryThatKeepsTheirRules(t *
 		t.Fatalf("the checks of the Consumers found violations in a history that keeps their rules: %v", vs)
 	}
 	h.c.countConsumerScenes()
-	if n := h.c.scenes[SceneRedeliveredAfterExpiry]; n != 1 {
+	if n := h.c.Scenes()[SceneRedeliveredAfterExpiry]; n != 1 {
 		t.Errorf("the history has %d scenes of %s, want 1", n, SceneRedeliveredAfterExpiry)
 	}
 }
@@ -511,7 +512,7 @@ func TestTheScenesOfTheConsumersCountTheRecordOfTheConsumers(t *testing.T) {
 	)
 	h.c.countConsumerScenes()
 	for name, want := range map[string]uint64{SceneConsumeCut: 1, SceneStaleSettleRejected: 1} {
-		if n := h.c.scenes[name]; n != want {
+		if n := h.c.Scenes()[name]; n != want {
 			t.Errorf("the record has %d scenes of %s, want %d", n, name, want)
 		}
 	}
@@ -846,7 +847,7 @@ func TestTheChecksOfTheConsumersReportAnEventThatAReadOfTheDLQReturnsTwice(t *te
 	h.entry(-1, h.dlq("a", 1, 100, consumerkey.DeadLetterTerm))
 	h.c.streams.lastLSN = h.lsn
 	h.c.checkConsumerReads()
-	expectOnly(t, h.c.violations, "TX-2", "of the Consumer c_test in 2 rows")
+	expectOnly(t, h.c.Violations(), "TX-2", "of the Consumer c_test in 2 rows")
 }
 
 // A kill counts for a delivery that was in process at the last commit of a
@@ -1112,7 +1113,7 @@ func TestTheChecksOfTheConsumersTakeAnEventThatASeekGivesAfterADeleteFromTheDLQ(
 			expectOnly(t, vs, "EV-3", "again with no REDRIVE, and with no SEEK of its tenant after it left the DLQ")
 		}
 		h.c.countConsumerScenes()
-		if n := h.c.scenes[SceneDLQLimitDeleted]; n != 0 {
+		if n := h.c.Scenes()[SceneDLQLimitDeleted]; n != 0 {
 			t.Errorf("the delete from the DLQ counts %d scenes of %s, want 0", n, SceneDLQLimitDeleted)
 		}
 	}
@@ -1223,7 +1224,7 @@ func TestTheScenesOfTheConsumersCountASettlementThatASeekRejected(t *testing.T) 
 		t.Fatalf("the checks of the Consumers report %v for a SEEK that ends a delivery", vs)
 	}
 	h.c.countConsumerScenes()
-	if n := h.c.scenes[SceneSeekStaleSettleRejected]; n != 1 {
+	if n := h.c.Scenes()[SceneSeekStaleSettleRejected]; n != 1 {
 		t.Errorf("the record has %d scenes of %s, want 1", n, SceneSeekStaleSettleRejected)
 	}
 }
@@ -1486,7 +1487,7 @@ func TestTheScenesOfTheConsumersCountASeekWhoseBackfillEnds(t *testing.T) {
 			t.Fatalf("%s: the checks of the Consumers report %v", tc.name, vs)
 		}
 		h.c.countConsumerScenes()
-		if n := h.c.scenes[SceneSeekBackfilled]; n != tc.want {
+		if n := h.c.Scenes()[SceneSeekBackfilled]; n != tc.want {
 			t.Errorf("%s: the history has %d scenes of %s, want %d", tc.name, n, SceneSeekBackfilled, tc.want)
 		}
 	}
@@ -1513,7 +1514,7 @@ func TestTheChecksOfTheConsumersKeepASeekOfNoTenantAcrossAnEntryOfAnotherShard(t
 		t.Fatalf("the checks of the Consumers report %v", vs)
 	}
 	h.c.countConsumerScenes()
-	if n := h.c.scenes[SceneSeekBackfilled]; n != 1 {
+	if n := h.c.Scenes()[SceneSeekBackfilled]; n != 1 {
 		t.Errorf("the history has %d scenes of %s, want 1", n, SceneSeekBackfilled)
 	}
 }
@@ -2314,7 +2315,7 @@ func (h *pauseHistory) read(life int, state string, pausedAt history.Value) {
 func (h *pauseHistory) pauseViolations() []history.Violation {
 	maps.Copy(h.c.commitOp, h.commits)
 	h.c.checkPauses()
-	return h.c.violations
+	return h.c.Violations()
 }
 
 // keepPauseRules writes a history that keeps the rules of the pauses: two

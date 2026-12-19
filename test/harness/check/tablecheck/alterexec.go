@@ -125,7 +125,7 @@ func RenamedSteps(h *checkcore.HistoryIndex, model checkcore.ModelView, events c
 	if err != nil {
 		return nil, nil, false, err
 	}
-	now, err := events.EventsCatalog(model.Catalog(), checkcore.LatestLSN)
+	now, err := events.EventsCatalog(model.CatalogClone(), checkcore.LatestLSN)
 	if err != nil {
 		return nil, nil, false, err
 	}

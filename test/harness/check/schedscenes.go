@@ -104,7 +104,7 @@ func (c *TxChecker) countScheduledScenes() error {
 		}
 	}
 	s[SceneNamedEmitsOverlap] = c.namedEmitsOverlap()
-	c.scenes.Add(s)
+	c.findings.AddScenes(s)
 	return nil
 }
 

@@ -163,7 +163,7 @@ func TestAConstantFalseTenantReadsNoRowsWhateverItsSize(t *testing.T) {
 		e.execTenant("on", step("INSERT INTO tenants (tn, plan_id) VALUES ('on', 2)"))
 		insertEvents(e, "off", 0, n)
 		insertEvents(e, "on", 100_000, 3)
-		off, err := e.query.ResolveTenant(t.Context(), "tk_string", "off", "the tenant of the test")
+		off, err := e.query.ResolveTenant(t.Context(), "tk_string", "off", dberr.Sprintf("the tenant of the test"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -207,7 +207,7 @@ func TestAFoldedArithmeticConditionReadsTheRangeOfTheKey(t *testing.T) {
 	e.execTenant("x", step("INSERT INTO tenants (tn, plan_id) VALUES ('x', 1)"))
 	insertEvents(e, "x", 0, 1000)
 	e.execTenant("x", step("INSERT INTO events_pk (id, at) SELECT id, at FROM events"), step("INSERT INTO events_uq (id, at) SELECT id, at FROM events"))
-	x, err := e.query.ResolveTenant(t.Context(), "tk_string", "x", "the tenant of the test")
+	x, err := e.query.ResolveTenant(t.Context(), "tk_string", "x", dberr.Sprintf("the tenant of the test"))
 	if err != nil {
 		t.Fatal(err)
 	}

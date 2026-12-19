@@ -6,7 +6,6 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -121,7 +120,7 @@ func fromJSONRule(to types.Type) Func {
 func ToJSON(v types.Value, t types.Type) (jsonvalue.Doc, error) {
 	doc, perr := jsonvalue.Parse(string(AppendJSON(nil, v, t)))
 	if perr != nil {
-		return jsonvalue.Doc{}, perr.DBError("the value of JSON of the value")
+		return jsonvalue.Doc{}, perr.DBError(dberr.Sprintf("the value of JSON of the value"))
 	}
 	return doc, nil
 }
@@ -223,14 +222,14 @@ func FromJSON(doc string, t types.Type) (types.Value, error) {
 }
 
 // jsonKinds names the kinds of the values of JSON in the messages.
-var jsonKinds = map[jsontext.Kind]string{
-	jsontext.KindNull:        "null",
-	jsontext.KindFalse:       "a boolean",
-	jsontext.KindTrue:        "a boolean",
-	jsontext.KindString:      "a string",
-	jsontext.KindNumber:      "a number",
-	jsontext.KindBeginObject: "an object",
-	jsontext.KindBeginArray:  "an array",
+var jsonKinds = map[jsontext.Kind]dberr.Msg{
+	jsontext.KindNull:        dberr.Sprintf("null"),
+	jsontext.KindFalse:       dberr.Sprintf("a boolean"),
+	jsontext.KindTrue:        dberr.Sprintf("a boolean"),
+	jsontext.KindString:      dberr.Sprintf("a string"),
+	jsontext.KindNumber:      dberr.Sprintf("a number"),
+	jsontext.KindBeginObject: dberr.Sprintf("an object"),
+	jsontext.KindBeginArray:  dberr.Sprintf("an array"),
 }
 
 // fromJSON reads the next value of dec, the decoder of a text form, as a
@@ -317,8 +316,7 @@ func mustRead(err error) {
 // notTaken returns the INVALID_VALUE error of a value of JSON of the kind k,
 // which the type t does not take.
 func notTaken(k jsontext.Kind, t types.Type) error {
-	//msgcheck:allow the message holds the name of a kind of JSON, a constant, and the name of a type
-	return dberr.New(reasons.InvalidValue, fmt.Sprintf("the value of JSON is %s, which the type %s does not take", jsonKinds[k], t))
+	return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the value of JSON is %s, which the type %s does not take", jsonKinds[k], dberr.IdentOf(t)))
 }
 
 // jsonNumber returns the number text, in the form of JSON, as a value of the
@@ -380,7 +378,7 @@ func jsonArray(dec *jsontext.Decoder, t types.Type) (types.Value, error) {
 	for i := 1; dec.PeekKind() != jsontext.KindEndArray; i++ {
 		e, err := fromJSON(dec, t.Elem())
 		if err != nil {
-			return types.Value{}, within(err, "the element "+strconv.Itoa(i)+" of the array")
+			return types.Value{}, within(err, dberr.Sprintf("the element %d of the array", i))
 		}
 		elems = append(elems, e)
 	}
@@ -402,11 +400,11 @@ func jsonMap(dec *jsontext.Decoder, t types.Type) (types.Value, error) {
 		// The token holds the key only until the next read.
 		k := types.StringValue(tok.String())
 		if err := types.CheckTenantValue(t.Key(), k); err != nil {
-			return types.Value{}, within(err, "the key of the member "+strconv.Itoa(i)+" of the object")
+			return types.Value{}, within(err, dberr.Sprintf("the key of the member %d of the object", i))
 		}
 		v, err := fromJSON(dec, t.Value())
 		if err != nil {
-			return types.Value{}, within(err, "the value of the member "+strconv.Itoa(i)+" of the object")
+			return types.Value{}, within(err, dberr.Sprintf("the value of the member %d of the object", i))
 		}
 		keys = append(keys, k)
 		values = append(values, v)
@@ -429,11 +427,11 @@ func jsonStruct(dec *jsontext.Decoder, t types.Type) (types.Value, error) {
 		mustRead(err)
 		pos := fieldIndex(fields, tok.String())
 		if pos < 0 {
-			//msgcheck:allow the message holds the position of a member and the name of a type, and not the key, which is data
-			return types.Value{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("the member %d of the object has a key that no field of the type %s has", i, t))
+			return types.Value{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the member %d of the object has a key that no field of the type %s has", i, dberr.IdentOf(t)))
 		}
 		if values[pos], err = fromJSON(dec, fields[pos].Type); err != nil {
-			return types.Value{}, within(err, "the field "+fields[pos].Name)
+			fn, _ := t.FieldName(pos)
+			return types.Value{}, within(err, dberr.Sprintf("the field %s", dberr.IdentOf(fn)))
 		}
 		seen[pos] = true
 	}
@@ -441,8 +439,8 @@ func jsonStruct(dec *jsontext.Decoder, t types.Type) (types.Value, error) {
 	mustRead(err)
 	for i, f := range fields {
 		if !seen[i] && !f.Type.Nullable() {
-			//msgcheck:allow the name of a field is the name of an object, which the rule allows
-			return types.Value{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("the object has no key of the field %s, which does not allow NULL", f.Name))
+			fn, _ := t.FieldName(i)
+			return types.Value{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the object has no key of the field %s, which does not allow NULL", dberr.IdentOf(fn)))
 		}
 	}
 	return types.StructValue(values), nil
@@ -461,11 +459,10 @@ func fieldIndex(fields []types.Field, name string) int {
 // within returns err, an error of a part of a value, with place, which
 // names the part, in front of its message. It keeps the reason and the
 // metadata of err.
-func within(err error, place string) error {
+func within(err error, place dberr.Msg) error {
 	e, ok := errors.AsType[*dberr.Error](err)
 	if !ok {
 		return fmt.Errorf("%s: %w", place, err)
 	}
-	//msgcheck:allow place names a part of a value by its position or by the name of a field
-	return e.Within(place)
+	return e.WithinMsg(place)
 }

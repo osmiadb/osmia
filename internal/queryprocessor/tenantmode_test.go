@@ -23,7 +23,7 @@ import (
 func TestResolveTenantFindsTheTenantTypeInTheCatalog(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
 	batch(t, l, step("CREATE SCHEMA billing"), step("CREATE TENANT TYPE billing.account_id AS UUID"), step("CREATE TENANT TYPE shop_id AS INT64"), step("CREATE TYPE plan_id AS STRING"))
-	const of = "the field tenant of QueryRequest"
+	of := dberr.Sprintf("the field tenant of QueryRequest")
 	shop, err := l.ResolveTenant(t.Context(), "shop_id", "42", of)
 	if id, _ := shop.Get(); err != nil || id != "42" || shop.TypeID() == 0 {
 		t.Fatalf("ResolveTenant(shop_id, 42) = %+v, %v", shop, err)
@@ -66,11 +66,11 @@ func TestResolveTenantFindsTheTenantTypeInTheCatalog(t *testing.T) {
 // types ta_t and tb_t of l, which modeTables creates.
 func twoTypeTenants(t *testing.T, l *Processor, id string) (tenant.Key, tenant.Key) {
 	t.Helper()
-	a, err := l.ResolveTenant(t.Context(), "ta_t", id, "the tenant of the test")
+	a, err := l.ResolveTenant(t.Context(), "ta_t", id, dberr.Sprintf("the tenant of the test"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := l.ResolveTenant(t.Context(), "tb_t", id, "the tenant of the test")
+	b, err := l.ResolveTenant(t.Context(), "tb_t", id, dberr.Sprintf("the tenant of the test"))
 	if err != nil {
 		t.Fatal(err)
 	}

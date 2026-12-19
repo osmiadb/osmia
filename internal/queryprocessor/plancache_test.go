@@ -97,7 +97,7 @@ func setUpCacheObjects(t *testing.T, l *Processor) (a, b, seven, bad tenant.Key)
 	if b, err = tkString(l, "b"); err != nil {
 		t.Fatal(err)
 	}
-	if seven, err = l.ResolveTenant(t.Context(), "tk_int64", "7", "the tenant of the test"); err != nil {
+	if seven, err = l.ResolveTenant(t.Context(), "tk_int64", "7", dberr.Sprintf("the tenant of the test")); err != nil {
 		t.Fatal(err)
 	}
 	if bad, err = tenant.Of(seven.TypeID(), types.StringValue("x"), "the tenant of the test"); err != nil {

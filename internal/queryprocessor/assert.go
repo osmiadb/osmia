@@ -39,23 +39,24 @@ func (a Assertion) check(kind statements.Kind, res exec.Result) error {
 	if a.Condition != NoCondition && !kind.HasCount() {
 		return dberr.New(reasons.InvalidRequest, "the statement has assert, and has no count; assert is a condition on the count of a statement")
 	}
-	var holds bool
-	var want string
+	var (
+		holds bool
+		want  dberr.Msg
+	)
 	switch a.Condition {
 	case NoCondition:
 		return nil
 	case CountEq:
-		holds, want = res.Count == a.N, "exactly"
+		holds, want = res.Count == a.N, dberr.Sprintf("exactly")
 	case CountMin:
-		holds, want = res.Count >= a.N, "at least"
+		holds, want = res.Count >= a.N, dberr.Sprintf("at least")
 	case CountMax:
-		holds, want = res.Count <= a.N, "at most"
+		holds, want = res.Count <= a.N, dberr.Sprintf("at most")
 	default:
 		return dberr.Internal(fmt.Errorf("the assertion has the condition %d, which has no meaning", a.Condition))
 	}
 	if holds {
 		return nil
 	}
-	//msgcheck:allow the message holds the count of the statement and the number of the condition, which are counts and not data values
-	return dberr.New(reasons.AssertionFailed, fmt.Sprintf("the statement has the count %d, and assert wants %s %d", res.Count, want, a.N))
+	return dberr.NewMsg(reasons.AssertionFailed, dberr.Sprintf("the statement has the count %d, and assert wants %s %d", res.Count, want, a.N))
 }

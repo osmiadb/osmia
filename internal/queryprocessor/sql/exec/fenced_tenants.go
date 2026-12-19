@@ -1,9 +1,8 @@
 package exec
 
 import (
-	"uuid"
-
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
@@ -94,16 +93,16 @@ func (r *run) fencedSet(typeID uint64, ts tenantSet, acct func() *account.Statem
 // tenantColumn is the tenant column of a target of a read of every tenant:
 // the tenant type, its name, and the kind of the values of the column.
 type tenantColumn struct {
-	typeID   uint64
-	typeName string
-	kind     types.Kind
+	typeID    uint64
+	typeIdent dberr.Ident
+	kind      types.Kind
 }
 
 // tenantColumnOf returns the tenantColumn of the column c, whose type is a
 // tenant type.
 func tenantColumnOf(c catalog.Column) tenantColumn {
 	target := c.Type.NominalTarget()
-	return tenantColumn{typeID: target.ID, typeName: target.FullName(), kind: c.Type.ValueType().Kind()}
+	return tenantColumn{typeID: target.ID, typeIdent: c.Type.NominalIdent(), kind: c.Type.ValueType().Kind()}
 }
 
 // tenantSet is a TenantRange that a run evaluated: the tenants that a read
@@ -274,7 +273,7 @@ func (r *run) admit(col tenantColumn, ts tenantSet, set access.FencedSet) error 
 		for _, id := range ts.ids {
 			raw, _ := id.Get()
 			if f, fenced := set.Fence(raw); fenced && ts.holds(id, col.kind) {
-				return fencedError(col, raw, f)
+				return fencedError(col, id, f)
 			}
 		}
 		return nil
@@ -286,7 +285,7 @@ func (r *run) admit(col tenantColumn, ts tenantSet, set access.FencedSet) error 
 			return err
 		}
 		if ts.holds(id, col.kind) {
-			return fencedError(col, raw, f)
+			return fencedError(col, id, f)
 		}
 	}
 	return nil
@@ -294,14 +293,11 @@ func (r *run) admit(col tenantColumn, ts tenantSet, set access.FencedSet) error 
 
 // fencedError returns the TENANT_FENCED of a CROSS TENANT query that would
 // read the tenant id of the tenant column col, which the fence f fences.
-func fencedError(col tenantColumn, id string, f access.FencedTenant) error {
+func fencedError(col tenantColumn, id tenant.Key, f access.FencedTenant) error {
 	return dberr.New(reasons.TenantFenced, "the CROSS TENANT query reads a fenced tenant; narrow the tenant column in WHERE to leave the tenant out, or send the query with CROSS TENANT EXCLUDING FENCED",
-		//msgcheck:allow the name of a tenant type is the name of an object
-		dberr.Field(reasons.MetadataTenantType, col.typeName),
-		//msgcheck:allow the metadata tenant holds the tenant ID of the fenced tenant
-		dberr.Field(reasons.MetadataTenant, id),
-		//msgcheck:allow the fence ID is the public ID of a fence, which system.tenant_fences shows
-		dberr.Field(reasons.MetadataFenceId, uuid.UUID(f.FenceID).String()))
+		dberr.FieldIdent(reasons.MetadataTenantType, col.typeIdent),
+		dberr.FieldIdent(reasons.MetadataTenant, dberr.IdentOf(id)),
+		dberr.FieldIdent(reasons.MetadataFenceId, dberr.IdentOf(fencetoken.NewFenceID(f.FenceID))))
 }
 
 // eventTenants checks the fences of a read of every tenant of the events e

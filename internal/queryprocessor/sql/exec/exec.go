@@ -67,7 +67,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -100,14 +99,14 @@ type SchemaUseRecorder interface {
 	// namespace and name are schema and object. A transaction that wrote
 	// conflicts at its commit when a transaction that committed after its
 	// snapshot dropped the table, and the conflict names the table.
-	UseTable(id catalog.ObjectID, schema, object string)
+	UseTable(id catalog.ObjectID, schema, object string, nameIdent dberr.Ident)
 	// UseType records that a statement used the nominal type id, whose
 	// namespace and name are schema and object.
-	UseType(id catalog.ObjectID, schema, object string)
+	UseType(id catalog.ObjectID, schema, object string, nameIdent dberr.Ident)
 	// UseLink records that a statement traversed or checked the LINK link of
 	// table, a table, a Stream, or a Queue, whose name with its namespace is
 	// tableName, and whose link name is linkName.
-	UseLink(table catalog.ObjectID, link catalog.LinkID, tableName, linkName string)
+	UseLink(table catalog.ObjectID, link catalog.LinkID, tableName, linkName string, nameIdent dberr.Ident)
 	// UseColumns records that a statement used the columns of the table
 	// def, whose namespace and name are schema and object, as use says. The
 	// commit of a transaction that wrote a column by its name that a
@@ -115,17 +114,17 @@ type SchemaUseRecorder interface {
 	// OBJECT_NOT_FOUND. The commit of a transaction that wrote, and that
 	// read such a column, or used a part of the definition of a column that
 	// such a transaction changed, conflicts on the definition of the table.
-	UseColumns(def *catalog.Table, schema, object string, use txn.ColumnUse)
+	UseColumns(def *catalog.Table, schema, object string, objectIdent dberr.Ident, use txn.ColumnUse)
 	// UseEventColumns records that a statement used the columns of events,
 	// the events of the Stream or the Queue id, whose namespace and name
 	// are schema and object, as use says, as UseColumns does for a table.
-	UseEventColumns(id catalog.ObjectID, events *catalog.EventSchema, schema, object string, use txn.ColumnUse)
+	UseEventColumns(id catalog.ObjectID, events *catalog.EventSchema, schema, object string, objectIdent dberr.Ident, use txn.ColumnUse)
 	// UseStream records that a statement used the definition of the Stream
 	// id, as UseTable does for a table, UseQueue the definition of the
 	// Queue id, and UseSchedule the definition of the Schedule id.
-	UseStream(id catalog.ObjectID, schema, object string)
-	UseQueue(id catalog.ObjectID, schema, object string)
-	UseSchedule(id catalog.ObjectID, schema, object string)
+	UseStream(id catalog.ObjectID, schema, object string, nameIdent dberr.Ident)
+	UseQueue(id catalog.ObjectID, schema, object string, nameIdent dberr.Ident)
+	UseSchedule(id catalog.ObjectID, schema, object string, nameIdent dberr.Ident)
 }
 
 // TableDMLContext is the write capability for table DML statements.
@@ -158,18 +157,18 @@ type EventDMLContext interface {
 	// the events of the transaction, and its receipt, or Ignored when the
 	// name of the event conflicts and sch ignores the conflict. Emits
 	// returns the number of the events of the transaction.
-	Emit(id catalog.ObjectID, kind catalog.ObjectKind, name string, e logentry.StreamEvent, sch commitrequest.Schedule, size int) (txn.Emitted, error)
+	Emit(id catalog.ObjectID, kind catalog.ObjectKind, name string, nameIdent dberr.Ident, e logentry.StreamEvent, sch commitrequest.Schedule, size int) (txn.Emitted, error)
 	// Trigger adds the tick e to the Schedule id, whose name with its
 	// namespace is name, at the commit, as Emit adds an event that becomes
 	// visible at the commit. atCommit says that the commit time is the
 	// scheduled time of the tick.
-	Trigger(id catalog.ObjectID, name string, e logentry.StreamEvent, atCommit bool, size int) (txn.Emitted, error)
+	Trigger(id catalog.ObjectID, name string, nameIdent dberr.Ident, e logentry.StreamEvent, atCommit bool, size int) (txn.Emitted, error)
 	// EmitAsync adds the event e of an EMIT ASYNC INTO to the outbox of the
 	// shard at the commit, for the receiver dst and the target Stream or
 	// Queue id, of the kind kind, whose namespace is schema, whose name
 	// in it is object, and whose name with its namespace is name. It returns
 	// the index of the event among the events of the transaction.
-	EmitAsync(id catalog.ObjectID, kind catalog.ObjectKind, name, schema, object string, dst keyspace.Tenant, e logentry.StreamEvent) (txn.Emitted, error)
+	EmitAsync(id catalog.ObjectID, kind catalog.ObjectKind, name, schema, object string, nameIdent, schemaIdent, objectIdent dberr.Ident, dst keyspace.Tenant, e logentry.StreamEvent) (txn.Emitted, error)
 	Emits() int
 	// NameReceipt records that a statement names the receipt r: a CANCEL or
 	// a settlement names it before it reads what kind of receipt r is. It
@@ -180,12 +179,12 @@ type EventDMLContext interface {
 	// the Stream id, whose name with its namespace is stream, with the name
 	// name at the commit, and reports whether there is such an event.
 	Cancel(r streamkey.Receipt) error
-	CancelNamed(id catalog.ObjectID, kind catalog.ObjectKind, stream string, tn keyspace.Tenant, name string) (bool, error)
+	CancelNamed(id catalog.ObjectID, kind catalog.ObjectKind, stream string, streamIdent dberr.Ident, tn keyspace.Tenant, name string) (bool, error)
 	// TruncateStream deletes the events of the tenant tn of the Stream id
 	// at the commit, or its events with no tenant when tn is the zero Key,
 	// and TruncateQueue the events of the Queue id.
-	TruncateStream(id catalog.ObjectID, name string, tn tenant.Key)
-	TruncateQueue(id catalog.ObjectID, name string, tn tenant.Key)
+	TruncateStream(id catalog.ObjectID, name string, nameIdent dberr.Ident, tn tenant.Key)
+	TruncateQueue(id catalog.ObjectID, name string, nameIdent dberr.Ident, tn tenant.Key)
 }
 
 // ConsumerDMLContext is the write capability for Consumer settlement, DLQ, and
@@ -206,7 +205,7 @@ type ConsumerDMLContext interface {
 	InsertDeadLetter(o txn.DeadLetterOwner, op commitrequest.ConsumerInsertDLQ) (int, error)
 	// Seek moves the Consumer of s, whose name with its namespace is name,
 	// for the tenant of the transaction, as s says, at the commit.
-	Seek(s commitrequest.ConsumerSeek, name string) error
+	Seek(s commitrequest.ConsumerSeek, name string, nameIdent dberr.Ident) error
 }
 
 // CatalogDDLContext is the write capability for catalog DDL statements.
@@ -378,33 +377,55 @@ func Check(p *syntax.Parsed, rpc statements.Rpc, tn tenant.Key) error {
 	}
 	_, tenanted := tn.Get()
 	if tenanted && !class.TenantID() {
-		//msgcheck:allow the names of the kind and of its class are constants of the list of the statements, such as CREATE TABLE and DDL
-		return dberr.New(reasons.InvalidRequest, "a request with a tenant ID cannot send "+kind.Name()+", which is a statement of the class "+class.Title()+"; send it in a request without a tenant ID")
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a request with a tenant ID cannot send %s, which is a statement of the class %s; send it in a request without a tenant ID", dberr.IdentOf(kind), dberr.IdentOf(class)))
 	}
 	if !tenanted && class == statements.PurgeTenant.Class() {
-		//msgcheck:allow the names of the kind and of its class are constants of the list of the statements, such as PURGE TENANT and Tenant operations
-		return dberr.New(reasons.InvalidRequest, "a request without a tenant cannot send "+kind.Name()+", which is a statement of the class "+class.Title()+" and works on the tenant of the request; specify the tenant on the request")
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a request without a tenant cannot send %s, which is a statement of the class %s and works on the tenant of the request; specify the tenant on the request", dberr.IdentOf(kind), dberr.IdentOf(class)))
 	}
 	return nil
+}
+
+// rpcMsg returns the display text of rpc as a dberr.Msg.
+func rpcMsg(r statements.Rpc) dberr.Msg {
+	switch r {
+	case statements.RpcQuery:
+		return dberr.Sprintf("Query")
+	case statements.RpcExecuteTx:
+		return dberr.Sprintf("ExecuteTx")
+	case statements.RpcTransaction:
+		return dberr.Sprintf("Transaction")
+	case statements.RpcControl:
+		return dberr.Sprintf("Control")
+	case statements.RpcExecuteCatalogTx:
+		return dberr.Sprintf("ExecuteCatalogTx")
+	case statements.RpcStartJob:
+		return dberr.Sprintf("StartJob")
+	case statements.RpcControlJob:
+		return dberr.Sprintf("ControlJob")
+	}
+	return dberr.Sprintf("RPC")
 }
 
 // notSendable returns the INVALID_REQUEST error of the statement of the kind
 // that the RPC rpc cannot send. It names the RPCs that can send it.
 func notSendable(kind statements.Kind, rpc statements.Rpc) error {
 	class := kind.Class()
-	var can []string
-	for _, r := range class.Rpcs() {
-		can = append(can, r.Text())
+	var can dberr.Msg
+	for i, r := range class.Rpcs() {
+		if i == 0 {
+			can = rpcMsg(r)
+		} else {
+			can = dberr.Sprintf("%s, or %s", can, rpcMsg(r))
+		}
 	}
-	why := "; the server runs no statement of the class: the statements of one " + statements.RpcExecuteTx.Text() + " or " + statements.RpcTransaction.Text() + " are one transaction"
+	why := dberr.Sprintf("; the server runs no statement of the class: the statements of one %s or %s are one transaction", rpcMsg(statements.RpcExecuteTx), rpcMsg(statements.RpcTransaction))
 	if class == statements.ExtendOn.Class() {
-		why = "; the server runs no statement of the class: send the extension of one lease with the RPC Extend, outside a transaction"
+		why = dberr.Sprintf("; the server runs no statement of the class: send the extension of one lease with the RPC Extend, outside a transaction")
 	}
-	if len(can) > 0 {
-		why = "; send it with " + strings.Join(can, ", or ")
+	if len(class.Rpcs()) > 0 {
+		why = dberr.Sprintf("; send it with %s", can)
 	}
-	//msgcheck:allow the names of the kind, of its class, and of the RPCs are constants of the list of the statements, such as INSERT, Table DML, and Query
-	return dberr.New(reasons.InvalidRequest, rpc.Text()+" cannot send "+kind.Name()+", which is a statement of the class "+class.Title()+why)
+	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s cannot send %s, which is a statement of the class %s%s", rpcMsg(rpc), dberr.IdentOf(kind), dberr.IdentOf(class), why))
 }
 
 // statement is one statement as it runs: what the runs of the statement
@@ -512,7 +533,7 @@ func (s *statement) stream(ref catalog.StreamRef) catalog.StreamRef {
 // row that it writes. It fails with TENANT_MISMATCH when no value of the
 // column has the tenant ID, such as "007" for an INT64 column, before the
 // statement writes a row.
-func (s *statement) fillTenant(def *catalog.ColumnSchema, name string, fills bool) error {
+func (s *statement) fillTenant(def *catalog.ColumnSchema, name dberr.Ident, fills bool) error {
 	if !fills {
 		return nil
 	}
@@ -520,8 +541,7 @@ func (s *statement) fillTenant(def *catalog.ColumnSchema, name string, fills boo
 	col := def.Columns[pos]
 	v, ok := s.tx.Tenant().Value(col.Type.ValueType().Kind())
 	if !ok {
-		//msgcheck:allow the message holds the names of a column, a type, and a table, which the rule allows
-		return dberr.New(reasons.TenantMismatch, fmt.Sprintf("no value of the tenant column %s of the type %s of the table %s has the tenant ID of the transaction, so the statement cannot fill the column", col.Name, col.Type, name))
+		return dberr.NewMsg(reasons.TenantMismatch, dberr.Sprintf("no value of the tenant column %s of the type %s of the table %s has the tenant ID of the transaction, so the statement cannot fill the column", dberr.IdentOf(col), dberr.IdentOf(col.Type), name))
 	}
 	s.tenantFill = v
 	return nil
@@ -571,18 +591,18 @@ type writeRun struct {
 // query does not commit, so it records no use, and it adds no row.
 type queryOnly struct{}
 
-func (queryOnly) UseTable(catalog.ObjectID, string, string)                {}
-func (queryOnly) UseType(catalog.ObjectID, string, string)                 {}
-func (queryOnly) UseLink(catalog.ObjectID, catalog.LinkID, string, string) {}
-func (queryOnly) UseColumns(*catalog.Table, string, string, txn.ColumnUse) {}
-func (queryOnly) UseStream(catalog.ObjectID, string, string)               {}
-func (queryOnly) UseQueue(catalog.ObjectID, string, string)                {}
-func (queryOnly) UseSchedule(catalog.ObjectID, string, string)             {}
+func (queryOnly) UseTable(catalog.ObjectID, string, string, dberr.Ident)                {}
+func (queryOnly) UseType(catalog.ObjectID, string, string, dberr.Ident)                 {}
+func (queryOnly) UseLink(catalog.ObjectID, catalog.LinkID, string, string, dberr.Ident) {}
+func (queryOnly) UseColumns(*catalog.Table, string, string, dberr.Ident, txn.ColumnUse) {}
+func (queryOnly) UseStream(catalog.ObjectID, string, string, dberr.Ident)               {}
+func (queryOnly) UseQueue(catalog.ObjectID, string, string, dberr.Ident)                {}
+func (queryOnly) UseSchedule(catalog.ObjectID, string, string, dberr.Ident)             {}
 func (queryOnly) LastInserted(catalog.ObjectID) (*catalog.Table, []types.Value, bool) {
 	return nil, nil, false
 }
 
-func (queryOnly) UseEventColumns(catalog.ObjectID, *catalog.EventSchema, string, string, txn.ColumnUse) {
+func (queryOnly) UseEventColumns(catalog.ObjectID, *catalog.EventSchema, string, string, dberr.Ident, txn.ColumnUse) {
 }
 
 // transactionTime returns the transaction time of tx, to the microsecond
@@ -607,14 +627,14 @@ func transactionTime(tx ReadContext) time.Time {
 // columns whose expressions an INSERT, an UPDATE, or an EMIT computes.
 func useTables(tx SchemaUseRecorder, p plan.Plan) {
 	for _, s := range plan.Scans(p) {
-		tx.UseTable(s.Table.Def.ID, s.Table.Schema, s.Table.Object)
+		tx.UseTable(s.Table.Def.ID, s.Table.Schema, s.Table.Object, s.Table.NameIdent)
 		read := readColumns(s.Table)
-		tx.UseColumns(s.Table.Def, s.Table.Schema, s.Table.Object, txn.ColumnUse{Read: read})
+		tx.UseColumns(s.Table.Def, s.Table.Schema, s.Table.Object, s.Table.NameIdent, txn.ColumnUse{Read: read})
 		useColumnNominalTypes(tx, s.Table.Def.Columns, read)
 	}
 	for _, s := range plan.StreamScans(p) {
 		useEvents(tx, s.Stream)
-		useEventColumns(tx, s.Stream.ID, s.Stream.Events, s.Stream.Schema, s.Stream.Object, txn.ColumnUse{Read: readEventColumns(s.Stream.Events, s.Stream.Reads)})
+		useEventColumns(tx, s.Stream.ID, s.Stream.Events, s.Stream.Schema, s.Stream.Object, s.Stream.NameIdent, txn.ColumnUse{Read: readEventColumns(s.Stream.Events, s.Stream.Reads)})
 	}
 	for _, d := range plan.DeadLetterScans(p) {
 		useDeadLetterColumns(tx, &d.Source.EventOwner, txn.ColumnUse{})
@@ -623,16 +643,16 @@ func useTables(tx SchemaUseRecorder, p plan.Plan) {
 		useDeadLetterColumns(tx, &u.Source.EventOwner, txn.ColumnUse{})
 	}
 	for _, path := range plan.Paths(p) {
-		tx.UseTable(path.Target.Def.ID, path.Target.Schema, path.Target.Object)
+		tx.UseTable(path.Target.Def.ID, path.Target.Schema, path.Target.Object, path.Target.NameIdent)
 		read := readColumns(path.Target)
-		tx.UseColumns(path.Target.Def, path.Target.Schema, path.Target.Object, txn.ColumnUse{Read: read})
+		tx.UseColumns(path.Target.Def, path.Target.Schema, path.Target.Object, path.Target.NameIdent, txn.ColumnUse{Read: read})
 		useColumnNominalTypes(tx, path.Target.Def.Columns, read)
 	}
 	for _, ut := range plan.UsedTypes(p) {
-		tx.UseType(ut.ID, ut.Schema, ut.Name)
+		tx.UseType(ut.ID, ut.Schema, ut.Name, ut.NameIdent)
 	}
 	for _, ul := range plan.UsedLinks(p) {
-		tx.UseLink(ul.TableID, ul.LinkID, ul.Table, ul.LinkName)
+		tx.UseLink(ul.TableID, ul.LinkID, ul.Table, ul.LinkName, ul.NameIdent)
 	}
 	switch p := p.(type) {
 	case *plan.Insert:
@@ -647,12 +667,12 @@ func useTables(tx SchemaUseRecorder, p plan.Plan) {
 			Defaults:  leftOut(&def.ColumnSchema, p.Targets),
 			Generated: generatedIDs(&def.ColumnSchema, p.Generated),
 		}
-		tx.UseColumns(def, p.Table.Schema, p.Table.Object, use)
+		tx.UseColumns(def, p.Table.Schema, p.Table.Object, p.Table.NameIdent, use)
 		useColumnsUseNominalTypes(tx, def.Columns, use)
 		if p.Table.Links != nil {
 			for i := range p.Table.Links.TableTargets {
 				l := p.Table.Links.TableTargets[i].Link
-				tx.UseLink(def.ID, l.ID, p.Table.Name, l.Name)
+				tx.UseLink(def.ID, l.ID, p.Table.Name, l.Name, dberr.Qualified(p.Table.NameIdent, dberr.IdentOf(l)))
 			}
 			if p.OnConflict != nil && p.OnConflict.Update != nil {
 				useTouchedLinks(tx, p.Table.Links, plan.WrittenByConflictUpdate(p))
@@ -662,14 +682,14 @@ func useTables(tx SchemaUseRecorder, p plan.Plan) {
 		def := p.Scan.Table.Def
 		written := columnIDs(&def.ColumnSchema, p.Targets)
 		generated := generatedIDs(&def.ColumnSchema, p.Generated)
-		tx.UseColumns(def, p.Scan.Table.Schema, p.Scan.Table.Object, txn.ColumnUse{Written: written, Generated: generated})
+		tx.UseColumns(def, p.Scan.Table.Schema, p.Scan.Table.Object, p.Scan.Table.NameIdent, txn.ColumnUse{Written: written, Generated: generated})
 		useColumnNominalTypes(tx, def.Columns, written)
 		useColumnNominalTypes(tx, def.Columns, generated)
 		if p.Scan.Table.Links != nil {
 			for i := range p.Scan.Table.Links.TableTargets {
 				target := &p.Scan.Table.Links.TableTargets[i]
 				if slices.ContainsFunc(target.Columns, func(pos int) bool { return slices.Contains(p.Targets, pos) }) {
-					tx.UseLink(def.ID, target.Link.ID, p.Scan.Table.Name, target.Link.Name)
+					tx.UseLink(def.ID, target.Link.ID, p.Scan.Table.Name, target.Link.Name, dberr.Qualified(p.Scan.Table.NameIdent, dberr.IdentOf(target.Link)))
 				}
 			}
 			useTouchedLinks(tx, p.Scan.Table.Links, plan.WrittenByUpdate(p))
@@ -678,25 +698,25 @@ func useTables(tx SchemaUseRecorder, p plan.Plan) {
 		if p.Scan.Table.Links != nil {
 			for i := range p.Scan.Table.Links.TableIncoming {
 				in := p.Scan.Table.Links.TableIncoming[i]
-				tx.UseLink(in.Def.ID, in.Link.ID, in.Name, in.Link.Name)
+				tx.UseLink(in.Def.ID, in.Link.ID, in.Name, in.Link.Name, dberr.Qualified(in.NameIdent, dberr.IdentOf(in.Link)))
 			}
 		}
 	case *plan.TruncateTable:
 		if p.Table.Links != nil {
 			for i := range p.Table.Links.TableIncoming {
 				in := p.Table.Links.TableIncoming[i]
-				tx.UseLink(in.Def.ID, in.Link.ID, in.Name, in.Link.Name)
+				tx.UseLink(in.Def.ID, in.Link.ID, in.Name, in.Link.Name, dberr.Qualified(in.NameIdent, dberr.IdentOf(in.Link)))
 			}
 		}
 	case *plan.SetAutoIncrement:
 		def := p.Table.Def
 		written := []catalog.ColumnID{def.Columns[p.Pos].ID}
-		tx.UseColumns(def, p.Table.Schema, p.Table.Object, txn.ColumnUse{Written: written})
+		tx.UseColumns(def, p.Table.Schema, p.Table.Object, p.Table.NameIdent, txn.ColumnUse{Written: written})
 		useColumnNominalTypes(tx, def.Columns, written)
 	case *plan.Emit:
 		s := p.Stream
 		events := &s.Events.ColumnSchema
-		useEventColumns(tx, s.ID, s.Events, s.Schema, s.Object, txn.ColumnUse{
+		useEventColumns(tx, s.ID, s.Events, s.Schema, s.Object, s.NameIdent, txn.ColumnUse{
 			Read:      readEventColumns(s.Events, s.Reads),
 			Written:   columnIDs(events, p.Targets),
 			Defaults:  leftOut(events, p.Targets),
@@ -741,8 +761,8 @@ func useColumnsNominalTypes(tx SchemaUseRecorder, cols []catalog.Column) {
 // useEventColumns records that the statement uses the columns of events,
 // the events of the Stream or the Queue id, as use says, with the nominal
 // types of those columns.
-func useEventColumns(tx SchemaUseRecorder, id catalog.ObjectID, events *catalog.EventSchema, schema, object string, use txn.ColumnUse) {
-	tx.UseEventColumns(id, events, schema, object, use)
+func useEventColumns(tx SchemaUseRecorder, id catalog.ObjectID, events *catalog.EventSchema, schema, object string, objectIdent dberr.Ident, use txn.ColumnUse) {
+	tx.UseEventColumns(id, events, schema, object, objectIdent, use)
 	useColumnsUseNominalTypes(tx, events.Columns, use)
 }
 
@@ -754,14 +774,14 @@ func useEventColumns(tx SchemaUseRecorder, id catalog.ObjectID, events *catalog.
 func useDeadLetterColumns(tx SchemaUseRecorder, d *bind.EventOwner, use txn.ColumnUse) {
 	switch d.Kind {
 	case catalog.KindQueue:
-		tx.UseQueue(d.EventsObjectID, d.EventsSchema, d.EventsObject)
+		tx.UseQueue(d.EventsObjectID, d.EventsSchema, d.EventsObject, d.EventsIdent)
 	case catalog.KindSchedule:
-		tx.UseSchedule(d.EventsObjectID, d.EventsSchema, d.EventsObject)
+		tx.UseSchedule(d.EventsObjectID, d.EventsSchema, d.EventsObject, d.EventsIdent)
 	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindConsumer, catalog.KindType:
-		tx.UseStream(d.EventsObjectID, d.EventsSchema, d.EventsObject)
+		tx.UseStream(d.EventsObjectID, d.EventsSchema, d.EventsObject, d.EventsIdent)
 	}
 	use.Read = readEventColumns(d.Events, d.Reads)
-	useEventColumns(tx, d.EventsObjectID, d.Events, d.EventsSchema, d.EventsObject, use)
+	useEventColumns(tx, d.EventsObjectID, d.Events, d.EventsSchema, d.EventsObject, d.EventsIdent, use)
 }
 
 // useColumnsUseNominalTypes records the nominal types of the columns of
@@ -784,7 +804,7 @@ func useColumnsUseNominalTypes(tx SchemaUseRecorder, cols []catalog.Column, use 
 func useTouchedLinks(tx SchemaUseRecorder, links *catalog.Links, written []int) {
 	for i := range links.TableIncoming {
 		if in := &links.TableIncoming[i]; in.Touches(written) {
-			tx.UseLink(in.Def.ID, in.Link.ID, in.Name, in.Link.Name)
+			tx.UseLink(in.Def.ID, in.Link.ID, in.Name, in.Link.Name, dberr.Qualified(in.NameIdent, dberr.IdentOf(in.Link)))
 		}
 	}
 }
@@ -808,7 +828,7 @@ func useTypeNominal(tx SchemaUseRecorder, t types.Type) {
 	case types.Nominal:
 		target := t.NominalTarget()
 		if target.ID != 0 {
-			tx.UseType(catalog.ObjectID(target.ID), target.Schema, target.Name)
+			tx.UseType(catalog.ObjectID(target.ID), target.Schema, target.Name, t.NominalIdent())
 		}
 	case types.Array:
 		useTypeNominal(tx, t.Elem())

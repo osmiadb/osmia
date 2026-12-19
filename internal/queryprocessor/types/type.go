@@ -239,12 +239,12 @@ func StructOf(fields []Field) (Type, error) {
 	seen := make(map[string]bool, len(fields))
 	for _, f := range fields {
 		mustComplete(f.Type)
-		if err := CheckName("field", f.Name); err != nil {
+		fn, err := ParseName("field", f.Name)
+		if err != nil {
 			return Type{}, err
 		}
 		if seen[f.Name] {
-			//msgcheck:allow the name of a field is the name of an object, which the rule allows
-			return Type{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the Struct type has two fields with the name %s", f.Name))
+			return Type{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the Struct type has two fields with the name %s", dberr.IdentOf(fn)))
 		}
 		seen[f.Name] = true
 		depth = max(depth, f.Type.depth)
@@ -338,11 +338,35 @@ func (t Type) Fields() []Field {
 	return slices.Clone(t.fields)
 }
 
+// FieldName returns the validated name of field i of the Struct type t.
+// ok is false when field i has no name (such as a Struct from TypeOf).
+// It panics when t is not a Struct or i is out of range.
+func (t Type) FieldName(i int) (ValidName, bool) {
+	t.must(Struct)
+	name := t.fields[i].Name
+	if name == "" {
+		return ValidName{}, false
+	}
+	return ValidName{s: name}, true
+}
+
 // NominalTarget returns the identity of a Nominal type. It panics when t is
 // not a Nominal type.
 func (t Type) NominalTarget() NominalTarget {
 	t.must(Nominal)
 	return *t.nominal
+}
+
+// NominalIdent returns the validated unquoted "<schema>.<name>" (or "<name>"
+// when Schema is empty) of a Nominal type. It panics when t is not a Nominal
+// type.
+func (t Type) NominalIdent() dberr.Ident {
+	t.must(Nominal)
+	n := dberr.IdentOf(ValidName{s: t.nominal.Name})
+	if t.nominal.Schema == "" {
+		return n
+	}
+	return dberr.Qualified(dberr.IdentOf(ValidName{s: t.nominal.Schema}), n)
 }
 
 // BaseType returns the underlying built-in ordered scalar type of a Nominal

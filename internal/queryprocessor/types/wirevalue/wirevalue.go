@@ -221,7 +221,7 @@ func decode(v *osmiav1.Value, want opt.Val[types.Type], depth int) (types.Value,
 				err = dberr.New(reasons.InvalidValue, "it is NULL; an Array has no NULL element, and an empty Array is the value that has nothing")
 			}
 			if err != nil {
-				return types.Value{}, inPlace(err, fmt.Sprintf("the element %d of the Array", i+1))
+				return types.Value{}, inPlace(err, dberr.Sprintf("the element %d of the Array", i+1))
 			}
 			elems[i] = x
 		}
@@ -242,7 +242,7 @@ func decode(v *osmiav1.Value, want opt.Val[types.Type], depth int) (types.Value,
 			}
 			x, err := decode(f, field, depth+1)
 			if err != nil {
-				return types.Value{}, inPlace(err, fmt.Sprintf("the field %d of the Struct", i+1))
+				return types.Value{}, inPlace(err, dberr.Sprintf("the field %d of the Struct", i+1))
 			}
 			fields[i] = x
 		}
@@ -260,10 +260,10 @@ func decode(v *osmiav1.Value, want opt.Val[types.Type], depth int) (types.Value,
 		for i, e := range entries {
 			var err error
 			if keys[i], err = decode(e.GetKey(), key, depth+1); err != nil {
-				return types.Value{}, inPlace(err, fmt.Sprintf("the key of the entry %d of the Map", i+1))
+				return types.Value{}, inPlace(err, dberr.Sprintf("the key of the entry %d of the Map", i+1))
 			}
 			if values[i], err = decode(e.GetValue(), value, depth+1); err != nil {
-				return types.Value{}, inPlace(err, fmt.Sprintf("the value of the entry %d of the Map", i+1))
+				return types.Value{}, inPlace(err, dberr.Sprintf("the value of the entry %d of the Map", i+1))
 			}
 		}
 		return types.MapValue(keys, values)
@@ -311,9 +311,11 @@ func kindOf(v *osmiav1.Value) (types.Kind, error) {
 	case nil:
 		return 0, dberr.New(reasons.InvalidRequest, "it has no value")
 	}
-	field := v.ProtoReflect().WhichOneof(v.ProtoReflect().Descriptor().Oneofs().ByName("kind")).Name()
-	//msgcheck:allow the field is a name of the schema of osmia.v1
-	return 0, dberr.New(reasons.Unimplemented, fmt.Sprintf("it is a %s, which this version does not build", field))
+	field := v.ProtoReflect().WhichOneof(v.ProtoReflect().Descriptor().Oneofs().ByName("kind"))
+	if id, ok := dberr.ProtoIdent(field.FullName()); ok {
+		return 0, dberr.NewMsg(reasons.Unimplemented, dberr.Sprintf("it is a %s, which this version does not build", id))
+	}
+	return 0, dberr.New(reasons.Unimplemented, "it is a value kind that this version does not build")
 }
 
 // resolve returns the type whose values a value of the kind k of the type t
@@ -391,11 +393,10 @@ func magnitude(n int64) uint64 {
 // inPlace returns err, an error of a value, with place, which names the
 // value, in front of its message. It keeps the reason and the metadata of
 // err.
-func inPlace(err error, place string) error {
+func inPlace(err error, place dberr.Msg) error {
 	var e *dberr.Error
 	if !errors.As(err, &e) {
 		return fmt.Errorf("%s: %w", place, err)
 	}
-	//msgcheck:allow place names a value by its position
-	return e.Within(place)
+	return e.WithinMsg(place)
 }

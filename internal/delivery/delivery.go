@@ -226,7 +226,7 @@ func (s *Service) DetachMissing(exists func(id ids.ObjectID) (bool, error)) ([]*
 		subs := s.subsOf(id)
 		s.mu.Unlock()
 		for _, sub := range subs {
-			sub.detach(catalog.NotFound(catalog.ObjectConsumer, sub.name))
+			sub.detach(catalog.NotFound(catalog.ObjectConsumer, sub.nameIdent))
 			gone = append(gone, &Subscription{sub: sub})
 		}
 	}
@@ -242,11 +242,11 @@ func (s *Service) Drop(id ids.ObjectID) error {
 	s.mu.Unlock()
 	var err error
 	for _, sub := range subs {
-		objectType := catalog.ObjectConsumer
+		objectType := dberr.ConstMsg(catalog.ObjectConsumer)
 		if sub.schedule {
 			objectType = catalog.ObjectSchedule
 		}
-		err = errors.Join(err, sub.end(catalog.NotFound(objectType, sub.name)))
+		err = errors.Join(err, sub.end(catalog.NotFound(objectType, sub.nameIdent)))
 	}
 	return err
 }
@@ -339,21 +339,22 @@ func (s *Service) remove(sub *subscription) bool {
 // Schedule, whose ticks are on the Global Shard alone. Every shard of the
 // subscription can then have events to deliver. After the service stopped,
 // the worker is detached.
-func (s *Service) attach(id ids.ObjectID, stream logentry.StreamID, name string, tn tenant.Key, schedule bool) *Worker {
+func (s *Service) attach(id ids.ObjectID, stream logentry.StreamID, name string, nameIdent dberr.Ident, tn tenant.Key, schedule bool) *Worker {
 	dataShards := s.shards.DataShards()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	sub, ok := s.subs[id][tn]
 	if !ok {
 		sub = &subscription{
-			s:        s,
-			id:       id,
-			stream:   stream,
-			name:     name,
-			tenant:   tn,
-			schedule: schedule,
-			ready:    map[ids.ShardID]bool{},
-			signals:  map[ids.ShardID]uint64{},
+			s:         s,
+			id:        id,
+			stream:    stream,
+			name:      name,
+			nameIdent: nameIdent,
+			tenant:    tn,
+			schedule:  schedule,
+			ready:     map[ids.ShardID]bool{},
+			signals:   map[ids.ShardID]uint64{},
 		}
 		if s.ctx.Err() != nil {
 			return &Worker{sub: sub, closed: true, signal: make(chan struct{}, 1)}
@@ -378,10 +379,11 @@ func (s *Service) attach(id ids.ObjectID, stream logentry.StreamID, name string,
 // subscription is a Consumer with workers, of every tenant or of one. Its
 // dispatcher asks the shards for deliveries while the workers have credits.
 type subscription struct {
-	s      *Service
-	id     ids.ObjectID
-	stream logentry.StreamID
-	name   string
+	s         *Service
+	id        ids.ObjectID
+	stream    logentry.StreamID
+	name      string
+	nameIdent dberr.Ident
 	// tenant is the tenant of the workers, or the zero Key for the workers
 	// of every tenant. schedule is true for a Schedule, whose events are on
 	// the Global Shard alone.
@@ -520,7 +522,7 @@ func (s *Service) Subscribe(ctx context.Context, name string, tn tenant.Key, min
 		return nil, err
 	}
 	if _, has := tn.Get(); has {
-		if err := t.checkPartition(tn, "SubscribeInit"); err != nil {
+		if err := t.checkPartition(tn, dberr.Sprintf("SubscribeInit")); err != nil {
 			return nil, err
 		}
 	}
@@ -531,7 +533,7 @@ func (s *Service) Subscribe(ctx context.Context, name string, tn tenant.Key, min
 	if err := s.shards.CatchUpCatalog(ctx, minCatalog, shards...); err != nil {
 		return nil, err
 	}
-	w := s.attach(t.id, t.stream, t.qualified, tn, t.kind == catalog.KindSchedule)
+	w := s.attach(t.id, t.stream, t.qualified, t.qualifiedIdent, tn, t.kind == catalog.KindSchedule)
 	// A term that ended before the attach did not detach the worker.
 	if err := s.shards.Leading(s.shards.MetaShard()); err != nil {
 		w.Close()
@@ -551,7 +553,7 @@ func (s *Service) Subscribe(ctx context.Context, name string, tn tenant.Key, min
 		}
 		if !exists {
 			w.Close()
-			return nil, catalog.NotFound(catalog.ObjectConsumer, t.qualified)
+			return nil, catalog.NotFound(catalog.ObjectConsumer, t.qualifiedIdent)
 		}
 	}
 	return w, nil
@@ -603,7 +605,8 @@ type eventTarget struct {
 	// Stream: the Stream of a Consumer, and the target itself otherwise.
 	id, stream catalog.ObjectID
 	// qualified is the name of the target with its namespace.
-	qualified string
+	qualified      string
+	qualifiedIdent dberr.Ident
 	// schema is the definition of the events of the target, which says
 	// the partition of its events.
 	schema *catalog.EventSchema
@@ -614,40 +617,32 @@ type eventTarget struct {
 // checkPartition returns the INVALID_REQUEST error of a request of the
 // message message, such as SubscribeInit, whose tenant tn is not in the
 // partition of the events of t, or nil when it is.
-func (t eventTarget) checkPartition(tn tenant.Key, message string) error {
+func (t eventTarget) checkPartition(tn tenant.Key, message dberr.Msg) error {
 	_, has := tn.Get()
 	if t.schema.TakesTenant(has, ids.TenantTypeID(tn.TypeID())) {
 		return nil
 	}
-	fix := "set the field tenant of " + message + " to a tenant of its tenant type"
+	fix := dberr.Sprintf("set the field tenant of %s to a tenant of its tenant type", message)
 	if !t.schema.HasTenant() {
-		fix = "its events have no tenant, so omit the field tenant of " + message
+		fix = dberr.Sprintf("its events have no tenant, so omit the field tenant of %s", message)
 	}
-	//msgcheck:allow the message holds the name of a consumer, a queue, or a stream, and the name of a message of the schema of osmia.v1
-	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the tenant of the request is not in the partition of the events of the %s %s; %s", kindName(t.kind), t.qualified, fix))
-}
-
-func kindName(k catalog.ObjectKind) string {
-	switch k {
-	case catalog.KindConsumer:
-		return "consumer"
-	case catalog.KindQueue:
-		return "queue"
-	case catalog.KindSchedule:
-		return "schedule"
-	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindType:
-	}
-	return "stream"
+	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the tenant of the request is not in the partition of the events of the %s %s; %s", dberr.IdentOf(t.kind), t.qualifiedIdent, fix))
 }
 
 // eventTarget returns the object name of one of the kinds kinds in the
 // catalog of Meta: a name with its namespace, or a name in the namespace
 // public. A name that no object of those kinds has fails with
 // OBJECT_NOT_FOUND of the object type notFound.
-func (s *Service) eventTarget(name, notFound string, kinds ...catalog.ObjectKind) (eventTarget, error) {
+func (s *Service) eventTarget(name string, notFound dberr.ConstMsg, kinds ...catalog.ObjectKind) (eventTarget, error) {
 	schema, object, ok := strings.Cut(name, ".")
 	if !ok {
 		schema, object = catalog.PublicName, name
+	}
+	schemaID, serr := types.ParseName("schema", schema)
+	objectID, oerr := types.ParseName("object", object)
+	var qualifiedIdent dberr.Ident
+	if serr == nil && oerr == nil {
+		qualifiedIdent = dberr.Qualified(dberr.IdentOf(schemaID), dberr.IdentOf(objectID))
 	}
 	qualified := schema + "." + object
 	v, err := s.shards.OpenMetaView()
@@ -656,7 +651,10 @@ func (s *Service) eventTarget(name, notFound string, kinds ...catalog.ObjectKind
 	}
 	defer func() { _ = v.Close() }()
 	get := catalog.Get(v.Get)
-	missing := catalog.NotFound(notFound, qualified)
+	missing := catalog.NotFound(notFound, qualifiedIdent)
+	if serr != nil || oerr != nil {
+		return eventTarget{}, missing
+	}
 	ns, found, err := get.Name(catalog.NoNamespace, schema)
 	if err != nil {
 		return eventTarget{}, err
@@ -675,7 +673,7 @@ func (s *Service) eventTarget(name, notFound string, kinds ...catalog.ObjectKind
 	if err != nil {
 		return eventTarget{}, err
 	}
-	out := eventTarget{kind: target.Kind, id: target.ID, stream: target.ID, qualified: qualified, version: v.CatalogVersion()}
+	out := eventTarget{kind: target.Kind, id: target.ID, stream: target.ID, qualified: qualified, qualifiedIdent: qualifiedIdent, version: v.CatalogVersion()}
 	switch d := d.(type) {
 	case *catalog.Consumer:
 		st, ok, err := get.Descriptor(d.Stream)
@@ -1025,7 +1023,7 @@ func (s *Service) Extend(ctx context.Context, l Lease, minCatalog LSN) error {
 	if err := s.shards.CatchUpCatalog(ctx, minCatalog); err != nil {
 		return err
 	}
-	notFound, kinds, receiptKind := catalog.ObjectConsumer, []catalog.ObjectKind{catalog.KindConsumer, catalog.KindQueue, catalog.KindSchedule}, streamkey.ReceiptDelivery
+	notFound, kinds, receiptKind := dberr.ConstMsg(catalog.ObjectConsumer), []catalog.ObjectKind{catalog.KindConsumer, catalog.KindQueue, catalog.KindSchedule}, streamkey.ReceiptDelivery
 	if l.Kind == LeaseScheduled {
 		notFound, kinds, receiptKind = catalog.ObjectStream, []catalog.ObjectKind{catalog.KindStream, catalog.KindQueue}, streamkey.ReceiptScheduled
 	}
@@ -1033,7 +1031,7 @@ func (s *Service) Extend(ctx context.Context, l Lease, minCatalog LSN) error {
 	if err != nil {
 		return err
 	}
-	if err := t.checkPartition(l.Tenant, "ExtendRequest"); err != nil {
+	if err := t.checkPartition(l.Tenant, dberr.Sprintf("ExtendRequest")); err != nil {
 		return err
 	}
 	shID, err := s.partitionShard(l.Tenant)

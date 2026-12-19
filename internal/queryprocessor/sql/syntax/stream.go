@@ -1,8 +1,7 @@
 package syntax
 
 import (
-	"fmt"
-
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 )
 
@@ -273,7 +272,7 @@ func (p *parser) alterQueue() *AlterQueue {
 // alterEvents parses ALTER <object> <name> SET (<setting>, ...) or ALTER
 // <object> <name> <action>, where object is the keyword of the kind of the
 // object and want names its name in an error.
-func (p *parser) alterEvents(object, want string) AlterEvents {
+func (p *parser) alterEvents(object, want dberr.ConstMsg) AlterEvents {
 	a := AlterEvents{At: p.advance().pos}
 	p.expectKeyword(object)
 	a.Name = p.objectName(want)
@@ -400,7 +399,7 @@ func (p *parser) emit() *Emit {
 			p.advance()
 		}
 	case isWord(p.peek(), "VALUES") && p.peekAt(1).kind == tLParen:
-		fail(p.peek().pos, fmt.Sprintf("expected the list of the columns that the EMIT writes, found %s; an EMIT with VALUES names its columns after the name of the stream", p.peek().kind))
+		failMsg(p.peek().pos, dberr.Sprintf("expected the list of the columns that the EMIT writes, found %s; an EMIT with VALUES names its columns after the name of the stream", p.peek().kind.msg()))
 	}
 	if p.acceptKeyword("ORDERING") {
 		p.expectKeyword("KEY")

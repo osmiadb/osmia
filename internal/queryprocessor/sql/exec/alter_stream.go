@@ -34,7 +34,7 @@ func (r *writeRun) alterEvents(p *plan.AlterStream, env *bind.Env) (Result, erro
 			return Result{}, fmt.Errorf("the ALTER of the events of %s holds the definition of a %s", p.Full, def.Object().Kind)
 		}
 		c := &e.Columns[o.Pos]
-		if c.OriginDefault, err = access.OriginDefault(p.Kind.ObjectType(), p.Full, *c, v); err != nil {
+		if c.OriginDefault, err = access.OriginDefaultIdent(objectTypeConst(p.Kind), p.Full, p.FullIdent, *c, v); err != nil {
 			return Result{}, err
 		}
 	}
@@ -92,12 +92,9 @@ func (r *run) checkOrigin(p *plan.AlterStream, def catalog.Descriptor, env *bind
 	if err != nil || holds {
 		return err
 	}
-	//msgcheck:allow the message holds the kind and the name of an object and the name of a constraint, which the rule allows
-	return dberr.New(reasons.CheckViolation, fmt.Sprintf("the events of the %s %s break the CHECK constraint %s with the values that ADD COLUMN gave them", p.Kind, p.Full, ck.Name),
-		//msgcheck:allow the type and the name of an object are allowed in an error
-		dberr.Field(reasons.MetadataObjectType, p.Kind.ObjectType()), dberr.Field(reasons.MetadataObjectName, p.Full),
-		//msgcheck:allow the name of a constraint is allowed in an error
-		dberr.Field(reasons.MetadataConstraint, ck.Name))
+	return dberr.NewMsg(reasons.CheckViolation, dberr.Sprintf("the events of the %s %s break the CHECK constraint %s with the values that ADD COLUMN gave them", dberr.IdentOf(p.Kind), p.FullIdent, ck.NameIdent),
+		objectTypeField(p.Kind), dberr.FieldIdent(reasons.MetadataObjectName, p.FullIdent),
+		dberr.FieldIdent(reasons.MetadataConstraint, ck.NameIdent))
 }
 
 // cloneEvents returns a copy of d, a Stream or a Queue, that the statement
@@ -110,4 +107,44 @@ func cloneEvents(d catalog.Descriptor) catalog.Descriptor {
 		return d.Clone()
 	}
 	return d
+}
+
+func objectTypeConst(k catalog.ObjectKind) dberr.ConstMsg {
+	switch k {
+	case catalog.KindStream:
+		return catalog.ObjectStream
+	case catalog.KindQueue:
+		return catalog.ObjectQueue
+	case catalog.KindSchedule:
+		return catalog.ObjectSchedule
+	case catalog.KindConsumer:
+		return catalog.ObjectConsumer
+	case catalog.KindTable:
+		return catalog.ObjectTable
+	case catalog.KindType:
+		return catalog.ObjectNominalType
+	case catalog.KindNamespace:
+		return catalog.ObjectSchema
+	}
+	panic(fmt.Sprintf("exec: unknown catalog.ObjectKind %d", k))
+}
+
+func objectTypeField(k catalog.ObjectKind) dberr.FieldValue {
+	switch k {
+	case catalog.KindStream:
+		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectStream)
+	case catalog.KindQueue:
+		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectQueue)
+	case catalog.KindSchedule:
+		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectSchedule)
+	case catalog.KindConsumer:
+		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectConsumer)
+	case catalog.KindTable:
+		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable)
+	case catalog.KindType:
+		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectNominalType)
+	case catalog.KindNamespace:
+		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectSchema)
+	}
+	panic(fmt.Sprintf("exec: unknown catalog.ObjectKind %d", k))
 }

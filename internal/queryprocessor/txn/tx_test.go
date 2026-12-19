@@ -439,7 +439,7 @@ func TestTheRequestHoldsTheReadsTheWritesAndTheMarks(t *testing.T) {
 			if _, err := tx.BeginStatement(1); err != nil {
 				t.Fatal(err)
 			}
-			tx.UseTable(9, "public", "t")
+			tx.UseTable(9, "public", "t", qualifiedIdent("public.t"))
 			want := []byte("yes")
 			if !c.holds {
 				want = []byte("no")
@@ -470,7 +470,7 @@ func TestTheRequestHoldsTheReadsTheWritesAndTheMarks(t *testing.T) {
 			}
 			for i, want := range []Conflicted{
 				{Step: 0, InStep: true},
-				{Step: 1, InStep: true, Name: catalog.ReadName{ObjectType: catalog.ObjectTable, Definition: true, Schema: "public", Object: "t"}, Named: true},
+				{Step: 1, InStep: true, Name: catalog.ReadName{ObjectType: catalog.ObjectTable, Definition: true, Schema: "public", Object: "t", FullIdent: qualifiedIdent("public.t")}, Named: true},
 				{Step: 1, InStep: true},
 				{},
 			} {

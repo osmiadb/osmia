@@ -43,13 +43,13 @@ import (
 // tk_string in the catalog of p, which it creates when it does not exist.
 func tkTenant(t testing.TB, p *queryprocessor.Processor, id string) tenant.Key {
 	t.Helper()
-	if tn, err := p.ResolveTenant(t.Context(), "tk_string", id, "the tenant of the test"); err == nil {
+	if tn, err := p.ResolveTenant(t.Context(), "tk_string", id, dberr.Sprintf("the tenant of the test")); err == nil {
 		return tn
 	}
 	if _, err := executeTx(p, t.Context(), tenant.Key{}, []queryprocessor.Step{{SQL: "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"}}, nil, nil); err != nil {
 		t.Fatalf("create the tenant type tk_string: %v", err)
 	}
-	tn, err := p.ResolveTenant(t.Context(), "tk_string", id, "the tenant of the test")
+	tn, err := p.ResolveTenant(t.Context(), "tk_string", id, dberr.Sprintf("the tenant of the test"))
 	if err != nil {
 		t.Fatalf("resolve the tenant %q: %v", id, err)
 	}

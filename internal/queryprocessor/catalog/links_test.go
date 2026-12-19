@@ -5,34 +5,51 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
+
+func mustTestIdent(t testing.TB, kind dberr.ConstMsg, name string) dberr.Ident {
+	t.Helper()
+	vn, err := types.ParseName(kind, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dberr.IdentOf(vn)
+}
+
+func mustTestQualifiedIdent(t testing.TB, full string) dberr.Ident {
+	t.Helper()
+	s, o := splitIdent(full)
+	return dberr.Qualified(s, o)
+}
 
 // employees returns a table with the ID id, with links to the table 4 and
 // to itself, and the incoming links of the table 5 that point to it.
 func employees(t testing.TB, id ObjectID) *Table {
 	t.Helper()
 	tbl := typed(t, id, int64Type, typestest.Nullable(int64Type))
-	if _, err := tbl.AddLink(Link{Name: "dept", Columns: []ColumnID{2}, TargetTable: 4, TargetSchema: "public", TargetName: "depts", Enforced: true}); err != nil {
+	if _, err := tbl.AddLink(Link{Name: "dept", Columns: []ColumnID{2}, TargetTable: 4, TargetSchema: "public", TargetName: "depts", TargetSchemaIdent: mustTestIdent(t, "schema", "public"), TargetNameIdent: mustTestIdent(t, "table", "depts"), Enforced: true}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tbl.AddLink(Link{Name: "manager", Columns: []ColumnID{3}, TargetTable: id, TargetSchema: "public", TargetName: "employees", Enforced: true}); err != nil {
+	if _, err := tbl.AddLink(Link{Name: "manager", Columns: []ColumnID{3}, TargetTable: id, TargetSchema: "public", TargetName: "employees", TargetSchemaIdent: mustTestIdent(t, "schema", "public"), TargetNameIdent: mustTestIdent(t, "table", "employees"), Enforced: true}); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []ColumnID{2, 3} {
 		mustAdd(t, func() error { _, err := tbl.AddIndex(c); return err })
 	}
-	tbl.AddIncomingTableLink(IncomingTableLink{ChildKind: KindTable, Table: 5, Link: 1, TableName: "public.badges", LinkName: "emp"})
-	tbl.AddIncomingTableLink(IncomingTableLink{ChildKind: KindTable, Table: id, Link: 2, TableName: "public.employees", LinkName: "manager", Enforced: true})
+	tbl.AddIncomingTableLink(IncomingTableLink{ChildKind: KindTable, Table: 5, Link: 1, TableName: "public.badges", LinkName: "emp", TableIdent: mustTestQualifiedIdent(t, "public.badges"), LinkIdent: mustTestIdent(t, "link", "emp")})
+	tbl.AddIncomingTableLink(IncomingTableLink{ChildKind: KindTable, Table: id, Link: 2, TableName: "public.employees", LinkName: "manager", TableIdent: mustTestQualifiedIdent(t, "public.employees"), LinkIdent: mustTestIdent(t, "link", "manager"), Enforced: true})
 	return tbl
 }
 
 func TestTheLinksOfATableDecodeToTheDefinitionThatWasEncoded(t *testing.T) {
 	tbl := employees(t, 9)
 	wantIncoming := []IncomingTableLink{
-		{ChildKind: KindTable, Table: 5, Link: 1, TableName: "public.badges", LinkName: "emp"},
-		{ChildKind: KindTable, Table: 9, Link: 2, TableName: "public.employees", LinkName: "manager", Enforced: true},
+		{ChildKind: KindTable, Table: 5, Link: 1, TableName: "public.badges", LinkName: "emp", TableIdent: mustTestQualifiedIdent(t, "public.badges"), LinkIdent: mustTestIdent(t, "link", "emp")},
+		{ChildKind: KindTable, Table: 9, Link: 2, TableName: "public.employees", LinkName: "manager", TableIdent: mustTestQualifiedIdent(t, "public.employees"), LinkIdent: mustTestIdent(t, "link", "manager"), Enforced: true},
 	}
 	if !reflect.DeepEqual(tbl.IncomingTableLinks, wantIncoming) {
 		t.Errorf("IncomingTableLinks = %v, want %v", tbl.IncomingTableLinks, wantIncoming)
@@ -118,11 +135,11 @@ func TestSetIDGivesTheLinksOfATableToItselfItsID(t *testing.T) {
 
 func TestRemoveIncomingTableLinkKeepsOtherLinks(t *testing.T) {
 	tbl := employees(t, 6)
-	tbl.AddIncomingTableLink(IncomingTableLink{ChildKind: KindTable, Table: 5, Link: 2, TableName: "public.badges", LinkName: "other"})
+	tbl.AddIncomingTableLink(IncomingTableLink{ChildKind: KindTable, Table: 5, Link: 2, TableName: "public.badges", LinkName: "other", TableIdent: mustTestQualifiedIdent(t, "public.badges"), LinkIdent: mustTestIdent(t, "link", "other")})
 	tbl.RemoveIncomingTableLink(5, 1)
 	want := []IncomingTableLink{
-		{ChildKind: KindTable, Table: 5, Link: 2, TableName: "public.badges", LinkName: "other"},
-		{ChildKind: KindTable, Table: 6, Link: 2, TableName: "public.employees", LinkName: "manager", Enforced: true},
+		{ChildKind: KindTable, Table: 5, Link: 2, TableName: "public.badges", LinkName: "other", TableIdent: mustTestQualifiedIdent(t, "public.badges"), LinkIdent: mustTestIdent(t, "link", "other")},
+		{ChildKind: KindTable, Table: 6, Link: 2, TableName: "public.employees", LinkName: "manager", TableIdent: mustTestQualifiedIdent(t, "public.employees"), LinkIdent: mustTestIdent(t, "link", "manager"), Enforced: true},
 	}
 	if !reflect.DeepEqual(tbl.IncomingTableLinks, want) {
 		t.Errorf("after RemoveIncomingTableLink(5, 1) = %+v, want %+v", tbl.IncomingTableLinks, want)
@@ -188,10 +205,10 @@ func TestTheIndexesThatAnEnforcedLinkNeedsLeaveOutTheTenantColumn(t *testing.T) 
 func TestTheIncomingLinksOfATableKeepTheKindsOfTheirChildren(t *testing.T) {
 	tbl := accounts(t, 9)
 	for _, l := range []IncomingTableLink{
-		{ChildKind: KindQueue, Table: 3, Link: 1, TableName: "public.jobs", LinkName: "account"},
-		{ChildKind: KindTable, Table: 20, Link: 2, TableName: "public.orders", LinkName: "buyer", Enforced: true},
-		{ChildKind: KindStream, Table: 4, Link: 1, TableName: "public.paid", LinkName: "account"},
-		{ChildKind: KindTable, Table: 20, Link: 1, TableName: "public.orders", LinkName: "seller"},
+		{ChildKind: KindQueue, Table: 3, Link: 1, TableName: "public.jobs", LinkName: "account", TableIdent: mustTestQualifiedIdent(t, "public.jobs"), LinkIdent: mustTestIdent(t, "link", "account")},
+		{ChildKind: KindTable, Table: 20, Link: 2, TableName: "public.orders", LinkName: "buyer", TableIdent: mustTestQualifiedIdent(t, "public.orders"), LinkIdent: mustTestIdent(t, "link", "buyer"), Enforced: true},
+		{ChildKind: KindStream, Table: 4, Link: 1, TableName: "public.paid", LinkName: "account", TableIdent: mustTestQualifiedIdent(t, "public.paid"), LinkIdent: mustTestIdent(t, "link", "account")},
+		{ChildKind: KindTable, Table: 20, Link: 1, TableName: "public.orders", LinkName: "seller", TableIdent: mustTestQualifiedIdent(t, "public.orders"), LinkIdent: mustTestIdent(t, "link", "seller")},
 	} {
 		tbl.AddIncomingTableLink(l)
 	}

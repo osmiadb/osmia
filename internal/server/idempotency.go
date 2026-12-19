@@ -40,37 +40,87 @@ const (
 // the key breaks the rule of idempotency keys, or the TTL is not a valid
 // duration in its range, and with INVALID_REQUEST when the request has a
 // TTL with no key.
-func idempotencyKey(key string, ttl *durationpb.Duration, message string) (_ string, _ time.Duration, ok bool, err error) {
+func idempotencyKey(key string, ttl *durationpb.Duration, message dberr.ConstMsg) (_ string, _ time.Duration, ok bool, err error) {
+	msg := dberr.Sprintf(message)
 	if key == "" {
 		if ttl != nil {
-			//msgcheck:allow message is the name of a message of the schema of osmia.v1
-			return "", 0, false, dberr.New(reasons.InvalidRequest, "the field idempotency_ttl of "+message+" has a value, and the field idempotency_key is empty; a TTL needs a key")
+			return "", 0, false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the field idempotency_ttl of %s has a value, and the field idempotency_key is empty; a TTL needs a key", msg))
 		}
 		return "", 0, false, nil
 	}
 	if len(key) > keyMaxBytes {
-		//msgcheck:allow message is the name of a message of the schema of osmia.v1
-		return "", 0, false, dberr.New(reasons.InvalidValue, fmt.Sprintf("the field idempotency_key of %s has %d bytes, more than the limit of %d bytes of an idempotency key", message, len(key), keyMaxBytes))
+		return "", 0, false, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field idempotency_key of %s has %d bytes, more than the limit of %d bytes of an idempotency key", msg, len(key), keyMaxBytes))
 	}
 	for i := range len(key) {
 		if c := key[i]; c < ' ' || c > '~' {
-			//msgcheck:allow message is the name of a message of the schema of osmia.v1
-			return "", 0, false, dberr.New(reasons.InvalidValue, fmt.Sprintf("the field idempotency_key of %s has a byte at the position %d that is not a printable ASCII character; an idempotency key has only the characters from the space to the tilde", message, i))
+			return "", 0, false, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field idempotency_key of %s has a byte at the position %d that is not a printable ASCII character; an idempotency key has only the characters from the space to the tilde", msg, i))
 		}
 	}
 	d := ttlDefault
 	if ttl != nil {
 		if ttl.CheckValid() != nil {
-			//msgcheck:allow message is the name of a message of the schema of osmia.v1
-			return "", 0, false, dberr.New(reasons.InvalidValue, "the field idempotency_ttl of "+message+" is not a valid duration")
+			return "", 0, false, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field idempotency_ttl of %s is not a valid duration", msg))
 		}
 		d = ttl.AsDuration()
 		if d < ttlMin || d > ttlMax {
-			//msgcheck:allow message is the name of a message of the schema of osmia.v1
-			return "", 0, false, dberr.New(reasons.InvalidValue, fmt.Sprintf("the field idempotency_ttl of %s is %s, outside the range of %s to %s", message, d, ttlMin, ttlMax))
+			return "", 0, false, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field idempotency_ttl of %s is %s, outside the range of %s to %s", msg, durationMsg(d), durationMsg(ttlMin), durationMsg(ttlMax)))
 		}
 	}
 	return key, d, true, nil
+}
+
+// durationMsg formats d using Go's duration syntax without passing a raw string.
+func durationMsg(d time.Duration) dberr.Msg {
+	if d == 0 {
+		return dberr.Sprintf("0s")
+	}
+	neg := d < 0
+	var u uint64
+	if neg {
+		u = uint64(-d)
+	} else {
+		u = uint64(d)
+	}
+	sign := dberr.Sprintf("")
+	if neg {
+		sign = dberr.Sprintf("-")
+	}
+	if u < uint64(time.Second) {
+		switch {
+		case u < uint64(time.Microsecond):
+			return dberr.Sprintf("%s%dns", sign, u)
+		case u < uint64(time.Millisecond):
+			return dberr.Sprintf("%s%sµs", sign, fracMsg(u, uint64(time.Microsecond), 3))
+		default:
+			return dberr.Sprintf("%s%sms", sign, fracMsg(u, uint64(time.Millisecond), 6))
+		}
+	}
+	sec := u / uint64(time.Second)
+	ns := u % uint64(time.Second)
+	if sec < 60 {
+		return dberr.Sprintf("%s%ss", sign, fracMsg(u, uint64(time.Second), 9))
+	}
+	m := sec / 60
+	sec %= 60
+	if m < 60 {
+		return dberr.Sprintf("%s%dm%ss", sign, m, fracMsg(sec*uint64(time.Second)+ns, uint64(time.Second), 9))
+	}
+	h := m / 60
+	m %= 60
+	return dberr.Sprintf("%s%dh%dm%ss", sign, h, m, fracMsg(sec*uint64(time.Second)+ns, uint64(time.Second), 9))
+}
+
+func fracMsg(u, unit uint64, prec int) dberr.Msg {
+	whole := u / unit
+	rem := u % unit
+	if rem == 0 {
+		return dberr.Sprintf("%d", whole)
+	}
+	for prec > 0 && rem%10 == 0 {
+		rem /= 10
+		prec--
+	}
+	return dberr.Sprintf("%d.%0*d", whole, prec, rem)
 }
 
 // batchIdempotency returns the idempotency key of the batch req, whose

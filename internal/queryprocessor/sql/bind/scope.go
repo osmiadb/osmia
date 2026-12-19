@@ -309,7 +309,8 @@ func (r *relation) missingColumn(name *syntax.Ident, at int) error {
 	if r.table == nil && r.events == nil {
 		return columnNotFound(dberr.Sprintf("%s.%s", r.nameMsg(), dberr.IdentOf(name)), at)
 	}
-	return notFound(catalog.ObjectColumn, r.schema+"."+r.object+"."+name.Name)
+	colID := dberr.Qualified(dberr.Qualified(nameIdent("schema", r.schema), nameIdent("object", r.object)), dberr.IdentOf(name))
+	return catalog.NotFound(catalog.ObjectColumn, colID)
 }
 
 // columnNotFound returns the OBJECT_NOT_FOUND error of the column name, of
@@ -412,15 +413,15 @@ func (s *scope) find(parts []*syntax.Ident) (m memberRef, fields []*syntax.Ident
 // a name alone names a table of the namespace public, as in FROM.
 func (s *scope) named(parts []*syntax.Ident) (*relation, error) {
 	q := qualifier{name: parts[len(parts)-1].Name}
-	full := catalog.PublicName + "." + q.name
+	schemaID := publicNameIdent()
 	if len(parts) == 2 {
 		q.schema = parts[0].Name
-		full = q.schema + "." + q.name
+		schemaID = dberr.IdentOf(parts[0])
 	}
 	if r := s.qualified[q]; r != nil {
 		return r, nil
 	}
-	return nil, notFound(catalog.ObjectTable, full)
+	return nil, catalog.NotFound(catalog.ObjectTable, dberr.Qualified(schemaID, dberr.IdentOf(parts[len(parts)-1])))
 }
 
 // resolveRef resolves a dot-separated reference ref in scope sc to either a

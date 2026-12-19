@@ -28,7 +28,6 @@
 package cast
 
 import (
-	"fmt"
 	"unicode/utf8"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -255,9 +254,8 @@ func fixed(f Func) rule {
 
 // mismatch returns the TYPE_MISMATCH error of a CAST from the type from to
 // the type to. more is a constant that follows the message, or "".
-func mismatch(from, to types.Type, more string) error {
-	//msgcheck:allow the message holds the names of types, which hold no value of the data, and more is a constant of the callers
-	return dberr.New(reasons.TypeMismatch, fmt.Sprintf("CAST has no conversion from %s to %s%s", from, to, more))
+func mismatch(from, to types.Type, more dberr.ConstMsg) error {
+	return dberr.NewMsg(reasons.TypeMismatch, dberr.Sprintf("CAST has no conversion from %s to %s%s", dberr.IdentOf(from), dberr.IdentOf(to), dberr.Sprintf(more)))
 }
 
 // float returns the FLOAT64 value f, which a conversion of a number gives:
@@ -379,7 +377,7 @@ func bytesToString(v types.Value) (types.Value, error) {
 func bytesToJSON(v types.Value) (types.Value, error) {
 	doc, err := jsonvalue.Parse(v.AsBytes())
 	if err != nil {
-		return types.Value{}, err.DBError("the BYTES value")
+		return types.Value{}, err.DBError(dberr.Sprintf("the BYTES value"))
 	}
 	return types.JSONValue(doc), nil
 }

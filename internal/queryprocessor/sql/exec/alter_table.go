@@ -23,7 +23,7 @@ func (r *writeRun) alterTable(p *plan.AlterTable, env *bind.Env) (Result, error)
 		}
 		def = def.Clone()
 		c := &def.Columns[o.Pos]
-		if c.OriginDefault, err = access.OriginDefault(catalog.ObjectTable, p.Full, *c, v); err != nil {
+		if c.OriginDefault, err = access.OriginDefaultIdent(catalog.ObjectTable, p.Full, p.FullIdent, *c, v); err != nil {
 			return Result{}, err
 		}
 	}

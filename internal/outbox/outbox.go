@@ -115,12 +115,13 @@ type Transport interface {
 // its events, the earliest commit time of their store, and the events in the
 // order of the group.
 type Send struct {
-	Group   outboxkey.OutboxGroup
-	Kind    outboxkey.OutboxTargetKind
-	Name    string
-	Catalog logentry.LSN
-	After   time.Time
-	Events  []commitrequest.OutboxDeliverEvent
+	Group     outboxkey.OutboxGroup
+	Kind      outboxkey.OutboxTargetKind
+	Name      string
+	NameIdent dberr.Ident
+	Catalog   logentry.LSN
+	After     time.Time
+	Events    []commitrequest.OutboxDeliverEvent
 }
 
 // Receipt is what the receiver did with the events of a Send: what it did
@@ -1266,7 +1267,7 @@ func (e *Engine) send(ctx context.Context, s *sender, g outboxkey.OutboxGroup) e
 		b.after = time.Time{}
 	}
 	name := b.meta.TargetSchema + "." + b.meta.TargetName
-	rcpt, err := e.transport.Deliver(ctx, Send{Group: g, Kind: b.meta.TargetKind, Name: name, Catalog: b.catalog, After: b.after, Events: b.events})
+	rcpt, err := e.transport.Deliver(ctx, Send{Group: g, Kind: b.meta.TargetKind, Name: name, NameIdent: targetQualifiedIdent(b.meta.TargetSchema, b.meta.TargetName), Catalog: b.catalog, After: b.after, Events: b.events})
 	if err != nil {
 		return e.failed(ctx, s, g, gs, err)
 	}
@@ -1364,9 +1365,31 @@ func (e *Engine) discard(ctx context.Context, s *sender, g outboxkey.OutboxGroup
 	if meta.TargetKind == outboxkey.OutboxTargetQueue {
 		kind = dberr.Sprintf("QUEUE")
 	}
-	//msgcheck:allow the namespace and the name of an object are allowed in a log
-	e.logger.Log(ctx, events.OutboxEventDiscarded(dberr.Sprintf("%s", sh.ID()), kind, dberr.Sprintf("%s", meta.TargetSchema), dberr.Sprintf("%s", meta.TargetName), dberr.Sprintf(targetDroppedCause)))
+	shardMsg := dberr.Sprintf("unknown")
+	if sn, ok := shardmap.ShardNameOf(sh.ID()); ok {
+		shardMsg = dberr.Sprintf("%s", dberr.IdentOf(sn))
+	}
+	schemaMsg := targetSegmentMsg(meta.TargetSchema)
+	nameMsg := targetSegmentMsg(meta.TargetName)
+	e.logger.Log(ctx, events.OutboxEventDiscarded(shardMsg, kind, schemaMsg, nameMsg, dberr.Sprintf(targetDroppedCause)))
 	return nil
+}
+
+func targetSegmentMsg(s string) dberr.Msg {
+	id, ok := outboxkey.ParseTargetIdent(s)
+	if !ok {
+		return dberr.Sprintf("invalid")
+	}
+	return dberr.Sprintf("%s", dberr.IdentOf(id))
+}
+
+func targetQualifiedIdent(schema, name string) dberr.Ident {
+	s, okS := outboxkey.ParseTargetIdent(schema)
+	n, okN := outboxkey.ParseTargetIdent(name)
+	if !okS || !okN {
+		return dberr.Ident{}
+	}
+	return dberr.Qualified(dberr.IdentOf(s), dberr.IdentOf(n))
 }
 
 // upkeepStep is the step of the upkeep. It works on one shard of the pass: it

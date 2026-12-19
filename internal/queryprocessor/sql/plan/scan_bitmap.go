@@ -385,7 +385,7 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 		hc := &hopCollector{
 			path:    p,
 			target:  target,
-			pk:      &ScanRead{Table: target, Key: catalog.Key{Kind: catalog.PrimaryKeyKind}, Path: p.Name},
+			pk:      &ScanRead{Table: target, Key: catalog.Key{Kind: catalog.PrimaryKeyKind}, Path: p.Name, PathIdent: p.PathIdent()},
 			uniques: map[catalog.Key]*ScanRead{},
 			indexes: map[catalog.Key]*ScanRead{},
 		}
@@ -397,7 +397,7 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 	getHopUnique := func(hc *hopCollector, k catalog.Key, rangeCols int) *ScanRead {
 		r, ok := hc.uniques[k]
 		if !ok {
-			r = &ScanRead{Table: hc.target, Key: k, Path: hc.path.Name}
+			r = &ScanRead{Table: hc.target, Key: k, Path: hc.path.Name, PathIdent: hc.path.PathIdent()}
 			hc.uniques[k] = r
 		}
 		return use(r, !ok, rangeCols)
@@ -405,7 +405,7 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 	getHopIdx := func(hc *hopCollector, k catalog.Key, rangeCols int) *ScanRead {
 		r, ok := hc.indexes[k]
 		if !ok {
-			r = &ScanRead{Table: hc.target, Key: k, Path: hc.path.Name}
+			r = &ScanRead{Table: hc.target, Key: k, Path: hc.path.Name, PathIdent: hc.path.PathIdent()}
 			hc.indexes[k] = r
 		}
 		return use(r, !ok, rangeCols)
@@ -907,24 +907,30 @@ func keyOnlyInBitmap(e BitmapPredicate, optional bool) bool {
 		return false
 	}
 	return MatchBitmapPredicate(e, BitmapPredicateCases[bool]{
-		Optional:    func(p *OptionalPred) bool { return keyOnlyInBitmap(p.Pred, true) },
-		PK:          func(*PKPred) bool { return optional },
-		Unique:      func(*UniquePred) bool { return optional },
-		And:         func(p *AndPred) bool { return slices.ContainsFunc(p.Children, func(ch BitmapPredicate) bool { return keyOnlyInBitmap(ch, optional) }) },
-		Or:          func(p *OrPred) bool { return slices.ContainsFunc(p.Children, func(ch BitmapPredicate) bool { return keyOnlyInBitmap(ch, optional) }) },
-		Not:         func(p *NotPred) bool { return keyOnlyInBitmap(p.Child, optional) },
-		NotDistinct: func(p *NotDistinctPred) bool { return keyOnlyInBitmap(p.Eq, optional) || keyOnlyInBitmap(p.Null, optional) },
-		SemiJoin:    func(p *SemiJoinPred) bool { return keyOnlyInBitmap(p.Leaf, optional) },
-		Eq:          func(*EqPred) bool { return false },
-		In:          func(*InPred) bool { return false },
-		InQuery:     func(*InQueryPred) bool { return false },
-		InArray:     func(*InArrayPred) bool { return false },
-		Range:       func(*RangePred) bool { return false },
-		IsNull:      func(*IsNullPred) bool { return false },
-		Has:         func(*HasPred) bool { return false },
-		HasAny:      func(*HasAnyPred) bool { return false },
-		HasAll:      func(*HasAllPred) bool { return false },
-		Link:        func(*LinkPred) bool { return false },
+		Optional: func(p *OptionalPred) bool { return keyOnlyInBitmap(p.Pred, true) },
+		PK:       func(*PKPred) bool { return optional },
+		Unique:   func(*UniquePred) bool { return optional },
+		And: func(p *AndPred) bool {
+			return slices.ContainsFunc(p.Children, func(ch BitmapPredicate) bool { return keyOnlyInBitmap(ch, optional) })
+		},
+		Or: func(p *OrPred) bool {
+			return slices.ContainsFunc(p.Children, func(ch BitmapPredicate) bool { return keyOnlyInBitmap(ch, optional) })
+		},
+		Not: func(p *NotPred) bool { return keyOnlyInBitmap(p.Child, optional) },
+		NotDistinct: func(p *NotDistinctPred) bool {
+			return keyOnlyInBitmap(p.Eq, optional) || keyOnlyInBitmap(p.Null, optional)
+		},
+		SemiJoin: func(p *SemiJoinPred) bool { return keyOnlyInBitmap(p.Leaf, optional) },
+		Eq:       func(*EqPred) bool { return false },
+		In:       func(*InPred) bool { return false },
+		InQuery:  func(*InQueryPred) bool { return false },
+		InArray:  func(*InArrayPred) bool { return false },
+		Range:    func(*RangePred) bool { return false },
+		IsNull:   func(*IsNullPred) bool { return false },
+		Has:      func(*HasPred) bool { return false },
+		HasAny:   func(*HasAnyPred) bool { return false },
+		HasAll:   func(*HasAllPred) bool { return false },
+		Link:     func(*LinkPred) bool { return false },
 		TupleInQuery: func(*TupleInQueryPred) bool {
 			return false
 		},
@@ -1823,8 +1829,13 @@ func foldCompositeUniques(children []BitmapPredicate, args []*bind.Expr, t *bind
 		}
 		children = slices.DeleteFunc(children, func(ch BitmapPredicate) bool {
 			pkCols := MatchBitmapPredicate(ch, BitmapPredicateCases[int]{
-				PK:           func(p *PKPred) int { return p.KeyRangeCols },
-				NotDistinct:  func(p *NotDistinctPred) int { if isPKPred(p.Eq) && isPKPred(p.Null) { return 1 }; return 0 },
+				PK: func(p *PKPred) int { return p.KeyRangeCols },
+				NotDistinct: func(p *NotDistinctPred) int {
+					if isPKPred(p.Eq) && isPKPred(p.Null) {
+						return 1
+					}
+					return 0
+				},
 				And:          func(*AndPred) int { return 0 },
 				Or:           func(*OrPred) int { return 0 },
 				Not:          func(*NotPred) int { return 0 },

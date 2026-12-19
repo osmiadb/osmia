@@ -85,6 +85,12 @@
 // read ranges on the TableRowSpan gaps around enumerated tenants rather than
 // on row_id_counter keys, leaving rejected tenants and gaps past an early stop
 // unrecorded (tenant_enum.go).
+//
+// # Names for errors and logs
+//
+// headerName is an unexported type implementing dberr.Named. Its string field
+// is unexported and parseHeaderName accepts only 1..headerNameMaxBytes bytes of
+// [a-z0-9_-], so no external package can build one holding arbitrary text.
 package access
 
 import (
@@ -291,8 +297,7 @@ func columnError(err error, t Table, c catalog.Column) error {
 	if !errors.As(err, &e) {
 		return fmt.Errorf("encode a row of the table %d: the column %q: %w", t.Def.ID, c.Name, err)
 	}
-	//msgcheck:allow the text holds the names of a column and a table, which the rule allows
-	return e.Within(fmt.Sprintf("the value of the column %s of the table %s", c.Name, t.Name))
+	return e.WithinMsg(dberr.Sprintf("the value of the column %s of the table %s", dberr.IdentOf(c), t.NameIdent))
 }
 
 // Encode checks the values of a row that a statement writes to t, and
@@ -313,12 +318,9 @@ func Encode(t Table, values []types.Value) (Row, error) {
 		v := values[j]
 		if v.IsNull() {
 			if !allowsNull(c) {
-				//msgcheck:allow the message and the metadata hold the names of a table and a column, which the rule allows
-				return Row{}, dberr.New(reasons.NotNullViolation, fmt.Sprintf("the column %s of the table %s does not allow NULL", c.Name, t.Name),
-					//msgcheck:allow the name of a table is allowed in an error
-					dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable), dberr.Field(reasons.MetadataObjectName, t.Name),
-					//msgcheck:allow the name of a column is allowed in an error
-					dberr.Field(reasons.MetadataColumn, c.Name))
+				return Row{}, dberr.NewMsg(reasons.NotNullViolation, dberr.Sprintf("the column %s of the table %s does not allow NULL", dberr.IdentOf(c), t.NameIdent),
+					dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable), dberr.FieldIdent(reasons.MetadataObjectName, t.NameIdent),
+					dberr.FieldIdent(reasons.MetadataColumn, dberr.IdentOf(c)))
 			}
 			continue
 		}
@@ -335,12 +337,10 @@ func Encode(t Table, values []types.Value) (Row, error) {
 		return Row{}, err
 	}
 	if len(key) > KeyMaxBytes {
-		//msgcheck:allow the message holds the names of a table and a constraint and sizes, which the rule allows
-		return Row{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("the primary key %s of a row of the table %s has %d bytes, more than the limit of %d bytes of a key", def.PrimaryKey.Name, t.Name, len(key), KeyMaxBytes))
+		return Row{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the primary key %s of a row of the table %s has %d bytes, more than the limit of %d bytes of a key", dberr.IdentOf(def.PrimaryKey), t.NameIdent, len(key), KeyMaxBytes))
 	}
 	if len(value) > rowMaxBytes {
-		//msgcheck:allow the message holds the name of a table and sizes, which the rule allows
-		return Row{}, dberr.New(reasons.SizeLimitExceeded, fmt.Sprintf("a row of the table %s has %d bytes, more than the limit of %d bytes of a row", t.Name, len(value), rowMaxBytes),
+		return Row{}, dberr.NewMsg(reasons.SizeLimitExceeded, dberr.Sprintf("a row of the table %s has %d bytes, more than the limit of %d bytes of a row", t.NameIdent, len(value), rowMaxBytes),
 			dberr.Field(reasons.MetadataLimit, "row"))
 	}
 	return Row{Values: values, key: key, value: value}, nil
@@ -351,14 +351,13 @@ func Encode(t Table, values []types.Value) (Row, error) {
 // is of another tenant than the transaction.
 func (t Table) writtenTenant(values []types.Value) (tenant.Key, error) {
 	def := t.Def
-	id, err := rowTenant(def, t.Name, values)
+	id, err := rowTenant(def, t.NameIdent, values)
 	if err != nil {
 		return tenant.Key{}, err
 	}
 	if _, ok := t.Tenant.Get(); ok && def.HasTenant() && id != t.Tenant {
 		pos, _ := def.ColumnIndex(def.TenantColumn)
-		//msgcheck:allow the message holds the names of a column and a table, which the rule allows
-		return tenant.Key{}, dberr.New(reasons.TenantMismatch, fmt.Sprintf("the tenant column %s of a row of the table %s has another tenant ID than the transaction; a transaction with a tenant ID writes only the rows of its tenant", def.Columns[pos].Name, t.Name))
+		return tenant.Key{}, dberr.NewMsg(reasons.TenantMismatch, dberr.Sprintf("the tenant column %s of a row of the table %s has another tenant ID than the transaction; a transaction with a tenant ID writes only the rows of its tenant", dberr.IdentOf(def.Columns[pos]), t.NameIdent))
 	}
 	return id, nil
 }
@@ -417,7 +416,7 @@ func writes(c Change) (removed, put *Row, free bool) {
 // statement, and stops at the first failure of the account. When Apply
 // fails, tx can hold a part of the writes, and the transaction must not
 // commit.
-func Apply(tx TableWriter, acct *account.Statement, t *Table, of string, changes ...Change) error {
+func Apply(tx TableWriter, acct *account.Statement, t *Table, of dberr.ConstMsg, changes ...Change) error {
 	var c Checks
 	if err := c.Apply(tx, acct, t, of, changes...); err != nil {
 		return err
@@ -427,13 +426,10 @@ func Apply(tx TableWriter, acct *account.Statement, t *Table, of string, changes
 
 // duplicateKey returns the UNIQUE_VIOLATION error of a row of the table t,
 // whose primary key another row has. which says which row it is.
-func duplicateKey(t Table, which string) error {
-	//msgcheck:allow the message and the metadata hold the names of a table and a constraint, which the rule allows; which is built from constants and numbers
-	return dberr.New(reasons.UniqueViolation, fmt.Sprintf("%s has the primary key of another row of the table %s; the constraint %s keeps the primary key unique", which, t.Name, t.Def.PrimaryKey.Name),
-		//msgcheck:allow the name of a table is allowed in an error
-		dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable), dberr.Field(reasons.MetadataObjectName, t.Name),
-		//msgcheck:allow the name of a constraint is allowed in an error
-		dberr.Field(reasons.MetadataConstraint, t.Def.PrimaryKey.Name))
+func duplicateKey(t Table, which dberr.Msg) error {
+	return dberr.NewMsg(reasons.UniqueViolation, dberr.Sprintf("%s has the primary key of another row of the table %s; the constraint %s keeps the primary key unique", which, t.NameIdent, dberr.IdentOf(t.Def.PrimaryKey)),
+		dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable), dberr.FieldIdent(reasons.MetadataObjectName, t.NameIdent),
+		dberr.FieldIdent(reasons.MetadataConstraint, dberr.IdentOf(t.Def.PrimaryKey)))
 }
 
 // Wrote adds to the transaction the condition that the table t still exists
@@ -443,7 +439,7 @@ func duplicateKey(t Table, which string) error {
 // definition of such a table.
 func Wrote(tx TableWriter, t Table) {
 	if !tx.Wrote(catalog.DescriptorKey(t.Def.ID)) {
-		tx.Require(tableExists{id: t.Def.ID, name: t.Name})
+		tx.Require(tableExists{id: t.Def.ID, name: t.NameIdent})
 	}
 }
 
@@ -453,7 +449,7 @@ func Wrote(tx TableWriter, t Table) {
 // dropped after its snapshot, fails with OBJECT_NOT_FOUND.
 type tableExists struct {
 	id   catalog.ObjectID
-	name string
+	name dberr.Ident
 }
 
 var _ txn.WriteCondition = tableExists{}

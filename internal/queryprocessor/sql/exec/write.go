@@ -4,6 +4,7 @@ import (
 	"errors"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/drain"
@@ -48,8 +49,8 @@ import (
 // reads a row of the statement through last_insert_value().
 func (r *writeRun) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 	t := r.table(p.Table.TableRef)
-	r.tx.UseTable(t.Def.ID, p.Table.Schema, p.Table.Object)
-	if err := r.fillTenant(&p.Table.Def.ColumnSchema, p.Table.Name, p.FillsTenant); err != nil {
+	r.tx.UseTable(t.Def.ID, p.Table.Schema, p.Table.Object, p.Table.NameIdent)
+	if err := r.fillTenant(&p.Table.Def.ColumnSchema, p.Table.NameIdent, p.FillsTenant); err != nil {
 		return Result{}, err
 	}
 	if p.OnConflict != nil {
@@ -119,7 +120,7 @@ func (r *writeRun) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 }
 
 // rowsOf names the input rows of the INSERT of the plan p in the errors.
-func rowsOf(p *plan.Insert) string {
+func rowsOf(p *plan.Insert) dberr.ConstMsg {
 	if p.Source != nil {
 		return "the rows of the SELECT"
 	}
@@ -542,7 +543,7 @@ func (r *run) returned(ret plan.Returning, n uint64, rows []access.Row, env *bin
 // has no count.
 func (r *writeRun) truncateTable(p *plan.TruncateTable) (Result, error) {
 	t := r.table(p.Table.TableRef)
-	r.tx.UseTable(t.Def.ID, p.Table.Schema, p.Table.Object)
+	r.tx.UseTable(t.Def.ID, p.Table.Schema, p.Table.Object, p.Table.NameIdent)
 	if err := access.TruncateTable(r.tx, t); err != nil {
 		return Result{}, err
 	}
@@ -562,7 +563,7 @@ func (r *writeRun) truncateTable(p *plan.TruncateTable) (Result, error) {
 // else commits nothing, and has no such check. The statement has no count.
 func (r *writeRun) setAutoIncrement(p *plan.SetAutoIncrement, env *bind.Env) (Result, error) {
 	t := r.table(p.Table.TableRef)
-	r.tx.UseTable(t.Def.ID, p.Table.Schema, p.Table.Object)
+	r.tx.UseTable(t.Def.ID, p.Table.Schema, p.Table.Object, p.Table.NameIdent)
 	access.Wrote(r.tx, t)
 	col := t.Def.Columns[p.Pos]
 	v, err := p.Value.Eval(nil, env)

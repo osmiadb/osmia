@@ -62,13 +62,13 @@ func EventTenant(s catalog.StreamRef) (hasTenant bool, typeID uint64, tenantID s
 // emitted events to an object, which another transaction dropped after its
 // snapshot, fails with OBJECT_NOT_FOUND.
 func WroteStream(tx TableWriter, s catalog.StreamRef) {
-	tx.Require(eventsExist{id: s.ID, kind: s.Kind, name: s.Name})
+	tx.Require(eventsExist{id: s.ID, kind: s.Kind, name: s.NameIdent})
 }
 
 // WroteQueue adds to the transaction the condition that the Queue id, whose
 // name with its namespace is name, still exists at the commit, as
 // WroteStream does for a Stream.
-func WroteQueue(tx TableWriter, id catalog.ObjectID, name string) {
+func WroteQueue(tx TableWriter, id catalog.ObjectID, name dberr.Ident) {
 	tx.Require(eventsExist{id: id, kind: catalog.KindQueue, name: name})
 }
 
@@ -102,7 +102,7 @@ func (c dlqOwnerExists) Check(state txn.State) error {
 		return err
 	}
 	if !found {
-		return catalog.NotFound(c.o.Kind.ObjectType(), c.o.Name)
+		return catalog.NotFoundKind(c.o.Kind, c.o.NameIdent)
 	}
 	return nil
 }
@@ -113,7 +113,7 @@ func (c dlqOwnerExists) Check(state txn.State) error {
 type eventsExist struct {
 	id   catalog.ObjectID
 	kind catalog.ObjectKind
-	name string
+	name dberr.Ident
 }
 
 var _ txn.WriteCondition = eventsExist{}
@@ -129,7 +129,7 @@ func (c eventsExist) Check(state txn.State) error {
 		return err
 	}
 	if !found {
-		return catalog.NotFound(c.kind.ObjectType(), c.name)
+		return catalog.NotFoundKind(c.kind, c.name)
 	}
 	return nil
 }
@@ -196,7 +196,7 @@ func NewOutboxEvent(s catalog.StreamRef, e Event, id [16]byte) (logentry.StreamE
 			return fmt.Errorf("the %s %d has the tenant column ID %d, which is no column of its events", strings.ToLower(s.ObjectType()), s.ID, s.Events.TenantColumn)
 		}
 		c := s.Events.Columns[pos]
-		tn, err := tenant.Of(uint64(s.Events.TenantType), e.Values[pos], "the tenant column "+c.Name+" of an event of the "+strings.ToLower(s.ObjectType())+" "+s.Name)
+		tn, err := tenant.OfMsg(uint64(s.Events.TenantType), e.Values[pos], dberr.Sprintf("the tenant column %s of an event of the %s %s", dberr.IdentOf(c), dberr.IdentOf(s.Kind), s.NameIdent))
 		if err != nil {
 			return err
 		}
@@ -258,12 +258,9 @@ func checkEventColumns(s catalog.StreamRef, values []types.Value) error {
 		v := values[j]
 		if v.IsNull() {
 			if !allowsNull(c) {
-				//msgcheck:allow the message and the metadata hold the kind and the name of an object and the name of a column, which the rule allows
-				return dberr.New(reasons.NotNullViolation, fmt.Sprintf("the column %s of the %s %s does not allow NULL", c.Name, strings.ToLower(s.ObjectType()), s.Name),
-					//msgcheck:allow the type and the name of an object are allowed in an error
-					dberr.Field(reasons.MetadataObjectType, s.ObjectType()), dberr.Field(reasons.MetadataObjectName, s.Name),
-					//msgcheck:allow the name of a column is allowed in an error
-					dberr.Field(reasons.MetadataColumn, c.Name))
+				return dberr.NewMsg(reasons.NotNullViolation, dberr.Sprintf("the column %s of the %s %s does not allow NULL", dberr.IdentOf(c), dberr.IdentOf(s.Kind), s.NameIdent),
+					objectTypeField(s.ObjectType()), dberr.FieldIdent(reasons.MetadataObjectName, s.NameIdent),
+					dberr.FieldIdent(reasons.MetadataColumn, dberr.IdentOf(c)))
 			}
 			continue
 		}
@@ -272,8 +269,7 @@ func checkEventColumns(s catalog.StreamRef, values []types.Value) error {
 			if !errors.As(err, &de) {
 				return fmt.Errorf("an event of the %s %d: the column %q: %w", strings.ToLower(s.ObjectType()), s.ID, c.Name, err)
 			}
-			//msgcheck:allow the text holds the names of a column and an object, which the rule allows
-			return de.Within(fmt.Sprintf("the value of the column %s of the %s %s", c.Name, strings.ToLower(s.ObjectType()), s.Name))
+			return de.WithinMsg(dberr.Sprintf("the value of the column %s of the %s %s", dberr.IdentOf(c), dberr.IdentOf(s.Kind), s.NameIdent))
 		}
 	}
 	return nil
@@ -284,8 +280,7 @@ func checkEventColumns(s catalog.StreamRef, values []types.Value) error {
 // an event.
 func checkEventSize(s catalog.StreamRef, size int) error {
 	if size > eventMaxBytes {
-		//msgcheck:allow the message holds the kind and the name of an object and sizes, which the rule allows
-		return dberr.New(reasons.SizeLimitExceeded, fmt.Sprintf("an event of the %s %s has %d bytes of columns and headers, more than the limit of %d bytes of an event", strings.ToLower(s.ObjectType()), s.Name, size, eventMaxBytes),
+		return dberr.NewMsg(reasons.SizeLimitExceeded, dberr.Sprintf("an event of the %s %s has %d bytes of columns and headers, more than the limit of %d bytes of an event", dberr.IdentOf(s.Kind), s.NameIdent, size, eventMaxBytes),
 			dberr.Field(reasons.MetadataLimit, "event"))
 	}
 	return nil
@@ -301,13 +296,12 @@ func checkEventTenant(s catalog.StreamRef, values []types.Value) error {
 		return fmt.Errorf("the %s %d has the tenant column ID %d, which is no column of its events", strings.ToLower(s.ObjectType()), s.ID, s.Events.TenantColumn)
 	}
 	c := s.Events.Columns[pos]
-	got, err := tenant.Of(uint64(s.Events.TenantType), values[pos], "the tenant column "+c.Name+" of an event of the "+strings.ToLower(s.ObjectType())+" "+s.Name)
+	got, err := tenant.OfMsg(uint64(s.Events.TenantType), values[pos], dberr.Sprintf("the tenant column %s of an event of the %s %s", dberr.IdentOf(c), dberr.IdentOf(s.Kind), s.NameIdent))
 	if err != nil {
 		return err
 	}
 	if got != s.Tenant {
-		//msgcheck:allow the message holds the names of a column and an object, which the rule allows
-		return dberr.New(reasons.TenantMismatch, fmt.Sprintf("the tenant column %s of an event of the %s %s has another tenant ID than the transaction; a transaction with a tenant ID emits only the events of its tenant", c.Name, strings.ToLower(s.ObjectType()), s.Name))
+		return dberr.NewMsg(reasons.TenantMismatch, dberr.Sprintf("the tenant column %s of an event of the %s %s has another tenant ID than the transaction; a transaction with a tenant ID emits only the events of its tenant", dberr.IdentOf(c), dberr.IdentOf(s.Kind), s.NameIdent))
 	}
 	return nil
 }
@@ -327,6 +321,24 @@ func EventWriteSize(e logentry.StreamEvent) int {
 // lower case letter, a digit, '_', or '-'.
 func nameChar(r rune) bool {
 	return r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_' || r == '-'
+}
+
+// headerName is a validated event header name (1..headerNameMaxBytes bytes of
+// [a-z0-9_-]) that an error message may hold.
+type headerName struct {
+	s string
+}
+
+func (h headerName) IdentName() string { return h.s }
+
+func parseHeaderName(s string) (headerName, bool) {
+	if s == "" || len(s) > headerNameMaxBytes {
+		return headerName{}, false
+	}
+	if strings.IndexFunc(s, func(r rune) bool { return !nameChar(r) }) >= 0 {
+		return headerName{}, false
+	}
+	return headerName{s: s}, true
 }
 
 // checkOrderingKey checks an ordering key: 1 to orderingKeyMaxBytes bytes of
@@ -358,19 +370,18 @@ func checkHeaders(headers []logentry.StreamHeader) (int, error) {
 	}
 	n := 0
 	for i, h := range headers {
+		hn, valid := parseHeaderName(h.Name)
 		switch {
 		case i > 0 && h.Name == headers[i-1].Name:
-			//msgcheck:allow the name of a header is a name that the statement writes, as the name of a column is
-			return 0, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the event has two headers of the name %s; a header has one value", h.Name))
+			return 0, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the event has two headers of the name %s; a header has one value", dberr.IdentOf(hn)))
 		case h.Name == "":
 			return 0, dberr.New(reasons.InvalidValue, "the event has a header with an empty name")
 		case len(h.Name) > headerNameMaxBytes:
 			return 0, dberr.New(reasons.InvalidValue, fmt.Sprintf("the event has a header whose name has %d bytes, more than the limit of %d bytes", len(h.Name), headerNameMaxBytes))
-		case strings.IndexFunc(h.Name, func(r rune) bool { return !nameChar(r) }) >= 0:
+		case !valid:
 			return 0, dberr.New(reasons.InvalidValue, "the event has a header whose name has a character that a name of a header does not take; a name has the lower case letters, the digits, _, and -")
 		case !utf8.ValidString(h.Value):
-			//msgcheck:allow the name of a header is a name that the statement writes, as the name of a column is
-			return 0, dberr.New(reasons.InvalidValue, fmt.Sprintf("the value of the header %s is not valid UTF-8", h.Name))
+			return 0, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the value of the header %s is not valid UTF-8", dberr.IdentOf(hn)))
 		}
 		n += len(h.Name) + len(h.Value)
 	}

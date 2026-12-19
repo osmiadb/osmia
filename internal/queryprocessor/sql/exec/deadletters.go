@@ -162,7 +162,7 @@ func (r *run) deadLetterSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPa
 // gets its value from the commit.
 func (r *writeRun) insertDeadLetters(p *plan.InsertDeadLetters, env *bind.Env) (Result, error) {
 	owner := deadLetterOwner(p.Target)
-	if err := r.fillTenant(&p.Target.Events.ColumnSchema, p.Target.Name, p.FillsTenant); err != nil {
+	if err := r.fillTenant(&p.Target.Events.ColumnSchema, p.Target.NameIdent, p.FillsTenant); err != nil {
 		return Result{}, err
 	}
 	first := r.tx.Emits()
@@ -300,7 +300,7 @@ func (r *run) deadLetterEvent(p *plan.InsertDeadLetters, row []types.Value, env 
 	if d.Kind == catalog.KindQueue {
 		kind = catalog.KindQueue
 	}
-	ref := r.stream(catalog.StreamRef{Kind: kind, ID: d.EventsObjectID, Events: d.Events, Name: d.Name})
+	ref := r.stream(catalog.StreamRef{Kind: kind, ID: d.EventsObjectID, Events: d.Events, Name: d.Name, NameIdent: d.NameIdent})
 	ev, err := access.NewEvent(ref, e, r.lead.NewV7())
 	if err != nil {
 		return op, nil, err
@@ -343,18 +343,26 @@ func deadLetterState(op *commitrequest.ConsumerInsertDLQ, system map[int]types.V
 	}
 	counts := []struct {
 		slot int
-		name string
+		name dberr.Msg
 		into *uint64
 	}{
-		{catalog.DeliverCountColumn, "_deliver_count", &op.DeliverCount},
-		{catalog.RedriveCountColumn, "_redrive_count", &op.RedriveCount},
-		{catalog.DeferCountColumn, "_defer_count", &op.DeferCount},
+		{catalog.DeliverCountColumn, dberr.Sprintf("_deliver_count"), &op.DeliverCount},
+		{catalog.RedriveCountColumn, dberr.Sprintf("_redrive_count"), &op.RedriveCount},
+		{catalog.DeferCountColumn, dberr.Sprintf("_defer_count"), &op.DeferCount},
 	}
 	for _, c := range counts {
 		v := system[c.slot]
 		if v.IsNull() {
-			//msgcheck:allow the name of a system column is allowed in an error
-			return dberr.New(reasons.InvalidValue, fmt.Sprintf("the %s of the event is NULL; write a count, or leave out the column for its default", c.name))
+			var name dberr.Msg
+			switch c.slot {
+			case catalog.DeliverCountColumn:
+				name = dberr.Sprintf("_deliver_count")
+			case catalog.RedriveCountColumn:
+				name = dberr.Sprintf("_redrive_count")
+			default:
+				name = dberr.Sprintf("_defer_count")
+			}
+			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the %s of the event is NULL; write a count, or leave out the column for its default", name))
 		}
 		*c.into = v.AsUint64()
 	}
@@ -378,16 +386,12 @@ func checkDeadLetterEvent(p *plan.InsertDeadLetters, ref catalog.StreamRef, valu
 			if !errors.As(err, &e) {
 				return fmt.Errorf("evaluate the CHECK constraint %q of the %s %d: %w", c.Name, strings.ToLower(ref.ObjectType()), ref.ID, err)
 			}
-			//msgcheck:allow the message holds the names of a constraint and an object, which the rule allows
-			return e.Within(fmt.Sprintf("the condition of the CHECK constraint %s of the %s %s", c.Name, strings.ToLower(ref.ObjectType()), ref.Name))
+			return e.WithinMsg(dberr.Sprintf("the condition of the CHECK constraint %s of the %s %s", c.NameIdent, dberr.IdentOf(ref.Kind), ref.NameIdent))
 		}
 		if !ok {
-			//msgcheck:allow the message and the metadata hold the names of an object and of a constraint, which the rule allows
-			return dberr.New(reasons.CheckViolation, fmt.Sprintf("an event of the %s %s breaks the CHECK constraint %s", strings.ToLower(ref.ObjectType()), ref.Name, c.Name),
-				//msgcheck:allow the type and the name of an object are allowed in an error
-				dberr.Field(reasons.MetadataObjectType, ref.ObjectType()), dberr.Field(reasons.MetadataObjectName, ref.Name),
-				//msgcheck:allow the name of a constraint is allowed in an error
-				dberr.Field(reasons.MetadataConstraint, c.Name))
+			return dberr.NewMsg(reasons.CheckViolation, dberr.Sprintf("an event of the %s %s breaks the CHECK constraint %s", dberr.IdentOf(ref.Kind), ref.NameIdent, c.NameIdent),
+				objectTypeField(ref.Kind), dberr.FieldIdent(reasons.MetadataObjectName, ref.NameIdent),
+				dberr.FieldIdent(reasons.MetadataConstraint, c.NameIdent))
 		}
 	}
 	return nil

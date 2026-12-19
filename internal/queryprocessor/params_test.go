@@ -221,10 +221,17 @@ func TestNamedParamsCheckTheMapOfARequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	paramIdent := func(name string) dberr.Ident {
+		vn, err := types.ParseName("parameter", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return dberr.IdentOf(vn)
+	}
 	table := bind.ParamTable{
-		{Name: "x", ParamSpec: bind.ParamSpec{Type: nullInt, Pos: 7}, Required: true},
-		{Name: "y", ParamSpec: bind.ParamSpec{Type: types.Of(types.String), Exact: true, Pos: 30}, Required: true},
-		{Name: "z", ParamSpec: bind.ParamSpec{Type: nullInt, Pos: 40}},
+		{Name: "x", Ident: paramIdent("x"), ParamSpec: bind.ParamSpec{Type: nullInt, Pos: 7}, Required: true},
+		{Name: "y", Ident: paramIdent("y"), ParamSpec: bind.ParamSpec{Type: types.Of(types.String), Exact: true, Pos: 30}, Required: true},
+		{Name: "z", Ident: paramIdent("z"), ParamSpec: bind.ParamSpec{Type: nullInt, Pos: 40}},
 	}
 	value := func(v types.Value) bind.ParamSlot { return bind.ParamSlot{State: bind.ParamValue, Value: v} }
 	null := bind.ParamSlot{State: bind.ParamNull}

@@ -984,7 +984,7 @@ func Materialize(tx KVReader, t Table, row []types.Value, late []int) error {
 	if !slices.ContainsFunc(late, func(pos int) bool { return row[pos].IsNull() }) {
 		return nil
 	}
-	id, err := rowTenant(def, t.Name, row)
+	id, err := rowTenant(def, t.NameIdent, row)
 	if err != nil {
 		return err
 	}

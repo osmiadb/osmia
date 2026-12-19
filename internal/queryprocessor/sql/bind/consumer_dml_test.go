@@ -101,7 +101,7 @@ func TestSettleBindsItsParts(t *testing.T) {
 			t.Errorf("%s bound to %T, want *Settle", c.sql, b.Statement)
 		case s.Action != c.action || s.Receipt == nil || (s.Delay != nil) != c.delay || (s.Reason != nil) != c.reason || len(s.Subqueries) != c.subqueries:
 			t.Errorf("%s bound to the action %s, the receipt %v, the delay %v, the reason %v, and %d subqueries", c.sql, s.Action, s.Receipt, s.Delay, s.Reason, len(s.Subqueries))
-		case s.Target != (EventTarget{Kind: catalog.KindConsumer, ID: 41, Stream: 40, Schema: "public", Object: "w", Name: "public.w"}):
+		case s.Target != (EventTarget{Kind: catalog.KindConsumer, ID: 41, Stream: 40, Schema: "public", Object: "w", Name: "public.w", NameIdent: qualifiedIdent("public.w")}):
 			t.Errorf("%s bound to the target %+v, want the Consumer w of the Stream ev", c.sql, s.Target)
 		}
 		if len(b.Params) != len(c.params) {

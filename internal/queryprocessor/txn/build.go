@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
@@ -251,8 +252,8 @@ func sameExpression(a, b *catalog.Expression) bool {
 // WriteCondition is, also requires the columns that t wrote by their names:
 // the commit after a drop of one fails with OBJECT_NOT_FOUND, which names
 // the column, as the statement would, and t does not run again.
-func (t *Tx) UseColumns(def *catalog.Table, schema, object string, use ColumnUse) {
-	t.useColumns(def.ID, def.Columns, schema+"."+object, use)
+func (t *Tx) UseColumns(def *catalog.Table, schema, object string, objectIdent dberr.Ident, use ColumnUse) {
+	t.useColumns(def.ID, def.Columns, schema+"."+object, objectIdent, use)
 }
 
 // UseEventColumns records that the statement that runs uses the columns of
@@ -262,8 +263,8 @@ func (t *Tx) UseColumns(def *catalog.Table, schema, object string, use ColumnUse
 // as UseStream or UseQueue records it. The columns that t wrote by their
 // names are a condition of the commit when t wrote events of the object,
 // as the condition that the object still exists.
-func (t *Tx) UseEventColumns(id catalog.ObjectID, events *catalog.EventSchema, schema, object string, use ColumnUse) {
-	t.useColumns(id, events.Columns, schema+"."+object, use)
+func (t *Tx) UseEventColumns(id catalog.ObjectID, events *catalog.EventSchema, schema, object string, objectIdent dberr.Ident, use ColumnUse) {
+	t.useColumns(id, events.Columns, schema+"."+object, objectIdent, use)
 }
 
 // schemaUseTracker tracks catalog definitions, truncations, column parts,
@@ -324,7 +325,7 @@ func (s *schemaUseTracker) clearTruncated(key []byte) {
 
 // useColumns records the use of the columns cols of the object id, whose
 // name with its namespace is name, as UseColumns says.
-func (t *Tx) useColumns(id catalog.ObjectID, cols []catalog.Column, name string, use ColumnUse) {
+func (t *Tx) useColumns(id catalog.ObjectID, cols []catalog.Column, name string, objectIdent dberr.Ident, use ColumnUse) {
 	t.useParts(id, cols, byName, slices.Concat(use.Read, use.Written))
 	t.useParts(id, cols, byDefault, use.Defaults)
 	t.useParts(id, cols, byGenerated, use.Generated)
@@ -336,7 +337,7 @@ func (t *Tx) useColumns(id catalog.ObjectID, cols []catalog.Column, name string,
 	}
 	w, ok := t.schema.written[id]
 	if !ok {
-		w = &columnsWritten{object: name}
+		w = &columnsWritten{object: name, objectIdent: objectIdent}
 		t.schema.written[id] = w
 	}
 	for _, c := range use.Written {
@@ -346,6 +347,7 @@ func (t *Tx) useColumns(id catalog.ObjectID, cols []catalog.Column, name string,
 		}
 		w.columns = append(w.columns, c)
 		w.names = append(w.names, cols[pos].Name)
+		w.idents = append(w.idents, dberr.IdentOf(cols[pos]))
 	}
 }
 
@@ -397,9 +399,11 @@ type WriteCondition interface {
 // statements of a transaction wrote, with their names at the snapshot.
 type columnsWritten struct {
 	// object is the name of the object with its namespace.
-	object  string
-	columns []catalog.ColumnID
-	names   []string
+	object      string
+	objectIdent dberr.Ident
+	columns     []catalog.ColumnID
+	names       []string
+	idents      []dberr.Ident
 }
 
 // withColumns is a WriteCondition that also requires the columns that the
@@ -429,7 +433,7 @@ func (c withColumns) Check(state State) error {
 	}
 	for i, id := range c.written.columns {
 		if _, has := cs.ColumnIndex(id); !has {
-			return catalog.NotFound(catalog.ObjectColumn, c.written.object+"."+c.written.names[i])
+			return catalog.NotFound(catalog.ObjectColumn, dberr.Qualified(c.written.objectIdent, c.written.idents[i]))
 		}
 	}
 	return nil
@@ -498,13 +502,14 @@ type linkUse struct {
 	link      catalog.LinkID
 	tableName string
 	linkName  string
+	nameIdent dberr.Ident
 }
 
 // readName returns the name of the read of the definition of the link of
 // lu.
 func (lu linkUse) readName() catalog.ReadName {
 	schema, table := catalog.SplitName(lu.tableName)
-	return catalog.ReadName{Definition: true, ObjectType: catalog.ObjectLink, Schema: schema, Object: table + "." + lu.linkName}
+	return catalog.ReadName{Definition: true, ObjectType: catalog.ObjectLink, Schema: schema, Object: table + "." + lu.linkName, FullIdent: lu.nameIdent}
 }
 
 // changedLinks returns the conflict of the first LINK of a table, a Stream,

@@ -66,7 +66,7 @@ func consumer(name *syntax.ObjectName, c catalog.Reader) (*catalog.Consumer, cat
 		return nil, 0, "", err
 	}
 	if !found || target.Kind != catalog.KindConsumer {
-		return nil, 0, "", notFound(catalog.ObjectConsumer, nsName+"."+name.Name.Name)
+		return nil, 0, "", catalog.NotFound(catalog.ObjectConsumer, dberr.Qualified(nameIdent("schema", nsName), dberr.IdentOf(name.Name)))
 	}
 	d, found, err := c.Descriptor(target.ID)
 	if err != nil {

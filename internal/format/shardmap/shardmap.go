@@ -7,6 +7,13 @@
 // ranges [Start, End). Optional per-tenant pins override bucket routing in O(1)
 // time; unpinned tenants route by binary-searching the sorted bucket ranges in
 // O(log R) time.
+//
+// # Names for errors and logs
+//
+// ShardName implements dberr.Named. ShardNameOf accepts only canonical shard
+// IDs ("meta", "global", or "shard_<n>" with a canonical positive integer n),
+// and the underlying string field is unexported, so no other package can build
+// a ShardName holding arbitrary text.
 package shardmap
 
 import (
@@ -72,6 +79,26 @@ func IsValidDataShardID(id ids.ShardID) bool {
 	}
 	return strconv.FormatUint(n, 10) == suffix
 }
+
+// ShardName is a validated canonical shard ID that an error or a log line may
+// hold. The zero value is the empty name.
+type ShardName struct {
+	s string
+}
+
+// ShardNameOf returns id as a ShardName when id is a canonical shard ID.
+func ShardNameOf(id ids.ShardID) (ShardName, bool) {
+	if !IsValidShardID(id) {
+		return ShardName{}, false
+	}
+	return ShardName{s: string(id)}, true
+}
+
+// String returns the canonical shard ID.
+func (n ShardName) String() string { return n.s }
+
+// IdentName returns the canonical shard ID for errors and logs.
+func (n ShardName) IdentName() string { return n.s }
 
 // BucketRange assigns the half-open virtual bucket range [Start, End) to one
 // tenant Data Shard.

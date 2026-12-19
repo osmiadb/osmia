@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // typedEvents returns the definition of events with the TENANT KEY column
@@ -19,6 +20,14 @@ import (
 // CHECK constraint that the DB named, and a default LINK of invoice_id to
 // the table public.invoices (ID 30).
 func typedEvents() EventSchema {
+	pub, err := types.ParseName("schema", "public")
+	if err != nil {
+		panic(err)
+	}
+	inv, err := types.ParseName("table", "invoices")
+	if err != nil {
+		panic(err)
+	}
 	return EventSchema{
 		ColumnSchema: ColumnSchema{
 			Columns: []Column{
@@ -33,7 +42,7 @@ func typedEvents() EventSchema {
 			TenantColumn:    1,
 			TenantType:      40,
 			Checks:          []Check{{ID: 2, Name: "_amount_check", Condition: Expression{SQL: "amount >= 0"}}},
-			Links:           []Link{{ID: 1, Name: "invoice", Columns: []ColumnID{3}, TargetTable: 30, TargetSchema: "public", TargetName: "invoices"}},
+			Links:           []Link{{ID: 1, Name: "invoice", Columns: []ColumnID{3}, TargetTable: 30, TargetSchema: "public", TargetName: "invoices", TargetSchemaIdent: dberr.IdentOf(pub), TargetNameIdent: dberr.IdentOf(inv)}},
 		},
 	}
 }
@@ -210,7 +219,9 @@ func TestTheDefinitionOfEventsHasItsLimits(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s: EncodeDescriptor: %v", c.name, err)
 			}
-			err = CheckDefinition(d, "public.e", value)
+			pub, _ := types.ParseName("schema", "public")
+			ename, _ := types.ParseName("object", "e")
+			err = CheckDefinition(d, dberr.Qualified(dberr.IdentOf(pub), dberr.IdentOf(ename)), value)
 			if de, ok := errors.AsType[*dberr.Error](err); c.fits != (err == nil) || !c.fits && (!ok || de.Reason() != reasons.InvalidValue) {
 				t.Errorf("%s: CheckDefinition of the %s = %v, want fits = %t", c.name, d.Object().Kind, err, c.fits)
 			}

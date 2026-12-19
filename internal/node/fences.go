@@ -2,10 +2,10 @@ package node
 
 import (
 	"errors"
-	"uuid"
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -117,12 +117,8 @@ func (n *Node) tenantFenced(tn tenant.Key, fenceID [16]byte) error {
 	if !ok {
 		return errors.New("the tenant type of a fenced tenant has no name in the catalog")
 	}
-	id, _ := tn.Get()
 	return dberr.New(reasons.TenantFenced, "the tenant is fenced, so the request runs only with the fence_token of the fence, which it cannot carry; send it again after UNFENCE TENANT",
-		//msgcheck:allow the name of a tenant type is the name of an object
-		dberr.Field(reasons.MetadataTenantType, typeName),
-		//msgcheck:allow the metadata tenant holds the tenant ID of the request
-		dberr.Field(reasons.MetadataTenant, id),
-		//msgcheck:allow the fence ID is the public ID of a fence, which system.tenant_fences shows
-		dberr.Field(reasons.MetadataFenceId, uuid.UUID(fenceID).String()))
+		dberr.FieldIdent(reasons.MetadataTenantType, typeName),
+		dberr.FieldIdent(reasons.MetadataTenant, dberr.IdentOf(tn)),
+		dberr.FieldIdent(reasons.MetadataFenceId, dberr.IdentOf(fencetoken.NewFenceID(fenceID))))
 }

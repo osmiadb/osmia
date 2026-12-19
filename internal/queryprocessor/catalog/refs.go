@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -16,7 +18,9 @@ type TableRef struct {
 	// TableRef changes it.
 	Def *Table
 	// Name is the name of the table with its namespace, for the errors.
-	Name string
+	// NameIdent carries the validated name for errors and logs.
+	Name      string
+	NameIdent dberr.Ident
 	// Links holds what the checks of the links of a write to the table
 	// read, or nil for a statement that only reads the table, or whose
 	// table has no link and is the target of none.
@@ -51,21 +55,23 @@ type Links struct {
 // whose key that the link names (Link.TargetUnique) the constituent columns at
 // positions Columns match.
 type TableTarget struct {
-	Link    Link
-	Columns []int
-	Def     *Table
-	Name    string
+	Link      Link
+	Columns   []int
+	Def       *Table
+	Name      string
+	NameIdent dberr.Ident
 }
 
 // TableIncoming is a table-level LINK of child table Def (qualified Name) that
 // points to a parent table. Key holds the positions in the parent table of the
 // columns of the key that the link names, in their order.
 type TableIncoming struct {
-	Def     *Table
-	Name    string
-	Link    Link
-	Columns []int
-	Key     []int
+	Def       *Table
+	Name      string
+	NameIdent dberr.Ident
+	Link      Link
+	Columns   []int
+	Key       []int
 }
 
 // Touches reports whether a write of the columns at the positions written of
@@ -86,7 +92,9 @@ func LinkName(table, name string) string { return table + "." + name }
 func (t *TableTarget) ReadName() ReadName {
 	n := ReadName{ObjectType: ObjectTable}
 	n.Schema, n.Object = SplitName(t.Name)
+	n.SchemaIdent, n.ObjectIdent = splitIdent(t.Name)
 	n.KeyType, n.KeyName, n.RangeColumns = KeyName(t.Def, t.Link.TargetKeyOf(), -1)
+	n.KeyNameIdent, n.RangeColumnIdents = KeyNameIdent(t.Def, t.Link.TargetKeyOf(), -1)
 	return n
 }
 
@@ -137,13 +145,16 @@ func (in *TableIncoming) ReadNames() []ReadName {
 // column.
 func (in *TableIncoming) PKPrefixReadName() ReadName {
 	var cols []string
+	var colIdents []dberr.Ident
 	for _, pos := range in.Columns {
 		if c := in.Def.Columns[pos]; !in.Def.HasTenant() || c.ID != in.Def.TenantColumn {
 			cols = append(cols, c.Name)
+			colIdents = append(colIdents, dberr.IdentOf(c))
 		}
 	}
-	n := ReadName{ObjectType: ObjectTable, KeyType: KeyTypePrimaryKey, RangeColumns: cols}
+	n := ReadName{ObjectType: ObjectTable, KeyType: KeyTypePrimaryKey, RangeColumns: cols, RangeColumnIdents: colIdents}
 	n.Schema, n.Object = SplitName(in.Name)
+	n.SchemaIdent, n.ObjectIdent = splitIdent(in.Name)
 	return n
 }
 
@@ -151,13 +162,26 @@ func (in *TableIncoming) PKPrefixReadName() ReadName {
 // column at the position pos of the child table: of the primary key when
 // isPK is true, and of the index of the column otherwise.
 func (in *TableIncoming) ColumnReadName(pos int, isPK bool) ReadName {
-	col := in.Def.Columns[pos].Name
-	n := ReadName{ObjectType: ObjectTable, KeyType: KeyTypeIndex, KeyName: col, RangeColumns: []string{col}}
+	col := in.Def.Columns[pos]
+	colID := dberr.IdentOf(col)
+	n := ReadName{ObjectType: ObjectTable, KeyType: KeyTypeIndex, KeyName: col.Name, KeyNameIdent: colID, RangeColumns: []string{col.Name}, RangeColumnIdents: []dberr.Ident{colID}}
 	if isPK {
-		n.KeyType, n.KeyName = KeyTypePrimaryKey, ""
+		n.KeyType, n.KeyName, n.KeyNameIdent = KeyTypePrimaryKey, "", dberr.Ident{}
 	}
 	n.Schema, n.Object = SplitName(in.Name)
+	n.SchemaIdent, n.ObjectIdent = splitIdent(in.Name)
 	return n
+}
+
+func splitIdent(full string) (schema, object dberr.Ident) {
+	s, o := SplitName(full)
+	if sv, err := types.ParseName("schema", s); err == nil {
+		schema = dberr.IdentOf(sv)
+	}
+	if ov, err := types.ParseName("object", o); err == nil {
+		object = dberr.IdentOf(ov)
+	}
+	return schema, object
 }
 
 // StreamRef is a Stream or a Queue as one statement reads or writes its
@@ -173,7 +197,9 @@ type StreamRef struct {
 	// shared, so no user of it changes it.
 	Events *EventSchema
 	// Name is the name of the object with its namespace, for the errors.
-	Name string
+	// NameIdent carries the validated name for errors and logs.
+	Name      string
+	NameIdent dberr.Ident
 	// Tenant is the tenant ID of the transaction of the statement, or the
 	// zero ID when the transaction has none. With a tenant ID, the
 	// statement reads and writes the events of that tenant alone. Without

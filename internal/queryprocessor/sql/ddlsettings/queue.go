@@ -62,8 +62,7 @@ func checkDelivery(s *Schema, op Op, list []*syntax.Setting, tenant bool) (map[s
 	}
 	for _, name := range []string{"completed_max_age", "completed_max_size"} {
 		if s.written(list, name) {
-			//msgcheck:allow the message holds the name of a setting, which names no data
-			return nil, dberr.New(reasons.Unimplemented, "this server does not keep the records of completed events, and takes no setting "+name)
+			return nil, dberr.NewMsg(reasons.Unimplemented, dberr.Sprintf("this server does not keep the records of completed events, and takes no setting %s", settingMsg(name)))
 		}
 		delete(values, name)
 	}
@@ -85,11 +84,9 @@ func checkDelivery(s *Schema, op Op, list []*syntax.Setting, tenant bool) (map[s
 func checkInflight(s *Schema, list []*syntax.Setting, tenant bool) error {
 	switch {
 	case !tenant && s.written(list, "max_inflight_per_tenant"):
-		//msgcheck:allow the message holds the kind of an object, which names no data
-		return dberr.New(reasons.InvalidRequest, "a "+s.Object+" of events without TENANT KEY has no tenant, and takes max_inflight in place of max_inflight_per_tenant")
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a %s of events without TENANT KEY has no tenant, and takes max_inflight in place of max_inflight_per_tenant", objectMsg(s.Object)))
 	case tenant && s.written(list, "max_inflight"):
-		//msgcheck:allow the message holds the kind of an object, which names no data
-		return dberr.New(reasons.InvalidRequest, "a "+s.Object+" of events with TENANT KEY takes max_inflight_per_tenant in place of max_inflight")
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a %s of events with TENANT KEY takes max_inflight_per_tenant in place of max_inflight", objectMsg(s.Object)))
 	}
 	return nil
 }

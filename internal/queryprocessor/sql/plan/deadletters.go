@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
@@ -26,8 +27,10 @@ import (
 
 // The names of the columns of the events of a DLQ that narrow its read.
 var (
-	deadLetteredAtName = catalog.DeadLetterSystemColumns()[catalog.DeadLetteredAtColumn].Name
-	orderingKeyName    = catalog.EventSystemColumns()[catalog.OrderingKeyColumn].Name
+	deadLetteredAtName  = catalog.DeadLetterSystemColumns()[catalog.DeadLetteredAtColumn].Name
+	orderingKeyName     = catalog.EventSystemColumns()[catalog.OrderingKeyColumn].Name
+	deadLetteredAtIdent = catalog.DeadLetterSystemColumnIdent(catalog.DeadLetteredAtColumn)
+	orderingKeyIdent    = catalog.EventSystemColumnIdent(catalog.OrderingKeyColumn)
 )
 
 // DeadLetterKeys are the values that narrow a read of a DLQ, each fixed for
@@ -69,22 +72,26 @@ func deadLetterKeys(d bind.DeadLetters, conds []*bind.Expr, place Place) DeadLet
 
 // rangeColumns returns the columns that narrow the read of the DLQ whose
 // events are e, as EXPLAIN shows them.
-func (k DeadLetterKeys) rangeColumns(e *catalog.EventSchema) []string {
+func (k DeadLetterKeys) rangeColumns(e *catalog.EventSchema) ([]string, []dberr.Ident) {
 	var out []string
+	var idents []dberr.Ident
 	if k.Tenant.IsSome() {
 		pos, _ := e.ColumnIndex(e.TenantColumn)
 		out = append(out, e.Columns[pos].Name)
+		idents = append(idents, dberr.IdentOf(e.Columns[pos]))
 	}
 	switch {
 	case k.EventID.IsSome():
-		return append(out, eventIDName)
+		return append(out, eventIDName), append(idents, eventIDIdent)
 	case k.OrderingKey.IsSome():
 		out = append(out, orderingKeyName)
+		idents = append(idents, orderingKeyIdent)
 	}
 	if len(k.Lower)+len(k.Upper) > 0 {
 		out = append(out, deadLetteredAtName)
+		idents = append(idents, deadLetteredAtIdent)
 	}
-	return out
+	return out, idents
 }
 
 // DeadLetterScan gives the events of the DLQ of a Consumer, a Queue, or a
@@ -111,14 +118,15 @@ func (s *DeadLetterScan) Width() int {
 func (s *DeadLetterScan) ReadName() catalog.ReadName {
 	n := deadLetterReadName(s.Source)
 	n.Path = s.Source.As
-	n.RangeColumns = s.Keys.rangeColumns(s.Source.Events)
+	n.PathIdent = s.Source.AsIdent
+	n.RangeColumns, n.RangeColumnIdents = s.Keys.rangeColumns(s.Source.Events)
 	return n
 }
 
 // deadLetterReadName returns the name of a read of the DLQ d, with no range
 // and no path.
 func deadLetterReadName(d bind.DeadLetters) catalog.ReadName {
-	return catalog.ReadName{ObjectType: ownerType(d.Kind), Schema: d.Schema, Object: d.Object, KeyType: catalog.KeyTypeDeadLetteredAt}
+	return catalog.ReadName{ObjectType: ownerType(d.Kind), FullIdent: d.NameIdent, Schema: d.Schema, Object: d.Object, KeyType: catalog.KeyTypeDeadLetteredAt}
 }
 
 // ownerType returns the type of the object of the kind kind whose DLQ or
@@ -245,7 +253,7 @@ func (*InsertDeadLetters) planned() {}
 // is the source of its reads.
 func (m *DeadLetterMatch) ReadName() catalog.ReadName {
 	n := deadLetterReadName(m.Source)
-	n.RangeColumns = m.Keys.rangeColumns(m.Source.Events)
+	n.RangeColumns, n.RangeColumnIdents = m.Keys.rangeColumns(m.Source.Events)
 	return n
 }
 

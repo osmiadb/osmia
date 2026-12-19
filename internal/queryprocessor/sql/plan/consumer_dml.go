@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -27,11 +28,12 @@ func (*Settle) planned() {}
 // SEEK takes effect on the state at the commit.
 type SeekConsumer struct {
 	Subplans
-	Consumer *catalog.Consumer
-	Schema   string
-	Object   string
-	To       syntax.SeekTo
-	Value    opt.Val[bind.EvalExpr]
+	Consumer  *catalog.Consumer
+	Schema    string
+	Object    string
+	NameIdent dberr.Ident
+	To        syntax.SeekTo
+	Value     opt.Val[bind.EvalExpr]
 }
 
 func (*SeekConsumer) planned() {}

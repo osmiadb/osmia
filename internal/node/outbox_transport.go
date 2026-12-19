@@ -149,7 +149,7 @@ func (t localOutboxTransport) Deliver(ctx context.Context, s outbox.Send) (outbo
 	if err := t.n.syncer.SyncShardsTo(ctx, s.Catalog, sh.id); err != nil {
 		return outbox.Receipt{}, err
 	}
-	d := commitrequest.OutboxDeliver{Group: s.Group, Name: s.Name, Events: s.Events}
+	d := commitrequest.OutboxDeliver{Group: s.Group, Name: s.Name, NameIdent: s.NameIdent, Events: s.Events}
 	ans, err := commitOutbox(ctx, t.n, sh, s.After, func(v *catalogView) (commitrequest.StreamOp, bool, error) {
 		limits, found, err := v.targetLimits(s.Group.Target, s.Kind)
 		if err != nil || !found {
@@ -220,8 +220,7 @@ func commitOutbox(ctx context.Context, n *Node, sh *shardUnit, after time.Time, 
 		sh: sh,
 		build: func(ctx context.Context) (commitrequest.Request, bool, error) {
 			if builds == maxOutboxBuilds {
-				//msgcheck:allow the ID of a shard is the name of an object of the node
-				return commitrequest.Request{}, false, dberr.New(reasons.LeaderUnavailable, fmt.Sprintf("the catalog of shard %q changed while the server built a request of EMIT ASYNC INTO %d times; the server tries again later", sh.id, maxOutboxBuilds))
+				return commitrequest.Request{}, false, dberr.NewMsg(reasons.LeaderUnavailable, dberr.Sprintf("the catalog of shard %s changed while the server built a request of EMIT ASYNC INTO %d times; the server tries again later", shardMsg(sh.id), maxOutboxBuilds))
 			}
 			builds++
 			if err := n.waitShardCatalogApplied(ctx, sh); err != nil {

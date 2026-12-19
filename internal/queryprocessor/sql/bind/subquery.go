@@ -160,9 +160,10 @@ func (b binder) resolveOptional() {
 // UsedType is a nominal type referenced directly by a statement (such as in
 // CAST or FROM unnest).
 type UsedType struct {
-	ID     catalog.ObjectID
-	Schema string
-	Name   string
+	ID        catalog.ObjectID
+	Schema    string
+	Name      string
+	NameIdent dberr.Ident
 }
 
 // UsedLink is a LINK of a table, a Stream, or a Queue traversed by a
@@ -171,8 +172,9 @@ type UsedLink struct {
 	TableID catalog.ObjectID
 	LinkID  catalog.LinkID
 	// Table is the name of the object of the link, with its namespace.
-	Table    string
-	LinkName string
+	Table     string
+	LinkName  string
+	NameIdent dberr.Ident
 }
 
 // Nested holds the subqueries, paths, used nominal types, and used links of a

@@ -14,6 +14,9 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
+// PathIdent returns the validated identifier for p.Name.
+func (p *Path) PathIdent() dberr.Ident { return p.pathIdent }
+
 // Path is a table-reading hop of a LINK path in a statement: the read of the
 // target row by primary key for one (origin relation, path name) pair.
 type Path struct {
@@ -571,7 +574,7 @@ func evalTenantID(p *Path, tenantExpr *Expr, relName string, row []types.Value, 
 	if err != nil {
 		return "", err
 	}
-	id, err := tenant.Of(p.Target.Def.TenantTypeID(), tv, "the tenant column of a row of "+relName)
+	id, err := tenant.OfMsg(p.Target.Def.TenantTypeID(), tv, dberr.Sprintf("the tenant column of a row of %s", qualifiedIdent(relName)))
 	if err != nil {
 		return "", err
 	}
@@ -1325,7 +1328,7 @@ func (b binder) linkDefinition(id catalog.ObjectID) (*catalog.Table, error) {
 // TenantScope of the request, as useTable gives a table that a statement
 // names.
 func (b binder) pathTable(def *catalog.Table, schema, object string) Table {
-	return Table{TableRef: catalog.TableRef{Def: def, Name: schema + "." + object}, Scoped: b.scope.HasTenant, Schema: schema, Object: object, As: object}
+	return Table{TableRef: catalog.TableRef{Def: def, Name: schema + "." + object, NameIdent: dberr.Qualified(nameIdent("schema", schema), nameIdent("table", object))}, Scoped: b.scope.HasTenant, Schema: schema, Object: object, As: object}
 }
 
 // path returns the deduplicated Path of the statement for linkHandle h,

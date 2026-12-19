@@ -8,6 +8,7 @@ import (
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -33,7 +34,7 @@ func (s *databaseService) Query(ctx context.Context, req *osmiav1.QueryRequest, 
 	if err != nil {
 		return err
 	}
-	ps, err := params(req.GetParams(), "the query")
+	ps, err := params(req.GetParams(), dberr.Sprintf("the query"))
 	if err != nil {
 		return err
 	}

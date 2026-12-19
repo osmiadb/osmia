@@ -340,7 +340,7 @@ func TestDropOutboxChecksItsStatement(t *testing.T) {
 	)
 	ev, q, g := metaObjectID(t, e, "ev"), metaObjectID(t, e, "q"), metaObjectID(t, e, "g")
 	tenantOf := func(typ, id string) keyspace.Tenant {
-		k, err := e.query.ResolveTenant(t.Context(), typ, id, "the tenant of the test")
+		k, err := e.query.ResolveTenant(t.Context(), typ, id, dberr.Sprintf("the tenant of the test"))
 		if err != nil {
 			t.Fatal(err)
 		}

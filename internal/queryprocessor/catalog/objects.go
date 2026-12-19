@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // ObjectID is the ID of a catalog object, as ids defines it.
@@ -28,6 +29,15 @@ const (
 	PublicID   ObjectID = 1
 	PublicName          = "public"
 )
+
+// PublicNameIdent returns the validated identifier for the public namespace.
+func PublicNameIdent() dberr.Ident {
+	vn, err := types.ParseName("schema", PublicName)
+	if err != nil {
+		panic("catalog: invalid public namespace name: " + err.Error())
+	}
+	return dberr.IdentOf(vn)
+}
 
 // ObjectKind is the kind of an object that has a name.
 type ObjectKind uint8
@@ -62,6 +72,27 @@ func (k ObjectKind) String() string {
 		return "schedule"
 	}
 	return fmt.Sprintf("ObjectKind(%d)", uint8(k))
+}
+
+// IdentName returns the name of the kind for errors and logs.
+func (k ObjectKind) IdentName() string {
+	switch k {
+	case KindNamespace:
+		return "namespace"
+	case KindTable:
+		return "table"
+	case KindStream:
+		return "stream"
+	case KindConsumer:
+		return "consumer"
+	case KindType:
+		return "type"
+	case KindQueue:
+		return "queue"
+	case KindSchedule:
+		return "schedule"
+	}
+	return "object"
 }
 
 // ObjectType returns the type of an object of the kind k, as an error and
@@ -246,19 +277,82 @@ func DecodeIDCounter(value []byte) (ObjectID, error) {
 
 // NotFound returns the OBJECT_NOT_FOUND error of the object of the kind
 // objectType, one of the Object constants, with the canonical name name.
-func NotFound(objectType, name string) error {
-	//msgcheck:allow the message and the metadata hold the kind and the name of an object, which the rule allows
-	return dberr.New(reasons.ObjectNotFound, fmt.Sprintf("the %s %s does not exist", KindWords(objectType), name),
-		//msgcheck:allow the type of an object is a constant of the callers
-		dberr.Field(reasons.MetadataObjectType, objectType),
-		//msgcheck:allow the name of an object is allowed in an error
-		dberr.Field(reasons.MetadataObjectName, name))
+func NotFound(objectType dberr.ConstMsg, name dberr.Ident) error {
+	return dberr.NewMsg(reasons.ObjectNotFound, dberr.Sprintf("the %s %s does not exist", KindWordsMsg(string(objectType)), name),
+		objectTypeField(string(objectType)),
+		dberr.FieldIdent(reasons.MetadataObjectName, name))
+}
+
+// NotFoundKind returns the OBJECT_NOT_FOUND error of the object of kind with
+// the canonical name name.
+func NotFoundKind(kind ObjectKind, name dberr.Ident) error {
+	return dberr.NewMsg(reasons.ObjectNotFound, dberr.Sprintf("the %s %s does not exist", dberr.IdentOf(kind), name),
+		objectTypeField(kind.ObjectType()),
+		dberr.FieldIdent(reasons.MetadataObjectName, name))
+}
+
+func objectTypeField(objectType string) dberr.FieldValue {
+	switch objectType {
+	case ObjectSchema:
+		return dberr.Field(reasons.MetadataObjectType, ObjectSchema)
+	case ObjectNominalType:
+		return dberr.Field(reasons.MetadataObjectType, ObjectNominalType)
+	case ObjectTable:
+		return dberr.Field(reasons.MetadataObjectType, ObjectTable)
+	case ObjectStream:
+		return dberr.Field(reasons.MetadataObjectType, ObjectStream)
+	case ObjectQueue:
+		return dberr.Field(reasons.MetadataObjectType, ObjectQueue)
+	case ObjectConsumer:
+		return dberr.Field(reasons.MetadataObjectType, ObjectConsumer)
+	case ObjectSchedule:
+		return dberr.Field(reasons.MetadataObjectType, ObjectSchedule)
+	case ObjectColumn:
+		return dberr.Field(reasons.MetadataObjectType, ObjectColumn)
+	case ObjectLink:
+		return dberr.Field(reasons.MetadataObjectType, ObjectLink)
+	case ObjectIndex:
+		return dberr.Field(reasons.MetadataObjectType, ObjectIndex)
+	case ObjectConstraint:
+		return dberr.Field(reasons.MetadataObjectType, ObjectConstraint)
+	}
+	return dberr.Field(reasons.MetadataObjectType, "")
 }
 
 // KindWords returns the words of the kind of object objectType, one of the
 // Object constants, in a message: "token issuer" for TOKEN_ISSUER.
 func KindWords(objectType string) string {
 	return strings.ToLower(strings.ReplaceAll(objectType, "_", " "))
+}
+
+// KindWordsMsg returns the words of the kind of object objectType as a
+// dberr.Msg.
+func KindWordsMsg(objectType string) dberr.Msg {
+	switch objectType {
+	case ObjectSchema:
+		return dberr.Sprintf("schema")
+	case ObjectNominalType:
+		return dberr.Sprintf("type")
+	case ObjectTable:
+		return dberr.Sprintf("table")
+	case ObjectStream:
+		return dberr.Sprintf("stream")
+	case ObjectQueue:
+		return dberr.Sprintf("queue")
+	case ObjectConsumer:
+		return dberr.Sprintf("consumer")
+	case ObjectSchedule:
+		return dberr.Sprintf("schedule")
+	case ObjectColumn:
+		return dberr.Sprintf("column")
+	case ObjectLink:
+		return dberr.Sprintf("link")
+	case ObjectIndex:
+		return dberr.Sprintf("index")
+	case ObjectConstraint:
+		return dberr.Sprintf("constraint")
+	}
+	return dberr.Sprintf("object")
 }
 
 // Bootstrap returns the mutations of the entry that starts the catalog of a new
@@ -290,6 +384,7 @@ func Bootstrap() ([]logentry.Mutation, error) {
 // name.
 type Named[T Descriptor] struct {
 	Namespace, Name string
+	NameIdent       dberr.Ident
 	Def             T
 }
 
@@ -330,6 +425,10 @@ func ListObjects[T Listable](scan Scan, get Get) ([]Named[T], error) {
 		if ns.Kind != KindNamespace {
 			return nil
 		}
+		nsID, err := types.ParseName("schema", namespace)
+		if err != nil {
+			return err
+		}
 		return scan.Names(ns.ID, func(name string, target NameTarget) error {
 			if target.Kind != kind {
 				return nil
@@ -342,7 +441,11 @@ func ListObjects[T Listable](scan Scan, get Get) ([]Named[T], error) {
 			if !found || !ok {
 				return fmt.Errorf("the name of the %s %d names no definition of a %s", kind, target.ID, kind)
 			}
-			out = append(out, Named[T]{Namespace: namespace, Name: name, Def: def})
+			objID, err := types.ParseName("object", name)
+			if err != nil {
+				return err
+			}
+			out = append(out, Named[T]{Namespace: namespace, Name: name, NameIdent: dberr.Qualified(dberr.IdentOf(nsID), dberr.IdentOf(objID)), Def: def})
 			return nil
 		})
 	})

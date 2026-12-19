@@ -120,6 +120,40 @@ const maxAdvance = time.Duration(math.MaxInt64)
 // maxTime is the last time of a timestamp.
 var maxTime = time.Date(9999, time.December, 31, 23, 59, 59, 999_999_999, time.UTC)
 
+// AdvanceErrorKind classifies why Virtual.Advance rejected a delta.
+type AdvanceErrorKind uint8
+
+const (
+	// AdvanceNonPositive means delta was zero or negative.
+	AdvanceNonPositive AdvanceErrorKind = iota + 1
+	// AdvanceOverLimit means the total advance would exceed the limit.
+	AdvanceOverLimit
+	// AdvancePastMaxTime means the resulting time would exceed the last timestamp.
+	AdvancePastMaxTime
+)
+
+// AdvanceError reports why Virtual.Advance refused to move the clock.
+type AdvanceError struct {
+	Kind    AdvanceErrorKind
+	Delta   time.Duration
+	Limit   time.Duration
+	Total   time.Duration
+	MaxTime time.Time
+}
+
+func (e *AdvanceError) Error() string {
+	switch e.Kind {
+	case AdvanceNonPositive:
+		return fmt.Sprintf("the virtual clock moves only forward, and cannot advance by %s", e.Delta)
+	case AdvanceOverLimit:
+		return fmt.Sprintf("the virtual clock cannot advance by %s; the total advance would pass the limit of %s, and the clock has advanced by %s", e.Delta, e.Limit, e.Total)
+	case AdvancePastMaxTime:
+		return fmt.Sprintf("the virtual clock cannot advance by %s; the time after the advance would pass %s, the last time of a timestamp", e.Delta, e.MaxTime.Format(time.RFC3339Nano))
+	default:
+		return fmt.Sprintf("the virtual clock cannot advance by %s", e.Delta)
+	}
+}
+
 // Advance moves the clock forward by d, fires each timer whose deadline it
 // passed, and returns the time after the move. A frozen clock stays frozen.
 // It fails, and does not move the clock, when d is not positive, when the
@@ -127,15 +161,15 @@ var maxTime = time.Date(9999, time.December, 31, 23, 59, 59, 999_999_999, time.U
 // move would be after the last time of a timestamp.
 func (v *Virtual) Advance(d time.Duration) (Reading, error) {
 	if d <= 0 {
-		return Reading{}, fmt.Errorf("the virtual clock moves only forward, and cannot advance by %s", d)
+		return Reading{}, &AdvanceError{Kind: AdvanceNonPositive, Delta: d}
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if d > maxAdvance-v.advance {
-		return Reading{}, fmt.Errorf("the virtual clock cannot advance by %s; the total advance would pass the limit of %s, and the clock has advanced by %s", d, maxAdvance, v.advance)
+		return Reading{}, &AdvanceError{Kind: AdvanceOverLimit, Delta: d, Limit: maxAdvance, Total: v.advance}
 	}
 	if v.now().Add(d).After(maxTime) {
-		return Reading{}, fmt.Errorf("the virtual clock cannot advance by %s; the time after the advance would pass %s, the last time of a timestamp", d, maxTime.Format(time.RFC3339Nano))
+		return Reading{}, &AdvanceError{Kind: AdvancePastMaxTime, Delta: d, MaxTime: maxTime}
 	}
 	v.advance += d
 	if v.run != following {

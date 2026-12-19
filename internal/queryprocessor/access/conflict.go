@@ -51,7 +51,7 @@ func Conflict(tx TableWriter, acct *account.Statement, t Table, k catalog.Key, r
 // constraint k has the values of the row row, or nil when no row has them.
 // It reads the range of those entries in the tenant of row.
 func uniqueRowKey(tx TableWriter, acct *account.Statement, t Table, k catalog.Key, row Row) ([]byte, error) {
-	id, err := rowTenant(t.Def, t.Name, row.Values)
+	id, err := rowTenant(t.Def, t.NameIdent, row.Values)
 	if err != nil {
 		return nil, err
 	}

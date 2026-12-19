@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
@@ -40,8 +41,10 @@ import (
 
 // The names of the columns of the unsettled events that narrow a read.
 var (
-	stateName = catalog.UnsettledSystemColumns()[catalog.UnsettledStateColumn].Name
-	dueAtName = catalog.UnsettledSystemColumns()[catalog.UnsettledDueAtColumn].Name
+	stateName  = catalog.UnsettledSystemColumns()[catalog.UnsettledStateColumn].Name
+	dueAtName  = catalog.UnsettledSystemColumns()[catalog.UnsettledDueAtColumn].Name
+	stateIdent = catalog.UnsettledSystemColumnIdent(catalog.UnsettledStateColumn)
+	dueAtIdent = catalog.UnsettledSystemColumnIdent(catalog.UnsettledDueAtColumn)
 )
 
 // statePending is the value of _state of an event that waits for a
@@ -257,27 +260,33 @@ func isConstant(x *bind.Expr, s string) bool {
 
 // rangeColumns returns the columns that narrow the read of the unsettled
 // events whose events are e, as EXPLAIN shows them.
-func (k UnsettledKeys) rangeColumns(e *catalog.EventSchema) []string {
+func (k UnsettledKeys) rangeColumns(e *catalog.EventSchema) ([]string, []dberr.Ident) {
 	var out []string
+	var idents []dberr.Ident
 	if k.Tenant.IsSome() {
 		pos, _ := e.ColumnIndex(e.TenantColumn)
 		out = append(out, e.Columns[pos].Name)
+		idents = append(idents, dberr.IdentOf(e.Columns[pos]))
 	}
 	switch k.KeyType {
 	case catalog.KeyTypeOrderingKey:
 		out = append(out, orderingKeyName)
+		idents = append(idents, orderingKeyIdent)
 	case catalog.KeyTypeDeliveryState:
 		if len(k.States) > 0 || k.NotPending {
 			out = append(out, stateName)
+			idents = append(idents, stateIdent)
 		}
 		if len(k.DueLower)+len(k.DueUpper) > 0 {
 			out = append(out, dueAtName)
+			idents = append(idents, dueAtIdent)
 		}
 	}
 	if len(k.SeqLower)+len(k.SeqUpper) > 0 {
 		out = append(out, seqName)
+		idents = append(idents, seqIdent)
 	}
-	return out
+	return out, idents
 }
 
 // UnsettledScan gives the unsettled events of a Consumer, a Queue, or a
@@ -302,9 +311,10 @@ func (s *UnsettledScan) Width() int {
 // ReadName returns the name of the read of the scan s, as EXPLAIN shows it.
 // A scan is the source of its reads.
 func (s *UnsettledScan) ReadName() catalog.ReadName {
+	cols, idents := s.Keys.rangeColumns(s.Source.Events)
 	return catalog.ReadName{
-		ObjectType: ownerType(s.Source.Kind), Schema: s.Source.Schema, Object: s.Source.Object, Path: s.Source.As,
-		KeyType: s.Keys.KeyType, RangeColumns: s.Keys.rangeColumns(s.Source.Events),
+		ObjectType: ownerType(s.Source.Kind), FullIdent: s.Source.NameIdent, Schema: s.Source.Schema, Object: s.Source.Object, Path: s.Source.As, PathIdent: s.Source.AsIdent,
+		KeyType: s.Keys.KeyType, RangeColumns: cols, RangeColumnIdents: idents,
 	}
 }
 

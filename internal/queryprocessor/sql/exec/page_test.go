@@ -162,29 +162,29 @@ func (m *pageTestTxn) countRanged(k string) {
 		m.ranged[kind]++
 	}
 }
-func (m *pageTestTxn) RecordReadRange(_ catalog.ReadSource, _, _ []byte) error { return nil }
-func (m *pageTestTxn) RecordReadKey(_ catalog.ReadSource, _ []byte) error      { return nil }
-func (m *pageTestTxn) CatalogBytes() (int64, error)                            { return 0, nil }
-func (m *pageTestTxn) TenantTypes() (int, error)                               { return 0, nil }
-func (m *pageTestTxn) UseStream(catalog.ObjectID, string, string)              {}
-func (m *pageTestTxn) UseQueue(catalog.ObjectID, string, string)               {}
-func (m *pageTestTxn) UseSchedule(catalog.ObjectID, string, string)            {}
-func (m *pageTestTxn) StreamEvent([]byte, uint64) ([]byte, error)              { return nil, nil }
+func (m *pageTestTxn) RecordReadRange(_ catalog.ReadSource, _, _ []byte) error   { return nil }
+func (m *pageTestTxn) RecordReadKey(_ catalog.ReadSource, _ []byte) error        { return nil }
+func (m *pageTestTxn) CatalogBytes() (int64, error)                              { return 0, nil }
+func (m *pageTestTxn) TenantTypes() (int, error)                                 { return 0, nil }
+func (m *pageTestTxn) UseStream(catalog.ObjectID, string, string, dberr.Ident)   {}
+func (m *pageTestTxn) UseQueue(catalog.ObjectID, string, string, dberr.Ident)    {}
+func (m *pageTestTxn) UseSchedule(catalog.ObjectID, string, string, dberr.Ident) {}
+func (m *pageTestTxn) StreamEvent([]byte, uint64) ([]byte, error)                { return nil, nil }
 func (m *pageTestTxn) StreamEventAt(logentry.StreamID, []byte, uint64) ([]byte, error) {
 	return nil, nil
 }
-func (m *pageTestTxn) Emit(catalog.ObjectID, catalog.ObjectKind, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
+func (m *pageTestTxn) Emit(catalog.ObjectID, catalog.ObjectKind, string, dberr.Ident, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
 	return txn.Emitted{}, nil
 }
-func (m *pageTestTxn) Trigger(catalog.ObjectID, string, logentry.StreamEvent, bool, int) (txn.Emitted, error) {
+func (m *pageTestTxn) Trigger(catalog.ObjectID, string, dberr.Ident, logentry.StreamEvent, bool, int) (txn.Emitted, error) {
 	return txn.Emitted{}, nil
 }
-func (m *pageTestTxn) EmitAsync(catalog.ObjectID, catalog.ObjectKind, string, string, string, keyspace.Tenant, logentry.StreamEvent) (txn.Emitted, error) {
+func (m *pageTestTxn) EmitAsync(catalog.ObjectID, catalog.ObjectKind, string, string, string, dberr.Ident, dberr.Ident, dberr.Ident, keyspace.Tenant, logentry.StreamEvent) (txn.Emitted, error) {
 	return txn.Emitted{}, nil
 }
 func (m *pageTestTxn) NameReceipt(streamkey.Receipt) error { return nil }
 func (m *pageTestTxn) Cancel(streamkey.Receipt) error      { return nil }
-func (m *pageTestTxn) CancelNamed(catalog.ObjectID, catalog.ObjectKind, string, keyspace.Tenant, string) (bool, error) {
+func (m *pageTestTxn) CancelNamed(catalog.ObjectID, catalog.ObjectKind, string, dberr.Ident, keyspace.Tenant, string) (bool, error) {
 	return false, nil
 }
 func (m *pageTestTxn) Settle(commitrequest.ConsumerSettle) error { return nil }
@@ -194,18 +194,18 @@ func (m *pageTestTxn) TakeDeadLetters(txn.DeadLetterOwner, bool) (*txn.DeadLette
 func (m *pageTestTxn) InsertDeadLetter(txn.DeadLetterOwner, commitrequest.ConsumerInsertDLQ) (int, error) {
 	return 0, errors.New("the transaction of the test puts no event in a DLQ")
 }
-func (m *pageTestTxn) Seek(commitrequest.ConsumerSeek, string) error {
+func (m *pageTestTxn) Seek(commitrequest.ConsumerSeek, string, dberr.Ident) error {
 	return errors.New("the transaction of the test moves no consumer")
 }
-func (m *pageTestTxn) Emits() int                                          { return 0 }
-func (m *pageTestTxn) TruncateStream(catalog.ObjectID, string, tenant.Key) {}
-func (m *pageTestTxn) TruncateQueue(catalog.ObjectID, string, tenant.Key)  {}
-func (m *pageTestTxn) CheckLive() error                       { return nil }
-func (m *pageTestTxn) UncommittedDrainOps() []txn.DrainOp     { return nil }
-func (m *pageTestTxn) PurgeStreams(tenant.Key, bool)          {}
-func (m *pageTestTxn) FenceTenant(commitrequest.FenceStep, [16]byte) error { return nil }
-func (m *pageTestTxn) UnfenceTenant(commitrequest.UnfenceStep) error       { return nil }
-func (m *pageTestTxn) NewObjectID() (catalog.ObjectID, error)              { return 100, nil }
+func (m *pageTestTxn) Emits() int                                                       { return 0 }
+func (m *pageTestTxn) TruncateStream(catalog.ObjectID, string, dberr.Ident, tenant.Key) {}
+func (m *pageTestTxn) TruncateQueue(catalog.ObjectID, string, dberr.Ident, tenant.Key)  {}
+func (m *pageTestTxn) CheckLive() error                                                 { return nil }
+func (m *pageTestTxn) UncommittedDrainOps() []txn.DrainOp                               { return nil }
+func (m *pageTestTxn) PurgeStreams(tenant.Key, bool)                                    {}
+func (m *pageTestTxn) FenceTenant(commitrequest.FenceStep, [16]byte) error              { return nil }
+func (m *pageTestTxn) UnfenceTenant(commitrequest.UnfenceStep) error                    { return nil }
+func (m *pageTestTxn) NewObjectID() (catalog.ObjectID, error)                           { return 100, nil }
 func (m *pageTestTxn) TakeNumber(commitrequest.Mark, uint64) (uint64, error) {
 	m.nextNum++
 	return m.nextNum, nil
@@ -240,15 +240,15 @@ func (m *pageTestTxn) ClearBitmapBit(chunkKey []byte, offset uint16) error {
 	}
 	return m.Put(chunkKey, ch.Encode())
 }
-func (m *pageTestTxn) RaiseCounter(commitrequest.Mark, uint64, uint64) error  { return nil }
-func (m *pageTestTxn) RaiseOnCommit(commitrequest.Mark, uint64, uint64) error { return nil }
-func (m *pageTestTxn) UseTable(catalog.ObjectID, string, string)                {}
-func (m *pageTestTxn) UseType(catalog.ObjectID, string, string)                 {}
-func (m *pageTestTxn) UseLink(catalog.ObjectID, catalog.LinkID, string, string) {}
-func (m *pageTestTxn) DeferDDLCheck(func(catalog.Reader) error)                 {}
-func (m *pageTestTxn) UseEventColumns(catalog.ObjectID, *catalog.EventSchema, string, string, txn.ColumnUse) {
+func (m *pageTestTxn) RaiseCounter(commitrequest.Mark, uint64, uint64) error                 { return nil }
+func (m *pageTestTxn) RaiseOnCommit(commitrequest.Mark, uint64, uint64) error                { return nil }
+func (m *pageTestTxn) UseTable(catalog.ObjectID, string, string, dberr.Ident)                {}
+func (m *pageTestTxn) UseType(catalog.ObjectID, string, string, dberr.Ident)                 {}
+func (m *pageTestTxn) UseLink(catalog.ObjectID, catalog.LinkID, string, string, dberr.Ident) {}
+func (m *pageTestTxn) DeferDDLCheck(func(catalog.Reader) error)                              {}
+func (m *pageTestTxn) UseEventColumns(catalog.ObjectID, *catalog.EventSchema, string, string, dberr.Ident, txn.ColumnUse) {
 }
-func (m *pageTestTxn) UseColumns(*catalog.Table, string, string, txn.ColumnUse) {
+func (m *pageTestTxn) UseColumns(*catalog.Table, string, string, dberr.Ident, txn.ColumnUse) {
 }
 func (m *pageTestTxn) DeleteRanges(txn.Ranges) error   { return nil }
 func (m *pageTestTxn) Tenant() tenant.Key              { return m.tenant }

@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -97,7 +98,7 @@ func TestAReadByAUniqueConstraintThatReadsItsColumnsRecordsItsEntriesAlone(t *te
 func TestACoveringReadOfATenantIDThatNoValueHasReadsNoRow(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
 	batch(t, l, step("CREATE TENANT TYPE IF NOT EXISTS tk_int64 AS INT64"), step("CREATE TABLE n (tn tk_int64, id INT64, s STRING, e STRING, PRIMARY KEY (id), INDEX (s), UNIQUE (e)) TENANT KEY (tn)"))
-	seven, err := l.ResolveTenant(t.Context(), "tk_int64", "7", "the tenant of the test")
+	seven, err := l.ResolveTenant(t.Context(), "tk_int64", "7", dberr.Sprintf("the tenant of the test"))
 	if err != nil {
 		t.Fatal(err)
 	}

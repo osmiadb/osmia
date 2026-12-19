@@ -78,9 +78,8 @@ func (e *Error) Reason() reasons.Error { return reasons.InvalidValue }
 // DBError returns the error INVALID_VALUE for the text, which of names in
 // the message, such as "the parameter 2 of the statement 1". of names the
 // text by its place, and never holds a value of the data.
-func (e *Error) DBError(of string) *dberr.Error {
-	//msgcheck:allow of names a text by its place, and problem has only constants, offsets, and limits
-	return dberr.New(reasons.InvalidValue, of+" is not a valid JSON document: it "+e.problem.String())
+func (e *Error) DBError(of dberr.Msg) *dberr.Error {
+	return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("%s is not a valid JSON document: it %s", of, e.problem))
 }
 
 // textError returns the Error whose problem is problem, which holds

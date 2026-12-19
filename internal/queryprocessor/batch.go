@@ -394,8 +394,7 @@ func readOnlyStatement(parsed *syntax.Parsed) error {
 	if stmt.Kind() == statements.Select {
 		return nil
 	}
-	//msgcheck:allow the name of the kind is a constant of the list of the statements, such as INSERT
-	return dberr.New(reasons.InvalidRequest, "a read-only transaction cannot run "+parsed.Statement.Kind().Name()+"; it runs only SELECT and EXPLAIN of a SELECT")
+	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a read-only transaction cannot run %s; it runs only SELECT and EXPLAIN of a SELECT", dberr.IdentOf(parsed.Statement.Kind())))
 }
 
 // runConcurrent runs the batch b on the last committed state, at the same
@@ -721,8 +720,7 @@ func complete(out []exec.Result, f commitrequest.Finalized, fit func([]exec.Resu
 // inserted row per table and must not be nil.
 func execute(tx *txn.Tx, plans *planCache, i int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error, reuse *reusedPlan, inserts *exec.LastInserts) (exec.Result, error) {
 	if tx.Unfenced() {
-		//msgcheck:allow the name of the kind is a constant of the list of the statements, such as INSERT
-		return exec.Result{}, dberr.New(reasons.InvalidRequest, parsed.Statement.Kind().Name()+" runs after UNFENCE TENANT in the transaction; UNFENCE TENANT is the last statement of a transaction")
+		return exec.Result{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s runs after UNFENCE TENANT in the transaction; UNFENCE TENANT is the last statement of a transaction", dberr.IdentOf(parsed.Statement.Kind())))
 	}
 	acct, err := tx.BeginStatement(i)
 	if err != nil {

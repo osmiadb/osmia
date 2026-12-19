@@ -149,18 +149,16 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 // together: read_only with dry_run, and read_only or dry_run with an
 // idempotency key or TTL, which keyed says. A request with read_only or
 // dry_run commits nothing, so a record of a key would replay nothing.
-func refuseUncommitted(readOnly, dryRun, keyed bool, message string) error {
+func refuseUncommitted(readOnly, dryRun, keyed bool, message dberr.ConstMsg) error {
 	switch {
 	case readOnly && dryRun:
-		//msgcheck:allow message is the name of a message of the schema of osmia.v1
-		return dberr.New(reasons.InvalidRequest, "the fields read_only and dry_run of "+message+" are both set; a read-only transaction commits nothing already, so set one of them")
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the fields read_only and dry_run of %s are both set; a read-only transaction commits nothing already, so set one of them", dberr.Sprintf(message)))
 	case (readOnly || dryRun) && keyed:
-		field := "dry_run"
+		field := dberr.Sprintf("dry_run")
 		if readOnly {
-			field = "read_only"
+			field = dberr.Sprintf("read_only")
 		}
-		//msgcheck:allow field and message are names of a field and of a message of the schema of osmia.v1
-		return dberr.New(reasons.InvalidRequest, "the field "+field+" of "+message+" is set with an idempotency key or TTL; a transaction that commits nothing has no record to replay, so leave out idempotency_key and idempotency_ttl")
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the field %s of %s is set with an idempotency key or TTL; a transaction that commits nothing has no record to replay, so leave out idempotency_key and idempotency_ttl", field, dberr.Sprintf(message)))
 	}
 	return nil
 }
@@ -228,7 +226,7 @@ func (s *databaseService) StartJob(ctx context.Context, req *osmiav1.StartJobReq
 	if _, _, _, err := idempotencyKey(req.GetIdempotencyKey(), req.GetIdempotencyTtl(), "StartJobRequest"); err != nil {
 		return nil, err
 	}
-	ps, err := params(req.GetParams(), "the statement")
+	ps, err := params(req.GetParams(), dberr.Sprintf("the statement"))
 	if err != nil {
 		return nil, err
 	}
@@ -256,7 +254,7 @@ func (s *databaseService) ControlJob(ctx context.Context, req *osmiav1.ControlJo
 	if err != nil {
 		return nil, err
 	}
-	ps, err := params(req.GetParams(), "the statement")
+	ps, err := params(req.GetParams(), dberr.Sprintf("the statement"))
 	if err != nil {
 		return nil, err
 	}
@@ -274,7 +272,7 @@ func (s *databaseService) ControlJob(ctx context.Context, req *osmiav1.ControlJo
 // Control runs the statement of the request, of the class of operational
 // control, outside any transaction. Its response has no catalog version.
 func (s *databaseService) Control(ctx context.Context, req *osmiav1.ControlRequest) (*osmiav1.ControlResponse, error) {
-	ps, err := params(req.GetParams(), "the statement")
+	ps, err := params(req.GetParams(), dberr.Sprintf("the statement"))
 	if err != nil {
 		return nil, err
 	}
@@ -296,14 +294,13 @@ func (s *databaseService) Control(ctx context.Context, req *osmiav1.ControlReque
 // toSteps returns the steps sts of a request as the leader runs them, with
 // the index of the step in the metadata of an error. A request with no step
 // fails with INVALID_REQUEST and the message empty.
-func toSteps(sts []*osmiav1.SqlStep, empty string) ([]queryprocessor.Step, error) {
+func toSteps(sts []*osmiav1.SqlStep, empty dberr.ConstMsg) ([]queryprocessor.Step, error) {
 	if len(sts) == 0 {
-		//msgcheck:allow the callers pass constant messages
-		return nil, dberr.New(reasons.InvalidRequest, empty)
+		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf(empty))
 	}
 	steps := make([]queryprocessor.Step, len(sts))
 	for i, st := range sts {
-		step, err := toStep(st, fmt.Sprintf("the statement %d", i+1))
+		step, err := toStep(st, dberr.Sprintf("the statement %d", i+1))
 		if err != nil {
 			return nil, queryprocessor.AtStep(i, err)
 		}
@@ -324,7 +321,7 @@ func stepResults(rs []queryprocessor.Result) []*osmiav1.StepResult {
 
 // toStep returns st as the leader runs it. where names the statement in the
 // messages, such as "the statement 2".
-func toStep(st *osmiav1.SqlStep, where string) (queryprocessor.Step, error) {
+func toStep(st *osmiav1.SqlStep, where dberr.Msg) (queryprocessor.Step, error) {
 	ps, err := params(st.GetParams(), where)
 	if err != nil {
 		return queryprocessor.Step{}, err
@@ -346,7 +343,7 @@ func toStep(st *osmiav1.SqlStep, where string) (queryprocessor.Step, error) {
 // where names the statement in the messages. A nil a has no condition. An a
 // with no condition fails with INVALID_REQUEST, as an assert has one
 // condition.
-func assertion(a *osmiav1.Assertion, where string) (queryprocessor.Assertion, error) {
+func assertion(a *osmiav1.Assertion, where dberr.Msg) (queryprocessor.Assertion, error) {
 	switch c := a.GetCondition().(type) {
 	case *osmiav1.Assertion_CountEq:
 		return queryprocessor.Assertion{Condition: queryprocessor.CountEq, N: c.CountEq}, nil
@@ -359,8 +356,7 @@ func assertion(a *osmiav1.Assertion, where string) (queryprocessor.Assertion, er
 			return queryprocessor.Assertion{}, nil
 		}
 	}
-	//msgcheck:allow where names the statement by its position
-	return queryprocessor.Assertion{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the assert of %s has no condition; set one of count_eq, count_min, and count_max", where))
+	return queryprocessor.Assertion{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the assert of %s has no condition; set one of count_eq, count_min, and count_max", where))
 }
 
 // responseMaxBytes is the limit of the size of a response message that is
@@ -380,9 +376,8 @@ func fitResponse(res proto.Message) error {
 
 // unbuilt returns the UNIMPLEMENTED error of the field field of the message
 // message of osmia.v1, whose feature the server does not build.
-func unbuilt(field, message string) error {
-	//msgcheck:allow the message holds the names of fields and of a message of the schema of osmia.v1
-	return dberr.New(reasons.Unimplemented, "this server does not build the field "+field+" of "+message)
+func unbuilt(field, message dberr.ConstMsg) error {
+	return dberr.NewMsg(reasons.Unimplemented, dberr.Sprintf("this server does not build the field %s of %s", dberr.Sprintf(field), dberr.Sprintf(message)))
 }
 
 // requestTenant returns the tenant in the field tenant of a request of the
@@ -390,8 +385,8 @@ func unbuilt(field, message string) error {
 // omits it, or sets neither its type nor its id. l finds the tenant type in
 // the catalog, as tenant.Resolve says. The server checks the tenant of a
 // request here alone, and passes it on as a tenant.Key.
-func requestTenant(ctx context.Context, l *queryprocessor.Processor, k *osmiav1.TenantKey, message string) (tenant.Key, error) {
-	return l.ResolveTenant(ctx, k.GetType(), k.GetId(), "the field tenant of "+message)
+func requestTenant(ctx context.Context, l *queryprocessor.Processor, k *osmiav1.TenantKey, message dberr.ConstMsg) (tenant.Key, error) {
+	return l.ResolveTenant(ctx, k.GetType(), k.GetId(), dberr.Sprintf("the field tenant of %s", dberr.Sprintf(message)))
 }
 
 // fenceDigest returns the digest of the fence_token raw of a request of the
@@ -400,13 +395,12 @@ func requestTenant(ctx context.Context, l *queryprocessor.Processor, k *osmiav1.
 // no error and no log line can hold it. A token in a request without a
 // tenant fails with INVALID_REQUEST, as a fence holds one tenant, and a
 // token that is not a fence token fails with INVALID_VALUE.
-func fenceDigest(raw string, k *osmiav1.TenantKey, message string) (fencetoken.Digest, error) {
+func fenceDigest(raw string, k *osmiav1.TenantKey, message dberr.ConstMsg) (fencetoken.Digest, error) {
 	if raw == "" {
 		return fencetoken.Digest{}, nil
 	}
 	if k.GetType() == "" && k.GetId() == "" {
-		//msgcheck:allow message is the name of a message of the schema of osmia.v1
-		return fencetoken.Digest{}, dberr.New(reasons.InvalidRequest, "the field fence_token of "+message+" is set, and the request has no tenant; a fence token passes the fence of one tenant, so set the field tenant")
+		return fencetoken.Digest{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the field fence_token of %s is set, and the request has no tenant; a fence token passes the fence of one tenant, so set the field tenant", dberr.Sprintf(message)))
 	}
 	return fencetoken.Parse(raw)
 }

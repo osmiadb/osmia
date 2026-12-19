@@ -17,7 +17,7 @@ import (
 // bitmapIndexSpec describes one single-column bitmap index on a table.
 type bitmapIndexSpec struct {
 	id      ids.IndexID
-	what    string
+	what    dberr.Msg
 	colPos  int
 	colType types.Type
 	isArray bool
@@ -38,7 +38,7 @@ func bitmapIndexSpecs(def *catalog.Table) ([]bitmapIndexSpec, error) {
 		col := def.Columns[pos]
 		specs = append(specs, bitmapIndexSpec{
 			id:      ix.ID,
-			what:    "the index " + col.Name,
+			what:    dberr.Sprintf("the index %s", dberr.IdentOf(col)),
 			colPos:  pos,
 			colType: col.Type,
 			isArray: col.Type.Kind() == types.Array,
@@ -168,12 +168,11 @@ func diffSortedBytes(a, b [][]byte) [][]byte {
 	return out
 }
 
-func checkBitmapKeySize(t Table, what string, key []byte, which string) error {
+func checkBitmapKeySize(t Table, what dberr.Msg, key []byte, which dberr.Msg) error {
 	if len(key) <= KeyMaxBytes {
 		return nil
 	}
-	//msgcheck:allow the message holds the names of an index and a table, and sizes, which the rule allows; which is built from constants and numbers
-	return dberr.New(reasons.InvalidValue, fmt.Sprintf("%s of the table %s has an entry of %d bytes for %s, more than the limit of %d bytes of a key", what, t.Name, len(key), which, KeyMaxBytes))
+	return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("%s of the table %s has an entry of %d bytes for %s, more than the limit of %d bytes of a key", what, t.NameIdent, len(key), which, KeyMaxBytes))
 }
 
 // BitmapReverseKV is one 0x01 reverse bitmap entry (row_id -> encoded value).

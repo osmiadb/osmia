@@ -23,21 +23,21 @@ func explain(tx SchemaUseRecorder, acct *account.Statement, p *plan.Explain) (Re
 	useTables(tx, p.Of)
 	switch of := p.Of.(type) {
 	case *plan.Insert:
-		tx.UseTable(of.Table.Def.ID, of.Table.Schema, of.Table.Object)
+		tx.UseTable(of.Table.Def.ID, of.Table.Schema, of.Table.Object, of.Table.NameIdent)
 	case *plan.TruncateTable:
-		tx.UseTable(of.Table.Def.ID, of.Table.Schema, of.Table.Object)
+		tx.UseTable(of.Table.Def.ID, of.Table.Schema, of.Table.Object, of.Table.NameIdent)
 	case *plan.SetAutoIncrement:
-		tx.UseTable(of.Table.Def.ID, of.Table.Schema, of.Table.Object)
+		tx.UseTable(of.Table.Def.ID, of.Table.Schema, of.Table.Object, of.Table.NameIdent)
 	case *plan.Emit:
 		useEvents(tx, of.Stream)
 	case *plan.Cancel:
 		useTarget(tx, of.Target)
 	case *plan.TriggerSchedule:
-		tx.UseSchedule(of.Schedule.ID, of.Schedule.Schema, of.Schedule.Object)
+		tx.UseSchedule(of.Schedule.ID, of.Schedule.Schema, of.Schedule.Object, of.Schedule.NameIdent)
 	case *plan.TruncateStream:
 		useEvents(tx, of.Stream)
 	case *plan.TruncateQueue:
-		tx.UseQueue(of.ID, of.Schema, of.Object)
+		tx.UseQueue(of.ID, of.Schema, of.Object, of.NameIdent)
 	}
 	res := collected{acct: acct, rows: [][]types.Value{}}
 	for _, r := range plan.Reads(p.Of) {

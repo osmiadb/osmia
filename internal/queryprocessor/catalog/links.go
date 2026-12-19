@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -42,12 +43,14 @@ import (
 // Link is a table-level LINK on a standard table: LINK <Name> (<Columns>) TO
 // <TargetSchema>.<TargetName> [(<columns of the key>)] [ENFORCED].
 type Link struct {
-	ID           LinkID
-	Name         string
-	Columns      []ColumnID
-	TargetTable  ObjectID
-	TargetSchema string
-	TargetName   string
+	ID                LinkID
+	Name              string
+	Columns           []ColumnID
+	TargetTable       ObjectID
+	TargetSchema      string
+	TargetName        string
+	TargetSchemaIdent dberr.Ident
+	TargetNameIdent   dberr.Ident
 	// Enforced is true for LINK ... ENFORCED.
 	Enforced bool
 	// TargetUnique is the ID of the UNIQUE constraint of the target whose
@@ -58,13 +61,15 @@ type Link struct {
 // NewLink returns a Link with validated name and target table name.
 func NewLink(name types.ValidName, columns []ColumnID, targetTable ObjectID, targetSchema, targetName types.ValidName, enforced bool, targetUnique ConstraintID) Link {
 	return Link{
-		Name:         name.String(),
-		Columns:      columns,
-		TargetTable:  targetTable,
-		TargetSchema: targetSchema.String(),
-		TargetName:   targetName.String(),
-		Enforced:     enforced,
-		TargetUnique: targetUnique,
+		Name:              name.String(),
+		Columns:           columns,
+		TargetTable:       targetTable,
+		TargetSchema:      targetSchema.String(),
+		TargetName:        targetName.String(),
+		TargetSchemaIdent: dberr.IdentOf(targetSchema),
+		TargetNameIdent:   dberr.IdentOf(targetName),
+		Enforced:          enforced,
+		TargetUnique:      targetUnique,
 	}
 }
 
@@ -84,6 +89,8 @@ type IncomingTableLink struct {
 	Link         LinkID
 	TableName    string
 	LinkName     string
+	TableIdent   dberr.Ident
+	LinkIdent    dberr.Ident
 	Enforced     bool
 	TargetUnique ConstraintID
 }

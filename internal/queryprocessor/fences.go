@@ -2,7 +2,6 @@ package queryprocessor
 
 import (
 	"errors"
-	"uuid"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -122,36 +121,32 @@ func (p *Processor) fenceError(tn tenant.Key, err error) error {
 	if nerr != nil {
 		return nerr
 	}
-	id, _ := tn.Get()
-	//msgcheck:allow the name of a tenant type is the name of an object
-	fields := []dberr.FieldValue{dberr.Field(reasons.MetadataTenantType, typeName),
-		//msgcheck:allow the metadata tenant holds the tenant ID of the request
-		dberr.Field(reasons.MetadataTenant, id)}
+	fields := []dberr.FieldValue{dberr.FieldIdent(reasons.MetadataTenantType, typeName),
+		dberr.FieldIdent(reasons.MetadataTenant, dberr.IdentOf(tn))}
 	if !r.Fenced {
 		return dberr.New(reasons.TenantFenced, "the tenant is not fenced with the fence_token of the request; send the request without a fence_token, or fence the tenant first with FENCE TENANT", fields...)
 	}
-	//msgcheck:allow the fence ID is the public ID of a fence, which system.tenant_fences shows
-	fields = append(fields, dberr.Field(reasons.MetadataFenceId, uuid.UUID(r.FenceID).String()))
+	fields = append(fields, dberr.FieldIdent(reasons.MetadataFenceId, dberr.IdentOf(fencetoken.NewFenceID(r.FenceID))))
 	return dberr.New(reasons.TenantFenced, "the tenant is fenced, and the fence_token of the request does not match the fence; send the fence_token of the fence, or take the fence over with FENCE TENANT REPLACE or FORCE", fields...)
 }
 
 // tenantTypeName returns the name of the tenant type id, as <schema>.<type>,
 // in the last catalog of the Meta Shard.
-func (p *Processor) tenantTypeName(id uint64) (string, error) {
+func (p *Processor) tenantTypeName(id uint64) (dberr.Ident, error) {
 	v, err := p.router.Meta().Storage().View()
 	if err != nil {
-		return "", stateStopped()
+		return dberr.Ident{}, stateStopped()
 	}
 	names, err := catalog.Scan(v.Scan).TenantTypeNames()
 	if cerr := v.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
-		return "", err
+		return dberr.Ident{}, err
 	}
 	name, ok := names[catalog.ObjectID(id)]
 	if !ok {
-		return "", errors.New("the tenant type of the request has no name in the catalog")
+		return dberr.Ident{}, errors.New("the tenant type of the request has no name in the catalog")
 	}
 	return name, nil
 }
@@ -382,8 +377,7 @@ func checkFencePlace(parsed []*syntax.Parsed, fence fencetoken.Digest) error {
 			}
 		case *syntax.UnfenceTenant:
 			if i < len(parsed)-1 {
-				//msgcheck:allow the name of the kind is a constant of the list of the statements, such as INSERT
-				return AtStep(i+1, dberr.New(reasons.InvalidRequest, parsed[i+1].Statement.Kind().Name()+" runs after UNFENCE TENANT in the transaction; UNFENCE TENANT is the last statement of a transaction"))
+				return AtStep(i+1, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s runs after UNFENCE TENANT in the transaction; UNFENCE TENANT is the last statement of a transaction", dberr.IdentOf(parsed[i+1].Statement.Kind()))))
 			}
 		}
 	}

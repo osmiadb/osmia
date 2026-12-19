@@ -938,6 +938,36 @@ type OutboxGroupMeta struct {
 	TargetSchema, TargetName   string
 }
 
+// TargetIdent is a validated catalog identifier segment (namespace or object
+// name) for errors and logs. Its string field is unexported and
+// ParseTargetIdent accepts only 1..63 bytes of [a-z_][a-z0-9_]*.
+type TargetIdent struct {
+	s string
+}
+
+// ParseTargetIdent validates name as a catalog identifier segment: 1 to 63
+// bytes of lowercase ASCII letters, digits, and '_', with a letter or '_'
+// first.
+func ParseTargetIdent(name string) (TargetIdent, bool) {
+	if len(name) == 0 || len(name) > 63 {
+		return TargetIdent{}, false
+	}
+	for i := range len(name) {
+		c := name[i]
+		ok := ('a' <= c && c <= 'z') || c == '_' || (i > 0 && '0' <= c && c <= '9')
+		if !ok {
+			return TargetIdent{}, false
+		}
+	}
+	return TargetIdent{s: name}, true
+}
+
+// String returns the validated identifier segment.
+func (t TargetIdent) String() string { return t.s }
+
+// IdentName returns the validated identifier segment for errors and logs.
+func (t TargetIdent) IdentName() string { return t.s }
+
 // marshalDeterministic encodes msg with the deterministic encoding.
 func marshalDeterministic(msg proto.Message) ([]byte, error) {
 	return proto.MarshalOptions{Deterministic: true}.Marshal(msg)

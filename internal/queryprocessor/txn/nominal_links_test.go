@@ -14,8 +14,8 @@ func TestUseTypeRecordsDefinitionReadWithTypeMetadata(t *testing.T) {
 	if _, err := tx.BeginStatement(2); err != nil {
 		t.Fatal(err)
 	}
-	tx.UseType(42, "public", "task_id")
-	tx.UseType(42, "public", "task_id") // duplicate is deduplicated
+	tx.UseType(42, "public", "task_id", qualifiedIdent("public.task_id"))
+	tx.UseType(42, "public", "task_id", qualifiedIdent("public.task_id")) // duplicate is deduplicated
 	if err := tx.Put([]byte("\x7fx"), []byte("v")); err != nil {
 		t.Fatal(err)
 	}
@@ -70,8 +70,8 @@ func TestBuildAgainConflictsWhenUsedLinkIsDropped(t *testing.T) {
 	if _, err := tx.BeginStatement(1); err != nil {
 		t.Fatal(err)
 	}
-	tx.UseTable(7, "public", "children")
-	tx.UseLink(7, linkID, "public.children", "parent")
+	tx.UseTable(7, "public", "children", qualifiedIdent("public.children"))
+	tx.UseLink(7, linkID, "public.children", "parent", qualifiedIdent("public.children.parent"))
 	if err := tx.Put([]byte("\x7fx"), []byte("v")); err != nil {
 		t.Fatal(err)
 	}
@@ -125,8 +125,8 @@ func TestBuildAgainConflictsWhenNominalColumnChangesToBase(t *testing.T) {
 	if _, err := tx.BeginStatement(0); err != nil {
 		t.Fatal(err)
 	}
-	tx.UseTable(7, "public", "tasks")
-	tx.UseColumns(oldTbl, "public", "tasks", ColumnUse{Read: []catalog.ColumnID{1}})
+	tx.UseTable(7, "public", "tasks", qualifiedIdent("public.tasks"))
+	tx.UseColumns(oldTbl, "public", "tasks", qualifiedIdent("public.tasks"), ColumnUse{Read: []catalog.ColumnID{1}})
 	if err := tx.Put([]byte("\x7fx"), []byte("v")); err != nil {
 		t.Fatal(err)
 	}

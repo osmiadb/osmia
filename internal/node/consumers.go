@@ -44,7 +44,7 @@ type consumerSet struct {
 	catalog     logentry.LSN
 	streams     map[logentry.StreamID]*setStream
 	consumers   map[ids.ObjectID]adjudicator.Consumer
-	tenantTypes map[catalog.ObjectID]string
+	tenantTypes map[catalog.ObjectID]dberr.Ident
 	// ofTenantType holds the IDs of the Consumers of each tenant type, in
 	// increasing order.
 	ofTenantType map[ids.TenantTypeID][]ids.ObjectID
@@ -129,7 +129,7 @@ func buildConsumerSet(v *statemachine.View, global bool) (*consumerSet, error) {
 	}
 	for _, q := range queues {
 		id := q.Def.ID
-		set.consumers[id] = adjudicatorQueue(q.Def, q.Namespace+"."+q.Name)
+		set.consumers[id] = adjudicatorQueue(q.Def, q.Namespace+"."+q.Name, q.NameIdent)
 		set.streams[id] = &setStream{consumers: []ids.ObjectID{id}, columns: q.Def.Schema.Columns}
 	}
 	set.ofTenantType = map[ids.TenantTypeID][]ids.ObjectID{}
@@ -147,7 +147,7 @@ func buildConsumerSet(v *statemachine.View, global bool) (*consumerSet, error) {
 	}
 	for _, d := range schedules {
 		id := d.Def.ID
-		c, err := adjudicatorSchedule(d.Def, d.Namespace+"."+d.Name)
+		c, err := adjudicatorSchedule(d.Def, d.Namespace+"."+d.Name, d.NameIdent)
 		if err != nil {
 			return nil, err
 		}
@@ -164,7 +164,7 @@ func buildConsumerSet(v *statemachine.View, global bool) (*consumerSet, error) {
 // automatic firing: a global Queue of ticks with the ID of the Schedule,
 // whose Stream has no column. PAUSE SCHEDULE stops only the automatic
 // firing, so the deliveries of the ticks are never paused.
-func adjudicatorSchedule(d *catalog.Schedule, name string) (adjudicator.Consumer, error) {
+func adjudicatorSchedule(d *catalog.Schedule, name string, nameIdent dberr.Ident) (adjudicator.Consumer, error) {
 	rule, err := cron.Parse(d.Cron, d.TimeZone)
 	if err != nil {
 		return adjudicator.Consumer{}, fmt.Errorf("the schedule %d has the cron expression %q in the time zone %q: %w", d.ID, d.Cron, d.TimeZone, err)
@@ -174,7 +174,7 @@ func adjudicatorSchedule(d *catalog.Schedule, name string) (adjudicator.Consumer
 		return adjudicator.Consumer{}, err
 	}
 	return withDelivery(adjudicator.Consumer{
-		ID: d.ID, Stream: d.ID, Start: adjudicator.ConsumerStartLatest, IsQueue: true, Name: name,
+		ID: d.ID, Stream: d.ID, Start: adjudicator.ConsumerStartLatest, IsQueue: true, Name: name, NameIdent: nameIdent,
 		Limits: adjudicatorLimits(d.Limits()),
 		Firing: adjudicator.ScheduleFiring{Cron: rule, Paused: d.Paused, AnchorMicros: anchor},
 	}, d.DeliveryPolicy, catalog.TenantDeliveryLimits{}), nil
@@ -206,9 +206,9 @@ func adjudicatorLimits(l catalog.Limits) commitrequest.StreamLimits {
 // name, as the Adjudicator decides its deliveries: the one Consumer of its
 // Stream, with the ID of the Queue, which takes every event of the Stream
 // and holds the size limits of the Queue.
-func adjudicatorQueue(q *catalog.Queue, name string) adjudicator.Consumer {
+func adjudicatorQueue(q *catalog.Queue, name string, nameIdent dberr.Ident) adjudicator.Consumer {
 	return withDelivery(adjudicator.Consumer{
-		ID: q.ID, Stream: q.ID, TenantType: q.Schema.TenantType, Start: adjudicator.ConsumerStartLatest, IsQueue: true, Name: name,
+		ID: q.ID, Stream: q.ID, TenantType: q.Schema.TenantType, Start: adjudicator.ConsumerStartLatest, IsQueue: true, Name: name, NameIdent: nameIdent,
 		Limits: adjudicatorLimits(q.Limits()),
 		Paused: q.Paused,
 	}, q.DeliveryPolicy, q.TenantDeliveryLimits)
@@ -428,7 +428,7 @@ func (v deliveryShardView) StreamEvent(stream logentry.StreamID, pos uint64) (op
 
 func (v deliveryShardView) TenantTypeName(id ids.TenantTypeID) (string, bool) {
 	name, ok := v.set.tenantTypes[catalog.ObjectID(id)]
-	return name, ok
+	return name.String(), ok
 }
 
 func (v deliveryShardView) StreamColumns(id logentry.StreamID) ([]catalog.Column, bool) {
@@ -471,8 +471,7 @@ func (n *Node) consumerCommitOf(ctx context.Context, sh *shardUnit, op commitreq
 		},
 		aborted: func(commitrequest.Answer) error {
 			// The request did not run, so it is safe to send again.
-			//msgcheck:allow the ID of a shard is the name of an object of the node
-			return dberr.New(reasons.LeaderUnavailable, fmt.Sprintf("the leader of shard %q aborted a request of a consumer; send the request again", sh.id))
+			return dberr.NewMsg(reasons.LeaderUnavailable, dberr.Sprintf("the leader of shard %s aborted a request of a consumer; send the request again", shardMsg(sh.id)))
 		},
 		buildAgain:   waitCatalog(n, sh),
 		committed:    committedOnly,

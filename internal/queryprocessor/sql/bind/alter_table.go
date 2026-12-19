@@ -13,8 +13,10 @@ import (
 // the table before and after the statement, and the definitions of the
 // other tables that the statement changes with it.
 type AlterTable struct {
-	// Full is the name of the table with its namespace.
-	Full string
+	// Full is the name of the table with its namespace. FullIdent carries
+	// the validated qualified name for errors and logs.
+	Full      string
+	FullIdent dberr.Ident
 	// Old is the definition of the table before the statement, and Def the
 	// definition after it, with the same object ID.
 	Old, Def *catalog.Table
@@ -147,7 +149,7 @@ func (b binder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &AlterTable{Full: a.full, Old: t, Def: def, Peers: a.peers, Events: a.events, Origin: a.origin, Rename: a.rename, CheckLinks: a.checkLinks}, nil
+	return &AlterTable{Full: a.full, FullIdent: qualifiedIdent(a.full), Old: t, Def: def, Peers: a.peers, Events: a.events, Origin: a.origin, Rename: a.rename, CheckLinks: a.checkLinks}, nil
 }
 
 // unbuiltAction returns the UNIMPLEMENTED error of the action of s, which

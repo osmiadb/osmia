@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
@@ -33,7 +34,7 @@ func mustParseTenant(t testing.TB, p *Processor, tnStr string) tenant.Key {
 	if tnStr == "" {
 		return tenant.Key{}
 	}
-	tn, err := p.ResolveTenant(context.Background(), querygen.TenantType, tnStr, "the tenant of the test")
+	tn, err := p.ResolveTenant(context.Background(), querygen.TenantType, tnStr, dberr.Sprintf("the tenant of the test"))
 	if err != nil {
 		t.Fatalf("parse tenant %q: %v", tnStr, err)
 	}
@@ -46,7 +47,7 @@ func mustParseTenant(t testing.TB, p *Processor, tnStr string) tenant.Key {
 func qgTenantType(t testing.TB, e *multiEnv) uint64 {
 	t.Helper()
 	e.tenantType = querygen.TenantType
-	if tn, err := e.query.ResolveTenant(context.Background(), querygen.TenantType, "x", "the tenant of the test"); err == nil {
+	if tn, err := e.query.ResolveTenant(context.Background(), querygen.TenantType, "x", dberr.Sprintf("the tenant of the test")); err == nil {
 		return tn.TypeID()
 	}
 	e.ddl(step("CREATE TENANT TYPE IF NOT EXISTS " + querygen.TenantType + " AS STRING"))

@@ -258,9 +258,9 @@ func (r *writeRun) createQueue(p *plan.CreateQueue) (Result, error) {
 // a TRUNCATE STREAM. The commit fails with OBJECT_NOT_FOUND when the Queue
 // is gone.
 func (r *writeRun) truncateQueue(p *plan.TruncateQueue) (Result, error) {
-	r.tx.UseQueue(p.ID, p.Schema, p.Object)
-	r.tx.TruncateQueue(p.ID, p.Name, r.tx.Tenant())
-	access.WroteQueue(r.tx, p.ID, p.Name)
+	r.tx.UseQueue(p.ID, p.Schema, p.Object, p.NameIdent)
+	r.tx.TruncateQueue(p.ID, p.Name, p.NameIdent, r.tx.Tenant())
+	access.WroteQueue(r.tx, p.ID, p.NameIdent)
 	return Result{}, nil
 }
 
@@ -270,8 +270,8 @@ func (r *writeRun) truncateQueue(p *plan.TruncateQueue) (Result, error) {
 // events. The statement has no count.
 func (r *writeRun) truncateStream(p *plan.TruncateStream) (Result, error) {
 	s := p.Stream
-	r.tx.UseStream(s.ID, s.Schema, s.Object)
-	r.tx.TruncateStream(s.ID, s.Name, r.tx.Tenant())
+	r.tx.UseStream(s.ID, s.Schema, s.Object, s.NameIdent)
+	r.tx.TruncateStream(s.ID, s.Name, s.NameIdent, r.tx.Tenant())
 	access.WroteStream(r.tx, s.StreamRef)
 	return Result{}, nil
 }
@@ -280,10 +280,10 @@ func (r *writeRun) truncateStream(p *plan.TruncateStream) (Result, error) {
 // Stream or the Queue s.
 func useEvents(tx SchemaUseRecorder, s bind.Stream) {
 	if s.Kind == catalog.KindQueue {
-		tx.UseQueue(s.ID, s.Schema, s.Object)
+		tx.UseQueue(s.ID, s.Schema, s.Object, s.NameIdent)
 		return
 	}
-	tx.UseStream(s.ID, s.Schema, s.Object)
+	tx.UseStream(s.ID, s.Schema, s.Object, s.NameIdent)
 }
 
 // visibleMaxMicros is the longest period of VISIBLE AFTER, and the latest
@@ -311,7 +311,7 @@ func (r *writeRun) emit(p *plan.Emit, env *bind.Env) (Result, error) {
 	}
 	s := p.Stream
 	useEvents(r.tx, s)
-	if err := r.fillTenant(&p.Stream.Events.ColumnSchema, p.Stream.Name, p.FillsTenant); err != nil {
+	if err := r.fillTenant(&p.Stream.Events.ColumnSchema, p.Stream.NameIdent, p.FillsTenant); err != nil {
 		return Result{}, err
 	}
 	first := r.tx.Emits()
@@ -381,7 +381,7 @@ func (r *writeRun) emitAsync(p *plan.Emit, env *bind.Env) (Result, error) {
 				return nil, false, err
 			}
 		}
-		if _, err := r.tx.EmitAsync(s.ID, s.Kind, s.Name, s.Schema, s.Object, dst, e); err != nil {
+		if _, err := r.tx.EmitAsync(s.ID, s.Kind, s.Name, s.Schema, s.Object, s.NameIdent, s.SchemaIdent, s.ObjectIdent, dst, e); err != nil {
 			return nil, false, err
 		}
 		return values, true, nil
@@ -661,16 +661,12 @@ func checkEvent(p *plan.Emit, values []types.Value, env *bind.Env) error {
 			if !errors.As(err, &e) {
 				return fmt.Errorf("evaluate the CHECK constraint %q of the %s %d: %w", c.Name, strings.ToLower(s.ObjectType()), s.ID, err)
 			}
-			//msgcheck:allow the message holds the names of a constraint and an object, which the rule allows
-			return e.Within(fmt.Sprintf("the condition of the CHECK constraint %s of the %s %s", c.Name, strings.ToLower(s.ObjectType()), s.Name))
+			return e.WithinMsg(dberr.Sprintf("the condition of the CHECK constraint %s of the %s %s", c.NameIdent, dberr.IdentOf(s.Kind), s.NameIdent))
 		}
 		if !ok {
-			//msgcheck:allow the message and the metadata hold the names of an object and of a constraint, which the rule allows
-			return dberr.New(reasons.CheckViolation, fmt.Sprintf("an event of the %s %s breaks the CHECK constraint %s", strings.ToLower(s.ObjectType()), s.Name, c.Name),
-				//msgcheck:allow the type and the name of an object are allowed in an error
-				dberr.Field(reasons.MetadataObjectType, s.ObjectType()), dberr.Field(reasons.MetadataObjectName, s.Name),
-				//msgcheck:allow the name of a constraint is allowed in an error
-				dberr.Field(reasons.MetadataConstraint, c.Name))
+			return dberr.NewMsg(reasons.CheckViolation, dberr.Sprintf("an event of the %s %s breaks the CHECK constraint %s", dberr.IdentOf(s.Kind), s.NameIdent, c.NameIdent),
+				objectTypeField(s.Kind), dberr.FieldIdent(reasons.MetadataObjectName, s.NameIdent),
+				dberr.FieldIdent(reasons.MetadataConstraint, c.NameIdent))
 		}
 	}
 	return nil
@@ -719,7 +715,7 @@ func EmitEvent(tx Txn, lead Leader, s catalog.StreamRef, e logentry.StreamEvent,
 			return txn.Emitted{}, err
 		}
 	}
-	return tx.Emit(s.ID, s.Kind, s.Name, e, sch, access.EventWriteSize(e))
+	return tx.Emit(s.ID, s.Kind, s.Name, s.NameIdent, e, sch, access.EventWriteSize(e))
 }
 
 // checkEventName checks the name of an event: 1 to eventNameMaxBytes bytes
@@ -766,10 +762,10 @@ func (r *writeRun) cancel(p *plan.Cancel, env *bind.Env) (Result, error) {
 // Stream or the Queue t.
 func useTarget(tx SchemaUseRecorder, t bind.EventTarget) {
 	if t.Kind == catalog.KindQueue {
-		tx.UseQueue(t.ID, t.Schema, t.Object)
+		tx.UseQueue(t.ID, t.Schema, t.Object, t.NameIdent)
 		return
 	}
-	tx.UseStream(t.ID, t.Schema, t.Object)
+	tx.UseStream(t.ID, t.Schema, t.Object, t.NameIdent)
 }
 
 // cancelReceipt gives tx the deletion of the scheduled event of the Stream
@@ -792,8 +788,7 @@ func cancelReceipt(tx Txn, t bind.EventTarget, s string) error {
 		return err
 	}
 	if rc.Kind != streamkey.ReceiptScheduled || catalog.ObjectID(rc.ObjectID) != t.ID {
-		//msgcheck:allow the message holds the name of a stream or a queue, which the rule allows
-		return dberr.New(reasons.ReceiptInvalid, fmt.Sprintf("the receipt of CANCEL is not the receipt of a scheduled event of %s", t.Name))
+		return dberr.NewMsg(reasons.ReceiptInvalid, dberr.Sprintf("the receipt of CANCEL is not the receipt of a scheduled event of %s", t.NameIdent))
 	}
 	return tx.Cancel(rc)
 }
@@ -841,7 +836,7 @@ func (r *writeRun) cancelNamed(p *plan.Cancel, env *bind.Env) (Result, error) {
 	if has {
 		tn = keyspace.ForTenant(ids.TenantTypeID(typeID), id)
 	}
-	canceled, err := r.tx.CancelNamed(p.Target.ID, p.Target.Kind, p.Target.Name, tn, name)
+	canceled, err := r.tx.CancelNamed(p.Target.ID, p.Target.Kind, p.Target.Name, p.Target.NameIdent, tn, name)
 	if err != nil || !canceled {
 		return Result{}, err
 	}

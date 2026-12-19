@@ -325,7 +325,7 @@ func executeTx(l *Processor, ctx context.Context, tn tenant.Key, steps []Step, f
 // tkString returns the tenant of the tenant ID id of the tenant type
 // tk_string, which the tests create, as the catalog of l has it.
 func tkString(l *Processor, id string) (tenant.Key, error) {
-	return l.ResolveTenant(context.Background(), "tk_string", id, "the tenant of the test")
+	return l.ResolveTenant(context.Background(), "tk_string", id, dberr.Sprintf("the tenant of the test"))
 }
 
 // tkStringID returns the object ID of the tenant type tk_string in the

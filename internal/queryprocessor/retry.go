@@ -3,7 +3,6 @@ package queryprocessor
 import (
 	"context"
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -141,14 +140,13 @@ func (p *Processor) failLong(ctx context.Context, b *batchRun, limit time.Durati
 	if err := p.again(s, *b); err != nil {
 		return abort(tx, err)
 	}
-	message := fmt.Sprintf("the batch conflicted with other transactions in each of its %d runs, and its last run took %s, at or over the limit of %s for a batch that the server runs alone", b.runs, b.took, limit)
-	if read := conflictRead(b.read); read != "" && b.read.InStep {
-		message += fmt.Sprintf("; in the last run, a transaction that committed after its snapshot wrote into %s of the statement %d", read, b.read.Step+1)
-	} else if read != "" {
-		message += "; in the last run, a transaction that committed after its snapshot wrote into " + read
+	msg := dberr.Sprintf("the batch conflicted with other transactions in each of its %d runs, and its last run took %s, at or over the limit of %s for a batch that the server runs alone", b.runs, durationMsg(b.took), durationMsg(limit))
+	if read, ok := conflictRead(b.read); ok && b.read.InStep {
+		msg = dberr.Sprintf("%s; in the last run, a transaction that committed after its snapshot wrote into %s of the statement %d", msg, read, b.read.Step+1)
+	} else if ok {
+		msg = dberr.Sprintf("%s; in the last run, a transaction that committed after its snapshot wrote into %s", msg, read)
 	}
-	//msgcheck:allow the message holds numbers, durations, and the words that name a table, a key, and columns, which an error can hold
-	return abort(tx, dberr.New(reasons.TxConflict, message, conflictFields(b.read, b)...))
+	return abort(tx, dberr.NewMsg(reasons.TxConflict, msg, conflictFields(b.read, b)...))
 }
 
 // failAloneConflict fails the batch b with TX_CONFLICT. b conflicted in each
@@ -165,12 +163,65 @@ func (p *Processor) failAloneConflict(ctx context.Context, b *batchRun) error {
 	if err := p.again(s, *b); err != nil {
 		return abort(tx, err)
 	}
-	message := fmt.Sprintf("the batch conflicted with other transactions in each of its %d runs alone", aloneSharedRetries)
-	if read := conflictRead(b.read); read != "" && b.read.InStep {
-		message += fmt.Sprintf("; in the last run, a transaction that committed after its snapshot wrote into %s of the statement %d", read, b.read.Step+1)
-	} else if read != "" {
-		message += "; in the last run, a transaction that committed after its snapshot wrote into " + read
+	msg := dberr.Sprintf("the batch conflicted with other transactions in each of its %d runs alone", aloneSharedRetries)
+	if read, ok := conflictRead(b.read); ok && b.read.InStep {
+		msg = dberr.Sprintf("%s; in the last run, a transaction that committed after its snapshot wrote into %s of the statement %d", msg, read, b.read.Step+1)
+	} else if ok {
+		msg = dberr.Sprintf("%s; in the last run, a transaction that committed after its snapshot wrote into %s", msg, read)
 	}
-	//msgcheck:allow the message holds numbers and the words that name a table, a key, and columns, which an error can hold
-	return abort(tx, dberr.New(reasons.TxConflict, message, conflictFields(b.read, b)...))
+	return abort(tx, dberr.NewMsg(reasons.TxConflict, msg, conflictFields(b.read, b)...))
+}
+
+// durationMsg formats d using Go's duration syntax without passing a raw string.
+func durationMsg(d time.Duration) dberr.Msg {
+	if d == 0 {
+		return dberr.Sprintf("0s")
+	}
+	neg := d < 0
+	var u uint64
+	if neg {
+		u = uint64(-d)
+	} else {
+		u = uint64(d)
+	}
+	sign := dberr.Sprintf("")
+	if neg {
+		sign = dberr.Sprintf("-")
+	}
+	if u < uint64(time.Second) {
+		switch {
+		case u < uint64(time.Microsecond):
+			return dberr.Sprintf("%s%dns", sign, u)
+		case u < uint64(time.Millisecond):
+			return dberr.Sprintf("%s%sµs", sign, fracMsg(u, uint64(time.Microsecond), 3))
+		default:
+			return dberr.Sprintf("%s%sms", sign, fracMsg(u, uint64(time.Millisecond), 6))
+		}
+	}
+	sec := u / uint64(time.Second)
+	ns := u % uint64(time.Second)
+	if sec < 60 {
+		return dberr.Sprintf("%s%ss", sign, fracMsg(u, uint64(time.Second), 9))
+	}
+	m := sec / 60
+	sec %= 60
+	if m < 60 {
+		return dberr.Sprintf("%s%dm%ss", sign, m, fracMsg(sec*uint64(time.Second)+ns, uint64(time.Second), 9))
+	}
+	h := m / 60
+	m %= 60
+	return dberr.Sprintf("%s%dh%dm%ss", sign, h, m, fracMsg(sec*uint64(time.Second)+ns, uint64(time.Second), 9))
+}
+
+func fracMsg(u, unit uint64, prec int) dberr.Msg {
+	whole := u / unit
+	rem := u % unit
+	if rem == 0 {
+		return dberr.Sprintf("%d", whole)
+	}
+	for prec > 0 && rem%10 == 0 {
+		rem /= 10
+		prec--
+	}
+	return dberr.Sprintf("%d.%0*d", whole, prec, rem)
 }

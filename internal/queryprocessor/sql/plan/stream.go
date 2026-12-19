@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
@@ -30,11 +31,16 @@ import (
 
 // The names of the system columns of the events that narrow a read.
 var (
-	seqName       = catalog.EventSystemColumns()[catalog.SeqColumn].Name
-	emittedAtName = catalog.EventSystemColumns()[catalog.EmittedAtColumn].Name
-	visibleAtName = catalog.EventSystemColumns()[catalog.VisibleAtColumn].Name
-	nameName      = catalog.EventSystemColumns()[catalog.NameColumn].Name
-	eventIDName   = catalog.EventSystemColumns()[catalog.EventIDColumn].Name
+	seqName        = catalog.EventSystemColumns()[catalog.SeqColumn].Name
+	emittedAtName  = catalog.EventSystemColumns()[catalog.EmittedAtColumn].Name
+	visibleAtName  = catalog.EventSystemColumns()[catalog.VisibleAtColumn].Name
+	nameName       = catalog.EventSystemColumns()[catalog.NameColumn].Name
+	eventIDName    = catalog.EventSystemColumns()[catalog.EventIDColumn].Name
+	seqIdent       = catalog.EventSystemColumnIdent(catalog.SeqColumn)
+	emittedAtIdent = catalog.EventSystemColumnIdent(catalog.EmittedAtColumn)
+	visibleAtIdent = catalog.EventSystemColumnIdent(catalog.VisibleAtColumn)
+	nameIdent      = catalog.EventSystemColumnIdent(catalog.NameColumn)
+	eventIDIdent   = catalog.EventSystemColumnIdent(catalog.EventIDColumn)
 )
 
 // StreamScan gives the events of a Stream or a Queue, each with the system
@@ -325,7 +331,7 @@ func (p *StreamPage) keyOrder(order []bind.SortKey) KeyOrder {
 // ReadName returns the name of the read of the scan s, as EXPLAIN shows it.
 // A scan is the source of its reads.
 func (s *StreamScan) ReadName() catalog.ReadName {
-	n := catalog.ReadName{ObjectType: s.Stream.ObjectType(), Schema: s.Stream.Schema, Object: s.Stream.Object, KeyType: catalog.KeyTypeEventSeq, Path: s.Stream.As}
+	n := catalog.ReadName{ObjectType: s.Stream.ObjectType(), FullIdent: s.Stream.NameIdent, Schema: s.Stream.Schema, Object: s.Stream.Object, KeyType: catalog.KeyTypeEventSeq, Path: s.Stream.As, PathIdent: s.Stream.AsIdent}
 	if s.Scheduled {
 		n.KeyType = catalog.KeyTypeVisibleAt
 	}
@@ -333,19 +339,25 @@ func (s *StreamScan) ReadName() catalog.ReadName {
 		e := s.Stream.Events
 		pos, _ := e.ColumnIndex(e.TenantColumn)
 		n.RangeColumns = append(n.RangeColumns, e.Columns[pos].Name)
+		n.RangeColumnIdents = append(n.RangeColumnIdents, dberr.IdentOf(e.Columns[pos]))
 	}
 	switch {
 	case s.Index == catalog.IndexEventID:
 		n.RangeColumns = append(n.RangeColumns, eventIDName)
+		n.RangeColumnIdents = append(n.RangeColumnIdents, eventIDIdent)
 	case s.Index == catalog.IndexEventName:
 		n.RangeColumns = append(n.RangeColumns, nameName)
+		n.RangeColumnIdents = append(n.RangeColumnIdents, nameIdent)
 	case len(s.Lower)+len(s.Upper) == 0:
 	case s.Index == catalog.IndexEmittedAt:
 		n.RangeColumns = append(n.RangeColumns, emittedAtName)
+		n.RangeColumnIdents = append(n.RangeColumnIdents, emittedAtIdent)
 	case s.Index == catalog.IndexVisibleAt:
 		n.RangeColumns = append(n.RangeColumns, visibleAtName)
+		n.RangeColumnIdents = append(n.RangeColumnIdents, visibleAtIdent)
 	default:
 		n.RangeColumns = append(n.RangeColumns, seqName)
+		n.RangeColumnIdents = append(n.RangeColumnIdents, seqIdent)
 	}
 	return n
 }
@@ -375,19 +387,19 @@ type TruncateQueue struct{ bind.TruncateQueue }
 // statement without FROM, whose Rows give the parts.
 type Emit struct {
 	Subplans
-	Stream          bind.Stream
-	Checks          []bind.Check
-	Targets         []int
-	FillsTenant     bool
-	Defaults        []bind.ColumnExpr
-	Generated       []bind.ColumnExpr
-	Rows            [][]bind.EvalExpr
-	Source          Node
-	HasOrderingKey  bool
-	HasHeaders      bool
-	Visible         bind.Visible
-	Named           bool
-	IgnoreConflict  bool
+	Stream         bind.Stream
+	Checks         []bind.Check
+	Targets        []int
+	FillsTenant    bool
+	Defaults       []bind.ColumnExpr
+	Generated      []bind.ColumnExpr
+	Rows           [][]bind.EvalExpr
+	Source         Node
+	HasOrderingKey bool
+	HasHeaders     bool
+	Visible        bind.Visible
+	Named          bool
+	IgnoreConflict bool
 	Returning
 	Deferred        []bool
 	RowIndexed      bool

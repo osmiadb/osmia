@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
 
@@ -59,7 +60,7 @@ func TestParsePathRefusesOtherForms(t *testing.T) {
 			t.Errorf("ParsePath(%q) = %v, want an error", in, p)
 			continue
 		}
-		e := err.DBError("the path of x")
+		e := err.DBError(dberr.Sprintf("the path of x"))
 		if e.Reason() != reasons.InvalidValue || !strings.HasPrefix(e.Error(), "the path of x is not valid: it ") {
 			t.Errorf("ParsePath(%q): %v, want INVALID_VALUE", in, e)
 		}
@@ -189,7 +190,7 @@ func TestSetFails(t *testing.T) {
 			t.Errorf("Set(%s, %s) = %q, want an error", c.doc, c.path, got)
 			continue
 		}
-		e := err.DBError("the function json_set")
+		e := err.DBError(dberr.Sprintf("the function json_set"))
 		if e.Reason() != reasons.InvalidValue || !strings.Contains(e.Error(), c.problem) {
 			t.Errorf("Set(%s, %s): %v, want INVALID_VALUE with %q", c.doc, c.path, e, c.problem)
 		}

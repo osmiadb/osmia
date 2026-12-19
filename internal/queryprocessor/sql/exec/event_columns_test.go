@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -104,16 +105,16 @@ type usedEvents struct {
 	defs int
 }
 
-func (u *usedEvents) UseTable(catalog.ObjectID, string, string)                {}
-func (u *usedEvents) UseType(catalog.ObjectID, string, string)                 {}
-func (u *usedEvents) UseColumns(*catalog.Table, string, string, txn.ColumnUse) {}
-func (u *usedEvents) UseStream(id catalog.ObjectID, schema, object string) {
+func (u *usedEvents) UseTable(catalog.ObjectID, string, string, dberr.Ident)                {}
+func (u *usedEvents) UseType(catalog.ObjectID, string, string, dberr.Ident)                 {}
+func (u *usedEvents) UseColumns(*catalog.Table, string, string, dberr.Ident, txn.ColumnUse) {}
+func (u *usedEvents) UseStream(id catalog.ObjectID, schema, object string, _ dberr.Ident) {
 	u.useDef(id, schema, object)
 }
-func (u *usedEvents) UseQueue(id catalog.ObjectID, schema, object string) {
+func (u *usedEvents) UseQueue(id catalog.ObjectID, schema, object string, _ dberr.Ident) {
 	u.useDef(id, schema, object)
 }
-func (u *usedEvents) UseLink(id catalog.ObjectID, link catalog.LinkID, owner, name string) {
+func (u *usedEvents) UseLink(id catalog.ObjectID, link catalog.LinkID, owner, name string, _ dberr.Ident) {
 	u.links = append(u.links, owner+"."+name)
 	if id != 7 || link != 1 {
 		panic("the statement used another LINK than the LINK 1 of the events 7")
@@ -127,7 +128,7 @@ func (u *usedEvents) useDef(id catalog.ObjectID, schema, object string) {
 	u.defs++
 }
 
-func (u *usedEvents) UseEventColumns(id catalog.ObjectID, events *catalog.EventSchema, schema, object string, use txn.ColumnUse) {
+func (u *usedEvents) UseEventColumns(id catalog.ObjectID, events *catalog.EventSchema, schema, object string, _ dberr.Ident, use txn.ColumnUse) {
 	if id != 7 || schema != "public" || object != "ev" || len(events.Columns) != 5 {
 		panic("the statement used the columns of another object than public.ev")
 	}

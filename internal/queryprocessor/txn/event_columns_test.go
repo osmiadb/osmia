@@ -63,10 +63,10 @@ func partsEvents(t *testing.T, kind catalog.ObjectKind, edit func(d *catalog.Tab
 // object 7 of the kind kind, public.ev.
 func useEvents(tx *Tx, kind catalog.ObjectKind) {
 	if kind == catalog.KindQueue {
-		tx.UseQueue(7, "public", "ev")
+		tx.UseQueue(7, "public", "ev", qualifiedIdent("public.ev"))
 		return
 	}
-	tx.UseStream(7, "public", "ev")
+	tx.UseStream(7, "public", "ev", qualifiedIdent("public.ev"))
 }
 
 // eventsOfDef returns the events of d, a Stream or a Queue.
@@ -155,7 +155,7 @@ func TestACommitAfterAChangeOfAColumnOfTheEventsThatItUsedConflicts(t *testing.T
 					t.Fatal(err)
 				}
 				useEvents(tx, k.kind)
-				tx.UseEventColumns(7, eventsOfDef(t, def), "public", "ev", use)
+				tx.UseEventColumns(7, eventsOfDef(t, def), "public", "ev", qualifiedIdent("public.ev"), use)
 			}
 			if err := tx.Put([]byte("\x7felsewhere"), []byte("v")); err != nil {
 				t.Fatal(err)
@@ -192,7 +192,7 @@ func TestACommitAfterTheDropOfAColumnOfTheEventsThatItWroteFails(t *testing.T) {
 			t.Fatal(err)
 		}
 		useEvents(tx, k.kind)
-		tx.UseEventColumns(7, eventsOfDef(t, def), "public", "ev", ColumnUse{Written: []catalog.ColumnID{1, 2}})
+		tx.UseEventColumns(7, eventsOfDef(t, def), "public", "ev", qualifiedIdent("public.ev"), ColumnUse{Written: []catalog.ColumnID{1, 2}})
 		if err := tx.Put([]byte("\x7felsewhere"), []byte("v")); err != nil {
 			t.Fatal(err)
 		}
@@ -242,7 +242,7 @@ func TestACommitAfterTheDropOfALinkOfTheEventsConflicts(t *testing.T) {
 			t.Fatal(err)
 		}
 		useEvents(tx, k.kind)
-		tx.UseLink(7, 1, "public.ev", "pl")
+		tx.UseLink(7, 1, "public.ev", "pl", qualifiedIdent("public.ev.pl"))
 		if _, err := tx.BeginStatement(1); err != nil {
 			t.Fatal(err)
 		}
@@ -294,7 +294,7 @@ func TestBuildAgainBuildsTheEventsOfAChangedDefinition(t *testing.T) {
 		}
 		useEvents(tx, k.kind)
 		const payload = "built"
-		if _, err := tx.Emit(7, k.kind, "public.ev", logentry.StreamEvent{Payload: []byte(payload)}, commitrequest.Schedule{}, 40+len(payload)); err != nil {
+		if _, err := tx.Emit(7, k.kind, "public.ev", qualifiedIdent("public.ev"), logentry.StreamEvent{Payload: []byte(payload)}, commitrequest.Schedule{}, 40+len(payload)); err != nil {
 			t.Fatal(err)
 		}
 		req, _, err := tx.Request()

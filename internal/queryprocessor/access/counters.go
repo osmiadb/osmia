@@ -117,13 +117,11 @@ func Raises(col catalog.Column, v types.Value) (uint64, bool) {
 func Floor(t Table, col catalog.Column, v types.Value) (uint64, error) {
 	switch {
 	case v.IsNull():
-		//msgcheck:allow the message holds the names of a column and a table, which the rule allows
-		return 0, dberr.New(reasons.InvalidValue, fmt.Sprintf("SET AUTO_INCREMENT on the column %s of the table %s has the value NULL; write the number to which the counter goes", col.Name, t.Name))
+		return 0, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("SET AUTO_INCREMENT on the column %s of the table %s has the value NULL; write the number to which the counter goes", dberr.IdentOf(col), t.NameIdent))
 	case col.Type.ValueType().Kind() == types.Int64:
 		n := v.AsInt64()
 		if n < 0 {
-			//msgcheck:allow the message holds the names of a column and a table, which the rule allows
-			return 0, dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("SET AUTO_INCREMENT on the column %s of the table %s has a negative value; the counter takes a number from 0", col.Name, t.Name))
+			return 0, dberr.NewMsg(reasons.ValueOutOfRange, dberr.Sprintf("SET AUTO_INCREMENT on the column %s of the table %s has a negative value; the counter takes a number from 0", dberr.IdentOf(col), t.NameIdent))
 		}
 		return uint64(n), nil
 	}
@@ -134,8 +132,7 @@ func Floor(t Table, col catalog.Column, v types.Value) (uint64, error) {
 // table t that needs a number of the counter of the AUTO_INCREMENT column
 // col after the counter gave its highest number.
 func CounterFull(t Table, col catalog.Column) error {
-	//msgcheck:allow the message holds the names of a column, a table, and a type, and the largest value of the type, which the rule allows
-	return dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("the counter of the AUTO_INCREMENT column %s of the table %s gave its highest number %d, the largest value of the type %s, and has no number for the row", col.Name, t.Name, CounterLimit(col), col.Type))
+	return dberr.NewMsg(reasons.ValueOutOfRange, dberr.Sprintf("the counter of the AUTO_INCREMENT column %s of the table %s gave its highest number %d, the largest value of the type %s, and has no number for the row", dberr.IdentOf(col), t.NameIdent, CounterLimit(col), dberr.IdentOf(col.Type)))
 }
 
 // DecodeCounter decodes the value of the key of a counter.

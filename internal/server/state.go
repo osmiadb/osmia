@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/process/config"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/internal/version"
 )
@@ -99,8 +100,11 @@ func (s *state) serving(ctx context.Context, addr string) {
 	if s.d.Config.InMemory {
 		s.d.Logger.Log(ctx, events.InMemoryMode())
 	}
-	//msgcheck:allow the version, the address of the node, and the settings and their values are what the rule allows in a log line
-	s.d.Logger.Log(ctx, events.ServerStarted(dberr.Sprintf("%s", version.String()), dberr.Sprintf("%s", addr), s.d.Config.Settings()))
+	addrMsg := dberr.Sprintf("invalid")
+	if na, ok := config.ParseNodeAddr(addr); ok {
+		addrMsg = dberr.Sprintf("%s", dberr.IdentOf(na))
+	}
+	s.d.Logger.Log(ctx, events.ServerStarted(dberr.Sprintf("%s", dberr.IdentOf(version.Current())), addrMsg, s.d.Config.Settings()))
 	close(s.started)
 	if testport.Enabled && testport.Defect(defectServeTwice) {
 		s.serving(ctx, addr)

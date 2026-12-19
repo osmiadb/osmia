@@ -169,6 +169,5 @@ func (p *Processor) ControlJob(tn tenant.Key, fence fencetoken.Digest, sql strin
 			}
 		}
 	}
-	//msgcheck:allow the name of the kind is a constant of the list of the statements, such as PAUSE JOB
-	return dberr.New(reasons.Unimplemented, "this server does not run "+parsed.Statement.Kind().Name())
+	return dberr.NewMsg(reasons.Unimplemented, dberr.Sprintf("this server does not run %s", dberr.IdentOf(parsed.Statement.Kind())))
 }

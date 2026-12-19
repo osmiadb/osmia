@@ -75,7 +75,8 @@ type ParamSlot struct {
 // type that unifies all its occurrences, and whether the request must send
 // it.
 type ParamEntry struct {
-	Name string
+	Name  string
+	Ident dberr.Ident
 	ParamSpec
 	Required bool
 }
@@ -187,7 +188,7 @@ func (b binder) paramTable() (ParamTable, error) {
 			return nil, err
 		}
 		required := slices.ContainsFunc(occ, func(i int) bool { return !b.itemOf[i].IsSome() })
-		t[id] = ParamEntry{Name: name, ParamSpec: spec, Required: required}
+		t[id] = ParamEntry{Name: name, Ident: nameIdent("parameter", name), ParamSpec: spec, Required: required}
 	}
 	return t, nil
 }

@@ -37,11 +37,10 @@ const (
 // CHECK constraints or more than EventLinksMax LINKs, give INVALID_VALUE. A
 // value larger than DefinitionMaxBytes gives SIZE_LIMIT_EXCEEDED with the
 // limit definition.
-func CheckDefinition(d Descriptor, name string, value []byte) error {
+func CheckDefinition(d Descriptor, name dberr.Ident, value []byte) error {
 	kind := d.Object().Kind
 	if t, ok := d.(*Table); ok && len(t.Columns) > ColumnsMax {
-		//msgcheck:allow the message holds the name of a table and counts, which the rule allows
-		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the table %s would have %d columns, more than the limit of %d columns of a table", name, len(t.Columns), ColumnsMax))
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the table %s would have %d columns, more than the limit of %d columns of a table", name, len(t.Columns), ColumnsMax))
 	}
 	var events *EventSchema
 	switch d := d.(type) {
@@ -52,18 +51,16 @@ func CheckDefinition(d Descriptor, name string, value []byte) error {
 	}
 	if events != nil {
 		for _, l := range []struct {
-			what     string
+			what     dberr.Msg
 			n, limit int
-		}{{"columns", len(events.Columns), ColumnsMax}, {"CHECK constraints", len(events.Checks), EventChecksMax}, {"links", len(events.Links), EventLinksMax}} {
+		}{{dberr.Sprintf("columns"), len(events.Columns), ColumnsMax}, {dberr.Sprintf("CHECK constraints"), len(events.Checks), EventChecksMax}, {dberr.Sprintf("links"), len(events.Links), EventLinksMax}} {
 			if l.n > l.limit {
-				//msgcheck:allow the message holds the kind and the name of an object and counts, which the rule allows
-				return dberr.New(reasons.InvalidValue, fmt.Sprintf("the %s %s would have %d %s, more than the limit of %d %s of a %s", kind, name, l.n, l.what, l.limit, l.what, kind))
+				return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the %s %s would have %d %s, more than the limit of %d %s of a %s", dberr.IdentOf(kind), name, l.n, l.what, l.limit, l.what, dberr.IdentOf(kind)))
 			}
 		}
 	}
 	if len(value) > DefinitionMaxBytes {
-		//msgcheck:allow the message holds the kind and the name of an object and sizes, which the rule allows
-		return dberr.New(reasons.SizeLimitExceeded, fmt.Sprintf("the definition of the %s %s would have %d bytes, more than the limit of %d bytes of a definition", kind, name, len(value), DefinitionMaxBytes),
+		return dberr.NewMsg(reasons.SizeLimitExceeded, dberr.Sprintf("the definition of the %s %s would have %d bytes, more than the limit of %d bytes of a definition", dberr.IdentOf(kind), name, len(value), DefinitionMaxBytes),
 			dberr.Field(reasons.MetadataLimit, "definition"))
 	}
 	return nil

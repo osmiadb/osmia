@@ -160,6 +160,7 @@ func (b binder) bindUpdate(s *syntax.Update) (Statement, error) {
 	}
 	if s.Alias != nil {
 		t.As = s.Alias.Name
+		t.AsIdent = dberr.IdentOf(s.Alias)
 	}
 	sc := tableScope(t, s.Alias)
 	out := &Update{Table: t}
@@ -261,6 +262,7 @@ func (b binder) bindDelete(s *syntax.Delete) (Statement, error) {
 	}
 	if s.Alias != nil {
 		t.As = s.Alias.Name
+		t.AsIdent = dberr.IdentOf(s.Alias)
 	}
 	sc := tableScope(t, s.Alias)
 	out := &Delete{Table: t}

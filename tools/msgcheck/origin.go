@@ -17,54 +17,86 @@ import (
 // The tokens of the generated lists hold only the unexported index i of
 // their entry, and IdentName returns the name of that entry of the list.
 //
-// The 10 non-generated types are audited as follows:
+// The non-generated types are audited as follows:
+//   - commitrequest.PendingCategory: uint8 enum whose IdentName returns only
+//     the four constant pendingCategory values or "".
+//   - fencetoken.FenceID: unexported [16]byte whose IdentName formats only a
+//     canonical lowercase UUID string.
+//   - shardmap.ShardName: unexported string field constructed only by
+//     ShardNameOf after IsValidShardID.
+//   - config.NodeAddr: unexported string field constructed only by
+//     ParseNodeAddr after netip.ParseAddrPort or "pipe".
+//   - outboxkey.TargetIdent: unexported string field constructed only by
+//     ParseTargetIdent after enforcing 1..63 bytes of [a-z_][a-z0-9_]*.
+//   - access.headerName: unexported struct and constructor enforcing
+//     1..headerNameMaxBytes of [a-z0-9_-].
+//   - catalog.ObjectKind: uint8 enum whose IdentName returns only constant
+//     object kind words.
 //   - catalog.{Check,Column,Link,PrimaryKey,Unique}: Name holds only catalog
 //     member names checked at definition time or decoded from committed
 //     descriptors.
 //   - syntax.{Ident,ObjectName,Param}: Name holds only text parsed from a
 //     name position of SQL (never a literal data value), and no code parses
 //     SQL built from a data value.
+//   - types.Kind: uint8 enum whose IdentName returns only constant type names.
 //   - types.Type: immutable after construction; Fields returns a clone,
 //     StructOf validates field names, and NominalOf validates target names
 //     with CheckName.
 //   - types.ValidName: constructed only by ParseName and ParseOutputName,
 //     whose use is restricted below to name-validating packages and tests.
+//   - tenant.Key: unexported fields holding only validated tenant IDs
+//     (1..128 bytes of [a-zA-Z0-9._:-]); has no String method.
+//   - version.Version: unexported string field populated only by Current
+//     from link-time or module build metadata.
 var namedTypes = map[pkgType]string{
-	{moduleInternal + "gen/defs/functions", "Function"}:          "i",
-	{moduleInternal + "gen/defs/keys", "Kind"}:                   "i",
-	{moduleInternal + "gen/defs/operators", "Operator"}:          "i",
-	{moduleInternal + "gen/defs/reasons", "Error"}:               "i",
-	{moduleInternal + "gen/defs/sqltypes", "Type"}:               "i",
-	{moduleInternal + "gen/defs/statements", "Class"}:            "i",
-	{moduleInternal + "gen/defs/statements", "Kind"}:             "i",
-	{moduleInternal + "gen/defs/systemviews", "View"}:            "i",
-	{moduleInternal + "queryprocessor/catalog", "Check"}:         "Name",
-	{moduleInternal + "queryprocessor/catalog", "Column"}:        "Name",
-	{moduleInternal + "queryprocessor/catalog", "Link"}:          "Name",
-	{moduleInternal + "queryprocessor/catalog", "PrimaryKey"}:    "Name",
-	{moduleInternal + "queryprocessor/catalog", "Unique"}:        "Name",
-	{moduleInternal + "queryprocessor/sql/syntax", "Ident"}:      "Name",
-	{moduleInternal + "queryprocessor/sql/syntax", "ObjectName"}: "Name",
-	{moduleInternal + "queryprocessor/sql/syntax", "Param"}:      "Name",
-	{moduleInternal + "queryprocessor/types", "Type"}:            "kind",
-	{moduleInternal + "queryprocessor/types", "ValidName"}:       "s",
+	{moduleInternal + "gen/defs/functions", "Function"}:           "i",
+	{moduleInternal + "gen/defs/keys", "Kind"}:                    "i",
+	{moduleInternal + "gen/defs/operators", "Operator"}:           "i",
+	{moduleInternal + "gen/defs/reasons", "Error"}:                "i",
+	{moduleInternal + "gen/defs/sqltypes", "Type"}:                "i",
+	{moduleInternal + "gen/defs/statements", "Class"}:             "i",
+	{moduleInternal + "gen/defs/statements", "Kind"}:              "i",
+	{moduleInternal + "gen/defs/systemviews", "View"}:             "i",
+	{moduleInternal + "commitrequest", "PendingCategory"}:         "",
+	{moduleInternal + "fencetoken", "FenceID"}:                    "b",
+	{moduleInternal + "format/shardmap", "ShardName"}:             "s",
+	{moduleInternal + "format/keyspace/outboxkey", "TargetIdent"}: "s",
+	{moduleInternal + "process/config", "NodeAddr"}:               "s",
+	{moduleInternal + "queryprocessor/access", "headerName"}:      "s",
+	{moduleInternal + "queryprocessor/catalog", "Check"}:          "Name",
+	{moduleInternal + "queryprocessor/catalog", "Column"}:         "Name",
+	{moduleInternal + "queryprocessor/catalog", "Link"}:           "Name",
+	{moduleInternal + "queryprocessor/catalog", "ObjectKind"}:     "",
+	{moduleInternal + "queryprocessor/catalog", "PrimaryKey"}:     "Name",
+	{moduleInternal + "queryprocessor/catalog", "Unique"}:         "Name",
+	{moduleInternal + "queryprocessor/sql/syntax", "Ident"}:       "Name",
+	{moduleInternal + "queryprocessor/sql/syntax", "ObjectName"}:  "Name",
+	{moduleInternal + "queryprocessor/sql/syntax", "Param"}:       "Name",
+	{moduleInternal + "queryprocessor/types", "Kind"}:             "",
+	{moduleInternal + "queryprocessor/types", "Type"}:             "kind",
+	{moduleInternal + "queryprocessor/types", "ValidName"}:        "s",
+	{moduleInternal + "queryprocessor/types/tenant", "Key"}:       "id",
+	{moduleInternal + "version", "Version"}:                       "s",
 }
 
 // validNameCallers are the non-test packages allowed to reference
 // types.ParseName or types.ParseOutputName. Packages under test/ are also
 // allowed.
 var validNameCallers = map[string]bool{
-	typesPkg:                                    true,
-	catalogPkg:                                  true,
-	moduleInternal + "queryprocessor/sql/bind":  true,
-	moduleInternal + "queryprocessor/ddl":       true,
+	typesPkg: true,
+	moduleInternal + "queryprocessor/types/tenant": true,
+	catalogPkg:                                 true,
+	moduleInternal + "delivery":                true,
+	moduleInternal + "queryprocessor/access":   true,
+	moduleInternal + "queryprocessor/sql/bind": true,
+	moduleInternal + "queryprocessor/ddl":      true,
 }
 
 // The messages of the findings of the origins of names.
 const (
 	notNamed          = "the type implements dberr.Named, which only the types of the audited list of tools/msgcheck do, because the name that its IdentName returns goes into errors and log lines"
 	notOrigin         = "a value of a type that implements dberr.Named is made only in its own package, because a composite literal, a conversion, or a write of its name field outside that package can put any string into the name"
-	notValidNameScope = "types.ParseName and types.ParseOutputName may be used only in name-validating packages (types, catalog, sql/bind, ddl) and tests, because forging a ValidName from a data value would bypass msgcheck"
+	notValidNameScope = "types.ParseName and types.ParseOutputName may be used only in name-validating packages (types, types/tenant, catalog, delivery, access, sql/bind, ddl) and tests, because forging a ValidName from a data value would bypass msgcheck"
 )
 
 // checkOrigins reports each type of the package outside named whose method

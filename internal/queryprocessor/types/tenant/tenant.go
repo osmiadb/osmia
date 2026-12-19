@@ -36,16 +36,21 @@ const MaxBytes = types.TenantIDMaxBytes
 // same tenant.
 //
 // Key has no String method, so that a tenant ID does not reach the text of
-// an error or a log line through fmt.
+// an error or a log line through fmt. Key implements dberr.Named with
+// IdentName so validated tenant IDs flow into structured metadata fields
+// (such as TENANT_FENCED metadata) through dberr.IdentOf.
 type Key struct {
 	typeID uint64
 	id     string
 }
 
+// IdentName returns the validated tenant ID for errors and logs.
+func (k Key) IdentName() string { return k.id }
+
 // Parse returns the Key of the tenant ID s of the tenant type typeID over
 // STRING. It fails with INVALID_VALUE when s breaks the rule of tenant IDs.
 // of names s in the message, such as "the field tenant of the request".
-func Parse(typeID uint64, s, of string) (Key, error) {
+func Parse(typeID uint64, s string, of dberr.ConstMsg) (Key, error) {
 	return ParseOfKind(typeID, types.String, s, of)
 }
 
@@ -64,7 +69,11 @@ func Parse(typeID uint64, s, of string) (Key, error) {
 // It fails with INVALID_VALUE when s is not canonical, with of naming s in
 // the message. It fails with an internal error when base is no kind of the
 // base type of a tenant type.
-func ParseOfKind(typeID uint64, base types.Kind, s, of string) (Key, error) {
+func ParseOfKind(typeID uint64, base types.Kind, s string, of dberr.ConstMsg) (Key, error) {
+	return parseOfKind(typeID, base, s, dberr.Sprintf(of))
+}
+
+func parseOfKind(typeID uint64, base types.Kind, s string, of dberr.Msg) (Key, error) {
 	if err := types.CheckTenantID(s, of); err != nil {
 		return Key{}, err
 	}
@@ -80,14 +89,12 @@ func ParseOfKind(typeID uint64, base types.Kind, s, of string) (Key, error) {
 		return Key{typeID: typeID, id: u.String()}, nil
 	case types.Int64:
 		if n, err := strconv.ParseInt(s, 10, 64); err != nil || strconv.FormatInt(n, 10) != s {
-			//msgcheck:allow the callers pass names built from constants and the names of objects
-			return Key{}, dberr.New(reasons.InvalidValue, of+" is not the canonical decimal of an INT64, which a tenant ID of a tenant type over INT64 is: digits in the range of INT64, with '-' before a negative number, and no '+', no zero before another digit, and no -0")
+			return Key{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("%s is not the canonical decimal of an INT64, which a tenant ID of a tenant type over INT64 is: digits in the range of INT64, with '-' before a negative number, and no '+', no zero before another digit, and no -0", of))
 		}
 		return Key{typeID: typeID, id: s}, nil
 	case types.Uint64:
 		if n, err := numeric.ParseUint64(s); err != nil || strconv.FormatUint(n, 10) != s {
-			//msgcheck:allow the callers pass names built from constants and the names of objects
-			return Key{}, dberr.New(reasons.InvalidValue, of+" is not the canonical decimal of a UINT64, which a tenant ID of a tenant type over UINT64 is: digits in the range of UINT64, with no sign and no zero before another digit")
+			return Key{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("%s is not the canonical decimal of a UINT64, which a tenant ID of a tenant type over UINT64 is: digits in the range of UINT64, with no sign and no zero before another digit", of))
 		}
 		return Key{typeID: typeID, id: s}, nil
 	case types.Bool, types.Decimal, types.Float64, types.Bytes, types.Timestamp,
@@ -108,11 +115,16 @@ func (k Key) TypeID() uint64 { return k.typeID }
 // decimal without leading zeros. It fails with INVALID_VALUE when a STRING
 // breaks the rule of tenant IDs, with of in the message as Parse does. It
 // fails when v is NULL, or of a kind that a tenant column does not have.
-func Of(typeID uint64, v types.Value, of string) (Key, error) {
+func Of(typeID uint64, v types.Value, of dberr.ConstMsg) (Key, error) {
+	return OfMsg(typeID, v, dberr.Sprintf(of))
+}
+
+// OfMsg behaves like Of with a pre-built dberr.Msg describing the source.
+func OfMsg(typeID uint64, v types.Value, of dberr.Msg) (Key, error) {
 	// A tenant column is STRING, UUID, INT64, or UINT64. The other kinds fail after the switch.
 	switch v.Kind() {
 	case types.String:
-		return Parse(typeID, v.AsString(), of)
+		return parseOfKind(typeID, types.String, v.AsString(), of)
 	case types.UUID:
 		return Key{typeID: typeID, id: v.AsUUID().String()}, nil
 	case types.Int64:
@@ -189,7 +201,7 @@ type Types interface {
 	// schema. It fails with OBJECT_NOT_FOUND when the namespace does not
 	// exist, with the object type SCHEMA, and when no type has the name,
 	// with the object type TYPE.
-	Type(schema, name string) (Type, error)
+	Type(schema, name types.ValidName) (Type, error)
 	// OnlyTenantType returns the number n of the tenant types of the
 	// catalog, and the tenant type when n is 1.
 	OnlyTenantType() (t Type, n int, err error)
@@ -209,7 +221,7 @@ type Types interface {
 // INVALID_REQUEST when the type is a built-in type or a nominal type that is
 // not a tenant type, and with INVALID_VALUE when rawID is not the canonical
 // string of a value of the base type of the tenant type.
-func Resolve(cat Types, rawType, rawID, of string) (Key, error) {
+func Resolve(cat Types, rawType, rawID string, of dberr.Msg) (Key, error) {
 	switch {
 	case rawType == "" && rawID == "":
 		return Key{}, nil
@@ -219,47 +231,48 @@ func Resolve(cat Types, rawType, rawID, of string) (Key, error) {
 			return Key{}, err
 		}
 		if n != 1 {
-			//msgcheck:allow the callers pass the names of fields and of messages of the schema of osmia.v1
-			return Key{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("%s has an id and no type, and the instance has %d tenant types, so the id names no one tenant type; set the type", of, n))
+			return Key{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s has an id and no type, and the instance has %d tenant types, so the id names no one tenant type; set the type", of, n))
 		}
-		return ParseOfKind(t.ID, t.Base, rawID, "the id of "+of)
+		return parseOfKind(t.ID, t.Base, rawID, dberr.Sprintf("the id of %s", of))
 	case rawID == "":
-		//msgcheck:allow the callers pass the names of fields and of messages of the schema of osmia.v1
-		return Key{}, dberr.New(reasons.InvalidRequest, of+" has a type and no id; a tenant has both")
+		return Key{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s has a type and no id; a tenant has both", of))
 	}
 	schema, name, qualified := strings.Cut(rawType, ".")
 	if !qualified {
 		schema, name = "public", rawType
 	}
-	if builtIn(name) {
-		//msgcheck:allow the name of a built-in type is a constant of the list of the types
-		return Key{}, dberr.New(reasons.InvalidRequest, "the type of "+of+" is the built-in type "+strings.ToUpper(name)+"; name a tenant type, which CREATE TENANT TYPE defines")
+	if bt, ok := builtIn(name); ok {
+		return Key{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the type of %s is the built-in type %s; name a tenant type, which CREATE TENANT TYPE defines", of, bt))
 	}
-	if strings.Contains(name, ".") || types.CheckName("namespace", schema) != nil || types.CheckName("type", name) != nil {
-		//msgcheck:allow the callers pass the names of fields and of messages of the schema of osmia.v1
-		return Key{}, dberr.New(reasons.InvalidValue, "the type of "+of+" is not the name of a type, <namespace>.<type> or <type>, each name of lowercase letters, digits, and _")
+	if strings.Contains(name, ".") {
+		return Key{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the type of %s is not the name of a type, <namespace>.<type> or <type>, each name of lowercase letters, digits, and _", of))
 	}
-	t, err := cat.Type(schema, name)
+	schemaName, serr := types.ParseName("namespace", schema)
+	typeName, terr := types.ParseName("type", name)
+	if serr != nil || terr != nil {
+		return Key{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the type of %s is not the name of a type, <namespace>.<type> or <type>, each name of lowercase letters, digits, and _", of))
+	}
+	t, err := cat.Type(schemaName, typeName)
 	if err != nil {
 		return Key{}, err
 	}
 	if !t.Tenant {
-		//msgcheck:allow the message holds the name of a type, which the rule allows
-		return Key{}, dberr.New(reasons.InvalidRequest, "the type "+schema+"."+name+" of "+of+" is not a tenant type; name a tenant type, which CREATE TENANT TYPE defines")
+		fullID := dberr.Qualified(dberr.IdentOf(schemaName), dberr.IdentOf(typeName))
+		return Key{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the type %s of %s is not a tenant type; name a tenant type, which CREATE TENANT TYPE defines", fullID, of))
 	}
-	return ParseOfKind(t.ID, t.Base, rawID, "the id of "+of)
+	return parseOfKind(t.ID, t.Base, rawID, dberr.Sprintf("the id of %s", of))
 }
 
 // builtIn reports whether name is the name of a built-in type, or
-// Nullable, in any case.
-func builtIn(name string) bool {
+// Nullable, in any case, and returns its canonical uppercase name.
+func builtIn(name string) (dberr.Msg, bool) {
 	if strings.EqualFold(name, "Nullable") {
-		return true
+		return dberr.Sprintf("NULLABLE"), true
 	}
 	for _, t := range sqltypes.All() {
 		if strings.EqualFold(name, t.Name()) {
-			return true
+			return dberr.Sprintf("%s", dberr.IdentOf(t)), true
 		}
 	}
-	return false
+	return dberr.Msg{}, false
 }

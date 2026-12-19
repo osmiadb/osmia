@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strconv"
 	"unicode/utf8"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -42,9 +41,9 @@ const (
 // depend on the order of the map, and the values in the order of t. The
 // errors name the parameters, and never hold their values.
 func namedParams(m ParamMap, t bind.ParamTable) ([]types.Value, error) {
-	ids := make(map[string]struct{}, len(t))
+	ids := make(map[string]dberr.Ident, len(t))
 	for _, e := range t {
-		ids[e.Name] = struct{}{}
+		ids[e.Name] = e.Ident
 	}
 	if err := checkParamKeys(m, ids); err != nil {
 		return nil, err
@@ -55,8 +54,7 @@ func namedParams(m ParamMap, t bind.ParamTable) ([]types.Value, error) {
 		switch slot.State {
 		case bind.ParamOmitted:
 			if e.Required {
-				//msgcheck:allow the name of a parameter follows the rule of the names of objects, which an error can hold
-				return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the request does not send the parameter %s, which the statement requires", e.Name))
+				return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the request does not send the parameter %s, which the statement requires", e.Ident))
 			}
 			continue
 		case bind.ParamNull:
@@ -65,7 +63,7 @@ func namedParams(m ParamMap, t bind.ParamTable) ([]types.Value, error) {
 			values[id] = slot.Value
 		}
 		if err := validateParam(values[id], e.ParamSpec); err != nil {
-			return nil, withinParameter(err, e.Name)
+			return nil, withinParameter(err, e.Ident)
 		}
 	}
 	return values, nil
@@ -76,19 +74,19 @@ func namedParams(m ParamMap, t bind.ParamTable) ([]types.Value, error) {
 // order of the names of m. A name that breaks the rule of the names of
 // objects fails with INVALID_VALUE. A name that the statement does not have,
 // and a slot with the state ParamValue and no value, fail with
-// INVALID_REQUEST.
-func checkParamKeys(m ParamMap, names map[string]struct{}) error {
-	for _, name := range slices.Sorted(maps.Keys(m)) {
+// INVALID_REQUEST. Unknown parameter keys are reported by sorted index and
+// byte length rather than echoing untrusted map keys.
+func checkParamKeys(m ParamMap, names map[string]dberr.Ident) error {
+	for i, name := range slices.Sorted(maps.Keys(m)) {
 		if err := types.CheckName("parameter", name); err != nil {
 			return err
 		}
-		if _, ok := names[name]; !ok {
-			//msgcheck:allow the name of a parameter follows the rule of the names of objects, which an error can hold
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the request sends the parameter %s, and the statement has no parameter $%s", name, name))
+		id, ok := names[name]
+		if !ok {
+			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the request sends an unknown parameter at sorted index %d (%d bytes), which the statement does not have", i, len(name)))
 		}
 		if slot := m[name]; slot.State == bind.ParamValue && slot.Value.IsNull() {
-			//msgcheck:allow the name of a parameter follows the rule of the names of objects, which an error can hold
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the request sends the parameter %s with no value; send null_value for NULL, or leave the parameter out", name))
+			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the request sends the parameter %s with no value; send null_value for NULL, or leave the parameter out", id))
 		}
 	}
 	return nil
@@ -101,35 +99,33 @@ func checkParamKeys(m ParamMap, names map[string]struct{}) error {
 // INVALID_VALUE, as bind fails. Each parameter of such a statement is
 // required.
 func checkParamNames(m ParamMap, names []string) error {
-	set := make(map[string]struct{}, len(names))
+	set := make(map[string]dberr.Ident, len(names))
 	for _, n := range names {
 		if err := types.CheckName("parameter", n); err != nil {
 			return err
 		}
-		set[n] = struct{}{}
+		set[n] = dberr.Ident{}
 	}
 	if err := checkParamKeys(m, set); err != nil {
 		return err
 	}
-	for _, n := range names {
+	for i, n := range names {
 		if m[n].State == bind.ParamOmitted {
-			//msgcheck:allow the name of a parameter follows the rule of the names of objects, which an error can hold
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the request does not send the parameter %s, which the statement requires", n))
+			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the request does not send parameter %d, which the statement requires", i+1))
 		}
 	}
 	return nil
 }
 
 // withinParameter returns err, an error of the value of the parameter
-// $name, with the name of the parameter in front of its message. It keeps
+// id, with the name of the parameter in front of its message. It keeps
 // the reason and the metadata of err.
-func withinParameter(err error, name string) error {
+func withinParameter(err error, id dberr.Ident) error {
 	e, ok := errors.AsType[*dberr.Error](err)
 	if !ok {
 		return err
 	}
-	//msgcheck:allow the name of a parameter follows the rule of the names of objects, which an error can hold
-	return e.Within("the parameter $" + name)
+	return e.WithinMsg(dberr.Sprintf("the parameter $%s", id))
 }
 
 // validateParam checks one runtime value v against its statically inferred
@@ -158,8 +154,7 @@ func checkParam(v types.Value, spec bind.ParamSpec) (int, error) {
 		if spec.Type.Nullable() {
 			return -1, nil
 		}
-		//msgcheck:allow spec.Type is a SQL type name, and spec.Pos is an integer byte offset
-		return -1, dberr.New(reasons.TypeMismatch, fmt.Sprintf("the value is NULL, and the parameter has the type %s", spec.Type)).With(dberr.Field(reasons.MetadataSqlOffset, strconv.Itoa(spec.Pos)))
+		return -1, dberr.NewMsg(reasons.TypeMismatch, dberr.Sprintf("the value is NULL, and the parameter has the type %s", dberr.IdentOf(spec.Type))).With(dberr.FieldInt(reasons.MetadataSqlOffset, int64(spec.Pos)))
 	}
 	var err error
 	row := -1
@@ -169,8 +164,7 @@ func checkParam(v types.Value, spec bind.ParamSpec) (int, error) {
 		err = validateValue(v, spec.Type, spec.AnyDecimal())
 	}
 	if e, ok := errors.AsType[*dberr.Error](err); ok && e.Reason() == reasons.TypeMismatch {
-		//msgcheck:allow spec.Pos is an integer byte offset
-		err = e.With(dberr.Field(reasons.MetadataSqlOffset, strconv.Itoa(spec.Pos)))
+		err = e.With(dberr.FieldInt(reasons.MetadataSqlOffset, int64(spec.Pos)))
 	}
 	return row, err
 }
@@ -181,10 +175,10 @@ func checkParam(v types.Value, spec bind.ParamSpec) (int, error) {
 func validateElems(v types.Value, elem types.Type, anyDecimal bool) (int, error) {
 	for j, e := range v.Elems() {
 		if e.IsNull() {
-			return j, dberr.New(reasons.InvalidValue, fmt.Sprintf("the element %d of the Array is NULL; an Array has no NULL element", j+1))
+			return j, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the element %d of the Array is NULL; an Array has no NULL element", j+1))
 		}
 		if err := validateValue(e, elem, anyDecimal); err != nil {
-			return j, withinPart(err, fmt.Sprintf("the element %d of the Array", j+1))
+			return j, withinPart(err, dberr.Sprintf("the element %d of the Array", j+1))
 		}
 	}
 	return -1, nil
@@ -197,8 +191,7 @@ func validateElems(v types.Value, elem types.Type, anyDecimal bool) (int, error)
 func validateValue(v types.Value, t types.Type, anyDecimal bool) error {
 	vt := t.ValueType().NonNull()
 	if v.Kind() != vt.Kind() {
-		//msgcheck:allow v.Kind() and t are SQL type names, not data values
-		return dberr.New(reasons.TypeMismatch, fmt.Sprintf("the value has the type %s, and the parameter has the type %s", v.Kind(), t))
+		return dberr.NewMsg(reasons.TypeMismatch, dberr.Sprintf("the value has the type %s, and the parameter has the type %s", dberr.IdentOf(v.Kind()), dberr.IdentOf(t)))
 	}
 	if err := types.CheckTenantValue(t, v); err != nil {
 		return err
@@ -207,8 +200,7 @@ func validateValue(v types.Value, t types.Type, anyDecimal bool) error {
 	switch vt.Kind() {
 	case types.Decimal:
 		if !anyDecimal && !v.AsDecimal().FitsIn(vt.Precision(), vt.Scale()) {
-			//msgcheck:allow t is a SQL type name and precision/scale are type parameters
-			return dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("the value does not fit %s: it has more than %d digits after the point, or more than %d digits before it", t, vt.Scale(), vt.Precision()-vt.Scale()))
+			return dberr.NewMsg(reasons.ValueOutOfRange, dberr.Sprintf("the value does not fit %s: it has more than %d digits after the point, or more than %d digits before it", dberr.IdentOf(t), vt.Scale(), vt.Precision()-vt.Scale()))
 		}
 	case types.String:
 		if !utf8.ValidString(v.AsString()) {
@@ -221,35 +213,34 @@ func validateValue(v types.Value, t types.Type, anyDecimal bool) error {
 		for j := range v.Entries() {
 			k, val := v.Entry(j)
 			if k.IsNull() {
-				return dberr.New(reasons.InvalidValue, fmt.Sprintf("the key of the entry %d of the Map is NULL; a Map has no NULL key", j+1))
+				return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the key of the entry %d of the Map is NULL; a Map has no NULL key", j+1))
 			}
 			if err := validateValue(k, vt.Key(), anyDecimal); err != nil {
-				return withinPart(err, fmt.Sprintf("the key of the entry %d of the Map", j+1))
+				return withinPart(err, dberr.Sprintf("the key of the entry %d of the Map", j+1))
 			}
 			if val.IsNull() {
-				return dberr.New(reasons.InvalidValue, fmt.Sprintf("the value of the entry %d of the Map is NULL; a Map has no NULL value", j+1))
+				return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the value of the entry %d of the Map is NULL; a Map has no NULL value", j+1))
 			}
 			if err := validateValue(val, vt.Value(), anyDecimal); err != nil {
-				return withinPart(err, fmt.Sprintf("the value of the entry %d of the Map", j+1))
+				return withinPart(err, dberr.Sprintf("the value of the entry %d of the Map", j+1))
 			}
 		}
 	case types.Struct:
 		fs := v.Fields()
 		tfs := vt.Fields()
 		if len(fs) != len(tfs) {
-			//msgcheck:allow t is a SQL type name and field counts are numbers
-			return dberr.New(reasons.TypeMismatch, fmt.Sprintf("the Struct value has %d fields, and the type %s has %d", len(fs), t, len(tfs)))
+			return dberr.NewMsg(reasons.TypeMismatch, dberr.Sprintf("the Struct value has %d fields, and the type %s has %d", len(fs), dberr.IdentOf(t), len(tfs)))
 		}
 		for j, f := range tfs {
+			fieldName, _ := vt.FieldName(j)
 			if fs[j].IsNull() {
 				if !f.Type.Nullable() {
-					//msgcheck:allow f.Name is a field name and f.Type is a SQL type name
-					return dberr.New(reasons.InvalidValue, fmt.Sprintf("the field %s of the Struct is NULL, and its type %s does not allow NULL", f.Name, f.Type))
+					return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field %s of the Struct is NULL, and its type %s does not allow NULL", dberr.IdentOf(fieldName), dberr.IdentOf(f.Type)))
 				}
 				continue
 			}
 			if err := validateValue(fs[j], f.Type, anyDecimal); err != nil {
-				return withinPart(err, "the field "+f.Name+" of the Struct")
+				return withinPart(err, dberr.Sprintf("the field %s of the Struct", dberr.IdentOf(fieldName)))
 			}
 		}
 	case types.Bool, types.Int64, types.Uint64, types.Float64, types.Bytes,
@@ -260,11 +251,10 @@ func validateValue(v types.Value, t types.Type, anyDecimal bool) error {
 
 // withinPart returns err with place prefixed to its message, keeping its
 // reason and metadata.
-func withinPart(err error, place string) error {
+func withinPart(err error, place dberr.Msg) error {
 	var e *dberr.Error
 	if !errors.As(err, &e) {
 		return fmt.Errorf("%s: %w", place, err)
 	}
-	//msgcheck:allow place names a part of a composite value by position or field name
-	return e.Within(place)
+	return e.WithinMsg(place)
 }

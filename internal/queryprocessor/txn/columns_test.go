@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -17,6 +19,28 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
+
+func nameIdent(kind dberr.ConstMsg, s string) dberr.Ident {
+	vn, err := types.ParseName(kind, s)
+	if err != nil {
+		panic(err)
+	}
+	return dberr.IdentOf(vn)
+}
+
+func qualifiedIdent(full string) dberr.Ident {
+	var out dberr.Ident
+	first := true
+	for seg := range strings.SplitSeq(full, ".") {
+		if first {
+			out = nameIdent("schema", seg)
+			first = false
+			continue
+		}
+		out = dberr.Qualified(out, nameIdent("object", seg))
+	}
+	return out
+}
 
 // fromRows is a table in a test whose put replaces the row at from.
 type fromRows struct {
@@ -138,7 +162,7 @@ func (c wroteTable) Object() catalog.ObjectID { return c.id }
 
 func (c wroteTable) Check(state State) error {
 	if _, found, err := state.Get(catalog.DescriptorKey(c.id)); err != nil || !found {
-		return errors.Join(err, catalog.NotFound(catalog.ObjectTable, "public.t"))
+		return errors.Join(err, catalog.NotFound(catalog.ObjectTable, qualifiedIdent("public.t")))
 	}
 	return nil
 }
@@ -155,8 +179,8 @@ func TestACommitAfterTheDropOfAColumnThatItWroteFails(t *testing.T) {
 	if _, err := tx.BeginStatement(0); err != nil {
 		t.Fatal(err)
 	}
-	tx.UseTable(7, "public", "t")
-	tx.UseColumns(def, "public", "t", ColumnUse{Written: []catalog.ColumnID{1, 2}})
+	tx.UseTable(7, "public", "t", qualifiedIdent("public.t"))
+	tx.UseColumns(def, "public", "t", qualifiedIdent("public.t"), ColumnUse{Written: []catalog.ColumnID{1, 2}})
 	if err := tx.PutRow([]byte("\x7fr"), []byte("v"), fromRows{def: def}); err != nil {
 		t.Fatal(err)
 	}
@@ -196,13 +220,13 @@ func TestACommitAfterTheDropOfAColumnThatItReadConflicts(t *testing.T) {
 	if _, err := tx.BeginStatement(0); err != nil {
 		t.Fatal(err)
 	}
-	tx.UseTable(7, "public", "t")
-	tx.UseColumns(def, "public", "t", ColumnUse{Read: []catalog.ColumnID{1}})
+	tx.UseTable(7, "public", "t", qualifiedIdent("public.t"))
+	tx.UseColumns(def, "public", "t", qualifiedIdent("public.t"), ColumnUse{Read: []catalog.ColumnID{1}})
 	if _, err := tx.BeginStatement(1); err != nil {
 		t.Fatal(err)
 	}
-	tx.UseTable(7, "public", "t")
-	tx.UseColumns(def, "public", "t", ColumnUse{Read: []catalog.ColumnID{1, 2}})
+	tx.UseTable(7, "public", "t", qualifiedIdent("public.t"))
+	tx.UseColumns(def, "public", "t", qualifiedIdent("public.t"), ColumnUse{Read: []catalog.ColumnID{1, 2}})
 	if err := tx.Put([]byte("\x7felsewhere"), []byte("v")); err != nil {
 		t.Fatal(err)
 	}
@@ -290,8 +314,8 @@ func usesParts(t *testing.T) (*Tx, commitrequest.Request) {
 		if _, err := tx.BeginStatement(step); err != nil {
 			t.Fatal(err)
 		}
-		tx.UseTable(7, "public", "t")
-		tx.UseColumns(def, "public", "t", use)
+		tx.UseTable(7, "public", "t", qualifiedIdent("public.t"))
+		tx.UseColumns(def, "public", "t", qualifiedIdent("public.t"), use)
 	}
 	if err := tx.Put([]byte("\x7felsewhere"), []byte("v")); err != nil {
 		t.Fatal(err)
@@ -423,8 +447,8 @@ func TestACommitOfATransactionThatWroteOnlyItsRecordFollowsNoChange(t *testing.T
 		if _, err := tx.BeginStatement(0); err != nil {
 			t.Fatal(err)
 		}
-		tx.UseTable(7, "public", "t")
-		tx.UseColumns(def, "public", "t", ColumnUse{Read: []catalog.ColumnID{4}})
+		tx.UseTable(7, "public", "t", qualifiedIdent("public.t"))
+		tx.UseColumns(def, "public", "t", qualifiedIdent("public.t"), ColumnUse{Read: []catalog.ColumnID{4}})
 		if err := tx.Record(commitrequest.Mark{Key: []byte("\x05\x00k"), Value: commitrequest.LeaderTime}, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -509,7 +533,7 @@ func TestACommitAfterANewLinkOnATruncatedTableConflicts(t *testing.T) {
 		if _, err := tx.BeginStatement(0); err != nil {
 			t.Fatal(err)
 		}
-		tx.UseTable(7, "public", "t")
+		tx.UseTable(7, "public", "t", qualifiedIdent("public.t"))
 		tx.Truncated(def, tenant.Key{})
 		rows := tablekey.TableRowGroupSpan(7)
 		deleteRange(t, tx, rows.Start, rows.End)

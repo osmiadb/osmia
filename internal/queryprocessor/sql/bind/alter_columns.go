@@ -296,8 +296,7 @@ func (b binder) dropColumn(s *syntax.SchemaAlteration, a *alteration) error {
 // the table in front of a column writes the new name.
 func (b binder) renameTable(s *syntax.SchemaAlteration, a *alteration) error {
 	to := s.NewName.Name
-	_, word := a.objectType()
-	if err := types.CheckName(word, to); err != nil {
+	if err := types.CheckNameMsg(objectKindWord(a.kind), to); err != nil {
 		return err
 	}
 	ns, nsName, err := namespace(a.name.Schema, b.catalog.Reads)
@@ -476,7 +475,7 @@ func dropIndex(s *syntax.SchemaAlteration, a *alteration) error {
 		i = slices.IndexFunc(def.Indexes, func(ix catalog.Index) bool { return ix.Column == def.Columns[pos].ID })
 	}
 	if i < 0 {
-		return notFound(catalog.ObjectIndex, a.full+"."+s.Column.Name)
+		return catalog.NotFound(catalog.ObjectIndex, dberr.Qualified(qualifiedIdent(a.full), dberr.IdentOf(s.Column)))
 	}
 	for _, l := range def.Links {
 		if l.Enforced && slices.Contains(def.LinkIndexColumns(l), def.Indexes[i].Column) {
@@ -499,7 +498,7 @@ func (b binder) dropLink(s *syntax.SchemaAlteration, a *alteration) error {
 	name := s.LinkName.Name
 	i := slices.IndexFunc(def.Links, func(l catalog.Link) bool { return l.Name == name })
 	if i < 0 {
-		return notFound(catalog.ObjectLink, a.full+"."+name)
+		return catalog.NotFound(catalog.ObjectLink, dberr.Qualified(qualifiedIdent(a.full), dberr.IdentOf(s.LinkName)))
 	}
 	l := def.Links[i]
 	def.Links = slices.Delete(def.Links, i, i+1)

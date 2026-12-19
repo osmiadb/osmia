@@ -3,6 +3,7 @@ package access
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -17,16 +18,29 @@ import (
 // after the column ID. v fits c as the value that a statement writes does,
 // or OriginDefault fails with the error of the check of the type, such as
 // INVALID_VALUE, or with NOT_NULL_VIOLATION.
-func OriginDefault(objectType, name string, c catalog.Column, v types.Value) ([]byte, error) {
-	word := catalog.KindWords(objectType)
+func OriginDefault(objectType dberr.ConstMsg, name string, c catalog.Column, v types.Value) ([]byte, error) {
+	var nameIdent dberr.Ident
+	if schema, object, ok := strings.Cut(name, "."); ok {
+		s, serr := types.ParseName("schema", schema)
+		o, oerr := types.ParseName("object", object)
+		if serr == nil && oerr == nil {
+			nameIdent = dberr.Qualified(dberr.IdentOf(s), dberr.IdentOf(o))
+		}
+	} else if o, err := types.ParseName("object", name); err == nil {
+		nameIdent = dberr.IdentOf(o)
+	}
+	return OriginDefaultIdent(objectType, name, nameIdent, c, v)
+}
+
+// OriginDefaultIdent behaves like OriginDefault using a pre-validated
+// qualified identifier nameIdent for errors.
+func OriginDefaultIdent(objectType dberr.ConstMsg, name string, nameIdent dberr.Ident, c catalog.Column, v types.Value) ([]byte, error) {
+	word := catalog.KindWordsMsg(string(objectType))
 	if v.IsNull() {
 		if !allowsNull(c) {
-			//msgcheck:allow the message and the metadata hold the names of an object and a column, and the kind of the object, which the rule allows
-			return nil, dberr.New(reasons.NotNullViolation, fmt.Sprintf("the DEFAULT of the column %s of the %s %s is NULL, and the column does not allow NULL", c.Name, word, name),
-				//msgcheck:allow the type of an object is a constant of the callers, and the name of an object is allowed in an error
-				dberr.Field(reasons.MetadataObjectType, objectType), dberr.Field(reasons.MetadataObjectName, name),
-				//msgcheck:allow the name of a column is allowed in an error
-				dberr.Field(reasons.MetadataColumn, c.Name))
+			return nil, dberr.NewMsg(reasons.NotNullViolation, dberr.Sprintf("the DEFAULT of the column %s of the %s %s is NULL, and the column does not allow NULL", dberr.IdentOf(c), word, nameIdent),
+				objectTypeField(string(objectType)), dberr.FieldIdent(reasons.MetadataObjectName, nameIdent),
+				dberr.FieldIdent(reasons.MetadataColumn, dberr.IdentOf(c)))
 		}
 		return nil, nil
 	}
@@ -35,8 +49,35 @@ func OriginDefault(objectType, name string, c catalog.Column, v types.Value) ([]
 		if !errors.As(err, &e) {
 			return nil, fmt.Errorf("the DEFAULT of the column %q of the %s %s: %w", c.Name, word, name, err)
 		}
-		//msgcheck:allow the text holds the names of a column and an object, and the kind of the object, which the rule allows
-		return nil, e.Within(fmt.Sprintf("the value of the column %s of the %s %s", c.Name, word, name))
+		return nil, e.WithinMsg(dberr.Sprintf("the value of the column %s of the %s %s", dberr.IdentOf(c), word, nameIdent))
 	}
 	return appendField(nil, c, v)[uvarintLen(uint64(c.ID)):], nil
+}
+
+func objectTypeField(objectType string) dberr.FieldValue {
+	switch objectType {
+	case catalog.ObjectSchema:
+		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectSchema)
+	case catalog.ObjectNominalType:
+		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectNominalType)
+	case catalog.ObjectTable:
+		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable)
+	case catalog.ObjectStream:
+		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectStream)
+	case catalog.ObjectQueue:
+		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectQueue)
+	case catalog.ObjectConsumer:
+		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectConsumer)
+	case catalog.ObjectSchedule:
+		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectSchedule)
+	case catalog.ObjectColumn:
+		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectColumn)
+	case catalog.ObjectLink:
+		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink)
+	case catalog.ObjectIndex:
+		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectIndex)
+	case catalog.ObjectConstraint:
+		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectConstraint)
+	}
+	return dberr.Field(reasons.MetadataObjectType, "")
 }

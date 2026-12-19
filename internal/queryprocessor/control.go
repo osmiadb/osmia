@@ -90,8 +90,7 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap) (C
 		t = pauseTarget{object: s.Object, name: s.Name}
 	}
 	if t.object != syntax.ControlConsumer && t.object != syntax.ControlQueue && t.object != syntax.ControlSchedule {
-		//msgcheck:allow the name of the kind is a constant of the list of the statements, such as KILL QUERY
-		return ControlResult{}, dberr.New(reasons.Unimplemented, "this server does not run "+parsed.Statement.Kind().Name())
+		return ControlResult{}, dberr.NewMsg(reasons.Unimplemented, dberr.Sprintf("this server does not run %s", dberr.IdentOf(parsed.Statement.Kind())))
 	}
 	return meta.setPaused(ctx, t)
 }
@@ -253,18 +252,6 @@ type pauseTarget struct {
 	pause  bool
 }
 
-// objectType returns the kind of the object of t, as an error names it.
-func (t pauseTarget) objectType() string {
-	switch t.object {
-	case syntax.ControlConsumer:
-	case syntax.ControlQueue:
-		return catalog.ObjectQueue
-	case syntax.ControlSchedule:
-		return catalog.ObjectSchedule
-	}
-	return catalog.ObjectConsumer
-}
-
 // setPaused runs t as a transaction of the catalog on p, the processor of
 // the Meta Shard, which it runs again after a conflict, and then catches the
 // Data Shards of the object up with the catalog version that holds the
@@ -379,7 +366,7 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, seen logen
 // pause, or the anchor of a RESUME SCHEDULE. When stamped is true, the
 // definition gets the commit time: until the commit, the transaction holds
 // the definition with its own time, which encodes to the same length.
-func putPaused(tx *txn.Tx, next func(at int64) catalog.Descriptor, full string, stamped bool) error {
+func putPaused(tx *txn.Tx, next func(at int64) catalog.Descriptor, full dberr.Ident, stamped bool) error {
 	var at int64
 	if stamped {
 		at = tx.Time().UnixMicro()
@@ -417,20 +404,24 @@ func putPaused(tx *txn.Tx, next func(at int64) catalog.Descriptor, full string, 
 // through get. It
 // returns OBJECT_NOT_FOUND when the namespace or the object does not exist,
 // also when the name names an object of another kind.
-func controlTarget(get catalog.Get, t pauseTarget) (catalog.Descriptor, string, error) {
-	ns, nsName := catalog.PublicID, catalog.PublicName
+func controlTarget(get catalog.Get, t pauseTarget) (catalog.Descriptor, dberr.Ident, error) {
+	ns := catalog.PublicID
+	var nsIdent dberr.Ident
 	if t.name.Schema != nil {
-		nsName = t.name.Schema.Name
+		nsName := t.name.Schema.Name
+		nsIdent = dberr.IdentOf(t.name.Schema)
 		target, found, err := get.Name(catalog.NoNamespace, nsName)
 		if err != nil {
-			return nil, "", err
+			return nil, dberr.Ident{}, err
 		}
 		if !found || target.Kind != catalog.KindNamespace {
-			return nil, "", catalog.NotFound(catalog.ObjectSchema, nsName)
+			return nil, dberr.Ident{}, catalog.NotFound(catalog.ObjectSchema, nsIdent)
 		}
 		ns = target.ID
+	} else {
+		nsIdent = catalog.PublicNameIdent()
 	}
-	full := nsName + "." + t.name.Name.Name
+	full := dberr.Qualified(nsIdent, dberr.IdentOf(t.name.Name))
 	kind := catalog.KindConsumer
 	switch t.object {
 	case syntax.ControlConsumer:
@@ -441,14 +432,14 @@ func controlTarget(get catalog.Get, t pauseTarget) (catalog.Descriptor, string, 
 	}
 	target, found, err := get.Name(ns, t.name.Name.Name)
 	if err != nil {
-		return nil, "", err
+		return nil, dberr.Ident{}, err
 	}
 	if !found || target.Kind != kind {
-		return nil, "", catalog.NotFound(t.objectType(), full)
+		return nil, dberr.Ident{}, catalog.NotFoundKind(kind, full)
 	}
 	d, found, err := get.Descriptor(target.ID)
 	if err != nil {
-		return nil, "", err
+		return nil, dberr.Ident{}, err
 	}
 	switch d.(type) {
 	case *catalog.Consumer, *catalog.Queue, *catalog.Schedule:
@@ -456,5 +447,5 @@ func controlTarget(get catalog.Get, t pauseTarget) (catalog.Descriptor, string, 
 			return d, full, nil
 		}
 	}
-	return nil, "", fmt.Errorf("the name of the %s %d names no definition of a %s", kind, target.ID, kind)
+	return nil, dberr.Ident{}, fmt.Errorf("the name of the %s %d names no definition of a %s", kind, target.ID, kind)
 }

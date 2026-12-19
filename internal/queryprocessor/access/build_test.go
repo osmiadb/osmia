@@ -758,7 +758,7 @@ func TestANewLinkConflictsWithTheRemovalOfAKey(t *testing.T) {
 	if _, err := w.tx.BeginStatement(0); err != nil {
 		t.Fatal(err)
 	}
-	w.tx.UseTable(tbl.Def.ID, "public", "items")
+	w.tx.UseTable(tbl.Def.ID, "public", "items", identOf("public", "items"))
 	w.apply(t, Change{Old: w.current(t, 1)})
 	_, _, err := w.commit(t, linked(tbl.Def, true))
 	d, ok := errors.AsType[txn.DefinitionChanged](err)
@@ -770,7 +770,7 @@ func TestANewLinkConflictsWithTheRemovalOfAKey(t *testing.T) {
 	if _, err := w.tx.BeginStatement(0); err != nil {
 		t.Fatal(err)
 	}
-	w.tx.UseTable(tbl.Def.ID, "public", "items")
+	w.tx.UseTable(tbl.Def.ID, "public", "items", identOf("public", "items"))
 	w.apply(t, Change{Old: w.current(t, 1)})
 	if _, _, err := w.commit(t, linked(tbl.Def, false)); err != nil {
 		t.Errorf("BuildAgain after a delete and a new default link: %v", err)
@@ -817,7 +817,7 @@ func TestANewLinkToAUniqueConstraintConflictsWithAChangeOfItsTuple(t *testing.T)
 		if _, err := w.tx.BeginStatement(0); err != nil {
 			t.Fatal(err)
 		}
-		w.tx.UseTable(tbl.Def.ID, "public", "items")
+		w.tx.UseTable(tbl.Def.ID, "public", "items", identOf("public", "items"))
 		w.apply(t, c.change(w.current(t, 1)))
 		_, _, err := w.commit(t, c.def)
 		if _, ok := errors.AsType[txn.DefinitionChanged](err); c.conflict != ok || !c.conflict && err != nil {

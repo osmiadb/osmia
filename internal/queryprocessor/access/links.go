@@ -141,7 +141,7 @@ type removedKey struct {
 // Apply writes the changes of a statement to the table t as the function
 // Apply does, without the checks of the links. It keeps those checks until
 // Finish.
-func (c *Checks) Apply(tx TableWriter, acct *account.Statement, t *Table, of string, changes ...Change) error {
+func (c *Checks) Apply(tx TableWriter, acct *account.Statement, t *Table, of dberr.ConstMsg, changes ...Change) error {
 	uniqueSets, err := uniqueEntrySets(t.Def)
 	if err != nil {
 		return err
@@ -205,7 +205,7 @@ func takenKeys(t Table, ch Change) ([]removedKey, error) {
 	if t.Links == nil || len(t.Links.TableIncoming) == 0 || ch.Old == nil {
 		return nil, nil
 	}
-	id, sameTenant, err := changeTenant(t.Def, t.Name, ch)
+	id, sameTenant, err := changeTenant(t.Def, t.NameIdent, ch)
 	if err != nil {
 		return nil, err
 	}
@@ -245,7 +245,7 @@ func takenKeys(t Table, ch Change) ([]removedKey, error) {
 // changeTenant returns the tenant of the old row of the change ch of a row
 // of the table def with the name name, and whether the new row of ch has
 // that tenant. ch has an old row.
-func changeTenant(def *catalog.Table, name string, ch Change) (tenant.Key, bool, error) {
+func changeTenant(def *catalog.Table, name dberr.Ident, ch Change) (tenant.Key, bool, error) {
 	id, err := rowTenant(def, name, ch.Old.Values)
 	if err != nil {
 		return tenant.Key{}, false, err
@@ -319,13 +319,13 @@ func ownedTargets(t Table, ch Change) ([]ownedTarget, error) {
 	if ch.New == nil || t.Links == nil {
 		return nil, nil
 	}
-	id, err := rowTenant(t.Def, t.Name, ch.New.Values)
+	id, err := rowTenant(t.Def, t.NameIdent, ch.New.Values)
 	if err != nil {
 		return nil, err
 	}
 	var oldID tenant.Key
 	if ch.Old != nil {
-		if oldID, err = rowTenant(t.Def, t.Name, ch.Old.Values); err != nil {
+		if oldID, err = rowTenant(t.Def, t.NameIdent, ch.Old.Values); err != nil {
 			return nil, err
 		}
 	}
@@ -495,7 +495,7 @@ func checkTakenNow(tx TableWriter, acct *account.Statement, t Table, ch Change) 
 				continue
 			}
 			if pointsTo(ch.New.Values, in, r) {
-				return tableLinkedRow(t.Name, *in)
+				return tableLinkedRow(t.NameIdent, *in)
 			}
 		}
 		if err := checkTaken(tx, acct, r, ch.Old); err != nil {
@@ -563,7 +563,7 @@ func checkNoTableLink(tx TableWriter, acct *account.Statement, r removedKey, in 
 			return errLinked
 		})
 		if errors.Is(err, errLinked) {
-			return tableLinkedRow(r.t.Name, *in)
+			return tableLinkedRow(r.t.NameIdent, *in)
 		}
 		return err
 	}
@@ -587,7 +587,7 @@ func checkNoTableLink(tx TableWriter, acct *account.Statement, r removedKey, in 
 			if !found || skip != nil && bytes.Equal(pkKey, skip.key) {
 				return nil
 			}
-			row, err := (Table{TableRef: catalog.TableRef{Def: def, Name: in.Name}}).DecodeRow(pkKey, val)
+			row, err := (Table{TableRef: catalog.TableRef{Def: def, Name: in.Name, NameIdent: in.NameIdent}}).DecodeRow(pkKey, val)
 			if err != nil {
 				return err
 			}
@@ -596,7 +596,7 @@ func checkNoTableLink(tx TableWriter, acct *account.Statement, r removedKey, in 
 					return nil
 				}
 			}
-			return tableLinkedRow(r.t.Name, *in)
+			return tableLinkedRow(r.t.NameIdent, *in)
 		}
 	}
 	type indexedCol struct {
@@ -636,7 +636,7 @@ func checkNoTableLink(tx TableWriter, acct *account.Statement, r removedKey, in 
 			return errLinked
 		})
 		if errors.Is(err, errLinked) {
-			return tableLinkedRow(r.t.Name, *in)
+			return tableLinkedRow(r.t.NameIdent, *in)
 		}
 		return err
 	}
@@ -694,7 +694,7 @@ func checkNoTableLink(tx TableWriter, acct *account.Statement, r removedKey, in 
 		}
 	}
 	if !acc.bm.IsEmpty() {
-		return tableLinkedRow(r.t.Name, *in)
+		return tableLinkedRow(r.t.NameIdent, *in)
 	}
 	return nil
 }
@@ -747,27 +747,22 @@ func (s tableIncomingSource) ReadName() catalog.ReadName {
 // constituent columns of a table-level LINK are non-NULL and match no row of
 // the target table.
 func tableReferenceViolation(ch tableTargetCheck) error {
-	where := ""
+	where := dberr.Sprintf("")
 	if ch.target.Def.HasTenant() {
-		where = " in the tenant of the row"
+		where = dberr.Sprintf(" in the tenant of the row")
 	}
-	//msgcheck:allow the message and the metadata hold the names of tables and of a link, which the rule allows
-	return dberr.New(reasons.ReferenceViolation, fmt.Sprintf("the link %s of a row of the table %s names a row that the table %s does not have%s", ch.target.Link.Name, ch.t.Name, ch.target.Name, where),
-		//msgcheck:allow the name of a table is allowed in an error
-		dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable), dberr.Field(reasons.MetadataObjectName, ch.t.Name),
-		//msgcheck:allow the name of a link is allowed in an error
-		dberr.Field(reasons.MetadataLink, ch.target.Link.Name))
+	return dberr.NewMsg(reasons.ReferenceViolation, dberr.Sprintf("the link %s of a row of the table %s names a row that the table %s does not have%s", dberr.IdentOf(ch.target.Link), ch.t.NameIdent, ch.target.NameIdent, where),
+		dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable), dberr.FieldIdent(reasons.MetadataObjectName, ch.t.NameIdent),
+		dberr.FieldIdent(reasons.MetadataLink, dberr.IdentOf(ch.target.Link)))
 }
 
 // tableLinkedRow returns the DEPENDENTS_EXIST error when removing a parent row
 // or changing its key while a child row still references it via in.
-func tableLinkedRow(name string, in catalog.TableIncoming) error {
-	link := catalog.LinkName(in.Name, in.Link.Name)
-	//msgcheck:allow the message and the metadata hold the names of tables and of a link, which the rule allows
-	return dberr.New(reasons.DependentsExist, fmt.Sprintf("the statement removes a row of the table %s, or changes the key of the row that the link %s of the table %s names, and that link still points to the row; remove the rows that point to it first", name, in.Link.Name, in.Name),
+func tableLinkedRow(name dberr.Ident, in catalog.TableIncoming) error {
+	link := dberr.Qualified(in.NameIdent, dberr.IdentOf(in.Link))
+	return dberr.NewMsg(reasons.DependentsExist, dberr.Sprintf("the statement removes a row of the table %s, or changes the key of the row that the link %s of the table %s names, and that link still points to the row; remove the rows that point to it first", name, dberr.IdentOf(in.Link), in.NameIdent),
 		dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
-		//msgcheck:allow the name of an object is allowed in an error
-		dberr.Field(reasons.MetadataObjectName, link))
+		dberr.FieldIdent(reasons.MetadataObjectName, link))
 }
 
 // errLinked stops the scan of checkNoTableLink at the first row that points to

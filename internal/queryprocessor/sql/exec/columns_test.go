@@ -4,6 +4,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -20,12 +21,12 @@ type usedColumns struct {
 	tables int
 }
 
-func (u *usedColumns) UseTable(catalog.ObjectID, string, string)                { u.tables++ }
-func (u *usedColumns) UseType(catalog.ObjectID, string, string)                 {}
-func (u *usedColumns) UseLink(catalog.ObjectID, catalog.LinkID, string, string) {}
-func (u *usedColumns) DeferDDLCheck(func(catalog.Reader) error)                 {}
+func (u *usedColumns) UseTable(catalog.ObjectID, string, string, dberr.Ident)                { u.tables++ }
+func (u *usedColumns) UseType(catalog.ObjectID, string, string, dberr.Ident)                 {}
+func (u *usedColumns) UseLink(catalog.ObjectID, catalog.LinkID, string, string, dberr.Ident) {}
+func (u *usedColumns) DeferDDLCheck(func(catalog.Reader) error)                              {}
 
-func (u *usedColumns) UseColumns(def *catalog.Table, schema, object string, use txn.ColumnUse) {
+func (u *usedColumns) UseColumns(def *catalog.Table, schema, object string, _ dberr.Ident, use txn.ColumnUse) {
 	if schema != "public" || object != "t" || def.ID != 7 {
 		panic("the statement used another table than public.t")
 	}

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
 
@@ -118,7 +119,7 @@ func TestParseRefusesATextThatIsNotADocument(t *testing.T) {
 			t.Errorf("Parse(%q) = %q, want an error", c.in, got)
 			continue
 		}
-		e := err.DBError(of)
+		e := err.DBError(dberr.Sprintf(of))
 		if want := of + " is not a valid JSON document: it " + c.problem; e.Reason() != reasons.InvalidValue || e.Error() != want {
 			t.Errorf("Parse(%q) fails with %v %q, want INVALID_VALUE %q", c.in, e.Reason(), e.Error(), want)
 		}
@@ -230,7 +231,7 @@ func TestParseFollowsJSONTestSuite(t *testing.T) {
 		case !accept && perr == nil:
 			t.Errorf("Parse of %s = %q, want an error", name, got)
 		case !accept:
-			if e := perr.DBError("the file"); e.Reason() != reasons.InvalidValue {
+			if e := perr.DBError(dberr.Sprintf("the file")); e.Reason() != reasons.InvalidValue {
 				t.Errorf("Parse of %s fails with %v, want INVALID_VALUE", name, e.Reason())
 			}
 		case got.Text() != independentTextForm(t, string(b)):

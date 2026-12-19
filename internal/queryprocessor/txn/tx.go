@@ -67,6 +67,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/cursor"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -1180,8 +1181,8 @@ func (t *Tx) Require(p Precondition) {
 // The commit of t conflicts when an entry after the snapshot of t dropped
 // the table, or changed its definition, and t wrote. The conflict names the
 // table.
-func (t *Tx) UseTable(id catalog.ObjectID, schema, object string) {
-	t.use(id, catalog.ReadName{ObjectType: catalog.ObjectTable, Schema: schema, Object: object})
+func (t *Tx) UseTable(id catalog.ObjectID, schema, object string, nameIdent dberr.Ident) {
+	t.use(id, catalog.ReadName{ObjectType: catalog.ObjectTable, Schema: schema, Object: object, FullIdent: nameIdent})
 }
 
 // UseType records that a statement of t used the nominal type id, whose
@@ -1189,8 +1190,8 @@ func (t *Tx) UseTable(id catalog.ObjectID, schema, object string) {
 // t conflicts when an entry after the snapshot of t dropped the type and t
 // wrote. The conflict names the type (objectType="TYPE",
 // objectName="<schema>.<object>").
-func (t *Tx) UseType(id catalog.ObjectID, schema, object string) {
-	t.use(id, catalog.ReadName{ObjectType: catalog.ObjectNominalType, Schema: schema, Object: object})
+func (t *Tx) UseType(id catalog.ObjectID, schema, object string, nameIdent dberr.Ident) {
+	t.use(id, catalog.ReadName{ObjectType: catalog.ObjectNominalType, Schema: schema, Object: object, FullIdent: nameIdent})
 }
 
 // UseLink records that a statement of t traversed or checked the LINK link
@@ -1198,7 +1199,7 @@ func (t *Tx) UseType(id catalog.ObjectID, schema, object string) {
 // tableName and link name is linkName. When t wrote and a commit after the snapshot dropped the link,
 // BuildAgain conflicts naming the link (objectType="LINK",
 // objectName="<tableName>.<linkName>", with the namespace of the table).
-func (t *Tx) UseLink(table catalog.ObjectID, link catalog.LinkID, tableName, linkName string) {
+func (t *Tx) UseLink(table catalog.ObjectID, link catalog.LinkID, tableName, linkName string, nameIdent dberr.Ident) {
 	k := usedLink{table: table, link: link}
 	if _, ok := t.schema.usedLinks[k]; ok {
 		return
@@ -1213,6 +1214,7 @@ func (t *Tx) UseLink(table catalog.ObjectID, link catalog.LinkID, tableName, lin
 		link:      link,
 		tableName: tableName,
 		linkName:  linkName,
+		nameIdent: nameIdent,
 	})
 }
 

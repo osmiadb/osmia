@@ -1,8 +1,6 @@
 package txn
 
 import (
-	"fmt"
-
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -38,14 +36,13 @@ import (
 // TENANT_QUOTA_EXCEEDED or BUFFER_FULL when the outbox would hold more than
 // its limits with the event, and with TX_TOO_LARGE when the writes would
 // grow over their limit.
-func (t *Tx) EmitAsync(id catalog.ObjectID, kind catalog.ObjectKind, name, schema, object string, dst keyspace.Tenant, e logentry.StreamEvent) (Emitted, error) {
+func (t *Tx) EmitAsync(id catalog.ObjectID, kind catalog.ObjectKind, name, schema, object string, nameIdent, schemaIdent, objectIdent dberr.Ident, dst keyspace.Tenant, e logentry.StreamEvent) (Emitted, error) {
 	src := KeyTenant(t.Tenant())
-	op := &opEmitAsync{stream: id, name: name, objectKind: kind, event: e, src: src, dst: dst, schema: schema, object: object}
+	op := &opEmitAsync{stream: id, name: name, nameIdent: nameIdent, objectKind: kind, event: e, src: src, dst: dst, schema: schema, object: object, schemaIdent: schemaIdent, objectIdent: objectIdent}
 	emit := outboxEmit(op, 0)
 	size := commitrequest.OutboxEventSize(emit.Payload)
 	g := outboxkey.OutboxGroup{Src: src, Dst: dst, Target: emit.Target}
-	//msgcheck:allow the kind and the name of the target name an object, which an error can hold
-	counted, err := t.checkOutbox(g, size, kind.String()+" "+name)
+	counted, err := t.checkOutbox(g, size, dberr.Sprintf("%s %s", dberr.IdentOf(kind), nameIdent))
 	if err != nil {
 		return Emitted{}, err
 	}
@@ -71,7 +68,7 @@ func (t *Tx) EmitAsync(id catalog.ObjectID, kind catalog.ObjectKind, name, schem
 // event of size bytes in the group g, whose target is the object target:
 // the bytes of the group and of its sender at the snapshot of t and of the
 // events of t. It returns the keys of the counts that the event counts in.
-func (t *Tx) checkOutbox(g outboxkey.OutboxGroup, size uint64, target string) ([]string, error) {
+func (t *Tx) checkOutbox(g outboxkey.OutboxGroup, size uint64, target dberr.Msg) ([]string, error) {
 	groupKey, err := outboxkey.OutboxGroupKey(g)
 	if err != nil {
 		return nil, err
@@ -98,11 +95,11 @@ func (t *Tx) checkOutbox(g outboxkey.OutboxGroup, size uint64, target string) ([
 	over := func(used, limit uint64) bool { return size > limit || used > limit-size }
 	switch {
 	case over(groupBytes, lim.Group):
-		return nil, outboxFull(reasons.TenantQuotaExceeded, fmt.Sprintf("the sender holds %d bytes of events of EMIT ASYNC INTO for the receiver of the %s that are not delivered, and an event of %d bytes would pass the limit of %d bytes of one receiver and target; wait until the receiver stores them", groupBytes, target, size, lim.Group))
+		return nil, outboxFull(reasons.TenantQuotaExceeded, dberr.Sprintf("the sender holds %d bytes of events of EMIT ASYNC INTO for the receiver of the %s that are not delivered, and an event of %d bytes would pass the limit of %d bytes of one receiver and target; wait until the receiver stores them", groupBytes, target, size, lim.Group))
 	case g.Src.HasTenant() && over(senderBytes, lim.Sender):
-		return nil, outboxFull(reasons.TenantQuotaExceeded, fmt.Sprintf("the sender tenant holds %d bytes of events of EMIT ASYNC INTO that are not delivered, and an event of %d bytes would pass the limit of %d bytes; wait until the receivers store them", senderBytes, size, lim.Sender))
+		return nil, outboxFull(reasons.TenantQuotaExceeded, dberr.Sprintf("the sender tenant holds %d bytes of events of EMIT ASYNC INTO that are not delivered, and an event of %d bytes would pass the limit of %d bytes; wait until the receivers store them", senderBytes, size, lim.Sender))
 	case !g.Src.HasTenant() && over(senderBytes, lim.Global):
-		return nil, outboxFull(reasons.BufferFull, fmt.Sprintf("the Global Shard holds %d bytes of events of EMIT ASYNC INTO that are not delivered, and an event of %d bytes would pass the limit of %d bytes; wait until the receivers store them", senderBytes, size, lim.Global))
+		return nil, outboxFull(reasons.BufferFull, dberr.Sprintf("the Global Shard holds %d bytes of events of EMIT ASYNC INTO that are not delivered, and an event of %d bytes would pass the limit of %d bytes; wait until the receivers store them", senderBytes, size, lim.Global))
 	}
 	return []string{string(groupKey), string(senderKey)}, nil
 }
@@ -125,8 +122,8 @@ func (t *Tx) heldOutbox(key []byte, bytesOf func([]byte) (uint64, error)) (uint6
 
 // outboxFull returns the error of an EMIT ASYNC INTO that a limit of the
 // outbox has no room for.
-func outboxFull(reason reasons.Error, msg string) error {
-	return dberr.New(reason, msg, dberr.Field(reasons.MetadataLimit, "outbox"))
+func outboxFull(reason reasons.Error, msg dberr.Msg) error {
+	return dberr.NewMsg(reason, msg, dberr.Field(reasons.MetadataLimit, "outbox"))
 }
 
 // outboxEmit returns the OutboxEmit of the operation op of an EMIT ASYNC
@@ -143,6 +140,7 @@ func outboxEmit(op *opEmitAsync, version logentry.LSN) commitrequest.OutboxEmit 
 	}
 	return commitrequest.OutboxEmit{
 		Dst: op.dst, Target: op.stream, TargetKind: kind, TargetSchema: op.schema, TargetName: op.object,
+		TargetSchemaIdent: op.schemaIdent, TargetNameIdent: op.objectIdent,
 		Payload: outboxkey.OutboxPayload{
 			EventID: e.EventID, CatalogVersion: ids.CatalogVersion(version), OrderingKey: orderingKeyOf(e),
 			Headers: headers, Columns: e.Payload, CausedBy: e.CausedBy,

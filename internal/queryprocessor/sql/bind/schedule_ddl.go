@@ -63,7 +63,7 @@ func schedule(name *syntax.ObjectName, c catalog.Reader) (*catalog.Schedule, cat
 		return nil, 0, "", err
 	}
 	if !found || target.Kind != catalog.KindSchedule {
-		return nil, 0, "", notFound(catalog.ObjectSchedule, nsName+"."+name.Name.Name)
+		return nil, 0, "", catalog.NotFound(catalog.ObjectSchedule, dberr.Qualified(nameIdent("schema", nsName), dberr.IdentOf(name.Name)))
 	}
 	d, found, err := c.Descriptor(target.ID)
 	if err != nil {

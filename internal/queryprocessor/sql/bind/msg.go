@@ -27,7 +27,7 @@ func schemaIdent(s *syntax.Ident) dberr.Ident {
 	return publicNameIdent()
 }
 
-func nameIdent(objectType, name string) dberr.Ident {
+func nameIdent(objectType dberr.ConstMsg, name string) dberr.Ident {
 	vn, err := types.ParseName(objectType, name)
 	if err != nil {
 		panic(fmt.Sprintf("bind: invalid %s name: %v", objectType, err))
@@ -36,11 +36,17 @@ func nameIdent(objectType, name string) dberr.Ident {
 }
 
 func qualifiedIdent(full string) dberr.Ident {
-	ns, obj, ok := strings.Cut(full, ".")
-	if !ok {
-		return nameIdent("object", full)
+	var out dberr.Ident
+	first := true
+	for seg := range strings.SplitSeq(full, ".") {
+		if first {
+			out = nameIdent("schema", seg)
+			first = false
+			continue
+		}
+		out = dberr.Qualified(out, nameIdent("object", seg))
 	}
-	return dberr.Qualified(nameIdent("schema", ns), nameIdent("object", obj))
+	return out
 }
 
 func objectKindWord(k catalog.ObjectKind) dberr.Msg {
@@ -171,34 +177,6 @@ func (t bindObjectType) word() dberr.Msg {
 		return dberr.Sprintf("queue")
 	case objSchedule:
 		return dberr.Sprintf("schedule")
-	}
-	panic(fmt.Sprintf("bind: unknown bindObjectType %d", t))
-}
-
-func (t bindObjectType) name() string {
-	switch t {
-	case objSchema:
-		return "schema"
-	case objTable:
-		return "table"
-	case objColumn:
-		return "column"
-	case objIndex:
-		return "index"
-	case objConstraint:
-		return "constraint"
-	case objLink:
-		return "link"
-	case objStream:
-		return "stream"
-	case objConsumer:
-		return "consumer"
-	case objNominalType:
-		return "type"
-	case objQueue:
-		return "queue"
-	case objSchedule:
-		return "schedule"
 	}
 	panic(fmt.Sprintf("bind: unknown bindObjectType %d", t))
 }

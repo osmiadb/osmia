@@ -1,6 +1,10 @@
 package catalog
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/osmiadb/osmia/internal/dberr"
+)
 
 // The kinds of the keys that a read uses, as EXPLAIN shows them.
 const (
@@ -55,6 +59,43 @@ func KeyName(def *Table, k Key, n int) (kind, name string, columns []string) {
 		}
 	}
 	return kind, name, columns
+}
+
+// KeyNameIdent returns the validated identifiers for the key name and the
+// first n range columns of key k of table def (or all columns when n < 0).
+func KeyNameIdent(def *Table, k Key, n int) (name dberr.Ident, columns []dberr.Ident) {
+	var ids []ColumnID
+	switch k.Kind {
+	case PrimaryKeyKind:
+		ids = def.PrimaryKey.Columns
+	case UniqueKeyKind:
+		for _, u := range def.Uniques {
+			if uint32(u.ID) == k.ID {
+				name, ids = dberr.IdentOf(u), u.Columns
+			}
+		}
+	case IndexKeyKind:
+		for _, ix := range def.Indexes {
+			if uint32(ix.ID) == k.ID {
+				ids = []ColumnID{ix.Column}
+				if pos, found := def.ColumnIndex(ix.Column); found {
+					name = dberr.IdentOf(def.Columns[pos])
+				}
+			}
+		}
+	}
+	if n < 0 || n > len(ids) {
+		n = len(ids)
+	}
+	if n > 0 {
+		columns = make([]dberr.Ident, n)
+		for i, id := range ids[:n] {
+			if pos, found := def.ColumnIndex(id); found {
+				columns[i] = dberr.IdentOf(def.Columns[pos])
+			}
+		}
+	}
+	return name, columns
 }
 
 // columnName returns the name of the column id of def, or "" when def has

@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"strconv"
-	"strings"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -60,84 +58,149 @@ type conflictError struct {
 func conflictFields(r txn.Conflicted, b *batchRun) []dberr.FieldValue {
 	var fields []dberr.FieldValue
 	if b != nil && r.InStep {
-		//msgcheck:allow the value is the decimal digits of the position of the statement in its batch
-		fields = append(fields, dberr.Field(reasons.MetadataStepIndex, strconv.Itoa(r.Step)))
+		fields = append(fields, dberr.FieldInt(reasons.MetadataStepIndex, int64(r.Step)))
 	}
 	if !r.Named {
 		return fields
 	}
 	n := r.Name
-	//msgcheck:allow the type of an object is one of a fixed set of constants
-	fields = append(fields, dberr.Field(reasons.MetadataObjectType, n.ObjectType),
-		//msgcheck:allow the name of a table, stream, consumer, type, or link is allowed in an error
-		dberr.Field(reasons.MetadataObjectName, n.Schema+"."+n.Object))
+	fields = append(fields, objectTypeField(n.ObjectType),
+		dberr.FieldIdent(reasons.MetadataObjectName, readObjectIdent(n)))
 	if n.Definition || n.KeyType == "" {
 		return fields
 	}
-	//msgcheck:allow the kind of a key is a constant of the list of the kinds that EXPLAIN shows
-	fields = append(fields, dberr.Field(reasons.MetadataKeyType, n.KeyType))
+	fields = append(fields, keyTypeField(n.KeyType))
 	if n.KeyType == txn.KeyTypeEventName {
 		return fields
 	}
 	if n.KeyName != "" {
-		//msgcheck:allow the name of a constraint, an index, or a column is allowed in an error
-		fields = append(fields, dberr.Field(reasons.MetadataKeyName, n.KeyName))
+		fields = append(fields, dberr.FieldIdent(reasons.MetadataKeyName, n.KeyNameIdent))
 	}
-	//msgcheck:allow the names of columns are allowed in an error
-	fields = append(fields, dberr.Field(reasons.MetadataRangeColumns, strings.Join(n.RangeColumns, ",")))
+	fields = append(fields, dberr.FieldMsg(reasons.MetadataRangeColumns, joinIdentsMsg(n.RangeColumnIdents)))
 	if n.Path != "" {
-		//msgcheck:allow a path is an alias or a name of an object and names of columns, which an error can hold
-		fields = append(fields, dberr.Field(reasons.MetadataPath, n.Path))
+		fields = append(fields, dberr.FieldIdent(reasons.MetadataPath, n.PathIdent))
 	}
 	return fields
 }
 
+func readObjectIdent(n catalog.ReadName) dberr.Ident {
+	if n.FullIdent != (dberr.Ident{}) {
+		return n.FullIdent
+	}
+	return dberr.Qualified(n.SchemaIdent, n.ObjectIdent)
+}
+
+func joinIdentsMsg(ids []dberr.Ident) dberr.Msg {
+	if len(ids) == 0 {
+		return dberr.Sprintf("")
+	}
+	out := dberr.Sprintf("%s", ids[0])
+	for _, id := range ids[1:] {
+		out = dberr.Sprintf("%s,%s", out, id)
+	}
+	return out
+}
+
+func objectTypeField(objectType string) dberr.FieldValue {
+	switch objectType {
+	case catalog.ObjectSchema:
+		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectSchema)
+	case catalog.ObjectNominalType:
+		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectNominalType)
+	case catalog.ObjectTable:
+		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable)
+	case catalog.ObjectStream:
+		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectStream)
+	case catalog.ObjectQueue:
+		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectQueue)
+	case catalog.ObjectConsumer:
+		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectConsumer)
+	case catalog.ObjectSchedule:
+		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectSchedule)
+	case catalog.ObjectColumn:
+		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectColumn)
+	case catalog.ObjectLink:
+		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink)
+	case catalog.ObjectIndex:
+		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectIndex)
+	case catalog.ObjectConstraint:
+		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectConstraint)
+	default:
+		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable)
+	}
+}
+
+func keyTypeField(keyType string) dberr.FieldValue {
+	switch keyType {
+	case catalog.KeyTypePrimaryKey:
+		return dberr.Field(reasons.MetadataKeyType, catalog.KeyTypePrimaryKey)
+	case catalog.KeyTypeUnique:
+		return dberr.Field(reasons.MetadataKeyType, catalog.KeyTypeUnique)
+	case catalog.KeyTypeIndex:
+		return dberr.Field(reasons.MetadataKeyType, catalog.KeyTypeIndex)
+	case catalog.KeyTypeEventSeq:
+		return dberr.Field(reasons.MetadataKeyType, catalog.KeyTypeEventSeq)
+	case catalog.KeyTypeVisibleAt:
+		return dberr.Field(reasons.MetadataKeyType, catalog.KeyTypeVisibleAt)
+	case catalog.KeyTypeDeadLetteredAt:
+		return dberr.Field(reasons.MetadataKeyType, catalog.KeyTypeDeadLetteredAt)
+	case catalog.KeyTypeOrderingKey:
+		return dberr.Field(reasons.MetadataKeyType, catalog.KeyTypeOrderingKey)
+	case catalog.KeyTypeDeliveryState:
+		return dberr.Field(reasons.MetadataKeyType, catalog.KeyTypeDeliveryState)
+	case txn.KeyTypeEventName:
+		return dberr.Field(reasons.MetadataKeyType, txn.KeyTypeEventName)
+	default:
+		return dberr.Field(reasons.MetadataKeyType, "")
+	}
+}
+
 // conflictRead returns the words that name the read r in the message of
 // TX_CONFLICT, such as "the read of the table public.t by its primary key",
-// or "the read of the events of the stream public.s", or "" when r has no
-// name.
-func conflictRead(r txn.Conflicted) string {
+// or "the read of the events of the stream public.s", and false when r has
+// no name.
+func conflictRead(r txn.Conflicted) (dberr.Msg, bool) {
 	if !r.Named {
-		return ""
+		return dberr.Msg{}, false
 	}
 	n := r.Name
-	name := n.Schema + "." + n.Object
+	name := readObjectIdent(n)
 	switch n.ObjectType {
 	case catalog.ObjectNominalType:
-		return "the definition of the type " + name
+		return dberr.Sprintf("the definition of the type %s", name), true
 	case catalog.ObjectLink:
-		return "the definition of the link " + name
+		return dberr.Sprintf("the definition of the link %s", name), true
 	case catalog.ObjectConsumer:
 		if n.Definition {
-			return "the definition of the consumer " + name
+			return dberr.Sprintf("the definition of the consumer %s", name), true
 		}
-		return "the read of the dead letters of the consumer " + name
+		return dberr.Sprintf("the read of the dead letters of the consumer %s", name), true
 	case catalog.ObjectQueue:
-		return "the definition of the queue " + name
+		return dberr.Sprintf("the definition of the queue %s", name), true
 	case catalog.ObjectStream:
-		stream := "the stream " + name
+		stream := dberr.Sprintf("the stream %s", name)
 		switch {
 		case n.Definition:
-			return "the definition of " + stream
+			return dberr.Sprintf("the definition of %s", stream), true
 		case n.KeyType == txn.KeyTypeEventName:
-			return "the read of an event name of " + stream
+			return dberr.Sprintf("the read of an event name of %s", stream), true
 		case n.KeyType == catalog.KeyTypeVisibleAt:
-			return "the read of the scheduled events of " + stream
+			return dberr.Sprintf("the read of the scheduled events of %s", stream), true
 		}
-		return "the read of the events of " + stream
+		return dberr.Sprintf("the read of the events of %s", stream), true
 	}
-	table := "the table " + name
+	table := dberr.Sprintf("the table %s", name)
 	switch n.KeyType {
 	case "":
-		return "the definition of " + table
+		return dberr.Sprintf("the definition of %s", table), true
 	case catalog.KeyTypePrimaryKey:
-		return "the read of " + table + " by its primary key"
+		return dberr.Sprintf("the read of %s by its primary key", table), true
 	case catalog.KeyTypeUnique:
-		return "the read of " + table + " by the unique constraint " + n.KeyName
+		return dberr.Sprintf("the read of %s by the unique constraint %s", table, n.KeyNameIdent), true
 	case catalog.KeyTypeIndex:
-		return "the read of " + table + " by the index " + n.KeyName
+		return dberr.Sprintf("the read of %s by the index %s", table, n.KeyNameIdent), true
 	}
-	return "the read of " + table
+	return dberr.Sprintf("the read of %s", table), true
 }
 
 func (e conflictError) Error() string { return e.Unwrap().Error() }

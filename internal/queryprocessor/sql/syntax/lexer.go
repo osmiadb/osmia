@@ -4,6 +4,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/osmiadb/osmia/internal/dberr"
 )
 
 // lexer splits a statement into tokens. It reads one token at a time, so
@@ -107,7 +109,7 @@ func (l *lexer) blockComment() {
 // returns the text without the quotes. The token begins at the offset
 // start, and msg is the message of the error at start when the text has no
 // closing quote.
-func (l *lexer) quoted(start int, q byte, msg string) string {
+func (l *lexer) quoted(start int, q byte, msg dberr.ConstMsg) string {
 	l.off++
 	from := l.off
 	var b strings.Builder

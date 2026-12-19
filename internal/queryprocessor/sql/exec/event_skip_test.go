@@ -45,7 +45,7 @@ func newStagedEvents(t *testing.T, kind catalog.ObjectKind) *stagedEvents {
 	return &stagedEvents{pageTestTxn: newPageTestTxn(newEventsCatalog(t, kind)), taken: map[string]bool{}}
 }
 
-func (s *stagedEvents) Emit(_ catalog.ObjectID, _ catalog.ObjectKind, _ string, e logentry.StreamEvent, sch commitrequest.Schedule, _ int) (txn.Emitted, error) {
+func (s *stagedEvents) Emit(_ catalog.ObjectID, _ catalog.ObjectKind, _ string, _ dberr.Ident, e logentry.StreamEvent, sch commitrequest.Schedule, _ int) (txn.Emitted, error) {
 	if e.HasName {
 		s.nameReads++
 		if s.taken[e.Name] {

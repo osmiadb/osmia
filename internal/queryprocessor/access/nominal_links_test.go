@@ -46,29 +46,33 @@ func TestCompositeLinkWriteChecksAndBitmapIntersection(t *testing.T) {
 	linkID, _ := childDef.AddLink(catalog.Link{Name: "p", Columns: []catalog.ColumnID{2, 3}, TargetTable: 10, TargetSchema: "public", TargetName: "parents", Enforced: true})
 	_, _ = childDef.AddIndex(2)
 	_, _ = childDef.AddIndex(3)
-	parentDef.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: 20, Link: linkID, TableName: "public.children", LinkName: "p", Enforced: true})
+	parentDef.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: 20, Link: linkID, TableName: "public.children", LinkName: "p", TableIdent: identOf("public", "children"), LinkIdent: dberr.IdentOf(childDef.Links[0]), Enforced: true})
 
 	parent := Prepare(catalog.TableRef{
-		Def:  parentDef,
-		Name: "public.parents",
+		Def:       parentDef,
+		Name:      "public.parents",
+		NameIdent: identOf("public", "parents"),
 		Links: &catalog.Links{
 			TableIncoming: []catalog.TableIncoming{{
-				Def:     childDef,
-				Name:    "public.children",
-				Link:    childDef.Links[0],
-				Columns: []int{1, 2},
+				Def:       childDef,
+				Name:      "public.children",
+				NameIdent: identOf("public", "children"),
+				Link:      childDef.Links[0],
+				Columns:   []int{1, 2},
 			}},
 		},
 	})
 	child := Prepare(catalog.TableRef{
-		Def:  childDef,
-		Name: "public.children",
+		Def:       childDef,
+		Name:      "public.children",
+		NameIdent: identOf("public", "children"),
 		Links: &catalog.Links{
 			TableTargets: []catalog.TableTarget{{
-				Def:     parentDef,
-				Name:    "public.parents",
-				Link:    childDef.Links[0],
-				Columns: []int{1, 2},
+				Def:       parentDef,
+				Name:      "public.parents",
+				NameIdent: identOf("public", "parents"),
+				Link:      childDef.Links[0],
+				Columns:   []int{1, 2},
 			}},
 		},
 	})

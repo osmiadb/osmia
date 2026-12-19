@@ -661,7 +661,7 @@ func (e *testNodeEnv) tenant(t *testing.T, id string) tenant.Key {
 	if id == "" {
 		return tenant.Key{}
 	}
-	tid, err := e.p.ResolveTenant(t.Context(), rangegen.TenantType, id, "the tenant of the test")
+	tid, err := e.p.ResolveTenant(t.Context(), rangegen.TenantType, id, dberr.Sprintf("the tenant of the test"))
 	if err != nil {
 		t.Fatalf("resolve the tenant %q: %v", id, err)
 	}

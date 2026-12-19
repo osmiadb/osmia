@@ -43,7 +43,7 @@ func TestDBErrorHasTheOffset(t *testing.T) {
 }
 
 func TestDBErrorWithoutOffset(t *testing.T) {
-	e := &Error{reason: reasons.InvalidValue, offset: -1, message: "m"}
+	e := &Error{reason: reasons.InvalidValue, offset: -1, message: dberr.Sprintf("m")}
 	if _, ok := e.Offset(); ok {
 		t.Error("Offset says that the error has a position")
 	}

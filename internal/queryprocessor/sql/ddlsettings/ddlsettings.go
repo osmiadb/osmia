@@ -129,16 +129,13 @@ func (s *Schema) Check(op Op, list []*syntax.Setting) (map[string]Value, error) 
 	for _, written := range list {
 		st := s.lookup(written.Name)
 		if st == nil {
-			//msgcheck:allow the names are the kind of the object and the name of a setting, which name no data
-			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("a %s has no setting %s", s.Object, written.Name.Name))
+			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a %s has no setting %s", objectMsg(s.Object), dberr.IdentOf(written.Name)))
 		}
 		if _, dup := out[st.Name]; dup {
-			//msgcheck:allow the name of a setting names no data
-			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the setting %s is written more than once", st.Name))
+			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the setting %s is written more than once", settingMsg(st.Name)))
 		}
 		if op == Alter && !st.Mutable {
-			//msgcheck:allow the names are the kind of the object and the name of a setting, which name no data
-			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the setting %s of a %s cannot change after the %s is created", st.Name, s.Object, s.Object))
+			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the setting %s of a %s cannot change after the %s is created", settingMsg(st.Name), objectMsg(s.Object), objectMsg(s.Object)))
 		}
 		v, err := st.value(written.Value)
 		if err != nil {
@@ -174,13 +171,11 @@ func (st *Setting) value(e syntax.Expr) (Value, error) {
 	}
 	lit, negative, ok := literal(e)
 	if !ok {
-		//msgcheck:allow the name of a setting and the form of a literal name no data
-		return Value{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the value of the setting %s is not a literal; write %s", st.Name, st.form()))
+		return Value{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the value of the setting %s is not a literal; write %s", settingMsg(st.Name), st.form()))
 	}
 	if lit.Kind == syntax.LiteralNull {
 		if !st.Nullable {
-			//msgcheck:allow the name of a setting names no data
-			return Value{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the setting %s does not take NULL", st.Name))
+			return Value{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the setting %s does not take NULL", settingMsg(st.Name)))
 		}
 		return Value{Null: true}, nil
 	}
@@ -213,8 +208,7 @@ func (st *Setting) value(e syntax.Expr) (Value, error) {
 				return Value{Enum: c}, nil
 			}
 		}
-		//msgcheck:allow the name of a setting and its choices, which are constants, name no data
-		return Value{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("the setting %s takes one of %s", st.Name, st.choices()))
+		return Value{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the setting %s takes one of %s", settingMsg(st.Name), st.choices()))
 	case Text:
 		if err := st.Text(lit.Text); err != nil {
 			return Value{}, st.within(err)
@@ -227,9 +221,7 @@ func (st *Setting) value(e syntax.Expr) (Value, error) {
 // mismatch returns the TYPE_MISMATCH error of the literal e, which is not of
 // the kind of the setting.
 func (st *Setting) mismatch(e syntax.Expr) error {
-	msg := fmt.Sprintf("the setting %s takes %s", st.Name, st.form())
-	//msgcheck:allow the message holds the name of a setting and the form of a literal, and the field holds the digits of an offset
-	return dberr.New(reasons.TypeMismatch, msg, dberr.Field(reasons.MetadataSqlOffset, strconv.Itoa(e.Pos())))
+	return dberr.NewMsg(reasons.TypeMismatch, dberr.Sprintf("the setting %s takes %s", settingMsg(st.Name), st.form()), dberr.FieldInt(reasons.MetadataSqlOffset, int64(e.Pos())))
 }
 
 // literal returns the literal of e, and whether a '-' comes before it. ok
@@ -244,34 +236,105 @@ func literal(e syntax.Expr) (lit *syntax.Literal, negative, ok bool) {
 }
 
 // form says how a statement writes the value of the setting.
-func (st *Setting) form() string {
+func (st *Setting) form() dberr.Msg {
 	switch st.Kind {
 	case Integer:
-		return "an integer literal such as 5"
+		return dberr.Sprintf("an integer literal such as 5")
 	case Interval:
-		return "a string literal of an interval such as '30 seconds'"
+		return dberr.Sprintf("a string literal of an interval such as '30 seconds'")
 	case Size:
-		return "a string literal of a size such as '100 MiB'"
+		return dberr.Sprintf("a string literal of a size such as '100 MiB'")
 	case Timestamp:
 		if len(st.Choices) > 0 {
-			return "a string literal of one of " + st.choices() + ", or of a time such as '2026-01-15T09:00:00+09:00'"
+			return dberr.Sprintf("a string literal of one of %s, or of a time such as '2026-01-15T09:00:00+09:00'", st.choices())
 		}
-		return "a string literal of a time such as '2026-01-15T09:00:00+09:00'"
+		return dberr.Sprintf("a string literal of a time such as '2026-01-15T09:00:00+09:00'")
 	case Enum:
-		return "a string literal of one of " + st.choices()
+		return dberr.Sprintf("a string literal of one of %s", st.choices())
 	case Text:
-		return "a string literal"
+		return dberr.Sprintf("a string literal")
 	}
-	return "a literal"
+	return dberr.Sprintf("a literal")
 }
 
 // choices returns the choices of an Enum, in quotes, joined by commas.
-func (st *Setting) choices() string {
-	q := make([]string, len(st.Choices))
+func (st *Setting) choices() dberr.Msg {
+	var out dberr.Msg
 	for i, c := range st.Choices {
-		q[i] = "'" + c + "'"
+		part := choiceMsg(c)
+		if i == 0 {
+			out = dberr.Sprintf("'%s'", part)
+		} else {
+			out = dberr.Sprintf("%s, '%s'", out, part)
+		}
 	}
-	return strings.Join(q, ", ")
+	return out
+}
+
+func choiceMsg(c string) dberr.Msg {
+	switch c {
+	case "REJECT":
+		return dberr.Sprintf("REJECT")
+	case "DROP_OLDEST":
+		return dberr.Sprintf("DROP_OLDEST")
+	}
+	return dberr.Sprintf("unknown")
+}
+
+func objectMsg(object string) dberr.Msg {
+	switch object {
+	case "stream":
+		return dberr.Sprintf("stream")
+	case "queue":
+		return dberr.Sprintf("queue")
+	case "consumer":
+		return dberr.Sprintf("consumer")
+	case "schedule":
+		return dberr.Sprintf("schedule")
+	}
+	return dberr.Sprintf("object")
+}
+
+func settingMsg(name string) dberr.Msg {
+	switch name {
+	case "max_age":
+		return dberr.Sprintf("max_age")
+	case "max_size":
+		return dberr.Sprintf("max_size")
+	case "max_size_per_tenant":
+		return dberr.Sprintf("max_size_per_tenant")
+	case "on_full":
+		return dberr.Sprintf("on_full")
+	case "max_inflight_per_tenant":
+		return dberr.Sprintf("max_inflight_per_tenant")
+	case "max_inflight":
+		return dberr.Sprintf("max_inflight")
+	case "ack_wait":
+		return dberr.Sprintf("ack_wait")
+	case "max_deliver":
+		return dberr.Sprintf("max_deliver")
+	case "max_defer":
+		return dberr.Sprintf("max_defer")
+	case "retry_delay_min":
+		return dberr.Sprintf("retry_delay_min")
+	case "retry_delay_max":
+		return dberr.Sprintf("retry_delay_max")
+	case "dead_letter_max_age":
+		return dberr.Sprintf("dead_letter_max_age")
+	case "dead_letter_max_size":
+		return dberr.Sprintf("dead_letter_max_size")
+	case "dead_letter_max_size_per_tenant":
+		return dberr.Sprintf("dead_letter_max_size_per_tenant")
+	case "completed_max_age":
+		return dberr.Sprintf("completed_max_age")
+	case "completed_max_size":
+		return dberr.Sprintf("completed_max_size")
+	case "cron":
+		return dberr.Sprintf("cron")
+	case "time_zone":
+		return dberr.Sprintf("time_zone")
+	}
+	return dberr.Sprintf("setting")
 }
 
 // within returns err with the name of the setting before its message. It
@@ -279,8 +342,7 @@ func (st *Setting) choices() string {
 func (st *Setting) within(err error) error {
 	var e *dberr.Error
 	if errors.As(err, &e) {
-		//msgcheck:allow the name of a setting names no data
-		return e.Within("the setting " + st.Name)
+		return e.WithinMsg(dberr.Sprintf("the setting %s", settingMsg(st.Name)))
 	}
 	return err
 }
@@ -292,7 +354,7 @@ func (st *Setting) integer(digits string, negative bool) (Value, error) {
 	}
 	n, err := strconv.ParseInt(digits, 10, 64)
 	if err != nil || n < st.Min || st.Max != 0 && n > st.Max {
-		return Value{}, st.outOfBounds(strconv.FormatInt(st.Min, 10), strconv.FormatInt(st.Max, 10))
+		return Value{}, st.outOfBounds(dberr.Sprintf("%d", st.Min), dberr.Sprintf("%d", st.Max))
 	}
 	return Value{Int: n}, nil
 }
@@ -304,7 +366,7 @@ func (st *Setting) interval(text string) (Value, error) {
 		return Value{}, st.within(err)
 	}
 	if m := i.Micros(); m < st.Min || st.Max != 0 && m > st.Max {
-		return Value{}, st.outOfBounds(formatMicros(st.Min), formatMicros(st.Max))
+		return Value{}, st.outOfBounds(formatMicrosMsg(st.Min), formatMicrosMsg(st.Max))
 	}
 	return Value{Interval: i}, nil
 }
@@ -316,26 +378,71 @@ func (st *Setting) size(text string) (Value, error) {
 		return Value{}, st.within(err)
 	}
 	if n < uint64(st.Min) || st.Max != 0 && n > uint64(st.Max) {
-		return Value{}, st.outOfBounds(formatSize(uint64(st.Min)), formatSize(uint64(st.Max)))
+		return Value{}, st.outOfBounds(formatSizeMsg(uint64(st.Min)), formatSizeMsg(uint64(st.Max)))
 	}
 	return Value{Size: n}, nil
 }
 
 // outOfBounds returns the INVALID_VALUE error of a value outside the bounds
 // of the setting, whose text are min and max.
-func (st *Setting) outOfBounds(min, max string) error {
+func (st *Setting) outOfBounds(min, max dberr.Msg) error {
 	if st.Max == 0 {
-		//msgcheck:allow the name of a setting and its bound, which is a constant, name no data
-		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the setting %s is below the minimum of %s", st.Name, min))
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the setting %s is below the minimum of %s", settingMsg(st.Name), min))
 	}
-	//msgcheck:allow the name of a setting and its bounds, which are constants, name no data
-	return dberr.New(reasons.InvalidValue, fmt.Sprintf("the setting %s is outside the range from %s to %s", st.Name, min, max))
+	return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the setting %s is outside the range from %s to %s", settingMsg(st.Name), min, max))
 }
 
-// formatMicros returns the text of the interval of micros microseconds.
-func formatMicros(micros int64) string {
-	i, _ := timeval.IntervalFromMicros(micros)
-	return i.Format()
+// formatMicrosMsg returns the text of the interval of micros microseconds.
+func formatMicrosMsg(micros int64) dberr.Msg {
+	if micros == 0 {
+		return dberr.Sprintf("0 seconds")
+	}
+	const (
+		usPerSec  = uint64(1_000_000)
+		usPerMin  = 60 * usPerSec
+		usPerHour = 60 * usPerMin
+		usPerDay  = 24 * usPerHour
+	)
+	m := uint64(micros)
+	sign := dberr.Sprintf("")
+	if micros < 0 {
+		m = uint64(-micros)
+		sign = dberr.Sprintf("-")
+	}
+	var out dberr.Msg
+	first := true
+	term := func(n, frac uint64, unit dberr.Msg) {
+		if n == 0 && frac == 0 {
+			return
+		}
+		plural := dberr.Sprintf("")
+		if n != 1 || frac != 0 {
+			plural = dberr.Sprintf("s")
+		}
+		var part dberr.Msg
+		if frac == 0 {
+			part = dberr.Sprintf("%s%d %s%s", sign, n, unit, plural)
+		} else {
+			width := 6
+			for frac%10 == 0 {
+				frac /= 10
+				width--
+			}
+			part = dberr.Sprintf("%s%d.%0*d %s%s", sign, n, width, frac, unit, plural)
+		}
+		if first {
+			out = part
+			first = false
+		} else {
+			out = dberr.Sprintf("%s %s", out, part)
+		}
+	}
+	term(m/usPerDay, 0, dberr.Sprintf("day"))
+	term(m%usPerDay/usPerHour, 0, dberr.Sprintf("hour"))
+	term(m%usPerHour/usPerMin, 0, dberr.Sprintf("minute"))
+	sec := m % usPerMin
+	term(sec/usPerSec, sec%usPerSec, dberr.Sprintf("second"))
+	return out
 }
 
 // The units of a size, by their names.
@@ -344,15 +451,29 @@ var sizeUnits = map[string]uint{"B": 0, "KiB": 10, "MiB": 20, "GiB": 30, "TiB": 
 // sizeNames are the names of the units of a size, from the largest.
 var sizeNames = []string{"TiB", "GiB", "MiB", "KiB", "B"}
 
-// formatSize returns the text of n bytes in the largest unit that holds it
+func unitMsg(u string) dberr.Msg {
+	switch u {
+	case "TiB":
+		return dberr.Sprintf("TiB")
+	case "GiB":
+		return dberr.Sprintf("GiB")
+	case "MiB":
+		return dberr.Sprintf("MiB")
+	case "KiB":
+		return dberr.Sprintf("KiB")
+	}
+	return dberr.Sprintf("B")
+}
+
+// formatSizeMsg returns the text of n bytes in the largest unit that holds it
 // as a whole number.
-func formatSize(n uint64) string {
+func formatSizeMsg(n uint64) dberr.Msg {
 	for _, u := range sizeNames {
 		if shift := sizeUnits[u]; n>>shift<<shift == n {
-			return strconv.FormatUint(n>>shift, 10) + " " + u
+			return dberr.Sprintf("%d %s", n>>shift, unitMsg(u))
 		}
 	}
-	return strconv.FormatUint(n, 10) + " B"
+	return dberr.Sprintf("%d B", n)
 }
 
 // sizeForm says how a statement writes a size.

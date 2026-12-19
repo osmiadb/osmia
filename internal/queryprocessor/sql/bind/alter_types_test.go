@@ -53,7 +53,7 @@ func (c *ddlCatalog) create(t *testing.T, sql string) {
 	for _, lnk := range ct.Def.Links {
 		if lnk.TargetTable != c.next {
 			target := c.byID(lnk.TargetTable)
-			target.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: c.next, Link: lnk.ID, TableName: ct.Full, LinkName: lnk.Name, Enforced: lnk.Enforced})
+			target.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: c.next, Link: lnk.ID, TableName: ct.Full, LinkName: lnk.Name, TableIdent: qualifiedIdent(ct.Full), LinkIdent: nameIdent("link", lnk.Name), Enforced: lnk.Enforced})
 		}
 	}
 	c.tables[ct.Name] = ct.Def
@@ -557,7 +557,7 @@ func TestALinkOfATableOfTheTransactionFollowsTheRulesOfTheLinks(t *testing.T) {
 	a := c.apply(t, "ALTER TABLE a ADD LINK b (b_id) TO b ENFORCED")
 	lnkB, _ := a.Def.LinkByName("b")
 	b := c.tables["b"]
-	if !slices.Contains(b.IncomingTableLinks, catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: a.Def.ID, Link: lnkB.ID, TableName: "public.a", LinkName: "b", Enforced: true}) {
+	if !slices.Contains(b.IncomingTableLinks, catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: a.Def.ID, Link: lnkB.ID, TableName: "public.a", LinkName: "b", TableIdent: qualifiedIdent("public.a"), LinkIdent: nameIdent("link", "b"), Enforced: true}) {
 		t.Errorf("the links to b are %+v, want link b of a", b.IncomingTableLinks)
 	}
 	c.apply(t, "ALTER TABLE a DROP LINK b")
@@ -590,7 +590,7 @@ func TestALinkOfATableOfTheTransactionFollowsTheRulesOfTheLinks(t *testing.T) {
 	failsWith(t, "a LINK over the limit of the links that point to a table", err, reasons.InvalidValue, nil)
 	self := c.apply(t, "ALTER TABLE a ADD LINK self (b_id) TO a")
 	selfLnk, _ := self.Def.LinkByName("self")
-	if want := (catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: self.Def.ID, Link: selfLnk.ID, TableName: "public.a", LinkName: "self"}); !slices.Contains(self.Def.IncomingTableLinks, want) || len(self.Peers) != 0 {
+	if want := (catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: self.Def.ID, Link: selfLnk.ID, TableName: "public.a", LinkName: "self", TableIdent: qualifiedIdent("public.a"), LinkIdent: nameIdent("link", "self")}); !slices.Contains(self.Def.IncomingTableLinks, want) || len(self.Peers) != 0 {
 		t.Errorf("the links to a are %+v with the peers %+v, want its own link self", self.Def.IncomingTableLinks, self.Peers)
 	}
 }

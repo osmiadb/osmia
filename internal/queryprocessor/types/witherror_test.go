@@ -13,7 +13,7 @@ import (
 // and keeps the metadata of the error.
 func TestThePlaceOfAnErrorKeepsItsMetadata(t *testing.T) {
 	inner := dberr.New(reasons.SizeLimitExceeded, "the value is too large", dberr.Field(reasons.MetadataLimit, "computed_value"))
-	err := within(inner, "the element 2")
+	err := within(inner, dberr.Sprintf("the element 2"))
 	if err.Error() != "the element 2: the value is too large" {
 		t.Errorf("within = %q, want the place in front of the message", err)
 	}

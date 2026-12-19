@@ -26,7 +26,7 @@ func CreateConsumer(tx Txn, ns catalog.ObjectID, schema, name string, c *catalog
 		return err
 	}
 	st = st.Clone()
-	st.Consumers = append(st.Consumers, catalog.AttachedConsumer{ID: c.ID, Namespace: ns, Schema: schema, Name: name})
+	st.Consumers = append(st.Consumers, catalog.AttachedConsumer{ID: c.ID, Namespace: ns, Schema: schema, Name: name, SchemaIdent: nameIdent("schema", schema), NameIdent: nameIdent("consumer", name)})
 	target, err := catalog.EncodeNameTarget(c.Object())
 	if err != nil {
 		return err
@@ -95,11 +95,9 @@ func dropAttached(tx Txn, st *catalog.Stream) error {
 // CASCADE of the Stream full, which has the Consumer c. The metadata names
 // c, which the user drops first.
 func consumersExist(full string, c catalog.AttachedConsumer) error {
-	//msgcheck:allow the message and the metadata hold the names and the kinds of objects, which the rule allows
-	return dberr.New(reasons.DependentsExist, fmt.Sprintf("the stream %s has the consumer %s; drop its consumers first, or add CASCADE", full, c.Full()),
+	return dberr.NewMsg(reasons.DependentsExist, dberr.Sprintf("the stream %s has the consumer %s; drop its consumers first, or add CASCADE", qualifiedIdent(full), c.Ident()),
 		dberr.Field(reasons.MetadataObjectType, catalog.ObjectConsumer),
-		//msgcheck:allow the name of an object is allowed in an error
-		dberr.Field(reasons.MetadataObjectName, c.Full()))
+		dberr.FieldIdent(reasons.MetadataObjectName, c.Ident()))
 }
 
 // streamDef returns the definition of the Stream id, which exists.

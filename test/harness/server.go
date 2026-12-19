@@ -406,14 +406,18 @@ type serverProcess struct {
 // a limit.
 const serverMemoryLimit = 1 << 30
 
-// serverMemoryEnv returns env, with GOMEMLIMIT=serverMemoryLimit added
-// unless env gives a GOMEMLIMIT that is not empty. An empty GOMEMLIMIT gives
-// no limit, as no GOMEMLIMIT does, and the variable that serverMemoryEnv
-// adds comes later, so it wins.
+// serverMemoryEnv returns a copy of env, with GOMEMLIMIT=serverMemoryLimit
+// added unless the last GOMEMLIMIT of env is not empty. A process takes the
+// last of the entries of a variable, and an empty GOMEMLIMIT gives no limit,
+// as no GOMEMLIMIT does. The variable that serverMemoryEnv adds comes
+// later, so it wins.
 func serverMemoryEnv(env []string) []string {
-	for _, v := range env {
-		if limit, ok := strings.CutPrefix(v, "GOMEMLIMIT="); ok && limit != "" {
-			return env
+	for i := len(env) - 1; i >= 0; i-- {
+		if limit, ok := strings.CutPrefix(env[i], "GOMEMLIMIT="); ok {
+			if limit != "" {
+				return slices.Clone(env)
+			}
+			break
 		}
 	}
 	return append(slices.Clone(env), "GOMEMLIMIT="+strconv.Itoa(serverMemoryLimit))

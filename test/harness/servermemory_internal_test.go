@@ -19,6 +19,8 @@ func TestTheServerMemoryEnvKeepsAGivenLimit(t *testing.T) {
 		{env: []string{"A=1"}, want: []string{"A=1", ours}},
 		{env: []string{"GOMEMLIMIT=", "A=1"}, want: []string{"GOMEMLIMIT=", "A=1", ours}},
 		{env: []string{"GOMEMLIMIT=3GiB", "A=1"}, want: []string{"GOMEMLIMIT=3GiB", "A=1"}},
+		{env: []string{"GOMEMLIMIT=3GiB", "GOMEMLIMIT="}, want: []string{"GOMEMLIMIT=3GiB", "GOMEMLIMIT=", ours}},
+		{env: []string{"GOMEMLIMIT=", "GOMEMLIMIT=3GiB"}, want: []string{"GOMEMLIMIT=", "GOMEMLIMIT=3GiB"}},
 	} {
 		env := slices.Clone(tc.env)
 		if got := serverMemoryEnv(env); !slices.Equal(got, tc.want) {
@@ -27,6 +29,22 @@ func TestTheServerMemoryEnvKeepsAGivenLimit(t *testing.T) {
 		if !slices.Equal(env, tc.env) {
 			t.Errorf("serverMemoryEnv(%q) changed its argument to %q", tc.env, env)
 		}
+	}
+}
+
+// TestTheServerMemoryEnvDoesNotShareItsArgument checks that appending to the
+// result of serverMemoryEnv does not change the spare capacity of the
+// argument, whether or not the argument gives a limit.
+func TestTheServerMemoryEnvDoesNotShareItsArgument(t *testing.T) {
+	for _, given := range []string{"GOMEMLIMIT=3GiB", "GOMEMLIMIT="} {
+		env := make([]string, 1, 4)
+		env[0] = given
+		got := serverMemoryEnv(env)
+		got = append(got, "B=2")
+		if spare := env[:cap(env)][len(env):]; slices.ContainsFunc(spare, func(v string) bool { return v != "" }) {
+			t.Errorf("serverMemoryEnv(%q) result shares the array of its argument: %q", given, env[:cap(env)])
+		}
+		_ = got
 	}
 }
 

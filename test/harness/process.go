@@ -208,8 +208,12 @@ const childFailed = 3
 // so a limit of 5 minutes ended it while it served. With the pool of the
 // memtables of a server under the small thresholds, the same life took 203
 // seconds on that machine, which is about 400 seconds on a runner, which
-// runs about twice as slowly. The limit is half again that time.
-const childLimit = 10 * time.Minute
+// runs about twice as slowly. The limit is about a third more than that
+// time. It is below 10 minutes, the stall limit of tools/stress and the
+// default timeout of go test, by more than QuitGrace: a child that hangs
+// gets SIGQUIT, and its stacks and run directory are kept, before either
+// of them ends the run without them.
+const childLimit = 9 * time.Minute
 
 // childSpec is what a child process runs. The parent writes it to a file.
 type childSpec struct {

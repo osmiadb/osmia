@@ -247,12 +247,7 @@ func keyRow(t *catalog.Table, key []byte) ([]history.Value, error) {
 
 // dropped reports whether a statement of the batch dropped the table t.
 func (b *batchRun) dropped(t *catalog.Table) bool {
-	for name, nt := range b.names {
-		if nt == nil && b.m.names[name] == t.ID {
-			return true
-		}
-	}
-	return false
+	return b.ddl.Dropped(t)
 }
 
 // writeEntries notes the writes of unique entries, 0x01 reverse bitmap
@@ -705,54 +700,6 @@ func typedValue(v history.Value, t types.Type) (types.Value, error) {
 		return types.ArrayValue(elems), nil
 	}
 	return types.Value{}, sqlmodel.NotRunForm("a value of the kind %s in a table with entries", sqlmodel.KindOf(v))
-}
-
-// selfLinked reports whether the rows rows of t have a row and a row whose
-// link with ENFORCED names it, in the tenant of the row.
-func selfLinked(t *catalog.Table, rows [][]history.Value) bool {
-	keys := map[string]bool{}
-	for _, row := range rows {
-		for _, lnk := range t.Links {
-			if lnk.TargetTable != t.ID || !lnk.Enforced {
-				continue
-			}
-			if key, ok, err := sqlmodel.OwnedKey(t, lnk.TargetUnique, row); err == nil && ok {
-				keys[key] = true
-			}
-		}
-	}
-	for _, row := range rows {
-		tn, _ := sqlmodel.RowTenant(t, row)
-		for _, lnk := range t.Links {
-			if lnk.TargetTable != t.ID || !lnk.Enforced {
-				continue
-			}
-			vals := make([]history.Value, len(lnk.Columns))
-			anyNull := false
-			missing := false
-			for i, colID := range lnk.Columns {
-				pos, ok := t.ColumnIndex(colID)
-				if !ok {
-					missing = true
-					break
-				}
-				if row[pos].IsNull() {
-					anyNull = true
-					break
-				}
-				vals[i] = row[pos]
-			}
-			if anyNull || missing {
-				continue
-			}
-			if key, err := sqlmodel.LinkKey(t, lnk.TargetUnique, tn, vals); err == nil && keys[key] {
-				if own, _, _ := sqlmodel.OwnedKey(t, lnk.TargetUnique, row); own != key {
-					return true
-				}
-			}
-		}
-	}
-	return false
 }
 
 // equalNumbers reports whether a row of a table with a tenant column that

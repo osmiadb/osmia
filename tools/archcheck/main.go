@@ -61,9 +61,13 @@
 // process, the generated definitions, the typed texts of internal/dberr that
 // the functions of the log events take, and in their tests the test-only
 // helpers of internal/testkit/ and of those packages; that test/conformance
-// stays black-box, and imports of the module only the generators
-// test/querygen and test/rangegen, whose code imports only a short list of
-// internal/ and no other package of the module; that test/boundary depends
+// stays black-box, and imports of the module only the generator
+// test/querygen, whose code imports only a short list of internal/ and no
+// other package of the module; that the code of test/rangegen imports only
+// that short list plus the passive SQL model definitions (the syntax tree,
+// the catalog, the types, test/harness/history, and test/harness/sqlmodel),
+// and none of the binder, the planner, the executor, the access layer, the
+// Adjudicator, the node, or the server; that test/boundary depends
 // only on the Journal boundary and its test helpers; and that the data and
 // the SQL model of test/harness stay independent of the code that they check:
 // test/harness/history imports only the byte formats, the generated
@@ -1050,9 +1054,12 @@ func check(r Rules, pkgs []Package) []string {
 		case isUnder(p.ImportPath, "test/conformance"):
 			findings = append(findings, checkSuiteImports(p, conformanceAllowedInternal, conformancePolicy)...)
 			findings = append(findings, checkModuleImports(p, conformanceAllowedModule, conformanceModulePolicy)...)
-		case isUnder(p.ImportPath, "test/querygen") || isUnder(p.ImportPath, "test/rangegen"):
+		case isUnder(p.ImportPath, "test/querygen"):
 			findings = append(findings, checkSuiteImports(prod, generatorAllowedInternal, generatorPolicy)...)
 			findings = append(findings, checkModuleImports(prod, generatorAllowedModule, generatorModulePolicy)...)
+		case isUnder(p.ImportPath, "test/rangegen"):
+			findings = append(findings, checkSuiteImports(prod, rangegenAllowedInternal, rangegenPolicy)...)
+			findings = append(findings, checkModuleImports(prod, rangegenAllowedModule, rangegenModulePolicy)...)
 		case isUnder(p.ImportPath, "test/boundary"):
 			findings = append(findings, checkSuiteImports(p, boundaryAllowedInternal, boundaryPolicy)...)
 		case isUnder(p.ImportPath, "test/harness/history"):
@@ -1212,9 +1219,11 @@ const (
 	cmdPolicy               = "the commands under cmd/ may import only internal/cli, internal/dberr, internal/server, internal/process/{config,halt,memlimit}, internal/logging, internal/environment/clock, internal/testkit/testport, and internal/gen/..."
 	cmdTestPolicy           = cmdPolicy + ", and in their tests the test-only helpers of internal/testkit/ and of those packages"
 	conformancePolicy       = "test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/testkit/procrunner, internal/environment/clock, internal/gen/osmia/v1/..., and internal/gen/defs/..."
-	conformanceModulePolicy = "test/conformance may import of the module only test/querygen and test/rangegen"
-	generatorPolicy         = "the code of test/querygen and test/rangegen, which test/conformance runs, may import only internal/format/keyspace/bitmap, internal/gen/defs/sqltypes, internal/testkit/choice, and internal/testkit/testport"
-	generatorModulePolicy   = "the code of test/querygen and test/rangegen, which test/conformance runs, may import no package of the module outside internal/"
+	conformanceModulePolicy = "test/conformance may import of the module only test/querygen"
+	generatorPolicy         = "the code of test/querygen, which test/conformance runs, may import only internal/format/keyspace/bitmap, internal/gen/defs/sqltypes, internal/testkit/choice, and internal/testkit/testport"
+	generatorModulePolicy   = "the code of test/querygen, which test/conformance runs, may import no package of the module outside internal/"
+	rangegenPolicy          = "the code of test/rangegen may import only internal/format/keyspace/bitmap, internal/gen/defs/sqltypes, internal/testkit/choice, internal/testkit/testport, internal/queryprocessor/sql/syntax, internal/queryprocessor/catalog, and internal/queryprocessor/types"
+	rangegenModulePolicy    = "the code of test/rangegen may import of the module only test/harness/history and test/harness/sqlmodel"
 	boundaryPolicy          = "test/boundary may import only internal/journal/..., internal/format/logentry, internal/environment/..., and internal/testkit/..."
 	checkPolicy             = "test/harness/check may import only the packages of internal/ that tools/archcheck lists for it, and no binder, planner, executor, Adjudicator, node, or server"
 	checkModulePolicy       = "test/harness/check may import of the module only test/harness/history and test/harness/sqlmodel"
@@ -1356,18 +1365,18 @@ func conformanceAllowedInternal(to string) bool {
 }
 
 // conformanceAllowedModule reports whether test/conformance may import the
-// package <to> of the module: the generators of statements, and not the
-// harness, which runs a server in the process.
+// package <to> of the module: the generator test/querygen, and not the
+// harness or test/rangegen.
 func conformanceAllowedModule(to string) bool {
-	return under(to, []string{"test/querygen", "test/rangegen"})
+	return under(to, []string{"test/querygen"})
 }
 
 // generatorInternal are the packages of internal/ that the code of the
-// generators test/querygen and test/rangegen may import. Black-box
-// conformance tests run the generators, so the code of the generators
-// imports no package that runs the server: only a byte format, the
-// generated list of the types of SQL, the choices of a test, and the test
-// ports. Their own test files run a node and may import more.
+// generator test/querygen may import. Black-box conformance tests run
+// test/querygen, so its code imports no package that runs the server: only a
+// byte format, the generated list of the types of SQL, the choices of a
+// test, and the test ports. Its own test files run a node and may import
+// more.
 var generatorInternal = []string{
 	"format/keyspace/bitmap",
 	"gen/defs/sqltypes",
@@ -1375,14 +1384,31 @@ var generatorInternal = []string{
 	"testkit/testport",
 }
 
-// generatorAllowedInternal reports whether the code of a generator may
+// generatorAllowedInternal reports whether the code of test/querygen may
 // import internal/<to>: a package of generatorInternal.
 func generatorAllowedInternal(to string) bool { return slices.Contains(generatorInternal, to) }
 
-// generatorAllowedModule reports whether the code of a generator may import
+// generatorAllowedModule reports whether the code of test/querygen may import
 // the package <to> of the module outside internal/: none, so that no import
 // of test/conformance reaches the harness that runs a server.
 func generatorAllowedModule(string) bool { return false }
+
+// rangegenAllowedInternal reports whether the code of test/rangegen may
+// import internal/<to>: generatorInternal plus the passive SQL definitions
+// (syntax, catalog, and types) used to bind predicates against sqlmodel.
+func rangegenAllowedInternal(to string) bool {
+	return slices.Contains(generatorInternal, to) ||
+		to == "queryprocessor/sql/syntax" ||
+		to == "queryprocessor/catalog" ||
+		to == "queryprocessor/types"
+}
+
+// rangegenAllowedModule reports whether the code of test/rangegen may import
+// the package <to> of the module outside internal/: test/harness/history and
+// test/harness/sqlmodel.
+func rangegenAllowedModule(to string) bool {
+	return under(to, []string{"test/harness/history", "test/harness/sqlmodel"})
+}
 
 // boundaryAllowedInternal reports whether test/boundary may import
 // internal/<to>. Boundary tests check the Journal contract with a recorder in

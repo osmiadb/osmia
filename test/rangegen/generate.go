@@ -194,14 +194,16 @@ func andOf(terms []*Expr) *Expr {
 	parts := make([]string, len(terms))
 	for i, x := range terms {
 		parts[i] = x.SQL
-		//exhaustive:ignore
 		switch x.Kind {
 		case ExprOr:
 			parts[i] = "(" + x.SQL + ")"
 			children = append(children, x)
 		case ExprAnd:
 			children = append(children, x.Children...)
-		default:
+		case ExprNot, ExprEq, ExprIn, ExprInQuery, ExprRange, ExprBetween,
+			ExprIsNull, ExprIsNotNull, ExprNeq, ExprNotIn, ExprNotBetween,
+			ExprHas, ExprHasAny, ExprHasAll, ExprArrEq, ExprNotDistinct,
+			ExprInArray, ExprOptional:
 			children = append(children, x)
 		}
 	}
@@ -876,7 +878,6 @@ func CoverageTags(sc *Scenario) []string {
 		if e == nil {
 			return
 		}
-		//exhaustive:ignore
 		switch e.Kind {
 		case ExprOptional:
 			if e.Omitted {
@@ -894,6 +895,10 @@ func CoverageTags(sc *Scenario) []string {
 			} else {
 				tags[name+"_value"] = true
 			}
+		case ExprAnd, ExprOr, ExprNot, ExprEq, ExprIn, ExprInQuery, ExprRange,
+			ExprBetween, ExprIsNull, ExprIsNotNull, ExprNeq, ExprNotIn,
+			ExprNotBetween, ExprHas, ExprHasAny, ExprHasAll, ExprArrEq,
+			ExprInArray:
 		}
 		for _, ch := range e.Children {
 			walk(ch, underNot || e.Kind == ExprNot)

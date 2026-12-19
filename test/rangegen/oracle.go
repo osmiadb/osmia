@@ -209,10 +209,19 @@ func PredictConflict(txARes *TxShadowResult, txBWrites WriteFootprint, role Boun
 
 	// In SpecPromises mode, non-conflicts that depend solely on internal covering
 	// or UNIQUE lookahead base-row elision are not specification promises.
-	//exhaustive:ignore
 	switch role {
 	case RoleCoverNonCoveredUpdate, RolePageLookaheadNonKeyUpdate:
 		return PrecisionPrediction{Verdict: MayConflict, MinStep: -1}
+	case RoleCoverCoveredUpdate, RolePageBeforeStart, RolePageInsideWindow,
+		RolePageAtLookahead, RolePagePastStop, RoleRefVisitedTarget,
+		RoleRefUnvisitedOrNull, RoleRefTerminalPKElision, RoleCheckNoLinkMatch,
+		RoleCheckNoLinkAdjacentOrNull, RoleUniqueMultiNullCoexist,
+		RoleUniqueNonNullCollision, RoleUpsertOnConflictMatch,
+		RoleOverlayEmptyChunkPhantom, RoleTruncateTable, RoleTenantPrevBucket,
+		RoleTenantSameBucketPrev, RoleTenantSameBucketPrefixExt,
+		RoleTenantSameBucketNext, RoleTenantNextBucket, RoleRangeIn,
+		RoleRangeOut, RoleOptionalOmittedColumn:
+		return PrecisionPrediction{Verdict: MustNotConflict, MinStep: -1}
 	}
 	return PrecisionPrediction{Verdict: MustNotConflict, MinStep: -1}
 }

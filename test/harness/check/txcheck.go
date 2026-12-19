@@ -1471,21 +1471,29 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 	}
 	c.checkAlters(lsn, b, ch, add)
 	c.checkEventAlters(lsn, b, ch, add)
+	created := b.ddl.CreatedTables()
+	createdTypes := b.ddl.CreatedTypes()
+	altered := b.ddl.Altered()
+	renamed := b.ddl.Renamed()
+	createdStreams := b.ddl.CreatedStreams()
+	createdQueues := b.ddl.CreatedQueues()
+	droppedStreams := b.ddl.DroppedStreams()
+	evBatch := b.ddl.Events()
 	for name, id := range ch.names {
-		if b.renamed[name] == id && id != 0 {
+		if renamed[name] == id && id != 0 {
 			continue
 		}
-		s, ok := b.created[name]
+		s, ok := created[name]
 		if !ok {
 			add("TX-2", "changes the name of the table %s, which no statement of the batch creates", name)
 			continue
 		}
-		if err := sameDefinitionWith(s, b.createdAlters[name], ch.tables[id], b.resolveType); err != nil {
+		if err := sameDefinitionWith(s, b.ddl.CreatedAlters(name), ch.tables[id], b.resolveType); err != nil {
 			add("TX-2", "creates the table %s with another definition than its statement: %v", name, err)
 		}
 	}
 	for name, id := range ch.typeNames {
-		s, ok := b.createdTypes[name]
+		s, ok := createdTypes[name]
 		if !ok {
 			add("TX-2", "changes the name of the nominal type %s, which no statement of the batch creates", name)
 			continue
@@ -1500,7 +1508,7 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 		}
 		// Creating, altering, or dropping a table, a Stream, or a Queue that
 		// references a nominal type updates that nominal type's Users list.
-		if len(b.created) == 0 && len(b.altered) == 0 && len(b.keyDeletes) == 0 && len(b.createdStreams) == 0 && len(b.createdQueues) == 0 && len(b.droppedStreams) == 0 && len(b.events.created) == 0 && len(b.events.altered) == 0 {
+		if len(created) == 0 && len(altered) == 0 && len(b.keyDeletes) == 0 && len(createdStreams) == 0 && len(createdQueues) == 0 && len(droppedStreams) == 0 && len(evBatch.Created()) == 0 && len(evBatch.Altered()) == 0 {
 			add("TX-2", "writes the descriptor of the nominal type %d, which no statement of the batch creates or updates", id)
 			continue
 		}
@@ -1510,7 +1518,7 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 	}
 	c.checkEntryWrites(lsn, b, ch, add)
 	for id, t := range ch.tables {
-		if _, altered := b.altered[id]; altered || slices.Contains(slices.Collect(maps.Values(ch.names)), id) {
+		if _, isAltered := altered[id]; isAltered || slices.Contains(slices.Collect(maps.Values(ch.names)), id) {
 			continue
 		}
 		if c.eventPeers(b, id, t, ch, add) {
@@ -1518,8 +1526,8 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 		}
 		// An ALTER TABLE that drops or adds a link writes the definition of the
 		// target, which lists the links that name it.
-		unlinked, added := b.unlinked(id, ch), b.addedLinks(id, ch)
-		if len(unlinked) > 0 || len(added) > 0 || b.renamedPeer(c.model.tables[id]) {
+		unlinked, added := b.ddl.UnlinkedIncoming(id, ch.tables), b.ddl.AddedIncoming(id, ch.tables, ch.names)
+		if len(unlinked) > 0 || len(added) > 0 || b.ddl.RenamedPeer(c.model.tables[id]) {
 			checkUnlinked(c.model.tables[id], t, unlinked, added, add)
 			continue
 		}
@@ -1543,13 +1551,13 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 			// checkEventAlters checks the objects of the changes.
 			continue
 		}
-		if q, ok := b.createdQueues[name]; ok {
+		if q, ok := createdQueues[name]; ok {
 			if err := sameQueue(q, ch.queues[id]); err != nil {
 				add("TX-2", "creates the Queue %s with another definition than its statement: %v", name, err)
 			}
 			continue
 		}
-		s, ok := b.createdStreams[name]
+		s, ok := createdStreams[name]
 		if !ok {
 			add("TX-2", "changes the name of the Stream %s, which no statement of the batch creates", name)
 			continue
@@ -1564,11 +1572,11 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 		return fmt.Errorf("operation %d: %w", op.ID, err)
 	}
 	for id, d := range ch.streams {
-		if !slices.Contains(slices.Collect(maps.Values(ch.streamNames)), id) && !attachesConsumer(b, d) && !c.model.events.owns(id) {
+		if !slices.Contains(slices.Collect(maps.Values(ch.streamNames)), id) && !attachesConsumer(b, d) && !c.model.events.hist.Owns(id) {
 			add("TX-2", "writes the descriptor of the Stream %d, which has no name of the entry", id)
 		}
 	}
-	if ch.counter && !createdSchedule && len(b.created)+len(b.createdTypes)+len(b.createdStreams)+len(b.createdQueues)+len(b.createdConsumers)+len(b.events.created) == 0 {
+	if ch.counter && !createdSchedule && len(created)+len(createdTypes)+len(createdStreams)+len(createdQueues)+len(b.createdConsumers)+len(evBatch.Created()) == 0 {
 		add("TX-2", "writes the id_counter, and no statement of the batch creates a table, a type, or a Stream")
 	}
 	if ch.system {
@@ -2133,7 +2141,7 @@ type txModel struct {
 	events *eventModel
 	// renames are the renames of the tables and of the columns that the
 	// committed entries made, in their order (alterexec.go).
-	renames []rename
+	renames []sqlmodel.Rename
 	// linkedTo holds the tables that a definition of each table linked to,
 	// in any version of the table so far: a change of a definition can take
 	// a link away, and a state before the change still has it.

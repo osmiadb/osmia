@@ -154,6 +154,8 @@ func TestTheModelGivesWhatTheRulesOfTheExpressionsSay(t *testing.T) {
 		{"(k, i) IN (SELECT ex.k, ex.i FROM ex)", nil, `[{"bool":true}]`},
 		{"(k, 7) IN (SELECT ex.k, NULL FROM ex)", nil, `[{"null":true}]`},
 		{"i BETWEEN NULL AND 10", nil, `[{"null":true}]`},
+		{"i BETWEEN 10 AND NULL", nil, `[{"null":true}]`},
+		{"i NOT BETWEEN 10 AND NULL", nil, `[{"null":true}]`},
 		{"s || NULL", nil, `[{"null":true}]`},
 		{"y || X'00'", nil, `[{"bytes":"00ff00"}]`},
 		// LIKE.
@@ -233,6 +235,73 @@ func TestTheModelGivesWhatTheRulesOfTheExpressionsSay(t *testing.T) {
 			}
 			if got != tc.want {
 				t.Errorf("the model gives %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestArrayEqualityUsesThreeValuedLogic(t *testing.T) {
+	const createArrEq = "CREATE TABLE arr_eq (k INT64, ai Array(INT64), " +
+		"sn Array(Struct(x Nullable(INT64))), " +
+		"ast Array(Struct(x Nullable(INT64), y INT64)), " +
+		"bst Array(Struct(x Nullable(INT64), y INT64)), " +
+		"est Array(Struct(x Nullable(INT64), y INT64)), PRIMARY KEY (k))"
+	ct := parse(t, createArrEq).(*syntax.CreateTable)
+	tbl := catalog.NewTable(201)
+	for _, c := range ct.Columns {
+		typ, err := sqlmodel.TypeOf(c.Type)
+		if err != nil {
+			t.Fatal(err)
+		}
+		must(tbl.AddColumn(c.Name.Name, typ))
+	}
+	if err := tbl.SetPrimaryKey("arr_eq_pk", []catalog.ColumnID{tbl.Columns[0].ID}); err != nil {
+		t.Fatal(err)
+	}
+	cat := sqlmodel.NewCatalog()
+	if err := cat.PutTable("arr_eq", tbl); err != nil {
+		t.Fatal(err)
+	}
+	st := sqlmodel.NewState(cat)
+	row := []sqlmodel.Value{
+		history.Int64Value(1),
+		history.ArrayValue(history.Int64Value(1), history.Int64Value(2)),
+		history.ArrayValue(history.StructValue(history.NullValue())),
+		history.ArrayValue(history.StructValue(history.NullValue(), history.Int64Value(1))),
+		history.ArrayValue(history.StructValue(history.NullValue(), history.Int64Value(2))),
+		history.ArrayValue(),
+	}
+	if err := st.Put(201, row); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		expr string
+		want string
+	}{
+		{"sn = sn", `[{"null":true}]`},
+		{"sn != sn", `[{"null":true}]`},
+		{"ast = ast", `[{"null":true}]`},
+		{"ast != ast", `[{"null":true}]`},
+		{"ast = bst", `[{"bool":false}]`},
+		{"ast != bst", `[{"bool":true}]`},
+		{"ast = est", `[{"bool":false}]`},
+		{"ast != est", `[{"bool":true}]`},
+		{"ai = ai", `[{"bool":true}]`},
+		{"ai != ai", `[{"bool":false}]`},
+		{"ast IS NOT DISTINCT FROM ast", `[{"bool":true}]`},
+		{"CASE WHEN k = 0 THEN ast END = ast", `[{"null":true}]`},
+	} {
+		t.Run(tc.expr, func(t *testing.T) {
+			b, err := sqlmodel.Bind(st.Catalog(), parse(t, "SELECT "+tc.expr+" FROM arr_eq"), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}).Run(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := history.RowText([]sqlmodel.Value{res.Rows[0][0]}); got != tc.want {
+				t.Errorf("%s = %s, want %s", tc.expr, got, tc.want)
 			}
 		})
 	}

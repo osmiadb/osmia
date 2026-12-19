@@ -5,10 +5,12 @@
 // read-sets, and serializable minimal OCC conflict boundaries.
 //
 // It shares no implementation code with the server. Besides the Go
-// standard library, it imports only the packages of internal/ that
-// tools/archcheck allows a generator, such as internal/testkit/choice and
-// the generated list of the types of SQL, which hold no code of the server
-// either, so black-box conformance tests can use it directly.
+// standard library, it imports only the packages that tools/archcheck allows
+// test/rangegen: internal/format/keyspace/bitmap, internal/gen/defs/sqltypes,
+// internal/testkit/choice, internal/testkit/testport, the passive SQL
+// definitions (syntax, catalog, types), test/harness/history, and
+// test/harness/sqlmodel. It delegates 3-valued predicate evaluation to
+// pre-bound sqlmodel expression trees.
 //
 // Each generated scenario draws every random choice, of its statement and
 // then of its probes, from one choice.Source. A test that finds a scenario

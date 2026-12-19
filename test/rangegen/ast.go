@@ -1,32 +1,27 @@
 package rangegen
 
 import (
-	"cmp"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
 // Truth is 3-valued SQL logic: False < Unknown < True, so AND = min, OR = max.
-type Truth int
+type Truth = sqlmodel.Truth
 
 const (
-	TruthFalse Truth = iota
-	TruthUnknown
-	TruthTrue
+	TruthFalse   = sqlmodel.TruthFalse
+	TruthUnknown = sqlmodel.TruthUnknown
+	TruthTrue    = sqlmodel.TruthTrue
 )
-
-func truthNot(t Truth) Truth { return TruthTrue - t }
-
-func truthCmp(a, b Value, holds func(int) bool) Truth {
-	if a.Null || b.Null {
-		return TruthUnknown
-	}
-	if holds(Compare(a, b)) {
-		return TruthTrue
-	}
-	return TruthFalse
-}
 
 // ExprKind identifies a node in a structured WHERE predicate AST.
 type ExprKind int
@@ -115,174 +110,15 @@ type Expr struct {
 
 // IsNarrowingLeaf reports whether e is a narrowing predicate form.
 func (e *Expr) IsNarrowingLeaf() bool {
-	//exhaustive:ignore
 	switch e.Kind {
 	case ExprEq, ExprIn, ExprInQuery, ExprRange, ExprBetween, ExprIsNull,
 		ExprHas, ExprHasAny, ExprHasAll, ExprNotDistinct, ExprInArray:
 		return true
-	default:
+	case ExprAnd, ExprOr, ExprNot, ExprIsNotNull, ExprNeq, ExprNotIn,
+		ExprNotBetween, ExprArrEq, ExprOptional:
 		return false
 	}
-}
-
-// Eval evaluates e in 3-valued SQL logic on row (with optional outerRow and
-// pre-evaluated dynamic IN set for ExprInQuery).
-func (e *Expr) Eval(row, outerRow []Value, dynSets map[*Expr]*DynInSet) Truth {
-	if e == nil {
-		return TruthTrue
-	}
-	switch e.Kind {
-	case ExprAnd:
-		// Left-to-right short-circuiting on TruthFalse; TruthUnknown continues.
-		res := TruthTrue
-		for _, ch := range e.Children {
-			v := ch.Eval(row, outerRow, dynSets)
-			if v == TruthFalse {
-				return TruthFalse
-			}
-			if v < res {
-				res = v
-			}
-		}
-		return res
-	case ExprOr:
-		res := TruthFalse
-		for _, ch := range e.Children {
-			v := ch.Eval(row, outerRow, dynSets)
-			if v == TruthTrue {
-				return TruthTrue
-			}
-			if v > res {
-				res = v
-			}
-		}
-		return res
-	case ExprNot:
-		return truthNot(e.Children[0].Eval(row, outerRow, dynSets))
-	case ExprEq:
-		return truthCmp(row[e.Col], e.Op.Eval(outerRow), func(c int) bool { return c == 0 })
-	case ExprNeq:
-		return truthCmp(row[e.Col], e.Op.Eval(outerRow), func(c int) bool { return c != 0 })
-	case ExprIn:
-		res := TruthFalse
-		for _, o := range e.Ops {
-			res = max(res, truthCmp(row[e.Col], o.Eval(outerRow), func(c int) bool { return c == 0 }))
-		}
-		return res
-	case ExprNotIn:
-		res := TruthFalse
-		for _, o := range e.Ops {
-			res = max(res, truthCmp(row[e.Col], o.Eval(outerRow), func(c int) bool { return c == 0 }))
-		}
-		return truthNot(res)
-	case ExprInQuery:
-		dyn := dynSets[e]
-		if dyn == nil || (len(dyn.Vals) == 0 && !dyn.HasNull) {
-			return TruthFalse
-		}
-		if row[e.Col].Null {
-			return TruthUnknown
-		}
-		for _, v := range dyn.Vals {
-			if Compare(row[e.Col], v) == 0 {
-				return TruthTrue
-			}
-		}
-		if dyn.HasNull {
-			return TruthUnknown
-		}
-		return TruthFalse
-	case ExprRange:
-		return evalRangeBound(row[e.Col], e.Bounds[0], outerRow)
-	case ExprBetween, ExprNotBetween:
-		// [NOT] BETWEEN is NULL when one of its operands is NULL.
-		if row[e.Col].Null || e.Bounds[0].Op.Eval(outerRow).Null || e.Bounds[1].Op.Eval(outerRow).Null {
-			return TruthUnknown
-		}
-		between := min(evalRangeBound(row[e.Col], e.Bounds[0], outerRow), evalRangeBound(row[e.Col], e.Bounds[1], outerRow))
-		if e.Kind == ExprNotBetween {
-			return truthNot(between)
-		}
-		return between
-	case ExprIsNull:
-		if row[e.Col].Null {
-			return TruthTrue
-		}
-		return TruthFalse
-	case ExprIsNotNull:
-		if row[e.Col].Null {
-			return TruthFalse
-		}
-		return TruthTrue
-	case ExprHas:
-		ev := e.Op.Eval(outerRow)
-		if row[e.Col].Null || ev.Null {
-			return TruthUnknown
-		}
-		if slices.Contains(row[e.Col].Elems, ev.Str) {
-			return TruthTrue
-		}
-		return TruthFalse
-	case ExprHasAny:
-		av := e.Op.Eval(outerRow)
-		if row[e.Col].Null || av.Null {
-			return TruthUnknown
-		}
-		for _, elem := range av.Elems {
-			if slices.Contains(row[e.Col].Elems, elem) {
-				return TruthTrue
-			}
-		}
-		return TruthFalse
-	case ExprHasAll:
-		av := e.Op.Eval(outerRow)
-		if row[e.Col].Null || av.Null {
-			return TruthUnknown
-		}
-		for _, elem := range av.Elems {
-			if !slices.Contains(row[e.Col].Elems, elem) {
-				return TruthFalse
-			}
-		}
-		return TruthTrue
-	case ExprArrEq:
-		av := e.Op.Eval(outerRow)
-		if row[e.Col].Null || av.Null {
-			return TruthUnknown
-		}
-		if slices.Equal(row[e.Col].Elems, av.Elems) {
-			return TruthTrue
-		}
-		return TruthFalse
-	case ExprNotDistinct:
-		v, c := e.Op.Eval(outerRow), row[e.Col]
-		if v.Null || c.Null {
-			if v.Null == c.Null {
-				return TruthTrue
-			}
-			return TruthFalse
-		}
-		if Compare(c, v) == 0 {
-			return TruthTrue
-		}
-		return TruthFalse
-	case ExprInArray:
-		if e.ArrNull || row[e.Col].Null {
-			return TruthUnknown
-		}
-		for _, o := range e.Ops {
-			if Compare(row[e.Col], o.Eval(outerRow)) == 0 {
-				return TruthTrue
-			}
-		}
-		return TruthFalse
-	case ExprOptional:
-		if e.Omitted {
-			return TruthTrue
-		}
-		return e.Children[0].Eval(row, outerRow, dynSets)
-	}
-	return TruthFalse
+	return false
 }
 
 // DynInSet is the evaluated result set of an uncorrelated IN (SELECT ...) subquery.
@@ -291,27 +127,338 @@ type DynInSet struct {
 	HasNull bool
 }
 
-func evalRangeBound(v Value, b RangeBound, outerRow []Value) Truth {
-	bv := b.Op.Eval(outerRow)
-	if v.Null || bv.Null {
-		return TruthUnknown
+// compiledPred holds a pre-bound sqlmodel.Pred tree for repeated 3-valued
+// evaluation without re-parsing SQL text per row.
+type compiledPred struct {
+	pred    *sqlmodel.Pred
+	inQuery map[*syntax.In]*Expr
+}
+
+// toHistory converts a rangegen Value to history.Value for sqlmodel evaluation.
+func (v Value) toHistory() history.Value {
+	if v.Null {
+		return history.NullValue()
 	}
-	c := Compare(v, bv)
-	var ok bool
-	switch {
-	case b.Lower && b.Inclusive:
-		ok = c >= 0
-	case b.Lower:
-		ok = c > 0
-	case b.Inclusive:
-		ok = c <= 0
-	default:
-		ok = c < 0
+	none := func() history.Value { panic("rangegen: unsupported value kind " + v.Kind.Name()) }
+	return v.Kind.Match(sqltypes.Cases[func() history.Value]{
+		Bool:      none,
+		Int64:     func() history.Value { return history.Int64Value(v.Int) },
+		Uint64:    none,
+		Decimal:   func() history.Value { return history.DecimalValue(v.Text()) },
+		Float64:   none,
+		String:    func() history.Value { return history.StringValue(v.Str) },
+		Bytes:     none,
+		Uuid:      none,
+		Timestamp: none,
+		Date:      none,
+		Interval:  none,
+		Json:      none,
+		Array: func() history.Value {
+			elems := make([]history.Value, len(v.Elems))
+			for i, s := range v.Elems {
+				elems[i] = history.StringValue(s)
+			}
+			return history.ArrayValue(elems...)
+		},
+		Struct: none,
+		Map:    none,
+	})()
+}
+
+func rowToHistory(row []Value) []history.Value {
+	if len(row) == 0 {
+		return nil
 	}
-	if ok {
-		return TruthTrue
+	out := make([]history.Value, len(row))
+	for i, v := range row {
+		out[i] = v.toHistory()
 	}
-	return TruthFalse
+	return out
+}
+
+func (t *TableDef) toCatalog() *catalog.Table {
+	cat := catalog.NewTable(1)
+	cat.Columns = make([]catalog.Column, len(t.Columns))
+	for i, c := range t.Columns {
+		base := c.Kind.Match(sqltypes.Cases[func() types.Type]{
+			Bool:  func() types.Type { panic("rangegen: unsupported column kind BOOL") },
+			Int64: func() types.Type { return types.Of(types.Int64) },
+			Uint64: func() types.Type {
+				panic("rangegen: unsupported column kind UINT64")
+			},
+			Decimal: func() types.Type {
+				dt, err := types.DecimalOf(4, 1)
+				if err != nil {
+					panic(err)
+				}
+				return dt
+			},
+			Float64:   func() types.Type { panic("rangegen: unsupported column kind FLOAT64") },
+			String:    func() types.Type { return types.Of(types.String) },
+			Bytes:     func() types.Type { panic("rangegen: unsupported column kind BYTES") },
+			Uuid:      func() types.Type { panic("rangegen: unsupported column kind UUID") },
+			Timestamp: func() types.Type { panic("rangegen: unsupported column kind TIMESTAMP") },
+			Date:      func() types.Type { panic("rangegen: unsupported column kind DATE") },
+			Interval:  func() types.Type { panic("rangegen: unsupported column kind INTERVAL") },
+			Json:      func() types.Type { panic("rangegen: unsupported column kind JSON") },
+			Array: func() types.Type {
+				at, err := types.ArrayOf(types.Of(types.String))
+				if err != nil {
+					panic(err)
+				}
+				return at
+			},
+			Struct: func() types.Type { panic("rangegen: unsupported column kind STRUCT") },
+			Map:    func() types.Type { panic("rangegen: unsupported column kind MAP") },
+		})()
+		if c.Nullable {
+			nt, err := types.NullableOf(base)
+			if err != nil {
+				panic(err)
+			}
+			base = nt
+		}
+		cat.Columns[i] = catalog.Column{
+			ID:   catalog.ColumnID(i + 1),
+			Name: c.Name,
+			Type: base,
+		}
+	}
+	return cat
+}
+
+func valueToSyntax(v Value) syntax.Expr {
+	if v.Null {
+		return &syntax.Literal{Kind: syntax.LiteralNull}
+	}
+	none := func() syntax.Expr { panic("rangegen: unsupported literal kind " + v.Kind.Name()) }
+	return v.Kind.Match(sqltypes.Cases[func() syntax.Expr]{
+		Bool: none,
+		Int64: func() syntax.Expr {
+			text := strconv.FormatInt(v.Int, 10)
+			if neg, ok := strings.CutPrefix(text, "-"); ok {
+				return &syntax.Unary{Op: syntax.OpNeg, X: &syntax.Literal{Kind: syntax.LiteralInt, Text: neg}}
+			}
+			return &syntax.Literal{Kind: syntax.LiteralInt, Text: text}
+		},
+		Uint64: none,
+		Decimal: func() syntax.Expr {
+			text := v.Text()
+			if neg, ok := strings.CutPrefix(text, "-"); ok {
+				return &syntax.Unary{Op: syntax.OpNeg, X: &syntax.Literal{Kind: syntax.LiteralDecimal, Text: neg}}
+			}
+			return &syntax.Literal{Kind: syntax.LiteralDecimal, Text: text}
+		},
+		Float64:   none,
+		String:    func() syntax.Expr { return &syntax.Literal{Kind: syntax.LiteralString, Text: v.Str} },
+		Bytes:     none,
+		Uuid:      none,
+		Timestamp: none,
+		Date:      none,
+		Interval:  none,
+		Json:      none,
+		Array: func() syntax.Expr {
+			elems := make([]syntax.Expr, len(v.Elems))
+			for i, s := range v.Elems {
+				elems[i] = &syntax.Literal{Kind: syntax.LiteralString, Text: s}
+			}
+			return &syntax.ArrayLit{Elems: elems}
+		},
+		Struct: none,
+		Map:    none,
+	})()
+}
+
+func (o Operand) toSyntax(outer *TableDef) syntax.Expr {
+	if o.CorrCol >= 0 {
+		return &syntax.ColumnRef{Parts: []*syntax.Ident{
+			{Name: sqlmodel.PredOuterAlias},
+			{Name: outer.Columns[o.CorrCol].Name},
+		}}
+	}
+	return valueToSyntax(o.FixedVal)
+}
+
+func (e *Expr) toSyntax(t, outer *TableDef, inQuery map[*syntax.In]*Expr) syntax.Expr {
+	colRef := func() syntax.Expr {
+		return &syntax.ColumnRef{Parts: []*syntax.Ident{
+			{Name: sqlmodel.PredInnerAlias},
+			{Name: t.Columns[e.Col].Name},
+		}}
+	}
+	rangeOp := func(b RangeBound) syntax.BinaryOp {
+		switch {
+		case b.Lower && b.Inclusive:
+			return syntax.OpGe
+		case b.Lower:
+			return syntax.OpGt
+		case b.Inclusive:
+			return syntax.OpLe
+		default:
+			return syntax.OpLt
+		}
+	}
+	switch e.Kind {
+	case ExprAnd:
+		if len(e.Children) == 0 {
+			return &syntax.Literal{Kind: syntax.LiteralBool, Text: "true"}
+		}
+		terms := make([]syntax.Expr, len(e.Children))
+		for i, ch := range e.Children {
+			terms[i] = ch.toSyntax(t, outer, inQuery)
+		}
+		return &syntax.Chain{Op: syntax.OpAnd, Terms: terms}
+	case ExprOr:
+		if len(e.Children) == 0 {
+			return &syntax.Literal{Kind: syntax.LiteralBool, Text: "false"}
+		}
+		terms := make([]syntax.Expr, len(e.Children))
+		for i, ch := range e.Children {
+			terms[i] = ch.toSyntax(t, outer, inQuery)
+		}
+		return &syntax.Chain{Op: syntax.OpOr, Terms: terms}
+	case ExprNot:
+		return &syntax.Unary{Op: syntax.OpNot, X: e.Children[0].toSyntax(t, outer, inQuery)}
+	case ExprEq:
+		return &syntax.Binary{Op: syntax.OpEq, L: colRef(), R: e.Op.toSyntax(outer)}
+	case ExprNeq:
+		return &syntax.Binary{Op: syntax.OpNe, L: colRef(), R: e.Op.toSyntax(outer)}
+	case ExprIn, ExprNotIn:
+		if len(e.Ops) == 0 {
+			text := "false"
+			if e.Kind == ExprNotIn {
+				text = "true"
+			}
+			return &syntax.Literal{Kind: syntax.LiteralBool, Text: text}
+		}
+		list := make([]syntax.Expr, len(e.Ops))
+		for i, o := range e.Ops {
+			list[i] = o.toSyntax(outer)
+		}
+		return &syntax.In{X: colRef(), Not: e.Kind == ExprNotIn, List: list}
+	case ExprInQuery:
+		node := &syntax.In{X: colRef()}
+		inQuery[node] = e
+		return node
+	case ExprRange:
+		b := e.Bounds[0]
+		return &syntax.Binary{Op: rangeOp(b), L: colRef(), R: b.Op.toSyntax(outer)}
+	case ExprBetween, ExprNotBetween:
+		return &syntax.Between{
+			X:    colRef(),
+			Not:  e.Kind == ExprNotBetween,
+			Low:  e.Bounds[0].Op.toSyntax(outer),
+			High: e.Bounds[1].Op.toSyntax(outer),
+		}
+	case ExprIsNull:
+		return &syntax.IsNull{X: colRef()}
+	case ExprIsNotNull:
+		return &syntax.IsNull{X: colRef(), Not: true}
+	case ExprHas:
+		return &syntax.Call{Name: &syntax.Ident{Name: "has"}, Args: []syntax.Expr{colRef(), e.Op.toSyntax(outer)}}
+	case ExprHasAny:
+		return &syntax.Call{Name: &syntax.Ident{Name: "has_any"}, Args: []syntax.Expr{colRef(), e.Op.toSyntax(outer)}}
+	case ExprHasAll:
+		return &syntax.Call{Name: &syntax.Ident{Name: "has_all"}, Args: []syntax.Expr{colRef(), e.Op.toSyntax(outer)}}
+	case ExprArrEq:
+		return &syntax.Binary{Op: syntax.OpEq, L: colRef(), R: e.Op.toSyntax(outer)}
+	case ExprNotDistinct:
+		return &syntax.Binary{Op: syntax.OpNotDistinct, L: colRef(), R: e.Op.toSyntax(outer)}
+	case ExprInArray:
+		if e.ArrNull {
+			return &syntax.Call{Name: &syntax.Ident{Name: "has"}, Args: []syntax.Expr{&syntax.Literal{Kind: syntax.LiteralNull}, colRef()}}
+		}
+		if len(e.Ops) == 0 {
+			return &syntax.Case{
+				Whens: []*syntax.When{{Cond: &syntax.IsNull{X: colRef()}, Then: &syntax.Literal{Kind: syntax.LiteralNull}}},
+				Else:  &syntax.Literal{Kind: syntax.LiteralBool, Text: "false"},
+			}
+		}
+		elems := make([]syntax.Expr, len(e.Ops))
+		for i, o := range e.Ops {
+			elems[i] = o.toSyntax(outer)
+		}
+		return &syntax.Call{Name: &syntax.Ident{Name: "has"}, Args: []syntax.Expr{&syntax.ArrayLit{Elems: elems}, colRef()}}
+	case ExprOptional:
+		if e.Omitted {
+			return &syntax.Literal{Kind: syntax.LiteralBool, Text: "true"}
+		}
+		return e.Children[0].toSyntax(t, outer, inQuery)
+	}
+	panic(fmt.Sprintf("rangegen: unknown ExprKind %d", e.Kind))
+}
+
+func (e *Expr) compile(t, outer *TableDef) *compiledPred {
+	var syn syntax.Expr
+	var inQuery map[*syntax.In]*Expr
+	if e == nil {
+		syn = &syntax.Literal{Kind: syntax.LiteralBool, Text: "true"}
+	} else {
+		inQuery = map[*syntax.In]*Expr{}
+		syn = e.toSyntax(t, outer, inQuery)
+	}
+	var (
+		pred *sqlmodel.Pred
+		err  error
+	)
+	if outer != nil {
+		pred, err = sqlmodel.BindCorrelatedPred(t.toCatalog(), outer.toCatalog(), sqlmodel.PredOuterAlias, syn)
+	} else {
+		pred, err = sqlmodel.BindPred(t.toCatalog(), syn)
+	}
+	if err != nil {
+		sqlText := "TRUE"
+		if e != nil {
+			sqlText = e.SQL
+		}
+		panic(fmt.Sprintf("rangegen: bind predicate %q on %s: %v", sqlText, t.Name, err))
+	}
+	if len(inQuery) == 0 {
+		inQuery = nil
+	}
+	return &compiledPred{pred: pred, inQuery: inQuery}
+}
+
+func (p *compiledPred) prepareInSets(dynSets map[*Expr]*DynInSet) map[*syntax.In]sqlmodel.InSet {
+	if len(p.inQuery) == 0 {
+		return nil
+	}
+	out := make(map[*syntax.In]sqlmodel.InSet, len(p.inQuery))
+	for node, expr := range p.inQuery {
+		dyn := dynSets[expr]
+		if dyn == nil {
+			out[node] = sqlmodel.InSet{}
+			continue
+		}
+		vals := make([]history.Value, len(dyn.Vals))
+		for i, v := range dyn.Vals {
+			vals[i] = v.toHistory()
+		}
+		out[node] = sqlmodel.InSet{Vals: vals, HasNull: dyn.HasNull}
+	}
+	return out
+}
+
+func (p *compiledPred) eval(row, outerRow []Value, inSets map[*syntax.In]sqlmodel.InSet) Truth {
+	if len(p.inQuery) > 0 && inSets == nil {
+		inSets = p.prepareInSets(nil)
+	}
+	t, err := p.pred.Eval(rowToHistory(row), rowToHistory(outerRow), inSets)
+	if err != nil {
+		panic(fmt.Sprintf("rangegen: evaluate predicate: %v", err))
+	}
+	return t
+}
+
+func (p *compiledPred) evalPrepared(row []Value, hOuter []history.Value, inSets map[*syntax.In]sqlmodel.InSet) Truth {
+	if len(p.inQuery) > 0 && inSets == nil {
+		inSets = p.prepareInSets(nil)
+	}
+	t, err := p.pred.Eval(rowToHistory(row), hOuter, inSets)
+	if err != nil {
+		panic(fmt.Sprintf("rangegen: evaluate predicate: %v", err))
+	}
+	return t
 }
 
 // topLevelTerms flattens top-level AND chains into sibling terms.
@@ -334,7 +481,6 @@ func (e *Expr) usedCols(out map[int]bool) {
 	if e == nil {
 		return
 	}
-	//exhaustive:ignore
 	switch e.Kind {
 	case ExprAnd, ExprOr, ExprNot:
 		for _, ch := range e.Children {
@@ -344,7 +490,9 @@ func (e *Expr) usedCols(out map[int]bool) {
 		if !e.Omitted {
 			e.Children[0].usedCols(out)
 		}
-	default:
+	case ExprEq, ExprIn, ExprInQuery, ExprRange, ExprBetween, ExprIsNull,
+		ExprIsNotNull, ExprNeq, ExprNotIn, ExprNotBetween, ExprHas,
+		ExprHasAny, ExprHasAll, ExprArrEq, ExprNotDistinct, ExprInArray:
 		out[e.Col] = true
 	}
 }
@@ -359,10 +507,13 @@ func requiredTerms(e *Expr) []*Expr {
 // equality on a column of a key: '=', IN, IN (<query>), IS NULL, IS NOT
 // DISTINCT FROM, and has(<array>, <column>).
 func equalityKind(k ExprKind) bool {
-	//exhaustive:ignore
 	switch k {
 	case ExprEq, ExprIn, ExprInQuery, ExprIsNull, ExprNotDistinct, ExprInArray:
 		return true
+	case ExprAnd, ExprOr, ExprNot, ExprRange, ExprBetween, ExprIsNotNull,
+		ExprNeq, ExprNotIn, ExprNotBetween, ExprHas, ExprHasAny, ExprHasAll,
+		ExprArrEq, ExprOptional:
+		return false
 	}
 	return false
 }
@@ -521,1335 +672,6 @@ func (s *StmtSpec) TablePath() string {
 	return s.Table
 }
 
-// ExplainRow mirrors the 10 columns of OsmiaDB's EXPLAIN output.
-type ExplainRow struct {
-	ObjectType   string
-	SchemaName   string
-	ObjectName   string
-	KeyType      string
-	KeyName      string // empty represents SQL NULL
-	RangeColumns []string
-	Path         string // empty represents SQL NULL
-	Optional     bool
-	SortBranch   string // empty represents SQL NULL
-	KeyOrdered   KeyOrdered
-}
-
-// Equal reports exact 10-column equality between a and b.
-func (a ExplainRow) Equal(b ExplainRow) bool {
-	return a.sameRead(b) && a.SortBranch == b.SortBranch && a.KeyOrdered == b.KeyOrdered
-}
-
-// PlanKind classifies the access path selected for a table scan.
-type PlanKind int
-
-const (
-	PlanPK PlanKind = iota
-	PlanUnique
-	PlanBitmap
-)
-
-// KeyOrderKind mirrors plan.KeyOrder.
-type KeyOrderKind int
-
-const (
-	KeyOrderNone KeyOrderKind = iota
-	KeyOrderForward
-	KeyOrderReverse
-)
-
-// BMNode is a planned 3-valued single-column bitmap predicate tree matching
-// internal/queryprocessor/sql/plan.extractBitmapExpr.
-type BMNode struct {
-	Kind         ExprKind // ExprAnd, ExprOr, ExprNot, or narrowing leaf
-	Col          int
-	Index        IndexDef
-	Leaf         *Expr
-	MergedBounds []RangeBound // non-nil when sibling ranges on Col merged outside NOT
-	IsPK         bool         // true for BitmapPK leaves
-	Unique       *UniqueDef   // the constraint of a BitmapUnique leaf, or nil
-	KeyRangeCols []int        // narrowed leading key column positions for BitmapPK and BitmapUnique
-	KeyTerms     []*Expr      // direct key terms folded into BitmapPK and BitmapUnique
-	// FoldsIndex is true for a BitmapPK or BitmapUnique folded from the leaf
-	// of a single-column bitmap index, among others.
-	FoldsIndex bool
-	Children   []*BMNode
-	// Optional is 1 + the item of the OPTIONAL term of the subtree, or 0.
-	// OptOmitted is true when the request omits that item.
-	Optional   int
-	OptOmitted bool
-	// Exact is true for an ExprNotDistinct under NOT. Keyed is true for an
-	// ExprNotDistinct whose two leaves are leaves of the index Index.
-	Exact bool
-	Keyed bool
-	// AllRows is true for the predicate of a run that omits each term of
-	// WHERE: every live row.
-	AllRows bool
-}
-
-// ScanPlan is the independently predicted access plan for one table scan.
-type ScanPlan struct {
-	Table       *TableDef
-	Path        string
-	Kind        PlanKind
-	KeyName     string  // "" for PK, constraint name for UNIQUE
-	KeyCols     []int   // column positions of PK or UNIQUE
-	RangeCols   []int   // narrowed prefix column positions (for PK/UNIQUE)
-	EqPrefixLen int     // number of leading equality columns (for PK/UNIQUE)
-	BMWhere     *BMNode // non-nil for Priority 2 bitmap scan
-	// BMExact is true when the rows of BMWhere, or every row for a nil
-	// BMWhere, are the rows of WHERE, as plan.BitmapPlan.Exact says.
-	BMExact        bool
-	BMOrderCols    []IndexDef
-	BMOrderKeys    []SortKey
-	OrderByKey     bool
-	OrderPKDesc    bool
-	HasBMPK        bool  // true when PlanBitmap emits a PRIMARY_KEY row
-	BMPKRangeCols  []int // narrowed PK prefix columns for PlanBitmap's PRIMARY_KEY row
-	BMPKOptional   bool  // true when only OPTIONAL terms read the PRIMARY_KEY row
-	KeyOrdered     bool
-	BMUniqueReads  []BMUniqueRead // UNIQUE rows of PlanBitmap, sorted by constraint name byte order
-	BMReads        []BMReadInfo   // sorted strictly by KeyName byte order
-	KeyOrder       KeyOrderKind
-	CompletedOrder []SortKey // completed ORDER BY for paginated SELECT
-	Cover          CoverInfo
-}
-
-// BMReadInfo describes one bitmap index read row in EXPLAIN / OCC.
-type BMReadInfo struct {
-	Index    IndexDef
-	Narrows  bool
-	Optional bool
-}
-
-// BMUniqueRead describes one UNIQUE read row of a bitmap plan in EXPLAIN /
-// OCC: the constraint, its narrowed leading columns, and whether only
-// OPTIONAL terms read it.
-type BMUniqueRead struct {
-	Unique    UniqueDef
-	RangeCols []int
-	Optional  bool
-}
-
-// CoverInfo predicts whether a scan avoids table_row reads and which physical
-// keyspaces it reads instead (mirroring plan/cover.go + access/cover.go).
-type CoverInfo struct {
-	// Eligible is true when the plan passes s.Columns (non-paginated SELECT,
-	// not held by Sort without a Group barrier, not DML).
-	Eligible bool
-	// Covered is true when the scan satisfies all needed columns without
-	// reading table_row.
-	Covered bool
-	// NeedsPK is true when bitmap cover sets c.pk = true (must read row_id_map).
-	NeedsPK bool
-	// NeedsTenant is true when tenant column is provided directly without PK.
-	NeedsTenant bool
-	// FixedCols maps column positions fixed by top-level AND '=' or IS NULL.
-	FixedCols map[int]bool
-	// ReverseCols lists scalar bitmap index names read via 0x01 reverse entries
-	// during cover.row (NOT already provided by OrderBy / given).
-	ReverseCols []IndexDef
-	// UniqueCovered is true when a UNIQUE scan uses entryCover (no table_row).
-	UniqueCovered bool
-}
-
-// PathHopPlan describes one non-elided REF path hop in EXPLAIN / execution.
-type PathHopPlan struct {
-	PathName    string // e.g. "c.parent", "c.parent.mgr"
-	TargetTable string
-	TargetPKCol string
-	Hops        int
-	LinkCols    []int // column positions traversed along each hop (first on origin, rest on target)
-}
-
-// CheckReadPlan describes one link check read row in EXPLAIN.
-type CheckReadPlan struct {
-	Table        string
-	KeyType      string
-	KeyName      string
-	RangeColumns []string
-	IsForward    bool
-	ColPos       int // for forward check: REF col on writer; for incoming: REF col on child
-}
-
-// PlannedStmt holds the complete independently derived plan for a StmtSpec.
-type PlannedStmt struct {
-	Spec       *StmtSpec
-	MainScan   *ScanPlan
-	SubScan    *ScanPlan       // for InQuery or StmtSelectCorrSub
-	InQueryRef *Expr           // ExprInQuery node in MainScan.Where, if any
-	PathHops   []PathHopPlan   // non-elided REF path hops in EXPLAIN order
-	Checks     []CheckReadPlan // link check reads in EXPLAIN order
-	Explain    []ExplainRow    // predicted exact EXPLAIN rows
-}
-
-// PlanStmt independently plans stmt against cluster (sharing zero server code)
-// and predicts its exact EXPLAIN rows and covering behavior.
-func PlanStmt(cluster *Cluster, stmt *StmtSpec) *PlannedStmt {
-	ps := &PlannedStmt{Spec: stmt}
-	t := cluster.Tables[stmt.Table]
-
-	switch stmt.Kind {
-	case StmtSelect, StmtSelectCorrSub:
-		ps.MainScan = planSelectScan(t, stmt, stmt.OrderBy)
-
-		// Collect non-elided REF path hops from stmt.Paths.
-		ps.PathHops = planPathHops(cluster, t, stmt.TablePath(), stmt.Paths)
-
-		// Uncorrelated IN (SELECT ...) subquery scan.
-		if inq := findInQueryExpr(stmt.Where); inq != nil {
-			ps.InQueryRef = inq
-			subT := cluster.Tables[inq.InQuery.SubTable]
-			subAlias := inq.InQuery.SubAlias
-			if subAlias == "" {
-				subAlias = subT.Name
-			}
-			subScan := planTableScan(subT, subAlias, inq.InQuery.SubWhere, nil, false, false)
-			// The statement keeps the rows of a fixed IN (<query>), by their
-			// size as the table stores them, so its scan reads whole rows.
-			subScan.Cover = CoverInfo{Eligible: false}
-			ps.SubScan = subScan
-		}
-
-		// Correlated subquery scan (SELECT count(*) FROM b AS b WHERE subWhere).
-		if stmt.Kind == StmtSelectCorrSub {
-			subT := cluster.Tables[stmt.SubTable]
-			subAlias := stmt.SubAlias
-			if subAlias == "" {
-				subAlias = subT.Name
-			}
-			subScan := planTableScan(subT, subAlias, stmt.SubWhere, nil, false, false)
-			// SELECT count(*) reads only columns referenced in SubWhere.
-			subCols := map[int]bool{}
-			stmt.SubWhere.usedCols(subCols)
-			subScan.Cover = predictCoverForCols(subT, subScan, subCols, true, false)
-			ps.SubScan = subScan
-		}
-
-	case StmtUpdate:
-		scan := planTableScan(t, stmt.TablePath(), stmt.Where, nil, false, false)
-		scan.Cover = CoverInfo{Eligible: false}
-		ps.MainScan = scan
-		ps.Checks = planCheckReads(cluster, stmt)
-
-	case StmtDelete:
-		scan := planTableScan(t, stmt.TablePath(), stmt.Where, nil, false, false)
-		scan.Cover = CoverInfo{Eligible: false}
-		ps.MainScan = scan
-		ps.Checks = planCheckReads(cluster, stmt)
-
-	case StmtInsert, StmtUpsert:
-		// INSERT ... VALUES and INSERT ... ON CONFLICT ... VALUES have NO scan rows,
-		// only forward link check rows (and incoming checkNoLink if DO UPDATE moves PK).
-		ps.Checks = planCheckReads(cluster, stmt)
-	}
-
-	ps.Explain = buildShadowExplain(cluster, ps)
-	return ps
-}
-
-// ShadowExplain returns the predicted exact EXPLAIN rows for stmt.
-func ShadowExplain(cluster *Cluster, stmt *StmtSpec) []ExplainRow {
-	return PlanStmt(cluster, stmt).Explain
-}
-
-func buildShadowExplain(cluster *Cluster, ps *PlannedStmt) []ExplainRow {
-	if ps.Spec.Switch != nil {
-		return switchExplain(cluster, ps)
-	}
-	var rows []ExplainRow
-	if ps.MainScan != nil {
-		main, _, _ := scanReads(ps.MainScan, ps.Spec.PageMode != PageNone && (ps.Spec.Kind == StmtSelect || ps.Spec.Kind == StmtSelectCorrSub))
-		rows = append(rows, main...)
-	}
-	for _, hop := range ps.PathHops {
-		rows = append(rows, ExplainRow{
-			ObjectType:   "TABLE",
-			SchemaName:   "public",
-			ObjectName:   hop.TargetTable,
-			KeyType:      "PRIMARY_KEY",
-			KeyName:      "",
-			RangeColumns: []string{hop.TargetPKCol},
-			Path:         hop.PathName,
-		})
-	}
-	if ps.SubScan != nil {
-		sub, _, _ := scanReads(ps.SubScan, false)
-		rows = append(rows, sub...)
-	}
-	for _, ch := range ps.Checks {
-		rows = append(rows, ExplainRow{
-			ObjectType:   "TABLE",
-			SchemaName:   "public",
-			ObjectName:   ch.Table,
-			KeyType:      ch.KeyType,
-			KeyName:      ch.KeyName,
-			RangeColumns: slices.Clone(ch.RangeColumns),
-			Path:         "",
-		})
-	}
-	return rows
-}
-
-func planPathHops(cluster *Cluster, origin *TableDef, originPath string, chains []PathChain) []PathHopPlan {
-	var hops []PathHopPlan
-	seen := map[string]bool{}
-	for _, ch := range chains {
-		curTable := origin
-		curPath := originPath
-		var linkCols []int
-		for i, hopColName := range ch.Hops {
-			pos := curTable.ColPos(hopColName)
-			targetName := curTable.Columns[pos].RefTarget
-			target := cluster.Tables[targetName]
-			targetPKName := target.Columns[target.PK[0]].Name
-
-			// Check if this is the final hop AND accesses only target's single-col PK.
-			isLastHop := i == len(ch.Hops)-1
-			if isLastHop && ch.FinalCol == targetPKName {
-				// Terminal single-column PK elision: reads NO target row!
-				break
-			}
-			curPath = curPath + "." + curTable.Columns[pos].LinkName
-			linkCols = append(slices.Clone(linkCols), pos)
-			if !seen[curPath] {
-				seen[curPath] = true
-				hops = append(hops, PathHopPlan{
-					PathName:    curPath,
-					TargetTable: target.Name,
-					TargetPKCol: targetPKName,
-					Hops:        i + 1,
-					LinkCols:    linkCols,
-				})
-			}
-			curTable = target
-		}
-	}
-	return hops
-}
-
-func planCheckReads(cluster *Cluster, stmt *StmtSpec) []CheckReadPlan {
-	t := cluster.Tables[stmt.Table]
-	var writesRef, removes bool
-	//exhaustive:ignore
-	switch stmt.Kind {
-	case StmtInsert:
-		writesRef = true
-	case StmtUpsert:
-		writesRef = true
-		for _, col := range stmt.SetCols {
-			if t.IsPKCol(col) {
-				removes = true
-			}
-		}
-	case StmtUpdate:
-		for _, col := range stmt.SetCols {
-			if t.Columns[col].RefTarget != "" {
-				writesRef = true
-			}
-			if t.IsPKCol(col) {
-				removes = true
-			}
-		}
-	case StmtDelete:
-		removes = true
-	}
-	var out []CheckReadPlan
-	if writesRef {
-		for _, col := range t.RefColumns() {
-			if stmt.Kind == StmtUpdate && !slices.Contains(stmt.SetCols, col) {
-				continue
-			}
-			target := cluster.Tables[t.Columns[col].RefTarget]
-			out = append(out, CheckReadPlan{
-				Table:        target.Name,
-				KeyType:      "PRIMARY_KEY",
-				KeyName:      "",
-				RangeColumns: []string{target.Columns[target.PK[0]].Name},
-				IsForward:    true,
-				ColPos:       col,
-			})
-		}
-	}
-	if removes {
-		for _, in := range t.Incoming {
-			kt, kn := "INDEX", in.ColName
-			if in.KeyLeads {
-				kt, kn = "PRIMARY_KEY", ""
-			}
-			out = append(out, CheckReadPlan{
-				Table:        in.Table,
-				KeyType:      kt,
-				KeyName:      kn,
-				RangeColumns: []string{in.ColName},
-				IsForward:    false,
-				ColPos:       in.ColPos,
-			})
-		}
-	}
-	return out
-}
-
-func completePaginatedOrder(t *TableDef, order []SortKey) []SortKey {
-	out := slices.Clone(order)
-	lastDesc := false
-	if len(out) > 0 {
-		lastDesc = out[len(out)-1].Desc
-	}
-	for _, pkCol := range t.PK {
-		if slices.ContainsFunc(out, func(k SortKey) bool { return k.Col == pkCol }) {
-			continue
-		}
-		out = append(out, SortKey{
-			Col:        pkCol,
-			Desc:       lastDesc,
-			NullsFirst: lastDesc,
-		})
-	}
-	return out
-}
-
-// planTableScan implements OsmiaDB's deterministic Priority 1 -> 2 -> 3a -> 3b -> 3c
-// key and index selection rules independently of internal/queryprocessor/sql/plan.
-// A scan of every tenant reads the whole table by its primary key.
-func planTableScan(t *TableDef, path string, where *Expr, order []SortKey, paginated, everyTenant bool) *ScanPlan {
-	if everyTenant {
-		return &ScanPlan{Table: t, Path: path, Kind: PlanPK, KeyCols: t.PK}
-	}
-	type keyCand struct {
-		kind   PlanKind
-		name   string
-		cols   []int
-		isUniq bool
-	}
-	keys := []keyCand{{kind: PlanPK, name: "", cols: t.PK}}
-	for _, u := range t.SortedUniques() {
-		keys = append(keys, keyCand{kind: PlanUnique, name: u.Name, cols: u.Columns, isUniq: true})
-	}
-
-	terms := topLevelTerms(where)
-	required := requiredTerms(where)
-	rangeMatch := func(k keyCand) (rangeCols []int, eqCount int) {
-		return keyRangeMatch(k.cols, required)
-	}
-
-	allSingleEq := func(cols []int) bool {
-		if len(cols) == 0 {
-			return false
-		}
-		for _, col := range cols {
-			found := false
-			for _, term := range required {
-				if term.Col == col && term.Kind == ExprEq {
-					found = true
-					break
-				}
-			}
-			if !found {
-				return false
-			}
-		}
-		return true
-	}
-
-	// Priority 1a: single '=' on every column of PRIMARY KEY or of a UNIQUE
-	// constraint in top-level AND (tie-break: PK, UNIQUE byte order).
-	if len(terms) > 0 {
-		for _, k := range keys {
-			if !allSingleEq(k.cols) {
-				continue
-			}
-			rc, eq := rangeMatch(k)
-			return &ScanPlan{
-				Table:       t,
-				Path:        path,
-				Kind:        k.kind,
-				KeyName:     k.name,
-				KeyCols:     k.cols,
-				RangeCols:   rc,
-				EqPrefixLen: eq,
-			}
-		}
-	}
-
-	var bm *BMNode
-	if where != nil && len(t.Indexes) > 0 {
-		bm = extractBMTree(t, where, false)
-	}
-	_, _, _, hasOrderBM := whereShadowIndexOrder(t, order, paginated)
-	// Each term that extracts as under NOT holds exactly on the rows of its
-	// bitmap.
-	exact := !slices.ContainsFunc(terms, func(term *Expr) bool { return extractBMTree(t, term, true) == nil })
-
-	// Priority 1b: full equality on PK or UNIQUE when no bitmap index
-	// participates, a folded one included.
-	if len(terms) > 0 && !shadowIndexInWhere(bm) && !hasOrderBM {
-		for _, k := range keys {
-			rc, eq := rangeMatch(k)
-			if eq == len(k.cols) {
-				return &ScanPlan{
-					Table:       t,
-					Path:        path,
-					Kind:        k.kind,
-					KeyName:     k.name,
-					KeyCols:     k.cols,
-					RangeCols:   rc,
-					EqPrefixLen: eq,
-				}
-			}
-		}
-	}
-
-	// Priority 2: single-column bitmap combination, BitmapPK, and BitmapUnique
-	// across AND, OR, NOT.
-	if bm != nil && (hasNonPKBMLeaf(bm) || hasOrderBM || isCompoundShadowPK(bm) || keyOnlyInBitmap(bm, false) || shadowIndexInWhere(bm) && shadowKeysCombined(bm)) {
-		sp := assembleBitmapPlan(t, path, bm, order, paginated)
-		sp.BMExact = exact
-		return sp
-	}
-
-	// Priority 3a: longest matching prefix of PK or UNIQUE (tie-break: eqCount, PK, UNIQUE byte order).
-	if len(terms) > 0 {
-		var best *ScanPlan
-		for _, k := range keys {
-			rc, eq := rangeMatch(k)
-			if len(rc) == 0 {
-				continue
-			}
-			if best == nil || len(rc) > len(best.RangeCols) || (len(rc) == len(best.RangeCols) && eq > best.EqPrefixLen) {
-				best = &ScanPlan{
-					Table:       t,
-					Path:        path,
-					Kind:        k.kind,
-					KeyName:     k.name,
-					KeyCols:     k.cols,
-					RangeCols:   rc,
-					EqPrefixLen: eq,
-				}
-			}
-		}
-		if best != nil {
-			return best
-		}
-	}
-
-	// Priority 3b: the first ORDER BY columns have scalar/REF bitmap
-	// indexes, and the scan in their order gives the rows in the order of
-	// ORDER BY.
-	if ixs, keys, pkDesc, ok := shadowIndexOrder(t, order, paginated); ok {
-		sp := &ScanPlan{
-			Table:       t,
-			Path:        path,
-			Kind:        PlanBitmap,
-			BMExact:     len(terms) == 0,
-			BMOrderCols: ixs,
-			BMOrderKeys: keys,
-			OrderPKDesc: pkDesc,
-			KeyOrdered:  true,
-		}
-		for _, ix := range ixs {
-			if !slices.ContainsFunc(sp.BMReads, func(r BMReadInfo) bool { return r.Index.Name == ix.Name }) {
-				sp.BMReads = append(sp.BMReads, BMReadInfo{Index: ix})
-			}
-		}
-		slices.SortFunc(sp.BMReads, func(a, b BMReadInfo) int { return cmp.Compare(a.Index.Name, b.Index.Name) })
-		return sp
-	}
-
-	// Priority 3c: full PRIMARY KEY scan.
-	return &ScanPlan{
-		Table:   t,
-		Path:    path,
-		Kind:    PlanPK,
-		KeyCols: t.PK,
-	}
-}
-
-func extractBMTree(t *TableDef, e *Expr, exact bool) *BMNode {
-	if e == nil {
-		return nil
-	}
-	//exhaustive:ignore
-	switch e.Kind {
-	case ExprAnd:
-		var chs, optional []*BMNode
-		for _, c := range e.Children {
-			b := extractBMTree(t, c, exact)
-			switch {
-			case b == nil && exact:
-				return nil
-			case b == nil:
-			case c.Kind == ExprOptional:
-				optional = append(optional, b)
-			default:
-				chs = append(chs, b)
-			}
-		}
-		if !exact && len(t.Indexes) > 0 && len(t.PK) > 0 {
-			chs = foldShadowCompositePK(t, chs, e.Children)
-			chs = foldShadowCompositeUniques(t, chs, e.Children)
-		}
-		if !exact {
-			chs = mergeSiblingBMRanges(chs)
-		}
-		chs = append(chs, optional...)
-		if len(chs) == 0 {
-			return nil
-		}
-		if len(chs) == 1 {
-			return chs[0]
-		}
-		return &BMNode{Kind: ExprAnd, Children: chs}
-
-	case ExprOptional:
-		b := extractBMTree(t, e.Children[0], exact)
-		if b != nil {
-			b.Optional, b.OptOmitted = e.Item+1, e.Omitted
-		}
-		return b
-
-	case ExprOr:
-		chs := make([]*BMNode, 0, len(e.Children))
-		for _, c := range e.Children {
-			b := extractBMTree(t, c, exact)
-			if b == nil {
-				return nil
-			}
-			chs = append(chs, b)
-		}
-		if len(chs) == 1 {
-			return chs[0]
-		}
-		return &BMNode{Kind: ExprOr, Children: chs}
-
-	case ExprNot:
-		b := extractBMTree(t, e.Children[0], true)
-		if b == nil {
-			return nil
-		}
-		return &BMNode{Kind: ExprNot, Children: []*BMNode{b}}
-
-	case ExprNotDistinct:
-		eq := extractBMLeaf(t, &Expr{Kind: ExprEq, Col: e.Col, Op: e.Op, SQL: e.SQL}, exact)
-		null := extractBMLeaf(t, &Expr{Kind: ExprIsNull, Col: e.Col, SQL: e.SQL}, exact)
-		if eq == nil || null == nil {
-			return nil
-		}
-		nd := &BMNode{Kind: ExprNotDistinct, Col: e.Col, Leaf: e, Exact: exact, Children: []*BMNode{eq, null}}
-		if !eq.IsPK && !null.IsPK && eq.Unique == nil && null.Unique == nil && eq.Index.Name == null.Index.Name {
-			nd.Index, nd.Keyed = eq.Index, true
-		}
-		return nd
-
-	default:
-		return extractBMLeaf(t, e, exact)
-	}
-}
-
-func hasNonPKBMLeaf(n *BMNode) bool {
-	if n == nil {
-		return false
-	}
-	//exhaustive:ignore
-	switch n.Kind {
-	case ExprAnd, ExprOr, ExprNot, ExprNotDistinct:
-		return slices.ContainsFunc(n.Children, hasNonPKBMLeaf)
-	default:
-		return !n.IsPK && n.Unique == nil
-	}
-}
-
-// shadowIndexInWhere mirrors plan.indexInWhere.
-func shadowIndexInWhere(n *BMNode) bool {
-	if n == nil {
-		return false
-	}
-	if n.IsPK || n.Unique != nil {
-		return n.FoldsIndex
-	}
-	return hasNonPKBMLeaf(n) || slices.ContainsFunc(n.Children, shadowIndexInWhere)
-}
-
-// shadowKeysCombined mirrors plan.keysCombined: the top-level AND n
-// intersects the required leaves of two or more of the primary key and the
-// UNIQUE constraints.
-func shadowKeysCombined(n *BMNode) bool {
-	if n == nil || n.Kind != ExprAnd {
-		return false
-	}
-	keys := map[string]bool{}
-	for _, ch := range n.Children {
-		leaf := ch
-		if ch.Kind == ExprNotDistinct {
-			leaf = ch.Children[0]
-		}
-		switch {
-		case ch.Optional > 0:
-		case leaf.IsPK:
-			keys[""] = true
-		case leaf.Unique != nil:
-			keys["u:"+leaf.Unique.Name] = true
-		}
-	}
-	return len(keys) > 1
-}
-
-// shadowIndexOrder mirrors plan.indexOrder: the scalar indexes of the
-// fewest first columns of order after which the rest of order is the rest
-// of the primary key, all of it for a paginated scan, and a prefix of it, or
-// none, for another.
-func shadowIndexOrder(t *TableDef, order []SortKey, paginated bool) (ixs []IndexDef, keys []SortKey, pkDesc, ok bool) {
-	var prefix []int
-	for m, k := range order {
-		if k.Col < 0 || slices.Contains(prefix, k.Col) {
-			return nil, nil, false, false
-		}
-		ix, found := t.BitmapIndexOn(k.Col)
-		if !found || ix.IsArray {
-			return nil, nil, false, false
-		}
-		prefix = append(prefix, k.Col)
-		ixs, keys = append(ixs, ix), append(keys, k)
-		rest := order[m+1:]
-		if !paginated && len(rest) == 0 {
-			return ixs, keys, false, true
-		}
-		if pkDesc, ok := matchesRemPK(t, rest, prefix, paginated); ok {
-			return ixs, keys, pkDesc, true
-		}
-	}
-	return nil, nil, false, false
-}
-
-// whereShadowIndexOrder mirrors plan.whereIndexOrder: the scalar indexes of
-// the first columns of order order a Priority 2 scan as shadowIndexOrder
-// says, apart from a non-paginated ORDER BY of the first columns of the
-// primary key, which the primary key gives.
-func whereShadowIndexOrder(t *TableDef, order []SortKey, paginated bool) (ixs []IndexDef, keys []SortKey, pkDesc, ok bool) {
-	if len(order) == 0 {
-		return nil, nil, false, false
-	}
-	if _, byPK := matchesShadowPKPrefix(t, order, false); !paginated && byPK {
-		return nil, nil, false, false
-	}
-	return shadowIndexOrder(t, order, paginated)
-}
-
-func isCompoundShadowPK(n *BMNode) bool {
-	if n == nil {
-		return false
-	}
-	//exhaustive:ignore
-	switch n.Kind {
-	case ExprOr, ExprNot:
-		return true
-	case ExprAnd:
-		return slices.ContainsFunc(n.Children, isCompoundShadowPK)
-	default:
-		return false
-	}
-}
-
-func foldShadowCompositePK(t *TableDef, chs []*BMNode, directTerms []*Expr) []*BMNode {
-	required := slices.DeleteFunc(slices.Clone(directTerms), func(x *Expr) bool { return x.Kind == ExprOptional })
-	var pkCols []int
-	var pkTerms []*Expr
-	for _, col := range t.PK {
-		hasEq, hasBound := false, false
-		var colTerms []*Expr
-		for _, term := range required {
-			if term.Col != col {
-				continue
-			}
-			switch {
-			case equalityKind(term.Kind):
-				hasEq = true
-				colTerms = append(colTerms, term)
-			case term.Kind == ExprRange || term.Kind == ExprBetween:
-				hasBound = true
-				colTerms = append(colTerms, term)
-			}
-		}
-		if hasEq {
-			pkCols = append(pkCols, col)
-			pkTerms = append(pkTerms, colTerms...)
-		} else if hasBound {
-			pkCols = append(pkCols, col)
-			pkTerms = append(pkTerms, colTerms...)
-			break
-		} else {
-			break
-		}
-	}
-	if len(pkCols) == 0 {
-		return chs
-	}
-	if len(pkCols) == 1 {
-		pkCount := 0
-		for _, ch := range chs {
-			if onLeadingPK(ch) {
-				pkCount++
-			}
-		}
-		if pkCount <= 1 {
-			return chs
-		}
-	}
-	folded := &BMNode{
-		Kind:         ExprRange,
-		Col:          t.PK[0],
-		IsPK:         true,
-		KeyRangeCols: pkCols,
-		KeyTerms:     pkTerms,
-	}
-	out := make([]*BMNode, 0, len(chs)+1)
-	for _, ch := range chs {
-		col, ok := leafCol(ch)
-		if onLeadingPK(ch) || ok && len(pkCols) > 1 && slices.Contains(pkCols, col) {
-			folded.FoldsIndex = folded.FoldsIndex || shadowIndexInWhere(ch)
-			continue
-		}
-		out = append(out, ch)
-	}
-	return append(out, folded)
-}
-
-// keyRangeTerms returns the narrowed leading columns of the key cols that
-// the required terms of directTerms give, and those terms: each column with
-// a condition of equality, and then one column with bounds alone.
-func keyRangeTerms(cols []int, directTerms []*Expr) (rangeCols []int, rangeTerms []*Expr) {
-	required := slices.DeleteFunc(slices.Clone(directTerms), func(x *Expr) bool { return x.Kind == ExprOptional })
-	for _, col := range cols {
-		hasEq, hasBound := false, false
-		var colTerms []*Expr
-		for _, term := range required {
-			if term.Col != col {
-				continue
-			}
-			switch {
-			case equalityKind(term.Kind):
-				hasEq = true
-				colTerms = append(colTerms, term)
-			case term.Kind == ExprRange || term.Kind == ExprBetween:
-				hasBound = true
-				colTerms = append(colTerms, term)
-			}
-		}
-		if !hasEq && !hasBound {
-			break
-		}
-		rangeCols = append(rangeCols, col)
-		rangeTerms = append(rangeTerms, colTerms...)
-		if !hasEq {
-			break
-		}
-	}
-	return rangeCols, rangeTerms
-}
-
-// foldShadowCompositeUniques mirrors plan.foldCompositeUniques: the leaves
-// of conditions on two or more leading columns of a UNIQUE constraint, or
-// two or more leaves on its first column alone, fold into one BitmapUnique;
-// the longest prefix wins, then the name, a constraint whose narrowed
-// columns a BitmapPK narrows takes no leaf, and a BitmapPK whose narrowed
-// columns the constraint narrows folds into it.
-func foldShadowCompositeUniques(t *TableDef, chs []*BMNode, directTerms []*Expr) []*BMNode {
-	byPK := map[int]bool{}
-	for _, ch := range chs {
-		if ch.IsPK {
-			for _, col := range ch.KeyRangeCols {
-				byPK[col] = true
-			}
-		}
-	}
-	type fold struct {
-		u     UniqueDef
-		cols  []int
-		terms []*Expr
-	}
-	var folds []fold
-	for _, u := range t.SortedUniques() {
-		cols, terms := keyRangeTerms(u.Columns, directTerms)
-		if len(cols) == 0 || len(cols) == 1 && shadowUniqueLeavesOn(chs, cols[0]) < 2 || !slices.ContainsFunc(cols, func(c int) bool { return !byPK[c] }) {
-			continue
-		}
-		folds = append(folds, fold{u: u, cols: cols, terms: terms})
-	}
-	slices.SortStableFunc(folds, func(a, b fold) int { return cmp.Compare(len(b.cols), len(a.cols)) })
-	taken := map[int]bool{}
-	for _, f := range folds {
-		if slices.ContainsFunc(f.cols, func(c int) bool { return taken[c] }) {
-			continue
-		}
-		for _, c := range f.cols {
-			taken[c] = true
-		}
-		u := f.u
-		folded := &BMNode{Kind: ExprRange, Col: f.cols[0], Unique: &u, KeyRangeCols: f.cols, KeyTerms: f.terms}
-		chs = slices.DeleteFunc(chs, func(ch *BMNode) bool {
-			var pkCols []int
-			switch {
-			case ch.IsPK:
-				pkCols = ch.KeyRangeCols
-			case onLeadingPK(ch):
-				pkCols = t.PK[:1]
-			}
-			col, ok := leafCol(ch)
-			in := ok && slices.Contains(f.cols, col) ||
-				len(pkCols) > 0 && !slices.ContainsFunc(pkCols, func(c int) bool { return !slices.Contains(f.cols, c) })
-			folded.FoldsIndex = folded.FoldsIndex || in && shadowIndexInWhere(ch)
-			return in
-		})
-		chs = append(chs, folded)
-	}
-	return chs
-}
-
-// shadowUniqueLeavesOn mirrors plan.uniqueLeavesOn: the number of the leaves
-// of chs that narrow the column col alone by a UNIQUE constraint.
-func shadowUniqueLeavesOn(chs []*BMNode, col int) int {
-	n := 0
-	for _, ch := range chs {
-		leaf := ch
-		if ch.Kind == ExprNotDistinct {
-			leaf = ch.Children[0]
-		}
-		if c, ok := leafCol(ch); ok && c == col && leaf.Unique != nil {
-			n++
-		}
-	}
-	return n
-}
-
-func mergeSiblingBMRanges(chs []*BMNode) []*BMNode {
-	var out []*BMNode
-	byCol := map[int]*BMNode{}
-	for _, ch := range chs {
-		if ch.IsPK || ch.Unique != nil || (ch.Kind != ExprRange && ch.Kind != ExprBetween) {
-			out = append(out, ch)
-			continue
-		}
-		if prev, ok := byCol[ch.Col]; ok {
-			prev.MergedBounds = append(prev.MergedBounds, ch.Leaf.Bounds...)
-			continue
-		}
-		m := &BMNode{
-			Kind:         ExprRange,
-			Col:          ch.Col,
-			Index:        ch.Index,
-			Leaf:         ch.Leaf,
-			MergedBounds: slices.Clone(ch.Leaf.Bounds),
-		}
-		byCol[ch.Col] = m
-		out = append(out, m)
-	}
-	return out
-}
-
-func assembleBitmapPlan(t *TableDef, path string, bm *BMNode, order []SortKey, paginated bool) *ScanPlan {
-	sp := &ScanPlan{
-		Table:   t,
-		Path:    path,
-		Kind:    PlanBitmap,
-		BMWhere: bm,
-	}
-	if len(order) > 0 && order[0].Col >= 0 {
-		// Any order that neither an index nor the primary key gives leaves
-		// BMOrderCols empty, and a Sort or a heap page orders the rows.
-		if ixs, keys, pkDesc, indexed := whereShadowIndexOrder(t, order, paginated); indexed {
-			sp.BMOrderCols = ixs
-			sp.BMOrderKeys = keys
-			sp.OrderPKDesc = pkDesc
-			sp.KeyOrdered = true
-		} else if pkDesc, ok := matchesShadowPKPrefix(t, order, paginated); ok {
-			sp.OrderByKey = true
-			sp.OrderPKDesc = pkDesc
-			sp.KeyOrdered = true
-		}
-	}
-
-	// A read stays optional while only OPTIONAL terms use it. Its range
-	// columns are those of its required uses once it has one: a run that
-	// omits the OPTIONAL terms reads it with those alone.
-	type readState struct {
-		optional  bool
-		rangeCols int
-	}
-	optional := false
-	use := func(r *readState, created bool, rangeCols int) {
-		switch {
-		case created || r.optional && !optional:
-			r.optional, r.rangeCols = optional, rangeCols
-		case r.optional == optional:
-			r.rangeCols = max(r.rangeCols, rangeCols)
-		}
-	}
-	var pk *readState
-	usePK := func(rangeCols int) {
-		created := pk == nil
-		if created {
-			pk = &readState{}
-		}
-		use(pk, created, rangeCols)
-	}
-	byUnique := map[string]*readState{}
-	uniqueOf := map[string]UniqueDef{}
-	useUnique := func(u UniqueDef, rangeCols int) {
-		r, ok := byUnique[u.Name]
-		if !ok {
-			r = &readState{}
-			byUnique[u.Name] = r
-			uniqueOf[u.Name] = u
-		}
-		use(r, !ok, rangeCols)
-	}
-	byName := map[string]*readState{}
-	indexOf := map[string]IndexDef{}
-	useIdx := func(ix IndexDef, rangeCols int) {
-		r, ok := byName[ix.Name]
-		if !ok {
-			r = &readState{}
-			byName[ix.Name] = r
-			indexOf[ix.Name] = ix
-		}
-		use(r, !ok, rangeCols)
-	}
-	if sp.OrderByKey {
-		usePK(0)
-	}
-	var walk func(n *BMNode)
-	walk = func(n *BMNode) {
-		if n.Optional > 0 && !optional {
-			optional = true
-			defer func() { optional = false }()
-		}
-		//exhaustive:ignore
-		switch n.Kind {
-		case ExprAnd, ExprOr, ExprNot, ExprNotDistinct:
-			for _, ch := range n.Children {
-				walk(ch)
-			}
-		default:
-			if n.IsPK {
-				usePK(len(n.KeyRangeCols))
-				return
-			}
-			if n.Unique != nil {
-				useUnique(*n.Unique, len(n.KeyRangeCols))
-				return
-			}
-			useIdx(n.Index, 1)
-		}
-	}
-	walk(bm)
-	if omittable(bm) && len(sp.BMOrderCols) == 0 {
-		// A run that omits every term of WHERE reads every row of the table
-		// by its primary key, unless the order of an index gives the rows.
-		usePK(0)
-	}
-	for _, ix := range sp.BMOrderCols {
-		useIdx(ix, 0)
-	}
-	if pk != nil {
-		sp.HasBMPK, sp.BMPKRangeCols, sp.BMPKOptional = true, slices.Clone(t.PK[:pk.rangeCols]), pk.optional
-	}
-	for name, r := range byUnique {
-		u := uniqueOf[name]
-		sp.BMUniqueReads = append(sp.BMUniqueReads, BMUniqueRead{Unique: u, RangeCols: slices.Clone(u.Columns[:r.rangeCols]), Optional: r.optional})
-	}
-	slices.SortFunc(sp.BMUniqueReads, func(a, b BMUniqueRead) int { return cmp.Compare(a.Unique.Name, b.Unique.Name) })
-	reads := make([]BMReadInfo, 0, len(byName))
-	for name, r := range byName {
-		reads = append(reads, BMReadInfo{Index: indexOf[name], Narrows: r.rangeCols > 0, Optional: r.optional})
-	}
-	slices.SortFunc(reads, func(a, b BMReadInfo) int { return cmp.Compare(a.Index.Name, b.Index.Name) })
-	sp.BMReads = reads
-	return sp
-}
-
-func matchesShadowPKPrefix(t *TableDef, order []SortKey, exactLen bool) (pkDesc bool, ok bool) {
-	if len(t.PK) == 0 || len(order) == 0 {
-		return false, false
-	}
-	if exactLen {
-		if len(order) != len(t.PK) {
-			return false, false
-		}
-	} else if len(order) > len(t.PK) {
-		return false, false
-	}
-	for i, k := range order {
-		if k.Col != t.PK[i] {
-			return false, false
-		}
-		if i == 0 {
-			pkDesc = k.Desc
-		} else if k.Desc != pkDesc {
-			return false, false
-		}
-	}
-	return pkDesc, true
-}
-
-func matchesRemPK(t *TableDef, rest []SortKey, prefix []int, exactLen bool) (pkDesc bool, ok bool) {
-	var rem []int
-	for _, c := range t.PK {
-		if !slices.Contains(prefix, c) {
-			rem = append(rem, c)
-		}
-	}
-	if exactLen {
-		if len(rest) != len(rem) {
-			return false, false
-		}
-	} else {
-		if len(rest) == 0 || len(rest) > len(rem) {
-			return false, false
-		}
-	}
-	for i, k := range rest {
-		if k.Col != rem[i] {
-			return false, false
-		}
-		if i == 0 {
-			pkDesc = k.Desc
-		} else if k.Desc != pkDesc {
-			return false, false
-		}
-		if t.Columns[k.Col].Nullable && k.NullsFirst != pkDesc {
-			return false, false
-		}
-	}
-	return pkDesc, true
-}
-
-func classifyPageKeyOrder(sp *ScanPlan, order []SortKey, where *Expr) KeyOrderKind {
-	if sp.Kind == PlanBitmap {
-		if !sp.KeyOrdered {
-			return KeyOrderNone
-		}
-		if sp.OrderByKey && len(order) > 0 && order[0].Desc {
-			return KeyOrderReverse
-		}
-		return KeyOrderForward
-	}
-	// PK or UNIQUE native key order.
-	t := sp.Table
-	oneCol := oneValueCols(sp, where)
-	cols := slices.Clone(sp.KeyCols)
-	if sp.Kind == PlanUnique {
-		for _, pkc := range t.PK {
-			if !slices.Contains(cols, pkc) {
-				cols = append(cols, pkc)
-			}
-		}
-	}
-	matches := func(rev bool) bool {
-		next := 0
-		for _, k := range order {
-			if oneCol[k.Col] {
-				continue
-			}
-			for next < len(cols) && oneCol[cols[next]] {
-				next++
-			}
-			if next >= len(cols) {
-				return false
-			}
-			if k.Col != cols[next] || k.Desc != rev {
-				return false
-			}
-			if t.Columns[k.Col].Nullable && k.NullsFirst != rev {
-				return false
-			}
-			next++
-		}
-		return true
-	}
-	if matches(false) {
-		return KeyOrderForward
-	}
-	if matches(true) {
-		return KeyOrderReverse
-	}
-	return KeyOrderNone
-}
-
-// predictCover predicts exact covering-scan behavior for stmt's main scan
-// with the ORDER BY orderBy.
-func predictCover(stmt *StmtSpec, orderBy []SortKey, sp *ScanPlan) CoverInfo {
-	if stmt.PageMode != PageNone {
-		// Paginated SELECT holds rows by table_row size -> s.Columns == nil.
-		return CoverInfo{Eligible: false}
-	}
-	// Check whether a Sort sits above Scan without an intervening Group barrier.
-	hasGroup := stmt.Proj == ProjGroupByBarrier
-	needsSort := false
-	if len(orderBy) > 0 && !hasGroup {
-		needsSort = !isScanInOrder(sp, orderBy, stmt.Where)
-	}
-	if needsSort {
-		return CoverInfo{Eligible: false}
-	}
-
-	// Collect all columns of stmt.Table read by SELECT list, WHERE, GROUP BY, ORDER BY, and Paths.
-	cols := map[int]bool{}
-	stmt.Where.usedCols(cols)
-	//exhaustive:ignore
-	switch stmt.Proj {
-	case ProjAll:
-		for i := range sp.Table.Columns {
-			cols[i] = true
-		}
-	case ProjCount:
-		// count(*) reads zero extra columns beyond WHERE.
-	case ProjGroupByBarrier:
-		cols[stmt.GroupCol] = true
-	case ProjRefMultiHop, ProjRefTerminalPK:
-		for _, c := range stmt.ProjCols {
-			cols[c] = true
-		}
-		for _, ch := range stmt.Paths {
-			cols[ch.StartCol] = true
-		}
-	default:
-		for _, c := range stmt.ProjCols {
-			cols[c] = true
-		}
-	}
-	if !hasGroup {
-		for _, k := range orderBy {
-			if k.Col >= 0 {
-				cols[k.Col] = true
-			}
-		}
-	}
-	return predictCoverForCols(sp.Table, sp, cols, true, false)
-}
-
-func isScanInOrder(sp *ScanPlan, order []SortKey, where *Expr) bool {
-	if sp.Kind == PlanBitmap {
-		return sp.KeyOrdered
-	}
-	// PK or UNIQUE forward key order (accounting for single-equality fixed columns).
-	oneCol := oneValueCols(sp, where)
-	cols := slices.Clone(sp.KeyCols)
-	if sp.Kind == PlanUnique {
-		for _, pkc := range sp.Table.PK {
-			if !slices.Contains(cols, pkc) {
-				cols = append(cols, pkc)
-			}
-		}
-	}
-	next := 0
-	for _, k := range order {
-		if k.Col < 0 {
-			return false
-		}
-		if oneCol[k.Col] {
-			continue
-		}
-		for next < len(cols) && oneCol[cols[next]] {
-			next++
-		}
-		if next >= len(cols) {
-			return false
-		}
-		if k.Col != cols[next] || k.Desc {
-			return false
-		}
-		if sp.Table.Columns[k.Col].Nullable && k.NullsFirst {
-			return false
-		}
-		next++
-	}
-	return true
-}
-
-func predictCoverForCols(t *TableDef, sp *ScanPlan, cols map[int]bool, eligible bool, _ bool) CoverInfo {
-	if !eligible {
-		return CoverInfo{Eligible: false}
-	}
-	switch sp.Kind {
-	case PlanPK:
-		// Primary key scan already reads table_row directly.
-		return CoverInfo{Eligible: true, Covered: false}
-
-	case PlanUnique:
-		// entryKeys.cover: every needed column must be in UNIQUE columns, PK, or TenantCol.
-		for col := range cols {
-			if slices.Contains(sp.KeyCols, col) || t.IsPKCol(col) || col == t.TenantCol {
-				continue
-			}
-			return CoverInfo{Eligible: true, Covered: false}
-		}
-		return CoverInfo{Eligible: true, Covered: true, UniqueCovered: true}
-
-	case PlanBitmap:
-		if sp.OrderByKey {
-			// OrderByKey scans table_row directly via ScanPage.
-			return CoverInfo{Eligible: true, Covered: false}
-		}
-		// Mirror access/cover.go:newBitmapCover over the predicate that the
-		// run evaluates.
-		fixed := fixedBMCols(t, usedBM(sp.BMWhere))
-		givenSet := map[int]bool{}
-		for _, ix := range sp.BMOrderCols {
-			givenSet[ix.Col] = true
-		}
-
-		ci := CoverInfo{
-			Eligible:  true,
-			Covered:   true,
-			FixedCols: fixed,
-		}
-		// Iterate in deterministic column order.
-		colList := make([]int, 0, len(cols))
-		for c := range cols {
-			colList = append(colList, c)
-		}
-		slices.Sort(colList)
-		for _, col := range colList {
-			if fixed[col] {
-				continue
-			}
-			if givenSet[col] {
-				continue
-			}
-			if t.IsPKCol(col) && col != t.TenantCol {
-				ci.NeedsPK = true
-				continue
-			}
-			if col == t.TenantCol {
-				ci.NeedsTenant = true
-				continue
-			}
-			ix, ok := t.BitmapIndexOn(col)
-			if !ok || ix.IsArray {
-				return CoverInfo{Eligible: true, Covered: false}
-			}
-			ci.ReverseCols = append(ci.ReverseCols, ix)
-		}
-		return ci
-	}
-	return CoverInfo{}
-}
-
-func findInQueryExpr(e *Expr) *Expr {
-	if e == nil {
-		return nil
-	}
-	if e.Kind == ExprInQuery {
-		return e
-	}
-	for _, ch := range e.Children {
-		if found := findInQueryExpr(ch); found != nil {
-			return found
-		}
-	}
-	return nil
-}
-
 // FormatOrderBySQL renders sort keys into SQL.
 func FormatOrderBySQL(t *TableDef, alias string, keys []SortKey) string {
 	if len(keys) == 0 {
@@ -1868,7 +690,6 @@ func RenderSelectSQL(cluster *Cluster, s *StmtSpec) string {
 		return col
 	}
 	var selectList string
-	//exhaustive:ignore
 	switch s.Proj {
 	case ProjAll:
 		selectList = "*"
@@ -1889,7 +710,7 @@ func RenderSelectSQL(cluster *Cluster, s *StmtSpec) string {
 			items = append(items, qual(strings.Join(hops, ".")+"."+ch.FinalCol))
 		}
 		selectList = strings.Join(items, ", ")
-	default:
+	case ProjFixedAndTenant, ProjPKOnly, ProjCoveredReverseOrUnique:
 		items := make([]string, len(s.ProjCols))
 		for i, c := range s.ProjCols {
 			items[i] = qual(t.Columns[c].Name)
@@ -1962,495 +783,6 @@ const (
 	KeyOrderedFalse
 	KeyOrderedTrue
 )
-
-// sameRead reports whether a and b name one read: the same key of the same
-// object, with the same columns of the range and the same optional, apart
-// from the branch and the order of a page.
-func (a ExplainRow) sameRead(b ExplainRow) bool {
-	return a.ObjectType == b.ObjectType &&
-		a.SchemaName == b.SchemaName &&
-		a.ObjectName == b.ObjectName &&
-		a.KeyType == b.KeyType &&
-		a.KeyName == b.KeyName &&
-		slices.Equal(a.RangeColumns, b.RangeColumns) &&
-		a.Path == b.Path &&
-		a.Optional == b.Optional
-}
-
-// planSelectScan plans the scan of the table of the SELECT stmt with the
-// ORDER BY order, as a branch of ORDER BY SWITCH or as the statement.
-func planSelectScan(t *TableDef, stmt *StmtSpec, orderBy []SortKey) *ScanPlan {
-	paginated := stmt.PageMode != PageNone
-	order := orderBy
-	if paginated {
-		order = completePaginatedOrder(t, orderBy)
-	}
-	sp := planTableScan(t, stmt.TablePath(), stmt.Where, order, paginated, stmt.CrossTenant)
-	sp.CompletedOrder = order
-	if paginated {
-		sp.KeyOrder = classifyPageKeyOrder(sp, order, stmt.Where)
-	}
-	sp.Cover = predictCover(stmt, orderBy, sp)
-	return sp
-}
-
-// scanReads returns the EXPLAIN rows of the scan sc, and the position among
-// them of its top-level read: the read whose order gives the rows of sc in
-// the order of ORDER BY, or else the read of the primary key, or else the
-// first read. When paginated is true, the top-level read tells whether the
-// read gives the rows of a page in the order of its key. sorts holds, for
-// each row, its place plus one among the indexes by whose values sc orders
-// its rows, or 0.
-func scanReads(sc *ScanPlan, paginated bool) (rows []ExplainRow, top int, sorts []int) {
-	row := func(keyType, keyName string, rangeCols []int, optional bool) ExplainRow {
-		rcols := make([]string, len(rangeCols))
-		for i, col := range rangeCols {
-			rcols[i] = sc.Table.Columns[col].Name
-		}
-		return ExplainRow{
-			ObjectType:   "TABLE",
-			SchemaName:   "public",
-			ObjectName:   sc.Table.Name,
-			KeyType:      keyType,
-			KeyName:      keyName,
-			RangeColumns: rcols,
-			Path:         sc.Path,
-			Optional:     optional,
-		}
-	}
-	switch sc.Kind {
-	case PlanPK:
-		rows = append(rows, row("PRIMARY_KEY", "", sc.RangeCols, false))
-	case PlanUnique:
-		rows = append(rows, row("UNIQUE", sc.KeyName, sc.RangeCols, false))
-	case PlanBitmap:
-		if sc.HasBMPK {
-			rows = append(rows, row("PRIMARY_KEY", "", sc.BMPKRangeCols, sc.BMPKOptional))
-		}
-		for _, u := range sc.BMUniqueReads {
-			rows = append(rows, row("UNIQUE", u.Unique.Name, u.RangeCols, u.Optional))
-		}
-		sorts = make([]int, len(rows), len(rows)+len(sc.BMReads))
-		for _, r := range sc.BMReads {
-			var rc []int
-			if r.Narrows {
-				rc = []int{r.Index.Col}
-			}
-			pos := 0
-			if !sc.OrderByKey {
-				pos = slices.IndexFunc(sc.BMOrderCols, func(ix IndexDef) bool { return ix.Name == r.Index.Name }) + 1
-			}
-			if pos == 1 {
-				top = len(rows)
-			}
-			sorts = append(sorts, pos)
-			rows = append(rows, row(r.Index.KeyType, r.Index.Name, rc, r.Optional))
-		}
-	}
-	if len(sorts) < len(rows) {
-		sorts = append(sorts, make([]int, len(rows)-len(sorts))...)
-	}
-	if paginated {
-		rows[top].KeyOrdered = KeyOrderedTrue
-		if sc.KeyOrder == KeyOrderNone {
-			rows[top].KeyOrdered = KeyOrderedFalse
-		}
-	}
-	return rows, top, sorts
-}
-
-// switchExplain returns the EXPLAIN rows of the SELECT ps with ORDER BY
-// SWITCH, which reads one table. Each branch plans the scan for its own
-// order. The top-level reads of each branch come once for each branch, with
-// its label, in the order of the branches. The other reads of a branch, all
-// of the one table, come before the top-level reads, each read once: the
-// n-th occurrence of a read in one branch is the n-th occurrence of it in
-// each other branch. A branch that sorts its rows and reads them by an
-// index that WHERE narrows reads that index as a filter of WHERE too,
-// without a label.
-func switchExplain(cluster *Cluster, ps *PlannedStmt) []ExplainRow {
-	stmt := ps.Spec
-	t := cluster.Tables[stmt.Table]
-	paginated := stmt.PageMode != PageNone
-	type count struct {
-		row ExplainRow
-		n   int
-	}
-	find := func(list []*count, r ExplainRow) *count {
-		for _, c := range list {
-			if c.row.sameRead(r) {
-				return c
-			}
-		}
-		return nil
-	}
-	var before, tops []ExplainRow
-	var merged []*count
-	for _, br := range stmt.Switch.Branches {
-		sp := planSelectScan(t, stmt, br.Keys)
-		reads, top, sortPos := scanReads(sp, paginated)
-		sorts := sp.KeyOrder == KeyOrderNone
-		if !paginated {
-			sorts = !isScanInOrder(sp, br.Keys, stmt.Where)
-		}
-		var own []*count
-		add := func(list []ExplainRow, r ExplainRow) []ExplainRow {
-			o := find(own, r)
-			if o == nil {
-				o = &count{row: r}
-				own = append(own, o)
-			}
-			o.n++
-			m := find(merged, r)
-			if m == nil {
-				m = &count{row: r}
-				merged = append(merged, m)
-			}
-			if o.n <= m.n {
-				return list
-			}
-			m.n++
-			return append(list, r)
-		}
-		type placed struct {
-			row ExplainRow
-			pos int
-		}
-		var branch []placed
-		for i, r := range reads {
-			switch {
-			case i == top || sortPos[i] > 0:
-				if r.KeyType == "INDEX" && len(r.RangeColumns) > 0 && (sorts || sortPos[i] > 0) {
-					filter := r
-					filter.KeyOrdered = KeyOrderedNull
-					before = add(before, filter)
-				}
-				r.SortBranch, r.KeyOrdered = br.Label, reads[top].KeyOrdered
-				branch = append(branch, placed{row: r, pos: sortPos[i]})
-			default:
-				before = add(before, r)
-			}
-		}
-		slices.SortStableFunc(branch, func(a, b placed) int { return cmp.Compare(a.pos, b.pos) })
-		for _, p := range branch {
-			tops = append(tops, p.row)
-		}
-	}
-	return slices.Concat(before, tops)
-}
-
-// keyRangeMatch returns the leading columns of the key cols that the
-// required terms narrow, and the number of them with a condition of
-// equality: the columns with a condition of equality, and then one column
-// with bounds alone.
-func keyRangeMatch(cols []int, required []*Expr) (rangeCols []int, eqCount int) {
-	for _, col := range cols {
-		hasEq, hasBound := false, false
-		for _, term := range required {
-			if term.Col != col {
-				continue
-			}
-			switch {
-			case equalityKind(term.Kind):
-				hasEq = true
-			case term.Kind == ExprRange || term.Kind == ExprBetween:
-				hasBound = true
-			}
-		}
-		if hasEq {
-			rangeCols = append(rangeCols, col)
-			eqCount++
-		} else if hasBound {
-			rangeCols = append(rangeCols, col)
-			break
-		} else {
-			break
-		}
-	}
-	return rangeCols, eqCount
-}
-
-// extractBMLeaf returns the leaf of the narrowing condition e on one column
-// of t: a leaf of the index of the column, or a BitmapPK leaf for the first
-// column of the primary key, or nil.
-func extractBMLeaf(t *TableDef, e *Expr, exact bool) *BMNode {
-	if !e.IsNarrowingLeaf() {
-		return nil
-	}
-	isArrayOp := e.Kind == ExprHas || e.Kind == ExprHasAny || e.Kind == ExprHasAll
-	if ix, ok := t.BitmapIndexOn(e.Col); ok {
-		if isArrayOp != ix.IsArray {
-			return nil
-		}
-		if e.Kind == ExprBetween && exact {
-			loLeaf := &Expr{Kind: ExprRange, Col: e.Col, Bounds: e.Bounds[:1]}
-			hiLeaf := &Expr{Kind: ExprRange, Col: e.Col, Bounds: e.Bounds[1:2]}
-			return &BMNode{
-				Kind: ExprAnd,
-				Children: []*BMNode{
-					{Kind: ExprRange, Col: e.Col, Index: ix, Leaf: loLeaf},
-					{Kind: ExprRange, Col: e.Col, Index: ix, Leaf: hiLeaf},
-				},
-			}
-		}
-		return &BMNode{Kind: e.Kind, Col: e.Col, Index: ix, Leaf: e}
-	}
-	if !isArrayOp && len(t.Indexes) > 0 && len(t.PK) > 0 && e.Col == t.PK[0] {
-		if e.Kind == ExprBetween && exact {
-			loLeaf := &Expr{Kind: ExprRange, Col: e.Col, Bounds: e.Bounds[:1]}
-			hiLeaf := &Expr{Kind: ExprRange, Col: e.Col, Bounds: e.Bounds[1:2]}
-			return &BMNode{
-				Kind: ExprAnd,
-				Children: []*BMNode{
-					{Kind: ExprRange, Col: e.Col, IsPK: true, KeyRangeCols: []int{e.Col}, KeyTerms: []*Expr{loLeaf}, Leaf: loLeaf},
-					{Kind: ExprRange, Col: e.Col, IsPK: true, KeyRangeCols: []int{e.Col}, KeyTerms: []*Expr{hiLeaf}, Leaf: hiLeaf},
-				},
-			}
-		}
-		return &BMNode{Kind: e.Kind, Col: e.Col, IsPK: true, KeyRangeCols: []int{e.Col}, KeyTerms: []*Expr{e}, Leaf: e}
-	}
-	// A UNIQUE constraint whose first column is e.Col narrows it
-	// (BitmapUnique): the first in byte order of the names.
-	if isArrayOp || len(t.Indexes) == 0 {
-		return nil
-	}
-	for _, u := range t.SortedUniques() {
-		if u.Columns[0] != e.Col {
-			continue
-		}
-		leaf := func(x *Expr) *BMNode {
-			return &BMNode{Kind: x.Kind, Col: e.Col, Unique: &u, KeyRangeCols: []int{e.Col}, KeyTerms: []*Expr{x}, Leaf: x}
-		}
-		if e.Kind == ExprBetween && exact {
-			return &BMNode{Kind: ExprAnd, Children: []*BMNode{
-				leaf(&Expr{Kind: ExprRange, Col: e.Col, Bounds: e.Bounds[:1]}),
-				leaf(&Expr{Kind: ExprRange, Col: e.Col, Bounds: e.Bounds[1:2]}),
-			}}
-		}
-		return leaf(e)
-	}
-	return nil
-}
-
-// keyOnlyInBitmap reports whether n has a BitmapPK or BitmapUnique leaf of
-// an OPTIONAL term, which a range of the required terms cannot hold.
-func keyOnlyInBitmap(n *BMNode, optional bool) bool {
-	if n == nil {
-		return false
-	}
-	optional = optional || n.Optional > 0
-	if n.IsPK || n.Unique != nil {
-		return optional
-	}
-	return slices.ContainsFunc(n.Children, func(ch *BMNode) bool { return keyOnlyInBitmap(ch, optional) })
-}
-
-// omittable reports whether a run can omit each term of the bitmap
-// predicate n: n is the subtree of an OPTIONAL term, or an AND of such
-// subtrees.
-func omittable(n *BMNode) bool {
-	switch {
-	case n == nil:
-		return false
-	case n.Optional > 0:
-		return true
-	case n.Kind == ExprAnd:
-		return !slices.ContainsFunc(n.Children, func(ch *BMNode) bool { return ch.Optional == 0 })
-	}
-	return false
-}
-
-// onLeadingPK reports whether n is a leaf of the leading column of the
-// primary key: a BitmapPK, or the ExprNotDistinct of two BitmapPK leaves.
-func onLeadingPK(n *BMNode) bool {
-	if n.Kind == ExprNotDistinct {
-		return n.Children[0].IsPK && n.Children[1].IsPK
-	}
-	return n.IsPK
-}
-
-// leafCol returns the column of n when n is the leaf of one condition on a
-// column with a bitmap index, or on the first column of a UNIQUE constraint,
-// that a range of the key takes too.
-func leafCol(n *BMNode) (int, bool) {
-	if n.IsPK {
-		return 0, false
-	}
-	if n.Unique != nil {
-		return n.Col, len(n.KeyRangeCols) == 1
-	}
-	//exhaustive:ignore
-	switch n.Kind {
-	case ExprEq, ExprRange, ExprBetween, ExprIn, ExprInQuery, ExprIsNull, ExprInArray:
-		return n.Col, true
-	case ExprNotDistinct:
-		if n.Children[0].Unique != nil && n.Children[1].Unique != nil {
-			return n.Col, true
-		}
-		return n.Col, n.Keyed
-	}
-	return 0, false
-}
-
-// usedBM returns the bitmap predicate n without the subtrees of the
-// OPTIONAL terms that the request omits, or nil when it omits each term. The
-// subtree of an OPTIONAL term is n itself, or a child of its top-level AND.
-func usedBM(n *BMNode) *BMNode {
-	omitted := func(ch *BMNode) bool { return ch.Optional > 0 && ch.OptOmitted }
-	switch {
-	case n == nil || omitted(n):
-		return nil
-	case n.Kind != ExprAnd || !slices.ContainsFunc(n.Children, omitted):
-		return n
-	}
-	children := slices.DeleteFunc(slices.Clone(n.Children), omitted)
-	switch len(children) {
-	case 0:
-		return nil
-	case 1:
-		return children[0]
-	}
-	out := *n
-	out.Children = children
-	return &out
-}
-
-// oneValueCols returns the columns of the range of the key scan sp that have
-// one value in its ranges: a column of '=', IS NULL, IS NOT DISTINCT FROM,
-// or an IN of one value.
-func oneValueCols(sp *ScanPlan, where *Expr) map[int]bool {
-	one := map[int]bool{}
-	for _, term := range requiredTerms(where) {
-		if !slices.Contains(sp.RangeCols, term.Col) {
-			continue
-		}
-		//exhaustive:ignore
-		switch term.Kind {
-		case ExprEq, ExprIsNull, ExprNotDistinct:
-			one[term.Col] = true
-		case ExprIn:
-			if len(term.Ops) <= 1 {
-				one[term.Col] = true
-			}
-		}
-	}
-	return one
-}
-
-// fixedBMCols returns the columns that each leaf '=' and IS NULL of the
-// outermost AND of n gives one value for each row of the scan, as the
-// evaluated leaves give them: an IS NOT DISTINCT FROM is the '=' of its
-// value or the IS NULL of NULL, and a BitmapPK gives the leading columns of
-// its range with one value, unless the range is empty.
-func fixedBMCols(t *TableDef, n *BMNode) map[int]bool {
-	fixed := map[int]bool{}
-	var walk func(n *BMNode)
-	walk = func(n *BMNode) {
-		if n == nil {
-			return
-		}
-		if n.Kind == ExprNotDistinct {
-			if n.Exact {
-				return
-			}
-			if n.Leaf.Op.fixedNull() {
-				walk(n.Children[1])
-			} else {
-				walk(n.Children[0])
-			}
-			return
-		}
-		if n.IsPK {
-			for _, col := range pkOneCols(n) {
-				fixed[col] = true
-			}
-			return
-		}
-		if n.Unique != nil {
-			// access/cover.go fixes no column of a BitmapUnique.
-			return
-		}
-		//exhaustive:ignore
-		switch n.Kind {
-		case ExprAnd:
-			for _, ch := range n.Children {
-				walk(ch)
-			}
-		case ExprIsNull:
-			fixed[n.Col] = true
-		case ExprEq:
-			if !n.Index.IsArray {
-				fixed[n.Col] = true
-			}
-		}
-	}
-	walk(n)
-	return fixed
-}
-
-// pkOneCols returns the leading columns of the range of the BitmapPK leaf n
-// that have one value: each has exactly one condition of equality, of one
-// value, and no bound. It returns none when the range is empty. A value of
-// the outer row is not NULL here: for an outer row with NULL, the range is
-// empty, and the scan reads nothing.
-func pkOneCols(n *BMNode) []int {
-	type colConds struct {
-		lists  []int
-		bounds int
-	}
-	conds := map[int]*colConds{}
-	for _, term := range n.KeyTerms {
-		c := conds[term.Col]
-		if c == nil {
-			c = &colConds{}
-			conds[term.Col] = c
-		}
-		//exhaustive:ignore
-		switch term.Kind {
-		case ExprEq, ExprNotDistinct:
-			if term.Op.fixedNull() {
-				return nil
-			}
-			c.lists = append(c.lists, 1)
-		case ExprIn:
-			nonNull := 0
-			for _, o := range term.Ops {
-				if !o.fixedNull() {
-					nonNull++
-				}
-			}
-			if nonNull == 0 {
-				return nil
-			}
-			c.lists = append(c.lists, nonNull)
-		case ExprInArray:
-			if term.ArrNull || len(term.Ops) == 0 {
-				return nil
-			}
-			c.lists = append(c.lists, len(term.Ops))
-		case ExprIsNull:
-			return nil
-		case ExprInQuery:
-			c.lists = append(c.lists, 2)
-		case ExprRange, ExprBetween:
-			for _, b := range term.Bounds {
-				if b.Op.fixedNull() {
-					return nil
-				}
-			}
-			c.bounds++
-		}
-	}
-	var out []int
-	for _, col := range n.KeyRangeCols {
-		c := conds[col]
-		if c == nil || len(c.lists) != 1 || c.lists[0] != 1 || c.bounds > 0 {
-			break
-		}
-		out = append(out, col)
-	}
-	return out
-}
 
 // formatSortKeys renders the items of an ORDER BY.
 func formatSortKeys(t *TableDef, alias string, keys []SortKey) string {

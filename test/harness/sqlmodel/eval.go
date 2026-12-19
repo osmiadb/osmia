@@ -194,6 +194,9 @@ type evaluator struct {
 	// aggregate functions run, or is nil for an expression of no grouped
 	// query.
 	group *rowGroup
+	// inSets holds pre-evaluated dynamic value sets for *syntax.In nodes
+	// bound into a Pred, or is nil.
+	inSets map[*syntax.In]InSet
 	// inserted returns the last row that the transaction added to the
 	// table t before the statement, in the layout of t, or nil, or is nil
 	// for an expression of no statement of a batch.
@@ -679,6 +682,19 @@ func (ev *evaluator) binary(e *syntax.Binary) (outcome, error) {
 		}
 		return l.then(r.then(give(history.BoolValue(SameValue(l.v, r.v) == (e.Op == syntax.OpNotDistinct)), boolType))), nil
 	}
+	if (e.Op == syntax.OpEq || e.Op == syntax.OpNe) && (l.t.Kind() == types.Array || r.t.Kind() == types.Array) {
+		return strict(boolType, history.NullValue(), []outcome{l, r}, func(vs []Value) outcome {
+			switch eqTruth(vs[0], vs[1]) {
+			case TruthUnknown:
+				return give(history.NullValue(), boolType)
+			case TruthTrue:
+				return give(history.BoolValue(e.Op == syntax.OpEq), boolType)
+			case TruthFalse:
+				return give(history.BoolValue(e.Op == syntax.OpNe), boolType)
+			}
+			panic("sqlmodel: unknown Truth value")
+		}), nil
+	}
 	var cerr error
 	o := strict(boolType, history.NullValue(), []outcome{l, r}, func(vs []Value) outcome {
 		c, err := CompareValues(vs[0], vs[1])
@@ -720,14 +736,17 @@ func holdsOrder(op syntax.BinaryOp, c int) bool {
 
 // comparable returns an error unless the comparison op takes values of the
 // types a and b: of one kind, with an order for the operators of the
-// order. The load compares Arrays, Structs, Maps, and JSON only with IS
-// [NOT] DISTINCT FROM.
+// order. Arrays are also comparable with = and !=; Structs, Maps, and JSON
+// are compared only with IS [NOT] DISTINCT FROM.
 func comparable(op syntax.BinaryOp, a, b types.Type) error {
 	if a.Kind() != 0 && b.Kind() != 0 && a.Kind() != b.Kind() {
 		return NotRunForm("a comparison of %s and %s", a, b)
 	}
 	k := max(a.Kind(), b.Kind())
 	if op != syntax.OpDistinct && op != syntax.OpNotDistinct && k != 0 && !k.Ordered() {
+		if (op == syntax.OpEq || op == syntax.OpNe) && k == types.Array {
+			return nil
+		}
 		return NotRunForm("the comparison %d of %s", op, k)
 	}
 	return nil
@@ -1000,7 +1019,8 @@ func (ev *evaluator) between(e *syntax.Between) (outcome, error) {
 		c, err := CompareValues(x.v, bound.v)
 		return err == nil && !inside(c)
 	}
-	if outside(low, func(c int) bool { return c >= 0 }) || outside(high, func(c int) bool { return c <= 0 }) {
+	if outside(low, func(c int) bool { return c >= 0 }) && !high.ok ||
+		outside(high, func(c int) bool { return c <= 0 }) && !low.ok {
 		return outcome{v: history.BoolValue(e.Not), t: boolType, ok: true, fails: x.fails | low.fails | high.fails}, nil
 	}
 	var cerr error
@@ -1021,6 +1041,9 @@ func (ev *evaluator) between(e *syntax.Between) (outcome, error) {
 // element that is equal, and a NULL value, decide the result, so the other
 // elements are not needed then.
 func (ev *evaluator) in(e *syntax.In) (outcome, error) {
+	if set, ok := ev.inSets[e]; ok {
+		return ev.evalInSet(e, set)
+	}
 	if e.Query != nil {
 		return ev.inQuery(e)
 	}
@@ -1066,6 +1089,37 @@ func (ev *evaluator) in(e *syntax.In) (outcome, error) {
 		out.v, out.ok = history.BoolValue(e.Not), true
 	}
 	return out, nil
+}
+
+// evalInSet evaluates [NOT] IN against a pre-evaluated InSet. An empty set
+// evaluates to FALSE (or TRUE for NOT IN) even when the left operand is NULL.
+func (ev *evaluator) evalInSet(e *syntax.In, set InSet) (outcome, error) {
+	if len(set.Vals) == 0 && !set.HasNull {
+		return give(history.BoolValue(e.Not), boolType), nil
+	}
+	x, err := ev.eval(e.X, types.Type{})
+	if err != nil {
+		return outcome{}, err
+	}
+	if !x.ok {
+		return outcome{t: boolType, fails: x.fails}, nil
+	}
+	if x.v.IsNull() {
+		return x.then(give(history.NullValue(), boolType)), nil
+	}
+	for _, v := range set.Vals {
+		c, err := CompareValues(x.v, v)
+		if err != nil {
+			return outcome{}, err
+		}
+		if c == 0 {
+			return x.then(give(history.BoolValue(!e.Not), boolType)), nil
+		}
+	}
+	if set.HasNull {
+		return x.then(give(history.NullValue(), boolType)), nil
+	}
+	return x.then(give(history.BoolValue(e.Not), boolType)), nil
 }
 
 // like returns the outcome of [NOT] LIKE: NULL when an operand is NULL, and
@@ -1402,6 +1456,90 @@ func sameValues(a, b []Value) bool {
 		}
 	}
 	return true
+}
+
+// eqTruth reports the 3-valued result of a = b: NULL gives TruthUnknown,
+// Arrays and Structs of different lengths and Maps with different key sets
+// give TruthFalse, and otherwise elements, fields, and values combine as
+// AND does (TruthFalse beats TruthUnknown, which beats TruthTrue).
+func eqTruth(a, b Value) Truth {
+	switch {
+	case a.IsNull() || b.IsNull():
+		return TruthUnknown
+	case KindOf(a) != KindOf(b):
+		return TruthFalse
+	}
+	typ, ok := KindOf(a).SQLType()
+	if !ok {
+		return TruthFalse
+	}
+	ordered := func() Truth {
+		c, err := CompareValues(a, b)
+		if err == nil && c == 0 {
+			return TruthTrue
+		}
+		return TruthFalse
+	}
+	return typ.Match(sqltypes.Cases[func() Truth]{
+		Bool:      ordered,
+		Int64:     ordered,
+		Uint64:    ordered,
+		Decimal:   ordered,
+		Float64:   ordered,
+		String:    ordered,
+		Bytes:     ordered,
+		Uuid:      ordered,
+		Timestamp: ordered,
+		Date:      ordered,
+		Interval:  ordered,
+		Json: func() Truth {
+			if jsonvalue.Equal(*a.JSON, *b.JSON) {
+				return TruthTrue
+			}
+			return TruthFalse
+		},
+		Array:  func() Truth { return eqAllValues(*a.Array, *b.Array) },
+		Struct: func() Truth { return eqAllValues(*a.Struct, *b.Struct) },
+		Map: func() Truth {
+			x, y := *a.Map, *b.Map
+			if len(x) != len(y) {
+				return TruthFalse
+			}
+			for i := range x {
+				if !SameValue(x[i].Key, y[i].Key) {
+					return TruthFalse
+				}
+			}
+			t := TruthTrue
+			for i := range x {
+				switch eqTruth(x[i].Value, y[i].Value) {
+				case TruthFalse:
+					return TruthFalse
+				case TruthUnknown:
+					t = TruthUnknown
+				case TruthTrue:
+				}
+			}
+			return t
+		},
+	})()
+}
+
+func eqAllValues(a, b []Value) Truth {
+	if len(a) != len(b) {
+		return TruthFalse
+	}
+	t := TruthTrue
+	for i := range a {
+		switch eqTruth(a[i], b[i]) {
+		case TruthFalse:
+			return TruthFalse
+		case TruthUnknown:
+			t = TruthUnknown
+		case TruthTrue:
+		}
+	}
+	return t
 }
 
 // likeMatch reports whether the pattern matches the whole of s: '%' matches

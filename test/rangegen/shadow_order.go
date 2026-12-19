@@ -4,7 +4,10 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
 // smallCandidateLimit mirrors access.SmallCandidateLimit: the most
@@ -19,6 +22,9 @@ const sparseOrderDenom = 16
 // access.ScanBitmapPage reads it.
 type orderScanReq struct {
 	where    *Expr
+	pred     *compiledPred
+	inSets   map[*syntax.In]sqlmodel.InSet
+	hOuter   []history.Value
 	outerRow []Value
 	dynSets  map[*Expr]*DynInSet
 	// filter is true when the caller drops the rows for which where does
@@ -308,7 +314,7 @@ func (s *orderShadow) take(g *group, at ShadowRow) bool {
 
 // emit passes the row r to the caller.
 func (s *orderShadow) emit(r ShadowRow) {
-	if s.req.filter && s.req.where != nil && s.req.where.Eval(r.Values, s.req.outerRow, s.req.dynSets) != TruthTrue {
+	if s.req.filter && s.req.pred.evalPrepared(r.Values, s.req.hOuter, s.req.inSets) != TruthTrue {
 		return
 	}
 	s.res.rows = append(s.res.rows, r.Clone())

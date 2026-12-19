@@ -454,8 +454,9 @@ func SynthesizeProbes(cluster *Cluster, db *ShadowDB, sc *Scenario, txARes *TxSh
 		// Pick a live row on t that matches the scan (use a row whose PK/RowID is in the scan or matches WHERE).
 		var hitRows []ShadowRow
 		pred := stmt.Where.compile(t, nil)
+		inSets := pred.prepareInSets(nil)
 		for _, row := range db.Table(ten, t.Name).Rows {
-			if pred == nil || pred.eval(row.Values, nil, nil) == TruthTrue {
+			if pred.eval(row.Values, nil, inSets) == TruthTrue {
 				hitRows = append(hitRows, row)
 			}
 		}
@@ -730,8 +731,9 @@ func SynthesizeProbes(cluster *Cluster, db *ShadowDB, sc *Scenario, txARes *TxSh
 		rows := db.Table(ten, t.Name).Rows
 		var row *ShadowRow
 		pred := stmt.Where.compile(t, nil)
+		inSets := pred.prepareInSets(nil)
 		for i := range rows {
-			if pred.eval(rows[i].Values, nil, nil) == TruthTrue {
+			if pred.eval(rows[i].Values, nil, inSets) == TruthTrue {
 				row = &rows[i]
 				break
 			}

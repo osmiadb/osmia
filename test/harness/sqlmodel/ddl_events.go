@@ -126,14 +126,6 @@ func (h *EventHistory) Seed(name string, lsn logentry.LSN, d EventDef) {
 	h.named = append(h.named, EventName{Name: name, ID: id, From: lsn})
 }
 
-// SeedTable registers an initial EventTable version and name at lsn without
-// a Stream or Queue descriptor.
-func (h *EventHistory) SeedTable(name string, id catalog.ObjectID, lsn logentry.LSN, table *catalog.Table) {
-	h.versions[id] = []EventVersion{{LSN: lsn, Table: table}}
-	h.names[name] = id
-	h.named = append(h.named, EventName{Name: name, ID: id, From: lsn})
-}
-
 // Owns reports whether id is tracked by h.
 func (h *EventHistory) Owns(id catalog.ObjectID) bool { return len(h.versions[id]) > 0 }
 

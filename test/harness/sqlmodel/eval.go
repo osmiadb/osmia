@@ -684,7 +684,15 @@ func (ev *evaluator) binary(e *syntax.Binary) (outcome, error) {
 	}
 	if (e.Op == syntax.OpEq || e.Op == syntax.OpNe) && (l.t.Kind() == types.Array || r.t.Kind() == types.Array) {
 		return strict(boolType, history.NullValue(), []outcome{l, r}, func(vs []Value) outcome {
-			return give(history.BoolValue(eqTrue(vs[0], vs[1]) == (e.Op == syntax.OpEq)), boolType)
+			switch eqTruth(vs[0], vs[1]) {
+			case TruthUnknown:
+				return give(history.NullValue(), boolType)
+			case TruthTrue:
+				return give(history.BoolValue(e.Op == syntax.OpEq), boolType)
+			case TruthFalse:
+				return give(history.BoolValue(e.Op == syntax.OpNe), boolType)
+			}
+			panic("sqlmodel: unknown Truth value")
 		}), nil
 	}
 	var cerr error
@@ -728,8 +736,8 @@ func holdsOrder(op syntax.BinaryOp, c int) bool {
 
 // comparable returns an error unless the comparison op takes values of the
 // types a and b: of one kind, with an order for the operators of the
-// order. The load compares Arrays, Structs, Maps, and JSON only with IS
-// [NOT] DISTINCT FROM.
+// order. Arrays are also comparable with = and !=; Structs, Maps, and JSON
+// are compared only with IS [NOT] DISTINCT FROM.
 func comparable(op syntax.BinaryOp, a, b types.Type) error {
 	if a.Kind() != 0 && b.Kind() != 0 && a.Kind() != b.Kind() {
 		return NotRunForm("a comparison of %s and %s", a, b)
@@ -1448,6 +1456,90 @@ func sameValues(a, b []Value) bool {
 		}
 	}
 	return true
+}
+
+// eqTruth reports the 3-valued result of a = b: NULL gives TruthUnknown,
+// Arrays and Structs of different lengths and Maps with different key sets
+// give TruthFalse, and otherwise elements, fields, and values combine as
+// AND does (TruthFalse beats TruthUnknown, which beats TruthTrue).
+func eqTruth(a, b Value) Truth {
+	switch {
+	case a.IsNull() || b.IsNull():
+		return TruthUnknown
+	case KindOf(a) != KindOf(b):
+		return TruthFalse
+	}
+	typ, ok := KindOf(a).SQLType()
+	if !ok {
+		return TruthFalse
+	}
+	ordered := func() Truth {
+		c, err := CompareValues(a, b)
+		if err == nil && c == 0 {
+			return TruthTrue
+		}
+		return TruthFalse
+	}
+	return typ.Match(sqltypes.Cases[func() Truth]{
+		Bool:      ordered,
+		Int64:     ordered,
+		Uint64:    ordered,
+		Decimal:   ordered,
+		Float64:   ordered,
+		String:    ordered,
+		Bytes:     ordered,
+		Uuid:      ordered,
+		Timestamp: ordered,
+		Date:      ordered,
+		Interval:  ordered,
+		Json: func() Truth {
+			if jsonvalue.Equal(*a.JSON, *b.JSON) {
+				return TruthTrue
+			}
+			return TruthFalse
+		},
+		Array:  func() Truth { return eqAllValues(*a.Array, *b.Array) },
+		Struct: func() Truth { return eqAllValues(*a.Struct, *b.Struct) },
+		Map: func() Truth {
+			x, y := *a.Map, *b.Map
+			if len(x) != len(y) {
+				return TruthFalse
+			}
+			for i := range x {
+				if !SameValue(x[i].Key, y[i].Key) {
+					return TruthFalse
+				}
+			}
+			t := TruthTrue
+			for i := range x {
+				switch eqTruth(x[i].Value, y[i].Value) {
+				case TruthFalse:
+					return TruthFalse
+				case TruthUnknown:
+					t = TruthUnknown
+				case TruthTrue:
+				}
+			}
+			return t
+		},
+	})()
+}
+
+func eqAllValues(a, b []Value) Truth {
+	if len(a) != len(b) {
+		return TruthFalse
+	}
+	t := TruthTrue
+	for i := range a {
+		switch eqTruth(a[i], b[i]) {
+		case TruthFalse:
+			return TruthFalse
+		case TruthUnknown:
+			t = TruthUnknown
+		case TruthTrue:
+		}
+	}
+	return t
 }
 
 // likeMatch reports whether the pattern matches the whole of s: '%' matches

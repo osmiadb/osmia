@@ -132,7 +132,6 @@ type DynInSet struct {
 type compiledPred struct {
 	pred    *sqlmodel.Pred
 	inQuery map[*syntax.In]*Expr
-	outer   *TableDef
 }
 
 // toHistory converts a rangegen Value to history.Value for sqlmodel evaluation.
@@ -390,27 +389,38 @@ func (e *Expr) toSyntax(t, outer *TableDef, inQuery map[*syntax.In]*Expr) syntax
 }
 
 func (e *Expr) compile(t, outer *TableDef) *compiledPred {
+	var syn syntax.Expr
+	var inQuery map[*syntax.In]*Expr
 	if e == nil {
-		return nil
+		syn = &syntax.Literal{Kind: syntax.LiteralBool, Text: "true"}
+	} else {
+		inQuery = map[*syntax.In]*Expr{}
+		syn = e.toSyntax(t, outer, inQuery)
 	}
-	inQuery := map[*syntax.In]*Expr{}
-	syn := e.toSyntax(t, outer, inQuery)
-	var outerCat *catalog.Table
+	var (
+		pred *sqlmodel.Pred
+		err  error
+	)
 	if outer != nil {
-		outerCat = outer.toCatalog()
+		pred, err = sqlmodel.BindCorrelatedPred(t.toCatalog(), outer.toCatalog(), sqlmodel.PredOuterAlias, syn)
+	} else {
+		pred, err = sqlmodel.BindPred(t.toCatalog(), syn)
 	}
-	pred, err := sqlmodel.BindPred(t.toCatalog(), outerCat, syn)
 	if err != nil {
-		panic(fmt.Sprintf("rangegen: bind predicate %q on %s: %v", e.SQL, t.Name, err))
+		sqlText := "TRUE"
+		if e != nil {
+			sqlText = e.SQL
+		}
+		panic(fmt.Sprintf("rangegen: bind predicate %q on %s: %v", sqlText, t.Name, err))
 	}
 	if len(inQuery) == 0 {
 		inQuery = nil
 	}
-	return &compiledPred{pred: pred, inQuery: inQuery, outer: outer}
+	return &compiledPred{pred: pred, inQuery: inQuery}
 }
 
 func (p *compiledPred) prepareInSets(dynSets map[*Expr]*DynInSet) map[*syntax.In]sqlmodel.InSet {
-	if p == nil || len(p.inQuery) == 0 {
+	if len(p.inQuery) == 0 {
 		return nil
 	}
 	out := make(map[*syntax.In]sqlmodel.InSet, len(p.inQuery))
@@ -430,8 +440,8 @@ func (p *compiledPred) prepareInSets(dynSets map[*Expr]*DynInSet) map[*syntax.In
 }
 
 func (p *compiledPred) eval(row, outerRow []Value, inSets map[*syntax.In]sqlmodel.InSet) Truth {
-	if p == nil {
-		return TruthTrue
+	if len(p.inQuery) > 0 && inSets == nil {
+		inSets = p.prepareInSets(nil)
 	}
 	t, err := p.pred.Eval(rowToHistory(row), rowToHistory(outerRow), inSets)
 	if err != nil {
@@ -441,8 +451,8 @@ func (p *compiledPred) eval(row, outerRow []Value, inSets map[*syntax.In]sqlmode
 }
 
 func (p *compiledPred) evalPrepared(row []Value, hOuter []history.Value, inSets map[*syntax.In]sqlmodel.InSet) Truth {
-	if p == nil {
-		return TruthTrue
+	if len(p.inQuery) > 0 && inSets == nil {
+		inSets = p.prepareInSets(nil)
 	}
 	t, err := p.pred.Eval(rowToHistory(row), hOuter, inSets)
 	if err != nil {

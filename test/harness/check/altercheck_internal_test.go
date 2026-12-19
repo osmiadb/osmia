@@ -783,7 +783,7 @@ func TestAnEmitThatNamesAMissingNameDoesNotRunOnTheState(t *testing.T) {
 	}
 	schema := catalog.EventSchema{ColumnSchema: catalog.ColumnSchema{Columns: []catalog.Column{{ID: 1, Name: "k", Type: types.Of(types.Int64)}, {ID: 2, Name: "c", Type: nullable}}, MaxColumnID: 2}}
 	for id, name := range map[catalog.ObjectID]string{21: "alt_ev_a", 22: "alt_ev_b"} {
-		m.events.hist.SeedTable(name, id, 1, sqlmodel.EventTable(id, schema))
+		m.events.hist.Seed(name, 1, sqlmodel.EventDef{Stream: &catalog.Stream{ID: id, Schema: schema}})
 	}
 	c := &TxChecker{model: m, streams: newStreamChecker()}
 	c.streams.tables["ev_a"] = sqlmodel.EventTable(20, schema)

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -166,13 +167,19 @@ func (b *DDLBatch) Catalog() (*Catalog, error) {
 			cat.DropType(old.ID)
 		}
 	}
+	if len(errs) > 0 {
+		return cat, errors.Join(errs...)
+	}
 	b.cat = cat
-	return cat, errors.Join(errs...)
+	return cat, nil
 }
 
 // Table returns the table of name on the state of b.
 func (b *DDLBatch) Table(name string) (*catalog.Table, error) {
-	cat, _ := b.Catalog()
+	cat, err := b.Catalog()
+	if err != nil {
+		return nil, err
+	}
 	t, ok := cat.Table(name)
 	if !ok {
 		return nil, fmt.Errorf("%w %s", ErrNoTable, name)
@@ -257,6 +264,8 @@ func (b *DDLBatch) CheckCreateType(s *syntax.CreateType) (skip bool, err error) 
 			return true, nil
 		}
 		return false, fmt.Errorf("a table has the name %s", name)
+	} else if !errors.Is(err, ErrNoTable) {
+		return false, err
 	}
 	return false, nil
 }
@@ -301,6 +310,8 @@ func (b *DDLBatch) CheckCreateTable(s *syntax.CreateTable) (skip bool, err error
 			return true, nil
 		}
 		return false, fmt.Errorf("a table has the name %s", name)
+	} else if !errors.Is(err, ErrNoTable) {
+		return false, err
 	}
 	return false, nil
 }
@@ -408,6 +419,8 @@ func (b *DDLBatch) AlterTable(s *syntax.AlterTable, origin func(catalog.Column) 
 		to := s.NewName.Name
 		if _, err := b.Table(to); err == nil {
 			return "", "", false, fmt.Errorf("a table has the name %s", to)
+		} else if !errors.Is(err, ErrNoTable) {
+			return "", "", false, err
 		}
 		b.names[name], b.names[to] = nil, t
 		b.changed()
@@ -536,7 +549,7 @@ func DefaultValue(d *syntax.ColumnDef, typ types.Type) (Value, error) {
 type RowProjector struct {
 	before *catalog.Table
 	after  *catalog.Table
-	from   []int
+	from   []opt.Val[int]
 	added  []Value
 }
 
@@ -550,15 +563,14 @@ func NewRowProjector(before, after *catalog.Table, origin func(catalog.Column) (
 	p := &RowProjector{
 		before: before,
 		after:  after,
-		from:   make([]int, len(after.Columns)),
+		from:   make([]opt.Val[int], len(after.Columns)),
 		added:  make([]Value, len(after.Columns)),
 	}
 	for i, c := range after.Columns {
 		if j, ok := index[c.ID]; ok {
-			p.from[i] = j
+			p.from[i] = opt.Some(j)
 			continue
 		}
-		p.from[i] = -1
 		v := history.NullValue()
 		if c.HasOriginDefault {
 			var err error
@@ -575,8 +587,8 @@ func NewRowProjector(before, after *catalog.Table, origin func(catalog.Column) (
 func (p *RowProjector) Project(values []Value) []Value {
 	out := make([]Value, len(p.after.Columns))
 	for i, c := range p.after.Columns {
-		j := p.from[i]
-		if j < 0 {
+		j, ok := p.from[i].Get()
+		if !ok {
 			out[i] = p.added[i]
 			continue
 		}

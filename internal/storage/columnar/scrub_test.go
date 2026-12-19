@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/colpart"
 )
 
 // TestARewriteMergesExtraRows rewrites a file with extra rows between its
@@ -23,8 +24,8 @@ func TestARewriteMergesExtraRows(t *testing.T) {
 	old := seal(t, s, 10, allColumns, rows)
 	// The extra rows take the Row IDs that the file skips, and the Row ID
 	// of each tenth row, which the rewrite leaves out of the file.
-	var extra []Row
-	var want []Row
+	var extra []colpart.Row
+	var want []colpart.Row
 	for i, r := range rows {
 		replace := i%10 == 0
 		if i > 0 && bytes.Equal(rows[i-1].EncTenant, r.EncTenant) && rows[i-1].RowID+1 < r.RowID {
@@ -42,8 +43,8 @@ func TestARewriteMergesExtraRows(t *testing.T) {
 		}
 		want = append(want, r)
 	}
-	infos, err := s.BuildRewrite(10, allColumns, hashesOf(old), func(r *Row, _ []bool) (bool, error) {
-		return !slices.ContainsFunc(extra, func(x Row) bool { return bytes.Equal(x.EncTenant, r.EncTenant) && x.RowID == r.RowID }), nil
+	infos, err := s.BuildRewrite(10, allColumns, hashesOf(old), func(r *colpart.Row, _ []bool) (bool, error) {
+		return !slices.ContainsFunc(extra, func(x colpart.Row) bool { return bytes.Equal(x.EncTenant, r.EncTenant) && x.RowID == r.RowID }), nil
 	}, rowsOf(extra))
 	if err != nil {
 		t.Fatalf("BuildRewrite: %v", err)
@@ -55,7 +56,7 @@ func TestARewriteMergesExtraRows(t *testing.T) {
 	checkRows(t, want, readTable(t, snap, 10, columnIDs(allColumns)))
 	snap.Close()
 
-	_, err = s.BuildRewrite(10, allColumns, hashesOf(infos), func(*Row, []bool) (bool, error) { return true, nil }, rowsOf(want[:1]))
+	_, err = s.BuildRewrite(10, allColumns, hashesOf(infos), func(*colpart.Row, []bool) (bool, error) { return true, nil }, rowsOf(want[:1]))
 	if !errors.Is(err, errWriterUse) {
 		t.Fatalf("a rewrite with an extra row that the file keeps = %v, want errWriterUse", err)
 	}
@@ -80,12 +81,12 @@ func TestAScrubReadsTheFileFromTheDisk(t *testing.T) {
 	if err != nil || !slices.Equal(columnIDs(cols), columnIDs(allColumns)) {
 		t.Fatalf("FileColumns = %v, %v, want the columns %v", columnIDs(cols), err, columnIDs(allColumns))
 	}
-	var got []Row
-	err = Scrub(p, allColumns[:2], func(r *Row, present []bool) error {
+	var got []colpart.Row
+	err = Scrub(p, allColumns[:2], func(r *colpart.Row, present []bool) error {
 		if !slices.Equal(present, []bool{true, true}) {
 			t.Errorf("the row %d has the values %v", r.RowID, present)
 		}
-		got = append(got, Row{EncTenant: bytes.Clone(r.EncTenant), RowID: r.RowID, PK: bytes.Clone(r.PK), KVBytes: r.KVBytes, Values: cloneValues(r.Values)})
+		got = append(got, colpart.Row{EncTenant: bytes.Clone(r.EncTenant), RowID: r.RowID, PK: bytes.Clone(r.PK), KVBytes: r.KVBytes, Values: cloneValues(r.Values)})
 		return nil
 	})
 	if err != nil {
@@ -121,7 +122,7 @@ func TestAScrubReadsTheFileFromTheDisk(t *testing.T) {
 			t.Fatal(err)
 		}
 		before, _ := h.counts()
-		err := Scrub(p, allColumns, func(*Row, []bool) error { return nil })
+		err := Scrub(p, allColumns, func(*colpart.Row, []bool) error { return nil })
 		if after, _ := h.counts(); !errors.Is(err, diskerr.ErrDataCorrupted) || after != before+1 {
 			t.Fatalf("Scrub of a file with a flip at the byte %d = %v with %d calls of OnCorrupt, want ErrDataCorrupted and one call", at, err, after-before)
 		}
@@ -130,7 +131,7 @@ func TestAScrubReadsTheFileFromTheDisk(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := Scrub(p, allColumns, func(*Row, []bool) error { return nil }); err != nil {
+	if err := Scrub(p, allColumns, func(*colpart.Row, []bool) error { return nil }); err != nil {
 		t.Fatalf("Scrub of the file after the flips went back: %v", err)
 	}
 }

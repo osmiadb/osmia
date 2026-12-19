@@ -286,6 +286,42 @@ func Bootstrap() ([]logentry.Mutation, error) {
 	}, nil
 }
 
+// Named is an object of the catalog with the name of its namespace and its
+// name.
+type Named[T Descriptor] struct {
+	Namespace, Name string
+	Def             T
+}
+
+// ListObjects returns the objects of the kind kind of the catalog that scan
+// and get read, by namespace and then by name. T is the type of the
+// definitions of the kind: a name of the kind whose object has no such
+// definition fails.
+func ListObjects[T Descriptor](scan Scan, get Get, kind ObjectKind) ([]Named[T], error) {
+	var out []Named[T]
+	err := scan.Names(NoNamespace, func(namespace string, ns NameTarget) error {
+		if ns.Kind != KindNamespace {
+			return nil
+		}
+		return scan.Names(ns.ID, func(name string, target NameTarget) error {
+			if target.Kind != kind {
+				return nil
+			}
+			d, found, err := get.Descriptor(target.ID)
+			if err != nil {
+				return err
+			}
+			def, ok := d.(T)
+			if !found || !ok {
+				return fmt.Errorf("the name of the %s %d names no definition of a %s", kind, target.ID, kind)
+			}
+			out = append(out, Named[T]{Namespace: namespace, Name: name, Def: def})
+			return nil
+		})
+	})
+	return out, err
+}
+
 // marshal encodes msg. The encoding of a message is the same in every run.
 func marshal(msg proto.Message) ([]byte, error) {
 	return proto.MarshalOptions{Deterministic: true}.Marshal(msg)

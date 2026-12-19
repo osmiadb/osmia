@@ -184,7 +184,7 @@ func (p *part) ZoneMap(rg int, colID ids.ColumnID) (colpart.ZoneMap, bool) {
 
 // column returns the index of the user column id in the header.
 func (p *part) column(id uint64) (int, bool) {
-	return slices.BinarySearchFunc(p.h.cols, id, func(c Column, id uint64) int {
+	return slices.BinarySearchFunc(p.h.cols, id, func(c colpart.Column, id uint64) int {
 		switch {
 		case c.ID < id:
 			return -1

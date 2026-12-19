@@ -245,7 +245,7 @@ type projValue struct {
 // order in the file.
 type filePart struct {
 	hash [sha256.Size]byte
-	cols []columnar.Column
+	cols []colpart.Column
 	rows []*fileRow
 }
 
@@ -451,8 +451,8 @@ func checkFileRow(v *statemachine.View, tbl access.Table, t *colTenantState, r *
 // projectedColumns returns the columns of def that a projection holds, in
 // increasing order of their IDs, with the position of each in a row. A
 // column of a type that a .cpart file holds no value of is not in it.
-func projectedColumns(def *catalog.Table) ([]columnar.Column, []int) {
-	var cols []columnar.Column
+func projectedColumns(def *catalog.Table) ([]colpart.Column, []int) {
+	var cols []colpart.Column
 	var pos []int
 	for i, c := range def.Columns {
 		t := c.Type.ValueType()
@@ -460,7 +460,7 @@ func projectedColumns(def *catalog.Table) ([]columnar.Column, []int) {
 		if k == colpart.KindInvalid {
 			continue
 		}
-		cols = append(cols, columnar.Column{ID: uint64(c.ID), Kind: k, Scale: uint8(t.Scale())})
+		cols = append(cols, colpart.Column{ID: uint64(c.ID), Kind: k, Scale: uint8(t.Scale())})
 		pos = append(pos, i)
 	}
 	order := make([]int, len(cols))
@@ -468,7 +468,7 @@ func projectedColumns(def *catalog.Table) ([]columnar.Column, []int) {
 		order[i] = i
 	}
 	slices.SortFunc(order, func(a, b int) int { return int(cols[a].ID) - int(cols[b].ID) })
-	outCols, outPos := make([]columnar.Column, len(cols)), make([]int, len(cols))
+	outCols, outPos := make([]colpart.Column, len(cols)), make([]int, len(cols))
 	for i, j := range order {
 		outCols[i], outPos[i] = cols[j], pos[j]
 	}
@@ -524,10 +524,10 @@ func readTableParts(v *statemachine.View, def *catalog.Table) ([]filePart, error
 				if rg == 0 && start == 0 {
 					for _, vec := range b.Cols {
 						if vec.Kind != colpart.KindInvalid {
-							f.cols = append(f.cols, columnar.Column{ID: uint64(vec.ID), Kind: vec.Kind, Scale: vec.Scale})
+							f.cols = append(f.cols, colpart.Column{ID: uint64(vec.ID), Kind: vec.Kind, Scale: vec.Scale})
 						}
 					}
-					slices.SortFunc(f.cols, func(a, b columnar.Column) int { return int(a.ID) - int(b.ID) })
+					slices.SortFunc(f.cols, func(a, b colpart.Column) int { return int(a.ID) - int(b.ID) })
 				}
 				for i := range n {
 					at := uint32(start + i)
@@ -619,11 +619,11 @@ func kvProjValue(x types.Value, kind colpart.Kind, scale uint8) (projValue, erro
 
 // columnarValue returns the value of a column of the kind kind and the
 // scale scale of a .cpart file for the value x of a row.
-func columnarValue(x types.Value, kind colpart.Kind, scale uint8) (columnar.Value, error) {
+func columnarValue(x types.Value, kind colpart.Kind, scale uint8) (colpart.Value, error) {
 	if x.IsNull() {
-		return columnar.Value{Null: true}, nil
+		return colpart.Value{Null: true}, nil
 	}
-	var out columnar.Value
+	var out colpart.Value
 	got := projectedKind(x.Kind())
 	if got != kind {
 		return out, fmt.Errorf("the value of the kind %s is not of the kind %d of the file", x.Kind(), kind)
@@ -673,7 +673,7 @@ func encodeAgain(v *statemachine.View, tbl access.Table, def *catalog.Table, f f
 	}
 	cols, pos := projectedColumns(def)
 	i := 0
-	built, err := store.BuildSeal(uint64(def.ID), cols, func(r *columnar.Row) (bool, error) {
+	built, err := store.BuildSeal(uint64(def.ID), cols, func(r *colpart.Row) (bool, error) {
 		if i == len(f.rows) {
 			return false, nil
 		}

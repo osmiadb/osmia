@@ -188,7 +188,7 @@ func FuzzReadDirectory(f *testing.F) {
 		}
 		h := &header{table: 1}
 		for i, k := range kinds {
-			h.cols = append(h.cols, Column{ID: uint64(i + 1), Kind: colpart.Kind(1 + k%7)})
+			h.cols = append(h.cols, colpart.Column{ID: uint64(i + 1), Kind: colpart.Kind(1 + k%7)})
 		}
 		if len(dir) >= 4 {
 			dir = withCRC(bytes.Clone(dir[:len(dir)-4]))

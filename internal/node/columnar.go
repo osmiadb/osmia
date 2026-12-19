@@ -13,12 +13,9 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/metrics"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/colproj"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -282,99 +279,6 @@ func (n *Node) diskFull(sh *shardUnit) (bool, error) {
 	return space.Avail < sealRoomBytes, nil
 }
 
-// projected returns the columns of def that the projection holds, in
-// increasing order of their IDs, with the position of each in the row.
-func projected(def *catalog.Table) ([]columnar.Column, []int) {
-	type col struct {
-		c   columnar.Column
-		pos int
-	}
-	var cols []col
-	for pos, c := range def.Columns {
-		t := c.Type.ValueType()
-		var k colpart.Kind
-		switch t.Kind() {
-		case types.Bool:
-			k = colpart.KindBool
-		case types.Int64, types.Timestamp, types.Date, types.Interval:
-			k = colpart.KindInt64
-		case types.Uint64:
-			k = colpart.KindUint64
-		case types.Float64:
-			k = colpart.KindFloat64
-		case types.Decimal:
-			k = colpart.KindDecimal
-		case types.UUID:
-			k = colpart.KindBytes16
-		case types.String:
-			k = colpart.KindString
-		case types.Bytes, types.JSON, types.Array, types.Struct, types.Map, types.Nominal:
-			continue
-		default:
-			continue
-		}
-		cols = append(cols, col{c: columnar.Column{ID: uint64(c.ID), Kind: k, Scale: uint8(t.Scale())}, pos: pos})
-	}
-	slices.SortFunc(cols, func(a, b col) int { return int(a.c.ID) - int(b.c.ID) })
-	out, pos := make([]columnar.Column, len(cols)), make([]int, len(cols))
-	for i, c := range cols {
-		out[i], pos[i] = c.c, c.pos
-	}
-	return out, pos
-}
-
-// fill sets the values of r for the columns cols from the values of a row.
-func fill(r *columnar.Row, cols []columnar.Column, pos []int, row []types.Value) error {
-	r.Values = slices.Grow(r.Values[:0], len(cols))[:len(cols)]
-	for j, c := range cols {
-		v := row[pos[j]]
-		out := &r.Values[j]
-		*out = columnar.Value{}
-		if v.IsNull() {
-			out.Null = true
-			continue
-		}
-		switch v.Kind() {
-		case types.Bool:
-			out.Bool = v.AsBool()
-		case types.Int64:
-			out.Int64 = v.AsInt64()
-		case types.Timestamp:
-			out.Int64 = v.AsTimestamp().Micros()
-		case types.Date:
-			out.Int64 = int64(v.AsDate().Days())
-		case types.Interval:
-			out.Int64 = v.AsInterval().Micros()
-		case types.Uint64:
-			out.Uint64 = v.AsUint64()
-		case types.Float64:
-			out.Float64 = v.AsFloat64()
-		case types.Decimal:
-			hi, lo, ok := v.AsDecimal().Unscaled(int(c.Scale))
-			if !ok {
-				return fmt.Errorf("the DECIMAL value of the column %d does not fit its scale %d", c.ID, c.Scale)
-			}
-			out.Decimal = colpart.Decimal128{Hi: hi, Lo: lo}
-		case types.UUID:
-			out.Bytes16 = [16]byte(v.AsUUID())
-		case types.String:
-			out.String = []byte(v.AsString())
-		case types.Bytes, types.JSON, types.Array, types.Struct, types.Map, types.Nominal:
-			return fmt.Errorf("the column %d has a value of the kind %s, which the projection does not hold", c.ID, v.Kind())
-		default:
-			return fmt.Errorf("the column %d has a value of the kind %s, which the projection does not hold", c.ID, v.Kind())
-		}
-	}
-	return nil
-}
-
-// sealTenant is a tenant of a table that a seal copies: its rows after
-// from, up to to.
-type sealTenant struct {
-	tenant   keyspace.Tenant
-	from, to uint64
-}
-
 // sealNext seals the first table of the shard sh that has enough unsealed
 // live rows, and returns the bytes of its files. It tracks the projection of
 // the table before the View of the seal, so that the install reads only the
@@ -383,14 +287,14 @@ type sealTenant struct {
 // definition of the table from its own View.
 func (n *Node) sealNext(sh *shardUnit) (uint64, bool, error) {
 	m := sh.machine
-	chosen, err := n.sealable(m)
-	if err != nil || chosen == nil {
+	chosen, found, err := n.sealable(m)
+	if err != nil || !found {
 		return 0, false, err
 	}
 	n.beforeStepView(sh)
-	id, typeID := chosen.ID, chosen.TenantTypeID()
+	id, typeID := chosen.ID, ids.TenantTypeID(chosen.TenantTypeID())
 	sh.applyMu.Lock()
-	tracked, err := m.TrackProjection(id, ids.TenantTypeID(typeID))
+	tracked, err := m.TrackProjection(id, typeID)
 	sh.applyMu.Unlock()
 	if err != nil || !tracked {
 		return 0, false, err
@@ -403,16 +307,16 @@ func (n *Node) sealNext(sh *shardUnit) (uint64, bool, error) {
 	if err != nil {
 		return 0, false, errors.Join(err, v.Close())
 	}
-	tenants, err := sealable(v, def, n.columnar.sealRows)
-	if err != nil || tenants == nil {
+	tenants, err := colproj.Sealable(v, def, n.columnar.sealRows)
+	if err != nil || len(tenants) == 0 {
 		return 0, false, errors.Join(err, v.Close())
 	}
 	targets := make([]statemachine.SealTarget, len(tenants))
 	for i, tn := range tenants {
-		targets[i] = statemachine.SealTarget{Tenant: tn.tenant, RowID: tn.to}
+		targets[i] = statemachine.SealTarget{Tenant: tn.Tenant, RowID: uint64(tn.UpTo)}
 	}
-	cols, pos := projected(def)
-	b, err := v.BuildSeal(id, ids.TenantTypeID(typeID), targets, cols, sealFill(def, cols, pos))
+	p := colproj.New(def)
+	b, err := v.BuildSeal(id, typeID, targets, p.Columns(), sealFill(p))
 	if err != nil {
 		return 0, true, errors.Join(err, v.Close())
 	}
@@ -424,129 +328,20 @@ func (n *Node) sealNext(sh *shardUnit) (uint64, bool, error) {
 }
 
 // sealable returns the first table of the shard of m that has enough
-// unsealed live rows, or nil.
-func (n *Node) sealable(m *statemachine.Machine) (*catalog.Table, error) {
+// unsealed live rows. found is false when no table has.
+func (n *Node) sealable(m *statemachine.Machine) (def *catalog.Table, found bool, err error) {
 	v, err := m.Views().View()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	defs, err := tablesOf(v)
-	var def *catalog.Table
-	for _, d := range defs {
-		if err != nil {
-			break
-		}
-		var tenants []sealTenant
-		if tenants, err = sealable(v, d, n.columnar.sealRows); err == nil && tenants != nil {
-			def = d
-			break
-		}
-	}
-	return def, errors.Join(err, v.Close())
+	def, found, err = colproj.FirstSealable(v, n.columnar.sealRows)
+	return def, found, errors.Join(err, v.Close())
 }
 
-// tablesOf returns the tables of the catalog of v that are not SHARED, in
-// increasing order of their IDs.
-func tablesOf(v *statemachine.View) ([]*catalog.Table, error) {
-	var out []*catalog.Table
-	span := keyspace.DescriptorSpan()
-	err := v.Scan(span.Start, span.End, func(key, value []byte) error {
-		id, err := catalog.DecodeDescriptorKey(key)
-		if err != nil {
-			return err
-		}
-		d, err := catalog.DecodeDescriptor(id, value)
-		if err != nil {
-			return err
-		}
-		if t, ok := d.(*catalog.Table); ok && !t.Shared {
-			out = append(out, t)
-		}
-		return nil
-	})
-	return out, err
-}
-
-// sealable returns the tenants of def whose rows a seal copies, in
-// increasing order of the tenant part of their keys, or nil when the table
-// has fewer unsealed live rows than threshold. A tenant whose purge left
-// rows in a file waits for the rewrite of the file.
-func sealable(v *statemachine.View, def *catalog.Table, threshold int64) ([]sealTenant, error) {
-	id, typeID := def.ID, def.TenantTypeID()
-	var tenants []sealTenant
-	var upper uint64
-	span := tablekey.RowIdCounterGroupSpan(id)
-	err := v.Scan(span.Start, span.End, func(key, value []byte) error {
-		_, tn, err := tablekey.DecodeRowIdCounterKey(key, ids.TenantTypeID(typeID))
-		if err != nil {
-			return err
-		}
-		highest, err := access.DecodeRowIDCounter(value)
-		if err != nil {
-			return err
-		}
-		wm, err := v.ColumnarWatermark(id, tn)
-		if err != nil {
-			return err
-		}
-		if wm.GetPurgedUpToRowId() > 0 || highest <= wm.GetSealedRowId() {
-			return nil
-		}
-		tenants = append(tenants, sealTenant{tenant: tn, from: wm.GetSealedRowId(), to: highest})
-		upper += highest - wm.GetSealedRowId()
-		return nil
-	})
-	if err != nil || upper < uint64(threshold) {
-		return nil, err
-	}
-	var live int64
-	for _, tn := range tenants {
-		lower, err := tablekey.RowIdMapKey(id, tn.tenant, ids.RowID(tn.from+1))
-		if err != nil {
-			return nil, err
-		}
-		end, err := tablekey.RowIdMapKey(id, tn.tenant, ids.RowID(tn.to+1))
-		if err != nil {
-			return nil, err
-		}
-		err = v.Scan(lower, end, func([]byte, []byte) error {
-			live++
-			if live >= threshold {
-				return errEnough
-			}
-			return nil
-		})
-		if errors.Is(err, errEnough) {
-			return tenants, nil
-		}
-		if err != nil {
-			return nil, err
-		}
-	}
-	return nil, nil
-}
-
-// sealFill returns the function that fills a row of a seal of the table
-// def with the columns cols at the positions pos.
-func sealFill(def *catalog.Table, cols []columnar.Column, pos []int) statemachine.RowFill {
-	return sealDefects(rowFill(def, cols, pos))
-}
-
-// rowFill returns the function that fills a row of a build of the table
-// def with the columns cols at the positions pos, from its key and value.
-func rowFill(def *catalog.Table, cols []columnar.Column, pos []int) statemachine.RowFill {
-	tbl := access.Prepare(catalog.TableRef{Def: def})
-	return func(r *columnar.Row, key, value []byte) (bool, error) {
-		row, rowID, err := tbl.DecodeRowWithID(key, value)
-		if err != nil {
-			return false, err
-		}
-		if rowID != uint64(r.RowID) {
-			return false, fmt.Errorf("the row of the key %x has the Row ID %d, and the row ID map names %d", key, rowID, r.RowID)
-		}
-		r.KVBytes = uint32(access.RowMemorySize(len(key)+len(value), row))
-		return true, fill(r, cols, pos, row)
-	}
+// sealFill returns the fill of a seal of the projection p: its fill with
+// the defect switches of a seal.
+func sealFill(p *colproj.Projection) statemachine.RowFill {
+	return sealDefects(p.Fill)
 }
 
 // rewrite rewrites the file hash of the table tableID on the shard sh, and
@@ -561,8 +356,8 @@ func (n *Node) rewrite(sh *shardUnit, tableID ids.ObjectID, hash [sha256.Size]by
 	if err != nil {
 		return 0, errors.Join(err, v.Close())
 	}
-	cols, pos := projected(def)
-	b, err := v.BuildRewrite(tableID, ids.TenantTypeID(def.TenantTypeID()), hash, cols, rowFill(def, cols, pos))
+	p := colproj.New(def)
+	b, err := v.BuildRewrite(tableID, ids.TenantTypeID(def.TenantTypeID()), hash, p.Columns(), p.Fill)
 	if err != nil {
 		return 0, errors.Join(err, v.Close())
 	}
@@ -585,29 +380,11 @@ func (n *Node) beforeStepView(sh *shardUnit) {
 // statemachine.ErrProjectionStale when the state has no table tableID: a
 // DROP TABLE came after the step chose its work.
 func stepTableDef(v *statemachine.View, tableID ids.ObjectID) (*catalog.Table, error) {
-	def, found, err := tableDef(v, tableID)
+	def, found, err := colproj.TableDef(v, tableID)
 	if err == nil && !found {
 		err = fmt.Errorf("the table %d has no descriptor: %w", tableID, statemachine.ErrProjectionStale)
 	}
 	return def, err
-}
-
-// tableDef returns the definition of the table tableID in the state of v,
-// and false when the state has no descriptor of it.
-func tableDef(v *statemachine.View, tableID ids.ObjectID) (*catalog.Table, bool, error) {
-	value, found, err := v.Get(keyspace.DescriptorKey(tableID))
-	if err != nil || !found {
-		return nil, false, err
-	}
-	d, err := catalog.DecodeDescriptor(catalog.ObjectID(tableID), value)
-	if err != nil {
-		return nil, false, err
-	}
-	def, ok := d.(*catalog.Table)
-	if !ok {
-		return nil, false, fmt.Errorf("the descriptor of the object %d is not of a table", tableID)
-	}
-	return def, true, nil
 }
 
 // onColumnarCorrupt returns the function that the Columnar Stores of the

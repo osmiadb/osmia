@@ -10,7 +10,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
-	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 )
 
@@ -51,9 +50,9 @@ func TestAFailedWriteOfAnInstallHoldsNoFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := v.BuildRewrite(itTable, itType, old, []columnar.Column{{ID: 1, Kind: colpart.KindInt64}}, func(r *columnar.Row, _, value []byte) (bool, error) {
+	b, err := v.BuildRewrite(itTable, itType, old, []colpart.Column{{ID: 1, Kind: colpart.KindInt64}}, func(r *colpart.Row, _, value []byte) (bool, error) {
 		r.KVBytes = uint32(len(value))
-		r.Values = append(r.Values[:0], columnar.Value{Int64: int64(binary.BigEndian.Uint64(value[len(value)-8:]))})
+		r.Values = append(r.Values[:0], colpart.Value{Int64: int64(binary.BigEndian.Uint64(value[len(value)-8:]))})
 		return true, nil
 	})
 	if err != nil {

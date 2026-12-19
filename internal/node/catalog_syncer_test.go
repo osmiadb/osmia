@@ -1,11 +1,9 @@
 package node
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"testing"
 
@@ -13,8 +11,6 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
-	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -236,54 +232,23 @@ func TestAChangeOfADefinitionWithNoNewRuleDoesNotConflict(t *testing.T) {
 	}
 }
 
-// A Data Shard that catches up by the difference of two catalogs deletes
-// the keys that a change of a definition of a table took away, as the
-// entries of the DDL delete them: the same spans as catalog.DroppedSpans.
-// The put of the definition of a table is no write of the entry of the
-// sync, and the put of another definition is. The table is SHARED, so the
-// drop of its last index also takes away its row IDs.
-func TestTheSyncOfAChangedTableDeletesWhatTheChangeTookAway(t *testing.T) {
-	old := catalog.NewTable(9)
-	old.Shared = true
-	for _, c := range []catalog.Column{{Name: "id", Type: types.Of(types.Int64)}, {Name: "name", Type: types.Of(types.String)}} {
-		if _, err := old.AddColumn(c.Name, c.Type); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := old.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+// The put of the definition of a table, a Stream, a Consumer, or a nominal
+// type is no write of the entry of the sync, and the put of another
+// definition or of a name is.
+func TestThePutOfADefinitionIsNoWriteOfTheSync(t *testing.T) {
+	def := catalog.NewTable(9)
+	if _, err := def.AddColumn("id", types.Of(types.Int64)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := old.AddIndex(2); err != nil {
+	if err := def.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
 		t.Fatal(err)
 	}
-	def := old.Clone()
-	def.Indexes = nil
 	encode := func(d catalog.Descriptor) []byte {
 		v, err := catalog.EncodeDescriptor(d)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return v
-	}
-	got, err := changedTableSpans(catalog.DescriptorKey(9), encode(old), encode(def))
-	if err != nil {
-		t.Fatal(err)
-	}
-	spans, err := catalog.DroppedSpans(old, def)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != len(spans) || len(spans) != 3 {
-		t.Fatalf("the sync deletes %v, want the %d spans %v", got, len(spans), spans)
-	}
-	for i, m := range got {
-		r := m.(logentry.TableDeleteRange)
-		if !bytes.Equal(r.Lower, spans[i].Start) || !bytes.Equal(r.Upper, spans[i].End) {
-			t.Errorf("the range %d is [%x, %x), want [%x, %x)", i, r.Lower, r.Upper, spans[i].Start, spans[i].End)
-		}
-	}
-	if more, err := changedTableSpans(catalog.NameKey(catalog.PublicID, "t"), []byte{1}, []byte{2}); err != nil || more != nil {
-		t.Errorf("the sync of a name deletes %v, %v, want nothing", more, err)
 	}
 	for _, c := range []struct {
 		name string
@@ -312,35 +277,6 @@ func testConsumer(id, stream catalog.ObjectID) *catalog.Consumer {
 			AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000,
 		},
 		TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](16)},
-	}
-}
-
-// TestDropMutations checks that the deletion of the definition of a
-// Consumer deletes the keys of its state on a Data Shard, that of a Queue
-// the keys of its Stream and of its state, that of a Schedule also the
-// state of its automatic firing, and that of a namespace nothing more.
-func TestDropMutations(t *testing.T) {
-	got := dropMutations(testConsumer(11, 10))
-	span := consumerkey.ConsumerStateGroupSpan(11)
-	if len(got) != 1 {
-		t.Fatalf("the drop of a consumer gives %v, want one range", got)
-	}
-	if r, ok := got[0].(logentry.TableDeleteRange); !ok || !bytes.Equal(r.Lower, span.Start) || !bytes.Equal(r.Upper, span.End) {
-		t.Errorf("the drop of a consumer gives %v, want the range [%x, %x)", got[0], span.Start, span.End)
-	}
-	q := dropMutations(&catalog.Queue{ID: 12})
-	want := append(streamDropMutations(12), logentry.TableDeleteRange{Lower: consumerkey.ConsumerStateGroupSpan(12).Start, Upper: consumerkey.ConsumerStateGroupSpan(12).End})
-	if !reflect.DeepEqual(q, want) {
-		t.Errorf("the drop of a queue gives %v, want the drop of its Stream and of its state %v", q, want)
-	}
-	sc := dropMutations(&catalog.Schedule{ID: 13})
-	want = append(streamDropMutations(13), logentry.TableDeleteRange{Lower: consumerkey.ConsumerStateGroupSpan(13).Start, Upper: consumerkey.ConsumerStateGroupSpan(13).End},
-		logentry.TableDelete{Key: streamkey.ScheduleStateKey(13)})
-	if !reflect.DeepEqual(sc, want) {
-		t.Errorf("the drop of a schedule gives %v, want the drop of its Stream, of its state, and of the state of its firing %v", sc, want)
-	}
-	if got := dropMutations(&catalog.Namespace{ID: 5}); got != nil {
-		t.Errorf("the drop of a namespace gives %v, want nothing", got)
 	}
 }
 

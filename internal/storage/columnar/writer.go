@@ -24,40 +24,6 @@ import (
 // this in one file gets more files, split at a Row Group.
 const DefaultTargetFileBytes = 16 << 20
 
-// Row is a row that a builder writes.
-type Row struct {
-	// EncTenant is the tenant part of the key of the row. It is empty for a
-	// table with no tenant column.
-	EncTenant []byte
-	// RowID is the Row ID of the row: at least 1.
-	RowID ids.RowID
-	// PK is the encoded primary key of the row: the bytes of its key after
-	// the tenant part.
-	PK []byte
-	// KVBytes is the size of the row in the working memory of a statement
-	// that holds it: the larger of the bytes of its key and its value in the
-	// KV Store and the sizes of all its values.
-	KVBytes uint32
-	// Values holds the value of each column of the build, in its order.
-	Values []Value
-}
-
-// Value is the value of a column in a Row. The field of the Kind of the
-// column holds it, unless Null is true.
-type Value struct {
-	Null    bool
-	Bool    bool
-	Int64   int64
-	Uint64  uint64
-	Float64 float64
-	Decimal colpart.Decimal128
-	Bytes16 [16]byte
-	// String holds a STRING value. A value of more than MaxStringBytes
-	// bytes is oversized: the file marks its row, and keeps only its
-	// bounds in the ZoneMap.
-	String []byte
-}
-
 // PartInfo describes a .cpart file that a builder wrote. Its fields are those
 // of the manifest record of the file.
 type PartInfo struct {
@@ -82,7 +48,7 @@ var errWriterUse = errors.New("the input of a .cpart build is not valid")
 // colBuilder holds the values of one column of the Row Group that a writer
 // fills.
 type colBuilder struct {
-	col Column
+	col colpart.Column
 	blk block
 	// lo and hi are the bounds of the oversized STRING values.
 	lo, hi []byte
@@ -121,7 +87,7 @@ type writer struct {
 	kv        block
 	cols      []colBuilder
 	spans     []colpart.TenantSpan
-	last      Row
+	last      colpart.Row
 	has       bool
 	out       []PartInfo
 	buf       []byte
@@ -130,7 +96,7 @@ type writer struct {
 
 // newWriter returns a writer of the table tableID with the columns cols, in
 // increasing order of their IDs.
-func newWriter(s *Store, tableID uint64, cols []Column) (*writer, error) {
+func newWriter(s *Store, tableID uint64, cols []colpart.Column) (*writer, error) {
 	if len(cols) > columnsMax {
 		return nil, fmt.Errorf("%w: %d columns, more than %d", errWriterUse, len(cols), columnsMax)
 	}
@@ -174,7 +140,7 @@ func appendStr(b *block, v []byte) {
 
 // add adds r to the file. Rows come in increasing order of their tenant
 // part and their Row ID.
-func (w *writer) add(r *Row) error {
+func (w *writer) add(r *colpart.Row) error {
 	if len(r.Values) != len(w.cols) {
 		return fmt.Errorf("%w: a row has %d values for %d columns", errWriterUse, len(r.Values), len(w.cols))
 	}
@@ -228,7 +194,7 @@ func (w *writer) add(r *Row) error {
 }
 
 // addRow adds r to the Row Group.
-func (w *writer) addRow(r *Row, newTenant bool) error {
+func (w *writer) addRow(r *colpart.Row, newTenant bool) error {
 	if newTenant || len(w.spans) == 0 {
 		w.spans = append(w.spans, colpart.TenantSpan{EncTenant: bytes.Clone(r.EncTenant), StartRow: uint32(w.rows), MinRowID: r.RowID})
 		w.spanBytes += int64(spanFixed + len(r.EncTenant))

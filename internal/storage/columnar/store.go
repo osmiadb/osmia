@@ -638,7 +638,7 @@ func (s *Store) Close() error {
 // row. The rows come in increasing order of their tenant part and their Row
 // ID. BuildSeal returns the files that it wrote, each pinned until Install
 // or Discard. It installs nothing.
-func (s *Store) BuildSeal(tableID uint64, cols []Column, next func(r *Row) (bool, error)) ([]PartInfo, error) {
+func (s *Store) BuildSeal(tableID uint64, cols []colpart.Column, next func(r *colpart.Row) (bool, error)) ([]PartInfo, error) {
 	s.mu.Lock()
 	err := s.check()
 	s.mu.Unlock()
@@ -649,9 +649,9 @@ func (s *Store) BuildSeal(tableID uint64, cols []Column, next func(r *Row) (bool
 	if err != nil {
 		return nil, err
 	}
-	var r Row
+	var r colpart.Row
 	for {
-		r = Row{Values: r.Values[:0]}
+		r = colpart.Row{Values: r.Values[:0]}
 		ok, err := next(&r)
 		if err == nil && ok {
 			err = w.add(&r)
@@ -686,7 +686,7 @@ func (s *Store) BuildSeal(tableID uint64, cols []Column, next func(r *Row) (bool
 // BuildRewrite returns the files that it wrote, none when it kept no row,
 // each pinned until Install or Discard. It installs nothing, and retires
 // nothing.
-func (s *Store) BuildRewrite(tableID uint64, cols []Column, olds [][sha256.Size]byte, keep func(r *Row, present []bool) (bool, error), extra func(r *Row) (bool, error)) ([]PartInfo, error) {
+func (s *Store) BuildRewrite(tableID uint64, cols []colpart.Column, olds [][sha256.Size]byte, keep func(r *colpart.Row, present []bool) (bool, error), extra func(r *colpart.Row) (bool, error)) ([]PartInfo, error) {
 	var srcs []*rewriteSource
 	s.mu.Lock()
 	err := s.check()
@@ -719,7 +719,7 @@ func (s *Store) BuildRewrite(tableID uint64, cols []Column, olds [][sha256.Size]
 		return nil, err
 	}
 	present := make([]bool, len(cols))
-	var r, x Row
+	var r, x colpart.Row
 	var buf []byte
 	// hasX is true when x holds the next row of extra, and xDone after its
 	// last row.
@@ -738,7 +738,7 @@ func (s *Store) BuildRewrite(tableID uint64, cols []Column, olds [][sha256.Size]
 			}
 		}
 		if !hasX && !xDone {
-			x = Row{Values: x.Values[:0]}
+			x = colpart.Row{Values: x.Values[:0]}
 			ok, err := extra(&x)
 			if err != nil {
 				return nil, errors.Join(err, w.abort())
@@ -773,7 +773,7 @@ func (s *Store) BuildRewrite(tableID uint64, cols []Column, olds [][sha256.Size]
 // that the file holds with the same kind.
 type rewriteSource struct {
 	p      *part
-	want   []Column
+	want   []colpart.Column
 	rg     int
 	i      int
 	loaded bool
@@ -842,7 +842,7 @@ func (r *rewriteSource) compareRow(enc []byte, rowID uint64) int {
 // copies the bytes of out into buf, so that keep can change them without a
 // change of the chunk, which the cache and the Snapshots share. buf holds
 // the bytes of one row at a time.
-func (r *rewriteSource) row(out *Row, present []bool, buf []byte) []byte {
+func (r *rewriteSource) row(out *colpart.Row, present []bool, buf []byte) []byte {
 	need := len(r.tenant()) + len(r.sys[1].str(r.i))
 	for j, c := range r.want {
 		present[j] = r.has(c)
@@ -864,7 +864,7 @@ func (r *rewriteSource) row(out *Row, present []bool, buf []byte) []byte {
 	out.Values = slices.Grow(out.Values[:0], len(r.want))[:len(r.want)]
 	for j, c := range r.want {
 		v := &out.Values[j]
-		*v = Value{}
+		*v = colpart.Value{}
 		if !present[j] {
 			continue
 		}
@@ -897,7 +897,7 @@ func (r *rewriteSource) row(out *Row, present []bool, buf []byte) []byte {
 // has reports whether the file holds the value of the column c at the next
 // row: it has the column with the same kind and, for a DECIMAL column, the
 // same scale, and the value is not oversized.
-func (r *rewriteSource) has(c Column) bool {
+func (r *rewriteSource) has(c colpart.Column) bool {
 	b, ok := r.cols[c.ID]
 	if !ok || b.oversized.has(r.i) {
 		return false

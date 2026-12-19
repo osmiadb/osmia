@@ -20,7 +20,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/metrics"
-	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -121,19 +120,6 @@ func createStream(t *testing.T, n *Node, name string, def catalog.Stream) catalo
 	return def.ID
 }
 
-// limitsOf returns the limits of a Stream that an EMIT to it carries.
-func limitsOf(def catalog.Stream) commitrequest.StreamLimits {
-	lim := commitrequest.StreamLimits{
-		MaxSize:          limitOf(def.HasMaxSize, def.MaxSizeBytes),
-		MaxSizePerTenant: limitOf(def.HasMaxSizePerTenant, def.MaxSizePerTenantBytes),
-		DropOldest:       def.OnFull == catalog.OnFullDropOldest,
-	}
-	if def.HasMaxAge {
-		lim.MaxAge = opt.Some(ids.DurationMicros(def.MaxAgeMicros))
-	}
-	return lim
-}
-
 // shardOf returns the Data Shard of the events of tenant, or of the events
 // with no tenant for "".
 func shardOf(n *Node, tenant string) *shardUnit {
@@ -213,7 +199,7 @@ func emitEvents(t *testing.T, n *Node, id catalog.ObjectID, def catalog.Stream, 
 	for i := range count {
 		var eid [16]byte
 		eid[0], eid[14], eid[15] = 0x01, byte(i>>8), byte(i)
-		ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: limitsOf(def), Event: logentry.StreamEvent{
+		ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: adjudicatorLimits(def.Limits()), Event: logentry.StreamEvent{
 			EventID: eid, HasTenant: tenant != "", TenantTypeID: testTenantType, Tenant: tenant, Payload: eventPayload(t, def.Schema, tenant, []byte(fmt.Sprintf("event %d", i))),
 		}})
 	}
@@ -231,7 +217,7 @@ func emitScheduled(t *testing.T, n *Node, id catalog.ObjectID, def catalog.Strea
 		var eid [16]byte
 		eid[0], eid[1], eid[14], eid[15] = 0x02, byte(at.Unix()), byte(i>>8), byte(i)
 		ops = append(ops, commitrequest.StreamEmit{
-			Stream: logentry.StreamID(id), Limits: limitsOf(def),
+			Stream: logentry.StreamID(id), Limits: adjudicatorLimits(def.Limits()),
 			Event:    logentry.StreamEvent{EventID: eid, HasTenant: tenant != "", TenantTypeID: testTenantType, Tenant: tenant, Payload: eventPayload(t, def.Schema, tenant, []byte(fmt.Sprintf("later %d", i)))},
 			Schedule: commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: ids.EpochMicros(at.UnixMicro()), LatestMicros: math.MaxInt64, Token: uint64(i)},
 		})

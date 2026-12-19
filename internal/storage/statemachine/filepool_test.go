@@ -228,13 +228,13 @@ func TestOneFilePoolBoundsTheOpenFilesOfTheLayers(t *testing.T) {
 			t.Errorf("Close of the Columnar Store: %v", err)
 		}
 	})
-	colDefs := []columnar.Column{{ID: 1, Kind: colpart.KindInt64}}
+	colDefs := []colpart.Column{{ID: 1, Kind: colpart.KindInt64}}
 	i := 0
-	infos, err := cols.BuildSeal(table, colDefs, func(r *columnar.Row) (bool, error) {
+	infos, err := cols.BuildSeal(table, colDefs, func(r *colpart.Row) (bool, error) {
 		if i == parts {
 			return false, nil
 		}
-		*r = columnar.Row{EncTenant: fmt.Appendf(nil, "t%04d", i), RowID: 1, PK: []byte("pk"), Values: []columnar.Value{{Int64: int64(i)}}}
+		*r = colpart.Row{EncTenant: fmt.Appendf(nil, "t%04d", i), RowID: 1, PK: []byte("pk"), Values: []colpart.Value{{Int64: int64(i)}}}
 		i++
 		return true, nil
 	})

@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -66,6 +67,45 @@ func NewStream(id ObjectID) *Stream {
 
 // Object returns the kind and the ID of the Stream.
 func (s *Stream) Object() NameTarget { return NameTarget{Kind: KindStream, ID: s.ID} }
+
+// Limits is the limits of the events of a Stream, a Queue, or a Schedule, as
+// the Adjudicator keeps them on each shard.
+type Limits struct {
+	// MaxAge is how long a Stream keeps an event after it became visible.
+	MaxAge opt.Val[ids.DurationMicros]
+	// MaxSize is the most bytes of events that the object keeps on a shard,
+	// and MaxSizePerTenant the most that it keeps for one tenant.
+	MaxSize          opt.Val[uint64]
+	MaxSizePerTenant opt.Val[uint64]
+	// DropOldest is true when an EMIT that a size limit has no room for
+	// deletes the oldest events, and false when it is rejected.
+	DropOldest bool
+	// IsQueue is true for a Queue and a Schedule, and IsSchedule for a
+	// Schedule.
+	IsQueue, IsSchedule bool
+}
+
+// Limits returns the limits of the events of s.
+func (s *Stream) Limits() Limits {
+	l := Limits{
+		MaxSize:          sizeLimit(s.HasMaxSize, s.MaxSizeBytes),
+		MaxSizePerTenant: sizeLimit(s.HasMaxSizePerTenant, s.MaxSizePerTenantBytes),
+		DropOldest:       s.OnFull == OnFullDropOldest,
+	}
+	if s.HasMaxAge {
+		l.MaxAge = opt.Some(ids.DurationMicros(s.MaxAgeMicros))
+	}
+	return l
+}
+
+// sizeLimit returns the size limit bytes when has is true, and no limit
+// otherwise.
+func sizeLimit(has bool, bytes uint64) opt.Val[uint64] {
+	if !has {
+		return opt.None[uint64]()
+	}
+	return opt.Some(bytes)
+}
 
 // Clone returns a copy of s that a change can edit while s stays as it is.
 func (s *Stream) Clone() *Stream {

@@ -12,7 +12,6 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -20,7 +19,6 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
 
 type catalogDelta struct {
@@ -197,34 +195,7 @@ func (s *CatalogSyncer) droppedObject(key []byte) ([]logentry.Mutation, ids.Obje
 	case *catalog.Schedule:
 		consumerID = d.ID
 	}
-	return dropMutations(d), consumerID, nil
-}
-
-// dropMutations returns the mutations that delete the keys of the Stream,
-// the Consumer, the Queue, or the Schedule d from a Data Shard when its
-// definition is deleted, or none for another object. A Queue has the keys
-// of a Stream and of a Consumer, both with its object ID, and a Schedule
-// also the state of its automatic firing.
-func dropMutations(d catalog.Descriptor) []logentry.Mutation {
-	switch d := d.(type) {
-	case *catalog.Stream:
-		return streamDropMutations(d.ID)
-	case *catalog.Consumer:
-		return consumerDropMutations(d.ID)
-	case *catalog.Queue:
-		return append(streamDropMutations(d.ID), consumerDropMutations(d.ID)...)
-	case *catalog.Schedule:
-		return slices.Concat(streamDropMutations(d.ID), consumerDropMutations(d.ID),
-			[]logentry.Mutation{logentry.TableDelete{Key: streamkey.ScheduleStateKey(d.ID)}})
-	}
-	return nil
-}
-
-// consumerDropMutations returns the mutation that deletes the state of the
-// Consumer or the Queue id from a Data Shard.
-func consumerDropMutations(id catalog.ObjectID) []logentry.Mutation {
-	state := consumerkey.ConsumerStateGroupSpan(id)
-	return []logentry.Mutation{logentry.TableDeleteRange{Lower: state.Start, Upper: state.End}}
+	return catalog.DropMutations(d), consumerID, nil
 }
 
 func (s *CatalogSyncer) deltasFor(cur, target logentry.LSN) ([]catalogDelta, bool) {
@@ -462,108 +433,54 @@ func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version l
 		ChangesCatalog:       true,
 		TargetCatalogVersion: opt.Some(ids.CatalogVersion(version)),
 	}
-	adj, err := sh.leading()
-	if err != nil {
-		return err
-	}
-	for {
-		ans, err := adj.Commit(ctx, req)
-		if err != nil {
-			return err
-		}
-		switch ans.Kind {
-		case commitrequest.Aborted:
+	_, err = shardCommitter{
+		sh:    sh,
+		build: func(context.Context) (commitrequest.Request, bool, error) { return req, true, nil },
+		aborted: func(ans commitrequest.Answer) error {
 			req.Snapshot = ans.LSN
-			continue
-		case commitrequest.BuildAgain:
+			return nil
+		},
+		buildAgain: func(ctx context.Context, ans commitrequest.Answer) (bool, error) {
 			if err := waitShardAppliedLSN(ctx, sh, max(sh.log.CommittedLSN(), ans.Catalog)); err != nil {
-				return err
+				return false, err
 			}
 			cur := sh.catalogVersion()
-			if cur >= version {
-				return nil
-			}
 			req.BaseCatalogVersion = ids.CatalogVersion(cur)
-			continue
-		case commitrequest.Unknown:
-			return ans.Err
-		case commitrequest.Committed:
-		}
-		defer adj.Release(ans.Ticket)
-		if err := waitShardAppliedLSN(ctx, sh, ans.LSN); err != nil {
-			return err
-		}
-		// The change can add a Consumer, or change where it starts, and
-		// the pass of the transitions backfills it.
-		s.node.transitions.wake()
-		return nil
-	}
+			return cur < version, nil
+		},
+		committed: func(ctx context.Context, ans commitrequest.Answer) error {
+			if err := waitShardAppliedLSN(ctx, sh, ans.LSN); err != nil {
+				return err
+			}
+			// The change can add a Consumer, or change where it starts,
+			// and the pass of the transitions backfills it.
+			s.node.transitions.wake()
+			return nil
+		},
+		unknown: unknownErr,
+	}.commit(ctx)
+	return err
 }
 
 // scheduleLiquidations returns the ScheduleLiquidate operations of the
 // change of the catalog mutations on the Global Shard sh, whose state has
-// the catalog before the change. A Schedule that the state has not paused
-// gets one, with its rule in the state, up to its new anchor when the change
-// gives it a new rule. One that the change pauses gets one with the rule of
-// the change, up to its paused time. So the scheduled times of each rule
-// that passed while it was in force, and that no tick took, are counted in
-// the entry that ends the rule, also when the Global Shard catches up by
-// the difference of two catalogs.
+// the catalog before the change, as catalog.ScheduleLiquidations gives them.
 func scheduleLiquidations(sh *shardUnit, mutations []logentry.Mutation) ([]commitrequest.StreamOp, error) {
-	var v *statemachine.View
-	defer func() {
-		if v != nil {
-			_ = v.Close()
-		}
-	}()
-	var ops []commitrequest.StreamOp
-	for _, m := range mutations {
-		put, ok := m.(logentry.TablePut)
-		if !ok || !bytes.HasPrefix(put.Key, keys.Descriptor.Tag()) {
-			continue
-		}
-		id, err := catalog.DecodeDescriptorKey(put.Key)
-		if err != nil {
-			return nil, err
-		}
-		d, err := catalog.DecodeDescriptor(id, put.Value)
-		if err != nil {
-			return nil, err
-		}
-		next, ok := d.(*catalog.Schedule)
-		if !ok {
-			continue
-		}
-		if v == nil {
-			if v, err = sh.machine.Views().View(); err != nil {
-				return nil, err
-			}
-		}
-		d, found, err := catalog.Get(v.Get).Descriptor(id)
-		if err != nil {
-			return nil, err
-		}
-		old, ok := d.(*catalog.Schedule)
-		if !found || !ok || old.Paused {
-			continue
-		}
-		oldAnchor, err := old.CommittedAnchor()
-		if err != nil {
-			return nil, err
-		}
-		nextAnchor, err := next.CommittedAnchor()
-		if err != nil {
-			return nil, err
-		}
-		if nextAnchor != oldAnchor {
-			ops = append(ops, commitrequest.ScheduleLiquidate{
-				Schedule: id, OldCron: old.Cron, OldTimeZone: old.TimeZone, OldAnchorMicros: oldAnchor, UpToMicros: nextAnchor,
-			})
-		}
-		if next.Paused {
-			ops = append(ops, commitrequest.ScheduleLiquidate{
-				Schedule: id, OldCron: next.Cron, OldTimeZone: next.TimeZone, OldAnchorMicros: nextAnchor, UpToMicros: ids.EpochMicros(next.PausedAtMicros),
-			})
+	v, err := sh.machine.Views().View()
+	if err != nil {
+		return nil, err
+	}
+	ls, err := catalog.ScheduleLiquidations(v.Get, mutations)
+	if cerr := v.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return nil, err
+	}
+	ops := make([]commitrequest.StreamOp, len(ls))
+	for i, l := range ls {
+		ops[i] = commitrequest.ScheduleLiquidate{
+			Schedule: l.Schedule, OldCron: l.OldCron, OldTimeZone: l.OldTimeZone, OldAnchorMicros: l.OldAnchorMicros, UpToMicros: l.UpToMicros,
 		}
 	}
 	return ops, nil
@@ -711,115 +628,19 @@ func (s *CatalogSyncer) syncFromDiff(ctx context.Context, sh *shardUnit, target 
 		return nil
 	}
 
-	metaCatalog := make(map[string][]byte)
-	shCatalog := make(map[string][]byte)
-	for _, k := range keys.Kinds() {
-		if !k.Catalog() {
-			continue
-		}
-		if err := metaView.Scan(k.Tag(), k.End(), func(key, value []byte) error {
-			metaCatalog[string(key)] = bytes.Clone(value)
-			return nil
-		}); err != nil {
-			return err
-		}
-		if err := shView.Scan(k.Tag(), k.End(), func(key, value []byte) error {
-			shCatalog[string(key)] = bytes.Clone(value)
-			return nil
-		}); err != nil {
-			return err
-		}
+	changes, err := catalog.Diff(metaView.Scan, shView.Scan)
+	if err != nil {
+		return err
 	}
-
-	var mutations []logentry.Mutation
-	var allKeys []string
-	seen := make(map[string]bool, len(metaCatalog)+len(shCatalog))
-	for k := range metaCatalog {
-		seen[k] = true
-		allKeys = append(allKeys, k)
-	}
-	for k := range shCatalog {
-		if !seen[k] {
-			allKeys = append(allKeys, k)
-		}
-	}
-	slices.Sort(allKeys)
-
 	skipDropped := defectOn(defectSyncFromDiffSkipsDroppedSpans)
-	for _, k := range allKeys {
-		mv, inMeta := metaCatalog[k]
-		sv, inSh := shCatalog[k]
-		switch {
-		case inMeta && (!inSh || !bytes.Equal(mv, sv)):
-			mutations = append(mutations, logentry.TablePut{Key: []byte(k), Value: mv})
-			if inSh && !skipDropped {
-				dropped, err := changedTableSpans([]byte(k), sv, mv)
-				if err != nil {
-					return err
-				}
-				mutations = append(mutations, dropped...)
-			}
-		case !inMeta && inSh:
-			kb := []byte(k)
-			mutations = append(mutations, logentry.TableDelete{Key: kb})
-			if !skipDropped && bytes.HasPrefix(kb, keys.Descriptor.Tag()) {
-				id, err := catalog.DecodeDescriptorKey(kb)
-				if err == nil {
-					if d, derr := catalog.DecodeDescriptor(id, sv); derr == nil {
-						if _, ok := d.(*catalog.Table); ok {
-							for _, span := range catalog.TableSpans(id) {
-								mutations = append(mutations, logentry.TableDeleteRange{
-									Lower: span.Start,
-									Upper: span.End,
-								})
-							}
-						}
-						mutations = append(mutations, dropMutations(d)...)
-					}
-				}
-			}
+	var mutations []logentry.Mutation
+	for _, c := range changes {
+		mutations = append(mutations, c.Change)
+		if !skipDropped {
+			mutations = append(mutations, c.Dropped...)
 		}
 	}
-
 	return s.applyDelta(ctx, sh, metaVer, mutations)
-}
-
-// changedTableSpans returns the deletes of the ranges of the keys that the
-// change of the definition of a table at the descriptor key key, from the
-// value before to the value after, takes away, as catalog.DroppedSpans gives
-// them, or none when key is not the descriptor key of a table. A Data Shard
-// that catches up by the difference of two catalogs so removes the keys that
-// the entries of the DDL between them removed.
-func changedTableSpans(key, before, after []byte) ([]logentry.Mutation, error) {
-	if !bytes.HasPrefix(key, keys.Descriptor.Tag()) {
-		return nil, nil
-	}
-	id, err := catalog.DecodeDescriptorKey(key)
-	if err != nil {
-		return nil, err
-	}
-	old, err := catalog.DecodeDescriptor(id, before)
-	if err != nil {
-		return nil, err
-	}
-	def, err := catalog.DecodeDescriptor(id, after)
-	if err != nil {
-		return nil, err
-	}
-	oldTable, ok := old.(*catalog.Table)
-	newTable, isTable := def.(*catalog.Table)
-	if !ok || !isTable {
-		return nil, nil
-	}
-	spans, err := catalog.DroppedSpans(oldTable, newTable)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]logentry.Mutation, len(spans))
-	for i, span := range spans {
-		out[i] = logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}
-	}
-	return out, nil
 }
 
 func waitShardApplied(ctx context.Context, sh *shardUnit) error {

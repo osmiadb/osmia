@@ -90,21 +90,10 @@ var magic = [8]byte{'O', 'S', 'M', 'C', 'P', 'A', 'R', '1'}
 // crcTable is the table of CRC-32C.
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
 
-// Column is a user column of a .cpart file.
-type Column struct {
-	// ID is the column ID: it does not change for the life of the column.
-	ID uint64
-	// Kind is the layout of the values of the column.
-	Kind colpart.Kind
-	// Scale is the scale of the values of a DECIMAL column. A writer puts
-	// it in each chunk of the column. A header does not hold it.
-	Scale uint8
-}
-
 // header is the header of a .cpart file.
 type header struct {
 	table uint64
-	cols  []Column
+	cols  []colpart.Column
 }
 
 // headerSize returns the bytes of a header of n columns.
@@ -146,10 +135,10 @@ func readHeader(b []byte) (*header, int, error) {
 	if v := binary.LittleEndian.Uint32(b[8:]); v != formatVersion {
 		return nil, 0, fmt.Errorf("the file has the format version %d, and this build reads only the format version %d", v, formatVersion)
 	}
-	h := &header{table: binary.LittleEndian.Uint64(b[12:]), cols: make([]Column, n)}
+	h := &header{table: binary.LittleEndian.Uint64(b[12:]), cols: make([]colpart.Column, n)}
 	for i := range h.cols {
 		at := headerFixed + headerColumn*i
-		c := Column{ID: binary.LittleEndian.Uint64(b[at:]), Kind: colpart.Kind(b[at+8])}
+		c := colpart.Column{ID: binary.LittleEndian.Uint64(b[at:]), Kind: colpart.Kind(b[at+8])}
 		if c.Kind <= colpart.KindInvalid || c.Kind > colpart.KindString {
 			return nil, 0, fmt.Errorf("the column %d has the kind %d, which is no kind", c.ID, c.Kind)
 		}

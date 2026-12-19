@@ -120,7 +120,7 @@ func clientEmit(sh *shardUnit, id catalog.ObjectID, def catalog.Stream) func(lsn
 		var eid [16]byte
 		eid[0] = 0x05
 		return commitrequest.Request{Snapshot: lsn, BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), StreamOps: []commitrequest.StreamOp{
-			commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: limitsOf(def), Event: logentry.StreamEvent{EventID: eid, Payload: []byte("client")}},
+			commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: adjudicatorLimits(def.Limits()), Event: logentry.StreamEvent{EventID: eid, Payload: []byte("client")}},
 		}}
 	}
 }
@@ -132,7 +132,7 @@ func emitOne(t *testing.T, sh *shardUnit, id catalog.ObjectID, def catalog.Strea
 	var eid [16]byte
 	eid[0], eid[15] = 0x07, i
 	commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), StreamOps: []commitrequest.StreamOp{
-		commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: limitsOf(def), Event: logentry.StreamEvent{EventID: eid, Payload: []byte("event")}},
+		commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: adjudicatorLimits(def.Limits()), Event: logentry.StreamEvent{EventID: eid, Payload: []byte("event")}},
 	}})
 }
 
@@ -146,7 +146,7 @@ func emitAt(t *testing.T, sh *shardUnit, id catalog.ObjectID, def catalog.Stream
 		var eid [16]byte
 		eid[0], eid[15] = 0x06, byte(i)
 		ops = append(ops, commitrequest.StreamEmit{
-			Stream: logentry.StreamID(id), Limits: limitsOf(def),
+			Stream: logentry.StreamID(id), Limits: adjudicatorLimits(def.Limits()),
 			Event:    logentry.StreamEvent{EventID: eid, Payload: []byte("later")},
 			Schedule: commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: ids.EpochMicros(at.UnixMicro()), LatestMicros: math.MaxInt64, Token: uint64(i)},
 		})

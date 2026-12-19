@@ -1,5 +1,6 @@
 // Package colpart holds the types that the Columnar Store and the Query
-// Processor share to read the columnar projection of a table: the batch of
+// Processor share to write and read the columnar projection of a table: the
+// columns and the rows that a build of .cpart files writes, the batch of
 // rows that a scan of a .cpart file fills, and the read-only views of the
 // .cpart files that a snapshot pins.
 //

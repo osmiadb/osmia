@@ -26,7 +26,7 @@ const scrubChunk = 64 << 10
 // Scrub fails with diskerr.ErrDataCorrupted, and calls OnCorrupt of the
 // Store, when a check fails or the file cannot be read. It returns the error
 // of fn as it is.
-func Scrub(pv colpart.PartView, want []Column, fn func(r *Row, present []bool) error) error {
+func Scrub(pv colpart.PartView, want []colpart.Column, fn func(r *colpart.Row, present []bool) error) error {
 	p, ok := pv.(*part)
 	if !ok {
 		return fmt.Errorf("scrub a .cpart file: %T is not a file of a columnar store", pv)
@@ -36,7 +36,7 @@ func Scrub(pv colpart.PartView, want []Column, fn func(r *Row, present []bool) e
 	}
 	src := &rewriteSource{p: p, want: want}
 	present := make([]bool, len(want))
-	var r Row
+	var r colpart.Row
 	var buf []byte
 	for rg := range p.rgs {
 		var sys [sysChunks]*block
@@ -112,10 +112,10 @@ func (p *part) checkBytes() error {
 // FileColumns returns the columns of the .cpart file pv, a file of a
 // Snapshot or of a build of a Store, in increasing order of their IDs. A
 // DECIMAL column has the scale 0: each chunk holds its scale.
-func FileColumns(pv colpart.PartView) ([]Column, error) {
+func FileColumns(pv colpart.PartView) ([]colpart.Column, error) {
 	p, ok := pv.(*part)
 	if !ok {
 		return nil, fmt.Errorf("read the columns of a .cpart file: %T is not a file of a columnar store", pv)
 	}
-	return append([]Column(nil), p.h.cols...), nil
+	return append([]colpart.Column(nil), p.h.cols...), nil
 }

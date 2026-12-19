@@ -29,7 +29,7 @@ type PlannedUniquePred struct {
 // PlannedLinkExpr describes a planned single- or multi-hop cross-link predicate.
 type PlannedLinkExpr struct {
 	Hops         []PlannedLinkHop
-	TargetWhere  *BitmapExpr
+	TargetWhere  BitmapPredicate
 	TargetUnique *PlannedUniquePred
 	IsNull       bool
 }
@@ -84,7 +84,7 @@ func attachCrossLinkOrder(t *bind.Table, bp *BitmapPlan, order []bind.SortKey, p
 		if !keyOrdered {
 			return false
 		}
-		var nullChildren []*BitmapExpr
+		var nullChildren []BitmapPredicate
 		for i, cp := range hop.ColPos {
 			if i == 0 || !t.Def.Columns[cp].Type.Nullable() {
 				continue
@@ -93,14 +93,14 @@ func attachCrossLinkOrder(t *bind.Table, bp *BitmapPlan, order []bind.SortKey, p
 			if !ok {
 				return false
 			}
-			nullChildren = append(nullChildren, &BitmapExpr{Kind: scanplan.BitmapIsNull, Key: cbm.key, Pos: cp})
+			nullChildren = append(nullChildren, &IsNullPred{Key: cbm.key, Pos: cp})
 		}
 		if len(nullChildren) == 0 {
 			return false
 		}
 		extraNull := nullChildren[0]
 		if len(nullChildren) > 1 {
-			extraNull = &BitmapExpr{Kind: scanplan.BitmapOr, Children: nullChildren}
+			extraNull = &OrPred{Children: nullChildren}
 		}
 		bp.OrderBy = []scanplan.OrderCol[*ScanRead]{{
 			Key:        bm.key,
@@ -165,11 +165,14 @@ func buildPlannedLinkHop(origin bind.Table, hop bind.LinkHop) (PlannedLinkHop, b
 	if out.PKPrefix {
 		out.Cols = make([]scanplan.LinkCol[*ScanRead], len(hop.ColPos))
 		for i, pos := range hop.ColPos {
+			var access scanplan.LinkColSource[*ScanRead] = scanplan.LinkColPKPrefix[*ScanRead]{}
+			if isTenant(origin.Def.Columns[pos]) {
+				access = scanplan.LinkColTenant[*ScanRead]{}
+			}
 			out.Cols[i] = scanplan.LinkCol[*ScanRead]{
-				ColPos:      pos,
-				Key:         catalog.Key{Kind: catalog.PrimaryKeyKind},
-				IsTenantKey: isTenant(origin.Def.Columns[pos]),
-				Nullable:    origin.Def.Columns[pos].Type.Nullable(),
+				ColPos:   pos,
+				Nullable: origin.Def.Columns[pos].Type.Nullable(),
+				Access:   access,
 			}
 		}
 		return out, true
@@ -185,15 +188,18 @@ func buildPlannedLinkHop(origin bind.Table, hop bind.LinkHop) (PlannedLinkHop, b
 	for i, pos := range hop.ColPos {
 		col := origin.Def.Columns[pos]
 		if isTenant(col) {
-			out.Cols[i] = scanplan.LinkCol[*ScanRead]{ColPos: pos, IsTenantKey: true, Nullable: col.Type.Nullable()}
+			out.Cols[i] = scanplan.LinkCol[*ScanRead]{
+				ColPos:   pos,
+				Nullable: col.Type.Nullable(),
+				Access:   scanplan.LinkColTenant[*ScanRead]{},
+			}
 			continue
 		}
 		if col.ID == solePK {
 			out.Cols[i] = scanplan.LinkCol[*ScanRead]{
 				ColPos:   pos,
-				Key:      catalog.Key{Kind: catalog.PrimaryKeyKind},
-				IsSolePK: true,
 				Nullable: col.Type.Nullable(),
+				Access:   scanplan.LinkColSolePK[*ScanRead]{},
 			}
 			continue
 		}
@@ -203,8 +209,10 @@ func buildPlannedLinkHop(origin bind.Table, hop bind.LinkHop) (PlannedLinkHop, b
 		}
 		out.Cols[i] = scanplan.LinkCol[*ScanRead]{
 			ColPos:   pos,
-			Key:      catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(ix.ID)},
 			Nullable: col.Type.Nullable(),
+			Access: scanplan.LinkColIndex[*ScanRead]{
+				Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(ix.ID)},
+			},
 		}
 	}
 	return out, true
@@ -251,8 +259,8 @@ func resolveLinkChain(lc *bind.LinkColumn, t *bind.Table, positive bool) (hops [
 	return planned, cur, targetPos, false, localHop, multiShortcutNullable, true
 }
 
-func buildNullableCompositeShortcutNull(def *catalog.Table, hop bind.LinkHop, bmCols map[int]bitmapCol) *BitmapExpr {
-	var children []*BitmapExpr
+func buildNullableCompositeShortcutNull(def *catalog.Table, hop bind.LinkHop, bmCols map[int]bitmapCol) BitmapPredicate {
+	var children []BitmapPredicate
 	for _, cp := range hop.ColPos {
 		if !def.Columns[cp].Type.Nullable() {
 			continue
@@ -261,7 +269,7 @@ func buildNullableCompositeShortcutNull(def *catalog.Table, hop bind.LinkHop, bm
 		if !ok {
 			return nil
 		}
-		children = append(children, &BitmapExpr{Kind: scanplan.BitmapIsNull, Key: bm.key, Pos: cp})
+		children = append(children, &IsNullPred{Key: bm.key, Pos: cp})
 	}
 	if len(children) == 0 {
 		return nil
@@ -269,7 +277,7 @@ func buildNullableCompositeShortcutNull(def *catalog.Table, hop bind.LinkHop, bm
 	if len(children) == 1 {
 		return children[0]
 	}
-	return &BitmapExpr{Kind: scanplan.BitmapOr, Children: children}
+	return &OrPred{Children: children}
 }
 
 func extractTargetUnique(target *bind.Table, targetPos int, col Column, isNull bool, exact bool) *PlannedUniquePred {
@@ -289,7 +297,7 @@ func extractTargetUnique(target *bind.Table, targetPos int, col Column, isNull b
 	return nil
 }
 
-func extractLinkCompare(lc *bind.LinkColumn, colOp syntax.BinaryOp, val *bind.Expr, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) *BitmapExpr {
+func extractLinkCompare(lc *bind.LinkColumn, colOp syntax.BinaryOp, val *bind.Expr, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
 	hops, target, targetPos, localShortcut, _, multiShortcutNullable, ok := resolveLinkChain(lc, t, !exact)
 	if !ok {
 		return nil
@@ -311,16 +319,16 @@ func extractLinkCompare(lc *bind.LinkColumn, colOp syntax.BinaryOp, val *bind.Ex
 		if tw == nil {
 			return nil
 		}
-		return &BitmapExpr{Kind: scanplan.BitmapLink, Link: &PlannedLinkExpr{Hops: hops, TargetWhere: tw}}
+		return &LinkPred{Link: &PlannedLinkExpr{Hops: hops, TargetWhere: tw}}
 	}
 	tu := extractTargetUnique(&target, targetPos, compareColumn(colOp, val), false, exact)
 	if tu == nil {
 		return nil
 	}
-	return &BitmapExpr{Kind: scanplan.BitmapLink, Link: &PlannedLinkExpr{Hops: hops, TargetUnique: tu}}
+	return &LinkPred{Link: &PlannedLinkExpr{Hops: hops, TargetUnique: tu}}
 }
 
-func extractLinkBetween(lc *bind.LinkColumn, loVal, hiVal *bind.Expr, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) *BitmapExpr {
+func extractLinkBetween(lc *bind.LinkColumn, loVal, hiVal *bind.Expr, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
 	hops, target, targetPos, localShortcut, _, multiShortcutNullable, ok := resolveLinkChain(lc, t, !exact)
 	if !ok {
 		return nil
@@ -342,7 +350,7 @@ func extractLinkBetween(lc *bind.LinkColumn, loVal, hiVal *bind.Expr, t *bind.Ta
 		if tw == nil {
 			return nil
 		}
-		return &BitmapExpr{Kind: scanplan.BitmapLink, Link: &PlannedLinkExpr{Hops: hops, TargetWhere: tw}}
+		return &LinkPred{Link: &PlannedLinkExpr{Hops: hops, TargetWhere: tw}}
 	}
 	col := Column{
 		Lower: []scanplan.Bound[*bind.Expr]{{Value: loVal, Inclusive: true}},
@@ -352,19 +360,19 @@ func extractLinkBetween(lc *bind.LinkColumn, loVal, hiVal *bind.Expr, t *bind.Ta
 	if tu == nil {
 		return nil
 	}
-	return &BitmapExpr{Kind: scanplan.BitmapLink, Link: &PlannedLinkExpr{Hops: hops, TargetUnique: tu}}
+	return &LinkPred{Link: &PlannedLinkExpr{Hops: hops, TargetUnique: tu}}
 }
 
-func extractLinkIn(lc *bind.LinkColumn, vals []*bind.Expr, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) *BitmapExpr {
-	return extractLinkEqual(lc, t, bmCols, hasBM, pkKey, exact, Column{Equal: [][]*bind.Expr{vals}}, func(pos int, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) *BitmapExpr {
+func extractLinkIn(lc *bind.LinkColumn, vals []*bind.Expr, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
+	return extractLinkEqual(lc, t, bmCols, hasBM, pkKey, exact, Column{Equal: []EqConstraint{{Values: vals}}}, func(pos int, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
 		return extractInLeaf(pos, vals, bmCols, hasBM, pkKey)
 	})
 }
 
 // extractLinkInArray returns the leaf of has(arr, <link>...<col>), as
 // extractLinkIn does for IN.
-func extractLinkInArray(lc *bind.LinkColumn, arr *bind.Expr, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) *BitmapExpr {
-	return extractLinkEqual(lc, t, bmCols, hasBM, pkKey, exact, Column{Arrays: []*bind.Expr{arr}}, func(pos int, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) *BitmapExpr {
+func extractLinkInArray(lc *bind.LinkColumn, arr *bind.Expr, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
+	return extractLinkEqual(lc, t, bmCols, hasBM, pkKey, exact, Column{Arrays: []*bind.Expr{arr}}, func(pos int, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
 		return extractInArrayLeaf(pos, arr, bmCols, hasBM, pkKey)
 	})
 }
@@ -372,7 +380,7 @@ func extractLinkInArray(lc *bind.LinkColumn, arr *bind.Expr, t *bind.Table, bmCo
 // extractLinkEqual returns the leaf of a condition of equality on the
 // column lc of a link: leaf gives the leaf of the condition on a column of
 // a table, and col its condition on a unique key of the target.
-func extractLinkEqual(lc *bind.LinkColumn, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool, col Column, leaf func(pos int, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) *BitmapExpr) *BitmapExpr {
+func extractLinkEqual(lc *bind.LinkColumn, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool, col Column, leaf func(pos int, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate) BitmapPredicate {
 	hops, target, targetPos, localShortcut, _, multiShortcutNullable, ok := resolveLinkChain(lc, t, !exact)
 	if !ok {
 		return nil
@@ -392,16 +400,16 @@ func extractLinkEqual(lc *bind.LinkColumn, t *bind.Table, bmCols map[int]bitmapC
 		if tw == nil {
 			return nil
 		}
-		return &BitmapExpr{Kind: scanplan.BitmapLink, Link: &PlannedLinkExpr{Hops: hops, TargetWhere: tw}}
+		return &LinkPred{Link: &PlannedLinkExpr{Hops: hops, TargetWhere: tw}}
 	}
 	tu := extractTargetUnique(&target, targetPos, col, false, exact)
 	if tu == nil {
 		return nil
 	}
-	return &BitmapExpr{Kind: scanplan.BitmapLink, Link: &PlannedLinkExpr{Hops: hops, TargetUnique: tu}}
+	return &LinkPred{Link: &PlannedLinkExpr{Hops: hops, TargetUnique: tu}}
 }
 
-func extractLinkInQuery(lc *bind.LinkColumn, queryExpr *bind.Expr, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) *BitmapExpr {
+func extractLinkInQuery(lc *bind.LinkColumn, queryExpr *bind.Expr, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
 	hops, target, targetPos, localShortcut, _, multiShortcutNullable, ok := resolveLinkChain(lc, t, !exact)
 	if !ok {
 		return nil
@@ -423,17 +431,17 @@ func extractLinkInQuery(lc *bind.LinkColumn, queryExpr *bind.Expr, t *bind.Table
 		if tw == nil {
 			return nil
 		}
-		return &BitmapExpr{Kind: scanplan.BitmapLink, Link: &PlannedLinkExpr{Hops: hops, TargetWhere: tw}}
+		return &LinkPred{Link: &PlannedLinkExpr{Hops: hops, TargetWhere: tw}}
 	}
 	col := Column{Queries: []*bind.Expr{queryExpr}}
 	tu := extractTargetUnique(&target, targetPos, col, false, exact)
 	if tu == nil {
 		return nil
 	}
-	return &BitmapExpr{Kind: scanplan.BitmapLink, Link: &PlannedLinkExpr{Hops: hops, TargetUnique: tu}}
+	return &LinkPred{Link: &PlannedLinkExpr{Hops: hops, TargetUnique: tu}}
 }
 
-func extractLinkIsNull(lc *bind.LinkColumn, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) *BitmapExpr {
+func extractLinkIsNull(lc *bind.LinkColumn, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
 	hops, target, targetPos, localShortcut, localHop, multiShortcutNullable, ok := resolveLinkChain(lc, t, false)
 	if !ok {
 		return nil
@@ -445,7 +453,7 @@ func extractLinkIsNull(lc *bind.LinkColumn, t *bind.Table, bmCols map[int]bitmap
 	if tHasBM {
 		tBMCols := bitmapColumns(target.Def)
 		tPKKey := pkAndUniqueKeyDefs(target.Def)[0]
-		var tw *BitmapExpr
+		var tw BitmapPredicate
 		if multiShortcutNullable {
 			tw = buildNullableCompositeShortcutNull(target.Def, localHop, tBMCols)
 		} else {
@@ -454,20 +462,20 @@ func extractLinkIsNull(lc *bind.LinkColumn, t *bind.Table, bmCols map[int]bitmap
 		if tw == nil {
 			return nil
 		}
-		return &BitmapExpr{Kind: scanplan.BitmapLink, Link: &PlannedLinkExpr{Hops: hops, TargetWhere: tw, IsNull: true}}
+		return &LinkPred{Link: &PlannedLinkExpr{Hops: hops, TargetWhere: tw, IsNull: true}}
 	}
 	if multiShortcutNullable {
 		return nil
 	}
-	col := Column{Equal: [][]*bind.Expr{nil}}
+	col := Column{Equal: []EqConstraint{{IsNull: true}}}
 	tu := extractTargetUnique(&target, targetPos, col, true, exact)
 	if tu == nil {
 		return nil
 	}
-	return &BitmapExpr{Kind: scanplan.BitmapLink, Link: &PlannedLinkExpr{Hops: hops, TargetUnique: tu, IsNull: true}}
+	return &LinkPred{Link: &PlannedLinkExpr{Hops: hops, TargetUnique: tu, IsNull: true}}
 }
 
-func extractLinkHas(kind scanplan.BitmapExprKind, lc *bind.LinkColumn, val *bind.Expr, t *bind.Table, exact bool) *BitmapExpr {
+func extractLinkHas(op hasOp, lc *bind.LinkColumn, val *bind.Expr, t *bind.Table, exact bool) BitmapPredicate {
 	hops, target, targetPos, localShortcut, _, _, ok := resolveLinkChain(lc, t, !exact)
 	if !ok || localShortcut {
 		return nil
@@ -476,11 +484,11 @@ func extractLinkHas(kind scanplan.BitmapExprKind, lc *bind.LinkColumn, val *bind
 		return nil
 	}
 	tBMCols := bitmapColumns(target.Def)
-	tw := extractHasLeaf(kind, targetPos, val, tBMCols)
+	tw := extractHasLeaf(op, targetPos, val, tBMCols)
 	if tw == nil {
 		return nil
 	}
-	return &BitmapExpr{Kind: scanplan.BitmapLink, Link: &PlannedLinkExpr{Hops: hops, TargetWhere: tw}}
+	return &LinkPred{Link: &PlannedLinkExpr{Hops: hops, TargetWhere: tw}}
 }
 
 func sameLinkPath(a, b []PlannedLinkHop) bool {

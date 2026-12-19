@@ -71,14 +71,14 @@ type BitmapPageOptions struct {
 	// OrderExcludeNull excludes NULL entries from the 0x00 walk.
 	OrderExcludeNull bool
 	// Where optionally filters rows by a 3-valued bitmap predicate.
-	Where *BitmapExpr
+	Where BitmapPredicate
 	// LazyLinks optionally filters rows with adaptive cross-link predicates.
 	LazyLinks []AdaptiveLinkPred
 	// ExtraNullWhere optionally identifies additional row IDs that belong to
 	// the NULL group (used for nullable composite PK-shortcut ORDER BY such as
 	// ORDER BY s.milestone.project_id where milestone_no IS NULL short-circuits
 	// the expression to NULL). It takes no ThenBy.
-	ExtraNullWhere *BitmapExpr
+	ExtraNullWhere BitmapPredicate
 	// OrderSource attributes 0x00 range reads on OrderIndexID for OCC.
 	OrderSource catalog.ReadSource
 	// RowSource attributes row_id_map, table_row, and 0x01 reads for OCC.

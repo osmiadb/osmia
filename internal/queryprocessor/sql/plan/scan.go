@@ -200,7 +200,7 @@ type HopReadGroup struct {
 type BitmapPlan struct {
 	// Where is the extracted 3-valued bitmap predicate, or nil when the bitmap
 	// plan is used solely for Priority 3 ORDER BY scanning.
-	Where *BitmapExpr
+	Where BitmapPredicate
 	// OrderBy holds the scalar single-column bitmap indexes of the first
 	// columns of ORDER BY, by whose values the scan gives its rows. It is
 	// empty when the scan does not give its rows in the order of indexes:
@@ -227,8 +227,8 @@ type BitmapPlan struct {
 	CrossLinkOrder *CrossLinkOrderBy
 	// ExtraNullWhere is non-nil when ORDER BY leads with a 1-hop nullable
 	// composite PK-shortcut link column (e.g. s.milestone.project_id) and holds
-	// the union of BitmapIsNull on the other nullable constituent columns.
-	ExtraNullWhere *BitmapExpr
+	// the union of IsNullPred on the other nullable constituent columns.
+	ExtraNullWhere BitmapPredicate
 	// KeyOrdered is true when the scan emits rows already in ORDER BY order
 	// (or reverse order for paginated OrderByKey && OrderPKDesc).
 	KeyOrdered bool
@@ -246,45 +246,6 @@ type BitmapPlan struct {
 	HopReads []HopReadGroup
 }
 
-// BitmapExpr is a planned 3-valued bitmap predicate tree holding bound
-// expressions evaluated by the executor at scan start.
-type BitmapExpr struct {
-	Kind scanplan.BitmapExprKind
-	// Optional is 1 + the index of the OPTIONAL item of the WHERE term from
-	// which the subtree comes, and 0 for a subtree of a required term. A run
-	// that omits the item skips the subtree as TRUE under the top-level AND.
-	Optional int
-	// Exact is true for a BitmapNotDistinct under NOT.
-	Exact  bool
-	Key    catalog.Key
-	Pos    int
-	Source *ScanRead
-	Value  *bind.Expr
-	Values []*bind.Expr
-	Lower  []scanplan.Bound[*bind.Expr]
-	Upper  []scanplan.Bound[*bind.Expr]
-	// Arith holds the comparisons of arithmetic that bound a BitmapRange,
-	// besides Lower and Upper.
-	Arith []*ArithBound
-	// KeyRange holds the ranges of a BitmapPK or a BitmapUnique on the
-	// first KeyRangeCols columns of its key. Key is the key of a
-	// BitmapUnique, and Pos the first column of that key.
-	KeyRange     Range
-	KeyRangeCols int
-	// FoldsIndex is true for a BitmapPK or BitmapUnique that a fold of a
-	// key prefix made from the leaf of a single-column bitmap index, among
-	// others: the index takes part in WHERE, though the scan does not read
-	// it.
-	FoldsIndex bool
-	Link       *PlannedLinkExpr
-	Children   []*BitmapExpr
-	// TupleAt holds, for each child of a BitmapTupleInQuery, the place in
-	// the tuples of the query of the value of its column.
-	TupleAt []int
-	// Semi is the semi-join of a BitmapSemiJoin.
-	Semi *bind.SemiJoin
-}
-
 // Range is the primary key or UNIQUE key that a non-bitmap scan reads with,
 // and its ranges: the rows whose first len(Columns) columns of the key meet
 // the conditions of their element of Columns. Each element but the last has a
@@ -294,21 +255,29 @@ type Range struct {
 	Columns []Column
 }
 
+// EqConstraint holds one condition of equality on a column of a primary key
+// or UNIQUE key: IS NULL when IsNull is true, or '=' / IN (Values) when
+// IsNull is false. An empty Values slice with IsNull false is SQL IN (), which
+// matches no row (including NULL).
+type EqConstraint struct {
+	IsNull bool
+	Values []*bind.Expr
+}
+
 // Column holds the conditions on one column of a primary key or UNIQUE key
 // that narrow the ranges of a scan. A value of the column meets them when it
 // is one of the values of each element of Equal, after each bound of Lower,
 // and before each bound of Upper.
 type Column struct {
-	// Equal holds the values of each condition of equality on the column:
-	// the value of '=', the values of the list of IN, and no value for IS
-	// NULL. Queries holds each condition of IN (<query>), of the form
+	// Equal holds each condition of equality on the column ('=', IN, or
+	// IS NULL). Queries holds each condition of IN (<query>), of the form
 	// bind.FormInQuery: the values of its query are the values of the
 	// condition. Arrays holds each condition has(<array>, <column>): the
 	// elements of the Array are the values of the condition, and a NULL
 	// Array makes it UNKNOWN. Same holds the value of each condition
 	// <column> IS NOT DISTINCT FROM <expr>, which is its one value, NULL
 	// included.
-	Equal        [][]*bind.Expr
+	Equal        []EqConstraint
 	Queries      []*bind.Expr
 	Arrays       []*bind.Expr
 	Same         []*bind.Expr
@@ -356,7 +325,7 @@ func (s *Scan) keyOrder() (cols []keyColumn, one []bool) {
 	k := keys[i]
 	one = make([]bool, len(t.Def.Columns))
 	for j, c := range s.Range.Columns {
-		if len(c.Same) > 0 || slices.ContainsFunc(c.Equal, func(xs []*bind.Expr) bool { return len(xs) <= 1 }) {
+		if len(c.Same) > 0 || slices.ContainsFunc(c.Equal, func(eq EqConstraint) bool { return eq.IsNull || len(eq.Values) <= 1 }) {
 			one[k.columns[j].pos] = true
 		}
 	}
@@ -418,8 +387,8 @@ func (s *Scan) topRead() int {
 	case b.CrossLinkOrder != nil && b.CrossLinkOrder.Hop.PKSource != nil:
 		top = b.CrossLinkOrder.Hop.PKSource
 	case b.CrossLinkOrder != nil:
-		if i := slices.IndexFunc(b.CrossLinkOrder.Hop.Cols, func(c scanplan.LinkCol[*ScanRead]) bool { return c.Source != nil }); i >= 0 {
-			top = b.CrossLinkOrder.Hop.Cols[i].Source
+		if i := slices.IndexFunc(b.CrossLinkOrder.Hop.Cols, func(c scanplan.LinkCol[*ScanRead]) bool { return c.ReadSource() != nil }); i >= 0 {
+			top = b.CrossLinkOrder.Hop.Cols[i].ReadSource()
 		}
 	}
 	if top == nil || top == b.PKSource {
@@ -509,7 +478,7 @@ func chooseScan(t bind.Table, tableAt int, where *bind.Expr, settled []*bind.Exp
 
 	bmCols := bitmapColumns(t.Def)
 	hasBM := catalog.HasBitmapIndexes(t.Def)
-	var bmWhere *BitmapExpr
+	var bmWhere BitmapPredicate
 	rest := slices.DeleteFunc(slices.Clone(conds), func(x *bind.Expr) bool { return slices.Contains(settled, x) })
 	plain, semis := splitSemis(rest, &t, at, bmCols, hasBM, pkKey)
 	if len(plain) == 1 {

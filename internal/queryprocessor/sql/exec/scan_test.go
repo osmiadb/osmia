@@ -2,14 +2,15 @@ package exec
 
 import (
 	"errors"
+	"reflect"
 	"slices"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -212,9 +213,9 @@ func TestTheValuesOfARangeFollowTheirConditions(t *testing.T) {
 	}
 }
 
-// evalBitmapExpr preserves NULL elements in IN lists (for 3-valued NOT), sets
-// NullOperand for NULL has_any/has_all arguments, and falls back to
-// scanplan.BitmapAllRows when evaluating a fixed expression fails at runtime.
+// evalBitmapExpr preserves NULL elements in IN lists (for 3-valued NOT), maps
+// NULL has_any/has_all arguments to opt.None, and falls back to
+// access.AllRowsPred when evaluating a fixed expression fails at runtime.
 func TestEvalBitmapExprSemanticsAndFallback(t *testing.T) {
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	r := &run{acct: acct}
@@ -224,33 +225,91 @@ func TestEvalBitmapExprSemanticsAndFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if inExpr.Kind != scanplan.BitmapIn || len(inExpr.Values) != 2 || !inExpr.Values[1].IsNull() {
-		t.Fatalf("IN ('x', NULL) = %+v, want BitmapIn preserving NULL element", inExpr)
+	inPred, ok := inExpr.(access.InPred)
+	if !ok || len(inPred.Values) != 2 || !inPred.Values[1].IsNull() {
+		t.Fatalf("IN ('x', NULL) = %T (%+v), want access.InPred preserving NULL element", inExpr, inExpr)
 	}
 
 	nullAny, err := r.evalBitmapExpr(bitmapPlanOf(t, "has_any(e, NULL)").Where, nil, env, func() *account.Statement { return acct }, nil, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if nullAny.Kind != scanplan.BitmapHasAny || !nullAny.NullOperand {
-		t.Fatalf("has_any(e, NULL) = %+v, want BitmapHasAny with NullOperand=true", nullAny)
+	hasAnyPred, ok := nullAny.(access.HasAnyPred)
+	if !ok || hasAnyPred.Values.IsSome() {
+		t.Fatalf("has_any(e, NULL) = %T (%+v), want access.HasAnyPred with Values=opt.None", nullAny, nullAny)
 	}
 
-	// Runtime error (1 / 0) in a leaf falls back to BitmapAllRows so per-row
+	// Runtime error (1 / 0) in a leaf falls back to AllRowsPred so per-row
 	// WHERE preserves short-circuit error semantics.
 	divZero, err := r.evalBitmapExpr(bitmapPlanOf(t, "n = 1 / 0").Where, nil, env, func() *account.Statement { return acct }, nil, true)
 	if err != nil {
 		t.Fatalf("evalBitmapExpr(n = 1 / 0) failed instead of falling back: %v", err)
 	}
-	if divZero.Kind != scanplan.BitmapAllRows {
-		t.Fatalf("evalBitmapExpr(n = 1 / 0).Kind = %v, want BitmapAllRows", divZero.Kind)
+	if _, ok := divZero.(access.AllRowsPred); !ok {
+		t.Fatalf("evalBitmapExpr(n = 1 / 0) = %T, want access.AllRowsPred", divZero)
+	}
+}
+
+// plan.BitmapPredicateCases excludes all executor-only variants, and
+// access.BitmapPredicateCases excludes all planner-only variants.
+func TestBitmapPredicateIRSeparation(t *testing.T) {
+	planType := reflect.TypeFor[plan.BitmapPredicateCases[struct{}]]()
+	for _, forbidden := range []string{"IsNotNull", "AllRows", "IsTrue"} {
+		if _, ok := planType.FieldByName(forbidden); ok {
+			t.Errorf("plan.BitmapPredicateCases contains executor-only variant %s", forbidden)
+		}
+	}
+	accessType := reflect.TypeFor[access.BitmapPredicateCases[struct{}]]()
+	for _, forbidden := range []string{"InQuery", "NotDistinct", "InArray", "TupleInQuery", "SemiJoin"} {
+		if _, ok := accessType.FieldByName(forbidden); ok {
+			t.Errorf("access.BitmapPredicateCases contains planner-only variant %s", forbidden)
+		}
+	}
+}
+
+// EqConstraint distinguishes IS NULL (IsNull: true) from an empty value list
+// (IsNull: false, len(Values) == 0) in both equalValues and evalRange3VL.
+func TestEqConstraintIsNullVsEmptyValues(t *testing.T) {
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	r := &run{acct: acct}
+	env := &bind.Env{Work: acct}
+	scope := acct.Scope()
+	defer scope.Release()
+
+	nullVS, ok, err := equalValues(plan.EqConstraint{IsNull: true}, nil, env, func() *account.Statement { return scope }, &rangeBuffer{})
+	if err != nil || !ok || len(nullVS) != 1 || !nullVS[0].IsNull() {
+		t.Fatalf("equalValues(IsNull) = %v, %t, %v; want [NULL], true, nil", nullVS, ok, err)
+	}
+	emptyVS, ok, err := equalValues(plan.EqConstraint{}, nil, env, func() *account.Statement { return scope }, &rangeBuffer{})
+	if err != nil || !ok || len(emptyVS) != 0 {
+		t.Fatalf("equalValues(empty) = %v, %t, %v; want [], true, nil", emptyVS, ok, err)
 	}
 
-	// The kinds that only the executor emits are not planned kinds.
-	for _, kind := range []scanplan.BitmapExprKind{scanplan.BitmapIsNotNull, scanplan.BitmapAllRows, scanplan.BitmapIsTrue} {
-		if _, err := r.evalBitmapExpr(&plan.BitmapExpr{Kind: kind}, nil, env, func() *account.Statement { return acct }, nil, true); err == nil {
-			t.Errorf("evalBitmapExpr of kind %d succeeded, want an error", kind)
-		}
+	isNullPR := plan.Range{Columns: []plan.Column{{Equal: []plan.EqConstraint{{IsNull: true}}}}}
+	krNull, failed, err := r.evalRange3VL(isNullPR, nil, env, func() *account.Statement { return scope }, true)
+	if err != nil || failed {
+		t.Fatalf("evalRange3VL(IsNull) failed=%t err=%v", failed, err)
+	}
+	mRange, ok := krNull.match().(access.KeyMatchRange)
+	if !ok || len(mRange.Range.Columns) != 1 || len(mRange.Range.Columns[0].Equal) != 1 || len(mRange.Range.Columns[0].Equal[0]) != 1 || !mRange.Range.Columns[0].Equal[0][0].IsNull() {
+		t.Fatalf("evalRange3VL(IsNull).match() = %T (%+v), want KeyMatchRange with [NULL]", krNull.match(), krNull.match())
+	}
+
+	emptyPR := plan.Range{Columns: []plan.Column{{Equal: []plan.EqConstraint{{Values: []*bind.Expr{}}}}}}
+	krEmpty, failed, err := r.evalRange3VL(emptyPR, nil, env, func() *account.Statement { return scope }, true)
+	if err != nil || failed {
+		t.Fatalf("evalRange3VL(empty) failed=%t err=%v", failed, err)
+	}
+	if _, ok := krEmpty.match().(access.KeyMatchEmptyFalse); !ok {
+		t.Fatalf("evalRange3VL(empty).match() = %T, want KeyMatchEmptyFalse", krEmpty.match())
+	}
+
+	krPKNull, failed, err := r.evalRange3VL(isNullPR, nil, env, func() *account.Statement { return scope }, false)
+	if err != nil || failed {
+		t.Fatalf("evalRange3VL(IsNull, allowNullEq=false) failed=%t err=%v", failed, err)
+	}
+	if _, ok := krPKNull.match().(access.KeyMatchEmptyNullUnknown); !ok {
+		t.Fatalf("evalRange3VL(IsNull, allowNullEq=false).match() = %T, want KeyMatchEmptyNullUnknown", krPKNull.match())
 	}
 }
 

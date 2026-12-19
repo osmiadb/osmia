@@ -523,7 +523,7 @@ func TestAColumnarScanGivesTheRowsOfAScanOfTheKVStore(t *testing.T) {
 // row_id_map and no row. An unordered scan reads many candidates of the KV
 // Store in the order of their keys, with no read of the row_id_map.
 func TestABitmapScanReadsTheSealedRowsFromTheFiles(t *testing.T) {
-	where := &access.BitmapExpr{Kind: scanplan.BitmapRange, IndexID: 2, Source: colSource("score"), Lower: []scanplan.Bound[types.Value]{{Value: types.Int64Value(100), Inclusive: true}}, Upper: []scanplan.Bound[types.Value]{{Value: types.Int64Value(700)}}}
+	where := access.RangePred{IndexID: 2, Source: colSource("score"), Lower: []scanplan.Bound[types.Value]{{Value: types.Int64Value(100), Inclusive: true}}, Upper: []scanplan.Bound[types.Value]{{Value: types.Int64Value(700)}}}
 	var cols []int
 	scan := func(tx *txn.Tx, tbl access.Table, col bool, unordered bool) []scanned {
 		t.Helper()
@@ -751,7 +751,7 @@ func TestAWideBitmapScanGivesAChangedSealedRowOnce(t *testing.T) {
 	tbl := w.tbl
 	tbl.Tenant = a
 	cols := []int{colTenant, colID, colStatus, colScore, colRatio}
-	where := &access.BitmapExpr{Kind: scanplan.BitmapRange, IndexID: 2, Source: colSource("score"), Lower: []scanplan.Bound[types.Value]{{Value: types.Int64Value(100), Inclusive: true}}, Upper: []scanplan.Bound[types.Value]{{Value: types.Int64Value(700)}}}
+	where := access.RangePred{IndexID: 2, Source: colSource("score"), Lower: []scanplan.Bound[types.Value]{{Value: types.Int64Value(100), Inclusive: true}}, Upper: []scanplan.Bound[types.Value]{{Value: types.Int64Value(700)}}}
 	sealed := w.proj.Sealed(w.tbl.Def.ID, w.kt(a))
 	// update sets the score of the first sealed row of a whose score is in
 	// the range to 500.
@@ -834,7 +834,7 @@ func TestABitmapScanReadsTheFilesOfATenantInTheOrderOfItsRowIDs(t *testing.T) {
 	tbl := w.tbl
 	tbl.Tenant = b
 	cols := []int{colTenant, colID, colStatus, colScore, colRatio}
-	where := &access.BitmapExpr{Kind: scanplan.BitmapRange, IndexID: 2, Source: colSource("score"), Lower: []scanplan.Bound[types.Value]{{Value: types.Int64Value(0), Inclusive: true}}}
+	where := access.RangePred{IndexID: 2, Source: colSource("score"), Lower: []scanplan.Bound[types.Value]{{Value: types.Int64Value(0), Inclusive: true}}}
 	scan := func(tx *txn.Tx, col bool) []scanned {
 		t.Helper()
 		opts := access.BitmapScanOptions{Where: where, RowSource: colSource("rows"), Columns: cols}

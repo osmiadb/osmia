@@ -22,7 +22,7 @@ func (d *countedDriver) PullUpTo(limit uint64) (bool, error) {
 	return d.keys <= limit, nil
 }
 
-func (d *countedDriver) Pullback() (*BitmapExpr, error) {
+func (d *countedDriver) Pullback() (BitmapPredicate, error) {
 	d.pullBacks++
 	d.pulled = true
 	return nil, nil

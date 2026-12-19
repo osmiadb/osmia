@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -71,8 +72,8 @@ func values(pr plan.Range, left []types.Value, env *bind.Env, acct func() *accou
 		}
 		var col access.Column
 		first := len(buf.equal)
-		for _, xs := range c.Equal {
-			vs, ok, err := equalValues(xs, left, env, acct, buf)
+		for _, eq := range c.Equal {
+			vs, ok, err := equalValues(eq, left, env, acct, buf)
 			switch {
 			case err != nil:
 				return access.Range{}, false, err
@@ -236,19 +237,18 @@ func lazySemi(x *bind.Expr, env *bind.Env) (bool, error) {
 }
 
 // equalValues returns the values of a condition of equality for the row
-// left, in the environment env: NULL for IS NULL, which has no expression,
-// and the values of the expressions xs of '=' and of IN that are not NULL.
-// ok is false when the evaluation of one of them fails: the condition then
-// narrows nothing. It counts a list of more than one value in the account
-// that acct gives. It appends the values to the values of buf, and returns
-// them in a slice of it.
-func equalValues(xs []*bind.Expr, left []types.Value, env *bind.Env, acct func() *account.Statement, buf *rangeBuffer) (vs []types.Value, ok bool, err error) {
+// left, in the environment env: NULL for IS NULL, and the values of the
+// expressions of '=' and of IN that are not NULL. ok is false when the
+// evaluation of one of them fails: the condition then narrows nothing. It
+// counts a list of more than one value in the account that acct gives. It
+// appends the values to the values of buf, and returns them in a slice of it.
+func equalValues(eq plan.EqConstraint, left []types.Value, env *bind.Env, acct func() *account.Statement, buf *rangeBuffer) (vs []types.Value, ok bool, err error) {
 	first := len(buf.values)
-	if xs == nil {
+	if eq.IsNull {
 		buf.values = append(buf.values, types.Null())
 		return buf.values[first:len(buf.values):len(buf.values)], true, nil
 	}
-	for _, x := range xs {
+	for _, x := range eq.Values {
 		v, err := x.Eval(left, env)
 		if err != nil {
 			buf.values = buf.values[:first]
@@ -259,7 +259,7 @@ func equalValues(xs []*bind.Expr, left []types.Value, env *bind.Env, acct func()
 		}
 	}
 	vs = buf.values[first:len(buf.values):len(buf.values)]
-	if len(xs) > 1 {
+	if len(eq.Values) > 1 {
 		if err := acct().Hold(account.ValuesMemorySize(vs)); err != nil {
 			return nil, false, err
 		}
@@ -292,284 +292,390 @@ func arrayValues(x *bind.Expr, left []types.Value, env *bind.Env, acct func() *a
 	return vs, true, nil
 }
 
-// evalBitmapExpr evaluates all fixed bound expressions in a planned BitmapExpr
-// tree into an access.BitmapExpr ready for access.EvalBitmap. If evaluating a
-// fixed expression fails at runtime (and the statement account has not failed),
-// that leaf falls back to scanplan.BitmapAllRows so per-row WHERE evaluation
-// preserves short-circuit error semantics.
-func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.Env, acct func() *account.Statement, baseRowSource catalog.ReadSource, baseHasBM bool) (*access.BitmapExpr, error) {
-	fallback := func(leaf *plan.BitmapExpr) (*access.BitmapExpr, error) {
+// evalTopLevelBitmap separates top-level SemiJoinPred conjuncts into semi
+// drivers and lowers all remaining conjuncts to an executable
+// access.BitmapPredicate.
+func (r *run) evalTopLevelBitmap(e plan.BitmapPredicate, left []types.Value, env *bind.Env, acct func() *account.Statement, baseRowSource catalog.ReadSource, baseHasBM bool) (local access.BitmapPredicate, semis []*semiDriver, err error) {
+	if e == nil {
+		return nil, nil, nil
+	}
+	conjuncts := []plan.BitmapPredicate{e}
+	if and, ok := asPlanAnd(e); ok {
+		conjuncts = and.Children
+	}
+	var plain []plan.BitmapPredicate
+	for _, ch := range conjuncts {
+		if sj, ok := asPlanSemiJoin(ch); ok {
+			semis = append(semis, &semiDriver{
+				r:         r,
+				s:         sj.Semi,
+				env:       env,
+				leaf:      sj.Leaf,
+				left:      left,
+				acct:      acct,
+				rowSource: baseRowSource,
+				hasBM:     baseHasBM,
+			})
+			continue
+		}
+		plain = append(plain, ch)
+	}
+	switch len(plain) {
+	case 0:
+		return nil, semis, nil
+	case 1:
+		local, err = r.evalBitmapExpr(plain[0], left, env, acct, baseRowSource, baseHasBM)
+		return local, semis, err
+	}
+	children := make([]access.BitmapPredicate, len(plain))
+	for i, ch := range plain {
+		ev, err := r.evalBitmapExpr(ch, left, env, acct, baseRowSource, baseHasBM)
+		if err != nil {
+			return nil, nil, err
+		}
+		children[i] = ev
+	}
+	return access.AndPred{Children: children}, semis, nil
+}
+
+// evalBitmapExpr evaluates all fixed bound expressions in a planned
+// BitmapPredicate tree into an executable access.BitmapPredicate. If
+// evaluating a fixed expression fails at runtime (and the statement account
+// has not failed), that leaf falls back to access.AllRowsPred so per-row
+// WHERE evaluation preserves short-circuit error semantics.
+func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bind.Env, acct func() *account.Statement, baseRowSource catalog.ReadSource, baseHasBM bool) (access.BitmapPredicate, error) {
+	fallback := func(src catalog.ReadSource) (access.BitmapPredicate, error) {
 		if err := r.acct.Pass(0); err != nil {
 			return nil, err
 		}
-		return &access.BitmapExpr{Kind: scanplan.BitmapAllRows, Source: leaf.Source}, nil
+		return access.AllRowsPred{Source: src}, nil
 	}
-	switch e.Kind {
-	case scanplan.BitmapAnd, scanplan.BitmapOr, scanplan.BitmapNot:
-		ch := make([]*access.BitmapExpr, len(e.Children))
-		for i, c := range e.Children {
-			ev, err := r.evalBitmapExpr(c, left, env, acct, baseRowSource, baseHasBM)
+	var out access.BitmapPredicate
+	err := plan.MatchBitmapPredicate(e, plan.BitmapPredicateCases[error]{
+		Optional: func(p *plan.OptionalPred) error {
+			var err error
+			out, err = r.evalBitmapExpr(p.Pred, left, env, acct, baseRowSource, baseHasBM)
+			return err
+		},
+		And: func(p *plan.AndPred) error {
+			ch := make([]access.BitmapPredicate, len(p.Children))
+			for i, c := range p.Children {
+				ev, err := r.evalBitmapExpr(c, left, env, acct, baseRowSource, baseHasBM)
+				if err != nil {
+					return err
+				}
+				ch[i] = ev
+			}
+			out = access.AndPred{Children: ch}
+			return nil
+		},
+		Or: func(p *plan.OrPred) error {
+			ch := make([]access.BitmapPredicate, len(p.Children))
+			for i, c := range p.Children {
+				ev, err := r.evalBitmapExpr(c, left, env, acct, baseRowSource, baseHasBM)
+				if err != nil {
+					return err
+				}
+				ch[i] = ev
+			}
+			out = access.OrPred{Children: ch}
+			return nil
+		},
+		Not: func(p *plan.NotPred) error {
+			ev, err := r.evalBitmapExpr(p.Child, left, env, acct, baseRowSource, baseHasBM)
 			if err != nil {
-				return nil, err
+				return err
 			}
-			ch[i] = ev
-		}
-		return &access.BitmapExpr{Kind: e.Kind, Children: ch}, nil
-
-	case scanplan.BitmapEq:
-		v, err := e.Value.Eval(left, env)
-		if err != nil {
-			return fallback(e)
-		}
-		return &access.BitmapExpr{Kind: scanplan.BitmapEq, IndexID: e.Key.ID, Source: e.Source, Value: v}, nil
-
-	case scanplan.BitmapIn:
-		vs := make([]types.Value, len(e.Values))
-		for i, x := range e.Values {
-			v, err := x.Eval(left, env)
+			out = access.NotPred{Child: ev}
+			return nil
+		},
+		Eq: func(p *plan.EqPred) error {
+			v, err := p.Value.Eval(left, env)
 			if err != nil {
-				return fallback(e)
+				out, err = fallback(p.Source)
+				return err
 			}
-			vs[i] = v
-		}
-		if len(vs) > 1 {
-			if err := acct().Hold(account.ValuesMemorySize(vs)); err != nil {
-				return nil, err
+			out = access.EqPred{IndexID: p.Key.ID, Source: p.Source, Value: v}
+			return nil
+		},
+		In: func(p *plan.InPred) error {
+			vs := make([]types.Value, len(p.Values))
+			for i, x := range p.Values {
+				v, err := x.Eval(left, env)
+				if err != nil {
+					out, err = fallback(p.Source)
+					return err
+				}
+				vs[i] = v
 			}
-		}
-		return &access.BitmapExpr{Kind: scanplan.BitmapIn, IndexID: e.Key.ID, Source: e.Source, Values: vs}, nil
-
-	case scanplan.BitmapInQuery:
-		vs, hasNull, err := e.Value.ValuesWithNull(env)
-		if err != nil {
-			return fallback(e)
-		}
-		if hasNull {
-			vs = append(vs, types.Null())
-		}
-		if len(vs) > 1 {
-			if err := acct().Hold(account.ValuesMemorySize(vs)); err != nil {
-				return nil, err
+			if len(vs) > 1 {
+				if err := acct().Hold(account.ValuesMemorySize(vs)); err != nil {
+					return err
+				}
 			}
-		}
-		return &access.BitmapExpr{Kind: scanplan.BitmapIn, IndexID: e.Key.ID, Source: e.Source, Values: vs}, nil
-
-	case scanplan.BitmapTupleInQuery:
-		return tupleInQueryLeaf(e, env, acct, fallback)
-
-	case scanplan.BitmapSemiJoin:
-		d := &semiDriver{r: r, s: e.Semi, env: env, leaf: e.Children[0], left: left, acct: acct, rowSource: baseRowSource, hasBM: baseHasBM}
-		return &access.BitmapExpr{Kind: scanplan.BitmapSemiJoin, Source: baseRowSource, Semi: d}, nil
-
-	case scanplan.BitmapRange:
-		lo := make([]scanplan.Bound[types.Value], 0, len(e.Lower))
-		for _, b := range e.Lower {
-			v, err := b.Value.Eval(left, env)
+			out = access.InPred{IndexID: p.Key.ID, Source: p.Source, Values: vs}
+			return nil
+		},
+		InQuery: func(p *plan.InQueryPred) error {
+			vs, hasNull, err := p.Query.ValuesWithNull(env)
 			if err != nil {
-				return fallback(e)
+				out, err = fallback(p.Source)
+				return err
 			}
-			lo = append(lo, scanplan.Bound[types.Value]{Value: v, Inclusive: b.Inclusive})
-		}
-		hi := make([]scanplan.Bound[types.Value], 0, len(e.Upper))
-		for _, b := range e.Upper {
-			v, err := b.Value.Eval(left, env)
+			if hasNull {
+				vs = append(vs, types.Null())
+			}
+			if len(vs) > 1 {
+				if err := acct().Hold(account.ValuesMemorySize(vs)); err != nil {
+					return err
+				}
+			}
+			out = access.InPred{IndexID: p.Key.ID, Source: p.Source, Values: vs}
+			return nil
+		},
+		TupleInQuery: func(p *plan.TupleInQueryPred) error {
+			var err error
+			out, err = tupleInQueryLeaf(p, env, acct, fallback)
+			return err
+		},
+		SemiJoin: func(*plan.SemiJoinPred) error {
+			return fmt.Errorf("unexpected nested SemiJoinPred")
+		},
+		Range: func(p *plan.RangePred) error {
+			lo := make([]scanplan.Bound[types.Value], 0, len(p.Lower))
+			for _, b := range p.Lower {
+				v, err := b.Value.Eval(left, env)
+				if err != nil {
+					out, err = fallback(p.Source)
+					return err
+				}
+				lo = append(lo, scanplan.Bound[types.Value]{Value: v, Inclusive: b.Inclusive})
+			}
+			hi := make([]scanplan.Bound[types.Value], 0, len(p.Upper))
+			for _, b := range p.Upper {
+				v, err := b.Value.Eval(left, env)
+				if err != nil {
+					out, err = fallback(p.Source)
+					return err
+				}
+				hi = append(hi, scanplan.Bound[types.Value]{Value: v, Inclusive: b.Inclusive})
+			}
+			if len(p.Arith) > 0 {
+				out = arithLeaf(p, lo, hi, left, env)
+				return nil
+			}
+			out = access.RangePred{IndexID: p.Key.ID, Source: p.Source, Lower: lo, Upper: hi}
+			return nil
+		},
+		IsNull: func(p *plan.IsNullPred) error {
+			out = access.IsNullPred{IndexID: p.Key.ID, Source: p.Source}
+			return nil
+		},
+		Has: func(p *plan.HasPred) error {
+			v, err := p.Value.Eval(left, env)
 			if err != nil {
-				return fallback(e)
+				out, err = fallback(p.Source)
+				return err
 			}
-			hi = append(hi, scanplan.Bound[types.Value]{Value: v, Inclusive: b.Inclusive})
-		}
-		if len(e.Arith) > 0 {
-			return arithLeaf(e, lo, hi, left, env), nil
-		}
-		return &access.BitmapExpr{Kind: scanplan.BitmapRange, IndexID: e.Key.ID, Source: e.Source, Lower: lo, Upper: hi}, nil
-
-	case scanplan.BitmapIsNull:
-		return &access.BitmapExpr{Kind: scanplan.BitmapIsNull, IndexID: e.Key.ID, Source: e.Source}, nil
-
-	case scanplan.BitmapHas:
-		v, err := e.Value.Eval(left, env)
-		if err != nil {
-			return fallback(e)
-		}
-		return &access.BitmapExpr{Kind: scanplan.BitmapHas, IndexID: e.Key.ID, Source: e.Source, Value: v}, nil
-
-	case scanplan.BitmapHasAny, scanplan.BitmapHasAll:
-		v, err := e.Value.Eval(left, env)
-		if err != nil {
-			return fallback(e)
-		}
-		if v.IsNull() {
-			return &access.BitmapExpr{Kind: e.Kind, IndexID: e.Key.ID, Source: e.Source, NullOperand: true}, nil
-		}
-		vs := v.Elems()
-		if len(vs) > 1 {
-			if err := acct().Hold(account.ValuesMemorySize(vs)); err != nil {
-				return nil, err
-			}
-		}
-		return &access.BitmapExpr{Kind: e.Kind, IndexID: e.Key.ID, Source: e.Source, Values: vs}, nil
-
-	case scanplan.BitmapNotDistinct:
-		v, err := e.Value.Eval(left, env)
-		if err != nil {
-			if err := r.acct.Pass(0); err != nil {
-				return nil, err
-			}
-			return &access.BitmapExpr{Kind: scanplan.BitmapAllRows, Source: baseRowSource}, nil
-		}
-		if v.IsNull() {
-			return r.evalBitmapExpr(e.Children[1], left, env, acct, baseRowSource, baseHasBM)
-		}
-		eq, err := r.evalBitmapExpr(e.Children[0], left, env, acct, baseRowSource, baseHasBM)
-		if err != nil || !e.Exact {
-			return eq, err
-		}
-		// Under NOT, the rows for which the equality is UNKNOWN are rows for
-		// which IS NOT DISTINCT FROM is FALSE. The rows of the table come
-		// under the read of the column, as for NOT (<col> = <value>), and
-		// under the read of the rows for a leaf of a link, which reads the
-		// table through no read of its own.
-		src := eq.Source
-		if src == nil {
-			src = baseRowSource
-		}
-		return &access.BitmapExpr{Kind: scanplan.BitmapIsTrue, Source: src, Children: []*access.BitmapExpr{eq}}, nil
-
-	case scanplan.BitmapInArray:
-		v, err := e.Value.Eval(left, env)
-		if err != nil {
-			return fallback(e)
-		}
-		if v.IsNull() {
-			return &access.BitmapExpr{Kind: scanplan.BitmapIn, IndexID: e.Key.ID, Source: e.Source, Values: []types.Value{types.Null()}}, nil
-		}
-		vs := v.Elems()
-		if len(vs) > 1 {
-			if err := acct().Hold(account.ValuesMemorySize(vs)); err != nil {
-				return nil, err
-			}
-		}
-		return &access.BitmapExpr{Kind: scanplan.BitmapIn, IndexID: e.Key.ID, Source: e.Source, Values: vs, NullUnknown: true}, nil
-
-	case scanplan.BitmapPK:
-		kr, failed, err := r.evalRange3VL(e.KeyRange, left, env, acct, false)
-		if err != nil {
-			return nil, err
-		}
-		if failed {
-			return fallback(e)
-		}
-		return &access.BitmapExpr{
-			Kind:        scanplan.BitmapPK,
-			Source:      e.Source,
-			KeyRange:    kr.rng,
-			KeyEmpty:    kr.empty,
-			KeyUnknown:  kr.unknown,
-			NullUnknown: !kr.nullFalse,
-		}, nil
-
-	case scanplan.BitmapUnique:
-		// The entries of a UNIQUE constraint hold NULL: IS NULL and IS NOT
-		// DISTINCT FROM NULL read its entries of NULL.
-		kr, failed, err := r.evalRange3VL(e.KeyRange, left, env, acct, true)
-		if err != nil {
-			return nil, err
-		}
-		if failed {
-			return fallback(e)
-		}
-		return &access.BitmapExpr{
-			Kind:        scanplan.BitmapUnique,
-			Source:      e.Source,
-			KeyRange:    kr.rng,
-			KeyEmpty:    kr.empty,
-			KeyUnknown:  kr.unknown,
-			NullUnknown: !kr.nullFalse,
-		}, nil
-
-	case scanplan.BitmapLink:
-		hops := r.accessLinkHops(e.Link.Hops)
-		le := &access.BitmapLinkExpr{
-			Hops:   hops,
-			IsNull: e.Link.IsNull,
-		}
-		if e.Link.TargetWhere != nil {
-			lastHop := e.Link.Hops[len(e.Link.Hops)-1]
-			tw, err := r.evalBitmapExpr(e.Link.TargetWhere, left, env, acct, lastHop.TargetPKSource, true)
+			out = access.HasPred{IndexID: p.Key.ID, Source: p.Source, Value: v}
+			return nil
+		},
+		HasAny: func(p *plan.HasAnyPred) error {
+			v, err := p.Value.Eval(left, env)
 			if err != nil {
-				return nil, err
+				out, err = fallback(p.Source)
+				return err
 			}
-			le.TargetExpr = tw
-		}
-		if e.Link.TargetUnique != nil {
-			tu := e.Link.TargetUnique
-			kr, failed, err := r.evalRange3VL(tu.Range, left, env, acct, true)
+			if v.IsNull() {
+				out = access.HasAnyPred{IndexID: p.Key.ID, Source: p.Source, Values: opt.None[[]types.Value]()}
+				return nil
+			}
+			vs := v.Elems()
+			if len(vs) > 1 {
+				if err := acct().Hold(account.ValuesMemorySize(vs)); err != nil {
+					return err
+				}
+			}
+			out = access.HasAnyPred{IndexID: p.Key.ID, Source: p.Source, Values: opt.Some(vs)}
+			return nil
+		},
+		HasAll: func(p *plan.HasAllPred) error {
+			v, err := p.Value.Eval(left, env)
 			if err != nil {
-				return nil, err
+				out, err = fallback(p.Source)
+				return err
+			}
+			if v.IsNull() {
+				out = access.HasAllPred{IndexID: p.Key.ID, Source: p.Source, Values: opt.None[[]types.Value]()}
+				return nil
+			}
+			vs := v.Elems()
+			if len(vs) > 1 {
+				if err := acct().Hold(account.ValuesMemorySize(vs)); err != nil {
+					return err
+				}
+			}
+			out = access.HasAllPred{IndexID: p.Key.ID, Source: p.Source, Values: opt.Some(vs)}
+			return nil
+		},
+		NotDistinct: func(p *plan.NotDistinctPred) error {
+			v, err := p.Value.Eval(left, env)
+			if err != nil {
+				out, err = fallback(baseRowSource)
+				return err
+			}
+			if v.IsNull() {
+				out, err = r.evalBitmapExpr(p.Null, left, env, acct, baseRowSource, baseHasBM)
+				return err
+			}
+			eq, err := r.evalBitmapExpr(p.Eq, left, env, acct, baseRowSource, baseHasBM)
+			if err != nil || !p.UnderNot {
+				out = eq
+				return err
+			}
+			// Under NOT, the rows for which the equality is UNKNOWN are rows
+			// for which IS NOT DISTINCT FROM is FALSE. The rows of the table
+			// come under the read of the column, as for NOT (<col> = <value>),
+			// and under the read of the rows for a leaf of a link, which reads
+			// the table through no read of its own.
+			src := accessPredSource(eq)
+			if src == nil {
+				src = baseRowSource
+			}
+			out = access.IsTruePred{Source: src, Child: eq}
+			return nil
+		},
+		InArray: func(p *plan.InArrayPred) error {
+			v, err := p.Array.Eval(left, env)
+			if err != nil {
+				out, err = fallback(p.Source)
+				return err
+			}
+			if v.IsNull() {
+				out = access.InPred{IndexID: p.Key.ID, Source: p.Source, Values: []types.Value{types.Null()}}
+				return nil
+			}
+			vs := v.Elems()
+			if len(vs) == 0 {
+				out = access.InEmptyArrayPred{IndexID: p.Key.ID, Source: p.Source}
+				return nil
+			}
+			if len(vs) > 1 {
+				if err := acct().Hold(account.ValuesMemorySize(vs)); err != nil {
+					return err
+				}
+			}
+			out = access.InPred{IndexID: p.Key.ID, Source: p.Source, Values: vs}
+			return nil
+		},
+		PK: func(p *plan.PKPred) error {
+			kr, failed, err := r.evalRange3VL(p.KeyRange, left, env, acct, false)
+			if err != nil {
+				return err
 			}
 			if failed {
-				if baseHasBM {
-					return &access.BitmapExpr{Kind: scanplan.BitmapAllRows, Source: baseRowSource}, nil
+				out, err = fallback(p.Source)
+				return err
+			}
+			out = access.PKPred{Source: p.Source, Match: kr.match()}
+			return nil
+		},
+		Unique: func(p *plan.UniquePred) error {
+			// The entries of a UNIQUE constraint hold NULL: IS NULL and IS NOT
+			// DISTINCT FROM NULL read its entries of NULL.
+			kr, failed, err := r.evalRange3VL(p.KeyRange, left, env, acct, true)
+			if err != nil {
+				return err
+			}
+			if failed {
+				out, err = fallback(p.Source)
+				return err
+			}
+			out = access.UniquePred{Key: p.Key, Source: p.Source, Match: kr.match()}
+			return nil
+		},
+		Link: func(p *plan.LinkPred) error {
+			hops := r.accessLinkHops(p.Link.Hops)
+			le := access.BitmapLinkExpr{
+				Hops:   hops,
+				IsNull: p.Link.IsNull,
+			}
+			if p.Link.TargetWhere != nil {
+				lastHop := p.Link.Hops[len(p.Link.Hops)-1]
+				tw, err := r.evalBitmapExpr(p.Link.TargetWhere, left, env, acct, lastHop.TargetPKSource, true)
+				if err != nil {
+					return err
+				}
+				le.TargetExpr = tw
+			}
+			if p.Link.TargetUnique != nil {
+				tu := p.Link.TargetUnique
+				kr, failed, err := r.evalRange3VL(tu.Range, left, env, acct, true)
+				if err != nil {
+					return err
+				}
+				if failed {
+					if baseHasBM {
+						out = access.AllRowsPred{Source: baseRowSource}
+						return nil
+					}
+					le.TargetUnique = &access.UniqueTargetPred{
+						Key:     tu.Range.Key,
+						Source:  tu.Source,
+						AllRows: true,
+					}
+					out = access.LinkPred{Link: le}
+					return nil
 				}
 				le.TargetUnique = &access.UniqueTargetPred{
-					Source:  tu.Source,
-					AllRows: true,
+					Key:    tu.Range.Key,
+					Source: tu.Source,
+					Match:  kr.match(),
+					IsNull: tu.IsNull,
 				}
-				return &access.BitmapExpr{Kind: scanplan.BitmapLink, Link: le}, nil
 			}
-			le.TargetUnique = &access.UniqueTargetPred{
-				Range:     kr.rng,
-				Source:    tu.Source,
-				Empty:     kr.empty,
-				Unknown:   kr.unknown,
-				NullFalse: kr.nullFalse,
-				IsNull:    tu.IsNull,
-			}
-		}
-		return &access.BitmapExpr{Kind: scanplan.BitmapLink, Link: le}, nil
-
-	case scanplan.BitmapIsNotNull, scanplan.BitmapAllRows, scanplan.BitmapIsTrue:
-		return nil, fmt.Errorf("planned bitmap expression has kind %d, which the planner does not emit", e.Kind)
-	}
-	return nil, fmt.Errorf("unknown planned bitmap expression kind %d", e.Kind)
+			out = access.LinkPred{Link: le}
+			return nil
+		},
+	})
+	return out, err
 }
 
-// tupleInQueryLeaf lowers the BitmapTupleInQuery e: the OR, over the
-// tuples of its query without NULL, of the AND of the BitmapEq of its
-// children with the values of the tuple. A query without such a tuple
-// gives the BitmapIn of no value, which no row matches. A run of the query
-// that fails narrows nothing, as fallback does for a leaf, under the read
-// of the first child.
-func tupleInQueryLeaf(e *plan.BitmapExpr, env *bind.Env, acct func() *account.Statement, fallback func(*plan.BitmapExpr) (*access.BitmapExpr, error)) (*access.BitmapExpr, error) {
-	first := e.Children[0]
-	vs, err := e.Value.Values(env)
+// tupleInQueryLeaf lowers the TupleInQueryPred p: the OR, over the tuples of
+// its query without NULL, of the AND of EqPreds for its columns with the
+// values of the tuple. A query without such a tuple gives an empty InPred,
+// which no row matches. A run of the query that fails narrows nothing, as
+// fallback does for a leaf, under the read of the first column.
+func tupleInQueryLeaf(p *plan.TupleInQueryPred, env *bind.Env, acct func() *account.Statement, fallback func(catalog.ReadSource) (access.BitmapPredicate, error)) (access.BitmapPredicate, error) {
+	first := p.Cols[0]
+	vs, err := p.Query.Values(env)
 	if err != nil {
-		return fallback(first)
+		return fallback(first.Source)
 	}
 	if len(vs) == 0 {
-		return &access.BitmapExpr{Kind: scanplan.BitmapIn, IndexID: first.Key.ID, Source: first.Source}, nil
+		return access.InPred{IndexID: first.Key.ID, Source: first.Source}, nil
 	}
 	if len(vs) > 1 {
 		if err := acct().Hold(account.ValuesMemorySize(vs)); err != nil {
 			return nil, err
 		}
 	}
-	ors := make([]*access.BitmapExpr, len(vs))
+	ors := make([]access.BitmapPredicate, len(vs))
 	for i, v := range vs {
 		fs := v.Fields()
-		ands := make([]*access.BitmapExpr, len(e.Children))
-		for j, ch := range e.Children {
-			ands[j] = &access.BitmapExpr{Kind: scanplan.BitmapEq, IndexID: ch.Key.ID, Source: ch.Source, Value: fs[e.TupleAt[j]]}
+		ands := make([]access.BitmapPredicate, len(p.Cols))
+		for j, col := range p.Cols {
+			ands[j] = access.EqPred{IndexID: col.Key.ID, Source: col.Source, Value: fs[col.TupleAt]}
 		}
 		ors[i] = ands[0]
 		if len(ands) > 1 {
-			ors[i] = &access.BitmapExpr{Kind: scanplan.BitmapAnd, Children: ands}
+			ors[i] = access.AndPred{Children: ands}
 		}
 	}
 	if len(ors) == 1 {
 		return ors[0], nil
 	}
-	return &access.BitmapExpr{Kind: scanplan.BitmapOr, Children: ors}, nil
+	return access.OrPred{Children: ors}, nil
 }
 
 // keyRange3VL is a range of a key that evalRange3VL evaluated. empty is
@@ -580,6 +686,19 @@ func tupleInQueryLeaf(e *plan.BitmapExpr, env *bind.Env, acct func() *account.St
 type keyRange3VL struct {
 	rng                       access.Range
 	empty, unknown, nullFalse bool
+}
+
+func (kr keyRange3VL) match() access.KeyMatch {
+	switch {
+	case kr.empty && kr.nullFalse:
+		return access.KeyMatchEmptyFalse{}
+	case kr.empty && kr.unknown:
+		return access.KeyMatchEmptyUnknown{}
+	case kr.empty:
+		return access.KeyMatchEmptyNullUnknown{}
+	default:
+		return access.KeyMatchRange{Range: kr.rng, NonMatchUnknown: kr.unknown}
+	}
 }
 
 func (r *run) evalRange3VL(pr plan.Range, left []types.Value, env *bind.Env, acct func() *account.Statement, allowNullEq bool) (kr keyRange3VL, failed bool, err error) {
@@ -610,8 +729,8 @@ func (r *run) evalRange3VL(pr plan.Range, left []types.Value, env *bind.Env, acc
 			continue
 		}
 		var col access.Column
-		for _, xs := range c.Equal {
-			if xs == nil {
+		for _, eq := range c.Equal {
+			if eq.IsNull {
 				if !allowNullEq {
 					kr.empty = true
 					continue
@@ -619,13 +738,13 @@ func (r *run) evalRange3VL(pr plan.Range, left []types.Value, env *bind.Env, acc
 				col.Equal = append(col.Equal, []types.Value{types.Null()})
 				continue
 			}
-			if len(xs) == 0 {
+			if len(eq.Values) == 0 {
 				kr.empty, kr.nullFalse = true, true
 				continue
 			}
 			var nonNull []types.Value
 			hasNull := false
-			for _, x := range xs {
+			for _, x := range eq.Values {
 				v, evalErr := x.Eval(left, env)
 				if evalErr != nil {
 					if perr := r.acct.Pass(0); perr != nil {
@@ -784,65 +903,111 @@ func readSource(s *plan.ScanRead) catalog.ReadSource {
 	return s
 }
 
-// splitTopLevelAdaptiveLinks separates top-level AND BitmapLink and
-// BitmapNot(BitmapLink) conjuncts into adaptive predicates evaluated by
+// splitTopLevelAdaptiveLinks separates top-level AND LinkPred and
+// NotPred(LinkPred) conjuncts into adaptive predicates evaluated by
 // comparing exact |B_local| vs |B_target|, leaving all other predicates in
 // localWhere.
-func splitTopLevelAdaptiveLinks(where *access.BitmapExpr) (localWhere *access.BitmapExpr, links []access.AdaptiveLinkPred) {
+func splitTopLevelAdaptiveLinks(where access.BitmapPredicate) (localWhere access.BitmapPredicate, links []access.AdaptiveLinkPred) {
 	if where == nil {
 		return nil, nil
 	}
-	var conjuncts []*access.BitmapExpr
-	if where.Kind == scanplan.BitmapAnd {
-		conjuncts = where.Children
-	} else {
-		conjuncts = []*access.BitmapExpr{where}
+	conjuncts := []access.BitmapPredicate{where}
+	if and, ok := asAccessAnd(where); ok {
+		conjuncts = and.Children
 	}
-	var rem []*access.BitmapExpr
+	var rem []access.BitmapPredicate
 	for _, ch := range conjuncts {
-		switch {
-		case ch.Kind == scanplan.BitmapLink:
-			links = append(links, access.AdaptiveLinkPred{Link: *ch.Link})
-		case ch.Kind == scanplan.BitmapNot && len(ch.Children) == 1 && ch.Children[0].Kind == scanplan.BitmapLink:
-			links = append(links, access.AdaptiveLinkPred{Link: *ch.Children[0].Link, Not: true})
-		default:
+		handled := access.MatchBitmapPredicate(ch, access.BitmapPredicateCases[bool]{
+			Link: func(p access.LinkPred) bool {
+				links = append(links, access.AdaptiveLinkPred{Link: p.Link})
+				return true
+			},
+			Not: func(p access.NotPred) bool {
+				if p.Child == nil {
+					return false
+				}
+				return access.MatchBitmapPredicate(p.Child, access.BitmapPredicateCases[bool]{
+					Link: func(l access.LinkPred) bool {
+						links = append(links, access.AdaptiveLinkPred{Link: l.Link, Not: true})
+						return true
+					},
+					And:          func(access.AndPred) bool { return false },
+					Or:           func(access.OrPred) bool { return false },
+					Not:          func(access.NotPred) bool { return false },
+					IsTrue:       func(access.IsTruePred) bool { return false },
+					AllRows:      func(access.AllRowsPred) bool { return false },
+					Eq:           func(access.EqPred) bool { return false },
+					In:           func(access.InPred) bool { return false },
+					InEmptyArray: func(access.InEmptyArrayPred) bool { return false },
+					Range:        func(access.RangePred) bool { return false },
+					IsNull:       func(access.IsNullPred) bool { return false },
+					IsNotNull:    func(access.IsNotNullPred) bool { return false },
+					Has:          func(access.HasPred) bool { return false },
+					HasAny:       func(access.HasAnyPred) bool { return false },
+					HasAll:       func(access.HasAllPred) bool { return false },
+					PK:           func(access.PKPred) bool { return false },
+					Unique:       func(access.UniquePred) bool { return false },
+				})
+			},
+			And:          func(access.AndPred) bool { return false },
+			Or:           func(access.OrPred) bool { return false },
+			IsTrue:       func(access.IsTruePred) bool { return false },
+			AllRows:      func(access.AllRowsPred) bool { return false },
+			Eq:           func(access.EqPred) bool { return false },
+			In:           func(access.InPred) bool { return false },
+			InEmptyArray: func(access.InEmptyArrayPred) bool { return false },
+			Range:        func(access.RangePred) bool { return false },
+			IsNull:       func(access.IsNullPred) bool { return false },
+			IsNotNull:    func(access.IsNotNullPred) bool { return false },
+			Has:          func(access.HasPred) bool { return false },
+			HasAny:       func(access.HasAnyPred) bool { return false },
+			HasAll:       func(access.HasAllPred) bool { return false },
+			PK:           func(access.PKPred) bool { return false },
+			Unique:       func(access.UniquePred) bool { return false },
+		})
+		if !handled {
 			rem = append(rem, ch)
 		}
 	}
 	if len(rem) == 1 {
 		localWhere = rem[0]
 	} else if len(rem) > 1 {
-		localWhere = &access.BitmapExpr{Kind: scanplan.BitmapAnd, Children: rem}
+		localWhere = access.AndPred{Children: rem}
 	}
 	return localWhere, links
 }
 
 // splitTopLevelKeyRange extracts a conjunct of the top-level AND of where
-// that reads a range of key, a BitmapPK for the primary key or a
-// BitmapUnique of the UNIQUE constraint key, into a Range of key. A scan in
-// the order of key then reads only the entries of that range, and records
-// only them. The rows of the range are the rows for which the conjunct is
-// TRUE. keyEmpty is true when the range is empty.
-func splitTopLevelKeyRange(where *access.BitmapExpr, key catalog.Key) (keyRange *access.Range, keyEmpty bool, rest *access.BitmapExpr) {
+// that reads a range of key, a PKPred for the primary key or a UniquePred of
+// the UNIQUE constraint key, into a Range of key. A scan in the order of key
+// then reads only the entries of that range, and records only them. The rows
+// of the range are the rows for which the conjunct is TRUE. keyEmpty is true
+// when the range is empty.
+func splitTopLevelKeyRange(where access.BitmapPredicate, key catalog.Key) (keyRange *access.Range, keyEmpty bool, rest access.BitmapPredicate) {
 	if where == nil {
 		return nil, false, nil
 	}
-	var conjuncts []*access.BitmapExpr
-	if where.Kind == scanplan.BitmapAnd {
-		conjuncts = where.Children
-	} else {
-		conjuncts = []*access.BitmapExpr{where}
+	conjuncts := []access.BitmapPredicate{where}
+	if and, ok := asAccessAnd(where); ok {
+		conjuncts = and.Children
 	}
-	var rem []*access.BitmapExpr
+	var rem []access.BitmapPredicate
 	for _, ch := range conjuncts {
-		onKey := key.Kind == catalog.PrimaryKeyKind && ch.Kind == scanplan.BitmapPK ||
-			key.Kind == catalog.UniqueKeyKind && ch.Kind == scanplan.BitmapUnique && ch.KeyRange.Key == key
+		match, onKey := matchKeyPred(ch, key)
 		if onKey && keyRange == nil {
-			if ch.KeyEmpty {
+			isEmpty := access.MatchKeyMatch(match, access.KeyMatchCases[bool]{
+				Range: func(m access.KeyMatchRange) bool {
+					r := m.Range
+					keyRange = &r
+					return false
+				},
+				EmptyUnknown:     func(access.KeyMatchEmptyUnknown) bool { return true },
+				EmptyFalse:       func(access.KeyMatchEmptyFalse) bool { return true },
+				EmptyNullUnknown: func(access.KeyMatchEmptyNullUnknown) bool { return true },
+			})
+			if isEmpty {
 				return nil, true, nil
 			}
-			r := ch.KeyRange
-			keyRange = &r
 			continue
 		}
 		rem = append(rem, ch)
@@ -850,9 +1015,169 @@ func splitTopLevelKeyRange(where *access.BitmapExpr, key catalog.Key) (keyRange 
 	if len(rem) == 1 {
 		rest = rem[0]
 	} else if len(rem) > 1 {
-		rest = &access.BitmapExpr{Kind: scanplan.BitmapAnd, Children: rem}
+		rest = access.AndPred{Children: rem}
 	}
 	return keyRange, false, rest
+}
+
+func matchKeyPred(p access.BitmapPredicate, key catalog.Key) (access.KeyMatch, bool) {
+	var out access.KeyMatch
+	ok := access.MatchBitmapPredicate(p, access.BitmapPredicateCases[bool]{
+		PK: func(p access.PKPred) bool {
+			if key.Kind != catalog.PrimaryKeyKind {
+				return false
+			}
+			out = p.Match
+			return true
+		},
+		Unique: func(p access.UniquePred) bool {
+			if key.Kind != catalog.UniqueKeyKind || p.Key != key {
+				return false
+			}
+			out = p.Match
+			return true
+		},
+		And:          func(access.AndPred) bool { return false },
+		Or:           func(access.OrPred) bool { return false },
+		Not:          func(access.NotPred) bool { return false },
+		IsTrue:       func(access.IsTruePred) bool { return false },
+		AllRows:      func(access.AllRowsPred) bool { return false },
+		Eq:           func(access.EqPred) bool { return false },
+		In:           func(access.InPred) bool { return false },
+		InEmptyArray: func(access.InEmptyArrayPred) bool { return false },
+		Range:        func(access.RangePred) bool { return false },
+		IsNull:       func(access.IsNullPred) bool { return false },
+		IsNotNull:    func(access.IsNotNullPred) bool { return false },
+		Has:          func(access.HasPred) bool { return false },
+		HasAny:       func(access.HasAnyPred) bool { return false },
+		HasAll:       func(access.HasAllPred) bool { return false },
+		Link:         func(access.LinkPred) bool { return false },
+	})
+	return out, ok
+}
+
+func asAccessAnd(p access.BitmapPredicate) (access.AndPred, bool) {
+	var out access.AndPred
+	ok := access.MatchBitmapPredicate(p, access.BitmapPredicateCases[bool]{
+		And:          func(a access.AndPred) bool { out = a; return true },
+		Or:           func(access.OrPred) bool { return false },
+		Not:          func(access.NotPred) bool { return false },
+		IsTrue:       func(access.IsTruePred) bool { return false },
+		AllRows:      func(access.AllRowsPred) bool { return false },
+		Eq:           func(access.EqPred) bool { return false },
+		In:           func(access.InPred) bool { return false },
+		InEmptyArray: func(access.InEmptyArrayPred) bool { return false },
+		Range:        func(access.RangePred) bool { return false },
+		IsNull:       func(access.IsNullPred) bool { return false },
+		IsNotNull:    func(access.IsNotNullPred) bool { return false },
+		Has:          func(access.HasPred) bool { return false },
+		HasAny:       func(access.HasAnyPred) bool { return false },
+		HasAll:       func(access.HasAllPred) bool { return false },
+		PK:           func(access.PKPred) bool { return false },
+		Unique:       func(access.UniquePred) bool { return false },
+		Link:         func(access.LinkPred) bool { return false },
+	})
+	return out, ok
+}
+
+func accessPredSource(p access.BitmapPredicate) catalog.ReadSource {
+	return access.MatchBitmapPredicate(p, access.BitmapPredicateCases[catalog.ReadSource]{
+		And:          func(access.AndPred) catalog.ReadSource { return nil },
+		Or:           func(access.OrPred) catalog.ReadSource { return nil },
+		Not:          func(access.NotPred) catalog.ReadSource { return nil },
+		IsTrue:       func(p access.IsTruePred) catalog.ReadSource { return p.Source },
+		AllRows:      func(p access.AllRowsPred) catalog.ReadSource { return p.Source },
+		Eq:           func(p access.EqPred) catalog.ReadSource { return p.Source },
+		In:           func(p access.InPred) catalog.ReadSource { return p.Source },
+		InEmptyArray: func(p access.InEmptyArrayPred) catalog.ReadSource { return p.Source },
+		Range:        func(p access.RangePred) catalog.ReadSource { return p.Source },
+		IsNull:       func(p access.IsNullPred) catalog.ReadSource { return p.Source },
+		IsNotNull:    func(p access.IsNotNullPred) catalog.ReadSource { return p.Source },
+		Has:          func(p access.HasPred) catalog.ReadSource { return p.Source },
+		HasAny:       func(p access.HasAnyPred) catalog.ReadSource { return p.Source },
+		HasAll:       func(p access.HasAllPred) catalog.ReadSource { return p.Source },
+		PK:           func(p access.PKPred) catalog.ReadSource { return p.Source },
+		Unique:       func(p access.UniquePred) catalog.ReadSource { return p.Source },
+		Link:         func(access.LinkPred) catalog.ReadSource { return nil },
+	})
+}
+
+func asPlanAnd(p plan.BitmapPredicate) (*plan.AndPred, bool) {
+	var out *plan.AndPred
+	ok := plan.MatchBitmapPredicate(p, plan.BitmapPredicateCases[bool]{
+		And:          func(a *plan.AndPred) bool { out = a; return true },
+		Or:           func(*plan.OrPred) bool { return false },
+		Not:          func(*plan.NotPred) bool { return false },
+		Optional:     func(*plan.OptionalPred) bool { return false },
+		Eq:           func(*plan.EqPred) bool { return false },
+		In:           func(*plan.InPred) bool { return false },
+		InQuery:      func(*plan.InQueryPred) bool { return false },
+		InArray:      func(*plan.InArrayPred) bool { return false },
+		Range:        func(*plan.RangePred) bool { return false },
+		IsNull:       func(*plan.IsNullPred) bool { return false },
+		Has:          func(*plan.HasPred) bool { return false },
+		HasAny:       func(*plan.HasAnyPred) bool { return false },
+		HasAll:       func(*plan.HasAllPred) bool { return false },
+		PK:           func(*plan.PKPred) bool { return false },
+		Unique:       func(*plan.UniquePred) bool { return false },
+		Link:         func(*plan.LinkPred) bool { return false },
+		NotDistinct:  func(*plan.NotDistinctPred) bool { return false },
+		TupleInQuery: func(*plan.TupleInQueryPred) bool { return false },
+		SemiJoin:     func(*plan.SemiJoinPred) bool { return false },
+	})
+	return out, ok
+}
+
+func asPlanOptional(p plan.BitmapPredicate) (*plan.OptionalPred, bool) {
+	var out *plan.OptionalPred
+	ok := plan.MatchBitmapPredicate(p, plan.BitmapPredicateCases[bool]{
+		Optional:     func(o *plan.OptionalPred) bool { out = o; return true },
+		And:          func(*plan.AndPred) bool { return false },
+		Or:           func(*plan.OrPred) bool { return false },
+		Not:          func(*plan.NotPred) bool { return false },
+		Eq:           func(*plan.EqPred) bool { return false },
+		In:           func(*plan.InPred) bool { return false },
+		InQuery:      func(*plan.InQueryPred) bool { return false },
+		InArray:      func(*plan.InArrayPred) bool { return false },
+		Range:        func(*plan.RangePred) bool { return false },
+		IsNull:       func(*plan.IsNullPred) bool { return false },
+		Has:          func(*plan.HasPred) bool { return false },
+		HasAny:       func(*plan.HasAnyPred) bool { return false },
+		HasAll:       func(*plan.HasAllPred) bool { return false },
+		PK:           func(*plan.PKPred) bool { return false },
+		Unique:       func(*plan.UniquePred) bool { return false },
+		Link:         func(*plan.LinkPred) bool { return false },
+		NotDistinct:  func(*plan.NotDistinctPred) bool { return false },
+		TupleInQuery: func(*plan.TupleInQueryPred) bool { return false },
+		SemiJoin:     func(*plan.SemiJoinPred) bool { return false },
+	})
+	return out, ok
+}
+
+func asPlanSemiJoin(p plan.BitmapPredicate) (*plan.SemiJoinPred, bool) {
+	var out *plan.SemiJoinPred
+	ok := plan.MatchBitmapPredicate(p, plan.BitmapPredicateCases[bool]{
+		SemiJoin:     func(s *plan.SemiJoinPred) bool { out = s; return true },
+		And:          func(*plan.AndPred) bool { return false },
+		Or:           func(*plan.OrPred) bool { return false },
+		Not:          func(*plan.NotPred) bool { return false },
+		Optional:     func(*plan.OptionalPred) bool { return false },
+		Eq:           func(*plan.EqPred) bool { return false },
+		In:           func(*plan.InPred) bool { return false },
+		InQuery:      func(*plan.InQueryPred) bool { return false },
+		InArray:      func(*plan.InArrayPred) bool { return false },
+		Range:        func(*plan.RangePred) bool { return false },
+		IsNull:       func(*plan.IsNullPred) bool { return false },
+		Has:          func(*plan.HasPred) bool { return false },
+		HasAny:       func(*plan.HasAnyPred) bool { return false },
+		HasAll:       func(*plan.HasAllPred) bool { return false },
+		PK:           func(*plan.PKPred) bool { return false },
+		Unique:       func(*plan.UniquePred) bool { return false },
+		Link:         func(*plan.LinkPred) bool { return false },
+		NotDistinct:  func(*plan.NotDistinctPred) bool { return false },
+		TupleInQuery: func(*plan.TupleInQueryPred) bool { return false },
+	})
+	return out, ok
 }
 
 // bitmapRowSource returns the read of the bitmap plan bp under which a scan
@@ -872,28 +1197,44 @@ func bitmapRowSource(bp *plan.BitmapPlan) *plan.ScanRead {
 }
 
 // usedWhere returns the bitmap predicate where of WHERE without the
-// subtrees of the OPTIONAL terms that env omits, or nil when env omits each
-// term of where. The subtree of an OPTIONAL term is where itself, or a
-// child of its top-level AND. A run reads nothing for the subtrees that it
-// leaves out.
-func usedWhere(where *plan.BitmapExpr, env *bind.Env) *plan.BitmapExpr {
-	omitted := func(e *plan.BitmapExpr) bool { return e.Optional > 0 && env.Omitted.Omitted(e.Optional-1) }
-	switch {
-	case where == nil || omitted(where):
+// subtrees of the OPTIONAL terms that env omits, unwrapping kept OptionalPred
+// nodes, or nil when env omits each term of where. A run reads nothing for
+// the subtrees that it leaves out.
+func usedWhere(where plan.BitmapPredicate, env *bind.Env) plan.BitmapPredicate {
+	if where == nil {
 		return nil
-	case where.Kind != scanplan.BitmapAnd || !slices.ContainsFunc(where.Children, omitted):
+	}
+	if o, ok := asPlanOptional(where); ok {
+		if env.Omitted.Omitted(o.Item - 1) {
+			return nil
+		}
+		return o.Pred
+	}
+	and, ok := asPlanAnd(where)
+	if !ok {
 		return where
 	}
-	children := slices.DeleteFunc(slices.Clone(where.Children), omitted)
+	if !slices.ContainsFunc(and.Children, func(ch plan.BitmapPredicate) bool { _, ok := asPlanOptional(ch); return ok }) {
+		return where
+	}
+	children := make([]plan.BitmapPredicate, 0, len(and.Children))
+	for _, ch := range and.Children {
+		if o, ok := asPlanOptional(ch); ok {
+			if env.Omitted.Omitted(o.Item - 1) {
+				continue
+			}
+			children = append(children, o.Pred)
+			continue
+		}
+		children = append(children, ch)
+	}
 	switch len(children) {
 	case 0:
 		return nil
 	case 1:
 		return children[0]
 	}
-	out := *where
-	out.Children = children
-	return &out
+	return &plan.AndPred{Children: children}
 }
 
 // scan reads the rows of s and calls fn with each row and its size. It
@@ -993,7 +1334,7 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 	where := usedWhere(bp.Where, env)
 
 	if clo := bp.CrossLinkOrder; clo != nil {
-		orderLower, orderUpper, orderNullOnly, orderExcludeNull, remWhere, lazyLinks, empty, err := r.splitCrossLinkOrderWhere(where, clo, left, env, getAcct, rowSource, baseHasBM)
+		orderLower, orderUpper, orderNullOnly, orderExcludeNull, remWhere, lazyLinks, semis, empty, err := r.splitCrossLinkOrderWhere(where, clo, left, env, getAcct, rowSource, baseHasBM)
 		if err != nil || empty {
 			return err
 		}
@@ -1013,7 +1354,7 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 			OrderSource:      clo.OrderSource,
 			RowSource:        rowSource,
 		}
-		if opts.Where, err = r.chooseBitmapSemis(s, remWhere, env, r.crossLinkPageCount(s, opts)); err != nil {
+		if opts.Where, err = r.chooseBitmapSemis(s, remWhere, semis, env, r.crossLinkPageCount(s, opts)); err != nil {
 			return err
 		}
 		_, err = access.ScanCrossLinkPage(tx, r.acct, r.table(s.Table.TableRef), opts, func(row access.Row, _ types.Value, size int) (access.PageAction, error) {
@@ -1032,13 +1373,13 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 	if len(bp.OrderBy) > 0 {
 		// A scan in the order of bitmap indexes, without a per-page byte
 		// cutoff, taking the rows that a Limit above it wants.
-		opts, scope, empty, err := r.bitmapOrderOptions(s, left, env, false)
+		opts, semis, scope, empty, err := r.bitmapOrderOptions(s, left, env, false)
 		defer scope.release()
 		if err != nil || empty {
 			return err
 		}
 		opts.ScanLimit = access.PageScanNoLimit
-		if opts.Where, err = r.chooseBitmapSemis(s, opts.Where, env, r.bitmapPageCount(s, opts)); err != nil {
+		if opts.Where, err = r.chooseBitmapSemis(s, opts.Where, semis, env, r.bitmapPageCount(s, opts)); err != nil {
 			return err
 		}
 		opts.Columns = s.ColumnsIn(env)
@@ -1058,11 +1399,9 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 		return err
 	}
 
-	var whereExpr *access.BitmapExpr
-	if where != nil {
-		if whereExpr, err = r.evalBitmapExpr(where, left, env, getAcct, rowSource, baseHasBM); err != nil {
-			return err
-		}
+	whereExpr, semis, err := r.evalTopLevelBitmap(where, left, env, getAcct, rowSource, baseHasBM)
+	if err != nil {
+		return err
 	}
 	localWhere, lazyLinks := splitTopLevelAdaptiveLinks(whereExpr)
 
@@ -1095,23 +1434,23 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 	// the primary key when a semi-join that it probes lazily was its
 	// predicate, so that it reads the rows that the statement takes alone,
 	// as a scan by the key would.
-	withWhere := func(where *access.BitmapExpr) access.BitmapScanOptions {
+	withWhere := func(where access.BitmapPredicate) access.BitmapScanOptions {
 		o := opts
 		switch {
 		case where != nil || len(lazyLinks) > 0 || bp.OrderByKey:
 			o.Where = where
-		case localWhere != nil:
+		case localWhere != nil || len(semis) > 0:
 			o.OrderByKey, o.KeyRange, o.KeySource = true, access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}, rowSource
 		default:
 			// A run that omits each term of WHERE reads every live row.
-			o.Where = &access.BitmapExpr{Kind: scanplan.BitmapAllRows, Source: rowSource}
+			o.Where = access.AllRowsPred{Source: rowSource}
 		}
 		return o
 	}
 	// rows counts the candidates of the scan in the order of its key, or of
 	// the primary key for a scan in another order, up to the cutoff of a
 	// page: the candidates are the same in each order.
-	rows := scanCount(func(tx access.Reader, acct *account.Statement, where *access.BitmapExpr, row func() bool) error {
+	rows := scanCount(func(tx access.Reader, acct *account.Statement, where access.BitmapPredicate, row func() bool) error {
 		rng, src := access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}, rowSource
 		if bp.OrderByKey {
 			rng = keyRange
@@ -1125,7 +1464,7 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 		})
 		return err
 	})
-	chosen, err := r.chooseBitmapSemis(s, localWhere, env, func(tx access.Reader, acct *account.Statement, where *access.BitmapExpr, limit uint64) (uint64, bool, error) {
+	chosen, err := r.chooseBitmapSemis(s, localWhere, semis, env, func(tx access.Reader, acct *account.Statement, where access.BitmapPredicate, limit uint64) (uint64, bool, error) {
 		if where == nil || len(lazyLinks) > 0 || bp.OrderByKey && !wholeKey {
 			return rows(tx, acct, where, limit)
 		}

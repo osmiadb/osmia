@@ -44,7 +44,7 @@ func bitmapColumns(def *catalog.Table) map[int]bitmapCol {
 
 // buildBitmapPlan assembles the Priority 2 BitmapPlan for a narrowed bitmap
 // WHERE tree, attaching ORDER BY strategy and deduplicated EXPLAIN/OCC Reads.
-func buildBitmapPlan(t *bind.Table, where *BitmapExpr, order []bind.SortKey, paginated bool, at Place, bmCols map[int]bitmapCol, nonNull []bool) *BitmapPlan {
+func buildBitmapPlan(t *bind.Table, where BitmapPredicate, order []bind.SortKey, paginated bool, at Place, bmCols map[int]bitmapCol, nonNull []bool) *BitmapPlan {
 	bp := &BitmapPlan{Where: where}
 	attachBitmapOrder(t, bp, order, paginated, at, bmCols, nonNull)
 	finalizeBitmapReads(t, bp)
@@ -372,101 +372,230 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 			_, _, cols := catalog.KeyName(hop.Target.Def, k, -1)
 			hop.TargetKeySource = getHopUnique(hc, k, len(cols))
 		}
-		if prevHop == nil {
-			// Origin is the base table t.
-			if hop.PKPrefix {
+		if hop.PKPrefix {
+			if prevHop == nil {
 				hop.PKSource = getBasePK(len(hop.Origin.Def.LinkKeyPrefix(hop.Link)))
 			} else {
-				for i := range hop.Cols {
-					if hop.Cols[i].IsTenantKey {
-						continue
-					}
-					if hop.Cols[i].IsSolePK {
-						src := getBasePK(1)
-						hop.Cols[i].Source = src
-						hop.PKSource = src
-					} else {
-						hop.Cols[i].Source = getBaseIdx(hop.Cols[i].Key, 1)
-					}
-				}
-			}
-		} else {
-			// Origin is an intermediate hop table.
-			if hop.PKPrefix {
 				hop.PKSource = prevHop.pk
-			} else {
-				for i := range hop.Cols {
-					if hop.Cols[i].IsTenantKey {
-						continue
-					}
-					if hop.Cols[i].IsSolePK {
-						hop.Cols[i].Source = prevHop.pk
-						hop.PKSource = prevHop.pk
-					} else {
-						hop.Cols[i].Source = getHopIdx(prevHop, hop.Cols[i].Key, 1)
-					}
-				}
 			}
+			return hc
+		}
+		pkSrc := func() *ScanRead {
+			if prevHop == nil {
+				return getBasePK(1)
+			}
+			return prevHop.pk
+		}
+		idxSrc := func(k catalog.Key) *ScanRead {
+			if prevHop == nil {
+				return getBaseIdx(k, 1)
+			}
+			return getHopIdx(prevHop, k, 1)
+		}
+		for i := range hop.Cols {
+			hop.Cols[i].Access = scanplan.MatchLinkColSource(hop.Cols[i].Access, scanplan.LinkColSourceCases[*ScanRead, scanplan.LinkColSource[*ScanRead]]{
+				Tenant:   func(c scanplan.LinkColTenant[*ScanRead]) scanplan.LinkColSource[*ScanRead] { return c },
+				PKPrefix: func(c scanplan.LinkColPKPrefix[*ScanRead]) scanplan.LinkColSource[*ScanRead] { return c },
+				SolePK: func(scanplan.LinkColSolePK[*ScanRead]) scanplan.LinkColSource[*ScanRead] {
+					src := pkSrc()
+					hop.PKSource = src
+					return scanplan.LinkColSolePK[*ScanRead]{Source: src}
+				},
+				Index: func(c scanplan.LinkColIndex[*ScanRead]) scanplan.LinkColSource[*ScanRead] {
+					return scanplan.LinkColIndex[*ScanRead]{Key: c.Key, Source: idxSrc(c.Key)}
+				},
+			})
 		}
 		return hc
 	}
 
-	var attachTargetExpr func(e *BitmapExpr, hc *hopCollector)
-	attachTargetExpr = func(e *BitmapExpr, hc *hopCollector) {
+	var attachTargetExpr func(e BitmapPredicate, hc *hopCollector)
+	attachTargetExpr = func(e BitmapPredicate, hc *hopCollector) {
 		if e == nil {
 			return
 		}
-		switch e.Kind {
-		case scanplan.BitmapAnd, scanplan.BitmapOr, scanplan.BitmapNot, scanplan.BitmapNotDistinct, scanplan.BitmapTupleInQuery,
-			scanplan.BitmapSemiJoin:
-			for _, ch := range e.Children {
-				attachTargetExpr(ch, hc)
-			}
-		case scanplan.BitmapPK:
-			e.Source = hc.pk
-		case scanplan.BitmapEq, scanplan.BitmapIn, scanplan.BitmapInQuery, scanplan.BitmapRange, scanplan.BitmapIsNull,
-			scanplan.BitmapHas, scanplan.BitmapHasAny, scanplan.BitmapHasAll, scanplan.BitmapInArray:
-			e.Source = getHopIdx(hc, e.Key, 1)
-		case scanplan.BitmapLink, scanplan.BitmapUnique:
-		case scanplan.BitmapIsNotNull, scanplan.BitmapAllRows, scanplan.BitmapIsTrue:
-		}
+		MatchBitmapPredicate(e, BitmapPredicateCases[struct{}]{
+			And: func(p *AndPred) struct{} {
+				for _, ch := range p.Children {
+					attachTargetExpr(ch, hc)
+				}
+				return struct{}{}
+			},
+			Or: func(p *OrPred) struct{} {
+				for _, ch := range p.Children {
+					attachTargetExpr(ch, hc)
+				}
+				return struct{}{}
+			},
+			Not: func(p *NotPred) struct{} {
+				attachTargetExpr(p.Child, hc)
+				return struct{}{}
+			},
+			Optional: func(p *OptionalPred) struct{} {
+				attachTargetExpr(p.Pred, hc)
+				return struct{}{}
+			},
+			NotDistinct: func(p *NotDistinctPred) struct{} {
+				attachTargetExpr(p.Eq, hc)
+				attachTargetExpr(p.Null, hc)
+				return struct{}{}
+			},
+			TupleInQuery: func(p *TupleInQueryPred) struct{} {
+				for i := range p.Cols {
+					p.Cols[i].Source = getHopIdx(hc, p.Cols[i].Key, 1)
+				}
+				return struct{}{}
+			},
+			SemiJoin: func(p *SemiJoinPred) struct{} {
+				attachTargetExpr(p.Leaf, hc)
+				return struct{}{}
+			},
+			PK: func(p *PKPred) struct{} {
+				p.Source = hc.pk
+				return struct{}{}
+			},
+			Eq: func(p *EqPred) struct{} {
+				p.Source = getHopIdx(hc, p.Key, 1)
+				return struct{}{}
+			},
+			In: func(p *InPred) struct{} {
+				p.Source = getHopIdx(hc, p.Key, 1)
+				return struct{}{}
+			},
+			InQuery: func(p *InQueryPred) struct{} {
+				p.Source = getHopIdx(hc, p.Key, 1)
+				return struct{}{}
+			},
+			InArray: func(p *InArrayPred) struct{} {
+				p.Source = getHopIdx(hc, p.Key, 1)
+				return struct{}{}
+			},
+			Range: func(p *RangePred) struct{} {
+				p.Source = getHopIdx(hc, p.Key, 1)
+				return struct{}{}
+			},
+			IsNull: func(p *IsNullPred) struct{} {
+				p.Source = getHopIdx(hc, p.Key, 1)
+				return struct{}{}
+			},
+			Has: func(p *HasPred) struct{} {
+				p.Source = getHopIdx(hc, p.Key, 1)
+				return struct{}{}
+			},
+			HasAny: func(p *HasAnyPred) struct{} {
+				p.Source = getHopIdx(hc, p.Key, 1)
+				return struct{}{}
+			},
+			HasAll: func(p *HasAllPred) struct{} {
+				p.Source = getHopIdx(hc, p.Key, 1)
+				return struct{}{}
+			},
+			Link:   func(*LinkPred) struct{} { return struct{}{} },
+			Unique: func(*UniquePred) struct{} { return struct{}{} },
+		})
 	}
 
-	var attachWhere func(e *BitmapExpr)
-	attachWhere = func(e *BitmapExpr) {
+	var attachWhere func(e BitmapPredicate)
+	attachWhere = func(e BitmapPredicate) {
 		if e == nil {
 			return
 		}
-		if e.Optional > 0 {
-			optional = true
-			defer func() { optional = false }()
-		}
-		switch e.Kind {
-		case scanplan.BitmapAnd, scanplan.BitmapOr, scanplan.BitmapNot, scanplan.BitmapNotDistinct, scanplan.BitmapTupleInQuery,
-			scanplan.BitmapSemiJoin:
-			for _, ch := range e.Children {
-				attachWhere(ch)
-			}
-		case scanplan.BitmapPK:
-			e.Source = getBasePK(e.KeyRangeCols)
-		case scanplan.BitmapUnique:
-			e.Source = getBaseUnique(e.Key, e.KeyRangeCols)
-		case scanplan.BitmapLink:
-			var prev *hopCollector
-			for i := range e.Link.Hops {
-				prev = attachHopCols(&e.Link.Hops[i], prev)
-			}
-			if e.Link.TargetWhere != nil {
-				attachTargetExpr(e.Link.TargetWhere, prev)
-			}
-			if e.Link.TargetUnique != nil {
-				e.Link.TargetUnique.Source = getHopUnique(prev, e.Link.TargetUnique.Range.Key, len(e.Link.TargetUnique.Range.Columns))
-			}
-		case scanplan.BitmapEq, scanplan.BitmapIn, scanplan.BitmapInQuery, scanplan.BitmapRange, scanplan.BitmapIsNull,
-			scanplan.BitmapHas, scanplan.BitmapHasAny, scanplan.BitmapHasAll, scanplan.BitmapInArray:
-			e.Source = getBaseIdx(e.Key, 1)
-		case scanplan.BitmapIsNotNull, scanplan.BitmapAllRows, scanplan.BitmapIsTrue:
-		}
+		MatchBitmapPredicate(e, BitmapPredicateCases[struct{}]{
+			And: func(p *AndPred) struct{} {
+				for _, ch := range p.Children {
+					attachWhere(ch)
+				}
+				return struct{}{}
+			},
+			Or: func(p *OrPred) struct{} {
+				for _, ch := range p.Children {
+					attachWhere(ch)
+				}
+				return struct{}{}
+			},
+			Not: func(p *NotPred) struct{} {
+				attachWhere(p.Child)
+				return struct{}{}
+			},
+			Optional: func(p *OptionalPred) struct{} {
+				optional = true
+				defer func() { optional = false }()
+				attachWhere(p.Pred)
+				return struct{}{}
+			},
+			NotDistinct: func(p *NotDistinctPred) struct{} {
+				attachWhere(p.Eq)
+				attachWhere(p.Null)
+				return struct{}{}
+			},
+			TupleInQuery: func(p *TupleInQueryPred) struct{} {
+				for i := range p.Cols {
+					p.Cols[i].Source = getBaseIdx(p.Cols[i].Key, 1)
+				}
+				return struct{}{}
+			},
+			SemiJoin: func(p *SemiJoinPred) struct{} {
+				attachWhere(p.Leaf)
+				return struct{}{}
+			},
+			PK: func(p *PKPred) struct{} {
+				p.Source = getBasePK(p.KeyRangeCols)
+				return struct{}{}
+			},
+			Unique: func(p *UniquePred) struct{} {
+				p.Source = getBaseUnique(p.Key, p.KeyRangeCols)
+				return struct{}{}
+			},
+			Link: func(p *LinkPred) struct{} {
+				var prev *hopCollector
+				for i := range p.Link.Hops {
+					prev = attachHopCols(&p.Link.Hops[i], prev)
+				}
+				if p.Link.TargetWhere != nil {
+					attachTargetExpr(p.Link.TargetWhere, prev)
+				}
+				if p.Link.TargetUnique != nil {
+					p.Link.TargetUnique.Source = getHopUnique(prev, p.Link.TargetUnique.Range.Key, len(p.Link.TargetUnique.Range.Columns))
+				}
+				return struct{}{}
+			},
+			Eq: func(p *EqPred) struct{} {
+				p.Source = getBaseIdx(p.Key, 1)
+				return struct{}{}
+			},
+			In: func(p *InPred) struct{} {
+				p.Source = getBaseIdx(p.Key, 1)
+				return struct{}{}
+			},
+			InQuery: func(p *InQueryPred) struct{} {
+				p.Source = getBaseIdx(p.Key, 1)
+				return struct{}{}
+			},
+			InArray: func(p *InArrayPred) struct{} {
+				p.Source = getBaseIdx(p.Key, 1)
+				return struct{}{}
+			},
+			Range: func(p *RangePred) struct{} {
+				p.Source = getBaseIdx(p.Key, 1)
+				return struct{}{}
+			},
+			IsNull: func(p *IsNullPred) struct{} {
+				p.Source = getBaseIdx(p.Key, 1)
+				return struct{}{}
+			},
+			Has: func(p *HasPred) struct{} {
+				p.Source = getBaseIdx(p.Key, 1)
+				return struct{}{}
+			},
+			HasAny: func(p *HasAnyPred) struct{} {
+				p.Source = getBaseIdx(p.Key, 1)
+				return struct{}{}
+			},
+			HasAll: func(p *HasAllPred) struct{} {
+				p.Source = getBaseIdx(p.Key, 1)
+				return struct{}{}
+			},
+		})
 	}
 
 	if bp.OrderByKey {
@@ -545,63 +674,145 @@ func readsByName(def *catalog.Table, reads map[catalog.Key]*ScanRead) []*ScanRea
 	return out
 }
 
-// omittable reports whether a run can omit each term of the bitmap
-// predicate e of WHERE: e is the subtree of an OPTIONAL term, or the AND of
-// such subtrees.
-func omittable(e *BitmapExpr) bool {
-	switch {
-	case e == nil:
+func isOptionalPred(e BitmapPredicate) bool {
+	if e == nil {
 		return false
-	case e.Optional > 0:
+	}
+	return MatchBitmapPredicate(e, BitmapPredicateCases[bool]{
+		Optional:     func(*OptionalPred) bool { return true },
+		And:          func(*AndPred) bool { return false },
+		Or:           func(*OrPred) bool { return false },
+		Not:          func(*NotPred) bool { return false },
+		Eq:           func(*EqPred) bool { return false },
+		In:           func(*InPred) bool { return false },
+		InQuery:      func(*InQueryPred) bool { return false },
+		InArray:      func(*InArrayPred) bool { return false },
+		Range:        func(*RangePred) bool { return false },
+		IsNull:       func(*IsNullPred) bool { return false },
+		Has:          func(*HasPred) bool { return false },
+		HasAny:       func(*HasAnyPred) bool { return false },
+		HasAll:       func(*HasAllPred) bool { return false },
+		PK:           func(*PKPred) bool { return false },
+		Unique:       func(*UniquePred) bool { return false },
+		Link:         func(*LinkPred) bool { return false },
+		NotDistinct:  func(*NotDistinctPred) bool { return false },
+		TupleInQuery: func(*TupleInQueryPred) bool { return false },
+		SemiJoin:     func(*SemiJoinPred) bool { return false },
+	})
+}
+
+func asAndPred(e BitmapPredicate) (*AndPred, bool) {
+	if e == nil {
+		return nil, false
+	}
+	var out *AndPred
+	ok := MatchBitmapPredicate(e, BitmapPredicateCases[bool]{
+		And:          func(p *AndPred) bool { out = p; return true },
+		Or:           func(*OrPred) bool { return false },
+		Not:          func(*NotPred) bool { return false },
+		Optional:     func(*OptionalPred) bool { return false },
+		Eq:           func(*EqPred) bool { return false },
+		In:           func(*InPred) bool { return false },
+		InQuery:      func(*InQueryPred) bool { return false },
+		InArray:      func(*InArrayPred) bool { return false },
+		Range:        func(*RangePred) bool { return false },
+		IsNull:       func(*IsNullPred) bool { return false },
+		Has:          func(*HasPred) bool { return false },
+		HasAny:       func(*HasAnyPred) bool { return false },
+		HasAll:       func(*HasAllPred) bool { return false },
+		PK:           func(*PKPred) bool { return false },
+		Unique:       func(*UniquePred) bool { return false },
+		Link:         func(*LinkPred) bool { return false },
+		NotDistinct:  func(*NotDistinctPred) bool { return false },
+		TupleInQuery: func(*TupleInQueryPred) bool { return false },
+		SemiJoin:     func(*SemiJoinPred) bool { return false },
+	})
+	return out, ok
+}
+
+// omittable reports whether a run can omit each term of the bitmap
+// predicate e of WHERE: e is an OptionalPred, or the AND of OptionalPreds.
+func omittable(e BitmapPredicate) bool {
+	if e == nil {
+		return false
+	}
+	if isOptionalPred(e) {
 		return true
-	case e.Kind == scanplan.BitmapAnd:
-		return !slices.ContainsFunc(e.Children, func(ch *BitmapExpr) bool { return ch.Optional == 0 })
+	}
+	if and, ok := asAndPred(e); ok {
+		return !slices.ContainsFunc(and.Children, func(ch BitmapPredicate) bool { return !isOptionalPred(ch) })
 	}
 	return false
 }
 
-func hasNonPKBitmapLeaf(e *BitmapExpr) bool {
+func hasNonPKBitmapLeaf(e BitmapPredicate) bool {
 	if e == nil {
 		return false
 	}
-	switch e.Kind {
-	case scanplan.BitmapAnd, scanplan.BitmapOr, scanplan.BitmapNot, scanplan.BitmapNotDistinct, scanplan.BitmapSemiJoin:
-		return slices.ContainsFunc(e.Children, hasNonPKBitmapLeaf)
-	case scanplan.BitmapTupleInQuery:
-		return true
-	case scanplan.BitmapPK, scanplan.BitmapUnique:
-		return false
-	case scanplan.BitmapEq, scanplan.BitmapIn, scanplan.BitmapInQuery, scanplan.BitmapRange, scanplan.BitmapIsNull,
-		scanplan.BitmapHas, scanplan.BitmapHasAny, scanplan.BitmapHasAll, scanplan.BitmapLink, scanplan.BitmapInArray:
-		return true
-	case scanplan.BitmapIsNotNull, scanplan.BitmapAllRows, scanplan.BitmapIsTrue:
-	}
-	return false
+	return MatchBitmapPredicate(e, BitmapPredicateCases[bool]{
+		And:          func(p *AndPred) bool { return slices.ContainsFunc(p.Children, hasNonPKBitmapLeaf) },
+		Or:           func(p *OrPred) bool { return slices.ContainsFunc(p.Children, hasNonPKBitmapLeaf) },
+		Not:          func(p *NotPred) bool { return hasNonPKBitmapLeaf(p.Child) },
+		Optional:     func(p *OptionalPred) bool { return hasNonPKBitmapLeaf(p.Pred) },
+		NotDistinct:  func(p *NotDistinctPred) bool { return hasNonPKBitmapLeaf(p.Eq) || hasNonPKBitmapLeaf(p.Null) },
+		SemiJoin:     func(p *SemiJoinPred) bool { return hasNonPKBitmapLeaf(p.Leaf) },
+		TupleInQuery: func(*TupleInQueryPred) bool { return true },
+		PK:           func(*PKPred) bool { return false },
+		Unique:       func(*UniquePred) bool { return false },
+		Eq:           func(*EqPred) bool { return true },
+		In:           func(*InPred) bool { return true },
+		InQuery:      func(*InQueryPred) bool { return true },
+		InArray:      func(*InArrayPred) bool { return true },
+		Range:        func(*RangePred) bool { return true },
+		IsNull:       func(*IsNullPred) bool { return true },
+		Has:          func(*HasPred) bool { return true },
+		HasAny:       func(*HasAnyPred) bool { return true },
+		HasAll:       func(*HasAllPred) bool { return true },
+		Link:         func(*LinkPred) bool { return true },
+	})
 }
 
 // indexInWhere reports whether a single-column bitmap index or a link takes
 // part in the conditions of e: e has a leaf of one, or the leaf of a key
 // prefix that a fold made from one.
-func indexInWhere(e *BitmapExpr) bool {
+func indexInWhere(e BitmapPredicate) bool {
 	if e == nil {
 		return false
 	}
-	if e.Kind == scanplan.BitmapPK || e.Kind == scanplan.BitmapUnique {
-		return e.FoldsIndex
-	}
-	return hasNonPKBitmapLeaf(e) || slices.ContainsFunc(e.Children, indexInWhere)
+	return MatchBitmapPredicate(e, BitmapPredicateCases[bool]{
+		And:          func(p *AndPred) bool { return slices.ContainsFunc(p.Children, indexInWhere) },
+		Or:           func(p *OrPred) bool { return slices.ContainsFunc(p.Children, indexInWhere) },
+		Not:          func(p *NotPred) bool { return indexInWhere(p.Child) },
+		Optional:     func(p *OptionalPred) bool { return indexInWhere(p.Pred) },
+		NotDistinct:  func(p *NotDistinctPred) bool { return indexInWhere(p.Eq) || indexInWhere(p.Null) },
+		SemiJoin:     func(p *SemiJoinPred) bool { return indexInWhere(p.Leaf) },
+		TupleInQuery: func(*TupleInQueryPred) bool { return true },
+		PK:           func(p *PKPred) bool { return p.FoldsIndex },
+		Unique:       func(p *UniquePred) bool { return p.FoldsIndex },
+		Eq:           func(*EqPred) bool { return true },
+		In:           func(*InPred) bool { return true },
+		InQuery:      func(*InQueryPred) bool { return true },
+		InArray:      func(*InArrayPred) bool { return true },
+		Range:        func(*RangePred) bool { return true },
+		IsNull:       func(*IsNullPred) bool { return true },
+		Has:          func(*HasPred) bool { return true },
+		HasAny:       func(*HasAnyPred) bool { return true },
+		HasAll:       func(*HasAllPred) bool { return true },
+		Link:         func(*LinkPred) bool { return true },
+	})
 }
 
 // keysCombined reports whether the top-level AND e intersects the leaves of
 // two or more keys: the primary key and UNIQUE constraints, each of which
 // a range of the scan of Priority 3a reads alone.
-func keysCombined(e *BitmapExpr) bool {
-	if e == nil || e.Kind != scanplan.BitmapAnd {
+func keysCombined(e BitmapPredicate) bool {
+	and, ok := asAndPred(e)
+	if !ok {
 		return false
 	}
 	keys := map[catalog.Key]bool{}
-	for _, ch := range e.Children {
-		if k, ok := keyOfLeaf(ch); ok && ch.Optional == 0 {
+	for _, ch := range and.Children {
+		if k, ok := keyOfLeaf(ch); ok && !isOptionalPred(ch) {
 			keys[k] = true
 		}
 	}
@@ -609,58 +820,96 @@ func keysCombined(e *BitmapExpr) bool {
 }
 
 // keyOfLeaf returns the key of e when e is a leaf of the primary key or of a
-// UNIQUE constraint: a BitmapPK, a BitmapUnique, or the BitmapNotDistinct of
-// two such leaves, alone or as the narrowing of a BitmapSemiJoin.
-func keyOfLeaf(e *BitmapExpr) (catalog.Key, bool) {
-	if e.Kind == scanplan.BitmapSemiJoin {
-		e = e.Children[0]
+// UNIQUE constraint: a PKPred, a UniquePred, or the NotDistinctPred of two
+// such leaves, alone or as the narrowing of a SemiJoinPred.
+func keyOfLeaf(e BitmapPredicate) (catalog.Key, bool) {
+	if e == nil {
+		return catalog.Key{}, false
 	}
-	if e.Kind == scanplan.BitmapNotDistinct {
-		e = e.Children[0]
-	}
-	switch e.Kind {
-	case scanplan.BitmapPK:
-		return catalog.Key{Kind: catalog.PrimaryKeyKind}, true
-	case scanplan.BitmapUnique:
-		return e.Key, true
-	case scanplan.BitmapAnd, scanplan.BitmapOr, scanplan.BitmapNot, scanplan.BitmapNotDistinct, scanplan.BitmapEq, scanplan.BitmapIn,
-		scanplan.BitmapInQuery, scanplan.BitmapRange, scanplan.BitmapIsNull, scanplan.BitmapHas, scanplan.BitmapHasAny,
-		scanplan.BitmapHasAll, scanplan.BitmapLink, scanplan.BitmapInArray, scanplan.BitmapTupleInQuery, scanplan.BitmapSemiJoin,
-		scanplan.BitmapIsNotNull, scanplan.BitmapAllRows, scanplan.BitmapIsTrue:
-	}
-	return catalog.Key{}, false
+	var out catalog.Key
+	ok := MatchBitmapPredicate(e, BitmapPredicateCases[bool]{
+		SemiJoin:    func(p *SemiJoinPred) bool { k, ok := keyOfLeaf(p.Leaf); out = k; return ok },
+		NotDistinct: func(p *NotDistinctPred) bool { k, ok := keyOfLeaf(p.Eq); out = k; return ok },
+		PK:          func(*PKPred) bool { out = catalog.Key{Kind: catalog.PrimaryKeyKind}; return true },
+		Unique:      func(p *UniquePred) bool { out = p.Key; return true },
+		And:         func(*AndPred) bool { return false },
+		Or:          func(*OrPred) bool { return false },
+		Not:         func(*NotPred) bool { return false },
+		Optional:    func(*OptionalPred) bool { return false },
+		Eq:          func(*EqPred) bool { return false },
+		In:          func(*InPred) bool { return false },
+		InQuery:     func(*InQueryPred) bool { return false },
+		InArray:     func(*InArrayPred) bool { return false },
+		Range:       func(*RangePred) bool { return false },
+		IsNull:      func(*IsNullPred) bool { return false },
+		Has:         func(*HasPred) bool { return false },
+		HasAny:      func(*HasAnyPred) bool { return false },
+		HasAll:      func(*HasAllPred) bool { return false },
+		Link:        func(*LinkPred) bool { return false },
+		TupleInQuery: func(*TupleInQueryPred) bool {
+			return false
+		},
+	})
+	return out, ok
 }
 
-// keyOnlyInBitmap reports whether e has a BitmapPK or BitmapUnique leaf
-// that the range of the conditions of the top-level AND cannot hold: a leaf
-// of an OPTIONAL term, which optional tells for the subtree e.
-func keyOnlyInBitmap(e *BitmapExpr, optional bool) bool {
+// keyOnlyInBitmap reports whether e has a PKPred or UniquePred leaf that the
+// range of the conditions of the top-level AND cannot hold: a leaf of an
+// OPTIONAL term, which optional tells for the subtree e.
+func keyOnlyInBitmap(e BitmapPredicate, optional bool) bool {
 	if e == nil {
 		return false
 	}
-	optional = optional || e.Optional > 0
-	if e.Kind == scanplan.BitmapPK || e.Kind == scanplan.BitmapUnique {
-		return optional
-	}
-	return slices.ContainsFunc(e.Children, func(ch *BitmapExpr) bool { return keyOnlyInBitmap(ch, optional) })
+	return MatchBitmapPredicate(e, BitmapPredicateCases[bool]{
+		Optional:    func(p *OptionalPred) bool { return keyOnlyInBitmap(p.Pred, true) },
+		PK:          func(*PKPred) bool { return optional },
+		Unique:      func(*UniquePred) bool { return optional },
+		And:         func(p *AndPred) bool { return slices.ContainsFunc(p.Children, func(ch BitmapPredicate) bool { return keyOnlyInBitmap(ch, optional) }) },
+		Or:          func(p *OrPred) bool { return slices.ContainsFunc(p.Children, func(ch BitmapPredicate) bool { return keyOnlyInBitmap(ch, optional) }) },
+		Not:         func(p *NotPred) bool { return keyOnlyInBitmap(p.Child, optional) },
+		NotDistinct: func(p *NotDistinctPred) bool { return keyOnlyInBitmap(p.Eq, optional) || keyOnlyInBitmap(p.Null, optional) },
+		SemiJoin:    func(p *SemiJoinPred) bool { return keyOnlyInBitmap(p.Leaf, optional) },
+		Eq:          func(*EqPred) bool { return false },
+		In:          func(*InPred) bool { return false },
+		InQuery:     func(*InQueryPred) bool { return false },
+		InArray:     func(*InArrayPred) bool { return false },
+		Range:       func(*RangePred) bool { return false },
+		IsNull:      func(*IsNullPred) bool { return false },
+		Has:         func(*HasPred) bool { return false },
+		HasAny:      func(*HasAnyPred) bool { return false },
+		HasAll:      func(*HasAllPred) bool { return false },
+		Link:        func(*LinkPred) bool { return false },
+		TupleInQuery: func(*TupleInQueryPred) bool {
+			return false
+		},
+	})
 }
 
-func isCompoundBitmapPK(e *BitmapExpr) bool {
+func isCompoundBitmapPK(e BitmapPredicate) bool {
 	if e == nil {
 		return false
 	}
-	switch e.Kind {
-	case scanplan.BitmapOr, scanplan.BitmapNot:
-		return true
-	case scanplan.BitmapAnd:
-		return slices.ContainsFunc(e.Children, isCompoundBitmapPK)
-	case scanplan.BitmapEq, scanplan.BitmapIn, scanplan.BitmapInQuery, scanplan.BitmapRange, scanplan.BitmapIsNull,
-		scanplan.BitmapHas, scanplan.BitmapHasAny, scanplan.BitmapHasAll, scanplan.BitmapPK, scanplan.BitmapUnique, scanplan.BitmapLink,
-		scanplan.BitmapInArray, scanplan.BitmapNotDistinct, scanplan.BitmapTupleInQuery, scanplan.BitmapSemiJoin:
-		return false
-	case scanplan.BitmapIsNotNull, scanplan.BitmapAllRows, scanplan.BitmapIsTrue:
-	}
-	return false
+	return MatchBitmapPredicate(e, BitmapPredicateCases[bool]{
+		Or:           func(*OrPred) bool { return true },
+		Not:          func(*NotPred) bool { return true },
+		And:          func(p *AndPred) bool { return slices.ContainsFunc(p.Children, isCompoundBitmapPK) },
+		Optional:     func(p *OptionalPred) bool { return isCompoundBitmapPK(p.Pred) },
+		Eq:           func(*EqPred) bool { return false },
+		In:           func(*InPred) bool { return false },
+		InQuery:      func(*InQueryPred) bool { return false },
+		InArray:      func(*InArrayPred) bool { return false },
+		Range:        func(*RangePred) bool { return false },
+		IsNull:       func(*IsNullPred) bool { return false },
+		Has:          func(*HasPred) bool { return false },
+		HasAny:       func(*HasAnyPred) bool { return false },
+		HasAll:       func(*HasAllPred) bool { return false },
+		PK:           func(*PKPred) bool { return false },
+		Unique:       func(*UniquePred) bool { return false },
+		Link:         func(*LinkPred) bool { return false },
+		NotDistinct:  func(*NotDistinctPred) bool { return false },
+		TupleInQuery: func(*TupleInQueryPred) bool { return false },
+		SemiJoin:     func(*SemiJoinPred) bool { return false },
+	})
 }
 
 // orderUsesBitmap reports whether attachBitmapOrder reads in the order of
@@ -689,7 +938,7 @@ func orderUsesBitmap(t *bind.Table, order []bind.SortKey, at Place, bmCols map[i
 // (inside NOT), every child of AND and OR must be extractable so 3-valued
 // negation never drops rows, and BETWEEN / sibling ranges stay separate so a
 // NULL bound preserves FALSE AND UNKNOWN = FALSE under NOT.
-func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) *BitmapExpr {
+func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
 	if x == nil {
 		return nil
 	}
@@ -701,17 +950,17 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 		// The terms of an OPTIONAL item stay apart from the required terms,
 		// so that a run that omits the item skips its subtree whole.
 		ch := extractBitmapExpr(x.Args[0], t, at, bmCols, hasBM, pkKey, exact)
-		if ch != nil {
-			ch.Optional = x.Optional
+		if ch == nil {
+			return nil
 		}
-		return ch
+		return &OptionalPred{Item: x.Optional, Pred: ch}
 
 	case bind.FormOr:
 		if !hasBM {
 			// A table without bitmap indexes has no row_id bitmaps to union.
 			return nil
 		}
-		children := make([]*BitmapExpr, 0, len(x.Args))
+		children := make([]BitmapPredicate, 0, len(x.Args))
 		for _, arg := range x.Args {
 			ch := extractBitmapExpr(arg, t, at, bmCols, hasBM, pkKey, exact)
 			if ch == nil {
@@ -724,7 +973,7 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 		if len(children) == 1 {
 			return children[0]
 		}
-		return &BitmapExpr{Kind: scanplan.BitmapOr, Children: children}
+		return &OrPred{Children: children}
 
 	case bind.FormNot:
 		if !hasBM {
@@ -732,16 +981,16 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 				return nil
 			}
 			ch := extractBitmapExpr(x.Args[0], t, at, bmCols, hasBM, pkKey, true)
-			if ch == nil || ch.Kind != scanplan.BitmapLink {
+			if ch == nil || !isLinkPred(ch) {
 				return nil
 			}
-			return &BitmapExpr{Kind: scanplan.BitmapNot, Children: []*BitmapExpr{ch}}
+			return &NotPred{Child: ch}
 		}
 		ch := extractBitmapExpr(x.Args[0], t, at, bmCols, hasBM, pkKey, true)
 		if ch == nil {
 			return nil
 		}
-		return &BitmapExpr{Kind: scanplan.BitmapNot, Children: []*BitmapExpr{ch}}
+		return &NotPred{Child: ch}
 
 	case bind.FormCompare:
 		if x.Op == syntax.OpNotDistinct {
@@ -786,7 +1035,7 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 
 	case bind.FormIn:
 		if pos, ok := directColPos(x.Args[0], t, at); ok && boundExprs(t, at, x.Args[1:]...) {
-			return orUnique(extractInLeaf(pos, x.Args[1:], bmCols, hasBM, pkKey), t, pos, hasBM, Column{Equal: [][]*bind.Expr{x.Args[1:]}})
+			return orUnique(extractInLeaf(pos, x.Args[1:], bmCols, hasBM, pkKey), t, pos, hasBM, Column{Equal: []EqConstraint{{Values: x.Args[1:]}}})
 		}
 		if !fixedExprs(at, x.Args[1:]...) {
 			return nil
@@ -810,7 +1059,7 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 
 	case bind.FormIsNull:
 		if pos, ok := directColPos(x.Args[0], t, at); ok {
-			return orUnique(extractIsNullLeaf(pos, bmCols, hasBM, pkKey), t, pos, hasBM, Column{Equal: [][]*bind.Expr{nil}})
+			return orUnique(extractIsNullLeaf(pos, bmCols, hasBM, pkKey), t, pos, hasBM, Column{Equal: []EqConstraint{{IsNull: true}}})
 		}
 		if lc := x.Args[0].LinkCol; lc != nil && lc.RelOffset == at.Offset {
 			return extractLinkIsNull(lc, t, bmCols, hasBM, pkKey, exact)
@@ -820,10 +1069,10 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 	case bind.FormHas:
 		if fixedExprs(at, x.Args[1]) {
 			if pos, ok := directColPos(x.Args[0], t, at); ok {
-				return extractHasLeaf(scanplan.BitmapHas, pos, x.Args[1], bmCols)
+				return extractHasLeaf(hasElem, pos, x.Args[1], bmCols)
 			}
 			if lc := x.Args[0].LinkCol; lc != nil && lc.RelOffset == at.Offset {
-				return extractLinkHas(scanplan.BitmapHas, lc, x.Args[1], t, exact)
+				return extractLinkHas(hasElem, lc, x.Args[1], t, exact)
 			}
 		}
 		if !fixedExprs(at, x.Args[0]) {
@@ -842,26 +1091,26 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 			return nil
 		}
 		if pos, ok := directColPos(x.Args[0], t, at); ok {
-			return extractHasLeaf(scanplan.BitmapHasAll, pos, x.Args[1], bmCols)
+			return extractHasLeaf(hasAll, pos, x.Args[1], bmCols)
 		}
 		if lc := x.Args[0].LinkCol; lc != nil && lc.RelOffset == at.Offset {
-			return extractLinkHas(scanplan.BitmapHasAll, lc, x.Args[1], t, exact)
+			return extractLinkHas(hasAll, lc, x.Args[1], t, exact)
 		}
 		return nil
 
 	case bind.FormHasAny:
 		l, rt := x.Args[0], x.Args[1]
 		if pos, ok := directColPos(l, t, at); ok && fixedExprs(at, rt) {
-			return extractHasLeaf(scanplan.BitmapHasAny, pos, rt, bmCols)
+			return extractHasLeaf(hasAny, pos, rt, bmCols)
 		}
 		if pos, ok := directColPos(rt, t, at); ok && fixedExprs(at, l) {
-			return extractHasLeaf(scanplan.BitmapHasAny, pos, l, bmCols)
+			return extractHasLeaf(hasAny, pos, l, bmCols)
 		}
 		if l.LinkCol != nil && l.LinkCol.RelOffset == at.Offset && fixedExprs(at, rt) {
-			return extractLinkHas(scanplan.BitmapHasAny, l.LinkCol, rt, t, exact)
+			return extractLinkHas(hasAny, l.LinkCol, rt, t, exact)
 		}
 		if rt.LinkCol != nil && rt.LinkCol.RelOffset == at.Offset && fixedExprs(at, l) {
-			return extractLinkHas(scanplan.BitmapHasAny, rt.LinkCol, l, t, exact)
+			return extractLinkHas(hasAny, rt.LinkCol, l, t, exact)
 		}
 		return nil
 
@@ -870,7 +1119,7 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 
 	case bind.FormExists:
 		// A semi-join narrows by its condition In alone, through the
-		// BitmapSemiJoin of the top-level AND (splitSemis).
+		// SemiJoinPred of the top-level AND (splitSemis).
 		return nil
 
 	case bind.FormOther:
@@ -879,9 +1128,45 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 	return nil
 }
 
+// hasOp identifies an Array bitmap predicate operator within the planner.
+type hasOp uint8
+
+const (
+	hasElem hasOp = iota + 1
+	hasAny
+	hasAll
+)
+
+func isLinkPred(e BitmapPredicate) bool {
+	if e == nil {
+		return false
+	}
+	return MatchBitmapPredicate(e, BitmapPredicateCases[bool]{
+		Link:         func(*LinkPred) bool { return true },
+		And:          func(*AndPred) bool { return false },
+		Or:           func(*OrPred) bool { return false },
+		Not:          func(*NotPred) bool { return false },
+		Optional:     func(*OptionalPred) bool { return false },
+		Eq:           func(*EqPred) bool { return false },
+		In:           func(*InPred) bool { return false },
+		InQuery:      func(*InQueryPred) bool { return false },
+		InArray:      func(*InArrayPred) bool { return false },
+		Range:        func(*RangePred) bool { return false },
+		IsNull:       func(*IsNullPred) bool { return false },
+		Has:          func(*HasPred) bool { return false },
+		HasAny:       func(*HasAnyPred) bool { return false },
+		HasAll:       func(*HasAllPred) bool { return false },
+		PK:           func(*PKPred) bool { return false },
+		Unique:       func(*UniquePred) bool { return false },
+		NotDistinct:  func(*NotDistinctPred) bool { return false },
+		TupleInQuery: func(*TupleInQueryPred) bool { return false },
+		SemiJoin:     func(*SemiJoinPred) bool { return false },
+	})
+}
+
 // extractAnd is extractBitmapExpr of the AND of args.
-func extractAnd(args []*bind.Expr, t *bind.Table, at Place, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) *BitmapExpr {
-	var children, optional []*BitmapExpr
+func extractAnd(args []*bind.Expr, t *bind.Table, at Place, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
+	var children, optional []BitmapPredicate
 	for _, arg := range args {
 		ch := extractBitmapExpr(arg, t, at, bmCols, hasBM, pkKey, exact)
 		switch {
@@ -908,22 +1193,21 @@ func extractAnd(args []*bind.Expr, t *bind.Table, at Place, bmCols map[int]bitma
 	if len(children) == 1 {
 		return children[0]
 	}
-	return &BitmapExpr{Kind: scanplan.BitmapAnd, Children: children}
+	return &AndPred{Children: children}
 }
 
-func extractCompareLeaf(pos int, colOp syntax.BinaryOp, val *bind.Expr, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) *BitmapExpr {
+func extractCompareLeaf(pos int, colOp syntax.BinaryOp, val *bind.Expr, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
 	if bm, ok := bmCols[pos]; ok && !bm.isArray {
 		if colOp == syntax.OpEq {
-			return &BitmapExpr{Kind: scanplan.BitmapEq, Key: bm.key, Pos: pos, Value: val}
+			return &EqPred{Key: bm.key, Pos: pos, Value: val}
 		}
 		if inclusive, lower := lowerOps[colOp]; lower {
-			return &BitmapExpr{Kind: scanplan.BitmapRange, Key: bm.key, Pos: pos, Lower: []scanplan.Bound[*bind.Expr]{{Value: val, Inclusive: inclusive}}}
+			return &RangePred{Key: bm.key, Pos: pos, Lower: []scanplan.Bound[*bind.Expr]{{Value: val, Inclusive: inclusive}}}
 		}
-		return &BitmapExpr{Kind: scanplan.BitmapRange, Key: bm.key, Pos: pos, Upper: []scanplan.Bound[*bind.Expr]{{Value: val, Inclusive: colOp == syntax.OpLe}}}
+		return &RangePred{Key: bm.key, Pos: pos, Upper: []scanplan.Bound[*bind.Expr]{{Value: val, Inclusive: colOp == syntax.OpLe}}}
 	}
 	if hasBM && len(pkKey.columns) > 0 && pos == pkKey.columns[0].pos {
-		return &BitmapExpr{
-			Kind:         scanplan.BitmapPK,
+		return &PKPred{
 			KeyRange:     Range{Key: pkKey.key, Columns: []Column{compareColumn(colOp, val)}},
 			KeyRangeCols: 1,
 		}
@@ -935,7 +1219,7 @@ func extractCompareLeaf(pos int, colOp syntax.BinaryOp, val *bind.Expr, bmCols m
 func compareColumn(colOp syntax.BinaryOp, val *bind.Expr) Column {
 	var col Column
 	if colOp == syntax.OpEq {
-		col.Equal = [][]*bind.Expr{{val}}
+		col.Equal = []EqConstraint{{Values: []*bind.Expr{val}}}
 		col.SingleEq = true
 	} else if inclusive, lower := lowerOps[colOp]; lower {
 		col.Lower = []scanplan.Bound[*bind.Expr]{{Value: val, Inclusive: inclusive}}
@@ -948,26 +1232,25 @@ func compareColumn(colOp syntax.BinaryOp, val *bind.Expr) Column {
 // orUnique returns leaf, the leaf of a condition on the column at pos of t
 // by an index or the primary key, or, when it is nil, the uniqueLeaf of the
 // condition col.
-func orUnique(leaf *BitmapExpr, t *bind.Table, pos int, hasBM bool, col Column) *BitmapExpr {
+func orUnique(leaf BitmapPredicate, t *bind.Table, pos int, hasBM bool, col Column) BitmapPredicate {
 	if leaf != nil {
 		return leaf
 	}
 	return uniqueLeaf(t, pos, hasBM, col)
 }
 
-// uniqueLeaf returns the BitmapUnique of the condition col on the column at
+// uniqueLeaf returns the UniquePred of the condition col on the column at
 // pos of t: on the UNIQUE constraint whose first column it is, the first in
 // the UTF-8 byte order of the names when several are. It is nil when no
 // UNIQUE constraint begins with the column, and when t has no bitmap index:
 // a scan by the constraint then holds the condition.
-func uniqueLeaf(t *bind.Table, pos int, hasBM bool, col Column) *BitmapExpr {
+func uniqueLeaf(t *bind.Table, pos int, hasBM bool, col Column) BitmapPredicate {
 	if !hasBM {
 		return nil
 	}
 	for _, k := range pkAndUniqueKeyDefs(t.Def)[1:] {
 		if len(k.columns) > 0 && k.columns[0].pos == pos {
-			return &BitmapExpr{
-				Kind:         scanplan.BitmapUnique,
+			return &UniquePred{
 				Key:          k.key,
 				Pos:          pos,
 				KeyRange:     Range{Key: k.key, Columns: []Column{col}},
@@ -978,11 +1261,11 @@ func uniqueLeaf(t *bind.Table, pos int, hasBM bool, col Column) *BitmapExpr {
 	return nil
 }
 
-// uniqueBetween returns the BitmapUnique of <col> BETWEEN lo AND hi on the
+// uniqueBetween returns the UniquePred of <col> BETWEEN lo AND hi on the
 // column at pos of t, as uniqueLeaf does. Under NOT (exact), it is the AND
 // of the leaves of the two bounds, so that a NULL bound keeps FALSE AND
 // UNKNOWN = FALSE.
-func uniqueBetween(t *bind.Table, pos int, hasBM bool, lo, hi *bind.Expr, exact bool) *BitmapExpr {
+func uniqueBetween(t *bind.Table, pos int, hasBM bool, lo, hi *bind.Expr, exact bool) BitmapPredicate {
 	lower := []scanplan.Bound[*bind.Expr]{{Value: lo, Inclusive: true}}
 	upper := []scanplan.Bound[*bind.Expr]{{Value: hi, Inclusive: true}}
 	if !exact {
@@ -992,19 +1275,18 @@ func uniqueBetween(t *bind.Table, pos int, hasBM bool, lo, hi *bind.Expr, exact 
 	if l == nil {
 		return nil
 	}
-	return &BitmapExpr{Kind: scanplan.BitmapAnd, Children: []*BitmapExpr{l, uniqueLeaf(t, pos, hasBM, Column{Upper: upper})}}
+	return &AndPred{Children: []BitmapPredicate{l, uniqueLeaf(t, pos, hasBM, Column{Upper: upper})}}
 }
 
 // extractArithLeaf returns the leaf of the comparison of arithmetic ab on
-// the column pos: a BitmapRange of its index, or a BitmapPK when it is the
+// the column pos: a RangePred of its index, or a PKPred when it is the
 // first column of the primary key of a table with bitmap indexes.
-func extractArithLeaf(pos int, ab *ArithBound, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) *BitmapExpr {
+func extractArithLeaf(pos int, ab *ArithBound, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
 	if bm, ok := bmCols[pos]; ok && !bm.isArray {
-		return &BitmapExpr{Kind: scanplan.BitmapRange, Key: bm.key, Pos: pos, Arith: []*ArithBound{ab}}
+		return &RangePred{Key: bm.key, Pos: pos, Arith: []*ArithBound{ab}}
 	}
 	if hasBM && len(pkKey.columns) > 0 && pos == pkKey.columns[0].pos {
-		return &BitmapExpr{
-			Kind:         scanplan.BitmapPK,
+		return &PKPred{
 			KeyRange:     Range{Key: pkKey.key, Columns: []Column{{Arith: []*ArithBound{ab}}}},
 			KeyRangeCols: 1,
 		}
@@ -1012,31 +1294,28 @@ func extractArithLeaf(pos int, ab *ArithBound, bmCols map[int]bitmapCol, hasBM b
 	return nil
 }
 
-func extractBetweenLeaf(pos int, loVal, hiVal *bind.Expr, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) *BitmapExpr {
+func extractBetweenLeaf(pos int, loVal, hiVal *bind.Expr, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
 	if bm, ok := bmCols[pos]; ok && !bm.isArray {
-		lo := &BitmapExpr{Kind: scanplan.BitmapRange, Key: bm.key, Pos: pos, Lower: []scanplan.Bound[*bind.Expr]{{Value: loVal, Inclusive: true}}}
-		hi := &BitmapExpr{Kind: scanplan.BitmapRange, Key: bm.key, Pos: pos, Upper: []scanplan.Bound[*bind.Expr]{{Value: hiVal, Inclusive: true}}}
+		lo := &RangePred{Key: bm.key, Pos: pos, Lower: []scanplan.Bound[*bind.Expr]{{Value: loVal, Inclusive: true}}}
+		hi := &RangePred{Key: bm.key, Pos: pos, Upper: []scanplan.Bound[*bind.Expr]{{Value: hiVal, Inclusive: true}}}
 		if exact {
-			return &BitmapExpr{Kind: scanplan.BitmapAnd, Children: []*BitmapExpr{lo, hi}}
+			return &AndPred{Children: []BitmapPredicate{lo, hi}}
 		}
-		return &BitmapExpr{Kind: scanplan.BitmapRange, Key: bm.key, Pos: pos, Lower: lo.Lower, Upper: hi.Upper}
+		return &RangePred{Key: bm.key, Pos: pos, Lower: lo.Lower, Upper: hi.Upper}
 	}
 	if hasBM && len(pkKey.columns) > 0 && pos == pkKey.columns[0].pos {
-		lo := &BitmapExpr{
-			Kind:         scanplan.BitmapPK,
+		lo := &PKPred{
 			KeyRange:     Range{Key: pkKey.key, Columns: []Column{{Lower: []scanplan.Bound[*bind.Expr]{{Value: loVal, Inclusive: true}}}}},
 			KeyRangeCols: 1,
 		}
-		hi := &BitmapExpr{
-			Kind:         scanplan.BitmapPK,
+		hi := &PKPred{
 			KeyRange:     Range{Key: pkKey.key, Columns: []Column{{Upper: []scanplan.Bound[*bind.Expr]{{Value: hiVal, Inclusive: true}}}}},
 			KeyRangeCols: 1,
 		}
 		if exact {
-			return &BitmapExpr{Kind: scanplan.BitmapAnd, Children: []*BitmapExpr{lo, hi}}
+			return &AndPred{Children: []BitmapPredicate{lo, hi}}
 		}
-		return &BitmapExpr{
-			Kind: scanplan.BitmapPK,
+		return &PKPred{
 			KeyRange: Range{Key: pkKey.key, Columns: []Column{{
 				Lower: []scanplan.Bound[*bind.Expr]{{Value: loVal, Inclusive: true}},
 				Upper: []scanplan.Bound[*bind.Expr]{{Value: hiVal, Inclusive: true}},
@@ -1047,27 +1326,25 @@ func extractBetweenLeaf(pos int, loVal, hiVal *bind.Expr, bmCols map[int]bitmapC
 	return nil
 }
 
-func extractInLeaf(pos int, vals []*bind.Expr, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) *BitmapExpr {
+func extractInLeaf(pos int, vals []*bind.Expr, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
 	if bm, ok := bmCols[pos]; ok && !bm.isArray {
-		return &BitmapExpr{Kind: scanplan.BitmapIn, Key: bm.key, Pos: pos, Values: vals}
+		return &InPred{Key: bm.key, Pos: pos, Values: vals}
 	}
 	if hasBM && len(pkKey.columns) > 0 && pos == pkKey.columns[0].pos {
-		return &BitmapExpr{
-			Kind:         scanplan.BitmapPK,
-			KeyRange:     Range{Key: pkKey.key, Columns: []Column{{Equal: [][]*bind.Expr{vals}}}},
+		return &PKPred{
+			KeyRange:     Range{Key: pkKey.key, Columns: []Column{{Equal: []EqConstraint{{Values: vals}}}}},
 			KeyRangeCols: 1,
 		}
 	}
 	return nil
 }
 
-func extractInQueryLeaf(pos int, queryExpr *bind.Expr, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) *BitmapExpr {
+func extractInQueryLeaf(pos int, queryExpr *bind.Expr, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
 	if bm, ok := bmCols[pos]; ok && !bm.isArray {
-		return &BitmapExpr{Kind: scanplan.BitmapInQuery, Key: bm.key, Pos: pos, Value: queryExpr}
+		return &InQueryPred{Key: bm.key, Pos: pos, Query: queryExpr}
 	}
 	if hasBM && len(pkKey.columns) > 0 && pos == pkKey.columns[0].pos {
-		return &BitmapExpr{
-			Kind:         scanplan.BitmapPK,
+		return &PKPred{
 			KeyRange:     Range{Key: pkKey.key, Columns: []Column{{Queries: []*bind.Expr{queryExpr}}}},
 			KeyRangeCols: 1,
 		}
@@ -1075,38 +1352,44 @@ func extractInQueryLeaf(pos int, queryExpr *bind.Expr, bmCols map[int]bitmapCol,
 	return nil
 }
 
-func extractIsNullLeaf(pos int, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) *BitmapExpr {
+func extractIsNullLeaf(pos int, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
 	if bm, ok := bmCols[pos]; ok {
-		return &BitmapExpr{Kind: scanplan.BitmapIsNull, Key: bm.key, Pos: pos}
+		return &IsNullPred{Key: bm.key, Pos: pos}
 	}
 	if hasBM && len(pkKey.columns) > 0 && pos == pkKey.columns[0].pos {
-		return &BitmapExpr{
-			Kind:         scanplan.BitmapPK,
-			KeyRange:     Range{Key: pkKey.key, Columns: []Column{{Equal: [][]*bind.Expr{nil}}}},
+		return &PKPred{
+			KeyRange:     Range{Key: pkKey.key, Columns: []Column{{Equal: []EqConstraint{{IsNull: true}}}}},
 			KeyRangeCols: 1,
 		}
 	}
 	return nil
 }
 
-func extractHasLeaf(kind scanplan.BitmapExprKind, pos int, val *bind.Expr, bmCols map[int]bitmapCol) *BitmapExpr {
+func extractHasLeaf(op hasOp, pos int, val *bind.Expr, bmCols map[int]bitmapCol) BitmapPredicate {
 	bm, ok := bmCols[pos]
 	if !ok || !bm.isArray {
 		return nil
 	}
-	return &BitmapExpr{Kind: kind, Key: bm.key, Pos: pos, Value: val}
+	switch op {
+	case hasElem:
+		return &HasPred{Key: bm.key, Pos: pos, Value: val}
+	case hasAny:
+		return &HasAnyPred{Key: bm.key, Pos: pos, Value: val}
+	case hasAll:
+		return &HasAllPred{Key: bm.key, Pos: pos, Value: val}
+	}
+	return nil
 }
 
 // extractInArrayLeaf returns the leaf of has(arr, <col>) for the column at
 // pos, whose array arr is fixed for the scan: the values of the condition
 // are the elements of the Array.
-func extractInArrayLeaf(pos int, arr *bind.Expr, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) *BitmapExpr {
+func extractInArrayLeaf(pos int, arr *bind.Expr, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
 	if bm, ok := bmCols[pos]; ok && !bm.isArray {
-		return &BitmapExpr{Kind: scanplan.BitmapInArray, Key: bm.key, Pos: pos, Value: arr}
+		return &InArrayPred{Key: bm.key, Pos: pos, Array: arr}
 	}
 	if hasBM && len(pkKey.columns) > 0 && pos == pkKey.columns[0].pos {
-		return &BitmapExpr{
-			Kind:         scanplan.BitmapPK,
+		return &PKPred{
 			KeyRange:     Range{Key: pkKey.key, Columns: []Column{{Arrays: []*bind.Expr{arr}}}},
 			KeyRangeCols: 1,
 		}
@@ -1122,13 +1405,13 @@ func extractInArrayLeaf(pos int, arr *bind.Expr, bmCols map[int]bitmapCol, hasBM
 // the link. When both leaves are leaves of one single-column bitmap index,
 // the leaf has its Key and Pos, so that a scan in the order of the index
 // reads the span of the value alone.
-func extractNotDistinct(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) *BitmapExpr {
+func extractNotDistinct(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
 	for _, side := range [][2]*bind.Expr{{x.Args[0], x.Args[1]}, {x.Args[1], x.Args[0]}} {
 		col, val := side[0], side[1]
-		var eq, null *BitmapExpr
+		var eq, null BitmapPredicate
 		if pos, ok := directColPos(col, t, at); ok && boundExprs(t, at, val) {
 			eq = orUnique(extractCompareLeaf(pos, syntax.OpEq, val, bmCols, hasBM, pkKey), t, pos, hasBM, compareColumn(syntax.OpEq, val))
-			null = orUnique(extractIsNullLeaf(pos, bmCols, hasBM, pkKey), t, pos, hasBM, Column{Equal: [][]*bind.Expr{nil}})
+			null = orUnique(extractIsNullLeaf(pos, bmCols, hasBM, pkKey), t, pos, hasBM, Column{Equal: []EqConstraint{{IsNull: true}}})
 		} else if lc := col.LinkCol; lc != nil && lc.RelOffset == at.Offset && fixedExprs(at, val) {
 			eq, null = extractLinkCompare(lc, syntax.OpEq, val, t, bmCols, hasBM, pkKey, exact), extractLinkIsNull(lc, t, bmCols, hasBM, pkKey, exact)
 		} else {
@@ -1137,22 +1420,147 @@ func extractNotDistinct(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bi
 		if eq == nil || null == nil {
 			return nil
 		}
-		nd := &BitmapExpr{Kind: scanplan.BitmapNotDistinct, Value: val, Exact: exact, Children: []*BitmapExpr{eq, null}}
-		if eq.Kind == scanplan.BitmapEq && null.Kind == scanplan.BitmapIsNull && eq.Key == null.Key {
-			nd.Key, nd.Pos = eq.Key, eq.Pos
+		nd := &NotDistinctPred{Value: val, UnderNot: exact, Eq: eq, Null: null}
+		if k, pos, ok := sameIndexEqNull(eq, null); ok {
+			nd.Key, nd.Pos = k, pos
 		}
 		return nd
 	}
 	return nil
 }
 
+func sameIndexEqNull(eq, null BitmapPredicate) (catalog.Key, int, bool) {
+	eqKey, eqPos, eqOK := eqIndex(eq)
+	nullKey, _, nullOK := isNullIndex(null)
+	if eqOK && nullOK && eqKey == nullKey {
+		return eqKey, eqPos, true
+	}
+	return catalog.Key{}, 0, false
+}
+
+func eqIndex(e BitmapPredicate) (catalog.Key, int, bool) {
+	if e == nil {
+		return catalog.Key{}, 0, false
+	}
+	var key catalog.Key
+	var pos int
+	ok := MatchBitmapPredicate(e, BitmapPredicateCases[bool]{
+		Eq:           func(p *EqPred) bool { key, pos = p.Key, p.Pos; return true },
+		And:          func(*AndPred) bool { return false },
+		Or:           func(*OrPred) bool { return false },
+		Not:          func(*NotPred) bool { return false },
+		Optional:     func(*OptionalPred) bool { return false },
+		In:           func(*InPred) bool { return false },
+		InQuery:      func(*InQueryPred) bool { return false },
+		InArray:      func(*InArrayPred) bool { return false },
+		Range:        func(*RangePred) bool { return false },
+		IsNull:       func(*IsNullPred) bool { return false },
+		Has:          func(*HasPred) bool { return false },
+		HasAny:       func(*HasAnyPred) bool { return false },
+		HasAll:       func(*HasAllPred) bool { return false },
+		PK:           func(*PKPred) bool { return false },
+		Unique:       func(*UniquePred) bool { return false },
+		Link:         func(*LinkPred) bool { return false },
+		NotDistinct:  func(*NotDistinctPred) bool { return false },
+		TupleInQuery: func(*TupleInQueryPred) bool { return false },
+		SemiJoin:     func(*SemiJoinPred) bool { return false },
+	})
+	return key, pos, ok
+}
+
+func isNullIndex(e BitmapPredicate) (catalog.Key, int, bool) {
+	if e == nil {
+		return catalog.Key{}, 0, false
+	}
+	var key catalog.Key
+	var pos int
+	ok := MatchBitmapPredicate(e, BitmapPredicateCases[bool]{
+		IsNull:       func(p *IsNullPred) bool { key, pos = p.Key, p.Pos; return true },
+		And:          func(*AndPred) bool { return false },
+		Or:           func(*OrPred) bool { return false },
+		Not:          func(*NotPred) bool { return false },
+		Optional:     func(*OptionalPred) bool { return false },
+		Eq:           func(*EqPred) bool { return false },
+		In:           func(*InPred) bool { return false },
+		InQuery:      func(*InQueryPred) bool { return false },
+		InArray:      func(*InArrayPred) bool { return false },
+		Range:        func(*RangePred) bool { return false },
+		Has:          func(*HasPred) bool { return false },
+		HasAny:       func(*HasAnyPred) bool { return false },
+		HasAll:       func(*HasAllPred) bool { return false },
+		PK:           func(*PKPred) bool { return false },
+		Unique:       func(*UniquePred) bool { return false },
+		Link:         func(*LinkPred) bool { return false },
+		NotDistinct:  func(*NotDistinctPred) bool { return false },
+		TupleInQuery: func(*TupleInQueryPred) bool { return false },
+		SemiJoin:     func(*SemiJoinPred) bool { return false },
+	})
+	return key, pos, ok
+}
+
+func isPKPred(e BitmapPredicate) bool {
+	if e == nil {
+		return false
+	}
+	return MatchBitmapPredicate(e, BitmapPredicateCases[bool]{
+		PK:           func(*PKPred) bool { return true },
+		And:          func(*AndPred) bool { return false },
+		Or:           func(*OrPred) bool { return false },
+		Not:          func(*NotPred) bool { return false },
+		Optional:     func(*OptionalPred) bool { return false },
+		Eq:           func(*EqPred) bool { return false },
+		In:           func(*InPred) bool { return false },
+		InQuery:      func(*InQueryPred) bool { return false },
+		InArray:      func(*InArrayPred) bool { return false },
+		Range:        func(*RangePred) bool { return false },
+		IsNull:       func(*IsNullPred) bool { return false },
+		Has:          func(*HasPred) bool { return false },
+		HasAny:       func(*HasAnyPred) bool { return false },
+		HasAll:       func(*HasAllPred) bool { return false },
+		Unique:       func(*UniquePred) bool { return false },
+		Link:         func(*LinkPred) bool { return false },
+		NotDistinct:  func(*NotDistinctPred) bool { return false },
+		TupleInQuery: func(*TupleInQueryPred) bool { return false },
+		SemiJoin:     func(*SemiJoinPred) bool { return false },
+	})
+}
+
+func uniquePos(e BitmapPredicate) (int, bool) {
+	if e == nil {
+		return 0, false
+	}
+	var pos int
+	ok := MatchBitmapPredicate(e, BitmapPredicateCases[bool]{
+		Unique:       func(p *UniquePred) bool { pos = p.Pos; return true },
+		And:          func(*AndPred) bool { return false },
+		Or:           func(*OrPred) bool { return false },
+		Not:          func(*NotPred) bool { return false },
+		Optional:     func(*OptionalPred) bool { return false },
+		Eq:           func(*EqPred) bool { return false },
+		In:           func(*InPred) bool { return false },
+		InQuery:      func(*InQueryPred) bool { return false },
+		InArray:      func(*InArrayPred) bool { return false },
+		Range:        func(*RangePred) bool { return false },
+		IsNull:       func(*IsNullPred) bool { return false },
+		Has:          func(*HasPred) bool { return false },
+		HasAny:       func(*HasAnyPred) bool { return false },
+		HasAll:       func(*HasAllPred) bool { return false },
+		PK:           func(*PKPred) bool { return false },
+		Link:         func(*LinkPred) bool { return false },
+		NotDistinct:  func(*NotDistinctPred) bool { return false },
+		TupleInQuery: func(*TupleInQueryPred) bool { return false },
+		SemiJoin:     func(*SemiJoinPred) bool { return false },
+	})
+	return pos, ok
+}
+
 // foldCompositePK folds direct primary-key conjuncts of a non-negated AND into
-// a single BitmapPK when a multi-column PK prefix matches or multiple single-
-// column BitmapPK leaves share the leading PK column. The children are the
+// a single PKPred when a multi-column PK prefix matches or multiple single-
+// column PKPred leaves share the leading PK column. The children are the
 // leaves of the required terms of args, so the range of the conditions of
 // args holds the condition of each leaf on a column of the folded prefix, and
 // the fold drops the leaf.
-func foldCompositePK(children []*BitmapExpr, args []*bind.Expr, t *bind.Table, at Place, pkKey keyDef) []*BitmapExpr {
+func foldCompositePK(children []BitmapPredicate, args []*bind.Expr, t *bind.Table, at Place, pkKey keyDef) []BitmapPredicate {
 	c := conditionsOf(args, t, at)
 	r, _ := c.rangeOf(pkKey)
 	if len(r.Columns) == 0 {
@@ -1170,7 +1578,7 @@ func foldCompositePK(children []*BitmapExpr, args []*bind.Expr, t *bind.Table, a
 		}
 	}
 	inPKPrefix := func(pos int) bool {
-		for i := 0; i < len(r.Columns); i++ {
+		for i := range len(r.Columns) {
 			if pkKey.columns[i].pos == pos {
 				return true
 			}
@@ -1178,12 +1586,11 @@ func foldCompositePK(children []*BitmapExpr, args []*bind.Expr, t *bind.Table, a
 		return false
 	}
 	r.Columns = slices.Clone(r.Columns)
-	folded := &BitmapExpr{
-		Kind:         scanplan.BitmapPK,
+	folded := &PKPred{
 		KeyRange:     r,
 		KeyRangeCols: len(r.Columns),
 	}
-	filtered := make([]*BitmapExpr, 0, len(children)+1)
+	filtered := make([]BitmapPredicate, 0, len(children)+1)
 	for _, ch := range children {
 		pos, ok := leafPos(ch)
 		if onLeadingPK(ch) || ok && len(r.Columns) > 1 && inPKPrefix(pos) {
@@ -1196,46 +1603,86 @@ func foldCompositePK(children []*BitmapExpr, args []*bind.Expr, t *bind.Table, a
 }
 
 // onLeadingPK reports whether e is a leaf of the leading column of the
-// primary key: a BitmapPK, or the BitmapNotDistinct of two BitmapPK leaves.
-func onLeadingPK(e *BitmapExpr) bool {
-	if e.Kind == scanplan.BitmapNotDistinct {
-		return e.Children[0].Kind == scanplan.BitmapPK && e.Children[1].Kind == scanplan.BitmapPK
+// primary key: a PKPred, or the NotDistinctPred of two PKPred leaves.
+func onLeadingPK(e BitmapPredicate) bool {
+	if e == nil {
+		return false
 	}
-	return e.Kind == scanplan.BitmapPK
+	return MatchBitmapPredicate(e, BitmapPredicateCases[bool]{
+		PK:           func(*PKPred) bool { return true },
+		NotDistinct:  func(p *NotDistinctPred) bool { return isPKPred(p.Eq) && isPKPred(p.Null) },
+		And:          func(*AndPred) bool { return false },
+		Or:           func(*OrPred) bool { return false },
+		Not:          func(*NotPred) bool { return false },
+		Optional:     func(*OptionalPred) bool { return false },
+		Eq:           func(*EqPred) bool { return false },
+		In:           func(*InPred) bool { return false },
+		InQuery:      func(*InQueryPred) bool { return false },
+		InArray:      func(*InArrayPred) bool { return false },
+		Range:        func(*RangePred) bool { return false },
+		IsNull:       func(*IsNullPred) bool { return false },
+		Has:          func(*HasPred) bool { return false },
+		HasAny:       func(*HasAnyPred) bool { return false },
+		HasAll:       func(*HasAllPred) bool { return false },
+		Unique:       func(*UniquePred) bool { return false },
+		Link:         func(*LinkPred) bool { return false },
+		TupleInQuery: func(*TupleInQueryPred) bool { return false },
+		SemiJoin:     func(*SemiJoinPred) bool { return false },
+	})
 }
 
 // leafPos returns the column of e when e is the leaf of one condition on a
 // column with a bitmap index, or on the first column of a UNIQUE
 // constraint, which conditionsOf takes as a condition of the column too.
-func leafPos(e *BitmapExpr) (int, bool) {
-	switch e.Kind {
-	case scanplan.BitmapEq, scanplan.BitmapRange, scanplan.BitmapIn, scanplan.BitmapInQuery, scanplan.BitmapIsNull, scanplan.BitmapInArray:
-		return e.Pos, true
-	case scanplan.BitmapUnique:
-		return e.Pos, e.KeyRangeCols == 1
-	case scanplan.BitmapNotDistinct:
-		eq, null := e.Children[0], e.Children[1]
-		if eq.Kind == scanplan.BitmapUnique && null.Kind == scanplan.BitmapUnique {
-			return eq.Pos, true
-		}
-		return eq.Pos, eq.Kind == scanplan.BitmapEq && null.Kind == scanplan.BitmapIsNull && eq.Key == null.Key
-	case scanplan.BitmapAnd, scanplan.BitmapOr, scanplan.BitmapNot, scanplan.BitmapHas, scanplan.BitmapHasAny, scanplan.BitmapHasAll, scanplan.BitmapPK, scanplan.BitmapLink,
-		scanplan.BitmapTupleInQuery, scanplan.BitmapSemiJoin:
-	case scanplan.BitmapIsNotNull, scanplan.BitmapAllRows, scanplan.BitmapIsTrue:
+func leafPos(e BitmapPredicate) (int, bool) {
+	if e == nil {
+		return 0, false
 	}
-	return 0, false
+	var pos int
+	ok := MatchBitmapPredicate(e, BitmapPredicateCases[bool]{
+		Eq:      func(p *EqPred) bool { pos = p.Pos; return true },
+		Range:   func(p *RangePred) bool { pos = p.Pos; return true },
+		In:      func(p *InPred) bool { pos = p.Pos; return true },
+		InQuery: func(p *InQueryPred) bool { pos = p.Pos; return true },
+		IsNull:  func(p *IsNullPred) bool { pos = p.Pos; return true },
+		InArray: func(p *InArrayPred) bool { pos = p.Pos; return true },
+		Unique:  func(p *UniquePred) bool { pos = p.Pos; return p.KeyRangeCols == 1 },
+		NotDistinct: func(p *NotDistinctPred) bool {
+			if eqPos, ok := uniquePos(p.Eq); ok {
+				if _, nullOK := uniquePos(p.Null); nullOK {
+					pos = eqPos
+					return true
+				}
+			}
+			_, eqPos, ok := sameIndexEqNull(p.Eq, p.Null)
+			pos = eqPos
+			return ok
+		},
+		And:          func(*AndPred) bool { return false },
+		Or:           func(*OrPred) bool { return false },
+		Not:          func(*NotPred) bool { return false },
+		Optional:     func(*OptionalPred) bool { return false },
+		Has:          func(*HasPred) bool { return false },
+		HasAny:       func(*HasAnyPred) bool { return false },
+		HasAll:       func(*HasAllPred) bool { return false },
+		PK:           func(*PKPred) bool { return false },
+		Link:         func(*LinkPred) bool { return false },
+		TupleInQuery: func(*TupleInQueryPred) bool { return false },
+		SemiJoin:     func(*SemiJoinPred) bool { return false },
+	})
+	return pos, ok
 }
 
 // foldCompositeUniques folds the leaves of the conditions of args on the
-// first columns of a UNIQUE constraint of t into one BitmapUnique when they
+// first columns of a UNIQUE constraint of t into one UniquePred when they
 // narrow two or more of its columns, or when two or more leaves narrow its
 // first column alone, as foldCompositePK does for the primary key. Of the
 // constraints that narrow a column, the one that narrows the most columns
 // takes it, and of those the first in the UTF-8 byte order of the names. A
-// constraint whose narrowed columns a BitmapPK of children narrows takes no
-// leaf: the BitmapPK holds them. A BitmapPK whose narrowed columns the
+// constraint whose narrowed columns a PKPred of children narrows takes no
+// leaf: the PKPred holds them. A PKPred whose narrowed columns the
 // constraint narrows folds into it.
-func foldCompositeUniques(children []*BitmapExpr, args []*bind.Expr, t *bind.Table, at Place) []*BitmapExpr {
+func foldCompositeUniques(children []BitmapPredicate, args []*bind.Expr, t *bind.Table, at Place) []BitmapPredicate {
 	keys := pkAndUniqueKeyDefs(t.Def)
 	if len(keys) == 1 {
 		return children
@@ -1243,11 +1690,32 @@ func foldCompositeUniques(children []*BitmapExpr, args []*bind.Expr, t *bind.Tab
 	c := conditionsOf(args, t, at)
 	byPK := map[int]bool{}
 	for _, ch := range children {
-		if ch.Kind == scanplan.BitmapPK {
-			for _, kc := range keys[0].columns[:ch.KeyRangeCols] {
-				byPK[kc.pos] = true
-			}
-		}
+		MatchBitmapPredicate(ch, BitmapPredicateCases[struct{}]{
+			PK: func(p *PKPred) struct{} {
+				for _, kc := range keys[0].columns[:p.KeyRangeCols] {
+					byPK[kc.pos] = true
+				}
+				return struct{}{}
+			},
+			And:          func(*AndPred) struct{} { return struct{}{} },
+			Or:           func(*OrPred) struct{} { return struct{}{} },
+			Not:          func(*NotPred) struct{} { return struct{}{} },
+			Optional:     func(*OptionalPred) struct{} { return struct{}{} },
+			Eq:           func(*EqPred) struct{} { return struct{}{} },
+			In:           func(*InPred) struct{} { return struct{}{} },
+			InQuery:      func(*InQueryPred) struct{} { return struct{}{} },
+			InArray:      func(*InArrayPred) struct{} { return struct{}{} },
+			Range:        func(*RangePred) struct{} { return struct{}{} },
+			IsNull:       func(*IsNullPred) struct{} { return struct{}{} },
+			Has:          func(*HasPred) struct{} { return struct{}{} },
+			HasAny:       func(*HasAnyPred) struct{} { return struct{}{} },
+			HasAll:       func(*HasAllPred) struct{} { return struct{}{} },
+			Unique:       func(*UniquePred) struct{} { return struct{}{} },
+			Link:         func(*LinkPred) struct{} { return struct{}{} },
+			NotDistinct:  func(*NotDistinctPred) struct{} { return struct{}{} },
+			TupleInQuery: func(*TupleInQueryPred) struct{} { return struct{}{} },
+			SemiJoin:     func(*SemiJoinPred) struct{} { return struct{}{} },
+		})
 	}
 	type fold struct {
 		r    Range
@@ -1277,21 +1745,34 @@ func foldCompositeUniques(children []*BitmapExpr, args []*bind.Expr, t *bind.Tab
 		for _, pos := range f.cols {
 			taken[pos] = true
 		}
-		folded := &BitmapExpr{
-			Kind:         scanplan.BitmapUnique,
+		folded := &UniquePred{
 			Key:          f.r.Key,
 			Pos:          f.cols[0],
 			KeyRange:     f.r,
 			KeyRangeCols: len(f.cols),
 		}
-		children = slices.DeleteFunc(children, func(ch *BitmapExpr) bool {
-			pkCols := 0
-			switch {
-			case ch.Kind == scanplan.BitmapPK:
-				pkCols = ch.KeyRangeCols
-			case onLeadingPK(ch):
-				pkCols = 1
-			}
+		children = slices.DeleteFunc(children, func(ch BitmapPredicate) bool {
+			pkCols := MatchBitmapPredicate(ch, BitmapPredicateCases[int]{
+				PK:           func(p *PKPred) int { return p.KeyRangeCols },
+				NotDistinct:  func(p *NotDistinctPred) int { if isPKPred(p.Eq) && isPKPred(p.Null) { return 1 }; return 0 },
+				And:          func(*AndPred) int { return 0 },
+				Or:           func(*OrPred) int { return 0 },
+				Not:          func(*NotPred) int { return 0 },
+				Optional:     func(*OptionalPred) int { return 0 },
+				Eq:           func(*EqPred) int { return 0 },
+				In:           func(*InPred) int { return 0 },
+				InQuery:      func(*InQueryPred) int { return 0 },
+				InArray:      func(*InArrayPred) int { return 0 },
+				Range:        func(*RangePred) int { return 0 },
+				IsNull:       func(*IsNullPred) int { return 0 },
+				Has:          func(*HasPred) int { return 0 },
+				HasAny:       func(*HasAnyPred) int { return 0 },
+				HasAll:       func(*HasAllPred) int { return 0 },
+				Unique:       func(*UniquePred) int { return 0 },
+				Link:         func(*LinkPred) int { return 0 },
+				TupleInQuery: func(*TupleInQueryPred) int { return 0 },
+				SemiJoin:     func(*SemiJoinPred) int { return 0 },
+			})
 			pos, ok := leafPos(ch)
 			in := ok && slices.Contains(f.cols, pos) ||
 				pkCols > 0 && !slices.ContainsFunc(keys[0].columns[:pkCols], func(kc keyColumn) bool { return !slices.Contains(f.cols, kc.pos) })
@@ -1305,7 +1786,7 @@ func foldCompositeUniques(children []*BitmapExpr, args []*bind.Expr, t *bind.Tab
 
 // uniqueLeavesOn returns the number of the leaves of children that narrow
 // the column at pos alone by a UNIQUE constraint whose first column it is.
-func uniqueLeavesOn(children []*BitmapExpr, pos int) int {
+func uniqueLeavesOn(children []BitmapPredicate, pos int) int {
 	n := 0
 	for _, ch := range children {
 		k, isKey := keyOfLeaf(ch)
@@ -1316,71 +1797,81 @@ func uniqueLeavesOn(children []*BitmapExpr, pos int) int {
 	return n
 }
 
-// mergeRangeChildren combines sibling BitmapRange leaves targeting the same
-// column and sibling BitmapLink leaves targeting the same link chain inside a
-// non-negated BitmapAnd so ranges like a >= 10 AND a <= 20 scan and record a
+// mergeRangeChildren combines sibling RangePred leaves targeting the same
+// column and sibling LinkPred leaves targeting the same link chain inside a
+// non-negated AndPred so ranges like a >= 10 AND a <= 20 scan and record a
 // single tight [10, 20] span.
-func mergeRangeChildren(children []*BitmapExpr) []*BitmapExpr {
-	var out []*BitmapExpr
-	byKey := map[catalog.Key]*BitmapExpr{}
-	var links []*BitmapExpr
+func mergeRangeChildren(children []BitmapPredicate) []BitmapPredicate {
+	var out []BitmapPredicate
+	byKey := map[catalog.Key]*RangePred{}
+	var links []*LinkPred
 	for _, ch := range children {
-		switch ch.Kind {
-		case scanplan.BitmapRange:
-			if prev, ok := byKey[ch.Key]; ok {
-				prev.Lower = append(prev.Lower, ch.Lower...)
-				prev.Upper = append(prev.Upper, ch.Upper...)
-				prev.Arith = append(prev.Arith, ch.Arith...)
-				continue
-			}
-			cp := *ch
-			cp.Lower = slices.Clone(ch.Lower)
-			cp.Upper = slices.Clone(ch.Upper)
-			cp.Arith = slices.Clone(ch.Arith)
-			byKey[ch.Key] = &cp
-			out = append(out, &cp)
-		case scanplan.BitmapLink:
-			if ch.Link.TargetWhere != nil {
-				merged := false
-				for _, prev := range links {
-					if prev.Link.TargetWhere != nil && sameLinkPath(prev.Link.Hops, ch.Link.Hops) {
-						var sub []*BitmapExpr
-						if prev.Link.TargetWhere.Kind == scanplan.BitmapAnd {
-							sub = append(sub, prev.Link.TargetWhere.Children...)
-						} else {
-							sub = append(sub, prev.Link.TargetWhere)
+		MatchBitmapPredicate(ch, BitmapPredicateCases[struct{}]{
+			Range: func(r *RangePred) struct{} {
+				if prev, ok := byKey[r.Key]; ok {
+					prev.Lower = append(prev.Lower, r.Lower...)
+					prev.Upper = append(prev.Upper, r.Upper...)
+					prev.Arith = append(prev.Arith, r.Arith...)
+					return struct{}{}
+				}
+				cp := *r
+				cp.Lower = slices.Clone(r.Lower)
+				cp.Upper = slices.Clone(r.Upper)
+				cp.Arith = slices.Clone(r.Arith)
+				byKey[r.Key] = &cp
+				out = append(out, &cp)
+				return struct{}{}
+			},
+			Link: func(l *LinkPred) struct{} {
+				if l.Link.TargetWhere != nil {
+					for _, prev := range links {
+						if prev.Link.TargetWhere != nil && sameLinkPath(prev.Link.Hops, l.Link.Hops) {
+							var sub []BitmapPredicate
+							if and, ok := asAndPred(prev.Link.TargetWhere); ok {
+								sub = append(sub, and.Children...)
+							} else {
+								sub = append(sub, prev.Link.TargetWhere)
+							}
+							if and, ok := asAndPred(l.Link.TargetWhere); ok {
+								sub = append(sub, and.Children...)
+							} else {
+								sub = append(sub, l.Link.TargetWhere)
+							}
+							sub = mergeRangeChildren(sub)
+							if len(sub) == 1 {
+								prev.Link.TargetWhere = sub[0]
+							} else {
+								prev.Link.TargetWhere = &AndPred{Children: sub}
+							}
+							prev.Link.IsNull = prev.Link.IsNull && l.Link.IsNull
+							return struct{}{}
 						}
-						if ch.Link.TargetWhere.Kind == scanplan.BitmapAnd {
-							sub = append(sub, ch.Link.TargetWhere.Children...)
-						} else {
-							sub = append(sub, ch.Link.TargetWhere)
-						}
-						sub = mergeRangeChildren(sub)
-						if len(sub) == 1 {
-							prev.Link.TargetWhere = sub[0]
-						} else {
-							prev.Link.TargetWhere = &BitmapExpr{Kind: scanplan.BitmapAnd, Children: sub}
-						}
-						prev.Link.IsNull = prev.Link.IsNull && ch.Link.IsNull
-						merged = true
-						break
 					}
 				}
-				if merged {
-					continue
-				}
-			}
-			cp := *ch
-			linkCp := *ch.Link
-			cp.Link = &linkCp
-			links = append(links, &cp)
-			out = append(out, &cp)
-		case scanplan.BitmapAnd, scanplan.BitmapOr, scanplan.BitmapNot, scanplan.BitmapEq, scanplan.BitmapIn, scanplan.BitmapInQuery,
-			scanplan.BitmapIsNull, scanplan.BitmapHas, scanplan.BitmapHasAny, scanplan.BitmapHasAll, scanplan.BitmapPK,
-			scanplan.BitmapUnique, scanplan.BitmapNotDistinct, scanplan.BitmapInArray, scanplan.BitmapTupleInQuery, scanplan.BitmapSemiJoin,
-			scanplan.BitmapIsNotNull, scanplan.BitmapAllRows, scanplan.BitmapIsTrue:
-			out = append(out, ch)
-		}
+				linkCp := *l.Link
+				cp := &LinkPred{Link: &linkCp}
+				links = append(links, cp)
+				out = append(out, cp)
+				return struct{}{}
+			},
+			And:          func(*AndPred) struct{} { out = append(out, ch); return struct{}{} },
+			Or:           func(*OrPred) struct{} { out = append(out, ch); return struct{}{} },
+			Not:          func(*NotPred) struct{} { out = append(out, ch); return struct{}{} },
+			Optional:     func(*OptionalPred) struct{} { out = append(out, ch); return struct{}{} },
+			Eq:           func(*EqPred) struct{} { out = append(out, ch); return struct{}{} },
+			In:           func(*InPred) struct{} { out = append(out, ch); return struct{}{} },
+			InQuery:      func(*InQueryPred) struct{} { out = append(out, ch); return struct{}{} },
+			InArray:      func(*InArrayPred) struct{} { out = append(out, ch); return struct{}{} },
+			IsNull:       func(*IsNullPred) struct{} { out = append(out, ch); return struct{}{} },
+			Has:          func(*HasPred) struct{} { out = append(out, ch); return struct{}{} },
+			HasAny:       func(*HasAnyPred) struct{} { out = append(out, ch); return struct{}{} },
+			HasAll:       func(*HasAllPred) struct{} { out = append(out, ch); return struct{}{} },
+			PK:           func(*PKPred) struct{} { out = append(out, ch); return struct{}{} },
+			Unique:       func(*UniquePred) struct{} { out = append(out, ch); return struct{}{} },
+			NotDistinct:  func(*NotDistinctPred) struct{} { out = append(out, ch); return struct{}{} },
+			TupleInQuery: func(*TupleInQueryPred) struct{} { out = append(out, ch); return struct{}{} },
+			SemiJoin:     func(*SemiJoinPred) struct{} { out = append(out, ch); return struct{}{} },
+		})
 	}
 	return out
 }

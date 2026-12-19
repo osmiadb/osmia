@@ -1,7 +1,6 @@
 package plan
 
 import (
-	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 )
 
@@ -16,8 +15,8 @@ import (
 // the statement holds the plans of both Pull and Probe, so EXPLAIN lists
 // the reads of both ways, and the reads of the scan with the narrowing.
 //
-// The narrowing of a semi-join in a bitmap plan is the child of a
-// BitmapSemiJoin of the top-level AND, which keeps it apart from the other
+// The narrowing of a semi-join in a bitmap plan is the Leaf of a
+// SemiJoinPred of the top-level AND, which keeps it apart from the other
 // conditions: no fold of the keys takes it, and a run puts the leaf in its
 // place when it pulls back, and leaves it out when it probes lazily. In a
 // scan by a key, the narrowing is the condition In of the column or the
@@ -51,13 +50,13 @@ func semiOf(x *bind.Expr, at Place) bool {
 }
 
 // splitSemis splits the terms conds of the top-level AND of the WHERE of
-// the scan of t at place at: the BitmapSemiJoin of each semi-join of the
+// the scan of t at place at: the SemiJoinPred of each semi-join of the
 // scan whose condition In narrows it, and the other terms.
-func splitSemis(conds []*bind.Expr, t *bind.Table, at Place, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) (plain []*bind.Expr, semis []*BitmapExpr) {
+func splitSemis(conds []*bind.Expr, t *bind.Table, at Place, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) (plain []*bind.Expr, semis []BitmapPredicate) {
 	for _, x := range conds {
 		if semiOf(x, at) {
 			if leaf := extractBitmapExpr(x.Semi.In, t, at, bmCols, hasBM, pkKey, false); leaf != nil {
-				semis = append(semis, &BitmapExpr{Kind: scanplan.BitmapSemiJoin, Semi: x.Semi, Children: []*BitmapExpr{leaf}})
+				semis = append(semis, &SemiJoinPred{Semi: x.Semi, Leaf: leaf})
 				continue
 			}
 		}
@@ -67,21 +66,21 @@ func splitSemis(conds []*bind.Expr, t *bind.Table, at Place, bmCols map[int]bitm
 }
 
 // withSemis returns the AND of the bitmap predicate where, which can be
-// nil, and of the BitmapSemiJoins semis.
-func withSemis(where *BitmapExpr, semis []*BitmapExpr) *BitmapExpr {
+// nil, and of the SemiJoinPreds semis.
+func withSemis(where BitmapPredicate, semis []BitmapPredicate) BitmapPredicate {
 	switch {
 	case len(semis) == 0:
 		return where
 	case where == nil && len(semis) == 1:
 		return semis[0]
 	}
-	var children []*BitmapExpr
-	switch {
-	case where == nil:
-	case where.Kind == scanplan.BitmapAnd && where.Optional == 0:
-		children = append(children, where.Children...)
-	default:
-		children = append(children, where)
+	var children []BitmapPredicate
+	if where != nil {
+		if and, ok := asAndPred(where); ok {
+			children = append(children, and.Children...)
+		} else {
+			children = append(children, where)
+		}
 	}
-	return &BitmapExpr{Kind: scanplan.BitmapAnd, Children: append(children, semis...)}
+	return &AndPred{Children: append(children, semis...)}
 }

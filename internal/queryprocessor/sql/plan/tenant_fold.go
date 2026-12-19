@@ -3,6 +3,7 @@ package plan
 import (
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 )
 
@@ -138,7 +139,12 @@ func rangeReadsRow(r Range, reads func(*bind.Expr) bool) bool {
 		if len(c.Arith) > 0 {
 			return true
 		}
-		for _, xs := range append(slices.Clip(c.Equal), c.Arrays, c.Same) {
+		for _, eq := range c.Equal {
+			if slices.ContainsFunc(eq.Values, reads) {
+				return true
+			}
+		}
+		for _, xs := range [][]*bind.Expr{c.Arrays, c.Same} {
 			if slices.ContainsFunc(xs, reads) {
 				return true
 			}
@@ -162,17 +168,33 @@ func rangeReadsRow(r Range, reads func(*bind.Expr) bool) bool {
 // bitmapReadsRow reports whether a leaf of e has a value for which reads
 // holds, or a bound of arithmetic. It does not look into the conditions on
 // the targets of links, whose values are fixed for the scan.
-func bitmapReadsRow(e *BitmapExpr, reads func(*bind.Expr) bool) bool {
+func bitmapReadsRow(e BitmapPredicate, reads func(*bind.Expr) bool) bool {
 	if e == nil {
 		return false
 	}
-	if len(e.Arith) > 0 || reads(e.Value) || slices.ContainsFunc(e.Values, reads) || rangeReadsRow(e.KeyRange, reads) {
-		return true
+	boundReads := func(lo, hi []scanplan.Bound[*bind.Expr]) bool {
+		return slices.ContainsFunc(lo, func(b scanplan.Bound[*bind.Expr]) bool { return reads(b.Value) }) ||
+			slices.ContainsFunc(hi, func(b scanplan.Bound[*bind.Expr]) bool { return reads(b.Value) })
 	}
-	for _, b := range append(slices.Clip(e.Lower), e.Upper...) {
-		if reads(b.Value) {
-			return true
-		}
-	}
-	return slices.ContainsFunc(e.Children, func(ch *BitmapExpr) bool { return bitmapReadsRow(ch, reads) })
+	return MatchBitmapPredicate(e, BitmapPredicateCases[bool]{
+		And:          func(p *AndPred) bool { return slices.ContainsFunc(p.Children, func(ch BitmapPredicate) bool { return bitmapReadsRow(ch, reads) }) },
+		Or:           func(p *OrPred) bool { return slices.ContainsFunc(p.Children, func(ch BitmapPredicate) bool { return bitmapReadsRow(ch, reads) }) },
+		Not:          func(p *NotPred) bool { return bitmapReadsRow(p.Child, reads) },
+		Optional:     func(p *OptionalPred) bool { return bitmapReadsRow(p.Pred, reads) },
+		Eq:           func(p *EqPred) bool { return reads(p.Value) },
+		In:           func(p *InPred) bool { return slices.ContainsFunc(p.Values, reads) },
+		InQuery:      func(p *InQueryPred) bool { return reads(p.Query) },
+		InArray:      func(p *InArrayPred) bool { return reads(p.Array) },
+		Range:        func(p *RangePred) bool { return len(p.Arith) > 0 || boundReads(p.Lower, p.Upper) },
+		IsNull:       func(*IsNullPred) bool { return false },
+		Has:          func(p *HasPred) bool { return reads(p.Value) },
+		HasAny:       func(p *HasAnyPred) bool { return reads(p.Value) },
+		HasAll:       func(p *HasAllPred) bool { return reads(p.Value) },
+		PK:           func(p *PKPred) bool { return rangeReadsRow(p.KeyRange, reads) },
+		Unique:       func(p *UniquePred) bool { return rangeReadsRow(p.KeyRange, reads) },
+		Link:         func(*LinkPred) bool { return false },
+		NotDistinct:  func(p *NotDistinctPred) bool { return reads(p.Value) || bitmapReadsRow(p.Eq, reads) || bitmapReadsRow(p.Null, reads) },
+		TupleInQuery: func(p *TupleInQueryPred) bool { return reads(p.Query) },
+		SemiJoin:     func(p *SemiJoinPred) bool { return bitmapReadsRow(p.Leaf, reads) },
+	})
 }

@@ -54,7 +54,7 @@ type PageScanOptions struct {
 	Boundary *PageBoundary
 	// Where optionally filters a scan of the primary key or of a UNIQUE
 	// constraint by a 3-valued bitmap predicate.
-	Where *BitmapExpr
+	Where BitmapPredicate
 	// LazyLinks optionally adds adaptive cross-link predicates evaluated
 	// alongside Where (pull-back when |B_target| <= |B_local|, lazy memoized
 	// probe otherwise).

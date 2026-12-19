@@ -1,4 +1,4 @@
-package check
+package consumercheck
 
 import (
 	"testing"
@@ -48,7 +48,7 @@ func keptWalk() *history.WalkRecord {
 func walkViolations(t *testing.T, w *history.WalkRecord) ([]history.Violation, *consumerHistory) {
 	t.Helper()
 	h := newConsumerHistory(t)
-	h.c.consumes = append(h.c.consumes, history.ConsumeRecord{Index: 0, Kind: history.ConsumeWalk, Consumer: w.Target, Walk: w})
+	h.consumes = append(h.consumes, history.ConsumeRecord{Index: 0, Kind: history.ConsumeWalk, Consumer: w.Target, Walk: w})
 	return h.violations(), h
 }
 
@@ -60,8 +60,8 @@ func TestTheChecksOfTheUnsettledEventsFindNoViolationInAReadThatKeepsTheRules(t 
 		t.Fatalf("the checks report %v", vs)
 	}
 	for _, name := range []string{SceneUnsettledTransactionPages, SceneUnsettledEventSeq, SceneUnsettledDeliveryState, SceneUnsettledOrderingKey, SceneUnsettledLink} {
-		if h.c.consumers.scenes[name] != 1 {
-			t.Errorf("the scene %s happened %d times, want 1", name, h.c.consumers.scenes[name])
+		if h.cc.scenes[name] != 1 {
+			t.Errorf("the scene %s happened %d times, want 1", name, h.cc.scenes[name])
 		}
 	}
 }
@@ -230,7 +230,7 @@ func TestTheChecksOfTheUnsettledEventsCountTheOverlapsOfARead(t *testing.T) {
 	h := newConsumerHistory(t, alter)
 	w := keptWalk()
 	w.Start = 5
-	h.c.consumes = append(h.c.consumes,
+	h.consumes = append(h.consumes,
 		history.ConsumeRecord{Index: 0, At: 6, Worker: 2, Kind: history.ConsumeSettle},
 		history.ConsumeRecord{Index: 1, At: 8, Worker: 1, Kind: history.ConsumeWalk, Walk: w},
 	)
@@ -238,19 +238,19 @@ func TestTheChecksOfTheUnsettledEventsCountTheOverlapsOfARead(t *testing.T) {
 		t.Fatalf("the checks report %v", vs)
 	}
 	for _, name := range []string{SceneUnsettledOverlapsSettle, SceneUnsettledOverlapsAlter} {
-		if h.c.consumers.scenes[name] != 1 {
-			t.Errorf("the scene %s happened %d times, want 1", name, h.c.consumers.scenes[name])
+		if h.cc.scenes[name] != 1 {
+			t.Errorf("the scene %s happened %d times, want 1", name, h.cc.scenes[name])
 		}
 	}
 	h = newConsumerHistory(t, history.Op{ID: 0, Request: alter.Request, Invoked: 0, Ended: 4})
-	h.c.consumes = append(h.c.consumes,
+	h.consumes = append(h.consumes,
 		history.ConsumeRecord{Index: 0, At: 9, Worker: 2, Kind: history.ConsumeSettle},
 		history.ConsumeRecord{Index: 1, At: 8, Worker: 1, Kind: history.ConsumeWalk, Walk: w},
 	)
 	_ = h.violations()
 	for _, name := range []string{SceneUnsettledOverlapsSettle, SceneUnsettledOverlapsAlter} {
-		if h.c.consumers.scenes[name] != 0 {
-			t.Errorf("the scene %s happened %d times for a read that overlaps nothing, want 0", name, h.c.consumers.scenes[name])
+		if h.cc.scenes[name] != 0 {
+			t.Errorf("the scene %s happened %d times for a read that overlaps nothing, want 0", name, h.cc.scenes[name])
 		}
 	}
 }
@@ -273,14 +273,18 @@ func TestTheChecksOfTheUnsettledEventsReportARefusalThatDiffers(t *testing.T) {
 			h := newConsumerHistory(t)
 			p := tc.got
 			p.Step, p.Want, p.WantType, p.WantName = workload.RefusalDropStreamType, "DEPENDENTS_EXIST", "COLUMN", "public.ev_tps.g"
-			h.c.consumes = append(h.c.consumes, history.ConsumeRecord{Kind: workload.ConsumeRefusal, Probe: &p})
+			h.consumes = append(h.consumes, history.ConsumeRecord{Kind: workload.ConsumeRefusal, Probe: &p})
 			vs := h.violations()
 			if tc.want == "" {
 				if len(vs) > 0 {
 					t.Errorf("the checks report %v for a request that the server answered as it says, or did not answer", vs)
 				}
-				if want := uint64(BoolInt(tc.got.Outcome == history.Fail)); h.c.consumers.scenes[workload.RefusalDropStreamType] != want {
-					t.Errorf("the request counts %d scenes, want %d", h.c.consumers.scenes[workload.RefusalDropStreamType], want)
+				var want uint64
+				if tc.got.Outcome == history.Fail {
+					want = 1
+				}
+				if h.cc.scenes[workload.RefusalDropStreamType] != want {
+					t.Errorf("the request counts %d scenes, want %d", h.cc.scenes[workload.RefusalDropStreamType], want)
 				}
 				return
 			}
@@ -288,7 +292,7 @@ func TestTheChecksOfTheUnsettledEventsReportARefusalThatDiffers(t *testing.T) {
 		})
 	}
 	h := newConsumerHistory(t)
-	h.c.consumes = append(h.c.consumes, history.ConsumeRecord{Kind: workload.ConsumeRefusal, Probe: &history.ProbeRecord{Step: workload.RefusalExtendStale, Want: "RECEIPT_INVALID", Outcome: history.Fail, Reason: "RECEIPT_INVALID", ObjectType: "CONSUMER", ObjectName: "public.c_fan"}})
+	h.consumes = append(h.consumes, history.ConsumeRecord{Kind: workload.ConsumeRefusal, Probe: &history.ProbeRecord{Step: workload.RefusalExtendStale, Want: "RECEIPT_INVALID", Outcome: history.Fail, Reason: "RECEIPT_INVALID", ObjectType: "CONSUMER", ObjectName: "public.c_fan"}})
 	if vs := h.violations(); len(vs) > 0 {
 		t.Errorf("the checks report %v for a request whose rule names no object", vs)
 	}
@@ -349,14 +353,18 @@ func TestTheChecksOfTheUnsettledEventsReportCountsThatDiffer(t *testing.T) {
 			r := keptReconcile()
 			tc.change(r)
 			h := newConsumerHistory(t)
-			h.c.consumes = append(h.c.consumes, history.ConsumeRecord{Kind: history.ConsumeReconcile, Consumer: r.Target, Reconcile: r})
+			h.consumes = append(h.consumes, history.ConsumeRecord{Kind: history.ConsumeReconcile, Consumer: r.Target, Reconcile: r})
 			vs := h.violations()
 			if tc.want == "" {
 				if len(vs) > 0 {
 					t.Errorf("the checks report %v", vs)
 				}
-				if want := uint64(BoolInt(r.Quiet)); h.c.consumers.scenes[SceneUnsettledReconciled] != want {
-					t.Errorf("the counts reconciled %d times, want %d", h.c.consumers.scenes[SceneUnsettledReconciled], want)
+				var want uint64
+				if r.Quiet {
+					want = 1
+				}
+				if h.cc.scenes[SceneUnsettledReconciled] != want {
+					t.Errorf("the counts reconciled %d times, want %d", h.cc.scenes[SceneUnsettledReconciled], want)
 				}
 				return
 			}

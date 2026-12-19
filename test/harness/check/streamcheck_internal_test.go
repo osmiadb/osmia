@@ -9,6 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/streamcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -176,7 +177,7 @@ func (h *streamHistory) checker() *TxChecker {
 	h.t.Helper()
 	c := &TxChecker{
 		ops: h.ops, model: newTxModel(), committed: map[int][]logentry.LSN{}, commitOp: map[logentry.LSN]int{},
-		shardOf: map[logentry.LSN]ids.ShardID{}, streams: newStreamChecker(),
+		shardOf: map[logentry.LSN]ids.ShardID{}, streams: streamcheck.NewChecker(),
 		idem:       checkcore.IdempotencyIndex{Group: make([]int, len(h.ops)), Marker: make([]int64, len(h.ops))},
 		leaderTime: map[logentry.LSN]time.Time{},
 		boundSteps: map[logentry.LSN][]history.Step{},
@@ -193,15 +194,25 @@ func (h *streamHistory) checker() *TxChecker {
 		}
 		c.statements = append(c.statements, stmts)
 	}
+	seedNames := map[string]catalog.ObjectID{}
+	seedStreams := map[catalog.ObjectID]*catalog.Stream{}
 	for id, name := range map[logentry.StreamID]string{keepID: "ev_keep", limitID: "ev_drop", schedID: workload.SchedStream} {
-		c.streams.names[id], c.streams.ids[name] = name, id
-		c.streams.tables[name] = testEventTable(id)
+		tbl := testEventTable(id)
 		if t := h.tables[name]; t != nil {
-			c.streams.tables[name] = t
+			tbl = t
 		}
+		seedNames[name] = catalog.ObjectID(id)
+		seedStreams[catalog.ObjectID(id)] = &catalog.Stream{ID: catalog.ObjectID(id), Schema: catalog.EventSchema{ColumnSchema: catalog.ColumnSchema{Columns: tbl.Columns}}}
 	}
-	c.streams.readExtends(h.consumes)
-	ends := map[eventPlace]uint64{}
+	if err := c.streams.Apply(c.streamEnv(), 0, -1, streamcheck.ApplyChanges{StreamNames: seedNames, Streams: seedStreams}); err != nil {
+		h.t.Fatal(err)
+	}
+	c.streams.ReadExtends(h.consumes)
+	type testEventPlace struct {
+		shard  ids.ShardID
+		stream logentry.StreamID
+	}
+	ends := map[testEventPlace]uint64{}
 	pos := map[[16]byte]uint64{}
 	for k, cm := range h.commits {
 		lsn := logentry.LSN(k + 1)
@@ -226,7 +237,7 @@ func (h *streamHistory) checker() *TxChecker {
 			if err != nil {
 				h.t.Fatal(err)
 			}
-			end := eventPlace{shard: ids.ShardID(cm.shard), stream: e.stream}
+			end := testEventPlace{shard: ids.ShardID(cm.shard), stream: e.stream}
 			ch.events = append(ch.events, logentry.StreamAppend{Stream: e.stream, Position: ends[end], Events: [][]byte{data}})
 			pos[e.event.EventID] = ends[end]
 			ends[end]++
@@ -245,6 +256,7 @@ func (h *streamHistory) checker() *TxChecker {
 			h.t.Fatal(err)
 		}
 	}
+	c.purgesIdx = nil
 	if err := c.checkStreamReads(); err != nil {
 		h.t.Fatal(err)
 	}

@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -125,9 +126,11 @@ func (c *TxChecker) commitStatements(i int) ([]history.Step, []syntax.Statement,
 // Queue, and Schedule of the load with its definition now.
 func (c *TxChecker) eventsCatalog(tables *sqlmodel.Catalog, at logentry.LSN) (*sqlmodel.Catalog, error) {
 	cat := tables.Clone()
-	for _, name := range slices.Sorted(maps.Keys(c.streams.tables)) {
-		if err := cat.PutEvents(name, c.streams.tables[name]); err != nil {
-			return nil, err
+	for _, name := range slices.Sorted(c.streams.StreamTableNames()) {
+		if t, ok := c.streams.StreamTable(name); ok {
+			if err := cat.PutEvents(name, &t); err != nil {
+				return nil, err
+			}
 		}
 	}
 	m := c.model.events.hist
@@ -237,14 +240,14 @@ type eventModel struct {
 	values map[[16]byte]eventValues
 	// byObject holds the committed events of each object, in the commit
 	// order.
-	byObject map[catalog.ObjectID][]*committedEvent
+	byObject map[catalog.ObjectID][][16]byte
 }
 
 func newEventModel() *eventModel {
 	return &eventModel{
 		hist:     sqlmodel.NewEventHistory(),
 		values:   map[[16]byte]eventValues{},
-		byObject: map[catalog.ObjectID][]*committedEvent{},
+		byObject: map[catalog.ObjectID][][16]byte{},
 	}
 }
 
@@ -417,13 +420,13 @@ func (c *TxChecker) alterEmits(i, j int, w wantEvent, s *syntax.Emit, params []h
 	if lsns := c.committed[i]; len(lsns) > 0 {
 		at = lsns[len(lsns)-1] - 1
 	}
-	ids := c.model.events.hist.IDsOf(w.stream, 0, at)
+	ids := c.model.events.hist.IDsOf(w.Stream, 0, at)
 	v, ok := sqlmodel.EventVersion{}, len(ids) > 0
 	if ok {
 		v, ok = c.model.events.hist.VersionAt(ids[len(ids)-1], at)
 	}
 	if !ok {
-		w.payload = fmt.Sprintf("<an EMIT to %s, which no definition at LSN %d names>", w.stream, at)
+		w.Payload = fmt.Sprintf("<an EMIT to %s, which no definition at LSN %d names>", w.Stream, at)
 		return []wantEvent{w}, nil
 	}
 	if s.OnRowErrorSkip {
@@ -438,8 +441,8 @@ func (c *TxChecker) alterEmits(i, j int, w wantEvent, s *syntax.Emit, params []h
 				continue
 			}
 			e := w
-			e.stream, e.typ, e.payload = eventStreamName(v.Def.ID()), "", eventValuesText(v.Table.Columns, r.Values)
-			e.vis.row, e.vis.skips = k, true
+			e.Stream, e.Typ, e.Payload = eventStreamName(v.Def.ID()), "", eventValuesText(v.Table.Columns, r.Values)
+			e.Vis.Row, e.Vis.Skips = k, true
 			out = append(out, e)
 		}
 		return out, nil
@@ -450,13 +453,13 @@ func (c *TxChecker) alterEmits(i, j int, w wantEvent, s *syntax.Emit, params []h
 		return nil, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
 	}
 	if err != nil {
-		w.stream, w.payload = eventStreamName(v.Def.ID()), fmt.Sprintf("<an EMIT that fails on the definition at LSN %d: %v>", v.LSN, err)
+		w.Stream, w.Payload = eventStreamName(v.Def.ID()), fmt.Sprintf("<an EMIT that fails on the definition at LSN %d: %v>", v.LSN, err)
 		return []wantEvent{w}, nil
 	}
 	out := make([]wantEvent, 0, len(rows))
 	for _, row := range rows {
 		e := w
-		e.stream, e.typ, e.payload = eventStreamName(v.Def.ID()), "", eventValuesText(v.Table.Columns, row)
+		e.Stream, e.Typ, e.Payload = eventStreamName(v.Def.ID()), "", eventValuesText(v.Table.Columns, row)
 		out = append(out, e)
 	}
 	return out, nil
@@ -512,22 +515,22 @@ func eventValuesText(cols []catalog.Column, values []history.Value) string {
 // the changes that the committed entry at lsn appended, with the values of
 // its columns as the definition of the object before the entry decodes
 // them, in its payload. It keeps those values for the reads.
-func (c *TxChecker) alterEventContent(lsn logentry.LSN, ce *committedEvent, w wantEvent) wantEvent {
-	id := catalog.ObjectID(ce.stream)
-	w.stream, w.typ = eventStreamName(id), ""
+func (c *TxChecker) alterEventContent(lsn logentry.LSN, ce checkcore.StreamEventView, payload []byte, w wantEvent) wantEvent {
+	id := catalog.ObjectID(ce.Stream)
+	w.Stream, w.Typ = eventStreamName(id), ""
 	v, ok := c.model.events.hist.VersionAt(id, lsn-1)
 	if !ok {
-		w.payload = "<an event of an object with no definition>"
+		w.Payload = "<an event of an object with no definition>"
 		return w
 	}
-	values, err := decodeEventValues(v.Table.Columns, ce.event.Payload)
+	values, err := decodeEventValues(v.Table.Columns, payload)
 	if err != nil {
-		w.payload = fmt.Sprintf("<columns that do not decode: %v>", err)
+		w.Payload = fmt.Sprintf("<columns that do not decode: %v>", err)
 		return w
 	}
-	c.model.events.values[ce.event.EventID] = eventValues{cols: v.Table.Columns, values: values}
-	c.model.events.byObject[id] = append(c.model.events.byObject[id], ce)
-	w.payload = eventValuesText(v.Table.Columns, values)
+	c.model.events.values[ce.ID] = eventValues{cols: v.Table.Columns, values: values}
+	c.model.events.byObject[id] = append(c.model.events.byObject[id], ce.ID)
+	w.Payload = eventValuesText(v.Table.Columns, values)
 	return w
 }
 
@@ -540,30 +543,49 @@ func decodeEventValues(cols []catalog.Column, data []byte) ([]history.Value, err
 // the events of the object on the shard, and of the tenant of each event,
 // have at most the limits of its definition. An append that deleted the
 // oldest events of an object whose definition says DROP_OLDEST is a scene.
-func (c *TxChecker) checkEventLimits(lsn logentry.LSN, appended []*committedEvent) {
-	sc := c.streams
-	seen := map[heldScope]bool{}
+func (c *TxChecker) checkEventLimits(streams checkcore.StreamView, lsn logentry.LSN, appended []checkcore.StreamEventView) {
+	type seenScope struct {
+		stream    logentry.StreamID
+		shard     ids.ShardID
+		hasTenant bool
+		tenant    string
+		all       bool
+	}
+	seen := map[seenScope]bool{}
 	for _, ce := range appended {
-		id := catalog.ObjectID(ce.stream)
+		id := catalog.ObjectID(ce.Stream)
 		v, ok := c.model.events.hist.VersionAt(id, lsn-1)
 		if !ok {
 			continue
 		}
 		size, perTenant := v.Def.Limits()
-		for _, s := range scopesOf(ce) {
-			if seen[s] {
+		for _, sc := range eventHeldScope(ce) {
+			var key seenScope
+			switch s := sc.(type) {
+			case checkcore.AllHeld:
+				key = seenScope{stream: ce.Stream, shard: ce.Shard, all: true}
+			case checkcore.NoTenantHeld:
+				key = seenScope{stream: ce.Stream, shard: ce.Shard}
+			case checkcore.TenantHeld:
+				key = seenScope{stream: ce.Stream, shard: ce.Shard, hasTenant: true, tenant: s.Tenant}
+			}
+			if seen[key] {
 				continue
 			}
-			seen[s] = true
-			n := sc.bytes[s]
+			seen[key] = true
+			n, _ := streams.HeldBytes(ce.Stream, ce.Shard, sc)
 			switch {
-			case !s.tenant && size > 0 && n > size:
-				c.add("EV-9", "after the committed entry at LSN %d, which appends the event %s, the %s %d holds %d bytes of events on the shard %q, more than its max_size of %d bytes", lsn, EventIDText(ce.event.EventID), v.Def.Kind(), id, n, s.shard, size)
-			case s.tenant && s.hasTenant && perTenant > 0 && n > perTenant:
-				c.add("EV-9", "after the committed entry at LSN %d, which appends the event %s, the %s %d holds %d bytes of events of the tenant %s, more than its max_size_per_tenant of %d bytes", lsn, EventIDText(ce.event.EventID), v.Def.Kind(), id, n, s.id, perTenant)
+			case key.all && size > 0 && n > size:
+				c.add("EV-9", "after the committed entry at LSN %d, which appends the event %s, the %s %d holds %d bytes of events on the shard %q, more than its max_size of %d bytes", lsn, EventIDText(ce.ID), v.Def.Kind(), id, n, ce.Shard, size)
+			case key.hasTenant && perTenant > 0 && n > perTenant:
+				c.add("EV-9", "after the committed entry at LSN %d, which appends the event %s, the %s %d holds %d bytes of events of the tenant %s, more than its max_size_per_tenant of %d bytes", lsn, EventIDText(ce.ID), v.Def.Kind(), id, n, key.tenant, perTenant)
 			}
 		}
-		if v.Def.DropsOldest() && slices.ContainsFunc(c.model.events.byObject[id], func(o *committedEvent) bool { return o.removedAt == lsn && o.lsn < lsn }) {
+		if v.Def.DropsOldest() && slices.ContainsFunc(c.model.events.byObject[id], func(oid [16]byte) bool {
+			o, ok := c.streams.EventByID(oid)
+			rem, hasRem := o.RemovedAt.Get()
+			return ok && hasRem && rem == lsn && o.LSN < lsn
+		}) {
 			c.findings.RecordScene(SceneEventsDropOldest, 1)
 		}
 	}
@@ -629,24 +651,24 @@ func (c *TxChecker) checkAlterEventRead(i, j int, name string, scheduled bool, q
 		c.add("", "statement %d of operation %d reads %s, and its result has no column _event_id", j, op.ID, name)
 		return
 	}
-	read := make([]*committedEvent, len(res.Rows))
+	read := make([]checkcore.StreamEventView, len(res.Rows))
 	order := make([]readEvent, len(res.Rows))
-	seen := map[*committedEvent]bool{}
+	seen := map[[16]byte]bool{}
 	for k, row := range res.Rows {
 		ce, err := c.readEventOf(row[idPos])
 		if err != nil {
 			c.add("TX-2", "statement %d of operation %d reads the event %v of %s: %v", j, op.ID, row[idPos], name, err)
 			return
 		}
-		if catalog.ObjectID(ce.stream) != id {
-			c.add("TX-2", "statement %d of operation %d reads %s, and returns the event %s of the object %d", j, op.ID, name, EventIDText(ce.event.EventID), ce.stream)
+		if catalog.ObjectID(ce.Stream) != id {
+			c.add("TX-2", "statement %d of operation %d reads %s, and returns the event %s of the object %d", j, op.ID, name, EventIDText(ce.ID), ce.Stream)
 			return
 		}
-		if seen[ce] {
-			c.add("EV-1", "statement %d of operation %d reads %s, and returns the event %s twice", j, op.ID, name, EventIDText(ce.event.EventID))
+		if seen[ce.ID] {
+			c.add("EV-1", "statement %d of operation %d reads %s, and returns the event %s twice", j, op.ID, name, EventIDText(ce.ID))
 		}
-		read[k], seen[ce] = ce, true
-		order[k] = readEvent{seq: ce.event.Seq, visible: ce.event.VisibleAt}
+		read[k], seen[ce.ID] = ce, true
+		order[k] = readEvent{Seq: ce.Seq, Visible: ce.VisibleAt}
 		c.checkReadEvent(i, j, row, rc, ce, scheduled, lower, upper)
 	}
 	c.checkReadOrder(i, j, name, order)
@@ -672,24 +694,29 @@ func (c *TxChecker) checkAlterEventRead(i, j int, name string, scheduled bool, q
 	bySeq = bySeq && !scheduled
 	if bySeq {
 		for _, ce := range read {
-			if ce.event.Seq != seq {
-				c.add("TX-3", "statement %d of operation %d reads the event of the sequence number %d of %s, and returns the event %s of the sequence number %d", j, op.ID, seq, name, EventIDText(ce.event.EventID), ce.event.Seq)
+			if ce.Seq != seq {
+				c.add("TX-3", "statement %d of operation %d reads the event of the sequence number %d of %s, and returns the event %s of the sequence number %d", j, op.ID, seq, name, EventIDText(ce.ID), ce.Seq)
 			}
 		}
 	}
 	if !bySeq && !wholeRead(q, op.Request.Steps()[j]) {
 		return
 	}
-	for _, ce := range c.model.events.byObject[id] {
-		if bySeq && ce.event.Seq != seq {
+	for _, oid := range c.model.events.byObject[id] {
+		ce, ok := c.streams.EventByID(oid)
+		if !ok {
 			continue
 		}
-		held := ce.heldThrough(lower, upper)
-		if scheduled {
-			held = ce.scheduledThrough(lower, upper)
+		if bySeq && ce.Seq != seq {
+			continue
 		}
-		if tn, hasTn := op.Request.Tenant.Get(); held && !seen[ce] && (!hasTn || ce.event.HasTenant && ce.event.Tenant == tn) {
-			c.add("TX-2", "statement %d of operation %d reads %s, and does not return its event %s of the committed entry at LSN %d, which it held from LSN %d to LSN %d", j, op.ID, name, EventIDText(ce.event.EventID), ce.lsn, lower, upper)
+		held := ce.HeldThrough(lower, upper)
+		if scheduled {
+			held = ce.ScheduledThrough(lower, upper)
+		}
+		evTn, hasEvTn := ce.Tenant.Get()
+		if tn, hasTn := op.Request.Tenant.Get(); held && !seen[ce.ID] && (!hasTn || hasEvTn && evTn == tn) {
+			c.add("TX-2", "statement %d of operation %d reads %s, and does not return its event %s of the committed entry at LSN %d, which it held from LSN %d to LSN %d", j, op.ID, name, EventIDText(ce.ID), ce.LSN, lower, upper)
 		}
 	}
 }
@@ -717,17 +744,17 @@ func SeqEqualRead(q *syntax.Query, step history.Step) (seq uint64, ok bool) {
 
 // readEventOf returns the committed event of the event ID v that a read
 // returned.
-func (c *TxChecker) readEventOf(v history.Value) (*committedEvent, error) {
+func (c *TxChecker) readEventOf(v history.Value) (checkcore.StreamEventView, error) {
 	if v.UUID == nil {
-		return nil, errors.New("the _event_id is not a UUID")
+		return checkcore.StreamEventView{}, errors.New("the _event_id is not a UUID")
 	}
 	id, err := uuidvalue.Parse(*v.UUID)
 	if err != nil {
-		return nil, err
+		return checkcore.StreamEventView{}, err
 	}
-	ce := c.streams.byID[id]
-	if ce == nil {
-		return nil, errors.New("no committed entry appends it")
+	ce, ok := c.streams.EventByID(id)
+	if !ok {
+		return checkcore.StreamEventView{}, errors.New("no committed entry appends it")
 	}
 	return ce, nil
 }
@@ -736,13 +763,13 @@ func (c *TxChecker) readEventOf(v history.Value) (*committedEvent, error) {
 // statement j of operation i returned, and that the event is one that the
 // read can see: of the tenant of the operation, and visible, or scheduled
 // when scheduled says so, at some LSN from lower to upper.
-func (c *TxChecker) checkReadEvent(i, j int, row []history.Value, rc readColumns, ce *committedEvent, scheduled bool, lower, upper logentry.LSN) {
+func (c *TxChecker) checkReadEvent(i, j int, row []history.Value, rc readColumns, ce checkcore.StreamEventView, scheduled bool, lower, upper logentry.LSN) {
 	op := c.ops[i]
-	tag := EventIDText(ce.event.EventID)
-	if k, ok := rc.system["_seq"]; ok && (row[k].Uint64 == nil || *row[k].Uint64 != ce.event.Seq) {
-		c.add("EV-1", "statement %d of operation %d reads the event %s with the _seq %s, and its entry gives it %d", j, op.ID, tag, history.RowText([]history.Value{row[k]}), ce.event.Seq)
+	tag := EventIDText(ce.ID)
+	if k, ok := rc.system["_seq"]; ok && (row[k].Uint64 == nil || *row[k].Uint64 != ce.Seq) {
+		c.add("EV-1", "statement %d of operation %d reads the event %s with the _seq %s, and its entry gives it %d", j, op.ID, tag, history.RowText([]history.Value{row[k]}), ce.Seq)
 	}
-	for col, want := range map[string]int64{"_emitted_at": ce.event.EmittedAt, "_visible_at": ce.event.VisibleAt} {
+	for col, want := range map[string]int64{"_emitted_at": ce.EmittedAt, "_visible_at": ce.VisibleAt} {
 		k, ok := rc.system[col]
 		if !ok {
 			continue
@@ -756,13 +783,14 @@ func (c *TxChecker) checkReadEvent(i, j int, row []history.Value, rc readColumns
 			c.add("EV-1", "statement %d of operation %d reads the event %s with the %s %s, and its entry gives it %d", j, op.ID, tag, col, history.RowText([]history.Value{row[k]}), want)
 		}
 	}
-	if tn, hasTn := op.Request.Tenant.Get(); hasTn && (!ce.event.HasTenant || ce.event.Tenant != tn) {
-		c.add("TN-1", "statement %d of operation %d with the tenant %s reads the event %s %s", j, op.ID, tn, tag, describeTenant(ce.event.HasTenant, ce.event.Tenant))
+	evTn, hasEvTn := ce.Tenant.Get()
+	if tn, hasTn := op.Request.Tenant.Get(); hasTn && (!hasEvTn || evTn != tn) {
+		c.add("TN-1", "statement %d of operation %d with the tenant %s reads the event %s %s", j, op.ID, tn, tag, describeTenant(hasEvTn, evTn))
 	}
 	switch {
-	case scheduled && !ce.scheduledIn(lower, upper):
+	case scheduled && !ce.ScheduledIn(lower, upper):
 		c.add("EV-5", "statement %d of operation %d reads the scheduled event %s, which the scheduled index did not hold from LSN %d to LSN %d", j, op.ID, tag, lower, upper)
-	case !scheduled && !ce.heldIn(lower, upper):
+	case !scheduled && !ce.HeldIn(lower, upper):
 		c.add("EV-5", "statement %d of operation %d reads the event %s, which was not visible from LSN %d to LSN %d", j, op.ID, tag, lower, upper)
 	}
 }
@@ -772,7 +800,7 @@ func (c *TxChecker) checkReadEvent(i, j int, row []history.Value, rc readColumns
 // values that t gives the events read, or "". The columns of the result are
 // in the order of t, and a read of all the columns, which all says, has
 // each column of t.
-func (c *TxChecker) readValuesDiff(t *catalog.Table, rc readColumns, rows [][]history.Value, read []*committedEvent, all bool) string {
+func (c *TxChecker) readValuesDiff(t *catalog.Table, rc readColumns, rows [][]history.Value, read []checkcore.StreamEventView, all bool) string {
 	var cols []catalog.Column
 	last := -1
 	for _, name := range rc.names {
@@ -790,9 +818,9 @@ func (c *TxChecker) readValuesDiff(t *catalog.Table, rc readColumns, rows [][]hi
 		return fmt.Sprintf("the result has the columns %v, and the definition has %d columns", rc.names, len(t.Columns))
 	}
 	for k, row := range rows {
-		ev, ok := c.model.events.values[read[k].event.EventID]
+		ev, ok := c.model.events.values[read[k].ID]
 		if !ok {
-			return fmt.Sprintf("the event %s has no values of its commit", EventIDText(read[k].event.EventID))
+			return fmt.Sprintf("the event %s has no values of its commit", EventIDText(read[k].ID))
 		}
 		for n, col := range cols {
 			want, err := projectEventValue(ev, col)
@@ -800,7 +828,7 @@ func (c *TxChecker) readValuesDiff(t *catalog.Table, rc readColumns, rows [][]hi
 				return err.Error()
 			}
 			if got := row[rc.pos[n]]; history.RowText([]history.Value{got}) != history.RowText([]history.Value{want}) {
-				return fmt.Sprintf("the event %s has %s in the column %s, and the definition gives %s", EventIDText(read[k].event.EventID), history.RowText([]history.Value{got}), col.Name, history.RowText([]history.Value{want}))
+				return fmt.Sprintf("the event %s has %s in the column %s, and the definition gives %s", EventIDText(read[k].ID), history.RowText([]history.Value{got}), col.Name, history.RowText([]history.Value{want}))
 			}
 		}
 	}
@@ -819,9 +847,9 @@ func projectEventValue(ev eventValues, col catalog.Column) (history.Value, error
 // the read returned, an event from before the drop of a column that it had,
 // read with every column, and an event that a life of the server before the
 // read committed, from before a column that the read returned.
-func (c *TxChecker) countReadScenes(op history.Op, t *catalog.Table, rc readColumns, all bool, read []*committedEvent, scheduled bool) {
+func (c *TxChecker) countReadScenes(op history.Op, t *catalog.Table, rc readColumns, all bool, read []checkcore.StreamEventView, scheduled bool) {
 	for _, ce := range read {
-		ev := c.model.events.values[ce.event.EventID]
+		ev := c.model.events.values[ce.ID]
 		added := slices.ContainsFunc(t.Columns, func(col catalog.Column) bool {
 			return col.HasOriginDefault && slices.Contains(rc.names, col.Name) && !slices.ContainsFunc(ev.cols, func(o catalog.Column) bool { return o.ID == col.ID })
 		})
@@ -838,7 +866,7 @@ func (c *TxChecker) countReadScenes(op history.Op, t *catalog.Table, rc readColu
 		if dropped {
 			c.findings.RecordScene(SceneEventsDroppedHidden, 1)
 		}
-		if life, ok := c.lifeOf(ce.lsn); added && ok && life < op.Request.Life {
+		if life, ok := c.lifeOf(ce.LSN); added && ok && life < op.Request.Life {
 			c.findings.RecordScene(SceneEventsOriginAfterRestart, 1)
 		}
 	}

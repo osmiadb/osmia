@@ -1,4 +1,4 @@
-package check
+package schedulecheck
 
 import (
 	"maps"
@@ -7,15 +7,20 @@ import (
 	"testing"
 	"time"
 
+	"iter"
+
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
 // schedHist builds the committed entries of one Schedule of the id
@@ -23,10 +28,120 @@ import (
 // Schedules, and runs the checks on each entry: an entry of Meta that
 // writes a definition, and the entries of the Global Shard that catch up
 // with it, fire, and settle ticks.
+
+type fakeStreamView struct {
+	byID     map[[16]byte]checkcore.StreamEventView
+	appended map[logentry.LSN][]checkcore.StreamEventView
+	names    map[logentry.StreamID]string
+}
+
+func (f *fakeStreamView) EventByID(id [16]byte) (checkcore.StreamEventView, bool) {
+	ev, ok := f.byID[id]
+	return ev, ok
+}
+func (f *fakeStreamView) Events() iter.Seq[checkcore.StreamEventView] {
+	return func(yield func(checkcore.StreamEventView) bool) {
+		for _, ev := range f.byID {
+			if !yield(ev) {
+				return
+			}
+		}
+	}
+}
+func (f *fakeStreamView) AppendedAt(lsn logentry.LSN) iter.Seq[checkcore.StreamEventView] {
+	return func(yield func(checkcore.StreamEventView) bool) {
+		for _, ev := range f.appended[lsn] {
+			if !yield(ev) {
+				return
+			}
+		}
+	}
+}
+func (f *fakeStreamView) ScheduledOn(ids.ShardID) iter.Seq[checkcore.StreamEventView] {
+	return func(func(checkcore.StreamEventView) bool) {}
+}
+func (f *fakeStreamView) HeldBytes(logentry.StreamID, ids.ShardID, checkcore.HeldScope) (uint64, bool) {
+	return 0, false
+}
+func (f *fakeStreamView) EventTag(id [16]byte) (string, bool) {
+	_, ok := f.byID[id]
+	if !ok {
+		return "", false
+	}
+	return checkcore.TickTag(checkcore.EventIDText(id)), true
+}
+func (f *fakeStreamView) EventType([16]byte) (string, bool)        { return "", false }
+func (f *fakeStreamView) EventPayloadText([16]byte) (string, bool) { return "", false }
+func (f *fakeStreamView) EventPayload([16]byte) ([]byte, bool)     { return nil, false }
+
+type fakeConsumerView struct {
+	pending map[[16]byte]bool
+}
+
+func (*fakeConsumerView) ConsumerName(ids.ObjectID) (string, bool) { return "", false }
+func (*fakeConsumerView) ConsumerDef(ids.ObjectID) (catalog.Consumer, bool) {
+	return catalog.Consumer{}, false
+}
+func (*fakeConsumerView) QueueDef(catalog.ObjectID) (catalog.Queue, bool) {
+	return catalog.Queue{}, false
+}
+func (*fakeConsumerView) HasOneTenant(string) bool                            { return false }
+func (*fakeConsumerView) AckedAt(ids.ObjectID, [16]byte) (logentry.LSN, bool) { return 0, false }
+func (*fakeConsumerView) DeadAt(ids.ObjectID, [16]byte) (logentry.LSN, bool)  { return 0, false }
+func (f *fakeConsumerView) UnsettledTick(_ catalog.ObjectID, id [16]byte) bool {
+	return f.pending[id]
+}
+func (f *fakeConsumerView) UnsettledTicks(catalog.ObjectID) int { return len(f.pending) }
+
+func (f *fakeStreamView) EventsCatalog(*sqlmodel.Catalog, logentry.LSN) (*sqlmodel.Catalog, error) {
+	return nil, nil
+}
+func (*fakeStreamView) StreamTable(string) (catalog.Table, bool) { return catalog.Table{}, false }
+func (f *fakeStreamView) StreamID(name string) (logentry.StreamID, bool) {
+	for id, n := range f.names {
+		if n == name {
+			return id, true
+		}
+	}
+	return 0, false
+}
+func (f *fakeStreamView) StreamName(id logentry.StreamID) (string, bool) {
+	n, ok := f.names[id]
+	return n, ok
+}
+func (*fakeStreamView) QueueDef(catalog.ObjectID) (catalog.Queue, bool) {
+	return catalog.Queue{}, false
+}
+func (*fakeStreamView) ConsumerDef(ids.ObjectID) (catalog.Consumer, bool) {
+	return catalog.Consumer{}, false
+}
+func (*fakeStreamView) ScheduleDef(catalog.ObjectID) (catalog.Schedule, bool) {
+	return catalog.Schedule{}, false
+}
+func (*fakeStreamView) EventDefAt(catalog.ObjectID, logentry.LSN) (sqlmodel.EventDef, bool) {
+	return sqlmodel.EventDef{}, false
+}
+
+func defaultSchedule(id catalog.ObjectID) *catalog.Schedule {
+	return &catalog.Schedule{
+		ID: id, TimeZone: "UTC", MaxSizeBytes: 64 << 20,
+		DeliveryPolicy: catalog.DeliveryPolicy{
+			MaxInflight: opt.Some[uint64](1), AckWait: workload.Micros(5 * time.Minute), MaxDeliver: 5, MaxDefer: 100,
+			RetryDelayMin: workload.Micros(5 * time.Second), RetryDelayMax: workload.Micros(5 * time.Minute),
+		},
+	}
+}
+
 type schedHist struct {
-	t   *testing.T
-	c   *TxChecker
-	lsn logentry.LSN
+	t         *testing.T
+	sc        Checker
+	hi        *checkcore.HistoryIndex
+	idem      *checkcore.IdempotencyIndex
+	f         checkcore.Findings
+	streams   *fakeStreamView
+	consumers *fakeConsumerView
+	consumes  []history.ConsumeRecord
+	lsn       logentry.LSN
 	// base is the time of minute 0, def the definition that Meta committed
 	// last, state the state of the firing, and ticks the ticks so far.
 	base  time.Time
@@ -42,15 +157,23 @@ type schedHist struct {
 const cronSchedID catalog.ObjectID = 900
 
 func newSchedHist(t *testing.T) *schedHist {
-	c := &TxChecker{
-		streams: newStreamChecker(), consumers: newConsumerChecker(), schedules: newScheduleChecker(),
-		leaderTime: map[logentry.LSN]time.Time{}, shardOf: map[logentry.LSN]ids.ShardID{},
-		multiAssigned: map[logentry.LSN]bool{}, sendsOf: map[logentry.LSN][]int{},
+	h := &schedHist{
+		t:         t,
+		sc:        NewChecker(),
+		hi:        &checkcore.HistoryIndex{LeaderTime: map[logentry.LSN]time.Time{}, ShardOf: map[logentry.LSN]ids.ShardID{}, MultiAssigned: map[logentry.LSN]bool{}, SendsOf: map[logentry.LSN][]int{}, CommitOp: map[logentry.LSN]int{}, Committed: map[int][]logentry.LSN{}},
+		idem:      &checkcore.IdempotencyIndex{},
+		streams:   &fakeStreamView{byID: map[[16]byte]checkcore.StreamEventView{}, appended: map[logentry.LSN][]checkcore.StreamEventView{}, names: map[logentry.StreamID]string{logentry.StreamID(cronSchedID): "s"}},
+		consumers: &fakeConsumerView{pending: map[[16]byte]bool{}},
+		base:      time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC),
+		commits:   map[logentry.LSN]int{},
 	}
-	h := &schedHist{t: t, c: c, base: time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC), commits: map[logentry.LSN]int{}}
 	h.def = *defaultSchedule(cronSchedID)
 	h.def.Cron = "* * * * *"
 	return h
+}
+
+func (h *schedHist) env() Env {
+	return Env{History: h.hi, Idem: h.idem, EventSchema: h.streams, Streams: h.streams, Consumers: h.consumers, Findings: &h.f, Consumes: h.consumes}
 }
 
 // at returns the time of minute m and second s.
@@ -60,20 +183,20 @@ func (h *schedHist) at(m, s int) time.Time {
 
 // entry runs the checks of the Schedules on an entry of the shard at the
 // leader time at, with the changes ch and the events appended.
-func (h *schedHist) entry(shard string, at time.Time, i int, ch *entryChanges, appended ...*committedEvent) {
+func (h *schedHist) entry(shard string, at time.Time, i int, ch ApplyChanges, appended ...checkcore.StreamEventView) {
 	h.t.Helper()
 	h.lsn++
-	h.c.lsns = append(h.c.lsns, h.lsn)
-	h.c.leaderTime[h.lsn], h.c.shardOf[h.lsn] = at, ids.ShardID(shard)
-	h.c.streams.appended[h.lsn] = appended
-	for _, ce := range appended {
-		ce.lsn = h.lsn
-		h.c.streams.byID[ce.event.EventID] = ce
+	h.hi.LSNs = append(h.hi.LSNs, h.lsn)
+	h.hi.LeaderTime[h.lsn], h.hi.ShardOf[h.lsn] = at, ids.ShardID(shard)
+	for k := range appended {
+		appended[k].LSN = h.lsn
+		h.streams.byID[appended[k].ID] = appended[k]
 	}
-	if ch.schedules == nil {
-		ch.schedules = map[catalog.ObjectID]*catalog.Schedule{}
+	h.streams.appended[h.lsn] = appended
+	if ch.Schedules == nil {
+		ch.Schedules = map[catalog.ObjectID]*catalog.Schedule{}
 	}
-	if err := h.c.applySchedules(h.lsn, i, ch); err != nil {
+	if err := h.sc.Apply(h.env(), h.lsn, i, ch); err != nil {
 		h.t.Fatal(err)
 	}
 }
@@ -84,15 +207,15 @@ func (h *schedHist) entry(shard string, at time.Time, i int, ch *entryChanges, a
 func (h *schedHist) commitDef(at time.Time, d catalog.Schedule, st *streamkey.ScheduleState) {
 	h.t.Helper()
 	h.def = d
-	meta := &entryChanges{schedules: map[catalog.ObjectID]*catalog.Schedule{cronSchedID: &d}, scheduleNames: map[string]catalog.ObjectID{}}
+	meta := ApplyChanges{Schedules: map[catalog.ObjectID]*catalog.Schedule{cronSchedID: &d}, ScheduleNames: map[string]catalog.ObjectID{}}
 	if h.lsn == 0 {
-		meta.scheduleNames["s"] = cronSchedID
+		meta.ScheduleNames["s"] = cronSchedID
 	}
 	h.entry(string(shardmap.MetaID), at, -1, meta)
-	global := &entryChanges{schedules: map[catalog.ObjectID]*catalog.Schedule{cronSchedID: &d}}
+	global := ApplyChanges{Schedules: map[catalog.ObjectID]*catalog.Schedule{cronSchedID: &d}}
 	if st != nil {
 		h.state = *st
-		global.schedState = []logentry.Mutation{logentry.TablePut{Key: streamkey.ScheduleStateKey(ids.ObjectID(uint64(cronSchedID))), Value: streamkey.EncodeScheduleState(*st)}}
+		global.SchedState = []logentry.Mutation{logentry.TablePut{Key: streamkey.ScheduleStateKey(ids.ObjectID(uint64(cronSchedID))), Value: streamkey.EncodeScheduleState(*st)}}
 	}
 	h.entry(string(shardmap.GlobalID), at, -1, global)
 }
@@ -106,36 +229,29 @@ func (h *schedHist) create(at time.Time) {
 
 // tick returns a tick of the trigger with the scheduled time sched,
 // emitted at emitted, and makes it wait for a delivery.
-func (h *schedHist) tick(trigger logentry.TickTrigger, sched, emitted time.Time) *committedEvent {
+func (h *schedHist) tick(trigger logentry.TickTrigger, sched, emitted time.Time) checkcore.StreamEventView {
 	h.ticks++
 	id := [16]byte{0xee, byte(h.ticks)}
-	ce := &committedEvent{stream: logentry.StreamID(cronSchedID), event: logentry.StreamEvent{
-		EventID: id, HasTick: true, Trigger: trigger, ScheduledAt: sched.UnixMicro(), EmittedAt: emitted.UnixMicro(), VisibleAt: emitted.UnixMicro(),
-	}}
-	h.group().pending[id] = &cval{id: id}
+	ce := checkcore.StreamEventView{
+		ID: id, Stream: logentry.StreamID(cronSchedID),
+		ScheduledAt: sched.UnixMicro(), EmittedAt: emitted.UnixMicro(), VisibleAt: emitted.UnixMicro(),
+		Tick: opt.Some(trigger),
+	}
+	h.consumers.pending[id] = true
 	return ce
-}
-
-// group returns the ticks of the Schedule that are not settled.
-func (h *schedHist) group() *cgroupState {
-	return h.c.consumers.shard(string(shardmap.GlobalID)).group(cgroup{consumer: ids.ObjectID(uint64(cronSchedID)), tenant: keyspace.NoTenant()})
 }
 
 // settle settles the tick ce: it moves to the DLQ with dlq, and leaves
 // otherwise.
-func (h *schedHist) settle(ce *committedEvent, dlq bool) {
-	g := h.group()
-	delete(g.pending, ce.event.EventID)
-	if dlq {
-		g.dlq[ce.event.EventID] = &cval{id: ce.event.EventID}
-	}
-	h.entry(string(shardmap.GlobalID), h.c.leaderTime[h.lsn], -1, &entryChanges{})
+func (h *schedHist) settle(ce checkcore.StreamEventView, _ bool) {
+	delete(h.consumers.pending, ce.ID)
+	h.entry(string(shardmap.GlobalID), h.hi.LeaderTime[h.lsn], -1, ApplyChanges{})
 }
 
 // fire commits an entry of the firing at the time at that counts up to the
 // minute last, with missed and still more skipped times, and appends the
 // cron ticks of the scheduled times ticks. last < 0 counts nothing.
-func (h *schedHist) fire(at time.Time, last int, missed, still uint64, ticks ...time.Time) []*committedEvent {
+func (h *schedHist) fire(at time.Time, last int, missed, still uint64, ticks ...time.Time) []checkcore.StreamEventView {
 	h.t.Helper()
 	st := h.state
 	if last >= 0 {
@@ -150,11 +266,11 @@ func (h *schedHist) fire(at time.Time, last int, missed, still uint64, ticks ...
 		st.LastSkipReason = streamkey.SkipMissed
 	}
 	h.state = st
-	var appended []*committedEvent
+	var appended []checkcore.StreamEventView
 	for _, s := range ticks {
 		appended = append(appended, h.tick(logentry.TickCron, s, at))
 	}
-	h.entry(string(shardmap.GlobalID), at, -1, &entryChanges{schedState: []logentry.Mutation{logentry.TablePut{Key: streamkey.ScheduleStateKey(ids.ObjectID(uint64(cronSchedID))), Value: streamkey.EncodeScheduleState(st)}}}, appended...)
+	h.entry(string(shardmap.GlobalID), at, -1, ApplyChanges{SchedState: []logentry.Mutation{logentry.TablePut{Key: streamkey.ScheduleStateKey(ids.ObjectID(uint64(cronSchedID))), Value: streamkey.EncodeScheduleState(st)}}}, appended...)
 	return appended
 }
 
@@ -180,14 +296,14 @@ func (h *schedHist) pauseMeta(at time.Time) {
 	h.t.Helper()
 	h.def.Paused, h.def.PausedAtMicros = true, at.UnixMicro()
 	d := h.def
-	h.entry(string(shardmap.MetaID), at, -1, &entryChanges{schedules: map[catalog.ObjectID]*catalog.Schedule{cronSchedID: &d}})
+	h.entry(string(shardmap.MetaID), at, -1, ApplyChanges{Schedules: map[catalog.ObjectID]*catalog.Schedule{cronSchedID: &d}})
 }
 
 // op adds an operation that sent req from the next event to the event
 // after it, and succeeded with res.
 func (h *schedHist) op(req *history.Request, res *history.Response) int {
-	i := len(h.c.ops)
-	h.c.ops = append(h.c.ops, history.Op{ID: i, Request: req, Outcome: history.OK, Response: res, Invoked: h.events + 1, Ended: h.events + 2})
+	i := len(h.hi.Ops)
+	h.hi.Ops = append(h.hi.Ops, history.Op{ID: i, Request: req, Outcome: history.OK, Response: res, Invoked: h.events + 1, Ended: h.events + 2})
 	h.events += 2
 	return i
 }
@@ -196,16 +312,16 @@ func (h *schedHist) op(req *history.Request, res *history.Response) int {
 // commits at the time at.
 func (h *schedHist) marker(at time.Time) {
 	h.t.Helper()
-	i := h.op(&history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{workload.MarkerStep(int64(1 + len(h.c.ops)))}}}, &history.Response{Results: []history.StepResult{{}}})
-	h.entry(string(shardmap.GlobalID), at, -1, &entryChanges{})
+	i := h.op(&history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{workload.MarkerStep(int64(1 + len(h.hi.Ops)))}}}, &history.Response{Results: []history.StepResult{{}}})
+	h.entry(string(shardmap.GlobalID), at, -1, ApplyChanges{})
 	h.commits[h.lsn] = i
 }
 
 // control records action of the Schedule, sent at the next event, which
 // ended with o, count, and changed at the event after it.
 func (h *schedHist) control(action string, o history.Outcome, count uint64, changed bool) {
-	h.c.consumes = append(h.c.consumes, history.ConsumeRecord{Index: len(h.c.consumes), At: h.events + 2, Kind: history.ConsumeControl, Consumer: "s", Control: &history.ControlRecord{
-		Action: action, Kind: workload.KindSchedule, Invoked: h.events + 1, Before: len(h.c.consumes), Outcome: o, Count: count, Changed: changed,
+	h.consumes = append(h.consumes, history.ConsumeRecord{Index: len(h.consumes), At: h.events + 2, Kind: history.ConsumeControl, Consumer: "s", Control: &history.ControlRecord{
+		Action: action, Kind: workload.KindSchedule, Invoked: h.events + 1, Before: len(h.consumes), Outcome: o, Count: count, Changed: changed,
 	}})
 	h.events += 2
 }
@@ -225,12 +341,22 @@ func (h *schedHist) read(row []history.Value) {
 // ends runs the checks of the Schedules that need the whole run.
 func (h *schedHist) ends() {
 	h.t.Helper()
-	h.c.idem.ByMarker, h.c.idem.Marker, h.c.idem.Groups = map[int64]int{}, make([]int64, len(h.c.ops)), nil
-	if err := h.c.readRequests(); err != nil {
-		h.t.Fatal(err)
+	h.idem.ByMarker, h.idem.Marker, h.idem.Groups = map[int64]int{}, make([]int64, len(h.hi.Ops)), nil
+	h.hi.Statements = make([][]syntax.Statement, len(h.hi.Ops))
+	for i, op := range h.hi.Ops {
+		if op.Request == nil {
+			continue
+		}
+		for _, st := range op.Request.Steps() {
+			p, err := syntax.Parse(st.SQL)
+			if err != nil {
+				h.t.Fatal(err)
+			}
+			h.hi.Statements[i] = append(h.hi.Statements[i], p.Statement)
+		}
 	}
-	maps.Copy(h.c.commitOp, h.commits)
-	h.c.checkScheduleEnds()
+	maps.Copy(h.hi.CommitOp, h.commits)
+	h.sc.CheckEnds(h.env())
 }
 
 // resume resumes the Schedule at the time at, with the anchor anchor.
@@ -243,7 +369,7 @@ func (h *schedHist) resume(at, anchor time.Time) {
 // violations returns the violations of the checks, of the invariant inv
 // when it is not "".
 func (h *schedHist) violations(inv string) []history.Violation {
-	return slices.DeleteFunc(slices.Clone(h.c.Violations()), func(v history.Violation) bool { return inv != "" && v.Invariant != inv })
+	return slices.DeleteFunc(slices.Clone(h.f.Violations()), func(v history.Violation) bool { return inv != "" && v.Invariant != inv })
 }
 
 // clean is a history of a Schedule by its rules: a firing, a time counted
@@ -271,7 +397,7 @@ func TestScheduleCheckAcceptsAFiringByItsRules(t *testing.T) {
 	if vs := h.violations(""); len(vs) > 0 {
 		t.Fatalf("the checks reported %v", vs)
 	}
-	if s := h.c.schedules.scenes; s[SceneScheduleStillRunning] != 1 || s[SceneScheduleMissedCollapsed] != 1 {
+	if s := h.sc.scenes; s[SceneScheduleStillRunning] != 1 || s[SceneScheduleMissedCollapsed] != 1 {
 		t.Errorf("the scenes are %v, want one time still running and one firing of the latest of several times", s)
 	}
 }
@@ -331,16 +457,14 @@ func TestScheduleCheckReportsEachInvariant(t *testing.T) {
 			h.create(h.at(0, 10))
 			first := h.fire(h.at(1, 5), 1, 0, 0, h.at(1, 0))
 			h.settle(first[0], false)
-			h.entry(string(shardmap.GlobalID), h.at(1, 20), -1, &entryChanges{}, h.tick(logentry.TickManual, h.at(1, 20), h.at(1, 20)))
+			h.entry(string(shardmap.GlobalID), h.at(1, 20), -1, ApplyChanges{}, h.tick(logentry.TickManual, h.at(1, 20), h.at(1, 20)))
 			h.fire(h.at(2, 5), 2, 0, 1)
 		}},
 		{"a tick back from the DLQ that holds the firing back", "CR-5", "as still running", func(h *schedHist) {
 			h.create(h.at(0, 10))
 			first := h.fire(h.at(1, 5), 1, 0, 0, h.at(1, 0))
 			h.settle(first[0], true)
-			g := h.group()
-			delete(g.dlq, first[0].event.EventID)
-			g.pending[first[0].event.EventID] = &cval{}
+			h.consumers.pending[first[0].ID] = true
 			h.fire(h.at(2, 5), 2, 0, 1)
 		}},
 	} {
@@ -361,14 +485,14 @@ func TestScheduleCheckReportsAReadOfAStateThatNoEntryWrote(t *testing.T) {
 	h.clean()
 	row := func(last string, skipped uint64) []history.Value {
 		next := h.at(12, 0).Format(time.RFC3339Nano)
-		return []history.Value{history.StringValue("s"), history.StringValue(stateActive), history.NullValue(), {Timestamp: &next}, history.NullValue(), {Timestamp: &last}, {Uint64: &skipped}}
+		return []history.Value{history.StringValue("s"), history.StringValue(checkcore.StateActive), history.NullValue(), {Timestamp: &next}, history.NullValue(), {Timestamp: &last}, {Uint64: &skipped}}
 	}
 	op := history.Op{ID: 7}
-	h.c.checkStatsRow(op, row(h.at(6, 0).Format(time.RFC3339Nano), 3), nil)
+	h.sc.checkStatsRow(h.env(), op, row(h.at(6, 0).Format(time.RFC3339Nano), 3), nil)
 	if vs := h.violations(""); len(vs) > 0 {
 		t.Fatalf("a read of a committed state got %v", vs)
 	}
-	h.c.checkStatsRow(op, row(h.at(6, 0).Format(time.RFC3339Nano), 4), nil)
+	h.sc.checkStatsRow(h.env(), op, row(h.at(6, 0).Format(time.RFC3339Nano), 4), nil)
 	if vs := h.violations("CR-3"); len(vs) != 1 {
 		t.Fatalf("a read of a state that no entry wrote got %v, want one violation of CR-3", h.violations(""))
 	}
@@ -488,29 +612,29 @@ func TestScheduleCheckReportsEachPauseAnswerAndRead(t *testing.T) {
 		}},
 		{"a read of ACTIVE while paused", "which was PAUSED", func(h *schedHist) {
 			h.control(workload.ActionPause, history.OK, 0, true)
-			h.read(statsRow(stateActive, history.NullValue(), stamp(h.at(1, 0))))
+			h.read(statsRow(checkcore.StateActive, history.NullValue(), stamp(h.at(1, 0))))
 		}},
 		{"a read of PAUSED with no paused_at", "which was PAUSED", func(h *schedHist) {
 			h.control(workload.ActionPause, history.OK, 0, true)
-			h.read(statsRow(StatePaused, history.NullValue(), history.NullValue()))
+			h.read(statsRow(checkcore.StatePaused, history.NullValue(), history.NullValue()))
 		}},
 		{"a read of a next time while paused", "a paused Schedule has no next time", func(h *schedHist) {
 			h.control(workload.ActionPause, history.OK, 0, true)
-			h.read(statsRow(StatePaused, stamp(h.at(0, 30)), stamp(h.at(1, 0))))
+			h.read(statsRow(checkcore.StatePaused, stamp(h.at(0, 30)), stamp(h.at(1, 0))))
 		}},
 		{"a read of no next time while active", "read no next_at", func(h *schedHist) {
-			h.read(statsRow(stateActive, history.NullValue(), history.NullValue()))
+			h.read(statsRow(checkcore.StateActive, history.NullValue(), history.NullValue()))
 		}},
 		{"two paused times in one window", "in the same paused window", func(h *schedHist) {
 			h.control(workload.ActionPause, history.OK, 0, true)
-			h.read(statsRow(StatePaused, stamp(h.at(0, 30)), history.NullValue()))
+			h.read(statsRow(checkcore.StatePaused, stamp(h.at(0, 30)), history.NullValue()))
 			h.control(workload.ActionPause, history.OK, 0, false)
-			h.read(statsRow(StatePaused, stamp(h.at(0, 40)), history.NullValue()))
+			h.read(statsRow(checkcore.StatePaused, stamp(h.at(0, 40)), history.NullValue()))
 		}},
 		{"a read of PAUSED after the RESUME", "which was ACTIVE", func(h *schedHist) {
 			h.control(workload.ActionPause, history.OK, 0, true)
 			h.control(workload.ActionResume, history.OK, 0, true)
-			h.read(statsRow(StatePaused, stamp(h.at(0, 30)), history.NullValue()))
+			h.read(statsRow(checkcore.StatePaused, stamp(h.at(0, 30)), history.NullValue()))
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -526,13 +650,13 @@ func TestScheduleCheckReportsEachPauseAnswerAndRead(t *testing.T) {
 	}
 	h := newSchedHist(t)
 	h.create(h.at(0, 10))
-	h.read(statsRow(stateActive, history.NullValue(), stamp(h.at(1, 0))))
+	h.read(statsRow(checkcore.StateActive, history.NullValue(), stamp(h.at(1, 0))))
 	h.control(workload.ActionPause, history.OK, 0, true)
-	h.read(statsRow(StatePaused, stamp(h.at(0, 30)), history.NullValue()))
+	h.read(statsRow(checkcore.StatePaused, stamp(h.at(0, 30)), history.NullValue()))
 	h.control(workload.ActionPause, history.OK, 0, false)
-	h.read(statsRow(StatePaused, stamp(h.at(0, 30)), history.NullValue()))
+	h.read(statsRow(checkcore.StatePaused, stamp(h.at(0, 30)), history.NullValue()))
 	h.control(workload.ActionResume, history.OK, 0, true)
-	h.read(statsRow(stateActive, history.NullValue(), stamp(h.at(1, 0))))
+	h.read(statsRow(checkcore.StateActive, history.NullValue(), stamp(h.at(1, 0))))
 	h.control(workload.ActionResume, history.OK, 0, false)
 	h.ends()
 	if vs := h.violations(""); len(vs) > 0 {

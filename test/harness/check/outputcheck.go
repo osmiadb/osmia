@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/workload"
 
@@ -57,7 +58,7 @@ func checkOutputLeaks(ops []history.Op, parsed [][]syntax.Statement, consumes []
 		keep(base64.StdEncoding.EncodeToString([]byte(v[:len(v)-len(v)%3])), "an idempotency_fingerprint in base64")
 	}
 	keepBytes(workload.FingerprintMarker)
-	for v, what := range fenceTokenTexts(ops) {
+	for v, what := range fencecheck.FenceTokenTexts(ops) {
 		keep(v, what)
 	}
 	for _, rc := range consumes {

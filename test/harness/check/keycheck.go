@@ -62,7 +62,3 @@ func (c *TxChecker) purgeAfter(tn string, lsn logentry.LSN) logentry.LSN {
 	at, _ := c.purgeIndex().PurgeAfter(tn, lsn)
 	return at
 }
-
-func formatCandidateLSNs(lsns []logentry.LSN) string {
-	return idempotency.FormatCandidateLSNs(lsns)
-}

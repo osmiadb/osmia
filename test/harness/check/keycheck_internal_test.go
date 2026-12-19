@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/streamcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -15,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
@@ -504,10 +506,28 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 				map[logentry.LSN]time.Time{10: base, 11: base.Add(time.Millisecond), 12: base.Add(2 * time.Millisecond)},
 				nil,
 			)
-			c.streams = newStreamChecker()
-			c.streams.appended[10] = []*committedEvent{{lsn: 10, event: logentry.StreamEvent{EventID: ev1ID, Seq: 1, Payload: loadEventBytes("e", "m2p")}}}
-			c.streams.appended[12] = []*committedEvent{{lsn: 12, event: logentry.StreamEvent{EventID: ev2ID, Seq: 2, Payload: loadEventBytes("e", "m2p")}}}
+			c.streams = streamcheck.NewChecker()
 			if err := c.readRequests(); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.streams.Apply(c.streamEnv(), 0, -1, streamcheck.ApplyChanges{
+				StreamNames: map[string]catalog.ObjectID{workload.KeepStream: 1},
+				Streams:     map[catalog.ObjectID]*catalog.Stream{1: {ID: 1, Schema: catalog.EventSchema{ColumnSchema: catalog.ColumnSchema{Columns: workload.EventDecodeColumns}}}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			e1, err := logentry.EncodeStreamEvent(logentry.StreamEvent{EventID: ev1ID, Seq: 1, EmittedAt: base.UnixMicro(), VisibleAt: base.UnixMicro(), HasTenant: true, TenantTypeID: sqlmodel.TenantType, Tenant: "t1", Payload: loadEventBytes("e", "m2p")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			e2, err := logentry.EncodeStreamEvent(logentry.StreamEvent{EventID: ev2ID, Seq: 2, EmittedAt: base.Add(2 * time.Millisecond).UnixMicro(), VisibleAt: base.Add(2 * time.Millisecond).UnixMicro(), HasTenant: true, TenantTypeID: sqlmodel.TenantType, Tenant: "t1", Payload: loadEventBytes("e", "m2p")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.streams.Apply(c.streamEnv(), 10, 0, streamcheck.ApplyChanges{Events: []logentry.Mutation{logentry.StreamAppend{Stream: 1, Events: [][]byte{e1}}}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.streams.Apply(c.streamEnv(), 12, 2, streamcheck.ApplyChanges{Events: []logentry.Mutation{logentry.StreamAppend{Stream: 1, Position: 1, Events: [][]byte{e2}}}}); err != nil {
 				t.Fatal(err)
 			}
 			c.commitOp = map[logentry.LSN]int{10: 0, 11: 1, 12: 2}

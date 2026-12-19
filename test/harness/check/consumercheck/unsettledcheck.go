@@ -1,4 +1,4 @@
-package check
+package consumercheck
 
 import (
 	"cmp"
@@ -39,29 +39,50 @@ import (
 //     view of the stats, and of the metrics; a Queue keeps the unsettled and
 //     the scheduled events alone; and no stream of Consume, no Query, and no
 //     snapshot is left open.
-func (c *TxChecker) checkUnsettled() {
-	cc := c.consumers
+
+const (
+	SceneUnsettledQueryPages       = "unsettled_query_pages"
+	SceneUnsettledReadOnlyBatch    = "unsettled_read_only_batch"
+	SceneUnsettledTransactionPages = "unsettled_transaction_pages"
+	SceneUnsettledOrderingKey      = "unsettled_ordering_key_path"
+	SceneUnsettledDeliveryState    = "unsettled_delivery_state_path"
+	SceneUnsettledEventSeq         = "unsettled_event_seq_path"
+	SceneUnsettledLink             = "unsettled_link_followed"
+	SceneUnsettledOverlapsSettle   = "unsettled_read_overlaps_settlements"
+	SceneUnsettledOverlapsAlter    = "unsettled_read_overlaps_alter"
+	SceneUnsettledReconciled       = "unsettled_counts_reconciled"
+)
+
+// UnsettledSceneNames are the scenes of the probes of unsettled events,
+// combined with workload.RefusalSceneNames.
+var UnsettledSceneNames = slices.Concat([]string{
+	SceneUnsettledQueryPages, SceneUnsettledReadOnlyBatch, SceneUnsettledTransactionPages,
+	SceneUnsettledOrderingKey, SceneUnsettledDeliveryState, SceneUnsettledEventSeq, SceneUnsettledLink,
+	SceneUnsettledOverlapsSettle, SceneUnsettledOverlapsAlter, SceneUnsettledReconciled,
+}, workload.RefusalSceneNames)
+
+func (cc *Checker) checkUnsettled(env Env) {
 	for _, name := range UnsettledSceneNames {
 		cc.scenes[name] += 0
 	}
-	for _, rc := range c.consumes {
+	for _, rc := range env.Consumes {
 		switch {
 		case rc.Kind == history.ConsumeWalk && rc.Walk != nil:
-			c.checkWalk(rc)
+			cc.checkWalk(env, rc)
 		case rc.Kind == workload.ConsumeRefusal && rc.Probe != nil:
-			c.checkRefusal(rc)
+			cc.checkRefusal(env, rc)
 		case rc.Kind == history.ConsumeReconcile && rc.Reconcile != nil:
-			c.checkReconcile(rc)
+			cc.checkReconcile(env, rc)
 		}
 	}
 }
 
 // checkWalk checks the read of the unsettled events of the record rc.
-func (c *TxChecker) checkWalk(rc history.ConsumeRecord) {
-	w, cc := rc.Walk, c.consumers
+func (cc *Checker) checkWalk(env Env, rc history.ConsumeRecord) {
+	w := rc.Walk
 	if w.Outcome != history.OK {
 		if w.Reason == reasons.TxConflict.Reason() || w.Reason == reasons.InvalidRequest.Reason() || w.Code == workload.CodeInternal {
-			c.add("TX-3", "record %d of the Consumers is a read_only read of unsettled_events(%s) with %s, which failed with %s (%s): a read of unsettled_events() reads its snapshot alone", rc.Index, w.Target, w.Method, w.Reason, w.Code)
+			env.Findings.AddViolation("TX-3", "record %d of the Consumers is a read_only read of unsettled_events(%s) with %s, which failed with %s (%s): a read of unsettled_events() reads its snapshot alone", rc.Index, w.Target, w.Method, w.Reason, w.Code)
 		}
 		return
 	}
@@ -70,7 +91,7 @@ func (c *TxChecker) checkWalk(rc history.ConsumeRecord) {
 	var all *history.WalkPath
 	for i := range w.Paths {
 		p := &w.Paths[i]
-		c.checkWalkPath(what, t, p, w.Links, w.Method != history.MethodQuery || p.Pages <= 1)
+		cc.checkWalkPath(env, what, t, p, w.Links, w.Method != history.MethodQuery || p.Pages <= 1)
 		if len(p.Rows) > 0 {
 			cc.scenes[pathScenes[p.Path]]++
 		}
@@ -91,7 +112,7 @@ func (c *TxChecker) checkWalk(rc history.ConsumeRecord) {
 		}
 	}
 	if all != nil && w.Method != history.MethodQuery {
-		c.checkSnapshot(what, t, *all, w.Paths)
+		cc.checkSnapshot(env, what, t, *all, w.Paths)
 		for _, r := range all.Rows {
 			if r.LK != nil && w.Links != nil {
 				if _, ok := w.Links[*r.LK]; ok {
@@ -101,7 +122,7 @@ func (c *TxChecker) checkWalk(rc history.ConsumeRecord) {
 			}
 		}
 	}
-	c.countWalkOverlaps(rc)
+	cc.countWalkOverlaps(env, rc)
 }
 
 // pathScenes are the scenes of the paths of a read that returned rows.
@@ -113,7 +134,7 @@ var pathScenes = map[string]string{
 // t, with the rows of the table of its link that links holds, which its
 // snapshot read, or nil. oneSnapshot is whether all the pages of p read one
 // snapshot.
-func (c *TxChecker) checkWalkPath(what string, t workload.UnsettledTarget, p *history.WalkPath, links map[int64]*string, oneSnapshot bool) {
+func (cc *Checker) checkWalkPath(env Env, what string, t workload.UnsettledTarget, p *history.WalkPath, links map[int64]*string, oneSnapshot bool) {
 	seen := map[uint64]bool{}
 	for k, r := range p.Rows {
 		if seen[r.Seq] && p.Path == workload.PathDeliveryState && oneSnapshot {
@@ -123,7 +144,7 @@ func (c *TxChecker) checkWalkPath(what string, t workload.UnsettledTarget, p *hi
 			// two pages, so a Query of several pages can return it again
 			// after the cursor. _seq does not change, so the other paths
 			// never return an event twice.
-			c.add("TX-3", "%s returned on the path %s the event %d twice", what, p.Path, r.Seq)
+			env.Findings.AddViolation("TX-3", "%s returned on the path %s the event %d twice", what, p.Path, r.Seq)
 		}
 		seen[r.Seq] = true
 		if msg := unsettledRowFault(r, t); msg != "" {
@@ -131,13 +152,13 @@ func (c *TxChecker) checkWalkPath(what string, t workload.UnsettledTarget, p *hi
 			if !r.Visible {
 				inv = "EV-5"
 			}
-			c.add(inv, "%s returned on the path %s the event %d, which %s", what, p.Path, r.Seq, msg)
+			env.Findings.AddViolation(inv, "%s returned on the path %s the event %d, which %s", what, p.Path, r.Seq, msg)
 		}
 		switch {
 		case p.Path == workload.PathDeliveryState && r.State == workload.StatePending:
-			c.add("TX-3", "%s returned on the path %s the event %d, which waits for a delivery, and the path reads the events in process", what, p.Path, r.Seq)
+			env.Findings.AddViolation("TX-3", "%s returned on the path %s the event %d, which waits for a delivery, and the path reads the events in process", what, p.Path, r.Seq)
 		case p.Path == workload.PathOrderingKey && (r.Key == nil || *r.Key != p.Key):
-			c.add("TX-3", "%s returned on the path %s of the ordering key %s the event %d, of another ordering key", what, p.Path, p.Key, r.Seq)
+			env.Findings.AddViolation("TX-3", "%s returned on the path %s of the ordering key %s the event %d, of another ordering key", what, p.Path, p.Key, r.Seq)
 		}
 		if r.HasLink {
 			want, read := (*string)(nil), true
@@ -145,7 +166,7 @@ func (c *TxChecker) checkWalkPath(what string, t workload.UnsettledTarget, p *hi
 				want, read = links[*r.LK]
 			}
 			if read && !equalStringPtr(want, r.LinkW) {
-				c.add("TX-3", "%s returned on the path %s the event %d, whose link el gives w %s, and the row of %s on the snapshot of the read has w %s", what, p.Path, r.Seq, ptrText(r.LinkW), t.LinkTable, ptrText(want))
+				env.Findings.AddViolation("TX-3", "%s returned on the path %s the event %d, whose link el gives w %s, and the row of %s on the snapshot of the read has w %s", what, p.Path, r.Seq, ptrText(r.LinkW), t.LinkTable, ptrText(want))
 			}
 		}
 		if k == 0 {
@@ -154,12 +175,12 @@ func (c *TxChecker) checkWalkPath(what string, t workload.UnsettledTarget, p *hi
 		prev := p.Rows[k-1]
 		if p.Path == workload.PathDeliveryState {
 			if r.Due != nil && prev.Due != nil && cmp.Or(cmp.Compare(*prev.Due, *r.Due), cmp.Compare(prev.Seq, r.Seq)) >= 0 {
-				c.add("TX-3", "%s returned on the path %s the event %d after the event %d, out of the order of _due_at and _seq", what, p.Path, r.Seq, prev.Seq)
+				env.Findings.AddViolation("TX-3", "%s returned on the path %s the event %d after the event %d, out of the order of _due_at and _seq", what, p.Path, r.Seq, prev.Seq)
 			}
 			continue
 		}
 		if prev.Seq >= r.Seq {
-			c.add("TX-3", "%s returned on the path %s the event %d after the event %d, out of the order of _seq, or twice", what, p.Path, r.Seq, prev.Seq)
+			env.Findings.AddViolation("TX-3", "%s returned on the path %s the event %d after the event %d, out of the order of _seq, or twice", what, p.Path, r.Seq, prev.Seq)
 		}
 	}
 }
@@ -191,7 +212,7 @@ func unsettledRowFault(r history.UnsettledRow, t workload.UnsettledTarget) strin
 // an ordering key are those of all, and on a Queue, the ordering keys and
 // the limit of the events in process hold. It checks nothing when a path
 // stopped before its last page.
-func (c *TxChecker) checkSnapshot(what string, t workload.UnsettledTarget, all history.WalkPath, paths []history.WalkPath) {
+func (cc *Checker) checkSnapshot(env Env, what string, t workload.UnsettledTarget, all history.WalkPath, paths []history.WalkPath) {
 	if slices.ContainsFunc(paths, func(p history.WalkPath) bool { return p.Truncated }) {
 		// A path that stopped before its last page holds only some of the
 		// rows of its snapshot.
@@ -219,12 +240,12 @@ func (c *TxChecker) checkSnapshot(what string, t workload.UnsettledTarget, all h
 		}
 		for _, seq := range slices.Sorted(maps.Keys(want)) {
 			if g, ok := got[seq]; !ok || !sameUnsettled(g, want[seq]) {
-				c.add("TX-3", "%s returned on one snapshot the event %d on the path %s as %s, and on the path %s as %s", what, seq, workload.PathEventSeq, unsettledText(want[seq]), p.Path, unsettledText(g))
+				env.Findings.AddViolation("TX-3", "%s returned on one snapshot the event %d on the path %s as %s, and on the path %s as %s", what, seq, workload.PathEventSeq, unsettledText(want[seq]), p.Path, unsettledText(g))
 			}
 		}
 		for _, seq := range slices.Sorted(maps.Keys(got)) {
 			if _, ok := want[seq]; !ok {
-				c.add("TX-3", "%s returned on one snapshot the event %d on the path %s, and not on the path %s", what, seq, p.Path, workload.PathEventSeq)
+				env.Findings.AddViolation("TX-3", "%s returned on one snapshot the event %d on the path %s, and not on the path %s", what, seq, p.Path, workload.PathEventSeq)
 			}
 		}
 	}
@@ -240,39 +261,39 @@ func (c *TxChecker) checkSnapshot(what string, t workload.UnsettledTarget, all h
 		inProcess++
 		if r.Key != nil {
 			if held[*r.Key] > 0 {
-				c.add("EV-6", "%s returned on one snapshot the event %d in process, and another event of its ordering key %s in process", what, r.Seq, *r.Key)
+				env.Findings.AddViolation("EV-6", "%s returned on one snapshot the event %d in process, and another event of its ordering key %s in process", what, r.Seq, *r.Key)
 			}
 			held[*r.Key]++
 		}
 	}
 	if inProcess > t.MaxInflight {
-		c.add("EV-7", "%s returned on one snapshot %d events in process, and the Queue has %d at most", what, inProcess, t.MaxInflight)
+		env.Findings.AddViolation("EV-7", "%s returned on one snapshot %d events in process, and the Queue has %d at most", what, inProcess, t.MaxInflight)
 	}
 }
 
 // countWalkOverlaps counts the scenes of the read of rc that overlaps a
 // delivery or a settlement of a worker of the Consumers, and a request with
 // ALTER STREAM or ALTER QUEUE.
-func (c *TxChecker) countWalkOverlaps(rc history.ConsumeRecord) {
+func (cc *Checker) countWalkOverlaps(env Env, rc history.ConsumeRecord) {
 	start, end := rc.Walk.Start, rc.At
-	for _, o := range c.consumes {
+	for _, o := range env.Consumes {
 		if o.Worker != rc.Worker && o.At > start && o.At <= end && (o.Kind == history.ConsumeDelivery || o.Kind == history.ConsumeSettle) {
-			c.consumers.scenes[SceneUnsettledOverlapsSettle]++
+			cc.scenes[SceneUnsettledOverlapsSettle]++
 			break
 		}
 	}
-	for i, op := range c.ops {
+	for i, op := range env.History.Ops {
 		if op.Invoked >= end || op.Ended >= 0 && op.Ended < start {
 			continue
 		}
-		if slices.ContainsFunc(c.statements[i], func(s syntax.Statement) bool {
+		if slices.ContainsFunc(env.History.Statements[i], func(s syntax.Statement) bool {
 			switch s.(type) {
 			case *syntax.AlterStream, *syntax.AlterQueue:
 				return true
 			}
 			return false
 		}) {
-			c.consumers.scenes[SceneUnsettledOverlapsAlter]++
+			cc.scenes[SceneUnsettledOverlapsAlter]++
 			return
 		}
 	}
@@ -282,7 +303,7 @@ func (c *TxChecker) countWalkOverlaps(rc history.ConsumeRecord) {
 // record rc: it failed with its reason, and with the objectType and the
 // objectName of its rule, or the pendingCategory, when the request names
 // them.
-func (c *TxChecker) checkRefusal(rc history.ConsumeRecord) {
+func (cc *Checker) checkRefusal(env Env, rc history.ConsumeRecord) {
 	p := rc.Probe
 	if p.Outcome == history.Unknown {
 		return
@@ -290,28 +311,28 @@ func (c *TxChecker) checkRefusal(rc history.ConsumeRecord) {
 	inv := workload.RefusalInvariant[p.Step]
 	switch {
 	case p.Outcome == history.OK:
-		c.add(inv, "record %d of the Consumers is the request %s, which succeeded, and the server refuses it with %s", rc.Index, p.Step, p.Want)
+		env.Findings.AddViolation(inv, "record %d of the Consumers is the request %s, which succeeded, and the server refuses it with %s", rc.Index, p.Step, p.Want)
 	case p.Reason != p.Want:
-		c.add(inv, "record %d of the Consumers is the request %s, which failed with %s, and the server refuses it with %s", rc.Index, p.Step, p.Reason, p.Want)
+		env.Findings.AddViolation(inv, "record %d of the Consumers is the request %s, which failed with %s, and the server refuses it with %s", rc.Index, p.Step, p.Reason, p.Want)
 	case p.WantType != "" && (p.ObjectType != p.WantType || p.ObjectName != p.WantName):
-		c.add(inv, "record %d of the Consumers is the request %s, which failed with %s on the %s %s, and the rule is of the %s %s", rc.Index, p.Step, p.Reason, p.ObjectType, p.ObjectName, p.WantType, p.WantName)
+		env.Findings.AddViolation(inv, "record %d of the Consumers is the request %s, which failed with %s on the %s %s, and the rule is of the %s %s", rc.Index, p.Step, p.Reason, p.ObjectType, p.ObjectName, p.WantType, p.WantName)
 	case p.WantCategory != "" && p.Category != p.WantCategory:
-		c.add(inv, "record %d of the Consumers is the request %s, which failed with %s and the pendingCategory %q, and the tenant has events of the category %q first", rc.Index, p.Step, p.Reason, p.Category, p.WantCategory)
+		env.Findings.AddViolation(inv, "record %d of the Consumers is the request %s, which failed with %s and the pendingCategory %q, and the tenant has events of the category %q first", rc.Index, p.Step, p.Reason, p.Category, p.WantCategory)
 	default:
-		c.consumers.scenes[p.Step]++
+		cc.scenes[p.Step]++
 	}
 }
 
 // checkReconcile checks the counts of the unsettled events of a target after
 // the load, of the record rc.
-func (c *TxChecker) checkReconcile(rc history.ConsumeRecord) {
+func (cc *Checker) checkReconcile(env Env, rc history.ConsumeRecord) {
 	r := rc.Reconcile
 	what := fmt.Sprintf("record %d of the Consumers, the counts of the unsettled events of %s after the load", rc.Index, r.Target)
 	if g := r.Server; g != (history.ServerGauges{}) {
-		c.add("", "%s: the server has %v streams of Consume, %v running Queries and transactions, and a snapshot of %v seconds open, and no client has one open", what, g.ConsumeStreams, g.Queries, g.OldestSnapshotS)
+		env.Findings.AddViolation("", "%s: the server has %v streams of Consume, %v running Queries and transactions, and a snapshot of %v seconds open, and no client has one open", what, g.ConsumeStreams, g.Queries, g.OldestSnapshotS)
 	}
 	if r.Workers != 0 || r.MetricWorkers != 0 {
-		c.add("", "%s: the view of the stats has %d workers, and the metrics %d, and no client has a stream of Consume open", what, r.Workers, r.MetricWorkers)
+		env.Findings.AddViolation("", "%s: the view of the stats has %d workers, and the metrics %d, and no client has a stream of Consume open", what, r.Workers, r.MetricWorkers)
 	}
 	if !r.Quiet {
 		return
@@ -330,20 +351,20 @@ func (c *TxChecker) checkReconcile(rc history.ConsumeRecord) {
 		}
 		for _, tn := range slices.Sorted(maps.Keys(tenants)) {
 			if u, v := r.Unsettled[tn], r.Tenants[tn]; u != v {
-				c.add("EV-2", "%s: the tenant %s has the counts %+v in unsettled_events(), and %+v in system.%s", what, tn, u, v, tenantsView(r))
+				env.Findings.AddViolation("EV-2", "%s: the tenant %s has the counts %+v in unsettled_events(), and %+v in system.%s", what, tn, u, v, tenantsView(r))
 			}
 		}
 	}
 	if sum != r.Stats {
-		c.add("EV-2", "%s: unsettled_events() gives the counts %+v, and system.%s %+v", what, sum, statsView(r), r.Stats)
+		env.Findings.AddViolation("EV-2", "%s: unsettled_events() gives the counts %+v, and system.%s %+v", what, sum, statsView(r), r.Stats)
 	}
 	if sum != r.Metrics {
-		c.add("EV-2", "%s: unsettled_events() gives the counts %+v, and the metrics %+v", what, sum, r.Metrics)
+		env.Findings.AddViolation("EV-2", "%s: unsettled_events() gives the counts %+v, and the metrics %+v", what, sum, r.Metrics)
 	}
 	if r.Queue && r.Buffer != sum.Total()+r.Scheduled {
-		c.add("EV-9", "%s: the Queue keeps %d events (osmia_buffer_events), and has %d unsettled and %d scheduled events: an ACK or a move to the DLQ reclaims an event at once", what, r.Buffer, sum.Total(), r.Scheduled)
+		env.Findings.AddViolation("EV-9", "%s: the Queue keeps %d events (osmia_buffer_events), and has %d unsettled and %d scheduled events: an ACK or a move to the DLQ reclaims an event at once", what, r.Buffer, sum.Total(), r.Scheduled)
 	}
-	c.consumers.scenes[SceneUnsettledReconciled]++
+	cc.scenes[SceneUnsettledReconciled]++
 }
 
 // tenantsView and statsView return the names of the views of the tenants

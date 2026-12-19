@@ -21,20 +21,22 @@
 //     types.ParseName, types.ParseOutputName, fencetoken.NewFenceID, and
 //     outboxkey.ParseTargetIdent are restricted to audited packages and tests.
 //  3. Local error-cause and quoting-parser rules: intraprocedurally within
-//     each function, tainted data, secrets, and opaque wrappers (types.Value,
-//     jsonvalue.Doc, syntax.LiteralText, logentry.{StreamEvent,StreamHeader,
-//     EventText,EventBytes}, streamkey.ReceiptToken, config.Secret,
-//     fencetoken.Digest, osmiav1 data types, tainted protobuf getters,
-//     commitrequest.Schedule.Token, logentry.TablePut.Value, and
-//     http.Header.Get) may not flow into fmt.Errorf, errors.New, errors.Join,
-//     dberr.Internal, diskerr.{Corrupted,WriteFailed,Defect,Outside},
-//     (*halt.Halter).Stop, or halt.Record. Raw errors from quoting stdlib
-//     parsers (strconv.{Atoi,Parse*,Unquote*}, time.Parse*, encoding/json*,
-//     net/url.Parse*, net/netip.Parse*) may not be returned, wrapped, or
-//     passed into a cause sink.
+//     each function and across package-level var initializers, tainted data,
+//     secrets, and opaque wrappers (types.Value, jsonvalue.Doc,
+//     syntax.LiteralText, logentry.{StreamEvent,StreamHeader,EventText,
+//     EventBytes}, streamkey.ReceiptToken, config.Secret, fencetoken.Digest,
+//     net/http.Header, osmiav1 data types, tainted protobuf getters,
+//     commitrequest.Schedule.Token, and logentry.TablePut.Value) may not flow
+//     into fmt.Errorf, errors.New, errors.Join, dberr.Internal,
+//     diskerr.{Corrupted,WriteFailed,Defect,Outside}, (*halt.Halter).Stop, or
+//     halt.Record. Raw errors from quoting stdlib parsers
+//     (strconv.{Atoi,Parse*,Unquote*}, time.Parse*, encoding/json*,
+//     net/url.{Parse*,QueryUnescape,PathUnescape}, (*url.URL).Parse,
+//     net/netip.Parse*, and UnmarshalText/UnmarshalJSON on time.Time and
+//     netip.{Addr,AddrPort,Prefix}) may not be returned, wrapped, or passed
+//     into a cause sink.
 //  4. Local call-signature rule: any call whose receiver or argument is
-//     tainted produces a tainted result unless listed in safeMethods or
-//     safeFuncs.
+//     tainted produces a tainted result unless listed in isSafeCall.
 //
 // //msgcheck:allow is forbidden everywhere except these four boundary files:
 //   - internal/process/halt/halt.go

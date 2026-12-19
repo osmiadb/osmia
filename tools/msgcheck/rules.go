@@ -61,6 +61,8 @@ func isDataPkgType(p, n string) bool {
 		return n == "Secret"
 	case fencetokenPkg:
 		return n == "Digest"
+	case "net/http":
+		return n == "Header"
 	case apiV1Pkg:
 		return strings.HasPrefix(n, "Value_") || slices.Contains([]string{
 			"Value", "isValue_Kind", "Row", "ArrayValue", "StructValue", "MapValue", "MapEntry",
@@ -75,8 +77,6 @@ func isTaintedMember(k pkgType, m string) bool {
 		return k.name == "Schedule" && m == "Token"
 	case moduleInternal + "format/logentry":
 		return k.name == "TablePut" && m == "Value"
-	case "net/http":
-		return k.name == "Header" && m == "Get"
 	case apiV1Pkg:
 		return slices.Contains([]string{
 			"Sql", "GetSql", "Params", "GetParams",
@@ -160,11 +160,21 @@ func isQuotingParser(fn *types.Func) bool {
 		return false
 	}
 	p, n := fn.Pkg().Path(), fn.Name()
-	if fn.Signature().Recv() != nil {
-		return (p == "encoding/json" || p == "encoding/json/v2") && n == "Decode"
+	if r := fn.Signature().Recv(); r != nil {
+		if (p == "encoding/json" || p == "encoding/json/v2") && n == "Decode" {
+			return true
+		}
+		k, ok := namedKey(r.Type())
+		if !ok {
+			return false
+		}
+		return k.pkg == "net/url" && k.name == "URL" && n == "Parse" ||
+			(n == "UnmarshalText" || n == "UnmarshalJSON") && (k.pkg == "time" && k.name == "Time" ||
+				k.pkg == "net/netip" && slices.Contains([]string{"Addr", "AddrPort", "Prefix"}, k.name))
 	}
 	return p == "strconv" && (n == "Atoi" || strings.HasPrefix(n, "Parse") || strings.HasPrefix(n, "Unquote")) ||
 		(p == "time" || p == "net/url" || p == "net/netip") && strings.HasPrefix(n, "Parse") ||
+		p == "net/url" && (n == "QueryUnescape" || n == "PathUnescape") ||
 		(p == "encoding/json" || p == "encoding/json/v2") && strings.HasPrefix(n, "Unmarshal")
 }
 
@@ -179,7 +189,7 @@ func isSafeFieldSelector(k pkgType, name string) bool {
 			"EventID", "Seq", "EmittedAt", "VisibleAt",
 			"HasTenant", "TenantTypeID", "HasOrderingKey", "HasName",
 			"HasTick", "ScheduledAt", "Trigger",
-		}, name) || k.name == "StreamHeader" && name == "Name"
+		}, name)
 	}
 	return false
 }

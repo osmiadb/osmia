@@ -19,3 +19,7 @@ type TypedLiteral struct {
 	At   int
 	Text LiteralText
 }
+
+type Ident struct{ Name string }
+
+func (i Ident) IdentName() string { return i.Name }

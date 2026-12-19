@@ -2,12 +2,12 @@ package main
 
 import (
 	"go/ast"
+	"go/token"
 	"go/types"
 	"slices"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/passes/inspect"
-	"golang.org/x/tools/go/ast/inspector"
 )
 
 // Analyzer checks error/log sinks, dberr.Named origins, local error-cause
@@ -32,33 +32,46 @@ func run(pass *analysis.Pass) (any, error) {
 		return nil, err
 	}
 	strict := checksQuotingAndFmt(pass.Pkg.Path())
-	report := func(e ast.Expr, msg string) {
-		if a := hasAllowance(pass, allowed, e); a != nil {
+	report := func(n ast.Node, msg string) {
+		if a := hasAllowance(pass, allowed, n); a != nil {
 			a.used = true
 			return
 		}
-		pass.Reportf(e.Pos(), "%s", msg)
+		pass.Reportf(n.Pos(), "%s", msg)
 	}
-	pass.ResultOf[inspect.Analyzer].(*inspector.Inspector).Preorder([]ast.Node{(*ast.FuncDecl)(nil)}, func(n ast.Node) {
-		fd := n.(*ast.FuncDecl)
-		if fd.Body == nil || isTestFile(pass, fd.Pos()) {
-			return
+	var pkgSpecs []ast.Node
+	var pkgVals []ast.Expr
+	for _, f := range pass.Files {
+		if isTestFile(pass, f.Pos()) {
+			continue
 		}
-		lt := computeLocalTaint(pass, fd.Body)
-		ast.Inspect(fd.Body, func(node ast.Node) bool {
-			switch x := node.(type) {
-			case *ast.CallExpr:
-				checkCall(pass, lt, x, strict, report)
-			case *ast.ReturnStmt:
-				for _, r := range x.Results {
-					if strict && isErrorType(pass.TypesInfo.TypeOf(r)) && isQuotingErr(pass, lt, r) {
-						report(r, notQuoteErr)
+		for _, decl := range f.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Body != nil {
+					lt := computeLocalTaint(pass, d.Body)
+					checkBody(pass, lt, d.Type, d.Body, strict, report)
+				}
+			case *ast.GenDecl:
+				if d.Tok != token.VAR {
+					continue
+				}
+				for _, spec := range d.Specs {
+					vs := spec.(*ast.ValueSpec)
+					if len(vs.Values) > 0 {
+						pkgSpecs = append(pkgSpecs, vs)
+						pkgVals = append(pkgVals, vs.Values...)
 					}
 				}
 			}
-			return true
-		})
-	})
+		}
+	}
+	if len(pkgSpecs) > 0 {
+		lt := computeLocalTaint(pass, pkgSpecs...)
+		for _, val := range pkgVals {
+			checkBody(pass, lt, nil, val, strict, report)
+		}
+	}
 	for _, a := range allowed {
 		if !a.used {
 			pass.Reportf(a.pos, "%s allows nothing here", directive)
@@ -67,17 +80,58 @@ func run(pass *analysis.Pass) (any, error) {
 	return nil, nil
 }
 
-func computeLocalTaint(pass *analysis.Pass, body *ast.BlockStmt) *localTaint {
+func checkBody(pass *analysis.Pass, lt *localTaint, ft *ast.FuncType, root ast.Node, strict bool, report func(ast.Node, string)) {
+	ast.Inspect(root, func(node ast.Node) bool {
+		switch x := node.(type) {
+		case *ast.FuncLit:
+			checkBody(pass, lt, x.Type, x.Body, strict, report)
+			return false
+		case *ast.CallExpr:
+			checkCall(pass, lt, x, strict, report)
+		case *ast.ReturnStmt:
+			if strict {
+				checkReturn(pass, lt, ft, x, report)
+			}
+		}
+		return true
+	})
+}
+
+func checkReturn(pass *analysis.Pass, lt *localTaint, ft *ast.FuncType, rs *ast.ReturnStmt, report func(ast.Node, string)) {
+	if len(rs.Results) == 0 {
+		for _, v := range namedResultVars(pass, ft) {
+			if isErrorType(v.Type()) && lt.quotingVars[v] {
+				report(rs, notQuoteErr)
+				return
+			}
+		}
+		return
+	}
+	for _, r := range rs.Results {
+		if isErrorType(pass.TypesInfo.TypeOf(r)) && isQuotingErr(pass, lt, r) {
+			report(r, notQuoteErr)
+		}
+	}
+}
+
+func computeLocalTaint(pass *analysis.Pass, roots ...ast.Node) *localTaint {
 	lt := &localTaint{
 		vars: map[*types.Var]bool{}, errVars: map[*types.Var]bool{}, quotingVars: map[*types.Var]bool{},
-		fields: map[varField]bool{}, funcLits: map[*types.Var][]*ast.FuncLit{}, retTainted: map[*ast.FuncLit]bool{},
+		fields: map[varField]bool{}, quotingFields: map[varField]bool{},
+		funcLits: map[*types.Var][]*ast.FuncLit{}, retTainted: map[*ast.FuncLit]bool{},
+		retErrTainted: map[*ast.FuncLit]bool{}, retQuoting: map[*ast.FuncLit]bool{},
 	}
 	seed := func(v *types.Var) {
 		if v != nil && !v.IsField() && isDataType(v.Type()) {
 			lt.vars[v] = true
 		}
 	}
-	ast.Inspect(body, func(n ast.Node) bool {
+	inspectAll := func(fn func(ast.Node) bool) {
+		for _, root := range roots {
+			ast.Inspect(root, fn)
+		}
+	}
+	inspectAll(func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.Ident:
 			if v, ok := pass.TypesInfo.Defs[x].(*types.Var); ok {
@@ -90,65 +144,70 @@ func computeLocalTaint(pass *analysis.Pass, body *ast.BlockStmt) *localTaint {
 			if x.Type.Params != nil {
 				for _, fld := range x.Type.Params.List {
 					for _, nm := range fld.Names {
-						seed(pass.TypesInfo.Defs[nm].(*types.Var))
+						if v, ok := pass.TypesInfo.Defs[nm].(*types.Var); ok {
+							seed(v)
+						}
 					}
 				}
 			}
 		case *ast.AssignStmt:
 			for i := 0; i < len(x.Lhs) && len(x.Lhs) == len(x.Rhs); i++ {
-				if fl, ok := ast.Unparen(x.Rhs[i]).(*ast.FuncLit); ok {
-					if v := directVar(pass, x.Lhs[i]); v != nil {
-						lt.funcLits[v] = append(lt.funcLits[v], fl)
-					}
-				}
+				recordFuncLit(pass, lt, x.Lhs[i], x.Rhs[i])
+			}
+		case *ast.ValueSpec:
+			for i := 0; i < len(x.Names) && len(x.Names) == len(x.Values); i++ {
+				recordFuncLit(pass, lt, x.Names[i], x.Values[i])
 			}
 		}
 		return true
 	})
 	assign := func(l, rhs ast.Expr, changed *bool) {
-		tVal, tErr, tQ := isTaintedExpr(pass, lt, rhs), isTaintedErr(pass, lt, rhs), isQuotingErr(pass, lt, rhs)
+		tVal := isTaintedExpr(pass, lt, rhs) || isMethodValue(pass, rhs) && isTaintedWithFields(pass, lt, rhs)
+		tErr, tQ := isTaintedErr(pass, lt, rhs), isQuotingErr(pass, lt, rhs)
 		if sel, ok := ast.Unparen(l).(*ast.SelectorExpr); ok {
-			if fld, ok := pass.TypesInfo.Uses[sel.Sel].(*types.Var); ok && fld.IsField() && (tVal || tErr) {
-				*changed = markField(lt, rootVar(pass, sel.X), fld) || *changed
+			if fld, ok := pass.TypesInfo.Uses[sel.Sel].(*types.Var); ok && fld.IsField() {
+				rv := rootVar(pass, sel.X)
+				c1 := (tVal || tErr) && markField(lt.fields, rv, fld)
+				c2 := tQ && markField(lt.quotingFields, rv, fld)
+				*changed = c1 || c2 || *changed
 			}
 			return
 		}
-		v := directVar(pass, l)
+		v := rootVar(pass, l)
 		if v == nil {
 			return
 		}
 		if isErrorType(v.Type()) {
-			*changed = (tErr && markVar(lt.errVars, v)) || (tQ && markVar(lt.quotingVars, v)) || *changed
+			c1, c2 := (tErr || hasWholeFieldTaint(pass, lt, rhs)) && markVar(lt.errVars, v), tQ && markVar(lt.quotingVars, v)
+			*changed = c1 || c2 || *changed
 			return
 		}
 		cl, isCL := unwrapCompositeLit(rhs)
 		if isCL && isKeyedStructLit(pass, cl) && !isDataType(pass.TypesInfo.TypeOf(cl)) {
 			for _, elt := range cl.Elts {
-				if kv, ok := elt.(*ast.KeyValueExpr); ok && (isTaintedExpr(pass, lt, kv.Value) || isTaintedErr(pass, lt, kv.Value)) {
+				if kv, ok := elt.(*ast.KeyValueExpr); ok {
 					if id, ok := kv.Key.(*ast.Ident); ok {
 						if fld, ok := pass.TypesInfo.Uses[id].(*types.Var); ok && fld.IsField() {
-							*changed = markField(lt, v, fld) || *changed
+							c1 := (isTaintedWithFields(pass, lt, kv.Value) || isTaintedErr(pass, lt, kv.Value)) && markField(lt.fields, v, fld)
+							c2 := isQuotingErr(pass, lt, kv.Value) && markField(lt.quotingFields, v, fld)
+							*changed = c1 || c2 || *changed
 						}
 					}
 				}
 			}
 			return
 		}
-		if rv := directVar(pass, rhs); rv != nil && !lt.vars[rv] {
-			for k, b := range lt.fields {
-				if k.v == rv && b {
-					*changed = markField(lt, v, k.field) || *changed
-				}
-			}
+		if rv := aliasVar(pass, rhs); rv != nil && !lt.vars[rv] && !tVal && !tErr && !tQ {
+			c1, c2 := copyFields(lt.fields, v, rv), copyFields(lt.quotingFields, v, rv)
+			*changed = c1 || c2 || *changed
 			return
 		}
-		if tVal {
-			*changed = markVar(lt.vars, v) || *changed
-		}
+		c1, c2, c3 := tVal && markVar(lt.vars, v), tErr && markVar(lt.errVars, v), tQ && markVar(lt.quotingVars, v)
+		*changed = c1 || c2 || c3 || *changed
 	}
 	for changed := true; changed; {
 		changed = false
-		ast.Inspect(body, func(n ast.Node) bool {
+		inspectAll(func(n ast.Node) bool {
 			switch s := n.(type) {
 			case *ast.AssignStmt:
 				for i, l := range s.Lhs {
@@ -165,7 +224,9 @@ func computeLocalTaint(pass *analysis.Pass, body *ast.BlockStmt) *localTaint {
 			case *ast.RangeStmt:
 				if isTaintedExpr(pass, lt, s.X) {
 					tk, tv := rangeTaintKinds(pass.TypesInfo.TypeOf(s.X))
-					changed = (tk && markVar(lt.vars, directVar(pass, s.Key))) || (tv && markVar(lt.vars, directVar(pass, s.Value))) || changed
+					c1 := tk && markVar(lt.vars, directVar(pass, s.Key))
+					c2 := tv && markVar(lt.vars, directVar(pass, s.Value))
+					changed = c1 || c2 || changed
 				}
 			case *ast.TypeSwitchStmt:
 				if as, ok := s.Assign.(*ast.AssignStmt); ok && len(as.Rhs) == 1 {
@@ -178,11 +239,33 @@ func computeLocalTaint(pass *analysis.Pass, body *ast.BlockStmt) *localTaint {
 					}
 				}
 			case *ast.FuncLit:
-				ast.Inspect(s.Body, func(fn ast.Node) bool {
-					if rs, ok := fn.(*ast.ReturnStmt); ok && !lt.retTainted[s] && slices.ContainsFunc(rs.Results, func(r ast.Expr) bool { return isTaintedExpr(pass, lt, r) }) {
-						lt.retTainted[s], changed = true, true
+				inspectDirectReturns(s.Body, func(rs *ast.ReturnStmt) {
+					for _, r := range rs.Results {
+						errR := isErrorType(pass.TypesInfo.TypeOf(r))
+						if !lt.retTainted[s] && isTaintedExpr(pass, lt, r) {
+							lt.retTainted[s], changed = true, true
+						}
+						if !lt.retErrTainted[s] && errR && isTaintedErrArg(pass, lt, r) {
+							lt.retErrTainted[s], changed = true, true
+						}
+						if !lt.retQuoting[s] && errR && isQuotingErr(pass, lt, r) {
+							lt.retQuoting[s], changed = true, true
+						}
 					}
-					return true
+					if len(rs.Results) == 0 {
+						for _, rv := range namedResultVars(pass, s.Type) {
+							errR := isErrorType(rv.Type())
+							if !lt.retTainted[s] && lt.vars[rv] {
+								lt.retTainted[s], changed = true, true
+							}
+							if !lt.retErrTainted[s] && errR && lt.errVars[rv] {
+								lt.retErrTainted[s], changed = true, true
+							}
+							if !lt.retQuoting[s] && errR && lt.quotingVars[rv] {
+								lt.retQuoting[s], changed = true, true
+							}
+						}
+					}
 				})
 			case *ast.CallExpr:
 				lits := lt.funcLits[directVar(pass, s.Fun)]
@@ -190,15 +273,22 @@ func computeLocalTaint(pass *analysis.Pass, body *ast.BlockStmt) *localTaint {
 					lits = []*ast.FuncLit{fl}
 				}
 				for _, fl := range lits {
-					var params []*types.Var
-					for _, fld := range fl.Type.Params.List {
-						for _, nm := range fld.Names {
-							params = append(params, pass.TypesInfo.Defs[nm].(*types.Var))
-						}
-					}
+					params, variadic := funcLitParams(pass, fl)
 					for i, a := range s.Args {
-						if i < len(params) && isTaintedExpr(pass, lt, a) {
-							changed = markVar(lt.vars, params[i]) || changed
+						pi := i
+						if variadic && i >= len(params)-1 {
+							pi = len(params) - 1
+						}
+						if pi >= len(params) {
+							break
+						}
+						if isTaintedExpr(pass, lt, a) {
+							changed = markVar(lt.vars, params[pi]) || changed
+						}
+						if isErrorType(pass.TypesInfo.TypeOf(a)) || s.Ellipsis.IsValid() && i == len(s.Args)-1 && isErrorElemSlice(pass.TypesInfo.TypeOf(a)) {
+							c1 := isTaintedErr(pass, lt, a) && markVar(lt.errVars, params[pi])
+							c2 := isQuotingErr(pass, lt, a) && markVar(lt.quotingVars, params[pi])
+							changed = c1 || c2 || changed
 						}
 					}
 				}
@@ -209,7 +299,7 @@ func computeLocalTaint(pass *analysis.Pass, body *ast.BlockStmt) *localTaint {
 	return lt
 }
 
-func checkCall(pass *analysis.Pass, lt *localTaint, call *ast.CallExpr, strict bool, report func(ast.Expr, string)) {
+func checkCall(pass *analysis.Pass, lt *localTaint, call *ast.CallExpr, strict bool, report func(ast.Node, string)) {
 	if tv, ok := pass.TypesInfo.Types[call.Fun]; ok && tv.IsType() && len(call.Args) == 1 {
 		if isConstMsgType(tv.Type) && !isConstString(pass, call.Args[0]) {
 			report(call.Args[0], notConstant)
@@ -250,24 +340,24 @@ func checkCall(pass *analysis.Pass, lt *localTaint, call *ast.CallExpr, strict b
 		}
 	case strict && isFunc(fn, "fmt", "Errorf"):
 		for i, a := range call.Args {
-			if errArg := isErrorType(pass.TypesInfo.TypeOf(a)); (i > 0 && errArg && isTaintedErr(pass, lt, a)) || (!errArg && isTaintedExpr(pass, lt, a)) {
+			if errArg := isErrorType(pass.TypesInfo.TypeOf(a)); (i > 0 && errArg && isTaintedErrArg(pass, lt, a)) || (!errArg && isTaintedWithFields(pass, lt, a)) {
 				report(a, notData)
 			}
 		}
-	case strict && isFunc(fn, "errors", "New") && len(call.Args) == 1 && isTaintedExpr(pass, lt, call.Args[0]):
+	case strict && isFunc(fn, "errors", "New") && len(call.Args) == 1 && isTaintedWithFields(pass, lt, call.Args[0]):
 		report(call.Args[0], notData)
 	case strict && isFunc(fn, "errors", "Join"):
 		for _, a := range call.Args {
-			if isTaintedErr(pass, lt, a) {
+			if isTaintedErrArg(pass, lt, a) {
 				report(a, notData)
 			}
 		}
-	case isCauseSink(fn, len(call.Args)) && isTaintedErr(pass, lt, call.Args[len(call.Args)-1]):
+	case isCauseSink(fn, len(call.Args)) && isTaintedErrArg(pass, lt, call.Args[len(call.Args)-1]):
 		report(call.Args[len(call.Args)-1], notData)
 	}
 }
 
-func checkVar(call *ast.CallExpr, args []ast.Expr, msg string, fn func(ast.Expr), report func(ast.Expr, string)) {
+func checkVar(call *ast.CallExpr, args []ast.Expr, msg string, fn func(ast.Expr), report func(ast.Node, string)) {
 	if call.Ellipsis.IsValid() {
 		report(call.Args[len(call.Args)-1], msg)
 		return
@@ -277,7 +367,7 @@ func checkVar(call *ast.CallExpr, args []ast.Expr, msg string, fn func(ast.Expr)
 	}
 }
 
-func checkMsg(pass *analysis.Pass, lt *localTaint, e ast.Expr, report func(ast.Expr, string)) {
+func checkMsg(pass *analysis.Pass, lt *localTaint, e ast.Expr, report func(ast.Node, string)) {
 	if isConstString(pass, e) {
 		return
 	}
@@ -288,11 +378,11 @@ func checkMsg(pass *analysis.Pass, lt *localTaint, e ast.Expr, report func(ast.E
 	report(e, notConstant)
 }
 
-func checkArg(pass *analysis.Pass, lt *localTaint, e ast.Expr, report func(ast.Expr, string)) {
+func checkArg(pass *analysis.Pass, lt *localTaint, e ast.Expr, report func(ast.Node, string)) {
 	if isConstant(pass, e) {
 		return
 	}
-	if isTaintedExpr(pass, lt, e) {
+	if isTaintedWithFields(pass, lt, e) {
 		report(e, notData)
 		return
 	}
@@ -304,7 +394,7 @@ func checkArg(pass *analysis.Pass, lt *localTaint, e ast.Expr, report func(ast.E
 	report(e, notAllowed)
 }
 
-func checkAttr(pass *analysis.Pass, lt *localTaint, e ast.Expr, report func(ast.Expr, string)) {
+func checkAttr(pass *analysis.Pass, lt *localTaint, e ast.Expr, report func(ast.Node, string)) {
 	call, ok := ast.Unparen(e).(*ast.CallExpr)
 	fn := callee(pass, call)
 	if !ok || fn == nil || fn.Pkg() == nil || fn.Pkg().Path() != "log/slog" || fn.Signature().Recv() != nil || !slices.Contains([]string{"Any", "Bool", "Duration", "Float64", "Int", "Int64", "String", "Time", "Uint64"}, fn.Name()) || len(call.Args) != 2 || !isConstString(pass, call.Args[0]) {
@@ -312,137 +402,4 @@ func checkAttr(pass *analysis.Pass, lt *localTaint, e ast.Expr, report func(ast.
 		return
 	}
 	checkArg(pass, lt, call.Args[1], report)
-}
-
-func isTaintedExpr(pass *analysis.Pass, lt *localTaint, e ast.Expr) bool {
-	if e == nil || isConstant(pass, e) {
-		return false
-	}
-	switch x := ast.Unparen(e).(type) {
-	case *ast.Ident:
-		if v := directVar(pass, x); v != nil {
-			if isErrorType(v.Type()) {
-				return lt.errVars[v]
-			}
-			return lt.vars[v] || isDataType(v.Type())
-		}
-	case *ast.SelectorExpr:
-		k, ok := namedKey(pass.TypesInfo.TypeOf(x.X))
-		if ok && isSafeFieldSelector(k, x.Sel.Name) {
-			return false
-		}
-		if ok && isTaintedMember(k, x.Sel.Name) || isDataType(pass.TypesInfo.TypeOf(x)) {
-			return true
-		}
-		if fld, ok := pass.TypesInfo.Uses[x.Sel].(*types.Var); ok && fld.IsField() {
-			if rv := rootVar(pass, x.X); rv != nil && lt.fields[varField{rv, fld}] {
-				return true
-			}
-		}
-		if cl, ok := unwrapCompositeLit(x.X); ok && isKeyedStructLit(pass, cl) {
-			for _, elt := range cl.Elts {
-				if kv, ok := elt.(*ast.KeyValueExpr); ok {
-					if id, ok := kv.Key.(*ast.Ident); ok && id.Name == x.Sel.Name {
-						return isTaintedExpr(pass, lt, kv.Value)
-					}
-				}
-			}
-			return false
-		}
-		return isTaintedExpr(pass, lt, x.X)
-	case *ast.CallExpr:
-		if tv, ok := pass.TypesInfo.Types[x.Fun]; ok && tv.IsType() {
-			return len(x.Args) == 1 && isTaintedExpr(pass, lt, x.Args[0])
-		}
-		if id, ok := ast.Unparen(x.Fun).(*ast.Ident); ok {
-			if b, ok := pass.TypesInfo.Uses[id].(*types.Builtin); ok {
-				return !slices.Contains([]string{"len", "cap", "make", "new", "delete", "clear", "close"}, b.Name()) && slices.ContainsFunc(x.Args, func(a ast.Expr) bool { return isTaintedExpr(pass, lt, a) })
-			}
-		}
-		if fl, ok := ast.Unparen(x.Fun).(*ast.FuncLit); ok && lt.retTainted[fl] || slices.ContainsFunc(lt.funcLits[directVar(pass, x.Fun)], func(fl *ast.FuncLit) bool { return lt.retTainted[fl] }) {
-			return true
-		}
-		if fn := callee(pass, x); fn != nil {
-			if isSafeCall(fn) {
-				return false
-			}
-			if r := fn.Signature().Recv(); r != nil {
-				if k, ok := namedKey(r.Type()); ok && isTaintedMember(k, fn.Name()) {
-					return true
-				}
-			}
-		}
-		if isDataType(pass.TypesInfo.TypeOf(x)) {
-			return true
-		}
-		if sel, ok := ast.Unparen(x.Fun).(*ast.SelectorExpr); ok {
-			id, isID := ast.Unparen(sel.X).(*ast.Ident)
-			if _, isPkg := pass.TypesInfo.Uses[id].(*types.PkgName); (!isID || !isPkg) && isTaintedExpr(pass, lt, sel.X) {
-				return true
-			}
-		}
-		return slices.ContainsFunc(x.Args, func(a ast.Expr) bool { return isTaintedExpr(pass, lt, a) })
-	case *ast.UnaryExpr:
-		return isTaintedExpr(pass, lt, x.X)
-	case *ast.StarExpr:
-		return isTaintedExpr(pass, lt, x.X)
-	case *ast.BinaryExpr:
-		return isTaintedExpr(pass, lt, x.X) || isTaintedExpr(pass, lt, x.Y)
-	case *ast.IndexExpr:
-		return isTaintedExpr(pass, lt, x.X) || isTaintedExpr(pass, lt, x.Index)
-	case *ast.SliceExpr:
-		return isTaintedExpr(pass, lt, x.X) || isTaintedExpr(pass, lt, x.Low) || isTaintedExpr(pass, lt, x.High) || isTaintedExpr(pass, lt, x.Max)
-	case *ast.TypeAssertExpr:
-		return isDataType(pass.TypesInfo.TypeOf(x)) || isTaintedExpr(pass, lt, x.X)
-	case *ast.CompositeLit:
-		return isDataType(pass.TypesInfo.TypeOf(x)) || slices.ContainsFunc(x.Elts, func(elt ast.Expr) bool { return isTaintedExpr(pass, lt, elt) })
-	case *ast.KeyValueExpr:
-		return isTaintedExpr(pass, lt, x.Key) || isTaintedExpr(pass, lt, x.Value)
-	}
-	return false
-}
-
-func isTaintedErr(pass *analysis.Pass, lt *localTaint, e ast.Expr) bool {
-	if isQuotingErr(pass, lt, e) {
-		return true
-	}
-	switch x := ast.Unparen(e).(type) {
-	case *ast.Ident:
-		if v := directVar(pass, x); v != nil && isErrorType(v.Type()) {
-			return lt.errVars[v]
-		}
-		return isTaintedExpr(pass, lt, x)
-	case *ast.CallExpr:
-		if fn := callee(pass, x); fn != nil && fn.Pkg() != nil {
-			if isFunc(fn, "fmt", "Errorf") {
-				return slices.ContainsFunc(x.Args, func(a ast.Expr) bool {
-					return isErrorType(pass.TypesInfo.TypeOf(a)) && isTaintedErr(pass, lt, a) || !isErrorType(pass.TypesInfo.TypeOf(a)) && isTaintedExpr(pass, lt, a)
-				})
-			}
-			if isFunc(fn, "errors", "New") && len(x.Args) == 1 {
-				return isTaintedExpr(pass, lt, x.Args[0])
-			}
-			if isFunc(fn, "errors", "Join") || isCauseSink(fn, len(x.Args)) {
-				return slices.ContainsFunc(x.Args, func(a ast.Expr) bool { return isTaintedErr(pass, lt, a) })
-			}
-		}
-		return slices.ContainsFunc(x.Args, func(a ast.Expr) bool { return isErrorType(pass.TypesInfo.TypeOf(a)) && isTaintedErr(pass, lt, a) })
-	case *ast.UnaryExpr:
-		return isTaintedErr(pass, lt, x.X)
-	case *ast.StarExpr:
-		return isTaintedErr(pass, lt, x.X)
-	case *ast.TypeAssertExpr:
-		return isTaintedErr(pass, lt, x.X)
-	}
-	return false
-}
-
-func isQuotingErr(pass *analysis.Pass, lt *localTaint, e ast.Expr) bool {
-	switch x := ast.Unparen(e).(type) {
-	case *ast.Ident:
-		return lt.quotingVars[directVar(pass, x)]
-	case *ast.CallExpr:
-		return isQuotingParser(callee(pass, x))
-	}
-	return false
 }

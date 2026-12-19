@@ -6,12 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"net/netip"
+	"net/url"
 	"strconv"
 	"time"
 	"unicode/utf8"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -19,6 +23,7 @@ import (
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/process/config"
+	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
@@ -28,6 +33,17 @@ import (
 const prefix = "table "
 
 type size int64
+
+var (
+	pkgSecret string
+	pkgConst  = dberr.ConstMsg(pkgSecret) // want `the message of an error or a log line is a constant`
+	pkgErr    = dberr.New(1, pkgSecret)   // want `the message of an error or a log line is a constant`
+	pkgFn     = func(s string) error {
+		_ = dberr.New(1, s) // want `the message of an error or a log line is a constant`
+		_, perr := strconv.Atoi(s)
+		return perr // want `raw error from a quoting stdlib parser`
+	}
+)
 
 func errorsOfTheServer(name string, n int, err error) {
 	_ = dberr.New(1, "the table does not exist")
@@ -67,6 +83,24 @@ func dataValues(ctx context.Context, l *logging.Logger, v types.Value, p *osmiav
 type box struct {
 	safe int64
 	bad  int64
+}
+
+func (b box) GetBad() int64 { return b.bad }
+
+type myErr struct {
+	msg string
+	err error
+}
+
+func (e *myErr) Error() string { return e.msg }
+
+type strErr string
+
+func (e strErr) Error() string { return string(e) }
+
+type errHolder struct {
+	safeErr error
+	err     error
 }
 
 func localTaintFlows(ctx context.Context, l *logging.Logger, v types.Value, p *osmiav1.Value) {
@@ -218,10 +252,147 @@ func typedTexts(name string, n int64, u uint64, id dberr.Ident, m dberr.Msg, ms 
 func serverStartedAndFieldMsg(cfg config.Config, v types.Value, m dberr.Msg, name string) {
 	_ = events.ServerStarted(m, m, cfg.Settings())
 	badCfg := config.Config{Listen: v.AsString()}
-	_ = events.ServerStarted(m, m, badCfg.Settings()) // want `an argument of an error or a log line is a constant`
+	_ = events.ServerStarted(m, m, badCfg.Settings()) // want `is not the data of a value`
 	other := func() []slog.Attr { return nil }
 	_ = events.ServerStarted(m, m, other()) // want `an argument of an error or a log line is a constant`
 	_ = dberr.New(1, "x", dberr.FieldMsg(2, m))
 	_ = dberr.New(1, "x", dberr.FieldMsg(2, dberr.Sprintf("ok")))
 	_ = dberr.New(1, "x", dberr.FieldMsg(2, dberr.Sprintf("bad %s", name))) // want `an argument of an error or a log line is a constant`
+}
+
+func bypassRegressionChecks(ctx context.Context, v types.Value, sec config.Secret, ev logentry.StreamEvent, hdr http.Header, h *halt.Halter, raw string, bdata []byte) {
+	// Method-value calls.
+	getInt := v.AsInt64
+	_ = dberr.New(1, fmt.Sprintf("mv %d", getInt())) // want `is not the data of a value`
+	getSec := sec.Value
+	_ = fmt.Errorf("sec %s", getSec()) // want `is not the data of a value`
+
+	// Field-taint whole-struct, method receiver, pointer aliasing, and error-to-any.
+	b := box{safe: 7, bad: v.AsInt64()}
+	_ = dberr.New(1, fmt.Sprintf("safe %d", b.safe))
+	_ = fmt.Errorf("box %+v", b)                        // want `is not the data of a value`
+	_ = dberr.New(1, fmt.Sprintf("boxm %d", b.GetBad())) // want `is not the data of a value`
+	p := &b
+	_ = dberr.New(1, fmt.Sprintf("ptr safe %d", p.safe))
+	_ = dberr.New(1, fmt.Sprintf("ptr bad %d", p.bad)) // want `is not the data of a value`
+	_, perr := strconv.ParseInt(raw, 10, 64)
+	var a any = perr
+	_ = fmt.Errorf("any %v", a) // want `is not the data of a value`
+
+	// Indexed and dereferenced LHS writes.
+	xs := make([]int64, 1)
+	xs[0] = v.AsInt64()
+	_ = dberr.New(1, fmt.Sprintf("xs %d", xs[0])) // want `is not the data of a value`
+	mp := map[string]int64{}
+	mp["k"] = v.AsInt64()
+	_ = dberr.New(1, fmt.Sprintf("mp %d", mp["k"])) // want `is not the data of a value`
+	var n int64
+	ptr := &n
+	*ptr = v.AsInt64()
+	_ = dberr.New(1, fmt.Sprintf("deref lhs %d", *ptr)) // want `is not the data of a value`
+	errs := make([]error, 1)
+	badErr := errors.New(v.AsString()) // want `is not the data of a value`
+	errs[0] = badErr
+	_ = dberr.Internal(errs[0]) // want `is not the data of a value`
+
+	// Custom errors and indirect tainted errors across cause sinks.
+	var eh errHolder
+	eh.err = badErr
+	eh.safeErr = errors.New("safe")
+	_ = dberr.Internal(eh.safeErr)
+	_ = dberr.Internal(&myErr{msg: v.AsString()}) // want `is not the data of a value`
+	_ = diskerr.Defect(eh.err)                    // want `is not the data of a value`
+	_ = diskerr.Outside(errs[0])                  // want `is not the data of a value`
+	_ = h.Stop(ctx, strErr(v.AsString()))         // want `is not the data of a value`
+	errFn := func() error { return errors.New(v.AsString()) } // want `is not the data of a value`
+	_ = halt.Record(errFn())                                  // want `is not the data of a value`
+	_ = fmt.Errorf("wrap custom: %w", strErr(v.AsString()))   // want `is not the data of a value`
+	_ = fmt.Errorf("wrap field: %w", eh.err)                  // want `is not the data of a value`
+	_ = fmt.Errorf("wrap lit: %w", &myErr{msg: v.AsString()}) // want `is not the data of a value`
+
+	// Closure def-use via var ValueSpec, naked return, and variadic params.
+	var fnVal = func(x int64) {
+		_ = dberr.New(1, fmt.Sprintf("var fn %d", x)) // want `is not the data of a value`
+	}
+	fnVal(v.AsInt64())
+	var fnNaked = func() (out int64) {
+		out = v.AsInt64()
+		return
+	}
+	_ = dberr.New(1, fmt.Sprintf("naked fn %d", fnNaked())) // want `is not the data of a value`
+	fnVar := func(fixed int64, rest ...int64) {
+		_ = dberr.New(1, fmt.Sprintf("fixed %d", fixed))
+		_ = dberr.New(1, fmt.Sprintf("rest %d", rest[0])) // want `is not the data of a value`
+	}
+	fnVar(1, 2, v.AsInt64())
+
+	// StreamHeader.Name and net/http.Header.
+	_ = fmt.Errorf("hdr name %s", ev.Headers[0].Name)          // want `is not the data of a value`
+	_ = fmt.Errorf("hdr val %v", hdr.Values("Authorization"))  // want `is not the data of a value`
+	_ = fmt.Errorf("hdr map %v", hdr["Authorization"])         // want `is not the data of a value`
+	_ = fmt.Errorf("hdr get %s", hdr.Get("Authorization"))     // want `is not the data of a value`
+	_ = bdata
+}
+
+func nakedQuotingReturn(raw string) (err error) {
+	_, err = strconv.Atoi(raw)
+	return // want `raw error from a quoting stdlib parser`
+}
+
+func nakedQuotingClosure(raw string) error {
+	fn := func() (err error) {
+		_, err = strconv.Atoi(raw)
+		return // want `raw error from a quoting stdlib parser`
+	}
+	return fn() // want `raw error from a quoting stdlib parser`
+}
+
+func quotingPropagation(raw string) error {
+	_, perr := strconv.Atoi(raw)
+	var a any = perr
+	return a.(error) // want `raw error from a quoting stdlib parser`
+}
+
+func quotingFieldAndIndex(raw string, pick bool) error {
+	_, perr := strconv.Atoi(raw)
+	var eh errHolder
+	eh.err = perr
+	if pick {
+		return eh.err // want `raw error from a quoting stdlib parser`
+	}
+	errs := make([]error, 1)
+	errs[0] = perr
+	return errs[0] // want `raw error from a quoting stdlib parser`
+}
+
+func extraQuotingParsers(u *url.URL, raw string, data []byte, pick int) error {
+	var tm time.Time
+	var addr netip.Addr
+	var ap netip.AddrPort
+	var pfx netip.Prefix
+	switch pick {
+	case 0:
+		_, err := u.Parse(raw)
+		return err // want `raw error from a quoting stdlib parser`
+	case 1:
+		_, err := url.QueryUnescape(raw)
+		return err // want `raw error from a quoting stdlib parser`
+	case 2:
+		_, err := url.PathUnescape(raw)
+		return err // want `raw error from a quoting stdlib parser`
+	case 3:
+		return tm.UnmarshalText(data) // want `raw error from a quoting stdlib parser`
+	case 4:
+		return tm.UnmarshalJSON(data) // want `raw error from a quoting stdlib parser`
+	case 5:
+		return addr.UnmarshalText(data) // want `raw error from a quoting stdlib parser`
+	case 6:
+		return ap.UnmarshalText(data) // want `raw error from a quoting stdlib parser`
+	default:
+		return pfx.UnmarshalText(data) // want `raw error from a quoting stdlib parser`
+	}
+}
+
+func forgeSyntaxIdent(raw string) dberr.Ident {
+	return dberr.IdentOf(syntax.Ident{Name: raw}) // want `a value of a type that implements dberr.Named is made only in its own package`
 }

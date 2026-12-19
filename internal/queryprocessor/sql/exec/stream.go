@@ -32,8 +32,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
-func init() { register((*run).streamScan) }
-
 // streamScan runs the StreamScan n: it reads the events of its Stream in
 // the range that the values of its bounds give for the row left of the
 // items of FROM before it, and passes each event as a row. A read of every

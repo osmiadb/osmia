@@ -63,7 +63,6 @@ func Encode(v types.Value, t types.Type) *osmiav1.Value {
 		return &osmiav1.Value{Kind: &osmiav1.Value_Null{Null: structpb.NullValue_NULL_VALUE}}
 	}
 	// A Nominal value has the kind of its base type, which ValueType gave.
-	//exhaustive:ignore
 	switch v.Kind() {
 	case types.Bool:
 		return &osmiav1.Value{Kind: &osmiav1.Value_BoolValue{BoolValue: v.AsBool()}}
@@ -115,6 +114,7 @@ func Encode(v types.Value, t types.Type) *osmiav1.Value {
 			out[i] = &osmiav1.MapEntry{Key: Encode(k, t.Key()), Value: Encode(e, t.Value())}
 		}
 		return &osmiav1.Value{Kind: &osmiav1.Value_MapValue{MapValue: &osmiav1.MapValue{Entries: out}}}
+	case types.Nominal:
 	}
 	panic(fmt.Sprintf("wirevalue: a value has the kind %s, which has no Value of osmia.v1", v.Kind()))
 }

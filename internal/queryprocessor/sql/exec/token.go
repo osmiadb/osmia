@@ -128,7 +128,6 @@ func appendTypedValue(dst []byte, v types.Value) []byte {
 	if v.IsNull() {
 		return append(dst, valTagNull)
 	}
-	//exhaustive:ignore
 	switch v.Kind() {
 	case types.Bool:
 		if v.AsBool() {
@@ -204,6 +203,7 @@ func appendTypedValue(dst []byte, v types.Value) []byte {
 			dst = appendTypedValue(dst, e)
 		}
 		return dst
+	case types.Nominal:
 	}
 	return append(dst, valTagNull)
 }

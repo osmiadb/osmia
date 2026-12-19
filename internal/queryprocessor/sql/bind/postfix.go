@@ -88,7 +88,6 @@ func (b binder) compilePostfix(e *syntax.Fold, sc *scope) (*Expr, error) {
 	}
 	for _, s := range e.Steps {
 		if h != nil {
-			//exhaustive:ignore
 			switch s.Op {
 			case syntax.OpField:
 				x, h, err = b.followLinkStep(h, s.Name, e.Depth, sc)
@@ -105,7 +104,9 @@ func (b binder) compilePostfix(e *syntax.Fold, sc *scope) (*Expr, error) {
 				}
 				h = nil
 				typ = x.typ
-			default:
+			case syntax.OpAdd, syntax.OpSub, syntax.OpMul, syntax.OpDiv, syntax.OpMod,
+				syntax.OpEq, syntax.OpNe, syntax.OpLt, syntax.OpLe, syntax.OpGt, syntax.OpGe,
+				syntax.OpDistinct, syntax.OpNotDistinct, syntax.OpJSON, syntax.OpJSONText, syntax.OpIndex:
 				return nil, bareLinkError(h)
 			}
 			continue
@@ -145,7 +146,6 @@ func postfixDefaultName(e *syntax.Fold) string {
 			return ""
 		}
 	}
-	//exhaustive:ignore
 	switch e.Steps[last].Op {
 	case syntax.OpField:
 		return e.Steps[last].Name.Name
@@ -154,7 +154,10 @@ func postfixDefaultName(e *syntax.Fold) string {
 			return ref.Parts[len(ref.Parts)-1].Name
 		}
 		return e.Steps[last-1].Name.Name
-	default:
+	case syntax.OpAdd, syntax.OpSub, syntax.OpMul, syntax.OpDiv, syntax.OpMod,
+		syntax.OpEq, syntax.OpNe, syntax.OpLt, syntax.OpLe, syntax.OpGt, syntax.OpGe,
+		syntax.OpDistinct, syntax.OpNotDistinct, syntax.OpJSON, syntax.OpJSONText, syntax.OpIndex:
 		return ""
 	}
+	return ""
 }

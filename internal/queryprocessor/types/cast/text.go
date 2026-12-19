@@ -20,8 +20,6 @@ import (
 // TIMESTAMP is in UTC. Format panics for a value of another kind.
 func Format(v types.Value, t types.Type) string {
 	t = t.ValueType()
-	// The other kinds have no text form.
-	//exhaustive:ignore
 	switch v.Kind() {
 	case types.Bool:
 		return numeric.FormatBool(v.AsBool())
@@ -49,6 +47,7 @@ func Format(v types.Value, t types.Type) string {
 		return v.AsString()
 	case types.JSON:
 		return v.AsJSON()
+	case types.Bytes, types.Array, types.Struct, types.Map, types.Nominal:
 	}
 	panic(fmt.Sprintf("cast: a value of the kind %s has no text form", v.Kind()))
 }
@@ -78,8 +77,6 @@ func Parse(s string, t types.Type) (types.Value, error) {
 // parse reads the text s as a value of the type t, as Parse does, and t is
 // not Nominal.
 func parse(s string, t types.Type) (types.Value, error) {
-	// The other kinds have no text form.
-	//exhaustive:ignore
 	switch t.Kind() {
 	case types.Bool:
 		b, err := numeric.ParseBool(s)
@@ -151,6 +148,7 @@ func parse(s string, t types.Type) (types.Value, error) {
 			return types.Value{}, types.ValueError(err)
 		}
 		return types.JSONValue(doc), nil
+	case types.Array, types.Struct, types.Map, types.Nominal:
 	}
 	panic(fmt.Sprintf("cast: the type %s has no text form", t))
 }

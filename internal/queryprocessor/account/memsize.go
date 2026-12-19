@@ -76,7 +76,6 @@ func ValueMemorySize(v types.Value) int {
 	if v.IsNull() {
 		return n
 	}
-	//exhaustive:ignore
 	switch v.Kind() {
 	case types.String:
 		n += len(v.AsString())
@@ -100,6 +99,8 @@ func ValueMemorySize(v types.Value) int {
 			n += ValueMemorySize(f)
 		}
 		return n
+	case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
+		types.UUID, types.Timestamp, types.Date, types.Interval, types.Nominal:
 	}
 	return n
 }
@@ -143,10 +144,11 @@ func GroupMemorySize(keys []types.Value, aggregates, distinctAggregates int) int
 // of the type t that is not NULL: whether t is no STRING, BYTES, JSON,
 // Array, Map, or Struct.
 func FixedSize(t types.Type) bool {
-	//exhaustive:ignore
 	switch t.ValueType().Kind() {
 	case types.String, types.Bytes, types.JSON, types.Array, types.Map, types.Struct:
 		return false
+	case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
+		types.UUID, types.Timestamp, types.Date, types.Interval, types.Nominal:
 	}
 	return true
 }
@@ -156,7 +158,6 @@ func FixedSize(t types.Type) bool {
 // documents with equal content can have texts of different lengths.
 func EqualSize(t types.Type) bool {
 	t = t.ValueType()
-	//exhaustive:ignore
 	switch t.Kind() {
 	case types.JSON:
 		return false
@@ -170,6 +171,9 @@ func EqualSize(t types.Type) bool {
 				return false
 			}
 		}
+	case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
+		types.String, types.Bytes, types.UUID, types.Timestamp, types.Date,
+		types.Interval, types.Nominal:
 	}
 	return true
 }

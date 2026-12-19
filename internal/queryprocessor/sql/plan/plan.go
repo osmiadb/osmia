@@ -19,8 +19,9 @@
 //
 //   - query.go: the order of the steps, ORDER BY, LIMIT, and the items of
 //     the SELECT.
-//   - from.go: the items of FROM, their joins, and WHERE. The file of each
-//     kind of source of an item registers the function that gives its node.
+//   - from.go: the items of FROM, their joins, and WHERE. source dispatches
+//     each kind of FROM source at compile time via bind.SourceHandlers and
+//     bind.MatchSource.
 //   - scan.go: the scan of a table, and the choice of its range.
 //     scan_keys.go derives the ranges of a primary key or a UNIQUE key,
 //     scan_bitmap.go the bitmap predicate of one table and its reads, and
@@ -43,6 +44,8 @@
 //     column-dependency tables).
 //   - Build-only state (such as raw Project items and SubqueryMeta) lives in
 //     the builder local to Build and is never stored on finished Plan structs.
+//   - Every production Node type has one field in NodeHandlers and one case in
+//     MatchNode (walk.go).
 package plan
 
 import (
@@ -792,31 +795,25 @@ func pageOf(p Plan) *PagePlan {
 // of its subqueries.
 func walkPlan(p Plan) *walk {
 	var w walk
+	var roots []Node
 	switch p := p.(type) {
 	case *Select:
 		for _, r := range p.Runs() {
-			w.node(r.Root)
+			roots = append(roots, r.Root)
 		}
 	case *Insert:
-		if p.Source != nil {
-			w.node(p.Source)
-		}
+		roots = append(roots, p.Source)
 	case *Emit:
-		if p.Source != nil {
-			w.node(p.Source)
-		}
+		roots = append(roots, p.Source)
 	case *InsertDeadLetters:
-		if p.Source != nil {
-			w.node(p.Source)
-		}
+		roots = append(roots, p.Source)
 	case *Update:
 		w.scans = append(w.scans, &p.Scan)
 	case *Delete:
 		w.scans = append(w.scans, &p.Scan)
 	}
-	for _, n := range Subqueries(p) {
-		w.node(n)
-	}
+	roots = append(roots, Subqueries(p)...)
+	Walk(w.visit, roots...)
 	return &w
 }
 
@@ -828,34 +825,25 @@ func optionalScans(p Plan) map[Node]bool {
 		return nil
 	}
 	sub := s.subplans()
-	var w walk
+	var roots []Node
 	for i, n := range sub.Subqueries {
 		if sub.optional[i] {
-			w.node(n)
+			roots = append(roots, n)
 		}
 	}
-	return w.seen
+	return Reachable(roots...)
 }
 
 // walk collects the scans of the nodes of a plan.
 type walk struct {
-	seen        map[Node]bool
 	scans       []*Scan
 	streams     []*StreamScan
 	deadLetters []*DeadLetterScan
 	unsettled   []*UnsettledScan
 }
 
-// node collects the scans of the node n and of the nodes under it, unless
-// the walk was at n before.
-func (w *walk) node(n Node) {
-	if w.seen[n] {
-		return
-	}
-	if w.seen == nil {
-		w.seen = map[Node]bool{}
-	}
-	w.seen[n] = true
+// visit records n if it is a scan node.
+func (w *walk) visit(n Node) {
 	switch n := n.(type) {
 	case *Scan:
 		w.scans = append(w.scans, n)
@@ -865,8 +853,5 @@ func (w *walk) node(n Node) {
 		w.deadLetters = append(w.deadLetters, n)
 	case *UnsettledScan:
 		w.unsettled = append(w.unsettled, n)
-	}
-	for _, in := range n.Inputs() {
-		w.node(in)
 	}
 }

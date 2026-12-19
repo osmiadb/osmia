@@ -9,8 +9,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-func init() { register((*run).group) }
-
 // group is a group of the rows of a Group: the values of its keys, the
 // state of each aggregate over its rows, and the set of the values that
 // each aggregate with DISTINCT took.

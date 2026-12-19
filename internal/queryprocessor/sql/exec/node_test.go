@@ -58,7 +58,11 @@ func fixed(vs ...int64) *probe {
 }
 
 func init() {
-	register(func(r *run, n *probe, env *bind.Env, left []types.Value, out emit) error {
+	testNodeRunners = append(testNodeRunners, func(r *run, node plan.Node, env *bind.Env, left []types.Value, out emit) (bool, error) {
+		n, ok := node.(*probe)
+		if !ok {
+			return false, nil
+		}
 		n.starts++
 		if n.trace {
 			n.envs = append(n.envs, *env)
@@ -71,20 +75,20 @@ func init() {
 			n.lefts = append(n.lefts, slices.Clone(left))
 		}
 		if err := r.acct.Hold(n.hold); err != nil {
-			return err
+			return true, err
 		}
 		if q, ok := n.query.Get(); ok {
 			if err := env.Queries.Run(q, left, env, func([]types.Value, int) (bool, error) { return true, nil }); err != nil {
-				return err
+				return true, err
 			}
 		}
 		for _, row := range n.rows(left) {
 			n.passed++
 			if more, err := out(row, n.size); err != nil || !more {
-				return err
+				return true, err
 			}
 		}
-		return n.err
+		return true, n.err
 	})
 }
 
@@ -141,8 +145,7 @@ func text(row []types.Value) string {
 type unknown struct{ plan.OneRow }
 
 // The executor runs a node with the function of its type. A node with no
-// function fails the statement, and a second function for one type stops
-// the program at its start.
+// function fails the statement.
 func TestTheExecutorRunsANodeWithTheFunctionOfItsType(t *testing.T) {
 	r := newRunOf(t)
 	if got := collect(t, r, &plan.OneRow{}); !slices.Equal(got, []string{"/0"}) {
@@ -152,12 +155,6 @@ func TestTheExecutorRunsANodeWithTheFunctionOfItsType(t *testing.T) {
 	if err == nil || errors.As(err, new(*dberr.Error)) {
 		t.Errorf("the run of a node with no function = %v, want an error that is no error of a request", err)
 	}
-	defer func() {
-		if recover() == nil {
-			t.Error("a second function for the node OneRow did not stop the program")
-		}
-	}()
-	register((*run).oneRow)
 }
 
 // A join runs each item again for each row of the items before it, with

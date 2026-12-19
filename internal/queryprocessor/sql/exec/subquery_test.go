@@ -136,11 +136,15 @@ func frames(env *bind.Env) string {
 }
 
 func init() {
-	register(func(r *run, n *again, env *bind.Env, _ []types.Value, out emit) error {
+	testNodeRunners = append(testNodeRunners, func(r *run, node plan.Node, env *bind.Env, _ []types.Value, out emit) (bool, error) {
+		n, ok := node.(*again)
+		if !ok {
+			return false, nil
+		}
 		n.runs++
 		first := n.runs == 1
 		if err := r.acct.Hold(n.hold); err != nil {
-			return err
+			return true, err
 		}
 		n.log = append(n.log, "start "+frames(env))
 		for i, row := range n.rows {
@@ -150,15 +154,15 @@ func init() {
 					return true, nil
 				})
 				if err != nil {
-					return err
+					return true, err
 				}
 				n.log = append(n.log, fmt.Sprintf("after %s %d", frames(env), r.acct.Memory()))
 			}
 			if more, err := out(row, 10); err != nil || !more {
-				return err
+				return true, err
 			}
 		}
-		return nil
+		return true, nil
 	})
 }
 

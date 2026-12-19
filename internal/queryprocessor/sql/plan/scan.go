@@ -163,13 +163,6 @@ func (*Scan) Inputs() []Node { return nil }
 // Width returns the number of the columns of the table.
 func (s *Scan) Width() int { return len(s.Table.Def.Columns) }
 
-func init() {
-	registerSource(func(t *bind.Table, item bind.FromItem, at Place, ctx fromContext) Node {
-		scan := buildScan(*t, item.At, ctx.where, ctx.order, ctx.paginated, at)
-		return &scan
-	})
-}
-
 // ScanRead names one key or single-column index read of a Scan for both
 // EXPLAIN output and OCC conflict attribution.
 type ScanRead struct {

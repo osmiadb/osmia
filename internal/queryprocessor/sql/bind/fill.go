@@ -3,7 +3,6 @@ package bind
 import (
 	"errors"
 	"fmt"
-	"reflect"
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -152,7 +151,7 @@ func (b binder) fillDateTrunc(f *syntax.Fill, key *syntax.Call, step *syntax.Lit
 		return err
 	}
 	out.Zone = zone.AsOptEval()
-	if !sameSyntax(reflect.ValueOf(key.Args[2]), reflect.ValueOf(f.TimeZone)) {
+	if !syntax.SameExpr(key.Args[2], f.TimeZone) {
 		return fillError(f.TimeZone.Pos(), "TIME ZONE is not the expression of the time zone of date_trunc in the key of GROUP BY")
 	}
 	return nil

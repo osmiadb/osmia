@@ -54,11 +54,10 @@ func ParsePartUnit(name string) (Unit, error) {
 // ParseDateTruncUnit returns the unit of date_trunc of a DATE that name
 // names, in lower case. It fails with INVALID_VALUE for another name.
 func ParseDateTruncUnit(name string) (Unit, error) {
-	// The other units are no unit of a DATE.
-	//exhaustive:ignore
 	switch u := unitNames[name]; u {
 	case UnitYear, UnitQuarter, UnitMonth, UnitWeek:
 		return u, nil
+	case UnitDay, UnitHour, UnitMinute, UnitSecond, UnitDayOfWeek:
 	}
 	return 0, dberr.New(reasons.InvalidValue, "the unit of date_trunc of a DATE is not 'year', 'quarter', 'month', or 'week'")
 }
@@ -66,11 +65,10 @@ func ParseDateTruncUnit(name string) (Unit, error) {
 // ParseDatePartUnit returns the unit of date_part of a DATE that name
 // names, in lower case. It fails with INVALID_VALUE for another name.
 func ParseDatePartUnit(name string) (Unit, error) {
-	// The other units are no unit of a DATE.
-	//exhaustive:ignore
 	switch u := unitNames[name]; u {
 	case UnitYear, UnitQuarter, UnitMonth, UnitDay, UnitDayOfWeek:
 		return u, nil
+	case UnitWeek, UnitHour, UnitMinute, UnitSecond:
 	}
 	return 0, dberr.New(reasons.InvalidValue, "the unit of date_part of a DATE is not 'year', 'quarter', 'month', 'day', or 'dow'")
 }
@@ -196,8 +194,6 @@ func (z Zone) nextShort(u Unit, t Timestamp, size int64) (Timestamp, bool) {
 // day can be after the range of DATE.
 func nextDay(u Unit, first int64) int64 {
 	y, m, _ := civilFromDays(first)
-	// Only the units of a day or longer reach here.
-	//exhaustive:ignore
 	switch u {
 	case UnitYear:
 		return daysFromCivil(y+1, 1, 1)
@@ -207,7 +203,7 @@ func nextDay(u Unit, first int64) int64 {
 		m++
 	case UnitWeek:
 		return first + 7
-	default:
+	case UnitDay, UnitHour, UnitMinute, UnitSecond, UnitDayOfWeek:
 		return first + 1
 	}
 	return daysFromCivil(y+(m-1)/12, (m-1)%12+1, 1)
@@ -217,8 +213,6 @@ func nextDay(u Unit, first int64) int64 {
 // has the day days. Days count from 1970-01-01.
 func firstDay(u Unit, days int64) int64 {
 	y, m, _ := civilFromDays(days)
-	// Only the units of a day or longer reach here.
-	//exhaustive:ignore
 	switch u {
 	case UnitYear:
 		return daysFromCivil(y, 1, 1)
@@ -228,6 +222,7 @@ func firstDay(u Unit, days int64) int64 {
 		return daysFromCivil(y, m, 1)
 	case UnitWeek:
 		return days - (isoWeekday(days) - 1)
+	case UnitDay, UnitHour, UnitMinute, UnitSecond, UnitDayOfWeek:
 	}
 	return days
 }
@@ -268,8 +263,6 @@ func (z Zone) instantOf(wall, sec int64) int64 {
 func DatePart(u Unit, t Timestamp, z Zone) int64 {
 	_, days, secOfDay := t.wallClock(z)
 	y, m, d := civilFromDays(days)
-	// Only the units of ParsePartUnit reach here.
-	//exhaustive:ignore
 	switch u {
 	case UnitYear:
 		return y
@@ -285,6 +278,10 @@ func DatePart(u Unit, t Timestamp, z Zone) int64 {
 		return secOfDay / 60 % 60
 	case UnitSecond:
 		return secOfDay % 60
+	case UnitDayOfWeek:
+		return isoWeekday(days)
+	case UnitWeek:
+		panic("timeval: DatePart called with UnitWeek")
 	}
 	return isoWeekday(days)
 }
@@ -298,8 +295,6 @@ func DateTruncDate(u Unit, d Date) Date { return Date{days: int32(firstDay(u, in
 func DatePartDate(u Unit, d Date) int64 {
 	days := int64(d.days)
 	y, m, day := civilFromDays(days)
-	// Only the units of ParseDatePartUnit reach here.
-	//exhaustive:ignore
 	switch u {
 	case UnitYear:
 		return y
@@ -309,6 +304,10 @@ func DatePartDate(u Unit, d Date) int64 {
 		return m
 	case UnitDay:
 		return day
+	case UnitDayOfWeek:
+		return isoWeekday(days)
+	case UnitWeek, UnitHour, UnitMinute, UnitSecond:
+		panic("timeval: DatePartDate called with invalid unit")
 	}
 	return isoWeekday(days)
 }

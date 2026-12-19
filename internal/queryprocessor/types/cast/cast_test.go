@@ -492,7 +492,6 @@ func TestAValueReadsBackFromItsJSON(t *testing.T) {
 // Map in t has STRING keys.
 func hasJSON(t types.Type) bool {
 	// The other kinds have no part.
-	//exhaustive:ignore
 	switch t.Kind() {
 	case types.Array:
 		return hasJSON(t.Elem())
@@ -504,6 +503,9 @@ func hasJSON(t types.Type) bool {
 				return false
 			}
 		}
+	case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
+		types.String, types.Bytes, types.UUID, types.Timestamp, types.Date,
+		types.Interval, types.JSON, types.Nominal:
 	}
 	return true
 }
@@ -515,7 +517,6 @@ func withoutJSONNull(v types.Value, t types.Type) types.Value {
 		return v
 	}
 	// The other kinds have no part.
-	//exhaustive:ignore
 	switch t.Kind() {
 	case types.JSON:
 		if t.Nullable() && v.AsJSON() == "null" {
@@ -540,6 +541,9 @@ func withoutJSONNull(v types.Value, t types.Type) types.Value {
 			values[i] = withoutJSONNull(values[i], t.Value())
 		}
 		return must(types.MapValue(keys, values))
+	case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
+		types.String, types.Bytes, types.UUID, types.Timestamp, types.Date,
+		types.Interval, types.Nominal:
 	}
 	return v
 }

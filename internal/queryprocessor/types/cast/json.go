@@ -43,7 +43,6 @@ import (
 // from and to name the CAST in the message.
 func jsonable(t, from, to types.Type) error {
 	// The other kinds have no part, and have a value of JSON.
-	//exhaustive:ignore
 	switch t.Kind() {
 	case 0:
 		return mismatch(from, to, "; the value of the parameter does not give its whole type")
@@ -67,6 +66,9 @@ func jsonable(t, from, to types.Type) error {
 				return err
 			}
 		}
+	case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
+		types.String, types.Bytes, types.UUID, types.Timestamp, types.Date,
+		types.Interval, types.JSON:
 	}
 	return nil
 }
@@ -137,7 +139,6 @@ func AppendJSON(b []byte, v types.Value, t types.Type) []byte {
 		return append(b, "null"...)
 	}
 	// The other kinds are numbers in their text forms.
-	//exhaustive:ignore
 	switch v.Kind() {
 	case types.String, types.UUID, types.Timestamp, types.Date, types.Interval:
 		return appendString(b, Format(v, t))
@@ -173,6 +174,8 @@ func AppendJSON(b []byte, v types.Value, t types.Type) []byte {
 			b = AppendJSON(b, value, t.Value())
 		}
 		return append(b, '}')
+	case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
+		types.JSON, types.Nominal:
 	}
 	return append(b, Format(v, t)...)
 }
@@ -183,12 +186,14 @@ func AppendJSON(b []byte, v types.Value, t types.Type) []byte {
 func mapKey(k types.Value, t types.Type) string {
 	// The other kinds are strings in their text forms, numbers, or true and
 	// false: Format gives each.
-	//exhaustive:ignore
 	switch k.Kind() {
 	case types.String:
 		return k.AsString()
 	case types.Bytes:
 		return base64.StdEncoding.EncodeToString([]byte(k.AsBytes()))
+	case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
+		types.UUID, types.Timestamp, types.Date, types.Interval, types.JSON,
+		types.Array, types.Struct, types.Map, types.Nominal:
 	}
 	return Format(k, t)
 }
@@ -259,8 +264,6 @@ func fromJSON(dec *jsontext.Decoder, t types.Type) (types.Value, error) {
 		}
 		return v, types.CheckTenantValue(t, v)
 	}
-	// The other kinds have no value of JSON: jsonable refuses them.
-	//exhaustive:ignore
 	switch t.Kind() {
 	case types.Bool:
 		if k != jsontext.KindTrue && k != jsontext.KindFalse {
@@ -298,6 +301,7 @@ func fromJSON(dec *jsontext.Decoder, t types.Type) (types.Value, error) {
 			return jsonMap(dec, t)
 		}
 		return jsonStruct(dec, t)
+	case types.JSON, types.Nominal:
 	}
 	panic(fmt.Sprintf("cast: the type %s has no value of JSON", t))
 }
@@ -324,8 +328,6 @@ func jsonNumber(text string, t types.Type) (types.Value, error) {
 	if err != nil {
 		return types.Value{}, types.ValueError(err)
 	}
-	// The other kinds are not numeric: the caller passes a numeric type.
-	//exhaustive:ignore
 	switch t.Kind() {
 	case types.Int64:
 		i, err := n.Int64()
@@ -345,12 +347,17 @@ func jsonNumber(text string, t types.Type) (types.Value, error) {
 			return types.Value{}, types.ValueError(err)
 		}
 		return types.DecimalValue(d), nil
+	case types.Float64:
+		f, err := n.Float64()
+		if err != nil {
+			return types.Value{}, types.ValueError(err)
+		}
+		return types.Float64Value(f), nil
+	case types.Bool, types.String, types.Bytes, types.UUID, types.Timestamp,
+		types.Date, types.Interval, types.JSON, types.Array, types.Struct,
+		types.Map, types.Nominal:
 	}
-	f, err := n.Float64()
-	if err != nil {
-		return types.Value{}, types.ValueError(err)
-	}
-	return types.Float64Value(f), nil
+	panic(fmt.Sprintf("cast: the type %s is not numeric", t))
 }
 
 // base64Bytes returns the BYTES that s writes in Base64, with the standard

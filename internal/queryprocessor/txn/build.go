@@ -209,7 +209,6 @@ type columnUse struct {
 // one.
 func (u columnUse) changed(now catalog.Column) bool {
 	// byName uses the type alone.
-	//exhaustive:ignore
 	switch u.part {
 	case byDefault:
 		if !sameExpression(u.column.Default, now.Default) {
@@ -222,6 +221,7 @@ func (u columnUse) changed(now catalog.Column) bool {
 		if (u.column.Generated == nil) != (now.Generated == nil) {
 			return true
 		}
+	case byName:
 	}
 	return !u.column.Type.Identical(now.Type)
 }

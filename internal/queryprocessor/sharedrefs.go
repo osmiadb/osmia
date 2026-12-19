@@ -42,8 +42,23 @@ func batchReferencesShared(b *batchRun, s *snapshot) (bool, error) {
 // walkStmtForShared reports whether stmt can read a SHARED table of cat, as
 // sharedRefs decides.
 func walkStmtForShared(stmt syntax.Statement, cat catalog.Reader) (bool, error) {
+	if stmt == nil {
+		return true, nil
+	}
 	r := &sharedRefs{cat: cat, objects: map[catalog.ObjectID]sharedObject{}, isOrigin: map[catalog.ObjectID]bool{}}
-	r.stmt(stmt)
+	// Check stmt before calling syntax.Walk so an unlisted Statement type
+	// conservatively counts as referencing SHARED tables instead of panicking.
+	if r.visit(stmt) != syntax.WalkContinue {
+		return r.result()
+	}
+	first := true
+	syntax.Walk(stmt, func(n syntax.Node) syntax.WalkAction {
+		if first {
+			first = false
+			return syntax.WalkContinue
+		}
+		return r.visit(n)
+	})
 	return r.result()
 }
 
@@ -290,208 +305,64 @@ func (r *sharedRefs) objectArg(a syntax.Expr) {
 	r.name(name)
 }
 
-// stmt adds the names and the paths of the statement stmt. A statement of a
-// type that it does not list can read any SHARED table.
-func (r *sharedRefs) stmt(stmt syntax.Statement) {
-	switch s := stmt.(type) {
-	case *syntax.Query:
-		r.query(s)
-	case *syntax.Insert:
-		r.written(s.Table)
-		r.objectArg(s.DeadLetters)
-		for _, row := range s.Values {
-			r.exprs(row...)
+// visit records the origins and name paths of node n during syntax.Walk. A
+// statement of a type that it does not list can read any SHARED table.
+func (r *sharedRefs) visit(n syntax.Node) syntax.WalkAction {
+	if r.done() {
+		return syntax.WalkStop
+	}
+	switch n := n.(type) {
+	case syntax.Statement:
+		switch s := n.(type) {
+		case *syntax.Query, *syntax.Cancel, *syntax.Settle, *syntax.SetAutoIncrement,
+			*syntax.SeekConsumer, *syntax.FenceTenant, *syntax.TriggerSchedule, *syntax.DropOutbox:
+		case *syntax.Insert:
+			r.written(s.Table)
+			r.objectArg(s.DeadLetters)
+		case *syntax.Update:
+			r.written(s.Table)
+		case *syntax.Delete:
+			r.name(s.Table)
+			r.objectArg(s.DeadLetters)
+		case *syntax.Redrive:
+			r.objectArg(s.DeadLetters)
+		case *syntax.Emit:
+			r.name(s.Stream)
+		// EXPLAIN runs nothing, START JOB registers a job, and the others take
+		// no expression that a request of a tenant runs: a tenant runs no DDL.
+		case *syntax.Explain, *syntax.StartJob, *syntax.Unparsed,
+			*syntax.TruncateTable, *syntax.TruncateStream, *syntax.TruncateQueue,
+			*syntax.PurgeTenant, *syntax.UnfenceTenant, *syntax.ExtendOn,
+			*syntax.PauseTarget, *syntax.ResumeTarget, *syntax.PauseOutbox,
+			*syntax.CreateSchema, *syntax.DropSchema, *syntax.CreateType, *syntax.DropType,
+			*syntax.CreateTable, *syntax.AlterTable, *syntax.DropTable,
+			*syntax.CreateStream, *syntax.AlterStream, *syntax.DropStream,
+			*syntax.CreateQueue, *syntax.AlterQueue, *syntax.DropQueue,
+			*syntax.CreateConsumer, *syntax.AlterConsumer, *syntax.DropConsumer,
+			*syntax.CreateSchedule, *syntax.AlterSchedule, *syntax.DropSchedule:
+			return syntax.WalkSkip
+		default:
+			r.shared = true
+			return syntax.WalkStop
 		}
-		r.query(s.Query)
-		if s.OnConflict != nil {
-			for _, a := range s.OnConflict.Set {
-				r.expr(a.Value)
-			}
-			r.expr(s.OnConflict.Where)
-		}
-		r.items(s.Returning)
-	case *syntax.Update:
-		r.written(s.Table)
-		for _, a := range s.Set {
-			r.expr(a.Value)
-		}
-		r.exprs(s.Where, s.Limit)
-		r.order(s.OrderBy, s.OrderSwitch)
-		r.items(s.Returning)
-	case *syntax.Delete:
-		r.name(s.Table)
-		r.objectArg(s.DeadLetters)
-		r.exprs(s.DeadLetters, s.Where, s.Limit)
-		r.order(s.OrderBy, s.OrderSwitch)
-		r.items(s.Returning)
-	case *syntax.Redrive:
-		r.objectArg(s.DeadLetters)
-		r.exprs(s.DeadLetters, s.Where, s.Limit)
-		r.items(s.Returning)
-	case *syntax.Emit:
-		r.name(s.Stream)
-		for _, row := range s.Values {
-			r.exprs(row...)
-		}
-		r.exprs(s.OrderingKey, s.Headers, s.Where)
-		if s.Visibility != nil {
-			r.exprs(s.Visibility.Time, s.Visibility.Named)
-		}
-		r.from(s.From)
-		r.order(s.OrderBy, s.OrderSwitch)
-		r.items(s.Returning)
-	case *syntax.Cancel:
-		r.exprs(s.Receipt, s.Name)
-	case *syntax.Settle:
-		r.exprs(s.Receipt, s.Delay, s.Reason)
-	case *syntax.SetAutoIncrement:
-		r.expr(s.Value)
-	case *syntax.SeekConsumer:
-		r.expr(s.Value)
-	case *syntax.FenceTenant:
-		r.expr(s.Replace)
-	case *syntax.TriggerSchedule:
-		r.expr(s.Time)
-		r.items(s.Returning)
-	case *syntax.DropOutbox:
-		r.expr(s.Tenant)
-	// EXPLAIN runs nothing, START JOB registers a job, and the others take
-	// no expression that a request of a tenant runs: a tenant runs no DDL.
-	case *syntax.Explain, *syntax.StartJob, *syntax.Unparsed,
-		*syntax.TruncateTable, *syntax.TruncateStream, *syntax.TruncateQueue,
-		*syntax.PurgeTenant, *syntax.UnfenceTenant, *syntax.ExtendOn,
-		*syntax.PauseTarget, *syntax.ResumeTarget, *syntax.PauseOutbox,
-		*syntax.CreateSchema, *syntax.DropSchema, *syntax.CreateType, *syntax.DropType,
-		*syntax.CreateTable, *syntax.AlterTable, *syntax.DropTable,
-		*syntax.CreateStream, *syntax.AlterStream, *syntax.DropStream,
-		*syntax.CreateQueue, *syntax.AlterQueue, *syntax.DropQueue,
-		*syntax.CreateConsumer, *syntax.AlterConsumer, *syntax.DropConsumer,
-		*syntax.CreateSchedule, *syntax.AlterSchedule, *syntax.DropSchedule:
-	default:
-		r.shared = true
-	}
-}
-
-func (r *sharedRefs) query(q *syntax.Query) {
-	if q == nil {
-		return
-	}
-	for _, cte := range q.With {
-		r.query(cte.Query)
-	}
-	for _, sel := range q.Selects {
-		r.from(sel.From)
-		r.items(sel.Items)
-		r.expr(sel.Where)
-		r.exprs(sel.GroupBy...)
-		if f := sel.Fill; f != nil {
-			r.exprs(f.From, f.To, f.Step, f.TimeZone)
-		}
-		r.expr(sel.Having)
-	}
-	r.order(q.OrderBy, q.OrderSwitch)
-	r.expr(q.Limit)
-}
-
-func (r *sharedRefs) order(order []*syntax.OrderItem, sw *syntax.OrderSwitch) {
-	for _, o := range order {
-		r.expr(o.Expr)
-	}
-	if sw != nil {
-		for _, br := range sw.Branches {
-			for _, o := range br.OrderBy {
-				r.expr(o.Expr)
-			}
-		}
-	}
-}
-
-func (r *sharedRefs) items(items []*syntax.SelectItem) {
-	for _, it := range items {
-		r.expr(it.Expr)
-	}
-}
-
-func (r *sharedRefs) from(f *syntax.From) {
-	if f == nil {
-		return
-	}
-	switch ref := f.First.(type) {
 	case *syntax.TableName:
-		r.name(ref.Name)
+		r.name(n.Name)
+		return syntax.WalkSkip
 	case *syntax.TableFunc:
-		for _, a := range ref.Args {
+		for _, a := range n.Args {
 			r.objectArg(a)
 		}
-		r.exprs(ref.Args...)
-	}
-	if f.Unnest != nil {
-		r.exprs(f.Unnest.Args...)
-	}
-}
-
-func (r *sharedRefs) exprs(exprs ...syntax.Expr) {
-	for _, e := range exprs {
-		r.expr(e)
-	}
-}
-
-func (r *sharedRefs) expr(expr syntax.Expr) {
-	if expr == nil || r.done() {
-		return
-	}
-	switch e := expr.(type) {
 	case *syntax.ColumnRef:
-		r.paths = append(r.paths, namePath{names: identNames(e.Parts)})
-	case *syntax.Unary:
-		r.expr(e.X)
-	case *syntax.Binary:
-		r.exprs(e.L, e.R)
-	case *syntax.Chain:
-		r.exprs(e.Terms...)
+		r.paths = append(r.paths, namePath{names: identNames(n.Parts)})
+		return syntax.WalkSkip
 	case *syntax.Fold:
-		r.fold(e)
-	case *syntax.IsNull:
-		r.expr(e.X)
-	case *syntax.Between:
-		r.exprs(e.X, e.Low, e.High)
-	case *syntax.In:
-		r.expr(e.X)
-		r.exprs(e.List...)
-		r.query(e.Query)
-	case *syntax.Tuple:
-		r.exprs(e.Elems...)
-	case *syntax.Like:
-		r.exprs(e.X, e.Pattern, e.Escape)
-	case *syntax.Case:
-		r.expr(e.Operand)
-		for _, w := range e.Whens {
-			r.exprs(w.Cond, w.Then)
-		}
-		r.expr(e.Else)
-	case *syntax.Cast:
-		r.expr(e.X)
-	case *syntax.Call:
-		r.exprs(e.Args...)
-		r.expr(e.Filter)
-	case *syntax.Optional:
-		r.expr(e.Cond)
-	case *syntax.Exists:
-		r.query(e.Query)
-	case *syntax.Subquery:
-		r.query(e.Query)
-	case *syntax.ArrayLit:
-		r.exprs(e.Elems...)
-	case *syntax.ArrayQuery:
-		r.query(e.Query)
-	case *syntax.StructLit:
-		for _, f := range e.Fields {
-			r.expr(f.X)
-		}
-	case *syntax.MapLit:
-		r.exprs(e.Keys...)
-		r.exprs(e.Values...)
+		r.fold(n)
+		return syntax.WalkSkip
 	}
+	if r.done() {
+		return syntax.WalkStop
+	}
+	return syntax.WalkContinue
 }
 
 // fold adds the paths of the chain e: the names of its first operand and
@@ -502,7 +373,7 @@ func (r *sharedRefs) fold(e *syntax.Fold) {
 	if c, ok := e.First.(*syntax.ColumnRef); ok {
 		p.names = identNames(c.Parts)
 	} else {
-		r.expr(e.First)
+		syntax.Walk(e.First, r.visit)
 	}
 	for _, st := range e.Steps {
 		if st.Op == syntax.OpField {
@@ -512,7 +383,7 @@ func (r *sharedRefs) fold(e *syntax.Fold) {
 		if st.Op == syntax.OpProject {
 			p.items = projectPaths(st.Project)
 		}
-		r.expr(st.Y)
+		syntax.Walk(st.Y, r.visit)
 		r.paths = append(r.paths, p)
 		p = namePath{}
 	}

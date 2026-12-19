@@ -7,8 +7,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-func init() { register((*run).unnest) }
-
 // unnest runs the Unnest n: it evaluates the Array for the row left of the
 // items of FROM before the item, and passes one row for each element, in
 // the order of the elements. When n.Unpack is true, each Struct element's

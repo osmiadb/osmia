@@ -2,7 +2,6 @@ package bind
 
 import (
 	"fmt"
-	"reflect"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -167,7 +166,7 @@ func (g *grouping) key(e syntax.Expr) *Expr {
 // statement writes as the expression e, or nil.
 func (g *grouping) written(e syntax.Expr) *Expr {
 	for i, k := range g.keys {
-		if _, isLocal := g.query.Keys[i].LocalSlot(); !isLocal && sameSyntax(reflect.ValueOf(k), reflect.ValueOf(e)) {
+		if _, isLocal := g.query.Keys[i].LocalSlot(); !isLocal && syntax.SameExpr(k, e) {
 			key := g.query.Keys[i]
 			return column(i, 0, key.name, key.typ)
 		}
@@ -248,95 +247,18 @@ func (g *grouping) column(c columnRef, level, at int) (*Expr, error) {
 // subquery.
 func callsAggregate(e syntax.Expr) bool {
 	found := false
-	var walk func(v reflect.Value)
-	walk = func(v reflect.Value) {
-		if found {
-			return
-		}
-		// The other kinds are the values of the nodes, which hold no node.
-		//exhaustive:ignore
-		switch v.Kind() {
-		case reflect.Interface, reflect.Pointer:
-			if v.IsNil() {
-				return
-			}
-			switch n := v.Interface().(type) {
-			case *syntax.Query:
-				return
-			case *syntax.Call:
-				f, ok := functions.Lookup(lowerASCII(n.Name.Name))
-				found = ok && f.Kind() == functions.KindAggregate
-			}
-			walk(v.Elem())
-		case reflect.Struct:
-			for i := range v.NumField() {
-				walk(v.Field(i))
-			}
-		case reflect.Slice:
-			for i := range v.Len() {
-				walk(v.Index(i))
-			}
-		default:
-		}
-	}
-	walk(reflect.ValueOf(e))
-	return found
-}
-
-// sameSyntax reports whether a and b are the same part of the syntax of a
-// statement at two places: the same nodes, with the same operators, names,
-// and literals, at any offsets and levels of nesting. A name in quotes is
-// the name without them when both read the same names: a name with
-// uppercase letters in quotes is not the same name without quotes. The
-// name of a function does not depend on case, and two occurrences of a
-// parameter are the same parameter.
-func sameSyntax(a, b reflect.Value) bool {
-	if a.Kind() != b.Kind() {
-		return false
-	}
-	// The other kinds are the values of the nodes, which Equal compares.
-	//exhaustive:ignore
-	switch a.Kind() {
-	case reflect.Interface, reflect.Pointer:
-		if a.IsNil() || b.IsNil() {
-			return a.IsNil() == b.IsNil()
-		}
-		if a.Elem().Type() != b.Elem().Type() {
-			return false
-		}
-		switch na := a.Interface().(type) {
-		case *syntax.Ident:
-			nb := b.Interface().(*syntax.Ident)
-			return na.Name == nb.Name && readsName(na) == readsName(nb)
-		case *syntax.Param:
-			// Each occurrence of a parameter has its own index.
-			return na.Name == b.Interface().(*syntax.Param).Name
+	syntax.Walk(e, func(n syntax.Node) syntax.WalkAction {
+		switch n := n.(type) {
+		case *syntax.Query:
+			return syntax.WalkSkip
 		case *syntax.Call:
-			nb := b.Interface().(*syntax.Call)
-			return lowerASCII(na.Name.Name) == lowerASCII(nb.Name.Name) && na.Star == nb.Star && na.Distinct == nb.Distinct &&
-				sameSyntax(reflect.ValueOf(na.Args), reflect.ValueOf(nb.Args)) &&
-				sameSyntax(reflect.ValueOf(na.Filter), reflect.ValueOf(nb.Filter))
-		}
-		return sameSyntax(a.Elem(), b.Elem())
-	case reflect.Struct:
-		for i := range a.NumField() {
-			// At is the offset of a node, and Depth its level of nesting.
-			if name := a.Type().Field(i).Name; name != "At" && name != "Depth" && !sameSyntax(a.Field(i), b.Field(i)) {
-				return false
+			f, ok := functions.Lookup(lowerASCII(n.Name.Name))
+			if ok && f.Kind() == functions.KindAggregate {
+				found = true
+				return syntax.WalkStop
 			}
 		}
-		return true
-	case reflect.Slice:
-		if a.Len() != b.Len() {
-			return false
-		}
-		for i := range a.Len() {
-			if !sameSyntax(a.Index(i), b.Index(i)) {
-				return false
-			}
-		}
-		return true
-	default:
-		return a.Equal(b)
-	}
+		return syntax.WalkContinue
+	})
+	return found
 }

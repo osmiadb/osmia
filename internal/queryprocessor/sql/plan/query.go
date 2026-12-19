@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"fmt"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/opt"
@@ -194,22 +195,57 @@ func (b *builder) pagedRoot(q *bind.Query) (Node, *PagePlan) {
 		Items:      bind.AsEvalSlice(q.Items),
 		StoredItem: stored,
 	}
-	switch n := scanNode.(type) {
-	case *StreamScan:
-		page.Stream = streamPage(n, where, q.Order)
-		page.KeyOrder = page.Stream.keyOrder(q.Order)
-	case *DeadLetterScan:
-		page.DeadLetters = deadLetterPage(n, q.Order)
-		page.KeyOrder = page.DeadLetters.keyOrder(q.Order)
-	case *UnsettledScan:
-		page.Unsettled = unsettledPage(n, q.Order)
-		page.KeyOrder = page.Unsettled.keyOrder(q.Order)
-	default:
-		page.Scan = scanNode.(*Scan)
-		page.KeyOrder = keyOrderMatch(q.Order, rows, true)
-		_, page.OneCol = page.Scan.keyOrder()
-	}
+	MatchNode(scanNode, pagedRootArgs{page: page, where: where, order: q.Order, rows: rows}, &pagedRootHandlers)
 	return b.newProject(rows, q.Items), page
+}
+
+type pagedRootArgs struct {
+	page  *PagePlan
+	where *bind.Expr
+	order []bind.SortKey
+	rows  Node
+}
+
+func badPagedNode(_ pagedRootArgs, n Node) struct{} {
+	panic(fmt.Sprintf("plan: unexpected paginated scan node %T", n))
+}
+
+var pagedRootHandlers = NodeHandlers[pagedRootArgs, struct{}]{
+	StreamScan: func(a pagedRootArgs, n *StreamScan) struct{} {
+		a.page.Stream = streamPage(n, a.where, a.order)
+		a.page.KeyOrder = a.page.Stream.keyOrder(a.order)
+		return struct{}{}
+	},
+	DeadLetterScan: func(a pagedRootArgs, n *DeadLetterScan) struct{} {
+		a.page.DeadLetters = deadLetterPage(n, a.order)
+		a.page.KeyOrder = a.page.DeadLetters.keyOrder(a.order)
+		return struct{}{}
+	},
+	UnsettledScan: func(a pagedRootArgs, n *UnsettledScan) struct{} {
+		a.page.Unsettled = unsettledPage(n, a.order)
+		a.page.KeyOrder = a.page.Unsettled.keyOrder(a.order)
+		return struct{}{}
+	},
+	Scan: func(a pagedRootArgs, n *Scan) struct{} {
+		a.page.Scan = n
+		a.page.KeyOrder = keyOrderMatch(a.order, a.rows, true)
+		_, a.page.OneCol = a.page.Scan.keyOrder()
+		return struct{}{}
+	},
+	OneRow:      func(a pagedRootArgs, n *OneRow) struct{} { return badPagedNode(a, n) },
+	Filter:      func(a pagedRootArgs, n *Filter) struct{} { return badPagedNode(a, n) },
+	Sort:        func(a pagedRootArgs, n *Sort) struct{} { return badPagedNode(a, n) },
+	Limit:       func(a pagedRootArgs, n *Limit) struct{} { return badPagedNode(a, n) },
+	Project:     func(a pagedRootArgs, n *Project) struct{} { return badPagedNode(a, n) },
+	Materialize: func(a pagedRootArgs, n *Materialize) struct{} { return badPagedNode(a, n) },
+	SystemView:  func(a pagedRootArgs, n *SystemView) struct{} { return badPagedNode(a, n) },
+	Join:        func(a pagedRootArgs, n *Join) struct{} { return badPagedNode(a, n) },
+	Group:       func(a pagedRootArgs, n *Group) struct{} { return badPagedNode(a, n) },
+	Distinct:    func(a pagedRootArgs, n *Distinct) struct{} { return badPagedNode(a, n) },
+	Union:       func(a pagedRootArgs, n *Union) struct{} { return badPagedNode(a, n) },
+	Unnest:      func(a pagedRootArgs, n *Unnest) struct{} { return badPagedNode(a, n) },
+	WithScan:    func(a pagedRootArgs, n *WithScan) struct{} { return badPagedNode(a, n) },
+	Other:       badPagedNode,
 }
 
 // inKeyOrder reports whether the scan under the node rows gives its rows in
@@ -919,10 +955,10 @@ func readSlotDeps(x *bind.Expr, gates []bind.OptionalID, deps *columnDeps) bool 
 // for a columnar projection to hold: each type but the scalar types of a
 // fixed size.
 func variableSize(t types.Type) bool {
-	//exhaustive:ignore
 	switch t.ValueType().Kind() {
 	case types.Bool, types.Int64, types.Uint64, types.Float64, types.Decimal, types.Timestamp, types.Date, types.Interval, types.UUID:
 		return false
+	case types.String, types.Bytes, types.JSON, types.Array, types.Struct, types.Map, types.Nominal:
 	}
 	return true
 }

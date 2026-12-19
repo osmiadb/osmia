@@ -11,34 +11,14 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-// alterColumns binds the actions of ALTER TABLE on the columns, their names,
-// and their defaults, and the drops of indexes and constraints, into a:
-// ADD COLUMN, DROP COLUMN, RENAME TO, RENAME COLUMN, SET DEFAULT, DROP
-// DEFAULT, DROP INDEX, and DROP CONSTRAINT. Each changes the definitions
-// alone, so the statement takes the same time whatever the number of the
-// rows: the rows keep the values of their columns by the IDs of the
-// columns, which no action changes, and the commit removes the entries of
-// an index or a constraint that the action drops as ranges.
-func (b binder) alterColumns(s *syntax.SchemaAlteration, a *alteration) error {
-	//exhaustive:ignore
-	switch s.Action {
-	case syntax.AlterAddColumn:
-		return b.addColumn(s, a)
-	case syntax.AlterDropColumn:
-		return b.dropColumn(s, a)
-	case syntax.AlterRenameTable:
-		return b.renameTable(s, a)
-	case syntax.AlterRenameColumn:
-		return b.renameColumn(s, a)
-	case syntax.AlterSetDefault, syntax.AlterDropDefault:
-		return b.alterDefault(s, a)
-	case syntax.AlterDropIndex:
-		return dropIndex(s, a)
-	case syntax.AlterDropLink:
-		return b.dropLink(s, a)
-	}
-	return dropConstraint(s, a)
-}
+// The functions in this file bind the actions of ALTER TABLE on the columns,
+// their names, and their defaults, and the drops of indexes, links, and
+// constraints, into a: ADD COLUMN, DROP COLUMN, RENAME TO, RENAME COLUMN, SET
+// DEFAULT, DROP DEFAULT, DROP INDEX, DROP LINK, and DROP CONSTRAINT. Each
+// changes the definitions alone, so the statement takes the same time whatever
+// the number of the rows: the rows keep the values of their columns by the IDs
+// of the columns, which no action changes, and the commit removes the entries
+// of an index or a constraint that the action drops as ranges.
 
 // addColumn binds ADD COLUMN <column definition> into a: the column comes
 // last, with the ID after every ID that the table gave, and with the

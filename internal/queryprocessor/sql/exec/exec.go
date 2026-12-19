@@ -38,9 +38,9 @@
 // bind.EvalExpr, bind.SubqueryRef, bind.PathRef, bind.SemiJoinID,
 // bind.SemiJoinRef, and planned specs.
 //
-// The plan of a query is a tree of nodes, and one function runs the nodes
-// of each type. The file of a node registers its function. The functions
-// are in node.go (the function of a node, and the nodes that no area owns),
+// The plan of a query is a tree of nodes, and node.go dispatches each node
+// type at compile time via plan.NodeHandlers and plan.MatchNode. The functions
+// are in node.go (the dispatcher, and the nodes that no area owns),
 // scan.go, stream.go, join.go, and sort.go. stream.go also runs the
 // statements on the Streams, consumer_dml.go the settlements of the
 // deliveries. fenced_tenants.go checks the fences of the tenants that a read
@@ -802,7 +802,6 @@ func columnPos(cols []catalog.Column, id catalog.ColumnID) int {
 
 func useTypeNominal(tx SchemaUseRecorder, t types.Type) {
 	t = t.NonNull()
-	//exhaustive:ignore
 	switch t.Kind() {
 	case types.Nominal:
 		target := t.NominalTarget()
@@ -818,6 +817,9 @@ func useTypeNominal(tx SchemaUseRecorder, t types.Type) {
 		for _, f := range t.Fields() {
 			useTypeNominal(tx, f.Type)
 		}
+	case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
+		types.String, types.Bytes, types.UUID, types.Timestamp, types.Date,
+		types.Interval, types.JSON:
 	}
 }
 

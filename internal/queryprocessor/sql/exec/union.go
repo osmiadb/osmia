@@ -9,8 +9,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-func init() { register((*run).union) }
-
 // union runs the Union n: it runs its parts in their order, and passes the
 // rows of each. A row of the first Dedup parts passes only when no row
 // before it is equal to it, by types.Identical on each value: those rows are

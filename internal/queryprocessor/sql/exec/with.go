@@ -6,8 +6,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-func init() { register((*run).withScan) }
-
 // withScan runs the WithScan n: it runs the query of WITH again, and passes
 // each row of its result with the size that the query gives the row.
 //

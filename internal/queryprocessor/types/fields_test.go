@@ -27,7 +27,6 @@ func ids(typ types.Type) string {
 	var b strings.Builder
 	var walk func(types.Type)
 	walk = func(typ types.Type) {
-		//exhaustive:ignore
 		switch typ.Kind() {
 		case types.Array:
 			walk(typ.Elem())
@@ -43,6 +42,9 @@ func ids(typ types.Type) string {
 				walk(f.Type)
 			}
 			b.WriteString("]")
+		case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
+			types.String, types.Bytes, types.UUID, types.Timestamp, types.Date,
+			types.Interval, types.JSON, types.Nominal:
 		}
 	}
 	walk(typ)

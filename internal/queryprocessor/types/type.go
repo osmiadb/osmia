@@ -120,7 +120,6 @@ func CheckNullable(inner Type) error {
 // part of t once, and a type has at most MaxDepth levels.
 func CheckStoredColumnType(t Type) error {
 	// The other kinds have no part that holds a Struct.
-	//exhaustive:ignore
 	switch t.kind {
 	case Array:
 		if t.nullable {
@@ -138,6 +137,8 @@ func CheckStoredColumnType(t Type) error {
 				return err
 			}
 		}
+	case Bool, Int64, Uint64, Decimal, Float64, String, Bytes, UUID,
+		Timestamp, Date, Interval, JSON, Nominal:
 	}
 	return nil
 }
@@ -376,7 +377,6 @@ func (t Type) must(k Kind) {
 // part of the zero Kind, and every field of a Struct in t has a name.
 func (t Type) Complete() bool {
 	// The other kinds have no part.
-	//exhaustive:ignore
 	switch t.kind {
 	case 0:
 		return false
@@ -390,6 +390,8 @@ func (t Type) Complete() bool {
 				return false
 			}
 		}
+	case Bool, Int64, Uint64, Decimal, Float64, String, Bytes, UUID,
+		Timestamp, Date, Interval, JSON, Nominal:
 	}
 	return true
 }
@@ -403,7 +405,6 @@ func (t Type) Equal(u Type) bool {
 		return false
 	}
 	// The other kinds have no part.
-	//exhaustive:ignore
 	switch t.kind {
 	case Array:
 		return t.elem.Equal(*u.elem)
@@ -420,6 +421,8 @@ func (t Type) Equal(u Type) bool {
 				return false
 			}
 		}
+	case Bool, Int64, Uint64, Decimal, Float64, String, Bytes, UUID,
+		Timestamp, Date, Interval, JSON:
 	}
 	return true
 }
@@ -430,8 +433,6 @@ func (t Type) Identical(u Type) bool {
 	if t.kind != u.kind || t.nullable != u.nullable || t.precision != u.precision || t.scale != u.scale {
 		return false
 	}
-	// The other kinds have no part.
-	//exhaustive:ignore
 	switch t.kind {
 	case Array:
 		return t.elem.Identical(*u.elem)
@@ -454,6 +455,8 @@ func (t Type) Identical(u Type) bool {
 				return false
 			}
 		}
+	case Bool, Int64, Uint64, Decimal, Float64, String, Bytes, UUID,
+		Timestamp, Date, Interval, JSON:
 	}
 	return true
 }
@@ -474,8 +477,6 @@ func (t Type) Accepts(p Type) bool {
 	if t.kind != p.kind {
 		return false
 	}
-	// The other kinds have no part.
-	//exhaustive:ignore
 	switch t.kind {
 	case Array:
 		return t.elem.Accepts(*p.elem)
@@ -495,6 +496,8 @@ func (t Type) Accepts(p Type) bool {
 				return false
 			}
 		}
+	case Bool, Int64, Uint64, Decimal, Float64, String, Bytes, UUID,
+		Timestamp, Date, Interval, JSON:
 	}
 	return true
 }
@@ -504,8 +507,6 @@ func (t Type) Accepts(p Type) bool {
 // order of the fields in the text of the type. It also returns the highest
 // ID after it. It fails when the IDs run out.
 func (t Type) GiveFieldIDs(last FieldID) (Type, FieldID, error) {
-	// The other kinds hold no Struct.
-	//exhaustive:ignore
 	switch t.kind {
 	case Array, Map:
 		elem, last, err := t.elem.GiveFieldIDs(last)
@@ -531,6 +532,8 @@ func (t Type) GiveFieldIDs(last FieldID) (Type, FieldID, error) {
 			}
 		}
 		t.fields = fields
+	case Bool, Int64, Uint64, Decimal, Float64, String, Bytes, UUID,
+		Timestamp, Date, Interval, JSON, Nominal:
 	}
 	return t, last, nil
 }
@@ -553,8 +556,6 @@ func (t Type) write(b *strings.Builder) {
 		b.WriteByte(')')
 		return
 	}
-	// The other kinds have no argument and no part: their name is the name of the kind.
-	//exhaustive:ignore
 	switch t.kind {
 	case 0:
 		b.WriteString("NULL")
@@ -589,7 +590,7 @@ func (t Type) write(b *strings.Builder) {
 			f.Type.write(b)
 		}
 		b.WriteByte(')')
-	default:
+	case Bool, Int64, Uint64, Float64, String, Bytes, UUID, Timestamp, Date, Interval, JSON:
 		b.WriteString(t.kind.String())
 	}
 }

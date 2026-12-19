@@ -29,7 +29,6 @@ const (
 // checks the class. ADD LINK ... ENFORCED checks the rows, and a default ADD
 // LINK checks none.
 func actionClass(s *syntax.SchemaAlteration) (alterClass, bool) {
-	//exhaustive:ignore
 	switch s.Action {
 	case syntax.AlterAddColumn, syntax.AlterSetDataType:
 		return 0, false
@@ -39,8 +38,16 @@ func actionClass(s *syntax.SchemaAlteration) (alterClass, bool) {
 		if s.Link.Enforced {
 			return background, true
 		}
+		return immediate, true
+	case syntax.AlterDropColumn, syntax.AlterRenameTable, syntax.AlterRenameColumn,
+		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterDropExpression,
+		syntax.AlterAddField, syntax.AlterRenameField, syntax.AlterDropField,
+		syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL,
+		syntax.AlterDropIndex, syntax.AlterDropConstraint,
+		syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterDropLink:
+		return immediate, true
 	}
-	return immediate, true
+	panic(fmt.Sprintf("bind: unknown alter action %d", s.Action))
 }
 
 // checkAlterClass checks the action of s, of the class class, against

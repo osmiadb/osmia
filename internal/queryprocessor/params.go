@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -86,6 +87,9 @@ func checkParamKeys(m ParamMap, names map[string]dberr.Ident) error {
 			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the request sends an unknown parameter at sorted index %d (%d bytes), which the statement does not have", i, len(name)))
 		}
 		if slot := m[name]; slot.State == bind.ParamValue && slot.Value.IsNull() {
+			if id == (dberr.Ident{}) {
+				return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the request sends the parameter at sorted index %d (%d bytes) with no value; send null_value for NULL, or leave the parameter out", i, len(name)))
+			}
 			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the request sends the parameter %s with no value; send null_value for NULL, or leave the parameter out", id))
 		}
 	}
@@ -93,25 +97,24 @@ func checkParamKeys(m ParamMap, names map[string]dberr.Ident) error {
 }
 
 // checkParamNames checks the named parameters m of a request against the
-// names of the parameters of its statement, as namedParams does, without
-// their types, for a statement that this server does not bind. A name of
-// the statement that breaks the rule of the names of objects fails with
-// INVALID_VALUE, as bind fails. Each parameter of such a statement is
-// required.
-func checkParamNames(m ParamMap, names []string) error {
-	set := make(map[string]dberr.Ident, len(names))
-	for _, n := range names {
-		if err := types.CheckName("parameter", n); err != nil {
+// parameters of its statement, as namedParams does, without their types, for
+// a statement that this server does not bind. A name of the statement that
+// breaks the rule of the names of objects fails with INVALID_VALUE, as bind
+// fails. Each parameter of such a statement is required.
+func checkParamNames(m ParamMap, params []*syntax.Param) error {
+	set := make(map[string]dberr.Ident, len(params))
+	for _, p := range params {
+		if err := types.CheckName("parameter", p.Name); err != nil {
 			return err
 		}
-		set[n] = dberr.Ident{}
+		set[p.Name] = dberr.IdentOf(p)
 	}
 	if err := checkParamKeys(m, set); err != nil {
 		return err
 	}
-	for i, n := range names {
-		if m[n].State == bind.ParamOmitted {
-			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the request does not send parameter %d, which the statement requires", i+1))
+	for _, p := range params {
+		if m[p.Name].State == bind.ParamOmitted {
+			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the request does not send the parameter %s, which the statement requires", dberr.IdentOf(p)))
 		}
 	}
 	return nil

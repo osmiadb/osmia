@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/logging"
+	"github.com/osmiadb/osmia/internal/process/config"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
@@ -222,4 +223,15 @@ func typedTexts(name string, n int64, u uint64, id dberr.Ident, m dberr.Msg, ms 
 	_ = dberr.New(1, "x", dberr.FieldInt(3, v.AsInt64())) // want `is not the data of a value`
 	//msgcheck:allow the name of a table is what logs may hold
 	_ = events.ServerStarted(dberr.Sprintf("%s", name), m, nil)
+}
+
+func serverStartedAndFieldMsg(cfg config.Config, v types.Value, m dberr.Msg, name string) { // want serverStartedAndFieldMsg:"p1:safeCause p2:safeArg p3:safeArg|safeCause"
+	_ = events.ServerStarted(m, m, cfg.Settings())
+	badCfg := config.Config{Listen: v.AsString()}
+	_ = events.ServerStarted(m, m, badCfg.Settings()) // want `an argument of an error or a log line is a constant`
+	other := func() []slog.Attr { return nil }
+	_ = events.ServerStarted(m, m, other()) // want `an argument of an error or a log line is a constant`
+	_ = dberr.New(1, "x", dberr.FieldMsg(2, m))
+	_ = dberr.New(1, "x", dberr.FieldMsg(2, dberr.Sprintf("ok")))
+	_ = dberr.New(1, "x", dberr.FieldMsg(2, dberr.Sprintf("bad %s", name))) // want `an argument of an error or a log line is a constant`
 }

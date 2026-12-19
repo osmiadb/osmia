@@ -749,7 +749,7 @@ func (d *streamDecider) CheckCapacity(id logentry.StreamID, queue bool, tn keysp
 	}
 	fit := d.deliveryFits(s, t, check.Limits, check.Sizes)
 	if check.RejectWhenZero && fit == 0 {
-		return kvstage.Fault[outbox.TargetRoom](d.deliveryFull(s, t, check.Limits, check.NameIdent, check.Sizes[0]))
+		return kvstage.Fault[outbox.TargetRoom](d.deliveryFull(s, t, check.Limits, check.Name, check.Sizes[0]))
 	}
 	return kvstage.Ready(outbox.TargetRoom{Fit: fit})
 }
@@ -841,16 +841,21 @@ func (d *streamDecider) deliveryFits(s *runStream, t *runTenant, lim commitreque
 
 // deliveryFull returns the quota or buffer error when the first event of a
 // delivery does not fit in s for t.
-func (d *streamDecider) deliveryFull(s *runStream, t *runTenant, lim commitrequest.StreamLimits, name dberr.Ident, size uint64) error {
+func (d *streamDecider) deliveryFull(s *runStream, t *runTenant, lim commitrequest.StreamLimits, optName opt.Val[dberr.Ident], size uint64) error {
 	kind, objectType := limitsKind(lim)
-	meta := []dberr.FieldValue{objectType, dberr.FieldIdent(reasons.MetadataObjectName, name)}
+	meta := []dberr.FieldValue{objectType}
+	nameMsg := dberr.Sprintf("unknown")
+	if name, ok := optName.Get(); ok {
+		meta = append(meta, dberr.FieldIdent(reasons.MetadataObjectName, name))
+		nameMsg = dberr.Sprintf("%s", name)
+	}
 	_, used := t.stats.Events()
 	if lim.DropOldest {
 		used = t.stats.ScheduledBytes
 	}
 	if most, ok := lim.MaxSizePerTenant.Get(); ok && t.tenant.HasTenant() && !fits(used, size, most) {
 		testport.Scene(sceneTenantQuotaRejected)
-		return dberr.NewMsg(reasons.TenantQuotaExceeded, dberr.Sprintf("the receiver tenant has %d bytes of events in the %s %s that it cannot delete, and an event of EMIT ASYNC INTO of %d bytes would pass the max_size_per_tenant of %d bytes", used, kind, name, size, most), meta...)
+		return dberr.NewMsg(reasons.TenantQuotaExceeded, dberr.Sprintf("the receiver tenant has %d bytes of events in the %s %s that it cannot delete, and an event of EMIT ASYNC INTO of %d bytes would pass the max_size_per_tenant of %d bytes", used, kind, nameMsg, size, most), meta...)
 	}
 	_, used = s.shard.Events()
 	if lim.DropOldest {
@@ -858,7 +863,7 @@ func (d *streamDecider) deliveryFull(s *runStream, t *runTenant, lim commitreque
 	}
 	most, _ := lim.MaxSize.Get()
 	testport.Scene(sceneStreamFullRejected)
-	return dberr.NewMsg(reasons.BufferFull, dberr.Sprintf("the %s %s has %d bytes of events on the shard that it cannot delete, and an event of EMIT ASYNC INTO of %d bytes would pass its max_size of %d bytes", kind, name, used, size, most), meta...)
+	return dberr.NewMsg(reasons.BufferFull, dberr.Sprintf("the %s %s has %d bytes of events on the shard that it cannot delete, and an event of EMIT ASYNC INTO of %d bytes would pass its max_size of %d bytes", kind, nameMsg, used, size, most), meta...)
 }
 
 // PreloadAllocSeq gathers the shard stats and stream end needed by AllocSeq.

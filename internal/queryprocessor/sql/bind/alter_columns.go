@@ -215,10 +215,10 @@ func (b binder) eventPeer(a *alteration, id catalog.ObjectID, name string) (*cat
 
 // columnOf returns the position of the column name in def, the columns of
 // the object full, whose name has its namespace, or OBJECT_NOT_FOUND.
-func columnOf(def *catalog.ColumnSchema, name, full string) (int, error) {
-	pos, found := def.ColumnIndexByName(name)
+func columnOf(def *catalog.ColumnSchema, name *syntax.Ident, full string) (int, error) {
+	pos, found := def.ColumnIndexByName(name.Name)
 	if !found {
-		return 0, notFound(catalog.ObjectColumn, full+"."+name)
+		return 0, notFoundIdent(catalog.ObjectColumn, dberr.Qualified(qualifiedIdent(full), dberr.IdentOf(name)))
 	}
 	return pos, nil
 }
@@ -244,7 +244,7 @@ func dependentsExist(column dberr.Ident, full string, objectType bindObjectType,
 // again.
 func (b binder) dropColumn(s *syntax.SchemaAlteration, a *alteration) error {
 	def, full := a.def.columns(), a.full
-	pos, err := columnOf(def, s.Column.Name, full)
+	pos, err := columnOf(def, s.Column, full)
 	if err != nil {
 		return err
 	}
@@ -376,7 +376,7 @@ func (b binder) renameTable(s *syntax.SchemaAlteration, a *alteration) error {
 // name of the link, write the new name too.
 func (b binder) renameColumn(s *syntax.SchemaAlteration, a *alteration) error {
 	def, full := a.def.columns(), a.full
-	pos, err := columnOf(def, s.Column.Name, full)
+	pos, err := columnOf(def, s.Column, full)
 	if err != nil {
 		return err
 	}
@@ -427,7 +427,7 @@ func (b binder) renameColumn(s *syntax.SchemaAlteration, a *alteration) error {
 // passes the checks of CREATE TABLE.
 func (b binder) alterDefault(s *syntax.SchemaAlteration, a *alteration) error {
 	def, full := a.def.columns(), a.full
-	pos, err := columnOf(def, s.Column.Name, full)
+	pos, err := columnOf(def, s.Column, full)
 	if err != nil {
 		return err
 	}
@@ -539,5 +539,5 @@ func dropConstraint(s *syntax.SchemaAlteration, a *alteration) error {
 		def.Checks = slices.Delete(def.Checks, i, i+1)
 		return nil
 	}
-	return notFound(catalog.ObjectConstraint, a.full+"."+name)
+	return notFoundIdent(catalog.ObjectConstraint, dberr.Qualified(qualifiedIdent(a.full), dberr.IdentOf(s.ConstraintName)))
 }

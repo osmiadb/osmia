@@ -270,3 +270,19 @@ func TestAReadOfAStreamNarrowsByItsKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestScheduledEventsAliasPreservesPathIdent(t *testing.T) {
+	p, perr := syntax.Parse(`SELECT s._seq FROM scheduled_events(public.gev) AS s`)
+	if perr != nil {
+		t.Fatalf("parse: %v", perr)
+	}
+	cat := newOneStream()
+	b, err := bind.Bind(p, bind.Catalog{Uses: cat, Reads: cat}, bind.Request{Query: true})
+	if err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	reads := Reads(Build(b.Statement))
+	if len(reads) != 1 || reads[0].Path != "s" || reads[0].PathIdent.String() != "s" {
+		t.Fatalf("reads = %+v, want Path and PathIdent \"s\"", reads)
+	}
+}

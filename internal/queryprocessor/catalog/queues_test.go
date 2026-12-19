@@ -20,14 +20,6 @@ import (
 // CHECK constraint that the DB named, and a default LINK of invoice_id to
 // the table public.invoices (ID 30).
 func typedEvents() EventSchema {
-	pub, err := types.ParseName("schema", "public")
-	if err != nil {
-		panic(err)
-	}
-	inv, err := types.ParseName("table", "invoices")
-	if err != nil {
-		panic(err)
-	}
 	return EventSchema{
 		ColumnSchema: ColumnSchema{
 			Columns: []Column{
@@ -42,7 +34,7 @@ func typedEvents() EventSchema {
 			TenantColumn:    1,
 			TenantType:      40,
 			Checks:          []Check{{ID: 2, Name: "_amount_check", Condition: Expression{SQL: "amount >= 0"}}},
-			Links:           []Link{{ID: 1, Name: "invoice", Columns: []ColumnID{3}, TargetTable: 30, TargetSchema: "public", TargetName: "invoices", TargetSchemaIdent: dberr.IdentOf(pub), TargetNameIdent: dberr.IdentOf(inv)}},
+			Links:           []Link{{ID: 1, Name: "invoice", Columns: []ColumnID{3}, TargetTable: 30, TargetSchema: "public", TargetName: "invoices"}},
 		},
 	}
 }

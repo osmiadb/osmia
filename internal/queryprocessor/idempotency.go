@@ -255,7 +255,7 @@ func keyReused(r record, kind byte) error {
 	if r.kind == kind {
 		of = dberr.Sprintf("a request of %s with other content", recordRPCMsg(r.kind))
 	}
-	return dberr.NewMsg(reasons.IdempotencyKeyReused, dberr.Sprintf("the idempotency key has the record of %s, which is valid until %s; a different request needs a new key", of, rfc3339NanoMsg(r.expires.UTC())))
+	return dberr.NewMsg(reasons.IdempotencyKeyReused, dberr.Sprintf("the idempotency key has the record of %s, which is valid until %s; a different request needs a new key", of, dberr.RFC3339NanoMsg(r.expires)))
 }
 
 func recordRPCMsg(kind byte) dberr.Msg {
@@ -267,21 +267,6 @@ func recordRPCMsg(kind byte) dberr.Msg {
 	default:
 		return dberr.Sprintf("ExecuteTx")
 	}
-}
-
-func rfc3339NanoMsg(t time.Time) dberr.Msg {
-	y, mo, d := t.Date()
-	h, mi, s := t.Clock()
-	ns := t.Nanosecond()
-	if ns == 0 {
-		return dberr.Sprintf("%04d-%02d-%02dT%02d:%02d:%02dZ", y, int(mo), d, h, mi, s)
-	}
-	digits := 9
-	for ns%10 == 0 {
-		ns /= 10
-		digits--
-	}
-	return dberr.Sprintf("%04d-%02d-%02dT%02d:%02d:%02d.%0*dZ", y, int(mo), d, h, mi, s, digits, ns)
 }
 
 // keysInProgress holds the keys of the records of the transactions with an

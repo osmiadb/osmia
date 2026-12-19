@@ -84,8 +84,7 @@ func (c *Config) SetLimitsForTest(limits commitrequest.OutboxLimits) { c.limits 
 // when RejectWhenZero is true and none fit.
 type TargetCheck struct {
 	Limits         commitrequest.StreamLimits
-	Name           string
-	NameIdent      dberr.Ident
+	Name           opt.Val[dberr.Ident]
 	Sizes          []uint64
 	RejectWhenZero bool
 }
@@ -559,7 +558,7 @@ func (d *Decider) Emit(e commitrequest.OutboxEmit, src keyspace.Tenant) kvstage.
 		if e.TargetKind == outboxkey.OutboxTargetQueue {
 			kind = dberr.Sprintf("queue")
 		}
-		return kvstage.Fault[commitrequest.AssignedEmit](outboxQuotaError(reasons.TenantQuotaExceeded, dberr.Sprintf("the sender holds %d bytes of events of EMIT ASYNC INTO for the receiver of the %s %s.%s that are not delivered, and an event of %d bytes would pass the limit of %d bytes of one receiver and target", grp.meta.PendingBytes, kind, e.TargetSchemaIdent, e.TargetNameIdent, size, lim.Group)))
+		return kvstage.Fault[commitrequest.AssignedEmit](outboxQuotaError(reasons.TenantQuotaExceeded, dberr.Sprintf("the sender holds %d bytes of events of EMIT ASYNC INTO for the receiver of the %s %s.%s that are not delivered, and an event of %d bytes would pass the limit of %d bytes of one receiver and target", grp.meta.PendingBytes, kind, e.TargetSchema, e.TargetName, size, lim.Group)))
 	case src.HasTenant() && !fits(sender.Bytes, size, lim.Sender):
 		return kvstage.Fault[commitrequest.AssignedEmit](outboxQuotaError(reasons.TenantQuotaExceeded, dberr.Sprintf("the sender tenant holds %d bytes of events of EMIT ASYNC INTO that are not delivered, and an event of %d bytes would pass the limit of %d bytes", sender.Bytes, size, lim.Sender)))
 	case !src.HasTenant() && !fits(sender.Bytes, size, lim.Global):
@@ -611,7 +610,7 @@ func (d *Decider) Emit(e commitrequest.OutboxEmit, src keyspace.Tenant) kvstage.
 		grp.meta.PendingCount++
 		grp.meta.PendingBytes += size
 	} else {
-		grp.meta = outboxkey.OutboxGroupMeta{PendingCount: 1, PendingBytes: size, OldestEmittedAtMicros: d.now, TargetKind: e.TargetKind, TargetSchema: e.TargetSchema, TargetName: e.TargetName}
+		grp.meta = outboxkey.OutboxGroupMeta{PendingCount: 1, PendingBytes: size, OldestEmittedAtMicros: d.now, TargetKind: e.TargetKind, TargetSchema: e.TargetSchema.String(), TargetName: e.TargetName.String()}
 		grp.has = true
 		if err := d.obIndexGroup(grp, false); err != nil {
 			return kvstage.Fault[commitrequest.AssignedEmit](err)
@@ -818,7 +817,7 @@ func (d *Decider) Deliver(op commitrequest.OutboxDeliver) kvstage.Step[struct{}]
 	dst := op.Group.Dst
 	targetID := logentry.StreamID(op.Group.Target)
 	var initG kvstage.PreloadGather
-	if _, ab, ok := kvstage.Gather(&initG, d.target.CheckCapacity(targetID, op.Limits.IsQueue, dst, TargetCheck{Limits: op.Limits, Name: op.Name, NameIdent: op.NameIdent})); !ok && ab.IsFault() {
+	if _, ab, ok := kvstage.Gather(&initG, d.target.CheckCapacity(targetID, op.Limits.IsQueue, dst, TargetCheck{Limits: op.Limits, Name: op.Name})); !ok && ab.IsFault() {
 		return ab.Into[struct{}]()
 	}
 	if _, ab, ok := initG.Done().Unwrap(); !ok {
@@ -928,7 +927,6 @@ func (d *Decider) Deliver(op commitrequest.OutboxDeliver) kvstage.Step[struct{}]
 		room, ab, ok := d.target.CheckCapacity(targetID, op.Limits.IsQueue, dst, TargetCheck{
 			Limits:         op.Limits,
 			Name:           op.Name,
-			NameIdent:      op.NameIdent,
 			Sizes:          sizes,
 			RejectWhenZero: store[0] == 0,
 		}).Unwrap()

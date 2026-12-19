@@ -24,7 +24,7 @@ func (b binder) uniqueConstraints(t *catalog.Table, s *syntax.CreateTable, full 
 		for i, ident := range c.Columns {
 			pos, ok := t.ColumnIndexByName(ident.Name)
 			if !ok {
-				return notFound(catalog.ObjectColumn, full+"."+ident.Name)
+				return notFoundIdent(catalog.ObjectColumn, dberr.Qualified(qualifiedIdent(full), dberr.IdentOf(ident)))
 			}
 			col := t.Columns[pos]
 			switch {

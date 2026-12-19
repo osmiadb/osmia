@@ -48,7 +48,7 @@ func (s *schema) create(sql string) *catalog.Table {
 	for _, lnk := range c.Def.Links {
 		if lnk.TargetTable != c.Def.ID {
 			target := s.byID(lnk.TargetTable)
-			target.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: c.Def.ID, Link: lnk.ID, TableName: c.Full, LinkName: lnk.Name, TableIdent: qualifiedIdent(c.Full), LinkIdent: nameIdent("link", lnk.Name), Enforced: lnk.Enforced})
+			target.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: c.Def.ID, Link: lnk.ID, TableName: c.Full, LinkName: lnk.Name, Enforced: lnk.Enforced})
 		}
 	}
 	s.tabs[c.Name] = c.Def
@@ -284,7 +284,7 @@ func TestAddLinkClosesNoCycleOfLinksThatDoNotAllowNull(t *testing.T) {
 		t.Fatal(err)
 	}
 	lnk, ok := a.Def.LinkByName("self")
-	if !ok || len(a.Peers) != 0 || !slices.Contains(a.Def.IncomingTableLinks, catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: a.Def.ID, Link: lnk.ID, TableName: "public.a", LinkName: "self", TableIdent: qualifiedIdent("public.a"), LinkIdent: nameIdent("link", "self")}) {
+	if !ok || len(a.Peers) != 0 || !slices.Contains(a.Def.IncomingTableLinks, catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: a.Def.ID, Link: lnk.ID, TableName: "public.a", LinkName: "self"}) {
 		t.Errorf("a link to its own table gives the peers %v and the links %v, want the link in the table itself", a.Peers, a.Def.IncomingTableLinks)
 	}
 }

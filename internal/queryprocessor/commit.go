@@ -64,8 +64,10 @@ func conflictFields(r txn.Conflicted, b *batchRun) []dberr.FieldValue {
 		return fields
 	}
 	n := r.Name
-	fields = append(fields, objectTypeField(n.ObjectType),
-		dberr.FieldIdent(reasons.MetadataObjectName, readObjectIdent(n)))
+	if fv, ok := catalog.ObjectTypeField(n.ObjectType); ok {
+		fields = append(fields, fv)
+	}
+	fields = append(fields, dberr.FieldIdent(reasons.MetadataObjectName, readObjectIdent(n)))
 	if n.Definition || n.KeyType == "" {
 		return fields
 	}
@@ -99,35 +101,6 @@ func joinIdentsMsg(ids []dberr.Ident) dberr.Msg {
 		out = dberr.Sprintf("%s,%s", out, id)
 	}
 	return out
-}
-
-func objectTypeField(objectType string) dberr.FieldValue {
-	switch objectType {
-	case catalog.ObjectSchema:
-		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectSchema)
-	case catalog.ObjectNominalType:
-		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectNominalType)
-	case catalog.ObjectTable:
-		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable)
-	case catalog.ObjectStream:
-		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectStream)
-	case catalog.ObjectQueue:
-		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectQueue)
-	case catalog.ObjectConsumer:
-		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectConsumer)
-	case catalog.ObjectSchedule:
-		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectSchedule)
-	case catalog.ObjectColumn:
-		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectColumn)
-	case catalog.ObjectLink:
-		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink)
-	case catalog.ObjectIndex:
-		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectIndex)
-	case catalog.ObjectConstraint:
-		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectConstraint)
-	default:
-		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable)
-	}
 }
 
 func keyTypeField(keyType string) dberr.FieldValue {

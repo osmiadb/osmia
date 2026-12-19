@@ -152,13 +152,13 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 func refuseUncommitted(readOnly, dryRun, keyed bool, message dberr.ConstMsg) error {
 	switch {
 	case readOnly && dryRun:
-		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the fields read_only and dry_run of %s are both set; a read-only transaction commits nothing already, so set one of them", dberr.Sprintf(message)))
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the fields read_only and dry_run of %s are both set; a read-only transaction commits nothing already, so set one of them", dberr.Const(message)))
 	case (readOnly || dryRun) && keyed:
 		field := dberr.Sprintf("dry_run")
 		if readOnly {
 			field = dberr.Sprintf("read_only")
 		}
-		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the field %s of %s is set with an idempotency key or TTL; a transaction that commits nothing has no record to replay, so leave out idempotency_key and idempotency_ttl", field, dberr.Sprintf(message)))
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the field %s of %s is set with an idempotency key or TTL; a transaction that commits nothing has no record to replay, so leave out idempotency_key and idempotency_ttl", field, dberr.Const(message)))
 	}
 	return nil
 }
@@ -296,7 +296,7 @@ func (s *databaseService) Control(ctx context.Context, req *osmiav1.ControlReque
 // fails with INVALID_REQUEST and the message empty.
 func toSteps(sts []*osmiav1.SqlStep, empty dberr.ConstMsg) ([]queryprocessor.Step, error) {
 	if len(sts) == 0 {
-		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf(empty))
+		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Const(empty))
 	}
 	steps := make([]queryprocessor.Step, len(sts))
 	for i, st := range sts {
@@ -377,7 +377,7 @@ func fitResponse(res proto.Message) error {
 // unbuilt returns the UNIMPLEMENTED error of the field field of the message
 // message of osmia.v1, whose feature the server does not build.
 func unbuilt(field, message dberr.ConstMsg) error {
-	return dberr.NewMsg(reasons.Unimplemented, dberr.Sprintf("this server does not build the field %s of %s", dberr.Sprintf(field), dberr.Sprintf(message)))
+	return dberr.NewMsg(reasons.Unimplemented, dberr.Sprintf("this server does not build the field %s of %s", dberr.Const(field), dberr.Const(message)))
 }
 
 // requestTenant returns the tenant in the field tenant of a request of the
@@ -386,7 +386,7 @@ func unbuilt(field, message dberr.ConstMsg) error {
 // the catalog, as tenant.Resolve says. The server checks the tenant of a
 // request here alone, and passes it on as a tenant.Key.
 func requestTenant(ctx context.Context, l *queryprocessor.Processor, k *osmiav1.TenantKey, message dberr.ConstMsg) (tenant.Key, error) {
-	return l.ResolveTenant(ctx, k.GetType(), k.GetId(), dberr.Sprintf("the field tenant of %s", dberr.Sprintf(message)))
+	return l.ResolveTenant(ctx, k.GetType(), k.GetId(), dberr.Sprintf("the field tenant of %s", dberr.Const(message)))
 }
 
 // fenceDigest returns the digest of the fence_token raw of a request of the
@@ -400,7 +400,7 @@ func fenceDigest(raw string, k *osmiav1.TenantKey, message dberr.ConstMsg) (fenc
 		return fencetoken.Digest{}, nil
 	}
 	if k.GetType() == "" && k.GetId() == "" {
-		return fencetoken.Digest{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the field fence_token of %s is set, and the request has no tenant; a fence token passes the fence of one tenant, so set the field tenant", dberr.Sprintf(message)))
+		return fencetoken.Digest{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the field fence_token of %s is set, and the request has no tenant; a fence token passes the fence of one tenant, so set the field tenant", dberr.Const(message)))
 	}
 	return fencetoken.Parse(raw)
 }

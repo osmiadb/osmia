@@ -99,7 +99,7 @@ func (e *consumerEnv) ticksOf(t *testing.T, s Consumer) []logentry.StreamEvent {
 // manual returns a TRIGGER SCHEDULE of s at the commit.
 func (e *consumerEnv) manual(s Consumer) commitrequest.StreamEmit {
 	e.ids++
-	return commitrequest.StreamEmit{Stream: s.Stream, Name: s.Name, Limits: s.Limits, TickAtCommit: true,
+	return commitrequest.StreamEmit{Stream: s.Stream, Name: s.NameIdent, Limits: s.Limits, TickAtCommit: true,
 		Event: logentry.StreamEvent{EventID: emitID(e.ids), HasTick: true, Trigger: logentry.TickManual}}
 }
 

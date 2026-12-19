@@ -86,11 +86,23 @@ func (e *outboxEnv) must(t *testing.T, src keyspace.Tenant, floor time.Time, ops
 
 // emitTo returns an OutboxEmit of a new event to the receiver dst and the
 // target, whose typed columns have size bytes.
+func testTargetIdent(name string) dberr.Ident {
+	id, ok := outboxkey.ParseTargetIdent(name)
+	if !ok {
+		panic("invalid test ident: " + name)
+	}
+	return dberr.IdentOf(id)
+}
+
+func testQualifiedIdent(schema, name string) dberr.Ident {
+	return dberr.Qualified(testTargetIdent(schema), testTargetIdent(name))
+}
+
 func (e *outboxEnv) emitTo(dst keyspace.Tenant, target uint64, size int) commitrequest.OutboxEmit {
 	e.idList++
 	id := emitID(e.idList)
 	id[1] = byte(len(e.shard))
-	return commitrequest.OutboxEmit{Dst: dst, Target: ids.ObjectID(target), TargetKind: outboxkey.OutboxTargetStream, TargetSchema: "app", TargetName: "s",
+	return commitrequest.OutboxEmit{Dst: dst, Target: ids.ObjectID(target), TargetKind: outboxkey.OutboxTargetStream, TargetSchema: testTargetIdent("app"), TargetName: testTargetIdent("s"),
 		Payload: outboxkey.OutboxPayload{EventID: id, CatalogVersion: 1, Columns: bytes.Repeat([]byte{'c'}, size)}}
 }
 
@@ -300,7 +312,7 @@ func pendingRetire(t *testing.T, kv map[string][]byte) [][16]byte {
 func deliverOf(t *testing.T, s *outboxEnv, g outboxkey.OutboxGroup, n int, lim commitrequest.StreamLimits) commitrequest.OutboxDeliver {
 	t.Helper()
 	kv := s.state()
-	d := commitrequest.OutboxDeliver{Group: g, Name: "app.s", Limits: lim}
+	d := commitrequest.OutboxDeliver{Group: g, Name: opt.Some(testQualifiedIdent("app", "s")), Limits: lim}
 	for _, h := range checkOutbox(t, kv) {
 		if h.g != g || len(d.Events) == n {
 			continue
@@ -584,7 +596,7 @@ func TestOutboxCutoffMaxMergesAndMatchesTheShardOfTheEvent(t *testing.T) {
 		return commitrequest.OutboxDeliverEvent{Pos: outboxkey.OutboxPos{OriginShardMapEpoch: ids.ShardMapEpoch(epoch), SourceLSN: lsn}, OriginShardID: ids.ShardID(shard),
 			Event: logentry.StreamEvent{EventID: [16]byte{9, n}, EmittedAt: t0.UnixMicro() - 10, HasTenant: true, TenantTypeID: uint64(shopT.TypeID()), Tenant: id}}
 	}
-	d := commitrequest.OutboxDeliver{Group: outboxkey.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}, Name: "app.s", Events: []commitrequest.OutboxDeliverEvent{
+	d := commitrequest.OutboxDeliver{Group: outboxkey.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}, Name: opt.Some(testQualifiedIdent("app", "s")), Events: []commitrequest.OutboxDeliverEvent{
 		ev("shard_1", 1, 8, 1), ev("shard_2", 1, 8, 2), ev("shard_1", 1, 11, 3), ev("shard_3", 1, 99, 4), ev("shard_3", 2, 1, 5), ev("shard_3", 2, 2, 6),
 	}}
 	got := rcv.must(t, global, time.Time{}, d)
@@ -605,7 +617,7 @@ func TestOutboxDeliveryWaitsWhilePausedAndFailsWhileFenced(t *testing.T) {
 	rcv.a.streams.cons.set = set
 	rcv.a.streams.cons.source = nil
 	id, _ := shopT.ID()
-	d := commitrequest.OutboxDeliver{Group: outboxkey.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}, Name: "app.s", Events: []commitrequest.OutboxDeliverEvent{{
+	d := commitrequest.OutboxDeliver{Group: outboxkey.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}, Name: opt.Some(testQualifiedIdent("app", "s")), Events: []commitrequest.OutboxDeliverEvent{{
 		OriginShardID: "shard_1", Event: logentry.StreamEvent{EventID: [16]byte{1}, EmittedAt: t0.UnixMicro() - 1, HasTenant: true, TenantTypeID: uint64(shopT.TypeID()), Tenant: id},
 	}}}
 	last := rcv.j.last
@@ -650,7 +662,7 @@ func TestOutboxDeliveryStoresTheFittingPrefixOnly(t *testing.T) {
 			}
 			fit := []commitrequest.OutboxDeliverEvent{ev(1, 100), ev(2, 80)}
 			full := setup()
-			got := full.must(t, global, time.Time{}, commitrequest.OutboxDeliver{Group: outboxkey.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}, Name: "app.s", Limits: lim, Events: append(slices.Clone(fit), ev(3, big), ev(4, 10))})
+			got := full.must(t, global, time.Time{}, commitrequest.OutboxDeliver{Group: outboxkey.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}, Name: opt.Some(testQualifiedIdent("app", "s")), Limits: lim, Events: append(slices.Clone(fit), ev(3, big), ev(4, 10))})
 			kinds := []commitrequest.OutboxDeliverKind{}
 			for _, o := range got.OutboxDeliver {
 				kinds = append(kinds, o.Kind)
@@ -659,12 +671,12 @@ func TestOutboxDeliveryStoresTheFittingPrefixOnly(t *testing.T) {
 				t.Fatalf("the delivery decided %v, want two stored and two that wait", kinds)
 			}
 			alone := setup()
-			alone.must(t, global, time.Time{}, commitrequest.OutboxDeliver{Group: outboxkey.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}, Name: "app.s", Limits: lim, Events: fit})
+			alone.must(t, global, time.Time{}, commitrequest.OutboxDeliver{Group: outboxkey.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}, Name: opt.Some(testQualifiedIdent("app", "s")), Limits: lim, Events: fit})
 			if a, b := full.allKeys(), alone.allKeys(); !maps.EqualFunc(a, b, bytes.Equal) {
 				t.Fatal("a delivery whose third event does not fit left another state than a delivery of the first two events alone")
 			}
 			before := full.allKeys()
-			_, err := full.do(t, global, time.Time{}, commitrequest.OutboxDeliver{Group: outboxkey.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}, Name: "app.s", Limits: lim, Events: []commitrequest.OutboxDeliverEvent{ev(5, 320)}})
+			_, err := full.do(t, global, time.Time{}, commitrequest.OutboxDeliver{Group: outboxkey.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}, Name: opt.Some(testQualifiedIdent("app", "s")), Limits: lim, Events: []commitrequest.OutboxDeliverEvent{ev(5, 320)}})
 			if !hasReason(err, reasons.BufferFull) {
 				t.Fatalf("a delivery whose first event does not fit = %v, want BUFFER_FULL", err)
 			}
@@ -953,7 +965,7 @@ func TestOutboxDeliveryToAQueue(t *testing.T) {
 		}}
 	}
 	ans, err := e.a.Commit(t.Context(), Request{Snapshot: e.j.last, StreamOps: []commitrequest.StreamOp{commitrequest.OutboxDeliver{
-		Group: outboxkey.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}, Name: "app.q", Limits: q.Limits, Events: []commitrequest.OutboxDeliverEvent{ev(1, 100), ev(2, 100), ev(3, 100)},
+		Group: outboxkey.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}, Name: opt.Some(testQualifiedIdent("app", "q")), Limits: q.Limits, Events: []commitrequest.OutboxDeliverEvent{ev(1, 100), ev(2, 100), ev(3, 100)},
 	}}})
 	if err != nil || ans.Kind != Committed {
 		t.Fatalf("the delivery to the Queue = %+v, %v", ans, err)
@@ -997,7 +1009,7 @@ func TestOutboxHeldDeliveryCommitsNothing(t *testing.T) {
 					rcv.a.fences.commit(fenceChange{tenant: shopT, fence: keyspace.TenantFence{FenceID: [16]byte{1}}})
 				}
 				id, _ := shopT.ID()
-				d := commitrequest.OutboxDeliver{Group: outboxkey.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}, Name: "app.s", Limits: lim, Events: []commitrequest.OutboxDeliverEvent{{
+				d := commitrequest.OutboxDeliver{Group: outboxkey.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}, Name: opt.Some(testQualifiedIdent("app", "s")), Limits: lim, Events: []commitrequest.OutboxDeliverEvent{{
 					OriginShardID: "shard_1", Event: logentry.StreamEvent{EventID: [16]byte{1}, EmittedAt: rcv.clk.now.UnixMicro() - 1, HasTenant: true, TenantTypeID: uint64(shopT.TypeID()), Tenant: id},
 				}}}
 				last, before := rcv.j.last, rcv.allKeys()
@@ -1313,7 +1325,7 @@ func TestOutboxCutoffOfEveryTargetCompactsTheCoveredCutoffs(t *testing.T) {
 				}
 				want = append(want, k)
 			}
-			d := commitrequest.OutboxDeliver{Group: outboxkey.OutboxGroup{Src: acme, Dst: shopT, Target: ids.ObjectID(target)}, Name: "app.s", Events: evs}
+			d := commitrequest.OutboxDeliver{Group: outboxkey.OutboxGroup{Src: acme, Dst: shopT, Target: ids.ObjectID(target)}, Name: opt.Some(testQualifiedIdent("app", "s")), Events: evs}
 			var got []commitrequest.OutboxDeliverKind
 			for _, o := range rcv.must(t, global, time.Time{}, d).OutboxDeliver {
 				got = append(got, o.Kind)

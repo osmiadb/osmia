@@ -242,11 +242,11 @@ func (s *Service) Drop(id ids.ObjectID) error {
 	s.mu.Unlock()
 	var err error
 	for _, sub := range subs {
-		objectType := dberr.ConstMsg(catalog.ObjectConsumer)
+		kind := catalog.KindConsumer
 		if sub.schedule {
-			objectType = catalog.ObjectSchedule
+			kind = catalog.KindSchedule
 		}
-		err = errors.Join(err, sub.end(catalog.NotFound(objectType, sub.nameIdent)))
+		err = errors.Join(err, sub.end(catalog.NotFoundKind(kind, sub.nameIdent)))
 	}
 	return err
 }
@@ -517,7 +517,7 @@ func (s *Service) Subscribe(ctx context.Context, name string, tn tenant.Key, min
 	if err := s.shards.CatchUpCatalog(ctx, minCatalog); err != nil {
 		return nil, err
 	}
-	t, err := s.eventTarget(name, catalog.ObjectConsumer, catalog.KindConsumer, catalog.KindQueue, catalog.KindSchedule)
+	t, err := s.eventTarget(name, catalog.KindConsumer, catalog.KindConsumer, catalog.KindQueue, catalog.KindSchedule)
 	if err != nil {
 		return nil, err
 	}
@@ -533,7 +533,7 @@ func (s *Service) Subscribe(ctx context.Context, name string, tn tenant.Key, min
 	if err := s.shards.CatchUpCatalog(ctx, minCatalog, shards...); err != nil {
 		return nil, err
 	}
-	w := s.attach(t.id, t.stream, t.qualified, t.qualifiedIdent, tn, t.kind == catalog.KindSchedule)
+	w := s.attach(t.id, t.stream, t.qualified.String(), t.qualified, tn, t.kind == catalog.KindSchedule)
 	// A term that ended before the attach did not detach the worker.
 	if err := s.shards.Leading(s.shards.MetaShard()); err != nil {
 		w.Close()
@@ -553,7 +553,7 @@ func (s *Service) Subscribe(ctx context.Context, name string, tn tenant.Key, min
 		}
 		if !exists {
 			w.Close()
-			return nil, catalog.NotFound(catalog.ObjectConsumer, t.qualifiedIdent)
+			return nil, catalog.NotFoundKind(catalog.KindConsumer, t.qualified)
 		}
 	}
 	return w, nil
@@ -604,9 +604,8 @@ type eventTarget struct {
 	// id is the object ID of the target, and stream the object ID of its
 	// Stream: the Stream of a Consumer, and the target itself otherwise.
 	id, stream catalog.ObjectID
-	// qualified is the name of the target with its namespace.
-	qualified      string
-	qualifiedIdent dberr.Ident
+	// qualified is the validated name of the target with its namespace.
+	qualified dberr.Ident
 	// schema is the definition of the events of the target, which says
 	// the partition of its events.
 	schema *catalog.EventSchema
@@ -626,35 +625,35 @@ func (t eventTarget) checkPartition(tn tenant.Key, message dberr.Msg) error {
 	if !t.schema.HasTenant() {
 		fix = dberr.Sprintf("its events have no tenant, so omit the field tenant of %s", message)
 	}
-	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the tenant of the request is not in the partition of the events of the %s %s; %s", dberr.IdentOf(t.kind), t.qualifiedIdent, fix))
+	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the tenant of the request is not in the partition of the events of the %s %s; %s", dberr.IdentOf(t.kind), t.qualified, fix))
 }
 
 // eventTarget returns the object name of one of the kinds kinds in the
 // catalog of Meta: a name with its namespace, or a name in the namespace
 // public. A name that no object of those kinds has fails with
-// OBJECT_NOT_FOUND of the object type notFound.
-func (s *Service) eventTarget(name string, notFound dberr.ConstMsg, kinds ...catalog.ObjectKind) (eventTarget, error) {
+// OBJECT_NOT_FOUND of the object kind notFound.
+func (s *Service) eventTarget(name string, notFound catalog.ObjectKind, kinds ...catalog.ObjectKind) (eventTarget, error) {
 	schema, object, ok := strings.Cut(name, ".")
 	if !ok {
 		schema, object = catalog.PublicName, name
 	}
 	schemaID, serr := types.ParseName("schema", schema)
 	objectID, oerr := types.ParseName("object", object)
-	var qualifiedIdent dberr.Ident
-	if serr == nil && oerr == nil {
-		qualifiedIdent = dberr.Qualified(dberr.IdentOf(schemaID), dberr.IdentOf(objectID))
+	if serr != nil || oerr != nil {
+		var fields []dberr.FieldValue
+		if fv, ok := catalog.ObjectTypeField(notFound.ObjectType()); ok {
+			fields = append(fields, fv)
+		}
+		return eventTarget{}, dberr.NewMsg(reasons.ObjectNotFound, dberr.Sprintf("the %s name is invalid", dberr.IdentOf(notFound)), fields...)
 	}
-	qualified := schema + "." + object
+	qualified := dberr.Qualified(dberr.IdentOf(schemaID), dberr.IdentOf(objectID))
 	v, err := s.shards.OpenMetaView()
 	if err != nil {
 		return eventTarget{}, err
 	}
 	defer func() { _ = v.Close() }()
 	get := catalog.Get(v.Get)
-	missing := catalog.NotFound(notFound, qualifiedIdent)
-	if serr != nil || oerr != nil {
-		return eventTarget{}, missing
-	}
+	missing := catalog.NotFoundKind(notFound, qualified)
 	ns, found, err := get.Name(catalog.NoNamespace, schema)
 	if err != nil {
 		return eventTarget{}, err
@@ -673,7 +672,7 @@ func (s *Service) eventTarget(name string, notFound dberr.ConstMsg, kinds ...cat
 	if err != nil {
 		return eventTarget{}, err
 	}
-	out := eventTarget{kind: target.Kind, id: target.ID, stream: target.ID, qualified: qualified, qualifiedIdent: qualifiedIdent, version: v.CatalogVersion()}
+	out := eventTarget{kind: target.Kind, id: target.ID, stream: target.ID, qualified: qualified, version: v.CatalogVersion()}
 	switch d := d.(type) {
 	case *catalog.Consumer:
 		st, ok, err := get.Descriptor(d.Stream)
@@ -1023,9 +1022,9 @@ func (s *Service) Extend(ctx context.Context, l Lease, minCatalog LSN) error {
 	if err := s.shards.CatchUpCatalog(ctx, minCatalog); err != nil {
 		return err
 	}
-	notFound, kinds, receiptKind := dberr.ConstMsg(catalog.ObjectConsumer), []catalog.ObjectKind{catalog.KindConsumer, catalog.KindQueue, catalog.KindSchedule}, streamkey.ReceiptDelivery
+	notFound, kinds, receiptKind := catalog.KindConsumer, []catalog.ObjectKind{catalog.KindConsumer, catalog.KindQueue, catalog.KindSchedule}, streamkey.ReceiptDelivery
 	if l.Kind == LeaseScheduled {
-		notFound, kinds, receiptKind = catalog.ObjectStream, []catalog.ObjectKind{catalog.KindStream, catalog.KindQueue}, streamkey.ReceiptScheduled
+		notFound, kinds, receiptKind = catalog.KindStream, []catalog.ObjectKind{catalog.KindStream, catalog.KindQueue}, streamkey.ReceiptScheduled
 	}
 	t, err := s.eventTarget(l.Target, notFound, kinds...)
 	if err != nil {

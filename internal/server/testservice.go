@@ -62,8 +62,8 @@ func (s *testService) AdvanceClock(ctx context.Context, req *osmiav1.AdvanceCloc
 	}
 	r, err := s.clock.Advance(d)
 	if err != nil {
-		if ae, ok := errors.AsType[*clock.AdvanceError](err); ok {
-			return nil, dberr.NewMsg(reasons.InvalidValue, advanceErrorMsg(ae))
+		if ae, ok := errors.AsType[clock.AdvanceError](err); ok {
+			return nil, dberr.NewMsg(reasons.InvalidValue, ae.Msg())
 		}
 		return nil, dberr.Internal(err)
 	}
@@ -71,34 +71,6 @@ func (s *testService) AdvanceClock(ctx context.Context, req *osmiav1.AdvanceCloc
 		return nil, err
 	}
 	return &osmiav1.AdvanceClockResponse{Now: timestamppb.New(r.Now), Frozen: r.Frozen}, nil
-}
-
-func advanceErrorMsg(ae *clock.AdvanceError) dberr.Msg {
-	switch ae.Kind {
-	case clock.AdvanceNonPositive:
-		return dberr.Sprintf("the virtual clock moves only forward, and cannot advance by %s", durationMsg(ae.Delta))
-	case clock.AdvanceOverLimit:
-		return dberr.Sprintf("the virtual clock cannot advance by %s; the total advance would pass the limit of %s, and the clock has advanced by %s", durationMsg(ae.Delta), durationMsg(ae.Limit), durationMsg(ae.Total))
-	case clock.AdvancePastMaxTime:
-		return dberr.Sprintf("the virtual clock cannot advance by %s; the time after the advance would pass %s, the last time of a timestamp", durationMsg(ae.Delta), rfc3339NanoMsg(ae.MaxTime.UTC()))
-	default:
-		return dberr.Sprintf("the virtual clock cannot advance by %s", durationMsg(ae.Delta))
-	}
-}
-
-func rfc3339NanoMsg(t time.Time) dberr.Msg {
-	y, mo, d := t.Date()
-	h, mi, s := t.Clock()
-	ns := t.Nanosecond()
-	if ns == 0 {
-		return dberr.Sprintf("%04d-%02d-%02dT%02d:%02d:%02dZ", y, int(mo), d, h, mi, s)
-	}
-	digits := 9
-	for ns%10 == 0 {
-		ns /= 10
-		digits--
-	}
-	return dberr.Sprintf("%04d-%02d-%02dT%02d:%02d:%02d.%0*dZ", y, int(mo), d, h, mi, s, digits, ns)
 }
 
 // FreezeClock stops the virtual clock at its time. Then it runs the changes

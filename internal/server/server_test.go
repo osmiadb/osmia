@@ -67,7 +67,7 @@ func (l *pipeListener) Addr() net.Addr { return pipeAddr{} }
 type pipeAddr struct{}
 
 func (pipeAddr) Network() string { return "pipe" }
-func (pipeAddr) String() string  { return "pipe" }
+func (pipeAddr) String() string  { return "127.0.0.1:0" }
 
 // pipeGetServerInfo calls GetServerInfo with the Connect protocol on a new
 // connection to ln, and returns the HTTP status of the answer.
@@ -155,7 +155,7 @@ func TestServeIsReadyOnlyAfterTheLineOfServerStarted(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		log := newHeldLog()
 		h, _, _ := testHalter()
-		d := Deps{Config: config.Config{Listen: "pipe"}, Logger: logging.New(log, slog.LevelInfo), Clock: clock.Real{}, Halt: h}
+		d := Deps{Config: config.Config{Listen: "127.0.0.1:0"}, Logger: logging.New(log, slog.LevelInfo), Clock: clock.Real{}, Halt: h}
 		reg, err := metrics.NewRegistry(d.Logger.WriteFailures, d.MemoryLimit)
 		if err != nil {
 			t.Fatalf("make the registry of the metrics: %v", err)
@@ -257,7 +257,7 @@ func TestNoLineFollowsAStopInTheStart(t *testing.T) {
 		logger := logging.New(&log, slog.LevelDebug)
 		var codes []int
 		h := halt.New(logger, func(code int) { codes = append(codes, code) })
-		d := Deps{Config: config.Config{Listen: "pipe"}, Logger: logger, Clock: clock.Real{}, Halt: h}
+		d := Deps{Config: config.Config{Listen: "127.0.0.1:0"}, Logger: logger, Clock: clock.Real{}, Halt: h}
 		reg, err := metrics.NewRegistry(d.Logger.WriteFailures, d.MemoryLimit)
 		if err != nil {
 			t.Fatalf("make the registry of the metrics: %v", err)

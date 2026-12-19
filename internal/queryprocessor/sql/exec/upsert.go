@@ -162,7 +162,7 @@ func (r *writeRun) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row a
 		if p.OnRowErrorSkip {
 			return false, changedTwice(*t, key, access.RowName(n, of))
 		}
-		return false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the row %d of %s conflicts with a row of the table %s that the statement inserted or changed; DO UPDATE changes a row once in a statement, so give the rows of the statement distinct values in the columns of ON CONFLICT", n+1, dberr.Sprintf(of), t.NameIdent))
+		return false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the row %d of %s conflicts with a row of the table %s that the statement inserted or changed; DO UPDATE changes a row once in a statement, so give the rows of the statement distinct values in the columns of ON CONFLICT", n+1, dberr.Const(of), t.NameIdent))
 	}
 	both := append(slices.Clone(old.Values), row.Values...)
 	ok, err := holds(set.Where, both, env)

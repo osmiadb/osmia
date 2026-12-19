@@ -92,7 +92,7 @@ func (d *streamDecider) emit(e commitrequest.StreamEmit) kvstage.Step[struct{}] 
 		return kvstage.Fault[struct{}](fmt.Errorf("an EMIT to the stream %d says that it is a queue: %v, and a schedule: %v, and the catalog of the request says %v and %v", s.id, e.Limits.IsQueue, e.Limits.IsSchedule, queue, c.Limits.IsSchedule))
 	}
 	kind, objectType := limitsKind(e.Limits)
-	meta := []dberr.FieldValue{objectType, dberr.FieldIdent(reasons.MetadataObjectName, e.NameIdent)}
+	meta := []dberr.FieldValue{objectType, dberr.FieldIdent(reasons.MetadataObjectName, e.Name)}
 	ev := e.Event
 	if ev.HasName {
 		key, err := streamkey.StreamSchedByNameKey(s.id, tenant, ev.Name)
@@ -108,7 +108,7 @@ func (d *streamDecider) emit(e commitrequest.StreamEmit) kvstage.Step[struct{}] 
 			d.emits = append(d.emits, commitrequest.AssignedEmit{EventID: ev.EventID, Ignored: true})
 			return kvstage.Ready(struct{}{})
 		case v.IsSome():
-			return kvstage.Fault[struct{}](dberr.NewMsg(reasons.NamedEventExists, dberr.Sprintf("the tenant has a scheduled event with the same name in the %s %s, so the event is not emitted; write ON CONFLICT IGNORE to emit no event then", kind, e.NameIdent), meta...))
+			return kvstage.Fault[struct{}](dberr.NewMsg(reasons.NamedEventExists, dberr.Sprintf("the tenant has a scheduled event with the same name in the %s %s, so the event is not emitted; write ON CONFLICT IGNORE to emit no event then", kind, e.Name), meta...))
 		}
 	}
 	visibleAt, scheduled, err := d.visibleAt(e.Schedule)
@@ -127,7 +127,7 @@ func (d *streamDecider) emit(e commitrequest.StreamEmit) kvstage.Step[struct{}] 
 		}
 		if !fits(tenantBytes(), size, most) {
 			testport.Scene(sceneTenantQuotaRejected)
-			return kvstage.Fault[struct{}](dberr.NewMsg(reasons.TenantQuotaExceeded, dberr.Sprintf("the tenant has %d bytes of events in the %s %s, and an event of %d bytes would pass the max_size_per_tenant of %d bytes", tenantBytes(), kind, e.NameIdent, size, most), meta...))
+			return kvstage.Fault[struct{}](dberr.NewMsg(reasons.TenantQuotaExceeded, dberr.Sprintf("the tenant has %d bytes of events in the %s %s, and an event of %d bytes would pass the max_size_per_tenant of %d bytes", tenantBytes(), kind, e.Name, size, most), meta...))
 		}
 	}
 	shardBytes := func() uint64 { _, b := s.shard.Events(); return b }
@@ -148,7 +148,7 @@ func (d *streamDecider) emit(e commitrequest.StreamEmit) kvstage.Step[struct{}] 
 		}
 		if !fits(shardBytes(), size, most) {
 			testport.Scene(sceneStreamFullRejected)
-			return kvstage.Fault[struct{}](dberr.NewMsg(reasons.BufferFull, dberr.Sprintf("the %s %s has %d bytes of events on the shard, and an event of %d bytes would pass its max_size of %d bytes", kind, e.NameIdent, shardBytes(), size, most), meta...))
+			return kvstage.Fault[struct{}](dberr.NewMsg(reasons.BufferFull, dberr.Sprintf("the %s %s has %d bytes of events on the shard, and an event of %d bytes would pass its max_size of %d bytes", kind, e.Name, shardBytes(), size, most), meta...))
 		}
 	}
 	if e.TickAtCommit {

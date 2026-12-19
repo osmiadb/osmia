@@ -521,8 +521,11 @@ func (t *Tx) Emit(id catalog.ObjectID, kind catalog.ObjectKind, name string, nam
 		case taken && sch.IgnoreConflict:
 			return Emitted{Ignored: true}, nil
 		case taken:
-			return Emitted{}, dberr.NewMsg(reasons.NamedEventExists, dberr.Sprintf("the tenant of the event has a scheduled event with the same name in the %s %s, so the event is not emitted; ignore the conflict to emit no event then", dberr.IdentOf(kind), nameIdent),
-				objectTypeField(kind), dberr.FieldIdent(reasons.MetadataObjectName, nameIdent))
+			fields := []dberr.FieldValue{dberr.FieldIdent(reasons.MetadataObjectName, nameIdent)}
+			if fv, ok := catalog.ObjectTypeField(kind.ObjectType()); ok {
+				fields = append(fields, fv)
+			}
+			return Emitted{}, dberr.NewMsg(reasons.NamedEventExists, dberr.Sprintf("the tenant of the event has a scheduled event with the same name in the %s %s, so the event is not emitted; ignore the conflict to emit no event then", dberr.IdentOf(kind), nameIdent), fields...)
 		}
 	}
 	var receipt string
@@ -847,7 +850,7 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader, version logentry.LSN, 
 			if err != nil {
 				return err
 			}
-			ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(op.stream), Name: op.name, NameIdent: op.nameIdent, Limits: l.limits, Event: op.event, Schedule: op.schedule, TickAtCommit: op.tickAtCommit})
+			ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(op.stream), Name: op.nameIdent, Limits: l.limits, Event: op.event, Schedule: op.schedule, TickAtCommit: op.tickAtCommit})
 			return nil
 		},
 		emitAsync: func(op *opEmitAsync) error {
@@ -1069,26 +1072,6 @@ func objectExists(c catalog.Reader, id catalog.ObjectID, kind catalog.ObjectKind
 		return catalog.NotFoundKind(kind, nameIdent)
 	}
 	return nil
-}
-
-func objectTypeField(k catalog.ObjectKind) dberr.FieldValue {
-	switch k {
-	case catalog.KindStream:
-		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectStream)
-	case catalog.KindQueue:
-		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectQueue)
-	case catalog.KindSchedule:
-		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectSchedule)
-	case catalog.KindConsumer:
-		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectConsumer)
-	case catalog.KindTable:
-		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable)
-	case catalog.KindType:
-		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectNominalType)
-	case catalog.KindNamespace:
-		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectSchema)
-	}
-	panic(fmt.Sprintf("txn: unknown catalog.ObjectKind %d", k))
 }
 
 // adjudicatorLimits returns the limits l of the catalog as the Adjudicator

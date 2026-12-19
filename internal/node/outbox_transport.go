@@ -149,7 +149,7 @@ func (t localOutboxTransport) Deliver(ctx context.Context, s outbox.Send) (outbo
 	if err := t.n.syncer.SyncShardsTo(ctx, s.Catalog, sh.id); err != nil {
 		return outbox.Receipt{}, err
 	}
-	d := commitrequest.OutboxDeliver{Group: s.Group, Name: s.Name, NameIdent: s.NameIdent, Events: s.Events}
+	d := commitrequest.OutboxDeliver{Group: s.Group, Name: s.Name, Events: s.Events}
 	ans, err := commitOutbox(ctx, t.n, sh, s.After, func(v *catalogView) (commitrequest.StreamOp, bool, error) {
 		limits, found, err := v.targetLimits(s.Group.Target, s.Kind)
 		if err != nil || !found {

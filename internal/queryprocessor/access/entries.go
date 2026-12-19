@@ -350,5 +350,5 @@ func (t Table) UniqueKeys(values []types.Value) ([][]byte, error) {
 // RowName returns the name of the row n of of, counted from 0, for the
 // errors, such as "the row 2 of VALUES".
 func RowName(n int, of dberr.ConstMsg) dberr.Msg {
-	return dberr.Sprintf("the row %d of %s", n+1, dberr.Sprintf(of))
+	return dberr.Sprintf("the row %d of %s", n+1, dberr.Const(of))
 }

@@ -258,9 +258,14 @@ func checkEventColumns(s catalog.StreamRef, values []types.Value) error {
 		v := values[j]
 		if v.IsNull() {
 			if !allowsNull(c) {
-				return dberr.NewMsg(reasons.NotNullViolation, dberr.Sprintf("the column %s of the %s %s does not allow NULL", dberr.IdentOf(c), dberr.IdentOf(s.Kind), s.NameIdent),
-					objectTypeField(s.ObjectType()), dberr.FieldIdent(reasons.MetadataObjectName, s.NameIdent),
-					dberr.FieldIdent(reasons.MetadataColumn, dberr.IdentOf(c)))
+				fields := []dberr.FieldValue{
+					dberr.FieldIdent(reasons.MetadataObjectName, s.NameIdent),
+					dberr.FieldIdent(reasons.MetadataColumn, dberr.IdentOf(c)),
+				}
+				if fv, ok := catalog.ObjectTypeField(s.ObjectType()); ok {
+					fields = append(fields, fv)
+				}
+				return dberr.NewMsg(reasons.NotNullViolation, dberr.Sprintf("the column %s of the %s %s does not allow NULL", dberr.IdentOf(c), dberr.IdentOf(s.Kind), s.NameIdent), fields...)
 			}
 			continue
 		}

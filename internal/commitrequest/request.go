@@ -216,11 +216,9 @@ type StreamOp interface {
 // Schedule.IgnoreConflict.
 type StreamEmit struct {
 	Stream logentry.StreamID
-	// Name is the name of the Stream or the Queue with its namespace, which
-	// an error of the event names. NameIdent carries the validated name for
-	// errors and logs.
-	Name      string
-	NameIdent dberr.Ident
+	// Name is the validated name of the Stream or the Queue with its
+	// namespace, which an error of the event names.
+	Name dberr.Ident
 	// Limits are the limits of the Stream, from the catalog that built the
 	// request. Each StreamEmit of one Stream in a request has the same.
 	Limits StreamLimits

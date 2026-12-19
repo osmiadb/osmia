@@ -59,7 +59,7 @@ func (b binder) eventSchema(d *syntax.EventDef, full string, kind catalog.Object
 		return catalog.EventSchema{}, err
 	}
 	if d.TenantKey != nil {
-		if err := setTenantColumn(&e.ColumnSchema, d.TenantKey.Name, full); err != nil {
+		if err := setTenantColumn(&e.ColumnSchema, d.TenantKey, full); err != nil {
 			return catalog.EventSchema{}, err
 		}
 	}

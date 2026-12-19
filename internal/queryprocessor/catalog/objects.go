@@ -1,3 +1,14 @@
+// Package catalog holds the object definitions, keys, and references of the
+// schema catalog.
+//
+// # Names for errors and logs
+//
+// ObjectKind implements dberr.Named; IdentName returns only constant lowercase
+// object kind words, and ObjectTypeField maps only the Object constants to
+// MetadataObjectType fields without fallback strings or panics. Check, Column,
+// Link, PrimaryKey, and Unique implement dberr.Named; their Name fields hold
+// only catalog names validated at definition time or decoded from committed
+// descriptors.
 package catalog
 
 import (
@@ -278,45 +289,51 @@ func DecodeIDCounter(value []byte) (ObjectID, error) {
 // NotFound returns the OBJECT_NOT_FOUND error of the object of the kind
 // objectType, one of the Object constants, with the canonical name name.
 func NotFound(objectType dberr.ConstMsg, name dberr.Ident) error {
-	return dberr.NewMsg(reasons.ObjectNotFound, dberr.Sprintf("the %s %s does not exist", KindWordsMsg(string(objectType)), name),
-		objectTypeField(string(objectType)),
-		dberr.FieldIdent(reasons.MetadataObjectName, name))
+	fields := []dberr.FieldValue{dberr.FieldIdent(reasons.MetadataObjectName, name)}
+	if fv, ok := ObjectTypeField(string(objectType)); ok {
+		fields = append(fields, fv)
+	}
+	return dberr.NewMsg(reasons.ObjectNotFound, dberr.Sprintf("the %s %s does not exist", KindWordsMsg(string(objectType)), name), fields...)
 }
 
 // NotFoundKind returns the OBJECT_NOT_FOUND error of the object of kind with
 // the canonical name name.
 func NotFoundKind(kind ObjectKind, name dberr.Ident) error {
-	return dberr.NewMsg(reasons.ObjectNotFound, dberr.Sprintf("the %s %s does not exist", dberr.IdentOf(kind), name),
-		objectTypeField(kind.ObjectType()),
-		dberr.FieldIdent(reasons.MetadataObjectName, name))
+	fields := []dberr.FieldValue{dberr.FieldIdent(reasons.MetadataObjectName, name)}
+	if fv, ok := ObjectTypeField(kind.ObjectType()); ok {
+		fields = append(fields, fv)
+	}
+	return dberr.NewMsg(reasons.ObjectNotFound, dberr.Sprintf("the %s %s does not exist", dberr.IdentOf(kind), name), fields...)
 }
 
-func objectTypeField(objectType string) dberr.FieldValue {
+// ObjectTypeField returns the MetadataObjectType field for objectType, one of
+// the Object constants, and true. It returns false for any other value.
+func ObjectTypeField(objectType string) (dberr.FieldValue, bool) {
 	switch objectType {
 	case ObjectSchema:
-		return dberr.Field(reasons.MetadataObjectType, ObjectSchema)
+		return dberr.Field(reasons.MetadataObjectType, ObjectSchema), true
 	case ObjectNominalType:
-		return dberr.Field(reasons.MetadataObjectType, ObjectNominalType)
+		return dberr.Field(reasons.MetadataObjectType, ObjectNominalType), true
 	case ObjectTable:
-		return dberr.Field(reasons.MetadataObjectType, ObjectTable)
+		return dberr.Field(reasons.MetadataObjectType, ObjectTable), true
 	case ObjectStream:
-		return dberr.Field(reasons.MetadataObjectType, ObjectStream)
+		return dberr.Field(reasons.MetadataObjectType, ObjectStream), true
 	case ObjectQueue:
-		return dberr.Field(reasons.MetadataObjectType, ObjectQueue)
+		return dberr.Field(reasons.MetadataObjectType, ObjectQueue), true
 	case ObjectConsumer:
-		return dberr.Field(reasons.MetadataObjectType, ObjectConsumer)
+		return dberr.Field(reasons.MetadataObjectType, ObjectConsumer), true
 	case ObjectSchedule:
-		return dberr.Field(reasons.MetadataObjectType, ObjectSchedule)
+		return dberr.Field(reasons.MetadataObjectType, ObjectSchedule), true
 	case ObjectColumn:
-		return dberr.Field(reasons.MetadataObjectType, ObjectColumn)
+		return dberr.Field(reasons.MetadataObjectType, ObjectColumn), true
 	case ObjectLink:
-		return dberr.Field(reasons.MetadataObjectType, ObjectLink)
+		return dberr.Field(reasons.MetadataObjectType, ObjectLink), true
 	case ObjectIndex:
-		return dberr.Field(reasons.MetadataObjectType, ObjectIndex)
+		return dberr.Field(reasons.MetadataObjectType, ObjectIndex), true
 	case ObjectConstraint:
-		return dberr.Field(reasons.MetadataObjectType, ObjectConstraint)
+		return dberr.Field(reasons.MetadataObjectType, ObjectConstraint), true
 	}
-	return dberr.Field(reasons.MetadataObjectType, "")
+	return dberr.FieldValue{}, false
 }
 
 // KindWords returns the words of the kind of object objectType, one of the

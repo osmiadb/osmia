@@ -100,7 +100,7 @@ func fillValue(x bind.EvalExpr, env *bind.Env, left []types.Value, what dberr.Co
 		return types.Value{}, err
 	}
 	if v.IsNull() {
-		return types.Value{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("%s of FILL at the offset %d is NULL", dberr.Sprintf(what), at))
+		return types.Value{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("%s of FILL at the offset %d is NULL", dberr.Const(what), at))
 	}
 	return v, nil
 }
@@ -112,7 +112,7 @@ func fillWithin(err error, what dberr.ConstMsg, at int) error {
 	if !ok {
 		return err
 	}
-	return e.WithinMsg(dberr.Sprintf("%s of FILL at the offset %d", dberr.Sprintf(what), at))
+	return e.WithinMsg(dberr.Sprintf("%s of FILL at the offset %d", dberr.Const(what), at))
 }
 
 // next returns the start of the bucket after the bucket that starts at

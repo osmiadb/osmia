@@ -45,7 +45,7 @@ func newTestHTTPServerReading(t *testing.T, logOut io.Writer, readMax int) (*htt
 	t.Helper()
 	h, _, _ := testHalter()
 	d := Deps{
-		Config: config.Config{Listen: "pipe", InMemory: true},
+		Config: config.Config{Listen: "127.0.0.1:0", InMemory: true},
 		Logger: logging.New(logOut, slog.LevelInfo),
 		Clock:  clock.Real{},
 		Halt:   h,
@@ -96,7 +96,7 @@ func TestTransportServerDefaults(t *testing.T) {
 func TestReadHeaderTimeoutClosesStalledConnection(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		hs, st := newTestHTTPServer(t, io.Discard)
-		st.serving(t.Context(), "pipe")
+		st.serving(t.Context(), "127.0.0.1:0")
 		var called atomic.Bool
 		orig := hs.Handler
 		hs.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -137,7 +137,7 @@ func TestReadHeaderTimeoutClosesStalledConnection(t *testing.T) {
 func TestIdleTimeoutClosesKeepAliveConnection(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		hs, st := newTestHTTPServer(t, io.Discard)
-		st.serving(t.Context(), "pipe")
+		st.serving(t.Context(), "127.0.0.1:0")
 
 		ln := newPipeListener()
 		served := make(chan error, 1)
@@ -179,7 +179,7 @@ func TestHTTP2PingClosesSilentPeer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		hs, st := newTestHTTPServer(t, io.Discard)
 		hs.ErrorLog = log.New(io.Discard, "", 0)
-		st.serving(t.Context(), "pipe")
+		st.serving(t.Context(), "127.0.0.1:0")
 
 		ln := newPipeListener()
 		served := make(chan error, 1)
@@ -219,7 +219,7 @@ func TestHTTP2PingClosesSilentPeer(t *testing.T) {
 func TestMaxHeaderBytesRejectsOversizedHeadersBeforeHandler(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		hs, st := newTestHTTPServer(t, io.Discard)
-		st.serving(t.Context(), "pipe")
+		st.serving(t.Context(), "127.0.0.1:0")
 		var called atomic.Bool
 		orig := hs.Handler
 		hs.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -392,7 +392,7 @@ func TestGzipDecompressionBombRejected(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var logBuf bytes.Buffer
 		hs, st := newTestHTTPServerReading(t, &logBuf, readMax)
-		st.serving(t.Context(), "pipe")
+		st.serving(t.Context(), "127.0.0.1:0")
 
 		ln := newPipeListener()
 		served := make(chan error, 1)
@@ -501,7 +501,7 @@ func TestMalformedEnvelopesReturnInvalidRequest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var logBuf bytes.Buffer
 		hs, st := newTestHTTPServer(t, &logBuf)
-		st.serving(t.Context(), "pipe")
+		st.serving(t.Context(), "127.0.0.1:0")
 
 		ln := newPipeListener()
 		served := make(chan error, 1)
@@ -637,7 +637,7 @@ func TestBidirectionalStreamsRequireGRPC(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var logBuf bytes.Buffer
 		hs, st := newTestHTTPServer(t, &logBuf)
-		st.serving(t.Context(), "pipe")
+		st.serving(t.Context(), "127.0.0.1:0")
 
 		ln := newPipeListener()
 		served := make(chan error, 1)

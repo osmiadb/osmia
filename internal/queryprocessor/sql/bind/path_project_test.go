@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -38,6 +39,57 @@ func (c linkTestCatalog) Name(ns catalog.ObjectID, name string) (catalog.NameTar
 func (c linkTestCatalog) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bool, error) {
 	d, ok := c.byID[id]
 	return d, ok, nil
+}
+
+func TestCrossTenantLinkQuotedUppercaseAliasDoesNotPanic(t *testing.T) {
+	orgType := &catalog.NominalType{ID: 200, Base: types.Of(types.String), IsTenant: true}
+	orgNom := types.NominalOf(types.NominalTarget{ID: uint64(orgType.ID), Schema: catalog.PublicName, Name: "org", IsTenant: true}, types.Of(types.String))
+	orgs := catalog.NewTable(20)
+	oTenant, _ := orgs.AddColumn("tenant_id", orgNom)
+	oID, _ := orgs.AddColumn("id", types.Of(types.Int64))
+	_, _ = orgs.AddColumn("name", types.Of(types.String))
+	orgs.TenantColumn, orgs.TenantType = oTenant, ids.TenantTypeID(orgType.ID)
+	_ = orgs.SetPrimaryKey("_pkey", []catalog.ColumnID{oID})
+	orders := catalog.NewTable(21)
+	rTenant, _ := orders.AddColumn("tenant_id", orgNom)
+	rID, _ := orders.AddColumn("id", types.Of(types.Int64))
+	rOrg, _ := orders.AddColumn("org_id", types.Of(types.Int64))
+	orders.TenantColumn, orders.TenantType = rTenant, ids.TenantTypeID(orgType.ID)
+	_ = orders.SetPrimaryKey("_pkey", []catalog.ColumnID{rID})
+	_, _ = orders.AddLink(catalog.Link{
+		Name: "org", Columns: []catalog.ColumnID{rOrg}, TargetTable: orgs.ID, TargetSchema: catalog.PublicName, TargetName: "orgs",
+	})
+	cat := linkTestCatalog{
+		tables: map[string]*catalog.Table{"orgs": orgs, "orders": orders},
+		types:  map[string]*catalog.NominalType{"org": orgType},
+		byID:   map[catalog.ObjectID]catalog.Descriptor{orgs.ID: orgs, orders.ID: orders, orgType.ID: orgType},
+	}
+	parsed, perr := syntax.Parse(`CROSS TENANT SELECT "MyOrders".org.name FROM orders AS "MyOrders"`)
+	if perr != nil {
+		t.Fatalf("parse: %v", perr)
+	}
+	bound, err := Bind(parsed, Catalog{Uses: cat, Reads: cat}, Request{Query: true, ReadOnly: true})
+	if err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	sel := bound.Statement.(*Select)
+	q := &stubPathQueries{
+		paths: sel.Paths,
+		rows:  map[string]map[string][]types.Value{"orgs": {"10": {types.StringValue("acme"), types.Int64Value(10), types.StringValue("Acme")}}},
+	}
+	env := &Env{Queries: q}
+	row := []types.Value{types.StringValue("acme"), types.Int64Value(1), types.Int64Value(10)}
+	got, err := sel.Query.Items[0].Eval(row, env)
+	if err != nil {
+		t.Fatalf("eval: %v", err)
+	}
+	if got.AsString() != "Acme" {
+		t.Fatalf("got %q, want %q", got.AsString(), "Acme")
+	}
+	badRow := []types.Value{types.StringValue("bad tenant"), types.Int64Value(1), types.Int64Value(10)}
+	if _, err := sel.Query.Items[0].Eval(badRow, env); reasonOf(err) != reasons.InvalidValue || !strings.Contains(err.Error(), "MyOrders") {
+		t.Fatalf("invalid tenant err = %v, want INVALID_VALUE mentioning MyOrders", err)
+	}
 }
 
 type stubPathQueries struct {

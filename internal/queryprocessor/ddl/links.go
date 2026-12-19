@@ -34,7 +34,7 @@ func linkTargets(tx Txn, kind catalog.ObjectKind, id catalog.ObjectID, links []c
 		if err != nil {
 			return err
 		}
-		target.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: kind, Table: id, Link: l.ID, TableName: name, LinkName: l.Name, TableIdent: qualifiedIdent(name), LinkIdent: dberr.IdentOf(l), Enforced: l.Enforced, TargetUnique: l.TargetUnique})
+		target.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: kind, Table: id, Link: l.ID, TableName: name, LinkName: l.Name, Enforced: l.Enforced, TargetUnique: l.TargetUnique})
 	}
 	return targets.put(tx)
 }
@@ -154,8 +154,8 @@ func dropTables(tx Txn, tables []droppedTable, what dberr.ConstMsg) error {
 // when a table-level LINK l of another table, a Stream, or a Queue points to
 // name.
 func tableLinkedTable(name string, l catalog.IncomingTableLink, what dberr.ConstMsg) error {
-	link := dberr.Qualified(l.TableIdent, l.LinkIdent)
-	return dberr.NewMsg(reasons.DependentsExist, dberr.Sprintf("%s of the table %s, which the link %s of the %s %s points to; drop that link or %s first, or in the same statement", dberr.Sprintf(what), qualifiedIdent(name), l.LinkIdent, dberr.IdentOf(l.ChildKind), l.TableIdent, dberr.IdentOf(l.ChildKind)),
+	link := dberr.Qualified(l.TableIdent(), l.LinkIdent())
+	return dberr.NewMsg(reasons.DependentsExist, dberr.Sprintf("%s of the table %s, which the link %s of the %s %s points to; drop that link or %s first, or in the same statement", dberr.Const(what), qualifiedIdent(name), l.LinkIdent(), dberr.IdentOf(l.ChildKind), l.TableIdent(), dberr.IdentOf(l.ChildKind)),
 		dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
 		dberr.FieldIdent(reasons.MetadataObjectName, link))
 }
@@ -200,7 +200,7 @@ func dropType(tx Txn, dt droppedType, what dberr.ConstMsg) error {
 		}
 		col := cols[i]
 		tableIdent := qualifiedIdent(u.TableName)
-		return dberr.NewMsg(reasons.DependentsExist, dberr.Sprintf("%s of the type %s, which the column %s of the %s %s uses; drop or alter that column first", dberr.Sprintf(what), qualifiedIdent(dt.full), dberr.IdentOf(col), dberr.IdentOf(u.UserKind), tableIdent),
+		return dberr.NewMsg(reasons.DependentsExist, dberr.Sprintf("%s of the type %s, which the column %s of the %s %s uses; drop or alter that column first", dberr.Const(what), qualifiedIdent(dt.full), dberr.IdentOf(col), dberr.IdentOf(u.UserKind), tableIdent),
 			dberr.Field(reasons.MetadataObjectType, catalog.ObjectColumn),
 			dberr.FieldIdent(reasons.MetadataObjectName, dberr.Qualified(tableIdent, dberr.IdentOf(col))))
 	}
@@ -495,7 +495,7 @@ func checkLinkTypesAgree(kind catalog.ObjectKind, cols []catalog.Column, parent 
 
 func linkTypeMismatch(kind catalog.ObjectKind, childFull string, l catalog.Link) error {
 	childIdent := qualifiedIdent(childFull)
-	return dberr.NewMsg(reasons.DependentsExist, dberr.Sprintf("the link %s of the %s %s no longer matches the types of the key columns of %s.%s; update the linked columns and the target key together in the same DDL transaction", dberr.IdentOf(l), dberr.IdentOf(kind), childIdent, l.TargetSchemaIdent, l.TargetNameIdent),
+	return dberr.NewMsg(reasons.DependentsExist, dberr.Sprintf("the link %s of the %s %s no longer matches the types of the key columns of %s.%s; update the linked columns and the target key together in the same DDL transaction", dberr.IdentOf(l), dberr.IdentOf(kind), childIdent, l.TargetSchemaIdent(), l.TargetNameIdent()),
 		dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
 		dberr.FieldIdent(reasons.MetadataObjectName, dberr.Qualified(childIdent, dberr.IdentOf(l))))
 }

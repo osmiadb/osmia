@@ -77,3 +77,15 @@ func TestMessagesHoldNoText(t *testing.T) {
 		}
 	}
 }
+
+func TestParsePercentTokenMessage(t *testing.T) {
+	for _, sql := range []string{"%", "INSERT INTO t %"} {
+		_, err := Parse(sql)
+		if err == nil {
+			t.Fatalf("Parse(%q) succeeded, want SQL_SYNTAX", sql)
+		}
+		if !strings.Contains(err.Error(), "found '%'") {
+			t.Errorf("Parse(%q) = %q, want substring \"found '%%'\"", sql, err.Error())
+		}
+	}
+}

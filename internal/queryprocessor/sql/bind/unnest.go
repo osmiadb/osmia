@@ -36,8 +36,10 @@ func (*Unnest) source() {}
 type ScheduledEvents struct {
 	Stream Stream
 	// As is the name of the item: the name that AS gives, or else the name
-	// of the Stream or the Queue.
-	As string
+	// of the Stream or the Queue. AsIdent carries its validated identifier
+	// for errors and logs.
+	As      string
+	AsIdent dberr.Ident
 }
 
 func (*ScheduledEvents) source() {}
@@ -555,7 +557,7 @@ func (tableFunctions) ScheduledEvents(functions.Signature) tableKernel {
 		if err := sc.add(r, f.Pos()); err != nil {
 			return nil, err
 		}
-		return &ScheduledEvents{Stream: s, As: r.nameText()}, nil
+		return &ScheduledEvents{Stream: s, As: r.nameText(), AsIdent: r.nameIdent()}, nil
 	}
 }
 

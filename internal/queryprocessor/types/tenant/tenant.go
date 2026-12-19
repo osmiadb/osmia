@@ -11,6 +11,13 @@
 // column: Of converts the value of the column, and Value converts a tenant
 // key back to a value of the column. A Key exists only after one of these
 // checks, so no code below the server checks the rule again.
+//
+// # Names for errors and logs
+//
+// Key implements dberr.Named. Its id field is unexported and holds only a
+// validated tenant ID (1..128 bytes of [a-zA-Z0-9._:-]) produced by Resolve,
+// Parse, ParseOfKind, or Of. Key has no String method so tenant IDs do not
+// reach fmt-formatted errors or logs implicitly.
 package tenant
 
 import (
@@ -70,7 +77,7 @@ func Parse(typeID uint64, s string, of dberr.ConstMsg) (Key, error) {
 // the message. It fails with an internal error when base is no kind of the
 // base type of a tenant type.
 func ParseOfKind(typeID uint64, base types.Kind, s string, of dberr.ConstMsg) (Key, error) {
-	return parseOfKind(typeID, base, s, dberr.Sprintf(of))
+	return parseOfKind(typeID, base, s, dberr.Const(of))
 }
 
 func parseOfKind(typeID uint64, base types.Kind, s string, of dberr.Msg) (Key, error) {
@@ -116,7 +123,7 @@ func (k Key) TypeID() uint64 { return k.typeID }
 // breaks the rule of tenant IDs, with of in the message as Parse does. It
 // fails when v is NULL, or of a kind that a tenant column does not have.
 func Of(typeID uint64, v types.Value, of dberr.ConstMsg) (Key, error) {
-	return OfMsg(typeID, v, dberr.Sprintf(of))
+	return OfMsg(typeID, v, dberr.Const(of))
 }
 
 // OfMsg behaves like Of with a pre-built dberr.Msg describing the source.

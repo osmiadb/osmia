@@ -783,7 +783,7 @@ func parse(sql string, rpc statements.Rpc, tn tenant.Key, params ParamMap, pagin
 		return nil, err
 	}
 	if j := startJobOf(p.Statement); j != nil {
-		if err := checkJobRequest(j, p.ParamNames, tn, params); err != nil {
+		if err := checkJobRequest(j, p.ParamTokens, tn, params); err != nil {
 			return nil, err
 		}
 	}

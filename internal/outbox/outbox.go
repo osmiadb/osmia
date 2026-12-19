@@ -25,6 +25,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/logging"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -115,11 +116,10 @@ type Transport interface {
 // its events, the earliest commit time of their store, and the events in the
 // order of the group.
 type Send struct {
-	Group     outboxkey.OutboxGroup
-	Kind      outboxkey.OutboxTargetKind
-	Name      string
-	NameIdent dberr.Ident
-	Catalog   logentry.LSN
+	Group   outboxkey.OutboxGroup
+	Kind    outboxkey.OutboxTargetKind
+	Name    opt.Val[dberr.Ident]
+	Catalog logentry.LSN
 	After     time.Time
 	Events    []commitrequest.OutboxDeliverEvent
 }
@@ -1266,8 +1266,7 @@ func (e *Engine) send(ctx context.Context, s *sender, g outboxkey.OutboxGroup) e
 	if defectOn(defectSkipsHLCAdvance) {
 		b.after = time.Time{}
 	}
-	name := b.meta.TargetSchema + "." + b.meta.TargetName
-	rcpt, err := e.transport.Deliver(ctx, Send{Group: g, Kind: b.meta.TargetKind, Name: name, NameIdent: targetQualifiedIdent(b.meta.TargetSchema, b.meta.TargetName), Catalog: b.catalog, After: b.after, Events: b.events})
+	rcpt, err := e.transport.Deliver(ctx, Send{Group: g, Kind: b.meta.TargetKind, Name: targetQualifiedIdent(b.meta.TargetSchema, b.meta.TargetName), Catalog: b.catalog, After: b.after, Events: b.events})
 	if err != nil {
 		return e.failed(ctx, s, g, gs, err)
 	}
@@ -1383,13 +1382,13 @@ func targetSegmentMsg(s string) dberr.Msg {
 	return dberr.Sprintf("%s", dberr.IdentOf(id))
 }
 
-func targetQualifiedIdent(schema, name string) dberr.Ident {
+func targetQualifiedIdent(schema, name string) opt.Val[dberr.Ident] {
 	s, okS := outboxkey.ParseTargetIdent(schema)
 	n, okN := outboxkey.ParseTargetIdent(name)
 	if !okS || !okN {
-		return dberr.Ident{}
+		return opt.None[dberr.Ident]()
 	}
-	return dberr.Qualified(dberr.IdentOf(s), dberr.IdentOf(n))
+	return opt.Some(dberr.Qualified(dberr.IdentOf(s), dberr.IdentOf(n)))
 }
 
 // upkeepStep is the step of the upkeep. It works on one shard of the pass: it

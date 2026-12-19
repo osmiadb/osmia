@@ -46,7 +46,7 @@ func TestCompositeLinkWriteChecksAndBitmapIntersection(t *testing.T) {
 	linkID, _ := childDef.AddLink(catalog.Link{Name: "p", Columns: []catalog.ColumnID{2, 3}, TargetTable: 10, TargetSchema: "public", TargetName: "parents", Enforced: true})
 	_, _ = childDef.AddIndex(2)
 	_, _ = childDef.AddIndex(3)
-	parentDef.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: 20, Link: linkID, TableName: "public.children", LinkName: "p", TableIdent: identOf("public", "children"), LinkIdent: dberr.IdentOf(childDef.Links[0]), Enforced: true})
+	parentDef.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: 20, Link: linkID, TableName: "public.children", LinkName: "p", Enforced: true})
 
 	parent := Prepare(catalog.TableRef{
 		Def:       parentDef,

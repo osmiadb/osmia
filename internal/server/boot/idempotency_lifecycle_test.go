@@ -134,7 +134,7 @@ func (l *pipeListener) Addr() net.Addr { return pipeAddr{} }
 type pipeAddr struct{}
 
 func (pipeAddr) Network() string { return "pipe" }
-func (pipeAddr) String() string  { return "pipe" }
+func (pipeAddr) String() string  { return "127.0.0.1:0" }
 
 func tenantKey(id string) *osmiav1.TenantKey {
 	if id == "" {
@@ -181,7 +181,7 @@ func startTestServerWith(t *testing.T, baseFS vfs.FS, edit func(*server.Deps), w
 	var codes []int
 	h := halt.New(logger, func(code int) { codes = append(codes, code) })
 	d := server.Deps{
-		Config: config.Config{Listen: "pipe", DataDir: "data"},
+		Config: config.Config{Listen: "127.0.0.1:0", DataDir: "data"},
 		Logger: logger,
 		Clock:  clock.Real{},
 		Halt:   h,

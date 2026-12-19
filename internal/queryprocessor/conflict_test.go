@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -523,5 +524,23 @@ func TestANewDefaultLinkDoesNotConflictWithTheRemovalOfTheRowsOfItsTarget(t *tes
 				}
 			})
 		}
+	}
+}
+
+func TestScheduledEventsConflictMetadataReportsAliasPath(t *testing.T) {
+	l := newEnv(t, true).start(t, &fixedClock{t0})
+	batch(t, l, step("CREATE TABLE t (id INT64, PRIMARY KEY (id))"), step("CREATE STREAM ev (body STRING)"))
+	tx := begin(t, l)
+	runIn(t, tx, step("SELECT s._seq FROM scheduled_events(ev) AS s"))
+	runIn(t, tx, step("INSERT INTO t (id) VALUES (1)"))
+	batch(t, l, step("EMIT INTO ev (body) VALUES ('x') VISIBLE AFTER INTERVAL '1 minute'"))
+	err := l.commit(t.Context(), tx, l.adj.Commit)
+	ce, ok := errors.AsType[conflictError](err)
+	if !ok {
+		t.Fatalf("commit = %v, want conflictError", err)
+	}
+	de := dberr.NewMsg(reasons.TxConflict, dberr.Sprintf("conflict"), conflictFields(ce.read, nil)...)
+	if got, ok := de.Value(reasons.MetadataPath); !ok || got != "s" {
+		t.Fatalf("TX_CONFLICT metadata path = (%q, %t), want (\"s\", true)", got, ok)
 	}
 }

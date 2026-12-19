@@ -3,8 +3,10 @@ package dberr
 import (
 	"errors"
 	"maps"
+	"math"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"connectrpc.com/connect/v2"
@@ -40,6 +42,58 @@ func TestNewMsgHasTheTextOfTheMsg(t *testing.T) {
 	e := NewMsg(reasons.InvalidValue, Sprintf("the text has %d bytes", 3), FieldInt(reasons.MetadataLimit, 2))
 	if limit, ok := e.Value(reasons.MetadataLimit); e.Reason() != reasons.InvalidValue || e.Error() != "the text has 3 bytes" || !ok || limit != "2" {
 		t.Errorf("NewMsg = %v %q %q, want INVALID_VALUE with the text and the limit 2", e.Reason(), e.Error(), limit)
+	}
+}
+
+func TestFieldMsgAndWithinMsg(t *testing.T) {
+	inner := NewMsg(reasons.InvalidValue, Sprintf("bad value"), FieldMsg(reasons.MetadataPath, Sprintf("a.%s", Ident{s: "b"})))
+	got, ok := inner.Value(reasons.MetadataPath)
+	if !ok || got != "a.b" {
+		t.Fatalf("FieldMsg value = (%q, %t), want (\"a.b\", true)", got, ok)
+	}
+	wrapped := inner.WithinMsg(Sprintf("step %d", 2))
+	if wrapped.Error() != "step 2: bad value" {
+		t.Errorf("WithinMsg message = %q, want \"step 2: bad value\"", wrapped.Error())
+	}
+	if got, ok := wrapped.Value(reasons.MetadataPath); !ok || got != "a.b" {
+		t.Errorf("WithinMsg dropped metadata path = (%q, %t)", got, ok)
+	}
+	if inner.Error() != "bad value" {
+		t.Errorf("WithinMsg mutated receiver message to %q", inner.Error())
+	}
+	if got := Const(ConstMsg("100%")).String(); got != "100%" {
+		t.Errorf("Const(\"100%%\") = %q, want \"100%%\"", got)
+	}
+}
+
+func TestDurationAndRFC3339NanoMsg(t *testing.T) {
+	for _, d := range []time.Duration{
+		0,
+		time.Nanosecond,
+		-time.Nanosecond,
+		1500 * time.Nanosecond,
+		250 * time.Microsecond,
+		1250 * time.Microsecond,
+		1500 * time.Millisecond,
+		-65*time.Second - 40*time.Millisecond,
+		2*time.Hour + 3*time.Minute + 4*time.Second + 500*time.Microsecond,
+		math.MaxInt64,
+		math.MinInt64,
+	} {
+		if got, want := DurationMsg(d).String(), d.String(); got != want {
+			t.Errorf("DurationMsg(%v) = %q, want %q", d, got, want)
+		}
+	}
+	loc := time.FixedZone("JST", 9*3600)
+	for _, tm := range []time.Time{
+		time.Date(2026, 12, 19, 12, 34, 56, 0, time.UTC),
+		time.Date(2026, 12, 19, 12, 34, 56, 120_000_000, time.UTC),
+		time.Date(9999, 12, 31, 23, 59, 59, 999_999_999, time.UTC),
+		time.Date(2026, 12, 19, 21, 34, 56, 5, loc),
+	} {
+		if got, want := RFC3339NanoMsg(tm).String(), tm.UTC().Format(time.RFC3339Nano); got != want {
+			t.Errorf("RFC3339NanoMsg(%v) = %q, want %q", tm, got, want)
+		}
 	}
 }
 

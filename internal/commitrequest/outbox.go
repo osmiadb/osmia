@@ -130,7 +130,7 @@ func (e OutboxEmit) MaxWrites(src keyspace.Tenant) (int, error) {
 	b.add(outboxkey.OutboxHourRefKey(0), nil)
 	b.n += 2 * outboxkey.OutboxCountSize
 	b.add(outboxkey.OutboxGroupKey(g))
-	meta, err := outboxkey.MaxOutboxGroupMetaSize(e.TargetKind, len(e.TargetSchema), len(e.TargetName))
+	meta, err := outboxkey.MaxOutboxGroupMetaSize(e.TargetKind, len(e.TargetSchema.String()), len(e.TargetName.String()))
 	if err != nil {
 		return 0, err
 	}
@@ -160,13 +160,11 @@ type OutboxEmit struct {
 	// TENANT KEY, and NoTenant for a global Stream or Queue.
 	Dst keyspace.Tenant
 	// Target is the object ID of the target, TargetKind its kind, and
-	// TargetSchema and TargetName its namespace and its name, which the
-	// system view and the logs of the outbox show. TargetSchemaIdent and
-	// TargetNameIdent carry the validated names for errors and logs.
-	Target                             ids.ObjectID
-	TargetKind                         outboxkey.OutboxTargetKind
-	TargetSchema, TargetName           string
-	TargetSchemaIdent, TargetNameIdent dberr.Ident
+	// TargetSchema and TargetName its validated namespace and name, which the
+	// system view, errors, and logs of the outbox show.
+	Target                   ids.ObjectID
+	TargetKind               outboxkey.OutboxTargetKind
+	TargetSchema, TargetName dberr.Ident
 	// Payload is the event, without its emitted_at and its shard ID, which
 	// the commit gives it.
 	Payload outboxkey.OutboxPayload
@@ -189,12 +187,11 @@ type OutboxDeliverEvent struct {
 // it are stored, and it and the events after it wait.
 type OutboxDeliver struct {
 	Group outboxkey.OutboxGroup
-	// Name is the name of the target with its namespace, which an error
-	// names, NameIdent carries the validated name for errors and logs, and
-	// Limits its limits, from the catalog that built the request.
-	Name      string
-	NameIdent dberr.Ident
-	Limits    StreamLimits
+	// Name is the validated name of the target with its namespace, when known,
+	// which an error names, and Limits its limits, from the catalog that built
+	// the request.
+	Name   opt.Val[dberr.Ident]
+	Limits StreamLimits
 	Events    []OutboxDeliverEvent
 }
 

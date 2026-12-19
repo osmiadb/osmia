@@ -23,6 +23,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -435,7 +436,7 @@ func outboxDeliverOn(t *testing.T, sh *shardUnit, g outboxkey.OutboxGroup, origi
 	}
 	ans := commitOn(t, sh, commitrequest.Request{
 		Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
-		StreamOps: []commitrequest.StreamOp{commitrequest.OutboxDeliver{Group: g, Name: "public.ev", Events: events}},
+		StreamOps: []commitrequest.StreamOp{commitrequest.OutboxDeliver{Group: g, Name: opt.Some(dberr.Qualified(targetIdent("public"), targetIdent("ev"))), Events: events}},
 	})
 	out := make([]commitrequest.OutboxDeliverKind, len(ans.OutboxDeliver))
 	for i, o := range ans.OutboxDeliver {

@@ -79,6 +79,9 @@ type Parsed struct {
 	// the order of their first occurrences in the text. A statement that the
 	// parser does not parse further has the names of its parameters too.
 	ParamNames []string
+	// ParamTokens holds the first parsed *Param of each entry in ParamNames,
+	// in the same order.
+	ParamTokens []*Param
 	// Canonical is the canonical token stream of the query of a SELECT, or
 	// of the SELECT of an EXPLAIN, that ParseCanonical gives, and nil for
 	// another statement and from Parse. canonical.go says what it holds.
@@ -149,7 +152,7 @@ func parse(sql string, canonical bool) (parsed *Parsed, err *Error) {
 		if p.peek().kind != tEOF {
 			p.unexpected("the end of the statement")
 		}
-		parsed = &Parsed{Text: sql, Statement: s, Params: p.params, ParamNames: p.paramNames}
+		parsed = &Parsed{Text: sql, Statement: s, Params: p.params, ParamNames: p.paramNames, ParamTokens: p.paramTokens}
 		if canonical {
 			parsed.Canonical = p.canonical(s)
 		}
@@ -250,7 +253,7 @@ func invalidUTF8(s string) (int, bool) {
 
 // fail stops the parse with a syntax error at the offset at.
 func fail(at int, msg dberr.ConstMsg) {
-	failMsg(at, dberr.Sprintf(msg))
+	failMsg(at, dberr.Const(msg))
 }
 
 // failMsg stops the parse with a syntax error message at the offset at.
@@ -267,7 +270,8 @@ type parser struct {
 	// the name of each parameter once, in the order of their first
 	// occurrences.
 	params     int
-	paramNames []string
+	paramNames  []string
+	paramTokens []*Param
 	paramSeen  map[string]struct{}
 	// depth is the level of nesting at the current place, without the items
 	// of the FROM of the queries around it.
@@ -340,7 +344,7 @@ func (p *parser) exprText() (Expr, string) {
 // unexpected stops the parse at the next token. want says what the grammar
 // expects at that place.
 func (p *parser) unexpected(want dberr.ConstMsg) {
-	p.unexpectedMsg(dberr.Sprintf(want))
+	p.unexpectedMsg(dberr.Const(want))
 }
 
 func (p *parser) unexpectedMsg(want dberr.Msg) {
@@ -625,13 +629,15 @@ func equalFold(s, w string) bool {
 // param returns the occurrence of the parameter of the token t, and records
 // it.
 func (p *parser) param(t token) *Param {
+	p.params++
+	node := &Param{At: t.pos, Index: p.params - 1, Name: t.text}
 	if _, ok := p.paramSeen[t.text]; !ok {
 		if p.paramSeen == nil {
 			p.paramSeen = map[string]struct{}{}
 		}
 		p.paramSeen[t.text] = struct{}{}
 		p.paramNames = append(p.paramNames, t.text)
+		p.paramTokens = append(p.paramTokens, node)
 	}
-	p.params++
-	return &Param{At: t.pos, Index: p.params - 1, Name: t.text}
+	return node
 }

@@ -25,7 +25,8 @@ import (
 //   - shardmap.ShardName: unexported string field constructed only by
 //     ShardNameOf after IsValidShardID.
 //   - config.NodeAddr: unexported string field constructed only by
-//     ParseNodeAddr after netip.ParseAddrPort or "pipe".
+//     ParseNodeAddr after netip.ParseAddrPort with no IPv6 zone identifier,
+//     storing canonical ap.String().
 //   - outboxkey.TargetIdent: unexported string field constructed only by
 //     ParseTargetIdent after enforcing 1..63 bytes of [a-z_][a-z0-9_]*.
 //   - access.headerName: unexported struct and constructor enforcing
@@ -87,16 +88,31 @@ var validNameCallers = map[string]bool{
 	moduleInternal + "queryprocessor/types/tenant": true,
 	catalogPkg:                                 true,
 	moduleInternal + "delivery":                true,
-	moduleInternal + "queryprocessor/access":   true,
 	moduleInternal + "queryprocessor/sql/bind": true,
 	moduleInternal + "queryprocessor/ddl":      true,
 }
 
+// fenceIDCallers are the non-test packages allowed to reference
+// fencetoken.NewFenceID. Packages under test/ are also allowed.
+var fenceIDCallers = map[string]bool{
+	moduleInternal + "node":                    true,
+	moduleInternal + "queryprocessor":          true,
+	moduleInternal + "queryprocessor/sql/exec": true,
+}
+
+// targetIdentCallers are the non-test packages allowed to reference
+// outboxkey.ParseTargetIdent. Packages under test/ are also allowed.
+var targetIdentCallers = map[string]bool{
+	moduleInternal + "outbox": true,
+}
+
 // The messages of the findings of the origins of names.
 const (
-	notNamed          = "the type implements dberr.Named, which only the types of the audited list of tools/msgcheck do, because the name that its IdentName returns goes into errors and log lines"
-	notOrigin         = "a value of a type that implements dberr.Named is made only in its own package, because a composite literal, a conversion, or a write of its name field outside that package can put any string into the name"
-	notValidNameScope = "types.ParseName and types.ParseOutputName may be used only in name-validating packages (types, types/tenant, catalog, delivery, access, sql/bind, ddl) and tests, because forging a ValidName from a data value would bypass msgcheck"
+	notNamed            = "the type implements dberr.Named, which only the types of the audited list of tools/msgcheck do, because the name that its IdentName returns goes into errors and log lines"
+	notOrigin           = "a value of a type that implements dberr.Named is made only in its own package, because a composite literal, a conversion, or a write of its name field outside that package can put any string into the name"
+	notValidNameScope   = "types.ParseName and types.ParseOutputName may be used only in name-validating packages (types, types/tenant, catalog, delivery, sql/bind, ddl) and tests, because forging a ValidName from a data value would bypass msgcheck"
+	notFenceIDScope     = "fencetoken.NewFenceID may be used only in audited fence-record packages (node, queryprocessor, sql/exec) and tests, because wrapping arbitrary 16-byte values as a FenceID would bypass msgcheck"
+	notTargetIdentScope = "outboxkey.ParseTargetIdent may be used only in internal/outbox and tests, because parsing arbitrary strings as a TargetIdent would bypass msgcheck"
 )
 
 // checkOrigins reports each type of the package outside named whose method
@@ -148,7 +164,10 @@ func checkOrigins(pass *analysis.Pass, named map[pkgType]string) {
 		}
 		return false
 	}
-	allowValidName := validNameCallers[pass.Pkg.Path()] || strings.HasPrefix(pass.Pkg.Path(), "github.com/osmiadb/osmia/test/")
+	isTestPkg := strings.HasPrefix(pass.Pkg.Path(), "github.com/osmiadb/osmia/test/")
+	allowValidName := validNameCallers[pass.Pkg.Path()] || isTestPkg
+	allowFenceID := fenceIDCallers[pass.Pkg.Path()] || pass.Pkg.Path() == fencetokenPkg || isTestPkg
+	allowTargetIdent := targetIdentCallers[pass.Pkg.Path()] || pass.Pkg.Path() == outboxkeyPkg || isTestPkg
 	for _, f := range pass.Files {
 		if isTestFile(pass, f.Pos()) {
 			continue
@@ -158,10 +177,15 @@ func checkOrigins(pass *analysis.Pass, named map[pkgType]string) {
 				checkNamed(pass, named, ts)
 				return true
 			}
-			if !allowValidName {
-				if id, ok := n.(*ast.Ident); ok {
-					if fn, ok := pass.TypesInfo.Uses[id].(*types.Func); ok && fn.Pkg() != nil && fn.Pkg().Path() == typesPkg && (fn.Name() == "ParseName" || fn.Name() == "ParseOutputName") {
+			if id, ok := n.(*ast.Ident); ok {
+				if fn, ok := pass.TypesInfo.Uses[id].(*types.Func); ok && fn.Pkg() != nil {
+					switch {
+					case !allowValidName && fn.Pkg().Path() == typesPkg && (fn.Name() == "ParseName" || fn.Name() == "ParseOutputName"):
 						pass.Reportf(id.Pos(), "%s", notValidNameScope)
+					case !allowFenceID && fn.Pkg().Path() == fencetokenPkg && fn.Name() == "NewFenceID":
+						pass.Reportf(id.Pos(), "%s", notFenceIDScope)
+					case !allowTargetIdent && fn.Pkg().Path() == outboxkeyPkg && fn.Name() == "ParseTargetIdent":
+						pass.Reportf(id.Pos(), "%s", notTargetIdentScope)
 					}
 				}
 			}

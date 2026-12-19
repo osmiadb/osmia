@@ -66,7 +66,7 @@ func FuzzConnectHTTPJSON(f *testing.F) {
 		haltMu.Unlock()
 	})
 	d, err := withInMemory(server.Deps{
-		Config: config.Config{Listen: "pipe", InMemory: true},
+		Config: config.Config{Listen: "127.0.0.1:0", InMemory: true},
 		Logger: logger,
 		Clock:  clock.Real{},
 		Halt:   h,
@@ -96,7 +96,7 @@ func FuzzConnectHTTPJSON(f *testing.F) {
 
 	srv := server.New(d, reg)
 	srv.Attach(lead, n.Delivery(), n)
-	srv.Serving(context.Background(), "pipe")
+	srv.Serving(context.Background(), "127.0.0.1:0")
 	handler := srv.Handler()
 	logBuf.take()
 

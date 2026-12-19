@@ -91,7 +91,7 @@ func emitAsyncIDs(t *testing.T, n *Node, src string, to asyncTarget, dst string,
 		id := id(i)
 		eventIDs = append(eventIDs, id)
 		ops = append(ops, commitrequest.OutboxEmit{
-			Dst: tenantOf(dst), Target: to.id, TargetKind: to.kind, TargetSchema: catalog.PublicName, TargetName: to.name,
+			Dst: tenantOf(dst), Target: to.id, TargetKind: to.kind, TargetSchema: targetIdent(catalog.PublicName), TargetName: targetIdent(to.name),
 			Payload: outboxkey.OutboxPayload{
 				EventID: id, CatalogVersion: ids.CatalogVersion(sh.catalogVersion()), OrderingKey: opt.Some("o"),
 				Headers: []outboxkey.OutboxHeader{{Name: "h", Value: "v"}},
@@ -102,6 +102,14 @@ func emitAsyncIDs(t *testing.T, n *Node, src string, to asyncTarget, dst string,
 	commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Tenant: tenantOf(src), StreamOps: ops, BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion())})
 	n.outbox.WakeEmit(sh.id)
 	return eventIDs
+}
+
+func targetIdent(s string) dberr.Ident {
+	id, ok := outboxkey.ParseTargetIdent(s)
+	if !ok {
+		panic("invalid test target ident: " + s)
+	}
+	return dberr.IdentOf(id)
 }
 
 // storedEvents returns the events of the Stream or the Queue id on sh, in
@@ -292,7 +300,7 @@ func TestAFullTargetHoldsItsGroupAlone(t *testing.T) {
 				id := [16]byte{0x0b, tag, 15: byte(i)}
 				eventIDs = append(eventIDs, id)
 				ops = append(ops, commitrequest.OutboxEmit{
-					Dst: tenantOf(b), Target: small.id, TargetKind: small.kind, TargetSchema: catalog.PublicName, TargetName: small.name,
+					Dst: tenantOf(b), Target: small.id, TargetKind: small.kind, TargetSchema: targetIdent(catalog.PublicName), TargetName: targetIdent(small.name),
 					Payload: outboxkey.OutboxPayload{EventID: id, CatalogVersion: ids.CatalogVersion(sh.catalogVersion()), Columns: eventPayload(t, small.schema, b, bytes.Repeat([]byte{tag}, int(catalog.StreamMaxSizeMinBytes)*2/5))},
 				})
 			}

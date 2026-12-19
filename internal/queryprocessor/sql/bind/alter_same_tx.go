@@ -53,14 +53,14 @@ func rebuildIndex(s *syntax.SchemaAlteration, a *alteration) error {
 		return err
 	}
 	full := a.full
-	pos, err := columnOf(&t.ColumnSchema, s.Column.Name, full)
+	pos, err := columnOf(&t.ColumnSchema, s.Column, full)
 	if err != nil {
 		return err
 	}
 	col := t.Columns[pos]
 	i := slices.IndexFunc(t.Indexes, func(ix catalog.Index) bool { return ix.Column == col.ID })
 	if i < 0 {
-		return notFound(catalog.ObjectIndex, full+"."+col.Name)
+		return notFoundIdent(catalog.ObjectIndex, dberr.Qualified(qualifiedIdent(full), dberr.IdentOf(col)))
 	}
 	t.Indexes[i].KeyVersion = catalog.NewEntryKeyVersion
 	return nil
@@ -86,5 +86,5 @@ func rebuildConstraint(s *syntax.SchemaAlteration, a *alteration) error {
 	case t.HasConstraint(name):
 		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the constraint %s of the table %s is the primary key or a CHECK constraint; REBUILD CONSTRAINT rebuilds the entries of a unique constraint", dberr.IdentOf(s.ConstraintName), qualifiedIdent(full)))
 	}
-	return notFound(catalog.ObjectConstraint, full+"."+name)
+	return notFoundIdent(catalog.ObjectConstraint, dberr.Qualified(qualifiedIdent(full), dberr.IdentOf(s.ConstraintName)))
 }

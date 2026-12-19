@@ -3,8 +3,9 @@
 // # Names for errors and logs
 //
 // NodeAddr implements dberr.Named. Its string field is unexported and
-// ParseNodeAddr accepts only a canonical IP:port accepted by netip.ParseAddrPort
-// or the literal "pipe", so it cannot hold arbitrary text.
+// ParseNodeAddr accepts only an IP:port accepted by netip.ParseAddrPort
+// with no IPv6 zone identifier, and stores the canonical ap.String() form,
+// so it cannot hold arbitrary text.
 package config
 
 import (
@@ -20,16 +21,14 @@ type NodeAddr struct {
 	s string
 }
 
-// ParseNodeAddr parses s as an IP:port address (or "pipe" for an in-process
-// listener).
+// ParseNodeAddr parses s as an IP:port address with no IPv6 zone identifier
+// and stores its canonical form.
 func ParseNodeAddr(s string) (NodeAddr, bool) {
-	if s == "pipe" {
-		return NodeAddr{s: s}, true
-	}
-	if _, err := netip.ParseAddrPort(s); err != nil {
+	ap, err := netip.ParseAddrPort(s)
+	if err != nil || ap.Addr().Zone() != "" {
 		return NodeAddr{}, false
 	}
-	return NodeAddr{s: s}, true
+	return NodeAddr{s: ap.String()}, true
 }
 
 // String returns the address text.

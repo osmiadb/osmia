@@ -34,3 +34,5 @@ func FieldIdent(f int, v Ident) FieldValue { return FieldValue{} }
 func FieldInt(f int, v int64) FieldValue { return FieldValue{} }
 
 func FieldUint(f int, v uint64) FieldValue { return FieldValue{} }
+
+func FieldMsg(f int, v Msg) FieldValue { return FieldValue{} }

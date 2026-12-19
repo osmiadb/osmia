@@ -76,7 +76,7 @@ func TestTheSettlementsOfATransaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []commitrequest.StreamOp{
-		commitrequest.StreamEmit{Stream: 3, Name: "public.s", NameIdent: qualifiedIdent("public.s"), Event: logentry.StreamEvent{}},
+		commitrequest.StreamEmit{Stream: 3, Name: qualifiedIdent("public.s"), Event: logentry.StreamEvent{}},
 		ack,
 		commitrequest.StreamCancel{Stream: 3, Tenant: keyspace.ForTenant(ids.TenantTypeID(typestest.TenantTypeID), "acme"), EventID: [16]byte{1}, Token: 5},
 		term,
@@ -179,7 +179,7 @@ func TestASeekCountsInTheWritesOfItsTransaction(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if want := []commitrequest.StreamOp{commitrequest.StreamEmit{Stream: 3, Name: "public.s", NameIdent: qualifiedIdent("public.s"), Event: logentry.StreamEvent{}}, seek}; !reflect.DeepEqual(ops, want) {
+		if want := []commitrequest.StreamOp{commitrequest.StreamEmit{Stream: 3, Name: qualifiedIdent("public.s"), Event: logentry.StreamEvent{}}, seek}; !reflect.DeepEqual(ops, want) {
 			t.Errorf("the operations are %+v, want %+v", ops, want)
 		}
 		_, err = tx.buildStreamOps(tx.snapshot, singleStream{catalog.NewStream(3)}, 0, nil)

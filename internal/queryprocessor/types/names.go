@@ -24,7 +24,7 @@ func (n ValidName) IdentName() string { return n.s }
 
 // ParseName checks name as CheckName does and returns it as a ValidName.
 func ParseName(objectType dberr.ConstMsg, name string) (ValidName, error) {
-	if err := checkName(dberr.Sprintf(objectType), name, false); err != nil {
+	if err := checkName(dberr.Const(objectType), name, false); err != nil {
 		return ValidName{}, err
 	}
 	return ValidName{s: name}, nil
@@ -47,7 +47,7 @@ func ParseOutputName(name string, quoted bool) (ValidName, error) {
 // letter. The name of a field of a Struct follows the same rule. Errors
 // report length and byte offsets without echoing untrusted name bytes.
 func CheckName(objectType dberr.ConstMsg, name string) error {
-	return checkName(dberr.Sprintf(objectType), name, false)
+	return checkName(dberr.Const(objectType), name, false)
 }
 
 // CheckNameMsg behaves like CheckName with a pre-built dberr.Msg object type.
@@ -134,5 +134,5 @@ func CheckTenantValue(t Type, v Value) error {
 	if t.kind != Nominal || !t.nominal.IsTenant || v.kind != String {
 		return nil
 	}
-	return CheckTenantID(v.s, dberr.Sprintf("a value of the tenant type %s", dberr.IdentOf(t)))
+	return CheckTenantID(v.s, dberr.Sprintf("a value of the tenant type %s", t.NominalIdent()))
 }

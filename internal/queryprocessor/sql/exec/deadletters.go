@@ -389,9 +389,14 @@ func checkDeadLetterEvent(p *plan.InsertDeadLetters, ref catalog.StreamRef, valu
 			return e.WithinMsg(dberr.Sprintf("the condition of the CHECK constraint %s of the %s %s", c.NameIdent, dberr.IdentOf(ref.Kind), ref.NameIdent))
 		}
 		if !ok {
-			return dberr.NewMsg(reasons.CheckViolation, dberr.Sprintf("an event of the %s %s breaks the CHECK constraint %s", dberr.IdentOf(ref.Kind), ref.NameIdent, c.NameIdent),
-				objectTypeField(ref.Kind), dberr.FieldIdent(reasons.MetadataObjectName, ref.NameIdent),
-				dberr.FieldIdent(reasons.MetadataConstraint, c.NameIdent))
+			fields := []dberr.FieldValue{
+				dberr.FieldIdent(reasons.MetadataObjectName, ref.NameIdent),
+				dberr.FieldIdent(reasons.MetadataConstraint, c.NameIdent),
+			}
+			if fv, ok := catalog.ObjectTypeField(ref.ObjectType()); ok {
+				fields = append(fields, fv)
+			}
+			return dberr.NewMsg(reasons.CheckViolation, dberr.Sprintf("an event of the %s %s breaks the CHECK constraint %s", dberr.IdentOf(ref.Kind), ref.NameIdent, c.NameIdent), fields...)
 		}
 	}
 	return nil

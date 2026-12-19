@@ -71,7 +71,7 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap) (C
 	if err != nil {
 		return ControlResult{}, err
 	}
-	if err := checkParamNames(params, parsed.ParamNames); err != nil {
+	if err := checkParamNames(params, parsed.ParamTokens); err != nil {
 		return ControlResult{}, err
 	}
 	meta := p

@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -847,21 +846,15 @@ func table(id ObjectID, msg *internalv1.TableDescriptor) (*Table, error) {
 	t.PrimaryKey = PrimaryKey{ID: ConstraintID(pk.GetConstraintId()), Name: pk.GetName(), Columns: columnIDsOf(pk.GetColumnIds())}
 	t.Links = linksOf(msg.GetLinks())
 	for _, m := range msg.GetIncomingTableLinks() {
-		sID, oID := splitIdent(m.GetTableName())
-		in := IncomingTableLink{
+		t.IncomingTableLinks = append(t.IncomingTableLinks, IncomingTableLink{
 			ChildKind:    childKind(m.GetChildKind()),
 			Table:        ObjectID(m.GetTableId()),
 			Link:         LinkID(m.GetLinkId()),
 			TableName:    m.GetTableName(),
 			LinkName:     m.GetLinkName(),
-			TableIdent:   dberr.Qualified(sID, oID),
 			Enforced:     m.GetEnforced(),
 			TargetUnique: ConstraintID(m.GetTargetUniqueId()),
-		}
-		if lv, err := types.ParseName("link", in.LinkName); err == nil {
-			in.LinkIdent = dberr.IdentOf(lv)
-		}
-		t.IncomingTableLinks = append(t.IncomingTableLinks, in)
+		})
 	}
 	for _, m := range msg.GetIndexes() {
 		t.Indexes = append(t.Indexes, Index{
@@ -930,7 +923,7 @@ func checksOf(msgs []*internalv1.CheckDescriptor) []Check {
 func linksOf(msgs []*internalv1.LinkDescriptor) []Link {
 	var out []Link
 	for _, m := range msgs {
-		l := Link{
+		out = append(out, Link{
 			ID:           LinkID(m.GetId()),
 			Name:         m.GetName(),
 			Columns:      columnIDsOf(m.GetColumnIds()),
@@ -939,14 +932,7 @@ func linksOf(msgs []*internalv1.LinkDescriptor) []Link {
 			TargetName:   m.GetTargetName(),
 			Enforced:     m.GetEnforced(),
 			TargetUnique: ConstraintID(m.GetTargetUniqueId()),
-		}
-		if sv, err := types.ParseName("schema", l.TargetSchema); err == nil {
-			l.TargetSchemaIdent = dberr.IdentOf(sv)
-		}
-		if nv, err := types.ParseName("table", l.TargetName); err == nil {
-			l.TargetNameIdent = dberr.IdentOf(nv)
-		}
-		out = append(out, l)
+		})
 	}
 	return out
 }

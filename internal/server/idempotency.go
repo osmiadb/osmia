@@ -41,7 +41,7 @@ const (
 // duration in its range, and with INVALID_REQUEST when the request has a
 // TTL with no key.
 func idempotencyKey(key string, ttl *durationpb.Duration, message dberr.ConstMsg) (_ string, _ time.Duration, ok bool, err error) {
-	msg := dberr.Sprintf(message)
+	msg := dberr.Const(message)
 	if key == "" {
 		if ttl != nil {
 			return "", 0, false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the field idempotency_ttl of %s has a value, and the field idempotency_key is empty; a TTL needs a key", msg))
@@ -63,64 +63,10 @@ func idempotencyKey(key string, ttl *durationpb.Duration, message dberr.ConstMsg
 		}
 		d = ttl.AsDuration()
 		if d < ttlMin || d > ttlMax {
-			return "", 0, false, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field idempotency_ttl of %s is %s, outside the range of %s to %s", msg, durationMsg(d), durationMsg(ttlMin), durationMsg(ttlMax)))
+			return "", 0, false, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field idempotency_ttl of %s is %s, outside the range of %s to %s", msg, dberr.DurationMsg(d), dberr.DurationMsg(ttlMin), dberr.DurationMsg(ttlMax)))
 		}
 	}
 	return key, d, true, nil
-}
-
-// durationMsg formats d using Go's duration syntax without passing a raw string.
-func durationMsg(d time.Duration) dberr.Msg {
-	if d == 0 {
-		return dberr.Sprintf("0s")
-	}
-	neg := d < 0
-	var u uint64
-	if neg {
-		u = uint64(-d)
-	} else {
-		u = uint64(d)
-	}
-	sign := dberr.Sprintf("")
-	if neg {
-		sign = dberr.Sprintf("-")
-	}
-	if u < uint64(time.Second) {
-		switch {
-		case u < uint64(time.Microsecond):
-			return dberr.Sprintf("%s%dns", sign, u)
-		case u < uint64(time.Millisecond):
-			return dberr.Sprintf("%s%sµs", sign, fracMsg(u, uint64(time.Microsecond), 3))
-		default:
-			return dberr.Sprintf("%s%sms", sign, fracMsg(u, uint64(time.Millisecond), 6))
-		}
-	}
-	sec := u / uint64(time.Second)
-	ns := u % uint64(time.Second)
-	if sec < 60 {
-		return dberr.Sprintf("%s%ss", sign, fracMsg(u, uint64(time.Second), 9))
-	}
-	m := sec / 60
-	sec %= 60
-	if m < 60 {
-		return dberr.Sprintf("%s%dm%ss", sign, m, fracMsg(sec*uint64(time.Second)+ns, uint64(time.Second), 9))
-	}
-	h := m / 60
-	m %= 60
-	return dberr.Sprintf("%s%dh%dm%ss", sign, h, m, fracMsg(sec*uint64(time.Second)+ns, uint64(time.Second), 9))
-}
-
-func fracMsg(u, unit uint64, prec int) dberr.Msg {
-	whole := u / unit
-	rem := u % unit
-	if rem == 0 {
-		return dberr.Sprintf("%d", whole)
-	}
-	for prec > 0 && rem%10 == 0 {
-		rem /= 10
-		prec--
-	}
-	return dberr.Sprintf("%d.%0*d", whole, prec, rem)
 }
 
 // batchIdempotency returns the idempotency key of the batch req, whose

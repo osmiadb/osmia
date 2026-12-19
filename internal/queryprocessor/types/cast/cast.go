@@ -255,7 +255,7 @@ func fixed(f Func) rule {
 // mismatch returns the TYPE_MISMATCH error of a CAST from the type from to
 // the type to. more is a constant that follows the message, or "".
 func mismatch(from, to types.Type, more dberr.ConstMsg) error {
-	return dberr.NewMsg(reasons.TypeMismatch, dberr.Sprintf("CAST has no conversion from %s to %s%s", dberr.IdentOf(from), dberr.IdentOf(to), dberr.Sprintf(more)))
+	return dberr.NewMsg(reasons.TypeMismatch, dberr.Sprintf("CAST has no conversion from %s to %s%s", dberr.IdentOf(from), dberr.IdentOf(to), dberr.Const(more)))
 }
 
 // float returns the FLOAT64 value f, which a conversion of a number gives:

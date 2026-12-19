@@ -189,7 +189,7 @@ func snapshotExpired(holder string, held time.Duration) error {
 	if holder == holderQuery {
 		h = dberr.Sprintf("the query")
 	}
-	msg := dberr.Sprintf("%s held its snapshot for %s of leader time, which is over the limit of %s", h, durationMsg(held), durationMsg(snapshotHoldMax))
+	msg := dberr.Sprintf("%s held its snapshot for %s of leader time, which is over the limit of %s", h, dberr.DurationMsg(held), dberr.DurationMsg(snapshotHoldMax))
 	if holder == holderQuery {
 		msg = dberr.Sprintf("%s; a new query that starts after the last row that arrived reads the rest", msg)
 	}

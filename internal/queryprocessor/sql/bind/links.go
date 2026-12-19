@@ -180,7 +180,7 @@ func (b binder) addTableLink(d schemaDef, ld *syntax.LinkDef, s *syntax.CreateTa
 	for i, ident := range ld.Columns {
 		pos, ok := cs.ColumnIndexByName(ident.Name)
 		if !ok {
-			return notFound(catalog.ObjectColumn, full+"."+ident.Name)
+			return notFoundIdent(catalog.ObjectColumn, dberr.Qualified(fullID, dberr.IdentOf(ident)))
 		}
 		col := cs.Columns[pos]
 		if slices.Contains(colIDs[:i], col.ID) {
@@ -236,13 +236,13 @@ func (b binder) addTableLink(d schemaDef, ld *syntax.LinkDef, s *syntax.CreateTa
 		return err
 	}
 	if self {
-		t.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: t.ID, Link: newLinkID, TableName: full, LinkName: name, TableIdent: qualifiedIdent(full), LinkIdent: dberr.IdentOf(linkName), Enforced: ld.Enforced, TargetUnique: targetUnique})
+		t.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: t.ID, Link: newLinkID, TableName: full, LinkName: name, Enforced: ld.Enforced, TargetUnique: targetUnique})
 	} else if a != nil {
 		peer, err := b.peer(a, targetDef.ID, targetFull)
 		if err != nil {
 			return err
 		}
-		peer.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: a.kind, Table: d.objectID(), Link: newLinkID, TableName: full, LinkName: name, TableIdent: qualifiedIdent(full), LinkIdent: dberr.IdentOf(linkName), Enforced: ld.Enforced, TargetUnique: targetUnique})
+		peer.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: a.kind, Table: d.objectID(), Link: newLinkID, TableName: full, LinkName: name, Enforced: ld.Enforced, TargetUnique: targetUnique})
 	}
 	if a != nil && isTable {
 		return checkLinkIndexes(t, t.Links[len(t.Links)-1], full)
@@ -275,7 +275,7 @@ func linkTargetKey(t *catalog.ColumnSchema, targetDef *catalog.Table, ld *syntax
 		for i, ident := range ld.TargetColumns {
 			pos, ok := targetDef.ColumnIndexByName(ident.Name)
 			if !ok {
-				return 0, nil, notFound(catalog.ObjectColumn, targetFull+"."+ident.Name)
+				return 0, nil, notFoundIdent(catalog.ObjectColumn, dberr.Qualified(targetFullID, dberr.IdentOf(ident)))
 			}
 			if slices.Contains(named[:i], targetDef.Columns[pos].ID) {
 				return 0, nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the link %s of the table %s names the column %s of %s twice", name, fullID, dberr.IdentOf(ident), targetFullID))
@@ -364,7 +364,7 @@ func (b binder) writtenTable(name *syntax.ObjectName) (Table, error) {
 			Columns:   cols,
 			Def:       tdef,
 			Name:      l.TargetSchema + "." + l.TargetName,
-			NameIdent: dberr.Qualified(l.TargetSchemaIdent, l.TargetNameIdent),
+			NameIdent: dberr.Qualified(l.TargetSchemaIdent(), l.TargetNameIdent()),
 		})
 	}
 	for _, in := range def.IncomingTableLinks {
@@ -394,7 +394,7 @@ func (b binder) writtenTable(name *syntax.ObjectName) (Table, error) {
 		links.TableIncoming = append(links.TableIncoming, catalog.TableIncoming{
 			Def:       cdef,
 			Name:      in.TableName,
-			NameIdent: in.TableIdent,
+			NameIdent: in.TableIdent(),
 			Link:      l,
 			Columns:   cols,
 			Key:       key,

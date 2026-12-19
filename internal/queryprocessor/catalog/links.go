@@ -43,14 +43,12 @@ import (
 // Link is a table-level LINK on a standard table: LINK <Name> (<Columns>) TO
 // <TargetSchema>.<TargetName> [(<columns of the key>)] [ENFORCED].
 type Link struct {
-	ID                LinkID
-	Name              string
-	Columns           []ColumnID
-	TargetTable       ObjectID
-	TargetSchema      string
-	TargetName        string
-	TargetSchemaIdent dberr.Ident
-	TargetNameIdent   dberr.Ident
+	ID           LinkID
+	Name         string
+	Columns      []ColumnID
+	TargetTable  ObjectID
+	TargetSchema string
+	TargetName   string
 	// Enforced is true for LINK ... ENFORCED.
 	Enforced bool
 	// TargetUnique is the ID of the UNIQUE constraint of the target whose
@@ -61,21 +59,35 @@ type Link struct {
 // NewLink returns a Link with validated name and target table name.
 func NewLink(name types.ValidName, columns []ColumnID, targetTable ObjectID, targetSchema, targetName types.ValidName, enforced bool, targetUnique ConstraintID) Link {
 	return Link{
-		Name:              name.String(),
-		Columns:           columns,
-		TargetTable:       targetTable,
-		TargetSchema:      targetSchema.String(),
-		TargetName:        targetName.String(),
-		TargetSchemaIdent: dberr.IdentOf(targetSchema),
-		TargetNameIdent:   dberr.IdentOf(targetName),
-		Enforced:          enforced,
-		TargetUnique:      targetUnique,
+		Name:         name.String(),
+		Columns:      columns,
+		TargetTable:  targetTable,
+		TargetSchema: targetSchema.String(),
+		TargetName:   targetName.String(),
+		Enforced:     enforced,
+		TargetUnique: targetUnique,
 	}
 }
 
 // IdentName returns the name of the link.
 // An error or a log line names the link with it.
 func (l Link) IdentName() string { return l.Name }
+
+// TargetSchemaIdent returns the validated schema identifier of the target.
+func (l Link) TargetSchemaIdent() dberr.Ident {
+	if sv, err := types.ParseName("schema", l.TargetSchema); err == nil {
+		return dberr.IdentOf(sv)
+	}
+	return dberr.Ident{}
+}
+
+// TargetNameIdent returns the validated table identifier of the target.
+func (l Link) TargetNameIdent() dberr.Ident {
+	if nv, err := types.ParseName("table", l.TargetName); err == nil {
+		return dberr.IdentOf(nv)
+	}
+	return dberr.Ident{}
+}
 
 // IncomingTableLink is a LINK of a child table, Stream, or Queue that points
 // to a table: the link Link of the object Table, whose kind is ChildKind:
@@ -89,10 +101,22 @@ type IncomingTableLink struct {
 	Link         LinkID
 	TableName    string
 	LinkName     string
-	TableIdent   dberr.Ident
-	LinkIdent    dberr.Ident
 	Enforced     bool
 	TargetUnique ConstraintID
+}
+
+// TableIdent returns the validated qualified identifier of the child object.
+func (in IncomingTableLink) TableIdent() dberr.Ident {
+	s, o := splitIdent(in.TableName)
+	return dberr.Qualified(s, o)
+}
+
+// LinkIdent returns the validated identifier of the link.
+func (in IncomingTableLink) LinkIdent() dberr.Ident {
+	if lv, err := types.ParseName("link", in.LinkName); err == nil {
+		return dberr.IdentOf(lv)
+	}
+	return dberr.Ident{}
 }
 
 // TargetKey returns the columns of the key of t that a link with the

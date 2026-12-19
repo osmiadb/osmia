@@ -139,8 +139,8 @@ func outboxEmit(op *opEmitAsync, version logentry.LSN) commitrequest.OutboxEmit 
 		headers[i] = outboxkey.OutboxHeader{Name: h.Name, Value: h.Value}
 	}
 	return commitrequest.OutboxEmit{
-		Dst: op.dst, Target: op.stream, TargetKind: kind, TargetSchema: op.schema, TargetName: op.object,
-		TargetSchemaIdent: op.schemaIdent, TargetNameIdent: op.objectIdent,
+		Dst: op.dst, Target: op.stream, TargetKind: kind,
+		TargetSchema: op.schemaIdent, TargetName: op.objectIdent,
 		Payload: outboxkey.OutboxPayload{
 			EventID: e.EventID, CatalogVersion: ids.CatalogVersion(version), OrderingKey: orderingKeyOf(e),
 			Headers: headers, Columns: e.Payload, CausedBy: e.CausedBy,

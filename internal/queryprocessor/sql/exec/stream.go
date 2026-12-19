@@ -664,9 +664,14 @@ func checkEvent(p *plan.Emit, values []types.Value, env *bind.Env) error {
 			return e.WithinMsg(dberr.Sprintf("the condition of the CHECK constraint %s of the %s %s", c.NameIdent, dberr.IdentOf(s.Kind), s.NameIdent))
 		}
 		if !ok {
-			return dberr.NewMsg(reasons.CheckViolation, dberr.Sprintf("an event of the %s %s breaks the CHECK constraint %s", dberr.IdentOf(s.Kind), s.NameIdent, c.NameIdent),
-				objectTypeField(s.Kind), dberr.FieldIdent(reasons.MetadataObjectName, s.NameIdent),
-				dberr.FieldIdent(reasons.MetadataConstraint, c.NameIdent))
+			fields := []dberr.FieldValue{
+				dberr.FieldIdent(reasons.MetadataObjectName, s.NameIdent),
+				dberr.FieldIdent(reasons.MetadataConstraint, c.NameIdent),
+			}
+			if fv, ok := catalog.ObjectTypeField(s.ObjectType()); ok {
+				fields = append(fields, fv)
+			}
+			return dberr.NewMsg(reasons.CheckViolation, dberr.Sprintf("an event of the %s %s breaks the CHECK constraint %s", dberr.IdentOf(s.Kind), s.NameIdent, c.NameIdent), fields...)
 		}
 	}
 	return nil

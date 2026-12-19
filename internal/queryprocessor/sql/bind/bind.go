@@ -710,12 +710,6 @@ func notBuilt(msg dberr.Msg) error {
 	return dberr.NewMsg(reasons.Unimplemented, msg)
 }
 
-// notFound returns the OBJECT_NOT_FOUND error of the object of the type
-// objectType with the name name.
-func notFound(objectType, name string) error {
-	return notFoundIdent(objectType, qualifiedIdent(name))
-}
-
 func notFoundIdent(objectType string, id dberr.Ident) error {
 	switch objectType {
 	case catalog.ObjectSchema:

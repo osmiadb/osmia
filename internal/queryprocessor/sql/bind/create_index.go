@@ -20,7 +20,7 @@ func (binder) indexes(t *catalog.Table, s *syntax.CreateTable, full string) erro
 	for _, ix := range s.Indexes {
 		pos, ok := t.ColumnIndexByName(ix.Column.Name)
 		if !ok {
-			return notFound(catalog.ObjectColumn, full+"."+ix.Column.Name)
+			return notFoundIdent(catalog.ObjectColumn, dberr.Qualified(qualifiedIdent(full), dberr.IdentOf(ix.Column)))
 		}
 		col := t.Columns[pos]
 		indexable := col.Type.Keyable()

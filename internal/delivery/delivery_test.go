@@ -576,3 +576,34 @@ func TestDeliveryStreamEventErrorAbortsAndDetaches(t *testing.T) {
 		}
 	})
 }
+
+type failOpenMetaShards struct {
+	fakeShards
+	opened int
+}
+
+func (f *failOpenMetaShards) OpenMetaView() (MetaView, error) {
+	f.opened++
+	return nil, errors.New("OpenMetaView must not be called for invalid target name")
+}
+
+func TestEventTargetRejectsInvalidNameWithoutMetaView(t *testing.T) {
+	sh := &failOpenMetaShards{}
+	svc := New(Config{Shards: sh})
+	for _, bad := range []string{"", "BadUpper", "public.BadUpper", "a.b.c", "1bad"} {
+		_, err := svc.eventTarget(bad, catalog.KindConsumer, catalog.KindConsumer, catalog.KindQueue, catalog.KindSchedule)
+		de, ok := errors.AsType[*dberr.Error](err)
+		if !ok || de.Reason() != reasons.ObjectNotFound {
+			t.Fatalf("eventTarget(%q) = %v, want OBJECT_NOT_FOUND", bad, err)
+		}
+		if _, has := de.Value(reasons.MetadataObjectName); has {
+			t.Errorf("eventTarget(%q) unexpectedly set objectName metadata", bad)
+		}
+		if de.Error() != "the consumer name is invalid" {
+			t.Errorf("eventTarget(%q) message = %q, want \"the consumer name is invalid\"", bad, de.Error())
+		}
+	}
+	if sh.opened != 0 {
+		t.Errorf("OpenMetaView called %d times, want 0", sh.opened)
+	}
+}

@@ -197,7 +197,7 @@ func TestStreamsAndQueuesUseTypesAndTables(t *testing.T) {
 			if got := typeUsers(t, tx, typestest.TenantTypeID); !slices.Equal(got, want) {
 				t.Errorf("%s: the users of the type = %+v, want %+v", what, got, want)
 			}
-			wantIn := []catalog.IncomingTableLink{{ChildKind: kind, Table: 30, Link: 1, TableName: "public.ev", LinkName: "sh", TableIdent: qualifiedIdent("public.ev"), LinkIdent: nameIdent("link", "sh")}}
+			wantIn := []catalog.IncomingTableLink{{ChildKind: kind, Table: 30, Link: 1, TableName: "public.ev", LinkName: "sh"}}
 			if got := incoming(t, tx, 20); !slices.Equal(got, wantIn) {
 				t.Errorf("%s: the links to shops = %+v, want %+v", what, got, wantIn)
 			}

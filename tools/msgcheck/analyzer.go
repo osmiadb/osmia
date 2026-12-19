@@ -45,6 +45,8 @@ const (
 	eventsPkg  = "github.com/osmiadb/osmia/internal/gen/defs/events"
 	configPkg  = "github.com/osmiadb/osmia/internal/process/config"
 
+	fencetokenPkg    = "github.com/osmiadb/osmia/internal/fencetoken"
+	outboxkeyPkg     = "github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	typesPkg         = "github.com/osmiadb/osmia/internal/queryprocessor/types"
 	catalogPkg       = "github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	decimalPkg       = "github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
@@ -672,6 +674,9 @@ func checkCall(
 		return
 	case isFieldFunc(fn) && len(call.Args) == 2:
 		checkExprReq(pass, ts, allowed, curFn, call.Args[1], reqSafeArg, report)
+		return
+	case isFunc(fn, dberrPkg, "Const") && len(call.Args) == 1:
+		checkExprReq(pass, ts, allowed, curFn, call.Args[0], reqConstMsg, report)
 		return
 	case isFunc(fn, dberrPkg, "Sprintf") && len(call.Args) >= 1:
 		checkExprReq(pass, ts, allowed, curFn, call.Args[0], reqConstMsg, report)
@@ -1365,6 +1370,10 @@ func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance)
 					}
 				case isFieldFunc(fn) && len(call.Args) == 2:
 					if recordParamReq(fi.fn, call.Args[1], reqSafeArg) {
+						changed = true
+					}
+				case isFunc(fn, dberrPkg, "Const") && len(call.Args) == 1:
+					if recordParamReq(fi.fn, call.Args[0], reqConstMsg) {
 						changed = true
 					}
 				case isFunc(fn, dberrPkg, "Sprintf") && len(call.Args) >= 1:
@@ -2396,7 +2405,7 @@ func isConfigSettingsCall(pass *analysis.Pass, ts *taintState, curFn *types.Func
 		return false
 	}
 	sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
-	return ok && !isTaintedIn(pass, ts, curFn, sel.X)
+	return ok && !exprDepsWithFields(pass, ts, sel.X).meets(depAlways.or(ts.dataParamMask(curFn)))
 }
 
 // isFieldFunc reports whether fn builds a field of the metadata of a

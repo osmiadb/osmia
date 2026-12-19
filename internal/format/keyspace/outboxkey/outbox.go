@@ -1,3 +1,13 @@
+// Package outboxkey encodes the keys and values of the outbox and inbox
+// records for EMIT ASYNC INTO.
+//
+// # Names for errors and logs
+//
+// TargetIdent implements dberr.Named. Its string field is unexported and
+// ParseTargetIdent accepts only 1..63 bytes of [a-z_][a-z0-9_]*, matching the
+// catalog identifier rule (outboxkey sits under internal/format/keyspace and
+// cannot import internal/queryprocessor/types). tools/msgcheck restricts
+// ParseTargetIdent callers to internal/outbox and tests.
 package outboxkey
 
 import (

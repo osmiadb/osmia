@@ -21,3 +21,19 @@ func TestThePlaceOfAnErrorKeepsItsMetadata(t *testing.T) {
 		t.Errorf("within has the metadata %v, want limit=computed_value", got)
 	}
 }
+
+func TestCheckTenantValueNullableUsesNominalIdent(t *testing.T) {
+	nom := NominalOf(NominalTarget{ID: 1, Schema: "public", Name: "org", IsTenant: true}, Of(String))
+	nullNom, err := NullableOf(nom)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = CheckTenantValue(nullNom, StringValue("bad tenant"))
+	if err == nil {
+		t.Fatal("CheckTenantValue returned nil for invalid tenant ID")
+	}
+	want := "a value of the tenant type public.org has a byte at the position 3"
+	if got := err.Error(); len(got) < len(want) || got[:len(want)] != want {
+		t.Errorf("CheckTenantValue error = %q, want prefix %q", got, want)
+	}
+}

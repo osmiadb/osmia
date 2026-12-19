@@ -24,6 +24,14 @@ import (
 
 func TestMain(m *testing.M) { os.Exit(leakcheck.Run(m)) }
 
+func mustTargetIdent(name string) dberr.Ident {
+	id, ok := outboxkey.ParseTargetIdent(name)
+	if !ok {
+		panic("invalid test target ident: " + name)
+	}
+	return dberr.IdentOf(id)
+}
+
 type memRead struct {
 	data map[string][]byte
 	at   logentry.LSN
@@ -135,7 +143,7 @@ func TestDeliverWritesInboxDedupAndDefersAfterPrefix(t *testing.T) {
 	ev2 := logentry.StreamEvent{EventID: [16]byte{15: 2}, EmittedAt: emitAt, HasTenant: true, TenantTypeID: 1, Tenant: "dst", Payload: []byte("b")}
 	op := commitrequest.OutboxDeliver{
 		Group: outboxkey.OutboxGroup{Src: src, Dst: dst, Target: 9},
-		Name:  "app.s",
+		Name:  opt.Some(dberr.Qualified(mustTargetIdent("app"), mustTargetIdent("s"))),
 		Events: []commitrequest.OutboxDeliverEvent{
 			{OriginShardID: "s1", Pos: outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: 1}, Event: ev1},
 			{OriginShardID: "s1", Pos: outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: 2}, Event: ev2},

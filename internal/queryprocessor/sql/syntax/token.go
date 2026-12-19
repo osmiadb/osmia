@@ -40,44 +40,9 @@ const (
 	tFatArrow
 )
 
-// kindNames are the names of the kinds of the tokens. An error names the
-// kind of a token and never its text, because the text can be a data value.
-var kindNames = [...]string{
-	tEOF:         "the end of the statement",
-	tIdent:       "a name",
-	tQuotedIdent: "a quoted name",
-	tKeyword:     "a reserved word",
-	tInt:         "an integer literal",
-	tDecimal:     "a decimal literal",
-	tFloat:       "a float literal",
-	tString:      "a string literal",
-	tBytes:       "a bytes literal",
-	tParam:       "a parameter",
-	tComma:       "','",
-	tSemicolon:   "';'",
-	tDot:         "'.'",
-	tLParen:      "'('",
-	tRParen:      "')'",
-	tLBracket:    "'['",
-	tRBracket:    "']'",
-	tPlus:        "'+'",
-	tMinus:       "'-'",
-	tStar:        "'*'",
-	tSlash:       "'/'",
-	tPercent:     "'%'",
-	tEq:          "'='",
-	tNe:          "'!='",
-	tLt:          "'<'",
-	tLe:          "'<='",
-	tGt:          "'>'",
-	tGe:          "'>='",
-	tConcat:      "'||'",
-	tArrow:       "'->'",
-	tArrowText:   "'->>'",
-	tFatArrow:    "'=>'",
-}
-
-func (k tokenKind) String() string { return kindNames[k] }
+// String returns the name of the kind of the token. An error names the kind
+// of a token and never its text, because the text can be a data value.
+func (k tokenKind) String() string { return k.msg().String() }
 
 func (k tokenKind) msg() dberr.Msg {
 	switch k {
@@ -124,7 +89,7 @@ func (k tokenKind) msg() dberr.Msg {
 	case tSlash:
 		return dberr.Sprintf("'/'")
 	case tPercent:
-		return dberr.Sprintf("'%'")
+		return dberr.Sprintf("'%%'")
 	case tEq:
 		return dberr.Sprintf("'='")
 	case tNe:

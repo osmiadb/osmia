@@ -96,7 +96,7 @@ type localParser struct {
 // fail returns the INVALID_VALUE of the text at the offset of p, which
 // needs what.
 func (p *localParser) fail(what dberr.ConstMsg) error {
-	return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the text of parse_timestamp needs %s at the position %d, in the form YYYY-M-D[(T| )H:MM[:SS[.fraction]][(Z|±hh:mm|±hhmm|±hh)]]", dberr.Sprintf(what), p.at))
+	return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the text of parse_timestamp needs %s at the position %d, in the form YYYY-M-D[(T| )H:MM[:SS[.fraction]][(Z|±hh:mm|±hhmm|±hh)]]", dberr.Const(what), p.at))
 }
 
 // digits reads a run of minDigits to maxDigits digits, and returns its

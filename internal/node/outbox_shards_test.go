@@ -213,7 +213,7 @@ func TestManyWaitingGroupsDoNotSpinAndKeepTheirOwnReasons(t *testing.T) {
 			st.stall[tenantOf(dst)] = r
 			reasonOf[outboxkey.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(dst), Target: events.id}] = r
 			ops = append(ops, commitrequest.OutboxEmit{
-				Dst: tenantOf(dst), Target: events.id, TargetKind: events.kind, TargetSchema: catalog.PublicName, TargetName: events.name,
+				Dst: tenantOf(dst), Target: events.id, TargetKind: events.kind, TargetSchema: targetIdent(catalog.PublicName), TargetName: targetIdent(events.name),
 				Payload: outboxkey.OutboxPayload{EventID: [16]byte{0x0c, 12: byte(i >> 8), 13: byte(i)}, CatalogVersion: ids.CatalogVersion(sh.catalogVersion()), Columns: eventPayload(t, events.schema, dst, []byte("s"))},
 			})
 		}
@@ -429,7 +429,7 @@ func newOverflowEnv(t *testing.T, r reasons.Error) *overflowEnv {
 		dst := fmt.Sprintf("held-%04d", i)
 		st.stall[tenantOf(dst)] = reasons.TenantFenced
 		ops = append(ops, commitrequest.OutboxEmit{
-			Dst: tenantOf(dst), Target: events.id, TargetKind: events.kind, TargetSchema: catalog.PublicName, TargetName: events.name,
+			Dst: tenantOf(dst), Target: events.id, TargetKind: events.kind, TargetSchema: targetIdent(catalog.PublicName), TargetName: targetIdent(events.name),
 			Payload: outboxkey.OutboxPayload{EventID: [16]byte{0x0d, 12: byte(i >> 8), 13: byte(i)}, CatalogVersion: ids.CatalogVersion(sh.catalogVersion()), Columns: eventPayload(t, events.schema, dst, []byte("h"))},
 		})
 	}

@@ -1006,9 +1006,9 @@ func (r *run) splitCrossLinkOrderWhere(
 				if remTarget != nil {
 					remAccess = append(remAccess, access.LinkPred{
 						Link: access.BitmapLinkExpr{
-							Hops:       r.accessLinkHops(lp.Link.Hops),
-							TargetExpr: remTarget,
-							IsNull:     lp.Link.IsNull,
+							Hops:   r.accessLinkHops(lp.Link.Hops),
+							Target: access.BitmapTargetPred{Expr: remTarget},
+							IsNull: lp.Link.IsNull,
 						},
 					})
 				}
@@ -1108,7 +1108,8 @@ func (r *run) splitOrderWhere(where plan.BitmapPredicate, orderKey catalog.Key, 
 				return nil
 			},
 			NotDistinct: func(p *plan.NotDistinctPred) error {
-				if p.Key != orderKey {
+				idxKey, ok := p.IndexKey()
+				if !ok || idxKey != orderKey {
 					rem = append(rem, p)
 					return nil
 				}

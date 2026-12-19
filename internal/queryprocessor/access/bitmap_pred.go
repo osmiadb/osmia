@@ -115,13 +115,15 @@ type HasAllPred struct {
 	Values  opt.Val[[]types.Value]
 }
 
-// PKPred matches a primary-key predicate described by Match.
+// PKPred matches a primary-key predicate described by Match. Match is always
+// non-nil.
 type PKPred struct {
 	Source catalog.ReadSource
 	Match  KeyMatch
 }
 
 // UniquePred matches a predicate on UNIQUE constraint Key described by Match.
+// Match is always non-nil.
 type UniquePred struct {
 	Key    catalog.Key
 	Source catalog.ReadSource

@@ -359,9 +359,12 @@ func outerCorrelationSlots(s *plan.Scan) []int {
 					}
 					return struct{}{}
 				},
-				Or:           func(*plan.OrPred) struct{} { return struct{}{} },
-				Not:          func(*plan.NotPred) struct{} { return struct{}{} },
-				Optional:     func(*plan.OptionalPred) struct{} { return struct{}{} },
+				Or:  func(*plan.OrPred) struct{} { return struct{}{} },
+				Not: func(*plan.NotPred) struct{} { return struct{}{} },
+				Optional: func(p *plan.OptionalPred) struct{} {
+					walk(p.Pred)
+					return struct{}{}
+				},
 				In:           func(*plan.InPred) struct{} { return struct{}{} },
 				InQuery:      func(*plan.InQueryPred) struct{} { return struct{}{} },
 				InArray:      func(*plan.InArrayPred) struct{} { return struct{}{} },

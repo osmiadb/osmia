@@ -538,10 +538,7 @@ func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bi
 			// come under the read of the column, as for NOT (<col> = <value>),
 			// and under the read of the rows for a leaf of a link, which reads
 			// the table through no read of its own.
-			src := accessPredSource(eq)
-			if src == nil {
-				src = baseRowSource
-			}
+			src := accessPredSourceOr(eq, baseRowSource)
 			out = access.IsTruePred{Source: src, Child: eq}
 			return nil
 		},
@@ -600,15 +597,15 @@ func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bi
 				Hops:   hops,
 				IsNull: p.Link.IsNull,
 			}
-			if p.Link.TargetWhere != nil {
+			switch {
+			case p.Link.TargetWhere != nil:
 				lastHop := p.Link.Hops[len(p.Link.Hops)-1]
 				tw, err := r.evalBitmapExpr(p.Link.TargetWhere, left, env, acct, lastHop.TargetPKSource, true)
 				if err != nil {
 					return err
 				}
-				le.TargetExpr = tw
-			}
-			if p.Link.TargetUnique != nil {
+				le.Target = access.BitmapTargetPred{Expr: tw}
+			case p.Link.TargetUnique != nil:
 				tu := p.Link.TargetUnique
 				kr, failed, err := r.evalRange3VL(tu.Range, left, env, acct, true)
 				if err != nil {
@@ -619,20 +616,18 @@ func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bi
 						out = access.AllRowsPred{Source: baseRowSource}
 						return nil
 					}
-					le.TargetUnique = &access.UniqueTargetPred{
-						Key:     tu.Range.Key,
-						Source:  tu.Source,
-						AllRows: true,
-					}
+					le.Target = access.AllRowsTargetPred{}
 					out = access.LinkPred{Link: le}
 					return nil
 				}
-				le.TargetUnique = &access.UniqueTargetPred{
+				le.Target = access.UniqueTargetPred{
 					Key:    tu.Range.Key,
 					Source: tu.Source,
 					Match:  kr.match(),
 					IsNull: tu.IsNull,
 				}
+			default:
+				return fmt.Errorf("lower LinkPred: neither TargetWhere nor TargetUnique is set")
 			}
 			out = access.LinkPred{Link: le}
 			return nil
@@ -1080,11 +1075,11 @@ func asAccessAnd(p access.BitmapPredicate) (access.AndPred, bool) {
 	return out, ok
 }
 
-func accessPredSource(p access.BitmapPredicate) catalog.ReadSource {
+func accessPredSourceOr(p access.BitmapPredicate, fallback catalog.ReadSource) catalog.ReadSource {
 	return access.MatchBitmapPredicate(p, access.BitmapPredicateCases[catalog.ReadSource]{
-		And:          func(access.AndPred) catalog.ReadSource { return nil },
-		Or:           func(access.OrPred) catalog.ReadSource { return nil },
-		Not:          func(access.NotPred) catalog.ReadSource { return nil },
+		And:          func(access.AndPred) catalog.ReadSource { return fallback },
+		Or:           func(access.OrPred) catalog.ReadSource { return fallback },
+		Not:          func(access.NotPred) catalog.ReadSource { return fallback },
 		IsTrue:       func(p access.IsTruePred) catalog.ReadSource { return p.Source },
 		AllRows:      func(p access.AllRowsPred) catalog.ReadSource { return p.Source },
 		Eq:           func(p access.EqPred) catalog.ReadSource { return p.Source },
@@ -1098,7 +1093,7 @@ func accessPredSource(p access.BitmapPredicate) catalog.ReadSource {
 		HasAll:       func(p access.HasAllPred) catalog.ReadSource { return p.Source },
 		PK:           func(p access.PKPred) catalog.ReadSource { return p.Source },
 		Unique:       func(p access.UniquePred) catalog.ReadSource { return p.Source },
-		Link:         func(access.LinkPred) catalog.ReadSource { return nil },
+		Link:         func(access.LinkPred) catalog.ReadSource { return fallback },
 	})
 }
 

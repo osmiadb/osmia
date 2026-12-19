@@ -1291,9 +1291,6 @@ func (ev *bitmapEvaluator) evalHasAll(e HasAllPred, needTrue, needFalse bool) (b
 // evalPK evaluates a PKPred leaf into a 3-valued (trueBM, falseBM) pair by
 // scanning matching table_row spans and reading only [0x00, uvarint(row_id)].
 func (ev *bitmapEvaluator) evalPK(e PKPred, needTrue, needFalse bool) (bitmapEvalPair, error) {
-	if e.Match == nil {
-		return bitmapEvalPair{}, fmt.Errorf("evaluate PKPred on table %d: match is nil", ev.t.Def.ID)
-	}
 	emptyAllFalse := func() (bitmapEvalPair, error) {
 		var p bitmapEvalPair
 		if needTrue {

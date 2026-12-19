@@ -64,8 +64,12 @@ func TestMapHopConvertsTablesAndSourcesAndKeepsTheRest(t *testing.T) {
 			t.Errorf("Cols[%d] = %+v, want %+v", i, c, w)
 		}
 	}
-	if named(got.Cols[0].ReadSource()) != "pk" || named(got.Cols[1].ReadSource()) != "idx" || got.Cols[2].ReadSource() != nil || got.Cols[3].ReadSource() != nil {
-		t.Errorf("the sources of Cols = %v, %v, %v, %v, want pk, idx, nil, nil", got.Cols[0].ReadSource(), got.Cols[1].ReadSource(), got.Cols[2].ReadSource(), got.Cols[3].ReadSource())
+	s0, ok0 := got.Cols[0].ReadSource()
+	s1, ok1 := got.Cols[1].ReadSource()
+	_, ok2 := got.Cols[2].ReadSource()
+	_, ok3 := got.Cols[3].ReadSource()
+	if !ok0 || named(s0) != "pk" || !ok1 || named(s1) != "idx" || ok2 || ok3 {
+		t.Errorf("the sources of Cols = (%v, %t), (%v, %t), (_, %t), (_, %t), want (pk, true), (idx, true), (_, false), (_, false)", s0, ok0, s1, ok1, ok2, ok3)
 	}
 	gotKey := MatchLinkColSource(got.Cols[1].Access, LinkColSourceCases[catalog.ReadSource, catalog.Key]{
 		Tenant:   func(LinkColTenant[catalog.ReadSource]) catalog.Key { return catalog.Key{} },

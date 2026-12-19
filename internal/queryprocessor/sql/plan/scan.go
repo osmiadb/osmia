@@ -387,8 +387,11 @@ func (s *Scan) topRead() int {
 	case b.CrossLinkOrder != nil && b.CrossLinkOrder.Hop.PKSource != nil:
 		top = b.CrossLinkOrder.Hop.PKSource
 	case b.CrossLinkOrder != nil:
-		if i := slices.IndexFunc(b.CrossLinkOrder.Hop.Cols, func(c scanplan.LinkCol[*ScanRead]) bool { return c.ReadSource() != nil }); i >= 0 {
-			top = b.CrossLinkOrder.Hop.Cols[i].ReadSource()
+		for _, c := range b.CrossLinkOrder.Hop.Cols {
+			if src, ok := c.ReadSource(); ok {
+				top = src
+				break
+			}
 		}
 	}
 	if top == nil || top == b.PKSource {

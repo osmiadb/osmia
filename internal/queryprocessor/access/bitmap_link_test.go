@@ -78,7 +78,7 @@ func TestAnEmptyPrimaryKeyConditionOfALinkTargetIsFalseOnAnUnsetLinkWhenItIsFals
 				Nullable: true,
 				Cols:     []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 1, Nullable: true, Access: scanplan.LinkColIndex[catalog.ReadSource]{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(tidIdx)}}}},
 			}},
-			TargetExpr: PKPred{Match: c.match},
+			Target: BitmapTargetPred{Expr: PKPred{Match: c.match}},
 		}
 		res, err := EvalBitmap(tx, acct, sources, NotPred{Child: LinkPred{Link: link}})
 		if err != nil {

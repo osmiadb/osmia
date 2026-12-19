@@ -119,15 +119,17 @@ func (c LinkCol[S]) IsSolePK() bool {
 	})
 }
 
-// ReadSource returns the source that reads c, or the zero S when c needs no
-// read of its own.
-func (c LinkCol[S]) ReadSource() S {
-	return MatchLinkColSource(c.Access, LinkColSourceCases[S, S]{
-		Tenant:   func(LinkColTenant[S]) S { var zero S; return zero },
-		PKPrefix: func(LinkColPKPrefix[S]) S { var zero S; return zero },
-		SolePK:   func(a LinkColSolePK[S]) S { return a.Source },
-		Index:    func(a LinkColIndex[S]) S { return a.Source },
+// ReadSource returns the source that reads c and true, or the zero S and
+// false when c needs no read of its own.
+func (c LinkCol[S]) ReadSource() (S, bool) {
+	var out S
+	ok := MatchLinkColSource(c.Access, LinkColSourceCases[S, bool]{
+		Tenant:   func(LinkColTenant[S]) bool { return false },
+		PKPrefix: func(LinkColPKPrefix[S]) bool { return false },
+		SolePK:   func(a LinkColSolePK[S]) bool { out = a.Source; return true },
+		Index:    func(a LinkColIndex[S]) bool { out = a.Source; return true },
 	})
+	return out, ok
 }
 
 func mapLinkColSource[S, R catalog.ReadSource](a LinkColSource[S], source func(S) R) LinkColSource[R] {

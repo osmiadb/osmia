@@ -1842,10 +1842,10 @@ func TestMultiHopPullBackThroughZeroBitmapIntermediate(t *testing.T) {
 				Cols:     []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 0, Access: scanplan.LinkColPKPrefix[catalog.ReadSource]{}}},
 			},
 		},
-		TargetExpr: EqPred{
+		Target: BitmapTargetPred{Expr: EqPred{
 			IndexID: uint32(statusIdx),
 			Value:   types.StringValue("ACTIVE"),
-		},
+		}},
 	}
 
 	// 1. Direct EvalBitmap (evalLink pull-back path).
@@ -2031,10 +2031,10 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 					Target: targets,
 					Cols:   []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 1, Access: scanplan.LinkColIndex[catalog.ReadSource]{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(tidIdx)}}}},
 				}},
-				TargetExpr: EqPred{
+				Target: BitmapTargetPred{Expr: EqPred{
 					IndexID: uint32(flagIdx),
 					Value:   types.Int64Value(1),
-				},
+				}},
 			},
 		}}
 

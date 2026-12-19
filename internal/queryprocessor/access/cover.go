@@ -150,9 +150,6 @@ func fixedColumns(def *catalog.Table, specs []bitmapIndexSpec, where BitmapPredi
 				return struct{}{}
 			},
 			PK: func(p PKPred) struct{} {
-				if p.Match == nil {
-					return struct{}{}
-				}
 				return MatchKeyMatch(p.Match, KeyMatchCases[struct{}]{
 					Range: func(m KeyMatchRange) struct{} {
 						for i, col := range m.Range.Columns {

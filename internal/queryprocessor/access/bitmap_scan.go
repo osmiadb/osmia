@@ -493,44 +493,68 @@ func scanNoBitmapCrossLink(tx Reader, acct *account.Statement, t Table, opts Bit
 	for _, pred := range opts.LazyLinks {
 		lastHop := pred.Link.Hops[len(pred.Link.Hops)-1]
 		target := lastHop.Target
-		if pred.Link.TargetUnique != nil {
-			if pred.Link.TargetUnique.AllRows {
-				continue
-			}
-			truePKs, falsePKs, err := evalUniqueTargetPKs(tx, acct, scope, target, pred.Link.TargetUnique, !pred.Not, pred.Not, nil)
-			if err != nil {
-				return err
-			}
-			pks := truePKs
-			if pred.Not {
-				pks = falsePKs
-			}
-			if len(pks) == 0 && (!pred.unsetMatches() || !anyHopNullable(pred.Link.Hops)) {
+		var (
+			el    evaluated
+			skip  bool
+			empty bool
+		)
+		err := MatchLinkTarget(pred.Link.Target, LinkTargetCases[error]{
+			AllRows: func(AllRowsTargetPred) error {
+				skip = true
 				return nil
-			}
-			evals = append(evals, evaluated{pred: pred, uniquePKs: pks, card: uint64(len(pks)), isUnique: true})
-			continue
-		}
-		if isAllRows(pred.Link.TargetExpr) {
-			continue
-		}
-		pair, err := evalBitmapPairOnTable(tx, acct, scope, target, pred.Link.TargetExpr, !pred.Not, pred.Not, nil)
+			},
+			Unique: func(t UniqueTargetPred) error {
+				truePKs, falsePKs, err := evalUniqueTargetPKs(tx, acct, scope, target, t, !pred.Not, pred.Not, nil)
+				if err != nil {
+					return err
+				}
+				pks := truePKs
+				if pred.Not {
+					pks = falsePKs
+				}
+				if len(pks) == 0 && (!pred.unsetMatches() || !anyHopNullable(pred.Link.Hops)) {
+					empty = true
+					return nil
+				}
+				el = evaluated{pred: pred, uniquePKs: pks, card: uint64(len(pks)), isUnique: true}
+				return nil
+			},
+			Bitmap: func(t BitmapTargetPred) error {
+				if isAllRows(t.Expr) {
+					skip = true
+					return nil
+				}
+				pair, err := evalBitmapPairOnTable(tx, acct, scope, target, t.Expr, !pred.Not, pred.Not, nil)
+				if err != nil {
+					return err
+				}
+				bm := pair.trueBM
+				if pred.Not {
+					bm = pair.falseBM
+				}
+				card := uint64(0)
+				if bm != nil {
+					card = bm.bm.Cardinality()
+				}
+				if card == 0 && (!pred.unsetMatches() || !anyHopNullable(pred.Link.Hops)) {
+					bm.release()
+					empty = true
+					return nil
+				}
+				el = evaluated{pred: pred, targetBM: bm, card: card}
+				return nil
+			},
+		})
 		if err != nil {
 			return err
 		}
-		bm := pair.trueBM
-		if pred.Not {
-			bm = pair.falseBM
-		}
-		card := uint64(0)
-		if bm != nil {
-			card = bm.bm.Cardinality()
-		}
-		if card == 0 && (!pred.unsetMatches() || !anyHopNullable(pred.Link.Hops)) {
-			bm.release()
+		if empty {
 			return nil
 		}
-		evals = append(evals, evaluated{pred: pred, targetBM: bm, card: card})
+		if skip {
+			continue
+		}
+		evals = append(evals, el)
 	}
 
 	// If every cross-link predicate degraded to AllRows (or none present),

@@ -1402,9 +1402,9 @@ func extractInArrayLeaf(pos int, arr *bind.Expr, bmCols map[int]bitmapCol, hasBM
 // scan: the equality leaf of the column for a value that is not NULL, and
 // its IS NULL leaf for NULL. A column of the table also takes an <expr>
 // that bounds a range of the scan. A column of a link takes the leaves of
-// the link. When both leaves are leaves of one single-column bitmap index,
-// the leaf has its Key and Pos, so that a scan in the order of the index
-// reads the span of the value alone.
+// the link. NotDistinctPred.IndexKey returns the shared key when both leaves
+// target the same single-column bitmap index, so that a scan in the order of
+// the index reads the span of the value alone.
 func extractNotDistinct(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
 	for _, side := range [][2]*bind.Expr{{x.Args[0], x.Args[1]}, {x.Args[1], x.Args[0]}} {
 		col, val := side[0], side[1]
@@ -1420,11 +1420,7 @@ func extractNotDistinct(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bi
 		if eq == nil || null == nil {
 			return nil
 		}
-		nd := &NotDistinctPred{Value: val, UnderNot: exact, Eq: eq, Null: null}
-		if k, pos, ok := sameIndexEqNull(eq, null); ok {
-			nd.Key, nd.Pos = k, pos
-		}
-		return nd
+		return &NotDistinctPred{Value: val, UnderNot: exact, Eq: eq, Null: null}
 	}
 	return nil
 }

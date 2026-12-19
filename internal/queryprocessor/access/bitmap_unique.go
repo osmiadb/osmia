@@ -29,9 +29,6 @@ import (
 
 // evalUnique evaluates the UniquePred p into its TRUE and FALSE rows.
 func (ev *bitmapEvaluator) evalUnique(p UniquePred, needTrue, needFalse bool) (bitmapEvalPair, error) {
-	if p.Match == nil {
-		return bitmapEvalPair{}, fmt.Errorf("evaluate UniquePred on table %d: match is nil", ev.t.Def.ID)
-	}
 	ent, err := ev.t.entryKeysOf(p.Key)
 	if err != nil {
 		return bitmapEvalPair{}, err

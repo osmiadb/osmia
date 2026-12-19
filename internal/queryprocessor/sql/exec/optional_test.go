@@ -1,6 +1,7 @@
 package exec
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -82,5 +83,37 @@ func TestABitmapScanReadsItsRowsUnderARequiredRead(t *testing.T) {
 		if got := bitmapRowSource(tc.bp); got != tc.want {
 			t.Errorf("bitmapRowSource(%+v) = %p, want %p", tc.bp, got, tc.want)
 		}
+	}
+}
+
+// outerCorrelationSlots recurses into OptionalPred so correlated outer slots
+// inside OPTIONAL (...) terms are collected.
+func TestOuterCorrelationSlotsCollectsSlotsInsideOptionalPred(t *testing.T) {
+	s := &plan.Scan{
+		Bitmap: &plan.BitmapPlan{
+			Where: &plan.AndPred{
+				Children: []plan.BitmapPredicate{
+					&plan.OptionalPred{
+						Item: 1,
+						Pred: &plan.EqPred{
+							Value: &bind.Expr{OuterSlot: 2},
+						},
+					},
+					&plan.OptionalPred{
+						Item: 2,
+						Pred: &plan.AndPred{
+							Children: []plan.BitmapPredicate{
+								&plan.EqPred{Value: &bind.Expr{OuterSlot: 5}},
+								&plan.EqPred{Value: &bind.Expr{OuterSlot: 2}},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	want := []int{2, 5}
+	if got := outerCorrelationSlots(s); !slices.Equal(got, want) {
+		t.Fatalf("outerCorrelationSlots() = %v, want %v", got, want)
 	}
 }

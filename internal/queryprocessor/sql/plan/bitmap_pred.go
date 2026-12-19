@@ -143,15 +143,19 @@ type LinkPred struct {
 
 // NotDistinctPred matches <col> IS NOT DISTINCT FROM Value: Eq is the
 // equality leaf for a non-NULL value, and Null is the IS NULL leaf for NULL.
-// UnderNot is true when this predicate appears under NOT. Key and Pos are set
-// when both Eq and Null target the same single-column bitmap index.
+// UnderNot is true when this predicate appears under NOT.
 type NotDistinctPred struct {
-	Key      catalog.Key
-	Pos      int
 	Value    *bind.Expr
 	UnderNot bool
 	Eq       BitmapPredicate
 	Null     BitmapPredicate
+}
+
+// IndexKey returns the shared single-column bitmap index key when both Eq and
+// Null target the same index, or (catalog.Key{}, false) otherwise.
+func (p *NotDistinctPred) IndexKey() (catalog.Key, bool) {
+	k, _, ok := sameIndexEqNull(p.Eq, p.Null)
+	return k, ok
 }
 
 // TupleInCol describes one indexed column of a TupleInQueryPred and the place

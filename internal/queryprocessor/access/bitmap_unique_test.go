@@ -384,7 +384,7 @@ func TestAnEmptyInOnAUniqueTargetIsFalseOnEveryRow(t *testing.T) {
 		{name: "an empty range", pred: UniqueTargetPred{Key: key, Match: KeyMatchEmptyNullUnknown{}}, want: []int64{1, 3}},
 	} {
 		scope := acct.Scope()
-		truePKs, falsePKs, err := evalUniqueTargetPKs(m, acct, scope, tbl, &c.pred, true, true, nil)
+		truePKs, falsePKs, err := evalUniqueTargetPKs(m, acct, scope, tbl, c.pred, true, true, nil)
 		scope.Release()
 		if err != nil {
 			t.Fatal(err)

@@ -31,8 +31,9 @@ func params(vs map[string]*osmiav1.Value, where dberr.Msg) (queryprocessor.Param
 		return nil, nil
 	}
 	out := make(queryprocessor.ParamMap, len(vs))
-	for i, name := range slices.Sorted(maps.Keys(vs)) {
-		if err := types.CheckName("parameter", name); err != nil {
+	for _, name := range slices.Sorted(maps.Keys(vs)) {
+		paramName, err := types.ParseName("parameter", name)
+		if err != nil {
 			return nil, err
 		}
 		v := vs[name]
@@ -42,7 +43,7 @@ func params(vs map[string]*osmiav1.Value, where dberr.Msg) (queryprocessor.Param
 		}
 		x, err := wirevalue.DecodeUntyped(v)
 		if e, ok := errors.AsType[*dberr.Error](err); ok {
-			return nil, e.WithinMsg(dberr.Sprintf("the parameter at sorted index %d (%d bytes) of %s", i, len(name), where))
+			return nil, e.WithinMsg(dberr.Sprintf("the parameter %s of %s", dberr.IdentOf(paramName), where))
 		}
 		if err != nil {
 			return nil, err

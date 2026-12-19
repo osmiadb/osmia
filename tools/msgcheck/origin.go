@@ -90,10 +90,11 @@ var namedTypes = map[pkgType]string{
 var validNameCallers = map[string]bool{
 	typesPkg: true,
 	moduleInternal + "queryprocessor/types/tenant": true,
-	catalogPkg:                                 true,
-	moduleInternal + "delivery":                true,
+	catalogPkg:                  true,
+	moduleInternal + "delivery": true,
 	moduleInternal + "queryprocessor/sql/bind": true,
 	moduleInternal + "queryprocessor/ddl":      true,
+	moduleInternal + "server":                  true,
 }
 
 // fenceIDCallers are the non-test packages allowed to reference
@@ -114,7 +115,7 @@ var targetIdentCallers = map[string]bool{
 const (
 	notNamed            = "the type implements dberr.Named, which only the types of the audited list of tools/msgcheck do, because the name that its IdentName returns goes into errors and log lines"
 	notOrigin           = "a value of a type that implements dberr.Named is made only in its own package, because a composite literal, a conversion, or a write of its name field outside that package can put any string into the name"
-	notValidNameScope   = "types.ParseName and types.ParseOutputName may be used only in name-validating packages (types, types/tenant, catalog, delivery, sql/bind, ddl) and tests, because forging a ValidName from a data value would bypass msgcheck"
+	notValidNameScope   = "types.ParseName and types.ParseOutputName may be used only in name-validating packages (types, types/tenant, catalog, delivery, sql/bind, ddl, server) and tests, because forging a ValidName from a data value would bypass msgcheck"
 	notFenceIDScope     = "fencetoken.NewFenceID may be used only in audited fence-record packages (node, queryprocessor, sql/exec) and tests, because wrapping arbitrary 16-byte values as a FenceID would bypass msgcheck"
 	notTargetIdentScope = "outboxkey.ParseTargetIdent may be used only in internal/outbox and tests, because parsing arbitrary strings as a TargetIdent would bypass msgcheck"
 )

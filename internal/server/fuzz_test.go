@@ -368,11 +368,8 @@ func TestParamsLeakAllowsTheSentinelInAName(t *testing.T) {
 		{fuzzSentinel: decimalPV("not a decimal")},
 	} {
 		_, err := params(ps, dberr.Sprintf("the statement 1"))
-		if err == nil {
-			t.Fatalf("params(%v) returned nil, want error", slices.Collect(maps.Keys(ps)))
-		}
-		if strings.Contains(err.Error(), fuzzSentinel) {
-			t.Fatalf("params(%v) returned %q, must not echo untrusted parameter key", slices.Collect(maps.Keys(ps)), err)
+		if err == nil || !strings.Contains(err.Error(), fuzzSentinel) {
+			t.Fatalf("params(%v) returned %v, want an error that holds the name", slices.Collect(maps.Keys(ps)), err)
 		}
 		checkDecodeErr(t, "params", err)
 		if leak := paramsLeak(t, ps, err); leak != "" {

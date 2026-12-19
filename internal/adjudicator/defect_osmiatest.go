@@ -48,10 +48,13 @@ func (r *streamRun) keptInProcess(c *runConsumer, t *runCTenant, id [16]byte) St
 // band b with the record f, wait for a redelivery that is due at once, in
 // place of the ACK that ends its delivery, with defectRedeliversAcked. old
 // is the record before the settlement.
-func (r *streamRun) redeliverAcked(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, f consumerkey.ConsumerInflight, old *consumerkey.ConsumerInflight) {
+func (r *streamRun) redeliverAcked(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, f consumerkey.ConsumerInflight, old *consumerkey.ConsumerInflight) Step[struct{}] {
 	f.State, f.DueAt = consumerkey.StateRetryWaiting, r.now
-	r.putActive(c, t, b, id, f, old)
+	if _, ab, ok := r.putActive(c, t, b, id, f, old).Unwrap(); !ok {
+		return ab.Into[struct{}]()
+	}
 	c.notify = true
+	return Ready(struct{}{})
 }
 
 // skipWhenFull counts the times of the firing f of the Schedule id up to

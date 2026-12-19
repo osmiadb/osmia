@@ -144,8 +144,7 @@ func (r *streamRun) settle(op commitrequest.ConsumerSettle) Step[struct{}] {
 	case commitrequest.SettleAck:
 		c.counts.Acked++
 		if defectOn(defectRedeliversAcked) {
-			r.redeliverAcked(c, t, b, op.EventID, f, &old)
-			return Ready(struct{}{})
+			return r.redeliverAcked(c, t, b, op.EventID, f, &old)
 		}
 		if _, ab, ok := r.removeActive(c, t, b, op.EventID, f).Unwrap(); !ok {
 			return ab.Into[struct{}]()

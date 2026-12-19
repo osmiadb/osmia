@@ -19,7 +19,8 @@ func (*streamRun) keptInProcess(*runConsumer, *runCTenant, [16]byte) Step[bool] 
 	return Missing[bool]()
 }
 
-func (*streamRun) redeliverAcked(*runConsumer, *runCTenant, consumerkey.ConsumerBand, [16]byte, consumerkey.ConsumerInflight, *consumerkey.ConsumerInflight) {
+func (*streamRun) redeliverAcked(*runConsumer, *runCTenant, consumerkey.ConsumerBand, [16]byte, consumerkey.ConsumerInflight, *consumerkey.ConsumerInflight) Step[struct{}] {
+	return Missing[struct{}]()
 }
 
 func (*streamRun) skipWhenFull(ids.ObjectID, *runFiring, ScheduleFiring, ids.EpochMicros, uint64) {}

@@ -219,7 +219,7 @@ func conditionsOf(conds []*bind.Expr, t *bind.Table, at Place) conditions {
 		inclusive, lower := lowerOps[op]
 		switch {
 		case op == syntax.OpEq:
-			col.Equal = append(col.Equal, []*bind.Expr{value})
+			col.Equal = append(col.Equal, EqConstraint{Values: []*bind.Expr{value}})
 			col.SingleEq = true
 		case lower:
 			col.Lower = append(col.Lower, scanplan.Bound[*bind.Expr]{Value: value, Inclusive: inclusive})
@@ -240,7 +240,7 @@ func conditionsOf(conds []*bind.Expr, t *bind.Table, at Place) conditions {
 		case bind.FormIn:
 			if pos, ok := directColPos(x.Args[0], t, at); ok && boundExprs(t, at, x.Args[1:]...) {
 				col := on(pos)
-				col.Equal = append(col.Equal, x.Args[1:])
+				col.Equal = append(col.Equal, EqConstraint{Values: x.Args[1:]})
 			}
 		case bind.FormInQuery:
 			if pos, ok := directColPos(x.Args[0], t, at); ok && x.Query.Fixed() {
@@ -250,7 +250,7 @@ func conditionsOf(conds []*bind.Expr, t *bind.Table, at Place) conditions {
 		case bind.FormIsNull:
 			if pos, ok := directColPos(x.Args[0], t, at); ok {
 				col := on(pos)
-				col.Equal = append(col.Equal, nil)
+				col.Equal = append(col.Equal, EqConstraint{IsNull: true})
 			}
 		case bind.FormHas:
 			if pos, ok := directColPos(x.Args[1], t, at); ok && fixedExprs(at, x.Args[0]) {

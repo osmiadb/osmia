@@ -161,7 +161,7 @@ func indexed(t *testing.T, id catalog.ObjectID) *catalog.Table {
 // orderedScan is a scan of the candidates of Where in the order of the
 // bitmap indexes OrderBy, as a SELECT without pages reads them.
 type orderedScan struct {
-	Where     *BitmapExpr
+	Where     BitmapPredicate
 	OrderBy   []scanplan.OrderCol[catalog.ReadSource]
 	RowSource catalog.ReadSource
 }

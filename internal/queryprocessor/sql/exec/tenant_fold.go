@@ -280,9 +280,9 @@ func intersectIntervals(a, b []plan.Interval) []plan.Interval {
 // when no value meets them. When the comparisons narrow nothing and e has no
 // other bound, the leaf holds each row, with NULL in the column too: the
 // evaluation of a comparison can fail on such a row.
-func arithLeaf(e *plan.BitmapExpr, lo, hi []scanplan.Bound[types.Value], row []types.Value, env *bind.Env) *access.BitmapExpr {
-	leaf := func(lo, hi []scanplan.Bound[types.Value]) *access.BitmapExpr {
-		return &access.BitmapExpr{Kind: scanplan.BitmapRange, IndexID: e.Key.ID, Source: e.Source, Lower: lo, Upper: hi}
+func arithLeaf(e *plan.RangePred, lo, hi []scanplan.Bound[types.Value], row []types.Value, env *bind.Env) access.BitmapPredicate {
+	leaf := func(lo, hi []scanplan.Bound[types.Value]) access.BitmapPredicate {
+		return access.RangePred{IndexID: e.Key.ID, Source: e.Source, Lower: lo, Upper: hi}
 	}
 	within, empty := arithWithin(e.Arith, row, env)
 	switch {
@@ -290,11 +290,11 @@ func arithLeaf(e *plan.BitmapExpr, lo, hi []scanplan.Bound[types.Value], row []t
 		// A NULL bound holds no row.
 		return leaf([]scanplan.Bound[types.Value]{{Value: types.Null()}}, nil)
 	case within == nil && len(lo)+len(hi) == 0:
-		return &access.BitmapExpr{Kind: scanplan.BitmapAllRows, Source: e.Source}
+		return access.AllRowsPred{Source: e.Source}
 	case within == nil:
 		return leaf(lo, hi)
 	}
-	children := make([]*access.BitmapExpr, len(within))
+	children := make([]access.BitmapPredicate, len(within))
 	for i, iv := range within {
 		children[i] = leaf(
 			append(lo[:len(lo):len(lo)], scanplan.Bound[types.Value]{Value: iv.Lo, Inclusive: true}),
@@ -303,5 +303,5 @@ func arithLeaf(e *plan.BitmapExpr, lo, hi []scanplan.Bound[types.Value], row []t
 	if len(children) == 1 {
 		return children[0]
 	}
-	return &access.BitmapExpr{Kind: scanplan.BitmapOr, Children: children}
+	return access.OrPred{Children: children}
 }

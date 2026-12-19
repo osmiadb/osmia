@@ -20,7 +20,7 @@ import (
 type BitmapScanOptions struct {
 	// Where is the 3-valued bitmap predicate producing candidate row IDs, or
 	// nil when LazyLinks supplies all filtering.
-	Where *BitmapExpr
+	Where BitmapPredicate
 	// LazyLinks holds top-level AND cross-link predicates evaluated adaptively
 	// by comparing |B_local| vs |B_target|.
 	LazyLinks []AdaptiveLinkPred
@@ -274,8 +274,8 @@ func streamLazyLinkOrigin(
 	hop0 := p0.hops[0]
 	tableID := t.Def.ID
 
-	keyIdx := slices.IndexFunc(hop0.Cols, func(c scanplan.LinkCol[catalog.ReadSource]) bool { return !c.IsTenantKey })
-	if hop0.PKPrefix || (keyIdx >= 0 && hop0.Cols[keyIdx].IsSolePK) {
+	keyIdx := slices.IndexFunc(hop0.Cols, func(c scanplan.LinkCol[catalog.ReadSource]) bool { return !c.IsTenant() })
+	if hop0.PKPrefix || (keyIdx >= 0 && hop0.Cols[keyIdx].IsSolePK()) {
 		fullSpan, err := tablekey.TableRowSpan(tableID, kt.Scope())
 		if err != nil {
 			return err
@@ -333,8 +333,12 @@ func streamLazyLinkOrigin(
 		return fmt.Errorf("stream lazy link on table %d: the link %q has no column other than the tenant column and is not covered by the primary key", t.Def.ID, hop0.Link.Name)
 	}
 	col0 := hop0.Cols[keyIdx]
-	singleKey := !slices.ContainsFunc(hop0.Cols[keyIdx+1:], func(c scanplan.LinkCol[catalog.ReadSource]) bool { return !c.IsTenantKey })
-	spec, err := bitmapIndexByID(t.Def, col0.Key.ID)
+	singleKey := !slices.ContainsFunc(hop0.Cols[keyIdx+1:], func(c scanplan.LinkCol[catalog.ReadSource]) bool { return !c.IsTenant() })
+	idxCol0, ok := linkColIndex(col0)
+	if !ok {
+		return fmt.Errorf("stream lazy link on table %d: the link %q leading column %d has no bitmap index", t.Def.ID, hop0.Link.Name, col0.ColPos)
+	}
+	spec, err := bitmapIndexByID(t.Def, idxCol0.Key.ID)
 	if err != nil {
 		return err
 	}
@@ -383,7 +387,7 @@ func streamLazyLinkOrigin(
 				vals := make([]types.Value, len(hop0.Cols))
 				for i, c := range hop0.Cols {
 					vals[i] = p0.tenantVal
-					if !c.IsTenantKey {
+					if !c.IsTenant() {
 						vals[i] = colVal
 					}
 				}
@@ -438,13 +442,13 @@ func streamLazyLinkOrigin(
 			return scanErr
 		}
 		if !stopped {
-			if err := tx.RecordReadRange(col0.Source, sp.Start, sp.End); err != nil {
+			if err := tx.RecordReadRange(idxCol0.Source, sp.Start, sp.End); err != nil {
 				return err
 			}
 			continue
 		}
 		if lastTouchedKey != nil {
-			if err := tx.RecordReadRange(col0.Source, sp.Start, keyAfter(lastTouchedKey)); err != nil {
+			if err := tx.RecordReadRange(idxCol0.Source, sp.Start, keyAfter(lastTouchedKey)); err != nil {
 				return err
 			}
 		}
@@ -489,44 +493,64 @@ func scanNoBitmapCrossLink(tx Reader, acct *account.Statement, t Table, opts Bit
 	for _, pred := range opts.LazyLinks {
 		lastHop := pred.Link.Hops[len(pred.Link.Hops)-1]
 		target := lastHop.Target
-		if pred.Link.TargetUnique != nil {
-			if pred.Link.TargetUnique.AllRows {
-				continue
-			}
-			truePKs, falsePKs, err := evalUniqueTargetPKs(tx, acct, scope, target, pred.Link.TargetUnique, !pred.Not, pred.Not, nil)
-			if err != nil {
-				return err
-			}
-			pks := truePKs
-			if pred.Not {
-				pks = falsePKs
-			}
-			if len(pks) == 0 && (!pred.unsetMatches() || !anyHopNullable(pred.Link.Hops)) {
+		var (
+			el    evaluated
+			skip  bool
+			empty bool
+		)
+		err := MatchLinkTarget(pred.Link.Target, LinkTargetCases[error]{
+			Unique: func(t UniqueTargetPred) error {
+				truePKs, falsePKs, err := evalUniqueTargetPKs(tx, acct, scope, target, t, !pred.Not, pred.Not, nil)
+				if err != nil {
+					return err
+				}
+				pks := truePKs
+				if pred.Not {
+					pks = falsePKs
+				}
+				if len(pks) == 0 && (!pred.unsetMatches() || !anyHopNullable(pred.Link.Hops)) {
+					empty = true
+					return nil
+				}
+				el = evaluated{pred: pred, uniquePKs: pks, card: uint64(len(pks)), isUnique: true}
 				return nil
-			}
-			evals = append(evals, evaluated{pred: pred, uniquePKs: pks, card: uint64(len(pks)), isUnique: true})
-			continue
-		}
-		if pred.Link.TargetExpr != nil && pred.Link.TargetExpr.Kind == scanplan.BitmapAllRows {
-			continue
-		}
-		pair, err := evalBitmapPairOnTable(tx, acct, scope, target, pred.Link.TargetExpr, !pred.Not, pred.Not, nil)
+			},
+			Bitmap: func(t BitmapTargetPred) error {
+				if isAllRows(t.Expr) {
+					skip = true
+					return nil
+				}
+				pair, err := evalBitmapPairOnTable(tx, acct, scope, target, t.Expr, !pred.Not, pred.Not, nil)
+				if err != nil {
+					return err
+				}
+				bm := pair.trueBM
+				if pred.Not {
+					bm = pair.falseBM
+				}
+				card := uint64(0)
+				if bm != nil {
+					card = bm.bm.Cardinality()
+				}
+				if card == 0 && (!pred.unsetMatches() || !anyHopNullable(pred.Link.Hops)) {
+					bm.release()
+					empty = true
+					return nil
+				}
+				el = evaluated{pred: pred, targetBM: bm, card: card}
+				return nil
+			},
+		})
 		if err != nil {
 			return err
 		}
-		bm := pair.trueBM
-		if pred.Not {
-			bm = pair.falseBM
-		}
-		card := uint64(0)
-		if bm != nil {
-			card = bm.bm.Cardinality()
-		}
-		if card == 0 && (!pred.unsetMatches() || !anyHopNullable(pred.Link.Hops)) {
-			bm.release()
+		if empty {
 			return nil
 		}
-		evals = append(evals, evaluated{pred: pred, targetBM: bm, card: card})
+		if skip {
+			continue
+		}
+		evals = append(evals, el)
 	}
 
 	// If every cross-link predicate degraded to AllRows (or none present),

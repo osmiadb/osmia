@@ -3,7 +3,6 @@ package plan
 import (
 	"slices"
 
-	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
@@ -16,10 +15,10 @@ import (
 //
 // When its columns are the first columns of the primary key or of a UNIQUE
 // constraint, in any order, the condition reads the keys of its tuples: by
-// the range of the key (TupleEq), and in Priority 2 by a BitmapPK or a
-// BitmapUnique of that range. Otherwise, in Priority 2, a list is the OR,
+// the range of the key (TupleEq), and in Priority 2 by a PKPred or a
+// UniquePred of that range. Otherwise, in Priority 2, a list is the OR,
 // over its tuples, of the AND of the leaves of the conditions <column> =
-// <value>, and a query is a BitmapTupleInQuery, which the executor lowers to
+// <value>, and a query is a TupleInQueryPred, which the executor lowers to
 // that OR for the tuples of the query.
 
 // extractTupleIn returns the bitmap predicate of the condition x of the
@@ -27,7 +26,7 @@ import (
 // nothing. Under NOT (exact), only a list gives a predicate, and only when
 // each column of the tuples has a leaf: the OR of the ANDs holds the
 // three-valued logic of the condition.
-func extractTupleIn(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) *BitmapExpr {
+func extractTupleIn(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
 	cols, ok := tupleColumns(x.Args, t, at)
 	if !ok || !hasBM {
 		return nil
@@ -49,21 +48,20 @@ func extractTupleIn(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bitmap
 		}
 	}
 	if query {
-		leaf := &BitmapExpr{Kind: scanplan.BitmapTupleInQuery, Value: x}
+		leaf := &TupleInQueryPred{Query: x}
 		for j, pos := range cols {
 			if bm, ok := bmCols[pos]; ok && !bm.isArray {
-				leaf.Children = append(leaf.Children, &BitmapExpr{Kind: scanplan.BitmapEq, Key: bm.key, Pos: pos})
-				leaf.TupleAt = append(leaf.TupleAt, j)
+				leaf.Cols = append(leaf.Cols, TupleInCol{Key: bm.key, Pos: pos, TupleAt: j})
 			}
 		}
-		if len(leaf.Children) == 0 {
+		if len(leaf.Cols) == 0 {
 			return nil
 		}
 		return leaf
 	}
-	ors := make([]*BitmapExpr, 0, len(x.Tuples))
+	ors := make([]BitmapPredicate, 0, len(x.Tuples))
 	for _, row := range x.Tuples {
-		var ands []*BitmapExpr
+		var ands []BitmapPredicate
 		for j, pos := range cols {
 			leaf := orUnique(extractCompareLeaf(pos, syntax.OpEq, row[j], bmCols, hasBM, pkKey), t, pos, hasBM, compareColumn(syntax.OpEq, row[j]))
 			if leaf == nil {
@@ -80,23 +78,24 @@ func extractTupleIn(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bitmap
 		case 1:
 			ors = append(ors, ands[0])
 		default:
-			ors = append(ors, &BitmapExpr{Kind: scanplan.BitmapAnd, Children: ands})
+			ors = append(ors, &AndPred{Children: ands})
 		}
 	}
 	if len(ors) == 1 {
 		return ors[0]
 	}
-	return &BitmapExpr{Kind: scanplan.BitmapOr, Children: ors}
+	return &OrPred{Children: ors}
 }
 
-// keyTupleLeaf returns the BitmapPK or the BitmapUnique of the condition te
+// keyTupleLeaf returns the PKPred or the UniquePred of the condition te
 // on the columns cols of t, when they are the first columns of the primary
 // key or of a UNIQUE constraint, in any order: of the primary key first,
 // and of the constraints in the UTF-8 byte order of their names. It is nil
 // when they are of no key.
-func keyTupleLeaf(t *bind.Table, cols []int, te *TupleEq) *BitmapExpr {
+func keyTupleLeaf(t *bind.Table, cols []int, te *TupleEq) BitmapPredicate {
 	w := len(cols)
-	for _, k := range pkAndUniqueKeyDefs(t.Def) {
+	keys := pkAndUniqueKeyDefs(t.Def)
+	for _, k := range keys {
 		if len(k.columns) < w {
 			continue
 		}
@@ -114,11 +113,10 @@ func keyTupleLeaf(t *bind.Table, cols []int, te *TupleEq) *BitmapExpr {
 		key := &TupleEq{Order: order, List: te.List, Query: te.Query}
 		r := Range{Key: k.key, Columns: make([]Column, w)}
 		r.Columns[0].Tuple = key
-		leaf := &BitmapExpr{Kind: scanplan.BitmapPK, KeyRange: r, KeyRangeCols: w}
-		if k.key.Kind != pkAndUniqueKeyDefs(t.Def)[0].key.Kind {
-			leaf.Kind, leaf.Key, leaf.Pos = scanplan.BitmapUnique, k.key, k.columns[0].pos
+		if k.key.Kind == keys[0].key.Kind {
+			return &PKPred{KeyRange: r, KeyRangeCols: w}
 		}
-		return leaf
+		return &UniquePred{Key: k.key, Pos: k.columns[0].pos, KeyRange: r, KeyRangeCols: w}
 	}
 	return nil
 }

@@ -27,47 +27,85 @@ import (
 // NULL. A leaf whose condition IN (...) or IN (<query>) has no value is
 // FALSE on every live row, NULL or not, and reads no entry.
 
-// evalUnique evaluates the BitmapUnique leaf e into its TRUE and FALSE rows.
-func (ev *bitmapEvaluator) evalUnique(e *BitmapExpr, needTrue, needFalse bool) (bitmapEvalPair, error) {
-	if needFalse && len(e.KeyRange.Columns) > 1 {
-		return bitmapEvalPair{}, fmt.Errorf("evaluate scanplan.BitmapUnique on table %d under NOT: the leaf narrows %d columns of the key %+v, and a leaf under NOT narrows one", ev.t.Def.ID, len(e.KeyRange.Columns), e.KeyRange.Key)
-	}
-	ent, err := ev.t.entryKeysOf(e.KeyRange.Key)
+// evalUnique evaluates the UniquePred p into its TRUE and FALSE rows.
+func (ev *bitmapEvaluator) evalUnique(p UniquePred, needTrue, needFalse bool) (bitmapEvalPair, error) {
+	ent, err := ev.t.entryKeysOf(p.Key)
 	if err != nil {
 		return bitmapEvalPair{}, err
 	}
-	trueBM := newTrackedBitmap(ev.scope)
-	var covered []keyspace.Span
-	if !e.KeyEmpty {
-		err := e.KeyRange.ranges(ev.t, ev.acct, func(span keyspace.Span) error {
-			covered = append(covered, span)
-			return ev.tx.Scan(e.Source, span.Start, span.End, ev.uniqueRowsInto(ent, trueBM))
-		})
-		if err != nil {
-			trueBM.release()
-			return bitmapEvalPair{}, err
-		}
-	}
-	var falseBM *trackedBitmap
-	if needFalse {
-		switch {
-		case e.KeyUnknown:
-			falseBM = newTrackedBitmap(ev.scope)
-		case e.KeyEmpty && !e.NullUnknown:
-			falseBM, err = ev.liveRowsCopy(e.Source)
-		default:
-			falseBM, err = ev.uniqueFalseRows(ent, e.Source, trueBM, covered)
-		}
-		if err != nil {
-			trueBM.release()
-			return bitmapEvalPair{}, err
-		}
-	}
-	if !needTrue {
-		trueBM.release()
-		trueBM = nil
-	}
-	return bitmapEvalPair{trueBM: trueBM, falseBM: falseBM}, nil
+	var pair bitmapEvalPair
+	err = MatchKeyMatch(p.Match, KeyMatchCases[error]{
+		Range: func(m KeyMatchRange) error {
+			if needFalse && len(m.Range.Columns) > 1 {
+				return fmt.Errorf("evaluate UniquePred on table %d under NOT: the leaf narrows %d columns of the key %+v, and a leaf under NOT narrows one", ev.t.Def.ID, len(m.Range.Columns), p.Key)
+			}
+			trueBM := newTrackedBitmap(ev.scope)
+			var covered []keyspace.Span
+			if err := m.Range.ranges(ev.t, ev.acct, func(span keyspace.Span) error {
+				covered = append(covered, span)
+				return ev.tx.Scan(p.Source, span.Start, span.End, ev.uniqueRowsInto(ent, trueBM))
+			}); err != nil {
+				trueBM.release()
+				return err
+			}
+			var falseBM *trackedBitmap
+			if needFalse {
+				if m.NonMatchUnknown {
+					falseBM = newTrackedBitmap(ev.scope)
+				} else {
+					var err error
+					falseBM, err = ev.uniqueFalseRows(ent, p.Source, trueBM, covered)
+					if err != nil {
+						trueBM.release()
+						return err
+					}
+				}
+			}
+			if !needTrue {
+				trueBM.release()
+				trueBM = nil
+			}
+			pair = bitmapEvalPair{trueBM: trueBM, falseBM: falseBM}
+			return nil
+		},
+		EmptyUnknown: func(KeyMatchEmptyUnknown) error {
+			pair = ev.emptyPair(needTrue, needFalse)
+			return nil
+		},
+		EmptyFalse: func(KeyMatchEmptyFalse) error {
+			if needTrue {
+				pair.trueBM = newTrackedBitmap(ev.scope)
+			}
+			if needFalse {
+				var err error
+				pair.falseBM, err = ev.liveRowsCopy(p.Source)
+				if err != nil {
+					pair.trueBM.release()
+					return err
+				}
+			}
+			return nil
+		},
+		EmptyNullUnknown: func(KeyMatchEmptyNullUnknown) error {
+			trueBM := newTrackedBitmap(ev.scope)
+			var falseBM *trackedBitmap
+			if needFalse {
+				var err error
+				falseBM, err = ev.uniqueFalseRows(ent, p.Source, trueBM, nil)
+				if err != nil {
+					trueBM.release()
+					return err
+				}
+			}
+			if !needTrue {
+				trueBM.release()
+				trueBM = nil
+			}
+			pair = bitmapEvalPair{trueBM: trueBM, falseBM: falseBM}
+			return nil
+		},
+	})
+	return pair, err
 }
 
 // liveRowsCopy returns a copy of the live rows under src.
@@ -150,7 +188,7 @@ func (ev *bitmapEvaluator) uniqueRowsInto(ent *entryKeys, dst *trackedBitmap) fu
 			return err
 		}
 		if !found {
-			return fmt.Errorf("scanplan.BitmapUnique on table %d: the entry %x of the key %+v has no row at %x", ev.t.Def.ID, key, ent.key, rowKey)
+			return fmt.Errorf("UniquePred on table %d: the entry %x of the key %+v has no row at %x", ev.t.Def.ID, key, ent.key, rowKey)
 		}
 		n := len(key) + len(value) + len(rowKey) + len(row)
 		ev.scannedBytes += int64(n)
@@ -162,7 +200,7 @@ func (ev *bitmapEvaluator) uniqueRowsInto(ent *entryKeys, dst *trackedBitmap) fu
 			return err
 		}
 		if rowID == 0 {
-			return fmt.Errorf("scanplan.BitmapUnique on table %d: table_row value has no row ID prefix", ev.t.Def.ID)
+			return fmt.Errorf("UniquePred on table %d: table_row value has no row ID prefix", ev.t.Def.ID)
 		}
 		dst.bm.Add(rowID)
 		return dst.sync()

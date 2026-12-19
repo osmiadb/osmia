@@ -64,28 +64,23 @@ func TestAnEmptyPrimaryKeyConditionOfALinkTargetIsFalseOnAnUnsetLinkWhenItIsFals
 		}
 	}
 	for _, c := range []struct {
-		name        string
-		nullUnknown bool
-		want        []uint64
+		name  string
+		match KeyMatch
+		want  []uint64
 	}{
-		{name: "NOT (id IN (<query with no row>))", want: []uint64{1, 2}},
-		{name: "NOT has(ARRAY[], id)", nullUnknown: true, want: []uint64{1}},
+		{name: "NOT (id IN (<query with no row>))", match: KeyMatchEmptyFalse{}, want: []uint64{1, 2}},
+		{name: "NOT has(ARRAY[], id)", match: KeyMatchEmptyNullUnknown{}, want: []uint64{1}},
 	} {
-		link := &BitmapLinkExpr{
+		link := BitmapLinkExpr{
 			Hops: []scanplan.LinkHop[Table, catalog.ReadSource]{{
 				Origin:   sources,
 				Target:   targets,
 				Nullable: true,
-				Cols:     []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 1, Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(tidIdx)}, Nullable: true}},
+				Cols:     []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 1, Nullable: true, Access: scanplan.LinkColIndex[catalog.ReadSource]{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(tidIdx)}}}},
 			}},
-			TargetExpr: &BitmapExpr{
-				Kind:        scanplan.BitmapPK,
-				KeyRange:    Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}, Columns: []Column{{}}},
-				KeyEmpty:    true,
-				NullUnknown: c.nullUnknown,
-			},
+			Target: BitmapTargetPred{Expr: PKPred{Match: c.match}},
 		}
-		res, err := EvalBitmap(tx, acct, sources, &BitmapExpr{Kind: scanplan.BitmapNot, Children: []*BitmapExpr{{Kind: scanplan.BitmapLink, Link: link}}})
+		res, err := EvalBitmap(tx, acct, sources, NotPred{Child: LinkPred{Link: link}})
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}

@@ -12,7 +12,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -105,7 +104,7 @@ func TestResidualCandidateTopKGrowsItsSelections(t *testing.T) {
 	var got []int64
 	res, err := ScanBitmapPage(tx, statement(t), tbl, BitmapPageOptions{
 		OrderIndexID: uint32(idxB),
-		Where:        &BitmapExpr{Kind: scanplan.BitmapEq, IndexID: uint32(idxA), Value: types.Int64Value(1)},
+		Where:        EqPred{IndexID: uint32(idxA), Value: types.Int64Value(1)},
 		ScanLimit:    PageScanNoLimit,
 		Want:         10,
 		Residual:     true,

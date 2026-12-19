@@ -9,7 +9,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -318,37 +317,67 @@ func outerCorrelationSlots(s *plan.Scan) []int {
 	}
 	for _, col := range s.Range.Columns {
 		for _, eq := range col.Equal {
-			if len(eq) == 1 {
-				addSlot(eq[0])
+			if !eq.IsNull && len(eq.Values) == 1 {
+				addSlot(eq.Values[0])
 			}
 		}
 	}
 	if s.Bitmap != nil && s.Bitmap.Where != nil {
-		var walk func(e *plan.BitmapExpr)
-		walk = func(e *plan.BitmapExpr) {
+		var walk func(e plan.BitmapPredicate)
+		walk = func(e plan.BitmapPredicate) {
 			if e == nil {
 				return
 			}
-			switch e.Kind {
-			case scanplan.BitmapAnd:
-				for _, ch := range e.Children {
-					walk(ch)
-				}
-			case scanplan.BitmapEq:
-				addSlot(e.Value)
-			case scanplan.BitmapPK, scanplan.BitmapUnique:
-				for _, col := range e.KeyRange.Columns {
-					for _, eq := range col.Equal {
-						if len(eq) == 1 {
-							addSlot(eq[0])
+			plan.MatchBitmapPredicate(e, plan.BitmapPredicateCases[struct{}]{
+				And: func(p *plan.AndPred) struct{} {
+					for _, ch := range p.Children {
+						walk(ch)
+					}
+					return struct{}{}
+				},
+				Eq: func(p *plan.EqPred) struct{} {
+					addSlot(p.Value)
+					return struct{}{}
+				},
+				PK: func(p *plan.PKPred) struct{} {
+					for _, col := range p.KeyRange.Columns {
+						for _, eq := range col.Equal {
+							if !eq.IsNull && len(eq.Values) == 1 {
+								addSlot(eq.Values[0])
+							}
 						}
 					}
-				}
-			case scanplan.BitmapOr, scanplan.BitmapNot, scanplan.BitmapIn, scanplan.BitmapInQuery,
-				scanplan.BitmapRange, scanplan.BitmapIsNull, scanplan.BitmapHas, scanplan.BitmapHasAny,
-				scanplan.BitmapHasAll, scanplan.BitmapLink, scanplan.BitmapNotDistinct, scanplan.BitmapInArray,
-				scanplan.BitmapIsNotNull, scanplan.BitmapAllRows, scanplan.BitmapIsTrue, scanplan.BitmapTupleInQuery, scanplan.BitmapSemiJoin:
-			}
+					return struct{}{}
+				},
+				Unique: func(p *plan.UniquePred) struct{} {
+					for _, col := range p.KeyRange.Columns {
+						for _, eq := range col.Equal {
+							if !eq.IsNull && len(eq.Values) == 1 {
+								addSlot(eq.Values[0])
+							}
+						}
+					}
+					return struct{}{}
+				},
+				Or:  func(*plan.OrPred) struct{} { return struct{}{} },
+				Not: func(*plan.NotPred) struct{} { return struct{}{} },
+				Optional: func(p *plan.OptionalPred) struct{} {
+					walk(p.Pred)
+					return struct{}{}
+				},
+				In:           func(*plan.InPred) struct{} { return struct{}{} },
+				InQuery:      func(*plan.InQueryPred) struct{} { return struct{}{} },
+				InArray:      func(*plan.InArrayPred) struct{} { return struct{}{} },
+				Range:        func(*plan.RangePred) struct{} { return struct{}{} },
+				IsNull:       func(*plan.IsNullPred) struct{} { return struct{}{} },
+				Has:          func(*plan.HasPred) struct{} { return struct{}{} },
+				HasAny:       func(*plan.HasAnyPred) struct{} { return struct{}{} },
+				HasAll:       func(*plan.HasAllPred) struct{} { return struct{}{} },
+				Link:         func(*plan.LinkPred) struct{} { return struct{}{} },
+				NotDistinct:  func(*plan.NotDistinctPred) struct{} { return struct{}{} },
+				TupleInQuery: func(*plan.TupleInQueryPred) struct{} { return struct{}{} },
+				SemiJoin:     func(*plan.SemiJoinPred) struct{} { return struct{}{} },
+			})
 		}
 		walk(s.Bitmap.Where)
 	}

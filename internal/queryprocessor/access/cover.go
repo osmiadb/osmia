@@ -7,7 +7,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -72,7 +71,7 @@ type bitmapCover struct {
 // the positions cols. given holds the IDs of the indexes whose encoded values
 // the scan has for each row. It returns nil when cols is nil, the scan of
 // every column, or when no key of the scan holds a column of cols.
-func newBitmapCover(t Table, kt keyspace.Tenant, cols []int, where *BitmapExpr, given []uint32) (*bitmapCover, error) {
+func newBitmapCover(t Table, kt keyspace.Tenant, cols []int, where BitmapPredicate, given []uint32) (*bitmapCover, error) {
 	if cols == nil {
 		return nil, nil
 	}
@@ -127,41 +126,65 @@ func newBitmapCover(t Table, kt keyspace.Tenant, cols []int, where *BitmapExpr, 
 // outermost AND of where gives every row of the scan, by the position of its
 // column. A leaf '=' of a NULL, or of a value that no key holds, gives the
 // scan no row.
-func fixedColumns(def *catalog.Table, specs []bitmapIndexSpec, where *BitmapExpr) map[int]types.Value {
+func fixedColumns(def *catalog.Table, specs []bitmapIndexSpec, where BitmapPredicate) map[int]types.Value {
 	out := map[int]types.Value{}
-	var walk func(e *BitmapExpr)
-	walk = func(e *BitmapExpr) {
-		// The other kinds give their rows several values, or none.
-		//exhaustive:ignore
-		switch e.Kind {
-		case scanplan.BitmapAnd:
-			for _, ch := range e.Children {
-				walk(ch)
-			}
-		case scanplan.BitmapIsNull:
-			if spec, ok := specByID(specs, e.IndexID); ok {
-				out[spec.colPos] = types.Null()
-			}
-		case scanplan.BitmapEq:
-			if spec, ok := specByID(specs, e.IndexID); ok && !spec.isArray {
-				out[spec.colPos] = e.Value
-			}
-		case scanplan.BitmapPK:
-			if !e.KeyEmpty {
-				for i, col := range e.KeyRange.Columns {
-					if i >= len(def.PrimaryKey.Columns) {
-						break
-					}
-					v, ok := col.one()
-					if !ok {
-						break
-					}
-					if pos, found := def.ColumnIndex(def.PrimaryKey.Columns[i]); found {
-						out[pos] = v
-					}
+	var walk func(p BitmapPredicate)
+	walk = func(p BitmapPredicate) {
+		MatchBitmapPredicate(p, BitmapPredicateCases[struct{}]{
+			And: func(p AndPred) struct{} {
+				for _, ch := range p.Children {
+					walk(ch)
 				}
-			}
-		}
+				return struct{}{}
+			},
+			IsNull: func(p IsNullPred) struct{} {
+				if spec, ok := specByID(specs, p.IndexID); ok {
+					out[spec.colPos] = types.Null()
+				}
+				return struct{}{}
+			},
+			Eq: func(p EqPred) struct{} {
+				if spec, ok := specByID(specs, p.IndexID); ok && !spec.isArray {
+					out[spec.colPos] = p.Value
+				}
+				return struct{}{}
+			},
+			PK: func(p PKPred) struct{} {
+				return MatchKeyMatch(p.Match, KeyMatchCases[struct{}]{
+					Range: func(m KeyMatchRange) struct{} {
+						for i, col := range m.Range.Columns {
+							if i >= len(def.PrimaryKey.Columns) {
+								break
+							}
+							v, ok := col.one()
+							if !ok {
+								break
+							}
+							if pos, found := def.ColumnIndex(def.PrimaryKey.Columns[i]); found {
+								out[pos] = v
+							}
+						}
+						return struct{}{}
+					},
+					EmptyUnknown:     func(KeyMatchEmptyUnknown) struct{} { return struct{}{} },
+					EmptyFalse:       func(KeyMatchEmptyFalse) struct{} { return struct{}{} },
+					EmptyNullUnknown: func(KeyMatchEmptyNullUnknown) struct{} { return struct{}{} },
+				})
+			},
+			Or:           func(OrPred) struct{} { return struct{}{} },
+			Not:          func(NotPred) struct{} { return struct{}{} },
+			IsTrue:       func(IsTruePred) struct{} { return struct{}{} },
+			AllRows:      func(AllRowsPred) struct{} { return struct{}{} },
+			In:           func(InPred) struct{} { return struct{}{} },
+			InEmptyArray: func(InEmptyArrayPred) struct{} { return struct{}{} },
+			Range:        func(RangePred) struct{} { return struct{}{} },
+			IsNotNull:    func(IsNotNullPred) struct{} { return struct{}{} },
+			Has:          func(HasPred) struct{} { return struct{}{} },
+			HasAny:       func(HasAnyPred) struct{} { return struct{}{} },
+			HasAll:       func(HasAllPred) struct{} { return struct{}{} },
+			Unique:       func(UniquePred) struct{} { return struct{}{} },
+			Link:         func(LinkPred) struct{} { return struct{}{} },
+		})
 	}
 	if where != nil {
 		walk(where)

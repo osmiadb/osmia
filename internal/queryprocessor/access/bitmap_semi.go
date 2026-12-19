@@ -65,7 +65,7 @@ type SemiJoinDriver interface {
 	// condition hold by them. It returns the leaf that narrows the rows of
 	// the scan to the rows of those keys, or nil when the scan does not
 	// narrow by them.
-	Pullback() (*BitmapExpr, error)
+	Pullback() (BitmapPredicate, error)
 	// Lazy makes the condition read the inner rows of the key of each row
 	// that the statement evaluates it on.
 	Lazy() error
@@ -76,7 +76,7 @@ type SemiJoinDriver interface {
 // least local candidates, when known is true, so the scan pulls back at
 // most local inner keys, and probes lazily for more. pulled is
 // true when the scan pulls back, and leaf is then the leaf of Pullback.
-func ChooseSemiJoin(d SemiJoinDriver, local uint64, known bool) (leaf *BitmapExpr, pulled bool, err error) {
+func ChooseSemiJoin(d SemiJoinDriver, local uint64, known bool) (leaf BitmapPredicate, pulled bool, err error) {
 	limit := SemiNoLocalPullLimit
 	if known {
 		if local == 0 {

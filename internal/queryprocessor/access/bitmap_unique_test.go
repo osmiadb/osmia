@@ -164,11 +164,20 @@ func TestABitmapUniqueLeafMatchesItsCondition(t *testing.T) {
 			return isFalse
 		}},
 	} {
-		leaf := &BitmapExpr{Kind: scanplan.BitmapUnique, Source: namedSource("uq_u"), KeyRange: c.rng, KeyEmpty: c.empty, NullUnknown: !c.nullFalse}
+		match := KeyMatch(KeyMatchRange{Range: c.rng})
+		if c.empty {
+			if c.nullFalse {
+				match = KeyMatchEmptyFalse{}
+			} else {
+				match = KeyMatchEmptyNullUnknown{}
+			}
+		}
+		leaf := UniquePred{Key: uq, Source: namedSource("uq_u"), Match: match}
 		for _, not := range []bool{false, true} {
-			e, want := leaf, isTrue
+			var e BitmapPredicate = leaf
+			want := isTrue
 			if not {
-				e, want = &BitmapExpr{Kind: scanplan.BitmapNot, Children: []*BitmapExpr{leaf}}, isFalse
+				e, want = NotPred{Child: leaf}, isFalse
 			}
 			m.resetCounters()
 			res, err := EvalBitmap(m, statement(t), tbl, e)
@@ -230,7 +239,7 @@ func TestABitmapUniqueLeafMatchesItsCondition(t *testing.T) {
 		}},
 	} {
 		m.resetCounters()
-		res, err := EvalBitmap(m, statement(t), tbl, &BitmapExpr{Kind: scanplan.BitmapUnique, Source: namedSource("uq_ab"), KeyRange: c.rng})
+		res, err := EvalBitmap(m, statement(t), tbl, UniquePred{Key: ab, Source: namedSource("uq_ab"), Match: KeyMatchRange{Range: c.rng}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -250,10 +259,11 @@ func TestABitmapUniqueLeafMatchesItsCondition(t *testing.T) {
 	}
 
 	// A leaf of several columns under NOT is a defect of the plan.
-	_, err := EvalBitmap(m, statement(t), tbl, &BitmapExpr{Kind: scanplan.BitmapNot, Children: []*BitmapExpr{{
-		Kind: scanplan.BitmapUnique, Source: namedSource("uq_ab"),
-		KeyRange: Range{Key: ab, Columns: []Column{{Equal: [][]types.Value{{i64(1)}}}, {Equal: [][]types.Value{{i64(2)}}}}},
-	}}})
+	_, err := EvalBitmap(m, statement(t), tbl, NotPred{Child: UniquePred{
+		Key:    ab,
+		Source: namedSource("uq_ab"),
+		Match:  KeyMatchRange{Range: Range{Key: ab, Columns: []Column{{Equal: [][]types.Value{{i64(1)}}}, {Equal: [][]types.Value{{i64(2)}}}}}},
+	}})
 	if err == nil {
 		t.Error("a BitmapUnique of two columns under NOT gives no error")
 	}
@@ -370,11 +380,11 @@ func TestAnEmptyInOnAUniqueTargetIsFalseOnEveryRow(t *testing.T) {
 		pred UniqueTargetPred
 		want []int64
 	}{
-		{name: "IN (<empty query>)", pred: UniqueTargetPred{Range: Range{Key: key, Columns: []Column{{}}}, Empty: true, NullFalse: true}, want: []int64{1, 2, 3}},
-		{name: "an empty range", pred: UniqueTargetPred{Range: Range{Key: key, Columns: []Column{{}}}, Empty: true}, want: []int64{1, 3}},
+		{name: "IN (<empty query>)", pred: UniqueTargetPred{Key: key, Match: KeyMatchEmptyFalse{}}, want: []int64{1, 2, 3}},
+		{name: "an empty range", pred: UniqueTargetPred{Key: key, Match: KeyMatchEmptyNullUnknown{}}, want: []int64{1, 3}},
 	} {
 		scope := acct.Scope()
-		truePKs, falsePKs, err := evalUniqueTargetPKs(m, acct, scope, tbl, &c.pred, true, true, nil)
+		truePKs, falsePKs, err := evalUniqueTargetPKs(m, acct, scope, tbl, c.pred, true, true, nil)
 		scope.Release()
 		if err != nil {
 			t.Fatal(err)

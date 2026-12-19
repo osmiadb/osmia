@@ -1,22 +1,24 @@
 package exec
 
 import (
+	"slices"
 	"testing"
 
-	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 )
 
 // usedWhere leaves out the subtrees of the OPTIONAL items that the run
-// omits: the whole predicate, or the children of its top-level AND, and
-// gives nil when the run omits each of them.
+// omits, unwraps kept OptionalPred nodes, and gives nil when the run omits
+// each of them.
 func TestUsedWhereLeavesOutTheOmittedOptionalSubtrees(t *testing.T) {
-	req := &plan.BitmapExpr{Kind: scanplan.BitmapEq}
-	opt1 := &plan.BitmapExpr{Kind: scanplan.BitmapEq, Optional: 1}
-	opt2 := &plan.BitmapExpr{Kind: scanplan.BitmapRange, Optional: 2}
-	and := func(chs ...*plan.BitmapExpr) *plan.BitmapExpr {
-		return &plan.BitmapExpr{Kind: scanplan.BitmapAnd, Children: chs}
+	req := &plan.EqPred{}
+	inner1 := &plan.EqPred{}
+	inner2 := &plan.RangePred{}
+	opt1 := &plan.OptionalPred{Item: 1, Pred: inner1}
+	opt2 := &plan.OptionalPred{Item: 2, Pred: inner2}
+	and := func(chs ...plan.BitmapPredicate) plan.BitmapPredicate {
+		return &plan.AndPred{Children: chs}
 	}
 	omit := func(items ...int) *bind.Env {
 		var m bind.OptionalMask = make([]uint64, 1)
@@ -27,26 +29,26 @@ func TestUsedWhereLeavesOutTheOmittedOptionalSubtrees(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name  string
-		where *plan.BitmapExpr
+		where plan.BitmapPredicate
 		env   *bind.Env
-		want  []*plan.BitmapExpr
+		want  []plan.BitmapPredicate
 	}{
-		{"nothing omitted", and(req, opt1, opt2), omit(), []*plan.BitmapExpr{req, opt1, opt2}},
-		{"one item omitted", and(req, opt1, opt2), omit(0), []*plan.BitmapExpr{req, opt2}},
-		{"every item omitted", and(req, opt1, opt2), omit(0, 1), []*plan.BitmapExpr{req}},
+		{"nothing omitted", and(req, opt1, opt2), omit(), []plan.BitmapPredicate{req, inner1, inner2}},
+		{"one item omitted", and(req, opt1, opt2), omit(0), []plan.BitmapPredicate{req, inner2}},
+		{"every item omitted", and(req, opt1, opt2), omit(0, 1), []plan.BitmapPredicate{req}},
 		{"every term omitted", and(opt1, opt2), omit(0, 1), nil},
 		{"the predicate omitted", opt1, omit(0), nil},
-		{"the predicate used", opt1, omit(1), []*plan.BitmapExpr{opt1}},
+		{"the predicate used", opt1, omit(1), []plan.BitmapPredicate{inner1}},
 		{"no predicate", nil, omit(0), nil},
 	} {
 		got := usedWhere(tc.where, tc.env)
-		var terms []*plan.BitmapExpr
-		switch {
-		case got == nil:
-		case got.Kind == scanplan.BitmapAnd:
-			terms = got.Children
+		var terms []plan.BitmapPredicate
+		switch g := got.(type) {
+		case nil:
+		case *plan.AndPred:
+			terms = g.Children
 		default:
-			terms = []*plan.BitmapExpr{got}
+			terms = []plan.BitmapPredicate{g}
 		}
 		if len(terms) != len(tc.want) {
 			t.Fatalf("%s: usedWhere gives %d terms, want %d", tc.name, len(terms), len(tc.want))
@@ -57,7 +59,7 @@ func TestUsedWhereLeavesOutTheOmittedOptionalSubtrees(t *testing.T) {
 			}
 		}
 	}
-	where := and(req, opt1)
+	where := and(req, opt1).(*plan.AndPred)
 	usedWhere(where, omit(0))
 	if len(where.Children) != 2 {
 		t.Error("usedWhere changed the plan")
@@ -81,5 +83,37 @@ func TestABitmapScanReadsItsRowsUnderARequiredRead(t *testing.T) {
 		if got := bitmapRowSource(tc.bp); got != tc.want {
 			t.Errorf("bitmapRowSource(%+v) = %p, want %p", tc.bp, got, tc.want)
 		}
+	}
+}
+
+// outerCorrelationSlots recurses into OptionalPred so correlated outer slots
+// inside OPTIONAL (...) terms are collected.
+func TestOuterCorrelationSlotsCollectsSlotsInsideOptionalPred(t *testing.T) {
+	s := &plan.Scan{
+		Bitmap: &plan.BitmapPlan{
+			Where: &plan.AndPred{
+				Children: []plan.BitmapPredicate{
+					&plan.OptionalPred{
+						Item: 1,
+						Pred: &plan.EqPred{
+							Value: &bind.Expr{OuterSlot: 2},
+						},
+					},
+					&plan.OptionalPred{
+						Item: 2,
+						Pred: &plan.AndPred{
+							Children: []plan.BitmapPredicate{
+								&plan.EqPred{Value: &bind.Expr{OuterSlot: 5}},
+								&plan.EqPred{Value: &bind.Expr{OuterSlot: 2}},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	want := []int{2, 5}
+	if got := outerCorrelationSlots(s); !slices.Equal(got, want) {
+		t.Fatalf("outerCorrelationSlots() = %v, want %v", got, want)
 	}
 }

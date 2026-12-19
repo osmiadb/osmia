@@ -113,9 +113,13 @@ func rangeValues(t *testing.T, r Range, params []types.Value) []column {
 	var out []column
 	for _, c := range r.Columns {
 		var col column
-		for _, xs := range c.Equal {
+		for _, eq := range c.Equal {
 			vs := []types.Value{}
-			for _, x := range xs {
+			if eq.IsNull {
+				col.equal = append(col.equal, vs)
+				continue
+			}
+			for _, x := range eq.Values {
 				vs = append(vs, eval(x))
 			}
 			col.equal = append(col.equal, vs)
@@ -237,7 +241,11 @@ func TestAVolatileExpressionNarrowsNoRange(t *testing.T) {
 		c.operand(sel.Where).Volatile = true
 		p := Build(sel).(*Select)
 		for _, col := range Scans(p)[0].Range.Columns {
-			for _, x := range slices.Concat(slices.Concat(col.Equal...), boundValues(col.Lower), boundValues(col.Upper)) {
+			var eqVals []*bind.Expr
+			for _, eq := range col.Equal {
+				eqVals = append(eqVals, eq.Values...)
+			}
+			for _, x := range slices.Concat(eqVals, boundValues(col.Lower), boundValues(col.Upper)) {
 				if x.Volatile {
 					t.Errorf("the range of %q has a Volatile value", c.where)
 				}

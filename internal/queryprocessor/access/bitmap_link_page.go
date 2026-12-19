@@ -30,7 +30,7 @@ type CrossLinkPageOptions struct {
 	OrderUpper       []scanplan.Bound[types.Value]
 	OrderNullOnly    bool
 	OrderExcludeNull bool
-	Where            *BitmapExpr
+	Where            BitmapPredicate
 	LazyLinks        []AdaptiveLinkPred
 	OrderSource      catalog.ReadSource
 	RowSource        catalog.ReadSource

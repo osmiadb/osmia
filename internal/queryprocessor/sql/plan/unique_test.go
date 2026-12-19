@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -83,19 +82,47 @@ func TestAUniqueConstraintNarrowsAReadOfIndexes(t *testing.T) {
 		}
 	}
 
-	// The BitmapUnique leaves carry the constraint, the first column, and
+	// The UniquePred leaves carry the constraint, the first column, and
 	// the number of the columns that they narrow.
 	p := planOf(t, tbl, "SELECT * FROM t WHERE u1 IN (1, 3) AND v > 3 AND (w = 2 OR u2 = 7)", nil)
 	bp := Scans(p)[0].Bitmap
-	var leaves []*BitmapExpr
-	var walk func(e *BitmapExpr)
-	walk = func(e *BitmapExpr) {
-		if e.Kind == scanplan.BitmapUnique {
-			leaves = append(leaves, e)
-		}
-		for _, ch := range e.Children {
-			walk(ch)
-		}
+	var leaves []*UniquePred
+	var walk func(e BitmapPredicate)
+	walk = func(e BitmapPredicate) {
+		MatchBitmapPredicate(e, BitmapPredicateCases[struct{}]{
+			Unique: func(u *UniquePred) struct{} {
+				leaves = append(leaves, u)
+				return struct{}{}
+			},
+			And: func(a *AndPred) struct{} {
+				for _, ch := range a.Children {
+					walk(ch)
+				}
+				return struct{}{}
+			},
+			Or: func(o *OrPred) struct{} {
+				for _, ch := range o.Children {
+					walk(ch)
+				}
+				return struct{}{}
+			},
+			Not:          func(n *NotPred) struct{} { walk(n.Child); return struct{}{} },
+			Optional:     func(o *OptionalPred) struct{} { walk(o.Pred); return struct{}{} },
+			Eq:           func(*EqPred) struct{} { return struct{}{} },
+			In:           func(*InPred) struct{} { return struct{}{} },
+			InQuery:      func(*InQueryPred) struct{} { return struct{}{} },
+			InArray:      func(*InArrayPred) struct{} { return struct{}{} },
+			Range:        func(*RangePred) struct{} { return struct{}{} },
+			IsNull:       func(*IsNullPred) struct{} { return struct{}{} },
+			Has:          func(*HasPred) struct{} { return struct{}{} },
+			HasAny:       func(*HasAnyPred) struct{} { return struct{}{} },
+			HasAll:       func(*HasAllPred) struct{} { return struct{}{} },
+			PK:           func(*PKPred) struct{} { return struct{}{} },
+			Link:         func(*LinkPred) struct{} { return struct{}{} },
+			NotDistinct:  func(*NotDistinctPred) struct{} { return struct{}{} },
+			TupleInQuery: func(*TupleInQueryPred) struct{} { return struct{}{} },
+			SemiJoin:     func(*SemiJoinPred) struct{} { return struct{}{} },
+		})
 	}
 	walk(bp.Where)
 	type leaf struct {
@@ -222,17 +249,21 @@ func TestTheConditionsOnTheColumnOfAUniqueConstraintFoldIntoOneLeaf(t *testing.T
 		{"SELECT * FROM t WHERE u2 IS NOT DISTINCT FROM 4 AND u2 > 1 AND w = 3", 1, 0, 1},
 	} {
 		bp := Scans(planOf(t, tbl, c.sql, nil))[0].Bitmap
-		if bp == nil || bp.Where.Kind != scanplan.BitmapAnd {
+		if bp == nil {
+			t.Fatalf("%s reads by nil, want the AND of a bitmap plan", c.sql)
+		}
+		and, ok := bp.Where.(*AndPred)
+		if !ok {
 			t.Fatalf("%s reads by %+v, want the AND of a bitmap plan", c.sql, bp)
 		}
-		var leaves []*BitmapExpr
-		for _, ch := range bp.Where.Children {
-			if k, ok := keyOfLeaf(ch); ok && k.Kind == catalog.UniqueKeyKind {
-				leaves = append(leaves, ch)
+		var leaves []*UniquePred
+		for _, ch := range and.Children {
+			if u, ok := ch.(*UniquePred); ok {
+				leaves = append(leaves, u)
 			}
 		}
-		if len(leaves) != 1 || leaves[0].Kind != scanplan.BitmapUnique || len(leaves[0].KeyRange.Columns) != 1 {
-			t.Fatalf("%s has the UNIQUE leaves %+v, want one BitmapUnique of one column", c.sql, leaves)
+		if len(leaves) != 1 || len(leaves[0].KeyRange.Columns) != 1 {
+			t.Fatalf("%s has the UNIQUE leaves %+v, want one UniquePred of one column", c.sql, leaves)
 		}
 		col := leaves[0].KeyRange.Columns[0]
 		if len(col.Lower) != c.lower || len(col.Upper) != c.upper || len(col.Same) != c.same {

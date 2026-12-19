@@ -21,7 +21,7 @@ func named(s catalog.ReadSource) string {
 }
 
 // MapHop converts each table and each source of a hop, the sources of its
-// columns included, and keeps every other field.
+// columns included, and keeps every other field and every LinkColSource shape.
 func TestMapHopConvertsTablesAndSourcesAndKeepsTheRest(t *testing.T) {
 	pk, idx, target := &source{"pk"}, &source{"idx"}, &source{"target"}
 	h := LinkHop[int, *source]{
@@ -31,9 +31,10 @@ func TestMapHopConvertsTablesAndSourcesAndKeepsTheRest(t *testing.T) {
 		PKPrefix: true,
 		PKSource: pk,
 		Cols: []LinkCol[*source]{
-			{ColPos: 2, Key: catalog.Key{Kind: catalog.PrimaryKeyKind}, IsSolePK: true, Source: pk},
-			{ColPos: 3, Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: 4}, Nullable: true, Source: idx},
-			{ColPos: 4, IsTenantKey: true},
+			{ColPos: 2, Access: LinkColSolePK[*source]{Source: pk}},
+			{ColPos: 3, Nullable: true, Access: LinkColIndex[*source]{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: 4}, Source: idx}},
+			{ColPos: 4, Access: LinkColTenant[*source]{}},
+			{ColPos: 5, Access: LinkColPKPrefix[*source]{}},
 		},
 		TargetPKSource: target,
 		Nullable:       true,
@@ -59,12 +60,25 @@ func TestMapHopConvertsTablesAndSourcesAndKeepsTheRest(t *testing.T) {
 	}
 	for i, c := range got.Cols {
 		w := h.Cols[i]
-		if c.ColPos != w.ColPos || c.Key != w.Key || c.IsSolePK != w.IsSolePK || c.IsTenantKey != w.IsTenantKey || c.Nullable != w.Nullable {
+		if c.ColPos != w.ColPos || c.IsSolePK() != w.IsSolePK() || c.IsTenant() != w.IsTenant() || c.Nullable != w.Nullable {
 			t.Errorf("Cols[%d] = %+v, want %+v", i, c, w)
 		}
 	}
-	if named(got.Cols[0].Source) != "pk" || named(got.Cols[1].Source) != "idx" || got.Cols[2].Source != nil {
-		t.Errorf("the sources of Cols = %v, %v, %v, want pk, idx, and no read", got.Cols[0].Source, got.Cols[1].Source, got.Cols[2].Source)
+	s0, ok0 := got.Cols[0].ReadSource()
+	s1, ok1 := got.Cols[1].ReadSource()
+	_, ok2 := got.Cols[2].ReadSource()
+	_, ok3 := got.Cols[3].ReadSource()
+	if !ok0 || named(s0) != "pk" || !ok1 || named(s1) != "idx" || ok2 || ok3 {
+		t.Errorf("the sources of Cols = (%v, %t), (%v, %t), (_, %t), (_, %t), want (pk, true), (idx, true), (_, false), (_, false)", s0, ok0, s1, ok1, ok2, ok3)
+	}
+	gotKey := MatchLinkColSource(got.Cols[1].Access, LinkColSourceCases[catalog.ReadSource, catalog.Key]{
+		Tenant:   func(LinkColTenant[catalog.ReadSource]) catalog.Key { return catalog.Key{} },
+		PKPrefix: func(LinkColPKPrefix[catalog.ReadSource]) catalog.Key { return catalog.Key{} },
+		SolePK:   func(LinkColSolePK[catalog.ReadSource]) catalog.Key { return catalog.Key{} },
+		Index:    func(c LinkColIndex[catalog.ReadSource]) catalog.Key { return c.Key },
+	})
+	if gotKey != (catalog.Key{Kind: catalog.IndexKeyKind, ID: 4}) {
+		t.Errorf("Cols[1] index key = %+v, want IndexKeyKind 4", gotKey)
 	}
 }
 

@@ -1,7 +1,6 @@
 package exec
 
 import (
-	"fmt"
 	"hash/maphash"
 	"slices"
 
@@ -11,7 +10,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -126,19 +124,18 @@ func (r *run) ProbeSemi(s *bind.SemiJoin, key, row []types.Value, env *bind.Env)
 // semiDriver is the access.SemiJoinDriver of the semi-join s of a scan,
 // whose leaf narrows the rows of the scan by the keys of its inner rows, or
 // is nil when the scan does not narrow by them. env is the Env of the level
-// of the scan, and left, acct, rowSource, and hasBM what evalBitmapExpr
-// takes for leaf. pulled is the leaf of Pullback, which the scan holds in
-// acct once, whichever count or read of the scan asks for it.
+// of the scan, and left, acct, and rowSource what evalBitmapExpr takes for
+// leaf. pulled is the leaf of Pullback, which the scan holds in acct once,
+// whichever count or read of the scan asks for it.
 type semiDriver struct {
 	r         *run
 	s         *bind.SemiJoin
 	env       *bind.Env
-	leaf      *plan.BitmapExpr
+	leaf      plan.BitmapPredicate
 	left      []types.Value
 	acct      func() *account.Statement
 	rowSource catalog.ReadSource
-	hasBM     bool
-	pulled    *access.BitmapExpr
+	pulled    access.BitmapPredicate
 }
 
 // PullUpTo counts the inner keys of the semi-join, up to limit + 1, in a
@@ -153,7 +150,7 @@ func (d *semiDriver) PullUpTo(limit uint64) (bool, error) {
 
 // Pullback makes the statement read the inner keys by Pull, which records
 // the read once, and returns the leaf of the scan for them.
-func (d *semiDriver) Pullback() (*access.BitmapExpr, error) {
+func (d *semiDriver) Pullback() (access.BitmapPredicate, error) {
 	st := d.r.semi(d.s)
 	if st.mode == bind.SemiUnchosen {
 		st.mode = bind.SemiPullback
@@ -164,7 +161,7 @@ func (d *semiDriver) Pullback() (*access.BitmapExpr, error) {
 	if d.leaf == nil || d.pulled != nil {
 		return d.pulled, nil
 	}
-	leaf, err := d.r.evalBitmapExpr(d.leaf, d.left, d.env, d.acct, d.rowSource, d.hasBM)
+	leaf, err := d.r.evalBitmapExpr(d.leaf, d.left, d.env, d.acct, d.rowSource)
 	d.pulled = leaf
 	return leaf, err
 }
@@ -297,27 +294,30 @@ func (r *run) choosePageRangeSemis(pp *plan.PagePlan, left []types.Value, env *b
 // bitmapCount counts the candidates of a scan in a bitmap plan with the
 // predicate where, through the transaction tx, whose reads record nothing,
 // in the account acct, as a semiCount does.
-type bitmapCount func(tx access.Reader, acct *account.Statement, where *access.BitmapExpr, limit uint64) (n uint64, exact bool, err error)
+type bitmapCount func(tx access.Reader, acct *account.Statement, where access.BitmapPredicate, limit uint64) (n uint64, exact bool, err error)
 
 // scanCount returns the bitmapCount of the scan scan of the access layer with
 // a predicate, which calls row for each row, and stops when row returns
 // false.
-func scanCount(scan func(tx access.Reader, acct *account.Statement, where *access.BitmapExpr, row func() bool) error) bitmapCount {
-	return func(tx access.Reader, acct *account.Statement, where *access.BitmapExpr, limit uint64) (uint64, bool, error) {
+func scanCount(scan func(tx access.Reader, acct *account.Statement, where access.BitmapPredicate, row func() bool) error) bitmapCount {
+	return func(tx access.Reader, acct *account.Statement, where access.BitmapPredicate, limit uint64) (uint64, bool, error) {
 		return rowCount(func(row func() bool) error { return scan(tx, acct, where, row) })(limit)
 	}
 }
 
 // chooseBitmapSemis makes the statement choose for each semi-join of the
-// scan s in a bitmap plan, when it has not chosen, and returns where, the
-// predicate of the scan for the access layer, as semiWhere does. count
-// counts the candidates of the scan with a predicate.
-func (r *run) chooseBitmapSemis(s *plan.Scan, where *access.BitmapExpr, env *bind.Env, count bitmapCount) (*access.BitmapExpr, error) {
+// scan s in a bitmap plan, when it has not chosen, and returns the predicate
+// of the scan for the access layer, as semiWhere does. count counts the
+// candidates of the scan with a predicate.
+func (r *run) chooseBitmapSemis(s *plan.Scan, local access.BitmapPredicate, semis []*semiDriver, env *bind.Env, count bitmapCount) (access.BitmapPredicate, error) {
+	if len(semis) == 0 {
+		return local, nil
+	}
 	if pending := r.pendingSemis(s); len(pending) > 0 {
 		err := r.chooseSemis(pending, env, func(limit uint64) (uint64, bool, error) {
 			scope := r.acct.Scope()
 			defer scope.Release()
-			w, err := r.semiWhere(where)
+			w, err := r.semiWhere(local, semis)
 			if err != nil {
 				return 0, false, err
 			}
@@ -327,35 +327,24 @@ func (r *run) chooseBitmapSemis(s *plan.Scan, where *access.BitmapExpr, env *bin
 			return nil, err
 		}
 	}
-	return r.semiWhere(where)
+	return r.semiWhere(local, semis)
 }
 
-// semiWhere returns the predicate where of a scan with each BitmapSemiJoin
-// of its top-level AND in the place of the way that the statement chose for
-// its semi-join: the leaf of its Pullback, or nothing for a Lazy-probe, or
-// for a Pullback without a leaf. It returns nil when nothing is left.
-func (r *run) semiWhere(where *access.BitmapExpr) (*access.BitmapExpr, error) {
-	if where == nil {
-		return nil, nil
+// semiWhere returns the AND of local and the leaf of each semi-join in semis
+// that the statement pulls back, or nil when nothing is left.
+func (r *run) semiWhere(local access.BitmapPredicate, semis []*semiDriver) (access.BitmapPredicate, error) {
+	if len(semis) == 0 {
+		return local, nil
 	}
-	conjuncts := []*access.BitmapExpr{where}
-	if where.Kind == scanplan.BitmapAnd {
-		conjuncts = where.Children
-	}
-	isSemi := func(e *access.BitmapExpr) bool { return e.Kind == scanplan.BitmapSemiJoin }
-	if !slices.ContainsFunc(conjuncts, isSemi) {
-		return where, nil
-	}
-	var out []*access.BitmapExpr
-	for _, ch := range conjuncts {
-		if !isSemi(ch) {
-			out = append(out, ch)
-			continue
+	var out []access.BitmapPredicate
+	if local != nil {
+		if and, ok := asAccessAnd(local); ok {
+			out = append(out, and.Children...)
+		} else {
+			out = append(out, local)
 		}
-		d, ok := ch.Semi.(*semiDriver)
-		if !ok {
-			return nil, fmt.Errorf("a BitmapSemiJoin of a scan has the driver %T", ch.Semi)
-		}
+	}
+	for _, d := range semis {
 		mode, err := r.SemiMode(d.s, d.env)
 		if err != nil {
 			return nil, err
@@ -377,7 +366,7 @@ func (r *run) semiWhere(where *access.BitmapExpr) (*access.BitmapExpr, error) {
 	case 1:
 		return out[0], nil
 	}
-	return &access.BitmapExpr{Kind: scanplan.BitmapAnd, Children: out}, nil
+	return access.AndPred{Children: out}, nil
 }
 
 // pullUpTo runs the Pull of s for env in a statement whose transaction
@@ -456,7 +445,7 @@ func (unrecordedTxn) RecordReadReverseBitmap(catalog.ReadSource, ids.ObjectID, i
 // bitmapPageCount returns the scan of chooseBitmapSemis for the scan s by
 // access.ScanBitmapPage with the options opts.
 func (r *run) bitmapPageCount(s *plan.Scan, opts access.BitmapPageOptions) bitmapCount {
-	return scanCount(func(tx access.Reader, acct *account.Statement, where *access.BitmapExpr, row func() bool) error {
+	return scanCount(func(tx access.Reader, acct *account.Statement, where access.BitmapPredicate, row func() bool) error {
 		o := opts
 		o.Where, o.ScanLimit, o.Want, o.Residual, o.Columns, o.Columnar = where, countScanLimit(o.ScanLimit), 0, false, []int{}, nil
 		_, err := access.ScanBitmapPage(tx, acct, r.table(s.Table.TableRef), o, func(access.Row, int) (access.PageAction, error) {
@@ -469,7 +458,7 @@ func (r *run) bitmapPageCount(s *plan.Scan, opts access.BitmapPageOptions) bitma
 // crossLinkPageCount returns the scan of chooseBitmapSemis for the scan s by
 // access.ScanCrossLinkPage with the options opts.
 func (r *run) crossLinkPageCount(s *plan.Scan, opts access.CrossLinkPageOptions) bitmapCount {
-	return scanCount(func(tx access.Reader, acct *account.Statement, where *access.BitmapExpr, row func() bool) error {
+	return scanCount(func(tx access.Reader, acct *account.Statement, where access.BitmapPredicate, row func() bool) error {
 		o := opts
 		o.Where, o.ScanLimit = where, countScanLimit(o.ScanLimit)
 		_, err := access.ScanCrossLinkPage(tx, acct, r.table(s.Table.TableRef), o, func(access.Row, types.Value, int) (access.PageAction, error) {
@@ -483,7 +472,7 @@ func (r *run) crossLinkPageCount(s *plan.Scan, opts access.CrossLinkPageOptions)
 // access.ScanPage of the range rng through the source src, with the
 // options opts.
 func (r *run) pageCount(s *plan.Scan, rng access.Range, src catalog.ReadSource, opts access.PageScanOptions) bitmapCount {
-	return scanCount(func(tx access.Reader, acct *account.Statement, where *access.BitmapExpr, row func() bool) error {
+	return scanCount(func(tx access.Reader, acct *account.Statement, where access.BitmapPredicate, row func() bool) error {
 		o := opts
 		o.Where, o.ScanLimit = where, countScanLimit(o.ScanLimit)
 		_, err := access.ScanPage(tx, acct, r.table(s.Table.TableRef), rng, src, o, func(access.Row, int) (access.PageAction, error) {

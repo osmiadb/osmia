@@ -18,7 +18,7 @@ import (
 // and its target_id is 2000 for the row 7 and id for the others. It also
 // returns the predicate grp = 1, the lazy link to a target of flag 1, and
 // the key of UNIQUE (u).
-func uniqueOrderTables(t *testing.T) (*bitmapMemTxn, Table, *BitmapExpr, []AdaptiveLinkPred, catalog.Key) {
+func uniqueOrderTables(t *testing.T) (*bitmapMemTxn, Table, BitmapPredicate, []AdaptiveLinkPred, catalog.Key) {
 	t.Helper()
 	i64 := types.Of(types.Int64)
 	targetsDef := catalog.NewTable(521)
@@ -76,14 +76,14 @@ func uniqueOrderTables(t *testing.T) (*bitmapMemTxn, Table, *BitmapExpr, []Adapt
 			t.Fatal(err)
 		}
 	}
-	where := &BitmapExpr{Kind: scanplan.BitmapEq, IndexID: uint32(grpIdx), Value: types.Int64Value(1)}
+	where := EqPred{IndexID: uint32(grpIdx), Value: types.Int64Value(1)}
 	lazy := []AdaptiveLinkPred{{Link: BitmapLinkExpr{
 		Hops: []scanplan.LinkHop[Table, catalog.ReadSource]{{
 			Origin: items,
 			Target: targets,
-			Cols:   []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 1, Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(tidIdx)}}},
+			Cols:   []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 1, Access: scanplan.LinkColIndex[catalog.ReadSource]{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(tidIdx)}}}},
 		}},
-		TargetExpr: &BitmapExpr{Kind: scanplan.BitmapEq, IndexID: uint32(flagIdx), Value: types.Int64Value(1)},
+		Target: BitmapTargetPred{Expr: EqPred{IndexID: uint32(flagIdx), Value: types.Int64Value(1)}},
 	}}}
 	return tx, items, where, lazy, catalog.Key{Kind: catalog.UniqueKeyKind, ID: uint32(uq)}
 }

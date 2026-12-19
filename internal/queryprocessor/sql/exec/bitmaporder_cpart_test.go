@@ -200,7 +200,7 @@ func runOrderedPage(t *testing.T, tbl *catalog.Table, kv *pageTestTxn, proj *acc
 	groups, batches := proj.RowGroups, proj.Batches
 	var out orderRun
 	if size == 0 {
-		res, err := Execute(tx, acct, planSQL(t, kv, sql, nil, false), nil, &pageTestLeader{}, nil)
+		res, err := Execute(tx, acct, planSQL(t, kv, sql, nil, false), nil, &pageTestLeader{}, new(LastInserts))
 		if err != nil {
 			t.Fatalf("%s: %v", sql, err)
 		}
@@ -384,7 +384,7 @@ func TestPagesReadAlikeWithOrWithoutTheFiles(t *testing.T) {
 			explain := func(proj *accesstest.Projection) string {
 				p, fp := compilePaginated(t, tbl, "EXPLAIN "+sql, nil)
 				tx := &colTestTxn{pageTestTxn: kv, proj: proj}
-				res, err := ExecutePage(tx, newMemAcct(t, nil), p, nil, &pageTestLeader{}, PageRequest{Size: size, Fingerprint: fp}, nil)
+				res, err := ExecutePage(tx, newMemAcct(t, nil), p, nil, &pageTestLeader{}, PageRequest{Size: size, Fingerprint: fp}, new(LastInserts))
 				if err != nil {
 					t.Fatalf("EXPLAIN %s: %v", sql, err)
 				}

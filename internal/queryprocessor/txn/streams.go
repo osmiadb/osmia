@@ -108,7 +108,7 @@ type eventTxBuffer struct {
 // eventOp is a sealed sum interface of uncommitted operations on Streams,
 // Queues, Schedules, Consumers, DLQs, and the outbox.
 type eventOp interface {
-	eventOp()
+	acceptEvent(v eventOpVisitor)
 }
 
 type opEmit struct {
@@ -180,16 +180,68 @@ type opSeek struct {
 	seek commitrequest.ConsumerSeek
 }
 
-func (*opEmit) eventOp()      {}
-func (*opEmitAsync) eventOp() {}
-func (opCancel) eventOp()     {}
-func (opSettle) eventOp()     {}
-func (opTruncate) eventOp()   {}
-func (opPurge) eventOp()      {}
-func (*opRedrive) eventOp()   {}
-func (*opDeleteDLQ) eventOp() {}
-func (*opInsertDLQ) eventOp() {}
-func (opSeek) eventOp()       {}
+// eventOpCases holds one handler for each eventOp variant.
+//
+//exhaustruct:enforce
+type eventOpCases[R any] struct {
+	emit      func(*opEmit) R
+	emitAsync func(*opEmitAsync) R
+	cancel    func(opCancel) R
+	settle    func(opSettle) R
+	truncate  func(opTruncate) R
+	purge     func(opPurge) R
+	redrive   func(*opRedrive) R
+	deleteDLQ func(*opDeleteDLQ) R
+	insertDLQ func(*opInsertDLQ) R
+	seek      func(opSeek) R
+}
+
+// matchEventOp runs the handler in c matching the concrete eventOp variant.
+func matchEventOp[R any](op eventOp, c eventOpCases[R]) R {
+	m := &eventOpMatcher[R]{cases: c}
+	op.acceptEvent(m)
+	return m.out
+}
+
+type eventOpVisitor interface {
+	emit(*opEmit)
+	emitAsync(*opEmitAsync)
+	cancel(opCancel)
+	settle(opSettle)
+	truncate(opTruncate)
+	purge(opPurge)
+	redrive(*opRedrive)
+	deleteDLQ(*opDeleteDLQ)
+	insertDLQ(*opInsertDLQ)
+	seek(opSeek)
+}
+
+type eventOpMatcher[R any] struct {
+	cases eventOpCases[R]
+	out   R
+}
+
+func (m *eventOpMatcher[R]) emit(op *opEmit)           { m.out = m.cases.emit(op) }
+func (m *eventOpMatcher[R]) emitAsync(op *opEmitAsync) { m.out = m.cases.emitAsync(op) }
+func (m *eventOpMatcher[R]) cancel(op opCancel)        { m.out = m.cases.cancel(op) }
+func (m *eventOpMatcher[R]) settle(op opSettle)        { m.out = m.cases.settle(op) }
+func (m *eventOpMatcher[R]) truncate(op opTruncate)    { m.out = m.cases.truncate(op) }
+func (m *eventOpMatcher[R]) purge(op opPurge)          { m.out = m.cases.purge(op) }
+func (m *eventOpMatcher[R]) redrive(op *opRedrive)     { m.out = m.cases.redrive(op) }
+func (m *eventOpMatcher[R]) deleteDLQ(op *opDeleteDLQ) { m.out = m.cases.deleteDLQ(op) }
+func (m *eventOpMatcher[R]) insertDLQ(op *opInsertDLQ) { m.out = m.cases.insertDLQ(op) }
+func (m *eventOpMatcher[R]) seek(op opSeek)            { m.out = m.cases.seek(op) }
+
+func (op *opEmit) acceptEvent(v eventOpVisitor)      { v.emit(op) }
+func (op *opEmitAsync) acceptEvent(v eventOpVisitor) { v.emitAsync(op) }
+func (op opCancel) acceptEvent(v eventOpVisitor)     { v.cancel(op) }
+func (op opSettle) acceptEvent(v eventOpVisitor)     { v.settle(op) }
+func (op opTruncate) acceptEvent(v eventOpVisitor)   { v.truncate(op) }
+func (op opPurge) acceptEvent(v eventOpVisitor)      { v.purge(op) }
+func (op *opRedrive) acceptEvent(v eventOpVisitor)   { v.redrive(op) }
+func (op *opDeleteDLQ) acceptEvent(v eventOpVisitor) { v.deleteDLQ(op) }
+func (op *opInsertDLQ) acceptEvent(v eventOpVisitor) { v.insertDLQ(op) }
+func (op opSeek) acceptEvent(v eventOpVisitor)       { v.seek(op) }
 
 // DrainOp is a read-only value projection of an uncommitted event operation
 // used to check whether a tenant is drained before PURGE TENANT.
@@ -343,49 +395,58 @@ func (t *Tx) UncommittedDrainOps() []DrainOp {
 	if len(t.events.ops) == 0 {
 		return nil
 	}
-	out := make([]DrainOp, len(t.events.ops))
-	for i, op := range t.events.ops {
-		switch op := op.(type) {
-		case opPurge:
-			out[i] = DrainPurge{Tenant: op.tenant, Force: op.force}
-		case opTruncate:
-			out[i] = DrainTruncate{Stream: op.stream, Tenant: op.tenant}
-		case *opEmitAsync:
-			out[i] = DrainEmitAsync{Src: op.src}
-		case *opEmit:
-			out[i] = DrainEmit{
+	cases := eventOpCases[DrainOp]{
+		emit: func(op *opEmit) DrainOp {
+			return DrainEmit{
 				Stream:         op.stream,
 				Tenant:         eventTenant(op.event.HasTenant, op.event.TenantTypeID, op.event.Tenant),
 				MayBeScheduled: t.mayBeScheduled(op.schedule),
 			}
-		case *opInsertDLQ:
-			e := op.insertDLQ.Event
-			out[i] = DrainInsertDLQ{
-				Stream:   op.stream,
-				Consumer: catalog.ObjectID(op.insertDLQ.Consumer),
-				Tenant:   eventTenant(e.HasTenant, e.TenantTypeID, e.Tenant),
-			}
-		case *opDeleteDLQ:
-			out[i] = DrainDeleteDLQ{
-				Consumer: catalog.ObjectID(op.deleteDLQ.Consumer),
-				Tenant:   op.deleteDLQ.Tenant,
-				Count:    uint64(len(op.deleteDLQ.Items)),
-			}
-		case *opRedrive:
-			out[i] = DrainRedrive{
+		},
+		emitAsync: func(op *opEmitAsync) DrainOp {
+			return DrainEmitAsync{Src: op.src}
+		},
+		cancel: func(op opCancel) DrainOp {
+			return DrainCancel{Stream: catalog.ObjectID(op.cancel.Stream), Tenant: op.cancel.Tenant}
+		},
+		settle: func(op opSettle) DrainOp {
+			return DrainSettle{Consumer: catalog.ObjectID(op.settle.Consumer), Tenant: op.settle.Tenant, Action: op.settle.Action}
+		},
+		truncate: func(op opTruncate) DrainOp {
+			return DrainTruncate{Stream: op.stream, Tenant: op.tenant}
+		},
+		purge: func(op opPurge) DrainOp {
+			return DrainPurge{Tenant: op.tenant, Force: op.force}
+		},
+		redrive: func(op *opRedrive) DrainOp {
+			return DrainRedrive{
 				Consumer: catalog.ObjectID(op.redrive.Consumer),
 				Tenant:   op.redrive.Tenant,
 				Count:    uint64(len(op.redrive.Items)),
 			}
-		case opCancel:
-			out[i] = DrainCancel{Stream: catalog.ObjectID(op.cancel.Stream), Tenant: op.cancel.Tenant}
-		case opSettle:
-			out[i] = DrainSettle{Consumer: catalog.ObjectID(op.settle.Consumer), Tenant: op.settle.Tenant, Action: op.settle.Action}
-		case opSeek:
-			out[i] = DrainSeek{Tenant: op.seek.Tenant}
-		default:
-			panic(fmt.Sprintf("txn: unknown event operation %T", op))
-		}
+		},
+		deleteDLQ: func(op *opDeleteDLQ) DrainOp {
+			return DrainDeleteDLQ{
+				Consumer: catalog.ObjectID(op.deleteDLQ.Consumer),
+				Tenant:   op.deleteDLQ.Tenant,
+				Count:    uint64(len(op.deleteDLQ.Items)),
+			}
+		},
+		insertDLQ: func(op *opInsertDLQ) DrainOp {
+			e := op.insertDLQ.Event
+			return DrainInsertDLQ{
+				Stream:   op.stream,
+				Consumer: catalog.ObjectID(op.insertDLQ.Consumer),
+				Tenant:   eventTenant(e.HasTenant, e.TenantTypeID, e.Tenant),
+			}
+		},
+		seek: func(op opSeek) DrainOp {
+			return DrainSeek{Tenant: op.seek.Tenant}
+		},
+	}
+	out := make([]DrainOp, len(t.events.ops))
+	for i, op := range t.events.ops {
+		out[i] = matchEventOp(op, cases)
 	}
 	return out
 }
@@ -775,60 +836,42 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader, version logentry.LSN, 
 	limits := map[catalog.ObjectID]eventDef{}
 	var all catalogObjects
 	listed := false
-	for _, op := range t.events.ops {
-		switch op := op.(type) {
-		case *opEmit:
+	cases := eventOpCases[error]{
+		emit: func(op *opEmit) error {
 			l, err := t.eventDefAt(op.stream, op.name, op.objectKind, &op.def, &op.event, limits, c, op.objectKind, b)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(op.stream), Name: op.name, Limits: l.limits, Event: op.event, Schedule: op.schedule, TickAtCommit: op.tickAtCommit})
-		case *opEmitAsync:
+			return nil
+		},
+		emitAsync: func(op *opEmitAsync) error {
 			if _, err := t.eventDefAt(op.stream, op.name, op.objectKind, &op.def, &op.event, limits, c, op.objectKind, b); err != nil {
-				return nil, err
+				return err
 			}
 			ops = append(ops, outboxEmit(op, version))
-		case opCancel:
+			return nil
+		},
+		cancel: func(op opCancel) error {
 			ops = append(ops, op.cancel)
-		case opSettle:
+			return nil
+		},
+		settle: func(op opSettle) error {
 			ops = append(ops, op.settle)
-		case *opRedrive:
-			if err := objectExists(c, catalog.ObjectID(op.redrive.Consumer), op.objectKind, op.name); err != nil {
-				return nil, err
-			}
-			ops = append(ops, op.redrive)
-		case *opDeleteDLQ:
-			if err := objectExists(c, catalog.ObjectID(op.deleteDLQ.Consumer), op.objectKind, op.name); err != nil {
-				return nil, err
-			}
-			ops = append(ops, op.deleteDLQ)
-		case *opInsertDLQ:
-			if err := objectExists(c, catalog.ObjectID(op.insertDLQ.Consumer), op.objectKind, op.name); err != nil {
-				return nil, err
-			}
-			eventsKind := catalog.KindStream
-			if op.objectKind == catalog.KindQueue {
-				eventsKind = catalog.KindQueue
-			}
-			if _, err := t.eventDefAt(op.stream, op.name, op.objectKind, &op.def, &op.insertDLQ.Event, limits, c, eventsKind, b); err != nil {
-				return nil, err
-			}
-			ops = append(ops, op.insertDLQ)
-		case opSeek:
-			if err := objectExists(c, catalog.ObjectID(op.seek.Consumer), catalog.KindConsumer, op.name); err != nil {
-				return nil, err
-			}
-			ops = append(ops, op.seek)
-		case opTruncate:
+			return nil
+		},
+		truncate: func(op opTruncate) error {
 			if err := objectExists(c, op.stream, op.objectKind, op.name); err != nil {
-				return nil, err
+				return err
 			}
 			ops = append(ops, commitrequest.StreamTruncate{Stream: op.stream, Tenant: KeyTenant(op.tenant)})
-		case opPurge:
+			return nil
+		},
+		purge: func(op opPurge) error {
 			if !listed {
 				var err error
 				if all, err = objects(view, c); err != nil {
-					return nil, err
+					return err
 				}
 				listed = true
 			}
@@ -838,8 +881,47 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader, version logentry.LSN, 
 			for _, ev := range all.tenantEvents(typeID) {
 				ops = append(ops, commitrequest.StreamPurgeTenant{Stream: ev, TenantTypeID: ids.TenantTypeID(typeID), Tenant: id})
 			}
-		default:
-			return nil, fmt.Errorf("build stream operations: unknown operation %T", op)
+			return nil
+		},
+		redrive: func(op *opRedrive) error {
+			if err := objectExists(c, catalog.ObjectID(op.redrive.Consumer), op.objectKind, op.name); err != nil {
+				return err
+			}
+			ops = append(ops, op.redrive)
+			return nil
+		},
+		deleteDLQ: func(op *opDeleteDLQ) error {
+			if err := objectExists(c, catalog.ObjectID(op.deleteDLQ.Consumer), op.objectKind, op.name); err != nil {
+				return err
+			}
+			ops = append(ops, op.deleteDLQ)
+			return nil
+		},
+		insertDLQ: func(op *opInsertDLQ) error {
+			if err := objectExists(c, catalog.ObjectID(op.insertDLQ.Consumer), op.objectKind, op.name); err != nil {
+				return err
+			}
+			eventsKind := catalog.KindStream
+			if op.objectKind == catalog.KindQueue {
+				eventsKind = catalog.KindQueue
+			}
+			if _, err := t.eventDefAt(op.stream, op.name, op.objectKind, &op.def, &op.insertDLQ.Event, limits, c, eventsKind, b); err != nil {
+				return err
+			}
+			ops = append(ops, op.insertDLQ)
+			return nil
+		},
+		seek: func(op opSeek) error {
+			if err := objectExists(c, catalog.ObjectID(op.seek.Consumer), catalog.KindConsumer, op.name); err != nil {
+				return err
+			}
+			ops = append(ops, op.seek)
+			return nil
+		},
+	}
+	for _, op := range t.events.ops {
+		if err := matchEventOp(op, cases); err != nil {
+			return nil, err
 		}
 	}
 	return ops, nil

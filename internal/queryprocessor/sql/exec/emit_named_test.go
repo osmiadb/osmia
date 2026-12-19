@@ -104,7 +104,7 @@ func TestANullNameIgnoresNoConflict(t *testing.T) {
 			{sql: "EMIT INTO ev (k) VALUES (1)" + after + " NAMED $p1 ON CONFLICT IGNORE", params: []types.Value{types.StringValue("")}, reason: reasons.InvalidValue},
 		} {
 			tx := &namedEmits{pageTestTxn: newPageTestTxn(newEventsCatalog(t, kind)), taken: map[string]bool{"taken": true}}
-			res, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx.pageTestTxn, c.sql, nil, false), bind.Values(c.params...), &pageTestLeader{}, nil)
+			res, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx.pageTestTxn, c.sql, nil, false), bind.Values(c.params...), &pageTestLeader{}, new(LastInserts))
 			what := fmt.Sprintf("%s: %s", kind, c.sql)
 			if c.reason != (reasons.Error{}) {
 				if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != c.reason {

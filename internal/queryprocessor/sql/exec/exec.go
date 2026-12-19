@@ -270,9 +270,6 @@ type insertedRow struct {
 // LastInserted then returns the row until another row is added to the table.
 // Record keeps values, so the caller does not change them.
 func (l *LastInserts) Record(def *catalog.Table, values []types.Value) {
-	if l == nil {
-		return
-	}
 	if l.rows == nil {
 		l.rows = map[catalog.ObjectID]insertedRow{}
 	}
@@ -282,9 +279,6 @@ func (l *LastInserts) Record(def *catalog.Table, values []types.Value) {
 // LastInserted returns the last row added to the table id, with the
 // definition of the table that the row has, and false when no row was added.
 func (l *LastInserts) LastInserted(id catalog.ObjectID) (*catalog.Table, []types.Value, bool) {
-	if l == nil {
-		return nil, nil, false
-	}
 	r, ok := l.rows[id]
 	return r.def, r.values, ok
 }
@@ -881,23 +875,15 @@ func columnIDs(def *catalog.ColumnSchema, pos []int) []catalog.ColumnID {
 	return ids
 }
 
-// insertsOrEmpty returns inserts as a non-nil bind.Inserts.
-func insertsOrEmpty(inserts *LastInserts) bind.Inserts {
-	if inserts == nil {
-		return queryOnly{}
-	}
-	return inserts
-}
-
 // Execute runs the plan p with the values params of its parameters in tx,
 // with the account acct of the statement, and returns its result. params
 // has a value of the kind that bind took for each parameter, lead gives the
 // UUIDs of the statement and the state of the server, and inserts holds the
-// session's last inserted row per table (or nil when unused). When Execute
-// fails, tx can hold a part of the writes of the statement, and the
-// transaction must not commit.
+// last inserted row per table of the session or batch attempt, and must not
+// be nil. When Execute fails, tx can hold a part of the writes of the
+// statement, and the transaction must not commit.
 func Execute(tx Txn, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader, inserts *LastInserts) (Result, error) {
-	r, env := newRun(tx, tx, insertsOrEmpty(inserts), acct, p, params, lead)
+	r, env := newRun(tx, tx, inserts, acct, p, params, lead)
 	w := &writeRun{run: r, tx: tx, inserts: inserts}
 	res, err := w.execute(p, env)
 	if cerr := r.closeCursors(); cerr != nil {

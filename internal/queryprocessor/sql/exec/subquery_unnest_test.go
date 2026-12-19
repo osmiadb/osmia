@@ -64,13 +64,13 @@ func TestMultiColumnScalarSubqueryExecAndLimits(t *testing.T) {
 	})
 
 	// 0 rows -> NULL.
-	res, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx, "SELECT (SELECT id, s FROM t WHERE id = 99) AS p", nil, false), nil, &pageTestLeader{}, nil)
+	res, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx, "SELECT (SELECT id, s FROM t WHERE id = 99) AS p", nil, false), nil, &pageTestLeader{}, new(LastInserts))
 	if err != nil || len(res.Rows) != 1 || !res.Rows[0][0].IsNull() {
 		t.Fatalf("0-row 2-col scalar subquery = (%v, %v), want [NULL]", res.Rows, err)
 	}
 
 	// 1 row -> Struct and field access.
-	res, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, "SELECT (SELECT id, s FROM t WHERE id = 1) AS p, (SELECT id, s FROM t WHERE id = 1).s AS s", nil, false), nil, &pageTestLeader{}, nil)
+	res, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, "SELECT (SELECT id, s FROM t WHERE id = 1) AS p, (SELECT id, s FROM t WHERE id = 1).s AS s", nil, false), nil, &pageTestLeader{}, new(LastInserts))
 	if err != nil || len(res.Rows) != 1 {
 		t.Fatalf("1-row 2-col scalar subquery = (%v, %v)", res.Rows, err)
 	}
@@ -80,7 +80,7 @@ func TestMultiColumnScalarSubqueryExecAndLimits(t *testing.T) {
 	}
 
 	// 2+ rows -> VALUE_OUT_OF_RANGE.
-	_, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, "SELECT (SELECT id, s FROM t) AS p", nil, false), nil, &pageTestLeader{}, nil)
+	_, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, "SELECT (SELECT id, s FROM t) AS p", nil, false), nil, &pageTestLeader{}, new(LastInserts))
 	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.ValueOutOfRange {
 		t.Errorf("2-row 2-col scalar subquery = %v, want VALUE_OUT_OF_RANGE", err)
 	}
@@ -110,13 +110,13 @@ func TestStandaloneUnnestExec(t *testing.T) {
 
 	// 1-col flat scalar array.
 	p1 := []types.Value{types.ArrayValue([]types.Value{types.Int64Value(3), types.Int64Value(1), types.Int64Value(2)})}
-	res, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx, "SELECT u.x FROM unnest($p1) AS u(x INT64) ORDER BY u.x", p1, false), bind.Values(p1...), &pageTestLeader{}, nil)
+	res, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx, "SELECT u.x FROM unnest($p1) AS u(x INT64) ORDER BY u.x", p1, false), bind.Values(p1...), &pageTestLeader{}, new(LastInserts))
 	if err != nil || len(res.Rows) != 3 || res.Rows[0][0].AsInt64() != 1 || res.Rows[2][0].AsInt64() != 3 {
 		t.Fatalf("1-col unnest = (%v, %v), want [1, 2, 3]", res.Rows, err)
 	}
 
 	// 1-col 1-field Struct array unpacks its single field.
-	res, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, "SELECT u.x FROM unnest(ARRAY[STRUCT(10 AS x), STRUCT(20 AS x)]) AS u(x) ORDER BY u.x DESC", nil, false), nil, &pageTestLeader{}, nil)
+	res, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, "SELECT u.x FROM unnest(ARRAY[STRUCT(10 AS x), STRUCT(20 AS x)]) AS u(x) ORDER BY u.x DESC", nil, false), nil, &pageTestLeader{}, new(LastInserts))
 	if err != nil || len(res.Rows) != 2 || res.Rows[0][0].AsInt64() != 20 || res.Rows[1][0].AsInt64() != 10 {
 		t.Fatalf("1-field struct unnest = (%v, %v), want [20, 10]", res.Rows, err)
 	}
@@ -128,7 +128,7 @@ func TestStandaloneUnnestExec(t *testing.T) {
 		types.StructValue([]types.Value{types.Int64Value(3), types.StringValue("c"), types.Int64Value(20)}),
 	})
 	p2 := []types.Value{structArr}
-	res, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, "SELECT u.id, u.s, u.n FROM unnest($p1) AS u(id INT64, s Nullable(STRING), n INT64) WHERE u.n >= 20 ORDER BY u.n DESC LIMIT 2", p2, false), bind.Values(p2...), &pageTestLeader{}, nil)
+	res, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, "SELECT u.id, u.s, u.n FROM unnest($p1) AS u(id INT64, s Nullable(STRING), n INT64) WHERE u.n >= 20 ORDER BY u.n DESC LIMIT 2", p2, false), bind.Values(p2...), &pageTestLeader{}, new(LastInserts))
 	if err != nil || len(res.Rows) != 2 {
 		t.Fatalf("3-col unnest ORDER BY LIMIT = (%v, %v), want 2 rows", res.Rows, err)
 	}
@@ -141,22 +141,22 @@ func TestStandaloneUnnestExec(t *testing.T) {
 
 	// Empty array produces 0 rows.
 	empty := []types.Value{types.ArrayValue(nil)}
-	res, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, "SELECT u.id, u.s FROM unnest($p1) AS u(id INT64, s Nullable(STRING))", empty, false), bind.Values(empty...), &pageTestLeader{}, nil)
+	res, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, "SELECT u.id, u.s FROM unnest($p1) AS u(id INT64, s Nullable(STRING))", empty, false), bind.Values(empty...), &pageTestLeader{}, new(LastInserts))
 	if err != nil || len(res.Rows) != 0 {
 		t.Fatalf("empty unnest = (%v, %v), want 0 rows", res.Rows, err)
 	}
 
 	// Batch INSERT ... SELECT ... FROM unnest(?) AS u(id, s, n) with omitted types (empty then non-empty).
 	const insertSQL = "INSERT INTO t (id, s, n) SELECT u.id, u.s, u.n FROM unnest($p1) AS u(id, s, n)"
-	res, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, insertSQL, empty, false), bind.Values(empty...), &pageTestLeader{}, nil)
+	res, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, insertSQL, empty, false), bind.Values(empty...), &pageTestLeader{}, new(LastInserts))
 	if err != nil || res.Count != 0 {
 		t.Fatalf("empty batch insert = (count=%d, err=%v), want 0", res.Count, err)
 	}
-	res, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, insertSQL, p2, false), bind.Values(p2...), &pageTestLeader{}, nil)
+	res, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, insertSQL, p2, false), bind.Values(p2...), &pageTestLeader{}, new(LastInserts))
 	if err != nil || res.Count != 3 {
 		t.Fatalf("non-empty batch insert = (count=%d, err=%v), want 3", res.Count, err)
 	}
-	res, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, "SELECT id, s, n FROM t ORDER BY id", nil, false), nil, &pageTestLeader{}, nil)
+	res, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, "SELECT id, s, n FROM t ORDER BY id", nil, false), nil, &pageTestLeader{}, new(LastInserts))
 	if err != nil || len(res.Rows) != 3 || res.Rows[1][0].AsInt64() != 2 || !res.Rows[1][1].IsNull() {
 		t.Fatalf("rows after unnest insert = (%v, %v)", res.Rows, err)
 	}
@@ -181,14 +181,14 @@ func TestNonNullShortCircuitExec(t *testing.T) {
 		{"SELECT CASE WHEN n IS NOT NULL THEN non_null(n) ELSE 0 END AS v FROM t ORDER BY id", 2},
 		{"SELECT COALESCE(CAST(1 AS Nullable(INT64)), non_null(n)) AS v FROM t ORDER BY id", 2},
 	} {
-		res, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx, c.sql, nil, false), nil, &pageTestLeader{}, nil)
+		res, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx, c.sql, nil, false), nil, &pageTestLeader{}, new(LastInserts))
 		if err != nil || len(res.Rows) != c.wantRows {
 			t.Errorf("%q = (rows=%d, err=%v), want %d rows", c.sql, len(res.Rows), err, c.wantRows)
 		}
 	}
 
 	// Evaluating non_null on a NULL row fails with NOT_NULL_VIOLATION and no table/column metadata.
-	_, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx, "SELECT non_null(n) AS v FROM t ORDER BY id", nil, false), nil, &pageTestLeader{}, nil)
+	_, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx, "SELECT non_null(n) AS v FROM t ORDER BY id", nil, false), nil, &pageTestLeader{}, new(LastInserts))
 	e, ok := errors.AsType[*dberr.Error](err)
 	if !ok || e.Reason() != reasons.NotNullViolation {
 		t.Fatalf("non_null on NULL row = %v, want NOT_NULL_VIOLATION", err)

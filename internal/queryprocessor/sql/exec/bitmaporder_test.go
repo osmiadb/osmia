@@ -306,7 +306,7 @@ func checkOrderedSQL(t *testing.T, tbl *catalog.Table, tx *pageTestTxn, sql stri
 		if limit > 0 {
 			q, want = fmt.Sprintf("%s LIMIT %d", sql, limit), all[:min(limit, len(all))]
 		}
-		res, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx, q, nil, false), nil, &pageTestLeader{}, nil)
+		res, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx, q, nil, false), nil, &pageTestLeader{}, new(LastInserts))
 		if err != nil {
 			t.Fatalf("%s: %v", q, err)
 		}

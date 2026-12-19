@@ -367,7 +367,7 @@ func TestAWriteOfRowsRequiresThatTheTableStillExists(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", sql, err)
 		}
-		if _, err := exec.Execute(tx, acct, p, nil, nil, nil); err != nil {
+		if _, err := exec.Execute(tx, acct, p, nil, nil, new(exec.LastInserts)); err != nil {
 			t.Fatalf("%s: %v", sql, err)
 		}
 	}

@@ -118,6 +118,24 @@ type streamTenant struct {
 	tenant keyspace.Tenant
 }
 
+// deadLetterOp is the subset of eventOp that takes events from a DLQ. Only
+// *opRedrive and *opDeleteDLQ implement it.
+type deadLetterOp interface {
+	eventOp
+	consumer() catalog.ObjectID
+	add(it commitrequest.DeadLetter)
+}
+
+func (op *opRedrive) consumer() catalog.ObjectID { return catalog.ObjectID(op.redrive.Consumer) }
+func (op *opRedrive) add(it commitrequest.DeadLetter) {
+	op.redrive.Items = append(op.redrive.Items, it)
+}
+
+func (op *opDeleteDLQ) consumer() catalog.ObjectID { return catalog.ObjectID(op.deleteDLQ.Consumer) }
+func (op *opDeleteDLQ) add(it commitrequest.DeadLetter) {
+	op.deleteDLQ.Items = append(op.deleteDLQ.Items, it)
+}
+
 // DeadLetterTake is one REDRIVE or one DELETE FROM dead_letters() of a
 // transaction: the events that it takes from the DLQ of one Consumer or one
 // Queue for the tenant of the transaction.
@@ -125,7 +143,7 @@ type DeadLetterTake struct {
 	t      *Tx
 	stream catalog.ObjectID
 	tenant keyspace.Tenant
-	op     eventOp
+	op     deadLetterOp
 	// at is the index of the operation among the operations of t on the
 	// Streams, or -1 before the statement took an event. base is what the
 	// operation writes once, and step what it writes for each event.
@@ -211,7 +229,7 @@ func (d *DeadLetterTake) Gone() bool {
 // Taken reports whether a statement of t took the event id of the DLQ
 // before.
 func (d *DeadLetterTake) Taken(id [16]byte) (bool, error) {
-	key, err := consumerkey.ConsumerDLQByIDKey(d.consumer(), d.tenant, id)
+	key, err := consumerkey.ConsumerDLQByIDKey(d.op.consumer(), d.tenant, id)
 	if err != nil {
 		return false, err
 	}
@@ -224,7 +242,7 @@ func (d *DeadLetterTake) Taken(id [16]byte) (bool, error) {
 // first event, and fails with TX_TOO_LARGE when the writes would grow over
 // their limit: d then takes nothing more.
 func (d *DeadLetterTake) Take(it commitrequest.DeadLetter) error {
-	key, err := consumerkey.ConsumerDLQByIDKey(d.consumer(), d.tenant, it.EventID)
+	key, err := consumerkey.ConsumerDLQByIDKey(d.op.consumer(), d.tenant, it.EventID)
 	if err != nil {
 		return err
 	}
@@ -240,29 +258,12 @@ func (d *DeadLetterTake) Take(it commitrequest.DeadLetter) error {
 		d.at = len(d.t.events.ops)
 		d.t.events.ops = append(d.t.events.ops, d.op)
 	}
-	switch op := d.t.events.ops[d.at].(type) {
-	case *opRedrive:
-		op.redrive.Items = append(op.redrive.Items, it)
-	case *opDeleteDLQ:
-		op.deleteDLQ.Items = append(op.deleteDLQ.Items, it)
-	}
+	d.op.add(it)
 	if d.t.events.dlq.events == nil {
 		d.t.events.dlq.events = map[string]struct{}{}
 	}
 	d.t.events.dlq.events[string(key)] = struct{}{}
 	return nil
-}
-
-// consumer returns the Consumer or the Queue whose DLQ d takes from.
-func (d *DeadLetterTake) consumer() catalog.ObjectID {
-	switch op := d.op.(type) {
-	case *opRedrive:
-		return catalog.ObjectID(op.redrive.Consumer)
-	case *opDeleteDLQ:
-		return catalog.ObjectID(op.deleteDLQ.Consumer)
-	default:
-		panic("txn: DeadLetterTake holds neither a redrive nor a DLQ delete")
-	}
 }
 
 // Seek moves at the commit of t the Consumer of s, whose name with its

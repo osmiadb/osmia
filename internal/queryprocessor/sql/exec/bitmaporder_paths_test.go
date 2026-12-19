@@ -207,7 +207,7 @@ func runPath(t *testing.T, kv *pageTestTxn, proj *accesstest.Projection, sql str
 	)
 	if req.Size == 0 {
 		var res Result
-		res, err = Execute(tx, acct, planSQL(t, kv, sql, nil, false), params, &pageTestLeader{}, nil)
+		res, err = Execute(tx, acct, planSQL(t, kv, sql, nil, false), params, &pageTestLeader{}, new(LastInserts))
 		out.rows = idList(res.Rows)
 	} else {
 		p, fp := compilePaginatedIn(t, kv.cat, sql)
@@ -399,7 +399,7 @@ func explainPath(t *testing.T, tbl *catalog.Table, kv *pageTestTxn, proj *access
 	if params == nil {
 		params = bind.Values()
 	}
-	res, err := ExecutePage(tx, newMemAcct(t, nil), p, params, &pageTestLeader{}, PageRequest{Size: 7, Fingerprint: fp}, nil)
+	res, err := ExecutePage(tx, newMemAcct(t, nil), p, params, &pageTestLeader{}, PageRequest{Size: 7, Fingerprint: fp}, new(LastInserts))
 	if err != nil {
 		t.Fatalf("EXPLAIN %s: %v", sql, err)
 	}

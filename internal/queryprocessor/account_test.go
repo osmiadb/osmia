@@ -65,7 +65,7 @@ func TestTheAccountOfAStatementCountsTheRowsThatItHolds(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", c.sql, err)
 		}
-		if _, err := exec.Execute(tx, st, p, nil, nil, nil); err != nil {
+		if _, err := exec.Execute(tx, st, p, nil, nil, new(exec.LastInserts)); err != nil {
 			t.Fatalf("%s: %v", c.sql, err)
 		}
 		if st.Memory() != c.want {

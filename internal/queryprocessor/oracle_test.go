@@ -903,7 +903,7 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 			if err != nil {
 				t.Fatalf("prepare %q: %v", sql, err)
 			}
-			if _, err := exec.Execute(tx, acct, pl, nil, p.lead, nil); err != nil {
+			if _, err := exec.Execute(tx, acct, pl, nil, p.lead, new(exec.LastInserts)); err != nil {
 				t.Fatalf("execute %q: %v", sql, err)
 			}
 			if acct.ActiveScopes() != 0 {

@@ -717,7 +717,8 @@ func complete(out []exec.Result, f commitrequest.Finalized, fit func([]exec.Resu
 // deferred is nil when the commit completes the result. Otherwise the
 // result goes to the client without the values that the commit gives the
 // events of an EMIT, and a RETURNING that reads them fails with deferred.
-// readOnly is true for a read-only transaction.
+// readOnly is true for a read-only transaction. inserts holds the last
+// inserted row per table and must not be nil.
 func execute(tx *txn.Tx, plans *planCache, i int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error, reuse *reusedPlan, inserts *exec.LastInserts) (exec.Result, error) {
 	if tx.Unfenced() {
 		//msgcheck:allow the name of the kind is a constant of the list of the statements, such as INSERT

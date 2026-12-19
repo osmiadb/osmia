@@ -84,7 +84,9 @@ type Leader interface {
 // outbox events and run DROP OUTBOX.
 type Shard interface {
 	ID() ids.ShardID
-	Leader() (Leader, bool)
+	// Leading returns the Leader of the term that the node leads on the shard,
+	// or a *dberr.Error with reason LEADER_UNAVAILABLE when the node does not
+	// lead it.
 	Leading() (Leader, error)
 	WaitApplied(ctx context.Context) error
 	View() (KVView, error)
@@ -917,9 +919,12 @@ func (e *Engine) nextTry(s *sender) time.Time {
 // the shard.
 func (e *Engine) deliverOn(ctx context.Context, s *sender) (done bool, err error) {
 	sh := s.shard
-	leader, ok := sh.Leader()
-	if !ok {
-		return true, nil
+	leader, err := sh.Leading()
+	if err != nil {
+		if de, ok := errors.AsType[*dberr.Error](err); ok && de.Reason() == reasons.LeaderUnavailable {
+			return true, nil
+		}
+		return false, err
 	}
 	if err := sh.WaitApplied(ctx); err != nil {
 		return false, err
@@ -1422,9 +1427,12 @@ func (e *Engine) upkeepStep(ctx context.Context) (background.Next, error) {
 // for the pass, or the node does not lead s.
 func (e *Engine) upkeepOn(ctx context.Context, s *sender) (done bool, err error) {
 	sh := s.shard
-	leader, ok := sh.Leader()
-	if !ok {
-		return true, nil
+	leader, err := sh.Leading()
+	if err != nil {
+		if de, ok := errors.AsType[*dberr.Error](err); ok && de.Reason() == reasons.LeaderUnavailable {
+			return true, nil
+		}
+		return false, err
 	}
 	if err := sh.WaitApplied(ctx); err != nil {
 		return false, err

@@ -119,21 +119,13 @@ type fakeShard struct {
 
 func (s *fakeShard) ID() ids.ShardID { return s.id }
 
-func (s *fakeShard) Leader() (Leader, bool) {
+func (s *fakeShard) Leading() (Leader, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.leader == nil {
-		return nil, false
-	}
-	return s.leader, true
-}
-
-func (s *fakeShard) Leading() (Leader, error) {
-	l, ok := s.Leader()
-	if !ok {
 		return nil, dberr.New(reasons.LeaderUnavailable, "the fake shard is not leading")
 	}
-	return l, nil
+	return s.leader, nil
 }
 
 func (s *fakeShard) WaitApplied(context.Context) error { return nil }
@@ -605,6 +597,50 @@ func TestResetClearsSharedStateOnly(t *testing.T) {
 		defer s.mu.Unlock()
 		if len(s.shared.logged) != 0 || s.shared.retireCursor != nil || s.shared.swept || s.shared.sweptHour != 0 {
 			t.Fatalf("after Reset, residual shared state: logged=%v retireCursor=%v swept=%t sweptHour=%d", s.shared.logged, s.shared.retireCursor, s.shared.swept, s.shared.sweptHour)
+		}
+	})
+}
+
+type failingLeadingShard struct {
+	fakeShard
+	err error
+}
+
+func (s *failingLeadingShard) Leading() (Leader, error) {
+	return nil, s.err
+}
+
+// Non-leading shards finish delivery and upkeep passes cleanly without retry,
+// while unexpected errors from Leading are returned instead of treated as
+// non-leading.
+func TestLeadingErrorsOnDeliveryAndUpkeep(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		sh := &fakeShard{id: "shard_1", kv: newFakeKV()}
+		e := newUnregisteredFakeEngine(v, sh)
+		s := e.senders[sh.id]
+
+		done, err := e.deliverOn(t.Context(), s)
+		if !done || err != nil {
+			t.Fatalf("deliverOn(not leading) = (%t, %v), want (true, nil)", done, err)
+		}
+		done, err = e.upkeepOn(t.Context(), s)
+		if !done || err != nil {
+			t.Fatalf("upkeepOn(not leading) = (%t, %v), want (true, nil)", done, err)
+		}
+
+		boom := errors.New("unexpected leading failure")
+		fsh := &failingLeadingShard{fakeShard: fakeShard{id: "shard_1", kv: newFakeKV()}, err: boom}
+		fe := New(Config{Shards: []Shard{fsh}, Clock: v})
+		fs := fe.senders[fsh.id]
+
+		done, err = fe.deliverOn(t.Context(), fs)
+		if done || !errors.Is(err, boom) {
+			t.Fatalf("deliverOn(unexpected error) = (%t, %v), want (false, %v)", done, err, boom)
+		}
+		done, err = fe.upkeepOn(t.Context(), fs)
+		if done || !errors.Is(err, boom) {
+			t.Fatalf("upkeepOn(unexpected error) = (%t, %v), want (false, %v)", done, err, boom)
 		}
 	})
 }

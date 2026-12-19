@@ -35,14 +35,6 @@ type outboxShard struct {
 
 func (s outboxShard) ID() ids.ShardID { return s.sh.id }
 
-func (s outboxShard) Leader() (outbox.Leader, bool) {
-	adj := s.sh.adj.Load()
-	if adj == nil {
-		return nil, false
-	}
-	return outboxLeader{adj: adj}, true
-}
-
 func (s outboxShard) Leading() (outbox.Leader, error) {
 	adj, err := s.sh.leading()
 	if err != nil {

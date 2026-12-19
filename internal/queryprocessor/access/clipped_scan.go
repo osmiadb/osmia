@@ -47,18 +47,25 @@ func (c *ClippedScan) Touch(key []byte) {
 }
 
 // Widen extends the clipped bound to cover groupSpan in the scan direction.
+// In forward scans, a nil groupSpan.End widens to span.End (remaining
+// unbounded when span.End is nil).
 func (c *ClippedScan) Widen(groupSpan keyspace.Span) {
 	if !c.reverse {
-		if groupSpan.End == nil {
+		end := groupSpan.End
+		if end == nil {
+			end = c.span.End
+		}
+		if end == nil {
+			c.widen = opt.Some[[]byte](nil)
 			return
 		}
-		if cur, ok := c.widen.Get(); !ok || bytes.Compare(groupSpan.End, cur) > 0 {
-			c.widen = opt.Some(groupSpan.End)
+		if cur, ok := c.widen.Get(); !ok || (cur != nil && bytes.Compare(end, cur) > 0) {
+			c.widen = opt.Some(bytes.Clone(end))
 		}
 		return
 	}
 	if cur, ok := c.widen.Get(); !ok || bytes.Compare(groupSpan.Start, cur) < 0 {
-		c.widen = opt.Some(groupSpan.Start)
+		c.widen = opt.Some(bytes.Clone(groupSpan.Start))
 	}
 }
 
@@ -104,11 +111,6 @@ func (c *ClippedScan) Run(visit func(key, value []byte) error) (stopped bool, er
 	return stopped, c.Record(stopped)
 }
 
-// HasTouched reports whether Touch was called at least once.
-func (c *ClippedScan) HasTouched() bool {
-	return c.touched.IsSome()
-}
-
 // StoppedBounds returns the clipped half-open range that Record(true) would
 // record, or ok=false when neither Touch nor Widen produced a non-empty bound.
 func (c *ClippedScan) StoppedBounds() (lower, upper []byte, ok bool) {
@@ -116,17 +118,17 @@ func (c *ClippedScan) StoppedBounds() (lower, upper []byte, ok bool) {
 		end, hasEnd := c.widen.Get()
 		if touched, has := c.touched.Get(); has {
 			after := keyAfter(touched)
-			if !hasEnd || bytes.Compare(after, end) > 0 {
+			if !hasEnd || (end != nil && bytes.Compare(after, end) > 0) {
 				end, hasEnd = after, true
 			}
 		}
 		if !hasEnd {
 			return nil, nil, false
 		}
-		if c.span.End != nil && bytes.Compare(end, c.span.End) > 0 {
+		if end == nil || (c.span.End != nil && bytes.Compare(end, c.span.End) > 0) {
 			end = c.span.End
 		}
-		if bytes.Compare(c.span.Start, end) < 0 {
+		if end == nil || bytes.Compare(c.span.Start, end) < 0 {
 			return c.span.Start, end, true
 		}
 		return nil, nil, false

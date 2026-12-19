@@ -267,7 +267,7 @@ func (s *orderScan) walkPhase(phase bitmapPagePhase) (stopped bool, err error) {
 		return false, err
 	}
 	if s.rest != nil {
-		return true, s.recordPhase(w, true)
+		return true, w.cs.Record(true)
 	}
 	if !stopped && phase.isNull && cur == nil && s.extraNullBM != nil {
 		if s.mode == PageLookahead {
@@ -290,14 +290,7 @@ func (s *orderScan) walkPhase(phase bitmapPagePhase) (stopped bool, err error) {
 			stopped = true
 		}
 	}
-	return stopped, s.recordPhase(w, stopped)
-}
-
-// recordPhase records the span of the phase of w that the walk read: the
-// whole span, or, when the walk stopped, the part of it up to the last value
-// that the walk used.
-func (s *orderScan) recordPhase(w *phaseWalk, stopped bool) error {
-	return w.cs.Record(stopped)
+	return stopped, w.cs.Record(stopped)
 }
 
 // mark extends the span of the phase of w that the walk records to the value

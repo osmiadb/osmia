@@ -68,6 +68,22 @@
 //
 // A read of every tenant of a CROSS TENANT query leaves out the fenced
 // tenants that the reader gives it (fences.go).
+//
+// ClippedScan runs one LookupRange or LookupRangeReverse over a half-open span
+// and records its OCC read range under the caller's ReadSource: the full span
+// when the walk completes, or the prefix (forward) or suffix (reverse) bounded
+// by Touch and Widen clamped to the span when stopped early.
+// WalkComplementarySpans visits the uncovered sub-spans of a bounded span in
+// key order (clipped_scan.go).
+//
+// TenantEnumerator enumerates the tenants of a tenanted table that may hold
+// rows in TableRow key-prefix order by merging row_id_counter batches (cloning
+// batch boundary keys before cursor buffers are reused) with uncommitted
+// table_row puts from Written, falling back to seeking tenant prefixes in
+// TableRowSpan when an overlapping DeleteRange is pending. Each records OCC
+// read ranges on the TableRowSpan gaps around enumerated tenants rather than
+// on row_id_counter keys, leaving rejected tenants and gaps past an early stop
+// unrecorded (tenant_enum.go).
 package access
 
 import (

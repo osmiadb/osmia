@@ -403,6 +403,11 @@ func (lookupCountTxn) Written([]byte, opt.Val[[]byte], func([]byte, bool) error)
 	return false, nil
 }
 
+func (m lookupCountTxn) Lookup(key []byte) ([]byte, bool, error) {
+	*m.lookups++
+	return m.noReadTxn.Lookup(key)
+}
+
 func (m lookupCountTxn) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
 	*m.lookups++
 	return m.noReadTxn.LookupRange(lower, upper, fn)

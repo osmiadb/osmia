@@ -92,14 +92,14 @@ func (mv *MultiView) scanSingleReverseWith(sn *shardSnap, lower, upper []byte, f
 		if err != nil {
 			return err
 		}
-		lastKey, err := chunk.emit(fn)
-		if err != nil {
+		if err := chunk.emit(fn); err != nil {
 			return err
 		}
-		if !chunk.more {
+		next, ok := chunk.next.Get()
+		if !ok {
 			return nil
 		}
-		upper = lastKey
+		upper = next
 	}
 }
 
@@ -113,8 +113,8 @@ func scanReverseChunkFromSnap(ctx context.Context, sn *shardSnap, lower, upper [
 		if err != nil {
 			return err
 		}
-		cs := chunkedScanner{ctx: ctx, reverse: true}
-		chunk, err = cs.finish(sc.ScanReverse(lower, upper, cs.visit))
+		cs := chunkedScanner{mode: scanReverse}
+		chunk, err = cs.finish(sc.ScanReverse(lower, upper, cs.visitor(ctx)))
 		return err
 	})
 	return chunk, err
@@ -135,7 +135,7 @@ func emitChunks(ctx context.Context, check func() error, sn *shardSnap, lower, u
 		if err != nil {
 			return err
 		}
-		if _, err := chunk.emit(fn); err != nil {
+		if err := chunk.emit(fn); err != nil {
 			return err
 		}
 		next, ok := chunk.next.Get()
@@ -153,6 +153,10 @@ func emitChunks(ctx context.Context, check func() error, sn *shardSnap, lower, u
 // the value is loaded on demand when that key reaches the head of the merge.
 func scanChunkFromSnap(ctx context.Context, sn *shardSnap, lower, upper []byte, deferLarge bool, getScanner func(*shardSnap) (scanner, error)) (scanChunk, error) {
 	var chunk scanChunk
+	mode := scanForward
+	if deferLarge {
+		mode = scanForwardDeferLarge
+	}
 	err := sn.read(func(View) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -161,8 +165,8 @@ func scanChunkFromSnap(ctx context.Context, sn *shardSnap, lower, upper []byte, 
 		if err != nil {
 			return err
 		}
-		cs := chunkedScanner{ctx: ctx, deferLarge: deferLarge}
-		chunk, err = cs.finish(sc.Scan(lower, upper, cs.visit))
+		cs := chunkedScanner{mode: mode}
+		chunk, err = cs.finish(sc.Scan(lower, upper, cs.visitor(ctx)))
 		return err
 	})
 	return chunk, err

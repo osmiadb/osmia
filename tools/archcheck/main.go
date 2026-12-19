@@ -302,6 +302,7 @@ var defaultRules = Rules{
 				"queryprocessor/sql/sysview",
 				"queryprocessor/ddl",
 				"queryprocessor/access",
+				"queryprocessor/access/drain",
 				"queryprocessor/scanplan",
 				"queryprocessor/txn",
 				"queryprocessor/catalog",
@@ -378,6 +379,19 @@ var defaultRules = Rules{
 				"queryprocessor/types/timeval",
 			},
 		},
+		"queryprocessor/access/drain": {
+			MayUse: []string{
+				"queryprocessor/txn",
+				"queryprocessor/catalog",
+				"queryprocessor/types/tenant",
+				"commitrequest",
+				"format/ids",
+				"format/keyspace",
+				"format/keyspace/streamkey",
+				"format/keyspace/consumerkey",
+				"format/keyspace/outboxkey",
+			},
+		},
 		"queryprocessor/internal/keyroute": {
 			MayUse:     []string{"format/ids", "format/keyspace"},
 			MayTestUse: []string{"format/keyspace/streamkey", "format/keyspace/tablekey"},
@@ -387,7 +401,6 @@ var defaultRules = Rules{
 				"queryprocessor/internal/keyroute",
 				"queryprocessor/catalog",
 				"queryprocessor/account",
-				"queryprocessor/types",
 				"commitrequest",
 				"format/colpart",
 				"format/ids",
@@ -399,6 +412,9 @@ var defaultRules = Rules{
 				"format/keyspace/tablekey",
 				"format/logentry",
 				"queryprocessor/types/tenant",
+			},
+			MayTestUse: []string{
+				"queryprocessor/types",
 			},
 		},
 		"queryprocessor/ddl": {

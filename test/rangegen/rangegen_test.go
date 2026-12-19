@@ -339,8 +339,13 @@ func (e *testNodeEnv) runDirectTx(t *testing.T, ten, shardOf string, steps []ran
 	t.Helper()
 	tx := e.openDirectTx(t, ten, shardOf)
 	var lastRes exec.Result
+	var inserts exec.LastInserts
 	for i, st := range steps {
-		acct := tx.Statement(i)
+		acct, err := tx.BeginStatement(i)
+		if err != nil {
+			_ = tx.Close()
+			return nil, exec.Result{}, fmt.Errorf("direct begin statement %d: %w", i, err)
+		}
 		parsed, parseErr := syntax.ParseCanonical(st.Spec.SQL)
 		if parseErr != nil {
 			_ = tx.Close()
@@ -380,7 +385,7 @@ func (e *testNodeEnv) runDirectTx(t *testing.T, ten, shardOf string, steps []ran
 				pr.ScanLimit = 1
 			}
 		}
-		res, err := exec.ExecutePage(tx, acct, p, &bind.ParamValues{Values: values, Omitted: omitted}, directExecLeader{}, pr)
+		res, err := exec.ExecutePage(tx, acct, p, &bind.ParamValues{Values: values, Omitted: omitted}, directExecLeader{}, pr, &inserts)
 		if err != nil {
 			_ = tx.Close()
 			return nil, exec.Result{}, fmt.Errorf("direct exec %q: %w", st.Spec.SQL, err)
@@ -397,8 +402,12 @@ func (e *testNodeEnv) checkDirectConflict(t *testing.T, txA *txn.Tx, mut rangege
 	t.Helper()
 	txB := e.openDirectTx(t, mut.Tenant, mut.Tenant)
 	defer func() { _ = txB.Close() }()
+	var inserts exec.LastInserts
 	for i, sql := range mut.SQLs {
-		acct := txB.Statement(i)
+		acct, err := txB.BeginStatement(i)
+		if err != nil {
+			return false, -1, nil, fmt.Errorf("direct TxB begin statement %d: %w", i, err)
+		}
 		parsed, parseErr := syntax.ParseCanonical(sql)
 		if parseErr != nil {
 			return false, -1, nil, fmt.Errorf("direct TxB parse %q: %w", sql, parseErr)
@@ -409,7 +418,7 @@ func (e *testNodeEnv) checkDirectConflict(t *testing.T, txA *txn.Tx, mut rangege
 		if err != nil {
 			return false, -1, nil, fmt.Errorf("direct TxB bind %q: %w", sql, err)
 		}
-		if _, err := exec.Execute(txB, acct, plan.Build(bound.Statement), nil, directExecLeader{}); err != nil {
+		if _, err := exec.Execute(txB, acct, plan.Build(bound.Statement), nil, directExecLeader{}, &inserts); err != nil {
 			return false, -1, nil, fmt.Errorf("direct TxB exec %q: %w", sql, err)
 		}
 	}

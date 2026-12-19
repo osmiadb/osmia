@@ -26,7 +26,7 @@ import (
 // column of a unique constraint conflicts with no row: two NULL values are
 // different. The row that Conflict returns has no value to write. It passes
 // each key that it reads through acct.
-func Conflict(tx Txn, acct *account.Statement, t Table, k catalog.Key, row Row) (old Row, found bool, err error) {
+func Conflict(tx TableWriter, acct *account.Statement, t Table, k catalog.Key, row Row) (old Row, found bool, err error) {
 	key := row.key
 	if k.Kind != catalog.PrimaryKeyKind {
 		if key, err = uniqueRowKey(tx, acct, t, k, row); key == nil || err != nil {
@@ -50,7 +50,7 @@ func Conflict(tx Txn, acct *account.Statement, t Table, k catalog.Key, row Row) 
 // uniqueRowKey returns the key of the row of t whose entry of the unique
 // constraint k has the values of the row row, or nil when no row has them.
 // It reads the range of those entries in the tenant of row.
-func uniqueRowKey(tx Txn, acct *account.Statement, t Table, k catalog.Key, row Row) ([]byte, error) {
+func uniqueRowKey(tx TableWriter, acct *account.Statement, t Table, k catalog.Key, row Row) ([]byte, error) {
 	id, err := rowTenant(t.Def, t.Name, row.Values)
 	if err != nil {
 		return nil, err

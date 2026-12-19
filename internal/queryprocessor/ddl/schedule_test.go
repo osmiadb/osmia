@@ -151,7 +151,9 @@ func TestCreateScheduleChecksTheLimitsOfTheCatalog(t *testing.T) {
 		t.Errorf("the failed CREATE SCHEDULE left %d keys, want none", len(m.keys))
 	}
 
-	m.Put(catalog.DescriptorKey(99), paddedDescriptor(t, catalog.NewStream(99), catalog.MaxBytes))
+	if err := m.Put(catalog.DescriptorKey(99), paddedDescriptor(t, catalog.NewStream(99), catalog.MaxBytes)); err != nil {
+		t.Fatal(err)
+	}
 	err = CreateSchedule(m, catalog.PublicID, "s", "public.s", testSchedule(5))
 	wantReason(t, "CREATE SCHEDULE on a full catalog", err, reasons.SizeLimitExceeded)
 	if len(m.keys) != 1 {

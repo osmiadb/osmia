@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	internalv1 "github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -231,12 +232,14 @@ func (m *memTxn) scan(lower, upper []byte, fn func(key, value []byte) error) err
 	return nil
 }
 
-func (m *memTxn) Put(key, value []byte)                          { m.keys[string(key)] = value }
-func (m *memTxn) Delete(key []byte)                              { delete(m.keys, string(key)) }
-func (m *memTxn) PutRow(key, value []byte, _ txn.Rows)           { m.Put(key, value) }
-func (m *memTxn) DeleteRow(key []byte, _ txn.Rows)               { m.Delete(key) }
-func (m *memTxn) DeleteRange(_, _ []byte) error                  { return nil }
-func (m *memTxn) Wrote([]byte) bool                              { return false }
+func (m *memTxn) Put(key, value []byte) error                  { m.keys[string(key)] = value; return nil }
+func (m *memTxn) Delete(key []byte) error                      { delete(m.keys, string(key)); return nil }
+func (m *memTxn) PutRow(key, value []byte, _ txn.Rows) error   { return m.Put(key, value) }
+func (m *memTxn) DeleteRow(key []byte, _ txn.Rows) error       { return m.Delete(key) }
+func (m *memTxn) DeleteRange([]byte, opt.Val[[]byte]) error    { return nil }
+func (m *memTxn) SetBitmapBit([]byte, uint16) error            { return nil }
+func (m *memTxn) ClearBitmapBit([]byte, uint16) error          { return nil }
+func (m *memTxn) Wrote([]byte) bool                            { return false }
 func (m *memTxn) Lookup(key []byte) ([]byte, bool, error)        { return m.get(key) }
 func (m *memTxn) Require(_ txn.Precondition)                     {}
 func (m *memTxn) Truncated(*catalog.Table, tenant.Key)           {}
@@ -289,10 +292,14 @@ func (m *memTxn) put(t *testing.T, tbl Table, row []types.Value) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		m.Put(mapKey, pk)
-		value = prependRowID(value, rowID)
+	if err := m.Put(mapKey, pk); err != nil {
+		t.Fatal(err)
 	}
-	m.Put(key, value)
+	value = prependRowID(value, rowID)
+	}
+	if err := m.Put(key, value); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // A scan in a transaction with a tenant ID reads the rows of that tenant

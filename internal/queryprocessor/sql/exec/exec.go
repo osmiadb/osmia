@@ -84,134 +84,10 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-// Txn is the transaction in which a statement that writes runs. The
-// statement reads through its ReadContext, records its uses through its
-// Uses, and writes the keys of the tables through package access, and the
-// keys of the catalog through package ddl.
-type Txn interface {
-	ReadContext
-	Uses
-	access.Txn
-	ddl.Txn
-	// NewObjectID returns an object ID that the instance never gave, for a
-	// new object. It is not a read of the transaction, so transactions that
-	// create objects at the same time do not conflict on it. The commit of
-	// the transaction keeps the counter of the IDs above it.
-	NewObjectID() (catalog.ObjectID, error)
-	// TakeNumber returns the next number of the counter of an
-	// AUTO_INCREMENT column, whose mark is m, or 0 when the counter gave
-	// limit, its highest number. It is not a read of the transaction, so
-	// transactions that insert at the same time do not conflict on it. The
-	// commit of the transaction writes the counter with m.
-	TakeNumber(m commitrequest.Mark, limit uint64) (uint64, error)
-	// RaiseCounter raises the counter of the mark m to n, when the counter
-	// gave no number as high as n, as TakeNumber takes a number.
-	RaiseCounter(m commitrequest.Mark, limit, n uint64) error
-	// RaiseOnCommit raises the counter of the mark m to n at the commit of
-	// the transaction, when the counter gave no number as high as n. n is
-	// from 1 up to limit, the highest number of the counter. The numbers
-	// that the transaction takes from the counter after it are above n. A
-	// transaction that does not commit raises nothing.
-	RaiseOnCommit(m commitrequest.Mark, limit, n uint64) error
-	// Inserted records that a statement added the row values to the table
-	// def, for last_insert_value().
-	Inserted(def *catalog.Table, values []types.Value)
-	bind.Inserts
-	// Emit adds the event e to the Stream or the Queue id, of the kind
-	// kind, whose name with its namespace is name, at the commit, to become visible as sch says, and counts
-	// size in the writes of the transaction. It returns what it did with the
-	// event: the index of the event among the events of the transaction,
-	// and its receipt, or Ignored when the name of the event conflicts and
-	// sch ignores the conflict. Emits returns the number of the events of
-	// the transaction.
-	Emit(id catalog.ObjectID, kind catalog.ObjectKind, name string, e logentry.StreamEvent, sch commitrequest.Schedule, size int) (txn.Emitted, error)
-	// Trigger adds the tick e to the Schedule id, whose name with its
-	// namespace is name, at the commit, as Emit adds an event that becomes
-	// visible at the commit. atCommit says that the commit time is the
-	// scheduled time of the tick.
-	Trigger(id catalog.ObjectID, name string, e logentry.StreamEvent, atCommit bool, size int) (txn.Emitted, error)
-	// EmitAsync adds the event e of an EMIT ASYNC INTO to the outbox of the
-	// shard at the commit, for the receiver dst and the target Stream or
-	// Queue id, of the kind kind, whose namespace is schema, whose name
-	// in it is object, and whose name with its namespace is name. It returns
-	// the index of the event among the events of the transaction.
-	EmitAsync(id catalog.ObjectID, kind catalog.ObjectKind, name, schema, object string, dst keyspace.Tenant, e logentry.StreamEvent) (txn.Emitted, error)
-	Emits() int
-	// NameReceipt records that a statement names the receipt r: a CANCEL or
-	// a settlement names it before it reads what kind of receipt r is. It
-	// fails with INVALID_REQUEST when a statement named r before.
-	NameReceipt(r streamkey.Receipt) error
-	// Cancel deletes the scheduled event that the receipt r names at the
-	// commit. CancelNamed deletes the scheduled event of the tenant tn of
-	// the Stream id, whose name with its namespace is stream, with the name
-	// name at the commit, and reports whether there is such an event.
-	Cancel(r streamkey.Receipt) error
-	CancelNamed(id catalog.ObjectID, kind catalog.ObjectKind, stream string, tn keyspace.Tenant, name string) (bool, error)
-	// Settle settles the delivery that s names at the commit, where the
-	// Adjudicator checks that the delivery is still in progress.
-	Settle(s commitrequest.ConsumerSettle) error
-	// TakeDeadLetters starts a statement that takes events from the DLQ of
-	// the Consumer or the Queue o for the tenant of the transaction: a
-	// REDRIVE when redrive is true, and a DELETE FROM dead_letters()
-	// otherwise. The commit moves or deletes the events that it takes.
-	TakeDeadLetters(o txn.DeadLetterOwner, redrive bool) (*txn.DeadLetterTake, error)
-	// InsertDeadLetter puts the event of op in the DLQ of the Consumer or
-	// the Queue o at the commit, as one row of INSERT INTO dead_letters()
-	// does, and counts it in the writes of the transaction. It returns the
-	// index of the event among the events of the transaction, as Emit does.
-	InsertDeadLetter(o txn.DeadLetterOwner, op commitrequest.ConsumerInsertDLQ) (int, error)
-	// Seek moves the Consumer of s, whose name with its namespace is name,
-	// for the tenant of the transaction, as s says, at the commit.
-	Seek(s commitrequest.ConsumerSeek, name string) error
-	// TruncateStream deletes the events of the tenant tn of the Stream id
-	// at the commit, or its events with no tenant when tn is the zero Key,
-	// and TruncateQueue the events of the Queue id.
-	TruncateStream(id catalog.ObjectID, name string, tn tenant.Key)
-	TruncateQueue(id catalog.ObjectID, name string, tn tenant.Key)
-	// CheckDrained fails with TENANT_NOT_DRAINED when the tenant tn has
-	// events that are not finished, as the statement sees them.
-	CheckDrained(tn tenant.Key) error
-	// PurgeStreams deletes the events and the outbox of the tenant tn in
-	// each Stream and Queue of its tenant type in the catalog of the
-	// commit. Without force, the commit fails with TENANT_NOT_DRAINED when
-	// the tenant has events that are not finished.
-	PurgeStreams(tn tenant.Key, force bool)
-	// FenceTenant records that the statement is FENCE TENANT in the form
-	// step, with the fence ID replace of REPLACE, and UnfenceTenant that
-	// it is UNFENCE TENANT in the form step. The commit decides the fence
-	// of the tenant of the transaction with them.
-	FenceTenant(step commitrequest.FenceStep, replace [16]byte) error
-	UnfenceTenant(step commitrequest.UnfenceStep) error
-	// DeferDDLCheck registers fn to run at the end of a DDL transaction
-	// against the transaction's final catalog view before committing.
-	DeferDDLCheck(fn func(catalog.Reader) error)
-	// DeleteRanges removes the ranges that r builds in the catalog of the
-	// transaction. The commit builds them again in the catalog of the
-	// commit when the catalog changed after the snapshot.
-	DeleteRanges(r txn.Ranges) error
-}
-
-// ReadContext is the transaction in which a statement reads: the keys, the
-// events, and the catalog of its snapshot, its tenant, and its time. A query
-// runs in a ReadContext alone, so no function that runs a node of a query
-// can write.
-type ReadContext interface {
-	access.EventReader
-	// Tenant returns the tenant of the transaction, or the zero Key when it
-	// has none.
-	Tenant() tenant.Key
-	// Time returns the transaction time: the leader time at which the
-	// leader took the snapshot of the transaction.
-	Time() time.Time
-	// Catalog returns the catalog as the statements of the transaction
-	// read it. Its reads are not reads of the transaction.
-	Catalog() catalog.Reader
-}
-
-// Uses records the definitions that a statement used, which the commit of a
-// transaction that writes checks. A query does not commit, so it records
-// them in queryOnly, which keeps nothing.
-type Uses interface {
+// SchemaUseRecorder records the definitions, columns, types, and links that
+// a statement uses, which the commit of a transaction that writes checks. A
+// query does not commit, so it records them in queryOnly, which keeps nothing.
+type SchemaUseRecorder interface {
 	// UseTable records that a statement used the definition of the table
 	// id, which bind read from the catalog of the transaction, and whose
 	// namespace and name are schema and object. A transaction that wrote
@@ -243,6 +119,191 @@ type Uses interface {
 	UseStream(id catalog.ObjectID, schema, object string)
 	UseQueue(id catalog.ObjectID, schema, object string)
 	UseSchedule(id catalog.ObjectID, schema, object string)
+}
+
+// TableDMLContext is the write capability for table DML statements.
+type TableDMLContext interface {
+	access.TableWriter
+	// TakeNumber returns the next number of the counter of an
+	// AUTO_INCREMENT column, whose mark is m, or 0 when the counter gave
+	// limit, its highest number. It is not a read of the transaction, so
+	// transactions that insert at the same time do not conflict on it. The
+	// commit of the transaction writes the counter with m.
+	TakeNumber(m commitrequest.Mark, limit uint64) (uint64, error)
+	// RaiseCounter raises the counter of the mark m to n, when the counter
+	// gave no number as high as n, as TakeNumber takes a number.
+	RaiseCounter(m commitrequest.Mark, limit, n uint64) error
+	// RaiseOnCommit raises the counter of the mark m to n at the commit of
+	// the transaction, when the counter gave no number as high as n. n is
+	// from 1 up to limit, the highest number of the counter. The numbers
+	// that the transaction takes from the counter after it are above n. A
+	// transaction that does not commit raises nothing.
+	RaiseOnCommit(m commitrequest.Mark, limit, n uint64) error
+}
+
+// EventDMLContext is the write capability for Stream, Queue, and Schedule
+// event DML statements.
+type EventDMLContext interface {
+	// Emit adds the event e to the Stream or the Queue id, of the kind
+	// kind, whose name with its namespace is name, at the commit, to become
+	// visible as sch says, and counts size in the writes of the transaction.
+	// It returns what it did with the event: the index of the event among
+	// the events of the transaction, and its receipt, or Ignored when the
+	// name of the event conflicts and sch ignores the conflict. Emits
+	// returns the number of the events of the transaction.
+	Emit(id catalog.ObjectID, kind catalog.ObjectKind, name string, e logentry.StreamEvent, sch commitrequest.Schedule, size int) (txn.Emitted, error)
+	// Trigger adds the tick e to the Schedule id, whose name with its
+	// namespace is name, at the commit, as Emit adds an event that becomes
+	// visible at the commit. atCommit says that the commit time is the
+	// scheduled time of the tick.
+	Trigger(id catalog.ObjectID, name string, e logentry.StreamEvent, atCommit bool, size int) (txn.Emitted, error)
+	// EmitAsync adds the event e of an EMIT ASYNC INTO to the outbox of the
+	// shard at the commit, for the receiver dst and the target Stream or
+	// Queue id, of the kind kind, whose namespace is schema, whose name
+	// in it is object, and whose name with its namespace is name. It returns
+	// the index of the event among the events of the transaction.
+	EmitAsync(id catalog.ObjectID, kind catalog.ObjectKind, name, schema, object string, dst keyspace.Tenant, e logentry.StreamEvent) (txn.Emitted, error)
+	Emits() int
+	// NameReceipt records that a statement names the receipt r: a CANCEL or
+	// a settlement names it before it reads what kind of receipt r is. It
+	// fails with INVALID_REQUEST when a statement named r before.
+	NameReceipt(r streamkey.Receipt) error
+	// Cancel deletes the scheduled event that the receipt r names at the
+	// commit. CancelNamed deletes the scheduled event of the tenant tn of
+	// the Stream id, whose name with its namespace is stream, with the name
+	// name at the commit, and reports whether there is such an event.
+	Cancel(r streamkey.Receipt) error
+	CancelNamed(id catalog.ObjectID, kind catalog.ObjectKind, stream string, tn keyspace.Tenant, name string) (bool, error)
+	// TruncateStream deletes the events of the tenant tn of the Stream id
+	// at the commit, or its events with no tenant when tn is the zero Key,
+	// and TruncateQueue the events of the Queue id.
+	TruncateStream(id catalog.ObjectID, name string, tn tenant.Key)
+	TruncateQueue(id catalog.ObjectID, name string, tn tenant.Key)
+}
+
+// ConsumerDMLContext is the write capability for Consumer settlement, DLQ, and
+// seek statements.
+type ConsumerDMLContext interface {
+	// Settle settles the delivery that s names at the commit, where the
+	// Adjudicator checks that the delivery is still in progress.
+	Settle(s commitrequest.ConsumerSettle) error
+	// TakeDeadLetters starts a statement that takes events from the DLQ of
+	// the Consumer or the Queue o for the tenant of the transaction: a
+	// REDRIVE when redrive is true, and a DELETE FROM dead_letters()
+	// otherwise. The commit moves or deletes the events that it takes.
+	TakeDeadLetters(o txn.DeadLetterOwner, redrive bool) (*txn.DeadLetterTake, error)
+	// InsertDeadLetter puts the event of op in the DLQ of the Consumer or
+	// the Queue o at the commit, as one row of INSERT INTO dead_letters()
+	// does, and counts it in the writes of the transaction. It returns the
+	// index of the event among the events of the transaction, as Emit does.
+	InsertDeadLetter(o txn.DeadLetterOwner, op commitrequest.ConsumerInsertDLQ) (int, error)
+	// Seek moves the Consumer of s, whose name with its namespace is name,
+	// for the tenant of the transaction, as s says, at the commit.
+	Seek(s commitrequest.ConsumerSeek, name string) error
+}
+
+// CatalogDDLContext is the write capability for catalog DDL statements.
+type CatalogDDLContext interface {
+	ddl.Txn
+	// NewObjectID returns an object ID that the instance never gave, for a
+	// new object. It is not a read of the transaction, so transactions that
+	// create objects at the same time do not conflict on it. The commit of
+	// the transaction keeps the counter of the IDs above it.
+	NewObjectID() (catalog.ObjectID, error)
+	// DeferDDLCheck registers fn to run at the end of a DDL transaction
+	// against the transaction's final catalog view before committing.
+	DeferDDLCheck(fn func(catalog.Reader) error)
+}
+
+// TenantAdminContext is the write capability for tenant purge and fence
+// administration statements.
+type TenantAdminContext interface {
+	// CheckLive returns the first failure of the transaction, or checks that
+	// the request was not canceled and the snapshot has not expired.
+	CheckLive() error
+	// UncommittedDrainOps returns read-only projections of the uncommitted
+	// event operations of the transaction in statement order.
+	UncommittedDrainOps() []txn.DrainOp
+	// DeleteRanges removes the ranges that r builds in the catalog of the
+	// transaction. The commit builds them again in the catalog of the
+	// commit when the catalog changed after the snapshot.
+	DeleteRanges(r txn.Ranges) error
+	// PurgeStreams deletes the events and the outbox of the tenant tn in
+	// each Stream and Queue of its tenant type in the catalog of the
+	// commit. Without force, the commit fails with TENANT_NOT_DRAINED when
+	// the tenant has events that are not finished.
+	PurgeStreams(tn tenant.Key, force bool)
+	// FenceTenant records that the statement is FENCE TENANT in the form
+	// step, with the fence ID replace of REPLACE, and UnfenceTenant that
+	// it is UNFENCE TENANT in the form step. The commit decides the fence
+	// of the tenant of the transaction with them.
+	FenceTenant(step commitrequest.FenceStep, replace [16]byte) error
+	UnfenceTenant(step commitrequest.UnfenceStep) error
+}
+
+// Txn is the transaction in which a statement that writes runs.
+type Txn interface {
+	ReadContext
+	SchemaUseRecorder
+	TableDMLContext
+	EventDMLContext
+	ConsumerDMLContext
+	CatalogDDLContext
+	TenantAdminContext
+}
+
+var _ Txn = (*txn.Tx)(nil)
+
+// LastInserts holds the last row that the statements of a SQL session or
+// transaction attempt added to each table, for last_insert_value(). A zero
+// LastInserts holds no row.
+type LastInserts struct {
+	rows map[catalog.ObjectID]insertedRow
+}
+
+type insertedRow struct {
+	def    *catalog.Table
+	values []types.Value
+}
+
+// Record records that a statement added the row values to the table def.
+// LastInserted then returns the row until another row is added to the table.
+// Record keeps values, so the caller does not change them.
+func (l *LastInserts) Record(def *catalog.Table, values []types.Value) {
+	if l == nil {
+		return
+	}
+	if l.rows == nil {
+		l.rows = map[catalog.ObjectID]insertedRow{}
+	}
+	l.rows[def.ID] = insertedRow{def: def, values: values}
+}
+
+// LastInserted returns the last row added to the table id, with the
+// definition of the table that the row has, and false when no row was added.
+func (l *LastInserts) LastInserted(id catalog.ObjectID) (*catalog.Table, []types.Value, bool) {
+	if l == nil {
+		return nil, nil, false
+	}
+	r, ok := l.rows[id]
+	return r.def, r.values, ok
+}
+
+// ReadContext is the transaction in which a statement reads: the keys, the
+// events, and the catalog of its snapshot, its tenant, and its time. A query
+// runs in a ReadContext alone, so no function that runs a node of a query
+// can write.
+type ReadContext interface {
+	access.EventReader
+	// Tenant returns the tenant of the transaction, or the zero Key when it
+	// has none.
+	Tenant() tenant.Key
+	// Time returns the transaction time: the leader time at which the
+	// leader took the snapshot of the transaction.
+	Time() time.Time
+	// Catalog returns the catalog as the statements of the transaction
+	// read it. Its reads are not reads of the transaction.
+	Catalog() catalog.Reader
 }
 
 // Leader is what the leader gives the statements: the UUIDs of uuidv7()
@@ -479,7 +540,7 @@ type run struct {
 // that the transaction added from ins. The statement records in uses the
 // definition of each table that it scans, and of each table that a path
 // reads.
-func newRun(tx ReadContext, uses Uses, ins bind.Inserts, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader) (*run, *bind.Env) {
+func newRun(tx ReadContext, uses SchemaUseRecorder, ins bind.Inserts, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader) (*run, *bind.Env) {
 	useTables(uses, p)
 	r := &run{statement: newStatement(tx, acct, lead, plan.Subqueries(p)), acct: acct}
 	r.fences.setPlan(p, acct)
@@ -492,12 +553,13 @@ func newRun(tx ReadContext, uses Uses, ins bind.Inserts, acct *account.Statement
 }
 
 // writeRun is the run of a statement that can write: its run, which reads,
-// and the Txn through which it writes. Only Execute and ExecutePage make
-// one, so the functions that run the nodes of a query, which are methods of
-// run, cannot write.
+// the Txn through which it writes, and the LastInserts of its session or
+// batch attempt. Only Execute and ExecutePage make one, so the functions
+// that run the nodes of a query, which are methods of run, cannot write.
 type writeRun struct {
 	*run
-	tx Txn
+	tx      Txn
+	inserts *LastInserts
 }
 
 // queryOnly is the record of the uses and of the inserts of a query: a
@@ -538,7 +600,7 @@ func transactionTime(tx ReadContext) time.Time {
 // order of the commits. It also records the columns whose DEFAULT an INSERT
 // or an EMIT uses, the columns that it leaves out, and the generated
 // columns whose expressions an INSERT, an UPDATE, or an EMIT computes.
-func useTables(tx Uses, p plan.Plan) {
+func useTables(tx SchemaUseRecorder, p plan.Plan) {
 	for _, s := range plan.Scans(p) {
 		tx.UseTable(s.Table.Def.ID, s.Table.Schema, s.Table.Object)
 		read := readColumns(s.Table)
@@ -661,11 +723,11 @@ func useTables(tx Uses, p plan.Plan) {
 	}
 }
 
-func useTableNominalTypes(tx Uses, def *catalog.Table) {
+func useTableNominalTypes(tx SchemaUseRecorder, def *catalog.Table) {
 	useColumnsNominalTypes(tx, def.Columns)
 }
 
-func useColumnsNominalTypes(tx Uses, cols []catalog.Column) {
+func useColumnsNominalTypes(tx SchemaUseRecorder, cols []catalog.Column) {
 	for _, c := range cols {
 		useTypeNominal(tx, c.Type)
 	}
@@ -674,7 +736,7 @@ func useColumnsNominalTypes(tx Uses, cols []catalog.Column) {
 // useEventColumns records that the statement uses the columns of events,
 // the events of the Stream or the Queue id, as use says, with the nominal
 // types of those columns.
-func useEventColumns(tx Uses, id catalog.ObjectID, events *catalog.EventSchema, schema, object string, use txn.ColumnUse) {
+func useEventColumns(tx SchemaUseRecorder, id catalog.ObjectID, events *catalog.EventSchema, schema, object string, use txn.ColumnUse) {
 	tx.UseEventColumns(id, events, schema, object, use)
 	useColumnsUseNominalTypes(tx, events.Columns, use)
 }
@@ -684,7 +746,7 @@ func useEventColumns(tx Uses, id catalog.ObjectID, events *catalog.EventSchema, 
 // whose DLQ or unsettled events it reads or writes: the Stream of its
 // Consumer, or its Queue or Schedule, the columns of the events that it
 // reads, and the columns that use writes or computes.
-func useDeadLetterColumns(tx Uses, d *bind.EventOwner, use txn.ColumnUse) {
+func useDeadLetterColumns(tx SchemaUseRecorder, d *bind.EventOwner, use txn.ColumnUse) {
 	switch d.Kind {
 	case catalog.KindQueue:
 		tx.UseQueue(d.EventsObjectID, d.EventsSchema, d.EventsObject)
@@ -700,7 +762,7 @@ func useDeadLetterColumns(tx Uses, d *bind.EventOwner, use txn.ColumnUse) {
 // useColumnsUseNominalTypes records the nominal types of the columns of
 // cols that use reads, writes, or computes, and of the columns whose
 // DEFAULT it uses that have one.
-func useColumnsUseNominalTypes(tx Uses, cols []catalog.Column, use txn.ColumnUse) {
+func useColumnsUseNominalTypes(tx SchemaUseRecorder, cols []catalog.Column, use txn.ColumnUse) {
 	useColumnNominalTypes(tx, cols, use.Read)
 	useColumnNominalTypes(tx, cols, use.Written)
 	useColumnNominalTypes(tx, cols, use.Generated)
@@ -714,7 +776,7 @@ func useColumnsUseNominalTypes(tx Uses, cols []catalog.Column, use txn.ColumnUse
 // useTouchedLinks records each link of links that points to the table and
 // whose key a write of the columns at the positions written can take away
 // from a row: the statement checks the rows that point to it.
-func useTouchedLinks(tx Uses, links *catalog.Links, written []int) {
+func useTouchedLinks(tx SchemaUseRecorder, links *catalog.Links, written []int) {
 	for i := range links.TableIncoming {
 		if in := &links.TableIncoming[i]; in.Touches(written) {
 			tx.UseLink(in.Def.ID, in.Link.ID, in.Name, in.Link.Name)
@@ -722,7 +784,7 @@ func useTouchedLinks(tx Uses, links *catalog.Links, written []int) {
 	}
 }
 
-func useColumnNominalTypes(tx Uses, cols []catalog.Column, ids []catalog.ColumnID) {
+func useColumnNominalTypes(tx SchemaUseRecorder, cols []catalog.Column, ids []catalog.ColumnID) {
 	for _, id := range ids {
 		if pos := columnPos(cols, id); pos >= 0 {
 			useTypeNominal(tx, cols[pos].Type)
@@ -735,7 +797,7 @@ func columnPos(cols []catalog.Column, id catalog.ColumnID) int {
 	return slices.IndexFunc(cols, func(c catalog.Column) bool { return c.ID == id })
 }
 
-func useTypeNominal(tx Uses, t types.Type) {
+func useTypeNominal(tx SchemaUseRecorder, t types.Type) {
 	t = t.NonNull()
 	//exhaustive:ignore
 	switch t.Kind() {
@@ -819,15 +881,24 @@ func columnIDs(def *catalog.ColumnSchema, pos []int) []catalog.ColumnID {
 	return ids
 }
 
+// insertsOrEmpty returns inserts as a non-nil bind.Inserts.
+func insertsOrEmpty(inserts *LastInserts) bind.Inserts {
+	if inserts == nil {
+		return queryOnly{}
+	}
+	return inserts
+}
+
 // Execute runs the plan p with the values params of its parameters in tx,
 // with the account acct of the statement, and returns its result. params
-// has a value of the kind that bind took for each parameter, and lead gives
-// the UUIDs of the statement and the state of the server. When Execute
+// has a value of the kind that bind took for each parameter, lead gives the
+// UUIDs of the statement and the state of the server, and inserts holds the
+// session's last inserted row per table (or nil when unused). When Execute
 // fails, tx can hold a part of the writes of the statement, and the
 // transaction must not commit.
-func Execute(tx Txn, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader) (Result, error) {
-	r, env := newRun(tx, tx, tx, acct, p, params, lead)
-	w := &writeRun{run: r, tx: tx}
+func Execute(tx Txn, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader, inserts *LastInserts) (Result, error) {
+	r, env := newRun(tx, tx, insertsOrEmpty(inserts), acct, p, params, lead)
+	w := &writeRun{run: r, tx: tx, inserts: inserts}
 	res, err := w.execute(p, env)
 	if cerr := r.closeCursors(); cerr != nil {
 		return Result{}, errors.Join(err, cerr)

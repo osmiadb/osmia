@@ -189,7 +189,7 @@ func (p *Processor) commit(ctx context.Context, tx *txn.Tx, send send) error {
 }
 
 func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send) (ver logentry.LSN, committed bool, err error) {
-	if err := tx.Failed(); err != nil {
+	if err := tx.CheckLive(); err != nil {
 		return 0, false, abort(tx, err)
 	}
 	if tx.WroteNothing() {

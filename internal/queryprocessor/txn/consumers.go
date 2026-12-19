@@ -35,13 +35,13 @@ func (t *Tx) NameReceipt(r streamkey.Receipt) error {
 	if err != nil {
 		return err
 	}
-	if _, ok := t.receipts[key]; ok {
+	if _, ok := t.events.receipts[key]; ok {
 		return dberr.New(reasons.InvalidRequest, "the transaction settles or cancels the same receipt twice; a transaction names a receipt once")
 	}
-	if t.receipts == nil {
-		t.receipts = map[string]struct{}{}
+	if t.events.receipts == nil {
+		t.events.receipts = map[string]struct{}{}
 	}
-	t.receipts[key] = struct{}{}
+	t.events.receipts[key] = struct{}{}
 	return nil
 }
 
@@ -58,7 +58,7 @@ func (t *Tx) Settle(s commitrequest.ConsumerSettle) error {
 	if err := t.writeStreamOp(size); err != nil {
 		return err
 	}
-	t.streamOps = append(t.streamOps, streamOp{kind: opSettle, settle: s})
+	t.events.ops = append(t.events.ops, opSettle{settle: s})
 	return nil
 }
 
@@ -70,7 +70,7 @@ func (t *Tx) writeStreamOp(size int) error {
 	if err := t.acct.WriteOfSize(nil, size); err != nil {
 		return err
 	}
-	t.streamBytes += int64(size)
+	t.events.bytes += int64(size)
 	return nil
 }
 
@@ -125,7 +125,7 @@ type DeadLetterTake struct {
 	t      *Tx
 	stream catalog.ObjectID
 	tenant keyspace.Tenant
-	op     streamOp
+	op     eventOp
 	// at is the index of the operation among the operations of t on the
 	// Streams, or -1 before the statement took an event. base is what the
 	// operation writes once, and step what it writes for each event.
@@ -150,18 +150,18 @@ type DeadLetterOwner struct {
 // the Consumer or the Queue o: a REDRIVE when redrive is true, and a DELETE
 // FROM dead_letters() otherwise. It fails at once when t failed before.
 func (t *Tx) TakeDeadLetters(o DeadLetterOwner, redrive bool) (*DeadLetterTake, error) {
-	if err := t.Failed(); err != nil {
+	if err := t.CheckLive(); err != nil {
 		return nil, err
 	}
 	d := &DeadLetterTake{t: t, stream: o.Stream, tenant: KeyTenant(t.Tenant()), at: -1}
 	bound := func(items []commitrequest.DeadLetter) (int, error) {
 		if redrive {
 			op := commitrequest.ConsumerRedrive{Stream: o.Stream, Consumer: o.ID, Tenant: d.tenant, Items: items}
-			d.op = streamOp{kind: opRedrive, name: o.Name, objectKind: o.Kind, redrive: op}
+			d.op = &opRedrive{name: o.Name, objectKind: o.Kind, redrive: op}
 			return op.MaxWrites()
 		}
 		op := commitrequest.ConsumerDeleteDLQ{Stream: o.Stream, Consumer: o.ID, Tenant: d.tenant, Items: items}
-		d.op = streamOp{kind: opDeleteDLQ, name: o.Name, objectKind: o.Kind, deleteDLQ: op}
+		d.op = &opDeleteDLQ{name: o.Name, objectKind: o.Kind, deleteDLQ: op}
 		return op.MaxWrites()
 	}
 	one, err := bound(make([]commitrequest.DeadLetter, 1))
@@ -185,7 +185,7 @@ func (t *Tx) TakeDeadLetters(o DeadLetterOwner, redrive bool) (*DeadLetterTake, 
 // InsertDeadLetter returns the failure. It fails at once when t failed
 // before.
 func (t *Tx) InsertDeadLetter(o DeadLetterOwner, op commitrequest.ConsumerInsertDLQ) (int, error) {
-	if err := t.Failed(); err != nil {
+	if err := t.CheckLive(); err != nil {
 		return 0, err
 	}
 	size, err := op.MaxWrites()
@@ -195,16 +195,16 @@ func (t *Tx) InsertDeadLetter(o DeadLetterOwner, op commitrequest.ConsumerInsert
 	if err := t.writeStreamOp(size); err != nil {
 		return 0, err
 	}
-	t.streamOps = append(t.streamOps, streamOp{kind: opInsertDLQ, stream: o.Stream, name: o.Name, objectKind: o.Kind, insertDLQ: op})
-	t.emits++
-	return t.emits - 1, nil
+	t.events.ops = append(t.events.ops, &opInsertDLQ{stream: o.Stream, name: o.Name, objectKind: o.Kind, insertDLQ: op})
+	t.events.emits++
+	return t.events.emits - 1, nil
 }
 
 // Gone reports whether a TRUNCATE STREAM or a PURGE TENANT of t deletes the
 // DLQ that d takes from at the commit: d then takes no event.
 func (d *DeadLetterTake) Gone() bool {
-	_, truncated := d.t.dlq.truncated[streamTenant{stream: d.stream, tenant: d.tenant}]
-	_, purged := d.t.dlq.purged[d.tenant]
+	_, truncated := d.t.events.dlq.truncated[streamTenant{stream: d.stream, tenant: d.tenant}]
+	_, purged := d.t.events.dlq.purged[d.tenant]
 	return truncated || purged
 }
 
@@ -215,7 +215,7 @@ func (d *DeadLetterTake) Taken(id [16]byte) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	_, taken := d.t.dlq.events[string(key)]
+	_, taken := d.t.events.dlq.events[string(key)]
 	return taken, nil
 }
 
@@ -235,30 +235,34 @@ func (d *DeadLetterTake) Take(it commitrequest.DeadLetter) error {
 	if err := d.t.acct.WriteOfSize(nil, size); err != nil {
 		return err
 	}
-	d.t.streamBytes += int64(size)
+	d.t.events.bytes += int64(size)
 	if d.at < 0 {
-		d.at = len(d.t.streamOps)
-		d.t.streamOps = append(d.t.streamOps, d.op)
+		d.at = len(d.t.events.ops)
+		d.t.events.ops = append(d.t.events.ops, d.op)
 	}
-	op := &d.t.streamOps[d.at]
-	if op.kind == opRedrive {
+	switch op := d.t.events.ops[d.at].(type) {
+	case *opRedrive:
 		op.redrive.Items = append(op.redrive.Items, it)
-	} else {
+	case *opDeleteDLQ:
 		op.deleteDLQ.Items = append(op.deleteDLQ.Items, it)
 	}
-	if d.t.dlq.events == nil {
-		d.t.dlq.events = map[string]struct{}{}
+	if d.t.events.dlq.events == nil {
+		d.t.events.dlq.events = map[string]struct{}{}
 	}
-	d.t.dlq.events[string(key)] = struct{}{}
+	d.t.events.dlq.events[string(key)] = struct{}{}
 	return nil
 }
 
 // consumer returns the Consumer or the Queue whose DLQ d takes from.
 func (d *DeadLetterTake) consumer() catalog.ObjectID {
-	if d.op.kind == opRedrive {
-		return catalog.ObjectID(d.op.redrive.Consumer)
+	switch op := d.op.(type) {
+	case *opRedrive:
+		return catalog.ObjectID(op.redrive.Consumer)
+	case *opDeleteDLQ:
+		return catalog.ObjectID(op.deleteDLQ.Consumer)
+	default:
+		panic("txn: DeadLetterTake holds neither a redrive nor a DLQ delete")
 	}
-	return catalog.ObjectID(d.op.deleteDLQ.Consumer)
 }
 
 // Seek moves at the commit of t the Consumer of s, whose name with its
@@ -269,7 +273,7 @@ func (d *DeadLetterTake) consumer() catalog.ObjectID {
 // when the writes would grow over their limit. It fails at once when t
 // failed before.
 func (t *Tx) Seek(s commitrequest.ConsumerSeek, name string) error {
-	if err := t.Failed(); err != nil {
+	if err := t.CheckLive(); err != nil {
 		return err
 	}
 	size, err := s.MaxWrites()
@@ -279,7 +283,7 @@ func (t *Tx) Seek(s commitrequest.ConsumerSeek, name string) error {
 	if err := t.acct.WriteOfSize(nil, size); err != nil {
 		return err
 	}
-	t.streamBytes += int64(size)
-	t.streamOps = append(t.streamOps, streamOp{kind: opSeek, name: name, seek: s})
+	t.events.bytes += int64(size)
+	t.events.ops = append(t.events.ops, opSeek{name: name, seek: s})
 	return nil
 }

@@ -30,7 +30,9 @@ func testConsumer(id, stream catalog.ObjectID, schema, name string) *catalog.Con
 func streams(t *testing.T) *memTxn {
 	t.Helper()
 	m := &memTxn{keys: map[string][]byte{}}
-	m.Put(catalog.DescriptorKey(catalog.PublicID), nil)
+	if err := m.Put(catalog.DescriptorKey(catalog.PublicID), nil); err != nil {
+		t.Fatal(err)
+	}
 	for _, ns := range []struct {
 		name string
 		id   catalog.ObjectID
@@ -202,7 +204,9 @@ func nearlyFull(t *testing.T, id catalog.ObjectID) []byte {
 // limit of a definition, and when the catalog is full.
 func TestCreateConsumerChecksTheLimitsOfTheCatalog(t *testing.T) {
 	m := streams(t)
-	m.Put(catalog.DescriptorKey(4), nearlyFull(t, 4))
+	if err := m.Put(catalog.DescriptorKey(4), nearlyFull(t, 4)); err != nil {
+		t.Fatal(err)
+	}
 	before := len(m.keys)
 	err := CreateConsumer(m, 3, "b", "c", testConsumer(1_000_000, 4, "a", "x"))
 	wantReason(t, "CREATE CONSUMER on a stream at the limit of a definition", err, reasons.SizeLimitExceeded)
@@ -211,7 +215,9 @@ func TestCreateConsumerChecksTheLimitsOfTheCatalog(t *testing.T) {
 	}
 
 	m = streams(t)
-	m.Put(catalog.DescriptorKey(99), paddedDescriptor(t, catalog.NewStream(99), catalog.MaxBytes))
+	if err := m.Put(catalog.DescriptorKey(99), paddedDescriptor(t, catalog.NewStream(99), catalog.MaxBytes)); err != nil {
+		t.Fatal(err)
+	}
 	before = len(m.keys)
 	err = CreateConsumer(m, 3, "b", "c", testConsumer(10, 5, "public", "y"))
 	wantReason(t, "CREATE CONSUMER on a full catalog", err, reasons.SizeLimitExceeded)

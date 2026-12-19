@@ -37,8 +37,7 @@ func CreateConsumer(tx Txn, ns catalog.ObjectID, schema, name string, c *catalog
 	if err := putDefinition(tx, c, schema+"."+name); err != nil {
 		return err
 	}
-	tx.Put(catalog.NameKey(ns, name), target)
-	return nil
+	return tx.Put(catalog.NameKey(ns, name), target)
 }
 
 // AlterConsumer writes c, the new definition of the Consumer full, which
@@ -72,18 +71,24 @@ func DropConsumer(tx Txn, ns catalog.ObjectID, name string, id catalog.ObjectID)
 	if err := putDefinition(tx, st, c.StreamFull()); err != nil {
 		return err
 	}
-	tx.Delete(catalog.NameKey(ns, name))
-	tx.Delete(catalog.DescriptorKey(id))
-	return nil
+	if err := tx.Delete(catalog.NameKey(ns, name)); err != nil {
+		return err
+	}
+	return tx.Delete(catalog.DescriptorKey(id))
 }
 
 // dropAttached removes the name and the definition of each Consumer of the
 // Stream st, in each namespace, without writing the definition of st.
-func dropAttached(tx Txn, st *catalog.Stream) {
+func dropAttached(tx Txn, st *catalog.Stream) error {
 	for _, a := range st.Consumers {
-		tx.Delete(catalog.NameKey(a.Namespace, a.Name))
-		tx.Delete(catalog.DescriptorKey(a.ID))
+		if err := tx.Delete(catalog.NameKey(a.Namespace, a.Name)); err != nil {
+			return err
+		}
+		if err := tx.Delete(catalog.DescriptorKey(a.ID)); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // consumersExist returns the DEPENDENTS_EXIST error of a DROP STREAM without

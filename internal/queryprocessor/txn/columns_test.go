@@ -74,16 +74,36 @@ func TestBuildAgainGivesTheBuilderTheOriginOfEachRow(t *testing.T) {
 	other := tableOf(t, 8, 1)
 	tx := New(newSnapshot(3, append(definition(t, 7, 1), definition(t, 8, 1)...)...), &counter{}, request(t))
 	key := func(name string) []byte { return []byte("\x7f" + name) }
-	tx.PutRow(key("a"), []byte("updated"), fromRows{def: old, from: key("a")})
-	tx.PutRow(key("c"), []byte("inserted"), fromRows{def: old})
-	tx.DeleteRow(key("b"), fromRows{def: old})
-	tx.DeleteRow(key("a"), fromRows{def: old})
-	tx.PutRow(key("d"), []byte("moved"), fromRows{def: old, from: key("a")})
-	tx.PutRow(key("d"), []byte("moved and updated"), fromRows{def: old, from: key("d")})
-	tx.PutRow(key("e"), []byte("inserted"), fromRows{def: old})
-	tx.DeleteRow(key("e"), fromRows{def: old})
-	tx.PutRow(key("f"), []byte("inserted and moved"), fromRows{def: old, from: key("e")})
-	tx.PutRow(key("x"), []byte("other"), fromRows{def: other})
+	if err := tx.PutRow(key("a"), []byte("updated"), fromRows{def: old, from: key("a")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.PutRow(key("c"), []byte("inserted"), fromRows{def: old}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.DeleteRow(key("b"), fromRows{def: old}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.DeleteRow(key("a"), fromRows{def: old}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.PutRow(key("d"), []byte("moved"), fromRows{def: old, from: key("a")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.PutRow(key("d"), []byte("moved and updated"), fromRows{def: old, from: key("d")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.PutRow(key("e"), []byte("inserted"), fromRows{def: old}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.DeleteRow(key("e"), fromRows{def: old}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.PutRow(key("f"), []byte("inserted and moved"), fromRows{def: old, from: key("e")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.PutRow(key("x"), []byte("other"), fromRows{def: other}); err != nil {
+		t.Fatal(err)
+	}
 	req, _, err := tx.Request()
 	if err != nil {
 		t.Fatal(err)
@@ -132,10 +152,14 @@ func (c wroteTable) Check(state State) error {
 func TestACommitAfterTheDropOfAColumnThatItWroteFails(t *testing.T) {
 	def := tableOf(t, 7, 3)
 	tx := New(newSnapshot(3, definition(t, 7, 3)...), &counter{}, request(t))
-	tx.Statement(0)
+	if _, err := tx.BeginStatement(0); err != nil {
+		t.Fatal(err)
+	}
 	tx.UseTable(7, "public", "t")
 	tx.UseColumns(def, "public", "t", ColumnUse{Written: []catalog.ColumnID{1, 2}})
-	tx.PutRow([]byte("\x7fr"), []byte("v"), fromRows{def: def})
+	if err := tx.PutRow([]byte("\x7fr"), []byte("v"), fromRows{def: def}); err != nil {
+		t.Fatal(err)
+	}
 	tx.Require(wroteTable{id: 7})
 	req, failure, err := tx.Request()
 	if err != nil || failure != nil {
@@ -169,13 +193,19 @@ func TestACommitAfterTheDropOfAColumnThatItWroteFails(t *testing.T) {
 func TestACommitAfterTheDropOfAColumnThatItReadConflicts(t *testing.T) {
 	def := tableOf(t, 7, 3)
 	tx := New(newSnapshot(3, definition(t, 7, 3)...), &counter{}, request(t))
-	tx.Statement(0)
+	if _, err := tx.BeginStatement(0); err != nil {
+		t.Fatal(err)
+	}
 	tx.UseTable(7, "public", "t")
 	tx.UseColumns(def, "public", "t", ColumnUse{Read: []catalog.ColumnID{1}})
-	tx.Statement(1)
+	if _, err := tx.BeginStatement(1); err != nil {
+		t.Fatal(err)
+	}
 	tx.UseTable(7, "public", "t")
 	tx.UseColumns(def, "public", "t", ColumnUse{Read: []catalog.ColumnID{1, 2}})
-	tx.Put([]byte("\x7felsewhere"), []byte("v"))
+	if err := tx.Put([]byte("\x7felsewhere"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
 	req, _, err := tx.Request()
 	if err != nil {
 		t.Fatal(err)
@@ -257,11 +287,15 @@ func usesParts(t *testing.T) (*Tx, commitrequest.Request) {
 		{Read: []catalog.ColumnID{4}},
 		{Written: []catalog.ColumnID{5}},
 	} {
-		tx.Statement(step)
+		if _, err := tx.BeginStatement(step); err != nil {
+			t.Fatal(err)
+		}
 		tx.UseTable(7, "public", "t")
 		tx.UseColumns(def, "public", "t", use)
 	}
-	tx.Put([]byte("\x7felsewhere"), []byte("v"))
+	if err := tx.Put([]byte("\x7felsewhere"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
 	req, _, err := tx.Request()
 	if err != nil {
 		t.Fatal(err)
@@ -386,7 +420,9 @@ func TestACommitOfATransactionThatWroteOnlyItsRecordFollowsNoChange(t *testing.T
 		},
 	} {
 		tx := New(newSnapshot(3, descriptorOf(t, def)...), &counter{}, request(t))
-		tx.Statement(0)
+		if _, err := tx.BeginStatement(0); err != nil {
+			t.Fatal(err)
+		}
 		tx.UseTable(7, "public", "t")
 		tx.UseColumns(def, "public", "t", ColumnUse{Read: []catalog.ColumnID{4}})
 		if err := tx.Record(commitrequest.Mark{Key: []byte("\x05\x00k"), Value: commitrequest.LeaderTime}, nil); err != nil {
@@ -423,7 +459,9 @@ func TestBuildAgainKeepsTheMarksOfTheCountersThatTheCatalogKeeps(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	tx.Put([]byte("\x7fr"), []byte("v"))
+	if err := tx.Put([]byte("\x7fr"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := tx.NewObjectID(); err != nil {
 		t.Fatal(err)
 	}
@@ -468,14 +506,20 @@ func TestACommitAfterANewLinkOnATruncatedTableConflicts(t *testing.T) {
 	def := tableOf(t, 7, 2)
 	for _, again := range []bool{false, true} {
 		tx := New(newSnapshot(3, definition(t, 7, 2)...), &counter{}, request(t))
-		tx.Statement(0)
+		if _, err := tx.BeginStatement(0); err != nil {
+			t.Fatal(err)
+		}
 		tx.UseTable(7, "public", "t")
 		tx.Truncated(def, tenant.Key{})
 		rows := tablekey.TableRowGroupSpan(7)
 		deleteRange(t, tx, rows.Start, rows.End)
 		if again {
-			tx.Statement(1)
-			tx.PutRow(append(slices.Clone(rows.Start), 1), []byte("v"), fromRows{def: def})
+			if _, err := tx.BeginStatement(1); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.PutRow(append(slices.Clone(rows.Start), 1), []byte("v"), fromRows{def: def}); err != nil {
+				t.Fatal(err)
+			}
 			if tx.HasTruncated(7, tenant.Key{}) {
 				t.Fatal("HasTruncated after a write of a row of the table: true")
 			}

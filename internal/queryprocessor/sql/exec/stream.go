@@ -278,7 +278,7 @@ func (r *writeRun) truncateStream(p *plan.TruncateStream) (Result, error) {
 
 // useEvents records that a statement of tx used the definition of the
 // Stream or the Queue s.
-func useEvents(tx Uses, s bind.Stream) {
+func useEvents(tx SchemaUseRecorder, s bind.Stream) {
 	if s.Kind == catalog.KindQueue {
 		tx.UseQueue(s.ID, s.Schema, s.Object)
 		return
@@ -808,7 +808,7 @@ func (r *writeRun) cancel(p *plan.Cancel, env *bind.Env) (Result, error) {
 
 // useTarget records that a statement of tx used the definition of the
 // Stream or the Queue t.
-func useTarget(tx Uses, t bind.EventTarget) {
+func useTarget(tx SchemaUseRecorder, t bind.EventTarget) {
 	if t.Kind == catalog.KindQueue {
 		tx.UseQueue(t.ID, t.Schema, t.Object)
 		return

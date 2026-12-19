@@ -37,8 +37,8 @@ func TestATransactionNamesEachReceiptOnce(t *testing.T) {
 	for _, r := range []streamkey.Receipt{delivery, scheduled} {
 		wantReason(t, "a second name of a receipt", tx.NameReceipt(r), reasons.InvalidRequest)
 	}
-	if len(tx.receipts) != 4 {
-		t.Errorf("the transaction holds %d receipts, want 4", len(tx.receipts))
+	if len(tx.events.receipts) != 4 {
+		t.Errorf("the transaction holds %d receipts, want 4", len(tx.events.receipts))
 	}
 }
 
@@ -114,12 +114,12 @@ func TestASettlementCountsInTheWritesOfItsTransaction(t *testing.T) {
 			}
 			err := tx.Settle(c.s)
 			switch {
-			case room == size && (err != nil || len(tx.streamOps) != 2 || tx.acct.Writes() != account.WritesMax):
-				t.Errorf("%s with %d bytes of room = %v with %d operations and %d bytes of writes, want no error, 2 operations, and %d bytes", c.name, room, err, len(tx.streamOps), tx.acct.Writes(), account.WritesMax)
+			case room == size && (err != nil || len(tx.events.ops) != 2 || tx.acct.Writes() != account.WritesMax):
+				t.Errorf("%s with %d bytes of room = %v with %d operations and %d bytes of writes, want no error, 2 operations, and %d bytes", c.name, room, err, len(tx.events.ops), tx.acct.Writes(), account.WritesMax)
 			case room < size:
 				wantReason(t, c.name+" over the writes", err, reasons.TxTooLarge)
-				if len(tx.streamOps) != 1 || tx.streamBytes != int64(account.WritesMax-room) {
-					t.Errorf("%s over the writes kept %d operations and %d bytes of streams, want the event alone", c.name, len(tx.streamOps), tx.streamBytes)
+				if len(tx.events.ops) != 1 || tx.events.bytes != int64(account.WritesMax-room) {
+					t.Errorf("%s over the writes kept %d operations and %d bytes of streams, want the event alone", c.name, len(tx.events.ops), tx.events.bytes)
 				}
 			}
 			if err := tx.Recount(); room == size && err != nil {
@@ -163,8 +163,8 @@ func TestASeekCountsInTheWritesOfItsTransaction(t *testing.T) {
 		err := tx.Seek(seek, "public.c")
 		if room < size {
 			wantReason(t, "a SEEK over the writes", err, reasons.TxTooLarge)
-			if len(tx.streamOps) != 1 {
-				t.Errorf("a SEEK over the writes kept %d operations, want the event alone", len(tx.streamOps))
+			if len(tx.events.ops) != 1 {
+				t.Errorf("a SEEK over the writes kept %d operations, want the event alone", len(tx.events.ops))
 			}
 			continue
 		}

@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
@@ -161,8 +162,9 @@ type rangeRecorder struct {
 	deleted []keyspace.Span
 }
 
-func (r *rangeRecorder) DeleteRange(lower, upper []byte) error {
-	r.deleted = append(r.deleted, keyspace.Span{Start: lower, End: upper})
+func (r *rangeRecorder) DeleteRange(lower []byte, upper opt.Val[[]byte]) error {
+	end, _ := upper.Get()
+	r.deleted = append(r.deleted, keyspace.Span{Start: lower, End: end})
 	return nil
 }
 

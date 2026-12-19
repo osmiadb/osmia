@@ -79,7 +79,7 @@ func (r *writeRun) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 		}
 		if inserted {
 			if p.Source == nil {
-				r.tx.Inserted(t.Def, row.Values)
+				r.inserts.Record(t.Def, row.Values)
 			}
 			last = row.Values
 		}
@@ -99,7 +99,7 @@ func (r *writeRun) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 		return Result{}, err
 	}
 	if p.Source != nil && last != nil {
-		r.tx.Inserted(t.Def, last)
+		r.inserts.Record(t.Def, last)
 	}
 	if u.wrote {
 		access.Wrote(r.tx, t)

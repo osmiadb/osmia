@@ -107,7 +107,7 @@ func (c coverRun) run(p plan.Plan, params []types.Value, sql string) (Result, ma
 	acct := account.NewRequest(c.t.Context(), c.tx.tenant, account.User).Transaction(func() error { return nil }).Statement()
 	c.tx.points = map[keys.Kind]int{}
 	defer func() { c.tx.points = nil }()
-	res, err := Execute(c.tx, acct, p, bind.Values(params...), &pageTestLeader{})
+	res, err := Execute(c.tx, acct, p, bind.Values(params...), &pageTestLeader{}, nil)
 	if err != nil {
 		c.t.Fatalf("run %q with %v: %v", sql, params, err)
 	}
@@ -367,7 +367,7 @@ func TestARowThatAStatementHoldsCountsItsSizeAsTheTableStoresIt(t *testing.T) {
 			if err := acct.Hold(held); err != nil {
 				t.Fatal(err)
 			}
-			_, err := Execute(c.tx, acct, p, bind.Values(q.params...), &pageTestLeader{})
+			_, err := Execute(c.tx, acct, p, bind.Values(q.params...), &pageTestLeader{}, nil)
 			var e *dberr.Error
 			switch fits := held+total <= account.MemoryMax; {
 			case fits && err != nil:

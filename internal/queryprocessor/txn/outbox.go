@@ -40,8 +40,8 @@ import (
 // grow over their limit.
 func (t *Tx) EmitAsync(id catalog.ObjectID, kind catalog.ObjectKind, name, schema, object string, dst keyspace.Tenant, e logentry.StreamEvent) (Emitted, error) {
 	src := KeyTenant(t.Tenant())
-	op := streamOp{kind: opEmitAsync, stream: id, name: name, objectKind: kind, event: e, src: src, dst: dst, schema: schema, object: object}
-	emit := outboxEmit(&op, 0)
+	op := &opEmitAsync{stream: id, name: name, objectKind: kind, event: e, src: src, dst: dst, schema: schema, object: object}
+	emit := outboxEmit(op, 0)
 	size := commitrequest.OutboxEventSize(emit.Payload)
 	g := outboxkey.OutboxGroup{Src: src, Dst: dst, Target: emit.Target}
 	//msgcheck:allow the kind and the name of the target name an object, which an error can hold
@@ -56,15 +56,15 @@ func (t *Tx) EmitAsync(id catalog.ObjectID, kind catalog.ObjectKind, name, schem
 	if err := t.writeStreamOp(writes); err != nil {
 		return Emitted{}, err
 	}
-	if t.outbox == nil {
-		t.outbox = map[string]uint64{}
+	if t.events.outbox == nil {
+		t.events.outbox = map[string]uint64{}
 	}
 	for _, key := range counted {
-		t.outbox[key] += size
+		t.events.outbox[key] += size
 	}
-	t.streamOps = append(t.streamOps, op)
-	t.emits++
-	return Emitted{Index: t.emits - 1}, nil
+	t.events.ops = append(t.events.ops, op)
+	t.events.emits++
+	return Emitted{Index: t.events.emits - 1}, nil
 }
 
 // checkOutbox fails when the outbox would hold more than its limits with an
@@ -94,7 +94,7 @@ func (t *Tx) checkOutbox(g outboxkey.OutboxGroup, size uint64, target string) ([
 	if err != nil {
 		return nil, err
 	}
-	lim := t.outboxLimits
+	lim := t.events.outboxLimits
 	over := func(used, limit uint64) bool { return size > limit || used > limit-size }
 	switch {
 	case over(groupBytes, lim.Group):
@@ -114,13 +114,13 @@ func (t *Tx) checkOutbox(g outboxkey.OutboxGroup, size uint64, target string) ([
 func (t *Tx) heldOutbox(key []byte, bytesOf func([]byte) (uint64, error)) (uint64, error) {
 	v, found, err := t.Lookup(key)
 	if err != nil || !found {
-		return t.outbox[string(key)], err
+		return t.events.outbox[string(key)], err
 	}
 	n, err := bytesOf(v)
 	if err != nil {
 		return 0, err
 	}
-	return n + t.outbox[string(key)], nil
+	return n + t.events.outbox[string(key)], nil
 }
 
 // outboxFull returns the error of an EMIT ASYNC INTO that a limit of the
@@ -131,7 +131,7 @@ func outboxFull(reason reasons.Error, msg string) error {
 
 // outboxEmit returns the OutboxEmit of the operation op of an EMIT ASYNC
 // INTO, whose event the catalog version version built.
-func outboxEmit(op *streamOp, version logentry.LSN) commitrequest.OutboxEmit {
+func outboxEmit(op *opEmitAsync, version logentry.LSN) commitrequest.OutboxEmit {
 	e := op.event
 	kind := outboxkey.OutboxTargetStream
 	if op.objectKind == catalog.KindQueue {

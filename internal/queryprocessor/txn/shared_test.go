@@ -75,14 +75,20 @@ func TestTxSharedSnapshotRoutingBudgetAndUnifiedOrder(t *testing.T) {
 
 	// Buffer a decoy write at shRow1 in tx.writes to verify SHARED reads never
 	// touch tx.writes (even via Lookup/Scan/Cursor).
-	tx.Put(shRow1, []byte("buffered-write"))
-	tx.Put(tnRow1, []byte("tenant-v2"))
+	if err := tx.Put(shRow1, []byte("buffered-write")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Put(tnRow1, []byte("tenant-v2")); err != nil {
+		t.Fatal(err)
+	}
 
 	srcShared := &testSource{name: catalog.ReadName{Schema: "public", Object: "plans", KeyType: "PRIMARY KEY", RangeColumns: []string{"id"}}}
 	srcTenant := &testSource{name: catalog.ReadName{Schema: "public", Object: "invoices", KeyType: "PRIMARY KEY", RangeColumns: []string{"id"}}}
 
 	// Step 0: read SHARED row via Get and Lookup.
-	tx.Statement(0)
+	if _, err := tx.BeginStatement(0); err != nil {
+		t.Fatal(err)
+	}
 	got, found, err := tx.Get(srcShared, shRow1)
 	if err != nil || !found || string(got) != "shared-v1" {
 		t.Fatalf("Get(shRow1) = (%q, %v, %v), want (shared-v1, true, nil)", got, found, err)
@@ -93,7 +99,9 @@ func TestTxSharedSnapshotRoutingBudgetAndUnifiedOrder(t *testing.T) {
 	}
 
 	// Step 1: read tenant row via Get (sees buffered write) and Scan/ScanReverse/Cursor on SHARED span.
-	tx.Statement(1)
+	if _, err := tx.BeginStatement(1); err != nil {
+		t.Fatal(err)
+	}
 	got, found, err = tx.Get(srcTenant, tnRow1)
 	if err != nil || !found || string(got) != "tenant-v2" {
 		t.Fatalf("Get(tnRow1) = (%q, %v, %v), want (tenant-v2, true, nil)", got, found, err)
@@ -175,12 +183,12 @@ func TestTxSharedSnapshotRoutingBudgetAndUnifiedOrder(t *testing.T) {
 		t.Fatalf("Conflicted(1) = %+v, want step 1 invoices", cf1)
 	}
 
-	// Check expiry on sharedSnapshot propagates through tx.Failed().
+	// Check expiry on sharedSnapshot propagates through tx.CheckLive().
 	sharedSnap.expired = dberr.New(reasons.SnapshotExpired, "shared snapshot expired")
-	if err := tx.Failed(); err == nil {
-		t.Fatal("tx.Failed() = nil after sharedSnapshot expired, want SNAPSHOT_EXPIRED")
+	if err := tx.CheckLive(); err == nil {
+		t.Fatal("tx.CheckLive() = nil after sharedSnapshot expired, want SNAPSHOT_EXPIRED")
 	} else if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.SnapshotExpired {
-		t.Fatalf("tx.Failed() = %v, want SNAPSHOT_EXPIRED", err)
+		t.Fatalf("tx.CheckLive() = %v, want SNAPSHOT_EXPIRED", err)
 	}
 	if err := tx.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -200,7 +208,9 @@ func TestTxSharedReadsRespectTransactionReadBudget(t *testing.T) {
 	tn, _ := tenant.Parse(typestest.TenantTypeID, "acme", "the tenant ID")
 	tx := NewWithShared(localSnap, sharedSnap, nil, account.NewRequest(t.Context(), tn, account.User))
 	defer func() { _ = tx.Close() }()
-	tx.Statement(0)
+	if _, err := tx.BeginStatement(0); err != nil {
+		t.Fatal(err)
+	}
 
 	// Record distinct large SHARED keys until the 4 MiB read_record budget trips.
 	payload := strings.Repeat("a", 4096)

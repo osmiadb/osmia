@@ -87,7 +87,7 @@ func (k targetKey) String() string { return string(k.start) }
 
 // find reads k through tx with the source src, and reports whether a row is
 // there. It passes the bytes that it read through acct.
-func (k targetKey) find(tx Txn, acct *account.Statement, src catalog.ReadSource) (bool, error) {
+func (k targetKey) find(tx TableWriter, acct *account.Statement, src catalog.ReadSource) (bool, error) {
 	if k.end == nil {
 		_, found, err := tx.Get(src, k.start)
 		if err != nil {
@@ -141,7 +141,7 @@ type removedKey struct {
 // Apply writes the changes of a statement to the table t as the function
 // Apply does, without the checks of the links. It keeps those checks until
 // Finish.
-func (c *Checks) Apply(tx Txn, acct *account.Statement, t *Table, of string, changes ...Change) error {
+func (c *Checks) Apply(tx TableWriter, acct *account.Statement, t *Table, of string, changes ...Change) error {
 	uniqueSets, err := uniqueEntrySets(t.Def)
 	if err != nil {
 		return err
@@ -365,7 +365,7 @@ func ownedTargets(t Table, ch Change) ([]ownedTarget, error) {
 // tuple of the link. It fails with REFERENCE_VIOLATION when a target does
 // not exist. The read of the key of a target is a read of the transaction,
 // with the target as its source.
-func checkTargetsNow(tx Txn, acct *account.Statement, t Table, ch Change) error {
+func checkTargetsNow(tx TableWriter, acct *account.Statement, t Table, ch Change) error {
 	targets, err := ownedTargets(t, ch)
 	if err != nil {
 		return err
@@ -430,7 +430,7 @@ func tableTargetKey(target catalog.TableTarget, id tenant.Key, vals []types.Valu
 // the target as its source, and the read of the rows that point to a key
 // has the link. The read of a key that the statement took away has the
 // key of its table: a row that a later commit puts at the key meets it.
-func (c *Checks) Finish(tx Txn, acct *account.Statement) error {
+func (c *Checks) Finish(tx TableWriter, acct *account.Statement) error {
 	for _, ch := range c.tableTargets {
 		found, err := ch.key.find(tx, acct, ch.target)
 		if err != nil {
@@ -454,7 +454,7 @@ func (c *Checks) Finish(tx Txn, acct *account.Statement) error {
 // change that ApplyRow checks, skip is the old row of the change, the one
 // row that holds the key: the check reads no holder of the key then, and a
 // row of the link whose key is skip.key is out of it.
-func checkTaken(tx Txn, acct *account.Statement, r removedKey, skip *Row) error {
+func checkTaken(tx TableWriter, acct *account.Statement, r removedKey, skip *Row) error {
 	if skip == nil {
 		k := catalog.Key{Kind: catalog.PrimaryKeyKind}
 		if r.unique != 0 {
@@ -483,7 +483,7 @@ func checkTaken(tx Txn, acct *account.Statement, r removedKey, skip *Row) error 
 // is out of the reads of the rows that point to a key, as the new row
 // replaces it, and the new row fails the check when it points to a key that
 // ch takes away from it.
-func checkTakenNow(tx Txn, acct *account.Statement, t Table, ch Change) error {
+func checkTakenNow(tx TableWriter, acct *account.Statement, t Table, ch Change) error {
 	taken, err := takenKeys(t, ch)
 	if err != nil {
 		return err
@@ -530,7 +530,7 @@ func pointsTo(row []types.Value, in *catalog.TableIncoming, r removedKey) bool {
 // that single row; else it intersects forward 0x00 bitmap chunks across the
 // other constituent columns in key_name order. The row whose key is the key
 // of skip, when skip is a row of the child, does not count.
-func checkNoTableLink(tx Txn, acct *account.Statement, r removedKey, in *catalog.TableIncoming, skip *Row) error {
+func checkNoTableLink(tx TableWriter, acct *account.Statement, r removedKey, in *catalog.TableIncoming, skip *Row) error {
 	def := in.Def
 	if skip != nil && def.ID != r.t.Def.ID {
 		skip = nil

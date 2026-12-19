@@ -55,7 +55,9 @@ func counters(t *testing.T) *state {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.Put(key, value)
+		if err := s.Put(key, value); err != nil {
+			t.Fatal(err)
+		}
 	}
 	put(counted, 2, keyspace.NoTenant(), 7)
 	for id, n := range map[string]uint64{"a": 3, "b": 5, "c": 0} {

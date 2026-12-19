@@ -17,8 +17,16 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
+
+// leaderAllocator allocates object IDs and counter numbers from Leader and
+// tracks the counters used by a transaction.
+type leaderAllocator struct {
+	lead         Leader
+	gaveIDs      bool
+	counters     map[string]*counterUse
+	counterOrder []*counterUse
+}
 
 // Leader gives a transaction what the leader gives outside the snapshot: the
 // object IDs of the new objects, and the numbers of the counters of the
@@ -65,13 +73,6 @@ type counterUse struct {
 // a PURGE TENANT that deleted the counter took its floor away.
 func (u *counterUse) idle() bool { return u.taken == 0 && !u.raised && u.floor == 0 }
 
-// inserted is the last row that a transaction added to a table, with the
-// definition of the table that the row has.
-type inserted struct {
-	def    *catalog.Table
-	values []types.Value
-}
-
 // TakeNumber returns the next number of the counter of the mark m, which
 // writes a counter with the value commitrequest.Counter, or 0 when the
 // counter gave limit, its highest number. The number is above the floor to
@@ -91,7 +92,7 @@ func (t *Tx) TakeNumber(m commitrequest.Mark, limit uint64) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	n, err := t.lead.TakeNumber(t.acct.Request().Context(), m, limit, u.floor, t.snapshot.LSN())
+	n, err := t.alloc.lead.TakeNumber(t.acct.Request().Context(), m, limit, u.floor, t.snapshot.LSN())
 	if _, deleted := errors.AsType[commitrequest.CounterDeleted](err); deleted {
 		return 0, errors.Join(dberr.New(reasons.TxConflict, "the transaction committed nothing, because an entry after its snapshot deleted the counter of an AUTO_INCREMENT column, whose numbers the rows of its snapshot can still have; run the transaction again from its begin"), err)
 	}
@@ -111,7 +112,7 @@ func (t *Tx) RaiseCounter(m commitrequest.Mark, limit, n uint64) error {
 		return err
 	}
 	u.raised = true
-	return t.lead.RaiseCounter(t.acct.Request().Context(), m, limit, n)
+	return t.alloc.lead.RaiseCounter(t.acct.Request().Context(), m, limit, n)
 }
 
 // RaiseOnCommit raises the counter of the mark m, whose highest number is
@@ -136,8 +137,8 @@ func (t *Tx) RaiseOnCommit(m commitrequest.Mark, limit, n uint64) error {
 // ranges of the deletes deletes: the entry deletes the counter, so the
 // commit does not raise it. A delete of PURGE TENANT deletes the counters of
 // its tenant, and a TRUNCATE TABLE deletes no counter.
-func (t *Tx) dropFloors(deletes []KeySpan) {
-	for _, u := range t.counterOrder {
+func (a *leaderAllocator) dropFloors(deletes []KeySpan) {
+	for _, u := range a.counterOrder {
 		if u.floor == 0 {
 			continue
 		}
@@ -150,11 +151,11 @@ func (t *Tx) dropFloors(deletes []KeySpan) {
 	}
 }
 
-// counterRaises returns the raise of each counter that t raises at its
+// counterRaises returns the raise of each counter that a raises at its
 // commit, in the order of the first uses of the counters.
-func (t *Tx) counterRaises() []commitrequest.CounterRaise {
+func (a *leaderAllocator) counterRaises() []commitrequest.CounterRaise {
 	var raises []commitrequest.CounterRaise
-	for _, u := range t.counterOrder {
+	for _, u := range a.counterOrder {
 		if u.floor > 0 {
 			raises = append(raises, commitrequest.CounterRaise{Key: u.mark.Key, Limit: u.limit, Floor: u.floor})
 		}
@@ -188,7 +189,7 @@ func (t *Tx) TakeRowID(tableID catalog.ObjectID, ten keyspace.Tenant) (uint64, e
 		return 0, err
 	}
 	u.internal = true
-	n, err := t.lead.TakeNumber(t.acct.Request().Context(), m, math.MaxUint64, 0, t.snapshot.LSN())
+	n, err := t.alloc.lead.TakeNumber(t.acct.Request().Context(), m, math.MaxUint64, 0, t.snapshot.LSN())
 	if _, deleted := errors.AsType[commitrequest.CounterDeleted](err); deleted {
 		return 0, errors.Join(dberr.New(reasons.TxConflict, "the transaction committed nothing, because an entry after its snapshot deleted the row ID counter of the table; run the transaction again from its begin"), err)
 	}
@@ -211,18 +212,18 @@ func (t *Tx) counter(m commitrequest.Mark) (*counterUse, error) {
 	if m.Value != commitrequest.Counter {
 		return nil, fmt.Errorf("the mark of a counter has the value %d, and a counter needs the value of a counter", m.Value)
 	}
-	if u, ok := t.counters[string(m.Key)]; ok {
+	if u, ok := t.alloc.counters[string(m.Key)]; ok {
 		return u, nil
 	}
 	if err := t.acct.WriteOfSize(m.Key, counterSize(m)); err != nil {
 		return nil, err
 	}
 	u := &counterUse{mark: m}
-	if t.counters == nil {
-		t.counters = map[string]*counterUse{}
+	if t.alloc.counters == nil {
+		t.alloc.counters = map[string]*counterUse{}
 	}
-	t.counters[string(m.Key)] = u
-	t.counterOrder = append(t.counterOrder, u)
+	t.alloc.counters[string(m.Key)] = u
+	t.alloc.counterOrder = append(t.alloc.counterOrder, u)
 	return u, nil
 }
 
@@ -239,7 +240,7 @@ func counterSize(m commitrequest.Mark) int {
 // the result.
 func (t *Tx) Unsaved() []commitrequest.Save {
 	var saves []commitrequest.Save
-	for _, u := range t.counterOrder {
+	for _, u := range t.alloc.counterOrder {
 		if u.internal {
 			continue
 		}
@@ -251,33 +252,15 @@ func (t *Tx) Unsaved() []commitrequest.Save {
 	return saves
 }
 
-// counterMarks returns the mark of each counter that t used, in the order of
+// counterMarks returns the mark of each counter that a used, in the order of
 // their first uses, without the counters for which the commit writes
 // nothing.
-func (t *Tx) counterMarks() []commitrequest.Mark {
-	marks := make([]commitrequest.Mark, 0, len(t.counterOrder))
-	for _, u := range t.counterOrder {
+func (a *leaderAllocator) counterMarks() []commitrequest.Mark {
+	marks := make([]commitrequest.Mark, 0, len(a.counterOrder))
+	for _, u := range a.counterOrder {
 		if !u.idle() {
 			marks = append(marks, u.mark)
 		}
 	}
 	return marks
-}
-
-// Inserted records that a statement of t added the row values to the table
-// def. LastInserted then returns the row, until t adds another row to the
-// table. t keeps values, so the caller does not change them.
-func (t *Tx) Inserted(def *catalog.Table, values []types.Value) {
-	if t.inserted == nil {
-		t.inserted = map[catalog.ObjectID]inserted{}
-	}
-	t.inserted[def.ID] = inserted{def: def, values: values}
-}
-
-// LastInserted returns the last row that the statements of t added to the
-// table id, with the definition of the table that the row has, and false
-// when they added no row to it.
-func (t *Tx) LastInserted(id catalog.ObjectID) (*catalog.Table, []types.Value, bool) {
-	r, ok := t.inserted[id]
-	return r.def, r.values, ok
 }

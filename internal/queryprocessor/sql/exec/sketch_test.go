@@ -70,7 +70,9 @@ func sketchTable(t *testing.T, r *rand.Rand, rows [][]types.Value, n int) (*page
 		if err != nil {
 			t.Fatal(err)
 		}
-		parts[r.IntN(n)].Put(k, v)
+		if err := parts[r.IntN(n)].Put(k, v); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return all, parts
 }
@@ -106,7 +108,7 @@ func runGroupOn(t *testing.T, tx *pageTestTxn, n *plan.Group, views []ShardView,
 		t.Fatal(err)
 	}
 	r := &run{statement: newStatement(tx, nil, &pageTestLeader{}, nil), acct: acct}
-	env := &bind.Env{Work: acct, Queries: r, Inserts: tx}
+	env := &bind.Env{Work: acct, Queries: r, Inserts: new(LastInserts)}
 	scope := acct.Scope()
 	defer scope.Release()
 	all := newGroups(scope)

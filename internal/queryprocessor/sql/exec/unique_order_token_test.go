@@ -185,7 +185,7 @@ func exprOrderTable(t *testing.T) (*catalog.Table, *pageTestTxn, []exprRow) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Execute(kv, newMemAcct(t, nil), plan.Build(s.Statement), bind.Values(), &pageTestLeader{}); err != nil {
+	if _, err := Execute(kv, newMemAcct(t, nil), plan.Build(s.Statement), bind.Values(), &pageTestLeader{}, nil); err != nil {
 		t.Fatal(err)
 	}
 	return tbl, kv, rows
@@ -282,7 +282,7 @@ func tenantUniqueTable(t *testing.T, uniqueCols []catalog.ColumnID) (*catalog.Ta
 			t.Fatal(err)
 		}
 		acct := account.NewRequest(t.Context(), kv.tenant, account.User).Transaction(func() error { return nil }).Statement()
-		if _, err := Execute(kv, acct, plan.Build(s.Statement), bind.Values(), &pageTestLeader{}); err != nil {
+		if _, err := Execute(kv, acct, plan.Build(s.Statement), bind.Values(), &pageTestLeader{}, nil); err != nil {
 			t.Fatal(err)
 		}
 	}

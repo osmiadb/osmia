@@ -167,7 +167,7 @@ func execSQL(t *testing.T, tx Txn, cat catalog.Reader, sql string, params ...typ
 	}
 	p := plan.Build(bound.Statement)
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-	res, err := Execute(tx, acct, p, bind.Values(params...), &pageTestLeader{})
+	res, err := Execute(tx, acct, p, bind.Values(params...), &pageTestLeader{}, nil)
 	if err != nil {
 		t.Fatalf("exec %q: %v", sql, err)
 	}
@@ -369,7 +369,7 @@ func TestFinalizedBatchAscendingMultiSeekAndDedup(t *testing.T) {
 
 		tx.seeks = nil
 		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-		res, err := ExecutePage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 4, Fingerprint: fp, ScanLimit: 64 << 20})
+		res, err := ExecutePage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 4, Fingerprint: fp, ScanLimit: 64 << 20}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -448,7 +448,7 @@ func TestCrossLinkPaginationByteCutoffAndZeroLeak(t *testing.T) {
 					Token:       tok,
 					Fingerprint: fp,
 					ScanLimit:   200,
-				})
+				}, nil)
 				if err != nil {
 					t.Fatalf("forward step %d: %v", steps, err)
 				}
@@ -480,7 +480,7 @@ func TestCrossLinkPaginationByteCutoffAndZeroLeak(t *testing.T) {
 					Token:       tok,
 					Fingerprint: fp,
 					ScanLimit:   200,
-				})
+				}, nil)
 				if err != nil {
 					t.Fatalf("backward step %d: %v", steps, err)
 				}
@@ -592,7 +592,7 @@ func TestCompositeLinkPullBackEliminatesCrossProductFalsePositives(t *testing.T)
 	}
 
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-	r, env := newRun(tx, tx, tx, acct, p, nil, &pageTestLeader{})
+	r, env := newRun(tx, tx, new(LastInserts), acct, p, nil, &pageTestLeader{})
 	defer func() { _ = r.closeCursors() }()
 	var rawIDs []int64
 	if err := r.scan(scans[0], env, nil, func(row access.Row, _ int) (bool, error) {
@@ -657,7 +657,7 @@ func TestCompositeOrderByPKWithBitmapPKInListPagination(t *testing.T) {
 	tok := ""
 	for step := 0; step < 10; step++ {
 		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-		res, err := ExecutePage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 2, Token: tok, Fingerprint: fp, ScanLimit: 64 << 20})
+		res, err := ExecutePage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 2, Token: tok, Fingerprint: fp, ScanLimit: 64 << 20}, nil)
 		if err != nil {
 			t.Fatalf("page %d: %v", step, err)
 		}
@@ -755,7 +755,7 @@ func TestNullableCompositePKShortcutWhereOnLeadingCol(t *testing.T) {
 	tok := ""
 	for step := 0; step < 10; step++ {
 		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-		pr, err := ExecutePage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 1, Token: tok, Fingerprint: fp, ScanLimit: 64 << 20})
+		pr, err := ExecutePage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 1, Token: tok, Fingerprint: fp, ScanLimit: 64 << 20}, nil)
 		if err != nil {
 			t.Fatalf("page %d: %v", step, err)
 		}
@@ -1056,7 +1056,7 @@ func TestZeroBitmapSourceCrossLinkExecution(t *testing.T) {
 		pNP := plan.Build(boundNP.Statement)
 		scansNP := plan.Scans(pNP)
 		acctNP := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-		rNP, envNP := newRun(tx, tx, tx, acctNP, pNP, nil, &pageTestLeader{})
+		rNP, envNP := newRun(tx, tx, new(LastInserts), acctNP, pNP, nil, &pageTestLeader{})
 		defer func() { _ = rNP.closeCursors() }()
 		var rawNP []int64
 		if err := rNP.scan(scansNP[0], envNP, nil, func(row access.Row, _ int) (bool, error) {
@@ -1082,7 +1082,7 @@ func TestZeroBitmapSourceCrossLinkExecution(t *testing.T) {
 
 		// With Size=2, PageLookahead must not see CLOSED projects as matching rows.
 		acctLook := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-		prFull, err := ExecutePage(tx, acctLook, p, nil, &pageTestLeader{}, PageRequest{Size: 2, Fingerprint: fp, ScanLimit: 64 << 20})
+		prFull, err := ExecutePage(tx, acctLook, p, nil, &pageTestLeader{}, PageRequest{Size: 2, Fingerprint: fp, ScanLimit: 64 << 20}, nil)
 		if err != nil {
 			t.Fatalf("full page: %v", err)
 		}
@@ -1094,7 +1094,7 @@ func TestZeroBitmapSourceCrossLinkExecution(t *testing.T) {
 		tok := ""
 		for step := 0; step < 10; step++ {
 			acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-			pr, err := ExecutePage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 1, Token: tok, Fingerprint: fp, ScanLimit: 64 << 20})
+			pr, err := ExecutePage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 1, Token: tok, Fingerprint: fp, ScanLimit: 64 << 20}, nil)
 			if err != nil {
 				t.Fatalf("page %d: %v", step, err)
 			}
@@ -1128,7 +1128,7 @@ func TestZeroBitmapSourceCrossLinkExecution(t *testing.T) {
 		scansNP := plan.Scans(pNP)
 		tx.reads = nil
 		acctNP := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-		rNP, envNP := newRun(tx, tx, tx, acctNP, pNP, nil, &pageTestLeader{})
+		rNP, envNP := newRun(tx, tx, new(LastInserts), acctNP, pNP, nil, &pageTestLeader{})
 		defer func() { _ = rNP.closeCursors() }()
 		var rawNP []int64
 		if err := rNP.scan(scansNP[0], envNP, nil, func(row access.Row, _ int) (bool, error) {
@@ -1164,7 +1164,7 @@ func TestZeroBitmapSourceCrossLinkExecution(t *testing.T) {
 		fp := QueryFingerprint(parsed, nil, tenant.Key{})
 
 		acctFull := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-		prFull, err := ExecutePage(tx, acctFull, p, nil, &pageTestLeader{}, PageRequest{Size: 3, Fingerprint: fp, ScanLimit: 64 << 20})
+		prFull, err := ExecutePage(tx, acctFull, p, nil, &pageTestLeader{}, PageRequest{Size: 3, Fingerprint: fp, ScanLimit: 64 << 20}, nil)
 		if err != nil {
 			t.Fatalf("full page: %v", err)
 		}
@@ -1563,7 +1563,7 @@ func TestBitmapAndCrossLinkPageCutoffRejectedProbesAndEmptyGroups(t *testing.T) 
 					Token:       tok,
 					Fingerprint: fp,
 					ScanLimit:   150,
-				})
+				}, nil)
 				if err != nil {
 					t.Fatalf("forward step %d: %v", steps, err)
 				}
@@ -1612,7 +1612,7 @@ func TestBitmapAndCrossLinkPageCutoffRejectedProbesAndEmptyGroups(t *testing.T) 
 					Token:       tok,
 					Fingerprint: fp,
 					ScanLimit:   150,
-				})
+				}, nil)
 				if err != nil {
 					t.Fatalf("backward step %d: %v", bsteps, err)
 				}
@@ -1709,7 +1709,7 @@ func TestCrossLinkPKShortcutKeyOrderPagination(t *testing.T) {
 			tok := ""
 			for step := 0; step < 10; step++ {
 				acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-				pr, err := ExecutePage(tx, acct, sel, nil, &pageTestLeader{}, PageRequest{Size: 1, Token: tok, Fingerprint: fp, ScanLimit: 64 << 20})
+				pr, err := ExecutePage(tx, acct, sel, nil, &pageTestLeader{}, PageRequest{Size: 1, Token: tok, Fingerprint: fp, ScanLimit: 64 << 20}, nil)
 				if err != nil {
 					t.Fatalf("%q page %d: %v", tc.sql, step, err)
 				}
@@ -1785,7 +1785,7 @@ func TestCrossLinkPKShortcutKeyOrderPagination(t *testing.T) {
 		tok := ""
 		for step := 0; step < 10; step++ {
 			acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-			pr, err := ExecutePage(tx, acct, sel, nil, &pageTestLeader{}, PageRequest{Size: 1, Token: tok, Fingerprint: fp, ScanLimit: 64 << 20})
+			pr, err := ExecutePage(tx, acct, sel, nil, &pageTestLeader{}, PageRequest{Size: 1, Token: tok, Fingerprint: fp, ScanLimit: 64 << 20}, nil)
 			if err != nil {
 				t.Fatalf("page %d: %v", step, err)
 			}
@@ -2021,7 +2021,7 @@ func TestNullableCompositePKShortcutFullPKTieBreak(t *testing.T) {
 		tok := ""
 		for step := 0; step < 10; step++ {
 			acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-			pr, err := ExecutePage(tx, acct, sel, nil, &pageTestLeader{}, PageRequest{Size: 1, Token: tok, Fingerprint: fp, ScanLimit: 64 << 20})
+			pr, err := ExecutePage(tx, acct, sel, nil, &pageTestLeader{}, PageRequest{Size: 1, Token: tok, Fingerprint: fp, ScanLimit: 64 << 20}, nil)
 			if err != nil {
 				t.Fatalf("page %d: %v", step, err)
 			}

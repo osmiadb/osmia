@@ -11,33 +11,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
-
-// RowIDTxn extends Txn with the internal row IDs that a write to a table
-// with row IDs takes.
-type RowIDTxn interface {
-	Txn
-	// TakeRowID allocates the next monotonic uint64 row ID (1..math.MaxUint64)
-	// for tableID and ten, failing with VALUE_OUT_OF_RANGE past math.MaxUint64.
-	TakeRowID(tableID catalog.ObjectID, ten keyspace.Tenant) (uint64, error)
-}
-
-// BitmapTxn extends Reader with internal row ID allocation and forward
-// bitmap chunk bit mutations used by single-column bitmap indexes.
-type BitmapTxn interface {
-	Reader
-	RowIDTxn
-	// SetBitmapBit buffers setting bit offset (0..4095) in the 4,096-bit
-	// forward bitmap chunk at chunkKey.
-	SetBitmapBit(chunkKey []byte, offset uint16) error
-	// ClearBitmapBit buffers clearing bit offset (0..4095) in the 4,096-bit
-	// forward bitmap chunk at chunkKey.
-	ClearBitmapBit(chunkKey []byte, offset uint16) error
-}
-
-var _ BitmapTxn = (*txn.Tx)(nil)
 
 // bitmapIndexSpec describes one single-column bitmap index on a table.
 type bitmapIndexSpec struct {

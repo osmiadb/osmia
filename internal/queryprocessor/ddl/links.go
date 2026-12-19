@@ -137,8 +137,12 @@ func dropTables(tx Txn, tables []droppedTable, what string) error {
 		return err
 	}
 	for _, d := range tables {
-		tx.Delete(catalog.NameKey(d.ns, d.name))
-		tx.Delete(catalog.DescriptorKey(d.def.ID))
+		if err := tx.Delete(catalog.NameKey(d.ns, d.name)); err != nil {
+			return err
+		}
+		if err := tx.Delete(catalog.DescriptorKey(d.def.ID)); err != nil {
+			return err
+		}
 		if err := deleteSpans(tx, catalog.TableSpans(d.def.ID)); err != nil {
 			return err
 		}
@@ -202,9 +206,10 @@ func dropType(tx Txn, dt droppedType, what string) error {
 			//msgcheck:allow the name of an object is allowed in an error
 			dberr.Field(reasons.MetadataObjectName, catalog.LinkName(u.TableName, column)))
 	}
-	tx.Delete(catalog.NameKey(dt.ns, dt.name))
-	tx.Delete(catalog.DescriptorKey(dt.id))
-	return nil
+	if err := tx.Delete(catalog.NameKey(dt.ns, dt.name)); err != nil {
+		return err
+	}
+	return tx.Delete(catalog.DescriptorKey(dt.id))
 }
 
 // objectColumns returns the columns of the table, the Stream, or the Queue

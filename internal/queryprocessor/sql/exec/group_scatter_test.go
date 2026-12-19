@@ -25,7 +25,9 @@ func shardTable(t *testing.T, cols []catalog.Column, rows [][]types.Value, n int
 		if err != nil {
 			t.Fatal(err)
 		}
-		parts[shard(i)].Put(k, v)
+		if err := parts[shard(i)].Put(k, v); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return all, parts
 }

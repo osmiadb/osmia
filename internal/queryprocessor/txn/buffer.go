@@ -1,6 +1,7 @@
 package txn
 
 import (
+	"bytes"
 	"fmt"
 	"slices"
 	"time"
@@ -10,6 +11,28 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 )
+
+// kvWriteOverlay holds the buffered KV writes, bitmap edits, range deletes,
+// and commit-time stamped puts of a transaction.
+type kvWriteOverlay struct {
+	buffer
+	// putsOnCommit is true when a statement of the transaction called
+	// PutOnCommit. stamps are the values of the puts of PutOnCommit in the
+	// mutations of the last request, which Finalize fills.
+	putsOnCommit bool
+	stamps       []stamp
+}
+
+// stamp is the value of a put of PutOnCommit in the mutations of a request,
+// and what gives its value at the commit.
+type stamp struct {
+	value  []byte
+	encode func(commitTime time.Time) ([]byte, error)
+}
+
+func newKVWriteOverlay(acct *account.Transaction) kvWriteOverlay {
+	return kvWriteOverlay{buffer: newBuffer(acct)}
+}
 
 // buffer holds the writes of a transaction: for each key, the last value
 // that the transaction put there, or its delete, and the ranges of the keys
@@ -67,6 +90,65 @@ type write struct {
 // newBuffer returns an empty buffer whose writes acct counts.
 func newBuffer(acct *account.Transaction) buffer {
 	return buffer{acct: acct, writes: map[string]write{}}
+}
+
+// putOnCommit writes placeholder at key and records that the overlay holds a
+// put whose value Finalize fills from the commit time.
+func (o *kvWriteOverlay) putOnCommit(key, placeholder []byte, encode func(commitTime time.Time) ([]byte, error)) error {
+	if err := o.set(key, write{value: placeholder, onCommit: encode}); err != nil {
+		return err
+	}
+	o.putsOnCommit = true
+	return nil
+}
+
+// stampOnCommit gives each put of PutOnCommit in mutations a value of its
+// own, a copy of its placeholder, and keeps those values in o.stamps so that
+// Finalize fills them in place. The entry then has each such key once, with
+// the value of the commit time, and has the size that the account counted.
+// stampOnCommit reports whether mutations have such a put.
+func (o *kvWriteOverlay) stampOnCommit(mutations []logentry.Mutation) bool {
+	o.stamps = o.stamps[:0]
+	if !o.putsOnCommit {
+		return false
+	}
+	for i, m := range mutations {
+		p, ok := m.(logentry.TablePut)
+		if !ok {
+			continue
+		}
+		encode := o.writes[string(p.Key)].onCommit
+		if encode == nil {
+			continue
+		}
+		p.Value = bytes.Clone(p.Value)
+		mutations[i] = p
+		o.stamps = append(o.stamps, stamp{value: p.Value, encode: encode})
+	}
+	return len(o.stamps) > 0
+}
+
+// fillStamps returns the Finalize that writes the value of the commit time
+// into each stamp of o, and then runs next, when it is not nil. It reads
+// o.stamps when it runs, so that it fills those of the mutations that
+// BuildAgain built again.
+func (o *kvWriteOverlay) fillStamps(next func(commitrequest.Finalized) ([]logentry.Mutation, error)) func(commitrequest.Finalized) ([]logentry.Mutation, error) {
+	return func(f commitrequest.Finalized) ([]logentry.Mutation, error) {
+		for i, s := range o.stamps {
+			v, err := s.encode(f.CommitTime)
+			if err != nil {
+				return nil, err
+			}
+			if len(v) != len(s.value) {
+				return nil, fmt.Errorf("the value of put %d at the commit has %d bytes, and its placeholder %d", i, len(v), len(s.value))
+			}
+			copy(s.value, v)
+		}
+		if next == nil {
+			return nil, nil
+		}
+		return next(f)
+	}
 }
 
 // put records the write of value at key, which is not the key of a row. The

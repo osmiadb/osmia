@@ -204,7 +204,7 @@ func (p *Processor) admitBatch(tx *txn.Tx, b *batchRun) (first *exec.Result, don
 		done, err = p.recorded(tx, *b)
 		return nil, done, err
 	}
-	tx.CheckFence(b.fence)
+	tx.RequireFence(b.fence)
 	cur, fenced, err := fenceAt(tx.Snapshot().Get, tn)
 	if err != nil {
 		return nil, false, err
@@ -216,7 +216,7 @@ func (p *Processor) admitBatch(tx *txn.Tx, b *batchRun) (first *exec.Result, don
 		}
 	}
 	if _, ok := b.parsed[0].Statement.(*syntax.FenceTenant); ok {
-		res, err := execute(tx, p.plans, 0, b.parsed[0], b.steps[0], b.page(0), p.lead, b.readOnly, nil, nil)
+		res, err := execute(tx, p.plans, 0, b.parsed[0], b.steps[0], b.page(0), p.lead, b.readOnly, nil, nil, nil)
 		if err != nil {
 			return nil, false, AtStep(0, err)
 		}
@@ -279,7 +279,7 @@ func (it *Interactive) admit(s *snapshot, token fencetoken.Digest) error {
 	if _, ok := tn.Get(); !ok {
 		return nil
 	}
-	it.tx.CheckFence(token)
+	it.tx.RequireFence(token)
 	cur, fenced, err := fenceAt(s.Get, tn)
 	if err == nil {
 		_, err = commitrequest.DecideFence(cur, fenced, commitrequest.FencePrecondition{Token: token}, commitrequest.FenceTransition{})

@@ -11,10 +11,14 @@ import (
 
 func TestUseTypeRecordsDefinitionReadWithTypeMetadata(t *testing.T) {
 	tx := New(newSnapshot(3), &counter{}, request(t))
-	tx.Statement(2)
+	if _, err := tx.BeginStatement(2); err != nil {
+		t.Fatal(err)
+	}
 	tx.UseType(42, "public", "task_id")
 	tx.UseType(42, "public", "task_id") // duplicate is deduplicated
-	tx.Put([]byte("\x7fx"), []byte("v"))
+	if err := tx.Put([]byte("\x7fx"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
 
 	req, failure, err := tx.Request()
 	if err != nil || failure != nil {
@@ -63,10 +67,14 @@ func TestBuildAgainConflictsWhenUsedLinkIsDropped(t *testing.T) {
 
 	snap := newSnapshot(3, string(catalog.DescriptorKey(7)), string(childEncoded))
 	tx := New(snap, &counter{}, request(t))
-	tx.Statement(1)
+	if _, err := tx.BeginStatement(1); err != nil {
+		t.Fatal(err)
+	}
 	tx.UseTable(7, "public", "children")
 	tx.UseLink(7, linkID, "public.children", "parent")
-	tx.Put([]byte("\x7fx"), []byte("v"))
+	if err := tx.Put([]byte("\x7fx"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
 	req, failure, err := tx.Request()
 	if err != nil || failure != nil {
 		t.Fatalf("Request() = %v, %v, want success", failure, err)
@@ -114,10 +122,14 @@ func TestBuildAgainConflictsWhenNominalColumnChangesToBase(t *testing.T) {
 		t.Fatal(err)
 	}
 	tx := New(newSnapshot(3, string(catalog.DescriptorKey(7)), string(oldEnc)), &counter{}, request(t))
-	tx.Statement(0)
+	if _, err := tx.BeginStatement(0); err != nil {
+		t.Fatal(err)
+	}
 	tx.UseTable(7, "public", "tasks")
 	tx.UseColumns(oldTbl, "public", "tasks", ColumnUse{Read: []catalog.ColumnID{1}})
-	tx.Put([]byte("\x7fx"), []byte("v"))
+	if err := tx.Put([]byte("\x7fx"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
 	req, failure, err := tx.Request()
 	if err != nil || failure != nil {
 		t.Fatalf("Request() = %v, %v, want success", failure, err)
@@ -136,9 +148,13 @@ func TestBuildAgainConflictsWhenNominalColumnChangesToBase(t *testing.T) {
 func TestDeferAndRunDDLChecks(t *testing.T) {
 	tx := New(newSnapshot(3), &counter{}, request(t))
 	sentinel := errors.New("mismatch")
-	tx.Statement(0)
+	if _, err := tx.BeginStatement(0); err != nil {
+		t.Fatal(err)
+	}
 	tx.DeferDDLCheck(func(catalog.Reader) error { return nil })
-	tx.Statement(2)
+	if _, err := tx.BeginStatement(2); err != nil {
+		t.Fatal(err)
+	}
 	tx.DeferDDLCheck(func(catalog.Reader) error { return sentinel })
 
 	step, err := tx.RunDDLChecks()

@@ -194,7 +194,7 @@ func runCol(t *testing.T, tx Txn, sql string, ordered bool) colRun {
 	}
 	parsed := planSQL(t, m, sql, nil, false)
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-	res, err := Execute(tx, acct, parsed, bind.Values(), &pageTestLeader{})
+	res, err := Execute(tx, acct, parsed, bind.Values(), &pageTestLeader{}, nil)
 	out := colRun{peak: acct.PeakMemory()}
 	if err != nil {
 		var e *dberr.Error
@@ -317,7 +317,7 @@ func runColParams(t *testing.T, tx Txn, sql string, params *bind.ParamValues) co
 	}
 	parsed := planSQL(t, m, sql, nil, false)
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-	res, err := Execute(tx, acct, parsed, params, &pageTestLeader{})
+	res, err := Execute(tx, acct, parsed, params, &pageTestLeader{}, nil)
 	out := colRun{peak: acct.PeakMemory()}
 	if err != nil {
 		var e *dberr.Error

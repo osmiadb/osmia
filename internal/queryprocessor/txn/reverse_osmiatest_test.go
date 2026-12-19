@@ -17,7 +17,9 @@ func TestTheDefectOfTheFirstTableDropsALaterReverseBitmapRead(t *testing.T) {
 	testport.SetDefect(defectFirstTableOnly, true)
 	t.Cleanup(func() { testport.SetDefect(defectFirstTableOnly, false) })
 	tx := New(newSnapshot(1), &counter{}, request(t))
-	tx.Statement(0)
+	if _, err := tx.BeginStatement(0); err != nil {
+		t.Fatal(err)
+	}
 	row, err := tablekey.TableRowKey(7, keyspace.NoTenant(), []tablekey.Value{tablekey.Int64(1)})
 	if err != nil {
 		t.Fatal(err)

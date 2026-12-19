@@ -85,7 +85,7 @@ func TestEmitAsyncOfATenantStopsAtTheLimitsOfItsGroupAndOfItself(t *testing.T) {
 	const full = 7
 	held := outboxHeld(t, outboxkey.OutboxGroup{Src: acme, Dst: shop, Target: full}, outboxGroupLimit-128, outboxGroupLimit-128)
 	tx := New(newSnapshot(3, held...), &counter{}, account.NewRequest(t.Context(), src, account.User))
-	tx.outboxLimits = outboxTestLimits
+	tx.events.outboxLimits = outboxTestLimits
 	steps := []struct {
 		dst    keyspace.Tenant
 		target catalog.ObjectID
@@ -124,7 +124,7 @@ func TestEmitAsyncOfTheGlobalShardStopsAtTheLimitsOfItsGroupAndOfItself(t *testi
 	const stalled = 7
 	held := outboxHeld(t, outboxkey.OutboxGroup{Src: none, Dst: none, Target: stalled}, outboxGroupLimit, 15*outboxGroupLimit-64)
 	tx := New(newSnapshot(3, held...), &counter{}, request(t))
-	tx.outboxLimits = outboxTestLimits
+	tx.events.outboxLimits = outboxTestLimits
 	shop := keyspace.ForTenant(typestest.TenantTypeID+1, "shop")
 	steps := []struct {
 		dst    keyspace.Tenant
@@ -148,34 +148,33 @@ func TestEmitAsyncOfTheGlobalShardStopsAtTheLimitsOfItsGroupAndOfItself(t *testi
 	}
 }
 
-// The drain check of a PURGE TENANT counts an EMIT ASYNC INTO of the
-// transaction among the events of the outbox of the tenant only when the
-// tenant sends it: an event that the Global Shard sends to the tenant is no
-// event that the tenant holds in its outbox.
-func TestTheDrainCheckCountsTheEmitAsyncOfItsTenantAlone(t *testing.T) {
+// UncommittedDrainOps projects the sender tenant of an EMIT ASYNC INTO so
+// that the drain check counts the event against the sender rather than the
+// receiver.
+func TestUncommittedDrainOpsProjectsEmitAsyncSender(t *testing.T) {
 	acme, err := tenant.Parse(typestest.TenantTypeID, "acme", "the tenant")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct {
-		name   string
-		sender tenant.Key
-		want   reasons.Error
+		name    string
+		sender  tenant.Key
+		wantSrc keyspace.Tenant
 	}{
-		{"the Global Shard", tenant.Key{}, reasons.Error{}},
-		{"the tenant", acme, reasons.TenantNotDrained},
+		{"the Global Shard", tenant.Key{}, keyspace.NoTenant()},
+		{"the tenant", acme, KeyTenant(acme)},
 	} {
 		tx := New(newSnapshot(3), &counter{}, account.NewRequest(t.Context(), c.sender, account.User))
 		if got := emitAsyncOf(t, tx, KeyTenant(acme), 7, 8); got != (reasons.Error{}) {
 			t.Fatalf("an EMIT ASYNC INTO from %s failed with %v", c.name, got)
 		}
-		err := tx.CheckDrained(acme)
-		if c.want == (reasons.Error{}) {
-			if err != nil {
-				t.Errorf("the drain check of the tenant after an EMIT ASYNC INTO from %s: %v, want none", c.name, err)
-			}
-			continue
+		ops := tx.UncommittedDrainOps()
+		if len(ops) != 1 {
+			t.Fatalf("%s: got %d drain ops, want 1", c.name, len(ops))
 		}
-		wantReason(t, "the drain check of the tenant after an EMIT ASYNC INTO from "+c.name, err, c.want)
+		ea, ok := ops[0].(DrainEmitAsync)
+		if !ok || ea.Src != c.wantSrc {
+			t.Errorf("%s: op = %#v, want DrainEmitAsync{Src:%v}", c.name, ops[0], c.wantSrc)
+		}
 	}
 }

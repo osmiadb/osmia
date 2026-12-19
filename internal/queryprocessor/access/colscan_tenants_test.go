@@ -111,11 +111,14 @@ func scanAll(t *testing.T, w *world, tx *txn.Tx, col txn.Columnar) []scanned {
 		out = append(out, scanned{rowText(row.Values), size})
 		return true, nil
 	}
-	var err error
+	stmt, err := tx.BeginStatement(1)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if col == nil {
-		err = access.Scan(tx, tx.Statement(1), w.tbl, rng, nil, colSource("rows"), fn)
+		err = access.Scan(tx, stmt, w.tbl, rng, nil, colSource("rows"), fn)
 	} else {
-		err = access.ScanColumnar(tx, tx.Statement(1), w.tbl, rng, colSource("rows"), &access.ColumnarScan{Columnar: col}, fn)
+		err = access.ScanColumnar(tx, stmt, w.tbl, rng, colSource("rows"), &access.ColumnarScan{Columnar: col}, fn)
 	}
 	if err != nil {
 		t.Fatal(err)

@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -187,7 +188,7 @@ func request(t *testing.T) *account.Request {
 // test when the delete fails.
 func deleteRange(t *testing.T, tx *Tx, lower, upper []byte) {
 	t.Helper()
-	if err := tx.DeleteRange(lower, upper); err != nil {
+	if err := tx.DeleteRange(lower, opt.Some(upper)); err != nil {
 		t.Fatalf("DeleteRange(%q, %q): %v", lower, upper, err)
 	}
 }
@@ -211,9 +212,15 @@ func TestTheSizesOfTheWritesAndTheReadsHaveLimits(t *testing.T) {
 	probe := catalog.NameKey(catalog.PublicID, "probe")
 
 	tx := New(newSnapshot(1), &counter{}, request(t))
-	tx.Put([]byte("key"), []byte("value"))
-	tx.Put([]byte("key"), []byte("v"))
-	tx.Delete([]byte("gone"))
+	if err := tx.Put([]byte("key"), []byte("value")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Put([]byte("key"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Delete([]byte("gone")); err != nil {
+		t.Fatal(err)
+	}
 	if got, want := tx.acct.Writes(), int64(len("key")+len("v")+len("gone")); got != want {
 		t.Errorf("the size of the writes is %d, want %d", got, want)
 	}
@@ -222,10 +229,16 @@ func TestTheSizesOfTheWritesAndTheReadsHaveLimits(t *testing.T) {
 	key := catalog.NameKey(catalog.PublicID, "big")
 	for _, over := range []int{0, 1} {
 		tx := New(newSnapshot(1), &counter{}, request(t))
-		tx.Put(key, make([]byte, account.WritesMax-len(key)+over))
+		putErr := tx.Put(key, make([]byte, account.WritesMax-len(key)+over))
+		if over == 0 && putErr != nil {
+			t.Fatalf("a put at the limit = %v, want nil", putErr)
+		}
+		if over == 1 {
+			wantReason(t, "a put one byte over the limit", putErr, reasons.TxTooLarge)
+		}
 		recount(t, fmt.Sprintf("writes of %d bytes", account.WritesMax+over), tx)
 		_, _, err := tx.Get(nil, probe)
-		if over == 0 && (err != nil || tx.Failed() != nil) {
+		if over == 0 && (err != nil || tx.CheckLive() != nil) {
 			t.Errorf("a read after writes of %d bytes = %v, want nil", account.WritesMax, err)
 		}
 		if over == 1 {
@@ -236,10 +249,14 @@ func TestTheSizesOfTheWritesAndTheReadsHaveLimits(t *testing.T) {
 		if over == 1 && (tx.Wrote(key) || tx.acct.Writes() != 0) {
 			t.Errorf("the transaction keeps the write over the limit, and counts %d bytes of writes, want neither", tx.acct.Writes())
 		}
-		tx.Delete(key)
+		delErr := tx.Delete(key)
 		recount(t, "a delete of the key", tx)
+		if over == 0 && delErr != nil {
+			t.Fatalf("a delete of the key = %v, want nil", delErr)
+		}
 		if over == 1 {
-			wantReason(t, "the failure after a delete", tx.Failed(), reasons.TxTooLarge)
+			wantReason(t, "a delete of the key after a failed put", delErr, reasons.TxTooLarge)
+			wantReason(t, "the failure after a delete", tx.CheckLive(), reasons.TxTooLarge)
 		}
 	}
 
@@ -278,14 +295,14 @@ func TestATransactionStopsWhenItsSnapshotPassesTheLimit(t *testing.T) {
 	expired := dberr.New(reasons.SnapshotExpired, "the transaction held its snapshot past the limit")
 	s := newSnapshot(1, "k1", "v")
 	tx := New(s, &counter{}, request(t))
-	if err := tx.Scan(nil, []byte("k"), []byte("l"), func(_, _ []byte) error { return nil }); err != nil || tx.Failed() != nil {
-		t.Fatalf("a scan within the limit = %v, and the check after it = %v, want nil", err, tx.Failed())
+	if err := tx.Scan(nil, []byte("k"), []byte("l"), func(_, _ []byte) error { return nil }); err != nil || tx.CheckLive() != nil {
+		t.Fatalf("a scan within the limit = %v, and the check after it = %v, want nil", err, tx.CheckLive())
 	}
 	s.expired = expired
 	if _, _, err := tx.Get(nil, []byte("k1")); err != nil {
 		t.Errorf("a Get before the next check = %v, want the value", err)
 	}
-	wantReason(t, "the check after the statement", tx.Failed(), reasons.SnapshotExpired)
+	wantReason(t, "the check after the statement", tx.CheckLive(), reasons.SnapshotExpired)
 	_, _, err := tx.Get(nil, []byte("k1"))
 	wantReason(t, "a Get after the check", err, reasons.SnapshotExpired)
 	err = tx.Scan(nil, []byte("k"), []byte("l"), func(_, _ []byte) error { return nil })
@@ -310,26 +327,32 @@ func TestTheAccountCountsTheContentOfTheWritesAndTheReads(t *testing.T) {
 	// A large value takes the writes close to their limit, so that later
 	// puts reach it.
 	big := []byte("big")
-	tx.Put(big, make([]byte, account.WritesMax-len(big)-200))
+	if err := tx.Put(big, make([]byte, account.WritesMax-len(big)-200)); err != nil {
+		t.Fatal(err)
+	}
 	recount(t, "the large put", tx)
 	for i := range 2000 {
 		var what string
 		switch op := rng.IntN(5); op {
 		case 0:
 			k, v := key(), make([]byte, rng.IntN(30))
-			tx.Put(k, v)
 			what = fmt.Sprintf("Put(%q) of %d bytes", k, len(v))
+			if err := tx.Put(k, v); err != nil {
+				wantReason(t, what, err, reasons.TxTooLarge)
+			}
 		case 1:
 			k := key()
-			tx.Delete(k)
 			what = fmt.Sprintf("Delete(%q)", k)
+			if err := tx.Delete(k); err != nil {
+				wantReason(t, what, err, reasons.TxTooLarge)
+			}
 		case 2:
 			lower, upper := key(), key()
 			if string(lower) >= string(upper) {
 				continue
 			}
 			what = fmt.Sprintf("DeleteRange(%q, %q)", lower, upper)
-			if err := tx.DeleteRange(lower, upper); err != nil {
+			if err := tx.DeleteRange(lower, opt.Some(upper)); err != nil {
 				wantReason(t, what, err, reasons.TxTooLarge)
 			}
 		case 3:
@@ -346,7 +369,7 @@ func TestTheAccountCountsTheContentOfTheWritesAndTheReads(t *testing.T) {
 			t.Fatalf("after operation %d, %s, the account counts %d bytes of writes and %d bytes of reads, over a limit", i, what, tx.acct.Writes(), tx.acct.ReadRecord())
 		}
 	}
-	wantReason(t, "the transaction after the puts over the limit", tx.Failed(), reasons.TxTooLarge)
+	wantReason(t, "the transaction after the puts over the limit", tx.CheckLive(), reasons.TxTooLarge)
 }
 
 // keyIs is a precondition that holds when the state has the value want at
@@ -407,18 +430,24 @@ func TestTheRequestHoldsTheReadsTheWritesAndTheMarks(t *testing.T) {
 			s := newSnapshot(7, string(checked), "yes")
 			s.catalog = catalog.NewVersions().Take(5)
 			tx := New(s, &counter{highest: 40}, request(t))
-			tx.Statement(0)
+			if _, err := tx.BeginStatement(0); err != nil {
+				t.Fatal(err)
+			}
 			if _, _, err := tx.Get(nil, read); err != nil {
 				t.Fatal(err)
 			}
-			tx.Statement(1)
+			if _, err := tx.BeginStatement(1); err != nil {
+				t.Fatal(err)
+			}
 			tx.UseTable(9, "public", "t")
 			want := []byte("yes")
 			if !c.holds {
 				want = []byte("no")
 			}
 			tx.Require(keyIs{key: checked, want: want})
-			tx.Put(row, []byte("v"))
+			if err := tx.Put(row, []byte("v")); err != nil {
+				t.Fatal(err)
+			}
 			deleteRange(t, tx, []byte("\x7fa"), []byte("\x7fb"))
 			var descriptor []byte
 			if c.newObject {
@@ -427,7 +456,9 @@ func TestTheRequestHoldsTheReadsTheWritesAndTheMarks(t *testing.T) {
 					t.Fatalf("NewObjectID = %d, %v, want 41", id, err)
 				}
 				descriptor = catalog.DescriptorKey(id)
-				tx.Put(descriptor, []byte("d"))
+				if err := tx.Put(descriptor, []byte("d")); err != nil {
+					t.Fatal(err)
+				}
 			}
 			req, failure, err := tx.Request()
 			if err != nil {
@@ -503,7 +534,9 @@ func TestTheRequestOfATransactionWithARecordWritesTheRecord(t *testing.T) {
 			t.Fatal(err)
 		}
 		if writes {
-			tx.Put(row, []byte("v"))
+			if err := tx.Put(row, []byte("v")); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if err := tx.Record(mark, nil); err != nil {
 			t.Fatal(err)
@@ -574,7 +607,9 @@ func TestAStatementRecordsARangeThatItReadsAgainOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	tx.Statement(0)
+	if _, err := tx.BeginStatement(0); err != nil {
+		t.Fatal(err)
+	}
 	for range 3 {
 		scan("a", []byte("c"))
 	}
@@ -592,7 +627,9 @@ func TestAStatementRecordsARangeThatItReadsAgainOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	tx.Statement(1)
+	if _, err := tx.BeginStatement(1); err != nil {
+		t.Fatal(err)
+	}
 	scan("a", []byte("c"))
 	scan("a", []byte("c"))
 	var got []string
@@ -614,7 +651,7 @@ func TestAStatementRecordsARangeThatItReadsAgainOnce(t *testing.T) {
 	recount(t, "the reads", tx)
 	lower, upper := []byte("a"), []byte("c")
 	if n := testing.AllocsPerRun(100, func() {
-		if err := tx.reads.span(1, nil, lower, upper); err != nil {
+		if err := tx.occ.reads.span(1, nil, lower, upper); err != nil {
 			t.Fatal(err)
 		}
 	}); n != 0 {
@@ -629,9 +666,15 @@ func TestAStatementRecordsARangeThatItReadsAgainOnce(t *testing.T) {
 func TestLookupRangeReadsAsScanAndRecordsNoRead(t *testing.T) {
 	s := newSnapshot(1, "a", "1", "b", "2", "c", "3")
 	tx := New(s, &counter{}, request(t))
-	tx.Put([]byte("bb"), []byte("4"))
-	tx.Delete([]byte("c"))
-	tx.Put([]byte("a"), []byte("5"))
+	if err := tx.Put([]byte("bb"), []byte("4")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Delete([]byte("c")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Put([]byte("a"), []byte("5")); err != nil {
+		t.Fatal(err)
+	}
 	read := func(f func(lower, upper []byte, fn func(key, value []byte) error) error) []string {
 		t.Helper()
 		var got []string
@@ -657,7 +700,7 @@ func TestLookupRangeReadsAsScanAndRecordsNoRead(t *testing.T) {
 		t.Errorf("Scan reads %q, and LookupRange %q, want the same keys", scanned, got)
 	}
 	s.expired = dberr.New(reasons.SnapshotExpired, "the transaction held its snapshot past the limit")
-	if tx.Failed() == nil {
+	if tx.CheckLive() == nil {
 		t.Fatal("the check after the expiry passed")
 	}
 	err := tx.LookupRange([]byte("a"), nil, func(_, _ []byte) error { return nil })
@@ -674,9 +717,15 @@ func TestACursorReadsAsLookupRange(t *testing.T) {
 	looked := New(s, &counter{}, request(t))
 	cursed := New(s, &counter{}, request(t))
 	for _, tx := range []*Tx{looked, cursed} {
-		tx.Put([]byte("bb"), []byte("5"))
-		tx.Delete([]byte("c"))
-		tx.Put([]byte("a"), []byte("6"))
+		if err := tx.Put([]byte("bb"), []byte("5")); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Delete([]byte("c")); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Put([]byte("a"), []byte("6")); err != nil {
+			t.Fatal(err)
+		}
 	}
 	c, err := cursed.Cursor()
 	if err != nil {
@@ -748,7 +797,9 @@ func TestTheRecordNamesEachReadByItsSource(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	tx.Statement(0)
+	if _, err := tx.BeginStatement(0); err != nil {
+		t.Fatal(err)
+	}
 	scan(first, "a", "b")
 	if _, _, err := tx.Get(first, []byte("b")); err != nil {
 		t.Fatal(err)
@@ -758,13 +809,17 @@ func TestTheRecordNamesEachReadByItsSource(t *testing.T) {
 	if _, _, err := tx.Get(nil, []byte("e")); err != nil {
 		t.Fatal(err)
 	}
-	tx.Statement(1)
+	if _, err := tx.BeginStatement(1); err != nil {
+		t.Fatal(err)
+	}
 	scan(first, "f", "g")
 	recount(t, "the reads with sources", tx)
 	if first.calls != 2 || second.calls != 1 {
 		t.Errorf("the record asked the first source %d times and the second %d times for their names, want 2 and 1", first.calls, second.calls)
 	}
-	tx.Put([]byte("w"), []byte("1"))
+	if err := tx.Put([]byte("w"), []byte("1")); err != nil {
+		t.Fatal(err)
+	}
 	if _, _, err := tx.Request(); err != nil {
 		t.Fatal(err)
 	}
@@ -801,9 +856,15 @@ func TestTheRecordNamesEachReadByItsSource(t *testing.T) {
 
 func TestScanReverseMergesBufferedWritesAndRecordsReads(t *testing.T) {
 	tx := New(newSnapshot(5, "a", "1", "b", "2", "c", "3", "d", "4", "e", "5"), &counter{}, request(t))
-	tx.Put([]byte("b"), []byte("22"))
-	tx.Put([]byte("c5"), []byte("35"))
-	tx.Delete([]byte("d"))
+	if err := tx.Put([]byte("b"), []byte("22")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Put([]byte("c5"), []byte("35")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Delete([]byte("d")); err != nil {
+		t.Fatal(err)
+	}
 	deleteRange(t, tx, []byte("a"), []byte("b"))
 
 	var got []string
@@ -839,7 +900,9 @@ func TestScanReverseMergesBufferedWritesAndRecordsReads(t *testing.T) {
 	if err := tx2.RecordReadRange(nil, []byte("c"), []byte("e")); err != nil {
 		t.Fatal(err)
 	}
-	tx2.Put([]byte("w"), []byte("1"))
+	if err := tx2.Put([]byte("w"), []byte("1")); err != nil {
+		t.Fatal(err)
+	}
 	req, _, err := tx2.Request()
 	if err != nil {
 		t.Fatal(err)
@@ -859,8 +922,12 @@ func TestAPutOnCommitWritesTheValueOfTheCommitTime(t *testing.T) {
 		return binary.BigEndian.AppendUint64(nil, uint64(at.UnixMicro())), nil
 	}
 	tx := New(newSnapshot(1), &counter{}, request(t))
-	tx.PutOnCommit(key, placeholder, encode)
-	tx.Put(other, []byte("v"))
+	if err := tx.PutOnCommit(key, placeholder, encode); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Put(other, []byte("v")); err != nil {
+		t.Fatal(err)
+	}
 	if v, ok, err := tx.Lookup(key); err != nil || !ok || !bytes.Equal(v, placeholder) {
 		t.Fatalf("Lookup of the put = %q, %v, %v, want the placeholder", v, ok, err)
 	}
@@ -903,14 +970,20 @@ func TestAPutOnCommitWritesTheValueOfTheCommitTime(t *testing.T) {
 func TestAPutOnCommitKeepsItsSize(t *testing.T) {
 	key := catalog.DescriptorKey(9)
 	tx := New(newSnapshot(1), &counter{}, request(t))
-	tx.PutOnCommit(key, []byte("1234"), func(time.Time) ([]byte, error) { return []byte("x"), nil })
-	tx.Put(key, []byte("v"))
+	if err := tx.PutOnCommit(key, []byte("1234"), func(time.Time) ([]byte, error) { return []byte("x"), nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Put(key, []byte("v")); err != nil {
+		t.Fatal(err)
+	}
 	if req, _, err := tx.Request(); err != nil || req.Finalize != nil {
 		t.Fatalf("Request after a put over the put on the commit = %v, with Finalize %v, want none", err, req.Finalize != nil)
 	}
 
 	tx = New(newSnapshot(1), &counter{}, request(t))
-	tx.PutOnCommit(key, []byte("1234"), func(time.Time) ([]byte, error) { return []byte("12345"), nil })
+	if err := tx.PutOnCommit(key, []byte("1234"), func(time.Time) ([]byte, error) { return []byte("12345"), nil }); err != nil {
+		t.Fatal(err)
+	}
 	req, _, err := tx.Request()
 	if err != nil || req.Finalize == nil {
 		t.Fatalf("Request = %v, with Finalize %v", err, req.Finalize != nil)
@@ -925,7 +998,9 @@ func TestAPutOnCommitKeepsItsSize(t *testing.T) {
 func TestAPutOnCommitFillsTheMutationsBuiltAgain(t *testing.T) {
 	key := []byte("\x7fk")
 	tx := New(newSnapshot(3), &counter{}, request(t))
-	tx.PutOnCommit(key, []byte("....."), func(at time.Time) ([]byte, error) { return []byte(at.UTC().Format("05.00")), nil })
+	if err := tx.PutOnCommit(key, []byte("....."), func(at time.Time) ([]byte, error) { return []byte(at.UTC().Format("05.00")), nil }); err != nil {
+		t.Fatal(err)
+	}
 	req, _, err := tx.Request()
 	if err != nil || req.Finalize == nil {
 		t.Fatalf("Request = %v, with Finalize %v", err, req.Finalize != nil)

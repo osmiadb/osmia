@@ -80,7 +80,9 @@ func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, b
 			if _, had := removed[string(ch.Key)]; !had {
 				// The transaction inserted the row and removed it. The
 				// delete of its key stays a write.
-				w.DeleteRow(ch.Key, &rows{t: &t, from: ch.Origin})
+				if err := w.DeleteRow(ch.Key, &rows{t: &t, from: ch.Origin}); err != nil {
+					return err
+				}
 			}
 			continue
 		}

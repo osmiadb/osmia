@@ -18,14 +18,16 @@ import (
 // putFences fences each tenant of idList of the tenant type typeID in tx,
 // with a fence ID whose last byte is the position of the tenant in idList
 // plus 1.
-func putFences(t *testing.T, tx interface{ Put(key, value []byte) }, typeID uint64, idList ...string) {
+func putFences(t *testing.T, tx interface{ Put(key, value []byte) error }, typeID uint64, idList ...string) {
 	t.Helper()
 	for i, id := range idList {
 		key, err := keyspace.TenantFenceKey(keyspace.ForTenant(ids.TenantTypeID(typeID), id))
 		if err != nil {
 			t.Fatal(err)
 		}
-		tx.Put(key, keyspace.EncodeTenantFence(keyspace.TenantFence{FenceID: [16]byte{15: byte(i + 1)}}))
+		if err := tx.Put(key, keyspace.EncodeTenantFence(keyspace.TenantFence{FenceID: [16]byte{15: byte(i + 1)}})); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

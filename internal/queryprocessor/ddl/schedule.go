@@ -29,8 +29,7 @@ func CreateSchedule(tx Txn, ns catalog.ObjectID, name, full string, s *catalog.S
 	if err := putDefinition(tx, s, full); err != nil {
 		return err
 	}
-	tx.Put(catalog.NameKey(ns, name), target)
-	return nil
+	return tx.Put(catalog.NameKey(ns, name), target)
 }
 
 // AlterSchedule writes s, the new settings of the Schedule full, which
@@ -56,9 +55,10 @@ func DropSchedule(tx Txn, ns catalog.ObjectID, name string, id catalog.ObjectID)
 	if _, err := scheduleDef(tx, id); err != nil {
 		return err
 	}
-	tx.Delete(catalog.NameKey(ns, name))
-	tx.Delete(catalog.DescriptorKey(id))
-	return nil
+	if err := tx.Delete(catalog.NameKey(ns, name)); err != nil {
+		return err
+	}
+	return tx.Delete(catalog.DescriptorKey(id))
 }
 
 // scheduleDef returns the definition of the Schedule id, which exists.

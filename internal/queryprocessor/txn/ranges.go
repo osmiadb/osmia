@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
@@ -138,20 +139,24 @@ func build(r Ranges, tables []*catalog.Table) ([]KeySpan, error) {
 }
 
 // DeleteRange removes every key from lower up to upper: the keys at the
-// snapshot, and the keys that tx wrote before the call. A key that tx writes
-// after the call stays. tx keeps lower and upper. The writes of tx count
-// the bytes of lower and upper. It fails, and removes nothing, when upper is
-// nil, and with TX_TOO_LARGE when the writes would grow over their limit.
-func (t *Tx) DeleteRange(lower, upper []byte) error {
-	r, err := NewBoundedSpan(lower, upper)
+// snapshot, and the keys that t wrote before the call. An upper holding none
+// deletes every key from lower on. A key that t writes after the call stays.
+// t keeps lower and upper. The writes of t count the bytes of lower and upper.
+// It fails, and removes nothing, when t failed before, when upper holds nil,
+// and with TX_TOO_LARGE when the writes would grow over their limit.
+func (t *Tx) DeleteRange(lower []byte, upper opt.Val[[]byte]) error {
+	if err := t.acct.Err(); err != nil {
+		return err
+	}
+	r, err := spanOf(lower, upper)
 	if err != nil {
 		return err
 	}
 	if err := t.writes.delRanges(deletion{ranges: []KeySpan{r}}); err != nil {
 		return err
 	}
-	t.dropFloors([]KeySpan{r})
-	t.wrote(r.deleteRange())
+	t.alloc.dropFloors([]KeySpan{r})
+	t.schema.wrote(r.deleteRange())
 	return nil
 }
 
@@ -166,7 +171,7 @@ func (t *Tx) DeleteRange(lower, upper []byte) error {
 // before the call. It fails when t failed before, when r does not build,
 // and with TX_TOO_LARGE when the writes would grow over their limit.
 func (t *Tx) DeleteRanges(r Ranges) error {
-	if err := t.Failed(); err != nil {
+	if err := t.CheckLive(); err != nil {
 		return err
 	}
 	o, err := objects(writesOver{t: t, state: t.snapshot}, t.Catalog())
@@ -180,9 +185,9 @@ func (t *Tx) DeleteRanges(r Ranges) error {
 	if err := t.writes.delRanges(deletion{ranges: ranges, of: r}); err != nil {
 		return err
 	}
-	t.dropFloors(ranges)
+	t.alloc.dropFloors(ranges)
 	for _, m := range ranges {
-		t.wrote(m.deleteRange())
+		t.schema.wrote(m.deleteRange())
 	}
 	return nil
 }

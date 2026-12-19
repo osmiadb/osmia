@@ -107,6 +107,18 @@ func reverseRead(step int, name int32, prefix []byte, rows *bitmap.RoaringBitmap
 	return Read{Step: step, Kind: kind, Object: object, Lower: span.Start, Upper: span.End, name: name, prefix: prefix, rows: rows}
 }
 
+// occReadSet holds the recorded OCC reads, preconditions, and last-request
+// check state of a transaction.
+type occReadSet struct {
+	reads         readSet
+	preconditions []Required
+	// checked holds the reads of the checks of preconditions at the last
+	// request, and onlyRecord is true when that request read the record of
+	// the idempotency key alone.
+	checked    []Read
+	onlyRecord bool
+}
+
 // readSet is the record of the reads of a transaction, in the order of the
 // reads. It keeps each read as its own range, and never merges two. A
 // statement that reads one range several times, as a join does for each row

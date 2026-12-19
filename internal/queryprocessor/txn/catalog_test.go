@@ -64,7 +64,9 @@ func TestTheCatalogIsDecodedOnceForEachVersion(t *testing.T) {
 
 	first := snapshotAt()
 	tx := New(first, &counter{highest: 30}, request(t))
-	tx.Put([]byte("\x7frow"), []byte("v"))
+	if err := tx.Put([]byte("\x7frow"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
 	if id := tableIn(t, tx.Catalog(), "t"); id != 20 || first.gets != 2 {
 		t.Fatalf("the first use of t gives the table %d after %d reads, want 20 after 2", id, first.gets)
 	}
@@ -77,7 +79,9 @@ func TestTheCatalogIsDecodedOnceForEachVersion(t *testing.T) {
 	own := New(snapshotAt(), &counter{}, request(t))
 	kv := catalogOf(t, "u", 31)
 	for i := 0; i < len(kv); i += 2 {
-		own.Put([]byte(kv[i]), []byte(kv[i+1]))
+		if err := own.Put([]byte(kv[i]), []byte(kv[i+1])); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if id := tableIn(t, own.Catalog(), "u"); id != 31 {
 		t.Errorf("the transaction that created u finds the table %d, want 31", id)
@@ -103,16 +107,30 @@ func TestARequestChangesTheCatalogWhenItWritesAKeyOfTheCatalog(t *testing.T) {
 		// when the transaction reads its catalog from its writes.
 		changes, own bool
 	}{
-		{"a row", func(t *testing.T, tx *Tx) { tx.Put([]byte("\x7frow"), []byte("v")) }, false, false},
+		{"a row", func(t *testing.T, tx *Tx) {
+			if err := tx.Put([]byte("\x7frow"), []byte("v")); err != nil {
+				t.Fatal(err)
+			}
+		}, false, false},
 		{"a delete of the rows of a table", func(t *testing.T, tx *Tx) {
 			rows := tablekey.TableRowGroupSpan(20)
 			deleteRange(t, tx, rows.Start, rows.End)
 		}, false, false},
-		{"a name", func(t *testing.T, tx *Tx) { tx.Put(catalog.NameKey(catalog.PublicID, "t"), []byte("v")) }, true, true},
-		{"a delete of a definition", func(t *testing.T, tx *Tx) { tx.Delete(catalog.DescriptorKey(20)) }, true, true},
+		{"a name", func(t *testing.T, tx *Tx) {
+			if err := tx.Put(catalog.NameKey(catalog.PublicID, "t"), []byte("v")); err != nil {
+				t.Fatal(err)
+			}
+		}, true, true},
+		{"a delete of a definition", func(t *testing.T, tx *Tx) {
+			if err := tx.Delete(catalog.DescriptorKey(20)); err != nil {
+				t.Fatal(err)
+			}
+		}, true, true},
 		{"a delete of the range of the definitions", func(t *testing.T, tx *Tx) { deleteRange(t, tx, keys.Descriptor.Tag(), keys.Descriptor.End()) }, true, true},
 		{"the mark of the counter of the IDs", func(t *testing.T, tx *Tx) {
-			tx.Put([]byte("\x7frow"), []byte("v"))
+			if err := tx.Put([]byte("\x7frow"), []byte("v")); err != nil {
+				t.Fatal(err)
+			}
 			if _, err := tx.NewObjectID(); err != nil {
 				t.Fatal(err)
 			}
@@ -128,8 +146,8 @@ func TestARequestChangesTheCatalogWhenItWritesAKeyOfTheCatalog(t *testing.T) {
 			if req.ChangesCatalog != c.changes {
 				t.Errorf("the request with %s changes the catalog %t, want %t", c.name, req.ChangesCatalog, c.changes)
 			}
-			if tx.wroteCatalog != c.own {
-				t.Errorf("the transaction with %s reads its catalog from its writes %t, want %t", c.name, tx.wroteCatalog, c.own)
+			if tx.WroteCatalog() != c.own {
+				t.Errorf("the transaction with %s reads its catalog from its writes %t, want %t", c.name, tx.WroteCatalog(), c.own)
 			}
 		})
 	}

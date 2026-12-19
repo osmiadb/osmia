@@ -423,12 +423,12 @@ func rowIDState(t *testing.T, m *bitmapMemTxn, tbl Table) map[string]uint64 {
 			if id == 0 {
 				t.Fatalf("the row %x has no row ID", k)
 			}
-			idList[k] = id
+			idList[k] = uint64(id)
 			_, kt, pk, err := tablekey.DecodeTableRowPrefix([]byte(k), ids.TenantTypeID(tbl.Def.TenantTypeID()))
 			if err != nil {
 				t.Fatal(err)
 			}
-			mapKey, err := tablekey.RowIdMapKey(tbl.Def.ID, kt, ids.RowID(id))
+			mapKey, err := tablekey.RowIdMapKey(tbl.Def.ID, kt, id)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -636,7 +636,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 	}
 
 	// Verify ARRAY[] wrote 0x01 with count 0 and NO 0x00 bit.
-	rev2Key, _ := tablekey.BitmapReverseKey(22, 3, kt, ids.RowID(r2.RowID()))
+	rev2Key, _ := tablekey.BitmapReverseKey(22, 3, kt, r2.RowID())
 	rev2Val, ok := m.keys[string(rev2Key)]
 	if !ok {
 		t.Fatal("ARRAY[] missing 0x01 reverse entry")
@@ -651,7 +651,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ch.Contains(tablekey.BitmapChunkOffset(ids.RowID(r2.RowID()))) {
+		if ch.Contains(tablekey.BitmapChunkOffset(r2.RowID())) {
 			t.Fatal("ARRAY[] row unexpectedly set a 0x00 bit")
 		}
 		return nil
@@ -667,7 +667,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 	if r1Upd.RowID() != r1.RowID() {
 		t.Fatalf("UPDATE changed rowID from %d to %d", r1.RowID(), r1Upd.RowID())
 	}
-	map1Key, _ := tablekey.RowIdMapKey(22, kt, ids.RowID(r1.RowID()))
+	map1Key, _ := tablekey.RowIdMapKey(22, kt, r1.RowID())
 	if m.puts[string(map1Key)] != 0 {
 		t.Fatal("same-PK UPDATE unexpectedly rewrote row_id_map")
 	}
@@ -744,7 +744,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 	if _, exists := m.keys[string(map1Key)]; exists {
 		t.Fatal("DELETE left row_id_map behind")
 	}
-	rev1Status, _ := tablekey.BitmapReverseKey(22, 1, kt, ids.RowID(r1Moved.RowID()))
+	rev1Status, _ := tablekey.BitmapReverseKey(22, 1, kt, r1Moved.RowID())
 	if _, exists := m.keys[string(rev1Status)]; exists {
 		t.Fatal("DELETE left 0x01 reverse entry behind")
 	}
@@ -784,7 +784,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 		if err := Apply(m, statement(t), &tbl, "UPDATE", Change{Old: r3, New: r3Upd}); err != nil {
 			t.Fatal(err)
 		}
-		staleKey, _ := tablekey.BitmapForwardKey(22, 1, kt, tablekey.BitmapOf(tablekey.String("new")), tablekey.BitmapChunkID(ids.RowID(r3.RowID())))
+		staleKey, _ := tablekey.BitmapForwardKey(22, 1, kt, tablekey.BitmapOf(tablekey.String("new")), tablekey.BitmapChunkID(r3.RowID()))
 		if _, ok := m.keys[string(staleKey)]; !ok {
 			t.Fatal("entry_kept_on_update defect did not preserve stale 0x00 bitmap chunk")
 		}
@@ -827,7 +827,7 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 				if err := Apply(m, statement(t), &tbl, "VALUES", Change{New: r}); err != nil {
 					t.Fatal(err)
 				}
-				allRows = append(allRows, modelRow{id: id, rowID: r.RowID(), status: st, score: sc, tags: tg})
+				allRows = append(allRows, modelRow{id: id, rowID: uint64(r.RowID()), status: st, score: sc, tags: tg})
 				id++
 			}
 		}

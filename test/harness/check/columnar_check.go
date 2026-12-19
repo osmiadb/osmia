@@ -416,7 +416,7 @@ func checkFileRow(v *statemachine.View, tbl access.Table, t *colTenantState, r *
 	if err != nil {
 		return false, err
 	}
-	if rowID != r.rowID {
+	if uint64(rowID) != r.rowID {
 		add("CL-1", "a .cpart file holds the row %d of the tenant %s, with the key %x, whose row in the KV Store has the Row ID %d", r.rowID, describeTenantOf(t.tn), key, rowID)
 		return false, nil
 	}
@@ -535,7 +535,7 @@ func readTableParts(v *statemachine.View, def *catalog.Table) ([]filePart, error
 					if si < 0 {
 						return nil, fmt.Errorf("the row %d of the Row Group %d of the .cpart file %x is in no span of a tenant", at, rg, f.hash)
 					}
-					r := &fileRow{part: f.hash, enc: string(spans[si].EncTenant), rowID: b.RowIDs[i], pk: slices.Clone(b.PKs.At(i)), kvBytes: b.KVBytes[i], values: map[uint64]projValue{}}
+					r := &fileRow{part: f.hash, enc: string(spans[si].EncTenant), rowID: uint64(b.RowIDs[i]), pk: slices.Clone(b.PKs.At(i)), kvBytes: b.KVBytes[i], values: map[uint64]projValue{}}
 					for _, vec := range b.Cols {
 						if vec.Kind != colpart.KindInvalid {
 							r.values[uint64(vec.ID)] = vecValue(vec, i)

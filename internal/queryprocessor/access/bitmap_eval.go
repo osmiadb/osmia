@@ -665,7 +665,7 @@ func (ev *bitmapEvaluator) narrowByReverse(acc *trackedBitmap, e RangePred) (err
 			enc []byte
 			n   int
 		)
-		if enc, n, loopErr = rc.value(rid); loopErr != nil {
+		if enc, n, loopErr = rc.value(ids.RowID(rid)); loopErr != nil {
 			return false
 		}
 		ev.scannedBytes += int64(n)
@@ -1341,7 +1341,7 @@ func (ev *bitmapEvaluator) evalPK(e PKPred, needTrue, needFalse bool) (bitmapEva
 					if rowID == 0 {
 						return fmt.Errorf("PKPred on table %d: table_row value has no row ID prefix", ev.t.Def.ID)
 					}
-					trueBM.bm.Add(rowID)
+					trueBM.bm.Add(uint64(rowID))
 					return trueBM.sync()
 				})
 			})

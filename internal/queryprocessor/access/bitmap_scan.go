@@ -168,7 +168,7 @@ func ScanBitmap(tx Reader, acct *account.Statement, t Table, opts BitmapScanOpti
 			return err
 		}
 	}
-	fetchAndEmit := func(rowID uint64) (bool, error) {
+	fetchAndEmit := func(rowID ids.RowID) (bool, error) {
 		if cover != nil {
 			row, size, err := cover.row(tx, opts.RowSource, rowID, nil, nil)
 			if err != nil {
@@ -179,7 +179,7 @@ func ScanBitmap(tx Reader, acct *account.Statement, t Table, opts BitmapScanOpti
 			}
 			return fn(row, size)
 		}
-		mapKey, err := tablekey.RowIdMapKey(tableID, kt, ids.RowID(rowID))
+		mapKey, err := tablekey.RowIdMapKey(tableID, kt, rowID)
 		if err != nil {
 			return false, err
 		}
@@ -220,7 +220,7 @@ func ScanBitmap(tx Reader, acct *account.Statement, t Table, opts BitmapScanOpti
 		return streamLazyLinkOrigin(tx, acct, t, kt, st.probes, fetchAndEmit, fn)
 	}
 
-	probesMatchRowID := func(rowID uint64) (bool, error) {
+	probesMatchRowID := func(rowID ids.RowID) (bool, error) {
 		for _, p := range st.probes {
 			ok, err := p.probeRowID(tx, acct, rowID, nil, nil)
 			if err != nil || !ok {
@@ -234,7 +234,8 @@ func ScanBitmap(tx Reader, acct *account.Statement, t Table, opts BitmapScanOpti
 		return scanBitmapColumnar(tx, acct, t, kt, opts, st.localBM.bm, probesMatchRowID, fetchAndEmit, fn)
 	}
 	var loopErr error
-	st.localBM.bm.ForEach(func(rowID uint64) bool {
+	st.localBM.bm.ForEach(func(raw uint64) bool {
+		rowID := ids.RowID(raw)
 		ok, err := probesMatchRowID(rowID)
 		if err != nil {
 			loopErr = err
@@ -266,7 +267,7 @@ func streamLazyLinkOrigin(
 	t Table,
 	kt keyspace.Tenant,
 	probes []*lazyLinkProbe,
-	fetchAndEmit func(rowID uint64) (bool, error),
+	fetchAndEmit func(rowID ids.RowID) (bool, error),
 	fn func(row Row, size int) (bool, error),
 ) error {
 	p0 := probes[0]
@@ -398,7 +399,7 @@ func streamLazyLinkOrigin(
 					if pi == 0 {
 						known = &colVal
 					}
-					ok, err := probes[pi].probeRowID(tx, acct, uint64(rid), known, nil)
+					ok, err := probes[pi].probeRowID(tx, acct, rid, known, nil)
 					if err != nil {
 						loopErr = err
 						return false
@@ -407,7 +408,7 @@ func streamLazyLinkOrigin(
 						return true
 					}
 				}
-				more, err := fetchAndEmit(uint64(rid))
+				more, err := fetchAndEmit(rid)
 				if err != nil {
 					loopErr = err
 					return false

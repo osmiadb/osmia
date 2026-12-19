@@ -18,7 +18,7 @@ func fill(b *ColBatch, n int, str []byte, cols map[uint64]Kind) {
 	b.Reset()
 	b.Len = n
 	for i := range n {
-		b.RowIDs = append(b.RowIDs, uint64(i+1))
+		b.RowIDs = append(b.RowIDs, ids.RowID(i+1))
 		b.PKs.Append(str)
 		b.KVBytes = append(b.KVBytes, uint32(i))
 	}

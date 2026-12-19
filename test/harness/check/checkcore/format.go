@@ -774,7 +774,7 @@ func DecodeRowValues(t *catalog.Table, key, value []byte) (string, []history.Val
 	if err != nil {
 		return "", nil, 0, err
 	}
-	return text, row, rowID, nil
+	return text, row, uint64(rowID), nil
 }
 
 // OriginValue returns the value that the rows from before the column c, which

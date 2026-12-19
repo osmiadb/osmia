@@ -100,8 +100,8 @@ func checkTableBitmapState(t *testing.T, when string, state kv.Reader, name stri
 			if err != nil {
 				return err
 			}
-			wantCounters[string(ctr)] = max(wantCounters[string(ctr)], rowID)
-			off := tablekey.BitmapChunkOffset(ids.RowID(rowID))
+			wantCounters[string(ctr)] = max(wantCounters[string(ctr)], uint64(rowID))
+			off := tablekey.BitmapChunkOffset(rowID)
 			for _, fk := range be.ForwardKeys {
 				wantFwd[string(fk)] = append(wantFwd[string(fk)], off)
 			}
@@ -388,7 +388,7 @@ func rowIDsOf(t *testing.T, state kv.Reader, name string) map[int64]uint64 {
 		if err != nil {
 			return err
 		}
-		got[values[pos].AsInt64()] = rowID
+		got[values[pos].AsInt64()] = uint64(rowID)
 		return nil
 	}); err != nil {
 		t.Fatal(err)

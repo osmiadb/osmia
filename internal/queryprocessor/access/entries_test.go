@@ -100,7 +100,7 @@ func encoded(t *testing.T, tbl Table, values []types.Value) *Row {
 
 // stored returns the value of the row r with the row ID id, as a table with
 // row IDs stores it.
-func stored(r *Row, id uint64) []byte { return prependRowID(r.value, id) }
+func stored(r *Row, id uint64) []byte { return prependRowID(r.value, ids.RowID(id)) }
 
 // storedRow returns the row of tbl with the values values as tx stores it,
 // with its row ID, as a scan gives it.

@@ -245,7 +245,7 @@ func (r *rowGroupReader) read(dst *colpart.ColBatch, start, n int, cols []ids.Co
 		if b, err = r.p.load(r.rg, sysRowID, true); err != nil {
 			return err
 		}
-		dst.RowIDs = append(dst.RowIDs, b.u64[start:start+n]...)
+		dst.RowIDs = append(dst.RowIDs, b.rowIDs[start:start+n]...)
 	}
 	if sys&colpart.SysPKs != 0 {
 		if b, err = r.p.load(r.rg, sysPK, true); err != nil {
@@ -295,7 +295,7 @@ func (r *rowGroupReader) consecutiveRowIDs(dst *colpart.ColBatch, start, n int) 
 			return false
 		}
 		for i := max(lo, start); i < min(hi, end); i++ {
-			dst.RowIDs = append(dst.RowIDs, uint64(s.MinRowID)+uint64(i-lo))
+			dst.RowIDs = append(dst.RowIDs, s.MinRowID+ids.RowID(i-lo))
 		}
 	}
 	if len(dst.RowIDs) != n {
@@ -402,8 +402,8 @@ func (p *part) decode(rg int, col uint64) (*block, error) {
 	}
 	if c == codecRowID {
 		for _, s := range meta.spans {
-			rowIDs := b.u64[s.StartRow : s.StartRow+s.RowCount]
-			if ids.RowID(rowIDs[0]) != s.MinRowID || ids.RowID(rowIDs[len(rowIDs)-1]) != s.MaxRowID {
+			rowIDs := b.rowIDs[s.StartRow : s.StartRow+s.RowCount]
+			if rowIDs[0] != s.MinRowID || rowIDs[len(rowIDs)-1] != s.MaxRowID {
 				return nil, fmt.Errorf("the Row IDs of a tenant go from %d to %d, and the directory names %d to %d", rowIDs[0], rowIDs[len(rowIDs)-1], s.MinRowID, s.MaxRowID)
 			}
 			for j := 1; j < len(rowIDs); j++ {

@@ -191,7 +191,7 @@ func (ev *bitmapEvaluator) uniqueRowsInto(ent *entryKeys, dst *trackedBitmap) fu
 		if rowID == 0 {
 			return fmt.Errorf("UniquePred on table %d: table_row value has no row ID prefix", ev.t.Def.ID)
 		}
-		dst.bm.Add(rowID)
+		dst.bm.Add(uint64(rowID))
 		return dst.sync()
 	}
 }

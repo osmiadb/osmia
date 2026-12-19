@@ -13,6 +13,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
 )
 
 // codec is the encoding of the values of a column chunk: one for each Kind
@@ -122,13 +123,14 @@ type block struct {
 	nulls, oversized          bitset
 	nullCount, oversizedCount int
 
-	bools []bool
-	i64   []int64
-	u64   []uint64
-	f64   []float64
-	dec   []colpart.Decimal128
-	b16   [][16]byte
-	strs  []strRef
+	bools  []bool
+	i64    []int64
+	u64    []uint64
+	rowIDs []ids.RowID
+	f64    []float64
+	dec    []colpart.Decimal128
+	b16    [][16]byte
+	strs   []strRef
 	// strData holds the bytes of strs.
 	strData []byte
 
@@ -154,7 +156,7 @@ const blockOverhead = 512 + 2*len(bitset{})*8
 // memSize returns the bytes that b counts for in a cache.
 func (b *block) memSize() int64 {
 	n := int64(blockOverhead)
-	n += int64(cap(b.bools)) + 8*int64(cap(b.i64)+cap(b.u64)+cap(b.f64))
+	n += int64(cap(b.bools)) + 8*int64(cap(b.i64)+cap(b.u64)+cap(b.rowIDs)+cap(b.f64))
 	n += 16 * int64(cap(b.dec)+cap(b.b16))
 	n += 8*int64(cap(b.strs)+cap(b.dict)) + int64(cap(b.strData)) + 4*int64(cap(b.ends)) + 2*int64(cap(b.order))
 	return n
@@ -203,8 +205,8 @@ func appendBlock(dst []byte, b *block) ([]byte, error) {
 		return appendFoR(dst, vs), nil
 	case codecRowID:
 		vs := make([]uint64, b.rows)
-		var prev uint64
-		for i, v := range b.u64[:b.rows] {
+		var prev ids.RowID
+		for i, v := range b.rowIDs[:b.rows] {
 			d := int64(v - prev)
 			vs[i] = uint64(d<<1) ^ uint64(d>>63)
 			prev = v
@@ -371,12 +373,12 @@ func decodeBlock(raw []byte, c codec, rows int, dst *block) error {
 		if err != nil {
 			return err
 		}
-		dst.u64 = grow(dst.u64, rows)
+		dst.rowIDs = grow(dst.rowIDs, rows)
 		var prev uint64
 		for i := range n {
 			z := f.next()
 			prev += uint64(int64(z>>1) ^ -int64(z&1))
-			dst.u64[i] = prev
+			dst.rowIDs[i] = ids.RowID(prev)
 		}
 	case codecFloat64:
 		if dst.f64, err = decodeFloats(b, n, rows, dst.f64); err != nil {

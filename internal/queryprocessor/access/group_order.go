@@ -314,8 +314,8 @@ func (w *GroupOrderWalker) pkPasses(pk []byte) bool {
 
 // lookupPK reads the row_id_map entry of rid on tableID/kt without recording
 // an OCC read.
-func (w *GroupOrderWalker) lookupPK(tableID ids.ObjectID, kt keyspace.Tenant, rid uint64, scanName string) (mapKey, pk []byte, err error) {
-	mapKey, err = tablekey.RowIdMapKey(tableID, kt, ids.RowID(rid))
+func (w *GroupOrderWalker) lookupPK(tableID ids.ObjectID, kt keyspace.Tenant, rid ids.RowID, scanName string) (mapKey, pk []byte, err error) {
+	mapKey, err = tablekey.RowIdMapKey(tableID, kt, rid)
 	if err != nil {
 		return nil, nil, err
 	}

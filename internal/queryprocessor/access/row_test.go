@@ -8,6 +8,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -262,7 +263,7 @@ func FuzzDecodeRow(f *testing.F) {
 	r := rand.New(rand.NewPCG(seed, 4))
 	for range 8 {
 		// Half of the seeds have the row ID prefix.
-		key, value, err := tbl.EncodeRowWithID(randomRow(r, tbl), r.Uint64N(2)*(r.Uint64()>>1+1))
+		key, value, err := tbl.EncodeRowWithID(randomRow(r, tbl), ids.RowID(r.Uint64N(2)*(r.Uint64()>>1+1)))
 		if err != nil {
 			f.Fatalf("EncodeRowWithID: %v", err)
 		}

@@ -410,8 +410,8 @@ type colTenant struct {
 	kt         keyspace.Tenant
 	prefix     []byte
 	enc        []byte
-	sealed     uint64
-	purgedUpTo uint64
+	sealed     ids.RowID
+	purgedUpTo ids.RowID
 	marks      *bitmap.RoaringBitmap
 	// dirty holds the primary keys of the rows that the transaction wrote,
 	// after the tenant part of their keys, and puts those that it put.
@@ -445,7 +445,7 @@ func (c *colScan) openTenant(kt keyspace.Tenant) (*colTenant, error) {
 	if err != nil {
 		return nil, err
 	}
-	ct := &colTenant{view: view, kt: kt, prefix: prefix, enc: prefix[len(tablekey.TableRowGroupSpan(id).Start):], sealed: wm.GetSealedRowId(), purgedUpTo: wm.GetPurgedUpToRowId()}
+	ct := &colTenant{view: view, kt: kt, prefix: prefix, enc: prefix[len(tablekey.TableRowGroupSpan(id).Start):], sealed: ids.RowID(wm.GetSealedRowId()), purgedUpTo: ids.RowID(wm.GetPurgedUpToRowId())}
 	span, err := tablekey.TableRowSpan(id, kt.Scope())
 	if err != nil {
 		return nil, err
@@ -497,8 +497,8 @@ func HasRows(tx Reader, t Table) (bool, error) {
 
 // clean reports whether the file that holds the Row ID r has the row of the
 // state: r is sealed, after the purge, and not marked.
-func (ct *colTenant) clean(r uint64) bool {
-	return r > ct.purgedUpTo && r <= ct.sealed && !ct.marks.Contains(r)
+func (ct *colTenant) clean(r ids.RowID) bool {
+	return r > ct.purgedUpTo && r <= ct.sealed && !ct.marks.Contains(uint64(r))
 }
 
 // tenant reads the rows of the tenant kt and calls fn with each, as
@@ -530,7 +530,8 @@ func (c *colScan) tenant(kt keyspace.Tenant, fn func(row Row, size int) (bool, e
 	}
 	// The marked rows, in the state of the transaction.
 	var loopErr error
-	ct.marks.ForEach(func(r uint64) bool {
+	ct.marks.ForEach(func(raw uint64) bool {
+		r := ids.RowID(raw)
 		if r <= ct.purgedUpTo {
 			return true
 		}
@@ -544,7 +545,7 @@ func (c *colScan) tenant(kt keyspace.Tenant, fn func(row Row, size int) (bool, e
 		return more, loopErr
 	}
 	// The rows of the hot tail, and the rows that the transaction inserted.
-	lower, err := tablekey.RowIdMapKey(c.t.Def.ID, kt, ids.RowID(ct.sealed+1))
+	lower, err := tablekey.RowIdMapKey(c.t.Def.ID, kt, ct.sealed+1)
 	if err != nil {
 		return false, err
 	}
@@ -636,8 +637,8 @@ func (c *colScan) kvRow(key, value []byte, fn func(row Row, size int) (bool, err
 // mapped reads the row whose Row ID is r through the row_id_map, in the
 // state of the transaction, without a record of a read, and calls fn with
 // it. The row is gone when the row_id_map has no key of r.
-func (c *colScan) mapped(ct *colTenant, r uint64, fn func(row Row, size int) (bool, error)) (bool, error) {
-	mapKey, err := tablekey.RowIdMapKey(c.t.Def.ID, ct.kt, ids.RowID(r))
+func (c *colScan) mapped(ct *colTenant, r ids.RowID, fn func(row Row, size int) (bool, error)) (bool, error) {
+	mapKey, err := tablekey.RowIdMapKey(c.t.Def.ID, ct.kt, r)
 	if err != nil {
 		return false, err
 	}
@@ -687,7 +688,7 @@ func (c *colScan) groups(ct *colTenant) ([]colGroup, error) {
 	var out []colGroup
 	for ; ix.next < len(ix.spans) && at(ix.next) == 0; ix.next++ {
 		g := ix.spans[ix.next]
-		if max(uint64(g.sp.MinRowID), ct.purgedUpTo+1) > min(uint64(g.sp.MaxRowID), ct.sealed) {
+		if max(g.sp.MinRowID, ct.purgedUpTo+1) > min(g.sp.MaxRowID, ct.sealed) {
 			continue
 		}
 		out = append(out, g)
@@ -1031,7 +1032,7 @@ const wideKVRows = 64
 // the others with fetch, in the order of their Row IDs, or, when opts is
 // Unordered and they are many, in one pass over the rows of the tenant in
 // the KV Store, in the order of the keys.
-func scanBitmapColumnar(tx Reader, acct *account.Statement, t Table, kt keyspace.Tenant, opts BitmapScanOptions, bm *bitmap.RoaringBitmap, probe func(rowID uint64) (bool, error), fetch func(rowID uint64) (bool, error), fn func(row Row, size int) (bool, error)) error {
+func scanBitmapColumnar(tx Reader, acct *account.Statement, t Table, kt keyspace.Tenant, opts BitmapScanOptions, bm *bitmap.RoaringBitmap, probe func(rowID ids.RowID) (bool, error), fetch func(rowID ids.RowID) (bool, error), fn func(row Row, size int) (bool, error)) error {
 	c := newColScan(tx, acct, t, opts.RowSource, opts.Columnar)
 	ct, err := c.openTenant(kt)
 	switch {
@@ -1041,7 +1042,7 @@ func scanBitmapColumnar(tx Reader, acct *account.Statement, t Table, kt keyspace
 		return err
 	}
 	// files reports whether the files hold the row of the candidate r.
-	files := func(r uint64) bool { return ct != nil && ct.clean(r) }
+	files := func(r ids.RowID) bool { return ct != nil && ct.clean(r) }
 	wide := false
 	if opts.Unordered {
 		if wide, err = c.wide(ct, kt, bm); err != nil {
@@ -1051,7 +1052,8 @@ func scanBitmapColumnar(tx Reader, acct *account.Statement, t Table, kt keyspace
 	cur := &colCursor{c: c, ct: ct}
 	var loopErr error
 	more := true
-	bm.ForEach(func(r uint64) bool {
+	bm.ForEach(func(raw uint64) bool {
+		r := ids.RowID(raw)
 		if !files(r) && wide {
 			return true
 		}
@@ -1082,7 +1084,7 @@ func scanBitmapColumnar(tx Reader, acct *account.Statement, t Table, kt keyspace
 		}
 		// The first pass read each candidate that the files hold: from the
 		// files, or with fetch when the transaction wrote its key.
-		if !bm.Contains(r) || files(r) {
+		if !bm.Contains(uint64(r)) || files(r) {
 			return nil
 		}
 		ok, err := probe(r)
@@ -1127,8 +1129,9 @@ func (c *colScan) wide(ct *colTenant, kt keyspace.Tenant, bm *bitmap.RoaringBitm
 	kv := bm.Cardinality()
 	unsealed := highest
 	if ct != nil {
-		marked, inFiles := uint64(0), bm.CountRange(ct.purgedUpTo+1, ct.sealed+1)
-		ct.marks.ForEach(func(r uint64) bool {
+		marked, inFiles := uint64(0), bm.CountRange(uint64(ct.purgedUpTo+1), uint64(ct.sealed+1))
+		ct.marks.ForEach(func(raw uint64) bool {
+			r := ids.RowID(raw)
 			if r <= ct.purgedUpTo {
 				return true
 			}
@@ -1136,13 +1139,13 @@ func (c *colScan) wide(ct *colTenant, kt keyspace.Tenant, bm *bitmap.RoaringBitm
 				return false
 			}
 			marked++
-			if bm.Contains(r) {
+			if bm.Contains(raw) {
 				inFiles--
 			}
 			return true
 		})
 		kv -= inFiles
-		unsealed = highest - min(highest, ct.sealed) + marked
+		unsealed = highest - min(highest, uint64(ct.sealed)) + marked
 	}
 	return kv >= wideKVRows && 4*kv >= unsealed, nil
 }
@@ -1150,8 +1153,8 @@ func (c *colScan) wide(ct *colTenant, kt keyspace.Tenant, bm *bitmap.RoaringBitm
 // recordRow records the reads of the row of the Row ID r of the tenant kt,
 // whose key is key: the key of its row_id_map and its key, as a scan of the
 // candidates of a bitmap reads them.
-func (c *colScan) recordRow(kt keyspace.Tenant, r uint64, key []byte) error {
-	mapKey, err := tablekey.RowIdMapKey(c.t.Def.ID, kt, ids.RowID(r))
+func (c *colScan) recordRow(kt keyspace.Tenant, r ids.RowID, key []byte) error {
+	mapKey, err := tablekey.RowIdMapKey(c.t.Def.ID, kt, r)
 	if err != nil {
 		return err
 	}
@@ -1181,7 +1184,7 @@ type colCursor struct {
 // emit passes the row of the candidate r, which the files hold, to fn, with
 // the record of its reads. It reads the row with fetch when the transaction
 // wrote its key, or when the files do not have it.
-func (cur *colCursor) emit(r uint64, fetch func(rowID uint64) (bool, error), fn func(row Row, size int) (bool, error)) (bool, error) {
+func (cur *colCursor) emit(r ids.RowID, fetch func(rowID ids.RowID) (bool, error), fn func(row Row, size int) (bool, error)) (bool, error) {
 	c, ct := cur.c, cur.ct
 	i, ok, err := cur.seek(r)
 	if err != nil {
@@ -1208,7 +1211,7 @@ func (cur *colCursor) emit(r uint64, fetch func(rowID uint64) (bool, error), fn 
 
 // seek moves the cursor to the batch that holds the Row ID r, and returns
 // the row of r in it. ok is false when no file has r.
-func (cur *colCursor) seek(r uint64) (i int, ok bool, err error) {
+func (cur *colCursor) seek(r ids.RowID) (i int, ok bool, err error) {
 	c, ct := cur.c, cur.ct
 	if !cur.open {
 		if cur.groups, err = c.groups(ct); err != nil {
@@ -1222,7 +1225,7 @@ func (cur *colCursor) seek(r uint64) (i int, ok bool, err error) {
 			i, ok := slices.BinarySearch(b.RowIDs[:b.Len], r)
 			return i, ok, nil
 		}
-		if cur.reader != nil && cur.next < int(cur.sp.StartRow+cur.sp.RowCount) && uint64(cur.sp.MaxRowID) >= r {
+		if cur.reader != nil && cur.next < int(cur.sp.StartRow+cur.sp.RowCount) && cur.sp.MaxRowID >= r {
 			n := min(colpart.MaxBatchRows, int(cur.sp.StartRow+cur.sp.RowCount)-cur.next)
 			if err := cur.reader.Read(b, cur.next, n, c.cols, colpart.SysAll); err != nil {
 				return 0, false, err
@@ -1249,14 +1252,14 @@ func (cur *colCursor) seek(r uint64) (i int, ok bool, err error) {
 // advance moves the cursor to the next Row Group with rows of the tenant
 // whose Row IDs reach r, and reports whether it found one. It skips the
 // Row Groups whose rows are all before r, without a read.
-func (cur *colCursor) advance(r uint64) bool {
+func (cur *colCursor) advance(r ids.RowID) bool {
 	for cur.gi+1 < len(cur.groups) {
 		g := cur.groups[cur.gi+1]
-		if uint64(g.sp.MaxRowID) < r {
+		if g.sp.MaxRowID < r {
 			cur.gi++
 			continue
 		}
-		if uint64(g.sp.MinRowID) > r {
+		if g.sp.MinRowID > r {
 			// The Row Groups after this one hold later Row IDs: r is in no
 			// file. Stay before the Row Group for the next candidate.
 			return false

@@ -204,7 +204,7 @@ type originTie interface {
 }
 
 type bitmapOriginTie struct {
-	rowID   uint64
+	rowID   ids.RowID
 	mapKey  []byte
 	pkBytes []byte
 }
@@ -342,7 +342,7 @@ func (r *crossLinkTieResolver) recordTieLookaheadRead(h *groupHeader, tie origin
 	return nil
 }
 
-func (r *crossLinkTieResolver) probesMatchTie(tie originTie, probeBytes *int64) (matched bool, decodedValues []types.Value, decodedRID uint64, err error) {
+func (r *crossLinkTieResolver) probesMatchTie(tie originTie, probeBytes *int64) (matched bool, decodedValues []types.Value, decodedRID ids.RowID, err error) {
 	switch t := tie.(type) {
 	case bitmapOriginTie:
 		for _, p := range r.lazyProbes {
@@ -375,7 +375,7 @@ func (r *crossLinkTieResolver) probesMatchTie(tie originTie, probeBytes *int64) 
 	}
 }
 
-func (r *crossLinkTieResolver) lookupOriginRow(rowID uint64, pkBytes []byte) (rowKey, rowVal []byte, err error) {
+func (r *crossLinkTieResolver) lookupOriginRow(rowID ids.RowID, pkBytes []byte) (rowKey, rowVal []byte, err error) {
 	rowKey = make([]byte, len(r.originRowPrefix)+len(pkBytes))
 	copy(rowKey, r.originRowPrefix)
 	copy(rowKey[len(r.originRowPrefix):], pkBytes)
@@ -395,7 +395,7 @@ func (r *crossLinkTieResolver) processTie(h *groupHeader, tie originTie) error {
 	}
 	var (
 		decodedValues []types.Value
-		decodedRID    uint64
+		decodedRID    ids.RowID
 		probeBytes    int64
 	)
 	if len(r.lazyProbes) > 0 {
@@ -632,7 +632,8 @@ func (r *crossLinkTieResolver) collectBitmapTies(h *groupHeader, targetPKs [][]t
 		skippedMapBytes int64
 		gatherErr       error
 	)
-	originBM.bm.ForEach(func(rid uint64) bool {
+	originBM.bm.ForEach(func(raw uint64) bool {
+		rid := ids.RowID(raw)
 		mapKey, pkBytes, err := r.w.lookupPK(r.origin.Def.ID, r.originKT, rid, "cross-link page scan")
 		if err != nil {
 			gatherErr = err

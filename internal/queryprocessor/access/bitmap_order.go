@@ -605,13 +605,13 @@ func (s *orderScan) process(g *orderGroup) error {
 
 // lookupPK returns the row_id_map key of the row ID rid and the primary key
 // that it holds, without a record of a read.
-func (s *orderScan) lookupPK(rid uint64) (mapKey, pk []byte, err error) {
+func (s *orderScan) lookupPK(rid ids.RowID) (mapKey, pk []byte, err error) {
 	return s.GroupOrderWalker.lookupPK(ids.ObjectID(s.tableID), s.kt, rid, "bitmap page scan")
 }
 
 // probesPass reports whether the row rid passes every lazy probe, and adds
 // the bytes that they read to scanned when it is not nil.
-func (s *orderScan) probesPass(rid uint64, scanned *int64) (bool, error) {
+func (s *orderScan) probesPass(rid ids.RowID, scanned *int64) (bool, error) {
 	for _, p := range s.probes {
 		ok, err := p.probeRowID(s.tx, s.acct, rid, nil, scanned)
 		if err != nil || !ok {
@@ -623,7 +623,7 @@ func (s *orderScan) probesPass(rid uint64, scanned *int64) (bool, error) {
 
 // lookaheadAt tells the caller that the page has more rows when the row
 // rid of g, or the candidate rid, passes the lazy probes.
-func (s *orderScan) lookaheadAt(g *orderGroup, rid uint64) error {
+func (s *orderScan) lookaheadAt(g *orderGroup, rid ids.RowID) error {
 	if ok, err := s.probesPass(rid, nil); err != nil || !ok {
 		return err
 	}
@@ -665,7 +665,7 @@ func (s *orderScan) setLast(values []types.Value, g *orderGroup) {
 }
 
 // tableRow returns the key and the value of the row of the primary key pk.
-func (s *orderScan) tableRow(rid uint64, pk []byte) (key, value []byte, err error) {
+func (s *orderScan) tableRow(rid ids.RowID, pk []byte) (key, value []byte, err error) {
 	key = make([]byte, len(s.rowPrefix)+len(pk))
 	copy(key, s.rowPrefix)
 	copy(key[len(s.rowPrefix):], pk)
@@ -685,7 +685,7 @@ func (s *orderScan) tableRow(rid uint64, pk []byte) (key, value []byte, err erro
 // reads, and passes it to fn. given holds the encoded values of the ORDER BY
 // columns of the row. pk and mapKey are nil for a scan that needs no primary
 // key.
-func (s *orderScan) visit(g *orderGroup, rid uint64, mapKey, pk []byte, given [][]byte) error {
+func (s *orderScan) visit(g *orderGroup, rid ids.RowID, mapKey, pk []byte, given [][]byte) error {
 	var mapBytes int64
 	if mapKey != nil {
 		mapBytes = int64(len(mapKey) + len(pk))
@@ -790,7 +790,8 @@ func (s *orderScan) emit(g *orderGroup, row Row, size int) error {
 // keys of the scan.
 func (s *orderScan) groupByRowID(g *orderGroup) error {
 	var loopErr error
-	g.bm.ForEach(func(rid uint64) bool {
+	g.bm.ForEach(func(raw uint64) bool {
+		rid := ids.RowID(raw)
 		if s.mode == PageLookahead {
 			loopErr = s.lookaheadAt(g, rid)
 		} else {
@@ -808,13 +809,14 @@ func (s *orderScan) sortGroup(g *orderGroup) error {
 	scope := s.acct.Scope()
 	defer scope.Release()
 	type tie struct {
-		rid        uint64
+		rid        ids.RowID
 		mapKey, pk []byte
 	}
 	ties := make([]tie, 0, min(g.bm.Cardinality(), 1024))
 	needPK := s.isBoundary(g.encVal)
 	var loopErr error
-	g.bm.ForEach(func(rid uint64) bool {
+	g.bm.ForEach(func(raw uint64) bool {
+		rid := ids.RowID(raw)
 		if loopErr = s.acct.Pass(0); loopErr != nil {
 			return false
 		}
@@ -905,7 +907,7 @@ func (s *orderScan) walkGroupPK(g *orderGroup) error {
 		if err != nil {
 			return err
 		}
-		member := g.bm.Contains(rid)
+		member := g.bm.Contains(uint64(rid))
 		if s.mode == PageLookahead {
 			if !member {
 				return nil

@@ -230,14 +230,14 @@ func givenSpec(specs []bitmapIndexSpec, given []uint32, pos int) (int, bitmapInd
 // it, through src, when c needs it. given holds the encoded values of the
 // indexes of the given of newBitmapCover, and src is the source of the reads
 // of the keys.
-func (c *bitmapCover) row(tx KVReader, src catalog.ReadSource, rowID uint64, pk []byte, given [][]byte) (Row, int, error) {
+func (c *bitmapCover) row(tx KVReader, src catalog.ReadSource, rowID ids.RowID, pk []byte, given [][]byte) (Row, int, error) {
 	t := c.t
 	size := 0
 	var key []byte
 	var values []types.Value
 	if c.pk {
 		if pk == nil {
-			mapKey, err := tablekey.RowIdMapKey(t.Def.ID, c.kt, ids.RowID(rowID))
+			mapKey, err := tablekey.RowIdMapKey(t.Def.ID, c.kt, rowID)
 			if err != nil {
 				return Row{}, 0, err
 			}
@@ -270,7 +270,7 @@ func (c *bitmapCover) row(tx KVReader, src catalog.ReadSource, rowID uint64, pk 
 		if r.given >= 0 {
 			enc = given[r.given]
 		} else {
-			revKey, err := tablekey.BitmapReverseKey(t.Def.ID, r.spec.id, c.kt, ids.RowID(rowID))
+			revKey, err := tablekey.BitmapReverseKey(t.Def.ID, r.spec.id, c.kt, rowID)
 			if err != nil {
 				return Row{}, 0, err
 			}

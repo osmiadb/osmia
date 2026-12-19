@@ -1150,7 +1150,7 @@ func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				return rid
+				return uint64(rid)
 			}
 		}
 		t.Fatalf("row pk=%d not found in commit LSN=%d", pk, c.LSN)
@@ -1171,7 +1171,7 @@ func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				_, newVal, err := access.Table{TableRef: catalog.TableRef{Def: bmDef}}.EncodeRowWithID(vals, newRID)
+				_, newVal, err := access.Table{TableRef: catalog.TableRef{Def: bmDef}}.EncodeRowWithID(vals, ids.RowID(newRID))
 				if err != nil {
 					t.Fatal(err)
 				}

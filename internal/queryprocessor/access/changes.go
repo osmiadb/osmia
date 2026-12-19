@@ -189,10 +189,10 @@ func (cw *changeWriter) remove(c Change, pc preparedChange) error {
 	}
 	tableID := cw.t.Def.ID
 	oldID := c.Old.rowID
-	chunkID := tablekey.BitmapChunkID(ids.RowID(oldID))
-	offset := tablekey.BitmapChunkOffset(ids.RowID(oldID))
+	chunkID := tablekey.BitmapChunkID(oldID)
+	offset := tablekey.BitmapChunkOffset(oldID)
 	if c.New == nil || !pc.sameTen {
-		mapKey, err := tablekey.RowIdMapKey(tableID, pc.oldKt, ids.RowID(oldID))
+		mapKey, err := tablekey.RowIdMapKey(tableID, pc.oldKt, oldID)
 		if err != nil {
 			return err
 		}
@@ -203,7 +203,7 @@ func (cw *changeWriter) remove(c Change, pc preparedChange) error {
 			return err
 		}
 		for j, spec := range cw.specs {
-			revKey, err := tablekey.BitmapReverseKey(tableID, spec.id, pc.oldKt, ids.RowID(oldID))
+			revKey, err := tablekey.BitmapReverseKey(tableID, spec.id, pc.oldKt, oldID)
 			if err != nil {
 				return err
 			}
@@ -328,12 +328,12 @@ func (cw *changeWriter) add(c Change, pc preparedChange, ec []entryChange, writt
 
 // addRowID writes the row ID map, the bits, and the reverse entries that
 // the change c gives its new row with the row ID rowID.
-func (cw *changeWriter) addRowID(c Change, pc preparedChange, rowID uint64) error {
+func (cw *changeWriter) addRowID(c Change, pc preparedChange, rowID ids.RowID) error {
 	tableID := cw.t.Def.ID
 	// The row ID map changes for an INSERT, a move to another tenant, and
 	// a change of the primary key. An UPDATE that keeps the key keeps it.
 	if c.Old == nil || !pc.sameTen || c.moves() {
-		mapKey, err := tablekey.RowIdMapKey(tableID, pc.newKt, ids.RowID(rowID))
+		mapKey, err := tablekey.RowIdMapKey(tableID, pc.newKt, rowID)
 		if err != nil {
 			return err
 		}
@@ -344,15 +344,15 @@ func (cw *changeWriter) addRowID(c Change, pc preparedChange, rowID uint64) erro
 			return err
 		}
 	}
-	chunkID := tablekey.BitmapChunkID(ids.RowID(rowID))
-	offset := tablekey.BitmapChunkOffset(ids.RowID(rowID))
+	chunkID := tablekey.BitmapChunkID(rowID)
+	offset := tablekey.BitmapChunkOffset(rowID)
 	for j, spec := range cw.specs {
 		toSet, writeRev := cw.setBits(c, pc, j)
 		if err := cw.editBits(spec, pc.newKt, toSet, uint64(chunkID), offset, true); err != nil {
 			return err
 		}
 		if writeRev {
-			revKey, err := tablekey.BitmapReverseKey(tableID, spec.id, pc.newKt, ids.RowID(rowID))
+			revKey, err := tablekey.BitmapReverseKey(tableID, spec.id, pc.newKt, rowID)
 			if err != nil {
 				return err
 			}
@@ -543,6 +543,6 @@ func takeRowID(tx TableWriter, t *Table, c Change, pc preparedChange, put *Row) 
 	if err != nil {
 		return err
 	}
-	put.rowID = rowID
+	put.rowID = ids.RowID(rowID)
 	return nil
 }

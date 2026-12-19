@@ -748,7 +748,7 @@ func (s *Store) BuildRewrite(tableID uint64, cols []colpart.Column, olds [][sha2
 		if cur == nil && !hasX {
 			break
 		}
-		if hasX && (cur == nil || cur.compareRow(x.EncTenant, uint64(x.RowID)) > 0) {
+		if hasX && (cur == nil || cur.compareRow(x.EncTenant, x.RowID) > 0) {
 			hasX = false
 			if err := w.add(&x); err != nil {
 				return nil, errors.Join(err, w.abort())
@@ -824,18 +824,21 @@ func (r *rewriteSource) tenant() []byte {
 	return spans[r.span].EncTenant
 }
 
+// rowID returns the Row ID of the next row.
+func (r *rewriteSource) rowID() ids.RowID { return r.sys[0].rowIDs[r.i] }
+
 // compare compares the next rows of r and o.
 func (r *rewriteSource) compare(o *rewriteSource) int {
-	return r.compareRow(o.tenant(), o.sys[0].u64[o.i])
+	return r.compareRow(o.tenant(), o.rowID())
 }
 
 // compareRow compares the next row of r with the row of the tenant part enc
 // and the Row ID rowID.
-func (r *rewriteSource) compareRow(enc []byte, rowID uint64) int {
+func (r *rewriteSource) compareRow(enc []byte, rowID ids.RowID) int {
 	if c := bytes.Compare(r.tenant(), enc); c != 0 {
 		return c
 	}
-	return cmp.Compare(r.sys[0].u64[r.i], rowID)
+	return cmp.Compare(r.rowID(), rowID)
 }
 
 // row fills out with the next row for the columns want, and returns buf. It
@@ -858,7 +861,7 @@ func (r *rewriteSource) row(out *colpart.Row, present []bool, buf []byte) []byte
 		return buf[at:len(buf):len(buf)]
 	}
 	out.EncTenant = take(r.tenant())
-	out.RowID = ids.RowID(r.sys[0].u64[r.i])
+	out.RowID = r.rowID()
 	out.PK = take(r.sys[1].str(r.i))
 	out.KVBytes = uint32(r.sys[2].u64[r.i])
 	out.Values = slices.Grow(out.Values[:0], len(r.want))[:len(r.want)]

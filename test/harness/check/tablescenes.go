@@ -111,19 +111,40 @@ type ruleBatch struct {
 // that the history of ops, with events events, shows. An operation that has
 // no end overlaps each later operation of its life.
 func CountRuleScenes(ops []history.Op, events int) Scenes {
+	return countRuleScenes(ops, nil, events)
+}
+
+// CountRuleScenes counts the scenes of the load of the rules of the tables
+// on the history that c checked, reusing its parsed statements.
+func (c *TxChecker) CountRuleScenes(events int) Scenes {
+	return countRuleScenes(c.ops, c.statements, events)
+}
+
+func countRuleScenes(ops []history.Op, parsed [][]syntax.Statement, events int) Scenes {
 	s := Scenes{}
 	for _, name := range []string{SceneUniqueContention, SceneIndexedUpdates, SceneGeneratedUpdates, SceneTenantNumbers, SceneParentDeleteChildInsert, SceneParentDeleteChildInsertNoTenant, ScenePathsWithoutTenant} {
 		s[name] = 0
 	}
 	var batches []ruleBatch
-	for _, op := range ops {
+	for i, op := range ops {
 		if op.Request == nil {
 			continue
 		}
+		var stmts []syntax.Statement
+		if i < len(parsed) {
+			stmts = parsed[i]
+		}
 		if op.Request.Method() == history.MethodQuery && !op.Request.Tenant.IsSome() && op.Outcome == history.OK && len(op.Request.Steps()) == 1 &&
-			op.Response != nil && len(op.Response.Results) == 1 && len(op.Response.Results[0].Rows) > 0 &&
-			isCrossTenantPathsAndChildren(op.Request.Steps()[0].SQL) {
-			s[ScenePathsWithoutTenant]++
+			op.Response != nil && len(op.Response.Results) == 1 && len(op.Response.Results[0].Rows) > 0 {
+			var stmt syntax.Statement
+			if len(stmts) == 1 {
+				stmt = stmts[0]
+			} else if p, err := syntax.Parse(op.Request.Steps()[0].SQL); err == nil {
+				stmt = p.Statement
+			}
+			if isCrossTenantPathsAndChildren(stmt) {
+				s[ScenePathsWithoutTenant]++
+			}
 		}
 		if op.Request.Method() == history.MethodQuery {
 			continue
@@ -133,8 +154,12 @@ func CountRuleScenes(ops []history.Op, events int) Scenes {
 			b.end = events
 		}
 		tn, _ := op.Request.Tenant.Get()
-		for _, step := range op.Request.Steps() {
-			b.read(tn, step)
+		for j, step := range op.Request.Steps() {
+			var stmt syntax.Statement
+			if j < len(stmts) {
+				stmt = stmts[j]
+			}
+			b.read(tn, step, stmt)
 		}
 		if op.Outcome != history.OK {
 			b.numbered = nil
@@ -177,14 +202,10 @@ func CountRuleScenes(ops []history.Op, events int) Scenes {
 	return s
 }
 
-// isCrossTenantPathsAndChildren reports whether sql is a CROSS TENANT query
+// isCrossTenantPathsAndChildren reports whether stmt is a CROSS TENANT query
 // with the projection and FROM target of workload.PathsAndChildren.
-func isCrossTenantPathsAndChildren(sql string) bool {
-	p, err := syntax.Parse(sql)
-	if err != nil {
-		return false
-	}
-	q, ok := p.Statement.(*syntax.Query)
+func isCrossTenantPathsAndChildren(stmt syntax.Statement) bool {
+	q, ok := stmt.(*syntax.Query)
 	if !ok || !q.CrossTenant || len(q.Selects) != 1 || q.Selects[0].From == nil {
 		return false
 	}
@@ -198,11 +219,14 @@ func isCrossTenantPathsAndChildren(sql string) bool {
 }
 
 // read notes what the statement step of a batch with the tenant ID tn does
-// on the tables of the rules.
-func (b *ruleBatch) read(tn string, step history.Step) {
-	p, perr := syntax.Parse(step.SQL)
-	if perr != nil || p.Params != len(step.Params) {
-		return
+// on the tables of the rules, reusing stmt when already parsed.
+func (b *ruleBatch) read(tn string, step history.Step, stmt syntax.Statement) {
+	if stmt == nil {
+		p, perr := syntax.Parse(step.SQL)
+		if perr != nil || p.Params != len(step.Params) {
+			return
+		}
+		stmt = p.Statement
 	}
 	// param returns the value of e when it is a parameter that is not
 	// NULL.
@@ -214,7 +238,7 @@ func (b *ruleBatch) read(tn string, step history.Step) {
 		v, ok := sqlmodel.ParamOf(step.Params, x)
 		return v, ok && !v.IsNull()
 	}
-	switch s := p.Statement.(type) {
+	switch s := stmt.(type) {
 	case *syntax.Insert:
 		if s.Table == nil {
 			return

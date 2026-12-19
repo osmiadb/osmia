@@ -130,6 +130,26 @@ func runServerLives(ctx context.Context, seed Seed, dir string, res *Result) err
 // checkpoint, and with serial, it runs the serial run. ends is what the
 // lives did.
 func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean, serial bool, ends workload.LifeEnds, logLines []check.LogLine) (err error) {
+	var ops []history.Op
+	var tc *check.TxChecker
+	defer func() {
+		if err != nil {
+			return
+		}
+		if tc != nil {
+			res.Violations = append(res.Violations, tc.CheckOutputLeaks(res.Consumes, logLines)...)
+			return
+		}
+		if ops == nil {
+			parsed, herr := history.Ops(res.History)
+			if herr != nil {
+				err = fmt.Errorf("read the history: %w", herr)
+				return
+			}
+			ops = parsed
+		}
+		res.Violations = append(res.Violations, check.CheckOutputLeaks(ops, res.Consumes, logLines)...)
+	}()
 	mr, err := readMultiCommits(ctx, filepath.Join(dataDir, serverWALDir), filepath.Join(dir, removedWALDir), filepath.Join(dir, "readback"))
 	if v, ok := check.EngineFailure(err); ok {
 		res.Violations = append(res.Violations, v)
@@ -153,21 +173,16 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 		commitsByShard[sid] = sb.commits
 		replayLayers[sid] = sb.layers
 	}
-	ops, err := history.Ops(res.History)
+	ops, err = history.Ops(res.History)
 	if err != nil {
 		return fmt.Errorf("read the history: %w", err)
 	}
-	tc, err := check.CheckRunTransactions(ops, res.Commits, shardOf, res.Consumes)
+	tc, err = check.CheckRunTransactions(ops, res.Commits, shardOf, res.Consumes)
 	if err != nil {
 		return fmt.Errorf("check the history: %w", err)
 	}
 	res.Violations = append(res.Violations, tc.Violations()...)
 	res.Violations = append(res.Violations, tc.CheckAnalytics()...)
-	defer func() {
-		if err == nil {
-			res.Violations = append(res.Violations, tc.CheckOutputLeaks(res.Consumes, logLines)...)
-		}
-	}()
 	res.Violations = append(res.Violations, check.CheckCatalogSync(mr.frames, ops)...)
 	res.Violations = append(res.Violations, check.CheckOnlineChanges(mr.frames, ops)...)
 
@@ -226,7 +241,7 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 	res.Violations = append(res.Violations, check.CheckFenceTokenLeaks(ops, res.Commits, res.Layers)...)
 	res.Scenes.Add(check.CountScenes(res.History, res.Commits))
 	res.Scenes.Add(check.CountTxScenes(ops, len(res.History)))
-	res.Scenes.Add(check.CountRuleScenes(ops, len(res.History)))
+	res.Scenes.Add(tc.CountRuleScenes(len(res.History)))
 	res.Scenes.Add(tc.Scenes())
 	res.Scenes[check.SceneKillAfterPurge] += check.CountKillsAfterPurge(tc, ends.Killed)
 	res.Scenes.Add(check.CountAlterScenes(ops, tc, ends.Killed))

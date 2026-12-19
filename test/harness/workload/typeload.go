@@ -151,8 +151,11 @@ func scalarTypes() ([]types.Type, error) {
 // the tables of the load, such as decimal_12_4.
 func typeName(t types.Type) string {
 	name := strings.ToLower(t.Kind().String())
-	if t.Kind() == types.Decimal {
+	switch t.Kind() {
+	case types.Decimal:
 		name += fmt.Sprintf("_%d_%d", t.Precision(), t.Scale())
+	case types.Int64, types.String, types.Bool, types.Uint64, types.Float64, types.Bytes, types.UUID,
+		types.Timestamp, types.Date, types.Interval, types.JSON, types.Array, types.Struct, types.Map, types.Nominal:
 	}
 	return name
 }

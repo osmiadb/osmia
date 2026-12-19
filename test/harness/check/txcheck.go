@@ -1507,7 +1507,7 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 			add("TX-2", "changes the base type of the nominal type %d from %s to %s", id, old.Base, nt.Base)
 		}
 	}
-	c.checkEntryWrites(lsn, b, ch, add)
+	c.checkEntryWrites(lsn, b, ch, add, out.addScene)
 	for id, t := range ch.tables {
 		if _, isAltered := altered[id]; isAltered || slices.Contains(slices.Collect(maps.Values(ch.names)), id) {
 			continue

@@ -139,8 +139,9 @@ func sameRules(s *syntax.CreateTable, t *catalog.Table) error {
 
 // checkEntryWrites checks the writes of the entry with the changes ch to
 // the entries and to the counters against the statements of its batch,
-// which b ran. add adds a violation about the entry.
-func (c *TxChecker) checkEntryWrites(lsn logentry.LSN, b *batchRun, ch *entryChanges, add func(invariant, format string, args ...any)) {
+// which b ran. add adds a violation about the entry, and addScene records
+// scenes observed during the check.
+func (c *TxChecker) checkEntryWrites(lsn logentry.LSN, b *batchRun, ch *entryChanges, add func(invariant, format string, args ...any), addScene func(string, uint64)) {
 	for _, key := range slices.Sorted(maps.Keys(b.entries)) {
 		got, written := ch.entries[key]
 		switch want := b.entries[key]; {
@@ -241,7 +242,7 @@ func (c *TxChecker) checkEntryWrites(lsn logentry.LSN, b *batchRun, ch *entryCha
 			add("TX-2", "writes the counter %x of an AUTO_INCREMENT column, which no statement of the batch takes numbers from", key)
 		}
 	}
-	c.checkRaises(lsn, b, ch, add)
+	c.checkRaises(lsn, b, ch, add, addScene)
 	for _, key := range slices.Sorted(maps.Keys(b.rowIDCounters)) {
 		if _, ok := ch.rowIDCounters[key]; !ok {
 			if _, persisted := c.rowIDCounters[key]; !persisted {
@@ -262,8 +263,9 @@ func (c *TxChecker) checkEntryWrites(lsn logentry.LSN, b *batchRun, ch *entryCha
 // statements give it (TX-2), and each number that the batch takes from it
 // after such a statement is above the largest value that the statements up
 // to then give it (TX-3). A SET AUTO_INCREMENT does not lower a counter,
-// which checkNumbers checks.
-func (c *TxChecker) checkRaises(lsn logentry.LSN, b *batchRun, ch *entryChanges, add func(invariant, format string, args ...any)) {
+// which checkNumbers checks. addScene records scenes observed during the
+// check.
+func (c *TxChecker) checkRaises(lsn logentry.LSN, b *batchRun, ch *entryChanges, add func(invariant, format string, args ...any), addScene func(string, uint64)) {
 	for _, key := range slices.Sorted(maps.Keys(b.raises)) {
 		rs := b.raises[key]
 		n := rs[len(rs)-1].floor
@@ -271,9 +273,9 @@ func (c *TxChecker) checkRaises(lsn logentry.LSN, b *batchRun, ch *entryChanges,
 		if after < n {
 			add("TX-2", "leaves the counter %x of an AUTO_INCREMENT column at %d, and its SET AUTO_INCREMENT raises it to %d", key, after, n)
 		} else {
-			c.scenes[SceneSetAutoIncrementRaised]++
+			addScene(SceneSetAutoIncrementRaised, 1)
 			if c.counterValue(key, lsn-1) >= n {
-				c.scenes[SceneSetAutoIncrementKept]++
+				addScene(SceneSetAutoIncrementKept, 1)
 			}
 		}
 		recorded := b.recorded[key]
@@ -286,7 +288,7 @@ func (c *TxChecker) checkRaises(lsn logentry.LSN, b *batchRun, ch *entryChanges,
 				if num, ok := counterUint64(v); ok && num <= r.floor {
 					add("TX-3", "gives the number %d of the counter %x of an AUTO_INCREMENT column to a row of a statement after its SET AUTO_INCREMENT to %d", num, key, r.floor)
 				} else if ok {
-					c.scenes[SceneNumberAfterRaise]++
+					addScene(SceneNumberAfterRaise, 1)
 				}
 			}
 		}

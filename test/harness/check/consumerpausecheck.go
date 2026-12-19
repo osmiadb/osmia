@@ -418,10 +418,19 @@ func (c *TxChecker) countPauseScenes(windows []*pauseWindow) {
 
 func pauseStatsTarget(stmt syntax.Statement) (string, bool) {
 	q, ok := stmt.(*syntax.Query)
-	if !ok || q.CrossTenant || q.ExcludingFenced || len(q.Selects) != 1 || q.Selects[0].From == nil {
+	if !ok || q.CrossTenant || q.ExcludingFenced || len(q.Selects) != 1 || q.Selects[0].From == nil || len(q.OrderBy) != 0 || q.Limit != nil {
 		return "", false
 	}
 	sel := q.Selects[0]
+	if sel.Distinct || sel.From.Unnest != nil || len(sel.Items) != 2 {
+		return "", false
+	}
+	for k, want := range []string{"state", "paused_at"} {
+		col, ok := sel.Items[k].Expr.(*syntax.ColumnRef)
+		if sel.Items[k].Star || sel.Items[k].Alias != nil || !ok || len(col.Parts) != 1 || col.Parts[0].Name != want {
+			return "", false
+		}
+	}
 	tn, ok := sel.From.First.(*syntax.TableName)
 	if !ok || tn.Name.Schema == nil || tn.Name.Schema.Name != "system" {
 		return "", false

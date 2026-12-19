@@ -197,7 +197,7 @@ func TestCheckRaisesChecksEachNumberAgainstTheRaisesBeforeIt(t *testing.T) {
 		raise(b, 20)
 		insert(b)
 		c := &TxChecker{counterLog: map[string][]counterAt{key: {{lsn: 1, value: uint64(second)}}}, scenes: Scenes{}}
-		c.checkRaises(1, b, &entryChanges{}, func(inv, format string, args ...any) { c.add(inv, format, args...) })
+		c.checkRaises(1, b, &entryChanges{}, func(inv, format string, args ...any) { c.add(inv, format, args...) }, func(name string, n uint64) { c.scenes[name] += n })
 		return c.violations
 	}
 	if vs := check(11, 21); len(vs) > 0 {

@@ -287,7 +287,7 @@ func (r *run) tableKeyOrderPage(kind pageKind, pp *plan.PagePlan, hasTok bool, t
 	)
 	if bp := pp.Scan.Bitmap; kind != tableRangePage {
 		var whereExpr access.BitmapPredicate
-		if whereExpr, semis, err = r.evalTopLevelBitmap(usedWhere(bp.Where, env), left, env, getAcct, bitmapRowSource(bp), catalog.HasBitmapIndexes(pp.Scan.Table.Def)); err != nil {
+		if whereExpr, semis, err = r.evalTopLevelBitmap(usedWhere(bp.Where, env), left, env, getAcct, bitmapRowSource(bp)); err != nil {
 			return 0, PageTokens{}, true, err
 		}
 		localWhere, lazyLinks = splitTopLevelAdaptiveLinks(whereExpr)
@@ -840,20 +840,19 @@ func (r *run) bitmapOrderOptions(s *plan.Scan, left []types.Value, env *bind.Env
 	bp := s.Bitmap
 	oc := bp.OrderBy[0]
 	rowSource := bitmapRowSource(bp)
-	baseHasBM := catalog.HasBitmapIndexes(s.Table.Def)
 	var remExpr access.BitmapPredicate
 	if bp.ExtraNullWhere != nil {
 		// Nullable composite PK-shortcut ORDER BY: keep WHERE predicates on
 		// oc.Key in remWhere so rows with (p_id = X, m_id IS NULL) are still
 		// visited in the merged NULL phase.
-		if remExpr, semis, err = r.evalTopLevelBitmap(usedWhere(bp.Where, env), left, env, scope.get, rowSource, baseHasBM); err != nil {
+		if remExpr, semis, err = r.evalTopLevelBitmap(usedWhere(bp.Where, env), left, env, scope.get, rowSource); err != nil {
 			return opts, nil, scope, false, err
 		}
-		if opts.ExtraNullWhere, err = r.evalBitmapExpr(bp.ExtraNullWhere, left, env, scope.get, rowSource, baseHasBM); err != nil {
+		if opts.ExtraNullWhere, err = r.evalBitmapExpr(bp.ExtraNullWhere, left, env, scope.get, rowSource); err != nil {
 			return opts, nil, scope, false, err
 		}
 	} else {
-		opts.OrderLower, opts.OrderUpper, opts.OrderNullOnly, opts.OrderExcludeNull, remExpr, semis, empty, err = r.splitOrderWhere(usedWhere(bp.Where, env), oc.Key, left, env, scope.get, rowSource, baseHasBM)
+		opts.OrderLower, opts.OrderUpper, opts.OrderNullOnly, opts.OrderExcludeNull, remExpr, semis, empty, err = r.splitOrderWhere(usedWhere(bp.Where, env), oc.Key, left, env, scope.get, rowSource)
 		if err != nil || empty {
 			return opts, nil, scope, empty, err
 		}
@@ -900,7 +899,7 @@ func (r *run) runCrossLinkKeyOrderPage(pp *plan.PagePlan, left []types.Value, ha
 		return scope
 	}
 
-	orderLower, orderUpper, orderNullOnly, orderExcludeNull, remWhere, lazyLinks, semis, empty, err := r.splitCrossLinkOrderWhere(usedWhere(bp.Where, env), clo, left, env, getAcct, bitmapRowSource(bp), catalog.HasBitmapIndexes(pp.Scan.Table.Def))
+	orderLower, orderUpper, orderNullOnly, orderExcludeNull, remWhere, lazyLinks, semis, empty, err := r.splitCrossLinkOrderWhere(usedWhere(bp.Where, env), clo, left, env, getAcct, bitmapRowSource(bp))
 	if err != nil {
 		return 0, PageTokens{}, err
 	}
@@ -957,7 +956,6 @@ func (r *run) splitCrossLinkOrderWhere(
 	env *bind.Env,
 	acct func() *account.Statement,
 	baseRowSource catalog.ReadSource,
-	baseHasBM bool,
 ) (lower, upper []scanplan.Bound[types.Value], nullOnly, excludeNull bool, remWhere access.BitmapPredicate, lazyLinks []access.AdaptiveLinkPred, semis []*semiDriver, empty bool, err error) {
 	if where == nil {
 		return nil, nil, false, false, nil, nil, nil, false, nil
@@ -977,7 +975,6 @@ func (r *run) splitCrossLinkOrderWhere(
 				left:      left,
 				acct:      acct,
 				rowSource: baseRowSource,
-				hasBM:     baseHasBM,
 			})
 			continue
 		}
@@ -988,7 +985,7 @@ func (r *run) splitCrossLinkOrderWhere(
 					return nil
 				}
 				handled = true
-				lo, hi, no, en, remTarget, targetSemis, isEmpty, splitErr := r.splitOrderWhere(lp.Link.TargetWhere, clo.OrderKey, left, env, acct, clo.Hop.TargetPKSource, true)
+				lo, hi, no, en, remTarget, targetSemis, isEmpty, splitErr := r.splitOrderWhere(lp.Link.TargetWhere, clo.OrderKey, left, env, acct, clo.Hop.TargetPKSource)
 				if splitErr != nil {
 					return splitErr
 				}
@@ -1041,7 +1038,7 @@ func (r *run) splitCrossLinkOrderWhere(
 		if handled {
 			continue
 		}
-		ev, evalErr := r.evalBitmapExpr(ch, left, env, acct, baseRowSource, baseHasBM)
+		ev, evalErr := r.evalBitmapExpr(ch, left, env, acct, baseRowSource)
 		if evalErr != nil {
 			return nil, nil, false, false, nil, nil, nil, false, evalErr
 		}
@@ -1065,7 +1062,7 @@ func (r *run) splitCrossLinkOrderWhere(
 // bounds so OCC spans stay page-scoped, leaving all remaining conjuncts in
 // remWhere and top-level semi-joins in remSemis. A conjunct whose value fails
 // to evaluate narrows nothing: the statement evaluates its term on each row.
-func (r *run) splitOrderWhere(where plan.BitmapPredicate, orderKey catalog.Key, left []types.Value, env *bind.Env, acct func() *account.Statement, baseRowSource catalog.ReadSource, baseHasBM bool) (lower, upper []scanplan.Bound[types.Value], nullOnly, excludeNull bool, remWhere access.BitmapPredicate, remSemis []*semiDriver, empty bool, err error) {
+func (r *run) splitOrderWhere(where plan.BitmapPredicate, orderKey catalog.Key, left []types.Value, env *bind.Env, acct func() *account.Statement, baseRowSource catalog.ReadSource) (lower, upper []scanplan.Bound[types.Value], nullOnly, excludeNull bool, remWhere access.BitmapPredicate, remSemis []*semiDriver, empty bool, err error) {
 	if where == nil {
 		return nil, nil, false, false, nil, nil, false, nil
 	}
@@ -1084,7 +1081,6 @@ func (r *run) splitOrderWhere(where plan.BitmapPredicate, orderKey catalog.Key, 
 				left:      left,
 				acct:      acct,
 				rowSource: baseRowSource,
-				hasBM:     baseHasBM,
 			})
 			continue
 		}
@@ -1212,14 +1208,14 @@ func (r *run) splitOrderWhere(where plan.BitmapPredicate, orderKey catalog.Key, 
 		return nil, nil, false, false, nil, nil, true, nil
 	}
 	if len(rem) == 1 {
-		remWhere, err = r.evalBitmapExpr(rem[0], left, env, acct, baseRowSource, baseHasBM)
+		remWhere, err = r.evalBitmapExpr(rem[0], left, env, acct, baseRowSource)
 		if err != nil {
 			return nil, nil, false, false, nil, nil, false, err
 		}
 	} else if len(rem) > 1 {
 		children := make([]access.BitmapPredicate, len(rem))
 		for i, ch := range rem {
-			ev, evalErr := r.evalBitmapExpr(ch, left, env, acct, baseRowSource, baseHasBM)
+			ev, evalErr := r.evalBitmapExpr(ch, left, env, acct, baseRowSource)
 			if evalErr != nil {
 				return nil, nil, false, false, nil, nil, false, evalErr
 			}

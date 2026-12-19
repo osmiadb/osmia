@@ -124,9 +124,9 @@ func (r *run) ProbeSemi(s *bind.SemiJoin, key, row []types.Value, env *bind.Env)
 // semiDriver is the access.SemiJoinDriver of the semi-join s of a scan,
 // whose leaf narrows the rows of the scan by the keys of its inner rows, or
 // is nil when the scan does not narrow by them. env is the Env of the level
-// of the scan, and left, acct, rowSource, and hasBM what evalBitmapExpr
-// takes for leaf. pulled is the leaf of Pullback, which the scan holds in
-// acct once, whichever count or read of the scan asks for it.
+// of the scan, and left, acct, and rowSource what evalBitmapExpr takes for
+// leaf. pulled is the leaf of Pullback, which the scan holds in acct once,
+// whichever count or read of the scan asks for it.
 type semiDriver struct {
 	r         *run
 	s         *bind.SemiJoin
@@ -135,7 +135,6 @@ type semiDriver struct {
 	left      []types.Value
 	acct      func() *account.Statement
 	rowSource catalog.ReadSource
-	hasBM     bool
 	pulled    access.BitmapPredicate
 }
 
@@ -162,7 +161,7 @@ func (d *semiDriver) Pullback() (access.BitmapPredicate, error) {
 	if d.leaf == nil || d.pulled != nil {
 		return d.pulled, nil
 	}
-	leaf, err := d.r.evalBitmapExpr(d.leaf, d.left, d.env, d.acct, d.rowSource, d.hasBM)
+	leaf, err := d.r.evalBitmapExpr(d.leaf, d.left, d.env, d.acct, d.rowSource)
 	d.pulled = leaf
 	return leaf, err
 }

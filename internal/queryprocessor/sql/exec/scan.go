@@ -295,7 +295,7 @@ func arrayValues(x *bind.Expr, left []types.Value, env *bind.Env, acct func() *a
 // evalTopLevelBitmap separates top-level SemiJoinPred conjuncts into semi
 // drivers and lowers all remaining conjuncts to an executable
 // access.BitmapPredicate.
-func (r *run) evalTopLevelBitmap(e plan.BitmapPredicate, left []types.Value, env *bind.Env, acct func() *account.Statement, baseRowSource catalog.ReadSource, baseHasBM bool) (local access.BitmapPredicate, semis []*semiDriver, err error) {
+func (r *run) evalTopLevelBitmap(e plan.BitmapPredicate, left []types.Value, env *bind.Env, acct func() *account.Statement, baseRowSource catalog.ReadSource) (local access.BitmapPredicate, semis []*semiDriver, err error) {
 	if e == nil {
 		return nil, nil, nil
 	}
@@ -314,7 +314,6 @@ func (r *run) evalTopLevelBitmap(e plan.BitmapPredicate, left []types.Value, env
 				left:      left,
 				acct:      acct,
 				rowSource: baseRowSource,
-				hasBM:     baseHasBM,
 			})
 			continue
 		}
@@ -324,12 +323,12 @@ func (r *run) evalTopLevelBitmap(e plan.BitmapPredicate, left []types.Value, env
 	case 0:
 		return nil, semis, nil
 	case 1:
-		local, err = r.evalBitmapExpr(plain[0], left, env, acct, baseRowSource, baseHasBM)
+		local, err = r.evalBitmapExpr(plain[0], left, env, acct, baseRowSource)
 		return local, semis, err
 	}
 	children := make([]access.BitmapPredicate, len(plain))
 	for i, ch := range plain {
-		ev, err := r.evalBitmapExpr(ch, left, env, acct, baseRowSource, baseHasBM)
+		ev, err := r.evalBitmapExpr(ch, left, env, acct, baseRowSource)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -343,7 +342,7 @@ func (r *run) evalTopLevelBitmap(e plan.BitmapPredicate, left []types.Value, env
 // evaluating a fixed expression fails at runtime (and the statement account
 // has not failed), that leaf falls back to access.AllRowsPred so per-row
 // WHERE evaluation preserves short-circuit error semantics.
-func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bind.Env, acct func() *account.Statement, baseRowSource catalog.ReadSource, baseHasBM bool) (access.BitmapPredicate, error) {
+func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bind.Env, acct func() *account.Statement, baseRowSource catalog.ReadSource) (access.BitmapPredicate, error) {
 	fallback := func(src catalog.ReadSource) (access.BitmapPredicate, error) {
 		if err := r.acct.Pass(0); err != nil {
 			return nil, err
@@ -354,13 +353,13 @@ func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bi
 	err := plan.MatchBitmapPredicate(e, plan.BitmapPredicateCases[error]{
 		Optional: func(p *plan.OptionalPred) error {
 			var err error
-			out, err = r.evalBitmapExpr(p.Pred, left, env, acct, baseRowSource, baseHasBM)
+			out, err = r.evalBitmapExpr(p.Pred, left, env, acct, baseRowSource)
 			return err
 		},
 		And: func(p *plan.AndPred) error {
 			ch := make([]access.BitmapPredicate, len(p.Children))
 			for i, c := range p.Children {
-				ev, err := r.evalBitmapExpr(c, left, env, acct, baseRowSource, baseHasBM)
+				ev, err := r.evalBitmapExpr(c, left, env, acct, baseRowSource)
 				if err != nil {
 					return err
 				}
@@ -372,7 +371,7 @@ func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bi
 		Or: func(p *plan.OrPred) error {
 			ch := make([]access.BitmapPredicate, len(p.Children))
 			for i, c := range p.Children {
-				ev, err := r.evalBitmapExpr(c, left, env, acct, baseRowSource, baseHasBM)
+				ev, err := r.evalBitmapExpr(c, left, env, acct, baseRowSource)
 				if err != nil {
 					return err
 				}
@@ -382,7 +381,7 @@ func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bi
 			return nil
 		},
 		Not: func(p *plan.NotPred) error {
-			ev, err := r.evalBitmapExpr(p.Child, left, env, acct, baseRowSource, baseHasBM)
+			ev, err := r.evalBitmapExpr(p.Child, left, env, acct, baseRowSource)
 			if err != nil {
 				return err
 			}
@@ -525,10 +524,10 @@ func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bi
 				return err
 			}
 			if v.IsNull() {
-				out, err = r.evalBitmapExpr(p.Null, left, env, acct, baseRowSource, baseHasBM)
+				out, err = r.evalBitmapExpr(p.Null, left, env, acct, baseRowSource)
 				return err
 			}
-			eq, err := r.evalBitmapExpr(p.Eq, left, env, acct, baseRowSource, baseHasBM)
+			eq, err := r.evalBitmapExpr(p.Eq, left, env, acct, baseRowSource)
 			if err != nil || !p.UnderNot {
 				out = eq
 				return err
@@ -600,7 +599,7 @@ func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bi
 			switch {
 			case p.Link.TargetWhere != nil:
 				lastHop := p.Link.Hops[len(p.Link.Hops)-1]
-				tw, err := r.evalBitmapExpr(p.Link.TargetWhere, left, env, acct, lastHop.TargetPKSource, true)
+				tw, err := r.evalBitmapExpr(p.Link.TargetWhere, left, env, acct, lastHop.TargetPKSource)
 				if err != nil {
 					return err
 				}
@@ -612,12 +611,7 @@ func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bi
 					return err
 				}
 				if failed {
-					if baseHasBM {
-						out = access.AllRowsPred{Source: baseRowSource}
-						return nil
-					}
-					le.Target = access.AllRowsTargetPred{}
-					out = access.LinkPred{Link: le}
+					out = access.AllRowsPred{Source: baseRowSource}
 					return nil
 				}
 				le.Target = access.UniqueTargetPred{
@@ -1329,7 +1323,7 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 	where := usedWhere(bp.Where, env)
 
 	if clo := bp.CrossLinkOrder; clo != nil {
-		orderLower, orderUpper, orderNullOnly, orderExcludeNull, remWhere, lazyLinks, semis, empty, err := r.splitCrossLinkOrderWhere(where, clo, left, env, getAcct, rowSource, baseHasBM)
+		orderLower, orderUpper, orderNullOnly, orderExcludeNull, remWhere, lazyLinks, semis, empty, err := r.splitCrossLinkOrderWhere(where, clo, left, env, getAcct, rowSource)
 		if err != nil || empty {
 			return err
 		}
@@ -1394,7 +1388,7 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 		return err
 	}
 
-	whereExpr, semis, err := r.evalTopLevelBitmap(where, left, env, getAcct, rowSource, baseHasBM)
+	whereExpr, semis, err := r.evalTopLevelBitmap(where, left, env, getAcct, rowSource)
 	if err != nil {
 		return err
 	}
@@ -1460,7 +1454,7 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 		return err
 	})
 	chosen, err := r.chooseBitmapSemis(s, localWhere, semis, env, func(tx access.Reader, acct *account.Statement, where access.BitmapPredicate, limit uint64) (uint64, bool, error) {
-		if where == nil || len(lazyLinks) > 0 || bp.OrderByKey && !wholeKey {
+		if !baseHasBM || where == nil || len(lazyLinks) > 0 || bp.OrderByKey && !wholeKey {
 			return rows(tx, acct, where, limit)
 		}
 		// The candidates of a scan of each live row, in the order of its

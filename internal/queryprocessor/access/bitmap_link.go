@@ -40,25 +40,18 @@ type UniqueTargetPred struct {
 	IsNull bool
 }
 
-// AllRowsTargetPred matches every live row of a 0-bitmap-index target table
-// so residual WHERE evaluation runs the predicate per row.
-type AllRowsTargetPred struct{}
+func (BitmapTargetPred) linkTarget() {}
+func (UniqueTargetPred) linkTarget() {}
 
-func (BitmapTargetPred) linkTarget()  {}
-func (UniqueTargetPred) linkTarget()  {}
-func (AllRowsTargetPred) linkTarget() {}
-
-func (t BitmapTargetPred) acceptLinkTarget(v linkTargetVisitor)  { v.bitmap(t) }
-func (t UniqueTargetPred) acceptLinkTarget(v linkTargetVisitor)  { v.unique(t) }
-func (t AllRowsTargetPred) acceptLinkTarget(v linkTargetVisitor) { v.allRows(t) }
+func (t BitmapTargetPred) acceptLinkTarget(v linkTargetVisitor) { v.bitmap(t) }
+func (t UniqueTargetPred) acceptLinkTarget(v linkTargetVisitor) { v.unique(t) }
 
 // LinkTargetCases holds one handler for each LinkTarget variant.
 //
 //exhaustruct:enforce
 type LinkTargetCases[R any] struct {
-	Bitmap  func(BitmapTargetPred) R
-	Unique  func(UniqueTargetPred) R
-	AllRows func(AllRowsTargetPred) R
+	Bitmap func(BitmapTargetPred) R
+	Unique func(UniqueTargetPred) R
 }
 
 // MatchLinkTarget runs the handler in c matching the concrete LinkTarget
@@ -72,7 +65,6 @@ func MatchLinkTarget[R any](t LinkTarget, c LinkTargetCases[R]) R {
 type linkTargetVisitor interface {
 	bitmap(BitmapTargetPred)
 	unique(UniqueTargetPred)
-	allRows(AllRowsTargetPred)
 }
 
 type linkTargetMatcher[R any] struct {
@@ -80,9 +72,8 @@ type linkTargetMatcher[R any] struct {
 	out   R
 }
 
-func (m *linkTargetMatcher[R]) bitmap(t BitmapTargetPred)   { m.out = m.cases.Bitmap(t) }
-func (m *linkTargetMatcher[R]) unique(t UniqueTargetPred)   { m.out = m.cases.Unique(t) }
-func (m *linkTargetMatcher[R]) allRows(t AllRowsTargetPred) { m.out = m.cases.AllRows(t) }
+func (m *linkTargetMatcher[R]) bitmap(t BitmapTargetPred) { m.out = m.cases.Bitmap(t) }
+func (m *linkTargetMatcher[R]) unique(t UniqueTargetPred) { m.out = m.cases.Unique(t) }
 
 // BitmapLinkExpr describes a cross-link predicate along a chain of one or more
 // LINK hops (Hops[0]: S -> T1, ..., Hops[k-1]: T_{k-1} -> Tk).
@@ -125,9 +116,8 @@ func (p AdaptiveLinkPred) unsetMatches() bool {
 // (...) or IN (<query>) with no value is FALSE on it.
 func (le *BitmapLinkExpr) falseOnUnset() bool {
 	return MatchLinkTarget(le.Target, LinkTargetCases[bool]{
-		Bitmap:  func(t BitmapTargetPred) bool { return falseOnNull(t.Expr) },
-		Unique:  func(t UniqueTargetPred) bool { return keyMatchFalseOnNull(t.Match) },
-		AllRows: func(AllRowsTargetPred) bool { return false },
+		Bitmap: func(t BitmapTargetPred) bool { return falseOnNull(t.Expr) },
+		Unique: func(t UniqueTargetPred) bool { return keyMatchFalseOnNull(t.Match) },
 	})
 }
 
@@ -175,9 +165,6 @@ func (ev *bitmapEvaluator) evalLink(le *BitmapLinkExpr, needTrue, needFalse bool
 				pair.falseBM.release()
 			}
 			return nil
-		},
-		AllRows: func(AllRowsTargetPred) error {
-			return fmt.Errorf("evaluate LinkPred on table %d: unexpected AllRowsTargetPred", ev.t.Def.ID)
 		},
 	})
 	if err != nil {
@@ -1573,14 +1560,9 @@ func prepareAdaptiveLinks(tx Reader, acct, scope *account.Statement, t Table, wh
 		target := lastHop.Target
 		var (
 			el    evaluatedLink
-			skip  bool
 			empty bool
 		)
 		err := MatchLinkTarget(pred.Link.Target, LinkTargetCases[error]{
-			AllRows: func(AllRowsTargetPred) error {
-				skip = true
-				return nil
-			},
 			Unique: func(t UniqueTargetPred) error {
 				truePKs, falsePKs, err := evalUniqueTargetPKs(tx, acct, scope, target, t, !pred.Not, pred.Not, &st.scannedBytes)
 				if err != nil {
@@ -1629,9 +1611,6 @@ func prepareAdaptiveLinks(tx Reader, acct, scope *account.Statement, t Table, wh
 			st.release()
 			st.empty = true
 			return st, nil
-		}
-		if skip {
-			continue
 		}
 		evals = append(evals, el)
 	}
@@ -1780,10 +1759,6 @@ func prepareNoBitmapLazyProbes(tx Reader, acct, scope *account.Statement, lazyLi
 			empty bool
 		)
 		err := MatchLinkTarget(pred.Link.Target, LinkTargetCases[error]{
-			AllRows: func(AllRowsTargetPred) error {
-				skip = true
-				return nil
-			},
 			Unique: func(t UniqueTargetPred) error {
 				truePKs, falsePKs, err := evalUniqueTargetPKs(tx, acct, scope, target, t, !pred.Not, pred.Not, scannedBytes)
 				if err != nil {

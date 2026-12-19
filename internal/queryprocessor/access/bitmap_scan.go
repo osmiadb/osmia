@@ -499,10 +499,6 @@ func scanNoBitmapCrossLink(tx Reader, acct *account.Statement, t Table, opts Bit
 			empty bool
 		)
 		err := MatchLinkTarget(pred.Link.Target, LinkTargetCases[error]{
-			AllRows: func(AllRowsTargetPred) error {
-				skip = true
-				return nil
-			},
 			Unique: func(t UniqueTargetPred) error {
 				truePKs, falsePKs, err := evalUniqueTargetPKs(tx, acct, scope, target, t, !pred.Not, pred.Not, nil)
 				if err != nil {

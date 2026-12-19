@@ -221,7 +221,7 @@ func TestEvalBitmapExprSemanticsAndFallback(t *testing.T) {
 	r := &run{acct: acct}
 	env := &bind.Env{Work: acct}
 
-	inExpr, err := r.evalBitmapExpr(bitmapPlanOf(t, "s IN ('x', NULL)").Where, nil, env, func() *account.Statement { return acct }, nil, true)
+	inExpr, err := r.evalBitmapExpr(bitmapPlanOf(t, "s IN ('x', NULL)").Where, nil, env, func() *account.Statement { return acct }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +230,7 @@ func TestEvalBitmapExprSemanticsAndFallback(t *testing.T) {
 		t.Fatalf("IN ('x', NULL) = %T (%+v), want access.InPred preserving NULL element", inExpr, inExpr)
 	}
 
-	nullAny, err := r.evalBitmapExpr(bitmapPlanOf(t, "has_any(e, NULL)").Where, nil, env, func() *account.Statement { return acct }, nil, true)
+	nullAny, err := r.evalBitmapExpr(bitmapPlanOf(t, "has_any(e, NULL)").Where, nil, env, func() *account.Statement { return acct }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +241,7 @@ func TestEvalBitmapExprSemanticsAndFallback(t *testing.T) {
 
 	// Runtime error (1 / 0) in a leaf falls back to AllRowsPred so per-row
 	// WHERE preserves short-circuit error semantics.
-	divZero, err := r.evalBitmapExpr(bitmapPlanOf(t, "n = 1 / 0").Where, nil, env, func() *account.Statement { return acct }, nil, true)
+	divZero, err := r.evalBitmapExpr(bitmapPlanOf(t, "n = 1 / 0").Where, nil, env, func() *account.Statement { return acct }, nil)
 	if err != nil {
 		t.Fatalf("evalBitmapExpr(n = 1 / 0) failed instead of falling back: %v", err)
 	}
@@ -333,7 +333,7 @@ func TestTheElementsOfHasAnyCountInTheWorkingMemoryOfTheScan(t *testing.T) {
 		}
 		scope := acct.Scope()
 		r := &run{acct: acct}
-		_, err := r.evalBitmapExpr(bp.Where, nil, &bind.Env{Work: acct}, func() *account.Statement { return scope }, nil, true)
+		_, err := r.evalBitmapExpr(bp.Where, nil, &bind.Env{Work: acct}, func() *account.Statement { return scope }, nil)
 		var e *dberr.Error
 		switch {
 		case c.ok && (err != nil || scope.Memory() != int64(size)):

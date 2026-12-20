@@ -44,11 +44,13 @@ func (e *storeError) Error() string { return e.msg }
 // item of the level of the evaluation, of the table t, that give the range
 // of the primary key that the server reads, as its planner builds the range:
 // the terms of the top AND (andTerms) that compare a column of the key with
-// '=', '<', '<=', '>', or '>=', or that put it BETWEEN, IN a list, or IS
-// NULL, against expressions that are fixed for the scan (fixedFor). The range
+// '=', 'IS NOT DISTINCT FROM', '<', '<=', '>', or '>=', or that put it
+// BETWEEN, IN a list, has(<array>, <col>), IS NULL, or (<cols>) IN a list,
+// against expressions that are fixed for the scan (fixedFor). The range
 // takes the columns of the key in their order, up to the first column
 // without such a term, and stops after the first column without a term of
-// equality: '=', IN, or IS NULL.
+// equality: '=', 'IS NOT DISTINCT FROM', IN, has(<array>, <col>), IS NULL,
+// or a tuple IN on the columns from that point on.
 //
 // The server can also read fewer rows through another path: a UNIQUE key, a
 // bitmap index, a link column, or a subquery of IN. The model does not
@@ -72,11 +74,27 @@ func (ev *evaluator) keyTerms(t *catalog.Table, where syntax.Expr) []syntax.Expr
 	fixed := func(es ...syntax.Expr) bool {
 		return !slices.ContainsFunc(es, func(e syntax.Expr) bool { return !ev.fixedFor(e) })
 	}
+	type tupleTerm struct {
+		cols []catalog.ColumnID
+		term syntax.Expr
+	}
 	terms := map[catalog.ColumnID][]syntax.Expr{}
 	equal := map[catalog.ColumnID]bool{}
+	var tuples []tupleTerm
 	add := func(id catalog.ColumnID, term syntax.Expr, eq bool) {
 		terms[id] = append(terms[id], term)
 		equal[id] = equal[id] || eq
+	}
+	tupleKeyCols := func(tup *syntax.Tuple) ([]catalog.ColumnID, bool) {
+		cols := make([]catalog.ColumnID, len(tup.Elems))
+		for i, el := range tup.Elems {
+			id, ok := keyColumn(el)
+			if !ok || slices.Contains(cols[:i], id) {
+				return nil, false
+			}
+			cols[i] = id
+		}
+		return cols, len(cols) > 0
 	}
 	for _, term := range andTerms(where) {
 		switch e := term.(type) {
@@ -84,27 +102,66 @@ func (ev *evaluator) keyTerms(t *catalog.Table, where syntax.Expr) []syntax.Expr
 			if !slices.Contains(rangeOps, e.Op) {
 				continue
 			}
+			eq := e.Op == syntax.OpEq || e.Op == syntax.OpNotDistinct
 			if id, ok := keyColumn(e.L); ok && fixed(e.R) {
-				add(id, term, e.Op == syntax.OpEq)
+				add(id, term, eq)
 			} else if id, ok := keyColumn(e.R); ok && fixed(e.L) {
-				add(id, term, e.Op == syntax.OpEq)
+				add(id, term, eq)
 			}
 		case *syntax.Between:
 			if id, ok := keyColumn(e.X); ok && !e.Not && fixed(e.Low, e.High) {
 				add(id, term, false)
 			}
 		case *syntax.In:
-			if id, ok := keyColumn(e.X); ok && !e.Not && e.Query == nil && fixed(e.List...) {
+			if e.Not || e.Query != nil || !fixed(e.List...) {
+				continue
+			}
+			if id, ok := keyColumn(e.X); ok {
 				add(id, term, true)
+			} else if tup, ok := e.X.(*syntax.Tuple); ok {
+				if cols, ok := tupleKeyCols(tup); ok {
+					tuples = append(tuples, tupleTerm{cols: cols, term: term})
+				}
 			}
 		case *syntax.IsNull:
 			if id, ok := keyColumn(e.X); ok && !e.Not {
 				add(id, term, true)
 			}
+		case *syntax.Call:
+			if fn, ok := lookupCall2(e); ok && fn == functions.Has {
+				if id, ok := keyColumn(e.Args[1]); ok && fixed(e.Args[0]) {
+					add(id, term, true)
+				}
+			}
 		}
 	}
+	tupleAt := func(i int) (tupleTerm, bool) {
+		for _, tt := range tuples {
+			w := len(tt.cols)
+			if i+w > len(t.PrimaryKey.Columns) {
+				continue
+			}
+			if !slices.ContainsFunc(t.PrimaryKey.Columns[i:i+w], func(id catalog.ColumnID) bool {
+				return !slices.Contains(tt.cols, id)
+			}) {
+				return tt, true
+			}
+		}
+		return tupleTerm{}, false
+	}
 	var out []syntax.Expr
-	for _, id := range t.PrimaryKey.Columns {
+	for i := 0; i < len(t.PrimaryKey.Columns); {
+		id := t.PrimaryKey.Columns[i]
+		if !equal[id] {
+			if tt, ok := tupleAt(i); ok {
+				for _, kc := range t.PrimaryKey.Columns[i : i+len(tt.cols)] {
+					out = append(out, terms[kc]...)
+				}
+				out = append(out, tt.term)
+				i += len(tt.cols)
+				continue
+			}
+		}
 		if len(terms[id]) == 0 {
 			break
 		}
@@ -112,16 +169,18 @@ func (ev *evaluator) keyTerms(t *catalog.Table, where syntax.Expr) []syntax.Expr
 		if !equal[id] {
 			break
 		}
+		i++
 	}
 	return out
 }
 
 // otherPaths reports whether a term of the top AND of the condition where on
 // the rows of the table t can narrow the rows that the server reads through
-// another path than the primary key: a comparison with '=', '<', '<=', '>',
-// or '>=', BETWEEN, IN a list, or IS NULL on a column of a unique
-// constraint, of an index, or of a link, against expressions that are fixed
-// for the scan, and IN a subquery.
+// another path than the primary key: a comparison with '=',
+// 'IS NOT DISTINCT FROM', '<', '<=', '>', or '>=', BETWEEN, IN a list,
+// (<cols>) IN a list, has, has_all, has_any, or IS NULL on a column of a
+// unique constraint, of an index, or of a link, against expressions that are
+// fixed for the scan, and IN a subquery.
 func (ev *evaluator) otherPaths(t *catalog.Table, where syntax.Expr) bool {
 	paths := map[catalog.ColumnID]bool{}
 	for _, u := range t.Uniques {
@@ -158,21 +217,49 @@ func (ev *evaluator) otherPaths(t *catalog.Table, where syntax.Expr) bool {
 			if !e.Not && e.Query != nil {
 				return true
 			}
-			if !e.Not && onPath(e.X) && fixed(e.List...) {
-				return true
+			if !e.Not && fixed(e.List...) {
+				if onPath(e.X) {
+					return true
+				}
+				if tup, ok := e.X.(*syntax.Tuple); ok && slices.ContainsFunc(tup.Elems, onPath) {
+					return true
+				}
 			}
 		case *syntax.IsNull:
 			if !e.Not && onPath(e.X) {
 				return true
+			}
+		case *syntax.Call:
+			fn, ok := lookupCall2(e)
+			if !ok {
+				continue
+			}
+			switch fn {
+			case functions.Has, functions.HasAny:
+				if onPath(e.Args[1]) && fixed(e.Args[0]) || onPath(e.Args[0]) && fixed(e.Args[1]) {
+					return true
+				}
+			case functions.HasAll:
+				if onPath(e.Args[0]) && fixed(e.Args[1]) {
+					return true
+				}
 			}
 		}
 	}
 	return false
 }
 
+// lookupCall2 returns the built-in function of a plain two-argument call.
+func lookupCall2(e *syntax.Call) (functions.Function, bool) {
+	if e.Name == nil || e.Star || e.Distinct || e.Filter != nil || len(e.Args) != 2 {
+		return functions.Function{}, false
+	}
+	return functions.Lookup(strings.ToLower(e.Name.Name))
+}
+
 // rangeOps are the comparisons of a column of a key that give a range of
 // the key.
-var rangeOps = []syntax.BinaryOp{syntax.OpEq, syntax.OpLt, syntax.OpLe, syntax.OpGt, syntax.OpGe}
+var rangeOps = []syntax.BinaryOp{syntax.OpEq, syntax.OpNotDistinct, syntax.OpLt, syntax.OpLe, syntax.OpGt, syntax.OpGe}
 
 // scanned returns the position of the column of the scanned row that the
 // expression e reads as a whole: a column reference whose binding is a

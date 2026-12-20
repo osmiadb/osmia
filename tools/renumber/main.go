@@ -168,30 +168,21 @@ func markdownFiles(root string) ([]string, error) {
 	for _, p := range top {
 		out = append(out, filepath.Base(p))
 	}
-	walk := func(sub string, optional bool) error {
-		dir := filepath.Join(root, filepath.FromSlash(sub))
-		if optional {
-			if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
-				return nil
-			} else if err != nil {
-				return err
-			}
+	docsDir := filepath.Join(root, "docs")
+	err = filepath.WalkDir(docsDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
 		}
-		return filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if !d.IsDir() && strings.HasSuffix(p, ".md") {
+			rel, err := filepath.Rel(root, p)
 			if err != nil {
 				return err
 			}
-			if !d.IsDir() && strings.HasSuffix(p, ".md") {
-				rel, err := filepath.Rel(root, p)
-				if err != nil {
-					return err
-				}
-				out = append(out, filepath.ToSlash(rel))
-			}
-			return nil
-		})
-	}
-	if err := walk("docs", false); err != nil {
+			out = append(out, filepath.ToSlash(rel))
+		}
+		return nil
+	})
+	if err != nil {
 		return nil, fmt.Errorf("list the documents under docs: %w", err)
 	}
 	slices.Sort(out)

@@ -91,6 +91,19 @@ var legacyReceiverMethods = map[string]int{
 
 var generatedHeader = regexp.MustCompile(`^// Code generated .* DO NOT EDIT\.$`)
 
+// generatorOwnedFiles lists generated Go files produced outside internal/gen/.
+var generatorOwnedFiles = map[string]bool{
+	"internal/format/keyspace/zz_generated.go":             true,
+	"internal/format/keyspace/consumerkey/zz_generated.go": true,
+	"internal/format/keyspace/outboxkey/zz_generated.go":   true,
+	"internal/format/keyspace/streamkey/zz_generated.go":   true,
+	"internal/format/keyspace/tablekey/zz_generated.go":    true,
+}
+
+func isGeneratorOwnedFile(relFile string) bool {
+	return strings.HasPrefix(relFile, "internal/gen/") || generatorOwnedFiles[relFile]
+}
+
 type listPkgFiles struct {
 	ImportPath string
 	Dir        string
@@ -98,32 +111,28 @@ type listPkgFiles struct {
 }
 
 // checkMonoliths checks every non-test, non-generated Go file and receiver
-// type in the module for each build tag in buildTags against default ceilings
-// and the legacy non-increasing ratchet tables.
+// type in the module across buildTags against default ceilings and the exact
+// legacy ratchet tables.
 func checkMonoliths(rootDir string, buildTags []string) ([]string, error) {
-	seen := map[string]bool{}
-	var findings []string
+	maxFileLOC := map[string]int{}
+	maxRecvMethods := map[string]int{}
 	for _, tag := range buildTags {
 		pkgs, err := listGoFiles(rootDir, tag)
 		if err != nil {
 			return nil, err
 		}
-		got, err := checkMonolithPackages(rootDir, pkgs, legacyFileLOC, legacyReceiverMethods)
+		fileLOC, recvMethods, err := measureMonolithPackages(rootDir, pkgs)
 		if err != nil {
 			return nil, err
 		}
-		for _, f := range got {
-			if tag != "" {
-				f += " (build tag " + tag + ")"
-			}
-			if !seen[f] {
-				seen[f] = true
-				findings = append(findings, f)
-			}
+		for relFile, loc := range fileLOC {
+			maxFileLOC[relFile] = max(maxFileLOC[relFile], loc)
+		}
+		for key, count := range recvMethods {
+			maxRecvMethods[key] = max(maxRecvMethods[key], count)
 		}
 	}
-	slices.Sort(findings)
-	return findings, nil
+	return compareMonolithCounts(maxFileLOC, maxRecvMethods, legacyFileLOC, legacyReceiverMethods), nil
 }
 
 func listGoFiles(rootDir, tag string) ([]listPkgFiles, error) {
@@ -184,22 +193,47 @@ func receiverTypeName(expr ast.Expr) string {
 	return ""
 }
 
-func checkMonolithPackages(rootDir string, pkgs []listPkgFiles, fileCeilings, recvCeilings map[string]int) ([]string, error) {
+func aliasTargetName(expr ast.Expr) string {
+	switch e := ast.Unparen(expr).(type) {
+	case *ast.IndexExpr:
+		return aliasTargetName(e.X)
+	case *ast.IndexListExpr:
+		return aliasTargetName(e.X)
+	case *ast.Ident:
+		return e.Name
+	}
+	return ""
+}
+
+func resolveTypeAlias(name string, aliases map[string]string) string {
+	seen := map[string]bool{}
+	for {
+		if seen[name] {
+			return name
+		}
+		seen[name] = true
+		next, ok := aliases[name]
+		if !ok || next == "" {
+			return name
+		}
+		name = next
+	}
+}
+
+func measureMonolithPackages(rootDir string, pkgs []listPkgFiles) (fileLOC, recvMethods map[string]int, err error) {
 	absRoot, err := filepath.Abs(rootDir)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var findings []string
+	fileLOC = map[string]int{}
+	recvMethods = map[string]int{}
 	fset := token.NewFileSet()
 	for _, p := range pkgs {
 		relPkg := strings.TrimPrefix(p.ImportPath, module+"/")
 		if relPkg == module {
 			relPkg = "."
 		}
-		if strings.HasPrefix(relPkg, "internal/gen/") || relPkg == "internal/gen" {
-			continue
-		}
-		recvCounts := map[string]int{}
+		var parsed []*ast.File
 		for _, name := range p.GoFiles {
 			if strings.HasSuffix(name, "_test.go") {
 				continue
@@ -207,28 +241,43 @@ func checkMonolithPackages(rootDir string, pkgs []listPkgFiles, fileCeilings, re
 			full := filepath.Join(p.Dir, name)
 			src, err := os.ReadFile(full)
 			if err != nil {
-				return nil, err
-			}
-			if isGeneratedSource(src) {
-				continue
+				return nil, nil, err
 			}
 			relFile, err := filepath.Rel(absRoot, full)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			relFile = filepath.ToSlash(relFile)
-			loc := countLines(src)
-			ceiling := defaultMaxFileLOC
-			if legacy, ok := fileCeilings[relFile]; ok {
-				ceiling = legacy
+			if isGeneratorOwnedFile(relFile) && isGeneratedSource(src) {
+				continue
 			}
-			if loc > ceiling {
-				findings = append(findings, fmt.Sprintf("%s has %d lines, exceeding ceiling %d", relFile, loc, ceiling))
-			}
+			fileLOC[relFile] = countLines(src)
 			file, err := parser.ParseFile(fset, full, src, parser.SkipObjectResolution)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
+			parsed = append(parsed, file)
+		}
+		aliases := map[string]string{}
+		for _, file := range parsed {
+			for _, decl := range file.Decls {
+				gd, ok := decl.(*ast.GenDecl)
+				if !ok || gd.Tok != token.TYPE {
+					continue
+				}
+				for _, spec := range gd.Specs {
+					ts, ok := spec.(*ast.TypeSpec)
+					if !ok || !ts.Assign.IsValid() {
+						continue
+					}
+					if target := aliasTargetName(ts.Type); target != "" {
+						aliases[ts.Name.Name] = target
+					}
+				}
+			}
+		}
+		recvCounts := map[string]int{}
+		for _, file := range parsed {
 			for _, decl := range file.Decls {
 				fd, ok := decl.(*ast.FuncDecl)
 				if !ok || fd.Recv == nil || len(fd.Recv.List) == 0 {
@@ -236,21 +285,72 @@ func checkMonolithPackages(rootDir string, pkgs []listPkgFiles, fileCeilings, re
 				}
 				recv := receiverTypeName(fd.Recv.List[0].Type)
 				if recv != "" {
+					recv = resolveTypeAlias(recv, aliases)
 					recvCounts[recv]++
 				}
 			}
 		}
 		for recv, count := range recvCounts {
-			key := relPkg + "." + recv
-			ceiling := defaultMaxReceiverMethods
-			if legacy, ok := recvCeilings[key]; ok {
-				ceiling = legacy
+			recvMethods[relPkg+"."+recv] = count
+		}
+	}
+	return fileLOC, recvMethods, nil
+}
+
+func compareMonolithCounts(fileLOC, recvMethods, fileCeilings, recvCeilings map[string]int) []string {
+	var findings []string
+	for relFile, loc := range fileLOC {
+		if legacy, ok := fileCeilings[relFile]; ok {
+			switch {
+			case loc > legacy:
+				findings = append(findings, fmt.Sprintf("%s has %d lines, exceeding ceiling %d", relFile, loc, legacy))
+			case loc < legacy:
+				findings = append(findings, fmt.Sprintf("%s has %d lines, below ceiling %d; lower the ceiling to %d", relFile, loc, legacy, loc))
 			}
-			if count > ceiling {
-				findings = append(findings, fmt.Sprintf("receiver %s has %d methods, exceeding ceiling %d", key, count, ceiling))
+			continue
+		}
+		if loc > defaultMaxFileLOC {
+			findings = append(findings, fmt.Sprintf("%s has %d lines, exceeding ceiling %d", relFile, loc, defaultMaxFileLOC))
+		}
+	}
+	for relFile, legacy := range fileCeilings {
+		if legacy <= defaultMaxFileLOC {
+			findings = append(findings, fmt.Sprintf("legacyFileLOC entry %s = %d must exceed default ceiling %d", relFile, legacy, defaultMaxFileLOC))
+		}
+		if _, ok := fileLOC[relFile]; !ok {
+			findings = append(findings, fmt.Sprintf("legacyFileLOC contains stale entry %s (ceiling %d)", relFile, legacy))
+		}
+	}
+	for key, count := range recvMethods {
+		if legacy, ok := recvCeilings[key]; ok {
+			switch {
+			case count > legacy:
+				findings = append(findings, fmt.Sprintf("receiver %s has %d methods, exceeding ceiling %d", key, count, legacy))
+			case count < legacy:
+				findings = append(findings, fmt.Sprintf("receiver %s has %d methods, below ceiling %d; lower the ceiling to %d", key, count, legacy, count))
 			}
+			continue
+		}
+		if count > defaultMaxReceiverMethods {
+			findings = append(findings, fmt.Sprintf("receiver %s has %d methods, exceeding ceiling %d", key, count, defaultMaxReceiverMethods))
+		}
+	}
+	for key, legacy := range recvCeilings {
+		if legacy <= defaultMaxReceiverMethods {
+			findings = append(findings, fmt.Sprintf("legacyReceiverMethods entry %s = %d must exceed default ceiling %d", key, legacy, defaultMaxReceiverMethods))
+		}
+		if _, ok := recvMethods[key]; !ok {
+			findings = append(findings, fmt.Sprintf("legacyReceiverMethods contains stale entry %s (ceiling %d)", key, legacy))
 		}
 	}
 	slices.Sort(findings)
-	return findings, nil
+	return findings
+}
+
+func checkMonolithPackages(rootDir string, pkgs []listPkgFiles, fileCeilings, recvCeilings map[string]int) ([]string, error) {
+	fileLOC, recvMethods, err := measureMonolithPackages(rootDir, pkgs)
+	if err != nil {
+		return nil, err
+	}
+	return compareMonolithCounts(fileLOC, recvMethods, fileCeilings, recvCeilings), nil
 }

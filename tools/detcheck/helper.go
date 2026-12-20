@@ -110,8 +110,13 @@ func checkHelper(pass *analysis.Pass) error {
 				mapOrder(n.X, "ranges over a map")
 			}
 		case *ast.Ident:
-			if isFunc(pass, n, "maps", mapIterators) && !sorted[n] {
+			switch {
+			case isFunc(pass, n, "maps", mapIterators) && !sorted[n]:
 				mapOrder(n, "uses maps."+n.Name+" other than as slices.Sorted(maps.Keys(m)), slices.SortedFunc(maps.Keys(m), cmp), or slices.Sorted(maps.Values(m))")
+			case !exemptRealTime && isFunc(pass, n, "time", realTimeFuncs):
+				report(n, "a test helper uses time."+n.Name+", which reads or waits on the clock")
+			case !exemptRealTime && isFunc(pass, n, "context", contextDeadlineFuncs):
+				report(n, "a test helper uses context."+n.Name+", which sets a deadline or timeout timer")
 			}
 		case *ast.CallExpr:
 			id := funcIdent(n.Fun)
@@ -131,10 +136,6 @@ func checkHelper(pass *analysis.Pass) error {
 				report(n, "a test helper starts a goroutine with sync.WaitGroup.Go, whose order against the test changes from run to run")
 			case isMethod(pass, id, "golang.org/x/sync/errgroup", "Group", []string{"Go", "TryGo"}):
 				report(n, "a test helper starts a goroutine with errgroup.Group."+id.Name+", whose order against the test changes from run to run")
-			case !exemptRealTime && isFunc(pass, id, "time", realTimeFuncs):
-				report(n, "a test helper calls time."+id.Name+", which reads or waits on the clock")
-			case !exemptRealTime && isFunc(pass, id, "context", contextDeadlineFuncs):
-				report(n, "a test helper calls context."+id.Name+", which sets a deadline or timeout timer")
 			case id != nil:
 				fn, ok := pass.TypesInfo.Uses[id].(*types.Func)
 				if !ok || fn.Pkg() == nil || fn.Signature().Recv() != nil {

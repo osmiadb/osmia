@@ -1126,14 +1126,28 @@ func TestEffectiveExternalMayUseAndNodeEnvelope(t *testing.T) {
 		t.Errorf("carved node/internal/diskmon violations = %q, want none", got)
 	}
 
-	// Positive: shrinking node's MayUse passes.
+	// Negative: shrinking node's MayUse without removing the envelope entries fails.
 	shrunk := defaultRules
 	shrunk.Components = maps.Clone(defaultRules.Components)
 	nodeComp := shrunk.Components["node"]
+	removed := slices.Clone(nodeComp.MayUse[len(nodeComp.MayUse)-2:])
 	nodeComp.MayUse = slices.Clone(nodeComp.MayUse[:len(nodeComp.MayUse)-2])
 	shrunk.Components["node"] = nodeComp
-	if got := externalEnvelopeViolations(shrunk, "node", nodeExternalEnvelope); len(got) > 0 {
-		t.Errorf("shrunk node violations = %q, want none", got)
+	var wantStale []string
+	for _, target := range nodeExternalEnvelope {
+		if slices.Contains(removed, target) {
+			wantStale = append(wantStale, fmt.Sprintf("component %q envelope contains stale entry %q; remove it from the envelope", "node", target))
+		}
+	}
+	if got := externalEnvelopeViolations(shrunk, "node", nodeExternalEnvelope); !slices.Equal(got, wantStale) {
+		t.Errorf("shrunk node violations = %q, want %q", got, wantStale)
+	}
+
+	// Negative: duplicate envelope entry fails.
+	dupEnv := append(slices.Clone(nodeExternalEnvelope), nodeExternalEnvelope[0])
+	wantDup := []string{fmt.Sprintf("component %q envelope lists %q more than once", "node", nodeExternalEnvelope[0])}
+	if got := externalEnvelopeViolations(defaultRules, "node", dupEnv); !slices.Equal(got, wantDup) {
+		t.Errorf("duplicate envelope violations = %q, want %q", got, wantDup)
 	}
 
 	// Negative: widening adjudicator, server, or queryprocessor external MayUse

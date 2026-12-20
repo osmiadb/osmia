@@ -43,14 +43,15 @@ type hubKey struct {
 	tag string
 }
 
-// hubCeilings records the exact non-increasing baselines per (hub, build tag).
-// Values are populated from live measurements and may only decrease.
+// hubCeilings records the exact baseline for each (hub, build tag).
+// Every measured metric must equal its ceiling; lower the ceiling whenever a
+// metric decreases, and remove entries for retired hubs or tags.
 var hubCeilings = map[hubKey]hubMetrics{
 	{rel: "internal/adjudicator", tag: ""}: {
-		SyncFields: 8, AtomicFields: 2, ChanFields: 3, MapFields: 25, MutablePkgVars: 5, LocalChan: 6,
+		SyncFields: 8, AtomicFields: 2, ChanFields: 3, MapFields: 25, MutablePkgVars: 5, LocalChan: 6, GoStmts: 1,
 	},
 	{rel: "internal/adjudicator", tag: "osmiatest"}: {
-		SyncFields: 8, AtomicFields: 2, ChanFields: 3, MapFields: 25, MutablePkgVars: 5, LocalChan: 6,
+		SyncFields: 8, AtomicFields: 2, ChanFields: 3, MapFields: 25, MutablePkgVars: 5, LocalChan: 6, GoStmts: 1,
 	},
 	{rel: "internal/node", tag: ""}: {
 		SyncFields: 13, AtomicFields: 10, ChanFields: 10, MapFields: 20, UnexpIfaceFlds: 1, MutablePkgVars: 2, LocalChan: 10,
@@ -59,10 +60,10 @@ var hubCeilings = map[hubKey]hubMetrics{
 		SyncFields: 13, AtomicFields: 21, ChanFields: 10, MapFields: 20, UnexpIfaceFlds: 1, MutablePkgVars: 3, LocalChan: 10,
 	},
 	{rel: "internal/queryprocessor", tag: ""}: {
-		SyncFields: 11, AtomicFields: 9, ChanFields: 2, MapFields: 14, LocalChan: 2,
+		SyncFields: 11, AtomicFields: 9, ChanFields: 2, MapFields: 14, LocalChan: 2, GoStmts: 1,
 	},
 	{rel: "internal/queryprocessor", tag: "osmiatest"}: {
-		SyncFields: 11, AtomicFields: 9, ChanFields: 2, MapFields: 14, LocalChan: 2,
+		SyncFields: 11, AtomicFields: 9, ChanFields: 2, MapFields: 14, LocalChan: 2, GoStmts: 1,
 	},
 	{rel: "internal/server", tag: ""}: {
 		SyncFields: 3, AtomicFields: 5, ChanFields: 6, MapFields: 5, LocalChan: 6, GoStmts: 3,
@@ -71,32 +72,33 @@ var hubCeilings = map[hubKey]hubMetrics{
 		SyncFields: 3, AtomicFields: 5, ChanFields: 6, MapFields: 5, LocalChan: 6, GoStmts: 3,
 	},
 	{rel: "test/harness/check", tag: ""}: {
-		MapFields: 137, MutablePkgVars: 16,
+		MapFields: 141, MutablePkgVars: 29,
 	},
 	{rel: "test/harness/check", tag: "osmiatest"}: {
-		MapFields: 137, MutablePkgVars: 16,
+		MapFields: 141, MutablePkgVars: 29,
 	},
 }
 
-// compareHubMetrics returns a finding for each metric in got that exceeds max.
-func compareHubMetrics(rel, tag string, got, max hubMetrics) []string {
+// compareHubMetrics returns a finding for each metric in got that differs from
+// want (exceeding it or leaving slack below it).
+func compareHubMetrics(rel, tag string, got, want hubMetrics) []string {
 	type metricSpec struct {
 		name string
 		got  int
-		max  int
+		want int
 	}
 	checks := []metricSpec{
-		{"sync_fields", got.SyncFields, max.SyncFields},
-		{"atomic_fields", got.AtomicFields, max.AtomicFields},
-		{"chan_fields", got.ChanFields, max.ChanFields},
-		{"map_fields", got.MapFields, max.MapFields},
-		{"unexp_iface_fields", got.UnexpIfaceFlds, max.UnexpIfaceFlds},
-		{"mutable_pkg_vars", got.MutablePkgVars, max.MutablePkgVars},
-		{"local_sync", got.LocalSync, max.LocalSync},
-		{"local_chan", got.LocalChan, max.LocalChan},
-		{"atomic_calls", got.AtomicCalls, max.AtomicCalls},
-		{"once_func_calls", got.OnceFuncCalls, max.OnceFuncCalls},
-		{"go_stmts", got.GoStmts, max.GoStmts},
+		{"sync_fields", got.SyncFields, want.SyncFields},
+		{"atomic_fields", got.AtomicFields, want.AtomicFields},
+		{"chan_fields", got.ChanFields, want.ChanFields},
+		{"map_fields", got.MapFields, want.MapFields},
+		{"unexp_iface_fields", got.UnexpIfaceFlds, want.UnexpIfaceFlds},
+		{"mutable_pkg_vars", got.MutablePkgVars, want.MutablePkgVars},
+		{"local_sync", got.LocalSync, want.LocalSync},
+		{"local_chan", got.LocalChan, want.LocalChan},
+		{"atomic_calls", got.AtomicCalls, want.AtomicCalls},
+		{"once_func_calls", got.OnceFuncCalls, want.OnceFuncCalls},
+		{"go_stmts", got.GoStmts, want.GoStmts},
 	}
 	label := rel
 	if tag != "" {
@@ -104,10 +106,30 @@ func compareHubMetrics(rel, tag string, got, max hubMetrics) []string {
 	}
 	var findings []string
 	for _, c := range checks {
-		if c.got > c.max {
-			findings = append(findings, fmt.Sprintf("hub %s %s = %d exceeds ceiling %d", label, c.name, c.got, c.max))
+		switch {
+		case c.got > c.want:
+			findings = append(findings, fmt.Sprintf("hub %s %s = %d exceeds ceiling %d", label, c.name, c.got, c.want))
+		case c.got < c.want:
+			findings = append(findings, fmt.Sprintf("hub %s %s = %d is below ceiling %d; lower the ceiling to %d", label, c.name, c.got, c.want, c.got))
 		}
 	}
+	return findings
+}
+
+func staleHubCeilingFindings(buildTags, roots []string, ceilings map[hubKey]hubMetrics) []string {
+	expected := make(map[hubKey]bool, len(buildTags)*len(roots))
+	for _, tag := range buildTags {
+		for _, rel := range roots {
+			expected[hubKey{rel: rel, tag: tag}] = true
+		}
+	}
+	var findings []string
+	for k := range ceilings {
+		if !expected[k] {
+			findings = append(findings, fmt.Sprintf("hubCeilings contains stale entry %s (build tag %q)", k.rel, k.tag))
+		}
+	}
+	slices.Sort(findings)
 	return findings
 }
 
@@ -115,7 +137,7 @@ func compareHubMetrics(rel, tag string, got, max hubMetrics) []string {
 // buildTags and checks their measured state/concurrency metrics against
 // hubCeilings.
 func checkHubStateless(rootDir string, buildTags []string) ([]string, error) {
-	var findings []string
+	findings := staleHubCeilingFindings(buildTags, hubRoots, hubCeilings)
 	for _, tag := range buildTags {
 		got, err := measureHubs(rootDir, tag, hubRoots)
 		if err != nil {
@@ -184,7 +206,7 @@ func measureHubs(rootDir, tag string, rels []string) (map[string]hubMetrics, err
 // explosion across intra-hub references.
 func analyzeHubPackage(pkg *types.Package, info *types.Info, files []*ast.File) hubMetrics {
 	var m hubMetrics
-	mutated, aliased := collectPkgVarUsage(pkg, info, files)
+	directMutated, methodMutated, aliased := collectPkgVarUsage(pkg, info, files)
 
 	for _, f := range files {
 		for _, decl := range f.Decls {
@@ -201,14 +223,14 @@ func analyzeHubPackage(pkg *types.Package, info *types.Info, files []*ast.File) 
 							if !ok || obj == nil {
 								continue
 							}
-							walkOwnedType(obj.Type(), pkg, &m, false, map[types.Type]bool{})
+							walkOwnedType(obj.Type(), pkg, &m, false, map[*types.Named]bool{})
 							rhs, hasRHS := valueSpecRHS(vs, i)
-							if !isImmutablePkgVar(obj, rhs, hasRHS, len(vs.Names) > 1 && len(vs.Values) == 1, info, mutated, aliased) {
+							if !isImmutablePkgVar(obj, pkg, rhs, hasRHS, len(vs.Names) > 1 && len(vs.Values) == 1, info, directMutated, methodMutated, aliased) {
 								m.MutablePkgVars++
 							}
-							if hasRHS {
-								inspectExprAndBody(rhs, pkg, info, &m, false)
-							}
+						}
+						for _, val := range vs.Values {
+							inspectExprAndBody(val, pkg, info, &m, false)
 						}
 					}
 				} else if d.Tok == token.TYPE {
@@ -242,21 +264,19 @@ func walkStructFields(st *types.Struct, hubPkg *types.Package, m *hubMetrics, ow
 		if !ownDecl && !f.Exported() {
 			continue
 		}
-		walkOwnedType(f.Type(), hubPkg, m, true, map[types.Type]bool{})
+		walkOwnedType(f.Type(), hubPkg, m, true, map[*types.Named]bool{})
 	}
 }
 
 // walkOwnedType inspects t for sync, x/sync, atomic, channel, map (when
-// structField is true), and unexported same-package interface types.
-func walkOwnedType(t types.Type, hubPkg *types.Package, m *hubMetrics, structField bool, seen map[types.Type]bool) {
+// structField is true), and unexported same-package or non-empty anonymous
+// interface types. seen guards only active *types.Named recursion cycles so
+// sibling fields of the same type are each counted.
+func walkOwnedType(t types.Type, hubPkg *types.Package, m *hubMetrics, structField bool, seen map[*types.Named]bool) {
 	if t == nil {
 		return
 	}
 	t = types.Unalias(t)
-	if seen[t] {
-		return
-	}
-	seen[t] = true
 
 	switch u := t.(type) {
 	case *types.Pointer:
@@ -280,52 +300,65 @@ func walkOwnedType(t types.Type, hubPkg *types.Package, m *hubMetrics, structFie
 			walkOwnedType(u.Field(i).Type(), hubPkg, m, true, seen)
 		}
 	case *types.Interface:
-		// Ignore empty interfaces (any) and anonymous interfaces here.
+		// Empty interfaces (any / interface{}) carry no behavior to hide state behind.
+		if structField && u.NumMethods() > 0 {
+			m.UnexpIfaceFlds++
+		}
 		return
 	case *types.Signature:
 		// Function parameters and return values do not own state on the struct.
 		return
 	case *types.Named:
+		if seen[u] {
+			return
+		}
+		seen[u] = true
+		defer delete(seen, u)
+
 		obj := u.Obj()
 		if obj == nil {
 			return
 		}
 		if p := obj.Pkg(); p != nil {
 			pp := p.Path()
+			base := u
+			if u.TypeArgs().Len() > 0 {
+				walkTypeArgs(u, hubPkg, m, structField, seen)
+				base = u.Origin()
+			}
 			switch {
 			case pp == "sync" || strings.HasPrefix(pp, "golang.org/x/sync/"):
 				m.SyncFields++
-				walkTypeArgs(u, hubPkg, m, structField, seen)
 				return
 			case pp == "sync/atomic":
 				m.AtomicFields++
-				walkTypeArgs(u, hubPkg, m, structField, seen)
 				return
 			case p == hubPkg:
-				if _, isIface := u.Underlying().(*types.Interface); isIface {
+				if _, isIface := base.Underlying().(*types.Interface); isIface {
 					if structField && !obj.Exported() {
 						m.UnexpIfaceFlds++
 					}
 					return
 				}
-				walkTypeArgs(u, hubPkg, m, structField, seen)
-				if _, isStruct := u.Underlying().(*types.Struct); isStruct {
+				if _, isStruct := base.Underlying().(*types.Struct); isStruct {
 					// Stop at other named structs declared in the same hub
 					// package: each declaration's fields are walked once.
 					return
 				}
-				walkOwnedType(u.Underlying(), hubPkg, m, structField, seen)
+				walkOwnedType(base.Underlying(), hubPkg, m, structField, seen)
 				return
 			default:
-				walkTypeArgs(u, hubPkg, m, structField, seen)
-				if st, isStruct := u.Underlying().(*types.Struct); isStruct {
-					for i := range st.NumFields() {
-						f := st.Field(i)
+				switch under := base.Underlying().(type) {
+				case *types.Struct:
+					for i := range under.NumFields() {
+						f := under.Field(i)
 						if !f.Exported() {
 							continue
 						}
 						walkOwnedType(f.Type(), hubPkg, m, structField, seen)
 					}
+				case *types.Map, *types.Chan, *types.Slice, *types.Array, *types.Pointer:
+					walkOwnedType(under, hubPkg, m, structField, seen)
 				}
 				return
 			}
@@ -333,7 +366,7 @@ func walkOwnedType(t types.Type, hubPkg *types.Package, m *hubMetrics, structFie
 	}
 }
 
-func walkTypeArgs(u *types.Named, hubPkg *types.Package, m *hubMetrics, structField bool, seen map[types.Type]bool) {
+func walkTypeArgs(u *types.Named, hubPkg *types.Package, m *hubMetrics, structField bool, seen map[*types.Named]bool) {
 	args := u.TypeArgs()
 	for i := range args.Len() {
 		walkOwnedType(args.At(i), hubPkg, m, structField, seen)
@@ -341,17 +374,14 @@ func walkTypeArgs(u *types.Named, hubPkg *types.Package, m *hubMetrics, structFi
 }
 
 // walkLocalSyncType counts sync, x/sync, and sync/atomic types allocated
-// directly in a function body (zero-value var, composite literal, new(), or
-// container element type). It stops at named structs in hubPkg.
-func walkLocalSyncType(t types.Type, hubPkg *types.Package, m *hubMetrics, seen map[types.Type]bool) {
+// directly in a function body (zero-value var, composite literal, new(),
+// make(), or package-level constructor result). It stops at named structs in
+// hubPkg. seen guards only active *types.Named recursion cycles.
+func walkLocalSyncType(t types.Type, hubPkg *types.Package, m *hubMetrics, seen map[*types.Named]bool) {
 	if t == nil {
 		return
 	}
 	t = types.Unalias(t)
-	if seen[t] {
-		return
-	}
-	seen[t] = true
 	switch u := t.(type) {
 	case *types.Pointer:
 		walkLocalSyncType(u.Elem(), hubPkg, m, seen)
@@ -367,6 +397,12 @@ func walkLocalSyncType(t types.Type, hubPkg *types.Package, m *hubMetrics, seen 
 			walkLocalSyncType(u.Field(i).Type(), hubPkg, m, seen)
 		}
 	case *types.Named:
+		if seen[u] {
+			return
+		}
+		seen[u] = true
+		defer delete(seen, u)
+
 		obj := u.Obj()
 		if obj == nil || obj.Pkg() == nil {
 			return
@@ -376,12 +412,16 @@ func walkLocalSyncType(t types.Type, hubPkg *types.Package, m *hubMetrics, seen 
 		case pp == "sync" || strings.HasPrefix(pp, "golang.org/x/sync/") || pp == "sync/atomic":
 			m.LocalSync++
 		case obj.Pkg() == hubPkg:
-			args := u.TypeArgs()
-			for i := range args.Len() {
-				walkLocalSyncType(args.At(i), hubPkg, m, seen)
+			base := u
+			if u.TypeArgs().Len() > 0 {
+				args := u.TypeArgs()
+				for i := range args.Len() {
+					walkLocalSyncType(args.At(i), hubPkg, m, seen)
+				}
+				base = u.Origin()
 			}
-			if _, isStruct := u.Underlying().(*types.Struct); !isStruct {
-				walkLocalSyncType(u.Underlying(), hubPkg, m, seen)
+			if _, isStruct := base.Underlying().(*types.Struct); !isStruct {
+				walkLocalSyncType(base.Underlying(), hubPkg, m, seen)
 			}
 		}
 	}
@@ -405,7 +445,7 @@ func inspectStmt(root ast.Node, hubPkg *types.Package, info *types.Info, m *hubM
 					walkStructFields(st, hubPkg, m, true)
 				}
 			}
-			// Keep inspecting nested expressions/types? Fields are already walked.
+			// Fields are already walked; skip descending into the type declaration.
 			return false
 		case *ast.ValueSpec:
 			if len(x.Values) == 0 {
@@ -421,7 +461,7 @@ func inspectStmt(root ast.Node, hubPkg *types.Package, info *types.Info, m *hubM
 					if _, isChan := t.Underlying().(*types.Chan); isChan {
 						m.LocalChan++
 					} else {
-						walkLocalSyncType(t, hubPkg, m, map[types.Type]bool{})
+						walkLocalSyncType(t, hubPkg, m, map[*types.Named]bool{})
 					}
 				}
 			}
@@ -434,23 +474,22 @@ func inspectStmt(root ast.Node, hubPkg *types.Package, info *types.Info, m *hubM
 					if _, isStruct := named.Underlying().(*types.Struct); isStruct {
 						args := named.TypeArgs()
 						for i := range args.Len() {
-							walkLocalSyncType(args.At(i), hubPkg, m, map[types.Type]bool{})
+							walkLocalSyncType(args.At(i), hubPkg, m, map[*types.Named]bool{})
 						}
 						break
 					}
 				}
-				// Wait: avoid double-counting when a composite literal is a slice
-				// or map holding composite literal elements (e.g. []sync.Mutex{{}}).
-				// For slices/arrays/maps, their element CompositeLits are visited
-				// individually below unless empty.
+				// For non-empty slice, array, and map literals, element composite
+				// literals are counted when visited below, so only empty literals
+				// are walked here.
 				switch u := t.Underlying().(type) {
 				case *types.Slice, *types.Array, *types.Map:
 					if len(x.Elts) == 0 {
-						walkLocalSyncType(u, hubPkg, m, map[types.Type]bool{})
+						walkLocalSyncType(u, hubPkg, m, map[*types.Named]bool{})
 					}
 				case *types.Struct:
 					// Anonymous struct literal or sync/x/sync/atomic struct literal.
-					walkLocalSyncType(t, hubPkg, m, map[types.Type]bool{})
+					walkLocalSyncType(t, hubPkg, m, map[*types.Named]bool{})
 				}
 			}
 		case *ast.CallExpr:
@@ -535,26 +574,39 @@ func inspectCall(call *ast.CallExpr, hubPkg *types.Package, info *types.Info, m 
 					if _, isChan := t.Underlying().(*types.Chan); isChan {
 						m.LocalChan++
 					} else {
-						walkLocalSyncType(t, hubPkg, m, map[types.Type]bool{})
+						walkLocalSyncType(t, hubPkg, m, map[*types.Named]bool{})
 					}
 				}
 			case "new":
 				if tv, ok := info.Types[call.Args[0]]; ok && tv.Type != nil {
-					walkLocalSyncType(tv.Type, hubPkg, m, map[types.Type]bool{})
+					walkLocalSyncType(tv.Type, hubPkg, m, map[*types.Named]bool{})
 				}
 			}
+			return
 		}
 	}
-	// Also count WaitGroup.Go, errgroup.Group.Go, and errgroup.Group.TryGo as
-	// goroutine spawns so workers cannot evade *ast.GoStmt.
-	selID := callSelectorIdent(fun)
-	if selID == nil {
+	var fn *types.Func
+	if id, ok := fun.(*ast.Ident); ok {
+		fn, _ = info.Uses[id].(*types.Func)
+	} else if selID := callSelectorIdent(fun); selID != nil {
+		fn, _ = info.Uses[selID].(*types.Func)
+	}
+	if fn == nil || fn.Pkg() == nil {
 		return
 	}
-	fn, ok := info.Uses[selID].(*types.Func)
-	if !ok || fn.Pkg() == nil || fn.Signature().Recv() == nil {
+	pp := fn.Pkg().Path()
+	if fn.Signature().Recv() == nil {
+		if (pp == "time" || pp == "context") && fn.Name() == "AfterFunc" {
+			m.GoStmts++
+			return
+		}
+		if (pp == "sync" && !isOnceFuncName(fn.Name())) || strings.HasPrefix(pp, "golang.org/x/sync/") || pp == "sync/atomic" {
+			walkCallResultSyncTypes(call, hubPkg, info, m)
+		}
 		return
 	}
+	// Count WaitGroup.Go, errgroup.Group.Go, and errgroup.Group.TryGo as
+	// goroutine spawns alongside *ast.GoStmt.
 	rt := types.Unalias(fn.Signature().Recv().Type())
 	if ptr, ok := rt.(*types.Pointer); ok {
 		rt = types.Unalias(ptr.Elem())
@@ -563,13 +615,26 @@ func inspectCall(call *ast.CallExpr, hubPkg *types.Package, info *types.Info, m 
 	if !ok {
 		return
 	}
-	pp := fn.Pkg().Path()
 	name := named.Obj().Name()
 	if pp == "sync" && name == "WaitGroup" && fn.Name() == "Go" {
 		m.GoStmts++
 	} else if pp == "golang.org/x/sync/errgroup" && name == "Group" && (fn.Name() == "Go" || fn.Name() == "TryGo") {
 		m.GoStmts++
 	}
+}
+
+func walkCallResultSyncTypes(call *ast.CallExpr, hubPkg *types.Package, info *types.Info, m *hubMetrics) {
+	tv, ok := info.Types[call]
+	if !ok || tv.Type == nil {
+		return
+	}
+	if tup, ok := tv.Type.(*types.Tuple); ok {
+		for i := range tup.Len() {
+			walkLocalSyncType(tup.At(i).Type(), hubPkg, m, map[*types.Named]bool{})
+		}
+		return
+	}
+	walkLocalSyncType(tv.Type, hubPkg, m, map[*types.Named]bool{})
 }
 
 // inspectPkgSelector checks package-qualified references resolving via
@@ -625,11 +690,23 @@ func valueSpecRHS(vs *ast.ValueSpec, i int) (ast.Expr, bool) {
 	return nil, false
 }
 
+type readOnlyMode int
+
+const (
+	readOnlyNone readOnlyMode = iota
+	readOnlyScalar
+	readOnlyKeys
+	readOnlyElems
+	readOnlyAll
+)
+
 // collectPkgVarUsage finds package-level vars in pkg that are mutated directly
-// or whose map/slice value escapes into an alias or function call that could
-// mutate it.
-func collectPkgVarUsage(pkg *types.Package, info *types.Info, files []*ast.File) (mutated, aliased map[*types.Var]bool) {
-	mutated = map[*types.Var]bool{}
+// (assignment, inc/dec, address-of, delete/clear, or mutating maps helpers),
+// mutated via a pointer-receiver or mutable-container method, or whose mutable
+// or pointer-bearing value escapes into an alias or call.
+func collectPkgVarUsage(pkg *types.Package, info *types.Info, files []*ast.File) (directMutated, methodMutated, aliased map[*types.Var]bool) {
+	directMutated = map[*types.Var]bool{}
+	methodMutated = map[*types.Var]bool{}
 	aliased = map[*types.Var]bool{}
 
 	isPkgVar := func(e ast.Expr) (*types.Var, bool) {
@@ -660,37 +737,67 @@ func collectPkgVarUsage(pkg *types.Package, info *types.Info, files []*ast.File)
 		}
 	}
 
-	readOnlyAllowedArg := func(call *ast.CallExpr, arg ast.Expr) bool {
+	callReadOnlyMode := func(call *ast.CallExpr) readOnlyMode {
 		fun := ast.Unparen(call.Fun)
-		if id, ok := fun.(*ast.Ident); ok {
-			if b, ok := info.Uses[id].(*types.Builtin); ok {
-				return b.Name() == "len" || b.Name() == "cap"
-			}
-		}
 		if sel := callSelectorIdent(fun); sel != nil {
 			if fn, ok := info.Uses[sel].(*types.Func); ok && fn.Pkg() != nil && fn.Signature().Recv() == nil {
 				switch fn.Pkg().Path() {
 				case "slices":
 					switch fn.Name() {
-					case "Contains", "ContainsFunc", "Index", "IndexFunc", "Clone", "Equal", "EqualFunc", "Min", "Max", "BinarySearch":
-						return true
-					case "Concat":
-						return true
+					case "Contains", "Index", "Equal", "Min", "Max", "BinarySearch":
+						return readOnlyScalar
+					case "ContainsFunc", "IndexFunc", "Clone", "EqualFunc", "Concat":
+						return readOnlyElems
 					}
 				case "maps":
 					switch fn.Name() {
-					case "Keys", "Values", "All", "Clone", "Equal", "EqualFunc":
-						return true
+					case "Equal":
+						return readOnlyScalar
+					case "Keys":
+						return readOnlyKeys
+					case "Values":
+						return readOnlyElems
+					case "All", "Clone", "EqualFunc":
+						return readOnlyAll
 					}
 				}
 			}
 		}
-		_ = arg
+		return readOnlyNone
+	}
+
+	isSafeReadOnlyArg := func(mode readOnlyMode, arg ast.Expr) bool {
+		switch mode {
+		case readOnlyNone:
+			return false
+		case readOnlyScalar:
+			return true
+		case readOnlyKeys:
+			if m, ok := types.Unalias(info.TypeOf(arg)).Underlying().(*types.Map); ok {
+				return !containsMutableOrPointerType(m.Key(), map[*types.Named]bool{})
+			}
+			return false
+		case readOnlyElems:
+			switch u := types.Unalias(info.TypeOf(arg)).Underlying().(type) {
+			case *types.Slice:
+				return !containsMutableOrPointerType(u.Elem(), map[*types.Named]bool{})
+			case *types.Map:
+				return !containsMutableOrPointerType(u.Elem(), map[*types.Named]bool{})
+			}
+			return false
+		case readOnlyAll:
+			if m, ok := types.Unalias(info.TypeOf(arg)).Underlying().(*types.Map); ok {
+				return !containsMutableOrPointerType(m.Key(), map[*types.Named]bool{}) &&
+					!containsMutableOrPointerType(m.Elem(), map[*types.Named]bool{})
+			}
+			return false
+		}
 		return false
 	}
 
-	// safeUse marks AST identifiers that are only read safely (index target,
-	// range target, selector target, or argument to a known read-only helper).
+	// safeUse marks AST identifiers that are only read safely (index returning
+	// an immutable value, range binding immutable values, immutable FieldVal
+	// selector, or argument to a read-only helper).
 	safeUse := map[*ast.Ident]bool{}
 	for _, f := range files {
 		ast.Inspect(f, func(n ast.Node) bool {
@@ -701,17 +808,17 @@ func collectPkgVarUsage(pkg *types.Package, info *types.Info, files []*ast.File)
 			case *ast.AssignStmt:
 				for _, lhs := range x.Lhs {
 					if v, ok := rootVar(lhs); ok {
-						mutated[v] = true
+						directMutated[v] = true
 					}
 				}
 			case *ast.IncDecStmt:
 				if v, ok := rootVar(x.X); ok {
-					mutated[v] = true
+					directMutated[v] = true
 				}
 			case *ast.UnaryExpr:
 				if x.Op == token.AND {
 					if v, ok := rootVar(x.X); ok {
-						mutated[v] = true
+						directMutated[v] = true
 					}
 				}
 			case *ast.CallExpr:
@@ -722,7 +829,7 @@ func collectPkgVarUsage(pkg *types.Package, info *types.Info, files []*ast.File)
 						case "delete", "clear":
 							if len(x.Args) > 0 {
 								if v, ok := rootVar(x.Args[0]); ok {
-									mutated[v] = true
+									directMutated[v] = true
 								}
 							}
 						case "len", "cap":
@@ -735,8 +842,9 @@ func collectPkgVarUsage(pkg *types.Package, info *types.Info, files []*ast.File)
 						return true
 					}
 				}
+				mode := callReadOnlyMode(x)
 				for _, arg := range x.Args {
-					if readOnlyAllowedArg(x, arg) {
+					if isSafeReadOnlyArg(mode, arg) {
 						if argID, ok := ast.Unparen(arg).(*ast.Ident); ok {
 							safeUse[argID] = true
 						}
@@ -748,31 +856,78 @@ func collectPkgVarUsage(pkg *types.Package, info *types.Info, files []*ast.File)
 						case "DeleteFunc", "Copy", "Insert":
 							if len(x.Args) > 0 {
 								if v, ok := rootVar(x.Args[0]); ok {
-									mutated[v] = true
+									directMutated[v] = true
 								}
 							}
 						}
 					}
 				}
 			case *ast.IndexExpr:
-				if id, ok := ast.Unparen(x.X).(*ast.Ident); ok {
+				resType := info.TypeOf(x)
+				if resType != nil && containsMutableOrPointerType(resType, map[*types.Named]bool{}) {
+					if v, ok := rootVar(x.X); ok {
+						aliased[v] = true
+					}
+				} else if id, ok := ast.Unparen(x.X).(*ast.Ident); ok {
 					safeUse[id] = true
 				}
 			case *ast.RangeStmt:
-				if id, ok := ast.Unparen(x.X).(*ast.Ident); ok {
+				exposesMutable := rangeExprExposesMutable(x.Key, info) || rangeExprExposesMutable(x.Value, info)
+				if exposesMutable {
+					if v, ok := rootVar(x.X); ok {
+						aliased[v] = true
+					}
+				} else if id, ok := ast.Unparen(x.X).(*ast.Ident); ok {
 					safeUse[id] = true
 				}
 			case *ast.SliceExpr:
 				// Slicing a package-level slice creates an alias to its backing array.
 			case *ast.SelectorExpr:
-				if id, ok := ast.Unparen(x.X).(*ast.Ident); ok {
-					safeUse[id] = true
+				sel, ok := info.Selections[x]
+				if !ok {
+					return true
+				}
+				switch sel.Kind() {
+				case types.FieldVal:
+					if containsMutableOrPointerType(sel.Type(), map[*types.Named]bool{}) {
+						if v, ok := rootVar(x.X); ok {
+							aliased[v] = true
+						}
+					} else if id, ok := ast.Unparen(x.X).(*ast.Ident); ok {
+						safeUse[id] = true
+					}
+				case types.MethodVal:
+					fn, ok := sel.Obj().(*types.Func)
+					if !ok {
+						return true
+					}
+					recv := fn.Signature().Recv()
+					if recv == nil {
+						return true
+					}
+					recvType := types.Unalias(recv.Type())
+					ptr, isPtr := recvType.(*types.Pointer)
+					if isPtr && isRegexpType(ptr.Elem()) && fn.Name() == "Longest" {
+						if v, ok := rootVar(x.X); ok {
+							directMutated[v] = true
+						}
+					} else if isPtr || containsMutableOrPointerType(recvType, map[*types.Named]bool{}) {
+						if v, ok := rootVar(x.X); ok {
+							methodMutated[v] = true
+						}
+					} else if id, ok := ast.Unparen(x.X).(*ast.Ident); ok {
+						safeUse[id] = true
+					}
+				case types.MethodExpr:
+					// Receiver is a type expression; any variable passed to the
+					// resulting function is analyzed at its argument site.
 				}
 			}
 			return true
 		})
 	}
-	// Any reference to a map/slice package var outside safeUse marks it aliased.
+	// Any reference to a mutable or pointer-bearing package var outside
+	// safeUse marks it aliased.
 	markAliased := func(root ast.Node) {
 		ast.Inspect(root, func(n ast.Node) bool {
 			id, ok := n.(*ast.Ident)
@@ -783,7 +938,7 @@ func collectPkgVarUsage(pkg *types.Package, info *types.Info, files []*ast.File)
 			if !ok || v == nil || v.Pkg() != pkg || v.Parent() != pkg.Scope() {
 				return true
 			}
-			if hasMutableContainerType(v.Type()) {
+			if containsMutableOrPointerType(v.Type(), map[*types.Named]bool{}) {
 				aliased[v] = true
 			}
 			return true
@@ -808,81 +963,227 @@ func collectPkgVarUsage(pkg *types.Package, info *types.Info, files []*ast.File)
 			}
 		}
 	}
-	return mutated, aliased
+	return directMutated, methodMutated, aliased
 }
+
+func isRegexpType(t types.Type) bool {
+	named, ok := types.Unalias(t).(*types.Named)
+	return ok && named.Obj() != nil && named.Obj().Pkg() != nil &&
+		named.Obj().Pkg().Path() == "regexp" && named.Obj().Name() == "Regexp"
+}
+
+func rangeExprExposesMutable(expr ast.Expr, info *types.Info) bool {
+	if expr == nil {
+		return false
+	}
+	if id, ok := ast.Unparen(expr).(*ast.Ident); ok && id.Name == "_" {
+		return false
+	}
+	t := info.TypeOf(expr)
+	return t != nil && containsMutableOrPointerType(t, map[*types.Named]bool{})
+}
+
+type initKind int
+
+const (
+	initMutable initKind = iota
+	initImmutableValue
+	initImmutableHandle
+)
 
 // isImmutablePkgVar reports whether a package-level var is an immutable
 // lookup table, sentinel error, or compiled regular expression rather than
 // mutable global state.
-func isImmutablePkgVar(obj *types.Var, rhs ast.Expr, hasRHS, multiReturn bool, info *types.Info, mutated, aliased map[*types.Var]bool) bool {
-	if !hasRHS || multiReturn || mutated[obj] {
+func isImmutablePkgVar(obj *types.Var, pkg *types.Package, rhs ast.Expr, hasRHS, multiReturn bool, info *types.Info, directMutated, methodMutated, aliased map[*types.Var]bool) bool {
+	if !hasRHS || multiReturn || directMutated[obj] {
 		return false
 	}
-	if hasMutableContainerType(obj.Type()) && aliased[obj] {
+	kind := classifyImmutableInit(obj.Type(), pkg, rhs, info)
+	switch kind {
+	case initMutable:
 		return false
-	}
-	return isImmutableInit(obj.Type(), rhs, info)
-}
-
-func hasMutableContainerType(t types.Type) bool {
-	switch types.Unalias(t).Underlying().(type) {
-	case *types.Map, *types.Slice:
+	case initImmutableHandle:
+		return !obj.Exported()
+	case initImmutableValue:
+		if methodMutated[obj] {
+			return false
+		}
+		if containsMutableOrPointerType(obj.Type(), map[*types.Named]bool{}) {
+			return !obj.Exported() && !aliased[obj]
+		}
 		return true
 	}
 	return false
 }
 
-func isImmutableInit(t types.Type, expr ast.Expr, info *types.Info) bool {
+// containsMutableOrPointerType reports whether t is or recursively contains a
+// map, slice, pointer, unsafe.Pointer, chan, interface, or function type.
+func containsMutableOrPointerType(t types.Type, seen map[*types.Named]bool) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	switch u := t.(type) {
+	case *types.Map, *types.Slice, *types.Pointer, *types.Chan, *types.Interface, *types.Signature:
+		return true
+	case *types.Basic:
+		return u.Kind() == types.UnsafePointer
+	case *types.Array:
+		return containsMutableOrPointerType(u.Elem(), seen)
+	case *types.Struct:
+		for i := range u.NumFields() {
+			if containsMutableOrPointerType(u.Field(i).Type(), seen) {
+				return true
+			}
+		}
+		return false
+	case *types.Tuple:
+		for i := range u.Len() {
+			if containsMutableOrPointerType(u.At(i).Type(), seen) {
+				return true
+			}
+		}
+		return false
+	case *types.Named:
+		if seen[u] {
+			return false
+		}
+		seen[u] = true
+		defer delete(seen, u)
+		base := u
+		if u.TypeArgs().Len() > 0 {
+			args := u.TypeArgs()
+			for i := range args.Len() {
+				if containsMutableOrPointerType(args.At(i), seen) {
+					return true
+				}
+			}
+			base = u.Origin()
+		}
+		return containsMutableOrPointerType(base.Underlying(), seen)
+	}
+	return false
+}
+
+// hasSamePkgMethods reports whether t or any type nested within t is a named
+// type declared in pkg that has any method (value or pointer receiver).
+func hasSamePkgMethods(t types.Type, pkg *types.Package, seen map[*types.Named]bool) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	switch u := t.(type) {
+	case *types.Array:
+		return hasSamePkgMethods(u.Elem(), pkg, seen)
+	case *types.Slice:
+		return hasSamePkgMethods(u.Elem(), pkg, seen)
+	case *types.Pointer:
+		return hasSamePkgMethods(u.Elem(), pkg, seen)
+	case *types.Map:
+		return hasSamePkgMethods(u.Key(), pkg, seen) || hasSamePkgMethods(u.Elem(), pkg, seen)
+	case *types.Struct:
+		for i := range u.NumFields() {
+			if hasSamePkgMethods(u.Field(i).Type(), pkg, seen) {
+				return true
+			}
+		}
+		return false
+	case *types.Named:
+		if seen[u] {
+			return false
+		}
+		seen[u] = true
+		defer delete(seen, u)
+		if u.Obj() != nil && u.Obj().Pkg() == pkg && u.NumMethods() > 0 {
+			return true
+		}
+		base := u
+		if u.TypeArgs().Len() > 0 {
+			args := u.TypeArgs()
+			for i := range args.Len() {
+				if hasSamePkgMethods(args.At(i), pkg, seen) {
+					return true
+				}
+			}
+			base = u.Origin()
+		}
+		return hasSamePkgMethods(base.Underlying(), pkg, seen)
+	}
+	return false
+}
+
+func isImmutableCompositeLit(t types.Type, lit *ast.CompositeLit, pkg *types.Package) bool {
+	if len(lit.Elts) == 0 || hasSamePkgMethods(t, pkg, map[*types.Named]bool{}) {
+		return false
+	}
+	switch u := types.Unalias(t).Underlying().(type) {
+	case *types.Map:
+		return !containsMutableOrPointerType(u.Key(), map[*types.Named]bool{}) &&
+			!containsMutableOrPointerType(u.Elem(), map[*types.Named]bool{})
+	case *types.Slice:
+		return !containsMutableOrPointerType(u.Elem(), map[*types.Named]bool{})
+	case *types.Array:
+		return !containsMutableOrPointerType(u.Elem(), map[*types.Named]bool{})
+	case *types.Struct:
+		return !containsMutableOrPointerType(u, map[*types.Named]bool{})
+	}
+	return false
+}
+
+func classifyImmutableInit(t types.Type, pkg *types.Package, expr ast.Expr, info *types.Info) initKind {
 	expr = ast.Unparen(expr)
 	if expr == nil {
-		return false
+		return initMutable
 	}
 	switch e := expr.(type) {
 	case *ast.CompositeLit:
-		// Empty composite literals (map[K]V{} or []T{}) are never lookup tables.
-		if len(e.Elts) == 0 {
-			return false
+		if isImmutableCompositeLit(t, e, pkg) {
+			return initImmutableValue
 		}
-		return true
+		return initMutable
 	case *ast.CallExpr:
 		fun := ast.Unparen(e.Fun)
 		sel := callSelectorIdent(fun)
 		if sel == nil {
 			// Disallow make(), new(), and arbitrary local/IIFE calls.
-			return false
+			return initMutable
 		}
 		fn, ok := info.Uses[sel].(*types.Func)
 		if !ok || fn.Pkg() == nil || fn.Signature().Recv() != nil {
-			return false
+			return initMutable
 		}
 		pp, name := fn.Pkg().Path(), fn.Name()
 		switch {
-		case pp == "errors" && name == "New":
-			return true
-		case pp == "errors" && name == "Join":
-			return true
+		case pp == "errors" && (name == "New" || name == "Join"):
+			return initImmutableHandle
 		case pp == "fmt" && name == "Errorf":
-			return true
+			return initImmutableHandle
 		case pp == "github.com/osmiadb/osmia/internal/dberr" && (name == "New" || name == "NewMsg"):
-			return true
+			return initImmutableHandle
 		case pp == "regexp" && (name == "MustCompile" || name == "MustCompilePOSIX"):
-			return true
-		case pp == "slices" && name == "Concat":
-			return len(e.Args) > 0
-		case pp == "strings" && name == "Split":
-			return true
+			return initImmutableHandle
 		case pp == "time" && (name == "Date" || name == "Unix"):
-			return true
+			return initImmutableHandle
+		case pp == "slices" && name == "Concat":
+			if len(e.Args) == 0 {
+				return initMutable
+			}
+			if sl, ok := types.Unalias(t).Underlying().(*types.Slice); ok &&
+				!containsMutableOrPointerType(sl.Elem(), map[*types.Named]bool{}) {
+				return initImmutableValue
+			}
+			return initMutable
+		case pp == "strings" && name == "Split":
+			return initImmutableValue
 		}
-		return false
+		return initMutable
 	case *ast.BasicLit:
-		return true
+		return initImmutableValue
 	}
 	// Compile-time constant expressions (including type conversions of constants
 	// such as int64(unsafe.Sizeof(...))) are immutable values when never mutated.
 	if tv, ok := info.Types[expr]; ok && tv.Value != nil {
-		return true
+		return initImmutableValue
 	}
-	_ = t
-	return false
+	return initMutable
 }

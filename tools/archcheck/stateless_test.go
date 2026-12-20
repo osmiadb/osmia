@@ -250,10 +250,10 @@ type myMap map[string]int
 type box[T any] struct{ V T }
 
 type Hub struct {
-	direct map[string]int
-	named  myMap
+	direct  map[string]int
+	named   myMap
 	aliased myMu
-	boxed  box[chan int]
+	boxed   box[chan int]
 }
 
 var (
@@ -294,6 +294,172 @@ func Mutate() {
 	}
 	if mapVarMetrics.LocalSync != 1 {
 		t.Errorf("LocalSync = %d, want 1 (got %+v)", mapVarMetrics.LocalSync, mapVarMetrics)
+	}
+}
+
+func TestStatelessImportedNamedNonStructAndSiblingCounting(t *testing.T) {
+	got := loadOverlayHub(t, "internal/archcheckprobe_named", map[string]string{
+		"named.go": `package archcheckprobe_named
+
+import (
+	"net/http"
+	"net/url"
+	"sync"
+
+	"github.com/osmiadb/osmia/internal/archcheckprobe_extnamed"
+)
+
+type Hub struct {
+	vals  url.Values
+	hdr   http.Header
+	idx   archcheckprobe_extnamed.Index
+	ch    archcheckprobe_extnamed.Signal
+	locks struct {
+		a, b sync.Mutex
+		c    sync.RWMutex
+	}
+	hidden interface {
+		lock()
+		unlock()
+	}
+	empty  any
+	empty2 interface{}
+}
+
+func LocalLocks() {
+	var s = struct {
+		a, b sync.Mutex
+		c    sync.RWMutex
+	}{}
+	_ = s
+}
+`,
+		"../archcheckprobe_extnamed/ext.go": `package archcheckprobe_extnamed
+
+type Index map[string]int
+type Signal chan struct{}
+`,
+	})
+	if got.MapFields != 3 {
+		t.Errorf("MapFields = %d, want 3 (got %+v)", got.MapFields, got)
+	}
+	if got.ChanFields != 1 {
+		t.Errorf("ChanFields = %d, want 1 (got %+v)", got.ChanFields, got)
+	}
+	if got.SyncFields != 3 {
+		t.Errorf("SyncFields = %d, want 3 (got %+v)", got.SyncFields, got)
+	}
+	if got.LocalSync != 3 {
+		t.Errorf("LocalSync = %d, want 3 (got %+v)", got.LocalSync, got)
+	}
+	if got.UnexpIfaceFlds != 1 {
+		t.Errorf("UnexpIfaceFlds = %d, want 1 (got %+v)", got.UnexpIfaceFlds, got)
+	}
+}
+
+func TestStatelessDetectsMutablePkgVarBypasses(t *testing.T) {
+	got := loadOverlayHub(t, "internal/archcheckprobe_pkgvar", map[string]string{
+		"pkgvar.go": `package archcheckprobe_pkgvar
+
+type counter struct{ n int }
+
+func (c *counter) inc() { c.n++ }
+
+type myMap map[string]int
+
+func (m myMap) Set(k string, v int) { m[k] = v }
+
+type holder struct{ m map[string]int }
+
+var (
+	c             = counter{n: 1}
+	tbl           = []counter{{n: 1}}
+	t             = myMap{"a": 1}
+	st            = holder{m: map[string]int{"a": 1}}
+	gm            = []map[string]int{{"init": 1}}
+	Registry      = map[string]int{"a": 1}
+	ExportedNames = []string{"a"}
+	okLookup      = map[string]int{"a": 1}
+	okArray       = [...]int{1, 2}
+	okStruct      = struct{ a int }{a: 1}
+)
+
+func Touch() int {
+	c.inc()
+	tbl[0].inc()
+	t.Set("b", 2)
+	m := st.m
+	m["b"] = 2
+	nested := gm[0]
+	nested["k"] = 42
+	return okLookup["a"] + okArray[0] + okStruct.a
+}
+`,
+	})
+	if got.MutablePkgVars != 7 {
+		t.Errorf("MutablePkgVars = %d, want 7 (got %+v)", got.MutablePkgVars, got)
+	}
+}
+
+func TestStatelessBlankVarMultiLHSConstructorsAndAfterFunc(t *testing.T) {
+	got := loadOverlayHub(t, "internal/archcheckprobe_blank", map[string]string{
+		"blank.go": `package archcheckprobe_blank
+
+import (
+	"context"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
+)
+
+var _ = func() int {
+	go func() {}()
+	_ = sync.OnceFunc(func() {})
+	var x int32
+	_ = atomic.AddInt32(&x, 1)
+	_ = make(chan int)
+	var mu sync.Mutex
+	_ = mu
+	return 0
+}()
+
+var a, b = func() (int, int) {
+	_ = sync.OnceFunc(func() {})
+	return 1, 2
+}()
+
+func LocalAndTimers(ctx context.Context, l sync.Locker) {
+	sem := semaphore.NewWeighted(1)
+	c := sync.NewCond(l)
+	eg, _ := errgroup.WithContext(ctx)
+	_ = sem
+	_ = c
+	_ = eg
+	time.AfterFunc(time.Second, func() {})
+	context.AfterFunc(ctx, func() {})
+}
+`,
+	})
+	if got.GoStmts != 3 {
+		t.Errorf("GoStmts = %d, want 3 (got %+v)", got.GoStmts, got)
+	}
+	if got.OnceFuncCalls != 2 {
+		t.Errorf("OnceFuncCalls = %d, want 2 (got %+v)", got.OnceFuncCalls, got)
+	}
+	if got.AtomicCalls != 1 {
+		t.Errorf("AtomicCalls = %d, want 1 (got %+v)", got.AtomicCalls, got)
+	}
+	if got.LocalChan != 1 {
+		t.Errorf("LocalChan = %d, want 1 (got %+v)", got.LocalChan, got)
+	}
+	if got.LocalSync != 4 {
+		t.Errorf("LocalSync = %d, want 4 (got %+v)", got.LocalSync, got)
+	}
+	if got.MutablePkgVars != 2 {
+		t.Errorf("MutablePkgVars = %d, want 2 (got %+v)", got.MutablePkgVars, got)
 	}
 }
 
@@ -339,17 +505,34 @@ type Box struct {
 	}
 }
 
-func TestCompareHubMetricsReportsOnlyExceededCeilings(t *testing.T) {
+func TestCompareHubMetricsReportsExceededAndSlackCeilings(t *testing.T) {
 	got := compareHubMetrics("internal/node", "osmiatest",
-		hubMetrics{SyncFields: 3, AtomicCalls: 2, GoStmts: 1},
-		hubMetrics{SyncFields: 2, AtomicCalls: 2, GoStmts: 0},
+		hubMetrics{SyncFields: 3, AtomicCalls: 2, GoStmts: 1, MapFields: 4},
+		hubMetrics{SyncFields: 2, AtomicCalls: 2, GoStmts: 0, MapFields: 7},
 	)
 	want := []string{
 		"hub internal/node (build tag osmiatest) sync_fields = 3 exceeds ceiling 2",
+		"hub internal/node (build tag osmiatest) map_fields = 4 is below ceiling 7; lower the ceiling to 4",
 		"hub internal/node (build tag osmiatest) go_stmts = 1 exceeds ceiling 0",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("compareHubMetrics = %q, want %q", got, want)
+	}
+}
+
+func TestStaleHubCeilingFindingsReportsRetiredKeys(t *testing.T) {
+	got := staleHubCeilingFindings([]string{"", "osmiatest"}, []string{"internal/node"}, map[hubKey]hubMetrics{
+		{rel: "internal/node", tag: ""}:          {},
+		{rel: "internal/node", tag: "osmiatest"}: {},
+		{rel: "internal/old", tag: ""}:           {},
+		{rel: "internal/node", tag: "legacy"}:    {},
+	})
+	want := []string{
+		`hubCeilings contains stale entry internal/node (build tag "legacy")`,
+		`hubCeilings contains stale entry internal/old (build tag "")`,
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("staleHubCeilingFindings = %q, want %q", got, want)
 	}
 }
 

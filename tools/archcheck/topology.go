@@ -7,10 +7,10 @@ import (
 	"strings"
 )
 
-// nodeExternalEnvelope is the allowed set of external MayUse entries across
-// internal/node and internal/node/internal/.... Shrinking internal/node or
-// moving a subset of these edges into a private sub-package under
-// internal/node/internal/... passes; adding a new external edge fails.
+// nodeExternalEnvelope is the exact set of external MayUse entries across
+// internal/node and internal/node/internal/.... Moving a subset of these edges
+// into a private sub-package under internal/node/internal/... passes; adding a
+// new external edge or leaving a stale entry in this list fails.
 var nodeExternalEnvelope = []string{
 	"adjudicator",
 	"commitrequest",
@@ -299,12 +299,25 @@ func effectiveExternalMayUse(r Rules, root string) []string {
 }
 
 // externalEnvelopeViolations returns a finding for each entry in
-// effectiveExternalMayUse(r, root) that envelope does not contain.
+// effectiveExternalMayUse(r, root) missing from envelope, and for each
+// duplicate or stale entry in envelope.
 func externalEnvelopeViolations(r Rules, root string, envelope []string) []string {
 	var violations []string
-	for _, target := range effectiveExternalMayUse(r, root) {
+	live := effectiveExternalMayUse(r, root)
+	for _, target := range live {
 		if !slices.Contains(envelope, target) {
 			violations = append(violations, fmt.Sprintf("component %q effective external MayUse includes %q, which is outside the allowed envelope", root, target))
+		}
+	}
+	seen := map[string]bool{}
+	for _, target := range envelope {
+		if seen[target] {
+			violations = append(violations, fmt.Sprintf("component %q envelope lists %q more than once", root, target))
+			continue
+		}
+		seen[target] = true
+		if !slices.Contains(live, target) {
+			violations = append(violations, fmt.Sprintf("component %q envelope contains stale entry %q; remove it from the envelope", root, target))
 		}
 	}
 	return violations

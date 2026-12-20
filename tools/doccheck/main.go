@@ -7,7 +7,7 @@
 // are not fetched. Directories named .git or testdata are not searched.
 //
 // Markdown files under .agents/skills/ must not hardcode milestone numbers
-// ("Milestone N").
+// (for example "Milestone N", "milestone n", or "Milestone #N").
 //
 // With -sql, doccheck parses the SQL examples instead of the links. It reads
 // each fenced code block with the language sql, splits it at each ';' outside
@@ -132,7 +132,7 @@ type checker struct {
 	docs map[string]*doc
 }
 
-var milestoneNumPattern = regexp.MustCompile(`Milestone \d+`)
+var milestoneNumPattern = regexp.MustCompile(`(?i)\bmilestone\s*#?\d+`)
 
 func check(root string) ([]problem, error) {
 	files, err := markdownFiles(root)

@@ -166,17 +166,35 @@ jobs:
       - uses: ./.github/actions/go
         with:
           kind: static
+      - id: golangci-lint-version
+        name: Read golangci-lint version from mise.toml
+        run: |
+          set -euo pipefail
+          version=$(sed -nE 's/^golangci-lint[[:space:]]*=[[:space:]]*"([^"]+)"/\1/p' mise.toml)
+          if [ -z "$version" ]; then
+            echo "::error::could not read golangci-lint version from mise.toml"
+            exit 1
+          fi
+          if [ "$(printf '%s\n' "$version" | wc -l)" -ne 1 ]; then
+            echo "::error::found multiple golangci-lint versions in mise.toml"
+            exit 1
+          fi
+          case "$version" in
+            v*) ;;
+            *) version="v$version" ;;
+          esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - id: golangci-lint-bin
         name: Restore cached golangci-lint binary
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.local/bin/golangci-lint
-          key: golangci-lint-bin-v2.15.0-${{ runner.os }}-${{ runner.arch }}
+          key: golangci-lint-bin-${{ steps.golangci-lint-version.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
       - if: steps.golangci-lint-bin.outputs.cache-hit != 'true'
         name: Install golangci-lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
-          version: v2.15.0
+          version: ${{ steps.golangci-lint-version.outputs.version }}
           install-only: true
           skip-cache: true
       - if: steps.golangci-lint-bin.outputs.cache-hit != 'true'
@@ -185,8 +203,20 @@ jobs:
           mkdir -p ~/.local/bin
           cp "$(command -v golangci-lint)" ~/.local/bin/golangci-lint
       - name: Run offline static gate
+        env:
+          EXPECTED_GOLANGCI_LINT_VERSION: ${{ steps.golangci-lint-version.outputs.version }}
         run: |
           export PATH="$HOME/.local/bin:$PATH"
+          actual=$(golangci-lint version)
+          echo "$actual"
+          want="${EXPECTED_GOLANGCI_LINT_VERSION#v}"
+          case "$actual" in
+            *" $want "*) ;;
+            *)
+              echo "::error::golangci-lint version mismatch: want $want, got: $actual"
+              exit 1
+              ;;
+          esac
           ./scripts/gate.sh
       # govulncheck reads the versions of the dependencies from go.mod: a
       # user of the module builds it with those versions.

@@ -15,8 +15,13 @@ import (
 	"bytes"
 	"math"
 	"runtime"
+	"sync"
 	"testing"
 )
+
+// allocMu serializes process-global runtime.ReadMemStats windows so
+// concurrent callers do not corrupt each other's TotalAlloc delta.
+var allocMu sync.Mutex
 
 // DefaultPerByte is the default byte-per-input-byte allocation multiplier for
 // compact binary decoders.
@@ -45,9 +50,13 @@ func Alloc(t testing.TB, n int, decode func()) {
 // AllocBoundPerByte(n, perByte). Use Alloc for compact binary formats and
 // AllocPerByte for formats whose Go in-memory representation has a higher
 // linear constant (such as Protobuf messages or Roaring containers).
+// Callers must run non-parallel because runtime.ReadMemStats is process-global;
+// allocMu serializes concurrent in-process callers.
 func AllocPerByte(t testing.TB, n int, perByte uint64, decode func()) {
 	t.Helper()
 	bound := AllocBoundPerByte(n, perByte)
+	allocMu.Lock()
+	defer allocMu.Unlock()
 	got := uint64(math.MaxUint64)
 	for range 3 {
 		var before, after runtime.MemStats

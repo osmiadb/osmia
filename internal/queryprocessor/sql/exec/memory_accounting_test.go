@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"connectrpc.com/connect/v2/connectproto"
@@ -108,7 +109,13 @@ func (s *sinkRows) Row(values []types.Value) error {
 	return nil
 }
 
+// memStatsMu serializes process-global runtime.ReadMemStats calls in this
+// package. Callers must remain non-parallel.
+var memStatsMu sync.Mutex
+
 func liveHeapBytes() uint64 {
+	memStatsMu.Lock()
+	defer memStatsMu.Unlock()
 	runtime.GC()
 	runtime.GC()
 	var m runtime.MemStats

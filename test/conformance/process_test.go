@@ -45,6 +45,7 @@ type outputLine struct {
 // the test ends.
 func startOsmia(t *testing.T, args, env []string) *process {
 	t.Helper()
+	admission.AdmitWeight(t, serverWeight(false))
 	p := startProgram(t, osmiaPath(t), args, osmiaEnv(env))
 	outputCheck.watch(p)
 	return p
@@ -53,6 +54,7 @@ func startOsmia(t *testing.T, args, env []string) *process {
 // startOsmiaTest starts the test-only osmia binary. See startOsmia.
 func startOsmiaTest(t *testing.T, args, env []string) *process {
 	t.Helper()
+	admission.AdmitWeight(t, serverWeight(false))
 	p := startProgram(t, osmiaTestPath(t), args, osmiaEnv(env))
 	outputCheck.watch(p)
 	return p

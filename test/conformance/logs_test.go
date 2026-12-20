@@ -241,6 +241,7 @@ func TestLogLinesHaveTheShapeOfTheEventsDefinition(t *testing.T) {
 
 func TestLogMessageIsFixedForEachEvent(t *testing.T) {
 	parallel(t)
+	admission.AdmitWeight(t, 2*serverWeight(false))
 	first := startServer(t)
 	// A server at the level warn writes no line of server_started. It writes
 	// the line of in_memory_mode when it has started.

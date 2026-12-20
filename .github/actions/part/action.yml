@@ -439,6 +439,13 @@ runs:
         else
           awk '/^stress: pass [0-9]+ (passed|failed) in / { n++ } END { print n + 0 }' "$output" > "$out/passes"
         fi
+        # Record a runner-level OOM or kernel-kill collapse marker when the Go
+        # runtime or go test reports one at line start (outside indented child
+        # process logs). explore.yml combines this with per-runner victim counts
+        # and job-without-result failures while still reporting 3/3 regressions.
+        if [ "$result" != passed ] && grep -qE '^(runtime: out of memory|fatal error: runtime: out of memory|fatal error: out of memory|signal: killed$)' "$output"; then
+          echo "oom" > "$out/collapse"
+        fi
         # The seeds of each test that failed or did not end, one line for
         # each test and seed: the seed of each line where the harness says
         # how to run the seed again ("run it again with: ... -seed=<seed>").

@@ -703,15 +703,64 @@ jobs:
             } > "$issues/regression.body"
             { printf '%s found these failures again:\n\n' "${about^}"; cat "$dir/table"; } > "$issues/regression.comment"
           fi
-          # One issue for each test that passed in a run again.
+          # Classify runner-level collapses so a single resource collapse does
+          # not mass-file dozens of victim issues or one issue per dead shard.
+          # A runner is collapsed when it has a bug runner-level failure
+          # (job/error/none), an explicit collapse marker from part/action.yml
+          # with bug rows, or at least COLLAPSE_MIN_VICTIMS bug rows that
+          # passed in isolated reruns. Regressions (3/3 rerun failures) are
+          # never hidden by collapse classification.
+          collapse_min_victims=${COLLAPSE_MIN_VICTIMS:-10}
+          : > "$dir/collapsed.tsv"
+          while IFS=$'\t' read -r name bug_count runner_kind; do
+            reasons=""
+            if [ -s "$RUNNER_TEMP/units/unit-$name/collapse" ]; then
+              reasons=$(head -n 1 "$RUNNER_TEMP/units/unit-$name/collapse")
+            fi
+            if [ "$runner_kind" != "-" ]; then
+              reasons=${reasons:+$reasons, }$runner_kind
+            fi
+            if [ "$bug_count" -ge "$collapse_min_victims" ]; then
+              reasons=${reasons:+$reasons, }shard-collapse
+            fi
+            if [ -n "$reasons" ]; then
+              printf '%s\t%s\t%s\n' "$name" "$reasons" "$bug_count" >> "$dir/collapsed.tsv"
+            fi
+          done < <(awk -F '\t' -v OFS='\t' '
+            $8 == "bug" {
+              count[$1]++
+              if ($2 == "-") rkind[$1] = $4
+              else if (!($1 in rkind)) rkind[$1] = "-"
+            }
+            END { for (n in count) print n, count[n], rkind[n] }' "$dir/classified.tsv" | sort)
+          if [ -s "$dir/collapsed.tsv" ]; then
+            awk -F '\t' 'FILENAME == ARGV[1] { c[$1] = 1; next } $8 == "bug" && ($1 in c)' "$dir/collapsed.tsv" "$dir/classified.tsv" | table 50 > "$dir/collapse-table"
+            {
+              echo "| Runner | Reason | Bug rows |"
+              echo "| --- | --- | --- |"
+              awk -F '\t' '{ printf "| %s | %s | %s |\n", $1, $2, $3 }' "$dir/collapsed.tsv"
+            } > "$dir/collapse-runners"
+            echo "Runner collapses on $REF" > "$issues/collapse.title"
+            echo bug > "$issues/collapse.label"
+            {
+              printf '%s hit runner-level failures or shard-wide collapses. Isolated reruns passed for the rows below; regressions that failed every rerun are reported separately.\n\n' "${about^}"
+              cat "$dir/collapse-runners"
+              printf '\n'
+              cat "$dir/collapse-table"
+              printf '\n%s\n' "$facts"
+            } > "$issues/collapse.body"
+            {
+              printf '%s hit runner-level failures or shard-wide collapses again:\n\n' "${about^}"
+              cat "$dir/collapse-runners"
+              printf '\n'
+              cat "$dir/collapse-table"
+            } > "$issues/collapse.comment"
+          fi
+          # One issue for each non-collapsed test that passed in a run again.
           n=0
           while IFS=$'\t' read -r name pkg test; do
             n=$((n + 1))
-            if [ "$pkg" = - ]; then
-              awk -F '\t' -v n="$name" '$8 == "bug" && $1 == n && $2 == "-"' "$dir/classified.tsv" | table 50 > "$dir/table"
-            else
-              awk -F '\t' -v p="$pkg" -v t="$test" '$8 == "bug" && $2 == p && $3 == t' "$dir/classified.tsv" | table 50 > "$dir/table"
-            fi
+            awk -F '\t' -v p="$pkg" -v t="$test" 'FILENAME == ARGV[1] { c[$1] = 1; next } $8 == "bug" && !($1 in c) && $2 == p && $3 == t' "$dir/collapsed.tsv" "$dir/classified.tsv" | table 50 > "$dir/table"
             echo "$(short "$name" "$pkg" "$test") fails in some runs on $REF" > "$issues/bug-$n.title"
             echo bug > "$issues/bug-$n.label"
             {
@@ -720,7 +769,9 @@ jobs:
               printf '\n%s\n' "$facts"
             } > "$issues/bug-$n.body"
             { printf '%s found this failure again:\n\n' "${about^}"; cat "$dir/table"; } > "$issues/bug-$n.comment"
-          done < <(awk -F '\t' -v OFS='\t' '$8 == "bug" && !seen[$2 OFS $3 OFS ($2 == "-" ? $1 : "")]++ { print $1, $2, $3 }' "$dir/classified.tsv")
+          done < <(awk -F '\t' -v OFS='\t' '
+            FILENAME == ARGV[1] { c[$1] = 1; next }
+            $8 == "bug" && !($1 in c) && $2 != "-" && !seen[$2 OFS $3]++ { print $1, $2, $3 }' "$dir/collapsed.tsv" "$dir/classified.tsv")
           if [ "$ISSUES" != true ]; then
             echo "The round files no issue: it is not a standard round of main, and the input file-issues is false."
           fi

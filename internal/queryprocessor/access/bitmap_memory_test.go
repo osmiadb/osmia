@@ -5,8 +5,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"maps"
+	"math"
 	"runtime"
 	"slices"
+	"sync"
 	"testing"
 
 	"connectrpc.com/connect/v2/connectproto"
@@ -87,6 +89,33 @@ func wantBitmapMemoryLimit(t *testing.T, label string, err error) {
 	}
 }
 
+// memStatsMu serializes process-global runtime.ReadMemStats calls in this
+// package. Tests using these helpers must remain non-parallel.
+var memStatsMu sync.Mutex
+
+func minAllocBytes(t *testing.T, runs int, run func(measure func(op func()))) uint64 {
+	t.Helper()
+	memStatsMu.Lock()
+	defer memStatsMu.Unlock()
+	best := uint64(math.MaxUint64)
+	for range runs {
+		measured := false
+		run(func(op func()) {
+			runtime.GC()
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			op()
+			runtime.ReadMemStats(&after)
+			best = min(best, after.TotalAlloc-before.TotalAlloc)
+			measured = true
+		})
+		if !measured {
+			t.Fatal("minAllocBytes callback did not call measure")
+		}
+	}
+	return best
+}
+
 // CandidateTopK with no Want must not preallocate a slice of size
 // Cardinality() before checking statement_memory. A 512-chunk contiguous
 // Roaring span holds 2,097,152 row IDs in ~32 bytes of bitmap memory, and is
@@ -95,62 +124,60 @@ func wantBitmapMemoryLimit(t *testing.T, label string, err error) {
 // call fires.
 func TestScanBitmapOrderByDoesNotPreallocateFullCardinalityBeforeHold(t *testing.T) {
 	tbl, idxA, idxB := bitmapMemoryTestTable(t)
-	tx := newBitmapMemTxn()
 	fullChunk := fullEncodedBitmapChunk(t)
-
-	// 512 contiguous full chunks = 2,097,152 row IDs in a single Roaring span.
 	const numChunks = 512
 	valOne := tablekey.BitmapOf(tablekey.Int64(1))
-	for cid := range uint64(numChunks) {
-		k, err := tablekey.BitmapForwardKey(tbl.ID, idxA, keyspace.NoTenant(), valOne, ids.ChunkID(cid))
-		if err != nil {
-			t.Fatal(err)
-		}
-		tx.keys[string(k)] = fullChunk
-	}
 	counter, err := tablekey.RowIdCounterKey(tbl.ID, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
-	tx.keys[string(counter)] = binary.AppendUvarint([]byte{0x08}, numChunks*bitmap.ChunkBits*SparseOrderDenom+1)
-	// Populate reverse 0x01 entries for the first 32 row IDs so the heap
-	// reaches its Hold cleanly before running out of reverse entries.
 	encVal, err := tablekey.EncodeBitmapValue(valOne)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for rid := uint64(0); rid < 32; rid++ {
-		rk, err := tablekey.BitmapReverseKey(tbl.ID, idxB, keyspace.NoTenant(), ids.RowID(rid))
-		if err != nil {
+
+	allocDelta := minAllocBytes(t, 3, func(measure func(op func())) {
+		tx := newBitmapMemTxn()
+		// 512 contiguous full chunks = 2,097,152 row IDs in a single Roaring span.
+		for cid := range uint64(numChunks) {
+			k, err := tablekey.BitmapForwardKey(tbl.ID, idxA, keyspace.NoTenant(), valOne, ids.ChunkID(cid))
+			if err != nil {
+				t.Fatal(err)
+			}
+			tx.keys[string(k)] = fullChunk
+		}
+		tx.keys[string(counter)] = binary.AppendUvarint([]byte{0x08}, numChunks*bitmap.ChunkBits*SparseOrderDenom+1)
+		// Populate reverse 0x01 entries for the first 32 row IDs so the heap
+		// reaches its Hold cleanly before running out of reverse entries.
+		for rid := range uint64(32) {
+			rk, err := tablekey.BitmapReverseKey(tbl.ID, idxB, keyspace.NoTenant(), ids.RowID(rid))
+			if err != nil {
+				t.Fatal(err)
+			}
+			tx.keys[string(rk)] = encVal
+		}
+
+		acct := newBitmapAcct(t)
+		// Leave only 128 bytes of headroom after EvalBitmap's tiny span charge.
+		pre := account.MemoryMax - 128
+		if err := acct.Hold(pre); err != nil {
 			t.Fatal(err)
 		}
-		tx.keys[string(rk)] = encVal
-	}
 
-	acct := newBitmapAcct(t)
-	// Leave only 128 bytes of headroom after EvalBitmap's tiny span charge.
-	pre := account.MemoryMax - 128
-	if err := acct.Hold(pre); err != nil {
-		t.Fatal(err)
-	}
+		var scanErr error
+		measure(func() {
+			scanErr = scanOrdered(tx, acct, Table{TableRef: catalog.TableRef{Def: tbl}}, orderedScan{
+				Where:   EqPred{IndexID: uint32(idxA), Value: types.Int64Value(1)},
+				OrderBy: []scanplan.OrderCol[catalog.ReadSource]{{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(idxB)}}},
+			}, func(Row, int) (bool, error) { return true, nil })
+		})
+		wantBitmapMemoryLimit(t, "CandidateTopK over 2M-row span", scanErr)
+		if acct.Memory() != int64(pre) {
+			t.Fatalf("CandidateTopK leaked %d bytes on SIZE_LIMIT_EXCEEDED", acct.Memory()-int64(pre))
+		}
+	})
 
-	runtime.GC()
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-
-	err = scanOrdered(tx, acct, Table{TableRef: catalog.TableRef{Def: tbl}}, orderedScan{
-		Where:   EqPred{IndexID: uint32(idxA), Value: types.Int64Value(1)},
-		OrderBy: []scanplan.OrderCol[catalog.ReadSource]{{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(idxB)}}},
-	}, func(Row, int) (bool, error) { return true, nil })
-
-	runtime.ReadMemStats(&after)
-	wantBitmapMemoryLimit(t, "CandidateTopK over 2M-row span", err)
-	if acct.Memory() != int64(pre) {
-		t.Fatalf("CandidateTopK leaked %d bytes on SIZE_LIMIT_EXCEEDED", acct.Memory()-int64(pre))
-	}
-
-	allocDelta := after.TotalAlloc - before.TotalAlloc
-	t.Logf("CandidateTopK 2M-row span abort: TotalAlloc delta = %d B", allocDelta)
+	t.Logf("CandidateTopK 2M-row span abort: min TotalAlloc delta = %d B", allocDelta)
 	// An uncapped heap of 2,097,152 entries allocates >= 64 MiB.
 	const maxAllowedAlloc = 16 << 20
 	if allocDelta > maxAllowedAlloc {
@@ -164,49 +191,47 @@ func TestScanBitmapOrderByDoesNotPreallocateFullCardinalityBeforeHold(t *testing
 // of the group.
 func TestScanBitmapPageTieGroupDoesNotPreallocateBeforeHold(t *testing.T) {
 	tbl, idxA, _ := bitmapMemoryTestTable(t)
-	tx := newBitmapMemTxn()
 	fullChunk := fullEncodedBitmapChunk(t)
-
-	// 512 contiguous full chunks for a = 1 (2,097,152 matching row IDs).
 	const numChunks = 512
 	valOne := tablekey.BitmapOf(tablekey.Int64(1))
-	for cid := range uint64(numChunks) {
-		k, err := tablekey.BitmapForwardKey(tbl.ID, idxA, keyspace.NoTenant(), valOne, ids.ChunkID(cid))
-		if err != nil {
+
+	allocDelta := minAllocBytes(t, 3, func(measure func(op func())) {
+		tx := newBitmapMemTxn()
+		// 512 contiguous full chunks for a = 1 (2,097,152 matching row IDs).
+		for cid := range uint64(numChunks) {
+			k, err := tablekey.BitmapForwardKey(tbl.ID, idxA, keyspace.NoTenant(), valOne, ids.ChunkID(cid))
+			if err != nil {
+				t.Fatal(err)
+			}
+			tx.keys[string(k)] = fullChunk
+		}
+
+		acct := newBitmapAcct(t)
+		// Leave headroom for the 512 tiny chunk payloads (~3.5 KiB) and the
+		// bitmap of the group.
+		chunkBudget := numChunks*len(fullChunk) + 1024
+		pre := account.MemoryMax - chunkBudget
+		if err := acct.Hold(pre); err != nil {
 			t.Fatal(err)
 		}
-		tx.keys[string(k)] = fullChunk
-	}
 
-	acct := newBitmapAcct(t)
-	// Leave headroom for the 512 tiny chunk payloads (~3.5 KiB) and the
-	// bitmap of the group.
-	chunkBudget := numChunks*len(fullChunk) + 1024
-	pre := account.MemoryMax - chunkBudget
-	if err := acct.Hold(pre); err != nil {
-		t.Fatal(err)
-	}
+		var scanErr error
+		measure(func() {
+			_, scanErr = ScanBitmapPage(tx, acct, Table{TableRef: catalog.TableRef{Def: tbl}}, BitmapPageOptions{
+				OrderIndexID: uint32(idxA),
+				ScanLimit:    PageScanNoLimit,
+				Columns:      []int{1}, // covering (a only) -> byRowID=true
+			}, func(Row, int) (PageAction, error) { return PageStop, nil })
+		})
+		if scanErr != nil {
+			t.Fatalf("ScanBitmapPage 2M-row tie group: %v", scanErr)
+		}
+		if acct.Memory() != int64(pre) {
+			t.Fatalf("ScanBitmapPage leaked %d bytes", acct.Memory()-int64(pre))
+		}
+	})
 
-	runtime.GC()
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-
-	_, err := ScanBitmapPage(tx, acct, Table{TableRef: catalog.TableRef{Def: tbl}}, BitmapPageOptions{
-		OrderIndexID: uint32(idxA),
-		ScanLimit:    PageScanNoLimit,
-		Columns:      []int{1}, // covering (a only) -> byRowID=true
-	}, func(Row, int) (PageAction, error) { return PageStop, nil })
-
-	runtime.ReadMemStats(&after)
-	if err != nil {
-		t.Fatalf("ScanBitmapPage 2M-row tie group: %v", err)
-	}
-	if acct.Memory() != int64(pre) {
-		t.Fatalf("ScanBitmapPage leaked %d bytes", acct.Memory()-int64(pre))
-	}
-
-	allocDelta := after.TotalAlloc - before.TotalAlloc
-	t.Logf("ScanBitmapPage 2M-row tie group first row: TotalAlloc delta = %d B", allocDelta)
+	t.Logf("ScanBitmapPage 2M-row tie group first row: min TotalAlloc delta = %d B", allocDelta)
 	// A slice of the 2M row IDs (16+ MiB), or an entry for each (128 MiB),
 	// allocates far more.
 	const maxAllowedAlloc = 16 << 20
@@ -276,7 +301,10 @@ func (q *quietTxn) RecordReadRange(catalog.ReadSource, []byte, []byte) error { r
 func (q *quietTxn) RecordReadKey(catalog.ReadSource, []byte) error           { return nil }
 
 // liveHeap returns the live heap of the process after a full collection.
+// Tests calling it must remain non-parallel; memStatsMu serializes access.
 func liveHeap() uint64 {
+	memStatsMu.Lock()
+	defer memStatsMu.Unlock()
 	runtime.GC()
 	runtime.GC()
 	var m runtime.MemStats

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"sync"
 	"testing"
 
 	"connectrpc.com/connect/v2/connectproto"
@@ -14,7 +15,13 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 )
 
+// memStatsMu serializes process-global runtime.ReadMemStats calls in this
+// package. Callers must remain non-parallel.
+var memStatsMu sync.Mutex
+
 func liveTxnHeap() uint64 {
+	memStatsMu.Lock()
+	defer memStatsMu.Unlock()
 	runtime.GC()
 	runtime.GC()
 	var m runtime.MemStats

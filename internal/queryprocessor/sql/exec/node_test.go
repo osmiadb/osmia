@@ -3,7 +3,7 @@ package exec
 import (
 	"errors"
 	"fmt"
-	"runtime"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -331,28 +331,39 @@ func TestATermOfWhereFailsAJoinOnlyForARowOfTheWholeJoin(t *testing.T) {
 func TestTheMemoryOfAJoinGrowsWithTheNumberOfItsItems(t *testing.T) {
 	const items = 2000
 	join := &plan.Join{}
-	for range items {
-		join.Items = append(join.Items, plan.JoinItem{Input: fixed(1)})
+	var basePtr uintptr
+	for i := range items {
+		idx := i
+		join.Items = append(join.Items, plan.JoinItem{Input: &probe{
+			size: 10,
+			rows: func(left []types.Value) [][]types.Value {
+				if len(left) != idx || cap(left) != idx {
+					t.Errorf("item %d received left len=%d cap=%d, want %d and %d", idx, len(left), cap(left), idx, idx)
+				}
+				ptr := reflect.ValueOf(left).Pointer()
+				if idx == 0 {
+					basePtr = ptr
+				} else if ptr != basePtr {
+					t.Errorf("item %d received a distinct left backing array (%#x != %#x)", idx, ptr, basePtr)
+				}
+				return [][]types.Value{{types.Int64Value(1)}}
+			},
+		}})
 	}
 	r := newRunOf(t)
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
 	rows := 0
 	err := r.rows(join, &bind.Env{}, nil, func(row []types.Value, size int) (bool, error) {
 		rows++
 		if len(row) != items || size != 10*items {
 			t.Errorf("the join passes a row of %d values with the size %d, want %d and %d", len(row), size, items, 10*items)
 		}
+		if reflect.ValueOf(row).Pointer() == basePtr {
+			t.Errorf("the join passed its internal row buffer without copying it")
+		}
 		return true, nil
 	})
-	runtime.ReadMemStats(&after)
 	if err != nil || rows != 1 {
 		t.Fatalf("the join of %d items = %v with %d rows, want one row", items, err, rows)
-	}
-	// A run that built a new row for the items before each item would
-	// allocate two million values, which are over 32 MiB.
-	if got := after.TotalAlloc - before.TotalAlloc; got > 8<<20 {
-		t.Errorf("the join of %d items allocated %d bytes, want under 8 MiB", items, got)
 	}
 }
 

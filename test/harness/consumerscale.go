@@ -374,8 +374,13 @@ func (s *scaleNode) flush() error {
 	return nil
 }
 
+// consumerHeapMu serializes live-heap measurements because runtime.ReadMemStats
+// observes the whole process heap.
+var consumerHeapMu sync.Mutex
+
 // liveHeap returns the bytes of the live heap of the process after a
-// collection of the garbage.
+// collection of the garbage. Callers must hold consumerHeapMu and run without
+// concurrent memory-intensive work in the same process.
 func liveHeap() int64 {
 	runtime.GC()
 	runtime.GC()
@@ -395,6 +400,8 @@ func scaleTenant(kind string, i int) string { return fmt.Sprintf("%s-%05d", kind
 // scaleActiveTenants active tenants, and with ConsumerScaleFactor times as
 // many.
 func MeasureConsumerMemory(ctx context.Context, dir string) (ConsumerMemory, error) {
+	consumerHeapMu.Lock()
+	defer consumerHeapMu.Unlock()
 	var m ConsumerMemory
 	for r := range scaleRounds {
 		for k, shape := range [4][2]int{

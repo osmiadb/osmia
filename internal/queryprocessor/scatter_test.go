@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -2313,14 +2314,20 @@ func underMergedScan(stack []uintptr) bool {
 	}
 }
 
+// memProfileMu serializes mutations to process-global runtime.MemProfileRate
+// and reads of runtime.MemProfile. Callers must remain non-parallel.
+var memProfileMu sync.Mutex
+
 // probeMergedScan streams every row of blobs through a multi-shard merged scan
 // and returns the peak of scanHeldBytes over rows 1, 4, and 8. onRow runs for
 // each row before the probe.
 func probeMergedScan(t *testing.T, e *multiEnv, onRow func(row []types.Value)) (peak uint64, rows int) {
 	t.Helper()
+	memProfileMu.Lock()
+	defer memProfileMu.Unlock()
 	prevRate := runtime.MemProfileRate
 	runtime.MemProfileRate = 1
-	t.Cleanup(func() { runtime.MemProfileRate = prevRate })
+	defer func() { runtime.MemProfileRate = prevRate }()
 
 	baseline := scanHeldBytes(t)
 	probe := &callbackRows{

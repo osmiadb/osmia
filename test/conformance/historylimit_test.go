@@ -92,6 +92,9 @@ func TestTheHistoryOfTheCommittedWritesHasALimit(t *testing.T) {
 			probeCl := newClient(t, probeSrv, c.entryPoint)
 			probeCl.execDDL(t, sqlStep(createHistoryKeys))
 			sz := measureStringKeyTable(t, probeSrv, probeCl, "y")
+			if code := probeSrv.stop(t); code != 0 {
+				t.Errorf("probe osmia exited with %d after SIGTERM, want 0", code)
+			}
 			for over := range 2 {
 				s, control := startControlledIn(t, c.configuration)
 				cl := newClient(t, s, c.entryPoint)

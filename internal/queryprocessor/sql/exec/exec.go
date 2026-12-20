@@ -351,6 +351,21 @@ type Result struct {
 	// Rows, counted from 0, when each input row of the statement has a
 	// position. It is nil for another statement.
 	ReturnedRowIndices []uint32
+	// Deferred marks, for each entry of Columns, whether the column value is
+	// populated at commit time (such as _seq, _emitted_at, _visible_at,
+	// _caused_by, _dead_lettered_at, AT-omitted _scheduled_at, or expressions
+	// over them). It is nil when the statement has no RETURNING or its
+	// statement kind has no commit-deferred columns; event DML with RETURNING
+	// may set a non-nil slice whose entries are all false. Callers should use
+	// IsDeferred to check a column.
+	Deferred []bool
+}
+
+// IsDeferred reports whether column colIdx of Columns is populated at commit
+// time rather than during statement execution. It returns false when Deferred
+// is nil or colIdx is out of range.
+func (r Result) IsDeferred(colIdx int) bool {
+	return colIdx >= 0 && colIdx < len(r.Deferred) && r.Deferred[colIdx]
 }
 
 // Rows receives the rows of a query as the executor makes them.

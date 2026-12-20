@@ -2,6 +2,7 @@ package conformance
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -339,6 +340,127 @@ func TestStandaloneFromUnnest(t *testing.T) {
 			deep15 := strings.Repeat("Struct(x ", 15) + "INT64" + strings.Repeat(")", 15)
 			cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"},
 				sqlStep(fmt.Sprintf("SELECT u.a, u.b FROM unnest($p1) AS u(a %s, b INT64)", deep15), arrayValue()))
+		},
+	})
+}
+
+// Standalone 1-column FROM unnest($p) infers and unpacks a 1-field
+// Array(Struct(<col> <T>)) when <T> is Nullable, Array, or JSON, preserves
+// quoted SQL output aliases when inferring with no column list, keeps flat
+// Array(T) for non-null Struct/Map/Nominal, enforces MaxDepth = 16 vs 17, and
+// preserves RowIndexed rowIndex metadata and returned_row_indices under
+// ON ROW ERROR SKIP.
+func TestStandaloneOneColWrappedUnnest(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t,
+				sqlStep("CREATE TYPE code_t AS STRING"),
+				sqlStep("CREATE TABLE u1_items (id INT64, note Nullable(STRING), code Nullable(code_t), info Nullable(Struct(k STRING, v INT64)), payload JSON, tags Array(STRING), flat_info Struct(k STRING, v INT64), PRIMARY KEY (id))"),
+				sqlStep("CREATE STREAM u1_stream (id INT64, note Nullable(STRING), payload JSON, tags Array(STRING), CHECK (id >= 0))"),
+			)
+			i, str, null := int64Value, stringValue, nullValue()
+			wrap := func(vals ...*osmiav1.Value) *osmiav1.Value {
+				elems := make([]*osmiav1.Value, len(vals))
+				for idx, v := range vals {
+					elems[idx] = structValue(v)
+				}
+				return arrayValue(elems...)
+			}
+
+			// Explicit 1-col Nullable(INT64), Nullable(Nominal), Nullable(Struct), JSON, and Array(STRING).
+			cl.checkBoth(t, "SELECT u.x FROM unnest($p1) AS u(x Nullable(INT64))",
+				[]*osmiav1.Value{wrap(i(10), null, i(20))},
+				cols("x", "Nullable(INT64)"),
+				[]*osmiav1.Row{values(i(10)), values(null), values(i(20))}, true)
+			cl.checkBoth(t, "SELECT u.x FROM unnest($p1) AS u(x Nullable(code_t))",
+				[]*osmiav1.Value{wrap(str("a"), null)},
+				cols("x", "Nullable(public.code_t)"),
+				[]*osmiav1.Row{values(str("a")), values(null)}, true)
+			cl.checkBoth(t, "SELECT u.x FROM unnest($p1) AS u(x Nullable(Struct(k STRING, v INT64)))",
+				[]*osmiav1.Value{wrap(structValue(str("p"), i(1)), null)},
+				cols("x", "Nullable(Struct(k STRING, v INT64))"),
+				[]*osmiav1.Row{values(structValue(str("p"), i(1))), values(null)}, true)
+			cl.checkBoth(t, "SELECT u.x FROM unnest($p1) AS u(x JSON)",
+				[]*osmiav1.Value{wrap(jsonValue(`{"a":1}`), jsonValue(`"ok"`))},
+				cols("x", "JSON"),
+				[]*osmiav1.Row{values(jsonValue(`{"a":1}`)), values(jsonValue(`"ok"`))}, true)
+			cl.checkBoth(t, "SELECT u.x FROM unnest($p1) AS u(x Array(STRING))",
+				[]*osmiav1.Value{wrap(arrayValue(str("a"), str("b")), arrayValue())},
+				cols("x", "Array(STRING)"),
+				[]*osmiav1.Row{values(arrayValue(str("a"), str("b"))), values(arrayValue())}, true)
+
+			// Non-null flat Struct, Map, and Nominal stay flat Array(T).
+			cl.checkBoth(t, "SELECT u.x FROM unnest($p1) AS u(x Struct(k STRING, v INT64))",
+				[]*osmiav1.Value{arrayValue(structValue(str("x"), i(7)))},
+				cols("x", "Struct(k STRING, v INT64)"),
+				[]*osmiav1.Row{values(structValue(str("x"), i(7)))}, true)
+			cl.checkBoth(t, "SELECT u.x FROM unnest($p1) AS u(x Map(STRING, INT64))",
+				[]*osmiav1.Value{arrayValue(mapValue(str("k"), i(3)))},
+				cols("x", "Map(STRING, INT64)"),
+				[]*osmiav1.Row{values(mapValue(str("k"), i(3)))}, true)
+			cl.checkBoth(t, "SELECT u.x FROM unnest($p1) AS u(x code_t)",
+				[]*osmiav1.Value{arrayValue(str("c1"), str("c2"))},
+				cols("x", "public.code_t"),
+				[]*osmiav1.Row{values(str("c1")), values(str("c2"))}, true)
+
+			// No-column-list INSERT with quoted uppercase alias AS "BadAlias".
+			res := cl.batch(t, sqlStep(`INSERT INTO u1_items (id, note, info, payload, tags, flat_info) SELECT 1, "BadAlias", NULL, JSON '{}', ARRAY[], STRUCT('k' AS k, 1 AS v) FROM unnest($p1) AS "BadAlias"`, wrap(str("hi"))))
+			if res[0].GetChangedCount() != 1 {
+				t.Fatalf("BadAlias unnest insert changed_count = %d, want 1", res[0].GetChangedCount())
+			}
+
+			// MaxDepth = 16 succeeds; depth 17 fails with INVALID_VALUE.
+			deep14 := strings.Repeat("Struct(x ", 14) + "INT64" + strings.Repeat(")", 14)
+			deep15 := strings.Repeat("Struct(x ", 15) + "INT64" + strings.Repeat(")", 15)
+			cl.checkBoth(t, fmt.Sprintf("SELECT u.x FROM unnest($p1) AS u(x Nullable(%s))", deep14),
+				[]*osmiav1.Value{arrayValue()},
+				cols("x", fmt.Sprintf("Nullable(%s)", deep14)), nil, true)
+			cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"},
+				sqlStep(fmt.Sprintf("SELECT u.x FROM unnest($p1) AS u(x Nullable(%s))", deep15), arrayValue()))
+
+			// ON ROW ERROR SKIP Row-Indexed INSERT and EMIT over 1-column wrapped unnest($p).
+			checkSkip := func(label string, got *osmiav1.StepResult, wantCount uint64, wantReturned []uint32, wantErrRow uint32, wantErrReason string) {
+				t.Helper()
+				if got.GetChangedCount() != wantCount {
+					t.Errorf("%s: changed_count = %d, want %d", label, got.GetChangedCount(), wantCount)
+				}
+				if gotIdx := got.GetReturnedRowIndices(); !slices.Equal(gotIdx, wantReturned) {
+					t.Errorf("%s: returned_row_indices = %v, want %v", label, gotIdx, wantReturned)
+				}
+				errs := got.GetRowErrors()
+				if len(errs) != 1 || errs[0].GetRowIndex() != wantErrRow || errs[0].GetReason() != wantErrReason {
+					t.Errorf("%s: row_errors = %v, want [{rowIndex:%d reason:%s}]", label, errs, wantErrRow, wantErrReason)
+				}
+			}
+
+			insNull := cl.batch(t, sqlStep(
+				"INSERT INTO u1_items (id, note, info, payload, tags, flat_info) SELECT CASE WHEN u.note IS NULL THEN 1 WHEN u.note = 'ok' THEN 20 ELSE 21 END, u.note, NULL, JSON '{}', ARRAY[], STRUCT('k' AS k, 1 AS v) FROM unnest($p1) AS u(note) ON ROW ERROR SKIP RETURNING id",
+				wrap(str("ok"), null, str("ok2")),
+			))
+			checkSkip("INSERT Nullable ON ROW ERROR SKIP", insNull[0], 2, []uint32{0, 2}, 1, "UNIQUE_VIOLATION")
+
+			insJSON := cl.batch(t, sqlStep(
+				"INSERT INTO u1_items (id, note, info, payload, tags, flat_info) SELECT non_null(CAST(u.payload->'id' AS Nullable(INT64))), NULL, NULL, u.payload, ARRAY[], STRUCT('k' AS k, 1 AS v) FROM unnest($p1) AS u(payload) ON ROW ERROR SKIP RETURNING id",
+				wrap(jsonValue(`{"id":30}`), jsonValue(`{"id":null}`), jsonValue(`{"id":31}`)),
+			))
+			checkSkip("INSERT JSON ON ROW ERROR SKIP", insJSON[0], 2, []uint32{0, 2}, 1, "NOT_NULL_VIOLATION")
+
+			emitArr := cl.batch(t, sqlStep(
+				"EMIT INTO u1_stream (id, payload, tags) VALUES (CASE WHEN has(u.tags, 'bad') THEN -1 ELSE length(u.tags) END, JSON '{}', u.tags) FROM unnest($p1) AS u(tags) ON ROW ERROR SKIP RETURNING id",
+				wrap(arrayValue(str("a")), arrayValue(str("bad")), arrayValue(str("c"), str("d"))),
+			))
+			checkSkip("EMIT Array ON ROW ERROR SKIP", emitArr[0], 2, []uint32{0, 2}, 1, "CHECK_VIOLATION")
+
+			// Validation error inside a wrapped 1-col RowIndexed element carries rowIndex metadata.
+			cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE", metadata: map[string]string{"rowIndex": "1"}},
+				sqlStep("EMIT INTO u1_stream (id, payload, tags) VALUES (1, u.payload, ARRAY[]) FROM unnest($p1) AS u(payload)",
+					wrap(jsonValue(`{}`), null)))
 		},
 	})
 }

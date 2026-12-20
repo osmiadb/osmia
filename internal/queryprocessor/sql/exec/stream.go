@@ -347,7 +347,7 @@ func (r *writeRun) emit(p *plan.Emit, env *bind.Env) (Result, error) {
 		access.WroteStream(r.tx, s.StreamRef)
 	}
 	if ret != nil {
-		res.Columns, res.Rows = p.Columns, ret.rows
+		res.Columns, res.Rows, res.Deferred = p.Columns, ret.rows, p.Deferred
 		if ret.deferred {
 			res.Complete = ret.complete(first, env)
 		}
@@ -393,7 +393,7 @@ func (r *writeRun) emitAsync(p *plan.Emit, env *bind.Env) (Result, error) {
 		access.WroteStream(r.tx, s.StreamRef)
 	}
 	if ret != nil {
-		res.Columns, res.Rows = p.Columns, ret.rows
+		res.Columns, res.Rows, res.Deferred = p.Columns, ret.rows, p.Deferred
 		if ret.deferred {
 			res.Complete = ret.complete(first, env)
 		}

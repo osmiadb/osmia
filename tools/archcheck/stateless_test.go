@@ -401,6 +401,83 @@ func Touch() int {
 	}
 }
 
+func TestStatelessCountsAfterFuncAndGoroutineMethodValues(t *testing.T) {
+	got := loadOverlayHub(t, "internal/archcheckprobe_goval", map[string]string{
+		"goval.go": `package archcheckprobe_goval
+
+import (
+	"context"
+	"sync"
+	"time"
+
+	"golang.org/x/sync/errgroup"
+)
+
+var pkgAfter = time.AfterFunc
+
+func Spawn(ctx context.Context, wg *sync.WaitGroup, eg *errgroup.Group) {
+	af := time.AfterFunc
+	af(time.Second, func() {})
+	caf := context.AfterFunc
+	caf(ctx, func() {})
+	g := wg.Go
+	g(func() {})
+	egg := eg.Go
+	egg(func() error { return nil })
+	egt := eg.TryGo
+	egt(func() error { return nil })
+	me := (*sync.WaitGroup).Go
+	me(wg, func() {})
+	eme := (*errgroup.Group).TryGo
+	eme(eg, func() error { return nil })
+}
+`,
+	})
+	if got.GoStmts != 8 {
+		t.Errorf("GoStmts = %d, want 8 (got %+v)", got.GoStmts, got)
+	}
+	if got.MutablePkgVars != 1 {
+		t.Errorf("MutablePkgVars = %d, want 1 (got %+v)", got.MutablePkgVars, got)
+	}
+}
+
+func TestStatelessDetectsR2MutablePkgVarBypasses(t *testing.T) {
+	got := loadOverlayHub(t, "internal/archcheckprobe_pkgvar_r2", map[string]string{
+		"pkgvar_r2.go": `package archcheckprobe_pkgvar_r2
+
+import (
+	"regexp"
+	"time"
+)
+
+var (
+	Limit     = 5
+	Cfg       = struct{ N int }{N: 1}
+	arrDirect = [...]int{1, 2}
+	arrAlias  = [...]int{1, 2}
+	structArr = struct{ a [2]int }{a: [2]int{1, 2}}
+	t0        = time.Unix(0, 0)
+	tConst    = time.Unix(1, 0)
+	okStr     = "abcdef"
+	okRegex   = regexp.MustCompile("^[a-z]+$")
+)
+
+func Mutate(b []byte) (time.Time, string, bool) {
+	arrDirect[:][0] = 9
+	s := arrAlias[:]
+	s[0] = 9
+	sa := structArr.a[:]
+	sa[0] = 9
+	_ = t0.UnmarshalText(b)
+	return tConst, okStr[1:3], okRegex.MatchString("abc")
+}
+`,
+	})
+	if got.MutablePkgVars != 6 {
+		t.Errorf("MutablePkgVars = %d, want 6 (got %+v)", got.MutablePkgVars, got)
+	}
+}
+
 func TestStatelessBlankVarMultiLHSConstructorsAndAfterFunc(t *testing.T) {
 	got := loadOverlayHub(t, "internal/archcheckprobe_blank", map[string]string{
 		"blank.go": `package archcheckprobe_blank

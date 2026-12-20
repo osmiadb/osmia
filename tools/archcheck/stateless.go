@@ -496,21 +496,14 @@ func inspectStmt(root ast.Node, hubPkg *types.Package, info *types.Info, m *hubM
 			inspectCall(x, hubPkg, info, m)
 		case *ast.SelectorExpr:
 			skipSel[x.Sel] = true
-			inspectPkgSelector(x, info, m)
+			inspectSelectorRef(x, info, m)
 		case *ast.Ident:
 			if skipSel[x] {
 				return true
 			}
-			// Catch dot-imported sync/atomic free functions and sync.Once*.
-			if fn, ok := info.Uses[x].(*types.Func); ok && fn.Pkg() != nil && fn.Signature().Recv() == nil {
-				switch fn.Pkg().Path() {
-				case "sync/atomic":
-					m.AtomicCalls++
-				case "sync":
-					if isOnceFuncName(fn.Name()) {
-						m.OnceFuncCalls++
-					}
-				}
+			// Catch dot-imported sync/atomic, sync.Once*, and AfterFunc functions.
+			if fn, ok := info.Uses[x].(*types.Func); ok {
+				countFreeFuncRef(fn, m)
 			}
 		}
 		return true
@@ -543,20 +536,13 @@ func inspectExprAndBody(expr ast.Expr, hubPkg *types.Package, info *types.Info, 
 			inspectCall(x, hubPkg, info, m)
 		case *ast.SelectorExpr:
 			skipSel[x.Sel] = true
-			inspectPkgSelector(x, info, m)
+			inspectSelectorRef(x, info, m)
 		case *ast.Ident:
 			if skipSel[x] {
 				return true
 			}
-			if fn, ok := info.Uses[x].(*types.Func); ok && fn.Pkg() != nil && fn.Signature().Recv() == nil {
-				switch fn.Pkg().Path() {
-				case "sync/atomic":
-					m.AtomicCalls++
-				case "sync":
-					if isOnceFuncName(fn.Name()) {
-						m.OnceFuncCalls++
-					}
-				}
+			if fn, ok := info.Uses[x].(*types.Func); ok {
+				countFreeFuncRef(fn, m)
 			}
 		}
 		return true
@@ -591,35 +577,12 @@ func inspectCall(call *ast.CallExpr, hubPkg *types.Package, info *types.Info, m 
 	} else if selID := callSelectorIdent(fun); selID != nil {
 		fn, _ = info.Uses[selID].(*types.Func)
 	}
-	if fn == nil || fn.Pkg() == nil {
+	if fn == nil || fn.Pkg() == nil || fn.Signature().Recv() != nil {
 		return
 	}
 	pp := fn.Pkg().Path()
-	if fn.Signature().Recv() == nil {
-		if (pp == "time" || pp == "context") && fn.Name() == "AfterFunc" {
-			m.GoStmts++
-			return
-		}
-		if (pp == "sync" && !isOnceFuncName(fn.Name())) || strings.HasPrefix(pp, "golang.org/x/sync/") || pp == "sync/atomic" {
-			walkCallResultSyncTypes(call, hubPkg, info, m)
-		}
-		return
-	}
-	// Count WaitGroup.Go, errgroup.Group.Go, and errgroup.Group.TryGo as
-	// goroutine spawns alongside *ast.GoStmt.
-	rt := types.Unalias(fn.Signature().Recv().Type())
-	if ptr, ok := rt.(*types.Pointer); ok {
-		rt = types.Unalias(ptr.Elem())
-	}
-	named, ok := rt.(*types.Named)
-	if !ok {
-		return
-	}
-	name := named.Obj().Name()
-	if pp == "sync" && name == "WaitGroup" && fn.Name() == "Go" {
-		m.GoStmts++
-	} else if pp == "golang.org/x/sync/errgroup" && name == "Group" && (fn.Name() == "Go" || fn.Name() == "TryGo") {
-		m.GoStmts++
+	if (pp == "sync" && !isOnceFuncName(fn.Name())) || strings.HasPrefix(pp, "golang.org/x/sync/") || pp == "sync/atomic" {
+		walkCallResultSyncTypes(call, hubPkg, info, m)
 	}
 }
 
@@ -637,11 +600,20 @@ func walkCallResultSyncTypes(call *ast.CallExpr, hubPkg *types.Package, info *ty
 	walkLocalSyncType(tv.Type, hubPkg, m, map[*types.Named]bool{})
 }
 
-// inspectPkgSelector checks package-qualified references resolving via
-// *types.PkgName to "sync/atomic" free functions or sync.OnceFunc/OnceValue/
-// OnceValues. Method calls on atomic.* structs have a *types.Var receiver and
-// are never double-counted.
-func inspectPkgSelector(sel *ast.SelectorExpr, info *types.Info, m *hubMetrics) {
+// inspectSelectorRef counts goroutine-spawning method values/expressions
+// (WaitGroup.Go, errgroup.Group.Go/TryGo) via info.Selections and
+// package-qualified free function references (sync/atomic, sync.Once*,
+// time.AfterFunc, context.AfterFunc) via *types.PkgName. Method calls on
+// atomic.* structs go through info.Selections and are never double-counted.
+func inspectSelectorRef(sel *ast.SelectorExpr, info *types.Info, m *hubMetrics) {
+	if s, ok := info.Selections[sel]; ok {
+		if s.Kind() == types.MethodVal || s.Kind() == types.MethodExpr {
+			if fn, ok := s.Obj().(*types.Func); ok && isGoroutineMethod(fn) {
+				m.GoStmts++
+			}
+		}
+		return
+	}
 	pkgIdent, ok := ast.Unparen(sel.X).(*ast.Ident)
 	if !ok {
 		return
@@ -650,18 +622,44 @@ func inspectPkgSelector(sel *ast.SelectorExpr, info *types.Info, m *hubMetrics) 
 	if !ok || pkgName.Imported() == nil {
 		return
 	}
-	switch pkgName.Imported().Path() {
+	if fn, ok := info.Uses[sel.Sel].(*types.Func); ok {
+		countFreeFuncRef(fn, m)
+	}
+}
+
+func countFreeFuncRef(fn *types.Func, m *hubMetrics) {
+	if fn == nil || fn.Pkg() == nil || fn.Signature().Recv() != nil {
+		return
+	}
+	switch fn.Pkg().Path() {
 	case "sync/atomic":
-		if fn, ok := info.Uses[sel.Sel].(*types.Func); ok && fn.Signature().Recv() == nil {
-			m.AtomicCalls++
-		}
+		m.AtomicCalls++
 	case "sync":
-		if isOnceFuncName(sel.Sel.Name) {
-			if fn, ok := info.Uses[sel.Sel].(*types.Func); ok && fn.Signature().Recv() == nil {
-				m.OnceFuncCalls++
-			}
+		if isOnceFuncName(fn.Name()) {
+			m.OnceFuncCalls++
+		}
+	case "time", "context":
+		if fn.Name() == "AfterFunc" {
+			m.GoStmts++
 		}
 	}
+}
+
+func isGoroutineMethod(fn *types.Func) bool {
+	if fn == nil || fn.Pkg() == nil || fn.Signature().Recv() == nil {
+		return false
+	}
+	rt := types.Unalias(fn.Signature().Recv().Type())
+	if ptr, ok := rt.(*types.Pointer); ok {
+		rt = types.Unalias(ptr.Elem())
+	}
+	named, ok := rt.(*types.Named)
+	if !ok || named.Obj() == nil {
+		return false
+	}
+	pp, typeName, methodName := fn.Pkg().Path(), named.Obj().Name(), fn.Name()
+	return (pp == "sync" && typeName == "WaitGroup" && methodName == "Go") ||
+		(pp == "golang.org/x/sync/errgroup" && typeName == "Group" && (methodName == "Go" || methodName == "TryGo"))
 }
 
 func isOnceFuncName(name string) bool {
@@ -726,6 +724,8 @@ func collectPkgVarUsage(pkg *types.Package, info *types.Info, files []*ast.File)
 		for {
 			switch x := cur.(type) {
 			case *ast.IndexExpr:
+				cur = ast.Unparen(x.X)
+			case *ast.SliceExpr:
 				cur = ast.Unparen(x.X)
 			case *ast.SelectorExpr:
 				cur = ast.Unparen(x.X)
@@ -881,7 +881,14 @@ func collectPkgVarUsage(pkg *types.Package, info *types.Info, files []*ast.File)
 					safeUse[id] = true
 				}
 			case *ast.SliceExpr:
-				// Slicing a package-level slice creates an alias to its backing array.
+				// Slicing a package-level slice or array creates an alias to its backing store.
+				if resType := info.TypeOf(x); resType != nil {
+					if _, isSlice := types.Unalias(resType).Underlying().(*types.Slice); isSlice {
+						if v, ok := rootVar(x.X); ok {
+							aliased[v] = true
+						}
+					}
+				}
 			case *ast.SelectorExpr:
 				sel, ok := info.Selections[x]
 				if !ok {
@@ -995,7 +1002,7 @@ const (
 // lookup table, sentinel error, or compiled regular expression rather than
 // mutable global state.
 func isImmutablePkgVar(obj *types.Var, pkg *types.Package, rhs ast.Expr, hasRHS, multiReturn bool, info *types.Info, directMutated, methodMutated, aliased map[*types.Var]bool) bool {
-	if !hasRHS || multiReturn || directMutated[obj] {
+	if obj.Exported() || !hasRHS || multiReturn || directMutated[obj] {
 		return false
 	}
 	kind := classifyImmutableInit(obj.Type(), pkg, rhs, info)
@@ -1003,15 +1010,12 @@ func isImmutablePkgVar(obj *types.Var, pkg *types.Package, rhs ast.Expr, hasRHS,
 	case initMutable:
 		return false
 	case initImmutableHandle:
-		return !obj.Exported()
-	case initImmutableValue:
-		if methodMutated[obj] {
+		if _, isPtr := types.Unalias(obj.Type()).(*types.Pointer); !isPtr && methodMutated[obj] {
 			return false
 		}
-		if containsMutableOrPointerType(obj.Type(), map[*types.Named]bool{}) {
-			return !obj.Exported() && !aliased[obj]
-		}
 		return true
+	case initImmutableValue:
+		return !methodMutated[obj] && !aliased[obj]
 	}
 	return false
 }

@@ -9,6 +9,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -76,9 +77,10 @@ var legacyReceiverMethods = map[string]int{
 	"internal/adjudicator.streamDecider":         54,
 	"internal/node.Node":                         93,
 	"internal/queryprocessor.MultiView":          55,
-	"internal/queryprocessor.Processor":          81,
+	"internal/queryprocessor.Processor":          91,
 	"internal/queryprocessor/sql/bind.binder":    265,
-	"internal/queryprocessor/sql/exec.run":       117,
+	"internal/queryprocessor/sql/exec.run":       120,
+	"internal/queryprocessor/sql/exec.writeRun":  156,
 	"internal/queryprocessor/sql/syntax.parser":  134,
 	"internal/queryprocessor/txn.Tx":             120,
 	"internal/storage/kv/internal/engine.Engine": 101,
@@ -91,17 +93,8 @@ var legacyReceiverMethods = map[string]int{
 
 var generatedHeader = regexp.MustCompile(`^// Code generated .* DO NOT EDIT\.$`)
 
-// generatorOwnedFiles lists generated Go files produced outside internal/gen/.
-var generatorOwnedFiles = map[string]bool{
-	"internal/format/keyspace/zz_generated.go":             true,
-	"internal/format/keyspace/consumerkey/zz_generated.go": true,
-	"internal/format/keyspace/outboxkey/zz_generated.go":   true,
-	"internal/format/keyspace/streamkey/zz_generated.go":   true,
-	"internal/format/keyspace/tablekey/zz_generated.go":    true,
-}
-
 func isGeneratorOwnedFile(relFile string) bool {
-	return strings.HasPrefix(relFile, "internal/gen/") || generatorOwnedFiles[relFile]
+	return strings.HasPrefix(relFile, "internal/gen/")
 }
 
 type listPkgFiles struct {
@@ -259,6 +252,7 @@ func measureMonolithPackages(rootDir string, pkgs []listPkgFiles) (fileLOC, recv
 			parsed = append(parsed, file)
 		}
 		aliases := map[string]string{}
+		embeddedTypes := map[string][]string{}
 		for _, file := range parsed {
 			for _, decl := range file.Decls {
 				gd, ok := decl.(*ast.GenDecl)
@@ -267,16 +261,33 @@ func measureMonolithPackages(rootDir string, pkgs []listPkgFiles) (fileLOC, recv
 				}
 				for _, spec := range gd.Specs {
 					ts, ok := spec.(*ast.TypeSpec)
-					if !ok || !ts.Assign.IsValid() {
+					if !ok {
 						continue
 					}
-					if target := aliasTargetName(ts.Type); target != "" {
-						aliases[ts.Name.Name] = target
+					if ts.Assign.IsValid() {
+						if target := aliasTargetName(ts.Type); target != "" {
+							aliases[ts.Name.Name] = target
+						}
+						continue
+					}
+					st, ok := ts.Type.(*ast.StructType)
+					if !ok || st.Fields == nil {
+						continue
+					}
+					for _, field := range st.Fields.List {
+						if len(field.Names) != 0 {
+							continue
+						}
+						if emb := receiverTypeName(field.Type); emb != "" {
+							embeddedTypes[ts.Name.Name] = append(embeddedTypes[ts.Name.Name], emb)
+						}
 					}
 				}
 			}
 		}
-		recvCounts := map[string]int{}
+		directMethods := map[string]map[string]struct{}{}
+		blankMethods := map[string]int{}
+		allRecvs := map[string]struct{}{}
 		for _, file := range parsed {
 			for _, decl := range file.Decls {
 				fd, ok := decl.(*ast.FuncDecl)
@@ -284,14 +295,45 @@ func measureMonolithPackages(rootDir string, pkgs []listPkgFiles) (fileLOC, recv
 					continue
 				}
 				recv := receiverTypeName(fd.Recv.List[0].Type)
-				if recv != "" {
-					recv = resolveTypeAlias(recv, aliases)
-					recvCounts[recv]++
+				if recv == "" {
+					continue
 				}
+				recv = resolveTypeAlias(recv, aliases)
+				allRecvs[recv] = struct{}{}
+				if fd.Name.Name == "_" {
+					blankMethods[recv]++
+					continue
+				}
+				if directMethods[recv] == nil {
+					directMethods[recv] = map[string]struct{}{}
+				}
+				directMethods[recv][fd.Name.Name] = struct{}{}
 			}
 		}
-		for recv, count := range recvCounts {
-			recvMethods[relPkg+"."+recv] = count
+		for name := range maps.Keys(embeddedTypes) {
+			allRecvs[resolveTypeAlias(name, aliases)] = struct{}{}
+		}
+		for recv := range maps.Keys(allRecvs) {
+			methods := map[string]struct{}{}
+			seen := map[string]bool{}
+			var collect func(string)
+			collect = func(cur string) {
+				cur = resolveTypeAlias(cur, aliases)
+				if seen[cur] {
+					return
+				}
+				seen[cur] = true
+				for m := range maps.Keys(directMethods[cur]) {
+					methods[m] = struct{}{}
+				}
+				for _, emb := range embeddedTypes[cur] {
+					collect(emb)
+				}
+			}
+			collect(recv)
+			if count := len(methods) + blankMethods[recv]; count > 0 {
+				recvMethods[relPkg+"."+recv] = count
+			}
 		}
 	}
 	return fileLOC, recvMethods, nil

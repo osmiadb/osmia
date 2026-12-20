@@ -174,7 +174,7 @@ func TestTheRuleScriptReturnsTheRowsOfTheRules(t *testing.T) {
 			t.Errorf("operation %d failed with %q, want %s", op, ops[op].Reason, reason)
 		}
 	}
-	if got := ops[rManager].Response.Results[0].Count; got != 2 {
+	if got := ops[rManager].Response.Results[0].MatchedCount; got != 2 {
 		t.Errorf("the DELETE of a manager and its report deleted %d rows, want 2", got)
 	}
 }

@@ -12,6 +12,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // The load of a server sends batches and queries from a seed through the
@@ -1138,11 +1139,11 @@ func (p *Planner) optionalUpdateStep(rng *rand.Rand, name string) history.Step {
 	st := history.Step{SQL: fmt.Sprintf(OptionalUpdate, name), Params: params}
 	switch rng.IntN(6) {
 	case 0, 1:
-		st.Assert = &history.Assert{Kind: history.AssertEq, N: 1}
+		st.Assert = history.MatchedBound(history.AssertEq, 1)
 	case 2:
-		st.Assert = &history.Assert{Kind: history.AssertMax, N: 0}
+		st.Assert = history.MatchedBound(history.AssertMax, 0)
 	case 3:
-		st.Assert = &history.Assert{Kind: history.AssertMin, N: 1}
+		st.Assert = history.MatchedBound(history.AssertMin, 1)
 	}
 	return st
 }
@@ -1313,7 +1314,7 @@ func (p *Planner) SkipMixOp(rng *rand.Rand, mode int) []TxOp {
 		return []TxOp{{Method: history.MethodTransaction, Tenant: tn, Steps: steps, CommitSteps: len(steps) - rng.IntN(2)}}
 	case SkipMixAborted:
 		if rng.IntN(2) == 0 {
-			steps[0].Assert = nil
+			steps[0].Assert = opt.None[history.Assert]()
 			return []TxOp{{Method: history.MethodTransaction, Tenant: tn, Steps: p.MarkedIn(tn, steps), Rollback: true}}
 		}
 		return []TxOp{{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, steps)}}
@@ -1349,7 +1350,7 @@ func (p *Planner) skipMixTable(rng *rand.Rand, w history.Value, mode int) histor
 		st.SQL += " ON ROW ERROR SKIP RETURNING n, d"
 	case SkipMixAborted:
 		st.SQL += " ON ROW ERROR SKIP RETURNING id, n, d"
-		st.Assert = &history.Assert{Kind: history.AssertEq, N: uint64(len(amounts))}
+		st.Assert = history.ChangedBound(history.AssertEq, uint64(len(amounts)))
 	default:
 		st.SQL += " ON ROW ERROR SKIP RETURNING id, n, d"
 	}

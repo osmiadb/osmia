@@ -196,11 +196,11 @@ func TestAnInteractiveTransactionReadsItsOwnWritesAndCommits(t *testing.T) {
 
 		tx := cl.begin(t, &osmiav1.BeginTx{})
 		checkResult(t, "the first SELECT", tx.run(t, sqlStep("SELECT * FROM t")), columns, []*osmiav1.Row{values(int64Value(1), stringValue("a"))}, true)
-		if res := tx.run(t, sqlStep("INSERT INTO t (id, name) VALUES ($p1, $p2)", int64Value(2), stringValue("b"))); res.GetCount() != 1 {
-			t.Errorf("INSERT has the count %d, want 1", res.GetCount())
+		if res := tx.run(t, sqlStep("INSERT INTO t (id, name) VALUES ($p1, $p2)", int64Value(2), stringValue("b"))); res.GetChangedCount() != 1 {
+			t.Errorf("INSERT has changed_count %d, want 1", res.GetChangedCount())
 		}
-		if res := tx.run(t, &osmiav1.SqlStep{Sql: "UPDATE t SET name = 'c' WHERE id = 1", Assert: countEq(1)}); res.GetCount() != 1 {
-			t.Errorf("UPDATE has the count %d, want 1", res.GetCount())
+		if res := tx.run(t, &osmiav1.SqlStep{Sql: "UPDATE t SET name = 'c' WHERE id = 1", Assert: matchedEq(1)}); res.GetMatchedCount() != 1 || res.GetChangedCount() != 1 {
+			t.Errorf("UPDATE has counts (matched=%d changed=%d), want 1 and 1", res.GetMatchedCount(), res.GetChangedCount())
 		}
 		want := []*osmiav1.Row{values(int64Value(1), stringValue("c")), values(int64Value(2), stringValue("b"))}
 		checkResult(t, "the SELECT after the writes", tx.run(t, sqlStep("SELECT * FROM t ORDER BY id")), columns, want, true)
@@ -245,7 +245,7 @@ func TestAFailedStatementAbortsTheInteractiveTransaction(t *testing.T) {
 			step *osmiav1.SqlStep
 			want failure
 		}{
-			{&osmiav1.SqlStep{Sql: "INSERT INTO t (id) VALUES (2)", Assert: countEq(2)}, failure{connect.CodeFailedPrecondition, "ASSERTION_FAILED", nil}},
+			{&osmiav1.SqlStep{Sql: "INSERT INTO t (id) VALUES (2)", Assert: changedEq(2)}, failure{connect.CodeFailedPrecondition, "ASSERTION_FAILED", map[string]string{"changedCount": "1"}}},
 			{sqlStep("SELEC id FROM t"), failure{connect.CodeInvalidArgument, "SQL_SYNTAX", map[string]string{"sqlOffset": "0"}}},
 			{sqlStep("COMMIT"), failure{connect.CodeInvalidArgument, "INVALID_REQUEST", nil}},
 			{sqlStep("SELECT id FROM t WHERE id = $p1", &osmiav1.Value{}), failure{connect.CodeInvalidArgument, "INVALID_REQUEST", nil}},
@@ -645,8 +645,8 @@ func TestTheSizeLimitHoldsForEachResponseOfTheStream(t *testing.T) {
 		tx := cl.begin(t, &osmiav1.BeginTx{})
 		tx.run(t, sqlStep("INSERT INTO t (id, v) VALUES (5, 'five')"))
 		for _, st := range each {
-			if res := tx.run(t, st); res.GetCount() != 1 {
-				t.Fatalf("the statement %q has the count %d, want 1", st.GetSql(), res.GetCount())
+			if res := tx.run(t, st); res.GetMatchedCount() != 1 {
+				t.Fatalf("the statement %q has matched_count %d, want 1", st.GetSql(), res.GetMatchedCount())
 			}
 		}
 		wide := "SELECT v AS " + aliases[0] + ", v AS " + aliases[1] + ", v AS " + aliases[2] + ", v AS " + aliases[3] + pads[0] + " FROM t WHERE id = 1"
@@ -685,7 +685,7 @@ func TestTheStepsOfCommitTxRunBeforeTheCommit(t *testing.T) {
 		got, res := tx.commitWithSteps(t,
 			sqlStep("SELECT id FROM t"),
 			sqlStep("INSERT INTO t (id) VALUES (2)"),
-			&osmiav1.SqlStep{Sql: "SELECT id FROM t", Assert: &osmiav1.Assertion{Condition: &osmiav1.Assertion_CountEq{CountEq: 2}}},
+			&osmiav1.SqlStep{Sql: "SELECT id FROM t", Assert: matchedEq(2)},
 			sqlStep("EMIT INTO s (type) VALUES ('e') RETURNING _seq, _emitted_at"))
 		if got.code != 0 || len(res.GetResults()) != 4 {
 			t.Fatalf("CommitTx with 4 steps = %v, want committed with 4 results", got)
@@ -710,8 +710,8 @@ func TestTheStepsOfCommitTxRunBeforeTheCommit(t *testing.T) {
 		tx.run(t, sqlStep("INSERT INTO t (id) VALUES (3)"))
 		got, _ = tx.commitWithSteps(t,
 			sqlStep("INSERT INTO t (id) VALUES (4)"),
-			&osmiav1.SqlStep{Sql: "SELECT id FROM t", Assert: &osmiav1.Assertion{Condition: &osmiav1.Assertion_CountMax{CountMax: 1}}})
-		checkFailure(t, "CommitTx with an assert that fails", got, failure{connect.CodeFailedPrecondition, "ASSERTION_FAILED", map[string]string{"stepIndex": "1"}})
+			&osmiav1.SqlStep{Sql: "SELECT id FROM t", Assert: matchedMax(1)})
+		checkFailure(t, "CommitTx with an assert that fails", got, failure{connect.CodeFailedPrecondition, "ASSERTION_FAILED", map[string]string{"stepIndex": "1", "matchedCount": "4"}})
 
 		tx = cl.begin(t, &osmiav1.BeginTx{})
 		got, _ = tx.commitWithSteps(t, sqlStep("INSERT INTO t (id) VALUES (5)"), sqlStep("INSERT INTO t (id) VALUES (1)"))

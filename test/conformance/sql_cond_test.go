@@ -298,8 +298,8 @@ func TestAnExpressionThatIsNotEvaluatedCausesNoError(t *testing.T) {
 			} {
 				cl.fails(t, want, sqlStep(sql))
 			}
-			if r := cl.batch(t, sqlStep("UPDATE ev SET n = "+f+" WHERE x <= 0"))[0]; r.GetCount() != 2 {
-				t.Errorf("the UPDATE of the rows where x <= 0 has the count %d, want 2", r.GetCount())
+			if r := cl.batch(t, sqlStep("UPDATE ev SET n = "+f+" WHERE x <= 0"))[0]; r.GetMatchedCount() != 2 {
+				t.Errorf("the UPDATE of the rows where x <= 0 has matched_count %d, want 2", r.GetMatchedCount())
 			}
 		},
 	})

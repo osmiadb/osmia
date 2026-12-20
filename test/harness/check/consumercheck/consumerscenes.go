@@ -376,7 +376,7 @@ func (cc *Checker) redriveDrains(env Env) uint64 {
 			if next.Outcome != history.OK || next.Response == nil || len(next.Response.Results) == 0 {
 				continue
 			}
-			if next.Response.Results[0].Count > 0 {
+			if next.Response.Results[0].ChangedCount > 0 {
 				moved = true
 				continue
 			}

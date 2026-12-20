@@ -784,7 +784,6 @@ func (tx *Tx) insert(qr *queryRun, s *syntax.Insert) (*Result, error) {
 	res.ChangedCount = opt.Some(uint64(len(written)))
 	if n, indexed := RowInputs(s, qr.b.params); indexed {
 		res.Outcomes = NewRowOutcomes(n, s.Returning != nil)
-		res.Outcomes.ChangedCount = opt.Some(uint64(n))
 		for i := range n {
 			res.Outcomes.Wrote(i)
 		}
@@ -1592,10 +1591,8 @@ func (tx *Tx) uniqueFails(r *tableRules) (Failures, error) {
 // each of them: the rows that it wrote, the rows that ON ROW ERROR SKIP
 // skipped, and the input row of each row of RETURNING.
 type RowOutcomes struct {
-	// N is the number of the input rows, and Count is the legacy single
-	// count of the rows that the statement accepted.
-	N     int
-	Count uint64
+	// N is the number of the input rows.
+	N int
 	// MatchedCount is the number of conflicted rows that passed DO UPDATE
 	// WHERE when present.
 	MatchedCount opt.Val[uint64]
@@ -1620,7 +1617,7 @@ type RowOutcomes struct {
 // NewRowOutcomes returns the outcomes of a statement with n input rows,
 // which skips no row yet.
 func NewRowOutcomes(n int, returning bool) *RowOutcomes {
-	o := &RowOutcomes{N: n, Failed: map[int]Failures{}, Link: map[int]string{}, Column: map[int]string{}, Maybe: map[int]Failures{}}
+	o := &RowOutcomes{N: n, ChangedCount: opt.Some[uint64](0), Failed: map[int]Failures{}, Link: map[int]string{}, Column: map[int]string{}, Maybe: map[int]Failures{}}
 	if returning {
 		o.Returned = []uint32{}
 	}
@@ -1629,7 +1626,8 @@ func NewRowOutcomes(n int, returning bool) *RowOutcomes {
 
 // Wrote notes that the statement wrote the input row i.
 func (o *RowOutcomes) Wrote(i int) {
-	o.Count++
+	n, _ := o.ChangedCount.Get()
+	o.ChangedCount = opt.Some(n + 1)
 	if o.Returned != nil {
 		o.Returned = append(o.Returned, uint32(i))
 	}
@@ -1679,8 +1677,19 @@ func (o *RowOutcomes) Diff(got history.StepResult) string {
 	if len(o.Maybe) > 0 {
 		return ""
 	}
-	if got.Count != o.Count {
-		return fmt.Sprintf("gives the count %d, and the state gives %d", got.Count, o.Count)
+	if m, ok := o.MatchedCount.Get(); ok {
+		if got.MatchedCount != m {
+			return fmt.Sprintf("gives matched_count %d, and the state gives %d", got.MatchedCount, m)
+		}
+	} else if got.MatchedCount != 0 {
+		return fmt.Sprintf("gives matched_count %d, and the statement has no matched_count", got.MatchedCount)
+	}
+	if ch, ok := o.ChangedCount.Get(); ok {
+		if got.ChangedCount != ch {
+			return fmt.Sprintf("gives changed_count %d, and the state gives %d", got.ChangedCount, ch)
+		}
+	} else if got.ChangedCount != 0 {
+		return fmt.Sprintf("gives changed_count %d, and the statement has no changed_count", got.ChangedCount)
 	}
 	if o.Returned != nil && !slices.Equal(got.ReturnedRowIndices, o.Returned) {
 		return fmt.Sprintf("returns the rows of the input rows %v, and the state gives %v", got.ReturnedRowIndices, o.Returned)

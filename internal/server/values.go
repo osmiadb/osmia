@@ -78,8 +78,11 @@ func row(values []types.Value, cols []queryprocessor.Column) *osmiav1.Row {
 // stepResult returns the result of one statement of a batch as a StepResult
 // of osmia.v1.
 func stepResult(res queryprocessor.Result) *osmiav1.StepResult {
+	matched, _ := res.MatchedCount.Get()
+	changed, _ := res.ChangedCount.Get()
 	out := &osmiav1.StepResult{
-		Count:         res.Count,
+		MatchedCount:  matched,
+		ChangedCount:  changed,
 		NextPageToken: res.NextPageToken,
 		PrevPageToken: res.PrevPageToken,
 	}

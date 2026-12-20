@@ -85,8 +85,8 @@ func TestARowOverTheSizeLimitFails(t *testing.T) {
 			cl.fails(t, want, sqlStep("INSERT INTO blobs (id, body) VALUES (3, $p1)", stringValue(over)))
 			cl.fails(t, want, sqlStep("DELETE FROM blobs WHERE id = 2"), sqlStep("UPDATE blobs SET body = $p1 WHERE id = 1", stringValue(over)))
 			r := cl.batch(t, sqlStep("SELECT id FROM blobs"))[0]
-			if r.GetCount() != 2 {
-				t.Errorf("SELECT after the failed batches has the count %d, want 2", r.GetCount())
+			if r.GetMatchedCount() != 2 {
+				t.Errorf("SELECT after the failed batches has matched_count %d, want 2", r.GetMatchedCount())
 			}
 		},
 	})
@@ -171,8 +171,8 @@ func TestTheRowsThatAStatementCollectsCountInTheWorkingMemory(t *testing.T) {
 			// DELETE holds deleted rows: 3 rows (65 MiB) fail, 2 rows (62 MiB) succeed.
 			cl.batch(t, sqlStep(sqlRepeatInsert("blobs", "id", "body", 3, 'c', 3<<20)))
 			cl.fails(t, want, sqlStep("DELETE FROM blobs"))
-			if r := cl.batch(t, sqlStep("DELETE FROM blobs WHERE id <> 3"))[0]; r.GetCount() != 2 {
-				t.Errorf("DELETE of the rows 1 and 2 has the count %d, want 2", r.GetCount())
+			if r := cl.batch(t, sqlStep("DELETE FROM blobs WHERE id <> 3"))[0]; r.GetMatchedCount() != 2 {
+				t.Errorf("DELETE of the rows 1 and 2 has matched_count %d, want 2", r.GetMatchedCount())
 			}
 
 			// UPDATE holds both old and new rows when a stored value changes
@@ -184,15 +184,15 @@ func TestTheRowsThatAStatementCollectsCountInTheWorkingMemory(t *testing.T) {
 			fullRow := strings.Repeat("a", rowMaxBytes-overhead)
 			fullRowNext := strings.Repeat("b", rowMaxBytes-overhead)
 			cl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (1, $p1)", stringValue(fullRow)))
-			if r := cl.batch(t, sqlStep("UPDATE blobs SET body = $p1 WHERE id = 1", stringValue(fullRow)))[0]; r.GetCount() != 1 {
-				t.Errorf("no-op UPDATE of the row 1 has the count %d, want 1", r.GetCount())
+			if r := cl.batch(t, sqlStep("UPDATE blobs SET body = $p1 WHERE id = 1", stringValue(fullRow)))[0]; r.GetMatchedCount() != 1 || r.GetChangedCount() != 0 {
+				t.Errorf("no-op UPDATE of the row 1 has counts (matched=%d changed=%d), want (1, 0)", r.GetMatchedCount(), r.GetChangedCount())
 			}
-			if r := cl.batch(t, sqlStep("UPDATE blobs SET body = $p1 WHERE id = 1 RETURNING id", stringValue(fullRow)))[0]; r.GetCount() != 1 {
-				t.Errorf("no-op UPDATE ... RETURNING id of the row 1 has the count %d, want 1", r.GetCount())
+			if r := cl.batch(t, sqlStep("UPDATE blobs SET body = $p1 WHERE id = 1 RETURNING id", stringValue(fullRow)))[0]; r.GetMatchedCount() != 1 || r.GetChangedCount() != 0 {
+				t.Errorf("no-op UPDATE ... RETURNING id of the row 1 has counts (matched=%d changed=%d), want (1, 0)", r.GetMatchedCount(), r.GetChangedCount())
 			}
 			cl.fails(t, want, sqlStep("UPDATE blobs SET body = $p1 WHERE id = 1", stringValue(fullRowNext)))
-			if r := cl.batch(t, sqlStep("UPDATE blobs SET body = $p1 WHERE id = 1", stringValue(strings.Repeat("u", 31<<20))))[0]; r.GetCount() != 1 {
-				t.Errorf("UPDATE of the row 1 has the count %d, want 1", r.GetCount())
+			if r := cl.batch(t, sqlStep("UPDATE blobs SET body = $p1 WHERE id = 1", stringValue(strings.Repeat("u", 31<<20))))[0]; r.GetMatchedCount() != 1 || r.GetChangedCount() != 1 {
+				t.Errorf("UPDATE of the row 1 has counts (matched=%d changed=%d), want (1, 1)", r.GetMatchedCount(), r.GetChangedCount())
 			}
 			cl.checkBoth(t, "SELECT id FROM blobs WHERE byte_length(body) = $p1", []*osmiav1.Value{int64Value(31 << 20)}, idColumn, []*osmiav1.Row{values(int64Value(1))}, true)
 		},

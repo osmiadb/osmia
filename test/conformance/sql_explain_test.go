@@ -326,7 +326,7 @@ func wantFirstCount(n uint64) func(t *testing.T, got outcome, res *osmiav1.Execu
 		if got.code != 0 || len(res.GetResults()) == 0 {
 			t.Fatalf("batch A = %v, want its results", got)
 		}
-		if c := res.GetResults()[0].GetCount(); c != n {
+		if c := res.GetResults()[0].GetMatchedCount(); c != n {
 			t.Errorf("the first statement of batch A has the count %d, want %d", c, n)
 		}
 	}

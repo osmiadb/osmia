@@ -53,7 +53,7 @@ func TestAReadOnlyBatchReadsOneSnapshotWithNoRecordOfReads(t *testing.T) {
 
 			req := sqlBatch("SELECT id FROM t ORDER BY id", "EXPLAIN SELECT id FROM t")
 			req.Steps = append(req.Steps,
-				&osmiav1.SqlStep{Sql: "SELECT id FROM t", Assert: &osmiav1.Assertion{Condition: &osmiav1.Assertion_CountEq{CountEq: 3}}},
+				&osmiav1.SqlStep{Sql: "SELECT id FROM t", Assert: matchedEq(3)},
 				&osmiav1.SqlStep{Sql: "SELECT id FROM t ORDER BY id", PageSize: 2})
 			req.ReadOnly = true
 			got, res, hdrs := cl.execTxWithHeaders(t, req)
@@ -68,8 +68,8 @@ func TestAReadOnlyBatchReadsOneSnapshotWithNoRecordOfReads(t *testing.T) {
 			}
 			parseCatalogVersionHeader(t, "the read-only batch", hdrs)
 
-			req.Steps[2].Assert = &osmiav1.Assertion{Condition: &osmiav1.Assertion_CountEq{CountEq: 4}}
-			checkFailure(t, "a read-only batch with an assert that fails", cl.executeTx(t, req), failure{connect.CodeFailedPrecondition, "ASSERTION_FAILED", map[string]string{"stepIndex": "2"}})
+			req.Steps[2].Assert = matchedEq(4)
+			checkFailure(t, "a read-only batch with an assert that fails", cl.executeTx(t, req), failure{connect.CodeFailedPrecondition, "ASSERTION_FAILED", map[string]string{"stepIndex": "2", "matchedCount": "3"}})
 
 			many := &osmiav1.ExecuteTxRequest{Steps: pointReads()}
 			got = cl.executeTx(t, many)

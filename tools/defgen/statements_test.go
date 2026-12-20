@@ -22,9 +22,12 @@ func TestGeneratesACaseForEachStatement(t *testing.T) {
 		"\t\t67: c.KillSession,\n\t\t68: c.Begin,\n",
 		"\tcase 67:\n\t\treturn c.KillSession\n\tcase 68:\n\t\treturn c.Begin\n",
 		"= Kind{67} // KILL SESSION\n",
-		"\t{name: \"KILL SESSION\", class: Class{9}, hasCount: false},\n",
-		"\t{name: \"INSERT\", class: Class{2}, hasCount: true},\n",
-		"\t{name: \"PURGE TENANT\", class: Class{4}, hasCount: false},\n",
+		"\t{name: \"KILL SESSION\", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},\n",
+		"\t{name: \"INSERT\", class: Class{2}, hasMatchedCount: true, hasChangedCount: true, hasControlCount: false},\n",
+		"\t{name: \"SELECT\", class: Class{1}, hasMatchedCount: true, hasChangedCount: false, hasControlCount: false},\n",
+		"\t{name: \"EMIT\", class: Class{3}, hasMatchedCount: false, hasChangedCount: true, hasControlCount: false},\n",
+		"\t{name: \"DROP OUTBOX\", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: true},\n",
+		"\t{name: \"PURGE TENANT\", class: Class{4}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},\n",
 		"\t{title: \"Query\", rpcs: []Rpc{RpcQuery, RpcExecuteTx, RpcTransaction}, tenantID: true, explain: true},",
 		"\t{title: \"Transaction control\", rpcs: []Rpc{}, tenantID: false, explain: false},",
 	} {
@@ -98,9 +101,19 @@ func TestRejectsABrokenListOfStatements(t *testing.T) {
 			want: `defs/statements.txtpb: statement 53: PAUSE JOB has no result; give what it returns, or "result {}"`,
 		},
 		{
-			name: "a count with a link",
-			edit: edit(statementsPath, `count: "The number of the rows that it removed"`, `count: "The [rows](a.md) that it removed"`),
+			name: "a matched_count with a link",
+			edit: edit(statementsPath, `matched_count: "The number of the rows that it removed"`, `matched_count: "The [rows](a.md) that it removed"`),
 			want: "defs/statements.txtpb: statement 5: a text of DELETE has a Markdown link",
+		},
+		{
+			name: "control_count on a statement that is not control",
+			edit: edit(statementsPath, "  name: \"PAUSE JOB\"\n  class: \"job_control\"\n  result {}\n", "  name: \"PAUSE JOB\"\n  class: \"job_control\"\n  result {\n    control_count: \"Items\"\n  }\n"),
+			want: "defs/statements.txtpb: statement 53: PAUSE JOB has control_count, which only statements of the class control can have",
+		},
+		{
+			name: "matched_count on a statement class that does not return StepResult",
+			edit: edit(statementsPath, "  name: \"PAUSE JOB\"\n  class: \"job_control\"\n  result {}\n", "  name: \"PAUSE JOB\"\n  class: \"job_control\"\n  result {\n    matched_count: \"Items\"\n  }\n"),
+			want: "defs/statements.txtpb: statement 53: PAUSE JOB has matched_count or changed_count, which only statements of classes that return StepResult can have",
 		},
 		{
 			name: "a statement that gives an identifier of the Go code",

@@ -276,7 +276,7 @@ func TestCheckEntryDiscardsFailedPrimaryProbeAndKeepsWinner(t *testing.T) {
 		stmts[j] = stmt
 	}
 	results := make([]history.StepResult, len(steps))
-	results[0] = history.StepResult{Rows: [][]history.Value{{history.Int64Value(10)}}, Count: 1}
+	results[0] = history.StepResult{Rows: [][]history.Value{{history.Int64Value(10)}}, MatchedCount: 1}
 	op := history.Op{
 		ID:       1,
 		Outcome:  history.OK,

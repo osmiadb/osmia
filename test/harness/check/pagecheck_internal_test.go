@@ -435,14 +435,14 @@ func TestAWalkWithAPageThatStoppedWithNoRowReadsAStateOfItsWindow(t *testing.T) 
 			for _, p := range pages {
 				*walk.Request = replaceSteps(*walk.Request, append(walk.Request.Steps(), history.Step{SQL: sql, PageSize: 2, PageToken: p.token, PageDir: p.dir}))
 				walk.Response.Results = append(walk.Response.Results, history.StepResult{
-					Count: uint64(len(p.rows)), Columns: []history.Column{{Name: "k"}, {Name: "v"}}, Rows: p.rows, NextPageToken: p.next, PrevPageToken: p.prev,
+					MatchedCount: uint64(len(p.rows)), Columns: []history.Column{{Name: "k"}, {Name: "v"}}, Rows: p.rows, NextPageToken: p.next, PrevPageToken: p.prev,
 				})
 			}
 			write := func(id, invoked, ended int, sql string) history.Op {
 				return history.Op{
 					ID: id, Outcome: history.OK, Invoked: invoked, Ended: ended,
 					Request:  &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: sql}}}},
-					Response: &history.Response{Results: []history.StepResult{{Count: 1}}},
+					Response: &history.Response{Results: []history.StepResult{{ChangedCount: 1}}},
 				}
 			}
 			ops := []history.Op{
@@ -547,16 +547,16 @@ func TestAWalkOfATransactionThatCommittedReadsTheStateBeforeItsCommit(t *testing
 			for _, p := range pages {
 				*walk.Request = replaceSteps(*walk.Request, append(walk.Request.Steps(), history.Step{SQL: sql, PageSize: 2, PageToken: p.token, PageDir: p.dir}))
 				walk.Response.Results = append(walk.Response.Results, history.StepResult{
-					Count: uint64(len(p.rows)), Columns: []history.Column{{Name: "k"}, {Name: "v"}}, Rows: p.rows, NextPageToken: p.next, PrevPageToken: p.prev,
+					MatchedCount: uint64(len(p.rows)), Columns: []history.Column{{Name: "k"}, {Name: "v"}}, Rows: p.rows, NextPageToken: p.next, PrevPageToken: p.prev,
 				})
 			}
 			*walk.Request = replaceSteps(*walk.Request, append(walk.Request.Steps(), history.Step{SQL: write}))
-			walk.Response.Results = append(walk.Response.Results, history.StepResult{Count: 1})
+			walk.Response.Results = append(walk.Response.Results, history.StepResult{ChangedCount: 1})
 			writeOp := func(id, invoked, ended int, sql string) history.Op {
 				return history.Op{
 					ID: id, Outcome: history.OK, Invoked: invoked, Ended: ended,
 					Request:  &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: sql}}}},
-					Response: &history.Response{Results: []history.StepResult{{Count: 1}}},
+					Response: &history.Response{Results: []history.StepResult{{ChangedCount: 1}}},
 				}
 			}
 			ops := []history.Op{
@@ -660,11 +660,11 @@ func TestAWalkOfASendOfAKeyThatFailedReadsAStateOfItsWindow(t *testing.T) {
 		for _, p := range pages {
 			*op.Request = replaceSteps(*op.Request, append(op.Request.Steps(), history.Step{SQL: sql, PageSize: 2, PageToken: p.token, PageDir: p.dir}))
 			op.Response.Results = append(op.Response.Results, history.StepResult{
-				Count: uint64(len(p.rows)), Columns: []history.Column{{Name: "k"}, {Name: "v"}}, Rows: p.rows, NextPageToken: p.next, PrevPageToken: p.prev,
+				MatchedCount: uint64(len(p.rows)), Columns: []history.Column{{Name: "k"}, {Name: "v"}}, Rows: p.rows, NextPageToken: p.next, PrevPageToken: p.prev,
 			})
 		}
 		*op.Request = replaceSteps(*op.Request, append(op.Request.Steps(), history.Step{SQL: marker, Params: []history.Value{history.Int64Value(7)}}))
-		op.Response.Results = append(op.Response.Results, history.StepResult{Count: 1})
+		op.Response.Results = append(op.Response.Results, history.StepResult{ChangedCount: 1})
 		return op
 	}
 	for _, c := range []struct {
@@ -680,7 +680,7 @@ func TestAWalkOfASendOfAKeyThatFailedReadsAStateOfItsWindow(t *testing.T) {
 				return history.Op{
 					ID: id, Outcome: history.OK, Invoked: invoked, Ended: ended,
 					Request:  &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: sql}}}},
-					Response: &history.Response{Results: []history.StepResult{{Count: 1}}},
+					Response: &history.Response{Results: []history.StepResult{{ChangedCount: 1}}},
 				}
 			}
 			ops := []history.Op{

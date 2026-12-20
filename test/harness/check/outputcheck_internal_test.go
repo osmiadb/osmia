@@ -12,7 +12,7 @@ import (
 // RowError of a result, and nothing in a RowError without one.
 func TestCheckOutputLeaksReportsARowError(t *testing.T) {
 	ops := func(re history.RowError) []history.Op {
-		return []history.Op{{ID: 4, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK, Response: &history.Response{Results: []history.StepResult{{Count: 1}, {RowErrors: []history.RowError{{RowIndex: 0, Reason: "CHECK_VIOLATION", Message: "the row breaks c"}, re}}}}}}
+		return []history.Op{{ID: 4, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK, Response: &history.Response{Results: []history.StepResult{{ChangedCount: 1}, {RowErrors: []history.RowError{{RowIndex: 0, Reason: "CHECK_VIOLATION", Message: "the row breaks c"}, re}}}}}}
 	}
 	clean := history.RowError{RowIndex: 3, Reason: "UNIQUE_VIOLATION", Message: "the row breaks the UNIQUE constraint u", Metadata: map[string]string{"constraint": "u"}}
 	if vs := CheckOutputLeaks(ops(clean), nil, nil); len(vs) > 0 {

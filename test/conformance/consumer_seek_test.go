@@ -266,8 +266,8 @@ func TestASeekAndTheResetOfATableCommitTogether(t *testing.T) {
 		totals := []*osmiav1.Column{{Name: "kind", Type: "STRING"}, {Name: "n", Type: "INT64"}}
 		cl.checkTx(t, "", "SELECT kind, n FROM totals ORDER BY kind", totals, want, true)
 
-		failed := cl.executeTx(t, inTenant("", sqlStep("DELETE FROM totals"), sqlStep("SEEK CONSUMER projector TO EARLIEST"), &osmiav1.SqlStep{Sql: "SELECT * FROM totals", Assert: countEq(1)}))
-		checkFailure(t, "a reset whose assert fails", failed, failure{connect.CodeFailedPrecondition, "ASSERTION_FAILED", map[string]string{"stepIndex": "2"}})
+		failed := cl.executeTx(t, inTenant("", sqlStep("DELETE FROM totals"), sqlStep("SEEK CONSUMER projector TO EARLIEST"), &osmiav1.SqlStep{Sql: "SELECT * FROM totals", Assert: matchedEq(1)}))
+		checkFailure(t, "a reset whose assert fails", failed, failure{connect.CodeFailedPrecondition, "ASSERTION_FAILED", map[string]string{"stepIndex": "2", "matchedCount": "0"}})
 		w.take(t)
 		cl.checkTx(t, "", "SELECT kind, n FROM totals ORDER BY kind", totals, want, true)
 
@@ -297,7 +297,7 @@ func TestTheStatementOfASeekChecksItsParts(t *testing.T) {
 		)
 		invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
 		cl.fails(t, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "CONSUMER", "objectName": "public.q"}}, sqlStep("SEEK CONSUMER q TO EARLIEST"))
-		cl.fails(t, invalid, &osmiav1.SqlStep{Sql: "SEEK CONSUMER w TO LATEST", Assert: countEq(0)})
+		cl.fails(t, invalid, &osmiav1.SqlStep{Sql: "SEEK CONSUMER w TO LATEST", Assert: matchedEq(0)})
 		got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "SEEK CONSUMER w TO LATEST"})
 		checkFailure(t, "Query of SEEK CONSUMER", got, invalid)
 		cl.checkBoth(t, "EXPLAIN SEEK CONSUMER w TO EARLIEST", nil, explainColumns, nil, true)

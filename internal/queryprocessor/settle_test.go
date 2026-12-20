@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -75,7 +76,7 @@ func wantFailure(t *testing.T, what string, err error, want reasons.Error, meta 
 // rowCount returns the number of the rows of the tables rows and notes.
 func rowCount(t *testing.T, l *Processor) uint64 {
 	t.Helper()
-	return query(t, l, "SELECT * FROM rows").Count + query(t, l, "CROSS TENANT SELECT * FROM notes").Count
+	return uint64(len(query(t, l, "SELECT * FROM rows").Rows) + len(query(t, l, "CROSS TENANT SELECT * FROM notes").Rows))
 }
 
 // The statement checks its receipt, its DELAY, and its REASON, and the
@@ -178,7 +179,7 @@ func TestExplainOfASettlement(t *testing.T) {
 		step("EXPLAIN TERM ON w $p1 REASON NULL", types.StringValue("r")),
 		step("EXPLAIN DEFER ON w 'r' DELAY NULL"),
 	} {
-		if res := batch(t, l, st); res[0].Count != 0 {
+		if res := batch(t, l, st); res[0].MatchedCount != opt.Some[uint64](0) {
 			t.Errorf("%s = %v, want no row", st.SQL, res[0].Rows)
 		}
 	}

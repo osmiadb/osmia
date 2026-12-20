@@ -20,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/node"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -198,8 +199,8 @@ func walkInteractiveForwardAndBackward(t *testing.T, itx *queryprocessor.Interac
 		if uint32(len(res.Rows)) > pageSize {
 			t.Fatalf("tx forward page %d (size=%d) %q returned %d rows", pages, pageSize, sql, len(res.Rows))
 		}
-		if res.Count != uint64(len(res.Rows)) {
-			t.Fatalf("tx forward page %d (size=%d) %q count = %d, want %d", pages, pageSize, sql, res.Count, len(res.Rows))
+		if res.MatchedCount != opt.Some(uint64(len(res.Rows))) {
+			t.Fatalf("tx forward page %d (size=%d) %q matched_count = %v, want %d", pages, pageSize, sql, res.MatchedCount, len(res.Rows))
 		}
 		if pages == 0 && res.PrevPageToken != "" {
 			t.Fatalf("tx first page (size=%d) %q returned non-empty prev_page_token", pageSize, sql)
@@ -235,8 +236,8 @@ func walkInteractiveForwardAndBackward(t *testing.T, itx *queryprocessor.Interac
 		if uint32(len(res.Rows)) > pageSize {
 			t.Fatalf("tx backward page %d (size=%d) %q returned %d rows", bPages, pageSize, sql, len(res.Rows))
 		}
-		if res.Count != uint64(len(res.Rows)) {
-			t.Fatalf("tx backward page %d (size=%d) %q count = %d, want %d", bPages, pageSize, sql, res.Count, len(res.Rows))
+		if res.MatchedCount != opt.Some(uint64(len(res.Rows))) {
+			t.Fatalf("tx backward page %d (size=%d) %q matched_count = %v, want %d", bPages, pageSize, sql, res.MatchedCount, len(res.Rows))
 		}
 		if res.NextPageToken == "" {
 			t.Fatalf("tx backward page %d (size=%d) %q returned empty next_page_token", bPages, pageSize, sql)
@@ -443,8 +444,8 @@ func TestPaginatedIndexEquivalence(t *testing.T) {
 				if err != nil {
 					t.Fatalf("Write %s / %s: %v", tw.Indexed, tw.Plain, err)
 				}
-				if res[0].Count != res[1].Count {
-					t.Fatalf("Write count mismatch %s (%d) vs %s (%d)", tw.Indexed, res[0].Count, tw.Plain, res[1].Count)
+				if res[0].MatchedCount != res[1].MatchedCount || res[0].ChangedCount != res[1].ChangedCount {
+					t.Fatalf("Write count mismatch %s (%v/%v) vs %s (%v/%v)", tw.Indexed, res[0].MatchedCount, res[0].ChangedCount, tw.Plain, res[1].MatchedCount, res[1].ChangedCount)
 				}
 				assertRowMultisetsEqual(t, tw.Indexed+" vs "+tw.Plain, res[0].Rows, res[1].Rows)
 			}
@@ -489,8 +490,8 @@ func TestPaginatedIndexEquivalence(t *testing.T) {
 						wantFirst = wantFirst[:ps1]
 					}
 					assertRowsEqual(t, tw.Indexed+" [ExecuteTx]", res[0].Rows, wantFirst)
-					if res[0].Count != uint64(len(res[0].Rows)) {
-						t.Fatalf("ExecuteTx Count = %d, want %d", res[0].Count, len(res[0].Rows))
+					if res[0].MatchedCount != opt.Some(uint64(len(res[0].Rows))) {
+						t.Fatalf("ExecuteTx MatchedCount = %v, want %d", res[0].MatchedCount, len(res[0].Rows))
 					}
 					if res[0].NextPageToken != "" {
 						expSink := &querySink{}
@@ -613,8 +614,8 @@ func TestUncommittedTxIndexOverlayEquivalence(t *testing.T) {
 			t.Fatalf("ExecuteTx overlay batch: %v", err)
 		}
 		for _, ch := range checks {
-			if res[ch.idx].Count != res[ch.plain].Count {
-				t.Fatalf("ExecuteTx count mismatch on %s: %d vs %d", ch.label, res[ch.idx].Count, res[ch.plain].Count)
+			if res[ch.idx].MatchedCount != res[ch.plain].MatchedCount || res[ch.idx].ChangedCount != res[ch.plain].ChangedCount {
+				t.Fatalf("ExecuteTx count mismatch on %s: %v/%v vs %v/%v", ch.label, res[ch.idx].MatchedCount, res[ch.idx].ChangedCount, res[ch.plain].MatchedCount, res[ch.plain].ChangedCount)
 			}
 			if ch.ordered {
 				assertRowsEqual(t, ch.label, res[ch.idx].Rows, res[ch.plain].Rows)
@@ -637,8 +638,8 @@ func TestUncommittedTxIndexOverlayEquivalence(t *testing.T) {
 					if err != nil {
 						t.Fatalf("interactive %s: %v", tw.Plain, err)
 					}
-					if rIdx.Count != rPlain.Count {
-						t.Fatalf("interactive count mismatch %s (%d) vs %s (%d)", tw.Indexed, rIdx.Count, tw.Plain, rPlain.Count)
+					if rIdx.MatchedCount != rPlain.MatchedCount || rIdx.ChangedCount != rPlain.ChangedCount {
+						t.Fatalf("interactive count mismatch %s (%v/%v) vs %s (%v/%v)", tw.Indexed, rIdx.MatchedCount, rIdx.ChangedCount, tw.Plain, rPlain.MatchedCount, rPlain.ChangedCount)
 					}
 					if ordered {
 						assertRowsEqual(t, tw.Indexed+" vs "+tw.Plain, rIdx.Rows, rPlain.Rows)
@@ -1315,8 +1316,8 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 				if err != nil {
 					t.Fatalf("tx dml p_mc: %v", err)
 				}
-				if rI.Count != rP.Count {
-					t.Fatalf("tx dml count %d vs %d on %s", rI.Count, rP.Count, tmpl)
+				if rI.MatchedCount != rP.MatchedCount || rI.ChangedCount != rP.ChangedCount {
+					t.Fatalf("tx dml count %v/%v vs %v/%v on %s", rI.MatchedCount, rI.ChangedCount, rP.MatchedCount, rP.ChangedCount, tmpl)
 				}
 			}
 			for _, q := range queries {

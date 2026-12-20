@@ -983,14 +983,15 @@ type StatementStatsRow[V any] struct {
 	TotalTimeUs        V // total_time_us UINT64
 	MaxTimeUs          V // max_time_us UINT64
 	MaxTimeTraceId     V // max_time_trace_id STRING
-	TotalCount         V // total_count UINT64
+	TotalMatchedCount  V // total_matched_count UINT64
+	TotalChangedCount  V // total_changed_count UINT64
 	MaxValueBytes      V // max_value_bytes UINT64
 	MaxMemoryBytes     V // max_memory_bytes UINT64
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r StatementStatsRow[V]) Values() []V {
-	return []V{r.PeriodStart, r.Tag, r.Fingerprint, r.Statement, r.StatementTruncated, r.GrpcCode, r.Reason, r.ExecutionCount, r.TotalTimeUs, r.MaxTimeUs, r.MaxTimeTraceId, r.TotalCount, r.MaxValueBytes, r.MaxMemoryBytes}
+	return []V{r.PeriodStart, r.Tag, r.Fingerprint, r.Statement, r.StatementTruncated, r.GrpcCode, r.Reason, r.ExecutionCount, r.TotalTimeUs, r.MaxTimeUs, r.MaxTimeTraceId, r.TotalMatchedCount, r.TotalChangedCount, r.MaxValueBytes, r.MaxMemoryBytes}
 }
 
 // TokensRow is a row of system.tokens, with one field for each column. The linter
@@ -1467,7 +1468,8 @@ var viewTable = [...]viewEntry{
 		{name: "total_time_us", typeName: "UINT64", typ: sqltypes.Uint64, description: "The total time of the runs (microseconds)"},
 		{name: "max_time_us", typeName: "UINT64", typ: sqltypes.Uint64, description: "The longest time of a run (microseconds)"},
 		{name: "max_time_trace_id", typeName: "STRING", typ: sqltypes.String, description: "The trace ID of the run that took the longest"},
-		{name: "total_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The total of the counts of the statements"},
+		{name: "total_matched_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The total of the matched counts of the statements"},
+		{name: "total_changed_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The total of the changed counts of the statements"},
 		{name: "max_value_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of the largest value that an expression computed in one run, in bytes"},
 		{name: "max_memory_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The largest working memory that the statement used in one run, in bytes"},
 	}},

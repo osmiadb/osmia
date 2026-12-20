@@ -601,7 +601,7 @@ func TestStreamChecksFollowTheRowsThatAnEmitSkips(t *testing.T) {
 	skipped := history.RowError{RowIndex: 1, Reason: "NOT_NULL_VIOLATION", Message: "the column type has NULL", Metadata: map[string]string{"column": "type"}}
 	historyOf := func(errs []history.RowError, events ...streamEventOf) *streamHistory {
 		h := &streamHistory{t: t}
-		h.addOp(history.MethodExecuteTx, tenantA, history.OK, &history.Response{Results: []history.StepResult{{Count: uint64(2 - len(errs)), RowErrors: errs}}}, emit)
+		h.addOp(history.MethodExecuteTx, tenantA, history.OK, &history.Response{Results: []history.StepResult{{ChangedCount: uint64(2 - len(errs)), RowErrors: errs}}}, emit)
 		h.commits = []streamCommit{{op: 0, shard: shardA, events: events}}
 		return h
 	}

@@ -246,7 +246,7 @@ func TestABatchConflictsWhenALaterCommitWroteIntoARangeThatItRead(t *testing.T) 
 			wantW := func(count uint64, rows ...[2]int64) func(t *testing.T, got outcome, res *osmiav1.ExecuteTxResponse) {
 				return func(t *testing.T, got outcome, res *osmiav1.ExecuteTxResponse) {
 					t.Helper()
-					if got.code != 0 || res.GetResults()[0].GetCount() != count {
+					if got.code != 0 || res.GetResults()[0].GetMatchedCount() != count {
 						t.Fatalf("batch A = %v, want the count %d", got, count)
 					}
 					want := make([]*osmiav1.Row, len(rows))

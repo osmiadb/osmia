@@ -131,7 +131,7 @@ func (f *fakeDLQ) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxRequest) 
 			return nil, err
 		}
 	}
-	return &osmiav1.ExecuteTxResponse{Results: []*osmiav1.StepResult{{Count: count}}}, nil
+	return &osmiav1.ExecuteTxResponse{Results: []*osmiav1.StepResult{{MatchedCount: count, ChangedCount: count}}}, nil
 }
 
 // execCalls returns the ExecuteTx calls, each as its tenant and LIMIT.

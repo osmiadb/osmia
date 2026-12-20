@@ -281,8 +281,8 @@ func TestOnRowErrorSkipSkipsTheRowsOfAnEventWrite(t *testing.T) {
 				t.Errorf("%s: %v", sql, err)
 				continue
 			}
-			if res.Count != uint64(len(c.ks)) || !slices.Equal(tx.ks(t), c.ks) || !slices.Equal(rowErrorsOf(res.RowErrors), c.rowErrors) {
-				t.Errorf("%s: the count %d, the events %v, and the RowErrors %v; want %v and %v", sql, res.Count, tx.ks(t), rowErrorsOf(res.RowErrors), c.ks, c.rowErrors)
+			if res.ChangedCount != opt.Some(uint64(len(c.ks))) || !slices.Equal(tx.ks(t), c.ks) || !slices.Equal(rowErrorsOf(res.RowErrors), c.rowErrors) {
+				t.Errorf("%s: changed_count %v, the events %v, and the RowErrors %v; want %v and %v", sql, res.ChangedCount, tx.ks(t), rowErrorsOf(res.RowErrors), c.ks, c.rowErrors)
 			}
 			if res.Columns != nil && (!slices.Equal(ksOf(res.Rows), c.ks) || !slices.Equal(res.ReturnedRowIndices, c.indices)) {
 				t.Errorf("%s: RETURNING %v at %v, want %v at %v", sql, ksOf(res.Rows), res.ReturnedRowIndices, c.ks, c.indices)
@@ -391,15 +391,15 @@ func TestOnRowErrorSkipOfAnEventWriteMatchesOneRowAtATime(t *testing.T) {
 				for _, re := range one.RowErrors {
 					wantErrors = append(wantErrors, fmt.Sprintf("%d %s", i, re.Reason.Reason()))
 				}
-				if one.Count == 1 {
+				if one.ChangedCount == opt.Some[uint64](1) {
 					wantIndices = append(wantIndices, uint32(i))
 				}
 			}
 			if !slices.Equal(batch.ks(t), ref.ks(t)) || !slices.Equal(rowErrorsOf(res.RowErrors), wantErrors) || !slices.Equal(res.ReturnedRowIndices, wantIndices) || batch.nameReads != ref.nameReads {
 				t.Errorf("%s with %v: the events %v, the errors %v, the positions %v, and %d checks of names; the reference %v, %v, %v, and %d", sql, rows, batch.ks(t), rowErrorsOf(res.RowErrors), res.ReturnedRowIndices, batch.nameReads, ref.ks(t), wantErrors, wantIndices, ref.nameReads)
 			}
-			if len(res.RowErrors)+int(res.Count) != len(rows) {
-				t.Errorf("%s with %v: %d errors and %d events of %d rows", sql, rows, len(res.RowErrors), res.Count, len(rows))
+			if gotChanged, _ := res.ChangedCount.Get(); len(res.RowErrors)+int(gotChanged) != len(rows) {
+				t.Errorf("%s with %v: %d errors and %v events of %d rows", sql, rows, len(res.RowErrors), res.ChangedCount, len(rows))
 			}
 		}
 	}

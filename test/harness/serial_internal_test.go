@@ -81,10 +81,10 @@ func TestCheckSerialReportsACommittedBatchWithAnotherResult(t *testing.T) {
 	ops = slices.Clone(ops)
 	op := ops[opInsertA]
 	res := &history.Response{Results: slices.Clone(op.Response.Results)}
-	res.Results[0].Count++
+	res.Results[0].ChangedCount++
 	op.Response = res
 	ops[opInsertA] = op
-	serialReports(t, ops, commits, state, "the transaction of operation 1, committed at LSN", "gives the count 3 for statement 0, and 2 in the serial run")
+	serialReports(t, ops, commits, state, "the transaction of operation 1, committed at LSN", "gives changed_count 3 for statement 0, and 2 in the serial run")
 }
 
 func TestCheckSerialReportsACommittedBatchThatFailsInTheSerialRun(t *testing.T) {
@@ -122,10 +122,10 @@ func TestCheckSerialReportsACommittedInteractiveTransactionWithAnotherResult(t *
 	ops = slices.Clone(ops)
 	op := ops[opDecideG]
 	res := &history.Response{Results: slices.Clone(op.Response.Results)}
-	res.Results[1].Count++
+	res.Results[1].MatchedCount++
 	op.Response = res
 	ops[opDecideG] = op
-	serialReports(t, ops, commits, state, "the transaction of operation 11, committed at LSN", "gives the count 2 for statement 1, and 1 in the serial run")
+	serialReports(t, ops, commits, state, "the transaction of operation 11, committed at LSN", "gives matched_count 2 for statement 1, and 1 in the serial run")
 }
 
 // The operations of purgedKeyRequests, by their numbers in the history.
@@ -209,7 +209,7 @@ func TestCheckSerialMatchesTheSendsOfAKeyToItsCommits(t *testing.T) {
 func TestCheckSerialReportsSendsOfAKeyWithTheResultsOfOneCommit(t *testing.T) {
 	ops, commits, state := purgedKeyScript(t)
 	ops[opPurgedKeySecond].Response = ops[opPurgedKeyFirst].Response
-	serialReports(t, ops, commits, state, "the sends of the key \"key-p\" of the tenant \"a\"", "in no match of the sends to the commits", "operation 4 on the commit at LSN", "gives the count 1 for statement 0, and 0 in the serial run")
+	serialReports(t, ops, commits, state, "the sends of the key \"key-p\" of the tenant \"a\"", "in no match of the sends to the commits", "operation 4 on the commit at LSN", "gives matched_count 1 for statement 0, and 0 in the serial run")
 }
 
 func TestCheckSerialStateReportsARowThatTheSerialRunDoesNotWrite(t *testing.T) {
@@ -288,8 +288,8 @@ func TestCheckSerialTakesAPageThatStoppedAtTheLimitOfItsScanAtOtherRowIDs(t *tes
 		{Method: history.MethodTransaction, Tenant: tn, ReadOnly: true, Steps: []history.Step{page}},
 	}
 	ops, commits, state := runScript(t, reqs, []history.Outcome{history.OK, history.OK, history.Fail, history.OK, history.OK})
-	if r := ops[4].Response.Results[0]; r.Count != 1 || r.NextPageToken == "" {
-		t.Fatalf("the page of the run gave %d rows and next_page_token=%t, want 1 row and the token of a page that stopped at the limit of its scan", r.Count, r.NextPageToken != "")
+	if r := ops[4].Response.Results[0]; r.MatchedCount != 1 || r.NextPageToken == "" {
+		t.Fatalf("the page of the run gave %d rows and next_page_token=%t, want 1 row and the token of a page that stopped at the limit of its scan", r.MatchedCount, r.NextPageToken != "")
 	}
 	if vs := runSerialCheck(t, ops, commits, state); len(vs) > 0 {
 		t.Errorf("the checks of the serial run reported %v, want none", vs)

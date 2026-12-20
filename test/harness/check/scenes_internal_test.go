@@ -106,7 +106,7 @@ func TestCountTxScenesCountsTheScenesOfTenants(t *testing.T) {
 		if op.Outcome == history.OK {
 			op.Response = &history.Response{}
 			for _, n := range counts {
-				op.Response.Results = append(op.Response.Results, history.StepResult{Count: n})
+				op.Response.Results = append(op.Response.Results, history.StepResult{ChangedCount: n})
 			}
 		}
 		return op

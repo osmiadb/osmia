@@ -426,7 +426,7 @@ func TestAQueryRunsWithoutTheAdjudicator(t *testing.T) {
 	if err := r.query(t.Context(), newRequest(t.Context(), tenant.Key{}), parsed, nil, res); err != nil {
 		t.Fatalf("the query of the reader: %v", err)
 	}
-	res.Count = uint64(len(res.Rows))
+	res.MatchedCount = opt.Some(uint64(len(res.Rows)))
 	checkRows(t, "the query of the reader", res.Result, [][]types.Value{{i64(1), str("a"), types.Null()}})
 	if n := r.snapshots.Len(); n != 0 {
 		t.Errorf("%d snapshots live after the query, want 0", n)

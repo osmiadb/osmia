@@ -127,8 +127,8 @@ func MatchPageResult(ps *sqlmodel.Paged, step history.Step, got history.StepResu
 	if len(got.Rows) > int(step.PageSize) {
 		return fmt.Sprintf("returned %d rows, exceeding page_size %d", len(got.Rows), step.PageSize), nil
 	}
-	if method != history.MethodQuery && got.Count != uint64(len(got.Rows)) {
-		return fmt.Sprintf("returned count %d for %d rows", got.Count, len(got.Rows)), nil
+	if method != history.MethodQuery && (got.MatchedCount != uint64(len(got.Rows)) || got.ChangedCount != 0) {
+		return fmt.Sprintf("returned counts (matched_count=%d, changed_count=%d) for %d rows", got.MatchedCount, got.ChangedCount, len(got.Rows)), nil
 	}
 	isPrev := b != nil && b.IsPrev
 	if step.PageToken == "" && got.PrevPageToken != "" {

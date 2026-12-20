@@ -68,7 +68,7 @@ func hashedRequest() *osmiav1.ExecuteTxRequest {
 				"a": {Kind: &osmiav1.Value_Int64Value{Int64Value: -7}},
 				"c": {Kind: &osmiav1.Value_BytesValue{BytesValue: []byte{0, 1, 2}}},
 			},
-			Assert: &osmiav1.Assertion{Condition: &osmiav1.Assertion_CountEq{CountEq: 1}},
+			Assert: &osmiav1.Assertion{Matched: &osmiav1.CountBound{Op: osmiav1.BoundOp_BOUND_OP_EQ, Target: &osmiav1.CountBound_Count{Count: 1}}},
 		}},
 		Tenant:   tenantKey("acme"),
 		Tag:      "checkout",
@@ -85,7 +85,7 @@ func hashedRequest() *osmiav1.ExecuteTxRequest {
 // of the schema: the fields 1, 2, 6, 9, and 10 of the request, each message
 // as its canonical bytes, and the entries of the map in the order a, b, c.
 func TestTheHashOfARequestIsStable(t *testing.T) {
-	const want = "77adea2dfe72c6dd88eb73d5257e271367bfe673467dc489016b797b136476f2"
+	const want = "5116dd26029fda192c23e8722e06876292894c9924edb4cfa80c80745eec0083"
 	got := requestHash(hashedRequest().ProtoReflect(), fencetoken.Digest{})
 	if hex.EncodeToString(got[:]) != want {
 		t.Fatalf("the hash of the request is %x, want %s", got, want)
@@ -179,7 +179,7 @@ func TestTheReplayOfTheFirstResponse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res = &osmiav1.ExecuteTxResponse{Results: []*osmiav1.StepResult{{Count: 3}}}
+	res = &osmiav1.ExecuteTxResponse{Results: []*osmiav1.StepResult{{MatchedCount: 3, ChangedCount: 2}}}
 	first, err := key.Response()
 	if err != nil {
 		t.Fatal(err)
@@ -188,7 +188,7 @@ func TestTheReplayOfTheFirstResponse(t *testing.T) {
 	if err := key.Replay(first); err != nil {
 		t.Fatal(err)
 	}
-	if !res.GetReplayed() || len(res.GetResults()) != 1 || res.GetResults()[0].GetCount() != 3 {
+	if !res.GetReplayed() || len(res.GetResults()) != 1 || res.GetResults()[0].GetMatchedCount() != 3 || res.GetResults()[0].GetChangedCount() != 2 {
 		t.Fatalf("the replay is %v, want the first response with replayed", res)
 	}
 	if err := key.Replay([]byte{0xff}); err == nil {
@@ -206,12 +206,12 @@ func TestTheReplayOfTheFirstCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	committed = &osmiav1.CommitTxResult{Results: []*osmiav1.StepResult{{Count: 2}}}
+	committed = &osmiav1.CommitTxResult{Results: []*osmiav1.StepResult{{MatchedCount: 2, ChangedCount: 1}}}
 	first, err := key.Response()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := key.Replay(first, 0); err != nil || !replayed.GetReplayed() || len(replayed.GetResults()) != 1 || replayed.GetResults()[0].GetCount() != 2 {
+	if err := key.Replay(first, 0); err != nil || !replayed.GetReplayed() || len(replayed.GetResults()) != 1 || replayed.GetResults()[0].GetMatchedCount() != 2 || replayed.GetResults()[0].GetChangedCount() != 1 {
 		t.Fatalf("the replay of the first commit = %v, %v, want the CommitTxResult with its result and replayed", replayed, err)
 	}
 	if err := key.Replay([]byte{0xff}, 0); err == nil {
@@ -265,7 +265,7 @@ func TestTheHashOfABeginAndItsFingerprint(t *testing.T) {
 // fields of metadata, and whose rows have the positions of their input rows.
 func rowErrorResults() []*osmiav1.StepResult {
 	return []*osmiav1.StepResult{{
-		Count: 2,
+		ChangedCount: 2,
 		RowErrors: []*osmiav1.RowError{
 			{RowIndex: 1, Reason: "UNIQUE_VIOLATION", Message: "the row breaks the UNIQUE constraint u", Metadata: map[string]string{"objectType": "TABLE", "objectName": "app.t", "constraint": "u", "column": "email"}},
 			{RowIndex: 4, Reason: "SIZE_LIMIT_EXCEEDED", Message: "the row is too large", Metadata: map[string]string{"limit": "row", "objectType": "TABLE", "objectName": "app.t"}},

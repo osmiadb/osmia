@@ -94,7 +94,7 @@ func (f *sqlFront) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest) (
 	}
 	out := &osmiav1.ExecuteTxResponse{}
 	for _, r := range res.Results[:len(steps)] {
-		sr := &osmiav1.StepResult{Count: r.Count}
+		sr := &osmiav1.StepResult{MatchedCount: r.MatchedCount, ChangedCount: r.ChangedCount}
 		for _, re := range r.RowErrors {
 			sr.RowErrors = append(sr.RowErrors, &osmiav1.RowError{RowIndex: re.RowIndex, Reason: re.Reason, Message: re.Message, Metadata: re.Metadata})
 		}

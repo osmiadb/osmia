@@ -84,7 +84,7 @@ func pageRow(k int64, w string) []history.Value {
 // pageResult returns a page of rows with the tokens next and prev.
 func pageResult(next, prev string, rows ...[]history.Value) history.StepResult {
 	return history.StepResult{
-		Count:         uint64(len(rows)),
+		MatchedCount:  uint64(len(rows)),
 		Columns:       []history.Column{{Name: "g", Type: "public.h_tenant"}, {Name: "k", Type: "INT64"}, {Name: "n", Type: "INT64"}, {Name: "b", Type: "Nullable(BOOL)"}, {Name: "w", Type: "STRING"}},
 		Rows:          rows,
 		NextPageToken: next,
@@ -131,7 +131,7 @@ func TestDiffSerialTakesAPageThatStoppedAtTheLimitOfItsScan(t *testing.T) {
 		{"a forward page of the serial run that stopped, and a page of the run past page_size", pageStep(history.PageForward, ""), pageResult("", "", a, b, c), pageResult("n", "", a), "gives 3 rows for paginated statement 0, and 1 in the serial run, and page_size is 2"},
 		{"a forward page that stopped, and a page of the serial run past page_size", pageStep(history.PageForward, ""), pageResult("n", "", a), pageResult("", "", a, b, c), "gives 1 rows for paginated statement 0, and 3 in the serial run, and page_size is 2"},
 		{"a forward page that stopped with no row, and a page of the serial run past page_size", pageStep(history.PageForward, "t"), pageResult("n", "p"), pageResult("", "p", a, b, c), "gives 0 rows for paginated statement 0, and 3 in the serial run, and page_size is 2"},
-		{"a page whose count is not its rows", pageStep(history.PageForward, ""), func() history.StepResult { r := pageResult("n", "", a); r.Count = 2; return r }(), pageResult("", "", a, b), "gives the count 2 for statement 0, and 2 in the serial run"},
+		{"a page whose count is not its rows", pageStep(history.PageForward, ""), func() history.StepResult { r := pageResult("n", "", a); r.MatchedCount = 2; return r }(), pageResult("", "", a, b), "gives matched_count 2 for statement 0, and 2 in the serial run"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			steps := []history.Step{tc.step}

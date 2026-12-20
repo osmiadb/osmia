@@ -69,8 +69,8 @@ func TestInsertSelectWritesTheRowsOfItsQuery(t *testing.T) {
 				{sqlStep("INSERT INTO dst (id, qty) SELECT id, 1 FROM src WHERE id > 100"), 0},
 				{sqlStep("INSERT INTO dst (id, qty) SELECT 40, 4"), 1},
 			} {
-				if r := cl.batch(t, st.step)[0]; r.GetCount() != st.count || len(r.GetRows().GetRows()) != 0 {
-					t.Errorf("%s has the count %d and the rows %v, want the count %d and no rows", st.step.GetSql(), r.GetCount(), r.GetRows().GetRows(), st.count)
+				if r := cl.batch(t, st.step)[0]; r.GetChangedCount() != st.count || len(r.GetRows().GetRows()) != 0 {
+					t.Errorf("%s has changed_count %d and the rows %v, want %d and no rows", st.step.GetSql(), r.GetChangedCount(), r.GetRows().GetRows(), st.count)
 				}
 			}
 			i, str, u, null := int64Value, stringValue, uint64Value, nullValue()
@@ -99,14 +99,14 @@ func TestInsertSelectFromItsOwnTableReadsTheRowsBeforeTheStatement(t *testing.T)
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			copyTables(t, cl)
-			if r := cl.batch(t, sqlStep("INSERT INTO src (id, name, n) SELECT id + 3, name, n FROM src"))[0]; r.GetCount() != 3 {
-				t.Errorf("the copy of src into itself has the count %d, want 3", r.GetCount())
+			if r := cl.batch(t, sqlStep("INSERT INTO src (id, name, n) SELECT id + 3, name, n FROM src"))[0]; r.GetChangedCount() != 3 {
+				t.Errorf("the copy of src into itself has changed_count %d, want 3", r.GetChangedCount())
 			}
 			res := cl.batch(t,
 				sqlStep("INSERT INTO src (id, name, n) VALUES (100, 'x', NULL)"),
 				sqlStep("INSERT INTO src (id, name, n) SELECT id + 1000, name, n FROM src WHERE id >= 100"))
-			if res[1].GetCount() != 1 {
-				t.Errorf("the copy of the row of the batch has the count %d, want 1", res[1].GetCount())
+			if res[1].GetChangedCount() != 1 {
+				t.Errorf("the copy of the row of the batch has changed_count %d, want 1", res[1].GetChangedCount())
 			}
 			i, str, null := int64Value, stringValue, nullValue()
 			cl.checkBoth(t, "SELECT * FROM src", nil, srcColumns, []*osmiav1.Row{
@@ -316,7 +316,7 @@ func TestAnInsertSelectConflictsOnTheRangesOfItsQuery(t *testing.T) {
 			wantW := func(rows ...[2]int64) func(t *testing.T, got outcome, res *osmiav1.ExecuteTxResponse) {
 				return func(t *testing.T, got outcome, res *osmiav1.ExecuteTxResponse) {
 					t.Helper()
-					if got.code != 0 || res.GetResults()[0].GetCount() != 1 {
+					if got.code != 0 || res.GetResults()[0].GetChangedCount() != 1 {
 						t.Fatalf("batch A = %v, want the count 1", got)
 					}
 					want := make([]*osmiav1.Row, len(rows))
@@ -403,8 +403,8 @@ func TestAnInsertSelectOrAReturningOverTheWorkingMemoryLimitFails(t *testing.T) 
 			cl.fails(t, want, sqlStep("DELETE FROM blobs WHERE id <= 2 RETURNING body"))
 			idColumn := cols("id", "INT64")
 			cl.checkBoth(t, "SELECT id FROM copies", nil, idColumn, nil, false)
-			if r := cl.batch(t, sqlStep("INSERT INTO copies (id, body) SELECT id, body FROM blobs WHERE id = 1"))[0]; r.GetCount() != 1 {
-				t.Errorf("the copy of one row has the count %d, want 1", r.GetCount())
+			if r := cl.batch(t, sqlStep("INSERT INTO copies (id, body) SELECT id, body FROM blobs WHERE id = 1"))[0]; r.GetChangedCount() != 1 {
+				t.Errorf("the copy of one row has changed_count %d, want 1", r.GetChangedCount())
 			}
 			r := cl.batch(t, sqlStep("DELETE FROM blobs WHERE id = 1 RETURNING id"))[0]
 			checkResult(t, "the DELETE that returns the id", r, idColumn, []*osmiav1.Row{values(int64Value(1))}, false)

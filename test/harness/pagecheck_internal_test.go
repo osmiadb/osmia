@@ -533,7 +533,7 @@ func TestCheckTransactionsReportsPaginatedViolations(t *testing.T) {
 		// gives such a page, so the page alone is valid. The next page
 		// resumes after the dropped row, so the pages of the snapshot miss it.
 		ops[committedETx].Response.Results[0].Rows = ops[committedETx].Response.Results[0].Rows[:1]
-		ops[committedETx].Response.Results[0].Count = 1
+		ops[committedETx].Response.Results[0].MatchedCount = 1
 		checkReports(t, ops, commits, "TX-3", "single-snapshot forward pagination", "differing from the unpaginated PK-tie-broken result")
 	})
 }

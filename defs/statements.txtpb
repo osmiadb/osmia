@@ -73,7 +73,7 @@ statements {
   name: "SELECT"
   class: "query"
   result {
-    count: "The number of the rows that it returns"
+    matched_count: "The number of the rows that it returns"
     rows: "The rows of the result"
   }
 }
@@ -81,7 +81,7 @@ statements {
   name: "EXPLAIN"
   class: "query"
   result {
-    count: "The number of the rows that it returns"
+    matched_count: "The number of the rows that it returns"
     rows: "The rows of the result"
   }
 }
@@ -89,15 +89,17 @@ statements {
   name: "INSERT"
   class: "table_dml"
   result {
-    count: "The number of the rows that it inserted and that it updated. The rows that `DO NOTHING` ignored, that `WHERE` of `DO UPDATE` did not match, and that `ON ROW ERROR SKIP` skipped do not count"
-    rows: "The rows of `RETURNING`, of the rows that it inserted and that it updated"
+    matched_count: "For `ON CONFLICT ... DO UPDATE`, the number of the conflicting existing rows that `WHERE` of `DO UPDATE` matched, including rows whose stored values did not change. Plain `INSERT` and `DO NOTHING` have no `matched_count`"
+    changed_count: "The number of the rows that it inserted and the rows that `DO UPDATE` actually changed. The rows that `DO NOTHING` ignored, that `WHERE` of `DO UPDATE` did not match, whose stored values did not change, and that `ON ROW ERROR SKIP` skipped do not count"
+    rows: "The rows of `RETURNING`, of the rows that it inserted and the rows that `WHERE` of `DO UPDATE` matched"
   }
 }
 statements {
   name: "UPDATE"
   class: "table_dml"
   result {
-    count: "The number of the rows that `WHERE` matched and that `ORDER BY` and `LIMIT` chose. The rows whose values did not change also count"
+    matched_count: "The number of the rows that `WHERE` matched and that `ORDER BY` and `LIMIT` chose. The rows whose stored values did not change also count"
+    changed_count: "The number of the matched rows whose stored values actually changed"
     rows: "The rows of `RETURNING`, in the order of `ORDER BY`"
   }
 }
@@ -105,7 +107,8 @@ statements {
   name: "DELETE"
   class: "table_dml"
   result {
-    count: "The number of the rows that it removed"
+    matched_count: "The number of the rows that it removed"
+    changed_count: "Equal to `matched_count`"
     rows: "The rows of `RETURNING`, in the order of `ORDER BY`"
   }
 }
@@ -123,7 +126,7 @@ statements {
   name: "EMIT"
   class: "stream_dml"
   result {
-    count: "The number of the events that it emitted. The events that `ON CONFLICT IGNORE` did not emit and that `ON ROW ERROR SKIP` skipped do not count"
+    changed_count: "The number of the events that it emitted. The events that `ON CONFLICT IGNORE` did not emit and that `ON ROW ERROR SKIP` skipped do not count"
     rows: "The rows of `RETURNING`, of the events that it emitted"
   }
 }
@@ -131,7 +134,8 @@ statements {
   name: "CANCEL"
   class: "stream_dml"
   result {
-    count: "The number of the scheduled events that it cancels"
+    matched_count: "The number of the scheduled events that it cancels"
+    changed_count: "Equal to `matched_count`"
   }
 }
 statements {
@@ -158,7 +162,7 @@ statements {
   name: "INSERT INTO dead_letters()"
   class: "stream_dml"
   result {
-    count: "The number of the events that it put in the DLQ. The events that `ON ROW ERROR SKIP` skipped do not count"
+    changed_count: "The number of the events that it put in the DLQ. The events that `ON ROW ERROR SKIP` skipped do not count"
     rows: "The rows of `RETURNING`, of the events that it put in the DLQ"
   }
 }
@@ -166,7 +170,8 @@ statements {
   name: "REDRIVE FROM dead_letters()"
   class: "stream_dml"
   result {
-    count: "The number of the events that it moved back from the DLQ"
+    matched_count: "The number of the events that it moved back from the DLQ"
+    changed_count: "Equal to `matched_count`"
     rows: "The rows of `RETURNING`"
   }
 }
@@ -174,7 +179,8 @@ statements {
   name: "DELETE FROM dead_letters()"
   class: "stream_dml"
   result {
-    count: "The number of the events that it removed"
+    matched_count: "The number of the events that it removed"
+    changed_count: "Equal to `matched_count`"
     rows: "The rows of `RETURNING`"
   }
 }
@@ -197,7 +203,7 @@ statements {
   name: "TRIGGER SCHEDULE"
   class: "stream_dml"
   result {
-    count: "Always 1: the tick that it added"
+    changed_count: "Always 1: the tick that it added"
     rows: "The rows of `RETURNING`"
   }
 }
@@ -422,7 +428,7 @@ statements {
   name: "DROP OUTBOX"
   class: "control"
   result {
-    count: "The number of the undelivered events of `EMIT ASYNC INTO` that it discarded"
+    control_count: "The number of the undelivered events of `EMIT ASYNC INTO` that it discarded"
   }
 }
 statements {

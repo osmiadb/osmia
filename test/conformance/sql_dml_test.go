@@ -179,8 +179,8 @@ func values(vs ...*osmiav1.Value) *osmiav1.Row { return &osmiav1.Row{Values: vs}
 // number of the rows.
 func checkResult(t *testing.T, what string, r *osmiav1.StepResult, columns []*osmiav1.Column, want []*osmiav1.Row, ordered bool) {
 	t.Helper()
-	if r.GetCount() != uint64(len(want)) {
-		t.Errorf("%s has the count %d, want %d", what, r.GetCount(), len(want))
+	if got := max(r.GetMatchedCount(), r.GetChangedCount()); got != uint64(len(want)) {
+		t.Errorf("%s has counts (matched=%d changed=%d), want %d", what, r.GetMatchedCount(), r.GetChangedCount(), len(want))
 	}
 	checkRowSet(t, what, r.GetRows().GetColumns(), r.GetRows().GetRows(), columns, want, ordered)
 }
@@ -268,9 +268,9 @@ func TestInsertUpdateAndDeleteChangeTheRows(t *testing.T) {
 				sqlStep("DELETE FROM items WHERE name = 'd'"),
 				sqlStep("SELECT * FROM items"),
 			)
-			for i, want := range []uint64{3, 1, 3, 1, 1} {
-				if res[i].GetCount() != want {
-					t.Errorf("the statement %d of the batch has the count %d, want %d", i+1, res[i].GetCount(), want)
+			for i, want := range [][2]uint64{{0, 3}, {0, 1}, {3, 1}, {1, 0}, {1, 1}} {
+				if res[i].GetMatchedCount() != want[0] || res[i].GetChangedCount() != want[1] {
+					t.Errorf("the statement %d of the batch has counts (matched=%d changed=%d), want %v", i+1, res[i].GetMatchedCount(), res[i].GetChangedCount(), want)
 				}
 			}
 			after := []*osmiav1.Row{item(1, "a", ptr(10)), item(2, "b", nil), item(3, "c", ptr(31))}
@@ -282,8 +282,8 @@ func TestInsertUpdateAndDeleteChangeTheRows(t *testing.T) {
 			cl.checkBoth(t, "SELECT * FROM items", nil, itemsColumns, after, false)
 
 			res = cl.batch(t, sqlStep("DELETE FROM items WHERE id = 99"), sqlStep("DELETE FROM items WHERE qty > 20 OR qty = 10"))
-			if res[0].GetCount() != 0 || res[1].GetCount() != 2 {
-				t.Errorf("the counts of the DELETE statements are %d and %d, want 0 and 2", res[0].GetCount(), res[1].GetCount())
+			if res[0].GetMatchedCount() != 0 || res[1].GetMatchedCount() != 2 {
+				t.Errorf("the matched counts of the DELETE statements are %d and %d, want 0 and 2", res[0].GetMatchedCount(), res[1].GetMatchedCount())
 			}
 			left := []*osmiav1.Row{item(2, "b", nil)}
 			cl.checkBoth(t, "SELECT * FROM items", nil, itemsColumns, left, false)
@@ -293,8 +293,8 @@ func TestInsertUpdateAndDeleteChangeTheRows(t *testing.T) {
 				cl.checkBoth(t, "SELECT * FROM items", nil, itemsColumns, left, false)
 			}
 			res = cl.batch(t, sqlStep("DELETE FROM items"))
-			if res[0].GetCount() != 1 {
-				t.Errorf("DELETE of every row has the count %d, want 1", res[0].GetCount())
+			if res[0].GetMatchedCount() != 1 {
+				t.Errorf("DELETE of every row has matched_count %d, want 1", res[0].GetMatchedCount())
 			}
 			cl.checkBoth(t, "SELECT * FROM items", nil, itemsColumns, nil, false)
 		},
@@ -354,7 +354,7 @@ func TestSelectFiltersSortsAndLimitsTheRows(t *testing.T) {
 				cl.checkBoth(t, q.sql, q.params, idColumn, q.want, q.ordered)
 			}
 			r := cl.batch(t, sqlStep("SELECT id FROM items LIMIT 2"))[0]
-			if r.GetCount() != 2 || len(r.GetRows().GetRows()) != 2 {
+			if r.GetMatchedCount() != 2 || len(r.GetRows().GetRows()) != 2 {
 				t.Errorf("SELECT with LIMIT 2 = %v, want two rows", r)
 			}
 			cl.checkBoth(t, "SELECT id, qty + 1 AS next, name = 'a' AS \"isA\", id - 1 FROM items WHERE id <= 2 ORDER BY next DESC", nil,
@@ -528,8 +528,8 @@ func TestUpdateAndDeleteWriteTheRowsOfOrderByAndLimit(t *testing.T) {
 			}
 			reset()
 			r := cl.batch(t, sqlStep("DELETE FROM items WHERE qty = 5 LIMIT 1"))[0]
-			if r.GetCount() != 1 {
-				t.Errorf("DELETE ... LIMIT 1 of two rows has the count %d, want 1", r.GetCount())
+			if r.GetMatchedCount() != 1 {
+				t.Errorf("DELETE ... LIMIT 1 of two rows has matched_count %d, want 1", r.GetMatchedCount())
 			}
 
 			invalidValue := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}

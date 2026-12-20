@@ -42,9 +42,9 @@ type statementClass struct {
 
 // statementDef is one kind of statement.
 type statementDef struct {
-	name, ident string
-	class       *statementClass
-	count, rows string
+	name, ident                                    string
+	class                                          *statementClass
+	matchedCount, changedCount, controlCount, rows string
 }
 
 // readStatements reads and checks the list of the statements in the .txtpb
@@ -90,7 +90,9 @@ func (l *statementList) read(data []byte, md protoreflect.MessageDescriptor) err
 		return err
 	}
 	rf, err := checkFields(sf[2].Message(),
-		fieldSpec{"string count", "count", protoreflect.StringKind, false},
+		fieldSpec{"string matched_count", "matched_count", protoreflect.StringKind, false},
+		fieldSpec{"string changed_count", "changed_count", protoreflect.StringKind, false},
+		fieldSpec{"string control_count", "control_count", protoreflect.StringKind, false},
 		fieldSpec{"string rows", "rows", protoreflect.StringKind, false},
 	)
 	if err != nil {
@@ -182,8 +184,20 @@ func (l *statementList) readStatement(m protoreflect.Message, sf, rf []protorefl
 		return nil, fmt.Errorf("%s has no result; give what it returns, or \"result {}\" when it returns neither a count nor rows", s.name)
 	}
 	r := m.Get(sf[2]).Message()
-	s.count, s.rows = r.Get(rf[0]).String(), r.Get(rf[1]).String()
-	return s, checkTexts(s.name, s.count, s.rows)
+	s.matchedCount = r.Get(rf[0]).String()
+	s.changedCount = r.Get(rf[1]).String()
+	s.controlCount = r.Get(rf[2]).String()
+	s.rows = r.Get(rf[3]).String()
+	if s.controlCount != "" && s.class.name != "control" {
+		return nil, fmt.Errorf("%s has control_count, which only statements of the class control can have", s.name)
+	}
+	sendsStep := slices.ContainsFunc(s.class.rpcs, func(r *enumText) bool {
+		return r.name == "RPC_EXECUTE_TX" || r.name == "RPC_TRANSACTION"
+	})
+	if (s.matchedCount != "" || s.changedCount != "") && !sendsStep {
+		return nil, fmt.Errorf("%s has matched_count or changed_count, which only statements of classes that return StepResult can have", s.name)
+	}
+	return s, checkTexts(s.name, s.matchedCount, s.changedCount, s.controlCount, s.rows)
 }
 
 // statementIdent returns the Go identifier of the statement with the name:
@@ -267,9 +281,17 @@ func (k Kind) String() string { return kindTable[k.i].name }
 // Class returns the class of the kind.
 func (k Kind) Class() Class { return kindTable[k.i].class }
 
-// HasCount reports whether a statement of the kind has a count. A statement
-// with no count returns 0 as its count, and assert refuses it.
-func (k Kind) HasCount() bool { return kindTable[k.i].hasCount }
+// HasMatchedCount reports whether a statement of the kind can have a
+// matched_count in StepResult.
+func (k Kind) HasMatchedCount() bool { return kindTable[k.i].hasMatchedCount }
+
+// HasChangedCount reports whether a statement of the kind can have a
+// changed_count in StepResult.
+func (k Kind) HasChangedCount() bool { return kindTable[k.i].hasChangedCount }
+
+// HasControlCount reports whether a control statement of the kind returns a
+// count in ControlResponse.count.
+func (k Kind) HasControlCount() bool { return kindTable[k.i].hasControlCount }
 
 // Class is a class of statements. It decides which RPCs can send the
 // statements, whether a request with a tenant ID can send them, and whether
@@ -312,9 +334,11 @@ func (c Class) Explain() bool { return classTable[c.i].explain }
 	}
 	p(")\n\n")
 	p(`type kindEntry struct {
-	name     string
-	class    Class
-	hasCount bool
+	name            string
+	class           Class
+	hasMatchedCount bool
+	hasChangedCount bool
+	hasControlCount bool
 }
 
 type classEntry struct {
@@ -326,7 +350,8 @@ type classEntry struct {
 `)
 	p("// kindTable holds the kinds. Its first entry is the zero value of Kind.\nvar kindTable = [...]kindEntry{\n\t{},\n")
 	for _, s := range l.statements {
-		p("\t{name: %s, class: Class{%d}, hasCount: %t},\n", strconv.Quote(s.name), slices.Index(l.classes, s.class)+1, s.count != "")
+		p("\t{name: %s, class: Class{%d}, hasMatchedCount: %t, hasChangedCount: %t, hasControlCount: %t},\n",
+			strconv.Quote(s.name), slices.Index(l.classes, s.class)+1, s.matchedCount != "", s.changedCount != "", s.controlCount != "")
 	}
 	p("}\n\n// classTable holds the classes. Its first entry is the zero value of Class.\nvar classTable = [...]classEntry{\n\t{},\n")
 	for _, c := range l.classes {

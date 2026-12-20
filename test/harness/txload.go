@@ -451,7 +451,7 @@ func (c *serverClient) send(ctx context.Context, req *history.Request) (*history
 			if err := stream.Close(); err != nil {
 				return sendResult{err: err}
 			}
-			sr, err := resultOf(0, cols, rows)
+			sr, err := resultOf(uint64(len(rows)), 0, cols, rows)
 			if err != nil {
 				return sendResult{err: err}
 			}

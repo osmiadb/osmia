@@ -164,11 +164,11 @@ func TestOptionalAssignmentsKeepTheValuesThatTheRequestLeavesOut(t *testing.T) {
 			{upsert, params{"id": int64Value(4), "title": stringValue("D")}, upserted, values(int64Value(4), stringValue("D"), stringValue("done"))},
 		} {
 			step := named(tc.sql, tc.params)
-			step.Assert = countEq(1)
+			step.Assert = matchedEq(1)
 			checkResult(t, tc.sql, cl.batch(t, step)[0], tc.columns, []*osmiav1.Row{tc.want}, true)
 		}
 		missing := named(update, params{"id": int64Value(99)})
-		missing.Assert = countEq(1)
+		missing.Assert = matchedEq(1)
 		wantStepError(t, "UPDATE of no row with every assignment left out and assert", cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{missing}}), connect.CodeFailedPrecondition, "ASSERTION_FAILED", "0")
 
 		// A statement that writes nothing conflicts with no reader; one that
@@ -431,7 +431,7 @@ func TestOptionalTermsOfEmitAndOfAReadOfAStream(t *testing.T) {
 				{map[string]*osmiav1.Value{"status": stringValue("done")}, 2},
 				{map[string]*osmiav1.Value{"status": stringValue("open"), "due": int64Value(7)}, 1},
 			} {
-				if got := cl.batch(t, named(emit, tc.params))[0].GetCount(); got != tc.count {
+				if got := cl.batch(t, named(emit, tc.params))[0].GetChangedCount(); got != tc.count {
 					t.Errorf("%s with %v has the count %d, want %d", emit, tc.params, got, tc.count)
 				}
 			}

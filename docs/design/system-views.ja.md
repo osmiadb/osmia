@@ -272,7 +272,7 @@ KILL WATCH $watch_id;
 * `tag` は、[`tag`](api.ja.md#tag)にある。
 * `reason` は、[エラー](api.ja.md#エラー)にある。
 * `max_time_trace_id` で、ログと突き合わせる（[エラーとログの突き合わせ](errors-and-logs.ja.md#エラーとログの突き合わせ)）。
-* `total_count` が足し合わせる件数と、`row_error_count`（`UINT64`：`StepResult.row_errors` の要素数の合計。`ON ROW ERROR SKIP` を持たない文では常に `0`。実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）が足し合わせるスキップ行数は、[文の結果](sql.ja.md#文の結果)および[行単位エラーの捕捉とスキップ（`ON ROW ERROR SKIP`）](sql.ja.md#行単位エラーの捕捉とスキップon-row-error-skip)にある。
+* `total_matched_count` と `total_changed_count`（`UINT64`）が足し合わせる件数と、`row_error_count`（`UINT64`：`StepResult.row_errors` の要素数の合計。`ON ROW ERROR SKIP` を持たない文では常に `0`。実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）が足し合わせるスキップ行数は、[文の結果](sql.ja.md#文の結果)および[行単位エラーの捕捉とスキップ（`ON ROW ERROR SKIP`）](sql.ja.md#行単位エラーの捕捉とスキップon-row-error-skip)にある。
 * `max_value_bytes`、`max_memory_bytes`、`max_scan_bytes`（ページングの 1 ページの最大走査バイト数）、`max_page_order_key_bytes`（ページングの 1 行の `ORDER BY` キーの最大バイト数）、`max_write_bytes`、`max_read_record_bytes` を比べる上限は、[大きさと時間の上限](limits.ja.md#大きさと時間の上限)にある。
 
 ```sql
@@ -295,8 +295,8 @@ GROUP BY fingerprint, statement, reason;
 
 * 対象は、`Query`、`Watch`（初回評価の SQL 走査）、`ExecuteTx`、`Transaction`（`CommitTx.steps` を含む）、`ExecuteCatalogTx`、および `StartJob` で実行したすべての SQL 文である。すべてのトランザクション操作とジョブ起動が SQL 文に統一されているため、一括追記・イベント発行・未可視予約取り消し・DLQ 直接投入・決着・ジョブ登録も例外なく同じ規則で集計される。`Control`、`ControlJob`、および `Extend`（トランザクション外 RPC）は、ここでは数えない。
 * 一括トランザクションをサーバーが自動でやり直した場合は、やり直した実行も数える（[一括トランザクションのやり直し](transactions.ja.md#一括トランザクションのやり直し)）。競合の多い文が、回数と時間に表れるようにするためである。
-* 実行時間は、サーバーが文の実行を始めてから終えるまでの時間である。コミットの時間は含まない。`Query` では結果を返し終えるまでを含み、`Watch` では初回評価を終えてスナップショットを閉じるまで（`total_count` は `0`）とし、その後の変更待機の時間は含まない。
-* 失敗として数えるのは、文の実行で起きた失敗だけである（[`ON ROW ERROR SKIP`](sql.ja.md#行単位エラーの捕捉とスキップon-row-error-skip) を付けた文が行エラーを `StepResult.row_errors` に捕捉して完了した場合は、`grpc_code = "OK"`・`reason = ""` の成功実行として `execution_count` に 1、`total_count` に `StepResult.count`、`row_error_count` に `len(StepResult.row_errors)` を足す）。コミットのときの失敗（`TX_CONFLICT` など）は、1 つの文に結び付かないので数えない。
+* 実行時間は、サーバーが文の実行を始めてから終えるまでの時間である。コミットの時間は含まない。`Query` では結果を返し終えるまでを含み、`Watch` では初回評価を終えてスナップショットを閉じるまで（`total_matched_count` と `total_changed_count` はともに `0`）とし、その後の変更待機の時間は含まない。
+* 失敗として数えるのは、文の実行で起きた失敗だけである（[`ON ROW ERROR SKIP`](sql.ja.md#行単位エラーの捕捉とスキップon-row-error-skip) を付けた文が行エラーを `StepResult.row_errors` に捕捉して完了した場合は、`grpc_code = "OK"`・`reason = ""` の成功実行として `execution_count` に 1、`total_matched_count` に `StepResult.matched_count`、`total_changed_count` に `StepResult.changed_count`、`row_error_count` に `len(StepResult.row_errors)` を足す）。コミットのときの失敗（`TX_CONFLICT` など）は、1 つの文に結び付かないので数えない。
 * `grpc_code` と `reason` の値は、[`osmia_rpc_requests_total`](operations.ja.md#監視指標) のラベルと同じ意味である。
 
 ### 文の形

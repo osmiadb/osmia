@@ -11,7 +11,10 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
 func int64Value(i int64) *osmiav1.Value {
@@ -310,6 +313,38 @@ func TestRowErrorsRefuseTextThatIsNotUTF8(t *testing.T) {
 		var b strings.Builder
 		if err := writeRowErrors(&b, formatJSON, []*osmiav1.RowError{re}); err == nil {
 			t.Errorf("the RowError %q was written as %q", re, b.String())
+		}
+	}
+}
+
+func TestStepCountsOmitsAbsentAxisAndHandlesMissingKind(t *testing.T) {
+	p, err := syntax.Parse("INSERT INTO t (id) VALUES (1)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		format       string
+		wantInsert   string
+		wantNoKindOK string
+	}{
+		{formatJSON, "{\"matched_count\":0,\"changed_count\":2}\n", "{}\n"},
+		{formatTable, "changed 2\n", "OK\n"},
+	} {
+		var out, errOut strings.Builder
+		s := &session{opts: remoteOptions{format: tc.format}, out: newResultWriter(tc.format, &out), errOut: &errOut}
+		if _, err := s.writeStep(p.Statement, &osmiav1.StepResult{MatchedCount: 99, ChangedCount: 2}, true); err != nil {
+			t.Fatalf("writeStep(%s): %v", tc.format, err)
+		}
+		if got := out.String(); got != tc.wantInsert {
+			t.Errorf("writeStep(%s) for plain INSERT = %q, want %q", tc.format, got, tc.wantInsert)
+		}
+
+		out.Reset()
+		if err := s.out.stepCounts(opt.None[statements.Kind](), opt.None[uint64](), opt.None[uint64]()); err != nil {
+			t.Fatalf("stepCounts(%s): %v", tc.format, err)
+		}
+		if got := out.String(); got != tc.wantNoKindOK {
+			t.Errorf("stepCounts(%s) with no kind or counts = %q, want %q", tc.format, got, tc.wantNoKindOK)
 		}
 	}
 }

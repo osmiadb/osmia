@@ -742,7 +742,7 @@ func execute(tx *txn.Tx, plans *planCache, i int, parsed *syntax.Parsed, s Step,
 		err = tx.CheckLive()
 	}
 	if err == nil {
-		err = s.Assert.check(parsed.Statement.Kind(), res)
+		err = s.Assert.check(parsed.Statement, res)
 	}
 	if err != nil {
 		return exec.Result{}, err

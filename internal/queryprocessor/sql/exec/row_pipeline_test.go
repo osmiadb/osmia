@@ -132,8 +132,8 @@ func TestInsertAndEmitOnRowErrorSkipParity(t *testing.T) {
 
 	assertRowErrsMatch := func(t *testing.T, label string, ins, em, dlq Result) {
 		t.Helper()
-		if ins.Count != em.Count || ins.Count != dlq.Count {
-			t.Fatalf("%s: counts insert=%d emit=%d dlq=%d", label, ins.Count, em.Count, dlq.Count)
+		if ins.ChangedCount != em.ChangedCount || ins.ChangedCount != dlq.ChangedCount {
+			t.Fatalf("%s: changed counts insert=%v emit=%v dlq=%v", label, ins.ChangedCount, em.ChangedCount, dlq.ChangedCount)
 		}
 		if !slices.Equal(ins.ReturnedRowIndices, em.ReturnedRowIndices) || !slices.Equal(ins.ReturnedRowIndices, dlq.ReturnedRowIndices) {
 			t.Fatalf("%s: returned indices insert=%v emit=%v dlq=%v", label, ins.ReturnedRowIndices, em.ReturnedRowIndices, dlq.ReturnedRowIndices)

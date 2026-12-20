@@ -265,7 +265,7 @@ func TestEventJSONRoundTripAllVariants(t *testing.T) {
 			Kind: history.EndRequestEvent{
 				Outcome: history.OK,
 				Response: opt.Some(history.Response{
-					Results:        []history.StepResult{{Count: 1, Rows: [][]history.Value{{history.Int64Value(1)}}}},
+					Results:        []history.StepResult{{MatchedCount: 1, ChangedCount: 1, Rows: [][]history.Value{{history.Int64Value(1)}}}},
 					Replayed:       true,
 					CatalogVersion: "5",
 					Emits:          []history.EmitResult{{EventID: "id-1", Seq: 2, Receipt: "rcpt"}},
@@ -365,7 +365,7 @@ func TestHistoryKeepsEveryEventInItsFile(t *testing.T) {
 	h := []history.Event{
 		{Index: 0, Kind: history.InvokeRequestEvent{Request: history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "INSERT", Params: []history.Value{history.Int64Value(1), history.OmittedValue()}}}}}}},
 		{Index: 1, Kind: history.EndRequestEvent{Outcome: history.OK, Response: opt.Some(history.Response{Results: []history.StepResult{{
-			Count:              1,
+			ChangedCount:       1,
 			Rows:               [][]history.Value{{history.StructValue(history.StringValue("x"), history.NullValue())}},
 			RowErrors:          []history.RowError{{RowIndex: 1, Reason: "UNIQUE_VIOLATION"}},
 			ReturnedRowIndices: []uint32{0},

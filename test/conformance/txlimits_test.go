@@ -166,7 +166,7 @@ func TestTheWritesOfATransactionHaveALimit(t *testing.T) {
 					insertWide(ids),
 				))
 				if over == 0 {
-					if got.code != 0 || res.GetResults()[0].GetCount() != deletes || res.GetResults()[1].GetCount() != uint64(len(ids)) {
+					if got.code != 0 || res.GetResults()[0].GetMatchedCount() != deletes || res.GetResults()[1].GetChangedCount() != uint64(len(ids)) {
 						t.Fatalf("a batch whose writes have %d bytes = %v, want the counts %d and %d", maxTxWriteBytes, got, deletes, len(ids))
 					}
 					continue
@@ -186,7 +186,7 @@ func TestTheWritesOfATransactionHaveALimit(t *testing.T) {
 				return all
 			})
 			got, res := cl.executeTxResponse(t, sqlBatch("TRUNCATE TABLE wide", insertWide(ids)))
-			if got.code != 0 || res.GetResults()[1].GetCount() != uint64(len(ids)) {
+			if got.code != 0 || res.GetResults()[1].GetChangedCount() != uint64(len(ids)) {
 				t.Fatalf("a batch that truncates the table, and writes %d bytes, = %v, want the count %d", maxTxWriteBytes, got, len(ids))
 			}
 		},

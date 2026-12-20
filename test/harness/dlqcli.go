@@ -183,7 +183,7 @@ func (f *dlqFront) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest) (
 		return nil, connect.NewError(connect.CodeUnavailable, fmt.Sprintf("the chunk ended with the outcome %s", o))
 	}
 	if f.chunks == 1 {
-		f.first = res.Results[0].Count
+		f.first = res.Results[0].ChangedCount
 		if f.interrupt != nil && len(f.tenants) > 1 {
 			f.interrupt()
 			f.interrupted = true
@@ -191,7 +191,7 @@ func (f *dlqFront) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest) (
 	}
 	out := &osmiav1.ExecuteTxResponse{}
 	for _, r := range res.Results[:len(steps)] {
-		out.Results = append(out.Results, &osmiav1.StepResult{Count: r.Count})
+		out.Results = append(out.Results, &osmiav1.StepResult{MatchedCount: r.MatchedCount, ChangedCount: r.ChangedCount})
 	}
 	return out, nil
 }

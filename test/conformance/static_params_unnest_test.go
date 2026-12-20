@@ -293,12 +293,12 @@ func TestStandaloneFromUnnest(t *testing.T) {
 			cl.checkBoth(t, "SELECT u FROM unnest(COALESCE((SELECT tags FROM unnest_tags WHERE id = 0), ARRAY[])) AS u", nil,
 				cols("u", "STRING"), nil, false)
 			res := cl.batch(t, sqlStep(insertBatch, arrayValue()))
-			if res[0].GetCount() != 0 {
-				t.Fatalf("empty unnest INSERT count = %d, want 0", res[0].GetCount())
+			if res[0].GetChangedCount() != 0 {
+				t.Fatalf("empty unnest INSERT changed_count = %d, want 0", res[0].GetChangedCount())
 			}
 			res = cl.batch(t, sqlStep(insertBatch+" RETURNING id, code", rowsParam))
-			if res[0].GetCount() != 3 || len(res[0].GetRows().GetRows()) != 3 {
-				t.Fatalf("non-empty unnest INSERT count = %d, rows = %d, want 3", res[0].GetCount(), len(res[0].GetRows().GetRows()))
+			if res[0].GetChangedCount() != 3 || len(res[0].GetRows().GetRows()) != 3 {
+				t.Fatalf("non-empty unnest INSERT changed_count = %d, rows = %d, want 3", res[0].GetChangedCount(), len(res[0].GetRows().GetRows()))
 			}
 			cl.checkBoth(t, "SELECT id, code, note FROM unnest_rows ORDER BY id", nil,
 				cols("id", "INT64", "code", "STRING", "note", "Nullable(STRING)"),

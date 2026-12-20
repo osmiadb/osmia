@@ -163,22 +163,22 @@ func TestATransactionWithATenantIDReadsAndWritesTheRowsOfItsTenant(t *testing.T)
 			cl.checkQueryIn(t, "", "CROSS TENANT SELECT * FROM invoices WHERE id = 3", invoicesColumns, []*osmiav1.Row{invoice("a", 3, 30), invoice("b", 3, 300)}, false)
 
 			res := cl.batchIn(t, "a", sqlStep("UPDATE invoices SET amount = amount + 1"), sqlStep("UPDATE invoices SET amount = amount + 1 WHERE id = 1"))
-			if res[0].GetCount() != 2 || res[1].GetCount() != 0 {
-				t.Errorf("the UPDATE statements of the tenant a have the counts %d and %d, want 2 and 0", res[0].GetCount(), res[1].GetCount())
+			if res[0].GetMatchedCount() != 2 || res[1].GetMatchedCount() != 0 {
+				t.Errorf("the UPDATE statements of the tenant a have matched_counts %d and %d, want 2 and 0", res[0].GetMatchedCount(), res[1].GetMatchedCount())
 			}
-			if res := cl.batchIn(t, "b", sqlStep("DELETE FROM invoices WHERE id = 3")); res[0].GetCount() != 1 {
-				t.Errorf("the DELETE of the tenant b has the count %d, want 1", res[0].GetCount())
+			if res := cl.batchIn(t, "b", sqlStep("DELETE FROM invoices WHERE id = 3")); res[0].GetMatchedCount() != 1 {
+				t.Errorf("the DELETE of the tenant b has matched_count %d, want 1", res[0].GetMatchedCount())
 			}
-			if res := cl.batchIn(t, "a", sqlStep("UPDATE invoices SET amount = 0 WHERE id <= 2")); res[0].GetCount() != 1 {
-				t.Errorf("the UPDATE of tenant a has the count %d, want 1", res[0].GetCount())
+			if res := cl.batchIn(t, "a", sqlStep("UPDATE invoices SET amount = 0 WHERE id <= 2")); res[0].GetMatchedCount() != 1 {
+				t.Errorf("the UPDATE of tenant a has matched_count %d, want 1", res[0].GetMatchedCount())
 			}
 			cl.checkQueryIn(t, "", "CROSS TENANT SELECT * FROM invoices", invoicesColumns, []*osmiav1.Row{invoice("a", 2, 0), invoice("a", 3, 31), invoice("b", 1, 10), invoice("b", 4, 40)}, false)
 
 			// A transaction without a tenant ID reads and writes a table
 			// without TENANT KEY.
 			cl.batch(t, sqlStep("INSERT INTO plans (id, name) VALUES (1, 'basic')"))
-			if res := cl.batch(t, sqlStep("UPDATE plans SET name = 'pro'")); res[0].GetCount() != 1 {
-				t.Errorf("the UPDATE of the shared table has the count %d, want 1", res[0].GetCount())
+			if res := cl.batch(t, sqlStep("UPDATE plans SET name = 'pro'")); res[0].GetMatchedCount() != 1 {
+				t.Errorf("the UPDATE of the shared table has matched_count %d, want 1", res[0].GetMatchedCount())
 			}
 			plans := []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "name", Type: "STRING"}}
 			cl.checkIn(t, "", "SELECT * FROM plans", plans, []*osmiav1.Row{values(int64Value(1), stringValue("pro"))}, false)
@@ -534,8 +534,8 @@ func TestAUUIDTenantColumnHasTheTenantIDOfItsLowercaseStandardForm(t *testing.T)
 			cl.queryFailsIn(t, noHyphens, "SELECT * FROM accounts", nonCanonical)
 			cl.batchFailsIn(t, noHyphens, nonCanonical, sqlStep("INSERT INTO accounts (id) VALUES (5)"))
 			cl.failsIn(t, ta, failure{code: connect.CodeInvalidArgument, reason: "TENANT_MISMATCH"}, sqlStep("INSERT INTO accounts (org, id) VALUES ($p1, 5)", uuidValue(b)))
-			if res := cl.batchIn(t, ta, sqlStep("DELETE FROM accounts"), sqlStep("INSERT INTO accounts (id) VALUES (11), (12)")); res[0].GetCount() != 4 {
-				t.Errorf("the DELETE of the tenant %s has the count %d, want 4", a, res[0].GetCount())
+			if res := cl.batchIn(t, ta, sqlStep("DELETE FROM accounts"), sqlStep("INSERT INTO accounts (id) VALUES (11), (12)")); res[0].GetMatchedCount() != 4 {
+				t.Errorf("the DELETE of the tenant %s has matched_count %d, want 4", a, res[0].GetMatchedCount())
 			}
 
 			cl.batchIn(t, tb, sqlStep("PURGE TENANT"))
@@ -803,7 +803,7 @@ func TestTwoTenantTypesWithOneTenantIDAreTwoTenants(t *testing.T) {
 			wsKeyed, cuKeyed := keyed(ws, "INSERT INTO docs (tag) VALUES ('k')"), keyed(cu, "INSERT INTO orders (tag) VALUES ('k')")
 			for i, req := range []*osmiav1.ExecuteTxRequest{wsKeyed, cuKeyed, wsKeyed, cuKeyed} {
 				res, err := cl.rawTx(t.Context(), req)
-				if err != nil || res.GetResults()[0].GetCount() != 1 || res.GetReplayed() != (i >= 2) {
+				if err != nil || res.GetResults()[0].GetChangedCount() != 1 || res.GetReplayed() != (i >= 2) {
 					t.Fatalf("ExecuteTx %d of %v = %v, %v, want one row with replayed %v", i, req, res, err, i >= 2)
 				}
 			}

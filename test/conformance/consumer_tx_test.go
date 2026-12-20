@@ -212,7 +212,7 @@ func TestATransactionThatFailsSettlesNothing(t *testing.T) {
 			steps  []*osmiav1.SqlStep
 			want   failure
 		}{
-			{"a statement whose assert fails after an ACK", "", []*osmiav1.SqlStep{sqlStep("ACK ON w $p1", a), {Sql: "SELECT * FROM jobs", Assert: countEq(0)}}, invalid("ASSERTION_FAILED", 1)},
+			{"a statement whose assert fails after an ACK", "", []*osmiav1.SqlStep{sqlStep("ACK ON w $p1", a), {Sql: "SELECT * FROM jobs", Assert: matchedEq(0)}}, invalid("ASSERTION_FAILED", 1, "matchedCount", "3")},
 			{"an ACK of NULL after an ACK", "", []*osmiav1.SqlStep{sqlStep("ACK ON w $p1", a), sqlStep("ACK ON w NULL")}, invalid("INVALID_VALUE", 1)},
 			{"a NAK of a NULL parameter", "", []*osmiav1.SqlStep{sqlStep("NAK ON w $p1", nullValue())}, invalid("INVALID_VALUE", 0)},
 			{"an ACK of an INT64", "", []*osmiav1.SqlStep{sqlStep("ACK ON w 1")}, invalid("TYPE_MISMATCH", 0, "sqlOffset", "9")},

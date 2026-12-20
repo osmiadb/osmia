@@ -761,7 +761,7 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 					}
 					for _, ch := range checks {
 						ri, rp := results[ch.iPos], results[ch.pPos]
-						if ri.Count != rp.Count || !rowsEqual(ri.Rows, rp.Rows) {
+						if !sameOverlayCounts(ri, rp) || !rowsEqual(ri.Rows, rp.Rows) {
 							return Rollback, fmt.Errorf("overlay %s step mismatch: %s (%v) vs %s (%v)", sc.Name, ch.iSQL, ri.Rows, ch.pSQL, rp.Rows)
 						}
 					}
@@ -821,8 +821,8 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 			}
 			for _, ch := range checks {
 				ri, rp := results[ch.iPos], results[ch.pPos]
-				if ri.Count != rp.Count {
-					t.Fatalf("overlay %s (tenant=%q): counts %d != %d for %s vs %s", sc.Name, sc.Tenant, ri.Count, rp.Count, ch.iSQL, ch.pSQL)
+				if !sameOverlayCounts(ri, rp) {
+					t.Fatalf("overlay %s (tenant=%q): counts (matched=%v changed=%v) != (matched=%v changed=%v) for %s vs %s", sc.Name, sc.Tenant, ri.MatchedCount, ri.ChangedCount, rp.MatchedCount, rp.ChangedCount, ch.iSQL, ch.pSQL)
 				}
 				if ch.ordered {
 					if !rowsEqual(ri.Rows, rp.Rows) {
@@ -929,4 +929,24 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 			t.Fatalf("tx.Recount() after BuildAgain: %v", err)
 		}
 	})
+}
+
+func sameOverlayCounts(a, b exec.Result) bool {
+	if a.MatchedCount.IsSome() && b.MatchedCount.IsSome() && a.MatchedCount != b.MatchedCount {
+		return false
+	}
+	if a.ChangedCount.IsSome() && b.ChangedCount.IsSome() && a.ChangedCount != b.ChangedCount {
+		return false
+	}
+	if am, ok := a.MatchedCount.Get(); ok && !b.MatchedCount.IsSome() {
+		if bc, ok := b.ChangedCount.Get(); !ok || am != bc {
+			return false
+		}
+	}
+	if bm, ok := b.MatchedCount.Get(); ok && !a.MatchedCount.IsSome() {
+		if ac, ok := a.ChangedCount.Get(); !ok || bm != ac {
+			return false
+		}
+	}
+	return true
 }

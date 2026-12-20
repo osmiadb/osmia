@@ -276,8 +276,8 @@ func TestUnionJoinsTheRowsOfItsSelects(t *testing.T) {
 			cl.checkBoth(t, "SELECT id, d, n FROM vals WHERE id >= 10", nil, cols("id", "INT64", "d", "DECIMAL(10, 2)", "n", "Nullable(INT64)"),
 				[]*osmiav1.Row{values(i(11), dec("1.50"), null), values(i(20), dec("3.00"), i(4))}, false)
 			// LIMIT without ORDER BY stops the UNION after its rows.
-			if r := cl.batch(t, sqlStep("SELECT id FROM orders UNION SELECT order_id FROM lines LIMIT 2"))[0]; r.GetCount() != 2 {
-				t.Errorf("the UNION with LIMIT 2 has the count %d, want 2", r.GetCount())
+			if r := cl.batch(t, sqlStep("SELECT id FROM orders UNION SELECT order_id FROM lines LIMIT 2"))[0]; r.GetMatchedCount() != 2 {
+				t.Errorf("the UNION with LIMIT 2 has matched_count %d, want 2", r.GetMatchedCount())
 			}
 		},
 	})

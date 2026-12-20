@@ -960,7 +960,7 @@ func dlqOp(id int, tn, sql string, count uint64) history.Op {
 	}
 	return history.Op{
 		ID: id, Request: &history.Request{Tenant: tnOpt, Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: sql}}}}, Outcome: history.OK,
-		Response: &history.Response{Results: []history.StepResult{{Count: count}}},
+		Response: &history.Response{Results: []history.StepResult{{MatchedCount: count, ChangedCount: count}}},
 	}
 }
 
@@ -1070,7 +1070,7 @@ func TestTheChecksOfTheConsumersReportARedriveWithAnotherCount(t *testing.T) {
 	h := redriveRules(t, dlqOp(0, "a", "REDRIVE FROM dead_letters(c_test)", 2))
 	dead := h.now
 	h.entry(0, h.delDLQ("a", 2, dead), h.redriven("a", 2, h.now, 1, 1))
-	expectOnly(t, h.violations(), "TX-3", "takes 1 events from the DLQ, and the statement returned the count 2")
+	expectOnly(t, h.violations(), "TX-3", "takes 1 events from the DLQ, and the statement returned changed_count 2")
 }
 
 // keyRedriveRules is a history in which the REDRIVE of the idempotency key
@@ -1086,12 +1086,12 @@ func keyRedriveRules(t *testing.T, count uint64) *consumerHistory {
 	redrive := func(id int, count uint64) history.Op {
 		return history.Op{
 			ID: id, Request: &history.Request{Tenant: opt.Some("a"), Body: history.ExecuteTxRequest{Key: opt.Some("k"), Steps: []history.Step{{SQL: "REDRIVE FROM dead_letters(c_test)"}, workload.MarkerStepIn("a", 1)}}},
-			Outcome: history.OK, Invoked: 2 * id, Ended: 2*id + 1, Response: &history.Response{Results: []history.StepResult{{Count: count}, {Count: 1}}},
+			Outcome: history.OK, Invoked: 2 * id, Ended: 2*id + 1, Response: &history.Response{Results: []history.StepResult{{MatchedCount: count, ChangedCount: count}, {ChangedCount: 1}}},
 		}
 	}
 	purge := history.Op{
 		ID: 1, Request: &history.Request{Tenant: opt.Some("a"), Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "PURGE TENANT"}, workload.MarkerStepIn("a", 2)}}},
-		Outcome: history.OK, Invoked: 2, Ended: 3, Response: &history.Response{Results: []history.StepResult{{Count: 0}, {Count: 1}}},
+		Outcome: history.OK, Invoked: 2, Ended: 3, Response: &history.Response{Results: []history.StepResult{{}, {ChangedCount: 1}}},
 	}
 	h := newConsumerHistory(t, redrive(0, 0), purge, redrive(2, count))
 	h.settleKeepRules()
@@ -1120,7 +1120,7 @@ func TestTheChecksOfTheConsumersTakeTheCountOfTheSendThatMadeTheCommit(t *testin
 // twin that got another count breaks TX-3.
 func TestTheChecksOfTheConsumersReportACountOfTheSendThatMadeTheCommit(t *testing.T) {
 	h := keyRedriveRules(t, 2)
-	expectOnly(t, h.violations(), "TX-3", "the REDRIVE of the Consumer c_test of operation 2 of the tenant a takes 1 events from the DLQ, and the statement returned the count 2")
+	expectOnly(t, h.violations(), "TX-3", "the REDRIVE of the Consumer c_test of operation 2 of the tenant a takes 1 events from the DLQ, and the statement returned changed_count 2")
 }
 
 // A REDRIVE with LIMIT 1 moves the oldest event of the DLQ that it selects.
@@ -2403,7 +2403,7 @@ func TestTheScenesOfTheConsumersCountTheRequestsOfAPausedTarget(t *testing.T) {
 	h.record(history.ConsumeRecord{Kind: history.ConsumeSettle, Consumer: "c_test", Settle: &history.SettleRecord{
 		Invoked: h.events + 1, Actions: []history.Settlement{{Receipt: h.receiptOf("a", 1, 11), Action: history.SettleExtend}}, Outcome: history.OK, Reasons: []string{""},
 	}})
-	h.op(0, []history.Step{{SQL: "REDRIVE FROM dead_letters(c_test) WHERE type = 'cw.job'"}}, history.StepResult{Count: 1})
+	h.op(0, []history.Step{{SQL: "REDRIVE FROM dead_letters(c_test) WHERE type = 'cw.job'"}}, history.StepResult{MatchedCount: 1, ChangedCount: 1})
 	h.read(1, checkcore.StatePaused, history.TimestampValue(1, 0))
 	if vs := h.pauseViolations(); len(vs) > 0 {
 		t.Fatalf("the checks of the pauses found %v", vs)

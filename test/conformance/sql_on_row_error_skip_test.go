@@ -30,8 +30,8 @@ func rowErrorsIn(r *osmiav1.StepResult) []string {
 // rowErrorsIn gives them.
 func wantSkipped(t *testing.T, what string, r *osmiav1.StepResult, count uint64, returned []uint32, errs []string) {
 	t.Helper()
-	if r.GetCount() != count || !slices.Equal(r.GetReturnedRowIndices(), returned) || !slices.Equal(rowErrorsIn(r), errs) {
-		t.Errorf("%s: count %d, returned_row_indices %v, row_errors %v, want %d, %v, %v", what, r.GetCount(), r.GetReturnedRowIndices(), rowErrorsIn(r), count, returned, errs)
+	if r.GetChangedCount() != count || !slices.Equal(r.GetReturnedRowIndices(), returned) || !slices.Equal(rowErrorsIn(r), errs) {
+		t.Errorf("%s: changed_count %d, returned_row_indices %v, row_errors %v, want %d, %v, %v", what, r.GetChangedCount(), r.GetReturnedRowIndices(), rowErrorsIn(r), count, returned, errs)
 	}
 }
 
@@ -164,10 +164,10 @@ func TestOnRowErrorSkipFailsOnAnErrorOfTheStatement(t *testing.T) {
 				t.Errorf("an element NULL of the array of unnest = %v, want INVALID_VALUE", got)
 			}
 			got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{
-				{Sql: "INSERT INTO t (id, v) VALUES (4, 0), (5, -1) ON ROW ERROR SKIP", Assert: countEq(2)},
+				{Sql: "INSERT INTO t (id, v) VALUES (4, 0), (5, -1) ON ROW ERROR SKIP", Assert: changedEq(2)},
 			}})
-			wantError(t, "assert on the rows that the statement wrote", got, connect.CodeFailedPrecondition, "ASSERTION_FAILED", map[string]string{"stepIndex": "0"})
-			cl.batch(t, &osmiav1.SqlStep{Sql: "INSERT INTO t (id, v) VALUES (6, 0), (7, -1) ON ROW ERROR SKIP", Assert: countEq(1)})
+			wantError(t, "assert on the rows that the statement wrote", got, connect.CodeFailedPrecondition, "ASSERTION_FAILED", map[string]string{"stepIndex": "0", "changedCount": "1"})
+			cl.batch(t, &osmiav1.SqlStep{Sql: "INSERT INTO t (id, v) VALUES (6, 0), (7, -1) ON ROW ERROR SKIP", Assert: changedEq(1)})
 			cl.checkBoth(t, "SELECT id FROM t", nil, cols("id", "INT64"), []*osmiav1.Row{values(int64Value(6))}, false)
 		},
 	})

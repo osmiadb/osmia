@@ -204,21 +204,47 @@ message ExecuteTxRequest {
 
 message SqlStep {
   string sql = 1;
-  map<string, Value> params = 6;
-  // If the count of the statement does not meet the condition, the whole transaction aborts.
-  Assertion assert = 3;
-  uint32 page_size = 4;       // Optional. The maximum number of rows in one page. 0 disables pagination.
-  string page_token = 5;      // Optional. An opaque token from a previous page response.
-
-  reserved 2;
+  map<string, Value> params = 2;
+  // Parameters bound from an earlier step in the same steps list (step < current index).
+  map<string, StepRef> step_params = 3;
+  // If the counts of the statement do not meet the condition, the whole transaction aborts.
+  Assertion assert = 4;
+  uint32 page_size = 5;       // Optional. The maximum number of rows in one page. 0 disables pagination.
+  string page_token = 6;      // Optional. An opaque token from a previous page response.
 }
 
-// A condition on the count of a statement.
+message StepRef {
+  uint32 step = 1;           // 0-based index of an earlier step in the same steps list (step < current).
+  oneof projection {
+    string column = 2;       // Single-row value: requires len(rows) == 1 and binds that column's value.
+    StepColumns columns = 3; // Row-set array (0..N rows): projects 1 or more columns across all returned rows.
+  }
+}
+
+message StepColumns {
+  repeated string names = 1; // At least 1 column name; no duplicate names.
+}
+
+// A condition on the counts of a statement. At least one of matched or
+// changed must be set.
 message Assertion {
-  oneof condition {
-    uint64 count_eq = 1;         // Exactly n.
-    uint64 count_min = 2;        // n or more.
-    uint64 count_max = 3;        // n or less.
+  CountBound matched = 1; // Optional condition on matched_count.
+  CountBound changed = 2; // Optional condition on changed_count.
+}
+
+enum BoundOp {
+  BOUND_OP_UNSPECIFIED = 0;
+  BOUND_OP_EQ = 1;  // actual == target.
+  BOUND_OP_MIN = 2; // actual >= target.
+  BOUND_OP_MAX = 3; // actual <= target.
+}
+
+message CountBound {
+  BoundOp op = 1;
+  oneof target {
+    uint64 count = 2;      // Fixed non-negative count.
+    string param = 3;      // Non-negative INT64 or UINT64 value of $<param> on this step.
+    string param_len = 4;  // Element or entry count of Array or Map $<param> on this step.
   }
 }
 
@@ -230,12 +256,13 @@ message ExecuteTxResponse {
 }
 
 message StepResult {
-  uint64 count = 1;              // The count of the statement.
-  ResultSet rows = 2;            // The rows that the statement returned. Empty if there are none.
-  string next_page_token = 3;    // Set when more rows may follow.
-  string prev_page_token = 4;    // Set when a previous page can be requested.
-  repeated RowError row_errors = 5;            // The input rows that ON ROW ERROR SKIP skipped, in the order of row_index.
-  repeated uint32 returned_row_indices = 6;    // The position of the input row of each row of rows, counted from 0.
+  uint64 matched_count = 1;                    // Existing rows or events matched by the statement.
+  uint64 changed_count = 2;                    // Rows or events whose persistent state actually changed.
+  ResultSet rows = 3;                          // The rows that the statement returned. Empty if there are none.
+  string next_page_token = 4;                  // Set when more rows may follow.
+  string prev_page_token = 5;                  // Set when a previous page can be requested.
+  repeated RowError row_errors = 6;            // The input rows that ON ROW ERROR SKIP skipped, in the order of row_index.
+  repeated uint32 returned_row_indices = 7;    // The position of the input row of each row of rows, counted from 0.
 }
 
 // RowError is the failure of one input row that ON ROW ERROR SKIP skipped.
@@ -341,7 +368,15 @@ message PullCredit {
 }
 
 message ConsumeResponse {
-  DeliveredMessage message = 1;
+  oneof result {
+    SubscribeResult subscribed = 1;  // Sent once, in answer to SubscribeInit.
+    DeliveredMessage message = 2;    // Sent for each credit: one event or Schedule tick.
+  }
+}
+
+message SubscribeResult {
+  string target = 1;             // The canonical qualified name "<namespace>.<name>" of the target.
+  uint64 max_deliver = 2;        // The max_deliver of the target at subscription time (1..1000).
 }
 
 message DeliveredMessage {
@@ -349,19 +384,17 @@ message DeliveredMessage {
   string event_id = 2;
   uint64 seq = 3;
   google.protobuf.Timestamp emitted_at = 4;
-  TenantKey tenant = 6;          // The tenant of the event. Omitted for an event with no tenant.
+  TenantKey tenant = 5;          // The tenant of the event. Omitted for an event with no tenant.
+  string ordering_key = 6;       // The ordering key. Empty if the event has none.
   uint64 deliver_count = 7;      // The number of deliveries of the event, without the deliveries after a DEFER.
-  map<string, string> headers = 8;
-  string ordering_key = 10;      // The ordering key. Empty if the event has none.
-  uint64 redrive_count = 11;     // The number of times the event was redriven. A SEEK that makes the event wait again resets it to 0.
-  google.protobuf.Duration ack_wait = 12;  // The time until the processing deadline of this delivery.
-  uint64 defer_count = 13;       // The number of times the event was deferred.
-  repeated Column columns = 14;  // The names and types of the columns of the event, in the order of their definition.
-  repeated Value values = 15;    // The values of the columns, in the order of columns.
-  repeated string caused_by = 16;  // The event IDs of the deliveries that the transaction of the event settled, in the order of their settlements.
-  optional google.protobuf.Timestamp scheduled_at = 17;  // Set only for a tick of a Schedule.
-  optional string trigger = 18;  // Set only for a tick of a Schedule.
-
-  reserved 5, 9;
-  reserved "type", "payload";
+  uint64 max_deliver = 8;        // The max_deliver of the target at the catalog version of this delivery.
+  uint64 defer_count = 9;        // The number of times the event was deferred.
+  uint64 redrive_count = 10;     // The number of times the event was redriven. A SEEK that makes the event wait again resets it to 0.
+  google.protobuf.Duration ack_wait = 11;  // The time until the processing deadline of this delivery.
+  map<string, string> headers = 12;
+  repeated Column columns = 13;  // The names and types of the columns of the event, in the order of their definition.
+  repeated Value values = 14;    // The values of the columns, in the order of columns.
+  repeated string caused_by = 15;  // The event IDs of the deliveries that the transaction of the event settled, in the order of their settlements.
+  optional google.protobuf.Timestamp scheduled_at = 16;  // Set only for a tick of a Schedule.
+  optional string trigger = 17;  // Set only for a tick of a Schedule.
 }

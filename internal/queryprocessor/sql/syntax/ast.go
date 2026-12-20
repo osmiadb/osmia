@@ -1045,6 +1045,21 @@ func (n *StartJob) Pos() int { return n.At }
 // Pos returns the offset of the first keyword.
 func (n *Unparsed) Pos() int { return n.At }
 
+// CountAxes reports whether stmt produces matched_count and changed_count in
+// its StepResult. A table INSERT produces matched_count only with ON CONFLICT
+// ... DO UPDATE; INSERT INTO dead_letters() never produces matched_count.
+func CountAxes(stmt Statement) (matched, changed bool) {
+	if stmt == nil {
+		return false, false
+	}
+	k := stmt.Kind()
+	matched, changed = k.HasMatchedCount(), k.HasChangedCount()
+	if ins, ok := stmt.(*Insert); ok && ins.Table != nil {
+		matched = ins.OnConflict != nil && !ins.OnConflict.DoNothing
+	}
+	return matched, changed
+}
+
 // Kind returns statements.Select.
 func (*Query) Kind() statements.Kind { return statements.Select }
 

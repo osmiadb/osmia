@@ -115,7 +115,7 @@ func isSafeCall(fn *types.Func) bool {
 				k.name == "StreamEvent" && fn.Name() == "Size" ||
 				k.name == "Ticket" && fn.Name() == "LSN"
 		case apiV1Pkg:
-			return k.name == "StepResult" && fn.Name() == "GetCount"
+			return k.name == "StepResult" && (fn.Name() == "GetMatchedCount" || fn.Name() == "GetChangedCount")
 		}
 		return false
 	}

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -41,8 +42,8 @@ func TestARunAloneDecidesTheNamesOnItsSnapshot(t *testing.T) {
 		step("EMIT INTO s (type, payload) VALUES ('other', X'')"),
 	}
 	res, err := l.runAlone(t.Context(), batchRun{plans: &planCache{}, req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, steps), steps: steps})
-	if err != nil || res[0].Count != 0 || res[1].Count != 1 {
-		t.Fatalf("the batch that ran alone = %v, %v, want the counts 0 and 1", res, err)
+	if err != nil || res[0].ChangedCount != opt.Some[uint64](0) || res[1].ChangedCount != opt.Some[uint64](1) {
+		t.Fatalf("the batch that ran alone = %v, %v, want changed_count 0 and 1", res, err)
 	}
 	if n := eventCount(t, l, tenant.Key{}, "SELECT * FROM s WHERE type = 'first'"); n != 1 {
 		t.Errorf("the stream has %d visible events of the type first, want the 1 that became visible", n)
@@ -50,8 +51,8 @@ func TestARunAloneDecidesTheNamesOnItsSnapshot(t *testing.T) {
 	if n := eventCount(t, l, tenant.Key{}, "SELECT * FROM s"); n != 2 {
 		t.Errorf("the stream has %d visible events, want the 2 of the types first and other", n)
 	}
-	if res := batch(t, l, steps[0]); res[0].Count != 1 {
-		t.Errorf("the EMIT of the name after the event became visible has the count %d, want 1", res[0].Count)
+	if res := batch(t, l, steps[0]); res[0].ChangedCount != opt.Some[uint64](1) {
+		t.Errorf("the EMIT of the name after the event became visible has changed_count %v, want 1", res[0].ChangedCount)
 	}
 }
 
@@ -143,8 +144,8 @@ func TestACancelByNameConflictsWithTheCommitsOnItsName(t *testing.T) {
 			tx := begin(t, l)
 			id++
 			res := runInTenant(t, l, tx, tenant.Key{}, read, step("INSERT INTO w (id) VALUES ($p1)", types.Int64Value(int64(id))))
-			if res[0].Count != count {
-				t.Fatalf("%s has the count %d, want %d", read.SQL, res[0].Count, count)
+			if res[0].MatchedCount != opt.Some(count) || res[0].ChangedCount != opt.Some(count) {
+				t.Fatalf("%s has counts (matched=%v changed=%v), want %d", read.SQL, res[0].MatchedCount, res[0].ChangedCount, count)
 			}
 			between()
 			err := l.commit(t.Context(), tx, l.adj.Commit)
@@ -219,8 +220,8 @@ func TestAnEventOfTheTransactionThatIsVisibleAtTheCommitHoldsNoName(t *testing.T
 		t.Fatal(err)
 	}
 	for i, r := range res {
-		if r.Count != 1 {
-			t.Errorf("%s has the count %d, want 1", steps[i].SQL, r.Count)
+		if r.ChangedCount != opt.Some[uint64](1) {
+			t.Errorf("%s has changed_count %v, want 1", steps[i].SQL, r.ChangedCount)
 		}
 	}
 	if n := eventCount(t, l, tenant.Key{}, "SELECT * FROM s WHERE type = 'visible'"); n != len(names) {
@@ -259,8 +260,8 @@ func TestAnEventOfTheTransactionWithALaterTimeHoldsItsName(t *testing.T) {
 			return Rollback, err
 		}
 		res, err := i.Execute(step(second + " ON CONFLICT IGNORE"))
-		if err == nil && res.Count != 0 {
-			t.Errorf("the second EMIT of the name with ON CONFLICT IGNORE has the count %d, want 0", res.Count)
+		if err == nil && res.ChangedCount != opt.Some[uint64](0) {
+			t.Errorf("the second EMIT of the name with ON CONFLICT IGNORE has changed_count %v, want 0", res.ChangedCount)
 		}
 		c.now = t0.Add(2 * time.Minute)
 		return Commit, err
@@ -303,7 +304,7 @@ func TestTheReceiptOfAnInteractiveEmitIsTheReceiptOfTheCommit(t *testing.T) {
 	if got[0].IsNull() || !got[1].IsNull() {
 		t.Fatalf("the EMITs returned the receipts %v, want one for the scheduled event alone", got)
 	}
-	if res := batch(t, l, step("CANCEL ON s RECEIPT $p1", got[0])); res[0].Count != 1 {
-		t.Errorf("a CANCEL of the receipt that the EMIT returned cancels %d events, want 1", res[0].Count)
+	if res := batch(t, l, step("CANCEL ON s RECEIPT $p1", got[0])); res[0].MatchedCount != opt.Some[uint64](1) || res[0].ChangedCount != opt.Some[uint64](1) {
+		t.Errorf("a CANCEL of the receipt that the EMIT returned gives (matched=%v changed=%v), want 1", res[0].MatchedCount, res[0].ChangedCount)
 	}
 }

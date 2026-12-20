@@ -11,7 +11,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/cast"
@@ -27,8 +29,10 @@ type resultWriter interface {
 	row(values []*osmiav1.Value) error
 	// end ends the result that columns started.
 	end() error
-	// count writes the count of a statement that returns no rows.
-	count(n uint64) error
+	// controlCount writes ControlResponse.count (DROP OUTBOX).
+	controlCount(n uint64) error
+	// stepCounts writes the counts or label of a row-less StepResult.
+	stepCounts(kind opt.Val[statements.Kind], matched, changed opt.Val[uint64]) error
 	// done writes that a statement of the CLI, such as COMMIT, ran.
 	done(word string) error
 }
@@ -97,10 +101,11 @@ func valueType(v types.Value, t types.Type) types.Type {
 // jsonWriter writes JSON Lines: one JSON object for each row, with a member
 // for each column, in the order of the columns. A value is the value of JSON
 // that json_object makes of it. A Map whose keys are not STRING is an object
-// whose keys are the values of JSON of its keys, as strings. A statement that
-// returns no rows writes one object with the member "count". It writes
-// nothing for a statement of the CLI. The key of each member is the one
-// that jsonKeys gives the column.
+// whose keys are the values of JSON of its keys, as strings. A row-less
+// StepResult writes {"matched_count":M,"changed_count":C} when the statement
+// has counts, or {} when it has none. A Control statement with a count writes
+// {"count":N}. It writes nothing for a statement of the CLI. The key of each
+// member is the one that jsonKeys gives the column.
 type jsonWriter struct {
 	w    io.Writer
 	cols []column
@@ -170,8 +175,19 @@ func (j *jsonWriter) row(values []*osmiav1.Value) error {
 
 func (j *jsonWriter) end() error { return nil }
 
-func (j *jsonWriter) count(n uint64) error {
+func (j *jsonWriter) controlCount(n uint64) error {
 	_, err := fmt.Fprintf(j.w, "{\"count\":%d}\n", n)
+	return err
+}
+
+func (j *jsonWriter) stepCounts(_ opt.Val[statements.Kind], matched, changed opt.Val[uint64]) error {
+	m, hasMatched := matched.Get()
+	c, hasChanged := changed.Get()
+	if hasMatched || hasChanged {
+		_, err := fmt.Fprintf(j.w, "{\"matched_count\":%d,\"changed_count\":%d}\n", m, c)
+		return err
+	}
+	_, err := io.WriteString(j.w, "{}\n")
 	return err
 }
 
@@ -374,9 +390,29 @@ func (t *tableWriter) end() error {
 	return err
 }
 
-func (t *tableWriter) count(n uint64) error {
+func (t *tableWriter) controlCount(n uint64) error {
 	_, err := fmt.Fprintf(t.w, "count %d\n", n)
 	return err
+}
+
+func (t *tableWriter) stepCounts(kind opt.Val[statements.Kind], matched, changed opt.Val[uint64]) error {
+	m, hasMatched := matched.Get()
+	c, hasChanged := changed.Get()
+	k, hasKind := kind.Get()
+	switch {
+	case hasMatched:
+		_, err := fmt.Fprintf(t.w, "matched %d, changed %d\n", m, c)
+		return err
+	case hasChanged:
+		_, err := fmt.Fprintf(t.w, "changed %d\n", c)
+		return err
+	case hasKind:
+		_, err := fmt.Fprintln(t.w, k.Name())
+		return err
+	default:
+		_, err := io.WriteString(t.w, "OK\n")
+		return err
+	}
 }
 
 func (t *tableWriter) done(word string) error {

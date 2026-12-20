@@ -73,7 +73,7 @@ func TestCheckTransactionsReportsAReplayThatIsNotTheFirstResponse(t *testing.T) 
 	ops = slices.Clone(ops)
 	again := ops[opKeyJAgain]
 	res := &history.Response{Results: slices.Clone(again.Response.Results), Replayed: true}
-	res.Results[1].Count++
+	res.Results[1].ChangedCount++
 	again.Response = res
 	ops[opKeyJAgain] = again
 	keyReports(t, ops, commits, "operation 16 got a replayed response of the key \"key-j\"", "that is not the first response")

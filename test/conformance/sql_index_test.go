@@ -49,7 +49,7 @@ func TestCreateTableInlineIndexesSurviveDMLAndRestart(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			res := cl.execDDL(t, sqlStep(createIndexedDocs))
 			for i, r := range res {
-				if r.GetCount() != 0 || r.GetRows() != nil {
+				if r.GetMatchedCount() != 0 || r.GetChangedCount() != 0 || r.GetRows() != nil {
 					t.Errorf("the result of CREATE TABLE %d is %v, want count 0 and no rows", i, r)
 				}
 			}
@@ -188,11 +188,11 @@ func TestAnIndexEntryOverTheLimitOfAKeyFails(t *testing.T) {
 			cl.fails(t, invalid, sqlStep("INSERT INTO strs (id, s) VALUES (4, $p1)", stringValue(over)))
 			cl.fails(t, invalid, sqlStep("INSERT INTO strs (id, s) VALUES (3, 'z')"), sqlStep("UPDATE strs SET s = $p1 WHERE id = 1", stringValue(over)))
 			cl.fails(t, invalid, sqlStep("INSERT INTO late (id, s) VALUES (1, $p1)", stringValue(over)))
-			if r := cl.batch(t, sqlStep("SELECT id FROM strs"))[0]; r.GetCount() != 2 {
-				t.Errorf("SELECT after the failed batches has the count %d, want 2", r.GetCount())
+			if r := cl.batch(t, sqlStep("SELECT id FROM strs"))[0]; r.GetMatchedCount() != 2 {
+				t.Errorf("SELECT after the failed batches has matched_count %d, want 2", r.GetMatchedCount())
 			}
-			if r := cl.batch(t, sqlStep("SELECT id FROM late"))[0]; r.GetCount() != 0 {
-				t.Errorf("SELECT of late after failed INSERT has the count %d, want 0", r.GetCount())
+			if r := cl.batch(t, sqlStep("SELECT id FROM late"))[0]; r.GetMatchedCount() != 0 {
+				t.Errorf("SELECT of late after failed INSERT has matched_count %d, want 0", r.GetMatchedCount())
 			}
 			// Array(STRING) multi-valued index key boundary: 4096 B accepted, 4097 B rejected.
 			cl.batch(t, sqlStep("INSERT INTO arrs (id, tags) VALUES (1, ARRAY[$p1])", stringValue(arrAt)))

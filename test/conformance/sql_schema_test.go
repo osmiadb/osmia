@@ -38,7 +38,7 @@ func TestCreateSchemaMakesANamespace(t *testing.T) {
 				sqlStep("CREATE SCHEMA IF NOT EXISTS billing"),
 			)
 			for _, i := range []int{0, 3} {
-				if res[i].GetCount() != 0 || res[i].GetRows() != nil {
+				if res[i].GetMatchedCount() != 0 || res[i].GetChangedCount() != 0 || res[i].GetRows() != nil {
 					t.Errorf("the result of the CREATE SCHEMA %d is %v, want the count 0 and no rows", i, res[i])
 				}
 			}
@@ -100,7 +100,7 @@ func TestDropSchemaDropsAnEmptyNamespaceOrUsesCascade(t *testing.T) {
 
 			res := cl.execDDL(t, sqlStep("DROP SCHEMA billing CASCADE"), sqlStep("DROP SCHEMA empty"))
 			for i, r := range res {
-				if r.GetCount() != 0 || r.GetRows() != nil {
+				if r.GetMatchedCount() != 0 || r.GetChangedCount() != 0 || r.GetRows() != nil {
 					t.Errorf("the result of the DROP SCHEMA %d is %v, want the count 0 and no rows", i, r)
 				}
 			}
@@ -139,7 +139,7 @@ func TestBuiltInNamespacesStay(t *testing.T) {
 			cl.execDDLFails(t, schemaFailure(connect.CodeNotFound, "OBJECT_NOT_FOUND", "nope"), sqlStep("DROP SCHEMA nope"))
 			res := cl.execDDL(t, sqlStep("DROP SCHEMA IF EXISTS nope"), sqlStep("DROP SCHEMA IF EXISTS nope CASCADE"))
 			for i, r := range res {
-				if r.GetCount() != 0 || r.GetRows() != nil {
+				if r.GetMatchedCount() != 0 || r.GetChangedCount() != 0 || r.GetRows() != nil {
 					t.Errorf("the result of the DROP SCHEMA IF EXISTS %d is %v, want the count 0 and no rows", i, r)
 				}
 			}

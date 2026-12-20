@@ -123,7 +123,7 @@ func transactionHistory() []history.Event {
 		{Index: 1, Op: 0, Worker: 0, Kind: history.StepEvent{Step: read}},
 		{Index: 2, Op: 1, Worker: 1, Kind: history.InvokeRequestEvent{Request: history.Request{EntryPoint: history.EntryGRPC, Body: history.ExecuteTxRequest{Steps: []history.Step{read}}}}},
 		{Index: 3, Op: 0, Worker: 0, Kind: history.StepEvent{Step: insert}},
-		{Index: 4, Op: 0, Worker: 0, Kind: history.EndRequestEvent{Outcome: history.OK, Response: opt.Some(history.Response{Results: []history.StepResult{result, {Count: 1}}}), Finish: opt.Some(history.FinishCommit)}},
+		{Index: 4, Op: 0, Worker: 0, Kind: history.EndRequestEvent{Outcome: history.OK, Response: opt.Some(history.Response{Results: []history.StepResult{result, {ChangedCount: 1}}}), Finish: opt.Some(history.FinishCommit)}},
 		{Index: 5, Op: 1, Worker: 1, Kind: history.EndRequestEvent{Outcome: history.Fail, Reason: opt.Some("TX_CONFLICT")}},
 	}
 }

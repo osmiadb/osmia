@@ -1208,8 +1208,11 @@ func TestConsumeSubscribeResultHandshakeAndNoCatalogVersionHeader(t *testing.T) 
 	runScenario(t, consumeScenario(AllConfigs(), func(t *testing.T, cl *client) {
 		cl.execDDL(t,
 			sqlStep(createTKString),
+			sqlStep("CREATE SCHEMA s"),
 			sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"),
 			sqlStep("CREATE CONSUMER work ON jobs WITH (max_deliver = 1)"),
+			sqlStep("CREATE STREAM s.jobs (type Nullable(STRING), payload Nullable(BYTES))"),
+			sqlStep("CREATE CONSUMER s.work ON s.jobs WITH (max_deliver = 7)"),
 			sqlStep("CREATE QUEUE q (type Nullable(STRING), payload Nullable(BYTES)) WITH (max_deliver = 1000)"),
 			sqlStep("CREATE SCHEDULE tick WITH (cron = '* * * * *', max_deliver = 5)"),
 			sqlStep("CREATE STREAM tjobs "+tenantEvents),
@@ -1221,6 +1224,7 @@ func TestConsumeSubscribeResultHandshakeAndNoCatalogVersionHeader(t *testing.T) 
 			wantMax    uint64
 		}{
 			{"work", "public.work", 1},
+			{"s.work", "s.work", 7},
 			{"q", "public.q", 1000},
 			{"tick", "public.tick", 5},
 		} {
@@ -1238,6 +1242,18 @@ func TestConsumeSubscribeResultHandshakeAndNoCatalogVersionHeader(t *testing.T) 
 				t.Errorf("Consume(%q) unexpectedly returned %s=%q", tc.target, catalogVersionHeader, hdrs)
 			}
 			cs.quiet(t)
+		}
+
+		// Non-public schema subscription stays valid across unrelated DDL.
+		custom := cl.consume(t, "s.work")
+		if sub := custom.awaitSubscribed(t); sub.GetTarget() != "s.work" || sub.GetMaxDeliver() != 7 {
+			t.Fatalf("custom schema SubscribeResult = %+v, want s.work max_deliver=7", sub)
+		}
+		cl.execDDL(t, sqlStep("CREATE TABLE s.unrelated (id INT64, PRIMARY KEY (id))"))
+		cl.batch(t, sqlStep("EMIT INTO s.jobs (type, payload) VALUES ('custom', X'01')"))
+		custom.credit(t, 1)
+		if m := custom.next(t); typeOf(m) != "custom" || m.GetMaxDeliver() != 7 {
+			t.Fatalf("custom schema delivery after unrelated DDL = %+v, want custom max_deliver=7", m)
 		}
 
 		// FENCE TENANT: handshake succeeds with 0 credits, deliveries wait until UNFENCE TENANT.

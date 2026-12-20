@@ -217,6 +217,95 @@ func TestSIGTERMUnblocksBackpressuredConsumeAtOnce(t *testing.T) {
 	})
 }
 
+// TestSIGTERMUnblocksSubscribeResultSendAtOnce proves that a Consume stream
+// blocked inside stream.Send(SubscribeResult) due to an exhausted shared
+// HTTP/2 connection flow-control window unblocks immediately on SIGTERM
+// instead of stalling shutdown for 25 seconds.
+func TestSIGTERMUnblocksSubscribeResultSendAtOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		env := startTestServer(t, nil)
+		defer func() {
+			if err := env.stop(); err != nil {
+				t.Errorf("stop server: %v", err)
+			}
+		}()
+
+		mustCatalogTx(t, env.client, "CREATE STREAM s (kind STRING, payload BYTES)", "CREATE CONSUMER c ON s")
+		// Emit 4 events of 64 KiB incompressible bytes (256 KiB).
+		// Go's HTTP/2 transport initializes the connection receive window to
+		// MaxReceiveBufferPerConnection + initialWindowSize (65536 + 65535 =
+		// 131071 bytes), so two filler streams with 64 KiB stream windows are
+		// needed to exhaust the shared connection send window to 0 bytes.
+		mustExecTx(t, env.client, &osmiav1.ExecuteTxRequest{Steps: incompressibleEmits(3, "s", 4)})
+
+		bpClient, bpTr, getConn := newBackpressureClient(env.ln)
+		defer bpTr.CloseIdleConnections()
+
+		var fc *flowStallConn
+		for i := range 2 {
+			filler, err := bpClient.Consume(t.Context())
+			if err != nil {
+				t.Fatalf("open filler stream %d: %v", i+1, err)
+			}
+			defer func() { _ = filler.Close() }()
+			if err := filler.Send(&osmiav1.ConsumeRequest{
+				Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: "c"}},
+			}); err != nil {
+				t.Fatalf("filler stream %d SubscribeInit: %v", i+1, err)
+			}
+			if err := filler.Send(&osmiav1.ConsumeRequest{
+				Action: &osmiav1.ConsumeRequest_Credit{Credit: &osmiav1.PullCredit{Count: 2}},
+			}); err != nil {
+				t.Fatalf("filler stream %d PullCredit: %v", i+1, err)
+			}
+			env.runBackground()
+			cur := getConn()
+			if i == 0 {
+				fc = cur
+			} else if cur != fc {
+				t.Fatalf("filler stream %d opened a separate HTTP/2 connection, want shared connection", i+1)
+			}
+		}
+		fc.mu.Lock()
+		br := fc.bytesRead
+		fc.mu.Unlock()
+		if br < 128<<10 {
+			t.Fatalf("client read only %d bytes across filler streams, expected >= 128 KiB to exhaust HTTP/2 connection window", br)
+		}
+
+		// Target stream shares the same HTTP/2 connection (0-byte send window)
+		// and sends only SubscribeInit so the server blocks inside
+		// stream.Send(SubscribeResult) with req.sending == true.
+		target, err := bpClient.Consume(t.Context())
+		if err != nil {
+			t.Fatalf("open target stream: %v", err)
+		}
+		defer func() { _ = target.Close() }()
+		if err := target.Send(&osmiav1.ConsumeRequest{
+			Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: "c"}},
+		}); err != nil {
+			t.Fatalf("target stream SubscribeInit: %v", err)
+		}
+		synctest.Wait()
+		if cur := getConn(); cur != fc {
+			t.Fatalf("target stream opened a separate HTTP/2 connection, want shared connection")
+		}
+
+		stopStart := clock.Real{}.Now()
+		err = env.stop()
+		elapsed := clock.Real{}.Now().Sub(stopStart)
+		if err != nil {
+			t.Fatalf("SIGTERM stop returned %v, want nil", err)
+		}
+		if elapsed >= 100*time.Millisecond {
+			t.Fatalf("SIGTERM drain took %v virtual time with SubscribeResult send blocked in HTTP/2 flow control, want immediate unblock (<100ms)", elapsed)
+		}
+		if len(*env.codes) != 0 {
+			t.Fatalf("unexpected Halter exit codes: %v", *env.codes)
+		}
+	})
+}
+
 // TestSIGTERMFullDrainAndStopWaitingRace runs simultaneously across
 // T=0s -> +3s -> +25s (StopWaiting):
 //   - an in-flight completing interactive transaction (+3s),

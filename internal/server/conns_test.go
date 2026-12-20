@@ -116,3 +116,80 @@ func TestCloseAfterClosesAConnectionOfAnAnswerAfterTheAnswer(t *testing.T) {
 		}
 	})
 }
+
+// TestBeginConsumeSendReturnsFalseAfterEndConsumes verifies that
+// beginConsumeSend returns false without setting req.sending or expiring the
+// write deadline once endConsumes has already ended Consume streams (SIGTERM
+// before SubscribeResult send), and that endConsumeSend clears req.sending so
+// a subsequent endConsumes leaves the write deadline intact.
+func TestBeginConsumeSendReturnsFalseAfterEndConsumes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cs := newConns()
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /consume", func(w http.ResponseWriter, r *http.Request) {
+			cs.consume(r.Context())
+			req, ok := r.Context().Value(requestKey{}).(*request)
+			if !ok {
+				t.Errorf("request missing from context")
+				return
+			}
+			if !cs.beginConsumeSend(r.Context()) {
+				t.Errorf("beginConsumeSend before endConsumes = false, want true")
+				return
+			}
+			if !req.sending {
+				t.Errorf("req.sending after beginConsumeSend = false, want true")
+			}
+			cs.endConsumeSend(r.Context())
+			if req.sending {
+				t.Errorf("req.sending after endConsumeSend = true, want false")
+			}
+			close(entered)
+			<-release
+			if cs.beginConsumeSend(r.Context()) {
+				t.Errorf("beginConsumeSend after endConsumes = true, want false")
+			}
+			if req.sending {
+				t.Errorf("req.sending after rejected beginConsumeSend = true, want false")
+			}
+			if _, err := io.WriteString(w, connsAnswer); err != nil {
+				t.Errorf("write response after rejected beginConsumeSend: %v", err)
+			}
+		})
+		var protocols http.Protocols
+		protocols.SetHTTP1(true)
+		protocols.SetUnencryptedHTTP2(true)
+		hs := &http.Server{Handler: cs.handler(mux), Protocols: &protocols, ConnContext: cs.connContext, ConnState: cs.connState}
+		ln := newPipeListener()
+		served := make(chan error, 1)
+		go func() { served <- hs.Serve(ln) }()
+
+		var h2 http.Protocols
+		h2.SetUnencryptedHTTP2(true)
+		tr := &http.Transport{Protocols: &h2, DialContext: func(context.Context, string, string) (net.Conn, error) { return ln.dial(), nil }}
+		defer tr.CloseIdleConnections()
+
+		resCh := make(chan connsResult, 1)
+		go connsGet(tr, "/consume", resCh)
+		<-entered
+		synctest.Wait()
+
+		cs.stop()
+		if err := cs.endConsumes(); err != nil {
+			t.Fatalf("endConsumes = %v, want nil", err)
+		}
+		close(release)
+
+		if got := <-resCh; got.err != nil || got.body != connsAnswer {
+			t.Fatalf("response after rejected beginConsumeSend = %+v, want %q and nil err", got, connsAnswer)
+		}
+		if err := hs.Close(); err != nil {
+			t.Errorf("close the server: %v", err)
+		}
+		if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("Serve returned %v, want %v", err, http.ErrServerClosed)
+		}
+	})
+}

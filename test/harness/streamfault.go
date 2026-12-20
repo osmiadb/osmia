@@ -382,22 +382,44 @@ func driveCompact(ctx context.Context, side compactSide, life, w int, rec *recor
 		return rec.mark()
 	}
 	initReq := &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: workload.CwWorkName}}}
+	invSub := markNow()
+	subInvoked := rec.position()
 	if err := side.send(initReq); err != nil {
+		side.close()
 		return nil, false, nil
 	}
 	subRes, err := side.receive()
 	if err != nil {
+		side.close()
+		if errors.Is(err, io.EOF) {
+			return nil, false, fmt.Errorf("worker %d: compact stream ended with EOF before SubscribeResult", w)
+		}
 		return nil, false, nil
 	}
-	if subRes.GetSubscribed() == nil {
+	if subRes == nil || subRes.GetResult() == nil {
+		side.close()
+		return nil, false, fmt.Errorf("worker %d: compact stream received empty ConsumeResponse oneof", w)
+	}
+	sub, ok := subRes.GetResult().(*osmiav1.ConsumeResponse_Subscribed)
+	if !ok || sub.Subscribed == nil {
 		side.close()
 		return nil, false, fmt.Errorf("worker %d: compact stream expected SubscribeResult handshake, got %T", w, subRes.GetResult())
 	}
+	doneSub := markNow()
+	rec.consume(history.ConsumeRecord{
+		Worker: w, Life: life, Kind: history.ConsumeSubscribed, Consumer: workload.CwWorkName, Conn: 1,
+		Subscribed: &history.SubscribeRecord{
+			SubscribedTarget:     sub.Subscribed.GetTarget(),
+			SubscribedMaxDeliver: sub.Subscribed.GetMaxDeliver(),
+			Invoked:              subInvoked,
+		},
+	})
+	marks := []consumeMark{{invoke: invSub, done: doneSub}}
 	credit := &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Credit{Credit: &osmiav1.PullCredit{Count: 1}}}
 	if err := side.send(credit); err != nil {
-		return nil, false, nil
+		side.close()
+		return marks, false, nil
 	}
-	var marks []consumeMark
 	acked, unsettled := 0, 0
 	for {
 		// A request without an answer tells that the server ended, as a
@@ -419,11 +441,20 @@ func driveCompact(ctx context.Context, side compactSide, life, w int, rec *recor
 			break
 		}
 		done := markNow()
-		msg := res.GetMessage()
+		if res == nil || res.GetResult() == nil {
+			side.close()
+			return marks, false, fmt.Errorf("worker %d: compact stream received empty ConsumeResponse oneof", w)
+		}
+		msgRes, ok := res.GetResult().(*osmiav1.ConsumeResponse_Message)
+		if !ok || msgRes.Message == nil {
+			side.close()
+			return marks, false, fmt.Errorf("worker %d: compact stream expected DeliveredMessage, got %T", w, res.GetResult())
+		}
+		msg := msgRes.Message
 		d := &history.DeliveryRecord{
 			Receipt: msg.GetReceipt(), EventID: msg.GetEventId(), Seq: msg.GetSeq(), Type: deliveredType(msg), Tenant: deliveryTenant(msg),
 			OrderingKey: msg.GetOrderingKey(), DeliverCount: msg.GetDeliverCount(), AckWaitMicros: msg.GetAckWait().AsDuration().Microseconds(),
-			Tag: check.PayloadTag(deliveredPayload(msg)),
+			MaxDeliver: msg.GetMaxDeliver(), Tag: check.PayloadTag(deliveredPayload(msg)),
 		}
 		rec.consume(history.ConsumeRecord{Worker: w, Life: life, Kind: history.ConsumeDelivery, Consumer: workload.CwWorkName, Conn: 1, Delivery: d})
 		marks = append(marks, consumeMark{invoke: inv, done: done})

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math/rand/v2"
 	"slices"
@@ -181,16 +182,69 @@ const (
 	consumerMarkerSpan = 1 << 24
 )
 
+// consumeTerm preserves the terminal receive error of a Consume stream as a
+// sealed set of variants so closing and canceling the client context cannot
+// hide framing violations or remote error metadata.
+type consumeTerm interface {
+	isConsumeTerm()
+}
+
+type consumeFrameError struct {
+	err error
+}
+
+func (consumeFrameError) isConsumeTerm() {}
+
+type consumeRemoteError struct {
+	err        error
+	reason     string
+	objectType string
+	objectName string
+}
+
+func (consumeRemoteError) isConsumeTerm() {}
+
+type consumeLocalError struct {
+	err error
+}
+
+func (consumeLocalError) isConsumeTerm() {}
+
+func extractConsumeError(err error) consumeTerm {
+	ce, ok := errors.AsType[*connect.Error](err)
+	if !ok || !ce.IsRemote() {
+		return consumeLocalError{err: err}
+	}
+	re := consumeRemoteError{err: err}
+	for _, d := range ce.Details() {
+		m, derr := connectproto.UnmarshalErrorDetail(d)
+		if derr != nil {
+			re.err = errors.Join(re.err, fmt.Errorf("decode detail of consume error: %w", derr))
+			continue
+		}
+		if info, ok := m.(*errdetails.ErrorInfo); ok {
+			re.reason = info.GetReason()
+			if md := info.GetMetadata(); md != nil {
+				re.objectType = md["objectType"]
+				re.objectName = md["objectName"]
+			}
+		}
+	}
+	return re
+}
+
 // consumeConn is a stream of Consume, and the deliveries that its reader got
 // and the worker did not take yet.
 type consumeConn struct {
-	n      int
-	stream osmiav1connect.DatabaseServiceConsumeClientStream
-	cancel context.CancelFunc
-	reader *testworkers.Calls
-	mu     sync.Mutex
-	got    []*osmiav1.DeliveredMessage
-	ended  bool
+	n            int
+	stream       osmiav1connect.DatabaseServiceConsumeClientStream
+	cancel       context.CancelFunc
+	reader       *testworkers.Calls
+	mu           sync.Mutex
+	got          []*osmiav1.DeliveredMessage
+	ended        bool
+	clientClosed bool
+	term         consumeTerm
 }
 
 // openConsume opens the stream number n of a worker of the Consumer or the
@@ -198,12 +252,13 @@ type consumeConn struct {
 // every tenant for "", with consumerWindow credits, and starts its reader.
 // The stream ends at once when the server does not answer.
 func openConsume(ctx context.Context, db osmiav1connect.DatabaseServiceClient, consumer, oneTenant string, n int) (*consumeConn, error) {
-	return openConsumeWith(ctx, db, consumer, oneTenant, n, workload.ConsumerWindow)
+	return openConsumeWith(ctx, db, consumer, oneTenant, n, workload.ConsumerWindow, nil)
 }
 
 // openConsumeWith opens a stream of Consume as openConsume does, with
-// credits credits in place of consumerWindow.
-func openConsumeWith(ctx context.Context, db osmiav1connect.DatabaseServiceClient, consumer, oneTenant string, n int, credits uint32) (*consumeConn, error) {
+// credits credits in place of consumerWindow, validates SubscribeResult
+// framing strictly, and invokes onSub once when SubscribeResult arrives.
+func openConsumeWith(ctx context.Context, db osmiav1connect.DatabaseServiceClient, consumer, oneTenant string, n int, credits uint32, onSub func(*osmiav1.SubscribeResult)) (*consumeConn, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	stream, err := db.Consume(ctx)
 	if err != nil {
@@ -212,24 +267,78 @@ func openConsumeWith(ctx context.Context, db osmiav1connect.DatabaseServiceClien
 	}
 	c := &consumeConn{n: n, stream: stream, cancel: cancel}
 	init := &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: consumer, Tenant: check.RequestTenant(oneTenant)}}}
-	if err := stream.Send(init); err == nil {
+	if err := stream.Send(init); err == nil && credits > 0 {
 		c.credit(credits)
 	}
 	c.reader = testworkers.Start(1, func(int) error {
+		failFrame := func(msg string) error {
+			ferr := fmt.Errorf("consume stream %s (conn %d): %s", consumer, n, msg)
+			c.mu.Lock()
+			c.ended = true
+			if c.term == nil {
+				c.term = consumeFrameError{err: ferr}
+			}
+			c.mu.Unlock()
+			c.cancel()
+			return ferr
+		}
+		sawSub := false
 		for {
 			res, err := stream.Receive()
-			c.mu.Lock()
 			if err != nil {
+				te := extractConsumeError(err)
+				remote := false
+				switch te.(type) {
+				case consumeRemoteError:
+					remote = true
+				case consumeFrameError, consumeLocalError:
+				}
+				c.mu.Lock()
+				if !sawSub && errors.Is(err, io.EOF) && !c.clientClosed {
+					ferr := fmt.Errorf("consume stream %s (conn %d): stream ended with EOF before SubscribeResult", consumer, n)
+					c.ended = true
+					if c.term == nil {
+						c.term = consumeFrameError{err: ferr}
+					}
+					c.mu.Unlock()
+					c.cancel()
+					return ferr
+				}
 				c.ended = true
+				if c.term == nil && (!c.clientClosed || remote) {
+					c.term = te
+				}
 				c.mu.Unlock()
 				return nil
 			}
+			if res == nil || res.GetResult() == nil {
+				return failFrame("received empty ConsumeResponse oneof")
+			}
 			switch r := res.GetResult().(type) {
 			case *osmiav1.ConsumeResponse_Subscribed:
+				if r.Subscribed == nil {
+					return failFrame("received nil SubscribeResult")
+				}
+				if sawSub {
+					return failFrame("received duplicate SubscribeResult")
+				}
+				sawSub = true
+				if onSub != nil {
+					onSub(r.Subscribed)
+				}
 			case *osmiav1.ConsumeResponse_Message:
+				if !sawSub {
+					return failFrame("received DeliveredMessage before SubscribeResult")
+				}
+				if r.Message == nil {
+					return failFrame("received nil DeliveredMessage")
+				}
+				c.mu.Lock()
 				c.got = append(c.got, r.Message)
+				c.mu.Unlock()
+			default:
+				return failFrame(fmt.Sprintf("received unexpected ConsumeResponse result %T", r))
 			}
-			c.mu.Unlock()
 		}
 	})
 	return c, nil
@@ -256,11 +365,21 @@ func (c *consumeConn) take() (msg *osmiav1.DeliveredMessage, ok, ended bool) {
 // close ends the stream from the client, waits for its reader, and returns
 // the deliveries that the reader got and the worker did not take.
 func (c *consumeConn) close() ([]*osmiav1.DeliveredMessage, error) {
+	c.mu.Lock()
+	c.clientClosed = true
+	c.mu.Unlock()
 	c.cancel()
 	_ = c.stream.Close()
 	err := c.reader.Wait()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if err == nil {
+		switch te := c.term.(type) {
+		case consumeFrameError:
+			err = te.err
+		case consumeRemoteError, consumeLocalError, nil:
+		}
+	}
 	return c.got, err
 }
 
@@ -455,7 +574,24 @@ func (cw *consumerWorker) wake(ctx context.Context) error {
 
 // open opens a new stream of Consume of the worker.
 func (cw *consumerWorker) open(ctx context.Context) error {
-	c, err := openConsume(ctx, cw.client.db, cw.consumer, cw.oneTenant, cw.conns)
+	return cw.openWith(ctx, workload.ConsumerWindow)
+}
+
+// openWith opens a new stream of Consume of the worker with credits initial
+// credits and records its SubscribeResult handshake.
+func (cw *consumerWorker) openWith(ctx context.Context, credits uint32) error {
+	connN := cw.conns
+	invoked := cw.rec.position()
+	c, err := openConsumeWith(ctx, cw.client.db, cw.consumer, cw.oneTenant, connN, credits, func(sub *osmiav1.SubscribeResult) {
+		cw.rec.consume(history.ConsumeRecord{
+			Worker: cw.w, Life: cw.life, Kind: history.ConsumeSubscribed, Consumer: cw.consumer, Conn: connN, OneTenant: cw.oneTenant,
+			Subscribed: &history.SubscribeRecord{
+				SubscribedTarget:     sub.GetTarget(),
+				SubscribedMaxDeliver: sub.GetMaxDeliver(),
+				Invoked:              invoked,
+			},
+		})
+	})
 	if err != nil {
 		return fmt.Errorf("worker %d: open a stream of Consume: %w", cw.w, err)
 	}
@@ -530,7 +666,7 @@ func (cw *consumerWorker) record(msg *osmiav1.DeliveredMessage) {
 	d := &history.DeliveryRecord{
 		Receipt: msg.GetReceipt(), EventID: msg.GetEventId(), Seq: msg.GetSeq(), Type: deliveredType(msg), Tenant: deliveryTenant(msg),
 		OrderingKey: msg.GetOrderingKey(), DeliverCount: msg.GetDeliverCount(), RedriveCount: msg.GetRedriveCount(),
-		AckWaitMicros: msg.GetAckWait().AsDuration().Microseconds(), Tag: check.PayloadTag(deliveredPayload(msg)),
+		AckWaitMicros: msg.GetAckWait().AsDuration().Microseconds(), MaxDeliver: msg.GetMaxDeliver(), Tag: check.PayloadTag(deliveredPayload(msg)),
 	}
 	if msg.GetTrigger() != "" {
 		d.Tag, d.Trigger, d.ScheduledAt = check.TickTag(msg.GetEventId()), msg.GetTrigger(), msg.GetScheduledAt().AsTime().UnixMicro()

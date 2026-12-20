@@ -84,7 +84,12 @@ import (
 //     tenant after the delivery started. A lone settlement that succeeded
 //     settled its delivery in a committed entry. The receipt of a delivery
 //     names the epoch of the SEEKs of its tenant after the entry that
-//     started it.
+//     started it. Each Consume stream receives at most one SubscribeResult
+//     handshake before any delivery, with a canonical <namespace>.<name>
+//     target matching the subscribed target and max_deliver in [1, 1000]
+//     matching a committed catalog policy reachable during [Invoked, At]
+//     (checkSubscriptions); each delivery carries a max_deliver in [1, 1000]
+//     matching the policy of its starting entry (checkDeliveries).
 //   - EV-5: an event comes into the state of a Consumer only while its
 //     Stream holds it as visible, not canceled, and at or after its
 //     visible_at, and is delivered at or after its visible_at. A first
@@ -285,6 +290,9 @@ type settleAct struct {
 type Checker struct {
 	// names holds the name of each Consumer.
 	names map[ids.ObjectID]string
+	// policies holds the committed (object ID, max_deliver) bindings of each
+	// canonical target name (<namespace>.<name>) in commit order.
+	policies map[string][]policyEntry
 	// defs holds the definition of each Consumer, as the last entry that
 	// wrote it gives it. Meta writes the definitions, and the entries of a
 	// Data Shard come after the entry of Meta of the catalog version that
@@ -380,13 +388,31 @@ type seekOwed struct {
 	later int
 }
 
+// policyBinding is the object ID and max_deliver bound to a canonical target
+// name at a committed catalog entry.
+type policyBinding struct {
+	id         ids.ObjectID
+	maxDeliver uint64
+}
+
+// policyEntry records one committed binding (or opt.None when a rename
+// unbinds the previous target name without rebinding it in the same entry)
+// for a canonical target name at commit lsn of operation op (or -1 for none).
+type policyEntry struct {
+	lsn     logentry.LSN
+	op      int
+	binding opt.Val[policyBinding]
+}
+
 // deliveryStart is a delivery that the committed entry at lsn started, with
 // its record f, whose deadline an EXTEND moves, the epoch of the SEEKs of its
-// tenant after that entry, and end the LSN of the entry that ended it, or 0.
+// tenant after that entry, the max_deliver of its Consumer, Queue, or
+// Schedule at that entry, and end the LSN of the entry that ended it, or 0.
 type deliveryStart struct {
-	lsn, end logentry.LSN
-	f        consumerkey.ConsumerInflight
-	epoch    uint64
+	lsn, end   logentry.LSN
+	f          consumerkey.ConsumerInflight
+	epoch      uint64
+	maxDeliver uint64
 }
 
 // seekAt is a committed SEEK of a tenant of a Consumer: the LSN of its
@@ -867,7 +893,7 @@ type lsnSpan struct{ from, to logentry.LSN }
 
 func NewChecker() Checker {
 	return Checker{
-		names: map[ids.ObjectID]string{}, defs: map[ids.ObjectID]*catalog.Consumer{}, shards: map[ids.ShardID]*cshard{}, queues: map[ids.ObjectID]*catalog.Queue{},
+		names: map[ids.ObjectID]string{}, policies: map[string][]policyEntry{}, defs: map[ids.ObjectID]*catalog.Consumer{}, shards: map[ids.ShardID]*cshard{}, queues: map[ids.ObjectID]*catalog.Queue{},
 		batchActs: map[int][]settleAct{}, settles: map[deliveryKey][]*settleAct{}, acked: map[cevent]logentry.LSN{}, batchAcks: map[cevent]int{},
 		expired: map[deliveryKey]logentry.LSN{}, dlqHeld: map[cevent][]lsnSpan{}, settled: map[deliveryKey]bool{},
 		lastExpired: map[cevent]bool{}, resume: map[orderingScope]bool{},
@@ -1091,28 +1117,71 @@ func (cc *Checker) def(id ids.ObjectID) *catalog.Consumer { return cc.defs[id] }
 // each move of an event that the entry makes.
 func (cc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) error {
 	shard := env.History.ShardOf[lsn]
-	for name, id := range ch.ConsumerNames {
-		cc.names[id] = name
-	}
 	for id, d := range ch.Consumers {
 		cc.defs[id] = d
 	}
-	for name, id := range ch.StreamNames {
-		if ch.Queues[id] != nil {
-			cc.names[id] = name
-		}
-	}
 	for id, q := range ch.Queues {
 		cc.queues[id], cc.defs[id] = q, queueAsConsumer(q)
-	}
-	for name, id := range ch.ScheduleNames {
-		cc.names[id] = name
 	}
 	for id, d := range ch.Schedules {
 		// The ticks of a Schedule wait for their deliveries as the events of
 		// a Queue without TENANT KEY do.
 		q := checkcore.ScheduleQueue(d)
 		cc.queues[id], cc.defs[id] = q, queueAsConsumer(q)
+	}
+	namedIDs := map[ids.ObjectID]bool{}
+	reboundTargets := map[string]bool{}
+	renamedAway := map[string]bool{}
+	recordNamed := func(name string, id ids.ObjectID) {
+		target := canonicalTargetName(name)
+		if oldName, hadOld := cc.names[id]; hadOld {
+			if oldTarget := canonicalTargetName(oldName); oldTarget != target {
+				renamedAway[oldTarget] = true
+			}
+		}
+		cc.names[id] = name
+		namedIDs[id] = true
+		reboundTargets[target] = true
+		if d := cc.defs[id]; d != nil {
+			cc.recordPolicy(lsn, i, name, id, d.MaxDeliver)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(ch.ConsumerNames)) {
+		recordNamed(name, ch.ConsumerNames[name])
+	}
+	for _, name := range slices.Sorted(maps.Keys(ch.StreamNames)) {
+		if id := ch.StreamNames[name]; cc.queues[id] != nil {
+			recordNamed(name, id)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(ch.ScheduleNames)) {
+		recordNamed(name, ch.ScheduleNames[name])
+	}
+	for _, oldTarget := range slices.Sorted(maps.Keys(renamedAway)) {
+		if !reboundTargets[oldTarget] {
+			cc.recordUnboundPolicy(lsn, i, oldTarget)
+		}
+	}
+	recordAltered := func(id ids.ObjectID) {
+		if namedIDs[id] {
+			return
+		}
+		name, ok := cc.names[id]
+		if !ok {
+			return
+		}
+		if d := cc.defs[id]; d != nil {
+			cc.recordPolicy(lsn, i, name, id, d.MaxDeliver)
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(ch.Consumers)) {
+		recordAltered(id)
+	}
+	for _, id := range slices.Sorted(maps.Keys(ch.Queues)) {
+		recordAltered(id)
+	}
+	for _, id := range slices.Sorted(maps.Keys(ch.Schedules)) {
+		recordAltered(id)
 	}
 	if i >= 0 {
 		cc.countAlterScene(env, i)
@@ -1765,7 +1834,13 @@ func (cc *Checker) trackDelivery(env Env, lsn logentry.LSN, s *cshard, g cgroup,
 			d.f.DueAt = a.val.inflight.DueAt
 		}
 	case active(a):
-		cc.deliveries[deliveryKey{ev: ev, token: a.val.inflight.Token}] = &deliveryStart{lsn: lsn, f: a.val.inflight, epoch: s.seekEpoch(g)}
+		var maxDeliver uint64
+		if d := cc.def(ev.consumer); d != nil {
+			maxDeliver = d.MaxDeliver
+		}
+		cc.deliveries[deliveryKey{ev: ev, token: a.val.inflight.Token}] = &deliveryStart{
+			lsn: lsn, f: a.val.inflight, epoch: s.seekEpoch(g), maxDeliver: maxDeliver,
+		}
 	}
 }
 
@@ -2715,6 +2790,7 @@ func (cc *Checker) checkPurge(env Env, lsn logentry.LSN, i int, shard ids.ShardI
 // of each Consumer.
 func (cc *Checker) CheckEnds(env Env) {
 	cc.checkDLQCounts(env)
+	cc.checkSubscriptions(env)
 	cc.checkDeliveries(env)
 	cc.checkProbes(env)
 	cc.checkUnsettled(env)
@@ -2779,16 +2855,154 @@ func (cc *Checker) checkProbes(env Env) {
 	}
 }
 
+func canonicalTargetName(name string) string {
+	if strings.Contains(name, ".") {
+		return name
+	}
+	return catalog.PublicName + "." + name
+}
+
+func isCanonicalQualifiedName(s string) bool {
+	ns, name, ok := strings.Cut(s, ".")
+	return ok && ns != "" && name != "" && !strings.Contains(name, ".")
+}
+
+func (cc *Checker) recordPolicy(lsn logentry.LSN, op int, name string, id ids.ObjectID, maxDeliver uint64) {
+	target := canonicalTargetName(name)
+	list := cc.policies[target]
+	b := policyBinding{id: id, maxDeliver: maxDeliver}
+	if n := len(list); n > 0 {
+		if prev, ok := list[n-1].binding.Get(); ok && prev == b {
+			return
+		}
+	}
+	cc.policies[target] = append(list, policyEntry{lsn: lsn, op: op, binding: opt.Some(b)})
+}
+
+func (cc *Checker) recordUnboundPolicy(lsn logentry.LSN, op int, target string) {
+	list := cc.policies[target]
+	if n := len(list); n == 0 || !list[n-1].binding.IsSome() {
+		return
+	}
+	cc.policies[target] = append(list, policyEntry{lsn: lsn, op: op, binding: opt.None[policyBinding]()})
+}
+
+func (cc *Checker) reachablePolicies(env Env, target string, subStart, subEnd int) []uint64 {
+	list := cc.policies[target]
+	var out []uint64
+	for j, e := range list {
+		b, ok := e.binding.Get()
+		if !ok {
+			continue
+		}
+		if e.op >= 0 && e.op < len(env.History.Ops) && env.Idem.Started(env.History.Ops, e.op) >= subEnd {
+			continue
+		}
+		superseded := false
+		for _, next := range list[j+1:] {
+			if next.op < 0 || next.op >= len(env.History.Ops) {
+				continue
+			}
+			for _, s := range env.Idem.Sends(env.History.Ops, next.op) {
+				if op := env.History.Ops[s]; op.Outcome == history.OK && op.Ended >= 0 && op.Ended < subStart {
+					superseded = true
+					break
+				}
+			}
+			if superseded {
+				break
+			}
+		}
+		if !superseded && !slices.Contains(out, b.maxDeliver) {
+			out = append(out, b.maxDeliver)
+		}
+	}
+	return out
+}
+
+// checkSubscriptions checks EV-4 on every recorded SubscribeResult handshake:
+// at most one handshake per (life, worker, conn), no delivery preceding the
+// handshake, canonical <namespace>.<name> target matching the subscribed
+// target, and max_deliver within [1, 1000] matching a committed catalog policy
+// reachable during [Subscribed.Invoked, ConsumeRecord.At].
+func (cc *Checker) checkSubscriptions(env Env) {
+	type subConnKey struct{ life, worker, conn int }
+	seen := map[subConnKey]int{}
+	deliveredBefore := map[subConnKey]int{}
+	for _, rc := range env.Consumes {
+		key := subConnKey{life: rc.Life, worker: rc.Worker, conn: rc.Conn}
+		switch rc.Kind {
+		case history.ConsumeSubscribed:
+			if prev, dup := seen[key]; dup {
+				env.Findings.AddViolation("EV-4", "record %d of the Consumers is a duplicate SubscribeResult handshake for life %d, worker %d, conn %d (first at record %d)", rc.Index, rc.Life, rc.Worker, rc.Conn, prev)
+				continue
+			}
+			seen[key] = rc.Index
+			if delIdx, early := deliveredBefore[key]; early {
+				env.Findings.AddViolation("EV-4", "record %d of the Consumers is a delivery for life %d, worker %d, conn %d before its SubscribeResult handshake at record %d", delIdx, rc.Life, rc.Worker, rc.Conn, rc.Index)
+			}
+			sub := rc.Subscribed
+			if sub == nil {
+				env.Findings.AddViolation("EV-4", "record %d of the Consumers is a SubscribeResult handshake with no details", rc.Index)
+				continue
+			}
+			wantTarget := canonicalTargetName(rc.Consumer)
+			if !isCanonicalQualifiedName(sub.SubscribedTarget) || sub.SubscribedTarget != wantTarget {
+				env.Findings.AddViolation("EV-4", "record %d of the Consumers subscribed to %s, and SubscribeResult returned target %q instead of %q", rc.Index, rc.Consumer, sub.SubscribedTarget, wantTarget)
+			}
+			if sub.SubscribedMaxDeliver < catalog.ConsumerMaxDeliverMin || sub.SubscribedMaxDeliver > catalog.ConsumerMaxDeliverMax {
+				env.Findings.AddViolation("EV-4", "record %d of the Consumers subscribed to %s with max_deliver %d, outside [%d, %d]", rc.Index, wantTarget, sub.SubscribedMaxDeliver, catalog.ConsumerMaxDeliverMin, catalog.ConsumerMaxDeliverMax)
+				continue
+			}
+			reachable := cc.reachablePolicies(env, wantTarget, sub.Invoked, rc.At)
+			if !slices.Contains(reachable, sub.SubscribedMaxDeliver) {
+				env.Findings.AddViolation("EV-4", "record %d of the Consumers subscribed to %s during events [%d, %d] with max_deliver %d, which matches no reachable committed catalog policy %v", rc.Index, wantTarget, sub.Invoked, rc.At, sub.SubscribedMaxDeliver, reachable)
+			}
+		case history.ConsumeDelivery:
+			if _, ok := seen[key]; !ok {
+				if _, already := deliveredBefore[key]; !already {
+					deliveredBefore[key] = rc.Index
+				}
+			}
+		}
+	}
+	if len(cc.policies) > 0 {
+		for _, key := range slices.SortedFunc(maps.Keys(deliveredBefore), func(a, b subConnKey) int {
+			return cmp.Or(cmp.Compare(a.life, b.life), cmp.Compare(a.worker, b.worker), cmp.Compare(a.conn, b.conn))
+		}) {
+			if _, ok := seen[key]; !ok {
+				env.Findings.AddViolation("EV-4", "record %d of the Consumers is a delivery for life %d, worker %d, conn %d with no preceding SubscribeResult handshake", deliveredBefore[key], key.life, key.worker, key.conn)
+			}
+		}
+	}
+}
+
 // checkDeliveries checks EV-1 and EV-4 on each delivery of the record of
 // the Consumers: its receipt names a delivery of its event to its Consumer
 // that a committed entry started, with its deliver_count, its ack_wait, its
-// redrive_count, and the epoch of the SEEKs of its tenant after that entry,
-// and it has the sequence number, the type, the tenant, the ordering key,
-// and the tag of the payload of the committed event.
+// max_deliver, its redrive_count, and the epoch of the SEEKs of its tenant
+// after that entry, and it has the sequence number, the type, the tenant,
+// the ordering key, and the tag of the payload of the committed event.
 func (cc *Checker) checkDeliveries(env Env) {
 	consumerIDs := map[string]ids.ObjectID{}
 	for id, name := range cc.names {
 		consumerIDs[name] = id
+	}
+	resolveID := func(name string, lsn logentry.LSN) (ids.ObjectID, bool) {
+		if list := cc.policies[canonicalTargetName(name)]; len(list) > 0 {
+			for j := len(list) - 1; j >= 0; j-- {
+				if lsn == 0 || list[j].lsn <= lsn {
+					b, ok := list[j].binding.Get()
+					if !ok {
+						return 0, false
+					}
+					return b.id, true
+				}
+			}
+			return 0, false
+		}
+		id, ok := consumerIDs[name]
+		return id, ok
 	}
 	for _, rc := range env.Consumes {
 		if rc.Kind != history.ConsumeDelivery || rc.Delivery == nil {
@@ -2796,7 +3010,15 @@ func (cc *Checker) checkDeliveries(env Env) {
 		}
 		d := rc.Delivery
 		r, err := streamkey.DecodeReceipt(d.Receipt)
-		id, known := consumerIDs[rc.Consumer]
+		var start *deliveryStart
+		var atLSN logentry.LSN
+		if err == nil && r.Kind == streamkey.ReceiptDelivery {
+			start = cc.deliveries[deliveryKey{ev: cevent{consumer: r.ObjectID, id: r.EventID}, token: r.Token.Raw()}]
+			if start != nil {
+				atLSN = start.lsn
+			}
+		}
+		id, known := resolveID(rc.Consumer, atLSN)
 		rtn, rhas := r.Tenant.ID()
 		if rhas {
 			rtn = sqlmodel.TenantRef(uint64(r.Tenant.TypeID()), rtn)
@@ -2814,14 +3036,16 @@ func (cc *Checker) checkDeliveries(env Env) {
 				env.Findings.AddViolation("TN-1", "record %d of the Consumers is a delivery of the event %s to the Consumer %s %s, to a stream of Consume of the tenant %s alone", rc.Index, d.Tag, rc.Consumer, checkcore.DescribeTenant(d.Tenant != "", d.Tenant), rc.OneTenant)
 			}
 		}
-		ev := cevent{consumer: id, id: r.EventID}
-		start := cc.deliveries[deliveryKey{ev: ev, token: r.Token.Raw()}]
 		tag := eventTagOf(env.Streams, r.EventID)
 		switch {
 		case start == nil:
 			env.Findings.AddViolation("EV-4", "record %d of the Consumers is a delivery of the event %s to the Consumer %s, and no committed entry started the delivery that its receipt names", rc.Index, tag, rc.Consumer)
 		case start.f.DeliverCount != d.DeliverCount || start.f.AckWaitMicros != ids.DurationMicros(d.AckWaitMicros):
 			env.Findings.AddViolation("EV-4", "record %d of the Consumers is a delivery of the event %s to the Consumer %s with the deliver_count %d and the ack_wait of %d microseconds, and the committed entry at LSN %d started that delivery with %d and %d", rc.Index, tag, rc.Consumer, d.DeliverCount, d.AckWaitMicros, start.lsn, start.f.DeliverCount, start.f.AckWaitMicros)
+		case d.MaxDeliver < catalog.ConsumerMaxDeliverMin || d.MaxDeliver > catalog.ConsumerMaxDeliverMax:
+			env.Findings.AddViolation("EV-4", "record %d of the Consumers is a delivery of the event %s to the Consumer %s with the max_deliver %d, outside [%d, %d]", rc.Index, tag, rc.Consumer, d.MaxDeliver, catalog.ConsumerMaxDeliverMin, catalog.ConsumerMaxDeliverMax)
+		case start.maxDeliver != d.MaxDeliver:
+			env.Findings.AddViolation("EV-4", "record %d of the Consumers is a delivery of the event %s to the Consumer %s with the max_deliver %d, and the committed entry at LSN %d started that delivery with %d", rc.Index, tag, rc.Consumer, d.MaxDeliver, start.lsn, start.maxDeliver)
 		case r.SeekEpoch != start.epoch:
 			env.Findings.AddViolation("EV-4", "record %d of the Consumers is a delivery of the event %s to the Consumer %s whose receipt names the SEEK epoch %d of its tenant, and the tenant had the epoch %d after the committed entry at LSN %d that started the delivery", rc.Index, tag, rc.Consumer, r.SeekEpoch, start.epoch, start.lsn)
 		case start.f.RedriveCount != d.RedriveCount:

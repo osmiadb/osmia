@@ -417,12 +417,9 @@ func (d *scheduleDrive) triggerOp(name string, at time.Time) workload.TxOp {
 // and returns the number of the deliveries that it took.
 func (d *scheduleDrive) take(ctx context.Context, name string, n int, settle func(*consumerWorker, *osmiav1.DeliveredMessage) error) (int, error) {
 	cw := d.workers[name]
-	c, err := openConsumeWith(ctx, d.client.db, name, "", cw.conns, 1)
-	if err != nil {
+	if err := cw.openWith(ctx, 1); err != nil {
 		return 0, fmt.Errorf("open a stream of Consume of %s: %w", name, err)
 	}
-	cw.conn = c
-	cw.conns++
 	took := 0
 	for took < n {
 		msg, err := d.next(cw)

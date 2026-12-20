@@ -61,6 +61,7 @@ import (
 	"regexp"
 	"slices"
 	"sync"
+	"time"
 )
 
 type Reader interface{ Read() int }
@@ -86,19 +87,24 @@ func (fakeReader) Read() int { return 0 }
 
 var (
 	errBad   = errors.New("bad")
+	errX     = errors.New("x")
 	errWrap  = fmt.Errorf("wrap: %w", errBad)
+	epoch    = time.Unix(0, 0)
 	nameExpr = regexp.MustCompile("^[a-z]+$")
 	lookup   = map[string]int{"a": 1, "b": 2}
 	names    = []string{"x", "y"}
 )
 
-func UseValid(mu *sync.Mutex, ch <-chan struct{}, k string) (int, error) {
+func UseValid(mu *sync.Mutex, ch <-chan struct{}, k string, d time.Duration) (int, error) {
 	mu.Lock()
 	defer mu.Unlock()
 	select {
 	case <-ch:
 	default:
 	}
+	_ = errX.Error()
+	_ = epoch.Add(d)
+	_ = epoch.Unix()
 	if !nameExpr.MatchString(k) {
 		return 0, errWrap
 	}
@@ -415,6 +421,28 @@ import (
 
 var pkgAfter = time.AfterFunc
 
+type goer interface{ Go(func()) }
+
+type errGoer interface {
+	Go(func() error)
+	TryGo(func() error) bool
+}
+
+type notGoer interface{ Go(int) }
+
+func spawnIface(g goer, eg errGoer, ng notGoer, f func(), fe func() error) {
+	g.Go(f)
+	meI := goer.Go
+	meI(g, f)
+	eg.Go(fe)
+	_ = eg.TryGo(fe)
+	ng.Go(1)
+}
+
+func spawnT[G interface{ Go(func()) }](g G, f func()) {
+	g.Go(f)
+}
+
 func Spawn(ctx context.Context, wg *sync.WaitGroup, eg *errgroup.Group) {
 	af := time.AfterFunc
 	af(time.Second, func() {})
@@ -433,8 +461,8 @@ func Spawn(ctx context.Context, wg *sync.WaitGroup, eg *errgroup.Group) {
 }
 `,
 	})
-	if got.GoStmts != 8 {
-		t.Errorf("GoStmts = %d, want 8 (got %+v)", got.GoStmts, got)
+	if got.GoStmts != 13 {
+		t.Errorf("GoStmts = %d, want 13 (got %+v)", got.GoStmts, got)
 	}
 	if got.MutablePkgVars != 1 {
 		t.Errorf("MutablePkgVars = %d, want 1 (got %+v)", got.MutablePkgVars, got)

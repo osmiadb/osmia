@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"strings"
 	"testing"
+	"uuid"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -1005,6 +1006,109 @@ func TestTheGroupsOfEachKind(t *testing.T) {
 		got := groups{k.IsNumeric(), k.IsInteger(), k.IsTextOrBytes(), k.IsTemporal(), k.IsComposite(), k.Ordered()}
 		if got != w {
 			t.Errorf("the kind %v is in the groups %+v, want %+v", k, got, w)
+		}
+	}
+}
+
+func TestSameStoredValueMatrix(t *testing.T) {
+	mustJSON := func(s string) types.Value {
+		t.Helper()
+		d, err := jsonvalue.Parse(s)
+		if err != nil {
+			t.Fatalf("Parse JSON %q: %v", s, err)
+		}
+		return types.JSONValue(d)
+	}
+	mustDec := func(s string) types.Value {
+		t.Helper()
+		d, err := decimal.Parse(s)
+		if err != nil {
+			t.Fatalf("Parse DECIMAL %q: %v", s, err)
+		}
+		return types.DecimalValue(d)
+	}
+	mustMap := func(kv ...types.Value) types.Value {
+		t.Helper()
+		keys := make([]types.Value, 0, len(kv)/2)
+		vals := make([]types.Value, 0, len(kv)/2)
+		for i := 0; i < len(kv); i += 2 {
+			keys = append(keys, kv[i])
+			vals = append(vals, kv[i+1])
+		}
+		v, err := types.MapValue(keys, vals)
+		if err != nil {
+			t.Fatalf("MapValue: %v", err)
+		}
+		return v
+	}
+	ts1, _ := timeval.TimestampFromMicros(1000)
+	ts2, _ := timeval.TimestampFromMicros(2000)
+	d1, _ := timeval.DateFromDays(10)
+	d2, _ := timeval.DateFromDays(11)
+	iv1, _ := timeval.IntervalFromMicros(500)
+	iv2, _ := timeval.IntervalFromMicros(600)
+	u1 := uuid.MustParse("00112233-4455-6677-8899-aabbccddeeff")
+	u2 := uuid.MustParse("00112233-4455-6677-8899-aabbccddee00")
+	negZero := math.Copysign(0, -1)
+
+	for _, c := range []struct {
+		name      string
+		a, b      types.Value
+		want      bool
+		wantEqual bool
+	}{
+		{"null", types.Null(), types.Null(), true, true},
+		{"null vs int", types.Null(), types.Int64Value(0), false, false},
+		{"bool eq", types.BoolValue(true), types.BoolValue(true), true, true},
+		{"bool neq", types.BoolValue(true), types.BoolValue(false), false, false},
+		{"int64 eq", types.Int64Value(-7), types.Int64Value(-7), true, true},
+		{"int64 neq", types.Int64Value(-7), types.Int64Value(7), false, false},
+		{"int64 vs uint64", types.Int64Value(1), types.Uint64Value(1), false, false},
+		{"uint64 eq", types.Uint64Value(9), types.Uint64Value(9), true, true},
+		{"uint64 neq", types.Uint64Value(9), types.Uint64Value(10), false, false},
+		{"float64 -0 vs 0", types.Float64Value(negZero), types.Float64Value(0), true, true},
+		{"float64 neq", types.Float64Value(1.5), types.Float64Value(2.5), false, false},
+		{"decimal scale norm", mustDec("1.0"), mustDec("1.00"), true, true},
+		{"decimal neq", mustDec("1.0"), mustDec("1.1"), false, false},
+		{"string eq", types.StringValue("abc"), types.StringValue("abc"), true, true},
+		{"string neq", types.StringValue("abc"), types.StringValue("abd"), false, false},
+		{"bytes eq", types.BytesValue("\x00\x01"), types.BytesValue("\x00\x01"), true, true},
+		{"bytes neq", types.BytesValue("\x00\x01"), types.BytesValue("\x00\x02"), false, false},
+		{"uuid eq", types.UUIDValue(u1), types.UUIDValue(u1), true, true},
+		{"uuid neq", types.UUIDValue(u1), types.UUIDValue(u2), false, false},
+		{"timestamp eq", types.TimestampValue(ts1), types.TimestampValue(ts1), true, true},
+		{"timestamp neq", types.TimestampValue(ts1), types.TimestampValue(ts2), false, false},
+		{"date eq", types.DateValue(d1), types.DateValue(d1), true, true},
+		{"date neq", types.DateValue(d1), types.DateValue(d2), false, false},
+		{"interval eq", types.IntervalValue(iv1), types.IntervalValue(iv1), true, true},
+		{"interval neq", types.IntervalValue(iv1), types.IntervalValue(iv2), false, false},
+		{"json 1 vs 1.0", mustJSON(`{"a":1}`), mustJSON(`{"a":1.0}`), false, true},
+		{"json -0 vs 0", mustJSON(`-0`), mustJSON(`0`), false, true},
+		{"json 1e2 vs 100", mustJSON(`1e2`), mustJSON(`100`), false, true},
+		{"json key order", mustJSON(`{"b": 2, "a": 1}`), mustJSON(`{"a":1,"b":2}`), true, true},
+		{"json neq", mustJSON(`{"a":1}`), mustJSON(`{"a":2}`), false, false},
+		{"array eq", types.ArrayValue([]types.Value{types.Int64Value(1), types.Int64Value(2)}), types.ArrayValue([]types.Value{types.Int64Value(1), types.Int64Value(2)}), true, true},
+		{"array len", types.ArrayValue([]types.Value{types.Int64Value(1)}), types.ArrayValue([]types.Value{types.Int64Value(1), types.Int64Value(2)}), false, false},
+		{"struct json 1 vs 1.0", types.StructValue([]types.Value{mustJSON(`{"a":1}`), types.Null()}), types.StructValue([]types.Value{mustJSON(`{"a":1.0}`), types.Null()}), false, true},
+		{"struct json key order", types.StructValue([]types.Value{mustJSON(`{"b":2,"a":1}`), types.Null()}), types.StructValue([]types.Value{mustJSON(`{"a":1,"b":2}`), types.Null()}), true, true},
+		{"map json 1 vs 1.0", mustMap(types.StringValue("k"), mustJSON(`{"n":1}`)), mustMap(types.StringValue("k"), mustJSON(`{"n":1.0}`)), false, true},
+		{"map json key order", mustMap(types.StringValue("k"), mustJSON(`{"b":2,"a":1}`)), mustMap(types.StringValue("k"), mustJSON(`{"a":1,"b":2}`)), true, true},
+		{
+			"nested composite json",
+			types.ArrayValue([]types.Value{types.StructValue([]types.Value{mustMap(types.StringValue("k"), mustJSON(`{"a":-0}`))})}),
+			types.ArrayValue([]types.Value{types.StructValue([]types.Value{mustMap(types.StringValue("k"), mustJSON(`{"a":0}`))})}),
+			false,
+			true,
+		},
+	} {
+		if got := types.SameStoredValue(c.a, c.b); got != c.want {
+			t.Errorf("%s: SameStoredValue(a, b) = %v, want %v", c.name, got, c.want)
+		}
+		if got := types.SameStoredValue(c.b, c.a); got != c.want {
+			t.Errorf("%s: SameStoredValue(b, a) = %v, want %v", c.name, got, c.want)
+		}
+		if got := types.Equal(c.a, c.b); got != c.wantEqual {
+			t.Errorf("%s: Equal(a, b) = %v, want %v", c.name, got, c.wantEqual)
 		}
 	}
 }

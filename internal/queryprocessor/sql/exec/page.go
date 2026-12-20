@@ -41,6 +41,7 @@ func (r *writeRun) executePage(p plan.Plan, env *bind.Env, page PageRequest) (Re
 		}
 		return Result{
 			Count:         n,
+			MatchedCount:  opt.Some(n),
 			Columns:       res.columns,
 			Rows:          res.rows,
 			NextPageToken: tokens.Next,

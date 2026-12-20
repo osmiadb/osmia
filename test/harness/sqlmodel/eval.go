@@ -1430,7 +1430,7 @@ func SameValue(a, b Value) bool {
 		Timestamp: ordered,
 		Date:      ordered,
 		Interval:  ordered,
-		Json:      func() bool { return jsonvalue.Equal(*a.JSON, *b.JSON) },
+		Json:      func() bool { return jsonvalue.Equal(canonicalJSON(*a.JSON), canonicalJSON(*b.JSON)) },
 		Array:     func() bool { return sameValues(*a.Array, *b.Array) },
 		Struct:    func() bool { return sameValues(*a.Struct, *b.Struct) },
 		Map: func() bool {
@@ -1454,6 +1454,77 @@ func sameValues(a, b []Value) bool {
 	}
 	for i := range a {
 		if !SameValue(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// SameStoredValue reports whether a and b hold the same canonical stored
+// value observable by a query: both NULL, or values of the same kind whose
+// stored forms match. Non-JSON scalars match SameValue, JSON compares
+// canonical text forms byte-for-byte (so 1 and 1.0, or -0 and 0, differ
+// while reordered object keys match), and Array, Struct, and Map recurse
+// elementwise.
+func SameStoredValue(a, b Value) bool {
+	switch {
+	case a.IsNull() || b.IsNull():
+		return a.IsNull() && b.IsNull()
+	case KindOf(a) != KindOf(b):
+		return false
+	}
+	typ, ok := KindOf(a).SQLType()
+	if !ok {
+		return false
+	}
+	ordered := func() bool {
+		c, err := CompareValues(a, b)
+		return err == nil && c == 0
+	}
+	return typ.Match(sqltypes.Cases[func() bool]{
+		Bool:      ordered,
+		Int64:     ordered,
+		Uint64:    ordered,
+		Decimal:   ordered,
+		Float64:   ordered,
+		String:    ordered,
+		Bytes:     ordered,
+		Uuid:      ordered,
+		Timestamp: ordered,
+		Date:      ordered,
+		Interval:  ordered,
+		Json:      func() bool { return canonicalJSON(*a.JSON) == canonicalJSON(*b.JSON) },
+		Array:     func() bool { return sameStoredValues(*a.Array, *b.Array) },
+		Struct:    func() bool { return sameStoredValues(*a.Struct, *b.Struct) },
+		Map: func() bool {
+			x, y := *a.Map, *b.Map
+			if len(x) != len(y) {
+				return false
+			}
+			for i := range x {
+				if !SameStoredValue(x[i].Key, y[i].Key) || !SameStoredValue(x[i].Value, y[i].Value) {
+					return false
+				}
+			}
+			return true
+		},
+	})()
+}
+
+func canonicalJSON(s string) string {
+	doc, err := jsonvalue.Parse(s)
+	if err != nil {
+		panic("sqlmodel: JSON value does not parse: " + err.Error())
+	}
+	return doc.Text()
+}
+
+func sameStoredValues(a, b []Value) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !SameStoredValue(a[i], b[i]) {
 			return false
 		}
 	}

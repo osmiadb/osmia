@@ -135,7 +135,9 @@ func TestASortOverTheWorkingMemoryLimitFails(t *testing.T) {
 // SIZE_LIMIT_EXCEEDED and limit=statement_memory. The failed batch writes
 // nothing. ExecuteTx counts the values that it keeps for the result over the
 // rows that the SELECT holds to sort them; Query streams the result, and does
-// not count it. The UPDATE counts the row before and the row after.
+// not count it. An UPDATE holds the row before and the row after when a
+// stored value changes, and holds nothing without RETURNING (or only the row
+// before with RETURNING) when no stored value changes.
 func TestTheRowsThatAStatementCollectsCountInTheWorkingMemory(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -173,13 +175,22 @@ func TestTheRowsThatAStatementCollectsCountInTheWorkingMemory(t *testing.T) {
 				t.Errorf("DELETE of the rows 1 and 2 has the count %d, want 2", r.GetCount())
 			}
 
-			// UPDATE holds both old and new rows: 32 MiB + 32 MiB > 64 MiB fails,
-			// while 32 MiB + 31 MiB < 64 MiB succeeds.
+			// UPDATE holds both old and new rows when a stored value changes
+			// (32 MiB + 32 MiB > 64 MiB fails, while 32 MiB + 31 MiB < 64 MiB
+			// succeeds). A no-op UPDATE holds neither row without RETURNING
+			// and only the old row with RETURNING.
 			cl.batch(t, sqlStep("DELETE FROM blobs"))
 			overhead := probeBlobRowValueOverhead(t, s, cl)
 			fullRow := strings.Repeat("a", rowMaxBytes-overhead)
+			fullRowNext := strings.Repeat("b", rowMaxBytes-overhead)
 			cl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (1, $p1)", stringValue(fullRow)))
-			cl.fails(t, want, sqlStep("UPDATE blobs SET body = $p1 WHERE id = 1", stringValue(fullRow)))
+			if r := cl.batch(t, sqlStep("UPDATE blobs SET body = $p1 WHERE id = 1", stringValue(fullRow)))[0]; r.GetCount() != 1 {
+				t.Errorf("no-op UPDATE of the row 1 has the count %d, want 1", r.GetCount())
+			}
+			if r := cl.batch(t, sqlStep("UPDATE blobs SET body = $p1 WHERE id = 1 RETURNING id", stringValue(fullRow)))[0]; r.GetCount() != 1 {
+				t.Errorf("no-op UPDATE ... RETURNING id of the row 1 has the count %d, want 1", r.GetCount())
+			}
+			cl.fails(t, want, sqlStep("UPDATE blobs SET body = $p1 WHERE id = 1", stringValue(fullRowNext)))
 			if r := cl.batch(t, sqlStep("UPDATE blobs SET body = $p1 WHERE id = 1", stringValue(strings.Repeat("u", 31<<20))))[0]; r.GetCount() != 1 {
 				t.Errorf("UPDATE of the row 1 has the count %d, want 1", r.GetCount())
 			}

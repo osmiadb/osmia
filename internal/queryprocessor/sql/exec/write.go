@@ -111,7 +111,7 @@ func (r *writeRun) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 		}
 		access.Wrote(r.tx, t)
 	}
-	res, err := r.returned(p.Returning, uint64(n), written, env)
+	res, err := r.returned(p.Returning, Result{Count: uint64(n), ChangedCount: opt.Some(uint64(n))}, written, env)
 	if err != nil {
 		return Result{}, err
 	}
@@ -290,21 +290,25 @@ func encodeRow(t access.Table, row []types.Value, generated []bind.ColumnExpr, e
 }
 
 // update runs the plan p of an UPDATE. It reads the range of the scan
-// through Scan, and changes each row for which WHERE holds and that ORDER
+// through Scan, and evaluates each row for which WHERE holds and that ORDER
 // BY and LIMIT take (writtenRows), in the order of ORDER BY. The expressions
-// of SET read the values of the row before the statement. A row whose
-// primary key changes moves to its new key. The primary key stays unique
-// over the statement as a whole: the statement first removes the rows that
-// move, and then writes them, so that a row can take the key that another
-// row of the statement leaves. The count is the number of the rows for
-// which WHERE holds, also those whose values do not change. The statement
-// holds each change until it writes them, and counts the row before and the
-// row after in its working memory. Each generated column gets the value of
-// its expression for the row after SET. A value that SET writes to an
-// AUTO_INCREMENT column raises its counter. An assignment whose OPTIONAL
-// item the request omits keeps the value of its column. When the request
-// omits every assignment, the statement writes nothing: it counts the rows
-// for which WHERE holds, and RETURNING reads them as they are.
+// of SET read the values of the row before the statement. Each generated
+// column gets the value of its expression for the row after SET, and the row
+// meets the column and CHECK rules before change detection compares the
+// columns of the table with types.SameStoredValue. A row whose stored column
+// values are unchanged emits no physical write, raises no AUTO_INCREMENT
+// counter, and holds only its old row when RETURNING reads it. A changed row
+// holds the row before and the row after in working memory, raises counters
+// for written AUTO_INCREMENT columns, and moves to its new key if its primary
+// key changes. The primary key stays unique over the statement as a whole:
+// the statement first removes the rows that move, and then writes them, so
+// that a row can take the key that another row of the statement leaves.
+// MatchedCount counts every row for which WHERE holds, including unchanged
+// rows, and ChangedCount counts only rows whose stored values change. An
+// assignment whose OPTIONAL item the request omits keeps the value of its
+// column. When the request omits every assignment, the statement writes
+// nothing: it counts the rows for which WHERE holds, and RETURNING reads them
+// as they are.
 func (r *writeRun) update(p *plan.Update, env *bind.Env) (Result, error) {
 	t := r.table(p.Scan.Table.TableRef)
 	set := usedAssignments(p.Optional, env)
@@ -313,12 +317,11 @@ func (r *writeRun) update(p *plan.Update, env *bind.Env) (Result, error) {
 	}
 	auto := usedAutoColumns(p.AutoIncrement, p.Targets, set)
 	var changes []access.Change
+	var returned []access.Row
+	var matched uint64
 	err := r.writtenRows(&p.Scan, p.Where, p.Written, env, func(old access.Row, size int) error {
 		row := slices.Clone(old.Values)
 		if err := assign(row, old.Values, p.Targets, p.Values, set, env); err != nil {
-			return err
-		}
-		if err := r.number(t, auto, row); err != nil {
 			return err
 		}
 		next, err := encodeRow(t, row, p.Generated, env)
@@ -328,27 +331,56 @@ func (r *writeRun) update(p *plan.Update, env *bind.Env) (Result, error) {
 		if err := checkRow(p.Scan.Table, next.Values, env); err != nil {
 			return err
 		}
+		matched++
+		if sameStoredRow(old.Values, next.Values, len(t.Def.Columns)) {
+			if p.Items == nil {
+				return nil
+			}
+			if err := r.acct.Hold(account.RowMemorySize(size, old.Values)); err != nil {
+				return err
+			}
+			returned = append(returned, old)
+			return nil
+		}
+		if err := r.number(t, auto, next.Values); err != nil {
+			return err
+		}
 		if err := r.acct.Hold(account.RowMemorySize(size, old.Values) + account.RowMemorySize(next.Size(), next.Values)); err != nil {
 			return err
 		}
 		changes = append(changes, access.Change{Old: &old, New: &next, N: len(changes)})
+		if p.Items != nil {
+			returned = append(returned, next)
+		}
 		return nil
 	})
 	if err != nil {
 		return Result{}, err
 	}
-	if err := access.Apply(r.tx, r.acct, &t, "the rows that the statement changes", changes...); err != nil {
-		return Result{}, err
-	}
-	r.forget()
 	if len(changes) > 0 {
+		if err := access.Apply(r.tx, r.acct, &t, "the rows that the statement changes", changes...); err != nil {
+			return Result{}, err
+		}
+		r.forget()
 		access.Wrote(r.tx, t)
 	}
-	written := make([]access.Row, len(changes))
-	for i, c := range changes {
-		written[i] = *c.New
+	counts := Result{
+		Count:        matched,
+		MatchedCount: opt.Some(matched),
+		ChangedCount: opt.Some(uint64(len(changes))),
 	}
-	return r.returned(p.Returning, uint64(len(changes)), written, env)
+	return r.returned(p.Returning, counts, returned, env)
+}
+
+// sameStoredRow reports whether the first cols columns of oldValues and
+// nextValues hold identical canonical stored values.
+func sameStoredRow(oldValues, nextValues []types.Value, cols int) bool {
+	for i := range cols {
+		if !types.SameStoredValue(oldValues[i], nextValues[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 // matched runs the plan p of an UPDATE whose request omits every
@@ -373,7 +405,7 @@ func (r *run) matched(p *plan.Update, env *bind.Env) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	return r.returned(p.Returning, n, rows, env)
+	return r.returned(p.Returning, Result{Count: n, MatchedCount: opt.Some(n), ChangedCount: opt.Some[uint64](0)}, rows, env)
 }
 
 // usedAssignments returns the indexes of the assignments of SET that a run
@@ -443,7 +475,8 @@ func (r *writeRun) delete(p *plan.Delete, env *bind.Env) (Result, error) {
 	for i, c := range removed {
 		written[i] = *c.Old
 	}
-	return r.returned(p.Returning, uint64(len(removed)), written, env)
+	n := uint64(len(removed))
+	return r.returned(p.Returning, Result{Count: n, MatchedCount: opt.Some(n), ChangedCount: opt.Some(n)}, written, env)
 }
 
 // writtenRows calls fn with each row of the scan s for which where holds and
@@ -507,14 +540,13 @@ func (r *run) writtenRows(s *plan.Scan, where opt.Val[bind.EvalExpr], w plan.Wri
 	})
 }
 
-// returned returns the result of a statement that wrote the rows rows, with
-// the count n. With RETURNING, ret, the result has a row for each row of
-// rows, in their order: the values of the items of ret for the row. The
-// statement evaluates them after it wrote every row, and holds each row of
-// the result in its working memory, as the rows of a SELECT.
-func (r *run) returned(ret plan.Returning, n uint64, rows []access.Row, env *bind.Env) (Result, error) {
+// returned returns base with the rows of RETURNING, ret, evaluated over rows
+// in their order. The statement evaluates them after it wrote every row, and
+// holds each row of the result in its working memory, as the rows of a
+// SELECT.
+func (r *run) returned(ret plan.Returning, base Result, rows []access.Row, env *bind.Env) (Result, error) {
 	if ret.Items == nil {
-		return Result{Count: n}, nil
+		return base, nil
 	}
 	res := collected{acct: r.acct, columns: ret.Columns, rows: [][]types.Value{}}
 	for _, row := range rows {
@@ -533,7 +565,8 @@ func (r *run) returned(ret plan.Returning, n uint64, rows []access.Row, env *bin
 			return Result{}, err
 		}
 	}
-	return Result{Count: n, Columns: res.columns, Rows: res.rows}, nil
+	base.Columns, base.Rows = res.columns, res.rows
+	return base, nil
 }
 
 // truncateTable runs the plan p of a TRUNCATE TABLE. It removes the rows of

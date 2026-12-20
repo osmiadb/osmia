@@ -735,7 +735,7 @@ func TestMultiHopNullableLinkPathOCCPrecision(t *testing.T) {
 			}, nil)
 		runCase("NULL hop 1 still conflicts on a(1)",
 			"SELECT a.b.c.name FROM a WHERE a.id = 1",
-			[]string{"UPDATE a SET b_id = NULL WHERE id = 1"},
+			[]string{"UPDATE a SET b_id = 10 WHERE id = 1"},
 			readMetadata("public.a", "PRIMARY_KEY", "", "id", "a"))
 
 		// 2. Hop 2 is NULL (a.id = 3 -> b(11) -> NULL): zero locks on c, b(10) free, b(11) conflicts.

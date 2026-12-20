@@ -1332,13 +1332,15 @@ const SceneCpartByteChanged = "cpart_byte_changed"
 const cpartStopWait = 2 * time.Second
 
 // cpartTrigger returns the batch of the life life with a changed .cpart file:
-// an UPDATE of a quarter of the rows of clGlob that changes no value, which
-// marks them, so that the shard rewrites their file. Its marker is below
-// the markers of fillerOp, and above those of the load.
+// a balanced increment and decrement of a quarter of the rows of clGlob,
+// which marks them so that the shard rewrites their file while leaving every
+// stored value unchanged across the batch. Its marker is below the markers of
+// fillerOp, and above those of the load.
 func cpartTrigger(life int) workload.TxOp {
 	m := workload.FillerMarkers - 1 - int64(life)
 	return workload.TxOp{Method: history.MethodExecuteTx, Steps: []history.Step{
-		{SQL: "UPDATE " + workload.CLGlob + " SET n = n WHERE id % 4 = 0"},
+		{SQL: "UPDATE " + workload.CLGlob + " SET n = n + 1 WHERE id % 4 = 0"},
+		{SQL: "UPDATE " + workload.CLGlob + " SET n = n - 1 WHERE id % 4 = 0"},
 		workload.MarkerStep(m),
 	}}
 }

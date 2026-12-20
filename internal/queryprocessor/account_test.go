@@ -15,10 +15,12 @@ import (
 
 // A statement that holds a row for which WHERE holds counts its working-memory
 // size: a SELECT that sorts adds SortRowOverhead and its ORDER BY key slots,
-// a DELETE counts each row once, and an UPDATE counts the row before and the
-// row after. Execute keeps the rows of the result of a SELECT, and counts them
-// with CollectedRowSize. The account of the transaction counts the content of
-// its record of the reads after each statement.
+// a DELETE counts each row once, a changed UPDATE counts the row before and
+// the row after, and an unchanged UPDATE counts nothing without RETURNING and
+// only the row before with RETURNING. Execute keeps the rows of the result of
+// a SELECT, and counts them with CollectedRowSize. The account of the
+// transaction counts the content of its record of the reads after each
+// statement.
 func TestTheAccountOfAStatementCountsTheRowsThatItHolds(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
 	fill(t, l, 50)
@@ -49,7 +51,9 @@ func TestTheAccountOfAStatementCountsTheRowsThatItHolds(t *testing.T) {
 		{"SELECT id FROM t WHERE id <= 25", ids},
 		{"SELECT id FROM t WHERE id <= 25 ORDER BY s", sorted + ids},
 		{"SELECT 1", int64(account.CollectedRowSize([]types.Value{types.Int64Value(1)}))},
-		{"UPDATE t SET s = s WHERE id <= 25", 2 * held},
+		{"UPDATE t SET s = s WHERE id <= 25", 0},
+		{"UPDATE t SET s = s WHERE id <= 25 RETURNING id", held + ids},
+		{"UPDATE t SET s = 'x' || substring(s, 2) WHERE id <= 25", 2 * held},
 		{"DELETE FROM t WHERE id <= 25", held},
 	} {
 		parsed, err := parse(c.sql, statements.RpcTransaction, tenant.Key{}, nil, false)

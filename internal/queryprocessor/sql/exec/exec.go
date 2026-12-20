@@ -77,6 +77,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -320,12 +321,18 @@ type Leader interface {
 	SystemShardLookup(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.ShardLookupFunc
 }
 
-// Result is the result of one statement: its count, and the rows that it
+// Result is the result of one statement: its counts, and the rows that it
 // returns.
 type Result struct {
-	// Count is the count of the statement. It is 0 for a statement that has
-	// no count.
+	// Count is the legacy single count of the statement. It is 0 for a
+	// statement that has no count.
 	Count uint64
+	// MatchedCount is the number of rows matched or returned by the statement
+	// when present.
+	MatchedCount opt.Val[uint64]
+	// ChangedCount is the number of rows or events inserted, changed,
+	// removed, or emitted by the statement when present.
+	ChangedCount opt.Val[uint64]
 	// Columns are the columns of the rows. They are nil when the statement
 	// returns no rows.
 	Columns []Column
@@ -935,7 +942,7 @@ func (r *writeRun) execute(p plan.Plan, env *bind.Env) (Result, error) {
 		if err != nil {
 			return Result{}, err
 		}
-		return Result{Count: n, Columns: res.columns, Rows: res.rows}, nil
+		return Result{Count: n, MatchedCount: opt.Some(n), Columns: res.columns, Rows: res.rows}, nil
 	case *plan.Explain:
 		return explain(tx, acct, p)
 	case *plan.Insert:
@@ -998,13 +1005,13 @@ func (r *writeRun) execute(p plan.Plan, env *bind.Env) (Result, error) {
 		if err != nil {
 			return Result{}, err
 		}
-		return r.returned(p.Returning, n, rows, env)
+		return r.returned(p.Returning, Result{Count: n, MatchedCount: opt.Some(n), ChangedCount: opt.Some(n)}, rows, env)
 	case *plan.DeleteDeadLetters:
 		n, rows, err := r.takeDeadLetters(&p.DeadLetterMatch, false, p.Items != nil, env)
 		if err != nil {
 			return Result{}, err
 		}
-		return r.returned(p.Returning, n, rows, env)
+		return r.returned(p.Returning, Result{Count: n, MatchedCount: opt.Some(n), ChangedCount: opt.Some(n)}, rows, env)
 	case *plan.SeekConsumer:
 		return Result{}, r.seek(p, env)
 	case *plan.CreateConsumer:

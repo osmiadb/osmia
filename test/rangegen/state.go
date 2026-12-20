@@ -479,6 +479,9 @@ func writeFootprintChange(t *TableDef, ten string, old, next *ShadowRow) WriteFo
 		oldPK := ExtractPK(t, old.Values)
 		newPK := ExtractPK(t, next.Values)
 		moved := !TuplesEqual(oldPK, newPK)
+		if !moved && TuplesEqual(old.Values, next.Values) {
+			return fp
+		}
 		add(WriteKey{Tenant: ten, Table: t.Name, Kind: KSRow, PK: oldPK})
 		if moved {
 			add(WriteKey{Tenant: ten, Table: t.Name, Kind: KSRow, PK: newPK})

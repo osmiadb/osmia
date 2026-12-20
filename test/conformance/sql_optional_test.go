@@ -548,16 +548,16 @@ func TestOptionalAndArrayReadsOfThePrimaryKeyConflictOnlyOnTheirRows(t *testing.
 			write    string
 			conflict bool
 		}{
-			{"SELECT id FROM tasks WHERE has(ARRAY[1, 3], id)", nil, "UPDATE tasks SET title = 'z' WHERE id = 5", false},
-			{"SELECT id FROM tasks WHERE has(ARRAY[1, 3], id)", nil, "UPDATE tasks SET title = 'z' WHERE id = 3", true},
-			{"SELECT id FROM tasks WHERE has(NULL, id)", nil, "UPDATE tasks SET title = 'z' WHERE id = 5", false},
-			{"SELECT id FROM tasks WHERE OPTIONAL (id = $id)", params{"id": int64Value(1)}, "UPDATE tasks SET title = 'z' WHERE id = 5", false},
-			{"SELECT id FROM tasks WHERE OPTIONAL (id = $id)", params{"id": int64Value(1)}, "UPDATE tasks SET title = 'z' WHERE id = 1", true},
-			{"SELECT id FROM tasks WHERE has(ARRAY[1, 3], id) AND id > 0 AND status = 'open'", nil, "UPDATE tasks SET title = 'z' WHERE id = 5", false},
+			{"SELECT id FROM tasks WHERE has(ARRAY[1, 3], id)", nil, "UPDATE tasks SET title = 'z0' WHERE id = 5", false},
+			{"SELECT id FROM tasks WHERE has(ARRAY[1, 3], id)", nil, "UPDATE tasks SET title = 'z1' WHERE id = 3", true},
+			{"SELECT id FROM tasks WHERE has(NULL, id)", nil, "UPDATE tasks SET title = 'z2' WHERE id = 5", false},
+			{"SELECT id FROM tasks WHERE OPTIONAL (id = $id)", params{"id": int64Value(1)}, "UPDATE tasks SET title = 'z3' WHERE id = 5", false},
+			{"SELECT id FROM tasks WHERE OPTIONAL (id = $id)", params{"id": int64Value(1)}, "UPDATE tasks SET title = 'z4' WHERE id = 1", true},
+			{"SELECT id FROM tasks WHERE has(ARRAY[1, 3], id) AND id > 0 AND status = 'open'", nil, "UPDATE tasks SET title = 'z5' WHERE id = 5", false},
 			{having, nil, "INSERT INTO log (id) VALUES (1)", false},
 			{having, params{"n": int64Value(0)}, "INSERT INTO log (id) VALUES (2)", true},
-			{update, params{"id": int64Value(3)}, "UPDATE tasks SET title = 'z' WHERE id = 3", true},
-			{update, params{"id": int64Value(3)}, "UPDATE tasks SET title = 'z' WHERE id = 4", false},
+			{update, params{"id": int64Value(3)}, "UPDATE tasks SET title = 'z6' WHERE id = 3", true},
+			{update, params{"id": int64Value(3)}, "UPDATE tasks SET title = 'z7' WHERE id = 4", false},
 		} {
 			tx := cl.begin(t, &osmiav1.BeginTx{})
 			tx.run(t, named(tc.sql, tc.params))

@@ -7,6 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -60,7 +61,7 @@ func (r *writeRun) triggerSchedule(p *plan.TriggerSchedule, env *bind.Env) (Resu
 		return Result{}, err
 	}
 	access.WroteStream(r.tx, s.StreamRef)
-	res := Result{Count: 1}
+	res := Result{Count: 1, ChangedCount: opt.Some[uint64](1)}
 	if ret != nil {
 		if err := ret.add(values, env); err != nil {
 			return Result{}, err

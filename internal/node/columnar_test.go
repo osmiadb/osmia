@@ -735,6 +735,28 @@ func TestARewriteOnAFullDiskLetsGoOfItsOldFileAtOnce(t *testing.T) {
 	}
 }
 
+// TestUnchangedUpdateDoesNotMarkSealedPart seals a file, runs an UPDATE that
+// changes no stored value, verifies the file stays unmarked, and confirms a
+// subsequent changing UPDATE marks those rows.
+func TestUnchangedUpdateDoesNotMarkSealedPart(t *testing.T) {
+	c := openColNode(t)
+	tns, shards := c.tenants(1, true)
+	tn, sh := tns[0], shards[0]
+	c.insert(tn, 0, 100)
+	c.run()
+	if got := parts(sh)[0].Meta.GetMarkedRows(); got != 0 {
+		t.Fatalf("after seal the file has %d marked rows, want 0", got)
+	}
+	c.exec(tn, "UPDATE facts SET v = v WHERE id < 25")
+	if got := parts(sh)[0].Meta.GetMarkedRows(); got != 0 {
+		t.Fatalf("after no-op UPDATE the file has %d marked rows, want 0", got)
+	}
+	c.exec(tn, "UPDATE facts SET v = v + 1 WHERE id < 25")
+	if got := parts(sh)[0].Meta.GetMarkedRows(); got != 25 {
+		t.Fatalf("after changing UPDATE the file has %d marked rows, want 25", got)
+	}
+}
+
 // syncCatalog brings the catalog of each Data Shard to the version of the
 // meta catalog.
 func (c *colNode) syncCatalog() error {

@@ -10,8 +10,8 @@
 //     "milestone" (other than "GitHub milestone"), such as "5 から" or
 //     "[4：テナント](#milestone-4テナント)".
 //
-// The Markdown files are the files *.md in the root of the repository, under
-// docs, and under .agents/skills. A line in a fenced code block does not change. "Milestone 1 つ"
+// The Markdown files are the files *.md in the root of the repository and
+// under docs. A line in a fenced code block does not change. "Milestone 1 つ"
 // counts milestones in Japanese and names no milestone, so a number followed
 // by "つ" does not change.
 //
@@ -158,7 +158,7 @@ func renumber(root string, from int, stdout io.Writer) error {
 }
 
 // markdownFiles returns the slash-separated paths of the Markdown files in the
-// root, under docs, and under .agents/skills, in sorted order.
+// root and under docs, in sorted order.
 func markdownFiles(root string) ([]string, error) {
 	top, err := filepath.Glob(filepath.Join(root, "*.md"))
 	if err != nil {
@@ -168,34 +168,22 @@ func markdownFiles(root string) ([]string, error) {
 	for _, p := range top {
 		out = append(out, filepath.Base(p))
 	}
-	walk := func(sub string, optional bool) error {
-		dir := filepath.Join(root, filepath.FromSlash(sub))
-		if optional {
-			if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
-				return nil
-			} else if err != nil {
-				return err
-			}
+	docsDir := filepath.Join(root, "docs")
+	err = filepath.WalkDir(docsDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
 		}
-		return filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if !d.IsDir() && strings.HasSuffix(p, ".md") {
+			rel, err := filepath.Rel(root, p)
 			if err != nil {
 				return err
 			}
-			if !d.IsDir() && strings.HasSuffix(p, ".md") {
-				rel, err := filepath.Rel(root, p)
-				if err != nil {
-					return err
-				}
-				out = append(out, filepath.ToSlash(rel))
-			}
-			return nil
-		})
-	}
-	if err := walk("docs", false); err != nil {
+			out = append(out, filepath.ToSlash(rel))
+		}
+		return nil
+	})
+	if err != nil {
 		return nil, fmt.Errorf("list the documents under docs: %w", err)
-	}
-	if err := walk(".agents/skills", true); err != nil {
-		return nil, fmt.Errorf("list the documents under .agents/skills: %w", err)
 	}
 	slices.Sort(out)
 	return out, nil

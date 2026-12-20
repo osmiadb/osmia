@@ -163,59 +163,61 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Check that no compiled binary is tracked
-        run: |
-          set -euo pipefail
-          bad=$(git ls-files -z | xargs -0 -r file --no-pad --mime-type -- | awk -F': ' '
-            {
-              mime = $NF
-              if (mime ~ /^application\/(x-executable|x-pie-executable|x-sharedlib|x-object|x-archive|x-mach-binary|x-dosexec|vnd\.microsoft\.portable-executable|wasm)$/) {
-                print $0
-              }
-            }
-          ')
-          if [ -n "$bad" ]; then
-            echo "compiled binaries must not be committed:" >&2
-            printf '%s\n' "$bad" >&2
-            exit 1
-          fi
       - uses: ./.github/actions/go
         with:
           kind: static
-      - name: Build, check generated outputs, and check the documents
+      - id: golangci-lint-version
+        name: Read golangci-lint version from mise.toml
         run: |
           set -euo pipefail
-          bad=$(gofmt -l . | grep -v '/testdata/' || true)
-          if [ -n "$bad" ]; then
-            echo "unformatted Go files:" >&2
-            printf '%s\n' "$bad" >&2
+          version=$(sed -nE 's/^golangci-lint[[:space:]]*=[[:space:]]*"([^"]+)"/\1/p' mise.toml)
+          if [ -z "$version" ]; then
+            echo "::error::could not read golangci-lint version from mise.toml"
             exit 1
           fi
-          go vet -printf -printf.funcs=github.com/osmiadb/osmia/internal/dberr.Sprintf ./internal/...
-          go build -trimpath -o bin/osmia ./cmd/osmia
-          go tool buf lint
-          go tool buf build
-          go run ./tools/defgen -check
-          go run ./tools/doccheck
-          go run ./tools/doccheck -sql
+          if [ "$(printf '%s\n' "$version" | wc -l)" -ne 1 ]; then
+            echo "::error::found multiple golangci-lint versions in mise.toml"
+            exit 1
+          fi
+          case "$version" in
+            v*) ;;
+            *) version="v$version" ;;
+          esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - id: golangci-lint-bin
+        name: Restore cached golangci-lint binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/bin/golangci-lint
+          key: golangci-lint-bin-${{ steps.golangci-lint-version.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
+      - if: steps.golangci-lint-bin.outputs.cache-hit != 'true'
+        name: Install golangci-lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: ${{ steps.golangci-lint-version.outputs.version }}
+          install-only: true
+          skip-cache: true
+      - if: steps.golangci-lint-bin.outputs.cache-hit != 'true'
+        name: Save golangci-lint binary to cache path
+        run: |
+          mkdir -p ~/.local/bin
+          cp "$(command -v golangci-lint)" ~/.local/bin/golangci-lint
+      - name: Run offline static gate
         env:
-          CGO_ENABLED: "0"
-      - name: Check that the state machine and adjudicator are deterministic, and that the product starts goroutines only in internal/background
-        run: go run ./tools/detcheck ./internal/... ./cmd/...
-      - name: Check the same in the test-only build
-        run: go run ./tools/detcheck ./internal/... ./cmd/...
-        env:
-          GOFLAGS: -tags=osmiatest
-      - name: Run static analyzer and tool tests
-        run: go test -count=1 ./tools/...
-      - name: Check that test code writes no wait by hand
-        run: go run ./tools/testcheck ./...
-      - name: Check that the test code of the test-only build writes no wait by hand
-        run: go run ./tools/testcheck ./...
-        env:
-          GOFLAGS: -tags=osmiatest
-      - name: Check workflow action pinning, permissions, and script safety
-        run: go run ./tools/pincheck
+          EXPECTED_GOLANGCI_LINT_VERSION: ${{ steps.golangci-lint-version.outputs.version }}
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          actual=$(golangci-lint version)
+          echo "$actual"
+          want="${EXPECTED_GOLANGCI_LINT_VERSION#v}"
+          case "$actual" in
+            *" $want "*) ;;
+            *)
+              echo "::error::golangci-lint version mismatch: want $want, got: $actual"
+              exit 1
+              ;;
+          esac
+          ./scripts/gate.sh
       # govulncheck reads the versions of the dependencies from go.mod: a
       # user of the module builds it with those versions.
       - name: Check the dependencies of the module for known vulnerabilities
@@ -264,36 +266,6 @@ jobs:
                 breaking:
                   use:
                     - PACKAGE
-      - name: Check the direction of the dependencies between the packages under internal
-        run: go run ./tools/archcheck
-      - name: Check the external module allowlist of the binary
-        run: go run ./tools/depcheck
-      - name: Check that errors and log lines are built from no data value
-        run: go run ./tools/msgcheck ./...
-      - name: Check that errors and log lines of the test-only build are built from no data value
-        run: go run ./tools/msgcheck ./...
-        env:
-          GOFLAGS: -tags=osmiatest
-      - name: Check that opt.Val uses no pointer, func, chan, map, or interface type
-        run: go run ./tools/optcheck ./...
-      - name: Check the same in the test-only build
-        run: go run ./tools/optcheck ./...
-        env:
-          GOFLAGS: -tags=osmiatest
-      # The cache of the linter is a part of the cache of this kind of job, so
-      # the action of the linter keeps no cache of its own.
-      - name: Lint
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
-        with:
-          version: v2.15.0
-          args: ./...
-          skip-cache: true
-      - name: Lint the test-only build
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
-        with:
-          version: v2.15.0
-          args: --build-tags osmiatest ./...
-          skip-cache: true
 
   # test runs the package tests of the test-only build once, in a fixed
   # order. The conformance tests have a job of their own. The job runs the

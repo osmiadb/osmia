@@ -36,8 +36,10 @@
 // In the test helpers, internal/testkit and the *test packages, whose code
 // the tests run, it reports a goroutine (a go statement, sync.WaitGroup.Go,
 // or errgroup.Group.Go/TryGo), a select with two or more channel cases,
-// reflect.Select, and randomness that no seed of the test fixes (a
-// package-level function of math/rand or math/rand/v2 other than a
+// reflect.Select, clock or deadline calls (time.* and
+// context.WithTimeout*/WithDeadline*, except in internal/testkit/leakcheck and
+// internal/testkit/procrunner), and randomness that no seed of the test fixes
+// (a package-level function of math/rand or math/rand/v2 other than a
 // constructor, crypto/rand, maphash.MakeSeed, or uuid.New*), unless a
 // //detcheck:allow gives the reason. A helper such as
 // internal/testkit/testworkers or internal/journal/journaltest runs

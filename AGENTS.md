@@ -30,7 +30,7 @@
 * To design a milestone and split it into task issues, follow [`plan-milestone`](.agents/skills/plan-milestone/SKILL.md).
 * To coordinate workers across the task issues of a milestone, follow [`run-milestone`](.agents/skills/run-milestone/SKILL.md).
 * To implement a task issue, follow [`work-task`](.agents/skills/work-task/SKILL.md). When the design in a task issue does not fit the code cleanly, stop and report why instead of adding a workaround.
-* To review the diff of a pull request, follow [`review-code`](.agents/skills/review-code/SKILL.md). It judges only what the diff adds.
+* To review the diff of a pull request, follow [`review-code`](.agents/skills/review-code/SKILL.md). It judges what the diff changes and the cohesion of every touched package boundary and receiver type.
 
 ## Rules for code
 
@@ -58,8 +58,8 @@ The three principles below shape the code. Each one gives its reason.
    * Why: behind a narrow boundary, a reader checks an invariant in one package. In a hub, many places change the state, so no one place can check it. A pass-through adds a name to learn and hides nothing.
 3. Enforce rules with the compiler and small local tools.
    * Prefer a type, an exhaustive `switch`, or a generated list to a check that runs later.
-   * When a rule needs a tool, keep the tool small. It reads one package at a time.
-   * Do not write a large analyzer that follows data across packages.
+   * When a rule needs a tool, keep the tool small. It reads one package at a time via `go/ast` and `go/types`.
+   * Do not write a large analyzer that follows data across packages. `tools/detcheck`'s `go/analysis.Fact` determinism propagation is the sole cross-package exception; all other custom checks operate per-package.
    * Change the code so that a check passes. Do not add a comment that silences a check, unless a rule in this file allows that comment.
    * Why: the compiler is fast and gives no false reports. A large analyzer is slow, gives false reports, and needs its own care. Comments that silence a check grow until the check means nothing.
 

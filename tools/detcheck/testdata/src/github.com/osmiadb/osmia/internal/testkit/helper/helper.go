@@ -4,6 +4,7 @@
 package helper
 
 import (
+	"context"
 	crand "crypto/rand"
 	"hash/maphash"
 	"maps"
@@ -12,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 	"uuid"
 
 	"golang.org/x/sync/errgroup"
@@ -72,6 +74,33 @@ func Draw() {
 	_ = uuid.NewV4()       // want `a test helper calls uuid.NewV4`
 	//detcheck:allow the token only names a file of the test
 	_, _ = crand.Read(buf)
+}
+
+func ClockAndDeadlines(ctx context.Context) {
+	t := time.Now()             // want `a test helper uses time.Now, which reads or waits on the clock`
+	_ = time.Since(t)           // want `a test helper uses time.Since, which reads or waits on the clock`
+	_ = time.Until(t)           // want `a test helper uses time.Until, which reads or waits on the clock`
+	_ = time.After(time.Second) // want `a test helper uses time.After, which reads or waits on the clock`
+	_ = time.AfterFunc(time.Second, func() {}) // want `a test helper uses time.AfterFunc, which reads or waits on the clock`
+	_ = time.NewTimer(time.Second)             // want `a test helper uses time.NewTimer, which reads or waits on the clock`
+	_ = time.NewTicker(time.Second)            // want `a test helper uses time.NewTicker, which reads or waits on the clock`
+	_ = time.Tick(time.Second)                 // want `a test helper uses time.Tick, which reads or waits on the clock`
+	time.Sleep(time.Second)                    // want `a test helper uses time.Sleep, which reads or waits on the clock`
+	nowFn := time.Now                          // want `a test helper uses time.Now, which reads or waits on the clock`
+	_ = nowFn
+	//detcheck:allow safety cap for a live run
+	ctx, cancel := context.WithTimeoutCause(ctx, time.Second, nil)
+	cancel()
+	_, c1 := context.WithTimeoutCause(ctx, time.Second, nil) // want `a test helper uses context.WithTimeoutCause, which sets a deadline or timeout timer`
+	c1()
+	_, c2 := context.WithTimeout(ctx, time.Second) // want `a test helper uses context.WithTimeout, which sets a deadline or timeout timer`
+	c2()
+	_, c3 := context.WithDeadline(ctx, time.Time{}) // want `a test helper uses context.WithDeadline, which sets a deadline or timeout timer`
+	c3()
+	_, c4 := context.WithDeadlineCause(ctx, time.Time{}, nil) // want `a test helper uses context.WithDeadlineCause, which sets a deadline or timeout timer`
+	c4()
+	wtFn := context.WithTimeout // want `a test helper uses context.WithTimeout, which sets a deadline or timeout timer`
+	_ = wtFn
 }
 
 func Stale() {

@@ -18,6 +18,9 @@ func TestDefaultRulesSatisfyArchitecturalInvariants(t *testing.T) {
 	if err := validateRules(defaultRules); err != nil {
 		t.Fatalf("validateRules(defaultRules): %v", err)
 	}
+	if _, dups := mergeComponentSets(defaultComponentSets); len(dups) > 0 {
+		t.Fatalf("duplicate component rules: %v", dups)
+	}
 
 	// Only Query Processor, Adjudicator, node, delivery, and outbox may depend on commitrequest.
 	for name, comp := range defaultRules.Components {
@@ -1123,14 +1126,57 @@ func TestEffectiveExternalMayUseAndNodeEnvelope(t *testing.T) {
 		t.Errorf("carved node/internal/diskmon violations = %q, want none", got)
 	}
 
-	// Positive: shrinking node's MayUse passes.
+	// Negative: shrinking node's MayUse without removing the envelope entries fails.
 	shrunk := defaultRules
 	shrunk.Components = maps.Clone(defaultRules.Components)
 	nodeComp := shrunk.Components["node"]
+	removed := slices.Clone(nodeComp.MayUse[len(nodeComp.MayUse)-2:])
 	nodeComp.MayUse = slices.Clone(nodeComp.MayUse[:len(nodeComp.MayUse)-2])
 	shrunk.Components["node"] = nodeComp
-	if got := externalEnvelopeViolations(shrunk, "node", nodeExternalEnvelope); len(got) > 0 {
-		t.Errorf("shrunk node violations = %q, want none", got)
+	var wantStale []string
+	for _, target := range nodeExternalEnvelope {
+		if slices.Contains(removed, target) {
+			wantStale = append(wantStale, fmt.Sprintf("component %q envelope contains stale entry %q; remove it from the envelope", "node", target))
+		}
+	}
+	if got := externalEnvelopeViolations(shrunk, "node", nodeExternalEnvelope); !slices.Equal(got, wantStale) {
+		t.Errorf("shrunk node violations = %q, want %q", got, wantStale)
+	}
+
+	// Negative: duplicate envelope entry fails.
+	dupEnv := append(slices.Clone(nodeExternalEnvelope), nodeExternalEnvelope[0])
+	wantDup := []string{fmt.Sprintf("component %q envelope lists %q more than once", "node", nodeExternalEnvelope[0])}
+	if got := externalEnvelopeViolations(defaultRules, "node", dupEnv); !slices.Equal(got, wantDup) {
+		t.Errorf("duplicate envelope violations = %q, want %q", got, wantDup)
+	}
+
+	// Negative: widening adjudicator, server, or queryprocessor external MayUse
+	// fails through hubExternalEnvelopes.
+	for _, tc := range []struct {
+		hub      string
+		edge     string
+		envelope []string
+	}{
+		{hub: "adjudicator", edge: "format/shardmap", envelope: adjudicatorExternalEnvelope},
+		{hub: "server", edge: "commitrequest", envelope: serverExternalEnvelope},
+		{hub: "queryprocessor", edge: "queryprocessor/ddl", envelope: queryprocessorExternalEnvelope},
+	} {
+		w := withEdge(tc.hub, tc.edge, false)
+		wantErr := []string{fmt.Sprintf("component %q effective external MayUse includes %q, which is outside the allowed envelope", tc.hub, tc.edge)}
+		if got := externalEnvelopeViolations(w, tc.hub, tc.envelope); !slices.Equal(got, wantErr) {
+			t.Errorf("widened %s violations = %q, want %q", tc.hub, got, wantErr)
+		}
+	}
+}
+
+func TestMergeComponentSetsDetectsDuplicates(t *testing.T) {
+	_, dups := mergeComponentSets([]componentSet{
+		{name: "alpha", components: map[string]Component{"node": {}}},
+		{name: "beta", components: map[string]Component{"node": {}}},
+	})
+	want := []string{`component "node" is registered in both alpha and beta`}
+	if !slices.Equal(dups, want) {
+		t.Errorf("mergeComponentSets dups = %q, want %q", dups, want)
 	}
 }
 

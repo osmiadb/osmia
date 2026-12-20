@@ -165,3 +165,29 @@ func TestOutputFailure(t *testing.T) {
 		t.Errorf("doccheck = %d, stderr %q; want %d and the write error", code, stderr.String(), exitError)
 	}
 }
+
+func TestSkillFilesForbidHardcodedMilestoneNumbers(t *testing.T) {
+	root := writeTree(t, map[string]string{
+		".agents/skills/work-task/SKILL.md":   "# Work\nOsmiaDB is pre-release until Milestone 38.\nNo digit in milestone prose.\n```\nMilestone 12\n```\nAvoid milestone 38 and Milestone #38 and milestone#12.\n",
+		".agents/skills/plan-milestone/ok.md": "# Plan\nPlan the milestone cleanly.\n",
+		"docs/roadmap.md":                     "## Milestone 4\n",
+	})
+	code, stdout, _ := runDoccheck(root)
+	want := `.agents/skills/work-task/SKILL.md:2: skill file must not hardcode "Milestone 38"
+.agents/skills/work-task/SKILL.md:5: skill file must not hardcode "Milestone 12"
+.agents/skills/work-task/SKILL.md:7: skill file must not hardcode "milestone 38"
+`
+	if code != exitBroken || stdout != want {
+		t.Errorf("doccheck = %d, stdout %q; want %d, %q", code, stdout, exitBroken, want)
+	}
+	rootHash := writeTree(t, map[string]string{
+		".agents/skills/work-task/SKILL.md": "See Milestone #38.\nAlso milestone#12.\n",
+	})
+	codeHash, stdoutHash, _ := runDoccheck(rootHash)
+	wantHash := `.agents/skills/work-task/SKILL.md:1: skill file must not hardcode "Milestone #38"
+.agents/skills/work-task/SKILL.md:2: skill file must not hardcode "milestone#12"
+`
+	if codeHash != exitBroken || stdoutHash != wantHash {
+		t.Errorf("doccheck hash = %d, stdout %q; want %d, %q", codeHash, stdoutHash, exitBroken, wantHash)
+	}
+}

@@ -76,7 +76,6 @@ linters:
             - "!**/internal/adjudicator/history.go"
             - "!**/internal/adjudicator/internal/kvcache/kvcache.go"
             - "!**/internal/adjudicator/internal/ring/ring.go"
-            - "!**/internal/adjudicator/streams.go"
           deny:
             - pkg: unsafe
               desc: unsafe is restricted to generated protobuf packages and explicit layout-accounting files

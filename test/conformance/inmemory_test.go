@@ -32,6 +32,9 @@ const quickLifetime = 5 * time.Second
 // warn line, which says that it does not persist data, and it writes no file.
 func TestInMemoryStartsQuicklyWarnsAndWritesNoFiles(t *testing.T) {
 	parallel(t)
+	// Reserve admission before starting the timer so queue wait time is not
+	// counted as server startup and shutdown latency.
+	admission.AdmitWeight(t, serverWeight(false))
 	start := osClock.Now()
 	s := startServer(t)
 	if code := s.stop(t); code != 0 {

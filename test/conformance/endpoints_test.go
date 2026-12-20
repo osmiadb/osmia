@@ -318,6 +318,9 @@ func TestEndpointsMetricsHaveTheProcessMetrics(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("the server returns the metrics of the process only on Linux")
 	}
+	// Reserve admission before capturing before so queue wait time does not
+	// widen the bracket around process_start_time_seconds.
+	admission.AdmitWeight(t, serverWeight(false))
 	before := osClock.Now()
 	s := startServer(t)
 	families := endpointsScrape(t, s)

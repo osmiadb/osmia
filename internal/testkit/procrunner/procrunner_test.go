@@ -399,8 +399,11 @@ func TestAdmissionBroadcastPreventsLostWakeup(t *testing.T) {
 		}
 		a.release("heavy")
 		wg.Wait()
-		if !slices.Equal(order, []string{"heavy", "light1", "light2", "light3"}) {
-			t.Fatalf("after heavy released, got %q, want [heavy light1 light2 light3]", order)
+		if len(order) != 4 || order[0] != "heavy" {
+			t.Fatalf("after heavy released, got %q, want heavy first followed by the three light waiters", order)
+		}
+		if got := slices.Sorted(slices.Values(order[1:])); !slices.Equal(got, []string{"light1", "light2", "light3"}) {
+			t.Fatalf("after heavy released, light waiters = %q, want [light1 light2 light3]", got)
 		}
 	})
 }
@@ -450,9 +453,57 @@ func TestAdmissionFIFOPreventsHeavyWaiterStarvation(t *testing.T) {
 		}
 		a.release("heavy-clamped")
 		wg.Wait()
-		if !slices.Equal(order, []string{"heavy-clamped", "light-a", "light-b", "light-c"}) {
-			t.Fatalf("got %q, want FIFO order [heavy-clamped light-a light-b light-c]", order)
+		// The three light waiters all fit concurrently once heavy-clamped
+		// releases, so their post-acquire record() calls can interleave.
+		if len(order) != 4 || order[0] != "heavy-clamped" {
+			t.Fatalf("got %q, want heavy-clamped first followed by the three light waiters", order)
 		}
+		if got := slices.Sorted(slices.Values(order[1:])); !slices.Equal(got, []string{"light-a", "light-b", "light-c"}) {
+			t.Fatalf("light waiters = %q, want [light-a light-b light-c]", got)
+		}
+	})
+}
+
+func TestAdmissionServesWaitersInFIFOOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const budget = 12
+		a := NewAdmission(budget)
+		if !a.acquire("holder", budget) {
+			t.Fatal("holder did not acquire budget")
+		}
+		var mu sync.Mutex
+		var order []string
+		record := func(name string) {
+			mu.Lock()
+			order = append(order, name)
+			mu.Unlock()
+		}
+		var wg sync.WaitGroup
+		// Each waiter requires the full budget so only the head ticket can
+		// enter on each release, making the recorded order strictly FIFO.
+		for _, name := range []string{"first", "second", "third"} {
+			wg.Go(func() {
+				a.acquire(name, budget)
+				record(name)
+			})
+			synctest.Wait()
+		}
+		a.release("holder")
+		synctest.Wait()
+		if !slices.Equal(order, []string{"first"}) {
+			t.Fatalf("after holder released, got %q, want [first]", order)
+		}
+		a.release("first")
+		synctest.Wait()
+		if !slices.Equal(order, []string{"first", "second"}) {
+			t.Fatalf("after first released, got %q, want [first second]", order)
+		}
+		a.release("second")
+		wg.Wait()
+		if !slices.Equal(order, []string{"first", "second", "third"}) {
+			t.Fatalf("after second released, got %q, want [first second third]", order)
+		}
+		a.release("third")
 	})
 }
 

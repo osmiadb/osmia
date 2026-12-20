@@ -27,7 +27,7 @@ type sortedTxn struct {
 	reads   int
 }
 
-func (*sortedTxn) Columnar() (txn.Columnar, bool) { return nil, false }
+func (*sortedTxn) Columnar() (txn.Columnar, bool, error) { return nil, false, nil }
 func (*sortedTxn) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
 	return false, nil
 }

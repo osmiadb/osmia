@@ -80,7 +80,7 @@ func (s *state) Lookup(key []byte) ([]byte, bool, error)        { return s.get(k
 func (s *state) Require(txn.Precondition)                       {}
 func (s *state) Truncated(*catalog.Table, tenant.Key)           {}
 func (s *state) HasTruncated(catalog.ObjectID, tenant.Key) bool { return false }
-func (s *state) Columnar() (txn.Columnar, bool)                 { return nil, false }
+func (s *state) Columnar() (txn.Columnar, bool, error)          { return nil, false, nil }
 func (s *state) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
 	return false, nil
 }

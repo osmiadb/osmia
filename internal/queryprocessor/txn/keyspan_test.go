@@ -77,7 +77,7 @@ func TestADeleteWithNoUpperBoundHidesEveryLaterKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	tx.writes.delRanges(deletion{ranges: []KeySpan{NewUnboundedSpan([]byte("\x7fm"))}})
-	over := writesOver{t: tx, state: tx.snapshot}
+	over := writesOver{t: tx, state: tx.Snapshot()}
 	for key, want := range map[string]bool{"\x7fa": true, "\x7fy": false, "\x7fz": false, "\x7f\xff": false} {
 		if _, found, err := over.Get([]byte(key)); err != nil || found != want {
 			t.Errorf("Get(%q) after the delete from \\x7fm on: found %t, %v, want %t", key, found, err, want)
@@ -423,7 +423,7 @@ func TestAReadOfAWriteReturnsACopy(t *testing.T) {
 	if err := tx.Put([]byte("\x7fk"), []byte("value")); err != nil {
 		t.Fatal(err)
 	}
-	v, found, err := writesOver{t: tx, state: tx.snapshot}.Get([]byte("\x7fk"))
+	v, found, err := writesOver{t: tx, state: tx.Snapshot()}.Get([]byte("\x7fk"))
 	if err != nil || !found {
 		t.Fatalf("Get: %q, %t, %v", v, found, err)
 	}

@@ -170,10 +170,10 @@ type idempotencyRecord struct {
 // it. Each statement of the transaction reads and writes through it. A Tx is
 // not safe for concurrent use.
 type Tx struct {
-	snapshot Snapshot
+	snapshot snapshotGate
 	// sharedSnapshot is the pinned Shard 0 snapshot for reading SHARED tables
-	// in a tenanted transaction, or nil when unused.
-	sharedSnapshot Snapshot
+	// in a tenanted transaction, or zero when unused.
+	sharedSnapshot snapshotGate
 	// sharedTables caches whether a table ID in the snapshot's catalog is
 	// declared SHARED.
 	sharedTables map[catalog.ObjectID]bool
@@ -219,8 +219,8 @@ func NewWithShared(s, shared Snapshot, lead Leader, req *account.Request) *Tx {
 	}
 	acct := req.Transaction(check)
 	return &Tx{
-		snapshot:       s,
-		sharedSnapshot: shared,
+		snapshot:       snapshotGate{s: s},
+		sharedSnapshot: snapshotGate{s: shared},
 		acct:           acct,
 		writes:         newKVWriteOverlay(acct),
 		occ:            occReadSet{reads: readSet{acct: acct}},
@@ -231,50 +231,6 @@ func NewWithShared(s, shared Snapshot, lead Leader, req *account.Request) *Tx {
 }
 
 var _ Columnar = (*Tx)(nil)
-
-// Columnar returns the columnar projection of the state that t reads, and
-// false when its snapshot has none.
-func (t *Tx) Columnar() (Columnar, bool) {
-	if _, ok := t.snapshot.Columnar(); !ok {
-		return nil, false
-	}
-	return t, true
-}
-
-// ColumnarView returns the projection of the snapshot that t reads, which
-// holds the rows of the tenant kt of the table tableID, and false when the
-// snapshot has none, when the table is SHARED, or when t wrote a key of the
-// catalog: the statements of t then read tables whose definitions can
-// differ from the definitions of the projection.
-func (t *Tx) ColumnarView(tableID ids.ObjectID, kt keyspace.Tenant) (ColumnarReader, bool, error) {
-	cr, ok := t.snapshot.Columnar()
-	if !ok || t.schema.wroteCatalog {
-		return nil, false, nil
-	}
-	prefix, err := tablekey.TableRowPrefix(tableID, kt)
-	if err != nil {
-		return nil, false, err
-	}
-	if shared, err := t.isSharedKey(prefix); err != nil || shared {
-		return nil, false, err
-	}
-	return cr, true, nil
-}
-
-// Projected reports whether the projection of the snapshot that t reads
-// holds a file of the table tableID, as ColumnarView gives it. It fails
-// when the projection fails to read the files.
-func (t *Tx) Projected(tableID ids.ObjectID) (bool, error) {
-	cr, ok, err := t.ColumnarView(tableID, keyspace.NoTenant())
-	if err != nil || !ok {
-		return false, err
-	}
-	proj, err := cr.TableProjection(tableID)
-	if err != nil {
-		return false, err
-	}
-	return len(proj.Parts()) > 0, nil
-}
 
 // Written calls fn with each key from lower up to upper that t wrote, in the
 // order of the keys, with whether the write deletes the key. An upper that
@@ -323,16 +279,16 @@ func (t *Tx) RemainingReadRecord() int64 {
 func (t *Tx) Tenant() tenant.Key { return t.acct.Request().Tenant() }
 
 // Snapshot returns the snapshot that t reads.
-func (t *Tx) Snapshot() Snapshot { return t.snapshot }
+func (t *Tx) Snapshot() Snapshot { return t.snapshot.unguarded() }
 
 // SharedSnapshot returns the pinned Shard 0 snapshot that t reads SHARED
 // tables from, or nil when t has none.
-func (t *Tx) SharedSnapshot() Snapshot { return t.sharedSnapshot }
+func (t *Tx) SharedSnapshot() Snapshot { return t.sharedSnapshot.unguarded() }
 
 // isSharedKey reports whether key belongs to table data of a SHARED table
 // when t has a pinned Shard 0 snapshot.
 func (t *Tx) isSharedKey(key []byte) (bool, error) {
-	if t.sharedSnapshot == nil {
+	if !t.sharedSnapshot.present() {
 		return false, nil
 	}
 	tid, ok := keyroute.RowDataTable(key)
@@ -361,7 +317,7 @@ func (t *Tx) isSharedKey(key []byte) (bool, error) {
 
 // Time returns the transaction time of t: the leader time at which the
 // leader took the snapshot that t reads.
-func (t *Tx) Time() time.Time { return t.snapshot.Taken() }
+func (t *Tx) Time() time.Time { return t.snapshot.taken() }
 
 // BeginStatement makes step the position of the part of the batch that runs,
 // in the order in which the batch runs its parts, such as the index of a
@@ -451,6 +407,10 @@ func (t *Tx) CheckLive() error { return t.acct.Check() }
 // Get returns the value at key, and records the read of key through the
 // source src, or with no source for nil.
 func (t *Tx) Get(src catalog.ReadSource, key []byte) ([]byte, bool, error) {
+	s, ss, err := liveSnapshots(t)
+	if err != nil {
+		return nil, false, err
+	}
 	shared, err := t.isSharedKey(key)
 	if err != nil {
 		return nil, false, err
@@ -459,21 +419,19 @@ func (t *Tx) Get(src catalog.ReadSource, key []byte) ([]byte, bool, error) {
 		if err := t.occ.reads.keyShared(t.step, src, key); err != nil {
 			return nil, false, err
 		}
-		if err := t.acct.Err(); err != nil {
-			return nil, false, err
-		}
-		return t.sharedSnapshot.Get(key)
+		return ss.Get(key)
 	}
 	if err := t.occ.reads.key(t.step, src, key); err != nil {
 		return nil, false, err
 	}
-	return t.Lookup(key)
+	return writesOver{t: t, state: s}.Get(key)
 }
 
 // Lookup returns the value at key: the last write of t at key, or the value
 // at the snapshot when t did not delete a range that holds key.
 func (t *Tx) Lookup(key []byte) ([]byte, bool, error) {
-	if err := t.acct.Err(); err != nil {
+	s, ss, err := liveSnapshots(t)
+	if err != nil {
 		return nil, false, err
 	}
 	shared, err := t.isSharedKey(key)
@@ -481,9 +439,9 @@ func (t *Tx) Lookup(key []byte) ([]byte, bool, error) {
 		return nil, false, err
 	}
 	if shared {
-		return t.sharedSnapshot.Get(key)
+		return ss.Get(key)
 	}
-	return writesOver{t: t, state: t.snapshot}.Get(key)
+	return writesOver{t: t, state: s}.Get(key)
 }
 
 // CatalogBytes returns the size of the catalog as the statements of t read
@@ -491,10 +449,11 @@ func (t *Tx) Lookup(key []byte) ([]byte, bool, error) {
 // that t wrote or deleted in place of those at the snapshot. It records no
 // read.
 func (t *Tx) CatalogBytes() (int64, error) {
-	if err := t.acct.Err(); err != nil {
+	s, err := liveSnapshot(t)
+	if err != nil {
 		return 0, err
 	}
-	_, after, err := t.catalogBytes(t.snapshot, t.snapshot.Catalog())
+	_, after, err := t.catalogBytes(s, s.Catalog())
 	return after, err
 }
 
@@ -530,14 +489,15 @@ func (t *Tx) catalogBytes(s State, v *catalog.Version) (before, after int64, err
 // definitions that t wrote or deleted in place of those at the snapshot. It
 // records no read.
 func (t *Tx) TenantTypes() (int, error) {
-	if err := t.acct.Err(); err != nil {
-		return 0, err
-	}
-	delta, err := t.tenantTypesDelta(t.snapshot)
+	s, err := liveSnapshot(t)
 	if err != nil {
 		return 0, err
 	}
-	n, err := t.snapshot.Catalog().TenantTypes(t.snapshot.Scan)
+	delta, err := t.tenantTypesDelta(s)
+	if err != nil {
+		return 0, err
+	}
+	n, err := s.Catalog().TenantTypes(s.Scan)
 	return n + delta, err
 }
 
@@ -620,7 +580,8 @@ func (o writesOver) Get(key []byte) ([]byte, bool, error) {
 // snapshot past the limit. The statement passes each key through its
 // account, which stops the scan when t fails.
 func (t *Tx) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
-	if err := t.CheckLive(); err != nil {
+	s, ss, err := liveSnapshots(t)
+	if err != nil {
 		return err
 	}
 	shared, err := t.isSharedKey(lower)
@@ -631,19 +592,20 @@ func (t *Tx) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, valu
 		if err := t.occ.reads.spanShared(t.step, src, lower, upper); err != nil {
 			return err
 		}
-		return t.sharedSnapshot.Scan(lower, upper, fn)
+		return ss.Scan(lower, upper, fn)
 	}
 	if err := t.occ.reads.span(t.step, src, lower, upper); err != nil {
 		return err
 	}
-	return writesOver{t: t, state: t.snapshot}.Scan(lower, upper, fn)
+	return writesOver{t: t, state: s}.Scan(lower, upper, fn)
 }
 
 // ScanReverse calls fn with each key from lower up to upper and its value,
 // in the reverse order of the keys, as t reads them, and records the read of
 // the range through the source src, or with no source for nil.
 func (t *Tx) ScanReverse(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
-	if err := t.CheckLive(); err != nil {
+	s, ss, err := liveSnapshots(t)
+	if err != nil {
 		return err
 	}
 	shared, err := t.isSharedKey(lower)
@@ -654,12 +616,12 @@ func (t *Tx) ScanReverse(src catalog.ReadSource, lower, upper []byte, fn func(ke
 		if err := t.occ.reads.spanShared(t.step, src, lower, upper); err != nil {
 			return err
 		}
-		return t.sharedSnapshot.ScanReverse(lower, upper, fn)
+		return ss.ScanReverse(lower, upper, fn)
 	}
 	if err := t.occ.reads.span(t.step, src, lower, upper); err != nil {
 		return err
 	}
-	return writesOver{t: t, state: t.snapshot}.ScanReverse(t.snapshot, lower, upper, fn)
+	return writesOver{t: t, state: s}.ScanReverse(s, lower, upper, fn)
 }
 
 // RecordReadRange records the read of the half-open range [lower, upper)
@@ -732,11 +694,15 @@ type ReadCursor interface {
 // writes of t over the snapshot. It reads the snapshot through one RangeCursor
 // of the snapshot. The caller closes it before t ends.
 func (t *Tx) Cursor() (ReadCursor, error) {
-	c, err := t.snapshot.Cursor()
+	s, err := liveSnapshot(t)
 	if err != nil {
 		return nil, err
 	}
-	return &txCursor{t: t, state: cursorState{State: t.snapshot, c: c}}, nil
+	c, err := s.Cursor()
+	if err != nil {
+		return nil, err
+	}
+	return &txCursor{t: t, state: cursorState{State: s, c: c}}, nil
 }
 
 // txCursor is the Cursor of a Tx.
@@ -746,9 +712,9 @@ type txCursor struct {
 	shared cursor.RangeCursor
 }
 
-func (c *txCursor) sharedCursor() (cursor.RangeCursor, error) {
+func (c *txCursor) sharedCursor(ss Snapshot) (cursor.RangeCursor, error) {
 	if c.shared == nil {
-		sc, err := c.t.sharedSnapshot.Cursor()
+		sc, err := ss.Cursor()
 		if err != nil {
 			return nil, err
 		}
@@ -759,7 +725,8 @@ func (c *txCursor) sharedCursor() (cursor.RangeCursor, error) {
 
 func (c *txCursor) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
 	t := c.t
-	if err := t.CheckLive(); err != nil {
+	_, ss, err := liveSnapshots(t)
+	if err != nil {
 		return err
 	}
 	shared, err := t.isSharedKey(lower)
@@ -767,7 +734,7 @@ func (c *txCursor) LookupRange(lower, upper []byte, fn func(key, value []byte) e
 		return err
 	}
 	if shared {
-		sc, err := c.sharedCursor()
+		sc, err := c.sharedCursor(ss)
 		if err != nil {
 			return err
 		}
@@ -778,7 +745,8 @@ func (c *txCursor) LookupRange(lower, upper []byte, fn func(key, value []byte) e
 
 func (c *txCursor) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
 	t := c.t
-	if err := t.CheckLive(); err != nil {
+	_, ss, err := liveSnapshots(t)
+	if err != nil {
 		return err
 	}
 	shared, err := t.isSharedKey(lower)
@@ -786,7 +754,7 @@ func (c *txCursor) LookupRangeReverse(lower, upper []byte, fn func(key, value []
 		return err
 	}
 	if shared {
-		sc, err := c.sharedCursor()
+		sc, err := c.sharedCursor(ss)
 		if err != nil {
 			return err
 		}
@@ -821,7 +789,8 @@ func (s cursorState) ScanReverse(lower, upper []byte, fn func(key, value []byte)
 // as Scan does, and records no read. It fails at once when t failed before,
 // or held its snapshot past the limit.
 func (t *Tx) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
-	if err := t.CheckLive(); err != nil {
+	s, ss, err := liveSnapshots(t)
+	if err != nil {
 		return err
 	}
 	shared, err := t.isSharedKey(lower)
@@ -829,16 +798,17 @@ func (t *Tx) LookupRange(lower, upper []byte, fn func(key, value []byte) error) 
 		return err
 	}
 	if shared {
-		return t.sharedSnapshot.Scan(lower, upper, fn)
+		return ss.Scan(lower, upper, fn)
 	}
-	return writesOver{t: t, state: t.snapshot}.Scan(lower, upper, fn)
+	return writesOver{t: t, state: s}.Scan(lower, upper, fn)
 }
 
 // LookupRangeReverse calls fn with each key from lower up to upper and its
 // value, in the reverse order of the keys, as ScanReverse does, and records
 // no read.
 func (t *Tx) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
-	if err := t.CheckLive(); err != nil {
+	s, ss, err := liveSnapshots(t)
+	if err != nil {
 		return err
 	}
 	shared, err := t.isSharedKey(lower)
@@ -846,9 +816,9 @@ func (t *Tx) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) 
 		return err
 	}
 	if shared {
-		return t.sharedSnapshot.ScanReverse(lower, upper, fn)
+		return ss.ScanReverse(lower, upper, fn)
 	}
-	return writesOver{t: t, state: t.snapshot}.ScanReverse(t.snapshot, lower, upper, fn)
+	return writesOver{t: t, state: s}.ScanReverse(s, lower, upper, fn)
 }
 
 // reverseScanner scans a state in reverse key order.
@@ -961,14 +931,14 @@ func (o writesOver) Scan(lower, upper []byte, fn func(key, value []byte) error) 
 // bitmap chunk at chunkKey. It fails with TX_TOO_LARGE when the writes of t
 // would grow over WritesMax.
 func (t *Tx) SetBitmapBit(chunkKey []byte, offset uint16) error {
-	return t.writes.editBitmap(chunkKey, offset, true)
+	return editBitmapLive(t, chunkKey, offset, true)
 }
 
 // ClearBitmapBit buffers clearing bit offset (0..4095) in the 4,096-bit forward
 // bitmap chunk at chunkKey. It fails with TX_TOO_LARGE when the writes of t
 // would grow over WritesMax.
 func (t *Tx) ClearBitmapBit(chunkKey []byte, offset uint16) error {
-	return t.writes.editBitmap(chunkKey, offset, false)
+	return editBitmapLive(t, chunkKey, offset, false)
 }
 
 // Put writes value at key. When the writes of t would grow over their
@@ -1110,7 +1080,7 @@ func (t *Tx) Catalog() catalog.Reader {
 }
 
 // CatalogVersion returns the catalog version of the snapshot of t.
-func (t *Tx) CatalogVersion() logentry.LSN { return t.snapshot.Catalog().Version() }
+func (t *Tx) CatalogVersion() logentry.LSN { return t.snapshot.catalogVersion() }
 
 // WroteCatalog reports whether t wrote a key of the catalog. Its statements
 // then read the catalog of the writes of t, which no catalog version names.
@@ -1121,7 +1091,8 @@ func (t *Tx) WroteCatalog() bool { return t.schema.wroteCatalog }
 // Its reads are not reads of t. They fail with the failure of t, as Lookup
 // does.
 func (t *Tx) SnapshotCatalog() catalog.Reader {
-	return txCatalog{t: t, c: t.snapshot.Catalog().Reader(t.snapshot.Get)}
+	s := t.snapshot.unguarded()
+	return txCatalog{t: t, c: s.Catalog().Reader(s.Get)}
 }
 
 // txCatalog is the catalog of a transaction: c, which reads only after the
@@ -1132,14 +1103,14 @@ type txCatalog struct {
 }
 
 func (c txCatalog) Name(ns catalog.ObjectID, name string) (catalog.NameTarget, bool, error) {
-	if err := c.t.acct.Err(); err != nil {
+	if _, err := liveSnapshot(c.t); err != nil {
 		return catalog.NameTarget{}, false, err
 	}
 	return c.c.Name(ns, name)
 }
 
 func (c txCatalog) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bool, error) {
-	if err := c.t.acct.Err(); err != nil {
+	if _, err := liveSnapshot(c.t); err != nil {
 		return nil, false, err
 	}
 	return c.c.Descriptor(id)
@@ -1281,9 +1252,9 @@ func (t *Tx) Close() error {
 		return nil
 	}
 	t.closed = true
-	err := t.snapshot.Close()
-	if t.sharedSnapshot != nil {
-		err = errors.Join(err, t.sharedSnapshot.Close())
+	err := t.snapshot.close()
+	if t.sharedSnapshot.present() {
+		err = errors.Join(err, t.sharedSnapshot.close())
 	}
 	return err
 }

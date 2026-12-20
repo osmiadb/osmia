@@ -66,8 +66,11 @@ func (r *run) colFeed(n *plan.Group, env *bind.Env, left []types.Value, all *gro
 		s, _ = in.Input.(*plan.Scan)
 		cond = in.Cond
 	}
-	if s == nil || !r.columnarScan(s) || !n.InputFoldedPlain || !r.orderFree(n) {
+	if s == nil || !n.InputFoldedPlain || !r.orderFree(n) {
 		return false, nil
+	}
+	if ok, err := r.columnarScan(s); err != nil || !ok {
+		return err != nil, err
 	}
 	hook := &colHook{unordered: true}
 	var where *bind.BatchFilter

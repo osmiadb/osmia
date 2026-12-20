@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -46,7 +47,7 @@ func (c *colTestTxn) LookupRange(lower, upper []byte, fn func(key, value []byte)
 	})
 }
 
-func (c *colTestTxn) Columnar() (txn.Columnar, bool) { return c, true }
+func (c *colTestTxn) Columnar() (txn.Columnar, bool, error) { return c, true, nil }
 
 func (c *colTestTxn) ColumnarView(ids.ObjectID, keyspace.Tenant) (txn.ColumnarReader, bool, error) {
 	return txn.StateReader(c.proj), true, nil
@@ -814,5 +815,38 @@ func TestAKeptSubqueryGivesTheResultOfTheKVStore(t *testing.T) {
 		if n := col.points[keys.TableRow]; n != 0 {
 			t.Errorf("%s reads %d rows by their keys, want the entries of t_e_key alone for its subquery", sql, n)
 		}
+	}
+}
+
+type failingColumnarTxn struct {
+	*pageTestTxn
+	err error
+}
+
+func (f *failingColumnarTxn) Columnar() (txn.Columnar, bool, error) { return nil, false, f.err }
+
+// TestColumnarErrorPropagates verifies that a failure from Txn.Columnar aborts
+// columnar scan selection, filter/group fast paths, bitmap scan, and key-order
+// pagination instead of falling back to the KV Store.
+func TestColumnarErrorPropagates(t *testing.T) {
+	want := dberr.New(reasons.SnapshotExpired, "snapshot expired")
+	kv, _ := colWorld(t, 10, 1, 16, 0)
+	tx := &failingColumnarTxn{pageTestTxn: kv, err: want}
+	for _, sql := range []string{
+		"SELECT id FROM t WHERE v > 1",
+		"SELECT k, count(*) FROM t GROUP BY k",
+		"SELECT id FROM t WHERE k = 1",
+	} {
+		parsed := planSQL(t, kv, sql, nil, false)
+		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+		_, err := Execute(tx, acct, parsed, bind.Values(), &pageTestLeader{})
+		if !errors.Is(err, want) {
+			t.Errorf("%s: Execute = %v, want %v", sql, err, want)
+		}
+	}
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	r := &run{statement: &statement{tx: tx}, acct: acct}
+	if _, err := pageColumnar(r, &plan.Scan{}); !errors.Is(err, want) {
+		t.Errorf("pageColumnar = %v, want %v", err, want)
 	}
 }

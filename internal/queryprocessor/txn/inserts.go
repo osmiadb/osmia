@@ -92,7 +92,7 @@ func (t *Tx) TakeNumber(m commitrequest.Mark, limit uint64) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	n, err := t.alloc.lead.TakeNumber(t.acct.Request().Context(), m, limit, u.floor, t.snapshot.LSN())
+	n, err := t.alloc.lead.TakeNumber(t.acct.Request().Context(), m, limit, u.floor, t.snapshot.lsn())
 	if _, deleted := errors.AsType[commitrequest.CounterDeleted](err); deleted {
 		return 0, errors.Join(dberr.New(reasons.TxConflict, "the transaction committed nothing, because an entry after its snapshot deleted the counter of an AUTO_INCREMENT column, whose numbers the rows of its snapshot can still have; run the transaction again from its begin"), err)
 	}
@@ -189,7 +189,7 @@ func (t *Tx) TakeRowID(tableID catalog.ObjectID, ten keyspace.Tenant) (uint64, e
 		return 0, err
 	}
 	u.internal = true
-	n, err := t.alloc.lead.TakeNumber(t.acct.Request().Context(), m, math.MaxUint64, 0, t.snapshot.LSN())
+	n, err := t.alloc.lead.TakeNumber(t.acct.Request().Context(), m, math.MaxUint64, 0, t.snapshot.lsn())
 	if _, deleted := errors.AsType[commitrequest.CounterDeleted](err); deleted {
 		return 0, errors.Join(dberr.New(reasons.TxConflict, "the transaction committed nothing, because an entry after its snapshot deleted the row ID counter of the table; run the transaction again from its begin"), err)
 	}
@@ -206,7 +206,7 @@ func (t *Tx) TakeRowID(tableID catalog.ObjectID, ten keyspace.Tenant) (uint64, e
 // counter returns the use of the counter of the mark m by t. The first use
 // counts the mark as a write in the account.
 func (t *Tx) counter(m commitrequest.Mark) (*counterUse, error) {
-	if err := t.acct.Err(); err != nil {
+	if err := t.CheckLive(); err != nil {
 		return nil, err
 	}
 	if m.Value != commitrequest.Counter {

@@ -58,16 +58,42 @@ type colHook struct {
 // scan are narrower than every row of a tenant, the caller needs the order
 // of the keys, or a node above holds its rows by the size of the row in the
 // table.
-func (r *run) colScan(s *plan.Scan, hook *colHook, every bool, env *bind.Env) *access.ColumnarScan {
-	col, ok := r.tx.Columnar()
-	if !ok || s.Table.Def.Shared || s.SizedColumns || !every || !s.Unordered && (hook == nil || !hook.unordered) || !r.projected(col, s) {
-		return nil
+func (r *run) colScan(s *plan.Scan, hook *colHook, every bool, env *bind.Env) (*access.ColumnarScan, error) {
+	col, ok, err := r.tx.Columnar()
+	if err != nil || !ok || s.Table.Def.Shared || s.SizedColumns || !every || !s.Unordered && (hook == nil || !hook.unordered) || !r.projected(col, s) {
+		return nil, err
 	}
 	opts := colOpts(col, s, env)
 	if hook != nil {
 		opts.Batch, opts.Zones = hook.batch, hook.zones
 	}
-	return opts
+	return opts, nil
+}
+
+// scanColumnarRows runs the columnar scan for s when colScan selects one, and
+// reports whether it handled the scan.
+func scanColumnarRows(r *run, s *plan.Scan, rng access.Range, hook *colHook, env *bind.Env, fn func(row access.Row, size int) (bool, error)) (bool, error) {
+	opts, err := r.colScan(s, hook, len(rng.Columns) == 0, env)
+	if err != nil || opts == nil {
+		return err != nil, err
+	}
+	return true, access.ScanColumnar(r.tx, r.acct, r.table(s.Table.TableRef), rng, s, opts, func(row access.Row, size int) (bool, error) {
+		more, err := fn(row, size)
+		if err != nil || !more {
+			return false, err
+		}
+		return true, r.acct.Pass(size)
+	})
+}
+
+// pageColumnar returns the columnar projection for key-order pagination of s,
+// or nil when the scan reads the KV Store alone.
+func pageColumnar(r *run, s *plan.Scan) (txn.Columnar, error) {
+	col, ok, err := r.tx.Columnar()
+	if err != nil || !ok || s.Table.Def.Shared || !r.projected(col, s) {
+		return nil, err
+	}
+	return col, nil
 }
 
 // colOpts returns the columns that the scan s reads from the projection of
@@ -85,9 +111,12 @@ func colOpts(col txn.Columnar, s *plan.Scan, env *bind.Env) *access.ColumnarScan
 // bitmap or of every row of a tenant, can read the projection of its table:
 // the table is not SHARED and has a file, and no node above holds its rows
 // by the size of the row in the table.
-func (r *run) columnarScan(s *plan.Scan) bool {
-	col, ok := r.tx.Columnar()
-	return ok && (s.Bitmap != nil || len(s.Range.Columns) == 0) && !s.Table.Def.Shared && !s.SizedColumns && r.projected(col, s)
+func (r *run) columnarScan(s *plan.Scan) (bool, error) {
+	col, ok, err := r.tx.Columnar()
+	if err != nil {
+		return false, err
+	}
+	return ok && (s.Bitmap != nil || len(s.Range.Columns) == 0) && !s.Table.Def.Shared && !s.SizedColumns && r.projected(col, s), nil
 }
 
 // projected reports whether the projection of col holds a file of the
@@ -104,12 +133,12 @@ func (r *run) projected(col txn.Columnar, s *plan.Scan) bool {
 // order of the Row IDs, which an unordered scan of many candidates of the
 // KV Store does not keep, and when a node above holds its rows by the size
 // of the row in the table.
-func (r *run) colBitmap(s *plan.Scan, unordered bool, env *bind.Env) *access.ColumnarScan {
-	col, ok := r.tx.Columnar()
-	if !ok || s.Table.Def.Shared || s.SizedColumns || !unordered && !r.projected(col, s) {
-		return nil
+func (r *run) colBitmap(s *plan.Scan, unordered bool, env *bind.Env) (*access.ColumnarScan, error) {
+	col, ok, err := r.tx.Columnar()
+	if err != nil || !ok || s.Table.Def.Shared || s.SizedColumns || !unordered && !r.projected(col, s) {
+		return nil, err
 	}
-	return colOpts(col, s, env)
+	return colOpts(col, s, env), nil
 }
 
 // batchCols gives the batch terms of a condition the values of a batch of
@@ -279,8 +308,11 @@ func (f *tenantFoldRow) row() []types.Value {
 // caller runs the Filter then.
 func (r *run) colFilter(n *plan.Filter, s *plan.Scan, env *bind.Env, left []types.Value, out emit) (done bool, err error) {
 	cond, hasCond := n.Cond.Get()
-	if !hasCond || !s.Unordered || s.Bitmap != nil || len(left) > 0 || !r.columnarScan(s) {
+	if !hasCond || !s.Unordered || s.Bitmap != nil || len(left) > 0 {
 		return false, nil
+	}
+	if ok, err := r.columnarScan(s); err != nil || !ok {
+		return err != nil, err
 	}
 	f, zones, err := r.batchFilter(s, cond, env)
 	if err != nil {

@@ -61,7 +61,7 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 		fencePre = &pre
 	}
 	if t.writes.empty() && len(t.alloc.counterOrder) == 0 && len(t.events.ops) == 0 && t.fence.transition == (commitrequest.FenceTransition{}) && hasRecord {
-		req = commitrequest.Request{Snapshot: t.snapshot.LSN(), Reads: []commitrequest.Range{commitrequest.Point(rec.Key)}, BaseCatalogVersion: ids.CatalogVersion(t.snapshot.Catalog().Version())}
+		req = commitrequest.Request{Snapshot: t.snapshot.lsn(), Reads: []commitrequest.Range{commitrequest.Point(rec.Key)}, BaseCatalogVersion: ids.CatalogVersion(t.snapshot.catalogVersion())}
 		req.FencePrecondition, req.FenceTransition = fencePre, t.fence.transition
 		t.addRecord(&req)
 		t.occ.checked, t.occ.onlyRecord = nil, true
@@ -74,15 +74,15 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 	t.occ.checked, t.occ.onlyRecord = checks, false
 	reads, sharedReads := t.conflictReads()
 	req = commitrequest.Request{
-		Snapshot:           t.snapshot.LSN(),
+		Snapshot:           t.snapshot.lsn(),
 		Reads:              reads,
 		SharedReads:        sharedReads,
-		BaseCatalogVersion: ids.CatalogVersion(t.snapshot.Catalog().Version()),
+		BaseCatalogVersion: ids.CatalogVersion(t.snapshot.catalogVersion()),
 		FencePrecondition:  fencePre,
 		FenceTransition:    t.fence.transition,
 	}
-	if len(sharedReads) > 0 && t.sharedSnapshot != nil {
-		req.SharedSnapshot = t.sharedSnapshot.LSN()
+	if len(sharedReads) > 0 && t.sharedSnapshot.present() {
+		req.SharedSnapshot = t.sharedSnapshot.lsn()
 	}
 	if failure != nil {
 		return req, failure, nil
@@ -94,7 +94,8 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 	}
 	req.Marks = append(req.Marks, t.alloc.counterMarks()...)
 	req.CounterRaises = t.alloc.counterRaises()
-	if req.StreamOps, err = t.buildStreamOps(t.snapshot, t.Catalog(), logentry.LSN(req.BaseCatalogVersion), nil); err != nil {
+	s := t.snapshot.unguarded()
+	if req.StreamOps, err = t.buildStreamOps(s, unguardedCatalog(t, s), logentry.LSN(req.BaseCatalogVersion), nil); err != nil {
 		return commitrequest.Request{}, nil, err
 	}
 	t.addRecord(&req)
@@ -363,7 +364,7 @@ func (t *Tx) Conflicted(i int) Conflicted {
 // the first condition that does not hold. It returns err when a check could
 // not read the state.
 func (t *Tx) checkPreconditions() (reads []Read, failure, err error) {
-	r := &recorder{state: t.snapshot}
+	r := &recorder{state: t.snapshot.unguarded()}
 	for _, p := range t.occ.preconditions {
 		r.step = p.Step
 		if failure := p.Check(r); failure != nil {

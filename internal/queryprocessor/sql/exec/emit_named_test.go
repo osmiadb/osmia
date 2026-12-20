@@ -27,7 +27,7 @@ type namedEmits struct {
 	got   []namedEmit
 }
 
-func (*namedEmits) Columnar() (txn.Columnar, bool) { return nil, false }
+func (*namedEmits) Columnar() (txn.Columnar, bool, error) { return nil, false, nil }
 func (*namedEmits) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
 	return false, nil
 }

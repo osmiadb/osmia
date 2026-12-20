@@ -65,7 +65,7 @@ type noReadTxn struct {
 	t *testing.T
 }
 
-func (noReadTxn) Columnar() (txn.Columnar, bool) { return nil, false }
+func (noReadTxn) Columnar() (txn.Columnar, bool, error) { return nil, false, nil }
 func (noReadTxn) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
 	return false, nil
 }
@@ -398,7 +398,7 @@ type lookupCountTxn struct {
 	lookups *int
 }
 
-func (lookupCountTxn) Columnar() (txn.Columnar, bool) { return nil, false }
+func (lookupCountTxn) Columnar() (txn.Columnar, bool, error) { return nil, false, nil }
 func (lookupCountTxn) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
 	return false, nil
 }

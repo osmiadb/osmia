@@ -14,7 +14,7 @@ import (
 
 // Columnar returns the columnar projection of the snapshots of mv. A
 // snapshot without a projection has none of its own.
-func (mv *MultiView) Columnar() (txn.Columnar, bool) { return mv, true }
+func (mv *MultiView) Columnar() (txn.Columnar, bool, error) { return mv, true, nil }
 
 // ColumnarView returns the columnar projection of the snapshot that holds
 // the rows of the tenant kt of the table tableID, and false when the

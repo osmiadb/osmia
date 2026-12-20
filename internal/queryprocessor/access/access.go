@@ -221,7 +221,7 @@ type Reader interface {
 	Written(lower []byte, upper opt.Val[[]byte], fn func(key []byte, deleted bool) error) (ranged bool, err error)
 	// Columnar returns the columnar projection of the state that the
 	// transaction reads, and false when the state has none.
-	Columnar() (txn.Columnar, bool)
+	Columnar() (txn.Columnar, bool, error)
 }
 
 var _ Reader = (*txn.Tx)(nil)

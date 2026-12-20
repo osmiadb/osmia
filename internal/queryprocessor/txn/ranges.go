@@ -183,7 +183,7 @@ func build(r Ranges, tables []*catalog.Table) ([]KeySpan, error) {
 // and upper. Deletes of ranges do not count toward the limit of the writes.
 // It fails, and removes nothing, when t failed before or when upper holds nil.
 func (t *Tx) DeleteRange(lower []byte, upper opt.Val[[]byte]) error {
-	if err := t.acct.Err(); err != nil {
+	if err := t.CheckLive(); err != nil {
 		return err
 	}
 	r, err := spanOf(lower, upper)
@@ -207,10 +207,11 @@ func (t *Tx) DeleteRange(lower []byte, upper opt.Val[[]byte]) error {
 // before the call. Deletes of ranges do not count toward the limit of the
 // writes. It fails when t failed before or when r does not build.
 func (t *Tx) DeleteRanges(r Ranges) error {
-	if err := t.CheckLive(); err != nil {
+	s, err := liveSnapshot(t)
+	if err != nil {
 		return err
 	}
-	o, err := objects(writesOver{t: t, state: t.snapshot}, t.Catalog())
+	o, err := objects(writesOver{t: t, state: s}, t.Catalog())
 	if err != nil {
 		return err
 	}

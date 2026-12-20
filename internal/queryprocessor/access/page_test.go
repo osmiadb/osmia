@@ -22,7 +22,7 @@ type pageMemTxn struct {
 	lookupCount    int
 }
 
-func (*pageMemTxn) Columnar() (txn.Columnar, bool) { return nil, false }
+func (*pageMemTxn) Columnar() (txn.Columnar, bool, error) { return nil, false, nil }
 func (*pageMemTxn) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
 	return false, nil
 }

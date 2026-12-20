@@ -491,12 +491,9 @@ func TestStatelessDetectsR2MutablePkgVarBypasses(t *testing.T) {
 
 import (
 	"regexp"
+	"sort"
 	"time"
 )
-
-type S []int
-
-func (s S) Set() { s[0] = 1 }
 
 var (
 	Limit     = 5
@@ -504,7 +501,7 @@ var (
 	arrDirect = [...]int{1, 2}
 	arrAlias  = [...]int{1, 2}
 	structArr = struct{ a [2]int }{a: [2]int{1, 2}}
-	tbl       = S{1, 2}
+	tbl       = sort.IntSlice{2, 1}
 	t0        = time.Unix(0, 0)
 	tConst    = time.Unix(1, 0)
 	okStr     = "abcdef"
@@ -517,7 +514,7 @@ func Mutate(b []byte) (time.Time, string, bool) {
 	s[0] = 9
 	sa := structArr.a[:]
 	sa[0] = 9
-	tbl.Set()
+	tbl.Sort()
 	_ = t0.UnmarshalText(b)
 	return tConst, okStr[1:3], okRegex.MatchString("abc")
 }

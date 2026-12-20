@@ -4,15 +4,21 @@ package node
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -125,6 +131,82 @@ func TestResumeWakesTheWorkerAfterItsCallerStoppedWaiting(t *testing.T) {
 			if err != nil || typeOf(d) != want {
 				t.Fatalf("the worker got %q, %v, want %q", typeOf(d), err, want)
 			}
+		}
+	})
+}
+
+// TestPostApplyRenameRacingWithSubscribeNewName forces Subscribe("public.q2")
+// to execute after ALTER QUEUE q RENAME TO q2 has applied on Meta and unlocked
+// applyMu, before detachInvalidSubscriptions runs. Detaching the stale
+// public.q binding must end wOld with OBJECT_NOT_FOUND (QUEUE) while leaving
+// wNew (same ObjectID, new name public.q2) attached and receiving events.
+func TestPostApplyRenameRacingWithSubscribeNewName(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n, lead, codes, _ := openMemNodeOn(t, vfs.NewMem(), manualExecutor)
+		defer func() {
+			if err := n.Close(context.Background(), false); err != nil {
+				t.Error(err)
+			}
+			if len(*codes) != 0 {
+				t.Errorf("halt codes: %v", *codes)
+			}
+		}()
+		execSQLTenant(t, lead, "", "CREATE QUEUE q (type Nullable(STRING), payload Nullable(BYTES)) WITH (max_deliver = 7)")
+		wOld, err := n.Delivery().Subscribe(t.Context(), "q", tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wOld.Close()
+
+		paused := make(chan struct{})
+		release := make(chan struct{})
+		once := false
+		hook := func(sh *shardUnit, _ logentry.LSN) {
+			if sh == n.meta && !once {
+				once = true
+				close(paused)
+				<-release
+			}
+		}
+		n.hooks.beforeDetachInvalid.Store(&hook)
+		defer n.hooks.beforeDetachInvalid.Store(nil)
+
+		renameDone := make(chan error, 1)
+		go func() {
+			_, _, err := lead.ExecuteCatalogTx(t.Context(), []queryprocessor.Step{{SQL: "ALTER QUEUE q RENAME TO q2"}}, nil, nil)
+			renameDone <- err
+		}()
+		<-paused
+		wNew, err := n.Delivery().Subscribe(t.Context(), "public.q2", tenant.Key{}, 0)
+		if err != nil {
+			close(release)
+			t.Fatalf("Subscribe(public.q2) during post-apply rename window: %v", err)
+		}
+		defer wNew.Close()
+		close(release)
+		if err := <-renameDone; err != nil {
+			t.Fatalf("ALTER QUEUE q RENAME TO q2: %v", err)
+		}
+
+		_, err = wOld.Next(t.Context())
+		de, ok := errors.AsType[*dberr.Error](err)
+		if !ok || de.Reason() != reasons.ObjectNotFound || !hasValue(de, reasons.MetadataObjectType, catalog.ObjectQueue) || !hasValue(de, reasons.MetadataObjectName, "public.q") {
+			t.Fatalf("wOld.Next() = %v, want OBJECT_NOT_FOUND of QUEUE public.q", err)
+		}
+		if wNew.Closed() {
+			t.Fatal("wNew (public.q2) was detached when public.q was invalidated")
+		}
+		if got := wNew.Info(); got != (delivery.SubscribeInfo{Target: "public.q2", MaxDeliver: 7}) {
+			t.Fatalf("wNew.Info() = %+v, want {public.q2 7}", got)
+		}
+		execSQLTenant(t, lead, "", "EMIT INTO q2 (type) VALUES ('after-rename')")
+		if err := wNew.AddCredits(1); err != nil {
+			t.Fatal(err)
+		}
+		n.o.Executor.RunUntilQuiet()
+		d, err := wNew.Next(t.Context())
+		if err != nil || typeOf(d) != "after-rename" || d.MaxDeliver != 7 {
+			t.Fatalf("wNew delivery = %+v, %v, want after-rename max_deliver=7", d, err)
 		}
 	})
 }

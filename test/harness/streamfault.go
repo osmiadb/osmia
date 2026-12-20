@@ -385,6 +385,14 @@ func driveCompact(ctx context.Context, side compactSide, life, w int, rec *recor
 	if err := side.send(initReq); err != nil {
 		return nil, false, nil
 	}
+	subRes, err := side.receive()
+	if err != nil {
+		return nil, false, nil
+	}
+	if subRes.GetSubscribed() == nil {
+		side.close()
+		return nil, false, fmt.Errorf("worker %d: compact stream expected SubscribeResult handshake, got %T", w, subRes.GetResult())
+	}
 	credit := &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Credit{Credit: &osmiav1.PullCredit{Count: 1}}}
 	if err := side.send(credit); err != nil {
 		return nil, false, nil

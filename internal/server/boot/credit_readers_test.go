@@ -60,6 +60,10 @@ func TestTheStopWaitsForTheReaderOfCreditsOfAnEndedConsume(t *testing.T) {
 		if err := stream.Send(&osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: "c"}}}); err != nil {
 			t.Fatalf("send SubscribeInit: %v", err)
 		}
+		res, err := stream.Receive()
+		if err != nil || res.GetSubscribed() == nil {
+			t.Fatalf("receive SubscribeResult = %v, %v", res, err)
+		}
 		if err := stream.Send(&osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Credit{Credit: &osmiav1.PullCredit{Count: 1}}}); err != nil {
 			t.Fatalf("send PullCredit: %v", err)
 		}

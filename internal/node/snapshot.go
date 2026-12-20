@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
 
@@ -36,9 +37,9 @@ import (
 //   - on Meta, the catalog changes that the CatalogSyncer keeps, whose base
 //     becomes the catalog version of the snapshot, so that a Data Shard
 //     behind it catches up by the difference of the catalogs, and the
-//     workers of each Consumer that the catalog of the snapshot does not
-//     have, whose dispatchers close after the install, because a step of a
-//     dispatcher can wait for it;
+//     workers of each subscription whose name binding the catalog of the
+//     snapshot invalidates, whose dispatchers close after the install,
+//     because a step of a dispatcher can wait for it;
 //   - the time of the next transition of the shard, the Consumers and the
 //     Streams of its catalog, the ends of its streams for the counters of
 //     the emitted events, and the count of the records of its idempotency
@@ -116,7 +117,7 @@ func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) 
 	}
 	sh.applyMu.Unlock()
 	// A step of a dispatcher can wait for the install, so the dispatchers
-	// of the Consumers that the snapshot does not have close after it.
+	// of the subscriptions invalidated by the snapshot close after it.
 	err = errors.Join(err, delivery.CloseDispatchers(gone))
 	if err != nil {
 		return fmt.Errorf("install a snapshot of shard %q: %w", sh.id, err)
@@ -127,8 +128,8 @@ func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) 
 // installed sets again what the node keeps from the entries of sh after sh
 // installed a snapshot whose state v reads. The installed state is not
 // published yet, so it reads that state from v. On Meta, it returns the
-// subscriptions of the Consumers that the snapshot does not have, whose
-// workers it detached, and whose dispatchers the caller closes.
+// subscriptions invalidated by the snapshot, whose workers it detached, and
+// whose dispatchers the caller closes.
 func (n *Node) installed(sh *shardUnit, v *statemachine.View) ([]*delivery.Subscription, error) {
 	lsn := v.LSN()
 	var gone []*delivery.Subscription
@@ -142,9 +143,11 @@ func (n *Node) installed(sh *shardUnit, v *statemachine.View) ([]*delivery.Subsc
 		if !stale {
 			n.syncer.reset(v.CatalogVersion())
 			var err error
-			gone, err = n.consumers.DetachMissing(func(id ids.ObjectID) (bool, error) { return delivery.ConsumerIn(v.Get, id) })
+			gone, err = n.consumers.DetachInvalid(func(id ids.ObjectID, kind catalog.ObjectKind, schema, object string) (bool, error) {
+				return delivery.SubscriptionValid(v.Get, id, kind, schema, object)
+			})
 			if err != nil {
-				return gone, fmt.Errorf("detach the workers of the consumers that the snapshot of shard %q at LSN %d does not have: %w", sh.id, lsn, err)
+				return gone, fmt.Errorf("detach the workers of the subscriptions invalidated by the snapshot of shard %q at LSN %d: %w", sh.id, lsn, err)
 			}
 		}
 	}

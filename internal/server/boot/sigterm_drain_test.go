@@ -521,6 +521,9 @@ func TestSIGTERMEndsPreInitAndIdleConsumeWithLeaderUnavailable(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("idle SubscribeInit: %v", err)
 		}
+		if res, rerr := idle.Receive(); rerr != nil || res.GetSubscribed() == nil || res.GetSubscribed().GetTarget() != "public.c" || res.GetSubscribed().GetMaxDeliver() != 20 {
+			t.Fatalf("idle SubscribeResult = %v, %v, want public.c max_deliver=20", res, rerr)
+		}
 		if err := idle.Send(&osmiav1.ConsumeRequest{
 			Action: &osmiav1.ConsumeRequest_Credit{Credit: &osmiav1.PullCredit{Count: 1}},
 		}); err != nil {
@@ -530,6 +533,26 @@ func TestSIGTERMEndsPreInitAndIdleConsumeWithLeaderUnavailable(t *testing.T) {
 		go func() {
 			_, rerr := idle.Receive()
 			idleErrCh <- rerr
+		}()
+
+		// (c) Zero-credit subscribed Consume stream after SubscribeResult.
+		zeroCredit, err := env.client.Consume(t.Context())
+		if err != nil {
+			t.Fatalf("open zero-credit Consume: %v", err)
+		}
+		defer func() { _ = zeroCredit.Close() }()
+		if err := zeroCredit.Send(&osmiav1.ConsumeRequest{
+			Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: "c"}},
+		}); err != nil {
+			t.Fatalf("zero-credit SubscribeInit: %v", err)
+		}
+		if res, rerr := zeroCredit.Receive(); rerr != nil || res.GetSubscribed() == nil || res.GetSubscribed().GetTarget() != "public.c" {
+			t.Fatalf("zero-credit SubscribeResult = %v, %v, want public.c", res, rerr)
+		}
+		zeroErrCh := make(chan error, 1)
+		go func() {
+			_, rerr := zeroCredit.Receive()
+			zeroErrCh <- rerr
 		}()
 
 		synctest.Wait()
@@ -557,6 +580,14 @@ func TestSIGTERMEndsPreInitAndIdleConsumeWithLeaderUnavailable(t *testing.T) {
 		}
 		if got := connectErrorReason(t, idleErr); got != reasons.LeaderUnavailable.Reason() {
 			t.Fatalf("idle Consume reason = %q, want %q", got, reasons.LeaderUnavailable.Reason())
+		}
+
+		zeroErr := <-zeroErrCh
+		if ce, ok := errors.AsType[*connect.Error](zeroErr); !ok || ce.Code() != connect.CodeUnavailable {
+			t.Fatalf("zero-credit Consume after SIGTERM = %v, %v, want unavailable", zeroErr, ce)
+		}
+		if got := connectErrorReason(t, zeroErr); got != reasons.LeaderUnavailable.Reason() {
+			t.Fatalf("zero-credit Consume reason = %q, want %q", got, reasons.LeaderUnavailable.Reason())
 		}
 		if len(*env.codes) != 0 {
 			t.Fatalf("unexpected Halter exit codes: %v", *env.codes)

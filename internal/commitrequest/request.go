@@ -629,8 +629,10 @@ type Delivery struct {
 	DeliverCount uint64
 	DeferCount   uint64
 	RedriveCount uint64
-	// AckWaitMicros is the ack_wait of the delivery.
+	// AckWaitMicros is the ack_wait of the delivery, and MaxDeliver is the
+	// max_deliver of the Consumer, Queue, or Schedule at the delivery.
 	AckWaitMicros ids.DurationMicros
+	MaxDeliver    uint64
 	Receipt       string
 }
 

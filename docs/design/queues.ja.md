@@ -76,7 +76,7 @@ CREATE QUEUE email.welcome_jobs (
   * `ALTER QUEUE` による設定変更と列・`Struct` フィールド・リンク・`CHECK` 制約・名前の即時オンライン変更、`DROP QUEUE [IF EXISTS] <queue> [CASCADE]`、および `TRUNCATE QUEUE <queue>` の規則は、[変更できるもの](schema-changes.ja.md#変更できるもの)、[削除](schema-changes.ja.md#削除)、および [`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge) にある。
 * **発行・決着・DLQ：**
   * イベントの発行（同期 `EMIT INTO <queue>`、非同期 `EMIT ASYNC INTO <queue>`、時刻指定 `VISIBLE AT` / `VISIBLE AFTER`、`NAMED`）、および未可視予約の取り消し（`CANCEL ON <queue> { RECEIPT <式> | NAMED <式> }`）は Stream と同じ構文・同じ規則で働く。
-  * 配信状態、`receipt`、テナント間ラウンドロビン公平配信、順序キー（`ORDERING KEY`）、決着（`ACK / NAK / DEFER / TERM ON <queue> <receipt>`）、DLQ への直接投入（[`INSERT INTO dead_letters(<queue>)`](consumers.ja.md#直接投入)）・再投入（`REDRIVE FROM dead_letters(<queue>)`）・削除（`DELETE FROM dead_letters(<queue>)`）、および `completed_events(<queue>)` と `_caused_by` は [Consumer](consumers.ja.md) と同じ規則で働く。ただし Queue での `REDRIVE FROM dead_letters(<queue>)` は DLQ から Queue 本体の待機列へイベントを戻すため、`max_size`（超過時は `BUFFER_FULL`）と `max_size_per_tenant`（超過時は `TENANT_QUOTA_EXCEEDED`）の上限検査を行う（`EV-9`）。
+  * 配信状態、`receipt`、テナント間ラウンドロビン公平配信、順序キー（`ORDERING KEY`）、決着（`ACK / NAK / DEFER / TERM ON <queue> <receipt>`）、DLQ への直接投入（[`INSERT INTO dead_letters(<queue>)`](consumers.ja.md#直接投入)）・再投入（`REDRIVE FROM dead_letters(<queue>)`）・削除（`DELETE FROM dead_letters(<queue>)`）、および `completed_events(<queue>)` と `_caused_by` は [Consumer](consumers.ja.md) と同じ規則で働く。ただし Queue での `REDRIVE FROM dead_letters(<queue>)` は DLQ から Queue 本体の待機列へイベントを戻すため、`max_size`（超過時は `BUFFER_FULL`）と `max_size_per_tenant`（超過時は `TENANT_QUOTA_EXCEEDED`）の上限検査を行う（`EV-9`）。`ALTER QUEUE ... RENAME TO` で名前を変えると、旧名を購読している `Consume` ストリームは `OBJECT_NOT_FOUND` で終わる（[変更できるもの](schema-changes.ja.md#変更できるもの)）。
 
 ## Queue を読む
 

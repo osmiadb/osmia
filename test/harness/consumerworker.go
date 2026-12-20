@@ -224,7 +224,11 @@ func openConsumeWith(ctx context.Context, db osmiav1connect.DatabaseServiceClien
 				c.mu.Unlock()
 				return nil
 			}
-			c.got = append(c.got, res.GetMessage())
+			switch r := res.GetResult().(type) {
+			case *osmiav1.ConsumeResponse_Subscribed:
+			case *osmiav1.ConsumeResponse_Message:
+				c.got = append(c.got, r.Message)
+			}
 			c.mu.Unlock()
 		}
 	})

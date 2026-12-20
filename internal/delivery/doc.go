@@ -41,11 +41,16 @@
 //
 // Worker.Close detaches the worker under Service.mu and, if it was the last
 // worker of its subscription, removes the subscription from subs and closes
-// the dispatcher outside the lock. DetachMissing detaches workers of missing
-// consumers without waiting and returns detached Subscription handles so the
-// caller closes their dispatchers via CloseDispatchers after releasing any
-// snapshot install lock. Stop cancels Service.ctx and closes every live
-// dispatcher, including subscriptions that already left subs while closing.
+// the dispatcher outside the lock. Each subscription binds (id, kind, schema,
+// object, tenant) so concurrent Subscribe calls under a new name of the same
+// object ID stay isolated from stale name bindings. DetachInvalid snapshots
+// distinct (id, kind, schema, object) bindings under Service.mu, validates
+// them outside the lock (via SubscriptionValid against a committed Meta
+// view), and detaches only matching invalid subscriptions with
+// OBJECT_NOT_FOUND carrying the exact objectType, returning detached handles
+// for CloseDispatchers after the caller releases any view or snapshot install
+// lock. Stop cancels Service.ctx and closes every live dispatcher, including
+// subscriptions that already left subs while closing.
 //
 // # Lease extension
 //

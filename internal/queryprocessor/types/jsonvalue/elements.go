@@ -46,6 +46,7 @@ func Elements(doc string) (iter.Seq[Element], bool) {
 				return
 			case jsontext.KindBeginObject, jsontext.KindBeginArray:
 				if err := dec.SkipValue(); err != nil {
+					// Precondition: doc is a canonical text form returned by Parse.
 					panic("jsonvalue: Elements reads a text that is not a text form")
 				}
 				e.Kind = Object
@@ -62,6 +63,7 @@ func Elements(doc string) (iter.Seq[Element], bool) {
 			case jsontext.KindString:
 				e = Element{Kind: String, Text: mustRead(dec).String()}
 			case jsontext.KindInvalid, jsontext.KindEndObject:
+				// Precondition: doc is a canonical text form returned by Parse.
 				panic("jsonvalue: Elements reads a text that is not a text form")
 			}
 			if !yield(e) {
@@ -76,6 +78,7 @@ func Elements(doc string) (iter.Seq[Element], bool) {
 func mustRead(dec *jsontext.Decoder) jsontext.Token {
 	tok, err := dec.ReadToken()
 	if err != nil {
+		// Precondition: doc is a canonical text form returned by Parse.
 		panic("jsonvalue: Elements reads a text that is not a text form")
 	}
 	return tok

@@ -132,6 +132,7 @@ func Eq(a, b Value) Truth {
 		return Unknown
 	}
 	if a.kind != b.kind {
+		// Precondition: callers compare values of the same kind (or NULL).
 		panic(fmt.Sprintf("types: Eq of a value of the kind %s and a value of the kind %s", a.kind, b.kind))
 	}
 	switch a.kind {

@@ -13,6 +13,7 @@ import (
 // executor runs the steps itself.
 func (e *Executor) Step() (string, bool) {
 	if !e.stepped {
+		// Precondition: callers invoke Step only on a stepped-mode executor.
 		panic("step the background executor: the executor runs in the free mode, which runs the steps itself")
 	}
 	t := e.take()
@@ -59,6 +60,7 @@ func (e *Executor) takeLocked(now time.Time) *Task {
 		}
 		k = e.pick(names)
 		if k < 0 || k >= len(can) {
+			// Precondition: caller-supplied Pick returns an index in [0, len(names)).
 			panic(fmt.Sprintf("step the background executor: the function Pick returned %d for %d tasks", k, len(can)))
 		}
 	}

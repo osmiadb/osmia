@@ -65,6 +65,7 @@ func (i Interval) Mul(n int64) (product Interval, ok bool) {
 // quotient is in the range of INTERVAL. Div panics when n is 0.
 func (i Interval) Div(n int64) Interval {
 	if n == 0 {
+		// Precondition: callers reject division by zero before calling Div.
 		panic("timeval: an INTERVAL divided by 0")
 	}
 	return Interval{micros: i.micros / n}

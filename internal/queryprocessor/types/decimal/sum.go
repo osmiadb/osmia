@@ -85,9 +85,11 @@ func (s Sum) Total() (sum Decimal, ok bool) {
 // Mean panics when n is 0, or scale is not from 0 to MaxDigits.
 func (s Sum) Mean(n uint64, scale int) (mean Decimal, ok bool) {
 	if n == 0 {
+		// Precondition: callers call Mean only after adding at least one value.
 		panic("decimal: Mean of no values")
 	}
 	if scale < 0 || scale > MaxDigits {
+		// Precondition: callers pass a validated DECIMAL scale in [0, MaxDigits].
 		panic(fmt.Sprintf("decimal: Mean to the scale %d; the scale is from 0 to %d", scale, MaxDigits))
 	}
 	if s.over {

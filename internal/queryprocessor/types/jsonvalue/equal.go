@@ -29,6 +29,7 @@ func Equal(a, b string) bool {
 			if errors.Is(ea, io.EOF) && errors.Is(eb, io.EOF) {
 				return true
 			}
+			// Precondition: a and b are canonical text forms returned by Parse.
 			panic("jsonvalue: Equal reads a text that is not a text form")
 		}
 		if ta.Kind() != tb.Kind() {

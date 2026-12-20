@@ -82,6 +82,8 @@ func (t BoundTarget) Match[R any](c BoundTargetCases[R]) R {
 	case boundTargetParamLen:
 		return c.ParamLen(t.param)
 	}
+	// Precondition: only FixedCount, ParamCount, and ParamLenCount construct
+	// valid BoundTarget values; the zero value is invalid.
 	panic(fmt.Sprintf("queryprocessor: invalid BoundTarget kind %d", t.kind))
 }
 

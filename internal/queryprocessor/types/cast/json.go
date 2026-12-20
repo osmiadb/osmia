@@ -6,6 +6,7 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -201,24 +202,33 @@ func mapKey(k types.Value, t types.Type) string {
 func appendString(b []byte, s string) []byte {
 	b, err := jsontext.AppendQuote(b, s)
 	if err != nil {
-		// AppendQuote fails only on a string that is not valid UTF-8, and a
-		// STRING value and the text forms are valid UTF-8.
+		// Precondition: callers pass valid UTF-8 STRING values and text forms;
+		// wirevalue.Decode*, cast.Parse, and Type.Check reject invalid UTF-8.
+		// AppendQuote fails only on a string that is not valid UTF-8.
 		panic("cast: a string of JSON is not valid UTF-8: " + err.Error())
 	}
 	return b
 }
 
-// FromJSON returns the value of the type t that doc, the text form of a
-// value of JSON, writes. t has a value of JSON: no Map in it has keys
-// other than STRING. It fails with INVALID_VALUE when a value of JSON has
-// another kind than its type takes, an object has a key that no field of
-// its Struct has or lacks a field that does not allow NULL, or a string is
-// not in the form of its type. It fails with VALUE_OUT_OF_RANGE when a type
-// does not hold the number or the value of a string. The message names the
-// place of the value by positions and by the names of the fields.
+// FromJSON returns the value of the type t that doc, a JSON document, writes.
+// t has a value of JSON: no Map in it has keys other than STRING. It fails with
+// TYPE_MISMATCH when t is the zero Type or an unresolved nominal type. It fails
+// with INVALID_VALUE when doc is not a valid JSON document, a value of JSON has
+// another kind than its type takes, an object has a key that no field of its
+// Struct has or lacks a field that does not allow NULL, or a string is not in
+// the form of its type. It fails with VALUE_OUT_OF_RANGE when a type does not
+// hold the number or the value of a string. The message names the place of the
+// value by positions and by the names of the fields.
 func FromJSON(doc string, t types.Type) (types.Value, error) {
 	dec := jsontext.NewDecoder(bytes.NewBufferString(doc), jsontext.AllowDuplicateNames(true))
-	return fromJSON(dec, t)
+	v, err := fromJSON(dec, t)
+	if err != nil {
+		return types.Value{}, err
+	}
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
+		return types.Value{}, invalidJSONDoc()
+	}
+	return v, nil
 }
 
 // jsonKinds names the kinds of the values of JSON in the messages.
@@ -232,21 +242,34 @@ var jsonKinds = map[jsontext.Kind]dberr.Msg{
 	jsontext.KindBeginArray:  dberr.Sprintf("an array"),
 }
 
-// fromJSON reads the next value of dec, the decoder of a text form, as a
-// value of the type t.
+// fromJSON reads the next value of dec as a value of the type t.
 func fromJSON(dec *jsontext.Decoder, t types.Type) (types.Value, error) {
 	k := dec.PeekKind()
+	switch k {
+	case jsontext.KindInvalid, jsontext.KindEndObject, jsontext.KindEndArray:
+		return types.Value{}, invalidJSONDoc()
+	case jsontext.KindNull, jsontext.KindFalse, jsontext.KindTrue,
+		jsontext.KindString, jsontext.KindNumber,
+		jsontext.KindBeginObject, jsontext.KindBeginArray:
+	}
+	if t.Kind() == 0 {
+		return types.Value{}, dberr.NewMsg(reasons.TypeMismatch, dberr.Sprintf("the type %s has no value of JSON", dberr.IdentOf(t)))
+	}
 	switch {
 	case t.Kind() == types.JSON && (k != jsontext.KindNull || !t.Nullable()):
 		raw, err := dec.ReadValue()
-		mustRead(err)
+		if err != nil {
+			return types.Value{}, invalidJSONDoc()
+		}
 		doc, perr := jsonvalue.Parse(string(raw))
 		if perr != nil {
 			return types.Value{}, types.ValueError(perr)
 		}
 		return types.JSONValue(doc), nil
 	case k == jsontext.KindNull:
-		mustRead(dec.SkipValue())
+		if err := dec.SkipValue(); err != nil {
+			return types.Value{}, invalidJSONDoc()
+		}
 		if !t.Nullable() {
 			return types.Value{}, notTaken(k, t)
 		}
@@ -255,7 +278,7 @@ func fromJSON(dec *jsontext.Decoder, t types.Type) (types.Value, error) {
 	if t.Kind() == types.Nominal {
 		vt := t.ValueType()
 		if vt.Kind() == 0 {
-			panic(fmt.Sprintf("cast: the unresolved nominal type %s has no value of JSON", t))
+			return types.Value{}, dberr.NewMsg(reasons.TypeMismatch, dberr.Sprintf("the unresolved nominal type %s has no value of JSON", dberr.IdentOf(t)))
 		}
 		v, err := fromJSON(dec, vt)
 		if err != nil {
@@ -268,21 +291,27 @@ func fromJSON(dec *jsontext.Decoder, t types.Type) (types.Value, error) {
 		if k != jsontext.KindTrue && k != jsontext.KindFalse {
 			return types.Value{}, notTaken(k, t)
 		}
-		mustRead(dec.SkipValue())
+		if err := dec.SkipValue(); err != nil {
+			return types.Value{}, invalidJSONDoc()
+		}
 		return types.BoolValue(k == jsontext.KindTrue), nil
 	case types.Int64, types.Uint64, types.Decimal, types.Float64:
 		if k != jsontext.KindNumber {
 			return types.Value{}, notTaken(k, t)
 		}
 		tok, err := dec.ReadToken()
-		mustRead(err)
+		if err != nil {
+			return types.Value{}, invalidJSONDoc()
+		}
 		return jsonNumber(tok.String(), t)
 	case types.String, types.UUID, types.Timestamp, types.Date, types.Interval, types.Bytes:
 		if k != jsontext.KindString {
 			return types.Value{}, notTaken(k, t)
 		}
 		tok, err := dec.ReadToken()
-		mustRead(err)
+		if err != nil {
+			return types.Value{}, invalidJSONDoc()
+		}
 		if t.Kind() == types.Bytes {
 			return base64Bytes(tok.String())
 		}
@@ -302,15 +331,14 @@ func fromJSON(dec *jsontext.Decoder, t types.Type) (types.Value, error) {
 		return jsonStruct(dec, t)
 	case types.JSON, types.Nominal:
 	}
+	// Invariant: t.Kind() == 0, types.JSON, and types.Nominal are handled
+	// above, and the switch covers every other valid types.Kind.
 	panic(fmt.Sprintf("cast: the type %s has no value of JSON", t))
 }
 
-// mustRead panics when err, an error of the decoder of a text form, is not
-// nil: a text form is a valid document.
-func mustRead(err error) {
-	if err != nil {
-		panic("cast: the decoder of a text form of JSON fails: " + err.Error())
-	}
+// invalidJSONDoc returns INVALID_VALUE without quoting the input bytes.
+func invalidJSONDoc() error {
+	return dberr.New(reasons.InvalidValue, "the text is not a valid JSON document")
 }
 
 // notTaken returns the INVALID_VALUE error of a value of JSON of the kind k,
@@ -355,6 +383,8 @@ func jsonNumber(text string, t types.Type) (types.Value, error) {
 		types.Date, types.Interval, types.JSON, types.Array, types.Struct,
 		types.Map, types.Nominal:
 	}
+	// Precondition: fromJSON calls jsonNumber only for Int64, Uint64, Decimal,
+	// or Float64.
 	panic(fmt.Sprintf("cast: the type %s is not numeric", t))
 }
 
@@ -372,8 +402,9 @@ func base64Bytes(s string) (types.Value, error) {
 // jsonArray reads an array, whose '[' is next in dec, as a value of the
 // Array type t.
 func jsonArray(dec *jsontext.Decoder, t types.Type) (types.Value, error) {
-	_, err := dec.ReadToken()
-	mustRead(err)
+	if _, err := dec.ReadToken(); err != nil {
+		return types.Value{}, invalidJSONDoc()
+	}
 	var elems []types.Value
 	for i := 1; dec.PeekKind() != jsontext.KindEndArray; i++ {
 		e, err := fromJSON(dec, t.Elem())
@@ -382,21 +413,24 @@ func jsonArray(dec *jsontext.Decoder, t types.Type) (types.Value, error) {
 		}
 		elems = append(elems, e)
 	}
-	_, err = dec.ReadToken()
-	mustRead(err)
+	if _, err := dec.ReadToken(); err != nil {
+		return types.Value{}, invalidJSONDoc()
+	}
 	return types.ArrayValue(elems), nil
 }
 
 // jsonMap reads an object, whose '{' is next in dec, as a value of the Map
 // type t, whose keys are STRING.
 func jsonMap(dec *jsontext.Decoder, t types.Type) (types.Value, error) {
-	_, err := dec.ReadToken()
-	mustRead(err)
+	if _, err := dec.ReadToken(); err != nil {
+		return types.Value{}, invalidJSONDoc()
+	}
 	var keys, values []types.Value
 	for i := 1; dec.PeekKind() != jsontext.KindEndObject; i++ {
 		tok, err := dec.ReadToken()
-		mustRead(err)
-		// The token holds the key only until the next read.
+		if err != nil || tok.Kind() != jsontext.KindString {
+			return types.Value{}, invalidJSONDoc()
+		}
 		// The token holds the key only until the next read.
 		k := types.StringValue(tok.String())
 		if err := types.CheckTenantValue(t.Key(), k); err != nil {
@@ -409,22 +443,26 @@ func jsonMap(dec *jsontext.Decoder, t types.Type) (types.Value, error) {
 		keys = append(keys, k)
 		values = append(values, v)
 	}
-	_, err = dec.ReadToken()
-	mustRead(err)
+	if _, err := dec.ReadToken(); err != nil {
+		return types.Value{}, invalidJSONDoc()
+	}
 	return types.MapValue(keys, values)
 }
 
 // jsonStruct reads an object, whose '{' is next in dec, as a value of the
 // Struct type t.
 func jsonStruct(dec *jsontext.Decoder, t types.Type) (types.Value, error) {
-	_, err := dec.ReadToken()
-	mustRead(err)
+	if _, err := dec.ReadToken(); err != nil {
+		return types.Value{}, invalidJSONDoc()
+	}
 	fields := t.Fields()
 	values := make([]types.Value, len(fields))
 	seen := make([]bool, len(fields))
 	for i := 1; dec.PeekKind() != jsontext.KindEndObject; i++ {
 		tok, err := dec.ReadToken()
-		mustRead(err)
+		if err != nil || tok.Kind() != jsontext.KindString {
+			return types.Value{}, invalidJSONDoc()
+		}
 		pos := fieldIndex(fields, tok.String())
 		if pos < 0 {
 			return types.Value{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the member %d of the object has a key that no field of the type %s has", i, dberr.IdentOf(t)))
@@ -435,8 +473,9 @@ func jsonStruct(dec *jsontext.Decoder, t types.Type) (types.Value, error) {
 		}
 		seen[pos] = true
 	}
-	_, err = dec.ReadToken()
-	mustRead(err)
+	if _, err := dec.ReadToken(); err != nil {
+		return types.Value{}, invalidJSONDoc()
+	}
 	for i, f := range fields {
 		if !seen[i] && !f.Type.Nullable() {
 			fn, _ := t.FieldName(i)

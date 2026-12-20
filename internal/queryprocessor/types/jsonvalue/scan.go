@@ -102,6 +102,7 @@ func quote(s string) string { return string(appendString(nil, s)) }
 func unquote(q string) string {
 	s, err := jsontext.AppendUnquote(nil, q)
 	if err != nil {
+		// Precondition: q is a quoted string key from a canonical text form.
 		panic("jsonvalue: a key of a text form is not a string")
 	}
 	return string(s)

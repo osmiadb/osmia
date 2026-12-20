@@ -281,6 +281,7 @@ func DatePart(u Unit, t Timestamp, z Zone) int64 {
 	case UnitDayOfWeek:
 		return isoWeekday(days)
 	case UnitWeek:
+		// Precondition: callers obtain u from ParsePartUnit, which rejects UnitWeek.
 		panic("timeval: DatePart called with UnitWeek")
 	}
 	return isoWeekday(days)
@@ -307,6 +308,7 @@ func DatePartDate(u Unit, d Date) int64 {
 	case UnitDayOfWeek:
 		return isoWeekday(days)
 	case UnitWeek, UnitHour, UnitMinute, UnitSecond:
+		// Precondition: callers obtain u from ParseDatePartUnit, which rejects these units.
 		panic("timeval: DatePartDate called with invalid unit")
 	}
 	return isoWeekday(days)

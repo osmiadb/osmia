@@ -59,6 +59,7 @@ func Uint64Value(v uint64) Value { return Value{kind: Uint64, i: v} }
 // outside checks it first. Float64Value panics for them.
 func Float64Value(f float64) Value {
 	if math.IsNaN(f) || math.IsInf(f, 0) {
+		// Precondition: callers validate external floats with numeric.Float64 first.
 		panic("types: a FLOAT64 value is NaN or an infinity")
 	}
 	if f == 0 {
@@ -104,6 +105,7 @@ func IntervalValue(iv timeval.Interval) Value {
 // that made it: JSONValue panics for it, because no JSON value is empty.
 func JSONValue(d jsonvalue.Doc) Value {
 	if d.Text() == "" {
+		// Precondition: callers pass a jsonvalue.Doc returned without error.
 		panic("types: a JSON value of the zero jsonvalue.Doc")
 	}
 	return Value{kind: JSON, s: d.Text()}
@@ -131,6 +133,7 @@ func StructValue(fields []Value) Value { return Value{kind: Struct, elems: field
 // the entries by their positions in keys, counted from 1.
 func MapValue(keys, values []Value) (Value, error) {
 	if len(keys) != len(values) {
+		// Precondition: callers pass matching key and value slices.
 		panic(fmt.Sprintf("types: MapValue of %d keys and %d values", len(keys), len(values)))
 	}
 	for i, k := range keys {
@@ -287,6 +290,7 @@ func (v Value) Len() int {
 // must panics when v does not have the kind k.
 func (v Value) must(k Kind) {
 	if v.kind != k {
+		// Precondition: callers invoke each accessor only on a Value of kind k.
 		panic(fmt.Sprintf("types: a value of the kind %s is used as a value of the kind %s", v.kindName(), k))
 	}
 }
@@ -306,6 +310,7 @@ func (v Value) kindName() string {
 // This order is the order of the encodings of the values in a key.
 func Compare(a, b Value) int {
 	if a.kind != b.kind || !a.kind.Ordered() {
+		// Precondition: callers compare non-NULL values of the same ordered kind.
 		panic(fmt.Sprintf("types: compare a value of the kind %s with a value of the kind %s", a.kindName(), b.kindName()))
 	}
 	// The check above refuses the kinds without an order.
@@ -327,5 +332,7 @@ func Compare(a, b Value) int {
 		return cmp.Compare(a.j, b.j)
 	case JSON, Array, Struct, Map, Nominal:
 	}
+	// Invariant: a.kind.Ordered() above admits only the 11 scalar kinds handled
+	// in the switch.
 	panic(fmt.Sprintf("types: compare values of the kind %s", a.kind))
 }

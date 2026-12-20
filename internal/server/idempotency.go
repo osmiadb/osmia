@@ -274,6 +274,7 @@ func appendField(b []byte, number protoreflect.FieldNumber, fd protoreflect.Fiel
 		b = protowire.AppendTag(b, number, protowire.BytesType)
 		return protowire.AppendBytes(b, appendCanonical(nil, v.Message()))
 	}
+	// Invariant: the switch above covers all 18 protoreflect.Kind values.
 	panic(fmt.Sprintf("the field %s has the kind %s, which the Protobuf wire format does not have", fd.FullName(), fd.Kind()))
 }
 

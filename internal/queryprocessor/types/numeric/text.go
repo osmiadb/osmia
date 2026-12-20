@@ -150,6 +150,7 @@ func ParseFloat64(s string) (float64, error) {
 // hold.
 func FormatFloat64(f float64) string {
 	if math.IsNaN(f) || math.IsInf(f, 0) {
+		// Precondition: callers pass finite FLOAT64 values (rejected at construction).
 		panic("numeric: FormatFloat64 of NaN or an infinity, which FLOAT64 does not hold")
 	}
 	if f == 0 {
@@ -170,6 +171,8 @@ func FormatFloat64(f float64) string {
 	}
 	x, err := strconv.Atoi(string(e[mark+1:]))
 	if err != nil {
+		// Invariant: strconv.AppendFloat(..., 'e', -1, 64) on a finite float64
+		// always emits a signed decimal integer exponent that fits in int.
 		panic("numeric: strconv.AppendFloat wrote an exponent that strconv.Atoi does not read")
 	}
 	// The number is 0.d times 10^n, and has k digits.

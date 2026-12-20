@@ -73,6 +73,7 @@ type Writer struct {
 // Finish returns.
 func Create(d *disk.FS, path string, o Options) (*Writer, error) {
 	if o.Group == nil {
+		// Precondition: callers supply a non-nil Group function.
 		panic("valuefile: Create with no group function")
 	}
 	return create(d, path, o)

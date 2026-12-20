@@ -257,3 +257,39 @@ func TestTheDecodersRefuseWhatNoTypeHolds(t *testing.T) {
 		t.Errorf("the Struct returns as %v, want %v", got, mixed)
 	}
 }
+
+// TestInvalidUTF8StringRejected checks that both decoders refuse invalid UTF-8
+// in Value_StringValue (top-level and nested) with INVALID_VALUE and without
+// echoing raw bytes.
+func TestInvalidUTF8StringRejected(t *testing.T) {
+	badUTF8 := []string{"\xff", "a\x80b", "\xed\xa0\x80"}
+	strT := types.Of(types.String)
+	arrT := typestest.Must(types.ArrayOf(strT))
+	stT := typestest.Must(types.StructOf([]types.Field{{Name: "s", Type: strT}}))
+	mapT := typestest.Must(types.MapOf(strT, strT))
+	for _, s := range badUTF8 {
+		for _, tc := range []struct {
+			name string
+			v    *osmiav1.Value
+			typ  types.Type
+		}{
+			{"scalar", pv(s), strT},
+			{"array", arrayPV(pv(s)), arrT},
+			{"struct", structPV(pv(s)), stT},
+			{"map key", mapPV(pv(s), pv("ok")), mapT},
+			{"map value", mapPV(pv("ok"), pv(s)), mapT},
+		} {
+			for _, d := range decoders {
+				_, err := d.decode(tc.v, tc.typ)
+				e, ok := errors.AsType[*dberr.Error](err)
+				if !ok || e.Reason() != reasons.InvalidValue {
+					t.Errorf("%s %s (%q): %v, want INVALID_VALUE", d.name, tc.name, s, err)
+					continue
+				}
+				if strings.Contains(e.Error(), s) {
+					t.Errorf("%s %s leaked raw invalid UTF-8 into %q", d.name, tc.name, e.Error())
+				}
+			}
+		}
+	}
+}

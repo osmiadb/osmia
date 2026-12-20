@@ -289,6 +289,8 @@ func AppendCanonicalValue(dst []byte, v types.Value) []byte {
 		return dst
 	case types.Nominal:
 	}
+	// Precondition: types.Value never holds types.Nominal (nominal values
+	// carry their base scalar kind) or an invalid Kind.
 	panic("sketch: a value of the kind " + v.Kind().String())
 }
 

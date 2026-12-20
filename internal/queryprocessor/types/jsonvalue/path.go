@@ -206,6 +206,7 @@ func Scalar(v string) (string, bool) {
 	case '"':
 		s, err := jsontext.AppendUnquote(nil, v)
 		if err != nil {
+			// Precondition: v is a canonical text form returned by Parse or Find.
 			panic("jsonvalue: Scalar reads a string that is not in a text form")
 		}
 		return string(s), true

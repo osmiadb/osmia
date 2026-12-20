@@ -85,6 +85,8 @@ func (n NominalTarget) FullName() string {
 // panics for a kind that has arguments.
 func Of(k Kind) Type {
 	if !k.Valid() || k == Decimal || k == Nominal || k.IsComposite() {
+		// Precondition: callers use DecimalOf, NominalOf, ArrayOf, MapOf, or
+		// StructOf for parameterized or composite kinds.
 		panic(fmt.Sprintf("types: Of the kind %s, which has arguments or is no kind", k))
 	}
 	return Type{kind: k}
@@ -260,14 +262,17 @@ func StructOf(fields []Field) (Type, error) {
 func NominalOf(target NominalTarget, base Type) Type {
 	if target.Schema != "" {
 		if err := CheckName("schema", target.Schema); err != nil {
+			// Precondition: callers validate schema name with CheckName first.
 			panic(fmt.Sprintf("types: invalid nominal target schema: %v", err))
 		}
 	}
 	if err := CheckName("type", target.Name); err != nil {
+		// Precondition: callers validate type name with CheckName first.
 		panic(fmt.Sprintf("types: invalid nominal target name: %v", err))
 	}
 	if base.kind != 0 {
 		if base.nullable || base.kind == Nominal || !base.kind.Ordered() {
+			// Precondition: callers pass a non-null built-in ordered scalar base type or zero Type.
 			panic(fmt.Sprintf("types: a nominal type has the base type %s, which is not an ordered built-in scalar type", base))
 		}
 		b := base
@@ -291,6 +296,7 @@ func nested(t Type, inner uint8) (Type, error) {
 // build a type take only complete types.
 func mustComplete(t Type) {
 	if !t.Complete() {
+		// Precondition: type constructors accept only complete types.
 		panic("types: a type is built from a type that is not complete")
 	}
 }
@@ -403,6 +409,7 @@ func (t Type) Keyable() bool { return t.ValueType().kind.Ordered() }
 // must panics when t is not of the kind k.
 func (t Type) must(k Kind) {
 	if t.kind != k {
+		// Precondition: callers invoke each kind-specific accessor only on a Type of kind k.
 		panic(fmt.Sprintf("types: a type of the kind %s is used as a type of the kind %s", t.kind, k))
 	}
 }

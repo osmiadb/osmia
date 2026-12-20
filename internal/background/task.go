@@ -93,9 +93,11 @@ type Task struct {
 // this package or step or failed is nil.
 func (e *Executor) Register(name string, class Class, step Step, failed func(error)) *Task {
 	if int(class) >= classCount {
+		// Precondition: callers pass a defined Class constant (< classCount).
 		panic(fmt.Sprintf("register the background task %q: %s is not a class of the executor", name, class))
 	}
 	if step == nil || failed == nil {
+		// Precondition: callers supply non-nil step and failed callbacks.
 		panic(fmt.Sprintf("register the background task %q: the step and the failure function must not be nil", name))
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -104,6 +106,7 @@ func (e *Executor) Register(name string, class Class, step Step, failed func(err
 	defer e.mu.Unlock()
 	if e.closed {
 		cancel()
+		// Precondition: callers register tasks only before closing the executor.
 		panic(fmt.Sprintf("register the background task %q: the executor is closed", name))
 	}
 	t.slot = len(e.tasks)

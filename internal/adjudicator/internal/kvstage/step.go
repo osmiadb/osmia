@@ -54,6 +54,7 @@ func Missing[T any]() Step[T] {
 // can never masquerade as a preload miss.
 func Fault[T any](err error) Step[T] {
 	if err == nil {
+		// Precondition: callers pass a non-nil error so a fault never acts as a miss.
 		panic("kvstage: Fault called with nil error")
 	}
 	return Step[T]{err: err, kind: stepFault}

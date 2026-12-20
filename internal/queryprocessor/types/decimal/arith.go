@@ -73,9 +73,11 @@ func (d Decimal) Mul(e Decimal) (product Decimal, ok bool) {
 // Div panics when e is 0, or scale is not from 0 to MaxDigits.
 func (d Decimal) Div(e Decimal, scale int) (quotient Decimal, ok bool) {
 	if e.coef.isZero() {
+		// Precondition: callers reject division by zero before calling Div.
 		panic("decimal: Div by 0")
 	}
 	if scale < 0 || scale > MaxDigits {
+		// Precondition: callers pass a validated DECIMAL scale in [0, MaxDigits].
 		panic(fmt.Sprintf("decimal: Div to the scale %d; the scale is from 0 to %d", scale, MaxDigits))
 	}
 	// d / e * 10^scale is the integer quotient of the coefficients, with
@@ -112,6 +114,7 @@ func (d Decimal) Div(e Decimal, scale int) (quotient Decimal, ok bool) {
 // panics when scale is less than 0.
 func (d Decimal) RoundHalfEven(scale int) Decimal {
 	if scale < 0 {
+		// Precondition: callers pass a non-negative rounding scale.
 		panic(fmt.Sprintf("decimal: RoundHalfEven to the scale %d, less than 0", scale))
 	}
 	if scale >= int(d.scale) {

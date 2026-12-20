@@ -53,6 +53,7 @@ type FileName struct {
 // the storage engine picks the kind.
 func NewFileName(kind FileKind, sum [sha256.Size]byte) FileName {
 	if kind.Extension() == "" {
+		// Precondition: callers pass DataFile or ValueFile.
 		panic(fmt.Sprintf("base: %s is not a kind of a file", kind))
 	}
 	return FileName{kind: kind, sum: sum}

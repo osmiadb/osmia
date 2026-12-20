@@ -86,6 +86,7 @@ func errorsInterceptor(d Deps) connect.ServerInterceptor {
 	return func(next connect.ServerFunc) connect.ServerFunc {
 		return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
 			if d.Halt.Stopping() {
+				// net/http aborts the response quietly only for http.ErrAbortHandler.
 				panic(http.ErrAbortHandler)
 			}
 			defer stopOnPanic(ctx, d, spec)
@@ -138,6 +139,7 @@ func stopOnPanic(ctx context.Context, d Deps, spec connect.Spec) {
 		panic(r)
 	}
 	_ = d.Halt.Stop(context.WithoutCancel(ctx), panicError(spec, r))
+	// net/http aborts the response quietly only for http.ErrAbortHandler.
 	panic(http.ErrAbortHandler)
 }
 

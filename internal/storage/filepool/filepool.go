@@ -255,6 +255,7 @@ func (g *group) release(e *entry) error {
 	p.mu.Lock()
 	if e.refs <= 0 {
 		p.mu.Unlock()
+		// Precondition: callers must not copy a Handle by value or release it twice.
 		panic("filepool: Release of a file that the Handle no longer holds")
 	}
 	e.refs--

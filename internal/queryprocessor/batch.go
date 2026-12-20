@@ -677,13 +677,12 @@ func runSteps(tx *txn.Tx, b *batchRun, lead exec.Leader, deferred error, first *
 		b.reuse = make([]reusedPlan, len(b.steps))
 	}
 	binder := newStepBinder(b.steps)
-	var inserts exec.LastInserts
 	for i, s := range b.steps {
 		if i == 0 && first != nil {
 			results[0] = *first
 			continue
 		}
-		res, err := execute(tx, b.plans, i, i, b.parsed[i], s, b.page(i), lead, b.readOnly, deferred, &b.reuse[i], &inserts, results[:i], binder)
+		res, err := execute(tx, b.plans, i, i, b.parsed[i], s, b.page(i), lead, b.readOnly, deferred, &b.reuse[i], results[:i], binder)
 		if err != nil {
 			return nil, AtStep(i, err)
 		}
@@ -733,9 +732,8 @@ func complete(out []exec.Result, f commitrequest.Finalized, fit func([]exec.Resu
 // deferred is nil when the commit completes the result. Otherwise the result
 // goes to the client without the values that the commit gives the events of an
 // EMIT, and a RETURNING that reads them fails with deferred. readOnly is true
-// for a read-only transaction. inserts holds the last inserted row per table
-// and must not be nil.
-func execute(tx *txn.Tx, plans *planCache, stmtNum, stepIndex int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error, reuse *reusedPlan, inserts *exec.LastInserts, results []exec.Result, binder *stepbind.Resolver) (exec.Result, error) {
+// for a read-only transaction.
+func execute(tx *txn.Tx, plans *planCache, stmtNum, stepIndex int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error, reuse *reusedPlan, results []exec.Result, binder *stepbind.Resolver) (exec.Result, error) {
 	if tx.Unfenced() {
 		return exec.Result{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s runs after UNFENCE TENANT in the transaction; UNFENCE TENANT is the last statement of a transaction", dberr.IdentOf(parsed.Statement.Kind())))
 	}
@@ -779,7 +777,7 @@ func execute(tx *txn.Tx, plans *planCache, stmtNum, stepIndex int, parsed *synta
 	if pr.crossed {
 		runTx = crossedTx{Tx: tx, tn: pr.filler}
 	}
-	res, err := exec.ExecutePage(runTx, acct, pr.plan, pr.values, lead, page, inserts)
+	res, err := exec.ExecutePage(runTx, acct, pr.plan, pr.values, lead, page)
 	if err == nil {
 		err = tx.CheckLive()
 	}

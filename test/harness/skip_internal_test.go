@@ -38,12 +38,47 @@ func TestSkipMixOpsCombineATableAnEventAndADeadLetter(t *testing.T) {
 		kinds := skipKinds(op.Steps)
 		return len(kinds) >= 3 && slices.Equal(kinds[:3], []int{check.SkipTable, check.SkipEvent, check.SkipDeadLetter})
 	}
+	checkSafeStepParams := func(seed Seed, label string, op workload.TxOp) {
+		t.Helper()
+		if !workload.HasStepParams(op.Steps) {
+			return
+		}
+		if op.DryRun {
+			t.Errorf("seed %d (%s): dry_run op contains step_params", seed, label)
+		}
+		if op.Method != history.MethodTransaction {
+			return
+		}
+		if op.Rollback {
+			t.Errorf("seed %d (%s): rollback Transaction contains step_params", seed, label)
+		}
+		if op.CommitSteps <= 0 || op.CommitSteps > len(op.Steps) {
+			t.Errorf("seed %d (%s): Transaction with step_params has invalid CommitSteps=%d for %d steps", seed, label, op.CommitSteps, len(op.Steps))
+			return
+		}
+		commitAt := len(op.Steps) - op.CommitSteps
+		if workload.HasStepParams(op.Steps[:commitAt]) {
+			t.Errorf("seed %d (%s): Transaction has step_params before CommitTx.steps (commitAt=%d)", seed, label, commitAt)
+		}
+		for j := commitAt; j < len(op.Steps); j++ {
+			for name, ref := range op.Steps[j].StepParams {
+				if int(ref.Step) < commitAt || int(ref.Step) >= j {
+					t.Errorf("seed %d (%s): step %d param %q refs step %d outside commit suffix [%d, %d)", seed, label, j, name, ref.Step, commitAt, j)
+				}
+			}
+		}
+		if op.Cut != nil && !op.Cut.AfterCommit && op.Cut.Step > commitAt {
+			t.Errorf("seed %d (%s): Cut.Step=%d exceeds commitAt=%d with step_params in CommitTx.steps", seed, label, op.Cut.Step, commitAt)
+		}
+	}
+	commitWithChild, commitSplitTail := 0, 0
 	for _, seed := range []Seed{1, 2, 3, 37} {
 		l := workload.NewTxLoad(uint64(seed))
 		modes := map[int]int{}
 		seen := map[int64]bool{}
 		for _, w := range l.Workers {
 			for i, op := range w.Ops {
+				checkSafeStepParams(seed, "load", op)
 				if !combined(op) {
 					continue
 				}
@@ -58,17 +93,44 @@ func TestSkipMixOpsCombineATableAnEventAndADeadLetter(t *testing.T) {
 					if marked {
 						t.Errorf("seed %d: the dry run %v has a marker", seed, op.Steps)
 					}
+					if workload.HasStepParams(op.Steps) {
+						t.Errorf("seed %d: SkipMixDryRun unexpectedly has step_params", seed)
+					}
 				case op.CommitSteps > 0:
 					if check.SkipKindOf(op.Steps[len(op.Steps)-op.CommitSteps].SQL) == check.SkipNone && check.SkipKindOf(op.Steps[len(op.Steps)-2].SQL) == check.SkipNone {
 						t.Errorf("seed %d: the Transaction has no statement with ON ROW ERROR SKIP in CommitTx.steps", seed)
 					}
+					if workload.HasStepParams(op.Steps) {
+						commitWithChild++
+						if op.CommitSteps != len(op.Steps) || !op.CommitOnly {
+							t.Errorf("seed %d: SkipMixCommitSteps with child has CommitSteps=%d (len=%d) CommitOnly=%v, want full CommitOnly suffix", seed, op.CommitSteps, len(op.Steps), op.CommitOnly)
+						}
+					} else if op.CommitSteps < len(op.Steps) {
+						commitSplitTail++
+					}
 					modes[workload.SkipMixCommitSteps]++
 				case op.Rollback || op.Steps[0].Assert.IsSome():
+					if op.Rollback && workload.HasStepParams(op.Steps) {
+						t.Errorf("seed %d: SkipMixAborted rollback unexpectedly has step_params", seed)
+					}
 					modes[workload.SkipMixAborted]++
 				case op.Key != "" && slices.ContainsFunc(w.Ops[i+1:], func(o workload.TxOp) bool { return o.Key == op.Key }):
 					modes[workload.SkipMixKeyed]++
 				default:
 					t.Errorf("seed %d: the combined request %+v is of no way of skipMixModes", seed, op)
+				}
+			}
+		}
+		for _, kind := range []struct {
+			name string
+			cut  int
+		}{
+			{"cut-in-request", workload.CutInRequest},
+			{"cut-after-commit", workload.CutAfterCommit},
+		} {
+			for _, w := range l.WithCuts(uint64(seed), kind.cut) {
+				for _, op := range w.Ops {
+					checkSafeStepParams(seed, kind.name, op)
 				}
 			}
 		}
@@ -85,6 +147,7 @@ func TestSkipMixOpsCombineATableAnEventAndADeadLetter(t *testing.T) {
 		keyed := 0
 		for _, w := range crash.Workers {
 			for _, op := range w.Ops {
+				checkSafeStepParams(seed, "crash", op)
 				if combined(op) && op.Key != "" {
 					keyed++
 				}
@@ -93,6 +156,12 @@ func TestSkipMixOpsCombineATableAnEventAndADeadLetter(t *testing.T) {
 		if keyed < 2 {
 			t.Errorf("seed %d: the load of the crash points sends %d keyed combined batches, want 2 or more", seed, keyed)
 		}
+	}
+	if commitWithChild == 0 {
+		t.Error("none of the tested seeds produced SkipMixCommitSteps with the child ac step")
+	}
+	if commitSplitTail == 0 {
+		t.Error("none of the tested seeds produced SkipMixCommitSteps split across execute and CommitTx.steps")
 	}
 }
 

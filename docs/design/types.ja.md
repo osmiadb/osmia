@@ -311,7 +311,7 @@ CREATE TYPE        plan_id      AS STRING;
   * 等値比較（`=`、`!=`、`[NOT] IN`、`IS [NOT] DISTINCT FROM`）、順序比較（`<`、`<=`、`>`、`>=`、`[NOT] BETWEEN`、`ORDER BY`、`min`、`max`）、`GROUP BY`、`DISTINCT` に使える。
   * 主キー、`UNIQUE` 制約、単一列索引（`INDEX`）、テーブル・Stream・Queue の列、`Nullable(T)`、`Array(T)`（multi-valued index を含む）、`Struct` のフィールド、`Map(K, V)` のキーと値に使える。
   * `CREATE TENANT TYPE` で定義した**テナント型**だけが `TENANT KEY` に使える（[テナント型](#テナント型)、[宣言](tenants.ja.md#宣言)）。通常の `CREATE TYPE` で定義した名目型と組み込み型は `TENANT KEY` に使えない。
-  * 基底型が `INT64` または `UINT64` の名目型は `AUTO_INCREMENT` と `last_insert_value()` に使える（[自動採番](tables.ja.md#自動採番)）。
+  * 基底型が `INT64` または `UINT64` の名目型は `AUTO_INCREMENT` に使える（[自動採番](tables.ja.md#自動採番)）。
   * **組み込みスカラー関数の引数：** 基底スカラー型 `B` を受け取る組み込みスカラー関数の引数（`to_date`、`to_timestamp`、`parse_timestamp`、`date_trunc`、`date_part`、`add_months`、`time_bucket`、`lower`、`upper`、`trim`、`substring`、`char_length`、`byte_length`）には、`B` を基底とする名目型 `M`（テナント型を含む）の式を `CAST` なしでそのまま渡せる。関数の名前が行う操作を明示しているため、`CAST` を書かせても意図は明確にならないからである。
     * 暦の上で丸める関数とずらす関数は、入力の名目型 `M` を保つ：`date_trunc(unit, <TIMESTAMP 基底の M>, tz)`、`date_trunc(unit, <DATE 基底の M>)`、`add_months(<DATE 基底の M>, months)`、`time_bucket(width, <TIMESTAMP 基底の M> [, origin])` は `M` を返す。`time_bucket` の `origin` には `M` または `TIMESTAMP` の式を書け、別の名目型の式は `TYPE_MISMATCH` とする。
     * 型を変える関数と要素を取り出す関数（`to_date`、`to_timestamp`、`parse_timestamp`、`date_part`、`lower`、`upper`、`trim`、`substring`、`char_length`、`byte_length`）は、基底型の結果（`DATE`、`TIMESTAMP`、`INT64`、`STRING`）を返す。`lower` などが `M` を返さないのは、`STRING` 基底のテナント型の文字種と長さの制約を、結果の値が満たすとは限らないためである。

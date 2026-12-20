@@ -214,7 +214,7 @@ func TestMergeRowErrorsKeepsTheOrderOfTheRows(t *testing.T) {
 func TestADivisionByZeroOfAnInputRowNamesTheRow(t *testing.T) {
 	_, tx := memTable(t, []catalog.Column{{Name: "v", Type: types.Of(types.String)}}, nil)
 	const sql = "INSERT INTO t (id, v) VALUES (1, 'a'), (2 / 0, 'b')"
-	_, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx, sql, nil, false), bind.Values(), &pageTestLeader{}, new(LastInserts))
+	_, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx, sql, nil, false), bind.Values(), &pageTestLeader{})
 	e, ok := errors.AsType[*dberr.Error](err)
 	if !ok || e.Reason() != reasons.DivisionByZero {
 		t.Fatalf("%s = %v, want DIVISION_BY_ZERO", sql, err)

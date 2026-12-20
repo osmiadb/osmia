@@ -109,7 +109,7 @@ func runGroupOn(t *testing.T, tx *pageTestTxn, n *plan.Group, views []ShardView,
 		t.Fatal(err)
 	}
 	r := &run{statement: newStatement(tx, nil, &pageTestLeader{}, nil), acct: acct}
-	env := &bind.Env{Work: acct, Queries: r, Inserts: new(LastInserts)}
+	env := &bind.Env{Work: acct, Queries: r}
 	scope := acct.Scope()
 	defer scope.Release()
 	all := newGroups(scope)

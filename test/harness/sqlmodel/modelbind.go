@@ -49,8 +49,6 @@ type Bound struct {
 	selects map[*syntax.Select]*selectBind
 	queries map[*syntax.Query]*queryBind
 	ctes    map[*syntax.CTE]*catalog.Table
-	// inserted holds the column of each call of last_insert_value.
-	inserted map[*syntax.Call]insertedRef
 	// write is the binding of an INSERT, an UPDATE, or a DELETE, or nil.
 	// For an EMIT, it is the binding of emit, the INSERT into the table of
 	// its events that gives the same rows (emitInsert).
@@ -90,13 +88,6 @@ type stepBind struct {
 type fieldPath struct {
 	col catalog.ColumnID
 	ids []types.FieldID
-}
-
-// insertedRef is the binding of last_insert_value(<table>.<column>): the
-// table and the position of the column in its definition.
-type insertedRef struct {
-	table *catalog.Table
-	pos   int
 }
 
 // queryBind is the binding of a query: the columns of its result, the keys
@@ -286,7 +277,7 @@ func newBinder(cat *Catalog, s syntax.Statement, params []Value) *binder {
 		stmt: s, cat: cat, params: params,
 		refs: map[*syntax.ColumnRef]*colRef{}, steps: map[*syntax.Step]*stepBind{}, keys: map[syntax.Expr]int{},
 		selects: map[*syntax.Select]*selectBind{}, queries: map[*syntax.Query]*queryBind{}, ctes: map[*syntax.CTE]*catalog.Table{},
-		inserted: map[*syntax.Call]insertedRef{}, rules: map[*catalog.Table]*tableRules{},
+		rules:  map[*catalog.Table]*tableRules{},
 		named:  map[catalog.ObjectID]map[catalog.ColumnID]bool{},
 		fields: map[catalog.ObjectID][]fieldPath{}, links: map[catalog.ObjectID][]catalog.LinkID{},
 	}
@@ -1025,31 +1016,9 @@ func ctesOf(sc *scope) *cteScope {
 }
 
 // bindCall binds the call e: the arguments of an aggregate function read
-// the rows of the group, and not its keys, and last_insert_value names a
-// table and its column.
+// the rows of the group, and not its keys.
 func (bd *binder) bindCall(e *syntax.Call, sc *scope) error {
 	name := strings.ToLower(e.Name.Name)
-	if name == "last_insert_value" {
-		if len(e.Args) != 1 {
-			return NotRunForm("a call of last_insert_value with %d arguments", len(e.Args))
-		}
-		ref, ok := e.Args[0].(*syntax.ColumnRef)
-		if !ok || len(ref.Parts) != 2 {
-			return NotRunForm("last_insert_value of another argument than <table>.<column>")
-		}
-		t, ok := bd.cat.Table(ref.Parts[0].Name)
-		if !ok {
-			return fmt.Errorf("%w %s", ErrNoTable, ref.Parts[0].Name)
-		}
-		pos, ok := t.ColumnIndexByName(ref.Parts[1].Name)
-		if !ok {
-			return fmt.Errorf("%w %s", ErrNoColumn, ref.Parts[1].Name)
-		}
-		bd.read(t.ID)
-		bd.name(t, pos)
-		bd.b.inserted[e] = insertedRef{table: t, pos: pos}
-		return nil
-	}
 	in := sc
 	if sc != nil && sc.grouping && aggregateFuncs[name] {
 		in = &scope{items: sc.items, outer: sc.outer, ctes: sc.ctes}

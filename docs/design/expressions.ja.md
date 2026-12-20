@@ -371,20 +371,6 @@ CREATE TABLE orders (
 * 1 つの文に書いた複数の呼び出しは、同じ行でも、それぞれ別の値を返す。
 * 呼び出しを、計画の段階で一度だけ評価して定数に置き換えることはしない。置き換えると、多くの行に同じ値が入り、主キーでは違反になり、一意でない列では誤りが黙って残るためである。
 
-### 直前の挿入値の取得
-
-```sql
-INSERT INTO invoices (amount) VALUES ($amount);
-INSERT INTO invoice_lines (invoice_id, item) VALUES (last_insert_value(invoices.id), $item);
-```
-
-定義は [`defs/functions.txtpb`](../../defs/functions.txtpb)（`last_insert_value`）にある。
-
-* `AUTO_INCREMENT` の列に限らず、`DEFAULT uuidv7()` など任意の列に使える。
-* 引数にはテーブルと列を直接書く。
-* そのトランザクションで、まだそのテーブルに行を追加していなければエラー（`INVALID_REQUEST`）とする。
-* 1 つの文で複数の行を追加した場合は、最後の行の値を返す。
-
 ## 集計関数
 
 一覧と各関数の型・規則は [`defs/functions.txtpb`](../../defs/functions.txtpb)（`aggregate`）にある。

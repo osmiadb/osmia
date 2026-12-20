@@ -55,7 +55,7 @@ enum Dependence {
   DEPENDENCE_TRANSACTION = 2;
   // The value depends on the arguments and on the data.
   // The data are the rows and the events that the transaction reads or
-  // writes, such as the rows that it added.
+  // writes.
   DEPENDENCE_DATA = 3;
   // The value can change at each call.
   // A call can give another value each time that it is evaluated with the
@@ -78,8 +78,8 @@ enum FunctionGroup {
   FUNCTION_GROUP_ARRAY = 5;
   // The generation of IDs.
   FUNCTION_GROUP_ID = 6;
-  // The value of the last inserted row.
-  FUNCTION_GROUP_LAST_INSERT = 7;
+  reserved 7;
+  reserved "FUNCTION_GROUP_LAST_INSERT";
   // Maps.
   FUNCTION_GROUP_MAP = 8;
   // NULL handling.

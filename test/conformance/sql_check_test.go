@@ -166,7 +166,7 @@ func TestCreateTableNamesItsCheckConstraints(t *testing.T) {
 // its row alone, and calls only deterministic functions. CREATE TABLE fails
 // with no table for a condition of another type, a column that the table
 // does not have, a parameter, a subquery, an aggregate function, or a call
-// of NOW(), uuidv7(), uuidv4(), or last_insert_value().
+// of NOW(), uuidv7(), or uuidv4().
 func TestCreateTableChecksTheConditionOfACheckConstraint(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -194,7 +194,6 @@ func TestCreateTableChecksTheConditionOfACheckConstraint(t *testing.T) {
 				{"NOW() IS NOT NULL", invalid},
 				{"CAST(uuidv7() AS STRING) <> ''", invalid},
 				{"id > 0 OR uuidv4() IS NULL", invalid},
-				{"last_insert_value(other.id) > 0", invalid},
 			} {
 				step := sqlStep(head + tc.cond + "))")
 				if strings.Contains(tc.cond, "$") {

@@ -1,11 +1,9 @@
 package bind
 
 import (
-	"fmt"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -82,73 +80,6 @@ func setAutoColumns(t Table, targets []int) []AutoColumn {
 		}
 	}
 	return out
-}
-
-// lastInsert is the column that a call of last_insert_value() names: a
-// column of a table, by their IDs, with their names for the errors.
-type lastInsert struct {
-	table  catalog.ObjectID
-	column catalog.ColumnID
-	// name is the name of the table, with its namespace.
-	name string
-	typ  types.Type
-}
-
-// insertedColumn returns the column that the argument e of a call of
-// last_insert_value() names: <table>.<column>, or <namespace>.<table>.<column>.
-// It reads the catalog through Uses: the call reads the rows that the
-// transaction added, and no definition decides a conflict. It fails with
-// INVALID_REQUEST when e is no such name, and with OBJECT_NOT_FOUND when the
-// table or the column does not exist.
-func (b binder) insertedColumn(e syntax.Expr) (*lastInsert, error) {
-	ref, ok := e.(*syntax.ColumnRef)
-	if !ok || len(ref.Parts) < 2 || len(ref.Parts) > 3 {
-		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the argument of last_insert_value at the offset %d is no column written as <table>.<column>; the function takes the name of a column of a table", e.Pos()))
-	}
-	parts := ref.Parts
-	var name *syntax.ObjectName
-	if len(parts) == 3 {
-		name = syntax.QualifiedObjectName(parts[0], parts[1])
-	} else {
-		name = syntax.UnqualifiedObjectName(parts[len(parts)-2])
-	}
-	t, schema, err := table(name, b.catalog.Uses)
-	if err != nil {
-		return nil, err
-	}
-	full := schema + "." + name.Name.Name
-	across, err := b.checkTableAccess(t, full)
-	if err != nil {
-		return nil, err
-	}
-	b.readsAcross(across)
-	column := parts[len(parts)-1].Name
-	pos, ok := t.ColumnIndexByName(column)
-	if !ok {
-		return nil, notFoundIdent(catalog.ObjectColumn, dberr.Qualified(qualifiedIdent(full), dberr.IdentOf(parts[len(parts)-1])))
-	}
-	col := t.Columns[pos]
-	return &lastInsert{table: t.ID, column: col.ID, name: full, typ: col.Type}, nil
-}
-
-// LastInsertValue is the kernel of last_insert_value(<table>.<column>): the
-// value of the column in the last row that the transaction added to the
-// table, up to the evaluation. It fails with INVALID_REQUEST when the
-// transaction added no row to the table before the evaluation.
-func (scalars) LastInsertValue(functions.Signature) scalarKernel {
-	return func(c *call) (*Expr, error) {
-		target, at := c.inserted, c.at
-		return newExpr(c.typ, func(_ []types.Value, env *Env) (types.Value, error) {
-			if env.Inserts != nil {
-				if def, values, ok := env.Inserts.LastInserted(target.table); ok {
-					if pos, ok := def.ColumnIndex(target.column); ok {
-						return values[pos], nil
-					}
-				}
-			}
-			return types.Value{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("last_insert_value at the offset %d has no row: the transaction added no row to the table %s before the call", at, qualifiedIdent(target.name)))
-		}), nil
-	}
 }
 
 // SetAutoIncrement is a SET AUTO_INCREMENT: it raises the counter of the

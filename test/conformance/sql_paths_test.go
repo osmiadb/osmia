@@ -597,10 +597,13 @@ func TestALinkNamesARowOfTheTenantOfItsRow(t *testing.T) {
 			cl.checkIn(t, "t2", "SELECT i.id, i.customer.name AS name, (SELECT count(*) FROM lines AS l WHERE l.invoice_id = i.id) AS n FROM invoices AS i",
 				cols("id", "INT64", "name", "STRING", "n", "Nullable(INT64)"), []*osmiav1.Row{values(i(10), s1("b2"), i(1)), values(i(11), s1("a2"), i(1))}, false)
 			res := cl.batchIn(t, "t1",
-				sqlStep("INSERT INTO customers (tenant_id, id, name) VALUES ('t1', 2, 'b1')"),
-				sqlStep("SELECT c.tenant_id, c.name FROM customers AS c WHERE c.id = last_insert_value(customers.id)"),
+				sqlStep("INSERT INTO customers (tenant_id, id, name) VALUES ('t1', 2, 'b1') RETURNING id"),
+				&osmiav1.SqlStep{
+					Sql:        "SELECT c.tenant_id, c.name FROM customers AS c WHERE c.id = $id",
+					StepParams: map[string]*osmiav1.StepRef{"id": refCol(0, "id")},
+				},
 			)
-			checkResult(t, "a SELECT of the key of the last insert", res[1], cols("tenant_id", "public.tk_string", "name", "STRING"), []*osmiav1.Row{values(s1("t1"), s1("b1"))}, false)
+			checkResult(t, "a SELECT of the key returned by INSERT", res[1], cols("tenant_id", "public.tk_string", "name", "STRING"), []*osmiav1.Row{values(s1("t1"), s1("b1"))}, false)
 		},
 	})
 }

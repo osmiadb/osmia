@@ -59,7 +59,7 @@ const (
 	DependenceTransaction Dependence = 2
 	// The value depends on the arguments and on the data.
 	// The data are the rows and the events that the transaction reads or
-	// writes, such as the rows that it added.
+	// writes.
 	DependenceData Dependence = 3
 	// The value can change at each call.
 	// A call can give another value each time that it is evaluated with the
@@ -196,7 +196,7 @@ func Lookup(name string) (Function, bool) {
 
 // All returns every function, in the order of the list.
 func All() []Function {
-	return []Function{NonNull, Lower, Upper, CharLength, ByteLength, Trim, Substring, Abs, Round, RoundHalfEven, Now, ToDate, ToTimestamp, ParseTimestamp, DateTrunc, TimeBucket, DatePart, AddMonths, JsonValue, JsonQuery, JsonExists, JsonObject, JsonArray, JsonContains, JsonSet, JsonRemove, Has, HasAny, HasAll, Length, MapContainsKey, MapKeys, Uuidv7, Uuidv4, LastInsertValue, Count, Sum, Avg, Min, Max, Percentile, ApproxCountDistinct, ApproxPercentile, Unnest, DeadLetters, ScheduledEvents, UnsettledEvents}
+	return []Function{NonNull, Lower, Upper, CharLength, ByteLength, Trim, Substring, Abs, Round, RoundHalfEven, Now, ToDate, ToTimestamp, ParseTimestamp, DateTrunc, TimeBucket, DatePart, AddMonths, JsonValue, JsonQuery, JsonExists, JsonObject, JsonArray, JsonContains, JsonSet, JsonRemove, Has, HasAny, HasAll, Length, MapContainsKey, MapKeys, Uuidv7, Uuidv4, Count, Sum, Avg, Min, Max, Percentile, ApproxCountDistinct, ApproxPercentile, Unnest, DeadLetters, ScheduledEvents, UnsettledEvents}
 }
 
 // The functions of the list, in the order of the list.
@@ -235,19 +235,18 @@ var (
 	MapKeys             = Function{32} // map_keys
 	Uuidv7              = Function{33} // uuidv7
 	Uuidv4              = Function{34} // uuidv4
-	LastInsertValue     = Function{35} // last_insert_value
-	Count               = Function{36} // count
-	Sum                 = Function{37} // sum
-	Avg                 = Function{38} // avg
-	Min                 = Function{39} // min
-	Max                 = Function{40} // max
-	Percentile          = Function{41} // percentile
-	ApproxCountDistinct = Function{42} // approx_count_distinct
-	ApproxPercentile    = Function{43} // approx_percentile
-	Unnest              = Function{44} // unnest
-	DeadLetters         = Function{45} // dead_letters
-	ScheduledEvents     = Function{46} // scheduled_events
-	UnsettledEvents     = Function{47} // unsettled_events
+	Count               = Function{35} // count
+	Sum                 = Function{36} // sum
+	Avg                 = Function{37} // avg
+	Min                 = Function{38} // min
+	Max                 = Function{39} // max
+	Percentile          = Function{40} // percentile
+	ApproxCountDistinct = Function{41} // approx_count_distinct
+	ApproxPercentile    = Function{42} // approx_percentile
+	Unnest              = Function{43} // unnest
+	DeadLetters         = Function{44} // dead_letters
+	ScheduledEvents     = Function{45} // scheduled_events
+	UnsettledEvents     = Function{46} // unsettled_events
 )
 
 // Scalar is the code that computes the scalar functions. It has one method for
@@ -339,8 +338,6 @@ type Scalar[K any] interface {
 	Uuidv7(s Signature) K
 	// Uuidv4 returns the kernel of uuidv4().
 	Uuidv4(s Signature) K
-	// LastInsertValue returns the kernel of last_insert_value(column).
-	LastInsertValue(s Signature) K
 }
 
 // ScalarKernels returns the kernel of each signature of the scalar functions.
@@ -389,7 +386,6 @@ func ScalarKernels[K any](impl Scalar[K]) Kernels[K] {
 	ks.k[41] = impl.MapKeys(Signature{41})
 	ks.k[42] = impl.Uuidv7(Signature{42})
 	ks.k[43] = impl.Uuidv4(Signature{43})
-	ks.k[44] = impl.LastInsertValue(Signature{44})
 	return ks
 }
 
@@ -443,27 +439,27 @@ type Aggregate[K any] interface {
 // AggregateKernels returns the kernel of each signature of the aggregate functions.
 func AggregateKernels[K any](impl Aggregate[K]) Kernels[K] {
 	ks := Kernels[K]{k: make([]K, len(signatureTable))}
-	ks.k[45] = impl.CountStar(Signature{45})
-	ks.k[46] = impl.CountAny(Signature{46})
-	ks.k[47] = impl.SumInt64(Signature{47})
-	ks.k[48] = impl.SumUint64(Signature{48})
-	ks.k[49] = impl.SumDecimal(Signature{49})
-	ks.k[50] = impl.SumFloat64(Signature{50})
-	ks.k[51] = impl.AvgInt64(Signature{51})
-	ks.k[52] = impl.AvgUint64(Signature{52})
-	ks.k[53] = impl.AvgDecimal(Signature{53})
-	ks.k[54] = impl.AvgFloat64(Signature{54})
-	ks.k[55] = impl.Min(Signature{55})
-	ks.k[56] = impl.Max(Signature{56})
-	ks.k[57] = impl.PercentileInt64Float64Literal(Signature{57})
-	ks.k[58] = impl.PercentileUint64Float64Literal(Signature{58})
-	ks.k[59] = impl.PercentileDecimalFloat64Literal(Signature{59})
-	ks.k[60] = impl.PercentileFloat64Float64Literal(Signature{60})
-	ks.k[61] = impl.ApproxCountDistinct(Signature{61})
-	ks.k[62] = impl.ApproxPercentileInt64Float64Literal(Signature{62})
-	ks.k[63] = impl.ApproxPercentileUint64Float64Literal(Signature{63})
-	ks.k[64] = impl.ApproxPercentileDecimalFloat64Literal(Signature{64})
-	ks.k[65] = impl.ApproxPercentileFloat64Float64Literal(Signature{65})
+	ks.k[44] = impl.CountStar(Signature{44})
+	ks.k[45] = impl.CountAny(Signature{45})
+	ks.k[46] = impl.SumInt64(Signature{46})
+	ks.k[47] = impl.SumUint64(Signature{47})
+	ks.k[48] = impl.SumDecimal(Signature{48})
+	ks.k[49] = impl.SumFloat64(Signature{49})
+	ks.k[50] = impl.AvgInt64(Signature{50})
+	ks.k[51] = impl.AvgUint64(Signature{51})
+	ks.k[52] = impl.AvgDecimal(Signature{52})
+	ks.k[53] = impl.AvgFloat64(Signature{53})
+	ks.k[54] = impl.Min(Signature{54})
+	ks.k[55] = impl.Max(Signature{55})
+	ks.k[56] = impl.PercentileInt64Float64Literal(Signature{56})
+	ks.k[57] = impl.PercentileUint64Float64Literal(Signature{57})
+	ks.k[58] = impl.PercentileDecimalFloat64Literal(Signature{58})
+	ks.k[59] = impl.PercentileFloat64Float64Literal(Signature{59})
+	ks.k[60] = impl.ApproxCountDistinct(Signature{60})
+	ks.k[61] = impl.ApproxPercentileInt64Float64Literal(Signature{61})
+	ks.k[62] = impl.ApproxPercentileUint64Float64Literal(Signature{62})
+	ks.k[63] = impl.ApproxPercentileDecimalFloat64Literal(Signature{63})
+	ks.k[64] = impl.ApproxPercentileFloat64Float64Literal(Signature{64})
 	return ks
 }
 
@@ -483,10 +479,10 @@ type Table[K any] interface {
 // TableKernels returns the kernel of each signature of the table functions.
 func TableKernels[K any](impl Table[K]) Kernels[K] {
 	ks := Kernels[K]{k: make([]K, len(signatureTable))}
-	ks.k[66] = impl.Unnest(Signature{66})
-	ks.k[67] = impl.DeadLetters(Signature{67})
-	ks.k[68] = impl.ScheduledEvents(Signature{68})
-	ks.k[69] = impl.UnsettledEvents(Signature{69})
+	ks.k[65] = impl.Unnest(Signature{65})
+	ks.k[66] = impl.DeadLetters(Signature{66})
+	ks.k[67] = impl.ScheduledEvents(Signature{67})
+	ks.k[68] = impl.UnsettledEvents(Signature{68})
 	return ks
 }
 
@@ -559,19 +555,18 @@ var functionTable = [...]functionEntry{
 	{name: "map_keys", kind: KindScalar, dependence: DependenceArguments, forms: []Form{{34}}},
 	{name: "uuidv7", kind: KindScalar, dependence: DependenceCall, forms: []Form{{35}}},
 	{name: "uuidv4", kind: KindScalar, dependence: DependenceCall, forms: []Form{{36}}},
-	{name: "last_insert_value", kind: KindScalar, dependence: DependenceData, forms: []Form{{37}}},
-	{name: "count", kind: KindAggregate, dependence: DependenceArguments, forms: []Form{{38}, {39}}},
-	{name: "sum", kind: KindAggregate, dependence: DependenceArguments, forms: []Form{{40}}},
-	{name: "avg", kind: KindAggregate, dependence: DependenceArguments, forms: []Form{{41}}},
-	{name: "min", kind: KindAggregate, dependence: DependenceArguments, forms: []Form{{42}}},
-	{name: "max", kind: KindAggregate, dependence: DependenceArguments, forms: []Form{{43}}},
-	{name: "percentile", kind: KindAggregate, dependence: DependenceArguments, forms: []Form{{44}}},
-	{name: "approx_count_distinct", kind: KindAggregate, dependence: DependenceArguments, forms: []Form{{45}}},
-	{name: "approx_percentile", kind: KindAggregate, dependence: DependenceArguments, forms: []Form{{46}}},
-	{name: "unnest", kind: KindTable, dependence: DependenceArguments, forms: []Form{{47}}},
-	{name: "dead_letters", kind: KindTable, dependence: DependenceData, forms: []Form{{48}}},
-	{name: "scheduled_events", kind: KindTable, dependence: DependenceData, forms: []Form{{49}}},
-	{name: "unsettled_events", kind: KindTable, dependence: DependenceData, forms: []Form{{50}}},
+	{name: "count", kind: KindAggregate, dependence: DependenceArguments, forms: []Form{{37}, {38}}},
+	{name: "sum", kind: KindAggregate, dependence: DependenceArguments, forms: []Form{{39}}},
+	{name: "avg", kind: KindAggregate, dependence: DependenceArguments, forms: []Form{{40}}},
+	{name: "min", kind: KindAggregate, dependence: DependenceArguments, forms: []Form{{41}}},
+	{name: "max", kind: KindAggregate, dependence: DependenceArguments, forms: []Form{{42}}},
+	{name: "percentile", kind: KindAggregate, dependence: DependenceArguments, forms: []Form{{43}}},
+	{name: "approx_count_distinct", kind: KindAggregate, dependence: DependenceArguments, forms: []Form{{44}}},
+	{name: "approx_percentile", kind: KindAggregate, dependence: DependenceArguments, forms: []Form{{45}}},
+	{name: "unnest", kind: KindTable, dependence: DependenceArguments, forms: []Form{{46}}},
+	{name: "dead_letters", kind: KindTable, dependence: DependenceData, forms: []Form{{47}}},
+	{name: "scheduled_events", kind: KindTable, dependence: DependenceData, forms: []Form{{48}}},
+	{name: "unsettled_events", kind: KindTable, dependence: DependenceData, forms: []Form{{49}}},
 }
 
 // formTable holds the forms. Its first entry is the zero value of Form.
@@ -613,20 +608,19 @@ var formTable = [...]formEntry{
 	{function: Function{32}, params: []Param{{name: "m", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{41}}},
 	{function: Function{33}, star: false, distinct: false, signatures: []Signature{{42}}},
 	{function: Function{34}, star: false, distinct: false, signatures: []Signature{{43}}},
-	{function: Function{35}, params: []Param{{name: "<table>.<column>", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{44}}},
-	{function: Function{36}, star: true, distinct: false, signatures: []Signature{{45}}, empty: EmptyResultZero},
-	{function: Function{36}, params: []Param{{name: "x", optional: false, variadic: false}}, star: false, distinct: true, signatures: []Signature{{46}}, empty: EmptyResultZero},
-	{function: Function{37}, params: []Param{{name: "x", optional: false, variadic: false}}, star: false, distinct: true, signatures: []Signature{{47}, {48}, {49}, {50}}, empty: EmptyResultNull},
-	{function: Function{38}, params: []Param{{name: "x", optional: false, variadic: false}}, star: false, distinct: true, signatures: []Signature{{51}, {52}, {53}, {54}}, empty: EmptyResultNull},
+	{function: Function{35}, star: true, distinct: false, signatures: []Signature{{44}}, empty: EmptyResultZero},
+	{function: Function{35}, params: []Param{{name: "x", optional: false, variadic: false}}, star: false, distinct: true, signatures: []Signature{{45}}, empty: EmptyResultZero},
+	{function: Function{36}, params: []Param{{name: "x", optional: false, variadic: false}}, star: false, distinct: true, signatures: []Signature{{46}, {47}, {48}, {49}}, empty: EmptyResultNull},
+	{function: Function{37}, params: []Param{{name: "x", optional: false, variadic: false}}, star: false, distinct: true, signatures: []Signature{{50}, {51}, {52}, {53}}, empty: EmptyResultNull},
+	{function: Function{38}, params: []Param{{name: "x", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{54}}, empty: EmptyResultNull},
 	{function: Function{39}, params: []Param{{name: "x", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{55}}, empty: EmptyResultNull},
-	{function: Function{40}, params: []Param{{name: "x", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{56}}, empty: EmptyResultNull},
-	{function: Function{41}, params: []Param{{name: "x", optional: false, variadic: false}, {name: "p", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{57}, {58}, {59}, {60}}, empty: EmptyResultNull},
-	{function: Function{42}, params: []Param{{name: "x", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{61}}, empty: EmptyResultZero},
-	{function: Function{43}, params: []Param{{name: "x", optional: false, variadic: false}, {name: "p", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{62}, {63}, {64}, {65}}, empty: EmptyResultNull},
-	{function: Function{44}, params: []Param{{name: "arr", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{66}}},
-	{function: Function{45}, params: []Param{{name: "<consumer|queue|schedule>", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{67}}},
-	{function: Function{46}, params: []Param{{name: "<stream|queue>", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{68}}},
-	{function: Function{47}, params: []Param{{name: "<consumer|queue|schedule>", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{69}}},
+	{function: Function{40}, params: []Param{{name: "x", optional: false, variadic: false}, {name: "p", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{56}, {57}, {58}, {59}}, empty: EmptyResultNull},
+	{function: Function{41}, params: []Param{{name: "x", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{60}}, empty: EmptyResultZero},
+	{function: Function{42}, params: []Param{{name: "x", optional: false, variadic: false}, {name: "p", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{61}, {62}, {63}, {64}}, empty: EmptyResultNull},
+	{function: Function{43}, params: []Param{{name: "arr", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{65}}},
+	{function: Function{44}, params: []Param{{name: "<consumer|queue|schedule>", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{66}}},
+	{function: Function{45}, params: []Param{{name: "<stream|queue>", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{67}}},
+	{function: Function{46}, params: []Param{{name: "<consumer|queue|schedule>", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{68}}},
 }
 
 // signatureTable holds the signatures. Its first entry is the zero value of
@@ -676,32 +670,31 @@ var signatureTable = [...]signatureEntry{
 	{form: Form{34}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Map)}, result: sqltypes.ResultByRule(sqltypes.ResultRuleKeys, false), hasResult: true},
 	{form: Form{35}, result: sqltypes.ResultOf(sqltypes.Uuid, false), hasResult: true},
 	{form: Form{36}, result: sqltypes.ResultOf(sqltypes.Uuid, false), hasResult: true},
-	{form: Form{37}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleColumn)}, result: sqltypes.ResultByRule(sqltypes.ResultRuleColumn, false), hasResult: true},
-	{form: Form{38}, result: sqltypes.ResultOf(sqltypes.Int64, false), hasResult: true},
-	{form: Form{39}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleAny)}, result: sqltypes.ResultOf(sqltypes.Int64, false), hasResult: true},
-	{form: Form{40}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Int64)}, result: sqltypes.ResultOf(sqltypes.Int64, false), hasResult: true},
-	{form: Form{40}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Uint64)}, result: sqltypes.ResultOf(sqltypes.Uint64, false), hasResult: true},
-	{form: Form{40}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Decimal)}, result: sqltypes.ResultByRule(sqltypes.ResultRuleSum, false), hasResult: true},
-	{form: Form{40}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Float64)}, result: sqltypes.ResultOf(sqltypes.Float64, false), hasResult: true},
-	{form: Form{41}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Int64)}, result: sqltypes.ResultByRule(sqltypes.ResultRuleAvg, false), hasResult: true},
-	{form: Form{41}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Uint64)}, result: sqltypes.ResultByRule(sqltypes.ResultRuleAvg, false), hasResult: true},
-	{form: Form{41}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Decimal)}, result: sqltypes.ResultByRule(sqltypes.ResultRuleAvg, false), hasResult: true},
-	{form: Form{41}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Float64)}, result: sqltypes.ResultByRule(sqltypes.ResultRuleAvg, false), hasResult: true},
+	{form: Form{37}, result: sqltypes.ResultOf(sqltypes.Int64, false), hasResult: true},
+	{form: Form{38}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleAny)}, result: sqltypes.ResultOf(sqltypes.Int64, false), hasResult: true},
+	{form: Form{39}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Int64)}, result: sqltypes.ResultOf(sqltypes.Int64, false), hasResult: true},
+	{form: Form{39}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Uint64)}, result: sqltypes.ResultOf(sqltypes.Uint64, false), hasResult: true},
+	{form: Form{39}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Decimal)}, result: sqltypes.ResultByRule(sqltypes.ResultRuleSum, false), hasResult: true},
+	{form: Form{39}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Float64)}, result: sqltypes.ResultOf(sqltypes.Float64, false), hasResult: true},
+	{form: Form{40}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Int64)}, result: sqltypes.ResultByRule(sqltypes.ResultRuleAvg, false), hasResult: true},
+	{form: Form{40}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Uint64)}, result: sqltypes.ResultByRule(sqltypes.ResultRuleAvg, false), hasResult: true},
+	{form: Form{40}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Decimal)}, result: sqltypes.ResultByRule(sqltypes.ResultRuleAvg, false), hasResult: true},
+	{form: Form{40}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Float64)}, result: sqltypes.ResultByRule(sqltypes.ResultRuleAvg, false), hasResult: true},
+	{form: Form{41}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleOrder)}, result: sqltypes.ResultByRule(sqltypes.ResultRuleArgument, true), hasResult: true},
 	{form: Form{42}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleOrder)}, result: sqltypes.ResultByRule(sqltypes.ResultRuleArgument, true), hasResult: true},
-	{form: Form{43}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleOrder)}, result: sqltypes.ResultByRule(sqltypes.ResultRuleArgument, true), hasResult: true},
-	{form: Form{44}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Int64), sqltypes.ArgByRule(sqltypes.ArgRuleFloat64Literal)}, result: sqltypes.ResultOf(sqltypes.Float64, false), hasResult: true},
-	{form: Form{44}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Uint64), sqltypes.ArgByRule(sqltypes.ArgRuleFloat64Literal)}, result: sqltypes.ResultOf(sqltypes.Float64, false), hasResult: true},
-	{form: Form{44}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Decimal), sqltypes.ArgByRule(sqltypes.ArgRuleFloat64Literal)}, result: sqltypes.ResultOf(sqltypes.Float64, false), hasResult: true},
-	{form: Form{44}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Float64), sqltypes.ArgByRule(sqltypes.ArgRuleFloat64Literal)}, result: sqltypes.ResultOf(sqltypes.Float64, false), hasResult: true},
-	{form: Form{45}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleEquality)}, result: sqltypes.ResultOf(sqltypes.Int64, false), hasResult: true},
-	{form: Form{46}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Int64), sqltypes.ArgByRule(sqltypes.ArgRuleFloat64Literal)}, result: sqltypes.ResultOf(sqltypes.Float64, false), hasResult: true},
-	{form: Form{46}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Uint64), sqltypes.ArgByRule(sqltypes.ArgRuleFloat64Literal)}, result: sqltypes.ResultOf(sqltypes.Float64, false), hasResult: true},
-	{form: Form{46}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Decimal), sqltypes.ArgByRule(sqltypes.ArgRuleFloat64Literal)}, result: sqltypes.ResultOf(sqltypes.Float64, false), hasResult: true},
-	{form: Form{46}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Float64), sqltypes.ArgByRule(sqltypes.ArgRuleFloat64Literal)}, result: sqltypes.ResultOf(sqltypes.Float64, false), hasResult: true},
-	{form: Form{47}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Array)}},
-	{form: Form{48}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleConsumerOrQueueOrSchedule)}},
-	{form: Form{49}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleStreamOrQueue)}},
-	{form: Form{50}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleConsumerOrQueueOrSchedule)}},
+	{form: Form{43}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Int64), sqltypes.ArgByRule(sqltypes.ArgRuleFloat64Literal)}, result: sqltypes.ResultOf(sqltypes.Float64, false), hasResult: true},
+	{form: Form{43}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Uint64), sqltypes.ArgByRule(sqltypes.ArgRuleFloat64Literal)}, result: sqltypes.ResultOf(sqltypes.Float64, false), hasResult: true},
+	{form: Form{43}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Decimal), sqltypes.ArgByRule(sqltypes.ArgRuleFloat64Literal)}, result: sqltypes.ResultOf(sqltypes.Float64, false), hasResult: true},
+	{form: Form{43}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Float64), sqltypes.ArgByRule(sqltypes.ArgRuleFloat64Literal)}, result: sqltypes.ResultOf(sqltypes.Float64, false), hasResult: true},
+	{form: Form{44}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleEquality)}, result: sqltypes.ResultOf(sqltypes.Int64, false), hasResult: true},
+	{form: Form{45}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Int64), sqltypes.ArgByRule(sqltypes.ArgRuleFloat64Literal)}, result: sqltypes.ResultOf(sqltypes.Float64, false), hasResult: true},
+	{form: Form{45}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Uint64), sqltypes.ArgByRule(sqltypes.ArgRuleFloat64Literal)}, result: sqltypes.ResultOf(sqltypes.Float64, false), hasResult: true},
+	{form: Form{45}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Decimal), sqltypes.ArgByRule(sqltypes.ArgRuleFloat64Literal)}, result: sqltypes.ResultOf(sqltypes.Float64, false), hasResult: true},
+	{form: Form{45}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Float64), sqltypes.ArgByRule(sqltypes.ArgRuleFloat64Literal)}, result: sqltypes.ResultOf(sqltypes.Float64, false), hasResult: true},
+	{form: Form{46}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Array)}},
+	{form: Form{47}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleConsumerOrQueueOrSchedule)}},
+	{form: Form{48}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleStreamOrQueue)}},
+	{form: Form{49}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleConsumerOrQueueOrSchedule)}},
 }
 
 // byName holds each function by its name.
@@ -740,7 +733,6 @@ var byName = map[string]Function{
 	"map_keys":              MapKeys,
 	"uuidv7":                Uuidv7,
 	"uuidv4":                Uuidv4,
-	"last_insert_value":     LastInsertValue,
 	"count":                 Count,
 	"sum":                   Sum,
 	"avg":                   Avg,
@@ -756,7 +748,7 @@ var byName = map[string]Function{
 }
 
 // FunctionCount is the number of the functions of the list.
-const FunctionCount = 47
+const FunctionCount = 46
 
 // functionTable has one entry for each function, after the entry of the zero Function.
 var _ *[FunctionCount + 1]functionEntry = &functionTable
@@ -805,7 +797,6 @@ type Cases[V any] struct {
 	MapKeys             V
 	Uuidv7              V
 	Uuidv4              V
-	LastInsertValue     V
 	Count               V
 	Sum                 V
 	Avg                 V
@@ -862,19 +853,18 @@ func NewFunctionTable[V any](c Cases[V]) FunctionTable[V] {
 		32: c.MapKeys,
 		33: c.Uuidv7,
 		34: c.Uuidv4,
-		35: c.LastInsertValue,
-		36: c.Count,
-		37: c.Sum,
-		38: c.Avg,
-		39: c.Min,
-		40: c.Max,
-		41: c.Percentile,
-		42: c.ApproxCountDistinct,
-		43: c.ApproxPercentile,
-		44: c.Unnest,
-		45: c.DeadLetters,
-		46: c.ScheduledEvents,
-		47: c.UnsettledEvents,
+		35: c.Count,
+		36: c.Sum,
+		37: c.Avg,
+		38: c.Min,
+		39: c.Max,
+		40: c.Percentile,
+		41: c.ApproxCountDistinct,
+		42: c.ApproxPercentile,
+		43: c.Unnest,
+		44: c.DeadLetters,
+		45: c.ScheduledEvents,
+		46: c.UnsettledEvents,
 	}}
 }
 
@@ -954,30 +944,28 @@ func (f Function) Match[R any](c Cases[R]) R {
 	case 34:
 		return c.Uuidv4
 	case 35:
-		return c.LastInsertValue
-	case 36:
 		return c.Count
-	case 37:
+	case 36:
 		return c.Sum
-	case 38:
+	case 37:
 		return c.Avg
-	case 39:
+	case 38:
 		return c.Min
-	case 40:
+	case 39:
 		return c.Max
-	case 41:
+	case 40:
 		return c.Percentile
-	case 42:
+	case 41:
 		return c.ApproxCountDistinct
-	case 43:
+	case 42:
 		return c.ApproxPercentile
-	case 44:
+	case 43:
 		return c.Unnest
-	case 45:
+	case 44:
 		return c.DeadLetters
-	case 46:
+	case 45:
 		return c.ScheduledEvents
-	case 47:
+	case 46:
 		return c.UnsettledEvents
 	}
 	var zero R

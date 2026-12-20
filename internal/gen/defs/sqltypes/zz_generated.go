@@ -220,9 +220,6 @@ const (
 	// every type but a `Map` whose keys are not `STRING`
 	// A type that JSON can hold.
 	ArgRuleJsonValue ArgRule = 7
-	// a column, written as `<table>.<column>`
-	// The name of a table and of one of its columns, and not an expression.
-	ArgRuleColumn ArgRule = 8
 	// the name of a Consumer or a Queue
 	// The name of a Consumer or a Queue, and not an expression.
 	ArgRuleConsumerOrQueue ArgRule = 9
@@ -266,8 +263,6 @@ func (v ArgRule) String() string {
 		return "same_array"
 	case ArgRuleJsonValue:
 		return "json_value"
-	case ArgRuleColumn:
-		return "column"
 	case ArgRuleConsumerOrQueue:
 		return "consumer_or_queue"
 	case ArgRuleStreamOrQueue:
@@ -309,9 +304,6 @@ const (
 	// the scale of the argument or 9, whichever is larger. The scale of an
 	// integer is 0.
 	ResultRuleAvg ResultRule = 4
-	// the type of the column
-	// The type of the column that the argument names.
-	ResultRuleColumn ResultRule = 5
 	// `DECIMAL(38, max(s1, s2))`
 	// DECIMAL with 38 digits, and the larger scale of the two operands.
 	ResultRuleDecimalAdd ResultRule = 6
@@ -346,8 +338,6 @@ func (v ResultRule) String() string {
 		return "sum"
 	case ResultRuleAvg:
 		return "avg"
-	case ResultRuleColumn:
-		return "column"
 	case ResultRuleDecimalAdd:
 		return "decimal_add"
 	case ResultRuleDecimalMultiply:

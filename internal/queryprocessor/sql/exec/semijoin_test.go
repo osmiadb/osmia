@@ -184,7 +184,7 @@ func TestASemiJoinHoldsTheLeafOfItsPullbackOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-		res, err := Execute(tx, acct, plan.Build(bound.Statement), bind.Values(), &pageTestLeader{}, new(LastInserts))
+		res, err := Execute(tx, acct, plan.Build(bound.Statement), bind.Values(), &pageTestLeader{})
 		if err != nil {
 			t.Fatal(err)
 		}

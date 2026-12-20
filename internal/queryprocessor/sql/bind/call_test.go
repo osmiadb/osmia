@@ -29,7 +29,7 @@ func TestACallFindsItsFunctionByNameWithoutCase(t *testing.T) {
 		{"SELECT COUNT(DISTINCT id) AS n FROM t", failure{}},
 		{"SELECT Sum(id) AS n FROM t", failure{}},
 		{"SELECT unnest(ARRAY[1]) AS n", failure{reason: reasons.Unimplemented}},
-		{"SELECT Last_Insert_Value(t.id) AS n", failure{}},
+		{"SELECT Char_Length(name) AS n FROM t", failure{}},
 		{"SELECT Lower(name) AS n FROM t", failure{}},
 		{"SELECT NULLIF(id, 1) AS n FROM t", failure{}},
 	} {

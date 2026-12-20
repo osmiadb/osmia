@@ -299,7 +299,7 @@ func badTable(columns string) string {
 // column. The expression of a generated column reads no generated column,
 // itself included, and calls no function whose value depends on more than
 // its arguments: NOW(), uuidv7(), and uuidv4(). Neither has a parameter, a
-// subquery, an aggregate function, or a call of last_insert_value(). A
+// subquery, or an aggregate function. A
 // generated column is not in the primary key and is not the column of
 // TENANT KEY, and has no DEFAULT and no AUTO_INCREMENT. A DEFAULT of NULL
 // alone of a column without NULL fails. An expression of another type than
@@ -334,7 +334,6 @@ func TestCreateTableChecksTheExpressionsOfItsColumns(t *testing.T) {
 				{sql: badTable("a INT64 DEFAULT (SELECT 1)"), want: invalid},
 				{sql: badTable("a BOOL DEFAULT EXISTS (SELECT 1)"), want: invalid},
 				{sql: badTable("a INT64 DEFAULT count(*)"), want: invalid},
-				{sql: badTable("a INT64 DEFAULT last_insert_value(bad.id)"), want: invalid},
 				{sql: badTable("a INT64 DEFAULT NULL"), want: invalid},
 				{sql: badTable("a INT64, b INT64 AS (c + 1) STORED, c INT64 AS (a + 1) STORED"), want: invalid},
 				{sql: badTable("a INT64 AS (a + 1) STORED"), want: invalid},
@@ -344,7 +343,6 @@ func TestCreateTableChecksTheExpressionsOfItsColumns(t *testing.T) {
 				{sql: badTable("b INT64, a INT64 AS (b + $p1) STORED"), params: []*osmiav1.Value{int64Value(1)}, want: invalid},
 				{sql: badTable("b INT64, a BOOL AS (b IN (SELECT 1)) STORED"), want: invalid},
 				{sql: badTable("b INT64, a INT64 AS (sum(b)) STORED"), want: invalid},
-				{sql: badTable("b INT64, a INT64 AS (last_insert_value(bad.b)) STORED"), want: invalid},
 				{sql: badTable("a INT64 AS (1) STORED DEFAULT 1"), want: syntaxError("DEFAULT 1")},
 				{sql: badTable("a INT64 AS (1) STORED AUTO_INCREMENT"), want: syntaxError("AUTO_INCREMENT")},
 				{sql: "CREATE TABLE bad (id INT64, a INT64, k INT64 AS (a) STORED, PRIMARY KEY (id, k))", want: invalid},

@@ -103,23 +103,6 @@ func TestEachTenantNumbersItsRowsFromOne(t *testing.T) {
 	wantRows(t, "the next number of the tenant tb", res[0], [][]types.Value{{i64(2)}})
 }
 
-// last_insert_value() gives the value of a column of the last row that the
-// transaction added to the table, also a column without AUTO_INCREMENT. A
-// transaction that added no row to the table gets INVALID_REQUEST.
-func TestLastInsertValueGivesTheLastRowOfTheTransaction(t *testing.T) {
-	e := newEnv(t, true)
-	l := startLeader(t, e)
-	batch(t, l, step(createCounted), step("CREATE TABLE lines (id INT64 AUTO_INCREMENT, parent INT64, name STRING, PRIMARY KEY (id))"))
-	res := batch(t, l,
-		step("INSERT INTO counted (name) VALUES ('a'), ('b')"),
-		step("INSERT INTO lines (parent, name) VALUES (last_insert_value(counted.id), last_insert_value(public.counted.name))"),
-		step("SELECT last_insert_value(counted.id) AS c, last_insert_value(lines.id) AS l, last_insert_value(lines.parent) AS p"),
-	)
-	wantRows(t, "the last rows", res[2], [][]types.Value{{i64(2), i64(1), i64(2)}})
-	_, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("SELECT last_insert_value(counted.id) AS c")}, nil, nil)
-	wantReason(t, "last_insert_value() in a batch that added no row", err, reasons.InvalidRequest)
-}
-
 // A batch that the server runs again takes new numbers: the numbers of the
 // run that conflicted are never given again.
 func TestABatchThatRunsAgainTakesNewNumbers(t *testing.T) {

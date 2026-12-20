@@ -77,7 +77,7 @@ func runDeferredSQL(t *testing.T, tx *deferredTestTxn, sql string, params ...typ
 	if err != nil {
 		t.Fatalf("bind %q: %v", sql, err)
 	}
-	res, err := Execute(tx, newMemAcct(t, nil), plan.Build(bound.Statement), bind.Values(params...), &pageTestLeader{}, new(LastInserts))
+	res, err := Execute(tx, newMemAcct(t, nil), plan.Build(bound.Statement), bind.Values(params...), &pageTestLeader{})
 	if err != nil {
 		t.Fatalf("exec %q: %v", sql, err)
 	}
@@ -100,7 +100,7 @@ func TestResultDeferredFlags(t *testing.T) {
 		"UPDATE t SET n = 20 WHERE id = 1 RETURNING id, n",
 		"EXPLAIN SELECT id FROM t",
 	} {
-		res, err := Execute(tableTx, newMemAcct(t, nil), planSQL(t, tableTx, sql, nil, false), nil, &pageTestLeader{}, new(LastInserts))
+		res, err := Execute(tableTx, newMemAcct(t, nil), planSQL(t, tableTx, sql, nil, false), nil, &pageTestLeader{})
 		if err != nil {
 			t.Fatalf("%q: %v", sql, err)
 		}
@@ -272,22 +272,22 @@ func TestStandaloneSingleColumnWrappedUnnestExec(t *testing.T) {
 	}
 
 	pNull := wrap(types.Int64Value(5), types.Null(), types.Int64Value(9))
-	res, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx, "SELECT u.x FROM unnest($p1) AS u(x Nullable(INT64))", []types.Value{pNull}, false), bind.Values(pNull), &pageTestLeader{}, new(LastInserts))
+	res, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx, "SELECT u.x FROM unnest($p1) AS u(x Nullable(INT64))", []types.Value{pNull}, false), bind.Values(pNull), &pageTestLeader{})
 	if err != nil || len(res.Rows) != 3 || res.Rows[0][0].AsInt64() != 5 || !res.Rows[1][0].IsNull() || res.Rows[2][0].AsInt64() != 9 {
 		t.Fatalf("Nullable 1-col unnest = (%v, %v)", res.Rows, err)
 	}
 
 	// bindUnnestNoCols with quoted uppercase alias AS "BadAlias" preserves alias and unpacks.
-	res, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, `INSERT INTO t (id, n, j, tags) SELECT 1, "BadAlias", JSON '{}', ARRAY[] FROM unnest($p1) AS "BadAlias"`, []types.Value{wrap(types.Null())}, false), bind.Values(wrap(types.Null())), &pageTestLeader{}, new(LastInserts))
+	res, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, `INSERT INTO t (id, n, j, tags) SELECT 1, "BadAlias", JSON '{}', ARRAY[] FROM unnest($p1) AS "BadAlias"`, []types.Value{wrap(types.Null())}, false), bind.Values(wrap(types.Null())), &pageTestLeader{})
 	if err != nil || res.ChangedCount != opt.Some[uint64](1) {
 		t.Fatalf("BadAlias unnest insert = (%+v, %v)", res, err)
 	}
 	jsonDoc := typestest.JSON(`{"k":1}`)
-	res, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, `INSERT INTO t (id, n, j, tags) SELECT 2, NULL, "BadAlias", ARRAY[] FROM unnest($p1) AS "BadAlias"`, []types.Value{wrap(jsonDoc)}, false), bind.Values(wrap(jsonDoc)), &pageTestLeader{}, new(LastInserts))
+	res, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, `INSERT INTO t (id, n, j, tags) SELECT 2, NULL, "BadAlias", ARRAY[] FROM unnest($p1) AS "BadAlias"`, []types.Value{wrap(jsonDoc)}, false), bind.Values(wrap(jsonDoc)), &pageTestLeader{})
 	if err != nil || res.ChangedCount != opt.Some[uint64](1) {
 		t.Fatalf("BadAlias JSON unnest insert = (%+v, %v)", res, err)
 	}
-	res, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, `INSERT INTO t (id, n, j, tags) SELECT 3, NULL, JSON '{}', "BadAlias" FROM unnest($p1) AS "BadAlias"`, []types.Value{wrap(types.ArrayValue([]types.Value{types.StringValue("a")}))}, false), bind.Values(wrap(types.ArrayValue([]types.Value{types.StringValue("a")}))), &pageTestLeader{}, new(LastInserts))
+	res, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, `INSERT INTO t (id, n, j, tags) SELECT 3, NULL, JSON '{}', "BadAlias" FROM unnest($p1) AS "BadAlias"`, []types.Value{wrap(types.ArrayValue([]types.Value{types.StringValue("a")}))}, false), bind.Values(wrap(types.ArrayValue([]types.Value{types.StringValue("a")}))), &pageTestLeader{})
 	if err != nil || res.ChangedCount != opt.Some[uint64](1) {
 		t.Fatalf("BadAlias Array unnest insert = (%+v, %v)", res, err)
 	}

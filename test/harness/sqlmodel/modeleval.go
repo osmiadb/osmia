@@ -46,9 +46,6 @@ type Tx struct {
 	// the rows in the order of their first writes.
 	writes map[rowRef]*write
 	order  []rowRef
-	// inserted holds the last row that the statements added to each table,
-	// which last_insert_value() reads.
-	inserted map[catalog.ObjectID]write
 	// fails holds the reasons of the errors that the statements that ran
 	// can end with, and that the transaction did not end with.
 	fails Failures
@@ -176,7 +173,7 @@ func NewTx(src Tables, tenant string, opts TxOptions) *Tx {
 	if opts.Volatile == nil {
 		opts.Volatile = AnyVolatile{}
 	}
-	return &Tx{src: src, tenant: tenant, opts: opts, writes: map[rowRef]*write{}, inserted: map[catalog.ObjectID]write{}, gaps: map[Counter]*NumberGap{}}
+	return &Tx{src: src, tenant: tenant, opts: opts, writes: map[rowRef]*write{}, gaps: map[Counter]*NumberGap{}}
 }
 
 // Changes returns the writes of the transaction, in the order of the rows
@@ -341,7 +338,7 @@ func (tx *Tx) Run(b *Bound) (*Result, error) {
 
 // run runs the bound statement b, as Run says.
 func (tx *Tx) run(b *Bound) (*Result, error) {
-	qr := newQueryRun(b, tx, tx.tenant, evaluator{params: b.params, ids: tx.opts.Volatile, inserted: tx.lastInserted})
+	qr := newQueryRun(b, tx, tx.tenant, evaluator{params: b.params, ids: tx.opts.Volatile})
 	if err := qr.readTables(); err != nil {
 		return nil, err
 	}
@@ -402,7 +399,7 @@ func (tx *Tx) Emit(b *Bound) ([]EmitRow, error) {
 	if !emitRunsFrom(b.emit) {
 		return nil, NotRunForm("an EMIT with FROM that reads a table")
 	}
-	qr := newQueryRun(b, tx, tx.tenant, evaluator{params: b.params, ids: tx.opts.Volatile, inserted: tx.lastInserted})
+	qr := newQueryRun(b, tx, tx.tenant, evaluator{params: b.params, ids: tx.opts.Volatile})
 	var out []EmitRow
 	row := func(values []tupleValue) error {
 		r := tx.rowOfTuple(b, b.write, values)
@@ -442,16 +439,6 @@ func (tx *Tx) Emit(b *Bound) ([]EmitRow, error) {
 		}
 	}
 	return out, nil
-}
-
-// lastInserted returns the last row that the statements added to the table
-// t, in the layout of t, or nil.
-func (tx *Tx) lastInserted(t *catalog.Table) ([]Value, error) {
-	w, ok := tx.inserted[t.ID]
-	if !ok {
-		return nil, nil
-	}
-	return ProjectRow(w.row, w.def, t), nil
 }
 
 // returning returns the result of RETURNING of the write of b with the rows
@@ -781,9 +768,6 @@ func (tx *Tx) insert(qr *queryRun, s *syntax.Insert) (*Result, error) {
 	if fails |= f; fails != 0 {
 		return nil, &FailError{Fails: fails | tx.fails, What: "the INSERT into the table " + w.name}
 	}
-	if len(written) > 0 {
-		tx.inserted[t.ID] = write{def: t, row: written[len(written)-1]}
-	}
 	res, err := tx.returning(qr, written)
 	if err != nil {
 		return nil, err
@@ -1062,7 +1046,7 @@ func (tx *Tx) inputTuples(qr *queryRun, s *syntax.Insert) ([]inputTuple, error) 
 	for _, elem := range *params[k].Array {
 		one := slices.Clone(params)
 		one[k] = history.ArrayValue(elem)
-		eq := newQueryRun(qr.b, tx, tx.tenant, evaluator{params: one, ids: tx.opts.Volatile, inserted: tx.lastInserted})
+		eq := newQueryRun(qr.b, tx, tx.tenant, evaluator{params: one, ids: tx.opts.Volatile})
 		tuples, err := tx.insertTuples(eq, s)
 		var fe *FailError
 		switch {
@@ -1307,7 +1291,6 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 	var stmtFails Failures
 	var written [][]Value
 	var changes []rowChange
-	var last []Value
 	touched := map[string]bool{}
 	gaps := map[Counter]*NumberGap{}
 	numbers := func(row []Value, wrote bool) {
@@ -1464,10 +1447,6 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 			if r.numbered {
 				numbers(ch.new, true)
 			}
-			last = ch.new
-			if s.Query == nil {
-				tx.inserted[t.ID] = write{def: t, row: ch.new}
-			}
 		} else {
 			matched++
 		}
@@ -1489,9 +1468,6 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 	}
 	for c, g := range gaps {
 		tx.gaps[c] = g
-	}
-	if last != nil {
-		tx.inserted[t.ID] = write{def: t, row: last}
 	}
 	res, err := tx.returning(qr, written)
 	if err != nil {

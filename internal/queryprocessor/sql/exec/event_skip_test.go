@@ -117,7 +117,7 @@ func runEventWrite(t *testing.T, tx *stagedEvents, sql string, params ...types.V
 	if err != nil {
 		return Result{}, err
 	}
-	return Execute(tx, newMemAcct(t, nil), plan.Build(bound.Statement), bind.Values(params...), &pageTestLeader{}, new(LastInserts))
+	return Execute(tx, newMemAcct(t, nil), plan.Build(bound.Statement), bind.Values(params...), &pageTestLeader{})
 }
 
 // withSkip returns the statement sql with ON ROW ERROR SKIP before its
@@ -299,7 +299,7 @@ func TestAnEmitWithoutPositionsReturnsNone(t *testing.T) {
 		"EMIT INTO ev (k) VALUES (u.k) FROM unnest($p1) AS u(k INT64, d INT64) ORDER BY u.k RETURNING k",
 	} {
 		tx := newStagedEvents(t, catalog.KindStream)
-		res, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx.pageTestTxn, sql, nil, false), bind.Values(kd([2]int64{1, 1}, [2]int64{2, 1})), &pageTestLeader{}, new(LastInserts))
+		res, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx.pageTestTxn, sql, nil, false), bind.Values(kd([2]int64{1, 1}, [2]int64{2, 1})), &pageTestLeader{})
 		if err != nil || len(res.Rows) != 2 || res.ReturnedRowIndices != nil {
 			t.Errorf("%s = %+v, %v; want two rows and no positions", sql, res, err)
 		}
@@ -314,7 +314,7 @@ func TestVisibleAfterPastTheLastTimestampFailsTheRow(t *testing.T) {
 	tx := newStagedEvents(t, catalog.KindStream)
 	tx.now = time.Date(9999, 12, 31, 12, 0, 0, 0, time.UTC)
 	sql := "EMIT INTO ev (k) VALUES (u.k) VISIBLE AFTER u.d * INTERVAL '1 hour' FROM unnest($p1) AS u(k INT64, d INT64) ON ROW ERROR SKIP"
-	res, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx.pageTestTxn, sql, nil, false), bind.Values(kd([2]int64{1, 11}, [2]int64{2, 13}, [2]int64{3, -1})), &pageTestLeader{}, new(LastInserts))
+	res, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx.pageTestTxn, sql, nil, false), bind.Values(kd([2]int64{1, 11}, [2]int64{2, 13}, [2]int64{3, -1})), &pageTestLeader{})
 	if err != nil || !slices.Equal(rowErrorsOf(res.RowErrors), []string{"1 VALUE_OUT_OF_RANGE"}) || !slices.Equal(tx.ks(t), []int64{1, 3}) {
 		t.Errorf("%s = %+v, %v; want the events 1 and 3, and VALUE_OUT_OF_RANGE of the row 1", sql, res, err)
 	}
@@ -325,7 +325,7 @@ func TestVisibleAfterPastTheLastTimestampFailsTheRow(t *testing.T) {
 func TestAnErrorOfReturningFailsTheEventWrite(t *testing.T) {
 	tx := newStagedEvents(t, catalog.KindStream)
 	sql := "EMIT INTO ev (k) VALUES (1), (0) ON ROW ERROR SKIP RETURNING 10 / k"
-	_, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx.pageTestTxn, sql, nil, false), bind.Values(), &pageTestLeader{}, new(LastInserts))
+	_, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx.pageTestTxn, sql, nil, false), bind.Values(), &pageTestLeader{})
 	if reasonOf(err) != reasons.DivisionByZero {
 		t.Errorf("%s = %v, want DIVISION_BY_ZERO", sql, err)
 	}
@@ -339,7 +339,7 @@ func TestTheCommitCompletesTheRowsOfTheEventsThatItTook(t *testing.T) {
 	tx := newStagedEvents(t, catalog.KindStream)
 	tx.events = append(tx.events, logentry.StreamEvent{})
 	sql := "EMIT INTO ev (k, e) VALUES (1, 1), (2, 1 / 0), (3, 3) ON ROW ERROR SKIP RETURNING k, _seq"
-	res, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx.pageTestTxn, sql, nil, false), bind.Values(), &pageTestLeader{}, new(LastInserts))
+	res, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx.pageTestTxn, sql, nil, false), bind.Values(), &pageTestLeader{})
 	if err != nil || res.Complete == nil {
 		t.Fatalf("%s = %+v, %v; want a result to complete", sql, res, err)
 	}
@@ -376,7 +376,7 @@ func TestOnRowErrorSkipOfAnEventWriteMatchesOneRowAtATime(t *testing.T) {
 				rows = append(rows, [2]int64{int64(k), int64(rng.IntN(3) - 1)})
 			}
 			batch := newStagedEvents(t, catalog.KindStream)
-			res, err := Execute(batch, newMemAcct(t, nil), planSQL(t, batch.pageTestTxn, sql, nil, false), bind.Values(kd(rows...)), &pageTestLeader{}, new(LastInserts))
+			res, err := Execute(batch, newMemAcct(t, nil), planSQL(t, batch.pageTestTxn, sql, nil, false), bind.Values(kd(rows...)), &pageTestLeader{})
 			if err != nil {
 				t.Fatalf("%s with %v: %v", sql, rows, err)
 			}
@@ -384,7 +384,7 @@ func TestOnRowErrorSkipOfAnEventWriteMatchesOneRowAtATime(t *testing.T) {
 			var wantErrors []string
 			var wantIndices []uint32
 			for i, row := range rows {
-				one, err := Execute(ref, newMemAcct(t, nil), planSQL(t, ref.pageTestTxn, sql, nil, false), bind.Values(kd(row)), &pageTestLeader{}, new(LastInserts))
+				one, err := Execute(ref, newMemAcct(t, nil), planSQL(t, ref.pageTestTxn, sql, nil, false), bind.Values(kd(row)), &pageTestLeader{})
 				if err != nil {
 					t.Fatalf("%s with %v: %v", sql, row, err)
 				}

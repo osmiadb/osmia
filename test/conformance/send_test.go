@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -126,6 +127,22 @@ func (c *client) sendInteractiveHeld(ctx context.Context, req *osmiav1.ExecuteTx
 	}
 	if answer.GetBegun() == nil {
 		return nil, fmt.Errorf("the answer to BeginTx is %v, want begun", answer)
+	}
+	// TransactionRequest.execute rejects step_params, so send batches with
+	// step_params in CommitTx.steps when no callback runs between steps.
+	if between == nil && slices.ContainsFunc(req.GetSteps(), func(s *osmiav1.SqlStep) bool { return len(s.GetStepParams()) > 0 }) {
+		answer, err = exchange(stream, &osmiav1.TransactionRequest{
+			Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{Steps: req.GetSteps()}},
+		})
+		if err != nil {
+			return nil, err
+		}
+		committed := answer.GetCommitted()
+		if committed == nil {
+			return nil, fmt.Errorf("the answer to CommitTx is %v, want committed", answer)
+		}
+		res = &osmiav1.ExecuteTxResponse{Results: committed.GetResults(), Replayed: committed.GetReplayed()}
+		return res, endsWithNoError(stream)
 	}
 	res = &osmiav1.ExecuteTxResponse{Results: make([]*osmiav1.StepResult, len(req.GetSteps()))}
 	for i, st := range req.GetSteps() {

@@ -236,20 +236,18 @@ func (a arity) param(i int) int {
 // call is a call of a function after its check, at the offset at. written
 // holds the arguments as the statement writes them, and args as expressions:
 // nil for a name. typ is the type of the result that the signature gives.
-// inserted is the column that the argument names, for a function whose
-// result has the type of a column. nominal is true when an argument of a
-// base type takes a nominal type over it (nominalArgs).
+// nominal is true when an argument of a base type takes a nominal type over it
+// (nominalArgs).
 type call struct {
-	fn       functions.Function
-	name     string
-	nominal  bool
-	at       int
-	sig      functions.Signature
-	arity    arity
-	args     []*Expr
-	written  []syntax.Expr
-	typ      types.Type
-	inserted *lastInsert
+	fn      functions.Function
+	name    string
+	nominal bool
+	at      int
+	sig     functions.Signature
+	arity   arity
+	args    []*Expr
+	written []syntax.Expr
+	typ     types.Type
 }
 
 // bindCall checks each argument of the call e, of the form form, in the
@@ -295,12 +293,6 @@ func (b binder) bindCall(form functions.Form, e *syntax.Call, sc *scope) (*call,
 	r, ok := c.sig.Result()
 	if !ok { // a table function
 		return c, nil
-	}
-	if rule, _ := r.Rule(); rule == sqltypes.ResultRuleColumn {
-		var err error
-		if c.inserted, err = b.insertedColumn(c.written[0]); err != nil {
-			return nil, err
-		}
 	}
 	ts := make([]types.Type, len(c.args))
 	for i, x := range c.args {
@@ -712,7 +704,7 @@ func argTypeOf(a sqltypes.Arg, nominal bool) argType {
 			text:    dberr.Sprintf("a value of a type that JSON holds: no Map with keys other than STRING, and no Struct with fields without names"),
 			lenient: true,
 		}
-	case sqltypes.ArgRuleColumn, sqltypes.ArgRuleConsumerOrQueue, sqltypes.ArgRuleConsumerOrQueueOrSchedule, sqltypes.ArgRuleStreamOrQueue:
+	case sqltypes.ArgRuleConsumerOrQueue, sqltypes.ArgRuleConsumerOrQueueOrSchedule, sqltypes.ArgRuleStreamOrQueue:
 		// The argument is a name, which the kernel of the function reads
 		// from the text of the call.
 		return argType{readWritten: func(syntax.Expr) (*Expr, error) { return nil, nil }}
@@ -788,8 +780,6 @@ func resultType(r sqltypes.Result, ts []types.Type, c *call) (types.Type, error)
 		if ts[0].Kind() == types.Float64 {
 			typ = ts[0]
 		}
-	case sqltypes.ResultRuleColumn:
-		typ = c.inserted.typ
 	case sqltypes.ResultRuleDecimalAdd:
 		typ = decimalType(max(ts[0].Scale(), ts[1].Scale()))
 	case sqltypes.ResultRuleDecimalMultiply:

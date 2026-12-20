@@ -103,9 +103,8 @@ enum ArgRule {
   // every type but a `Map` whose keys are not `STRING`
   // A type that JSON can hold.
   ARG_RULE_JSON_VALUE = 7;
-  // a column, written as `<table>.<column>`
-  // The name of a table and of one of its columns, and not an expression.
-  ARG_RULE_COLUMN = 8;
+  reserved 8;
+  reserved "ARG_RULE_COLUMN";
   // the name of a Consumer or a Queue
   // The name of a Consumer or a Queue, and not an expression.
   ARG_RULE_CONSUMER_OR_QUEUE = 9;
@@ -151,9 +150,6 @@ enum ResultRule {
   // the scale of the argument or 9, whichever is larger. The scale of an
   // integer is 0.
   RESULT_RULE_AVG = 4;
-  // the type of the column
-  // The type of the column that the argument names.
-  RESULT_RULE_COLUMN = 5;
   // `DECIMAL(38, max(s1, s2))`
   // DECIMAL with 38 digits, and the larger scale of the two operands.
   RESULT_RULE_DECIMAL_ADD = 6;
@@ -165,8 +161,8 @@ enum ResultRule {
   // DECIMAL with 38 digits, and the largest of the scales of the two
   // operands and 9.
   RESULT_RULE_DECIMAL_DIVIDE = 8;
-  reserved 9;
-  reserved "RESULT_RULE_TIMESTAMP_OF_FIRST";
+  reserved 5, 9;
+  reserved "RESULT_RULE_COLUMN", "RESULT_RULE_TIMESTAMP_OF_FIRST";
   // `Array(K)`
   // An Array of the type of the keys of the Map of the first argument.
   RESULT_RULE_KEYS = 10;

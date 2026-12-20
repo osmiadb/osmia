@@ -177,11 +177,11 @@ func TestTheWritesOfATransactionReadEachOther(t *testing.T) {
 	if _, err := exec(t, tx, st, "DELETE FROM w WHERE x > 6"); err != nil {
 		t.Fatal(err)
 	}
-	res, err = exec(t, tx, st, "SELECT k, x, last_insert_value(w.k) AS l FROM w ORDER BY k")
+	res, err = exec(t, tx, st, "SELECT k, x FROM w ORDER BY k")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := [][]sqlmodel.Value{{i64(3), i64(6), i64(3)}}; !reflect.DeepEqual(res.Rows, want) {
+	if want := [][]sqlmodel.Value{{i64(3), i64(6)}}; !reflect.DeepEqual(res.Rows, want) {
 		t.Errorf("the rows after the writes = %v, want %v", res.Rows, want)
 	}
 	if err := st.Apply(tx.Changes()); err != nil {

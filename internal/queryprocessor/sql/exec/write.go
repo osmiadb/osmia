@@ -42,11 +42,6 @@ import (
 // says, and writes the other rows: each row checks its unique constraints
 // and its links when the statement writes it, through access.ApplyRow, so a
 // row that fails leaves no write.
-//
-// After it writes a row, last_insert_value() of the transaction gives the
-// row: an INSERT ... VALUES gives each row as it writes it, and an INSERT
-// ... SELECT gives its last row after it wrote them all, so its query never
-// reads a row of the statement through last_insert_value().
 func (r *writeRun) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 	t := r.table(p.Table.TableRef)
 	r.tx.UseTable(t.Def.ID, p.Table.Schema, p.Table.Object, p.Table.NameIdent)
@@ -58,7 +53,6 @@ func (r *writeRun) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 	}
 	var checks access.Checks
 	var written []access.Row
-	var last []types.Value
 	of := rowsOf(p)
 	ret := r.returnedIndices(p)
 	n := 0
@@ -77,10 +71,6 @@ func (r *writeRun) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 			return err
 		}
 		r.forget()
-		if p.Source == nil {
-			r.inserts.Record(t.Def, next.Values)
-		}
-		last = next.Values
 		if p.Items != nil {
 			if err := r.acct.Hold(account.RowMemorySize(next.Size(), next.Values)); err != nil {
 				return err
@@ -106,9 +96,6 @@ func (r *writeRun) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 		return Result{}, err
 	}
 	if n > 0 {
-		if p.Source != nil {
-			r.inserts.Record(t.Def, last)
-		}
 		access.Wrote(r.tx, t)
 	}
 	res, err := r.returned(p.Returning, Result{ChangedCount: opt.Some(uint64(n))}, written, env)

@@ -95,7 +95,7 @@ const (
 	Dependence_DEPENDENCE_TRANSACTION Dependence = 2
 	// The value depends on the arguments and on the data.
 	// The data are the rows and the events that the transaction reads or
-	// writes, such as the rows that it added.
+	// writes.
 	Dependence_DEPENDENCE_DATA Dependence = 3
 	// The value can change at each call.
 	// A call can give another value each time that it is evaluated with the
@@ -165,8 +165,6 @@ const (
 	FunctionGroup_FUNCTION_GROUP_ARRAY FunctionGroup = 5
 	// The generation of IDs.
 	FunctionGroup_FUNCTION_GROUP_ID FunctionGroup = 6
-	// The value of the last inserted row.
-	FunctionGroup_FUNCTION_GROUP_LAST_INSERT FunctionGroup = 7
 	// Maps.
 	FunctionGroup_FUNCTION_GROUP_MAP FunctionGroup = 8
 	// NULL handling.
@@ -183,7 +181,6 @@ var (
 		4: "FUNCTION_GROUP_JSON",
 		5: "FUNCTION_GROUP_ARRAY",
 		6: "FUNCTION_GROUP_ID",
-		7: "FUNCTION_GROUP_LAST_INSERT",
 		8: "FUNCTION_GROUP_MAP",
 		9: "FUNCTION_GROUP_NULL",
 	}
@@ -195,7 +192,6 @@ var (
 		"FUNCTION_GROUP_JSON":        4,
 		"FUNCTION_GROUP_ARRAY":       5,
 		"FUNCTION_GROUP_ID":          6,
-		"FUNCTION_GROUP_LAST_INSERT": 7,
 		"FUNCTION_GROUP_MAP":         8,
 		"FUNCTION_GROUP_NULL":        9,
 	}
@@ -682,7 +678,7 @@ const file_osmia_defs_v1_functions_proto_rawDesc = "" +
 	"\x14DEPENDENCE_ARGUMENTS\x10\x01\x12\x1a\n" +
 	"\x16DEPENDENCE_TRANSACTION\x10\x02\x12\x13\n" +
 	"\x0fDEPENDENCE_DATA\x10\x03\x12\x13\n" +
-	"\x0fDEPENDENCE_CALL\x10\x04*\x9a\x02\n" +
+	"\x0fDEPENDENCE_CALL\x10\x04*\x9c\x02\n" +
 	"\rFunctionGroup\x12\x1e\n" +
 	"\x1aFUNCTION_GROUP_UNSPECIFIED\x10\x00\x12\x19\n" +
 	"\x15FUNCTION_GROUP_STRING\x10\x01\x12\x1a\n" +
@@ -690,10 +686,9 @@ const file_osmia_defs_v1_functions_proto_rawDesc = "" +
 	"\x13FUNCTION_GROUP_TIME\x10\x03\x12\x17\n" +
 	"\x13FUNCTION_GROUP_JSON\x10\x04\x12\x18\n" +
 	"\x14FUNCTION_GROUP_ARRAY\x10\x05\x12\x15\n" +
-	"\x11FUNCTION_GROUP_ID\x10\x06\x12\x1e\n" +
-	"\x1aFUNCTION_GROUP_LAST_INSERT\x10\a\x12\x16\n" +
+	"\x11FUNCTION_GROUP_ID\x10\x06\x12\x16\n" +
 	"\x12FUNCTION_GROUP_MAP\x10\b\x12\x17\n" +
-	"\x13FUNCTION_GROUP_NULL\x10\t*Y\n" +
+	"\x13FUNCTION_GROUP_NULL\x10\t\"\x04\b\a\x10\a*\x1aFUNCTION_GROUP_LAST_INSERT*Y\n" +
 	"\vEmptyResult\x12\x1c\n" +
 	"\x18EMPTY_RESULT_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11EMPTY_RESULT_ZERO\x10\x01\x12\x15\n" +

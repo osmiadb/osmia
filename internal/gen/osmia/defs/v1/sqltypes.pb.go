@@ -49,9 +49,6 @@ const (
 	// every type but a `Map` whose keys are not `STRING`
 	// A type that JSON can hold.
 	ArgRule_ARG_RULE_JSON_VALUE ArgRule = 7
-	// a column, written as `<table>.<column>`
-	// The name of a table and of one of its columns, and not an expression.
-	ArgRule_ARG_RULE_COLUMN ArgRule = 8
 	// the name of a Consumer or a Queue
 	// The name of a Consumer or a Queue, and not an expression.
 	ArgRule_ARG_RULE_CONSUMER_OR_QUEUE ArgRule = 9
@@ -88,7 +85,6 @@ var (
 		5:  "ARG_RULE_ELEMENT",
 		6:  "ARG_RULE_SAME_ARRAY",
 		7:  "ARG_RULE_JSON_VALUE",
-		8:  "ARG_RULE_COLUMN",
 		9:  "ARG_RULE_CONSUMER_OR_QUEUE",
 		10: "ARG_RULE_STREAM_OR_QUEUE",
 		11: "ARG_RULE_STRING_LITERAL",
@@ -106,7 +102,6 @@ var (
 		"ARG_RULE_ELEMENT":                       5,
 		"ARG_RULE_SAME_ARRAY":                    6,
 		"ARG_RULE_JSON_VALUE":                    7,
-		"ARG_RULE_COLUMN":                        8,
 		"ARG_RULE_CONSUMER_OR_QUEUE":             9,
 		"ARG_RULE_STREAM_OR_QUEUE":               10,
 		"ARG_RULE_STRING_LITERAL":                11,
@@ -166,9 +161,6 @@ const (
 	// the scale of the argument or 9, whichever is larger. The scale of an
 	// integer is 0.
 	ResultRule_RESULT_RULE_AVG ResultRule = 4
-	// the type of the column
-	// The type of the column that the argument names.
-	ResultRule_RESULT_RULE_COLUMN ResultRule = 5
 	// `DECIMAL(38, max(s1, s2))`
 	// DECIMAL with 38 digits, and the larger scale of the two operands.
 	ResultRule_RESULT_RULE_DECIMAL_ADD ResultRule = 6
@@ -199,7 +191,6 @@ var (
 		2:  "RESULT_RULE_ROUND",
 		3:  "RESULT_RULE_SUM",
 		4:  "RESULT_RULE_AVG",
-		5:  "RESULT_RULE_COLUMN",
 		6:  "RESULT_RULE_DECIMAL_ADD",
 		7:  "RESULT_RULE_DECIMAL_MULTIPLY",
 		8:  "RESULT_RULE_DECIMAL_DIVIDE",
@@ -213,7 +204,6 @@ var (
 		"RESULT_RULE_ROUND":            2,
 		"RESULT_RULE_SUM":              3,
 		"RESULT_RULE_AVG":              4,
-		"RESULT_RULE_COLUMN":           5,
 		"RESULT_RULE_DECIMAL_ADD":      6,
 		"RESULT_RULE_DECIMAL_MULTIPLY": 7,
 		"RESULT_RULE_DECIMAL_DIVIDE":   8,
@@ -705,7 +695,7 @@ const file_osmia_defs_v1_sqltypes_proto_rawDesc = "" +
 	"\x04type\x18\x01 \x01(\tH\x00R\x04type\x12/\n" +
 	"\x04rule\x18\x02 \x01(\x0e2\x19.osmia.defs.v1.ResultRuleH\x00R\x04rule\x12\x1a\n" +
 	"\bnullable\x18\x03 \x01(\bR\bnullableB\x04\n" +
-	"\x02of*\xa9\x03\n" +
+	"\x02of*\xab\x03\n" +
 	"\aArgRule\x12\x18\n" +
 	"\x14ARG_RULE_UNSPECIFIED\x10\x00\x12\x10\n" +
 	"\fARG_RULE_ANY\x10\x01\x12\x15\n" +
@@ -714,8 +704,7 @@ const file_osmia_defs_v1_sqltypes_proto_rawDesc = "" +
 	"\x18ARG_RULE_INTEGER_LITERAL\x10\x04\x12\x14\n" +
 	"\x10ARG_RULE_ELEMENT\x10\x05\x12\x17\n" +
 	"\x13ARG_RULE_SAME_ARRAY\x10\x06\x12\x17\n" +
-	"\x13ARG_RULE_JSON_VALUE\x10\a\x12\x13\n" +
-	"\x0fARG_RULE_COLUMN\x10\b\x12\x1e\n" +
+	"\x13ARG_RULE_JSON_VALUE\x10\a\x12\x1e\n" +
 	"\x1aARG_RULE_CONSUMER_OR_QUEUE\x10\t\x12\x1c\n" +
 	"\x18ARG_RULE_STREAM_OR_QUEUE\x10\n" +
 	"\x12\x1b\n" +
@@ -723,22 +712,21 @@ const file_osmia_defs_v1_sqltypes_proto_rawDesc = "" +
 	"\x18ARG_RULE_FLOAT64_LITERAL\x10\f\x12\x10\n" +
 	"\fARG_RULE_KEY\x10\r\x12\x15\n" +
 	"\x11ARG_RULE_NULLABLE\x10\x0e\x12*\n" +
-	"&ARG_RULE_CONSUMER_OR_QUEUE_OR_SCHEDULE\x10\x0f*\xf2\x02\n" +
+	"&ARG_RULE_CONSUMER_OR_QUEUE_OR_SCHEDULE\x10\x0f\"\x04\b\b\x10\b*\x0fARG_RULE_COLUMN*\xf4\x02\n" +
 	"\n" +
 	"ResultRule\x12\x1b\n" +
 	"\x17RESULT_RULE_UNSPECIFIED\x10\x00\x12\x18\n" +
 	"\x14RESULT_RULE_ARGUMENT\x10\x01\x12\x15\n" +
 	"\x11RESULT_RULE_ROUND\x10\x02\x12\x13\n" +
 	"\x0fRESULT_RULE_SUM\x10\x03\x12\x13\n" +
-	"\x0fRESULT_RULE_AVG\x10\x04\x12\x16\n" +
-	"\x12RESULT_RULE_COLUMN\x10\x05\x12\x1b\n" +
+	"\x0fRESULT_RULE_AVG\x10\x04\x12\x1b\n" +
 	"\x17RESULT_RULE_DECIMAL_ADD\x10\x06\x12 \n" +
 	"\x1cRESULT_RULE_DECIMAL_MULTIPLY\x10\a\x12\x1e\n" +
 	"\x1aRESULT_RULE_DECIMAL_DIVIDE\x10\b\x12\x14\n" +
 	"\x10RESULT_RULE_KEYS\x10\n" +
 	"\x12\x18\n" +
 	"\x14RESULT_RULE_NON_NULL\x10\v\x12\x1f\n" +
-	"\x1bRESULT_RULE_SECOND_ARGUMENT\x10\f\"\x04\b\t\x10\t*\x1eRESULT_RULE_TIMESTAMP_OF_FIRSTB\xb4\x01\n" +
+	"\x1bRESULT_RULE_SECOND_ARGUMENT\x10\f\"\x04\b\x05\x10\x05\"\x04\b\t\x10\t*\x12RESULT_RULE_COLUMN*\x1eRESULT_RULE_TIMESTAMP_OF_FIRSTB\xb4\x01\n" +
 	"\x11com.osmia.defs.v1B\rSqltypesProtoP\x01Z:github.com/osmiadb/osmia/internal/gen/osmia/defs/v1;defsv1\xa2\x02\x03ODX\xaa\x02\rOsmia.Defs.V1\xca\x02\rOsmia\\Defs\\V1\xe2\x02\x19Osmia\\Defs\\V1\\GPBMetadata\xea\x02\x0fOsmia::Defs::V1b\x06proto3"
 
 var (

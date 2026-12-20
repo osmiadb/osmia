@@ -39,7 +39,7 @@ func runCounted(t *testing.T, tx *txn.Tx, i int, sql string) (rows, reads int) {
 	if err != nil {
 		t.Fatalf("%s: %v", sql, err)
 	}
-	res, err := exec.Execute(tx, st, p, nil, nil, new(exec.LastInserts))
+	res, err := exec.Execute(tx, st, p, nil, nil)
 	if err != nil {
 		t.Fatalf("%s: %v", sql, err)
 	}
@@ -246,7 +246,7 @@ func TestAQueryWithUnnestCountsTheRowsThatItHolds(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", c.sql, err)
 		}
-		if _, err := exec.Execute(tx, st, p, nil, nil, new(exec.LastInserts)); err != nil {
+		if _, err := exec.Execute(tx, st, p, nil, nil); err != nil {
 			t.Fatalf("%s: %v", c.sql, err)
 		}
 		if st.Memory() != c.want {
@@ -291,7 +291,7 @@ func TestAQueryWithUnnestCountsTheRowsThatItHolds(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = exec.Execute(tx, st, p, nil, nil, new(exec.LastInserts))
+		_, err = exec.Execute(tx, st, p, nil, nil)
 		if c.over {
 			wantLimit(t, c.sql, err, reasons.SizeLimitExceeded, "statement_memory")
 		} else if err != nil {

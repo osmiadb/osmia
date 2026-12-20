@@ -51,41 +51,6 @@ func TestAnAutoIncrementColumnIsAnIntegerWithoutNull(t *testing.T) {
 	}
 }
 
-// The argument of last_insert_value() is a column of a table, written as
-// <table>.<column> or <namespace>.<table>.<column>, and the call has the type
-// of the column. Another argument fails with INVALID_REQUEST, and a table or
-// a column that does not exist with OBJECT_NOT_FOUND.
-func TestLastInsertValueNamesAColumnOfATable(t *testing.T) {
-	var n int
-	cat := oneTable{t: items(t), reads: &n}
-	for sql, want := range map[string]reasons.Error{
-		"SELECT last_insert_value(t.id) AS v":          {},
-		"SELECT last_insert_value(public.t.name) AS v": {},
-		"SELECT last_insert_value(id) AS v":            reasons.InvalidRequest,
-		"SELECT last_insert_value(1) AS v":             reasons.InvalidRequest,
-		"SELECT last_insert_value(a.b.c.d) AS v":       reasons.InvalidRequest,
-		"SELECT last_insert_value(u.id) AS v":          reasons.ObjectNotFound,
-		"SELECT last_insert_value(t.nope) AS v":        reasons.ObjectNotFound,
-		"SELECT last_insert_value(nope.t.id) AS v":     reasons.ObjectNotFound,
-	} {
-		s, err := bindIn(t, sql, cat, cat)
-		if got := reasonOf(err); got != want {
-			t.Errorf("%s: %v, want %q", sql, err, want.Reason())
-			continue
-		}
-		if err != nil {
-			continue
-		}
-		wantType := types.Of(types.String)
-		if sql == "SELECT last_insert_value(t.id) AS v" {
-			wantType = types.Of(types.Int64)
-		}
-		if got := s.(*Select).Items[0].typ; !got.Equal(wantType) {
-			t.Errorf("%s: the call has the type %s, want %s", sql, got, wantType)
-		}
-	}
-}
-
 // counted returns the table t of the tests of SET AUTO_INCREMENT: n, u, and
 // q are AUTO_INCREMENT columns of the types INT64, UINT64, and the nominal
 // type seq_no over UINT64, and name is not one.

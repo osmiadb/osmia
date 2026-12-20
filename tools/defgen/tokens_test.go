@@ -47,7 +47,7 @@ func TestGeneratesTheTableOfEachListOfTokens(t *testing.T) {
 			"func (o Operator) Match[R any](c Cases[R]) R {\n",
 		}, nil},
 		{"functions", []string{
-			"const FunctionCount = 47\n",
+			"const FunctionCount = 46\n",
 			"var _ *[FunctionCount + 1]functionEntry = &functionTable\n",
 			"func (f Function) IdentName() string { return functionTable[f.i].name }\n",
 			"func NewFunctionTable[V any](c Cases[V]) FunctionTable[V] {\n",

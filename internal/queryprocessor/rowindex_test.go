@@ -26,30 +26,6 @@ func int64Array(values ...int64) types.Value {
 	return types.ArrayValue(elems)
 }
 
-// An INSERT ... SELECT gives last_insert_value() its last row after it
-// wrote them all, also when its query is a direct FROM unnest(<parameter>)
-// that it writes as the query gives it, and with ON CONFLICT: the query
-// reads the row of the statement before, and never a row of the statement
-// itself.
-func TestAnInsertSelectGivesLastInsertValueAfterItsLastRow(t *testing.T) {
-	l := startLeader(t, newEnv(t, true))
-	batch(t, l, step("CREATE TABLE t (id INT64, prev Nullable(INT64), PRIMARY KEY (id))"))
-	for i, sql := range []string{
-		"INSERT INTO t (id, prev) SELECT u.id, last_insert_value(t.id) FROM unnest($p1) AS u(id INT64)",
-		"INSERT INTO t (id, prev) SELECT u.id, last_insert_value(t.id) FROM unnest($p1) AS u(id INT64) WHERE u.id > 0",
-		"INSERT INTO t (id, prev) SELECT u.id, last_insert_value(t.id) FROM unnest($p1) AS u(id INT64) ON CONFLICT (id) DO NOTHING",
-		"INSERT INTO t (id, prev) SELECT u.id, last_insert_value(t.id) FROM unnest($p1) AS u(id INT64) WHERE u.id > 0 ON CONFLICT (id) DO NOTHING",
-	} {
-		base := int64(100 * (i + 1))
-		batch(t, l,
-			step("INSERT INTO t (id) VALUES ($p1)", i64(base)),
-			step(sql, int64Array(base+1, base+2)),
-		)
-		got := query(t, l, "SELECT id, prev FROM t WHERE id > "+strconv.FormatInt(base, 10)+" AND id < "+strconv.FormatInt(base+100, 10)+" ORDER BY id")
-		wantRows(t, sql, got, [][]types.Value{{i64(base + 1), i64(base)}, {i64(base + 2), i64(base)}})
-	}
-}
-
 // An error of one input row of a multi-row VALUES, or of a query that gives
 // one row for each element of the array of a parameter, names the row by
 // rowIndex, counted from 0: with ON CONFLICT and without it, when the
@@ -130,8 +106,7 @@ func rowErrorsOf(res exec.Result) []string {
 // collides with a row that the statement wrote before it. RETURNING gives
 // the rows that the statement wrote, with the positions of their input
 // rows. A row that fails after it took an AUTO_INCREMENT number leaves the
-// number unused, and last_insert_value() gives the last row that the
-// statement wrote.
+// number unused.
 func TestOnRowErrorSkipWritesTheRowsThatPass(t *testing.T) {
 	l := startLeader(t, newEnv(t, true))
 	batch(t, l,
@@ -144,7 +119,6 @@ func TestOnRowErrorSkipWritesTheRowsThatPass(t *testing.T) {
 			(1, 0, 'a', NULL), (2, -1, 'b', NULL), (100, 0, 'c', NULL), (3, 0, 'x', NULL),
 			(4, CAST($p1 || '' AS INT64), 'd', NULL), (5, 0, 'e', 9), (6, 0, NULL, 1), (7, 0, 'a', NULL)
 			ON ROW ERROR SKIP RETURNING id, seq`, types.StringValue("q")),
-		step("SELECT last_insert_value(t.id) AS id, last_insert_value(t.seq) AS seq"),
 	)
 	got := res[0]
 	if got.ChangedCount != opt.Some[uint64](2) || !slices.Equal(got.ReturnedRowIndices, []uint32{0, 6}) {
@@ -163,23 +137,19 @@ func TestOnRowErrorSkipWritesTheRowsThatPass(t *testing.T) {
 			t.Errorf("the REFERENCE_VIOLATION of the row %d names the link %q, want pl", re.RowIndex, re.Metadata["link"])
 		}
 	}
-	wantRows(t, "last_insert_value()", res[1], [][]types.Value{{i64(6), i64(7)}})
 	wantRows(t, "the table", query(t, l, "SELECT id, code FROM t ORDER BY id"), [][]types.Value{{i64(1), types.StringValue("a")}, {i64(6), types.Null()}, {i64(100), types.StringValue("x")}})
 	wantRows(t, "the index", query(t, l, "SELECT id FROM t WHERE v = 0 ORDER BY id"), [][]types.Value{{i64(1)}, {i64(6)}, {i64(100)}})
 
-	// A statement whose rows all fail succeeds with no row, and keeps the
-	// last_insert_value() of the transaction.
+	// A statement whose rows all fail succeeds with no row.
 	res = batch(t, l,
 		step("INSERT INTO t (id, v) VALUES (50, 0)"),
 		step("INSERT INTO t (id, v) SELECT u.id, u.v FROM unnest($p1) AS u(id INT64, v INT64) ON ROW ERROR SKIP RETURNING id", types.ArrayValue([]types.Value{
 			types.StructValue([]types.Value{i64(1), i64(0)}), types.StructValue([]types.Value{i64(51), i64(-1)}),
 		})),
-		step("SELECT last_insert_value(t.id) AS id"),
 	)
 	if res[1].ChangedCount != opt.Some[uint64](0) || len(res[1].Rows) != 0 || len(res[1].ReturnedRowIndices) != 0 || len(res[1].RowErrors) != 2 {
 		t.Errorf("a statement whose rows all fail: changed_count %v, %d rows, returned rows %v, %d RowErrors, want 0, 0, [], 2", res[1].ChangedCount, len(res[1].Rows), res[1].ReturnedRowIndices, len(res[1].RowErrors))
 	}
-	wantRows(t, "last_insert_value() after no row", res[2], [][]types.Value{{i64(50)}})
 }
 
 // An INSERT whose input rows have positions gives the position of the input

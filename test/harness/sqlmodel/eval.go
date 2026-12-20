@@ -201,10 +201,6 @@ type evaluator struct {
 	// inSets holds pre-evaluated dynamic value sets for *syntax.In nodes
 	// bound into a Pred, or is nil.
 	inSets map[*syntax.In]InSet
-	// inserted returns the last row that the transaction added to the
-	// table t before the statement, in the layout of t, or nil, or is nil
-	// for an expression of no statement of a batch.
-	inserted func(t *catalog.Table) ([]Value, error)
 }
 
 // typeOf returns the type of the expression e, in a place that expects the
@@ -284,9 +280,6 @@ func (ev *evaluator) eval(e syntax.Expr, want types.Type) (outcome, error) {
 	case *syntax.Case:
 		return ev.caseOf(e)
 	case *syntax.Call:
-		if ref, ok := ev.b.inserted[e]; ok {
-			return ev.lastInserted(ref)
-		}
 		if aggregateFuncs[strings.ToLower(e.Name.Name)] {
 			if e.Filter != nil {
 				return ev.filtered(e)
@@ -310,28 +303,6 @@ func (ev *evaluator) eval(e syntax.Expr, want types.Type) (outcome, error) {
 		return ev.arrayQuery(e.Query)
 	}
 	return outcome{}, NotRunForm("the expression %T", e)
-}
-
-// lastInserted returns the outcome of last_insert_value(<table>.<column>)
-// of the binding ref: the value of the column in the last row that the
-// transaction added to the table before the call, which fails with
-// INVALID_REQUEST when the transaction added no row to the table.
-func (ev *evaluator) lastInserted(ref insertedRef) (outcome, error) {
-	if ev.inserted == nil && !ev.typing {
-		return outcome{}, NotRunForm("last_insert_value outside a statement of a transaction")
-	}
-	typ := ref.table.Columns[ref.pos].Type
-	if ev.typing {
-		return give(history.NullValue(), typ), nil
-	}
-	row, err := ev.inserted(ref.table)
-	if err != nil {
-		return outcome{}, err
-	}
-	if row == nil {
-		return outcome{t: typ, fails: FailRequest}, nil
-	}
-	return give(row[ref.pos], typ), nil
 }
 
 // filtered returns the outcome of the call e of an aggregate function with

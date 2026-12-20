@@ -618,11 +618,6 @@ func (u *unparser) typedOperand(e syntax.Expr, sc *uscope) types.Type {
 
 // call prints the call e.
 func (u *unparser) call(e *syntax.Call, sc *uscope) {
-	if ref, ok := u.b.inserted[e]; ok {
-		_, name := u.table(ref.table.ID)
-		u.w(e.Name.Name, "(", quoteIdent(name), ".", quoteIdent(u.columnName(ref.table, true, ref.pos)), ")")
-		return
-	}
 	u.w(e.Name.Name, "(")
 	switch {
 	case e.Star:

@@ -339,7 +339,6 @@ func (e *testNodeEnv) runDirectTx(t *testing.T, ten, shardOf string, steps []ran
 	t.Helper()
 	tx := e.openDirectTx(t, ten, shardOf)
 	var lastRes exec.Result
-	var inserts exec.LastInserts
 	for i, st := range steps {
 		acct, err := tx.BeginStatement(i)
 		if err != nil {
@@ -385,7 +384,7 @@ func (e *testNodeEnv) runDirectTx(t *testing.T, ten, shardOf string, steps []ran
 				pr.ScanLimit = 1
 			}
 		}
-		res, err := exec.ExecutePage(tx, acct, p, &bind.ParamValues{Values: values, Omitted: omitted}, directExecLeader{}, pr, &inserts)
+		res, err := exec.ExecutePage(tx, acct, p, &bind.ParamValues{Values: values, Omitted: omitted}, directExecLeader{}, pr)
 		if err != nil {
 			_ = tx.Close()
 			return nil, exec.Result{}, fmt.Errorf("direct exec %q: %w", st.Spec.SQL, err)
@@ -402,7 +401,6 @@ func (e *testNodeEnv) checkDirectConflict(t *testing.T, txA *txn.Tx, mut rangege
 	t.Helper()
 	txB := e.openDirectTx(t, mut.Tenant, mut.Tenant)
 	defer func() { _ = txB.Close() }()
-	var inserts exec.LastInserts
 	for i, sql := range mut.SQLs {
 		acct, err := txB.BeginStatement(i)
 		if err != nil {
@@ -418,7 +416,7 @@ func (e *testNodeEnv) checkDirectConflict(t *testing.T, txA *txn.Tx, mut rangege
 		if err != nil {
 			return false, -1, nil, fmt.Errorf("direct TxB bind %q: %w", sql, err)
 		}
-		if _, err := exec.Execute(txB, acct, plan.Build(bound.Statement), nil, directExecLeader{}, &inserts); err != nil {
+		if _, err := exec.Execute(txB, acct, plan.Build(bound.Statement), nil, directExecLeader{}); err != nil {
 			return false, -1, nil, fmt.Errorf("direct TxB exec %q: %w", sql, err)
 		}
 	}

@@ -430,6 +430,13 @@ type errGoer interface {
 
 type notGoer interface{ Go(int) }
 
+type notGoParam interface{ Go(func(int)) }
+type notGoResult interface{ Go(func()) error }
+type notGoArgResult interface{ Go(func() int) }
+type notGoVariadic interface{ Go(...func()) }
+type notTryGoNoResult interface{ TryGo(func() error) }
+type notTryGoArgVoid interface{ TryGo(func()) bool }
+
 func spawnIface(g goer, eg errGoer, ng notGoer, f func(), fe func() error) {
 	g.Go(f)
 	meI := goer.Go
@@ -437,6 +444,15 @@ func spawnIface(g goer, eg errGoer, ng notGoer, f func(), fe func() error) {
 	eg.Go(fe)
 	_ = eg.TryGo(fe)
 	ng.Go(1)
+}
+
+func spawnNonGoIface(gp notGoParam, gr notGoResult, gar notGoArgResult, gv notGoVariadic, tnr notTryGoNoResult, tav notTryGoArgVoid, f func(), fe func() error) {
+	gp.Go(func(int) {})
+	_ = gr.Go(f)
+	gar.Go(func() int { return 0 })
+	gv.Go(f)
+	tnr.TryGo(fe)
+	_ = tav.TryGo(f)
 }
 
 func spawnT[G interface{ Go(func()) }](g G, f func()) {
@@ -478,12 +494,17 @@ import (
 	"time"
 )
 
+type S []int
+
+func (s S) Set() { s[0] = 1 }
+
 var (
 	Limit     = 5
 	Cfg       = struct{ N int }{N: 1}
 	arrDirect = [...]int{1, 2}
 	arrAlias  = [...]int{1, 2}
 	structArr = struct{ a [2]int }{a: [2]int{1, 2}}
+	tbl       = S{1, 2}
 	t0        = time.Unix(0, 0)
 	tConst    = time.Unix(1, 0)
 	okStr     = "abcdef"
@@ -496,13 +517,14 @@ func Mutate(b []byte) (time.Time, string, bool) {
 	s[0] = 9
 	sa := structArr.a[:]
 	sa[0] = 9
+	tbl.Set()
 	_ = t0.UnmarshalText(b)
 	return tConst, okStr[1:3], okRegex.MatchString("abc")
 }
 `,
 	})
-	if got.MutablePkgVars != 6 {
-		t.Errorf("MutablePkgVars = %d, want 6 (got %+v)", got.MutablePkgVars, got)
+	if got.MutablePkgVars != 7 {
+		t.Errorf("MutablePkgVars = %d, want 7 (got %+v)", got.MutablePkgVars, got)
 	}
 }
 

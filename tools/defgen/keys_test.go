@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"strings"
 	"testing"
 )
@@ -36,27 +35,6 @@ func TestAcceptsTagsThatBeginWithTheSameByte(t *testing.T) {
 	replace(t, dir, keysPath, `tag: "02"`, `tag: "7f02"`)
 	if _, err := listOutputsOf(t, dir); err != nil {
 		t.Errorf("defgen refused two tags where neither begins the other: %v", err)
-	}
-}
-
-func TestTagEnd(t *testing.T) {
-	tests := []struct{ tag, want []byte }{
-		{[]byte{0x00}, []byte{0x01}},
-		{[]byte{0x01, 0x02}, []byte{0x01, 0x03}},
-		{[]byte{0x01, 0xff}, []byte{0x02}},
-		{[]byte{0x01, 0xff, 0xff}, []byte{0x02}},
-		{[]byte{0xfe}, []byte{0xff}},
-		{[]byte{0xff}, nil},
-		{[]byte{0xff, 0xff}, nil},
-	}
-	for _, tt := range tests {
-		tag := bytes.Clone(tt.tag)
-		if got := tagEnd(tag); !bytes.Equal(got, tt.want) || (got == nil) != (tt.want == nil) {
-			t.Errorf("tagEnd(%x) = %x, want %x", tt.tag, got, tt.want)
-		}
-		if !bytes.Equal(tag, tt.tag) {
-			t.Errorf("tagEnd(%x) changed its argument to %x", tt.tag, tag)
-		}
 	}
 }
 

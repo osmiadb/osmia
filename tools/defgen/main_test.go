@@ -17,6 +17,7 @@ import (
 
 	"github.com/bufbuild/protocompile"
 	"github.com/osmiadb/osmia/internal/testkit/leakcheck"
+	"github.com/osmiadb/osmia/tools/defgen/internal/model"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -163,7 +164,7 @@ func newTree(t *testing.T) string {
 func sourceTree(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	for _, sub := range []string{defsDir, protoDir} {
+	for _, sub := range []string{model.DefsDir, protoDir} {
 		if err := copyDir(filepath.Join(repoDir, sub), filepath.Join(dir, sub)); err != nil {
 			t.Fatal(err)
 		}
@@ -1579,4 +1580,84 @@ func takeLocations(fd *descriptorpb.FileDescriptorProto) []*descriptorpb.SourceC
 		return slices.Compare(a.GetSpan(), b.GetSpan())
 	})
 	return locations
+}
+
+type countingFS struct {
+	fsys  fs.FS
+	reads map[string]int
+}
+
+func (c *countingFS) Open(name string) (fs.File, error) {
+	if strings.HasPrefix(name, model.DefsDir+"/") && strings.HasSuffix(name, ".txtpb") {
+		c.reads[name]++
+	}
+	return c.fsys.Open(name)
+}
+
+func (c *countingFS) Glob(pattern string) ([]string, error) {
+	return fs.Glob(c.fsys, pattern)
+}
+
+func TestLoadReadsEachDefFileOnce(t *testing.T) {
+	t.Parallel()
+	cfs := &countingFS{fsys: os.DirFS(repoDir), reads: map[string]int{}}
+	bundle, err := model.Load(cfs, repoSchemas)
+	if err != nil {
+		t.Fatalf("model.Load: %v", err)
+	}
+	if len(bundle.Docs()) == 0 {
+		t.Fatal("model.Load returned no docs")
+	}
+	for _, doc := range bundle.Docs() {
+		if got := cfs.reads[doc.Path()]; got != 1 {
+			t.Errorf("%s was opened %d times during model.Load, want 1", doc.Path(), got)
+		}
+	}
+	if len(cfs.reads) != len(bundle.Docs()) {
+		t.Errorf("opened %d distinct def files, bundle has %d docs", len(cfs.reads), len(bundle.Docs()))
+	}
+}
+
+func TestBundleImmutability(t *testing.T) {
+	t.Parallel()
+	bundle, err := model.Load(os.DirFS(repoDir), repoSchemas)
+	if err != nil {
+		t.Fatalf("model.Load: %v", err)
+	}
+
+	docsBefore := bundle.Docs()
+	docsCopy := bundle.Docs()
+	docsCopy[0] = model.SourceDoc{}
+	if got := bundle.Docs(); got[0].Path() != docsBefore[0].Path() {
+		t.Errorf("mutating Docs slice changed Bundle: got %q, want %q", got[0].Path(), docsBefore[0].Path())
+	}
+
+	// Clearing retired on one cloned message must not disturb another clone or emit.
+	var docWithRetired model.SourceDoc
+	for _, d := range bundle.Docs() {
+		if d.Name() == "reservedwords" {
+			docWithRetired = d
+			break
+		}
+	}
+	if docWithRetired.Name() == "" {
+		t.Fatal("reservedwords doc missing")
+	}
+	msg1 := docWithRetired.CloneMessage()
+	rf := docWithRetired.Descriptor().Fields().ByName(model.RetiredField)
+	beforeLen := msg1.Get(rf).List().Len()
+	msg1.Clear(rf)
+	msg2 := docWithRetired.CloneMessage()
+	if got := msg2.Get(rf).List().Len(); got != beforeLen {
+		t.Errorf("clearing retired on CloneMessage affected another clone: got %d, want %d", got, beforeLen)
+	}
+
+	// Mutating KeyKind slices returned by Keys() must not mutate Bundle.
+	kBefore := bundle.Keys().Kinds()[0].Tag()
+	kCopy := bundle.Keys().Kinds()
+	kMut := kCopy[0].Tag()
+	kMut[0] ^= 0xff
+	if got := bundle.Keys().Kinds()[0].Tag(); !bytes.Equal(got, kBefore) {
+		t.Errorf("mutating KeyKind.Tag changed Bundle: got %x, want %x", got, kBefore)
+	}
 }

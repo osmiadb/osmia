@@ -3,7 +3,11 @@ package main
 import (
 	"strings"
 	"testing"
+
+	"github.com/osmiadb/osmia/tools/defgen/internal/model"
 )
+
+const statementsPath = model.StatementsPath
 
 // A statement that the list adds gives a field of Cases, an entry of the
 // table, and a case of Match.

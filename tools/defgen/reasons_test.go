@@ -5,10 +5,14 @@ import (
 	"os"
 	"testing"
 
+	"github.com/osmiadb/osmia/tools/defgen/internal/emitspec"
 	"google.golang.org/protobuf/reflect/protoregistry"
 )
 
-const reasonsSchemaFile = "proto/osmia/defs/v1/reasons.proto"
+const (
+	reasonsPath       = "defs/reasons.txtpb"
+	reasonsSchemaFile = "proto/osmia/defs/v1/reasons.proto"
+)
 
 func TestChangeInTheListOfErrors(t *testing.T) {
 	t.Parallel()
@@ -28,8 +32,8 @@ func TestChangeInTheListOfErrors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("exportOutputs after retry edit: %v", err)
 	}
-	if bytes.Equal(before[specJSONFile], after[specJSONFile]) {
-		t.Errorf("%s did not change after a retry change in %s", specJSONFile, reasonsPath)
+	if bytes.Equal(before[emitspec.FileName], after[emitspec.FileName]) {
+		t.Errorf("%s did not change after a retry change in %s", emitspec.FileName, reasonsPath)
 	}
 
 	replace(t, dir, reasonsPath, "code: ABORTED", "code: UNAVAILABLE")

@@ -354,7 +354,10 @@ type Result struct {
 	// Deferred marks, for each entry of Columns, whether the column value is
 	// populated at commit time (such as _seq, _emitted_at, _visible_at,
 	// _caused_by, _dead_lettered_at, AT-omitted _scheduled_at, or expressions
-	// over them). It is nil for statements with no commit-deferred columns.
+	// over them). It is nil when the statement has no RETURNING or its
+	// statement kind has no commit-deferred columns; event DML with RETURNING
+	// may set a non-nil slice whose entries are all false. Callers should use
+	// IsDeferred to check a column.
 	Deferred []bool
 }
 

@@ -97,11 +97,12 @@ func (r *recorder) request(worker int, req history.Request) (int, error) {
 }
 
 // step records the statement s that the Transaction op of worker sends
-// next. The worker records it before it sends it.
-func (r *recorder) step(op, worker int, s history.Step) error {
+// next. commitStep reports whether s goes in CommitTx.steps. The worker
+// records it before it sends it.
+func (r *recorder) step(op, worker int, s history.Step, commitStep bool) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.add(history.Event{Op: op, Worker: worker, Kind: history.StepEvent{Step: s}})
+	r.add(history.Event{Op: op, Worker: worker, Kind: history.StepEvent{Step: s, CommitStep: commitStep}})
 	return r.sinkErr
 }
 

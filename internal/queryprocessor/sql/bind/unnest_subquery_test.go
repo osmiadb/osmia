@@ -6,8 +6,10 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // Standalone 1-item FROM unnest(...) binds 2+ columns as Array(Struct(...)),
@@ -243,5 +245,181 @@ func TestUnnestAliasErrorUsesIdentWithoutPanicking(t *testing.T) {
 	_, err = bindInBound(t, `SELECT missing FROM UNNEST(ARRAY[1])`, cat, cat)
 	if reasonOf(err) != reasons.ObjectNotFound || err == nil || !strings.Contains(err.Error(), "unnest.missing") {
 		t.Errorf("unaliased uppercase UNNEST missing column = %v, want OBJECT_NOT_FOUND mentioning unnest.missing", err)
+	}
+}
+
+type oneTableWithType struct {
+	oneTable
+	typ *catalog.NominalType
+}
+
+func (c oneTableWithType) Name(ns catalog.ObjectID, name string) (catalog.NameTarget, bool, error) {
+	if ns == catalog.PublicID && name == "code_t" {
+		return c.typ.Object(), true, nil
+	}
+	return c.oneTable.Name(ns, name)
+}
+
+func (c oneTableWithType) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bool, error) {
+	if id == c.typ.ID {
+		return c.typ, true, nil
+	}
+	return c.oneTable.Descriptor(id)
+}
+
+func TestStandaloneOneColWrappedUnnestBinding(t *testing.T) {
+	nomCode := types.NominalOf(types.NominalTarget{ID: 120, Schema: "public", Name: "code_t"}, types.Of(types.String))
+	nullNom := typestest.Must(types.NullableOf(nomCode))
+	nullInt := typestest.Must(types.NullableOf(types.Of(types.Int64)))
+	structKV := typestest.Must(types.StructOf([]types.Field{
+		{Name: "k", Type: types.Of(types.String)},
+		{Name: "v", Type: types.Of(types.Int64)},
+	}))
+	nullStruct := typestest.Must(types.NullableOf(structKV))
+	arrStr := typestest.Must(types.ArrayOf(types.Of(types.String)))
+	mapSI := typestest.Must(types.MapOf(types.Of(types.String), types.Of(types.Int64)))
+
+	tbl := catalog.NewTable(30)
+	for _, c := range []catalog.Column{
+		{Name: "id", Type: types.Of(types.Int64)},
+		{Name: "ni", Type: nullInt},
+		{Name: "nn", Type: nullNom},
+		{Name: "ns", Type: nullStruct},
+		{Name: "j", Type: types.Of(types.JSON)},
+		{Name: "tags", Type: arrStr},
+		{Name: "fs", Type: structKV},
+		{Name: "fm", Type: mapSI},
+		{Name: "fn", Type: nomCode},
+	} {
+		if _, err := tbl.AddColumn(c.Name, c.Type); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	var reads int
+	cat := oneTableWithType{
+		oneTable: oneTable{t: tbl, reads: &reads},
+		typ:      &catalog.NominalType{ID: 120, Base: types.Of(types.String)},
+	}
+
+	// Wrapped 1-field Array(Struct(...)) for Nullable, Array, and JSON; flat
+	// Array(T) preserved for non-null Struct, Map, and Nominal.
+	for _, tc := range []struct {
+		sql        string
+		wantParam  string
+		wantCol    string
+		wantColTyp string
+		wantUnpack bool
+	}{
+		{"SELECT u.x FROM unnest($p) AS u(x Nullable(INT64))", "Array(Struct(x Nullable(INT64)))", "x", "Nullable(INT64)", true},
+		{"SELECT u.x FROM unnest($p) AS u(x Nullable(public.code_t))", "Array(Struct(x Nullable(public.code_t)))", "x", "Nullable(public.code_t)", true},
+		{"SELECT u.x FROM unnest($p) AS u(x Nullable(Struct(k STRING, v INT64)))", "Array(Struct(x Nullable(Struct(k STRING, v INT64))))", "x", "Nullable(Struct(k STRING, v INT64))", true},
+		{"SELECT u.x FROM unnest($p) AS u(x JSON)", "Array(Struct(x JSON))", "x", "JSON", true},
+		{"SELECT u.x FROM unnest($p) AS u(x Array(STRING))", "Array(Struct(x Array(STRING)))", "x", "Array(STRING)", true},
+		{"INSERT INTO t (ni) SELECT u.ni FROM unnest($p) AS u(ni)", "Array(Struct(ni Nullable(INT64)))", "", "", true},
+		{"INSERT INTO t (nn) SELECT u.nn FROM unnest($p) AS u(nn)", "Array(Struct(nn Nullable(public.code_t)))", "", "", true},
+		{"INSERT INTO t (ns) SELECT u.ns FROM unnest($p) AS u(ns)", "Array(Struct(ns Nullable(Struct(k STRING, v INT64))))", "", "", true},
+		{"INSERT INTO t (j) SELECT u.j FROM unnest($p) AS u(j)", "Array(Struct(j JSON))", "", "", true},
+		{"INSERT INTO t (tags) SELECT u.tags FROM unnest($p) AS u(tags)", "Array(Struct(tags Array(STRING)))", "", "", true},
+		{"INSERT INTO t (ni) SELECT u FROM unnest($p) AS u", "Array(Struct(u Nullable(INT64)))", "u", "Nullable(INT64)", true},
+		{"INSERT INTO t (nn) SELECT u FROM unnest($p) AS u", "Array(Struct(u Nullable(public.code_t)))", "u", "Nullable(public.code_t)", true},
+		{"INSERT INTO t (ns) SELECT u FROM unnest($p) AS u", "Array(Struct(u Nullable(Struct(k STRING, v INT64))))", "u", "Nullable(Struct(k STRING, v INT64))", true},
+		{"INSERT INTO t (j) SELECT u FROM unnest($p) AS u", "Array(Struct(u JSON))", "u", "JSON", true},
+		{"INSERT INTO t (tags) SELECT u FROM unnest($p) AS u", "Array(Struct(u Array(STRING)))", "u", "Array(STRING)", true},
+		{`INSERT INTO t (j) SELECT "BadAlias" FROM unnest($p) AS "BadAlias"`, "Array(Struct(_col0 JSON))", "BadAlias", "JSON", true},
+		{`INSERT INTO t (ni) SELECT "BadAlias" FROM unnest($p) AS "BadAlias"`, "Array(Struct(_col0 Nullable(INT64)))", "BadAlias", "Nullable(INT64)", true},
+		{"SELECT u.x FROM unnest($p) AS u(x Struct(k STRING, v INT64))", "Array(Struct(k STRING, v INT64))", "x", "Struct(k STRING, v INT64)", false},
+		{"SELECT u.x FROM unnest($p) AS u(x Map(STRING, INT64))", "Array(Map(STRING, INT64))", "x", "Map(STRING, INT64)", false},
+		{"SELECT u.x FROM unnest($p) AS u(x public.code_t)", "Array(public.code_t)", "x", "public.code_t", false},
+		{"INSERT INTO t (fs) SELECT u FROM unnest($p) AS u", "Array(Struct(k STRING, v INT64))", "u", "Struct(k STRING, v INT64)", false},
+		{"INSERT INTO t (fm) SELECT u FROM unnest($p) AS u", "Array(Map(STRING, INT64))", "u", "Map(STRING, INT64)", false},
+		{"INSERT INTO t (fn) SELECT u FROM unnest($p) AS u", "Array(public.code_t)", "u", "public.code_t", false},
+	} {
+		b, err := bindInBound(t, tc.sql, cat, cat)
+		if err != nil {
+			t.Errorf("bind %q: %v", tc.sql, err)
+			continue
+		}
+		if len(b.Params) != 1 || b.Params[0].Type.String() != tc.wantParam {
+			t.Errorf("bind %q: params = %+v, want [%s]", tc.sql, b.Params, tc.wantParam)
+		}
+		var sel *Query
+		switch st := b.Statement.(type) {
+		case *Select:
+			sel = &st.Query
+		case *Insert:
+			sel = st.Query
+		}
+		u, _ := sel.From[0].Source.(*Unnest)
+		if u == nil || u.Unpack != tc.wantUnpack || u.Cols != 1 {
+			t.Errorf("bind %q: unnest = %+v, want Unpack=%t Cols=1", tc.sql, sel.From[0].Source, tc.wantUnpack)
+		}
+		if tc.wantCol != "" && (sel.Columns[0].Name != tc.wantCol || sel.Columns[0].Type.String() != tc.wantColTyp) {
+			t.Errorf("bind %q: col 0 = (%q, %s), want (%q, %s)", tc.sql, sel.Columns[0].Name, sel.Columns[0].Type, tc.wantCol, tc.wantColTyp)
+		}
+	}
+
+	// Literal ARRAY[] with illegal element type remains rejected with TYPE_MISMATCH.
+	for _, sql := range []string{
+		"SELECT u.x FROM unnest(ARRAY[]) AS u(x Nullable(INT64))",
+		"SELECT u.x FROM unnest(ARRAY[]) AS u(x JSON)",
+		"SELECT u.x FROM unnest(ARRAY[]) AS u(x Array(STRING))",
+	} {
+		if _, err := bindInBound(t, sql, cat, cat); reasonOf(err) != reasons.TypeMismatch {
+			t.Errorf("bind %q: got %v, want TYPE_MISMATCH", sql, err)
+		}
+	}
+
+	// MaxDepth = 16 succeeds; depth 17 fails with INVALID_VALUE (both typed and no-col).
+	deep13 := strings.Repeat("Struct(x ", 13) + "INT64" + strings.Repeat(")", 13)
+	deep14 := strings.Repeat("Struct(x ", 14) + "INT64" + strings.Repeat(")", 14)
+	deep15 := strings.Repeat("Struct(x ", 15) + "INT64" + strings.Repeat(")", 15)
+	for _, sql := range []string{
+		fmt.Sprintf("SELECT u.x FROM unnest($p) AS u(x Nullable(%s))", deep14),
+		fmt.Sprintf("SELECT u.x FROM unnest($p) AS u(x Array(%s))", deep13),
+		fmt.Sprintf("SELECT u.x FROM unnest($p) AS u(x %s)", deep15), // non-null flat Array(deep15) = depth 16
+	} {
+		if _, err := bindInBound(t, sql, cat, cat); err != nil {
+			t.Errorf("depth-16 bind %q: got %v, want nil", sql, err)
+		}
+	}
+	for _, sql := range []string{
+		fmt.Sprintf("SELECT u.x FROM unnest($p) AS u(x Nullable(%s))", deep15),
+		fmt.Sprintf("SELECT u.x FROM unnest($p) AS u(x Array(%s))", deep14),
+	} {
+		if _, err := bindInBound(t, sql, cat, cat); reasonOf(err) != reasons.InvalidValue {
+			t.Errorf("depth-17 bind %q: got %v, want INVALID_VALUE", sql, err)
+		}
+	}
+
+	// No-col depth-16 pass vs depth-17 fail.
+	depthTbl := catalog.NewTable(31)
+	nest := func(n int) types.Type {
+		cur := types.Of(types.Int64)
+		for range n {
+			cur = typestest.Must(types.StructOf([]types.Field{{Name: "x", Type: cur}}))
+		}
+		return cur
+	}
+	if _, err := depthTbl.AddColumn("id", types.Of(types.Int64)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := depthTbl.AddColumn("d14", typestest.Must(types.NullableOf(nest(14)))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := depthTbl.AddColumn("d15", typestest.Must(types.NullableOf(nest(15)))); err != nil {
+		t.Fatal(err)
+	}
+	if err := depthTbl.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	dcat := oneTable{t: depthTbl, reads: &reads}
+	if _, err := bindInBound(t, "INSERT INTO t (d14) SELECT u FROM unnest($p) AS u", dcat, dcat); err != nil {
+		t.Errorf("no-col depth-16 bind: got %v, want nil", err)
+	}
+	if _, err := bindInBound(t, "INSERT INTO t (d15) SELECT u FROM unnest($p) AS u", dcat, dcat); reasonOf(err) != reasons.InvalidValue {
+		t.Errorf("no-col depth-17 bind: got %v, want INVALID_VALUE", err)
 	}
 }

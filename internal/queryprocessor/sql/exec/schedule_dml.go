@@ -66,7 +66,7 @@ func (r *writeRun) triggerSchedule(p *plan.TriggerSchedule, env *bind.Env) (Resu
 		if err := ret.add(values, env); err != nil {
 			return Result{}, err
 		}
-		res.Columns, res.Rows = p.Columns, ret.rows
+		res.Columns, res.Rows, res.Deferred = p.Columns, ret.rows, p.Deferred
 		if ret.deferred {
 			res.Complete = ret.complete(first, env)
 		}

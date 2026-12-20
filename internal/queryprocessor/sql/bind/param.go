@@ -50,6 +50,33 @@ type ParamSpec struct {
 // runtime for this parameter (e.g. comparison operands such as col > ?).
 func (p ParamSpec) AnyDecimal() bool { return p.anyDecimal }
 
+// AcceptsType reports whether a value of static type src is compatible with p.
+// It checks non-null type equality (including Nominal identity, Struct field
+// names, order, and types, and TIMESTAMP instant equality), allows any DECIMAL
+// when p.AnyDecimal() is true (requiring both types to be DECIMAL), allows a
+// Nominal source over p's base type strictly when p.baseArg is true, and
+// widens non-null sources into Nullable parameters while rejecting Nullable
+// sources when p.Type is not Nullable.
+func (p ParamSpec) AcceptsType(src types.Type) bool {
+	return compatibleNonNull(p.Type.NonNull(), src.NonNull(), p.anyDecimal, p.baseArg) &&
+		(!src.Nullable() || p.Type.Nullable())
+}
+
+// compatibleNonNull reports whether non-null type src is accepted by non-null
+// destination dst under anyDecimal and baseArg rules.
+func compatibleNonNull(dst, src types.Type, anyDecimal, baseArg bool) bool {
+	switch {
+	case dst.Equal(src):
+		return true
+	case anyDecimal && dst.Kind() == types.Decimal && src.Kind() == types.Decimal:
+		return true
+	case baseArg && overBase(src, dst):
+		return true
+	default:
+		return false
+	}
+}
+
 // ParamState is the state of a named parameter in a request: omitted, NULL,
 // or a value.
 type ParamState uint8
@@ -291,12 +318,12 @@ func unifySpecs(name string, a, b ParamSpec) (ParamSpec, error) {
 	case at.Equal(bt):
 		out.anyDecimal = a.anyDecimal && b.anyDecimal
 		out.baseArg = a.baseArg && b.baseArg
-	case at.Kind() == types.Decimal && bt.Kind() == types.Decimal && a.anyDecimal && !b.anyDecimal:
+	case a.anyDecimal && !b.anyDecimal && compatibleNonNull(at, bt, true, false):
 		out.Type, out.anyDecimal, out.baseArg = b.Type, false, b.baseArg
-	case at.Kind() == types.Decimal && bt.Kind() == types.Decimal && b.anyDecimal:
-	case a.baseArg && overBase(bt, at):
+	case b.anyDecimal && compatibleNonNull(bt, at, true, false):
+	case compatibleNonNull(at, bt, false, a.baseArg):
 		out.Type, out.anyDecimal, out.baseArg = b.Type, b.anyDecimal, false
-	case b.baseArg && overBase(at, bt):
+	case compatibleNonNull(bt, at, false, b.baseArg):
 		out.baseArg = false
 	default:
 		return ParamSpec{}, mismatch(b.Pos, dberr.Sprintf("the parameter $%s has the type %s here, and the type %s at an earlier place; one parameter has one type", nameIdent("parameter", name), dberr.IdentOf(b.Type), dberr.IdentOf(a.Type)))

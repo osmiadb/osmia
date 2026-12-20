@@ -418,6 +418,84 @@ func TestANamedParameterReadsTheValueOfItsParamID(t *testing.T) {
 	}
 }
 
+func TestParamSpecAcceptsType(t *testing.T) {
+	dec10 := typestest.Must(types.DecimalOf(10, 2))
+	dec12 := typestest.Must(types.DecimalOf(12, 4))
+	intT := types.Of(types.Int64)
+	strT := types.Of(types.String)
+	tsT := types.Of(types.Timestamp)
+	nullInt := nullable(t, intT)
+	nullStr := nullable(t, strT)
+	nullDec10 := nullable(t, dec10)
+	nullTs := nullable(t, tsT)
+
+	orderID := types.NominalOf(types.NominalTarget{ID: 30, Schema: "public", Name: "order_id"}, intT)
+	userID := types.NominalOf(types.NominalTarget{ID: 31, Schema: "public", Name: "user_id"}, intT)
+	codeStr := types.NominalOf(types.NominalTarget{ID: 32, Schema: "public", Name: "code"}, strT)
+	priceDec := types.NominalOf(types.NominalTarget{ID: 33, Schema: "public", Name: "price"}, dec10)
+
+	structAB := typestest.Must(types.StructOf([]types.Field{
+		{Name: "a", ID: 1, Type: intT},
+		{Name: "b", ID: 2, Type: nullStr},
+	}))
+	structABOtherIDs := typestest.Must(types.StructOf([]types.Field{
+		{Name: "a", ID: 9, Type: intT},
+		{Name: "b", ID: 10, Type: nullStr},
+	}))
+	structBA := typestest.Must(types.StructOf([]types.Field{
+		{Name: "b", Type: nullStr},
+		{Name: "a", Type: intT},
+	}))
+	structAC := typestest.Must(types.StructOf([]types.Field{
+		{Name: "a", Type: intT},
+		{Name: "c", Type: nullStr},
+	}))
+	structABNonNull := typestest.Must(types.StructOf([]types.Field{
+		{Name: "a", Type: intT},
+		{Name: "b", Type: strT},
+	}))
+
+	for _, tc := range []struct {
+		name string
+		spec ParamSpec
+		src  types.Type
+		want bool
+	}{
+		{"equal base", ParamSpec{Type: intT}, intT, true},
+		{"widen non-null to nullable", ParamSpec{Type: nullInt}, intT, true},
+		{"nullable to nullable", ParamSpec{Type: nullInt}, nullInt, true},
+		{"reject nullable to non-null", ParamSpec{Type: intT}, nullInt, false},
+		{"same nominal", ParamSpec{Type: orderID}, orderID, true},
+		{"same nominal widen nullable", ParamSpec{Type: nullable(t, orderID)}, orderID, true},
+		{"different nominal", ParamSpec{Type: orderID}, userID, false},
+		{"nominal dst rejects base src", ParamSpec{Type: orderID}, intT, false},
+		{"nominal dst rejects base src even with baseArg", ParamSpec{Type: orderID, baseArg: true}, intT, false},
+		{"base dst rejects nominal src without baseArg", ParamSpec{Type: intT}, orderID, false},
+		{"base dst accepts nominal src with baseArg", ParamSpec{Type: nullInt, baseArg: true}, orderID, true},
+		{"base dst accepts nullable nominal src with baseArg", ParamSpec{Type: nullInt, baseArg: true}, nullable(t, orderID), true},
+		{"base dst rejects nullable nominal when non-null", ParamSpec{Type: intT, baseArg: true}, nullable(t, orderID), false},
+		{"base dst rejects nominal over different base", ParamSpec{Type: nullInt, baseArg: true}, codeStr, false},
+		{"decimal exact match", ParamSpec{Type: nullDec10}, dec10, true},
+		{"decimal mismatch without anyDecimal", ParamSpec{Type: nullDec10}, dec12, false},
+		{"decimal mismatch with anyDecimal", ParamSpec{Type: nullDec10, anyDecimal: true}, dec12, true},
+		{"anyDecimal rejects non-decimal src", ParamSpec{Type: nullDec10, anyDecimal: true}, intT, false},
+		{"anyDecimal rejects decimal src on non-decimal dst", ParamSpec{Type: nullInt, anyDecimal: true}, dec10, false},
+		{"decimal baseArg accepts nominal over matching decimal", ParamSpec{Type: nullDec10, baseArg: true}, priceDec, true},
+		{"decimal anyDecimal rejects nominal without matching baseArg", ParamSpec{Type: nullDec10, anyDecimal: true}, priceDec, false},
+		{"decimal baseArg rejects nominal over different decimal", ParamSpec{Type: nullDec10, anyDecimal: true, baseArg: true}, types.NominalOf(types.NominalTarget{ID: 34, Schema: "public", Name: "big_price"}, dec12), false},
+		{"struct equal ignores field ids", ParamSpec{Type: nullable(t, structAB)}, structABOtherIDs, true},
+		{"struct rejects reordered fields", ParamSpec{Type: nullable(t, structAB)}, structBA, false},
+		{"struct rejects renamed field", ParamSpec{Type: nullable(t, structAB)}, structAC, false},
+		{"struct rejects nested nullability mismatch", ParamSpec{Type: nullable(t, structAB)}, structABNonNull, false},
+		{"timestamp instant equal", ParamSpec{Type: nullTs}, tsT, true},
+		{"timestamp rejects non-timestamp", ParamSpec{Type: nullTs}, intT, false},
+	} {
+		if got := tc.spec.AcceptsType(tc.src); got != tc.want {
+			t.Errorf("%s: (%+v).AcceptsType(%s) = %t, want %t", tc.name, tc.spec, tc.src, got, tc.want)
+		}
+	}
+}
+
 // The ParamIDs of the '$<name>' parameters follow the first occurrences of
 // the names in the text, also when the binder checks a later clause first,
 // as it checks WHERE before the items of the SELECT.

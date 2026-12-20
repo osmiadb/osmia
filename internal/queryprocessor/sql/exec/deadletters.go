@@ -188,7 +188,7 @@ func (r *writeRun) insertDeadLetters(p *plan.InsertDeadLetters, env *bind.Env) (
 		access.WroteDeadLetters(r.tx, owner)
 	}
 	if ret != nil {
-		res.Columns, res.Rows = p.Columns, ret.rows
+		res.Columns, res.Rows, res.Deferred = p.Columns, ret.rows, p.Deferred
 		if ret.deferred {
 			res.Complete = ret.complete(first, env)
 		}

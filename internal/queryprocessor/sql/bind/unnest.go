@@ -170,6 +170,8 @@ func (b binder) bindUnnestNoCols(fnName string, f *syntax.TableFunc, arg syntax.
 	}
 	var x *Expr
 	var err error
+	unpack := false
+	var colType types.Type
 	if len(sc.relations) == 0 {
 		colTypes, inferred, ierr := b.inferUnnestInsertTypes(f, sc, colName, []string{colName}, []dberr.Ident{colID})
 		if ierr != nil {
@@ -179,7 +181,16 @@ func (b binder) bindUnnestNoCols(fnName string, f *syntax.TableFunc, arg syntax.
 			t0 := colTypes[0]
 			if types.CheckElement(t0) != nil {
 				if rank(arg) == paramOnly {
-					return nil, mismatch(arg.Pos(), dberr.Sprintf("unnest cannot expand a flat Array of %s; an Array does not hold Nullable, Array, or JSON elements", dberr.IdentOf(t0)))
+					fieldName := colName
+					if _, perr := types.ParseName("field", fieldName); perr != nil {
+						fieldName = "_col0"
+					}
+					x, err = b.compileUnnestWrappedSingle(arg, sc, fieldName, t0)
+					if err != nil {
+						return nil, err
+					}
+					unpack = true
+					colType = t0
 				}
 			} else {
 				arrType, aerr := types.ArrayOf(t0)
@@ -202,16 +213,19 @@ func (b binder) bindUnnestNoCols(fnName string, f *syntax.TableFunc, arg syntax.
 	if err := checkUnnestArray(arg, x.typ); err != nil {
 		return nil, err
 	}
+	if !unpack {
+		colType = x.typ.Elem()
+	}
 	r := &relation{
 		name:       opt.Some(colID),
-		columns:    []Column{{Name: colName, Type: x.typ.Elem()}},
+		columns:    []Column{{Name: colName, Type: colType}},
 		colIDs:     []dberr.Ident{colID},
 		qualifiers: []qualifier{{name: colName}},
 	}
 	if err := sc.add(r, f.Pos()); err != nil {
 		return nil, err
 	}
-	return &Unnest{Array: x, Unpack: false, Cols: 1}, nil
+	return &Unnest{Array: x, Unpack: unpack, Cols: 1}, nil
 }
 
 // bindUnnestWithCols handles standalone FROM unnest(<expr>) AS <alias>(<col1> [<T1>], ...).
@@ -301,21 +315,17 @@ func (b binder) compileUnnestTyped(f *syntax.TableFunc, arg syntax.Expr, sc *sco
 		if err != nil {
 			return nil, false, err
 		}
-		x, err := b.compileUnnestArray(arg, sc, arrType)
+		x, err := b.compileUnnestArrayType(arg, sc, arrType)
 		if err != nil {
 			return nil, false, err
-		}
-		if err := checkUnnestArray(arg, x.typ); err != nil {
-			return nil, false, err
-		}
-		if !arrType.Accepts(x.typ) {
-			return nil, false, mismatch(arg.Pos(), dberr.Sprintf("unnest expects %s, and the argument has the type %s", dberr.IdentOf(arrType), dberr.IdentOf(x.typ)))
 		}
 		return x, true, nil
 	}
 
 	// Single declared column: flat Array(T1), unless <expr> is already a
-	// 1-field Array(Struct(<col1> <T1>)).
+	// 1-field Array(Struct(<col1> <T1>)), or <expr> is a parameter and T1
+	// cannot be an Array element (Nullable, Array, or JSON), in which case
+	// the parameter is inferred as 1-field Array(Struct(<col1> <T1>)).
 	c0, t0 := colNames[0], colTypes[0]
 	if rank(arg) < takesAll {
 		x, err := b.compile(arg, sc)
@@ -336,28 +346,21 @@ func (b binder) compileUnnestTyped(f *syntax.TableFunc, arg syntax.Expr, sc *sco
 	}
 
 	if arrLit, ok := arg.(*syntax.ArrayLit); ok && len(arrLit.Elems) > 0 && isNamedSingleStructLit(arrLit, c0) {
-		structType, err := types.StructOf([]types.Field{{Name: c0, Type: t0}})
+		x, err := b.compileUnnestWrappedSingle(arg, sc, c0, t0)
 		if err != nil {
 			return nil, false, err
-		}
-		arrType, err := types.ArrayOf(structType)
-		if err != nil {
-			return nil, false, err
-		}
-		x, err := b.compileUnnestArray(arg, sc, arrType)
-		if err != nil {
-			return nil, false, err
-		}
-		if err := checkUnnestArray(arg, x.typ); err != nil {
-			return nil, false, err
-		}
-		if !arrType.Accepts(x.typ) {
-			return nil, false, mismatch(arg.Pos(), dberr.Sprintf("unnest expects %s, and the argument has the type %s", dberr.IdentOf(arrType), dberr.IdentOf(x.typ)))
 		}
 		return x, true, nil
 	}
 
 	if types.CheckElement(t0) != nil {
+		if rank(arg) == paramOnly {
+			x, err := b.compileUnnestWrappedSingle(arg, sc, c0, t0)
+			if err != nil {
+				return nil, false, err
+			}
+			return x, true, nil
+		}
 		pos := arg.Pos()
 		if f.Columns[0].Type != nil {
 			pos = f.Columns[0].Type.Pos()
@@ -368,17 +371,41 @@ func (b binder) compileUnnestTyped(f *syntax.TableFunc, arg syntax.Expr, sc *sco
 	if err != nil {
 		return nil, false, err
 	}
-	x, err := b.compileUnnestArray(arg, sc, arrType)
+	x, err := b.compileUnnestArrayType(arg, sc, arrType)
 	if err != nil {
 		return nil, false, err
 	}
+	return x, false, nil
+}
+
+// compileUnnestWrappedSingle compiles arg as Array(Struct(<fieldName> <t0>)),
+// enforcing types.MaxDepth via StructOf and ArrayOf.
+func (b binder) compileUnnestWrappedSingle(arg syntax.Expr, sc *scope, fieldName string, t0 types.Type) (*Expr, error) {
+	structType, err := types.StructOf([]types.Field{{Name: fieldName, Type: t0}})
+	if err != nil {
+		return nil, err
+	}
+	arrType, err := types.ArrayOf(structType)
+	if err != nil {
+		return nil, err
+	}
+	return b.compileUnnestArrayType(arg, sc, arrType)
+}
+
+// compileUnnestArrayType compiles arg against arrType and checks that the
+// resulting type is a complete non-Nullable Array accepted by arrType.
+func (b binder) compileUnnestArrayType(arg syntax.Expr, sc *scope, arrType types.Type) (*Expr, error) {
+	x, err := b.compileUnnestArray(arg, sc, arrType)
+	if err != nil {
+		return nil, err
+	}
 	if err := checkUnnestArray(arg, x.typ); err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	if !arrType.Accepts(x.typ) {
-		return nil, false, mismatch(arg.Pos(), dberr.Sprintf("unnest expects %s, and the argument has the type %s", dberr.IdentOf(arrType), dberr.IdentOf(x.typ)))
+		return nil, mismatch(arg.Pos(), dberr.Sprintf("unnest expects %s, and the argument has the type %s", dberr.IdentOf(arrType), dberr.IdentOf(x.typ)))
 	}
-	return x, false, nil
+	return x, nil
 }
 
 // compileUnnestUntyped compiles arg when column types were omitted and not

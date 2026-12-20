@@ -101,7 +101,7 @@ func (r *Recording) Crash(boundary int, c Crash) (*Mem, error) {
 // the disk start. The new disk gives the numbers from nextID to its new
 // nodes. Nothing changes start while crashed runs.
 func crashed(start *Mem, ops []Op, nextID uint64, c Crash) (*Mem, error) {
-	b := &rebuild{ops: ops, lastSync: map[uint64]int{}, nodes: map[uint64]*node{}, crash: c}
+	b := &rebuild{lastSync: map[uint64]int{}, nodes: map[uint64]*node{}, crash: c}
 	for i, op := range ops {
 		if op.Kind == OpSync || op.Kind == OpSyncDir {
 			b.lastSync[op.node] = i
@@ -111,7 +111,155 @@ func crashed(start *Mem, ops []Op, nextID uint64, c Crash) (*Mem, error) {
 	disk.nextID = nextID
 	b.index(disk.root)
 	for i, op := range ops {
-		if err := b.apply(i, op); err != nil {
+		d1, d2 := b.durability(i, op)
+		if err := b.apply(i, op, d1, d2); err != nil {
+			return nil, err
+		}
+	}
+	return disk, nil
+}
+
+// Crasher rebuilds crashes at many boundaries of one immutable snapshot of a
+// Recording. It precomputes per-operation durability indices and periodic
+// checkpoints of synced file bytes so repeated Crash calls do not replay
+// already-synced file writes from the start. Safe for concurrent use.
+type Crasher struct {
+	start    *Mem
+	ops      []Op
+	nextID   uint64
+	nextSync []int
+	altSync  []int
+	stride   int
+	snaps    []map[uint64][]byte
+}
+
+// NewCrasher snapshots r and prepares a Crasher for repeated Crash calls
+// against that snapshot. Later operations on r do not affect the Crasher.
+func (r *Recording) NewCrasher() *Crasher {
+	r.mu.Lock()
+	ops := slices.Clone(r.ops)
+	nextID := r.nextID
+	r.mu.Unlock()
+	start := r.start.Clone()
+	n := len(ops)
+	c := &Crasher{
+		start:    start,
+		ops:      ops,
+		nextID:   nextID,
+		nextSync: make([]int, n),
+		altSync:  make([]int, n),
+	}
+	last := map[uint64]int{}
+	syncAfter := func(id uint64) int {
+		if s, ok := last[id]; ok {
+			return s
+		}
+		return n
+	}
+	for i := n - 1; i >= 0; i-- {
+		op := ops[i]
+		c.nextSync[i] = n
+		c.altSync[i] = n
+		switch op.Kind {
+		case OpSync, OpSyncDir:
+			last[op.node] = i
+		case OpWrite, OpTruncate:
+			c.nextSync[i] = syncAfter(op.node)
+		case OpCreate, OpMkdir, OpRemove:
+			c.nextSync[i] = syncAfter(op.dir)
+		case OpLink:
+			c.nextSync[i] = syncAfter(op.newDir)
+		case OpRename:
+			c.nextSync[i] = syncAfter(op.dir)
+			c.altSync[i] = syncAfter(op.newDir)
+		}
+	}
+	if n < 512 {
+		return c
+	}
+	startFiles := map[uint64][]byte{}
+	var collect func(nd *node)
+	collect = func(nd *node) {
+		if !nd.dir && len(nd.data) > 0 {
+			startFiles[nd.id] = nd.data
+		}
+		for _, ch := range nd.entries {
+			collect(ch)
+		}
+	}
+	collect(start.root)
+	// Cap checkpoints at 32 so snapshot memory stays bounded on long logs.
+	c.stride = max(256, (n+31)/32)
+	c.snaps = make([]map[uint64][]byte, (n-1)/c.stride+1)
+	curFiles := map[uint64]*node{}
+	pending := map[uint64][]int{}
+	for i, op := range ops {
+		if i > 0 && i%c.stride == 0 {
+			snap := make(map[uint64][]byte, len(curFiles))
+			for id, fn := range curFiles {
+				fn.shared = len(fn.data) > 0
+				snap[id] = fn.data
+			}
+			c.snaps[i/c.stride] = snap
+		}
+		switch op.Kind {
+		case OpWrite, OpTruncate:
+			pending[op.node] = append(pending[op.node], i)
+		case OpSync:
+			ps := pending[op.node]
+			if len(ps) == 0 {
+				continue
+			}
+			fn := curFiles[op.node]
+			if fn == nil {
+				d := startFiles[op.node]
+				fn = &node{id: op.node, data: d, shared: len(d) > 0}
+				curFiles[op.node] = fn
+			}
+			for _, j := range ps {
+				pj := ops[j]
+				if pj.Kind == OpWrite {
+					fn.writeAt(pj.Data, pj.Offset)
+				} else {
+					fn.truncate(pj.Offset)
+				}
+			}
+			pending[op.node] = ps[:0]
+		case OpCreate, OpMkdir, OpLink, OpRename, OpRemove, OpSyncDir:
+		}
+	}
+	return c
+}
+
+// Crash returns the disk that a crash at boundary leaves, identical to
+// Recording.Crash on the snapshot taken by NewCrasher.
+func (c *Crasher) Crash(boundary int, crash Crash) (*Mem, error) {
+	if boundary < 0 || boundary > len(c.ops) {
+		return nil, fmt.Errorf("boundary %d is not in the recording, which has the boundaries 0 to %d", boundary, len(c.ops))
+	}
+	k := 0
+	var snap map[uint64][]byte
+	if len(c.snaps) > 0 {
+		m := min(boundary/c.stride, len(c.snaps)-1)
+		k = m * c.stride
+		snap = c.snaps[m]
+	}
+	b := &rebuild{nodes: map[uint64]*node{}, crash: crash}
+	disk := c.start.Clone()
+	disk.nextID = c.nextID
+	b.index(disk.root)
+	for id, data := range snap {
+		fn := b.get(id, false)
+		fn.data = data
+		fn.shared = len(data) > 0
+		b.nodes[id] = fn
+	}
+	for i := range boundary {
+		op := c.ops[i]
+		if (op.Kind == OpWrite || op.Kind == OpTruncate) && c.nextSync[i] < k {
+			continue
+		}
+		if err := b.apply(i, op, c.nextSync[i] < boundary, c.altSync[i] < boundary); err != nil {
 			return nil, err
 		}
 	}
@@ -120,8 +268,7 @@ func crashed(start *Mem, ops []Op, nextID uint64, c Crash) (*Mem, error) {
 
 // rebuild holds the state of one Recording.Crash.
 type rebuild struct {
-	ops []Op
-	// lastSync holds the index of the last sync of each node.
+	// lastSync holds the index of the last sync of each node (nil for Crasher).
 	lastSync map[uint64]int
 	// nodes holds each node of the new disk by its number.
 	nodes map[uint64]*node
@@ -156,14 +303,33 @@ func (b *rebuild) durable(i int, id uint64) bool {
 	return ok && j > i
 }
 
+// durability returns whether op's primary (and, for OpRename, destination)
+// targets are covered by a later sync in b.lastSync.
+func (b *rebuild) durability(i int, op Op) (d1, d2 bool) {
+	switch op.Kind {
+	case OpWrite, OpTruncate:
+		return b.durable(i, op.node), false
+	case OpCreate, OpMkdir, OpRemove:
+		return b.durable(i, op.dir), false
+	case OpLink:
+		return b.durable(i, op.newDir), false
+	case OpRename:
+		return b.durable(i, op.dir), b.durable(i, op.newDir)
+	case OpSync, OpSyncDir:
+		return false, false
+	default:
+		return false, false
+	}
+}
+
 // apply applies to the new disk what it keeps of the operation op at index i.
-func (b *rebuild) apply(i int, op Op) error {
+func (b *rebuild) apply(i int, op Op, durable1, durable2 bool) error {
 	decided := false
 	var fate Fate
-	// keep reports whether the disk keeps the part of op that a sync of the
-	// node id makes durable. It asks the Crash at most once for op.
-	keep := func(id uint64) (bool, error) {
-		if b.durable(i, id) {
+	// keep reports whether the disk keeps the part of op whose durability is
+	// durable. It asks the Crash at most once for op.
+	keep := func(durable bool) (bool, error) {
+		if durable {
 			return true, nil
 		}
 		if !decided {
@@ -180,13 +346,13 @@ func (b *rebuild) apply(i int, op Op) error {
 		return nil
 	case OpCreate, OpMkdir:
 		n := b.get(op.node, op.Kind == OpMkdir)
-		k, err := keep(op.dir)
+		k, err := keep(durable1)
 		if k {
 			b.get(op.dir, true).entries[filepath.Base(op.Path)] = n
 		}
 		return err
 	case OpWrite:
-		k, err := keep(op.node)
+		k, err := keep(durable1)
 		if k {
 			data := op.Data
 			if fate.Torn != 0 {
@@ -196,33 +362,33 @@ func (b *rebuild) apply(i int, op Op) error {
 		}
 		return err
 	case OpTruncate:
-		k, err := keep(op.node)
+		k, err := keep(durable1)
 		if k {
 			b.get(op.node, false).truncate(op.Offset)
 		}
 		return err
 	case OpLink:
-		k, err := keep(op.newDir)
+		k, err := keep(durable1)
 		if k {
 			b.get(op.newDir, true).entries[filepath.Base(op.NewPath)] = b.get(op.node, false)
 		}
 		return err
 	case OpRename:
 		n := b.get(op.node, false)
-		k, err := keep(op.dir)
+		k, err := keep(durable1)
 		if err != nil {
 			return err
 		}
 		if k {
 			b.unlink(op.dir, filepath.Base(op.Path), op.node)
 		}
-		k, err = keep(op.newDir)
+		k, err = keep(durable2)
 		if k {
 			b.get(op.newDir, true).entries[filepath.Base(op.NewPath)] = n
 		}
 		return err
 	case OpRemove:
-		k, err := keep(op.dir)
+		k, err := keep(durable1)
 		if k {
 			b.unlink(op.dir, filepath.Base(op.Path), op.node)
 		}

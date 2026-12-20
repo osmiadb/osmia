@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/heapx"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
+	"github.com/osmiadb/osmia/internal/storage/kv/internal/cache"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/datafile"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/manifest"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/memtable"
@@ -37,13 +38,13 @@ func (e *Engine) get(s *Snapshot, key []byte) (it base.Item, ok bool, err error)
 	}
 	runs := s.state.Runs(0)
 	for i := len(runs) - 1; i >= 0; i-- {
-		if it, ok, err := e.getRun(runs[i], key, s.noFill); err != nil || ok {
+		if it, ok, err := e.getRun(runs[i], key, s.noFill, s.blocks); err != nil || ok {
 			return it, ok, err
 		}
 	}
 	for level := 1; level < manifest.NumLevels; level++ {
 		for _, r := range s.state.Runs(level) {
-			if it, ok, err := e.getRun(r, key, s.noFill); err != nil || ok {
+			if it, ok, err := e.getRun(r, key, s.noFill, s.blocks); err != nil || ok {
 				return it, ok, err
 			}
 		}
@@ -53,9 +54,10 @@ func (e *Engine) get(s *Snapshot, key []byte) (it base.Item, ok bool, err error)
 
 // getRun returns the item of key in the run r: the item of the data file of
 // the slice that holds key. ok is false when no slice holds key, or its data
-// file has no item of key. With noFill, it keeps no block that it reads in
-// the cache, as datafile.Reader.GetNoFill does.
-func (e *Engine) getRun(r *manifest.Run, key []byte, noFill bool) (base.Item, bool, error) {
+// file has no item of key. When blocks is non-nil, it uses blocks instead of
+// the shared block cache; otherwise, with noFill, it keeps no block that it
+// reads in the cache, as datafile.Reader.GetNoFill does.
+func (e *Engine) getRun(r *manifest.Run, key []byte, noFill bool, blocks *cache.Cache) (base.Item, bool, error) {
 	s, ok := sliceOf(r, key)
 	if !ok {
 		return base.Item{}, false, nil
@@ -68,11 +70,15 @@ func (e *Engine) getRun(r *manifest.Run, key []byte, noFill bool) (base.Item, bo
 	if err != nil {
 		return base.Item{}, false, err
 	}
-	get := rd.Get
-	if noFill {
-		get = rd.GetNoFill
+	var it base.Item
+	switch {
+	case blocks != nil:
+		it, ok, err = rd.GetIn(key, blocks)
+	case noFill:
+		it, ok, err = rd.GetNoFill(key)
+	default:
+		it, ok, err = rd.Get(key)
 	}
-	it, ok, err := get(key)
 	if err != nil || !ok {
 		return base.Item{}, false, err
 	}

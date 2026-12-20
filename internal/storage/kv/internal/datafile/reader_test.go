@@ -266,12 +266,12 @@ func TestTheCacheGivesABlockOnlyAsTheKindThatWasChecked(t *testing.T) {
 	blocks := cache.New(1 << 20)
 	r, _ := openOn(t, newOpFS(), items, testOptions(), blocks)
 	h := dataBlocks(t, r)[0]
-	_, blk, err := r.readData(h, uint64(r.f.Size()), false)
+	_, blk, err := r.readData(h, uint64(r.f.Size()), false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	blk.Release()
-	if _, blk, err := r.readIndex(h, uint64(r.f.Size()), false); !isCorrupted(err) {
+	if _, blk, err := r.readIndex(h, uint64(r.f.Size()), false, nil); !isCorrupted(err) {
 		blk.Release()
 		t.Fatalf("the read of a data block in the cache as an index block = %v, want corrupted data", err)
 	}

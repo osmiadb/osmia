@@ -412,6 +412,109 @@ func TestRecordingFromItsJSONGivesTheSameCrashes(t *testing.T) {
 	wantTree(t, "a crash before the new file", crash(t, &again, now(r), vfs.KeepUnsynced), tree(t, r))
 }
 
+func TestCrasherMatchesRecordingCrash(t *testing.T) {
+	start := vfs.NewMem()
+	writeFile(t, start, "/pre", "initial-data", false)
+	writeFile(t, start, "/wipe", "to-be-truncated", false)
+	must(t, vfs.MkdirAll(start, "/d1"))
+	must(t, vfs.MkdirAll(start, "/d2"))
+	r := vfs.NewRecording(start)
+
+	// Pre-existing file modified and synced, and another truncated to empty and synced.
+	pf, err := r.OpenReadWrite("/pre")
+	must(t, err)
+	_, err = pf.WriteAt([]byte("NEW!"), 0)
+	must(t, err)
+	must(t, pf.Sync())
+	closeFile(t, pf)
+
+	wf, err := r.OpenReadWrite("/wipe")
+	must(t, err)
+	must(t, wf.Truncate(0))
+	must(t, wf.Sync())
+	closeFile(t, wf)
+
+	// File created without syncing /d1, then written and synced across many ops.
+	uf, err := r.Create("/d1/unsynced")
+	must(t, err)
+	for i := range 300 {
+		_, err = uf.WriteAt([]byte(fmt.Sprintf("%04d", i)), int64(i*4))
+		must(t, err)
+		if i%10 == 0 {
+			must(t, uf.Sync())
+		}
+	}
+	must(t, uf.Truncate(800))
+	must(t, uf.Sync())
+	closeFile(t, uf)
+
+	// Second file written with interleaved dir ops, link, rename, and remove.
+	f2, err := r.Create("/d1/f2")
+	must(t, err)
+	for i := range 300 {
+		_, err = f2.WriteAt([]byte(fmt.Sprintf("b%03d", i)), int64(i*4))
+		must(t, err)
+		if i == 100 {
+			must(t, f2.Sync())
+		}
+	}
+	closeFile(t, f2)
+	must(t, r.Link("/d1/f2", "/d2/f2-link"))
+	syncDir(t, r, "/d2")
+	must(t, r.Rename("/d1/f2", "/d2/f2-moved"))
+	must(t, r.Remove("/d2/f2-link"))
+	syncDir(t, r, "/d1")
+
+	n := now(r)
+	if n < 512 {
+		t.Fatalf("expected >= 512 ops to exercise Crasher checkpoints, got %d", n)
+	}
+	c := r.NewCrasher()
+	// Append after NewCrasher to verify snapshot isolation.
+	writeFile(t, r, "/after", "ignored", true)
+
+	for _, b := range []int{-1, n + 1} {
+		if _, err := c.Crash(b, vfs.LoseUnsynced); err == nil {
+			t.Errorf("Crasher.Crash(%d) succeeded, want error", b)
+		}
+	}
+	fates := map[string]vfs.Crash{
+		"lose": vfs.LoseUnsynced,
+		"keep": vfs.KeepUnsynced,
+		"tear": func(_ int, op vfs.Op) vfs.Fate {
+			if op.Kind == vfs.OpWrite && len(op.Data) > 1 {
+				return vfs.Fate{Keep: true, Torn: len(op.Data) / 2}
+			}
+			return vfs.Fate{}
+		},
+		"alt": func(i int, op vfs.Op) vfs.Fate {
+			if i%2 == 0 {
+				return vfs.Fate{Keep: true}
+			}
+			if op.Kind == vfs.OpWrite && len(op.Data) > 2 {
+				return vfs.Fate{Keep: true, Torn: 1}
+			}
+			return vfs.Fate{}
+		},
+	}
+	for b := 0; b <= n; b++ {
+		if b != 0 && b != n && b%17 != 0 && b != 255 && b != 256 && b != 257 && b != 511 && b != 512 && b != 513 {
+			continue
+		}
+		for name, fn := range fates {
+			want, err := r.Crash(b, fn)
+			if err != nil {
+				t.Fatalf("r.Crash(%d, %s): %v", b, name, err)
+			}
+			got, err := c.Crash(b, fn)
+			if err != nil {
+				t.Fatalf("c.Crash(%d, %s): %v", b, name, err)
+			}
+			wantTree(t, fmt.Sprintf("b=%d fate=%s", b, name), got, tree(t, want))
+		}
+	}
+}
+
 func TestRecordingRejectsJSONThatIsNotARecording(t *testing.T) {
 	for name, tc := range map[string]struct{ data, want string }{
 		"a root that is not a number":      {`{"root":"one"}`, "read a recording"},

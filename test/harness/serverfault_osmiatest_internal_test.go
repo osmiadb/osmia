@@ -309,7 +309,7 @@ func TestCommitWithoutFsyncServerCrashPointsLoseUnsyncedReportTheLostCommits(t *
 		return v.Check == history.CheckNameStop && strings.Contains(v.Message, "past the end of its WAL") && strings.Contains(v.Message, "data_corrupted")
 	}
 	for b := setupEnd; b <= loadEnd; b++ {
-		vs, _, err := checkServerCrash(Context(t), sc, b, lose)
+		vs, _, err := checkServerCrash(Context(t), sc, nil, b, lose)
 		if err != nil {
 			t.Fatalf("check crash at boundary %d: %v", b, err)
 		}
@@ -319,7 +319,7 @@ func TestCommitWithoutFsyncServerCrashPointsLoseUnsyncedReportTheLostCommits(t *
 			}
 		}
 	}
-	vs, _, err := checkServerCrash(Context(t), sc, loadEnd, lose)
+	vs, _, err := checkServerCrash(Context(t), sc, nil, loadEnd, lose)
 	if err != nil {
 		t.Fatalf("check crash at load end boundary %d: %v", loadEnd, err)
 	}

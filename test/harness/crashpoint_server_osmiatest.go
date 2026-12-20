@@ -671,10 +671,11 @@ func checkServerCrashes(ctx context.Context, dir string, run serverCrashRun, res
 		scenes check.Scenes
 	}
 	outs := make([]outcome, len(tasks))
+	crasher := sc.disk.NewCrasher()
 	prog := newProgress(ctx, len(tasks), fmt.Sprintf("crash points of the recording on a server in %s", dir))
 	err = testworkers.EachOn(run.parallel, len(tasks), func(i int) error {
 		task := tasks[i]
-		vs, scenes, err := checkServerCrash(ctx, sc, task.b, task.fate)
+		vs, scenes, err := checkServerCrash(ctx, sc, crasher, task.b, task.fate)
 		where := fmt.Sprintf("crash at boundary %d of %d, after %s, with the fate %q", task.b, len(ops), opBefore(ops, task.b), task.fate.name)
 		if err != nil {
 			return fmt.Errorf("%s: %w", where, err)
@@ -697,12 +698,18 @@ func checkServerCrashes(ctx context.Context, dir string, run serverCrashRun, res
 }
 
 // checkServerCrash rebuilds the disk that a crash at the boundary b of the
-// scenario leaves, with the fate f, deduplicates identical physical disk
-// images across the WAL and all 10 shard directories via hashNodeDisk, runs
-// WAL/State Machine recovery plus in-process Node resumption probes once per
-// unique disk image, and checks the scenario history at boundary b.
-func checkServerCrash(ctx context.Context, sc *serverScenario, b int, f crashFate) (_ []history.Violation, _ check.Scenes, err error) {
-	crashed, err := sc.disk.Crash(b, f.crash())
+// scenario leaves, with the fate f (using crasher when non-nil), deduplicates
+// identical physical disk images across the WAL and all 10 shard directories
+// via hashNodeDisk, runs WAL/State Machine recovery plus in-process Node
+// resumption probes once per unique disk image, and checks the scenario
+// history at boundary b.
+func checkServerCrash(ctx context.Context, sc *serverScenario, crasher *vfs.Crasher, b int, f crashFate) (_ []history.Violation, _ check.Scenes, err error) {
+	var crashed *vfs.Mem
+	if crasher != nil {
+		crashed, err = crasher.Crash(b, f.crash())
+	} else {
+		crashed, err = sc.disk.Crash(b, f.crash())
+	}
 	if err != nil {
 		return nil, nil, err
 	}

@@ -200,13 +200,13 @@ func (e *Engine) liveValues(s *manifest.State, f manifest.ValueFile, entries ite
 func (e *Engine) oldestItem(s *manifest.State, key []byte) (base.Item, bool, error) {
 	for level := manifest.NumLevels - 1; level >= 1; level-- {
 		for _, r := range s.Runs(level) {
-			if it, ok, err := e.getRun(r, key, true); err != nil || ok {
+			if it, ok, err := e.getRun(r, key, true, nil); err != nil || ok {
 				return it, ok, err
 			}
 		}
 	}
 	for _, r := range s.Runs(0) {
-		if it, ok, err := e.getRun(r, key, true); err != nil || ok {
+		if it, ok, err := e.getRun(r, key, true, nil); err != nil || ok {
 			return it, ok, err
 		}
 	}

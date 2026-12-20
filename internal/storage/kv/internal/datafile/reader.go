@@ -123,9 +123,9 @@ const (
 
 // readIndex returns the index block at h, which must end at bound or before,
 // with the handle of the cache that holds its body, as read does with
-// noFill. The caller releases the handle.
-func (r *Reader) readIndex(h block.Handle, bound uint64, noFill bool) (block.Index, cache.Handle, error) {
-	blk, err := r.read(h, bound, kindIndex, noFill, func(body []byte) error {
+// noFill and blocks. The caller releases the handle.
+func (r *Reader) readIndex(h block.Handle, bound uint64, noFill bool, blocks *cache.Cache) (block.Index, cache.Handle, error) {
+	blk, err := r.read(h, bound, kindIndex, noFill, blocks, func(body []byte) error {
 		_, err := block.DecodeIndex(body)
 		return err
 	})
@@ -137,9 +137,9 @@ func (r *Reader) readIndex(h block.Handle, bound uint64, noFill bool) (block.Ind
 
 // readData returns the data block at h, which must end at bound or before,
 // with the handle of the cache that holds its body, as read does with
-// noFill. The caller releases the handle.
-func (r *Reader) readData(h block.Handle, bound uint64, noFill bool) (block.Data, cache.Handle, error) {
-	blk, err := r.read(h, bound, kindData, noFill, func(body []byte) error {
+// noFill and blocks. The caller releases the handle.
+func (r *Reader) readData(h block.Handle, bound uint64, noFill bool, blocks *cache.Cache) (block.Data, cache.Handle, error) {
+	blk, err := r.read(h, bound, kindData, noFill, blocks, func(body []byte) error {
 		_, err := block.DecodeData(body)
 		return err
 	})
@@ -153,15 +153,19 @@ func (r *Reader) readData(h block.Handle, bound uint64, noFill bool) (block.Data
 // before, in a handle of the cache. On a miss, it reads the block into a new
 // slice, checks it against its checksum and with check, and the cache owns
 // the slice after that. The cache keeps the block under the kind, so a hit
-// returns only a body that check accepted. With noFill, it reads the block
+// returns only a body that check accepted. When blocks is non-nil, read uses
+// blocks instead of r.blocks; otherwise, with noFill, it reads the block
 // through cache.Peek: it takes the block from the cache when the cache holds
 // it, and keeps no block that it reads. The caller releases the handle.
-func (r *Reader) read(h block.Handle, bound uint64, kind uint8, noFill bool, check func([]byte) error) (cache.Handle, error) {
+func (r *Reader) read(h block.Handle, bound uint64, kind uint8, noFill bool, blocks *cache.Cache, check func([]byte) error) (cache.Handle, error) {
 	if e, ok := end(h); !ok || e > bound {
 		return cache.Handle{}, corrupted("a block of %d bytes at the offset %d does not end before its parent at %d", h.Size, h.Offset, bound)
 	}
 	get := r.blocks.Get
-	if noFill {
+	switch {
+	case blocks != nil:
+		get = blocks.Get
+	case noFill:
 		get = r.blocks.Peek
 	}
 	// end checked that the block ends in the file, whose size is an int64.
@@ -226,23 +230,30 @@ func (r *Reader) MayOverlap(rng base.Range) bool {
 // A failure breaks the disk.FS of the Reader, and Get returns the first error
 // of the disk.FS.
 func (r *Reader) Get(key []byte) (item base.Item, ok bool, err error) {
-	return r.get(key, false)
+	return r.get(key, false, nil)
 }
 
 // GetNoFill returns the item whose key is key, as Get does, and keeps no
 // block that it reads in the cache, as IterNoFill does.
 func (r *Reader) GetNoFill(key []byte) (item base.Item, ok bool, err error) {
-	return r.get(key, true)
+	return r.get(key, true, nil)
 }
 
-func (r *Reader) get(key []byte, noFill bool) (item base.Item, ok bool, err error) {
+// GetIn returns the item whose key is key, as Get does, using blocks instead
+// of the reader's shared block cache so callers can reuse decoded blocks
+// locally without changing the shared cache.
+func (r *Reader) GetIn(key []byte, blocks *cache.Cache) (item base.Item, ok bool, err error) {
+	return r.get(key, true, blocks)
+}
+
+func (r *Reader) get(key []byte, noFill bool, blocks *cache.Cache) (item base.Item, ok bool, err error) {
 	if bytes.Compare(key, r.props.Smallest) < 0 || bytes.Compare(key, r.props.Largest) > 0 {
 		return base.Item{}, false, nil
 	}
 	if r.filter != nil && !r.filter.mayContain(key) {
 		return base.Item{}, false, nil
 	}
-	it := r.iter(base.Range{Lower: key, Upper: base.UpperAt(base.KeyAfter(key))}, noFill)
+	it := r.iter(base.Range{Lower: key, Upper: base.UpperAt(base.KeyAfter(key))}, noFill, blocks)
 	if !it.SeekGE(key) {
 		return base.Item{}, false, it.Close()
 	}

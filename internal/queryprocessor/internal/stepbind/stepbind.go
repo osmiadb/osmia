@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
@@ -284,23 +285,24 @@ func planOne(ref Ref, entry bind.ParamEntry, src exec.Result) (bindPlan, error) 
 }
 
 func resolveColumn(step int, name string, pos int, entry bind.ParamEntry, src exec.Result) (int, error) {
-	matched := -1
+	var matched opt.Val[int]
 	for i, col := range src.Columns {
 		if col.Name != name {
 			continue
 		}
-		if matched >= 0 {
-			return -1, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the parameter $%s references an ambiguous duplicate column (%d bytes) at position %d of step %d", entry.Ident, len(name), pos+1, step))
+		if matched.IsSome() {
+			return 0, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the parameter $%s references an ambiguous duplicate column (%d bytes) at position %d of step %d", entry.Ident, len(name), pos+1, step))
 		}
-		matched = i
+		matched = opt.Some(i)
 	}
-	if matched < 0 {
-		return -1, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the parameter $%s references an unknown column (%d bytes) at position %d of step %d", entry.Ident, len(name), pos+1, step))
+	idx, ok := matched.Get()
+	if !ok {
+		return 0, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the parameter $%s references an unknown column (%d bytes) at position %d of step %d", entry.Ident, len(name), pos+1, step))
 	}
-	if src.IsDeferred(matched) {
-		return -1, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the parameter $%s cannot bind commit-time deferred column %d of step %d", entry.Ident, matched+1, step))
+	if src.IsDeferred(idx) {
+		return 0, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the parameter $%s cannot bind commit-time deferred column %d of step %d", entry.Ident, idx+1, step))
 	}
-	return matched, nil
+	return idx, nil
 }
 
 type singlePlan struct {
@@ -463,9 +465,9 @@ func buildFlatArray(step, colIdx int, entry bind.ParamEntry, elem types.Type, sr
 		}
 		cell := row[colIdx]
 		if cell.IsNull() {
-			row := -1
+			row := opt.None[int]()
 			if entry.RowIndexed {
-				row = rowIdx
+				row = opt.Some(rowIdx)
 			}
 			return types.Value{}, 0, typeMismatchAt(entry, row, dberr.Sprintf("the parameter $%s binds a NULL value from step %d column %d into non-null Array element type %s", entry.Ident, step, colIdx+1, dberr.IdentOf(elem)))
 		}
@@ -597,16 +599,16 @@ func encodeIndices(indices []int) string {
 }
 
 func typeMismatch(entry bind.ParamEntry, msg dberr.Msg) error {
-	return typeMismatchAt(entry, -1, msg)
+	return typeMismatchAt(entry, opt.None[int](), msg)
 }
 
-func typeMismatchAt(entry bind.ParamEntry, row int, msg dberr.Msg) error {
+func typeMismatchAt(entry bind.ParamEntry, row opt.Val[int], msg dberr.Msg) error {
 	err := dberr.NewMsg(reasons.TypeMismatch, msg, dberr.FieldInt(reasons.MetadataSqlOffset, int64(entry.Pos)))
-	if row < 0 {
-		row = entry.ValueRow - 1
+	if r, ok := row.Get(); ok {
+		return bind.AtRow(err, r)
 	}
-	if row >= 0 {
-		return bind.AtRow(err, row)
+	if entry.ValueRow > 0 {
+		return bind.AtRow(err, entry.ValueRow-1)
 	}
 	return err
 }

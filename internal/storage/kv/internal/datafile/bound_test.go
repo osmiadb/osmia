@@ -289,7 +289,7 @@ func checkCuts(r *Reader) error {
 		for i := range n {
 			h := x.Handle(i)
 			if level == r.tail.Height {
-				d, blk, err := r.readData(h, uint64(r.f.Size()), false, nil)
+				d, blk, err := r.readData(h, uint64(r.f.Size()), FillCache{})
 				if err != nil {
 					errs = append(errs, err)
 					return
@@ -300,7 +300,7 @@ func checkCuts(r *Reader) error {
 				blk.Release()
 				continue
 			}
-			child, blk, err := r.readIndex(h, uint64(r.f.Size()), false, nil)
+			child, blk, err := r.readIndex(h, uint64(r.f.Size()), FillCache{})
 			if err != nil {
 				errs = append(errs, err)
 				return

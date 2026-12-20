@@ -266,12 +266,12 @@ func TestTheCacheGivesABlockOnlyAsTheKindThatWasChecked(t *testing.T) {
 	blocks := cache.New(1 << 20)
 	r, _ := openOn(t, newOpFS(), items, testOptions(), blocks)
 	h := dataBlocks(t, r)[0]
-	_, blk, err := r.readData(h, uint64(r.f.Size()), false, nil)
+	_, blk, err := r.readData(h, uint64(r.f.Size()), FillCache{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	blk.Release()
-	if _, blk, err := r.readIndex(h, uint64(r.f.Size()), false, nil); !isCorrupted(err) {
+	if _, blk, err := r.readIndex(h, uint64(r.f.Size()), FillCache{}); !isCorrupted(err) {
 		blk.Release()
 		t.Fatalf("the read of a data block in the cache as an index block = %v, want corrupted data", err)
 	}
@@ -306,5 +306,52 @@ func TestReadersOfDifferentStoresDoNotShareCachedBlocks(t *testing.T) {
 	}
 	if err := checkGet(r1, items, []byte("k1")); err != nil {
 		t.Fatalf("store 1 read after store 2 corruption failed: %v", err)
+	}
+}
+
+func TestReaderBlockCacheModes(t *testing.T) {
+	items := randomItems(rand.New(rand.NewPCG(12, 34)), 100)
+	fsys := newOpFS()
+	shared := cache.New(1 << 20)
+	local := cache.New(1 << 20)
+	r, _ := openOn(t, fsys, items, testOptions(), shared)
+
+	// PeekCache misses without filling the shared cache.
+	if _, ok, err := r.GetWith(items[0].Key, PeekCache{}); err != nil || !ok {
+		t.Fatalf("PeekCache GetWith = (%v, %v), want (true, nil)", ok, err)
+	}
+	if shared.Bytes() != 0 {
+		t.Fatalf("PeekCache inserted %d bytes into shared cache, want 0", shared.Bytes())
+	}
+
+	// LocalCache fills local without touching shared.
+	readsBefore := fsys.reads()
+	if _, ok, err := r.GetWith(items[0].Key, LocalCache{Cache: local}); err != nil || !ok {
+		t.Fatalf("LocalCache GetWith = (%v, %v), want (true, nil)", ok, err)
+	}
+	if local.Bytes() == 0 || shared.Bytes() != 0 {
+		t.Fatalf("LocalCache bytes: local=%d shared=%d, want local>0 shared=0", local.Bytes(), shared.Bytes())
+	}
+	readsAfterLocal := fsys.reads()
+	if _, ok, err := r.GetWith(items[0].Key, LocalCache{Cache: local}); err != nil || !ok {
+		t.Fatalf("second LocalCache GetWith = (%v, %v), want (true, nil)", ok, err)
+	}
+	if fsys.reads() != readsAfterLocal || readsAfterLocal == readsBefore {
+		t.Fatalf("LocalCache reads: before=%d afterFirst=%d afterSecond=%d", readsBefore, readsAfterLocal, fsys.reads())
+	}
+
+	// FillCache populates shared; a subsequent PeekCache hits shared without disk reads.
+	if _, ok, err := r.GetWith(items[0].Key, FillCache{}); err != nil || !ok {
+		t.Fatalf("FillCache GetWith = (%v, %v), want (true, nil)", ok, err)
+	}
+	if shared.Bytes() == 0 {
+		t.Fatal("FillCache inserted 0 bytes into shared cache")
+	}
+	readsAfterFill := fsys.reads()
+	if _, ok, err := r.GetWith(items[0].Key, PeekCache{}); err != nil || !ok {
+		t.Fatalf("PeekCache after FillCache = (%v, %v), want (true, nil)", ok, err)
+	}
+	if fsys.reads() != readsAfterFill {
+		t.Fatalf("PeekCache after FillCache read disk: before=%d after=%d", readsAfterFill, fsys.reads())
 	}
 }

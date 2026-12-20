@@ -101,22 +101,45 @@ func (r *Recording) Crash(boundary int, c Crash) (*Mem, error) {
 // the disk start. The new disk gives the numbers from nextID to its new
 // nodes. Nothing changes start while crashed runs.
 func crashed(start *Mem, ops []Op, nextID uint64, c Crash) (*Mem, error) {
-	b := &rebuild{lastSync: map[uint64]int{}, nodes: map[uint64]*node{}, crash: c}
-	for i, op := range ops {
-		if op.Kind == OpSync || op.Kind == OpSyncDir {
-			b.lastSync[op.node] = i
+	nextSync, altSync := syncTargets(ops)
+	cr := &Crasher{start: start, ops: ops, nextID: nextID, nextSync: nextSync, altSync: altSync}
+	return cr.Crash(len(ops), c)
+}
+
+// syncTargets returns, for each operation in ops, the index of the next sync
+// that covers its primary target (nextSync) and, for OpRename, its destination
+// directory (altSync). Operations with no covering sync in ops receive
+// len(ops).
+func syncTargets(ops []Op) (nextSync, altSync []int) {
+	n := len(ops)
+	nextSync = make([]int, n)
+	altSync = make([]int, n)
+	last := map[uint64]int{}
+	syncAfter := func(id uint64) int {
+		if s, ok := last[id]; ok {
+			return s
+		}
+		return n
+	}
+	for i := n - 1; i >= 0; i-- {
+		op := ops[i]
+		nextSync[i] = n
+		altSync[i] = n
+		switch op.Kind {
+		case OpSync, OpSyncDir:
+			last[op.node] = i
+		case OpWrite, OpTruncate:
+			nextSync[i] = syncAfter(op.node)
+		case OpCreate, OpMkdir, OpRemove:
+			nextSync[i] = syncAfter(op.dir)
+		case OpLink:
+			nextSync[i] = syncAfter(op.newDir)
+		case OpRename:
+			nextSync[i] = syncAfter(op.dir)
+			altSync[i] = syncAfter(op.newDir)
 		}
 	}
-	disk := start.Clone()
-	disk.nextID = nextID
-	b.index(disk.root)
-	for i, op := range ops {
-		d1, d2 := b.durability(i, op)
-		if err := b.apply(i, op, d1, d2); err != nil {
-			return nil, err
-		}
-	}
-	return disk, nil
+	return nextSync, altSync
 }
 
 // Crasher rebuilds crashes at many boundaries of one immutable snapshot of a
@@ -142,37 +165,13 @@ func (r *Recording) NewCrasher() *Crasher {
 	r.mu.Unlock()
 	start := r.start.Clone()
 	n := len(ops)
+	nextSync, altSync := syncTargets(ops)
 	c := &Crasher{
 		start:    start,
 		ops:      ops,
 		nextID:   nextID,
-		nextSync: make([]int, n),
-		altSync:  make([]int, n),
-	}
-	last := map[uint64]int{}
-	syncAfter := func(id uint64) int {
-		if s, ok := last[id]; ok {
-			return s
-		}
-		return n
-	}
-	for i := n - 1; i >= 0; i-- {
-		op := ops[i]
-		c.nextSync[i] = n
-		c.altSync[i] = n
-		switch op.Kind {
-		case OpSync, OpSyncDir:
-			last[op.node] = i
-		case OpWrite, OpTruncate:
-			c.nextSync[i] = syncAfter(op.node)
-		case OpCreate, OpMkdir, OpRemove:
-			c.nextSync[i] = syncAfter(op.dir)
-		case OpLink:
-			c.nextSync[i] = syncAfter(op.newDir)
-		case OpRename:
-			c.nextSync[i] = syncAfter(op.dir)
-			c.altSync[i] = syncAfter(op.newDir)
-		}
+		nextSync: nextSync,
+		altSync:  altSync,
 	}
 	if n < 512 {
 		return c
@@ -266,10 +265,8 @@ func (c *Crasher) Crash(boundary int, crash Crash) (*Mem, error) {
 	return disk, nil
 }
 
-// rebuild holds the state of one Recording.Crash.
+// rebuild holds the state of one Crash.
 type rebuild struct {
-	// lastSync holds the index of the last sync of each node (nil for Crasher).
-	lastSync map[uint64]int
 	// nodes holds each node of the new disk by its number.
 	nodes map[uint64]*node
 	crash Crash
@@ -295,31 +292,6 @@ func (b *rebuild) get(id uint64, dir bool) *node {
 		b.nodes[id] = n
 	}
 	return n
-}
-
-// durable reports whether a sync of the node id follows the operation i.
-func (b *rebuild) durable(i int, id uint64) bool {
-	j, ok := b.lastSync[id]
-	return ok && j > i
-}
-
-// durability returns whether op's primary (and, for OpRename, destination)
-// targets are covered by a later sync in b.lastSync.
-func (b *rebuild) durability(i int, op Op) (d1, d2 bool) {
-	switch op.Kind {
-	case OpWrite, OpTruncate:
-		return b.durable(i, op.node), false
-	case OpCreate, OpMkdir, OpRemove:
-		return b.durable(i, op.dir), false
-	case OpLink:
-		return b.durable(i, op.newDir), false
-	case OpRename:
-		return b.durable(i, op.dir), b.durable(i, op.newDir)
-	case OpSync, OpSyncDir:
-		return false, false
-	default:
-		return false, false
-	}
 }
 
 // apply applies to the new disk what it keeps of the operation op at index i.

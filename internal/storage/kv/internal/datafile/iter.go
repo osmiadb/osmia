@@ -19,10 +19,8 @@ var errClosed = errors.New("the iterator of the data file is closed")
 type Iter struct {
 	r   *Reader
 	rng base.Range
-	// noFill makes the reads of the blocks keep no block in the cache.
-	noFill bool
-	// blocks, when non-nil, overrides r.blocks for this iterator's block reads.
-	blocks *cache.Cache
+	// cache selects how block reads use the block cache.
+	cache BlockCache
 	// frames are the index blocks on the path from the root to the data
 	// block, one for each level of the index. frames[0] is the root.
 	frames []frame
@@ -59,16 +57,14 @@ type frame struct {
 var _ base.Iterator = (*Iter)(nil)
 
 // Iter returns an iterator over the items whose keys are in rng.
-func (r *Reader) Iter(rng base.Range) *Iter { return r.iter(rng, false, nil) }
+func (r *Reader) Iter(rng base.Range) *Iter { return r.iter(rng, FillCache{}) }
 
-// IterNoFill returns an iterator over the items whose keys are in rng, which
-// takes the blocks that the cache holds from the cache, and keeps no block
-// that it reads in the cache. So a walk of a whole file for the background
-// work drops no block that the reads use.
-func (r *Reader) IterNoFill(rng base.Range) *Iter { return r.iter(rng, true, nil) }
+// IterWith returns an iterator over the items whose keys are in rng, reading
+// blocks through src.
+func (r *Reader) IterWith(rng base.Range, src BlockCache) *Iter { return r.iter(rng, src) }
 
-func (r *Reader) iter(rng base.Range, noFill bool, blocks *cache.Cache) *Iter {
-	it := &Iter{r: r, rng: rng, noFill: noFill, blocks: blocks, frames: make([]frame, r.tail.Height)}
+func (r *Reader) iter(rng base.Range, src BlockCache) *Iter {
+	it := &Iter{r: r, rng: rng, cache: src, frames: make([]frame, r.tail.Height)}
 	for l := range it.frames {
 		it.frames[l].child = -1
 	}
@@ -300,7 +296,7 @@ func (it *Iter) load(level int) bool {
 	}
 	if level+1 < len(it.frames) {
 		c := &it.frames[level+1]
-		idx, blk, err := it.r.readIndex(h, f.off, it.noFill, it.blocks)
+		idx, blk, err := it.r.readIndex(h, f.off, it.cache)
 		if err != nil {
 			return it.fail(h, err)
 		}
@@ -320,7 +316,7 @@ func (it *Iter) load(level int) bool {
 		f.child = f.pos
 		return true
 	}
-	data, blk, err := it.r.readData(h, f.off, it.noFill, it.blocks)
+	data, blk, err := it.r.readData(h, f.off, it.cache)
 	if err != nil {
 		return it.fail(h, err)
 	}

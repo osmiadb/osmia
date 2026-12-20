@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/cache"
+	"github.com/osmiadb/osmia/internal/storage/kv/internal/datafile"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/manifest"
 )
 
@@ -82,7 +83,7 @@ func sameReads(e *Engine, a, b *manifest.State) error {
 	blocks := cache.New(4 << 20)
 	for i, k := range ka {
 		for _, s := range []*manifest.State{a, b} {
-			value, found, err := (&Snapshot{e: e, state: s, noFill: true, blocks: blocks}).Get(k)
+			value, found, err := (&Snapshot{e: e, state: s, cache: datafile.LocalCache{Cache: blocks}}).Get(k)
 			if err != nil {
 				return err
 			}
@@ -97,7 +98,7 @@ func sameReads(e *Engine, a, b *manifest.State) error {
 // walkState returns the keys and the values of a walk of all the keys of
 // the state s.
 func walkState(e *Engine, s *manifest.State) (keys, values [][]byte, err error) {
-	err = e.scan(&Snapshot{e: e, state: s, noFill: true}, allKeys, func(k, v []byte) error {
+	err = e.scan(&Snapshot{e: e, state: s, cache: datafile.PeekCache{}}, allKeys, func(k, v []byte) error {
 		keys = append(keys, bytes.Clone(k))
 		values = append(values, bytes.Clone(v))
 		return nil
@@ -197,11 +198,11 @@ func refRules(e *Engine, s *manifest.State) error {
 	var srcs []base.Iterator
 	runs := s.Runs(0)
 	for i := len(runs) - 1; i >= 0; i-- {
-		srcs = append(srcs, &runIter{e: e, run: runs[i], bounds: allKeys, noFill: true})
+		srcs = append(srcs, &runIter{e: e, run: runs[i], bounds: allKeys, cache: datafile.PeekCache{}})
 	}
 	for level := 1; level < manifest.NumLevels; level++ {
 		for _, r := range s.Runs(level) {
-			srcs = append(srcs, &runIter{e: e, run: r, bounds: allKeys, noFill: true})
+			srcs = append(srcs, &runIter{e: e, run: r, bounds: allKeys, cache: datafile.PeekCache{}})
 		}
 	}
 	var value []byte

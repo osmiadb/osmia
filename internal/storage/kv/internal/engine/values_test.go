@@ -88,7 +88,7 @@ func valueFileNames(t testing.TB, fsys vfs.FS) []string {
 // firstItem returns the first item of key in the current state of e.
 func firstItem(t testing.TB, e *Engine, key string) base.Item {
 	t.Helper()
-	it, ok, err := e.get(&Snapshot{e: e, state: e.current()}, []byte(key))
+	it, ok, err := e.get(&Snapshot{e: e, state: e.current(), cache: datafile.FillCache{}}, []byte(key))
 	if err != nil {
 		t.Fatal(err)
 	}

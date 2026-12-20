@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
 func init() {
@@ -434,15 +435,30 @@ func TestCrasherMatchesRecordingCrash(t *testing.T) {
 	must(t, wf.Sync())
 	closeFile(t, wf)
 
+	// File synced at an exact checkpoint stride index (256), later overwritten
+	// in place without a sync so mutations to either the `< k` skip boundary or
+	// the shared checkpoint snapshot copy-on-write flag fail immediately.
+	sf, err := r.Create("/at_stride")
+	must(t, err)
+	_, err = sf.WriteAt([]byte("stride-00000"), 0)
+	must(t, err)
+	must(t, sf.Sync())
+
 	// File created without syncing /d1, then written and synced across many ops.
 	uf, err := r.Create("/d1/unsynced")
 	must(t, err)
-	for i := range 300 {
+	for i := 0; now(r) < 255; i++ {
 		_, err = uf.WriteAt([]byte(fmt.Sprintf("%04d", i)), int64(i*4))
 		must(t, err)
-		if i%10 == 0 {
+		if i%10 == 0 && now(r) < 254 {
 			must(t, uf.Sync())
 		}
+	}
+	_, err = sf.WriteAt([]byte("stride-sync!"), 0)
+	must(t, err)
+	must(t, sf.Sync())
+	if got := now(r); got != 257 {
+		t.Fatalf("expected sync at exact op index 256 (len=257), got len=%d", got)
 	}
 	must(t, uf.Truncate(800))
 	must(t, uf.Sync())
@@ -465,9 +481,20 @@ func TestCrasherMatchesRecordingCrash(t *testing.T) {
 	must(t, r.Remove("/d2/f2-link"))
 	syncDir(t, r, "/d1")
 
+	// In-place overwrite of /at_stride after its last sync (it is captured in
+	// later checkpoint snapshots, so an unshared snapshot corrupts LoseUnsynced).
+	_, err = sf.WriteAt([]byte("OVERWRITTEN!"), 0)
+	must(t, err)
+	closeFile(t, sf)
+
 	n := now(r)
 	if n < 512 {
 		t.Fatalf("expected >= 512 ops to exercise Crasher checkpoints, got %d", n)
+	}
+	ops := r.Ops()
+	stride := max(256, (n+31)/32)
+	if stride >= n || ops[stride-1].Kind != vfs.OpWrite || ops[stride].Kind != vfs.OpSync {
+		t.Fatalf("expected OpWrite at %d and OpSync at stride %d, got %v and %v (n=%d)", stride-1, stride, ops[stride-1].Kind, ops[stride].Kind, n)
 	}
 	c := r.NewCrasher()
 	// Append after NewCrasher to verify snapshot isolation.
@@ -497,21 +524,57 @@ func TestCrasherMatchesRecordingCrash(t *testing.T) {
 			return vfs.Fate{}
 		},
 	}
+	fateOrder := []string{"keep", "lose", "tear", "alt"}
+	type checkJob struct {
+		b    int
+		name string
+		want map[string]string
+	}
+	var jobs []checkJob
 	for b := 0; b <= n; b++ {
-		if b != 0 && b != n && b%17 != 0 && b != 255 && b != 256 && b != 257 && b != 511 && b != 512 && b != 513 {
+		if b != 0 && b != n && b%17 != 0 && b != stride-1 && b != stride && b != stride+1 && b != 2*stride-1 && b != 2*stride && b != 2*stride+1 {
 			continue
 		}
-		for name, fn := range fates {
+		for _, name := range fateOrder {
+			fn := fates[name]
 			want, err := r.Crash(b, fn)
 			if err != nil {
 				t.Fatalf("r.Crash(%d, %s): %v", b, name, err)
 			}
+			wantMap := tree(t, want)
 			got, err := c.Crash(b, fn)
 			if err != nil {
 				t.Fatalf("c.Crash(%d, %s): %v", b, name, err)
 			}
-			wantTree(t, fmt.Sprintf("b=%d fate=%s", b, name), got, tree(t, want))
+			wantTree(t, fmt.Sprintf("b=%d fate=%s", b, name), got, wantMap)
+			if b == stride || b == stride+1 || b == 2*stride || b == n {
+				jobs = append(jobs, checkJob{b: b, name: name, want: wantMap})
+			}
 		}
+	}
+	// Repeated and concurrent Crash calls on the same Crasher must preserve
+	// shared checkpoint snapshots and match the reference trees.
+	for repeat := range 2 {
+		for _, job := range jobs {
+			got, err := c.Crash(job.b, fates[job.name])
+			if err != nil {
+				t.Fatalf("repeat %d c.Crash(%d, %s): %v", repeat, job.b, job.name, err)
+			}
+			wantTree(t, fmt.Sprintf("repeat=%d b=%d fate=%s", repeat, job.b, job.name), got, job.want)
+		}
+	}
+	if err := testworkers.EachOn(4, len(jobs)*4, func(i int) error {
+		job := jobs[i%len(jobs)]
+		got, err := c.Crash(job.b, fates[job.name])
+		if err != nil {
+			return fmt.Errorf("concurrent c.Crash(%d, %s): %w", job.b, job.name, err)
+		}
+		if gotMap := tree(t, got); !maps.Equal(gotMap, job.want) {
+			return fmt.Errorf("concurrent b=%d fate=%s: disk = %s, want %s", job.b, job.name, treeString(gotMap), treeString(job.want))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 

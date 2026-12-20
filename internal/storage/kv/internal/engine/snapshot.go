@@ -6,7 +6,7 @@ import (
 	"sync/atomic"
 
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
-	"github.com/osmiadb/osmia/internal/storage/kv/internal/cache"
+	"github.com/osmiadb/osmia/internal/storage/kv/internal/datafile"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/manifest"
 )
 
@@ -26,12 +26,8 @@ type Snapshot struct {
 	mems  []*heldMem
 	state *manifest.State
 	hold  *manifest.Hold
-	// noFill makes the reads of the data files keep no block in the cache.
-	// Only the snapshots of the steps and of the checks of a step set it.
-	noFill bool
-	// blocks, when non-nil, is a local block cache for Get so callers can
-	// reuse decoded blocks without changing the engine's shared cache.
-	blocks *cache.Cache
+	// cache selects how block reads of the data files use the block cache.
+	cache datafile.BlockCache
 	// closed is true after Close.
 	closed atomic.Bool
 }
@@ -50,7 +46,7 @@ func (e *Engine) View() (*Snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Snapshot{e: e, seq: e.seq, applied: e.applied, state: e.state, hold: h, mems: []*heldMem{e.active.h}}
+	s := &Snapshot{e: e, seq: e.seq, applied: e.applied, state: e.state, hold: h, mems: []*heldMem{e.active.h}, cache: datafile.FillCache{}}
 	if e.frozen != nil {
 		s.mems = append(s.mems, e.frozen.h)
 	}

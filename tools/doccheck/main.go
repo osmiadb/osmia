@@ -6,6 +6,9 @@
 // that GitHub gives that heading. Links with the http, https, or mailto scheme
 // are not fetched. Directories named .git or testdata are not searched.
 //
+// Markdown files under .agents/skills/ must not hardcode milestone numbers
+// ("Milestone N").
+//
 // With -sql, doccheck parses the SQL examples instead of the links. It reads
 // each fenced code block with the language sql, splits it at each ';' outside
 // quotes and comments, and parses each statement whose kind the parser parses
@@ -39,6 +42,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 
@@ -128,6 +132,8 @@ type checker struct {
 	docs map[string]*doc
 }
 
+var milestoneNumPattern = regexp.MustCompile(`Milestone \d+`)
+
 func check(root string) ([]problem, error) {
 	files, err := markdownFiles(root)
 	if err != nil {
@@ -148,6 +154,33 @@ func check(root string) ([]problem, error) {
 			if msg != "" {
 				problems = append(problems, problem{file: file, line: l.line, msg: msg})
 			}
+		}
+		if strings.HasPrefix(file, ".agents/skills/") {
+			ms, err := checkSkillMilestoneRefs(root, file)
+			if err != nil {
+				return nil, err
+			}
+			problems = append(problems, ms...)
+		}
+	}
+	return problems, nil
+}
+
+func checkSkillMilestoneRefs(root, file string) ([]problem, error) {
+	src, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(file)))
+	if err != nil {
+		return nil, err
+	}
+	var problems []problem
+	lineNum := 0
+	for line := range strings.SplitSeq(string(src), "\n") {
+		lineNum++
+		if m := milestoneNumPattern.FindString(line); m != "" {
+			problems = append(problems, problem{
+				file: file,
+				line: lineNum,
+				msg:  fmt.Sprintf("skill file must not hardcode %q", m),
+			})
 		}
 	}
 	return problems, nil

@@ -1,0 +1,80 @@
+package main
+
+var adjudicatorServerComponents = map[string]Component{
+	"adjudicator": {
+		MayUse: []string{
+			"adjudicator/internal/ring",
+			"adjudicator/internal/kvcache",
+			"adjudicator/internal/kvstage",
+			"adjudicator/internal/outbox",
+			"commitrequest",
+			"format/ids",
+			"format/keyspace",
+			"format/keyspace/bitmap",
+			"format/keyspace/consumerkey",
+			"format/keyspace/streamkey",
+			"format/keyspace/tablekey",
+			"format/logentry",
+		},
+		MayTestUse: []string{
+			"format/keyspace/outboxkey",
+		},
+	},
+	"adjudicator/internal/ring": {},
+	"adjudicator/internal/kvcache": {
+		MayUse: []string{
+			"commitrequest",
+			"format/keyspace",
+			"format/logentry",
+		},
+	},
+	"adjudicator/internal/kvstage": {
+		MayUse: []string{
+			"adjudicator/internal/kvcache",
+			"commitrequest",
+			"format/keyspace",
+			"format/logentry",
+		},
+	},
+	"adjudicator/internal/outbox": {
+		MayUse: []string{
+			"adjudicator/internal/kvcache",
+			"adjudicator/internal/kvstage",
+			"commitrequest",
+			"format/ids",
+			"format/keyspace",
+			"format/keyspace/outboxkey",
+			"format/logentry",
+		},
+	},
+	"server": {
+		MayUse: []string{
+			"delivery",
+			"queryprocessor",
+			"queryprocessor/types",
+			"process/config",
+			"process/halt",
+			"queryprocessor/types/tenant",
+			"queryprocessor/types/wirevalue",
+		},
+	},
+	"server/boot": {
+		MayUse: []string{
+			"node",
+			"process/halt",
+			"server",
+		},
+		MayTestUse: []string{
+			"process/config",
+		},
+	},
+	"cli": {
+		MayUse: []string{
+			"queryprocessor/sql/bind",
+			"queryprocessor/sql/syntax",
+			"queryprocessor/types",
+			"queryprocessor/types/cast",
+			"queryprocessor/types/wirevalue",
+		},
+	},
+}

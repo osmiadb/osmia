@@ -27,6 +27,8 @@ func TestAnalyzerReportsTheGoroutinesOfTheProductOutsideTheExecutor(t *testing.T
 		"github.com/osmiadb/osmia/internal/environment/vfs",
 		"github.com/osmiadb/osmia/cmd/osmia",
 		"github.com/osmiadb/osmia/internal/testkit/helper",
+		"github.com/osmiadb/osmia/internal/testkit/leakcheck",
+		"github.com/osmiadb/osmia/internal/testkit/procrunner",
 		"github.com/osmiadb/osmia/internal/journal/journaltest",
 	)
 }

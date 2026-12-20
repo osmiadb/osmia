@@ -22,10 +22,28 @@ func isTestHelperPkg(pkgPath string) bool {
 	return ok && isTestHelperRel(rel)
 }
 
+// isOSRealTimeHelper reports whether pkgPath is a test helper whose contract
+// operates on the real clock of the operating system (process timers and
+// goroutine-leak checks).
+func isOSRealTimeHelper(pkgPath string) bool {
+	rel, ok := strings.CutPrefix(pkgPath, moduleInternal)
+	if !ok {
+		return false
+	}
+	return rel == "testkit/leakcheck" || rel == "testkit/procrunner"
+}
+
 // seededRand are the packages whose package-level functions draw from a
 // source that the process seeds, and whose constructors (New...) make a
 // source that a seed fixes.
 var seededRand = []string{"math/rand", "math/rand/v2"}
+
+// realTimeFuncs are the time package functions that read or wait on the clock.
+var realTimeFuncs = []string{"Now", "Since", "Until", "After", "AfterFunc", "NewTimer", "NewTicker", "Tick", "Sleep"}
+
+// contextDeadlineFuncs are the context package constructors that create a
+// deadline or timeout timer.
+var contextDeadlineFuncs = []string{"WithTimeout", "WithTimeoutCause", "WithDeadline", "WithDeadlineCause"}
 
 // helperRule is the end of the report of a place in a test helper that
 // //detcheck:allow can allow.
@@ -34,16 +52,20 @@ const helperRule = "; when the helper needs it, write " + directive + " and the 
 // checkHelper checks a test helper. A test runs the code of its helpers, so
 // a helper does what changes from run to run only where it means to, and
 // says so with //detcheck:allow and the reason: it starts a goroutine, has a
-// select with two or more channel cases, or draws from a source of
-// randomness that no seed of the test fixes. A helper never visits a map in
-// map order, and no allow admits it, as in the State Machine: a helper that
-// needs the entries of a map visits them in the order of the sorted keys.
-// The test files of the package are test code, which tools/testcheck checks.
+// select with two or more channel cases, reads or waits on the clock (time.*
+// or context.WithTimeout*/WithDeadline*, except in the OS real-time helpers
+// internal/testkit/leakcheck and internal/testkit/procrunner), or draws from a
+// source of randomness that no seed of the test fixes. A helper never visits
+// a map in map order, and no allow admits it, as in the State Machine: a
+// helper that needs the entries of a map visits them in the order of the
+// sorted keys. The test files of the package are test code, which
+// tools/testcheck checks.
 func checkHelper(pass *analysis.Pass) error {
 	allowed, err := allowances(pass)
 	if err != nil {
 		return err
 	}
+	exemptRealTime := isOSRealTimeHelper(pass.Pkg.Path())
 	report := func(n ast.Node, msg string) {
 		p := position(pass, n.Pos())
 		if a := allowed[place{p.Filename, p.Line}]; a != nil && !a.alone {
@@ -109,6 +131,10 @@ func checkHelper(pass *analysis.Pass) error {
 				report(n, "a test helper starts a goroutine with sync.WaitGroup.Go, whose order against the test changes from run to run")
 			case isMethod(pass, id, "golang.org/x/sync/errgroup", "Group", []string{"Go", "TryGo"}):
 				report(n, "a test helper starts a goroutine with errgroup.Group."+id.Name+", whose order against the test changes from run to run")
+			case !exemptRealTime && isFunc(pass, id, "time", realTimeFuncs):
+				report(n, "a test helper calls time."+id.Name+", which reads or waits on the clock")
+			case !exemptRealTime && isFunc(pass, id, "context", contextDeadlineFuncs):
+				report(n, "a test helper calls context."+id.Name+", which sets a deadline or timeout timer")
 			case id != nil:
 				fn, ok := pass.TypesInfo.Uses[id].(*types.Func)
 				if !ok || fn.Pkg() == nil || fn.Signature().Recv() != nil {
@@ -126,7 +152,7 @@ func checkHelper(pass *analysis.Pass) error {
 	})
 	for _, a := range allowed {
 		if !a.used {
-			pass.Reportf(a.pos, "%s allows nothing here: no goroutine, select with two or more channel cases, reflect.Select, or unseeded randomness begins on this line or on the next line", directive)
+			pass.Reportf(a.pos, "%s allows nothing here: no goroutine, select with two or more channel cases, reflect.Select, clock or deadline call, or unseeded randomness begins on this line or on the next line", directive)
 		}
 	}
 	return nil

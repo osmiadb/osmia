@@ -2,7 +2,6 @@ package catalog
 
 import (
 	"fmt"
-	"strings"
 
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -323,12 +322,6 @@ func ObjectTypeField(objectType string) (dberr.FieldValue, bool) {
 		return dberr.Field(reasons.MetadataObjectType, ObjectConstraint), true
 	}
 	return dberr.FieldValue{}, false
-}
-
-// KindWords returns the words of the kind of object objectType, one of the
-// Object constants, in a message: "token issuer" for TOKEN_ISSUER.
-func KindWords(objectType string) string {
-	return strings.ToLower(strings.ReplaceAll(objectType, "_", " "))
 }
 
 // KindWordsMsg returns the words of the kind of object objectType as a

@@ -4,6 +4,7 @@
 package helper
 
 import (
+	"context"
 	crand "crypto/rand"
 	"hash/maphash"
 	"maps"
@@ -12,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 	"uuid"
 
 	"golang.org/x/sync/errgroup"
@@ -72,6 +74,19 @@ func Draw() {
 	_ = uuid.NewV4()       // want `a test helper calls uuid.NewV4`
 	//detcheck:allow the token only names a file of the test
 	_, _ = crand.Read(buf)
+}
+
+func ClockAndDeadlines(ctx context.Context) {
+	_ = time.Now() // want `a test helper calls time.Now, which reads or waits on the clock`
+	//detcheck:allow safety cap for a live run
+	ctx, cancel := context.WithTimeoutCause(ctx, time.Second, nil)
+	cancel()
+	_, c2 := context.WithTimeout(ctx, time.Second) // want `a test helper calls context.WithTimeout, which sets a deadline or timeout timer`
+	c2()
+	_, c3 := context.WithDeadline(ctx, time.Time{}) // want `a test helper calls context.WithDeadline, which sets a deadline or timeout timer`
+	c3()
+	_, c4 := context.WithDeadlineCause(ctx, time.Time{}, nil) // want `a test helper calls context.WithDeadlineCause, which sets a deadline or timeout timer`
+	c4()
 }
 
 func Stale() {

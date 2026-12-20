@@ -21,7 +21,7 @@ Deliver one end-to-end slice cleanly on top of OsmiaDB's shared primitives.
 ## 2. Stop on design conflicts and attack failed premises
 
 * **No workarounds:** If `Design` does not fit cleanly, or requires special-case branches, duplicate paths, synced booleans, unbounded state, or an $O(N)$ scan where indexed access is expected, **stop and report the exact conflict**.
-* **No pre-release backwards-compatibility bias:** OsmiaDB is pre-release until Milestone 38 ([roadmap.ja.md](../../../docs/roadmap.ja.md#途中の版の規則)). Aside from `buf breaking` `WIRE` rules on `proto/internal`, replace awkward internals cleanly rather than keeping adapters, flags, or branches; escalate if replacement crosses `Design`.
+* **No pre-release backwards-compatibility bias:** OsmiaDB is pre-release ([roadmap.ja.md](../../../docs/roadmap.ja.md#途中の版の規則)). Aside from `buf breaking` `WIRE` rules on `proto/internal`, replace awkward internals cleanly rather than keeping adapters, flags, or branches; escalate if replacement crosses `Design`.
 * **Keep distinct concepts separate:** Write zero dead or untested future-milestone code ([AGENTS.md](../../../AGENTS.md)), and do not collapse domain concepts that the spec, [architecture.ja.md](../../../docs/design/architecture.ja.md), or coupled milestones distinguish.
 * **Hard conflict boundaries:** Escalate before splitting/moving files a parallel task restructures, or editing a core state machine, `proto`/keyspace number, or shared public contract outside `Design`.
 * **Anti-dumping trigger:** Stop before adding state, a mutex, a background loop, a lifecycle, or a key codec to a hub package (`internal/node`, `internal/adjudicator`, `internal/server`, root of `internal/queryprocessor`, root of `test/harness/check`), or widening `MayUse` beyond `Design`. Put state in its domain package or `<parent>/internal/<subpkg>`, or escalate `REDESIGN_BOUNDARY`.
@@ -64,10 +64,11 @@ Deliver one end-to-end slice cleanly on top of OsmiaDB's shared primitives.
 
 * Keep inline comments for non-obvious invariants only; document enduring internals in package docs under `internal/` ([AGENTS.md](../../../AGENTS.md#rules-for-code)).
 * Run checks via `mise` (host-local race env vars live in gitignored `mise.local.toml`):
-  * `mise run gate` (formatting, `vet -printf`, and all static checks on default and `osmiatest` builds) and `mise run lint`.
-  * `mise run test -- -count=2 -shuffle=on <pkgs>` on affected packages, plus relevant `test/conformance` and `test/harness` suites (and `go test -count=1 ./tools/...` when touching `tools/`, `defs/`, or docs).
+  * `mise run gate` (invokes `./scripts/gate.sh`: formatting, `vet -printf`, build, buf, codegen, all static checks on default and `osmiatest` builds, `go test -count=1 ./tools/...`, and dual-tag `golangci-lint`).
+  * `mise run test -- -count=2 -shuffle=on <pkgs>` on affected packages, plus relevant `test/conformance` and `test/harness` suites.
   * `mise run test-race -- <pkgs>` for concurrent code, `mise run test-bgfree` when touching background work, and `mise run test-harness` when touching server, faults, scenes, or checkers.
   * For new or changed `Fuzz` functions, run seed corpus and `-fuzz '^FuzzX$' -fuzztime 30s`.
+* **Post-rebase semantic verification:** Whenever `git rebase origin/main` advances the base commit before opening a PR or calling `enqueuePullRequest`, re-verify touched package invariants against the newly merged commits (even when the rebase is text-clean) and re-run `./scripts/gate.sh` plus targeted package tests.
 * Answer each gate mechanically: give new `internal/format`, `types`, or `storage/kv/internal` packages a component and narrow `MayUse` in `archcheck`; document helper goroutines/selects with `//detcheck:allow`; keep bubble-only helpers inside bubbles in `testcheck`; fix messages rather than `msgcheck`.
 * Self-review with [review-code](../review-code/SKILL.md); fix `FIX_IN_PR` and escalate `REDESIGN_BOUNDARY`.
 * Open the PR ready (`draft: false`), under 40 lines, with `## Why` (`Closes #<issue>`), `## What changed`, `## Scope`, `## Tradeoffs`, and `## Verification` (commands, measurements, and the test that fails with each new guard disabled).

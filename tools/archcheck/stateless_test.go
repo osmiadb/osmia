@@ -1,0 +1,368 @@
+package main
+
+import (
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"golang.org/x/tools/go/packages"
+)
+
+func loadOverlayHub(t *testing.T, relDir string, files map[string]string) hubMetrics {
+	t.Helper()
+	repoRoot, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	overlay := make(map[string]string, len(files))
+	// Use a dedicated virtual package under internal/node/stateless_probe_tmp
+	// so imports of stdlib and golang.org/x/sync resolve against the repo go.mod
+	// without writing anything to disk.
+	pkgDir := filepath.Join(repoRoot, filepath.FromSlash(relDir))
+	for name, content := range files {
+		overlay[filepath.Join(pkgDir, name)] = content
+	}
+	overlayBytes := make(map[string][]byte, len(overlay))
+	for p, content := range overlay {
+		overlayBytes[p] = []byte(content)
+	}
+	cfg := &packages.Config{
+		Mode: packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles |
+			packages.NeedImports | packages.NeedDeps | packages.NeedTypes |
+			packages.NeedSyntax | packages.NeedTypesInfo,
+		Dir:     repoRoot,
+		Overlay: overlayBytes,
+	}
+	pkgs, err := packages.Load(cfg, module+"/"+relDir)
+	if err != nil {
+		t.Fatalf("packages.Load: %v", err)
+	}
+	if len(pkgs) != 1 {
+		t.Fatalf("loaded %d packages, want 1", len(pkgs))
+	}
+	if len(pkgs[0].Errors) > 0 {
+		t.Fatalf("package errors: %v", pkgs[0].Errors)
+	}
+	return analyzeHubPackage(pkgs[0].Types, pkgs[0].TypesInfo, pkgs[0].Syntax)
+}
+
+func TestStatelessZeroFalsePositivesOnValidHubCode(t *testing.T) {
+	// Exported interface field, callback taking chan, immutable lookup table
+	// (indexed/ranged/len/slices.Contains), sentinel errors, compiled regex,
+	// blank interface assertion, borrowed *sync.Mutex param, pure structs,
+	// and mutual intra-hub pointers must all produce zero counts.
+	got := loadOverlayHub(t, "internal/archcheckprobe_ok", map[string]string{
+		"ok.go": `package archcheckprobe_ok
+
+import (
+	"errors"
+	"fmt"
+	"regexp"
+	"slices"
+	"sync"
+)
+
+type Reader interface{ Read() int }
+type _ interface{}
+
+type Node struct {
+	R      Reader
+	Shard  *shardUnit
+	OnDone func(chan struct{})
+	Name   string
+}
+
+type shardUnit struct {
+	Parent *Node
+	Count  int
+}
+
+var _ Reader = (*fakeReader)(nil)
+
+type fakeReader struct{}
+
+func (fakeReader) Read() int { return 0 }
+
+var (
+	errBad   = errors.New("bad")
+	errWrap  = fmt.Errorf("wrap: %w", errBad)
+	nameExpr = regexp.MustCompile("^[a-z]+$")
+	lookup   = map[string]int{"a": 1, "b": 2}
+	names    = []string{"x", "y"}
+)
+
+func UseValid(mu *sync.Mutex, ch <-chan struct{}, k string) (int, error) {
+	mu.Lock()
+	defer mu.Unlock()
+	select {
+	case <-ch:
+	default:
+	}
+	if !nameExpr.MatchString(k) {
+		return 0, errWrap
+	}
+	if slices.Contains(names, k) {
+		return len(lookup), nil
+	}
+	for range names {
+	}
+	return lookup[k], nil
+}
+`,
+	})
+	if got != (hubMetrics{}) {
+		t.Fatalf("valid hub code metrics = %+v, want all zero", got)
+	}
+}
+
+func TestStatelessDetectsAllFiveGoodhartEvasions(t *testing.T) {
+	// 1. sync.OnceFunc / OnceValue / OnceValues (direct, generic, value escape).
+	onceMetrics := loadOverlayHub(t, "internal/archcheckprobe_once", map[string]string{
+		"once.go": `package archcheckprobe_once
+
+import "sync"
+
+type Hub struct {
+	f func()
+	v func() int
+	p func() (int, error)
+}
+
+func New() Hub {
+	fn := sync.OnceFunc(func() {})
+	val := sync.OnceValue(func() int { return 1 })
+	pair := sync.OnceValues[int, error](func() (int, error) { return 1, nil })
+	esc := sync.OnceFunc
+	_ = esc
+	return Hub{f: fn, v: val, p: pair}
+}
+`,
+	})
+	if onceMetrics.OnceFuncCalls != 4 {
+		t.Errorf("OnceFuncCalls = %d, want 4 (got %+v)", onceMetrics.OnceFuncCalls, onceMetrics)
+	}
+
+	// 2. Go 1.23+ atomic.And* / Or* and other sync/atomic free functions via
+	// *types.PkgName (including aliased import), without double-counting
+	// method calls on atomic.* structs.
+	atomicMetrics := loadOverlayHub(t, "internal/archcheckprobe_atomic", map[string]string{
+		"atomic.go": `package archcheckprobe_atomic
+
+import (
+	"sync/atomic"
+	a "sync/atomic"
+)
+
+type Hub struct {
+	n atomic.Int64
+	x int32
+	u uint64
+}
+
+func (h *Hub) Run() {
+	_ = h.n.Load()
+	h.n.Store(1)
+	_ = atomic.AndInt32(&h.x, 1)
+	_ = a.OrUint64(&h.u, 2)
+	_ = atomic.AddInt32(&h.x, 1)
+	var local atomic.Bool
+	local.Store(true)
+}
+`,
+	})
+	if atomicMetrics.AtomicFields != 1 {
+		t.Errorf("AtomicFields = %d, want 1 (got %+v)", atomicMetrics.AtomicFields, atomicMetrics)
+	}
+	if atomicMetrics.LocalSync != 1 {
+		t.Errorf("LocalSync = %d, want 1 (got %+v)", atomicMetrics.LocalSync, atomicMetrics)
+	}
+	if atomicMetrics.AtomicCalls != 3 {
+		t.Errorf("AtomicCalls = %d, want 3 (got %+v)", atomicMetrics.AtomicCalls, atomicMetrics)
+	}
+
+	// 3. golang.org/x/sync/... primitives, *ast.GoStmt, WaitGroup.Go, errgroup.Go/TryGo.
+	syncMetrics := loadOverlayHub(t, "internal/archcheckprobe_xsync", map[string]string{
+		"xsync.go": `package archcheckprobe_xsync
+
+import (
+	"sync"
+
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
+	"golang.org/x/sync/singleflight"
+)
+
+type Hub struct {
+	wg  sync.WaitGroup
+	eg  errgroup.Group
+	sf  singleflight.Group
+	sem semaphore.Weighted
+}
+
+func (h *Hub) Spawn() {
+	go func() {}()
+	h.wg.Go(func() {})
+	h.eg.Go(func() error { return nil })
+	h.eg.TryGo(func() error { return nil })
+	_ = semaphore.NewWeighted
+}
+`,
+	})
+	if syncMetrics.SyncFields != 4 {
+		t.Errorf("SyncFields = %d, want 4 (got %+v)", syncMetrics.SyncFields, syncMetrics)
+	}
+	if syncMetrics.GoStmts != 4 {
+		t.Errorf("GoStmts = %d, want 4 (got %+v)", syncMetrics.GoStmts, syncMetrics)
+	}
+
+	// 4. Unexported same-package interface struct fields (direct, pointer, slice, alias).
+	ifaceMetrics := loadOverlayHub(t, "internal/archcheckprobe_iface", map[string]string{
+		"iface.go": `package archcheckprobe_iface
+
+type hidden interface{ get() int }
+type aliasHidden = hidden
+
+type Hub struct {
+	a hidden
+	b *hidden
+	c []aliasHidden
+	d map[string]hidden
+}
+`,
+	})
+	if ifaceMetrics.UnexpIfaceFlds != 4 {
+		t.Errorf("UnexpIfaceFlds = %d, want 4 (got %+v)", ifaceMetrics.UnexpIfaceFlds, ifaceMetrics)
+	}
+	if ifaceMetrics.MapFields != 1 {
+		t.Errorf("MapFields = %d, want 1 (got %+v)", ifaceMetrics.MapFields, ifaceMetrics)
+	}
+
+	// 5. Mutable map struct fields, aliases, generics, local struct/chan/sync,
+	// empty literal pkg var, mutated pkg var, and aliased pkg var.
+	mapVarMetrics := loadOverlayHub(t, "internal/archcheckprobe_mapvar", map[string]string{
+		"mapvar.go": `package archcheckprobe_mapvar
+
+import "sync"
+
+type myMu = sync.Mutex
+type myMap map[string]int
+type box[T any] struct{ V T }
+
+type Hub struct {
+	direct map[string]int
+	named  myMap
+	aliased myMu
+	boxed  box[chan int]
+}
+
+var (
+	emptyMap  = map[string]int{}
+	mutMap    = map[string]int{"a": 1}
+	aliasMap  = map[string]int{"a": 1}
+	zeroCount int
+	iife      = func() *Hub { return &Hub{} }()
+)
+
+func Mutate() {
+	mutMap["b"] = 2
+	m := aliasMap
+	m["b"] = 2
+	ch := make(chan int)
+	_ = ch
+	var s = struct{ mu sync.Mutex }{}
+	_ = s
+	type localHidden struct{ mu sync.Mutex }
+	_ = localHidden{}
+}
+`,
+	})
+	if mapVarMetrics.MapFields != 2 {
+		t.Errorf("MapFields = %d, want 2 (got %+v)", mapVarMetrics.MapFields, mapVarMetrics)
+	}
+	if mapVarMetrics.SyncFields != 2 {
+		t.Errorf("SyncFields = %d, want 2 (got %+v)", mapVarMetrics.SyncFields, mapVarMetrics)
+	}
+	if mapVarMetrics.ChanFields != 1 {
+		t.Errorf("ChanFields = %d, want 1 (got %+v)", mapVarMetrics.ChanFields, mapVarMetrics)
+	}
+	if mapVarMetrics.MutablePkgVars != 5 {
+		t.Errorf("MutablePkgVars = %d, want 5 (got %+v)", mapVarMetrics.MutablePkgVars, mapVarMetrics)
+	}
+	if mapVarMetrics.LocalChan != 1 {
+		t.Errorf("LocalChan = %d, want 1 (got %+v)", mapVarMetrics.LocalChan, mapVarMetrics)
+	}
+	if mapVarMetrics.LocalSync != 1 {
+		t.Errorf("LocalSync = %d, want 1 (got %+v)", mapVarMetrics.LocalSync, mapVarMetrics)
+	}
+}
+
+func TestStatelessZeroBackPointerExplosionAndExportedFieldRule(t *testing.T) {
+	got := loadOverlayHub(t, "internal/archcheckprobe_backptr", map[string]string{
+		"a.go": `package archcheckprobe_backptr
+
+import (
+	"sync"
+
+	"github.com/osmiadb/osmia/internal/archcheckprobe_ext"
+)
+
+type Node struct {
+	mu    sync.Mutex
+	unit  *shardUnit
+	proc  *Processor
+	ext   archcheckprobe_ext.Box
+}
+
+type shardUnit struct {
+	node *Node
+	proc *Processor
+}
+
+type Processor struct {
+	node *Node
+	unit *shardUnit
+}
+`,
+		"../archcheckprobe_ext/ext.go": `package archcheckprobe_ext
+
+import "sync"
+
+type Box struct {
+	ExportedMu   sync.Mutex
+	unexportedMu sync.Mutex
+}
+`,
+	})
+	if got.SyncFields != 2 {
+		t.Fatalf("SyncFields = %d, want 2 (Node.mu + ext.Box.ExportedMu; got %+v)", got.SyncFields, got)
+	}
+}
+
+func TestCompareHubMetricsReportsOnlyExceededCeilings(t *testing.T) {
+	got := compareHubMetrics("internal/node", "osmiatest",
+		hubMetrics{SyncFields: 3, AtomicCalls: 2, GoStmts: 1},
+		hubMetrics{SyncFields: 2, AtomicCalls: 2, GoStmts: 0},
+	)
+	want := []string{
+		"hub internal/node (build tag osmiatest) sync_fields = 3 exceeds ceiling 2",
+		"hub internal/node (build tag osmiatest) go_stmts = 1 exceeds ceiling 0",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("compareHubMetrics = %q, want %q", got, want)
+	}
+}
+
+func TestLiveHubsMatchStatelessCeilings(t *testing.T) {
+	findings, err := checkHubStateless("../..", tags)
+	if err != nil {
+		t.Fatalf("checkHubStateless: %v", err)
+	}
+	for _, f := range findings {
+		if strings.Contains(f, "has no ceiling") {
+			t.Errorf("baseline needed: %s", f)
+		} else {
+			t.Error(f)
+		}
+	}
+}

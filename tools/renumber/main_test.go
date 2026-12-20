@@ -161,7 +161,7 @@ func writeFiles(t *testing.T, files map[string]string) string {
 
 func TestRunRewritesTheFiles(t *testing.T) {
 	root := writeFiles(t, map[string]string{
-		".agents/skills/work-task/SKILL.md":  "Pre-release until Milestone 38.\n",
+		".agents/skills/work-task/SKILL.md":  "No milestone number in skills.\n",
 		"CONTRIBUTING.md":                    "See [Milestone 28](docs/roadmap.ja.md#milestone-28全体の検証).\n",
 		"docs/roadmap.ja.md":                 "### Milestone 3：一括\n\n### Milestone 4：テナント\n",
 		"docs/design/a.ja.md":                "No number.\n",
@@ -172,7 +172,7 @@ func TestRunRewritesTheFiles(t *testing.T) {
 		t.Fatalf("run = %d, stderr %q", code, stderr.String())
 	}
 	want := map[string]string{
-		".agents/skills/work-task/SKILL.md":  "Pre-release until Milestone 39.\n",
+		".agents/skills/work-task/SKILL.md":  "No milestone number in skills.\n",
 		"CONTRIBUTING.md":                    "See [Milestone 29](docs/roadmap.ja.md#milestone-29全体の検証).\n",
 		"docs/roadmap.ja.md":                 "### Milestone 3：一括\n\n### Milestone 5：テナント\n",
 		"docs/design/a.ja.md":                "No number.\n",
@@ -187,12 +187,29 @@ func TestRunRewritesTheFiles(t *testing.T) {
 			t.Errorf("%s = %q, want %q", name, b, content)
 		}
 	}
-	wantOut := ".agents/skills/work-task/SKILL.md: texts 1\n" +
-		"CONTRIBUTING.md: texts 1, anchors 1\n" +
+	wantOut := "CONTRIBUTING.md: texts 1, anchors 1\n" +
 		"docs/roadmap.ja.md: headings 1\n" +
-		"total: headings 1, texts 2, anchors 1\n"
+		"total: headings 1, texts 1, anchors 1\n"
 	if stdout.String() != wantOut {
 		t.Errorf("stdout =\n%s\nwant\n%s", stdout.String(), wantOut)
+	}
+}
+
+func TestRunSkipsAgentSkills(t *testing.T) {
+	root := writeFiles(t, map[string]string{
+		".agents/skills/work-task/SKILL.md": "Milestone 38.\n",
+		"docs/roadmap.ja.md":                "### Milestone 4：テナント\n",
+	})
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"-from", "4", root}, &stdout, &stderr); code != 0 {
+		t.Fatalf("run = %d, stderr %q", code, stderr.String())
+	}
+	b, err := os.ReadFile(filepath.Join(root, ".agents/skills/work-task/SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b) != "Milestone 38.\n" {
+		t.Errorf("skill file changed to %q, want unchanged", b)
 	}
 }
 
